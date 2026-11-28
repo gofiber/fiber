@@ -57,11 +57,11 @@ func Test_Forward_UpstreamQueryMerge(t *testing.T) {
 	t.Cleanup(upstream.Close)
 
 	tests := []struct {
-		name              string
 		handler           func() fiber.Handler
-		disableQueryMerge bool
 		req               *http.Request
+		name              string
 		wantBody          string
+		disableQueryMerge bool
 	}{
 		{
 			name:     "DomainForward preserves base query without client query",

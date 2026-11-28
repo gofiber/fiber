@@ -50,27 +50,25 @@ func parseUpstream(raw string) (*url.URL, error) {
 // while keeping existing escapes and valid query characters untouched.
 func escapeRawQuery(raw string) string {
 	const upperHex = "0123456789ABCDEF"
-	var b strings.Builder
+	var b []byte
 	for i := 0; i < len(raw); i++ {
 		c := raw[i]
 		if isValidRawQueryByte(c) {
-			if b.Len() > 0 {
-				b.WriteByte(c)
+			if b != nil {
+				b = append(b, c)
 			}
 			continue
 		}
-		if b.Len() == 0 {
-			b.Grow(len(raw) + 8)
-			b.WriteString(raw[:i])
+		if b == nil {
+			b = make([]byte, 0, len(raw)+8)
+			b = append(b, raw[:i]...)
 		}
-		b.WriteByte('%')
-		b.WriteByte(upperHex[c>>4])
-		b.WriteByte(upperHex[c&0x0f])
+		b = append(b, '%', upperHex[c>>4], upperHex[c&0x0f])
 	}
-	if b.Len() == 0 {
+	if b == nil {
 		return raw
 	}
-	return b.String()
+	return string(b)
 }
 
 // isValidRawQueryByte reports whether c is permitted raw in an RFC 3986
