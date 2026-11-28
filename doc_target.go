@@ -22,6 +22,9 @@ func (t *docTarget[R]) document(apply func(route *Route)) R {
 // update(current), where current is the value stored before or nil. A stored value must not be changed
 // afterwards: copies of a route, such as the ones GetRoutes returns, share it. Packages that keep their own
 // metadata on a route, like the OpenAPI middleware, use an unexported key type so their keys cannot clash.
+// update runs once per route of the registration (a Use or multi-method Add has one per method) while the
+// router lock is held, so it must not call methods of the app, such as GetRoute, GetRoutes or Name, which
+// would deadlock.
 func (t *docTarget[R]) Annotate(key any, update func(current any) any) {
 	t.document(func(route *Route) {
 		next := make(map[any]any, len(route.annotations)+1)

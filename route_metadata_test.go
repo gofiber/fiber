@@ -1430,6 +1430,20 @@ func Test_ExplicitHead_WinsOverTwinOfAnotherDomain(t *testing.T) {
 		require.Equal(t, "explicit", head(t, app, "x.com"))
 		require.Equal(t, "explicit", head(t, app, "other.com"))
 	})
+
+	t.Run("middleware registered after the twin still runs before the explicit HEAD", func(t *testing.T) {
+		t.Parallel()
+		app := New()
+		app.Domain("x.com").Get("/a", handler("get"))
+		app.RebuildTree()
+		app.Use(func(c Ctx) error { return c.SendStatus(StatusUnauthorized) })
+		app.Head("/a", handler("explicit"))
+
+		resp := apptest.Do(t, app, apptest.Req(MethodHead, "/a", apptest.WithHost("other.com")))
+		require.Equal(t, StatusUnauthorized, resp.StatusCode)
+		// The twin was registered before the middleware and keeps answering its own host ahead of both.
+		require.Equal(t, "get", head(t, app, "x.com"))
+	})
 }
 
 func Test_Mount_StartupConcurrentWithNestedSubApp(t *testing.T) {

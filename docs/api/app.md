@@ -691,7 +691,7 @@ func main() {
 
 ### Annotate
 
-`Annotate` lets a package keep its own metadata on a route, the way the [OpenAPI middleware](../middleware/openapi.md) stores what `openapi.Doc` documents. It replaces the value stored under `key` on the routes of the latest registration of the router it is called on — the `App`, a `Group`, a `RouteChain` or a `Domain` router — with `update(current)`, where `current` is the value stored before, or `nil`. Like `Name`, it does nothing before that router's first registration. `Route.Annotation` returns the value stored under a key, or `nil`.
+`Annotate` lets a package keep its own metadata on a route, the way the [OpenAPI middleware](../middleware/openapi.md) stores what `openapi.Doc` documents. It replaces the value stored under `key` on the routes of the latest registration of the router it is called on — the `App`, a `Group`, a `RouteChain` or a `Domain` router — with `update(current)`, where `current` is the value stored before, or `nil`. Like `Name`, it does nothing before that router's first registration. `update` runs once per route of the registration (a `Use` or a multi-method `Add` has one per method) while the router lock is held, so it must not call methods of the app such as `GetRoute`, `GetRoutes` or `Name`, which would deadlock. `Route.Annotation` returns the value stored under a key, or `nil`.
 
 ```go title="Signature"
 func (app *App) Annotate(key any, update func(current any) any)
