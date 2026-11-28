@@ -348,6 +348,9 @@ func BalancerForward(servers []string, clients ...*fasthttp.Client) fiber.Handle
 		if err != nil {
 			panic(err)
 		}
+		if base.RawQuery != "" {
+			base.RawQuery = escapeRawQuery(base.RawQuery)
+		}
 		bases[i] = base
 	}
 	r := &urlRoundrobin{pool: bases}

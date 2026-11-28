@@ -14,7 +14,7 @@ import (
 
 func Test_JoinUpstreamPath_QueryMerge(t *testing.T) {
 	t.Parallel()
-	baseWithQuery, err := url.Parse("http://upstream.example/api?apiKey=secret")
+	baseWithQuery, err := url.Parse("http://upstream.example/api?version=1")
 	require.NoError(t, err)
 
 	baseWithoutQuery, err := url.Parse("http://upstream.example/api")
@@ -22,123 +22,117 @@ func Test_JoinUpstreamPath_QueryMerge(t *testing.T) {
 
 	t.Run("default merges upstream base query with client query", func(t *testing.T) {
 		t.Parallel()
-		require.Equal(t, "http://upstream.example/api/items?apiKey=secret", joinUpstreamPath(baseWithQuery, "/items"))
-		require.Equal(t, "http://upstream.example/api/items?apiKey=secret&filter=active", joinUpstreamPath(baseWithQuery, "/items?filter=active"))
-		require.Equal(t, "http://upstream.example/api/items?apiKey=secret#section", joinUpstreamPath(baseWithQuery, "/items#section"))
-		require.Equal(t, "http://upstream.example/api/items?apiKey=secret&filter=active#top", joinUpstreamPath(baseWithQuery, "/items?filter=active#top"))
-		require.Equal(t, "http://upstream.example/api/%25zz?apiKey=secret", joinUpstreamPath(baseWithQuery, "/%zz"))
+		require.Equal(t, "http://upstream.example/api/items?version=1", joinUpstreamPath(baseWithQuery, "/items"))
+		require.Equal(t, "http://upstream.example/api/items?version=1&filter=active", joinUpstreamPath(baseWithQuery, "/items?filter=active"))
+		require.Equal(t, "http://upstream.example/api/items?version=1&version=2", joinUpstreamPath(baseWithQuery, "/items?version=2"))
+		require.Equal(t, "http://upstream.example/api/items?version=1#section", joinUpstreamPath(baseWithQuery, "/items#section"))
+		require.Equal(t, "http://upstream.example/api/items?version=1&filter=active#top", joinUpstreamPath(baseWithQuery, "/items?filter=active#top"))
+		require.Equal(t, "http://upstream.example/api/%25zz?version=1", joinUpstreamPath(baseWithQuery, "/%zz"))
 		require.Equal(t, "http://upstream.example/api/items?filter=active", joinUpstreamPath(baseWithoutQuery, "/items?filter=active"))
 	})
 
 	t.Run("disableQueryMerge keeps legacy client-replaces-base behavior", func(t *testing.T) {
 		t.Parallel()
+		require.Equal(t, "http://upstream.example/api", joinUpstreamPathWithPolicy(baseWithQuery, "", true))
 		require.Equal(t, "http://upstream.example/api/items", joinUpstreamPathWithPolicy(baseWithQuery, "/items", true))
 		require.Equal(t, "http://upstream.example/api/items?filter=active", joinUpstreamPathWithPolicy(baseWithQuery, "/items?filter=active", true))
+		require.Equal(t, "http://upstream.example/api/items?version=2", joinUpstreamPathWithPolicy(baseWithQuery, "/items?version=2", true))
 		require.Equal(t, "http://upstream.example/api/%25zz", joinUpstreamPathWithPolicy(baseWithQuery, "/%zz", true))
 		require.Equal(t, "http://upstream.example/api/items?filter=active", joinUpstreamPathWithPolicy(baseWithoutQuery, "/items?filter=active", true))
 
 		withMarker, err := url.Parse("http://upstream.example/api?")
 		require.NoError(t, err)
+		require.Equal(t, "http://upstream.example/api", joinUpstreamPathWithPolicy(withMarker, "", true))
 		require.Equal(t, "http://upstream.example/api/items?", joinUpstreamPathWithPolicy(withMarker, "/items", true))
 		require.Equal(t, "http://upstream.example/api/items?", joinUpstreamPathWithPolicy(withMarker, "/items?", true))
 		require.Equal(t, "http://upstream.example/api/%25zz?", joinUpstreamPathWithPolicy(withMarker, "/%zz", true))
 	})
 }
 
-// conventions:ignore parallel: mutates package-global security policy via WithSecurityPolicy
-func Test_DomainForward_UpstreamQueryMerge(t *testing.T) {
+// conventions:ignore parallel: mutates package-global security policy via withSecurityPolicyForTest
+func Test_Forward_UpstreamQueryMerge(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, r.URL.RequestURI())
 	}))
 	t.Cleanup(upstream.Close)
 
-	baseURL := upstream.URL + "/api?apiKey=secret"
+	tests := []struct {
+		name              string
+		handler           func() fiber.Handler
+		disableQueryMerge bool
+		req               *http.Request
+		wantBody          string
+	}{
+		{
+			name:     "DomainForward preserves base query without client query",
+			handler:  func() fiber.Handler { return DomainForward("api.example.com", upstream.URL+"/api?version=1") },
+			req:      apptest.Req(fiber.MethodGet, "/items", apptest.WithHost("api.example.com")),
+			wantBody: "/api/items?version=1",
+		},
+		{
+			name:     "DomainForward merges base and client queries",
+			handler:  func() fiber.Handler { return DomainForward("api.example.com", upstream.URL+"/api?version=1") },
+			req:      apptest.Req(fiber.MethodGet, "/items?filter=active", apptest.WithHost("api.example.com")),
+			wantBody: "/api/items?version=1&filter=active",
+		},
+		{
+			name:     "DomainForward keeps duplicate key with base value first",
+			handler:  func() fiber.Handler { return DomainForward("api.example.com", upstream.URL+"/api?version=1") },
+			req:      apptest.Req(fiber.MethodGet, "/items?version=2", apptest.WithHost("api.example.com")),
+			wantBody: "/api/items?version=1&version=2",
+		},
+		{
+			name:     "DomainForward escapes raw spaces in base query",
+			handler:  func() fiber.Handler { return DomainForward("api.example.com", upstream.URL+"/search?q=hello world") },
+			req:      apptest.Req(fiber.MethodGet, "/items?page=2", apptest.WithHost("api.example.com")),
+			wantBody: "/search/items?q=hello%20world&page=2",
+		},
+		{
+			name:              "DomainForward DisableQueryMerge drops base query without client query",
+			handler:           func() fiber.Handler { return DomainForward("api.example.com", upstream.URL+"/api?version=1") },
+			disableQueryMerge: true,
+			req:               apptest.Req(fiber.MethodGet, "/items", apptest.WithHost("api.example.com")),
+			wantBody:          "/api/items",
+		},
+		{
+			name:              "DomainForward DisableQueryMerge replaces base query with client query",
+			handler:           func() fiber.Handler { return DomainForward("api.example.com", upstream.URL+"/api?version=1") },
+			disableQueryMerge: true,
+			req:               apptest.Req(fiber.MethodGet, "/items?version=2", apptest.WithHost("api.example.com")),
+			wantBody:          "/api/items?version=2",
+		},
+		{
+			name:     "BalancerForward merges base and client queries",
+			handler:  func() fiber.Handler { return BalancerForward([]string{upstream.URL + "/v1?format=json"}) },
+			req:      apptest.Req(fiber.MethodGet, "/orders?status=open"),
+			wantBody: "/v1/orders?format=json&status=open",
+		},
+		{
+			name:     "BalancerForward keeps duplicate key with base value first",
+			handler:  func() fiber.Handler { return BalancerForward([]string{upstream.URL + "/v1?format=json"}) },
+			req:      apptest.Req(fiber.MethodGet, "/orders?format=xml"),
+			wantBody: "/v1/orders?format=json&format=xml",
+		},
+		{
+			name:              "BalancerForward DisableQueryMerge replaces base query with client query",
+			handler:           func() fiber.Handler { return BalancerForward([]string{upstream.URL + "/v1?format=json"}) },
+			disableQueryMerge: true,
+			req:               apptest.Req(fiber.MethodGet, "/orders?status=open"),
+			wantBody:          "/v1/orders?status=open",
+		},
+	}
 
-	t.Run("default preserves and merges upstream query", func(t *testing.T) {
-		policy := DefaultSecurityPolicy()
-		policy.AllowPrivateIPs = true
-		prev := WithSecurityPolicy(policy)
-		t.Cleanup(func() { WithSecurityPolicy(prev) })
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			policy := DefaultSecurityPolicy()
+			policy.AllowPrivateIPs = true
+			policy.DisableQueryMerge = tc.disableQueryMerge
+			withSecurityPolicyForTest(t, policy)
 
-		app := fiber.New()
-		app.Use(DomainForward("api.example.com", baseURL))
+			app := fiber.New()
+			app.Use(tc.handler())
 
-		req := httptest.NewRequest(http.MethodGet, "http://api.example.com/items", http.NoBody)
-		resp, err := app.Test(req)
-		require.NoError(t, err)
-		body := apptest.Body(t, resp)
-		require.Equal(t, "/api/items?apiKey=secret", body)
-
-		reqWithQuery := httptest.NewRequest(http.MethodGet, "http://api.example.com/items?filter=active", http.NoBody)
-		resp2, err := app.Test(reqWithQuery)
-		require.NoError(t, err)
-		body2 := apptest.Body(t, resp2)
-		require.Equal(t, "/api/items?apiKey=secret&filter=active", body2)
-	})
-
-	t.Run("DisableQueryMerge replaces upstream query with client query", func(t *testing.T) {
-		policy := DefaultSecurityPolicy()
-		policy.AllowPrivateIPs = true
-		policy.DisableQueryMerge = true
-		prev := WithSecurityPolicy(policy)
-		t.Cleanup(func() { WithSecurityPolicy(prev) })
-
-		app := fiber.New()
-		app.Use(DomainForward("api.example.com", baseURL))
-
-		req := httptest.NewRequest(http.MethodGet, "http://api.example.com/items", http.NoBody)
-		resp, err := app.Test(req)
-		require.NoError(t, err)
-		body := apptest.Body(t, resp)
-		require.Equal(t, "/api/items", body)
-
-		reqWithQuery := httptest.NewRequest(http.MethodGet, "http://api.example.com/items?filter=active", http.NoBody)
-		resp2, err := app.Test(reqWithQuery)
-		require.NoError(t, err)
-		body2 := apptest.Body(t, resp2)
-		require.Equal(t, "/api/items?filter=active", body2)
-	})
-}
-
-// conventions:ignore parallel: mutates package-global security policy via WithSecurityPolicy
-func Test_BalancerForward_UpstreamQueryMerge(t *testing.T) {
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, r.URL.RequestURI())
-	}))
-	t.Cleanup(upstream.Close)
-
-	baseURL := upstream.URL + "/v1?tenant=acme"
-
-	t.Run("default preserves and merges upstream query", func(t *testing.T) {
-		policy := DefaultSecurityPolicy()
-		policy.AllowPrivateIPs = true
-		prev := WithSecurityPolicy(policy)
-		t.Cleanup(func() { WithSecurityPolicy(prev) })
-
-		app := fiber.New()
-		app.Use(BalancerForward([]string{baseURL}))
-
-		req := httptest.NewRequest(http.MethodGet, "/orders?status=open", http.NoBody)
-		resp, err := app.Test(req)
-		require.NoError(t, err)
-		body := apptest.Body(t, resp)
-		require.Equal(t, "/v1/orders?tenant=acme&status=open", body)
-	})
-
-	t.Run("DisableQueryMerge replaces upstream query with client query", func(t *testing.T) {
-		policy := DefaultSecurityPolicy()
-		policy.AllowPrivateIPs = true
-		policy.DisableQueryMerge = true
-		prev := WithSecurityPolicy(policy)
-		t.Cleanup(func() { WithSecurityPolicy(prev) })
-
-		app := fiber.New()
-		app.Use(BalancerForward([]string{baseURL}))
-
-		req := httptest.NewRequest(http.MethodGet, "/orders?status=open", http.NoBody)
-		resp, err := app.Test(req)
-		require.NoError(t, err)
-		body := apptest.Body(t, resp)
-		require.Equal(t, "/v1/orders?status=open", body)
-	})
+			apptest.ExpectBody(t, app, tc.req, fiber.StatusOK, tc.wantBody)
+		})
+	}
 }
