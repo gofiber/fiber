@@ -1,10 +1,7 @@
 package proxy
 
 import (
-	"fmt"
 	"net/http"
-	"net/http/httptest"
-	"net/url"
 	"testing"
 
 	"github.com/gofiber/fiber/v3"
@@ -14,11 +11,8 @@ import (
 
 func Test_JoinUpstreamPath_QueryMerge(t *testing.T) {
 	t.Parallel()
-	baseWithQuery, err := url.Parse("http://upstream.example/api?version=1")
-	require.NoError(t, err)
-
-	baseWithoutQuery, err := url.Parse("http://upstream.example/api")
-	require.NoError(t, err)
+	baseWithQuery := proxyTestParseUpstream(t, "http://upstream.example/api?version=1")
+	baseWithoutQuery := proxyTestParseUpstream(t, "http://upstream.example/api")
 
 	t.Run("default merges upstream base query with client query", func(t *testing.T) {
 		t.Parallel()
@@ -33,28 +27,31 @@ func Test_JoinUpstreamPath_QueryMerge(t *testing.T) {
 
 	t.Run("disableQueryMerge keeps legacy client-replaces-base behavior", func(t *testing.T) {
 		t.Parallel()
-		require.Equal(t, "http://upstream.example/api", joinUpstreamPathWithPolicy(baseWithQuery, "", true))
+		require.Equal(t, "http://upstream.example/api?version=1", joinUpstreamPathWithPolicy(baseWithQuery, "", true))
 		require.Equal(t, "http://upstream.example/api/items", joinUpstreamPathWithPolicy(baseWithQuery, "/items", true))
 		require.Equal(t, "http://upstream.example/api/items?filter=active", joinUpstreamPathWithPolicy(baseWithQuery, "/items?filter=active", true))
 		require.Equal(t, "http://upstream.example/api/items?version=2", joinUpstreamPathWithPolicy(baseWithQuery, "/items?version=2", true))
 		require.Equal(t, "http://upstream.example/api/%25zz", joinUpstreamPathWithPolicy(baseWithQuery, "/%zz", true))
 		require.Equal(t, "http://upstream.example/api/items?filter=active", joinUpstreamPathWithPolicy(baseWithoutQuery, "/items?filter=active", true))
 
-		withMarker, err := url.Parse("http://upstream.example/api?")
-		require.NoError(t, err)
-		require.Equal(t, "http://upstream.example/api", joinUpstreamPathWithPolicy(withMarker, "", true))
+		withMarker := proxyTestParseUpstream(t, "http://upstream.example/api?")
+		require.Equal(t, "http://upstream.example/api?", joinUpstreamPathWithPolicy(withMarker, "", true))
 		require.Equal(t, "http://upstream.example/api/items?", joinUpstreamPathWithPolicy(withMarker, "/items", true))
 		require.Equal(t, "http://upstream.example/api/items?", joinUpstreamPathWithPolicy(withMarker, "/items?", true))
 		require.Equal(t, "http://upstream.example/api/%25zz?", joinUpstreamPathWithPolicy(withMarker, "/%zz", true))
+	})
+
+	t.Run("escapeRawQuery escapes unsafe bytes and stray percents while keeping valid escapes", func(t *testing.T) {
+		t.Parallel()
+		require.Equal(t, "q=hello%20world&discount=10%25&keep=%20", escapeRawQuery("q=hello world&discount=10%&keep=%20"))
+		require.Equal(t, "trailing=%25", escapeRawQuery("trailing=%"))
+		require.Equal(t, "bad=%25zz&ok=%2F", escapeRawQuery("bad=%zz&ok=%2F"))
 	})
 }
 
 // conventions:ignore parallel: mutates package-global security policy via withSecurityPolicyForTest
 func Test_Forward_UpstreamQueryMerge(t *testing.T) {
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, r.URL.RequestURI())
-	}))
-	t.Cleanup(upstream.Close)
+	upstreamURL := echoTarget(t)
 
 	tests := []struct {
 		handler           func() fiber.Handler
@@ -65,57 +62,59 @@ func Test_Forward_UpstreamQueryMerge(t *testing.T) {
 	}{
 		{
 			name:     "DomainForward preserves base query without client query",
-			handler:  func() fiber.Handler { return DomainForward("api.example.com", upstream.URL+"/api?version=1") },
+			handler:  func() fiber.Handler { return DomainForward("api.example.com", upstreamURL+"/api?version=1") },
 			req:      apptest.Req(fiber.MethodGet, "/items", apptest.WithHost("api.example.com")),
 			wantBody: "/api/items?version=1",
 		},
 		{
 			name:     "DomainForward merges base and client queries",
-			handler:  func() fiber.Handler { return DomainForward("api.example.com", upstream.URL+"/api?version=1") },
+			handler:  func() fiber.Handler { return DomainForward("api.example.com", upstreamURL+"/api?version=1") },
 			req:      apptest.Req(fiber.MethodGet, "/items?filter=active", apptest.WithHost("api.example.com")),
 			wantBody: "/api/items?version=1&filter=active",
 		},
 		{
 			name:     "DomainForward keeps duplicate key with base value first",
-			handler:  func() fiber.Handler { return DomainForward("api.example.com", upstream.URL+"/api?version=1") },
+			handler:  func() fiber.Handler { return DomainForward("api.example.com", upstreamURL+"/api?version=1") },
 			req:      apptest.Req(fiber.MethodGet, "/items?version=2", apptest.WithHost("api.example.com")),
 			wantBody: "/api/items?version=1&version=2",
 		},
 		{
-			name:     "DomainForward escapes raw spaces in base query",
-			handler:  func() fiber.Handler { return DomainForward("api.example.com", upstream.URL+"/search?q=hello world") },
+			name: "DomainForward escapes raw spaces and stray percents in base query",
+			handler: func() fiber.Handler {
+				return DomainForward("api.example.com", upstreamURL+"/search?q=hello world&discount=10%&ok=%20")
+			},
 			req:      apptest.Req(fiber.MethodGet, "/items?page=2", apptest.WithHost("api.example.com")),
-			wantBody: "/search/items?q=hello%20world&page=2",
+			wantBody: "/search/items?q=hello%20world&discount=10%25&ok=%20&page=2",
 		},
 		{
 			name:              "DomainForward DisableQueryMerge drops base query without client query",
-			handler:           func() fiber.Handler { return DomainForward("api.example.com", upstream.URL+"/api?version=1") },
+			handler:           func() fiber.Handler { return DomainForward("api.example.com", upstreamURL+"/api?version=1") },
 			disableQueryMerge: true,
 			req:               apptest.Req(fiber.MethodGet, "/items", apptest.WithHost("api.example.com")),
 			wantBody:          "/api/items",
 		},
 		{
 			name:              "DomainForward DisableQueryMerge replaces base query with client query",
-			handler:           func() fiber.Handler { return DomainForward("api.example.com", upstream.URL+"/api?version=1") },
+			handler:           func() fiber.Handler { return DomainForward("api.example.com", upstreamURL+"/api?version=1") },
 			disableQueryMerge: true,
 			req:               apptest.Req(fiber.MethodGet, "/items?version=2", apptest.WithHost("api.example.com")),
 			wantBody:          "/api/items?version=2",
 		},
 		{
 			name:     "BalancerForward merges base and client queries",
-			handler:  func() fiber.Handler { return BalancerForward([]string{upstream.URL + "/v1?format=json"}) },
+			handler:  func() fiber.Handler { return BalancerForward([]string{upstreamURL + "/v1?format=json"}) },
 			req:      apptest.Req(fiber.MethodGet, "/orders?status=open"),
 			wantBody: "/v1/orders?format=json&status=open",
 		},
 		{
 			name:     "BalancerForward keeps duplicate key with base value first",
-			handler:  func() fiber.Handler { return BalancerForward([]string{upstream.URL + "/v1?format=json"}) },
+			handler:  func() fiber.Handler { return BalancerForward([]string{upstreamURL + "/v1?format=json"}) },
 			req:      apptest.Req(fiber.MethodGet, "/orders?format=xml"),
 			wantBody: "/v1/orders?format=json&format=xml",
 		},
 		{
 			name:              "BalancerForward DisableQueryMerge replaces base query with client query",
-			handler:           func() fiber.Handler { return BalancerForward([]string{upstream.URL + "/v1?format=json"}) },
+			handler:           func() fiber.Handler { return BalancerForward([]string{upstreamURL + "/v1?format=json"}) },
 			disableQueryMerge: true,
 			req:               apptest.Req(fiber.MethodGet, "/orders?status=open"),
 			wantBody:          "/v1/orders?status=open",

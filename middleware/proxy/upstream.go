@@ -46,14 +46,16 @@ func parseUpstream(raw string) (*url.URL, error) {
 }
 
 // escapeRawQuery percent-escapes bytes that RFC 3986 Section 3.4 does not allow
-// raw in a query string (such as spaces, control bytes, or non-ASCII bytes)
-// while keeping existing escapes and valid query characters untouched.
+// raw in a query string (such as spaces, control bytes, non-ASCII bytes, or a
+// stray "%" not followed by two hex digits) while keeping valid percent-escapes
+// and valid query characters untouched.
 func escapeRawQuery(raw string) string {
 	const upperHex = "0123456789ABCDEF"
 	var b []byte
 	for i := 0; i < len(raw); i++ {
 		c := raw[i]
-		if isValidRawQueryByte(c) {
+		valid := isValidRawQueryByte(c) || (c == '%' && i+2 < len(raw) && isQueryHexDigit(raw[i+1]) && isQueryHexDigit(raw[i+2]))
+		if valid {
 			if b != nil {
 				b = append(b, c)
 			}
@@ -72,17 +74,22 @@ func escapeRawQuery(raw string) string {
 }
 
 // isValidRawQueryByte reports whether c is permitted raw in an RFC 3986
-// Section 3.4 query (pchar / "/" / "?", plus "%" for existing escapes).
+// Section 3.4 query (pchar / "/" / "?", excluding "%" which is checked for
+// two following hex digits by escapeRawQuery).
 func isValidRawQueryByte(c byte) bool {
 	if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
 		return true
 	}
 	switch c {
-	case '-', '.', '_', '~', '!', '$', '&', '\'', '(', ')', '*', '+', ',', ';', '=', ':', '@', '/', '?', '%':
+	case '-', '.', '_', '~', '!', '$', '&', '\'', '(', ')', '*', '+', ',', ';', '=', ':', '@', '/', '?':
 		return true
 	default:
 		return false
 	}
+}
+
+func isQueryHexDigit(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
 }
 
 // validateUpstream parses raw, enforces the scheme allowlist, and unless
@@ -183,7 +190,7 @@ func joinUpstreamPath(base *url.URL, requestPath string) string {
 
 // joinUpstreamPathWithPolicy behaves like joinUpstreamPath, except that when
 // disableQueryMerge is true the client's query replaces any query on base
-// instead of being merged with it.
+// instead of being merged with it. An empty requestPath returns base as is.
 func joinUpstreamPathWithPolicy(base *url.URL, requestPath string, disableQueryMerge bool) string { //nolint:revive // flag-parameter: disableQueryMerge is a SecurityPolicy toggle
 	if base == nil {
 		return ""
@@ -209,11 +216,6 @@ func joinUpstreamPathWithPolicy(base *url.URL, requestPath string, disableQueryM
 	}
 	out := *base
 	if requestPath == "" {
-		if disableQueryMerge {
-			out.RawQuery = ""
-			out.ForceQuery = false
-			out.Fragment = ""
-		}
 		return out.String()
 	}
 	if requestPath[0] != '/' && requestPath[0] != '?' && requestPath[0] != '#' {
