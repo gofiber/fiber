@@ -2523,15 +2523,15 @@ For more details, refer to the [app documentation](./api/app.md#rebuildtree):
 #### Example Usage
 
 ```go
-app.Get("/define", func(c fiber.Ctx) error {  // Define a new route dynamically
-    app.Get("/dynamically-defined", func(c fiber.Ctx) error {  // Adding a dynamically defined route
-        return c.SendStatus(http.StatusOK)
-    })
-
-    app.RebuildTree()  // Rebuild the route tree to register the new route
-
+// Define a new route later, for example from a plugin, while no request is
+// being served. Never do this from a request handler: any client could then
+// change the routes, and requests routed during the rebuild read the tree
+// without a lock.
+app.Get("/dynamically-defined", func(c fiber.Ctx) error {  // Adding a dynamically defined route
     return c.SendStatus(http.StatusOK)
 })
+
+app.RebuildTree()  // Rebuild the route tree to register the new route
 ```
 
 In this example, a new route is defined, and `RebuildTree()` is called to ensure the new route is registered and available.
@@ -3194,7 +3194,7 @@ jar.Set(uri, c)
 | Timeout | `a.Timeout(d)` | `c.SetTimeout(d)` | `req.SetTimeout(d)` |
 | Max Redirects | `a.MaxRedirectsCount(n)` | Via Config | `req.SetMaxRedirects(n)` |
 | TLS Config | `a.TLSConfig(cfg)` | `c.SetTLSConfig(cfg)` | - |
-| Skip Verify | `a.InsecureSkipVerify()` | Via `tls.Config` | - |
+| Skip Verify | `a.InsecureSkipVerify()` | Via `tls.Config` (turns certificate checks off; for local testing only) | - |
 | Certificates | - | `c.SetCertificates(...)` | - |
 | Root Cert | - | `c.SetRootCertificate(path)` | - |
 
@@ -3547,6 +3547,7 @@ app.Use(csrf.New(csrf.Config{
 }))
 
 // Avoid FromQuery and FromParam for CSRF tokens: URLs end up in logs and browser history.
+// FromForm also accepts the field from the query string, so it does not keep a token out of URLs.
 ```
 
 **Security Note**: Rejecting an extractor that reads the CSRF cookie prevents a common misconfiguration that would completely bypass CSRF protection. The middleware uses the Double Submit Cookie pattern, which requires the token to be submitted through a different channel than the cookie to provide meaningful protection.
@@ -3595,13 +3596,11 @@ app.Use(filesystem.New(filesystem.Config{
 ```
 
 ```go
-// After
-app.Use(static.New("", static.Config{
-    FS: os.DirFS("./assets"),
-}))
+// After: a root directory, which unlike os.DirFS refuses symbolic links that
+// point outside it
+app.Use(static.New("./assets"))
 
-app.Use(static.New("", static.Config{
-    FS:           os.DirFS("./assets"),
+app.Use(static.New("./assets", static.Config{
     Browse:       true,
     IndexNames:   []string{"index.html"},
     MaxAge:       3600,
@@ -3688,7 +3687,7 @@ In previous versions, TLS settings for the proxy middleware were set using the `
 
 ```go
 proxy.WithTlsConfig(&tls.Config{
-    RootCAs: upstreamCAs, // trust the CA that signed the upstream's certificate
+    MinVersion: tls.VersionTLS12,
 })
 
 // Forward to url
@@ -3699,7 +3698,11 @@ app.Get("/gif", proxy.Forward("https://i.imgur.com/IWaBepg.gif"))
 
 ```go
 proxy.WithClient(&fasthttp.Client{
-    TLSConfig: &tls.Config{RootCAs: upstreamCAs}, // trust the CA that signed the upstream's certificate
+    TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12},
+    // WithClient replaces the default client and its bounds, so set them here
+    ReadTimeout:         30 * time.Second,
+    WriteTimeout:        10 * time.Second,
+    MaxResponseBodySize: 10 << 20, // 10 MiB
 })
 
 // Forward to url
