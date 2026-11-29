@@ -124,7 +124,9 @@ if err != nil {
 // not assume tokenExtractor.Source (always SourceHeader for this chain).
 // res.Key is the header or query parameter name that child read.
 if res.Source == extractors.SourceQuery {
-    // e.g. apply stricter policy or audit logging for query-sourced secrets
+    // A secret sent in the URL is already in proxy logs and browser history:
+    // reject it rather than accept it with extra logging
+    return fiber.ErrUnauthorized
 }
 ```
 
