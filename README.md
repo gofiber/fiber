@@ -674,7 +674,6 @@ import (
     "time"
 
     "github.com/gofiber/fiber/v3"
-    "github.com/valyala/fasthttp"
 )
 
 func main() {
@@ -687,7 +686,7 @@ func main() {
         c.Set("Connection", "keep-alive")
         c.Set("Transfer-Encoding", "chunked")
 
-        c.Context().SetBodyStreamWriter(func(w *bufio.Writer) {
+        return c.SendStreamWriter(func(w *bufio.Writer) {
             var i int
             for {
                 i++
@@ -695,12 +694,14 @@ func main() {
                 fmt.Fprintf(w, "data: Message: %s\n\n", msg)
                 fmt.Println(msg)
 
-                w.Flush()
+                // Stop once the client is gone: a loop that ignores this error
+                // keeps its goroutine running after every disconnect
+                if err := w.Flush(); err != nil {
+                    return
+                }
                 time.Sleep(5 * time.Second)
             }
         })
-
-        return nil
     })
 
     log.Fatal(app.Listen(":3000"))
@@ -755,9 +756,13 @@ func main() {
         // Using TrustProxy: true with unrestricted IPs can lead to IP spoofing
         TrustProxy: true,
         TrustProxyConfig: fiber.TrustProxyConfig{
-            Proxies: []string{"10.0.0.0/8", "172.16.0.0/12"}, // Example: Internal network ranges only
+            // The address of your reverse proxy. Trusting whole private ranges lets
+            // any host in them, not only the proxy, set the client IP
+            Proxies: []string{"10.0.0.10"},
         },
         ProxyHeader: fiber.HeaderXForwardedFor,
+        // Resolve one client IP from the X-Forwarded-For chain instead of the raw header
+        EnableIPValidation: true,
     })
 
     // Define routes
