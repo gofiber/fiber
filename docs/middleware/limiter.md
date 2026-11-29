@@ -32,6 +32,7 @@ Import the middleware package:
 
 ```go
 import (
+    "strings"
     "time"
 
     "github.com/gofiber/fiber/v3"
@@ -48,7 +49,9 @@ app.Use(limiter.New())
 // Or extend your config for customization
 app.Use(limiter.New(limiter.Config{
     Next: func(c fiber.Ctx) bool {
-        return c.IP() == "127.0.0.1"
+        // Exempt one exact path. Don't exempt c.IP() == "127.0.0.1": behind a
+        // reverse proxy on the same host, every request comes from there
+        return c.Path() == "/healthz"
     },
     Max:          20,
     MaxFunc: func(c fiber.Ctx) int {
@@ -57,14 +60,18 @@ app.Use(limiter.New(limiter.Config{
     Expiration:     30 * time.Second,
     ExpirationFunc: func(c fiber.Ctx) time.Duration {
       // Use longer expiration for sensitive endpoints. A window keeps the length of the
-      // request that opened it, so give such a route its own key (see Dynamic expiration)
-      if c.Path() == "/login" {
+      // request that opened it, so give such a route its own key (see Dynamic expiration).
+      // c.Path() keeps the letter case and trailing slashes the client sent, which the
+      // router ignores by default, so /LOGIN and /login/ need to count as /login too
+      if strings.EqualFold(strings.TrimRight(c.Path(), "/"), "/login") {
         return 60 * time.Second
       }
       return 30 * time.Second
     },
     KeyGenerator:          func(c fiber.Ctx) string {
-        return c.Get("x-forwarded-for")
+        // Key by client IP, as the default does. Never key by a header the client
+        // sends, such as X-Forwarded-For: a new value gets a new bucket
+        return c.IP()
     },
     LimitReached: func(c fiber.Ctx) error {
         return c.SendFile("./toofast.html")
@@ -109,9 +116,12 @@ You can also calculate the limit dynamically using the `MaxFunc` parameter. It r
 Example:
 
 ```go
-app.Use("/users/:id", limiter.New(limiter.Config{
+app.Use(limiter.New(limiter.Config{
     MaxFunc:  func(c fiber.Ctx) int {
-      return getUserLimit(c.Params("id"))
+      // Look the limit up for the authenticated caller, not for a value the client
+      // picks, such as a route parameter. Give an unknown caller a positive
+      // default: 0 skips the limiter
+      return getUserLimit(fiber.Locals[string](c, "userID"))
     },
     Expiration:     30 * time.Second,
 }))
@@ -133,14 +143,24 @@ Example:
 app.Use(limiter.New(limiter.Config{
     Max:     20,
     ExpirationFunc: func(c fiber.Ctx) time.Duration {
-      return getExpirationForRoute(c.Path())
+      return getExpirationForRoute(routePath(c))
     },
-    // One window per client and route
+    // One window per client and path
     KeyGenerator: func(c fiber.Ctx) string {
-      return c.IP() + c.Path()
+      return c.IP() + routePath(c)
     },
 }))
+
+// routePath folds the spellings that the router sends to the same route by
+// default. c.Path() keeps the letter case and trailing slashes the client sent,
+// so a key built on it would give /login, /LOGIN and /login// a window and a
+// Max each.
+func routePath(c fiber.Ctx) string {
+    return strings.TrimRight(strings.ToLower(c.Path()), "/")
+}
 ```
+
+A key built from the path still gives every value of a route parameter its own window, such as each `:id` of `/users/:id`. For one window per route whatever the path holds, register a limiter on the route itself, as in `app.Post("/login", limiter.New(limiter.Config{Max: 5, Expiration: time.Minute}), login)`: the router runs it for every spelling of the path that reaches the handler, and each limiter keeps its own counters unless they share a `Storage`.
 
 ## Concurrency and storage access
 
