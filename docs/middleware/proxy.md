@@ -165,7 +165,34 @@ proxy.WithClient(&fasthttp.Client{
 
 ### X-Real-IP spoof prevention
 
-`Balancer`, `Forward`, `DomainForward`, and `BalancerForward` automatically overwrite the `X-Real-IP` header with `c.IP()` before forwarding, so clients cannot spoof the address in that header. It is the only forwarding header they write: `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `Forwarded` and the like reach the upstream as the client sent them, and an upstream that trusts this proxy, such as a Fiber app with `TrustProxy` set for it, takes them for the proxy's word. Have such an upstream read the client address from `X-Real-IP`, and remove the other headers before forwarding when clients reach this proxy directly. The address is read from the request as received and written after the `Connection` listing has been applied, and `X-Real-IP` is exempt from that listing, so a client cannot have the header removed by naming it there either (see [hop-by-hop header stripping](#rfc-9110-hop-by-hop-header-stripping)). `Balancer` writes it before `ModifyRequest` runs, so `ModifyRequest` can still set its own value. `DomainForward` only applies the overwrite when the request host matches the configured hostname (matched case-insensitively per RFC 9110 §4.2.3, with or without a port in the `Host` header); non-matching requests are passed on to the next handler unchanged. A configured hostname without a port matches any port. One with a port, such as `example.com:8080` or `[::1]:8080` for an IPv6 literal, matches only that port. A hostname written with non-ASCII letters is converted to Punycode (`xn--` labels) once when the handler is built, because clients send that form in `Host`. After any of the forwarding helpers returns, the request carries its original URI, `Host` and protocol again (the upstream is always spoken to in HTTP/1.1, whatever version the request arrived with), and a redirect that `DoRedirects` follows leaves its method, body, form and credentials as the client sent them, so middleware running after `Next` still sees that request. The hop-by-hop headers removed before dispatch stay removed, an `Authorization` that fasthttp derives from the user info of the address and a `User-Agent` that the client gives a request that has none (its `Name`, or `fasthttp`) do not stay on the request, and `X-Real-IP` keeps the value written for the upstream.
+`Balancer`, `Forward`, `DomainForward`, and `BalancerForward` automatically overwrite the `X-Real-IP` header with `c.IP()` before forwarding, so clients cannot spoof the address in that header. The address is read from the request as received and written after the `Connection` listing has been applied, and `X-Real-IP` is exempt from that listing, so a client cannot have the header removed by naming it there either (see [hop-by-hop header stripping](#rfc-9110-hop-by-hop-header-stripping)). `Balancer` writes it before `ModifyRequest` runs, so `ModifyRequest` can still set its own value. `DomainForward` only applies the overwrite when the request host matches the configured hostname (matched case-insensitively per RFC 9110 §4.2.3, with or without a port in the `Host` header); non-matching requests are passed on to the next handler unchanged. A configured hostname without a port matches any port. One with a port, such as `example.com:8080` or `[::1]:8080` for an IPv6 literal, matches only that port. A hostname written with non-ASCII letters is converted to Punycode (`xn--` labels) once when the handler is built, because clients send that form in `Host`. After any of the forwarding helpers returns, the request carries its original URI, `Host` and protocol again (the upstream is always spoken to in HTTP/1.1, whatever version the request arrived with), and a redirect that `DoRedirects` follows leaves its method, body, form and credentials as the client sent them, so middleware running after `Next` still sees that request. The hop-by-hop headers removed before dispatch stay removed, an `Authorization` that fasthttp derives from the user info of the address and a `User-Agent` that the client gives a request that has none (its `Name`, or `fasthttp`) do not stay on the request, and `X-Real-IP` keeps the value written for the upstream.
+
+It is the only forwarding header they write: `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `Forwarded` and the like reach the upstream as the client sent them, and an upstream that trusts this proxy, such as a Fiber app with `TrustProxy` set for it, takes them for the proxy's word. Have such an upstream read the client address from `X-Real-IP`, and when clients reach this proxy directly, remove the other headers before forwarding and write the ones the upstream may trust, as below. Behind a front proxy that writes them, they are that proxy's word, so leave them. The loop collects the names as received and deletes them afterwards, which also catches other spellings under `DisableHeaderNormalizing`:
+
+```go
+app.Use(proxy.Balancer(proxy.Config{
+    Servers: []string{"http://localhost:3001"},
+    // Edge proxy only: drop the forwarding headers the client sent
+    ModifyRequest: func(c fiber.Ctx) error {
+        h := &c.Request().Header
+        host, scheme := strings.Clone(c.Host()), c.Scheme()
+        var names []string
+        for k := range h.All() {
+            name := string(k)
+            if strings.HasPrefix(strings.ToLower(name), "x-forwarded-") ||
+                strings.EqualFold(name, "Forwarded") || strings.EqualFold(name, "X-Url-Scheme") {
+                names = append(names, name)
+            }
+        }
+        for _, name := range names {
+            h.Del(name)
+        }
+        h.Set(fiber.HeaderXForwardedHost, host)
+        h.Set(fiber.HeaderXForwardedProto, scheme)
+        return nil
+    },
+}))
+```
 
 They also drop the headers named `X-Real-IP` with `_` in place of a `-`, in any case, such as `X_Real_IP`: an upstream served through CGI, WSGI, Rack or FastCGI reads them as the same `HTTP_X_REAL_IP` ([RFC 3875 §4.1.18](https://www.rfc-editor.org/rfc/rfc3875#section-4.1.18)). A request with more than 32 of them is answered with `431 Request Header Fields Too Large`. Every helper answers `400 Bad Request` to a field name that is not a token ([RFC 9110 §5.1](https://www.rfc-editor.org/rfc/rfc9110#section-5.1)), such as `X Y`, which an upstream may take for the end of the header section. A `TRACE` request is forwarded with its `Max-Forwards` counted down, and one with `Max-Forwards: 0` is answered with `501 Not Implemented` instead ([RFC 9110 §7.6.2](https://www.rfc-editor.org/rfc/rfc9110#section-7.6.2)).
 
@@ -324,16 +351,34 @@ defer proxy.WithSecurityPolicy(prev)
 // Forward requests for a specific domain with proxy.DomainForward.
 app.Get("/payments", proxy.DomainForward("docs.gofiber.io", "http://localhost:8000"))
 
-// Forward to a URL using a custom client
-app.Get("/gif", proxy.Forward("https://i.imgur.com/IWaBepg.gif", &fasthttp.Client{
+// The helpers forward the client's request headers, its Cookie and
+// Authorization for this site included. Strip those before a third party
+// (see X-Real-IP spoof prevention for DisableHeaderNormalizing)
+stripCredentials := func(c fiber.Ctx) error {
+    c.Request().Header.Del(fiber.HeaderCookie)
+    c.Request().Header.Del(fiber.HeaderAuthorization)
+    return c.Next()
+}
+
+// Forward to a URL using a custom client, which replaces the default client
+// and its bounds
+app.Get("/gif", stripCredentials, proxy.Forward("https://i.imgur.com/IWaBepg.gif", &fasthttp.Client{
     NoDefaultUserAgentHeader: true,
     DisablePathNormalizing:   true,
+    ReadTimeout:              30 * time.Second,
+    WriteTimeout:             10 * time.Second,
+    MaxResponseBodySize:      10 << 20, // 10 MiB
 }))
 
-// Make a proxied request within a handler
-app.Get("/:id", func(c fiber.Ctx) error {
-    url := "https://i.imgur.com/" + c.Params("id") + ".gif"
-    if err := proxy.Do(c, url); err != nil {
+// Make a proxied request within a handler. Check a parameter before it goes
+// into the upstream path: Do passes ..%2F, ; and other escapes on as sent
+gifID := regexp.MustCompile(`^[A-Za-z0-9]{1,16}$`)
+app.Get("/:id", stripCredentials, func(c fiber.Ctx) error {
+    id := c.Params("id")
+    if !gifID.MatchString(id) {
+        return fiber.ErrNotFound
+    }
+    if err := proxy.Do(c, "https://i.imgur.com/"+id+".gif"); err != nil {
         return err
     }
     // Remove Server header from response
@@ -342,8 +387,8 @@ app.Get("/:id", func(c fiber.Ctx) error {
 })
 
 // Proxy requests while following redirects
-app.Get("/proxy", func(c fiber.Ctx) error {
-    if err := proxy.DoRedirects(c, "http://google.com", 3); err != nil {
+app.Get("/proxy", stripCredentials, func(c fiber.Ctx) error {
+    if err := proxy.DoRedirects(c, "https://www.google.com", 3); err != nil {
         return err
     }
     // Remove Server header from response
@@ -357,7 +402,7 @@ policy := proxy.DefaultSecurityPolicy()
 policy.RedirectSensitiveHeaders = []string{"X-Api-Key"}
 proxy.WithSecurityPolicy(policy)
 
-app.Get("/proxy", func(c fiber.Ctx) error {
+app.Get("/proxy", stripCredentials, func(c fiber.Ctx) error {
     // Delete first, as for X-Real-IP above: Set replaces only one line of a
     // header the client sent twice (see there for DisableHeaderNormalizing)
     c.Request().Header.Del("X-Api-Key")
@@ -394,7 +439,9 @@ app.Use(proxy.Balancer(proxy.Config{
     },
 }))
 
-// Keep the Connection header when proxying
+// Keep the Connection header when proxying. Only for an upstream that is the
+// final server: the client's Connection line goes upstream too, so a proxy
+// behind this one would remove the headers it names, X-Real-IP included
 app.Use(proxy.Balancer(proxy.Config{
     Servers: []string{
         "http://localhost:3001",
