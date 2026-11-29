@@ -209,12 +209,8 @@ When you need to convert entire applications or reuse `net/http` middleware chai
 Fiber also adapts Express-style callbacks that operate on the lightweight `fiber.Req` and `fiber.Res` helper interfaces. This lets you port middleware and route handlers from Express-inspired codebases while keeping Fiber's router features:
 
 ```go
-// Request/response handlers (2-argument)
-app.Get("/", func(req fiber.Req, res fiber.Res) error {
-    return res.SendString("Hello from Express-style handlers!")
-})
-
-// Middleware with an error-returning next callback (3-argument)
+// Middleware with an error-returning next callback (3-argument). Register
+// middleware before the routes it should run for: handlers run in order
 app.Use(func(req fiber.Req, res fiber.Res, next func() error) error {
     if req.IP() == "192.168.1.254" {
         return res.SendStatus(fiber.StatusForbidden)
@@ -228,6 +224,11 @@ app.Use(func(req fiber.Req, res fiber.Res, next func()) {
         return // stop the chain without calling next
     }
     next()
+})
+
+// Request/response handlers (2-argument)
+app.Get("/", func(req fiber.Req, res fiber.Res) error {
+    return res.SendString("Hello from Express-style handlers!")
 })
 ```
 
@@ -628,8 +629,8 @@ package main
 import (
     "log"
 
+    "github.com/gofiber/contrib/v3/websocket"
     "github.com/gofiber/fiber/v3"
-    "github.com/gofiber/fiber/v3/middleware/websocket"
 )
 
 func main() {
@@ -638,6 +639,9 @@ func main() {
     // WebSocket route
     app.Get("/ws", websocket.New(func(c *websocket.Conn) {
         defer c.Close()
+        // Without a limit, one message can be as large as the client wants:
+        // ReadMessage buffers all of it
+        c.SetReadLimit(64 << 10) // 64 KiB
         for {
             // Read message from client
             mt, msg, err := c.ReadMessage()
@@ -645,7 +649,7 @@ func main() {
                 log.Println("read:", err)
                 break
             }
-            log.Printf("recv: %s", msg)
+            log.Printf("recv: %q", msg) // %q: a client message can carry line breaks and terminal escapes
 
             // Write message back to client
             err = c.WriteMessage(mt, msg)

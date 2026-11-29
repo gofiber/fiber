@@ -990,7 +990,11 @@ app.Get("/sse", func(c fiber.Ctx) error {
     c.Set("Transfer-Encoding", "chunked")
 
     return c.SendStreamWriter(func(w *bufio.Writer) {
-        for {
+        // Pace the events: a loop without a pause streams to every client as
+        // fast as it reads, and keeps a CPU busy per client
+        ticker := time.NewTicker(time.Second)
+        defer ticker.Stop()
+        for range ticker.C {
             fmt.Fprintf(w, "event: my-event\n")
             fmt.Fprintf(w, "data: Hello SSE\n\n")
 
@@ -1109,14 +1113,14 @@ type User struct {
 
 app.Post("/user/:id", func(c fiber.Ctx) error {
     var user User
-    if err := c.Bind().Body(&user); err != nil {
+    if err := c.Bind().All(&user); err != nil {
         return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
     }
     return c.JSON(user)
 })
 ```
 
-In this example, the `Bind` method is used to bind the request body to the `User` struct. The `Body` method of the `Bind` class performs the actual binding.
+In this example, `All` binds the route parameter and the request body to the `User` struct. The parameter comes first, so a body that sends `"id": 999` cannot replace the ID in the path. `Body` alone never reads a `uri` tag, and the body's `id` would fill `ID` through its Go name, letting the client pick which user the handler acts on.
 
 </details>
 

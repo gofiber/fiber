@@ -189,7 +189,7 @@ func main() {
         log.Fatal(err)
     }
 
-    log.Printf("status=%d body=%s", resp.StatusCode(), resp.Body())
+    log.Printf("status=%d body=%q", resp.StatusCode(), resp.Body())
 }
 ```
 
@@ -226,7 +226,7 @@ func main() {
         log.Fatal(err)
     }
 
-    log.Printf("status=%d body=%s", resp.StatusCode(), resp.Body())
+    log.Printf("status=%d body=%q", resp.StatusCode(), resp.Body())
 }
 ```
 
