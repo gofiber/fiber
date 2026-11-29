@@ -83,7 +83,7 @@ For a more detailed example, see the [`envoy-extauthz`](https://github.com/gofib
 
 ### Authenticate only certain endpoints
 
-Use a route group to run KeyAuth only on selected routes. The router applies the middleware and handlers to the same normalized paths.
+Use a route group to run KeyAuth only on selected routes. The router applies the middleware and handlers to the same normalized paths. The middleware covers the whole `/api` prefix, not only the routes registered through `api`: a route registered after the group as `app.Get("/api/health", ...)` needs a key too.
 
 ```go
 package main
@@ -151,7 +151,7 @@ curl --cookie "access_token=correct horse battery staple" http://localhost:3000/
 ```
 
 :::caution
-Don't use `Next` to pick the routes that need a key by matching their path. [`c.OriginalURL()`](../api/ctx.md#originalurl) is the request target as the client sent it, query included, while the router matches the normalized path and, by default, ignores letter case and a trailing slash. A filter that runs KeyAuth only when `c.OriginalURL()` is `/authenticated` skips it for `/authenticated?x`, `/authenticated/`, `/x/../authenticated` and `/%61uthenticated`, and each of these still reaches the `/authenticated` handler. [`c.Path()`](../api/ctx.md#path) is not enough either: under the default config it keeps the letter case and the trailing slash the client sent, so `/Authenticated` and `/authenticated/` get through. If you do use `Next` with KeyAuth, return `true` only for exact paths you know to be public, such as `c.Path() == "/"`, so that a spelling the filter does not recognize is authenticated rather than skipped.
+Don't use `Next` to pick the routes that need a key by matching their path. [`c.OriginalURL()`](../api/ctx.md#originalurl) is the request target as the client sent it, query included, while the router matches the normalized path and, by default, ignores letter case and a trailing slash. If this example registered KeyAuth with `app.Use` and a `Next` that runs it only when `c.OriginalURL()` is `/api/authenticated`, requests for `/api/authenticated?x`, `/api/authenticated/`, `/api/x/../authenticated` and `/api/%61uthenticated` would skip KeyAuth and still reach the `/api/authenticated` handler. [`c.Path()`](../api/ctx.md#path) is not enough either: under the default config it keeps the letter case and the trailing slash the client sent, so a filter on it lets `/API/authenticated` and `/api/authenticated/` through. If you do use `Next` with KeyAuth, return `true` only for requests you know to be public, so that a spelling the filter does not recognize is authenticated rather than skipped. Match the method as well as the exact path, as in `c.Method() == fiber.MethodGet && c.Path() == "/"`, since a path can be public for `GET` and protected for `POST`.
 :::
 
 ### Apply middleware in the handler
