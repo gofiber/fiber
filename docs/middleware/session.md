@@ -85,8 +85,12 @@ Notes:
 This pattern automatically manages the session lifecycle and is recommended for most applications.
 
 ```go
-// Setup middleware
-app.Use(session.New())
+// Setup middleware. The session cookie is neither HttpOnly nor Secure by
+// default, so set both (see Production Configuration)
+app.Use(session.New(session.Config{
+    CookieSecure:   true,
+    CookieHTTPOnly: true,
+}))
 
 // Use in handlers
 app.Post("/login", func(c fiber.Ctx) error {
@@ -161,12 +165,16 @@ import (
 )
 
 loginHandler, loginStore := session.NewWithStore(session.Config{
-    Extractor:   extractors.FromCookie("login_sid"),
-    IdleTimeout: 10 * time.Minute,
+    Extractor:      extractors.FromCookie("login_sid"),
+    IdleTimeout:    10 * time.Minute,
+    CookieSecure:   true,
+    CookieHTTPOnly: true,
 })
 appHandler, appStore := session.NewWithStore(session.Config{
     Extractor:       extractors.FromCookie("app_sid"),
     AbsoluteTimeout: 24 * time.Hour,
+    CookieSecure:    true,
+    CookieHTTPOnly:  true,
 })
 app.Use(loginHandler, appHandler)
 
@@ -1050,8 +1058,17 @@ func main() {
     app.Post("/cart/add", func(c fiber.Ctx) error {
         sess := session.FromContext(c)
 
+        // Bound what one client can store: the session is decoded and saved
+        // whole on every request
+        itemID := c.FormValue("item_id")
+        if itemID == "" || len(itemID) > 64 {
+            return fiber.ErrBadRequest
+        }
         cart, _ := sess.Get("cart").([]string)
-        cart = append(cart, c.FormValue("item_id"))
+        if len(cart) >= 100 {
+            return c.Status(fiber.StatusConflict).JSON(fiber.Map{"error": "cart is full"})
+        }
+        cart = append(cart, itemID)
         sess.Set("cart", cart)
 
         return c.JSON(fiber.Map{"items": len(cart)})
@@ -1061,10 +1078,10 @@ func main() {
     app.Post("/login", func(c fiber.Ctx) error {
         sess := session.FromContext(c)
 
-        // Look up the user's stored password hash and compare in constant time
+        // Check the credentials (see isValidUser below)
         email := c.FormValue("email")
         password := c.FormValue("password")
-        if !checkCredentials(email, password) {
+        if !isValidUser(email, password) {
             return c.Status(401).JSON(fiber.Map{"error": "Invalid credentials"})
         }
 
@@ -1097,7 +1114,9 @@ func main() {
 
 // Helper functions (implement these properly in production)
 func isValidUser(email, password string) bool {
-    return checkCredentials(email, password) // look up a stored hash, compare in constant time
+    // Look up the stored password hash for email and compare it in constant
+    // time, for example with bcrypt.CompareHashAndPassword. Until then, refuse
+    return false
 }
 
 func getUserID(email string) int {
@@ -1169,10 +1188,11 @@ func main() {
     app.Get("/", func(c fiber.Ctx) error {
         sess := session.FromContext(c)
 
-        // Works with any of the above methods
+        // Works with any of the above methods. Don't echo sess.ID() in the
+        // body: page scripts could read it there even from an HttpOnly cookie
         return c.JSON(fiber.Map{
-            "session_id": sess.ID(),
-            "source":     "multi-source",
+            "new_session": sess.Fresh(),
+            "source":      "multi-source",
         })
     })
 

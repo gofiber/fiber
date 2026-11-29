@@ -75,11 +75,18 @@ curl http://localhost:3000/static/john/doe # will show hello.html
 
 </details>
 
-### Serving files using os.DirFS
+### Serving files using an fs.FS
+
+Serve a directory through the `FS` option with `os.OpenRoot`, whose file system refuses a symbolic link that points outside the directory. `os.DirFS("files")` follows such a link, so a link inside `files` would serve, and with `Browse` list, whatever it points to.
 
 ```go
+root, err := os.OpenRoot("files")
+if err != nil {
+    log.Fatal(err)
+}
+
 app.Get("/files*", static.New("", static.Config{
-    FS:     os.DirFS("files"),
+    FS:     root.FS(),
     Browse: true,
 }))
 ```
@@ -152,9 +159,8 @@ curl -H "Accept-Encoding: gzip" --compressed http://localhost:3000/assets/app.js
 ### SPA (Single Page Application)
 
 ```go
-app.Use("/web", static.New("", static.Config{
-    FS: os.DirFS("dist"),
-}))
+// A root on disk is confined to the directory, unlike os.DirFS("dist")
+app.Use("/web", static.New("./dist"))
 
 app.Get("/web*", func(c fiber.Ctx) error {
     return c.SendFile("dist/index.html")

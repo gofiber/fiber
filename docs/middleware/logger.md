@@ -377,7 +377,10 @@ trust appends the address it saw to whatever the client already put in
 `X-Forwarded-For`, and `Ctx.IPs()` returns every element without the
 right-to-left walk `Ctx.IP()` uses, so the entries to the left of the ones your
 own infrastructure added are still the client's to choose. Use `${ip}`, which is
-the peer address, when you need one you can rely on.
+`Ctx.IP()`, when you need one you can rely on: the peer address without a trusted
+proxy, and behind one the address that the right-to-left walk resolves, as long as
+[`EnableIPValidation`](../api/fiber.md#enableipvalidation) is on. Without it,
+`${ip}` logs the raw header, chain and all.
 
 ## Control-Character Sanitization
 

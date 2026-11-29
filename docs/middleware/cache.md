@@ -96,13 +96,10 @@ app.Use(cache.New(cache.Config{
         newCacheTime, _ := strconv.Atoi(c.GetRespHeader("Cache-Time", "600"))
         return time.Second * time.Duration(newCacheTime)
     },
-    // Optional: fully custom key. It replaces the default key, so it has to hold
-    // everything the response depends on: a key built from c.Path() alone would
-    // serve the page of /?id=1 for /?id=2, and one host's page for another host.
-    // To add a header to the default key instead, list it in KeyHeaders
-    KeyGenerator: func(c fiber.Ctx) string {
-        return c.Scheme() + "://" + c.Host() + c.OriginalURL() + "|tenant=" + c.Get("X-Tenant-ID")
-    },
+    // Keep tenants apart by adding their header to the default key, which
+    // already holds the scheme, host, path and query, each escaped. Prefer this
+    // to a KeyGenerator, which replaces all of that with a key of your own
+    KeyHeaders: []string{fiber.HeaderAccept, fiber.HeaderAcceptEncoding, fiber.HeaderAcceptLanguage, "X-Tenant-ID"},
 }))
 
 app.Get("/", func(c fiber.Ctx) error {
@@ -111,7 +108,7 @@ app.Get("/", func(c fiber.Ctx) error {
 })
 ```
 
-A custom key is stored with `\`, `|` and `:` escaped as `\\`, `\p` and `\c`, so client text it copies, such as the `X-Tenant-ID` above, cannot spell the key of another entry's `Vary` variant.
+A custom `KeyGenerator` key is stored with `\`, `|` and `:` escaped as `\\`, `\p` and `\c`, so client text it copies cannot spell the key of another entry's `Vary` variant. Inside your own key, though, keeping the parts apart is up to you: a key built as `c.Host() + c.OriginalURL()` lets a forwarded host such as `example.com/admin`, sent through a trusted proxy that passes `X-Forwarded-Host` on, spell the key of the page at `/admin/...`. Escape each part, for example with `url.PathEscape`, or stay with the default key and `KeyHeaders`.
 
 Use `CacheInvalidator` to invalidate entries programmatically:
 
