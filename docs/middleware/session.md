@@ -91,6 +91,12 @@ app.Use(session.New())
 // Use in handlers
 app.Post("/login", func(c fiber.Ctx) error {
     sess := session.FromContext(c)
+    // Validate the user's credentials first...
+
+    // Give the session a new ID at login, to prevent session fixation
+    if err := sess.Regenerate(); err != nil {
+        return err
+    }
 
     // Session is automatically saved when handler returns
     sess.Set("user_id", 123)
@@ -377,7 +383,7 @@ extractors.FromAuthHeader("Bearer")
 // Form data
 extractors.FromForm("session_id")
 
-// URL query parameter
+// URL query parameter (puts the ID in logs and browser history: avoid it for sessions)
 extractors.FromQuery("session_id")
 
 // URL path parameter
@@ -397,7 +403,6 @@ app.Use(session.New(session.Config{
     Extractor: extractors.Chain(
         extractors.FromCookie("session_id"),    // Try cookie first
         extractors.FromHeader("X-Session-ID"),  // Then header
-        extractors.FromQuery("session_id"),     // Finally query
     ),
 }))
 ```
@@ -411,7 +416,7 @@ Only cookie and non-Authorization header extractors contribute to response setti
 - Only Header (non-Auth) extractors: only header is set
 - Any mix that includes Authorization/Query/Form/Param/Custom: those sources are read-only
 
-These rules describe a request that carries no session ID, for example a first visit. For an existing session, the ID is written back only through the extractor that supplied it, and only when that extractor is a cookie or a non-Authorization header. An ID that arrived through a read-only source (Authorization header, Query, Form, Param, or Custom) is never copied into a cookie or header, which prevents session fixation. When the middleware issues a new ID for a request that carried one, because `Regenerate()` or `Reset()` was called or because the supplied ID is not in the storage, the new ID goes back through the same cookie or header, or through every cookie and header extractor of the chain when the old ID came from a read-only source.
+These rules describe a request that carries no session ID, for example a first visit. For an existing session, the ID is written back only through the extractor that supplied it, and only when that extractor is a cookie or a non-Authorization header. An ID that arrived through a read-only source (Authorization header, Query, Form, Param, or Custom) is never copied into a cookie or header, so it is not planted in the browser. A request that names an existing ID that way still uses that session, so call `Regenerate()` at login whatever the extractor. When the middleware issues a new ID for a request that carried one, because `Regenerate()` or `Reset()` was called or because the supplied ID is not in the storage, the new ID goes back through the same cookie or header, or through every cookie and header extractor of the chain when the old ID came from a read-only source.
 
 ```go
 // This will set both cookie and header in response
@@ -1158,7 +1163,6 @@ func main() {
         Extractor: extractors.Chain(
             extractors.FromCookie("session_id"),    // 1st: Cookie (web)
             extractors.FromHeader("X-Session-ID"),  // 2nd: Header (API)
-            extractors.FromQuery("session_id"),     // 3rd: Query (fallback)
         ),
     }))
 
