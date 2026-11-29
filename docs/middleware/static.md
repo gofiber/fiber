@@ -143,7 +143,7 @@ app.Get("/assets*", static.New("./dist", static.Config{
 
 With `Compress`, a file that has a compressed copy next to it under the suffix of the requested encoding, such as `app.js.gz` for `app.js`, is served from that copy instead of being compressed again. Only a missing copy is compressed and written next to the file.
 
-- The suffixes are set on the app with `CompressedFileSuffixes`, not on the middleware. Set `gzip`, `br` and `zstd`, each to a different suffix: with one missing, the whole map is ignored, and copies are read and written under `.fasthttp.gz`, `.fasthttp.br` and `.fasthttp.zst`.
+- The suffixes are set on the app with `CompressedFileSuffixes`, not on the middleware. Entries you leave out or set to `""` fall back to Fiber's defaults (`.fiber.gz`, `.fiber.br`, `.fiber.zst`); the three suffixes must be different, or `fiber.New` panics.
 - A copy whose original was modified a second or more after it counts as stale and is overwritten with a new one, so compress the files after the build writes them.
 - Without `Compress`, the original is served and the copies are not used.
 

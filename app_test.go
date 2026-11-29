@@ -1227,6 +1227,55 @@ func Test_App_Config_DefaultBufferSizes(t *testing.T) {
 	require.Equal(t, DefaultWriteBufferSize, app.Config().WriteBufferSize)
 }
 
+func Test_App_Config_CompressedFileSuffixes(t *testing.T) {
+	t.Parallel()
+	defaults := map[string]string{"gzip": ".fiber.gz", "br": ".fiber.br", "zstd": ".fiber.zst"}
+	for _, tc := range []struct {
+		configured map[string]string
+		want       map[string]string
+		name       string
+	}{
+		{name: "defaults", want: defaults},
+		{
+			name:       "partial",
+			configured: map[string]string{"gzip": ".gz"},
+			want:       map[string]string{"gzip": ".gz", "br": ".fiber.br", "zstd": ".fiber.zst"},
+		},
+		{name: "empty", configured: map[string]string{"gzip": ""}, want: defaults},
+		{
+			name:       "full",
+			configured: map[string]string{"gzip": ".gz", "br": ".br", "zstd": ".zst"},
+			want:       map[string]string{"gzip": ".gz", "br": ".br", "zstd": ".zst"},
+		},
+		{
+			name:       "extra key",
+			configured: map[string]string{"gzip": ".gz", "deflate": ".deflate"},
+			want:       map[string]string{"gzip": ".gz", "deflate": ".deflate", "br": ".fiber.br", "zstd": ".fiber.zst"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := New(Config{CompressedFileSuffixes: tc.configured})
+			require.Equal(t, tc.want, app.Config().CompressedFileSuffixes)
+		})
+	}
+}
+
+func Test_App_Config_CompressedFileSuffixes_CopiesMap(t *testing.T) {
+	t.Parallel()
+	configured := map[string]string{"gzip": ".gz"}
+	app := New(Config{CompressedFileSuffixes: configured})
+	configured["gzip"] = ".changed"
+	require.Equal(t, ".gz", app.Config().CompressedFileSuffixes["gzip"])
+}
+
+func Test_App_Config_CompressedFileSuffixes_Duplicate(t *testing.T) {
+	t.Parallel()
+	require.PanicsWithValue(t, `fiber: CompressedFileSuffixes for "gzip" and "br" are both ".gz"; the gzip, br and zstd suffixes must be different`, func() {
+		New(Config{CompressedFileSuffixes: map[string]string{"gzip": ".gz", "br": ".gz"}})
+	})
+}
+
 func Test_App_GetString(t *testing.T) {
 	t.Parallel()
 	heap := string([]byte("fiber"))

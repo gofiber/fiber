@@ -353,6 +353,8 @@ type Config struct { //nolint:govet // Aligning the struct fields is not necessa
 
 	// CompressedFileSuffixes adds suffix to the original file name and
 	// tries saving the resulting compressed file under the new file name.
+	// Missing or empty entries fall back to the defaults; the gzip, br and
+	// zstd suffixes must be different, or New panics.
 	//
 	// Default: map[string]string{"gzip": ".fiber.gz", "br": ".fiber.br", "zstd": ".fiber.zst"}
 	CompressedFileSuffixes map[string]string `json:"compressed_file_suffixes"`
@@ -731,6 +733,32 @@ func asFiberError(err error) (*Error, bool) {
 	return target, matched
 }
 
+// normalizeCompressedFileSuffixes fills the suffixes fasthttp needs from
+// Fiber's defaults and rejects duplicates. fasthttp silently replaces a map
+// that misses gzip, br or zstd, or repeats a suffix, with its global
+// defaults, which turns a partial configuration into a no-op.
+func normalizeCompressedFileSuffixes(configured map[string]string) map[string]string {
+	suffixes := map[string]string{
+		"gzip": ".fiber.gz",
+		"br":   ".fiber.br",
+		"zstd": ".fiber.zst",
+	}
+	for encoding, suffix := range configured {
+		if suffix != "" {
+			suffixes[encoding] = suffix
+		}
+	}
+	seen := make(map[string]string, 3)
+	for _, encoding := range []string{"gzip", "br", "zstd"} {
+		suffix := suffixes[encoding]
+		if first, ok := seen[suffix]; ok {
+			panic(fmt.Sprintf("fiber: CompressedFileSuffixes for %q and %q are both %q; the gzip, br and zstd suffixes must be different", first, encoding, suffix))
+		}
+		seen[suffix] = encoding
+	}
+	return suffixes
+}
+
 // New creates a new Fiber named instance.
 //
 //	app := fiber.New()
@@ -797,13 +825,7 @@ func New(config ...Config) *App {
 	if app.config.WriteBufferSize <= 0 {
 		app.config.WriteBufferSize = DefaultWriteBufferSize
 	}
-	if app.config.CompressedFileSuffixes == nil {
-		app.config.CompressedFileSuffixes = map[string]string{
-			"gzip": ".fiber.gz",
-			"br":   ".fiber.br",
-			"zstd": ".fiber.zst",
-		}
-	}
+	app.config.CompressedFileSuffixes = normalizeCompressedFileSuffixes(app.config.CompressedFileSuffixes)
 
 	if app.config.Immutable {
 		app.toString = toStringImmutable
