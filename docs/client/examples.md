@@ -172,10 +172,14 @@ import (
 
 func main() {
     hc := &fasthttp.HostClient{
-        Addr:              "api.internal:443",
-        IsTLS:             true,
-        MaxConnDuration:   30 * time.Second,
+        Addr:                "api.internal:443",
+        IsTLS:               true,
+        MaxConnDuration:     30 * time.Second,
         MaxIdleConnDuration: 10 * time.Second,
+        // fasthttp sets no timeouts and no body size limit by default
+        ReadTimeout:         5 * time.Second,
+        WriteTimeout:        5 * time.Second,
+        MaxResponseBodySize: 10 << 20, // 10 MiB
     }
 
     cc := client.NewWithHostClient(hc)
@@ -212,6 +216,8 @@ func main() {
     }
 
     cc := client.NewWithLBClient(lb)
+    // fasthttp leaves the body size unlimited; this sets it on every host client
+    cc.SetMaxResponseBodySize(10 << 20) // 10 MiB
 
     // Per-request overrides such as redirects, retries, TLS, and proxy dialers
     // are shared across every host client managed by the load balancer.

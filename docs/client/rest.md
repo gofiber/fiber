@@ -531,16 +531,16 @@ if err != nil {
 }
 defer resp.Close()
 
-reader := bufio.NewReader(resp.BodyStream())
-for {
-    line, err := reader.ReadString('\n')
-    if err == io.EOF {
-        break
-    }
-    if err != nil {
-        panic(err)
-    }
-    fmt.Print(line) // Process SSE event
+// A streamed body is not held to MaxResponseBodySize, so cap what one line
+// may buffer: a server that never sends a newline would otherwise grow it
+// without limit
+scanner := bufio.NewScanner(resp.BodyStream())
+scanner.Buffer(make([]byte, 0, 64*1024), 1<<20) // 1 MiB per line
+for scanner.Scan() {
+    fmt.Println(scanner.Text()) // Process SSE line
+}
+if err := scanner.Err(); err != nil { // bufio.ErrTooLong past the cap
+    panic(err)
 }
 ```
 
@@ -594,7 +594,7 @@ func (c *Client) BaseURL() string
 
 ### SetBaseURL
 
-Sets a base URL prefix for all requests made by the client. A request URL that already carries an `http://` or `https://` scheme, in any letter case, is used as-is; any other URL is appended to the base URL. If the result still has no `http://` or `https://` scheme, the request fails with `ErrURLFormat`.
+Sets a base URL prefix for all requests made by the client. A request URL that already carries an `http://` or `https://` scheme, in any letter case, is used as-is; any other URL is appended to the base URL. If the result still has no `http://` or `https://` scheme, the request fails with `ErrURLFormat`. The two are joined as text, so the base URL does not confine a request URL taken from untrusted input: an absolute URL replaces it, and after a base without a trailing `/`, such as `https://api.example.com`, a URL like `@other.example/x` sends the request to `other.example`.
 
 ```go title="Signature"
 func (c *Client) SetBaseURL(url string) *Client
