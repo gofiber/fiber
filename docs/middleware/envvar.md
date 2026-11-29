@@ -41,6 +41,10 @@ app.Use("/expose/envvars", envvar.New(
 Mount the middleware on a path; it cannot be used without one.
 :::
 
+:::caution
+The path serves the listed variables to anyone who can reach it. List no secrets in `ExportVars`, and put authentication in front of the path, registered first, as in `app.Use("/expose/envvars", basicauth.New(basicauth.Config{Users: admins}))`.
+:::
+
 Only `GET` and `HEAD` requests are served. Any other method receives `405 Method Not Allowed` with an `Allow: GET, HEAD` header.
 
 ## Response
