@@ -14,6 +14,8 @@ copy the data you need to keep. The [**`Immutable`**](./ctx.md) setting does not
 bound values. [Read more...](../#zero-allocation)
 :::
 
+The examples print bound strings with `%q`: a value from the request can carry line breaks and terminal escape sequences, which printed as they are could forge log lines.
+
 ## Binders
 
 - [All](#all)
@@ -148,8 +150,8 @@ app.Post("/", func(c fiber.Ctx) error {
         return err
     }
 
-    log.Println(p.Name) // john
-    log.Println(p.Email) // john@doe.com
+    log.Printf("%q", p.Name)  // "john"
+    log.Printf("%q", p.Email) // "john@doe.com"
 
     // ...
 })
@@ -200,8 +202,8 @@ app.Post("/", func(c fiber.Ctx) error {
         return err
     }
 
-    log.Println(p.Name) // john
-    log.Println(p.Email) // john@doe.com
+    log.Printf("%q", p.Name)  // "john"
+    log.Printf("%q", p.Email) // "john@doe.com"
 
     // ...
 })
@@ -236,8 +238,8 @@ app.Post("/", func(c fiber.Ctx) error {
         return err
     }
 
-    log.Println(p.Name) // john
-    log.Println(p.Email) // john@doe.com
+    log.Printf("%q", p.Name)  // "john"
+    log.Printf("%q", p.Email) // "john@doe.com"
 
     // ...
 })
@@ -274,9 +276,9 @@ app.Post("/", func(c fiber.Ctx) error {
         return fiber.NewError(fiber.StatusBadRequest, "avatar is required")
     }
 
-    log.Println(p.Name) // john
-    log.Println(p.Email) // john@doe.com
-    log.Println(p.Avatar.Filename) // file.txt
+    log.Printf("%q", p.Name)            // "john"
+    log.Printf("%q", p.Email)           // "john@doe.com"
+    log.Printf("%q", p.Avatar.Filename) // "file.txt"
 
     // ...
 })
@@ -408,8 +410,8 @@ app.Post("/", func(c fiber.Ctx) error {
         return err
     }
 
-    log.Println(p.Name) // john
-    log.Println(p.Email) // john@doe.com
+    log.Printf("%q", p.Name)  // "john"
+    log.Printf("%q", p.Email) // "john@doe.com"
 
     // ...
 })
@@ -448,8 +450,8 @@ app.Post("/", func(c fiber.Ctx) error {
         return err
     }
 
-    log.Println(p.Name) // john
-    log.Println(p.Email) // john@doe.com
+    log.Printf("%q", p.Name)  // "john"
+    log.Printf("%q", p.Email) // "john@doe.com"
 
     // ...
 })
@@ -485,8 +487,8 @@ app.Post("/", func(c fiber.Ctx) error {
         return err
     }
 
-    log.Println(p.Name) // john
-    log.Println(p.Email) // john@doe.com
+    log.Printf("%q", p.Name)  // "john"
+    log.Printf("%q", p.Email) // "john@doe.com"
 
     // ...
 })
@@ -521,9 +523,9 @@ app.Get("/", func(c fiber.Ctx) error {
         return err
     }
 
-    log.Println(p.Name)  // Joseph
-    log.Println(p.Age)   // 23
-    log.Println(p.Job)   // true
+    log.Printf("%q", p.Name) // "Joseph"
+    log.Println(p.Age)       // 23
+    log.Println(p.Job)       // true
 })
 ```
 
@@ -558,12 +560,12 @@ app.Get("/", func(c fiber.Ctx) error {
         return err
     }
 
-    log.Println(p.Name)     // john
-    log.Println(p.Email)    // john@doe.com
+    log.Printf("%q", p.Name)  // "john"
+    log.Printf("%q", p.Email) // "john@doe.com"
     // Depending on fiber.Config{EnableSplittingOnParsers: false} - default
-    log.Println(p.Products) // ["shoe,hat"]
+    log.Printf("%q", p.Products) // ["shoe,hat"]
     // With fiber.Config{EnableSplittingOnParsers: true}
-    // log.Println(p.Products) // ["shoe", "hat"]
+    // log.Printf("%q", p.Products) // ["shoe" "hat"]
 
     // ...
 })
@@ -600,12 +602,12 @@ app.Get("/", func(c fiber.Ctx) error {
         return err
     }
 
-    log.Println(p.Name)     // john
-    log.Println(p.Email)    // john@doe.com
+    log.Printf("%q", p.Name)  // "john"
+    log.Printf("%q", p.Email) // "john@doe.com"
     // Depending on fiber.Config{EnableSplittingOnParsers: false} - default
-    log.Println(p.Products) // ["shoe,hat"]
+    log.Printf("%q", p.Products) // ["shoe,hat"]
     // With fiber.Config{EnableSplittingOnParsers: true}
-    // log.Println(p.Products) // ["shoe", "hat"]
+    // log.Printf("%q", p.Products) // ["shoe" "hat"]
 
     // ...
 })
@@ -834,12 +836,12 @@ app.Get("/", func(c fiber.Ctx) error {
         return err
     }
 
-    log.Println(p.Name)     // john
-    log.Println(p.Email)    // john@doe.com
+    log.Printf("%q", p.Name)  // "john"
+    log.Printf("%q", p.Email) // "john@doe.com"
     // Depending on fiber.Config{EnableSplittingOnParsers: false} - default
-    log.Println(p.Products) // ["shoe,hat"]
+    log.Printf("%q", p.Products) // ["shoe,hat"]
     // With fiber.Config{EnableSplittingOnParsers: true}
-    // log.Println(p.Products) // ["shoe", "hat"]
+    // log.Printf("%q", p.Products) // ["shoe" "hat"]
 
     // ...
     return nil
@@ -1307,9 +1309,9 @@ app.Get("/", func(c fiber.Ctx) error {
         return err
     }
 
-    log.Println(p.Name)     // john
-    log.Println(p.Email)    // john@doe.com
-    log.Println(p.Products) // ["shoe", "hat"]
+    log.Printf("%q", p.Name)     // "john"
+    log.Printf("%q", p.Email)    // "john@doe.com"
+    log.Printf("%q", p.Products) // ["shoe" "hat"]
 
     // ...
 })

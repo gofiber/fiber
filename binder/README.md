@@ -45,8 +45,8 @@ app.Post("/", func(c fiber.Ctx) error {
         return err
     }
 
-    log.Println(p.Name) // Output: john
-    log.Println(p.Email) // Output: john@doe.com
+    log.Printf("%q", p.Name)  // Output: "john"
+    log.Printf("%q", p.Email) // Output: "john@doe.com"
 
     // Additional logic...
 })
@@ -80,9 +80,9 @@ app.Get("/", func(c fiber.Ctx) error {
         return err
     }
 
-    log.Println(params["name"])     // Output: [john]
-    log.Println(params["email"])    // Output: [john@doe.com]
-    log.Println(params["products"]) // Output: [shoe hat]
+    log.Printf("%q", params["name"])     // Output: ["john"]
+    log.Printf("%q", params["email"])    // Output: ["john@doe.com"]
+    log.Printf("%q", params["products"]) // Output: ["shoe" "hat"]
 
     // Additional logic...
     return nil

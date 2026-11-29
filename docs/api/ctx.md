@@ -176,7 +176,7 @@ Returns the route that will handle this request, without advancing the handler c
 Returns `nil` when no endpoint will run: on `404` and `405`, and while the error handler replays the chain for a request rejected at the protocol level, such as one over `BodyLimit`. It also returns `nil` when only handlers registered with `Use` will answer, such as the [static](../middleware/static.md) middleware or a [proxy](../middleware/proxy.md) `Balancer`, because those are not endpoints.
 
 :::caution
-Don't use `Endpoint` to pick the requests an access check runs for. A guard that calls `c.Next()` on `nil`, or that only checks routes it recognizes, lets through every request that no endpoint answers: with `app.Use("/admin", static.New("./admin-files"))`, a check on `route.Path` never sees the files under `/admin`. Register the guard on the path it protects instead, as in `app.Use("/admin", requireAdmin)` or `app.Group("/admin", requireAdmin)`, so the router runs it for every handler under that path.
+Don't use `Endpoint` to pick the requests an access check runs for. A guard that calls `c.Next()` on `nil`, or that only checks routes it recognizes, lets through every request that no endpoint answers: with `app.Use("/admin", static.New("./admin-files"))`, a check on `route.Path` never sees the files under `/admin`. Register the guard on the path it protects instead, as in `app.Use("/admin", requireAdmin)` or `app.Group("/admin", requireAdmin)`, and before the handlers it protects, since handlers run in the order they were registered: then the router runs it for every handler under that path.
 :::
 
 ```go title="Signature"
@@ -2240,7 +2240,7 @@ app.Post("/", func(c fiber.Ctx) error {
 
     // Loop through files:
     for _, file := range files {
-      fmt.Println(file.Filename, file.Size, file.Header.Get("Content-Type"))
+      fmt.Printf("%q %d %q\n", file.Filename, file.Size, file.Header.Get("Content-Type"))
       // => "tutorial.pdf" 360641 "application/pdf"
 
       // Save the files to disk under names the server picks (see SaveFile).
@@ -2676,7 +2676,7 @@ app.Post("/", func(c fiber.Ctx) error {
 
   // Loop through files:
   for _, file := range files {
-    fmt.Println(file.Filename, file.Size, file.Header.Get("Content-Type"))
+    fmt.Printf("%q %d %q\n", file.Filename, file.Size, file.Header.Get("Content-Type"))
     // => "tutorial.pdf" 360641 "application/pdf"
 
     // Save the files to disk under names the server picks. The ./uploads
@@ -2702,6 +2702,9 @@ func (c fiber.Ctx) SaveFileToStorage(fileheader *multipart.FileHeader, path stri
 ```
 
 ```go title="Example"
+// An in-memory store keeps every upload until the process exits, since
+// SaveFileToStorage stores without expiration: use it for tests, and an
+// external storage with a quota or eviction for real uploads
 storage := memory.New()
 
 app.Post("/", func(c fiber.Ctx) error {
@@ -2718,7 +2721,7 @@ app.Post("/", func(c fiber.Ctx) error {
 
   // Loop through files:
   for _, file := range files {
-    fmt.Println(file.Filename, file.Size, file.Header.Get("Content-Type"))
+    fmt.Printf("%q %d %q\n", file.Filename, file.Size, file.Header.Get("Content-Type"))
     // => "tutorial.pdf" 360641 "application/pdf"
 
     // Save the files to storage under keys the server picks: a key built from
@@ -3177,7 +3180,7 @@ app.Get("/set", func(c fiber.Ctx) error {
     // ...
 })
 
-app.Get("/delete", func(c fiber.Ctx) error {
+app.Post("/delete", func(c fiber.Ctx) error { // POST: a GET that changes state can be triggered by a link
     c.Cookie(&fiber.Cookie{
         Name:     "token",
         Expires:  fasthttp.CookieExpireDelete, // Use fasthttp's built-in constant
@@ -3193,7 +3196,7 @@ app.Get("/delete", func(c fiber.Ctx) error {
 You can also use `c.Cookie()` to expire cookies with specific `Path` or `Domain` attributes:
 
 ```go title="Example"
-app.Get("/logout", func(c fiber.Ctx) error {
+app.Post("/logout", func(c fiber.Ctx) error { // POST: a GET that changes state can be triggered by a link
     // Expire a cookie with path and domain
     c.Cookie(&fiber.Cookie{
         Name:    "token",

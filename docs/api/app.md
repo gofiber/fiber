@@ -251,7 +251,7 @@ The pattern can contain parameters prefixed with `:`. Use [`DomainParam`](#domai
 
 Groups offer `Domain` too: `api.Domain("api.example.com")` keeps the group prefix and adds the host filter.
 
-`Domain` routes on the hostname the client sends, so it is not access control: any client can send `Host: admin.example.com`. Put authentication in front of a domain's routes, as the `admin` middleware in the example below would, like any other route.
+`Domain` routes on the hostname the client sends, so it is not access control: any client can send `Host: admin.example.com`. Put authentication in front of a domain's routes as you would for any other route; in the example below it belongs in the `admin.Use` middleware, which only sets a header there.
 
 Routes for one path registered through different `Domain` patterns stay separate routes, each with its own name and automatic `HEAD` route, even when they are registered one after another; [`c.Endpoint()`](./ctx.md#endpoint) reports a `Domain` route only for a hostname its pattern matches.
 

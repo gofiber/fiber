@@ -710,6 +710,7 @@ package main
 
 import (
     "fmt"
+    "sync/atomic"
 
     "github.com/gofiber/fiber/v3"
 )
@@ -717,13 +718,13 @@ import (
 func main() {
     app := fiber.New()
 
-    // Initialize state with a counter.
-    app.State().Set("requestCount", 0)
+    // Initialize state with a counter. Store an atomic counter rather than an
+    // int: a Get followed by a Set loses the increments of concurrent requests
+    app.State().Set("requestCount", new(atomic.Int64))
 
     // Middleware: Increase counter for every request.
     app.Use(func(c fiber.Ctx) error {
-        count, _ := c.App().State().GetInt("requestCount")
-        app.State().Set("requestCount", count+1)
+        fiber.MustGetState[*atomic.Int64](c.App().State(), "requestCount").Add(1)
         return c.Next()
     })
 
@@ -732,7 +733,7 @@ func main() {
     })
 
     app.Get("/stats", func(c fiber.Ctx) error {
-        count, _ := c.App().State().Get("requestCount")
+        count := fiber.MustGetState[*atomic.Int64](c.App().State(), "requestCount").Load()
         return c.SendString(fmt.Sprintf("Total requests: %d", count))
     })
 

@@ -55,21 +55,22 @@ Under [`StreamRequestBody`](../../api/fiber.md#streamrequestbody) they get the b
 They get the same routed-path handling as the `net/http` handlers: `ctx.Path()` is the path the router matched, `c.Path()`, not fasthttp's own reading of the request line, so `/admin%2Fx`, `//admin/x` and `/public/..%2Fadmin/x` do not reach them as `/admin/x`. A routed path that is not handed on in this way is answered with `404 Not Found`, as for the `net/http` types, and so is a path spelled other than `net/http` would write it back, such as `/R%26D/x` for `/R&D/x` (see [the adaptor notes](../../middleware/adaptor.md#notes-and-limitations)). A `%` that begins no escape is handed on as `%25`, not refused: fasthttp decodes `/100%` and `/100%25` into one path for the handler, as it does without Fiber. The original request line is put back once the handler returned, so `c.OriginalURL()` in a middleware that runs afterwards is unchanged. It is left as the handler read it when the response is a body stream or hijacked, since a `net/http` handler adapted with `fasthttpadaptor` keeps reading the request from its own goroutine then, and when `fasthttp.TimeoutHandler` or the [timeout middleware](../../middleware/timeout.md) gave up on the handler, which may still read the request. The target of an `OPTIONS *` request and of a `CONNECT host:port` request holds no path, and reaches them as sent.
 
 ```go title="Examples"
-// Reuse an existing net/http handler without manual adaptation
-httpHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-    w.WriteHeader(http.StatusNoContent)
-})
-
-app.Get("/foo", httpHandler)
-
 // Align with Express-style handlers using fiber.Req and fiber.Res helpers (works
-// for middleware and routes alike)
+// for middleware and routes alike). Register middleware before the routes it
+// should run for: handlers run in order
 app.Use(func(req fiber.Req, res fiber.Res, next func() error) error {
     if req.IP() == "192.168.1.254" {
         return res.SendStatus(fiber.StatusForbidden)
     }
     return next()
 })
+
+// Reuse an existing net/http handler without manual adaptation
+httpHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+    w.WriteHeader(http.StatusNoContent)
+})
+
+app.Get("/foo", httpHandler)
 
 app.Get("/express", func(req fiber.Req, res fiber.Res) error {
     return res.SendString("Hello from Express-style handlers!")
