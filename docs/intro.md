@@ -166,7 +166,7 @@ func handler(c fiber.Ctx) error {
 }
 ```
 
-Alternatively, you can enable the `Immutable` setting. This makes all values returned from the context immutable, allowing you to persist them anywhere, at the cost of some performance:
+Alternatively, you can enable the `Immutable` setting. This makes all values returned from the context immutable, allowing you to persist them anywhere, at the cost of some performance. It does not cover the values [`c.Bind()`](./api/bind.md) writes into a struct or map, so copy those before you keep them:
 
 ```go
 app := fiber.New(fiber.Config{

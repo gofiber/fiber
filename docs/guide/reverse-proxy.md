@@ -194,7 +194,7 @@ For an untrusted peer Fiber ignores these headers and uses the connection itself
 
 ### Testing Your Configuration
 
-You can verify your configuration is working:
+You can verify your configuration is working with a temporary route. Remove it once you are done, or keep it off the public listener: it shows anyone who asks the proxy's address and whether forwarded headers are trusted.
 
 ```go
 app.Get("/debug", func(c fiber.Ctx) error {

@@ -222,11 +222,11 @@ app.Use(keyauth.New(keyauth.Config{
 ### Fallback Chains
 
 ```go
-// Try multiple sources in order
+// Try multiple sources in order. Leave the query string out of a chain that
+// carries a credential: see Leaky URLs below
 tokenExtractor := extractors.Chain(
     extractors.FromHeader("Middleware-Key"),  // Try header first
     extractors.FromCookie("middleware_key"),  // Then cookie
-    extractors.FromQuery("middleware_key"),   // Finally query param
 )
 
 app.Use(keyauth.New(keyauth.Config{
@@ -258,7 +258,6 @@ app.Use(keyauth.New(keyauth.Config{
     Extractor: extractors.Chain(
         extractors.FromAuthHeader("Bearer"),  // Secure first
         extractors.FromHeader("X-API-Key"),   // Then custom header
-        extractors.FromQuery("api_key"),      // Least secure last
     ),
     Validator: validateAPIKey,
 }))
@@ -342,15 +341,14 @@ Different extraction sources have different security properties and use cases:
 When using multiple sources, order them by your security preferences:
 
 ```go
-// Example: Prefer headers, fall back to cookies, then query
+// Example: Prefer headers, fall back to cookies
 extractors.Chain(
     extractors.FromAuthHeader("Bearer"),    // Standard auth
     extractors.FromCookie("auth_token"),    // Secure storage
-    extractors.FromQuery("token"),          // Public fallback
 )
 ```
 
-The "best" source depends on your specific use case, security requirements, and application architecture.
+The "best" source depends on your specific use case, security requirements, and application architecture. A chain accepts a value from whichever of its sources has one, so a credential chain is only as safe as its weakest source: a query string fallback puts the credential in the URL whenever a client uses it (see [Leaky URLs](#leaky-urls)).
 
 ### Common Security Issues
 

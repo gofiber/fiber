@@ -39,6 +39,7 @@ import (
     "log"
     "slices"
     "strconv"
+    "strings"
     "sync"
     "sync/atomic"
 
@@ -136,7 +137,9 @@ func main() {
         if err := c.Bind().Body(&body); err != nil {
             return fiber.NewError(fiber.StatusBadRequest, "invalid body")
         }
-        return c.Status(fiber.StatusCreated).JSON(s.create(body.Name))
+        // Copy before storing: a bound string can point into the request
+        // buffers, which the next request overwrites (see Notes)
+        return c.Status(fiber.StatusCreated).JSON(s.create(strings.Clone(body.Name)))
     })
 
     app.Get("/items/:id", func(c fiber.Ctx) error {
@@ -162,7 +165,7 @@ func main() {
         if err := c.Bind().Body(&body); err != nil {
             return fiber.NewError(fiber.StatusBadRequest, "invalid body")
         }
-        it, ok := s.update(id, body.Name)
+        it, ok := s.update(id, strings.Clone(body.Name))
         if !ok {
             return fiber.NewError(fiber.StatusNotFound, "not found")
         }
@@ -250,6 +253,12 @@ curl -sS -w '\n%{http_code}\n' http://localhost:3000/items/1
 ## Notes
 
 - The store uses a `sync.Mutex` so it is safe to call from multiple handlers.
+- The handlers store `strings.Clone(body.Name)`, not `body.Name`. The client
+  picks the binder with its `Content-Type`, and a form body binds strings that
+  point into the request buffers, which later requests overwrite: the stored
+  item would change to whatever another client sent.
+  [`Immutable`](../api/fiber.md#immutable) does not cover bound values, see
+  [Bind](../api/bind.md).
 - The handlers accept any name, including an empty one. See
   [Validation](./validation.md) for rejecting bad input.
 - Store `false` in `ready` while shutting down so a load balancer drains this
