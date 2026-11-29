@@ -216,8 +216,8 @@ app.Post("/login", func(c fiber.Ctx) error {
     email := c.FormValue("email")
     password := c.FormValue("password")
 
-    // Simple credential validation (use proper authentication in production)
-    if email == "admin@example.com" && password == "secret" {
+    // Look up the user's stored password hash and compare in constant time
+    if checkCredentials(email, password) {
         // Important: Regenerate the session ID to prevent fixation
         // This changes the session ID while preserving existing data
         if err := sess.Regenerate(); err != nil {
@@ -1061,10 +1061,10 @@ func main() {
     app.Post("/login", func(c fiber.Ctx) error {
         sess := session.FromContext(c)
 
-        // Simple validation (implement proper authentication)
+        // Look up the user's stored password hash and compare in constant time
         email := c.FormValue("email")
         password := c.FormValue("password")
-        if email != "user@example.com" || password != "password" {
+        if !checkCredentials(email, password) {
             return c.Status(401).JSON(fiber.Map{"error": "Invalid credentials"})
         }
 
@@ -1097,7 +1097,7 @@ func main() {
 
 // Helper functions (implement these properly in production)
 func isValidUser(email, password string) bool {
-    return email == "user@example.com" && password == "password"
+    return checkCredentials(email, password) // look up a stored hash, compare in constant time
 }
 
 func getUserID(email string) int {
