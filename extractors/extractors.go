@@ -698,8 +698,8 @@ func FromHeader(header string) Extractor {
 //
 // Example:
 //
-//	extractor := FromQuery("token")
-//	// URL: /api/data?token=abc123&format=json -> Output: "abc123"
+//	extractor := FromQuery("page")
+//	// URL: /api/data?page=2&format=json -> Output: "2"
 //	// URL: /api/data?format=json -> Output: ErrNotFound
 func FromQuery(param string) Extractor {
 	fn := func(c fiber.Ctx) (string, error) {

@@ -312,13 +312,19 @@ func (app *App) Listener(ln net.Listener, config ...ListenConfig) error
 ```
 
 ```go title="Examples"
-ln, _ := net.Listen("tcp", ":3000")
+ln, err := net.Listen("tcp", ":3000")
+if err != nil {
+    log.Fatal(err)
+}
 
-cer, _:= tls.LoadX509KeyPair("server.crt", "server.key")
+cer, err := tls.LoadX509KeyPair("server.crt", "server.key")
+if err != nil {
+    log.Fatal(err)
+}
 
 ln = tls.NewListener(ln, &tls.Config{Certificates: []tls.Certificate{cer}})
 
-app.Listener(ln)
+log.Fatal(app.Listener(ln))
 ```
 
 `Listener` serves the listener exactly as supplied. It ignores the TLS fields of the `ListenConfig` (`CertFile`, `CertKeyFile`, `CertClientFile`, `TLSConfig`, `TLSConfigFunc`, `AutoCertManager` and `TLSMinVersion`), `EnablePrefork` and `ListenerAddrFunc`, and it logs a warning when it is given a TLS field or `EnablePrefork`. To serve TLS, wrap the listener with `tls.NewListener` as above; to require client certificates, give that `tls.Config` a `ClientAuth` Require mode and the `ClientCAs` to verify against. `GracefulContext`, `ShutdownTimeout`, `BeforeServeFunc`, `DisableStartupMessage` and `EnablePrintRoutes` work as they do for `Listen`.

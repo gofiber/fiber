@@ -1059,6 +1059,7 @@ package main
 
 import (
     "log"
+    "os"
 
     "github.com/gofiber/fiber/v3"
 )
@@ -1066,18 +1067,22 @@ import (
 func main() {
     app := fiber.New()
 
-    app.Get("/", func(c fiber.Ctx) error {
-        return c.SendStatus(fiber.StatusOK)
-    })
+    // Development only: a route that changes the routes must not be reachable
+    // by clients in production, and rebuilding the tree is not safe while
+    // other requests are served
+    if os.Getenv("APP_ENV") == "development" {
+        app.Get("/define", func(c fiber.Ctx) error {
+            // Define a new route dynamically
+            app.Get("/dynamically-defined", func(c fiber.Ctx) error {
+                return c.SendStatus(fiber.StatusOK)
+            })
 
-    // Define a new route later, for example from a plugin, and rebuild the
-    // route tree to register it. Do this while no request is being served,
-    // never from a request handler: any client could then change the routes,
-    // and a request routed during the rebuild reads the tree without a lock.
-    app.Get("/dynamically-defined", func(c fiber.Ctx) error {
-        return c.SendStatus(fiber.StatusOK)
-    })
-    app.RebuildTree()
+            // Rebuild the route tree to register the new route
+            app.RebuildTree()
+
+            return c.SendStatus(fiber.StatusOK)
+        })
+    }
 
     log.Fatal(app.Listen(":3000"))
 }
@@ -1099,6 +1104,7 @@ package main
 
 import (
     "log"
+    "os"
 
     "github.com/gofiber/fiber/v3"
 )
@@ -1106,18 +1112,27 @@ import (
 func main() {
     app := fiber.New()
 
-    app.Get("/api/feature", func(c fiber.Ctx) error {
-        return c.SendString("Testing feature-a")
-    })
-
-    // Swap the handler, for example to switch between two test setups. As with
-    // RebuildTree, do this while no request is being served, never from a
-    // request handler.
-    app.RemoveRoute("/api/feature", fiber.MethodGet)
-    app.Get("/api/feature", func(c fiber.Ctx) error {
-        return c.SendString("Testing feature-b")
-    })
-    app.RebuildTree()
+    // Development only, as for RebuildTree: these routes change the routes
+    if os.Getenv("APP_ENV") == "development" {
+        app.Get("/api/feature-a", func(c fiber.Ctx) error {
+            app.RemoveRoute("/api/feature", fiber.MethodGet)
+            // Redefine route
+            app.Get("/api/feature", func(c fiber.Ctx) error {
+                return c.SendString("Testing feature-a")
+            })
+            app.RebuildTree()
+            return c.SendStatus(fiber.StatusOK)
+        })
+        app.Get("/api/feature-b", func(c fiber.Ctx) error {
+            app.RemoveRoute("/api/feature", fiber.MethodGet)
+            // Redefine route
+            app.Get("/api/feature", func(c fiber.Ctx) error {
+                return c.SendString("Testing feature-b")
+            })
+            app.RebuildTree()
+            return c.SendStatus(fiber.StatusOK)
+        })
+    }
 
     log.Fatal(app.Listen(":3000"))
 }

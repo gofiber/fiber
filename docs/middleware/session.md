@@ -6,6 +6,10 @@ id: session
 
 The Session middleware adds session management to Fiber apps through the [Storage](https://github.com/gofiber/storage) package, which offers a unified interface for multiple databases. By default, sessions live in memory, but you can plug in any storage backend.
 
+:::caution
+The session cookie is neither `HttpOnly` nor `Secure` by default, and most examples on this page leave the cookie settings out to stay short. Before you use one, set `CookieHTTPOnly: true` and, over HTTPS, `CookieSecure: true`, as in [Production Configuration](#production-configuration).
+:::
+
 ## Table of Contents
 
 - [Quick Start](#quick-start)

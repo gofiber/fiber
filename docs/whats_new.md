@@ -1113,14 +1113,18 @@ type User struct {
 
 app.Post("/user/:id", func(c fiber.Ctx) error {
     var user User
-    if err := c.Bind().All(&user); err != nil {
+    if err := c.Bind().Body(&user); err != nil {
+        return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
+    }
+    // Bind the path last, so it overwrites an ID the body set
+    if err := c.Bind().URI(&user); err != nil {
         return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
     }
     return c.JSON(user)
 })
 ```
 
-In this example, `All` binds the route parameter and the request body to the `User` struct. The parameter comes first, so a body that sends `"id": 999` cannot replace the ID in the path. `Body` alone never reads a `uri` tag, and the body's `id` would fill `ID` through its Go name, letting the client pick which user the handler acts on.
+In this example, the `Bind` method binds the request body and then the route parameter to the `User` struct. `Body` never reads a `uri` tag, and a body that sends `"id": 999` fills `ID` through its Go name, which would let the client pick the user the handler acts on: binding the path last overwrites it. `All` is not enough on its own, since a later source fills a field that an earlier one left at its zero value, as `/user/0` does.
 
 </details>
 
@@ -2527,15 +2531,19 @@ For more details, refer to the [app documentation](./api/app.md#rebuildtree):
 #### Example Usage
 
 ```go
-// Define a new route later, for example from a plugin, while no request is
-// being served. Never do this from a request handler: any client could then
-// change the routes, and requests routed during the rebuild read the tree
-// without a lock.
-app.Get("/dynamically-defined", func(c fiber.Ctx) error {  // Adding a dynamically defined route
-    return c.SendStatus(http.StatusOK)
-})
+// Development only: register this route only where clients cannot reach it.
+// Rebuilding the tree is not safe while other requests are served.
+if os.Getenv("APP_ENV") == "development" {
+    app.Get("/define", func(c fiber.Ctx) error {  // Define a new route dynamically
+        app.Get("/dynamically-defined", func(c fiber.Ctx) error {  // Adding a dynamically defined route
+            return c.SendStatus(http.StatusOK)
+        })
 
-app.RebuildTree()  // Rebuild the route tree to register the new route
+        app.RebuildTree()  // Rebuild the route tree to register the new route
+
+        return c.SendStatus(http.StatusOK)
+    })
+}
 ```
 
 In this example, a new route is defined, and `RebuildTree()` is called to ensure the new route is registered and available.

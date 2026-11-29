@@ -374,7 +374,7 @@ app.Get("/gif", stripCredentials, proxy.Forward("https://i.imgur.com/IWaBepg.gif
 // Make a proxied request within a handler. Check a parameter before it goes
 // into the upstream path: Do passes ..%2F, ; and other escapes on as sent
 gifID := regexp.MustCompile(`^[A-Za-z0-9]{1,16}$`)
-app.Get("/:id", stripCredentials, func(c fiber.Ctx) error {
+app.Get("/gif/:id", stripCredentials, func(c fiber.Ctx) error {
     id := c.Params("id")
     if !gifID.MatchString(id) {
         return fiber.ErrNotFound
@@ -403,7 +403,7 @@ policy := proxy.DefaultSecurityPolicy()
 policy.RedirectSensitiveHeaders = []string{"X-Api-Key"}
 proxy.WithSecurityPolicy(policy)
 
-app.Get("/proxy", stripCredentials, func(c fiber.Ctx) error {
+app.Get("/items", stripCredentials, func(c fiber.Ctx) error {
     // Delete first, as for X-Real-IP above: Set replaces only one line of a
     // header the client sent twice (see there for DisableHeaderNormalizing)
     c.Request().Header.Del("X-Api-Key")
@@ -412,7 +412,7 @@ app.Get("/proxy", stripCredentials, func(c fiber.Ctx) error {
 })
 
 // Proxy requests and wait up to five seconds before timing out
-app.Get("/proxy", func(c fiber.Ctx) error {
+app.Get("/timeout", func(c fiber.Ctx) error {
     if err := proxy.DoTimeout(c, "http://localhost:3000", time.Second * 5); err != nil {
         return err
     }
@@ -422,7 +422,7 @@ app.Get("/proxy", func(c fiber.Ctx) error {
 })
 
 // Proxy requests with a deadline one minute from now
-app.Get("/proxy", func(c fiber.Ctx) error {
+app.Get("/deadline", func(c fiber.Ctx) error {
     if err := proxy.DoDeadline(c, "http://localhost", time.Now().Add(time.Minute)); err != nil {
         return err
     }
