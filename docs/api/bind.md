@@ -117,7 +117,7 @@ Additionally, the `binding_source` tag must be placed on a **top-level** field o
 
 Binds the request body to a struct.
 
-Use tags that match the content type. For example, to parse a JSON body with a `Pass` field, declare `json:"pass"`.
+Use tags that match the content type. For example, to parse a JSON body with an `Email` field, declare `json:"email"`.
 
 | Content-Type                        | Struct Tag |
 | ----------------------------------- | ---------- |
@@ -137,8 +137,8 @@ func (b *Bind) Body(out any) error
 
 ```go title="Example"
 type Person struct {
-    Name string `json:"name" xml:"name" form:"name" msgpack:"name"`
-    Pass string `json:"pass" xml:"pass" form:"pass" msgpack:"pass"`
+    Name  string `json:"name" xml:"name" form:"name" msgpack:"name"`
+    Email string `json:"email" xml:"email" form:"email" msgpack:"email"`
 }
 
 app.Post("/", func(c fiber.Ctx) error {
@@ -149,7 +149,7 @@ app.Post("/", func(c fiber.Ctx) error {
     }
 
     log.Println(p.Name) // john
-    log.Println(p.Pass) // doe
+    log.Println(p.Email) // john@doe.com
 
     // ...
 })
@@ -168,10 +168,10 @@ curl -X POST -H "Content-Type: application/vnd.msgpack" --data-binary $'\x82\xa4
 curl -X POST -H "Content-Type: application/xml" --data "<login><name>john</name><pass>doe</pass></login>" localhost:3000
 
 # Form URL-Encoded
-curl -X POST -H "Content-Type: application/x-www-form-urlencoded" --data "name=john&pass=doe" localhost:3000
+curl -X POST -H "Content-Type: application/x-www-form-urlencoded" --data "name=john&email=john@doe.com" localhost:3000
 
 # Multipart Form
-curl -X POST -F name=john -F pass=doe http://localhost:3000
+curl -X POST -F name=john -F email=john@doe.com http://localhost:3000
 ```
 
 ### CBOR
@@ -180,7 +180,7 @@ curl -X POST -F name=john -F pass=doe http://localhost:3000
 
 Binds the request CBOR body to a struct.
 
-It is important to specify the correct struct tag based on the content type to be parsed. For example, if you want to parse a CBOR body with a field called `Pass`, you would use a struct field with `cbor:"pass"`.
+It is important to specify the correct struct tag based on the content type to be parsed. For example, if you want to parse a CBOR body with a field called `Email`, you would use a struct field with `cbor:"email"`.
 
 ```go title="Signature"
 func (b *Bind) CBOR(out any) error
@@ -189,8 +189,8 @@ func (b *Bind) CBOR(out any) error
 ```go title="Example"
 // Field names should start with an uppercase letter
 type Person struct {
-    Name string `cbor:"name"`
-    Pass string `cbor:"pass"`
+    Name  string `cbor:"name"`
+    Email string `cbor:"email"`
 }
 
 app.Post("/", func(c fiber.Ctx) error {
@@ -201,7 +201,7 @@ app.Post("/", func(c fiber.Ctx) error {
     }
 
     log.Println(p.Name) // john
-    log.Println(p.Pass) // doe
+    log.Println(p.Email) // john@doe.com
 
     // ...
 })
@@ -217,7 +217,7 @@ curl -X POST -H "Content-Type: application/cbor" --data-binary $'\xa2dnamedjohnd
 
 Binds the request or multipart form body data to a struct.
 
-It is important to specify the correct struct tag based on the content type to be parsed. For example, if you want to parse a form body with a field called `Pass`, you would use a struct field with `form:"pass"`.
+It is important to specify the correct struct tag based on the content type to be parsed. For example, if you want to parse a form body with a field called `Email`, you would use a struct field with `form:"email"`.
 
 ```go title="Signature"
 func (b *Bind) Form(out any) error
@@ -225,8 +225,8 @@ func (b *Bind) Form(out any) error
 
 ```go title="Example"
 type Person struct {
-    Name string `form:"name"`
-    Pass string `form:"pass"`
+    Name  string `form:"name"`
+    Email string `form:"email"`
 }
 
 app.Post("/", func(c fiber.Ctx) error {
@@ -237,7 +237,7 @@ app.Post("/", func(c fiber.Ctx) error {
     }
 
     log.Println(p.Name) // john
-    log.Println(p.Pass) // doe
+    log.Println(p.Email) // john@doe.com
 
     // ...
 })
@@ -246,11 +246,11 @@ app.Post("/", func(c fiber.Ctx) error {
 Run tests with the following `curl` commands for both `application/x-www-form-urlencoded` and `multipart/form-data`:
 
 ```bash
-curl -X POST -H "Content-Type: application/x-www-form-urlencoded" --data "name=john&pass=doe" localhost:3000
+curl -X POST -H "Content-Type: application/x-www-form-urlencoded" --data "name=john&email=john@doe.com" localhost:3000
 ```
 
 ```bash
-curl -X POST -H "Content-Type: multipart/form-data" -F "name=john" -F "pass=doe" localhost:3000
+curl -X POST -H "Content-Type: multipart/form-data" -F "name=john" -F "email=john@doe.com" localhost:3000
 ```
 
 :::info
@@ -259,8 +259,8 @@ If you need to bind multipart file, you can use `*multipart.FileHeader`, `*[]*mu
 
 ```go title="Example"
 type Person struct {
-    Name string                `form:"name"`
-    Pass string                `form:"pass"`
+    Name  string                `form:"name"`
+    Email string                `form:"email"`
     Avatar *multipart.FileHeader `form:"avatar"`
 }
 
@@ -275,7 +275,7 @@ app.Post("/", func(c fiber.Ctx) error {
     }
 
     log.Println(p.Name) // john
-    log.Println(p.Pass) // doe
+    log.Println(p.Email) // john@doe.com
     log.Println(p.Avatar.Filename) // file.txt
 
     // ...
@@ -285,7 +285,7 @@ app.Post("/", func(c fiber.Ctx) error {
 Run tests with the following `curl` command:
 
 ```bash
-curl -X POST -H "Content-Type: multipart/form-data" -F "name=john" -F "pass=doe" -F 'avatar=@filename' localhost:3000
+curl -X POST -H "Content-Type: multipart/form-data" -F "name=john" -F "email=john@doe.com" -F 'avatar=@filename' localhost:3000
 ```
 
 :::info
@@ -389,7 +389,7 @@ A map of slices keeps repeated values, and splits comma-separated ones when `Ena
 
 Binds the request JSON body to a struct.
 
-It is important to specify the correct struct tag based on the content type to be parsed. For example, if you want to parse a JSON body with a field called `Pass`, you would use a struct field with `json:"pass"`.
+It is important to specify the correct struct tag based on the content type to be parsed. For example, if you want to parse a JSON body with a field called `Email`, you would use a struct field with `json:"email"`.
 
 ```go title="Signature"
 func (b *Bind) JSON(out any) error
@@ -397,8 +397,8 @@ func (b *Bind) JSON(out any) error
 
 ```go title="Example"
 type Person struct {
-    Name string `json:"name"`
-    Pass string `json:"pass"`
+    Name  string `json:"name"`
+    Email string `json:"email"`
 }
 
 app.Post("/", func(c fiber.Ctx) error {
@@ -409,7 +409,7 @@ app.Post("/", func(c fiber.Ctx) error {
     }
 
     log.Println(p.Name) // john
-    log.Println(p.Pass) // doe
+    log.Println(p.Email) // john@doe.com
 
     // ...
 })
@@ -427,7 +427,7 @@ curl -X POST -H "Content-Type: application/json" --data "{\"name\":\"john\",\"pa
 
 Binds the request MsgPack body to a struct.
 
-It is important to specify the correct struct tag based on the content type to be parsed. For example, if you want to parse a Msgpack body with a field called `Pass`, you would use a struct field with `msgpack:"pass"`.
+It is important to specify the correct struct tag based on the content type to be parsed. For example, if you want to parse a Msgpack body with a field called `Email`, you would use a struct field with `msgpack:"email"`.
 
 > Fiber does not bundle a MsgPack implementation. Set `MsgPackDecoder` in the app config to the `Unmarshal` function of the library you picked; until then, binding fails with `binder.ErrMsgPackNotConfigured`. Libraries such as [shamaton-msgpack](https://github.com/shamaton/msgpack) read `msgpack` struct tags. If you use another library, you may need to update the struct tags accordingly.
 
@@ -437,8 +437,8 @@ func (b *Bind) MsgPack(out any) error
 
 ```go title="Example"
 type Person struct {
-    Name string `msgpack:"name"`
-    Pass string `msgpack:"pass"`
+    Name  string `msgpack:"name"`
+    Email string `msgpack:"email"`
 }
 
 app.Post("/", func(c fiber.Ctx) error {
@@ -449,7 +449,7 @@ app.Post("/", func(c fiber.Ctx) error {
     }
 
     log.Println(p.Name) // john
-    log.Println(p.Pass) // doe
+    log.Println(p.Email) // john@doe.com
 
     // ...
 })
@@ -465,7 +465,7 @@ curl -X POST -H "Content-Type: application/vnd.msgpack" --data-binary $'\x82\xa4
 
 Binds the request XML body to a struct.
 
-It is important to specify the correct struct tag based on the content type to be parsed. For example, if you want to parse an XML body with a field called `Pass`, you would use a struct field with `xml:"pass"`.
+It is important to specify the correct struct tag based on the content type to be parsed. For example, if you want to parse an XML body with a field called `Email`, you would use a struct field with `xml:"email"`.
 
 ```go title="Signature"
 func (b *Bind) XML(out any) error
@@ -474,8 +474,8 @@ func (b *Bind) XML(out any) error
 ```go title="Example"
 // Field names should start with an uppercase letter
 type Person struct {
-    Name string `xml:"name"`
-    Pass string `xml:"pass"`
+    Name  string `xml:"name"`
+    Email string `xml:"email"`
 }
 
 app.Post("/", func(c fiber.Ctx) error {
@@ -486,7 +486,7 @@ app.Post("/", func(c fiber.Ctx) error {
     }
 
     log.Println(p.Name) // john
-    log.Println(p.Pass) // doe
+    log.Println(p.Email) // john@doe.com
 
     // ...
 })
@@ -538,7 +538,7 @@ A cookie name sent more than once binds its first value, the one [`c.Cookies`](.
 ### Header
 
 This method is similar to [Body Binding](#body), but for request headers.
-It is important to use the struct tag `header`. For example, if you want to parse a request header with a field called `Pass`, you would use a struct field with `header:"pass"`.
+It is important to use the struct tag `header`. For example, if you want to parse a request header with a field called `Email`, you would use a struct field with `header:"email"`.
 
 ```go title="Signature"
 func (b *Bind) Header(out any) error
@@ -547,7 +547,7 @@ func (b *Bind) Header(out any) error
 ```go title="Example"
 type Person struct {
     Name     string   `header:"name"`
-    Pass     string   `header:"pass"`
+    Email    string   `header:"email"`
     Products []string `header:"products"`
 }
 
@@ -559,7 +559,7 @@ app.Get("/", func(c fiber.Ctx) error {
     }
 
     log.Println(p.Name)     // john
-    log.Println(p.Pass)     // doe
+    log.Println(p.Email)    // john@doe.com
     // Depending on fiber.Config{EnableSplittingOnParsers: false} - default
     log.Println(p.Products) // ["shoe,hat"]
     // With fiber.Config{EnableSplittingOnParsers: true}
@@ -572,7 +572,7 @@ app.Get("/", func(c fiber.Ctx) error {
 Run tests with the following `curl` command:
 
 ```bash
-curl "http://localhost:3000/" -H "name: john" -H "pass: doe" -H "products: shoe,hat"
+curl "http://localhost:3000/" -H "name: john" -H "email: john@doe.com" -H "products: shoe,hat"
 ```
 
 Header names are matched case-insensitively. A header sent on several lines, such as `-H "products: shoe" -H "products: hat"`, fills a slice with one element per line, with or without `EnableSplittingOnParsers`. With `EnableSplittingOnParsers`, each line's value is also split at its commas, the spaces and tabs around each element are removed and empty elements are skipped, so `products: shoe, hat,` followed by `products: glove` gives `["shoe", "hat", "glove"]`. A value made only of empty elements, such as `products: ,`, binds as an empty value does. Quoted strings are not parsed: a comma inside one splits as well, so `"a, b"` gives two elements.
@@ -580,7 +580,7 @@ Header names are matched case-insensitively. A header sent on several lines, suc
 ### Query
 
 This method is similar to [Body Binding](#body), but for query parameters.
-It is important to use the struct tag `query`. For example, if you want to parse a query parameter with a field called `Pass`, you would use a struct field with `query:"pass"`.
+It is important to use the struct tag `query`. For example, if you want to parse a query parameter with a field called `Email`, you would use a struct field with `query:"email"`.
 
 ```go title="Signature"
 func (b *Bind) Query(out any) error
@@ -589,7 +589,7 @@ func (b *Bind) Query(out any) error
 ```go title="Example"
 type Person struct {
     Name     string   `query:"name"`
-    Pass     string   `query:"pass"`
+    Email    string   `query:"email"`
     Products []string `query:"products"`
 }
 
@@ -601,7 +601,7 @@ app.Get("/", func(c fiber.Ctx) error {
     }
 
     log.Println(p.Name)     // john
-    log.Println(p.Pass)     // doe
+    log.Println(p.Email)    // john@doe.com
     // Depending on fiber.Config{EnableSplittingOnParsers: false} - default
     log.Println(p.Products) // ["shoe,hat"]
     // With fiber.Config{EnableSplittingOnParsers: true}
@@ -614,7 +614,7 @@ app.Get("/", func(c fiber.Ctx) error {
 Run tests with the following `curl` command:
 
 ```bash
-curl "http://localhost:3000/?name=john&pass=doe&products=shoe,hat"
+curl "http://localhost:3000/?name=john&email=john@doe.com&products=shoe,hat"
 ```
 
 :::info
@@ -807,7 +807,7 @@ Query and form binding share the same decoder, so the full notation reference in
 ### RespHeader
 
 This method is similar to [Body Binding](#body), but for response headers.
-It is important to use the struct tag `respHeader`. For example, if you want to parse a response header with a field called `Pass`, you would use a struct field with `respHeader:"pass"`.
+It is important to use the struct tag `respHeader`. For example, if you want to parse a response header with a field called `Email`, you would use a struct field with `respHeader:"email"`.
 
 It reads the headers of the response being built, such as those set by earlier handlers or middleware, not the request headers.
 
@@ -818,14 +818,14 @@ func (b *Bind) RespHeader(out any) error
 ```go title="Example"
 type Person struct {
     Name     string   `respHeader:"name"`
-    Pass     string   `respHeader:"pass"`
+    Email    string   `respHeader:"email"`
     Products []string `respHeader:"products"`
 }
 
 app.Get("/", func(c fiber.Ctx) error {
     // Response headers, set here for the example
     c.Set("name", "john")
-    c.Set("pass", "doe")
+    c.Set("email", "john@doe.com")
     c.Set("products", "shoe,hat")
 
     p := new(Person)
@@ -835,7 +835,7 @@ app.Get("/", func(c fiber.Ctx) error {
     }
 
     log.Println(p.Name)     // john
-    log.Println(p.Pass)     // doe
+    log.Println(p.Email)    // john@doe.com
     // Depending on fiber.Config{EnableSplittingOnParsers: false} - default
     log.Println(p.Products) // ["shoe,hat"]
     // With fiber.Config{EnableSplittingOnParsers: true}
@@ -851,7 +851,7 @@ With `EnableSplittingOnParsers`, a response header value is split as a request h
 ### URI
 
 This method is similar to [Body Binding](#body), but for path parameters.
-It is important to use the struct tag `uri`. For example, if you want to parse a path parameter with a field called `Pass`, you would use a struct field with `uri:"pass"`.
+It is important to use the struct tag `uri`. For example, if you want to parse a path parameter with a field called `Email`, you would use a struct field with `uri:"email"`.
 
 ```go title="Signature"
 func (b *Bind) URI(out any) error
@@ -1296,7 +1296,7 @@ Defaults are applied by the decoder behind the `query`, `form`, `header`, `cooki
 ```go title="Example"
 type Person struct {
     Name     string     `query:"name,default:john"`
-    Pass     string     `query:"pass"`
+    Email    string     `query:"email"`
     Products []string   `query:"products,default:shoe|hat"`
 }
 
@@ -1308,7 +1308,7 @@ app.Get("/", func(c fiber.Ctx) error {
     }
 
     log.Println(p.Name)     // john
-    log.Println(p.Pass)     // doe
+    log.Println(p.Email)    // john@doe.com
     log.Println(p.Products) // ["shoe", "hat"]
 
     // ...
@@ -1318,7 +1318,7 @@ app.Get("/", func(c fiber.Ctx) error {
 Run tests with the following `curl` command:
 
 ```bash
-curl "http://localhost:3000/?pass=doe"
+curl "http://localhost:3000/?email=john@doe.com"
 ```
 
 ## Required Fields

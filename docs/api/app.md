@@ -251,6 +251,8 @@ The pattern can contain parameters prefixed with `:`. Use [`DomainParam`](#domai
 
 Groups offer `Domain` too: `api.Domain("api.example.com")` keeps the group prefix and adds the host filter.
 
+`Domain` routes on the hostname the client sends, so it is not access control: any client can send `Host: admin.example.com`. Put authentication in front of a domain's routes, as the `admin` middleware in the example below would, like any other route.
+
 Routes for one path registered through different `Domain` patterns stay separate routes, each with its own name and automatic `HEAD` route, even when they are registered one after another; [`c.Endpoint()`](./ctx.md#endpoint) reports a `Domain` route only for a hostname its pattern matches.
 
 Domain routing has **zero performance impact** on routes that don't use it — the hostname check is applied as a handler wrapper, not a change to the core router.
@@ -1064,17 +1066,18 @@ import (
 func main() {
     app := fiber.New()
 
-    app.Get("/define", func(c fiber.Ctx) error {
-        // Define a new route dynamically
-        app.Get("/dynamically-defined", func(c fiber.Ctx) error {
-            return c.SendStatus(fiber.StatusOK)
-        })
-
-        // Rebuild the route tree to register the new route
-        app.RebuildTree()
-
+    app.Get("/", func(c fiber.Ctx) error {
         return c.SendStatus(fiber.StatusOK)
     })
+
+    // Define a new route later, for example from a plugin, and rebuild the
+    // route tree to register it. Do this while no request is being served,
+    // never from a request handler: any client could then change the routes,
+    // and a request routed during the rebuild reads the tree without a lock.
+    app.Get("/dynamically-defined", func(c fiber.Ctx) error {
+        return c.SendStatus(fiber.StatusOK)
+    })
+    app.RebuildTree()
 
     log.Fatal(app.Listen(":3000"))
 }
@@ -1103,28 +1106,18 @@ import (
 func main() {
     app := fiber.New()
 
-    app.Get("/api/feature-a", func(c fiber.Ctx) error {
-           app.RemoveRoute("/api/feature", fiber.MethodGet)
-           app.RebuildTree()
-           // Redefine route
-           app.Get("/api/feature", func(c fiber.Ctx) error {
-                   return c.SendString("Testing feature-a")
-           })
-
-           app.RebuildTree()
-           return c.SendStatus(fiber.StatusOK)
+    app.Get("/api/feature", func(c fiber.Ctx) error {
+        return c.SendString("Testing feature-a")
     })
-    app.Get("/api/feature-b", func(c fiber.Ctx) error {
-           app.RemoveRoute("/api/feature", fiber.MethodGet)
-           app.RebuildTree()
-           // Redefine route
-           app.Get("/api/feature", func(c fiber.Ctx) error {
-                   return c.SendString("Testing feature-b")
-           })
 
-           app.RebuildTree()
-           return c.SendStatus(fiber.StatusOK)
+    // Swap the handler, for example to switch between two test setups. As with
+    // RebuildTree, do this while no request is being served, never from a
+    // request handler.
+    app.RemoveRoute("/api/feature", fiber.MethodGet)
+    app.Get("/api/feature", func(c fiber.Ctx) error {
+        return c.SendString("Testing feature-b")
     })
+    app.RebuildTree()
 
     log.Fatal(app.Listen(":3000"))
 }
@@ -1177,12 +1170,16 @@ func (app *App) ReloadViews() error
 ```go title="Example"
 app := fiber.New(fiber.Config{Views: engine})
 
-app.Get("/dev/reload", func(c fiber.Ctx) error {
-    if err := app.ReloadViews(); err != nil {
-        return err
-    }
-    return c.SendString("Templates reloaded")
-})
+// Register the route in development only: anyone who reaches it can make the
+// server reload every template
+if os.Getenv("APP_ENV") == "development" {
+    app.Get("/dev/reload", func(c fiber.Ctx) error {
+        if err := app.ReloadViews(); err != nil {
+            return err
+        }
+        return c.SendString("Templates reloaded")
+    })
+}
 ```
 
 ### Render

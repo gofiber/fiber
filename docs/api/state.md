@@ -756,10 +756,11 @@ import (
 func main() {
     app := fiber.New()
 
-    // Determine environment.
+    // Determine environment. Default to production, so a deployment that
+    // forgets ENV does not run with debug settings
     environment := os.Getenv("ENV")
     if environment == "" {
-        environment = "development"
+        environment = "production"
     }
     app.State().Set("environment", environment)
 
@@ -826,7 +827,9 @@ func main() {
     // Inject the Redis client into Fiber's State for dependency injection.
     app.State().Set("redis", rdb)
 
-    app.Get("/user/create", func(c fiber.Ctx) error {
+    // POST, not GET: a GET that writes can be triggered by a link, an image
+    // tag or a prefetch
+    app.Post("/user/create", func(c fiber.Ctx) error {
         var user User
         if err := c.Bind().Query(&user); err != nil {
             return c.Status(fiber.StatusBadRequest).SendString(err.Error())

@@ -541,7 +541,9 @@ type keyType int
 var userKey keyType
 
 app.Use(func(c fiber.Ctx) error {
-  c.Locals(userKey, "admin") // Stores the string "admin" under a non-exported type key
+  // Stores the name of the user this request authenticated as under a
+  // non-exported type key; a constant here would make every client "admin"
+  c.Locals(userKey, authenticatedUser(c))
   return c.Next()
 })
 
@@ -892,7 +894,7 @@ func (c fiber.Ctx) SetLocal(key, value any)
 
 ```go title="Example"
 app.Use(func(c fiber.Ctx) error {
-  c.SetLocal(userKey, "admin")
+  c.SetLocal(userKey, authenticatedUser(c)) // the user this request authenticated as
   return c.Next()
 })
 

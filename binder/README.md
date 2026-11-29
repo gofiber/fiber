@@ -34,8 +34,8 @@ Fiber supports binding request data directly into a struct using [gofiber/schema
 ```go
 // Field names must start with an uppercase letter
 type Person struct {
-    Name string `json:"name" xml:"name" form:"name"`
-    Pass string `json:"pass" xml:"pass" form:"pass"`
+    Name  string `json:"name" xml:"name" form:"name"`
+    Email string `json:"email" xml:"email" form:"email"`
 }
 
 app.Post("/", func(c fiber.Ctx) error {
@@ -46,7 +46,7 @@ app.Post("/", func(c fiber.Ctx) error {
     }
 
     log.Println(p.Name) // Output: john
-    log.Println(p.Pass) // Output: doe
+    log.Println(p.Email) // Output: john@doe.com
 
     // Additional logic...
 })
@@ -60,10 +60,10 @@ curl -X POST -H "Content-Type: application/json" --data "{\"name\":\"john\",\"pa
 curl -X POST -H "Content-Type: application/xml" --data "<login><name>john</name><pass>doe</pass></login>" localhost:3000
 
 // URL-Encoded Form
-curl -X POST -H "Content-Type: application/x-www-form-urlencoded" --data "name=john&pass=doe" localhost:3000
+curl -X POST -H "Content-Type: application/x-www-form-urlencoded" --data "name=john&email=john@doe.com" localhost:3000
 
 // Multipart Form
-curl -X POST -F name=john -F pass=doe http://localhost:3000
+curl -X POST -F name=john -F email=john@doe.com http://localhost:3000
 ```
 
 `Body` does not read the query string. Bind query parameters with `c.Bind().Query(p)` and tags such as `query:"name"` instead.
@@ -81,7 +81,7 @@ app.Get("/", func(c fiber.Ctx) error {
     }
 
     log.Println(params["name"])     // Output: [john]
-    log.Println(params["pass"])     // Output: [doe]
+    log.Println(params["email"])    // Output: [john@doe.com]
     log.Println(params["products"]) // Output: [shoe hat]
 
     // Additional logic...
@@ -90,7 +90,7 @@ app.Get("/", func(c fiber.Ctx) error {
 
 // Run tests with the following curl command:
 
-curl "http://localhost:3000/?name=john&pass=doe&products=shoe&products=hat"
+curl "http://localhost:3000/?name=john&email=john@doe.com&products=shoe&products=hat"
 ```
 
 ### Automatic Error Handling with `WithAutoHandling`
@@ -104,8 +104,8 @@ The `required` option belongs to the tags of the form, query, header, cookie, re
 ```go
 // Field names must start with an uppercase letter
 type Person struct {
-    Name string `query:"name,required"`
-    Pass string `query:"pass"`
+    Name  string `query:"name,required"`
+    Email string `query:"email"`
 }
 
 app.Get("/", func(c fiber.Ctx) error {
@@ -123,7 +123,7 @@ app.Get("/", func(c fiber.Ctx) error {
 
 // Run tests with the following curl command:
 
-curl "http://localhost:3000/?pass=doe"
+curl "http://localhost:3000/?email=john@doe.com"
 ```
 
 `c.Bind()` returns the same `Bind` for the whole request, so `WithAutoHandling()` stays in effect for every later bind of that request until you call `WithoutAutoHandling()`.
@@ -134,8 +134,8 @@ Fiber maintains a minimal codebase by not including every possible binder. If yo
 
 ```go
 type Person struct {
-    Name string `toml:"name"`
-    Pass string `toml:"pass"`
+    Name  string `toml:"name"`
+    Email string `toml:"email"`
 }
 
 type tomlBinding struct{}
@@ -167,7 +167,7 @@ func main() {
         //     return err
         // }
 
-        return c.SendString(out.Pass) // Output: test
+        return c.SendString(out.Email) // Output: test
     })
 
     app.Listen(":3000")
