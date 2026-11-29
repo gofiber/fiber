@@ -165,7 +165,7 @@ proxy.WithClient(&fasthttp.Client{
 
 ### X-Real-IP spoof prevention
 
-`Balancer`, `Forward`, `DomainForward`, and `BalancerForward` automatically overwrite the `X-Real-IP` header with `c.IP()` before forwarding, so clients cannot spoof their address. The address is read from the request as received and written after the `Connection` listing has been applied, and `X-Real-IP` is exempt from that listing, so a client cannot have the header removed by naming it there either (see [hop-by-hop header stripping](#rfc-9110-hop-by-hop-header-stripping)). `Balancer` writes it before `ModifyRequest` runs, so `ModifyRequest` can still set its own value. `DomainForward` only applies the overwrite when the request host matches the configured hostname (matched case-insensitively per RFC 9110 §4.2.3, with or without a port in the `Host` header); non-matching requests are passed on to the next handler unchanged. A configured hostname without a port matches any port. One with a port, such as `example.com:8080` or `[::1]:8080` for an IPv6 literal, matches only that port. A hostname written with non-ASCII letters is converted to Punycode (`xn--` labels) once when the handler is built, because clients send that form in `Host`. After any of the forwarding helpers returns, the request carries its original URI, `Host` and protocol again (the upstream is always spoken to in HTTP/1.1, whatever version the request arrived with), and a redirect that `DoRedirects` follows leaves its method, body, form and credentials as the client sent them, so middleware running after `Next` still sees that request. The hop-by-hop headers removed before dispatch stay removed, an `Authorization` that fasthttp derives from the user info of the address and a `User-Agent` that the client gives a request that has none (its `Name`, or `fasthttp`) do not stay on the request, and `X-Real-IP` keeps the value written for the upstream.
+`Balancer`, `Forward`, `DomainForward`, and `BalancerForward` automatically overwrite the `X-Real-IP` header with `c.IP()` before forwarding, so clients cannot spoof the address in that header. It is the only forwarding header they write: `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `Forwarded` and the like reach the upstream as the client sent them, and an upstream that trusts this proxy, such as a Fiber app with `TrustProxy` set for it, takes them for the proxy's word. Have such an upstream read the client address from `X-Real-IP`, and remove the other headers before forwarding when clients reach this proxy directly. The address is read from the request as received and written after the `Connection` listing has been applied, and `X-Real-IP` is exempt from that listing, so a client cannot have the header removed by naming it there either (see [hop-by-hop header stripping](#rfc-9110-hop-by-hop-header-stripping)). `Balancer` writes it before `ModifyRequest` runs, so `ModifyRequest` can still set its own value. `DomainForward` only applies the overwrite when the request host matches the configured hostname (matched case-insensitively per RFC 9110 §4.2.3, with or without a port in the `Host` header); non-matching requests are passed on to the next handler unchanged. A configured hostname without a port matches any port. One with a port, such as `example.com:8080` or `[::1]:8080` for an IPv6 literal, matches only that port. A hostname written with non-ASCII letters is converted to Punycode (`xn--` labels) once when the handler is built, because clients send that form in `Host`. After any of the forwarding helpers returns, the request carries its original URI, `Host` and protocol again (the upstream is always spoken to in HTTP/1.1, whatever version the request arrived with), and a redirect that `DoRedirects` follows leaves its method, body, form and credentials as the client sent them, so middleware running after `Next` still sees that request. The hop-by-hop headers removed before dispatch stay removed, an `Authorization` that fasthttp derives from the user info of the address and a `User-Agent` that the client gives a request that has none (its `Name`, or `fasthttp`) do not stay on the request, and `X-Real-IP` keeps the value written for the upstream.
 
 They also drop the headers named `X-Real-IP` with `_` in place of a `-`, in any case, such as `X_Real_IP`: an upstream served through CGI, WSGI, Rack or FastCGI reads them as the same `HTTP_X_REAL_IP` ([RFC 3875 §4.1.18](https://www.rfc-editor.org/rfc/rfc3875#section-4.1.18)). A request with more than 32 of them is answered with `431 Request Header Fields Too Large`. Every helper answers `400 Bad Request` to a field name that is not a token ([RFC 9110 §5.1](https://www.rfc-editor.org/rfc/rfc9110#section-5.1)), such as `X Y`, which an upstream may take for the end of the header section. A `TRACE` request is forwarded with its `Max-Forwards` counted down, and one with `Max-Forwards: 0` is answered with `501 Not Implemented` instead ([RFC 9110 §7.6.2](https://www.rfc-editor.org/rfc/rfc9110#section-7.6.2)).
 
@@ -270,18 +270,41 @@ import (
 Once your Fiber app is initialized, you can use the middleware as shown:
 
 ```go
-// Use proxy.WithClient to set a global custom client.
+// Use proxy.WithClient to set a global custom client. It replaces the default
+// client and its bounds, so give it timeouts and a response size limit.
 proxy.WithClient(&fasthttp.Client{
     NoDefaultUserAgentHeader: true,
     DisablePathNormalizing:   true,
     MaxConnsPerHost:          2048,
-    // Allow self-signed certificates when proxying to HTTPS targets.
-    // SECURITY: disables certificate verification — use only when the
-    // upstream is on a trusted network.
+    ReadTimeout:              30 * time.Second,
+    WriteTimeout:             10 * time.Second,
+    MaxResponseBodySize:      10 << 20, // 10 MiB
+})
+
+// To reach an HTTPS upstream whose certificate is self-signed or issued by a
+// private CA, trust that CA in a client of its own. Don't set
+// InsecureSkipVerify: it accepts any certificate, so anyone on the network
+// path can stand in for the upstream. Pass the client per call, since it
+// trusts only that CA.
+caPEM, err := os.ReadFile("upstream-ca.pem")
+if err != nil {
+    log.Fatal(err)
+}
+upstreamCAs := x509.NewCertPool()
+if !upstreamCAs.AppendCertsFromPEM(caPEM) {
+    log.Fatal("no certificate found in upstream-ca.pem")
+}
+upstreamClient := &fasthttp.Client{
+    ReadTimeout:         30 * time.Second,
+    WriteTimeout:        10 * time.Second,
+    MaxResponseBodySize: 10 << 20, // 10 MiB
     TLSConfig: &tls.Config{
-        InsecureSkipVerify: true,
-        MinVersion:         tls.VersionTLS12,
+        RootCAs:    upstreamCAs,
+        MinVersion: tls.VersionTLS12,
     },
+}
+app.Get("/status", func(c fiber.Ctx) error {
+    return proxy.Do(c, "https://upstream.example.com/status", upstreamClient)
 })
 
 // Relax SSRF protection for local development against loopback servers.

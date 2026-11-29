@@ -63,7 +63,6 @@ import (
 
     "github.com/gofiber/fiber/v3"
     "github.com/gofiber/fiber/v3/middleware/cache"
-    "github.com/gofiber/utils/v2"
 )
 ```
 
@@ -91,9 +90,12 @@ app.Use(cache.New(cache.Config{
         newCacheTime, _ := strconv.Atoi(c.GetRespHeader("Cache-Time", "600"))
         return time.Second * time.Duration(newCacheTime)
     },
-    // Optional: fully custom key
+    // Optional: fully custom key. It replaces the default key, so it has to hold
+    // everything the response depends on: a key built from c.Path() alone would
+    // serve the page of /?id=1 for /?id=2, and one host's page for another host.
+    // To add a header to the default key instead, list it in KeyHeaders
     KeyGenerator: func(c fiber.Ctx) string {
-        return utils.CopyString(c.Path()) + "|tenant=" + c.Get("X-Tenant-ID")
+        return c.Scheme() + "://" + c.Host() + c.OriginalURL() + "|tenant=" + c.Get("X-Tenant-ID")
     },
 }))
 
@@ -130,7 +132,7 @@ By default, cache keys include:
 - representation-driving request headers (`accept`, `accept-encoding`, `accept-language`),
 - a digest of the `Authorization` header, when the request carries one. The middleware adds it to every key, a custom `KeyGenerator`'s included, so a response stored for one credential is never served to another.
 
-This prevents common collisions from path-only keys (for example, `/?id=1` vs `/?id=2`, or `/dash` on two hosts routed with `app.Domain()`) while keeping fragmentation bounded. Two requests that differ only in their authority never share an entry, so a page routed by host or a redirect built from `c.BaseURL()` is served only to the host it was generated for. If you supply a custom `KeyGenerator` and your responses depend on the host, include `c.Host()` (and `c.Scheme()`) in the key yourself.
+This prevents common collisions from path-only keys (for example, `/?id=1` vs `/?id=2`, or `/dash` on two hosts routed with `app.Domain()`) while keeping fragmentation bounded. Two requests that differ only in their authority never share an entry, so a page routed by host or a redirect built from `c.BaseURL()` is served only to the host it was generated for. If you supply a custom `KeyGenerator` and your responses depend on the host, include `c.Host()` (and `c.Scheme()`) in the key yourself, and the query string too unless every response ignores it.
 
 The middleware **does not include request body/form values in the default cache key**, except for `QUERY` requests: per [RFC 10008](https://www.rfc-editor.org/rfc/rfc10008.html), when `QUERY` is enabled via `Methods` the default key generator incorporates the request body and its `Content-Type` and `Content-Encoding`, so different bodies on the same URL, and the same bytes declared as another format or coding, get distinct keys.
 
