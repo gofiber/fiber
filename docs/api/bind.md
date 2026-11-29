@@ -59,8 +59,8 @@ func (b *Bind) All(out any) error
 type User struct {
     Name      string                `query:"name" json:"name" form:"name"`
     Email     string                `json:"email" form:"email"`
-    Role      string                `header:"X-User-Role"`
-    SessionID string                `json:"session_id" cookie:"session_id"`
+    Locale    string                `header:"Accept-Language"`
+    Theme     string                `json:"theme" cookie:"theme"`
     ID        int                   `uri:"id" query:"id" json:"id" form:"id"`
 }
 
@@ -75,6 +75,10 @@ app.Post("/users", func(c fiber.Ctx) error {
     return c.JSON(user)
 })
 ```
+
+:::caution
+A source with no tag for a field still fills it from a key that matches the field's Go name in any letter case. With the struct above, `?locale=fr`, a JSON `{"locale":"fr"}` and a form field `LOCALE=fr` all fill `Locale`, and since the body and the query come before the headers, they win over `Accept-Language`. So don't bind a value the client must not choose, such as a role or user ID that an authenticating proxy sends in a header, or a session ID: read it from the one source you trust, such as `c.Get("X-User-Role")` behind a proxy that overwrites that header. To keep a field to the sources it is tagged for, tag it `-` for each of the others, as in `uri:"-" query:"-" json:"-" form:"-" xml:"-" cookie:"-"`, plus `cbor:"-"` and `msgpack:"-"` if you configure those decoders. A `json:"-"` tag also leaves the field out of `c.JSON`.
+:::
 
 #### Custom Precedence
 
@@ -250,7 +254,7 @@ curl -X POST -H "Content-Type: multipart/form-data" -F "name=john" -F "pass=doe"
 ```
 
 :::info
-If you need to bind multipart file, you can use `*multipart.FileHeader`, `*[]*multipart.FileHeader` or `[]*multipart.FileHeader` as a field type.
+If you need to bind multipart file, you can use `*multipart.FileHeader`, `*[]*multipart.FileHeader` or `[]*multipart.FileHeader` as a field type. A request without that part leaves the field `nil` or empty and does not fail the bind, so check the field before you use it.
 :::
 
 ```go title="Example"
@@ -265,6 +269,9 @@ app.Post("/", func(c fiber.Ctx) error {
 
     if err := c.Bind().Form(p); err != nil {
         return err
+    }
+    if p.Avatar == nil { // no "avatar" part in the request
+        return fiber.NewError(fiber.StatusBadRequest, "avatar is required")
     }
 
     log.Println(p.Name) // john
