@@ -559,8 +559,6 @@ func main() {
     app := fiber.New()
 
     // Define routes
-    app.Get("/*", static.New("./public"))
-
     app.Get("/demo", func(c fiber.Ctx) error {
         return c.SendString("This is a demo page!")
     })
@@ -568,6 +566,8 @@ func main() {
     app.Post("/register", func(c fiber.Ctx) error {
         return c.SendString("Registration successful!")
     })
+
+    app.Get("/*", static.New("./public"))
 
     // Middleware to handle 404 Not Found
     app.Use(func(c fiber.Ctx) error {
