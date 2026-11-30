@@ -108,7 +108,9 @@ app.Get("/", func(c fiber.Ctx) error {
 })
 ```
 
-A custom `KeyGenerator` key is stored with `\`, `|` and `:` escaped as `\\`, `\p` and `\c`, so client text it copies cannot spell the key of another entry's `Vary` variant. Inside your own key, though, keeping the parts apart is up to you: a key built as `c.Host() + c.OriginalURL()` lets a forwarded host such as `example.com/admin`, sent through a trusted proxy that passes `X-Forwarded-Host` on, spell the key of the page at `/admin/...`. Escape each part, for example with `url.PathEscape`, or stay with the default key and `KeyHeaders`.
+The tenant header separates tenants, not users. A response that depends on the user's session cookie needs that cookie in the key, through `KeyCookies`, or a `Vary: Cookie` on the response; or keep it out of the shared cache with `Cache-Control: private` or `no-store`. Choose what fits how your app identifies users.
+
+A custom `KeyGenerator` key is stored with `\`, `|` and `:` escaped as `\\`, `\p` and `\c`, so client text it copies cannot spell the key of another entry's `Vary` variant. Inside your own key, though, keeping the parts apart is up to you: a key built as `c.Host() + c.OriginalURL()` lets a forwarded host such as `example.com/admin`, sent through a trusted proxy that passes `X-Forwarded-Host` on, spell the key of the page at `/admin/...`. Escaping each part is not enough on its own: `url.PathEscape("example.com/admin") + url.PathEscape("/x")` spells the same key as `url.PathEscape("example.com") + url.PathEscape("/admin/x")`. Join the escaped parts with a separator the escaping removes from them, such as `/` after `url.PathEscape`, or prefix each part with its length, or stay with the default key and `KeyHeaders`.
 
 Use `CacheInvalidator` to invalidate entries programmatically:
 

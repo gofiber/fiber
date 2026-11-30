@@ -54,10 +54,10 @@ app.Post("/", func(c fiber.Ctx) error {
 // Run tests with the following curl commands:
 
 // JSON
-curl -X POST -H "Content-Type: application/json" --data "{\"name\":\"john\",\"pass\":\"doe\"}" localhost:3000
+curl -X POST -H "Content-Type: application/json" --data "{\"name\":\"john\",\"email\":\"john@doe.com\"}" localhost:3000
 
 // XML
-curl -X POST -H "Content-Type: application/xml" --data "<login><name>john</name><pass>doe</pass></login>" localhost:3000
+curl -X POST -H "Content-Type: application/xml" --data "<login><name>john</name><email>john@doe.com</email></login>" localhost:3000
 
 // URL-Encoded Form
 curl -X POST -H "Content-Type: application/x-www-form-urlencoded" --data "name=john&email=john@doe.com" localhost:3000
@@ -176,7 +176,7 @@ func main() {
 // Run tests with the following curl command:
 
 curl -X GET -H "Content-Type: application/toml" --data "name = 'bar'
-pass = 'test'" localhost:3000
+email = 'test'" localhost:3000
 ```
 
 ### Defining a Custom Validator

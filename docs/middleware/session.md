@@ -228,8 +228,9 @@ app.Post("/login", func(c fiber.Ctx) error {
     email := c.FormValue("email")
     password := c.FormValue("password")
 
-    // Look up the user's stored password hash and compare in constant time
-    if checkCredentials(email, password) {
+    // Look up the user's stored password hash, compare in constant time, and
+    // return the ID of the account that matched
+    if userID, ok := checkCredentials(email, password); ok {
         // Important: Regenerate the session ID to prevent fixation
         // This changes the session ID while preserving existing data
         if err := sess.Regenerate(); err != nil {
@@ -237,7 +238,7 @@ app.Post("/login", func(c fiber.Ctx) error {
         }
 
         // Add authentication data to existing session
-        sess.Set("user_id", 1)
+        sess.Set("user_id", userID)
         sess.Set("authenticated", true)
 
         return c.Redirect().To("/dashboard")
@@ -1095,7 +1096,7 @@ func main() {
             return c.Status(500).JSON(fiber.Map{"error": "Session error"})
         }
 
-        sess.Set("user_id", 1)
+        sess.Set("user_id", getUserID(email)) // the account that just authenticated
         sess.Set("authenticated", true)
 
         return c.JSON(fiber.Map{"status": "logged in"})

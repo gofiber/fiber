@@ -203,12 +203,14 @@ func main() {
         fmt.Printf("Response Status Code: %d\n", resp.StatusCode())
         fmt.Printf("HTTP protocol: %s\n\n", resp.Protocol())
 
-        // Set-Cookie and other headers can carry credentials: redact them
-        // before writing headers to a real log
         fmt.Println("Response Headers:")
-       for key, value := range resp.RawResponse.Header.All() {
-           fmt.Printf("%s: %s\n", key, value)
-       }
+        for key, value := range resp.RawResponse.Header.All() {
+            // Set-Cookie carries credentials: don't write its value out
+            if strings.EqualFold(string(key), "Set-Cookie") {
+                value = []byte("[redacted]")
+            }
+            fmt.Printf("%s: %s\n", key, value)
+        }
 
         return nil
     })

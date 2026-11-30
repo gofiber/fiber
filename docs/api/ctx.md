@@ -1377,14 +1377,29 @@ app.Post("/upload", func(c fiber.Ctx) error {
     return c.Send(c.Body()) // Already buffered.
   }
 
+  // Copy into a temporary file, removed unless the upload is accepted, so a
+  // body that is too large or breaks off leaves nothing behind
+  tmp, err := os.CreateTemp("./uploads", "upload-*")
+  if err != nil {
+    return err
+  }
+  defer os.Remove(tmp.Name()) // fails harmlessly once renamed
+  defer tmp.Close()
+
   // BodyLimit does not apply to the stream, so cap it here. Reading one byte
   // past the cap tells a body at the cap from a longer one.
-  written, err := io.Copy(dst, io.LimitReader(stream, maxUpload+1))
+  written, err := io.Copy(tmp, io.LimitReader(stream, maxUpload+1))
   if err != nil {
     return err
   }
   if written > maxUpload {
     return c.Error(fiber.StatusRequestEntityTooLarge)
+  }
+  if err := tmp.Close(); err != nil {
+    return err
+  }
+  if err := os.Rename(tmp.Name(), filepath.Join("./uploads", utils.UUIDv4())); err != nil {
+    return err
   }
 
   return c.JSON(fiber.Map{"written": written})

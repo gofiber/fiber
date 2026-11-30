@@ -159,11 +159,17 @@ curl -H "Accept-Encoding: gzip" --compressed http://localhost:3000/assets/app.js
 ### SPA (Single Page Application)
 
 ```go
-// A root on disk is confined to the directory, unlike os.DirFS("dist")
-app.Use("/web", static.New("./dist"))
+// Serve dist through os.OpenRoot, unlike os.DirFS("dist"), so a symbolic
+// link cannot lead outside it, for the files and the fallback alike
+dist, err := os.OpenRoot("dist")
+if err != nil {
+    log.Fatal(err)
+}
+
+app.Use("/web", static.New("", static.Config{FS: dist.FS()}))
 
 app.Get("/web*", func(c fiber.Ctx) error {
-    return c.SendFile("dist/index.html")
+    return c.SendFile("index.html", fiber.SendFile{FS: dist.FS()})
 })
 ```
 

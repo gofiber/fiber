@@ -79,7 +79,7 @@ app.Post("/users", func(c fiber.Ctx) error {
 ```
 
 :::caution
-A source with no tag for a field still fills it from a key that matches the field's Go name in any letter case. With the struct above, `?locale=fr`, a JSON `{"locale":"fr"}` and a form field `LOCALE=fr` all fill `Locale`, and since the body and the query come before the headers, they win over `Accept-Language`. So don't bind a value the client must not choose, such as a role or user ID that an authenticating proxy sends in a header, or a session ID: read it from the one source you trust, such as `c.Get("X-User-Role")` behind a proxy that overwrites that header. To keep a field to the sources it is tagged for, tag it `-` for each of the others, as in `uri:"-" query:"-" json:"-" form:"-" xml:"-" cookie:"-"`, plus `cbor:"-"` and `msgpack:"-"` if you configure those decoders. A `json:"-"` tag also leaves the field out of `c.JSON`.
+A source with no tag for a field still fills it from a key that matches the field's Go name, in any letter case for query, form and JSON (the default XML decoder needs the exact name, `<Locale>`). With the struct above, `?locale=fr`, a JSON `{"locale":"fr"}` and a form field `LOCALE=fr` all fill `Locale`, and since the body and the query come before the headers, they win over `Accept-Language`. So don't bind a value the client must not choose, such as a role or user ID that an authenticating proxy sends in a header, or a session ID: read it from the one source you trust, such as `c.Get("X-User-Role")` behind a proxy that overwrites that header. To keep a field to the sources it is tagged for, tag it `-` for each of the others, as in `uri:"-" query:"-" json:"-" form:"-" xml:"-" cookie:"-"`, plus `cbor:"-"` and `msgpack:"-"` if you configure those decoders. A `json:"-"` tag also leaves the field out of `c.JSON`.
 :::
 
 #### Custom Precedence
@@ -161,13 +161,13 @@ Test the handler with these `curl` commands:
 
 ```bash
 # JSON
-curl -X POST -H "Content-Type: application/json" --data "{\"name\":\"john\",\"pass\":\"doe\"}" localhost:3000
+curl -X POST -H "Content-Type: application/json" --data "{\"name\":\"john\",\"email\":\"john@doe.com\"}" localhost:3000
 
 # MsgPack
-curl -X POST -H "Content-Type: application/vnd.msgpack" --data-binary $'\x82\xa4name\xa4john\xa4pass\xa3doe'  localhost:3000
+curl -X POST -H "Content-Type: application/vnd.msgpack" --data-binary $'\x82\xa4name\xa4john\xa5email\xacjohn@doe.com'  localhost:3000
 
 # XML
-curl -X POST -H "Content-Type: application/xml" --data "<login><name>john</name><pass>doe</pass></login>" localhost:3000
+curl -X POST -H "Content-Type: application/xml" --data "<login><name>john</name><email>john@doe.com</email></login>" localhost:3000
 
 # Form URL-Encoded
 curl -X POST -H "Content-Type: application/x-www-form-urlencoded" --data "name=john&email=john@doe.com" localhost:3000
@@ -212,7 +212,7 @@ app.Post("/", func(c fiber.Ctx) error {
 Test it with this `curl` command, once `CBORDecoder` is set:
 
 ```bash
-curl -X POST -H "Content-Type: application/cbor" --data-binary $'\xa2dnamedjohndpasscdoe' localhost:3000
+curl -X POST -H "Content-Type: application/cbor" --data-binary $'\xa2dnamedjohneemailljohn@doe.com' localhost:3000
 ```
 
 ### Form
@@ -420,7 +420,7 @@ app.Post("/", func(c fiber.Ctx) error {
 Run tests with the following `curl` command:
 
 ```bash
-curl -X POST -H "Content-Type: application/json" --data "{\"name\":\"john\",\"pass\":\"doe\"}" localhost:3000
+curl -X POST -H "Content-Type: application/json" --data "{\"name\":\"john\",\"email\":\"john@doe.com\"}" localhost:3000
 ```
 
 ### MsgPack
@@ -460,7 +460,7 @@ app.Post("/", func(c fiber.Ctx) error {
 Run tests with the following `curl` command, once `MsgPackDecoder` is set:
 
 ```bash
-curl -X POST -H "Content-Type: application/vnd.msgpack" --data-binary $'\x82\xa4name\xa4john\xa4pass\xa3doe'  localhost:3000
+curl -X POST -H "Content-Type: application/vnd.msgpack" --data-binary $'\x82\xa4name\xa4john\xa5email\xacjohn@doe.com'  localhost:3000
 ```
 
 ### XML
@@ -497,7 +497,7 @@ app.Post("/", func(c fiber.Ctx) error {
 Run tests with the following `curl` command:
 
 ```bash
-curl -X POST -H "Content-Type: application/xml" --data "<login><name>john</name><pass>doe</pass></login>" localhost:3000
+curl -X POST -H "Content-Type: application/xml" --data "<login><name>john</name><email>john@doe.com</email></login>" localhost:3000
 ```
 
 ### Cookie

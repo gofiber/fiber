@@ -406,7 +406,7 @@ app.Get("/:test<min(100);maxLen(5)>", func(c fiber.Ctx) error {
 
 Fiber precompiles the regex when registering routes, so the pattern is matched (not recompiled) on each request. To compile patterns with another regex engine, set [`RegexHandler`](../api/fiber.md#regexhandler); see [Make Fiber Faster](./faster-fiber.md#alternative-regex-engines-for-regex-constraints).
 
-The expression is matched the way [`regexp.MatchString`](https://pkg.go.dev/regexp#Regexp.MatchString) matches: it may match any part of the value, so `regex(\d+)` also lets `1abc` and `abc1` through. Anchor it with `^` and `$` to match the whole value, as the example does.
+With the default engine, the expression is matched the way [`regexp.MatchString`](https://pkg.go.dev/regexp#Regexp.MatchString) matches: it may match any part of the value, so `regex(\d+)` also lets `1abc` and `abc1` through. Anchor it with `^` and `$` to match the whole value, as the example does. A custom `RegexHandler` matches as its engine does.
 
 ```go
 app.Get(`/:date<regex(^\d{4}-\d{2}-\d{2}$)>`, func(c fiber.Ctx) error {

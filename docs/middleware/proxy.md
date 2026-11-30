@@ -165,13 +165,18 @@ proxy.WithClient(&fasthttp.Client{
 
 ### X-Real-IP spoof prevention
 
-`Balancer`, `Forward`, `DomainForward`, and `BalancerForward` automatically overwrite the `X-Real-IP` header with `c.IP()` before forwarding, so clients cannot spoof the address in that header. The address is read from the request as received and written after the `Connection` listing has been applied, and `X-Real-IP` is exempt from that listing, so a client cannot have the header removed by naming it there either (see [hop-by-hop header stripping](#rfc-9110-hop-by-hop-header-stripping)). `Balancer` writes it before `ModifyRequest` runs, so `ModifyRequest` can still set its own value. `DomainForward` only applies the overwrite when the request host matches the configured hostname (matched case-insensitively per RFC 9110 §4.2.3, with or without a port in the `Host` header); non-matching requests are passed on to the next handler unchanged. A configured hostname without a port matches any port. One with a port, such as `example.com:8080` or `[::1]:8080` for an IPv6 literal, matches only that port. A hostname written with non-ASCII letters is converted to Punycode (`xn--` labels) once when the handler is built, because clients send that form in `Host`. After any of the forwarding helpers returns, the request carries its original URI, `Host` and protocol again (the upstream is always spoken to in HTTP/1.1, whatever version the request arrived with), and a redirect that `DoRedirects` follows leaves its method, body, form and credentials as the client sent them, so middleware running after `Next` still sees that request. The hop-by-hop headers removed before dispatch stay removed, an `Authorization` that fasthttp derives from the user info of the address and a `User-Agent` that the client gives a request that has none (its `Name`, or `fasthttp`) do not stay on the request, and `X-Real-IP` keeps the value written for the upstream.
+`Balancer`, `Forward`, `DomainForward`, and `BalancerForward` automatically overwrite the `X-Real-IP` header with `c.IP()` before forwarding, so the header carries the address Fiber resolved rather than one the client wrote into it. That address is only as trustworthy as `c.IP()`: with `TrustProxy`, trust only proxies that overwrite the `ProxyHeader` they send, or a client inside a trusted range can still choose it. The address is read from the request as received and written after the `Connection` listing has been applied, and `X-Real-IP` is exempt from that listing, so a client cannot have the header removed by naming it there either (see [hop-by-hop header stripping](#rfc-9110-hop-by-hop-header-stripping)). `Balancer` writes it before `ModifyRequest` runs, so `ModifyRequest` can still set its own value. `DomainForward` only applies the overwrite when the request host matches the configured hostname (matched case-insensitively per RFC 9110 §4.2.3, with or without a port in the `Host` header); non-matching requests are passed on to the next handler unchanged. A configured hostname without a port matches any port. One with a port, such as `example.com:8080` or `[::1]:8080` for an IPv6 literal, matches only that port. A hostname written with non-ASCII letters is converted to Punycode (`xn--` labels) once when the handler is built, because clients send that form in `Host`. After any of the forwarding helpers returns, the request carries its original URI, `Host` and protocol again (the upstream is always spoken to in HTTP/1.1, whatever version the request arrived with), and a redirect that `DoRedirects` follows leaves its method, body, form and credentials as the client sent them, so middleware running after `Next` still sees that request. The hop-by-hop headers removed before dispatch stay removed, an `Authorization` that fasthttp derives from the user info of the address and a `User-Agent` that the client gives a request that has none (its `Name`, or `fasthttp`) do not stay on the request, and `X-Real-IP` keeps the value written for the upstream.
 
 It is the only forwarding header they write: `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `Forwarded` and the like reach the upstream as the client sent them, and an upstream that trusts this proxy, such as a Fiber app with `TrustProxy` set for it, takes them for the proxy's word. Have such an upstream read the client address from `X-Real-IP`, and when clients reach this proxy directly, remove the other headers before forwarding and write the ones the upstream may trust, as below. Behind a front proxy that writes them, they are that proxy's word, so leave them. The loop collects the names as received and deletes them afterwards. It compares them with `_` read as `-`, since CGI, WSGI, Rack and FastCGI upstreams read `X_Forwarded_For` as `X-Forwarded-For` (see below), so it also catches those spellings and, under `DisableHeaderNormalizing`, other letter cases. It drops `X-Original-URL` and `X-Rewrite-URL` too, which some upstreams route by:
 
 ```go
+// The client chose Host too: forward only one of your own host names
+allowedHosts := map[string]bool{"example.com": true, "www.example.com": true}
+
 app.Use(proxy.Balancer(proxy.Config{
     Servers: []string{"http://localhost:3001"},
+    // The upstream runs on this host, which the default policy refuses
+    SecurityPolicy: &proxy.SecurityPolicy{AllowPrivateIPs: true},
     // Edge proxy only: drop the forwarding headers the client sent
     ModifyRequest: func(c fiber.Ctx) error {
         h := &c.Request().Header
@@ -188,7 +193,9 @@ app.Use(proxy.Balancer(proxy.Config{
         for _, name := range names {
             h.Del(name)
         }
-        h.Set(fiber.HeaderXForwardedHost, host)
+        if allowedHosts[host] {
+            h.Set(fiber.HeaderXForwardedHost, host)
+        }
         h.Set(fiber.HeaderXForwardedProto, scheme)
         return nil
     },
@@ -356,8 +363,19 @@ app.Get("/payments", proxy.DomainForward("docs.gofiber.io", "http://localhost:80
 // Authorization for this site included. Strip those before a third party
 // (see X-Real-IP spoof prevention for DisableHeaderNormalizing)
 stripCredentials := func(c fiber.Ctx) error {
-    c.Request().Header.Del(fiber.HeaderCookie)
-    c.Request().Header.Del(fiber.HeaderAuthorization)
+    h := &c.Request().Header
+    // Collect every spelling first: under DisableHeaderNormalizing, Del
+    // matches the name exactly, so a lowercase cookie line would stay
+    var names []string
+    for k := range h.All() {
+        name := string(k)
+        if strings.EqualFold(name, fiber.HeaderCookie) || strings.EqualFold(name, fiber.HeaderAuthorization) {
+            names = append(names, name)
+        }
+    }
+    for _, name := range names {
+        h.Del(name)
+    }
     return c.Next()
 }
 
