@@ -140,7 +140,9 @@ Attach several handlers in a single registration: list the route-specific middle
 
 ```go
 app.Get("/users/:id",
-    func(c fiber.Ctx) error { // 1: require authentication
+    func(c fiber.Ctx) error { // 1: require authentication (placeholder)
+        // Any client can send this header: verify the credential itself in a
+        // real app, for example with the keyauth or basicauth middleware
         if c.Get("Authorization") == "" {
             return c.SendStatus(fiber.StatusUnauthorized) // returns without c.Next(): stops here
         }
@@ -220,7 +222,7 @@ An optional parameter makes only its value optional, never the text around it: l
 
 If an optional parameter sits directly before another parameter and the value it consumed makes the rest of the pattern fail, Fiber retries it as empty: `/:a?:b` matches `/x` with `a` empty and `b` set to `x`. Matching allows at most 16 such retries per route to bound the work for adjacent optional parameters. A route that needs more retries does not match, even if a valid assignment exists. Greedy wildcards do not participate in these retries, and a value that fails its constraint is not retried as empty.
 
-A `Use`, `Group` or mount prefix whose only wildcard is followed only by literal text, such as `/api/*/admin`, covers every path in which that text ends a path segment, such as `/api/acme/admin/admins`, and so does a prefix without wildcards whose last segment holds one named parameter, without a constraint or `?`, followed by literal text, such as `/files/:name.json` for `/files/a.json.json/raw`; an optional or constrained parameter, or two parameters in one segment, still end at the first copy of the text. In other prefix shapes, such as `/api/*/admin/:id` or `/*/+/admin`, a wildcard ends where the router guesses and can miss paths that a route below the prefix answers, and with `StrictRouting` such a prefix keeps its trailing slash. Use a named parameter there, in the prefix and in the routes below it, as in `/api/:tenant/admin/:id`.
+A `Use`, `Group` or mount prefix whose only wildcard is followed only by literal text, such as `/api/*/admin`, covers every path in which that text ends a path segment, such as `/api/acme/admin/admins`, and so does a prefix without wildcards whose last segment holds one named parameter, without a constraint or `?`, followed by literal text, such as `/files/:name.json` for `/files/a.json.json/raw`; an optional or constrained parameter, or two parameters in one segment, still end at the first copy of the text. On every route, not only in a prefix, such a named parameter also ends where its literal text ends the path segment when a `/` and another parameter or wildcard follow the text, as in `/files/:name.json/*` or `/files/:name.json/:part`, so a guard of that shape, or one on `/*` in a `Group` or sub-app on `/files/:name.json`, covers every path that `/files/:name.json/raw` answers. In other prefix shapes, such as `/api/*/admin/:id` or `/*/+/admin`, a wildcard ends where the router guesses and can miss paths that a route below the prefix answers, and with `StrictRouting` such a prefix keeps its trailing slash. Use a named parameter there, in the prefix and in the routes below it, as in `/api/:tenant/admin/:id`.
 
 <Tabs>
 <TabItem value="named" label="Named, optional, greedy">
@@ -352,11 +354,11 @@ Constraints are matching rules, not input validation: if a value fails a constra
 | range(min,max)    | `:age<range(18,120)>`            | 91 (Integer value must be at least 18 but no more than 120)                                 |
 | alpha             | `:name<alpha>`                   | Rick (String must consist of one or more letters: a-z in either case, and other Unicode letters when the path reaches the router as UTF-8, which a percent-encoded path does only with [`UnescapePath`](../api/fiber.md#unescapepath) enabled) |
 | datetime          | `:dob<datetime(2006\\-01\\-02)>` | 2005-11-01                                                                                  |
-| regex(expression) | `:date<regex(\d{4}-\d{2}-\d{2})>` | 2022-08-27 (Must match regular expression)                                                  |
+| regex(expression) | `:date<regex(^\d{4}-\d{2}-\d{2}$)>` | 2022-08-27 (Must match regular expression; without `^` and `$` it may match any part of the value) |
 
 The length constraints (`minLen`, `maxLen`, `len` and `betweenLen`) count bytes, not characters, of the value the router matched: a non-ASCII character counts as its UTF-8 bytes, or as its longer `%XX` form while the path keeps it percent-encoded, which is the default (see [`UnescapePath`](../api/fiber.md#unescapepath)).
 
-Constraint names and arguments are always taken from the pattern as written, even with the default case-insensitive routing: `:code<regex([A-Z]{2})>` keeps matching uppercase codes only, a `datetime` layout keeps its `T` and `Z`, and a custom constraint registered under a mixed-case name is found. A built-in name matches in any letter case (`minLen(4)` and `MinLen(4)` are the same constraint), while a custom constraint name must match exactly.
+Constraint names and arguments are always taken from the pattern as written, even with the default case-insensitive routing: `:code<regex(^[A-Z]{2}$)>` keeps matching uppercase codes only, a `datetime` layout keeps its `T` and `Z`, and a custom constraint registered under a mixed-case name is found. A built-in name matches in any letter case (`minLen(4)` and `MinLen(4)` are the same constraint), while a custom constraint name must match exactly.
 
 :::note
 A constraint with a missing or malformed argument (`:id<min>` or `:id<min(abc)>`) never matches, so the route answers **404** for every request. A name that is neither built in nor a registered [custom constraint](#custom-constraint) is ignored and leaves the parameter unconstrained, so a misspelled constraint does not reject anything. Only `regex(...)` expressions are checked when the route is registered: an invalid one panics.
@@ -404,8 +406,10 @@ app.Get("/:test<min(100);maxLen(5)>", func(c fiber.Ctx) error {
 
 Fiber precompiles the regex when registering routes, so the pattern is matched (not recompiled) on each request. To compile patterns with another regex engine, set [`RegexHandler`](../api/fiber.md#regexhandler); see [Make Fiber Faster](./faster-fiber.md#alternative-regex-engines-for-regex-constraints).
 
+With the default engine, the expression is matched the way [`regexp.MatchString`](https://pkg.go.dev/regexp#Regexp.MatchString) matches: it may match any part of the value, so `regex(\d+)` also lets `1abc` and `abc1` through. Anchor it with `^` and `$` to match the whole value, as the example does. A custom `RegexHandler` matches as its engine does.
+
 ```go
-app.Get(`/:date<regex(\d{4}-\d{2}-\d{2})>`, func(c fiber.Ctx) error {
+app.Get(`/:date<regex(^\d{4}-\d{2}-\d{2}$)>`, func(c fiber.Ctx) error {
     return c.SendString(c.Params("date"))
 })
 
@@ -413,6 +417,9 @@ app.Get(`/:date<regex(\d{4}-\d{2}-\d{2})>`, func(c fiber.Ctx) error {
 // Not Found
 
 // curl -X GET http://localhost:3000/test
+// Not Found
+
+// curl -X GET http://localhost:3000/x2022-08-27y
 // Not Found
 
 // curl -X GET http://localhost:3000/2022-08-27
@@ -452,7 +459,7 @@ Attention, custom constraints can now override built-in constraints. If a custom
 
 Add external constraints when you need stricter rules, such as verifying that a parameter is a valid ULID.
 
-Register a custom constraint before the routes that use it: a route is parsed when it is registered, so a route registered earlier is left without the constraint. Custom constraints registered on a sub-app keep applying to its routes once the sub-app is mounted, and the app that mounts it can use its own constraints in the mount prefix. A parameter in the prefix of a plain mount routes as usual, but the sub-app's own `ErrorHandler` and `Views` are found only under a literal prefix (see [Mounting](../api/app.md#mounting)).
+Register a custom constraint before the routes that use it: a route is parsed when it is registered, so a route registered earlier is left without the constraint. Custom constraints registered on a sub-app keep applying to its routes once the sub-app is mounted, and the app that mounts it can use its own constraints in the mount prefix. When both register a constraint under the same name, or one overrides a built-in, each parameter keeps the constraint of the app that wrote it: the mount prefix matches what middleware on that prefix matches. A name a route's own app does not register is resolved by the apps it is mounted into, never by an app mounted beside it. The mount prefix is the exception: a name in it that the mounting app does not register takes the sub-app's constraint in the mounted routes, so register it on the app that writes the prefix. A parameter in the prefix of a plain mount routes as usual, but the sub-app's own `ErrorHandler` and `Views` are found only under a literal prefix (see [Mounting](../api/app.md#mounting)).
 
 ```go
 // CustomConstraint is an interface for custom constraints
@@ -644,7 +651,7 @@ app.Head("/users/:id", func(c fiber.Ctx) error {
 })
 ```
 
-The replacement covers the `GET` routes of the same app registered with the same [`Domain`](../api/app.md#domain) pattern, or with none. A `HEAD` route on another `Domain` pattern, or in a mounted sub-app, keeps its place in the route order instead: the generated route of a `GET` route registered before it runs first, so register or mount it ahead of that `GET` route when it has to answer first.
+The replacement covers the `GET` routes of the same app registered with the same [`Domain`](../api/app.md#domain) pattern, or with none. The path has to be the same pattern. Its letter case does not matter under the default case-insensitive routing, but a pattern with other [constraints](#constraints), such as `:id<regex(^\D+$)>` beside `:id<regex(^\d+$)>`, or one that escapes what the other reads as a parameter (`/files/\:id`), is another path: its `GET` routes keep their generated routes. A `HEAD` route on another `Domain` pattern, or in a mounted sub-app, keeps its place in the route order instead: the generated route of a `GET` route registered before it runs first, so register or mount it ahead of that `GET` route when it has to answer first.
 
 To opt out globally, start the app with `DisableHeadAutoRegister`:
 

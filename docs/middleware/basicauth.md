@@ -78,6 +78,11 @@ hashing algorithm from a prefix:
 If no prefix is present, the value is interpreted as a SHA-256 digest encoded in
 hex or base64. Plaintext passwords are rejected.
 
+Prefer bcrypt for passwords people choose. A SHA-256 or SHA-512 digest is
+unsalted and fast to compute, so anyone who obtains the configuration can try
+billions of guesses per second against it, and the same password always gives
+the same digest.
+
 The middleware decodes the credentials as UTF-8 and normalizes them to Unicode
 NFC before it compares them, so hash a password that contains non-ASCII
 characters in its NFC form. Credentials that are not valid UTF-8, or that
@@ -128,8 +133,8 @@ Users: map[string]string{
 | Charset         | `string`                    | Charset sent in the `WWW-Authenticate` header. Only `"UTF-8"` is supported (case-insensitive). | `"UTF-8"` |
 | HeaderLimit     | `int`                       | Maximum allowed length of the `Authorization` header. Requests exceeding this limit are rejected. | `8192` |
 | Authorizer      | `func(string, string, fiber.Ctx) bool` | Authorizer defines a function to check the credentials. It will be called with a username, password, and the current context and is expected to return true or false to indicate approval. When set, it replaces the check against `Users`, which is then neither consulted nor validated.  | `nil`                 |
-| Unauthorized    | `fiber.Handler`             | Unauthorized defines the response body for unauthorized responses.                                                                                                    | `nil`                 |
-| BadRequest      | `fiber.Handler`             | BadRequest defines the response for malformed `Authorization` headers, a request carrying the field on more than one line included.                        | `nil`                 |
+| Unauthorized    | `fiber.Handler`             | Unauthorized defines the response body for unauthorized responses. It runs with the `401` status, `WWW-Authenticate`, `Cache-Control: no-store` and `Vary: Authorization` already set, which it may replace. A browser shows its login prompt for the challenge: delete it with `c.Response().Header.Del(fiber.HeaderWWWAuthenticate)` to leave it out. | `nil`                 |
+| BadRequest      | `fiber.Handler`             | BadRequest defines the response for malformed `Authorization` headers, a request carrying the field on more than one line included. It runs with the `400` status already set. | `nil`                 |
 
 ## Default Config
 

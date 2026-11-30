@@ -76,7 +76,10 @@ app.Get("/feed", func(c fiber.Ctx) error {
     if pageInfo.Cursor != "" {
         // Decode the cursor to get keyset values
         values := pageInfo.CursorValues()
-        // Use values["id"], values["created_at"], etc. for WHERE clause
+        // Use values["id"], values["created_at"], etc. for WHERE clause. The
+        // client can forge the cursor, which is not signed: check each value's
+        // type, pass it as a bound query parameter, and take the user or tenant
+        // scope from the request's authentication, never from the cursor
     }
 
     // results is a slice of items from your database query

@@ -61,7 +61,7 @@ app.Use(csrf.New(csrf.Config{
 2. **Use sessions** for authenticated applications
 3. **Set `CookieSecure: true`** and appropriate SameSite values
 4. **Implement XSS protection** alongside CSRF
-5. **Regenerate tokens** after auth changes
+5. **Regenerate tokens** after auth changes. With `Session`, the token is session data and `Regenerate()` keeps it, so delete it at login too: `csrf.HandlerFromContext(c).DeleteToken(c)`
 6. **Use `__Host-` cookie prefix** when possible
 
 :::warning BREACH Protection
@@ -131,7 +131,7 @@ Requests that carry neither header are allowed, so this middleware does not repl
 :::
 
 :::warning Trusted origins are trusted completely
-With `csrf.New`, a request from a trusted origin still needs a valid token. Here a match is the entire check. A wildcard such as `https://*.example.com` extends it to every subdomain, including one that serves user content or one an attacker takes over through a dangling DNS record. Prefer exact origins.
+With `csrf.New`, a request from a trusted origin still needs a valid token, though in the default double-submit mode a sibling subdomain can plant one in the cookie unless the cookie name carries the `__Host-` prefix. Here a match is the entire check. A wildcard such as `https://*.example.com` extends it to every subdomain, including one that serves user content or one an attacker takes over through a dangling DNS record. Prefer exact origins.
 :::
 
 Differences from `net/http.CrossOriginProtection`:
@@ -380,8 +380,13 @@ Chaining extractors increases complexity. Use only when you need to support mult
 app.Use(csrf.New(csrf.Config{
     TrustedOrigins: []string{
         "https://trusted.example.com",
-        "https://*.example.com", // Wildcard subdomains
+        "https://*.example.com", // Wildcard subdomains: every one of them is trusted
     },
+    // A trusted subdomain can set a cookie for example.com, and with it the
+    // token it then submits. The __Host- prefix makes browsers refuse that
+    // cookie from a subdomain; it needs CookieSecure
+    CookieName:   "__Host-csrf_",
+    CookieSecure: true,
 }))
 ```
 
@@ -469,7 +474,7 @@ func (h *csrf.Handler) DeleteToken(c fiber.Ctx) error
 | CookieHTTPOnly    | `bool`                             | Prevent JavaScript access (**use `false` for SPAs**)                                                                          | `false`                      |
 | CookieSameSite    | `string`                           | SameSite attribute (**use "Lax" or "Strict"**)                                                                                | `"Lax"`                      |
 | CookieSessionOnly | `bool`                             | Session-only cookie (expires on browser close)                                                                                | `false`                      |
-| IdleTimeout       | `time.Duration`                    | Token expiration time, counted from its last use. In session mode behind the session middleware, a token is renewed only once less than half of it is left, so there it stays valid for at least half of `IdleTimeout` and at most `IdleTimeout` after its last use (set twice the idle window you want), and the cookie expires with it; a request that finds its token fresh does not count as a change of the session, so its save cannot override a change another request stored meanwhile, while the session middleware still writes the session back on every request to slide its idle timeout. Without the session middleware in front, the token is renewed and the session saved on every request. | `30 * time.Minute`           |
+| IdleTimeout       | `time.Duration`                    | Token expiration time, counted from its last use. In session mode behind the session middleware, a token is renewed only once less than half of it is left, so there it stays valid for at least half of `IdleTimeout` and at most `IdleTimeout` after its last use (set twice the idle window you want), and the cookie expires with it; a request that finds its token fresh, or a safe request without the cookie that is handed that token again, does not count as a change of the session, so its save cannot override a change another request stored meanwhile, while the session middleware still writes the session back on every request to slide its idle timeout. Without the session middleware in front, the token is renewed and the session saved on every request. | `30 * time.Minute`           |
 | KeyGenerator      | `func() string`                    | Token generation function                                                                                                     | `utils.SecureToken`               |
 | ErrorHandler      | `fiber.ErrorHandler`               | Custom error handler                                                                                                          | `defaultErrorHandler`        |
 | Extractor         | `extractors.Extractor`             | Token extraction method with metadata                                                                                         | `extractors.FromHeader("X-Csrf-Token")` |

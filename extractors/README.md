@@ -97,7 +97,8 @@ case extractors.SourceHeader:
 case extractors.SourceCookie:
     // HTTP cookies - client-side stored data
 case extractors.SourceQuery:
-    // URL query parameters - visible in URLs and logs (security consideration)
+    // URL query parameters - visible in URLs and logs: reject a secret sent here
+    return fiber.ErrUnauthorized
 case extractors.SourceForm:
     // Form data - POST body data
 case extractors.SourceParam:

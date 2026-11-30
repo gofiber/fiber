@@ -30,7 +30,7 @@ type RequestHook func(*Client, *Request) error
 A request hook receives both the `Client` and the `Request` objects, allowing you to modify the request before it leaves your application. For example, you could:
 
 - Change the host URL.
-- Log request details (method, URL, headers).
+- Log request details (method, URL, headers), with credentials such as `Authorization` and `Cookie` redacted.
 - Add or modify headers or query parameters.
 - Intercept and apply custom authentication logic.
 
@@ -204,9 +204,13 @@ func main() {
         fmt.Printf("HTTP protocol: %s\n\n", resp.Protocol())
 
         fmt.Println("Response Headers:")
-       for key, value := range resp.RawResponse.Header.All() {
-           fmt.Printf("%s: %s\n", key, value)
-       }
+        for key, value := range resp.RawResponse.Header.All() {
+            // Set-Cookie carries credentials: don't write its value out
+            if strings.EqualFold(string(key), "Set-Cookie") {
+                value = []byte("[redacted]")
+            }
+            fmt.Printf("%s: %s\n", key, value)
+        }
 
         return nil
     })
@@ -246,7 +250,7 @@ X-Cache: HIT
 Fiber includes built-in response hooks:
 
 - **parserResponseCookie**: Parses cookies from the response and stores them in the response object and cookie jar if available. An attribute that cannot be parsed is ignored on its own, in the response and in the jar alike; the cookie keeps its name, its value and its other attributes.
-- **logger**: Logs information about the raw request and response. It uses the `log.CommonLogger` interface. Only the headers are logged for a streamed body, and nothing is logged when the client has no logger.
+- **logger**: Logs information about the raw request and response. It uses the `log.CommonLogger` interface. Only the headers are logged for a streamed body, and nothing is logged when the client has no logger. It runs only in [debug mode](./rest.md#debug) and logs headers such as `Authorization` and `Cookie` as they are, so keep debug mode out of production.
 
 :::info
 If a response hook returns an error, Fiber skips the remaining hooks and returns that error.

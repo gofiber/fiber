@@ -116,7 +116,8 @@ TrustProxyConfig: fiber.TrustProxyConfig{
         "2001:db8::/32",        // IPv6 range
     },
 
-    // Or use convenience flags:
+    // Or use convenience flags. Set only those that match where your proxy
+    // runs: each one lets every host in its range set the client IP
     Loopback:   true,  // Trust 127.0.0.0/8, ::1/128
     LinkLocal:  true,  // Trust 169.254.0.0/16, fe80::/10
     Private:    true,  // Trust 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, fc00::/7
@@ -178,9 +179,12 @@ func main() {
         return c.SendString("Your IP: " + c.IP())
     })
 
-    log.Fatal(app.Listen(":3000"))
+    // Listen on loopback only, so clients cannot bypass Nginx
+    log.Fatal(app.Listen("127.0.0.1:3000"))
 }
 ```
+
+Nginx sets `$host` from the `Host` the client sent, so behind this config `c.Host()`, `c.Hostname()` and `c.BaseURL()` are still chosen by the client. Check them against your own host names before you build absolute links or redirects from them.
 
 ### Scheme and Host Behind a Proxy
 
@@ -194,7 +198,7 @@ For an untrusted peer Fiber ignores these headers and uses the connection itself
 
 ### Testing Your Configuration
 
-You can verify your configuration is working:
+You can verify your configuration is working with a temporary route. Remove it once you are done, or keep it off the public listener: it shows anyone who asks the proxy's address and whether forwarded headers are trusted.
 
 ```go
 app.Get("/debug", func(c fiber.Ctx) error {
