@@ -2010,6 +2010,8 @@ func Test_FiberApp_HijackIsUnsent(t *testing.T) {
 		return err
 	})
 	app.Get("/", func(c fiber.Ctx) error {
+		// Asking for the response before the hijack cannot work here: net/http owns the connection.
+		c.RequestCtx().HijackSetNoResponse(false)
 		c.Hijack(func(net.Conn) {})
 		return c.SendString("page")
 	})

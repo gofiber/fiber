@@ -47,6 +47,12 @@ func Test_NoFinal(t *testing.T) {
 			ctx.Hijack(func(net.Conn) {})
 		}},
 		{name: "hijacked after the response", run: func(ctx *fasthttp.RequestCtx) { ctx.Hijack(func(net.Conn) {}) }},
+		{name: "hijacked after MarkHijack", want: true, run: func(ctx *fasthttp.RequestCtx) {
+			MarkHijack(ctx)
+			ctx.HijackSetNoResponse(false)
+			ctx.Hijack(func(net.Conn) {})
+		}},
+		{name: "MarkHijack without a hijack", run: MarkHijack},
 		{name: "hijacked after a 101", want: true, run: func(ctx *fasthttp.RequestCtx) {
 			ctx.SetStatusCode(fasthttp.StatusSwitchingProtocols)
 			ctx.Hijack(func(net.Conn) {})

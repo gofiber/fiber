@@ -24,6 +24,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/headerlist"
 	"github.com/gofiber/fiber/v3/internal/requesthold"
+	"github.com/gofiber/fiber/v3/internal/unsent"
 	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/gofiber/utils/v2"
 	"github.com/valyala/fasthttp"
@@ -1045,8 +1046,9 @@ func handlerFunc(app *fiber.App, h ...fiber.Handler) http.HandlerFunc {
 		// closed must not be in the response of this request.
 		fctx.Request.Reset()
 		fctx.Response.Reset()
-		// The connection is net/http's, so a hijack here sends no response: middleware must not store or count one.
-		fctx.HijackSetNoResponse(true)
+		// The connection is net/http's, so a hijack here sends no response, whatever flag the handler sets: middleware
+		// must not store or count one.
+		unsent.MarkHijack(fctx)
 		defer func() {
 			// As fasthttp's server does, leave a timed-out ctx to the handler that may still run on it. So for
 			// a net/http handler that flushed and outlived its response: the next Reset would wait for it.
