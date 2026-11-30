@@ -1378,7 +1378,8 @@ app.Post("/upload", func(c fiber.Ctx) error {
   }
 
   // Copy into a temporary file, removed unless the upload is accepted, so a
-  // body that is too large or breaks off leaves nothing behind
+  // body that is too large or breaks off leaves nothing behind. The ./uploads
+  // directory must already exist.
   tmp, err := os.CreateTemp("./uploads", "upload-*")
   if err != nil {
     return err
