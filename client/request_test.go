@@ -1271,6 +1271,24 @@ func Test_SetValWithStruct(t *testing.T) {
 		SetValWithStruct(p, "param", 5)
 		require.Equal(t, 0, p.Len())
 	})
+
+	t.Run("float32 and complex64 should use their own size", func(t *testing.T) {
+		t.Parallel()
+		type small float32
+		p := &QueryParam{Args: fasthttp.AcquireArgs()}
+
+		SetValWithStruct(p, "param", struct {
+			C128  complex128
+			C64   complex64
+			F64   float64
+			F32   float32
+			Named small
+		}{F32: 0.1, C64: 0.1 + 0.2i, Named: 0.3, F64: 0.1, C128: 0.1 + 0.2i})
+
+		clientTestBStructParams{single: map[string]string{
+			"F32": "0.1", "C64": "(0.1+0.2i)", "Named": "0.3", "F64": "0.1", "C128": "(0.1+0.2i)",
+		}}.require(t, p)
+	})
 }
 
 func Benchmark_SetValWithStruct(b *testing.B) {
