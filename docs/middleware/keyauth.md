@@ -83,7 +83,7 @@ For a more detailed example, see the [`envoy-extauthz`](https://github.com/gofib
 
 ### Authenticate only certain endpoints
 
-Use the `Next` function to run KeyAuth only on selected routes.
+Use a route group to run KeyAuth only on selected routes. The router applies the middleware and handlers to the same normalized paths. The middleware covers the whole `/api` prefix, not only the routes registered through `api`: a route registered after the group as `app.Get("/api/health", ...)` needs a key too.
 
 ```go
 package main
@@ -94,17 +94,9 @@ import (
     "github.com/gofiber/fiber/v3"
     "github.com/gofiber/fiber/v3/extractors"
     "github.com/gofiber/fiber/v3/middleware/keyauth"
-    "regexp"
-    "strings"
 )
 
-var (
-    apiKey        = "correct horse battery staple"
-    protectedURLs = []*regexp.Regexp{
-        regexp.MustCompile("^/authenticated$"),
-        regexp.MustCompile("^/auth2$"),
-    }
-)
+var apiKey = "correct horse battery staple"
 
 func validateAPIKey(c fiber.Ctx, key string) (bool, error) {
     hashedAPIKey := sha256.Sum256([]byte(apiKey))
@@ -116,24 +108,10 @@ func validateAPIKey(c fiber.Ctx, key string) (bool, error) {
     return false, keyauth.ErrMissingOrMalformedAPIKey
 }
 
-func authFilter(c fiber.Ctx) bool {
-    originalURL := strings.ToLower(c.OriginalURL())
-
-    for _, pattern := range protectedURLs {
-        if pattern.MatchString(originalURL) {
-            // Run middleware for protected routes
-            return false
-        }
-    }
-    // Skip middleware for non-protected routes
-    return true
-}
-
 func main() {
     app := fiber.New()
 
-    app.Use(keyauth.New(keyauth.Config{
-        Next:      authFilter,
+    api := app.Group("/api", keyauth.New(keyauth.Config{
         Extractor: extractors.FromCookie("access_token"),
         Validator: validateAPIKey,
     }))
@@ -141,10 +119,10 @@ func main() {
     app.Get("/", func(c fiber.Ctx) error {
         return c.SendString("Welcome")
     })
-    app.Get("/authenticated", func(c fiber.Ctx) error {
+    api.Get("/authenticated", func(c fiber.Ctx) error {
         return c.SendString("Successfully authenticated!")
     })
-    app.Get("/auth2", func(c fiber.Ctx) error {
+    api.Get("/auth2", func(c fiber.Ctx) error {
         return c.SendString("Successfully authenticated 2!")
     })
 
@@ -159,14 +137,22 @@ func main() {
 curl http://localhost:3000
 #> Welcome
 
-# /authenticated requires authentication
-curl --cookie "access_token=correct horse battery staple" http://localhost:3000/authenticated
+# /api/authenticated without a key -> 401 missing or invalid API Key
+curl http://localhost:3000/api/authenticated
+#> missing or invalid API Key
+
+# /api/authenticated requires authentication
+curl --cookie "access_token=correct horse battery staple" http://localhost:3000/api/authenticated
 #> Successfully authenticated!
 
-# /auth2 requires authentication too
-curl --cookie "access_token=correct horse battery staple" http://localhost:3000/auth2
+# /api/auth2 requires authentication too
+curl --cookie "access_token=correct horse battery staple" http://localhost:3000/api/auth2
 #> Successfully authenticated 2!
 ```
+
+:::caution
+Don't use `Next` to pick the routes that need a key by matching their path. [`c.OriginalURL()`](../api/ctx.md#originalurl) is the request target as the client sent it, query included, while the router matches the normalized path and, by default, ignores letter case and a trailing slash. If this example registered KeyAuth with `app.Use` and a `Next` that runs it only when `c.OriginalURL()` is `/api/authenticated`, requests for `/api/authenticated?x`, `/api/authenticated/`, `/api/x/../authenticated` and `/api/%61uthenticated` would skip KeyAuth and still reach the `/api/authenticated` handler. [`c.Path()`](../api/ctx.md#path) is not enough either: under the default config it keeps the letter case and the trailing slash the client sent, so a filter on it lets `/API/authenticated` and `/api/authenticated/` through. If you do use `Next` with KeyAuth, return `true` only for requests you know to be public, so that a spelling the filter does not recognize is authenticated rather than skipped. Match the method as well as the exact path, as in `c.Method() == fiber.MethodGet && c.Path() == "/"`, since a path can be public for `GET` and protected for `POST`.
+:::
 
 ### Apply middleware in the handler
 
