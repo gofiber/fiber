@@ -235,6 +235,8 @@ func Test_FormBinder_BindMultipart_KeysOfOneField(t *testing.T) {
 		writeFormFile(t, mw, "Avatar", "other.txt", "other")
 		writeFormFile(t, mw, "user[avatar]", "bracket.txt", "bracket")
 		writeFormFile(t, mw, "user.avatar", "dot.txt", "dot")
+		// user[Avatar] sorts last, but files go by their keys, and user.avatar sorts after user.Avatar.
+		writeFormFile(t, mw, "user[Avatar]", "upper.txt", "upper")
 		writeFormFile(t, mw, "docs", "a.txt", "a")
 		writeFormFile(t, mw, "docs[]", "b.txt", "b")
 		writeFormFile(t, mw, "user[docs]", "c.txt", "c")
