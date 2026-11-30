@@ -454,6 +454,14 @@ func Test_Detach(t *testing.T) {
 			req.Header.SetUserAgent("px")
 			req.Header.SetContentType("text/html")
 			require.Equal(t, held, lineValues(aliased))
+
+			// The old buffers stay out of the pool: requests filled from it leave them alone.
+			for range 8 {
+				r := fasthttp.AcquireRequest()
+				require.NoError(t, r.Header.Read(bufio.NewReader(strings.NewReader(strings.ToUpper(raw)))))
+				fasthttp.ReleaseRequest(r)
+			}
+			require.Equal(t, held, lineValues(aliased))
 		})
 	}
 
