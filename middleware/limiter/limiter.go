@@ -83,10 +83,14 @@ func (cfg *Config) limit(c fiber.Ctx) (int, bool) {
 // skipsHit reports whether a Skip option gives the hit back. A request sent no response is neither
 // a success nor a failure, so it counts under both.
 func (cfg *Config) skipsHit(c fiber.Ctx, err error) bool {
-	if (!cfg.SkipSuccessfulRequests && !cfg.SkipFailedRequests) || unsent.Is(c.RequestCtx()) {
+	if !cfg.SkipSuccessfulRequests && !cfg.SkipFailedRequests {
 		return false
 	}
 	statusCode := getEffectiveStatusCode(c, err)
+	// A timed-out request is judged by the timeout response alone: its abandoned handler may still write c.
+	if timeoutResponse(c) == nil && unsent.NoFinal(c.RequestCtx(), statusCode) {
+		return false
+	}
 	return (cfg.SkipSuccessfulRequests && statusCode < fiber.StatusBadRequest) ||
 		(cfg.SkipFailedRequests && statusCode >= fiber.StatusBadRequest)
 }

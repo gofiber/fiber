@@ -177,7 +177,7 @@ A request that passes costs one storage read and one write. A second read and wr
 
 A request the [timeout middleware](./timeout.md) gave up on is answered with the timeout response, while its handler may still be writing the response in the context. The limiter leaves that response alone: the timeout response carries no `X-RateLimit-*` headers, and `SkipFailedRequests` and `SkipSuccessfulRequests` judge the status of the timeout response.
 
-A request that is sent no final response, because the handler ends it with `c.Drop()` or hijacks the connection with `HijackSetNoResponse(true)` (as the [adaptor](./adaptor.md) does for an aborted net/http handler) or after a `1xx` such as a WebSocket upgrade, is neither a success nor a failure: it keeps its hit under both `SkipSuccessfulRequests` and `SkipFailedRequests`. A hijack after a final response counts by that response's status.
+A request that is sent no final response, because the handler ends it with `c.Drop()` or hijacks the connection with `HijackSetNoResponse(true)` (as the [adaptor](./adaptor.md) does for an aborted net/http handler), after a `1xx` such as a WebSocket upgrade, or after a `2xx` to `CONNECT`, which opens a tunnel, is neither a success nor a failure: it keeps its hit under both `SkipSuccessfulRequests` and `SkipFailedRequests`. A hijack after any other final response counts by its status, which is the error's status when the handler returns an error.
 
 ## Config
 

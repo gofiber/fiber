@@ -13,10 +13,18 @@ func Mark(ctx *fasthttp.RequestCtx) {
 	ctx.SetUserValue(key{}, true)
 }
 
-// Is reports whether ctx is sent no final response: Mark flagged it, or the connection was hijacked with
-// HijackSetNoResponse(true), as the adaptor does for an aborted net/http handler, or after a 1xx such as an upgrade.
+// Is reports whether ctx may be sent no response: Mark flagged it, or the connection was hijacked, as the
+// adaptor also does for an aborted net/http handler. fasthttp sends the response before a hijack handler
+// unless HijackSetNoResponse(true) was set, and what the hijack handler writes is not in it, so every hijack counts.
 func Is(ctx *fasthttp.RequestCtx) bool {
-	if ctx.Hijacked() && (ctx.HijackNoResponse() || ctx.Response.StatusCode() < fasthttp.StatusOK) {
+	return ctx.Hijacked() || ctx.UserValue(key{}) != nil
+}
+
+// NoFinal reports whether ctx, answered with status, gets no final response: Mark flagged it, or it was hijacked
+// with HijackSetNoResponse(true) as the adaptor does, after a 1xx such as an upgrade, or after a 2xx to CONNECT.
+func NoFinal(ctx *fasthttp.RequestCtx, status int) bool {
+	if ctx.Hijacked() && (ctx.HijackNoResponse() || status < fasthttp.StatusOK ||
+		(status < fasthttp.StatusMultipleChoices && ctx.IsConnect())) {
 		return true
 	}
 	return ctx.UserValue(key{}) != nil

@@ -2006,7 +2006,7 @@ func Test_FiberApp_HijackIsUnsent(t *testing.T) {
 	var seen bool
 	app.Use(func(c fiber.Ctx) error {
 		err := c.Next()
-		seen = unsent.Is(c.RequestCtx())
+		seen = unsent.NoFinal(c.RequestCtx(), c.Res().StatusCode())
 		return err
 	})
 	app.Get("/", func(c fiber.Ctx) error {

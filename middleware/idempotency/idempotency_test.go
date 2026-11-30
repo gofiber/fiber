@@ -1236,35 +1236,24 @@ func Test_Idempotency_DroppedRequestIsNotStored(t *testing.T) {
 	}
 }
 
-// A hijack after a final response stores it and the retry is answered with it; after a 101 upgrade there is no
-// final response, so the retry runs the handler again.
-func Test_Idempotency_HijackAfterResponse(t *testing.T) {
+// What a hijack handler writes after the response is not in it, so a hijack fasthttp did answer is not stored
+// either: the retry runs the handler again.
+func Test_Idempotency_HijackAfterResponseIsNotStored(t *testing.T) {
 	t.Parallel()
-	for _, tc := range []struct {
-		name   string
-		status int
-		calls  int32
-	}{
-		{name: "final", status: fiber.StatusOK, calls: 1},
-		{name: "upgrade", status: fiber.StatusSwitchingProtocols, calls: 2},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			app := fiber.New()
-			s := storagetest.New()
-			app.Use(New(Config{Storage: s, Lock: &stubLock{}}))
-			var calls atomic.Int32
-			app.Post("/", func(c fiber.Ctx) error {
-				calls.Add(1)
-				c.Hijack(func(net.Conn) {})
-				return c.SendStatus(tc.status)
-			})
+	app := fiber.New()
+	s := storagetest.New()
+	app.Use(New(Config{Storage: s, Lock: &stubLock{}}))
+	var calls atomic.Int32
+	app.Post("/", func(c fiber.Ctx) error {
+		calls.Add(1)
+		c.Hijack(func(net.Conn) {})
+		return c.SendString("sent")
+	})
 
-			for range 2 {
-				apptest.Expect(t, app, apptest.Req(fiber.MethodPost, "/", apptest.WithHeader(ConfigDefault.KeyHeader, validKey)), tc.status)
-			}
-			require.Equal(t, tc.calls, calls.Load())
-			require.Equal(t, tc.calls == 1, len(s.Calls(storagetest.OpSet)) > 0)
-		})
+	for range 2 {
+		apptest.ExpectBody(t, app, apptest.Req(fiber.MethodPost, "/", apptest.WithHeader(ConfigDefault.KeyHeader, validKey)),
+			fiber.StatusOK, "sent")
 	}
+	require.Empty(t, s.Calls(storagetest.OpSet))
+	require.Equal(t, int32(2), calls.Load())
 }
