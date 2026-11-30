@@ -1396,6 +1396,12 @@ app.Post("/upload", func(c fiber.Ctx) error {
   if written > maxUpload {
     return c.Error(fiber.StatusRequestEntityTooLarge)
   }
+  // A client that hangs up early ends the stream without an error when the
+  // body has a declared length, so check that all of it arrived (a chunked
+  // body declares none, and breaking one off fails the copy above)
+  if n := c.ContentLength(); n >= 0 && written != int64(n) {
+    return fiber.ErrBadRequest
+  }
   if err := tmp.Close(); err != nil {
     return err
   }

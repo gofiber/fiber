@@ -265,10 +265,12 @@ app.Post("/logout", func(c fiber.Ctx) error {
 app.Post("/login", func(c fiber.Ctx) error {
     sess := session.FromContext(c)
 
-    // Validate credentials (implement your own validation)
+    // Check the credentials and get the ID of the account that matched, as
+    // checkCredentials does above (implement your own)
     email := c.FormValue("email")
     password := c.FormValue("password")
-    if !isValidUser(email, password) {
+    userID, ok := checkCredentials(email, password)
+    if !ok {
         return c.Status(401).JSON(fiber.Map{"error": "Invalid credentials"})
     }
 
@@ -279,7 +281,7 @@ app.Post("/login", func(c fiber.Ctx) error {
     }
 
     // Add authentication data to existing session
-    sess.Set("user_id", getUserID(email))
+    sess.Set("user_id", userID)
     sess.Set("authenticated", true)
     sess.Set("login_time", time.Now().Unix())
 
@@ -1083,10 +1085,12 @@ func main() {
     app.Post("/login", func(c fiber.Ctx) error {
         sess := session.FromContext(c)
 
-        // Check the credentials (see isValidUser below)
+        // Check the credentials and get the ID of the account that matched
+        // (see checkCredentials below)
         email := c.FormValue("email")
         password := c.FormValue("password")
-        if !isValidUser(email, password) {
+        userID, ok := checkCredentials(email, password)
+        if !ok {
             return c.Status(401).JSON(fiber.Map{"error": "Invalid credentials"})
         }
 
@@ -1096,7 +1100,7 @@ func main() {
             return c.Status(500).JSON(fiber.Map{"error": "Session error"})
         }
 
-        sess.Set("user_id", getUserID(email)) // the account that just authenticated
+        sess.Set("user_id", userID) // the account that just authenticated
         sess.Set("authenticated", true)
 
         return c.JSON(fiber.Map{"status": "logged in"})
@@ -1117,15 +1121,12 @@ func main() {
     app.Listen(":3000")
 }
 
-// Helper functions (implement these properly in production)
-func isValidUser(email, password string) bool {
-    // Look up the stored password hash for email and compare it in constant
-    // time, for example with bcrypt.CompareHashAndPassword. Until then, refuse
-    return false
-}
-
-func getUserID(email string) int {
-    return 1 // Return actual user ID from database
+// Helper function (implement it properly in production)
+func checkCredentials(email, password string) (int, bool) {
+    // Look up the account for email, compare the password with its stored hash
+    // in constant time, for example with bcrypt.CompareHashAndPassword, and
+    // return that account's ID. Until then, refuse
+    return 0, false
 }
 ```
 
