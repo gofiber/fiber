@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
@@ -2206,5 +2207,30 @@ func Test_Limiter_UnsentRequestIsCounted(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+// A hijack after a final response counts by its status; after a 101 upgrade it keeps its hit, as an unsent request.
+func Test_Limiter_HijackedRequest(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name           string
+		status, second int
+	}{
+		{name: "final", status: fiber.StatusOK, second: fiber.StatusOK},
+		{name: "upgrade", status: fiber.StatusSwitchingProtocols, second: fiber.StatusTooManyRequests},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Use(New(Config{Max: 1, Expiration: time.Minute, SkipSuccessfulRequests: true}))
+			app.Get("/", func(c fiber.Ctx) error {
+				c.Hijack(func(net.Conn) {})
+				return c.SendStatus(tc.status)
+			})
+
+			apptest.Expect(t, app, "/", tc.status)
+			apptest.Expect(t, app, "/", tc.second)
+		})
 	}
 }

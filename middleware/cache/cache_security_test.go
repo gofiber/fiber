@@ -2443,9 +2443,8 @@ func Test_Cache_DroppedRequestIsNotStored(t *testing.T) {
 	}
 }
 
-// fasthttp does not report whether it sends the response before a hijack handler, so a hijack it did answer
-// is not stored either.
-func Test_Cache_HijackAfterResponseIsNotStored(t *testing.T) {
+// A hijack after a final response leaves that response sent, so it is stored.
+func Test_Cache_HijackAfterResponseIsStored(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
 	app.Use(New())
@@ -2454,6 +2453,6 @@ func Test_Cache_HijackAfterResponseIsNotStored(t *testing.T) {
 		return c.SendString("page")
 	})
 
-	cacheTestCRequireReply(t, cacheTestCGet(t, app, "/"), cacheUnreachable, "page")
-	cacheTestCRequireReply(t, cacheTestCGet(t, app, "/"), cacheUnreachable, "page")
+	cacheTestCRequireReply(t, cacheTestCGet(t, app, "/"), cacheMiss, "page")
+	cacheTestCRequireReply(t, cacheTestCGet(t, app, "/"), cacheHit, "page")
 }

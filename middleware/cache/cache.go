@@ -1080,7 +1080,7 @@ func New(config ...Config) fiber.Handler {
 		status := c.Res().StatusCode()
 		refused := foundAtLookup && refusesCredential(status)
 
-		// A dropped or hijacked connection is sent nothing: only a refusal on it is a verdict.
+		// A dropped connection, or one hijacked before a final response, is sent nothing: only a refusal on it is a verdict.
 		if !refused && unsent.Is(c.RequestCtx()) {
 			markUnreachable()
 			return nil

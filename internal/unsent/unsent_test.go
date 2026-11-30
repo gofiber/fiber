@@ -21,8 +21,11 @@ func Test_Is(t *testing.T) {
 			ctx.HijackSetNoResponse(true)
 			ctx.Hijack(func(net.Conn) {})
 		}},
-		// fasthttp does not report HijackSetNoResponse, so a hijack it answers first counts as well.
-		{name: "hijacked after the response", want: true, run: func(ctx *fasthttp.RequestCtx) { ctx.Hijack(func(net.Conn) {}) }},
+		{name: "hijacked after the response", run: func(ctx *fasthttp.RequestCtx) { ctx.Hijack(func(net.Conn) {}) }},
+		{name: "hijacked after a 101", want: true, run: func(ctx *fasthttp.RequestCtx) {
+			ctx.SetStatusCode(fasthttp.StatusSwitchingProtocols)
+			ctx.Hijack(func(net.Conn) {})
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

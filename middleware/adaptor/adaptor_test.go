@@ -25,6 +25,7 @@ import (
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
+	"github.com/gofiber/fiber/v3/internal/unsent"
 	"github.com/gofiber/fiber/v3/middleware/sse"
 	"github.com/gofiber/fiber/v3/middleware/timeout"
 	"github.com/gofiber/utils/v2"
@@ -1996,6 +1997,27 @@ func Test_FiberApp_Hijack(t *testing.T) {
 		require.PanicsWithValue(t, "after hijack", func() { handler.ServeHTTP(httptest.NewRecorder(), panics) })
 		require.Equal(t, "false", adaptorTestServe(handler, apptest.Req(http.MethodGet, "/")).Body.String())
 	}
+}
+
+// Test_FiberApp_HijackIsUnsent pins that middleware sees a hijack behind FiberApp, which gets no response, as unsent.
+func Test_FiberApp_HijackIsUnsent(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	var seen bool
+	app.Use(func(c fiber.Ctx) error {
+		err := c.Next()
+		seen = unsent.Is(c.RequestCtx())
+		return err
+	})
+	app.Get("/", func(c fiber.Ctx) error {
+		c.Hijack(func(net.Conn) {})
+		return c.SendString("page")
+	})
+
+	require.PanicsWithValue(t, http.ErrAbortHandler, func() {
+		FiberApp(app).ServeHTTP(httptest.NewRecorder(), apptest.Req(http.MethodGet, "/"))
+	})
+	require.True(t, seen)
 }
 
 func Test_FiberApp_RemoteAddrSurvivesPooling(t *testing.T) {

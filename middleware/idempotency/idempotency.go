@@ -242,7 +242,7 @@ func New(config ...Config) fiber.Handler {
 			return err
 		}
 
-		// A dropped or hijacked connection is sent nothing, so there is no answer to replay.
+		// A dropped connection, or one hijacked before a final response, is sent nothing, so there is no answer to replay.
 		if unsent.Is(c.RequestCtx()) {
 			return nil
 		}

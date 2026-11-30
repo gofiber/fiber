@@ -1045,6 +1045,8 @@ func handlerFunc(app *fiber.App, h ...fiber.Handler) http.HandlerFunc {
 		// closed must not be in the response of this request.
 		fctx.Request.Reset()
 		fctx.Response.Reset()
+		// The connection is net/http's, so a hijack here sends no response: middleware must not store or count one.
+		fctx.HijackSetNoResponse(true)
 		defer func() {
 			// As fasthttp's server does, leave a timed-out ctx to the handler that may still run on it. So for
 			// a net/http handler that flushed and outlived its response: the next Reset would wait for it.

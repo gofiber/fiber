@@ -1788,7 +1788,7 @@ An IPv6 host matches in any spelling, in `TrustedOrigins`, in the `Origin` and `
 
 ### Idempotency
 
-A request whose handler closes the connection with `c.Drop()`, or hijacks it, is no longer stored as the empty `200` left on the context, so the retry with its key runs the handler. That includes a hijack fasthttp sent the response before, since it does not report which one it was.
+A request whose handler closes the connection with `c.Drop()`, or hijacks it before a final response, is no longer stored as the empty `200` left on the context, so the retry with its key runs the handler. A hijack after a final response stores that response.
 
 Unchanged response header lines from middleware registered before idempotency are no longer stored. CORS and request ID middleware registered there produce fresh values on each request without cached copies being appended. Headers added or changed downstream still replay, including those from route-level CORS. Existing cache entries keep their previously stored headers until expiration; this change does not invalidate idempotency keys. See [Behavior](./middleware/idempotency.md#behavior) for middleware ordering.
 
