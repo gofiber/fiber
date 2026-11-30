@@ -414,7 +414,7 @@ import (
     "log"
 
     "github.com/gofiber/fiber/v3"
-    "github.com/gofiber/template/pug"
+    "github.com/gofiber/template/pug/v3"
 )
 
 func main() {
@@ -543,7 +543,7 @@ curl -H "Origin: http://example.com" --verbose http://localhost:3000
 
 ### Custom 404 Response
 
-📖 [HTTP Methods](https://docs.gofiber.io/api/ctx#status)
+📖 [Custom 404 responses](https://docs.gofiber.io/extra/faq#how-do-i-handle-custom-404-responses)
 
 ```go title="Example"
 package main
@@ -559,7 +559,7 @@ func main() {
     app := fiber.New()
 
     // Define routes
-    app.Get("/", static.New("./public"))
+    app.Get("/*", static.New("./public"))
 
     app.Get("/demo", func(c fiber.Ctx) error {
         return c.SendString("This is a demo page!")
