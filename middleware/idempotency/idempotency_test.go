@@ -1236,8 +1236,8 @@ func Test_Idempotency_DroppedRequestIsNotStored(t *testing.T) {
 	}
 }
 
-// fasthttp does not report whether it sends the response before a hijack handler, so a hijack it did answer
-// is not stored either: the retry runs the handler again.
+// What a hijack handler writes after the response is not in it, so a hijack fasthttp did answer is not stored
+// either: the retry runs the handler again.
 func Test_Idempotency_HijackAfterResponseIsNotStored(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
