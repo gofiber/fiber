@@ -30,9 +30,10 @@ goroutines that outlive the handler. For asynchronous work, call
 be used after the handler returns. By default, this returns `context.Background()`
 unless a custom context was provided with `c.SetContext`. The context outlives
 the handler, but a string you read from the request does not unless
-[`Immutable`](../api/fiber.md#immutable) is set: copy such a value inside the
-handler before you start the goroutine, as [Context Helpers](#context-helpers)
-shows.
+[`Immutable`](../api/fiber.md#immutable) is set, and a value that
+[`c.Bind()`](../api/bind.md) writes into a struct does not even then: copy such
+a value inside the handler before you start the goroutine, as
+[Context Helpers](#context-helpers) shows.
 :::
 
 ```go title="Example"

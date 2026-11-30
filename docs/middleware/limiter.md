@@ -32,6 +32,7 @@ Import the middleware package:
 
 ```go
 import (
+    "strings"
     "time"
 
     "github.com/gofiber/fiber/v3"
@@ -48,7 +49,9 @@ app.Use(limiter.New())
 // Or extend your config for customization
 app.Use(limiter.New(limiter.Config{
     Next: func(c fiber.Ctx) bool {
-        return c.IP() == "127.0.0.1"
+        // Exempt one exact path. Don't exempt c.IP() == "127.0.0.1": behind a
+        // reverse proxy on the same host, every request comes from there
+        return c.Path() == "/healthz"
     },
     Max:          20,
     MaxFunc: func(c fiber.Ctx) int {
@@ -57,14 +60,18 @@ app.Use(limiter.New(limiter.Config{
     Expiration:     30 * time.Second,
     ExpirationFunc: func(c fiber.Ctx) time.Duration {
       // Use longer expiration for sensitive endpoints. A window keeps the length of the
-      // request that opened it, so give such a route its own key (see Dynamic expiration)
-      if c.Path() == "/login" {
+      // request that opened it, so give such a route its own key (see Dynamic expiration).
+      // c.Path() keeps the letter case and trailing slashes the client sent, which the
+      // router ignores by default, so /LOGIN and /login/ need to count as /login too
+      if strings.EqualFold(strings.TrimRight(c.Path(), "/"), "/login") {
         return 60 * time.Second
       }
       return 30 * time.Second
     },
     KeyGenerator:          func(c fiber.Ctx) string {
-        return c.Get("x-forwarded-for")
+        // Key by client IP, as the default does. Never key by a header the client
+        // sends, such as X-Forwarded-For: a new value gets a new bucket
+        return c.IP()
     },
     LimitReached: func(c fiber.Ctx) error {
         return c.SendFile("./toofast.html")
@@ -109,9 +116,12 @@ You can also calculate the limit dynamically using the `MaxFunc` parameter. It r
 Example:
 
 ```go
-app.Use("/users/:id", limiter.New(limiter.Config{
+app.Use(limiter.New(limiter.Config{
     MaxFunc:  func(c fiber.Ctx) int {
-      return getUserLimit(c.Params("id"))
+      // Look the limit up for the authenticated caller, not for a value the client
+      // picks, such as a route parameter. Give an unknown caller a positive
+      // default: 0 skips the limiter
+      return getUserLimit(fiber.Locals[string](c, "userID"))
     },
     Expiration:     30 * time.Second,
 }))
@@ -133,18 +143,30 @@ Example:
 app.Use(limiter.New(limiter.Config{
     Max:     20,
     ExpirationFunc: func(c fiber.Ctx) time.Duration {
-      return getExpirationForRoute(c.Path())
+      return getExpirationForRoute(routePath(c))
     },
-    // One window per client and route
+    // One window per client and path
     KeyGenerator: func(c fiber.Ctx) string {
-      return c.IP() + c.Path()
+      return c.IP() + routePath(c)
     },
 }))
+
+// routePath folds the spellings that the router sends to the same route by
+// default. c.Path() keeps the letter case and trailing slashes the client sent,
+// so a key built on it would give /login, /LOGIN and /login// a window and a
+// Max each.
+func routePath(c fiber.Ctx) string {
+    return strings.TrimRight(strings.ToLower(c.Path()), "/")
+}
 ```
+
+A key built from the path still gives every value of a route parameter its own window, such as each `:id` of `/users/:id`. For one window per route whatever the path holds, register a limiter on the route itself, as in `app.Post("/login", limiter.New(limiter.Config{Max: 5, Expiration: time.Minute}), login)`: the router runs it for every spelling of the path that reaches the handler, and each limiter keeps its own counters unless they share a `Storage`.
 
 ## Concurrency and storage access
 
 The limiter reads an entry, updates it and writes it back while holding a lock, so concurrent requests for one key through the same limiter never read the same count. Keys are spread over 64 locks, which lets requests for different keys run in parallel. A lock is held for the storage round trips of its request: with a slow external storage, keys that share a lock wait for each other, and requests for one key are handled one at a time. That is the price of exact counts within one limiter, because `fiber.Storage` offers no atomic increment to rely on. The locks are not shared between limiters, so two limiters, in one process or several, that use the same storage and key can still admit a few extra requests when they handle that key at the same moment.
+
+Limiters that share a `Storage` share one counter per key, whatever each key means to its limiter. Give each limiter its own key prefix, such as `"login:" + c.FormValue("username")`, when one keys on a value the client chooses: otherwise a client can send another client's IP address as that value and spend the address-keyed limit of that client.
 
 The key a `KeyGenerator` returns can point into the memory of the request, as the result of `c.Get` does, which fasthttp reuses for the next request on the connection. The built-in store copies the keys it keeps. A custom `Storage` may keep the key it is given, so the limiter hands it a copy: one allocation per request, taken before the storage is read.
 
@@ -154,6 +176,8 @@ A request that passes costs one storage read and one write. A second read and wr
 - The algorithm is the sliding window and headers are enabled, so that `X-RateLimit-Remaining` and `X-RateLimit-Reset` describe the state at the end of the request. Set `DisableHeaders` to avoid it.
 
 A request the [timeout middleware](./timeout.md) gave up on is answered with the timeout response, while its handler may still be writing the response in the context. The limiter leaves that response alone: the timeout response carries no `X-RateLimit-*` headers, and `SkipFailedRequests` and `SkipSuccessfulRequests` judge the status of the timeout response.
+
+A request that may have been sent no response, because the handler ends it with `c.Drop()` or hijacks the connection (as the [adaptor](./adaptor.md) does for an aborted net/http handler), is neither a success nor a failure: it keeps its hit under both `SkipSuccessfulRequests` and `SkipFailedRequests`. fasthttp does not report whether it sent the response before a hijack, so a WebSocket upgrade keeps its hit too.
 
 ## Config
 
@@ -165,7 +189,7 @@ A request the [timeout middleware](./timeout.md) gave up on is answered with the
 | KeyGenerator           | `func(fiber.Ctx) string` | Function to generate custom keys; uses `c.IP()` by default. A key longer than 192 bytes, or starting with `sha256:`, is replaced by its SHA-256 digest (`sha256:<hex>`) before it reaches the storage, so oversized keys are still limited per client. | A function using `c.IP()` as the default   |
 | Expiration             | `time.Duration`           | Duration to keep request records in memory, which is also the length of the window. It is counted in whole seconds: a positive value below one second is floored to one second, and zero or a negative value selects the default. | 1 * time.Minute                          |
 | ExpirationFunc         | `func(fiber.Ctx) time.Duration` | Function that calculates the expiration duration dynamically. Positive values below one second are floored to one second; non-positive values fall back to `Expiration`. Requests that share a key share a window, which keeps the length given by the request that opened it. | A function that returns `cfg.Expiration` |
-| LimitReached           | `fiber.Handler`           | Called when a request exceeds the limit.                                       | A function sending a 429 response          |
+| LimitReached           | `fiber.Handler`           | Called when a request exceeds the limit, with the response status already set to `429`. A handler that only writes a body, such as `c.SendFile`, keeps it; one that sets a status or returns a `*fiber.Error` replaces it. | A function sending a 429 response          |
 | SkipFailedRequests     | `bool`                    | When set to `true`, requests with status code ≥ 400 aren't counted. A handler that returns an error other than a `*fiber.Error` counts as a 500 unless it already set an error status. | false                                    |
 | SkipSuccessfulRequests | `bool`                    | When set to `true`, requests with status code < 400 aren't counted. A handler that returns an error other than a `*fiber.Error` counts as a 500 unless it already set an error status. | false                                    |
 | DisableHeaders         | `bool`                    | When set to `true`, the middleware omits rate limit headers (`X-RateLimit-*` and `Retry-After`). Otherwise a request that passes carries `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset` (seconds until the window ends), and a rejected one carries `Retry-After` (seconds). | false                                    |

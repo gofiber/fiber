@@ -34,9 +34,7 @@ func (c fiber.Ctx) ScheduleReclaim(handlerDone <-chan struct{}, cancel context.C
 
 `ScheduleReclaim` is the race-free alternative to calling `ForceRelease` yourself, and the way the timeout middleware hands the context to a handler that outlives the request. It calls `Abandon` itself, so calling `Abandon` first is harmless. Close `handlerDone` once the goroutine that still uses the context has completely finished. If it never closes, because the handler never returns, the context is deliberately never reclaimed. It may be called more than once for a request, as happens when one timeout middleware runs inside another: the context is then reclaimed once every `handlerDone` is closed.
 
-:::note
-Only `*fiber.DefaultCtx` signals `ReleaseCtx` that reclamation is armed. With a custom `Ctx` type that embeds it the signal never arrives, so the context is never reclaimed. The timeout middleware uses `Abandon` alone for such types.
-:::
+fasthttp never resets a request it answered with a timeout response (`RequestCtx.TimeoutErrorWithResponse`, as the timeout middleware does), so reclaiming the context of such a request also does what that reset would: it closes the response body stream, removes the [`Locals`](#locals), closing those that implement `io.Closer`, and deletes the multipart temp files. A request a fasthttp handler gave up on as well (`fasthttp.TimeoutHandler`, `ctx.TimeoutError`) is left alone, since that handler still runs on it, and so is its context. A custom `Ctx` type is reclaimed the same way, and `ForceRelease` returns the custom context to the pool, not the `DefaultCtx` it embeds. `ForceRelease` does nothing for a context that is not abandoned or that `ScheduleReclaim` abandoned, even while it is still arming the reclaim, so the two never both release it. For a context you abandoned yourself, use one of the two.
 
 :::caution
 These methods are primarily for internal use and advanced middleware development. Most applications should not need to call them directly.
@@ -173,9 +171,13 @@ app.Use(func(c fiber.Ctx) error {
 
 ### Endpoint
 
-Returns the route that will handle this request, without advancing the handler chain. Useful inside global middleware for access control or logging when you need the target route's `Path` or `Name` before calling `Next`.
+Returns the route that will handle this request, without advancing the handler chain. Useful inside global middleware for logging or metrics when you need the target route's `Path` or `Name` before calling `Next`.
 
-Returns `nil` when no endpoint will run: on `404` and `405`, and while the error handler replays the chain for a request rejected at the protocol level, such as one over `BodyLimit`.
+Returns `nil` when no endpoint will run: on `404` and `405`, and while the error handler replays the chain for a request rejected at the protocol level, such as one over `BodyLimit`. It also returns `nil` when only handlers registered with `Use` will answer, such as the [static](../middleware/static.md) middleware or a [proxy](../middleware/proxy.md) `Balancer`, because those are not endpoints.
+
+:::caution
+Don't use `Endpoint` to pick the requests an access check runs for. A guard that calls `c.Next()` on `nil`, or that only checks routes it recognizes, lets through every request that no endpoint answers: with `app.Use("/admin", static.New("./admin-files"))`, a check on `route.Path` never sees the files under `/admin`. Register the guard on the path it protects instead, as in `app.Use("/admin", requireAdmin)` or `app.Group("/admin", requireAdmin)`, and before the handlers it protects, since handlers run in the order they were registered: then the router runs it for every handler under that path.
+:::
 
 ```go title="Signature"
 func (c fiber.Ctx) Endpoint() *Route
@@ -187,7 +189,7 @@ app.Use(func(c fiber.Ctx) error {
   if route == nil {
     return c.Next()
   }
-  // enforce access control using route.Path or route.Name
+  // label logs or metrics using route.Path or route.Name
   return c.Next()
 })
 
@@ -539,7 +541,9 @@ type keyType int
 var userKey keyType
 
 app.Use(func(c fiber.Ctx) error {
-  c.Locals(userKey, "admin") // Stores the string "admin" under a non-exported type key
+  // Stores the name of the user this request authenticated as under a
+  // non-exported type key; a constant here would make every client "admin"
+  c.Locals(userKey, authenticatedUser(c))
   return c.Next()
 })
 
@@ -890,7 +894,7 @@ func (c fiber.Ctx) SetLocal(key, value any)
 
 ```go title="Example"
 app.Use(func(c fiber.Ctx) error {
-  c.SetLocal(userKey, "admin")
+  c.SetLocal(userKey, authenticatedUser(c)) // the user this request authenticated as
   return c.Next()
 })
 
@@ -1328,7 +1332,7 @@ Make copies or use the [**`Immutable`**](./fiber.md#immutable) setting instead. 
 
 ### BodyRaw
 
-Returns the raw request **body**. Under [`StreamRequestBody`](./fiber.md#streamrequestbody), a body larger than the app [BodyLimit](./fiber.md#bodylimit) sets `413 Request Entity Too Large` while no response body was written, and the returned slice holds the error message instead of request data.
+Returns the raw request **body**. Under [`StreamRequestBody`](./fiber.md#streamrequestbody), a body larger than the app [BodyLimit](./fiber.md#bodylimit) sets `413 Request Entity Too Large` while no response body was written, and the returned slice holds the error message instead of request data. A streamed body whose read fails, also one with a declared length, returns the read error's message the same way, without the `413`, and the [body binders](./bind.md) fail with that error. A connection the client closes early ends the stream without an error, so the body is then shorter than declared.
 
 ```go title="Signature"
 func (c fiber.Ctx) BodyRaw() []byte
@@ -1363,6 +1367,8 @@ func (r fiber.Req) BodyStream() io.Reader
 ```
 
 ```go title="Example"
+const maxUpload = 1 << 30 // 1 GiB
+
 app := fiber.New(fiber.Config{StreamRequestBody: true})
 
 app.Post("/upload", func(c fiber.Ctx) error {
@@ -1371,8 +1377,35 @@ app.Post("/upload", func(c fiber.Ctx) error {
     return c.Send(c.Body()) // Already buffered.
   }
 
-  written, err := io.Copy(dst, stream)
+  // Copy into a temporary file, removed unless the upload is accepted, so a
+  // body that is too large or breaks off leaves nothing behind. The ./uploads
+  // directory must already exist.
+  tmp, err := os.CreateTemp("./uploads", "upload-*")
   if err != nil {
+    return err
+  }
+  defer os.Remove(tmp.Name()) // fails harmlessly once renamed
+  defer tmp.Close()
+
+  // BodyLimit does not apply to the stream, so cap it here. Reading one byte
+  // past the cap tells a body at the cap from a longer one.
+  written, err := io.Copy(tmp, io.LimitReader(stream, maxUpload+1))
+  if err != nil {
+    return err
+  }
+  if written > maxUpload {
+    return c.Error(fiber.StatusRequestEntityTooLarge)
+  }
+  // A client that hangs up early ends the stream without an error when the
+  // body has a declared length, so check that all of it arrived (a chunked
+  // body declares none, and breaking one off fails the copy above)
+  if n := c.ContentLength(); n >= 0 && written != int64(n) {
+    return fiber.ErrBadRequest
+  }
+  if err := tmp.Close(); err != nil {
+    return err
+  }
+  if err := os.Rename(tmp.Name(), filepath.Join("./uploads", utils.UUIDv4())); err != nil {
     return err
   }
 
@@ -1525,15 +1558,21 @@ func (r fiber.Req) FormFile(key string) (*multipart.FileHeader, error)
 app.Post("/", func(c fiber.Ctx) error {
   // Get first file from form field "document":
   file, err := c.FormFile("document")
+  if err != nil {
+    return err
+  }
 
-  // Save file to root directory:
-  return c.SaveFile(file, fmt.Sprintf("./%s", file.Filename))
+  // Save it under a name the server picks, never under file.Filename (see
+  // SaveFile). The ./uploads directory must already exist.
+  return c.SaveFile(file, filepath.Join("./uploads", utils.UUIDv4()))
 })
 ```
 
 ### FormValue
 
 Form values can be retrieved by name, the **first** value for the given key is returned. The query string is searched first, then the urlencoded body, then the multipart form, so a query parameter hides a form field of the same name. A multipart form is parsed within the app [BodyLimit](./fiber.md#bodylimit) and yields no values past it. So is a streamed urlencoded body, under [`StreamRequestBody`](./fiber.md#streamrequestbody), which also sets `413 Request Entity Too Large` while no response body was written.
+
+A form is read only where the form parser reads the bytes [`Body`](#body) returns: a urlencoded form without a `Content-Encoding` (`identity` aside), and a multipart form without one or with a single `gzip`, either under a list of at most five members, `identity` included, as `Body` takes. Under any other coding `FormValue` finds query parameters only, and [`FormFile`](#formfile) and [`MultipartForm`](#multipartform) return `fiber.ErrUnsupportedMediaType`, so a handler never checks one body and reads the fields of another. Decode such a form from `Body` yourself.
 
 :::caution
 
@@ -1587,7 +1626,7 @@ func (r fiber.Req) Fresh() bool
 
 ### FullURL
 
-Returns the full request URL (protocol + host + original URL).
+Returns the full request URL (protocol + host + original URL). Of an absolute-form request target (`GET http://example.com/search HTTP/1.1`) only the path and query follow the host, which is always the one [`Host`](#host) reports.
 
 ```go title="Signature"
 func (c fiber.Ctx) FullURL() string
@@ -2164,7 +2203,7 @@ app.Post("/", func(c fiber.Ctx) error {
 ### Method
 
 Returns a string corresponding to the HTTP method of the request: `GET`, `POST`, `PUT`, and so on.
-Optionally, you can override the method by passing a string; [Next](#next) then continues with the routes registered after the current one for the new method.
+Optionally, you can override the method by passing a string; [Next](#next) then continues with the routes registered after the current one for the new method. The request carries the new method as well, so a `net/http` or fasthttp handler and a proxy upstream see the method that was routed. An override to `HEAD` of a request sent with another method is carried as `GET`, and a request sent as `HEAD` is answered without a body whatever it is overridden to.
 
 Method tokens are case-sensitive (RFC 9110): the override is first matched exactly against the methods registered in [`Config.RequestMethods`](./fiber.md#requestmethods), and only falls back to the uppercase form as a convenience for the standard methods (e.g. `"get"` → `GET`). An unregistered override is ignored.
 
@@ -2190,7 +2229,7 @@ app.Post("/override", func(c fiber.Ctx) error {
 
 ### MultipartForm
 
-To access multipart form entries, you can parse the binary with `MultipartForm()`. This returns a `*multipart.Form`, allowing you to access form values and files. Parsing is bounded by the app [BodyLimit](./fiber.md#bodylimit).
+To access multipart form entries, you can parse the binary with `MultipartForm()`. This returns a `*multipart.Form`, allowing you to access form values and files. Parsing is bounded by the app [BodyLimit](./fiber.md#bodylimit). A form under a `Content-Encoding` other than a single `gzip` is refused with `fiber.ErrUnsupportedMediaType`, see [FormValue](#formvalue). Under [`StreamRequestBody`](./fiber.md#streamrequestbody), a body that failed to parse, because it is malformed or larger than the limit, is not read again: `MultipartForm`, [`FormFile`](#formfile) and [`Bind().Form`](./bind.md#form) return the same error on every later call, [`FormValue`](#formvalue) finds no value in it, and [`Body`](#body) holds the error message.
 
 :::caution
 
@@ -2223,11 +2262,12 @@ app.Post("/", func(c fiber.Ctx) error {
 
     // Loop through files:
     for _, file := range files {
-      fmt.Println(file.Filename, file.Size, file.Header["Content-Type"][0])
+      fmt.Printf("%q %d %q\n", file.Filename, file.Size, file.Header.Get("Content-Type"))
       // => "tutorial.pdf" 360641 "application/pdf"
 
-      // Save the files to disk:
-      if err := c.SaveFile(file, fmt.Sprintf("./%s", file.Filename)); err != nil {
+      // Save the files to disk under names the server picks (see SaveFile).
+      // The ./uploads directory must already exist.
+      if err := c.SaveFile(file, filepath.Join("./uploads", utils.UUIDv4())); err != nil {
         return err
       }
     }
@@ -2646,27 +2686,34 @@ func (c fiber.Ctx) SaveFile(fileheader *multipart.FileHeader, path string) error
 ```go title="Example"
 app.Post("/", func(c fiber.Ctx) error {
   // Parse the multipart form:
-  if form, err := c.MultipartForm(); err == nil {
-    // => *multipart.Form
-
-    // Get all files from "documents" key:
-    files := form.File["documents"]
-    // => []*multipart.FileHeader
-
-    // Loop through files:
-    for _, file := range files {
-      fmt.Println(file.Filename, file.Size, file.Header["Content-Type"][0])
-      // => "tutorial.pdf" 360641 "application/pdf"
-
-      // Save the files to disk:
-      if err := c.SaveFile(file, fmt.Sprintf("./%s", file.Filename)); err != nil {
-        return err
-      }
-    }
+  form, err := c.MultipartForm()
+  if err != nil {
     return err
   }
+  // => *multipart.Form
+
+  // Get all files from "documents" key:
+  files := form.File["documents"]
+  // => []*multipart.FileHeader
+
+  // Loop through files:
+  for _, file := range files {
+    fmt.Printf("%q %d %q\n", file.Filename, file.Size, file.Header.Get("Content-Type"))
+    // => "tutorial.pdf" 360641 "application/pdf"
+
+    // Save the files to disk under names the server picks. The ./uploads
+    // directory must already exist.
+    if err := c.SaveFile(file, filepath.Join("./uploads", utils.UUIDv4())); err != nil {
+      return err
+    }
+  }
+  return nil
 })
 ```
+
+:::caution
+`file.Filename` and the part's headers come from the client. Go's multipart parser drops any directory from the name, but what remains can still be `.env`, `main.go` or another user's upload, and saving under it overwrites that file. Pick the name on the server, as above, save into a directory that is neither served as web content nor executed, and keep the client's name only as data, such as a database column. A part may also have no `Content-Type`, so read it with `file.Header.Get("Content-Type")`: indexing `file.Header["Content-Type"][0]` panics, which stops the whole server unless the [recover](../middleware/recover.md) middleware is installed.
+:::
 
 ### SaveFileToStorage
 
@@ -2677,29 +2724,35 @@ func (c fiber.Ctx) SaveFileToStorage(fileheader *multipart.FileHeader, path stri
 ```
 
 ```go title="Example"
+// An in-memory store keeps every upload until the process exits, since
+// SaveFileToStorage stores without expiration: use it for tests, and an
+// external storage with a quota or eviction for real uploads
 storage := memory.New()
 
 app.Post("/", func(c fiber.Ctx) error {
   // Parse the multipart form:
-  if form, err := c.MultipartForm(); err == nil {
-    // => *multipart.Form
-
-    // Get all files from "documents" key:
-    files := form.File["documents"]
-    // => []*multipart.FileHeader
-
-    // Loop through files:
-    for _, file := range files {
-      fmt.Println(file.Filename, file.Size, file.Header["Content-Type"][0])
-      // => "tutorial.pdf" 360641 "application/pdf"
-
-      // Save the files to storage:
-      if err := c.SaveFileToStorage(file, fmt.Sprintf("./%s", file.Filename), storage); err != nil {
-        return err
-      }
-    }
+  form, err := c.MultipartForm()
+  if err != nil {
     return err
   }
+  // => *multipart.Form
+
+  // Get all files from "documents" key:
+  files := form.File["documents"]
+  // => []*multipart.FileHeader
+
+  // Loop through files:
+  for _, file := range files {
+    fmt.Printf("%q %d %q\n", file.Filename, file.Size, file.Header.Get("Content-Type"))
+    // => "tutorial.pdf" 360641 "application/pdf"
+
+    // Save the files to storage under keys the server picks: a key built from
+    // file.Filename would let one client replace another client's file
+    if err := c.SaveFileToStorage(file, "uploads/"+utils.UUIDv4(), storage); err != nil {
+      return err
+    }
+  }
+  return nil
 })
 ```
 
@@ -3141,6 +3194,7 @@ app.Get("/set", func(c fiber.Ctx) error {
         Name:     "token",
         Value:    "randomvalue",
         Expires:  time.Now().Add(24 * time.Hour),
+        Secure:   true,
         HTTPOnly: true,
         SameSite: "Lax",
     })
@@ -3148,10 +3202,11 @@ app.Get("/set", func(c fiber.Ctx) error {
     // ...
 })
 
-app.Get("/delete", func(c fiber.Ctx) error {
+app.Post("/delete", func(c fiber.Ctx) error { // POST: a GET that changes state can be triggered by a link
     c.Cookie(&fiber.Cookie{
         Name:     "token",
         Expires:  fasthttp.CookieExpireDelete, // Use fasthttp's built-in constant
+        Secure:   true,
         HTTPOnly: true,
         SameSite: "Lax",
     })
@@ -3163,7 +3218,7 @@ app.Get("/delete", func(c fiber.Ctx) error {
 You can also use `c.Cookie()` to expire cookies with specific `Path` or `Domain` attributes:
 
 ```go title="Example"
-app.Get("/logout", func(c fiber.Ctx) error {
+app.Post("/logout", func(c fiber.Ctx) error { // POST: a GET that changes state can be triggered by a link
     // Expire a cookie with path and domain
     c.Cookie(&fiber.Cookie{
         Name:    "token",
@@ -3303,6 +3358,7 @@ app.Get("/", func(c fiber.Ctx) error {
   cookie.Name = "user_session"
   cookie.Value = "abc123"
   cookie.Partitioned = true  // This cookie will be stored in a separate jar when it's embedded into another website
+  cookie.HTTPOnly = true     // Keep the session out of reach of page scripts
 
   // Set the cookie in the response
   c.Cookie(cookie)
@@ -3915,8 +3971,8 @@ type SendFile struct {
   // Optional. Default: 10 * time.Second
   CacheDuration time.Duration `json:"cache_duration"`
 
-  // The value for the Cache-Control HTTP-header
-  // that is set on the file response. MaxAge is defined in seconds.
+  // The max-age, in seconds, of the Cache-Control HTTP-header that is set
+  // on the file response unless the response already has one.
   //
   // Optional. Default: 0
   MaxAge int `json:"max_age"`
@@ -3942,11 +3998,11 @@ app.Get("/not-found", func(c fiber.Ctx) error {
 ```
 
 :::info
-The name is taken as it is, the way `os.Open` takes it: a `%`, `?` or `#` in it is part of the name, so `c.SendFile("hash_sign_#.txt")` serves that file and nothing needs escaping. The exceptions are a name holding an ASCII control byte, which is not found, and a directory named without a trailing slash, which is not found either; with the slash, its `index.html` is served. A name built from request input is served from wherever it points, so confine it yourself. Lexical cleaning such as `filepath.Join(root, filepath.Clean("/"+name))` keeps the name under `root` but does not stop a symbolic link inside `root` from pointing outside it, and neither does `os.DirFS`. To confine the file itself, open the directory with `os.OpenRoot` and serve through the `FS` option with `root.FS()`, which refuses any link that escapes the root. An encoded separator that a route parameter still holds, as in `..%2Fsecret.txt`, stays one name and is not found rather than decoded into a step out of the directory.
+The name is taken as it is, the way `os.Open` takes it: a `%`, `?` or `#` in it is part of the name, so `c.SendFile("hash_sign_#.txt")` serves that file and nothing needs escaping. The exceptions are a name holding an ASCII control byte, which is not found, and a directory named without a trailing slash, which is not found either; with the slash, its `index.html` is served. A name built from request input is served from wherever it points, so confine it yourself. Lexical cleaning such as `filepath.Join(root, filepath.Clean("/"+name))` keeps the name under `root` but does not stop a symbolic link inside `root` from pointing outside it, and neither does `os.DirFS`. To confine the file itself, open the directory with `os.OpenRoot` and serve through the `FS` option with `root.FS()`, which refuses any link that escapes the root. An encoded separator that a route parameter still holds, as in `..%2Fsecret.txt`, stays one name and is not found rather than decoded into a step out of the directory. A name that is not found returns `fiber.ErrNotFound`, without the name: the default error handler sends the message to the client.
 :::
 
 :::caution Route parameters keep their escapes
-With [`UnescapePath`](fiber.md#config) off, which is the default, a route parameter keeps every escape the router keeps, and `SendFile` no longer decodes it. For `/files/my%20file.txt`, `c.SendFile(filepath.Join(dir, c.Params("name")))` looks for a file named `my%20file.txt` rather than `my file.txt`, and `/files/100%25.txt` names `100%25.txt` rather than `100%.txt`. Either enable `UnescapePath`, which gives decoded parameters, or decode the parameter yourself and confine the result, since a decoded `..%2F` is a step out of the directory:
+With [`UnescapePath`](fiber.md#config) off, which is the default, a route parameter keeps every escape the router keeps, and `SendFile` no longer decodes it. For `/files/my%20file.txt`, `c.SendFile(filepath.Join(dir, c.Params("name")))` looks for a file named `my%20file.txt` rather than `my file.txt`, and `/files/100%25.txt` names `100%25.txt` rather than `100%.txt`. Either enable `UnescapePath`, which gives decoded parameters, or decode the parameter yourself. Either way, confine the result, as the example below does: a decoded `..%2F` is a step out of the directory, and on Windows, where a backslash is a separator, so is `..\`, which a parameter can carry raw or as `%5C`:
 
 ```go
 root, err := os.OpenRoot("./files")
@@ -3976,7 +4032,7 @@ With `ByteRange` on, the file server answers one range of a `GET` request: `Rang
 :::
 
 :::info Status
-A status set with `Status` before `SendFile` is the status of the whole file. From `300` up, the file is sent whole without looking at `Range`, `If-Range` or `If-Modified-Since`, which apply only to a `2xx` ([RFC 9110 §13.2.1](https://www.rfc-editor.org/rfc/rfc9110#section-13.2.1)). Below `300` it replaces only a `200`: a `206`, `304` or `416` keeps its own. `Download` applies only to a `2xx` and `MaxAge` only below `400`.
+A status set with `Status` before `SendFile` is the status of the whole file. From `300` up, the file is sent whole without looking at `Range`, `If-Range` or `If-Modified-Since`, which apply only to a `2xx` ([RFC 9110 §13.2.1](https://www.rfc-editor.org/rfc/rfc9110#section-13.2.1)). Below `300` it replaces only a `200`: a `206`, `304` or `416` keeps its own. `Download` applies only to a `2xx` and `MaxAge` only below `400`. `MaxAge` sends `max-age=<MaxAge>` without `public`, which would let a shared cache, the [cache](../middleware/cache.md) middleware included, store a file sent with a cookie, and it keeps a `Cache-Control` set before the call, such as a guard's `private, no-store`. For a file every client may share, set `Cache-Control: public, max-age=<seconds>` after `SendFile` returns.
 :::
 
 :::info
@@ -3994,7 +4050,7 @@ app.Get("/file", func(c fiber.Ctx) error {
 :::info
 You can use multiple `SendFile` calls with different configurations in a single route. Fiber creates different filesystem handlers per config.
 
-A file system whose type is a function (a `func` type with an `Open` method) cannot be told apart from another one, so Fiber keeps no handler for it: a new handler is built, without the file cache, on every call. That keeps the handler cache from growing, but each call costs more than with a struct or pointer type.
+A file system whose type is a function (a `func` type with an `Open` method), or a struct holding a map-, slice- or function-backed one, cannot be told apart from another one, so Fiber keeps no handler for it: a new handler is built, without the file cache, on every call. That keeps the handler cache from growing, but each call costs more than with a struct or pointer type.
 
 Fiber keeps at most 64 handlers per app. A config that is new on every call, such as one whose `FS` is the pointer `fs.Sub` returns or whose `MaxAge` comes from the request, uses them up, and every config that has no handler by then is served the same way, without the file cache. Create such a file system once, outside the handler.
 :::

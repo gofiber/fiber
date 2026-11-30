@@ -62,7 +62,7 @@ func main() {
         RegexHandler: coregex.MustCompile,
     })
 
-    app.Get("/api/:id<regex(\\d+)>", func(c fiber.Ctx) error {
+    app.Get("/api/:id<regex(^\\d+$)>", func(c fiber.Ctx) error {
         return c.SendString("ID: " + c.Params("id"))
     })
 }

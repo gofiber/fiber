@@ -17,11 +17,11 @@ package extractors
 //	tokenExtractor := extractors.Chain(
 //	    extractors.FromHeader("X-API-Key"),
 //	    extractors.FromCookie("api_key"),
-//	    extractors.FromQuery("token"),
 //	)
 //
 // Security considerations:
-//   - Query parameters and form data can leak sensitive information
+//   - Query parameters and form data can leak sensitive information, so keep
+//     credentials out of them: a value in the URL ends up in logs and history
 //   - Use HTTPS to protect extracted values in transit
 //   - Consider source-specific security policies for your use case
 
@@ -593,7 +593,9 @@ func FromParam(param string) Extractor {
 //   - Browser history (if form uses GET method)
 //
 // For sensitive data, prefer FromAuthHeader or FromCookie instead.
-// If using form data, ensure the form uses POST method and HTTPS.
+// If using form data, ensure the form uses POST method and HTTPS. FromForm
+// reads the field through Ctx.FormValue, which searches the query string
+// first, so a value sent in the URL satisfies it as well.
 //
 // Parameters:
 //   - param: The name of the form field from which to extract the value.
@@ -696,8 +698,8 @@ func FromHeader(header string) Extractor {
 //
 // Example:
 //
-//	extractor := FromQuery("token")
-//	// URL: /api/data?token=abc123&format=json -> Output: "abc123"
+//	extractor := FromQuery("page")
+//	// URL: /api/data?page=2&format=json -> Output: "2"
 //	// URL: /api/data?format=json -> Output: ErrNotFound
 func FromQuery(param string) Extractor {
 	fn := func(c fiber.Ctx) (string, error) {
@@ -806,24 +808,24 @@ func FromCustom(key string, fn func(fiber.Ctx) (string, error)) Extractor {
 //
 // Examples:
 //
-//	// Try header first, then cookie, then query param
+//	// Try header first, then cookie
 //	extractor := Chain(
 //	    FromHeader("Authorization"),
 //	    FromCookie("auth_token"),
-//	    FromQuery("token"),
 //	)
 //
 //	// API key from multiple possible sources
 //	apiKeyExtractor := Chain(
+//	    FromAuthHeader("Bearer"),
 //	    FromHeader("X-API-Key"),
-//	    FromQuery("api_key"),
-//	    FromForm("apiKey"),
 //	)
 //
 // Security Note:
 //
 //	Order extractors by security preference. Most secure sources (headers, cookies)
-//	should be attempted before less secure ones (query params, form data).
+//	should be attempted before less secure ones (query params, form data). The
+//	chain accepts a value from whichever source has one, so keep query and form
+//	sources out of a chain that carries a credential.
 func Chain(extractors ...Extractor) Extractor {
 	notFound := func(fiber.Ctx) (string, error) {
 		return "", ErrNotFound

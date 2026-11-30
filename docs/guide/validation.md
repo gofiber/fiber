@@ -107,7 +107,9 @@ app.Post("/user", func(c fiber.Ctx) error {
         return err
     }
 
-    return c.JSON(user)
+    // Leave the password out of the response, which clients, proxies and logs
+    // may keep
+    return c.JSON(fiber.Map{"name": user.Name, "email": user.Email, "age": user.Age, "website": user.Website})
 })
 ```
 

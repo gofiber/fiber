@@ -61,7 +61,7 @@ app.Use(csrf.New(csrf.Config{
 2. **Use sessions** for authenticated applications
 3. **Set `CookieSecure: true`** and appropriate SameSite values
 4. **Implement XSS protection** alongside CSRF
-5. **Regenerate tokens** after auth changes
+5. **Regenerate tokens** after auth changes. With `Session`, the token is session data and `Regenerate()` keeps it, so delete it at login too: `csrf.HandlerFromContext(c).DeleteToken(c)`
 6. **Use `__Host-` cookie prefix** when possible
 
 :::warning BREACH Protection
@@ -131,7 +131,7 @@ Requests that carry neither header are allowed, so this middleware does not repl
 :::
 
 :::warning Trusted origins are trusted completely
-With `csrf.New`, a request from a trusted origin still needs a valid token. Here a match is the entire check. A wildcard such as `https://*.example.com` extends it to every subdomain, including one that serves user content or one an attacker takes over through a dangling DNS record. Prefer exact origins.
+With `csrf.New`, a request from a trusted origin still needs a valid token, though in the default double-submit mode a sibling subdomain can plant one in the cookie unless the cookie name carries the `__Host-` prefix. Here a match is the entire check. A wildcard such as `https://*.example.com` extends it to every subdomain, including one that serves user content or one an attacker takes over through a dangling DNS record. Prefer exact origins.
 :::
 
 Differences from `net/http.CrossOriginProtection`:
@@ -250,6 +250,10 @@ This is a more secure, stateful pattern that is **automatically enabled** when y
   2. It then validates that this token exists and is valid within the user's **server-side session**. This is the authoritative check that ties the token to the authenticated user.
 
 - **Why it is more secure:** Tying the token to the server-side session provides the strongest CSRF protection, as the token is then guaranteed to have been generated for the specific user. While browsers automatically send the required cookie, custom API clients must remember to include the cookie with their requests for validation to succeed.
+
+- **Several session middleware:** the token is kept in the session of the middleware of the store you give as `Session`, whichever other session middleware runs. When that store has no middleware in the request, the token goes to the innermost session middleware, the last to run, unless that one has a `Codec`, whose sessions cannot hold it (see below).
+
+- **No session store with a codec:** the token is kept under a key that is not a string, which a store with a `Codec` does not hold, so `csrf.New` panics when `Session` is such a store. A session middleware with a `Codec` cannot hold it either: when the store you give as `Session` has no middleware in the request and the innermost one has a `Codec`, `csrf` keeps no token, refuses unsafe requests and logs a warning once. Give `Session` a store without a `Codec` and run its middleware in front of `csrf`, or use `Storage`.
 
 ```go
 // Enable the more secure Synchronizer Token pattern
@@ -376,8 +380,13 @@ Chaining extractors increases complexity. Use only when you need to support mult
 app.Use(csrf.New(csrf.Config{
     TrustedOrigins: []string{
         "https://trusted.example.com",
-        "https://*.example.com", // Wildcard subdomains
+        "https://*.example.com", // Wildcard subdomains: every one of them is trusted
     },
+    // A trusted subdomain can set a cookie for example.com, and with it the
+    // token it then submits. The __Host- prefix makes browsers refuse that
+    // cookie from a subdomain; it needs CookieSecure
+    CookieName:   "__Host-csrf_",
+    CookieSecure: true,
 }))
 ```
 
@@ -465,12 +474,12 @@ func (h *csrf.Handler) DeleteToken(c fiber.Ctx) error
 | CookieHTTPOnly    | `bool`                             | Prevent JavaScript access (**use `false` for SPAs**)                                                                          | `false`                      |
 | CookieSameSite    | `string`                           | SameSite attribute (**use "Lax" or "Strict"**)                                                                                | `"Lax"`                      |
 | CookieSessionOnly | `bool`                             | Session-only cookie (expires on browser close)                                                                                | `false`                      |
-| IdleTimeout       | `time.Duration`                    | Token expiration time, counted from its last use. In session mode behind the session middleware, a token is renewed only once less than half of it is left, so there it stays valid for at least half of `IdleTimeout` and at most `IdleTimeout` after its last use (set twice the idle window you want), and the cookie expires with it; a request that finds its token fresh does not count as a change of the session, so its save cannot override a change another request stored meanwhile, while the session middleware still writes the session back on every request to slide its idle timeout. Without the session middleware in front, the token is renewed and the session saved on every request. | `30 * time.Minute`           |
+| IdleTimeout       | `time.Duration`                    | Token expiration time, counted from its last use. In session mode behind the session middleware, a token is renewed only once less than half of it is left, so there it stays valid for at least half of `IdleTimeout` and at most `IdleTimeout` after its last use (set twice the idle window you want), and the cookie expires with it; a request that finds its token fresh, or a safe request without the cookie that is handed that token again, does not count as a change of the session, so its save cannot override a change another request stored meanwhile, while the session middleware still writes the session back on every request to slide its idle timeout. Without the session middleware in front, the token is renewed and the session saved on every request. | `30 * time.Minute`           |
 | KeyGenerator      | `func() string`                    | Token generation function                                                                                                     | `utils.SecureToken`               |
 | ErrorHandler      | `fiber.ErrorHandler`               | Custom error handler                                                                                                          | `defaultErrorHandler`        |
 | Extractor         | `extractors.Extractor`             | Token extraction method with metadata                                                                                         | `extractors.FromHeader("X-Csrf-Token")` |
 | DisableValueRedaction | `bool`                         | Disables redaction of tokens and storage keys in logs and error messages. | `false`                      |
-| Session           | `*session.Store`                   | Session store (**recommended for production**)                                                                                | `nil`                        |
+| Session           | `*session.Store`                   | Session store (**recommended for production**). It must not have a `Codec`: `csrf.New` panics for one that has                 | `nil`                        |
 | Storage           | `fiber.Storage`                    | Token storage (ignored if Session is set). A token is stored under `csrf:<token>`, so the storage can be shared with other middleware. Tokens stored by an earlier version are not found after the upgrade: the next safe request gets a new token, and the old entries expire on their own. | In-memory store              |
 | TrustedOrigins    | `[]string`                         | Trusted origins for cross-origin requests. Entries must be `http` or `https` origins without a path, such as `https://app.example.com`. `https://*.example.com` matches subdomains at any depth, but not `example.com` itself. An entry is matched as written, so a default port (`https://app.example.com:443`) matches only an `Origin` that carries it. An invalid entry panics at startup. | `[]`                         |
 | SingleUseToken    | `bool`                             | Generate new token after each use                                                                                             | `false`                      |

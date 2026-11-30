@@ -91,6 +91,12 @@ func New(config ...Config) fiber.Handler {
 	var sessionManager *sessionManager
 	var storageManager *storageManager
 	if cfg.Session != nil {
+		if cfg.Session.Codec != nil {
+			// The token is kept under a key that is not a string, which a store with a
+			// Codec cannot hold: every request that sets one would fail.
+			panic("CSRF: Session is a store with a Codec, which keeps its values under string keys; " +
+				"use a session store without a Codec, or Storage")
+		}
 		sessionManager = newSessionManager(cfg.Session)
 	} else {
 		storageManager = newStorageManager(cfg.Storage, redactKeys)
@@ -203,6 +209,10 @@ func New(config ...Config) fiber.Handler {
 			}
 		}
 
+		// A token the session keeps is handed out again: a new one would make a reader of the session its writer.
+		if token == "" && cfg.Session != nil {
+			token = sessionManager.keptKey(c, dummyValue, cfg.IdleTimeout)
+		}
 		// Generate CSRF token if not exist
 		if token == "" {
 			// And generate a new token

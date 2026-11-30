@@ -39,6 +39,16 @@ app.Use(pprof.New(pprof.Config{Prefix: "/endpoint-prefix"}))
 // The resulting URL is "/endpoint-prefix/debug/pprof/"
 ```
 
+:::caution
+The middleware serves the profiles to anyone who can reach the app. They show the process's command line, every goroutine's stack and its memory profiles, and a request such as `/debug/pprof/profile?seconds=3600` keeps the process's one CPU profiler busy for an hour. Put authentication in front of them, registered before the middleware on the same path (behind your `Prefix`, if you set one), or serve them only on an internal listener:
+
+```go
+app.Use("/debug/pprof", basicauth.New(basicauth.Config{Users: admins}))
+app.Use(pprof.New())
+```
+
+:::
+
 ## Config
 
 | Property | Type                    | Description                                                                                                                                                                          | Default |
