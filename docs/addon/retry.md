@@ -215,4 +215,4 @@ var DefaultConfig = Config{
 
 <!-- /go:doc -->
 
-`MaxRetryCount` counts every call of the function, the first one included, so the default makes up to 10 attempts.
+`MaxRetryCount` counts every call of the function, the first one included, so the default makes up to `DefaultConfig.MaxRetryCount` attempts.
