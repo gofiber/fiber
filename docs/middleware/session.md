@@ -6,6 +6,10 @@ id: session
 
 The Session middleware adds session management to Fiber apps through the [Storage](https://github.com/gofiber/storage) package, which offers a unified interface for multiple databases. By default, sessions live in memory, but you can plug in any storage backend.
 
+:::caution
+The session cookie is neither `HttpOnly` nor `Secure` by default, and most examples on this page leave the cookie settings out to stay short. Before you use one, set `CookieHTTPOnly: true` and, over HTTPS, `CookieSecure: true`, as in [Production Configuration](#production-configuration).
+:::
+
 ## Table of Contents
 
 - [Quick Start](#quick-start)
@@ -85,12 +89,22 @@ Notes:
 This pattern automatically manages the session lifecycle and is recommended for most applications.
 
 ```go
-// Setup middleware
-app.Use(session.New())
+// Setup middleware. The session cookie is neither HttpOnly nor Secure by
+// default, so set both (see Production Configuration)
+app.Use(session.New(session.Config{
+    CookieSecure:   true,
+    CookieHTTPOnly: true,
+}))
 
 // Use in handlers
 app.Post("/login", func(c fiber.Ctx) error {
     sess := session.FromContext(c)
+    // Validate the user's credentials first...
+
+    // Give the session a new ID at login, to prevent session fixation
+    if err := sess.Regenerate(); err != nil {
+        return err
+    }
 
     // Session is automatically saved when handler returns
     sess.Set("user_id", 123)
@@ -155,12 +169,16 @@ import (
 )
 
 loginHandler, loginStore := session.NewWithStore(session.Config{
-    Extractor:   extractors.FromCookie("login_sid"),
-    IdleTimeout: 10 * time.Minute,
+    Extractor:      extractors.FromCookie("login_sid"),
+    IdleTimeout:    10 * time.Minute,
+    CookieSecure:   true,
+    CookieHTTPOnly: true,
 })
 appHandler, appStore := session.NewWithStore(session.Config{
     Extractor:       extractors.FromCookie("app_sid"),
     AbsoluteTimeout: 24 * time.Hour,
+    CookieSecure:    true,
+    CookieHTTPOnly:  true,
 })
 app.Use(loginHandler, appHandler)
 
@@ -210,8 +228,9 @@ app.Post("/login", func(c fiber.Ctx) error {
     email := c.FormValue("email")
     password := c.FormValue("password")
 
-    // Simple credential validation (use proper authentication in production)
-    if email == "admin@example.com" && password == "secret" {
+    // Look up the user's stored password hash, compare in constant time, and
+    // return the ID of the account that matched
+    if userID, ok := checkCredentials(email, password); ok {
         // Important: Regenerate the session ID to prevent fixation
         // This changes the session ID while preserving existing data
         if err := sess.Regenerate(); err != nil {
@@ -219,7 +238,7 @@ app.Post("/login", func(c fiber.Ctx) error {
         }
 
         // Add authentication data to existing session
-        sess.Set("user_id", 1)
+        sess.Set("user_id", userID)
         sess.Set("authenticated", true)
 
         return c.Redirect().To("/dashboard")
@@ -246,10 +265,12 @@ app.Post("/logout", func(c fiber.Ctx) error {
 app.Post("/login", func(c fiber.Ctx) error {
     sess := session.FromContext(c)
 
-    // Validate credentials (implement your own validation)
+    // Check the credentials and get the ID of the account that matched, as
+    // checkCredentials does above (implement your own)
     email := c.FormValue("email")
     password := c.FormValue("password")
-    if !isValidUser(email, password) {
+    userID, ok := checkCredentials(email, password)
+    if !ok {
         return c.Status(401).JSON(fiber.Map{"error": "Invalid credentials"})
     }
 
@@ -260,7 +281,7 @@ app.Post("/login", func(c fiber.Ctx) error {
     }
 
     // Add authentication data to existing session
-    sess.Set("user_id", getUserID(email))
+    sess.Set("user_id", userID)
     sess.Set("authenticated", true)
     sess.Set("login_time", time.Now().Unix())
 
@@ -377,7 +398,7 @@ extractors.FromAuthHeader("Bearer")
 // Form data
 extractors.FromForm("session_id")
 
-// URL query parameter
+// URL query parameter (puts the ID in logs and browser history: avoid it for sessions)
 extractors.FromQuery("session_id")
 
 // URL path parameter
@@ -397,7 +418,6 @@ app.Use(session.New(session.Config{
     Extractor: extractors.Chain(
         extractors.FromCookie("session_id"),    // Try cookie first
         extractors.FromHeader("X-Session-ID"),  // Then header
-        extractors.FromQuery("session_id"),     // Finally query
     ),
 }))
 ```
@@ -411,7 +431,7 @@ Only cookie and non-Authorization header extractors contribute to response setti
 - Only Header (non-Auth) extractors: only header is set
 - Any mix that includes Authorization/Query/Form/Param/Custom: those sources are read-only
 
-These rules describe a request that carries no session ID, for example a first visit. For an existing session, the ID is written back only through the extractor that supplied it, and only when that extractor is a cookie or a non-Authorization header. An ID that arrived through a read-only source (Authorization header, Query, Form, Param, or Custom) is never copied into a cookie or header, which prevents session fixation. When the middleware issues a new ID for a request that carried one, because `Regenerate()` or `Reset()` was called or because the supplied ID is not in the storage, the new ID goes back through the same cookie or header, or through every cookie and header extractor of the chain when the old ID came from a read-only source.
+These rules describe a request that carries no session ID, for example a first visit. For an existing session, the ID is written back only through the extractor that supplied it, and only when that extractor is a cookie or a non-Authorization header. An ID that arrived through a read-only source (Authorization header, Query, Form, Param, or Custom) is never copied into a cookie or header, so it is not planted in the browser. A request that names an existing ID that way still uses that session, so call `Regenerate()` at login whatever the extractor. When the middleware issues a new ID for a request that carried one, because `Regenerate()` or `Reset()` was called or because the supplied ID is not in the storage, the new ID goes back through the same cookie or header, or through every cookie and header extractor of the chain when the old ID came from a read-only source.
 
 ```go
 // This will set both cookie and header in response
@@ -1045,8 +1065,17 @@ func main() {
     app.Post("/cart/add", func(c fiber.Ctx) error {
         sess := session.FromContext(c)
 
+        // Bound what one client can store: the session is decoded and saved
+        // whole on every request
+        itemID := c.FormValue("item_id")
+        if itemID == "" || len(itemID) > 64 {
+            return fiber.ErrBadRequest
+        }
         cart, _ := sess.Get("cart").([]string)
-        cart = append(cart, c.FormValue("item_id"))
+        if len(cart) >= 100 {
+            return c.Status(fiber.StatusConflict).JSON(fiber.Map{"error": "cart is full"})
+        }
+        cart = append(cart, itemID)
         sess.Set("cart", cart)
 
         return c.JSON(fiber.Map{"items": len(cart)})
@@ -1056,10 +1085,12 @@ func main() {
     app.Post("/login", func(c fiber.Ctx) error {
         sess := session.FromContext(c)
 
-        // Simple validation (implement proper authentication)
+        // Check the credentials and get the ID of the account that matched
+        // (see checkCredentials below)
         email := c.FormValue("email")
         password := c.FormValue("password")
-        if email != "user@example.com" || password != "password" {
+        userID, ok := checkCredentials(email, password)
+        if !ok {
             return c.Status(401).JSON(fiber.Map{"error": "Invalid credentials"})
         }
 
@@ -1069,7 +1100,7 @@ func main() {
             return c.Status(500).JSON(fiber.Map{"error": "Session error"})
         }
 
-        sess.Set("user_id", 1)
+        sess.Set("user_id", userID) // the account that just authenticated
         sess.Set("authenticated", true)
 
         return c.JSON(fiber.Map{"status": "logged in"})
@@ -1090,13 +1121,12 @@ func main() {
     app.Listen(":3000")
 }
 
-// Helper functions (implement these properly in production)
-func isValidUser(email, password string) bool {
-    return email == "user@example.com" && password == "password"
-}
-
-func getUserID(email string) int {
-    return 1 // Return actual user ID from database
+// Helper function (implement it properly in production)
+func checkCredentials(email, password string) (int, bool) {
+    // Look up the account for email, compare the password with its stored hash
+    // in constant time, for example with bcrypt.CompareHashAndPassword, and
+    // return that account's ID. Until then, refuse
+    return 0, false
 }
 ```
 
@@ -1158,17 +1188,17 @@ func main() {
         Extractor: extractors.Chain(
             extractors.FromCookie("session_id"),    // 1st: Cookie (web)
             extractors.FromHeader("X-Session-ID"),  // 2nd: Header (API)
-            extractors.FromQuery("session_id"),     // 3rd: Query (fallback)
         ),
     }))
 
     app.Get("/", func(c fiber.Ctx) error {
         sess := session.FromContext(c)
 
-        // Works with any of the above methods
+        // Works with any of the above methods. Don't echo sess.ID() in the
+        // body: page scripts could read it there even from an HttpOnly cookie
         return c.JSON(fiber.Map{
-            "session_id": sess.ID(),
-            "source":     "multi-source",
+            "new_session": sess.Fresh(),
+            "source":      "multi-source",
         })
     })
 

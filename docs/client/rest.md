@@ -531,16 +531,16 @@ if err != nil {
 }
 defer resp.Close()
 
-reader := bufio.NewReader(resp.BodyStream())
-for {
-    line, err := reader.ReadString('\n')
-    if err == io.EOF {
-        break
-    }
-    if err != nil {
-        panic(err)
-    }
-    fmt.Print(line) // Process SSE event
+// A streamed body is not held to MaxResponseBodySize, so cap what one line
+// may buffer: a server that never sends a newline would otherwise grow it
+// without limit
+scanner := bufio.NewScanner(resp.BodyStream())
+scanner.Buffer(make([]byte, 0, 64*1024), 1<<20) // 1 MiB per line
+for scanner.Scan() {
+    fmt.Println(scanner.Text()) // Process SSE line
+}
+if err := scanner.Err(); err != nil { // bufio.ErrTooLong past the cap
+    panic(err)
 }
 ```
 
@@ -576,7 +576,7 @@ func (c *Client) RetryConfig() *RetryConfig
 
 ## SetRetryConfig
 
-Sets the retry configuration for the client. `RetryConfig` is an alias of `retry.Config` from the [Retry addon](../addon/retry.md), which describes its fields and defaults. Without a retry configuration, which is the default, Fiber does not retry failed requests. With one, a request that fails to send is retried with exponential backoff; an HTTP error status such as `500` is a response rather than a failure, so it is not retried. A request that follows redirects starts each retry at its original URL, see [SetMaxRedirects](./request.md#setmaxredirects).
+Sets the retry configuration for the client. `RetryConfig` is an alias of `retry.Config` from the [Retry addon](../addon/retry.md), which describes its fields and defaults. Without a retry configuration, which is the default, Fiber does not retry failed requests. With one, a request whose attempt ends in an error is sent again with exponential backoff, up to `MaxRetryCount` attempts in all, whatever its method. That includes an error after the server received the request, such as a dropped connection or a response larger than `MaxResponseBodySize`, so a `POST` can be carried out more than once: set a retry configuration only on a client whose requests are safe to repeat, or have the server deduplicate them, for example by an idempotency key. An HTTP error status such as `500` is a response rather than a failure, so it is not retried. A request that follows redirects starts each retry at its original URL, see [SetMaxRedirects](./request.md#setmaxredirects).
 
 ```go title="Signature"
 func (c *Client) SetRetryConfig(config *RetryConfig) *Client
@@ -594,7 +594,7 @@ func (c *Client) BaseURL() string
 
 ### SetBaseURL
 
-Sets a base URL prefix for all requests made by the client. A request URL that already carries an `http://` or `https://` scheme, in any letter case, is used as-is; any other URL is appended to the base URL. If the result still has no `http://` or `https://` scheme, the request fails with `ErrURLFormat`.
+Sets a base URL prefix for all requests made by the client. A request URL that already carries an `http://` or `https://` scheme, in any letter case, is used as-is; any other URL is appended to the base URL. If the result still has no `http://` or `https://` scheme, the request fails with `ErrURLFormat`. The two are joined as text, so the base URL does not confine a request URL taken from untrusted input: an absolute URL replaces it, and after a base without a trailing `/`, such as `https://api.example.com`, a URL like `@other.example/x` sends the request to `other.example`.
 
 ```go title="Signature"
 func (c *Client) SetBaseURL(url string) *Client

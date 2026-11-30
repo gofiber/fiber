@@ -236,13 +236,13 @@ app.Use(keyauth.New(keyauth.Config{
 }))
 ```
 
-To try multiple sources (header, then query):
+To try multiple sources (the `Authorization` header, then a custom header). Keep the query string out of the chain: a key in the URL ends up in server and proxy logs, browser history and `Referer` headers, see the [Extractors Guide](../guide/extractors.md#leaky-urls).
 
 ```go
 app.Use(keyauth.New(keyauth.Config{
     Extractor: extractors.Chain(
+        extractors.FromAuthHeader("Bearer"),
         extractors.FromHeader("X-API-Key"),
-        extractors.FromQuery("api_key"),
     ),
     Validator: validateAPIKey,
 }))

@@ -63,7 +63,6 @@ import (
 
     "github.com/gofiber/fiber/v3"
     "github.com/gofiber/fiber/v3/middleware/cache"
-    "github.com/gofiber/utils/v2"
 )
 ```
 
@@ -80,21 +79,27 @@ app.Use(cache.New(cache.Config{
     },
     Expiration: 30 * time.Minute,
     DisableCacheControl: true,
+    // A Config without MaxBytes has no size limit, and every distinct URL a
+    // client sends adds an entry
+    MaxBytes: 1 << 20, // 1 MB, as cache.New() without a Config
 }))
 ```
+
+The other examples on this page show only the fields they are about; give your own `Config` a `MaxBytes` as well.
 
 Customize expiration and cache key behavior:
 
 ```go
 app.Use(cache.New(cache.Config{
+    MaxBytes: 1 << 20, // 1 MB
     ExpirationGenerator: func(c fiber.Ctx, cfg *cache.Config) time.Duration {
         newCacheTime, _ := strconv.Atoi(c.GetRespHeader("Cache-Time", "600"))
         return time.Second * time.Duration(newCacheTime)
     },
-    // Optional: fully custom key
-    KeyGenerator: func(c fiber.Ctx) string {
-        return utils.CopyString(c.Path()) + "|tenant=" + c.Get("X-Tenant-ID")
-    },
+    // Keep tenants apart by adding their header to the default key, which
+    // already holds the scheme, host, path and query, each escaped. Prefer this
+    // to a KeyGenerator, which replaces all of that with a key of your own
+    KeyHeaders: []string{fiber.HeaderAccept, fiber.HeaderAcceptEncoding, fiber.HeaderAcceptLanguage, "X-Tenant-ID"},
 }))
 
 app.Get("/", func(c fiber.Ctx) error {
@@ -103,7 +108,9 @@ app.Get("/", func(c fiber.Ctx) error {
 })
 ```
 
-A custom key is stored with `\`, `|` and `:` escaped as `\\`, `\p` and `\c`, so client text it copies, such as the `X-Tenant-ID` above, cannot spell the key of another entry's `Vary` variant.
+The tenant header separates tenants, not users. A response that depends on the user's session cookie needs that cookie in the key, through `KeyCookies`, or a `Vary: Cookie` on the response; or keep it out of the shared cache with `Cache-Control: private` or `no-store`. Choose what fits how your app identifies users.
+
+A custom `KeyGenerator` key is stored with `\`, `|` and `:` escaped as `\\`, `\p` and `\c`, so client text it copies cannot spell the key of another entry's `Vary` variant. Inside your own key, though, keeping the parts apart is up to you: a key built as `c.Host() + c.OriginalURL()` lets a forwarded host such as `example.com/admin`, sent through a trusted proxy that passes `X-Forwarded-Host` on, spell the key of the page at `/admin/...`. Escaping each part is not enough on its own: `url.PathEscape("example.com/admin") + url.PathEscape("/x")` spells the same key as `url.PathEscape("example.com") + url.PathEscape("/admin/x")`. Join the escaped parts with a separator the escaping removes from them, such as `/` after `url.PathEscape`, or prefix each part with its length, or stay with the default key and `KeyHeaders`.
 
 Use `CacheInvalidator` to invalidate entries programmatically:
 
@@ -130,7 +137,7 @@ By default, cache keys include:
 - representation-driving request headers (`accept`, `accept-encoding`, `accept-language`),
 - a digest of the `Authorization` header, when the request carries one. The middleware adds it to every key, a custom `KeyGenerator`'s included, so a response stored for one credential is never served to another.
 
-This prevents common collisions from path-only keys (for example, `/?id=1` vs `/?id=2`, or `/dash` on two hosts routed with `app.Domain()`) while keeping fragmentation bounded. Two requests that differ only in their authority never share an entry, so a page routed by host or a redirect built from `c.BaseURL()` is served only to the host it was generated for. If you supply a custom `KeyGenerator` and your responses depend on the host, include `c.Host()` (and `c.Scheme()`) in the key yourself.
+This prevents common collisions from path-only keys (for example, `/?id=1` vs `/?id=2`, or `/dash` on two hosts routed with `app.Domain()`) while keeping fragmentation bounded. Two requests that differ only in their authority never share an entry, so a page routed by host or a redirect built from `c.BaseURL()` is served only to the host it was generated for. If you supply a custom `KeyGenerator` and your responses depend on the host, include `c.Host()` (and `c.Scheme()`) in the key yourself, and the query string too unless every response ignores it.
 
 The middleware **does not include request body/form values in the default cache key**, except for `QUERY` requests: per [RFC 10008](https://www.rfc-editor.org/rfc/rfc10008.html), when `QUERY` is enabled via `Methods` the default key generator incorporates the request body and its `Content-Type` and `Content-Encoding`, so different bodies on the same URL, and the same bytes declared as another format or coding, get distinct keys.
 

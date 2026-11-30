@@ -857,7 +857,7 @@ resolve to the **request**; use `c.Res().Get()`, `c.Res().GetHeaders()`, `c.Res(
 - **Bind**: Now used for binding instead of view binding. Use `c.ViewBind()` for view binding.
 - **Format**: Parameter changed from `body any` to `handlers ...ResFmt`.
 - **Redirect**: Use `c.Redirect().To()` instead.
-- **SendFile**: Now supports different configurations using a config parameter. The file name is taken literally, as `os.Open` takes it: it is no longer percent-decoded, and a `?` or `#` in it is part of the name, so drop any `url.PathEscape` applied to it. An encoded separator carried by a route parameter (`..%2Fsecret.txt`) no longer decodes into a step out of the directory the name was joined to, a directory named without a trailing slash is not found instead of redirected to its filesystem path, and a name holding an ASCII control byte is not found. With `UnescapePath` off, a route parameter keeps its escapes, so a handler that passes one to `SendFile` must decode it first and confine the result, or enable `UnescapePath` (see the [migration guide](#-context-1)). `Download` follows, since it serves through `SendFile`. An app keeps at most 64 file handlers, one per distinct config; a config that has none once that many exist is served without the file cache (see [`SendFile`](./api/ctx.md#sendfile)).
+- **SendFile**: Now supports different configurations using a config parameter. The file name is taken literally, as `os.Open` takes it: it is no longer percent-decoded, and a `?` or `#` in it is part of the name, so drop any `url.PathEscape` applied to it. An encoded separator carried by a route parameter (`..%2Fsecret.txt`) no longer decodes into a step out of the directory the name was joined to, a directory named without a trailing slash is not found instead of redirected to its filesystem path, and a name holding an ASCII control byte is not found. With `UnescapePath` off, a route parameter keeps its escapes, so a handler that passes one to `SendFile` must decode it first, or enable `UnescapePath`, and either way confine the result (see the [migration guide](#-context-1)). `Download` follows, since it serves through `SendFile`. An app keeps at most 64 file handlers, one per distinct config; a config that has none once that many exist is served without the file cache (see [`SendFile`](./api/ctx.md#sendfile)).
 - **Attachment and Download**: Non-ASCII filenames now use `filename*` as
   specified by [RFC 6266](https://www.rfc-editor.org/rfc/rfc6266) and
   [RFC 8187](https://www.rfc-editor.org/rfc/rfc8187). The `filename` parameter
@@ -990,7 +990,11 @@ app.Get("/sse", func(c fiber.Ctx) error {
     c.Set("Transfer-Encoding", "chunked")
 
     return c.SendStreamWriter(func(w *bufio.Writer) {
-        for {
+        // Pace the events: a loop without a pause streams to every client as
+        // fast as it reads, and keeps a CPU busy per client
+        ticker := time.NewTicker(time.Second)
+        defer ticker.Stop()
+        for range ticker.C {
             fmt.Fprintf(w, "event: my-event\n")
             fmt.Fprintf(w, "data: Hello SSE\n\n")
 
@@ -1112,11 +1116,15 @@ app.Post("/user/:id", func(c fiber.Ctx) error {
     if err := c.Bind().Body(&user); err != nil {
         return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
     }
+    // Bind the path last, so it overwrites an ID the body set
+    if err := c.Bind().URI(&user); err != nil {
+        return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
+    }
     return c.JSON(user)
 })
 ```
 
-In this example, the `Bind` method is used to bind the request body to the `User` struct. The `Body` method of the `Bind` class performs the actual binding.
+In this example, the `Bind` method binds the request body and then the route parameter to the `User` struct. `Body` never reads a `uri` tag, and a body that sends `"id": 999` fills `ID` through its Go name, which would let the client pick the user the handler acts on: binding the path last overwrites it. `All` is not enough on its own, since a later source fills a field that an earlier one left at its zero value, as `/user/0` does.
 
 </details>
 
@@ -1148,19 +1156,20 @@ Fiber v3 introduces a new shared `extractors` package that consolidates value ex
 ```go
 import "github.com/gofiber/fiber/v3/extractors"
 
-// Extract API key from multiple sources with fallback
+// Extract API key from multiple sources with fallback (headers only: a key in
+// the query string ends up in logs and browser history)
 apiKeyExtractor := extractors.Chain(
+    extractors.FromAuthHeader("Bearer"),
     extractors.FromHeader("X-API-Key"),
-    extractors.FromQuery("api_key"),
-    extractors.FromCookie("api_key"),
 )
 
 app.Use(func(c fiber.Ctx) error {
     apiKey, err := apiKeyExtractor.Extract(c)
-    if err != nil {
-        return c.Status(401).SendString("API key required")
+    // Check the key itself, comparing in constant time as keyauth does: any
+    // value passes a check that only looks for one
+    if err != nil || !isValidAPIKey(apiKey) {
+        return c.Status(401).SendString("invalid or missing API key")
     }
-    // Use apiKey for authentication
     return c.Next()
 })
 ```
@@ -2338,7 +2347,7 @@ An empty root on disk is refused: `New` panics instead of serving the filesystem
 
 We've renamed `EnableTrustedProxyCheck` to `TrustProxy` and moved `TrustedProxies` to `TrustProxyConfig`.
 
-**Important:** To use proxy headers like `X-Forwarded-For` with `c.IP()`, you must configure **all** of `TrustProxy`, `ProxyHeader`, and a trusted proxy via `TrustProxyConfig`. If the proxy is not trusted (for example, if you set only `ProxyHeader` or only `TrustProxy` without configuring `TrustProxyConfig`), proxy headers are ignored and `c.IP()` will return the remote TCP IP instead.
+**Important:** To use proxy headers like `X-Forwarded-For` with `c.IP()`, you must configure **all** of `TrustProxy`, `ProxyHeader`, and a trusted proxy via `TrustProxyConfig`. If the proxy is not trusted (for example, if you set only `ProxyHeader` or only `TrustProxy` without configuring `TrustProxyConfig`), proxy headers are ignored and `c.IP()` will return the remote TCP IP instead. For a header that holds a chain your proxy appends to, such as `X-Forwarded-For`, also enable `EnableIPValidation`: without it, `c.IP()` returns the whole chain, whose leading entries the client wrote, so a limiter or allowlist keyed on it sees a new client whenever the client changes them.
 
 ```go
 // Before
@@ -2357,6 +2366,8 @@ app := fiber.New(fiber.Config{
     TrustProxy: true,
     // ProxyHeader specifies which header to read the real client IP from
     ProxyHeader: fiber.HeaderXForwardedFor,
+    // Resolve one client IP from the X-Forwarded-For chain instead of the raw header
+    EnableIPValidation: true,
     // TrustProxyConfig allows for configuring trusted proxies.
     TrustProxyConfig: fiber.TrustProxyConfig{
         // Proxies is a list of trusted proxy IP ranges/addresses.
@@ -2520,15 +2531,19 @@ For more details, refer to the [app documentation](./api/app.md#rebuildtree):
 #### Example Usage
 
 ```go
-app.Get("/define", func(c fiber.Ctx) error {  // Define a new route dynamically
-    app.Get("/dynamically-defined", func(c fiber.Ctx) error {  // Adding a dynamically defined route
+// Development only: register this route only where clients cannot reach it.
+// Rebuilding the tree is not safe while other requests are served.
+if os.Getenv("APP_ENV") == "development" {
+    app.Get("/define", func(c fiber.Ctx) error {  // Define a new route dynamically
+        app.Get("/dynamically-defined", func(c fiber.Ctx) error {  // Adding a dynamically defined route
+            return c.SendStatus(http.StatusOK)
+        })
+
+        app.RebuildTree()  // Rebuild the route tree to register the new route
+
         return c.SendStatus(http.StatusOK)
     })
-
-    app.RebuildTree()  // Rebuild the route tree to register the new route
-
-    return c.SendStatus(http.StatusOK)
-})
+}
 ```
 
 In this example, a new route is defined, and `RebuildTree()` is called to ensure the new route is registered and available.
@@ -2554,7 +2569,7 @@ Fiber v3 introduces several new features and changes to the Ctx interface, enhan
 - **QueryFloat**: Use `Query` with generic types.
 - **QueryInt**: Use `Query` with generic types.
 - **Bind**: Now used for binding instead of view binding. Use `c.ViewBind()` for view binding.
-- **SendFile**: The file name is taken literally and is no longer percent-decoded. With `UnescapePath` off, which is the default, a route parameter keeps the escapes the router keeps, so a handler such as `c.SendFile(filepath.Join(dir, c.Params("name")))` that served `my file.txt` for `/files/my%20file.txt`, `über.txt` for `/files/%C3%BCber.txt` or `100%.txt` for `/files/100%25.txt` now looks for the escaped name and answers `404 Not Found`. Enable `UnescapePath`, or decode the parameter with `url.PathUnescape` and serve it through the `FS` option from an `os.OpenRoot` root, which refuses a decoded name that leaves the directory (see [`SendFile`](./api/ctx.md#sendfile)). The same holds for `Download`.
+- **SendFile**: The file name is taken literally and is no longer percent-decoded. With `UnescapePath` off, which is the default, a route parameter keeps the escapes the router keeps, so a handler such as `c.SendFile(filepath.Join(dir, c.Params("name")))` that served `my file.txt` for `/files/my%20file.txt`, `über.txt` for `/files/%C3%BCber.txt` or `100%.txt` for `/files/100%25.txt` now looks for the escaped name and answers `404 Not Found`. Enable `UnescapePath`, or decode the parameter with `url.PathUnescape`, and either way serve it through the `FS` option from an `os.OpenRoot` root, which refuses a decoded name that leaves the directory: on Windows, a backslash in the parameter, sent raw or as `%5C`, is a separator to `filepath.Join` (see [`SendFile`](./api/ctx.md#sendfile)). The same holds for `Download`.
 
 In Fiber v3, the `Ctx` parameter in handlers is now an interface, which means the `*` symbol is no longer used. Here is an example demonstrating this change:
 
@@ -3191,7 +3206,7 @@ jar.Set(uri, c)
 | Timeout | `a.Timeout(d)` | `c.SetTimeout(d)` | `req.SetTimeout(d)` |
 | Max Redirects | `a.MaxRedirectsCount(n)` | Via Config | `req.SetMaxRedirects(n)` |
 | TLS Config | `a.TLSConfig(cfg)` | `c.SetTLSConfig(cfg)` | - |
-| Skip Verify | `a.InsecureSkipVerify()` | Via `tls.Config` | - |
+| Skip Verify | `a.InsecureSkipVerify()` | Via `tls.Config` (turns certificate checks off; for local testing only) | - |
 | Certificates | - | `c.SetCertificates(...)` | - |
 | Root Cert | - | `c.SetRootCertificate(path)` | - |
 
@@ -3370,7 +3385,7 @@ functions from:
 ```go
 Authorizer: func(user, pass string) bool {
     // v2 style
-    return user == "admin" && pass == "secret"
+    return checkCredentials(user, pass) // look up a stored hash, compare in constant time
 }
 ```
 
@@ -3379,7 +3394,7 @@ to:
 ```go
 Authorizer: func(user, pass string, _ fiber.Ctx) bool {
     // v3 style with access to the Fiber context
-    return user == "admin" && pass == "secret"
+    return checkCredentials(user, pass) // look up a stored hash, compare in constant time
 }
 ```
 
@@ -3544,6 +3559,7 @@ app.Use(csrf.New(csrf.Config{
 }))
 
 // Avoid FromQuery and FromParam for CSRF tokens: URLs end up in logs and browser history.
+// FromForm also accepts the field from the query string, so it does not keep a token out of URLs.
 ```
 
 **Security Note**: Rejecting an extractor that reads the CSRF cookie prevents a common misconfiguration that would completely bypass CSRF protection. The middleware uses the Double Submit Cookie pattern, which requires the token to be submitted through a different channel than the cookie to provide meaningful protection.
@@ -3592,13 +3608,11 @@ app.Use(filesystem.New(filesystem.Config{
 ```
 
 ```go
-// After
-app.Use(static.New("", static.Config{
-    FS: os.DirFS("./assets"),
-}))
+// After: a root directory, which unlike os.DirFS refuses symbolic links that
+// point outside it
+app.Use(static.New("./assets"))
 
-app.Use(static.New("", static.Config{
-    FS:           os.DirFS("./assets"),
+app.Use(static.New("./assets", static.Config{
     Browse:       true,
     IndexNames:   []string{"index.html"},
     MaxAge:       3600,
@@ -3675,6 +3689,8 @@ import "github.com/gofiber/contrib/monitor"
 app.Use("/metrics", monitor.New())
 ```
 
+The monitor shows process statistics to anyone who can reach its path, so put authentication in front of it, registered first, or serve it only on an internal listener.
+
 #### Proxy
 
 In previous versions, TLS settings for the proxy middleware were set using the `WithTlsConfig` method. This method has been removed in favor of a more idiomatic configuration via the `TLSConfig` field in the `Config` struct.
@@ -3683,7 +3699,7 @@ In previous versions, TLS settings for the proxy middleware were set using the `
 
 ```go
 proxy.WithTlsConfig(&tls.Config{
-    InsecureSkipVerify: true,
+    MinVersion: tls.VersionTLS12,
 })
 
 // Forward to url
@@ -3694,7 +3710,11 @@ app.Get("/gif", proxy.Forward("https://i.imgur.com/IWaBepg.gif"))
 
 ```go
 proxy.WithClient(&fasthttp.Client{
-    TLSConfig: &tls.Config{InsecureSkipVerify: true},
+    TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12},
+    // WithClient replaces the default client and its bounds, so set them here
+    ReadTimeout:         30 * time.Second,
+    WriteTimeout:        10 * time.Second,
+    MaxResponseBodySize: 10 << 20, // 10 MiB
 })
 
 // Forward to url

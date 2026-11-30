@@ -121,4 +121,6 @@ var DefaultConfig = Config{
 }
 ```
 
+`MaxRetryCount` counts every call of the function, the first one included, so the default makes up to 10 attempts.
+
 Every `Retry` call starts over at `InitialInterval` and keeps its backoff state to itself, so one `ExponentialBackoff` can be shared by concurrent callers.

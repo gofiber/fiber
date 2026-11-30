@@ -60,7 +60,7 @@ app.Use(logger.New(logger.Config{
 }))
 
 // Custom File Writer
-accessLog, err := os.OpenFile("./access.log", os.O_RDWR|os.O_CREATE|os.O_APPEND, 0666)
+accessLog, err := os.OpenFile("./access.log", os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
 if err != nil {
     log.Fatalf("error opening access.log file: %v", err)
 }
@@ -84,7 +84,9 @@ app.Use(logger.New(logger.Config{
     TimeZone:   "Asia/Shanghai",
     Done: func(c fiber.Ctx, logString []byte) {
         if c.Response().StatusCode() != fiber.StatusOK {
-            reporter.SendToSlack(logString)
+            // logString is reused for another request once Done returns: copy it
+            // before handing it to code that may keep it
+            reporter.SendToSlack(bytes.Clone(logString))
         }
     },
 }))
@@ -291,7 +293,7 @@ Writing to `os.File` is goroutine-safe, but custom streams may require locking t
 | :------------ | :------------------------------------------------ | :-------------------------------------------------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------- |
 | Next          | `func(fiber.Ctx) bool`                            | Next defines a function to skip this middleware when it returns true.                                                                           | `nil`                                                                 |
 | Skip          | `func(fiber.Ctx) bool`                            | Skip is a function to determine if logging is skipped or written to Stream.                                                                   | `nil`                                                                 |
-| Done          | `func(fiber.Ctx, []byte)`                         | Done is a function that is called after the log string for a request is written to Stream, and pass the log string as parameter.              | `nil`                                                                 |
+| Done          | `func(fiber.Ctx, []byte)`                         | Done is a function that is called after the log string for a request is written to Stream, and pass the log string as parameter. The slice is reused once Done returns, so copy it before keeping it. | `nil`                                                                 |
 | CustomTags    | `map[string]LogFunc`                              | Defines custom tag actions for this logger instance. These tags override built-in and globally registered tags with the same name.             | `nil`                                                                 |
 | `Format`   | `string`  | Defines the logging tags. See more in [Predefined Formats](#predefined-formats), or create your own using [Tags](#constants). | `[${time}] ${ip} ${status} - ${latency} ${method} ${path} ${error}\n` (same as `DefaultFormat`) |
 | TimeFormat    | `string`                                          | TimeFormat defines the time format for log timestamps.                                                                                        | `15:04:05`                                                            |
@@ -375,7 +377,10 @@ trust appends the address it saw to whatever the client already put in
 `X-Forwarded-For`, and `Ctx.IPs()` returns every element without the
 right-to-left walk `Ctx.IP()` uses, so the entries to the left of the ones your
 own infrastructure added are still the client's to choose. Use `${ip}`, which is
-the peer address, when you need one you can rely on.
+`Ctx.IP()`, when you need one you can rely on: the peer address without a trusted
+proxy, and behind one the address that the right-to-left walk resolves, as long as
+[`EnableIPValidation`](../api/fiber.md#enableipvalidation) is on. Without it,
+`${ip}` logs the raw header, chain and all.
 
 ## Control-Character Sanitization
 
@@ -384,6 +389,8 @@ Values that come from the request are scrubbed before they reach the log stream:
 Scrubbing covers the default format as well as these tags:
 
 `${path}` `${url}` `${ua}` `${referer}` `${ip}` `${ips}` `${host}` `${scheme}` `${route}` `${body}` `${resBody}` `${reqHeaders}` `${queryParams}` `${error}` `${reqHeader:}` `${respHeader:}` `${query:}` `${form:}` `${cookie:}` `${locals:}`
+
+Scrubbing does not redact: `${reqHeaders}`, `${reqHeader:Authorization}`, `${cookie:}`, `${body}`, `${form:}` and `${query:}` write credentials, session IDs and passwords to the log as the client sent them. Keep such tags out of production formats, or log only names you know carry no secret.
 
 Tags whose values the framework controls — `${status}`, `${method}`, `${protocol}`, `${port}`, `${latency}`, `${pid}`, `${time}`, `${bytesSent}`, `${bytesReceived}` and the color tags — are written unchanged. `${method}` and `${protocol}` come from the request line, which fasthttp rejects outright if it holds a control byte.
 

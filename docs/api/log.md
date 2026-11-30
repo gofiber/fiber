@@ -212,7 +212,7 @@ To write to a file such as `test.log`:
 
 ```go
 // Output to ./test.log file
-f, err := os.OpenFile("test.log", os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0666)
+f, err := os.OpenFile("test.log", os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 if err != nil {
     log.Fatal("Failed to open log file:", err)
 }
@@ -225,7 +225,7 @@ Write to both `test.log` and `stdout`:
 
 ```go
 // Output to ./test.log file
-file, err := os.OpenFile("test.log", os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0666)
+file, err := os.OpenFile("test.log", os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 if err != nil {
     log.Fatal("Failed to open log file:", err)
 }

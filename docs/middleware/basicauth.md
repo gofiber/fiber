@@ -78,6 +78,11 @@ hashing algorithm from a prefix:
 If no prefix is present, the value is interpreted as a SHA-256 digest encoded in
 hex or base64. Plaintext passwords are rejected.
 
+Prefer bcrypt for passwords people choose. A SHA-256 or SHA-512 digest is
+unsalted and fast to compute, so anyone who obtains the configuration can try
+billions of guesses per second against it, and the same password always gives
+the same digest.
+
 The middleware decodes the credentials as UTF-8 and normalizes them to Unicode
 NFC before it compares them, so hash a password that contains non-ASCII
 characters in its NFC form. Credentials that are not valid UTF-8, or that
