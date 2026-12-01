@@ -728,9 +728,10 @@ func (m *mockWriteCloser) Close() error {
 
 // Test_Response_RespondedOrigin covers the fallbacks in the recorded origin.
 //
-// The pair is what credits a Set-Cookie to the host that actually served the
-// response rather than the one the caller addressed. A Response assembled
-// outside the normal execution path never has it recorded, and must fall back
+// The host and path are what credit a Set-Cookie to the host that actually
+// served the response rather than the one the caller addressed, and the scheme
+// decides whether the response may set a Secure cookie. A Response assembled
+// outside the normal execution path never has them recorded, and must fall back
 // to the request's own URI rather than attributing the cookie to nothing.
 func Test_Response_RespondedOrigin(t *testing.T) {
 	t.Parallel()
@@ -740,9 +741,13 @@ func Test_Response_RespondedOrigin(t *testing.T) {
 		t.Parallel()
 		resp := clientTestBResponse(t)
 
-		host, path := resp.respondedOrigin(clientTestCURI(t, asked))
+		host, path, secure := resp.respondedOrigin(clientTestCURI(t, asked))
 		require.Equal(t, "asked.example", string(host))
 		require.Equal(t, "/asked", string(path))
+		require.False(t, secure)
+
+		_, _, secure = resp.respondedOrigin(clientTestCURI(t, "https://asked.example/asked"))
+		require.True(t, secure, "the fallback's scheme counts as well")
 	})
 
 	t.Run("a nil URI records nothing", func(t *testing.T) {
@@ -751,30 +756,42 @@ func Test_Response_RespondedOrigin(t *testing.T) {
 
 		resp.setRespondedURI(nil)
 
-		host, path := resp.respondedOrigin(clientTestCURI(t, asked))
+		host, path, _ := resp.respondedOrigin(clientTestCURI(t, asked))
 		require.Equal(t, "asked.example", string(host), "a nil URI must leave the fallback in place")
 		require.Equal(t, "/asked", string(path))
 	})
 
 	t.Run("what was recorded wins", func(t *testing.T) {
 		t.Parallel()
-		served := clientTestCURI(t, "http://served.example/served")
+		served := clientTestCURI(t, "https://served.example/served")
 		fallback := clientTestCURI(t, asked)
 
 		resp := clientTestBResponse(t)
 
 		resp.setRespondedURI(served)
 
-		host, path := resp.respondedOrigin(fallback)
+		host, path, secure := resp.respondedOrigin(fallback)
 		require.Equal(t, "served.example", string(host))
 		require.Equal(t, "/served", string(path))
+		require.True(t, secure)
 
 		// Reset clears it, so a pooled Response cannot credit the next
 		// response to the previous one's origin.
 		resp.Reset()
-		host, path = resp.respondedOrigin(fallback)
+		host, path, secure = resp.respondedOrigin(fallback)
 		require.Equal(t, "asked.example", string(host))
 		require.Equal(t, "/asked", string(path))
+		require.False(t, secure)
+	})
+
+	t.Run("a recorded http origin wins over an https fallback", func(t *testing.T) {
+		t.Parallel()
+		resp := clientTestBResponse(t)
+
+		resp.setRespondedURI(clientTestCURI(t, "http://served.example/served"))
+
+		_, _, secure := resp.respondedOrigin(clientTestCURI(t, "https://asked.example/asked"))
+		require.False(t, secure)
 	})
 }
 
