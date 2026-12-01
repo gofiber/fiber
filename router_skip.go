@@ -254,15 +254,10 @@ func (app *App) resolveSkip(methodInt, treeHash, pathSlashes int, detectionPath,
 }
 
 // emitSkip answers the skipped 404/405 via the error handler. Takes *DefaultCtx so
-// the variadic Append argument stays on the stack (interface dispatch allocates).
+// the Allow list appendAllow builds stays on the stack (interface dispatch allocates).
 func (app *App) emitSkip(c *DefaultCtx, allowMask uint64, err error) {
 	if allowMask != 0 {
-		methods := app.config.RequestMethods
-		for i := range methods {
-			if allowMask&(uint64(1)<<i) != 0 {
-				c.Append(HeaderAllow, methods[i])
-			}
-		}
+		app.appendAllow(c, allowMask)
 	}
 	if catch := app.ErrorHandler(c, err); catch != nil {
 		_ = c.SendStatus(StatusInternalServerError) //nolint:errcheck // Always return nil

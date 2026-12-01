@@ -1511,6 +1511,21 @@ func Benchmark_App_MethodNotAllowed(b *testing.B) {
 	require.Equal(b, utils.StatusMessage(StatusMethodNotAllowed), string(c.Response.Body()))
 }
 
+// Benchmark_App_MethodNotAllowed_Resource answers a method a resource served on
+// five methods does not take, from a fresh response as a server does.
+func Benchmark_App_MethodNotAllowed_Resource(b *testing.B) {
+	app := routerBenchApp()
+	app.Add([]string{MethodGet, MethodPost, MethodPut, MethodPatch, MethodDelete}, "/api/users/:id", testEmptyHandler)
+	appHandler, c := routerBenchHandler(app, MethodTrace, "/api/users/42")
+	b.ReportAllocs()
+	for b.Loop() {
+		c.Response.Reset()
+		appHandler(c)
+	}
+	require.Equal(b, StatusMethodNotAllowed, c.Response.StatusCode())
+	require.Equal(b, "GET, HEAD, POST, PUT, DELETE, PATCH", string(c.Response.Header.Peek(HeaderAllow)))
+}
+
 func Benchmark_Router_NotFound(b *testing.B) {
 	b.ReportAllocs()
 	app := New()
@@ -2714,7 +2729,11 @@ func Test_App_SkipUnmatchedRoutes_Requests(t *testing.T) {
 			// with more than 64 RequestMethods the fast path is disabled and routing still
 			// returns correct results via the normal router
 			name: "ManyMethods", cfg: Config{RequestMethods: manyMethods}, register: func(app *App) { app.Get("/ok", ok) },
-			requests: []routerReq{{path: "/ok", status: StatusOK}, {path: "/nope", status: StatusNotFound}},
+			requests: []routerReq{
+				{path: "/ok", status: StatusOK},
+				{path: "/nope", status: StatusNotFound},
+				{method: MethodPost, path: "/ok", status: StatusMethodNotAllowed, header: HeaderAllow, value: "GET, HEAD"},
+			},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

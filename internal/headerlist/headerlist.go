@@ -236,32 +236,48 @@ func TrimOWS[S ~string | ~[]byte](s S) S {
 // " gzip ", though "gzip" is.
 //
 // Use [ContainsFold] to match a token whose case the sender chose.
+//
+// It walks the elements [All] yields rather than ranging over All, whose
+// iterator leaks list to the heap: a caller passing a view of a stack buffer
+// would pay an allocation for it. The empty elements All skips cannot equal
+// value, which is never empty here.
 func Contains(list, value string) bool {
 	if value == "" {
 		return false
 	}
 
-	for element := range All(list) {
-		if element == value {
+	start := 0
+	for i := range len(list) {
+		if list[i] != ',' {
+			continue
+		}
+		if utils.TrimSpace(list[start:i]) == value {
 			return true
 		}
+		start = i + 1
 	}
-	return false
+	return utils.TrimSpace(list[start:]) == value
 }
 
 // ContainsFold reports whether list has an element equal to value under ASCII
-// case folding. An empty value is never present.
+// case folding. An empty value is never present. It walks the list as
+// [Contains] does.
 func ContainsFold(list, value string) bool {
 	if value == "" {
 		return false
 	}
 
-	for element := range All(list) {
-		if utils.EqualFold(element, value) {
+	start := 0
+	for i := range len(list) {
+		if list[i] != ',' {
+			continue
+		}
+		if utils.EqualFold(utils.TrimSpace(list[start:i]), value) {
 			return true
 		}
+		start = i + 1
 	}
-	return false
+	return utils.EqualFold(utils.TrimSpace(list[start:]), value)
 }
 
 // Append appends the elements of list to dst and returns it, reusing dst's

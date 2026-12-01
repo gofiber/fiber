@@ -181,6 +181,22 @@ func Test_App_MethodNotAllowed(t *testing.T) {
 	requireAllow("GET, HEAD, POST, OPTIONS", MethodPut)
 }
 
+// Test_App_MethodNotAllowed_MergesAllow pins how the methods a 405 lists join
+// Allow lines a middleware already added: in one line, after the methods there,
+// without listing one of them twice.
+func Test_App_MethodNotAllowed_MergesAllow(t *testing.T) {
+	t.Parallel()
+	app := New()
+	app.Use(func(c Ctx) error {
+		c.Response().Header.Add(HeaderAllow, MethodPost)
+		c.Response().Header.Add(HeaderAllow, MethodOptions)
+		return c.Next()
+	})
+	app.Add([]string{MethodGet, MethodPost, MethodPut}, "/", testEmptyHandler)
+	resp := apptest.Expect(t, app, apptest.Req(MethodDelete, "/"), StatusMethodNotAllowed)
+	require.Equal(t, []string{"POST,OPTIONS, GET, HEAD, PUT"}, resp.Header.Values(HeaderAllow))
+}
+
 func Test_App_QueryMethod_AllowHeader(t *testing.T) {
 	t.Parallel()
 	app := New()
