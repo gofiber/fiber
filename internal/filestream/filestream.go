@@ -17,7 +17,20 @@ type (
 	key struct{}
 	// watchKey is the user value that asks Serve to record it.
 	watchKey struct{}
+	// writerKey marks a request that started a stream writer.
+	writerKey struct{}
 )
+
+// StartWriter records that ctx started a stream writer. fasthttp runs it on its own goroutine until it
+// returns, whatever body later replaces its stream.
+func StartWriter(ctx *fasthttp.RequestCtx) {
+	ctx.SetUserValue(writerKey{}, struct{}{})
+}
+
+// WriterStarted reports whether StartWriter was called on ctx.
+func WriterStarted(ctx *fasthttp.RequestCtx) bool {
+	return ctx.UserValue(writerKey{}) != nil
+}
 
 // served holds that stream. It is no io.Closer: fasthttp closes such user values when it resets the
 // request, and the response closes the stream already.

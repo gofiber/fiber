@@ -1223,6 +1223,25 @@ func Test_Session_Middleware_FileResponseGoesBackToThePool(t *testing.T) {
 				return c.SendFile(file)
 			})
 		}},
+		{name: "SendString after SendStreamWriter", outlives: true, route: func(app *fiber.App) {
+			app.Get("/", func(c fiber.Ctx) error {
+				if err := c.SendStreamWriter(func(w *bufio.Writer) { _, _ = w.WriteString("body") }); err != nil { //nolint:errcheck // a test
+					return err
+				}
+				return c.SendString("body")
+			})
+		}},
+		{name: "SendFile after SendStreamWriter and SendString", outlives: true, route: func(app *fiber.App) {
+			app.Get("/", func(c fiber.Ctx) error {
+				if err := c.SendStreamWriter(func(w *bufio.Writer) { _, _ = w.WriteString("body") }); err != nil { //nolint:errcheck // a test
+					return err
+				}
+				if err := c.SendString("body"); err != nil {
+					return err
+				}
+				return c.SendFile(file)
+			})
+		}},
 		{name: "SendFile from an fs.FS", outlives: true, route: func(app *fiber.App) {
 			app.Get("/", func(c fiber.Ctx) error {
 				return c.SendFile("index.html", fiber.SendFile{FS: os.DirFS("../../.github/testdata")})

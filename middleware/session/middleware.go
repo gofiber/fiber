@@ -448,10 +448,11 @@ func releaseMiddleware(m *Middleware) {
 // abandoned the request (sse, a timeout), a response written from a stream, as
 // SendStreamWriter and a net/http handler that flushed do, and a connection that
 // was hijacked. The framework runs such code, so the handlers cannot be told to
-// wait for it. A file that SendFile or the static middleware streams from the OS
+// wait for it. A SendStreamWriter callback counts even once another body replaced
+// its stream. A file that SendFile or the static middleware streams from the OS
 // file system is read by the file server alone, see filestream.Serve.
 func outlivesHandlers(c fiber.Ctx) bool {
-	if c.IsAbandoned() || c.RequestCtx().Hijacked() {
+	if c.IsAbandoned() || c.RequestCtx().Hijacked() || filestream.WriterStarted(c.RequestCtx()) {
 		return true
 	}
 	return c.Response().IsBodyStream() && !filestream.Marked(c.RequestCtx())
