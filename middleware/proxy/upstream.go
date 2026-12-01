@@ -182,16 +182,18 @@ const placeholderOrigin = "https://h"
 // fragment: crafted inputs like "//attacker.example/foo" or "@attacker"
 // cannot change the host the proxy connects to, and a leading "//" stays the
 // empty segment the router kept apart from "/foo" rather than being
-// collapsed into a path the router never matched. Any query configured on
-// base is prepended to the client's query with "&".
+// collapsed into a path the router never matched. By default any query on
+// base is replaced by the client's query; use joinUpstreamPathWithPolicy with
+// allowQueryMerge=true to prepend the base query instead.
 func joinUpstreamPath(base *url.URL, requestPath string) string {
 	return joinUpstreamPathWithPolicy(base, requestPath, false)
 }
 
 // joinUpstreamPathWithPolicy behaves like joinUpstreamPath, except that when
-// disableQueryMerge is true the client's query replaces any query on base
-// instead of being merged with it. An empty requestPath returns base as is.
-func joinUpstreamPathWithPolicy(base *url.URL, requestPath string, disableQueryMerge bool) string { //nolint:revive // flag-parameter: disableQueryMerge is a SecurityPolicy toggle
+// allowQueryMerge is true any query configured on base is prepended to the
+// client's query with "&". An empty requestPath returns base as is (including
+// any base query).
+func joinUpstreamPathWithPolicy(base *url.URL, requestPath string, allowQueryMerge bool) string { //nolint:revive // flag-parameter: allowQueryMerge is a SecurityPolicy toggle
 	if base == nil {
 		return ""
 	}
@@ -234,13 +236,15 @@ func joinUpstreamPathWithPolicy(base *url.URL, requestPath string, disableQueryM
 		// configured on the upstream base so a malformed request can't
 		// silently bypass it (e.g. "http://upstream/api" + "/%zz" must stay
 		// rooted at "/api").
-		fallback := requestPath
-		if fallback[0] != '/' {
-			fallback = "/" + fallback
+		fallbackPath, fallbackQuery, _ := strings.Cut(requestPath, "?")
+		if fallbackPath == "" || fallbackPath[0] != '/' {
+			fallbackPath = "/" + fallbackPath
 		}
-		joinURLPath(&out, base, &url.URL{Path: fallback})
-		if disableQueryMerge {
-			out.RawQuery = ""
+		joinURLPath(&out, base, &url.URL{Path: fallbackPath})
+		if allowQueryMerge {
+			out.RawQuery = mergeUpstreamQuery(base.RawQuery, fallbackQuery)
+		} else {
+			out.RawQuery = fallbackQuery
 		}
 		out.Fragment = ""
 		return out.String()
@@ -251,10 +255,10 @@ func joinUpstreamPathWithPolicy(base *url.URL, requestPath string, disableQueryM
 		// rather than overwriting it with the request path alone.
 		joinURLPath(&out, base, parsed)
 	}
-	if disableQueryMerge {
-		out.RawQuery = parsed.RawQuery
-	} else {
+	if allowQueryMerge {
 		out.RawQuery = mergeUpstreamQuery(base.RawQuery, parsed.RawQuery)
+	} else {
+		out.RawQuery = parsed.RawQuery
 	}
 	out.Fragment = parsed.Fragment
 	return out.String()

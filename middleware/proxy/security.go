@@ -134,24 +134,23 @@ type SecurityPolicy struct {
 	// Default: false.
 	AllowPathParameters bool
 
-	// DisableQueryMerge prevents DomainForward and BalancerForward from
-	// preserving query parameters configured on the upstream base URL
-	// (e.g. "http://upstream.example/api?version=1"). When false
-	// (default), upstream base and client query strings are merged with
-	// "&" like net/http/httputil.NewSingleHostReverseProxy. When true,
-	// the client's query string replaces any query on the upstream base URL,
-	// which also preserves client signed URLs whose signature covers the
-	// full query string.
-	// SECURITY: when merging is enabled (false), a client can still send a
-	// second value for any key in the base query ("k=base&k=client"), and
-	// an upstream that reads the last value or joins repeats will take the
-	// client's value; do not rely on base query parameters as pinned
-	// authorization controls. The base query also rides on every forwarded
-	// request and is visible in anything the upstream reflects (such as
-	// Location redirects or error bodies), so credentials belong in a
-	// request header set for the upstream rather than in the upstream URL.
+	// AllowQueryMerge lets DomainForward and BalancerForward preserve and
+	// prepend query parameters configured on the upstream base URL
+	// (e.g. "http://upstream.example/api?version=1") before the client's
+	// query, joined with "&" like net/http/httputil.NewSingleHostReverseProxy.
+	// When false (default), the client's query replaces any query on the
+	// upstream base URL, preserving legacy behavior and client signed URLs
+	// whose signature covers the full query string.
+	// SECURITY: when enabled, a client can still send a second value for
+	// any key in the base query ("k=base&k=client"), and an upstream that
+	// reads the last value or joins repeats will take the client's value;
+	// do not rely on base query parameters as pinned authorization
+	// controls. The base query also rides on every forwarded request and
+	// is visible in anything the upstream reflects (such as Location
+	// redirects or error bodies), so credentials belong in a request
+	// header set for the upstream rather than in the upstream URL.
 	// Default: false.
-	DisableQueryMerge bool
+	AllowQueryMerge bool
 }
 
 // DefaultSecurityPolicy returns the secure-by-default proxy security
@@ -172,7 +171,7 @@ func DefaultSecurityPolicy() SecurityPolicy {
 		KeepHopByHopHeaders:      false,
 		AllowAmbiguousSlashes:    false,
 		AllowPathParameters:      false,
-		DisableQueryMerge:        false,
+		AllowQueryMerge:          false,
 	}
 }
 
