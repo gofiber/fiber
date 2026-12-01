@@ -47,6 +47,7 @@ Here's a quick overview of the changes in Fiber `v3`:
   - [CORS](#cors)
   - [CSRF](#csrf)
   - [Compression](#compression)
+  - [EarlyData](#earlydata)
   - [EncryptCookie](#encryptcookie)
   - [Favicon](#favicon)
   - [Filesystem](#filesystem)
@@ -1743,6 +1744,18 @@ A response is stored under `idempotency:` followed by the key (or its digest wit
 ### Deprecation
 
 A new deprecation middleware marks routes as deprecated. It sends the `Deprecation` header ([RFC 9745](https://www.rfc-editor.org/rfc/rfc9745)), the `Sunset` header ([RFC 8594](https://www.rfc-editor.org/rfc/rfc8594)), or both, and can add `Link` relations to the deprecation and sunset documentation, also on their own to publish a policy. See the [deprecation middleware](./middleware/deprecation.md) docs.
+
+### EarlyData
+
+- **RFC 8470 §5.1 compliance (behavior change):** `ConfigDefault.IsEarlyData` now treats any presence of the `Early-Data` request header or trailer—including `Early-Data: 0`, empty values, non-`"1"` values, and repeated lines—as early data rather than matching only `"1"`. `DefaultHeaderTrueValue` is deprecated accordingly. Deployments whose clients or proxies send `Early-Data: 0` can restore the previous exact-value check with a custom `IsEarlyData`:
+
+  ```go
+  app.Use(earlydata.New(earlydata.Config{
+      IsEarlyData: func(c fiber.Ctx) bool {
+          return c.Get(earlydata.DefaultHeaderName) == earlydata.DefaultHeaderTrueValue
+      },
+  }))
+  ```
 
 ### EncryptCookie
 

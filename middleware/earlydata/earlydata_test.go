@@ -295,10 +295,7 @@ func Test_EarlyData_MultipleHeaders(t *testing.T) {
 			name: "single lowercase zero rejects POST with DisableHeaderNormalizing", method: fiber.MethodPost, remoteIP: trustedIP,
 			headers: [][2]string{{"early-data", "0"}}, disableHeaderNormalizing: true, wantCode: fiber.StatusTooEarly,
 		},
-		{
-			name: "absent header allows POST", method: fiber.MethodPost, remoteIP: trustedIP,
-			wantCode: fiber.StatusOK,
-		},
+		{name: "absent header allows POST", method: fiber.MethodPost, remoteIP: trustedIP, wantCode: fiber.StatusOK},
 	}
 
 	for _, tc := range tests {

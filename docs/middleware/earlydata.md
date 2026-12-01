@@ -60,12 +60,25 @@ app.Use(earlydata.New(earlydata.Config{
 
 ## Default Config
 
+By default, `ConfigDefault.IsEarlyData` treats any `Early-Data` request header or trailer (case-insensitively, including invalid values or repeated lines) as early data per RFC 8470 §5.1. When `StreamRequestBody` is enabled, fasthttp reads unannounced trailers only after the streamed body is consumed, so only trailers announced in the `Trailer` header (for example `Trailer: Early-Data`) are visible when the middleware runs.
+
+An equivalent custom implementation using only public APIs:
+
 ```go
 var ConfigDefault = Config{
     IsEarlyData: func(c fiber.Ctx) bool {
         h := &c.Request().Header
-        return len(fieldname.Lines(h, DefaultHeaderName, headerlookup.Canonical(c))) > 0 ||
-            fieldname.InTrailer(h, DefaultHeaderName)
+        for k := range h.All() {
+            if bytes.EqualFold(k, []byte(earlydata.DefaultHeaderName)) {
+                return true
+            }
+        }
+        for _, k := range h.PeekTrailerKeys() {
+            if bytes.EqualFold(k, []byte(earlydata.DefaultHeaderName)) {
+                return true
+            }
+        }
+        return false
     },
     AllowEarlyData: func(c fiber.Ctx) bool {
         return c.IsSafe()
@@ -78,7 +91,8 @@ var ConfigDefault = Config{
 
 ```go
 const (
-    DefaultHeaderName      = "Early-Data"
+    DefaultHeaderName = "Early-Data"
+    // Deprecated: Per RFC 8470 §5.1, any presence of Early-Data indicates early data.
     DefaultHeaderTrueValue = "1"
 )
 ```

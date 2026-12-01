@@ -7,7 +7,9 @@ import (
 )
 
 const (
-	DefaultHeaderName      = "Early-Data"
+	DefaultHeaderName = "Early-Data"
+	// Deprecated: Per RFC 8470 §5.1, any presence of the Early-Data field indicates
+	// early data; ConfigDefault.IsEarlyData no longer compares against this value.
 	DefaultHeaderTrueValue = "1"
 )
 
