@@ -289,6 +289,9 @@ func Test_Cache_Security_WriteEndsEntriesOfAStorage(t *testing.T) {
 
 func Test_Cache_Security_TimedOutWriteEndsTheEntryUnread(t *testing.T) {
 	t.Parallel()
+	// Closed once timeout.New has returned. Released by the deadline instead, the handler could send its
+	// result before a late-scheduled timeout.New reached its select, which then chose either case.
+	release := make(chan struct{})
 	finished := make(chan struct{})
 	var version atomic.Int32
 	version.Store(1)
@@ -298,7 +301,7 @@ func Test_Cache_Security_TimedOutWriteEndsTheEntryUnread(t *testing.T) {
 	app.Get("/item", func(c fiber.Ctx) error { return c.SendString("item v" + strconv.Itoa(int(version.Load()))) })
 	app.Put("/item", timeout.New(func(c fiber.Ctx) error {
 		defer close(finished)
-		<-c.Context().Done()
+		<-release
 		version.Add(1)
 		return c.SendStatus(fiber.StatusNoContent)
 	}, timeout.Config{Timeout: 10 * time.Millisecond}))
@@ -309,6 +312,7 @@ func Test_Cache_Security_TimedOutWriteEndsTheEntryUnread(t *testing.T) {
 		fctx.Request.Header.SetMethod(fiber.MethodPut)
 		app.Handler()(fctx)
 	}, "/item")
+	close(release)
 	resp := fctx.LastTimeoutErrorResponse()
 	require.NotNil(t, resp, "timeout.New did not give up on the handler")
 	require.Equal(t, fiber.StatusServiceUnavailable, resp.StatusCode())
