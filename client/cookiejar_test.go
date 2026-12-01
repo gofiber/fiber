@@ -1839,6 +1839,13 @@ func Test_CookieJar_PlainHTTPLeavesSecureCookiesAlone(t *testing.T) {
 			lines: []string{"first=1; Domain=example.com; Path=/", "sid=plain; Path=/"},
 			want:  []string{"sid=tls", "first=1"},
 		},
+		{
+			// The wider guard holds the sibling's key, which the host-only cookie is still not checked against.
+			name:  "a sibling's Secure cookie does not count after a wider Domain in one response",
+			held:  step{"https://other.example.com/", "sid=tls; Secure; Path=/"},
+			lines: []string{"first=1; Domain=example.com; Path=/", "sid=plain; Path=/"},
+			want:  []string{"first=1", "sid=plain"},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -1883,15 +1890,18 @@ func Test_CookieJar_PlainHTTPDoesNotEvictSecureKeys(t *testing.T) {
 		want       []string // the pairs a request to bank over https carries afterwards
 		fillSecure bool     // whether the keys written after bank's hold a Secure cookie as well
 	}{
-		{name: "a key without Secure goes in its place", from: "http", want: []string{"sid=tls", "filler=1", "own=1"}},
 		{
-			// The cookie for the new key is dropped; the one for a key the jar holds is stored all the same.
+			name: "a key without Secure goes in its place", from: "http",
+			want: []string{"sid=tls", "filler=1", "more=1", "own=1"},
+		},
+		{
+			// The cookies for the new key are dropped; the one for a key the jar holds is stored all the same.
 			name: "no key goes when each holds a Secure cookie", from: "http",
 			want: []string{"sid=tls", "own=1"}, fillSecure: true,
 		},
 		{
 			name: "a response over https evicts the key least recently written", from: "https",
-			want: []string{"filler=1", "sid=new", "own=1"}, fillSecure: true,
+			want: []string{"filler=1", "more=1", "sid=new", "own=1"}, fillSecure: true,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1907,7 +1917,8 @@ func Test_CookieJar_PlainHTTPDoesNotEvictSecureKeys(t *testing.T) {
 			}
 
 			clientTestCReceiveURL(t, jar, tc.from+"://"+bank,
-				"filler=1; Domain=example.com; Path=/", "sid=new; Path=/", "own=1; Path=/")
+				"filler=1; Domain=example.com; Path=/", "more=1; Domain=example.com; Path=/",
+				"sid=new; Path=/", "own=1; Path=/")
 
 			require.Len(t, jar.hostCookies, maxCookieJarHosts)
 			require.Equal(t, tc.want, clientTestCPairs(jar.Get(clientTestCURI(t, "https://"+bank))))
