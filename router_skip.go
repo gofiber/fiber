@@ -5,8 +5,12 @@
 package fiber
 
 import (
+	"math/bits"
 	"slices"
 	"strings"
+
+	"github.com/gofiber/fiber/v3/internal/headerlist"
+	"github.com/gofiber/utils/v2"
 )
 
 // skipRouteIndex holds precomputed unmatched-route indexes, rebuilt by buildSkipIndexes with the route tree.
@@ -277,4 +281,147 @@ func (app *App) emitSkipCustom(c CustomCtx, allowMask uint64, err error) {
 	if catch := app.ErrorHandler(c, err); catch != nil {
 		_ = c.SendStatus(StatusInternalServerError) //nolint:errcheck // Always return nil
 	}
+}
+
+const (
+	// allowBufLen is how long a list appendAllow joins without allocating; the
+	// default RequestMethods all joined take 61 bytes.
+	allowBufLen = 128
+	// allowInline is how many methods appendAllow hands Append without allocating.
+	allowInline = 16
+)
+
+// appendAllow adds the methods mask selects, in RequestMethods order, to the
+// Allow header as Append adds them one at a time, but reads the response
+// header and writes the field once for all of them. An Append per method did
+// both for every method, and rebuilt the growing list each time.
+//
+// Without an Allow value yet, the usual case, it joins the list itself and
+// sets it, which is what Append stores then. Otherwise it hands every method
+// to one Append, which adds its values one at a time as the separate calls
+// did. A custom context is still handed one Append per method, so an Append
+// it overrides sees the same calls as before.
+func (app *App) appendAllow(c *DefaultCtx, mask uint64) {
+	methods := app.config.RequestMethods
+	if existing, multiLine := peekJoinedResponseHeader(&c.fasthttp.Response.Header, HeaderAllow); len(existing) == 0 && !multiLine {
+		var buf [allowBufLen]byte
+		list := buf[:0]
+		for m := mask; m != 0; m &= m - 1 {
+			method := methods[bits.TrailingZeros64(m)]
+			// Skipped as Append skips them
+			if method == "" || headerlist.Contains(utils.UnsafeString(list), method) {
+				continue
+			}
+			if len(list) > 0 {
+				list = append(list, ", "...)
+			}
+			list = append(list, method...)
+		}
+		if len(list) > 0 {
+			// Set copies the value, so it may point into buf.
+			c.Set(HeaderAllow, utils.UnsafeString(list))
+		}
+		return
+	}
+	var inline [allowInline]string
+	allow := inline[:0]
+	for m := mask; m != 0; m &= m - 1 {
+		allow = append(allow, methods[bits.TrailingZeros64(m)])
+	}
+	c.Append(HeaderAllow, allow...)
+}
+
+// methodNotAllowed answers for a request that no route of its method matched:
+// ErrMethodNotAllowed, with the methods whose routes match it added to the
+// Allow header, or ErrNotFound when there are none. scan is the route scan
+// next initialized, or nil when it initialized none.
+//
+// It is kept out of next, whose route scan every request runs, so that next
+// stays as small as that scan needs. It and appendAllow live in this file
+// rather than between next and defaultRequestHandler in router.go: placed
+// there, they moved the code of the matched-request path, which the default
+// build then measured 10-15% slower in Benchmark_Router_Next_Default and
+// Benchmark_Router_Handler. The difference is placement alone; with function
+// order randomized (-ldflags=-randlayout) the two placements measure alike.
+func (app *App) methodNotAllowed(
+	c *DefaultCtx, methodInt, treeHash int, detectionPath, path string, head uint64, pathSlashes int, scan *routeScan,
+) error {
+	exists := false
+	methods := app.config.RequestMethods
+	prune := app.skip.methodMaskValid
+	routeMethods := app.skip.routeMethods
+	// The methods for the Allow header, one bit per RequestMethods index, which
+	// appendAllow adds once the loop is done. Where the methods do not fit a
+	// mask (prune is false), each one is appended as it is found instead.
+	var allow uint64
+	// Where the scan meets its first filtered bucket here, it is set up in
+	// this, which is declared outside the loop so that it stays on the stack.
+	var lateScan routeScan
+	for i := range methods {
+		// Skip original method
+		if methodInt == i {
+			continue
+		}
+		// Methods with no non-use route can never add an Allow entry.
+		if prune && routeMethods&(uint64(1)<<i) == 0 {
+			continue
+		}
+		// Reset stack index
+		indexRoute := -1
+
+		tree, filter := app.treeIndex[i].lookup(treeHash)
+		if filter != nil {
+			// A filtered bucket is walked as next walks one
+			if scan == nil {
+				scan = &lateScan
+				scan.init(detectionPath, head, pathSlashes)
+			}
+			var found bool
+			if indexRoute, found = scan.endpoint(tree, filter, path, &c.values, &c.pathPrint); found {
+				exists = true
+				if prune {
+					allow |= uint64(1) << i
+				} else {
+					c.Append(HeaderAllow, methods[i])
+				}
+			}
+			c.indexRoute = indexRoute
+			continue
+		}
+		// Get stack length
+		lenr := len(tree) - 1
+		// Loop over the route stack starting from previous index
+		for indexRoute < lenr {
+			// Increment route index
+			indexRoute++
+			// Get *Route
+			route := tree[indexRoute]
+			// Skip use routes and routes the leading path bytes already rule out
+			if route.use || route.prefixRejects(head) {
+				continue
+			}
+			// Check if it matches the request path
+			// No match, next route
+			if route.match(detectionPath, path, &c.values, pathSlashes) {
+				// We matched
+				exists = true
+				// Add method to Allow header
+				if prune {
+					allow |= uint64(1) << i
+				} else {
+					c.Append(HeaderAllow, methods[i])
+				}
+				// Break stack loop
+				break
+			}
+		}
+		c.indexRoute = indexRoute
+	}
+	if exists {
+		if allow != 0 {
+			app.appendAllow(c, allow)
+		}
+		return ErrMethodNotAllowed
+	}
+	return ErrNotFound
 }
