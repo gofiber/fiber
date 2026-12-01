@@ -1351,6 +1351,7 @@ func Test_Cache_Security_QueryBody_StreamedBodyLimit(t *testing.T) {
 // stream. An empty stream, a request Next skips and a KeyGenerator of its own leave the stream to the handler.
 func Test_Cache_BodyStreamIsLeftToTheHandlerUnlessTheKeyReadsIt(t *testing.T) {
 	t.Parallel()
+	findsStream := func(c fiber.Ctx) error { return c.SendString(strconv.FormatBool(c.Request().BodyStream() != nil)) }
 	for _, tc := range []struct {
 		name string
 		body string // sent with its length declared
@@ -1359,7 +1360,10 @@ func Test_Cache_BodyStreamIsLeftToTheHandlerUnlessTheKeyReadsIt(t *testing.T) {
 	}{
 		{name: "an empty stream", want: "true"},
 		{name: "a body the key reads", body: "abc", want: "false"},
-		{name: "a request Next skips", body: "abc", cfg: Config{Next: func(fiber.Ctx) bool { return true }}, want: "true"},
+		{
+			name: "a request Next skips", body: "abc", want: "true",
+			cfg: Config{Next: func(fiber.Ctx) bool { return true }},
+		},
 		{
 			name: "a KeyGenerator of its own", body: "abc", want: "true",
 			cfg: Config{KeyGenerator: func(c fiber.Ctx) string { return c.Path() }},
@@ -1370,7 +1374,7 @@ func Test_Cache_BodyStreamIsLeftToTheHandlerUnlessTheKeyReadsIt(t *testing.T) {
 			app := fiber.New(fiber.Config{StreamRequestBody: true})
 			tc.cfg.Expiration = time.Hour
 			app.Use(New(tc.cfg))
-			app.Get("/", func(c fiber.Ctx) error { return c.SendString(strconv.FormatBool(c.Request().BodyStream() != nil)) })
+			app.Get("/", findsStream)
 
 			req := httptest.NewRequest(fiber.MethodGet, "/", strings.NewReader(tc.body))
 			req.Header.Set(fiber.HeaderContentLength, strconv.Itoa(len(tc.body)))
