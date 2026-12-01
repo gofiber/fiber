@@ -27,6 +27,7 @@ import (
 	"unsafe"
 
 	"github.com/gofiber/utils/v2"
+	utilsstrings "github.com/gofiber/utils/v2/strings"
 	"github.com/valyala/fasthttp"
 
 	"github.com/gofiber/fiber/v3/binder"
@@ -353,8 +354,10 @@ type Config struct { //nolint:govet // Aligning the struct fields is not necessa
 
 	// CompressedFileSuffixes adds suffix to the original file name and
 	// tries saving the resulting compressed file under the new file name.
-	// Missing or empty entries fall back to the defaults; the gzip, br and
-	// zstd suffixes must be different, or New panics.
+	// Only the gzip, br and zstd keys are read; missing or empty entries
+	// fall back to the defaults. A suffix must not be only whitespace or
+	// contain a path separator or "..", and the three must differ
+	// case-insensitively, or New panics.
 	//
 	// Default: map[string]string{"gzip": ".fiber.gz", "br": ".fiber.br", "zstd": ".fiber.zst"}
 	CompressedFileSuffixes map[string]string `json:"compressed_file_suffixes"`
@@ -734,29 +737,40 @@ func asFiberError(err error) (*Error, bool) {
 }
 
 // normalizeCompressedFileSuffixes fills the suffixes fasthttp needs from
-// Fiber's defaults and rejects duplicates. fasthttp silently replaces a map
-// that misses gzip, br or zstd, or repeats a suffix, with its global
-// defaults, which turns a partial configuration into a no-op.
-func normalizeCompressedFileSuffixes(configured map[string]string) map[string]string {
+// Fiber's defaults and validates the configured ones. fasthttp silently
+// replaces a map that misses gzip, br or zstd, or repeats a suffix, with its
+// global defaults, which turns a partial configuration into a no-op.
+func normalizeCompressedFileSuffixes(configured map[string]string) (map[string]string, error) {
 	suffixes := map[string]string{
 		"gzip": ".fiber.gz",
 		"br":   ".fiber.br",
 		"zstd": ".fiber.zst",
 	}
 	for encoding, suffix := range configured {
-		if suffix != "" {
-			suffixes[encoding] = suffix
+		if _, ok := suffixes[encoding]; !ok {
+			return nil, fmt.Errorf("fiber: CompressedFileSuffixes key %q is not supported; fasthttp reads only the gzip, br and zstd suffixes", encoding)
 		}
+		if suffix == "" {
+			continue
+		}
+		suffix = utils.TrimSpace(suffix)
+		if suffix == "" {
+			return nil, fmt.Errorf("fiber: CompressedFileSuffixes[%q] is only whitespace", encoding)
+		}
+		if strings.ContainsAny(suffix, "/\\") || strings.Contains(suffix, "..") {
+			return nil, fmt.Errorf("fiber: CompressedFileSuffixes[%q] is %q; a suffix must not contain a path separator or \"..\"", encoding, suffix)
+		}
+		suffixes[encoding] = suffix
 	}
 	seen := make(map[string]string, 3)
 	for _, encoding := range []string{"gzip", "br", "zstd"} {
 		suffix := suffixes[encoding]
-		if first, ok := seen[suffix]; ok {
-			panic(fmt.Sprintf("fiber: CompressedFileSuffixes for %q and %q are both %q; the gzip, br and zstd suffixes must be different", first, encoding, suffix))
+		if first, ok := seen[utilsstrings.ToLower(suffix)]; ok {
+			return nil, fmt.Errorf("fiber: CompressedFileSuffixes for %q and %q are both %q; the gzip, br and zstd suffixes must be different", first, encoding, suffix)
 		}
-		seen[suffix] = encoding
+		seen[utilsstrings.ToLower(suffix)] = encoding
 	}
-	return suffixes
+	return suffixes, nil
 }
 
 // New creates a new Fiber named instance.
@@ -825,7 +839,11 @@ func New(config ...Config) *App {
 	if app.config.WriteBufferSize <= 0 {
 		app.config.WriteBufferSize = DefaultWriteBufferSize
 	}
-	app.config.CompressedFileSuffixes = normalizeCompressedFileSuffixes(app.config.CompressedFileSuffixes)
+	suffixes, err := normalizeCompressedFileSuffixes(app.config.CompressedFileSuffixes)
+	if err != nil {
+		panic(err)
+	}
+	app.config.CompressedFileSuffixes = suffixes
 
 	if app.config.Immutable {
 		app.toString = toStringImmutable

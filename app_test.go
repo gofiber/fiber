@@ -1248,9 +1248,9 @@ func Test_App_Config_CompressedFileSuffixes(t *testing.T) {
 			want:       map[string]string{"gzip": ".gz", "br": ".br", "zstd": ".zst"},
 		},
 		{
-			name:       "extra key",
-			configured: map[string]string{"gzip": ".gz", "deflate": ".deflate"},
-			want:       map[string]string{"gzip": ".gz", "deflate": ".deflate", "br": ".fiber.br", "zstd": ".fiber.zst"},
+			name:       "trims",
+			configured: map[string]string{"gzip": " .gz\t"},
+			want:       map[string]string{"gzip": ".gz", "br": ".fiber.br", "zstd": ".fiber.zst"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1269,11 +1269,61 @@ func Test_App_Config_CompressedFileSuffixes_CopiesMap(t *testing.T) {
 	require.Equal(t, ".gz", app.Config().CompressedFileSuffixes["gzip"])
 }
 
-func Test_App_Config_CompressedFileSuffixes_Duplicate(t *testing.T) {
+func Test_App_Config_CompressedFileSuffixes_Invalid(t *testing.T) {
 	t.Parallel()
-	require.PanicsWithValue(t, `fiber: CompressedFileSuffixes for "gzip" and "br" are both ".gz"; the gzip, br and zstd suffixes must be different`, func() {
-		New(Config{CompressedFileSuffixes: map[string]string{"gzip": ".gz", "br": ".gz"}})
-	})
+	for _, tc := range []struct {
+		configured map[string]string
+		err        string
+		name       string
+	}{
+		{
+			name:       "duplicate",
+			configured: map[string]string{"gzip": ".gz", "br": ".gz"},
+			err:        `fiber: CompressedFileSuffixes for "gzip" and "br" are both ".gz"; the gzip, br and zstd suffixes must be different`,
+		},
+		{
+			name:       "duplicate ignoring case",
+			configured: map[string]string{"gzip": ".gz", "br": ".GZ"},
+			err:        `fiber: CompressedFileSuffixes for "gzip" and "br" are both ".GZ"; the gzip, br and zstd suffixes must be different`,
+		},
+		{
+			name:       "unknown key",
+			configured: map[string]string{"brotli": ".br"},
+			err:        `fiber: CompressedFileSuffixes key "brotli" is not supported; fasthttp reads only the gzip, br and zstd suffixes`,
+		},
+		{
+			name:       "key case",
+			configured: map[string]string{"Gzip": ".gz"},
+			err:        `fiber: CompressedFileSuffixes key "Gzip" is not supported; fasthttp reads only the gzip, br and zstd suffixes`,
+		},
+		{
+			name:       "blank",
+			configured: map[string]string{"gzip": " "},
+			err:        `fiber: CompressedFileSuffixes["gzip"] is only whitespace`,
+		},
+		{
+			name:       "path separator",
+			configured: map[string]string{"gzip": "/../x"},
+			err:        `fiber: CompressedFileSuffixes["gzip"] is "/../x"; a suffix must not contain a path separator or ".."`,
+		},
+		{
+			name:       "backslash",
+			configured: map[string]string{"br": `..\x`},
+			err:        `fiber: CompressedFileSuffixes["br"] is "..\\x"; a suffix must not contain a path separator or ".."`,
+		},
+		{
+			name:       "dot dot",
+			configured: map[string]string{"zstd": ".."},
+			err:        `fiber: CompressedFileSuffixes["zstd"] is ".."; a suffix must not contain a path separator or ".."`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			require.PanicsWithError(t, tc.err, func() {
+				New(Config{CompressedFileSuffixes: tc.configured})
+			})
+		})
+	}
 }
 
 func Test_App_GetString(t *testing.T) {
