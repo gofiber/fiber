@@ -823,24 +823,27 @@ func (cj *CookieJar) parseCookiesFromResp(host, path []byte, secure bool, resp *
 		c.CopyTo(tmp)
 		cj.hadSecure = cj.hadSecure || tmp.Secure()
 		cj.hostCookies[key] = cookies
-		cj.enforceHostCookieLimitLocked(key)
+		cj.trimHostCookiesLocked(key, !secure)
 		fasthttp.ReleaseCookie(tmp)
 	}
 }
 
 // enforceHostCookieLimitLocked bounds the cookies stored under one key. It
-// drops expired entries first, then the ones without Secure and only then the
-// Secure ones, in each group the least recently written first.
+// drops expired entries first and then the least recently written ones.
 //
 // Recency, not creation order, is the eviction key (RFC 6265 Section 5.3 step
 // 12 asks for least-recently-used): storedCookie.seq is refreshed on every
 // write, so a session cookie the server re-sends on each response survives a
 // flood of one-off cookies from other directories, which is exactly the
 // pressure default-path scoping creates.
-//
-// Secure cookies go last (RFC 6265bis Section 5.7), so a plain-HTTP response,
-// which stores none, cannot fill the key to push one out.
 func (cj *CookieJar) enforceHostCookieLimitLocked(key string) {
+	cj.trimHostCookiesLocked(key, false)
+}
+
+// trimHostCookiesLocked is enforceHostCookieLimitLocked for the cookies of a response. With keepSecure, set for
+// a plain-HTTP one, the cookies without Secure go before any Secure one (RFC 6265bis Section 5.7): such a
+// response stores none, so recency alone would let it fill the key to push one out.
+func (cj *CookieJar) trimHostCookiesLocked(key string, keepSecure bool) { //nolint:revive // keepSecure follows the scheme the response came over, not a control-flow flag
 	cookies := cj.hostCookies[key]
 	if len(cookies) <= maxCookiesPerHost {
 		return
@@ -860,7 +863,7 @@ func (cj *CookieJar) enforceHostCookieLimitLocked(key string) {
 		// Order a copy only to pick victims, so nothing else observes a reshuffle.
 		victims := slices.Clone(kept)
 		slices.SortFunc(victims, func(a, b storedCookie) int {
-			if aSecure := a.cookie.Secure(); aSecure != b.cookie.Secure() {
+			if aSecure := a.cookie.Secure(); keepSecure && aSecure != b.cookie.Secure() {
 				if aSecure {
 					return 1
 				}

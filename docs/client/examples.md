@@ -273,18 +273,17 @@ The jar follows RFC 6265 for storage and retrieval:
 - Storage is bounded: at most 1024 storage keys, and at most 64 cookies per
   key. A host-only cookie and a `Domain=` cookie are stored under different
   keys, so a single host can occupy more than one. When a key is full the jar
-  drops expired entries first, then the cookies without `Secure` and only then
-  the `Secure` ones, in each group the least recently written first. A session
+  drops expired entries first, then the least recently written — a session
   cookie the server re-sends on each response is not evicted by a flood of
-  one-off cookies of its kind, and a plain-HTTP response, which stores no
-  `Secure` cookie, cannot fill the key to push one out. When the jar is out of
-  keys it drops expired entries first, then the key least recently written,
-  with all of its cookies. A plain-HTTP response does not drop a key that holds
-  a `Secure` cookie this way: it drops the least recently written of the other
-  keys, and when every key holds one its cookie for a new key is not stored. A
-  single request carries at most 64 cookies, the most specific first, so a host
-  cannot inflate the `Cookie` header by spreading cookies across the `Domain=`
-  keys of its parent labels.
+  one-off cookies. When the jar is out of keys it drops expired entries first,
+  then the key least recently written, with all of its cookies. A plain-HTTP
+  response drops no `Secure` cookie either way: in a full key it drops the
+  least recently written cookie without `Secure`, which is its own when the key
+  holds no other, and in a full jar the least recently written key without a
+  `Secure` cookie, so that its cookie for a new key is not stored when every
+  key holds one. A single request carries at most 64 cookies, the most specific
+  first, so a host cannot inflate the `Cookie` header by spreading cookies
+  across the `Domain=` keys of its parent labels.
 - Cookies are attached once per request, before any redirect is followed, so a
   redirect chain carries the cookies selected for the original URL. A hop to an
   unrelated host drops them, but a hop to a subdomain keeps them — matching

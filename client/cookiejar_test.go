@@ -1390,27 +1390,39 @@ func Test_CookieJar_PerHostEvictionDropsLeastRecentlyWritten(t *testing.T) {
 }
 
 // Test_CookieJar_PerHostEvictionDropsSecureLast pins the eviction order of a
-// full key (RFC 6265bis Section 5.7): entries without Secure go first, and
-// recency decides inside each group.
+// full key for a plain-HTTP response (RFC 6265bis Section 5.7): entries without
+// Secure go first, and recency decides inside each group. Any other write goes
+// by recency alone.
 func Test_CookieJar_PerHostEvictionDropsSecureLast(t *testing.T) {
 	t.Parallel()
 	const host = "example.com"
 	newest := fmt.Sprintf("c%d", maxCookiesPerHost)
 	for _, tc := range []struct {
-		name    string
-		secure  func(i int) bool // whether the i-th cookie written is Secure
-		evicted string
+		name       string
+		secure     func(i int) bool // whether the i-th cookie written is Secure
+		evicted    string
+		keepSecure bool // the write comes from a plain-HTTP response
 	}{
 		{
 			name:   "the oldest without Secure, behind an older Secure one",
-			secure: func(i int) bool { return i == 0 }, evicted: "c1",
+			secure: func(i int) bool { return i == 0 }, evicted: "c1", keepSecure: true,
 		},
 		{
 			name:   "the only one without Secure, though the newest",
-			secure: func(i int) bool { return i != maxCookiesPerHost }, evicted: newest,
+			secure: func(i int) bool { return i != maxCookiesPerHost }, evicted: newest, keepSecure: true,
 		},
-		{name: "the oldest when all are Secure", secure: func(int) bool { return true }, evicted: "c0"},
-		{name: "the oldest when none is Secure", secure: func(int) bool { return false }, evicted: "c0"},
+		{
+			name:   "the oldest when all are Secure",
+			secure: func(int) bool { return true }, evicted: "c0", keepSecure: true,
+		},
+		{
+			name:   "the oldest when none is Secure",
+			secure: func(int) bool { return false }, evicted: "c0", keepSecure: true,
+		},
+		{
+			name:   "the oldest, Secure or not, for any other write",
+			secure: func(i int) bool { return i == 0 }, evicted: "c0",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -1422,12 +1434,53 @@ func Test_CookieJar_PerHostEvictionDropsSecureLast(t *testing.T) {
 				jar.hostCookies[host] = append(jar.hostCookies[host], sc)
 			}
 
-			jar.enforceHostCookieLimitLocked(host)
+			jar.trimHostCookiesLocked(host, tc.keepSecure)
 
 			require.Len(t, jar.hostCookies[host], maxCookiesPerHost)
 			for _, sc := range jar.hostCookies[host] {
 				require.NotEqual(t, tc.evicted, string(sc.cookie.Key()))
 			}
+		})
+	}
+}
+
+// Test_CookieJar_FullKeyOfSecureCookies covers the writes that go by recency
+// alone, a response over https and the application's setters: a cookie without
+// Secure is stored in a key full of Secure ones, at the cost of the least
+// recently written. A plain-HTTP response loses its own cookie there instead.
+func Test_CookieJar_FullKeyOfSecureCookies(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		from   string // URL of the response that sets the cookie, empty for the setter
+		stored bool
+	}{
+		{name: "a response over https", from: "https://example.com/", stored: true},
+		{name: "a setter", stored: true},
+		{name: "a plain-HTTP response", from: "http://example.com/"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			jar := clientTestCJar(t)
+			for i := range maxCookiesPerHost {
+				clientTestCReceiveURL(t, jar, "https://example.com/", fmt.Sprintf("s%d=1; Secure; Path=/", i))
+			}
+
+			if tc.from == "" {
+				jar.SetKeyValue("example.com", "session", "abc")
+			} else {
+				clientTestCReceiveURL(t, jar, tc.from, "session=abc; Path=/")
+			}
+
+			pairs := clientTestCPairs(jar.Get(clientTestCURI(t, "https://example.com/")))
+			require.Len(t, pairs, maxCookiesPerHost)
+			if tc.stored {
+				require.Contains(t, pairs, "session=abc")
+				require.NotContains(t, pairs, "s0=1")
+				return
+			}
+			require.NotContains(t, pairs, "session=abc")
+			require.Contains(t, pairs, "s0=1")
 		})
 	}
 }
