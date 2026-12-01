@@ -49,10 +49,7 @@ const (
 	// (RFC 6265 Section 5.1.4).
 	defaultCookiePathStr = "/"
 
-	// Cookie name prefixes of RFC 6265bis Section 4.1.3. A server names a cookie
-	// with one to learn from the name how it was set, which holds only while no
-	// response that breaks the rule can store one; Section 5.7 has a user agent
-	// match them without regard to case.
+	// Cookie name prefixes of RFC 6265bis Section 4.1.3, matched without regard to case.
 	cookiePrefixSecure = "__Secure-"
 	cookiePrefixHost   = "__Host-"
 )
@@ -106,9 +103,7 @@ type CookieJar struct {
 	lastSweep time.Time // clock reading of the last expiry sweep in ensureHostCapacityLocked
 	seq       uint64
 	mu        sync.Mutex
-	// hadSecure records that a Secure cookie was stored at some point. Until then
-	// no plain-HTTP response has one to be checked against, which spares a jar
-	// that only ever speaks plain HTTP the lookup in parseCookiesFromResp.
+	// hadSecure is set once a Secure cookie was stored; until then a response has none to overlay.
 	hadSecure bool
 }
 
@@ -613,11 +608,9 @@ func escapePercent(p []byte) []byte {
 	return bytes.ReplaceAll(p, percentByte, percentEscaped)
 }
 
-// satisfiesNamePrefix reports whether c keeps what its name promises (RFC 6265bis
-// Sections 4.1.3 and 5.7): a __Secure- cookie is Secure, and a __Host- cookie is
-// also sent with Path=/ and without a Domain, an empty one counting as none. It
-// reads the attributes as sent, so it runs before the jar fills in a default
-// path or the host.
+// satisfiesNamePrefix reports whether c has the attributes its name prefix asks
+// for (RFC 6265bis Section 5.7): Secure for __Secure-, and also Path=/ and no
+// Domain for __Host-. It reads them as sent, before the jar fills any in.
 func satisfiesNamePrefix(c *fasthttp.Cookie) bool {
 	name := c.Key()
 	switch {
@@ -630,11 +623,9 @@ func satisfiesNamePrefix(c *fasthttp.Cookie) bool {
 	}
 }
 
-// cookieNameSeed seeds the hashes cookieNameFilter keeps.
 var cookieNameSeed = maphash.MakeSeed()
 
-// cookieNameFilter is a set of cookie names kept as hash bits: a name it does
-// not hold was never added, while one it holds may have been.
+// cookieNameFilter is a set of cookie names kept as hash bits: it may hold a name that was never added.
 type cookieNameFilter [4]uint64
 
 func (f *cookieNameFilter) add(name []byte) {
@@ -647,16 +638,9 @@ func (f *cookieNameFilter) mayHold(name []byte) bool {
 	return f[h>>6&3]&(1<<(h&63)) != 0
 }
 
-// secureGuard is what the cookies of one plain-HTTP response are checked
-// against so that none overlays a Secure cookie (RFC 6265bis Section 5.7): the
-// storage keys that hold a Secure cookie and whose domain matches domain in
-// either direction, and the names of those cookies.
-//
-// It is collected once for the response, in one pass over the keys of the jar
-// and the cookies under the related ones, where looking for them again for
-// each Set-Cookie line would let a response make the jar pay per line. A line
-// then costs a lookup in names, and a walk over keys only when a Secure cookie
-// carries its name.
+// secureGuard is what the cookies of a plain-HTTP response are checked against:
+// the storage keys related to domain that hold a Secure cookie, and the names
+// of those cookies. It is collected once per response, not per Set-Cookie line.
 type secureGuard struct {
 	domain string           // the domain keys were collected for
 	keys   []string         // related storage keys that hold a Secure cookie
@@ -664,16 +648,13 @@ type secureGuard struct {
 	loaded bool
 }
 
-// covers reports whether g was collected for domain or for a parent of it. The
-// keys related to a parent include the ones related to domain, so g serves it.
+// covers reports whether g was collected for domain or a parent of it, whose related keys include domain's.
 func (g *secureGuard) covers(domain string) bool {
 	return g.loaded && domainMatch(domain, g.domain)
 }
 
-// secureGuardLocked collects the guard for domain, its keys appended to keys.
-// The domains are compared by name alone, as the draft words it: a public
-// suffix between two of them is not looked for, which at most refuses a cookie
-// that could not have met the Secure one in a request.
+// secureGuardLocked collects the guard for domain, appending its keys to keys.
+// Domains are compared by name alone, as in the draft: no public suffix lookup.
 func (cj *CookieJar) secureGuardLocked(keys []string, domain string) secureGuard {
 	g := secureGuard{domain: domain, keys: keys, loaded: true}
 	for key, cookies := range cj.hostCookies {
@@ -695,10 +676,8 @@ func (cj *CookieJar) secureGuardLocked(keys []string, domain string) secureGuard
 }
 
 // overlaysSecureLocked reports whether c, a cookie without Secure for domain,
-// would overlay a Secure cookie the jar holds: one of its name whose domain
-// matches domain in either direction and whose path c's path falls under. Such
-// a pair reaches the same requests, where c would replace the Secure cookie or
-// be sent in its place. A key is the domain of the cookies stored under it.
+// would overlay a Secure cookie the jar holds (RFC 6265bis Section 5.7): one of
+// the same name, a related domain and a path that covers c's.
 func (cj *CookieJar) overlaysSecureLocked(c *fasthttp.Cookie, domain string, g *secureGuard, now time.Time) bool {
 	if !g.names.mayHold(c.Key()) {
 		return false
@@ -721,12 +700,8 @@ func (cj *CookieJar) overlaysSecureLocked(c *fasthttp.Cookie, domain string, g *
 }
 
 // parseCookiesFromResp parses the cookies from the response and stores them for the specified host and path.
-//
-// secure tells whether the response came over https. One that did not is open
-// to anyone on the network path, so it sets no Secure cookie and no cookie
-// that would overlay one (RFC 6265bis Section 5.7), and a cookie whose name
-// carries a prefix has to keep what the prefix promises whatever the scheme.
-// The setters the application calls, Set and SetByHost, are not held to this.
+// secure tells whether the response came over https: one that did not sets no
+// Secure cookie and none that would overlay one (RFC 6265bis Section 5.7).
 func (cj *CookieJar) parseCookiesFromResp(host, path []byte, secure bool, resp *fasthttp.Response) { //nolint:revive // secure is the scheme the response came over, not a control-flow flag
 	hostStr := normalizeCookieHost(utils.UnsafeString(host))
 	hostKey := utils.CopyString(hostStr)
@@ -738,10 +713,7 @@ func (cj *CookieJar) parseCookiesFromResp(host, path []byte, secure bool, resp *
 		cj.hostCookies = make(map[string][]storedCookie)
 	}
 
-	// What a plain-HTTP response is checked against, collected for the first
-	// cookie that needs it. The cookies this response stores meanwhile are not
-	// missed, as none is Secure. The buffer keeps the usual handful of keys off
-	// the heap.
+	// Collected for the first cookie that needs it; the buffer keeps its keys off the heap.
 	var (
 		guard    secureGuard
 		guardBuf [8]string
@@ -802,10 +774,8 @@ func (cj *CookieJar) parseCookiesFromResp(host, path []byte, secure bool, resp *
 			}
 		}
 
-		// Checked before the expiry below, so a plain-HTTP response does not delete
-		// a Secure cookie either. key is the cookie's domain. The domains one host
-		// may set are each other's parents, so the guard is collected again only
-		// for a wider Domain than any before it in this response.
+		// Before the expiry check, so a plain-HTTP response cannot delete a Secure
+		// cookie either. key is the cookie's domain.
 		if !secure && cj.hadSecure {
 			if !guard.covers(key) {
 				guard = cj.secureGuardLocked(guardBuf[:0], key)
@@ -858,10 +828,8 @@ func (cj *CookieJar) parseCookiesFromResp(host, path []byte, secure bool, resp *
 // flood of one-off cookies from other directories, which is exactly the
 // pressure default-path scoping creates.
 //
-// Secure cookies go last (RFC 6265bis Section 5.7) because a plain-HTTP
-// response stores none: were recency alone to decide, such a response could
-// fill the key with cookies of its own to push a Secure cookie out, and then
-// set the cookie that overlaysSecureLocked had refused while it was there.
+// Secure cookies go last (RFC 6265bis Section 5.7), so a plain-HTTP response,
+// which stores none, cannot fill the key to push one out.
 func (cj *CookieJar) enforceHostCookieLimitLocked(key string) {
 	cookies := cj.hostCookies[key]
 	if len(cookies) <= maxCookiesPerHost {
@@ -879,8 +847,7 @@ func (cj *CookieJar) enforceHostCookieLimitLocked(key string) {
 	}
 
 	if overflow := len(kept) - maxCookiesPerHost; overflow > 0 {
-		// Order a copy only to pick victims, so the entries keep their insertion
-		// order and nothing else observes a reshuffle.
+		// Order a copy only to pick victims, so nothing else observes a reshuffle.
 		victims := slices.Clone(kept)
 		slices.SortFunc(victims, func(a, b storedCookie) int {
 			if aSecure := a.cookie.Secure(); aSecure != b.cookie.Secure() {
@@ -1058,9 +1025,7 @@ func domainMatch(host, domain string) bool {
 	return !isIPv4
 }
 
-// domainsRelated reports whether a domain-matches b or b domain-matches a: they
-// are the same domain or one is a parent of the other. Only the longer one can
-// match the shorter, so one comparison settles both directions.
+// domainsRelated reports whether a domain-matches b or b domain-matches a. Only the longer can match the shorter.
 func domainsRelated(a, b string) bool {
 	if len(a) < len(b) {
 		a, b = b, a

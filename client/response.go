@@ -30,8 +30,7 @@ type Response struct {
 	// for an origin it does not control. Byte slices: a URI would cost ~296 bytes.
 	respondedHost []byte
 	respondedPath []byte
-	// respondedSecure records that it was served over https, which decides whether
-	// it may set a Secure cookie or one that overlays a Secure cookie.
+	// respondedSecure records that it was served over https, which a Secure cookie needs.
 	respondedSecure bool
 	requestOwned    bool
 }

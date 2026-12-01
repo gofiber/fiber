@@ -1085,8 +1085,8 @@ func Test_CookieJar_SetUsesURIDefaultPath(t *testing.T) {
 // Test_CookieJar_MatchesStdlibJar cross-checks storage and retrieval against
 // net/http/cookiejar, which implements RFC 6265 with the same public-suffix
 // list. It caught path-less cookies being stored at "/" instead of the
-// request's default-path. The rules of RFC 6265bis for a Secure or prefixed
-// cookie are not in that jar, so the scenarios keep to what both do.
+// request's default-path. That jar has none of the RFC 6265bis rules, so the
+// scenarios keep to what both do.
 func Test_CookieJar_MatchesStdlibJar(t *testing.T) {
 	t.Parallel()
 	type setStep struct {
@@ -1389,10 +1389,9 @@ func Test_CookieJar_PerHostEvictionDropsLeastRecentlyWritten(t *testing.T) {
 	require.NotContains(t, names, "k1", "the least recently written cookie is the victim")
 }
 
-// Test_CookieJar_PerHostEvictionDropsSecureLast pins the order among the live
-// entries of a full key (RFC 6265bis Section 5.7): the ones without Secure go
-// first, however recently they were written, and a Secure one only when nothing
-// else is left to drop. Recency decides inside each group.
+// Test_CookieJar_PerHostEvictionDropsSecureLast pins the eviction order of a
+// full key (RFC 6265bis Section 5.7): entries without Secure go first, and
+// recency decides inside each group.
 func Test_CookieJar_PerHostEvictionDropsSecureLast(t *testing.T) {
 	t.Parallel()
 	const host = "example.com"
@@ -1568,11 +1567,8 @@ func Test_CookieJar_AttributesCookiesToRespondingHost(t *testing.T) {
 }
 
 // Test_CookieJar_ResponseCookieRules covers what RFC 6265bis Section 5.7 asks of
-// a cookie a response sets: a Secure cookie needs a response over https, and a
-// name with the __Secure- or __Host- prefix needs the attributes the prefix
-// stands for, in whatever case it is written. A server names its session cookie
-// that way so that neither a plain-HTTP response nor a sibling subdomain can set
-// it, which holds only as long as the jar refuses the ones that break the rule.
+// a cookie a response sets: Secure needs a response over https, and a __Secure-
+// or __Host- name needs the attributes its prefix stands for.
 func Test_CookieJar_ResponseCookieRules(t *testing.T) {
 	t.Parallel()
 	const tls, plain, sibling = "https://example.com/", "http://example.com/", "https://evil.example.com/"
@@ -1580,7 +1576,7 @@ func Test_CookieJar_ResponseCookieRules(t *testing.T) {
 		name      string
 		from      string // URL of the request the response answers
 		setCookie string
-		want      string // the pair a request to https://example.com/ carries, empty when nothing is stored
+		want      string // the pair sent to https://example.com/ afterwards, empty when refused
 	}{
 		{name: "Secure over https", from: tls, setCookie: "sid=1; Secure; Path=/", want: "sid=1"},
 		{name: "Secure over plain HTTP", from: plain, setCookie: "sid=1; Secure; Path=/"},
@@ -1620,7 +1616,7 @@ func Test_CookieJar_ResponseCookieRules(t *testing.T) {
 		{name: "__Host- over plain HTTP", from: plain, setCookie: "__Host-sid=1; Secure; Path=/"},
 		{name: "a prefix inside the name", from: plain, setCookie: "x__Host-sid=1; Path=/", want: "x__Host-sid=1"},
 		{
-			// No prefix, no promise: this is the planting a server avoids by naming its cookie __Host-.
+			// Stored: only a __Host- name rules this out.
 			name: "no prefix, a Domain from a sibling", from: sibling,
 			setCookie: "sid=1; Secure; Domain=example.com", want: "sid=1",
 		},
@@ -1641,12 +1637,9 @@ func Test_CookieJar_ResponseCookieRules(t *testing.T) {
 }
 
 // Test_CookieJar_PlainHTTPLeavesSecureCookiesAlone covers the other half of RFC
-// 6265bis Section 5.7. Anyone on the network path can forge a plain-HTTP
-// response, so one cannot set a cookie that would overlay a Secure cookie the
-// jar holds: one of the same name whose domain matches in either direction and
-// whose path covers the new cookie's path. Such a pair reaches the same
-// requests, where the new cookie would replace the Secure one or, from a longer
-// path, be sent in its place.
+// 6265bis Section 5.7: a plain-HTTP response cannot set a cookie that would
+// overlay a Secure cookie the jar holds, one of the same name with a related
+// domain and a path that covers the new cookie's.
 func Test_CookieJar_PlainHTTPLeavesSecureCookiesAlone(t *testing.T) {
 	t.Parallel()
 	type step struct{ url, setCookie string }
@@ -1721,9 +1714,7 @@ func Test_CookieJar_PlainHTTPLeavesSecureCookiesAlone(t *testing.T) {
 			at:   "http://example.com/", want: []string{"sid=plain"},
 		},
 		{
-			// execute-api.us-east-1.amazonaws.com is a public suffix, so the cookie of amazonaws.com is
-			// never sent to the host below it. The draft compares the domains by name alone, and so
-			// does the jar: that refuses more than it has to here, and never less.
+			// Domains are compared by name alone, as in the draft: no public suffix lookup.
 			name: "a parent domain above a public suffix counts all the same",
 			held: step{"https://amazonaws.com/", "sid=tls; Secure; Domain=amazonaws.com; Path=/"},
 			then: step{"http://tenant.execute-api.us-east-1.amazonaws.com/", "sid=plain; Path=/"},
@@ -1776,9 +1767,7 @@ func Test_CookieJar_PlainHTTPLeavesSecureCookiesAlone(t *testing.T) {
 		require.Equal(t, []string{"sid=app"}, clientTestCPairs(jar.Get(clientTestCURI(t, held.url))))
 	})
 
-	// What a response is checked against is collected once and serves every domain
-	// below the one it was collected for, so a wider Domain later in the same
-	// response has to be looked up again, and a narrower one must not be missed.
+	// The guard collected for one domain serves narrower ones and is collected again for a wider one.
 	for _, tc := range []struct {
 		name  string
 		held  step
@@ -1811,10 +1800,8 @@ func Test_CookieJar_PlainHTTPLeavesSecureCookiesAlone(t *testing.T) {
 }
 
 // Test_CookieJar_PlainHTTPDoesNotEvictSecureCookies covers the way around that
-// rule. A key holds a bounded number of cookies, so a plain-HTTP response could
-// first fill it with cookies of its own until the Secure cookie is the one
-// evicted, and then set the cookie that was refused while the Secure one was
-// there. Cookies without Secure are therefore evicted first.
+// rule: a plain-HTTP response that fills the key until the Secure cookie is
+// evicted, and then sets the cookie that was refused.
 func Test_CookieJar_PlainHTTPDoesNotEvictSecureCookies(t *testing.T) {
 	t.Parallel()
 	jar := clientTestCJar(t)
@@ -1832,9 +1819,8 @@ func Test_CookieJar_PlainHTTPDoesNotEvictSecureCookies(t *testing.T) {
 	require.NotContains(t, pairs, "sid=plain")
 }
 
-// Test_CookieJar_FollowsTheSchemeThatAnswered checks where the jar learns the
-// scheme from: the hop that produced the response, as with the host, so the
-// URL a redirect chain started at decides nothing.
+// Test_CookieJar_FollowsTheSchemeThatAnswered checks that the jar goes by the
+// scheme of the hop that answered, not of the URL a redirect chain started at.
 func Test_CookieJar_FollowsTheSchemeThatAnswered(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
