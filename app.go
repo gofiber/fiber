@@ -353,10 +353,10 @@ type Config struct { //nolint:govet // Aligning the struct fields is not necessa
 
 	// CompressedFileSuffixes adds suffix to the original file name and
 	// tries saving the resulting compressed file under the new file name.
-	// Only the gzip, br and zstd keys are read; missing or empty entries
-	// fall back to the defaults. A suffix must not be only whitespace or
-	// contain a path separator or "..", and the three must differ
-	// case-insensitively, or New panics.
+	// Only the gzip, br and zstd keys are allowed; missing or empty entries
+	// fall back to the defaults. Any other key, a suffix that is only
+	// whitespace or contains a path separator or "..", or two suffixes that
+	// are equal case-insensitively make New panic.
 	//
 	// Default: map[string]string{"gzip": ".fiber.gz", "br": ".fiber.br", "zstd": ".fiber.zst"}
 	CompressedFileSuffixes map[string]string `json:"compressed_file_suffixes"`
