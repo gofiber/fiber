@@ -22,6 +22,7 @@ func Test_JoinUpstreamPath_QueryMerge(t *testing.T) {
 		require.Equal(t, "http://upstream.example/api/items?version=2", joinUpstreamPath(baseWithQuery, "/items?version=2"))
 		require.Equal(t, "http://upstream.example/api/%25zz", joinUpstreamPath(baseWithQuery, "/%zz"))
 		require.Equal(t, "http://upstream.example/api/%25zz?filter=a", joinUpstreamPath(baseWithQuery, "/%zz?filter=a"))
+		require.Equal(t, "http://upstream.example/api/items?x=%00", joinUpstreamPath(baseWithQuery, "/items?x=\x00"))
 		require.Equal(t, "http://upstream.example/api/items?filter=active", joinUpstreamPath(baseWithoutQuery, "/items?filter=active"))
 
 		withMarker := proxyTestParseUpstream(t, "http://upstream.example/api?")
@@ -40,6 +41,7 @@ func Test_JoinUpstreamPath_QueryMerge(t *testing.T) {
 		require.Equal(t, "http://upstream.example/api/items?version=1&filter=active#top", joinUpstreamPathWithPolicy(baseWithQuery, "/items?filter=active#top", true))
 		require.Equal(t, "http://upstream.example/api/%25zz?version=1", joinUpstreamPathWithPolicy(baseWithQuery, "/%zz", true))
 		require.Equal(t, "http://upstream.example/api/%25zz?version=1&filter=a", joinUpstreamPathWithPolicy(baseWithQuery, "/%zz?filter=a", true))
+		require.Equal(t, "http://upstream.example/api/items?version=1&x=%00", joinUpstreamPathWithPolicy(baseWithQuery, "/items?x=\x00", true))
 		require.Equal(t, "http://upstream.example/api/items?filter=active", joinUpstreamPathWithPolicy(baseWithoutQuery, "/items?filter=active", true))
 	})
 

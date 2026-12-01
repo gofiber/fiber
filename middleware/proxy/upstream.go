@@ -240,6 +240,9 @@ func joinUpstreamPathWithPolicy(base *url.URL, requestPath string, allowQueryMer
 		if fallbackPath == "" || fallbackPath[0] != '/' {
 			fallbackPath = "/" + fallbackPath
 		}
+		if fallbackQuery != "" {
+			fallbackQuery = escapeRawQuery(fallbackQuery)
+		}
 		joinURLPath(&out, base, &url.URL{Path: fallbackPath})
 		if allowQueryMerge {
 			out.RawQuery = mergeUpstreamQuery(base.RawQuery, fallbackQuery)
