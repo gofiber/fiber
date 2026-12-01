@@ -2002,7 +2002,8 @@ func Test_CookieJar_UnparsableAttributeKeepsTheOthers(t *testing.T) {
 			jar := AcquireCookieJar()
 			t.Cleanup(jar.Release)
 
-			clientTestCReceive(jar, "example.com", receivedPath, tc.setCookie)
+			// Over https, as a plain-HTTP response sets no Secure cookie at all.
+			clientTestCReceiveURL(t, jar, "https://example.com"+receivedPath, tc.setCookie)
 
 			tc.check(t, jar)
 		})

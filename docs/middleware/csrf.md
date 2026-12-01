@@ -61,7 +61,7 @@ app.Use(csrf.New(csrf.Config{
 2. **Use sessions** for authenticated applications
 3. **Set `CookieSecure: true`** and appropriate SameSite values
 4. **Implement XSS protection** alongside CSRF
-5. **Regenerate tokens** after auth changes
+5. **Regenerate tokens** after auth changes. With `Session`, the token is session data and `Regenerate()` keeps it, so delete it at login too: `csrf.HandlerFromContext(c).DeleteToken(c)`
 6. **Use `__Host-` cookie prefix** when possible
 
 :::warning BREACH Protection
@@ -131,7 +131,7 @@ Requests that carry neither header are allowed, so this middleware does not repl
 :::
 
 :::warning Trusted origins are trusted completely
-With `csrf.New`, a request from a trusted origin still needs a valid token. Here a match is the entire check. A wildcard such as `https://*.example.com` extends it to every subdomain, including one that serves user content or one an attacker takes over through a dangling DNS record. Prefer exact origins.
+With `csrf.New`, a request from a trusted origin still needs a valid token, though in the default double-submit mode a sibling subdomain can plant one in the cookie unless the cookie name carries the `__Host-` prefix. Here a match is the entire check. A wildcard such as `https://*.example.com` extends it to every subdomain, including one that serves user content or one an attacker takes over through a dangling DNS record. Prefer exact origins.
 :::
 
 Differences from `net/http.CrossOriginProtection`:
@@ -380,8 +380,13 @@ Chaining extractors increases complexity. Use only when you need to support mult
 app.Use(csrf.New(csrf.Config{
     TrustedOrigins: []string{
         "https://trusted.example.com",
-        "https://*.example.com", // Wildcard subdomains
+        "https://*.example.com", // Wildcard subdomains: every one of them is trusted
     },
+    // A trusted subdomain can set a cookie for example.com, and with it the
+    // token it then submits. The __Host- prefix makes browsers refuse that
+    // cookie from a subdomain; it needs CookieSecure
+    CookieName:   "__Host-csrf_",
+    CookieSecure: true,
 }))
 ```
 

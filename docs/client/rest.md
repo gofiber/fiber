@@ -531,16 +531,16 @@ if err != nil {
 }
 defer resp.Close()
 
-reader := bufio.NewReader(resp.BodyStream())
-for {
-    line, err := reader.ReadString('\n')
-    if err == io.EOF {
-        break
-    }
-    if err != nil {
-        panic(err)
-    }
-    fmt.Print(line) // Process SSE event
+// A streamed body is not held to MaxResponseBodySize, so cap what one line
+// may buffer: a server that never sends a newline would otherwise grow it
+// without limit
+scanner := bufio.NewScanner(resp.BodyStream())
+scanner.Buffer(make([]byte, 0, 64*1024), 1<<20) // 1 MiB per line
+for scanner.Scan() {
+    fmt.Println(scanner.Text()) // Process SSE line
+}
+if err := scanner.Err(); err != nil { // bufio.ErrTooLong past the cap
+    panic(err)
 }
 ```
 
@@ -576,7 +576,7 @@ func (c *Client) RetryConfig() *RetryConfig
 
 ## SetRetryConfig
 
-Sets the retry configuration for the client. `RetryConfig` is an alias of `retry.Config` from the [Retry addon](../addon/retry.md), which describes its fields and defaults. Without a retry configuration, which is the default, Fiber does not retry failed requests. With one, a request that fails to send is retried with exponential backoff; an HTTP error status such as `500` is a response rather than a failure, so it is not retried. A request that follows redirects starts each retry at its original URL, see [SetMaxRedirects](./request.md#setmaxredirects).
+Sets the retry configuration for the client. `RetryConfig` is an alias of `retry.Config` from the [Retry addon](../addon/retry.md), which describes its fields and defaults. Without a retry configuration, which is the default, Fiber does not retry failed requests. With one, a request whose attempt ends in an error is sent again with exponential backoff, up to `MaxRetryCount` attempts in all, whatever its method. That includes an error after the server received the request, such as a dropped connection or a response larger than `MaxResponseBodySize`, so a `POST` can be carried out more than once: set a retry configuration only on a client whose requests are safe to repeat, or have the server deduplicate them, for example by an idempotency key. An HTTP error status such as `500` is a response rather than a failure, so it is not retried. A request that follows redirects starts each retry at its original URL, see [SetMaxRedirects](./request.md#setmaxredirects).
 
 ```go title="Signature"
 func (c *Client) SetRetryConfig(config *RetryConfig) *Client
@@ -594,7 +594,7 @@ func (c *Client) BaseURL() string
 
 ### SetBaseURL
 
-Sets a base URL prefix for all requests made by the client. A request URL that already carries an `http://` or `https://` scheme, in any letter case, is used as-is; any other URL is appended to the base URL. If the result still has no `http://` or `https://` scheme, the request fails with `ErrURLFormat`.
+Sets a base URL prefix for all requests made by the client. A request URL that already carries an `http://` or `https://` scheme, in any letter case, is used as-is; any other URL is appended to the base URL. If the result still has no `http://` or `https://` scheme, the request fails with `ErrURLFormat`. The two are joined as text, so the base URL does not confine a request URL taken from untrusted input: an absolute URL replaces it, and after a base without a trailing `/`, such as `https://api.example.com`, a URL like `@other.example/x` sends the request to `other.example`.
 
 ```go title="Signature"
 func (c *Client) SetBaseURL(url string) *Client
@@ -947,7 +947,7 @@ func (c *Client) DisableDebug() *Client
 
 ### SetCookieJar
 
-Assigns a cookie jar to the client to store and manage cookies across requests. A cookie received with a `Max-Age` attribute expires that many seconds after it was received, taking precedence over `Expires`; a `Max-Age` of zero or less expires it immediately (RFC 6265). A `Max-Age` that is not an integer is ignored on its own, as is any other attribute the parser cannot read, such as an `Expires` in an unrecognized format (RFC 6265 Section 5.2): the cookie keeps its name, its value and every other attribute, `Path`, `Domain` and `Secure` included. When the attribute repeats, the last integer value counts. A `Set-Cookie` whose name and value cannot be parsed is dropped, and so is one without a name, such as `=value`; whitespace around the name is not part of it. Cookies for the same host and path are stored under the origin that answered, so a redirect cannot plant cookies for another host. See [Cookie jar](./examples.md#cookie-jar) for how the jar scopes, orders and limits cookies.
+Assigns a cookie jar to the client to store and manage cookies across requests. A cookie received with a `Max-Age` attribute expires that many seconds after it was received, taking precedence over `Expires`; a `Max-Age` of zero or less expires it immediately (RFC 6265). A `Max-Age` that is not an integer is ignored on its own, as is any other attribute the parser cannot read, such as an `Expires` in an unrecognized format (RFC 6265 Section 5.2): the cookie keeps its name, its value and every other attribute, `Path`, `Domain` and `Secure` included. When the attribute repeats, the last integer value counts. A `Set-Cookie` whose name and value cannot be parsed is dropped, and so is one without a name, such as `=value`; whitespace around the name is not part of it. Cookies for the same host and path are stored under the origin that answered, so a redirect cannot plant cookies for another host. A response that did not come over `https` sets no `Secure` cookie and none that would overlay a `Secure` cookie the jar holds, and a cookie named with the `__Secure-` or `__Host-` prefix is stored only with the attributes the prefix stands for (RFC 6265bis). See [Cookie jar](./examples.md#cookie-jar) for how the jar scopes, orders and limits cookies.
 
 ```go title="Signature"
 func (c *Client) SetCookieJar(cookieJar *CookieJar) *Client
@@ -981,7 +981,7 @@ func (cj *CookieJar) Get(uri *fasthttp.URI) []*fasthttp.Cookie
 
 ### CookieJar.Set
 
-**Set** stores copies of the cookies for the host of a URI, ignoring the port. A cookie without a usable `Path` is scoped to the default path of the URI (RFC 6265), so cookies set against `/a/b` apply to `/a` and below; set `Path` on the cookie to widen it. A cookie whose `Domain` the host may not set, such as an unrelated domain, a public suffix or a domain above the host's registrable domain, is skipped. This and the other setters below also skip a cookie without a name, and whitespace around a name is not part of it.
+**Set** stores copies of the cookies for the host of a URI, ignoring the port. A cookie without a usable `Path` is scoped to the default path of the URI (RFC 6265), so cookies set against `/a/b` apply to `/a` and below; set `Path` on the cookie to widen it. A cookie whose `Domain` the host may not set, such as an unrelated domain, a public suffix or a domain above the host's registrable domain, is skipped. This and the other setters below also skip a cookie without a name, and whitespace around a name is not part of it. They store a `Secure` or prefixed cookie whatever the scheme of the URI: the [rules for a response](./examples.md#cookie-jar) are about who may set a cookie from the network, and these cookies come from the application.
 
 ```go title="Signature"
 func (cj *CookieJar) Set(uri *fasthttp.URI, cookies ...*fasthttp.Cookie)

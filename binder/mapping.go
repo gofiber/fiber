@@ -108,6 +108,8 @@ func decoderBuilder(aliasTag string, parserConfig ParserConfig) any {
 	// request reset the decoder's type cache. ParserConfig.SetAliasTag is not
 	// honored here: one global tag is incompatible with per-source binding.
 	decoder.SetAliasTag(aliasTag)
+	// A cookie binds as c.Cookies reads it: by its name as written.
+	decoder.ExactNames(aliasTag == bindingCookie)
 	for _, v := range parserConfig.ParserType {
 		customType := reflect.ValueOf(v.CustomType).Interface()
 		if v.ConverterE != nil {
@@ -417,12 +419,12 @@ func parseToStruct(aliasTag string, out any, data map[string][]string, files ...
 	schemaDecoder := pool.Get().(*pooledDecoder) //nolint:errcheck,forcetypeassert // not needed
 	defer putDecoder(pool, schemaDecoder)
 
-	for key := range formKeys(data, files) {
+	for key := range formKeys(nil, data, files) {
 		if err := schemaDecoder.admit(out, key); err != nil {
 			return err
 		}
 	}
-	if err := schemaDecoder.checkElements(formKeys(data, files)); err != nil {
+	if err := schemaDecoder.checkElements(formKeys(nil, data, files)); err != nil {
 		return err
 	}
 
@@ -435,9 +437,14 @@ func parseToStruct(aliasTag string, out any, data map[string][]string, files ...
 	return nil
 }
 
-// formKeys yields the keys of data and of each of files.
-func formKeys(data map[string][]string, files []map[string][]*multipart.FileHeader) iter.Seq[string] {
+// formKeys yields keys, the keys of data and those of each of files.
+func formKeys(keys []string, data map[string][]string, files []map[string][]*multipart.FileHeader) iter.Seq[string] {
 	return func(yield func(string) bool) {
+		for _, key := range keys {
+			if !yield(key) {
+				return
+			}
+		}
 		for key := range data {
 			if !yield(key) {
 				return
@@ -455,8 +462,8 @@ func formKeys(data map[string][]string, files []map[string][]*multipart.FileHead
 
 // parseValuesToStruct is parseToStruct for key/value pairs: values[i] is a
 // value of keys[i].
-func parseValuesToStruct(aliasTag string, out any, keys, values []string) error {
-	if g := guardFileHeaders(out, nil); g != nil {
+func parseValuesToStruct(aliasTag string, out any, keys, values []string, files ...map[string][]*multipart.FileHeader) error {
+	if g := guardFileHeaders(out, files); g != nil {
 		defer g.restore(out)
 	}
 
@@ -469,11 +476,18 @@ func parseValuesToStruct(aliasTag string, out any, keys, values []string) error 
 			return err
 		}
 	}
-	if err := schemaDecoder.checkElements(slices.Values(keys)); err != nil {
+	for _, f := range files {
+		for key := range f {
+			if err := schemaDecoder.admit(out, key); err != nil {
+				return err
+			}
+		}
+	}
+	if err := schemaDecoder.checkElements(formKeys(keys, nil, files)); err != nil {
 		return err
 	}
 
-	if err := schemaDecoder.DecodeValues(out, keys, values); err != nil {
+	if err := schemaDecoder.DecodeValues(out, keys, values, files...); err != nil {
 		return err //nolint:wrapcheck // a wrap adds no context and costs a formatted message per failed bind
 	}
 
@@ -1036,7 +1050,7 @@ func bindFiles(files map[string][]*multipart.FileHeader, key string, headers []*
 // value of each key, and any other map gets the source map parseToMap copies.
 type bindData struct {
 	// values is the source map, for a map destination other than a
-	// map[string]string, and for a multipart form
+	// map[string]string
 	values map[string][]string
 	// last is the last value filed under each key, for a map[string]string
 	// destination
@@ -1048,8 +1062,10 @@ type bindData struct {
 	few [8]string
 	// keys and pairValues are the pairs, for a struct destination
 	keys, pairValues []string
-	nFew             int
-	mode             bindMode
+	// names is a multipart form's part names, sorted
+	names []string
+	nFew  int
+	mode  bindMode
 }
 
 // bindMode is how a bindData keeps what is filed in it.
@@ -1125,30 +1141,6 @@ func (d *bindData) bindAll(aliasTag string, out any, key string, values []string
 		d.split(aliasTag, out, key, value, enableSplitting)
 	}
 	return nil
-}
-
-// bindValues files values under key as bindAll does. The struct decoder only
-// reads them, so the slice is filed without a copy when key is new and no
-// value splits.
-func (d *bindData) bindValues(aliasTag string, out any, key string, values []string, enableSplitting bool) error { //nolint:revive // the flag is the binder's setting
-	key, err := bindKey(key, true)
-	if err != nil {
-		return err
-	}
-	if _, filed := d.values[key]; !filed && len(values) > 0 &&
-		(!enableSplitting || !slices.ContainsFunc(values, hasComma)) {
-		// Clipped, so that a later append for the same key copies the slice.
-		d.values[key] = slices.Clip(values)
-		return nil
-	}
-	for _, value := range values {
-		d.split(aliasTag, out, key, value, enableSplitting)
-	}
-	return nil
-}
-
-func hasComma(s string) bool {
-	return strings.IndexByte(s, ',') >= 0
 }
 
 // maxSplitKeyBytes is the longest key whose value is split: every piece is filed

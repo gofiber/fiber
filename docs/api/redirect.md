@@ -336,8 +336,9 @@ func (r *Redirect) WithInput() *Redirect
 ```
 
 ```go title="Example"
-// curl -X POST http://localhost:3000/login -d "name=John"
-app.Post("/login", func(c fiber.Ctx) error {
+// curl -X POST http://localhost:3000/profile -d "name=John"
+// A form without secrets: WithInput would put a password in the cookie
+app.Post("/profile", func(c fiber.Ctx) error {
   return c.Redirect().WithInput().Route("name")
 })
 

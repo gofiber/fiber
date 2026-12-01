@@ -140,7 +140,9 @@ Attach several handlers in a single registration: list the route-specific middle
 
 ```go
 app.Get("/users/:id",
-    func(c fiber.Ctx) error { // 1: require authentication
+    func(c fiber.Ctx) error { // 1: require authentication (placeholder)
+        // Any client can send this header: verify the credential itself in a
+        // real app, for example with the keyauth or basicauth middleware
         if c.Get("Authorization") == "" {
             return c.SendStatus(fiber.StatusUnauthorized) // returns without c.Next(): stops here
         }
@@ -352,11 +354,11 @@ Constraints are matching rules, not input validation: if a value fails a constra
 | range(min,max)    | `:age<range(18,120)>`            | 91 (Integer value must be at least 18 but no more than 120)                                 |
 | alpha             | `:name<alpha>`                   | Rick (String must consist of one or more letters: a-z in either case, and other Unicode letters when the path reaches the router as UTF-8, which a percent-encoded path does only with [`UnescapePath`](../api/fiber.md#unescapepath) enabled) |
 | datetime          | `:dob<datetime(2006\\-01\\-02)>` | 2005-11-01                                                                                  |
-| regex(expression) | `:date<regex(\d{4}-\d{2}-\d{2})>` | 2022-08-27 (Must match regular expression)                                                  |
+| regex(expression) | `:date<regex(^\d{4}-\d{2}-\d{2}$)>` | 2022-08-27 (Must match regular expression; without `^` and `$` it may match any part of the value) |
 
 The length constraints (`minLen`, `maxLen`, `len` and `betweenLen`) count bytes, not characters, of the value the router matched: a non-ASCII character counts as its UTF-8 bytes, or as its longer `%XX` form while the path keeps it percent-encoded, which is the default (see [`UnescapePath`](../api/fiber.md#unescapepath)).
 
-Constraint names and arguments are always taken from the pattern as written, even with the default case-insensitive routing: `:code<regex([A-Z]{2})>` keeps matching uppercase codes only, a `datetime` layout keeps its `T` and `Z`, and a custom constraint registered under a mixed-case name is found. A built-in name matches in any letter case (`minLen(4)` and `MinLen(4)` are the same constraint), while a custom constraint name must match exactly.
+Constraint names and arguments are always taken from the pattern as written, even with the default case-insensitive routing: `:code<regex(^[A-Z]{2}$)>` keeps matching uppercase codes only, a `datetime` layout keeps its `T` and `Z`, and a custom constraint registered under a mixed-case name is found. A built-in name matches in any letter case (`minLen(4)` and `MinLen(4)` are the same constraint), while a custom constraint name must match exactly.
 
 :::note
 A constraint with a missing or malformed argument (`:id<min>` or `:id<min(abc)>`) never matches, so the route answers **404** for every request. A name that is neither built in nor a registered [custom constraint](#custom-constraint) is ignored and leaves the parameter unconstrained, so a misspelled constraint does not reject anything. Only `regex(...)` expressions are checked when the route is registered: an invalid one panics.
@@ -404,8 +406,10 @@ app.Get("/:test<min(100);maxLen(5)>", func(c fiber.Ctx) error {
 
 Fiber precompiles the regex when registering routes, so the pattern is matched (not recompiled) on each request. To compile patterns with another regex engine, set [`RegexHandler`](../api/fiber.md#regexhandler); see [Make Fiber Faster](./faster-fiber.md#alternative-regex-engines-for-regex-constraints).
 
+With the default engine, the expression is matched the way [`regexp.MatchString`](https://pkg.go.dev/regexp#Regexp.MatchString) matches: it may match any part of the value, so `regex(\d+)` also lets `1abc` and `abc1` through. Anchor it with `^` and `$` to match the whole value, as the example does. A custom `RegexHandler` matches as its engine does.
+
 ```go
-app.Get(`/:date<regex(\d{4}-\d{2}-\d{2})>`, func(c fiber.Ctx) error {
+app.Get(`/:date<regex(^\d{4}-\d{2}-\d{2}$)>`, func(c fiber.Ctx) error {
     return c.SendString(c.Params("date"))
 })
 
@@ -413,6 +417,9 @@ app.Get(`/:date<regex(\d{4}-\d{2}-\d{2})>`, func(c fiber.Ctx) error {
 // Not Found
 
 // curl -X GET http://localhost:3000/test
+// Not Found
+
+// curl -X GET http://localhost:3000/x2022-08-27y
 // Not Found
 
 // curl -X GET http://localhost:3000/2022-08-27

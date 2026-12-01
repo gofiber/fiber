@@ -172,10 +172,14 @@ import (
 
 func main() {
     hc := &fasthttp.HostClient{
-        Addr:              "api.internal:443",
-        IsTLS:             true,
-        MaxConnDuration:   30 * time.Second,
+        Addr:                "api.internal:443",
+        IsTLS:               true,
+        MaxConnDuration:     30 * time.Second,
         MaxIdleConnDuration: 10 * time.Second,
+        // fasthttp sets no timeouts and no body size limit by default
+        ReadTimeout:         5 * time.Second,
+        WriteTimeout:        5 * time.Second,
+        MaxResponseBodySize: 10 << 20, // 10 MiB
     }
 
     cc := client.NewWithHostClient(hc)
@@ -185,7 +189,7 @@ func main() {
         log.Fatal(err)
     }
 
-    log.Printf("status=%d body=%s", resp.StatusCode(), resp.Body())
+    log.Printf("status=%d body=%q", resp.StatusCode(), resp.Body())
 }
 ```
 
@@ -212,6 +216,8 @@ func main() {
     }
 
     cc := client.NewWithLBClient(lb)
+    // fasthttp leaves the body size unlimited; this sets it on every host client
+    cc.SetMaxResponseBodySize(10 << 20) // 10 MiB
 
     // Per-request overrides such as redirects, retries, TLS, and proxy dialers
     // are shared across every host client managed by the load balancer.
@@ -220,7 +226,7 @@ func main() {
         log.Fatal(err)
     }
 
-    log.Printf("status=%d body=%s", resp.StatusCode(), resp.Body())
+    log.Printf("status=%d body=%q", resp.StatusCode(), resp.Body())
 }
 ```
 
@@ -243,16 +249,41 @@ The jar follows RFC 6265 for storage and retrieval:
   is a public suffix and `amazonaws.com` above it is not, so a host below the
   suffix cannot set a cookie for `amazonaws.com`, and a cookie that
   `amazonaws.com` sets for itself is not sent to such a host.
+- A response that did not come over `https` can be forged by anyone on the
+  network path, so the jar holds it to the rules RFC 6265bis adds for one. It
+  cannot set a `Secure` cookie, and it cannot set a cookie that would overlay a
+  `Secure` cookie the jar holds: one of the same name whose domain matches in
+  either direction and whose path covers the new cookie's path. Such a response
+  can therefore not replace a `Secure` cookie, shadow it from a longer path or
+  from a parent domain, or delete it. The scheme is the one of the request that
+  was answered, after any redirect. A cookie without `Secure` that overlays
+  nothing is stored as before.
+- A cookie whose name starts with `__Secure-` is stored only when it is
+  `Secure`, and one whose name starts with `__Host-` only when it is `Secure`
+  and sent with `Path=/` and no `Domain`. With the rule above, a plain-HTTP
+  response can set neither, and a `__Host-` cookie comes only from the host it
+  is sent back to, never from a sibling subdomain. The prefixes are matched
+  without regard to case. A cookie without a prefix has no such protection:
+  `other.example.com` can set one for `example.com`, and so can a plain-HTTP
+  response while the jar holds no `Secure` cookie of that name. Have the server
+  use a `__Host-` name, and give each service a jar of its own where that
+  matters.
+- These two rules apply to the cookies a response sets. `Set`, `SetByHost`,
+  `SetKeyValue` and `SetKeyValueBytes` store what the application hands them.
 - Storage is bounded: at most 1024 storage keys, and at most 64 cookies per
   key. A host-only cookie and a `Domain=` cookie are stored under different
   keys, so a single host can occupy more than one. When a key is full the jar
   drops expired entries first, then the least recently written — a session
   cookie the server re-sends on each response is not evicted by a flood of
   one-off cookies. When the jar is out of keys it drops expired entries first,
-  then the key least recently written, with all of its cookies. A single
-  request carries at most 64 cookies, the most specific first, so a host cannot
-  inflate the `Cookie` header by spreading cookies across the `Domain=` keys of
-  its parent labels.
+  then the key least recently written, with all of its cookies. A plain-HTTP
+  response drops no `Secure` cookie either way: in a full key it drops the
+  least recently written cookie without `Secure`, which is its own when the key
+  holds no other, and in a full jar the least recently written key without a
+  `Secure` cookie, so that its cookie for a new key is not stored when every
+  key holds one. A single request carries at most 64 cookies, the most specific
+  first, so a host cannot inflate the `Cookie` header by spreading cookies
+  across the `Domain=` keys of its parent labels.
 - Cookies are attached once per request, before any redirect is followed, so a
   redirect chain carries the cookies selected for the original URL. A hop to an
   unrelated host drops them, but a hop to a subdomain keeps them — matching

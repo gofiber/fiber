@@ -276,7 +276,8 @@ func appendCanonicalCookieSubset(dst []byte, c fiber.Ctx, cfg *Config) []byte {
 }
 
 // appendKeyCookie appends the digest of the cookie name, nothing for a missing or empty one. Every
-// occurrence in any letter case, as Bind().Cookie reads them: c.Cookies answers with the first exact one.
+// occurrence in any letter case, as Bind().Cookie reads them for an untagged field: c.Cookies answers with the first
+// exact one.
 func appendKeyCookie(dst []byte, h *fasthttp.RequestHeader, name string) []byte {
 	var one [2][]byte
 	pairs := one[:0]

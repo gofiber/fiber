@@ -190,7 +190,10 @@ func sleepWithContextWithCustomError(ctx context.Context, d time.Duration) error
 ```go
 func main() {
     app := fiber.New()
-    db, _ := gorm.Open(postgres.Open("postgres://localhost/foodb"), &gorm.Config{})
+    db, err := gorm.Open(postgres.Open("postgres://localhost/foodb"), &gorm.Config{})
+    if err != nil {
+        log.Fatal(err)
+    }
 
     handler := func(ctx fiber.Ctx) error {
         tran := db.WithContext(ctx.Context()).Begin()

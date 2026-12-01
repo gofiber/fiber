@@ -265,6 +265,7 @@ import (
     "context"
     "fmt"
     "net/http"
+    "strings"
 
     "github.com/gofiber/fiber/v3"
     "github.com/gofiber/fiber/v3/middleware/adaptor"
@@ -278,7 +279,9 @@ func main() {
 
     // Create a request-scoped context in Fiber (e.g., request id, auth claims, trace span).
     app.Use(func(c fiber.Ctx) error {
-        reqID := c.Get("X-Request-ID")
+        // Copy the header: the context can outlive the request, and the value
+        // c.Get returns points into a buffer the next request reuses
+        reqID := strings.Clone(c.Get("X-Request-ID"))
 
         ctx := context.WithValue(context.Background(), requestIDKey, reqID)
 

@@ -6,6 +6,10 @@ id: session
 
 The Session middleware adds session management to Fiber apps through the [Storage](https://github.com/gofiber/storage) package, which offers a unified interface for multiple databases. By default, sessions live in memory, but you can plug in any storage backend.
 
+:::caution
+The session cookie is neither `HttpOnly` nor `Secure` by default, and most examples on this page leave the cookie settings out to stay short. Before you use one, set `CookieHTTPOnly: true` and, over HTTPS, `CookieSecure: true`, as in [Production Configuration](#production-configuration).
+:::
+
 ## Table of Contents
 
 - [Quick Start](#quick-start)
@@ -85,12 +89,22 @@ Notes:
 This pattern automatically manages the session lifecycle and is recommended for most applications.
 
 ```go
-// Setup middleware
-app.Use(session.New())
+// Setup middleware. The session cookie is neither HttpOnly nor Secure by
+// default, so set both (see Production Configuration)
+app.Use(session.New(session.Config{
+    CookieSecure:   true,
+    CookieHTTPOnly: true,
+}))
 
 // Use in handlers
 app.Post("/login", func(c fiber.Ctx) error {
     sess := session.FromContext(c)
+    // Validate the user's credentials first...
+
+    // Give the session a new ID at login, to prevent session fixation
+    if err := sess.Regenerate(); err != nil {
+        return err
+    }
 
     // Session is automatically saved when handler returns
     sess.Set("user_id", 123)
@@ -155,12 +169,16 @@ import (
 )
 
 loginHandler, loginStore := session.NewWithStore(session.Config{
-    Extractor:   extractors.FromCookie("login_sid"),
-    IdleTimeout: 10 * time.Minute,
+    Extractor:      extractors.FromCookie("login_sid"),
+    IdleTimeout:    10 * time.Minute,
+    CookieSecure:   true,
+    CookieHTTPOnly: true,
 })
 appHandler, appStore := session.NewWithStore(session.Config{
     Extractor:       extractors.FromCookie("app_sid"),
     AbsoluteTimeout: 24 * time.Hour,
+    CookieSecure:    true,
+    CookieHTTPOnly:  true,
 })
 app.Use(loginHandler, appHandler)
 
@@ -210,8 +228,9 @@ app.Post("/login", func(c fiber.Ctx) error {
     email := c.FormValue("email")
     password := c.FormValue("password")
 
-    // Simple credential validation (use proper authentication in production)
-    if email == "admin@example.com" && password == "secret" {
+    // Look up the user's stored password hash, compare in constant time, and
+    // return the ID of the account that matched
+    if userID, ok := checkCredentials(email, password); ok {
         // Important: Regenerate the session ID to prevent fixation
         // This changes the session ID while preserving existing data
         if err := sess.Regenerate(); err != nil {
@@ -219,7 +238,7 @@ app.Post("/login", func(c fiber.Ctx) error {
         }
 
         // Add authentication data to existing session
-        sess.Set("user_id", 1)
+        sess.Set("user_id", userID)
         sess.Set("authenticated", true)
 
         return c.Redirect().To("/dashboard")
@@ -246,10 +265,12 @@ app.Post("/logout", func(c fiber.Ctx) error {
 app.Post("/login", func(c fiber.Ctx) error {
     sess := session.FromContext(c)
 
-    // Validate credentials (implement your own validation)
+    // Check the credentials and get the ID of the account that matched, as
+    // checkCredentials does above (implement your own)
     email := c.FormValue("email")
     password := c.FormValue("password")
-    if !isValidUser(email, password) {
+    userID, ok := checkCredentials(email, password)
+    if !ok {
         return c.Status(401).JSON(fiber.Map{"error": "Invalid credentials"})
     }
 
@@ -260,7 +281,7 @@ app.Post("/login", func(c fiber.Ctx) error {
     }
 
     // Add authentication data to existing session
-    sess.Set("user_id", getUserID(email))
+    sess.Set("user_id", userID)
     sess.Set("authenticated", true)
     sess.Set("login_time", time.Now().Unix())
 
@@ -276,7 +297,7 @@ app.Post("/login", func(c fiber.Ctx) error {
 | `Reset()` | ✅ Changes | ❌ Cleared | Logout, security breach |
 | `Destroy()` | ⚪ Unchanged, cookie expired; a later `Save()` issues a new one | ❌ Cleared | End the session without issuing a new ID |
 
-These methods, `store.Delete` and `store.Reset` also hold against other requests of the same session that are still running: a request that loaded the session before its ID was deleted neither stores it again nor sends its cookie when it finishes, takes the ID an earlier save of its own put in the response back off, and its changes to the session are dropped. This holds when that request calls `Regenerate()` as well: the ID still changes, so the old one is never written again, but the new one is neither stored nor sent. `Regenerate()` of a stored session stores it under the new ID at once, one more storage write, so a `store.Delete` of the new ID or a `store.Reset` while the request still runs holds too. A `Save()` after `Destroy()` stores the session under a new ID with a new absolute deadline, so the destroyed ID is never written again. A later `Save()` of a session the request stored itself does not store it again once `store.Delete` or `store.Reset` removed it. Of two requests that rotate one session at the same time, only the first stores and sends a new ID, and a login that rotates a session a parallel logout just ended is dropped too. A request that left the session unchanged does not write it back over a change another request stored meanwhile, so a role taken away while it ran stays taken away; reading a value, also one it could change in place such as a slice or a map, does not count as a change, and neither does the CSRF middleware behind the session middleware finding its token still fresh, or handing that token out again to a safe request that comes without the CSRF cookie. That holds when such a request calls `Regenerate()` too: the rotated session carries the change the other request stored, not the snapshot this one loaded. Of two requests that both change the session with `Set`, `Delete` or `Reset`, the one that saves last stores its whole session. This is guaranteed within one process. Processes that share an external `Storage` are not coordinated, because `fiber.Storage` has no conditional write, so a request still running on another instance can store a session it loaded before the delete. Where a logout must hold across instances, also keep a server-side revocation marker (for example, a per-user "sessions valid after" timestamp) that every request checks.
+These methods, `store.Delete` and `store.Reset` also hold against other requests of the same session that are still running: a request that loaded the session before its ID was deleted neither stores it again nor sends its cookie when it finishes, takes the ID an earlier save of its own put in the response back off, and its changes to the session are dropped. This holds when that request calls `Regenerate()` as well: the ID still changes, so the old one is never written again, but the new one is neither stored nor sent. Either way its response is marked, so the [Cache](./cache.md) middleware registered before this one does not store a page built from that session, unless the response says `Cache-Control: public` or `s-maxage`. `Regenerate()` of a stored session stores it under the new ID at once, one more storage write, so a `store.Delete` of the new ID or a `store.Reset` while the request still runs holds too. A `Save()` after `Destroy()` stores the session under a new ID with a new absolute deadline, so the destroyed ID is never written again. A later `Save()` of a session the request stored itself does not store it again once `store.Delete` or `store.Reset` removed it. Of two requests that rotate one session at the same time, only the first stores and sends a new ID, and a login that rotates a session a parallel logout just ended is dropped too. A request that left the session unchanged does not write it back over a change another request stored meanwhile, so a role taken away while it ran stays taken away; reading a value, also one it could change in place such as a slice or a map, does not count as a change, and neither does the CSRF middleware behind the session middleware finding its token still fresh, or handing that token out again to a safe request that comes without the CSRF cookie. That holds when such a request calls `Regenerate()` too: the rotated session carries the change the other request stored, not the snapshot this one loaded. Of two requests that both change the session with `Set`, `Delete` or `Reset`, the one that saves last stores its whole session. This is guaranteed within one process. Processes that share an external `Storage` are not coordinated, because `fiber.Storage` has no conditional write, so a request still running on another instance can store a session it loaded before the delete. Where a logout must hold across instances, also keep a server-side revocation marker (for example, a per-user "sessions valid after" timestamp) that every request checks.
 
 `Regenerate()` and `Reset()` also tell the request about the new ID, so a store that is asked again with `store.Get(c)` finds the session under it once it is saved. Like `Save()`, they use the request of the session: call them from the goroutine that serves the request, not from one of your own. `Regenerate()` stores a loaded session under its new ID at once, so a request that never saves it, such as one the `timeout` middleware gave up on, leaves that record behind until its idle timeout, under an ID no client was sent. If that store fails, `Regenerate()` still moves the session to the new ID, and the save stores it there.
 
@@ -308,6 +329,33 @@ app.Post("/login", func(c fiber.Ctx) error {
     return c.Redirect().To("/dashboard")
 })
 ```
+
+❌ **Caching pages built from the session:**
+
+```go
+// DANGEROUS: the cache runs inside the session middleware, so it stores the page
+// before the session cookie is written and serves it to every client
+app.Use(session.New())
+app.Use(cache.New())
+
+app.Get("/account", func(c fiber.Ctx) error {
+    sess := session.FromContext(c)
+    return c.SendString(fmt.Sprintf("Signed in as %v", sess.Get("user_id")))
+})
+```
+
+✅ **Secure Implementation:**
+
+```go
+// SECURE: register the cache first, so it sees the cookie the session middleware
+// writes and does not store a response that sets one (unless the response says
+// Cache-Control: public or s-maxage), and key it by the session cookie, so a page
+// stored for one session is never served to another.
+app.Use(cache.New(cache.Config{KeyCookies: []string{"session_id"}}))
+app.Use(session.New())
+```
+
+Registering the cache first relies on the cookie the session middleware writes. When the middleware sends a response without it, because another request ended or rotated the session meanwhile or because loading, saving or destroying the session failed, it marks the response, and the cache keeps it out all the same. Some responses get neither. With the [Store Pattern](#store-pattern-advanced), a session that `store.Get` loads and that is never saved sets no cookie, and a page built from it is stored and served to every client. Nor does the middleware write a cookie for a new session that holds nothing when `SkipEmptySessions` is set, so that client's page is stored and served to the clients that are signed in. Naming the session cookie in the cache's `KeyCookies`, as above, keeps each client's pages apart, but a page stored under a session's cookie is still served to whoever sends that cookie until the entry expires, after the session ended too (see [Per-user entries](./cache.md#per-user-entries-and-a-cache-in-front-of-the-app)). Sending `Cache-Control: private` or `no-store` keeps the page out of the cache altogether, a cache in front of the app included. `KeyCookies` configures only Fiber's cache middleware, so with a cache in front of the app, send `private` or `no-store` on every route whose page depends on the session; without one, do one or the other there, and send `private` or `no-store` where a page must not outlive its session. See [Default cache key behavior](./cache.md#default-cache-key-behavior).
 
 ### Authentication Middleware
 
@@ -377,7 +425,7 @@ extractors.FromAuthHeader("Bearer")
 // Form data
 extractors.FromForm("session_id")
 
-// URL query parameter
+// URL query parameter (puts the ID in logs and browser history: avoid it for sessions)
 extractors.FromQuery("session_id")
 
 // URL path parameter
@@ -397,7 +445,6 @@ app.Use(session.New(session.Config{
     Extractor: extractors.Chain(
         extractors.FromCookie("session_id"),    // Try cookie first
         extractors.FromHeader("X-Session-ID"),  // Then header
-        extractors.FromQuery("session_id"),     // Finally query
     ),
 }))
 ```
@@ -411,7 +458,7 @@ Only cookie and non-Authorization header extractors contribute to response setti
 - Only Header (non-Auth) extractors: only header is set
 - Any mix that includes Authorization/Query/Form/Param/Custom: those sources are read-only
 
-These rules describe a request that carries no session ID, for example a first visit. For an existing session, the ID is written back only through the extractor that supplied it, and only when that extractor is a cookie or a non-Authorization header. An ID that arrived through a read-only source (Authorization header, Query, Form, Param, or Custom) is never copied into a cookie or header, which prevents session fixation. When the middleware issues a new ID for a request that carried one, because `Regenerate()` or `Reset()` was called or because the supplied ID is not in the storage, the new ID goes back through the same cookie or header, or through every cookie and header extractor of the chain when the old ID came from a read-only source.
+These rules describe a request that carries no session ID, for example a first visit. For an existing session, the ID is written back only through the extractor that supplied it, and only when that extractor is a cookie or a non-Authorization header. An ID that arrived through a read-only source (Authorization header, Query, Form, Param, or Custom) is never copied into a cookie or header, so it is not planted in the browser. A request that names an existing ID that way still uses that session, so call `Regenerate()` at login whatever the extractor. When the middleware issues a new ID for a request that carried one, because `Regenerate()` or `Reset()` was called or because the supplied ID is not in the storage, the new ID goes back through the same cookie or header, or through every cookie and header extractor of the chain when the old ID came from a read-only source.
 
 ```go
 // This will set both cookie and header in response
@@ -433,7 +480,7 @@ extractors.Chain(
 )
 ```
 
-The [Cache](./cache.md) middleware leaves the header the ID is written to out of the responses it stores, even with `StoreResponseHeaders`, since a cached copy would hand the session to every client that hits it. It does not store a response whose session save stored nothing, for example because another request ended the session meanwhile, either, unless the response itself allows shared storage with `Cache-Control: public` or `s-maxage`: no cookie tells it that the page is one client's.
+The [Cache](./cache.md) middleware leaves the header the ID is written to out of the responses it stores, even with `StoreResponseHeaders`, since a cached copy would hand the session to every client that hits it. It still stores the response itself, so a page built from the session is served to every client whose request matches the cache key, unless the header is named in the cache's `KeyCredentialHeaders` (`cache.Config{KeyCredentialHeaders: []string{"X-Session-ID"}}`), which adds it to the default key; a custom `KeyGenerator` has to put it in its own key. That setting configures only Fiber's cache middleware, so with a cache in front of the app, send `Cache-Control: private` or `no-store` on the routes whose page depends on the session. The cache does not store a response whose session save stored nothing, for example because another request ended the session meanwhile, unless the response itself allows shared storage with `Cache-Control: public` or `s-maxage`: no cookie tells it that the page is one client's. See [Default cache key behavior](./cache.md#default-cache-key-behavior).
 
 ### Custom Extractors (Session-specific)
 
@@ -1045,8 +1092,17 @@ func main() {
     app.Post("/cart/add", func(c fiber.Ctx) error {
         sess := session.FromContext(c)
 
+        // Bound what one client can store: the session is decoded and saved
+        // whole on every request
+        itemID := c.FormValue("item_id")
+        if itemID == "" || len(itemID) > 64 {
+            return fiber.ErrBadRequest
+        }
         cart, _ := sess.Get("cart").([]string)
-        cart = append(cart, c.FormValue("item_id"))
+        if len(cart) >= 100 {
+            return c.Status(fiber.StatusConflict).JSON(fiber.Map{"error": "cart is full"})
+        }
+        cart = append(cart, itemID)
         sess.Set("cart", cart)
 
         return c.JSON(fiber.Map{"items": len(cart)})
@@ -1056,10 +1112,12 @@ func main() {
     app.Post("/login", func(c fiber.Ctx) error {
         sess := session.FromContext(c)
 
-        // Simple validation (implement proper authentication)
+        // Check the credentials and get the ID of the account that matched
+        // (see checkCredentials below)
         email := c.FormValue("email")
         password := c.FormValue("password")
-        if email != "user@example.com" || password != "password" {
+        userID, ok := checkCredentials(email, password)
+        if !ok {
             return c.Status(401).JSON(fiber.Map{"error": "Invalid credentials"})
         }
 
@@ -1069,7 +1127,7 @@ func main() {
             return c.Status(500).JSON(fiber.Map{"error": "Session error"})
         }
 
-        sess.Set("user_id", 1)
+        sess.Set("user_id", userID) // the account that just authenticated
         sess.Set("authenticated", true)
 
         return c.JSON(fiber.Map{"status": "logged in"})
@@ -1090,13 +1148,12 @@ func main() {
     app.Listen(":3000")
 }
 
-// Helper functions (implement these properly in production)
-func isValidUser(email, password string) bool {
-    return email == "user@example.com" && password == "password"
-}
-
-func getUserID(email string) int {
-    return 1 // Return actual user ID from database
+// Helper function (implement it properly in production)
+func checkCredentials(email, password string) (int, bool) {
+    // Look up the account for email, compare the password with its stored hash
+    // in constant time, for example with bcrypt.CompareHashAndPassword, and
+    // return that account's ID. Until then, refuse
+    return 0, false
 }
 ```
 
@@ -1158,17 +1215,17 @@ func main() {
         Extractor: extractors.Chain(
             extractors.FromCookie("session_id"),    // 1st: Cookie (web)
             extractors.FromHeader("X-Session-ID"),  // 2nd: Header (API)
-            extractors.FromQuery("session_id"),     // 3rd: Query (fallback)
         ),
     }))
 
     app.Get("/", func(c fiber.Ctx) error {
         sess := session.FromContext(c)
 
-        // Works with any of the above methods
+        // Works with any of the above methods. Don't echo sess.ID() in the
+        // body: page scripts could read it there even from an HttpOnly cookie
         return c.JSON(fiber.Map{
-            "session_id": sess.ID(),
-            "source":     "multi-source",
+            "new_session": sess.Fresh(),
+            "source":      "multi-source",
         })
     })
 

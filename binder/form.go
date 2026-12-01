@@ -2,6 +2,7 @@ package binder
 
 import (
 	"mime/multipart"
+	"slices"
 	"sync"
 
 	"github.com/gofiber/fiber/v3/internal/bodystream"
@@ -90,24 +91,14 @@ func (b *FormBinding) bindMultipart(req *fasthttp.Request, out any) error {
 		return err
 	}
 
-	// The files are merged into the decoder's view of the source map, so a
-	// multipart form is always filed into one.
-	mode := bindModeFor(out)
-	// The struct decoder only reads the map, so its values need no copy.
-	readOnly := mode == bindPairs
-	if readOnly {
-		mode = bindMap
-	}
-	data := acquireBindDataMode(mode)
+	data := acquireBindDataMode(bindModeFor(out))
 	defer releaseBindData(data)
 
-	for key, values := range multipartForm.Value {
-		if readOnly {
-			err = data.bindValues(b.Name(), out, key, values, b.EnableSplitting)
-		} else {
-			err = data.bindAll(b.Name(), out, key, values, b.EnableSplitting, true)
-		}
-		if err != nil {
+	// The parts come in maps, so they are filed in sorted name order: of the names that give one field, the same one
+	// wins on every bind.
+	data.names = sortedKeys(data.names, multipartForm.Value)
+	for _, name := range data.names {
+		if err := data.bindAll(b.Name(), out, name, multipartForm.Value[name], b.EnableSplitting, true); err != nil {
 			return err
 		}
 	}
@@ -115,17 +106,34 @@ func (b *FormBinding) bindMultipart(req *fasthttp.Request, out any) error {
 	files := acquireFileHeaderMap()
 	defer releaseFileHeaderMap(files)
 
-	for key, headers := range multipartForm.File {
-		if err := bindFiles(files, key, headers); err != nil {
+	data.names = sortedKeys(data.names, multipartForm.File)
+	for _, name := range data.names {
+		if err := bindFiles(files, name, multipartForm.File[name]); err != nil {
 			return err
 		}
 	}
 
-	if data.mode == bindLast {
+	switch data.mode {
+	case bindPairs:
+		return parseValuesToStruct(b.Name(), out, data.keys, data.pairValues, files)
+	case bindLast:
 		// A map[string]string keeps no files: parseToMap ignores them too.
 		return data.parse(b.Name(), out)
+	default:
+		return parse(b.Name(), out, data.values, files)
 	}
-	return parse(b.Name(), out, data.values, files)
+}
+
+// sortedKeys returns the keys of m sorted, in dst's array.
+func sortedKeys[V any](dst []string, m map[string]V) []string {
+	// A shorter list would leave the old keys past its end, out of reach of reset.
+	clear(dst)
+	dst = dst[:0]
+	for key := range m {
+		dst = append(dst, key)
+	}
+	slices.Sort(dst)
+	return dst
 }
 
 // Reset resets the FormBinding binder.
@@ -164,7 +172,7 @@ func acquireBindDataMode(mode bindMode) *bindData {
 
 func releaseBindData(d *bindData) {
 	if len(d.values) > maxPoolableDataMapSize || len(d.last) > maxPoolableDataMapSize ||
-		len(d.seen) > maxPoolableDataMapSize || cap(d.keys) > maxPoolablePairs {
+		len(d.seen) > maxPoolableDataMapSize || cap(d.keys) > maxPoolablePairs || cap(d.names) > maxPoolablePairs {
 		return
 	}
 
@@ -188,7 +196,8 @@ func (d *bindData) reset() {
 	d.nFew = 0
 	clear(d.keys)
 	clear(d.pairValues)
-	d.keys, d.pairValues = d.keys[:0], d.pairValues[:0]
+	clear(d.names)
+	d.keys, d.pairValues, d.names = d.keys[:0], d.pairValues[:0], d.names[:0]
 }
 
 func acquireFileHeaderMap() map[string][]*multipart.FileHeader {

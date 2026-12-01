@@ -3,16 +3,16 @@ module github.com/gofiber/fiber/v3
 go 1.26.0
 
 require (
-	github.com/gofiber/schema v1.10.2
-	github.com/gofiber/utils/v2 v2.6.5
+	github.com/gofiber/schema v1.11.1
+	github.com/gofiber/utils/v2 v2.6.6
 	github.com/google/uuid v1.6.0
 	github.com/mattn/go-colorable v0.1.16
 	github.com/mattn/go-isatty v0.0.24
-	github.com/shamaton/msgpack/v3 v3.2.8
+	github.com/shamaton/msgpack/v3 v3.3.0
 	github.com/stretchr/testify v1.12.1
 	github.com/tinylib/msgp v1.6.5
 	github.com/valyala/bytebufferpool v1.0.0
-	github.com/valyala/fasthttp v1.80.0
+	github.com/valyala/fasthttp v1.81.0
 	golang.org/x/crypto v0.59.0
 )
 

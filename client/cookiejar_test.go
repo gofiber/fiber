@@ -3,10 +3,12 @@ package client
 import (
 	"bytes"
 	"fmt"
+	"math/rand/v2"
 	"net/http"
 	"net/http/cookiejar"
 	neturl "net/url"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -77,14 +79,29 @@ func clientTestCPairs(cookies []*fasthttp.Cookie) []string {
 	return pairs
 }
 
-// clientTestCReceive hands jar the Set-Cookie header of a response to a request
-// for host and path.
+// clientTestCReceive hands jar the Set-Cookie header of a plain-HTTP response to
+// a request for host and path.
 func clientTestCReceive(jar *CookieJar, host, path, setCookie string) {
 	resp := fasthttp.AcquireResponse()
 	defer fasthttp.ReleaseResponse(resp)
 
 	resp.Header.Add("Set-Cookie", setCookie)
-	jar.parseCookiesFromResp([]byte(host), []byte(path), resp)
+	jar.parseCookiesFromResp([]byte(host), []byte(path), false, resp)
+}
+
+// clientTestCReceiveURL hands jar the Set-Cookie headers of the response to a
+// request for rawURL, whose scheme tells whether the response came over https.
+func clientTestCReceiveURL(t *testing.T, jar *CookieJar, rawURL string, setCookies ...string) {
+	t.Helper()
+
+	uri := clientTestCURI(t, rawURL)
+	resp := fasthttp.AcquireResponse()
+	defer fasthttp.ReleaseResponse(resp)
+
+	for _, setCookie := range setCookies {
+		resp.Header.Add("Set-Cookie", setCookie)
+	}
+	jar.parseCookiesFromResp(uri.Host(), uri.Path(), bytes.Equal(uri.Scheme(), httpsScheme), resp)
 }
 
 // clientTestCSetByHost parses setCookie, the value of a Set-Cookie header, and
@@ -374,7 +391,7 @@ func Test_CookieJarGetFromResponse(t *testing.T) {
 	res.Header.SetCookie(clientTestCCookie(t, "kk", "vv"))
 
 	cj := &CookieJar{}
-	cj.parseCookiesFromResp(host, nil, res)
+	cj.parseCookiesFromResp(host, nil, false, res)
 
 	cookies := cj.Get(uri)
 	require.Len(t, cookies, 3)
@@ -612,7 +629,8 @@ func Test_CookieJar_ResponseDomainScoping(t *testing.T) {
 			resp := clientTestPooled(t, fasthttp.AcquireResponse, fasthttp.ReleaseResponse)
 			resp.Header.SetCookie(tc.cookie(t))
 
-			jar.parseCookiesFromResp(clientTestCURI(t, tc.origin).Host(), nil, resp)
+			origin := clientTestCURI(t, tc.origin)
+			jar.parseCookiesFromResp(origin.Host(), nil, bytes.Equal(origin.Scheme(), httpsScheme), resp)
 			tc.check(t, jar)
 		})
 	}
@@ -1069,7 +1087,8 @@ func Test_CookieJar_SetUsesURIDefaultPath(t *testing.T) {
 // Test_CookieJar_MatchesStdlibJar cross-checks storage and retrieval against
 // net/http/cookiejar, which implements RFC 6265 with the same public-suffix
 // list. It caught path-less cookies being stored at "/" instead of the
-// request's default-path.
+// request's default-path. That jar has none of the RFC 6265bis rules, so the
+// scenarios keep to what both do.
 func Test_CookieJar_MatchesStdlibJar(t *testing.T) {
 	t.Parallel()
 	type setStep struct {
@@ -1173,7 +1192,7 @@ func Test_CookieJar_MatchesStdlibJar(t *testing.T) {
 				header.Add("Set-Cookie", s.cookie)
 				std.SetCookies(u, (&http.Response{Header: header}).Cookies())
 
-				clientTestCReceive(jar, u.Host, u.Path, s.cookie)
+				clientTestCReceiveURL(t, jar, s.url, s.cookie)
 			}
 
 			for _, g := range tt.gets {
@@ -1372,6 +1391,106 @@ func Test_CookieJar_PerHostEvictionDropsLeastRecentlyWritten(t *testing.T) {
 	require.NotContains(t, names, "k1", "the least recently written cookie is the victim")
 }
 
+// Test_CookieJar_PerHostEvictionDropsSecureLast pins the eviction order of a
+// full key for a plain-HTTP response (RFC 6265bis Section 5.7): entries without
+// Secure go first, and recency decides inside each group. Any other write goes
+// by recency alone.
+func Test_CookieJar_PerHostEvictionDropsSecureLast(t *testing.T) {
+	t.Parallel()
+	const host = "example.com"
+	newest := fmt.Sprintf("c%d", maxCookiesPerHost)
+	for _, tc := range []struct {
+		name       string
+		secure     func(i int) bool // whether the i-th cookie written is Secure
+		evicted    string
+		keepSecure bool // the write comes from a plain-HTTP response
+	}{
+		{
+			name:   "the oldest without Secure, behind an older Secure one",
+			secure: func(i int) bool { return i == 0 }, evicted: "c1", keepSecure: true,
+		},
+		{
+			name:   "the only one without Secure, though the newest",
+			secure: func(i int) bool { return i != maxCookiesPerHost }, evicted: newest, keepSecure: true,
+		},
+		{
+			name:   "the oldest when all are Secure",
+			secure: func(int) bool { return true }, evicted: "c0", keepSecure: true,
+		},
+		{
+			name:   "the oldest when none is Secure",
+			secure: func(int) bool { return false }, evicted: "c0", keepSecure: true,
+		},
+		{
+			name:   "the oldest, Secure or not, for any other write",
+			secure: func(i int) bool { return i == 0 }, evicted: "c0",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			jar := clientTestCJar(t)
+			jar.hostCookies = make(map[string][]storedCookie)
+			for i := range maxCookiesPerHost + 1 {
+				sc := clientTestCStored(fmt.Sprintf("c%d", i), fasthttp.CookieExpireUnlimited, jar.nextSeqLocked())
+				sc.cookie.SetSecure(tc.secure(i))
+				jar.hostCookies[host] = append(jar.hostCookies[host], sc)
+			}
+
+			jar.trimHostCookiesLocked(host, tc.keepSecure)
+
+			require.Len(t, jar.hostCookies[host], maxCookiesPerHost)
+			for _, sc := range jar.hostCookies[host] {
+				require.NotEqual(t, tc.evicted, string(sc.cookie.Key()))
+			}
+		})
+	}
+}
+
+// Test_CookieJar_FullKeyOfSecureCookies covers the writes that go by recency
+// alone, a response over https and the application's setters: a cookie without
+// Secure is stored in a key full of Secure ones, at the cost of the least
+// recently written. A plain-HTTP response loses its own cookie there instead.
+func Test_CookieJar_FullKeyOfSecureCookies(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		from   string // URL of the response that sets the cookie, empty for the setter
+		stored bool
+	}{
+		{name: "a response over https", from: "https://example.com/", stored: true},
+		{name: "a setter", stored: true},
+		{name: "a plain-HTTP response", from: "http://example.com/"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			jar := clientTestCJar(t)
+			for i := range maxCookiesPerHost {
+				clientTestCReceiveURL(t, jar, "https://example.com/", fmt.Sprintf("s%d=1; Secure; Path=/", i))
+			}
+
+			written := jar.hostSeq["example.com"]
+
+			if tc.from == "" {
+				jar.SetKeyValue("example.com", "session", "abc")
+			} else {
+				clientTestCReceiveURL(t, jar, tc.from, "session=abc; Path=/")
+			}
+
+			pairs := clientTestCPairs(jar.Get(clientTestCURI(t, "https://example.com/")))
+			require.Len(t, pairs, maxCookiesPerHost)
+			if tc.stored {
+				require.Contains(t, pairs, "session=abc")
+				require.NotContains(t, pairs, "s0=1")
+				require.Greater(t, jar.hostSeq["example.com"], written)
+				return
+			}
+			require.NotContains(t, pairs, "session=abc")
+			require.Contains(t, pairs, "s0=1")
+			require.Equal(t, written, jar.hostSeq["example.com"], "a dropped write leaves the key's recency alone")
+		})
+	}
+}
+
 // Test_CookieJar_RelativePathUsesDefaultPath covers RFC 6265 Section 5.2.4:
 // a Path attribute that does not begin with "/" is unusable and must fall back
 // to the default-path. fasthttp's ParseBytes stores such a value verbatim, so
@@ -1504,6 +1623,442 @@ func Test_CookieJar_AttributesCookiesToRespondingHost(t *testing.T) {
 
 		require.Equal(t, map[string]string{"session": "legitimate"}, jarCookies(t, jar, "good.example"))
 	})
+}
+
+// Test_CookieJar_ResponseCookieRules covers what RFC 6265bis Section 5.7 asks of
+// a cookie a response sets: Secure needs a response over https, and a __Secure-
+// or __Host- name needs the attributes its prefix stands for.
+func Test_CookieJar_ResponseCookieRules(t *testing.T) {
+	t.Parallel()
+	const tls, plain, sibling = "https://example.com/", "http://example.com/", "https://evil.example.com/"
+	for _, tc := range []struct {
+		name      string
+		from      string // URL of the request the response answers
+		setCookie string
+		want      string // the pair sent to https://example.com/ afterwards, empty when refused
+	}{
+		{name: "Secure over https", from: tls, setCookie: "sid=1; Secure; Path=/", want: "sid=1"},
+		{name: "Secure over plain HTTP", from: plain, setCookie: "sid=1; Secure; Path=/"},
+		{name: "no Secure over plain HTTP", from: plain, setCookie: "sid=1; Path=/", want: "sid=1"},
+		{name: "__Secure- with Secure", from: tls, setCookie: "__Secure-sid=1; Secure; Path=/", want: "__Secure-sid=1"},
+		{
+			name: "__Secure- with a Domain", from: sibling,
+			setCookie: "__Secure-sid=1; Secure; Domain=example.com", want: "__Secure-sid=1",
+		},
+		{name: "__Secure- without Secure", from: tls, setCookie: "__Secure-sid=1; Path=/"},
+		{name: "__SECURE- without Secure", from: tls, setCookie: "__SECURE-sid=1; Path=/"},
+		{name: "__Secure- over plain HTTP", from: plain, setCookie: "__Secure-sid=1; Secure; Path=/"},
+		{name: "__Secure- without Secure over plain HTTP", from: plain, setCookie: "__Secure-sid=1; Path=/"},
+		{
+			name: "__Host- with Secure and Path=/", from: tls,
+			setCookie: "__Host-sid=1; Secure; Path=/", want: "__Host-sid=1",
+		},
+		{
+			name: "__Host- with an empty Domain", from: tls,
+			setCookie: "__Host-sid=1; Secure; Domain=; Path=/", want: "__Host-sid=1",
+		},
+		{
+			name: "__Host- with its host as Domain", from: tls,
+			setCookie: "__Host-sid=1; Secure; Domain=example.com; Path=/",
+		},
+		{
+			name: "__Host- with a Domain from a sibling", from: sibling,
+			setCookie: "__Host-sid=1; Secure; Domain=example.com; Path=/",
+		},
+		{
+			name: "__hOsT- with a Domain from a sibling", from: sibling,
+			setCookie: "__hOsT-sid=1; Secure; Domain=example.com; Path=/",
+		},
+		{name: "__Host- without Secure", from: tls, setCookie: "__Host-sid=1; Path=/"},
+		{name: "__Host- without a Path", from: tls, setCookie: "__Host-sid=1; Secure"},
+		{name: "__Host- with another Path", from: tls + "app", setCookie: "__Host-sid=1; Secure; Path=/app"},
+		{name: "__Host- over plain HTTP", from: plain, setCookie: "__Host-sid=1; Secure; Path=/"},
+		{name: "a prefix inside the name", from: plain, setCookie: "x__Host-sid=1; Path=/", want: "x__Host-sid=1"},
+		{
+			// Stored: only a __Host- name rules this out.
+			name: "no prefix, a Domain from a sibling", from: sibling,
+			setCookie: "sid=1; Secure; Domain=example.com", want: "sid=1",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			jar := clientTestCJar(t)
+
+			clientTestCReceiveURL(t, jar, tc.from, tc.setCookie)
+
+			if tc.want == "" {
+				require.Empty(t, jar.hostCookies)
+				return
+			}
+			require.Equal(t, []string{tc.want}, clientTestCPairs(jar.Get(clientTestCURI(t, tls))))
+		})
+	}
+}
+
+// Test_CookieJar_PlainHTTPLeavesSecureCookiesAlone covers the other half of RFC
+// 6265bis Section 5.7: a plain-HTTP response cannot set a cookie that would
+// overlay a Secure cookie the jar holds, one of the same name with a related
+// domain and a path that covers the new cookie's.
+func Test_CookieJar_PlainHTTPLeavesSecureCookiesAlone(t *testing.T) {
+	t.Parallel()
+	type step struct{ url, setCookie string }
+	held := step{"https://example.com/", "sid=tls; Secure; Path=/"}
+	for _, tc := range []struct {
+		name string
+		held step     // the Secure cookie stored first
+		then step     // the response that follows
+		at   string   // a request URL
+		want []string // the pairs the jar has for it afterwards, none when left empty
+	}{
+		{
+			name: "the same name, domain and path is refused", held: held,
+			then: step{"http://example.com/", "sid=plain; Path=/"},
+			at:   "https://example.com/", want: []string{"sid=tls"},
+		},
+		{
+			name: "a longer path is refused", held: held,
+			then: step{"http://example.com/", "sid=plain; Path=/account"},
+			at:   "https://example.com/account", want: []string{"sid=tls"},
+		},
+		{
+			name: "a parent Domain from a sibling is refused",
+			held: step{"https://app.example.com/", "sid=tls; Secure; Path=/"},
+			then: step{"http://evil.example.com/", "sid=plain; Domain=example.com; Path=/account"},
+			at:   "https://app.example.com/account", want: []string{"sid=tls"},
+		},
+		{
+			name: "a subdomain under a Secure Domain cookie is refused",
+			held: step{"https://example.com/", "sid=tls; Secure; Domain=example.com; Path=/"},
+			then: step{"http://app.example.com/", "sid=plain; Path=/account"},
+			at:   "https://app.example.com/account", want: []string{"sid=tls"},
+		},
+		{
+			name: "a deletion is refused", held: held,
+			then: step{"http://example.com/", "sid=; Max-Age=0; Path=/"},
+			at:   "https://example.com/", want: []string{"sid=tls"},
+		},
+		{
+			name: "an IP address is no exception",
+			held: step{"https://127.0.0.1/", "sid=tls; Secure; Path=/"},
+			then: step{"http://127.0.0.1/", "sid=plain; Path=/"},
+			at:   "https://127.0.0.1/", want: []string{"sid=tls"},
+		},
+		{
+			name: "a single-label host is no exception",
+			held: step{"https://localhost/", "sid=tls; Secure; Path=/"},
+			then: step{"http://localhost/", "sid=plain; Path=/"},
+			at:   "https://localhost/", want: []string{"sid=tls"},
+		},
+		{
+			name: "another name is stored", held: held,
+			then: step{"http://example.com/", "other=plain; Path=/"},
+			at:   "https://example.com/", want: []string{"sid=tls", "other=plain"},
+		},
+		{
+			name: "a path the Secure cookie does not cover is stored",
+			held: step{"https://example.com/admin", "sid=tls; Secure; Path=/admin"},
+			then: step{"http://example.com/", "sid=plain; Path=/"},
+			at:   "https://example.com/admin", want: []string{"sid=tls", "sid=plain"},
+		},
+		{
+			name: "a sibling's host-only cookie does not count",
+			held: step{"https://a.example.com/", "sid=tls; Secure; Path=/"},
+			then: step{"http://b.example.com/", "sid=plain; Path=/"},
+			at:   "http://b.example.com/", want: []string{"sid=plain"},
+		},
+		{
+			name: "another site does not count",
+			held: step{"https://example.org/", "sid=tls; Secure; Path=/"},
+			then: step{"http://example.com/", "sid=plain; Path=/"},
+			at:   "http://example.com/", want: []string{"sid=plain"},
+		},
+		{
+			// Domains are compared by name alone, as in the draft: no public suffix lookup.
+			name: "a parent domain above a public suffix counts all the same",
+			held: step{"https://amazonaws.com/", "sid=tls; Secure; Domain=amazonaws.com; Path=/"},
+			then: step{"http://tenant.execute-api.us-east-1.amazonaws.com/", "sid=plain; Path=/"},
+			at:   "http://tenant.execute-api.us-east-1.amazonaws.com/",
+		},
+		{
+			name: "a response over https replaces it, Secure or not", held: held,
+			then: step{"https://example.com/", "sid=new; Path=/"},
+			at:   "https://example.com/", want: []string{"sid=new"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			jar := clientTestCJar(t)
+
+			clientTestCReceiveURL(t, jar, tc.held.url, tc.held.setCookie)
+			clientTestCReceiveURL(t, jar, tc.then.url, tc.then.setCookie)
+
+			got := clientTestCPairs(jar.Get(clientTestCURI(t, tc.at)))
+			if len(tc.want) == 0 {
+				require.Empty(t, got)
+				return
+			}
+			require.Equal(t, tc.want, got)
+		})
+	}
+
+	t.Run("a Secure cookie that has expired does not count", func(t *testing.T) {
+		t.Parallel()
+		jar := clientTestCJar(t)
+
+		clientTestCReceiveURL(t, jar, held.url, "sid=tls; Secure; Path=/account")
+		jar.hostCookies["example.com"][0].cookie.SetExpire(time.Now().Add(-time.Hour))
+		clientTestCReceiveURL(t, jar, "http://example.com/", "sid=plain; Path=/account/x")
+
+		got := clientTestCPairs(jar.Get(clientTestCURI(t, "https://example.com/account/x")))
+		require.Equal(t, []string{"sid=plain"}, got)
+	})
+
+	t.Run("a Secure cookie the application stored counts as well", func(t *testing.T) {
+		t.Parallel()
+		jar := clientTestCJar(t)
+		c := clientTestCCookie(t, "sid", "app")
+		c.SetSecure(true)
+		c.SetPath("/")
+		jar.Set(clientTestCURI(t, held.url), c)
+
+		clientTestCReceiveURL(t, jar, "http://example.com/", "sid=plain; Path=/")
+
+		require.Equal(t, []string{"sid=app"}, clientTestCPairs(jar.Get(clientTestCURI(t, held.url))))
+	})
+
+	// The guard collected for one domain serves narrower ones and is collected again for a wider one.
+	for _, tc := range []struct {
+		name  string
+		held  step
+		lines []string // the Set-Cookie lines of one response from http://app.example.com/
+		want  []string // the pairs a request to https://app.example.com/ carries afterwards
+	}{
+		{
+			name:  "a wider Domain after a host-only cookie in one response",
+			held:  step{"https://other.example.com/", "sid=tls; Secure; Path=/"},
+			lines: []string{"first=1; Path=/", "sid=plain; Domain=example.com; Path=/"},
+			want:  []string{"first=1"},
+		},
+		{
+			name:  "a host-only cookie after a wider Domain in one response",
+			held:  step{"https://example.com/", "sid=tls; Secure; Domain=example.com; Path=/"},
+			lines: []string{"first=1; Domain=example.com; Path=/", "sid=plain; Path=/"},
+			want:  []string{"sid=tls", "first=1"},
+		},
+		{
+			// The wider guard holds the sibling's key, which the host-only cookie is still not checked against.
+			name:  "a sibling's Secure cookie does not count after a wider Domain in one response",
+			held:  step{"https://other.example.com/", "sid=tls; Secure; Path=/"},
+			lines: []string{"first=1; Domain=example.com; Path=/", "sid=plain; Path=/"},
+			want:  []string{"first=1", "sid=plain"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			jar := clientTestCJar(t)
+
+			clientTestCReceiveURL(t, jar, tc.held.url, tc.held.setCookie)
+			clientTestCReceiveURL(t, jar, "http://app.example.com/", tc.lines...)
+
+			require.Equal(t, tc.want, clientTestCPairs(jar.Get(clientTestCURI(t, "https://app.example.com/"))))
+		})
+	}
+}
+
+// Test_CookieJar_PlainHTTPDoesNotEvictSecureCookies covers the way around that
+// rule: a plain-HTTP response that fills the key until the Secure cookie is
+// evicted, and then sets the cookie that was refused.
+func Test_CookieJar_PlainHTTPDoesNotEvictSecureCookies(t *testing.T) {
+	t.Parallel()
+	jar := clientTestCJar(t)
+	clientTestCReceiveURL(t, jar, "https://example.com/", "sid=tls; Secure; Path=/")
+
+	lines := make([]string, 0, maxCookiesPerHost*2+1)
+	for i := range maxCookiesPerHost * 2 {
+		lines = append(lines, fmt.Sprintf("filler%d=x; Path=/", i))
+	}
+	clientTestCReceiveURL(t, jar, "http://example.com/", append(lines, "sid=plain; Path=/")...)
+
+	require.Len(t, jar.hostCookies["example.com"], maxCookiesPerHost)
+	pairs := clientTestCPairs(jar.Get(clientTestCURI(t, "https://example.com/")))
+	require.Contains(t, pairs, "sid=tls")
+	require.NotContains(t, pairs, "sid=plain")
+}
+
+// Test_CookieJar_PlainHTTPDoesNotEvictSecureKeys covers the same way around through the key limit: a
+// plain-HTTP response that needs a new key in a full jar evicts no key that holds a Secure cookie.
+func Test_CookieJar_PlainHTTPDoesNotEvictSecureKeys(t *testing.T) {
+	t.Parallel()
+	const bank = "bank.example.com/"
+	for _, tc := range []struct {
+		name       string
+		from       string   // scheme of the response from bank that needs a new key in the full jar
+		want       []string // the pairs a request to bank over https carries afterwards
+		fillSecure bool     // whether the keys written after bank's hold a Secure cookie as well
+	}{
+		{
+			name: "a key without Secure goes in its place", from: "http",
+			want: []string{"sid=tls", "filler=1", "more=1", "own=1"},
+		},
+		{
+			// The cookies for the new key are dropped; the one for a key the jar holds is stored all the same.
+			name: "no key goes when each holds a Secure cookie", from: "http",
+			want: []string{"sid=tls", "own=1"}, fillSecure: true,
+		},
+		{
+			name: "a response over https evicts the key least recently written", from: "https",
+			want: []string{"filler=1", "more=1", "sid=new", "own=1"}, fillSecure: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			jar := clientTestCJar(t)
+			clientTestCReceiveURL(t, jar, "https://"+bank, "sid=tls; Secure; Path=/")
+			scheme, fill := "http", "x=1; Path=/"
+			if tc.fillSecure {
+				scheme, fill = "https", "x=1; Secure; Path=/"
+			}
+			for i := range maxCookieJarHosts - 1 {
+				clientTestCReceiveURL(t, jar, fmt.Sprintf("%s://h%d.example.org/", scheme, i), fill)
+			}
+
+			clientTestCReceiveURL(t, jar, tc.from+"://"+bank,
+				"filler=1; Domain=example.com; Path=/", "more=1; Domain=example.com; Path=/",
+				"sid=new; Path=/", "own=1; Path=/")
+
+			require.Len(t, jar.hostCookies, maxCookieJarHosts)
+			require.Equal(t, tc.want, clientTestCPairs(jar.Get(clientTestCURI(t, "https://"+bank))))
+		})
+	}
+}
+
+// Test_CookieJar_OneResponseJudgesEachCookieAlone checks the guard a plain-HTTP
+// response collects once and reuses against collecting it anew for each cookie:
+// its Set-Cookie lines must end up as if each had come in a response of its
+// own. The names include an IP address and names that end in one, which
+// domainMatch does not take for a parent.
+func Test_CookieJar_OneResponseJudgesEachCookieAlone(t *testing.T) {
+	t.Parallel()
+	hosts := []string{
+		"example.com", "app.example.com", "a.app.example.com", "other.example.com", "1.2.3.4", "node.1.2.3.4", "2.3.4",
+	}
+	paths := []string{"/", "/p", "/p/q"}
+	// domainAttr returns a Domain attribute for one of host's own suffixes, or none.
+	domainAttr := func(rng *rand.Rand, host string) string {
+		labels := strings.Split(host, ".")
+		if skip := rng.IntN(len(labels) + 1); skip < len(labels) {
+			return "; Domain=" + strings.Join(labels[skip:], ".")
+		}
+		return ""
+	}
+	dump := func(jar *CookieJar) []string {
+		var out []string
+		for key, cookies := range jar.hostCookies {
+			for _, sc := range cookies {
+				c := sc.cookie
+				out = append(out,
+					fmt.Sprintf("%s %s=%s %s %t %t", key, c.Key(), c.Value(), c.Path(), c.Secure(), sc.isHostOnly))
+			}
+		}
+		sort.Strings(out)
+		return out
+	}
+
+	type held struct{ host, setCookie string }
+	type scenario struct {
+		host  string   // answers over plain HTTP
+		held  []held   // the Secure cookies stored over https beforehand
+		lines []string // the Set-Cookie lines of the plain-HTTP response
+	}
+	scenarios := []scenario{{
+		host:  "node.1.2.3.4",
+		held:  []held{{"1.2.3.4", "sid=tls; Secure; Path=/p"}},
+		lines: []string{"first=1; Domain=2.3.4; Path=/p", "sid=plain; Path=/p"},
+	}}
+	rng := rand.New(rand.NewPCG(1, 2))
+	for range 400 {
+		sc := scenario{host: hosts[rng.IntN(len(hosts))]}
+		for _, h := range hosts {
+			if rng.IntN(3) == 0 {
+				sc.held = append(sc.held, held{h, "sid=tls; Secure; Path=/p" + domainAttr(rng, h)})
+			}
+		}
+		for i := range 2 + rng.IntN(4) {
+			name := []string{"sid", "other"}[rng.IntN(2)]
+			path := paths[rng.IntN(len(paths))]
+			sc.lines = append(sc.lines, fmt.Sprintf("%s=plain%d; Path=%s%s", name, i, path, domainAttr(rng, sc.host)))
+		}
+		scenarios = append(scenarios, sc)
+	}
+
+	for _, sc := range scenarios {
+		together, apart := &CookieJar{}, &CookieJar{}
+		for _, jar := range []*CookieJar{together, apart} {
+			for _, h := range sc.held {
+				clientTestCReceiveURL(t, jar, "https://"+h.host+"/", h.setCookie)
+			}
+		}
+
+		clientTestCReceiveURL(t, together, "http://"+sc.host+"/", sc.lines...)
+		for _, line := range sc.lines {
+			clientTestCReceiveURL(t, apart, "http://"+sc.host+"/", line)
+		}
+
+		require.Equal(t, dump(apart), dump(together), "host %s, held %q, lines %q", sc.host, sc.held, sc.lines)
+	}
+}
+
+// Test_CookieJar_FollowsTheSchemeThatAnswered checks that the jar goes by the
+// scheme of the hop that answered, not of the URL a redirect chain started at.
+func Test_CookieJar_FollowsTheSchemeThatAnswered(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		asked    string // the URL the caller requests
+		answered string // the URL of the hop that answers after a redirect, empty without one
+		stored   bool
+	}{
+		{name: "https", asked: "https://example.com/", stored: true},
+		{name: "https in another case", asked: "hTTpS://example.com/", stored: true},
+		{name: "plain HTTP", asked: "http://example.com/"},
+		{
+			name:  "plain HTTP redirected to https",
+			asked: "http://example.com/", answered: "https://example.com/in", stored: true,
+		},
+		{name: "https answered over plain HTTP", asked: "https://example.com/", answered: "http://example.com/in"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			jar := clientTestCJar(t)
+			client := New().SetCookieJar(jar)
+			client.transport = &clientTestCStubTransport{
+				do: func(_ *fasthttp.Request, resp *fasthttp.Response) error {
+					resp.Header.Add("Set-Cookie", "sid=1; Secure; Path=/")
+					return nil
+				},
+				redirects: func(req *fasthttp.Request, resp *fasthttp.Response, _ *redirectOptions) error {
+					req.SetRequestURI(tc.answered)
+					resp.Header.Add("Set-Cookie", "sid=1; Secure; Path=/")
+					return nil
+				},
+			}
+
+			cfg := Config{}
+			if tc.answered != "" {
+				cfg.MaxRedirects = 1
+			}
+			resp, err := client.Get(tc.asked, cfg)
+			require.NoError(t, err)
+			resp.Close()
+
+			pairs := clientTestCPairs(jar.Get(clientTestCURI(t, "https://example.com/")))
+			if tc.stored {
+				require.Equal(t, []string{"sid=1"}, pairs)
+			} else {
+				require.Empty(t, pairs)
+			}
+		})
+	}
 }
 
 func Test_CookieJar_CookieName(t *testing.T) {

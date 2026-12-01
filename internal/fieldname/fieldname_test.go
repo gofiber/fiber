@@ -457,6 +457,20 @@ func Test_Detach(t *testing.T) {
 		})
 	}
 
+	t.Run("old buffers stay out of the pool", func(t *testing.T) {
+		t.Parallel()
+		// A pooled spare hands each request's old buffers to the next Detach; 16 rounds outlast -race dropping Puts.
+		held := make([][]byte, 16)
+		for i := range held {
+			req := readRequest(t, fmt.Sprintf("GET / HTTP/1.1\r\nHost: app.example\r\nX-Role: %02d\r\n\r\n", i), true)
+			held[i] = req.Header.Peek("X-Role")
+			Detach(&req.Header)
+		}
+		for i, v := range held {
+			require.Equal(t, fmt.Sprintf("%02d", i), string(v))
+		}
+	})
+
 	t.Run("special headers stay disabled", func(t *testing.T) {
 		t.Parallel()
 		req := readRequest(t, raw, true)
@@ -521,12 +535,12 @@ func Test_KeepReceivedOrder(t *testing.T) {
 		require.Equal(t, []string{"client, 6.6.6.6", "proxy"}, lines(h, "X-Forwarded-For", true))
 	})
 
-	// fasthttp ends the header at a bare LF when the body, read along with it, holds a CRLFCRLF.
-	t.Run("folded in a block ending in a bare LF", func(t *testing.T) {
+	// fasthttp keeps bare LF line endings raw; since 1.81 the block itself must end in CRLFCRLF.
+	t.Run("folded with bare LF line endings", func(t *testing.T) {
 		t.Parallel()
 		h := readRequestHeader(t, "POST / HTTP/1.1\nHost: app.example\nX-Junk: 1\nX-Note: a\n b\nX-Forwarded-For: client\n"+
-			"Content-Length: 4\n\n\r\n\r\n", true)
-		require.True(t, bytes.HasSuffix(h.RawHeaders(), []byte("4\n\n")))
+			"Content-Length: 4\r\n\r\n", true)
+		require.True(t, bytes.Contains(h.RawHeaders(), []byte("X-Note: a\n b\n")))
 		h.Add("X-Forwarded-For", "app")
 		Del(h, "X-Junk", true)
 		require.Equal(t, []string{"app", "client"}, lines(h, "X-Forwarded-For", true))
@@ -626,10 +640,10 @@ func Test_ReceivedOrder(t *testing.T) {
 		require.Equal(t, []string{"client, 6.6.6.6", "proxy"}, read(h, h.RawHeaders()))
 	})
 
-	t.Run("folded in a block ending in a bare LF", func(t *testing.T) {
+	t.Run("folded with bare LF line endings", func(t *testing.T) {
 		t.Parallel()
 		h := readRequestHeader(t, "POST / HTTP/1.1\nHost: app.example\nX-Junk: 1\nX-Note: a\n b\nX-Forwarded-For: client,\n\t6.6.6.6 \n"+
-			"X-Forwarded-For: proxy\nContent-Length: 4\n\n\r\n\r\n", true)
+			"X-Forwarded-For: proxy\nContent-Length: 4\r\n\r\n", true)
 		h.Add("X-Forwarded-For", "app")
 		Del(h, "X-Junk", true)
 		require.Equal(t, []string{"client, 6.6.6.6", "proxy", "app"}, read(h, h.RawHeaders()))

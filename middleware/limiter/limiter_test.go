@@ -1,10 +1,12 @@
 package limiter
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
@@ -279,6 +281,30 @@ func Test_Limiter_TimedOutRequest(t *testing.T) {
 			require.Equal(t, "1", string(fctx.Response.Header.Peek("X-Handler")))
 			require.Empty(t, fctx.Response.Header.Peek(xRateLimitLimit), "the limiter wrote to the timed-out handler's response")
 		})
+	}
+}
+
+// A request timeout.New gave up on is judged by the timeout response, not by the hijack its abandoned handler left
+// on the context, which fasthttp never runs.
+func Test_Limiter_TimedOutHijack(t *testing.T) {
+	t.Parallel()
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	app := fiber.New()
+	app.Use(New(Config{Max: 1, Expiration: time.Minute, SkipFailedRequests: true}))
+	app.Get("/", timeout.New(func(c fiber.Ctx) error {
+		c.RequestCtx().HijackSetNoResponse(true)
+		c.Hijack(func(net.Conn) {})
+		<-release
+		return nil
+	}, timeout.Config{Timeout: 10 * time.Millisecond}))
+
+	for range 2 {
+		fctx := limiterTestRequestCtx()
+		app.Handler()(fctx)
+		resp := fctx.LastTimeoutErrorResponse()
+		require.NotNil(t, resp, "the timed-out request kept its hit")
+		require.Equal(t, fiber.StatusServiceUnavailable, resp.StatusCode())
 	}
 }
 
@@ -2206,5 +2232,37 @@ func Test_Limiter_UnsentRequestIsCounted(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+// A hijack counts by the final response sent before it, which is the error's when the handler returns one; after a
+// 101 upgrade it keeps its hit, as an unsent request.
+func Test_Limiter_HijackedRequest(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		err                  error
+		name                 string
+		status, sent, second int
+	}{
+		{name: "final", status: fiber.StatusOK, second: fiber.StatusOK},
+		{name: "upgrade", status: fiber.StatusSwitchingProtocols, second: fiber.StatusTooManyRequests},
+		{
+			name: "upgrade then error", status: fiber.StatusSwitchingProtocols, err: errors.New("boom"),
+			sent: fiber.StatusInternalServerError, second: fiber.StatusInternalServerError,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Use(New(Config{Max: 1, Expiration: time.Minute, SkipSuccessfulRequests: true, SkipFailedRequests: true}))
+			app.Get("/", func(c fiber.Ctx) error {
+				c.Hijack(func(net.Conn) {})
+				c.Status(tc.status)
+				return tc.err
+			})
+
+			apptest.Expect(t, app, "/", cmp.Or(tc.sent, tc.status))
+			apptest.Expect(t, app, "/", tc.second)
+		})
 	}
 }
