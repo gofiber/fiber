@@ -7,29 +7,44 @@
 package filestream
 
 import (
+	"io"
+	"reflect"
+
 	"github.com/valyala/fasthttp"
 )
 
-// served is the value stored under a stream that Mark recorded. It is no io.Closer: fasthttp closes
-// such user values when it resets the request, and the response closes the stream already.
-type served struct{}
+// key is the user value under which Serve records the stream the file server set.
+type key struct{}
 
-// Mark records the body stream of the response on ctx, if it has one, as one the file server set.
-// Call it right after the file server ran.
-func Mark(ctx *fasthttp.RequestCtx) {
-	if stream := ctx.Response.BodyStream(); stream != nil {
-		// The stream itself is the key, so a stream set in its place later is not taken for it.
-		ctx.SetUserValue(stream, served{})
-	}
+// served holds that stream. It is no io.Closer: fasthttp closes such user values when it resets the
+// request, and the response closes the stream already.
+type served struct {
+	stream io.Reader
 }
 
-// Marked reports whether the response on ctx is streamed from a file the file server opened, as Mark
+// Serve runs the file server handler on ctx and records the body stream it set, if it set one.
+//
+// A stream already on the response when the file is missing, or when the server only redirects, is left
+// in place by the server and is not recorded: a handler set it. Neither is a stream of a type that cannot
+// be compared, which the file server never sets, so that comparing it can never panic.
+func Serve(ctx *fasthttp.RequestCtx, handler fasthttp.RequestHandler) {
+	before := ctx.Response.BodyStream()
+	handler(ctx)
+	stream := ctx.Response.BodyStream()
+	if stream == nil || !reflect.TypeOf(stream).Comparable() || stream == before {
+		return
+	}
+	ctx.SetUserValue(key{}, served{stream: stream})
+}
+
+// Marked reports whether the response on ctx is streamed from a file the file server opened, as Serve
 // recorded it. A stream that replaced that one, or wraps it, is not.
 func Marked(ctx *fasthttp.RequestCtx) bool {
 	stream := ctx.Response.BodyStream()
 	if stream == nil {
 		return false
 	}
-	_, ok := ctx.UserValue(stream).(served)
-	return ok
+	// The recorded stream is of a comparable type, so this compares without a panic.
+	s, ok := ctx.UserValue(key{}).(served)
+	return ok && s.stream == stream
 }

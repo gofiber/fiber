@@ -1177,6 +1177,7 @@ func Test_Session_Middleware_FileResponseGoesBackToThePool(t *testing.T) {
 	for _, tc := range []struct {
 		route    func(app *fiber.App)
 		name     string
+		status   int
 		outlives bool
 	}{
 		{name: "SendString", route: func(app *fiber.App) {
@@ -1196,9 +1197,35 @@ func Test_Session_Middleware_FileResponseGoesBackToThePool(t *testing.T) {
 		}},
 		{name: "SendStreamWriter after SendFile", outlives: true, route: func(app *fiber.App) {
 			app.Get("/", func(c fiber.Ctx) error {
-				require.NoError(t, c.SendFile(file))
+				if err := c.SendFile(file); err != nil {
+					return err
+				}
 				return c.SendStreamWriter(func(w *bufio.Writer) { _, _ = w.WriteString("body") }) //nolint:errcheck // a test
 			})
+		}},
+		{name: "SendStreamWriter before a missing SendFile", status: fiber.StatusNotFound, outlives: true, route: func(app *fiber.App) {
+			app.Get("/", func(c fiber.Ctx) error {
+				if err := c.SendStreamWriter(func(w *bufio.Writer) { _, _ = w.WriteString("body") }); err != nil { //nolint:errcheck // a test
+					return err
+				}
+				// The file server leaves the stream in place and only sets the 404; the handler goes on.
+				if err := c.SendFile("missing.html"); !errors.Is(err, fiber.ErrNotFound) {
+					return fmt.Errorf("SendFile of a missing file: %w", err)
+				}
+				return nil
+			})
+		}},
+		{name: "SendStreamWriter before a static miss", status: fiber.StatusNotFound, outlives: true, route: func(app *fiber.App) {
+			app.Use(func(c fiber.Ctx) error {
+				if err := c.SendStreamWriter(func(w *bufio.Writer) { _, _ = w.WriteString("body") }); err != nil { //nolint:errcheck // a test
+					return err
+				}
+				return c.Next()
+			})
+			app.Get("/*", static.New("missing", static.Config{NotFoundHandler: func(c fiber.Ctx) error {
+				c.Status(fiber.StatusNotFound)
+				return nil
+			}}))
 		}},
 		{name: "net/http handler that flushed", outlives: true, route: func(app *fiber.App) {
 			app.Get("/", adaptor.HTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -1222,7 +1249,11 @@ func Test_Session_Middleware_FileResponseGoesBackToThePool(t *testing.T) {
 			})
 			tc.route(app)
 
-			apptest.Expect(t, app, "/", fiber.StatusOK)
+			status := tc.status
+			if status == 0 {
+				status = fiber.StatusOK
+			}
+			apptest.Expect(t, app, "/", status)
 			require.Equal(t, tc.outlives, outlives.Load())
 		})
 	}

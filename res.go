@@ -1462,8 +1462,7 @@ func (r *DefaultRes) SendFile(file string, config ...SendFile) error {
 	}
 
 	// Serve file
-	fsHandler(r.c.fasthttp)
-	filestream.Mark(r.c.fasthttp)
+	filestream.Serve(r.c.fasthttp, fsHandler)
 
 	// Get the status code which is set by fasthttp
 	fsStatus := response.StatusCode()
