@@ -81,19 +81,13 @@ app.Use(cache.New(cache.Config{
     },
     Expiration: 30 * time.Minute,
     DisableCacheControl: true,
-    // A Config without MaxBytes has no size limit, and every distinct URL a
-    // client sends adds an entry
-    MaxBytes: 1 << 20, // 1 MB, as cache.New() without a Config
 }))
 ```
-
-The other examples on this page show only the fields they are about; give your own `Config` a `MaxBytes` as well.
 
 Customize expiration and cache key behavior:
 
 ```go
 app.Use(cache.New(cache.Config{
-    MaxBytes: 1 << 20, // 1 MB
     ExpirationGenerator: func(c fiber.Ctx, cfg *cache.Config) time.Duration {
         newCacheTime, _ := strconv.Atoi(c.GetRespHeader("Cache-Time", "600"))
         return time.Second * time.Duration(newCacheTime)
