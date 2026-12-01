@@ -11,6 +11,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/ctxlocal"
+	"github.com/gofiber/fiber/v3/internal/filestream"
 	"github.com/gofiber/fiber/v3/internal/personalheader"
 	"github.com/gofiber/fiber/v3/internal/redact"
 	"github.com/gofiber/fiber/v3/middleware/logger"
@@ -197,6 +198,7 @@ func (m *Middleware) serve(c fiber.Ctx, cfg *Config) error {
 	finished := false
 	defer m.endIfUnwound(&finished, c)
 
+	filestream.Watch(c.RequestCtx())
 	stackErr := c.Next()
 
 	// A handler timeout.New gave up on may still use m: neither save nor pool it or its session,
@@ -446,9 +448,14 @@ func releaseMiddleware(m *Middleware) {
 // abandoned the request (sse, a timeout), a response written from a stream, as
 // SendStreamWriter and a net/http handler that flushed do, and a connection that
 // was hijacked. The framework runs such code, so the handlers cannot be told to
-// wait for it.
+// wait for it. A SendStreamWriter callback counts even once another body replaced
+// its stream. A file that SendFile or the static middleware streams from the OS
+// file system is read by the file server alone, see filestream.Serve.
 func outlivesHandlers(c fiber.Ctx) bool {
-	return c.IsAbandoned() || c.Response().IsBodyStream() || c.RequestCtx().Hijacked()
+	if c.IsAbandoned() || c.RequestCtx().Hijacked() || filestream.WriterStarted(c.RequestCtx()) {
+		return true
+	}
+	return c.Response().IsBodyStream() && !filestream.Marked(c.RequestCtx())
 }
 
 // FromContext returns the Middleware from the Fiber context.

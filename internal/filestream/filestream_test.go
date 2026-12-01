@@ -1,0 +1,129 @@
+package filestream
+
+import (
+	"bufio"
+	"io"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+	"github.com/valyala/fasthttp"
+)
+
+// closeCounter is a stream that counts how often it was closed.
+type closeCounter struct {
+	io.Reader
+	closed int
+}
+
+func (c *closeCounter) Close() error {
+	c.closed++
+	return nil
+}
+
+// sliceReader is a stream of a type that cannot be compared: comparing two of them panics.
+type sliceReader []byte
+
+func (sliceReader) Read([]byte) (int, error) { return 0, io.EOF }
+
+// serveFile stands for the file server sending a file.
+func serveFile(ctx *fasthttp.RequestCtx) {
+	ctx.Response.SetBodyStream(strings.NewReader("file"), -1)
+}
+
+// miss stands for the file server not finding the file: it sets the status and leaves the body alone.
+func miss(ctx *fasthttp.RequestCtx) {
+	ctx.Response.SetStatusCode(fasthttp.StatusNotFound)
+}
+
+func Test_Marked(t *testing.T) {
+	t.Parallel()
+	writer := func(w *bufio.Writer) { _, _ = w.WriteString("body") } //nolint:errcheck // a test
+	for _, tc := range []struct {
+		build     func(ctx *fasthttp.RequestCtx)
+		name      string
+		marked    bool
+		unwatched bool
+	}{
+		{name: "no stream", build: func(ctx *fasthttp.RequestCtx) { Serve(ctx, miss) }},
+		{name: "body, no stream", build: func(ctx *fasthttp.RequestCtx) {
+			Serve(ctx, func(ctx *fasthttp.RequestCtx) { ctx.Response.SetBodyString("body") })
+		}},
+		{name: "stream not marked", build: func(ctx *fasthttp.RequestCtx) {
+			ctx.Response.SetBodyStream(strings.NewReader("body"), -1)
+		}},
+		{name: "marked stream", marked: true, build: func(ctx *fasthttp.RequestCtx) {
+			Serve(ctx, serveFile)
+		}},
+		{name: "stream not watched", unwatched: true, build: func(ctx *fasthttp.RequestCtx) { Serve(ctx, serveFile) }},
+		{name: "file that replaced a handler's stream", build: func(ctx *fasthttp.RequestCtx) {
+			ctx.Response.SetBodyStreamWriter(writer)
+			Serve(ctx, serveFile)
+		}},
+		{name: "pooled reader back after a handler's stream", build: func(ctx *fasthttp.RequestCtx) {
+			file := strings.NewReader("file")
+			serve := func(ctx *fasthttp.RequestCtx) { ctx.Response.SetBodyStream(file, -1) }
+			Serve(ctx, serve)
+			ctx.Response.SetBodyStreamWriter(writer)
+			Serve(ctx, serve)
+		}},
+		{name: "file that replaced a marked one", marked: true, build: func(ctx *fasthttp.RequestCtx) {
+			Serve(ctx, serveFile)
+			Serve(ctx, serveFile)
+		}},
+		{name: "handler's stream left in place by a miss", build: func(ctx *fasthttp.RequestCtx) {
+			ctx.Response.SetBodyStreamWriter(writer)
+			Serve(ctx, miss)
+		}},
+		{name: "marked stream left in place by a miss", marked: true, build: func(ctx *fasthttp.RequestCtx) {
+			Serve(ctx, serveFile)
+			Serve(ctx, miss)
+		}},
+		{name: "incomparable stream left in place by a miss", build: func(ctx *fasthttp.RequestCtx) {
+			ctx.Response.SetBodyStream(sliceReader("body"), -1)
+			Serve(ctx, miss)
+		}},
+		{name: "wrapped incomparable stream left in place by a miss", build: func(ctx *fasthttp.RequestCtx) {
+			ctx.Response.SetBodyStream(struct{ io.Reader }{sliceReader("body")}, -1)
+			Serve(ctx, miss)
+		}},
+		{name: "incomparable stream that replaced a marked one", build: func(ctx *fasthttp.RequestCtx) {
+			Serve(ctx, serveFile)
+			ctx.Response.SetBodyStream(sliceReader("body"), -1)
+		}},
+		{name: "stream that replaced a marked one", build: func(ctx *fasthttp.RequestCtx) {
+			Serve(ctx, serveFile)
+			ctx.Response.SetBodyStreamWriter(writer)
+		}},
+		{name: "marked stream replaced by a body", build: func(ctx *fasthttp.RequestCtx) {
+			Serve(ctx, serveFile)
+			ctx.Response.SetBodyString("body")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var ctx fasthttp.RequestCtx
+			if !tc.unwatched {
+				Watch(&ctx)
+			}
+			tc.build(&ctx)
+			require.Equal(t, tc.marked, Marked(&ctx))
+		})
+	}
+}
+
+// The mark stays in the user values until the request is reset, which closes the io.Closer values: the
+// stream, which the response closes, must not be closed a second time there.
+func Test_Mark_ResetDoesNotCloseTheStream(t *testing.T) {
+	t.Parallel()
+	var ctx fasthttp.RequestCtx
+	stream := &closeCounter{Reader: strings.NewReader("file")}
+	Watch(&ctx)
+	Serve(&ctx, func(ctx *fasthttp.RequestCtx) { ctx.Response.SetBodyStream(stream, -1) })
+	require.True(t, Marked(&ctx))
+
+	ctx.ResetUserValues()
+	require.Zero(t, stream.closed)
+	require.NoError(t, ctx.Response.CloseBodyStream())
+	require.Equal(t, 1, stream.closed)
+}

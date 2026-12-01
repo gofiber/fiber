@@ -20,6 +20,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/byterange"
 	internalcookie "github.com/gofiber/fiber/v3/internal/cookie"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
+	"github.com/gofiber/fiber/v3/internal/filestream"
 	"github.com/gofiber/fiber/v3/internal/headerlist"
 	"github.com/gofiber/fiber/v3/internal/quotedstring"
 	"github.com/gofiber/fiber/v3/internal/unsent"
@@ -1460,8 +1461,12 @@ func (r *DefaultRes) SendFile(file string, config ...SendFile) error {
 		}()
 	}
 
-	// Serve file
-	fsHandler(r.c.fasthttp)
+	// Serve file; a caller's fs.FS runs its code while the response is written
+	if cfg.FS == nil {
+		filestream.Serve(r.c.fasthttp, fsHandler)
+	} else {
+		fsHandler(r.c.fasthttp)
+	}
 
 	// Get the status code which is set by fasthttp
 	fsStatus := response.StatusCode()
@@ -1570,6 +1575,7 @@ func (r *DefaultRes) SendStream(stream io.Reader, size ...int) error {
 
 // SendStreamWriter sets response body stream writer
 func (r *DefaultRes) SendStreamWriter(streamWriter func(*bufio.Writer)) error {
+	filestream.StartWriter(r.c.fasthttp)
 	r.c.fasthttp.Response.SetBodyStreamWriter(fasthttp.StreamWriter(streamWriter))
 
 	return nil
