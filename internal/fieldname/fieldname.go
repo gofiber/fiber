@@ -139,15 +139,12 @@ func hasKey(keys [][]byte, key []byte) bool {
 }
 
 // Detach moves h into buffers of its own and leaves the old ones to the values read so far: fasthttp writes a line
-// added after a Del or a cookie parse into the taken line's buffers. Bridge until valyala/fasthttp#2615 swaps headers.
+// added after a Del or a cookie parse into the taken line's buffers.
 func Detach(h *fasthttp.RequestHeader) {
-	tmp := fasthttp.AcquireRequest()
-	defer fasthttp.ReleaseRequest(tmp)
-	h.CopyTo(&tmp.Header)
-	disabled := h.EnableSpecialHeader() // CopyTo leaves the setting out
-	*h = fasthttp.RequestHeader{}
-	tmp.Header.CopyTo(h)
-	if disabled {
+	var old fasthttp.RequestHeader // not pooled: the values read so far view its buffers
+	h.Swap(&old)
+	old.CopyTo(h)
+	if old.EnableSpecialHeader() { // CopyTo leaves the setting out
 		h.DisableSpecialHeader()
 	}
 }

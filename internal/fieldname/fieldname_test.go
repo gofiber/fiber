@@ -457,6 +457,20 @@ func Test_Detach(t *testing.T) {
 		})
 	}
 
+	t.Run("old buffers stay out of the pool", func(t *testing.T) {
+		t.Parallel()
+		// A pooled spare hands each request's old buffers to the next Detach; 16 rounds outlast -race dropping Puts.
+		held := make([][]byte, 16)
+		for i := range held {
+			req := readRequest(t, fmt.Sprintf("GET / HTTP/1.1\r\nHost: app.example\r\nX-Role: %02d\r\n\r\n", i), true)
+			held[i] = req.Header.Peek("X-Role")
+			Detach(&req.Header)
+		}
+		for i, v := range held {
+			require.Equal(t, fmt.Sprintf("%02d", i), string(v))
+		}
+	})
+
 	t.Run("special headers stay disabled", func(t *testing.T) {
 		t.Parallel()
 		req := readRequest(t, raw, true)

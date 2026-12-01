@@ -1099,7 +1099,9 @@ With `EnableSplittingOnParsers`, a value whose key is longer than 1,024 bytes is
 
 `Bind().Form`, `Bind().Body` and `Bind().All` read a `Content-Type` with a tab before its parameters, such as `multipart/form-data<TAB>; boundary=x`, as the form readers do; a multipart form sent that way used to bind nothing.
 
-`Bind().Cookie` binds the first value of a repeated cookie name, the one `c.Cookies` returns, instead of the last. A slice field gets the elements of that cookie only. [Learn more](./api/bind.md#cookie).
+`Bind().Cookie` and `Bind().All` bind a tagged field from the cookie `c.Cookies` returns for its tag: the first value of a repeated name instead of the last, and only the exact spelling. A cookie that matches the tag only ignoring case, or reaches a promoted field through its embedded struct (`Auth.token`), is no longer bound (with `IgnoreUnknownKeys` off it fails the bind as an unknown key), and the dotted name of a nested field (`auth.token`, `items.0.token`) has to spell every tag as written, with an index in plain digits. A slice field gets the elements of that one cookie. [Learn more](./api/bind.md#cookie).
+
+A multipart form is bound in the sorted order of its part names, so the same part wins on every bind: of the names that give one key (`user.role` and `user[role]`) a field takes the last one's value, a file field the first one's file and a slice those of all, and of the keys that address one field (`role` and `Role`) the one whose first name sorts last wins, of two file keys the one that sorts last (`user.avatar` over `user[Avatar]`, whose key is `user.Avatar`). It used to depend on map order and could differ between two binds of one request. [Learn more](./api/bind.md#form).
 
 <details>
 <summary>Example</summary>
@@ -1788,7 +1790,7 @@ An IPv6 host matches in any spelling, in `TrustedOrigins`, in the `Origin` and `
 
 ### Idempotency
 
-A request whose handler closes the connection with `c.Drop()`, or hijacks it, is no longer stored as the empty `200` left on the context, so the retry with its key runs the handler. That includes a hijack fasthttp sent the response before, since it does not report which one it was.
+A request whose handler closes the connection with `c.Drop()`, or hijacks it, is no longer stored as the empty `200` left on the context, so the retry with its key runs the handler. That includes a hijack fasthttp sent the response before, since what the hijack handler writes after it is not part of that response.
 
 Unchanged response header lines from middleware registered before idempotency are no longer stored. CORS and request ID middleware registered there produce fresh values on each request without cached copies being appended. Headers added or changed downstream still replay, including those from route-level CORS. Existing cache entries keep their previously stored headers until expiration; this change does not invalidate idempotency keys. See [Behavior](./middleware/idempotency.md#behavior) for middleware ordering.
 
@@ -2074,7 +2076,7 @@ Custom limiter algorithms should now implement the updated `limiter.Handler` int
 
 `limiter.FixedWindow` and `limiter.SlidingWindow` give a field their config leaves unset the default `limiter.New` would, when you call their `New` method yourself: `MaxFunc` and `ExpirationFunc` return `Max` and `Expiration`, and a `nil` config selects the default config. Their `New` works on a copy of the config, which is left as it is; a change to it after the call does not reach the handler.
 
-`SkipFailedRequests` and `SkipSuccessfulRequests` judge the status a request ends with, errors included: a handler that returns a `*fiber.Error` counts with that error's status code, and one that returns any other error counts as a `500` unless it already set an error status. In v2 both options read the response status alone, which is still `200` when a handler returns an error; such a request now counts as failed. A request that may have been sent no response, because the handler ends it with `c.Drop()` or hijacks the connection, a WebSocket upgrade included, counts under both options.
+`SkipFailedRequests` and `SkipSuccessfulRequests` judge the status a request ends with, errors included: a handler that returns a `*fiber.Error` counts with that error's status code, and one that returns any other error counts as a `500` unless it already set an error status. In v2 both options read the response status alone, which is still `200` when a handler returns an error; such a request now counts as failed. A request that is sent no final response counts under both options: the handler ended it with `c.Drop()`, or hijacked the connection with `HijackSetNoResponse(true)`, after a `1xx` such as a WebSocket upgrade, or after a `2xx` to `CONNECT`. A hijack after any other final response counts by its status.
 
 Limiter now redacts request keys in error paths by default. A new `DisableValueRedaction` boolean (default `false`) lets you reveal the limiter key, as the storage sees it, if diagnostics require it.
 
