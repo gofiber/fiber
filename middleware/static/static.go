@@ -452,7 +452,11 @@ func New(root string, cfg ...Config) fiber.Handler {
 			// Serve file. Bridge until fasthttp's FS keeps the headers on an error (valyala/fasthttp#2616): it wipes
 			// the response to refuse a directory without an index, which static passes on as a miss.
 			fctx.Response.Header.CopyTo(&rw.header)
-			filestream.Serve(fctx, server.handler)
+			if server.fsys == nil {
+				filestream.Serve(fctx, server.handler)
+			} else {
+				server.handler(fctx) // a caller's fs.FS runs its code while the response is written
+			}
 			if fctx.Response.StatusCode() == fiber.StatusForbidden {
 				rw.header.CopyTo(&fctx.Response.Header)
 				fctx.Response.SetStatusCode(fiber.StatusForbidden)

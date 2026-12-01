@@ -198,6 +198,7 @@ func (m *Middleware) serve(c fiber.Ctx, cfg *Config) error {
 	finished := false
 	defer m.endIfUnwound(&finished, c)
 
+	filestream.Watch(c.RequestCtx())
 	stackErr := c.Next()
 
 	// A handler timeout.New gave up on may still use m: neither save nor pool it or its session,
@@ -447,8 +448,8 @@ func releaseMiddleware(m *Middleware) {
 // abandoned the request (sse, a timeout), a response written from a stream, as
 // SendStreamWriter and a net/http handler that flushed do, and a connection that
 // was hijacked. The framework runs such code, so the handlers cannot be told to
-// wait for it. A file that SendFile or the static middleware streams is read by
-// the file server alone, which holds nothing of the request.
+// wait for it. A file that SendFile or the static middleware streams from the OS
+// file system is read by the file server alone, see filestream.Serve.
 func outlivesHandlers(c fiber.Ctx) bool {
 	if c.IsAbandoned() || c.RequestCtx().Hijacked() {
 		return true

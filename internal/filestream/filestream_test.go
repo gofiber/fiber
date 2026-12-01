@@ -40,9 +40,10 @@ func Test_Marked(t *testing.T) {
 	t.Parallel()
 	writer := func(w *bufio.Writer) { _, _ = w.WriteString("body") } //nolint:errcheck // a test
 	for _, tc := range []struct {
-		build  func(ctx *fasthttp.RequestCtx)
-		name   string
-		marked bool
+		build     func(ctx *fasthttp.RequestCtx)
+		name      string
+		marked    bool
+		unwatched bool
 	}{
 		{name: "no stream", build: func(ctx *fasthttp.RequestCtx) { Serve(ctx, miss) }},
 		{name: "body, no stream", build: func(ctx *fasthttp.RequestCtx) {
@@ -54,8 +55,20 @@ func Test_Marked(t *testing.T) {
 		{name: "marked stream", marked: true, build: func(ctx *fasthttp.RequestCtx) {
 			Serve(ctx, serveFile)
 		}},
-		{name: "marked stream that replaced a handler's", marked: true, build: func(ctx *fasthttp.RequestCtx) {
+		{name: "stream not watched", unwatched: true, build: func(ctx *fasthttp.RequestCtx) { Serve(ctx, serveFile) }},
+		{name: "file that replaced a handler's stream", build: func(ctx *fasthttp.RequestCtx) {
 			ctx.Response.SetBodyStreamWriter(writer)
+			Serve(ctx, serveFile)
+		}},
+		{name: "pooled reader back after a handler's stream", build: func(ctx *fasthttp.RequestCtx) {
+			file := strings.NewReader("file")
+			serve := func(ctx *fasthttp.RequestCtx) { ctx.Response.SetBodyStream(file, -1) }
+			Serve(ctx, serve)
+			ctx.Response.SetBodyStreamWriter(writer)
+			Serve(ctx, serve)
+		}},
+		{name: "file that replaced a marked one", marked: true, build: func(ctx *fasthttp.RequestCtx) {
+			Serve(ctx, serveFile)
 			Serve(ctx, serveFile)
 		}},
 		{name: "handler's stream left in place by a miss", build: func(ctx *fasthttp.RequestCtx) {
@@ -68,6 +81,10 @@ func Test_Marked(t *testing.T) {
 		}},
 		{name: "incomparable stream left in place by a miss", build: func(ctx *fasthttp.RequestCtx) {
 			ctx.Response.SetBodyStream(sliceReader("body"), -1)
+			Serve(ctx, miss)
+		}},
+		{name: "wrapped incomparable stream left in place by a miss", build: func(ctx *fasthttp.RequestCtx) {
+			ctx.Response.SetBodyStream(struct{ io.Reader }{sliceReader("body")}, -1)
 			Serve(ctx, miss)
 		}},
 		{name: "incomparable stream that replaced a marked one", build: func(ctx *fasthttp.RequestCtx) {
@@ -86,6 +103,9 @@ func Test_Marked(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			var ctx fasthttp.RequestCtx
+			if !tc.unwatched {
+				Watch(&ctx)
+			}
 			tc.build(&ctx)
 			require.Equal(t, tc.marked, Marked(&ctx))
 		})
@@ -98,6 +118,7 @@ func Test_Mark_ResetDoesNotCloseTheStream(t *testing.T) {
 	t.Parallel()
 	var ctx fasthttp.RequestCtx
 	stream := &closeCounter{Reader: strings.NewReader("file")}
+	Watch(&ctx)
 	Serve(&ctx, func(ctx *fasthttp.RequestCtx) { ctx.Response.SetBodyStream(stream, -1) })
 	require.True(t, Marked(&ctx))
 

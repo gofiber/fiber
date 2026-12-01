@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"runtime"
 	"runtime/debug"
 	"slices"
@@ -1202,6 +1203,33 @@ func Test_Session_Middleware_FileResponseGoesBackToThePool(t *testing.T) {
 				}
 				return c.SendStreamWriter(func(w *bufio.Writer) { _, _ = w.WriteString("body") }) //nolint:errcheck // a test
 			})
+		}},
+		{name: "SendFile after SendStreamWriter", outlives: true, route: func(app *fiber.App) {
+			app.Get("/", func(c fiber.Ctx) error {
+				if err := c.SendStreamWriter(func(w *bufio.Writer) { _, _ = w.WriteString("body") }); err != nil { //nolint:errcheck // a test
+					return err
+				}
+				return c.SendFile(file)
+			})
+		}},
+		{name: "SendFile again after SendStreamWriter", outlives: true, route: func(app *fiber.App) {
+			app.Get("/", func(c fiber.Ctx) error {
+				if err := c.SendFile(file); err != nil {
+					return err
+				}
+				if err := c.SendStreamWriter(func(w *bufio.Writer) { _, _ = w.WriteString("body") }); err != nil { //nolint:errcheck // a test
+					return err
+				}
+				return c.SendFile(file)
+			})
+		}},
+		{name: "SendFile from an fs.FS", outlives: true, route: func(app *fiber.App) {
+			app.Get("/", func(c fiber.Ctx) error {
+				return c.SendFile("index.html", fiber.SendFile{FS: os.DirFS("../../.github/testdata")})
+			})
+		}},
+		{name: "static from an fs.FS", outlives: true, route: func(app *fiber.App) {
+			app.Get("/*", static.New("", static.Config{FS: os.DirFS("../../.github/testdata")}))
 		}},
 		{name: "SendStreamWriter before a missing SendFile", status: fiber.StatusNotFound, outlives: true, route: func(app *fiber.App) {
 			app.Get("/", func(c fiber.Ctx) error {
