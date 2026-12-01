@@ -3452,12 +3452,15 @@ The deprecated `Store` and `Key` fields were removed. Use `Storage` and
 
 Defaults also changed: the middleware now emits `Cache-Control` headers, the default `Expiration` increased to `5 minutes` (from `1 minute`), and a new `MaxBytes` limit of `1 MB` (previously unlimited) now caps cached payloads, whether or not you pass a `Config`.
 
+With `StreamRequestBody`, the default key reads the body of every request in `Methods` that declares one, a `GET` included, where it read only the body of a `QUERY`: the handler finds that body in `c.Body()`, and `c.Request().BodyStream()` returns `nil`. A chunked body, or one declaring more than `BodyLimit`, is still left unread and passes the cache by.
+
 To restore v2 behavior:
 
 - Set `DisableCacheControl` to `true` to suppress automatic `Cache-Control` headers.
 - Configure `Expiration` to `1*time.Minute`.
 - Set `DisableMaxBytes` to `true` (or `MaxBytes` to a higher value) when caching large responses.
 - Disable structured key dimensions as needed (for example `DisableQueryKeys: true`), or provide a custom `KeyGenerator`.
+- With `StreamRequestBody`, have `Next` skip the routes that read `c.Request().BodyStream()`, or set a `KeyGenerator` that leaves the body out.
 
 Additional v3 cache key options:
 

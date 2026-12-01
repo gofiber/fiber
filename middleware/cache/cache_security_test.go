@@ -1347,14 +1347,36 @@ func Test_Cache_Security_QueryBody_StreamedBodyLimit(t *testing.T) {
 	require.Equal(t, cacheMiss, doQuery("other", false).cache)
 }
 
-func Test_Cache_EmptyBodyStreamIsLeftToTheHandler(t *testing.T) {
+// With StreamRequestBody the default key reads a body of declared length, a GET's too, so its handler finds no
+// stream. An empty stream, a request Next skips and a KeyGenerator of its own leave the stream to the handler.
+func Test_Cache_BodyStreamIsLeftToTheHandlerUnlessTheKeyReadsIt(t *testing.T) {
 	t.Parallel()
-	app := fiber.New(fiber.Config{StreamRequestBody: true})
-	app.Use(New(Config{Expiration: time.Hour}))
-	app.Get("/", func(c fiber.Ctx) error { return c.SendString(strconv.FormatBool(c.Request().BodyStream() != nil)) })
+	for _, tc := range []struct {
+		name string
+		body string // sent with its length declared
+		want string // whether the handler finds the stream
+		cfg  Config
+	}{
+		{name: "an empty stream", want: "true"},
+		{name: "a body the key reads", body: "abc", want: "false"},
+		{name: "a request Next skips", body: "abc", cfg: Config{Next: func(fiber.Ctx) bool { return true }}, want: "true"},
+		{
+			name: "a KeyGenerator of its own", body: "abc", want: "true",
+			cfg: Config{KeyGenerator: func(c fiber.Ctx) string { return c.Path() }},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New(fiber.Config{StreamRequestBody: true})
+			tc.cfg.Expiration = time.Hour
+			app.Use(New(tc.cfg))
+			app.Get("/", func(c fiber.Ctx) error { return c.SendString(strconv.FormatBool(c.Request().BodyStream() != nil)) })
 
-	req := apptest.Req(fiber.MethodGet, "/", apptest.WithHeader(fiber.HeaderContentLength, "0"))
-	apptest.ExpectBody(t, app, req, fiber.StatusOK, "true")
+			req := httptest.NewRequest(fiber.MethodGet, "/", strings.NewReader(tc.body))
+			req.Header.Set(fiber.HeaderContentLength, strconv.Itoa(len(tc.body)))
+			apptest.ExpectBody(t, app, req, fiber.StatusOK, tc.want)
+		})
+	}
 }
 
 // countingReader yields zeros and counts how many were read.
