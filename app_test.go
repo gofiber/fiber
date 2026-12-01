@@ -30,6 +30,7 @@ import (
 
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
+	"github.com/gofiber/fiber/v3/internal/headerlist"
 	"github.com/gofiber/utils/v2"
 
 	"github.com/stretchr/testify/assert"
@@ -194,7 +195,9 @@ func Test_App_MethodNotAllowed_MergesAllow(t *testing.T) {
 	})
 	app.Add([]string{MethodGet, MethodPost, MethodPut}, "/", testEmptyHandler)
 	resp := apptest.Expect(t, app, apptest.Req(MethodDelete, "/"), StatusMethodNotAllowed)
-	require.Equal(t, []string{"POST,OPTIONS, GET, HEAD, PUT"}, resp.Header.Values(HeaderAllow))
+	allow := resp.Header.Values(HeaderAllow)
+	require.Len(t, allow, 1)
+	require.Equal(t, []string{MethodPost, MethodOptions, MethodGet, MethodHead, MethodPut}, headerlist.Append(nil, allow[0]))
 }
 
 func Test_App_QueryMethod_AllowHeader(t *testing.T) {
