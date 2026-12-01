@@ -717,6 +717,7 @@ func (cj *CookieJar) parseCookiesFromResp(host, path []byte, secure bool, resp *
 	var (
 		guard    secureGuard
 		guardBuf [8]string
+		noRoom   bool // a full jar had no key this response may evict: looked for once, not per Set-Cookie line
 	)
 
 	now := time.Now()
@@ -792,7 +793,16 @@ func (cj *CookieJar) parseCookiesFromResp(host, path []byte, secure bool, resp *
 			fasthttp.ReleaseCookie(tmp)
 			continue
 		}
-		cj.ensureHostCapacityLocked(key, now)
+		// A plain-HTTP response makes room in a full jar only at the cost of keys without a Secure cookie.
+		if noRoom && cj.hostCookies[key] == nil {
+			fasthttp.ReleaseCookie(tmp)
+			continue
+		}
+		if !cj.makeRoomForHostLocked(key, now, !secure && cj.hadSecure) {
+			noRoom = true
+			fasthttp.ReleaseCookie(tmp)
+			continue
+		}
 		cookies := cj.hostCookies[key]
 		seq := cj.nextSeqLocked()
 		cj.touchHostLocked(key, seq)
@@ -884,8 +894,15 @@ func clearVacated(original, kept []storedCookie) {
 // ensureHostCapacityLocked evicts expired entries once per clock reading, which no cookie stored since can add
 // to as none is stored expired, and then the host written least recently, so no Set-Cookie line costs a pass over the jar.
 func (cj *CookieJar) ensureHostCapacityLocked(key string, now time.Time) {
+	cj.makeRoomForHostLocked(key, now, false)
+}
+
+// makeRoomForHostLocked is ensureHostCapacityLocked for the cookies of a response. With keepSecure, set for a
+// plain-HTTP one, a key that holds a Secure cookie is no victim: evicting it would delete a cookie that response
+// may not touch (RFC 6265bis Section 5.7). It reports whether key has room, which it lacks when every key holds one.
+func (cj *CookieJar) makeRoomForHostLocked(key string, now time.Time, keepSecure bool) bool { //nolint:revive // keepSecure follows the scheme the response came over, not a control-flow flag
 	if _, ok := cj.hostCookies[key]; ok || len(cj.hostCookies) < maxCookieJarHosts {
-		return
+		return true
 	}
 
 	if !now.Equal(cj.lastSweep) {
@@ -907,7 +924,7 @@ func (cj *CookieJar) ensureHostCapacityLocked(key string, now time.Time) {
 			cj.hostCookies[host] = kept
 		}
 		if len(cj.hostCookies) < maxCookieJarHosts {
-			return
+			return true
 		}
 	}
 
@@ -917,16 +934,23 @@ func (cj *CookieJar) ensureHostCapacityLocked(key string, now time.Time) {
 		evictSeq  uint64
 		found     bool
 	)
-	for host := range cj.hostCookies {
+	for host, cookies := range cj.hostCookies {
 		seq := cj.hostSeq[host]
-		if !found || seq < evictSeq || (seq == evictSeq && host < evictHost) {
-			evictHost, evictSeq, found = host, seq, true
+		if found && (seq > evictSeq || (seq == evictSeq && host >= evictHost)) {
+			continue
 		}
+		// Only a key that would be the victim has its cookies looked at.
+		if keepSecure && slices.ContainsFunc(cookies, func(sc storedCookie) bool { return sc.cookie.Secure() }) {
+			continue
+		}
+		evictHost, evictSeq, found = host, seq, true
 	}
-	if found {
-		releaseStoredCookies(cj.hostCookies[evictHost])
-		cj.deleteHostLocked(evictHost)
+	if !found {
+		return false
 	}
+	releaseStoredCookies(cj.hostCookies[evictHost])
+	cj.deleteHostLocked(evictHost)
+	return true
 }
 
 // releaseStoredCookies releases pooled cookies for an evicted host entry.

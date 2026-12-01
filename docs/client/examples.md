@@ -279,9 +279,12 @@ The jar follows RFC 6265 for storage and retrieval:
   one-off cookies of its kind, and a plain-HTTP response, which stores no
   `Secure` cookie, cannot fill the key to push one out. When the jar is out of
   keys it drops expired entries first, then the key least recently written,
-  with all of its cookies. A single request carries at most 64 cookies, the
-  most specific first, so a host cannot inflate the `Cookie` header by
-  spreading cookies across the `Domain=` keys of its parent labels.
+  with all of its cookies. A plain-HTTP response does not drop a key that holds
+  a `Secure` cookie this way: it drops the least recently written of the other
+  keys, and when every key holds one its cookie for a new key is not stored. A
+  single request carries at most 64 cookies, the most specific first, so a host
+  cannot inflate the `Cookie` header by spreading cookies across the `Domain=`
+  keys of its parent labels.
 - Cookies are attached once per request, before any redirect is followed, so a
   redirect chain carries the cookies selected for the original URL. A hop to an
   unrelated host drops them, but a hop to a subdomain keeps them — matching

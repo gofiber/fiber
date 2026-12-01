@@ -1819,6 +1819,49 @@ func Test_CookieJar_PlainHTTPDoesNotEvictSecureCookies(t *testing.T) {
 	require.NotContains(t, pairs, "sid=plain")
 }
 
+// Test_CookieJar_PlainHTTPDoesNotEvictSecureKeys covers the same way around through the key limit: a
+// plain-HTTP response that needs a new key in a full jar evicts no key that holds a Secure cookie.
+func Test_CookieJar_PlainHTTPDoesNotEvictSecureKeys(t *testing.T) {
+	t.Parallel()
+	const bank = "bank.example.com/"
+	for _, tc := range []struct {
+		name       string
+		from       string   // scheme of the response from bank that needs a new key in the full jar
+		want       []string // the pairs a request to bank over https carries afterwards
+		fillSecure bool     // whether the keys written after bank's hold a Secure cookie as well
+	}{
+		{name: "a key without Secure goes in its place", from: "http", want: []string{"sid=tls", "filler=1", "own=1"}},
+		{
+			// The cookie for the new key is dropped; the one for a key the jar holds is stored all the same.
+			name: "no key goes when each holds a Secure cookie", from: "http",
+			want: []string{"sid=tls", "own=1"}, fillSecure: true,
+		},
+		{
+			name: "a response over https evicts the key least recently written", from: "https",
+			want: []string{"filler=1", "sid=new", "own=1"}, fillSecure: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			jar := clientTestCJar(t)
+			clientTestCReceiveURL(t, jar, "https://"+bank, "sid=tls; Secure; Path=/")
+			scheme, fill := "http", "x=1; Path=/"
+			if tc.fillSecure {
+				scheme, fill = "https", "x=1; Secure; Path=/"
+			}
+			for i := range maxCookieJarHosts - 1 {
+				clientTestCReceiveURL(t, jar, fmt.Sprintf("%s://h%d.example.org/", scheme, i), fill)
+			}
+
+			clientTestCReceiveURL(t, jar, tc.from+"://"+bank,
+				"filler=1; Domain=example.com; Path=/", "sid=new; Path=/", "own=1; Path=/")
+
+			require.Len(t, jar.hostCookies, maxCookieJarHosts)
+			require.Equal(t, tc.want, clientTestCPairs(jar.Get(clientTestCURI(t, "https://"+bank))))
+		})
+	}
+}
+
 // Test_CookieJar_FollowsTheSchemeThatAnswered checks that the jar goes by the
 // scheme of the hop that answered, not of the URL a redirect chain started at.
 func Test_CookieJar_FollowsTheSchemeThatAnswered(t *testing.T) {
