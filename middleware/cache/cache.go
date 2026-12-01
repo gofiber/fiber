@@ -1465,8 +1465,9 @@ func New(config ...Config) fiber.Handler {
 		}
 
 		// Fields named in Connection are hop-by-hop (RFC 9110 §7.6.1) and left out of the entry. Those it
-		// keeps apart from the rest label the body or decided its lifetime and cannot be left out, so a
-		// response naming one is not stored. Read after the app's Next, as the header loop below reads it.
+		// keeps apart from the rest label the body or decided its lifetime, and a kept header restricts what a
+		// client does with the body, so none can be left out: a response naming one is not stored. Read after
+		// the app's Next, as the header loop below reads it.
 		connection := utils.UnsafeString(joinedHeader(&c.Response().Header, fiber.HeaderConnection, respCanonical))
 		if connection != "" && namesEntryField(connection) {
 			markUnreachable()

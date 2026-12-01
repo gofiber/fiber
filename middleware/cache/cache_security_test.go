@@ -1599,21 +1599,24 @@ func Test_StoreResponseHeaders_DropsConnectionAndProxyFields(t *testing.T) {
 	}
 }
 
-// A field the entry keeps apart from its other headers labels the body or decided its lifetime, so a response whose
-// Connection names one is not stored rather than replayed without it (RFC 9110 §7.6.1).
+// A field the entry keeps apart from its other headers labels the body or decided its lifetime, and a kept header
+// restricts what a client does with the body, so a response whose Connection names one is not stored rather than
+// replayed without it (RFC 9110 §7.6.1): an attachment would be served for the browser to render.
 func Test_Cache_ConnectionNamingAFieldTheEntryKeepsIsNotStored(t *testing.T) {
 	t.Parallel()
 	for _, connection := range []string{
 		fiber.HeaderCacheControl, "keep-alive, content-encoding", fiber.HeaderContentType,
 		fiber.HeaderETag, fiber.HeaderExpires, fiber.HeaderVary,
+		fiber.HeaderContentDisposition, "keep-alive, x-frame-options", fiber.HeaderContentSecurityPolicy,
 	} {
 		t.Run(connection, func(t *testing.T) {
 			t.Parallel()
 			app := fiber.New()
 			app.Use(New(Config{Expiration: time.Hour}))
 			app.Get("/", func(c fiber.Ctx) error {
+				c.Attachment("upload.html")
 				c.Response().Header.Set(fiber.HeaderConnection, connection)
-				return c.SendString("hi")
+				return c.SendString("<script>alert(document.domain)</script>")
 			})
 
 			cacheTestAExpect(t, app, "/", cacheUnreachable)

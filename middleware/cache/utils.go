@@ -332,10 +332,11 @@ var entryFields = []string{
 	fiber.HeaderETag, fiber.HeaderExpires, fiber.HeaderVary,
 }
 
-// namesEntryField reports whether a Connection value names one of entryFields.
+// namesEntryField reports whether a Connection value names one of entryFields or a kept header: an entry without
+// such a line would label the body wrongly, or hand it over without the restriction it was sent with.
 func namesEntryField(connection string) bool {
 	for name := range headerlist.All(connection) {
-		if fieldname.ContainsFold(entryFields, name) {
+		if fieldname.ContainsFold(entryFields, name) || isKeptHeader(utils.UnsafeBytes(name)) {
 			return true
 		}
 	}

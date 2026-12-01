@@ -251,7 +251,7 @@ that identifies a single client is not stored at all:
   [RFC 9111 §3.5](https://www.rfc-editor.org/rfc/rfc9111.html#section-3.5).
 - **`Cache-Control: no-store`, `private`, `no-cache`, or `Vary: *`.**
 
-Nor is a response whose `Connection` names `Cache-Control`, `Content-Encoding`, `Content-Type`, `ETag`, `Expires` or `Vary`. The fields `Connection` names are hop-by-hop ([RFC 9110 §7.6.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-7.6.1)) and are left out of an entry, and these label the body or decided how long it is kept, so it could not be replayed without them.
+Nor is a response whose `Connection` names `Cache-Control`, `Content-Encoding`, `Content-Type`, `ETag`, `Expires`, `Vary` or one of the [headers that restrict the body](#headers-that-restrict-the-body). The fields `Connection` names are hop-by-hop ([RFC 9110 §7.6.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-7.6.1)) and are left out of an entry, and these label the body, decided how long it is kept or restrict what a client does with it, so it could not be replayed without them.
 
 A response built from a cookie the **request** sends, without setting one, is not on this list: nothing in it tells the middleware that it belongs to one client, so it is stored and served to every client whose request matches its key. The same goes for a credential sent in a header other than `Authorization` that the key does not hold. See [Default cache key behavior](#default-cache-key-behavior) for the ways to keep such a response to its client.
 
