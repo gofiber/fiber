@@ -2928,6 +2928,26 @@ func Test_Ctx_GetReqHeader(t *testing.T) {
 	require.Equal(t, "bar", GetReqHeader[string](c, "foo"))
 }
 
+// Test_Ctx_GetQuery_MatchGeneric pins Get and Query, which read the request
+// directly, to the generic GetReqHeader and Query they used to go through.
+func Test_Ctx_GetQuery_MatchGeneric(t *testing.T) {
+	t.Parallel()
+	for _, immutable := range []bool{false, true} {
+		c := apptest.Ctx(t, New(Config{Immutable: immutable}))
+		c.Request().Header.Set("X-Set", "value")
+		c.Request().Header.Set("X-Empty", "")
+		c.Request().URI().SetQueryString("set=value&empty=")
+		for _, defaults := range [][]string{nil, {"fallback"}} {
+			for _, key := range []string{"X-Set", "x-set", "X-Empty", "X-Missing"} {
+				require.Equal(t, GetReqHeader(c, key, defaults...), c.Get(key, defaults...), "immutable=%v key=%q", immutable, key)
+			}
+			for _, key := range []string{"set", "empty", "missing"} {
+				require.Equal(t, Query(c, key, defaults...), c.Query(key, defaults...), "immutable=%v key=%q", immutable, key)
+			}
+		}
+	}
+}
+
 func Test_Ctx_Host(t *testing.T) {
 	t.Parallel()
 	c := apptest.Ctx(t, New())
@@ -4971,6 +4991,18 @@ func Benchmark_Ctx_Query(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		res = Query[string](c, "search")
+	}
+	require.Equal(b, "john", res)
+}
+
+// Benchmark_Ctx_Query_Method is Benchmark_Ctx_Query through the Query method.
+func Benchmark_Ctx_Query_Method(b *testing.B) {
+	c := apptest.Ctx(b, New())
+	c.Request().URI().SetQueryString("search=john&age=8")
+	var res string
+	b.ReportAllocs()
+	for b.Loop() {
+		res = c.Query("search")
 	}
 	require.Equal(b, "john", res)
 }
