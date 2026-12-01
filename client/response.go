@@ -30,7 +30,10 @@ type Response struct {
 	// for an origin it does not control. Byte slices: a URI would cost ~296 bytes.
 	respondedHost []byte
 	respondedPath []byte
-	requestOwned  bool
+	// respondedSecure records that it was served over https, which decides whether
+	// it may set a Secure cookie or one that overlays a Secure cookie.
+	respondedSecure bool
+	requestOwned    bool
 }
 
 // setClient sets the client instance in the response. The client object is used by core functionalities.
@@ -57,6 +60,7 @@ func (r *Response) setRespondedURI(uri *fasthttp.URI) {
 	}
 	r.respondedHost = append(r.respondedHost[:0], uri.Host()...)
 	r.respondedPath = append(r.respondedPath[:0], uri.Path()...)
+	r.respondedSecure = bytes.Equal(uri.Scheme(), httpsScheme)
 }
 
 // maxOriginBuf bounds the recorded-origin buffers kept on a pooled Response. A
@@ -74,14 +78,14 @@ func resetOriginBuf(b []byte) []byte {
 	return b[:0]
 }
 
-// respondedOrigin returns the host and path the response was served from,
-// falling back to fallback when they were not recorded — a Response assembled
-// outside the normal execution path.
-func (r *Response) respondedOrigin(fallback *fasthttp.URI) (host, path []byte) { //nolint:nonamedreturns // names document the two results
+// respondedOrigin returns the host and path the response was served from and
+// whether that was over https, falling back to fallback when they were not
+// recorded — a Response assembled outside the normal execution path.
+func (r *Response) respondedOrigin(fallback *fasthttp.URI) (host, path []byte, secure bool) { //nolint:nonamedreturns // names document the three results
 	if len(r.respondedHost) == 0 {
-		return fallback.Host(), fallback.Path()
+		return fallback.Host(), fallback.Path(), bytes.Equal(fallback.Scheme(), httpsScheme)
 	}
-	return r.respondedHost, r.respondedPath
+	return r.respondedHost, r.respondedPath, r.respondedSecure
 }
 
 // Status returns the HTTP status message of the executed request.
@@ -297,6 +301,7 @@ func (r *Response) Reset() {
 	r.requestOwned = false
 	r.respondedHost = resetOriginBuf(r.respondedHost)
 	r.respondedPath = resetOriginBuf(r.respondedPath)
+	r.respondedSecure = false
 
 	for len(r.cookie) != 0 {
 		t := r.cookie[0]

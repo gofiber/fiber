@@ -249,7 +249,7 @@ X-Cache: HIT
 
 Fiber includes built-in response hooks:
 
-- **parserResponseCookie**: Parses cookies from the response and stores them in the response object and cookie jar if available. An attribute that cannot be parsed is ignored on its own, in the response and in the jar alike; the cookie keeps its name, its value and its other attributes.
+- **parserResponseCookie**: Parses cookies from the response and stores them in the response object and cookie jar if available. An attribute that cannot be parsed is ignored on its own, in the response and in the jar alike; the cookie keeps its name, its value and its other attributes. The response object lists every cookie, while the jar stores only the ones its [rules](./examples.md#cookie-jar) let that response set.
 - **logger**: Logs information about the raw request and response. It uses the `log.CommonLogger` interface. Only the headers are logged for a streamed body, and nothing is logged when the client has no logger. It runs only in [debug mode](./rest.md#debug) and logs headers such as `Authorization` and `Cookie` as they are, so keep debug mode out of production.
 
 :::info
