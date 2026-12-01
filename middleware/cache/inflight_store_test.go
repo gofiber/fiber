@@ -296,6 +296,57 @@ func Test_Cache_MaxBytes_NoSpaceKeepsPoppedEntriesTracked(t *testing.T) {
 	}
 }
 
+// An eviction deletes its key whatever the key holds by then, as a Storage has no conditional delete, so it takes out
+// a replacement a refresh stored while that delete was pending, rather than leave it counted without its entry.
+func Test_Cache_MaxBytes_ReplacementStoredWhileItsKeyIsEvictedIsTakenOut(t *testing.T) {
+	t.Parallel()
+	gate := newCacheTestGate(true)
+	storage := cacheTestParkedDelete(cacheKeyVersion+"|GET|/first/100", gate, nil)
+	charge := func(target string) uint { return charged(cacheKeyVersion+"|GET|"+target, 100, textPlain) }
+	probe := &accountingProbe{}
+	app := fiber.New()
+	// Room for /second beside /evicting: /evicting evicts /first alone, and the refresh of /first evicts /second.
+	app.Use(New(Config{
+		ExpirationGenerator: stableAscendingExpiration(),
+		KeyGenerator:        pathKey,
+		MaxBytes:            charge("/second/100") + charge("/evicting/100"),
+		Storage:             storage,
+		accounting:          probe.record,
+	}))
+	app.Get("/:name/:size", func(c fiber.Ctx) error { return c.Send(make([]byte, fiber.Params[int](c, "size"))) })
+	for _, target := range []string{"/first/100", "/second/100"} {
+		require.Equal(t, cacheMiss, apptest.Expect(t, app, target, fiber.StatusOK).Header.Get("X-Cache"))
+	}
+
+	// Stops while it deletes /first.
+	evicted := make(chan error, 1)
+	go func() {
+		resp, err := app.Test(apptest.Req(fiber.MethodGet, "/evicting/100"))
+		if err == nil {
+			err = resp.Body.Close()
+		}
+		evicted <- err
+	}()
+	<-gate.entered
+	released := false
+	defer func() {
+		if !released {
+			close(gate.release)
+		}
+	}()
+
+	refresh := cacheTestAGetCC("/first/100", "no-cache")
+	require.Equal(t, cacheMiss, apptest.Expect(t, app, refresh, fiber.StatusOK).Header.Get("X-Cache"))
+	close(gate.release)
+	released = true
+	require.NoError(t, apptest.Recv(t, evicted, 5*time.Second, "the evicting request did not finish"))
+
+	require.Equal(t, 1, probe.nodes(), "only /evicting is tracked")
+	require.Equal(t, charge("/evicting/100"), probe.counted())
+	require.Equal(t, 1, bodiesOfSize(storage.Memory, 100), "what is counted is what is held")
+	apptest.Expect(t, app, cacheTestAGetCC("/first/100", "only-if-cached"), fiber.StatusGatewayTimeout)
+}
+
 // skipEmptySetStorage drops the write of an empty value, as several fiber.Storage backends do.
 type skipEmptySetStorage struct{ *storagetest.Memory }
 

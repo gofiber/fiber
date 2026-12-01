@@ -1771,11 +1771,19 @@ func New(config ...Config) fiber.Handler {
 			if len(candidates) > 0 {
 				failed := -1
 				var delErr error
+				var retake []string // keys a store took up while their delete ran
 				func() {
 					// Done, or the Storage panicked: either way no popped node stays recorded.
 					defer func() {
 						if failed < 0 {
 							mux.Lock()
+							if cfg.Storage != nil {
+								for _, candidate := range candidates {
+									if evictingKeys[candidate.key].superseded {
+										retake = append(retake, candidate.key)
+									}
+								}
+							}
 							untrackEvicting(candidates)
 							mux.Unlock()
 						}
@@ -1787,6 +1795,26 @@ func New(config ...Config) fiber.Handler {
 						}
 					}
 				}()
+				// Such a store wrote a replacement the delete may have removed, as a Storage has no conditional
+				// delete, so it is taken out, node and entry, rather than left counted without its entry. A store
+				// still writing finds its node gone and deletes what it wrote.
+				for _, retaken := range retake {
+					mux.Lock()
+					replacement, removed := evictionCandidate{}, false
+					if idx, ok := heap.findKey(retaken); ok {
+						replacement, removed = removeHeapEntry(retaken, idx, heap.generation(idx))
+					}
+					mux.Unlock()
+					if err := deleteKey(reqCtx, retaken); err != nil {
+						log.Warnf("cache: failed to delete key %q replaced while it was evicted: %v",
+							maskKey(retaken), err)
+						if removed {
+							if err := restoreHeapEntry(reqCtx, replacement); err != nil {
+								log.Warnf("%v", err)
+							}
+						}
+					}
+				}
 				if failed >= 0 {
 					// Deletion failed: restore only entries still present in storage.
 					mux.Lock()
