@@ -1583,6 +1583,17 @@ func (r *DefaultRes) SendStreamWriter(streamWriter func(*bufio.Writer)) error {
 
 // Set sets the response's HTTP header field to the specified key, value.
 func (r *DefaultRes) Set(key, val string) {
+	// Content-Type, which every error response and most handlers set, goes
+	// straight to its dedicated slot. SetCanonical ends up in the same setter,
+	// but only after copying and scanning the value into a scratch buffer that
+	// the setter then copies and scans again, and after dispatching on the
+	// name. fasthttp refuses Content-Type as a trailer name, so the name can
+	// never be routed to the trailer section instead, and the slot ends up
+	// holding the same bytes either way; Test_Res_Set_MatchesHeaderSet checks it.
+	if key == HeaderContentType {
+		r.c.fasthttp.Response.Header.SetContentType(val)
+		return
+	}
 	// A key already in canonical form skips the normalization fasthttp's Set
 	// runs only to arrive at the same bytes, and the second copy of the value
 	// it makes on the way; the line stored is the same in either store mode.
