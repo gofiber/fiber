@@ -655,10 +655,12 @@ func (g *secureGuard) covers(domain string) bool {
 
 // secureGuardLocked collects the guard for domain, appending its keys to keys.
 // Domains are compared by name alone, as in the draft: no public suffix lookup.
+// The keys are taken by namesRelated, wider than domainsRelated, so that the
+// guard holds every key a domain below this one is checked against.
 func (cj *CookieJar) secureGuardLocked(keys []string, domain string) secureGuard {
 	g := secureGuard{domain: domain, keys: keys, loaded: true}
 	for key, cookies := range cj.hostCookies {
-		if !domainsRelated(domain, key) {
+		if !namesRelated(domain, key) {
 			continue
 		}
 		held := false
@@ -805,7 +807,6 @@ func (cj *CookieJar) parseCookiesFromResp(host, path []byte, secure bool, resp *
 		}
 		cookies := cj.hostCookies[key]
 		seq := cj.nextSeqLocked()
-		cj.touchHostLocked(key, seq)
 		c := searchCookieByKeyAndPath(tmp.Key(), tmp.Path(), cookies)
 		if c == nil {
 			c = fasthttp.AcquireCookie()
@@ -824,6 +825,11 @@ func (cj *CookieJar) parseCookiesFromResp(host, path []byte, secure bool, resp *
 		cj.hadSecure = cj.hadSecure || tmp.Secure()
 		cj.hostCookies[key] = cookies
 		cj.trimHostCookiesLocked(key, !secure)
+		// A cookie the trim dropped again is no write: the key keeps the recency it had.
+		if len(cookies) <= maxCookiesPerHost ||
+			slices.ContainsFunc(cj.hostCookies[key], func(sc storedCookie) bool { return sc.cookie == c }) {
+			cj.touchHostLocked(key, seq)
+		}
 		fasthttp.ReleaseCookie(tmp)
 	}
 }
@@ -1058,6 +1064,19 @@ func domainsRelated(a, b string) bool {
 		a, b = b, a
 	}
 	return domainMatch(a, b)
+}
+
+// namesRelated is domainsRelated without the exception domainMatch makes for an IP address: the names are equal
+// or one ends in the other at a label boundary. Unlike domainsRelated it carries over to the names below one of
+// them: what domainsRelated relates to a name below a is namesRelated to a.
+func namesRelated(a, b string) bool {
+	if len(a) < len(b) {
+		a, b = b, a
+	}
+	if len(a) == len(b) {
+		return utils.EqualFold(a, b)
+	}
+	return a[len(a)-len(b)-1] == '.' && utils.HasSuffixFold(a, b)
 }
 
 // acceptCookieDomain enforces RFC 6265 response-domain acceptance. Trailing-dot,

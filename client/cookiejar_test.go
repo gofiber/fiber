@@ -3,10 +3,12 @@ package client
 import (
 	"bytes"
 	"fmt"
+	"math/rand/v2"
 	"net/http"
 	"net/http/cookiejar"
 	neturl "net/url"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -1466,6 +1468,8 @@ func Test_CookieJar_FullKeyOfSecureCookies(t *testing.T) {
 				clientTestCReceiveURL(t, jar, "https://example.com/", fmt.Sprintf("s%d=1; Secure; Path=/", i))
 			}
 
+			written := jar.hostSeq["example.com"]
+
 			if tc.from == "" {
 				jar.SetKeyValue("example.com", "session", "abc")
 			} else {
@@ -1477,10 +1481,12 @@ func Test_CookieJar_FullKeyOfSecureCookies(t *testing.T) {
 			if tc.stored {
 				require.Contains(t, pairs, "session=abc")
 				require.NotContains(t, pairs, "s0=1")
+				require.Greater(t, jar.hostSeq["example.com"], written)
 				return
 			}
 			require.NotContains(t, pairs, "session=abc")
 			require.Contains(t, pairs, "s0=1")
+			require.Equal(t, written, jar.hostSeq["example.com"], "a dropped write leaves the key's recency alone")
 		})
 	}
 }
@@ -1926,6 +1932,82 @@ func Test_CookieJar_PlainHTTPDoesNotEvictSecureKeys(t *testing.T) {
 	}
 }
 
+// Test_CookieJar_OneResponseJudgesEachCookieAlone checks the guard a plain-HTTP
+// response collects once and reuses against collecting it anew for each cookie:
+// its Set-Cookie lines must end up as if each had come in a response of its
+// own. The names include an IP address and names that end in one, which
+// domainMatch does not take for a parent.
+func Test_CookieJar_OneResponseJudgesEachCookieAlone(t *testing.T) {
+	t.Parallel()
+	hosts := []string{
+		"example.com", "app.example.com", "a.app.example.com", "other.example.com", "1.2.3.4", "node.1.2.3.4", "2.3.4",
+	}
+	paths := []string{"/", "/p", "/p/q"}
+	// domainAttr returns a Domain attribute for one of host's own suffixes, or none.
+	domainAttr := func(rng *rand.Rand, host string) string {
+		labels := strings.Split(host, ".")
+		if skip := rng.IntN(len(labels) + 1); skip < len(labels) {
+			return "; Domain=" + strings.Join(labels[skip:], ".")
+		}
+		return ""
+	}
+	dump := func(jar *CookieJar) []string {
+		var out []string
+		for key, cookies := range jar.hostCookies {
+			for _, sc := range cookies {
+				c := sc.cookie
+				out = append(out,
+					fmt.Sprintf("%s %s=%s %s %t %t", key, c.Key(), c.Value(), c.Path(), c.Secure(), sc.isHostOnly))
+			}
+		}
+		sort.Strings(out)
+		return out
+	}
+
+	type held struct{ host, setCookie string }
+	type scenario struct {
+		host  string   // answers over plain HTTP
+		held  []held   // the Secure cookies stored over https beforehand
+		lines []string // the Set-Cookie lines of the plain-HTTP response
+	}
+	scenarios := []scenario{{
+		host:  "node.1.2.3.4",
+		held:  []held{{"1.2.3.4", "sid=tls; Secure; Path=/p"}},
+		lines: []string{"first=1; Domain=2.3.4; Path=/p", "sid=plain; Path=/p"},
+	}}
+	rng := rand.New(rand.NewPCG(1, 2))
+	for range 400 {
+		sc := scenario{host: hosts[rng.IntN(len(hosts))]}
+		for _, h := range hosts {
+			if rng.IntN(3) == 0 {
+				sc.held = append(sc.held, held{h, "sid=tls; Secure; Path=/p" + domainAttr(rng, h)})
+			}
+		}
+		for i := range 2 + rng.IntN(4) {
+			name := []string{"sid", "other"}[rng.IntN(2)]
+			path := paths[rng.IntN(len(paths))]
+			sc.lines = append(sc.lines, fmt.Sprintf("%s=plain%d; Path=%s%s", name, i, path, domainAttr(rng, sc.host)))
+		}
+		scenarios = append(scenarios, sc)
+	}
+
+	for _, sc := range scenarios {
+		together, apart := &CookieJar{}, &CookieJar{}
+		for _, jar := range []*CookieJar{together, apart} {
+			for _, h := range sc.held {
+				clientTestCReceiveURL(t, jar, "https://"+h.host+"/", h.setCookie)
+			}
+		}
+
+		clientTestCReceiveURL(t, together, "http://"+sc.host+"/", sc.lines...)
+		for _, line := range sc.lines {
+			clientTestCReceiveURL(t, apart, "http://"+sc.host+"/", line)
+		}
+
+		require.Equal(t, dump(apart), dump(together), "host %s, held %q, lines %q", sc.host, sc.held, sc.lines)
+	}
+}
+
 // Test_CookieJar_FollowsTheSchemeThatAnswered checks that the jar goes by the
 // scheme of the hop that answered, not of the URL a redirect chain started at.
 func Test_CookieJar_FollowsTheSchemeThatAnswered(t *testing.T) {
@@ -1937,6 +2019,7 @@ func Test_CookieJar_FollowsTheSchemeThatAnswered(t *testing.T) {
 		stored   bool
 	}{
 		{name: "https", asked: "https://example.com/", stored: true},
+		{name: "https in another case", asked: "hTTpS://example.com/", stored: true},
 		{name: "plain HTTP", asked: "http://example.com/"},
 		{
 			name:  "plain HTTP redirected to https",
