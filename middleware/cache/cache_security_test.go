@@ -687,6 +687,33 @@ func Test_Cache_Security_HitReplacesTheLinesSetInFrontOfTheCache(t *testing.T) {
 			},
 			want: map[string][]string{fiber.HeaderXRobotsTag: {"inner"}},
 		},
+		{
+			name:  "two lines of the field the handler replaces with one of their value",
+			outer: [][2]string{{fiber.HeaderXRobotsTag, "noindex"}, {fiber.HeaderXRobotsTag, "noindex"}},
+			route: func(c fiber.Ctx) error {
+				c.Set(fiber.HeaderXRobotsTag, "noindex")
+				return c.SendString("page")
+			},
+			want: map[string][]string{fiber.HeaderXRobotsTag: {"noindex"}},
+		},
+		{
+			name:  "a line the handler sets over with another value",
+			outer: [][2]string{{fiber.HeaderContentSecurityPolicy, "outer"}},
+			route: func(c fiber.Ctx) error {
+				c.Set(fiber.HeaderContentSecurityPolicy, "inner")
+				return c.SendString("page")
+			},
+			want: map[string][]string{fiber.HeaderContentSecurityPolicy: {"inner"}},
+		},
+		{
+			name:  "the lines helmet in front of the cache sets as they are stored",
+			front: []fiber.Handler{helmet.New()},
+			route: func(c fiber.Ctx) error { return c.SendString("page") },
+			want: map[string][]string{
+				fiber.HeaderXFrameOptions: {"SAMEORIGIN"}, fiber.HeaderXContentTypeOptions: {"nosniff"},
+				fiber.HeaderReferrerPolicy: {"no-referrer"}, fiber.HeaderXXSSProtection: {"0"},
+			},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -713,10 +740,91 @@ func Test_Cache_Security_HitReplacesTheLinesSetInFrontOfTheCache(t *testing.T) {
 	}
 }
 
+// A hit leaves a stored line out only where its replay would write the line back in place.
+func Test_heldAsStored(t *testing.T) {
+	t.Parallel()
+	distinct := make([]string, 0, 2*65) // more stored lines than one mask holds
+	for i := range 65 {
+		distinct = append(distinct, "X-Line-"+strconv.Itoa(i), "v")
+	}
+	xfo, csp := fiber.HeaderXFrameOptions, fiber.HeaderContentSecurityPolicy
+	for _, tc := range []struct {
+		name    string
+		trailer string   // a name the response announces for its trailer section
+		held    []string // the lines the response holds, each name followed by its value
+		stored  []string // the lines of the entry, as held
+		want    uint64
+	}{
+		{
+			name: "held as stored", held: []string{xfo, "DENY", csp, "a"},
+			stored: []string{csp, "a", xfo, "DENY"}, want: 0b11,
+		},
+		{
+			name: "held with another value", held: []string{xfo, "DENY", csp, "b"},
+			stored: []string{xfo, "DENY", csp, "a"}, want: 0b01,
+		},
+		{name: "not held", stored: []string{xfo, "DENY"}},
+		{name: "held twice", held: []string{xfo, "DENY", xfo, "DENY"}, stored: []string{xfo, "DENY"}},
+		{name: "stored twice", held: []string{csp, "a"}, stored: []string{csp, "a", csp, "b"}},
+		{name: "held under another spelling", held: []string{"x-frame-options", "DENY"}, stored: []string{xfo, "DENY"}},
+		{
+			name: "held in two spellings", held: []string{xfo, "DENY", "x-frame-options", "DENY"},
+			stored: []string{xfo, "DENY"},
+		},
+		{name: "past 64 stored lines", held: distinct, stored: distinct},
+		{
+			name: "a trailer announced", trailer: "X-Checksum", held: []string{xfo, "DENY"},
+			stored: []string{xfo, "DENY"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var h fasthttp.ResponseHeader
+			h.DisableNormalizing()
+			for name, value := range apptest.Pairs(tc.held) {
+				h.Add(name, value)
+			}
+			if tc.trailer != "" {
+				require.NoError(t, h.SetTrailer(tc.trailer))
+			}
+			var stored []cachedHeader
+			for name, value := range apptest.Pairs(tc.stored) {
+				stored = append(stored, cachedHeader{key: []byte(name), value: []byte(value)})
+			}
+			require.Equal(t, tc.want, heldAsStored(&h, stored))
+		})
+	}
+}
+
+// An entry's lines share one buffer, so each key and value is capped where it ends.
+func Test_copyLines(t *testing.T) {
+	t.Parallel()
+	require.Nil(t, copyLines(nil))
+	lines := []cachedHeader{
+		{key: []byte("A"), value: []byte("1")},
+		{key: []byte("B"), value: []byte{}},
+		{key: []byte("C"), value: []byte("3")},
+	}
+	copied := copyLines(lines)
+	require.Equal(t, lines, copied)
+	lines[0].key[0] = 'Z'
+	require.Equal(t, "A", string(copied[0].key), "the copy shares no byte with the lines")
+	for i := range copied {
+		require.Equal(t, len(copied[i].key), cap(copied[i].key))
+		require.Equal(t, len(copied[i].value), cap(copied[i].value))
+	}
+	value := copied[0].value
+	value = append(value, 'x')
+	require.Equal(t, "1x", string(value))
+	require.Equal(t, "B", string(copied[1].key), "an append to a value cannot write into the next key")
+}
+
 func Test_isKeptHeader(t *testing.T) {
 	t.Parallel()
 	for name := range keptHeaders {
 		require.LessOrEqual(t, len(name), maxKeptHeaderLen, name)
+		// Without StoreResponseHeaders a miss asks only isKeptHeader of each line.
+		require.False(t, isIgnoredHeader([]byte(name)), "a kept name is never ignored: %s", name)
 		for _, spelled := range []string{name, strings.ToLower(name), strings.ToUpper(name)} {
 			require.True(t, isKeptHeader([]byte(spelled)), spelled)
 		}

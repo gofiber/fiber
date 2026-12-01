@@ -38,6 +38,7 @@ import (
 	"github.com/gofiber/fiber/v3/middleware/compress"
 	"github.com/gofiber/fiber/v3/middleware/encryptcookie"
 	"github.com/gofiber/fiber/v3/middleware/etag"
+	"github.com/gofiber/fiber/v3/middleware/helmet"
 	"github.com/gofiber/fiber/v3/middleware/recover"
 	"github.com/gofiber/utils/v2"
 	"github.com/stretchr/testify/require"
@@ -3961,6 +3962,49 @@ func Benchmark_Cache_MissAuthorization(b *testing.B) {
 
 	require.Equal(b, fiber.StatusOK, fctx.Response.Header.StatusCode())
 	require.Equal(b, cacheMiss, string(fctx.Response.Header.Peek("X-Cache")))
+}
+
+// Benchmark_Cache_Helmet measures a hit and a stored miss with helmet registered before the cache: the entry
+// keeps the eleven lines helmet writes (keptHeaders), and a hit finds them already set.
+func Benchmark_Cache_Helmet(b *testing.B) {
+	b.Run("hit", func(b *testing.B) {
+		app := fiber.New()
+		app.Use(helmet.New(), New())
+		app.Get("/demo", func(c fiber.Ctx) error { return c.SendString("body") })
+		h, fctx := cacheBenchStored(app, fiber.MethodGet, nil)
+
+		b.ReportAllocs()
+
+		for b.Loop() {
+			h(fctx)
+		}
+
+		cacheBenchRequireHit(b, fctx)
+		require.Equal(b, [][]byte{[]byte("nosniff")}, fctx.Response.Header.PeekAll(fiber.HeaderXContentTypeOptions))
+	})
+
+	b.Run("miss", func(b *testing.B) {
+		app := fiber.New()
+		app.Use(helmet.New(), New())
+		app.Get("/*", func(c fiber.Ctx) error { return c.SendString("body") })
+		h := app.Handler()
+		fctx := &fasthttp.RequestCtx{}
+		fctx.Request.Header.SetMethod(fiber.MethodGet)
+
+		b.ReportAllocs()
+
+		n := 0
+		uri := make([]byte, 0, 24)
+		for b.Loop() {
+			n++
+			uri = strconv.AppendInt(append(uri[:0], '/'), int64(n), 10)
+			fctx.Request.SetRequestURIBytes(uri)
+			h(fctx)
+		}
+
+		require.Equal(b, fiber.StatusOK, fctx.Response.Header.StatusCode())
+		require.Equal(b, cacheMiss, string(fctx.Response.Header.Peek("X-Cache")))
+	})
 }
 
 func Benchmark_Cache_Storage(b *testing.B) {

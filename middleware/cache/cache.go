@@ -995,15 +995,25 @@ func New(config ...Config) fiber.Handler {
 					dateValue := utils.AppendHTTPDate(dateBuf[:0], secondsToTime(clampedDate))
 					setFieldLine(&c.Response().Header, fiber.HeaderDate, dateValue, canonical)
 					// Replayed per line; a name the response holds is Set to a placeholder first, keeping line order.
-					var placedBuf [1]uint64
-					placed := placedBuf[:] // the stored lines that write over a placeholder
+					// A line the response already holds as stored, as helmet in front of this one writes it, is left
+					// where it is (heldAsStored).
+					var placedBuf, skippedBuf [1]uint64
+					placed := placedBuf[:]   // the stored lines that write over a placeholder
+					skipped := skippedBuf[:] // the stored lines not replayed
 					if len(e.headers) > 64 {
 						placed = make([]uint64, (len(e.headers)+63)/64)
+						skipped = make([]uint64, len(placed))
 					}
+					skipped[0] = heldAsStored(&c.Response().Header, e.headers)
 					for i := range e.headers {
+						bit := uint64(1) << (i % 64)
+						if skipped[i/64]&bit != 0 {
+							continue
+						}
 						if isIgnoredHeader(e.headers[i].key) {
 							// An entry stored before Set-Cookie joined ignoreHeaders still
 							// carries one, which is not replayed (see ignoreHeaders).
+							skipped[i/64] |= bit
 							continue
 						}
 						name := utils.UnsafeString(e.headers[i].key)
@@ -1013,13 +1023,14 @@ func New(config ...Config) fiber.Handler {
 						}
 						if held := c.Response().Header.PeekAll(name); len(held) > 0 && !bytes.Equal(held[0], replayPlaceholder) {
 							c.Response().Header.SetBytesKV(e.headers[i].key, replayPlaceholder)
-							placed[i/64] |= 1 << (i % 64)
+							placed[i/64] |= bit
 						}
 					}
 					for i := range e.headers {
+						bit := uint64(1) << (i % 64)
 						switch {
-						case isIgnoredHeader(e.headers[i].key):
-						case placed[i/64]&(1<<(i%64)) != 0:
+						case skipped[i/64]&bit != 0:
+						case placed[i/64]&bit != 0:
 							c.Response().Header.SetBytesKV(e.headers[i].key, e.headers[i].value)
 						default:
 							c.Response().Header.AddBytesKV(e.headers[i].key, e.headers[i].value)
@@ -1514,17 +1525,18 @@ func New(config ...Config) fiber.Handler {
 
 		// Store all response headers
 		// (more: https://datatracker.ietf.org/doc/html/rfc2616#section-13.5.1)
-		e.headers = e.headers[:0]
+		// Gathered as the response holds them and copied into one buffer below: a copy of each key and value was
+		// two allocations a line, eleven pairs on every miss with helmet in front.
+		var entryLinesBuf [16]cachedHeader
+		entryLines := entryLinesBuf[:0]
 		// Fields named in Connection are hop-by-hop (RFC 9110 §7.6.1).
 		if !cfg.StoreResponseHeaders && (connection == "" || !headerlist.ContainsFold(connection, fiber.HeaderLocation)) {
 			// Keep a redirect's destination even when headers are not stored: 300 and
 			// 301 are cacheable, so without this the first client got
 			// "301 Location: /new" and every one after it a bare 301.
 			if location := fieldname.First(&c.Response().Header, fiber.HeaderLocation, respCanonical); len(location) > 0 {
-				e.headers = append(e.headers, cachedHeader{
-					key:   utils.CopyBytes(utils.UnsafeBytes(fiber.HeaderLocation)),
-					value: utils.CopyBytes(location),
-				})
+				line := cachedHeader{key: utils.UnsafeBytes(fiber.HeaderLocation), value: location}
+				entryLines = append(entryLines, line)
 			}
 		}
 		// A header that middleware inside this one wrote for the client of this request,
@@ -1537,8 +1549,14 @@ func New(config ...Config) fiber.Handler {
 			downstream = storableFieldLines(&c.Response().Header)
 		}
 		for key, value := range c.Response().Header.All() {
-			if isIgnoredHeader(key) || personal.Has(key) || (!cfg.StoreResponseHeaders && !isKeptHeader(key)) ||
-				(connection != "" && headerlist.ContainsFold(connection, utils.UnsafeString(key))) {
+			if cfg.StoreResponseHeaders {
+				if isIgnoredHeader(key) {
+					continue
+				}
+			} else if !isKeptHeader(key) { // no kept name is ignored, so the one lookup settles both
+				continue
+			}
+			if personal.Has(key) || (connection != "" && headerlist.ContainsFold(connection, utils.UnsafeString(key))) {
 				continue
 			}
 			// Whole fields: a hit clears a stored name before appending its lines. One that restricts the body is
@@ -1550,11 +1568,9 @@ func New(config ...Config) fiber.Handler {
 				}
 			}
 
-			e.headers = append(e.headers, cachedHeader{
-				key:   utils.CopyBytes(key),
-				value: utils.CopyBytes(value),
-			})
+			entryLines = append(entryLines, cachedHeader{key: key, value: value})
 		}
+		e.headers = copyLines(entryLines)
 
 		if cfg.Storage != nil && !e.decodable() {
 			markUnreachable()

@@ -89,6 +89,58 @@ func lookupCachedHeader(headers []cachedHeader, name string) ([]byte, bool) {
 	return nil, false
 }
 
+// copyLines returns lines with their keys and values copied into one buffer, nil for none. Each is capped at
+// its own end, so an append to one cannot write into the next.
+func copyLines(lines []cachedHeader) []cachedHeader {
+	if len(lines) == 0 {
+		return nil
+	}
+	size := 0
+	for i := range lines {
+		size += len(lines[i].key) + len(lines[i].value)
+	}
+	buf := make([]byte, 0, size)
+	copied := make([]cachedHeader, len(lines))
+	for i := range lines {
+		k := len(buf)
+		buf = append(buf, lines[i].key...)
+		v := len(buf)
+		buf = append(buf, lines[i].value...)
+		copied[i] = cachedHeader{key: buf[k:v:v], value: buf[v:len(buf):len(buf)]}
+	}
+	return copied
+}
+
+// heldAsStored returns as bits the stored lines, of the first 64, that a replay would write back where they are:
+// h already holds each as the only line of its name, spelled and valued as stored, and headers holds the name
+// once. With helmet in front of this middleware every line it keeps is one. It walks h once, where a PeekAll per
+// stored line normalized the name and searched for it, and returns 0 for a header announcing a trailer, whose
+// lines the walk does not see.
+func heldAsStored(h *fasthttp.ResponseHeader, headers []cachedHeader) uint64 {
+	if len(headers) == 0 || len(headers) > 64 || fieldname.HasTrailers(h) {
+		return 0
+	}
+	var held, many, repeated, same uint64
+	for key, value := range h.All() {
+		var named uint64 // the stored lines of this line's name
+		for i := range headers {
+			if len(headers[i].key) != len(key) || !utils.EqualFold(headers[i].key, key) {
+				continue
+			}
+			named |= 1 << i
+			if bytes.Equal(headers[i].key, key) && bytes.Equal(headers[i].value, value) {
+				same |= 1 << i
+			}
+		}
+		if named&(named-1) != 0 {
+			repeated |= named // a name stored more than once: a later line is added after the first
+		}
+		many |= held & named // a name h holds more than once
+		held |= named
+	}
+	return same &^ (many | repeated)
+}
+
 // cachedHeadersSetCookie reports whether a stored entry carries a cookie. Only
 // an entry written before Set-Cookie joined ignoreHeaders can, so this asks
 // about a persisted store an older version filled, not about anything this one
