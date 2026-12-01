@@ -27,7 +27,6 @@ import (
 	"unsafe"
 
 	"github.com/gofiber/utils/v2"
-	utilsstrings "github.com/gofiber/utils/v2/strings"
 	"github.com/valyala/fasthttp"
 
 	"github.com/gofiber/fiber/v3/binder"
@@ -762,13 +761,15 @@ func normalizeCompressedFileSuffixes(configured map[string]string) (map[string]s
 		}
 		suffixes[encoding] = suffix
 	}
-	seen := make(map[string]string, 3)
-	for _, encoding := range []string{"gzip", "br", "zstd"} {
-		suffix := suffixes[encoding]
-		if first, ok := seen[utilsstrings.ToLower(suffix)]; ok {
-			return nil, fmt.Errorf("fiber: CompressedFileSuffixes for %q and %q are both %q; the gzip, br and zstd suffixes must be different", first, encoding, suffix)
+	encodings := []string{"gzip", "br", "zstd"}
+	for i, first := range encodings {
+		for _, second := range encodings[i+1:] {
+			// strings.EqualFold, not a lowercased map key: the suffixes may
+			// differ outside ASCII, and utils.ToLower folds ASCII only.
+			if strings.EqualFold(suffixes[first], suffixes[second]) {
+				return nil, fmt.Errorf("fiber: CompressedFileSuffixes for %q and %q are both %q; the gzip, br and zstd suffixes must be different", first, second, suffixes[second])
+			}
 		}
-		seen[utilsstrings.ToLower(suffix)] = encoding
 	}
 	return suffixes, nil
 }

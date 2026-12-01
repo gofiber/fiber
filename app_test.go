@@ -1287,6 +1287,11 @@ func Test_App_Config_CompressedFileSuffixes_Invalid(t *testing.T) {
 			err:        `fiber: CompressedFileSuffixes for "gzip" and "br" are both ".GZ"; the gzip, br and zstd suffixes must be different`,
 		},
 		{
+			name:       "duplicate ignoring case outside ASCII",
+			configured: map[string]string{"gzip": ".Ä", "br": ".ä"},
+			err:        `fiber: CompressedFileSuffixes for "gzip" and "br" are both ".ä"; the gzip, br and zstd suffixes must be different`,
+		},
+		{
 			name:       "unknown key",
 			configured: map[string]string{"brotli": ".br"},
 			err:        `fiber: CompressedFileSuffixes key "brotli" is not supported; fasthttp reads only the gzip, br and zstd suffixes`,
