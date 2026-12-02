@@ -1819,6 +1819,66 @@ func Test_Static_MaxAge_KeepsCacheControl(t *testing.T) {
 	}
 }
 
+// fasthttp wipes the response for a 304 as well. A cache replaces the fields it stored with the ones a 304 carries
+// (RFC 9111 §3.2), so what the middleware ahead set has to be on it as on the 200 (RFC 9110 §15.4.5): a guard's
+// "private, no-store" where MaxAge would write "max-age", its Vary and its cookie.
+func Test_Static_NotModifiedKeepsHeaders(t *testing.T) {
+	t.Parallel()
+	const private = "private, no-store"
+	page := strings.Repeat("<p>compressible</p>", 100)
+	root := staticTestRoot(t, map[string]string{
+		"logo.txt": "LOGO", "page.html": page, "private/report.txt": "REPORT", "private/page.html": page,
+	})
+
+	for _, tc := range []struct {
+		name, target, cacheControl string
+		maxAge                     int
+		guarded, compressed        bool
+	}{
+		{name: "guarded", target: "/private/report.txt", maxAge: 3600, cacheControl: private, guarded: true},
+		{name: "guarded, no MaxAge", target: "/private/report.txt", cacheControl: private, guarded: true},
+		{
+			name: "guarded, compressed", target: "/private/page.html", maxAge: 3600,
+			cacheControl: private, guarded: true, compressed: true,
+		},
+		{name: "open", target: "/logo.txt", maxAge: 3600, cacheControl: "max-age=3600"},
+		{name: "open, compressed", target: "/page.html", compressed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Use("/private", func(c fiber.Ctx) error {
+				c.Set(fiber.HeaderCacheControl, private)
+				c.Vary(fiber.HeaderCookie)
+				c.Cookie(&fiber.Cookie{Name: "session", Value: "s1"})
+				return c.Next()
+			})
+			app.Use(New(root, Config{MaxAge: tc.maxAge, Compress: tc.compressed}))
+
+			var vary []string
+			encoding := ""
+			if tc.guarded {
+				vary = append(vary, fiber.HeaderCookie)
+			}
+			if tc.compressed {
+				vary, encoding = append(vary, fiber.HeaderAcceptEncoding), "gzip"
+			}
+			accept := apptest.WithHeaderIf(fiber.HeaderAcceptEncoding, encoding)
+			since := "" // the Last-Modified of the 200, which the second request asks about
+			for _, status := range []int{fiber.StatusOK, fiber.StatusNotModified} {
+				conditional := apptest.WithHeaderIf(fiber.HeaderIfModifiedSince, since)
+				h := apptest.Expect(t, app, apptest.Req(fiber.MethodGet, tc.target, accept, conditional), status).Header
+				require.Equal(t, tc.cacheControl, strings.Join(h.Values(fiber.HeaderCacheControl), "|"), status)
+				require.Equal(t, strings.Join(vary, ","), strings.ReplaceAll(h.Get(fiber.HeaderVary), " ", ""), status)
+				require.Equal(t, tc.guarded, strings.HasPrefix(h.Get(fiber.HeaderSetCookie), "session=s1"), status)
+				if since = h.Get(fiber.HeaderLastModified); status == fiber.StatusOK {
+					require.NotEmpty(t, since)
+				}
+			}
+		})
+	}
+}
+
 // fasthttp wipes the response to refuse a directory without an index; the route behind static must
 // still answer with what the middleware ahead of it set.
 func Test_Static_DirectoryWithoutIndexKeepsHeaders(t *testing.T) {

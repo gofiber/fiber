@@ -37,7 +37,7 @@ const invalidPathSentinel = "/__fiber_invalid__"
 type rewrite struct {
 	path   []byte
 	sent   []byte                  // the request URI's path as sent, while a listing is built from the routed one
-	header fasthttp.ResponseHeader // the response header before the file server, which wipes it on a 403
+	header fasthttp.ResponseHeader // the response header before the file server, which wipes it on a 403 and a 304
 }
 
 // rewriteKey is the fasthttp user-value key under which PathRewrite finds the rewrite.
@@ -458,9 +458,21 @@ func New(root string, cfg ...Config) fiber.Handler {
 			} else {
 				server.handler(fctx) // a caller's fs.FS runs its code while the response is written
 			}
-			if fctx.Response.StatusCode() == fiber.StatusForbidden {
+			switch fctx.Response.StatusCode() {
+			case fiber.StatusForbidden:
 				rw.header.CopyTo(&fctx.Response.Header)
 				fctx.Response.SetStatusCode(fiber.StatusForbidden)
+			case fiber.StatusNotModified:
+				// fasthttp wipes the response for a 304 too, which has to say what the 200 would (RFC 9110 §15.4.5).
+				// A cache replaces the fields it stored with the ones a 304 carries (RFC 9111 §3.2): without a
+				// guard's "private, no-store" there, MaxAge below would tell the cache it may hand out the file it
+				// holds without asking again. The one field of the file server's own is the Vary of a compressed file.
+				compressed := len(fctx.Response.Header.Peek(fiber.HeaderVary)) > 0
+				rw.header.CopyTo(&fctx.Response.Header)
+				fctx.Response.SetStatusCode(fiber.StatusNotModified)
+				if compressed {
+					c.Vary(fiber.HeaderAcceptEncoding)
+				}
 			}
 
 			if rerouted {

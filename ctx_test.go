@@ -7061,6 +7061,62 @@ func Test_SendFile_KeepsFileServerAnswer(t *testing.T) {
 	}
 }
 
+// fasthttp wipes the response for a 304. A cache replaces the fields it stored with the ones a 304 carries
+// (RFC 9111 §3.2), so what was set before SendFile has to be on it as on the 200 (RFC 9110 §15.4.5): a guard's
+// "private, no-store" where MaxAge would write "max-age", its Vary and its cookie.
+func Test_SendFile_NotModifiedKeepsHeaders(t *testing.T) {
+	t.Parallel()
+	const private = "private, no-store"
+	fixture := byteRangeFixture(t)
+	page := filepath.Join(t.TempDir(), "page.html")
+	require.NoError(t, os.WriteFile(page, []byte(strings.Repeat("<p>compressible</p>", 100)), 0o600))
+	require.NoError(t, os.Chtimes(page, time.Time{}, time.Date(2020, time.January, 2, 3, 4, 5, 0, time.UTC)))
+
+	app := New()
+	app.Use("/guarded", func(c Ctx) error {
+		c.Set(HeaderCacheControl, private)
+		c.Vary(HeaderCookie)
+		c.Cookie(&Cookie{Name: "session", Value: "s1"})
+		return c.Next()
+	})
+	app.Get("/guarded/file", func(c Ctx) error { return c.SendFile(fixture, SendFile{MaxAge: 60}) })
+	app.Get("/guarded/no-max-age", func(c Ctx) error { return c.SendFile(fixture) })
+	app.Get("/guarded/page", func(c Ctx) error { return c.SendFile(page, SendFile{MaxAge: 60, Compress: true}) })
+	app.Get("/open/file", func(c Ctx) error { return c.SendFile(fixture, SendFile{MaxAge: 60}) })
+	app.Get("/open/page", func(c Ctx) error { return c.SendFile(page, SendFile{Compress: true}) })
+
+	for _, tc := range []struct {
+		name, path, cacheControl string
+		guarded, compressed      bool
+	}{
+		{name: "guarded", path: "/guarded/file", cacheControl: private, guarded: true},
+		{name: "guarded, no MaxAge", path: "/guarded/no-max-age", cacheControl: private, guarded: true},
+		{name: "guarded, compressed", path: "/guarded/page", cacheControl: private, guarded: true, compressed: true},
+		{name: "open", path: "/open/file", cacheControl: "max-age=60"},
+		{name: "open, compressed", path: "/open/page", compressed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var vary []string
+			encoding := ""
+			if tc.guarded {
+				vary = append(vary, HeaderCookie)
+			}
+			if tc.compressed {
+				vary, encoding = append(vary, HeaderAcceptEncoding), "gzip"
+			}
+			accept := apptest.WithHeaderIf(HeaderAcceptEncoding, encoding)
+			for since, status := range map[string]int{"": StatusOK, byteRangeLastModified: StatusNotModified} {
+				conditional := apptest.WithHeaderIf(HeaderIfModifiedSince, since)
+				h := apptest.Expect(t, app, apptest.Req(MethodGet, tc.path, accept, conditional), status).Header
+				require.Equal(t, tc.cacheControl, strings.Join(h.Values(HeaderCacheControl), "|"), status)
+				require.Equal(t, strings.Join(vary, ","), strings.ReplaceAll(h.Get(HeaderVary), " ", ""), status)
+				require.Equal(t, tc.guarded, strings.HasPrefix(h.Get(HeaderSetCookie), "session=s1"), status)
+			}
+		})
+	}
+}
+
 func Benchmark_Ctx_SendFile(b *testing.B) {
 	c := apptest.Ctx(b, New())
 
