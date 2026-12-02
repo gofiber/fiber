@@ -1946,10 +1946,10 @@ func lastCopyIndex(routes, ahead []*Route) int {
 }
 
 // buildTree build the prefix tree from the previously registered routes
-func (app *App) buildTree() {
+func (app *App) buildTree() *App { //nolint:unparam // main's signature, kept so this branch leaves buildTree unchanged
 	// If routes haven't been refreshed, nothing to do
 	if !app.hasRoutesRefreshed {
-		return
+		return app
 	}
 
 	// 1) First loop: determine all possible 3-char prefixes ("treePaths") for each method.
@@ -2039,8 +2039,9 @@ func (app *App) buildTree() {
 
 	app.buildSkipIndexes()
 
-	// reset the flag
+	// reset the flag and return
 	app.hasRoutesRefreshed = false
+	return app
 }
 
 // dropsOptionalSlashBelowTreeHash reports whether a route's leading constant
