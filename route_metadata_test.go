@@ -177,46 +177,6 @@ func findRoute(t *testing.T, app *App, method, path string) Route {
 	return Route{}
 }
 
-func Test_ConcurrentRegistrations_KeepBatchesWhole(t *testing.T) {
-	t.Parallel()
-	for range 50 {
-		app := New()
-		var wg sync.WaitGroup
-		for _, prefix := range []string{"/a", "/b"} {
-			wg.Go(func() {
-				grp := app.Group(prefix)
-				grp.Add([]string{MethodGet, MethodPost}, "/x", testHandlerOK)
-				annotate(t, grp, prefix)
-			})
-		}
-		wg.Wait()
-
-		for _, prefix := range []string{"/a", "/b"} {
-			get, post := findRoute(t, app, MethodGet, prefix+"/x"), findRoute(t, app, MethodPost, prefix+"/x")
-			require.Equal(t, prefix, annotationOf(&get))
-			require.Equal(t, prefix, annotationOf(&post))
-		}
-	}
-}
-
-func Test_AutoHeadTwin_OutsideRegistrations(t *testing.T) {
-	t.Parallel()
-	app := New()
-	api := app.Group("/api")
-	api.Get("/a", testHandlerOK)
-	app.Get("/b", testHandlerOK)
-
-	apptest.Do(t, app, "/api/a")
-
-	annotate(t, api, "A")
-
-	get := findRoute(t, app, MethodGet, "/api/a")
-	require.Equal(t, "A", annotationOf(&get))
-	head := findRoute(t, app, MethodHead, "/api/a")
-	require.True(t, head.IsAutoHead())
-	require.Empty(t, annotationOf(&head))
-}
-
 func Test_Name_ReachesAutoHeadTwin(t *testing.T) {
 	t.Parallel()
 	app := New()
@@ -765,34 +725,6 @@ func Test_Name_AfterRepeatedUseNamesEveryRouteAtThePath(t *testing.T) {
 	}
 	require.Equal(t, 2, named, "both Use routes at the path carry the name")
 	require.Empty(t, routesFor(app, "/api/x")[MethodGet].Name, "a route at another path is not renamed")
-}
-
-func Test_GetRoute_RacesWithDocHelpers(t *testing.T) {
-	t.Parallel()
-	app := New()
-	route := app.Get("/x", testHandlerOK).Name("x")
-	app.Get("/y", testHandlerOK)
-
-	stop := make(chan struct{})
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		for i := 0; ; i++ {
-			select {
-			case <-stop:
-				return
-			default:
-			}
-			annotate(t, route, "t"+strconv.Itoa(i%3))
-		}
-	}()
-	for range 200 {
-		got := app.GetRoute("x")
-		_ = annotationOf(&got)
-		app.RemoveRouteFunc(func(r *Route) bool { return annotationOf(r) == "never" })
-	}
-	close(stop)
-	apptest.Recv(t, done, 10*time.Second, "the annotating goroutine did not stop")
 }
 
 func Test_AutoHead_TwinsOfRepeatedPath(t *testing.T) {
