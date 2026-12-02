@@ -25,11 +25,6 @@ import (
 	"github.com/valyala/fasthttp"
 )
 
-// skipSlashFilters makes match skip its slash-count quick rejects.
-const skipSlashFilters = 0
-
-var routeIDs atomic.Uint64
-
 const (
 	// filterMinBucket is the number of routes from which a bucket carries a
 	// bucketFilter. The scan reaches the routes of a smaller bucket directly
@@ -517,15 +512,6 @@ func (r *Route) InnerHandlers() []Handler {
 	return r.Handlers
 }
 
-// Domain returns the host pattern from app.Domain, or "" for any host. A route behind several patterns,
-// as a Domain-mounted app's route can be, reports the innermost; see Domains.
-func (r *Route) Domain() string {
-	if len(r.hosts) == 0 {
-		return ""
-	}
-	return r.hosts[0].pattern
-}
-
 // Domains returns every host pattern the route is behind, innermost first, or nil for any host. A request
 // reaches the route only when its hostname matches all of them.
 func (r *Route) Domains() []string {
@@ -704,6 +690,13 @@ func (r *Route) match(detectionPath, path string, params *[maxParams]string, pat
 	// No match
 	return false
 }
+
+// skipSlashFilters is the slash count to pass match for it to skip its quick
+// rejects on the route's slash bounds and probe, which is what 0 means to it:
+// a real detection path holds at least one '/'. pathSlashCount returns it when
+// no route consults the count, and a filtered bucket's scan passes it for a
+// route whose scan head already applied both filters.
+const skipSlashFilters = 0
 
 // matchParams is the parametric branch of match, kept out of line so match
 // stays small on the middleware and static-endpoint paths every request takes.
@@ -1422,6 +1415,9 @@ func (app *App) explicitHeadPositionLocked(m int, route *Route) int {
 	return len(stack)
 }
 
+// routeIDs hands out the ids shared by the per-method copies of a registration.
+var routeIDs atomic.Uint64
+
 func (app *App) register(methods []string, pathRaw string, group *Group, handlers ...Handler) uint64 {
 	return app.registerChain(methods, pathRaw, group, nil, nil, handlers)
 }
@@ -1722,7 +1718,9 @@ func (app *App) ensureAutoHeadRoutesLocked() []*Route {
 	if app.autoHeadRouteID == currentRouteID && app.autoHeadStackLen == len(app.stack[headIndex]) {
 		return nil
 	}
-	// Recorded on the normal exits only: a scan aborted by a panic must not be marked complete.
+	// Recorded on the normal exits only: a scan aborted by a panic must not be
+	// marked complete, which would keep every HEAD request that needed a
+	// companion at 405 for the lifetime of the process.
 	recordScan := func() {
 		app.autoHeadRouteID = routeIDs.Load()
 		app.autoHeadStackLen = len(app.stack[headIndex])
@@ -2041,6 +2039,7 @@ func (app *App) buildTree() {
 
 	app.buildSkipIndexes()
 
+	// reset the flag
 	app.hasRoutesRefreshed = false
 }
 

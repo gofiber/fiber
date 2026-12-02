@@ -1460,7 +1460,6 @@ func (app *App) ShutdownWithContext(ctx context.Context) error {
 // the server is told to stop. A Serve that has not registered its listener by then closes
 // nothing in that shutdown, and the listener of the run finds the news instead.
 func (app *App) runShutdown(ctx context.Context, afterPreHooks func()) error {
-	// Do not hold app.mutex across the shutdown wait: in-flight handlers may take it and deadlock.
 	app.mutex.Lock()
 	server := app.server
 	app.mutex.Unlock()
@@ -1469,9 +1468,12 @@ func (app *App) runShutdown(ctx context.Context, afterPreHooks func()) error {
 		return ErrNotRunning
 	}
 
-	app.hooks.executeOnPreShutdownHooks()
-
+	// The drain waits for in-flight handlers, so the mutex must not be held
+	// meanwhile: a handler taking it (RebuildTree, Name, ...) would never finish.
 	var err error
+
+	// Execute the Shutdown hook
+	app.hooks.executeOnPreShutdownHooks()
 	// Use a closure so the hooks receive the final error; a plain
 	// `defer ...(err)` would capture the nil value at registration time.
 	defer func() { app.hooks.executeOnPostShutdownHooks(err) }()

@@ -66,6 +66,16 @@ func Test_ValueStopsAtMaxDepth(t *testing.T) {
 	cyclicList := []any{nil}
 	cyclicList[0] = cyclicList
 	require.NotPanics(t, func() { _ = Value(cyclicList) })
+
+	type metadata map[string]any
+	named := metadata{}
+	named["self"] = named
+	require.NotPanics(t, func() { _ = Value(named) }, "a named map type")
+
+	type list []any
+	namedList := list{nil}
+	namedList[0] = namedList
+	require.NotPanics(t, func() { _ = Value(namedList) }, "a named slice type")
 }
 
 func Test_ValueClonesStructsPointersAndArrays(t *testing.T) {

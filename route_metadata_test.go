@@ -13,7 +13,6 @@ import (
 
 	"github.com/gofiber/fiber/v3/internal/apptest"
 
-	"github.com/gofiber/fiber/v3/internal/deepcopy"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -603,19 +602,6 @@ func Test_GroupMount_DoesNotRetargetPreviousRoute(t *testing.T) {
 	}
 }
 
-func Test_CopyAnyValue_NamedMapCycle(t *testing.T) {
-	t.Parallel()
-	type metadata map[string]any
-	cyclic := metadata{}
-	cyclic["self"] = cyclic
-	require.NotPanics(t, func() { _ = deepcopy.Value(cyclic) })
-
-	type list []any
-	cyclicList := list{nil}
-	cyclicList[0] = cyclicList
-	require.NotPanics(t, func() { _ = deepcopy.Value(cyclicList) })
-}
-
 func findRoute(t *testing.T, app *App, method, path string) Route {
 	t.Helper()
 	routes := app.GetRoutes()
@@ -866,10 +852,10 @@ func Test_AutoHeadPrune_IsDomainScoped(t *testing.T) {
 			continue
 		}
 		if route.IsAutoHead() {
-			twins[route.Domain()]++
+			twins[firstOrEmpty(route.Domains())]++
 			continue
 		}
-		explicit[route.Domain()]++
+		explicit[firstOrEmpty(route.Domains())]++
 	}
 	require.Equal(t, map[string]int{"b.example": 1}, twins)
 	require.Equal(t, map[string]int{"a.example": 1}, explicit)
@@ -916,17 +902,6 @@ func Test_Route_GroupIdentity_MergedRegistrationTakesLatestGroup(t *testing.T) {
 func Test_Domain_UseRejectsInvalidHandler(t *testing.T) {
 	t.Parallel()
 	require.Panics(t, func() { New().Domain("api.example.com").Use(12345) })
-}
-
-func Test_Route_Domain(t *testing.T) {
-	t.Parallel()
-	app := New()
-	app.Get("/plain", testHandlerOK)
-	app.Domain("api.example").Get("/scoped", testHandlerOK)
-	plain := findRoute(t, app, MethodGet, "/plain")
-	scoped := findRoute(t, app, MethodGet, "/scoped")
-	require.Empty(t, plain.Domain())
-	require.Equal(t, "api.example", scoped.Domain())
 }
 
 func handlerPointer(h Handler) uintptr { return reflect.ValueOf(h).Pointer() }
@@ -1516,7 +1491,6 @@ func Test_Route_Domains(t *testing.T) {
 	for _, route := range app.GetRoutes(true) {
 		if route.Method == MethodGet && !route.IsAutoHead() {
 			domains[route.Path] = route.Domains()
-			require.Equal(t, route.Domain(), firstOrEmpty(route.Domains()), route.Path)
 		}
 	}
 	require.Equal(t, []string{"a.example.com"}, domains["/a"])
