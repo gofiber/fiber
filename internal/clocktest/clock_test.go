@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gofiber/utils/v2"
 	"github.com/stretchr/testify/require"
 )
 
@@ -46,4 +47,18 @@ func Test_Clock_ConcurrentUse(t *testing.T) {
 	}
 	wg.Wait()
 	require.Equal(t, time.Unix(800, 0), clock.Now())
+}
+
+func Test_SleepPast(t *testing.T) {
+	t.Parallel()
+	for _, ttl := range []time.Duration{0, 1500 * time.Millisecond} {
+		t.Run(ttl.String(), func(t *testing.T) {
+			t.Parallel()
+			utils.StartTimeStampUpdater()
+			from, start := utils.Timestamp(), time.Now()
+			SleepPast(t, ttl)
+			require.GreaterOrEqual(t, time.Since(start), ttl)
+			require.GreaterOrEqual(t, utils.Timestamp(), from+uint32(ttl.Seconds()))
+		})
+	}
 }

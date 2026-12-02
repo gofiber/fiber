@@ -57,17 +57,23 @@ func (f *fakeTB) FailNow() {
 
 func (f *fakeTB) Cleanup(fn func()) { f.cleanups = append(f.cleanups, fn) }
 
-// run calls fn with f and then the registered cleanups, like a finished test.
+// run calls fn with f and then the registered cleanups, like a finished test. Each runs on its
+// own goroutine, so a FailNow in fn or in a cleanup ends that goroutine and not the test's.
 func (f *fakeTB) run(fn func(tb *fakeTB)) {
+	onOwnGoroutine(func() { fn(f) })
+	for _, cleanup := range slices.Backward(f.cleanups) {
+		onOwnGoroutine(cleanup)
+	}
+}
+
+// onOwnGoroutine calls fn on a new goroutine and waits for it to end.
+func onOwnGoroutine(fn func()) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		fn(f)
+		fn()
 	}()
 	<-done
-	for _, cleanup := range slices.Backward(f.cleanups) {
-		cleanup()
-	}
 }
 
 func (f *fakeTB) output() string { return strings.Join(f.messages, "\n") }
