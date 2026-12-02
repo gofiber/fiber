@@ -54,7 +54,7 @@ func escapeRawQuery(raw string) string {
 	var b []byte
 	for i := 0; i < len(raw); i++ {
 		c := raw[i]
-		valid := isValidRawQueryByte(c) || (c == '%' && i+2 < len(raw) && isQueryHexDigit(raw[i+1]) && isQueryHexDigit(raw[i+2]))
+		valid := isValidRawQueryByte(c) || (c == '%' && i+2 < len(raw) && isHexDigit(raw[i+1]) && isHexDigit(raw[i+2]))
 		if valid {
 			if b != nil {
 				b = append(b, c)
@@ -86,10 +86,6 @@ func isValidRawQueryByte(c byte) bool {
 	default:
 		return false
 	}
-}
-
-func isQueryHexDigit(c byte) bool {
-	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
 }
 
 // validateUpstream parses raw, enforces the scheme allowlist, and unless

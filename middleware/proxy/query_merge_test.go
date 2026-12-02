@@ -14,7 +14,7 @@ func Test_JoinUpstreamPath_QueryMerge(t *testing.T) {
 	baseWithQuery := proxyTestParseUpstream(t, "http://upstream.example/api?version=1")
 	baseWithoutQuery := proxyTestParseUpstream(t, "http://upstream.example/api")
 
-	t.Run("default keeps legacy client-replaces-base behavior", func(t *testing.T) {
+	t.Run("default replaces the base query with the client query", func(t *testing.T) {
 		t.Parallel()
 		require.Equal(t, "http://upstream.example/api?version=1", joinUpstreamPath(baseWithQuery, ""))
 		require.Equal(t, "http://upstream.example/api/items", joinUpstreamPath(baseWithQuery, "/items"))
@@ -118,6 +118,13 @@ func Test_Forward_UpstreamQueryMerge(t *testing.T) {
 			allowQueryMerge: true,
 			req:             apptest.Req(fiber.MethodGet, "/orders?status=open"),
 			wantBody:        "/v1/orders?format=json&status=open",
+		},
+		{
+			name:            "BalancerForward AllowQueryMerge escapes raw spaces and stray percents in base query",
+			handler:         func() fiber.Handler { return BalancerForward([]string{upstreamURL + "/v1?q=a b&d=10%"}) },
+			allowQueryMerge: true,
+			req:             apptest.Req(fiber.MethodGet, "/orders?page=2"),
+			wantBody:        "/v1/orders?q=a%20b&d=10%25&page=2",
 		},
 		{
 			name:            "BalancerForward AllowQueryMerge keeps duplicate key with base value first",
