@@ -54,16 +54,26 @@ app.Use(earlydata.New(earlydata.Config{
 | Property       | Type                    | Description | Default                                                |
 |:---------------|:------------------------|:-----------|:-------------------------------------------------------|
 | Next           | `func(fiber.Ctx) bool` | Skip this middleware when the function returns true. | `nil` |
-| IsEarlyData    | `func(fiber.Ctx) bool` | Reports whether the request used early data. | Function checking if "Early-Data" header equals "1" |
+| IsEarlyData    | `func(fiber.Ctx) bool` | Reports whether the request used early data. | Function returning true when the "Early-Data" request header is present (per RFC 8470 §5.1) |
 | AllowEarlyData | `func(fiber.Ctx) bool` | Decides if an early-data request should be allowed. | Function rejecting on unsafe and allowing safe methods |
 | Error          | `error`                 | Returned when an early-data request is rejected. | `fiber.ErrTooEarly` |
 
 ## Default Config
 
+By default, `ConfigDefault.IsEarlyData` treats any `Early-Data` request header (case-insensitively, including invalid values or repeated lines) as early data per RFC 8470 §5.1. Fiber drops request trailers before the handlers run, so an `Early-Data` trailer is never seen.
+
+An equivalent custom implementation using only public APIs:
+
 ```go
 var ConfigDefault = Config{
     IsEarlyData: func(c fiber.Ctx) bool {
-        return c.Get(DefaultHeaderName) == DefaultHeaderTrueValue
+        h := &c.Request().Header
+        for k := range h.All() {
+            if bytes.EqualFold(k, []byte(earlydata.DefaultHeaderName)) {
+                return true
+            }
+        }
+        return false
     },
     AllowEarlyData: func(c fiber.Ctx) bool {
         return c.IsSafe()
@@ -76,7 +86,8 @@ var ConfigDefault = Config{
 
 ```go
 const (
-    DefaultHeaderName      = "Early-Data"
+    DefaultHeaderName = "Early-Data"
+    // Deprecated: Per RFC 8470 §5.1, any presence of Early-Data indicates early data.
     DefaultHeaderTrueValue = "1"
 )
 ```

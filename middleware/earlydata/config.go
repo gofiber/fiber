@@ -2,10 +2,14 @@ package earlydata
 
 import (
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/fieldname"
+	"github.com/gofiber/fiber/v3/internal/headerlookup"
 )
 
 const (
-	DefaultHeaderName      = "Early-Data"
+	DefaultHeaderName = "Early-Data"
+	// Deprecated: Per RFC 8470 §5.1, any presence of the Early-Data field indicates
+	// early data; ConfigDefault.IsEarlyData no longer compares against this value.
 	DefaultHeaderTrueValue = "1"
 )
 
@@ -18,7 +22,7 @@ type Config struct {
 
 	// IsEarlyData returns whether the request is an early-data request.
 	//
-	// Optional. Default: a function which checks if the "Early-Data" request header equals "1".
+	// Optional. Default: a function which returns true if the "Early-Data" request header is present (per RFC 8470 §5.1).
 	IsEarlyData func(c fiber.Ctx) bool
 
 	// AllowEarlyData returns whether the early-data request should be allowed or rejected.
@@ -35,7 +39,8 @@ type Config struct {
 // ConfigDefault is the default config
 var ConfigDefault = Config{
 	IsEarlyData: func(c fiber.Ctx) bool {
-		return c.Get(DefaultHeaderName) == DefaultHeaderTrueValue
+		// RFC 8470 §5.1: multiple or invalid instances count as a single "1". Trailers never reach here.
+		return len(fieldname.Lines(&c.Request().Header, DefaultHeaderName, headerlookup.Canonical(c))) > 0
 	},
 
 	AllowEarlyData: func(c fiber.Ctx) bool {
