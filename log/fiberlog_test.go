@@ -45,7 +45,7 @@ func Test_FiberlogFatal(t *testing.T) {
 	require.Equal(t, "[Fatal] fatal\n[Fatal] fatal 1\n[Fatal] fatal k=v\n", buf.String())
 }
 
-// conventions:ignore parallel: legacy, sequential before the rule; make it parallel and delete this line
+// conventions:ignore parallel: swaps the package-global logger
 func Test_SetLogger(t *testing.T) {
 	setLog := &defaultLogger{stdlog: log.New(os.Stderr, "", log.LstdFlags|log.Lshortfile|log.Lmicroseconds), depth: 6}
 
@@ -67,7 +67,7 @@ var logLevelCases = []struct {
 }
 
 // Test_Fiberlog_SetLevel runs serially because SetLogger swaps the package-global logger.
-// conventions:ignore parallel: legacy, sequential before the rule; make it parallel and delete this line
+// conventions:ignore parallel: swaps the package-global logger
 func Test_Fiberlog_SetLevel(t *testing.T) {
 	mockLogger := &defaultLogger{}
 	SetLogger(mockLogger)

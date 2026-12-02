@@ -559,8 +559,8 @@ func Benchmark_Utils_GetOffer(b *testing.B) {
 	}
 }
 
-// conventions:ignore parallel: legacy, sequential before the rule; make it parallel and delete this line
 func Test_Utils_ParamsMatch(t *testing.T) {
+	t.Parallel()
 	testCases := []struct {
 		description string
 		accept      headerParams

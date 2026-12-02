@@ -164,15 +164,16 @@ func Test_HasConfiguredServices(t *testing.T) {
 	})
 }
 
-// conventions:ignore parallel: legacy, sequential before the rule; make it parallel and delete this line
 func Test_InitServices(t *testing.T) {
 	t.Parallel()
 	t.Run("no-services", func(t *testing.T) {
+		t.Parallel()
 		app := &App{configured: Config{}}
 		require.NotPanics(t, app.initServices)
 	})
 
 	t.Run("start/success", func(t *testing.T) {
+		t.Parallel()
 		// Initialize the app using the struct and defining the state and hooks manually,
 		// because we are not checking the shutdown hooks in this test.
 		app := rootMiscAServicesApp(&mockService{name: "dep1"}, &mockService{name: "dep2"})
@@ -183,6 +184,7 @@ func Test_InitServices(t *testing.T) {
 	})
 
 	t.Run("start/error", func(t *testing.T) {
+		t.Parallel()
 		// Initialize the app using the struct and defining the state and hooks manually,
 		// because we are not checking the shutdown hooks in this test.
 		app := rootMiscAServicesApp(
@@ -257,9 +259,10 @@ func Test_InitServices(t *testing.T) {
 	}
 }
 
-// conventions:ignore parallel: legacy, sequential before the rule; make it parallel and delete this line
 func Test_StartServices(t *testing.T) {
+	t.Parallel()
 	t.Run("no-services", func(t *testing.T) {
+		t.Parallel()
 		app := rootMiscAServicesApp()
 
 		require.NoError(t, app.startServices(context.Background()))
@@ -267,6 +270,7 @@ func Test_StartServices(t *testing.T) {
 	})
 
 	t.Run("successful-start", func(t *testing.T) {
+		t.Parallel()
 		app := rootMiscAServicesApp(&mockService{name: "dep1"}, &mockService{name: "dep2"})
 
 		require.NoError(t, app.startServices(context.Background()))
@@ -274,6 +278,7 @@ func Test_StartServices(t *testing.T) {
 	})
 
 	t.Run("failed-start", func(t *testing.T) {
+		t.Parallel()
 		app := rootMiscAServicesApp(
 			&mockService{name: "dep1", startError: errors.New(startErrorMessage + " 1")},
 			&mockService{name: "dep2", startError: errors.New(startErrorMessage + " 2")},
@@ -288,7 +293,9 @@ func Test_StartServices(t *testing.T) {
 	})
 
 	t.Run("context", func(t *testing.T) {
+		t.Parallel()
 		t.Run("already-canceled", func(t *testing.T) {
+			t.Parallel()
 			app := rootMiscAServicesApp(&mockService{name: "dep1"})
 			ctx, cancel := context.WithCancel(context.Background())
 			cancel()
@@ -298,6 +305,7 @@ func Test_StartServices(t *testing.T) {
 		})
 
 		t.Run("cancellation", func(t *testing.T) {
+			t.Parallel()
 			// The service takes longer to start than the context lasts.
 			app := rootMiscAServicesApp(&mockService{name: "slow-dep", startDelay: 200 * time.Millisecond})
 			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
@@ -309,9 +317,10 @@ func Test_StartServices(t *testing.T) {
 	})
 }
 
-// conventions:ignore parallel: legacy, sequential before the rule; make it parallel and delete this line
 func Test_ShutdownServices(t *testing.T) {
+	t.Parallel()
 	t.Run("no-services", func(t *testing.T) {
+		t.Parallel()
 		app := rootMiscAServicesApp()
 
 		require.NoError(t, app.shutdownServices(context.Background()))
@@ -319,6 +328,7 @@ func Test_ShutdownServices(t *testing.T) {
 	})
 
 	t.Run("successful-shutdown", func(t *testing.T) {
+		t.Parallel()
 		app := rootMiscAStartedServicesApp(&mockService{name: "dep1"}, &mockService{name: "dep2"})
 
 		require.NoError(t, app.shutdownServices(context.Background()))
@@ -326,6 +336,7 @@ func Test_ShutdownServices(t *testing.T) {
 	})
 
 	t.Run("failed-shutdown", func(t *testing.T) {
+		t.Parallel()
 		srv1 := &mockService{name: "dep1", terminateError: errors.New(terminateErrorMessage + " 1")}
 		srv2 := &mockService{name: "dep2", terminateError: errors.New(terminateErrorMessage + " 2")}
 		srv3 := &mockService{name: "dep3"}
@@ -339,7 +350,9 @@ func Test_ShutdownServices(t *testing.T) {
 	})
 
 	t.Run("context", func(t *testing.T) {
+		t.Parallel()
 		t.Run("already-canceled", func(t *testing.T) {
+			t.Parallel()
 			app := rootMiscAStartedServicesApp(&mockService{name: "dep1"})
 			ctx, cancel := context.WithCancel(context.Background())
 			cancel()
@@ -352,6 +365,7 @@ func Test_ShutdownServices(t *testing.T) {
 		})
 
 		t.Run("cancellation", func(t *testing.T) {
+			t.Parallel()
 			// The service takes longer to terminate than the context lasts.
 			app := rootMiscAStartedServicesApp(&mockService{name: "slow-dep", terminateDelay: 200 * time.Millisecond})
 			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
@@ -393,15 +407,17 @@ func Test_NewConfiguredServicesNil(t *testing.T) {
 	require.PanicsWithError(t, "fiber: service at index 0 is nil", func() { New(Config{Services: []Service{nil}}) })
 }
 
-// conventions:ignore parallel: legacy, sequential before the rule; make it parallel and delete this line
 func Test_ServiceContextProviders(t *testing.T) {
+	t.Parallel()
 	t.Run("no-provider", func(t *testing.T) {
+		t.Parallel()
 		app := &App{configured: Config{}, state: newState()}
 		require.Equal(t, context.Background(), app.servicesStartupCtx())
 		require.Equal(t, context.Background(), app.servicesShutdownCtx())
 	})
 
 	t.Run("with-provider", func(t *testing.T) {
+		t.Parallel()
 		ctx := context.TODO()
 		app := &App{
 			configured: Config{

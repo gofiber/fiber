@@ -273,7 +273,7 @@ func Test_CORS_AllowOrigins_WildcardEndsList(t *testing.T) {
 
 // Test that a warning is logged when AllowOrigins allows all origins and
 // AllowOriginsFunc is also provided.
-// conventions:ignore parallel: legacy, sequential before the rule; make it parallel and delete this line
+// conventions:ignore parallel: redirects the output of the package-global logger
 func Test_CORS_Warn_AllowAllOrigins_WithFunc(t *testing.T) {
 	var buf bytes.Buffer
 	log.SetOutput(&buf)
@@ -858,7 +858,7 @@ func Test_CORS_setSimpleHeaders_NilConfig(t *testing.T) {
 // AllowCredentials is true and the resolved origin is "*", the middleware logs
 // a warning and still reflects the value (the configuration is considered
 // invalid, but the header is set to surface the misconfiguration).
-// conventions:ignore parallel: legacy, sequential before the rule; make it parallel and delete this line
+// conventions:ignore parallel: redirects the output of the package-global logger
 func Test_CORS_setSimpleHeaders_WildcardWithCredentials(t *testing.T) {
 	var buf bytes.Buffer
 	log.SetOutput(&buf)

@@ -237,8 +237,8 @@ func Test_returnErr(t *testing.T) {
 	}
 }
 
-// conventions:ignore parallel: legacy, sequential before the rule; make it parallel and delete this line
 func Test_AcquireReleaseBind(t *testing.T) {
+	t.Parallel()
 	b := AcquireBind()
 	b.shouldSkipErrHandling = false
 	b.shouldSkipValidation = true
@@ -940,7 +940,7 @@ func Test_Bind_Sources_Schema(t *testing.T) {
 //
 // Neither this test nor its subtests are parallel: binder.SetParserDecoder replaces the decoders every bind in the
 // process uses, so no other test may bind while one of them is installed.
-// conventions:ignore parallel: legacy, sequential before the rule; make it parallel and delete this line
+// conventions:ignore parallel: binder.SetParserDecoder replaces the decoders every bind in the process uses
 func Test_Bind_WithSetParserDecoder(t *testing.T) {
 	type NonRFCTime time.Time
 
@@ -1209,7 +1209,6 @@ func Benchmark_Bind_RespHeader_Map(b *testing.B) {
 	require.NoError(b, err)
 }
 
-// conventions:ignore parallel: legacy, sequential before the rule; make it parallel and delete this line
 func Test_Bind_Body(t *testing.T) {
 	t.Parallel()
 	app := New(Config{
@@ -1267,17 +1266,23 @@ func Test_Bind_Body(t *testing.T) {
 		require.Equal(t, "john", d.Name)
 	}
 
-	t.Run("JSON", func(t *testing.T) { testDecodeParser(t, MIMEApplicationJSON, []byte(`{"name":"john"}`)) })
+	t.Run("JSON", func(t *testing.T) {
+		t.Parallel()
+		testDecodeParser(t, MIMEApplicationJSON, []byte(`{"name":"john"}`))
+	})
 	t.Run("MsgPack", func(t *testing.T) {
+		t.Parallel()
 		testDecodeParser(t, MIMEApplicationMsgPack, []byte{0x81, 0xa4, 0x6e, 0x61, 0x6d, 0x65, 0xa4, 0x6a, 0x6f, 0x68, 0x6e})
 		require.Error(t, bindBody(t, MIMEApplicationMsgPack, []byte{0xFF, 0xFF}, new(Demo)))
 	})
 	t.Run("CBOR", func(t *testing.T) {
+		t.Parallel()
 		enc, err := cbor.Marshal(&Demo{Name: "john"})
 		require.NoError(t, err)
 		testDecodeParser(t, MIMEApplicationCBOR, enc)
 
 		t.Run("Invalid", func(t *testing.T) {
+			t.Parallel()
 			c := apptest.Ctx(t, app)
 			c.Request().Header.SetContentType(MIMEApplicationCBOR)
 			c.Request().SetBody([]byte{0xFF, 0xFF}) // not CBOR
@@ -1286,16 +1291,22 @@ func Test_Bind_Body(t *testing.T) {
 	})
 
 	t.Run("XML", func(t *testing.T) {
+		t.Parallel()
 		testDecodeParser(t, MIMEApplicationXML, []byte(`<Demo><name>john</name></Demo>`))
 	})
 
-	t.Run("Form", func(t *testing.T) { testDecodeParser(t, MIMEApplicationForm, []byte("name=john")) })
+	t.Run("Form", func(t *testing.T) {
+		t.Parallel()
+		testDecodeParser(t, MIMEApplicationForm, []byte("name=john"))
+	})
 
 	t.Run("MultipartForm", func(t *testing.T) {
+		t.Parallel()
 		testDecodeParser(t, MIMEMultipartForm+`;boundary="b"`, []byte("--b\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\njohn\r\n--b--"))
 	})
 
 	t.Run("ErrorInvalidContentType", func(t *testing.T) {
+		t.Parallel()
 		require.Error(t, bindBody(t, "invalid-content-type", []byte(""), nil))
 	})
 
@@ -1307,6 +1318,7 @@ func Test_Bind_Body(t *testing.T) {
 	})
 
 	t.Run("ErrorMalformedMultipart", func(t *testing.T) {
+		t.Parallel()
 		require.Error(t, bindBody(t, MIMEMultipartForm+`;boundary="b"`, []byte("--b"), nil))
 	})
 
@@ -1623,8 +1635,8 @@ func (b *customBinderReturningError) Parse(_ Ctx, _ any) error {
 	return b.err
 }
 
-// conventions:ignore parallel: legacy, sequential before the rule; make it parallel and delete this line
 func Test_Bind_CustomBinder(t *testing.T) {
+	t.Parallel()
 	app := New()
 	c := apptest.Ctx(t, app)
 
@@ -1701,8 +1713,8 @@ func Test_Bind_CustomBinder_Validation(t *testing.T) {
 	}
 }
 
-// conventions:ignore parallel: legacy, sequential before the rule; make it parallel and delete this line
 func Test_Bind_WithAutoHandling(t *testing.T) {
+	t.Parallel()
 	c := apptest.Ctx(t, New())
 
 	type RequiredQuery struct {
@@ -1845,8 +1857,8 @@ func Test_Bind_ValidateStruct_NilTarget(t *testing.T) {
 	require.Equal(t, 0, validator.calls)
 }
 
-// conventions:ignore parallel: legacy, sequential before the rule; make it parallel and delete this line
 func Test_Bind_StructValidator(t *testing.T) {
+	t.Parallel()
 	c := apptest.Ctx(t, New(Config{StructValidator: &structValidator{}}))
 
 	rq := new(simpleQuery)
