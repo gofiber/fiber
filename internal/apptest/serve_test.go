@@ -111,7 +111,19 @@ func Test_FieldLines(t *testing.T) {
 // Not parallel: testing.AllocsPerRun panics when it is called during a parallel test.
 func Test_FewestAllocs(t *testing.T) {
 	var sink []byte
-	require.Zero(t, apptest.FewestAllocs(3, 10, func() {}))
+	calls := 0
+	require.Zero(t, apptest.FewestAllocs(3, 10, func() { calls++ }))
+	require.Equal(t, 11, calls, "no sample after a zero")
 	require.InDelta(t, 1, apptest.FewestAllocs(3, 10, func() { sink = make([]byte, 64) }), 0)
 	require.Len(t, sink, 64)
+
+	// AllocsPerRun calls fn runs+1 times per sample, so only the first two samples allocate.
+	calls = 0
+	require.Zero(t, apptest.FewestAllocs(3, 10, func() {
+		calls++
+		if calls <= 22 {
+			sink = make([]byte, 64)
+		}
+	}))
+	require.Equal(t, 33, calls, "sampled until the zero")
 }
