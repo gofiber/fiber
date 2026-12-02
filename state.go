@@ -312,52 +312,38 @@ func (s *State) restoreStartedServices(services []Service) {
 	s.services = append(services, s.services...)
 }
 
-// serviceKeys returns a slice containing all keys present for services in the application's State.
-func (s *State) serviceKeys() []string {
-	// Pre-allocate with estimated capacity to reduce allocations
-	keys := make([]string, 0, 8)
-	s.dependencies.Range(func(key, _ any) bool {
-		keyStr, ok := key.(string)
-		if !ok {
-			return true
-		}
-
-		if !strings.HasPrefix(keyStr, s.servicePrefix) {
-			return true // Continue iterating if key doesn't have service prefix
-		}
-
-		keys = append(keys, keyStr)
-		return true
-	})
-
-	return keys
-}
-
-// Services returns a map containing all services present in the State.
-// The key is the hash of the service String() value and the value is the service itself.
-func (s *State) Services() map[string]Service {
-	services := make(map[string]Service)
+// rangeServices iterates over all valid Service entries stored in the State.
+func (s *State) rangeServices(fn func(key string, srv Service) bool) {
 	s.dependencies.Range(func(key, value any) bool {
 		keyStr, ok := key.(string)
 		if !ok || !strings.HasPrefix(keyStr, s.servicePrefix) {
 			return true
 		}
 		if srv, isService := value.(Service); isService {
-			services[keyStr] = srv
+			return fn(keyStr, srv)
 		}
+		return true
+	})
+}
+
+// Services returns a map containing all services present in the State.
+// The key is the State service prefix followed by the hex-encoded String() value,
+// and the value is the service itself.
+func (s *State) Services() map[string]Service {
+	services := make(map[string]Service)
+	s.rangeServices(func(key string, srv Service) bool {
+		services[key] = srv
 		return true
 	})
 
 	return services
 }
 
-// ServicesLen returns the number of keys for services in the State.
+// ServicesLen returns the number of services present in the State.
 func (s *State) ServicesLen() int {
 	length := 0
-	s.dependencies.Range(func(key, _ any) bool {
-		if str, ok := key.(string); ok && strings.HasPrefix(str, s.servicePrefix) {
-			length++
-		}
+	s.rangeServices(func(_ string, _ Service) bool {
+		length++
 		return true
 	})
 
