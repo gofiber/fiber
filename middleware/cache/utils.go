@@ -5,8 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
-	"errors"
-	"fmt"
 	"math"
 	"math/bits"
 	"strings"
@@ -21,13 +19,6 @@ import (
 	utilsstrings "github.com/gofiber/utils/v2/strings"
 	"github.com/valyala/fasthttp"
 )
-
-func cacheBodyFetchError(mask func(string) string, key string, err error) error {
-	if errors.Is(err, errCacheMiss) {
-		return fmt.Errorf("cache: no cached body for key %q: %w", mask(key), err)
-	}
-	return err
-}
 
 func cachedResponseAge(e *item, now uint64) uint64 {
 	clampedDate := clampDateSeconds(e.date, now)
@@ -96,6 +87,58 @@ func lookupCachedHeader(headers []cachedHeader, name string) ([]byte, bool) {
 		}
 	}
 	return nil, false
+}
+
+// copyLines returns lines with their keys and values copied into one buffer, nil for none. Each is capped at
+// its own end, so an append to one cannot write into the next.
+func copyLines(lines []cachedHeader) []cachedHeader {
+	if len(lines) == 0 {
+		return nil
+	}
+	size := 0
+	for i := range lines {
+		size += len(lines[i].key) + len(lines[i].value)
+	}
+	buf := make([]byte, 0, size)
+	copied := make([]cachedHeader, len(lines))
+	for i := range lines {
+		k := len(buf)
+		buf = append(buf, lines[i].key...)
+		v := len(buf)
+		buf = append(buf, lines[i].value...)
+		copied[i] = cachedHeader{key: buf[k:v:v], value: buf[v:len(buf):len(buf)]}
+	}
+	return copied
+}
+
+// heldAsStored returns as bits the stored lines, of the first 64, that a replay would write back where they are:
+// h already holds each as the only line of its name, spelled and valued as stored, and headers holds the name
+// once. With helmet in front of this middleware every line it keeps is one. It walks h once, where a PeekAll per
+// stored line normalized the name and searched for it, and returns 0 for a header announcing a trailer, whose
+// lines the walk does not see.
+func heldAsStored(h *fasthttp.ResponseHeader, headers []cachedHeader) uint64 {
+	if len(headers) == 0 || len(headers) > 64 || fieldname.HasTrailers(h) {
+		return 0
+	}
+	var held, many, repeated, same uint64
+	for key, value := range h.All() {
+		var named uint64 // the stored lines of this line's name
+		for i := range headers {
+			if len(headers[i].key) != len(key) || !utils.EqualFold(headers[i].key, key) {
+				continue
+			}
+			named |= 1 << i
+			if bytes.Equal(headers[i].key, key) && bytes.Equal(headers[i].value, value) {
+				same |= 1 << i
+			}
+		}
+		if named&(named-1) != 0 {
+			repeated |= named // a name stored more than once: a later line is added after the first
+		}
+		many |= held & named // a name h holds more than once
+		held |= named
+	}
+	return same &^ (many | repeated)
 }
 
 // cachedHeadersSetCookie reports whether a stored entry carries a cookie. Only
@@ -280,6 +323,53 @@ func isIgnoredHeader(key []byte) bool {
 	}
 
 	_, ok := ignoredHeaderNames[string(lower)]
+	return ok
+}
+
+// entryFields are the response fields an entry keeps apart from its other headers.
+var entryFields = []string{
+	fiber.HeaderCacheControl, fiber.HeaderContentEncoding, fiber.HeaderContentType,
+	fiber.HeaderETag, fiber.HeaderExpires, fiber.HeaderVary,
+}
+
+// namesEntryField reports whether a Connection value names one of entryFields or a kept header: an entry without
+// such a line would label the body wrongly, or hand it over without the restriction it was sent with.
+func namesEntryField(connection string) bool {
+	for name := range headerlist.All(connection) {
+		if fieldname.ContainsFold(entryFields, name) || isKeptHeader(utils.UnsafeBytes(name)) {
+			return true
+		}
+	}
+	return false
+}
+
+var keptHeaderNames = func() map[string]struct{} {
+	folded := make(map[string]struct{}, len(keptHeaders))
+	for name := range keptHeaders {
+		folded[strings.ToLower(name)] = struct{}{}
+	}
+	return folded
+}()
+
+// maxKeptHeaderLen is the longest name in keptHeaderNames.
+const maxKeptHeaderLen = 40
+
+func isKeptHeader(key []byte) bool {
+	if len(key) > maxKeptHeaderLen {
+		return false
+	}
+
+	var buf [maxKeptHeaderLen]byte
+	lower := buf[:len(key)]
+	for i := range key {
+		c := key[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		lower[i] = c
+	}
+
+	_, ok := keptHeaderNames[string(lower)]
 	return ok
 }
 
