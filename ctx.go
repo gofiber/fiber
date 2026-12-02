@@ -204,8 +204,6 @@ func (c *DefaultCtx) App() *App {
 
 // BaseURL returns (protocol + host), such as "https://example.com". It carries no path.
 func (c *DefaultCtx) BaseURL() string {
-	// TODO: Could be improved: 53.8 ns/op  32 B/op  1 allocs/op
-	// Should work like https://codeigniter.com/user_guide/helpers/url_helper.html
 	if c.baseURI != "" {
 		return c.baseURI
 	}
@@ -215,7 +213,9 @@ func (c *DefaultCtx) BaseURL() string {
 	buf = append(buf, scheme...)
 	buf = append(buf, "://"...)
 	buf = append(buf, host...)
-	c.baseURI = c.app.toString(buf)
+	// buf is allocated here and never written again, so the string may alias it
+	// even in Immutable mode: it outlives the request without app.toString's copy.
+	c.baseURI = utils.UnsafeString(buf)
 	return c.baseURI
 }
 

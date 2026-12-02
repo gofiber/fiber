@@ -879,12 +879,20 @@ func Benchmark_Ctx_Attachment(b *testing.B) {
 
 func Test_Ctx_BaseURL(t *testing.T) {
 	t.Parallel()
-	c := apptest.Ctx(t, New())
-
-	c.Request().SetRequestURI("http://google.com/test")
-	require.Equal(t, "http://google.com", c.BaseURL())
-	// Check cache
-	require.Equal(t, "http://google.com", c.BaseURL())
+	for _, immutable := range []bool{false, true} {
+		t.Run(fmt.Sprintf("immutable=%t", immutable), func(t *testing.T) {
+			t.Parallel()
+			c := apptest.Ctx(t, New(Config{Immutable: immutable}))
+			c.Request().SetRequestURI("http://google.com/test")
+			base := c.BaseURL()
+			require.Equal(t, "http://google.com", base)
+			// Check cache
+			require.Equal(t, "http://google.com", c.BaseURL())
+			// The value owns its bytes: rewriting the request in place leaves it intact.
+			c.Request().SetRequestURI("http://elgoog.com/test")
+			require.Equal(t, "http://google.com", base)
+		})
+	}
 }
 
 func Benchmark_Ctx_BaseURL(b *testing.B) {
@@ -902,6 +910,20 @@ func Benchmark_Ctx_BaseURL(b *testing.B) {
 
 func Benchmark_Ctx_BaseURL_Uncached(b *testing.B) {
 	c := apptest.CtxAs[*DefaultCtx](b, New())
+
+	c.Request().SetHost("google.com:1337")
+	c.Request().URI().SetPath("/haha/oke/lol")
+	var res string
+	b.ReportAllocs()
+	for b.Loop() {
+		c.baseURI = ""
+		res = c.BaseURL()
+	}
+	require.Equal(b, "http://google.com:1337", res)
+}
+
+func Benchmark_Ctx_BaseURL_Immutable(b *testing.B) {
+	c := apptest.CtxAs[*DefaultCtx](b, New(Config{Immutable: true}))
 
 	c.Request().SetHost("google.com:1337")
 	c.Request().URI().SetPath("/haha/oke/lol")
