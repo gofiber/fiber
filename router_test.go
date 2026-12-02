@@ -1417,6 +1417,16 @@ func TestRemoveRoute(t *testing.T) {
 	require.Equal(t, uint32(0), app.handlersCount)
 }
 
+// routerTestManyMethods returns DefaultMethods with made-up methods added past
+// 64, the most the router tracks in a method mask.
+func routerTestManyMethods() []string {
+	methods := append([]string{}, DefaultMethods...)
+	for i := 0; len(methods) <= 64; i++ {
+		methods = append(methods, "X"+string(rune('A'+i%26))+string(rune('A'+i/26)))
+	}
+	return methods
+}
+
 func registerDummyRoutes(app *App) {
 	h := func(_ Ctx) error { return nil }
 	for _, r := range routesFixture.GitHubAPI {
@@ -1509,6 +1519,21 @@ func Benchmark_App_MethodNotAllowed(b *testing.B) {
 	require.Equal(b, 405, c.Response.StatusCode())
 	require.Equal(b, MethodGet+", "+MethodHead, string(c.Response.Header.Peek("Allow")))
 	require.Equal(b, utils.StatusMessage(StatusMethodNotAllowed), string(c.Response.Body()))
+}
+
+// Benchmark_App_MethodNotAllowed_Resource answers a method a resource served on
+// five methods does not take, from a fresh response as a server does.
+func Benchmark_App_MethodNotAllowed_Resource(b *testing.B) {
+	app := routerBenchApp()
+	app.Add([]string{MethodGet, MethodPost, MethodPut, MethodPatch, MethodDelete}, "/api/users/:id", testEmptyHandler)
+	appHandler, c := routerBenchHandler(app, MethodTrace, "/api/users/42")
+	b.ReportAllocs()
+	for b.Loop() {
+		c.Response.Reset()
+		appHandler(c)
+	}
+	require.Equal(b, StatusMethodNotAllowed, c.Response.StatusCode())
+	require.Equal(b, "GET, HEAD, POST, PUT, DELETE, PATCH", string(c.Response.Header.Peek(HeaderAllow)))
 }
 
 func Benchmark_Router_NotFound(b *testing.B) {
@@ -2486,10 +2511,7 @@ func Test_App_SkipUnmatchedRoutes_Requests(t *testing.T) {
 		app.Get("/user/keys/:id", param("id"))
 		app.Post("/user/keys/:id", func(c Ctx) error { return c.SendString("post") })
 	}
-	manyMethods := append([]string{}, DefaultMethods...)
-	for i := 0; len(manyMethods) <= 64; i++ {
-		manyMethods = append(manyMethods, "X"+string(rune('A'+i%26))+string(rune('A'+i/26)))
-	}
+	manyMethods := routerTestManyMethods()
 	for _, tc := range []struct {
 		register func(app *App)
 		cfg      Config // SkipUnmatchedRoutes is always set
@@ -2714,7 +2736,11 @@ func Test_App_SkipUnmatchedRoutes_Requests(t *testing.T) {
 			// with more than 64 RequestMethods the fast path is disabled and routing still
 			// returns correct results via the normal router
 			name: "ManyMethods", cfg: Config{RequestMethods: manyMethods}, register: func(app *App) { app.Get("/ok", ok) },
-			requests: []routerReq{{path: "/ok", status: StatusOK}, {path: "/nope", status: StatusNotFound}},
+			requests: []routerReq{
+				{path: "/ok", status: StatusOK},
+				{path: "/nope", status: StatusNotFound},
+				{method: MethodPost, path: "/ok", status: StatusMethodNotAllowed, header: HeaderAllow, value: "GET, HEAD"},
+			},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -5593,7 +5619,8 @@ func Test_Router_FilteredBucket_SharedProbeFrom(t *testing.T) {
 // Test_Router_FilteredBucket_MethodNotAllowed drives the 404/405 decision
 // through filtered buckets, which routeScan.endpoint walks for the methods the
 // request did not use. The Allow header must name exactly the methods with a
-// matching endpoint, through a default and a custom context alike.
+// matching endpoint, through a default and a custom context alike, and with
+// more request methods than the router tracks in a mask.
 func Test_Router_FilteredBucket_MethodNotAllowed(t *testing.T) {
 	t.Parallel()
 	register := func(app *App) {
@@ -5605,7 +5632,7 @@ func Test_Router_FilteredBucket_MethodNotAllowed(t *testing.T) {
 		app.Put("/api/v1/res3/:id", handler)
 		app.Delete("/api/v1/static/path", handler)
 	}
-	apps := map[string]*App{"default": New(), "custom": newCustomApp()}
+	apps := map[string]*App{"default": New(), "custom": newCustomApp(), "many methods": New(Config{RequestMethods: routerTestManyMethods()})}
 
 	for name, app := range apps {
 		register(app)
@@ -5633,6 +5660,42 @@ func Test_Router_FilteredBucket_MethodNotAllowed(t *testing.T) {
 			resp := apptest.Do(t, app, apptest.Req(tc.method, tc.path))
 			require.Equal(t, tc.status, resp.StatusCode, "%s: %s %s", name, tc.method, tc.path)
 			require.Equal(t, tc.allow, resp.Header.Get(HeaderAllow), "%s: %s %s", name, tc.method, tc.path)
+		}
+	}
+}
+
+// Test_App_AppendAllow_MatchesAppend pins appendAllow, which writes a 405's
+// Allow header once, to an Append per method: for every mask, with no Allow
+// value on the response, one, two lines of them or empty ones, and for
+// request methods that list an empty name and one name twice.
+func Test_App_AppendAllow_MatchesAppend(t *testing.T) {
+	t.Parallel()
+	// String appends fasthttp's cached server date, which can tick between the two contexts.
+	serverDate := regexp.MustCompile("\r\nDate: [^\r]*")
+	for _, methods := range [][]string{DefaultMethods, {MethodGet, "", MethodPost, MethodGet, MethodPut}} {
+		app := New(Config{RequestMethods: methods})
+		for _, existing := range [][]string{nil, {MethodPost}, {MethodPost, MethodOptions}, {""}, {"", ""}} {
+			for mask := uint64(1); mask < 1<<len(methods); mask++ {
+				header := func(once bool) string {
+					c, ok := app.AcquireCtx(&fasthttp.RequestCtx{}).(*DefaultCtx)
+					require.True(t, ok)
+					defer app.ReleaseCtx(c)
+					for _, value := range existing {
+						c.Response().Header.Add(HeaderAllow, value)
+					}
+					if once {
+						app.appendAllow(c, mask)
+					} else {
+						for i := range methods {
+							if mask&(uint64(1)<<i) != 0 {
+								c.Append(HeaderAllow, methods[i])
+							}
+						}
+					}
+					return serverDate.ReplaceAllString(c.Response().Header.String(), "")
+				}
+				require.Equal(t, header(false), header(true), "methods=%q existing=%q mask=%b", methods, existing, mask)
+			}
 		}
 	}
 }

@@ -2928,6 +2928,26 @@ func Test_Ctx_GetReqHeader(t *testing.T) {
 	require.Equal(t, "bar", GetReqHeader[string](c, "foo"))
 }
 
+// Test_Ctx_GetQuery_MatchGeneric pins Get and Query, which read the request
+// directly, to the generic GetReqHeader and Query they used to go through.
+func Test_Ctx_GetQuery_MatchGeneric(t *testing.T) {
+	t.Parallel()
+	for _, immutable := range []bool{false, true} {
+		c := apptest.Ctx(t, New(Config{Immutable: immutable}))
+		c.Request().Header.Set("X-Set", "value")
+		c.Request().Header.Set("X-Empty", "")
+		c.Request().URI().SetQueryString("set=value&empty=")
+		for _, defaults := range [][]string{nil, {"fallback"}} {
+			for _, key := range []string{"X-Set", "x-set", "X-Empty", "X-Missing"} {
+				require.Equal(t, GetReqHeader(c, key, defaults...), c.Get(key, defaults...), "immutable=%v key=%q", immutable, key)
+			}
+			for _, key := range []string{"set", "empty", "missing"} {
+				require.Equal(t, Query(c, key, defaults...), c.Query(key, defaults...), "immutable=%v key=%q", immutable, key)
+			}
+		}
+	}
+}
+
 func Test_Ctx_Host(t *testing.T) {
 	t.Parallel()
 	c := apptest.Ctx(t, New())
@@ -4971,6 +4991,18 @@ func Benchmark_Ctx_Query(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		res = Query[string](c, "search")
+	}
+	require.Equal(b, "john", res)
+}
+
+// Benchmark_Ctx_Query_Method is Benchmark_Ctx_Query through the Query method.
+func Benchmark_Ctx_Query_Method(b *testing.B) {
+	c := apptest.Ctx(b, New())
+	c.Request().URI().SetQueryString("search=john&age=8")
+	var res string
+	b.ReportAllocs()
+	for b.Loop() {
+		res = c.Query("search")
 	}
 	require.Equal(b, "john", res)
 }
@@ -8292,6 +8324,17 @@ func Benchmark_Ctx_Set_Canonical(b *testing.B) {
 	}
 }
 
+// Benchmark_Ctx_Set_ContentType sets the field every error response sets, which
+// Set writes to its dedicated slot directly.
+func Benchmark_Ctx_Set_ContentType(b *testing.B) {
+	c := apptest.Ctx(b, New())
+	b.ReportAllocs()
+	for b.Loop() {
+		c.Set(HeaderContentType, MIMETextPlainCharsetUTF8)
+	}
+	require.Equal(b, MIMETextPlainCharsetUTF8, string(c.Response().Header.ContentType()))
+}
+
 func Test_Ctx_Status(t *testing.T) {
 	t.Parallel()
 	c := apptest.Ctx(t, New())
@@ -10238,25 +10281,33 @@ func Test_Res_Set_MatchesHeaderSet(t *testing.T) {
 	// storeNormalizes false with a normalizing app is the state a proxied
 	// response leaves behind when a caller-supplied client parsed it with
 	// header normalization off: the store keeps names as sent, so Set must
-	// still replace a lower-case field spelled exactly the same.
+	// still replace a lower-case field spelled exactly the same. A response
+	// that announces trailers files a value set under an announced name in the
+	// trailer section; Set writes Content-Type to its slot directly, which holds
+	// only while fasthttp refuses to announce Content-Type, as asserted below.
 	for _, normalizing := range []bool{true, false} {
 		for _, storeNormalizes := range []bool{true, false} {
-			app := New(Config{DisableHeaderNormalizing: !normalizing})
-			for _, key := range keys {
-				for _, val := range values {
-					c := app.AcquireCtx(&fasthttp.RequestCtx{})
-					if !storeNormalizes {
-						c.Response().Header.DisableNormalizing()
+			for _, trailers := range []bool{false, true} {
+				app := New(Config{DisableHeaderNormalizing: !normalizing})
+				for _, key := range keys {
+					for _, val := range values {
+						c := app.AcquireCtx(&fasthttp.RequestCtx{})
+						if !storeNormalizes {
+							c.Response().Header.DisableNormalizing()
+						}
+						if trailers {
+							require.ErrorIs(t, c.Response().Header.SetTrailer("Content-Type, X-Checksum"), fasthttp.ErrBadTrailer)
+						}
+						c.Response().Header.Set("x-upstream-id", "stale")
+						var want fasthttp.ResponseHeader
+						c.Response().Header.CopyTo(&want)
+						want.Set(key, val)
+						c.Set(key, val)
+						require.Equal(t, serverDate.ReplaceAllString(want.String(), ""),
+							serverDate.ReplaceAllString(c.Response().Header.String(), ""),
+							"normalizing=%v storeNormalizes=%v trailers=%v key=%q val=%q", normalizing, storeNormalizes, trailers, key, val)
+						app.ReleaseCtx(c)
 					}
-					c.Response().Header.Set("x-upstream-id", "stale")
-					var want fasthttp.ResponseHeader
-					c.Response().Header.CopyTo(&want)
-					want.Set(key, val)
-					c.Set(key, val)
-					require.Equal(t, serverDate.ReplaceAllString(want.String(), ""),
-						serverDate.ReplaceAllString(c.Response().Header.String(), ""),
-						"normalizing=%v storeNormalizes=%v key=%q val=%q", normalizing, storeNormalizes, key, val)
-					app.ReleaseCtx(c)
 				}
 			}
 		}

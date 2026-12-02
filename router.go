@@ -768,72 +768,11 @@ func (app *App) next(c *DefaultCtx) (bool, error) {
 		return false, ErrNotFound
 	}
 
-	exists := false
-	methods := app.config.RequestMethods
-	prune := app.skip.methodMaskValid
-	routeMethods := app.skip.routeMethods
-	// Where the scan meets its first filtered bucket here, it is set up in
-	// this, which is declared outside the loop so that it stays on the stack.
-	var lateScan routeScan
-	for i := range methods {
-		// Skip original method
-		if methodInt == i {
-			continue
-		}
-		// Methods with no non-use route can never add an Allow entry.
-		if prune && routeMethods&(uint64(1)<<i) == 0 {
-			continue
-		}
-		// Reset stack index
-		indexRoute := -1
-
-		tree, filter := app.treeIndex[i].lookup(treeHash)
-		if filter != nil {
-			// A filtered bucket is walked as the scan above walks one
-			if scan == nil {
-				scan = &lateScan
-			}
-			if !scanReady {
-				scan.init(detectionPath, head, pathSlashes)
-				scanReady = true
-			}
-			var found bool
-			if indexRoute, found = scan.endpoint(tree, filter, path, &c.values, &c.pathPrint); found {
-				exists = true
-				c.Append(HeaderAllow, methods[i])
-			}
-			c.indexRoute = indexRoute
-			continue
-		}
-		// Get stack length
-		lenr := len(tree) - 1
-		// Loop over the route stack starting from previous index
-		for indexRoute < lenr {
-			// Increment route index
-			indexRoute++
-			// Get *Route
-			route := tree[indexRoute]
-			// Skip use routes and routes the leading path bytes already rule out
-			if route.use || route.prefixRejects(head) {
-				continue
-			}
-			// Check if it matches the request path
-			// No match, next route
-			if route.match(detectionPath, path, &c.values, pathSlashes) {
-				// We matched
-				exists = true
-				// Add method to Allow header
-				c.Append(HeaderAllow, methods[i])
-				// Break stack loop
-				break
-			}
-		}
-		c.indexRoute = indexRoute
+	if !scanReady {
+		// Not initialized, so no better than the one methodNotAllowed sets up
+		scan = nil
 	}
-	if exists {
-		return false, ErrMethodNotAllowed
-	}
-	return false, ErrNotFound
+	return false, app.methodNotAllowed(c, methodInt, treeHash, detectionPath, path, head, pathSlashes, scan)
 }
 
 func (app *App) nextCustom(c CustomCtx) (bool, error) {

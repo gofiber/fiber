@@ -30,6 +30,7 @@ import (
 
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
+	"github.com/gofiber/fiber/v3/internal/headerlist"
 	"github.com/gofiber/utils/v2"
 
 	"github.com/stretchr/testify/assert"
@@ -179,6 +180,24 @@ func Test_App_MethodNotAllowed(t *testing.T) {
 	requireAllow("GET, HEAD, POST, OPTIONS", MethodTrace, MethodPatch)
 	app.Head("/", testEmptyHandler)
 	requireAllow("GET, HEAD, POST, OPTIONS", MethodPut)
+}
+
+// Test_App_MethodNotAllowed_MergesAllow pins how the methods a 405 lists join
+// Allow lines a middleware already added: in one line, after the methods there,
+// without listing one of them twice.
+func Test_App_MethodNotAllowed_MergesAllow(t *testing.T) {
+	t.Parallel()
+	app := New()
+	app.Use(func(c Ctx) error {
+		c.Response().Header.Add(HeaderAllow, MethodPost)
+		c.Response().Header.Add(HeaderAllow, MethodOptions)
+		return c.Next()
+	})
+	app.Add([]string{MethodGet, MethodPost, MethodPut}, "/", testEmptyHandler)
+	resp := apptest.Expect(t, app, apptest.Req(MethodDelete, "/"), StatusMethodNotAllowed)
+	allow := resp.Header.Values(HeaderAllow)
+	require.Len(t, allow, 1)
+	require.Equal(t, []string{MethodPost, MethodOptions, MethodGet, MethodHead, MethodPut}, headerlist.Append(nil, allow[0]))
 }
 
 func Test_App_QueryMethod_AllowHeader(t *testing.T) {

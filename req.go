@@ -705,7 +705,7 @@ func (r *DefaultReq) IfModifiedSince() (time.Time, error) {
 // Returned value is only valid within the handler. Do not store any references.
 // Make copies or use the Immutable setting instead.
 func (r *DefaultReq) Get(key string, defaultValue ...string) string {
-	return GetReqHeader(r.c, key, defaultValue...)
+	return defaultString(r.c.app.toString(r.headerField(key)), defaultValue)
 }
 
 // GetReqHeader returns the HTTP request header specified by filed.
@@ -1556,7 +1556,7 @@ func (r *DefaultReq) Protocol() string {
 // Returned value is only valid within the handler. Do not store any references.
 // Make copies or use the Immutable setting to use the value outside the Handler.
 func (r *DefaultReq) Query(key string, defaultValue ...string) string {
-	return Query(r.c, key, defaultValue...)
+	return defaultString(r.c.app.toString(r.c.fasthttp.QueryArgs().Peek(key)), defaultValue)
 }
 
 // Queries returns a map of query parameters and their values.
