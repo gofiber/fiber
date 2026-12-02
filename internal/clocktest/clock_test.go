@@ -55,8 +55,9 @@ func Test_SleepPast(t *testing.T) {
 		t.Run(ttl.String(), func(t *testing.T) {
 			t.Parallel()
 			utils.StartTimeStampUpdater()
-			from := utils.Timestamp()
+			from, start := utils.Timestamp(), time.Now()
 			SleepPast(t, ttl)
+			require.GreaterOrEqual(t, time.Since(start), ttl)
 			require.GreaterOrEqual(t, utils.Timestamp(), from+uint32(ttl.Seconds()))
 		})
 	}
