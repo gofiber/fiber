@@ -311,8 +311,8 @@ func TestToFiberHandler_Express(t *testing.T) {
 	}
 }
 
-// conventions:ignore parallel: legacy, sequential before the rule; make it parallel and delete this line
 func TestAdapter_MixedHandlerIntegration(t *testing.T) {
+	t.Parallel()
 	app := New()
 
 	app.Use(func(c Ctx) error {
@@ -335,11 +335,11 @@ func TestAdapter_MixedHandlerIntegration(t *testing.T) {
 		return res.SendString("express handler")
 	})
 
-	var httpHandlerWriteErr error
 	app.Put("/http", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("X-Route", "http")
 		w.WriteHeader(http.StatusAccepted)
-		_, httpHandlerWriteErr = w.Write([]byte("http handler"))
+		_, err := w.Write([]byte("http handler"))
+		assert.NoError(t, err)
 	})
 
 	app.Delete("/fasthttp", func(ctx *fasthttp.RequestCtx) error {
@@ -365,6 +365,7 @@ func TestAdapter_MixedHandlerIntegration(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			resp := apptest.Do(t, app, apptest.Req(tc.method, tc.path))
 			t.Cleanup(func() { require.NoError(t, resp.Body.Close()) })
 
@@ -377,8 +378,6 @@ func TestAdapter_MixedHandlerIntegration(t *testing.T) {
 			require.Equal(t, tc.wantRoute, resp.Header.Get("X-Route"))
 		})
 	}
-
-	require.NoError(t, httpHandlerWriteErr)
 }
 
 func TestToFiberHandler_ExpressNextNoArgMiddleware(t *testing.T) {

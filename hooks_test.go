@@ -22,9 +22,8 @@ func testSimpleHandler(c Ctx) error {
 	return c.SendString("simple")
 }
 
-// conventions:ignore parallel: legacy, sequential before the rule; make it parallel and delete this line
 func Test_Hook_OnRoute(t *testing.T) {
-	// Not parallel: redirects the process-wide logger output.
+	t.Parallel()
 	app := New()
 
 	app.Hooks().OnRoute(func(r Route) error {
@@ -158,9 +157,10 @@ func Test_Hook_OnPreShutdown(t *testing.T) {
 	require.Equal(t, "pre-shutdown", calls)
 }
 
-// conventions:ignore parallel: legacy, sequential before the rule; make it parallel and delete this line
 func Test_Hook_OnPostShutdown(t *testing.T) {
+	t.Parallel()
 	t.Run("should execute post shutdown hook with error", func(t *testing.T) {
+		t.Parallel()
 		app := New()
 		expectedErr := errors.New("test shutdown error")
 
@@ -188,6 +188,7 @@ func Test_Hook_OnPostShutdown(t *testing.T) {
 	})
 
 	t.Run("should execute multiple hooks in order", func(t *testing.T) {
+		t.Parallel()
 		app := New()
 
 		execution := make([]int, 0)
@@ -208,7 +209,9 @@ func Test_Hook_OnPostShutdown(t *testing.T) {
 		require.Equal(t, []int{1, 2}, execution, "hooks executed in wrong order")
 	})
 
-	t.Run("should handle hook error", func(_ *testing.T) {
+	t.Run("should handle hook error", func(t *testing.T) {
+		t.Parallel()
+		withCapturedLogOutput(t, &bytes.Buffer{})
 		app := New()
 		hookErr := errors.New("hook error")
 
@@ -382,7 +385,7 @@ func Test_ListenData_Hook_HelperFunctions(t *testing.T) {
 	})
 }
 
-// conventions:ignore parallel: legacy, sequential before the rule; make it parallel and delete this line
+// conventions:ignore parallel: sets the package-level testPreforkMaster flag
 func Test_Hook_OnListenPrefork(t *testing.T) {
 	enableTestPreforkMaster(t)
 
@@ -400,7 +403,7 @@ func Test_Hook_OnListenPrefork(t *testing.T) {
 	require.Equal(t, "ready", calls)
 }
 
-// conventions:ignore parallel: legacy, sequential before the rule; make it parallel and delete this line
+// conventions:ignore parallel: sets the package-level testPreforkMaster and testOnPrefork flags
 func Test_Hook_OnHook(t *testing.T) {
 	app := New()
 
@@ -551,15 +554,13 @@ func Test_executeOnPreShutdownHooks_Error(t *testing.T) {
 	app.Hooks().OnPreShutdown(func() error { return errors.New("pre error") })
 
 	var buf bytes.Buffer
-	log.SetOutput(&buf)
-	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	withCapturedLogOutput(t, &buf)
 	app.hooks.executeOnPreShutdownHooks()
 	require.NotZero(t, buf.Len())
 }
 
-// conventions:ignore parallel: legacy, sequential before the rule; make it parallel and delete this line
+// conventions:ignore parallel: redirects the process-wide log output
 func Test_executeOnForkHooks_Error(t *testing.T) {
-	// Not parallel: redirects the process-wide logger output.
 	app := New()
 
 	app.Hooks().OnFork(func(pid int) error {
