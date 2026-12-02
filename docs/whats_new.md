@@ -1747,12 +1747,12 @@ A new deprecation middleware marks routes as deprecated. It sends the `Deprecati
 
 ### EarlyData
 
-- **RFC 8470 §5.1 compliance (behavior change):** `ConfigDefault.IsEarlyData` now treats any presence of the `Early-Data` request header or trailer—including `Early-Data: 0`, empty values, non-`"1"` values, and repeated lines—as early data rather than matching only `"1"`. `DefaultHeaderTrueValue` is deprecated accordingly. Deployments whose clients or proxies send `Early-Data: 0` can restore the previous exact-value check with a custom `IsEarlyData`:
+- **RFC 8470 §5.1 compliance (behavior change):** `ConfigDefault.IsEarlyData` now treats any `Early-Data` request header as early data, including `Early-Data: 0`, empty or other non-`"1"` values and repeated lines, instead of matching only `"1"`. `DefaultHeaderTrueValue` is deprecated accordingly. Deployments whose clients or proxies send `Early-Data: 0` can restore the previous exact-value check with a custom `IsEarlyData`. It reads only the first `Early-Data` line, so a request that repeats the header with `0` first is not treated as early data again:
 
   ```go
   app.Use(earlydata.New(earlydata.Config{
       IsEarlyData: func(c fiber.Ctx) bool {
-          return c.Get(earlydata.DefaultHeaderName) == earlydata.DefaultHeaderTrueValue
+          return c.Get(earlydata.DefaultHeaderName) == "1"
       },
   }))
   ```

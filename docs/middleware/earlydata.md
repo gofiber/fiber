@@ -54,13 +54,13 @@ app.Use(earlydata.New(earlydata.Config{
 | Property       | Type                    | Description | Default                                                |
 |:---------------|:------------------------|:-----------|:-------------------------------------------------------|
 | Next           | `func(fiber.Ctx) bool` | Skip this middleware when the function returns true. | `nil` |
-| IsEarlyData    | `func(fiber.Ctx) bool` | Reports whether the request used early data. | Function returning true when the "Early-Data" request header or trailer is present (per RFC 8470 §5.1) |
+| IsEarlyData    | `func(fiber.Ctx) bool` | Reports whether the request used early data. | Function returning true when the "Early-Data" request header is present (per RFC 8470 §5.1) |
 | AllowEarlyData | `func(fiber.Ctx) bool` | Decides if an early-data request should be allowed. | Function rejecting on unsafe and allowing safe methods |
 | Error          | `error`                 | Returned when an early-data request is rejected. | `fiber.ErrTooEarly` |
 
 ## Default Config
 
-By default, `ConfigDefault.IsEarlyData` treats any `Early-Data` request header or trailer (case-insensitively, including invalid values or repeated lines) as early data per RFC 8470 §5.1. When `StreamRequestBody` is enabled, fasthttp reads unannounced trailers only after the streamed body is consumed, so only trailers announced in the `Trailer` header (for example `Trailer: Early-Data`) are visible when the middleware runs.
+By default, `ConfigDefault.IsEarlyData` treats any `Early-Data` request header (case-insensitively, including invalid values or repeated lines) as early data per RFC 8470 §5.1. Fiber drops request trailers before the handlers run, so an `Early-Data` trailer is never seen.
 
 An equivalent custom implementation using only public APIs:
 
@@ -69,11 +69,6 @@ var ConfigDefault = Config{
     IsEarlyData: func(c fiber.Ctx) bool {
         h := &c.Request().Header
         for k := range h.All() {
-            if bytes.EqualFold(k, []byte(earlydata.DefaultHeaderName)) {
-                return true
-            }
-        }
-        for _, k := range h.PeekTrailerKeys() {
             if bytes.EqualFold(k, []byte(earlydata.DefaultHeaderName)) {
                 return true
             }

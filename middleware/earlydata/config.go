@@ -22,7 +22,7 @@ type Config struct {
 
 	// IsEarlyData returns whether the request is an early-data request.
 	//
-	// Optional. Default: a function which returns true if the "Early-Data" request header or trailer is present (per RFC 8470 §5.1).
+	// Optional. Default: a function which returns true if the "Early-Data" request header is present (per RFC 8470 §5.1).
 	IsEarlyData func(c fiber.Ctx) bool
 
 	// AllowEarlyData returns whether the early-data request should be allowed or rejected.
@@ -39,13 +39,8 @@ type Config struct {
 // ConfigDefault is the default config
 var ConfigDefault = Config{
 	IsEarlyData: func(c fiber.Ctx) bool {
-		// Per RFC 8470 §5.1, multiple or invalid instances of Early-Data MUST
-		// be treated as equivalent to a single "1", and Early-Data MUST NOT be
-		// included in a trailer. Treating any presence of the field as early
-		// data handles valid "1", invalid values, repeated lines, and trailers.
-		h := &c.Request().Header
-		return len(fieldname.Lines(h, DefaultHeaderName, headerlookup.Canonical(c))) > 0 ||
-			fieldname.InTrailer(h, DefaultHeaderName)
+		// RFC 8470 §5.1: multiple or invalid instances count as a single "1". Trailers never reach here.
+		return len(fieldname.Lines(&c.Request().Header, DefaultHeaderName, headerlookup.Canonical(c))) > 0
 	},
 
 	AllowEarlyData: func(c fiber.Ctx) bool {
