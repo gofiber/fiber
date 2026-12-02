@@ -1220,6 +1220,11 @@ func SetValWithStruct(p WithStruct, tagName string, v any) {
 		}
 
 		name := field.Tag.Get(tagName)
+		// A tag option (param:"id,omitempty") names the field alone, the
+		// same comma cut the binder's fieldName makes.
+		if first, _, found := utils.CutByte(name, ','); found {
+			name = first
+		}
 		if name == "" {
 			name = field.Name
 		}
