@@ -1286,6 +1286,98 @@ func Test_Proxy_UpstreamNonFinalResponseRefused(t *testing.T) {
 	}
 }
 
+// A 2xx answer to CONNECT says that the connection is a tunnel from there on (RFC 9110 §9.3.6). The proxy does not
+// tunnel, and a front end that starts relaying bytes on such an answer would hand its client a raw connection to
+// this server: it is refused as a 101 is, with none of the upstream's fields, while any other answer to CONNECT and
+// a 2xx to another method are relayed.
+func Test_Proxy_UpstreamTunnelAnswerRefused(t *testing.T) {
+	t.Parallel()
+	// Not a Fiber app: net/http answers a CONNECT with a path as it does any request, with the status asked for.
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		status, err := strconv.Atoi(r.Header.Get("X-Status"))
+		if err != nil {
+			status = http.StatusInternalServerError
+		}
+		w.Header().Set("X-Kept", "header")
+		w.Header().Set("X-Method", r.Method)
+		switch r.URL.Path {
+		case "/moved":
+			w.Header().Set(fiber.HeaderLocation, "/landed")
+			status = http.StatusSeeOther
+		case "/landed":
+			status = http.StatusOK
+		}
+		w.WriteHeader(status)
+	}))
+	t.Cleanup(upstream.Close)
+	addr := upstream.Listener.Addr().String()
+	const authority, refused = "example.com:443", fiber.StatusBadGateway
+	// the method, the target and the status the upstream is to answer with
+	const request = "%s %s HTTP/1.1\r\nHost: example.com\r\nX-Status: %d\r\nContent-Length: 0\r\n\r\n"
+
+	// A 303 sends the next hop as a GET, whose 200 would still answer the CONNECT that arrived.
+	t.Run("redirected", func(t *testing.T) {
+		t.Parallel()
+		policy := normalizePolicy(proxyTestAllowPrivatePolicy())
+		app := fiber.New()
+		app.Use(func(c fiber.Ctx) error {
+			var carried hopCaching
+			return doActionWithPolicy(c, "http://"+addr+"/moved", policy, nil,
+				func(cli *fasthttp.Client, req *fasthttp.Request, resp *fasthttp.Response, u *url.URL) error {
+					return followRedirects(cli, req, resp, 3, u, policy, &carried)
+				})
+		})
+		// the POST is the control: its hop is a GET too, and the 200 that answers it is relayed
+		for method, want := range map[string]int{fiber.MethodConnect: refused, fiber.MethodPost: fiber.StatusOK} {
+			resp := serveParsed(t, app, proxyTestRequest(t), fmt.Sprintf(request, method, "/rpc", 0))
+			require.Equal(t, want, resp.StatusCode(), method)
+			require.Equal(t, want == fiber.StatusOK, string(resp.Header.Peek("X-Method")) == fiber.MethodGet, method)
+		}
+	})
+
+	rows := []struct {
+		name, method, target string
+		status, want         int
+	}{
+		{name: "CONNECT answered 200", method: fiber.MethodConnect, target: authority, status: 200, want: refused},
+		{name: "CONNECT answered 204", method: fiber.MethodConnect, target: authority, status: 204, want: refused},
+		{name: "CONNECT answered 299", method: fiber.MethodConnect, target: authority, status: 299, want: refused},
+		{name: "CONNECT /rpc answered 200", method: fiber.MethodConnect, target: "/rpc", status: 200, want: refused},
+		{name: "CONNECT answered 302", method: fiber.MethodConnect, target: authority, status: 302, want: 302},
+		{name: "CONNECT answered 405", method: fiber.MethodConnect, target: authority, status: 405, want: 405},
+		{name: "GET answered 200", method: fiber.MethodGet, target: "/" + authority, status: 200, want: 200},
+		{name: "POST answered 204", method: fiber.MethodPost, target: "/" + authority, status: 204, want: 204},
+	}
+
+	for _, keep := range []bool{false, true} {
+		policy := proxyTestAllowPrivatePolicy()
+		policy.KeepHopByHopHeaders = keep
+		hookRan := func(c fiber.Ctx) error { c.Set("X-Hook", "ran"); return nil }
+		handlers := proxyTestHandlersUnder(addr, policy, hookRan)
+		maps.Copy(handlers, proxyTestStreamingHandlersUnder(addr, policy, hookRan))
+		for name, handler := range handlers {
+			app := fiber.New()
+			app.Use(handler)
+			for _, row := range rows {
+				t.Run(fmt.Sprintf("keep=%v/%s/%s", keep, name, row.name), func(t *testing.T) {
+					t.Parallel()
+					raw := fmt.Sprintf(request, row.method, row.target, row.status)
+					resp := serveParsed(t, app, proxyTestRequest(t), raw)
+					require.Equal(t, row.want, resp.StatusCode())
+					// relayed, the answer has the upstream's fields and went through the hook; refused, neither
+					kept, hook, method := "", "", ""
+					if row.want == row.status {
+						kept, hook, method = "header", "ran", row.method
+					}
+					require.Equal(t, kept, string(resp.Header.Peek("X-Kept")))
+					require.Equal(t, hook, string(resp.Header.Peek("X-Hook")))
+					require.Equal(t, method, string(resp.Header.Peek("X-Method")))
+				})
+			}
+		}
+	}
+}
+
 // Test_Proxy_UpstreamTrailerSectionDropped checks that the trailer section of an upstream response reaches the
 // client neither as trailers nor as header lines, announced or not, whatever the hop-by-hop policy and whether
 // the client buffers the response or streams it, and that a section naming more than fieldname.MaxTrailers

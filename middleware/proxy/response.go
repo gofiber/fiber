@@ -28,14 +28,15 @@ func upstreamResponse(streams bool, res *fasthttp.Response) *fasthttp.Response {
 // client's: sanitized and, when upstream is the proxy's own, its header section copied over and its body read
 // from it through an upstreamBody, which releases it once the body has been sent, or moved over without a copy
 // when the client buffered the body after all. On an error res is emptied and upstream, if the proxy's own, released.
+// connect says that the request answered is a CONNECT, whose 2xx sanitizeUpstreamResponse refuses.
 //
 // A body the client streams is held to limit bytes when that is positive, which fasthttp does not do for one:
 // it ignores a client's MaxResponseBodySize for a body it hands over as a stream. A length the response declares
 // above it is refused before anything is sent, as a body read into memory would be, and a body that passes it
 // without declaring one ends with fasthttp.ErrBodyTooLarge, which aborts the response.
-func adoptUpstreamResponse(res, upstream *fasthttp.Response, err error, policy SecurityPolicy, limit int, except ...string) error { //nolint:revive // argument-limit: the bound is as much the caller's as the policy
+func adoptUpstreamResponse(res, upstream *fasthttp.Response, err error, connect bool, policy SecurityPolicy, limit int, except ...string) error { //nolint:revive // argument-limit: the bound and the method answered are as much the caller's as the policy
 	if err == nil {
-		err = sanitizeUpstreamResponse(upstream, policy, except...)
+		err = sanitizeUpstreamResponse(upstream, connect, policy, except...)
 	}
 	if upstream == res {
 		if err != nil {

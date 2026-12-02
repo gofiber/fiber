@@ -295,7 +295,10 @@ func doActionBy(
 	// A client that streams response bodies hands the upstream's trailer section to the response after
 	// the action returned: such a response is read into one of the proxy's own, see upstreamResponse.
 	upstream := upstreamResponse(streamsResponses(cli), res)
-	return adoptUpstreamResponse(res, upstream, action(cli, req, upstream, u), policy, cli.MaxResponseBodySize)
+	// Read before the action: the client and whatever is in front of it go by the method that arrived, and a
+	// redirect may send a hop with another one.
+	connect := req.Header.IsConnect()
+	return adoptUpstreamResponse(res, upstream, action(cli, req, upstream, u), connect, policy, cli.MaxResponseBodySize)
 }
 
 // forwardRouted forwards the routed path to base for DomainForward and BalancerForward. A path

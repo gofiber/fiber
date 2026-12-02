@@ -108,11 +108,15 @@ const maxStatusCode = 599
 // fieldname.MaxTrailers (each costs a scan of the header) or the strip's budget running
 // out, res is reset so none of the upstream's fields go out with the 502 Bad Gateway
 // returned. A response that is not final, or whose status is past 599 (RFC 9110 §15), is
-// refused the same way, whatever the policy.
-func sanitizeUpstreamResponse(res *fasthttp.Response, policy SecurityPolicy, except ...string) error {
+// refused the same way, whatever the policy, as is a 2xx when connect says that it answers a
+// CONNECT request.
+func sanitizeUpstreamResponse(res *fasthttp.Response, connect bool, policy SecurityPolicy, except ...string) error { //nolint:revive // flag-parameter: connect is the method of the request answered
 	// fasthttp hands over a 101 and a status below 100 as the result. The proxy does not tunnel, and a front end
-	// that starts relaying bytes on a 101 would hand its client a raw connection to this server.
-	if status := res.StatusCode(); status < fasthttp.StatusOK || status > maxStatusCode {
+	// that starts relaying bytes on a 101 would hand its client a raw connection to this server. A 2xx to CONNECT
+	// announces a tunnel as well (RFC 9110 §9.3.6): a front end has to relay bytes from there on, and what the
+	// client sends next would be read here as requests that front end never saw.
+	status := res.StatusCode()
+	if status < fasthttp.StatusOK || status > maxStatusCode || (connect && status < fasthttp.StatusMultipleChoices) {
 		resetUpstreamResponse(res)
 		return fiber.ErrBadGateway
 	}

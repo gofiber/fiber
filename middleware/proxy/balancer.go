@@ -171,7 +171,9 @@ func Balancer(config ...Config) fiber.Handler {
 			return fiber.ErrRequestHeaderFieldsTooLarge
 		}
 
-		// Modify request
+		// Modify request. The client and whatever is in front of it go by the method that arrived, so a CONNECT
+		// stays one for the answer even if the hook sends the upstream another method.
+		connect := req.Header.IsConnect()
 		if cfg.ModifyRequest != nil {
 			if err := cfg.ModifyRequest(c); err != nil {
 				return err
@@ -205,7 +207,8 @@ func Balancer(config ...Config) fiber.Handler {
 		// to the response after Do returned: such a response is read into one of the proxy's own, see
 		// upstreamResponse.
 		upstream := upstreamResponse(streams, res)
-		if err := adoptUpstreamResponse(res, upstream, lbc.Do(req, upstream), policy, streamLimit, keepHeaders...); err != nil {
+		connect = connect || req.Header.IsConnect()
+		if err := adoptUpstreamResponse(res, upstream, lbc.Do(req, upstream), connect, policy, streamLimit, keepHeaders...); err != nil {
 			return err
 		}
 
