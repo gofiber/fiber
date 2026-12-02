@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log" //nolint:depguard // TODO: Required to capture output, use internal log package instead
 	"net"
 	"os"
 	"path/filepath"
@@ -1094,21 +1093,16 @@ func Test_Listen_Print_Route_With_Group(t *testing.T) {
 	)
 }
 
+// captureOutput returns what f writes to os.Stdout, where the startup and route messages are printed. It swaps the
+// process-wide os.Stdout, so the tests that call it cannot run in parallel.
 func captureOutput(f func()) string {
 	reader, writer, err := os.Pipe()
 	if err != nil {
 		panic(err)
 	}
 	stdout := os.Stdout
-	stderr := os.Stderr
-	defer func() {
-		os.Stdout = stdout
-		os.Stderr = stderr
-		log.SetOutput(os.Stderr)
-	}()
+	defer func() { os.Stdout = stdout }()
 	os.Stdout = writer
-	os.Stderr = writer
-	log.SetOutput(writer)
 	out := make(chan string)
 	go func() {
 		var buf bytes.Buffer
