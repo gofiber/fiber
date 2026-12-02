@@ -211,6 +211,7 @@ func Test_Hook_OnPostShutdown(t *testing.T) {
 
 	t.Run("should handle hook error", func(t *testing.T) {
 		t.Parallel()
+		withCapturedLogOutput(t, &bytes.Buffer{})
 		app := New()
 		hookErr := errors.New("hook error")
 
@@ -553,8 +554,7 @@ func Test_executeOnPreShutdownHooks_Error(t *testing.T) {
 	app.Hooks().OnPreShutdown(func() error { return errors.New("pre error") })
 
 	var buf bytes.Buffer
-	log.SetOutput(&buf)
-	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	withCapturedLogOutput(t, &buf)
 	app.hooks.executeOnPreShutdownHooks()
 	require.NotZero(t, buf.Len())
 }

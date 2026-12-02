@@ -2451,6 +2451,7 @@ func Test_App_Server(t *testing.T) {
 
 func Test_App_Error_In_Fasthttp_Server(t *testing.T) {
 	t.Parallel()
+	withCapturedLogOutput(t, &bytes.Buffer{})
 	app := New()
 	app.config.ErrorHandler = func(_ Ctx, _ error) error { return errors.New("fake error") }
 	app.server.GetOnly = true
