@@ -2062,28 +2062,27 @@ func Benchmark_Ctx_AutoFormat_XML(b *testing.B) {
 	require.Equal(b, `<string>Hello, World!</string>`, string(c.Response().Body()))
 }
 
+// FormFile returns the uploaded file with its name and content; the handler answers with both.
 func Test_Ctx_FormFile(t *testing.T) {
-	// TODO: We should clean this up
 	t.Parallel()
 	app := New()
-
 	app.Post("/test", func(c Ctx) error {
 		fh, err := c.FormFile("file")
-		require.NoError(t, err)
-		require.Equal(t, "test", fh.Filename)
-
+		if err != nil {
+			return err
+		}
 		f, err := fh.Open()
-		require.NoError(t, err)
-		defer func() { require.NoError(t, f.Close()) }()
-
-		b := new(bytes.Buffer)
-		_, err = io.Copy(b, f)
-		require.NoError(t, err)
-		require.Equal(t, "hello world", b.String())
-		return nil
+		if err != nil {
+			return fmt.Errorf("open upload: %w", err)
+		}
+		data, err := io.ReadAll(f)
+		if readErr := errors.Join(err, f.Close()); readErr != nil {
+			return fmt.Errorf("read upload: %w", readErr)
+		}
+		return c.SendString(fh.Filename + ":" + string(data))
 	})
 
-	ctxTestAExpectEmptyOK(t, app, ctxTestBHelloWorldUpload(t))
+	apptest.ExpectBody(t, app, ctxTestBHelloWorldUpload(t), StatusOK, "test:hello world")
 }
 
 // ctxTestMultipartField returns a multipart body that holds the single form
@@ -2112,20 +2111,21 @@ func ctxTestMultipartFile(t *testing.T, field, filename string, data []byte) (bo
 	return buf.Bytes(), writer.FormDataContentType()
 }
 
+// ctxTestMultipartRequest returns a POST /test request that carries body, a multipart body announced by contentType
+// (as ctxTestMultipartField and ctxTestMultipartFile return them), with its Content-Length.
+func ctxTestMultipartRequest(body []byte, contentType string) *http.Request {
+	req := httptest.NewRequest(MethodPost, "/test", bytes.NewReader(body))
+	req.Header.Set(HeaderContentType, contentType)
+	req.Header.Set(HeaderContentLength, strconv.Itoa(len(body)))
+	return req
+}
+
 func Test_Ctx_FormValue(t *testing.T) {
 	t.Parallel()
 	app := New()
+	app.Post("/test", func(c Ctx) error { return c.SendString(c.FormValue("name")) })
 
-	app.Post("/test", func(c Ctx) error {
-		require.Equal(t, "john", c.FormValue("name"))
-		return nil
-	})
-
-	body, contentType := ctxTestMultipartField(t, "name", "john")
-	req := httptest.NewRequest(MethodPost, "/test", bytes.NewReader(body))
-	req.Header.Set("Content-Type", contentType)
-	req.Header.Set("Content-Length", strconv.Itoa(len(body)))
-	ctxTestAExpectEmptyOK(t, app, req)
+	apptest.ExpectBody(t, app, ctxTestMultipartRequest(ctxTestMultipartField(t, "name", "john")), StatusOK, "john")
 }
 
 func Test_Ctx_FormFile_BodyLimitExceeded(t *testing.T) {
@@ -4524,16 +4524,13 @@ func Test_Ctx_MultipartForm(t *testing.T) {
 
 	app.Post("/test", func(c Ctx) error {
 		result, err := c.MultipartForm()
-		require.NoError(t, err)
-		require.Equal(t, "john", result.Value["name"][0])
-		return nil
+		if err != nil {
+			return err
+		}
+		return c.SendString(strings.Join(result.Value["name"], ","))
 	})
 
-	body, contentType := ctxTestMultipartField(t, "name", "john")
-	req := httptest.NewRequest(MethodPost, "/test", bytes.NewReader(body))
-	req.Header.Set(HeaderContentType, contentType)
-	req.Header.Set(HeaderContentLength, strconv.Itoa(len(body)))
-	apptest.Expect(t, app, req, StatusOK)
+	apptest.ExpectBody(t, app, ctxTestMultipartRequest(ctxTestMultipartField(t, "name", "john")), StatusOK, "john")
 }
 
 func Test_Ctx_MultipartForm_BodyLimitExceeded(t *testing.T) {
@@ -5682,57 +5679,37 @@ func Test_Ctx_RouteNormalized(t *testing.T) {
 // uploads "hello world" as the form file "file", named "test".
 func ctxTestBHelloWorldUpload(t *testing.T) *http.Request {
 	t.Helper()
-
-	body, contentType := ctxTestMultipartFile(t, "file", "test", []byte("hello world"))
-	req := httptest.NewRequest(MethodPost, "/test", bytes.NewReader(body))
-	req.Header.Set("Content-Type", contentType)
-	req.Header.Set("Content-Length", strconv.Itoa(len(body)))
-	return req
+	return ctxTestMultipartRequest(ctxTestMultipartFile(t, "file", "test", []byte("hello world")))
 }
 
 func Test_Ctx_SaveFile(t *testing.T) {
-	// TODO We should clean this up
 	t.Parallel()
+	path := filepath.Join(t.TempDir(), "saved")
 	app := New()
-
 	app.Post("/test", func(c Ctx) error {
 		fh, err := c.Req().FormFile("file")
-		require.NoError(t, err)
-
-		tempFile, err := os.CreateTemp(os.TempDir(), "test-")
-		require.NoError(t, err)
-		defer func() {
-			require.NoError(t, tempFile.Close())
-			require.NoError(t, os.Remove(tempFile.Name()))
-		}()
-		require.NoError(t, c.SaveFile(fh, tempFile.Name()))
-
-		bs, err := os.ReadFile(tempFile.Name())
-		require.NoError(t, err)
-		require.Equal(t, "hello world", string(bs))
-		return nil
+		if err != nil {
+			return err
+		}
+		return c.SaveFile(fh, path)
 	})
 
 	apptest.Expect(t, app, ctxTestBHelloWorldUpload(t), StatusOK)
+	saved, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, "hello world", string(saved))
 }
 
+// createMultipartFileHeader returns the header of data uploaded as the form file "file", named filename, parsed
+// from the multipart body ctxTestMultipartFile builds; the parsed form is removed when the test ends.
 func createMultipartFileHeader(t *testing.T, filename string, data []byte) *multipart.FileHeader {
 	t.Helper()
-
-	body := &bytes.Buffer{}
-	writer := multipart.NewWriter(body)
-
-	ioWriter, err := writer.CreateFormFile("file", filename)
+	body, contentType := ctxTestMultipartFile(t, "file", filename, data)
+	_, params, err := mime.ParseMediaType(contentType)
 	require.NoError(t, err)
 
-	_, err = ioWriter.Write(data)
+	form, err := multipart.NewReader(bytes.NewReader(body), params["boundary"]).ReadForm(int64(len(body)))
 	require.NoError(t, err)
-	require.NoError(t, writer.Close())
-
-	multipartReader := multipart.NewReader(bytes.NewReader(body.Bytes()), writer.Boundary())
-	form, err := multipartReader.ReadForm(int64(len(body.Bytes())))
-	require.NoError(t, err)
-
 	t.Cleanup(func() { require.NoError(t, form.RemoveAll()) })
 
 	files := form.File["file"]
@@ -5748,17 +5725,17 @@ func Test_Ctx_SaveFileToStorage(t *testing.T) {
 
 	app.Post("/test", func(c Ctx) error {
 		fh, err := c.FormFile("file")
-		require.NoError(t, err)
-		require.NoError(t, c.SaveFileToStorage(fh, "test", storage))
-
-		file, err := storage.Get("test")
-		require.Equal(t, []byte("hello world"), file)
-		require.NoError(t, err)
-		require.NoError(t, storage.Delete("test"))
-		return nil
+		if err != nil {
+			return err
+		}
+		return c.SaveFileToStorage(fh, "test", storage)
 	})
 
 	apptest.Expect(t, app, ctxTestBHelloWorldUpload(t), StatusOK)
+	file, err := storage.Get("test")
+	require.NoError(t, err)
+	require.Equal(t, []byte("hello world"), file)
+	require.NoError(t, storage.Delete("test"))
 }
 
 func Test_Ctx_SaveFileToStorage_Stores(t *testing.T) {
@@ -6031,8 +6008,9 @@ func Test_Ctx_SaveFileToStorage_ContextPropagation(t *testing.T) {
 
 	app.Post("/test", func(c Ctx) error {
 		fh, err := c.FormFile("file")
-		require.NoError(t, err)
-
+		if err != nil {
+			return err
+		}
 		ctxWithValue := context.WithValue(context.Background(), ctxKey, storage.expectedValue)
 		ctx, cancel := context.WithCancel(ctxWithValue)
 		storage.validateCtx = func(received context.Context) {
@@ -6043,13 +6021,12 @@ func Test_Ctx_SaveFileToStorage_ContextPropagation(t *testing.T) {
 		storage.cancel = cancel
 
 		c.SetContext(ctx)
-		require.NoError(t, c.SaveFileToStorage(fh, "test", storage))
-		require.True(t, storage.ctxMatched.Load(), "storage should receive the context installed on Ctx")
-		require.True(t, storage.cancelObserved.Load(), "storage should observe context cancellation")
-		return nil
+		return c.SaveFileToStorage(fh, "test", storage)
 	})
 
 	apptest.Expect(t, app, ctxTestBHelloWorldUpload(t), StatusOK)
+	require.True(t, storage.ctxMatched.Load(), "storage should receive the context installed on Ctx")
+	require.True(t, storage.cancelObserved.Load(), "storage should observe context cancellation")
 }
 
 func Test_Ctx_Secure(t *testing.T) {
