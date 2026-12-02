@@ -1,36 +1,5 @@
 package fiber
 
-import (
-	"sync/atomic"
-)
-
-// applyToCursor applies a documentation change to the registration cursor points at. A nil cursor is the
-// app's own and targets its latest registration; a cursor still at 0 belongs to a router that registered
-// nothing yet, and changes nothing rather than retargeting the app's latest route.
-func (app *App) applyToCursor(cursor *atomic.Uint64, apply func(route *Route)) {
-	if apply == nil {
-		return
-	}
-	app.mutex.Lock()
-	defer app.mutex.Unlock()
-
-	regID := app.latestRegID
-	if cursor != nil {
-		regID = cursor.Load()
-	}
-	if regID == 0 {
-		return
-	}
-	app.applyAndBumpLocked(regID, apply)
-}
-
-// applyAndBumpLocked applies a mutation to the entries of regID and bumps the routes revision; the caller must hold app.mutex.
-func (app *App) applyAndBumpLocked(regID uint64, apply func(route *Route)) {
-	if app.applyToRegIDLocked(regID, apply) {
-		app.bumpRoutesRevision()
-	}
-}
-
 func (app *App) applyNameToRegistration(regID uint64, name string) {
 	if regID == 0 {
 		return
@@ -64,19 +33,6 @@ func (app *App) fireOnNameHooks(named *Route) {
 	if err := app.hooks.executeOnNameHooks(named); err != nil {
 		panic(err)
 	}
-}
-
-// applyToRegIDLocked applies a mutation to every entry of regID except mount placeholders.
-func (app *App) applyToRegIDLocked(regID uint64, apply func(route *Route)) bool {
-	applied := false
-	for _, route := range app.regEntries[regID] {
-		if route.mount {
-			continue
-		}
-		apply(route)
-		applied = true
-	}
-	return applied
 }
 
 // nameRoutesLocked names the entries of regID and the auto-HEAD twin of each GET, returning the last named.

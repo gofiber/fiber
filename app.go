@@ -1106,15 +1106,6 @@ func (app *App) GetRoutes(filterUseOption ...bool) []Route {
 	return rs
 }
 
-// RoutesRevision returns a counter bumped on every route change, for lock-free staleness checks.
-func (app *App) RoutesRevision() uint64 {
-	return app.routesRevision.Load()
-}
-
-func (app *App) bumpRoutesRevision() {
-	app.routesRevision.Add(1)
-}
-
 // Use registers a middleware route that will match requests
 // with the provided prefix (which is optional and defaults to "/").
 // Also, you can pass another app instance as a sub-router along a routing path.

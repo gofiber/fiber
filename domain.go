@@ -268,20 +268,8 @@ type domainRouter struct {
 	matcher domainMatcher
 }
 
-// remember records regID as the registration the helpers target, on the router and on its group.
-func (d *domainRouter) remember(regID uint64) {
-	d.cursor.Store(regID)
-	if d.group != nil {
-		d.group.cursor.Store(regID)
-	}
-}
-
 // Verify domainRouter implements Router at compile time.
 var _ Router = (*domainRouter)(nil)
-
-func (d *domainRouter) registerWrapped(methods []string, path string, group *Group, handlers []Handler) uint64 {
-	return d.app.registerChain(methods, path, group, d.hosts(), handlers, d.wrapHandlers(handlers))
-}
 
 // wrapHandlers wraps every handler in the slice with domain checking.
 // The hostname match is computed once per request per domain-router and cached

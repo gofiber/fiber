@@ -470,61 +470,6 @@ func preferredGreedyParameters(paramName string) []string {
 	return defaultGreedyParameterKeys
 }
 
-// IsMiddleware reports whether the route was registered via Use().
-func (r *Route) IsMiddleware() bool {
-	return r.use
-}
-
-// IsAutoHead reports whether the route is an automatic HEAD twin of a GET route.
-func (r *Route) IsAutoHead() bool {
-	return r.autoHead
-}
-
-// Annotation returns the value stored under key by Annotate, or nil. The value is shared with every copy
-// of the route and must not be modified.
-func (r *Route) Annotation(key any) any {
-	return r.annotations[key]
-}
-
-func (r *Route) captureGroupLocked() {
-	if r.group == nil {
-		r.groupPrefix, r.groupName = "", ""
-		return
-	}
-	r.groupPrefix, r.groupName = r.group.Prefix, r.group.name
-}
-
-// GroupPrefix returns the prefix of the route's group, or "" without one.
-func (r *Route) GroupPrefix() string {
-	return r.groupPrefix
-}
-
-// GroupName returns the group's name at registration time, or "" if none.
-func (r *Route) GroupName() string {
-	return r.groupName
-}
-
-// InnerHandlers returns the handlers as registered, before a domain router wrapped them in a host check.
-func (r *Route) InnerHandlers() []Handler {
-	if len(r.docHandlers) > 0 {
-		return r.docHandlers
-	}
-	return r.Handlers
-}
-
-// Domains returns every host pattern the route is behind, innermost first, or nil for any host. A request
-// reaches the route only when its hostname matches all of them.
-func (r *Route) Domains() []string {
-	if len(r.hosts) == 0 {
-		return nil
-	}
-	patterns := make([]string, len(r.hosts))
-	for i := range r.hosts {
-		patterns[i] = r.hosts[i].pattern
-	}
-	return patterns
-}
-
 // pathHeadWord packs the first swar.WordLen bytes of a detection path into a
 // little-endian word, zero-padded when the path is shorter, so a route's
 // precomputed prefix can be tested with a single masked compare.
@@ -1322,19 +1267,6 @@ func (app *App) removeMatchedLocked(methods []string, indexes []int, matched map
 	}
 }
 
-// unindexRouteLocked drops a removed entry from its registrations; the caller must hold app.mutex.
-func (app *App) unindexRouteLocked(route *Route) {
-	for _, id := range app.entryRegs[route] {
-		entries := slices.DeleteFunc(app.regEntries[id], func(entry *Route) bool { return entry == route })
-		if len(entries) == 0 {
-			delete(app.regEntries, id)
-			continue
-		}
-		app.regEntries[id] = entries
-	}
-	delete(app.entryRegs, route)
-}
-
 // pruneAutoHeadRouteLocked removes every automatically generated HEAD route of
 // route's path, hosts and owner, so a later explicit registration can take their
 // place without duplicating handler chains. A path registered twice without
@@ -1633,29 +1565,12 @@ func (app *App) insertRoute(method string, route *Route, merge bool) *Route { //
 		app.hasRoutesRefreshed = true
 	}
 
-	app.bumpRoutesRevision()
-	app.indexRouteLocked(route.id, liveRoute)
-	if route.id > app.latestRegID {
-		app.latestRegID = route.id
-	}
+	app.trackRegistrationLocked(route.id, liveRoute)
 
 	if !route.mount && len(app.hooks.onRoute) > 0 {
 		return app.copyRoute(liveRoute)
 	}
 	return nil
-}
-
-func (app *App) indexRouteLocked(id uint64, route *Route) {
-	if app.regEntries == nil {
-		app.regEntries = make(map[uint64][]*Route)
-		app.entryRegs = make(map[*Route][]uint64)
-	}
-	entries := app.regEntries[id]
-	if n := len(entries); n > 0 && entries[n-1] == route {
-		return
-	}
-	app.regEntries[id] = append(entries, route)
-	app.entryRegs[route] = append(app.entryRegs[route], id)
 }
 
 func (app *App) ensureAutoHeadRoutes() []*Route {
