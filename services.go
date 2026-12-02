@@ -162,11 +162,10 @@ func (app *App) shutdownServices(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// logServices logs information about services and returns an error
-// if any configured service is nil.
-func (app *App) logServices(ctx context.Context, out io.Writer, colors *Colors) error {
+// logServices logs information about configured services.
+func (app *App) logServices(ctx context.Context, out io.Writer, colors *Colors) {
 	if !app.hasConfiguredServices() {
-		return nil
+		return
 	}
 
 	scheme := colors
@@ -174,13 +173,11 @@ func (app *App) logServices(ctx context.Context, out io.Writer, colors *Colors) 
 		scheme = &DefaultColors
 	}
 
+	services := app.state.Services()
 	fmt.Fprintf(out,
 		"%sINFO%s Services: \t%s%d%s\n",
-		scheme.Green, scheme.Reset, scheme.Blue, app.state.ServicesLen(), scheme.Reset)
-	for key, srv := range app.state.Services() {
-		if srv == nil {
-			return fmt.Errorf("fiber: service %q is nil", key)
-		}
+		scheme.Green, scheme.Reset, scheme.Blue, len(services), scheme.Reset)
+	for _, srv := range services {
 		var state string
 		var stateColor string
 		state, err := srv.State(ctx)
@@ -192,5 +189,4 @@ func (app *App) logServices(ctx context.Context, out io.Writer, colors *Colors) 
 		}
 		fmt.Fprintf(out, "%sINFO%s    🧩 %s[ %s ] %s%s\n", scheme.Green, scheme.Reset, stateColor, utilsstrings.ToUpper(state), srv.String(), scheme.Reset)
 	}
-	return nil
 }

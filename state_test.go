@@ -2,6 +2,8 @@ package fiber
 
 import (
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -244,7 +246,7 @@ func TestState_Service(t *testing.T) {
 			t.Parallel()
 			st := newState()
 			require.Equal(t, 0, st.Len())
-			require.Empty(t, st.serviceKeys())
+			require.Empty(t, st.Services())
 		})
 
 		t.Run("with-services", func(t *testing.T) {
@@ -280,7 +282,7 @@ func TestState_Service(t *testing.T) {
 			st.Set("key1", "value1")
 			st.Set("key2", "value2")
 
-			require.Empty(t, st.serviceKeys())
+			require.Empty(t, st.Services())
 		})
 
 		// Each row stores others next to both services; only the services are listed.
@@ -302,12 +304,15 @@ func TestState_Service(t *testing.T) {
 					st.dependencies.Store(key, value)
 				}
 
-				keys := st.serviceKeys()
-				require.Len(t, keys, 2)
-				require.Contains(t, keys, st.serviceKey(srv1.String()))
-				require.Contains(t, keys, st.serviceKey(srv2.String()))
+				services := st.Services()
+				require.Len(t, services, 2)
+				require.Equal(t, 2, st.ServicesLen())
+				require.Contains(t, services, st.serviceKey(srv1.String()))
+				require.Contains(t, services, st.serviceKey(srv2.String()))
 				for key := range tc.others {
-					require.NotContains(t, keys, key)
+					if keyStr, ok := key.(string); ok {
+						require.NotContains(t, services, keyStr)
+					}
 				}
 			})
 		}
@@ -378,6 +383,63 @@ func TestState_MustGetService(t *testing.T) {
 		t.Parallel()
 		st := newState()
 		require.Panics(t, func() { _ = MustGetService[*mockService](st, srv1.String()) })
+	})
+}
+
+func TestState_Services(t *testing.T) {
+	t.Parallel()
+	t.Run("returns registered services and skips non-service entries", func(t *testing.T) {
+		t.Parallel()
+		st := newState()
+		srv1 := &mockService{name: "srv1"}
+		srv2 := &mockService{name: "srv2"}
+		st.setService(srv1)
+		st.setService(srv2)
+		st.Set("regular", "value")
+		st.dependencies.Store(42, "non-string-key")
+		st.dependencies.Store(st.servicePrefix+"non-service", "not-a-service")
+		st.dependencies.Store(st.servicePrefix+"nil-entry", nil)
+
+		got := st.Services()
+		require.Len(t, got, 2)
+		require.Equal(t, 2, st.ServicesLen())
+		require.Equal(t, srv1, got[st.serviceKey(srv1.String())])
+		require.Equal(t, srv2, got[st.serviceKey(srv2.String())])
+	})
+
+	t.Run("concurrent delete does not panic", func(t *testing.T) {
+		t.Parallel()
+		st := newState()
+		services := make([]*mockService, 16)
+		for i := range services {
+			services[i] = &mockService{name: "srv-" + strconv.Itoa(i)}
+		}
+
+		var sawNil atomic.Bool
+		var wg sync.WaitGroup
+		for range 2 {
+			wg.Go(func() {
+				for range 2000 {
+					for _, srv := range services {
+						st.setService(srv)
+					}
+					for _, srv := range services {
+						st.deleteService(srv)
+					}
+				}
+			})
+			wg.Go(func() {
+				for range 2000 {
+					for _, srv := range st.Services() {
+						if srv == nil {
+							sawNil.Store(true)
+						}
+					}
+				}
+			})
+		}
+		wg.Wait()
+		require.False(t, sawNil.Load())
 	})
 }
 

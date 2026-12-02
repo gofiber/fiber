@@ -371,7 +371,7 @@ func Test_LogServices(t *testing.T) {
 
 	var buf bytes.Buffer
 	colors := Colors{Green: "\033[32m", Reset: "\033[0m", Blue: "\033[34m", Red: "\033[31m"}
-	require.NoError(t, app.logServices(context.Background(), &buf, &colors))
+	app.logServices(context.Background(), &buf, &colors)
 
 	output := buf.String()
 
