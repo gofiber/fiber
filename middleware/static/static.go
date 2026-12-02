@@ -21,6 +21,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/filestream"
 	"github.com/gofiber/fiber/v3/internal/fspath"
+	"github.com/gofiber/fiber/v3/internal/urlnorm"
 	"github.com/gofiber/fiber/v3/internal/wiretarget"
 )
 
@@ -472,7 +473,14 @@ func New(root string, cfg ...Config) fiber.Handler {
 			if fctx.Response.StatusCode() == fiber.StatusFound {
 				target := wiretarget.Routed(c)
 				end := pathEnd(target)
-				c.Location(target[:end] + "/" + target[end:])
+				// Off a route the client wrote all of the path, and a route's own prefix may start with "//" as
+				// well. Sent as it is, such a path is a network-path reference, whose first segment a client takes
+				// for the host to go to; behind "/." it is the same path on this host (RFC 3986 §4.2, §5.2.4).
+				dot := ""
+				if urlnorm.LeadingSlashes(target) > 1 {
+					dot = "/."
+				}
+				c.Location(dot + target[:end] + "/" + target[end:])
 			}
 		} else {
 			// A refused path is a miss as fasthttp reports one, without a lookup

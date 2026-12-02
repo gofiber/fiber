@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -1989,6 +1990,68 @@ func Test_Static_Unrouted_MissIsNotFound(t *testing.T) {
 		apptest.Req(fiber.MethodPost, "/a.txt"),
 	} {
 		apptest.ExpectBody(t, app, req, fiber.StatusTeapot, fiber.ErrNotFound.Message)
+	}
+}
+
+// Off a route under StrictRouting a directory root redirects every path named without the slash to the one with
+// it, and the client wrote all of that path. One that starts with "//" has to stay a path in the Location: sent
+// as it is, it is a network-path reference, whose first segment a client takes for the host to go to.
+func Test_Static_Unrouted_RedirectStaysOnHost(t *testing.T) {
+	t.Parallel()
+	root := staticTestRoot(t, map[string]string{"index.html": "INDEX"})
+	base, err := url.Parse("http://example.com/")
+	require.NoError(t, err)
+
+	rows := []struct {
+		target, location string
+		unescaped        string // the Location under UnescapePath, when it is not location
+	}{
+		{target: "/docs", location: "/docs/"},
+		{target: "/docs?a=1&b=%20", location: "/docs/?a=1&b=%20"},
+		{target: "/a//b", location: "/a//b/"},
+		{target: "//evil.example", location: "/.//evil.example/"},
+		{target: "//evil.example?a=1", location: "/.//evil.example/?a=1"},
+		{target: "//evil.example/login", location: "/.//evil.example/login/"},
+		{target: "//user:pw@evil.example", location: "/.//user:pw@evil.example/"},
+		{target: "///evil.example", location: "/.///evil.example/"},
+		{target: "/x/..//evil.example", location: "/.//evil.example/"},
+		{target: "/.//evil.example", location: "/.//evil.example/"},
+		{target: "//evil.example/%2e%2e/x", location: "/.//x/"},
+		{target: `/\evil.example`, location: "/%5Cevil.example/"},
+		{target: `/\/evil.example`, location: "/%5C/evil.example/"},
+		{target: "/%5Cevil.example", location: "/%5Cevil.example/"},
+		{target: "/%09/evil.example", location: "/%09/evil.example/"},
+		{target: "/%2Fevil.example", location: "/%2Fevil.example/", unescaped: "/.//evil.example/"},
+		{target: "/%2F%2Fevil.example", location: "/%2F%2Fevil.example/", unescaped: "/.///evil.example/"},
+		{target: "/x/%2E%2E/%2Fevil.example", location: "/%2Fevil.example/", unescaped: "/.//evil.example/"},
+	}
+
+	for _, unescape := range []bool{false, true} {
+		handler := New(root)
+		app := fiber.New(fiber.Config{
+			StrictRouting: true, UnescapePath: unescape,
+			ErrorHandler: func(c fiber.Ctx, _ error) error { return handler(c) },
+		})
+		h := app.Handler()
+
+		for _, row := range rows {
+			location := row.location
+			if unescape && row.unescaped != "" {
+				location = row.unescaped
+			}
+			msg := []any{"unescape=%t target=%s", unescape, row.target}
+			resp := staticTestExpectRaw(t, h, row.target, fiber.StatusFound, msg...)
+			require.Equal(t, location, string(resp.Header.Peek(fiber.HeaderLocation)), msg...)
+
+			// as a client resolves it, the redirect names the host that was asked and the directory there
+			ref, err := url.Parse(location)
+			require.NoError(t, err, msg...)
+			require.Empty(t, ref.Host, msg...)
+			to := base.ResolveReference(ref)
+			require.Equal(t, base.Host, to.Host, msg...)
+			followed := staticTestExpectRaw(t, h, to.RequestURI(), fiber.StatusOK, msg...)
+			require.Equal(t, "INDEX", string(followed.Body()), msg...)
+		}
 	}
 }
 
