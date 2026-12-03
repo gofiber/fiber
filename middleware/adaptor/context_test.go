@@ -478,3 +478,42 @@ func Test_HTTPMiddleware_CopiesOnlyWhatTheMiddlewareAdded(t *testing.T) {
 	})
 	apptest.ExpectBody(t, app, "/", fiber.StatusOK, "<nil>|middleware")
 }
+
+// Test_FiberApp_ContextCarriesRequestContext pins that c.Context() holds the values of the net/http request's context,
+// as a middleware in front stores them, whichever way the adaptor serves Fiber, and hands them on to a net/http handler
+// the app adapts, but not its cancellation: a client that left is no timeout for timeout.New, which answers as its
+// handler does.
+func Test_FiberApp_ContextCarriesRequestContext(t *testing.T) {
+	t.Parallel()
+	type ctxKey struct{}
+	read := func(c fiber.Ctx) error {
+		ctx := c.Context()
+		return c.SendString(fmt.Sprintf("%v|%v", ctx.Value(ctxKey{}), ctx.Err()))
+	}
+	app := fiber.New()
+	app.Get("/", read)
+	app.Get("/timeout", timeout.New(read, timeout.Config{Timeout: 10 * time.Second}))
+	app.Get("/adapted", HTTPHandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, err := fmt.Fprintf(w, "%v|%v", r.Context().Value(ctxKey{}), r.Context().Err())
+		assert.NoError(t, err)
+	}))
+	ctx, cancel := context.WithCancel(context.WithValue(context.Background(), ctxKey{}, "span"))
+	cancel() // as when the client left
+	for _, tc := range []struct {
+		h            http.Handler
+		name, target string
+	}{
+		{name: "FiberApp", h: FiberApp(app), target: "/"},
+		{name: "FiberApp behind timeout.New", h: FiberApp(app), target: "/timeout"},
+		{name: "FiberApp to an adapted handler", h: FiberApp(app), target: "/adapted"},
+		{name: "FiberHandlerFunc", h: FiberHandlerFunc(read), target: "/"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			rec := httptest.NewRecorder()
+			tc.h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.target, http.NoBody).WithContext(ctx))
+			require.Equal(t, http.StatusOK, rec.Code)
+			require.Equal(t, "span|<nil>", rec.Body.String())
+		})
+	}
+}

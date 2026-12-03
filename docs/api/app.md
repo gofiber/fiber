@@ -707,6 +707,29 @@ func (app *App) Handler() fasthttp.RequestHandler
 When Fiber starts its own server, it closes the connection after the response to a request that carries both `Content-Length` and `Transfer-Encoding`, using a `HeaderReceived` callback it installs on that server. A `fasthttp.Server` of your own that serves `Handler()` does not get that callback and needs the same check in its own `HeaderReceived`. See [Protocol error responses](../whats_new.md#protocol-error-responses).
 :::
 
+## ServeHTTP
+
+`ServeHTTP` answers a `net/http` request with the app, which makes `*App` an [`http.Handler`](https://pkg.go.dev/net/http#Handler): a `net/http` server serves it as it is, and an `http.ServeMux` mounts it. [`adaptor.FiberApp`](../middleware/adaptor.md#5-running-a-full-fiber-app-inside-nethttp-fiberapp) returns it.
+
+```go title="Signature"
+func (app *App) ServeHTTP(w http.ResponseWriter, r *http.Request)
+```
+
+```go title="Example"
+app := fiber.New()
+app.Get("/hello", func(c fiber.Ctx) error {
+    return c.SendString("Hello from Fiber!")
+})
+
+mux := http.NewServeMux()
+mux.Handle("/api/", http.StripPrefix("/api", app))
+log.Fatal(http.ListenAndServe(":3000", mux))
+```
+
+The `net/http` server does the work of Fiber's own server, so the server settings of the [config](./fiber.md#config), such as `ReadTimeout`, `Concurrency` or `ReadBufferSize`, and the hooks of `Listen` do not apply, while `BodyLimit` and `GETOnly` do. [`c.Context()`](./ctx.md#context) holds the values of `r.Context()`, such as a trace span a `net/http` middleware in front stored, but not its cancellation: Fiber's middleware is written for a context that is not canceled while it runs, and the [timeout middleware](../middleware/timeout.md) would answer for a client that left as for a timeout. The adaptor's [notes and limitations](../middleware/adaptor.md#notes-and-limitations) describe how the request is built.
+
+An app passed where a handler goes, as in `app.Get("/x", subApp)`, panics: [`Use`](#use) mounts an app.
+
 ## AcquireCtx / ReleaseCtx
 
 `AcquireCtx` takes a context from the app's pool and binds it to a [`*fasthttp.RequestCtx`](https://pkg.go.dev/github.com/valyala/fasthttp#RequestCtx); `ReleaseCtx` puts it back. Use them when you run a handler yourself instead of going through [`Handler`](#handler), as the [adaptor middleware](../middleware/adaptor.md) does.

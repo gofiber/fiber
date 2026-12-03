@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/gofiber/fiber/v3/internal/httpbridge"
 	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/gofiber/utils/v2"
 	"github.com/valyala/bytebufferpool"
@@ -225,8 +226,9 @@ func (c *DefaultCtx) RequestCtx() *fasthttp.RequestCtx {
 	return c.fasthttp
 }
 
-// Context returns a context implementation that was set by
-// user earlier or returns a non-nil, empty context, if it was not set earlier.
+// Context returns the context set with SetContext. Without one, it returns the values of the net/http request's
+// context, but not its cancellation, for a request the app answers as an http.Handler (see App.ServeHTTP), and a
+// non-nil, empty context otherwise.
 func (c *DefaultCtx) Context() context.Context {
 	if c.fasthttp == nil {
 		return context.Background()
@@ -234,9 +236,15 @@ func (c *DefaultCtx) Context() context.Context {
 	if ctx, ok := c.fasthttp.UserValue(userContextKey).(context.Context); ok && ctx != nil {
 		return ctx
 	}
-	// Not stored: it is the same context on every call, and keeping it cost each request
-	// that asked a write to the user values and another to clear it on release.
-	return context.Background()
+	ctx := httpbridge.RequestContext(c.fasthttp)
+	if ctx == nil {
+		// Not stored: it is the same context on every call, and keeping it cost each request
+		// that asked a write to the user values and another to clear it on release.
+		return context.Background()
+	}
+	// Stored, unlike context.Background(): RequestContext may wrap the request's context anew on each call.
+	c.SetContext(ctx)
+	return ctx
 }
 
 // SetContext sets a context implementation by user.

@@ -642,10 +642,7 @@ func (r *handlerRunner) Release(state any) {
 	}
 }
 
-// FiberApp wraps fiber app to net/http handler func
+// FiberApp wraps fiber app to net/http handler func. It returns app.ServeHTTP: an app is an http.Handler itself.
 func FiberApp(app *fiber.App) http.HandlerFunc {
-	maxBodySize := int64(app.Config().BodyLimit) // see FiberHandlerFunc
-	return func(w http.ResponseWriter, r *http.Request) {
-		httpbridge.Serve(w, r, app, maxBodySize, nil)
-	}
+	return app.ServeHTTP
 }

@@ -24,8 +24,9 @@ type Ctx interface {
 	// RequestCtx returns *fasthttp.RequestCtx that carries a deadline
 	// a cancellation signal, and other values across API boundaries.
 	RequestCtx() *fasthttp.RequestCtx
-	// Context returns a context implementation that was set by
-	// user earlier or returns a non-nil, empty context, if it was not set earlier.
+	// Context returns the context set with SetContext. Without one, it returns the values of the net/http request's
+	// context, but not its cancellation, for a request the app answers as an http.Handler (see App.ServeHTTP), and a
+	// non-nil, empty context otherwise.
 	Context() context.Context
 	// SetContext sets a context implementation by user.
 	SetContext(ctx context.Context)

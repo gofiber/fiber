@@ -22,6 +22,8 @@ func toFiberHandler(handler any) (Handler, bool) {
 	}
 
 	switch handler.(type) {
+	case *App: // Use mounts an app, which as an http.Handler would be served through two bridges
+		return nil, false
 	case Handler, func(Ctx): // (1)-(2) Fiber handlers
 		return adaptFiberHandler(handler)
 	case func(Req, Res) error, func(Req, Res), func(Req, Res, func() error) error, func(Req, Res, func() error), func(Req, Res, func()) error, func(Req, Res, func()), func(Req, Res, func(error)), func(Req, Res, func(error)) error, func(Req, Res, func(error) error), func(Req, Res, func(error) error) error: // (3)-(12) Express-style request handlers
@@ -359,6 +361,9 @@ func collectHandlers(context string, args ...any) []Handler {
 	handlers := make([]Handler, 0, len(args))
 
 	for i, arg := range args {
+		if _, isApp := arg.(*App); isApp {
+			panic(fmt.Sprintf("%s: handler #%d is a *fiber.App, which Use(prefix, app) mounts\n", context, i))
+		}
 		handler, ok := toFiberHandler(arg)
 
 		if !ok {
