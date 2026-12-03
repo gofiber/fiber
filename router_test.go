@@ -6268,7 +6268,8 @@ func Test_RouteParser_GreedyWildcardDoesNotYield(t *testing.T) {
 
 // Test_ServeMuxHints pins which paths are taken for net/http ServeMux patterns, which Fiber registers as literal text
 // that then matches nothing, and how each is told to be written: a method in front of the path and whole wildcard
-// segments, but no brace of a constraint or in the middle of a segment.
+// segments, but no brace of a constraint or in the middle of a segment. The end marker is told apart for a
+// middleware, whose prefix matches more than the one path the marker stands for.
 func Test_ServeMuxHints(t *testing.T) {
 	t.Parallel()
 	for path, want := range map[string][]string{
@@ -6292,7 +6293,20 @@ func Test_ServeMuxHints(t *testing.T) {
 	} {
 		t.Run(path, func(t *testing.T) {
 			t.Parallel()
-			require.Equal(t, want, serveMuxHints(path))
+			require.Equal(t, want, serveMuxHints(path, false))
+		})
+	}
+	// A middleware matches every path under its prefix, so the end marker has no spelling of its own there.
+	for path, want := range map[string][]string{
+		"/{$}":         {`drop "{$}" and compare c.Path() in the handler: Use matches every path under its prefix`},
+		"/admin/{$}":   {`drop "{$}" and compare c.Path() in the handler: Use matches every path under its prefix`},
+		"/users/{id}":  {`write "{id}" as ":id"`},
+		"/users/:id":   nil,
+		"/static/{$x}": nil,
+	} {
+		t.Run("Use "+path, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, want, serveMuxHints(path, true))
 		})
 	}
 }
