@@ -28,14 +28,14 @@ type local struct {
 
 // Context is the context of the request a handler adapted by NewFastHTTPHandler is given, in place of the
 // RequestCtx fasthttpadaptor makes it. It answers with the user values of the request (c.Locals) as they were when
-// the handler started, then with c.Context(). The RequestCtx answers with its user values as they are when asked,
-// and once a handler that flushed lets the goroutine that ran the adaptor go on, that goroutine changes them: a race,
-// and values no net/http server would hand a handler.
+// the handler started, then with the values of c.Context(), and ends as the RequestCtx does. The RequestCtx answers
+// with its user values as they are when asked, and once a handler that flushed lets the goroutine that ran the
+// adaptor go on, that goroutine changes them: a race, and values no net/http server would hand a handler.
 type Context struct {
 	inlineL     [4]local             // backs locals
-	user        context.Context      //nolint:containedctx // c.Context() as Offer found it, which this one answers with; nil when nothing was offered
+	user        context.Context      //nolint:containedctx // c.Context() as Offer found it, without its cancellation; nil when nothing was offered
 	local       net.Addr             // the address the request arrived at, for http.LocalAddrContextKey
-	rctx        *fasthttp.RequestCtx // the request's, which answers Done and Err when user cannot be canceled
+	rctx        *fasthttp.RequestCtx // the request's, which answers Deadline, Done and Err
 	inlineV     [2]string            // backs values
 	pattern     string               // the path of the route, for http.Request.Pattern
 	locals      []local              // the user values of the request when the handler started
@@ -46,36 +46,36 @@ type Context struct {
 	readsLocals bool                 // user ends in the user values of the request, which Value reads the copy of instead
 }
 
-// Deadline answers as Done does.
+// Deadline answers as the RequestCtx does, whose Done the server closes as it shuts down. The deadline and the
+// cancellation of c.Context() are not handed on: a handler that flushed goes on running once the Fiber handlers in
+// front of it returned, and a middleware that cancels its context as c.Next() returns, as timeout.New does, would end
+// it there, which no net/http server does to a handler that still runs.
 func (c *Context) Deadline() (deadline time.Time, ok bool) { //nolint:nonamedreturns // the names document the pair
-	return c.canceler().Deadline()
+	return c.request().Deadline()
 }
 
-// Done is c.Context()'s when that can be canceled, as the one timeout.New sets can, else the RequestCtx's, which is
-// closed when the server shuts down. Waiting on both would take a goroutine per request.
+// Done answers as Deadline does.
 func (c *Context) Done() <-chan struct{} {
-	return c.canceler().Done()
+	return c.request().Done()
 }
 
-// Err answers as Done does.
+// Err answers as Deadline does.
 func (c *Context) Err() error {
-	return c.canceler().Err() //nolint:wrapcheck // compared with context.Canceled and context.DeadlineExceeded as it is
+	return c.request().Err() //nolint:wrapcheck // compared with context.Canceled as it is
 }
 
-// canceler returns the context that answers Deadline, Done and Err.
-func (c *Context) canceler() context.Context {
-	if c.user != nil && c.user.Done() != nil {
-		return c.user
-	}
+// request returns the context that answers Deadline, Done and Err: the RequestCtx, or for a Context nothing was
+// handed over to, one that never ends.
+func (c *Context) request() context.Context {
 	if c.rctx != nil {
 		return c.rctx
 	}
 	return context.Background()
 }
 
-// Value answers from the user values of the request as the handler found them, then from c.Context() unless that
-// ends in those user values (see Offer), and for http.LocalAddrContextKey, which net/http's server sets, with the
-// address the request arrived at.
+// Value answers from the user values of the request as the handler found them, then with the values of c.Context()
+// unless that ends in those user values (see Offer), and for http.LocalAddrContextKey, which net/http's server sets,
+// with the address the request arrived at.
 func (c *Context) Value(key any) any {
 	lookup := key
 	if b, ok := key.([]byte); ok {
@@ -109,7 +109,13 @@ func (c *Context) Value(key any) any {
 // the request, read as they are when asked, and c reads those of another request once it went back to the pool:
 // looking the offer up through it tells, and the handler's request context then answers with none of its values.
 func Offer(c Ctx, pattern string, names []string, unescape bool) {
-	hc := &Context{user: c.Context(), pattern: pattern, unescape: unescape}
+	user := c.Context()
+	if user != nil && user.Done() != nil {
+		// context.Cause looks a cancellation up with Value and would report that of c.Context(), which the handler's
+		// request context does not end with (see Context.Deadline). One that cannot be canceled holds none.
+		user = context.WithoutCancel(user)
+	}
+	hc := &Context{user: user, pattern: pattern, unescape: unescape}
 	if len(names) > 0 {
 		hc.names = names
 		hc.values = copyValues(c, names, hc.inlineV[:0], hc.inlineB[:0])

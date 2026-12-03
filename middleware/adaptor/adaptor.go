@@ -303,7 +303,7 @@ func HTTPHandlerFunc(h http.HandlerFunc) fiber.Handler {
 }
 
 // HTTPHandler wraps net/http handler to fiber handler. The handler's request carries the path values of the route
-// (r.PathValue), its path as r.Pattern, and a context that answers with c.Locals and c.Context() (see
+// (r.PathValue), its path as r.Pattern, and a context that answers with c.Locals and the values of c.Context() (see
 // requesthold.Context).
 func HTTPHandler(h http.Handler) fiber.Handler {
 	handler := requesthold.NewFastHTTPHandler(h)

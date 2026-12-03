@@ -231,8 +231,9 @@ func Test_HTTPHandler_MountedServeMuxRoutes(t *testing.T) {
 }
 
 // Test_HTTPHandler_RequestContextCarriesFiberContext pins that the handler's request context answers with c.Locals,
-// then with the values, the deadline and the cancellation of c.Context(), and with the address the request arrived
-// at, as net/http's server sets it.
+// then with the values of c.Context(), but not its deadline or cancellation (see
+// Test_HTTPHandler_StreamOutlivesCancelingMiddleware), and with the address the request arrived at, as net/http's
+// server sets it.
 func Test_HTTPHandler_RequestContextCarriesFiberContext(t *testing.T) {
 	t.Parallel()
 	type ctxKey struct{}
@@ -256,27 +257,59 @@ func Test_HTTPHandler_RequestContextCarriesFiberContext(t *testing.T) {
 					ctx.Err(), isAddr, addr)
 				assert.NoError(t, err)
 			}))
-			apptest.ExpectBody(t, app, "/stream/x", fiber.StatusOK, "local|span|true|context deadline exceeded|true|0.0.0.0:0")
+			apptest.ExpectBody(t, app, "/stream/x", fiber.StatusOK, "local|span|false|<nil>|true|0.0.0.0:0")
 		})
 	}
 }
 
-// Test_HTTPHandler_SeesTimeoutDeadline pins that a handler behind timeout.New sees the deadline expire, rather than
-// running on after the timeout answered.
-func Test_HTTPHandler_SeesTimeoutDeadline(t *testing.T) {
+// Test_HTTPHandler_StreamOutlivesCancelingMiddleware pins that a handler that flushed keeps its request context once
+// the Fiber handlers in front of it returned, although a middleware cancels its c.Context() as c.Next() returns, as
+// timeout.New does once its handler returned: no net/http server ends the context of a handler that still runs.
+func Test_HTTPHandler_StreamOutlivesCancelingMiddleware(t *testing.T) {
 	t.Parallel()
-	ended := make(chan error, 1)
-	app := fiber.New()
-	app.Get("/slow", timeout.New(HTTPHandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
-		select {
-		case <-r.Context().Done():
-			ended <- r.Context().Err()
-		case <-time.After(10 * time.Second):
-			ended <- errors.New("the deadline did not reach the handler")
+	setups := map[string]func(app *fiber.App, h http.Handler){
+		"timeout.New": func(app *fiber.App, h http.Handler) {
+			app.All("/stream/*", timeout.New(HTTPHandler(h), timeout.Config{Timeout: 10 * time.Second}))
+		},
+	}
+	for name, register := range adaptedRegistrations {
+		setups["cancel on return/"+name] = func(app *fiber.App, h http.Handler) {
+			app.Use(func(c fiber.Ctx) error {
+				ctx, cancel := context.WithCancel(c.Context())
+				defer cancel()
+				c.SetContext(ctx)
+				return c.Next()
+			})
+			register(app, h)
 		}
-	}), timeout.Config{Timeout: 20 * time.Millisecond}))
-	apptest.Expect(t, app, "/slow", fiber.StatusServiceUnavailable)
-	require.ErrorIs(t, apptest.Recv(t, ended, 10*time.Second), context.DeadlineExceeded)
+	}
+	for name, setup := range setups {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			unwound, ended := make(chan struct{}), make(chan error, 1)
+			app := fiber.New()
+			app.Use(func(c fiber.Ctx) error {
+				err := c.Next() // returns once the handler flushed and the middleware behind canceled its context
+				close(unwound)
+				return err
+			})
+			setup(app, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, err := io.WriteString(w, "first chunk\n")
+				assert.NoError(t, err)
+				assert.NoError(t, http.NewResponseController(w).Flush())
+				select {
+				case <-unwound:
+				case <-time.After(10 * time.Second):
+				}
+				ended <- r.Context().Err()
+				_, err = io.WriteString(w, "last chunk\n")
+				assert.NoError(t, err)
+			}))
+			resp := apptest.Do(t, app, "/stream/x")
+			require.Equal(t, "first chunk\nlast chunk\n", apptest.Body(t, resp))
+			require.NoError(t, apptest.Recv(t, ended, 10*time.Second), "the stream was ended with the middleware's context")
+		})
+	}
 }
 
 // Test_HTTPHandler_RequestContextEndsOnShutdown pins that, where c.Context() cannot be canceled, the handler's

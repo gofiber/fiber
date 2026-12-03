@@ -55,8 +55,7 @@ func Test_Context_Value(t *testing.T) {
 }
 
 // Test_Offer_ContextThatReadsTheLocals pins that a c.Context() that ends in the user values of the request, as one
-// derived from c or from its RequestCtx does, answers with none of its values: the locals are read as copied, while
-// its cancellation still counts.
+// derived from c or from its RequestCtx does, answers with none of its values: the locals are read as copied.
 func Test_Offer_ContextThatReadsTheLocals(t *testing.T) {
 	t.Parallel()
 	// Init gives the RequestCtx a server, whose Done a context derived from it reads.
@@ -75,34 +74,33 @@ func Test_Offer_ContextThatReadsTheLocals(t *testing.T) {
 		c := r.Context()
 		got = []any{c.Value(ctxKey("local")), c.Value(ctxKey("derived")), c.Value(ctxKey("later")), c.Err()}
 	})
-	require.Equal(t, []any{"copied", nil, nil, context.Canceled}, got)
+	require.Equal(t, []any{"copied", nil, nil, nil}, got)
 }
 
-// Test_Context_Canceler pins which context answers Deadline, Done and Err: c.Context() when it can be canceled,
-// else the RequestCtx, else none.
-func Test_Context_Canceler(t *testing.T) {
+// Test_Context_EndsWithTheRequestCtx pins that the request context ends as the RequestCtx does, whose Done the
+// server closes as it shuts down, and not with c.Context(): a middleware cancels that once c.Next() returns to it,
+// while a handler that flushed still runs. Its values are handed on, but not its cancellation, which context.Cause
+// would otherwise report although Err does not.
+func Test_Context_EndsWithTheRequestCtx(t *testing.T) {
 	t.Parallel()
+	var req fasthttp.Request
+	req.SetRequestURI("http://example.com/")
+	ctx := new(fasthttp.RequestCtx)
+	ctx.Init(&req, nil, nil) // a server, whose Done the context reads
 	deadline := time.Now().Add(-time.Second)
-	canceled, cancel := context.WithDeadline(context.Background(), deadline)
+	user, cancel := context.WithDeadline(context.WithValue(context.Background(), ctxKey("k"), "v"), deadline)
 	defer cancel()
-	rctx := new(fasthttp.RequestCtx)
-	rctx.Init(&fasthttp.Request{}, nil, nil)
+	Offer(&offerCtx{user: user, rctx: ctx}, "", nil, false)
 
-	got, ok := (&Context{user: canceled, rctx: rctx}).Deadline()
-	require.True(t, ok)
-	require.Equal(t, deadline, got)
-	require.Equal(t, canceled.Done(), (&Context{user: canceled, rctx: rctx}).Done())
-	require.ErrorIs(t, (&Context{user: canceled, rctx: rctx}).Err(), context.DeadlineExceeded)
+	var got []any
+	serve(ctx, func(_ http.ResponseWriter, r *http.Request) {
+		c := r.Context()
+		_, hasDeadline := c.Deadline()
+		got = []any{c.Value(ctxKey("k")), hasDeadline, c.Done() == ctx.Done(), c.Err(), context.Cause(c)}
+	})
+	require.Equal(t, []any{"v", false, true, nil, nil}, got)
 
-	// a context that cannot be canceled leaves it to the RequestCtx, whose Done the server closes as it shuts down
-	values := context.WithValue(context.Background(), ctxKey("k"), "v")
-	require.Equal(t, rctx.Done(), (&Context{user: values, rctx: rctx}).Done())
-	require.NotNil(t, (&Context{user: values, rctx: rctx}).Done())
-	require.NoError(t, (&Context{user: values, rctx: rctx}).Err())
-	_, ok = (&Context{user: values, rctx: rctx}).Deadline()
-	require.False(t, ok)
-
-	require.Nil(t, (&Context{}).Done(), "nothing to answer for: a context that is never done")
+	require.Nil(t, (&Context{}).Done(), "nothing handed over: a context that never ends")
 	require.NoError(t, (&Context{}).Err())
 }
 
