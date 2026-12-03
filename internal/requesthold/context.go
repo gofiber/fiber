@@ -41,6 +41,7 @@ type Context struct {
 	locals      []local              // the user values of the request when the handler started
 	names       []string             // the names of the route's params, for http.Request.PathValue
 	values      []string             // their values, copied out of the Fiber context
+	inlineB     [32]byte             // backs the copy of the values when they are short
 	unescape    bool                 // the router decoded the values already (UnescapePath)
 	readsLocals bool                 // user ends in the user values of the request, which Value reads the copy of instead
 }
@@ -111,7 +112,7 @@ func Offer(c Ctx, pattern string, names []string, unescape bool) {
 	hc := &Context{user: c.Context(), pattern: pattern, unescape: unescape}
 	if len(names) > 0 {
 		hc.names = names
-		hc.values = copyValues(c, names, hc.inlineV[:0])
+		hc.values = copyValues(c, names, hc.inlineV[:0], hc.inlineB[:0])
 	}
 	c.RequestCtx().SetUserValue(handoffKey{}, hc)
 	if hc.user != nil {
@@ -120,8 +121,9 @@ func Offer(c Ctx, pattern string, names []string, unescape bool) {
 	}
 }
 
-// copyValues appends the values of the params names of c to values, copied into one string.
-func copyValues(c Ctx, names, values []string) []string {
+// copyValues appends the values of the params names of c to values, copied into one string, which is scratch when
+// they fit in it.
+func copyValues(c Ctx, names, values []string, scratch []byte) []string {
 	size := 0
 	for _, name := range names {
 		value := c.Params(name)
@@ -131,7 +133,10 @@ func copyValues(c Ctx, names, values []string) []string {
 	if size == 0 {
 		return values
 	}
-	buf := make([]byte, 0, size)
+	buf := scratch[:0]
+	if size > cap(scratch) {
+		buf = make([]byte, 0, size)
+	}
 	for _, value := range values {
 		buf = append(buf, value...)
 	}
@@ -175,7 +180,7 @@ func handOver(ctx *fasthttp.RequestCtx, r *http.Request) {
 		}
 	})
 
-	*r = *r.WithContext(hc) //nolint:contextcheck // the request gets a context of its own on purpose, see Context
+	setContext(hc, r) //nolint:contextcheck // the request gets a context of its own on purpose, see Context
 	for i, name := range hc.names {
 		value := hc.values[i]
 		if !hc.unescape && strings.IndexByte(value, '%') >= 0 {
@@ -195,4 +200,14 @@ func handOver(ctx *fasthttp.RequestCtx, r *http.Request) {
 		}
 	}
 	r.Pattern = hc.pattern
+}
+
+// setContext makes ctx the context of r in place. It is a frame of its own, gone before handOver goes on to set
+// the path values: the copy WithContext makes is on it, and setting the first value runs as deep as allocating the
+// map of path values, past the stack the goroutine of the handler starts with, which growing it again for every
+// request would cost more than handing the request over does.
+//
+//go:noinline
+func setContext(ctx context.Context, r *http.Request) {
+	*r = *r.WithContext(ctx)
 }
