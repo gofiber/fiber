@@ -1335,6 +1335,21 @@ func Test_Proxy_UpstreamTunnelAnswerRefused(t *testing.T) {
 		}
 	})
 
+	// A request ModifyRequest sends as a CONNECT is one for the upstream. fasthttp's client takes a 2xx to it for a
+	// tunnel and leaves the body unread: relayed, the answer would promise the client a body that never comes.
+	t.Run("sent as CONNECT by ModifyRequest", func(t *testing.T) {
+		t.Parallel()
+		policy := proxyTestAllowPrivatePolicy()
+		asConnect := func(c fiber.Ctx) error { c.Request().Header.SetMethod(fiber.MethodConnect); return nil }
+		app := fiber.New()
+		app.Use(Balancer(Config{Servers: []string{addr}, SecurityPolicy: &policy, ModifyRequest: asConnect}))
+		for status, want := range map[int]int{200: refused, 404: 404} {
+			resp := serveParsed(t, app, proxyTestRequest(t), fmt.Sprintf(request, fiber.MethodGet, "/rpc", status))
+			require.Equal(t, want, resp.StatusCode(), status)
+			require.Equal(t, want == status, string(resp.Header.Peek("X-Method")) == fiber.MethodConnect, status)
+		}
+	})
+
 	rows := []struct {
 		name, method, target string
 		status, want         int

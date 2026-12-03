@@ -207,6 +207,8 @@ func Balancer(config ...Config) fiber.Handler {
 		// to the response after Do returned: such a response is read into one of the proxy's own, see
 		// upstreamResponse.
 		upstream := upstreamResponse(streams, res)
+		// A request the hook made a CONNECT of is one for the upstream: fasthttp's client takes a 2xx to it for a
+		// tunnel, leaves the body unread and closes the connection, so there is no answer to relay either.
 		connect = connect || req.Header.IsConnect()
 		// The time LBClient.Do gives the exchange, which a body the server streams is read from the client in.
 		timeout := lbc.Timeout
