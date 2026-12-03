@@ -19,7 +19,7 @@
 // RequestCtx that may already serve the next request, as it did before the hold.
 //
 // The handler's request does not have the RequestCtx as its context either, but a Context: the user values of the
-// request as they were when the handler started, then c.Context() with its deadline, which the caller hands over with
+// request as they were when the handler started, then the values of c.Context(), which the caller hands over with
 // Offer together with the path values and the pattern of the route.
 package requesthold
 
