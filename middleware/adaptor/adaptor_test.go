@@ -576,8 +576,9 @@ func Test_FiberHandler_BodyLimit(t *testing.T) {
 }
 
 // Test_FiberApp_DeclaredBodyLength pins that the length a request declares is a hint to the bridge and no more: a
-// handler in front may have replaced the body and left the length, as one that decompresses does. The handler gets the
-// body as it is, with a Content-Length of its own, and the body limit holds for the bytes that are there.
+// handler in front may have replaced the body and left the length, in the ContentLength of the request and in its
+// header, as one that decompresses does. The handler gets the body as it is, with the Content-Length of that body, as
+// does a net/http handler the app adapts, and the body limit holds for the bytes that are there.
 func Test_FiberApp_DeclaredBodyLength(t *testing.T) {
 	t.Parallel()
 	const limit = 256 << 10
@@ -586,6 +587,10 @@ func Test_FiberApp_DeclaredBodyLength(t *testing.T) {
 		c.Set("X-Length", strconv.Itoa(c.Request().Header.ContentLength()))
 		return c.Send(c.BodyRaw())
 	})
+	app.Post("/adapted", HTTPHandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Length", strconv.FormatInt(r.ContentLength, 10))
+		io.Copy(w, r.Body) //nolint:errcheck // not needed
+	}))
 	handler := FiberApp(app)
 	for name, tc := range map[string]struct {
 		size     int   // of the body
@@ -605,9 +610,10 @@ func Test_FiberApp_DeclaredBodyLength(t *testing.T) {
 			t.Parallel()
 			body := bytes.Repeat([]byte(name), tc.size/len(name)+1)[:tc.size]
 			// More than once: a request reads into the buffer one before it left in the pool.
-			for range 3 {
-				req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(body))
+			for i := range 4 {
+				req := httptest.NewRequest(http.MethodPost, []string{"/", "/adapted"}[i%2], bytes.NewReader(body))
 				req.ContentLength = tc.declared
+				req.Header.Set(fiber.HeaderContentLength, strconv.FormatInt(tc.declared, 10)) // as net/http's server leaves it
 				w := adaptorTestServe(handler, req)
 				require.Equal(t, tc.status, w.Code)
 				if tc.status == fiber.StatusOK {

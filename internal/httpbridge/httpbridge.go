@@ -673,6 +673,7 @@ func Serve(w http.ResponseWriter, r *http.Request, app App, maxBodySize int64, r
 	methodRefused := app.Server().GetOnly && !req.Header.IsGet() && !req.Header.IsHead()
 
 	// Convert net/http -> fasthttp request with size limit
+	bodyLength := int64(-1) // of the body once it was read
 	if r.Body != nil && !methodRefused {
 		if r.ContentLength > maxBodySize {
 			http.Error(w, utils.StatusMessage(http.StatusRequestEntityTooLarge), http.StatusRequestEntityTooLarge)
@@ -711,7 +712,7 @@ func Serve(w http.ResponseWriter, r *http.Request, app App, maxBodySize int64, r
 			}
 		}
 
-		req.Header.SetContentLength(int(n))
+		bodyLength = n
 	}
 	// net/http reads no fragment in a request line, where fasthttp would end the path or the query.
 	req.SetRequestURI(strings.ReplaceAll(routedRequestURI(r), "#", "%23"))
@@ -785,6 +786,11 @@ func Serve(w http.ResponseWriter, r *http.Request, app App, maxBodySize int64, r
 			req.Header.Add(key, v)
 		}
 		received = appendReceived(received, key, vals)
+	}
+	if bodyLength >= 0 {
+		// After the fields of the request, which hold a Content-Length: that of the body net/http read, which a
+		// handler in front may have replaced without it, as one that decompresses does.
+		req.Header.SetContentLength(int(bodyLength))
 	}
 	pctx.received = received
 	if len(received) > 0 {
