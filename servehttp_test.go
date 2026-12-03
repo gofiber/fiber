@@ -52,21 +52,28 @@ func Test_App_ServeHTTP_Server(t *testing.T) {
 
 // Test_App_ServeHTTP_RequestContext pins what c.Context() holds for a request served through ServeHTTP: the values of
 // the net/http request's context, as a middleware in front stores them, but not its cancellation, which timeout.New
-// would take a client that left for a timeout by, and which would cut the storage writes of the limiter.
+// would take a client that left for a timeout by, and which would cut the storage writes of the limiter. A handler
+// that has to stop when the client leaves reads that from the request's context, which a middleware stored as a value.
 func Test_App_ServeHTTP_RequestContext(t *testing.T) {
 	t.Parallel()
 	type ctxKey struct{}
+	type requestKey struct{}
 	app := New()
 	app.Get("/", func(c Ctx) error {
 		ctx := c.Context()
-		return c.SendString(fmt.Sprintf("%v|%v|%v", ctx.Value(ctxKey{}), ctx.Err(), ctx.Done() == nil))
+		stored, ok := ctx.Value(requestKey{}).(context.Context)
+		if !ok {
+			return ErrInternalServerError
+		}
+		return c.SendString(fmt.Sprintf("%v|%v|%v|%v", ctx.Value(ctxKey{}), ctx.Err(), ctx.Done() == nil, stored.Err()))
 	})
 
 	ctx, cancel := context.WithCancel(context.WithValue(context.Background(), ctxKey{}, "span"))
-	cancel() // as when the client left
+	ctx = context.WithValue(ctx, requestKey{}, ctx) // as a net/http middleware in front stores it
+	cancel()                                        // as when the client left
 	rec := httptest.NewRecorder()
 	app.ServeHTTP(rec, httptest.NewRequest(MethodGet, "/", http.NoBody).WithContext(ctx))
-	require.Equal(t, "span|<nil>|true", rec.Body.String())
+	require.Equal(t, "span|<nil>|true|context canceled", rec.Body.String())
 }
 
 // Test_App_AsHandlerPanics pins that an app passed where a handler goes is refused, as it was before it became an
