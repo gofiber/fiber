@@ -53,6 +53,30 @@ func Test_Context_Value(t *testing.T) {
 	require.Nil(t, ctx.UserValue(handoffKey{}), "the handler takes the offer")
 }
 
+// Test_Offer_ContextThatReadsTheLocals pins that a c.Context() that ends in the user values of the request, as one
+// derived from c or from its RequestCtx does, answers with none of its values: the locals are read as copied, while
+// its cancellation still counts.
+func Test_Offer_ContextThatReadsTheLocals(t *testing.T) {
+	t.Parallel()
+	// Init gives the RequestCtx a server, whose Done a context derived from it reads.
+	var req fasthttp.Request
+	req.SetRequestURI("http://example.com/")
+	ctx := new(fasthttp.RequestCtx)
+	ctx.Init(&req, nil, nil)
+	ctx.SetUserValue(ctxKey("local"), "copied")
+	user, cancel := context.WithCancel(context.WithValue(ctx, ctxKey("derived"), "v"))
+	cancel()
+	Offer(&offerCtx{user: user, rctx: ctx}, "", nil, false)
+
+	var got []any
+	serve(ctx, func(_ http.ResponseWriter, r *http.Request) {
+		ctx.SetUserValue(ctxKey("later"), "live") // as the goroutine that ran the adaptor may once the handler flushed
+		c := r.Context()
+		got = []any{c.Value(ctxKey("local")), c.Value(ctxKey("derived")), c.Value(ctxKey("later")), c.Err()}
+	})
+	require.Equal(t, []any{"copied", nil, nil, context.Canceled}, got)
+}
+
 // Test_Context_Canceler pins which context answers Deadline, Done and Err: c.Context() when it can be canceled,
 // else the RequestCtx, else none.
 func Test_Context_Canceler(t *testing.T) {

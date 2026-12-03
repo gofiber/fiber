@@ -32,16 +32,17 @@ type local struct {
 // and once a handler that flushed lets the goroutine that ran the adaptor go on, that goroutine changes them: a race,
 // and values no net/http server would hand a handler.
 type Context struct {
-	inlineL  [4]local             // backs locals
-	user     context.Context      //nolint:containedctx // c.Context() as Offer found it, which this one answers with; nil when nothing was offered
-	local    net.Addr             // the address the request arrived at, for http.LocalAddrContextKey
-	rctx     *fasthttp.RequestCtx // the request's, which answers Done and Err when user cannot be canceled
-	inlineV  [2]string            // backs values
-	pattern  string               // the path of the route, for http.Request.Pattern
-	locals   []local              // the user values of the request when the handler started
-	names    []string             // the names of the route's params, for http.Request.PathValue
-	values   []string             // their values, copied out of the Fiber context
-	unescape bool                 // the router decoded the values already (UnescapePath)
+	inlineL     [4]local             // backs locals
+	user        context.Context      //nolint:containedctx // c.Context() as Offer found it, which this one answers with; nil when nothing was offered
+	local       net.Addr             // the address the request arrived at, for http.LocalAddrContextKey
+	rctx        *fasthttp.RequestCtx // the request's, which answers Done and Err when user cannot be canceled
+	inlineV     [2]string            // backs values
+	pattern     string               // the path of the route, for http.Request.Pattern
+	locals      []local              // the user values of the request when the handler started
+	names       []string             // the names of the route's params, for http.Request.PathValue
+	values      []string             // their values, copied out of the Fiber context
+	unescape    bool                 // the router decoded the values already (UnescapePath)
+	readsLocals bool                 // user ends in the user values of the request, which Value reads the copy of instead
 }
 
 // Deadline answers as Done does.
@@ -71,8 +72,9 @@ func (c *Context) canceler() context.Context {
 	return context.Background()
 }
 
-// Value answers from the user values of the request as the handler found them, then from c.Context(), and for
-// http.LocalAddrContextKey, which net/http's server sets, with the address the request arrived at.
+// Value answers from the user values of the request as the handler found them, then from c.Context() unless that
+// ends in those user values (see Offer), and for http.LocalAddrContextKey, which net/http's server sets, with the
+// address the request arrived at.
 func (c *Context) Value(key any) any {
 	lookup := key
 	if b, ok := key.([]byte); ok {
@@ -84,7 +86,7 @@ func (c *Context) Value(key any) any {
 			return c.locals[i].value
 		}
 	}
-	if c.user != nil {
+	if c.user != nil && !c.readsLocals {
 		if value := c.user.Value(key); value != nil {
 			return value
 		}
@@ -101,6 +103,10 @@ func (c *Context) Value(key any) any {
 // returns, while a handler that flushed goes on reading its request. unescape reports that the router decoded them
 // already (UnescapePath); otherwise the handler is given them decoded, as net/http decodes a path value. A caller
 // whose handler did not run takes the offer back with Withdraw.
+//
+// A c.Context() derived from c or from its RequestCtx, as context.WithValue(c, k, v) is, ends in the user values of
+// the request, read as they are when asked, and c reads those of another request once it went back to the pool:
+// looking the offer up through it tells, and the handler's request context then answers with none of its values.
 func Offer(c Ctx, pattern string, names []string, unescape bool) {
 	hc := &Context{user: c.Context(), pattern: pattern, unescape: unescape}
 	if len(names) > 0 {
@@ -108,6 +114,10 @@ func Offer(c Ctx, pattern string, names []string, unescape bool) {
 		hc.values = copyValues(c, names, hc.inlineV[:0])
 	}
 	c.RequestCtx().SetUserValue(handoffKey{}, hc)
+	if hc.user != nil {
+		found, ok := hc.user.Value(handoffKey{}).(*Context)
+		hc.readsLocals = ok && found == hc
+	}
 }
 
 // copyValues appends the values of the params names of c to values, copied into one string.
