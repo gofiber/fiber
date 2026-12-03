@@ -1704,6 +1704,35 @@ func Test_FiberApp_ClosesRequestValuesBeforeTheResponseIsReset(t *testing.T) {
 	}
 }
 
+// Test_FiberHandler_ReleasesItsContext pins that the Fiber context a handler ran on goes back to its pool whether the
+// handler returns or panics. The bridge releases the context a handler returned with once the response was written
+// back, and is handed none by a handler that panics; a context that stays out is not reclaimed after a timeout either.
+func Test_FiberHandler_ReleasesItsContext(t *testing.T) {
+	t.Parallel()
+	for name, panics := range map[string]bool{"a handler that returns": false, "a handler that panics": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var ctx fiber.Ctx
+			h := FiberHandlerFunc(func(c fiber.Ctx) error {
+				ctx = c
+				if panics {
+					panic("handler panicked")
+				}
+				return c.SendString("ok")
+			})
+			serve := func() { h(httptest.NewRecorder(), apptest.Req(http.MethodGet, "/")) }
+
+			if panics {
+				require.PanicsWithValue(t, "handler panicked", serve)
+			} else {
+				serve()
+			}
+
+			require.Nil(t, ctx.RequestCtx(), "the context is still out of its pool")
+		})
+	}
+}
+
 func Test_FiberApp_NoBody(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
