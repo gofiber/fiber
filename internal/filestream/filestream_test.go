@@ -129,8 +129,8 @@ func Test_Mark_ResetDoesNotCloseTheStream(t *testing.T) {
 }
 
 // NotModified puts back what was set ahead of the file server, and reports the Vary of a compressed file. The
-// length, the range and the date of a body that was on the response before stay off, in whatever case they were
-// written: a 304 may name no others than the 200 would.
+// length, the range, the coding and the date of a body that was on the response before stay off, in whatever case
+// they were written: a 304 may name no others than the 200 would.
 func Test_NotModified(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -150,14 +150,17 @@ func Test_NotModified(t *testing.T) {
 			name: "an earlier body", normalized: true,
 			ahead: []string{
 				"Cache-Control", "private", "Content-Length", "7", "Content-Range", "bytes 0-6/7",
-				"Last-Modified", "Sat, 01 Jun 2024 00:00:00 GMT",
+				"Content-Encoding", "gzip", "Last-Modified", "Sat, 01 Jun 2024 00:00:00 GMT",
 			},
 			kept: []string{"Cache-Control", "private"},
 		},
 		{
-			name:  "an earlier body, names kept as written",
-			ahead: []string{"cache-control", "private", "content-range", "bytes 0-6/7", "LAST-MODIFIED", "Sat, 01 Jun 2024 00:00:00 GMT"},
-			kept:  []string{"cache-control", "private"},
+			name: "an earlier body, names kept as written", compressed: true,
+			ahead: []string{
+				"cache-control", "private", "content-range", "bytes 0-6/7", "content-encoding", "gzip",
+				"LAST-MODIFIED", "Sat, 01 Jun 2024 00:00:00 GMT",
+			},
+			kept: []string{"cache-control", "private"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

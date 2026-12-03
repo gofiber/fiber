@@ -7117,31 +7117,33 @@ func Test_SendFile_NotModifiedKeepsHeaders(t *testing.T) {
 	}
 }
 
-// A body that was on the response before SendFile answered 304 is gone with the reset, and the length and the date
-// that described it stay off the 304: it may name no others than the 200 would (RFC 9110 §8.6, §8.8.2).
+// A body that was on the response before SendFile answered 304 is gone with the reset, and the length, the coding
+// and the date that described it stay off the 304: it may name no others than the 200 would (RFC 9110 §8.6, §8.8.2).
 func Test_SendFile_NotModifiedDropsEarlierBody(t *testing.T) {
 	t.Parallel()
 	fixture := byteRangeFixture(t)
-	banner := filepath.Join(t.TempDir(), "banner.png") // written now: newer than the date the client asks about
-	require.NoError(t, os.WriteFile(banner, []byte("7 bytes"), 0o600))
+	banner := filepath.Join(t.TempDir(), "banner.txt") // written now: newer than the date the client asks about
+	require.NoError(t, os.WriteFile(banner, []byte(strings.Repeat("banner ", 300)), 0o600))
 
 	app := New()
 	app.Get("/", func(c Ctx) error {
 		c.Set(HeaderCacheControl, "private")
-		if err := c.SendFile(banner); err != nil {
+		if err := c.SendFile(banner, SendFile{Compress: true}); err != nil {
 			return err
 		}
 		return c.SendFile(fixture)
 	})
 
-	h := apptest.Expect(t, app, "/", StatusOK).Header
+	gzipped := apptest.WithHeader(HeaderAcceptEncoding, "gzip")
+	h := apptest.Expect(t, app, apptest.Req(MethodGet, "/", gzipped), StatusOK).Header
 	require.Equal(t, strconv.Itoa(len(byteRangeContent)), h.Get(HeaderContentLength))
 	require.Equal(t, byteRangeLastModified, h.Get(HeaderLastModified))
 
-	req := apptest.Req(MethodGet, "/", apptest.WithHeader(HeaderIfModifiedSince, byteRangeLastModified))
+	req := apptest.Req(MethodGet, "/", gzipped, apptest.WithHeader(HeaderIfModifiedSince, byteRangeLastModified))
 	h = apptest.Expect(t, app, req, StatusNotModified).Header
 	require.Equal(t, "private", h.Get(HeaderCacheControl))
 	require.Empty(t, h.Values(HeaderContentLength), "the length of the banner")
+	require.Empty(t, h.Values(HeaderContentEncoding), "the coding of the banner")
 	require.Empty(t, h.Values(HeaderLastModified), "the date of the banner")
 }
 

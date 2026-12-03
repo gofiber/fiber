@@ -1879,29 +1879,33 @@ func Test_Static_NotModifiedKeepsHeaders(t *testing.T) {
 	}
 }
 
-// A body that was on the response before the file server answered 304 is gone with the reset, and the length and
-// the date that described it stay off the 304: it may name no others than the 200 would (RFC 9110 §8.6, §8.8.2).
+// A body that was on the response before the file server answered 304 is gone with the reset, and the length, the
+// coding and the date that described it stay off the 304: it may name no others than the 200 would (RFC 9110 §8.6,
+// §8.8.2).
 func Test_Static_NotModifiedDropsEarlierBody(t *testing.T) {
 	t.Parallel()
-	root := staticTestRoot(t, map[string]string{"after/report.txt": "twenty bytes of text", "banner.png": "7 bytes"})
-	banner := filepath.Join(root, "banner.png")
+	root := staticTestRoot(t, map[string]string{
+		"after/report.txt": "twenty bytes of text", "banner.txt": strings.Repeat("banner ", 300),
+	})
+	banner := filepath.Join(root, "banner.txt")
 	newer := time.Now().Add(time.Hour) // than the date the client asks about, so the banner itself is sent whole
 	require.NoError(t, os.Chtimes(banner, newer, newer))
 
 	app := fiber.New()
 	app.Use("/after", func(c fiber.Ctx) error {
 		c.Set(fiber.HeaderCacheControl, "private")
-		if err := c.SendFile(banner); err != nil {
+		if err := c.SendFile(banner, fiber.SendFile{Compress: true}); err != nil {
 			return err
 		}
 		return c.Next()
 	})
 	app.Use(New(root))
 
+	gzipped := apptest.WithHeader(fiber.HeaderAcceptEncoding, "gzip")
 	since := "" // the Last-Modified of the 200, which the second request asks about
 	for _, status := range []int{fiber.StatusOK, fiber.StatusNotModified} {
-		req := apptest.Req(fiber.MethodGet, "/after/report.txt", apptest.WithHeaderIf(fiber.HeaderIfModifiedSince, since))
-		h := apptest.Expect(t, app, req, status).Header
+		conditional := apptest.WithHeaderIf(fiber.HeaderIfModifiedSince, since)
+		h := apptest.Expect(t, app, apptest.Req(fiber.MethodGet, "/after/report.txt", gzipped, conditional), status).Header
 		require.Equal(t, "private", h.Get(fiber.HeaderCacheControl), status)
 		if status == fiber.StatusOK {
 			since = h.Get(fiber.HeaderLastModified)
@@ -1910,6 +1914,7 @@ func Test_Static_NotModifiedDropsEarlierBody(t *testing.T) {
 			continue
 		}
 		require.Empty(t, h.Values(fiber.HeaderContentLength), "the length of the banner")
+		require.Empty(t, h.Values(fiber.HeaderContentEncoding), "the coding of the banner")
 		require.Empty(t, h.Values(fiber.HeaderLastModified), "the date of the banner")
 	}
 }
