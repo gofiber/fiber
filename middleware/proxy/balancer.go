@@ -215,12 +215,10 @@ func Balancer(config ...Config) fiber.Handler {
 		if timeout <= 0 {
 			timeout = fasthttp.DefaultLBClientTimeout
 		}
-		hold := holdUpload(c.RequestCtx(), timeout)
+		hold := holdUpload(c, timeout)
 		defer hold.release() // also when the exchange panics
 		sent := lbc.Do(req, upstream)
-		if unread := hold.release(); unread {
-			defer c.RequestCtx().SetConnectionClose() // deferred, since adopting resets res on an error
-		}
+		hold.release()
 		if err := adoptUpstreamResponse(res, upstream, sent, connect, policy, streamLimit, keepHeaders...); err != nil {
 			return err
 		}

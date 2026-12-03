@@ -29,6 +29,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/tlstest"
 	"github.com/gofiber/fiber/v3/middleware/adaptor"
+	recoverer "github.com/gofiber/fiber/v3/middleware/recover"
 	"github.com/valyala/fasthttp"
 )
 
@@ -2856,47 +2857,83 @@ func Test_Proxy_StalledUploadEndsAtTheBound(t *testing.T) {
 	}
 }
 
-// A bound that passes while nothing reads the body, here a slow dial, is answered with Connection: close: the
-// server can no longer read past that body. Runs on TCP, since the apptest.Serve pipes still read after a deadline.
-func Test_Proxy_UnreadUploadClosesTheConnection(t *testing.T) {
+// proxyTestPanicClient panics once it has waited, as a client of the caller's can.
+type proxyTestPanicClient time.Duration
+
+func (p proxyTestPanicClient) DoDeadline(*fasthttp.Request, *fasthttp.Response, time.Time) error {
+	time.Sleep(time.Duration(p))
+	panic("boom")
+}
+
+func (proxyTestPanicClient) PendingRequests() int { return 0 }
+
+// A bound that passes while the server's own stream is unread, as when the exchange never got to the body or sent
+// another one, leaves that body to the server: it reads the rest after the answer and serves the next request on the
+// connection. Runs on TCP, since the apptest.Serve pipes still read after a deadline.
+func Test_Proxy_UploadBoundKeepsTheConnection(t *testing.T) {
 	t.Parallel()
 	const bound = 100 * time.Millisecond
-	slowDial := func(string) (net.Conn, error) {
+	failingDial := func(string) (net.Conn, error) {
 		time.Sleep(4 * bound)
 		return nil, errors.New("upstream unreachable")
 	}
-	lbc := func() *fasthttp.LBClient {
-		return &fasthttp.LBClient{
-			Clients: []fasthttp.BalancingClient{&fasthttp.HostClient{Addr: "127.0.0.1:9", Dial: slowDial}}, Timeout: bound,
-		}
+	lateDial := func(addr string) (net.Conn, error) {
+		time.Sleep(4 * bound)
+		return net.Dial(fiber.NetworkTCP4, addr)
 	}
+	lbc := func(cli fasthttp.BalancingClient) *fasthttp.LBClient {
+		return &fasthttp.LBClient{Clients: []fasthttp.BalancingClient{cli}, Timeout: bound}
+	}
+	slow := fiber.New()
+	slow.Post("/", func(c fiber.Ctx) error { time.Sleep(4 * bound); return c.SendString("late") })
+	slowAddr := listenUpstream(t, slow)
 	pipe, writer := io.Pipe() // no deadline of the client's connection reaches it
 	t.Cleanup(func() { require.NoError(t, writer.Close()) })
 	for name, handler := range map[string]fiber.Handler{
-		"DoTimeout": func(c fiber.Ctx) error {
-			return DoTimeout(c, "http://127.0.0.1:9", bound, &fasthttp.Client{Dial: slowDial})
+		"DoTimeout with a dial that fails": func(c fiber.Ctx) error {
+			return DoTimeout(c, "http://127.0.0.1:9", bound, &fasthttp.Client{Dial: failingDial})
 		},
-		"Balancer": Balancer(Config{Client: lbc()}),
-		"Balancer with a body of ModifyRequest's": Balancer(Config{Client: lbc(), ModifyRequest: func(c fiber.Ctx) error {
-			c.Request().SetBodyStream(pipe, -1)
-			return nil
-		}}),
+		"DoTimeout with a dial that connects": func(c fiber.Ctx) error {
+			return DoTimeout(c, "http://"+slowAddr, bound, &fasthttp.Client{Dial: lateDial})
+		},
+		"Balancer": Balancer(Config{Client: lbc(&fasthttp.HostClient{Addr: "127.0.0.1:9", Dial: failingDial})}),
+		"Balancer with a body of ModifyRequest's never read": Balancer(Config{
+			Client:        lbc(&fasthttp.HostClient{Addr: "127.0.0.1:9", Dial: failingDial}),
+			ModifyRequest: func(c fiber.Ctx) error { c.Request().SetBodyStream(pipe, -1); return nil },
+		}),
+		"Balancer with a body of ModifyRequest's sent": Balancer(Config{
+			Servers: []string{"http://" + slowAddr}, Timeout: bound,
+			ModifyRequest: func(c fiber.Ctx) error {
+				c.Request().SetBodyStream(strings.NewReader("replaced"), -1)
+				return nil
+			},
+		}),
+		"Balancer with a client that panics": Balancer(Config{Client: lbc(proxyTestPanicClient(4 * bound))}),
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			app := fiber.New(fiber.Config{StreamRequestBody: true})
+			app.Use(recoverer.New())
+			app.Get("/ping", func(c fiber.Ctx) error { return c.SendString("pong") })
 			app.Post("/", handler)
 			conn, err := net.Dial(fiber.NetworkTCP4, listenUpstream(t, app))
 			require.NoError(t, err)
-			t.Cleanup(func() { conn.Close() }) //nolint:errcheck // closed by the server already
+			t.Cleanup(func() { conn.Close() }) //nolint:errcheck // closed by the server already when the test fails
 			require.NoError(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
 
 			body := strings.Repeat("x", 64<<10) // past what the server reads ahead of the handler
 			_, err = fmt.Fprintf(conn, proxyTestChunkedPost+"%x\r\n%s\r\n0\r\n\r\n", "/", len(body), body)
 			require.NoError(t, err)
-			resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+			br := bufio.NewReader(conn)
+			resp, err := http.ReadResponse(br, nil)
 			require.NoError(t, err)
-			require.True(t, resp.Close, "a keep-alive answer would lose the client's next request")
+			require.Equal(t, fiber.StatusInternalServerError, resp.StatusCode, apptest.Body(t, resp))
+
+			_, err = conn.Write([]byte("GET /ping HTTP/1.1\r\nHost: example.com\r\n\r\n"))
+			require.NoError(t, err)
+			resp, err = http.ReadResponse(br, nil)
+			require.NoError(t, err, "the answer before went out keep-alive and the connection was dropped after it")
+			require.Equal(t, "pong", apptest.Body(t, resp))
 		})
 	}
 }
@@ -2909,9 +2946,36 @@ func Test_Proxy_UploadHoldNeedsAServedConnection(t *testing.T) {
 	fctx := &fasthttp.RequestCtx{}
 	fctx.Init(&fasthttp.Request{}, nil, nil)
 	fctx.Request.SetBodyStream(strings.NewReader("upload"), -1)
-	hold := holdUpload(fctx, time.Hour)
+	hold := holdUpload(apptest.CtxFor(t, fiber.New(), fctx), time.Hour)
 	t.Cleanup(func() { hold.release() })
 	require.Nil(t, hold)
+}
+
+// Once the bound has passed, the rest of the body is read under the app's ReadTimeout again: a client that stops
+// sending is cut off when that passes, and not held for as long as it keeps the connection open.
+func Test_Proxy_UploadBoundLeavesTheRestToReadTimeout(t *testing.T) {
+	t.Parallel()
+	const bound = 100 * time.Millisecond
+	app := fiber.New(fiber.Config{StreamRequestBody: true, ReadTimeout: 10 * bound})
+	app.Post("/", func(c fiber.Ctx) error {
+		return DoTimeout(c, "http://127.0.0.1:9", bound, &fasthttp.Client{Dial: func(string) (net.Conn, error) {
+			time.Sleep(4 * bound)
+			return nil, errors.New("upstream unreachable")
+		}})
+	})
+	conn, err := net.Dial(fiber.NetworkTCP4, listenUpstream(t, app))
+	require.NoError(t, err)
+	t.Cleanup(func() { conn.Close() }) //nolint:errcheck // closed by the server already
+	require.NoError(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
+
+	_, err = fmt.Fprintf(conn, proxyTestChunkedPost+"5\r\nhello\r\n", "/")
+	require.NoError(t, err)
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, nil)
+	require.NoError(t, err)
+	require.Equal(t, fiber.StatusInternalServerError, resp.StatusCode, apptest.Body(t, resp))
+	_, err = br.ReadByte()
+	require.ErrorIs(t, err, io.EOF, "the server still waits for the rest of the body")
 }
 
 // A body that arrives in pieces within the bound goes through as before, and no bound stays on the client's
