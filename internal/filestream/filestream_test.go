@@ -127,3 +127,65 @@ func Test_Mark_ResetDoesNotCloseTheStream(t *testing.T) {
 	require.NoError(t, ctx.Response.CloseBodyStream())
 	require.Equal(t, 1, stream.closed)
 }
+
+// NotModified puts back what was set ahead of the file server, and reports the Vary of a compressed file. The
+// length, the range and the date of a body that was on the response before stay off, in whatever case they were
+// written: a 304 may name no others than the 200 would.
+func Test_NotModified(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name       string
+		ahead      []string // names and values of the header before the file server ran
+		kept       []string // those of them the 304 carries
+		normalized bool
+		compressed bool
+	}{
+		{name: "nothing ahead", normalized: true},
+		{
+			name: "a guard's fields", normalized: true, compressed: true,
+			ahead: []string{"Cache-Control", "private, no-store", "Vary", "Cookie", "Content-Type", "text/plain"},
+			kept:  []string{"Cache-Control", "private, no-store", "Vary", "Cookie", "Content-Type", "text/plain"},
+		},
+		{
+			name: "an earlier body", normalized: true,
+			ahead: []string{
+				"Cache-Control", "private", "Content-Length", "7", "Content-Range", "bytes 0-6/7",
+				"Last-Modified", "Sat, 01 Jun 2024 00:00:00 GMT",
+			},
+			kept: []string{"Cache-Control", "private"},
+		},
+		{
+			name:  "an earlier body, names kept as written",
+			ahead: []string{"cache-control", "private", "content-range", "bytes 0-6/7", "LAST-MODIFIED", "Sat, 01 Jun 2024 00:00:00 GMT"},
+			kept:  []string{"cache-control", "private"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var ahead fasthttp.ResponseHeader
+			ahead.SetNoDefaultContentType(true) // or the walk below lists the default type, which a 304 is not sent
+			if !tc.normalized {
+				ahead.DisableNormalizing()
+			}
+			ahead.SetStatusCode(fasthttp.StatusCreated)
+			for i := 0; i < len(tc.ahead); i += 2 {
+				ahead.Set(tc.ahead[i], tc.ahead[i+1])
+			}
+
+			// the file server's 304: the response reset, with the Vary of a compressed file
+			var resp fasthttp.Response
+			resp.SetStatusCode(fasthttp.StatusNotModified)
+			if tc.compressed {
+				resp.Header.Set(fasthttp.HeaderVary, fasthttp.HeaderAcceptEncoding)
+			}
+
+			require.Equal(t, tc.compressed, NotModified(&resp, &ahead))
+			require.Equal(t, fasthttp.StatusNotModified, resp.StatusCode())
+			var got []string
+			for name, value := range resp.Header.All() {
+				got = append(got, string(name), string(value))
+			}
+			require.ElementsMatch(t, tc.kept, got)
+		})
+	}
+}

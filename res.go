@@ -1461,10 +1461,10 @@ func (r *DefaultRes) SendFile(file string, config ...SendFile) error {
 		}()
 	}
 
-	// fasthttp wipes the response for a 304, and with it what was set before the call. A 304 has to say what the
-	// 200 would (RFC 9110 §15.4.5), and a cache replaces the fields it stored with the ones a 304 carries (RFC 9111
-	// §3.2): without a guard's "private, no-store" there, MaxAge below would tell the cache it may hand out the
-	// file it holds without asking again. Only If-Modified-Since leads to one; the file server sends no ETag.
+	// fasthttp wipes the response for a 304, and with it what was set before the call, which has to say what the
+	// 200 would: without a guard's "private, no-store" there, MaxAge below would write "max-age" in its place. The
+	// header is kept for filestream.NotModified to put back. Only If-Modified-Since leads to a 304; the file server
+	// sends no ETag.
 	var ahead *fasthttp.Response
 	if len(request.Header.Peek(HeaderIfModifiedSince)) > 0 {
 		ahead = fasthttp.AcquireResponse()
@@ -1482,14 +1482,8 @@ func (r *DefaultRes) SendFile(file string, config ...SendFile) error {
 	// Get the status code which is set by fasthttp
 	fsStatus := response.StatusCode()
 
-	if fsStatus == StatusNotModified && ahead != nil {
-		// the one field of the file server's own on a 304 is the Vary of a compressed file
-		compressed := len(response.Header.Peek(HeaderVary)) > 0
-		ahead.Header.CopyTo(&response.Header)
-		response.SetStatusCode(StatusNotModified)
-		if compressed {
-			r.Vary(HeaderAcceptEncoding)
-		}
+	if fsStatus == StatusNotModified && ahead != nil && filestream.NotModified(response, &ahead.Header) {
+		r.Vary(HeaderAcceptEncoding)
 	}
 
 	// fasthttp answers a directory named without a trailing slash with a

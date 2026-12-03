@@ -4,13 +4,41 @@
 // fasthttp marks both alike as a body stream. Code that sets one of its own, such as the callback of
 // SendStreamWriter, can run once the handlers returned with whatever they handed it; a file the server
 // opened from the OS file system holds nothing of the request.
+//
+// It also puts the header fields set ahead of that file server back on its 304, see NotModified.
 package filestream
 
 import (
 	"io"
 
 	"github.com/valyala/fasthttp"
+
+	"github.com/gofiber/fiber/v3/internal/fieldname"
 )
+
+// bodyFields are the fields the file server writes with the body it sends. Found on a response whose body it took
+// away to answer 304, they described another body.
+var bodyFields = []string{fasthttp.HeaderContentLength, fasthttp.HeaderContentRange, fasthttp.HeaderLastModified}
+
+// NotModified puts ahead, the response header as it stood before the file server ran, back on the 304 Not Modified
+// that server answered resp with. It reports whether that answer carried the Vary of a compressed file, the one
+// field of the file server's own there, which the caller adds to the Vary that is put back.
+//
+// fasthttp resets the response for a 304, and with it every field set ahead of the file server. A 304 has to say
+// what the 200 would (RFC 9110 §15.4.5), and a cache replaces the fields it stored with the ones a 304 carries
+// (RFC 9111 §3.2): without a guard's "private, no-store" there, a MaxAge would tell the cache that it may hand out
+// the file it holds without asking again.
+//
+// The length, the range and the date of a body that was on the response before, as after an earlier SendFile, are
+// not put back with the rest. The file server writes those itself with the body it sends, and a 304 may name no
+// other length and no other date than the 200 would (RFC 9110 §8.6, §8.8.2).
+func NotModified(resp *fasthttp.Response, ahead *fasthttp.ResponseHeader) bool {
+	compressed := len(resp.Header.Peek(fasthttp.HeaderVary)) > 0
+	ahead.CopyTo(&resp.Header)
+	resp.SetStatusCode(fasthttp.StatusNotModified)
+	fieldname.DelSet(&resp.Header, bodyFields)
+	return compressed
+}
 
 type (
 	// key is the user value under which Serve records the stream the file server set.
