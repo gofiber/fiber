@@ -5,6 +5,7 @@ package httpbridge
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -56,14 +57,18 @@ func (*disableLogger) Printf(string, ...any) {
 // SendEarlyHints) degrade gracefully: the final response is still delivered
 // through the http.ResponseWriter copy-back. It records a Close, as c.Drop and
 // c.End make, and whether a final response was written before it, as c.End does.
+// It carries the context of the net/http request as well, which RequestContext
+// reads.
 type noopConn struct {
 	remoteAddr net.Addr
+	ctx        context.Context //nolint:containedctx // the net/http request's, for RequestContext
 	closed     atomic.Bool
 	answered   atomic.Bool
 }
 
-func (c *noopConn) reset(remoteAddr net.Addr) {
+func (c *noopConn) reset(ctx context.Context, remoteAddr net.Addr) {
 	c.remoteAddr = remoteAddr
+	c.ctx = ctx
 	c.closed.Store(false)
 	c.answered.Store(false)
 }
@@ -504,6 +509,24 @@ func flush(w http.ResponseWriter) error {
 	return http.NewResponseController(w).Flush() //nolint:wrapcheck // the writer's own error, as the cases above
 }
 
+// RequestContext returns the values of the context of the net/http request Serve built ctx of, but not its
+// cancellation, and nil for a ctx Serve did not build. Fiber's handlers and middleware are written for a context that
+// is not canceled while they run, as c.Context() is not under Fiber's own server: timeout.New would take a client that
+// left for a timeout of its own and answer for it, and the storage calls of the limiter and the cache would fail.
+func RequestContext(ctx *fasthttp.RequestCtx) context.Context {
+	var reqCtx context.Context
+	switch conn := ctx.Conn().(type) {
+	case *noopConn:
+		reqCtx = conn.ctx
+	case *tlsNoopConn:
+		reqCtx = conn.ctx
+	}
+	if reqCtx != nil && reqCtx.Done() != nil {
+		return context.WithoutCancel(reqCtx)
+	}
+	return reqCtx
+}
+
 // rootTarget is the target a host is parsed with; shared and never written.
 var rootTarget = []byte{'/'}
 
@@ -527,6 +550,8 @@ func Serve(w http.ResponseWriter, r *http.Request, app App, maxBodySize int64, r
 		// a net/http handler that flushed and outlived its response: the next Reset would wait for it.
 		// A hijack stays on the ctx, which no Reset clears, so a hijacked ctx is not reused either.
 		if fctx.LastTimeoutErrorResponse() == nil && !requesthold.Pending(fctx) && !fctx.Hijacked() {
+			// The pool keeps no request's context alive.
+			pctx.conn.ctx, pctx.tlsConn.ctx = nil, nil
 			ctxPool.Put(pctx)
 		}
 	}()
@@ -550,7 +575,7 @@ func Serve(w http.ResponseWriter, r *http.Request, app App, maxBodySize int64, r
 		pctx.tlsConn.state = *r.TLS
 		conn = &pctx.tlsConn
 	}
-	noop.reset(remoteAddr)
+	noop.reset(r.Context(), remoteAddr)
 
 	// Init2 mirrors fasthttp's RequestCtx.Init, but with a no-op
 	// connection instead of fasthttp's fakeAddrer, whose Write panics.

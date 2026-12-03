@@ -31,6 +31,7 @@ import (
 
 	"github.com/gofiber/fiber/v3/binder"
 	"github.com/gofiber/fiber/v3/internal/errorreplay"
+	"github.com/gofiber/fiber/v3/internal/httpbridge"
 	"github.com/gofiber/fiber/v3/internal/nilerror"
 	"github.com/gofiber/fiber/v3/internal/requesthold"
 	"github.com/gofiber/fiber/v3/log"
@@ -1369,6 +1370,15 @@ func (app *App) Handler() fasthttp.RequestHandler { //nolint:revive // Having bo
 	// prepare the server for the start
 	app.startupProcess()
 	return app.selectRequestHandler()
+}
+
+// ServeHTTP answers r with the app, as its own server answers a request, which makes the app an http.Handler:
+// http.ListenAndServe(":3000", app) serves it, and a ServeMux mounts it. net/http does the work of the server, so the
+// server settings of Config (ReadTimeout, Concurrency, the buffer sizes ...) and the listen hooks do not apply, while
+// BodyLimit and GETOnly do. c.Context() holds the values of r.Context(), but not its cancellation, which Fiber's
+// middleware is not written for: timeout.New would answer for a client that left as for a timeout.
+func (app *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	httpbridge.Serve(w, r, app, int64(app.config.BodyLimit), nil)
 }
 
 func (app *App) selectRequestHandler() fasthttp.RequestHandler {
