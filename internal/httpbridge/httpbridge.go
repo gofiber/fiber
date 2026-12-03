@@ -483,7 +483,8 @@ func fromHex(c byte) byte {
 func appendReceived(dst []byte, key string, vals []string) []byte {
 	for _, v := range vals {
 		// CR or LF would not read back as stored, so such a field, only ever set in code, keeps the stored order.
-		if strings.ContainsAny(v, "\r\n") {
+		// Two IndexByte, which the runtime vectorizes, where ContainsAny tests the value byte by byte.
+		if strings.IndexByte(v, '\n') >= 0 || strings.IndexByte(v, '\r') >= 0 {
 			return dst
 		}
 	}
