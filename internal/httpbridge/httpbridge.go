@@ -172,6 +172,7 @@ type pooledCtx struct {
 	received []byte
 	uri      fasthttp.URI
 	fctx     fasthttp.RequestCtx
+	probe    [1]byte // takes the read that reports the end of a body, see readDeclared
 }
 
 var ctxPool = sync.Pool{
@@ -220,6 +221,75 @@ func copyBody(dst io.Writer, src io.Reader) (int64, error) {
 
 	n, err := io.CopyBuffer(dst, src, bufPtr[:])
 	return n, err //nolint:wrapcheck // the caller maps this onto a status code
+}
+
+// minBodyGrowth is the least capacity growBody gives a buffer, so that a body far longer than declared is not read a
+// few bytes at a time.
+const minBodyGrowth = 512
+
+// readDeclared reads body, which declares its length, into the buffer of req's body, and returns how many bytes it
+// read: no more than limit. It reads straight into that buffer and sizes it by the declared length, where copyBody
+// goes through the copy buffer and leaves the growing to append, which for a megabyte allocates five times that in
+// buffers it outgrows, unless the pool happens to hold one that large.
+//
+// The declared length is a hint and no more. A handler in front may have replaced the body and left the length, as
+// one that decompresses does, so the body is read to its end, shorter or longer than declared. Nor is the declared
+// length allocated up front, which a client could then have the server do for the price of a header: the buffer
+// starts no larger than the copy buffer, and doubles as the bytes arrive until it has the declared length.
+//
+// The buffer is given that length exactly, not a byte more for the read that reports the end: fasthttp's pool drops a
+// buffer larger than the bodies it mostly holds, which a body of 4096 bytes in 4097 would be every time. probe, a
+// byte of scratch, takes that read instead.
+func readDeclared(req *fasthttp.Request, body io.Reader, probe []byte, declared, limit int64) (int64, error) {
+	buf := req.SwapBody(nil)[:0] // the buffer of the request's body, which fasthttp pools
+	if first := min(declared, bufferSize); int64(cap(buf)) < first {
+		buf = make([]byte, 0, first)
+	}
+
+	var err error
+	for err == nil && int64(len(buf)) < limit {
+		if len(buf) == cap(buf) && int64(len(buf)) < declared {
+			buf = growBody(buf, declared, limit)
+		}
+		end := cap(buf)
+		if int64(end) > limit {
+			end = int(limit)
+		}
+		// The buffer, or once it is full of a body that has its declared length, and so most likely ends here,
+		// the probe: Read is never handed an empty slice, and only a body longer than declared grows the buffer.
+		into := buf[len(buf):end]
+		if len(into) == 0 {
+			into = probe[:1]
+		}
+		var n int
+		n, err = body.Read(into)
+		switch {
+		case n <= 0:
+		case len(buf) < cap(buf):
+			buf = buf[:len(buf)+n]
+		default:
+			buf = append(growBody(buf, declared, limit), probe[:n]...)
+		}
+	}
+	// On an error as well: the buffer taken out above goes back into the request, and with it into the pool.
+	req.SwapBody(buf)
+	if err == io.EOF { // by identity, as io.Copy tells the end of what it reads from an error
+		err = nil
+	}
+	return int64(len(buf)), err // the caller maps this onto a status code
+}
+
+// growBody returns buf, which is full and shorter than limit, with twice its capacity, though no more than declared
+// while buf is shorter than that, nor than limit: the buffer ends up with the length the request declared when the
+// body has it, and limit is the most that is read.
+func growBody(buf []byte, declared, limit int64) []byte {
+	size := max(2*int64(cap(buf)), minBodyGrowth)
+	if int64(len(buf)) < declared {
+		size = min(size, declared)
+	}
+	grown := make([]byte, len(buf), min(size, limit))
+	copy(grown, buf)
+	return grown
 }
 
 // copyResponseHeaders copies the fasthttp response headers onto the net/http
@@ -611,15 +681,19 @@ func Serve(w http.ResponseWriter, r *http.Request, app App, maxBodySize int64, r
 			if limit < math.MaxInt64 {
 				limit++
 			}
-			// The LimitedReader lives in the pooled ctx and the copy
-			// buffer comes from the shared pool: io.Copy would otherwise
-			// allocate a fresh 32 KiB buffer on every single request.
-			pctx.lr.R = r.Body
-			pctx.lr.N = limit
-
 			var err error
-			n, err = copyBody(req.BodyWriter(), &pctx.lr)
-			pctx.lr.R = nil // don't keep the request body alive in the pool
+			if r.ContentLength > 0 {
+				// A body that declares its length is read straight into a buffer of that length.
+				n, err = readDeclared(req, r.Body, pctx.probe[:], r.ContentLength, limit)
+			} else {
+				// The LimitedReader lives in the pooled ctx and the copy
+				// buffer comes from the shared pool: io.Copy would otherwise
+				// allocate a fresh 32 KiB buffer on every single request.
+				pctx.lr.R = r.Body
+				pctx.lr.N = limit
+				n, err = copyBody(req.BodyWriter(), &pctx.lr)
+				pctx.lr.R = nil // don't keep the request body alive in the pool
+			}
 			if err != nil {
 				http.Error(w, utils.StatusMessage(http.StatusInternalServerError), http.StatusInternalServerError)
 				return
