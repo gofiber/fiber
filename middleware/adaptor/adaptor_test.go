@@ -1801,6 +1801,22 @@ func Test_FiberApp_ImmediateHeaderFlush(t *testing.T) {
 	}
 }
 
+// Test_FiberApp_LocalAddr pins that Fiber sees the address net/http's server took the connection on, where it saw
+// none, and still none for a request no server handed over.
+func Test_FiberApp_LocalAddr(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Get("/", func(c fiber.Ctx) error { return c.SendString(c.RequestCtx().LocalAddr().String()) })
+
+	srv := httptest.NewServer(app)
+	defer srv.Close()
+	resp, err := srv.Client().Get(srv.URL)
+	require.NoError(t, err)
+	require.Equal(t, srv.Listener.Addr().String(), apptest.Body(t, resp))
+
+	require.Equal(t, ":0", adaptorTestServe(app, apptest.Req(http.MethodGet, "/")).Body.String())
+}
+
 func Test_FiberApp_NoBody(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
