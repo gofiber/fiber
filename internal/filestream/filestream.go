@@ -11,9 +11,11 @@ package filestream
 import (
 	"io"
 
+	"github.com/gofiber/utils/v2"
 	"github.com/valyala/fasthttp"
 
 	"github.com/gofiber/fiber/v3/internal/fieldname"
+	"github.com/gofiber/fiber/v3/internal/headerlist"
 )
 
 // bodyFields are the fields the file server writes with the body it sends, the coding among them when it sends
@@ -36,7 +38,8 @@ var bodyFields = []string{
 // may name no other length and no other date than the 200 would (RFC 9110 §8.6, §8.8.2), nor have a cache label
 // the body it holds with another coding (RFC 9111 §3.2).
 func NotModified(resp *fasthttp.Response, ahead *fasthttp.ResponseHeader) bool {
-	compressed := len(resp.Header.Peek(fasthttp.HeaderVary)) > 0
+	// Newer fasthttp keeps a Vary set ahead on the 304 (valyala/fasthttp#2617), so look for the file server's token.
+	compressed := headerlist.ContainsFold(utils.UnsafeString(resp.Header.Peek(fasthttp.HeaderVary)), fasthttp.HeaderAcceptEncoding)
 	ahead.CopyTo(&resp.Header)
 	resp.SetStatusCode(fasthttp.StatusNotModified)
 	fieldname.DelSet(&resp.Header, bodyFields)

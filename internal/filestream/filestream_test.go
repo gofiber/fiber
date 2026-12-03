@@ -135,6 +135,7 @@ func Test_NotModified(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		name       string
+		vary       string   // a Vary newer fasthttp keeps on its 304 (valyala/fasthttp#2617)
 		ahead      []string // names and values of the header before the file server ran
 		kept       []string // those of them the 304 carries
 		normalized bool
@@ -145,6 +146,11 @@ func Test_NotModified(t *testing.T) {
 			name: "a guard's fields", normalized: true, compressed: true,
 			ahead: []string{"Cache-Control", "private, no-store", "Vary", "Cookie", "Content-Type", "text/plain"},
 			kept:  []string{"Cache-Control", "private, no-store", "Vary", "Cookie", "Content-Type", "text/plain"},
+		},
+		{
+			name: "a Vary the file server kept", normalized: true, vary: "Cookie",
+			ahead: []string{"Vary", "Cookie"},
+			kept:  []string{"Vary", "Cookie"},
 		},
 		{
 			name: "an earlier body", normalized: true,
@@ -180,6 +186,9 @@ func Test_NotModified(t *testing.T) {
 			resp.SetStatusCode(fasthttp.StatusNotModified)
 			if tc.compressed {
 				resp.Header.Set(fasthttp.HeaderVary, fasthttp.HeaderAcceptEncoding)
+			}
+			if tc.vary != "" {
+				resp.Header.Set(fasthttp.HeaderVary, tc.vary)
 			}
 
 			require.Equal(t, tc.compressed, NotModified(&resp, &ahead))
