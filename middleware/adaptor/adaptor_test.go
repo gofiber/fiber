@@ -575,6 +575,78 @@ func Test_FiberHandler_BodyLimit(t *testing.T) {
 	}
 }
 
+// Test_FiberApp_DeclaredBodyLength pins that the length a request declares is a hint to the bridge and no more: a
+// handler in front may have replaced the body and left the length, as one that decompresses does. The handler gets the
+// body as it is, with a Content-Length of its own, and the body limit holds for the bytes that are there.
+func Test_FiberApp_DeclaredBodyLength(t *testing.T) {
+	t.Parallel()
+	const limit = 256 << 10
+	app := fiber.New(fiber.Config{BodyLimit: limit})
+	app.Post("/", func(c fiber.Ctx) error {
+		c.Set("X-Length", strconv.Itoa(c.Request().Header.ContentLength()))
+		return c.Send(c.BodyRaw())
+	})
+	handler := FiberApp(app)
+	for name, tc := range map[string]struct {
+		size     int   // of the body
+		declared int64 // the Content-Length of the request
+		status   int
+	}{
+		"as declared":                      {size: 100, declared: 100, status: fiber.StatusOK},
+		"as declared, past the first read": {size: 200 << 10, declared: 200 << 10, status: fiber.StatusOK},
+		"longer than declared":             {size: 200 << 10, declared: 10, status: fiber.StatusOK},
+		"shorter than declared":            {size: 10, declared: 200 << 10, status: fiber.StatusOK},
+		"empty":                            {size: 0, declared: 100, status: fiber.StatusOK},
+		"at the limit":                     {size: limit, declared: limit, status: fiber.StatusOK},
+		"over the limit, declared within":  {size: limit + 1, declared: 100, status: fiber.StatusRequestEntityTooLarge},
+		"declared over the limit":          {size: 10, declared: limit + 1, status: fiber.StatusRequestEntityTooLarge},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			body := bytes.Repeat([]byte(name), tc.size/len(name)+1)[:tc.size]
+			// More than once: a request reads into the buffer one before it left in the pool.
+			for range 3 {
+				req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(body))
+				req.ContentLength = tc.declared
+				w := adaptorTestServe(handler, req)
+				require.Equal(t, tc.status, w.Code)
+				if tc.status == fiber.StatusOK {
+					require.Equal(t, strconv.Itoa(tc.size), w.Header().Get("X-Length"))
+					require.True(t, bytes.Equal(body, w.Body.Bytes()), "the handler got the body as it was sent")
+				}
+			}
+		})
+	}
+}
+
+// Test_FiberApp_UploadBehindServer pins that the bodies net/http's own servers hand a handler arrive whole: that of
+// HTTP/1.1 ends together with its last bytes, that of HTTP/2 in a read of its own.
+func Test_FiberApp_UploadBehindServer(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Post("/", func(c fiber.Ctx) error {
+		c.Set("X-Protocol", c.Protocol())
+		return c.Send(c.BodyRaw())
+	})
+	for protocol, http2 := range map[string]bool{"HTTP/1.1": false, "HTTP/2": true} {
+		t.Run(protocol, func(t *testing.T) {
+			t.Parallel()
+			srv := httptest.NewUnstartedServer(app)
+			srv.EnableHTTP2 = http2
+			srv.StartTLS()
+			t.Cleanup(srv.Close)
+			for _, size := range []int{1, 4096, 32 << 10, 32<<10 + 1, 300 << 10} {
+				body := bytes.Repeat([]byte("upload"), size/6+1)[:size]
+				resp, err := srv.Client().Post(srv.URL, fiber.MIMEOctetStream, bytes.NewReader(body))
+				require.NoError(t, err)
+				require.Equal(t, fiber.StatusOK, resp.StatusCode)
+				require.Equal(t, protocol, resp.Header.Get("X-Protocol"))
+				require.True(t, bytes.Equal(body, apptest.BodyBytes(t, resp)), "a body of %d bytes arrived whole", size)
+			}
+		})
+	}
+}
+
 func setFiberContextValueMiddleware(next fiber.Handler, key, value any) fiber.Handler {
 	return func(c fiber.Ctx) error {
 		c.Locals(key, value)
