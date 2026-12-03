@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"io"
 	"sync"
 	"time"
 
@@ -25,7 +26,9 @@ import (
 type uploadBound struct {
 	timer *time.Timer
 	fctx  *fasthttp.RequestCtx // nil once the exchange is over
+	body  io.Reader            // kept, since fasthttp's client takes the stream off the request once it wrote it
 	mu    sync.Mutex
+	fired bool // the deadline was set
 }
 
 // holdUpload holds the read of the body of fctx's request to bound, the time its exchange with the upstream has
@@ -35,7 +38,7 @@ func holdUpload(fctx *fasthttp.RequestCtx, bound time.Duration) *uploadBound {
 	if bound <= 0 || !fctx.Request.IsBodyStream() {
 		return nil
 	}
-	b := &uploadBound{fctx: fctx}
+	b := &uploadBound{fctx: fctx, body: fctx.RequestBodyStream()}
 	b.timer = time.AfterFunc(bound, b.expire)
 	return b
 }
@@ -47,8 +50,8 @@ func (b *uploadBound) expire() {
 	defer b.mu.Unlock()
 	if b.fctx != nil {
 		// fasthttp refuses the deadline once its own timeout has answered for the handler, and then closes the
-		// connection itself. It lifts a deadline set here when the handler returns.
-		b.fctx.SetReadDeadline(time.Now()) //nolint:errcheck // a connection that is gone needs no deadline
+		// connection itself. It lifts a deadline set here once the answer is out.
+		b.fired = b.fctx.SetReadDeadline(time.Now()) == nil
 	}
 }
 
@@ -60,6 +63,11 @@ func (b *uploadBound) release() {
 	}
 	b.timer.Stop()
 	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.fctx != nil && b.fired {
+		// Past the deadline only buffered bytes still read: the copy ends the body or fails the stream, and a failed
+		// stream makes the server answer with Connection: close instead of dropping the connection after the answer.
+		io.Copy(io.Discard, b.body) //nolint:errcheck // the stream keeps the error for the server
+	}
 	b.fctx = nil
-	b.mu.Unlock()
 }

@@ -2849,6 +2849,42 @@ func Test_Proxy_StalledUploadEndsAtTheBound(t *testing.T) {
 	}
 }
 
+// A bound that passes while nothing reads the body, here a slow dial, is answered with Connection: close: the
+// server can no longer read past that body. Runs on TCP, since the apptest.Serve pipes still read after a deadline.
+func Test_Proxy_UnreadUploadClosesTheConnection(t *testing.T) {
+	t.Parallel()
+	const bound = 100 * time.Millisecond
+	slowDial := func(string) (net.Conn, error) {
+		time.Sleep(4 * bound)
+		return nil, errors.New("upstream unreachable")
+	}
+	for name, handler := range map[string]fiber.Handler{
+		"DoTimeout": func(c fiber.Ctx) error {
+			return DoTimeout(c, "http://127.0.0.1:9", bound, &fasthttp.Client{Dial: slowDial})
+		},
+		"Balancer": Balancer(Config{Client: &fasthttp.LBClient{
+			Clients: []fasthttp.BalancingClient{&fasthttp.HostClient{Addr: "127.0.0.1:9", Dial: slowDial}}, Timeout: bound,
+		}}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New(fiber.Config{StreamRequestBody: true})
+			app.Post("/", handler)
+			conn, err := net.Dial(fiber.NetworkTCP4, listenUpstream(t, app))
+			require.NoError(t, err)
+			t.Cleanup(func() { conn.Close() }) //nolint:errcheck // closed by the server already
+			require.NoError(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
+
+			body := strings.Repeat("x", 64<<10) // past what the server reads ahead of the handler
+			_, err = fmt.Fprintf(conn, proxyTestChunkedPost+"%x\r\n%s\r\n0\r\n\r\n", "/", len(body), body)
+			require.NoError(t, err)
+			resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+			require.NoError(t, err)
+			require.True(t, resp.Close, "a keep-alive answer would lose the client's next request")
+		})
+	}
+}
+
 // A body that arrives in pieces within the bound goes through as before, and no bound stays on the client's
 // connection: neither that one, once it has passed, nor one that passed while the upstream was the slow side.
 func Test_Proxy_StreamedUploadKeepsTheConnection(t *testing.T) {
