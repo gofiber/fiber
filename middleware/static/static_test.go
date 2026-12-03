@@ -714,37 +714,46 @@ func Test_Static_Compress_PrecompressedSibling(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, zw.Close())
 
-	root := staticTestRoot(t, map[string]string{
-		"app.js":    strings.Repeat("console.log('original');\n", 200),
-		"app.js.gz": gz.String(),
-	})
-	// A copy older than its original is stale, and the file server would
-	// write a new one over it.
-	older := time.Now().Add(-time.Hour)
-	require.NoError(t, os.Chtimes(filepath.Join(root, "app.js"), older, older))
+	for _, tc := range []struct {
+		suffixes map[string]string
+		name     string
+	}{
+		{name: "configured", suffixes: map[string]string{"gzip": ".gz", "br": ".br", "zstd": ".zst"}},
+		{name: "partial", suffixes: map[string]string{"gzip": ".gz"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			root := staticTestRoot(t, map[string]string{
+				"app.js":    strings.Repeat("console.log('original');\n", 200),
+				"app.js.gz": gz.String(),
+			})
+			// A copy older than its original is stale, and the file server would
+			// write a new one over it.
+			older := time.Now().Add(-time.Hour)
+			require.NoError(t, os.Chtimes(filepath.Join(root, "app.js"), older, older))
 
-	app := fiber.New(fiber.Config{
-		CompressedFileSuffixes: map[string]string{"gzip": ".gz", "br": ".br", "zstd": ".zst"},
-	})
-	app.Get("/*", New(root, Config{Compress: true}))
+			app := fiber.New(fiber.Config{CompressedFileSuffixes: tc.suffixes})
+			app.Get("/*", New(root, Config{Compress: true}))
 
-	req := apptest.Req(fiber.MethodGet, "/app.js", apptest.WithHeader(fiber.HeaderAcceptEncoding, "gzip"))
-	resp := apptest.Expect(t, app, req, fiber.StatusOK)
-	require.Equal(t, "gzip", resp.Header.Get(fiber.HeaderContentEncoding))
+			req := apptest.Req(fiber.MethodGet, "/app.js", apptest.WithHeader(fiber.HeaderAcceptEncoding, "gzip"))
+			resp := apptest.Expect(t, app, req, fiber.StatusOK)
+			require.Equal(t, "gzip", resp.Header.Get(fiber.HeaderContentEncoding))
 
-	zr, err := gzip.NewReader(bytes.NewReader(apptest.BodyBytes(t, resp)))
-	require.NoError(t, err)
-	body, err := io.ReadAll(zr)
-	require.NoError(t, err)
-	require.Equal(t, precompressed, string(body))
+			zr, err := gzip.NewReader(bytes.NewReader(apptest.BodyBytes(t, resp)))
+			require.NoError(t, err)
+			body, err := io.ReadAll(zr)
+			require.NoError(t, err)
+			require.Equal(t, precompressed, string(body))
 
-	entries, err := os.ReadDir(root)
-	require.NoError(t, err)
-	names := make([]string, 0, len(entries))
-	for _, e := range entries {
-		names = append(names, e.Name())
+			entries, err := os.ReadDir(root)
+			require.NoError(t, err)
+			names := make([]string, 0, len(entries))
+			for _, e := range entries {
+				names = append(names, e.Name())
+			}
+			require.ElementsMatch(t, []string{"app.js", "app.js.gz"}, names)
+		})
 	}
-	require.ElementsMatch(t, []string{"app.js", "app.js.gz"}, names)
 }
 
 func Test_Router_Mount_n_Static(t *testing.T) {
