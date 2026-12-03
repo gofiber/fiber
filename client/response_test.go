@@ -651,6 +651,17 @@ func Test_Response_IsStreaming(t *testing.T) {
 	})
 }
 
+func Test_Response_Save_WriteCloserError(t *testing.T) {
+	t.Parallel()
+	resp := clientTestBResponse(t)
+	resp.RawResponse.SetBodyString("data")
+	closeErr := errors.New("failed to flush writer")
+	writer := &mockWriteCloser{closeErr: closeErr}
+	require.ErrorIs(t, resp.Save(writer), closeErr)
+	require.True(t, writer.closed)
+	require.Equal(t, "data", writer.buf.String())
+}
+
 func Test_Response_Save_Streaming(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -697,8 +708,9 @@ func Test_Response_Save_Streaming(t *testing.T) {
 
 // mockWriteCloser is a helper to verify that Save() closes io.WriteCloser
 type mockWriteCloser struct {
-	buf    bytes.Buffer
-	closed bool
+	closeErr error
+	buf      bytes.Buffer
+	closed   bool
 }
 
 type errorReader struct {
@@ -723,7 +735,7 @@ func (m *mockWriteCloser) Write(p []byte) (int, error) {
 
 func (m *mockWriteCloser) Close() error {
 	m.closed = true
-	return nil
+	return m.closeErr
 }
 
 // Test_Response_RespondedOrigin covers the fallbacks in the recorded origin.
