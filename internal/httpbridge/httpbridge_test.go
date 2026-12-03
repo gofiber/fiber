@@ -2,7 +2,9 @@ package httpbridge
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -516,6 +518,65 @@ func Benchmark_readDeclared(b *testing.B) {
 				}
 			})
 		}
+	}
+}
+
+// closedValue is a request value that notes that it was closed, and what its request still held then.
+type closedValue struct {
+	fctx                 *fasthttp.RequestCtx
+	ctx                  func() context.Context
+	closed, sawResponse  bool
+	sawContext, sawState bool
+}
+
+func (v *closedValue) Close() error {
+	v.closed = true
+	v.sawResponse = string(v.fctx.Response.Body()) == "response"
+	v.sawContext = v.ctx() != nil
+	state := v.fctx.TLSConnectionState()
+	v.sawState = state != nil && state.ServerName == "example.com"
+	return nil
+}
+
+// Test_pooledCtx_reset pins what is left of a request on the context that goes back to the pool: nothing. Its values
+// are closed, while its response, its context and the state of its connection are still there, and then its bodies,
+// its headers, its context, its address and that state are let go of.
+func Test_pooledCtx_reset(t *testing.T) {
+	t.Parallel()
+	for name, overTLS := range map[string]bool{"plain": false, "over TLS": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			p := new(pooledCtx)
+			noop, conn := &p.conn, net.Conn(&p.conn)
+			if overTLS {
+				noop, conn = &p.tlsConn.noopConn, &p.tlsConn
+				p.tlsConn.state.ServerName = "example.com"
+				p.tlsConn.state.PeerCertificates = []*x509.Certificate{{}}
+			}
+			noop.reset(context.Background(), &net.TCPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 1234})
+			p.fctx.Init2(conn, disabledLogger, true)
+			value := &closedValue{fctx: &p.fctx, ctx: func() context.Context { return RequestContext(&p.fctx) }}
+			p.fctx.SetUserValue("value", value)
+			p.fctx.Request.SetBodyString("request")
+			p.fctx.Request.Header.Set("X-Request", "1")
+			p.fctx.Response.SetBodyString("response")
+			p.fctx.Response.Header.Set("X-Response", "1")
+
+			p.reset()
+
+			require.True(t, value.closed)
+			require.True(t, value.sawResponse, "the response was reset before the values of its request were closed")
+			require.True(t, value.sawContext, "the context was let go of before the values of its request were closed")
+			require.Equal(t, overTLS, value.sawState)
+			require.Nil(t, p.fctx.UserValue("value"))
+			require.Empty(t, p.fctx.Request.Body())
+			require.Zero(t, p.fctx.Request.Header.Len())
+			require.Empty(t, p.fctx.Response.Body())
+			require.Empty(t, p.fctx.Response.Header.Peek("X-Response"))
+			require.Nil(t, RequestContext(&p.fctx))
+			require.Nil(t, noop.remoteAddr)
+			require.Equal(t, tls.ConnectionState{}, p.tlsConn.state)
+		})
 	}
 }
 

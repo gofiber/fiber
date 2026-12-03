@@ -1658,32 +1658,53 @@ func (v *closedValue) Close() error {
 	return nil
 }
 
-// The pooled context of a request is reset for the next one request first, as fasthttp's server
-// resets it: its values are closed while the response is still that of their own request, so what a
-// value writes to the response as it is closed does not end up in the response of the next request.
+// The pooled context of a request is reset once the request is served, as fasthttp's server resets it, and its
+// request first. The values of a request are closed by then, not when the pool hands the context to another request,
+// if it ever does; and while the response is still that of their request, so that what a value writes to the
+// response as it is closed does not end up in the response of another request.
 func Test_FiberApp_ClosesRequestValuesBeforeTheResponseIsReset(t *testing.T) {
 	t.Parallel()
-	var value atomic.Pointer[closedValue]
-	app := fiber.New()
-	app.Get("/first", func(c fiber.Ctx) error {
-		value.Store(&closedValue{fctx: c.RequestCtx()})
-		c.Locals("value", value.Load())
-		c.Set("X-First", "1")
-		return c.SendString("first")
-	})
-	app.Get("/next", func(c fiber.Ctx) error { return c.SendString("next") })
-	h := FiberApp(app)
-
-	// The pool hands a request the context of the one before it, unless it dropped it: several rounds.
-	for range 100 {
-		adaptorTestServe(h, apptest.Req(http.MethodGet, "/first"))
-		adaptorTestServe(h, apptest.Req(http.MethodGet, "/next"))
-		if v := value.Load(); v.closed.Load() {
-			require.True(t, v.sawItsResp.Load(), "the response was reset before the values of its request were closed")
-			return
-		}
+	viaApp := func(h fiber.Handler) http.Handler {
+		app := fiber.New()
+		app.Get("/first", h)
+		return FiberApp(app)
 	}
-	require.FailNow(t, "the pool never handed a request the context of the one before it")
+	viaHandler := func(h fiber.Handler) http.Handler { return FiberHandlerFunc(h) }
+	body := func(c fiber.Ctx) error { return c.SendString("first") }
+	stream := func(c fiber.Ctx) error {
+		return c.SendStreamWriter(func(w *bufio.Writer) {
+			w.WriteString("first") //nolint:errcheck // not needed
+		})
+	}
+	for name, tc := range map[string]struct {
+		serve   func(fiber.Handler) http.Handler
+		respond fiber.Handler
+	}{
+		"an app, a body":       {serve: viaApp, respond: body},
+		"an app, a stream":     {serve: viaApp, respond: stream},
+		"a handler, a body":    {serve: viaHandler, respond: body},
+		"a handler, a stream":  {serve: viaHandler, respond: stream},
+		"an app, an error":     {serve: viaApp, respond: func(fiber.Ctx) error { return fiber.ErrTeapot }},
+		"an app, no response":  {serve: viaApp, respond: func(fiber.Ctx) error { return nil }},
+		"a handler, a failure": {serve: viaHandler, respond: func(fiber.Ctx) error { return errors.New("failed") }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var value *closedValue
+			h := tc.serve(func(c fiber.Ctx) error {
+				value = &closedValue{fctx: c.RequestCtx()}
+				c.Locals("value", value)
+				c.Set("X-First", "1")
+				return tc.respond(c)
+			})
+
+			w := adaptorTestServe(h, apptest.Req(http.MethodGet, "/first"))
+
+			require.Equal(t, "1", w.Header().Get("X-First"))
+			require.True(t, value.closed.Load(), "the values of the request were still open when it was served")
+			require.True(t, value.sawItsResp.Load(), "the response was reset before the values of its request")
+		})
+	}
 }
 
 func Test_FiberApp_NoBody(t *testing.T) {
