@@ -1827,6 +1827,10 @@ func (app *App) serverErrorHandler(fctx *fasthttp.RequestCtx, err error) {
 		err = ErrMethodNotAllowed
 		// A 405 must carry Allow (RFC 9110 §15.5.6).
 		c.Set(HeaderAllow, getOnlyAllow)
+	case errors.Is(err, fasthttp.ErrUnsupportedRequestMethod):
+		// A method that is not a token makes the request line malformed (RFC 9112 §3).
+		// The parser's message quotes the request, so the answer leaves it out.
+		err = ErrBadRequest
 	case hasMessagePrefix(err, unsupportedTransferCodingMarker):
 		// An unknown transfer coding is a 501, not a 400 (RFC 9112 §6.1).
 		err = ErrNotImplemented
