@@ -154,12 +154,14 @@ type ListenConfig struct {
 	// Default: 0770
 	UnixSocketFileMode os.FileMode `json:"unix_socket_file_mode"`
 
-	// TLSMinVersion allows to set TLS minimum version.
+	// TLSMinVersion sets the minimum TLS version: tls.VersionTLS12 or
+	// tls.VersionTLS13. Listen panics for any other value. Fiber checks only
+	// this field: a MinVersion set in TLSConfigFunc or TLSConfig reaches
+	// crypto/tls unchanged, even TLS 1.0 or 1.1.
 	//
 	// Ignored when TLSConfig is set: set MinVersion on that tls.Config instead.
 	//
 	// Default: tls.VersionTLS12
-	// WARNING: TLS1.0 and TLS1.1 versions are not supported.
 	TLSMinVersion uint16 `json:"tls_min_version"`
 
 	// When set to true, it will not print out the «Fiber» ASCII art and listening address.

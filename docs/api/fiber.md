@@ -132,10 +132,10 @@ app.Listen(":8080", fiber.ListenConfig{
 | <Reference id="preforkshutdowngraceperiod">PreforkShutdownGracePeriod</Reference> | `time.Duration`      | How long the prefork master waits for child processes to exit after SIGTERM before sending SIGKILL during shutdown. On Windows children are always killed immediately. Only applies when prefork is enabled.                                                                                                                 | `5 * time.Second`  |
 | <Reference id="preforklogger">PreforkLogger</Reference>                 | `PreforkLogger`      | Sets a custom logger for the prefork process manager. It is any value with a `Printf(format string, args ...any)` method, such as a `*log.Logger`. Only applies when prefork is enabled.                                                                                                                                                                                                                                  | Fiber logger       |
 | <Reference id="unixsocketfilemode">UnixSocketFileMode</Reference>       | `os.FileMode`                 | FileMode to set for Unix Domain Socket (ListenerNetwork must be "unix")                                                                                                                                                                                                                                                      | `0770`             |
-| <Reference id="tlsconfigfunc">TLSConfigFunc</Reference>                 | `func(tlsConfig *tls.Config)` | Allows customizing `tls.Config` as you want. Ignored when `TLSConfig` is set.                                                                                                                                                                                                                                                | `nil`              |
+| <Reference id="tlsconfigfunc">TLSConfigFunc</Reference>                 | `func(tlsConfig *tls.Config)` | Allows customizing `tls.Config` as you want, for example its `MaxVersion`, `CipherSuites` or `CurvePreferences`; see [TLS versions and cipher suites](#tls-versions-and-cipher-suites). Ignored when `TLSConfig` is set.                                                                                                                                                                                                                                                | `nil`              |
 | <Reference id="tlsconfig">TLSConfig</Reference>                         | `*tls.Config`                 | Recommended base TLS configuration (cloned). Use for external certificate providers via `GetCertificate`. When set, other TLS fields are ignored.                                                                                                                                                                             | `nil`              |
 | <Reference id="autocertmanager">AutoCertManager</Reference>             | `*autocert.Manager`           | Manages TLS certificates automatically using the ACME protocol. Enables integration with Let's Encrypt or other ACME-compatible providers. Combining it with `CertFile` or `CertKeyFile` makes `Listen` return `fiber.ErrAutoCertWithCertFile`, unless `TLSConfig` is set, which makes Fiber ignore the other TLS fields.                                                                                                                                                                                   | `nil`              |
-| <Reference id="tlsminversion">TLSMinVersion</Reference>                 | `uint16`                      | Allows customizing the TLS minimum version. Only `tls.VersionTLS12` and `tls.VersionTLS13` are accepted; `Listen` panics for any other value. Ignored when `TLSConfig` is set.                                                                                                                                                                                                                                                                                  | `tls.VersionTLS12` |
+| <Reference id="tlsminversion">TLSMinVersion</Reference>                 | `uint16`                      | Sets the minimum TLS version. Only `tls.VersionTLS12` and `tls.VersionTLS13` are accepted; `Listen` panics for any other value. Ignored when `TLSConfig` is set. Fiber checks only this field: a `MinVersion` set in `TLSConfigFunc` or `TLSConfig` reaches `crypto/tls` unchanged, even TLS 1.0 or 1.1.                                                                                                                                                                                                                                                                                  | `tls.VersionTLS12` |
 
 ### Listen
 
@@ -302,6 +302,73 @@ app.Listen(":443", fiber.ListenConfig{
     },
 })
 ```
+
+#### TLS versions and cipher suites
+
+When Fiber builds the `tls.Config` from `CertFile`/`CertKeyFile` or `AutoCertManager`, it sets only the minimum version, the certificates and, for mTLS and AutoCert, the client CA and ALPN settings. A `TLSConfig` is served as supplied. Every other field keeps the default of Go's `crypto/tls` unless you set it in `TLSConfigFunc`, in `TLSConfig`, or on the listener you pass to [`Listener`](#listener).
+
+- `TLSMinVersion` sets the minimum version: `tls.VersionTLS12` (the default) or `tls.VersionTLS13`. Fiber has no field for the maximum version; set `MaxVersion` on the `tls.Config`. Capping it at TLS 1.2 also turns off [post-quantum key exchange](#post-quantum-key-exchange), which needs TLS 1.3.
+- Fiber does not check a `MinVersion` set in `TLSConfigFunc` or `TLSConfig`, and `crypto/tls` accepts TLS 1.0 and 1.1 when asked to. Keep it at `tls.VersionTLS12` or higher.
+- `CipherSuites` lists the cipher suites allowed for TLS 1.0–1.2, and Go ignores its order. As of Go 1.26, the TLS 1.3 cipher suites (`TLS_AES_128_GCM_SHA256`, `TLS_AES_256_GCM_SHA384` and `TLS_CHACHA20_POLY1305_SHA256`) cannot be configured, so the list has no effect on TLS 1.3 connections.
+
+```go title="Choose the TLS 1.2 cipher suites"
+app.Listen(":443", fiber.ListenConfig{
+    CertFile:    "./cert.pem",
+    CertKeyFile: "./cert.key",
+    TLSConfigFunc: func(cfg *tls.Config) {
+        // Used for TLS 1.2 only. Go skips suites that do not match the certificate's key type.
+        cfg.CipherSuites = []uint16{
+            // ECDSA certificates
+            tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+            tls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+            // RSA certificates
+            tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+            tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+        }
+    },
+})
+```
+
+#### Post-quantum key exchange
+
+Go's `crypto/tls` uses hybrid post-quantum key exchanges by default, so a Fiber server offers them without any configuration. As of Go 1.26, which Fiber requires, the default key exchange groups include `X25519MLKEM768`, `SecP256r1MLKEM768` and `SecP384r1MLKEM1024`, which combine ML-KEM with a classical elliptic-curve exchange. This protects recorded traffic against later decryption by a quantum computer. Certificates and handshake signatures stay classical: as of Go 1.26, `crypto/tls` has no post-quantum signature schemes.
+
+A connection uses one of these groups only when it negotiates TLS 1.3 and the client offers the group. Other clients fall back to a classical group such as `X25519`. The `GODEBUG` setting `tlsmlkem=0` turns off all three groups, and `tlssecpmlkem=0` turns off `SecP256r1MLKEM768` and `SecP384r1MLKEM1024`. Both can be set in the `GODEBUG` environment variable or with a `godebug` directive in your application's `go.mod`, where `godebug default=go1.25` implies `tlssecpmlkem=0`.
+
+To require a post-quantum key exchange, allow only TLS 1.3 and these groups. `CurvePreferences` is an allow-list: Go ignores its order and refuses clients that offer none of its groups.
+
+```go title="Require a post-quantum key exchange"
+cert, err := tls.LoadX509KeyPair("./cert.pem", "./cert.key")
+if err != nil {
+    log.Fatal(err)
+}
+
+app.Listen(":443", fiber.ListenConfig{
+    TLSConfig: &tls.Config{
+        Certificates: []tls.Certificate{cert},
+        MinVersion:   tls.VersionTLS13,
+        CurvePreferences: []tls.CurveID{
+            tls.X25519MLKEM768,
+            tls.SecP256r1MLKEM768,
+            tls.SecP384r1MLKEM1024,
+        },
+    },
+})
+```
+
+To turn post-quantum key exchange off instead, list only classical groups, for example `[]tls.CurveID{tls.X25519, tls.CurveP256}`. A handler can read the group a connection negotiated:
+
+```go title="Read the negotiated key exchange"
+app.Get("/", func(c fiber.Ctx) error {
+    state := c.RequestCtx().TLSConnectionState()
+    if state == nil {
+        return c.SendString("not TLS")
+    }
+    return c.SendString(state.CurveID.String()) // for example "X25519MLKEM768"
+})
+```
+
+Fiber's [client](../client/rest.md#tls) and the [proxy middleware](../middleware/proxy.md) use the same Go defaults when you do not give them a TLS configuration, so they offer these groups too.
 
 ### Listener
 
