@@ -7061,6 +7061,102 @@ func Test_SendFile_KeepsFileServerAnswer(t *testing.T) {
 	}
 }
 
+// fasthttp wipes the response for a 304. A cache replaces the fields it stored with the ones a 304 carries
+// (RFC 9111 §3.2), so what was set before SendFile has to be on it as on the 200 (RFC 9110 §15.4.5): a guard's
+// "private, no-store" where MaxAge would write "max-age", its Vary and its cookie.
+func Test_SendFile_NotModifiedKeepsHeaders(t *testing.T) {
+	t.Parallel()
+	const private = "private, no-store"
+	fixture := byteRangeFixture(t)
+	page := filepath.Join(t.TempDir(), "page.html")
+	require.NoError(t, os.WriteFile(page, []byte(strings.Repeat("<p>compressible</p>", 100)), 0o600))
+	require.NoError(t, os.Chtimes(page, time.Time{}, time.Date(2020, time.January, 2, 3, 4, 5, 0, time.UTC)))
+
+	app := New()
+	app.Use("/guarded", func(c Ctx) error {
+		c.Set(HeaderCacheControl, private)
+		c.Vary(HeaderCookie)
+		c.Cookie(&Cookie{Name: "session", Value: "s1"})
+		return c.Next()
+	})
+	app.Get("/guarded/file", func(c Ctx) error { return c.SendFile(fixture, SendFile{MaxAge: 60}) })
+	app.Get("/guarded/no-max-age", func(c Ctx) error { return c.SendFile(fixture) })
+	app.Get("/guarded/page", func(c Ctx) error { return c.SendFile(page, SendFile{MaxAge: 60, Compress: true}) })
+	app.Get("/open/file", func(c Ctx) error { return c.SendFile(fixture, SendFile{MaxAge: 60}) })
+	app.Get("/open/page", func(c Ctx) error { return c.SendFile(page, SendFile{Compress: true}) })
+
+	for _, tc := range []struct {
+		name, path, cacheControl string
+		guarded, compressed      bool
+	}{
+		{name: "guarded", path: "/guarded/file", cacheControl: private, guarded: true},
+		{name: "guarded, no MaxAge", path: "/guarded/no-max-age", cacheControl: private, guarded: true},
+		{name: "guarded, compressed", path: "/guarded/page", cacheControl: private, guarded: true, compressed: true},
+		{name: "open", path: "/open/file", cacheControl: "max-age=60"},
+		{name: "open, compressed", path: "/open/page", compressed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var vary []string
+			encoding := ""
+			if tc.guarded {
+				vary = append(vary, HeaderCookie)
+			}
+			if tc.compressed {
+				vary, encoding = append(vary, HeaderAcceptEncoding), "gzip"
+			}
+			accept := apptest.WithHeaderIf(HeaderAcceptEncoding, encoding)
+			for since, status := range map[string]int{"": StatusOK, byteRangeLastModified: StatusNotModified} {
+				conditional := apptest.WithHeaderIf(HeaderIfModifiedSince, since)
+				h := apptest.Expect(t, app, apptest.Req(MethodGet, tc.path, accept, conditional), status).Header
+				require.Equal(t, tc.cacheControl, strings.Join(h.Values(HeaderCacheControl), "|"), status)
+				require.Equal(t, strings.Join(vary, ","), strings.ReplaceAll(h.Get(HeaderVary), " ", ""), status)
+				require.Equal(t, tc.guarded, strings.HasPrefix(h.Get(HeaderSetCookie), "session=s1"), status)
+			}
+		})
+	}
+}
+
+// A body that was on the response before SendFile answered 304 is gone with the reset, and the length or framing,
+// the coding and the date that described it stay off the 304: it may name no others than the 200 would (RFC 9110
+// §8.6, §8.8.2).
+func Test_SendFile_NotModifiedDropsEarlierBody(t *testing.T) {
+	t.Parallel()
+	fixture := byteRangeFixture(t)
+	banner := filepath.Join(t.TempDir(), "banner.txt") // written now: newer than the date the client asks about
+	require.NoError(t, os.WriteFile(banner, []byte(strings.Repeat("banner ", 300)), 0o600))
+
+	app := New()
+	app.Get("/", func(c Ctx) error {
+		c.Set(HeaderCacheControl, "private")
+		if err := c.SendFile(banner, SendFile{Compress: true}); err != nil {
+			return err
+		}
+		return c.SendFile(fixture)
+	})
+	app.Get("/stream", func(c Ctx) error {
+		if err := c.SendStream(strings.NewReader("streamed")); err != nil {
+			return err
+		}
+		return c.SendFile(fixture)
+	})
+
+	gzipped := apptest.WithHeader(HeaderAcceptEncoding, "gzip")
+	h := apptest.Expect(t, app, apptest.Req(MethodGet, "/", gzipped), StatusOK).Header
+	require.Equal(t, strconv.Itoa(len(byteRangeContent)), h.Get(HeaderContentLength))
+	require.Equal(t, byteRangeLastModified, h.Get(HeaderLastModified))
+
+	req := apptest.Req(MethodGet, "/", gzipped, apptest.WithHeader(HeaderIfModifiedSince, byteRangeLastModified))
+	h = apptest.Expect(t, app, req, StatusNotModified).Header
+	require.Equal(t, "private", h.Get(HeaderCacheControl))
+	require.Empty(t, h.Values(HeaderContentLength), "the length of the banner")
+	require.Empty(t, h.Values(HeaderContentEncoding), "the coding of the banner")
+	require.Empty(t, h.Values(HeaderLastModified), "the date of the banner")
+
+	req = apptest.Req(MethodGet, "/stream", apptest.WithHeader(HeaderIfModifiedSince, byteRangeLastModified))
+	require.Empty(t, apptest.Expect(t, app, req, StatusNotModified).TransferEncoding, "the framing of the stream")
+}
+
 func Benchmark_Ctx_SendFile(b *testing.B) {
 	c := apptest.Ctx(b, New())
 

@@ -1461,6 +1461,16 @@ func (r *DefaultRes) SendFile(file string, config ...SendFile) error {
 		}()
 	}
 
+	// fasthttp wipes the response for a 304, and with it what was set before the call, which has to say what the
+	// 200 would: without a guard's "private, no-store" there, MaxAge below would write "max-age" in its place. The
+	// header is kept for filestream.NotModified to put back. Only If-Modified-Since leads to a 304; the file server
+	// sends no ETag.
+	var ahead *fasthttp.Response
+	if len(request.Header.Peek(HeaderIfModifiedSince)) > 0 {
+		ahead = fasthttp.AcquireResponse()
+		response.Header.CopyTo(&ahead.Header)
+	}
+
 	// Serve file; a caller's fs.FS runs its code while the response is written
 	if cfg.FS == nil {
 		filestream.Serve(r.c.fasthttp, fsHandler)
@@ -1470,6 +1480,13 @@ func (r *DefaultRes) SendFile(file string, config ...SendFile) error {
 
 	// Get the status code which is set by fasthttp
 	fsStatus := response.StatusCode()
+
+	if ahead != nil {
+		if fsStatus == StatusNotModified && filestream.NotModified(response, &ahead.Header) {
+			r.Vary(HeaderAcceptEncoding)
+		}
+		fasthttp.ReleaseResponse(ahead) // not deferred: a third defer costs SendFile its open-coded defers
+	}
 
 	// fasthttp answers a directory named without a trailing slash with a
 	// redirect to the name with one, the only redirect its file handler

@@ -21,6 +21,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/filestream"
 	"github.com/gofiber/fiber/v3/internal/fspath"
+	"github.com/gofiber/fiber/v3/internal/urlnorm"
 	"github.com/gofiber/fiber/v3/internal/wiretarget"
 )
 
@@ -36,7 +37,7 @@ const invalidPathSentinel = "/__fiber_invalid__"
 type rewrite struct {
 	path   []byte
 	sent   []byte                  // the request URI's path as sent, while a listing is built from the routed one
-	header fasthttp.ResponseHeader // the response header before the file server, which wipes it on a 403
+	header fasthttp.ResponseHeader // the response header before the file server, which wipes it on a 403 and a 304
 }
 
 // rewriteKey is the fasthttp user-value key under which PathRewrite finds the rewrite.
@@ -457,9 +458,16 @@ func New(root string, cfg ...Config) fiber.Handler {
 			} else {
 				server.handler(fctx) // a caller's fs.FS runs its code while the response is written
 			}
-			if fctx.Response.StatusCode() == fiber.StatusForbidden {
+			switch fctx.Response.StatusCode() {
+			case fiber.StatusForbidden:
 				rw.header.CopyTo(&fctx.Response.Header)
 				fctx.Response.SetStatusCode(fiber.StatusForbidden)
+			case fiber.StatusNotModified:
+				// fasthttp wipes the response for a 304 too, which has to say what the 200 would: without a guard's
+				// "private, no-store" there, MaxAge below would write "max-age" in its place.
+				if filestream.NotModified(&fctx.Response, &rw.header) {
+					c.Vary(fiber.HeaderAcceptEncoding)
+				}
 			}
 
 			if rerouted {
@@ -472,7 +480,14 @@ func New(root string, cfg ...Config) fiber.Handler {
 			if fctx.Response.StatusCode() == fiber.StatusFound {
 				target := wiretarget.Routed(c)
 				end := pathEnd(target)
-				c.Location(target[:end] + "/" + target[end:])
+				// Off a route the client wrote all of the path, and a route's own prefix may start with "//" as
+				// well. Sent as it is, such a path is a network-path reference, whose first segment a client takes
+				// for the host to go to; behind "/." it is the same path on this host (RFC 3986 §4.2, §5.2.4).
+				dot := ""
+				if urlnorm.LeadingSlashes(target) > 1 {
+					dot = "/."
+				}
+				c.Location(dot + target[:end] + "/" + target[end:])
 			}
 		} else {
 			// A refused path is a miss as fasthttp reports one, without a lookup

@@ -295,7 +295,21 @@ func doActionBy(
 	// A client that streams response bodies hands the upstream's trailer section to the response after
 	// the action returned: such a response is read into one of the proxy's own, see upstreamResponse.
 	upstream := upstreamResponse(streamsResponses(cli), res)
-	return adoptUpstreamResponse(res, upstream, action(cli, req, upstream, u), policy, cli.MaxResponseBodySize)
+	// Read before the action: the client and whatever is in front of it go by the method the proxy was handed,
+	// and a redirect may send a hop with another one.
+	connect := req.Header.IsConnect()
+	// The time the exchange has, which a body the server streams is read from the client in: what DoTimeout or
+	// DoDeadline allow, or else the request's own bound, the default client's unless the caller set one. A client
+	// of the caller's with neither gives the exchange no bound, whatever its read and write timeouts.
+	bound := req.GetTimeOut()
+	if !deadline.IsZero() {
+		bound = time.Until(deadline)
+	}
+	hold := holdUpload(c.RequestCtx(), bound)
+	defer hold.end()
+	sent := action(cli, req, upstream, u)
+	hold.release()
+	return adoptUpstreamResponse(res, upstream, sent, connect, policy, cli.MaxResponseBodySize)
 }
 
 // forwardRouted forwards the routed path to base for DomainForward and BalancerForward. A path

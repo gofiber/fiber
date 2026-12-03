@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -1818,6 +1819,106 @@ func Test_Static_MaxAge_KeepsCacheControl(t *testing.T) {
 	}
 }
 
+// fasthttp wipes the response for a 304 as well. A cache replaces the fields it stored with the ones a 304 carries
+// (RFC 9111 §3.2), so what the middleware ahead set has to be on it as on the 200 (RFC 9110 §15.4.5): a guard's
+// "private, no-store" where MaxAge would write "max-age", its Vary and its cookie.
+func Test_Static_NotModifiedKeepsHeaders(t *testing.T) {
+	t.Parallel()
+	const private = "private, no-store"
+	page := strings.Repeat("<p>compressible</p>", 100)
+	root := staticTestRoot(t, map[string]string{
+		"logo.txt": "LOGO", "page.html": page, "private/report.txt": "REPORT", "private/page.html": page,
+	})
+
+	for _, tc := range []struct {
+		name, target, cacheControl string
+		maxAge                     int
+		guarded, compressed        bool
+	}{
+		{name: "guarded", target: "/private/report.txt", maxAge: 3600, cacheControl: private, guarded: true},
+		{name: "guarded, no MaxAge", target: "/private/report.txt", cacheControl: private, guarded: true},
+		{
+			name: "guarded, compressed", target: "/private/page.html", maxAge: 3600,
+			cacheControl: private, guarded: true, compressed: true,
+		},
+		{name: "open", target: "/logo.txt", maxAge: 3600, cacheControl: "max-age=3600"},
+		{name: "open, compressed", target: "/page.html", compressed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Use("/private", func(c fiber.Ctx) error {
+				c.Set(fiber.HeaderCacheControl, private)
+				c.Vary(fiber.HeaderCookie)
+				c.Cookie(&fiber.Cookie{Name: "session", Value: "s1"})
+				return c.Next()
+			})
+			app.Use(New(root, Config{MaxAge: tc.maxAge, Compress: tc.compressed}))
+
+			var vary []string
+			encoding := ""
+			if tc.guarded {
+				vary = append(vary, fiber.HeaderCookie)
+			}
+			if tc.compressed {
+				vary, encoding = append(vary, fiber.HeaderAcceptEncoding), "gzip"
+			}
+			accept := apptest.WithHeaderIf(fiber.HeaderAcceptEncoding, encoding)
+			since := "" // the Last-Modified of the 200, which the second request asks about
+			for _, status := range []int{fiber.StatusOK, fiber.StatusNotModified} {
+				conditional := apptest.WithHeaderIf(fiber.HeaderIfModifiedSince, since)
+				h := apptest.Expect(t, app, apptest.Req(fiber.MethodGet, tc.target, accept, conditional), status).Header
+				require.Equal(t, tc.cacheControl, strings.Join(h.Values(fiber.HeaderCacheControl), "|"), status)
+				require.Equal(t, strings.Join(vary, ","), strings.ReplaceAll(h.Get(fiber.HeaderVary), " ", ""), status)
+				require.Equal(t, tc.guarded, strings.HasPrefix(h.Get(fiber.HeaderSetCookie), "session=s1"), status)
+				if since = h.Get(fiber.HeaderLastModified); status == fiber.StatusOK {
+					require.NotEmpty(t, since)
+				}
+			}
+		})
+	}
+}
+
+// A body that was on the response before the file server answered 304 is gone with the reset, and the length, the
+// coding and the date that described it stay off the 304: it may name no others than the 200 would (RFC 9110 §8.6,
+// §8.8.2).
+func Test_Static_NotModifiedDropsEarlierBody(t *testing.T) {
+	t.Parallel()
+	root := staticTestRoot(t, map[string]string{
+		"after/report.txt": "twenty bytes of text", "banner.txt": strings.Repeat("banner ", 300),
+	})
+	banner := filepath.Join(root, "banner.txt")
+	newer := time.Now().Add(time.Hour) // than the date the client asks about, so the banner itself is sent whole
+	require.NoError(t, os.Chtimes(banner, newer, newer))
+
+	app := fiber.New()
+	app.Use("/after", func(c fiber.Ctx) error {
+		c.Set(fiber.HeaderCacheControl, "private")
+		if err := c.SendFile(banner, fiber.SendFile{Compress: true}); err != nil {
+			return err
+		}
+		return c.Next()
+	})
+	app.Use(New(root))
+
+	gzipped := apptest.WithHeader(fiber.HeaderAcceptEncoding, "gzip")
+	since := "" // the Last-Modified of the 200, which the second request asks about
+	for _, status := range []int{fiber.StatusOK, fiber.StatusNotModified} {
+		conditional := apptest.WithHeaderIf(fiber.HeaderIfModifiedSince, since)
+		h := apptest.Expect(t, app, apptest.Req(fiber.MethodGet, "/after/report.txt", gzipped, conditional), status).Header
+		require.Equal(t, "private", h.Get(fiber.HeaderCacheControl), status)
+		if status == fiber.StatusOK {
+			since = h.Get(fiber.HeaderLastModified)
+			require.Equal(t, "20", h.Get(fiber.HeaderContentLength))
+			require.NotEmpty(t, since)
+			continue
+		}
+		require.Empty(t, h.Values(fiber.HeaderContentLength), "the length of the banner")
+		require.Empty(t, h.Values(fiber.HeaderContentEncoding), "the coding of the banner")
+		require.Empty(t, h.Values(fiber.HeaderLastModified), "the date of the banner")
+	}
+}
+
 // fasthttp wipes the response to refuse a directory without an index; the route behind static must
 // still answer with what the middleware ahead of it set.
 func Test_Static_DirectoryWithoutIndexKeepsHeaders(t *testing.T) {
@@ -1990,6 +2091,80 @@ func Test_Static_Unrouted_MissIsNotFound(t *testing.T) {
 	} {
 		apptest.ExpectBody(t, app, req, fiber.StatusTeapot, fiber.ErrNotFound.Message)
 	}
+}
+
+// Off a route under StrictRouting a directory root redirects every path named without the slash to the one with
+// it, and the client wrote all of that path. One that starts with "//" has to stay a path in the Location: sent
+// as it is, it is a network-path reference, whose first segment a client takes for the host to go to.
+func Test_Static_Unrouted_RedirectStaysOnHost(t *testing.T) {
+	t.Parallel()
+	root := staticTestRoot(t, map[string]string{"index.html": "INDEX"})
+	base, err := url.Parse("http://example.com/")
+	require.NoError(t, err)
+
+	rows := []struct {
+		target, location string
+		unescaped        string // the Location under UnescapePath, when it is not location
+	}{
+		{target: "/docs", location: "/docs/"},
+		{target: "/docs?a=1&b=%20", location: "/docs/?a=1&b=%20"},
+		{target: "/a//b", location: "/a//b/"},
+		{target: "//evil.example", location: "/.//evil.example/"},
+		{target: "//evil.example?a=1", location: "/.//evil.example/?a=1"},
+		{target: "//evil.example/login", location: "/.//evil.example/login/"},
+		{target: "//user:pw@evil.example", location: "/.//user:pw@evil.example/"},
+		{target: "///evil.example", location: "/.///evil.example/"},
+		{target: "/x/..//evil.example", location: "/.//evil.example/"},
+		{target: "/.//evil.example", location: "/.//evil.example/"},
+		{target: "//evil.example/%2e%2e/x", location: "/.//x/"},
+		{target: `/\evil.example`, location: "/%5Cevil.example/"},
+		{target: `/\/evil.example`, location: "/%5C/evil.example/"},
+		{target: "/%5Cevil.example", location: "/%5Cevil.example/"},
+		{target: "/%09/evil.example", location: "/%09/evil.example/"},
+		{target: "/%2Fevil.example", location: "/%2Fevil.example/", unescaped: "/.//evil.example/"},
+		{target: "/%2F%2Fevil.example", location: "/%2F%2Fevil.example/", unescaped: "/.///evil.example/"},
+		{target: "/x/%2E%2E/%2Fevil.example", location: "/%2Fevil.example/", unescaped: "/.//evil.example/"},
+	}
+
+	for _, unescape := range []bool{false, true} {
+		handler := New(root)
+		app := fiber.New(fiber.Config{
+			StrictRouting: true, UnescapePath: unescape,
+			ErrorHandler: func(c fiber.Ctx, _ error) error { return handler(c) },
+		})
+		h := app.Handler()
+
+		for _, row := range rows {
+			location := row.location
+			if unescape && row.unescaped != "" {
+				location = row.unescaped
+			}
+			msg := []any{"unescape=%t target=%s", unescape, row.target}
+			resp := staticTestExpectRaw(t, h, row.target, fiber.StatusFound, msg...)
+			require.Equal(t, location, string(resp.Header.Peek(fiber.HeaderLocation)), msg...)
+
+			// as a client resolves it, the redirect names the host that was asked and the directory there
+			ref, err := url.Parse(location)
+			require.NoError(t, err, msg...)
+			require.Empty(t, ref.Host, msg...)
+			to := base.ResolveReference(ref)
+			require.Equal(t, base.Host, to.Host, msg...)
+			followed := staticTestExpectRaw(t, h, to.RequestURI(), fiber.StatusOK, msg...)
+			require.Equal(t, "INDEX", string(followed.Body()), msg...)
+		}
+	}
+}
+
+// A route whose own prefix starts with "//" gets the same "/." in front of the Location as a path off a route.
+func Test_Static_DoubleSlashPrefix_RedirectStaysOnHost(t *testing.T) {
+	t.Parallel()
+	app := fiber.New(fiber.Config{StrictRouting: true})
+	app.Get("//pub/*", New(staticTestRoot(t, map[string]string{"dir/index.html": "DIR"})))
+	h := app.Handler()
+
+	resp := staticTestExpectRaw(t, h, "//pub/dir", fiber.StatusFound)
+	require.Equal(t, "/.//pub/dir/", string(resp.Header.Peek(fiber.HeaderLocation)))
+	require.Equal(t, "DIR", string(staticTestExpectRaw(t, h, "//pub/dir/", fiber.StatusOK).Body()))
 }
 
 // With ByteRange on, the Range and If-Range rules (RFC 9110 §13.1.5, §14.2) are
