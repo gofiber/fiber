@@ -181,6 +181,22 @@ var ctxPool = sync.Pool{
 	},
 }
 
+// reset resets p once its request was answered, as fasthttp's server resets a ctx then, and not when the pool hands
+// it to another request, if it ever does: the values of the request are closed when the request ends, and a ctx that
+// waits in the pool holds nothing of the request before, not its values, its bodies or its context, nor its address
+// or the state of its TLS connection.
+//
+// The request first, as fasthttp's server resets them: that closes the values the request left on it, and what a
+// value still writes to the response as it is closed must not be in the response of another request.
+func (p *pooledCtx) reset() {
+	p.fctx.Request.Reset()
+	p.fctx.Response.Reset()
+	// After the values, which may still read the context as they are closed.
+	p.conn.ctx, p.conn.remoteAddr = nil, nil
+	p.tlsConn.ctx, p.tlsConn.remoteAddr = nil, nil
+	p.tlsConn.state = tls.ConnectionState{}
+}
+
 // disabledLogger is shared: it is stateless, and reusing one value keeps
 // the logger interface conversion off the per-request path.
 var disabledLogger = &disableLogger{}
@@ -608,21 +624,15 @@ func Serve(w http.ResponseWriter, r *http.Request, app App, maxBodySize int64, r
 	// New fasthttp Ctx from pool
 	pctx := ctxPool.Get().(*pooledCtx) //nolint:forcetypeassert,errcheck // not needed
 	fctx := &pctx.fctx
-	// The request first, as fasthttp's server resets them: that closes the values the
-	// last request left on it, and what a value still writes to the response as it is
-	// closed must not be in the response of this request.
-	fctx.Request.Reset()
-	fctx.Response.Reset()
 	// The connection is net/http's, so a hijack here sends no response, whatever flag the handler sets: middleware
 	// must not store or count one.
 	unsent.MarkHijack(fctx)
 	defer func() {
 		// As fasthttp's server does, leave a timed-out ctx to the handler that may still run on it. So for
-		// a net/http handler that flushed and outlived its response: the next Reset would wait for it.
+		// a net/http handler that flushed and outlived its response: the reset would wait for it.
 		// A hijack stays on the ctx, which no Reset clears, so a hijacked ctx is not reused either.
 		if fctx.LastTimeoutErrorResponse() == nil && !requesthold.Pending(fctx) && !fctx.Hijacked() {
-			// The pool keeps no request's context alive.
-			pctx.conn.ctx, pctx.tlsConn.ctx = nil, nil
+			pctx.reset()
 			ctxPool.Put(pctx)
 		}
 	}()
