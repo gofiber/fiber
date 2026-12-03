@@ -1,6 +1,7 @@
 package requesthold
 
 import (
+	"bytes"
 	"context"
 	"net"
 	"net/http"
@@ -106,22 +107,31 @@ func Test_Context_Canceler(t *testing.T) {
 }
 
 // Test_Offer_CopiesValues pins that the offered values do not change with the buffer of the Fiber context they
-// were read from, which goes back to the pool before a handler that flushed returns.
+// were read from, which goes back to the pool before a handler that flushed returns: short ones copied into the
+// Context, longer ones into a buffer of their own.
 func Test_Offer_CopiesValues(t *testing.T) {
 	t.Parallel()
-	path := []byte("/users/42/files/a/b")
-	ctx := newCtx()
-	Offer(&offerCtx{user: context.Background(), rctx: ctx, params: map[string]string{
-		"id": utils.UnsafeString(path[7:9]), "*1": utils.UnsafeString(path[16:]), "opt": "",
-	}}, "/users/:id/files/*", []string{"id", "*1", "opt"}, false)
-	copy(path, "/XXXXXXXXXXXXXXXXXX")
+	for _, tc := range []struct{ name, file string }{
+		{name: "inline", file: "a/b"},
+		{name: "own buffer", file: "a/very/long/path/to/a/file/in/a/deep/tree.txt"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			path := []byte("/users/42/files/" + tc.file)
+			ctx := newCtx()
+			Offer(&offerCtx{user: context.Background(), rctx: ctx, params: map[string]string{
+				"id": utils.UnsafeString(path[7:9]), "*1": utils.UnsafeString(path[16:]), "opt": "",
+			}}, "/users/:id/files/*", []string{"id", "*1", "opt"}, false)
+			copy(path, bytes.Repeat([]byte{'X'}, len(path)))
 
-	offered, ok := ctx.UserValue(handoffKey{}).(*Context)
-	require.True(t, ok)
-	require.Equal(t, []string{"42", "a/b", ""}, offered.values)
+			offered, ok := ctx.UserValue(handoffKey{}).(*Context)
+			require.True(t, ok)
+			require.Equal(t, []string{"42", tc.file, ""}, offered.values)
 
-	Withdraw(ctx)
-	require.Nil(t, ctx.UserValue(handoffKey{}))
+			Withdraw(ctx)
+			require.Nil(t, ctx.UserValue(handoffKey{}))
+		})
+	}
 }
 
 // Test_NewFastHTTPHandler_PathValues pins the path values and the pattern the handler is given: values decoded once

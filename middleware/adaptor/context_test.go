@@ -168,6 +168,8 @@ func Test_HTTPHandler_PathValuesDecodedOnce(t *testing.T) {
 		{target: "/users/%2570", want: "%70", unescape: true},
 		{target: "/files/x%20y/z", want: "x y/z"},
 		{target: "/files/x%20y/z", want: "x y/z", unescape: true},
+		{target: "/files/a/long/path/to/some%20file/in/a/deep/tree.txt", want: "a/long/path/to/some file/in/a/deep/tree.txt"},
+		{target: "/opt", want: ""},
 	} {
 		t.Run(fmt.Sprintf("%s/unescape=%v", tc.target, tc.unescape), func(t *testing.T) {
 			t.Parallel()
@@ -178,6 +180,7 @@ func Test_HTTPHandler_PathValuesDecodedOnce(t *testing.T) {
 			})
 			app.Get("/users/:id", h)
 			app.Get("/files/*", h)
+			app.Get("/opt/:id?", h)
 			apptest.ExpectBody(t, app, tc.target, fiber.StatusOK, tc.want)
 		})
 	}
@@ -211,6 +214,20 @@ func Test_HTTPMiddleware_PathValuesOfItsRoute(t *testing.T) {
 	app.Get("/orgs/:org/repos", func(c fiber.Ctx) error { return c.SendString("repos of " + c.Params("org")) })
 	apptest.ExpectBody(t, app, "/orgs/gofiber/repos", fiber.StatusOK, "repos of gofiber")
 	require.Equal(t, `gofiber|""`, apptest.Recv(t, seen, 10*time.Second))
+}
+
+// Test_HTTPHandler_MountedServeMuxRoutes pins that a ServeMux mounted on a route routes the request as it would on its
+// own: its pattern and path values stand over those the route hands on, and the route's own params stay readable.
+func Test_HTTPHandler_MountedServeMuxRoutes(t *testing.T) {
+	t.Parallel()
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /orgs/{name}/items/{id}", func(w http.ResponseWriter, r *http.Request) {
+		_, err := fmt.Fprintf(w, "%s|%s|%s|%s", r.PathValue("id"), r.PathValue("name"), r.PathValue("org"), r.Pattern)
+		assert.NoError(t, err)
+	})
+	app := fiber.New()
+	app.Use("/orgs/:org", mux)
+	apptest.ExpectBody(t, app, "/orgs/acme/items/7", fiber.StatusOK, "7|acme|acme|GET /orgs/{name}/items/{id}")
 }
 
 // Test_HTTPHandler_RequestContextCarriesFiberContext pins that the handler's request context answers with c.Locals,
