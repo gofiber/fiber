@@ -854,6 +854,15 @@ func Serve(w http.ResponseWriter, r *http.Request, app App, maxBodySize int64, r
 	defer bufferPool.Put(bufPtr)
 
 	canFlush := true
+	if resp.ImmediateHeaderFlush {
+		// As Fiber's server does when a handler asks for it: the header goes out before the stream has its first
+		// byte, which a stream that waits for what the client does with the header would never have.
+		if flushErr := flush(w); errors.Is(flushErr, http.ErrNotSupported) {
+			canFlush = false
+		} else if flushErr != nil {
+			return // the client is gone; closing the stream tells its writer
+		}
+	}
 	buf := bufPtr[:]
 	for {
 		n, err := bodyStream.Read(buf)

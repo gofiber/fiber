@@ -1780,6 +1780,27 @@ func Test_FiberApp_AbortsAStreamThatFails(t *testing.T) {
 	})
 }
 
+// Test_FiberApp_ImmediateHeaderFlush pins that the bridge honors fasthttp's ImmediateHeaderFlush, as Fiber's server
+// does: the header goes out before the stream has its first byte, for a stream that waits for what the client does
+// once it has the header.
+func Test_FiberApp_ImmediateHeaderFlush(t *testing.T) {
+	t.Parallel()
+	for name, immediate := range map[string]bool{"asked for": true, "not asked for": false} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Get("/", func(c fiber.Ctx) error {
+				c.Response().ImmediateHeaderFlush = immediate
+				return c.SendStreamWriter(func(*bufio.Writer) {}) // a stream that ends without a byte
+			})
+			rec := httptest.NewRecorder()
+			app.ServeHTTP(rec, apptest.Req(http.MethodGet, "/"))
+			require.Equal(t, fiber.StatusOK, rec.Code)
+			require.Equal(t, immediate, rec.Flushed)
+		})
+	}
+}
+
 func Test_FiberApp_NoBody(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
