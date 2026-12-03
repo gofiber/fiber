@@ -84,7 +84,8 @@ func first(ctx *fasthttp.RequestCtx, hd *hold) {
 
 // NewFastHTTPHandler is fasthttpadaptor.NewFastHTTPHandler(h) that does not let the RequestCtx be reused
 // while h still runs, hands h the lines of a repeated header in the order they were received, and gives h's
-// request the context, the path values and the pattern Offer left for it (see Context).
+// request the context, the path values and the pattern Offer left for it (see Context). A panic of h that
+// has not flushed is answered for with an error the offer's Failure returns, rather than going on.
 func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 	adapted := fasthttpadaptor.NewFastHTTPHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// fasthttpadaptor makes the RequestCtx the request's context.
@@ -103,10 +104,13 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 		}
 		// r.Header was filled from the store, where a removed line leaves the last one in its slot.
 		fieldname.OrderValues(fieldname.Received(&ctx.Request), r.Header)
-		handOver(ctx, r)
+		hc := handOver(ctx, r) //nolint:contextcheck // the request gets a context of its own on purpose, see Context
+		defer func() { hc.recordPanic(recover()) }()
 		h.ServeHTTP(w, r)
 	}))
 	return func(ctx *fasthttp.RequestCtx) {
+		// What the caller offered, which the handler's goroutine takes, and where its panic is answered for.
+		hc, offered := ctx.UserValue(handoffKey{}).(*Context)
 		hd, registered := ctx.UserValue(holdKey{}).(*hold)
 		if !registered {
 			hd = acquire()
@@ -124,6 +128,9 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 			hd.resp = nil
 			holds.Put(hd)
 		}()
+		if offered {
+			defer func() { hc.contain(recover()) }()
+		}
 		adapted(ctx)
 	}
 }

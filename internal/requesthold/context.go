@@ -2,12 +2,15 @@ package requesthold
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"net/http"
 	"net/url"
+	"runtime/debug"
 	"strings"
 	"time"
 
+	"github.com/gofiber/fiber/v3/log"
 	"github.com/gofiber/utils/v2"
 	"github.com/valyala/fasthttp"
 )
@@ -35,7 +38,9 @@ type Context struct {
 	inlineL     [4]local             // backs locals
 	user        context.Context      //nolint:containedctx // c.Context() as Offer found it, without its cancellation; nil when nothing was offered
 	local       net.Addr             // the address the request arrived at, for http.LocalAddrContextKey
+	failure     error                // panicked, once contained on the goroutine that ran the adaptor (see Failure)
 	rctx        *fasthttp.RequestCtx // the request's, which answers Deadline, Done and Err
+	panicked    *panicError          // the handler's panic, recorded on its goroutine before fasthttpadaptor panics again
 	inlineV     [2]string            // backs values
 	pattern     string               // the path of the route, for http.Request.Pattern
 	locals      []local              // the user values of the request when the handler started
@@ -108,7 +113,7 @@ func (c *Context) Value(key any) any {
 // A c.Context() derived from c or from its RequestCtx, as context.WithValue(c, k, v) is, ends in the user values of
 // the request, read as they are when asked, and c reads those of another request once it went back to the pool:
 // looking the offer up through it tells, and the handler's request context then answers with none of its values.
-func Offer(c Ctx, pattern string, names []string, unescape bool) {
+func Offer(c Ctx, pattern string, names []string, unescape bool) *Context {
 	user := c.Context()
 	if user != nil && user.Done() != nil {
 		// context.Cause looks a cancellation up with Value and would report that of c.Context(), which the handler's
@@ -125,6 +130,68 @@ func Offer(c Ctx, pattern string, names []string, unescape bool) {
 		found, ok := hc.user.Value(handoffKey{}).(*Context)
 		hc.readsLocals = ok && found == hc
 	}
+	return hc
+}
+
+// Failure returns the error the handler's panic was answered with (see NewFastHTTPHandler), for the caller of the
+// adaptor to return in place of the panic, or nil.
+func (c *Context) Failure() error {
+	return c.failure
+}
+
+// panicError is a handler's panic, contained: net/http's server recovers the panic of a handler, logs it with its
+// stack and goes on serving, where fasthttpadaptor takes the panic to the goroutine that ran it, and the process
+// down with it unless a recover middleware catches it there, without its value.
+type panicError struct {
+	cause error  // the panic value, as an error
+	stack []byte // the stack of the handler's goroutine where it panicked
+}
+
+// Error is the message the panic was reported with before it was contained, so a response tells no more than it did.
+func (*panicError) Error() string {
+	return "net/http handler panicked"
+}
+
+// Unwrap returns the panic value: the error the handler panicked with, or one made of the value.
+func (e *panicError) Unwrap() error {
+	return e.cause
+}
+
+// Stack returns the stack of the handler's goroutine where it panicked.
+func (e *panicError) Stack() []byte {
+	return e.stack
+}
+
+// recordPanic, given what recover returned on the handler's goroutine, logs the handler's panic with its stack, as
+// net/http's server does, records it and panics again with it: fasthttpadaptor then cuts the stream of a handler that
+// flushed, and takes the panic of one that did not to the goroutine that ran the adaptor, where contain answers for
+// it. A panic with http.ErrAbortHandler aborts the exchange, as under net/http, and is neither logged nor recorded.
+func (c *Context) recordPanic(rec any) {
+	if rec == nil {
+		return
+	}
+	if rec != http.ErrAbortHandler { //nolint:err113,errorlint // by identity, as fasthttpadaptor and net/http's server compare it
+		stack := debug.Stack()
+		log.Errorw("panic recovered in net/http handler", "panic", rec, "stack", string(stack))
+		cause, ok := rec.(error)
+		if !ok {
+			cause = fmt.Errorf("%v", rec)
+		}
+		c.panicked = &panicError{cause: cause, stack: stack}
+	}
+	panic(rec)
+}
+
+// contain, given what recover returned on the goroutine that ran the adaptor, answers for the handler's panic
+// fasthttpadaptor took there: Failure returns it and the request goes on. Any other panic goes on as well.
+func (c *Context) contain(rec any) {
+	if rec == nil {
+		return
+	}
+	if c.panicked == nil {
+		panic(rec)
+	}
+	c.failure = c.panicked
 }
 
 // copyValues appends the values of the params names of c to values, copied into one string, which is scratch when
@@ -170,7 +237,7 @@ func IsContext(ctx any) bool {
 // than copied as WithContext copies it: fasthttpadaptor removes the temporary files of a multipart form parsed on the
 // request it built once the handler returned, as net/http's server does, which it would not do for a copy, and the
 // copy would cost an allocation per request.
-func handOver(ctx *fasthttp.RequestCtx, r *http.Request) {
+func handOver(ctx *fasthttp.RequestCtx, r *http.Request) *Context {
 	hc, offered := ctx.UserValue(handoffKey{}).(*Context)
 	if offered {
 		ctx.RemoveUserValue(handoffKey{})
@@ -186,7 +253,7 @@ func handOver(ctx *fasthttp.RequestCtx, r *http.Request) {
 		}
 	})
 
-	setContext(hc, r) //nolint:contextcheck // the request gets a context of its own on purpose, see Context
+	setContext(hc, r)
 	for i, name := range hc.names {
 		value := hc.values[i]
 		if !hc.unescape && strings.IndexByte(value, '%') >= 0 {
@@ -206,6 +273,7 @@ func handOver(ctx *fasthttp.RequestCtx, r *http.Request) {
 		}
 	}
 	r.Pattern = hc.pattern
+	return hc
 }
 
 // setContext makes ctx the context of r in place. It is a frame of its own, gone before handOver goes on to set

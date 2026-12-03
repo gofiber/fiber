@@ -1246,25 +1246,28 @@ func Test_HTTPHandler_Direct_RestoresRequestLine(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			var after string
+			var (
+				after   string
+				nextErr error
+			)
 			app := New()
 			app.Use(func(c Ctx) error {
-				defer func() {
-					after = c.OriginalURL()
-					if recover() != nil {
-						c.Status(StatusTeapot)
-					}
-				}()
-				return c.Next()
+				nextErr = c.Next()
+				after = c.OriginalURL()
+				return nextErr
 			})
 			app.Get("/pub/*", tc.handler)
 
 			resp := serveRawTarget(t, app, target)
 			require.Equal(t, target, after)
 			if tc.panics {
-				require.Equal(t, StatusTeapot, resp.StatusCode())
+				// The panic is answered for: c.Next() returns it, with its value, and the ErrorHandler answers 500.
+				require.EqualError(t, nextErr, "net/http handler panicked")
+				require.EqualError(t, errors.Unwrap(nextErr), "direct handler")
+				require.Equal(t, StatusInternalServerError, resp.StatusCode())
 				return
 			}
+			require.NoError(t, nextErr)
 			require.Equal(t, StatusOK, resp.StatusCode())
 			require.Equal(t, "/pub/x%20y?q=%2F /pub/x y", string(resp.Body()))
 		})
