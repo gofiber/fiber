@@ -888,6 +888,12 @@ func Serve(w http.ResponseWriter, r *http.Request, app App, maxBodySize int64, r
 		}
 
 		if err != nil {
+			if !errors.Is(err, io.EOF) {
+				// The stream failed, and what was written is not all of the response. Fiber's server then closes the
+				// connection without the end of the body; net/http would end the body as that of a whole response,
+				// so the exchange is ended as its own reverse proxy ends one whose copy fails.
+				panic(http.ErrAbortHandler)
+			}
 			break
 		}
 	}

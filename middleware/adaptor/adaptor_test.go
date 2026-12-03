@@ -1742,6 +1742,47 @@ func Test_FiberHandler_ReleasesItsContext(t *testing.T) {
 	}
 }
 
+// Test_FiberApp_AbortsAStreamThatFails pins that a response whose stream fails is not ended as a whole one: the bridge
+// ends the exchange as net/http's own reverse proxy does, and as Fiber's server does, which closes the connection
+// without the end of the body, so that the client does not take what it got for all there was.
+func Test_FiberApp_AbortsAStreamThatFails(t *testing.T) {
+	t.Parallel()
+	errBroken := errors.New("upstream broke")
+	newApp := func(closed *atomic.Bool) *fiber.App {
+		app := fiber.New()
+		app.Get("/", func(c fiber.Ctx) error {
+			stream := io.MultiReader(strings.NewReader("partial"), iotest.ErrReader(errBroken))
+			return c.SendStream(&closeTrackingReader{ReadCloser: io.NopCloser(stream), closed: closed})
+		})
+		return app
+	}
+
+	t.Run("outside a server", func(t *testing.T) {
+		t.Parallel()
+		closed := &atomic.Bool{}
+		rec := httptest.NewRecorder()
+		require.PanicsWithValue(t, http.ErrAbortHandler, func() {
+			newApp(closed).ServeHTTP(rec, apptest.Req(http.MethodGet, "/"))
+		})
+		require.Equal(t, "partial", rec.Body.String())
+		require.True(t, closed.Load(), "the stream that failed was not closed")
+	})
+
+	t.Run("behind a server", func(t *testing.T) {
+		t.Parallel()
+		closed := &atomic.Bool{}
+		srv := httptest.NewServer(newApp(closed))
+		defer srv.Close()
+		resp, err := srv.Client().Get(srv.URL)
+		require.NoError(t, err)
+		defer resp.Body.Close() //nolint:errcheck // not needed
+		// conventions:ignore body-read: the test asserts the read error
+		body, readErr := io.ReadAll(resp.Body)
+		require.ErrorIs(t, readErr, io.ErrUnexpectedEOF, "the response ended as if it were whole")
+		require.Equal(t, "partial", string(body))
+	})
+}
+
 func Test_FiberApp_NoBody(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
