@@ -1298,10 +1298,10 @@ func Test_SetValWithStruct_TagOption(t *testing.T) {
 
 	req.SetParamsWithStruct(struct {
 		F string   `param:"f,omitempty"`
-		I int      `param:"i,string"`
-		S []string `param:"s,omitempty"`
 		G string   `param:"g"`
-	}{F: "x", I: 1, S: []string{"a", "b"}, G: "y"})
+		S []string `param:"s,omitempty"`
+		I int      `param:"i,string"`
+	}{F: "x", G: "y", S: []string{"a", "b"}, I: 1})
 
 	// The option after the comma is not part of the name
 	require.Equal(t, []string{"x"}, req.Param("f"))
