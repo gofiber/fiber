@@ -9,8 +9,9 @@ The `adaptor` package converts between Fiber and `net/http`, letting you reuse h
 :::tip
 Fiber can register plain `net/http` handlers directly—just pass an `http.Handler`,
 `http.HandlerFunc`, or `func(http.ResponseWriter, *http.Request)` to any router
-method and it will be adapted automatically, with the same routed-path handling as
-`HTTPHandler` (see [notes and limitations](#notes-and-limitations)). The adaptor helpers remain valuable
+method and it will be adapted automatically, with the same routed-path handling,
+path values and request context as `HTTPHandler` (see [notes and limitations](#notes-and-limitations)).
+The adaptor helpers remain valuable
 when you need to convert middleware, swap handler directions, or transform
 requests explicitly.
 :::
@@ -25,6 +26,7 @@ scenarios, but prefer Fiber handlers when performance or Fiber-specific APIs mat
 ## Features
 
 - Convert `net/http` handlers and middleware to Fiber handlers
+- Hand adapted handlers the route's params (`r.PathValue`), its path (`r.Pattern`) and a request context that carries `c.Locals` and `c.Context()`
 - Convert Fiber handlers to `net/http` handlers
 - Convert a Fiber context (`fiber.Ctx`) into an `http.Request`
 - Copy values stored in a `context.Context` onto a `fasthttp.RequestCtx`
@@ -256,7 +258,7 @@ func handleRequest(c fiber.Ctx) error {
 
 ### 7. Passing Fiber user context into `net/http`
 
-This example shows a realistic flow: a Fiber middleware sets a request-scoped `context.Context` (with a `request_id`) on the Fiber context, then an adapted `net/http` handler retrieves it via `LocalContextFromHTTPRequest`.
+An adapted `net/http` handler reads the values of `c.Context()` and `c.Locals` through `r.Context()`, and the params of its route through `r.PathValue`, whichever adaptor wraps it and when it is registered directly. This example shows a realistic flow: a Fiber middleware sets a request-scoped `context.Context` (with a `request_id`) on the Fiber context, then a `net/http` handler reads it from its request. `HTTPHandlerWithContext` additionally lets `LocalContextFromHTTPRequest` return `c.Context()` itself.
 
 ```go
 package main
@@ -290,13 +292,21 @@ func main() {
         return c.Next()
     })
 
-    // 2) Run a standard net/http handler that includes Fiber's user context propagated.
-    app.Get("/hello", adaptor.HTTPHandlerWithContext(http.HandlerFunc(handleRequest)))
+    // Run a standard net/http handler; its request context carries Fiber's user context.
+    app.Get("/hello/:name", handleRequest)
+
+    // HTTPHandlerWithContext also hands over c.Context() itself.
+    app.Get("/hello-context", adaptor.HTTPHandlerWithContext(http.HandlerFunc(handleWithContext)))
 
     app.Listen(":3000")
 }
 
 func handleRequest(w http.ResponseWriter, r *http.Request) {
+    reqID, _ := r.Context().Value(requestIDKey).(string)
+    fmt.Fprintf(w, "Hello %s from net/http (request_id=%s)\n", r.PathValue("name"), reqID)
+}
+
+func handleWithContext(w http.ResponseWriter, r *http.Request) {
     ctx, ok := adaptor.LocalContextFromHTTPRequest(r)
     if !ok || ctx == nil {
         http.Error(w, "missing propagated context", http.StatusInternalServerError)
@@ -371,7 +381,10 @@ func main() {
 - `HTTPMiddleware` answers `400 Bad Request`, and `ConvertRequest` returns `fiber.ErrBadRequest`, for a routed path fasthttp would read as an authority rather than a path: one that begins with `//` and holds `://`, which `..` resolution builds out of `//u:pw@evil.example/a:/x/..//b`, or any path beginning with `//` on a request without a `Host` header. Set as the request line, it would become the host of both the `net/http` request and the Fiber request behind the middleware.
 - A routed path holding an escape of an unreserved character, such as `%2e` or `%41`, is answered with `404 Not Found` by `HTTPHandler`, `HTTPHandlerFunc` and `HTTPHandlerWithContext` and with `400 Bad Request` by `HTTPMiddleware` and `ConvertRequest`. The router decodes every such escape when it normalizes a path, so one still in `c.Path()` can only have been forged by a stray `%`, and `URL.Path` would read a forged `%2e%2e` as the `..` segment an `http.FileServer` cleans away.
 - A routed path holding a `%` that begins no escape, one that is not followed by two hex digits, such as `/100%/x`, `/a%zz` or `/files/50%`, is answered with `400 Bad Request` by `HTTPHandler`, `HTTPHandlerFunc`, `HTTPHandlerWithContext`, a directly registered `net/http` handler, `HTTPMiddleware` and `ConvertRequest`, which returns `fiber.ErrBadRequest`, as `net/http`'s own server answers it: it reads the request line with `url.ParseRequestURI`, which refuses such a `%`, so no `net/http` handler is ever given one. The router keeps `/100%` and `/100%25` apart, so a middleware mounted on one of them does not run for the other, while `URL.Path` reads both as `/100%` and `http.FileServer` serves the same directory for both. A name holding a `%` therefore reaches the handler under its one valid spelling, `/100%25`, which is the one to mount a middleware on. A `%` in the query is not looked at, and a path whose `%` begins an escape is handed on. With `UnescapePath` the router has decoded every escape, `/100%` and `/100%25` are one path to a middleware as to the handler, and both are handed on as `/100%25`. A `fasthttp` handler registered as a route handler is not refused: fasthttp decodes both spellings into the one `ctx.Path()`, `/100%`, as it does without Fiber, and the request line it is given spells it `/100%25`. A path a middleware sets with `c.Path(...)`, as the [rewrite middleware](./rewrite.md) does, has to spell a literal `%` as `%25`.
-- A `net/http` handler that flushed its response keeps running after `HTTPHandler`, `HTTPHandlerFunc`, `HTTPHandlerWithContext`, `HTTPMiddleware` or a directly registered handler returned, and it reads the request it was given until it returns, as under `net/http`: Fiber does not reuse the request's `fasthttp.RequestCtx` for another request while the handler runs, and `FiberHandler`, `FiberHandlerFunc` and `FiberApp` do not pool the context of a request whose handler still runs. The connection stays tied up until then, as it does for the handler's goroutine: once the client has left, the handler's next write fails, and a handler that ignores that and blocks keeps the connection and its request, and delays `app.Shutdown`, until it returns. That costs more than the goroutine: the socket, the connection's worker and its slot in `Concurrency` and `MaxConnsPerIP` stay taken, so a client that opens a stream and drops it ties up a file descriptor each. `r.Context()` is still the server-lifetime context of the request and does not end when the client leaves, so a server-sent events loop that leaves only on `<-r.Context().Done()` has to check the error of its writes and return when one fails.
+- A `net/http` handler that flushed its response keeps running after `HTTPHandler`, `HTTPHandlerFunc`, `HTTPHandlerWithContext`, `HTTPMiddleware` or a directly registered handler returned, and it reads the request it was given until it returns, as under `net/http`: Fiber does not reuse the request's `fasthttp.RequestCtx` for another request while the handler runs, and `FiberHandler`, `FiberHandlerFunc` and `FiberApp` do not pool the context of a request whose handler still runs. The connection stays tied up until then, as it does for the handler's goroutine: once the client has left, the handler's next write fails, and a handler that ignores that and blocks keeps the connection and its request, and delays `app.Shutdown`, until it returns. That costs more than the goroutine: the socket, the connection's worker and its slot in `Concurrency` and `MaxConnsPerIP` stay taken, so a client that opens a stream and drops it ties up a file descriptor each. `r.Context()` does not end when the client leaves (see below), so a server-sent events loop that leaves only on `<-r.Context().Done()` has to check the error of its writes and return when one fails.
+- The request an adapted handler is given (`HTTPHandler`, `HTTPHandlerFunc`, `HTTPHandlerWithContext`, `HTTPMiddleware` or a handler registered directly) has a context of its own, not the request's `fasthttp.RequestCtx`. `r.Context().Value` answers with the `c.Locals` as they were when the handler started, then with `c.Context()`, and for `http.LocalAddrContextKey` with the address the request arrived at. A local stored after the handler started, as a middleware does once `c.Next()` returned to it while a handler that flushed still runs, is not seen: reading the locals as they are would race with that middleware. The deadline and the cancellation are those of `c.Context()` when it can be canceled, as the one the [timeout middleware](./timeout.md) sets can, so a handler behind `timeout.New` sees its deadline expire; otherwise the context ends when the server shuts down, as before. It does not end when the client leaves, since fasthttp tells no handler that. `http.ServerContextKey` holds nothing, as no `*http.Server` serves the request. Code that asserted `r.Context()` to be a `*fasthttp.RequestCtx` has to take that from a Fiber middleware in front instead.
+- An adapted handler reads the params of the route it runs on with `r.PathValue`, under the names `c.Params` reads them by: `r.PathValue("id")` for `/users/:id`, and the first wildcard and plus parameter as `*` and `+` as well as `*1` and `+1`. A value is decoded once, as `net/http`'s `ServeMux` decodes it, whether or not `UnescapePath` is set: `/users/a%20b` reads as `a b`, and `/users/%2570` as `%70`. The names are case-sensitive, as `r.PathValue` reads them, whatever `CaseSensitive` says. `r.Pattern` is the path of the route as registered, with the prefix of its groups, such as `/orgs/:org/repos/:repo`. `HTTPMiddleware` hands the middleware the params of the route it is mounted on but no `r.Pattern`: the route that serves the request is not chosen yet, as for a middleware in front of a `ServeMux`. `ConvertRequest` sets neither, and the context of the request it returns stays `context.Background()`.
+- The temporary files of a multipart form an adapted handler parsed are removed once it returned, as `net/http`'s server removes them.
 - The request stays intact until the handler returns, not until every goroutine the handler started has. Such a goroutine keeps reading the request it was given, which Fiber may have handed to the next request of the connection by then: `http.TimeoutHandler` answers `503` at its deadline and returns while the wrapped handler runs on in a goroutine of its own, and that handler's `r.URL.Path`, `r.Host`, `r.Header` and the strings it read earlier then answer for another request. Bound a slow handler with the [timeout middleware](./timeout.md) instead, which leaves the request to the handler, and copy what a goroutine of your own needs (`strings.Clone`) before the handler returns.
 - `HTTPHandler`, `HTTPHandlerFunc` and `HTTPHandlerWithContext` put the original request line back once a buffered handler has returned, or panicked, so `c.OriginalURL()` in a middleware that runs afterwards is unchanged. A handler that flushed or hijacked is still running with a request whose URL aliases the request line, so the line is then left as the handler read it; `HTTPMiddleware` and `ConvertRequest` leave it as well.
 - A request that `net/http` served over TLS is seen as TLS by Fiber: `c.Scheme()` is `https`, `c.Secure()` is true and `c.RequestCtx().TLSConnectionState()` carries the state from `r.TLS`.

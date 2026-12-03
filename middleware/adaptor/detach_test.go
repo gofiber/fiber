@@ -28,6 +28,7 @@ type earlierKey string
 type streamReading struct {
 	localAfter                                    any    // what the context HTTPHandlerWithContext stores holds
 	earlierAfter                                  string // the values c.Locals stored before the handler was reached
+	paramAfter                                    string // the path value of the route's wildcard
 	authBefore, authAfter, pathBefore, pathAfter  string
 	hostBefore, hostAfter, methodAfter, bodyAfter string
 }
@@ -75,6 +76,7 @@ func newDetachServer(t *testing.T, register func(app *fiber.App, h http.Handler)
 			got.localAfter = local.Value(localKey{})
 		}
 		got.earlierAfter = fmt.Sprint(r.Context().Value(earlierKey("a")), "|", r.Context().Value(earlierKey("b")))
+		got.paramAfter = r.PathValue("*")
 		s.readings <- got
 	})
 
@@ -101,18 +103,11 @@ func newDetachServer(t *testing.T, register func(app *fiber.App, h http.Handler)
 }
 
 // Test_HTTPHandler_FlushedHandlerKeepsItsRequest pins that a handler that flushed reads its own request until it
-// returns, whatever the server did with the connection and the request context in the meantime.
+// returns, whatever the server did with the connection and the request context in the meantime: the path values too,
+// which the Fiber context that held them no longer does once it went back to the pool.
 func Test_HTTPHandler_FlushedHandlerKeepsItsRequest(t *testing.T) {
 	t.Parallel()
-	for name, register := range map[string]func(app *fiber.App, h http.Handler){
-		"HTTPHandler":            func(app *fiber.App, h http.Handler) { app.All("/stream/*", HTTPHandler(h)) },
-		"HTTPHandlerFunc":        func(app *fiber.App, h http.Handler) { app.All("/stream/*", HTTPHandlerFunc(h.ServeHTTP)) },
-		"HTTPHandlerWithContext": func(app *fiber.App, h http.Handler) { app.All("/stream/*", HTTPHandlerWithContext(h)) },
-		"HTTPMiddleware": func(app *fiber.App, h http.Handler) {
-			app.All("/stream/*", HTTPMiddleware(func(http.Handler) http.Handler { return h }))
-		},
-		"direct": func(app *fiber.App, h http.Handler) { app.All("/stream/*", h) },
-	} {
+	for name, register := range adaptedRegistrations {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			s := newDetachServer(t, register)
@@ -160,7 +155,7 @@ func Test_HTTPHandler_FlushedHandlerKeepsItsRequest(t *testing.T) {
 				authBefore: "Bearer token-a", authAfter: "Bearer token-a",
 				pathBefore: "/stream/path-a", pathAfter: "/stream/path-a",
 				hostBefore: "host-a.example", hostAfter: "host-a.example",
-				methodAfter: "POST", bodyAfter: payload, localAfter: local, earlierAfter: "v1|v2",
+				methodAfter: "POST", bodyAfter: payload, localAfter: local, earlierAfter: "v1|v2", paramAfter: "path-a",
 			}, apptest.Recv(t, s.readings, 10*time.Second))
 		})
 	}

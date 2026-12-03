@@ -1,6 +1,7 @@
 package fiber
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -702,6 +703,31 @@ func TestCollectHandlers_MixedHandlers(t *testing.T) {
 func TestCollectHandlers_Nil(t *testing.T) {
 	t.Parallel()
 	require.PanicsWithValue(t, "nil: invalid handler #0 (<nil>)\n", func() { collectHandlers("nil", nil) })
+}
+
+// Test_HTTPHandler_Direct_PathValuesAndContext pins what a directly registered handler is given besides the request
+// line: the route's params as path values, decoded once whatever UnescapePath says, the route's path as the pattern,
+// and a request context that answers with c.Locals and c.Context().
+func Test_HTTPHandler_Direct_PathValuesAndContext(t *testing.T) {
+	t.Parallel()
+	type ctxKey struct{}
+	for _, unescape := range []bool{false, true} {
+		t.Run(fmt.Sprint("unescape=", unescape), func(t *testing.T) {
+			t.Parallel()
+			app := New(Config{UnescapePath: unescape})
+			app.Use(func(c Ctx) error {
+				c.Locals("local", "from-locals")
+				c.SetContext(context.WithValue(c.Context(), ctxKey{}, "from-context"))
+				return c.Next()
+			})
+			app.Get("/users/:id/files/*", func(w http.ResponseWriter, r *http.Request) {
+				_, err := fmt.Fprintf(w, "%s|%s|%s|%v|%v", r.PathValue("id"), r.PathValue("*"), r.Pattern,
+					r.Context().Value("local"), r.Context().Value(ctxKey{}))
+				assert.NoError(t, err)
+			})
+			apptest.ExpectBody(t, app, "/users/%2570/files/a%20b/c", StatusOK, "%70|a b/c|/users/:id/files/*|from-locals|from-context")
+		})
+	}
 }
 
 // serveRawTarget runs app on a request whose request line carries target as is.

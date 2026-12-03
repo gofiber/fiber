@@ -17,6 +17,10 @@
 // The hold covers the call of the handler. A goroutine the handler leaves running after it returned, such as the
 // one http.TimeoutHandler runs the wrapped handler in once it has answered 503, is not waited for: it reads a
 // RequestCtx that may already serve the next request, as it did before the hold.
+//
+// The handler's request does not have the RequestCtx as its context either, but a Context: the user values of the
+// request as they were when the handler started, then c.Context() with its deadline, which the caller hands over with
+// Offer together with the path values and the pattern of the route.
 package requesthold
 
 import (
@@ -58,9 +62,10 @@ func (h *hold) Close() error {
 }
 
 // first stores hd on ctx as its first user value. fasthttp closes and clears the user values of a request in
-// order when it resets it, so the values stored ahead of the hold would be cleared while the handler
-// still reads them, and only those after it are kept until it returns: the ones stored before, such as
-// the user context adaptor.HTTPHandlerWithContext stores for the handler to read, are moved behind it.
+// order when it resets it, so a value stored ahead of the hold would be closed while the handler still holds
+// it (its request context holds the same values, see Context), and only those after it are kept until it
+// returns: the ones stored before, such as the user context adaptor.HTTPHandlerWithContext stores for the
+// handler to read, are moved behind it.
 func first(ctx *fasthttp.RequestCtx, hd *hold) {
 	hd.resp = &ctx.Response
 	ctx.SetUserValue(holdKey{}, hd)
@@ -78,11 +83,17 @@ func first(ctx *fasthttp.RequestCtx, hd *hold) {
 }
 
 // NewFastHTTPHandler is fasthttpadaptor.NewFastHTTPHandler(h) that does not let the RequestCtx be reused
-// while h still runs, and hands h the lines of a repeated header in the order they were received.
+// while h still runs, hands h the lines of a repeated header in the order they were received, and gives h's
+// request the context, the path values and the pattern Offer left for it (see Context).
 func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 	adapted := fasthttpadaptor.NewFastHTTPHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// r.Context() is the RequestCtx, and Value its user values.
-		if hd, ok := r.Context().Value(holdKey{}).(*hold); ok {
+		// fasthttpadaptor makes the RequestCtx the request's context.
+		ctx, ok := r.Context().(*fasthttp.RequestCtx)
+		if !ok {
+			h.ServeHTTP(w, r)
+			return
+		}
+		if hd, ok := ctx.UserValue(holdKey{}).(*hold); ok {
 			hd.wg.Add(1)
 			hd.running.Add(1)
 			defer func() {
@@ -91,9 +102,9 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 			}()
 		}
 		// r.Header was filled from the store, where a removed line leaves the last one in its slot.
-		if ctx, ok := r.Context().(*fasthttp.RequestCtx); ok {
-			fieldname.OrderValues(fieldname.Received(&ctx.Request), r.Header)
-		}
+		fieldname.OrderValues(fieldname.Received(&ctx.Request), r.Header)
+		r = handOver(ctx, r) //nolint:contextcheck // the request is given a context of its own on purpose, see Context
+		defer removeForm(r)
 		h.ServeHTTP(w, r)
 	}))
 	return func(ctx *fasthttp.RequestCtx) {

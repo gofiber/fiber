@@ -20,6 +20,7 @@ import (
 	"unsafe"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/appconfig"
 	"github.com/gofiber/fiber/v3/internal/bodystream"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/headerlist"
@@ -301,7 +302,9 @@ func HTTPHandlerFunc(h http.HandlerFunc) fiber.Handler {
 	return HTTPHandler(h)
 }
 
-// HTTPHandler wraps net/http handler to fiber handler
+// HTTPHandler wraps net/http handler to fiber handler. The handler's request carries the path values of the route
+// (r.PathValue), its path as r.Pattern, and a context that answers with c.Locals and c.Context() (see
+// requesthold.Context).
 func HTTPHandler(h http.Handler) fiber.Handler {
 	handler := requesthold.NewFastHTTPHandler(h)
 	return func(c fiber.Ctx) error {
@@ -309,7 +312,8 @@ func HTTPHandler(h http.Handler) fiber.Handler {
 	}
 }
 
-// HTTPHandlerWithContext is like HTTPHandler, but additionally stores Fiber’s user context in the request context
+// HTTPHandlerWithContext is like HTTPHandler, but additionally stores Fiber’s user context in the request context,
+// so that LocalContextFromHTTPRequest returns it. Its values are in r.Context() with any of the adaptors.
 func HTTPHandlerWithContext(h http.Handler) fiber.Handler {
 	handler := requesthold.NewFastHTTPHandler(h)
 	return func(c fiber.Ctx) error {
@@ -326,7 +330,10 @@ func serveRouted(c fiber.Ctx, handler fasthttp.RequestHandler) error {
 	if err := bufferBodyStream(c); err != nil {
 		return err
 	}
-	switch wiretarget.Serve(c, handler) {
+	offerRoute(c)
+	outcome := wiretarget.Serve(c, handler)
+	requesthold.Withdraw(c.RequestCtx())
+	switch outcome {
 	case wiretarget.BadRequest: // as net/http's server answers a "%" that begins no escape
 		return fiber.ErrBadRequest
 	case wiretarget.NotFound:
@@ -334,6 +341,38 @@ func serveRouted(c fiber.Ctx, handler fasthttp.RequestHandler) error {
 	default:
 		return nil
 	}
+}
+
+// offerRoute leaves c.Context() and the route c runs, its path as the pattern and its params as the path values, for
+// the net/http handler about to run on the request (see requesthold.Offer).
+func offerRoute(c fiber.Ctx) {
+	var (
+		pattern string
+		names   []string
+	)
+	if route := currentRoute(c); route != nil {
+		pattern, names = route.Path, route.Params
+	}
+	requesthold.Offer(c, pattern, names, appconfig.Of(c.App()).UnescapePath)
+}
+
+// offerParams is offerRoute for a middleware, which is given no pattern: the route that serves the request is not
+// chosen yet, as for a middleware in front of a ServeMux.
+func offerParams(c fiber.Ctx) {
+	var names []string
+	if route := currentRoute(c); route != nil {
+		names = route.Params
+	}
+	requesthold.Offer(c, "", names, appconfig.Of(c.App()).UnescapePath)
+}
+
+// currentRoute returns the route c runs, or nil for a context that runs none, for which Route would build one out of
+// the request path.
+func currentRoute(c fiber.Ctx) *fiber.Route {
+	if c.Matched() || c.IsMiddleware() {
+		return c.Route()
+	}
+	return nil
 }
 
 // bufferBodyStream applies BodyLimit to a streamed body, which fasthttpadaptor would read whatever its size.
@@ -427,6 +466,11 @@ type visitedContext struct {
 // enough.
 func copyContextValues(src any, requestContext *fasthttp.RequestCtx, seen map[visitedContext]struct{}) {
 	if requestContext == nil {
+		return
+	}
+	// The context the adaptor gave the request holds the locals the walk would copy back onto themselves, and
+	// c.Context(), whose values are no locals.
+	if requesthold.IsContext(src) {
 		return
 	}
 
@@ -792,7 +836,9 @@ func HTTPMiddleware(mw func(http.Handler) http.Handler) fiber.Handler {
 		// built on every request, and its error result is always nil. A middleware that flushes
 		// keeps running after this handler returned, so it is held like the handlers are
 		// (see requesthold).
+		offerParams(c)
 		requesthold.NewFastHTTPHandler(mw(nextHandler))(c.RequestCtx())
+		requesthold.Withdraw(c.RequestCtx())
 
 		mu.Lock()
 		returned = true
