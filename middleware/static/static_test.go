@@ -2155,6 +2155,18 @@ func Test_Static_Unrouted_RedirectStaysOnHost(t *testing.T) {
 	}
 }
 
+// A route whose own prefix starts with "//" gets the same "/." in front of the Location as a path off a route.
+func Test_Static_DoubleSlashPrefix_RedirectStaysOnHost(t *testing.T) {
+	t.Parallel()
+	app := fiber.New(fiber.Config{StrictRouting: true})
+	app.Get("//pub/*", New(staticTestRoot(t, map[string]string{"dir/index.html": "DIR"})))
+	h := app.Handler()
+
+	resp := staticTestExpectRaw(t, h, "//pub/dir", fiber.StatusFound)
+	require.Equal(t, "/.//pub/dir/", string(resp.Header.Peek(fiber.HeaderLocation)))
+	require.Equal(t, "DIR", string(staticTestExpectRaw(t, h, "//pub/dir/", fiber.StatusOK).Body()))
+}
+
 // With ByteRange on, the Range and If-Range rules (RFC 9110 §13.1.5, §14.2) are
 // applied around the file server's single range; internal/byterange tests them
 // in full.
