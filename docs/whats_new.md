@@ -930,6 +930,9 @@ resolve to the **request**; use `c.Res().Get()`, `c.Res().GetHeaders()`, `c.Res(
   For files every client may share, write `public` yourself in `ModifyResponse` or after `SendFile` returns.
   A `304 Not Modified` carries the header fields set ahead of the file server as the `200` does, that `Cache-Control`,
   a `Vary` and cookies included; it used to go out without them, and with `max-age=<MaxAge>` in their place.
+- **Static middleware, with `StrictRouting`**: The `Location` of the redirect to a directory's spelling with the slash
+  is always a path on the host that was asked. One that starts with `//`, as a request served outside a route or under
+  a route whose prefix starts with `//` can, is written behind `/.` (`/.//name/`); it used to name another host.
 - **SendFile() and Download()**: A file that is not found returns `fiber.ErrNotFound`. The error used to carry the file
   name, which the default error handler sent to the client along with its directory.
 - **Body()**: A `Content-Encoding` list of more than five codings, `identity` members included, is now answered
