@@ -104,7 +104,7 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 		}
 		// r.Header was filled from the store, where a removed line leaves the last one in its slot.
 		fieldname.OrderValues(fieldname.Received(&ctx.Request), r.Header)
-		hc := handOver(ctx, r) //nolint:contextcheck // the request gets a context of its own on purpose, see Context
+		hc := handOver(ctx, r)
 		defer func() { hc.recordPanic(recover()) }()
 		h.ServeHTTP(w, r)
 	}))

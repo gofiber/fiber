@@ -15,9 +15,11 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unicode"
 
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/urlnorm"
+	"github.com/gofiber/fiber/v3/log"
 	"github.com/gofiber/utils/v2"
 	utilsstrings "github.com/gofiber/utils/v2/strings"
 	"github.com/gofiber/utils/v2/swar"
@@ -1302,6 +1304,11 @@ func (app *App) registerForHosts(hosts []domainMatcher, methods []string, pathRa
 		}
 	}
 
+	if hints := serveMuxHints(pathRaw); len(hints) > 0 {
+		log.Warnf("[Router] route %q is written as a net/http ServeMux pattern, which Fiber matches as literal text: %s",
+			pathRaw, strings.Join(hints, "; "))
+	}
+
 	// Precompute path normalization ONCE
 	use := slices.Contains(methods, methodUse)
 	pathRaw, pathPretty, pathClean := normalizeRoutePattern(pathRaw, &app.config, use)
@@ -1375,6 +1382,63 @@ func (app *App) registerForHosts(hosts []domainMatcher, methods []string, pathRa
 			app.addRoute(method, &route, merge)
 		}
 	}
+}
+
+// serveMuxHints returns how to write path as a Fiber route where it is written as a net/http ServeMux pattern, which
+// Fiber registers as literal text that then matches nothing: a method in front of the path, as in "GET /users", and
+// whole wildcard segments, "{id}", "{path...}" and "{$}". A brace in a constraint, as in "<regex(\d{3})>", is none.
+func serveMuxHints(path string) []string {
+	var hints []string
+	if i := strings.IndexAny(path, " \t"); i > 0 && isMethodToken(path[:i]) {
+		if rest := strings.TrimLeft(path[i:], " \t"); strings.HasPrefix(rest, "/") {
+			hints = append(hints, fmt.Sprintf("register %q with the function of its method, such as app.Get, or with app.Add", rest))
+			path = rest
+		}
+	}
+	open := 0 // the constraints that a segment in front opened and did not close
+	for segment := range strings.SplitSeq(path, "/") {
+		if open == 0 && len(segment) > 2 && segment[0] == '{' && segment[len(segment)-1] == '}' {
+			name := segment[1 : len(segment)-1]
+			switch {
+			case name == "$":
+				hints = append(hints, `drop "{$}": a Fiber route matches its path exactly`)
+			case strings.HasSuffix(name, "...") && isWildcardName(strings.TrimSuffix(name, "...")):
+				hints = append(hints, fmt.Sprintf(`write %q as "*", which c.Params("*") reads`, segment))
+			case isWildcardName(name):
+				hints = append(hints, fmt.Sprintf("write %q as %q", segment, ":"+name))
+			default:
+			}
+		}
+		open += strings.Count(segment, "<") - strings.Count(segment, ">")
+	}
+	return hints
+}
+
+// isMethodToken reports whether s is spelled as a method in a ServeMux pattern is: in upper case, as in "GET" or
+// "M-SEARCH".
+func isMethodToken(s string) bool {
+	if s[0] < 'A' || s[0] > 'Z' {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		if (s[i] < 'A' || s[i] > 'Z') && s[i] != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+// isWildcardName reports whether s is a name ServeMux takes for a wildcard: a Go identifier.
+func isWildcardName(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i, r := range s {
+		if !unicode.IsLetter(r) && r != '_' && (i == 0 || !unicode.IsDigit(r)) {
+			return false
+		}
+	}
+	return true
 }
 
 // registrationStacks returns the indexes of the method stacks register files a copy in.

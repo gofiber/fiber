@@ -231,12 +231,21 @@ func IsContext(ctx any) bool {
 	return ok
 }
 
+// Attach gives r, a request built of the one on c for net/http code that is no handler NewFastHTTPHandler adapted, as
+// adaptor.ConvertRequest builds one, what the request of such a handler is given (see Offer): the params of the route
+// as path values and its pattern, and a context that answers with the user values of the request as they are now,
+// then with the values of c.Context(). The context never ends: no server serves r, and a RequestCtx built outside a
+// server, as a test builds one, has nothing to end with.
+func Attach(c Ctx, r *http.Request, pattern string, names []string, unescape bool) {
+	hc := Offer(c, pattern, names, unescape)
+	ctx := c.RequestCtx()
+	Withdraw(ctx)
+	hc.handTo(ctx, r)
+}
+
 // handOver gives r the context Offer left on ctx (a bare one if there is none), the path values of the route and
 // its pattern. It runs on the handler's goroutine before the handler does, while the goroutine that ran the adaptor
-// waits for it, which is why the user values of ctx are read here and nowhere after. r is changed in place rather
-// than copied as WithContext copies it: fasthttpadaptor removes the temporary files of a multipart form parsed on the
-// request it built once the handler returned, as net/http's server does, which it would not do for a copy, and the
-// copy would cost an allocation per request.
+// waits for it, which is why the user values of ctx are read here and nowhere after.
 func handOver(ctx *fasthttp.RequestCtx, r *http.Request) *Context {
 	hc, offered := ctx.UserValue(handoffKey{}).(*Context)
 	if offered {
@@ -245,25 +254,34 @@ func handOver(ctx *fasthttp.RequestCtx, r *http.Request) *Context {
 		hc = new(Context)
 	}
 	hc.rctx = ctx
-	hc.local = ctx.LocalAddr()
-	hc.locals = hc.inlineL[:0]
+	hc.handTo(ctx, r)
+	return hc
+}
+
+// handTo copies the user values of ctx into c and makes c the context of r, with the path values and the pattern. r
+// is changed in place rather than copied as WithContext copies it: fasthttpadaptor removes the temporary files of a
+// multipart form parsed on the request it built once the handler returned, as net/http's server does, which it would
+// not do for a copy, and the copy would cost an allocation per request.
+func (c *Context) handTo(ctx *fasthttp.RequestCtx, r *http.Request) {
+	c.local = ctx.LocalAddr()
+	c.locals = c.inlineL[:0]
 	ctx.VisitUserValuesAll(func(key, value any) {
 		if _, isHold := key.(holdKey); !isHold {
-			hc.locals = append(hc.locals, local{key: key, value: value})
+			c.locals = append(c.locals, local{key: key, value: value})
 		}
 	})
 
-	setContext(hc, r)
-	for i, name := range hc.names {
-		value := hc.values[i]
-		if !hc.unescape && strings.IndexByte(value, '%') >= 0 {
+	setContext(c, r) //nolint:contextcheck // the request gets a context of its own on purpose, see Context
+	for i, name := range c.names {
+		value := c.values[i]
+		if !c.unescape && strings.IndexByte(value, '%') >= 0 {
 			// The adaptors refuse a path whose "%" begins no escape, so this only fails for a caller that does not.
 			if decoded, err := url.PathUnescape(value); err == nil {
 				value = decoded
 			}
 		}
 		r.SetPathValue(name, value)
-		// c.Params reads the first wildcard and the first plus parameter under "*" and "+" as well.
+		// The Fiber context's Params reads the first wildcard and the first plus parameter under "*" and "+" as well.
 		switch name {
 		case "*1":
 			r.SetPathValue("*", value)
@@ -272,11 +290,10 @@ func handOver(ctx *fasthttp.RequestCtx, r *http.Request) *Context {
 		default:
 		}
 	}
-	r.Pattern = hc.pattern
-	return hc
+	r.Pattern = c.pattern
 }
 
-// setContext makes ctx the context of r in place. It is a frame of its own, gone before handOver goes on to set
+// setContext makes ctx the context of r in place. It is a frame of its own, gone before handTo goes on to set
 // the path values: the copy WithContext makes is on it, and setting the first value runs as deep as allocating the
 // map of path values, past the stack the goroutine of the handler starts with, which growing it again for every
 // request would cost more than handing the request over does.
