@@ -6282,10 +6282,13 @@ func Test_ServeMuxHints(t *testing.T) {
 		"/a{b}c":                 nil,
 		"/{1x}":                  nil,
 		"/{}":                    nil,
+		"/files/{...}":           nil, // a wildcard needs a name
 		"/users/:id":             nil,
 		"users":                  nil,
 		"/my path":               nil,
 		"get /users":             nil,
+		"Get /users":             nil, // a method is in upper case throughout
+		"M-SEARCH /x":            {`register "/x" with the function of its method, such as app.Get, or with app.Add`},
 	} {
 		t.Run(path, func(t *testing.T) {
 			t.Parallel()
