@@ -330,9 +330,12 @@ func serveRouted(c fiber.Ctx, handler fasthttp.RequestHandler) error {
 	if err := bufferBodyStream(c); err != nil {
 		return err
 	}
-	offerRoute(c)
+	offer := offerRoute(c)
 	outcome := wiretarget.Serve(c, handler)
 	requesthold.Withdraw(c.RequestCtx())
+	if err := offer.Failure(); err != nil { // the handler panicked
+		return err
+	}
 	switch outcome {
 	case wiretarget.BadRequest: // as net/http's server answers a "%" that begins no escape
 		return fiber.ErrBadRequest
@@ -344,8 +347,8 @@ func serveRouted(c fiber.Ctx, handler fasthttp.RequestHandler) error {
 }
 
 // offerRoute leaves c.Context() and the route c runs, its path as the pattern and its params as the path values, for
-// the net/http handler about to run on the request (see requesthold.Offer).
-func offerRoute(c fiber.Ctx) {
+// the net/http handler about to run on the request (see requesthold.Offer), and returns the offer.
+func offerRoute(c fiber.Ctx) *requesthold.Context {
 	var (
 		pattern string
 		names   []string
@@ -353,17 +356,17 @@ func offerRoute(c fiber.Ctx) {
 	if route := currentRoute(c); route != nil {
 		pattern, names = route.Path, route.Params
 	}
-	requesthold.Offer(c, pattern, names, appconfig.Of(c.App()).UnescapePath)
+	return requesthold.Offer(c, pattern, names, appconfig.Of(c.App()).UnescapePath)
 }
 
 // offerParams is offerRoute for a middleware, which is given no pattern: the route that serves the request is not
 // chosen yet, as for a middleware in front of a ServeMux.
-func offerParams(c fiber.Ctx) {
+func offerParams(c fiber.Ctx) *requesthold.Context {
 	var names []string
 	if route := currentRoute(c); route != nil {
 		names = route.Params
 	}
-	requesthold.Offer(c, "", names, appconfig.Of(c.App()).UnescapePath)
+	return requesthold.Offer(c, "", names, appconfig.Of(c.App()).UnescapePath)
 }
 
 // currentRoute returns the route c runs, or nil for a context that runs none, for which Route would build one out of
@@ -836,7 +839,7 @@ func HTTPMiddleware(mw func(http.Handler) http.Handler) fiber.Handler {
 		// built on every request, and its error result is always nil. A middleware that flushes
 		// keeps running after this handler returned, so it is held like the handlers are
 		// (see requesthold).
-		offerParams(c)
+		offer := offerParams(c)
 		requesthold.NewFastHTTPHandler(mw(nextHandler))(c.RequestCtx())
 		requesthold.Withdraw(c.RequestCtx())
 
@@ -844,6 +847,10 @@ func HTTPMiddleware(mw func(http.Handler) http.Handler) fiber.Handler {
 		returned = true
 		ranNext, closeConnection := next, connectionClose
 		mu.Unlock()
+
+		if err := offer.Failure(); err != nil { // the middleware panicked: the handlers behind it do not run
+			return err
+		}
 
 		var err error
 		if ranNext {

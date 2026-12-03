@@ -3,6 +3,7 @@ package requesthold
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net"
 	"net/http"
 	"testing"
@@ -26,6 +27,16 @@ func (c *offerCtx) Context() context.Context         { return c.user }
 func (c *offerCtx) RequestCtx() *fasthttp.RequestCtx { return c.rctx }
 
 func (c *offerCtx) Params(key string, _ ...string) string { return c.params[key] }
+
+// servedCtx returns a RequestCtx for a GET request as a server hands it over: with a server, whose Done a context
+// derived from it reads and whose logger fasthttpadaptor writes a handler's panic to.
+func servedCtx() *fasthttp.RequestCtx {
+	var req fasthttp.Request
+	req.SetRequestURI("http://example.com/")
+	ctx := new(fasthttp.RequestCtx)
+	ctx.Init(&req, nil, nil)
+	return ctx
+}
 
 // serve runs h adapted on ctx and returns once h has.
 func serve(ctx *fasthttp.RequestCtx, h http.HandlerFunc) {
@@ -58,11 +69,7 @@ func Test_Context_Value(t *testing.T) {
 // derived from c or from its RequestCtx does, answers with none of its values: the locals are read as copied.
 func Test_Offer_ContextThatReadsTheLocals(t *testing.T) {
 	t.Parallel()
-	// Init gives the RequestCtx a server, whose Done a context derived from it reads.
-	var req fasthttp.Request
-	req.SetRequestURI("http://example.com/")
-	ctx := new(fasthttp.RequestCtx)
-	ctx.Init(&req, nil, nil)
+	ctx := servedCtx()
 	ctx.SetUserValue(ctxKey("local"), "copied")
 	user, cancel := context.WithCancel(context.WithValue(ctx, ctxKey("derived"), "v"))
 	cancel()
@@ -83,10 +90,7 @@ func Test_Offer_ContextThatReadsTheLocals(t *testing.T) {
 // would otherwise report although Err does not.
 func Test_Context_EndsWithTheRequestCtx(t *testing.T) {
 	t.Parallel()
-	var req fasthttp.Request
-	req.SetRequestURI("http://example.com/")
-	ctx := new(fasthttp.RequestCtx)
-	ctx.Init(&req, nil, nil) // a server, whose Done the context reads
+	ctx := servedCtx()
 	deadline := time.Now().Add(-time.Second)
 	user, cancel := context.WithDeadline(context.WithValue(context.Background(), ctxKey("k"), "v"), deadline)
 	defer cancel()
@@ -193,4 +197,18 @@ func Test_NewFastHTTPHandler_WithoutOffer(t *testing.T) {
 		got = []any{IsContext(r.Context()), r.Context().Value(ctxKey("local")), r.Pattern, r.PathValue("*")}
 	})
 	require.Equal(t, []any{true, "v", "", ""}, got)
+}
+
+// Test_NewFastHTTPHandler_ContainsPanic pins that the panic of a handler that did not flush is answered for with the
+// error the offer's Failure returns, which keeps the panic value, and that a panic nothing was offered for goes on.
+func Test_NewFastHTTPHandler_ContainsPanic(t *testing.T) {
+	t.Parallel()
+	panics := http.HandlerFunc(func(http.ResponseWriter, *http.Request) { panic("boom") })
+	ctx := servedCtx()
+	offer := Offer(&offerCtx{user: context.Background(), rctx: ctx}, "", nil, false)
+	NewFastHTTPHandler(panics)(ctx)
+	require.EqualError(t, offer.Failure(), "net/http handler panicked")
+	require.EqualError(t, errors.Unwrap(offer.Failure()), "boom")
+
+	require.Panics(t, func() { NewFastHTTPHandler(panics)(servedCtx()) }, "a panic nothing was offered for goes on")
 }

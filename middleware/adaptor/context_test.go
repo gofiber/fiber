@@ -129,6 +129,79 @@ func Test_HTTPHandler_FlushedHandlerWithContextDerivedFromCtx(t *testing.T) {
 	}
 }
 
+// errBoom is the value a handler panics with.
+var errBoom = errors.New("boom")
+
+// Test_HTTPHandler_PanicReachesErrorHandler pins that a panic in an adapted handler is recovered, as net/http's server
+// recovers one, and answered by the ErrorHandler with an error that keeps the panic value and its stack, rather than
+// taking the process down, which it did with no recover middleware installed.
+func Test_HTTPHandler_PanicReachesErrorHandler(t *testing.T) {
+	t.Parallel()
+	for name, register := range adaptedRegistrations {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			handled := make(chan error, 1)
+			app := fiber.New(fiber.Config{ErrorHandler: func(c fiber.Ctx, err error) error {
+				handled <- err
+				return fiber.DefaultErrorHandler(c, err)
+			}})
+			register(app, http.HandlerFunc(func(http.ResponseWriter, *http.Request) { panic(errBoom) }))
+
+			apptest.ExpectBody(t, app, "/stream/x", fiber.StatusInternalServerError, "net/http handler panicked")
+			err := apptest.Recv(t, handled, 10*time.Second)
+			require.ErrorIs(t, err, errBoom)
+			var withStack interface{ Stack() []byte }
+			require.ErrorAs(t, err, &withStack)
+			require.Contains(t, string(withStack.Stack()), "context_test.go", "the stack is the handler's")
+		})
+	}
+}
+
+// Test_HTTPHandler_PanicAfterFlushCutsTheStream pins that a handler that panics once it flushed has its stream cut,
+// as net/http's server cuts it, so the client cannot take what it got for the whole response.
+func Test_HTTPHandler_PanicAfterFlushCutsTheStream(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Get("/stream", func(w http.ResponseWriter, _ *http.Request) {
+		_, err := io.WriteString(w, "first chunk\n")
+		assert.NoError(t, err)
+		assert.NoError(t, http.NewResponseController(w).Flush())
+		panic(errBoom)
+	})
+	_, err := app.Test(apptest.Req(fiber.MethodGet, "/stream"))
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF, "the stream should end cut, not complete")
+}
+
+// Test_HTTPHandler_AbortHandlerAborts pins that a panic with http.ErrAbortHandler still ends the exchange without a
+// response, as under net/http, rather than being answered for as a panic.
+func Test_HTTPHandler_AbortHandlerAborts(t *testing.T) {
+	t.Parallel()
+	handled := make(chan error, 1)
+	app := fiber.New(fiber.Config{ErrorHandler: func(_ fiber.Ctx, err error) error {
+		handled <- err
+		return nil
+	}})
+	app.Get("/abort", func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) })
+	_, err := app.Test(apptest.Req(fiber.MethodGet, "/abort"))
+	require.Error(t, err, "the exchange should end without a response")
+	require.Empty(t, handled, "an aborted exchange is not answered")
+}
+
+// Test_HTTPHandler_PanicBehindTimeout pins that the panic of a handler behind timeout.New reaches the ErrorHandler as
+// the handler's own, with its value, rather than as the timeout middleware's recovered panic.
+func Test_HTTPHandler_PanicBehindTimeout(t *testing.T) {
+	t.Parallel()
+	handled := make(chan error, 1)
+	app := fiber.New(fiber.Config{ErrorHandler: func(c fiber.Ctx, err error) error {
+		handled <- err
+		return fiber.DefaultErrorHandler(c, err)
+	}})
+	app.Get("/panic", timeout.New(HTTPHandlerFunc(func(http.ResponseWriter, *http.Request) { panic(errBoom) }),
+		timeout.Config{Timeout: 10 * time.Second}))
+	apptest.Expect(t, app, "/panic", fiber.StatusInternalServerError)
+	require.ErrorIs(t, apptest.Recv(t, handled, 10*time.Second), errBoom)
+}
+
 // Test_HTTPHandler_PathValuesAndPattern pins that each adaptation gives the handler the route's params as path values,
 // decoded as net/http decodes them, and, but for HTTPMiddleware, the route's path as the pattern.
 func Test_HTTPHandler_PathValuesAndPattern(t *testing.T) {
