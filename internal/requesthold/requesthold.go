@@ -103,8 +103,7 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 		}
 		// r.Header was filled from the store, where a removed line leaves the last one in its slot.
 		fieldname.OrderValues(fieldname.Received(&ctx.Request), r.Header)
-		r = handOver(ctx, r) //nolint:contextcheck // the request is given a context of its own on purpose, see Context
-		defer removeForm(r)
+		handOver(ctx, r)
 		h.ServeHTTP(w, r)
 	}))
 	return func(ctx *fasthttp.RequestCtx) {
