@@ -244,8 +244,8 @@ func Test_HTTPHandler_RequestContextEndsOnShutdown(t *testing.T) {
 }
 
 // Test_HTTPHandler_RemovesMultipartFiles pins that the temporary files of a form the handler parsed are removed once
-// it returned, as net/http's server removes them, although the request the handler parses is a copy of the one
-// fasthttpadaptor built and removes them for.
+// it returned, as net/http's server removes them: fasthttpadaptor removes those of the request it built, so the
+// handler has to be given that request, with the context of its own set in place, and no copy.
 func Test_HTTPHandler_RemovesMultipartFiles(t *testing.T) {
 	t.Parallel()
 	var body bytes.Buffer

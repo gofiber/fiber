@@ -32,11 +32,11 @@ type local struct {
 // and once a handler that flushed lets the goroutine that ran the adaptor go on, that goroutine changes them: a race,
 // and values no net/http server would hand a handler.
 type Context struct {
-	inlineL  [8]local             // backs locals
+	inlineL  [4]local             // backs locals
 	user     context.Context      //nolint:containedctx // c.Context() as Offer found it, which this one answers with; nil when nothing was offered
 	local    net.Addr             // the address the request arrived at, for http.LocalAddrContextKey
 	rctx     *fasthttp.RequestCtx // the request's, which answers Done and Err when user cannot be canceled
-	inlineV  [4]string            // backs values
+	inlineV  [2]string            // backs values
 	pattern  string               // the path of the route, for http.Request.Pattern
 	locals   []local              // the user values of the request when the handler started
 	names    []string             // the names of the route's params, for http.Request.PathValue
@@ -143,10 +143,13 @@ func IsContext(ctx any) bool {
 	return ok
 }
 
-// handOver returns r with the context Offer left on ctx (a bare one if there is none), the path values of the
-// route and its pattern. It runs on the handler's goroutine before the handler does, while the goroutine that ran the
-// adaptor waits for it, which is why the user values of ctx are read here and nowhere after.
-func handOver(ctx *fasthttp.RequestCtx, r *http.Request) *http.Request {
+// handOver gives r the context Offer left on ctx (a bare one if there is none), the path values of the route and
+// its pattern. It runs on the handler's goroutine before the handler does, while the goroutine that ran the adaptor
+// waits for it, which is why the user values of ctx are read here and nowhere after. r is changed in place rather
+// than copied as WithContext copies it: fasthttpadaptor removes the temporary files of a multipart form parsed on the
+// request it built once the handler returned, as net/http's server does, which it would not do for a copy, and the
+// copy would cost an allocation per request.
+func handOver(ctx *fasthttp.RequestCtx, r *http.Request) {
 	hc, offered := ctx.UserValue(handoffKey{}).(*Context)
 	if offered {
 		ctx.RemoveUserValue(handoffKey{})
@@ -162,7 +165,7 @@ func handOver(ctx *fasthttp.RequestCtx, r *http.Request) *http.Request {
 		}
 	})
 
-	r = r.WithContext(hc)
+	*r = *r.WithContext(hc) //nolint:contextcheck // the request gets a context of its own on purpose, see Context
 	for i, name := range hc.names {
 		value := hc.values[i]
 		if !hc.unescape && strings.IndexByte(value, '%') >= 0 {
@@ -182,13 +185,4 @@ func handOver(ctx *fasthttp.RequestCtx, r *http.Request) *http.Request {
 		}
 	}
 	r.Pattern = hc.pattern
-	return r
-}
-
-// removeForm removes the temporary files of a multipart form the handler parsed on r. fasthttpadaptor does that, as
-// net/http's server does, for the request it built, of which r is a copy.
-func removeForm(r *http.Request) {
-	if r.MultipartForm != nil {
-		_ = r.MultipartForm.RemoveAll() //nolint:errcheck // as for net/http's server, nothing is left to do with a failure
-	}
 }
