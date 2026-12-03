@@ -212,3 +212,46 @@ func Test_NewFastHTTPHandler_ContainsPanic(t *testing.T) {
 
 	require.Panics(t, func() { NewFastHTTPHandler(panics)(servedCtx()) }, "a panic nothing was offered for goes on")
 }
+
+// Test_Attach pins what a request built outside an adapted handler is given, as adaptor.ConvertRequest builds one:
+// the path values, decoded, and the pattern, and a context that answers with the user values as they were, then with
+// c.Context(), that never ends, and that leaves no offer behind. A c.Context() that reads the user values is not read.
+func Test_Attach(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		user func(ctx *fasthttp.RequestCtx) context.Context
+		name string
+		want []any
+	}{
+		{
+			name: "values of c.Context()",
+			user: func(*fasthttp.RequestCtx) context.Context {
+				return context.WithValue(context.Background(), ctxKey("user"), "from-context")
+			},
+			want: []any{"a b", "/users/:id", "copied", "from-context", nil, true, nil, false},
+		},
+		{
+			name: "c.Context() that reads the locals",
+			user: func(ctx *fasthttp.RequestCtx) context.Context {
+				return context.WithValue(ctx, ctxKey("user"), "from-context")
+			},
+			want: []any{"a b", "/users/:id", "copied", nil, nil, true, nil, false},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := servedCtx()
+			ctx.SetUserValue(ctxKey("local"), "copied")
+			r := new(http.Request)
+			Attach(&offerCtx{user: tc.user(ctx), rctx: ctx, params: map[string]string{"id": "a%20b"}}, r, "/users/:id",
+				[]string{"id"}, false)
+			ctx.SetUserValue(ctxKey("local"), "changed")
+			c := r.Context()
+			got := []any{
+				r.PathValue("id"), r.Pattern, c.Value(ctxKey("local")), c.Value(ctxKey("user")), c.Value(handoffKey{}),
+				c.Done() == nil, c.Err(), ctx.UserValue(handoffKey{}) != nil,
+			}
+			require.Equal(t, tc.want, got)
+		})
+	}
+}

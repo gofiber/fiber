@@ -165,7 +165,10 @@ func LocalContextFromHTTPRequest(r *http.Request) (context.Context, bool) {
 // would be the same for "/100%" and "/100%25", which the router keeps apart.
 // A streamed body over the app's BodyLimit returns
 // fiber.ErrRequestEntityTooLarge. The lines of a repeated header are in the
-// order they were received.
+// order they were received. The request is given what the request of an
+// adapted handler is: the params of the route as path values, its path as
+// the pattern unless c runs a middleware, and a context that answers with
+// c.Locals as they are now, then with c.Context(), and that never ends.
 func ConvertRequest(c fiber.Ctx, forServer bool) (*http.Request, error) {
 	if wiretarget.StrayPercent(c) {
 		return nil, fiber.ErrBadRequest
@@ -183,7 +186,25 @@ func ConvertRequest(c fiber.Ctx, forServer bool) (*http.Request, error) {
 		return nil, err //nolint:wrapcheck // This must not be wrapped
 	}
 	fieldname.OrderValues(fieldname.Received(c.Request()), req.Header)
+	attachRoute(c, &req)
 	return &req, nil
+}
+
+// attachRoute gives r, which ConvertRequest built of the request on c, what offerRoute and offerParams leave the
+// request of an adapted handler (see requesthold.Attach): the params of the route c runs as path values, its path as
+// the pattern unless c runs a middleware, and a context of c.Locals and c.Context().
+func attachRoute(c fiber.Ctx, r *http.Request) {
+	var (
+		pattern string
+		names   []string
+	)
+	if route := currentRoute(c); route != nil {
+		names = route.Params
+		if !c.IsMiddleware() {
+			pattern = route.Path
+		}
+	}
+	requesthold.Attach(c, r, pattern, names, appconfig.Of(c.App()).UnescapePath)
 }
 
 // CopyContextToFiberContext copies the values of context.Context to a fasthttp.RequestCtx.

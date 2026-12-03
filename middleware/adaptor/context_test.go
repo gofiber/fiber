@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -19,6 +21,7 @@ import (
 	"github.com/gofiber/fiber/v3/middleware/timeout"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/net/webdav"
 )
 
 // laterKey names a value that a middleware stores with c.Locals after the handler behind it flushed.
@@ -516,4 +519,60 @@ func Test_FiberApp_ContextCarriesRequestContext(t *testing.T) {
 			require.Equal(t, "span|<nil>", rec.Body.String())
 		})
 	}
+}
+
+// Test_ConvertRequest_RouteAndContext pins that the request ConvertRequest builds is given what an adapted handler's
+// request is: the params of the route as path values, decoded once, its path as the pattern, which a middleware is
+// not given, and a context that answers with c.Locals as they were, then with c.Context(), and never ends.
+func Test_ConvertRequest_RouteAndContext(t *testing.T) {
+	t.Parallel()
+	type ctxKey struct{}
+	describe := func(c fiber.Ctx) (string, error) {
+		c.Locals("local", "from-locals")
+		c.SetContext(context.WithValue(c.Context(), ctxKey{}, "span"))
+		r, err := ConvertRequest(c, true)
+		if err != nil {
+			return "", err
+		}
+		c.Locals("local", "changed")
+		ctx := r.Context()
+		return fmt.Sprintf("%s|%s|%s|%v|%v|%v|%v", r.PathValue("id"), r.PathValue("*"), r.Pattern, ctx.Value("local"),
+			ctx.Value(ctxKey{}), ctx.Done() == nil, ctx.Err()), nil
+	}
+	app := fiber.New()
+	app.Use("/mw/:id", func(c fiber.Ctx) error {
+		desc, err := describe(c)
+		if err != nil {
+			return err
+		}
+		return c.SendString(desc)
+	})
+	app.Get("/users/:id/files/*", func(c fiber.Ctx) error {
+		desc, err := describe(c)
+		if err != nil {
+			return err
+		}
+		return c.SendString(desc)
+	})
+	apptest.ExpectBody(t, app, "/users/a%20b/files/x/y", fiber.StatusOK, "a b|x/y|/users/:id/files/*|from-locals|span|true|<nil>")
+	apptest.ExpectBody(t, app, "/mw/7/z", fiber.StatusOK, "7|||from-locals|span|true|<nil>")
+}
+
+// Test_HTTPHandler_WebDAV pins that the WebDAV handler of golang.org/x/net serves its methods through Use once the app
+// takes them (RequestMethods), and that an app that does not answers them with 501 Not Implemented before any handler.
+func Test_HTTPHandler_WebDAV(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "a.txt"), []byte("hello"), 0o600))
+	dav := &webdav.Handler{Prefix: "/dav", FileSystem: webdav.Dir(dir), LockSystem: webdav.NewMemLS()}
+	app := fiber.New(fiber.Config{RequestMethods: append(slices.Clone(fiber.DefaultMethods), "PROPFIND", "MKCOL")})
+	app.Use("/dav", dav)
+	resp := apptest.Expect(t, app, apptest.Req("PROPFIND", "/dav/", apptest.WithHeader("Depth", "1")), fiber.StatusMultiStatus)
+	require.Contains(t, apptest.Body(t, resp), "<D:href>/dav/a.txt</D:href>")
+	apptest.Expect(t, app, apptest.Req("MKCOL", "/dav/sub"), fiber.StatusCreated)
+	apptest.ExpectBody(t, app, "/dav/a.txt", fiber.StatusOK, "hello")
+
+	plain := fiber.New()
+	plain.Use("/dav", dav)
+	apptest.Expect(t, plain, apptest.Req("PROPFIND", "/dav/"), fiber.StatusNotImplemented)
 }
