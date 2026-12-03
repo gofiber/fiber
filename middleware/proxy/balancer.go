@@ -208,7 +208,16 @@ func Balancer(config ...Config) fiber.Handler {
 		// upstreamResponse.
 		upstream := upstreamResponse(streams, res)
 		connect = connect || req.Header.IsConnect()
-		if err := adoptUpstreamResponse(res, upstream, lbc.Do(req, upstream), connect, policy, streamLimit, keepHeaders...); err != nil {
+		// The time LBClient.Do gives the exchange, which a body the server streams is read from the client in.
+		timeout := lbc.Timeout
+		if timeout <= 0 {
+			timeout = fasthttp.DefaultLBClientTimeout
+		}
+		hold := holdUpload(c.RequestCtx(), timeout)
+		defer hold.release() // also when the exchange panics
+		sent := lbc.Do(req, upstream)
+		hold.release()
+		if err := adoptUpstreamResponse(res, upstream, sent, connect, policy, streamLimit, keepHeaders...); err != nil {
 			return err
 		}
 

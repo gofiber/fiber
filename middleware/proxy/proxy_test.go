@@ -2711,6 +2711,14 @@ func Test_Proxy_DefaultBounds(t *testing.T) {
 	}
 	require.Equal(t, int32(3), hits.Load())
 
+	// The bound also holds the read of a body the server streams, which comes from the client meanwhile.
+	silent, closed := proxyTestSilentUpstream(t)
+	streaming := fiber.New(fiber.Config{StreamRequestBody: true})
+	streaming.Post("/", func(c fiber.Ctx) error { return Do(c, "http://"+silent) })
+	resp = proxyTestStalledUpload(t, streaming)
+	require.Equal(t, fasthttp.ErrTimeout.Error(), apptest.Body(t, resp))
+	apptest.Recv(t, closed, 5*time.Second, "the proxy kept the upstream connection")
+
 	require.Zero(t, defaultClient.ReadTimeout, "a client timeout would cap DoTimeout and be set again per attempt")
 	require.Zero(t, defaultClient.WriteTimeout)
 	require.Equal(t, defaultMaxResponseBodySize, defaultClient.MaxResponseBodySize)
@@ -2721,12 +2729,14 @@ func Test_Proxy_DefaultBounds(t *testing.T) {
 	require.Equal(t, 0, hc.MaxResponseBodySize)
 }
 
-// An upstream that accepts the connection and never answers the ClientHello holds neither the handler nor the
-// connection past the request's bound.
-func Test_Proxy_TLSHandshakeTimeout(t *testing.T) {
-	t.Parallel()
+// proxyTestSilentUpstream starts an upstream that reads what the proxy sends it and never answers. It returns its
+// address and a channel that gets a value for each connection the proxy closed, which is how a test sees that the
+// proxy gave the connection up.
+func proxyTestSilentUpstream(t *testing.T) (addr string, closed <-chan struct{}) { //nolint:nonamedreturns // gocritic unnamedResult prefers naming the address and the channel
+	t.Helper()
+
 	ln := proxyTestListen(t)
-	closed := make(chan struct{}, 8)
+	gone := make(chan struct{}, 8)
 	go func() {
 		for {
 			conn, err := ln.Accept()
@@ -2734,19 +2744,27 @@ func Test_Proxy_TLSHandshakeTimeout(t *testing.T) {
 				return
 			}
 			go func() {
-				_, err := io.Copy(io.Discard, conn) // reads the ClientHello, then waits for the proxy to give up
+				_, err := io.Copy(io.Discard, conn) // reads until the proxy gives up
 				if err == nil {
 					err = conn.Close()
 				}
 				if err == nil {
-					closed <- struct{}{}
+					gone <- struct{}{}
 				}
 			}()
 		}
 	}()
 	t.Cleanup(func() { require.NoError(t, ln.Close()) })
+	return ln.Addr().String(), gone
+}
 
-	upstream := "https://" + ln.Addr().String()
+// An upstream that accepts the connection and never answers the ClientHello holds neither the handler nor the
+// connection past the request's bound.
+func Test_Proxy_TLSHandshakeTimeout(t *testing.T) {
+	t.Parallel()
+	addr, closed := proxyTestSilentUpstream(t)
+
+	upstream := "https://" + addr
 	timeout := 200 * time.Millisecond
 	dialing := &fasthttp.Client{Dial: func(addr string) (net.Conn, error) { return net.Dial(fiber.NetworkTCP4, addr) }}
 	for name, handler := range map[string]fiber.Handler{
@@ -2762,6 +2780,118 @@ func Test_Proxy_TLSHandshakeTimeout(t *testing.T) {
 			resp := apptest.Do(t, app, "/", fiber.TestConfig{Timeout: 5 * time.Second, FailOnTimeout: true})
 			require.Equal(t, fasthttp.ErrTimeout.Error(), apptest.Body(t, resp))
 			apptest.Recv(t, closed, 5*time.Second, "the proxy kept the connection")
+		})
+	}
+}
+
+// proxyTestChunkedPost is the head of a chunked upload to the target it is formatted with, its chunks to follow.
+const proxyTestChunkedPost = "POST %s HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n"
+
+// proxyTestStalledUpload sends app, which streams request bodies, the head of a chunked upload and its first chunk
+// and then nothing, and returns the answer. The read fails the test when none comes within five seconds.
+func proxyTestStalledUpload(t *testing.T, app *fiber.App) *http.Response {
+	t.Helper()
+
+	conn := apptest.Dial(t, apptest.Serve(t, app, fiber.ListenConfig{DisableStartupMessage: true}))
+	_, err := conn.Write([]byte(fmt.Sprintf(proxyTestChunkedPost, "/") + "5\r\nhello\r\n"))
+	require.NoError(t, err)
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	require.NoError(t, err, "the proxy is still waiting for the rest of the body")
+	return resp
+}
+
+// A client that stops sending a body the server streams holds neither the handler nor the upstream connection past
+// the request's bound. fasthttp reads such a body from the client's connection while it writes the request to the
+// upstream, and its deadline is on the upstream's connection alone.
+func Test_Proxy_StalledUploadEndsAtTheBound(t *testing.T) {
+	t.Parallel()
+	addr, closed := proxyTestSilentUpstream(t)
+
+	upstream := "http://" + addr
+	timeout := 200 * time.Millisecond
+	for name, handler := range map[string]fiber.Handler{
+		"DoTimeout":  func(c fiber.Ctx) error { return DoTimeout(c, upstream, timeout) },
+		"DoDeadline": func(c fiber.Ctx) error { return DoDeadline(c, upstream, time.Now().Add(timeout)) },
+		"Do with a bound on the request": func(c fiber.Ctx) error {
+			c.Request().SetTimeout(timeout)
+			return Do(c, upstream)
+		},
+		"Balancer": Balancer(Config{Servers: []string{upstream}, Timeout: timeout}),
+		"Balancer with a client of the caller's": Balancer(Config{Client: &fasthttp.LBClient{
+			Clients: []fasthttp.BalancingClient{&fasthttp.HostClient{Addr: addr}}, Timeout: timeout,
+		}}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New(fiber.Config{StreamRequestBody: true})
+			app.Post("/", handler)
+			resp := proxyTestStalledUpload(t, app)
+			require.Equal(t, fiber.StatusInternalServerError, resp.StatusCode)
+			require.Equal(t, fasthttp.ErrTimeout.Error(), apptest.Body(t, resp))
+			require.True(t, resp.Close, "the rest of the body is still to come on this connection")
+			apptest.Recv(t, closed, 5*time.Second, "the proxy kept the upstream connection")
+		})
+	}
+}
+
+// A body that arrives in pieces within the bound goes through as before, and no bound stays on the client's
+// connection: neither that one, once it has passed, nor one that passed while the upstream was the slow side.
+func Test_Proxy_StreamedUploadKeepsTheConnection(t *testing.T) {
+	t.Parallel()
+	const bound, short = time.Second, 200 * time.Millisecond
+	upstream := fiber.New()
+	upstream.Post("/", func(c fiber.Ctx) error { return c.SendString(strconv.Itoa(len(c.Body()))) })
+	upstream.Post("/slow", func(c fiber.Ctx) error {
+		time.Sleep(2 * short)
+		return c.SendString("late")
+	})
+	addr := listenUpstream(t, upstream)
+
+	for name, build := range map[string]func(timeout time.Duration) fiber.Handler{
+		"DoTimeout": func(timeout time.Duration) fiber.Handler {
+			return func(c fiber.Ctx) error { return DoTimeout(c, "http://"+addr+c.Path(), timeout) }
+		},
+		"Balancer": func(timeout time.Duration) fiber.Handler {
+			return Balancer(Config{Servers: []string{addr}, Timeout: timeout})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New(fiber.Config{StreamRequestBody: true})
+			app.Post("/", build(bound))
+			app.Post("/slow", build(short))
+			conn := apptest.Dial(t, apptest.Serve(t, app, fiber.ListenConfig{DisableStartupMessage: true}))
+			br := bufio.NewReader(conn)
+			// upload sends a chunked body to target in pieces, 50ms apart, and returns the answer.
+			upload := func(target string, pieces ...string) *http.Response {
+				pieces[0] = fmt.Sprintf(proxyTestChunkedPost, target) + pieces[0]
+				for i, piece := range pieces {
+					if i > 0 {
+						time.Sleep(50 * time.Millisecond)
+					}
+					_, err := conn.Write([]byte(piece))
+					require.NoError(t, err)
+				}
+				resp, err := http.ReadResponse(br, nil)
+				require.NoError(t, err, target)
+				return resp
+			}
+
+			resp := upload("/", "5\r\nhello\r\n", "5\r\nworld\r\n0\r\n\r\n")
+			require.Equal(t, fiber.StatusOK, resp.StatusCode)
+			require.Equal(t, "10", apptest.Body(t, resp))
+
+			// Idle until the bound of that exchange has passed: left on the connection, it would end the wait
+			// for the next request.
+			time.Sleep(bound + 100*time.Millisecond)
+			resp = upload("/slow", "3\r\nabc\r\n0\r\n\r\n")
+			require.Equal(t, fiber.StatusInternalServerError, resp.StatusCode)
+			require.Equal(t, fasthttp.ErrTimeout.Error(), apptest.Body(t, resp))
+			require.False(t, resp.Close, "the body was read whole: the connection is good for another request")
+
+			resp = upload("/", "3\r\nabc\r\n0\r\n\r\n")
+			require.Equal(t, fiber.StatusOK, resp.StatusCode)
+			require.Equal(t, "3", apptest.Body(t, resp))
 		})
 	}
 }
