@@ -194,7 +194,10 @@ func New(config ...Config) fiber.Handler {
 			specURL := urlnorm.RootedPath(targets.spec)
 			redirectURL := ""
 			if oauthOn {
-				redirectURL = urlnorm.RootedPath(resolveTargets(c, specPath, oauthPath, equal).ui)
+				// The redirect page sits beside the UI under the same mount prefix. The prefix comes from the
+				// target just resolved: resolving again against the OAuth path would lose an optional or greedy
+				// mount's prefix, since the request ends in the UI path, not the OAuth path.
+				redirectURL = urlnorm.RootedPath(targets.ui[:len(targets.ui)-len(uiPath)] + oauthPath)
 			}
 			body, err := uiBytes(c.App(), specURL, redirectURL)
 			if err != nil {

@@ -54,17 +54,6 @@ func (app *App) nameRoutesLocked(regID uint64, name string) *Route {
 		}
 		named = route
 	})
-	// Naming a middleware registration names every middleware route at its path.
-	if named != nil && named.use {
-		for _, routes := range app.stack {
-			for _, route := range routes {
-				if route.mount || !route.use || route.Path != named.Path || route == named || matchersKey(route.hosts) != matchersKey(named.hosts) {
-					continue
-				}
-				setName(route)
-			}
-		}
-	}
 	if len(gets) == 0 {
 		return named
 	}

@@ -231,6 +231,7 @@ func structSchema(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRegi
 		// example is what the property adds to the object's example, read before a wrapper hides its $ref.
 		example    any
 		schema     map[string]any
+		goType     reflect.Type
 		goName     string
 		conditions []conditionalRule
 		hasExample bool
@@ -251,6 +252,7 @@ func structSchema(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRegi
 	expanded := map[reflect.Type]bool{t: true}
 	dropped := make(map[string]bool)
 	goNames := make(map[string]string)
+	goTypes := make(map[string]reflect.Type) // by property, for the validator's notion of an empty value
 	var conditions []fieldConditions
 
 	for len(level) > 0 {
@@ -338,6 +340,7 @@ func structSchema(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRegi
 					hasExample: hasExample,
 					required:   mustValidate || (implicitRequired && !tagInfo.omit && field.Type.Kind() != reflect.Pointer && !ref.optional),
 					tagged:     tagInfo.name != "",
+					goType:     field.Type,
 					goName:     field.Name,
 					conditions: conditionalRules(&field),
 				})
@@ -368,6 +371,7 @@ func structSchema(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRegi
 				chosen = taggedIdx
 			}
 			properties[name] = cands[chosen].schema
+			goTypes[name] = cands[chosen].goType
 			if _, taken := goNames[cands[chosen].goName]; !taken {
 				goNames[cands[chosen].goName] = name
 			}
@@ -396,7 +400,7 @@ func structSchema(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRegi
 		schema[schemaKeyRequired] = required
 	}
 	if reg != nil && reg.dialect.hasJSONSchemaDialect() {
-		if entries := conditionalSchemas(conditions, goNames, properties); len(entries) > 0 {
+		if entries := conditionalSchemas(conditions, goNames, goTypes, properties); len(entries) > 0 {
 			schema[schemaKeyAllOf] = entries
 		}
 	}

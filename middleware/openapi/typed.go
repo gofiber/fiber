@@ -68,7 +68,8 @@ func Typed[Req, Res any](router fiber.Router, method, path string, handler func(
 			return err
 		}
 		if empty || res == nil {
-			return c.SendStatus(cfg.status)
+			// Send, not SendStatus: SendStatus writes the status text as the body of a status that allows one.
+			return c.Status(cfg.status).Send(nil)
 		}
 		return c.Status(cfg.status).JSON(res)
 	}
@@ -85,11 +86,15 @@ func documentTyped(route *RouteDoc, method string, req, res reflect.Type, status
 		model := reflect.New(reqType).Interface()
 		for _, location := range [...]ParamLocation{ParamInPath, ParamInQuery, ParamInHeader, ParamInCookie} {
 			if hasTaggedField(reqType, modelTagByLocation[location]) {
-				route.Params(location, model)
+				// Only the fields tagged for the location: Typed binds nothing else from it, unlike Params,
+				// which also documents an untagged field under its Go name.
+				route.apply(func(op *Operation) {
+					op.ParameterModels = append(op.ParameterModels, RouteParameterModel{In: location, Model: model, taggedOnly: true})
+				})
 			}
 		}
 		if hasBodyFields(reqType) && !isBodylessMethod(method) {
-			route.Accepts(model)
+			route.Accepts(model, bodyMediaTypes(reqType)...)
 		}
 	}
 	if res == reflect.TypeFor[Empty]() {
@@ -97,6 +102,38 @@ func documentTyped(route *RouteDoc, method string, req, res reflect.Type, status
 		return
 	}
 	route.Returns(status, reflect.New(derefType(res)).Interface())
+}
+
+// bodyMediaTypes picks the media types a typed request body is documented under: the default (JSON) while a field
+// is bound from a JSON body, otherwise the form or XML media types its tags bind it from.
+func bodyMediaTypes(t reflect.Type) []string {
+	tagged := func(tag string) func(*reflect.StructField) bool {
+		return func(field *reflect.StructField) bool {
+			value := field.Tag.Get(tag)
+			return value != "" && value != "-"
+		}
+	}
+	// A field with no json tag is bound from JSON by its Go name, unless a form or XML tag says where it comes from.
+	jsonField := func(field *reflect.StructField) bool {
+		switch field.Tag.Get(tagJSON) {
+		case "-":
+			return false
+		case "":
+			return !tagged(tagForm)(field) && !tagged(tagXML)(field) && !taggedForAnotherLocation(field, tagJSON)
+		default:
+			return true
+		}
+	}
+	switch {
+	case anyField(t, map[reflect.Type]bool{}, jsonField):
+		return nil
+	case anyField(t, map[reflect.Type]bool{}, tagged(tagForm)):
+		return []string{fiber.MIMEApplicationForm, fiber.MIMEMultipartForm}
+	case anyField(t, map[reflect.Type]bool{}, tagged(tagXML)):
+		return []string{fiber.MIMEApplicationXML}
+	default:
+		return nil
+	}
 }
 
 func isBodylessMethod(method string) bool {
@@ -117,13 +154,14 @@ func hasTaggedField(t reflect.Type, tag string) bool {
 // tag for another location.
 func hasBodyFields(t reflect.Type) bool {
 	return anyField(t, map[reflect.Type]bool{}, func(field *reflect.StructField) bool {
-		if field.Tag.Get(tagJSON) == "-" {
-			return false
-		}
+		// A body tag other than "-" binds the field from that body; json:"-" only keeps it out of a JSON one.
 		for _, tag := range [...]string{tagJSON, tagForm, tagXML} {
-			if field.Tag.Get(tag) != "" {
+			if value := field.Tag.Get(tag); value != "" && value != "-" {
 				return true
 			}
+		}
+		if field.Tag.Get(tagJSON) == "-" {
+			return false
 		}
 		return !taggedForAnotherLocation(field, tagJSON)
 	})

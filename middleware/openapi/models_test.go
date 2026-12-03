@@ -810,6 +810,53 @@ func Test_OpenAPI_TypedBindsEachFieldOnlyFromItsSource(t *testing.T) {
 	apptest.Expect(t, app, rfJSONPost("/u/1", `{"name":`), fiber.StatusBadRequest)
 }
 
+func Test_OpenAPI_TypedEmptyResponseHasNoBodyAtAnyStatus(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	Typed(app, fiber.MethodPost, "/jobs", func(_ fiber.Ctx, _ *struct{}) (*Empty, error) { return &Empty{}, nil }, WithStatus(fiber.StatusAccepted))
+	resp := apptest.Expect(t, app, rfJSONPost("/jobs", "{}"), fiber.StatusAccepted)
+	require.Empty(t, apptest.Body(t, resp), "not the status text")
+}
+
+func Test_OpenAPI_TypedDocumentsOnlyTaggedParameters(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	Typed(app, fiber.MethodPost, "/u/:id", echoStrict)
+	Doc(app.Get("/plain", listUsers)).Params(ParamInQuery, strictRequest{})
+	spec := modelSpec(t, app)
+
+	params := chainParams(t, modelOperation(t, spec, "/u/{id}", "post"))
+	keys := make([]string, 0, len(params))
+	for key := range params {
+		keys = append(keys, key)
+	}
+	require.ElementsMatch(t, []string{"path:id", "query:page", "header:X-Token"}, keys, "body fields are not parameters")
+	require.Contains(t, chainParams(t, modelOperation(t, spec, "/plain", "get")), "query:Plain", "Params still documents an untagged field")
+}
+
+type formOnlyRequest struct {
+	Name string `json:"-" form:"name"`
+}
+
+func Test_OpenAPI_TypedBindsAFormFieldTheJSONTagIgnores(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	Typed(app, fiber.MethodPost, "/f", func(_ fiber.Ctx, req *formOnlyRequest) (*strictEcho, error) { return &strictEcho{Name: req.Name}, nil })
+	req := httptest.NewRequest(fiber.MethodPost, "/f", strings.NewReader("name=ann"))
+	req.Header.Set(fiber.HeaderContentType, fiber.MIMEApplicationForm)
+	var got strictEcho
+	require.NoError(t, json.Unmarshal(apptest.BodyBytes(t, apptest.Expect(t, app, req, fiber.StatusOK)), &got))
+	require.Equal(t, "ann", got.Name)
+
+	// It is documented as it is bound: as a form, not as a JSON object without properties.
+	spec := modelSpec(t, app)
+	content := requireMap(t, requireMap(t, modelOperation(t, spec, "/f", "post")["requestBody"])["content"])
+	require.NotContains(t, content, fiber.MIMEApplicationJSON)
+	require.Contains(t, content, fiber.MIMEMultipartForm)
+	require.Equal(t, componentRef("formOnlyRequest_form"), requireMap(t, content[fiber.MIMEApplicationForm])["schema"])
+	require.Contains(t, requireMap(t, requireMap(t, modelSchemas(t, spec)["formOnlyRequest_form"])["properties"]), "name")
+}
+
 func benchApp(routes int) *fiber.App {
 	app := fiber.New(fiber.Config{StructValidator: stubValidator{}})
 	users := app.Group("/users", chainKeyAuth())

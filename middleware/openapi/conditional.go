@@ -43,12 +43,13 @@ func conditionalRules(field *reflect.StructField) []conditionalRule {
 }
 
 // conditionalSchemas turns the conditional rules into allOf entries (JSON Schema 2020-12, so 3.1+): a rule whose
-// fields are not properties of the object is left out.
-func conditionalSchemas(conditions []fieldConditions, goNames map[string]string, properties map[string]any) []any {
+// fields are not properties of the object is left out. goTypes holds the Go type of each property, which decides
+// what the validator counts as an empty value.
+func conditionalSchemas(conditions []fieldConditions, goNames map[string]string, goTypes map[string]reflect.Type, properties map[string]any) []any {
 	var out []any
 	for i := range conditions {
 		for _, rule := range conditions[i].rules {
-			if entry := conditionalSchema(conditions[i].property, rule, goNames, properties); entry != nil {
+			if entry := conditionalSchema(conditions[i].property, rule, goNames, goTypes, properties); entry != nil {
 				out = append(out, entry)
 			}
 		}
@@ -56,8 +57,10 @@ func conditionalSchemas(conditions []fieldConditions, goNames map[string]string,
 	return out
 }
 
-func conditionalSchema(property string, rule conditionalRule, goNames map[string]string, properties map[string]any) map[string]any {
-	present := func(name string) map[string]any { return map[string]any{schemaKeyRequired: []any{name}} }
+func conditionalSchema(property string, rule conditionalRule, goNames map[string]string, goTypes map[string]reflect.Type, properties map[string]any) map[string]any {
+	// The validator's rules test whether a field holds a value, not whether its property was sent: "" or 0 is
+	// as absent as a missing property.
+	present := func(name string) map[string]any { return filled(name, goTypes[name]) }
 	absent := func(name string) map[string]any { return map[string]any{schemaKeyNot: present(name)} }
 	then := present(property)
 	when := func(condition map[string]any) map[string]any { return map[string]any{"if": condition, "then": then} }
@@ -88,6 +91,12 @@ func conditionalSchema(property string, rule conditionalRule, goNames map[string
 		}
 		return map[string]any{schemaKeyAnyOf: list}
 	}
+	allOf := func(list []any) map[string]any {
+		if len(list) == 1 {
+			return list[0].(map[string]any) //nolint:errcheck,forcetypeassert // built just above
+		}
+		return map[string]any{schemaKeyAllOf: list}
+	}
 	each := func(build func(i int) any) []any {
 		list := make([]any, len(names))
 		for i := range names {
@@ -98,19 +107,15 @@ func conditionalSchema(property string, rule conditionalRule, goNames map[string
 	equals := func(i int) any {
 		return map[string]any{
 			schemaKeyRequired:   []any{names[i]},
-			schemaKeyProperties: map[string]any{names[i]: map[string]any{"const": values[i]}},
+			schemaKeyProperties: map[string]any{names[i]: map[string]any{schemaKeyConst: values[i]}},
 		}
 	}
 
 	switch rule.name {
 	case "required_with":
-		dependent := make(map[string]any, len(names))
-		for _, name := range names {
-			dependent[name] = []any{property}
-		}
-		return map[string]any{"dependentRequired": dependent}
+		return when(anyOf(each(func(i int) any { return present(names[i]) })))
 	case "required_with_all":
-		return when(map[string]any{schemaKeyRequired: toAny(names)})
+		return when(allOf(each(func(i int) any { return present(names[i]) })))
 	case "required_without":
 		return when(anyOf(each(func(i int) any { return absent(names[i]) })))
 	case "required_without_all":
@@ -124,12 +129,36 @@ func conditionalSchema(property string, rule conditionalRule, goNames map[string
 	}
 }
 
-func toAny(list []string) []any {
-	out := make([]any, len(list))
-	for i := range list {
-		out[i] = list[i]
+// filled is the condition that property name holds what the validator counts as a value for a field of Go type
+// t: a non-zero number, a non-empty string or true, and for a pointer, interface, slice or map anything but null,
+// since the validator only checks those for nil (an empty JSON array or object decodes to a non-nil one). A
+// struct, an array or an unknown type is only required to be present.
+func filled(name string, t reflect.Type) map[string]any {
+	condition := map[string]any{schemaKeyRequired: []any{name}}
+	if value := nonEmptyValue(t); value != nil {
+		condition[schemaKeyProperties] = map[string]any{name: value}
 	}
-	return out
+	return condition
+}
+
+func nonEmptyValue(t reflect.Type) map[string]any {
+	if t == nil {
+		return nil
+	}
+	switch t.Kind() {
+	case reflect.Pointer, reflect.Interface, reflect.Slice, reflect.Map:
+		return map[string]any{schemaKeyNot: map[string]any{schemaKeyType: schemaTypeNull}}
+	case reflect.String:
+		return map[string]any{"minLength": 1}
+	case reflect.Bool:
+		return map[string]any{schemaKeyConst: true}
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
+		reflect.Float32, reflect.Float64:
+		return map[string]any{schemaKeyNot: map[string]any{schemaKeyConst: 0}}
+	default:
+		return nil
+	}
 }
 
 // constantFor reads a rule's text as a value of the property's type.

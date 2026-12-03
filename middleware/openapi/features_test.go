@@ -267,6 +267,15 @@ func Test_OpenAPI_OAuth2RedirectPage(t *testing.T) {
 	apptest.Expect(t, prefixed, "/docs/oauth2-redirect.html", fiber.StatusOK)
 	require.Contains(t, apptest.Body(t, apptest.Expect(t, prefixed, "/docs/swagger", fiber.StatusOK)), `data-oauth2-redirect="/docs/oauth2-redirect.html"`)
 
+	// An optional or greedy mount prefix varies per request; the redirect keeps the one the UI was served under.
+	for _, mount := range []string{"/:tenant?", "/+"} {
+		tenant := fiber.New()
+		tenant.Use(mount, New(cfg))
+		page := apptest.Body(t, apptest.Expect(t, tenant, "/acme/swagger", fiber.StatusOK))
+		require.Contains(t, page, `data-oauth2-redirect="/acme/oauth2-redirect.html"`, mount)
+		apptest.Expect(t, tenant, "/acme/oauth2-redirect.html", fiber.StatusOK)
+	}
+
 	off := fiber.New()
 	off.Use(New())
 	apptest.Expect(t, off, "/oauth2-redirect.html", fiber.StatusNotFound)

@@ -605,10 +605,29 @@ func Test_OpenAPI_LocationOnlyFieldsAreFoundInNestedStructs(t *testing.T) {
 	t.Parallel()
 	reg := newSchemaRegistry(&Config{}, dialect{})
 	require.True(t, reg.hasLocationOnlyFields(reflect.TypeFor[nestedLocationOuter]()))
-	require.False(t, reg.hasLocationOnlyFields(reflect.TypeFor[nestedLocationHolder]()), "a named struct is its own component")
+	require.True(t, reg.hasLocationOnlyFields(reflect.TypeFor[nestedLocationHolder]()), "it references a named struct's request component")
 	require.False(t, reg.hasLocationOnlyFields(reflect.TypeFor[userResponse]()))
 	require.False(t, reg.hasLocationOnlyFields(reflect.TypeFor[hiddenLocation]()), "a field the schema leaves out does not count")
 	require.False(t, reg.hasLocationOnlyFields(reflect.TypeFor[customHolder]()))
+}
+
+type bodyOrQuery struct {
+	Value string `json:"value" query:"v"`
+}
+
+func Test_OpenAPI_LocationOnlyFieldsDependOnTheBodyTag(t *testing.T) {
+	t.Parallel()
+	reg := newSchemaRegistry(&Config{}, dialect{})
+	require.False(t, reg.hasLocationOnlyFields(reflect.TypeFor[bodyOrQuery]()), "a JSON body binds the json-tagged field")
+	reg.tag = tagForm
+	require.True(t, reg.hasLocationOnlyFields(reflect.TypeFor[bodyOrQuery]()), "a form body does not, so the field is a parameter")
+
+	app := fiber.New()
+	Doc(app.Post("/json", listUsers)).Accepts(bodyOrQuery{}).Returns(fiber.StatusOK, bodyOrQuery{})
+	Doc(app.Post("/form", listUsers)).Accepts(bodyOrQuery{}, fiber.MIMEApplicationForm)
+	schemas := modelSchemas(t, modelSpec(t, app))
+	require.NotContains(t, schemas, "bodyOrQuery_request", "as JSON the body matches the response")
+	require.NotContains(t, requireMap(t, requireMap(t, schemas["bodyOrQuery_form_request"])["properties"]), "value")
 }
 
 func Test_OpenAPI_RequestComponentsAreEmittedOnlyWhenTheyDiffer(t *testing.T) {
@@ -619,7 +638,10 @@ func Test_OpenAPI_RequestComponentsAreEmittedOnlyWhenTheyDiffer(t *testing.T) {
 	Doc(app.Post("/c", listUsers)).Accepts(userRequest{}).Returns(fiber.StatusOK, userRequest{})
 	schemas := modelSchemas(t, modelSpec(t, app))
 	require.Contains(t, schemas, "nestedLocationHolder")
-	require.NotContains(t, schemas, "nestedLocationHolder_request")
+	holder := requireMap(t, schemas["nestedLocationHolder_request"])
+	items := requireMap(t, requireMap(t, holder["properties"])["items"])
+	require.Equal(t, componentRef("nestedLocationNamed_request"), items["items"], "the parent of a request component is one too")
+	require.NotContains(t, requireMap(t, requireMap(t, schemas["nestedLocationNamed_request"])["properties"]), "page")
 	require.NotContains(t, schemas, "hiddenLocation_request")
 	require.Contains(t, schemas, "userRequest_request", "a type with a query field differs as a body")
 }
@@ -937,34 +959,67 @@ func Test_OpenAPI_ConditionalRequiredRules(t *testing.T) {
 	require.NotContains(t, requireSlice(t, schema["required"]), "email")
 	rules := requireSlice(t, schema["allOf"])
 	require.Len(t, rules, 7, "the rule on a field that does not exist is left out")
-	require.Contains(t, rules, map[string]any{"dependentRequired": map[string]any{"city": []any{"street"}}})
+	// A string counts as present only when it is not empty, as the validator sees it.
+	filledString := func(name string) map[string]any {
+		return map[string]any{"required": []any{name}, "properties": map[string]any{name: map[string]any{"minLength": float64(1)}}}
+	}
+	notFilled := func(name string) map[string]any { return map[string]any{"not": filledString(name)} }
+	require.Contains(t, rules, map[string]any{"if": filledString("city"), "then": filledString("street")},
+		"required_with: an empty city does not require a street")
+	require.Contains(t, rules, map[string]any{"if": notFilled("phone"), "then": filledString("email")})
 	require.Contains(t, rules, map[string]any{
-		"if":   map[string]any{"not": map[string]any{"required": []any{"phone"}}},
-		"then": map[string]any{"required": []any{"email"}},
-	})
-	require.Contains(t, rules, map[string]any{
-		"if":   map[string]any{"required": []any{"street", "city"}},
-		"then": map[string]any{"required": []any{"zip"}},
+		"if":   map[string]any{"allOf": []any{filledString("street"), filledString("city")}},
+		"then": filledString("zip"),
 	})
 	require.Contains(t, rules, map[string]any{
 		"if": map[string]any{"allOf": []any{
 			map[string]any{"required": []any{"kind"}, "properties": map[string]any{"kind": map[string]any{"const": "business"}}},
 			map[string]any{"required": []any{"count"}, "properties": map[string]any{"count": map[string]any{"const": float64(2)}}},
 		}},
-		"then": map[string]any{"required": []any{"company"}},
+		"then": filledString("company"),
 	})
 	require.Contains(t, rules, map[string]any{
 		"if":   map[string]any{"not": map[string]any{"required": []any{"kind"}, "properties": map[string]any{"kind": map[string]any{"const": "personal"}}}},
-		"then": map[string]any{"required": []any{"reason"}},
+		"then": filledString("reason"),
 	})
 	require.Contains(t, rules, map[string]any{
-		"if":   map[string]any{"allOf": []any{map[string]any{"not": map[string]any{"required": []any{"email"}}}, map[string]any{"not": map[string]any{"required": []any{"phone"}}}}},
-		"then": map[string]any{"required": []any{"fax"}},
+		"if":   map[string]any{"allOf": []any{notFilled("email"), notFilled("phone")}},
+		"then": filledString("fax"),
 	})
 	require.Contains(t, rules, map[string]any{
 		"if":   map[string]any{"allOf": []any{map[string]any{"required": []any{"express"}, "properties": map[string]any{"express": map[string]any{"const": true}}}}},
-		"then": map[string]any{"required": []any{"rush"}},
+		"then": filledString("rush"),
 	})
+}
+
+func Test_OpenAPI_ConditionalRulesFollowGoEmptiness(t *testing.T) {
+	t.Parallel()
+	notNull := map[string]any{"not": map[string]any{"type": "null"}}
+	tests := []struct {
+		value any
+		want  map[string]any
+		name  string
+	}{
+		{name: "string", value: "", want: map[string]any{"minLength": 1}},
+		{name: "int", value: 0, want: map[string]any{"not": map[string]any{"const": 0}}},
+		{name: "uint", value: uint8(0), want: map[string]any{"not": map[string]any{"const": 0}}},
+		{name: "float", value: 0.0, want: map[string]any{"not": map[string]any{"const": 0}}},
+		{name: "bool", value: false, want: map[string]any{"const": true}},
+		{name: "pointer", value: new(string), want: notNull},
+		{name: "slice", value: []string{}, want: notNull},
+		{name: "bytes", value: []byte{}, want: notNull},
+		{name: "map", value: map[string]int{}, want: notNull},
+		{name: "struct", value: struct{}{}, want: nil},
+		{name: "array", value: [2]int{}, want: nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, tt.want, nonEmptyValue(reflect.TypeOf(tt.value)))
+		})
+	}
+	require.Nil(t, nonEmptyValue(nil))
+	require.Equal(t, map[string]any{"required": []any{"x"}}, filled("x", reflect.TypeFor[struct{}]()), "a struct only has to be present")
 }
 
 type commaModel struct {

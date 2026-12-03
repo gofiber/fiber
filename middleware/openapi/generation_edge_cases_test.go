@@ -351,6 +351,9 @@ func Test_Dialect_Capabilities(t *testing.T) {
 	both := License{Name: "MIT", URL: "https://x", Identifier: "MIT"}
 	require.Equal(t, License{Name: "MIT", Identifier: "MIT"}, newDialect("3.1.0").license(both))
 	require.Equal(t, License{Name: "MIT", URL: "https://x"}, newDialect("3.0.3").license(both))
+	urlOnly := License{Name: "MIT", URL: "https://x"}
+	require.Equal(t, urlOnly, newDialect("3.1.0").license(urlOnly), "3.1 keeps a url given without an identifier")
+	require.Equal(t, urlOnly, newDialect("3.2.0").license(urlOnly))
 }
 
 func Test_Dialect_Nullable(t *testing.T) {

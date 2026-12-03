@@ -597,7 +597,9 @@ openapi.Typed(app, fiber.MethodPost, "/users/:id", func(c fiber.Ctx, req *GetUse
 
 The route documents the fields tagged `uri`, `query`, `header` and `cookie` as
 parameters, the others as the request body (not for `GET`, `HEAD`, `TRACE`,
-`OPTIONS` and `CONNECT`), and `*User` as the success response.
+`OPTIONS` and `CONNECT`), and `*User` as the success response. The body is
+documented as JSON, or as a form or XML body when only `form` or `xml` tags
+bind it (a field tagged `json:"-" form:"name"` is a form field).
 
 - **Binding**: each field is filled only from the source it is tagged for.
   Unlike `c.Bind().All`, a field is never matched by its Go name in another
@@ -612,7 +614,10 @@ parameters, the others as the request body (not for `GET`, `HEAD`, `TRACE`,
 
 A struct used as a request body leaves out its parameter-only fields. If that
 makes it differ from the same type used as a response, the body gets its own
-component with a `_request` suffix.
+component with a `_request` suffix, and so does every struct that holds it,
+since its reference changes too. Which fields count as parameter-only depends on
+the body's media type: a field tagged `json:"value" query:"v"` is part of a JSON
+body but a parameter for a form or XML body.
 
 ### Operation id, callbacks and servers
 
@@ -1266,7 +1271,7 @@ rather than its shape.
 | `port` | an integer from 1 to 65535 |
 | `email`, `uuid`, `url`, `uri`, `ipv4`, `ipv6`, `hostname`, `base64`, RFC 3339 `datetime` | `format`, unless the `openapi` tag set one |
 | `startswith`, `endswith`, `contains`, `alpha`, `alphanum`, `numeric`, `number`, `hexadecimal`, `hexcolor`, `e164`, `ascii`, `jwt` | `pattern`; a schema holds one, so the first rule wins |
-| `required_with`, `required_with_all`, `required_without`, `required_without_all`, `required_if`, `required_unless` | `if`/`then` or `dependentRequired` entries under `allOf`, in 3.1+ documents only |
+| `required_with`, `required_with_all`, `required_without`, `required_without_all`, `required_if`, `required_unless` | `if`/`then` entries under `allOf`, in 3.1+ documents only. As in the validator, a field counts as present when it holds a value: a non-empty string, a non-zero number, `true`, or a non-null pointer, slice or map |
 
 The tag's structure is followed: rules after `dive` apply to the elements, rules
 between `keys` and `endkeys` are skipped, and after `omitempty` the rules an

@@ -707,24 +707,22 @@ func Test_Mount_StartupConcurrentWithNestedSubApp(t *testing.T) {
 	wg.Wait()
 }
 
-func Test_Name_AfterRepeatedUseNamesEveryRouteAtThePath(t *testing.T) {
+func Test_Name_AfterRepeatedUseNamesOnlyTheLatestRegistration(t *testing.T) {
 	t.Parallel()
 	app := New()
-	g := app.Group("/api", testHandlerOK)
-	g.Name("api.")
-	g.Get("/x", testHandlerOK)
-	g.Use(testHandlerOK)
-	g.Name("mw")
+	app.Use("/a", testHandlerOK).Name("first")
+	app.Get("/a/x", testHandlerOK)
+	app.Use("/a", testHandlerOK).Name("second")
 
-	named := 0
+	var names []string
 	for _, route := range app.GetRoutes() {
-		if route.Path == "/api" && route.Method == MethodGet {
-			require.Equal(t, "api.mw", route.Name)
-			named++
+		if route.Path == "/a" && route.Method == MethodGet {
+			names = append(names, route.Name)
 		}
 	}
-	require.Equal(t, 2, named, "both Use routes at the path carry the name")
-	require.Empty(t, routesFor(app, "/api/x")[MethodGet].Name, "a route at another path is not renamed")
+	require.Equal(t, []string{"first", "second"}, names, "naming the second Use leaves the first one's name alone")
+	require.Equal(t, "/a", app.GetRoute("first").Path)
+	require.Empty(t, routesFor(app, "/a/x")[MethodGet].Name, "a route at another path is not renamed")
 }
 
 func Test_AutoHead_TwinsOfRepeatedPath(t *testing.T) {

@@ -62,10 +62,13 @@ func (d dialect) hasSelf() bool { return d.since(release32) }
 // hasJSONSchemaDialect reports whether the document aligns with JSON Schema 2020-12 (3.1+).
 func (d dialect) hasJSONSchemaDialect() bool { return d.since(release31) }
 
-// license trims a License Object to what the dialect allows: identifier or url, never both.
+// license trims a License Object to what the dialect allows: identifier or url, never both. 3.1+ keeps the
+// identifier when both are set and the url when it is the only one; older versions have no identifier.
 func (d dialect) license(license License) License {
 	if d.hasJSONSchemaDialect() {
-		license.URL = ""
+		if license.Identifier != "" {
+			license.URL = ""
+		}
 	} else {
 		license.Identifier = ""
 	}

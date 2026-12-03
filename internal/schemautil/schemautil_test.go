@@ -29,7 +29,7 @@ func Test_DefaultType(t *testing.T) {
 		{"mixed enum", map[string]any{"enum": []any{1, "a"}}, "", false},
 		{"integers and numbers", map[string]any{"enum": []any{1, 2.5}}, "number", true},
 		{"json numbers", map[string]any{"enum": []json.Number{"1", "2"}}, "number", true},
-		{"nullable enum", map[string]any{"enum": []any{nil, "a"}}, "string", true},
+		{"nullable enum", map[string]any{"enum": []any{nil, "a"}}, "", false},
 		{"only null", map[string]any{"enum": []any{nil}}, "", false},
 		{"empty enum", map[string]any{"enum": []any{}}, "", false},
 		{"object enum", map[string]any{"enum": []any{map[string]any{}}}, "", false},

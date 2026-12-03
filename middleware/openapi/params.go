@@ -25,7 +25,7 @@ func expandParameterModels(models []RouteParameterModel, reg *schemaRegistry) []
 		if t.Kind() != reflect.Struct {
 			continue
 		}
-		params = appendModelFields(params, t, model.In, modelTagByLocation[model.In], reg, map[reflect.Type]bool{t: true})
+		params = appendModelFields(params, t, model.In, modelTagByLocation[model.In], model.taggedOnly, reg, map[reflect.Type]bool{t: true})
 	}
 	return params
 }
@@ -39,19 +39,28 @@ func taggedForAnotherLocation(field *reflect.StructField, tagKey string) bool {
 	return false
 }
 
+// locationOnlyKey is what the answer of hasLocationOnlyFields depends on: a field tagged both for the body and for
+// a parameter is a body field under that body tag, and a parameter-only field under another.
+type locationOnlyKey struct {
+	t   reflect.Type
+	tag string
+}
+
 // hasLocationOnlyFields reports whether the schema of a struct has a field bound only from the query, the path,
 // the headers or the cookies, which makes it describe a request body differently from a response. Fields the
-// schema leaves out (a "-" tag, an unexported field) and types with a schema of their own do not count. The answer
-// is remembered per registry, as it only depends on the type.
+// schema leaves out (a "-" tag, an unexported field) and types with a schema of their own do not count. A named
+// struct the schema references counts too: its request component differs, so the reference to it does. The answer
+// is remembered per registry, by type and body tag.
 func (reg *schemaRegistry) hasLocationOnlyFields(t reflect.Type) bool {
-	if answer, known := reg.locationOnly[t]; known {
+	key := locationOnlyKey{t: t, tag: reg.tagKey()}
+	if answer, known := reg.locationOnly[key]; known {
 		return answer
 	}
-	answer := locationOnlyIn(t, reg.tagKey(), reg, map[reflect.Type]bool{})
+	answer := locationOnlyIn(t, key.tag, reg, map[reflect.Type]bool{})
 	if reg.locationOnly == nil {
-		reg.locationOnly = make(map[reflect.Type]bool)
+		reg.locationOnly = make(map[locationOnlyKey]bool)
 	}
-	reg.locationOnly[t] = answer
+	reg.locationOnly[key] = answer
 	return answer
 }
 
@@ -72,16 +81,18 @@ func locationOnlyIn(t reflect.Type, tagKey string, reg *schemaRegistry, seen map
 		if field.Tag.Get(tagKey) == "" && taggedForAnotherLocation(&field, tagKey) {
 			return true
 		}
-		// A named struct held by a field becomes its own component with its own key; only an embedded struct
-		// and an unnamed one are written into this schema.
-		if (field.Anonymous || elem.Name() == "") && locationOnlyIn(elem, tagKey, reg, seen) {
+		// An embedded or unnamed struct is written into this schema; a named one becomes its own component,
+		// whose request variant this schema then references instead.
+		if locationOnlyIn(elem, tagKey, reg, seen) {
 			return true
 		}
 	}
 	return false
 }
 
-func appendModelFields(params []RouteParameter, t reflect.Type, in ParamLocation, tagKey string, reg *schemaRegistry, expanded map[reflect.Type]bool) []RouteParameter {
+// appendModelFields appends the parameters of struct t for location in. An untagged field is one under its Go
+// name, unless it is tagged for another location or taggedOnly is set.
+func appendModelFields(params []RouteParameter, t reflect.Type, in ParamLocation, tagKey string, taggedOnly bool, reg *schemaRegistry, expanded map[reflect.Type]bool) []RouteParameter { //nolint:revive // flag-parameter: taggedOnly is a property of the model, not control flow
 	for i := range t.NumField() {
 		field := t.Field(i)
 		name, _, _ := utils.CutByte(field.Tag.Get(tagKey), ',')
@@ -93,7 +104,7 @@ func appendModelFields(params []RouteParameter, t reflect.Type, in ParamLocation
 		if field.Anonymous && fieldType.Kind() == reflect.Struct && fieldType != timeType && name == "" {
 			if !expanded[fieldType] {
 				expanded[fieldType] = true
-				params = appendModelFields(params, fieldType, in, tagKey, reg, expanded)
+				params = appendModelFields(params, fieldType, in, tagKey, taggedOnly, reg, expanded)
 			}
 			continue
 		}
@@ -101,7 +112,7 @@ func appendModelFields(params []RouteParameter, t reflect.Type, in ParamLocation
 			continue
 		}
 		if name == "" {
-			if taggedForAnotherLocation(&field, tagKey) {
+			if taggedOnly || taggedForAnotherLocation(&field, tagKey) {
 				continue
 			}
 			name = field.Name

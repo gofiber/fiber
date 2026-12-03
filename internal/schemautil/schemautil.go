@@ -30,7 +30,8 @@ const (
 
 var jsonNumberType = reflect.TypeFor[json.Number]()
 
-// enumType names the JSON Schema type all the enum's values share; nulls are ignored.
+// enumType names the JSON Schema type all the enum's values share. An enum that allows null names none: a
+// single type would exclude the null value the enum explicitly permits.
 func enumType(values any) (string, bool) {
 	list := reflect.ValueOf(values)
 	if list.Kind() != reflect.Slice {
@@ -43,7 +44,7 @@ func enumType(values any) (string, bool) {
 			item = item.Elem()
 		}
 		if !item.IsValid() {
-			continue
+			return "", false
 		}
 		var typ string
 		switch {

@@ -35,8 +35,8 @@ type schemaRegistry struct {
 	taken map[string]reflect.Type
 	// typeSchemas and naming come from Config.TypeSchemas and Config.SchemaName.
 	typeSchemas map[reflect.Type]any
-	// locationOnly remembers hasLocationOnlyFields per type.
-	locationOnly map[reflect.Type]bool
+	// locationOnly remembers hasLocationOnlyFields per type and body tag.
+	locationOnly map[locationOnlyKey]bool
 	naming       func(reflect.Type) string
 	tag          string
 	dialect      dialect

@@ -119,6 +119,8 @@ type RouteParameter struct {
 type RouteParameterModel struct {
 	Model any           `json:"model"`
 	In    ParamLocation `json:"in"`
+	// taggedOnly expands only the fields tagged for In, as Typed binds them; Params also takes untagged fields.
+	taggedOnly bool
 }
 
 // RouteMediaType describes one media type entry of a body or response.

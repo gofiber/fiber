@@ -23,6 +23,7 @@ const (
 	schemaKeyAdditional = "additionalProperties"
 	schemaKeyRequired   = "required"
 	schemaKeyNot        = "not"
+	schemaKeyConst      = "const"
 	schemaKeyProperties = "properties"
 	locCookie           = "cookie"
 	locHeader           = "header"
