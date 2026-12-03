@@ -1304,7 +1304,7 @@ func (app *App) registerForHosts(hosts []domainMatcher, methods []string, pathRa
 		}
 	}
 
-	if hints := serveMuxHints(pathRaw); len(hints) > 0 {
+	if hints := serveMuxHints(pathRaw, slices.Contains(methods, methodUse)); len(hints) > 0 {
 		log.Warnf("[Router] route %q is written as a net/http ServeMux pattern, which Fiber matches as literal text: %s",
 			pathRaw, strings.Join(hints, "; "))
 	}
@@ -1387,7 +1387,9 @@ func (app *App) registerForHosts(hosts []domainMatcher, methods []string, pathRa
 // serveMuxHints returns how to write path as a Fiber route where it is written as a net/http ServeMux pattern, which
 // Fiber registers as literal text that then matches nothing: a method in front of the path, as in "GET /users", and
 // whole wildcard segments, "{id}", "{path...}" and "{$}". A brace in a constraint, as in "<regex(\d{3})>", is none.
-func serveMuxHints(path string) []string {
+// use reports that the path is the prefix of a middleware, which matches every path under it: dropping "{$}" alone
+// would not leave it the exact match the pattern asked for.
+func serveMuxHints(path string, use bool) []string {
 	var hints []string
 	if i := strings.IndexAny(path, " \t"); i > 0 && isMethodToken(path[:i]) {
 		if rest := strings.TrimLeft(path[i:], " \t"); strings.HasPrefix(rest, "/") {
@@ -1400,6 +1402,9 @@ func serveMuxHints(path string) []string {
 		if open == 0 && len(segment) > 2 && segment[0] == '{' && segment[len(segment)-1] == '}' {
 			name := segment[1 : len(segment)-1]
 			switch {
+			case name == "$" && use:
+				hints = append(hints,
+					`drop "{$}" and compare c.Path() in the handler: Use matches every path under its prefix`)
 			case name == "$":
 				hints = append(hints, `drop "{$}": a Fiber route matches its path exactly`)
 			case strings.HasSuffix(name, "...") && isWildcardName(strings.TrimSuffix(name, "...")):
