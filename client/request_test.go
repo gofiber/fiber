@@ -1291,6 +1291,39 @@ func Test_SetValWithStruct_Float32(t *testing.T) {
 	require.Equal(t, []string{"0.1"}, req.Param("d"))
 }
 
+func Test_SetValWithStruct_TagOption(t *testing.T) {
+	t.Parallel()
+	req := AcquireRequest()
+	defer ReleaseRequest(req)
+
+	req.SetParamsWithStruct(struct {
+		F string   `param:"f,omitempty"`
+		G string   `param:"g"`
+		S []string `param:"s,omitempty"`
+		I int      `param:"i,string"`
+	}{F: "x", G: "y", S: []string{"a", "b"}, I: 1})
+
+	// The option after the comma is not part of the name
+	require.Equal(t, []string{"x"}, req.Param("f"))
+	require.Equal(t, []string{"1"}, req.Param("i"))
+	require.Equal(t, []string{"a", "b"}, req.Param("s"))
+	require.Equal(t, []string{"y"}, req.Param("g"))
+	require.Empty(t, req.Param("f,omitempty"))
+}
+
+func Test_SetValWithStruct_EmptyTagOptionFallsBackToFieldName(t *testing.T) {
+	t.Parallel()
+	req := AcquireRequest()
+	defer ReleaseRequest(req)
+
+	req.SetParamsWithStruct(struct {
+		Field string `param:",omitempty"`
+	}{Field: "x"})
+
+	// An empty name before the comma is no tag at all: the field name wins
+	require.Equal(t, []string{"x"}, req.Param("Field"))
+}
+
 func Benchmark_SetValWithStruct(b *testing.B) {
 	type args = clientTestBStructArgs
 
