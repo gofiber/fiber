@@ -647,12 +647,22 @@ type handlerRunner struct {
 	h   fiber.Handler
 }
 
-// Run runs h on a context of app for fctx and returns the context.
+// Run runs h on a context of app for fctx and returns the context, for Release to put back once the response was
+// written back. A handler that panics leaves the bridge no context to hand Release, so Run releases it then, as the
+// defer of the handler did before the bridge ran it: a context that stays out is lost to the pool, and one the
+// timeout middleware abandoned is reclaimed only once it was released.
 func (r *handlerRunner) Run(fctx *fasthttp.RequestCtx) any {
 	ctx := r.app.AcquireCtx(fctx)
+	returned := false
+	defer func() {
+		if !returned {
+			r.app.ReleaseCtx(ctx)
+		}
+	}()
 	if err := r.h(ctx); err != nil {
 		_ = r.app.ErrorHandler(ctx, err) //nolint:errcheck // not needed
 	}
+	returned = true
 	return ctx
 }
 
