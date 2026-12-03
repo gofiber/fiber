@@ -45,6 +45,49 @@ func parseUpstream(raw string) (*url.URL, error) {
 	return u, nil
 }
 
+// escapeRawQuery percent-escapes bytes that RFC 3986 Section 3.4 does not allow
+// raw in a query string (such as spaces, control bytes, non-ASCII bytes, or a
+// stray "%" not followed by two hex digits) while keeping valid percent-escapes
+// and valid query characters untouched.
+func escapeRawQuery(raw string) string {
+	const upperHex = "0123456789ABCDEF"
+	var b []byte
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		valid := isValidRawQueryByte(c) || (c == '%' && i+2 < len(raw) && isHexDigit(raw[i+1]) && isHexDigit(raw[i+2]))
+		if valid {
+			if b != nil {
+				b = append(b, c)
+			}
+			continue
+		}
+		if b == nil {
+			b = make([]byte, 0, len(raw)+8)
+			b = append(b, raw[:i]...)
+		}
+		b = append(b, '%', upperHex[c>>4], upperHex[c&0x0f])
+	}
+	if b == nil {
+		return raw
+	}
+	return string(b)
+}
+
+// isValidRawQueryByte reports whether c is permitted raw in an RFC 3986
+// Section 3.4 query (pchar / "/" / "?", excluding "%" which is checked for
+// two following hex digits by escapeRawQuery).
+func isValidRawQueryByte(c byte) bool {
+	if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+		return true
+	}
+	switch c {
+	case '-', '.', '_', '~', '!', '$', '&', '\'', '(', ')', '*', '+', ',', ';', '=', ':', '@', '/', '?':
+		return true
+	default:
+		return false
+	}
+}
+
 // validateUpstream parses raw, enforces the scheme allowlist, and unless
 // the policy permits private addresses, resolves the hostname and
 // rejects responses that include any blocked address. Rejecting on a
@@ -135,8 +178,18 @@ const placeholderOrigin = "https://h"
 // fragment: crafted inputs like "//attacker.example/foo" or "@attacker"
 // cannot change the host the proxy connects to, and a leading "//" stays the
 // empty segment the router kept apart from "/foo" rather than being
-// collapsed into a path the router never matched.
+// collapsed into a path the router never matched. By default any query on
+// base is replaced by the client's query; use joinUpstreamPathWithPolicy with
+// allowQueryMerge=true to prepend the base query instead.
 func joinUpstreamPath(base *url.URL, requestPath string) string {
+	return joinUpstreamPathWithPolicy(base, requestPath, false)
+}
+
+// joinUpstreamPathWithPolicy behaves like joinUpstreamPath, except that when
+// allowQueryMerge is true any query configured on base is prepended to the
+// client's query with "&". An empty requestPath returns base as is (including
+// any base query).
+func joinUpstreamPathWithPolicy(base *url.URL, requestPath string, allowQueryMerge bool) string { //nolint:revive // flag-parameter: allowQueryMerge is a SecurityPolicy toggle
 	if base == nil {
 		return ""
 	}
@@ -179,12 +232,19 @@ func joinUpstreamPath(base *url.URL, requestPath string) string {
 		// configured on the upstream base so a malformed request can't
 		// silently bypass it (e.g. "http://upstream/api" + "/%zz" must stay
 		// rooted at "/api").
-		fallback := requestPath
-		if fallback[0] != '/' {
-			fallback = "/" + fallback
+		fallbackPath, fallbackQuery, _ := strings.Cut(requestPath, "?")
+		if fallbackPath == "" || fallbackPath[0] != '/' {
+			fallbackPath = "/" + fallbackPath
 		}
-		joinURLPath(&out, base, &url.URL{Path: fallback})
-		out.RawQuery = ""
+		if fallbackQuery != "" {
+			fallbackQuery = escapeRawQuery(fallbackQuery)
+		}
+		joinURLPath(&out, base, &url.URL{Path: fallbackPath})
+		if allowQueryMerge {
+			out.RawQuery = mergeUpstreamQuery(base.RawQuery, fallbackQuery)
+		} else {
+			out.RawQuery = fallbackQuery
+		}
 		out.Fragment = ""
 		return out.String()
 	}
@@ -194,9 +254,25 @@ func joinUpstreamPath(base *url.URL, requestPath string) string {
 		// rather than overwriting it with the request path alone.
 		joinURLPath(&out, base, parsed)
 	}
-	out.RawQuery = parsed.RawQuery
+	if allowQueryMerge {
+		out.RawQuery = mergeUpstreamQuery(base.RawQuery, parsed.RawQuery)
+	} else {
+		out.RawQuery = parsed.RawQuery
+	}
 	out.Fragment = parsed.Fragment
 	return out.String()
+}
+
+// mergeUpstreamQuery combines the upstream base query and the client query
+// using "&" (matching net/http/httputil.NewSingleHostReverseProxy).
+func mergeUpstreamQuery(baseQuery, clientQuery string) string {
+	if baseQuery == "" {
+		return clientQuery
+	}
+	if clientQuery == "" {
+		return baseQuery
+	}
+	return baseQuery + "&" + clientQuery
 }
 
 // joinURLPath sets out's Path and RawPath to base's path joined with target's, as net/http/httputil

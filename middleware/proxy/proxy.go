@@ -322,7 +322,7 @@ func forwardRouted(c fiber.Ctx, base *url.URL, clients ...*fasthttp.Client) erro
 	if !ok || !segmentsAsRouted(target, active) {
 		return fiber.ErrBadRequest
 	}
-	return forwardWithRealIP(c, joinUpstreamPath(base, target), active, clients...)
+	return forwardWithRealIP(c, joinUpstreamPathWithPolicy(base, target, active.AllowQueryMerge), active, clients...)
 }
 
 // urlRoundrobin is the *url.URL-typed equivalent of the legacy
@@ -361,6 +361,9 @@ func BalancerForward(servers []string, clients ...*fasthttp.Client) fiber.Handle
 		base, err := validateUpstream(s, policy, nil)
 		if err != nil {
 			panic(err)
+		}
+		if base.RawQuery != "" {
+			base.RawQuery = escapeRawQuery(base.RawQuery)
 		}
 		bases[i] = base
 	}

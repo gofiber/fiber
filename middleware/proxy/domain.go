@@ -40,6 +40,9 @@ func DomainForward(hostname, addr string, clients ...*fasthttp.Client) fiber.Han
 	if err != nil {
 		panic(err)
 	}
+	if base.RawQuery != "" {
+		base.RawQuery = escapeRawQuery(base.RawQuery)
+	}
 	// A Unicode hostname literal — entirely natural to write for a non-ASCII
 	// domain — never appears on the wire: a conforming client always sends
 	// the Punycode form (RFC 5891), so folding once here, rather than on
