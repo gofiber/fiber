@@ -81,6 +81,54 @@ func Test_HTTPHandler_FlushedHandlerReadsContextWhileLocalsChange(t *testing.T) 
 	}
 }
 
+// Test_HTTPHandler_FlushedHandlerWithContextDerivedFromCtx pins that a c.Context() derived from c, as
+// context.WithValue(c, k, v) is, does not lead the request context back to the request's user values: c reads them as
+// they are now, and those of another request once it went back to the pool. A key the locals lacked when the handler
+// started reads as nil, which go test -race checks with the loop's first read.
+func Test_HTTPHandler_FlushedHandlerWithContextDerivedFromCtx(t *testing.T) {
+	t.Parallel()
+	type ctxKey struct{}
+	for name, register := range adaptedRegistrations {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			written := make(chan struct{})
+			type reading struct{ earlier, later, derived any }
+			readings := make(chan reading, 1)
+			app := fiber.New()
+			app.Use(func(c fiber.Ctx) error {
+				c.SetContext(context.WithValue(c, ctxKey{}, "derived"))
+				c.Locals(earlierKey("a"), "v1")
+				err := c.Next() // returns once the handler flushed
+				for i := range 32 {
+					c.Locals(laterKey(i), i)
+				}
+				close(written)
+				return err
+			})
+			register(app, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, err := io.WriteString(w, "first chunk\n")
+				assert.NoError(t, err)
+				assert.NoError(t, http.NewResponseController(w).Flush())
+				for {
+					later := r.Context().Value(laterKey(0))
+					select {
+					case <-written:
+						readings <- reading{earlier: r.Context().Value(earlierKey("a")), later: later, derived: r.Context().Value(ctxKey{})}
+						return
+					default:
+					}
+				}
+			}))
+
+			resp := apptest.Do(t, app, "/stream/x")
+			require.Equal(t, fiber.StatusOK, resp.StatusCode)
+			require.Equal(t, "first chunk\n", apptest.Body(t, resp))
+			// the values of such a context are not handed on, as the request's would be read with them
+			require.Equal(t, reading{earlier: "v1"}, apptest.Recv(t, readings, 10*time.Second))
+		})
+	}
+}
+
 // Test_HTTPHandler_PathValuesAndPattern pins that each adaptation gives the handler the route's params as path values,
 // decoded as net/http decodes them, and, but for HTTPMiddleware, the route's path as the pattern.
 func Test_HTTPHandler_PathValuesAndPattern(t *testing.T) {
