@@ -4,7 +4,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/gofiber/fiber/v3"
 	"github.com/valyala/fasthttp"
 )
 
@@ -20,22 +19,21 @@ import (
 //
 // So once the bound has passed, the read deadline of the client's connection is set to that moment. The read
 // that waits fails, fasthttp's client gives the request up with fasthttp.ErrTimeout, as it does when the upstream
-// is the one that stalls, and closes the upstream connection; the server closes the client's after the answer,
-// since the rest of the body is still to come on it. Nothing is set before the bound has passed, so a ReadTimeout
-// of the app, which may end the read sooner, stays as the server armed it, and release hands the read back to it.
+// is the one that stalls, and closes the upstream connection; the answer closes the client's, see end. Nothing is
+// set before the bound has passed, so a ReadTimeout of the app, which may end the read sooner, stays as the server
+// armed it.
 type uploadBound struct {
-	timer       *time.Timer
-	fctx        *fasthttp.RequestCtx // nil once the exchange is over
-	readTimeout time.Duration        // the server's
-	mu          sync.Mutex
-	fired       bool // the deadline was set
+	timer *time.Timer
+	fctx  *fasthttp.RequestCtx
+	mu    sync.Mutex
+	over  bool // the exchange is over: expire must not touch fctx, which fasthttp may hand to another request
+	fired bool // the deadline was set
 }
 
-// holdUpload holds the read of the body of c's request to bound, the time its exchange with the upstream has
+// holdUpload holds the read of the body of fctx's request to bound, the time its exchange with the upstream has
 // from now on, until release is called. It returns nil, which release takes, for a body that is not a stream, for
 // an exchange without a bound and for a context fasthttp's server is not serving on a connection.
-func holdUpload(c fiber.Ctx, bound time.Duration) *uploadBound {
-	fctx := c.RequestCtx()
+func holdUpload(fctx *fasthttp.RequestCtx, bound time.Duration) *uploadBound {
 	// fasthttp's server numbers the requests of a connection from one, and what such a connection brings next is
 	// the body of the request being served. A context it does not serve, as one built with Init or Init2, has no
 	// number: what its connection carries is not known, and it need not have one at all. Setting a deadline on the
@@ -43,40 +41,44 @@ func holdUpload(c fiber.Ctx, bound time.Duration) *uploadBound {
 	if bound <= 0 || !fctx.Request.IsBodyStream() || fctx.ConnRequestNum() == 0 {
 		return nil
 	}
-	b := &uploadBound{fctx: fctx, readTimeout: c.App().Server().ReadTimeout}
+	b := &uploadBound{fctx: fctx}
 	b.timer = time.AfterFunc(bound, b.expire)
 	return b
 }
 
-// expire runs when the bound has passed. The lock keeps it off a context whose handler has returned, which
-// fasthttp hands to another request.
+// expire runs when the bound has passed.
 func (b *uploadBound) expire() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.fctx != nil {
+	if !b.over {
 		// fasthttp refuses the deadline once its own timeout has answered for the handler, and then closes the
 		// connection itself.
 		b.fired = b.fctx.SetReadDeadline(time.Now()) == nil
 	}
 }
 
-// release ends the hold. It has to run before the handler returns, also when the exchange panicked: expire must
-// not find the context of another request. A bound that passed gives way to the server's own deadline again, so the
-// server reads what is left of the body as it would have, instead of failing on the bound after a keep-alive answer.
+// release ends the hold once the exchange is over, so that a bound passing later sets nothing.
 func (b *uploadBound) release() {
 	if b == nil {
 		return
 	}
 	b.timer.Stop()
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.fctx != nil && b.fired {
-		var deadline time.Time // none, as without a ReadTimeout
-		if b.readTimeout > 0 {
-			// The server armed its own before it called the handler, so this one ends no sooner.
-			deadline = b.fctx.Time().Add(b.readTimeout)
-		}
-		b.fctx.SetReadDeadline(deadline) //nolint:errcheck // a connection that is gone needs no deadline
+	b.over = true
+	b.mu.Unlock()
+}
+
+// end releases the hold and, when the bound has passed, has the answer close the connection: whatever is left of the
+// body cannot be read past that deadline. It has to run before the handler returns, also when the exchange panicked,
+// and after the response is adopted, which resets it on an error.
+func (b *uploadBound) end() {
+	if b == nil {
+		return
 	}
-	b.fctx = nil
+	b.release()
+	if b.fired {
+		// Bridge: fasthttp has no way to read back or restore the deadline its server armed, which would keep the
+		// connection when the body was read whole. Once it has, set that one again here instead.
+		b.fctx.SetConnectionClose()
+	}
 }

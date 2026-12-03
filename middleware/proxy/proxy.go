@@ -305,8 +305,8 @@ func doActionBy(
 	if !deadline.IsZero() {
 		bound = time.Until(deadline)
 	}
-	hold := holdUpload(c, bound)
-	defer hold.release() // also when the exchange panics
+	hold := holdUpload(c.RequestCtx(), bound)
+	defer hold.end()
 	sent := action(cli, req, upstream, u)
 	hold.release()
 	return adoptUpstreamResponse(res, upstream, sent, connect, policy, cli.MaxResponseBodySize)

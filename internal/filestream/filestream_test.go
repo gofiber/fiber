@@ -202,7 +202,8 @@ func Test_NotModified(t *testing.T) {
 	}
 }
 
-// Test_NotModified_DoesNotAllocate pins the common 304, where nothing set ahead describes a body.
+// Test_NotModified_DoesNotAllocate pins the common 304, where nothing set ahead describes a body. Not parallel, and
+// top level: AllocsPerRun counts allocations process-wide and refuses to run under a parallel parent.
 func Test_NotModified_DoesNotAllocate(t *testing.T) {
 	var ahead fasthttp.ResponseHeader
 	ahead.Set(fasthttp.HeaderCacheControl, "private, no-store")
