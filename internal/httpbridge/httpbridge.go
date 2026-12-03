@@ -61,13 +61,15 @@ func (*disableLogger) Printf(string, ...any) {
 // reads.
 type noopConn struct {
 	remoteAddr net.Addr
+	localAddr  net.Addr        // the address net/http's server took the connection on, nil when it names none
 	ctx        context.Context //nolint:containedctx // the net/http request's, for RequestContext
 	closed     atomic.Bool
 	answered   atomic.Bool
 }
 
-func (c *noopConn) reset(ctx context.Context, remoteAddr net.Addr) {
+func (c *noopConn) reset(ctx context.Context, remoteAddr, localAddr net.Addr) {
 	c.remoteAddr = remoteAddr
+	c.localAddr = localAddr
 	c.ctx = ctx
 	c.closed.Store(false)
 	c.answered.Store(false)
@@ -108,7 +110,12 @@ func (c *noopConn) Close() error {
 	return nil
 }
 
-func (*noopConn) LocalAddr() net.Addr { return &net.TCPAddr{} }
+func (c *noopConn) LocalAddr() net.Addr {
+	if c.localAddr == nil {
+		return &net.TCPAddr{}
+	}
+	return c.localAddr
+}
 
 func (c *noopConn) RemoteAddr() net.Addr {
 	if c.remoteAddr == nil {
@@ -192,8 +199,8 @@ func (p *pooledCtx) reset() {
 	p.fctx.Request.Reset()
 	p.fctx.Response.Reset()
 	// After the values, which may still read the context as they are closed.
-	p.conn.ctx, p.conn.remoteAddr = nil, nil
-	p.tlsConn.ctx, p.tlsConn.remoteAddr = nil, nil
+	p.conn.ctx, p.conn.remoteAddr, p.conn.localAddr = nil, nil, nil
+	p.tlsConn.ctx, p.tlsConn.remoteAddr, p.tlsConn.localAddr = nil, nil, nil
 	p.tlsConn.state = tls.ConnectionState{}
 }
 
@@ -648,7 +655,12 @@ func Serve(w http.ResponseWriter, r *http.Request, app App, maxBodySize int64, r
 		return
 	}
 
-	remoteAddr, err := resolveRemoteAddr(r.RemoteAddr, r.Context().Value(http.LocalAddrContextKey))
+	// The address net/http's server took the connection on, which it leaves in the context of the request.
+	localAddr, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr)
+	if !ok {
+		localAddr = nil
+	}
+	remoteAddr, err := resolveRemoteAddr(r.RemoteAddr, localAddr)
 	if err != nil {
 		remoteAddr = nil // Fallback to nil
 	}
@@ -660,7 +672,7 @@ func Serve(w http.ResponseWriter, r *http.Request, app App, maxBodySize int64, r
 		pctx.tlsConn.state = *r.TLS
 		conn = &pctx.tlsConn
 	}
-	noop.reset(r.Context(), remoteAddr)
+	noop.reset(r.Context(), remoteAddr, localAddr)
 
 	// Init2 mirrors fasthttp's RequestCtx.Init, but with a no-op
 	// connection instead of fasthttp's fakeAddrer, whose Write panics.

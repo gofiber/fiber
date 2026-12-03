@@ -540,7 +540,7 @@ func (v *closedValue) Close() error {
 
 // Test_pooledCtx_reset pins what is left of a request on the context that goes back to the pool: nothing. Its values
 // are closed, while its response, its context and the state of its connection are still there, and then its bodies,
-// its headers, its context, its address and that state are let go of.
+// its headers, its context, its addresses and that state are let go of.
 func Test_pooledCtx_reset(t *testing.T) {
 	t.Parallel()
 	for name, overTLS := range map[string]bool{"plain": false, "over TLS": true} {
@@ -553,7 +553,10 @@ func Test_pooledCtx_reset(t *testing.T) {
 				p.tlsConn.state.ServerName = "example.com"
 				p.tlsConn.state.PeerCertificates = []*x509.Certificate{{}}
 			}
-			noop.reset(context.Background(), &net.TCPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 1234})
+			remote := &net.TCPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 1234}
+			local := &net.TCPAddr{IP: net.IPv4(192, 0, 2, 2), Port: 80}
+			noop.reset(context.Background(), remote, local)
+			require.Equal(t, local, conn.LocalAddr())
 			p.fctx.Init2(conn, disabledLogger, true)
 			value := &closedValue{fctx: &p.fctx, ctx: func() context.Context { return RequestContext(&p.fctx) }}
 			p.fctx.SetUserValue("value", value)
@@ -575,6 +578,8 @@ func Test_pooledCtx_reset(t *testing.T) {
 			require.Empty(t, p.fctx.Response.Header.Peek("X-Response"))
 			require.Nil(t, RequestContext(&p.fctx))
 			require.Nil(t, noop.remoteAddr)
+			require.Nil(t, noop.localAddr)
+			require.Equal(t, &net.TCPAddr{}, conn.LocalAddr(), "without a local address, an empty one")
 			require.Equal(t, tls.ConnectionState{}, p.tlsConn.state)
 		})
 	}
