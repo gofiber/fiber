@@ -2835,6 +2835,13 @@ func Test_Proxy_StalledUploadEndsAtTheBound(t *testing.T) {
 		"Balancer with a client of the caller's": Balancer(Config{Client: &fasthttp.LBClient{
 			Clients: []fasthttp.BalancingClient{&fasthttp.HostClient{Addr: addr}}, Timeout: timeout,
 		}}),
+		// The deadline is on the connection, so it also ends a read that reaches the upload through another stream.
+		"Balancer whose ModifyRequest wraps the upload": Balancer(Config{
+			Servers: []string{upstream}, Timeout: timeout, ModifyRequest: func(c fiber.Ctx) error {
+				c.Request().SetBodyStream(struct{ io.Reader }{c.Request().BodyStream()}, -1)
+				return nil
+			},
+		}),
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -2892,6 +2899,19 @@ func Test_Proxy_UnreadUploadClosesTheConnection(t *testing.T) {
 			require.True(t, resp.Close, "a keep-alive answer would lose the client's next request")
 		})
 	}
+}
+
+// A context fasthttp's server is not serving on a connection, as one a test or a server of the caller's builds with
+// Init, is forwarded without a hold: setting a deadline on the connection Init leaves panics, and the bound would do
+// so on its timer's goroutine, where nothing recovers it.
+func Test_Proxy_UploadHoldNeedsAServedConnection(t *testing.T) {
+	t.Parallel()
+	fctx := &fasthttp.RequestCtx{}
+	fctx.Init(&fasthttp.Request{}, nil, nil)
+	fctx.Request.SetBodyStream(strings.NewReader("upload"), -1)
+	hold := holdUpload(fctx, time.Hour)
+	t.Cleanup(func() { hold.release() })
+	require.Nil(t, hold)
 }
 
 // A body that arrives in pieces within the bound goes through as before, and no bound stays on the client's
