@@ -201,3 +201,17 @@ func Test_NotModified(t *testing.T) {
 		})
 	}
 }
+
+// Test_NotModified_DoesNotAllocate pins the common 304, where nothing set ahead describes a body.
+func Test_NotModified_DoesNotAllocate(t *testing.T) {
+	var ahead fasthttp.ResponseHeader
+	ahead.Set(fasthttp.HeaderCacheControl, "private, no-store")
+	ahead.Set(fasthttp.HeaderVary, "Cookie")
+	var resp fasthttp.Response
+	allocs := testing.AllocsPerRun(100, func() {
+		resp.Reset()
+		resp.SetStatusCode(fasthttp.StatusNotModified)
+		NotModified(&resp, &ahead)
+	})
+	require.Zero(t, allocs)
+}

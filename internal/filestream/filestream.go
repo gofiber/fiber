@@ -44,8 +44,24 @@ func NotModified(resp *fasthttp.Response, ahead *fasthttp.ResponseHeader) bool {
 	compressed := headerlist.ContainsFold(utils.UnsafeString(resp.Header.Peek(fasthttp.HeaderVary)), fasthttp.HeaderAcceptEncoding)
 	ahead.CopyTo(&resp.Header)
 	resp.SetStatusCode(fasthttp.StatusNotModified)
-	fieldname.DelSet(&resp.Header, bodyFields)
+	if describesBody(&resp.Header) {
+		fieldname.DelSet(&resp.Header, bodyFields)
+	}
 	return compressed
+}
+
+// describesBody reports whether h holds one of bodyFields. DelSet allocates even when it finds none, and a 304
+// rarely has any: the file server's own has none, so they come only from what was set ahead.
+func describesBody(h *fasthttp.ResponseHeader) bool {
+	if fieldname.HasTrailers(h) {
+		return true // DelSet looks there too
+	}
+	for k := range h.All() {
+		if fieldname.ContainsFold(bodyFields, utils.UnsafeString(k)) {
+			return true
+		}
+	}
+	return false
 }
 
 type (

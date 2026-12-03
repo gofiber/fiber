@@ -1468,7 +1468,6 @@ func (r *DefaultRes) SendFile(file string, config ...SendFile) error {
 	var ahead *fasthttp.Response
 	if len(request.Header.Peek(HeaderIfModifiedSince)) > 0 {
 		ahead = fasthttp.AcquireResponse()
-		defer fasthttp.ReleaseResponse(ahead)
 		response.Header.CopyTo(&ahead.Header)
 	}
 
@@ -1482,8 +1481,11 @@ func (r *DefaultRes) SendFile(file string, config ...SendFile) error {
 	// Get the status code which is set by fasthttp
 	fsStatus := response.StatusCode()
 
-	if fsStatus == StatusNotModified && ahead != nil && filestream.NotModified(response, &ahead.Header) {
-		r.Vary(HeaderAcceptEncoding)
+	if ahead != nil {
+		if fsStatus == StatusNotModified && filestream.NotModified(response, &ahead.Header) {
+			r.Vary(HeaderAcceptEncoding)
+		}
+		fasthttp.ReleaseResponse(ahead) // not deferred: a third defer costs SendFile its open-coded defers
 	}
 
 	// fasthttp answers a directory named without a trailing slash with a
