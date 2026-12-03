@@ -1,7 +1,6 @@
 package proxy
 
 import (
-	"io"
 	"sync"
 	"time"
 
@@ -26,7 +25,6 @@ import (
 type uploadBound struct {
 	timer *time.Timer
 	fctx  *fasthttp.RequestCtx // nil once the exchange is over
-	body  io.Reader            // kept, since fasthttp's client takes the stream off the request once it wrote it
 	mu    sync.Mutex
 	fired bool // the deadline was set
 }
@@ -38,7 +36,7 @@ func holdUpload(fctx *fasthttp.RequestCtx, bound time.Duration) *uploadBound {
 	if bound <= 0 || !fctx.Request.IsBodyStream() {
 		return nil
 	}
-	b := &uploadBound{fctx: fctx, body: fctx.RequestBodyStream()}
+	b := &uploadBound{fctx: fctx}
 	b.timer = time.AfterFunc(bound, b.expire)
 	return b
 }
@@ -56,18 +54,17 @@ func (b *uploadBound) expire() {
 }
 
 // release ends the hold. It has to run before the handler returns, also when the exchange panicked: expire must
-// not find the context of another request.
-func (b *uploadBound) release() {
+// not find the context of another request. It reports whether the bound passed with the body still on the request,
+// which fasthttp's client takes off once it wrote it: nothing read it, the server cannot read past it after the
+// deadline, and the answer has to close the connection rather than be dropped with it.
+func (b *uploadBound) release() bool {
 	if b == nil {
-		return
+		return false
 	}
 	b.timer.Stop()
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.fctx != nil && b.fired {
-		// Past the deadline only buffered bytes still read: the copy ends the body or fails the stream, and a failed
-		// stream makes the server answer with Connection: close instead of dropping the connection after the answer.
-		io.Copy(io.Discard, b.body) //nolint:errcheck // the stream keeps the error for the server
-	}
+	unread := b.fctx != nil && b.fired && b.fctx.Request.IsBodyStream()
 	b.fctx = nil
+	return unread
 }

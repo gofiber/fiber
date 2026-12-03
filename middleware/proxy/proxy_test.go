@@ -2858,12 +2858,21 @@ func Test_Proxy_UnreadUploadClosesTheConnection(t *testing.T) {
 		time.Sleep(4 * bound)
 		return nil, errors.New("upstream unreachable")
 	}
+	lbc := func() *fasthttp.LBClient {
+		return &fasthttp.LBClient{
+			Clients: []fasthttp.BalancingClient{&fasthttp.HostClient{Addr: "127.0.0.1:9", Dial: slowDial}}, Timeout: bound,
+		}
+	}
+	pipe, writer := io.Pipe() // no deadline of the client's connection reaches it
+	t.Cleanup(func() { require.NoError(t, writer.Close()) })
 	for name, handler := range map[string]fiber.Handler{
 		"DoTimeout": func(c fiber.Ctx) error {
 			return DoTimeout(c, "http://127.0.0.1:9", bound, &fasthttp.Client{Dial: slowDial})
 		},
-		"Balancer": Balancer(Config{Client: &fasthttp.LBClient{
-			Clients: []fasthttp.BalancingClient{&fasthttp.HostClient{Addr: "127.0.0.1:9", Dial: slowDial}}, Timeout: bound,
+		"Balancer": Balancer(Config{Client: lbc()}),
+		"Balancer with a body of ModifyRequest's": Balancer(Config{Client: lbc(), ModifyRequest: func(c fiber.Ctx) error {
+			c.Request().SetBodyStream(pipe, -1)
+			return nil
 		}}),
 	} {
 		t.Run(name, func(t *testing.T) {

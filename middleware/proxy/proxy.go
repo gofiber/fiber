@@ -308,7 +308,9 @@ func doActionBy(
 	hold := holdUpload(c.RequestCtx(), bound)
 	defer hold.release() // also when the exchange panics
 	sent := action(cli, req, upstream, u)
-	hold.release()
+	if unread := hold.release(); unread {
+		defer c.RequestCtx().SetConnectionClose() // deferred, since adopting resets res on an error
+	}
 	return adoptUpstreamResponse(res, upstream, sent, connect, policy, cli.MaxResponseBodySize)
 }
 

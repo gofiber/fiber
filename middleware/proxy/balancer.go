@@ -218,7 +218,9 @@ func Balancer(config ...Config) fiber.Handler {
 		hold := holdUpload(c.RequestCtx(), timeout)
 		defer hold.release() // also when the exchange panics
 		sent := lbc.Do(req, upstream)
-		hold.release()
+		if unread := hold.release(); unread {
+			defer c.RequestCtx().SetConnectionClose() // deferred, since adopting resets res on an error
+		}
 		if err := adoptUpstreamResponse(res, upstream, sent, connect, policy, streamLimit, keepHeaders...); err != nil {
 			return err
 		}
