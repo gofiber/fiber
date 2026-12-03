@@ -1961,7 +1961,9 @@ func (app *App) answerRefusedRequest(fctx *fasthttp.RequestCtx, err error) {
 		// A 405 must carry Allow (RFC 9110 §15.5.6).
 		c.Set(HeaderAllow, getOnlyAllow)
 	case errors.Is(err, fasthttp.ErrUnsupportedRequestMethod):
-		err = ErrNotImplemented
+		// A method that is not a token makes the request line malformed (RFC 9112 §3).
+		// The parser's message quotes the request, so the answer leaves it out.
+		err = ErrBadRequest
 	case hasMessagePrefix(err, unsupportedTransferCodingMarker):
 		// An unknown transfer coding is a 501, not a 400 (RFC 9112 §6.1).
 		err = ErrNotImplemented
