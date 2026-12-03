@@ -285,6 +285,36 @@ func Test_resolveRemoteAddr_FastPath(t *testing.T) {
 	})
 }
 
+// Test_appendReceived pins the block appendReceived builds: a line for each value of the field, and none for a field
+// one of whose values holds a CR or an LF, wherever it is in the value, since such a line would not read back as stored.
+func Test_appendReceived(t *testing.T) {
+	t.Parallel()
+	long := strings.Repeat("a", 70)
+	for name, tc := range map[string]struct {
+		want string
+		vals []string
+	}{
+		"no value":                {},
+		"one value":               {vals: []string{"a"}, want: "X-A: a\r\n"},
+		"an empty value":          {vals: []string{""}, want: "X-A: \r\n"},
+		"two values":              {vals: []string{"a", "b"}, want: "X-A: a\r\nX-A: b\r\n"},
+		"a long value":            {vals: []string{long}, want: "X-A: " + long + "\r\n"},
+		"an LF":                   {vals: []string{"a\nb"}},
+		"a CR":                    {vals: []string{"a\rb"}},
+		"an LF first":             {vals: []string{"\na"}},
+		"a CR last":               {vals: []string{"a\r"}},
+		"an LF far into a value":  {vals: []string{long + "\n" + long}},
+		"a CR far into a value":   {vals: []string{long + "\r" + long}},
+		"a CR in the last value":  {vals: []string{"a", "b", "c\r"}},
+		"an LF in the first of 2": {vals: []string{"a\n", "b"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, "Host: x\r\n"+tc.want, string(appendReceived([]byte("Host: x\r\n"), "X-A", tc.vals)))
+		})
+	}
+}
+
 func Test_TLSNoopConn_HandshakeIsNoop(t *testing.T) {
 	t.Parallel()
 	conn := &tlsNoopConn{state: tls.ConnectionState{ServerName: "example.com"}}
