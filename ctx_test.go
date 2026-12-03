@@ -7117,8 +7117,9 @@ func Test_SendFile_NotModifiedKeepsHeaders(t *testing.T) {
 	}
 }
 
-// A body that was on the response before SendFile answered 304 is gone with the reset, and the length, the coding
-// and the date that described it stay off the 304: it may name no others than the 200 would (RFC 9110 §8.6, §8.8.2).
+// A body that was on the response before SendFile answered 304 is gone with the reset, and the length or framing,
+// the coding and the date that described it stay off the 304: it may name no others than the 200 would (RFC 9110
+// §8.6, §8.8.2).
 func Test_SendFile_NotModifiedDropsEarlierBody(t *testing.T) {
 	t.Parallel()
 	fixture := byteRangeFixture(t)
@@ -7129,6 +7130,12 @@ func Test_SendFile_NotModifiedDropsEarlierBody(t *testing.T) {
 	app.Get("/", func(c Ctx) error {
 		c.Set(HeaderCacheControl, "private")
 		if err := c.SendFile(banner, SendFile{Compress: true}); err != nil {
+			return err
+		}
+		return c.SendFile(fixture)
+	})
+	app.Get("/stream", func(c Ctx) error {
+		if err := c.SendStream(strings.NewReader("streamed")); err != nil {
 			return err
 		}
 		return c.SendFile(fixture)
@@ -7145,6 +7152,9 @@ func Test_SendFile_NotModifiedDropsEarlierBody(t *testing.T) {
 	require.Empty(t, h.Values(HeaderContentLength), "the length of the banner")
 	require.Empty(t, h.Values(HeaderContentEncoding), "the coding of the banner")
 	require.Empty(t, h.Values(HeaderLastModified), "the date of the banner")
+
+	req = apptest.Req(MethodGet, "/stream", apptest.WithHeader(HeaderIfModifiedSince, byteRangeLastModified))
+	require.Empty(t, apptest.Expect(t, app, req, StatusNotModified).TransferEncoding, "the framing of the stream")
 }
 
 func Benchmark_Ctx_SendFile(b *testing.B) {

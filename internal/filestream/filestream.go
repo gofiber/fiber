@@ -19,9 +19,11 @@ import (
 )
 
 // bodyFields are the fields the file server writes with the body it sends, the coding among them when it sends
-// the file compressed. Found on a response whose body it took away to answer 304, they described another body.
+// the file compressed, and the chunked framing an earlier stream leaves. Found on a response whose body it took away
+// to answer 304, they described another body.
 var bodyFields = []string{
-	fasthttp.HeaderContentLength, fasthttp.HeaderContentRange, fasthttp.HeaderContentEncoding, fasthttp.HeaderLastModified,
+	fasthttp.HeaderContentLength, fasthttp.HeaderTransferEncoding, fasthttp.HeaderContentRange,
+	fasthttp.HeaderContentEncoding, fasthttp.HeaderLastModified,
 }
 
 // NotModified puts ahead, the response header as it stood before the file server ran, back on the 304 Not Modified
@@ -33,10 +35,10 @@ var bodyFields = []string{
 // (RFC 9111 §3.2): without a guard's "private, no-store" there, a MaxAge would tell the cache that it may hand out
 // the file it holds without asking again.
 //
-// The length, the range, the coding and the date of a body that was on the response before, as after an earlier
-// SendFile, are not put back with the rest. The file server writes those itself with the body it sends, and a 304
-// may name no other length and no other date than the 200 would (RFC 9110 §8.6, §8.8.2), nor have a cache label
-// the body it holds with another coding (RFC 9111 §3.2).
+// The length or framing, the range, the coding and the date of a body that was on the response before, as after
+// an earlier SendFile, are not put back with the rest. The file server writes those itself with the body it sends,
+// and a 304 may name no other length and no other date than the 200 would (RFC 9110 §8.6, §8.8.2), nor have a
+// cache label the body it holds with another coding (RFC 9111 §3.2).
 func NotModified(resp *fasthttp.Response, ahead *fasthttp.ResponseHeader) bool {
 	// Newer fasthttp keeps a Vary set ahead on the 304 (valyala/fasthttp#2617), so look for the file server's token.
 	compressed := headerlist.ContainsFold(utils.UnsafeString(resp.Header.Peek(fasthttp.HeaderVary)), fasthttp.HeaderAcceptEncoding)
