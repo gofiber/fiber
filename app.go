@@ -1449,8 +1449,8 @@ func (app *App) HandlersCount() uint32 {
 //
 // A shutdown that comes before the server serves is not lost, even one right after the go statement
 // above: it stops the Listen and Listener calls that are still starting up, and when none is running, the
-// next one. Such a call finishes its startup and then returns nil, serving at most until the
-// OnPreShutdown hooks are done.
+// next one. Such a call finishes its startup and then returns nil, or the error of a startup that
+// failed, serving at most until the OnPreShutdown hooks are done.
 //
 // Shutdown does not close keepalive connections so its recommended to set ReadTimeout to something else than 0.
 func (app *App) Shutdown() error {

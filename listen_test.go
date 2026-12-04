@@ -1745,27 +1745,31 @@ func Test_Shutdown_ServesDuringOnPreShutdown(t *testing.T) {
 	t.Parallel()
 	// begin starts the shutdown without waiting for it and sends what Shutdown returned, nil for a
 	// cancel, on done. waits tells whether the server returns only once the shutdown has finished, as
-	// with a GracefulContext: an explicit Shutdown can still be running its hooks when it returns.
+	// with a GracefulContext: an explicit Shutdown can still be running its hooks when it returns. An
+	// explicit Shutdown runs without a GracefulContext, so that no cleanup can start a second shutdown.
 	triggers := []struct {
-		begin func(f *gracefulFixture, done chan<- error)
-		name  string
-		waits bool
+		fixture func(t *testing.T) *gracefulFixture
+		begin   func(f *gracefulFixture, done chan<- error)
+		name    string
+		waits   bool
 	}{
 		{
-			name:  "GracefulContext canceled",
-			waits: true,
+			name:    "GracefulContext canceled",
+			fixture: newGracefulFixture,
+			waits:   true,
 			begin: func(f *gracefulFixture, done chan<- error) {
 				f.cancel()
 				done <- nil
 			},
 		},
 		{
-			name:  "Shutdown called",
-			begin: func(f *gracefulFixture, done chan<- error) { go func() { done <- f.app.Shutdown() }() },
+			name:    "Shutdown called",
+			fixture: newPlainFixture,
+			begin:   func(f *gracefulFixture, done chan<- error) { go func() { done <- f.app.Shutdown() }() },
 		},
 	}
 	moments := []struct {
-		beforeStart func(f *gracefulFixture, begin func())
+		beforeStart func(f *gracefulFixture, begin func(), inHook <-chan struct{})
 		afterStart  func(t *testing.T, f *gracefulFixture, begin func())
 		name        string
 	}{
@@ -1779,11 +1783,17 @@ func Test_Shutdown_ServesDuringOnPreShutdown(t *testing.T) {
 			},
 		},
 		{
-			// Serve only starts after the shutdown began, with the hook still holding it.
+			// The startup waits until the shutdown holds in OnPreShutdown, so that Serve starts only
+			// after the shutdown began. The wait is bounded: a shutdown that never gets there fails the
+			// test where it waits for the hook.
 			name: "during startup",
-			beforeStart: func(f *gracefulFixture, begin func()) {
+			beforeStart: func(f *gracefulFixture, begin func(), inHook <-chan struct{}) {
 				f.app.Hooks().OnListen(func(ListenData) error {
 					begin()
+					select {
+					case <-inHook:
+					case <-time.After(listenWait):
+					}
 					return nil
 				})
 			},
@@ -1794,11 +1804,15 @@ func Test_Shutdown_ServesDuringOnPreShutdown(t *testing.T) {
 		for _, moment := range moments {
 			t.Run(trigger.name+" "+moment.name, func(t *testing.T) {
 				t.Parallel()
-				f := newGracefulFixture(t)
+				f := trigger.fixture(t)
 				inHook := make(chan struct{})
 				release := make(chan struct{})
+				enterHook := sync.OnceFunc(func() { close(inHook) })
+				releaseHook := sync.OnceFunc(func() { close(release) })
+				// A failed assertion must not leave the shutdown held in the hook.
+				t.Cleanup(releaseHook)
 				f.app.Hooks().OnPreShutdown(func() error {
-					close(inHook)
+					enterHook()
 					<-release
 					return nil
 				})
@@ -1806,7 +1820,7 @@ func Test_Shutdown_ServesDuringOnPreShutdown(t *testing.T) {
 				begin := func() { trigger.begin(f, done) }
 
 				if moment.beforeStart != nil {
-					moment.beforeStart(f, begin)
+					moment.beforeStart(f, begin, inHook)
 				}
 				errs := f.start(listenerEntry.run)
 				if moment.afterStart != nil {
@@ -1820,7 +1834,7 @@ func Test_Shutdown_ServesDuringOnPreShutdown(t *testing.T) {
 					require.Equal(t, StatusOK, code)
 				}
 
-				close(release)
+				releaseHook()
 				if trigger.waits {
 					f.requireStopped(t, errs)
 				} else {
