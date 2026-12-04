@@ -3,6 +3,8 @@ package openapi
 import (
 	"encoding/json"
 	"maps"
+	"os"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"slices"
@@ -13,6 +15,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/gofiber/fiber/v3/middleware/limiter"
 	"github.com/gofiber/fiber/v3/middleware/requestid"
 	"github.com/stretchr/testify/require"
 )
@@ -1456,4 +1459,83 @@ func Test_OpenAPI_FirstDefaultParameterWins(t *testing.T) {
 	require.Equal(t, true, params["header:X-Tenant"]["required"])
 	require.Contains(t, params, "header:X-Extra")
 	require.Equal(t, "own", chainParams(t, modelOperation(t, spec, "/api/own", "get"))["header:X-Tenant"]["description"])
+}
+
+// exportVersions are the OpenAPI versions Test_OpenAPI_ExportDocuments writes a document for.
+var exportVersions = []string{"3.0.3", "3.1.1", "3.2.0"}
+
+// exportApp builds an app that uses most of what the middleware can document, for checking the generated
+// documents against the OpenAPI specification with an external validator (see .github/workflows/openapi.yml).
+func exportApp(version string) *fiber.App {
+	app := fiber.New(fiber.Config{RequestMethods: append(slices.Clip(fiber.DefaultMethods), "PROPFIND")})
+	app.Use(requestid.New(), limiter.New())
+	app.Use(New(Config{
+		OpenAPIVersion: version,
+		Title:          "Export API",
+		Version:        "1.0.0",
+		Summary:        "Every documented feature",
+		Contact:        &Contact{Name: "API team", Email: "api@example.com"},
+		License:        &License{Name: "MIT", Identifier: "MIT", URL: "https://opensource.org/licenses/MIT"},
+		Servers: []Server{{URL: "https://{region}.example.com", Name: "prod", Variables: map[string]ServerVariable{
+			"region": {Default: "us", Enum: []string{"us", "eu"}},
+		}}},
+		Tags:         []Tag{{Name: "users", Description: "User operations", Summary: "Users", Kind: "nav"}},
+		ExternalDocs: &ExternalDocs{URL: "https://docs.example.com"},
+		Defaults: []Defaults{{
+			PathPrefix: "/api",
+			Tags:       []string{"api"},
+			Responses:  map[int]RouteResponse{fiber.StatusNotFound: {Description: "Not found"}},
+		}},
+		PathItems: map[string]PathItem{"/api/users": {Summary: "User collection"}},
+	}))
+
+	api := app.Group("/api", chainKeyAuth())
+	Doc(api.Get("/users", listUsers)).
+		Params(ParamInQuery, modelPaging{}).
+		Returns(fiber.StatusOK, []modelUser{}).
+		ResponseHeader(fiber.StatusOK, "X-Total", "Total users", map[string]any{"type": "integer"}).
+		Tags("users")
+	Doc(api.Post("/users", listUsers).Name("createUser")).
+		Accepts(modelUser{}).
+		Returns(fiber.StatusCreated, modelUser{}).
+		ResponseLink(fiber.StatusCreated, "self", map[string]any{"operationId": "getApiUsersId"}).
+		Callback("onCreated", map[string]any{"{$request.body#/callback}": map[string]any{
+			"post": map[string]any{"responses": map[string]any{"200": map[string]any{"description": "Received"}}},
+		}})
+	Doc(api.Get("/users/:id<int;min(1)>", listUsers)).Params(ParamInPath, modelPathIDs{}).Params(ParamInHeader, modelHeaders{})
+	Doc(api.Delete("/users/:id<int>", listUsers)).Deprecated().Security()
+
+	Typed(app, fiber.MethodPost, "/typed/:id", func(_ fiber.Ctx, _ *userRequest) (*userResponse, error) { return &userResponse{}, nil }, WithStatus(fiber.StatusCreated))
+	Typed(app, fiber.MethodGet, "/search", func(_ fiber.Ctx, _ *searchRequest) (*Empty, error) { return &Empty{}, nil })
+
+	Doc(app.Get("/files/*", listUsers)).Produces(fiber.MIMEOctetStream)
+	app.Get("/items/:id?", listUsers)
+	Doc(app.Domain("tenant.example.com").Get("/tenant", listUsers)).OperationID("getTenant")
+	Doc(app.Post("/upload", listUsers)).
+		RequestBodyContent("Upload", true, map[string]RouteMediaType{fiber.MIMEMultipartForm: {Schema: map[string]any{
+			"type": "object", "properties": map[string]any{"file": map[string]any{"type": "string", "format": "binary"}},
+		}}}).
+		OperationServer(map[string]any{"url": "https://uploads.example.com", "name": "uploads"})
+	Doc(app.Get("/query", listUsers)).
+		AddParameter(RouteParameter{Name: "filter", In: ParamInQuerystring, Content: map[string]RouteMediaType{
+			fiber.MIMEApplicationForm: {Schema: map[string]any{"type": "object"}},
+		}})
+	Doc(app.Query("/search", listUsers)).RequestBody("Query payload", true, fiber.MIMEApplicationJSON)
+	app.Add([]string{"PROPFIND"}, "/dav", listUsers)
+	return app
+}
+
+func Test_OpenAPI_ExportDocuments(t *testing.T) {
+	t.Parallel()
+	dir := os.Getenv("OPENAPI_EXPORT_DIR")
+	for _, version := range exportVersions {
+		t.Run(version, func(t *testing.T) {
+			t.Parallel()
+			body := fetchSpecBody(t, exportApp(version))
+			validateOpenAPIDocument(t, body)
+			if dir != "" {
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "openapi-"+version+".json"), body, 0o600))
+			}
+		})
+	}
 }
