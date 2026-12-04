@@ -42,6 +42,7 @@ func holdUpload(fctx *fasthttp.RequestCtx, bound time.Duration) *uploadBound {
 		return nil
 	}
 	b := &uploadBound{fctx: fctx}
+	//fiberlint:ignore requestlife: end stops the timer and marks the bound over, under mu, before the handler returns
 	b.timer = time.AfterFunc(bound, b.expire)
 	return b
 }
