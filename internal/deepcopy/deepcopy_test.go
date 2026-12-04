@@ -229,3 +229,23 @@ func Test_ValueFindsACycleToAnAncestorEnteredBeforeMemoizing(t *testing.T) {
 	require.True(t, ok)
 	require.Same(t, &copied[0], &back[0], "the cycle points back to the copy, not to a second copy of the root")
 }
+
+func Test_ValueCopiesStringSlicesAndKeepsNils(t *testing.T) {
+	t.Parallel()
+	src := []string{"a"}
+	copied, ok := Value(src).([]string)
+	require.True(t, ok)
+	copied[0] = "b"
+	require.Equal(t, "a", src[0], "a []string is copied, not shared")
+
+	require.Nil(t, Value(nil))
+
+	type names []string
+	empty, ok := Value(names{}).(names)
+	require.True(t, ok)
+	require.NotNil(t, empty, "an empty slice stays empty, not nil")
+	require.Empty(t, empty)
+
+	withNil := []any{nil, 1}
+	require.Equal(t, withNil, Value(withNil), "a nil interface element is kept")
+}

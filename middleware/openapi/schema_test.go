@@ -1038,3 +1038,64 @@ func Test_OpenAPI_TagValueCommaLimitation(t *testing.T) {
 	require.Equal(t, "Old", prop("flagged")["description"])
 	require.Equal(t, true, prop("flagged")["deprecated"])
 }
+
+type validateEdgeModel struct {
+	Any   any      `json:"any" validate:"min=1"`
+	Data  []byte   `json:"data" validate:"gt=3,lt=10"`
+	Text  string   `json:"text,string" validate:"max=5"`
+	Tags  []string `json:"tags" validate:"eq=1"`
+	Ratio float64  `json:"ratio" validate:"gt=1,min=abc,max=NaN"`
+	Count int      `json:"count" validate:"gt=abc,alpha"`
+	Flag  bool     `json:"flag" validate:"min=1"`
+}
+
+func Test_OpenAPI_ValidateRulesSkipWhatDoesNotApply(t *testing.T) {
+	t.Parallel()
+	props := requireProps(t, SchemaOf(validateEdgeModel{}))
+	require.NotContains(t, props["any"], "minLength", "a value without a type takes no bound")
+	data := requireMap(t, props["data"])
+	require.EqualValues(t, 8, data["minLength"], "gt=3 bytes is at least 4 bytes, 8 base64 characters")
+	require.EqualValues(t, 12, data["maxLength"], "lt=10 bytes is at most 9 bytes, 12 base64 characters")
+	require.EqualValues(t, 5, requireMap(t, props["text"])["maxLength"], "a ,string option on a string changes nothing")
+	require.NotContains(t, props["tags"], "enum", "eq on a list is not a one-value enum")
+	ratio := requireMap(t, props["ratio"])
+	for _, key := range []string{"minimum", "maximum", "exclusiveMinimum"} {
+		require.NotContains(t, ratio, key, "a float has no inclusive form of gt, and abc or NaN is no bound")
+	}
+	count := requireMap(t, props["count"])
+	require.NotContains(t, count, "minimum", "gt=abc is no bound")
+	require.NotContains(t, count, "pattern", "a pattern only applies to a string")
+	require.NotContains(t, props["flag"], "minimum", "a boolean has no bounds")
+}
+
+type conditionalEdgeModel struct {
+	A     string  `json:"a,omitempty" validate:"required_if=B"`
+	B     string  `json:"b,omitempty" validate:"required_with="`
+	C     string  `json:"c,omitempty" validate:"required_without=A B"`
+	D     string  `json:"d,omitempty" validate:"required_with_all=A"`
+	E     string  `json:"e,omitempty" validate:"required_if=Price 1.5"`
+	Price float64 `json:"price"`
+}
+
+func Test_OpenAPI_ConditionalRulesEdgeCases(t *testing.T) {
+	t.Parallel()
+	spec := rfSpec(t, func(app *fiber.App) { Doc(app.Post("/c", listUsers)).Accepts(conditionalEdgeModel{}) })
+	rules := requireSlice(t, requireMap(t, modelSchemas(t, spec)["conditionalEdgeModel"])["allOf"])
+	require.Len(t, rules, 3, "a rule missing its value or naming no field is left out")
+	filledString := func(name string) map[string]any {
+		return map[string]any{"required": []any{name}, "properties": map[string]any{name: map[string]any{"minLength": float64(1)}}}
+	}
+	require.Contains(t, rules, map[string]any{
+		"if":   map[string]any{"anyOf": []any{map[string]any{"not": filledString("a")}, map[string]any{"not": filledString("b")}}},
+		"then": filledString("c"),
+	})
+	require.Contains(t, rules, map[string]any{"if": filledString("a"), "then": filledString("d")}, "one field needs no allOf")
+	require.Contains(t, rules, map[string]any{
+		"if": map[string]any{"allOf": []any{
+			map[string]any{"required": []any{"price"}, "properties": map[string]any{"price": map[string]any{"const": 1.5}}},
+		}},
+		"then": filledString("e"),
+	})
+	require.Equal(t, "1", constantFor("not a schema", "1"))
+	require.Equal(t, "x", constantFor(map[string]any{"type": "number"}, "x"), "text that is no number stays text")
+}

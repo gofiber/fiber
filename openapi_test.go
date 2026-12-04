@@ -945,3 +945,20 @@ func Test_GetRoute_RacesWithDocHelpers(t *testing.T) {
 	close(stop)
 	apptest.Recv(t, done, 10*time.Second, "the annotating goroutine did not stop")
 }
+
+func Test_Annotation_InternalGuards(t *testing.T) {
+	t.Parallel()
+	app := New()
+	app.Get("/a", testHandlerOK)
+	revision := app.RoutesRevision()
+	app.applyToCursor(nil, nil)
+	require.Equal(t, revision, app.RoutesRevision(), "no change, no new revision")
+
+	route := app.stack[app.methodInt(MethodGet)][0]
+	app.mutex.Lock()
+	app.indexRouteLocked(route.id, route)
+	app.indexRouteLocked(route.id, route)
+	entries := len(app.regEntries[route.id])
+	app.mutex.Unlock()
+	require.Equal(t, 1, entries, "indexing the same entry twice records it once")
+}

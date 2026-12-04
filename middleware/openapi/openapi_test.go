@@ -2192,3 +2192,28 @@ func Test_exampleObjects(t *testing.T) {
 		"fiber":    map[string]any{"description": "d", "value": 1},
 	}, got)
 }
+
+func Test_OpenAPI_UIPageFallbacks(t *testing.T) {
+	t.Parallel()
+	cfg := configDefault()
+	cfg.UI = "bogus"
+	_, err := buildUIPage("/openapi.json", "", &cfg, nil)
+	require.ErrorContains(t, err, `unknown UI "bogus"`)
+
+	cfg = configDefault()
+	page, err := buildSwaggerUIPage("/openapi.json", "", &cfg, nil)
+	require.NoError(t, err, "a nil encoder falls back to encoding/json")
+	require.Contains(t, string(page), `data-url="/openapi.json"`)
+
+	page, err = buildSwaggerUIPage("/openapi.json", "", &cfg, func(any) ([]byte, error) { return []byte("null"), nil })
+	require.NoError(t, err)
+	require.Contains(t, string(page), `data-swagger-options='{}'`, "options that encode to null become an empty object")
+}
+
+func Test_OpenAPI_GenerateReportsAnUndecodableDocument(t *testing.T) {
+	t.Parallel()
+	app := fiber.New(fiber.Config{JSONEncoder: func(any) ([]byte, error) { return []byte("not json"), nil }})
+	app.Get("/a", omOK)
+	_, err := Generate(app, Config{Transform: func(map[string]any) error { return nil }})
+	require.ErrorContains(t, err, "decode spec for Transform")
+}

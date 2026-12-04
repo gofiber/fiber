@@ -783,3 +783,42 @@ func Test_RemoveRoute_HandlerCountPerUseRegistration(t *testing.T) {
 	app.RemoveRoute("/x")
 	require.Equal(t, uint32(1), app.HandlersCount())
 }
+
+func Test_Name_EdgeCases(t *testing.T) {
+	t.Parallel()
+	t.Run("a chain with no route yet names nothing", func(t *testing.T) {
+		t.Parallel()
+		app := New()
+		app.Get("/a", testHandlerOK)
+		app.RouteChain("/b").Name("x")
+		require.Empty(t, app.GetRoute("x").Path)
+		require.Empty(t, routesFor(app, "/a")[MethodGet].Name, "the app's latest route is not renamed either")
+	})
+
+	t.Run("an app without HEAD names its GET route", func(t *testing.T) {
+		t.Parallel()
+		app := New(Config{RequestMethods: []string{MethodGet}})
+		app.Get("/a", testHandlerOK).Name("a")
+		require.Equal(t, "/a", app.GetRoute("a").Path)
+	})
+
+	t.Run("an app without routes has an empty index", func(t *testing.T) {
+		t.Parallel()
+		app := New()
+		require.Empty(t, app.GetRoute("x").Path)
+		index := app.namedRoutes.Load()
+		require.NotNil(t, index.small, "an empty small index still answers by scanning")
+		require.Empty(t, index.small)
+	})
+
+	t.Run("the index is reused at the same revision", func(t *testing.T) {
+		t.Parallel()
+		app := New()
+		app.Get("/a", testHandlerOK).Name("a")
+		app.mutex.Lock()
+		first := app.indexNamedRoutesLocked()
+		second := app.indexNamedRoutesLocked()
+		app.mutex.Unlock()
+		require.Same(t, first, second)
+	})
+}

@@ -757,3 +757,19 @@ func Test_Route_OperationIDCallbackAndServer(t *testing.T) {
 	named := app.GetRoute("upload")
 	require.Equal(t, "uploadFile", OperationOf(&named).OperationID)
 }
+
+func Test_DocHelpers_EdgeCases(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	require.PanicsWithValue(t, "ResponseLink: link name is required", func() { Doc(app.Get("/p", omOK)).ResponseLink(fiber.StatusOK, " ", nil) })
+
+	Doc(app.Get("/l", omOK)).ResponseLink(fiber.StatusOK, "self", nil).
+		Response(fiber.StatusCreated, "Created", " ", "", fiber.MIMEApplicationJSON, fiber.MIMEApplicationJSON)
+	op := opFor(t, app, fiber.MethodGet, "/l")
+	require.Equal(t, map[string]any{}, op.Responses["200"].Links["self"], "a link without fields is an empty Link Object")
+	require.Equal(t, []string{fiber.MIMEApplicationJSON}, op.Responses["201"].MediaTypes, "blank and repeated media types are dropped")
+
+	Doc(app.Get("/blank", omOK)).Response(fiber.StatusOK, "OK", " ")
+	require.Nil(t, opFor(t, app, fiber.MethodGet, "/blank").Responses["200"].MediaTypes)
+	require.Nil(t, OperationOf(nil))
+}

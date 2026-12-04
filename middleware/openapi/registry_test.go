@@ -6,6 +6,7 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -931,4 +932,150 @@ func Benchmark_OpenAPI_PassThrough(b *testing.B) {
 			}
 		})
 	}
+}
+
+type TypedPage struct {
+	Skip string `query:"-"`
+	Page int    `query:"page"`
+}
+
+type TypedAuth struct {
+	Token string `header:"X-Token"`
+}
+
+type typedEmbeddedRequest struct {
+	*TypedAuth
+	Name string `json:"name"`
+	TypedPage
+}
+
+func Test_OpenAPI_TypedBindsEmbeddedStructs(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	Typed(app, fiber.MethodPost, "/e", func(_ fiber.Ctx, req *typedEmbeddedRequest) (*strictEcho, error) {
+		echo := &strictEcho{Name: req.Name, Page: req.Page, Plain: req.Skip}
+		if req.TypedAuth != nil {
+			echo.Token = req.Token
+		}
+		return echo, nil
+	})
+	send := func(req *http.Request) *strictEcho {
+		var got strictEcho
+		require.NoError(t, json.Unmarshal(apptest.BodyBytes(t, apptest.Expect(t, app, req, fiber.StatusOK)), &got))
+		return &got
+	}
+
+	req := rfJSONPost("/e?page=2&Skip=q", `{"name":"ann","Page":9,"Token":"forged"}`)
+	req.Header.Set("X-Token", "tok")
+	require.Equal(t, &strictEcho{Name: "ann", Page: 2, Token: "tok"}, send(req), "embedded parameters come from their sources only")
+	require.Equal(t, &strictEcho{Name: "bob"}, send(rfJSONPost("/e", `{"name":"bob"}`)), "a nil embedded pointer is fine")
+}
+
+type typedBadInput struct {
+	ID      int `uri:"id"`
+	Page    int `query:"page"`
+	Count   int `header:"X-Count"`
+	Session int `cookie:"session"`
+}
+
+type rejectingValidator struct{}
+
+func (rejectingValidator) Validate(any) error { return errors.New("rejected") }
+
+func Test_OpenAPI_TypedRejectsWhatDoesNotBind(t *testing.T) {
+	t.Parallel()
+	ok := func(_ fiber.Ctx, _ *typedBadInput) (*Empty, error) { return &Empty{}, nil }
+	app := fiber.New()
+	Typed(app, fiber.MethodGet, "/b/:id", ok)
+	Typed(app, fiber.MethodPost, "/body", echoStrict)
+	Typed(app, fiber.MethodPost, "/scalar", func(_ fiber.Ctx, _ *string) (*Empty, error) { return &Empty{}, nil })
+
+	header := func(name, value string) *http.Request {
+		req := httptest.NewRequest(fiber.MethodGet, "/b/1", http.NoBody)
+		req.Header.Set(name, value)
+		return req
+	}
+	for name, req := range map[string]*http.Request{
+		"path":   httptest.NewRequest(fiber.MethodGet, "/b/abc", http.NoBody),
+		"query":  httptest.NewRequest(fiber.MethodGet, "/b/1?page=x", http.NoBody),
+		"header": header("X-Count", "x"),
+		"cookie": header(fiber.HeaderCookie, "session=x"),
+	} {
+		resp := apptest.Expect(t, app, req, fiber.StatusBadRequest)
+		require.Contains(t, apptest.Body(t, resp), "Bad request", name)
+	}
+	apptest.Expect(t, app, httptest.NewRequest(fiber.MethodGet, "/b/1?page=2", http.NoBody), fiber.StatusNoContent)
+
+	plain := httptest.NewRequest(fiber.MethodPost, "/body", strings.NewReader("x"))
+	plain.Header.Set(fiber.HeaderContentType, "application/x-unknown")
+	resp := apptest.Do(t, app, plain)
+	require.NotEqual(t, fiber.StatusOK, resp.StatusCode, "a body the binder cannot read is refused")
+
+	// A non-struct request binds nothing.
+	apptest.Expect(t, app, httptest.NewRequest(fiber.MethodPost, "/scalar", http.NoBody), fiber.StatusNoContent)
+
+	strict := fiber.New(fiber.Config{StructValidator: rejectingValidator{}})
+	Typed(strict, fiber.MethodGet, "/b/:id", ok)
+	require.Contains(t, apptest.Body(t, apptest.Expect(t, strict, "/b/1", fiber.StatusBadRequest)), "rejected")
+}
+
+func Test_OpenAPI_TypedBadRequestKeepsFiberErrors(t *testing.T) {
+	t.Parallel()
+	require.Equal(t, fiber.ErrUnprocessableEntity, typedBadRequest(fiber.ErrUnprocessableEntity))
+	var fiberErr *fiber.Error
+	require.ErrorAs(t, typedBadRequest(errors.New("bad")), &fiberErr)
+	require.Equal(t, fiber.StatusBadRequest, fiberErr.Code)
+}
+
+type TypedLeaf struct {
+	X string `query:"x"`
+}
+
+type TypedMid struct{ TypedLeaf }
+
+type TypedOther struct{ TypedLeaf }
+
+type typedDiamond struct {
+	TypedMid
+	TypedOther
+}
+
+func Test_OpenAPI_TypedFieldWalkVisitsEachTypeOnce(t *testing.T) {
+	t.Parallel()
+	require.True(t, hasTaggedField(reflect.TypeFor[typedDiamond](), "query"))
+	require.False(t, hasTaggedField(reflect.TypeFor[typedDiamond](), "header"), "a struct reached twice is searched once")
+	require.False(t, hasTaggedField(reflect.TypeFor[int](), "query"))
+	for _, method := range []string{fiber.MethodGet, fiber.MethodHead, fiber.MethodTrace, fiber.MethodOptions, fiber.MethodConnect} {
+		require.True(t, isBodylessMethod(method), method)
+	}
+	require.False(t, isBodylessMethod(fiber.MethodPatch))
+}
+
+type notAProvider struct {
+	Name string `json:"name"`
+}
+
+func Test_OpenAPI_CustomSchemaFallbacks(t *testing.T) {
+	t.Parallel()
+	reg := newSchemaRegistry(&Config{}, dialect{})
+	require.Empty(t, customSchema(reflect.TypeFor[notAProvider](), nil, reg), "a type that describes nothing")
+	require.Empty(t, schemaMap("text"))
+	require.Equal(t, true, schemaValue(true, nil, reg))
+	require.Nil(t, schemaValue(nil, nil, reg))
+	require.Equal(t, "x", schemaValue("x", nil, reg))
+	require.Equal(t, map[string]any{"type": "string"}, schemaValue(reflect.TypeFor[string](), nil, reg))
+	require.Empty(t, typeSchemaOrAny(reflect.TypeFor[func()](), nil, reg), "a type without a schema stands for any value")
+
+	resolved := resolveSchemaModels(map[string]any{"items": notAProvider{}}, nil, reg)
+	require.Equal(t, componentRef("notAProvider"), resolved["items"])
+
+	_, isList := listOf(42)
+	require.False(t, isList)
+	_, isList = listOf(nil)
+	require.False(t, isList)
+
+	plain := map[string]any{"propertyName": "kind"}
+	require.Equal(t, plain, resolveDiscriminator(plain, nil, reg), "no mapping to resolve")
+	unresolvable := resolveDiscriminator(map[string]any{"propertyName": "kind", "mapping": map[string]any{"a": 42}}, nil, reg)
+	require.NotContains(t, unresolvable, "mapping", "a mapping that names no component is dropped")
 }
