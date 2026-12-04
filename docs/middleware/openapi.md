@@ -632,7 +632,7 @@ suffix. `Callback` documents a callback by name with a Callback Object, and
 `OperationServer` adds a Server Object (a map with a `url`) to the operation,
 replacing the servers the document or a [`Domain` router](#domain-routers) would
 give it; a route with servers of its own is not widened by another host that
-shares its path.
+shares its path. Its `name` is written for 3.2 only, as for `Servers`.
 
 ```go
 openapi.Doc(app.Post("/files", upload)).

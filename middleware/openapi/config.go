@@ -82,7 +82,8 @@ type PathItem struct {
 	Summary string
 	// Description describes the path.
 	Description string
-	// Parameters apply to every operation of the path.
+	// Parameters apply to every operation of the path. In a 3.2 document, a query parameter that conflicts with an
+	// operation's querystring parameter moves from the path item into the path's other operations.
 	Parameters []RouteParameter
 }
 
