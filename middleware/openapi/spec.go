@@ -618,31 +618,40 @@ func (b *specBuilder) buildOperation(r *fiber.Route, facts *routeFacts, variant 
 	if facts.chain != 0 {
 		applyMiddlewareResponses(responses, r.Method, facts.chain, cfg, b.reg)
 	}
+	added := false
 	if facts.badRequest {
 		if _, ok := responses["400"]; !ok {
 			responses["400"] = errorResponse("Bad Request", cfg, b.reg)
+			added = true
 		}
 	}
 	for key, resp := range convertRouteResponses(facts.defaultResponses, facts.respType, b.reg) {
 		if _, ok := responses[key]; !ok {
 			responses[key] = resp
+			added = true
 		}
+	}
+	// The responses middleware writes won above; a second pass only gives the ones added since the headers
+	// middleware sets on every response, as it adds no status already present and keeps the headers declared.
+	if added && facts.chain != 0 {
+		applyMiddlewareResponses(responses, r.Method, facts.chain, cfg, b.reg)
 	}
 	applyErrorSchema(responses, doc.Responses, cfg, b.reg)
 
 	servers := domainServers(facts.host)
 	if len(doc.Servers) > 0 {
-		servers = serversFromMaps(doc.Servers)
+		servers = serversFromMaps(doc.Servers, b.dialect.hasServerName())
 	}
 
-	b.reg.request = true
-	reqBody := buildRequestBody(doc.RequestBody, facts.bodyType, b.reg)
-	b.reg.request = false
-	if reqBody == nil && facts.ownConsumes != "" {
-		reqBody = &requestBody{Content: map[string]map[string]any{facts.ownConsumes: {}}}
-	}
-	if r.Method == fiber.MethodTrace || (!cfg.DocumentGetBodies && (r.Method == fiber.MethodGet || r.Method == fiber.MethodHead)) {
-		reqBody = nil
+	// A body that is not documented must not publish the schemas it would use either.
+	var reqBody *requestBody
+	if r.Method != fiber.MethodTrace && (cfg.DocumentGetBodies || (r.Method != fiber.MethodGet && r.Method != fiber.MethodHead)) {
+		b.reg.request = true
+		reqBody = buildRequestBody(doc.RequestBody, facts.bodyType, b.reg)
+		b.reg.request = false
+		if reqBody == nil && facts.ownConsumes != "" {
+			reqBody = &requestBody{Content: map[string]map[string]any{facts.ownConsumes: {}}}
+		}
 	}
 
 	return operation{
@@ -663,8 +672,9 @@ func (b *specBuilder) buildOperation(r *fiber.Route, facts *routeFacts, variant 
 	}
 }
 
-// serversFromMaps reads the Server Objects of Operation.Servers, skipping one that is not a Server Object.
-func serversFromMaps(objects []map[string]any) []Server {
+// serversFromMaps reads the Server Objects of Operation.Servers, skipping one that is not a Server Object. The name
+// field is kept only when allowName is set, as Config.Servers does for the dialect.
+func serversFromMaps(objects []map[string]any, allowName bool) []Server { //nolint:revive // flag-parameter: allowName is a property of the dialect, not control flow
 	servers := make([]Server, 0, len(objects))
 	for _, object := range objects {
 		data, err := json.Marshal(object)
@@ -673,6 +683,9 @@ func serversFromMaps(objects []map[string]any) []Server {
 		}
 		var server Server
 		if json.Unmarshal(data, &server) == nil && server.URL != "" {
+			if !allowName {
+				server.Name = ""
+			}
 			servers = append(servers, server)
 		}
 	}
@@ -740,9 +753,37 @@ func (b *specBuilder) pathExtras() map[string]pathExtra {
 		extra := extras[path]
 		extra.summary, extra.description = item.Summary, item.Description
 		extra.parameters = mergeRouteParameters(nil, make(map[parameterKey]int), declared, b.reg)
+		if b.dialect.hasQuerystringLocation() {
+			extra.parameters = b.settlePathItem(path, extra)
+		}
 		extras[path] = extra
 	}
 	return extras
+}
+
+// settlePathItem applies settlePathQuerystring to the operations of path, custom methods included, and returns the
+// Path Item's parameters.
+func (b *specBuilder) settlePathItem(path string, extra pathExtra) []parameter {
+	operations := b.paths[path]
+	keys := sortedKeys(operations)
+	customs := sortedKeys(extra.additional)
+	ops := make([]*operation, 0, len(keys)+len(customs))
+	for _, key := range keys {
+		op := operations[key]
+		ops = append(ops, &op)
+	}
+	for _, key := range customs {
+		op := extra.additional[key]
+		ops = append(ops, &op)
+	}
+	shared := settlePathQuerystring(extra.parameters, ops)
+	for i, key := range keys {
+		operations[key] = *ops[i]
+	}
+	for i, key := range customs {
+		extra.additional[key] = *ops[len(keys)+i]
+	}
+	return shared
 }
 
 func (b *specBuilder) document() openAPISpec {
@@ -908,7 +949,7 @@ func contentEntry(mt *RouteMediaType, reg *schemaRegistry) map[string]any {
 			entry["schema"] = map[string]any{schemaKeyType: schemaTypeArray, schemaKeyItems: item}
 		}
 	}
-	if ex := exampleObjects(mt.Examples); len(ex) > 0 {
+	if ex := reg.exampleObjects(mt.Examples); len(ex) > 0 {
 		entry["examples"] = ex
 	} else if mt.Example != nil {
 		entry["example"] = mt.Example
@@ -916,14 +957,25 @@ func contentEntry(mt *RouteMediaType, reg *schemaRegistry) map[string]any {
 	return entry
 }
 
-// exampleObjects makes every entry of an examples map an Example Object, wrapping bare values.
+// exampleObjects makes every entry of an examples map an Example Object of the document's dialect, wrapping bare values.
+func (reg *schemaRegistry) exampleObjects(examples map[string]any) map[string]any {
+	return exampleObjectsOf(examples, reg != nil && reg.dialect.since(release32))
+}
+
+// exampleObjects makes every entry of an examples map an OpenAPI 3.0 or 3.1 Example Object, wrapping bare values.
 func exampleObjects(examples map[string]any) map[string]any {
+	return exampleObjectsOf(examples, false)
+}
+
+// exampleObjectsOf makes every entry of an examples map an Example Object, wrapping bare values; dataValues accepts
+// the dataValue and serializedValue fields of OpenAPI 3.2.
+func exampleObjectsOf(examples map[string]any, dataValues bool) map[string]any { //nolint:revive // flag-parameter: dataValues is a property of the dialect, not control flow
 	if len(examples) == 0 {
 		return nil
 	}
 	out := make(map[string]any, len(examples))
 	for name, example := range examples {
-		if object, ok := schemautil.AsMap(example); ok && isExampleObject(object) {
+		if object, ok := schemautil.AsMap(example); ok && isExampleObject(object, dataValues) {
 			out[name] = maps.Clone(object)
 			continue
 		}
@@ -932,11 +984,16 @@ func exampleObjects(examples map[string]any) map[string]any {
 	return out
 }
 
-func isExampleObject(object map[string]any) bool {
+func isExampleObject(object map[string]any, dataValues bool) bool { //nolint:revive // flag-parameter: dataValues is a property of the dialect, not control flow
 	hasContent := false
 	for key := range object {
 		switch key {
 		case "value", "externalValue", schemaKeyRef:
+			hasContent = true
+		case "dataValue", "serializedValue":
+			if !dataValues {
+				return false
+			}
 			hasContent = true
 		case "summary", "description":
 		default:

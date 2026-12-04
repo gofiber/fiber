@@ -3,6 +3,7 @@ package openapi
 import (
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -330,6 +331,7 @@ func resolveRoute(r *fiber.Route, covering []coveringMiddleware, policy *routePo
 // sets something wins, and what the route declares itself always wins over every entry.
 func applyDefaults(facts *routeFacts, r *fiber.Route, policy *routePolicy) {
 	tagged := false
+	earlier := 0 // the parameters of the previous entries are facts.defaultParams[:earlier]
 	for i := range policy.defaults {
 		d := &policy.defaults[i]
 		if !coversRoute(d.PathPrefix, r.Path, policy.equal) {
@@ -342,7 +344,8 @@ func applyDefaults(facts *routeFacts, r *fiber.Route, policy *routePolicy) {
 			security := d.Security
 			facts.defaultSecurity = &security
 		}
-		facts.defaultParams = append(facts.defaultParams, d.Parameters...)
+		facts.defaultParams = appendDefaultParams(facts.defaultParams, d.Parameters, earlier)
+		earlier = len(facts.defaultParams)
 		for status, resp := range d.Responses {
 			key := keyDefault
 			if status != 0 {
@@ -360,6 +363,20 @@ func applyDefaults(facts *routeFacts, r *fiber.Route, policy *routePolicy) {
 			facts.defaultResponses[key] = resp
 		}
 	}
+}
+
+// appendDefaultParams appends the parameters of a Defaults entry to params, except one whose location and name a
+// previous entry, params[:earlier], already sets. Within one entry a later parameter still replaces an earlier one.
+func appendDefaultParams(params, entry []RouteParameter, earlier int) []RouteParameter {
+	for i := range entry {
+		key := parameterKey{effectiveLocation(entry[i].In), entry[i].Name}
+		if !slices.ContainsFunc(params[:earlier], func(p RouteParameter) bool {
+			return parameterKey{effectiveLocation(p.In), p.Name} == key
+		}) {
+			params = append(params, entry[i])
+		}
+	}
+	return params
 }
 
 // effectiveHost combines the host patterns a route is behind, innermost first, into the one pattern a

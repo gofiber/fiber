@@ -2,13 +2,18 @@ package openapi
 
 import (
 	"encoding/json"
+	"maps"
 	"regexp"
+	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/gofiber/fiber/v3/middleware/requestid"
 	"github.com/stretchr/testify/require"
 )
 
@@ -816,146 +821,223 @@ var validParameterLocations = map[string]struct{}{
 
 var pathTemplateRe = regexp.MustCompile(`\{([^}]+)\}`)
 
-func validateOpenAPIDocument(t *testing.T, raw []byte) {
-	t.Helper()
+func validateOpenAPIDocument(tb testing.TB, raw []byte) {
+	tb.Helper()
 	var doc map[string]any
-	require.NoError(t, json.Unmarshal(raw, &doc))
+	require.NoError(tb, json.Unmarshal(raw, &doc))
 
 	version, ok := doc["openapi"].(string)
-	require.True(t, ok, "openapi version must be a string")
-	_, supported := parseVersion(version)
-	require.True(t, supported, "unsupported openapi version %q", version)
+	require.True(tb, ok, "openapi version must be a string")
+	minor, supported := parseVersion(version)
+	require.True(tb, supported, "unsupported openapi version %q", version)
+	v := docValidator{minor: minor}
 	info, ok := doc["info"].(map[string]any)
-	require.True(t, ok, "info must be an object")
+	require.True(tb, ok, "info must be an object")
 	title, ok := info["title"].(string)
-	require.True(t, ok && title != "", "info.title must be a non-empty string")
+	require.True(tb, ok && title != "", "info.title must be a non-empty string")
 	infoVersion, ok := info["version"].(string)
-	require.True(t, ok && infoVersion != "", "info.version must be a non-empty string")
-	securitySchemes := documentSecuritySchemes(t, doc)
-	validateSecurityRequirements(t, doc["security"], securitySchemes, "document")
+	require.True(tb, ok && infoVersion != "", "info.version must be a non-empty string")
+	v.servers(tb, doc["servers"], "document")
+	v.securitySchemes = documentSecuritySchemes(tb, doc)
+	validateSecurityRequirements(tb, doc["security"], v.securitySchemes, "document")
 	paths, ok := doc["paths"].(map[string]any)
-	require.True(t, ok, "paths must be an object")
+	require.True(tb, ok, "paths must be an object")
 
-	operationIDs := make(map[string]struct{})
+	v.operationIDs = make(map[string]struct{})
 	for pathKey, rawItem := range paths {
-		require.Truef(t, strings.HasPrefix(pathKey, "/"), "path %q must start with /", pathKey)
+		require.Truef(tb, strings.HasPrefix(pathKey, "/"), "path %q must start with /", pathKey)
 		item, ok := rawItem.(map[string]any)
-		require.Truef(t, ok, "path item %q must be an object", pathKey)
-		templateParams := pathTemplateNames(pathKey)
-		for method, rawOp := range item {
-			switch method {
-			case "summary", "description":
-				_, isString := rawOp.(string)
-				require.Truef(t, isString, "path %q %s must be a string", pathKey, method)
-				continue
-			case "parameters":
-				_, isList := rawOp.([]any)
-				require.Truef(t, isList, "path %q parameters must be an array", pathKey)
-				continue
-			case "additionalOperations":
-				additional, isObject := rawOp.(map[string]any)
-				require.Truef(t, isObject, "path %q additionalOperations must be an object", pathKey)
-				for custom, rawCustom := range additional {
-					_, fixed := validOperationMethods[strings.ToLower(custom)]
-					require.Falsef(t, fixed, "path %q additionalOperations must not repeat the %q field", pathKey, custom)
-					op, isOp := rawCustom.(map[string]any)
-					require.Truef(t, isOp, "operation %s %s must be an object", custom, pathKey)
-					validateOperation(t, custom, pathKey, op, templateParams, securitySchemes, operationIDs)
-				}
-				continue
-			}
-			_, known := validOperationMethods[method]
-			require.Truef(t, known, "path %q has invalid operation %q", pathKey, method)
-			op, ok := rawOp.(map[string]any)
-			require.Truef(t, ok, "operation %s %s must be an object", method, pathKey)
-			validateOperation(t, method, pathKey, op, templateParams, securitySchemes, operationIDs)
-		}
+		require.Truef(tb, ok, "path item %q must be an object", pathKey)
+		v.pathItem(tb, pathKey, item)
 	}
 }
 
-func validateOperation(t *testing.T, method, pathKey string, op map[string]any, templateParams, securitySchemes, operationIDs map[string]struct{}) {
-	t.Helper()
+// docValidator checks the parts of a document whose rules depend on its OpenAPI version.
+type docValidator struct {
+	securitySchemes map[string]struct{}
+	operationIDs    map[string]struct{}
+	minor           int
+}
+
+func (v docValidator) is32() bool { return v.minor >= release32 }
+
+func (v docValidator) servers(tb testing.TB, rawServers any, where string) {
+	tb.Helper()
+	if rawServers == nil {
+		return
+	}
+	servers, ok := rawServers.([]any)
+	require.Truef(tb, ok, "%s servers must be an array", where)
+	for _, rawServer := range servers {
+		server, ok := rawServer.(map[string]any)
+		require.Truef(tb, ok, "%s server must be an object", where)
+		url, ok := server["url"].(string)
+		require.Truef(tb, ok && url != "", "%s server needs a url", where)
+		_, named := server["name"]
+		require.Falsef(tb, named && !v.is32(), "%s server name needs OpenAPI 3.2", where)
+	}
+}
+
+func (v docValidator) pathItem(tb testing.TB, pathKey string, item map[string]any) {
+	tb.Helper()
+	templateParams := pathTemplateNames(pathKey)
+	inherited := parameterKeys(tb, "path item", pathKey, item["parameters"])
+	v.querystringRule(tb, "path item", pathKey, inherited, nil)
+	v.servers(tb, item["servers"], "path "+pathKey)
+	for method, rawOp := range item {
+		switch method {
+		case "summary", "description":
+			_, isString := rawOp.(string)
+			require.Truef(tb, isString, "path %q %s must be a string", pathKey, method)
+			continue
+		case "parameters":
+			_, isList := rawOp.([]any)
+			require.Truef(tb, isList, "path %q parameters must be an array", pathKey)
+			continue
+		case "servers":
+			continue
+		case "additionalOperations":
+			require.Truef(tb, v.is32(), "path %q additionalOperations needs OpenAPI 3.2", pathKey)
+			additional, isObject := rawOp.(map[string]any)
+			require.Truef(tb, isObject, "path %q additionalOperations must be an object", pathKey)
+			for custom, rawCustom := range additional {
+				_, fixed := validOperationMethods[strings.ToLower(custom)]
+				require.Falsef(tb, fixed, "path %q additionalOperations must not repeat the %q field", pathKey, custom)
+				op, isOp := rawCustom.(map[string]any)
+				require.Truef(tb, isOp, "operation %s %s must be an object", custom, pathKey)
+				v.operation(tb, custom, pathKey, op, templateParams, inherited)
+			}
+			continue
+		}
+		_, known := validOperationMethods[method]
+		require.Truef(tb, known, "path %q has invalid operation %q", pathKey, method)
+		require.Falsef(tb, method == "query" && !v.is32(), "path %q query operation needs OpenAPI 3.2", pathKey)
+		op, ok := rawOp.(map[string]any)
+		require.Truef(tb, ok, "operation %s %s must be an object", method, pathKey)
+		v.operation(tb, method, pathKey, op, templateParams, inherited)
+	}
+}
+
+// parameterKeys lists the "in:name" keys of a parameter list.
+func parameterKeys(tb testing.TB, method, pathKey string, rawParams any) map[string]string {
+	tb.Helper()
+	keys := make(map[string]string)
+	params, ok := rawParams.([]any)
+	if !ok {
+		return keys
+	}
+	for _, rawParam := range params {
+		param, ok := rawParam.(map[string]any)
+		require.Truef(tb, ok, "%s %s parameter must be an object", method, pathKey)
+		in, ok := param["in"].(string)
+		require.Truef(tb, ok, "%s %s parameter needs an 'in'", method, pathKey)
+		name, ok := param["name"].(string)
+		require.Truef(tb, ok, "%s %s parameter needs a name", method, pathKey)
+		keys[in+":"+name] = in
+	}
+	return keys
+}
+
+// querystringRule enforces OpenAPI 3.2: at most one querystring parameter, and none beside a query parameter, counting
+// what an operation inherits from its path item (an own parameter overrides an inherited one of the same name).
+func (docValidator) querystringRule(tb testing.TB, method, pathKey string, own, inherited map[string]string) {
+	tb.Helper()
+	effective := make(map[string]string, len(inherited)+len(own))
+	maps.Copy(effective, inherited)
+	maps.Copy(effective, own)
+	counts := make(map[string]int)
+	for _, in := range effective {
+		counts[in]++
+	}
+	require.LessOrEqualf(tb, counts["querystring"], 1, "%s %s has more than one querystring parameter", method, pathKey)
+	require.Falsef(tb, counts["querystring"] > 0 && counts["query"] > 0, "%s %s has querystring and query parameters", method, pathKey)
+}
+
+func (v docValidator) operation(tb testing.TB, method, pathKey string, op map[string]any, templateParams map[string]struct{}, inherited map[string]string) {
+	tb.Helper()
 	if rawID, present := op["operationId"]; present {
 		id, ok := rawID.(string)
-		require.Truef(t, ok && id != "", "%s %s operationId must be a non-empty string", method, pathKey)
-		_, dup := operationIDs[id]
-		require.Falsef(t, dup, "duplicate operationId %q", id)
-		operationIDs[id] = struct{}{}
+		require.Truef(tb, ok && id != "", "%s %s operationId must be a non-empty string", method, pathKey)
+		_, dup := v.operationIDs[id]
+		require.Falsef(tb, dup, "duplicate operationId %q", id)
+		v.operationIDs[id] = struct{}{}
 	}
 	responses, ok := op["responses"].(map[string]any)
-	require.Truef(t, ok, "%s %s must have a responses object", method, pathKey)
-	require.NotEmptyf(t, responses, "%s %s responses must not be empty", method, pathKey)
+	require.Truef(tb, ok, "%s %s must have a responses object", method, pathKey)
+	require.NotEmptyf(tb, responses, "%s %s responses must not be empty", method, pathKey)
 	for code, rawResp := range responses {
-		require.Truef(t, code == "default" || isThreeDigitStatus(code), "%s %s invalid response key %q", method, pathKey, code)
+		require.Truef(tb, code == "default" || isThreeDigitStatus(code), "%s %s invalid response key %q", method, pathKey, code)
 		resp, ok := rawResp.(map[string]any)
-		require.Truef(t, ok, "%s %s response %q must be an object", method, pathKey, code)
+		require.Truef(tb, ok, "%s %s response %q must be an object", method, pathKey, code)
 		desc, ok := resp["description"].(string)
-		require.Truef(t, ok && desc != "", "%s %s response %q needs a description", method, pathKey, code)
+		require.Truef(tb, ok && desc != "", "%s %s response %q needs a description", method, pathKey, code)
 	}
 
-	declaredPathParams := validateParameters(t, method, pathKey, op)
+	declaredPathParams := validateParameters(tb, method, pathKey, op)
+	v.querystringRule(tb, method, pathKey, parameterKeys(tb, method, pathKey, op["parameters"]), inherited)
 	for name := range templateParams {
 		_, declared := declaredPathParams[name]
-		require.Truef(t, declared, "%s %s missing path parameter %q for template", method, pathKey, name)
+		require.Truef(tb, declared, "%s %s missing path parameter %q for template", method, pathKey, name)
 	}
 	if rawBody, present := op["requestBody"]; present {
-		require.NotEqualf(t, "trace", method, "%s %s must not have a requestBody", method, pathKey)
+		require.NotEqualf(tb, "trace", method, "%s %s must not have a requestBody", method, pathKey)
 		body, ok := rawBody.(map[string]any)
-		require.Truef(t, ok, "%s %s requestBody must be an object", method, pathKey)
+		require.Truef(tb, ok, "%s %s requestBody must be an object", method, pathKey)
 		content, ok := body["content"].(map[string]any)
-		require.Truef(t, ok && len(content) > 0, "%s %s requestBody.content must be a non-empty object", method, pathKey)
+		require.Truef(tb, ok && len(content) > 0, "%s %s requestBody.content must be a non-empty object", method, pathKey)
 	}
-	validateSecurityRequirements(t, op["security"], securitySchemes, method+" "+pathKey)
+	v.servers(tb, op["servers"], method+" "+pathKey)
+	validateSecurityRequirements(tb, op["security"], v.securitySchemes, method+" "+pathKey)
 }
 
-func validateParameters(t *testing.T, method, pathKey string, op map[string]any) map[string]struct{} {
-	t.Helper()
+func validateParameters(tb testing.TB, method, pathKey string, op map[string]any) map[string]struct{} {
+	tb.Helper()
 	declaredPathParams := make(map[string]struct{})
 	rawParams, present := op["parameters"]
 	if !present {
 		return declaredPathParams
 	}
 	params, ok := rawParams.([]any)
-	require.Truef(t, ok, "%s %s parameters must be an array", method, pathKey)
+	require.Truef(tb, ok, "%s %s parameters must be an array", method, pathKey)
 	seen := make(map[string]struct{})
 	for _, rawParam := range params {
 		param, ok := rawParam.(map[string]any)
-		require.Truef(t, ok, "%s %s parameter must be an object", method, pathKey)
+		require.Truef(tb, ok, "%s %s parameter must be an object", method, pathKey)
 		name, ok := param["name"].(string)
-		require.Truef(t, ok && name != "", "%s %s parameter needs a name", method, pathKey)
+		require.Truef(tb, ok && name != "", "%s %s parameter needs a name", method, pathKey)
 		in, ok := param["in"].(string)
-		require.Truef(t, ok, "%s %s parameter %q needs an 'in'", method, pathKey, name)
+		require.Truef(tb, ok, "%s %s parameter %q needs an 'in'", method, pathKey, name)
 		_, validIn := validParameterLocations[in]
-		require.Truef(t, validIn, "%s %s parameter %q has invalid 'in' %q", method, pathKey, name, in)
+		require.Truef(tb, validIn, "%s %s parameter %q has invalid 'in' %q", method, pathKey, name, in)
 
 		key := in + ":" + name
 		_, dup := seen[key]
-		require.Falsef(t, dup, "%s %s duplicate parameter %s", method, pathKey, key)
+		require.Falsef(tb, dup, "%s %s duplicate parameter %s", method, pathKey, key)
 		seen[key] = struct{}{}
 		_, hasSchema := param["schema"]
 		rawContent, hasContent := param["content"]
-		require.NotEqualf(t, hasSchema, hasContent,
+		require.NotEqualf(tb, hasSchema, hasContent,
 			"%s %s parameter %q must have exactly one of schema/content", method, pathKey, name)
 		if hasContent {
 			content, ok := rawContent.(map[string]any)
-			require.Truef(t, ok && len(content) == 1,
+			require.Truef(tb, ok && len(content) == 1,
 				"%s %s parameter %q content must hold exactly one media type", method, pathKey, name)
 		}
 		if in == "querystring" {
-			require.Truef(t, hasContent,
+			require.Truef(tb, hasContent,
 				"%s %s querystring parameter %q must use content", method, pathKey, name)
 		}
 		if in == "path" {
 			required, ok := param["required"].(bool)
-			require.Truef(t, ok && required, "%s %s path parameter %q must be required", method, pathKey, name)
+			require.Truef(tb, ok && required, "%s %s path parameter %q must be required", method, pathKey, name)
 			declaredPathParams[name] = struct{}{}
 		}
 	}
 	return declaredPathParams
 }
 
-func documentSecuritySchemes(t *testing.T, doc map[string]any) map[string]struct{} {
-	t.Helper()
+func documentSecuritySchemes(tb testing.TB, doc map[string]any) map[string]struct{} {
+	tb.Helper()
 	schemes := make(map[string]struct{})
 	components, ok := doc["components"].(map[string]any)
 	if !ok {
@@ -971,19 +1053,19 @@ func documentSecuritySchemes(t *testing.T, doc map[string]any) map[string]struct
 	return schemes
 }
 
-func validateSecurityRequirements(t *testing.T, rawSecurity any, schemes map[string]struct{}, where string) {
-	t.Helper()
+func validateSecurityRequirements(tb testing.TB, rawSecurity any, schemes map[string]struct{}, where string) {
+	tb.Helper()
 	if rawSecurity == nil {
 		return
 	}
 	requirements, ok := rawSecurity.([]any)
-	require.Truef(t, ok, "%s security must be an array", where)
+	require.Truef(tb, ok, "%s security must be an array", where)
 	for _, rawReq := range requirements {
 		req, ok := rawReq.(map[string]any)
-		require.Truef(t, ok, "%s security requirement must be an object", where)
+		require.Truef(tb, ok, "%s security requirement must be an object", where)
 		for scheme := range req {
 			_, defined := schemes[scheme]
-			require.Truef(t, defined, "%s security references undefined scheme %q", where, scheme)
+			require.Truef(tb, defined, "%s security references undefined scheme %q", where, scheme)
 		}
 	}
 }
@@ -1080,4 +1162,298 @@ func Test_OpenAPI_GeneratedSpecIsValid(t *testing.T) {
 			validateOpenAPIDocument(t, build(version))
 		})
 	}
+}
+
+// failRecorder notes a failed assertion instead of failing the test, so a test can check that a validator rejects input.
+type failRecorder struct {
+	testing.TB
+	failed bool
+}
+
+func (*failRecorder) Helper() {}
+
+func (r *failRecorder) Errorf(string, ...any) { r.failed = true }
+
+func (r *failRecorder) FailNow() {
+	r.failed = true
+	runtime.Goexit()
+}
+
+// rejectsDocument reports whether validateOpenAPIDocument fails on raw.
+func rejectsDocument(t *testing.T, raw string) bool {
+	t.Helper()
+	recorder := &failRecorder{TB: t}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		validateOpenAPIDocument(recorder, []byte(raw)) //nolint:testifylint // go-require: recorder fails no test, its FailNow ends only this goroutine
+	}()
+	apptest.Recv(t, done, 5*time.Second, "validator")
+	return recorder.failed
+}
+
+func Test_validateOpenAPIDocument_VersionRules(t *testing.T) {
+	t.Parallel()
+	const (
+		ok     = `"responses":{"200":{"description":"ok"}}`
+		query  = `{"name":"page","in":"query","schema":{}}`
+		qs     = `{"name":"qs","in":"querystring","content":{"application/x-www-form-urlencoded":{}}}`
+		qsB    = `{"name":"other","in":"querystring","content":{"application/x-www-form-urlencoded":{}}}`
+		server = `[{"url":"https://example.com","name":"prod"}]`
+	)
+	doc := func(version, top, item string) string {
+		return `{"openapi":"` + version + `","info":{"title":"t","version":"1"}` + top + `,"paths":{"/x":{` + item + `}}}`
+	}
+	op := func(params ...string) string {
+		return `"get":{` + ok + `,"parameters":[` + strings.Join(params, ",") + `]}`
+	}
+	cases := []struct {
+		name, raw string
+		reject    bool
+	}{
+		{name: "query operation on 3.1", raw: doc("3.1.0", "", `"query":{`+ok+`}`), reject: true},
+		{name: "query operation on 3.2", raw: doc("3.2.0", "", `"query":{`+ok+`}`)},
+		{name: "additionalOperations on 3.1", raw: doc("3.1.0", "", `"additionalOperations":{"COPY":{`+ok+`}}`), reject: true},
+		{name: "additionalOperations on 3.2", raw: doc("3.2.0", "", `"additionalOperations":{"COPY":{`+ok+`}}`)},
+		{name: "server name on 3.1", raw: doc("3.1.0", `,"servers":`+server, `"get":{`+ok+`}`), reject: true},
+		{name: "operation server name on 3.1", raw: doc("3.1.0", "", `"get":{`+ok+`,"servers":`+server+`}`), reject: true},
+		{name: "path item server name on 3.1", raw: doc("3.1.0", "", `"servers":`+server+`,"get":{`+ok+`}`), reject: true},
+		{name: "server names on 3.2", raw: doc("3.2.0", `,"servers":`+server, `"get":{`+ok+`,"servers":`+server+`}`)},
+		{name: "two querystrings", raw: doc("3.2.0", "", op(qs, qsB)), reject: true},
+		{name: "querystring and query", raw: doc("3.2.0", "", op(qs, query)), reject: true},
+		{name: "path item querystrings", raw: doc("3.2.0", "", `"parameters":[`+qs+`,`+qsB+`],"get":{`+ok+`}`), reject: true},
+		{name: "inherited query", raw: doc("3.2.0", "", `"parameters":[`+query+`],`+op(qs)), reject: true},
+		{name: "inherited querystring", raw: doc("3.2.0", "", `"parameters":[`+qs+`],`+op(query)), reject: true},
+		{name: "inherited other querystring", raw: doc("3.2.0", "", `"parameters":[`+qs+`],`+op(qsB)), reject: true},
+		{name: "overridden querystring", raw: doc("3.2.0", "", `"parameters":[`+qs+`],`+op(qs))},
+		{name: "one querystring", raw: doc("3.2.0", "", op(qs))},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, tc.reject, rejectsDocument(t, tc.raw))
+		})
+	}
+}
+
+// paramKeys lists the sorted "in:name" keys of the parameters a Path Item or operation declares, nil for none.
+func paramKeys(t *testing.T, holder map[string]any) []string {
+	t.Helper()
+	keys := slices.Sorted(maps.Keys(chainParams(t, holder)))
+	if len(keys) == 0 {
+		return nil
+	}
+	return keys
+}
+
+// pathItem returns the Path Item a document holds for path.
+func pathItem(t *testing.T, spec map[string]any, path string) map[string]any {
+	t.Helper()
+	return requireMap(t, requireMap(t, spec["paths"])[path])
+}
+
+func Test_OpenAPI_KeepsLastQuerystring(t *testing.T) {
+	t.Parallel()
+	qs := func(name, desc string) RouteParameter {
+		return RouteParameter{Name: name, In: ParamInQuerystring, Description: desc}
+	}
+	spec := rfSpec(t, func(app *fiber.App) {
+		Doc(app.Get("/op", listUsers)).AddParameter(qs("a", "first")).AddParameter(qs("b", "second")).
+			AddParameter(RouteParameter{Name: "page", In: ParamInQuery})
+		app.Get("/path", listUsers)
+	}, Config{OpenAPIVersion: "3.2.0", PathItems: map[string]PathItem{
+		"/path": {Parameters: []RouteParameter{qs("a", ""), qs("b", ""), {Name: "q", In: ParamInQuery}}},
+	}})
+	op := modelOperation(t, spec, "/op", "get")
+	require.Equal(t, []string{"querystring:b"}, paramKeys(t, op))
+	require.Equal(t, "second", chainParams(t, op)["querystring:b"]["description"])
+	require.Equal(t, []string{"querystring:b"}, paramKeys(t, pathItem(t, spec, "/path")))
+}
+
+func Test_OpenAPI_QuerystringBesideInheritedQuery(t *testing.T) {
+	t.Parallel()
+	query := RouteParameter{Name: "page", In: ParamInQuery}
+	qsA := RouteParameter{Name: "a", In: ParamInQuerystring}
+	qsB := RouteParameter{Name: "b", In: ParamInQuerystring}
+	header := RouteParameter{Name: "X-Region", In: ParamInHeader}
+	cases := []struct {
+		name                  string
+		shared, own           []RouteParameter
+		item, withOwn, others []string
+	}{
+		{
+			name: "inherited query moves down", shared: []RouteParameter{query, header}, own: []RouteParameter{qsA},
+			item: []string{"header:X-Region"}, withOwn: []string{"querystring:a"}, others: []string{"query:page"},
+		},
+		{
+			name: "inherited querystring drops own query", shared: []RouteParameter{qsA}, own: []RouteParameter{query},
+			item: []string{"querystring:a"},
+		},
+		{
+			name: "own querystring replaces inherited one", shared: []RouteParameter{qsA}, own: []RouteParameter{qsB},
+			withOwn: []string{"querystring:b"}, others: []string{"querystring:a"},
+		},
+		{
+			name: "no conflict", shared: []RouteParameter{query}, own: []RouteParameter{header},
+			item: []string{"query:page"}, withOwn: []string{"header:X-Region"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			spec := rfSpec(t, func(app *fiber.App) {
+				doc := Doc(app.Get("/items", listUsers))
+				for _, p := range tc.own {
+					doc.AddParameter(p)
+				}
+				app.Post("/items", listUsers)
+				app.Connect("/items", listUsers)
+			}, Config{OpenAPIVersion: "3.2.0", PathItems: map[string]PathItem{"/items": {Parameters: tc.shared}}})
+			item := pathItem(t, spec, "/items")
+			require.Equal(t, tc.item, paramKeys(t, item))
+			require.Equal(t, tc.withOwn, paramKeys(t, modelOperation(t, spec, "/items", "get")))
+			require.Equal(t, tc.others, paramKeys(t, modelOperation(t, spec, "/items", "post")))
+			require.Equal(t, tc.others, paramKeys(t, requireMap(t, requireMap(t, item["additionalOperations"])[fiber.MethodConnect])))
+		})
+	}
+}
+
+func Test_OpenAPI_QuerystringBesideDefaultLocation(t *testing.T) {
+	t.Parallel()
+	shared := []RouteParameter{{Name: "q"}, {Name: "search", In: ParamInQuerystring}}
+	spec := rfSpec(t, func(app *fiber.App) {
+		app.Get("/path", listUsers)
+		Doc(app.Get("/op", listUsers)).AddParameter(RouteParameter{Name: "search", In: ParamInQuerystring})
+	}, Config{
+		OpenAPIVersion: "3.2.0",
+		PathItems:      map[string]PathItem{"/path": {Parameters: shared}},
+		Defaults:       []Defaults{{PathPrefix: "/op", Parameters: []RouteParameter{{Name: "q"}}}},
+	})
+	require.Equal(t, []string{"querystring:search"}, paramKeys(t, pathItem(t, spec, "/path")))
+	require.Equal(t, []string{"querystring:search"}, paramKeys(t, modelOperation(t, spec, "/op", "get")))
+	// Without a querystring parameter an omitted location is still a query parameter.
+	spec = rfSpec(t, func(app *fiber.App) { app.Get("/path", listUsers) },
+		Config{OpenAPIVersion: "3.2.0", PathItems: map[string]PathItem{"/path": {Parameters: shared[:1]}}})
+	require.Equal(t, []string{"query:q"}, paramKeys(t, pathItem(t, spec, "/path")))
+}
+
+type requiredTagParams struct {
+	Sort  string `query:",required"`
+	Page  int    `query:"page,required"`
+	Limit int    `query:"limit"`
+}
+
+func Test_OpenAPI_RequiredLocationTag(t *testing.T) {
+	t.Parallel()
+	spec := rfSpec(t, func(app *fiber.App) {
+		Typed(app, fiber.MethodGet, "/typed", func(_ fiber.Ctx, _ *requiredTagParams) (*Empty, error) { return &Empty{}, nil })
+		Doc(app.Get("/doc", listUsers)).Params(ParamInQuery, requiredTagParams{})
+	})
+	for _, path := range []string{"/typed", "/doc"} {
+		params := chainParams(t, modelOperation(t, spec, path, "get"))
+		require.Equal(t, true, params["query:page"]["required"], path)
+		require.Equal(t, true, params["query:Sort"]["required"], path)
+		require.NotEqual(t, true, params["query:limit"]["required"], path)
+	}
+}
+
+func Test_OpenAPI_MiddlewareHeadersOnDefaultResponses(t *testing.T) {
+	t.Parallel()
+	mine := map[string]any{"description": "mine", "schema": map[string]any{"type": "string"}}
+	spec := rfSpec(t, func(app *fiber.App) {
+		app.Use(requestid.New())
+		app.Get("/open", listUsers)
+		app.Get("/locked", chainKeyAuth(), listUsers)
+	}, Config{Defaults: []Defaults{{Responses: map[int]RouteResponse{
+		fiber.StatusNotFound:     {Description: "Not here"},
+		fiber.StatusUnauthorized: {Description: "Default unauthorized"},
+		fiber.StatusConflict:     {Description: "Conflict", Headers: map[string]any{fiber.HeaderXRequestID: mine}},
+	}}}})
+	require.Contains(t, chainHeaders(t, rfResp(t, spec, "/open", "get", "404")), fiber.HeaderXRequestID)
+	require.Contains(t, chainHeaders(t, rfResp(t, spec, "/open", "get", "401")), fiber.HeaderXRequestID)
+	conflict := chainHeaders(t, rfResp(t, spec, "/open", "get", "409"))
+	require.Equal(t, "mine", requireMap(t, conflict[fiber.HeaderXRequestID])["description"])
+	unauthorized := rfResp(t, spec, "/locked", "get", "401")
+	require.Equal(t, "Unauthorized", unauthorized["description"], "the inferred 401 wins over the default one")
+	require.Contains(t, chainHeaders(t, unauthorized), fiber.HeaderWWWAuthenticate)
+	require.Contains(t, chainHeaders(t, unauthorized), fiber.HeaderXRequestID)
+}
+
+type getBodyOnlyModel struct {
+	Payload string `json:"payload"`
+}
+
+func Test_OpenAPI_DroppedGetBodyPublishesNoSchema(t *testing.T) {
+	t.Parallel()
+	register := func(app *fiber.App) { Doc(app.Get("/search", listUsers)).Accepts(getBodyOnlyModel{}) }
+	spec := rfSpec(t, register)
+	require.NotContains(t, modelOperation(t, spec, "/search", "get"), "requestBody")
+	if components, ok := spec["components"].(map[string]any); ok {
+		require.NotContains(t, components["schemas"], "getBodyOnlyModel")
+	}
+	spec = rfSpec(t, register, Config{DocumentGetBodies: true})
+	require.Contains(t, modelOperation(t, spec, "/search", "get"), "requestBody")
+	require.Contains(t, modelSchemas(t, spec), "getBodyOnlyModel")
+}
+
+func Test_OpenAPI_DataValueExamples(t *testing.T) {
+	t.Parallel()
+	example := map[string]any{"dataValue": map[string]any{"a": 1.0}, "serializedValue": `{"a":1}`, "summary": "s"}
+	for _, version := range []string{"3.1.0", "3.2.0"} {
+		t.Run(version, func(t *testing.T) {
+			t.Parallel()
+			spec := rfSpec(t, func(app *fiber.App) {
+				Doc(app.Post("/x", listUsers)).
+					RequestBodyContent("body", true, map[string]RouteMediaType{
+						fiber.MIMEApplicationJSON: {Examples: map[string]any{"one": example}},
+					}).
+					AddParameter(RouteParameter{Name: "q", In: ParamInQuery, Examples: map[string]any{"one": example}})
+			}, Config{OpenAPIVersion: version})
+			op := modelOperation(t, spec, "/x", "post")
+			want := example
+			if version == "3.1.0" {
+				want = map[string]any{"value": example}
+			}
+			require.Equal(t, want, omMap(t, op, "requestBody", "content", fiber.MIMEApplicationJSON, "examples", "one"))
+			require.Equal(t, want, omMap(t, chainParams(t, op)["query:q"], "examples", "one"))
+		})
+	}
+}
+
+func Test_OpenAPI_OperationServerName(t *testing.T) {
+	t.Parallel()
+	for _, version := range []string{"3.1.0", "3.2.0"} {
+		t.Run(version, func(t *testing.T) {
+			t.Parallel()
+			spec := rfSpec(t, func(app *fiber.App) {
+				Doc(app.Get("/x", listUsers)).OperationServer(map[string]any{"url": "https://op.example.com", "name": "op"})
+			}, Config{OpenAPIVersion: version})
+			server := requireMap(t, requireSlice(t, modelOperation(t, spec, "/x", "get")["servers"])[0])
+			require.Equal(t, "https://op.example.com", server["url"])
+			if version == "3.1.0" {
+				require.NotContains(t, server, "name")
+			} else {
+				require.Equal(t, "op", server["name"])
+			}
+		})
+	}
+}
+
+func Test_OpenAPI_FirstDefaultParameterWins(t *testing.T) {
+	t.Parallel()
+	tenant := func(required bool, desc string) RouteParameter {
+		return RouteParameter{Name: "X-Tenant", In: ParamInHeader, Required: required, Description: desc}
+	}
+	spec := rfSpec(t, func(app *fiber.App) {
+		app.Get("/api/x", listUsers)
+		Doc(app.Get("/api/own", listUsers)).AddParameter(tenant(false, "own"))
+	}, Config{Defaults: []Defaults{
+		{PathPrefix: "/api", Parameters: []RouteParameter{tenant(true, "first")}},
+		{PathPrefix: "/", Parameters: []RouteParameter{tenant(false, "second"), {Name: "X-Extra", In: ParamInHeader}}},
+	}})
+	params := chainParams(t, modelOperation(t, spec, "/api/x", "get"))
+	require.Equal(t, "first", params["header:X-Tenant"]["description"])
+	require.Equal(t, true, params["header:X-Tenant"]["required"])
+	require.Contains(t, params, "header:X-Extra")
+	require.Equal(t, "own", chainParams(t, modelOperation(t, spec, "/api/own", "get"))["header:X-Tenant"]["description"])
 }

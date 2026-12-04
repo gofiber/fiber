@@ -2,6 +2,8 @@ package openapi
 
 import (
 	"reflect"
+	"slices"
+	"strings"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/schemautil"
@@ -13,15 +15,24 @@ type parameterKey struct {
 	name string
 }
 
+// effectiveLocation is where a parameter is documented: an omitted location is a query parameter.
+func effectiveLocation(in ParamLocation) ParamLocation {
+	location := in.Normalize()
+	if location == "" {
+		return ParamInQuery
+	}
+	return location
+}
+
 // filterParams returns extras without the parameters drop reports true for.
-func filterParams(extras []RouteParameter, drop func(in ParamLocation) bool) []RouteParameter {
+func filterParams(extras []RouteParameter, drop func(p *RouteParameter) bool) []RouteParameter {
 	for i := range extras {
-		if !drop(extras[i].In.Normalize()) {
+		if !drop(&extras[i]) {
 			continue
 		}
 		filtered := append([]RouteParameter(nil), extras[:i]...)
 		for j := i + 1; j < len(extras); j++ {
-			if !drop(extras[j].In.Normalize()) {
+			if !drop(&extras[j]) {
 				filtered = append(filtered, extras[j])
 			}
 		}
@@ -31,7 +42,7 @@ func filterParams(extras []RouteParameter, drop func(in ParamLocation) bool) []R
 }
 
 func dropQuerystringParameters(extras []RouteParameter) []RouteParameter {
-	return filterParams(extras, func(in ParamLocation) bool { return in == ParamInQuerystring })
+	return filterParams(extras, func(p *RouteParameter) bool { return effectiveLocation(p.In) == ParamInQuerystring })
 }
 
 func isReservedHeader(name string) bool {
@@ -41,19 +52,101 @@ func isReservedHeader(name string) bool {
 		utils.EqualFold(name, fiber.HeaderAuthorization)
 }
 
-// dropQueryAlongsideQuerystring removes every "query" parameter when a "querystring" one is present (3.2 forbids both).
+// dropQueryAlongsideQuerystring applies the OpenAPI 3.2 rules for a "querystring" parameter, which must be the only one
+// of its location and may not appear beside "query" parameters: when one is present, the last one declared wins (with
+// the earlier declarations of the same name, which it replaces in the merge) and every "query" parameter is dropped.
 func dropQueryAlongsideQuerystring(extras []RouteParameter) []RouteParameter {
-	hasQuerystring := false
+	last := -1
 	for i := range extras {
-		if extras[i].In.Normalize() == ParamInQuerystring {
-			hasQuerystring = true
-			break
+		if effectiveLocation(extras[i].In) == ParamInQuerystring && utils.TrimSpace(extras[i].Name) != "" {
+			last = i
 		}
 	}
-	if !hasQuerystring {
+	if last < 0 {
 		return extras
 	}
-	return filterParams(extras, func(in ParamLocation) bool { return in == ParamInQuery })
+	name := extras[last].Name
+	return filterParams(extras, func(p *RouteParameter) bool {
+		switch effectiveLocation(p.In) {
+		case ParamInQuery:
+			return true
+		case ParamInQuerystring:
+			return p.Name != name
+		default:
+			return false
+		}
+	})
+}
+
+// settleQuerystring applies the rules of dropQueryAlongsideQuerystring to merged parameters, where a later one is
+// declared later.
+func settleQuerystring(params []parameter) []parameter {
+	last := -1
+	for i := range params {
+		if params[i].In == ParamInQuerystring {
+			last = i
+		}
+	}
+	if last < 0 {
+		return params
+	}
+	settled := make([]parameter, 0, len(params))
+	for i := range params {
+		if params[i].In == ParamInQuery || (params[i].In == ParamInQuerystring && i != last) {
+			continue
+		}
+		settled = append(settled, params[i])
+	}
+	return settled
+}
+
+// settlePathQuerystring keeps the OpenAPI 3.2 querystring rules for the operations of a Path Item, which inherit its
+// parameters: an operation's own parameters come after the inherited ones, and a Path Item parameter the rules drop
+// for some operation moves down into the operations that keep it. It returns the Path Item's parameters.
+func settlePathQuerystring(shared []parameter, ops []*operation) []parameter {
+	if !slices.ContainsFunc(shared, func(p parameter) bool { return p.In == ParamInQuery || p.In == ParamInQuerystring }) {
+		return shared
+	}
+	declares := func(params []parameter, p *parameter) bool {
+		return slices.ContainsFunc(params, func(own parameter) bool { return own.In == p.In && own.Name == p.Name })
+	}
+	effective := make([][]parameter, len(ops))
+	for i, op := range ops {
+		combined := make([]parameter, 0, len(shared)+len(op.Parameters))
+		for j := range shared {
+			if !declares(op.Parameters, &shared[j]) {
+				combined = append(combined, shared[j])
+			}
+		}
+		effective[i] = settleQuerystring(append(combined, op.Parameters...))
+	}
+	var kept, moved []parameter
+	for j := range shared {
+		everywhere := true
+		for i := range ops {
+			everywhere = everywhere && declares(effective[i], &shared[j])
+		}
+		if everywhere {
+			kept = append(kept, shared[j])
+		} else {
+			moved = append(moved, shared[j])
+		}
+	}
+	for i, op := range ops {
+		own := make([]parameter, 0, len(op.Parameters)+len(moved))
+		for j := range op.Parameters {
+			if declares(effective[i], &op.Parameters[j]) {
+				own = append(own, op.Parameters[j])
+			}
+		}
+		for j := range moved {
+			if declares(effective[i], &moved[j]) && !declares(op.Parameters, &moved[j]) {
+				own = append(own, moved[j])
+			}
+		}
+		op.Parameters = own
+	}
+	return kept
 }
 
 func mergeRouteParameters(params []parameter, index map[parameterKey]int, extras []RouteParameter, reg *schemaRegistry) []parameter {
@@ -65,17 +158,14 @@ func mergeRouteParameters(params []parameter, index map[parameterKey]int, extras
 		if utils.TrimSpace(extra.Name) == "" {
 			continue
 		}
-		location := extra.In.Normalize()
-		if location == "" {
-			location = ParamInQuery
-		}
+		location := effectiveLocation(extra.In)
 		if location == ParamInHeader && isReservedHeader(extra.Name) {
 			continue
 		}
 		var paramExample any
 		var paramExamples map[string]any
 		if len(extra.Examples) > 0 {
-			paramExamples = exampleObjects(extra.Examples)
+			paramExamples = reg.exampleObjects(extra.Examples)
 		} else {
 			paramExample = extra.Example
 		}
@@ -325,8 +415,9 @@ func locationOnlyIn(t reflect.Type, tagKey string, reg *schemaRegistry, seen map
 	return false
 }
 
-// appendModelFields appends the parameters of struct t for location in. An untagged field is one under its Go
-// name, unless it is tagged for another location or taggedOnly is set.
+// appendModelFields appends the parameters of struct t for location in. A field whose tag has options only
+// (`query:",required"`) is one under its Go name, and so is an untagged field, unless it is tagged for another
+// location or taggedOnly is set.
 func appendModelFields(params []RouteParameter, t reflect.Type, in ParamLocation, tagKey string, taggedOnly bool, reg *schemaRegistry, expanded map[reflect.Type]bool) []RouteParameter { //nolint:revive // flag-parameter: taggedOnly is a property of the model, not control flow
 	for i := range t.NumField() {
 		field := t.Field(i)
@@ -347,7 +438,8 @@ func appendModelFields(params []RouteParameter, t reflect.Type, in ParamLocation
 			continue
 		}
 		if name == "" {
-			if taggedOnly || taggedForAnotherLocation(&field, tagKey) {
+			// A tag with options only, such as `query:",required"`, binds the field under its Go name.
+			if field.Tag.Get(tagKey) == "" && (taggedOnly || taggedForAnotherLocation(&field, tagKey)) {
 				continue
 			}
 			name = field.Name
@@ -359,6 +451,11 @@ func appendModelFields(params []RouteParameter, t reflect.Type, in ParamLocation
 		}
 		applyOpenAPITag(&field, schema)
 		required := applyValidateTag(&field, schema)
+		// The binder rejects a request that lacks a field whose location tag carries the required option.
+		_, options, _ := utils.CutByte(field.Tag.Get(tagKey), ',')
+		for option := range strings.SplitSeq(options, ",") {
+			required = required || option == schemaKeyRequired
+		}
 
 		param := RouteParameter{
 			Name:     name,

@@ -336,7 +336,9 @@ What the model gives you:
 - **Constraints**: `validate` tags become schema constraints; see
   [Validate rules](#validate-rules).
 - **Parameters**: `Params` reads the same `query`, `header`, `cookie` and `uri`
-  tags that `Bind` does, and skips fields tagged for another location. An
+  tags that `Bind` does, and skips fields tagged for another location. A field
+  is required when a `validate` rule or the `required` option of its tag
+  (`query:"page,required"`) makes `Bind` reject a request without it. An
   explicit `Parameter` of the same name overrides the model.
 - **Media types**: `DefaultConsumes` and `DefaultProduces` unless passed
   explicitly. Form media types read `form` tags and XML ones `xml` tags; a
@@ -742,7 +744,8 @@ app.Use(openapi.New(openapi.Config{
 
 An entry applies to the routes under `PathPrefix`, at a segment boundary. What
 a route declares itself wins, and with several entries the first one that sets
-something wins. `ErrorSchema` also fills a declared `4xx` or `5xx` response that
+something wins: a parameter counts as set by its name and location, so a later
+entry's `X-Tenant` header does not replace an earlier one's. `ErrorSchema` also fills a declared `4xx` or `5xx` response that
 documents no body.
 
 ### Path item fields
@@ -858,7 +861,9 @@ openapi.Doc(app.Get("/report", reportHandler)).
 ```
 
 `querystring` parameters are dropped from the document when `OpenAPIVersion` is
-below `"3.2.0"`, where the location does not exist.
+below `"3.2.0"`, where the location does not exist. In 3.2 an operation keeps a
+single `querystring` parameter and no `query` ones; see
+[Paths and parameters](#paths-and-parameters).
 
 Other 3.2 additions, such as the device-authorization flow and
 `components.mediaTypes`, need no special API: supply them through `Components`
@@ -993,9 +998,17 @@ on a prefix that covers its path, documents itself:
 - A literal `{` or `}` in a route is published percent-encoded.
 - A header parameter named `Accept`, `Content-Type` or `Authorization` is left
   out, as OpenAPI ignores those; media types and security schemes describe them.
-- A `querystring` parameter (3.2) and `query` parameters cannot share an
-  operation. In 3.2 the `query` ones are dropped without a warning; before 3.2
-  the `querystring` one is.
+- A `querystring` parameter (3.2) must be the only one of its operation, and
+  `query` parameters cannot share an operation with it. In 3.2 the last
+  `querystring` parameter declared is kept, as a later declaration overrides an
+  earlier one, and the other `querystring` and `query` ones are dropped without
+  a warning; before 3.2 every `querystring` one is. A parameter without `In` is
+  a `query` one.
+- The parameters of `PathItems` belong to every operation of the path and come
+  before the operation's own, so the same rule applies to them. A shared
+  parameter the rule drops for one operation, such as a `query` parameter beside
+  that operation's `querystring` one, moves from the path item into the other
+  operations.
 
 #### Methods
 
