@@ -1817,6 +1817,122 @@ func Test_FiberApp_LocalAddr(t *testing.T) {
 	require.Equal(t, ":0", adaptorTestServe(app, apptest.Req(http.MethodGet, "/")).Body.String())
 }
 
+// trailerSettingReader is a response stream that sets a trailer field on its response as it reports its end, as a
+// handler that sums what it streams does. It sets it on the goroutine that reads the stream.
+type trailerSettingReader struct {
+	io.Reader
+	header     *fasthttp.ResponseHeader
+	key, value string
+}
+
+func (r *trailerSettingReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	if errors.Is(err, io.EOF) {
+		r.header.Set(r.key, r.value)
+	}
+	return n, err //nolint:wrapcheck // io.Reader passes io.EOF through as is
+}
+
+// Test_FiberApp_Trailers pins that the trailer fields of a response reach the client behind net/http as they do from
+// Fiber's own server: after the body, once, and not in the header block, whether a Fiber handler set them on a
+// stream or a body, before or as it ended, or a net/http handler the app adapts announced them or added them under
+// http.TrailerPrefix. fasthttp keeps their values apart from the header fields, and the bridge handed on none.
+func Test_FiberApp_Trailers(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	announce := func(c fiber.Ctx, names string) *fasthttp.ResponseHeader {
+		h := &c.Response().Header
+		require.NoError(t, h.SetTrailer(names))
+		return h
+	}
+	app.Get("/eof", func(c fiber.Ctx) error {
+		h := announce(c, "X-Checksum")
+		stream := &trailerSettingReader{Reader: strings.NewReader("data"), header: h, key: "X-Checksum", value: "eof"}
+		return c.SendStream(stream)
+	})
+	app.Get("/early", func(c fiber.Ctx) error {
+		announce(c, "X-Checksum").Set("X-Checksum", "early")
+		return c.SendStream(strings.NewReader("data"))
+	})
+	app.Get("/body", func(c fiber.Ctx) error {
+		announce(c, "X-Checksum").Set("X-Checksum", "body")
+		return c.SendString("data")
+	})
+	app.Get("/several", func(c fiber.Ctx) error {
+		h := announce(c, "X-One, X-Two, X-Unset")
+		h.Add("X-One", "1a")
+		h.Add("X-One", "1b")
+		h.Set("X-Two", "2")
+		return c.SendStream(strings.NewReader("data"))
+	})
+	app.Get("/announced", HTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set(fiber.HeaderTrailer, "X-Checksum")
+		io.WriteString(w, "data")             //nolint:errcheck // not needed
+		http.NewResponseController(w).Flush() //nolint:errcheck // not needed
+		w.Header().Set("X-Checksum", "announced")
+	}))
+	app.Get("/prefixed", HTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		io.WriteString(w, "data")             //nolint:errcheck // not needed
+		http.NewResponseController(w).Flush() //nolint:errcheck // not needed
+		w.Header().Set(http.TrailerPrefix+"X-Checksum", "prefixed")
+	}))
+	app.Get("/bare", HTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set(http.TrailerPrefix+"X-Checksum", "bare")
+	}))
+
+	h1 := httptest.NewServer(app)
+	t.Cleanup(h1.Close)
+	h2 := httptest.NewUnstartedServer(app)
+	h2.EnableHTTP2 = true
+	h2.StartTLS()
+	t.Cleanup(h2.Close)
+	behind := func(srv *httptest.Server, major int) func(*testing.T, string) *http.Response {
+		return func(t *testing.T, path string) *http.Response {
+			t.Helper()
+			resp, err := srv.Client().Get(srv.URL + path)
+			require.NoError(t, err)
+			require.Equal(t, major, resp.ProtoMajor)
+			return resp
+		}
+	}
+	transports := map[string]func(*testing.T, string) *http.Response{
+		"HTTP/1.1": behind(h1, 1),
+		"HTTP/2":   behind(h2, 2),
+		"a recorder": func(_ *testing.T, path string) *http.Response {
+			return adaptorTestServe(app, apptest.Req(http.MethodGet, path)).Result()
+		},
+	}
+	type fields = map[string][]string
+	checksum := func(value string) fields { return fields{"X-Checksum": {value}} }
+	for name, tc := range map[string]struct {
+		want fields
+		path string
+		body string
+	}{
+		"a stream, set as it ends":        {path: "/eof", body: "data", want: checksum("eof")},
+		"a stream, set before it":         {path: "/early", body: "data", want: checksum("early")},
+		"a body":                          {path: "/body", body: "data", want: checksum("body")},
+		"an adapted handler, announced":   {path: "/announced", body: "data", want: checksum("announced")},
+		"an adapted handler, unannounced": {path: "/prefixed", body: "data", want: checksum("prefixed")},
+		"an adapted handler without body": {path: "/bare", want: checksum("bare")},
+		"several, one of them never given": {
+			path: "/several", body: "data", want: fields{"X-One": {"1a", "1b"}, "X-Two": {"2"}, "X-Unset": nil},
+		},
+	} {
+		for transport, get := range transports {
+			t.Run(name+", "+transport, func(t *testing.T) {
+				t.Parallel()
+				resp := get(t, tc.path)
+				require.Equal(t, tc.body, apptest.Body(t, resp))
+				for field, want := range tc.want {
+					require.Empty(t, resp.Header.Values(field), "the trailer field is in the header block")
+					require.Equal(t, want, resp.Trailer.Values(field))
+				}
+			})
+		}
+	}
+}
+
 func Test_FiberApp_NoBody(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()

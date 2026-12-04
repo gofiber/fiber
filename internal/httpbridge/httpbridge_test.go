@@ -585,6 +585,33 @@ func Test_pooledCtx_reset(t *testing.T) {
 	}
 }
 
+// Test_copyResponseTrailers pins what the bridge hands net/http of the trailer fields of a response: each under
+// http.TrailerPrefix with its values, none for a field that was announced and never set, no header field, and in
+// strings of their own, since net/http writes them once the handler has returned and the response was reset.
+func Test_copyResponseTrailers(t *testing.T) {
+	t.Parallel()
+	var src fasthttp.ResponseHeader
+	require.NoError(t, src.SetTrailer("X-One, X-Two, X-Unset"))
+	src.Add("X-One", "1a")
+	src.Add("X-One", "1b")
+	src.Set("X-Two", "2")
+	src.Set("X-Header", "h")
+	want := http.Header{http.TrailerPrefix + "X-One": {"1a", "1b"}, http.TrailerPrefix + "X-Two": {"2"}}
+
+	dst := http.Header{}
+	copyResponseTrailers(dst, &src)
+	require.Equal(t, want, dst)
+
+	// What the next response writes into the buffers of this one is not in what was handed on.
+	src.Set("X-One", "zz")
+	src.Set("X-Two", "9")
+	src.Reset()
+	require.Equal(t, want, dst, "the values handed on are those of the response's buffers")
+
+	copyResponseTrailers(dst, &fasthttp.ResponseHeader{})
+	require.Equal(t, want, dst, "a response without trailer fields changes nothing")
+}
+
 func Test_TLSNoopConn_HandshakeIsNoop(t *testing.T) {
 	t.Parallel()
 	conn := &tlsNoopConn{state: tls.ConnectionState{ServerName: "example.com"}}
