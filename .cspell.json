@@ -3,6 +3,20 @@
   "language": "en, en-gb, en-us",
   "useGitignore": true,
   "caseSensitive": false,
+  "words": [
+    "analysistest",
+    "buildssa",
+    "crossfunc",
+    "errgroup",
+    "fiberlint",
+    "Instrs",
+    "multichecker",
+    "otherlinter",
+    "Reportf",
+    "requestlife",
+    "singlechecker",
+    "vettool"
+  ],
   "import": [
     "@cspell/dict-en_us/cspell-ext.json",
     "@cspell/dict-en-gb/cspell-ext.json",
