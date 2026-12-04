@@ -219,3 +219,5 @@ panic: id (N) <= evictCount (M)
 The crash is decoupled from your handler in both time and call stack, so ordinary tests and even the `-race` detector usually miss it.
 
 The fix is to detach the value before you keep it: copy it with `utils.CopyString` (or `strings.Clone`), or enable [`Immutable`](../api/fiber.md#immutable). A full reproduction is in [gofiber/fiber#4464](https://github.com/gofiber/fiber/issues/4464).
+
+[`fiberlint`](../guide/fiberlint.md) finds the values a handler keeps in a goroutine, a package-level variable, a variable shared across requests, a channel or `time.AfterFunc`. It does not catch this gRPC case: the value travels through calls it cannot follow, so copy a header before you hand it to a client that outlives the request.

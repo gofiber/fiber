@@ -39,6 +39,7 @@ Here's a quick overview of the changes in Fiber `v3`:
 - [🧩 Services](#-services)
 - [📃 Log](#-log)
 - [📦 Storage Interface](#-storage-interface)
+- [🔍 fiberlint](#-fiberlint)
 - [🧬 Middlewares](#-middlewares)
   - [Important Change for Accessing Middleware Data](#important-change-for-accessing-middleware-data)
   - [Adaptor](#adaptor)
@@ -1637,6 +1638,17 @@ DeleteWithContext(ctx context.Context, key string) error
 // ResetWithContext resets the storage and deletes all keys with a context.
 ResetWithContext(ctx context.Context) error
 ```
+
+## 🔍 fiberlint
+
+Fiber reuses the context and the request buffers once a handler returns, so a value kept past it becomes another request's. The new [`requestlife`](https://pkg.go.dev/github.com/gofiber/fiber/v3/analyzer/requestlife) analyzer finds such values, and `cmd/fiberlint` runs it as a `go vet` tool:
+
+```bash
+go install github.com/gofiber/fiber/v3/cmd/fiberlint@latest
+go vet -vettool=$(which fiberlint) ./...
+```
+
+It reports where request data or the request context provably escapes a handler (into a goroutine, a package-level variable, a variable shared across requests, a channel send, `time.AfterFunc`, or a function that keeps its parameter), with the call that read the value as related information. An intentional escape is silenced with `//fiberlint:ignore requestlife: <reason>`. See [Find Request Data That Outlives Its Handler](./guide/fiberlint.md) for what it reports and what it cannot see.
 
 ## 🧬 Middlewares
 
