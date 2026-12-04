@@ -408,6 +408,23 @@ func copyResponseHeaders(dst http.Header, src *fasthttp.ResponseHeader) {
 	}
 }
 
+// ownLength gives resp, whose body it holds whole, the length of that body where its header holds another: one a
+// handler set, or that of a stream a body then replaced. fasthttp's server sends such a body with its own length
+// whatever the header holds. net/http frames the response with the length it is given, so it sends nothing of a
+// longer body and leaves the client waiting for the rest of a shorter one. A header that holds no length keeps none,
+// which leaves the framing to net/http. As on fasthttp's server, the length a handler declared stays where no body
+// is sent and none is held, as for a HEAD request, and SetContentLength leaves it with a status that has no body.
+func ownLength(r *http.Request, resp *fasthttp.Response) {
+	n := len(resp.Body())
+	if resp.Header.ContentLength() == n || (n == 0 && r.Method == http.MethodHead) {
+		return
+	}
+	// The length reads 0 where the header holds none, too.
+	if len(resp.Header.Peek("Content-Length")) > 0 {
+		resp.Header.SetContentLength(n)
+	}
+}
+
 // trailersNeedChunks reports whether resp, whose body it holds whole, has to go out without the length a handler set
 // for it: it announces trailer fields, which follow a chunked body, and a Content-Length leaves net/http no chunks to
 // write on HTTP/1.1, so that it sends none of them. fasthttp's server decides it the same way, and likewise keeps
@@ -894,6 +911,9 @@ func Serve(w http.ResponseWriter, r *http.Request, app App, maxBodySize int64, r
 		panic(http.ErrAbortHandler)
 	}
 	bodyStream := resp.BodyStream()
+	if bodyStream == nil {
+		ownLength(r, resp)
+	}
 	copyResponseHeaders(w.Header(), &resp.Header)
 	if bodyStream == nil && trailersNeedChunks(r, resp) {
 		w.Header().Del("Content-Length")

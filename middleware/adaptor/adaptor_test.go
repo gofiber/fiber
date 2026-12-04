@@ -2040,6 +2040,100 @@ func Test_FiberApp_TrailersOrContentLength(t *testing.T) {
 	}
 }
 
+// Test_FiberApp_BodyLength pins that a body the response holds whole goes out behind net/http with its own length, as
+// from Fiber's own server, whatever length the response's header holds: one a handler set, or that of a stream a body
+// then replaced. net/http frames a response with the length it is given, so it sent nothing of a body that was longer
+// and left the client waiting for the rest of one that was shorter. A response that holds no length gets none, and
+// one that sends no body keeps the length a handler declared for it.
+func Test_FiberApp_BodyLength(t *testing.T) {
+	t.Parallel()
+	// More than net/http holds back of a response, so that it gives the response no length of its own.
+	large := strings.Repeat("data", 4<<10)
+	app := fiber.New()
+	held := func(length, body string) fiber.Handler {
+		return func(c fiber.Ctx) error {
+			c.Set(fiber.HeaderContentLength, length)
+			return c.SendString(body)
+		}
+	}
+	app.Get("/long", held("10", "data"))
+	app.Get("/short", held("2", "data"))
+	app.Get("/zero", held("0", "data"))
+	app.Get("/right", held("4", "data"))
+	app.Get("/declared", held("10", ""))
+	app.Get("/replaced", func(c fiber.Ctx) error {
+		if err := c.SendStream(strings.NewReader("stream body"), len("stream body")); err != nil {
+			return err
+		}
+		return c.SendString("data")
+	})
+	app.Get("/none", func(c fiber.Ctx) error { return c.SendString(large) })
+	app.Get("/unchanged", func(c fiber.Ctx) error {
+		c.Set(fiber.HeaderContentLength, "10")
+		c.Status(fiber.StatusNotModified)
+		return nil
+	})
+
+	h1 := httptest.NewServer(app)
+	t.Cleanup(h1.Close)
+	h2 := httptest.NewUnstartedServer(app)
+	h2.EnableHTTP2 = true
+	h2.StartTLS()
+	t.Cleanup(h2.Close)
+	behind := func(srv *httptest.Server, major int) func(*testing.T, string, string) *http.Response {
+		return func(t *testing.T, method, path string) *http.Response {
+			t.Helper()
+			req, err := http.NewRequestWithContext(t.Context(), method, srv.URL+path, http.NoBody)
+			require.NoError(t, err)
+			resp, err := srv.Client().Do(req)
+			require.NoError(t, err)
+			require.Equal(t, major, resp.ProtoMajor)
+			return resp
+		}
+	}
+	const recorder = "a recorder"
+	transports := map[string]func(*testing.T, string, string) *http.Response{
+		"HTTP/1.1": behind(h1, 1),
+		"HTTP/2":   behind(h2, 2),
+		recorder: func(_ *testing.T, method, path string) *http.Response {
+			return adaptorTestServe(app, apptest.Req(method, path)).Result()
+		},
+	}
+	for name, tc := range map[string]struct {
+		method, path string
+		length, body string // what the client is given
+		recorded     bool   // looked at on a recorder alone: a server sends no length with such a status
+	}{
+		"longer than the body":                 {method: http.MethodGet, path: "/long", length: "4", body: "data"},
+		"shorter than the body":                {method: http.MethodGet, path: "/short", length: "4", body: "data"},
+		"zero, with a body":                    {method: http.MethodGet, path: "/zero", length: "4", body: "data"},
+		"that of a stream a body replaced":     {method: http.MethodGet, path: "/replaced", length: "4", body: "data"},
+		"of a body that never came":            {method: http.MethodGet, path: "/declared", length: "0"},
+		"the body's own":                       {method: http.MethodGet, path: "/right", length: "4", body: "data"},
+		"none":                                 {method: http.MethodGet, path: "/none", body: large},
+		"longer than the body, for HEAD":       {method: http.MethodHead, path: "/long", length: "4"},
+		"of a body that HEAD does not ask for": {method: http.MethodHead, path: "/declared", length: "10"},
+		"with a status that has no body": {
+			method: http.MethodGet, path: "/unchanged", length: "10", recorded: true,
+		},
+	} {
+		for transport, send := range transports {
+			if tc.recorded && transport != recorder {
+				continue
+			}
+			t.Run(name+", "+transport, func(t *testing.T) {
+				t.Parallel()
+				resp := send(t, tc.method, tc.path)
+				body := apptest.Body(t, resp)
+				require.Equal(t, tc.length, resp.Header.Get(fiber.HeaderContentLength))
+				if tc.method == http.MethodGet {
+					require.Equal(t, tc.body, body)
+				}
+			})
+		}
+	}
+}
+
 func Test_FiberApp_NoBody(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
