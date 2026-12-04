@@ -305,10 +305,11 @@ func (app *App) Listen(addr string, config ...ListenConfig) error {
 		return fmt.Errorf("failed to listen: %w", err)
 	}
 
-	// Watch GracefulContext only once the listener exists, so that a bind that fails never
-	// runs the shutdown hooks, even for a context that is already done.
-	graceful := app.watchGracefulContext(&cfg)
-	defer graceful.stopAndWait()
+	// Start the run only once the listener exists, so that a bind that fails never runs the
+	// shutdown hooks, even for a GracefulContext that is already done, nor takes the shutdown
+	// that an earlier Shutdown left for the next run.
+	run := app.startRun(&cfg)
+	defer run.stopAndWait()
 
 	// Close the listener on any path that doesn't reach Serve (which otherwise
 	// takes ownership of it) — an early error return or a panicking hook — so
@@ -340,7 +341,7 @@ func (app *App) Listen(addr string, config ...ListenConfig) error {
 	app.hookServer()
 
 	served = true
-	return app.serve(graceful, ln)
+	return app.serve(run, ln)
 }
 
 // warnSupersededTLSFields logs the ListenConfig TLS fields a supplied TLSConfig
@@ -449,8 +450,8 @@ func (app *App) Listener(ln net.Listener, config ...ListenConfig) error {
 	warnIgnoredTLSFieldsOnListener(&cfg, ln)
 
 	// Graceful shutdown
-	graceful := app.watchGracefulContext(&cfg)
-	defer graceful.stopAndWait()
+	run := app.startRun(&cfg)
+	defer run.stopAndWait()
 
 	// prepare the server for the start
 	app.startupProcess()
@@ -476,7 +477,7 @@ func (app *App) Listener(ln net.Listener, config ...ListenConfig) error {
 	}
 	app.hookServer()
 
-	return app.serve(graceful, ln)
+	return app.serve(run, ln)
 }
 
 // Create listener function.
@@ -732,36 +733,18 @@ func (app *App) printRoutesMessage() {
 	_ = w.Flush() //nolint:errcheck // It is fine to ignore the error here
 }
 
-// gracefulWatch is what Listen, Listener and a prefork process hold for the GracefulContext of
-// their ListenConfig, from watchGracefulContext: a *gracefulRun when there is a context, an
-// inertWatch when there is none. The holder defers stopAndWait and hands its listener to Serve
-// only through App.serve.
-type gracefulWatch interface {
-	// wrap returns what to hand to Serve in place of ln.
-	wrap(ln net.Listener) net.Listener
-	// stopAndWait stops watching the context and waits out a shutdown that has begun. Serve
-	// returns once the listener closes, but the holder must not hand control back while that
-	// shutdown is still draining.
-	stopAndWait()
-}
-
-// inertWatch is the gracefulWatch of a ListenConfig without a GracefulContext: it changes nothing.
-type inertWatch struct{}
-
-func (inertWatch) wrap(ln net.Listener) net.Listener { return ln }
-
-func (inertWatch) stopAndWait() {}
-
-// serve hands ln to fasthttp through watch. Every Serve of Listen, Listener and a prefork child
-// goes through here: without watch.wrap, a shutdown that ran before Serve registered ln would
+// serve hands ln to fasthttp through run. Every Serve of Listen, Listener and a prefork child
+// goes through here: without run.wrap, a shutdown that ran before Serve registered ln would
 // leave Serve running for ever.
-func (app *App) serve(watch gracefulWatch, ln net.Listener) error {
-	return app.server.Serve(watch.wrap(ln))
+func (app *App) serve(run *gracefulRun, ln net.Listener) error {
+	return app.server.Serve(run.wrap(ln))
 }
 
-// gracefulRun is the graceful shutdown of one process serving through Listen, Listener or a
-// prefork child, or supervising as the prefork master: it ties ListenConfig.GracefulContext to
-// the listener the run serves.
+// gracefulRun is one run of the app: a Listen or Listener call, or a prefork child, from the
+// moment it has its listener until it returns, or the prefork master while it supervises. The
+// app keeps its runs, from startRun to stopAndWait, and every shutdown drains the runs it finds,
+// whether Shutdown, ShutdownWithTimeout, ShutdownWithContext or a GracefulContext started it. A
+// run whose ListenConfig has a GracefulContext also watches it.
 //
 // fasthttp's Shutdown closes only the listeners Serve has already registered, so one that
 // runs during startup closes nothing and the Serve that follows would never return. wrap
@@ -769,50 +752,86 @@ func (app *App) serve(watch gracefulWatch, ln net.Listener) error {
 type gracefulRun struct {
 	app *App
 	// stop ends the watch of the context and reports whether it did so before the shutdown began.
+	// It is nil when the run has no GracefulContext.
 	stop func() bool
 	// done is closed when the shutdown the watch started has finished.
 	done chan struct{}
-	// draining is set once that shutdown begins to stop the server from accepting: after the
-	// OnPreShutdown hooks, right before fasthttp is told to close its listeners.
+	// draining is set once a shutdown begins to stop the server from accepting: after the
+	// OnPreShutdown hooks, right before fasthttp is told to close its listeners. A run that takes
+	// the shutdown an earlier one left for it starts with it set.
 	draining atomic.Bool
 }
 
-// watchGracefulContext starts to watch cfg.GracefulContext, if there is one.
-func (app *App) watchGracefulContext(cfg *ListenConfig) gracefulWatch {
-	if cfg.GracefulContext == nil {
-		return inertWatch{}
+// startRun starts a run of the app and, when cfg has a GracefulContext, the watch of it. The
+// holder defers stopAndWait and hands its listener to Serve only through App.serve.
+func (app *App) startRun(cfg *ListenConfig) *gracefulRun {
+	g := &gracefulRun{app: app}
+
+	app.mutex.Lock()
+	if app.runs == nil {
+		app.runs = make(map[*gracefulRun]struct{})
 	}
+	app.runs[g] = struct{}{}
+	// A shutdown that found no run left itself for the next one: this run.
+	if app.shutdownPending {
+		app.shutdownPending = false
+		g.beginDraining()
+	}
+	app.mutex.Unlock()
 
-	return app.newGracefulRun(cfg)
-}
-
-// newGracefulRun starts a run that shuts the app down once cfg.GracefulContext, which must be
-// set, is done.
-func (app *App) newGracefulRun(cfg *ListenConfig) *gracefulRun {
-	g := &gracefulRun{app: app, done: make(chan struct{})}
-	// The closure keeps the timeout, not the whole config.
-	timeout := cfg.ShutdownTimeout
-	g.stop = context.AfterFunc(cfg.GracefulContext, func() {
-		defer close(g.done)
-		g.shutdown(timeout)
-	})
+	// The run is kept before the watch starts, so that a shutdown the context starts finds it.
+	if cfg.GracefulContext != nil {
+		g.done = make(chan struct{})
+		// The closure keeps the timeout, not the whole config.
+		timeout := cfg.ShutdownTimeout
+		g.stop = context.AfterFunc(cfg.GracefulContext, func() {
+			defer close(g.done)
+			g.shutdown(timeout)
+		})
+	}
 
 	return g
 }
 
+// stopAndWait stops watching the context, waits out a shutdown the watch has begun and ends the
+// run. Serve returns once the listener closes, but the holder must not hand control back while
+// that shutdown is still draining.
 func (g *gracefulRun) stopAndWait() {
-	if !g.stop() {
+	if g.stop != nil && !g.stop() {
 		<-g.done
 	}
+
+	g.app.mutex.Lock()
+	delete(g.app.runs, g)
+	g.app.mutex.Unlock()
 }
 
+// wrap returns what to hand to Serve in place of ln.
 func (g *gracefulRun) wrap(ln net.Listener) net.Listener {
 	return &gracefulListener{Listener: ln, draining: &g.draining}
 }
 
-// beginDraining records that the shutdown is about to stop the server from accepting.
+// beginDraining records that a shutdown is about to stop the server from accepting.
 func (g *gracefulRun) beginDraining() {
 	g.draining.Store(true)
+}
+
+// beginDraining tells the runs of the app that the shutdown is about to stop the server from
+// accepting. A shutdown that finds no run leaves itself for the next run, which takes it in
+// startRun: a Shutdown right after `go app.Listen(...)` can come before Listen has even started.
+// A shutdown that finds a run leaves nothing: a run that starts after it cannot be told from one
+// that serves the app again.
+func (app *App) beginDraining() {
+	app.mutex.Lock()
+	defer app.mutex.Unlock()
+
+	if len(app.runs) == 0 {
+		app.shutdownPending = true
+		return
+	}
+	for run := range app.runs {
+		run.beginDraining()
+	}
 }
 
 // shutdown is the shutdown the context asks for. It waits up to timeout for the connections to
@@ -828,11 +847,11 @@ func (g *gracefulRun) shutdown(timeout time.Duration) {
 	// The OnPostShutdown hooks are fired by the shutdown with the real error, so we must not
 	// fire them again here or they would run twice. That error is already delivered to those
 	// hooks, so it is intentionally ignored here.
-	_ = g.app.runShutdown(ctx, g.beginDraining) //nolint:errcheck // error is delivered to OnPostShutdown hooks
+	_ = g.app.runShutdown(ctx) //nolint:errcheck // error is delivered to OnPostShutdown hooks
 }
 
-// gracefulListener ends Serve once the shutdown that GracefulContext started is draining, that
-// is, has begun to stop the server from accepting, however early that is.
+// gracefulListener ends Serve once a shutdown of the app is draining, that is, has begun to stop
+// the server from accepting, however early that is.
 //
 // Serve registers a listener before it first accepts on it, and the shutdown sets draining
 // before it closes the registered listeners. So either the shutdown finds the listener and
