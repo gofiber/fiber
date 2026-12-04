@@ -608,7 +608,7 @@ Auto-generated `HEAD` routes appear in tooling such as `app.Stack()` and cover t
 Other changes to existing routing behavior, made so routes can be named and annotated safely:
 
 - `Name()` after `app.Use("/prefix", subApp)` is a no-op: the mount is not a route of its own, so there is nothing to name. Name the sub-app's routes in the sub-app.
-- `OnRoute` and `OnName` hooks run after the router lock is released and receive a snapshot of the route, so they may call other `App` methods; changes to the snapshot are not applied.
+- `OnRoute` and `OnName` hooks run after the router lock is released and receive a snapshot of the route, so they may call other `App` methods; assigning a field of the snapshot does not change the route, but its slices and annotation values are shared with it and must be treated as read-only.
 - The function passed to `RemoveRouteFunc` receives a copy of each route; writes to it are discarded.
 - `GetRoute` and `GetRoutes` return copies; `Handlers`, `Params` and the values stored with `Annotate` are shared with the app and must not be modified.
 - `fiber.Register` gained `Name`, so `app.RouteChain(path).Get(handler).Name(name)` names a route. A type of your own that implements `fiber.Register` must add it.

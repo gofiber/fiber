@@ -125,11 +125,11 @@ func bodyMediaTypes(t reflect.Type) []string {
 		}
 	}
 	switch {
-	case anyField(t, map[reflect.Type]bool{}, jsonField):
+	case anyField(t, map[reflect.Type]bool{}, embedsBodyStruct, jsonField):
 		return nil
-	case anyField(t, map[reflect.Type]bool{}, tagged(tagForm)):
+	case anyField(t, map[reflect.Type]bool{}, embedsBodyStruct, tagged(tagForm)):
 		return []string{fiber.MIMEApplicationForm, fiber.MIMEMultipartForm}
-	case anyField(t, map[reflect.Type]bool{}, tagged(tagXML)):
+	case anyField(t, map[reflect.Type]bool{}, embedsBodyStruct, tagged(tagXML)):
 		return []string{fiber.MIMEApplicationXML}
 	default:
 		return nil
@@ -145,15 +145,17 @@ func isBodylessMethod(method string) bool {
 	}
 }
 
-// hasTaggedField reports whether a struct, or one it embeds, has an exported field with the tag.
+// hasTaggedField reports whether a struct, or one it embeds, has an exported field with the tag. An embedded
+// struct is searched whatever its json tag: json:"-" hides it from a JSON body, not from the parameter binders.
 func hasTaggedField(t reflect.Type, tag string) bool {
-	return anyField(t, map[reflect.Type]bool{}, func(field *reflect.StructField) bool { return field.Tag.Get(tag) != "" })
+	descend := func(field *reflect.StructField) bool { return embedsParamStruct(field, tag) }
+	return anyField(t, map[reflect.Type]bool{}, descend, func(field *reflect.StructField) bool { return field.Tag.Get(tag) != "" })
 }
 
 // hasBodyFields reports whether a struct has a field bound from the body: one with a body tag, or one with no
 // tag for another location.
 func hasBodyFields(t reflect.Type) bool {
-	return anyField(t, map[reflect.Type]bool{}, func(field *reflect.StructField) bool {
+	return anyField(t, map[reflect.Type]bool{}, embedsBodyStruct, func(field *reflect.StructField) bool {
 		// A body tag other than "-" binds the field from that body; json:"-" only keeps it out of a JSON one.
 		for _, tag := range [...]string{tagJSON, tagForm, tagXML} {
 			if value := field.Tag.Get(tag); value != "" && value != "-" {
@@ -167,15 +169,34 @@ func hasBodyFields(t reflect.Type) bool {
 	})
 }
 
-func anyField(t reflect.Type, seen map[reflect.Type]bool, match func(*reflect.StructField) bool) bool {
+// embedsStruct reports whether a field embeds a struct whose fields are promoted to the parameter binders.
+func embedsStruct(field *reflect.StructField) bool {
+	return field.Anonymous && derefType(field.Type).Kind() == reflect.Struct
+}
+
+// embedsParamStruct reports whether a field embeds a struct whose fields are promoted to the binder of the tag:
+// an embed tagged for it is a parameter of its own, as appendModelFields documents it.
+func embedsParamStruct(field *reflect.StructField, tag string) bool {
+	return embedsStruct(field) && field.Tag.Get(tag) == ""
+}
+
+// embedsBodyStruct reports whether a field embeds a struct whose fields are promoted into a JSON body: a json
+// tag either hides it ("-") or makes it a nested object.
+func embedsBodyStruct(field *reflect.StructField) bool {
+	return embedsStruct(field) && field.Tag.Get(tagJSON) == ""
+}
+
+// anyField reports whether a struct has an exported field that matches, searching the embedded structs descend
+// accepts.
+func anyField(t reflect.Type, seen map[reflect.Type]bool, descend, match func(*reflect.StructField) bool) bool {
 	if t.Kind() != reflect.Struct || seen[t] {
 		return false
 	}
 	seen[t] = true
 	for i := range t.NumField() {
 		field := t.Field(i)
-		if field.Anonymous && derefType(field.Type).Kind() == reflect.Struct && field.Tag.Get(tagJSON) == "" {
-			if anyField(derefType(field.Type), seen, match) {
+		if descend(&field) {
+			if anyField(derefType(field.Type), seen, descend, match) {
 				return true
 			}
 			continue
@@ -274,9 +295,10 @@ func hasBodyTag(field *reflect.StructField) bool {
 	return false
 }
 
-// embeddedStruct returns the struct an embedded field holds; a nil pointer holds none.
+// embeddedStruct returns the struct an embedded field holds; a nil pointer holds none. Its json tag does not
+// matter: the parameter binders fill the fields of an embedded struct the JSON decoder skips.
 func embeddedStruct(field *reflect.StructField, value reflect.Value) (reflect.Value, bool) {
-	if !field.Anonymous || derefType(field.Type).Kind() != reflect.Struct || field.Tag.Get(tagJSON) != "" {
+	if !embedsStruct(field) {
 		return reflect.Value{}, false
 	}
 	if value.Kind() == reflect.Pointer {
@@ -309,7 +331,7 @@ func takeTagged(dst, src reflect.Value, tag string) {
 	t := dst.Type()
 	for i := range t.NumField() {
 		field := t.Field(i)
-		if source, ok := embeddedStruct(&field, src.Field(i)); ok {
+		if source, ok := embeddedStruct(&field, src.Field(i)); ok && field.Tag.Get(tag) == "" {
 			target := dst.Field(i)
 			if target.Kind() == reflect.Pointer && target.IsNil() && target.CanSet() && field.Type.Elem().Kind() == reflect.Struct {
 				target.Set(reflect.New(field.Type.Elem()))

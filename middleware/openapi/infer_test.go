@@ -624,7 +624,9 @@ func Test_OpenAPI_ExplicitSecurityWinsOverMiddleware(t *testing.T) {
 		spec := rfSpec(t, func(app *fiber.App) {
 			Doc(app.Get("/x", chainKeyAuth(), listUsers)).Security(map[string][]string{"oauth": {"read"}})
 		},
-			Config{SecuritySchemes: map[string]any{"oauth": map[string]any{"type": "oauth2"}}})
+			Config{SecuritySchemes: map[string]any{"oauth": map[string]any{"type": "oauth2", "flows": map[string]any{
+				"clientCredentials": map[string]any{"tokenUrl": "https://example.com/token", "scopes": map[string]any{"read": "Read access"}},
+			}}}})
 		op := modelOperation(t, spec, "/x", "get")
 		require.Equal(t, []any{map[string]any{"oauth": []any{"read"}}}, op["security"])
 		require.NotContains(t, chainResponses(t, op), "401")

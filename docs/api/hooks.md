@@ -47,7 +47,7 @@ Runs after each route is registered. The callback receives the route so you can 
 A registration that covers several methods runs the hook once per method: `Add` runs it once for each method it lists, and `Use` and `All` once for each entry of `RequestMethods`. Fiber also runs it for every `HEAD` route it generates for a `GET` route, which happens when the app starts or when [`RebuildTree`](./app.md#rebuildtree) runs.
 
 :::note
-The callback runs after the router lock is released and receives a snapshot of the route, so it may call other `App` methods such as `GetRoute` or `Name`. Changes made to the snapshot are not applied to the route.
+The callback runs after the router lock is released and receives a snapshot of the route, so it may call other `App` methods such as `GetRoute` or `Name`. Assigning a field of the snapshot does not change the route, but its slices, such as `Handlers` and `Params`, and its annotation values are shared with the route, so treat them as read-only.
 :::
 
 ```go title="Signature"

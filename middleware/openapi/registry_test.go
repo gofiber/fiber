@@ -1008,8 +1008,7 @@ func Test_OpenAPI_TypedRejectsWhatDoesNotBind(t *testing.T) {
 
 	plain := httptest.NewRequest(fiber.MethodPost, "/body", strings.NewReader("x"))
 	plain.Header.Set(fiber.HeaderContentType, "application/x-unknown")
-	resp := apptest.Do(t, app, plain)
-	require.NotEqual(t, fiber.StatusOK, resp.StatusCode, "a body the binder cannot read is refused")
+	apptest.Expect(t, app, plain, fiber.StatusUnprocessableEntity) // a body the binder cannot read is refused
 
 	// A non-struct request binds nothing.
 	apptest.Expect(t, app, httptest.NewRequest(fiber.MethodPost, "/scalar", http.NoBody), fiber.StatusNoContent)
@@ -1078,4 +1077,37 @@ func Test_OpenAPI_CustomSchemaFallbacks(t *testing.T) {
 	require.Equal(t, plain, resolveDiscriminator(plain, nil, reg), "no mapping to resolve")
 	unresolvable := resolveDiscriminator(map[string]any{"propertyName": "kind", "mapping": map[string]any{"a": 42}}, nil, reg)
 	require.NotContains(t, unresolvable, "mapping", "a mapping that names no component is dropped")
+}
+
+type TypedHiddenParams struct {
+	ID   int `uri:"id"`
+	Page int `query:"page"`
+}
+
+type typedHiddenEmbedRequest struct {
+	Name              string `json:"name"`
+	TypedHiddenParams `json:"-"`
+}
+
+func Test_OpenAPI_TypedBindsParametersOfAJSONHiddenEmbed(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	handler := func(_ fiber.Ctx, req *typedHiddenEmbedRequest) (*strictEcho, error) {
+		return &strictEcho{Name: req.Name, ID: req.ID, Page: req.Page}, nil
+	}
+	Typed(app, fiber.MethodGet, "/m5/:id", handler)
+	Typed(app, fiber.MethodPost, "/m5/:id", handler)
+	send := func(req *http.Request) *strictEcho {
+		var got strictEcho
+		require.NoError(t, json.Unmarshal(apptest.BodyBytes(t, apptest.Expect(t, app, req, fiber.StatusOK)), &got))
+		return &got
+	}
+
+	got := send(httptest.NewRequest(fiber.MethodGet, "/m5/7?page=2", http.NoBody))
+	require.Equal(t, &strictEcho{ID: 7, Page: 2}, got, "json:\"-\" hides the embed from the body, not from the binders")
+	require.Equal(t, &strictEcho{Name: "ann", ID: 7}, send(rfJSONPost("/m5/7", `{"name":"ann","ID":9,"Page":3}`)))
+	spec := modelSpec(t, app)
+	for _, method := range []string{"get", "post"} {
+		require.Contains(t, chainParams(t, modelOperation(t, spec, "/m5/{id}", method)), "query:page", method)
+	}
 }

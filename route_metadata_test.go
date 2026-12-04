@@ -99,22 +99,31 @@ func Test_Mount_StartupConcurrentSubAppDocHelpers(t *testing.T) {
 	app := New()
 	app.Use("/api", sub)
 
-	stop := make(chan struct{})
-	var wg sync.WaitGroup
-	wg.Go(func() {
+	workUntilCleanup(t, func(i int) { annotate(t, sub.Get(fmt.Sprintf("/x%d", i), testHandlerOK), "ok") })
+
+	apptest.Expect(t, app, "/api/x", StatusOK)
+}
+
+// workUntilCleanup calls work with 0, 1, 2, ... on another goroutine until the test ends, even when it fails,
+// and then waits a bounded time for the goroutine to stop.
+func workUntilCleanup(t *testing.T, work func(i int)) {
+	t.Helper()
+	stop, done := make(chan struct{}), make(chan struct{})
+	t.Cleanup(func() {
+		close(stop)
+		apptest.Recv(t, done, boundedTimeout, "the worker goroutine did not stop")
+	})
+	go func() {
+		defer close(done)
 		for i := 0; ; i++ {
 			select {
 			case <-stop:
 				return
 			default:
 			}
-			annotate(t, sub.Get(fmt.Sprintf("/x%d", i), testHandlerOK), "ok")
+			work(i)
 		}
-	})
-
-	apptest.Expect(t, app, "/api/x", StatusOK)
-	close(stop)
-	wg.Wait()
+	}()
 }
 
 func Test_Hooks_OutsideRouterLock(t *testing.T) {
@@ -578,9 +587,12 @@ func Test_Name_ReachesRoutesRegisteredThroughDomainRouters(t *testing.T) {
 		app := New()
 		api := app.Group("/api")
 		api.Get("/y", testHandlerOK)
-		api.Domain("b.example.com").Name("bar")
+		domain := api.Domain("b.example.com")
+		domain.Name("bar")
+		require.Empty(t, app.GetRoute("bar").Path, "Name does nothing before the domain router's first registration")
 
-		require.Equal(t, "/api/y", app.GetRoute("bar").Path)
+		domain.Get("/z", testHandlerOK).Name("baz")
+		require.Equal(t, "/api/z", app.GetRoute("baz").Path)
 	})
 }
 
@@ -683,18 +695,9 @@ func Test_Mount_StartupConcurrentWithNestedSubApp(t *testing.T) {
 	app := New()
 	app.Use("/api", sub)
 
-	stop := make(chan struct{})
-	var wg sync.WaitGroup
-	wg.Go(func() {
-		for i := 0; ; i++ {
-			select {
-			case <-stop:
-				return
-			default:
-			}
-			annotate(t, sub.Get(fmt.Sprintf("/y%d", i), testHandlerOK), "ok")
-			_ = sub.GetRoutes()
-		}
+	workUntilCleanup(t, func(i int) {
+		annotate(t, sub.Get(fmt.Sprintf("/y%d", i), testHandlerOK), "ok")
+		_ = sub.GetRoutes()
 	})
 
 	apptest.Bounded(t, boundedTimeout, "startup with a nested mount", func() {
@@ -703,8 +706,6 @@ func Test_Mount_StartupConcurrentWithNestedSubApp(t *testing.T) {
 			assert.Equal(t, StatusOK, resp.StatusCode)
 		}
 	})
-	close(stop)
-	wg.Wait()
 }
 
 func Test_Name_AfterRepeatedUseNamesOnlyTheLatestRegistration(t *testing.T) {

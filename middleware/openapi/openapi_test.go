@@ -460,9 +460,8 @@ func Test_OpenAPI_ConfigValues(t *testing.T) {
 	}
 	app.Use(New(cfg))
 
-	resp := apptest.Expect(t, app, "/spec.json", fiber.StatusOK)
 	var spec openAPISpec
-	require.NoError(t, json.NewDecoder(resp.Body).Decode(&spec))
+	require.NoError(t, json.Unmarshal(apptest.BodyBytes(t, apptest.Expect(t, app, "/spec.json", fiber.StatusOK)), &spec))
 	require.Equal(t, openAPIInfo{Title: cfg.Title, Version: cfg.Version, Description: cfg.Description}, spec.Info)
 	require.Len(t, spec.Servers, 1)
 	require.Equal(t, cfg.ServerURL, spec.Servers[0].URL)

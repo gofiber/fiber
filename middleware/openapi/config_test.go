@@ -629,6 +629,10 @@ func Test_OpenAPI_SlowSpecBuildDoesNotBlockOtherRequests(t *testing.T) {
 	otherApp := fiber.New()
 	otherApp.Use(handler)
 
+	// Unblock the encoder even when an assertion below stops the test, or its goroutine stays parked.
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(unblock)
 	built := make(chan error, 1)
 	go func() {
 		resp, err := slowApp.Test(httptest.NewRequest(fiber.MethodGet, "/openapi.json", http.NoBody), fiber.TestConfig{Timeout: 10 * time.Second})
@@ -640,7 +644,7 @@ func Test_OpenAPI_SlowSpecBuildDoesNotBlockOtherRequests(t *testing.T) {
 	apptest.Recv(t, started, 10*time.Second, "the slow build did not start")
 	apptest.Expect(t, otherApp, "/openapi.json", fiber.StatusOK)
 	apptest.Expect(t, slowApp, "/swagger", fiber.StatusOK)
-	close(release)
+	unblock()
 	require.NoError(t, apptest.Recv(t, built, 10*time.Second, "the slow build did not finish"))
 }
 

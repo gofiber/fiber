@@ -344,7 +344,8 @@ What the model gives you:
   explicitly. Form media types read `form` tags and XML ones `xml` tags; a
   struct used for several gets one component each (`_form`, `_xml`).
 - **Nullability**: pointer fields are nullable, spelled for the document's
-  version.
+  version. Slice and map fields are not, though a nil one marshals as `null`;
+  see [Supported types](#supported-types).
 
 :::caution Maps are raw schemas
 A `map[string]any` passed where a schema is expected is used as the schema
@@ -1249,8 +1250,15 @@ app.Use(openapi.New(openapi.Config{
 | implements `encoding.TextMarshaler` | `string` |
 
 Embedded structs are flattened into the parent with the conflict rules of
-`encoding/json`. A recursive struct becomes a bare `{"type": "object"}` where the
-cycle repeats, and fields with no JSON representation are skipped.
+`encoding/json`, and fields with no JSON representation are skipped. Where a
+recursive struct repeats, a schema reflected for a route (`Accepts`, `Returns`,
+`Params`) refers back to its component with a `$ref`, which a pointer field
+makes nullable with an `anyOf`. `SchemaOf` has no components to refer to, so
+there the cycle becomes a bare `{"type": "object"}`.
+
+A slice or map field is documented as non-null, but `encoding/json` writes a nil
+one as `null`. Tag such a field `omitempty`, or make sure it is never nil, such
+as `Items: []Item{}`; use a pointer field for a value that is meant to be `null`.
 
 ### Struct field tags
 

@@ -833,11 +833,8 @@ func (d *domainRouter) Name(name string) Router {
 		d.group.Name(name)
 		return d
 	}
-	regID := d.cursor.Load()
-	if regID == 0 && d.group != nil {
-		regID = d.group.cursor.Load()
-	}
-	d.app.applyNameToRegistration(regID, name)
+	// Only this router's own registration: like Annotate, Name does nothing before it registers a route.
+	d.app.applyNameToRegistration(d.cursor.Load(), name)
 	return d
 }
 
