@@ -137,26 +137,41 @@ var errBoom = errors.New("boom")
 
 // Test_HTTPHandler_PanicReachesErrorHandler pins that a panic in an adapted handler is recovered, as net/http's server
 // recovers one, and answered by the ErrorHandler with an error that keeps the panic value and its stack, rather than
-// taking the process down, which it did with no recover middleware installed.
+// taking the process down, which it did with no recover middleware installed. The default error handler answers it
+// with a 500, or with the status of a *fiber.Error the handler panicked with, as it answers a panic the recover
+// middleware caught in a Fiber handler, and with the message of the panic's error, not of its value, either way.
 func Test_HTTPHandler_PanicReachesErrorHandler(t *testing.T) {
 	t.Parallel()
-	for name, register := range adaptedRegistrations {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			handled := make(chan error, 1)
-			app := fiber.New(fiber.Config{ErrorHandler: func(c fiber.Ctx, err error) error {
-				handled <- err
-				return fiber.DefaultErrorHandler(c, err)
-			}})
-			register(app, http.HandlerFunc(func(http.ResponseWriter, *http.Request) { panic(errBoom) }))
+	for value, tc := range map[string]struct {
+		panics any
+		status int
+	}{
+		"an error":      {panics: errBoom, status: fiber.StatusInternalServerError},
+		"a fiber error": {panics: fiber.ErrUnauthorized, status: fiber.StatusUnauthorized},
+		"another value": {panics: "boom", status: fiber.StatusInternalServerError},
+	} {
+		for name, register := range adaptedRegistrations {
+			t.Run(value+", "+name, func(t *testing.T) {
+				t.Parallel()
+				handled := make(chan error, 1)
+				app := fiber.New(fiber.Config{ErrorHandler: func(c fiber.Ctx, err error) error {
+					handled <- err
+					return fiber.DefaultErrorHandler(c, err)
+				}})
+				register(app, http.HandlerFunc(func(http.ResponseWriter, *http.Request) { panic(tc.panics) }))
 
-			apptest.ExpectBody(t, app, "/stream/x", fiber.StatusInternalServerError, "net/http handler panicked")
-			err := apptest.Recv(t, handled, 10*time.Second)
-			require.ErrorIs(t, err, errBoom)
-			var withStack interface{ Stack() []byte }
-			require.ErrorAs(t, err, &withStack)
-			require.Contains(t, string(withStack.Stack()), "context_test.go", "the stack is the handler's")
-		})
+				apptest.ExpectBody(t, app, "/stream/x", tc.status, "net/http handler panicked")
+				err := apptest.Recv(t, handled, 10*time.Second)
+				if cause, isError := tc.panics.(error); isError {
+					require.ErrorIs(t, err, cause)
+				} else {
+					require.EqualError(t, errors.Unwrap(err), "boom", "the error is made of the value")
+				}
+				var withStack interface{ Stack() []byte }
+				require.ErrorAs(t, err, &withStack)
+				require.Contains(t, string(withStack.Stack()), "context_test.go", "the stack is the handler's")
+			})
+		}
 	}
 }
 
