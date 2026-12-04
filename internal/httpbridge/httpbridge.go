@@ -392,6 +392,27 @@ func copyResponseHeaders(dst http.Header, src *fasthttp.ResponseHeader) {
 	}
 }
 
+// copyResponseTrailers hands dst the trailer fields of src once the body was written to its end, each under
+// http.TrailerPrefix, which net/http takes for a trailer field set after the header was written: those the Trailer
+// field announced, and those added as the response ends, as a net/http handler the app adapts may add them. fasthttp
+// keeps the values of trailer fields apart from the header fields, so All, which the header is copied with, yields the
+// announcement and none of them, and Fiber's server writes them after the last chunk.
+//
+// The values are copied: net/http writes them once the handler has returned, and the response is reset by then.
+func copyResponseTrailers(dst http.Header, src *fasthttp.ResponseHeader) {
+	for _, key := range src.PeekTrailerKeys() {
+		values := src.PeekAllTrailer(utils.UnsafeString(key))
+		if len(values) == 0 {
+			continue // announced and never set: Fiber's server writes no line for it either
+		}
+		owned := make([]string, len(values))
+		for i, v := range values {
+			owned[i] = string(v)
+		}
+		dst[http.TrailerPrefix+textproto.CanonicalMIMEHeaderKey(string(key))] = owned
+	}
+}
+
 var (
 	// ErrRemoteAddrEmpty is resolveRemoteAddr's error for an empty address.
 	ErrRemoteAddrEmpty = errors.New("remote address cannot be empty")
@@ -867,6 +888,7 @@ func Serve(w http.ResponseWriter, r *http.Request, app App, maxBodySize int64, r
 	}
 	if bodyStream == nil {
 		_, _ = w.Write(resp.Body()) //nolint:errcheck // not needed
+		copyResponseTrailers(w.Header(), &resp.Header)
 		return
 	}
 
@@ -915,6 +937,8 @@ func Serve(w http.ResponseWriter, r *http.Request, app App, maxBodySize int64, r
 				// so the exchange is ended as its own reverse proxy ends one whose copy fails.
 				panic(http.ErrAbortHandler)
 			}
+			// The stream ended whole, and what set a trailer field as it ended has: the fields follow the body.
+			copyResponseTrailers(w.Header(), &resp.Header)
 			break
 		}
 	}
