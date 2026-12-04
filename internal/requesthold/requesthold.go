@@ -143,8 +143,9 @@ func Rebind(ctx *fasthttp.RequestCtx, resp *fasthttp.Response) {
 	}
 }
 
-// Pending reports whether the net/http handler of the request on ctx still runs. A caller that owns ctx
-// and would reuse it must leave it to the handler then: the next Reset waits for the handler.
+// Pending reports whether the net/http handler of the request on ctx still runs. A caller that owns ctx must not
+// reuse it then. Its Reset of the request waits for the handler before it closes any other value of the request, so
+// a caller that cannot wait leaves that Reset to a goroutine.
 func Pending(ctx *fasthttp.RequestCtx) bool {
 	hd, ok := ctx.UserValue(holdKey{}).(*hold)
 	return ok && hd.running.Load() > 0
