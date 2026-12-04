@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/textproto"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
@@ -23,6 +24,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/requesthold"
 	"github.com/gofiber/fiber/v3/internal/unsent"
+	"github.com/gofiber/fiber/v3/log"
 	"github.com/gofiber/utils/v2"
 	"github.com/valyala/fasthttp"
 )
@@ -202,6 +204,20 @@ func (p *pooledCtx) reset() {
 	p.conn.ctx, p.conn.remoteAddr, p.conn.localAddr = nil, nil, nil
 	p.tlsConn.ctx, p.tlsConn.remoteAddr, p.tlsConn.localAddr = nil, nil, nil
 	p.tlsConn.state = tls.ConnectionState{}
+}
+
+// resetAfterHandler resets p for a request whose net/http handler outlived the response: the hold is the first value
+// of the request, and its Close waits for the handler before any other value is closed and before anything of the
+// request is given up. It runs on a goroutine of its own, where the panic of a value's Close would end the process
+// and not the one exchange net/http's server ends for a panic in Serve, so it is logged with its stack and goes no
+// further.
+func (p *pooledCtx) resetAfterHandler() {
+	defer func() {
+		if rec := recover(); rec != nil {
+			log.Errorw("panic recovered in the reset of a request", "panic", rec, "stack", string(debug.Stack()))
+		}
+	}()
+	p.reset()
 }
 
 // disabledLogger is shared: it is stateless, and reusing one value keeps
@@ -656,10 +672,17 @@ func Serve(w http.ResponseWriter, r *http.Request, app App, maxBodySize int64, r
 	// must not store or count one.
 	unsent.MarkHijack(fctx)
 	defer func() {
-		// As fasthttp's server does, leave a timed-out ctx to the handler that may still run on it. So for
-		// a net/http handler that flushed and outlived its response: the reset would wait for it.
-		// A hijack stays on the ctx, which no Reset clears, so a hijacked ctx is not reused either.
-		if fctx.LastTimeoutErrorResponse() == nil && !requesthold.Pending(fctx) && !fctx.Hijacked() {
+		switch {
+		case fctx.LastTimeoutErrorResponse() != nil || fctx.Hijacked():
+			// As fasthttp's server does, a timed-out ctx is left to the handler that may still run on it. A hijack
+			// stays on the ctx, which no Reset clears, so a hijacked ctx is not reused either.
+		case requesthold.Pending(fctx):
+			// A net/http handler flushed and outlived its response, as it does once the client has left. The reset
+			// waits for it, which Fiber's server does on the goroutine of the connection; net/http's server ends the
+			// exchange when this returns, so the reset is left to a goroutine. The ctx is not reused after it: what
+			// the handler left running still reads the strings of its request, which are views of this ctx.
+			go pctx.resetAfterHandler()
+		default:
 			pctx.reset()
 			ctxPool.Put(pctx)
 		}
