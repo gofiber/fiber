@@ -130,8 +130,9 @@ jobs:
             "$OPENAPI_EXPORT_DIR/openapi-3.1.1.json" \
             "$OPENAPI_EXPORT_DIR/openapi-3.2.0.json"
 
+      # Only when a check failed, so the rejected documents can be downloaded and inspected.
       - name: Upload documents
-        if: ${{ always() }}
+        if: ${{ failure() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: openapi-documents
