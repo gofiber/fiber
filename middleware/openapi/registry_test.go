@@ -2,6 +2,7 @@ package openapi
 
 import (
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"maps"
 	"net/http"
@@ -1110,4 +1111,86 @@ func Test_OpenAPI_TypedBindsParametersOfAJSONHiddenEmbed(t *testing.T) {
 	for _, method := range []string{"get", "post"} {
 		require.Contains(t, chainParams(t, modelOperation(t, spec, "/m5/{id}", method)), "query:page", method)
 	}
+}
+
+type crossSourceRequest struct {
+	XMLName xml.Name `json:"-" xml:"request"`
+	Q       string   `query:"q"`
+	Name    string   `json:"name" xml:"name"`
+	Both    string   `json:"both" query:"both"`
+	ID      int      `uri:"id"`
+}
+
+func Test_OpenAPI_TypedIgnoresKeysNamedAfterAnotherSourcesField(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	echo := func(_ fiber.Ctx, req *crossSourceRequest) (*strictEcho, error) {
+		return &strictEcho{ID: req.ID, Name: req.Name, Plain: req.Q, Token: req.Both}, nil
+	}
+	Typed(app, fiber.MethodPost, "/users/:id", echo)
+	Typed(app, fiber.MethodGet, "/users/:id", echo)
+	send := func(req *http.Request) *strictEcho {
+		var got strictEcho
+		require.NoError(t, json.Unmarshal(apptest.BodyBytes(t, apptest.Expect(t, app, req, fiber.StatusOK)), &got))
+		return &got
+	}
+
+	// A body key named after a path parameter's Go name, with a value that is not even an int, is ignored.
+	got := send(rfJSONPost("/users/7", `{"ID":"ignored","Q":"body","name":"ann"}`))
+	require.Equal(t, &strictEcho{ID: 7, Name: "ann"}, got)
+	// A query key named after a path parameter's Go name is ignored too.
+	got = send(httptest.NewRequest(fiber.MethodGet, "/users/7?q=x&ID=ignored&Name=query", http.NoBody))
+	require.Equal(t, &strictEcho{ID: 7, Plain: "x"}, got)
+
+	// A field both the body and the query bind keeps the body's value, and takes the query's otherwise.
+	require.Equal(t, "body", send(rfJSONPost("/users/7?both=query", `{"both":"body"}`)).Token)
+	require.Equal(t, "query", send(rfJSONPost("/users/7?both=query", `{}`)).Token)
+
+	xmlReq := httptest.NewRequest(fiber.MethodPost, "/users/7", strings.NewReader(`<request><name>ann</name><ID>x</ID></request>`))
+	xmlReq.Header.Set(fiber.HeaderContentType, fiber.MIMEApplicationXML)
+	require.Equal(t, &strictEcho{ID: 7, Name: "ann"}, send(xmlReq), "an XML body binds its own fields only")
+
+	// A malformed value of a real body field still fails.
+	apptest.Expect(t, app, rfJSONPost("/users/7", `{"name":1}`), fiber.StatusBadRequest)
+}
+
+type selfEmbedded struct {
+	*selfEmbedded        //nolint:unused // only its type matters: the view walk must not loop on it
+	Q             string `query:"q"`
+}
+
+type hiddenAuth struct {
+	Token string `header:"X-Token"`
+}
+
+type hiddenAuthRequest struct {
+	*hiddenAuth
+	Q string `query:"q"`
+}
+
+func Test_OpenAPI_TypedSourceViewEdgeCases(t *testing.T) {
+	t.Parallel()
+	query := func(field *reflect.StructField) bool { return field.Tag.Get("query") != "" }
+	embedded := func(field *reflect.StructField) bool { return embedsParamStruct(field, "query") }
+
+	require.Nil(t, newSourceView(reflect.TypeFor[typedDiamond](), embedded, query), "a name at the same depth twice hides both")
+	view := newSourceView(reflect.TypeFor[selfEmbedded](), embedded, query)
+	require.NotNil(t, view, "a struct that embeds itself is walked once")
+	require.Equal(t, 1, view.typ.NumField())
+
+	// A nil pointer to an unexported embedded struct cannot be allocated, so its field is left unset.
+	app := fiber.New()
+	Typed(app, fiber.MethodGet, "/h", func(_ fiber.Ctx, req *hiddenAuthRequest) (*strictEcho, error) {
+		return &strictEcho{Plain: req.Q, Token: func() string {
+			if req.hiddenAuth == nil {
+				return ""
+			}
+			return req.Token
+		}()}, nil
+	})
+	var got strictEcho
+	req := httptest.NewRequest(fiber.MethodGet, "/h?q=x", http.NoBody)
+	req.Header.Set("X-Token", "tok")
+	require.NoError(t, json.Unmarshal(apptest.BodyBytes(t, apptest.Expect(t, app, req, fiber.StatusOK)), &got))
+	require.Equal(t, strictEcho{Plain: "x"}, got)
 }

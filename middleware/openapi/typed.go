@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/utils/v2"
 )
 
 // Empty is the response type of a typed route that answers with no body.
@@ -35,8 +36,9 @@ func WithMiddleware(handlers ...any) TypedOption {
 // body (`json`, `form`, `xml` or untagged), and the success response from Res. The request is bound as it is
 // documented: a field is filled from the query, the path, a header or a cookie only when it carries that tag, and
 // a field tagged only for a parameter is neither part of the body schema nor filled from the body. That is
-// stricter than c.Bind().All, which also matches a field by its Go name in every source. A request that does
-// not bind or validate is answered with 400. The result is written as JSON.
+// stricter than c.Bind().All, which also matches a field by its Go name in every source. Each source is decoded
+// with only its own fields, so a key named after a field of another source is ignored, not rejected. A request
+// that does not bind or validate is answered with 400. The result is written as JSON.
 //
 // Handlers are not inspected for their types, so a plain handler has to be documented with Accepts, Returns and
 // Params; Typed is the registration that does it for you. It returns the route's [RouteDoc], to document it
@@ -155,18 +157,19 @@ func hasTaggedField(t reflect.Type, tag string) bool {
 // hasBodyFields reports whether a struct has a field bound from the body: one with a body tag, or one with no
 // tag for another location.
 func hasBodyFields(t reflect.Type) bool {
-	return anyField(t, map[reflect.Type]bool{}, embedsBodyStruct, func(field *reflect.StructField) bool {
-		// A body tag other than "-" binds the field from that body; json:"-" only keeps it out of a JSON one.
-		for _, tag := range [...]string{tagJSON, tagForm, tagXML} {
-			if value := field.Tag.Get(tag); value != "" && value != "-" {
-				return true
-			}
-		}
-		if field.Tag.Get(tagJSON) == "-" {
-			return false
-		}
-		return !taggedForAnotherLocation(field, tagJSON)
-	})
+	return anyField(t, map[reflect.Type]bool{}, embedsBodyStruct, isBodyField)
+}
+
+// isBodyField reports whether a field is bound from the body: it has a body tag other than "-", or no tag at all
+// for another location. json:"-" only keeps a field out of a JSON body.
+func isBodyField(field *reflect.StructField) bool {
+	if hasBodyTag(field) {
+		return true
+	}
+	if field.Tag.Get(tagJSON) == "-" {
+		return false
+	}
+	return !taggedForAnotherLocation(field, tagJSON)
 }
 
 // embedsStruct reports whether a field embeds a struct whose fields are promoted to the parameter binders.
@@ -208,10 +211,16 @@ func anyField(t reflect.Type, seen map[reflect.Type]bool, descend, match func(*r
 	return false
 }
 
-// typedBinding is how a typed route fills its request: the locations that have tagged fields, and the body.
+// typedBinding is how a typed route fills its request: a view for the body and one for each location that has
+// tagged fields.
 type typedBinding struct {
-	locations []ParamLocation
-	body      bool
+	body      *sourceView
+	locations []locationView
+}
+
+type locationView struct {
+	view     *sourceView
+	location ParamLocation
 }
 
 func newTypedBinding(t reflect.Type, method string) *typedBinding {
@@ -221,11 +230,20 @@ func newTypedBinding(t reflect.Type, method string) *typedBinding {
 		return binding
 	}
 	for _, location := range typedLocations {
-		if hasTaggedField(t, modelTagByLocation[location]) {
-			binding.locations = append(binding.locations, location)
+		tag := modelTagByLocation[location]
+		descend := func(field *reflect.StructField) bool { return embedsParamStruct(field, tag) }
+		taggedFor := func(field *reflect.StructField) bool {
+			value := field.Tag.Get(tag)
+			name, _, _ := utils.CutByte(value, ',')
+			return value != "" && name != "-"
+		}
+		if view := newSourceView(t, descend, taggedFor); view != nil {
+			binding.locations = append(binding.locations, locationView{location: location, view: view})
 		}
 	}
-	binding.body = hasBodyFields(t) && !isBodylessMethod(method)
+	if !isBodylessMethod(method) {
+		binding.body = newSourceView(t, embedsBodyStruct, isBodyField)
+	}
 	return binding
 }
 
@@ -234,9 +252,10 @@ var typedLocations = [...]ParamLocation{ParamInPath, ParamInQuery, ParamInHeader
 // bodyTags are the tags of the body decoders.
 var bodyTags = [...]string{tagJSON, tagForm, tagXML, "cbor", "msgpack"}
 
-// bind fills req from the request. Fiber's binders match an untagged field by its Go name, in every source, so
-// each source is bound into a scratch value and only the fields tagged for it are taken over: a client cannot
-// set a body field from a header, a cookie or the query, nor a parameter from the body.
+// bind fills req from the request. Fiber's binders match an untagged field by its Go name, in every source, so each
+// source is decoded into a view that holds only the fields bound from it, and the view is copied into req: a
+// client cannot set a body field from a header, a cookie or the query, nor a parameter from the body, and a key
+// named after a field of another source is ignored instead of failing the request.
 func (b *typedBinding) bind(c fiber.Ctx, req any) error {
 	dst := reflect.ValueOf(req).Elem()
 	if dst.Kind() != reflect.Struct {
@@ -245,30 +264,31 @@ func (b *typedBinding) bind(c fiber.Ctx, req any) error {
 	binder := c.Bind().SkipValidation(true)
 	defer binder.SkipValidation(false)
 
-	if b.body && len(c.Request().Body()) > 0 {
-		if err := binder.Body(req); err != nil {
+	if b.body != nil && len(c.Request().Body()) > 0 {
+		view := reflect.New(b.body.typ)
+		if err := binder.Body(view.Interface()); err != nil {
 			return typedBadRequest(err)
 		}
-		clearParameterFields(dst)
+		b.body.copyInto(dst, view.Elem())
 	}
-	for _, location := range b.locations {
-		scratch := reflect.New(dst.Type())
+	for _, source := range b.locations {
+		view := reflect.New(source.view.typ)
 		var err error
-		switch location {
+		switch source.location {
 		case ParamInPath:
-			err = binder.URI(scratch.Interface())
+			err = binder.URI(view.Interface())
 		case ParamInQuery:
-			err = binder.Query(scratch.Interface())
+			err = binder.Query(view.Interface())
 		case ParamInHeader:
-			err = binder.Header(scratch.Interface())
+			err = binder.Header(view.Interface())
 		case ParamInCookie:
-			err = binder.Cookie(scratch.Interface())
+			err = binder.Cookie(view.Interface())
 		default:
 		}
 		if err != nil {
 			return typedBadRequest(err)
 		}
-		takeTagged(dst, scratch.Elem(), modelTagByLocation[location])
+		source.view.copyInto(dst, view.Elem())
 	}
 
 	if validator := c.App().Config().StructValidator; validator != nil {
@@ -277,6 +297,107 @@ func (b *typedBinding) bind(c fiber.Ctx, req any) error {
 		}
 	}
 	return nil
+}
+
+// sourceView is a struct type that holds only the fields one source binds, with the fields of embedded structs
+// promoted to the top as the decoders promote them, and the index path of each field in the request struct.
+type sourceView struct {
+	typ   reflect.Type
+	paths [][]int
+}
+
+// newSourceView builds the view of the fields of t that keep accepts, searching the embedded structs descend
+// accepts; nil when no field is kept. As in Go, a shallower field hides a deeper one of the same name, and two
+// at the same depth hide each other.
+func newSourceView(t reflect.Type, descend, keep func(*reflect.StructField) bool) *sourceView {
+	type candidate struct {
+		path  []int
+		field reflect.StructField
+		depth int
+	}
+	var candidates []candidate
+	var walk func(t reflect.Type, prefix []int, depth int, seen map[reflect.Type]bool)
+	walk = func(t reflect.Type, prefix []int, depth int, seen map[reflect.Type]bool) {
+		if seen[t] {
+			return
+		}
+		seen[t] = true
+		defer delete(seen, t)
+		for i := range t.NumField() {
+			field := t.Field(i)
+			path := append(slices.Clip(prefix), i)
+			if descend(&field) {
+				walk(derefType(field.Type), path, depth+1, seen)
+				continue
+			}
+			if field.IsExported() && keep(&field) {
+				candidates = append(candidates, candidate{field: field, path: path, depth: depth})
+			}
+		}
+	}
+	walk(t, nil, 0, map[reflect.Type]bool{})
+
+	byName := make(map[string][]int, len(candidates))
+	for i := range candidates {
+		byName[candidates[i].field.Name] = append(byName[candidates[i].field.Name], i)
+	}
+	view := &sourceView{}
+	var fields []reflect.StructField
+	for i := range candidates {
+		shallowest, count := candidates[i].depth, 0
+		for _, j := range byName[candidates[i].field.Name] {
+			shallowest = min(shallowest, candidates[j].depth)
+		}
+		for _, j := range byName[candidates[i].field.Name] {
+			if candidates[j].depth == shallowest {
+				count++
+			}
+		}
+		if candidates[i].depth != shallowest || count > 1 {
+			continue
+		}
+		field := candidates[i].field
+		fields = append(fields, reflect.StructField{Name: field.Name, Type: field.Type, Tag: field.Tag})
+		view.paths = append(view.paths, candidates[i].path)
+	}
+	if len(fields) == 0 {
+		return nil
+	}
+	view.typ = reflect.StructOf(fields)
+	return view
+}
+
+// copyInto copies the fields a source set in view into dst. A value already set, by the body or an earlier
+// source, is kept; an embedded struct held by a nil pointer is allocated when one of its fields is set.
+func (v *sourceView) copyInto(dst, view reflect.Value) {
+	for i, path := range v.paths {
+		value := view.Field(i)
+		if value.IsZero() {
+			continue
+		}
+		target, ok := settableField(dst, path)
+		if ok && target.IsZero() {
+			target.Set(value)
+		}
+	}
+}
+
+// settableField returns the field at path in v, allocating the embedded structs held by nil pointers on the way;
+// false when it cannot be set, as through a nil pointer to an unexported struct.
+func settableField(v reflect.Value, path []int) (reflect.Value, bool) {
+	for depth, index := range path {
+		if depth > 0 && v.Kind() == reflect.Pointer {
+			if v.IsNil() {
+				if !v.CanSet() {
+					return reflect.Value{}, false
+				}
+				v.Set(reflect.New(v.Type().Elem()))
+			}
+			v = v.Elem()
+		}
+		v = v.Field(index)
+	}
+	return v, v.CanSet()
 }
 
 func typedBadRequest(err error) error {
@@ -293,59 +414,4 @@ func hasBodyTag(field *reflect.StructField) bool {
 		}
 	}
 	return false
-}
-
-// embeddedStruct returns the struct an embedded field holds; a nil pointer holds none. Its json tag does not
-// matter: the parameter binders fill the fields of an embedded struct the JSON decoder skips.
-func embeddedStruct(field *reflect.StructField, value reflect.Value) (reflect.Value, bool) {
-	if !embedsStruct(field) {
-		return reflect.Value{}, false
-	}
-	if value.Kind() == reflect.Pointer {
-		if value.IsNil() {
-			return reflect.Value{}, false
-		}
-		value = value.Elem()
-	}
-	return value, value.Kind() == reflect.Struct
-}
-
-// clearParameterFields zeroes what a body decoder put into the fields that are parameters only.
-func clearParameterFields(dst reflect.Value) {
-	t := dst.Type()
-	for i := range t.NumField() {
-		field := t.Field(i)
-		if inner, ok := embeddedStruct(&field, dst.Field(i)); ok {
-			clearParameterFields(inner)
-			continue
-		}
-		if field.IsExported() && !hasBodyTag(&field) && taggedForAnotherLocation(&field, tagJSON) {
-			dst.Field(i).SetZero()
-		}
-	}
-}
-
-// takeTagged copies the fields tagged for a source from the value bound from it. A value already set, by the
-// body or an earlier source, is kept.
-func takeTagged(dst, src reflect.Value, tag string) {
-	t := dst.Type()
-	for i := range t.NumField() {
-		field := t.Field(i)
-		if source, ok := embeddedStruct(&field, src.Field(i)); ok && field.Tag.Get(tag) == "" {
-			target := dst.Field(i)
-			if target.Kind() == reflect.Pointer && target.IsNil() && target.CanSet() && field.Type.Elem().Kind() == reflect.Struct {
-				target.Set(reflect.New(field.Type.Elem()))
-			}
-			if inner, held := embeddedStruct(&field, target); held {
-				takeTagged(inner, source, tag)
-			}
-			continue
-		}
-		if !field.IsExported() || field.Tag.Get(tag) == "" || field.Tag.Get(tag) == "-" {
-			continue
-		}
-		if dst.Field(i).IsZero() && !src.Field(i).IsZero() {
-			dst.Field(i).Set(src.Field(i))
-		}
-	}
 }

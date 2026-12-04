@@ -609,8 +609,10 @@ bind it (a field tagged `json:"-" form:"name"` is a form field).
 - **Binding**: each field is filled only from the source it is tagged for.
   Unlike `c.Bind().All`, a field is never matched by its Go name in another
   source, so a client cannot set a body field such as `IsAdmin` with a header,
-  a cookie or a query parameter. A request that does not bind or validate gets
-  a `400`.
+  a cookie or a query parameter. Each source is decoded with only its own
+  fields, so a key named after a field of another source, such as `ID` in the
+  JSON body for a `uri:"id"` field, is ignored rather than rejected. A request
+  that does not bind or validate gets a `400`.
 - **Response**: written as JSON with the status from `WithStatus` (`200` by
   default). `Empty` as the response type answers with no body (`204` by default).
 - **Options**: `WithMiddleware` runs handlers before the typed one. `Typed`
