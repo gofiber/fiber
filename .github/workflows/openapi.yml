@@ -1,8 +1,10 @@
 name: OpenAPI
 
-# Checks the documents the OpenAPI middleware generates against the official OpenAPI JSON Schemas
-# (3.0, 3.1 and 3.2), using @seriousme/openapi-schema-validator. The documents come from the
-# feature-rich app in middleware/openapi/spec_test.go (exportApp), one per version in exportVersions.
+# Checks the documents the OpenAPI middleware generates: against the official OpenAPI JSON Schemas
+# (3.0, 3.1 and 3.2) with @seriousme/openapi-schema-validator, and with Redocly CLI's correctness rules
+# (.github/redocly.yaml), which add what a schema cannot express, such as path parameters matching the
+# path template and unique operation ids. The documents come from the feature-rich app in
+# middleware/openapi/spec_test.go (exportApp), one per version in exportVersions.
 
 on:
   workflow_dispatch:
@@ -26,6 +28,7 @@ on:
       - "go.mod"
       - "go.sum"
       - ".github/workflows/openapi.yml"
+      - ".github/redocly.yaml"
   pull_request:
     paths:
       - "middleware/openapi/**"
@@ -44,6 +47,7 @@ on:
       - "go.mod"
       - "go.sum"
       - ".github/workflows/openapi.yml"
+      - ".github/redocly.yaml"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
@@ -59,6 +63,8 @@ jobs:
     env:
       OPENAPI_EXPORT_DIR: ${{ github.workspace }}/.openapi-export
       VALIDATOR_DIR: ${{ github.workspace }}/.openapi-validator
+      REDOCLY_TELEMETRY: "off"
+      REDOCLY_SUPPRESS_UPDATE_NOTICE: "true"
     steps:
       - name: Fetch Repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -81,8 +87,11 @@ jobs:
           mkdir -p "$OPENAPI_EXPORT_DIR"
           go test -run '^Test_OpenAPI_ExportDocuments$' -count=1 ./middleware/openapi
 
-      - name: Install validator
-        run: npm install --no-save --ignore-scripts --prefix "$VALIDATOR_DIR" @seriousme/openapi-schema-validator@2.12.0
+      - name: Install validators
+        run: |
+          npm install --no-save --ignore-scripts --prefix "$VALIDATOR_DIR" \
+            @seriousme/openapi-schema-validator@2.12.0 \
+            @redocly/cli@2.87.0
 
       - name: Validate documents
         run: |
@@ -108,6 +117,18 @@ jobs:
             fi
           done
           exit "$failed"
+
+      - name: Lint documents with Redocly
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          # Keep in sync with exportVersions in middleware/openapi/spec_test.go.
+          node "$VALIDATOR_DIR/node_modules/@redocly/cli/bin/cli.js" lint \
+            --config .github/redocly.yaml \
+            --format=github-actions \
+            "$OPENAPI_EXPORT_DIR/openapi-3.0.3.json" \
+            "$OPENAPI_EXPORT_DIR/openapi-3.1.1.json" \
+            "$OPENAPI_EXPORT_DIR/openapi-3.2.0.json"
 
       - name: Upload documents
         if: ${{ always() }}
