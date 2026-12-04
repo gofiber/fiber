@@ -102,6 +102,62 @@ func main() {
 - compiled matchers are reused across requests, so custom matchers must be safe
   for concurrent use
 
+## Many Idle Keep-Alive Connections
+
+Every open connection holds memory, even while it waits for its next request.
+With a large number of mostly idle keep-alive connections, for example many
+clients behind long-lived connection pools, that memory can outweigh the cost
+of serving the requests themselves. [`ReduceMemoryUsage`](../api/fiber.md#reducememoryusage)
+trades CPU for that memory.
+
+```go title="Example"
+package main
+
+import (
+    "time"
+
+    "github.com/gofiber/fiber/v3"
+)
+
+func main() {
+    app := fiber.New(fiber.Config{
+        ReduceMemoryUsage: true,
+        IdleTimeout:       60 * time.Second,
+    })
+
+    // ...
+}
+```
+
+### What it changes
+
+- While a connection waits for its next request, fasthttp returns the request
+  context and the read buffer to their pools instead of keeping them on the
+  connection, so an idle connection costs little more than the goroutine
+  fasthttp runs for every connection.
+- After each response, the write buffer goes back to its pool as well, and the
+  request and response body buffers are not kept for the next request.
+
+### What it costs
+
+- **One request at a time per connection:** each request takes its read, write
+  and body buffers from the pools again, so the extra CPU per request is small.
+- **Pipelined requests:** each response is flushed on its own instead of several
+  responses being written in one go, so the CPU per request grows a lot and the
+  throughput drops. Leave it off for clients that pipeline.
+
+### Notes
+
+- With [`StreamRequestBody`](../api/fiber.md#streamrequestbody) enabled,
+  fasthttp keeps the read buffer on the connection between requests, so an idle
+  connection saves only part of the memory.
+- The goroutine per connection stays. To bound how long an idle connection holds
+  it, set [`IdleTimeout`](../api/fiber.md#idletimeout); when both `IdleTimeout`
+  and [`ReadTimeout`](../api/fiber.md#readtimeout) are zero, which is the
+  default, idle connections are never closed by the server.
+- The effect depends on the workload, so compare the memory and CPU usage of your
+  application with the option on and off before keeping it.
+
 ## Related Performance Reading
 
 - [Zero Allocation](../intro.md#zero-allocation): why `Ctx` values are reused across requests and how to copy them safely
