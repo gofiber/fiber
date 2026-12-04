@@ -283,7 +283,9 @@ func (r *Response) Save(v any) error {
 		}
 		// Close the writer if it implements io.WriteCloser
 		if pc, ok := p.(io.WriteCloser); ok {
-			_ = pc.Close() //nolint:errcheck // not needed
+			if err := pc.Close(); err != nil {
+				return fmt.Errorf("failed to close response body writer: %w", err)
+			}
 		}
 
 		return nil
