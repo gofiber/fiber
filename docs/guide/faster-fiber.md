@@ -122,6 +122,7 @@ import (
 func main() {
     app := fiber.New(fiber.Config{
         ReduceMemoryUsage: true,
+        ReadTimeout:       10 * time.Second,
         IdleTimeout:       60 * time.Second,
     })
 
@@ -149,12 +150,14 @@ func main() {
 ### Notes
 
 - With [`StreamRequestBody`](../api/fiber.md#streamrequestbody) enabled,
-  fasthttp keeps the read buffer on the connection between requests, so an idle
-  connection saves only part of the memory.
-- The goroutine per connection stays. To bound how long an idle connection holds
-  it, set [`IdleTimeout`](../api/fiber.md#idletimeout); when both `IdleTimeout`
-  and [`ReadTimeout`](../api/fiber.md#readtimeout) are zero, which is the
-  default, idle connections are never closed by the server.
+  fasthttp keeps the read buffer and the request context on the connection
+  between requests, so an idle connection saves only part of the memory.
+- The goroutine per connection stays. To bound how long a keep-alive connection
+  waits for its next request, set [`IdleTimeout`](../api/fiber.md#idletimeout).
+  A new connection waits for its first request under
+  [`ReadTimeout`](../api/fiber.md#readtimeout) instead, so set both to bound
+  every idle connection; when both are zero, which is the default, idle
+  connections are never closed by the server.
 - The effect depends on the workload, so compare the memory and CPU usage of your
   application with the option on and off before keeping it.
 
