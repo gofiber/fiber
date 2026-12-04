@@ -20,6 +20,7 @@ import (
 	"github.com/gofiber/fiber/v3/middleware/earlydata"
 	"github.com/gofiber/fiber/v3/middleware/healthcheck"
 	"github.com/gofiber/fiber/v3/middleware/idempotency"
+	"github.com/gofiber/fiber/v3/middleware/limiter"
 	recoverer "github.com/gofiber/fiber/v3/middleware/recover"
 	"github.com/gofiber/fiber/v3/middleware/responsetime"
 	"github.com/gofiber/fiber/v3/middleware/session"
@@ -641,4 +642,98 @@ func Test_OpenAPI_SlowSpecBuildDoesNotBlockOtherRequests(t *testing.T) {
 	apptest.Expect(t, slowApp, "/swagger", fiber.StatusOK)
 	close(release)
 	require.NoError(t, apptest.Recv(t, built, 10*time.Second, "the slow build did not finish"))
+}
+
+func Test_OpenAPI_NewValidatesDocumentedResponsesAndParameters(t *testing.T) {
+	t.Parallel()
+	handler := func(c fiber.Ctx) error { return c.Next() }
+	for _, tc := range []struct {
+		want string
+		cfg  Config
+	}{
+		{"openapi: Defaults[0].Responses has an invalid status code: 1000", Config{Defaults: []Defaults{{Responses: map[int]RouteResponse{1000: {}}}}}},
+		{"openapi: Defaults[1].Responses has an invalid status code: 99", Config{Defaults: []Defaults{{}, {Responses: map[int]RouteResponse{99: {}}}}}},
+		{"openapi: Defaults[0].Parameters[0].Name is required", Config{Defaults: []Defaults{{Parameters: []RouteParameter{{In: ParamInQuery}}}}}},
+		{`openapi: Defaults[0].Parameters[1].In is not a parameter location: "body"`, Config{Defaults: []Defaults{{Parameters: []RouteParameter{{Name: "a"}, {Name: "b", In: "body"}}}}}},
+		{`openapi: PathItems["/a"].Parameters[0].Name is required`, Config{PathItems: map[string]PathItem{"/a": {Parameters: []RouteParameter{{Name: " "}}}}}},
+		{`openapi: PathItems["/a"].Parameters[0].In is not a parameter location: "form"`, Config{PathItems: map[string]PathItem{"/a": {Parameters: []RouteParameter{{Name: "x", In: "form"}}}}}},
+		{"openapi: Middleware[0].Responses has an invalid status code: -1", Config{Middleware: []MiddlewareDoc{{Handler: handler, Responses: map[int]RouteResponse{-1: {}}}}}},
+		{"openapi: Middleware[0].Parameters[0].Name is required", Config{Middleware: []MiddlewareDoc{{Handler: handler, Parameters: []RouteParameter{{}}}}}},
+		{`openapi: Middleware[0].Parameters[0].In is not a parameter location: "nowhere"`, Config{Middleware: []MiddlewareDoc{{Handler: handler, Parameters: []RouteParameter{{Name: "x", In: "nowhere"}}}}}},
+	} {
+		require.PanicsWithValue(t, tc.want, func() { New(tc.cfg) })
+	}
+	require.NotPanics(t, func() {
+		New(Config{
+			Defaults:   []Defaults{{Responses: map[int]RouteResponse{0: {}, 100: {}, 599: {}}, Parameters: []RouteParameter{{Name: "q"}, {Name: "H", In: " Header "}}}},
+			PathItems:  map[string]PathItem{"/a": {Parameters: []RouteParameter{{Name: "raw", In: ParamInQuerystring}}}},
+			Middleware: []MiddlewareDoc{{Handler: handler, Responses: map[int]RouteResponse{429: {}}, Parameters: []RouteParameter{{Name: "c", In: ParamInCookie}}}},
+		})
+	}, "a default response, an empty location and any ParamIn location are accepted")
+}
+
+func Test_OpenAPI_CustomMiddlewareResponseWinsOverABuiltInOne(t *testing.T) {
+	t.Parallel()
+	gate := func(c fiber.Ctx) error { return c.Next() }
+	spec := rfSpec(t, func(app *fiber.App) {
+		app.Use(limiter.New(), gate)
+		app.Get("/a", listUsers)
+		Doc(app.Get("/b", listUsers)).Response(fiber.StatusTooManyRequests, "declared by the route")
+	}, Config{Middleware: []MiddlewareDoc{{Handler: gate, Responses: map[int]RouteResponse{fiber.StatusTooManyRequests: {Description: "quota of the tenant"}}}}})
+	tooMany := rfResp(t, spec, "/a", "get", "429")
+	require.Equal(t, "quota of the tenant", tooMany["description"])
+	require.Contains(t, chainHeaders(t, tooMany), fiber.HeaderRetryAfter, "the limiter's header is still documented")
+	require.Equal(t, "declared by the route", rfResp(t, spec, "/b", "get", "429")["description"])
+}
+
+func Test_securitySchemes_KeyAuthAPIKeyKeepsTheJWTBearerFormat(t *testing.T) {
+	t.Parallel()
+	var both middlewareSet
+	both.add(kindJWT)
+	both.add(kindKeyAuth)
+	schemes := newSecuritySchemes(&Config{KeyAuthLookup: &APIKeyLookup{In: "header", Name: "X-API-Key"}})
+	schemes.use(both)
+	declared := schemes.declarations()
+	require.Equal(t, "JWT", requireMap(t, declared[securitySchemeBearer])["bearerFormat"], "keyauth reads an API key, not the bearer token")
+	require.Contains(t, declared, securitySchemeAPIKey)
+
+	bearer := newSecuritySchemes(&Config{})
+	bearer.use(both)
+	require.NotContains(t, requireMap(t, bearer.declarations()[securitySchemeBearer]), "bearerFormat", "a keyauth bearer token need not be a JWT")
+}
+
+func Test_coversRoute_GreedySegmentBeforeMorePrefix(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		prefix, path string
+		want         bool
+	}{
+		{"/files/+/private", "/files/public", false},
+		{"/files/+/private", "/files/private", false},
+		{"/files/+/private", "/files/x/private", true},
+		{"/files/+/private", "/files/:id/private/doc", true},
+		{"/files/+/private", "/files/a/b/private", true},
+		{"/files/+/private", "/files/x/public", false},
+		{"/files/*/private", "/files/private", false},
+		{"/files/*/private", "/files/x/private", true},
+		{"/files/+/private", "/files/*/private", false},
+		{"/files/+/private", "/files/:id?/private", false},
+		{"/files/v+/private", "/files/v1/private", false},
+		{"/files/+/:id<int>", "/files/x/7", false},
+		{"/files/+/:id<int>", "/files/x/7/y", false},
+		{"/files/+/a/b", "/files/x/a/b/c", true},
+		{"/files/+/a/b", "/files/x/a/c", false},
+		{"/files/+", "/files/public", true},
+		{"/files/+", "/files", false},
+		{"/d/:label", "/d/:label+suffix", true},
+	} {
+		require.Equal(t, tc.want, coversRoute(tc.prefix, tc.path, stringsEqual), "%q covers %q", tc.prefix, tc.path)
+	}
+	spec := rfSpec(t, func(app *fiber.App) {
+		app.Use("/files/+/private", chainKeyAuth())
+		app.Get("/files/public", listUsers)
+		app.Get("/files/x/private", listUsers)
+	})
+	require.Nil(t, rfSecurity(t, spec, "/files/public"))
+	require.Equal(t, rfRequirement("bearerAuth"), rfSecurity(t, spec, "/files/x/private"))
 }

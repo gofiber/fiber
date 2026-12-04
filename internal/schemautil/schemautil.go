@@ -2,6 +2,7 @@
 package schemautil
 
 import (
+	"encoding"
 	"encoding/json"
 	"reflect"
 	"strconv"
@@ -28,10 +29,25 @@ const (
 	typeNumber  = "number"
 )
 
-var jsonNumberType = reflect.TypeFor[json.Number]()
+var (
+	jsonNumberType    = reflect.TypeFor[json.Number]()
+	jsonMarshalerType = reflect.TypeFor[json.Marshaler]()
+	textMarshalerType = reflect.TypeFor[encoding.TextMarshaler]()
+)
+
+// marshalsItself reports whether values of t choose their own JSON form, which need not match their Go kind.
+func marshalsItself(t reflect.Type) bool {
+	for _, iface := range [...]reflect.Type{jsonMarshalerType, textMarshalerType} {
+		if t.Implements(iface) || reflect.PointerTo(t).Implements(iface) {
+			return true
+		}
+	}
+	return false
+}
 
 // enumType names the JSON Schema type all the enum's values share. An enum that allows null names none: a
-// single type would exclude the null value the enum explicitly permits.
+// single type would exclude the null value the enum explicitly permits, and neither does one with a value that
+// marshals itself (a json.Marshaler or encoding.TextMarshaler), whose JSON type its Go kind does not tell.
 func enumType(values any) (string, bool) {
 	list := reflect.ValueOf(values)
 	if list.Kind() != reflect.Slice {
@@ -43,7 +59,7 @@ func enumType(values any) (string, bool) {
 		if item.Kind() == reflect.Interface {
 			item = item.Elem()
 		}
-		if !item.IsValid() {
+		if !item.IsValid() || marshalsItself(item.Type()) {
 			return "", false
 		}
 		var typ string

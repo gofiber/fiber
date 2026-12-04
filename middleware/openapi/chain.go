@@ -210,8 +210,10 @@ func coversRoute(prefix, path string, equal segmentEqual) bool {
 		segment, nextPrefix, more := utils.CutByte(prefixRest, '/')
 		kind, tokens := classifySegment(segment)
 		switch {
+		case kind == segmentGreedy && !more:
+			return !pathDone || greedyMarker(segment) != plusMarker
 		case kind == segmentGreedy:
-			return !pathDone || !strings.Contains(tokens, "+")
+			return !pathDone && greedyCovers(segment, nextPrefix, pathRest, equal)
 		case kind == segmentOptional, pathDone:
 			return false
 		}
@@ -232,6 +234,32 @@ func coversRoute(prefix, path string, equal segmentEqual) bool {
 		}
 		prefixRest = nextPrefix
 	}
+}
+
+// greedyCovers reports whether a greedy prefix segment followed by more prefix segments covers the rest of a route:
+// the segment, a bare "*" or "+", stands for one or more of the route's literal or parameter segments, after which
+// the remaining prefix must cover what is left of the route. The router may bind the wildcard so that a parameter
+// after it no longer matches, so only a literal rest of the prefix is claimed; a partly literal greedy segment is not.
+func greedyCovers(segment, prefixRest, pathRest string, equal segmentEqual) bool {
+	if segment != "*" && segment != "+" {
+		return false
+	}
+	for rest := range strings.SplitSeq(prefixRest, "/") {
+		if kind, _ := classifySegment(rest); rest == "" || kind != segmentLiteral {
+			return false
+		}
+	}
+	for pathRest != "" {
+		var pathSegment string
+		pathSegment, pathRest, _ = utils.CutByte(pathRest, '/')
+		if kind, _ := classifySegment(pathSegment); pathSegment == "" || (kind != segmentLiteral && kind != segmentParam) {
+			return false
+		}
+		if pathRest != "" && coversRoute("/"+prefixRest, "/"+pathRest, equal) {
+			return true
+		}
+	}
+	return false
 }
 
 // paramSegmentCovers reports whether a parameter prefix segment is passed by every request the route segment answers;
@@ -348,7 +376,7 @@ func (s *securitySchemes) requirement(set middlewareSet) map[string][]string {
 func (s *securitySchemes) use(set middlewareSet) {
 	if set.has(kindJWT) || (set.has(kindKeyAuth) && s.keyAuthIsBearer()) {
 		s.bearer = true
-		if set.has(kindKeyAuth) {
+		if set.has(kindKeyAuth) && s.keyAuthIsBearer() {
 			s.jwtOnly = false
 		}
 	}
@@ -457,12 +485,32 @@ func applyErrorSchema(responses map[string]response, declared map[string]RouteRe
 	}
 }
 
-// applyMiddlewareResponses adds the responses and headers recognized middleware writes; declared responses only gain missing headers.
+// applyMiddlewareResponses adds the responses and headers recognized middleware writes; declared responses only gain
+// missing headers. For a status, the route's own response wins, then one of Config.Middleware, then the built-in one.
 func applyMiddlewareResponses(responses map[string]response, method string, set middlewareSet, cfg *Config, reg *schemaRegistry) {
 	readsOnly := method == fiber.MethodGet || method == fiber.MethodHead
 	addError := func(status, description string) {
 		if _, ok := responses[status]; !ok {
 			responses[status] = errorResponse(description, cfg, reg)
+		}
+	}
+	// Config.Middleware responses come before the built-in ones, so a status both document is the custom one.
+	for i := range cfg.Middleware {
+		if !set.has(kindCustom + middlewareKind(i)) {
+			continue
+		}
+		declared := make(map[string]RouteResponse, len(cfg.Middleware[i].Responses))
+		for status, resp := range cfg.Middleware[i].Responses {
+			key := keyDefault
+			if status != 0 {
+				key = utils.FormatInt(int64(status))
+			}
+			declared[key] = resp
+		}
+		for key, resp := range convertRouteResponses(declared, cfg.DefaultProduces, reg) {
+			if _, ok := responses[key]; !ok {
+				responses[key] = resp
+			}
 		}
 	}
 	if set.has(kindKeyAuth) || set.has(kindBasicAuth) || set.has(kindJWT) {
@@ -496,24 +544,6 @@ func applyMiddlewareResponses(responses map[string]response, method string, set 
 	// An early-data request is let through only for a safe method, and answered with 425 Too Early otherwise.
 	if set.has(kindEarlyData) && !isSafeMethod(method) {
 		addError("425", "Too Early")
-	}
-	for i := range cfg.Middleware {
-		if !set.has(kindCustom + middlewareKind(i)) {
-			continue
-		}
-		declared := make(map[string]RouteResponse, len(cfg.Middleware[i].Responses))
-		for status, resp := range cfg.Middleware[i].Responses {
-			key := keyDefault
-			if status != 0 {
-				key = utils.FormatInt(int64(status))
-			}
-			declared[key] = resp
-		}
-		for key, resp := range convertRouteResponses(declared, cfg.DefaultProduces, reg) {
-			if _, ok := responses[key]; !ok {
-				responses[key] = resp
-			}
-		}
 	}
 
 	for status, resp := range responses {

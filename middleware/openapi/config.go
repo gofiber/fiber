@@ -112,7 +112,8 @@ type MiddlewareDoc struct {
 	// Security is the requirement the middleware adds: scheme name to scopes. It joins the requirement of any
 	// authentication middleware chained with it, and an explicit Security(...) on a route replaces it.
 	Security map[string][]string
-	// Responses are documented on a route the middleware covers, keyed by status, unless the route declares the status.
+	// Responses are documented on a route the middleware covers, keyed by status (0 is the default response), unless
+	// the route declares the status; they replace what a recognized middleware documents for the same status.
 	Responses map[int]RouteResponse
 	// ResponseHeaders are added to every response of a route the middleware covers, keyed by header name.
 	ResponseHeaders map[string]any
@@ -554,6 +555,7 @@ func configDefault(config ...Config) Config {
 		panic("openapi: OpenAPIVersion must be a 3.0.x, 3.1.x or 3.2.x release, got " + strconv.Quote(cfg.OpenAPIVersion))
 	}
 	validateServers(cfg.Servers)
+	validateDocs(&cfg)
 	if utils.EqualFold(utils.TrimRight(normalizedPath(cfg.Path), '/'), utils.TrimRight(normalizedPath(cfg.UIPath), '/')) {
 		panic("openapi: Path and UIPath must differ: " + cfg.Path)
 	}
@@ -643,6 +645,45 @@ func cloneExtensions(cfg *Config) {
 		}
 		if lookup.Name == "" {
 			panic("openapi: KeyAuthLookup.Name is required")
+		}
+	}
+}
+
+// validateDocs panics on a response status or a parameter of Defaults, PathItems or Middleware that the route
+// helpers would reject: a status is 0 (the default response) or 100-599, and a parameter has a name and a
+// location of ParamIn* (an empty one is a query parameter).
+func validateDocs(cfg *Config) {
+	for i := range cfg.Defaults {
+		field := "Defaults[" + strconv.Itoa(i) + "]"
+		validateResponseStatuses(field, cfg.Defaults[i].Responses)
+		validateDocParameters(field, cfg.Defaults[i].Parameters)
+	}
+	for _, path := range sortedKeys(cfg.PathItems) {
+		validateDocParameters("PathItems["+strconv.Quote(path)+"]", cfg.PathItems[path].Parameters)
+	}
+	for i := range cfg.Middleware {
+		field := "Middleware[" + strconv.Itoa(i) + "]"
+		validateResponseStatuses(field, cfg.Middleware[i].Responses)
+		validateDocParameters(field, cfg.Middleware[i].Parameters)
+	}
+}
+
+func validateResponseStatuses(field string, responses map[int]RouteResponse) {
+	for status := range responses {
+		if status != 0 && (status < 100 || status > 599) {
+			panic("openapi: " + field + ".Responses has an invalid status code: " + strconv.Itoa(status))
+		}
+	}
+}
+
+func validateDocParameters(field string, params []RouteParameter) {
+	for i := range params {
+		param := field + ".Parameters[" + strconv.Itoa(i) + "]"
+		if utils.TrimSpace(params[i].Name) == "" {
+			panic("openapi: " + param + ".Name is required")
+		}
+		if location := params[i].In.Normalize(); location != "" && !validParamLocation(location, true) {
+			panic("openapi: " + param + ".In is not a parameter location: " + strconv.Quote(string(params[i].In)))
 		}
 	}
 }

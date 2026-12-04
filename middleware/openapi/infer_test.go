@@ -719,6 +719,7 @@ func Test_classifySegment(t *testing.T) {
 		"users": segmentLiteral, "": segmentLiteral, "a\\:b": segmentLiteral,
 		":id": segmentParam, ":id<int>": segmentParam, "v-:n": segmentParam, ":id<regex(a+)>": segmentParam,
 		":id?": segmentOptional, "*": segmentGreedy, "+": segmentGreedy,
+		":label+suffix": segmentParam, ":a<regex(x*)>": segmentParam, "a+:b": segmentParam, ":a-+": segmentGreedy, `\+`: segmentLiteral, ":name*x": segmentParam,
 	} {
 		kind, _ := classifySegment(segment)
 		require.Equal(t, want, kind, segment)

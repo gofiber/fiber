@@ -356,7 +356,7 @@ type segmentKind uint8
 func classifySegment(segment string) (segmentKind, string) { //nolint:gocritic // unnamedResult: named returns conflict with nonamedreturns linter
 	tokens := routeTokens(segment)
 	switch {
-	case strings.ContainsAny(tokens, "*+"):
+	case greedyMarker(segment) != 0:
 		return segmentGreedy, tokens
 	case strings.HasSuffix(tokens, "?"):
 		return segmentOptional, tokens
@@ -365,6 +365,42 @@ func classifySegment(segment string) (segmentKind, string) { //nolint:gocritic /
 	default:
 		return segmentLiteral, tokens
 	}
+}
+
+// The wildcards that make a greedy parameter: "+" needs at least one byte, "*" none.
+const (
+	starMarker = '*'
+	plusMarker = '+'
+)
+
+// greedyMarker returns the wildcard a segment holds outside its ":name" placeholders ('+' when it has one, else
+// '*'), or 0 for none. As in path.go, a placeholder name runs up to the first byte that ends a parameter, so the
+// '+' of ":label+suffix" belongs to the name; an escaped byte and a "<...>" constraint are never a wildcard.
+func greedyMarker(segment string) byte {
+	marker := byte(0)
+	inName := false
+	for i := 0; i < len(segment); i++ {
+		switch ch := segment[i]; {
+		case ch == constraintEscapeChar:
+			inName = false
+			i++ // the escaped character is a literal
+		case ch == ':':
+			inName = true
+		case inName && ch == constraintSpanStart:
+			_, next := scanConstraintSpan(segment, i)
+			i = next - 1
+		case inName:
+			inName = !parameterEnd[ch]
+		case ch == plusMarker && i+1 < len(segment) && strings.IndexByte(":+*", segment[i+1]) >= 0:
+			// As in findNextParamPosition, a '+' before another parameter start is a literal: "a+:b" is "a+" and :b.
+		case ch == plusMarker:
+			marker = plusMarker
+		case ch == starMarker && marker == 0:
+			marker = starMarker
+		default:
+		}
+	}
+	return marker
 }
 
 // Route constraints (":id<int>") type the schema; this grammar mirrors path.go's.
@@ -442,28 +478,28 @@ func applyConstraintToSchema(schema map[string]any, name string, args []string) 
 		}
 	case fiber.ConstraintMinLen:
 		setSchemaType(schema, schemaTypeString)
-		setIntSchemaKey(schema, "minLength", args, 0)
+		setIntBound(schema, "minLength", args, 0, lowerBound)
 	case fiber.ConstraintMaxLen:
 		setSchemaType(schema, schemaTypeString)
-		setIntSchemaKey(schema, "maxLength", args, 0)
+		setIntBound(schema, "maxLength", args, 0, upperBound)
 	case fiber.ConstraintLen:
 		setSchemaType(schema, schemaTypeString)
-		setIntSchemaKey(schema, "minLength", args, 0)
-		setIntSchemaKey(schema, "maxLength", args, 0)
+		setIntBound(schema, "minLength", args, 0, lowerBound)
+		setIntBound(schema, "maxLength", args, 0, upperBound)
 	case fiber.ConstraintBetweenLen:
 		setSchemaType(schema, schemaTypeString)
-		setIntSchemaKey(schema, "minLength", args, 0)
-		setIntSchemaKey(schema, "maxLength", args, 1)
+		setIntBound(schema, "minLength", args, 0, lowerBound)
+		setIntBound(schema, "maxLength", args, 1, upperBound)
 	case fiber.ConstraintMin:
 		setSchemaType(schema, schemaTypeInteger)
-		setIntSchemaKey(schema, "minimum", args, 0)
+		setIntBound(schema, "minimum", args, 0, lowerBound)
 	case fiber.ConstraintMax:
 		setSchemaType(schema, schemaTypeInteger)
-		setIntSchemaKey(schema, "maximum", args, 0)
+		setIntBound(schema, "maximum", args, 0, upperBound)
 	case fiber.ConstraintRange:
 		setSchemaType(schema, schemaTypeInteger)
-		setIntSchemaKey(schema, "minimum", args, 0)
-		setIntSchemaKey(schema, "maximum", args, 1)
+		setIntBound(schema, "minimum", args, 0, lowerBound)
+		setIntBound(schema, "maximum", args, 1, upperBound)
 	default:
 	}
 }
@@ -508,15 +544,25 @@ func setSchemaKey(schema map[string]any, key string, value any) {
 	}
 }
 
-func setIntSchemaKey(schema map[string]any, key string, args []string, idx int) {
+// setIntBound sets a bound from a constraint argument. The router enforces every chained constraint, so the
+// strongest bound wins whatever their order: the largest lower bound and the smallest upper bound.
+func setIntBound(schema map[string]any, key string, args []string, idx int, side boundSide) {
 	if idx >= len(args) {
 		return
 	}
-	n, err := utils.ParseInt(utils.TrimSpace(args[idx]))
+	parsed, err := utils.ParseInt(utils.TrimSpace(args[idx]))
 	if err != nil {
 		return
 	}
-	setSchemaKey(schema, key, int(n))
+	n := int(parsed)
+	if current, ok := schema[key].(int); ok {
+		if side == lowerBound {
+			n = max(n, current)
+		} else {
+			n = min(n, current)
+		}
+	}
+	schema[key] = n
 }
 
 type parsedConstraint struct {

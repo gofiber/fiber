@@ -1146,13 +1146,37 @@ func nonEmptyValue(t reflect.Type) map[string]any {
 	}
 }
 
+// scalarType is the one type a schema's type keyword names besides null: a nullable property is ["integer",
+// "null"] in 3.1 (3.0 keeps "integer" next to nullable: true). It is "" for none or several.
+func scalarType(typ any) string {
+	if name, isName := typ.(string); isName {
+		return name
+	}
+	list, ok := listOf(typ)
+	if !ok {
+		return ""
+	}
+	single := ""
+	for _, item := range list {
+		name, isName := item.(string)
+		switch {
+		case isName && name == schemaTypeNull:
+		case !isName || single != "":
+			return ""
+		default:
+			single = name
+		}
+	}
+	return single
+}
+
 // constantFor reads a rule's text as a value of the property's type.
 func constantFor(schema any, text string) any {
 	typed, ok := schema.(map[string]any)
 	if !ok {
 		return text
 	}
-	switch typed[schemaKeyType] {
+	switch scalarType(typed[schemaKeyType]) {
 	case schemaTypeInteger:
 		if n, err := strconv.ParseInt(text, 10, 64); err == nil {
 			return n

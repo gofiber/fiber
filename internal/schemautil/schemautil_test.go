@@ -87,3 +87,38 @@ func Test_ResponseDescription(t *testing.T) {
 		})
 	}
 }
+
+// switchValue marshals an integer as "on" or "off", so its Go kind does not tell its JSON type.
+type switchValue int
+
+func (s switchValue) MarshalJSON() ([]byte, error) {
+	if s != 0 {
+		return []byte(`"on"`), nil
+	}
+	return []byte(`"off"`), nil
+}
+
+// level marshals itself as text.
+type level int
+
+func (level) MarshalText() ([]byte, error) { return []byte("high"), nil }
+
+func Test_DefaultType_SelfMarshalingEnum(t *testing.T) {
+	t.Parallel()
+	for name, enum := range map[string]any{
+		"json marshaler":              []switchValue{0, 1},
+		"json marshaler in any slice": []any{switchValue(1)},
+		"text marshaler":              []level{1},
+		"after a plain value":         []any{2, switchValue(1)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			got, ok := DefaultType(map[string]any{"enum": enum}, "string")
+			require.False(t, ok)
+			require.Empty(t, got)
+		})
+	}
+	got, ok := DefaultType(map[string]any{"enum": []int{1, 2}}, "string")
+	require.True(t, ok, "a plain integer enum keeps its type")
+	require.Equal(t, "integer", got)
+}

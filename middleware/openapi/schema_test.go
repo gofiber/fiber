@@ -479,7 +479,12 @@ func Test_PathParamSchema(t *testing.T) {
 		{map[string]any{"type": "integer", "minimum": 5}, "chain type then bound", "int;min(5)"},
 		{map[string]any{"type": "integer", "minimum": 5}, "chain bound then type", "min(5);int"},
 		{map[string]any{"type": "string", "minLength": 2}, "conflicting type is ignored", "minLen(2);int"},
-		{map[string]any{"type": "integer", "minimum": 1}, "first bound wins", "min(1);min(9)"},
+		{map[string]any{"type": "integer", "minimum": 9}, "largest lower bound wins", "min(1);min(9)"},
+		{map[string]any{"type": "integer", "minimum": 9}, "largest lower bound wins in any order", "min(9);min(1)"},
+		{map[string]any{"type": "integer", "maximum": 3}, "smallest upper bound wins", "max(9);max(3)"},
+		{map[string]any{"type": "integer", "minimum": 4, "maximum": 10}, "range and bounds", "range(1,10);min(4);max(20)"},
+		{map[string]any{"type": "string", "minLength": 2, "maxLength": 5}, "length bounds", "betweenLen(2,8);maxLen(5);minLen(1)"},
+		{map[string]any{"type": "string", "minLength": 4, "maxLength": 4}, "len after minLen", "minLen(3);len(4)"},
 
 		{map[string]any{"type": "string", "pattern": `a\;b`}, "escaped separator", `regex(a\;b)`},
 		{map[string]any{"type": "string", "pattern": `a\,b`}, "escaped argument separator", `regex(a\,b)`},
@@ -1098,4 +1103,107 @@ func Test_OpenAPI_ConditionalRulesEdgeCases(t *testing.T) {
 	})
 	require.Equal(t, "1", constantFor("not a schema", "1"))
 	require.Equal(t, "x", constantFor(map[string]any{"type": "number"}, "x"), "text that is no number stays text")
+}
+
+type nullableCountModel struct {
+	Count *int   `json:"count"`
+	Note  string `json:"note,omitempty" validate:"required_if=Count 2"`
+}
+
+func Test_OpenAPI_ConditionalRuleConstantOfANullableProperty(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		schema map[string]any
+		want   any
+	}{
+		{map[string]any{"type": []any{"integer", "null"}}, int64(2)},
+		{map[string]any{"type": []string{"null", "number"}}, float64(2)},
+		{map[string]any{"type": "integer", "nullable": true}, int64(2)},
+		{map[string]any{"type": []any{"integer", "string"}}, "2"},
+		{map[string]any{"type": []any{"null"}}, "2"},
+		{map[string]any{"type": []any{1, "integer"}}, "2"},
+	} {
+		require.Equal(t, tc.want, constantFor(tc.schema, "2"), "%v", tc.schema)
+	}
+	spec := rfSpec(t, func(app *fiber.App) { Doc(app.Post("/c", listUsers)).Accepts(nullableCountModel{}) })
+	rules := requireSlice(t, requireMap(t, modelSchemas(t, spec)["nullableCountModel"])["allOf"])
+	require.Contains(t, rules, map[string]any{
+		"if": map[string]any{"allOf": []any{
+			map[string]any{"required": []any{"count"}, "properties": map[string]any{"count": map[string]any{"const": float64(2)}}},
+		}},
+		"then": map[string]any{"required": []any{"note"}, "properties": map[string]any{"note": map[string]any{"minLength": float64(1)}}},
+	})
+}
+
+func Test_schemaRegistry_withRefSiblingsKeepsAnAllOf(t *testing.T) {
+	t.Parallel()
+	reg := newSchemaRegistry(&Config{}, newDialect("3.0.3"))
+	own := []any{map[string]any{"required": []any{"id"}}}
+	schema := map[string]any{"$ref": componentsSchemasRef + "Base", "allOf": own, "description": "d"}
+	require.Equal(t, map[string]any{
+		"description": "d",
+		"allOf":       []any{map[string]any{"required": []any{"id"}}, componentRef("Base")},
+	}, reg.withRefSiblings(schema))
+	require.Len(t, own, 1, "the configured list is not changed")
+	require.Equal(t, map[string]any{"description": "d", "allOf": []any{componentRef("Base")}},
+		reg.withRefSiblings(map[string]any{"$ref": componentsSchemasRef + "Base", "description": "d"}))
+	require.Equal(t, schema, newSchemaRegistry(&Config{}, newDialect("3.1.0")).withRefSiblings(schema), "3.1 allows siblings")
+}
+
+type choiceInner struct {
+	Name string `json:"name"`
+	Page int    `query:"page"`
+}
+
+type providedChoice struct{}
+
+func (providedChoice) OpenAPISchema() map[string]any { return OneOf(choiceInner{}) }
+
+type providedChoiceHolder struct {
+	Choice providedChoice `json:"choice"`
+}
+
+type configuredChoice struct{}
+
+type configuredChoiceHolder struct {
+	Value configuredChoice `json:"value"`
+}
+
+func Test_OpenAPI_CustomSchemaOfARequestModelHasARequestComponent(t *testing.T) {
+	t.Parallel()
+	cfg := Config{TypeSchemas: map[reflect.Type]any{reflect.TypeFor[configuredChoice](): AnyOf(choiceInner{})}}
+	for _, tc := range []struct {
+		model any
+		name  string
+	}{
+		{providedChoice{}, "providedChoice"},
+		{providedChoiceHolder{}, "providedChoiceHolder"},
+		{configuredChoiceHolder{}, "configuredChoiceHolder"},
+	} {
+		for _, responseFirst := range []bool{true, false} {
+			t.Run(tc.name+"/response first "+strconv.FormatBool(responseFirst), func(t *testing.T) {
+				t.Parallel()
+				spec := rfSpec(t, func(app *fiber.App) {
+					if responseFirst {
+						Doc(app.Get("/a", listUsers)).Returns(fiber.StatusOK, tc.model)
+					}
+					Doc(app.Post("/b", listUsers)).Accepts(tc.model)
+					if !responseFirst {
+						Doc(app.Get("/a", listUsers)).Returns(fiber.StatusOK, tc.model)
+					}
+				}, cfg)
+				require.Equal(t, componentRef(tc.name), contentSchema(t, rfResp(t, spec, "/a", "get", "200")))
+				require.Equal(t, componentRef(tc.name+"_request"), contentSchema(t, requireMap(t, modelOperation(t, spec, "/b", "post")["requestBody"])))
+				schemas := modelSchemas(t, spec)
+				response, err := json.Marshal(schemas[tc.name])
+				require.NoError(t, err)
+				require.NotContains(t, string(response), "_request", "the response describes the query field's struct as a response")
+				request, err := json.Marshal(schemas[tc.name+"_request"])
+				require.NoError(t, err)
+				require.Contains(t, string(request), "_request")
+				require.NotContains(t, requireMap(t, requireMap(t, schemas["choiceInner_request"])["properties"]), "Page")
+				require.Contains(t, requireMap(t, requireMap(t, schemas["choiceInner"])["properties"]), "Page")
+			})
+		}
+	}
 }

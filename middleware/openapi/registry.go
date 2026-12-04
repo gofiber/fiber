@@ -37,9 +37,11 @@ type schemaRegistry struct {
 	typeSchemas map[reflect.Type]any
 	// locationOnly remembers hasLocationOnlyFields per type and body tag.
 	locationOnly map[locationOnlyKey]bool
-	naming       func(reflect.Type) string
-	tag          string
-	dialect      dialect
+	// customRequest remembers what customRequestIn found for the types hasLocationOnlyFields answers false for.
+	customRequest map[locationOnlyKey]bool
+	naming        func(reflect.Type) string
+	tag           string
+	dialect       dialect
 	// request is set while a request body is converted: its structs leave out the fields bound from the query,
 	// the path, the headers and the cookies, which are parameters.
 	request bool
@@ -89,7 +91,7 @@ func (reg *schemaRegistry) itemSchemas() bool {
 // ref registers a named struct type and returns a reference to it. The name is claimed first so
 // self-referencing types do not recurse; the component is built independent of registration order.
 func (reg *schemaRegistry) ref(t reflect.Type) map[string]any {
-	key := schemaKey{t: t, tag: reg.tagKey(), request: reg.request && reg.hasLocationOnlyFields(t)}
+	key := schemaKey{t: t, tag: reg.tagKey(), request: reg.request && reg.requestSpecific(t)}
 	name, ok := reg.names[key]
 	if !ok {
 		name = reg.claimName(t, &key)
@@ -102,6 +104,65 @@ func (reg *schemaRegistry) ref(t reflect.Type) map[string]any {
 		}
 	}
 	return map[string]any{schemaKeyRef: componentsSchemasRef + name}
+}
+
+// requestSpecific reports whether t describes a request body differently from a response, so it needs a component
+// of its own for requests: it has a field bound only from the query, the path, the headers or the cookies, or its
+// schema reaches a type with a schema of its own whose Go models do, as that schema then references the models'
+// request components. The answer is remembered per registry, by type and body tag.
+func (reg *schemaRegistry) requestSpecific(t reflect.Type) bool {
+	if reg.hasLocationOnlyFields(t) {
+		return true
+	}
+	key := locationOnlyKey{t: t, tag: reg.tagKey()}
+	if answer, known := reg.customRequest[key]; known {
+		return answer
+	}
+	answer := reg.customRequestIn(t, map[reflect.Type]bool{})
+	if reg.customRequest == nil {
+		reg.customRequest = make(map[locationOnlyKey]bool)
+	}
+	reg.customRequest[key] = answer
+	return answer
+}
+
+// customRequestIn reports whether the schema of t reaches a type with a schema of its own that references a Go model
+// with a field bound only from elsewhere than the body, which hasLocationOnlyFields does not look into.
+func (reg *schemaRegistry) customRequestIn(t reflect.Type, seen map[reflect.Type]bool) bool {
+	if seen[t] || t == timeType {
+		return false
+	}
+	seen[t] = true
+	if hasCustomSchema(t, reg) {
+		for _, model := range customSchemaModels(t, reg) {
+			if model == nil {
+				continue
+			}
+			elem := derefElem(model)
+			if reg.hasLocationOnlyFields(elem) || reg.customRequestIn(elem, seen) {
+				return true
+			}
+		}
+		return false
+	}
+	if t.Kind() != reflect.Struct {
+		return false
+	}
+	tagKey := reg.tagKey()
+	for i := range t.NumField() {
+		field := t.Field(i)
+		if parseJSONTag(&field, tagKey).skip {
+			continue
+		}
+		elem := derefElem(field.Type)
+		if !field.IsExported() && (!field.Anonymous || elem.Kind() != reflect.Struct) {
+			continue
+		}
+		if reg.customRequestIn(elem, seen) {
+			return true
+		}
+	}
+	return false
 }
 
 func (reg *schemaRegistry) claimName(t reflect.Type, key *schemaKey) string {
@@ -222,7 +283,13 @@ func (reg *schemaRegistry) withRefSiblings(schema map[string]any) map[string]any
 			wrapped[key] = value
 		}
 	}
-	wrapped[schemaKeyAllOf] = []any{map[string]any{schemaKeyRef: target}}
+	reference := map[string]any{schemaKeyRef: target}
+	if existing, ok := listOf(schema[schemaKeyAllOf]); ok {
+		// The reference joins the schema's own allOf, whose constraints still apply.
+		wrapped[schemaKeyAllOf] = append(existing, reference)
+		return wrapped
+	}
+	wrapped[schemaKeyAllOf] = []any{reference}
 	return wrapped
 }
 
@@ -349,6 +416,56 @@ func schemaMap(v any) map[string]any {
 		return schema
 	}
 	return map[string]any{}
+}
+
+// customSchemaModels returns the types of the Go models in the schema positions of the schema t describes itself
+// with, which that schema is resolved to references of.
+func customSchemaModels(t reflect.Type, reg *schemaRegistry) []reflect.Type {
+	var raw any
+	if configured, ok := reg.typeSchemas[t]; ok {
+		raw = configured
+	} else if provider, ok := reflect.TypeAssert[SchemaProvider](reflect.New(t)); ok {
+		raw = provider.OpenAPISchema()
+	}
+	return appendSchemaModels(nil, raw)
+}
+
+// appendSchemaModels appends the types of the Go models a value in a schema position holds, as schemaValue reads it.
+func appendSchemaModels(models []reflect.Type, v any) []reflect.Type {
+	switch value := v.(type) {
+	case nil, bool, string:
+		return models
+	case reflect.Type:
+		return append(models, value)
+	}
+	object, ok := schemautil.AsMap(v)
+	if !ok {
+		return append(models, reflect.TypeOf(v))
+	}
+	for _, key := range schemaKeywords {
+		if value, has := object[key]; has {
+			models = appendSchemaModels(models, value)
+		}
+	}
+	for _, key := range schemaListKeyword {
+		list, _ := listOf(object[key]) // a value that is not a list holds no models
+		for _, item := range list {
+			models = appendSchemaModels(models, item)
+		}
+	}
+	for _, key := range schemaMapKeyword {
+		entries, _ := schemautil.AsMap(object[key]) // a value that is not a map holds no models
+		for _, item := range entries {
+			models = appendSchemaModels(models, item)
+		}
+	}
+	if discriminator, has := schemautil.AsMap(object["discriminator"]); has {
+		mapping, _ := schemautil.AsMap(discriminator["mapping"]) // no mapping holds no models
+		for _, target := range mapping {
+			models = appendSchemaModels(models, target)
+		}
+	}
+	return models
 }
 
 // schemaValue returns the schema a value in a schema position stands for: a schema map has the models inside it

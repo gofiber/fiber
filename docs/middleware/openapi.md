@@ -467,8 +467,10 @@ The UI renders the derived schema:
 ![An operation in Swagger UI whose path parameter is typed as string with uuid format, derived from a guid route constraint](./img/openapi-path-constraints.png)
 
 Chained constraints (`:id<int;min(5)>`) are merged, and a custom constraint
-leaves `{"type": "string"}`. An explicit `AddParameter` schema for the same name
-wins.
+leaves `{"type": "string"}`. The router enforces every bound of a chain, so the
+strongest one is documented whatever the order: the largest lower bound and the
+smallest upper bound (`min(1);min(9)` documents `"minimum": 9`). An explicit
+`AddParameter` schema for the same name wins.
 
 The length constraints count bytes at runtime, while `minLength`/`maxLength`
 count characters, so the bound is approximate for non-ASCII values.
@@ -885,6 +887,16 @@ than a malformed spec served in production:
 Passing an empty string to `Consumes`/`Produces` is not an error: it clears the
 route's media type.
 
+`New` applies the same rules to what the config documents, and its panic names
+the field, such as `Defaults[0].Responses`:
+
+| Config field | Panics when |
+|:-------------|:------------|
+| `Defaults[i].Responses`, `Middleware[i].Responses` | a status is outside 100–599 (`0` is allowed and means `default`) |
+| `Defaults[i].Parameters`, `PathItems[path].Parameters`, `Middleware[i].Parameters` | the name is empty, or `In` is set to something other than `path`/`query`/`header`/`cookie`/`querystring` |
+
+An empty `In` is allowed there and documents a query parameter.
+
 ### Behavior and defaults
 
 Anything a route sets explicitly wins over what is described here.
@@ -960,9 +972,15 @@ on a prefix that covers its path, documents itself:
 
 - **Precedence**: an explicit `Security(...)` replaces every inferred
   authentication detail, the `401` included. Headers and responses a route
-  documents itself are kept.
+  documents itself are kept. For a status, the route's own response wins, then
+  one a `Middleware` entry declares, then the built-in one: a `MiddlewareDoc`
+  with a `429` replaces the limiter's generic answer. The headers a middleware
+  writes, such as `Retry-After`, are added to whichever response is chosen.
 - **Coverage**: a `Use` prefix covers a route only when every request the route
   answers passes it, so `/admin` covers `/admin/x` but not `/administrators`.
+  A wildcard followed by literal segments covers only the routes whose later
+  segments match the rest: `/files/+/private` covers `/files/x/private` but not
+  `/files/public`, and a parameter after the wildcard is never claimed.
   Middleware on a `Domain` router covers the routes of that host.
 - **Your own middleware**: only the middleware of the `fiber` module is
   recognized by default, not a fork or a package of yours. Describe yours in
