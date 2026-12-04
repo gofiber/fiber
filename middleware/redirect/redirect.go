@@ -231,15 +231,15 @@ func New(config ...Config) fiber.Handler {
 		}
 		// Rewrite
 		for _, rule := range compiled {
-			replacer := rulematch.CaptureTokens(rule.pattern, path, false)
-			if replacer == nil {
+			captures := rulematch.CaptureTokens(rule.pattern, path, false)
+			if captures == nil {
 				continue
 			}
 
 			// Normalize on every branch: the bytes removed are never meaningful
 			// and the client drops them anyway, so the guard below always runs
 			// on the location as it will be read.
-			location := urlnorm.AsBrowserReads(replacer.Replace(rule.target))
+			location := urlnorm.AsBrowserReads(captures.Replace(rule.target))
 			// A capture may add to the target's path but not climb out of it. Checked
 			// after AsBrowserReads, which turns a decoded ".\t." into "..".
 			if rulematch.DotSegments(location) > rule.dotSegments {

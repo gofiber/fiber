@@ -44,11 +44,11 @@ func New(config ...Config) fiber.Handler {
 		}
 		// Rewrite
 		for _, rule := range compiled {
-			replacer := rulematch.CaptureTokens(rule.pattern, c.Path(), appconfig.Of(c.App()).UnescapePath)
-			if replacer == nil {
+			captures := rulematch.CaptureTokens(rule.pattern, c.Path(), appconfig.Of(c.App()).UnescapePath)
+			if captures == nil {
 				continue
 			}
-			path := replacer.Replace(rule.to)
+			path := captures.Replace(rule.to)
 			// c.Path resolves dot segments, so one spelled by a capture leaves To's prefix.
 			if rulematch.DotSegments(path) > rule.dotSegments {
 				continue
