@@ -1,17 +1,21 @@
 package openapi
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
+	htemplate "html/template"
+	"maps"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"weak"
 
-	"github.com/gofiber/fiber/v3/internal/urlnorm"
-
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/urlnorm"
 	"github.com/gofiber/utils/v2"
 )
 
@@ -388,3 +392,249 @@ func routePrefix(pattern, requestPath string) string {
 	}
 	return requestPath
 }
+
+// buildDocument generates the document of app under cfg and encodes it with the app's JSON encoder, the way
+// the middleware serves it: Transform runs on a decoded copy before the final encoding.
+func buildDocument(app *fiber.App, cfg *Config) ([]byte, error) {
+	appCfg := app.Config()
+	spec := generateSpec(app.GetRoutes(false), cfg, specEnv{validator: appCfg.StructValidator, equal: segmentEqualFor(&appCfg), strict: appCfg.StrictRouting})
+	data, err := appCfg.JSONEncoder(spec)
+	if err != nil {
+		return nil, fmt.Errorf("openapi: marshal spec: %w", err)
+	}
+	if cfg.Transform == nil {
+		return data, nil
+	}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	var document map[string]any
+	if err = decoder.Decode(&document); err != nil {
+		return nil, fmt.Errorf("openapi: decode spec for Transform: %w", err)
+	}
+	if err = cfg.Transform(document); err != nil {
+		return nil, fmt.Errorf("openapi: Transform: %w", err)
+	}
+	if data, err = appCfg.JSONEncoder(document); err != nil {
+		return nil, fmt.Errorf("openapi: marshal transformed spec: %w", err)
+	}
+	return data, nil
+}
+
+// Generate returns the OpenAPI document of app, encoded with the app's JSON encoder, without serving it: for
+// writing the document to a file, diffing it in CI or feeding a client generator. It prepares the app the way
+// serving does, so mounted apps are included, and builds the document byte for byte as New serves it for
+// the same config. Only the config's document fields matter; the UI settings are ignored.
+func Generate(app *fiber.App, config ...Config) ([]byte, error) {
+	if app == nil {
+		return nil, errors.New("openapi: Generate needs an app")
+	}
+	cfg := configDefault(config...)
+	app.Handler() // expands the mounted apps and derives the automatic HEAD routes, as serving would
+	return buildDocument(app, &cfg)
+}
+
+// swaggerInitScript is constant for every page, so a strict CSP can allow it by hash.
+const swaggerInitScript = `
+      window.addEventListener("load", function () {
+        const root = document.getElementById("swagger-ui");
+        const options = JSON.parse(root.dataset.swaggerOptions);
+
+        const presets = [SwaggerUIBundle.presets.apis];
+        const config = {
+          url: root.dataset.url,
+          dom_id: "#swagger-ui",
+        };
+        if (typeof SwaggerUIStandalonePreset !== "undefined") {
+          presets.push(SwaggerUIStandalonePreset);
+          config.layout = "StandaloneLayout";
+        }
+        config.presets = presets;
+        if (root.dataset.oauth2Redirect) {
+          config.oauth2RedirectUrl = new URL(root.dataset.oauth2Redirect, window.location.href).href;
+        }
+
+        window.ui = SwaggerUIBundle({
+          ...config,
+          ...options,
+        });
+      });
+    `
+
+// UIScriptCSPSource is the Content-Security-Policy source expression for the page's one inline script.
+const UIScriptCSPSource = "'sha256-5AbdohkyfvJ5VDe2Y7koFQC4oRvlD653dOE1nfPjmYU='"
+
+type swaggerUITemplateData struct {
+	InitScript htemplate.JS
+
+	SwaggerOptionsJSON         string
+	OAuth2RedirectURL          string
+	Title                      string
+	OpenAPIURL                 string
+	SwaggerCSSURL              string
+	SwaggerBundleURL           string
+	SwaggerStandalonePresetURL string
+
+	SwaggerCSSIntegrity              string
+	SwaggerBundleIntegrity           string
+	SwaggerStandalonePresetIntegrity string
+}
+
+var swaggerUITemplate = htemplate.Must(htemplate.New("swagger-ui").Parse(`<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{{ .Title }} - Swagger UI</title>
+    <link
+      rel="stylesheet"
+      href="{{ .SwaggerCSSURL }}"{{ if .SwaggerCSSIntegrity }}
+      integrity="{{ .SwaggerCSSIntegrity }}"
+      crossorigin="anonymous"{{ end }}
+    />
+  </head>
+  <body>
+    <div id="swagger-ui" data-url="{{ .OpenAPIURL }}" data-swagger-options='{{ .SwaggerOptionsJSON }}'{{ if .OAuth2RedirectURL }} data-oauth2-redirect="{{ .OAuth2RedirectURL }}"{{ end }}></div>
+
+    <script
+      src="{{ .SwaggerBundleURL }}"{{ if .SwaggerBundleIntegrity }}
+      integrity="{{ .SwaggerBundleIntegrity }}"
+      crossorigin="anonymous"{{ end }}
+    ></script>
+    {{ if .SwaggerStandalonePresetURL }}<script
+      src="{{ .SwaggerStandalonePresetURL }}"{{ if .SwaggerStandalonePresetIntegrity }}
+      integrity="{{ .SwaggerStandalonePresetIntegrity }}"
+      crossorigin="anonymous"{{ end }}
+    ></script>{{ end }}
+    <script>{{ .InitScript }}</script>
+  </body>
+</html>
+`))
+
+type scriptPageData struct {
+	Title      string
+	OpenAPIURL string
+	BundleURL  string
+	Integrity  string
+}
+
+var redocTemplate = htemplate.Must(htemplate.New("redoc").Parse(`<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{{ .Title }} - Redoc</title>
+  </head>
+  <body>
+    <redoc spec-url="{{ .OpenAPIURL }}"></redoc>
+    <script
+      src="{{ .BundleURL }}"{{ if .Integrity }}
+      integrity="{{ .Integrity }}"
+      crossorigin="anonymous"{{ end }}
+    ></script>
+  </body>
+</html>
+`))
+
+var scalarTemplate = htemplate.Must(htemplate.New("scalar").Parse(`<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{{ .Title }} - API Reference</title>
+  </head>
+  <body>
+    <script id="api-reference" data-url="{{ .OpenAPIURL }}"></script>
+    <script
+      src="{{ .BundleURL }}"{{ if .Integrity }}
+      integrity="{{ .Integrity }}"
+      crossorigin="anonymous"{{ end }}
+    ></script>
+  </body>
+</html>
+`))
+
+// buildUIPage renders the documentation page cfg selects.
+func buildUIPage(openAPIURL, oauth2RedirectURL string, cfg *Config, encode utils.JSONMarshal) ([]byte, error) {
+	var (
+		tmpl *htemplate.Template
+		data scriptPageData
+	)
+	switch cfg.UI {
+	case UIRedoc:
+		tmpl, data = redocTemplate, scriptPageData{BundleURL: cfg.RedocBundleURL, Integrity: cfg.RedocBundleIntegrity}
+	case UIScalar:
+		tmpl, data = scalarTemplate, scriptPageData{BundleURL: cfg.ScalarBundleURL, Integrity: cfg.ScalarBundleIntegrity}
+	case UISwagger:
+		return buildSwaggerUIPage(openAPIURL, oauth2RedirectURL, cfg, encode)
+	default:
+		return nil, fmt.Errorf("unknown UI %q", cfg.UI)
+	}
+	data.Title, data.OpenAPIURL = cfg.Title, openAPIURL
+
+	var builder strings.Builder
+	if err := tmpl.Execute(&builder, data); err != nil {
+		return nil, fmt.Errorf("execute %s template: %w", cfg.UI, err)
+	}
+	return []byte(builder.String()), nil
+}
+
+func buildSwaggerUIPage(openAPIURL, oauth2RedirectURL string, cfg *Config, encode utils.JSONMarshal) ([]byte, error) {
+	if encode == nil {
+		encode = json.Marshal
+	}
+	// Swagger UI otherwise shows a validator badge, which sends the document's URL to validator.swagger.io and
+	// has that service fetch it. It stays off unless the options ask for a validator.
+	options := make(map[string]any, len(cfg.SwaggerOptions)+1)
+	maps.Copy(options, cfg.SwaggerOptions)
+	if _, set := options["validatorUrl"]; !set {
+		options["validatorUrl"] = nil
+	}
+	swaggerOptionsJSON, err := encode(options)
+	if err != nil {
+		return nil, fmt.Errorf("marshal swagger options: %w", err)
+	}
+	if len(swaggerOptionsJSON) == 0 || string(swaggerOptionsJSON) == "null" {
+		swaggerOptionsJSON = []byte("{}")
+	}
+
+	data := swaggerUITemplateData{
+		InitScript:                 htemplate.JS(swaggerInitScript), //nolint:gosec // G203: a constant script, not input
+		Title:                      cfg.Title,
+		OpenAPIURL:                 openAPIURL,
+		OAuth2RedirectURL:          oauth2RedirectURL,
+		SwaggerCSSURL:              cfg.SwaggerCSSURL,
+		SwaggerBundleURL:           cfg.SwaggerBundleURL,
+		SwaggerStandalonePresetURL: cfg.SwaggerStandalonePresetURL,
+
+		SwaggerCSSIntegrity:              cfg.SwaggerCSSIntegrity,
+		SwaggerBundleIntegrity:           cfg.SwaggerBundleIntegrity,
+		SwaggerStandalonePresetIntegrity: cfg.SwaggerStandalonePresetIntegrity,
+		SwaggerOptionsJSON:               string(swaggerOptionsJSON),
+	}
+
+	var builder strings.Builder
+	if err := swaggerUITemplate.Execute(&builder, data); err != nil {
+		return nil, fmt.Errorf("execute swagger ui template: %w", err)
+	}
+
+	return []byte(builder.String()), nil
+}
+
+// OAuth2RedirectScriptCSPSource is the Content-Security-Policy source expression for the one inline script of
+// the OAuth2 redirect page that Config.OAuth2RedirectPath serves.
+const OAuth2RedirectScriptCSPSource = "'sha256-pcijTgnklzc4LMUBlEbux8PbNGGWP8W/5Eg2HTxVSek='"
+
+// oauth2RedirectScript is oauth2-redirect.js of swagger-ui-dist 5.32.6, unchanged. Swagger UI opens the
+// page that carries it in a popup to receive the authorization code or token from an OAuth2 provider.
+const oauth2RedirectScript = `"use strict";function run(){var e,r,t,a=window.opener.swaggerUIRedirectOauth2,o=a.state,n=a.redirectUrl;if((t=(r=/code|token|error/.test(window.location.hash)?window.location.hash.substring(1).replace("?","&"):location.search.substring(1)).split("&")).forEach((function(e,r,t){t[r]='"'+e.replace("=",'":"')+'"'})),e=(r=r?JSON.parse("{"+t.join()+"}",(function(e,r){return""===e?r:decodeURIComponent(r)})):{}).state===o,"accessCode"!==a.auth.schema.get("flow")&&"authorizationCode"!==a.auth.schema.get("flow")&&"authorization_code"!==a.auth.schema.get("flow")||a.auth.code)a.callback({auth:a.auth,token:r,isValid:e,redirectUrl:n});else if(e||a.errCb({authId:a.auth.name,source:"auth",level:"warning",message:"Authorization may be unsafe, passed state was changed in server Passed state wasn't returned from auth server"}),r.code)delete a.state,a.auth.code=r.code,a.callback({auth:a.auth,redirectUrl:n});else{let e;r.error&&(e="["+r.error+"]: "+(r.error_description?r.error_description+". ":"no accessCode received from the server. ")+(r.error_uri?"More info: "+r.error_uri:"")),a.errCb({authId:a.auth.name,source:"auth",level:"error",message:e||"[Authorization failed]: no accessCode received from the server"})}window.close()}"loading"!==document.readyState?run():document.addEventListener("DOMContentLoaded",(function(){run()}));`
+
+// oauth2RedirectPage is the redirect page of swagger-ui-dist with its script inlined, so a strict
+// Content-Security-Policy can allow it by hash (see OAuth2RedirectScriptCSPSource).
+const oauth2RedirectPage = `<!doctype html>
+<html lang="en-US">
+<body>
+<script>` + oauth2RedirectScript + `</script>
+</body>
+</html>
+`

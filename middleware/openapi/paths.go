@@ -5,8 +5,12 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"time"
 
+	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/paramdelim"
 	"github.com/gofiber/utils/v2"
+	utilsstrings "github.com/gofiber/utils/v2/strings"
 )
 
 const wildcardParamName = "wildcard"
@@ -291,4 +295,272 @@ func keyName(name string) string {
 		_ = builder.WriteByte('_') //nolint:errcheck // strings.Builder.WriteByte never returns an error
 	}
 	return builder.String()
+}
+
+// Patterns are lexed here per segment for routing tokens only, and in paths.go per character;
+// Test_RouteLexers_Agree keeps the two from drifting.
+
+const (
+	segmentLiteral segmentKind = iota
+	segmentParam
+	segmentOptional
+	segmentGreedy
+)
+
+func routeTokens(seg string) string {
+	if !strings.ContainsAny(seg, "\\<") {
+		return seg
+	}
+	var b strings.Builder
+	for i := 0; i < len(seg); i++ {
+		switch ch := seg[i]; ch {
+		case '\\':
+			i++ // the escaped character is a literal
+		case '<':
+			_, next := scanConstraintSpan(seg, i)
+			i = next - 1
+		default:
+			_ = b.WriteByte(ch) //nolint:errcheck // strings.Builder.WriteByte never returns an error
+		}
+	}
+	return b.String()
+}
+
+// resolveDynamicMountPrefix picks the shortest mount prefix of an optional/greedy pattern whose remainder is a target.
+func resolveDynamicMountPrefix(pattern, requestPath, specPath, uiPath string, equal segmentEqual) (string, bool) {
+	minSegments, maxSegments, dynamic := prefixSegmentBounds(pattern)
+	if !dynamic {
+		return "", false
+	}
+
+	// Each target fixes its split; the shortest valid prefix wins, the spec target on a tie.
+	best, found := "", false
+	for _, target := range [...]string{specPath, uiPath} {
+		if target == "" || !hasSuffix(requestPath, target, equal) {
+			continue
+		}
+		candidate := requestPath[:len(requestPath)-len(target)]
+		n := strings.Count(candidate, "/")
+		if n < minSegments || (maxSegments >= 0 && n > maxSegments) {
+			continue
+		}
+		if !found || len(candidate) < len(best) {
+			best, found = candidate, true
+		}
+	}
+	return best, found
+}
+
+type segmentKind uint8
+
+func classifySegment(segment string) (segmentKind, string) { //nolint:gocritic // unnamedResult: named returns conflict with nonamedreturns linter
+	tokens := routeTokens(segment)
+	switch {
+	case strings.ContainsAny(tokens, "*+"):
+		return segmentGreedy, tokens
+	case strings.HasSuffix(tokens, "?"):
+		return segmentOptional, tokens
+	case strings.Contains(tokens, ":"):
+		return segmentParam, tokens
+	default:
+		return segmentLiteral, tokens
+	}
+}
+
+// Route constraints (":id<int>") type the schema; this grammar mirrors path.go's.
+const (
+	constraintSpanStart     = '<'
+	constraintSpanEnd       = '>'
+	constraintSeparator     = ';'
+	constraintArgsStart     = '('
+	constraintArgsEnd       = ')'
+	constraintArgsSeparator = ','
+	constraintEscapeChar    = '\\'
+)
+
+var parameterEnd = paramdelim.PathEndChars()
+
+// scanConstraintSpan reads the "<...>" span at open, returning its inner text and the index past it.
+// As in path.go it closes at the last unescaped '>' before a byte that ends the parameter.
+//
+//nolint:nonamedreturns // gocritic requires names to tell the two results apart
+func scanConstraintSpan(pattern string, open int) (raw string, next int) {
+	start := open + 1
+	closed := -1
+	for i := start; i < len(pattern); i++ {
+		if pattern[i] == constraintSpanEnd && pattern[i-1] != constraintEscapeChar {
+			closed = i
+			continue
+		}
+		if closed >= 0 && parameterEnd[pattern[i]] {
+			break
+		}
+	}
+	if closed < 0 {
+		return pattern[start:], len(pattern)
+	}
+	return pattern[start:closed], closed + 1
+}
+
+func pathParamSchema(rawConstraints string) map[string]any {
+	schema := map[string]any{}
+	for _, entry := range splitNonEscaped(rawConstraints, constraintSeparator) {
+		parsed := splitConstraintEntry(entry)
+		if parsed.name == "" {
+			continue
+		}
+		applyConstraintToSchema(schema, parsed.name, parsed.args)
+	}
+	if _, ok := schema[schemaKeyType]; !ok {
+		schema[schemaKeyType] = schemaTypeString
+	}
+	return schema
+}
+
+func applyConstraintToSchema(schema map[string]any, name string, args []string) {
+	switch resolveConstraintName(name) {
+	case fiber.ConstraintInt:
+		setSchemaType(schema, schemaTypeInteger)
+	case fiber.ConstraintBool:
+		setSchemaType(schema, schemaTypeBoolean)
+	case fiber.ConstraintFloat:
+		setSchemaType(schema, schemaTypeNumber)
+	case fiber.ConstraintAlpha:
+		setSchemaType(schema, schemaTypeString)
+	case fiber.ConstraintGUID:
+		setSchemaType(schema, schemaTypeString)
+		setSchemaKey(schema, schemaKeyFormat, "uuid")
+	case fiber.ConstraintDatetime:
+		setSchemaType(schema, schemaTypeString)
+		if format := datetimeLayoutFormat(args); format != "" {
+			setSchemaKey(schema, schemaKeyFormat, format)
+		}
+	case fiber.ConstraintRegex:
+		setSchemaType(schema, schemaTypeString)
+		if len(args) > 0 && args[0] != "" && !strings.Contains(args[0], "/") {
+			setSchemaKey(schema, "pattern", args[0])
+		}
+	case fiber.ConstraintMinLen:
+		setSchemaType(schema, schemaTypeString)
+		setIntSchemaKey(schema, "minLength", args, 0)
+	case fiber.ConstraintMaxLen:
+		setSchemaType(schema, schemaTypeString)
+		setIntSchemaKey(schema, "maxLength", args, 0)
+	case fiber.ConstraintLen:
+		setSchemaType(schema, schemaTypeString)
+		setIntSchemaKey(schema, "minLength", args, 0)
+		setIntSchemaKey(schema, "maxLength", args, 0)
+	case fiber.ConstraintBetweenLen:
+		setSchemaType(schema, schemaTypeString)
+		setIntSchemaKey(schema, "minLength", args, 0)
+		setIntSchemaKey(schema, "maxLength", args, 1)
+	case fiber.ConstraintMin:
+		setSchemaType(schema, schemaTypeInteger)
+		setIntSchemaKey(schema, "minimum", args, 0)
+	case fiber.ConstraintMax:
+		setSchemaType(schema, schemaTypeInteger)
+		setIntSchemaKey(schema, "maximum", args, 0)
+	case fiber.ConstraintRange:
+		setSchemaType(schema, schemaTypeInteger)
+		setIntSchemaKey(schema, "minimum", args, 0)
+		setIntSchemaKey(schema, "maximum", args, 1)
+	default:
+	}
+}
+
+func resolveConstraintName(name string) string {
+	lower := utilsstrings.ToLower(name)
+	switch lower {
+	case fiber.ConstraintMinLenLower:
+		return fiber.ConstraintMinLen
+	case fiber.ConstraintMaxLenLower:
+		return fiber.ConstraintMaxLen
+	case fiber.ConstraintBetweenLenLower:
+		return fiber.ConstraintBetweenLen
+	default:
+		return lower
+	}
+}
+
+func datetimeLayoutFormat(args []string) string {
+	if len(args) == 0 {
+		return ""
+	}
+	switch args[0] {
+	case time.RFC3339, time.RFC3339Nano:
+		return "date-time"
+	case time.DateOnly:
+		return "date"
+	case time.TimeOnly:
+		return "time"
+	default:
+		return ""
+	}
+}
+
+func setSchemaType(schema map[string]any, typ string) {
+	setSchemaKey(schema, schemaKeyType, typ)
+}
+
+func setSchemaKey(schema map[string]any, key string, value any) {
+	if _, ok := schema[key]; !ok {
+		schema[key] = value
+	}
+}
+
+func setIntSchemaKey(schema map[string]any, key string, args []string, idx int) {
+	if idx >= len(args) {
+		return
+	}
+	n, err := utils.ParseInt(utils.TrimSpace(args[idx]))
+	if err != nil {
+		return
+	}
+	setSchemaKey(schema, key, int(n))
+}
+
+type parsedConstraint struct {
+	name string
+	args []string
+}
+
+// splitConstraintEntry separates a constraint's name from its arguments, as in path.go.
+func splitConstraintEntry(entry string) parsedConstraint {
+	entry = utils.TrimSpace(entry)
+	start := indexNonEscaped(entry, constraintArgsStart)
+	end := strings.LastIndexByte(entry, constraintArgsEnd)
+	if start == -1 || end == -1 || end < start {
+		return parsedConstraint{name: entry}
+	}
+	name := entry[:start]
+	raw := entry[start+1 : end]
+	if resolveConstraintName(name) == fiber.ConstraintRegex {
+		return parsedConstraint{name: name, args: []string{raw}}
+	}
+	args := splitNonEscaped(raw, constraintArgsSeparator)
+	for i := range args {
+		args[i] = fiber.RemoveEscapeChar(args[i])
+	}
+	return parsedConstraint{name: name, args: args}
+}
+
+func splitNonEscaped(s string, sep byte) []string {
+	var result []string
+	for {
+		i := indexNonEscaped(s, sep)
+		if i == -1 {
+			return append(result, s)
+		}
+		result = append(result, s[:i])
+		s = s[i+1:]
+	}
+}
+
+func indexNonEscaped(s string, char byte) int {
+	for i := range len(s) {
+		if s[i] == char && (i == 0 || s[i-1] != constraintEscapeChar) {
+			return i
+		}
+	}
+	return -1
 }
