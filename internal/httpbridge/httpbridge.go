@@ -408,6 +408,16 @@ func copyResponseHeaders(dst http.Header, src *fasthttp.ResponseHeader) {
 	}
 }
 
+// trailersNeedChunks reports whether resp, whose body it holds whole, has to go out without the length a handler set
+// for it: it announces trailer fields, which follow a chunked body, and a Content-Length leaves net/http no chunks to
+// write on HTTP/1.1, so that it sends none of them. fasthttp's server decides it the same way, and likewise keeps
+// the length where no chunk is written: for a HEAD request, and for a request that is not HTTP/1.1, as HTTP/1.0 has
+// no chunks and HTTP/2 carries both. With a status that has no body, net/http sends no length either way.
+func trailersNeedChunks(r *http.Request, resp *fasthttp.Response) bool {
+	http11 := r.ProtoMajor == 1 && r.ProtoMinor >= 1
+	return http11 && r.Method != http.MethodHead && len(resp.Header.PeekTrailerKeys()) > 0
+}
+
 // copyResponseTrailers hands dst the trailer fields of src once the body was written to its end, each under
 // http.TrailerPrefix, which net/http takes for a trailer field set after the header was written: those the Trailer
 // field announced, and those added as the response ends, as a net/http handler the app adapts may add them. fasthttp
@@ -883,10 +893,13 @@ func Serve(w http.ResponseWriter, r *http.Request, app App, maxBodySize int64, r
 		_ = resp.CloseBodyStream() //nolint:errcheck // not needed
 		panic(http.ErrAbortHandler)
 	}
+	bodyStream := resp.BodyStream()
 	copyResponseHeaders(w.Header(), &resp.Header)
+	if bodyStream == nil && trailersNeedChunks(r, resp) {
+		w.Header().Del("Content-Length")
+	}
 	w.WriteHeader(resp.StatusCode())
 
-	bodyStream := resp.BodyStream()
 	if bodyStream != nil && r.Method == http.MethodHead {
 		// net/http discards a HEAD body, so as fasthttp's server does, close the stream unread.
 		_ = resp.CloseBodyStream() //nolint:errcheck // not needed
