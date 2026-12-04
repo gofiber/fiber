@@ -22,6 +22,7 @@ func Test_CaptureTokens(t *testing.T) {
 			"two digit captures", `^/(a)/(b)/(c)/(d)/(e)/(f)/(g)/(h)/(i)/(j)/(k)$`, "/a/b/c/d/e/f/g/h/i/j/k",
 			"/$11/$10/$1", "/k/j/a",
 		},
+		{"two digits, one capture", `^/old/(.*)$`, "/old/a", "/new/$10", "/new/a0"},
 		{"empty capture", `^/old/(.*)$`, "/old/", "/new/$1", "/new/"},
 		{"unmatched optional capture", `^/old(?:/(.*))?$`, "/old", "/new/$1", "/new/"},
 		{"trailing slash preserved", `^/old/(.*)$`, "/old/a/b/", "/new/$1", "/new/a/b/"},
