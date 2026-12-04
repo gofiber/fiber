@@ -1870,6 +1870,34 @@ func Test_Shutdown_BeforeServe(t *testing.T) {
 	}
 }
 
+// A run that takes a shutdown kept for it is stopped already, so its GracefulContext starts no
+// second shutdown, whether it was done before the call or is canceled during startup: the hooks run once.
+func Test_Shutdown_KeptShutdownRunsHooksOnce(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		point gracefulPoint // a point after the run has started, where the context is canceled
+		entry gracefulEntry
+	}{
+		{entry: listenEntry, point: onListenPoint},
+		{entry: listenerEntry, point: onListenPoint},
+		// A prefork child calls ListenerAddrFunc once its run has started.
+		{entry: preforkChildEntry, point: listenerAddrPoint},
+	} {
+		for _, state := range gracefulContextStates {
+			t.Run(tc.entry.name+"/"+state.name, func(t *testing.T) {
+				t.Parallel()
+				f := newGracefulFixture(t)
+				require.NoError(t, f.app.Shutdown())
+				state.prepare(f)
+				tc.point.wire(f, f.cancel)
+
+				f.requireStopped(t, f.start(tc.entry.run))
+				tc.entry.requireClosed(t, f)
+			})
+		}
+	}
+}
+
 // The documented pattern, go app.Listen(...) followed at once by app.Shutdown(): whichever of the
 // two gets there first, the server stops. Before #4972 the shutdown was lost whenever it beat Serve.
 func Test_Shutdown_RightAfterStart(t *testing.T) {

@@ -752,7 +752,7 @@ func (app *App) serve(run *gracefulRun, ln net.Listener) error {
 type gracefulRun struct {
 	app *App
 	// stop ends the watch of the context and reports whether it did so before the shutdown began.
-	// It is nil when the run has no GracefulContext.
+	// It is nil when the run watches no GracefulContext.
 	stop func() bool
 	// done is closed when the shutdown the watch started has finished.
 	done chan struct{}
@@ -762,8 +762,9 @@ type gracefulRun struct {
 	draining atomic.Bool
 }
 
-// startRun starts a run of the app and, when cfg has a GracefulContext, the watch of it. The
-// holder defers stopAndWait and hands its listener to Serve only through App.serve.
+// startRun starts a run of the app and, when cfg has a GracefulContext, the watch of it, unless the
+// run takes a kept shutdown. The holder defers stopAndWait and hands its listener to Serve only
+// through App.serve.
 func (app *App) startRun(cfg *ListenConfig) *gracefulRun {
 	g := &gracefulRun{app: app}
 
@@ -773,14 +774,17 @@ func (app *App) startRun(cfg *ListenConfig) *gracefulRun {
 	}
 	app.runs[g] = struct{}{}
 	// A shutdown that found no run left itself for the next one: this run.
-	if app.shutdownPending {
+	tookShutdown := app.shutdownPending
+	if tookShutdown {
 		app.shutdownPending = false
 		g.beginDraining()
 	}
 	app.mutex.Unlock()
 
-	// The run is kept before the watch starts, so that a shutdown the context starts finds it.
-	if cfg.GracefulContext != nil {
+	// The run is kept before the watch starts, so that a shutdown the context starts finds it. A run
+	// that took a kept shutdown watches nothing: that shutdown has stopped the app already, and a
+	// context that is done would run the shutdown hooks a second time.
+	if cfg.GracefulContext != nil && !tookShutdown {
 		g.done = make(chan struct{})
 		// The closure keeps the timeout, not the whole config.
 		timeout := cfg.ShutdownTimeout
