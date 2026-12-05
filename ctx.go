@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/gofiber/fiber/v3/internal/httpbridge"
 	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/gofiber/utils/v2"
 	"github.com/valyala/bytebufferpool"
@@ -225,8 +226,9 @@ func (c *DefaultCtx) RequestCtx() *fasthttp.RequestCtx {
 	return c.fasthttp
 }
 
-// Context returns a context implementation that was set by
-// user earlier or returns a non-nil, empty context, if it was not set earlier.
+// Context returns the context set with SetContext. Without one, it returns the values of the net/http request's
+// context, but not its cancellation, for a request the app answers as an http.Handler (see App.ServeHTTP), and a
+// non-nil, empty context otherwise.
 func (c *DefaultCtx) Context() context.Context {
 	if c.fasthttp == nil {
 		return context.Background()
@@ -234,7 +236,10 @@ func (c *DefaultCtx) Context() context.Context {
 	if ctx, ok := c.fasthttp.UserValue(userContextKey).(context.Context); ok && ctx != nil {
 		return ctx
 	}
-	ctx := context.Background()
+	ctx := httpbridge.RequestContext(c.fasthttp)
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	c.SetContext(ctx)
 	return ctx
 }

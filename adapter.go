@@ -22,6 +22,8 @@ func toFiberHandler(handler any) (Handler, bool) {
 	}
 
 	switch handler.(type) {
+	case *App: // Use mounts an app, which as an http.Handler would be served through two bridges
+		return nil, false
 	case Handler, func(Ctx): // (1)-(2) Fiber handlers
 		return adaptFiberHandler(handler)
 	case func(Req, Res) error, func(Req, Res), func(Req, Res, func() error) error, func(Req, Res, func() error), func(Req, Res, func()) error, func(Req, Res, func()), func(Req, Res, func(error)), func(Req, Res, func(error)) error, func(Req, Res, func(error) error), func(Req, Res, func(error) error) error: // (3)-(12) Express-style request handlers
@@ -320,7 +322,13 @@ func wrapHTTPHandler(handler http.Handler) Handler {
 			}
 			return ErrBadRequest
 		}
-		switch wiretarget.Serve(c, adapted) {
+		offer := offerRoute(c)
+		outcome := wiretarget.Serve(c, adapted)
+		requesthold.Withdraw(c.RequestCtx())
+		if err := offer.Failure(); err != nil { // the handler panicked
+			return err
+		}
+		switch outcome {
 		case wiretarget.BadRequest: // as net/http's server answers a "%" that begins no escape
 			return ErrBadRequest
 		case wiretarget.NotFound:
@@ -331,6 +339,21 @@ func wrapHTTPHandler(handler http.Handler) Handler {
 	}
 }
 
+// offerRoute leaves c.Context() and the route c runs, its path as the pattern and its params as the path values, for
+// the net/http handler about to run on the request (see requesthold.Offer), and returns the offer. A context that runs
+// no route is offered none: Route would build one out of the request path.
+func offerRoute(c Ctx) *requesthold.Context {
+	var (
+		pattern string
+		names   []string
+	)
+	if c.Matched() || c.IsMiddleware() {
+		route := c.Route()
+		pattern, names = route.Path, route.Params
+	}
+	return requesthold.Offer(c, pattern, names, c.App().config.UnescapePath)
+}
+
 // collectHandlers converts a slice of handler arguments to Fiber handlers.
 // The context string is used to provide informative panic messages when an
 // unsupported handler type is encountered.
@@ -338,6 +361,9 @@ func collectHandlers(context string, args ...any) []Handler {
 	handlers := make([]Handler, 0, len(args))
 
 	for i, arg := range args {
+		if _, isApp := arg.(*App); isApp {
+			panic(fmt.Sprintf("%s: handler #%d is a *fiber.App, which Use(prefix, app) mounts\n", context, i))
+		}
 		handler, ok := toFiberHandler(arg)
 
 		if !ok {
