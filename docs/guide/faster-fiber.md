@@ -105,4 +105,5 @@ func main() {
 ## Related Performance Reading
 
 - [Zero Allocation](../intro.md#zero-allocation): why `Ctx` values are reused across requests and how to copy them safely
+- [Fiberlint](./fiberlint.md): a `go vet` tool that reports `Ctx` values kept after the handler
 - [Benchmarks](../extra/benchmarks.md): how Fiber compares to other frameworks

@@ -68,6 +68,7 @@ which trip up the patterns below:
 Use `make help` to list all available commands. Common targets include:
 
 - **audit**: run `go mod verify`, `go vet`, and `govulncheck` for quality checks.
+- **fiberlint**: run the `requestlife` analyzer (`cmd/fiberlint`) on the non-test packages.
 - **benchmark**: run benchmarks with `go test`.
 - **coverage**: generate a coverage report.
 - **format**: apply formatting using `gofumpt`.

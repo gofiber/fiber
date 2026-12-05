@@ -13,6 +13,11 @@ audit:
 	go vet ./...
 	GOTOOLCHAIN=$(GOVERSION) go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 
+## fiberlint: 🔎 Report request data that escapes its handler
+.PHONY: fiberlint
+fiberlint:
+	go run ./cmd/fiberlint -test=false ./...
+
 ## benchmark: 📈 Benchmark code performance
 .PHONY: benchmark
 benchmark:
