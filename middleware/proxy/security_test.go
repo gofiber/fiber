@@ -816,6 +816,13 @@ func Test_Security_ResolveRedirect(t *testing.T) {
 		// A byte a path may not carry raw next to an escaped slash: the path is written with the byte escaped, and the
 		// slash stays escaped.
 		{name: "raw byte next to an escaped slash", policy: allowPrivate, location: "/a|b%2Fc", wantURL: "https://example.com/a%7Cb%2Fc"},
+		// A "." or ".." segment with parameters is refused as the first address is, whatever the spelling of the
+		// Location; a parameter on a name and an escaped ";" are not.
+		{name: "dot segment with parameters", policy: allowPrivate, location: "/public/..;/admin", err: fiber.ErrBadGateway},
+		{name: "escaped dot segment with parameters", policy: allowPrivate, location: "https://other.example/public/%2e%2e;x/admin", err: fiber.ErrBadGateway},
+		{name: "relative dot segment with parameters", policy: allowPrivate, location: "../.;x/admin", err: fiber.ErrBadGateway},
+		{name: "parameter on a name", policy: allowPrivate, location: "/public/page;jsessionid=1", wantURL: "https://example.com/public/page;jsessionid=1"},
+		{name: "escaped semicolon", policy: allowPrivate, location: "/public/..%3B/admin", wantURL: "https://example.com/public/..%3B/admin"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

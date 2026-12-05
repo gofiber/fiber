@@ -269,6 +269,12 @@ func resolveRedirect(currentURL string, location []byte, policy SecurityPolicy, 
 	if !policy.AllowHTTPSDowngrade && target.Scheme == schemeHTTP && strings.EqualFold(schemeOf(currentURL), schemeHTTPS) {
 		return nil, ErrRedirectDowngrade
 	}
+	// The address of the first hop is judged in doActionBy, and this is the same for the ones the upstream names: a
+	// "." or ".." segment with parameters is what a servlet container resolves into another path, as it would one
+	// the handler wrote. The Location is the upstream's, so it is a 502, not the client's 400.
+	if dotSegmentParameters(target) {
+		return nil, fiber.ErrBadGateway
+	}
 	return target, nil
 }
 

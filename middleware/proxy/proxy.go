@@ -30,6 +30,14 @@ func segmentsAsRouted(target string, policy SecurityPolicy) bool {
 	return wiretarget.SegmentsAsRouted(target, allow)
 }
 
+// dotSegmentParameters reports whether the path of u, as it is sent, holds a "." or ".." segment that carries
+// parameters (wiretarget.HasDotSegmentParameters). Do and Forward refuse it in the address they are given and
+// DoRedirects in every redirect target, whoever wrote the address; EscapedPath, the path as it is sent, is only
+// spelled out for a path holding a ";".
+func dotSegmentParameters(u *url.URL) bool {
+	return strings.IndexByte(u.Path, ';') >= 0 && wiretarget.HasDotSegmentParameters(u.EscapedPath())
+}
+
 // forwardWithRealIP is what Forward, DomainForward and BalancerForward share:
 // the request goes to addr under policy, carrying this hop's X-Real-IP. The
 // address is read from the request as received and written once the client's
@@ -98,8 +106,9 @@ func Forward(addr string, clients ...*fasthttp.Client) fiber.Handler {
 // "%2e%2e;x", with fiber.ErrBadRequest: a servlet container strips the
 // parameters and resolves it, so "/public/..;/admin", matched by a route on
 // "/public", would reach "/admin" there. A parameter on a name ("/admin;x"),
-// "%2F", "//" and a backslash are sent as given. DoRedirects, DoTimeout and
-// DoDeadline judge the path of addr the same way.
+// "%2F", "//" and a backslash are sent as given. DoTimeout and DoDeadline
+// judge the path of addr the same way, and DoRedirects that of every redirect
+// target too (see DoRedirects).
 //
 // The request reaches the upstream as HTTP/1.1. As with Forward, the default
 // client bounds the exchange at 30 seconds and the response at 100 MiB, buffered
@@ -128,6 +137,11 @@ func Do(c fiber.Ctx, addr string, clients ...*fasthttp.Client) error {
 // AllowPrivateIPs is false each dial is re-validated by the guard on the
 // dispatching client — so per-hop redirects (including cross-host ones)
 // cannot be rebound to a private IP between validation and connection.
+//
+// Path note: a redirect to a path holding a "." or ".." segment that carries
+// parameters, such as "/public/..;/admin", is not followed: the Location is the
+// upstream's, so DoRedirects returns fiber.ErrBadGateway for it, where Do
+// returns fiber.ErrBadRequest for the same spelling in addr (see Do).
 func DoRedirects(c fiber.Ctx, addr string, maxRedirectsCount int, clients ...*fasthttp.Client) error {
 	policy := currentSecurityPolicy()
 	var carried hopCaching
@@ -235,9 +249,8 @@ func doActionBy(
 		return err
 	}
 	// A "." or ".." segment with parameters reaches another path on an upstream that strips them, and no name
-	// needs it: refused in any address, as the routed helpers refuse it whatever the policy. EscapedPath, the
-	// path as it is sent, is only spelled out for a path holding a ";".
-	if strings.IndexByte(u.Path, ';') >= 0 && wiretarget.HasDotSegmentParameters(u.EscapedPath()) {
+	// needs it: refused in any address, as the routed helpers refuse it whatever the policy.
+	if dotSegmentParameters(u) {
 		return fiber.ErrBadRequest
 	}
 
