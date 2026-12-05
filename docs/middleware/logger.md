@@ -270,7 +270,7 @@ func main() {
 
     // Use the logger middleware with the zap logger
     app.Use(logger.New(logger.Config{
-        Stream: logger.LoggerToWriter(zap, log.LevelDebug),
+        Stream: logger.LoggerToWriter(zap, log.LevelInfo),
     }))
 
     // Define a route
