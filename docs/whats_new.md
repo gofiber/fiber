@@ -1914,7 +1914,7 @@ Custom logger integrations should update any `LoggerFunc` implementations to the
 package main
 
 import (
-    "github.com/gofiber/contrib/fiberzap/v2"
+    fiberzap "github.com/gofiber/contrib/v3/zap"
     "github.com/gofiber/fiber/v3"
     "github.com/gofiber/fiber/v3/log"
     "github.com/gofiber/fiber/v3/middleware/logger"
@@ -1931,7 +1931,7 @@ func main() {
 
     // Use the logger middleware with zerolog logger
     app.Use(logger.New(logger.Config{
-        Stream: logger.LoggerToWriter(zap, log.LevelDebug),
+        Stream: logger.LoggerToWriter(zap, log.LevelInfo),
     }))
 
     // Define a route

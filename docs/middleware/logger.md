@@ -253,7 +253,7 @@ To combine the logger middleware with loggers like Zerolog, Zap, or Logrus, use 
 package main
 
 import (
-    "github.com/gofiber/contrib/fiberzap/v2"
+    fiberzap "github.com/gofiber/contrib/v3/zap"
     "github.com/gofiber/fiber/v3"
     "github.com/gofiber/fiber/v3/log"
     "github.com/gofiber/fiber/v3/middleware/logger"
@@ -270,7 +270,7 @@ func main() {
 
     // Use the logger middleware with the zap logger
     app.Use(logger.New(logger.Config{
-        Stream: logger.LoggerToWriter(zap, log.LevelDebug),
+        Stream: logger.LoggerToWriter(zap, log.LevelInfo),
     }))
 
     // Define a route
