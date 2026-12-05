@@ -315,6 +315,86 @@ func Test_HasDotSegmentParameters(t *testing.T) {
 }
 
 // Test_HasStrayPercent pins the "%" a path may not carry: one that is not followed by two hex digits.
+// readDotSegmentParameters is the rule of HasDotSegmentParameters read plainly: decode the well-formed escapes,
+// split the path at "/" and "\\", and take the bytes before the first raw ";" of a segment as its name.
+func readDotSegmentParameters(target string) bool {
+	path, _, _ := strings.Cut(target, "?")
+	var name []byte
+	parameters := false // a raw ";" has begun the parameters of the segment
+	for i := 0; i < len(path); i++ {
+		c, raw := path[i], true
+		if c == '%' && i+2 < len(path) {
+			if v, err := strconv.ParseUint(path[i+1:i+3], 16, 8); err == nil {
+				c, raw = byte(v), false
+				i += 2
+			}
+		}
+		switch {
+		case c == '/' || c == '\\':
+			parameters, name = false, name[:0]
+		case c == ';' && raw && !parameters:
+			parameters = true
+			if string(name) == "." || string(name) == ".." {
+				return true
+			}
+		case !parameters:
+			name = append(name, c)
+		}
+	}
+	return false
+}
+
+func Test_HasDotSegmentParameters_MatchesReading(t *testing.T) {
+	t.Parallel()
+	// every path of up to five of the pieces that tell the cases apart: dots, parameters, separators, escapes of
+	// each, an escaped "%", and the bytes that make a stray "%" an escape or not
+	pieces := []string{".", ";", "/", "\\", "%2e", "%2E", "%2F", "%5c", "%3B", "%25", "%", "2", "e", "x", "?"}
+	var check func(target string, depth int)
+	check = func(target string, depth int) {
+		if got, want := wiretarget.HasDotSegmentParameters(target), readDotSegmentParameters(target); got != want {
+			t.Fatalf("HasDotSegmentParameters(%q) = %v, want %v", target, got, want)
+		}
+		if depth == 0 {
+			return
+		}
+		for _, piece := range pieces {
+			check(target+piece, depth-1)
+		}
+	}
+	check("", 5)
+}
+
+func Benchmark_HasDotSegmentParameters(b *testing.B) {
+	deep := strings.Repeat("/segment", 8)
+	for _, tc := range []struct {
+		name   string
+		target string
+		want   bool
+	}{
+		// no ";" at all: the answer comes from one scan for the byte
+		{"no_semicolon", "/api/v1/users/42/orders/2024/items", false},
+		// the common ";": a session id on the last segment
+		{"session_id", "/shop/cart/checkout;jsessionid=9F2D5E8C0A4B7D31E6C98A2B1F0D4E73", false},
+		{"session_id_deep_path", deep + "/page;jsessionid=9F2D5E8C0A4B7D31E6C98A2B1F0D4E73", false},
+		{"escapes_and_parameter", "/caf%C3%A9/menu%20items/%7Euser/page;v=2", false},
+		{"parameters_on_every_segment", "/a;x=1/b;y=2/c;z=3/d;w=4", false},
+		{"semicolon_in_query", "/search/results/page/2?q=a;b", false},
+		// what the check is for
+		{"dot_segment", "/public/..;/admin/secret", true},
+		{"escaped_dot_segment", "/public/%2e%2e;x/admin/secret", true},
+		{"dot_segment_deep_path", deep + "/..;/admin/secret", true},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			var got bool
+			for b.Loop() {
+				got = wiretarget.HasDotSegmentParameters(tc.target)
+			}
+			require.Equal(b, tc.want, got)
+		})
+	}
+}
+
 func Test_HasStrayPercent(t *testing.T) {
 	t.Parallel()
 	for path, want := range map[string]bool{

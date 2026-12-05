@@ -32,10 +32,16 @@ func segmentsAsRouted(target string, policy SecurityPolicy) bool {
 
 // dotSegmentParameters reports whether the path of u, as it is sent, holds a "." or ".." segment that carries
 // parameters (wiretarget.HasDotSegmentParameters). Do and Forward refuse it in the address they are given and
-// DoRedirects in every redirect target, whoever wrote the address; EscapedPath, the path as it is sent, is only
-// spelled out for a path holding a ";".
+// DoRedirects in every redirect target, whoever wrote the address.
+//
+// EscapedPath, the path as it is sent, is only spelled out for a path that can hold one. Such a segment ends in a
+// dot, raw or escaped, and then a ";", so Path, which has the escapes decoded, holds ".;". The path of nearly every
+// address holds no ";" at all, and is left after one scan for the byte.
 func dotSegmentParameters(u *url.URL) bool {
-	return strings.IndexByte(u.Path, ';') >= 0 && wiretarget.HasDotSegmentParameters(u.EscapedPath())
+	if strings.IndexByte(u.Path, ';') < 0 || !strings.Contains(u.Path, ".;") {
+		return false
+	}
+	return wiretarget.HasDotSegmentParameters(u.EscapedPath())
 }
 
 // forwardWithRealIP is what Forward, DomainForward and BalancerForward share:

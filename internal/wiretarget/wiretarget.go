@@ -482,39 +482,61 @@ func parametersAsRouted(path string) bool {
 // those as separators. Only a raw ";" begins parameters: such a reader decodes "%3B" into the name. No name needs the
 // spelling, so the proxy refuses it in any address it is given, as SegmentsAsRouted does in a routed path whatever
 // the policy.
+//
+// Only the segment before a ";" decides, so the path is not read through: the target is searched for ";", which a
+// path without one, nearly every path, answers at once, and each one found looks back over its own segment.
 func HasDotSegmentParameters(target string) bool {
-	if strings.IndexByte(target, ';') < 0 {
+	semicolon := strings.IndexByte(target, ';')
+	if semicolon < 0 {
 		return false
 	}
 	path := pathOf(target)
-	dots := 0 // the dots the segment so far is made of, or -1 once it holds anything else
-	for i := 0; i < len(path); i++ {
-		c := path[i]
-		if c == '%' && i+2 < len(path) && isHexDigit(path[i+1]) && isHexDigit(path[i+2]) {
-			c = unhex(path[i+1])<<4 | unhex(path[i+2])
-			i += 2
-			if c == ';' {
-				dots = -1 // an escaped ";" is part of the name
-				continue
-			}
+	for semicolon < len(path) {
+		if endsInDotSegment(path, semicolon) {
+			return true
 		}
-		switch c {
-		case '/', '\\':
-			dots = 0
-		case '.':
-			if dots >= 0 {
-				dots++
-			}
-		case ';':
-			if dots == 1 || dots == 2 {
-				return true
-			}
-			dots = -1
-		default:
-			dots = -1
+		next := strings.IndexByte(path[semicolon+1:], ';')
+		if next < 0 {
+			break
 		}
+		semicolon += next + 1
 	}
 	return false
+}
+
+// endsInDotSegment reports whether the segment of path that ends at end, the index of a ";", is named "." or "..":
+// whether the bytes before end are one or two dots, raw or escaped, and then the start of path or a separator.
+func endsInDotSegment(path string, end int) bool {
+	dots := 0
+	for end > 0 {
+		c, escaped := byteBefore(path, end)
+		end--
+		if escaped {
+			end -= 2
+		}
+		switch c {
+		case '.':
+			dots++
+			if dots > 2 {
+				return false
+			}
+		case '/', '\\':
+			return dots > 0
+		default:
+			return false
+		}
+	}
+	return dots > 0
+}
+
+// byteBefore returns the byte that path[:end] ends in, and whether an escape such as "%2e", three bytes long, spells
+// it. A "%" that does not begin an escape stands for itself, as it does when path is read from its start, and a "%"
+// always starts a spelling of its own, so this is the one spelling that ends at end.
+func byteBefore(path string, end int) (byte, bool) {
+	if end >= 3 && path[end-3] == '%' && isHexDigit(path[end-2]) && isHexDigit(path[end-1]) {
+		return unhex(path[end-2])<<4 | unhex(path[end-1]), true
+	}
+	return path[end-1], false
 }
 
 // SingleSpelling reports whether path, the path the router matched, is the one spelling of the

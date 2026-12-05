@@ -110,6 +110,39 @@ func BenchmarkResolveRedirect_AllowedAcrossOrigin(b *testing.B) {
 	}
 }
 
+// BenchmarkDotSegmentParameters is the judgement Do makes of every address it is given. A path with no ";" is
+// answered by one scan, and one with a ";" spells out its escaped path only when it holds ".;".
+func BenchmarkDotSegmentParameters(b *testing.B) {
+	const base = "http://upstream.internal:8080"
+	for _, tc := range []struct {
+		name string
+		path string
+		want bool
+	}{
+		{"NoSemicolon", "/api/v1/users/42/orders/2024?page=2", false},
+		{"SessionID", "/shop/cart/checkout;jsessionid=9F2D5E8C0A4B7D31E6C98A2B1F0D4E73", false},
+		{"SessionIDEscapedPath", "/caf%C3%A9/menu%20items/page;jsessionid=9F2D5E8C0A4B7D31E6C98A2B1F0D4E73", false},
+		{"SessionIDEscapedSlash", "/shop/a%2Fb/checkout;jsessionid=9F2D5E8C0A4B7D31E6C98A2B1F0D4E73", false},
+		{"DotSegment", "/public/..;/admin/secret", true},
+	} {
+		u, err := url.Parse(base + tc.path)
+		if err != nil {
+			b.Fatal(err)
+		}
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			var got bool
+			for b.Loop() {
+				got = dotSegmentParameters(u)
+			}
+			// Anchor: the loop must have measured the answer the case stands for.
+			if got != tc.want {
+				b.Fatalf("dotSegmentParameters(%q) = %v, want %v", tc.path, got, tc.want)
+			}
+		})
+	}
+}
+
 // seedNoConnectionRequest installs the headers exercised by
 // BenchmarkStripHopByHop_NoConnection. Kept as a tiny helper so the
 // re-seed step inside the timed loop is a single call.
