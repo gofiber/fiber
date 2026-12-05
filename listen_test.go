@@ -68,6 +68,12 @@ var (
 		closeVisible: true,
 	}
 	gracefulEntries = []gracefulEntry{listenEntry, listenerEntry}
+	// preforkChildEntry serves as a prefork child does, with the function it runs on the listener it bound.
+	preforkChildEntry = gracefulEntry{
+		name:         "prefork child",
+		run:          func(f *gracefulFixture) error { return f.app.preforkServe(nil, &f.cfg)(f.ln) },
+		closeVisible: true,
+	}
 )
 
 // gracefulPoint is a place of the startup where a test acts. wire registers run there.
@@ -96,6 +102,14 @@ var (
 		},
 	}
 	gracefulPoints = []gracefulPoint{onListenPoint, beforeServePoint}
+	// beforeCallPoint is before the test calls the entry at all: wire runs run at once.
+	beforeCallPoint = gracefulPoint{name: "before the call", wire: func(_ *gracefulFixture, run func()) { run() }}
+	// listenerAddrPoint is where Listen has bound its address, before its run starts, and where a
+	// prefork child is about to serve. Listener does not reach it.
+	listenerAddrPoint = gracefulPoint{
+		name: "ListenerAddrFunc",
+		wire: func(f *gracefulFixture, run func()) { f.cfg.ListenerAddrFunc = func(net.Addr) { run() } },
+	}
 )
 
 // gracefulContextStates are the two states a GracefulContext can be in when a test calls Listen: not
@@ -108,6 +122,16 @@ var gracefulContextStates = []struct {
 }{
 	{name: "not done before the call", prepare: func(*gracefulFixture) {}},
 	{name: "done before the call", prepare: func(f *gracefulFixture) { f.cancel() }},
+}
+
+// shutdownContexts are the two configs a test of an explicit Shutdown runs with: without a
+// GracefulContext, and with one that is never done. Neither may change what Shutdown does.
+var shutdownContexts = []struct {
+	prepare func(f *gracefulFixture)
+	name    string
+}{
+	{name: "without a GracefulContext", prepare: func(f *gracefulFixture) { f.cfg.GracefulContext = nil }},
+	{name: "with a GracefulContext", prepare: func(*gracefulFixture) {}},
 }
 
 // closeSignalListener reports the first Close of the listener it wraps.
@@ -1567,6 +1591,16 @@ func newGracefulFixture(t *testing.T) *gracefulFixture {
 	}
 }
 
+// newPlainFixture is a gracefulFixture without a GracefulContext, so that only an explicit Shutdown stops its server.
+func newPlainFixture(t *testing.T) *gracefulFixture {
+	t.Helper()
+
+	f := newGracefulFixture(t)
+	f.cfg.GracefulContext = nil
+
+	return f
+}
+
 // start runs an entry point on its own goroutine, as main would, and returns what it returns.
 func (f *gracefulFixture) start(run func(f *gracefulFixture) error) <-chan error {
 	errs := make(chan error, 1)
@@ -1675,7 +1709,7 @@ func Test_gracefulRun_Draining_ClosesListenerOnce(t *testing.T) {
 	ln := &closeSignalListener{Listener: f.ln, closed: make(chan struct{})}
 
 	f.app.startupProcess()
-	graceful := f.app.newGracefulRun(&f.cfg)
+	graceful := f.app.startRun(&f.cfg)
 	served := f.start(func(*gracefulFixture) error { return f.app.serve(graceful, ln) })
 	waitUntilServing(t, f.ln)
 
@@ -1690,7 +1724,7 @@ func Test_gracefulRun_Draining_ClosesListenerOnce(t *testing.T) {
 	graceful.stopAndWait()
 
 	// fasthttp still holds the listener Accept closed, and its Shutdown closes it once more.
-	require.NoError(t, f.app.runShutdown(context.Background(), nil))
+	require.NoError(t, f.app.runShutdown(context.Background()))
 	f.probe.requireCleanShutdown(t)
 }
 
@@ -1705,31 +1739,224 @@ func Test_GracefulContext_ShutdownAfterEarlyCancel(t *testing.T) {
 }
 
 // OnPreShutdown runs before the server stops accepting, so the server keeps serving while a hook
-// holds the shutdown, whether the cancel came while it served or while it started up.
-func Test_GracefulContext_ServesDuringOnPreShutdown(t *testing.T) {
+// holds the shutdown, whether a canceled GracefulContext or a Shutdown call began it, and whether
+// that came while the server served or while it started up.
+func Test_Shutdown_ServesDuringOnPreShutdown(t *testing.T) {
 	t.Parallel()
-	tests := []struct {
-		prepare func(f *gracefulFixture)
-		trigger func(t *testing.T, f *gracefulFixture)
+	// begin starts the shutdown without waiting for it and sends what Shutdown returned, nil for a
+	// cancel, on done. waits tells whether the server returns only once the shutdown has finished, as
+	// with a GracefulContext: an explicit Shutdown can still be running its hooks when it returns. An
+	// explicit Shutdown runs without a GracefulContext, so that no cleanup can start a second shutdown.
+	triggers := []struct {
+		fixture func(t *testing.T) *gracefulFixture
+		begin   func(f *gracefulFixture, done chan<- error)
 		name    string
+		waits   bool
 	}{
 		{
-			name: "canceled while serving",
-			trigger: func(t *testing.T, f *gracefulFixture) {
-				t.Helper()
-
-				waitUntilServing(t, f.ln)
+			name:    "GracefulContext canceled",
+			fixture: newGracefulFixture,
+			waits:   true,
+			begin: func(f *gracefulFixture, done chan<- error) {
 				f.cancel()
+				done <- nil
 			},
 		},
 		{
-			// Serve only starts after the shutdown began, with the hook still holding it.
-			name: "canceled during startup",
-			prepare: func(f *gracefulFixture) {
+			name:    "Shutdown called",
+			fixture: newPlainFixture,
+			begin:   func(f *gracefulFixture, done chan<- error) { go func() { done <- f.app.Shutdown() }() },
+		},
+	}
+	moments := []struct {
+		beforeStart func(f *gracefulFixture, begin func(), inHook <-chan struct{})
+		afterStart  func(t *testing.T, f *gracefulFixture, begin func())
+		name        string
+	}{
+		{
+			name: "while serving",
+			afterStart: func(t *testing.T, f *gracefulFixture, begin func()) {
+				t.Helper()
+
+				waitUntilServing(t, f.ln)
+				begin()
+			},
+		},
+		{
+			// The startup waits until the shutdown holds in OnPreShutdown, so that Serve starts only
+			// after the shutdown began. The wait is bounded: a shutdown that never gets there fails the
+			// test where it waits for the hook.
+			name: "during startup",
+			beforeStart: func(f *gracefulFixture, begin func(), inHook <-chan struct{}) {
 				f.app.Hooks().OnListen(func(ListenData) error {
-					f.cancel()
+					begin()
+					select {
+					case <-inHook:
+					case <-time.After(listenWait):
+					}
 					return nil
 				})
+			},
+		},
+	}
+
+	for _, trigger := range triggers {
+		for _, moment := range moments {
+			t.Run(trigger.name+" "+moment.name, func(t *testing.T) {
+				t.Parallel()
+				f := trigger.fixture(t)
+				inHook := make(chan struct{})
+				release := make(chan struct{})
+				enterHook := sync.OnceFunc(func() { close(inHook) })
+				releaseHook := sync.OnceFunc(func() { close(release) })
+				// A failed assertion must not leave the shutdown held in the hook.
+				t.Cleanup(releaseHook)
+				f.app.Hooks().OnPreShutdown(func() error {
+					enterHook()
+					<-release
+					return nil
+				})
+				done := make(chan error, 1)
+				begin := func() { trigger.begin(f, done) }
+
+				if moment.beforeStart != nil {
+					moment.beforeStart(f, begin, inHook)
+				}
+				errs := f.start(listenerEntry.run)
+				if moment.afterStart != nil {
+					moment.afterStart(t, f, begin)
+				}
+
+				apptest.Recv(t, inHook, listenWait, "OnPreShutdown did not run")
+				for i := range 3 {
+					code, err := getOnNewConn(f.ln)
+					require.NoError(t, err, "request %d while OnPreShutdown holds the shutdown", i)
+					require.Equal(t, StatusOK, code)
+				}
+
+				releaseHook()
+				if trigger.waits {
+					f.requireStopped(t, errs)
+				} else {
+					require.NoError(t, awaitServe(t, errs))
+				}
+				require.NoError(t, apptest.Recv(t, done, listenWait, "the shutdown did not return"))
+				f.probe.requireCleanShutdown(t)
+			})
+		}
+	}
+}
+
+// Issue #4972: a Shutdown that came before the server served returned nil and ran the hooks, but
+// left Listen and Listener serving for ever, as fasthttp's Shutdown closes nothing before Serve has
+// registered the listener. Each case runs the whole Shutdown before Serve, so none relies on timing.
+func Test_Shutdown_BeforeServe(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		entry  gracefulEntry
+		points []gracefulPoint
+	}{
+		// Listen reaches ListenerAddrFunc before its run starts, so a Shutdown there finds no run
+		// and is left for this one, as one before the call is.
+		{
+			entry:  listenEntry,
+			points: []gracefulPoint{beforeCallPoint, listenerAddrPoint, onListenPoint, beforeServePoint},
+		},
+		{entry: listenerEntry, points: []gracefulPoint{beforeCallPoint, onListenPoint, beforeServePoint}},
+		// A prefork child runs neither the OnListen hooks nor BeforeServeFunc.
+		{entry: preforkChildEntry, points: []gracefulPoint{beforeCallPoint, listenerAddrPoint}},
+	} {
+		for _, point := range tc.points {
+			for _, sc := range shutdownContexts {
+				t.Run(tc.entry.name+"/"+point.name+"/"+sc.name, func(t *testing.T) {
+					t.Parallel()
+					f := newGracefulFixture(t)
+					sc.prepare(f)
+					var shutdownErr error
+					point.wire(f, func() { shutdownErr = f.app.Shutdown() })
+
+					f.requireStopped(t, f.start(tc.entry.run))
+					require.NoError(t, shutdownErr)
+					tc.entry.requireClosed(t, f)
+				})
+			}
+		}
+	}
+}
+
+// A run that takes a shutdown kept for it is stopped already, so its GracefulContext starts no
+// second shutdown, whether it was done before the call or is canceled during startup: the hooks run once.
+func Test_Shutdown_KeptShutdownRunsHooksOnce(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		point gracefulPoint // a point after the run has started, where the context is canceled
+		entry gracefulEntry
+	}{
+		{entry: listenEntry, point: onListenPoint},
+		{entry: listenerEntry, point: onListenPoint},
+		// A prefork child calls ListenerAddrFunc once its run has started.
+		{entry: preforkChildEntry, point: listenerAddrPoint},
+	} {
+		for _, state := range gracefulContextStates {
+			t.Run(tc.entry.name+"/"+state.name, func(t *testing.T) {
+				t.Parallel()
+				f := newGracefulFixture(t)
+				require.NoError(t, f.app.Shutdown())
+				state.prepare(f)
+				tc.point.wire(f, f.cancel)
+
+				f.requireStopped(t, f.start(tc.entry.run))
+				tc.entry.requireClosed(t, f)
+			})
+		}
+	}
+}
+
+// The documented pattern, go app.Listen(...) followed at once by app.Shutdown(): whichever of the
+// two gets there first, the server stops. Before #4972 the shutdown was lost whenever it beat Serve.
+func Test_Shutdown_RightAfterStart(t *testing.T) {
+	t.Parallel()
+	for _, entry := range gracefulEntries {
+		t.Run(entry.name, func(t *testing.T) {
+			t.Parallel()
+			for range 20 {
+				f := newPlainFixture(t)
+				errs := f.start(entry.run)
+				require.NoError(t, f.app.Shutdown())
+				f.requireStopped(t, errs)
+			}
+		})
+	}
+}
+
+// A shutdown is kept for a later run only when it found no run, and for one run only. So a server
+// started after a shutdown that stopped a serving one serves, and of two servers started one after
+// the other after a shutdown that found no run, the second serves.
+func Test_Shutdown_LeftForOneRunOnly(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		before func(t *testing.T, f *gracefulFixture)
+		name   string
+	}{
+		{
+			name: "after a shutdown that stopped a serving server",
+			before: func(t *testing.T, f *gracefulFixture) {
+				t.Helper()
+
+				errs := f.start(listenerEntry.run)
+				waitUntilServing(t, f.ln)
+				require.NoError(t, f.app.Shutdown())
+				require.NoError(t, awaitServe(t, errs))
+			},
+		},
+		{
+			name: "after a shutdown that found no run stopped the next one",
+			before: func(t *testing.T, f *gracefulFixture) {
+				t.Helper()
+
+				require.NoError(t, f.app.Shutdown())
+				require.NoError(t, awaitServe(t, f.start(listenerEntry.run)))
+				listenerEntry.requireClosed(t, f)
 			},
 		},
 	}
@@ -1737,34 +1964,41 @@ func Test_GracefulContext_ServesDuringOnPreShutdown(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			f := newGracefulFixture(t)
-			inHook := make(chan struct{})
-			release := make(chan struct{})
-			f.app.Hooks().OnPreShutdown(func() error {
-				close(inHook)
-				<-release
-				return nil
-			})
+			f := newPlainFixture(t)
+			tc.before(t, f)
 
-			if tc.prepare != nil {
-				tc.prepare(f)
-			}
+			f.ln = fasthttputil.NewInmemoryListener()
 			errs := f.start(listenerEntry.run)
-			if tc.trigger != nil {
-				tc.trigger(t, f)
-			}
-
-			apptest.Recv(t, inHook, listenWait, "OnPreShutdown did not run")
-			for i := range 3 {
-				code, err := getOnNewConn(f.ln)
-				require.NoError(t, err, "request %d while OnPreShutdown holds the shutdown", i)
-				require.Equal(t, StatusOK, code)
-			}
-
-			close(release)
-			f.requireStopped(t, errs)
+			waitUntilServing(t, f.ln)
+			require.NoError(t, f.app.Shutdown())
+			require.NoError(t, awaitServe(t, errs))
 		})
 	}
+}
+
+// A Shutdown stops every run of the app it finds, also one that is still starting up on a second
+// listener while the first already serves: fasthttp closes only the listener of the run that serves.
+func Test_Shutdown_StopsEveryRun(t *testing.T) {
+	t.Parallel()
+	f := newPlainFixture(t)
+	serving := f.start(listenerEntry.run)
+	waitUntilServing(t, f.ln)
+
+	// The second run shuts the app down from its BeforeServeFunc, so the whole shutdown comes before it serves.
+	ln := fasthttputil.NewInmemoryListener()
+	cfg := f.cfg
+	var shutdownErr error
+	cfg.BeforeServeFunc = func(*App) error {
+		shutdownErr = f.app.Shutdown()
+		return nil
+	}
+	starting := f.start(func(f *gracefulFixture) error { return f.app.Listener(ln, cfg) })
+
+	require.NoError(t, awaitServe(t, starting))
+	require.NoError(t, awaitServe(t, serving))
+	require.NoError(t, shutdownErr)
+	f.probe.requireCleanShutdown(t)
+	require.ErrorIs(t, ln.Close(), fasthttputil.ErrInmemoryListenerClosed)
 }
 
 func (s *stubListener) Accept() (net.Conn, error) {
@@ -1884,44 +2118,61 @@ func Test_gracefulListener_LogsAFailedCloseOnce(t *testing.T) {
 
 func Test_gracefulRun(t *testing.T) {
 	t.Parallel()
-	t.Run("without a GracefulContext the watch is inert and hands the listener back as it is", func(t *testing.T) {
-		t.Parallel()
-		watch := New().watchGracefulContext(&ListenConfig{})
-		plain := &stubListener{}
+	// A run without a GracefulContext wraps its listener too: an explicit Shutdown has to be able to stop it.
+	for _, tc := range []struct {
+		ctx  context.Context //nolint:containedctx // the GracefulContext of the row
+		name string
+	}{
+		{name: "without a GracefulContext"},
+		{name: "with a GracefulContext", ctx: t.Context()},
+	} {
+		t.Run(tc.name+" the run wraps the listener and follows its own flag", func(t *testing.T) {
+			t.Parallel()
+			run := New().startRun(&ListenConfig{GracefulContext: tc.ctx})
+			require.Equal(t, tc.ctx != nil, run.stop != nil, "only a run with a context watches one")
+			inner := &stubListener{}
 
-		require.IsType(t, inertWatch{}, watch)
-		require.Same(t, plain, watch.wrap(plain))
-		watch.stopAndWait()
-	})
+			wrapped := run.wrap(inner)
+			require.IsType(t, &gracefulListener{}, wrapped)
 
-	t.Run("with a GracefulContext the watch is a run, which wraps the listener and follows its own flag", func(t *testing.T) {
-		t.Parallel()
-		watch := New().watchGracefulContext(&ListenConfig{GracefulContext: t.Context()})
-		run, ok := watch.(*gracefulRun)
-		require.True(t, ok, "a context needs a run that watches it")
-		inner := &stubListener{}
+			run.beginDraining()
+			_, err := wrapped.Accept()
+			require.ErrorIs(t, err, net.ErrClosed)
+			require.Zero(t, inner.accepts.Load(), "a draining run must not reach the wrapped Accept")
+			run.stopAndWait()
+		})
+	}
 
-		wrapped := watch.wrap(inner)
-		require.IsType(t, &gracefulListener{}, wrapped)
-
-		run.beginDraining()
-		_, err := wrapped.Accept()
-		require.ErrorIs(t, err, net.ErrClosed)
-		require.Zero(t, inner.accepts.Load(), "a draining run must not reach the wrapped Accept")
-		watch.stopAndWait()
-	})
-
-	t.Run("runs on one app do not share their drain", func(t *testing.T) {
+	t.Run("a shutdown drains the runs it finds and leaves nothing for a later run", func(t *testing.T) {
 		t.Parallel()
 		app := New()
-		first := app.newGracefulRun(&ListenConfig{GracefulContext: t.Context()})
-		second := app.newGracefulRun(&ListenConfig{GracefulContext: t.Context()})
+		first := app.startRun(&ListenConfig{})
+		second := app.startRun(&ListenConfig{GracefulContext: t.Context()})
 
-		first.beginDraining()
+		require.NoError(t, app.Shutdown())
 		require.True(t, first.draining.Load())
-		require.False(t, second.draining.Load())
-		first.stopAndWait()
-		second.stopAndWait()
+		require.True(t, second.draining.Load())
+
+		later := app.startRun(&ListenConfig{})
+		require.False(t, later.draining.Load(), "a run that starts after the shutdown serves the app again")
+		for _, run := range []*gracefulRun{first, second, later} {
+			run.stopAndWait()
+		}
+		require.Empty(t, app.runs, "stopAndWait ends the run")
+	})
+
+	t.Run("a shutdown that finds no run stops the next run, and only that one", func(t *testing.T) {
+		t.Parallel()
+		app := New()
+		require.NoError(t, app.Shutdown())
+
+		next := app.startRun(&ListenConfig{})
+		require.True(t, next.draining.Load(), "the shutdown was lost")
+		next.stopAndWait()
+
+		after := app.startRun(&ListenConfig{})
+		require.False(t, after.draining.Load(), "the shutdown stopped a second run")
+		after.stopAndWait()
 	})
 }
 
@@ -1929,9 +2180,9 @@ func (l benchListener) Accept() (net.Conn, error) { return l.conn, nil }
 func (benchListener) Close() error                { return nil }
 func (benchListener) Addr() net.Addr              { return nil }
 
-// Benchmark_gracefulListener_Accept is what the wrapper adds per accepted connection when a
-// GracefulContext is set: Serve calls Accept once per connection, and nothing else of the wrapper
-// is on the hot path.
+// Benchmark_gracefulListener_Accept is what the wrapper, which every run serves through, adds per
+// accepted connection: Serve calls Accept once per connection, and nothing else of the wrapper is
+// on the hot path.
 func Benchmark_gracefulListener_Accept(b *testing.B) {
 	raw := net.Listener(benchListener{conn: benchConn{}})
 	graceful := net.Listener(&gracefulListener{Listener: raw, draining: new(atomic.Bool)})
