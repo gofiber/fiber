@@ -1868,6 +1868,8 @@ func Test_Ctx_AutoFormat(t *testing.T) {
 		{name: "complex number as XML", accept: MIMEApplicationXML, body: complex(1, 1), wantErr: true},
 		{name: "map as text", accept: MIMETextPlain, body: Map{}, contentType: MIMETextPlainCharsetUTF8, want: "map[]"},
 		{name: "unknown media type falls back to text", accept: "broken/accept", body: broken("Hello, World!"), contentType: MIMETextPlainCharsetUTF8, want: "Hello, World!"},
+		{name: "JSON with charset", accept: MIMEApplicationJSONCharsetUTF8, body: "Hello, World!", contentType: MIMEApplicationJSONCharsetUTF8, want: `"Hello, World!"`},
+		{name: "text with charset over HTML", accept: "text/plain; charset=utf-8, text/html;q=0.5", body: "Hello, World!", contentType: MIMETextPlainCharsetUTF8, want: "Hello, World!"},
 
 		{name: "struct as JSON", accept: MIMEApplicationJSON, body: message, contentType: MIMEApplicationJSONCharsetUTF8, want: `{"Sender":"Carol","Recipients":["Alice","Bob"],"Urgency":3}`},
 		{
