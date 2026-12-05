@@ -474,6 +474,49 @@ func parametersAsRouted(path string) bool {
 	}
 }
 
+// HasDotSegmentParameters reports whether the path of target, as it goes on the wire, holds a "." or ".." segment that
+// carries parameters, such as "..;x", ".;" or "%2e%2e;x". A servlet container such as Tomcat strips the parameters
+// from every segment before it resolves dot segments, so it resolves such a segment, which the router and RFC 3986
+// read as a name: "/public/..;/admin", matched by a route on "/public", is "/admin" there. A dot may be escaped, for
+// a reader that decodes it, and a segment begins after a slash or a backslash, raw or escaped, for one that reads
+// those as separators. Only a raw ";" begins parameters: such a reader decodes "%3B" into the name. No name needs the
+// spelling, so the proxy refuses it in any address it is given, as SegmentsAsRouted does in a routed path whatever
+// the policy.
+func HasDotSegmentParameters(target string) bool {
+	if strings.IndexByte(target, ';') < 0 {
+		return false
+	}
+	path := pathOf(target)
+	dots := 0 // the dots the segment so far is made of, or -1 once it holds anything else
+	for i := 0; i < len(path); i++ {
+		c := path[i]
+		if c == '%' && i+2 < len(path) && isHexDigit(path[i+1]) && isHexDigit(path[i+2]) {
+			c = unhex(path[i+1])<<4 | unhex(path[i+2])
+			i += 2
+			if c == ';' {
+				dots = -1 // an escaped ";" is part of the name
+				continue
+			}
+		}
+		switch c {
+		case '/', '\\':
+			dots = 0
+		case '.':
+			if dots >= 0 {
+				dots++
+			}
+		case ';':
+			if dots == 1 || dots == 2 {
+				return true
+			}
+			dots = -1
+		default:
+			dots = -1
+		}
+	}
+	return false
+}
+
 // SingleSpelling reports whether path, the path the router matched, is the one spelling of the
 // path net/http decodes it to that a middleware registration can name. The router keeps "/R&D"
 // and "/R%26D", "/user@corp" and "/user%40corp", "/caf%C3%A9" and a raw "/café" apart, so a

@@ -293,6 +293,27 @@ func Test_HasForgedEscape(t *testing.T) {
 	}
 }
 
+// Test_HasDotSegmentParameters pins the segments a reader that strips path parameters resolves as dot segments: "."
+// or "..", a dot raw or escaped, with parameters behind a raw ";", after a slash or a backslash, raw or escaped.
+func Test_HasDotSegmentParameters(t *testing.T) {
+	t.Parallel()
+	for _, path := range []string{
+		"/public/..;/admin", "/public/..;x/admin", "/public/.;/admin", "/a/.;x", "/..;", "..;x/a", "/x/..;/..;/admin",
+		"/public/%2e%2e;x/admin", "/public/%2E%2E;/admin", "/public/.%2e;x/admin", "/public/%2e.;x/admin",
+		"/public/..;a=b;c/admin", "/a;x/..;/b", "/a%2F..;/b", "/a%2f.;x/b", "/a\\..;/b", "/a%5C..;/b", "/a%5c%2e%2e;x",
+	} {
+		require.True(t, wiretarget.HasDotSegmentParameters(path), path)
+	}
+	for _, path := range []string{
+		"/", "/a/b", "/public/../admin", "/public/%2e%2e/admin", "/cart;jsessionid=1", "/admin;x/secret", "/;x/admin",
+		"/a/;/b", "/...;x/a", "/..x;y/a", "/a.;b", "/a/..b;c", "/a;..;x/b", "/a/b?x=/..;/c",
+		// an escaped ";" is part of the name, and so is an escaped "%"
+		"/public/..%3B/admin", "/public/..%3bx/admin", "/public/%252e%252e;x/admin", "/%2e%2;x",
+	} {
+		require.False(t, wiretarget.HasDotSegmentParameters(path), path)
+	}
+}
+
 // Test_HasStrayPercent pins the "%" a path may not carry: one that is not followed by two hex digits.
 func Test_HasStrayPercent(t *testing.T) {
 	t.Parallel()

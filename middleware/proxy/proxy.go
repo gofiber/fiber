@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"net/url"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -54,6 +55,9 @@ func forwardWithRealIP(c fiber.Ctx, addr string, policy SecurityPolicy, clients 
 // a private one between validation and connection. The policy is read on
 // every request, so keep it installed while the handler serves.
 //
+// Path note: addr is sent as given, as Do sends it, and Forward returns
+// fiber.ErrBadRequest for an addr whose path Do refuses.
+//
 // The default client gives each request 30 seconds for the whole exchange and
 // takes at most 100 MiB of a response; WithClient replaces both bounds. A client
 // of your own that streams response bodies is held to its MaxResponseBodySize as
@@ -85,6 +89,17 @@ func Forward(addr string, clients ...*fasthttp.Client) fiber.Handler {
 // already dialed keeps a cached, pre-guard HostClient. For a full guarantee
 // with a custom client, register it via WithClient (or pass a dedicated,
 // unused client) before first use.
+//
+// Path note: the path of addr is sent as given, every escape kept, so a
+// handler that builds addr from the request checks that path first, or uses
+// BalancerForward or DomainForward, which forward the path the router matched
+// and refuse a spelling an upstream could read as another path. Do refuses
+// only a "." or ".." segment that carries parameters, such as "..;x" or
+// "%2e%2e;x", with fiber.ErrBadRequest: a servlet container strips the
+// parameters and resolves it, so "/public/..;/admin", matched by a route on
+// "/public", would reach "/admin" there. A parameter on a name ("/admin;x"),
+// "%2F", "//" and a backslash are sent as given. DoRedirects, DoTimeout and
+// DoDeadline judge the path of addr the same way.
 //
 // The request reaches the upstream as HTTP/1.1. As with Forward, the default
 // client bounds the exchange at 30 seconds and the response at 100 MiB, buffered
@@ -218,6 +233,12 @@ func doActionBy(
 	u, err := validateUpstreamBy(addrCopy, policy, lookupsFor(cli), deadline)
 	if err != nil {
 		return err
+	}
+	// A "." or ".." segment with parameters reaches another path on an upstream that strips them, and no name
+	// needs it: refused in any address, as the routed helpers refuse it whatever the policy. EscapedPath, the
+	// path as it is sent, is only spelled out for a path holding a ";".
+	if strings.IndexByte(u.Path, ';') >= 0 && wiretarget.HasDotSegmentParameters(u.EscapedPath()) {
+		return fiber.ErrBadRequest
 	}
 
 	req := c.Request()
