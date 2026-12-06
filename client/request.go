@@ -733,10 +733,11 @@ func (r *Request) Reset() {
 	r.isPathNormalizingDisabled = false
 	r.clientHeaderKeys = r.clientHeaderKeys[:0]
 
-	for len(r.files) != 0 {
-		t := r.files[0]
-		r.files = r.files[1:]
-		ReleaseFile(t)
+	files := r.files
+	r.files = r.files[:0]
+	for i, f := range files {
+		files[i] = nil
+		ReleaseFile(f)
 	}
 
 	r.formData.Reset()
