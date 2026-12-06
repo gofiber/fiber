@@ -1537,8 +1537,7 @@ func Test_Request_FileReaderClosedOnFailure(t *testing.T) {
 
 func Test_Request_Reset_PreservesFilesCapacityAndClearsPointers(t *testing.T) {
 	t.Parallel()
-	req := AcquireRequest()
-	defer ReleaseRequest(req)
+	req := clientTestBRequest(t)
 
 	req.AddFiles(AcquireFile(SetFileName("a.txt")), AcquireFile(SetFileName("b.txt")))
 	beforeCap := cap(req.files)

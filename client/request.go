@@ -731,14 +731,14 @@ func (r *Request) Reset() {
 	r.bodyType = noBody
 	r.boundary = boundary
 	r.isPathNormalizingDisabled = false
-	clear(r.clientHeaderKeys)
 	r.clientHeaderKeys = r.clientHeaderKeys[:0]
 
-	for _, f := range r.files {
+	files := r.files
+	r.files = r.files[:0]
+	for i, f := range files {
+		files[i] = nil
 		ReleaseFile(f)
 	}
-	clear(r.files)
-	r.files = r.files[:0]
 
 	r.formData.Reset()
 	r.path.Reset()

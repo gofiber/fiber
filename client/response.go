@@ -304,11 +304,12 @@ func (r *Response) Reset() {
 	r.respondedPath = resetOriginBuf(r.respondedPath)
 	r.respondedSecure = false
 
-	for _, c := range r.cookie {
+	cookies := r.cookie
+	r.cookie = r.cookie[:0]
+	for i, c := range cookies {
+		cookies[i] = nil
 		fasthttp.ReleaseCookie(c)
 	}
-	clear(r.cookie)
-	r.cookie = r.cookie[:0]
 
 	r.RawResponse.Reset()
 }
