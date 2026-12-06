@@ -823,6 +823,12 @@ func Test_Security_ResolveRedirect(t *testing.T) {
 		{name: "relative dot segment with parameters", policy: allowPrivate, location: "../.;x/admin", err: fiber.ErrBadGateway},
 		{name: "parameter on a name", policy: allowPrivate, location: "/public/page;jsessionid=1", wantURL: "https://example.com/public/page;jsessionid=1"},
 		{name: "escaped semicolon", policy: allowPrivate, location: "/public/..%3B/admin", wantURL: "https://example.com/public/..%3B/admin"},
+		// So is a ".." after an empty segment or one of parameters alone. Raw dots are resolved first, as RFC 3986 has
+		// it, and the target holds none; escaped ones are left as sent and judged.
+		{name: "empty segment before escaped dots", policy: allowPrivate, location: "/public//%2e%2e/admin", err: fiber.ErrBadGateway},
+		{name: "parameters alone before escaped dots", policy: allowPrivate, location: "//other.example/public/;x/%2E%2E/admin", err: fiber.ErrBadGateway},
+		{name: "empty segment before dots", policy: allowPrivate, location: "/public//../admin", wantURL: "https://example.com/public/admin"},
+		{name: "parameters alone before dots", policy: allowPrivate, location: "/public/;x/../admin", wantURL: "https://example.com/public/admin"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

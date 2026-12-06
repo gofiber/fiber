@@ -110,9 +110,9 @@ func BenchmarkResolveRedirect_AllowedAcrossOrigin(b *testing.B) {
 	}
 }
 
-// BenchmarkDotSegmentParameters is the judgement Do makes of every address it is given. A path with no ";" is
-// answered by one scan, and one with a ";" spells out its escaped path only when it holds ".;".
-func BenchmarkDotSegmentParameters(b *testing.B) {
+// BenchmarkAmbiguousDotSegment is the judgement Do makes of every address it is given. A path is answered by a scan
+// for ";" and one for "..", and spells out its escaped path only when it holds ".;" or "..".
+func BenchmarkAmbiguousDotSegment(b *testing.B) {
 	const base = "http://upstream.internal:8080"
 	for _, tc := range []struct {
 		name string
@@ -123,7 +123,11 @@ func BenchmarkDotSegmentParameters(b *testing.B) {
 		{"SessionID", "/shop/cart/checkout;jsessionid=9F2D5E8C0A4B7D31E6C98A2B1F0D4E73", false},
 		{"SessionIDEscapedPath", "/caf%C3%A9/menu%20items/page;jsessionid=9F2D5E8C0A4B7D31E6C98A2B1F0D4E73", false},
 		{"SessionIDEscapedSlash", "/shop/a%2Fb/checkout;jsessionid=9F2D5E8C0A4B7D31E6C98A2B1F0D4E73", false},
+		{"FileExtension", "/static/js/app.min.js", false},
+		{"DotDot", "/assets/css/../img/logo.png", false},
+		{"DotDotEmptySegmentAfter", "/assets/css/../img//logo.png", false},
 		{"DotSegment", "/public/..;/admin/secret", true},
+		{"EmptySegmentDotDot", "/public//../admin/secret", true},
 	} {
 		u, err := url.Parse(base + tc.path)
 		if err != nil {
@@ -133,11 +137,11 @@ func BenchmarkDotSegmentParameters(b *testing.B) {
 			b.ReportAllocs()
 			var got bool
 			for b.Loop() {
-				got = dotSegmentParameters(u)
+				got = ambiguousDotSegment(u)
 			}
 			// Anchor: the loop must have measured the answer the case stands for.
 			if got != tc.want {
-				b.Fatalf("dotSegmentParameters(%q) = %v, want %v", tc.path, got, tc.want)
+				b.Fatalf("ambiguousDotSegment(%q) = %v, want %v", tc.path, got, tc.want)
 			}
 		})
 	}

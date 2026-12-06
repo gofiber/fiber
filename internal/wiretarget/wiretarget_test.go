@@ -314,7 +314,30 @@ func Test_HasDotSegmentParameters(t *testing.T) {
 	}
 }
 
-// Test_HasStrayPercent pins the "%" a path may not carry: one that is not followed by two hex digits.
+// Test_HasDotSegmentAfterEmptySegment pins the ".." segments a reader that strips path parameters and merges empty
+// segments resolves one segment further than the router: one after an empty segment or a segment of parameters alone,
+// anywhere before it, a dot raw or escaped, segments ended by a raw slash alone.
+func Test_HasDotSegmentAfterEmptySegment(t *testing.T) {
+	t.Parallel()
+	for _, path := range []string{
+		"/public//../admin", "/public/;x/../admin", "/public/;/../admin", "/public/;jsessionid=1/../admin", "//../a",
+		"/public//%2e%2e/admin", "/public/;x/.%2E/admin", "/x/;y/a/../../admin", "/x//./../admin", "/a//..", ";x/../a",
+		"/a/;x/..;y", "/a/;x;y/../b", "/a//b/c/../../../d",
+	} {
+		require.True(t, wiretarget.HasDotSegmentAfterEmptySegment(path), path)
+	}
+	for _, path := range []string{
+		"", "/", "/a/b", "/public/../admin", "/public/%2e%2e/admin", "/a//b", "/a/;x/b", "/cart/;jsessionid=1",
+		"/a/../b//c", "/a/..//b", "/a/x;y/../b", "/a//.../b", "/a//..x/b", "/a//b?x=//../c", "/;x", "../a",
+		// an escaped ";" is part of the name, and so is an escaped "%"
+		"/a/%3Bx/../b", "/a/%3B/../b", "/%25/../b", "/a/%252F/../b",
+		// an escaped slash or a backslash does not end a segment
+		"/a/%2F../b", "/a%2f/../b", "/a\\\\../b", "/a%5C/../b", "/a//b/..%2Fc", "/a%2Fb//c/..%2Fd",
+	} {
+		require.False(t, wiretarget.HasDotSegmentAfterEmptySegment(path), path)
+	}
+}
+
 // readDotSegmentParameters is the rule of HasDotSegmentParameters read plainly: decode the well-formed escapes,
 // split the path at "/" and "\\", and take the bytes before the first raw ";" of a segment as its name.
 func readDotSegmentParameters(target string) bool {
@@ -344,7 +367,50 @@ func readDotSegmentParameters(target string) bool {
 	return false
 }
 
-func Test_HasDotSegmentParameters_MatchesReading(t *testing.T) {
+// readDotSegmentAfterEmptySegment is the rule of HasDotSegmentAfterEmptySegment read plainly: decode the well-formed
+// escapes, split the path at a raw "/" into segments named by their bytes before the first raw ";", and look for a
+// ".." behind a segment with no name that is not the root before a leading slash, or that holds parameters.
+func readDotSegmentAfterEmptySegment(target string) bool {
+	type segment struct {
+		name       string
+		parameters bool
+	}
+	path, _, _ := strings.Cut(target, "?")
+	var segments []segment
+	var current segment
+	for i := 0; i < len(path); i++ {
+		c, raw := path[i], true
+		if c == '%' && i+2 < len(path) {
+			if v, err := strconv.ParseUint(path[i+1:i+3], 16, 8); err == nil {
+				c, raw = byte(v), false
+				i += 2
+			}
+		}
+		switch {
+		case c == '/' && raw:
+			segments, current = append(segments, current), segment{}
+		case c == ';' && raw:
+			current.parameters = true
+		case !current.parameters:
+			current.name += string(c)
+		}
+	}
+	segments = append(segments, current)
+	for i, s := range segments {
+		if s.name != ".." {
+			continue
+		}
+		for j, before := range segments[:i] {
+			if before.name == "" && (j > 0 || before.parameters) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Test_DotSegmentChecks_MatchReadings compares each scan with the plain reading of its rule.
+func Test_DotSegmentChecks_MatchReadings(t *testing.T) {
 	t.Parallel()
 	// every path of up to five of the pieces that tell the cases apart: dots, parameters, separators, escapes of
 	// each, an escaped "%", and the bytes that make a stray "%" an escape or not
@@ -353,6 +419,10 @@ func Test_HasDotSegmentParameters_MatchesReading(t *testing.T) {
 	check = func(target string, depth int) {
 		if got, want := wiretarget.HasDotSegmentParameters(target), readDotSegmentParameters(target); got != want {
 			t.Fatalf("HasDotSegmentParameters(%q) = %v, want %v", target, got, want)
+		}
+		got, want := wiretarget.HasDotSegmentAfterEmptySegment(target), readDotSegmentAfterEmptySegment(target)
+		if got != want {
+			t.Fatalf("HasDotSegmentAfterEmptySegment(%q) = %v, want %v", target, got, want)
 		}
 		if depth == 0 {
 			return
@@ -395,6 +465,33 @@ func Benchmark_HasDotSegmentParameters(b *testing.B) {
 	}
 }
 
+func Benchmark_HasDotSegmentAfterEmptySegment(b *testing.B) {
+	deep := strings.Repeat("/segment", 8)
+	for _, tc := range []struct {
+		name   string
+		target string
+		want   bool
+	}{
+		// the proxy asks only about a path that holds ".." and a "//" or a "/;": here after the ".."
+		{"dot_dot", "/assets/css/../img//logo.png", false},
+		{"dot_dot_deep_path", deep + "/../img//logo.png", false},
+		// what the check is for
+		{"empty_segment", "/public//../admin/secret", true},
+		{"parameters_alone", "/public/;x/../admin/secret", true},
+		{"escaped_dots_deep_path", deep + "/;x/%2e%2e/admin/secret", true},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			var got bool
+			for b.Loop() {
+				got = wiretarget.HasDotSegmentAfterEmptySegment(tc.target)
+			}
+			require.Equal(b, tc.want, got)
+		})
+	}
+}
+
+// Test_HasStrayPercent pins the "%" a path may not carry: one that is not followed by two hex digits.
 func Test_HasStrayPercent(t *testing.T) {
 	t.Parallel()
 	for path, want := range map[string]bool{

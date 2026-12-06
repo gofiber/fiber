@@ -573,11 +573,13 @@ func Test_Proxy_Do_UserClientForwardsTargetAsGiven(t *testing.T) {
 	require.Equal(t, "/a%2Fb//c/..%2Fd?q=%2F", apptest.Body(t, resp))
 }
 
-// Test_Proxy_Do_RefusesDotSegmentParameters pins that Do, its variants and Forward refuse an address whose path holds
-// a "." or ".." segment carrying parameters, the one spelling the routed helpers refuse whatever the policy. Built from
-// the request line, as v2's BalancerForward built it, "/public/..;/admin/secret" ran no middleware mounted on "/admin",
-// and a servlet container would strip the parameters and serve "/admin/secret". Every other spelling is sent as given.
-func Test_Proxy_Do_RefusesDotSegmentParameters(t *testing.T) {
+// Test_Proxy_Do_RefusesAmbiguousDotSegments pins that Do, its variants and Forward refuse an address whose path holds
+// a dot segment a servlet container resolves into another path: a "." or ".." segment carrying parameters, the one
+// spelling the routed helpers refuse whatever the policy, or a ".." after an empty segment or one of parameters alone.
+// Built from the request line, as v2's BalancerForward built it, "/public/..;/admin/secret" and
+// "/public//../admin/secret" ran no middleware mounted on "/admin", and a servlet container would strip the
+// parameters, merge the empty segment and serve "/admin/secret". Every other spelling is sent as given.
+func Test_Proxy_Do_RefusesAmbiguousDotSegments(t *testing.T) {
 	t.Parallel()
 	for name, send := range map[string]func(c fiber.Ctx, addr string) error{
 		"Do":          func(c fiber.Ctx, addr string) error { return Do(c, addr) },
@@ -610,8 +612,13 @@ func Test_Proxy_Do_RefusesDotSegmentParameters(t *testing.T) {
 				"/public/x/..;/..;/admin/secret",
 				"/public/..;a=b;c/admin/secret?x=1",
 				"/public%2F..;/admin/secret",
+				"/public//../admin/secret",
+				"/public/;x/../admin/secret",
+				"/public/;jsessionid=1/../admin/secret",
+				"/public//%2e%2e/admin/secret",
+				"/public/x/;y/../../admin/secret",
 			)
-			require.Zero(t, hits.Load(), "the upstream must not see a dot segment with parameters")
+			require.Zero(t, hits.Load(), "the upstream must not see an ambiguous dot segment")
 
 			proxyTestExpectForwarded(t, app, map[string]string{
 				"/public/page;jsessionid=1":  "/public/page;jsessionid=1",
@@ -620,6 +627,10 @@ func Test_Proxy_Do_RefusesDotSegmentParameters(t *testing.T) {
 				"/public/..%3B/admin/secret": "/public/..%3B/admin/secret",
 				"/public/a%2Fb//c":           "/public/a%2Fb//c",
 				"/public/page?x=/..;/admin":  "/public/page?x=/..;/admin",
+				"/public/;x/b":               "/public/;x/b",
+				"/public/a/../b":             "/public/a/../b",
+				"/public/a/..//b":            "/public/a/..//b",
+				"/public/%3Bx/../b":          "/public/%3Bx/../b",
 			})
 		})
 	}

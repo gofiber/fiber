@@ -539,6 +539,55 @@ func byteBefore(path string, end int) (byte, bool) {
 	return path[end-1], false
 }
 
+// HasDotSegmentAfterEmptySegment reports whether the path of target, as it goes on the wire, holds a ".." segment
+// anywhere after an empty segment or one of parameters alone, such as "//.." or "/;x/..". A servlet container such as
+// Tomcat strips the parameters, merges the empty segment away and only then resolves dot segments, so the ".." climbs
+// one segment further there than for the router and RFC 3986, which resolve it against the empty segment:
+// "/public//../admin" and "/public/;x/../admin", matched by a route on "/public" as "/public/admin", are "/admin"
+// there. A dot may be escaped and only a raw ";" begins parameters, as HasDotSegmentParameters reads them, but only a
+// raw slash ends a segment: such a container refuses "%2F" and a backslash by default, and one that reads them as
+// separators climbs on them with no empty segment at all ("/public/..%2Fadmin"). The empty segment before a leading
+// slash is the root, not one of these. No name needs the spelling either, so the proxy refuses it in any address it
+// is given. A routed path holds no ".." segment: the router resolved it.
+func HasDotSegmentAfterEmptySegment(target string) bool {
+	path := pathOf(target)
+	empty := false     // an empty segment, or one of parameters alone, came before
+	root := true       // in the segment before the first separator, the root when it is empty
+	name, dots := 0, 0 // the bytes of the segment's name, raw or escaped, and how many of them are dots
+	parameters := false
+	for i := 0; i <= len(path); i++ {
+		// The end of path ends the last segment as a separator does.
+		c, raw := byte('/'), true
+		if i < len(path) {
+			c = path[i]
+			if c == '%' && i+2 < len(path) && isHexDigit(path[i+1]) && isHexDigit(path[i+2]) {
+				c, raw = unhex(path[i+1])<<4|unhex(path[i+2]), false
+				i += 2
+			}
+		}
+		switch {
+		case c == '/' && raw:
+			if name == 2 && dots == 2 && empty {
+				return true
+			}
+			if name == 0 && (parameters || !root) {
+				empty = true
+			}
+			root, name, dots, parameters = false, 0, 0, false
+		case parameters:
+			// the rest of the segment is its parameters
+		case c == ';' && raw:
+			parameters = true
+		default:
+			name++
+			if c == '.' {
+				dots++
+			}
+		}
+	}
+	return false
+}
+
 // SingleSpelling reports whether path, the path the router matched, is the one spelling of the
 // path net/http decodes it to that a middleware registration can name. The router keeps "/R&D"
 // and "/R%26D", "/user@corp" and "/user%40corp", "/caf%C3%A9" and a raw "/café" apart, so a

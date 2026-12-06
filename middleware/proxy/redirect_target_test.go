@@ -89,9 +89,11 @@ func Test_Proxy_DoRedirects_ResolvesRelativeLocations(t *testing.T) {
 }
 
 // DoRedirects judges the path of every redirect target as Do judges the first address: an upstream that sends the
-// request on to a "." or ".." segment with parameters, as one with an open redirect does, is not followed there, and
-// the target never reaches it. A parameter on a name and an escaped ";" are followed.
-func Test_Proxy_DoRedirects_RefusesDotSegmentParameters(t *testing.T) {
+// request on to a "." or ".." segment with parameters, or to a ".." after an empty segment, as one with an open
+// redirect does, is not followed there, and the target never reaches it. A Location's raw dot segments are resolved
+// before it is judged, so "/public//../admin" is followed as "/public/admin"; escaped dots are left as sent, and
+// judged. A parameter on a name and an escaped ";" are followed.
+func Test_Proxy_DoRedirects_RefusesAmbiguousDotSegments(t *testing.T) {
 	t.Parallel()
 	locations := map[string]string{
 		"/to/path":              "/public/..;/admin/secret",
@@ -101,6 +103,10 @@ func Test_Proxy_DoRedirects_RefusesDotSegmentParameters(t *testing.T) {
 		"/to/network":           "//{host}/public/.%2e;/admin/secret",
 		"/to/chain":             "/to/chain/second",
 		"/to/chain/second":      "/public/..;/admin/secret",
+		"/to/empty":             "/public//%2e%2e/admin/secret",
+		"/to/empty-url":         "http://{host}/public//%2E%2E/admin/secret",
+		"/to/parameters-alone":  "/public/;x/.%2e/admin/secret",
+		"/to/empty-resolved":    "/public//../admin/secret",
 		"/to/parameter":         "/public/page;jsessionid=1",
 		"/to/escaped-semicolon": "/public/..%3B/admin/secret",
 	}
@@ -125,7 +131,10 @@ func Test_Proxy_DoRedirects_RefusesDotSegmentParameters(t *testing.T) {
 
 	t.Run("refused", func(t *testing.T) {
 		t.Parallel()
-		refused := []string{"/to/path", "/to/escaped", "/to/relative", "/to/url", "/to/network", "/to/chain"}
+		refused := []string{
+			"/to/path", "/to/escaped", "/to/relative", "/to/url", "/to/network", "/to/chain", "/to/empty",
+			"/to/empty-url", "/to/parameters-alone",
+		}
 		for _, target := range refused {
 			t.Run(target, func(t *testing.T) {
 				t.Parallel()
@@ -136,18 +145,20 @@ func Test_Proxy_DoRedirects_RefusesDotSegmentParameters(t *testing.T) {
 	t.Run("followed", func(t *testing.T) {
 		t.Parallel()
 		proxyTestExpectForwarded(t, app, map[string]string{
+			"/to/empty-resolved":    "/public/admin/secret",
 			"/to/parameter":         "/public/page;jsessionid=1",
 			"/to/escaped-semicolon": "/public/..%3B/admin/secret",
 		})
 	})
 
 	// What reached the upstream: the first request of each chain, the second hop of the one that began with a safe
-	// redirect, and the two targets that were followed. A refused target is not among them.
+	// redirect, and the three targets that were followed. A refused target is not among them.
 	t.Cleanup(func() {
 		mu.Lock()
 		defer mu.Unlock()
 		require.ElementsMatch(t, []string{
 			"/to/path", "/to/escaped", "/to/relative", "/to/url", "/to/network", "/to/chain", "/to/chain/second",
+			"/to/empty", "/to/empty-url", "/to/parameters-alone", "/to/empty-resolved", "/public/admin/secret",
 			"/to/parameter", "/public/page;jsessionid=1", "/to/escaped-semicolon", "/public/..%3B/admin/secret",
 		}, seen)
 	})
