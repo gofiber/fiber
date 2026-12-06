@@ -3765,6 +3765,8 @@ app.Get("/gif", proxy.Forward("https://i.imgur.com/IWaBepg.gif"))
 
 `proxy.Balancer` also adopts the common middleware signature pattern and now accepts its config as an optional variadic argument, so you can keep passing a single `proxy.Config` value as in v2. `Servers` (or a custom `Client`) is required, so `proxy.Balancer()` without a config panics at startup, as `proxy.Balancer(proxy.Config{})` does.
 
+In v2, `BalancerForward` and `DomainForward` passed `c.OriginalURL()`, the request line as it arrived, to `Do`. In v3, `BalancerForward`, `DomainForward` and `Balancer` forward the path the router matched, and answer `400 Bad Request` for a spelling an upstream could read as another path, such as `/public/..;/admin`, which a servlet container resolves to `/admin` once it strips the parameters. Code that copied the v2 pattern, `proxy.Do(c, server+c.OriginalURL())`, still sends the request line as it arrived: `Do` refuses only the dot segments a servlet container resolves into another path, a dot segment with parameters (`..;`) or a `..` after an empty segment (`//..`, `/;x/..`), and passes `/admin;x`, `%2F`, `//` and a backslash on, so switch it to `BalancerForward` or `DomainForward`, or build and check the target as described in the [proxy middleware](./middleware/proxy.md#request-target) docs.
+
 #### Rewrite
 
 - **Captures decoded once**: with `UnescapePath` enabled a wildcard capture is escaped again before it is inserted into `To`, so the rewritten path is not decoded a second time. `/files/%252e%252e/secret` rewritten by `/files/*` to `/public/$1` now reaches the handler as `/public/%2e%2e/secret` instead of `/secret`.
