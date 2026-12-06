@@ -7,6 +7,7 @@ package fiber
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"net"
 	"os"
 	"os/exec"
@@ -55,6 +56,13 @@ func Test_App_Prefork_Master_Process(t *testing.T) {
 	enableTestPreforkMaster(t)
 
 	app := New()
+	// The master runs the OnListen hooks once it has spawned its children. A Shutdown there drains
+	// the run of the master, which never serves, so nothing is left for a later run of the process.
+	shutdownErr := errors.New("the master did not run the OnListen hooks")
+	app.Hooks().OnListen(func(ListenData) error {
+		shutdownErr = app.Shutdown()
+		return nil
+	})
 
 	// With dummy commands that exit immediately, fasthttp recovers children
 	// until RecoverThreshold is exceeded, then returns ErrOverRecovery.
@@ -65,6 +73,8 @@ func Test_App_Prefork_Master_Process(t *testing.T) {
 	cfg.PreforkShutdownGracePeriod = 100 * time.Millisecond
 	err := app.prefork(":0", nil, &cfg)
 	require.ErrorIs(t, err, prefork.ErrOverRecovery)
+	require.NoError(t, shutdownErr)
+	require.False(t, app.shutdownPending, "the master left a Shutdown for a later run")
 
 	// With invalid command, should get a start error immediately
 	// (error happens during initial spawning, before recovery loop)

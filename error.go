@@ -14,7 +14,8 @@ var errUnreachable = errors.New("fiber: unreachable code, please create an issue
 // General errors
 var (
 	ErrGracefulTimeout = errors.New("shutdown: graceful timeout has been reached, exiting")
-	// ErrNotRunning indicates that a Shutdown method was called when the server was not running.
+	// ErrNotRunning indicates that a Shutdown method was called on an App without a server, one
+	// that New did not create. An app that does not serve yet is no error: see App.Shutdown.
 	ErrNotRunning = errors.New("shutdown: server is not running")
 	// ErrHandlerExited is returned by App.Test if a handler panics or calls runtime.Goexit().
 	ErrHandlerExited = errors.New("runtime.Goexit() called in handler or server panic")

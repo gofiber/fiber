@@ -71,10 +71,11 @@ func (app *App) prefork(addr string, tlsConfig *tls.Config, cfg *ListenConfig) e
 
 	// Each process watches GracefulContext on its own. The master never serves: it watches from
 	// the start, and canceling the context there only runs the master's shutdown hooks. A child
-	// starts to watch in preforkServe, once it has its listener.
+	// starts to watch in preforkServe, once it has its listener. The master's run also keeps a
+	// Shutdown called while it supervises from being left for a later run of the process.
 	if !IsChild() {
-		graceful := app.watchGracefulContext(cfg)
-		defer graceful.stopAndWait()
+		run := app.startRun(cfg)
+		defer run.stopAndWait()
 	}
 
 	// Child process: serve function wraps TLS, starts up process, etc.
@@ -112,14 +113,15 @@ func (app *App) prefork(addr string, tlsConfig *tls.Config, cfg *ListenConfig) e
 	return nil
 }
 
-// preforkServe returns what a prefork child runs on the listener it has bound: it starts to
-// watch GracefulContext, wraps TLS around the listener, starts up the process and serves.
+// preforkServe returns what a prefork child runs on the listener it has bound: it starts its
+// run, which watches GracefulContext, wraps TLS around the listener, starts up the process and
+// serves.
 func (app *App) preforkServe(tlsConfig *tls.Config, cfg *ListenConfig) func(ln net.Listener) error {
 	return func(ln net.Listener) error {
-		// Watch the context only once the child has its listener, so that a bind that failed
-		// never ran the shutdown hooks, and wait out the shutdown before returning.
-		graceful := app.watchGracefulContext(cfg)
-		defer graceful.stopAndWait()
+		// Start the run only once the child has its listener, so that a bind that failed never
+		// ran the shutdown hooks, and wait out the shutdown before returning.
+		run := app.startRun(cfg)
+		defer run.stopAndWait()
 
 		// wrap a tls config around the listener if provided
 		if tlsConfig != nil {
@@ -135,7 +137,7 @@ func (app *App) preforkServe(tlsConfig *tls.Config, cfg *ListenConfig) func(ln n
 		}
 
 		// listen for incoming connections
-		return app.serve(graceful, ln)
+		return app.serve(run, ln)
 	}
 }
 
