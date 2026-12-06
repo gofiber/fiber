@@ -240,13 +240,27 @@ func Test_SSE_EventDoesNotWritePartialFrameWhenDataMarshalFails(t *testing.T) {
 
 func Test_SSE_CommentSanitizesLines(t *testing.T) {
 	t.Parallel()
-	var buf bytes.Buffer
-	w := bufio.NewWriter(&buf)
-
-	require.NoError(t, writeComment(w, " first\r\nsecond "))
-	require.NoError(t, w.Flush())
-
-	require.Equal(t, ": first\n: second\n\n", buf.String())
+	for _, tc := range []struct {
+		name    string
+		comment string
+		want    string
+	}{
+		{name: "empty", want: ":\n\n"},
+		{name: "spaces", comment: "  ", want: ":\n\n"},
+		{name: "single line", comment: " first ", want: ": first\n\n"},
+		{name: "mixed endings", comment: " a\r\nb \r c\nd", want: ": a\n: b\n: c\n: d\n\n"},
+		{name: "empty lines", comment: " \r\n \r ", want: ": \n: \n: \n\n"},
+		{name: "keep tabs", comment: " \t \n ", want: ": \t\n: \n\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var buf bytes.Buffer
+			w := bufio.NewWriterSize(&buf, 8)
+			require.NoError(t, writeComment(w, tc.comment))
+			require.NoError(t, w.Flush())
+			require.Equal(t, tc.want, buf.String())
+		})
+	}
 }
 
 // Test_SSE_FrameWritersReturnWriterError covers the frame writers on a writer that fails.
@@ -264,7 +278,9 @@ func Test_SSE_FrameWritersReturnWriterError(t *testing.T) {
 		{name: "oversized event", size: 1, write: eventWriter(Event{ID: "42", Name: "update", Data: "hello\nworld"})},
 		{name: "final blank line", size: 12, write: eventWriter(Event{Data: "hello"})},
 		{name: "latched error", size: 16, alreadyFailed: true, write: eventWriter(Event{Retry: time.Second})},
-		{name: "comment", size: 1, write: func(w *bufio.Writer) error { return writeComment(w, "") }},
+		{name: "heartbeat", size: 1, write: func(w *bufio.Writer) error { return writeComment(w, "") }},
+		{name: "comment line", size: 1, write: func(w *bufio.Writer) error { return writeComment(w, "abc") }},
+		{name: "comment final blank line", size: 6, write: func(w *bufio.Writer) error { return writeComment(w, "abc") }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -599,6 +615,31 @@ func Benchmark_SSE_StreamEvent(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
 				if err := stream.Event(tc.event); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+// Benchmark_SSE_StreamComment measures writing and flushing SSE comments and heartbeats.
+func Benchmark_SSE_StreamComment(b *testing.B) {
+	for _, tc := range []struct {
+		name    string
+		comment string
+	}{
+		{name: "heartbeat"},
+		{name: "single_line", comment: " connected "},
+		{name: "multiline_lf", comment: " first line \n second line \n third line "},
+		{name: "multiline_crlf", comment: " first line \r\n second line \r\n third line "},
+		{name: "multiline_64k", comment: strings.Repeat(strings.Repeat("x", 1023)+"\n", 64)},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			stream := newStream(context.Background(), bufio.NewWriter(io.Discard), "")
+			b.Cleanup(stream.closeStream)
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := stream.Comment(tc.comment); err != nil {
 					b.Fatal(err)
 				}
 			}
