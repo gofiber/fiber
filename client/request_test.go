@@ -1534,3 +1534,22 @@ func Test_Request_FileReaderClosedOnFailure(t *testing.T) {
 		ReleaseFile(file)
 	})
 }
+
+func Test_Request_Reset_PreservesFilesCapacityAndClearsPointers(t *testing.T) {
+	t.Parallel()
+	req := AcquireRequest()
+	defer ReleaseRequest(req)
+
+	req.AddFiles(AcquireFile(SetFileName("a.txt")), AcquireFile(SetFileName("b.txt")))
+	beforeCap := cap(req.files)
+	require.GreaterOrEqual(t, beforeCap, 2)
+	backing := req.files[:beforeCap]
+
+	req.Reset()
+
+	require.Empty(t, req.files)
+	require.Equal(t, beforeCap, cap(req.files), "backing slice capacity should survive Reset for pool reuse")
+	for i, f := range backing {
+		require.Nil(t, f, "backing array slot %d should be cleared after Reset", i)
+	}
+}
