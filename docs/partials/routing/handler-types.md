@@ -32,7 +32,7 @@ Fiber has no Express-style four-argument error handler (`func(err, req, res, nex
 ### net/http handlers (cases 13-15)
 
 - **Case 13.** `http.HandlerFunc`
-- **Case 14.** `http.Handler`
+- **Case 14.** `http.Handler`, but for a `*fiber.App`, which [`Use`](../../api/app.md#use) mounts: passed as a handler, it panics.
 - **Case 15.** `func(http.ResponseWriter, *http.Request)`
 
 :::caution Compatibility overhead
@@ -40,6 +40,8 @@ Fiber adapts these handlers through `fasthttpadaptor`. They do not receive `fibe
 :::
 
 These handlers get the same routed-path handling as `adaptor.HTTPHandler`: they are given the path the router matched, `c.Path()`, followed by the query, not the request line as it arrived, so `/a/../admin/x` reaches them as `/admin/x`, after the middleware on `/admin` has run. A routed path that `net/http` would read as another one, such as `/admin%2Fx`, `//admin/x` or `/public/..%2Fadmin/x`, is answered with `404 Not Found`, and so is a path spelled other than `net/http` would write it back, such as `/R%26D/x` for `/R&D/x`. A path whose `%` begins no escape, such as `/100%/x`, is answered with `400 Bad Request`, as `net/http`'s own server answers it (see [the adaptor notes](../../middleware/adaptor.md#notes-and-limitations)).
+
+They read the params of their route with `r.PathValue`, decoded once as `net/http` decodes them, and its path as `r.Pattern`. `r.Context()` answers with `c.Locals` as they were when the handler started, then with the values of `c.Context()`, and ends when the server shuts down, not with `c.Context()`. A panic is recovered, as `net/http`'s server recovers one, and answered by the error handler, with `500 Internal Server Error` by default or the status of a `*fiber.Error` the handler panicked with (see [the adaptor notes](../../middleware/adaptor.md#notes-and-limitations)).
 
 ### fasthttp handlers (cases 16-17)
 
