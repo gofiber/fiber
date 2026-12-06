@@ -133,6 +133,14 @@ func Forward(addr string, clients ...*fasthttp.Client) fiber.Handler {
 // given. DoTimeout and DoDeadline judge the path of addr the same way, and
 // DoRedirects that of every redirect target too (see DoRedirects).
 //
+// A client passed per call that had already reached the upstream before Do
+// was given it keeps the host client it made then, and that one normalizes
+// the path unless the client was created with DisablePathNormalizing: it
+// decodes "%2F", merges "//" and resolves dot segments on the way out, so
+// "/public/..%2Fadmin/secret" would leave it as "/admin/secret". Register
+// such a client with WithClient before it serves requests, or hand Do a
+// client used for nothing else.
+//
 // The request reaches the upstream as HTTP/1.1. As with Forward, the default
 // client bounds the exchange at 30 seconds and the response at 100 MiB, buffered
 // or streamed; DoTimeout and DoDeadline set the bound of their own request.
