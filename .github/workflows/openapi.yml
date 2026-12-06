@@ -1,0 +1,141 @@
+name: OpenAPI
+
+# Checks the documents the OpenAPI middleware generates: against the official OpenAPI JSON Schemas
+# (3.0, 3.1 and 3.2) with @seriousme/openapi-schema-validator, and with Redocly CLI's correctness rules
+# (.github/redocly.yaml), which add what a schema cannot express, such as path parameters matching the
+# path template and unique operation ids. The documents come from the feature-rich app in
+# middleware/openapi/spec_test.go (exportApp), one per version in exportVersions.
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - "middleware/openapi/**"
+      - "internal/deepcopy/**"
+      - "internal/schemautil/**"
+      - "openapi.go"
+      - "app.go"
+      - "app_names.go"
+      - "domain.go"
+      - "group.go"
+      - "hooks.go"
+      - "mount.go"
+      - "path.go"
+      - "register.go"
+      - "router.go"
+      - "go.mod"
+      - "go.sum"
+      - ".github/workflows/openapi.yml"
+      - ".github/redocly.yaml"
+  pull_request:
+    paths:
+      - "middleware/openapi/**"
+      - "internal/deepcopy/**"
+      - "internal/schemautil/**"
+      - "openapi.go"
+      - "app.go"
+      - "app_names.go"
+      - "domain.go"
+      - "group.go"
+      - "hooks.go"
+      - "mount.go"
+      - "path.go"
+      - "register.go"
+      - "router.go"
+      - "go.mod"
+      - "go.sum"
+      - ".github/workflows/openapi.yml"
+      - ".github/redocly.yaml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      OPENAPI_EXPORT_DIR: ${{ github.workspace }}/.openapi-export
+      VALIDATOR_DIR: ${{ github.workspace }}/.openapi-validator
+      REDOCLY_TELEMETRY: "off"
+      REDOCLY_SUPPRESS_UPDATE_NOTICE: "true"
+    steps:
+      - name: Fetch Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: 1.26.x
+          check-latest: true
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22.x"
+
+      - name: Generate documents
+        run: |
+          mkdir -p "$OPENAPI_EXPORT_DIR"
+          go test -run '^Test_OpenAPI_ExportDocuments$' -count=1 ./middleware/openapi
+
+      - name: Install validators
+        run: |
+          npm install --no-save --ignore-scripts --prefix "$VALIDATOR_DIR" \
+            @seriousme/openapi-schema-validator@2.12.0 \
+            @redocly/cli@2.87.0
+
+      - name: Validate documents
+        run: |
+          set -euo pipefail
+          cli="$VALIDATOR_DIR/node_modules/@seriousme/openapi-schema-validator/bin/validate-api-cli.js"
+          failed=0
+          # Keep in sync with exportVersions in middleware/openapi/spec_test.go.
+          for version in 3.0.3 3.1.1 3.2.0; do
+            file="$OPENAPI_EXPORT_DIR/openapi-$version.json"
+            if [ ! -s "$file" ]; then
+              echo "::error::The OpenAPI $version document was not generated"
+              failed=1
+              continue
+            fi
+            echo "::group::OpenAPI $version"
+            result="$(node "$cli" "$file")" || true
+            echo "$result"
+            echo "::endgroup::"
+            # The CLI exits 0 when a $ref cannot be resolved, so the reported result decides.
+            if ! jq -e '.valid == true' <<<"$result" >/dev/null; then
+              echo "::error::The generated OpenAPI $version document is not valid"
+              failed=1
+            fi
+          done
+          exit "$failed"
+
+      - name: Lint documents with Redocly
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          # Keep in sync with exportVersions in middleware/openapi/spec_test.go.
+          node "$VALIDATOR_DIR/node_modules/@redocly/cli/bin/cli.js" lint \
+            --config .github/redocly.yaml \
+            --format=github-actions \
+            "$OPENAPI_EXPORT_DIR/openapi-3.0.3.json" \
+            "$OPENAPI_EXPORT_DIR/openapi-3.1.1.json" \
+            "$OPENAPI_EXPORT_DIR/openapi-3.2.0.json"
+
+      # Only when a check failed, so the rejected documents can be downloaded and inspected.
+      - name: Upload documents
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: openapi-documents
+          path: ${{ env.OPENAPI_EXPORT_DIR }}
+          if-no-files-found: ignore
+          retention-days: 7
