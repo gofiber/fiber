@@ -671,15 +671,15 @@ func (r *DefaultRes) AutoFormat(body any) error {
 	r.Vary(varyAccept...)
 
 	// Get accepted content type; text/plain when nothing matches.
-	accept := "txt"
+	accept := MIMETextPlainCharsetUTF8
 	if len(peekJoinedRequestHeader(&r.c.fasthttp.Request.Header, HeaderAccept)) > 0 {
-		if negotiated := r.c.DefaultReq.Accepts("html", "json", "txt", "xml", "msgpack", "cbor"); negotiated != "" { //nolint:staticcheck // It is fine to ignore the static check
+		if negotiated := r.c.DefaultReq.Accepts(MIMETextHTMLCharsetUTF8, MIMEApplicationJSONCharsetUTF8, MIMETextPlainCharsetUTF8, MIMEApplicationXMLCharsetUTF8, MIMEApplicationMsgPack, MIMEApplicationCBOR); negotiated != "" { //nolint:staticcheck // It is fine to ignore the static check
 			accept = negotiated
 		}
 	}
 
 	// Set accepted content type
-	r.Type(accept)
+	r.c.fasthttp.Response.Header.SetContentType(accept)
 	// Type convert provided body
 	var b string
 	switch val := body.(type) {
@@ -693,17 +693,17 @@ func (r *DefaultRes) AutoFormat(body any) error {
 
 	// Format based on the accept content type
 	switch accept {
-	case "txt":
+	case MIMETextPlainCharsetUTF8:
 		return r.SendString(b)
-	case "json":
+	case MIMEApplicationJSONCharsetUTF8:
 		return r.JSON(body)
-	case "xml":
+	case MIMEApplicationXMLCharsetUTF8:
 		return r.XML(body)
-	case "html":
+	case MIMETextHTMLCharsetUTF8:
 		return r.SendString("<p>" + template.HTMLEscapeString(b) + "</p>")
-	case "msgpack":
+	case MIMEApplicationMsgPack:
 		return r.MsgPack(body)
-	case "cbor":
+	case MIMEApplicationCBOR:
 		return r.CBOR(body)
 	}
 
