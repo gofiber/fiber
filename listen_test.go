@@ -1934,13 +1934,9 @@ func Test_Shutdown_KeptShutdownIsLogged(t *testing.T) {
 	out := logged(func() { require.NoError(t, awaitServe(t, f.start(listenerEntry.run))) })
 	require.Contains(t, out, keptShutdownWarning)
 
-	f.ln = fasthttputil.NewInmemoryListener()
-	out = logged(func() {
-		errs := f.start(listenerEntry.run)
-		waitUntilServing(t, f.ln)
-		require.NoError(t, f.app.Shutdown())
-		require.NoError(t, awaitServe(t, errs))
-	})
+	// apptest.Serve fails the test if the next call stops before it serves, and shuts it down when
+	// the test ends, even after a failed assertion.
+	out = logged(func() { apptest.Serve(t, f.app, f.cfg) })
 	require.NotContains(t, out, keptShutdownWarning)
 }
 
