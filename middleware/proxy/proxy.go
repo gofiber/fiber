@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"net/url"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -29,6 +30,34 @@ func segmentsAsRouted(target string, policy SecurityPolicy) bool {
 	return wiretarget.SegmentsAsRouted(target, allow)
 }
 
+// ambiguousDotSegment reports whether the path of u, as it is sent, holds a dot segment that a servlet container
+// resolves into another path than the router: a "." or ".." segment that carries parameters
+// (wiretarget.HasDotSegmentParameters), or a ".." after an empty segment or one of parameters alone
+// (wiretarget.HasDotSegmentAfterEmptySegment). Do and Forward refuse it in the address they are given and
+// DoRedirects in every redirect target, whoever wrote the address.
+//
+// EscapedPath, the path as it is sent, is only spelled out for a path that can hold one. A dot, raw or escaped, is a
+// dot in Path, which has the escapes decoded, so the first kind holds ".;" there and the second "..". Path also holds
+// every "/" and ";" of the path as sent, and the escaped ones besides, so the empty segment or the one of parameters
+// alone before such a ".." opens with a "//" or a "/;" there: u has a host, so its path begins with a slash. A path
+// with no dot at all, as most are, is left after one scan for the byte, and the rest are searched from their first
+// dot; one with a ".." but no "//" or "/;", as a client that does not resolve dot segments sends, after two more.
+func ambiguousDotSegment(u *url.URL) bool {
+	dot := strings.IndexByte(u.Path, '.')
+	if dot < 0 {
+		return false
+	}
+	rest := u.Path[dot:]
+	parameters := strings.IndexByte(rest, ';') >= 0 && strings.Contains(rest, ".;")
+	climbs := strings.Contains(rest, "..") && (strings.Contains(u.Path, "//") || strings.Contains(u.Path, "/;"))
+	if !parameters && !climbs {
+		return false
+	}
+	path := escapedPath(u)
+	return (parameters && wiretarget.HasDotSegmentParameters(path)) ||
+		(climbs && wiretarget.HasDotSegmentAfterEmptySegment(path))
+}
+
 // forwardWithRealIP is what Forward, DomainForward and BalancerForward share:
 // the request goes to addr under policy, carrying this hop's X-Real-IP. The
 // address is read from the request as received and written once the client's
@@ -53,6 +82,9 @@ func forwardWithRealIP(c fiber.Ctx, addr string, policy SecurityPolicy, clients 
 // client, so a rebinding-capable resolver cannot swap a public answer for
 // a private one between validation and connection. The policy is read on
 // every request, so keep it installed while the handler serves.
+//
+// Path note: addr is sent as given, as Do sends it, and Forward returns
+// fiber.ErrBadRequest for an addr whose path Do refuses.
 //
 // The default client gives each request 30 seconds for the whole exchange and
 // takes at most 100 MiB of a response; WithClient replaces both bounds. A client
@@ -86,6 +118,31 @@ func Forward(addr string, clients ...*fasthttp.Client) fiber.Handler {
 // with a custom client, register it via WithClient (or pass a dedicated,
 // unused client) before first use.
 //
+// Path note: the path of addr is sent as given, every escape kept, so a
+// handler that builds addr from the request checks that path first, or uses
+// BalancerForward or DomainForward, which forward the path the router matched
+// and refuse a spelling an upstream could read as another path. Do refuses,
+// with fiber.ErrBadRequest, the dot segments a servlet container can resolve
+// into another path than the router: a "." or ".." segment that carries
+// parameters, such as "..;x" or "%2e%2e;x", and a ".." anywhere after an empty
+// segment or one of parameters alone, such as "//.." or "/;x/..", which takes
+// in a ".." that does not climb past that segment, as in "/a//b/c/../d", too. The
+// container strips the parameters and merges the empty segment before it
+// resolves dot segments, so "/public/..;/admin" and "/public//../admin",
+// matched by a route on "/public", would reach "/admin" there. A parameter on
+// a name ("/admin;x"), "%2F", "//" and a backslash are otherwise sent as
+// given. DoTimeout and DoDeadline judge the path of addr the same way, and
+// DoRedirects that of every redirect target too (see DoRedirects).
+//
+// A client passed per call that had already reached the upstream before Do
+// was given it keeps the host client it made then, and that one normalizes
+// the path unless the client was created with DisablePathNormalizing: it
+// decodes "%2F" and "%3B", merges "//" and resolves dot segments on the way
+// out, so "/public/..%2Fadmin/secret" would leave it as "/admin/secret" and
+// "/public/..%3B/admin/secret" as "/public/..;/admin/secret". Register
+// such a client with WithClient before it serves requests, or hand Do a
+// client used for nothing else.
+//
 // The request reaches the upstream as HTTP/1.1. As with Forward, the default
 // client bounds the exchange at 30 seconds and the response at 100 MiB, buffered
 // or streamed; DoTimeout and DoDeadline set the bound of their own request.
@@ -113,6 +170,13 @@ func Do(c fiber.Ctx, addr string, clients ...*fasthttp.Client) error {
 // AllowPrivateIPs is false each dial is re-validated by the guard on the
 // dispatching client — so per-hop redirects (including cross-host ones)
 // cannot be rebound to a private IP between validation and connection.
+//
+// Path note: a redirect to a path holding a dot segment Do refuses, such as
+// "/public/..;/admin" or "/public//%2e%2e/admin", is not followed: the
+// Location is the upstream's, so DoRedirects returns fiber.ErrBadGateway for
+// it, where Do returns fiber.ErrBadRequest for the same spelling in addr (see
+// Do). The raw dot segments of a Location are resolved first, as RFC 3986 has
+// it, so "/public//../admin" is followed as "/public/admin".
 func DoRedirects(c fiber.Ctx, addr string, maxRedirectsCount int, clients ...*fasthttp.Client) error {
 	policy := currentSecurityPolicy()
 	var carried hopCaching
@@ -218,6 +282,11 @@ func doActionBy(
 	u, err := validateUpstreamBy(addrCopy, policy, lookupsFor(cli), deadline)
 	if err != nil {
 		return err
+	}
+	// A dot segment a servlet container resolves into another path, such as "..;" or "//..", is one no name needs:
+	// refused in any address, as the routed helpers never forward one.
+	if ambiguousDotSegment(u) {
+		return fiber.ErrBadRequest
 	}
 
 	req := c.Request()

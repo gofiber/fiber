@@ -474,6 +474,120 @@ func parametersAsRouted(path string) bool {
 	}
 }
 
+// HasDotSegmentParameters reports whether the path of target, as it goes on the wire, holds a "." or ".." segment that
+// carries parameters, such as "..;x", ".;" or "%2e%2e;x". A servlet container such as Tomcat strips the parameters
+// from every segment before it resolves dot segments, so it resolves such a segment, which the router and RFC 3986
+// read as a name: "/public/..;/admin", matched by a route on "/public", is "/admin" there. A dot may be escaped, for
+// a reader that decodes it, and a segment begins after a slash or a backslash, raw or escaped, for one that reads
+// those as separators. Only a raw ";" begins parameters: such a reader decodes "%3B" into the name. No name needs the
+// spelling, so the proxy refuses it in any address it is given, as SegmentsAsRouted does in a routed path whatever
+// the policy.
+//
+// Only the segment before a ";" decides, so the path is not read through: the target is searched for ";", which a
+// path without one, nearly every path, answers at once, and each one found looks back over its own segment.
+func HasDotSegmentParameters(target string) bool {
+	semicolon := strings.IndexByte(target, ';')
+	if semicolon < 0 {
+		return false
+	}
+	path := pathOf(target)
+	for semicolon < len(path) {
+		if endsInDotSegment(path, semicolon) {
+			return true
+		}
+		next := strings.IndexByte(path[semicolon+1:], ';')
+		if next < 0 {
+			break
+		}
+		semicolon += next + 1
+	}
+	return false
+}
+
+// endsInDotSegment reports whether the segment of path that ends at end, the index of a ";", is named "." or "..":
+// whether the bytes before end are one or two dots, raw or escaped, and then the start of path or a separator.
+func endsInDotSegment(path string, end int) bool {
+	dots := 0
+	for end > 0 {
+		c, escaped := byteBefore(path, end)
+		end--
+		if escaped {
+			end -= 2
+		}
+		switch c {
+		case '.':
+			dots++
+			if dots > 2 {
+				return false
+			}
+		case '/', '\\':
+			return dots > 0
+		default:
+			return false
+		}
+	}
+	return dots > 0
+}
+
+// byteBefore returns the byte that path[:end] ends in, and whether an escape such as "%2e", three bytes long, spells
+// it. A "%" that does not begin an escape stands for itself, as it does when path is read from its start, and a "%"
+// always starts a spelling of its own, so this is the one spelling that ends at end.
+func byteBefore(path string, end int) (byte, bool) {
+	if end >= 3 && path[end-3] == '%' && isHexDigit(path[end-2]) && isHexDigit(path[end-1]) {
+		return unhex(path[end-2])<<4 | unhex(path[end-1]), true
+	}
+	return path[end-1], false
+}
+
+// HasDotSegmentAfterEmptySegment reports whether the path of target, as it goes on the wire, holds a ".." segment
+// anywhere after an empty segment or one of parameters alone, such as "//.." or "/;x/..". A servlet container such as
+// Tomcat strips the parameters, merges the empty segment away and only then resolves dot segments, so the ".." climbs
+// one segment further there than for the router and RFC 3986, which resolve it against the empty segment:
+// "/public//../admin" and "/public/;x/../admin", matched by a route on "/public" as "/public/admin", are "/admin"
+// there. A dot may be escaped and only a raw ";" begins parameters, as HasDotSegmentParameters reads them, but only a
+// raw slash ends a segment: such a container refuses "%2F" and a backslash by default, and one that reads them as
+// separators climbs on them with no empty segment at all ("/public/..%2Fadmin"). The empty segment before a leading
+// slash is the root, not one of these. No name needs the spelling either, so the proxy refuses it in any address it
+// is given. A routed path holds no ".." segment: the router resolved it.
+func HasDotSegmentAfterEmptySegment(target string) bool {
+	path := pathOf(target)
+	empty := false     // an empty segment, or one of parameters alone, came before
+	root := true       // in the segment before the first separator, the root when it is empty
+	name, dots := 0, 0 // the bytes of the segment's name, raw or escaped, and how many of them are dots
+	parameters := false
+	for i := 0; i <= len(path); i++ {
+		// The end of path ends the last segment as a separator does.
+		c, raw := byte('/'), true
+		if i < len(path) {
+			c = path[i]
+			if c == '%' && i+2 < len(path) && isHexDigit(path[i+1]) && isHexDigit(path[i+2]) {
+				c, raw = unhex(path[i+1])<<4|unhex(path[i+2]), false
+				i += 2
+			}
+		}
+		switch {
+		case c == '/' && raw:
+			if name == 2 && dots == 2 && empty {
+				return true
+			}
+			if name == 0 && (parameters || !root) {
+				empty = true
+			}
+			root, name, dots, parameters = false, 0, 0, false
+		case parameters:
+			// the rest of the segment is its parameters
+		case c == ';' && raw:
+			parameters = true
+		default:
+			name++
+			if c == '.' {
+				dots++
+			}
+		}
+	}
+	return false
+}
+
 // SingleSpelling reports whether path, the path the router matched, is the one spelling of the
 // path net/http decodes it to that a middleware registration can name. The router keeps "/R&D"
 // and "/R%26D", "/user@corp" and "/user%40corp", "/caf%C3%A9" and a raw "/café" apart, so a
