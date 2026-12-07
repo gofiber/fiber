@@ -431,18 +431,23 @@ func (r *DefaultReq) IsMultipart() bool {
 }
 
 // AcceptsJSON reports whether the Accept header allows JSON.
+// The charset-carrying offer is included because the server answers JSON
+// with charset=utf-8; a range such as "application/json; charset=utf-8"
+// only matches an offer that carries that parameter.
 func (r *DefaultReq) AcceptsJSON() bool {
-	return r.Accepts(MIMEApplicationJSON) != ""
+	return r.Accepts(MIMEApplicationJSON, MIMEApplicationJSONCharsetUTF8) != ""
 }
 
 // AcceptsHTML reports whether the Accept header allows HTML.
+// The charset-carrying offer is included for the same reason as AcceptsJSON.
 func (r *DefaultReq) AcceptsHTML() bool {
-	return r.Accepts(MIMETextHTML) != ""
+	return r.Accepts(MIMETextHTML, MIMETextHTMLCharsetUTF8) != ""
 }
 
 // AcceptsXML reports whether the Accept header allows XML.
+// The charset-carrying offers are included for the same reason as AcceptsJSON.
 func (r *DefaultReq) AcceptsXML() bool {
-	return r.Accepts(MIMEApplicationXML, MIMETextXML) != ""
+	return r.Accepts(MIMEApplicationXML, MIMETextXML, MIMEApplicationXMLCharsetUTF8, MIMETextXMLCharsetUTF8) != ""
 }
 
 // AcceptsEventStream reports whether the Accept header allows text/event-stream.
