@@ -76,6 +76,13 @@ func (app *App) prefork(addr string, tlsConfig *tls.Config, cfg *ListenConfig) e
 	if !IsChild() {
 		run := app.startRun(cfg)
 		defer run.stopAndWait()
+
+		// A Shutdown called while no Listen was running was kept for this one and has shut the app
+		// down already, so the master returns at once: it spawns no children, and runs neither the
+		// OnFork nor the OnListen hooks.
+		if run.keptShutdown {
+			return nil
+		}
 	}
 
 	// Child process: serve function wraps TLS, starts up process, etc.

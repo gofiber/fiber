@@ -1912,6 +1912,34 @@ func Test_Shutdown_KeptShutdownRunsHooksOnce(t *testing.T) {
 	}
 }
 
+// A call that takes a shutdown kept for it logs a warning, so that one its caller did not mean to
+// stop, such as a Listen retried after a cleanup Shutdown, does not stop without a word. The next
+// call takes nothing, serves, and logs no such warning.
+// conventions:ignore parallel: redirects the process-wide logger output, which every test writes to
+func Test_Shutdown_KeptShutdownIsLogged(t *testing.T) {
+	// logged returns what fn logs. The output goes back to stderr before the buffer is read, which
+	// waits for a write in progress.
+	t.Cleanup(func() { fiberlog.SetOutput(os.Stderr) })
+	logged := func(fn func()) string {
+		var buf bytes.Buffer
+		fiberlog.SetOutput(&buf)
+		fn()
+		fiberlog.SetOutput(os.Stderr)
+
+		return buf.String()
+	}
+
+	f := newPlainFixture(t)
+	require.NoError(t, f.app.Shutdown())
+	out := logged(func() { require.NoError(t, awaitServe(t, f.start(listenerEntry.run))) })
+	require.Contains(t, out, keptShutdownWarning)
+
+	// apptest.Serve fails the test if the next call stops before it serves, and shuts it down when
+	// the test ends, even after a failed assertion.
+	out = logged(func() { apptest.Serve(t, f.app, f.cfg) })
+	require.NotContains(t, out, keptShutdownWarning)
+}
+
 // The documented pattern, go app.Listen(...) followed at once by app.Shutdown(): whichever of the
 // two gets there first, the server stops. Before #4972 the shutdown was lost whenever it beat Serve.
 func Test_Shutdown_RightAfterStart(t *testing.T) {
@@ -1955,6 +1983,7 @@ func Test_Shutdown_LeftForOneRunOnly(t *testing.T) {
 				t.Helper()
 
 				entered, release := make(chan struct{}), make(chan struct{})
+				releaseHook := sync.OnceFunc(func() { close(release) })
 				var calls atomic.Int32
 				f.app.Hooks().OnPreShutdown(func() error {
 					if calls.Add(1) == 1 {
@@ -1966,11 +1995,13 @@ func Test_Shutdown_LeftForOneRunOnly(t *testing.T) {
 				errs := f.start(listenerEntry.run)
 				waitUntilServing(t, f.ln)
 				slow := make(chan error, 1)
+				// A failed assertion below must not leave the first shutdown held in its hook.
+				t.Cleanup(releaseHook)
 				go func() { slow <- f.app.Shutdown() }()
 				apptest.Recv(t, entered, listenWait, "the first shutdown did not run its hooks")
 				require.NoError(t, f.app.Shutdown())
 				require.NoError(t, awaitServe(t, errs))
-				close(release)
+				releaseHook()
 				require.NoError(t, apptest.Recv(t, slow, listenWait, "the first shutdown did not return"))
 			},
 		},
