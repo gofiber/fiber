@@ -5687,6 +5687,9 @@ func Test_Cache_MaxBytes_DefaultAppliesToAConfig(t *testing.T) {
 	third := ConfigDefault.MaxBytes / 3
 	large := filepath.Join(t.TempDir(), "large.bin")
 	require.NoError(t, os.WriteFile(large, make([]byte, 2*ConfigDefault.MaxBytes), 0o600))
+	// Uncached, the file server closes large.bin as each response ends. Its cache would hold the file open
+	// for 10s, and on Windows the TempDir cleanup cannot remove an open file.
+	uncached := fiber.SendFile{CacheDuration: -1}
 
 	for _, kind := range storageKinds {
 		for _, tc := range []struct {
@@ -5706,7 +5709,7 @@ func Test_Cache_MaxBytes_DefaultAppliesToAConfig(t *testing.T) {
 				app.Use(New(cfg))
 				app.Get("/page/:n", func(c fiber.Ctx) error { return c.Send(make([]byte, third)) })
 				app.Get("/body", func(c fiber.Ctx) error { return c.Send(make([]byte, 2*ConfigDefault.MaxBytes)) })
-				app.Get("/stream", func(c fiber.Ctx) error { return c.SendFile(large) })
+				app.Get("/stream", func(c fiber.Ctx) error { return c.SendFile(large, uncached) })
 				var withdrawn atomic.Int32
 				app.Get("/withdrawn", func(c fiber.Ctx) error {
 					if withdrawn.Add(1) == 2 {
