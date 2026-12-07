@@ -114,7 +114,7 @@ panic: [CORS] Configuration error: When 'AllowCredentials' is set to true, 'Allo
 |:---------------------|:----------------------------|:---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|:----------------------------------------|
 | AllowCredentials     | `bool`                      | AllowCredentials indicates whether or not the response to the request can be exposed when the credentials flag is true. When used as part of a response to a preflight request, this indicates whether or not the actual request can be made using credentials. Note: If true, AllowOrigins cannot be set to a wildcard (`"*"`) to prevent security vulnerabilities. | `false`                                 |
 | AllowHeaders         | `[]string`                  | AllowHeaders defines a list of request headers that can be used when making the actual request. This is in response to a preflight request. If the list is empty, the preflight response echoes the request's `Access-Control-Request-Headers` instead, which allows every header the request names. A list whose only entry is an empty string (`[]string{""}`) counts as configured and allows no headers. | `[]`                                    |
-| AllowMethods         | `[]string`                  | AllowMethods defines a list of methods allowed when accessing the resource. This is used in response to a preflight request.                                                                                                                                                                                                                                         | `"GET, POST, HEAD, PUT, DELETE, PATCH, QUERY"` |
+| AllowMethods         | `[]string`                  | AllowMethods defines a list of methods allowed when accessing the resource. This is used in response to a preflight request.                                                                                                                                                                                                                                         | `["GET", "POST", "HEAD", "PUT", "DELETE", "PATCH", "QUERY"]` |
 | AllowOrigins         | `[]string`                  | AllowOrigins defines a list of origins that may access the resource. This supports subdomain matching, so you can use a value like "https://*.example.com" to allow any subdomain of example.com to submit requests. If the special wildcard `"*"` is present in the list, all origins will be allowed.                                                              | `["*"]`                                 |
 | AllowOriginsFunc     | `func(origin string) bool`  | `AllowOriginsFunc` is a function that dynamically determines whether to allow a request based on its origin. If this function returns `true`, the 'Access-Control-Allow-Origin' response header will be set to the request's 'origin' header, provided that header is a serialized origin (scheme and host, without userinfo, path, query, or fragment) or the literal `null`. This function is only used if the request's origin doesn't match any origin in `AllowOrigins`.                         | `nil`                                   |
 | AllowPrivateNetwork  | `bool`                      | Indicates whether the `Access-Control-Allow-Private-Network` response header should be set to `true` on a preflight request that carries `Access-Control-Request-Private-Network: true`, allowing requests from private networks. This aligns with modern security practices for web applications interacting with private networks.                                                                                                                    | `false`                                 |
@@ -182,13 +182,13 @@ If the request is not preflight, the middleware adds the CORS headers to the res
 
 The `AllowOrigins` option controls which origins can make cross-origin requests. The middleware handles different `AllowOrigins` configurations as follows:
 
-- **Single origin:** If `AllowOrigins` is set to a single origin like `"http://www.example.com"`, and that origin matches the origin of the incoming request, the middleware adds the header `Access-Control-Allow-Origin: http://www.example.com` to the response.
+- **Single origin:** If `AllowOrigins` is set to a single origin like `[]string{"http://www.example.com"}`, and that origin matches the origin of the incoming request, the middleware adds the header `Access-Control-Allow-Origin: http://www.example.com` to the response.
 
 - **Multiple origins:** If `AllowOrigins` is set to multiple origins like `[]string{"https://example.com", "https://www.example.com"}`, the middleware picks the origin that matches the origin of the incoming request.
 
 - **Subdomain matching:** If `AllowOrigins` includes `"https://*.example.com"`, a subdomain like `https://sub.example.com` will be matched and `"https://sub.example.com"` will be the header. This will also match `https://sub.sub.example.com` and so on, but not `https://example.com`.
 
-- **Wildcard origin:** If `AllowOrigins` is set to `"*"`, the middleware uses that and adds the header `Access-Control-Allow-Origin: *` to the response.
+- **Wildcard origin:** If `AllowOrigins` is set to `[]string{"*"}`, the middleware uses that and adds the header `Access-Control-Allow-Origin: *` to the response.
 
 In all cases above, except the **Wildcard origin**, the middleware will either add the `Access-Control-Allow-Origin` header to the response matching the origin of the incoming request, or it will not add the header at all if the origin is not allowed.
 
@@ -202,13 +202,13 @@ In all cases above, except the **Wildcard origin**, the middleware will either a
 
   When using `AllowOriginsFunc`, if the function returns `true` for the literal string `"null"`, the middleware will set `Access-Control-Allow-Origin: null` in the response. The `"null"` origin is case-sensitive and must be lowercase.
 
-The `AllowMethods` option controls which HTTP methods are allowed. For example, if `AllowMethods` is set to `"GET, POST"`, the middleware adds the header `Access-Control-Allow-Methods: GET, POST` to the response.
+The `AllowMethods` option controls which HTTP methods are allowed. For example, if `AllowMethods` is set to `[]string{"GET", "POST"}`, the middleware adds the header `Access-Control-Allow-Methods: GET, POST` to the response.
 
 The `AllowHeaders` option specifies which headers are allowed in the actual request. The middleware sets the Access-Control-Allow-Headers response header to the value of `AllowHeaders`. This informs the client which headers it can use in the actual request. If `AllowHeaders` is empty, the middleware sets Access-Control-Allow-Headers to the value of the request's `Access-Control-Request-Headers` header (a header repeated on several lines is combined into one comma-separated list) and omits it when the request names no headers. List the headers you accept in `AllowHeaders` to avoid allowing every header a client asks for.
 
 The `AllowCredentials` option indicates whether the response to the request can be exposed when the credentials flag is true. If `AllowCredentials` is set to `true`, the middleware adds the header `Access-Control-Allow-Credentials: true` to the response. To prevent security vulnerabilities, `AllowCredentials` cannot be set to `true` if `AllowOrigins` is set to a wildcard (`*`).
 
-The `ExposeHeaders` option defines an allowlist of headers that clients are allowed to access. If `ExposeHeaders` is set to `"X-Custom-Header"`, the middleware adds the header `Access-Control-Expose-Headers: X-Custom-Header` to the response.
+The `ExposeHeaders` option defines an allowlist of headers that clients are allowed to access. If `ExposeHeaders` is set to `[]string{"X-Custom-Header"}`, the middleware adds the header `Access-Control-Expose-Headers: X-Custom-Header` to the response.
 
 The `MaxAge` option indicates how long the results of a preflight request can be cached. If `MaxAge` is set to `3600`, the middleware adds the header `Access-Control-Max-Age: 3600` to the response.
 
@@ -282,7 +282,7 @@ The middleware sets these response headers based on your configuration:
 
 - `Access-Control-Allow-Methods` - Lists allowed HTTP methods
 - `Access-Control-Allow-Headers` - Lists allowed request headers (or echoes the request)
-- `Access-Control-Max-Age` - Cache duration for preflight results (if MaxAge > 0)
+- `Access-Control-Max-Age` - Cache duration for preflight results (if `MaxAge > 0`, or `0` if `MaxAge < 0`)
 - `Access-Control-Allow-Private-Network` - Set to "true" when `AllowPrivateNetwork` is enabled and the preflight carries `Access-Control-Request-Private-Network: true`
 - `Vary` - Set to "Access-Control-Request-Method, Access-Control-Request-Headers, Origin"
 
