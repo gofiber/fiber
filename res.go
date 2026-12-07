@@ -39,8 +39,8 @@ type SendFile struct {
 	FS fs.FS
 
 	// When set to true, the server tries minimizing CPU usage by caching compressed files.
-	// This works differently than the github.com/gofiber/compression middleware.
-	// You have to set Content-Encoding header to compress the file.
+	// This works differently than the github.com/gofiber/fiber/v3/middleware/compress middleware.
+	// The client must send an Accept-Encoding request header to receive a compressed file.
 	// Available compression methods are gzip, br, and zstd.
 	//
 	// Optional. Default: false
