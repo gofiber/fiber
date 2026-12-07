@@ -54,7 +54,7 @@ type Context struct {
 // Deadline answers as the RequestCtx does, whose Done the server closes as it shuts down. The deadline and the
 // cancellation of c.Context() are not handed on: a handler that flushed goes on running once the Fiber handlers in
 // front of it returned, and a middleware that cancels its context as c.Next() returns, as timeout.New does, would end
-// it there, which no net/http server does to a handler that still runs.
+// it there, where a net/http server ends the context of a handler that still runs only once its client has left.
 func (c *Context) Deadline() (deadline time.Time, ok bool) { //nolint:nonamedreturns // the names document the pair
 	return c.request().Deadline()
 }

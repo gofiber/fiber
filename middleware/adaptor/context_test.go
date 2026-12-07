@@ -355,7 +355,7 @@ func Test_HTTPHandler_RequestContextCarriesFiberContext(t *testing.T) {
 
 // Test_HTTPHandler_StreamOutlivesCancelingMiddleware pins that a handler that flushed keeps its request context once
 // the Fiber handlers in front of it returned, although a middleware cancels its c.Context() as c.Next() returns, as
-// timeout.New does once its handler returned: no net/http server ends the context of a handler that still runs.
+// timeout.New does once its handler returned: a net/http server ends it only once the client has left.
 func Test_HTTPHandler_StreamOutlivesCancelingMiddleware(t *testing.T) {
 	t.Parallel()
 	setups := map[string]func(app *fiber.App, h http.Handler){
