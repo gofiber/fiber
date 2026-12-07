@@ -1352,7 +1352,7 @@ curl "http://localhost:3000/convert?value=123"
 # Output: 123
 
 curl "http://localhost:3000/convert?value=abc"
-# Output: "failed to convert: strconv.Atoi: parsing \"abc\": invalid syntax"
+# Output: 0
 ```
 
 </details>
