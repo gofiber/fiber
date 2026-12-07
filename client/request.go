@@ -75,6 +75,7 @@ type Request struct {
 
 	isPathNormalizingDisabled bool
 	clientOwned               bool
+	hasGeneratedJSONHeaders   bool
 }
 
 // Method returns the HTTP method set in the Request.
@@ -418,11 +419,21 @@ func (r *Request) ResetPathParams() *Request {
 	return r
 }
 
-// dropClientHeaders removes the headers the previous send took from its client, which may be another one or
-// reset since. It runs before the request hooks, so a header a hook sets under such a key is kept.
-func (r *Request) dropClientHeaders() {
+// dropSentHeaders removes headers copied from the client or generated for the previous JSON body.
+// Run before user hooks so they can set those headers for the current send.
+func (r *Request) dropSentHeaders() {
+	header := &r.RawRequest.Header
 	for _, key := range r.clientHeaderKeys {
-		r.RawRequest.Header.DelBytes(key)
+		header.DelBytes(key)
+	}
+	if r.hasGeneratedJSONHeaders {
+		if utils.UnsafeString(header.ContentType()) == applicationJSON {
+			header.Del(fiber.HeaderContentType)
+		}
+		if utils.UnsafeString(header.Peek(headerAccept)) == applicationJSON {
+			header.Del(headerAccept)
+		}
+		r.hasGeneratedJSONHeaders = false
 	}
 }
 
@@ -732,6 +743,7 @@ func (r *Request) Reset() {
 	r.boundary = boundary
 	r.isPathNormalizingDisabled = false
 	r.clientHeaderKeys = r.clientHeaderKeys[:0]
+	r.hasGeneratedJSONHeaders = false
 
 	for len(r.files) != 0 {
 		t := r.files[0]

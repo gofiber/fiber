@@ -458,6 +458,7 @@ func parserRequestHeader(c *Client, req *Request) error {
 	case jsonBody:
 		req.RawRequest.Header.SetContentType(applicationJSON)
 		req.RawRequest.Header.Set(headerAccept, applicationJSON)
+		req.hasGeneratedJSONHeaders = true
 	case xmlBody:
 		req.RawRequest.Header.SetContentType(applicationXML)
 	case cborBody:

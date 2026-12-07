@@ -751,7 +751,7 @@ func (r *Request) SetCBOR(v any) *Request
 
 ## SetRawBody
 
-**SetRawBody** sets the request body to raw bytes.
+**SetRawBody** sets the request body to raw bytes. When reusing a request that sent a JSON body, Fiber clears the previous send's automatic JSON headers before applying the current client and request headers.
 
 ```go title="Signature"
 func (r *Request) SetRawBody(v []byte) *Request

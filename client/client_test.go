@@ -2316,6 +2316,59 @@ func Test_Request_Resend_DropsPreviousClientHeaders(t *testing.T) {
 	})
 }
 
+func Test_Request_Resend_DropsPreviousBodyHeaders(t *testing.T) {
+	t.Parallel()
+	cc := clientTestAClient(t, func(app *fiber.App) {
+		app.Post("/", func(c fiber.Ctx) error {
+			c.Set("X-Seen-Content-Type", c.Get(fiber.HeaderContentType))
+			c.Set("X-Seen-Accept", c.Get(fiber.HeaderAccept))
+			return c.Send(c.Body())
+		})
+	})
+	const target = "http://example.com/"
+	for _, tc := range []struct {
+		setHeaders func(*Request)
+		name       string
+	}{
+		{name: "raw defaults"},
+		{name: "explicit headers", setHeaders: func(req *Request) {
+			req.SetHeader(fiber.HeaderContentType, "text/csv").SetHeader(fiber.HeaderAccept, "application/pdf")
+		}},
+		{name: "raw header overrides", setHeaders: func(req *Request) {
+			req.RawRequest.Header.Set(fiber.HeaderContentType, "text/csv")
+			req.RawRequest.Header.Set(fiber.HeaderAccept, "application/pdf")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			req := clientTestBRequest(t).SetClient(cc)
+			resp, err := req.SetJSON(map[string]string{"report": "weekly"}).Post(target)
+			require.NoError(t, err)
+			defer resp.Close()
+			require.Equal(t, "application/json", resp.Header("X-Seen-Content-Type"))
+			require.Equal(t, "application/json", resp.Header("X-Seen-Accept"))
+
+			const body = "report,weekly"
+			fresh := clientTestBRequest(t).SetClient(cc)
+			for _, next := range []*Request{fresh, req} {
+				next.SetRawBody([]byte(body))
+				if tc.setHeaders != nil {
+					tc.setHeaders(next)
+				}
+			}
+			want, err := fresh.Post(target)
+			require.NoError(t, err)
+			defer want.Close()
+			got, err := req.Post(target)
+			require.NoError(t, err)
+			defer got.Close()
+			require.Equal(t, body, got.String())
+			require.Equal(t, want.Header("X-Seen-Content-Type"), got.Header("X-Seen-Content-Type"))
+			require.Equal(t, want.Header("X-Seen-Accept"), got.Header("X-Seen-Accept"))
+		})
+	}
+}
+
 func Test_Client_UppercaseScheme(t *testing.T) {
 	t.Parallel()
 	client := clientAOKClient(t)
