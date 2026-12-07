@@ -105,6 +105,9 @@ type App struct {
 	headerHook func(*fasthttp.RequestHeader) fasthttp.RequestConfig
 	// connStateHook is the ConnState callback hookConnState installed, as headerHook
 	connStateHook func(net.Conn, fasthttp.ConnState)
+	// runs are the runs of Listen, Listener and the prefork processes that have not
+	// returned yet (see gracefulRun); every shutdown drains them. Guarded by mutex.
+	runs map[*gracefulRun]struct{}
 	// Route stack divided by HTTP methods
 	stack [][]*Route
 	// customConstraints is a list of external constraints
@@ -139,6 +142,9 @@ type App struct {
 	// hasParamRoutes tracks whether any route consults the per-request slash
 	// count (rebuilt with the tree); when false the count is skipped entirely
 	hasParamRoutes bool
+	// shutdownPending is set by a shutdown that found no run to drain, and taken by
+	// the next run, which then returns without serving. Guarded by mutex.
+	shutdownPending bool
 }
 
 type viewsLockKey struct {
@@ -1441,6 +1447,11 @@ func (app *App) HandlersCount() uint32 {
 //	// ...
 //	app.Shutdown()
 //
+// A shutdown that comes before the server serves is not lost, even one right after the go statement
+// above: it stops the Listen and Listener calls that are still starting up, and when none is running, the
+// next one. Such a call finishes its startup and then returns nil, or the error of a startup that
+// failed, serving at most until the OnPreShutdown hooks are done.
+//
 // Shutdown does not close keepalive connections so its recommended to set ReadTimeout to something else than 0.
 func (app *App) Shutdown() error {
 	return app.ShutdownWithContext(context.Background())
@@ -1452,6 +1463,8 @@ func (app *App) Shutdown() error {
 //
 // Make sure the program doesn't exit and waits instead for ShutdownWithTimeout to return.
 //
+// Like Shutdown, it also stops a Listen or Listener call that has not started to serve yet.
+//
 // ShutdownWithTimeout does not close keepalive connections so its recommended to set ReadTimeout to something else than 0.
 func (app *App) ShutdownWithTimeout(timeout time.Duration) error {
 	ctx, cancelFunc := context.WithTimeout(context.Background(), timeout)
@@ -1461,21 +1474,25 @@ func (app *App) ShutdownWithTimeout(timeout time.Duration) error {
 
 // ShutdownWithContext shuts down the server and stops waiting once ctx is done; connections still active are not closed.
 //
-// Make sure the program doesn't exit and waits instead for ShutdownWithTimeout to return.
+// Make sure the program doesn't exit and waits instead for ShutdownWithContext to return.
+//
+// Like Shutdown, it also stops a Listen or Listener call that has not started to serve yet.
 //
 // ShutdownWithContext does not close keepalive connections so its recommended to set ReadTimeout to something else than 0.
 func (app *App) ShutdownWithContext(ctx context.Context) error {
-	return app.runShutdown(ctx, nil)
+	return app.runShutdown(ctx)
 }
 
-// runShutdown is the body of ShutdownWithContext, which passes a nil afterPreHooks. The graceful
-// shutdown of a GracefulContext passes a function that tells its run the server is about to
-// stop accepting, and runShutdown calls it once the OnPreShutdown hooks are done, right before
-// the server is told to stop. A Serve that has not registered its listener by then closes
-// nothing in that shutdown, and the listener of the run finds the news instead.
-func (app *App) runShutdown(ctx context.Context, afterPreHooks func()) error {
+// runShutdown is the body of ShutdownWithContext and of the shutdown a GracefulContext starts.
+// Once the OnPreShutdown hooks are done, right before the server is told to stop, it tells the
+// runs of the app that the server is about to stop accepting (see beginDraining). A Serve that
+// has not registered its listener by then closes nothing in fasthttp's shutdown, and the listener
+// of its run finds the news instead.
+func (app *App) runShutdown(ctx context.Context) error {
 	app.mutex.Lock()
 	server := app.server
+	// A shutdown that begins while a run is alive is that run's, even if another shutdown ends it first.
+	keep := len(app.runs) == 0
 	app.mutex.Unlock()
 
 	if server == nil {
@@ -1492,9 +1509,7 @@ func (app *App) runShutdown(ctx context.Context, afterPreHooks func()) error {
 	// `defer ...(err)` would capture the nil value at registration time.
 	defer func() { app.hooks.executeOnPostShutdownHooks(err) }()
 
-	if afterPreHooks != nil {
-		afterPreHooks()
-	}
+	app.beginDraining(keep)
 
 	err = server.ShutdownWithContext(ctx)
 	return err
