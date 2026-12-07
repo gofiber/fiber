@@ -307,7 +307,7 @@ func Test_StartServices(t *testing.T) {
 		t.Run("cancellation", func(t *testing.T) {
 			t.Parallel()
 			// The service takes longer to start than the context lasts.
-			app := rootMiscAServicesApp(&mockService{name: "slow-dep", startDelay: 200 * time.Millisecond})
+			app := rootMiscAServicesApp(&mockService{name: "slow-dep", startDelay: time.Hour})
 			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 			defer cancel()
 
@@ -367,7 +367,7 @@ func Test_ShutdownServices(t *testing.T) {
 		t.Run("cancellation", func(t *testing.T) {
 			t.Parallel()
 			// The service takes longer to terminate than the context lasts.
-			app := rootMiscAStartedServicesApp(&mockService{name: "slow-dep", terminateDelay: 200 * time.Millisecond})
+			app := rootMiscAStartedServicesApp(&mockService{name: "slow-dep", terminateDelay: time.Hour})
 			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 			defer cancel()
 

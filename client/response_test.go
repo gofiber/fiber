@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"github.com/valyala/fasthttp"
 
 	"github.com/gofiber/fiber/v3"
 )
@@ -839,4 +840,22 @@ func Test_Response_RespondedOriginOnlyRecordedForAJar(t *testing.T) {
 		require.Equal(t, "example.com", string(resp.respondedHost))
 		require.Equal(t, "/x", string(resp.respondedPath))
 	})
+}
+
+func Test_Response_Reset_PreservesCookieCapacityAndClearsPointers(t *testing.T) {
+	t.Parallel()
+	resp := clientTestBResponse(t)
+
+	resp.cookie = append(resp.cookie, fasthttp.AcquireCookie(), fasthttp.AcquireCookie())
+	beforeCap := cap(resp.cookie)
+	require.GreaterOrEqual(t, beforeCap, 2)
+	backing := resp.cookie[:beforeCap]
+
+	resp.Reset()
+
+	require.Empty(t, resp.cookie)
+	require.Equal(t, beforeCap, cap(resp.cookie), "backing slice capacity should survive Reset for pool reuse")
+	for i, c := range backing {
+		require.Nil(t, c, "backing array slot %d should be cleared after Reset", i)
+	}
 }

@@ -901,7 +901,7 @@ func (r *Request) File(name string) *File
 
 ### Files
 
-**Files** returns all files in the request as a slice. The returned slice is valid only until the request is released.
+**Files** returns all files in the request as a slice. The returned slice is valid only until the request is released, which may set its elements to nil.
 
 ```go title="Signature"
 func (r *Request) Files() []*File

@@ -572,8 +572,9 @@ func (r *Request) File(name string) *File {
 
 // Files returns all files added to the Request.
 //
-// The returned values are only valid until the request object is released.
-// Do not store references to returned values; make copies instead.
+// The returned values are only valid until the request object is released,
+// which may set the slice elements to nil. Do not store references to returned
+// values; make copies instead.
 func (r *Request) Files() []*File {
 	return r.files
 }
@@ -733,10 +734,11 @@ func (r *Request) Reset() {
 	r.isPathNormalizingDisabled = false
 	r.clientHeaderKeys = r.clientHeaderKeys[:0]
 
-	for len(r.files) != 0 {
-		t := r.files[0]
-		r.files = r.files[1:]
-		ReleaseFile(t)
+	files := r.files
+	r.files = r.files[:0]
+	for i, f := range files {
+		files[i] = nil
+		ReleaseFile(f)
 	}
 
 	r.formData.Reset()
