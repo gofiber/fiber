@@ -821,16 +821,18 @@ func (g *gracefulRun) beginDraining() {
 }
 
 // beginDraining tells the runs of the app that the shutdown is about to stop the server from
-// accepting. A shutdown that finds no run leaves itself for the next run, which takes it in
-// startRun: a Shutdown right after `go app.Listen(...)` can come before Listen has even started.
-// A shutdown that finds a run leaves nothing: a run that starts after it cannot be told from one
-// that serves the app again.
-func (app *App) beginDraining() {
+// accepting. A shutdown that finds no run, here or when it began (keep), leaves itself for the next
+// run, which takes it in startRun: a Shutdown right after `go app.Listen(...)` can come before
+// Listen has even started. A shutdown that finds a run leaves nothing: a run that starts after it
+// cannot be told from one that serves the app again.
+func (app *App) beginDraining(keep bool) { //nolint:revive // flag-parameter: runShutdown decides it before its hooks run
 	app.mutex.Lock()
 	defer app.mutex.Unlock()
 
 	if len(app.runs) == 0 {
-		app.shutdownPending = true
+		if keep {
+			app.shutdownPending = true
+		}
 		return
 	}
 	for run := range app.runs {

@@ -1950,6 +1950,31 @@ func Test_Shutdown_LeftForOneRunOnly(t *testing.T) {
 			},
 		},
 		{
+			name: "after two shutdowns of a serving server, one ending the run while the other ran its hooks",
+			before: func(t *testing.T, f *gracefulFixture) {
+				t.Helper()
+
+				entered, release := make(chan struct{}), make(chan struct{})
+				var calls atomic.Int32
+				f.app.Hooks().OnPreShutdown(func() error {
+					if calls.Add(1) == 1 {
+						close(entered)
+						<-release
+					}
+					return nil
+				})
+				errs := f.start(listenerEntry.run)
+				waitUntilServing(t, f.ln)
+				slow := make(chan error, 1)
+				go func() { slow <- f.app.Shutdown() }()
+				apptest.Recv(t, entered, listenWait, "the first shutdown did not run its hooks")
+				require.NoError(t, f.app.Shutdown())
+				require.NoError(t, awaitServe(t, errs))
+				close(release)
+				require.NoError(t, apptest.Recv(t, slow, listenWait, "the first shutdown did not return"))
+			},
+		},
+		{
 			name: "after a shutdown that found no run stopped the next one",
 			before: func(t *testing.T, f *gracefulFixture) {
 				t.Helper()

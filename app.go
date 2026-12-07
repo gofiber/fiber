@@ -1491,6 +1491,8 @@ func (app *App) ShutdownWithContext(ctx context.Context) error {
 func (app *App) runShutdown(ctx context.Context) error {
 	app.mutex.Lock()
 	server := app.server
+	// A shutdown that begins while a run is alive is that run's, even if another shutdown ends it first.
+	keep := len(app.runs) == 0
 	app.mutex.Unlock()
 
 	if server == nil {
@@ -1507,7 +1509,7 @@ func (app *App) runShutdown(ctx context.Context) error {
 	// `defer ...(err)` would capture the nil value at registration time.
 	defer func() { app.hooks.executeOnPostShutdownHooks(err) }()
 
-	app.beginDraining()
+	app.beginDraining(keep)
 
 	err = server.ShutdownWithContext(ctx)
 	return err
