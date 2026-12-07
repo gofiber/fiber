@@ -1955,6 +1955,7 @@ func Test_Shutdown_LeftForOneRunOnly(t *testing.T) {
 				t.Helper()
 
 				entered, release := make(chan struct{}), make(chan struct{})
+				releaseHook := sync.OnceFunc(func() { close(release) })
 				var calls atomic.Int32
 				f.app.Hooks().OnPreShutdown(func() error {
 					if calls.Add(1) == 1 {
@@ -1966,11 +1967,13 @@ func Test_Shutdown_LeftForOneRunOnly(t *testing.T) {
 				errs := f.start(listenerEntry.run)
 				waitUntilServing(t, f.ln)
 				slow := make(chan error, 1)
+				// A failed assertion below must not leave the first shutdown held in its hook.
+				t.Cleanup(releaseHook)
 				go func() { slow <- f.app.Shutdown() }()
 				apptest.Recv(t, entered, listenWait, "the first shutdown did not run its hooks")
 				require.NoError(t, f.app.Shutdown())
 				require.NoError(t, awaitServe(t, errs))
-				close(release)
+				releaseHook()
 				require.NoError(t, apptest.Recv(t, slow, listenWait, "the first shutdown did not return"))
 			},
 		},
