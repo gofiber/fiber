@@ -53,7 +53,7 @@ func ambiguousDotSegment(u *url.URL) bool {
 	if !parameters && !climbs {
 		return false
 	}
-	path := u.EscapedPath()
+	path := escapedPath(u)
 	return (parameters && wiretarget.HasDotSegmentParameters(path)) ||
 		(climbs && wiretarget.HasDotSegmentAfterEmptySegment(path))
 }
@@ -122,10 +122,11 @@ func Forward(addr string, clients ...*fasthttp.Client) fiber.Handler {
 // handler that builds addr from the request checks that path first, or uses
 // BalancerForward or DomainForward, which forward the path the router matched
 // and refuse a spelling an upstream could read as another path. Do refuses,
-// with fiber.ErrBadRequest, only the dot segments a servlet container
-// resolves into another path than the router: a "." or ".." segment that
-// carries parameters, such as "..;x" or "%2e%2e;x", and a ".." after an empty
-// segment or one of parameters alone, such as "//.." or "/;x/..". The
+// with fiber.ErrBadRequest, the dot segments a servlet container can resolve
+// into another path than the router: a "." or ".." segment that carries
+// parameters, such as "..;x" or "%2e%2e;x", and a ".." anywhere after an empty
+// segment or one of parameters alone, such as "//.." or "/;x/..", which takes
+// in a ".." that does not climb past that segment, as in "/a//b/c/../d", too. The
 // container strips the parameters and merges the empty segment before it
 // resolves dot segments, so "/public/..;/admin" and "/public//../admin",
 // matched by a route on "/public", would reach "/admin" there. A parameter on
@@ -136,8 +137,9 @@ func Forward(addr string, clients ...*fasthttp.Client) fiber.Handler {
 // A client passed per call that had already reached the upstream before Do
 // was given it keeps the host client it made then, and that one normalizes
 // the path unless the client was created with DisablePathNormalizing: it
-// decodes "%2F", merges "//" and resolves dot segments on the way out, so
-// "/public/..%2Fadmin/secret" would leave it as "/admin/secret". Register
+// decodes "%2F" and "%3B", merges "//" and resolves dot segments on the way
+// out, so "/public/..%2Fadmin/secret" would leave it as "/admin/secret" and
+// "/public/..%3B/admin/secret" as "/public/..;/admin/secret". Register
 // such a client with WithClient before it serves requests, or hand Do a
 // client used for nothing else.
 //
