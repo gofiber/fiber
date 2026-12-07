@@ -1912,6 +1912,38 @@ func Test_Shutdown_KeptShutdownRunsHooksOnce(t *testing.T) {
 	}
 }
 
+// A call that takes a shutdown kept for it logs a warning, so that one its caller did not mean to
+// stop, such as a Listen retried after a cleanup Shutdown, does not stop without a word. The next
+// call takes nothing, serves, and logs no such warning.
+// conventions:ignore parallel: redirects the process-wide logger output, which every test writes to
+func Test_Shutdown_KeptShutdownIsLogged(t *testing.T) {
+	// logged returns what fn logs. The output goes back to stderr before the buffer is read, which
+	// waits for a write in progress.
+	t.Cleanup(func() { fiberlog.SetOutput(os.Stderr) })
+	logged := func(fn func()) string {
+		var buf bytes.Buffer
+		fiberlog.SetOutput(&buf)
+		fn()
+		fiberlog.SetOutput(os.Stderr)
+
+		return buf.String()
+	}
+
+	f := newPlainFixture(t)
+	require.NoError(t, f.app.Shutdown())
+	out := logged(func() { require.NoError(t, awaitServe(t, f.start(listenerEntry.run))) })
+	require.Contains(t, out, keptShutdownWarning)
+
+	f.ln = fasthttputil.NewInmemoryListener()
+	out = logged(func() {
+		errs := f.start(listenerEntry.run)
+		waitUntilServing(t, f.ln)
+		require.NoError(t, f.app.Shutdown())
+		require.NoError(t, awaitServe(t, errs))
+	})
+	require.NotContains(t, out, keptShutdownWarning)
+}
+
 // The documented pattern, go app.Listen(...) followed at once by app.Shutdown(): whichever of the
 // two gets there first, the server stops. Before #4972 the shutdown was lost whenever it beat Serve.
 func Test_Shutdown_RightAfterStart(t *testing.T) {

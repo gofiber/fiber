@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -54,6 +55,29 @@ func Test_App_Prefork_Child_Process(t *testing.T) {
 // conventions:ignore parallel: sets the package-level testPreforkMaster flag
 func Test_App_Prefork_Master_Process(t *testing.T) {
 	enableTestPreforkMaster(t)
+
+	// A Shutdown called while no Listen was running is kept for the next one, and the master that
+	// takes it returns at once: it spawns no children and runs neither the OnFork nor the OnListen
+	// hooks. A master that spawned its dummy children would end with ErrOverRecovery instead.
+	stopped := New()
+	var forks, listens atomic.Int32
+	stopped.Hooks().OnFork(func(int) error {
+		forks.Add(1)
+		return nil
+	})
+	stopped.Hooks().OnListen(func(ListenData) error {
+		listens.Add(1)
+		return nil
+	})
+	require.NoError(t, stopped.Shutdown())
+	stoppedCfg := listenConfigDefault()
+	stoppedCfg.PreforkRecoverThreshold = 1
+	stoppedCfg.PreforkRecoverInterval = 10 * time.Millisecond
+	stoppedCfg.PreforkShutdownGracePeriod = 100 * time.Millisecond
+	require.NoError(t, stopped.prefork(":0", nil, &stoppedCfg))
+	require.Zero(t, forks.Load(), "the master spawned children for an app that was shut down")
+	require.Zero(t, listens.Load(), "the master ran the OnListen hooks for an app that was shut down")
+	require.False(t, stopped.shutdownPending, "the master did not take the kept shutdown")
 
 	app := New()
 	// The master runs the OnListen hooks once it has spawned its children. A Shutdown there drains

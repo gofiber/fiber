@@ -760,11 +760,20 @@ type gracefulRun struct {
 	// OnPreShutdown hooks, right before fasthttp is told to close its listeners. A run that takes
 	// the shutdown an earlier one left for it starts with it set.
 	draining atomic.Bool
+	// keptShutdown tells whether the run took, in startRun, a shutdown kept for it. Unlike draining,
+	// no later shutdown sets it, so the prefork master can tell that it was stopped before it started.
+	keptShutdown bool
 }
 
+// keptShutdownWarning is what a run that takes a kept shutdown logs. The call returns without
+// serving, which a caller who did not mean to stop it, such as one that retries Listen after a
+// cleanup Shutdown, would otherwise not see.
+const keptShutdownWarning = "[Shutdown] A Shutdown called while no Listen or Listener call was running " +
+	"stops this one, which returns without serving."
+
 // startRun starts a run of the app and, when cfg has a GracefulContext, the watch of it, unless the
-// run takes a kept shutdown. The holder defers stopAndWait and hands its listener to Serve only
-// through App.serve.
+// run takes a kept shutdown, which it logs. The holder defers stopAndWait and hands its listener to
+// Serve only through App.serve.
 func (app *App) startRun(cfg *ListenConfig) *gracefulRun {
 	g := &gracefulRun{app: app}
 
@@ -774,17 +783,21 @@ func (app *App) startRun(cfg *ListenConfig) *gracefulRun {
 	}
 	app.runs[g] = struct{}{}
 	// A shutdown that found no run left itself for the next one: this run.
-	tookShutdown := app.shutdownPending
-	if tookShutdown {
+	if app.shutdownPending {
 		app.shutdownPending = false
+		g.keptShutdown = true
 		g.beginDraining()
 	}
 	app.mutex.Unlock()
 
+	if g.keptShutdown {
+		log.Warn(keptShutdownWarning)
+	}
+
 	// The run is kept before the watch starts, so that a shutdown the context starts finds it. A run
 	// that took a kept shutdown watches nothing: that shutdown has stopped the app already, and a
 	// context that is done would run the shutdown hooks a second time.
-	if cfg.GracefulContext != nil && !tookShutdown {
+	if cfg.GracefulContext != nil && !g.keptShutdown {
 		g.done = make(chan struct{})
 		// The closure keeps the timeout, not the whole config.
 		timeout := cfg.ShutdownTimeout
