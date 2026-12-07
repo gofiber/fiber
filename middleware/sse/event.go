@@ -114,20 +114,36 @@ func writeRetryField(w *bufio.Writer, retry time.Duration) {
 	w.WriteByte('\n')
 }
 
+//nolint:errcheck // Each line terminator reports any sticky bufio error.
 func writeComment(w *bufio.Writer, comment string) error {
-	comment = sanitizeComment(comment)
+	comment = utils.Trim(comment, ' ')
 	if comment == "" {
 		if _, err := w.WriteString(":\n\n"); err != nil {
 			return fmt.Errorf("sse: write heartbeat: %w", err)
 		}
 		return nil
 	}
-	for line := range strings.SplitSeq(comment, "\n") {
-		if _, err := fmt.Fprintf(w, ": %s\n", line); err != nil {
+	for {
+		end := utils.IndexAny2(comment, '\r', '\n')
+		line := comment
+		if end >= 0 {
+			line = comment[:end]
+		}
+		w.WriteString(": ")
+		w.WriteString(utils.Trim(line, ' '))
+		if err := w.WriteByte('\n'); err != nil {
 			return fmt.Errorf("sse: write comment: %w", err)
 		}
+		if end < 0 {
+			break
+		}
+		cr := comment[end] == '\r'
+		comment = comment[end+1:]
+		if cr && comment != "" && comment[0] == '\n' {
+			comment = comment[1:]
+		}
 	}
-	if _, err := w.WriteString("\n"); err != nil {
+	if err := w.WriteByte('\n'); err != nil {
 		return fmt.Errorf("sse: finish comment: %w", err)
 	}
 	return nil
@@ -170,24 +186,6 @@ func sanitizeField(value string) (string, error) {
 		return "", errInvalidField
 	}
 	return utils.Trim(value, ' '), nil
-}
-
-func sanitizeComment(value string) string {
-	value = normalizeNewlines(value)
-	lines := make([]string, 0, strings.Count(value, "\n")+1)
-	for line := range strings.SplitSeq(value, "\n") {
-		lines = append(lines, utils.Trim(line, ' '))
-	}
-	return strings.Join(lines, "\n")
-}
-
-func normalizeNewlines(value string) string {
-	// Fast path: nothing to normalize without a carriage return.
-	if !strings.ContainsRune(value, '\r') {
-		return value
-	}
-	value = strings.ReplaceAll(value, "\r\n", "\n")
-	return strings.ReplaceAll(value, "\r", "\n")
 }
 
 // retryMilliseconds converts a delay to whole milliseconds, rounding up so it never becomes "retry: 0".
