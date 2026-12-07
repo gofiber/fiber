@@ -572,8 +572,9 @@ func (r *Request) File(name string) *File {
 
 // Files returns all files added to the Request.
 //
-// The returned values are only valid until the request object is released.
-// Do not store references to returned values; make copies instead.
+// The returned values are only valid until the request object is released,
+// which sets the slice elements to nil. Do not store references to returned
+// values; make copies instead.
 func (r *Request) Files() []*File {
 	return r.files
 }

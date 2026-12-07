@@ -182,8 +182,9 @@ func (r *Response) Headers() iter.Seq2[string, []string] {
 
 // Cookies returns all cookies set by the response.
 //
-// The returned values are valid only until the response object is released.
-// Do not store references to returned values; make copies instead.
+// The returned values are valid only until the response object is released,
+// which sets the slice elements to nil. Do not store references to returned
+// values; make copies instead.
 func (r *Response) Cookies() []*fasthttp.Cookie {
 	return r.cookie
 }
