@@ -84,6 +84,7 @@ func New(config ...Config) fiber.Handler {
 		offset := max(fiber.Query(c, cfg.OffsetKey, 0), 0)
 
 		pageInfo := NewPageInfo(page, limit, offset, sorts)
+		pageInfo.offsetKey = cfg.OffsetKey
 		pageInfo.jsonMarshal = appCfg.JSONEncoder
 		pageInfo.jsonUnmarshal = appCfg.JSONDecoder
 		fiber.StoreInContext(c, pageInfoKey, pageInfo)

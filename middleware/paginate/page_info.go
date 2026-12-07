@@ -42,6 +42,7 @@ type PageInfo struct {
 	cursorData    map[string]any
 	jsonMarshal   utils.JSONMarshal
 	jsonUnmarshal utils.JSONUnmarshal
+	offsetKey     string
 	Cursor        string      `json:"cursor,omitempty"`
 	NextCursor    string      `json:"next_cursor,omitempty"`
 	Sort          []SortField `json:"sort"`
@@ -85,15 +86,22 @@ func (p *PageInfo) SortBy(field string, order SortOrder) *PageInfo {
 }
 
 // NextPageURLWithKeys returns the URL for the next page using custom query keys.
+// A positive offset advances by Limit using the middleware's OffsetKey.
 func (p *PageInfo) NextPageURLWithKeys(baseURL, pageKey, limitKey string) string {
-	next := p.Page
-	if next < math.MaxInt {
+	key, next := pageKey, p.Page
+	if p.Offset > 0 {
+		key = p.offsetKey
+		if key == "" {
+			key = "offset"
+		}
+		next = p.Offset + min(max(p.Limit, 0), math.MaxInt-p.Offset)
+	} else if next < math.MaxInt {
 		next++
 	}
-	return buildPaginationURL(baseURL, pageKey, utils.FormatInt(int64(next)), limitKey, utils.FormatInt(int64(p.Limit)))
+	return buildPaginationURL(baseURL, key, utils.FormatInt(int64(next)), limitKey, utils.FormatInt(int64(p.Limit)))
 }
 
-// NextPageURL returns the URL for the next page.
+// NextPageURL returns the URL for the next page, advancing a positive offset by Limit.
 func (p *PageInfo) NextPageURL(baseURL string) string {
 	return p.NextPageURLWithKeys(baseURL, "page", "limit")
 }

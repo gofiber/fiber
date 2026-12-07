@@ -129,6 +129,7 @@ func Test_PageInfoPageURLs(t *testing.T) {
 	const users, items = "https://example.com/users", "https://example.com/items"
 	const filtered = users + "?filter=active"
 	capped := "/items?limit=10&page=" + strconv.Itoa(math.MaxInt)
+	cappedOffset := "/items?limit=10&offset=" + strconv.Itoa(math.MaxInt)
 	next, prev := (*PageInfo).NextPageURL, (*PageInfo).PreviousPageURL
 	nextWithKeys := func(p *PageInfo, base string) string { return p.NextPageURLWithKeys(base, "p", "per_page") }
 	prevWithKeys := func(p *PageInfo, base string) string { return p.PreviousPageURLWithKeys(base, "p", "size") }
@@ -146,7 +147,12 @@ func Test_PageInfoPageURLs(t *testing.T) {
 		{next, "Next keeps the query", filtered, filtered + "&limit=10&page=3", PageInfo{Page: 2, Limit: 10}},
 		{prev, "Previous keeps the query", filtered, filtered + "&limit=10&page=2", PageInfo{Page: 3, Limit: 10}},
 		{next, "Next does not overflow", "/items", capped, PageInfo{Page: math.MaxInt, Limit: 10}},
+		{next, "Next offset does not overflow", "/items", cappedOffset, PageInfo{Offset: math.MaxInt - 5, Limit: 10}},
 		{nextWithKeys, "Next with keys", users, users + "?p=3&per_page=10", PageInfo{Page: 2, Limit: 10}},
+		{
+			nextWithKeys, "Next offset with keys", items, items + "?per_page=10&skip=35",
+			PageInfo{offsetKey: "skip", Offset: 25, Limit: 10},
+		},
 		{prevWithKeys, "Previous with keys", items, items + "?p=2&size=15", PageInfo{Page: 3, Limit: 15}},
 		{prevWithKeys, "Previous with keys, first page returns empty", items, "", PageInfo{Page: 1, Limit: 15}},
 		{next, "Next returns an unparsable base URL as is", "http://[::1", "http://[::1", PageInfo{Page: 2, Limit: 10}},
@@ -382,6 +388,37 @@ func Test_PaginateWithQueries(t *testing.T) {
 	require.Equal(t, "http://example.com?limit=20&page=3", body.NextPageURL)
 	require.Equal(t, "http://example.com?limit=20&page=1", body.PreviousPageURL)
 	require.Equal(t, []SortField{{Field: "id", Order: ASC}}, body.Sort)
+}
+
+func Test_PaginateNextPageURLWithOffset(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		offsetKey string
+		target    string
+		wantNext  string
+	}{
+		{"offset", "/items?offset=25&limit=10&filter=active", "/items?filter=active&limit=10&offset=35"},
+		{"skip", "/items?skip=25&limit=10&filter=active", "/items?filter=active&limit=10&skip=35"},
+	} {
+		t.Run(tc.offsetKey, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Use(New(Config{OffsetKey: tc.offsetKey}))
+			app.Get("/items", func(c fiber.Ctx) error {
+				info, ok := FromContext(c)
+				if !ok {
+					return fiber.ErrBadRequest
+				}
+				c.Set("X-Next-Page", info.NextPageURL(c.OriginalURL()))
+				return c.SendString(strconv.Itoa(info.Start()))
+			})
+
+			first := apptest.ExpectBody(t, app, tc.target, fiber.StatusOK, "25")
+			next := first.Header.Get("X-Next-Page")
+			apptest.ExpectBody(t, app, next, fiber.StatusOK, "35")
+			require.Equal(t, tc.wantNext, next)
+		})
+	}
 }
 
 // Test_PaginateRequests covers what the middleware reads from the query (page,

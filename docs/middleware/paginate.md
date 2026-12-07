@@ -187,6 +187,8 @@ Each `SortField` has a `Field` name and an `Order`, serialized as `field` and `o
 | `CursorValues()`                                | Decodes cursor token into key-value map (`nil` for an empty or invalid token); numbers decode as `float64` with the default JSON decoder |
 | `SetNextCursor(values)`                         | Encodes values into cursor token, sets `NextCursor` and `HasMore`; returns an error wrapping `paginate.ErrCursorEncode` |
 
+For a positive `Offset`, both next-page URL helpers advance the offset by `Limit` using the configured `OffsetKey` (or `offset` for a manually created `PageInfo`). For example, `/items?offset=25&limit=10` advances to `/items?limit=10&offset=35`. The previous-page URL helpers use page numbers.
+
 ## Safety
 
 - Limit is capped at `MaxLimit` (default: 100, configurable) to prevent excessive memory usage
