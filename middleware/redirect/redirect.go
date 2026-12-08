@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/appconfig"
 	"github.com/gofiber/fiber/v3/internal/rulematch"
 	"github.com/gofiber/fiber/v3/internal/urlnorm"
 	"github.com/gofiber/fiber/v3/log"
@@ -18,6 +19,8 @@ import (
 // once at construction, of whether that target picks its own destination.
 type compiledRule struct {
 	pattern *regexp.Regexp
+	// query is target cut at the tokens of its query, set when that holds a "$N".
+	query *tokenQuery
 	// from is the rule as the author wrote it, kept for the warnings only.
 	from   string
 	target string
@@ -31,6 +34,18 @@ type compiledRule struct {
 	// values spliced into such a target come from the request path, so they must
 	// not be able to introduce one.
 	sameOrigin bool
+}
+
+// tokenQuery is a target whose query holds "$N" tokens, which is where a
+// capture of a decoded path is written as the data of a query and not as that
+// of a path.
+type tokenQuery struct {
+	// head is the target up to the "?" of its query, and tail what follows the
+	// query: the fragment, from its "#" on.
+	head, tail string
+	// pieces is the query cut at its tokens: one stands at every odd index, the
+	// author's own text at the even ones.
+	pieces []string
 }
 
 // patternBytes are the bytes of a rule key that match something other than
@@ -201,6 +216,7 @@ func New(config ...Config) fiber.Handler {
 			from:        k,
 			pattern:     rulematch.MustCompileRegexp(k),
 			target:      v,
+			query:       cutTokenQuery(v),
 			dotSegments: rulematch.DotSegments(v),
 			opaquePath:  spanStart == spanEnd && schemeEnd(v) > 0,
 			sameOrigin:  !targetNamesAuthority(v),
@@ -229,19 +245,35 @@ func New(config ...Config) fiber.Handler {
 				path = "/"
 			}
 		}
+		// Under UnescapePath the router has decoded every escape of the path, so
+		// what a rule captures is data and no longer the text of a URL. Placed in
+		// the target as it was, a decoded "?", "#" or "%" became the syntax of the
+		// location: "/old/a%3Fb" was sent to "/new/a?b" and "/old/100%25" to
+		// "/new/100%", which is no URI reference (RFC 9110 Section 10.2.2). Data
+		// is percent-encoded when a URI is produced from it (RFC 3986 Section 2.4),
+		// so the captures are escaped again, as the segments of a path. Both
+		// requests then go where they go without UnescapePath, and the guards
+		// below read a location as they read it there.
+		unescaped := appconfig.Of(c.App()).UnescapePath
 		// Rewrite
 		for _, rule := range compiled {
-			captures := rulematch.CaptureTokens(rule.pattern, path, false)
+			captures := rulematch.CaptureTokens(rule.pattern, path, unescaped)
 			if captures == nil {
 				continue
 			}
 
+			var location string
+			if unescaped && rule.query != nil {
+				location = rule.query.replace(captures)
+			} else {
+				location = captures.Replace(rule.target)
+			}
 			// Normalize on every branch: the bytes removed are never meaningful
 			// and the client drops them anyway, so the guard below always runs
 			// on the location as it will be read.
-			location := urlnorm.AsBrowserReads(captures.Replace(rule.target))
+			location = urlnorm.AsBrowserReads(location)
 			// A capture may add to the target's path but not climb out of it. Checked
-			// after AsBrowserReads, which turns a decoded ".\t." into "..".
+			// after AsBrowserReads, which turns ".\t." into "..".
 			if rulematch.DotSegments(location) > rule.dotSegments {
 				continue
 			}
@@ -256,11 +288,69 @@ func New(config ...Config) fiber.Handler {
 			if rule.sameOrigin {
 				location = keepSameOrigin(location)
 			}
-			location = withRequestQuery(location, utils.UnsafeString(c.RequestCtx().QueryArgs().QueryString()))
+			// The query goes on as it was received. Written back from the parsed
+			// arguments it was spelled anew: "a=1;b=2" left as "a=1%3Bb%3D2" and
+			// "%20" as "+", and a reserved character and its escape do not stand
+			// for the same thing (RFC 3986 Section 2.2).
+			location = withRequestQuery(location, utils.UnsafeString(c.RequestCtx().URI().QueryString()))
 			return c.Redirect().Status(statusCode).To(location)
 		}
 		return c.Next()
 	}
+}
+
+// cutTokenQuery returns target cut at the "$N" tokens of its query, or nil
+// when it has no query or its query holds no token.
+func cutTokenQuery(target string) *tokenQuery {
+	end := len(target)
+	if i := strings.IndexByte(target, '#'); i >= 0 {
+		end = i
+	}
+	start := strings.IndexByte(target[:end], '?')
+	if start < 0 {
+		return nil
+	}
+
+	var pieces []string
+	query := target[start:end]
+	last := 0
+	for i := 0; i < len(query); i++ {
+		if n := placeholderEnd(query[i:]); n > 0 {
+			pieces = append(pieces, query[last:i], query[i:i+n])
+			last = i + n
+			i = last - 1
+		}
+	}
+	if pieces == nil {
+		return nil
+	}
+	return &tokenQuery{head: target[:start], pieces: append(pieces, query[last:]), tail: target[end:]}
+}
+
+// queryDelimiters escapes the bytes the escaping of a path segment keeps that
+// delimit in a query: "&" parts its parameters, "=" a name from its value, and
+// "+" stands for a space.
+var queryDelimiters = strings.NewReplacer("&", "%26", "+", "%2B", "=", "%3D")
+
+// replace is captures.Replace on the target, for the captures of a path that
+// UnescapePath decoded. They come escaped as the segments of a path, which
+// leaves "&", "=" and "+" as they are: in a path those delimit nothing. In a
+// query they do, and data that conflicts with a delimiter is percent-encoded
+// before the URI is formed (RFC 3986 Section 2.2), so what a token of the query
+// stands for has them escaped as well. Without that "/find?q=$1" sent
+// "/old/a%26admin=1" on to "/find?q=a&admin=1", with a parameter the request
+// added.
+func (q *tokenQuery) replace(captures *rulematch.Captures) string {
+	location := []byte(captures.Replace(q.head))
+	for i, piece := range q.pieces {
+		if i%2 == 1 {
+			// One token at a time, so that the delimiters the author wrote stay.
+			piece = queryDelimiters.Replace(captures.Replace(piece))
+		}
+		location = append(location, piece...)
+	}
+	location = append(location, captures.Replace(q.tail)...)
+	return utils.UnsafeString(location)
 }
 
 // withRequestQuery carries the request's query onto the composed location.

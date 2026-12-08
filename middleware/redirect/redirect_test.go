@@ -187,13 +187,21 @@ func Test_Redirect_SameOriginTargets(t *testing.T) {
 func Test_Redirect_SameOriginTargets_Unescaped(t *testing.T) {
 	t.Parallel()
 	redirectTestRun(t, true, "", []redirectTestCase{
-		{"leading space", "/r/*", "$1", "/r/%20//evil.com", "/evil.com"},
-		{"leading tab", "/r/*", "$1", "/r/%09//evil.com", "/evil.com"},
-		{"tab before scheme", "/r/*", "$1", "/r/%09https://evil.com", "/https://evil.com"},
-		{"interior tab", "/api/*", "/$1", "/api/%09/evil.com", "/evil.com"},
+		// A decoded slash or colon is one in the location too, so the guard has to hold what it opens to this origin.
+		{"decoded slashes", "/r/*", "$1", "/r/%2F%2Fevil.com", "/evil.com"},
+		{"decoded slash below the root", "/api/*", "/$1", "/api/%2Fevil.com", "/evil.com"},
+		{"decoded scheme", "/r/*", "$1", "/r/https%3A%2F%2Fevil.com", "/https://evil.com"},
 
-		// A space is percent-encoded rather than removed, so an interior one forms no authority.
+		// A decoded tab, space or backslash is sent as the escape it came in. No client deletes, trims or folds an
+		// escape, so what follows it opens no authority and names no scheme: the location is a path below the
+		// request's, as it is without UnescapePath.
+		{"leading space", "/r/*", "$1", "/r/%20//evil.com", "%20//evil.com"},
+		{"leading tab", "/r/*", "$1", "/r/%09//evil.com", "%09//evil.com"},
+		{"tab before scheme", "/r/*", "$1", "/r/%09https://evil.com", "%09https://evil.com"},
+		{"interior tab", "/api/*", "/$1", "/api/%09/evil.com", "/%09/evil.com"},
 		{"interior space", "/api/*", "/$1", "/api/%20/evil.com", "/%20/evil.com"},
+		{"leading backslashes", "/r/*", "$1", "/r/%5C%5Cevil.com", "%5C%5Cevil.com"},
+		{"backslash below the root", "/api/*", "/$1", "/api/%5Cevil.com", "/%5Cevil.com"},
 		{"ordinary capture", "/api/*", "/$1", "/api/users", "/users"},
 	})
 }
@@ -226,17 +234,27 @@ func Test_Redirect_CaptureStaysBelowTheTargetPath(t *testing.T) {
 		{name: "a value beside the author's own", pattern: "/@*", target: "../new/$1", request: "/@../x"},
 	})
 
-	// UnescapePath decodes what kept the segment from being one.
+	// UnescapePath decodes what kept the segment from being one, and the capture is escaped again before it is
+	// placed. A client deletes a tab or a CR, trims a space and reads "%2e" as a dot, and does none of that to
+	// "%09", "%0D", "%20" and "%252e": the segment stays the name it was, and the request goes where it goes
+	// without UnescapePath.
+	const acme = "https://storage.example.com/acme/"
 	redirectTestRun(t, true, "/a/*", []redirectTestCase{
-		{name: "decoded tab is deleted", target: target, request: "/a/.%09./evil/x"},
-		{name: "decoded CR is deleted", target: target, request: "/a/..%0D/evil/x"},
-		{name: "decoded backslash is a slash", target: target, request: "/a/..%5Cevil/x"},
-		{name: "decoded percent spells an escaped dot", target: target, request: "/a/%252e%252E/evil/x"},
-		{name: "trailing space is trimmed", target: target, request: "/a/..%20"},
+		{name: "decoded tab", target: target, request: "/a/.%09./evil/x", want: acme + ".%09./evil/x"},
+		{name: "decoded CR", target: target, request: "/a/..%0D/evil/x", want: acme + "..%0D/evil/x"},
+		{name: "decoded percent", target: target, request: "/a/%252e%252E/evil/x", want: acme + "%252e%252E/evil/x"},
+		{name: "trailing space", target: target, request: "/a/..%20", want: acme + "..%20"},
+		// Placed as one, the "?" moved the author's own dot segment into a query, out of the path it shortens.
 		{
-			name:   "a value trading the author's own for a query",
-			target: "https://storage.example.com/acme/$1/../b", request: "/a/.%09.%2Fevil%3F",
+			name: "decoded question mark", target: target + "/../b", request: "/a/.%09.%2Fevil%3F",
+			want: acme + ".%09./evil%3F/../b",
 		},
+
+		// What spells a dot segment to some reader is refused as it is without UnescapePath.
+		{name: "decoded backslash is a slash", target: target, request: "/a/..%5Cevil/x"},
+		{name: "decoded slash", pattern: "/@*", target: target, request: "/@..%2Fevil/x"},
+		{name: "dots are not escaped", pattern: "/@*", target: target, request: "/@../evil/x"},
+		{name: "decoded slash beside the author's own", pattern: "/@*", target: "../new/$1", request: "/@..%2Fx"},
 	})
 }
 
@@ -554,6 +572,86 @@ func Test_Redirect_CarriesQueryOntoTargetsOwnQuery(t *testing.T) {
 	})
 }
 
+// Test_Redirect_CarriesQueryAsReceived pins that the request's query reaches the Location byte for byte. Written
+// back from the parsed arguments it came out respelled, "a=1;b=2" as the one parameter "a=1%3Bb%3D2".
+func Test_Redirect_CarriesQueryAsReceived(t *testing.T) {
+	t.Parallel()
+	redirectTestRun(t, false, "/old", []redirectTestCase{
+		{name: "semicolon", target: "/new", request: "/old?a=1;b=2", want: "/new?a=1;b=2"},
+		{name: "plus sign and escaped space", target: "/new", request: "/old?a=%2B+%20", want: "/new?a=%2B+%20"},
+		{name: "empty parameters", target: "/new", request: "/old?a&&b=", want: "/new?a&&b="},
+		{name: "lowercase escape", target: "/new", request: "/old?x=%c3%a9", want: "/new?x=%c3%a9"},
+		{name: "no parameters at all", target: "/new", request: "/old?10:00+02:00", want: "/new?10:00+02:00"},
+		{name: "behind the target's own", target: "/new?v=2", request: "/old?a=1;b=2", want: "/new?v=2&a=1;b=2"},
+		{name: "ahead of a fragment", target: "/new#frag", request: "/old?a=1;b=2", want: "/new?a=1;b=2#frag"},
+	})
+}
+
+// Test_Redirect_UnescapePathSendsTheSameLocation pins that a request is sent to the same Location whether or
+// not UnescapePath decodes the path its rule reads. A capture of a decoded path is data, and it used to be
+// placed in the target as it was: a decoded "?", "#" or "%" became the syntax of the URL the client was sent to.
+func Test_Redirect_UnescapePathSendsTheSameLocation(t *testing.T) {
+	t.Parallel()
+	const cdn = "https://cdn.example.com/"
+	for _, mode := range []struct {
+		name     string
+		unescape bool
+	}{{name: "default"}, {name: "UnescapePath", unescape: true}} {
+		t.Run(mode.name, func(t *testing.T) {
+			t.Parallel()
+			redirectTestRun(t, mode.unescape, "/old/*", []redirectTestCase{
+				{name: "question mark", target: "/new/$1", request: "/old/a%3Fb?x=1", want: "/new/a%3Fb?x=1"},
+				{name: "number sign", target: "/new/$1", request: "/old/a%23b", want: "/new/a%23b"},
+				{name: "percent sign", target: "/new/$1", request: "/old/100%25", want: "/new/100%25"},
+				{name: "escaped escape", target: "/new/$1", request: "/old/50%2525", want: "/new/50%2525"},
+				{name: "tab", target: "/new/$1", request: "/old/a%09b", want: "/new/a%09b"},
+				{name: "space and non-ASCII", target: "/new/$1", request: "/old/a%20%C3%A9", want: "/new/a%20%C3%A9"},
+				{name: "backslash", target: "/new/$1", request: "/old/a%5Cb", want: "/new/a%5Cb"},
+				{name: "braces", target: "/new/$1", request: "/old/%7Bid%7D", want: "/new/%7Bid%7D"},
+				{name: "absolute target", target: cdn + "$1", request: "/old/a%3Fb", want: cdn + "a%3Fb"},
+				{name: "number sign in a fragment", target: "/new#$1", request: "/old/a%23b", want: "/new#a%23b"},
+				{name: "number sign in a query", target: "/find?q=$1", request: "/old/a%23b", want: "/find?q=a%23b"},
+				{name: "ampersand in a query", target: "/find?q=$1", request: "/old/a%26b", want: "/find?q=a%26b"},
+				{name: "equals sign in a query", target: "/find?q=$1", request: "/old/a%3Db", want: "/find?q=a%3Db"},
+				{name: "plus sign in a query", target: "/find?q=$1", request: "/old/a%2Bb", want: "/find?q=a%2Bb"},
+				{name: "semicolon in a query", target: "/find?q=$1", request: "/old/a%3Bb", want: "/find?q=a%3Bb"},
+			})
+		})
+	}
+}
+
+// Test_Redirect_UnescapePathCaptureInAQuery pins that a capture of a decoded path stays one value in the query
+// of a target. The decoded path no longer tells an "&" the client sent from a "%26", so both are data:
+// "/find?q=$1" sent "/old/a%26admin=1" on to "/find?q=a&admin=1", with a parameter the request added.
+func Test_Redirect_UnescapePathCaptureInAQuery(t *testing.T) {
+	t.Parallel()
+	redirectTestRun(t, true, "/old/*", []redirectTestCase{
+		{name: "added parameter", target: "/find?q=$1", request: "/old/a%26admin=1", want: "/find?q=a%26admin%3D1"},
+		{name: "plus sign", target: "/find?q=$1", request: "/old/a+b", want: "/find?q=a%2Bb"},
+		{name: "the author's own stay", target: "/find?q=$1&p=1+2", request: "/old/a&b", want: "/find?q=a%26b&p=1+2"},
+		{name: "two tokens", target: "/find?$1=$1", request: "/old/a=b", want: "/find?a%3Db=a%3Db"},
+		{name: "a token naming no capture", target: "/find?q=$1&r=$2", request: "/old/a&b", want: "/find?q=a%26b&r=$2"},
+		{name: "the request's query", target: "/find?q=$1", request: "/old/a%26b?c=d&e", want: "/find?q=a%26b&c=d&e"},
+		// Outside the query the three delimit nothing, so the path and the fragment keep them.
+		{name: "path and query", target: "/new/$1?q=$1", request: "/old/a&b=c", want: "/new/a&b=c?q=a%26b%3Dc"},
+		{name: "query and fragment", target: "/new?q=$1#$1", request: "/old/a&b", want: "/new?q=a%26b#a&b"},
+		{name: "question mark in a fragment", target: "/new#x?$1", request: "/old/a&b", want: "/new#x?a&b"},
+	})
+}
+
+// Test_Redirect_UnescapePathCaptureInAPath pins how a capture of a decoded path is written where the request's
+// own spelling cannot be told any more: as the segments of a path, each escaped as url.PathEscape escapes one.
+func Test_Redirect_UnescapePathCaptureInAPath(t *testing.T) {
+	t.Parallel()
+	redirectTestRun(t, true, "/old/*", []redirectTestCase{
+		// A decoded slash separates segments, as it does for the router that decoded it.
+		{name: "slash", target: "/new/$1", request: "/old/a%2Fb", want: "/new/a/b"},
+		{name: "kept", target: "/new/$1", request: "/old/a%26b%3Dc%2Bd%3Ae%40f%24", want: "/new/a&b=c+d:e@f$"},
+		{name: "escaped", target: "/new/$1", request: "/old/(a);b,c!d'e*", want: "/new/%28a%29%3Bb%2Cc%21d%27e%2A"},
+		{name: "brackets", target: "/new/$1", request: "/old/a%5Bb%5D", want: "/new/a%5Bb%5D"},
+	})
+}
+
 // Test_Redirect_DeprecatedMapHeuristicIsNotExact records what the deprecated
 // map cannot do. Its order is read off the path text a rule pins, so two rules
 // separated only by regexp syntax can order the wrong way round: "[a-z]" spells
@@ -678,12 +776,28 @@ func Test_Redirect_ThirdSlashUnderNonSpecialScheme(t *testing.T) {
 // Test_Redirect_FileAuthorityOpensOnBackslashes covers "file:/$1", where a captured "\evil.com/share" names a host.
 func Test_Redirect_FileAuthorityOpensOnBackslashes(t *testing.T) {
 	t.Parallel()
-	requireRule(t, true, "/r/*", "file:/$1", "/r/%5Cevil.com/share", "")
-
-	// A value that stays a path still redirects, as does a third slash, which closes the authority empty like "file:///tmp".
+	// The backslash reaches the location as one when the request spells it out. The target goes out as written,
+	// which httptest would escape.
+	app := testApp(Config{RuleList: []Rule{{From: "/r/*", To: "file:/$1"}}}, false)
 	for _, tc := range []struct{ request, want string }{
+		{`/r/\evil.com/share`, ""},
+		// A third slash closes the authority empty, like "file:///tmp".
+		{`/r/\\evil.com/share`, `file:/\\evil.com/share`},
+	} {
+		req := apptest.Req(fiber.MethodGet, "/")
+		req.URL.Opaque = tc.request
+		require.Equal(t, tc.want, apptest.Do(t, app, req).Header.Get("Location"), tc.request)
+	}
+
+	// UnescapePath decodes "%2F" to the slash that opens the authority, and to the third one that closes it empty.
+	// A decoded backslash is sent as the escape it came in, which no client folds into a slash: the value stays a
+	// path, as "tmp/report" does.
+	for _, tc := range []struct{ request, want string }{
+		{"/r/%2Fevil.com/share", ""},
+		{"/r/%2F%2Fevil.com/share", "file:///evil.com/share"},
+		{"/r/%5Cevil.com/share", "file:/%5Cevil.com/share"},
+		{"/r/%5C%5Cevil.com/share", "file:/%5C%5Cevil.com/share"},
 		{"/r/tmp/report", "file:/tmp/report"},
-		{"/r/%5C%5Cevil.com/share", `file:/\\evil.com/share`},
 	} {
 		requireRule(t, true, "/r/*", "file:/$1", tc.request, tc.want)
 	}
