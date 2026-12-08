@@ -709,6 +709,171 @@ func Test_Cache_WithETagAndNoCacheRequestDirective(t *testing.T) {
 	cacheTestAExpectStatus(t, app, "/", cacheHit, fiber.StatusOK)
 }
 
+// A hit answers the validators a request sends, in place of the response the client holds (RFC 9111 Section 4.3.2):
+// for a GET or HEAD served a stored 200, If-None-Match by the stored ETag, compared weakly, and only without it
+// If-Modified-Since by the stored Last-Modified (RFC 9110 Section 13.2.2).
+func Test_CacheHitAnswersTheValidatorsOfTheRequest(t *testing.T) {
+	t.Parallel()
+	const (
+		tag      = `"v1"`
+		modified = "Mon, 02 Jan 2006 15:04:05 GMT"
+		earlier  = "Mon, 02 Jan 2006 15:04:04 GMT"
+		later    = "Mon, 02 Jan 2006 15:04:06 GMT"
+	)
+	for _, tc := range []struct {
+		name      string
+		method    string // GET when empty
+		noneMatch string // the If-None-Match of the request
+		since     string // its If-Modified-Since
+		stored    int    // the status of the stored response, 200 when zero
+		want      int    // the status of the answer
+		untagged  bool   // the stored response has no ETag
+		undated   bool   // the entry keeps no Last-Modified, as without StoreResponseHeaders
+	}{
+		{name: "the stored tag", noneMatch: tag, want: fiber.StatusNotModified},
+		{name: "the stored tag, weak", noneMatch: "W/" + tag, want: fiber.StatusNotModified},
+		{name: "the stored tag in a list", noneMatch: `"v0", ` + tag, want: fiber.StatusNotModified},
+		{name: "any tag", noneMatch: "*", want: fiber.StatusNotModified},
+		{name: "any tag, none stored", noneMatch: "*", untagged: true, want: fiber.StatusNotModified},
+		{name: "another tag", noneMatch: `"v2"`, want: fiber.StatusOK},
+		{name: "a tag, none stored", noneMatch: tag, untagged: true, want: fiber.StatusOK},
+		// The date is not looked at beside a tag, whichever way it points.
+		{name: "another tag beside the stored date", noneMatch: `"v2"`, since: modified, want: fiber.StatusOK},
+		{name: "the stored tag beside an earlier date", noneMatch: tag, since: earlier, want: fiber.StatusNotModified},
+		{name: "the stored date", since: modified, want: fiber.StatusNotModified},
+		{name: "a later date", since: later, want: fiber.StatusNotModified},
+		{name: "an earlier date", since: earlier, want: fiber.StatusOK},
+		{name: "no date", since: "yesterday", want: fiber.StatusOK},
+		{name: "a date, no Last-Modified stored", since: later, undated: true, want: fiber.StatusOK},
+		{name: "no validator", want: fiber.StatusOK},
+		{name: "HEAD, the stored tag", method: fiber.MethodHead, noneMatch: tag, want: fiber.StatusNotModified},
+		// A 304 stands for a 200, and is defined for GET and HEAD.
+		{name: "POST, the stored tag", method: fiber.MethodPost, noneMatch: tag, want: fiber.StatusOK},
+		{
+			name: "the tag of a stored 203", noneMatch: tag,
+			stored: fiber.StatusNonAuthoritativeInformation, want: fiber.StatusNonAuthoritativeInformation,
+		},
+		{name: "the tag of a stored 404", noneMatch: tag, stored: fiber.StatusNotFound, want: fiber.StatusNotFound},
+	} {
+		for _, kind := range storageKinds {
+			t.Run(kind+"/"+tc.name, func(t *testing.T) {
+				t.Parallel()
+				clock := cacheTestCClock()
+				var calls atomic.Int32
+				app := fiber.New()
+				app.Use(New(Config{
+					clock: clock.Now, Storage: storageOf(kind), StoreResponseHeaders: !tc.undated,
+					Methods: []string{fiber.MethodGet, fiber.MethodHead, fiber.MethodPost},
+				}))
+				app.All("/", func(c fiber.Ctx) error {
+					calls.Add(1)
+					c.Set(fiber.HeaderCacheControl, "public, max-age=60")
+					c.Set(fiber.HeaderExpires, clock.Now().Add(time.Minute).UTC().Format(http.TimeFormat))
+					c.Set(fiber.HeaderVary, fiber.HeaderAcceptLanguage)
+					c.Set(fiber.HeaderContentLocation, "/hello.en")
+					c.Set(fiber.HeaderLastModified, modified)
+					if !tc.untagged {
+						c.Set(fiber.HeaderETag, tag)
+					}
+					return c.Status(cmp.Or(tc.stored, fiber.StatusOK)).SendString("hello")
+				})
+
+				method := cmp.Or(tc.method, fiber.MethodGet)
+				cacheTestAExpect(t, app, apptest.Req(method, "/"), cacheMiss)
+				plain := doRequest(t, app, apptest.Req(method, "/"))
+				got := doRequest(t, app, apptest.Req(method, "/",
+					apptest.WithHeaderIf(fiber.HeaderIfNoneMatch, tc.noneMatch),
+					apptest.WithHeaderIf(fiber.HeaderIfModifiedSince, tc.since)))
+				require.Equal(t, cacheHit, got.cache)
+				require.Equal(t, tc.want, got.status)
+				// The entry is served whole to the next request.
+				require.Equal(t, plain.body, doRequest(t, app, apptest.Req(method, "/")).body)
+				require.Equal(t, int32(1), calls.Load())
+				if tc.want != fiber.StatusNotModified {
+					require.Equal(t, plain.body, got.body)
+					return
+				}
+
+				// The 304 says what the 200 does, ETag, Cache-Control, Expires, Vary and Content-Location among it
+				// (RFC 9110 Section 15.4.5), and has no content to give the length of.
+				require.Empty(t, got.body)
+				require.NotEmpty(t, got.header.Get(fiber.HeaderDate))
+				for _, header := range []http.Header{plain.header, got.header} {
+					header.Del(fiber.HeaderDate)
+				}
+				plain.header.Del(fiber.HeaderContentLength)
+				require.Equal(t, plain.header, got.header)
+			})
+		}
+	}
+}
+
+// The tag etag.New() gives a response is compared on a hit whichever side of the cache it is registered on: in
+// front of it by etag.New() itself, behind it by the cache, which stores the tag with the entry.
+func Test_Cache_HitWithETagOnEitherSide(t *testing.T) {
+	t.Parallel()
+	for _, chain := range []string{"etag, cache", "cache, etag"} {
+		t.Run(chain, func(t *testing.T) {
+			t.Parallel()
+			var calls atomic.Int32
+			app := fiber.New()
+			for mw := range strings.SplitSeq(chain, ", ") {
+				if mw == "etag" {
+					app.Use(etag.New())
+				} else {
+					app.Use(New())
+				}
+			}
+			app.Get("/", func(c fiber.Ctx) error {
+				calls.Add(1)
+				return c.SendString("hello")
+			})
+
+			holding := func(tag string) *http.Request {
+				return apptest.Req(fiber.MethodGet, "/", apptest.WithHeader(fiber.HeaderIfNoneMatch, tag))
+			}
+			tag := cacheTestAExpectStatus(t, app, "/", cacheMiss, fiber.StatusOK).Header.Get(fiber.HeaderETag)
+			require.NotEmpty(t, tag)
+			for _, noneMatch := range []string{tag, "W/" + tag} {
+				resp := cacheTestAExpectStatus(t, app, holding(noneMatch), cacheHit, fiber.StatusNotModified)
+				require.Equal(t, tag, resp.Header.Get(fiber.HeaderETag))
+				require.Empty(t, resp.Header.Values(fiber.HeaderContentLength))
+				require.Empty(t, apptest.Body(t, resp))
+			}
+			cacheTestAExpectBody(t, app, holding(`"other"`), cacheHit, "hello")
+			require.Equal(t, int32(1), calls.Load())
+		})
+	}
+}
+
+// The validators are found under the names a client spells in lower case, as HTTP/2 has it, when the app keeps
+// the names as they were sent.
+func Test_Cache_HitAnswersValidatorsUnderAnySpelling(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, line string
+		status     int
+	}{
+		{name: "the stored tag", line: `if-none-match: "v1"`, status: fiber.StatusNotModified},
+		{name: "another tag", line: `if-none-match: "v2"`, status: fiber.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			wire := cacheTestCExactWire(t, func(c fiber.Ctx) error {
+				c.Set("etag", `"v1"`)
+				return c.SendString("hello")
+			})
+			require.Equal(t, reply{status: fiber.StatusOK, cache: cacheMiss, body: "hello"}, wire.get())
+
+			want := reply{status: tc.status, cache: cacheHit}
+			if tc.status == fiber.StatusOK {
+				want.body = "hello"
+			}
+			require.Equal(t, want, wire.get(tc.line))
+		})
+	}
+}
+
 func Test_Cache_WithNoStoreRequestDirective(t *testing.T) {
 	t.Parallel()
 	app := cacheTestAIDApp(New(Config{DisableQueryKeys: true}))

@@ -964,8 +964,6 @@ func New(config ...Config) fiber.Handler {
 					} else {
 						guard.Unlock()
 					}
-					// Copied, so a middleware that edits the body in place cannot edit the entry.
-					c.Response().SetBody(e.body)
 					// Set response headers from cache
 					c.Response().SetStatusCode(e.status)
 					c.Response().Header.SetContentTypeBytes(e.ctype)
@@ -1091,9 +1089,27 @@ func New(config ...Config) fiber.Handler {
 
 					c.Set(cfg.CacheHeader, cacheHit)
 
+					// A request that validates a response it holds is answered by the validators of the stored one
+					// (RFC 9111 Section 4.3.2): a GET or HEAD about to be sent a stored 200 gets a 304 when its
+					// If-None-Match is "*" or names the ETag or, only without that field, its If-Modified-Since is
+					// no earlier than the Last-Modified (RFC 9110 Section 13.2.2). Fresh judges that by the response
+					// built above, so the 304 says what the 200 would (Section 15.4.5). It walks every request
+					// header, so it is asked only about a request that sends one of the two fields.
+					notModified := e.status == fiber.StatusOK &&
+						sendsValidator(&c.Request().Header, canonical) && c.Fresh()
+					if !notModified {
+						// Copied, so a middleware that edits the body in place cannot edit the entry.
+						c.Response().SetBody(e.body)
+					}
+
 					// release item allocated from storage
 					if cfg.Storage != nil {
 						manager.release(e)
+					}
+
+					if notModified {
+						// SendStatus leaves a 304 no content and no Content-Length, as the etag middleware sends it.
+						return true, c.SendStatus(fiber.StatusNotModified)
 					}
 
 					// Return response

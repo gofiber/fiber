@@ -250,6 +250,25 @@ func connectionWithholdsHeader(h *fasthttp.RequestHeader, canonical bool) bool {
 	return false
 }
 
+// sendsValidator reports whether the request sends a validator of a response it holds, If-None-Match or
+// If-Modified-Since. It runs on every hit, to keep Ctx.Fresh and its walks of the whole header for the requests
+// that send one, and allocates nothing. Canonical names are read as they are stored: a keyed read that normalizes
+// its key first costs several times as much, and a request this one misses, whose first line of the field is
+// empty, is sent the whole response, which answers it as well. Names kept as they were sent take one walk.
+func sendsValidator(h *fasthttp.RequestHeader, canonical bool) bool { //nolint:revive // flag-parameter: a property of the header store
+	if canonical {
+		return len(h.PeekCanonical(utils.UnsafeBytes(fiber.HeaderIfNoneMatch))) > 0 ||
+			len(h.PeekCanonical(utils.UnsafeBytes(fiber.HeaderIfModifiedSince))) > 0
+	}
+	for k, v := range h.All() {
+		if name := utils.UnsafeString(k); len(v) > 0 &&
+			(utils.EqualFold(name, fiber.HeaderIfNoneMatch) || utils.EqualFold(name, fiber.HeaderIfModifiedSince)) {
+			return true
+		}
+	}
+	return false
+}
+
 // storableFieldLines copies the lines of each field of h a stored entry can hold, by lower-cased name:
 // under DisableHeaderNormalizing one field can be written under several spellings.
 func storableFieldLines(h *fasthttp.ResponseHeader) map[string][]string {
