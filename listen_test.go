@@ -882,6 +882,61 @@ func Test_Listen_ClosesAfterContentLengthWithTransferEncoding(t *testing.T) {
 	require.True(t, responses[0].closes, "Connection: close expected")
 }
 
+// Test_Listen_CertFile_ALPN pins that a listener whose TLS config Fiber builds from a certificate file answers the
+// ALPN extension: it selects http/1.1, and refuses the handshake of a client that offers only protocols it does not
+// speak instead of answering them in HTTP (RFC 7301 Section 3.2).
+func Test_Listen_CertFile_ALPN(t *testing.T) {
+	t.Parallel()
+	app := New()
+	app.Get("/", func(c Ctx) error { return c.SendString("ok") })
+
+	addrCh := make(chan string, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- app.Listen("127.0.0.1:0", ListenConfig{
+			DisableStartupMessage: true,
+			ListenerNetwork:       NetworkTCP4,
+			CertFile:              "./.github/testdata/ssl.pem",
+			CertKeyFile:           "./.github/testdata/ssl.key",
+			ListenerAddrFunc:      func(addr net.Addr) { addrCh <- addr.String() },
+		})
+	}()
+	t.Cleanup(func() {
+		require.NoError(t, app.Shutdown())
+		require.NoError(t, <-errCh)
+	})
+	addr := apptest.Recv(t, addrCh, 5*time.Second, "the server did not start")
+
+	for _, tc := range []struct {
+		name     string
+		selected string
+		offered  []string
+		refused  bool
+	}{
+		{name: "no ALPN extension"},
+		{name: "http/1.1", offered: []string{"http/1.1"}, selected: "http/1.1"},
+		{name: "h2 ahead of http/1.1", offered: []string{"h2", "http/1.1"}, selected: "http/1.1"},
+		{name: "h2 alone", offered: []string{"h2"}, refused: true},
+		{name: "a protocol that is not HTTP", offered: []string{"imap"}, refused: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			conn, err := tls.Dial(NetworkTCP4, addr, &tls.Config{
+				MinVersion:         tls.VersionTLS12,
+				NextProtos:         tc.offered,
+				InsecureSkipVerify: true, // self-signed test certificate
+			})
+			if tc.refused {
+				require.ErrorContains(t, err, "no application protocol")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.selected, conn.ConnectionState().NegotiatedProtocol)
+			require.NoError(t, conn.Close())
+		})
+	}
+}
+
 // skipIfNoIPv6 skips the test on hosts without IPv6 support (e.g. some CI containers).
 func skipIfNoIPv6(t *testing.T) {
 	t.Helper()

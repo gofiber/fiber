@@ -305,7 +305,7 @@ app.Listen(":443", fiber.ListenConfig{
 
 #### TLS versions and cipher suites
 
-When Fiber builds the `tls.Config` from `CertFile`/`CertKeyFile` or `AutoCertManager`, it sets only the minimum version, the certificates and, for mTLS and AutoCert, the client CA and ALPN settings. A `TLSConfig` is served as supplied. Every other field keeps the default of Go's `crypto/tls` unless you set it in `TLSConfigFunc`, in `TLSConfig`, or on the listener you pass to [`Listener`](#listener).
+When Fiber builds the `tls.Config` from `CertFile`/`CertKeyFile` or `AutoCertManager`, it sets only the minimum version, the certificates, the ALPN protocol and, for mTLS, the client CA settings. The ALPN protocol is `http/1.1`, the one the server speaks, beside `acme-tls/1` for AutoCert: it is selected for a client that offers it, a client that offers only others, such as `h2`, fails the handshake with `no_application_protocol` ([RFC 7301, Section 3.2](https://www.rfc-editor.org/rfc/rfc7301#section-3.2)), and one that sends no ALPN extension is served. Set `NextProtos` in `TLSConfigFunc` to change the list. A `TLSConfig` is served as supplied. Every other field keeps the default of Go's `crypto/tls` unless you set it in `TLSConfigFunc`, in `TLSConfig`, or on the listener you pass to [`Listener`](#listener).
 
 - `TLSMinVersion` sets the minimum version: `tls.VersionTLS12` (the default) or `tls.VersionTLS13`. Fiber has no field for the maximum version; set `MaxVersion` on the `tls.Config`. Capping it at TLS 1.2 also turns off [post-quantum key exchange](#post-quantum-key-exchange), which needs TLS 1.3.
 - Fiber does not check a `MinVersion` set in `TLSConfigFunc` or `TLSConfig`, and `crypto/tls` accepts TLS 1.0 and 1.1 when asked to. Keep it at `tls.VersionTLS12` or higher.
