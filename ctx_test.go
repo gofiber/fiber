@@ -7260,6 +7260,49 @@ func Test_SendFile_KeepsFileServerAnswer(t *testing.T) {
 // fasthttp wipes the response for a 304. A cache replaces the fields it stored with the ones a 304 carries
 // (RFC 9111 §3.2), so what was set before SendFile has to be on it as on the 200 (RFC 9110 §15.4.5): a guard's
 // "private, no-store" where MaxAge would write "max-age", its Vary and its cookie.
+// A request with If-None-Match is not judged by its If-Modified-Since (RFC 9110 §13.1.3): the file server goes by
+// the date alone, and answered 304 to a client whose tag was not the one the handler set ahead.
+func Test_SendFile_IfNoneMatchBeforeIfModifiedSince(t *testing.T) {
+	t.Parallel()
+	fixture := byteRangeFixture(t)
+	since := time.Date(2020, time.January, 2, 3, 4, 5, 0, time.UTC).Format(http.TimeFormat)
+
+	for _, tc := range []struct {
+		name   string
+		config Config
+		tag    string // the If-None-Match field name as the client spells it
+	}{
+		{name: "canonical names", tag: HeaderIfNoneMatch},
+		{name: "names as the peer spelled them", config: Config{DisableHeaderNormalizing: true}, tag: "if-none-match"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := New(tc.config)
+			var after string
+			app.Get("/file", func(c Ctx) error {
+				c.Set(HeaderETag, `"v2"`)
+				err := c.SendFile(fixture)
+				after = c.Get(HeaderIfModifiedSince)
+				return err
+			})
+			request := func(pairs ...string) *http.Request {
+				req := apptest.Req(MethodGet, "/file")
+				for i := 0; i < len(pairs); i += 2 {
+					req.Header[pairs[i]] = []string{pairs[i+1]}
+				}
+				return req
+			}
+
+			// The date alone is judged as before.
+			apptest.Expect(t, app, request(HeaderIfModifiedSince, since), StatusNotModified)
+
+			resp := apptest.ExpectBody(t, app, request(tc.tag, `"v1"`, HeaderIfModifiedSince, since), StatusOK, byteRangeContent)
+			require.Equal(t, `"v2"`, resp.Header.Get(HeaderETag))
+			require.Equal(t, since, after, "the handler reads the request as it arrived")
+		})
+	}
+}
+
 func Test_SendFile_NotModifiedKeepsHeaders(t *testing.T) {
 	t.Parallel()
 	const private = "private, no-store"

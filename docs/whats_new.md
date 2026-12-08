@@ -953,6 +953,14 @@ resolve to the **request**; use `c.Res().Get()`, `c.Res().GetHeaders()`, `c.Res(
   For files every client may share, write `public` yourself in `ModifyResponse` or after `SendFile` returns.
   A `304 Not Modified` carries the header fields set ahead of the file server as the `200` does, that `Cache-Control`,
   a `Vary` and cookies included; it used to go out without them, and with `max-age=<MaxAge>` in their place.
+- **SendFile() and the static middleware, with `If-None-Match`**: A request that carries `If-None-Match` is no longer
+  answered by its `If-Modified-Since`, which a recipient must ignore then
+  ([RFC 9110, Section 13.1.3](https://www.rfc-editor.org/rfc/rfc9110#section-13.1.3)). The file server sends no `ETag`
+  and went by the date alone, so behind the [etag](./middleware/etag.md) middleware, or a handler that sets an `ETag`
+  ahead of `SendFile`, a client whose tag no longer named the file still got `304 Not Modified`: a file replaced with
+  its modification time kept, as a deploy from an archive leaves it, stayed stale in every browser that had it. The
+  file is now sent, and the etag middleware answers `304` when the tag still matches. A request with only
+  `If-Modified-Since` is answered as before.
 - **Static middleware, with `StrictRouting`**: The `Location` of the redirect to a directory's spelling with the slash
   is always a path on the host that was asked. One that starts with `//`, as a request served outside a route or under
   a route whose prefix starts with `//` can, is written behind `/.` (`/.//name/`); it used to name another host.

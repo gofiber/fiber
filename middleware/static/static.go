@@ -21,6 +21,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/filestream"
 	"github.com/gofiber/fiber/v3/internal/fspath"
+	"github.com/gofiber/fiber/v3/internal/precondition"
 	"github.com/gofiber/fiber/v3/internal/urlnorm"
 	"github.com/gofiber/fiber/v3/internal/wiretarget"
 )
@@ -338,6 +339,7 @@ func New(root string, cfg ...Config) fiber.Handler {
 		if config.ByteRange {
 			handler = byterange.Wrap(handler)
 		}
+		handler = precondition.Wrap(handler, !cfg.DisableHeaderNormalizing)
 
 		server := &fileServer{
 			handler:       handler,

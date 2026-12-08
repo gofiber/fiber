@@ -25,6 +25,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/gofiber/fiber/v3/middleware/etag"
 )
 
 const (
@@ -1831,6 +1832,69 @@ func Test_Static_MaxAge_KeepsCacheControl(t *testing.T) {
 // fasthttp wipes the response for a 304 as well. A cache replaces the fields it stored with the ones a 304 carries
 // (RFC 9111 §3.2), so what the middleware ahead set has to be on it as on the 200 (RFC 9110 §15.4.5): a guard's
 // "private, no-store" where MaxAge would write "max-age", its Vary and its cookie.
+// A request with If-None-Match is not judged by its If-Modified-Since (RFC 9110 §13.1.3). The file server sends no
+// entity tag and goes by the date, so it answered 304 to a client whose tag, here the etag middleware's, no longer
+// named the file: one replaced with its modification time kept stayed stale.
+func Test_Static_IfNoneMatchBeforeIfModifiedSince(t *testing.T) {
+	t.Parallel()
+	modified := time.Date(2024, time.May, 6, 7, 8, 9, 0, time.UTC)
+	write := func(t *testing.T, path, content string) {
+		t.Helper()
+		require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+		require.NoError(t, os.Chtimes(path, time.Time{}, modified))
+	}
+	get := func(t *testing.T, app *fiber.App, status int, opts ...apptest.Option) *http.Response {
+		t.Helper()
+		return apptest.Expect(t, app, apptest.Req(fiber.MethodGet, "/a.css", opts...), status)
+	}
+
+	t.Run("behind the etag middleware", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		path := filepath.Join(root, "a.css")
+		write(t, path, "body{color:red}")
+		app := fiber.New()
+		app.Use(etag.New())
+		app.Use(New(root, Config{CacheDuration: -1}))
+
+		first := get(t, app, fiber.StatusOK)
+		tag, since := first.Header.Get(fiber.HeaderETag), first.Header.Get(fiber.HeaderLastModified)
+		require.NotEmpty(t, tag)
+		require.Equal(t, modified.Format(http.TimeFormat), since)
+		validators := []apptest.Option{apptest.WithHeader(fiber.HeaderIfNoneMatch, tag), apptest.WithHeader(fiber.HeaderIfModifiedSince, since)}
+
+		// Unchanged: the tag still names the file, and the 304 says so.
+		require.Equal(t, tag, get(t, app, fiber.StatusNotModified, validators...).Header.Get(fiber.HeaderETag))
+
+		// Replaced with the date kept: the tag decides, not the date.
+		write(t, path, "body{color:blue}")
+		changed := get(t, app, fiber.StatusOK, validators...)
+		require.Equal(t, "body{color:blue}", apptest.Body(t, changed))
+		require.NotEqual(t, tag, changed.Header.Get(fiber.HeaderETag))
+	})
+
+	t.Run("without an entity tag", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		write(t, filepath.Join(root, "a.css"), "body{color:red}")
+		app := fiber.New()
+		app.Use(New(root))
+		since := apptest.WithHeader(fiber.HeaderIfModifiedSince, modified.Format(http.TimeFormat))
+
+		// The date alone is judged as before.
+		get(t, app, fiber.StatusNotModified, since)
+		// A tag the file server cannot have sent matches nothing, so the file is sent.
+		for _, tag := range []string{`"from-another-server"`, `W/"a", "b"`} {
+			resp := get(t, app, fiber.StatusOK, since, apptest.WithHeader(fiber.HeaderIfNoneMatch, tag))
+			require.Equal(t, "body{color:red}", apptest.Body(t, resp), tag)
+		}
+		// The request reaches what follows as it arrived.
+		app.Use(func(c fiber.Ctx) error { return c.SendString(c.Get(fiber.HeaderIfModifiedSince)) })
+		miss := apptest.Req(fiber.MethodGet, "/missing.css", since, apptest.WithHeader(fiber.HeaderIfNoneMatch, `"a"`))
+		apptest.ExpectBody(t, app, miss, fiber.StatusOK, modified.Format(http.TimeFormat))
+	})
+}
+
 func Test_Static_NotModifiedKeepsHeaders(t *testing.T) {
 	t.Parallel()
 	const private = "private, no-store"

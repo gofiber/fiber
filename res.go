@@ -22,6 +22,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/filestream"
 	"github.com/gofiber/fiber/v3/internal/headerlist"
+	"github.com/gofiber/fiber/v3/internal/precondition"
 	"github.com/gofiber/fiber/v3/internal/quotedstring"
 	"github.com/gofiber/fiber/v3/internal/unsent"
 	"github.com/gofiber/fiber/v3/internal/wiretarget"
@@ -1464,6 +1465,7 @@ func (r *DefaultRes) SendFile(file string, config ...SendFile) error {
 		if cfg.ByteRange {
 			handler = byterange.Wrap(handler)
 		}
+		handler = precondition.Wrap(handler, !app.config.DisableHeaderNormalizing)
 		sf := &sendFileStore{
 			config:  cfg,
 			handler: handler,
