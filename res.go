@@ -206,19 +206,20 @@ func (r *DefaultRes) Append(field string, values ...string) {
 	if updated == "" {
 		return
 	}
-	r.dropFoldedLines(field, existing, multiLine)
+	if multiLine || r.storedUnderOtherSpelling(field, existing) {
+		r.Del(field)
+	}
 	r.Set(field, updated)
 }
 
-// dropFoldedLines removes the field lines of key that Append or Vary folded into
-// the value they are about to set. Set only rewrites the first line stored under
-// key's own spelling, so the lines must go when there are several, or when the
-// one line is spelled otherwise, as a lower-case name DisableHeaderNormalizing
-// keeps is. Del removes them in every spelling.
-func (r *DefaultRes) dropFoldedLines(key string, existing []byte, multiLine bool) {
-	if multiLine || (len(existing) > 0 && len(r.c.fasthttp.Response.Header.Peek(key)) == 0) {
-		r.Del(key)
-	}
+// storedUnderOtherSpelling reports whether the field line Append or Vary read
+// for key (existing) is stored under a spelling other than the one Set writes,
+// as a lower-case name kept by DisableHeaderNormalizing is. Set only rewrites
+// the first line stored under key's own spelling, so such a line, like the
+// extra lines of a multi-line field, has to be removed with Del, which removes
+// every spelling.
+func (r *DefaultRes) storedUnderOtherSpelling(key string, existing []byte) bool {
+	return len(existing) > 0 && len(r.c.fasthttp.Response.Header.Peek(key)) == 0
 }
 
 // varyAccept is the field list Format and AutoFormat add to Vary. It is
@@ -1718,7 +1719,9 @@ func (r *DefaultRes) Vary(fields ...string) {
 	existing, multiLine := peekJoinedResponseHeader(&r.c.fasthttp.Response.Header, HeaderVary)
 	existingStr := utils.UnsafeString(existing)
 	if slices.Contains(fields, "*") || headerlist.Contains(existingStr, "*") {
-		r.dropFoldedLines(HeaderVary, existing, multiLine)
+		if multiLine || r.storedUnderOtherSpelling(HeaderVary, existing) {
+			r.Del(HeaderVary)
+		}
 		r.setCanonical(HeaderVary, "*")
 		return
 	}
@@ -1726,7 +1729,9 @@ func (r *DefaultRes) Vary(fields ...string) {
 	if updated == "" {
 		return
 	}
-	r.dropFoldedLines(HeaderVary, existing, multiLine)
+	if multiLine || r.storedUnderOtherSpelling(HeaderVary, existing) {
+		r.Del(HeaderVary)
+	}
 	r.Set(HeaderVary, updated)
 }
 
