@@ -60,6 +60,28 @@ func (w *cancelContext) end() {
 	}
 }
 
+// hold reports whether the call is still waited for and, if it is, keeps end waiting until release.
+// What the transport does in between is done before the caller has its answer: it uses the cookie jar
+// that way, which the caller may release once the call has returned. A nil watch holds nothing back.
+func (w *cancelContext) hold() bool {
+	if w == nil {
+		return true
+	}
+	w.mu.Lock()
+	if w.ended {
+		w.mu.Unlock()
+		return false
+	}
+	return true
+}
+
+// release ends a hold.
+func (w *cancelContext) release() {
+	if w != nil {
+		w.mu.Unlock()
+	}
+}
+
 // lowestConn unwraps layers such as *tls.Conn, whose Close first sends close_notify
 // and can wait up to 5s on a server that stopped reading; the transport closes the layers.
 func lowestConn(conn net.Conn) net.Conn {

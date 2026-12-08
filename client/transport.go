@@ -39,9 +39,39 @@ var (
 
 // redirectOptions is passed by pointer: by value it widens the frames of every transport.
 type redirectOptions struct {
-	deadline         time.Time // zero: each hop keeps the request's own timeout
+	deadline time.Time // zero: each hop keeps the request's own timeout
+	// jar reads the Set-Cookie of the redirects of the chain and sets the cookies they changed on the
+	// hops after them. nil: the chain goes without a jar, as that of Client.DoRedirects does.
+	jar *CookieJar
+	// call is the watch of the call the chain belongs to, which the transport goroutine can outlive:
+	// the jar is used under it, so not once the caller, who may release the jar, has its answer.
+	call             *cancelContext
 	sensitiveHeaders crosshost.HeaderNames
 	maxRedirects     int
+}
+
+// readCookies hands resp, a redirect that answered req and that the chain will not return, to the jar.
+func (o *redirectOptions) readCookies(req *fasthttp.Request, resp *fasthttp.Response) {
+	if o.jar == nil || !o.call.hold() {
+		return
+	}
+	o.jar.readRedirect(req, resp)
+	o.call.release()
+}
+
+// writeCookies has the jar set, for req's URI, the cookies the redirects before req set or expired.
+// It reports false when there are such cookies and the call is over: the jar can no longer say where
+// they go, and the hop would carry them as the one before it did.
+func (o *redirectOptions) writeCookies(req *fasthttp.Request) bool {
+	if o.jar == nil || req.UserValue(redirectCookiesKey{}) == nil {
+		return true
+	}
+	if !o.call.hold() {
+		return false
+	}
+	o.jar.writeRedirectCookies(req)
+	o.call.release()
+	return true
 }
 
 // httpClientTransport unifies the operations exposed by the Fiber client across
@@ -649,6 +679,12 @@ func doRedirectsWithClient(req *fasthttp.Request, resp *fasthttp.Response, opts 
 			req.SetTimeout(remaining)
 		}
 
+		// The cookies the redirects before this hop set or expired, as the jar sends them to it. They
+		// are set after the request lost its own for a hop off the initial host, which so carries them.
+		if !opts.writeCookies(req) {
+			return errExchangeCanceled
+		}
+
 		if err := client.Do(req, resp); err != nil {
 			return err
 		}
@@ -658,23 +694,29 @@ func doRedirectsWithClient(req *fasthttp.Request, resp *fasthttp.Response, opts 
 			return nil
 		}
 
+		// From here on the jar reads a redirect before the chain ends on it or goes on: the caller, whose
+		// response hooks read the cookies of a response, sees neither kind.
 		redirects++
 		if redirects > maxRedirects {
+			opts.readCookies(req, resp)
 			return fasthttp.ErrTooManyRedirects
 		}
 
 		location := resp.Header.Peek("Location")
 		if len(location) == 0 {
+			opts.readCookies(req, resp)
 			return fasthttp.ErrMissingLocation
 		}
 		// mailto:, tel: or an app callback has nothing to fetch, and UpdateBytes
 		// would resolve it as a path on this host: the redirect is the answer.
 		if fasthttp.HasNonHTTPSchemeWithoutAuthority(location) {
 			if utils.IndexControl(location) != -1 {
+				opts.readCookies(req, resp)
 				return fasthttp.ErrorInvalidURI
 			}
 			return nil
 		}
+		opts.readCookies(req, resp)
 
 		nextURL, nextHost, err := composeRedirectURL(currentURL, location, asBuilt)
 		if err != nil {

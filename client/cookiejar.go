@@ -546,12 +546,93 @@ func (cj *CookieJar) dumpCookiesToReq(req *fasthttp.Request) {
 
 // containsCookieName reports whether any cookie in cookies carries name.
 func containsCookieName(cookies []*fasthttp.Cookie, name []byte) bool {
+	return cookieNamed(cookies, name) != nil
+}
+
+// cookieNamed returns the first cookie in cookies that carries name, or nil.
+func cookieNamed(cookies []*fasthttp.Cookie, name []byte) *fasthttp.Cookie {
 	for _, c := range cookies {
 		if bytes.Equal(c.Key(), name) {
-			return true
+			return c
 		}
 	}
-	return false
+	return nil
+}
+
+// maxRedirectCookieNames bounds the names a chain of redirects keeps in cookieNames. A chain sets a
+// handful of cookies, while a response can name as many as its header section has room for.
+const maxRedirectCookieNames = 256
+
+// cookieNames lists, each once, the names of the cookies the redirects of a chain set or expired.
+type cookieNames [][]byte
+
+// add notes a copy of name unless it is noted already. A nil list notes nothing, and neither does a
+// full one: a name left out is never written by writeRedirectCookies, so it reaches no later hop.
+func (n *cookieNames) add(name []byte) {
+	if n == nil || len(*n) >= maxRedirectCookieNames {
+		return
+	}
+	for _, noted := range *n {
+		if bytes.Equal(noted, name) {
+			return
+		}
+	}
+	*n = append(*n, bytes.Clone(name))
+}
+
+// redirectCookiesKey is the user value under which a request carries the *cookieNames of its chain.
+// They ride on the request whose Cookie header they describe: a retry that copies the request as it
+// was sent over it drops them with that header, and one that goes on from the hop it reached keeps both.
+type redirectCookiesKey struct{}
+
+// readRedirect stores the cookies of resp, a redirect that answered req, as parserResponseCookie
+// stores those of the response a chain ends with: a user agent processes Set-Cookie in every response
+// but a 1xx (RFC 6265 Section 3), and no response hook sees this one. The cookies are filed under the
+// host, path and scheme of the hop that set them, and their names are noted on req for
+// writeRedirectCookies.
+func (cj *CookieJar) readRedirect(req *fasthttp.Request, resp *fasthttp.Response) {
+	names, noted := req.UserValue(redirectCookiesKey{}).(*cookieNames)
+	if !noted {
+		names = &cookieNames{}
+	}
+
+	uri := req.URI()
+	cj.storeCookiesFromResp(uri.Host(), uri.Path(), bytes.Equal(uri.Scheme(), httpsScheme), resp, names)
+
+	if !noted && len(*names) > 0 {
+		req.SetUserValue(redirectCookiesKey{}, names)
+	}
+}
+
+// writeRedirectCookies brings the Cookie header of req, about to be sent to the URI a redirect led
+// to, in line with what the redirects before it did to the jar (RFC 6265 Section 5.4): under each
+// name one of them set or expired, req carries the cookie the jar sends to that URI, in place of
+// one it carried under that name, or none. The cookie a redirect sets so reaches the hops the jar
+// sends it to and no other, whatever host the chain started on, and the one it expires goes.
+//
+// The cookies req was given before the first hop are left as they are under every other name:
+// a chain does not pick its cookies anew for each hop.
+func (cj *CookieJar) writeRedirectCookies(req *fasthttp.Request) {
+	names, noted := req.UserValue(redirectCookiesKey{}).(*cookieNames)
+	if !noted {
+		return
+	}
+
+	uri := req.URI()
+	cookies := cj.getByHostAndPath(uri.Host(), uri.Path(), bytes.Equal(uri.Scheme(), httpsScheme))
+	// As in dumpCookiesToReq: the most specific cookie of a name, and no cookie past maxCookiesPerRequest.
+	sent := cookies[:min(len(cookies), maxCookiesPerRequest)]
+	for _, name := range *names {
+		if c := cookieNamed(sent, name); c != nil {
+			req.Header.SetCookieBytesKV(name, c.Value())
+		} else {
+			req.Header.DelCookieBytes(name)
+		}
+	}
+
+	for _, c := range cookies {
+		fasthttp.ReleaseCookie(c)
+	}
 }
 
 // requestHasCookie reports whether req carries a cookie named name.
@@ -705,6 +786,13 @@ func (cj *CookieJar) overlaysSecureLocked(c *fasthttp.Cookie, domain string, g *
 // secure tells whether the response came over https: one that did not sets no
 // Secure cookie and none that would overlay one (RFC 6265bis Section 5.7).
 func (cj *CookieJar) parseCookiesFromResp(host, path []byte, secure bool, resp *fasthttp.Response) { //nolint:revive // secure is the scheme the response came over, not a control-flow flag
+	cj.storeCookiesFromResp(host, path, secure, resp, nil)
+}
+
+// storeCookiesFromResp is parseCookiesFromResp for a redirect, which the requests after it go by: it
+// notes in changed the names of the cookies the response set or expired. A Set-Cookie line the jar
+// refuses notes none, so it changes neither the jar nor what those requests carry.
+func (cj *CookieJar) storeCookiesFromResp(host, path []byte, secure bool, resp *fasthttp.Response, changed *cookieNames) { //nolint:revive // secure is the scheme the response came over, not a control-flow flag
 	hostStr := normalizeCookieHost(utils.UnsafeString(host))
 	hostKey := utils.CopyString(hostStr)
 
@@ -792,6 +880,7 @@ func (cj *CookieJar) parseCookiesFromResp(host, path []byte, secure bool, resp *
 		// An expired cookie deletes the one it would replace and needs no room in the jar.
 		if !tmp.Expire().Equal(fasthttp.CookieExpireUnlimited) && !tmp.Expire().After(now) {
 			cj.dropCookieLocked(key, tmp.Key(), tmp.Path())
+			changed.add(tmp.Key())
 			fasthttp.ReleaseCookie(tmp)
 			continue
 		}
@@ -829,6 +918,7 @@ func (cj *CookieJar) parseCookiesFromResp(host, path []byte, secure bool, resp *
 		if len(cookies) <= maxCookiesPerHost ||
 			slices.ContainsFunc(cj.hostCookies[key], func(sc storedCookie) bool { return sc.cookie == c }) {
 			cj.touchHostLocked(key, seq)
+			changed.add(tmp.Key())
 		}
 		fasthttp.ReleaseCookie(tmp)
 	}

@@ -87,6 +87,9 @@ func (c *core) execFunc() (*Response, error) {
 	var redirects *redirectOptions // nil: the request follows no redirects
 	if c.req.maxRedirects > 0 && (method == fiber.MethodGet || method == fiber.MethodHead || method == fiber.MethodQuery) {
 		opts := c.client.redirectOptionsFor(c.req.maxRedirects, c.req.redirectSensitiveHeaders)
+		// The jar that gave the request its cookies reads those its redirects set, as it reads the last
+		// response's, while the call is waited for.
+		opts.jar, opts.call = c.client.jar(), &c.cancel
 		redirects = &opts
 	}
 

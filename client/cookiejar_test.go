@@ -2,12 +2,14 @@ package client
 
 import (
 	"bytes"
+	"cmp"
 	"fmt"
 	"math/rand/v2"
 	"net/http"
 	"net/http/cookiejar"
 	neturl "net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -1623,6 +1625,243 @@ func Test_CookieJar_AttributesCookiesToRespondingHost(t *testing.T) {
 
 		require.Equal(t, map[string]string{"session": "legitimate"}, jarCookies(t, jar, "good.example"))
 	})
+}
+
+// Test_CookieJar_ReadsRedirects covers the Set-Cookie of a redirect that is followed, which a user
+// agent processes as that of any other response (RFC 6265 Section 3). Only the response a chain ended
+// with reached the jar: a login that answers 302 with the session cookie was followed to the page
+// behind it without that cookie, the jar never held it, and a cookie a redirect expired stayed in it.
+func Test_CookieJar_ReadsRedirects(t *testing.T) {
+	t.Parallel()
+	jar := clientTestCJar(t)
+	client := clientTestAClient(t, func(app *fiber.App) {
+		app.Get("/prime", func(c fiber.Ctx) error {
+			c.Set(fiber.HeaderSetCookie, "keep=1; Path=/")
+			return c.SendString("primed")
+		})
+		app.Get("/login", func(c fiber.Ctx) error {
+			c.Set(fiber.HeaderSetCookie, "sid=abc; Path=/")
+			return c.Redirect().Status(fiber.StatusFound).To("/home")
+		})
+		app.Get("/logout", func(c fiber.Ctx) error {
+			c.Set(fiber.HeaderSetCookie, "keep=; Path=/; Max-Age=0")
+			return c.Redirect().Status(fiber.StatusFound).To("/bye")
+		})
+		app.Get("/open", func(c fiber.Ctx) error {
+			c.Set(fiber.HeaderSetCookie, "opened=1; Path=/")
+			return c.Redirect().Status(fiber.StatusFound).To("com.example.app:/callback")
+		})
+		app.Get("/*", func(c fiber.Ctx) error { return c.SendString(c.Get(fiber.HeaderCookie)) })
+	}).SetCookieJar(jar)
+
+	// sent is the Cookie header the last request of the chain for path went out with.
+	sent := func(path string) string {
+		return clientTestBClientGet(t, client, "http://example.com"+path, Config{MaxRedirects: 5}).String()
+	}
+	stored := func() []string { return clientTestCPairs(jarGet(t, jar, "http://example.com/")) }
+
+	require.Equal(t, "primed", sent("/prime"))
+	require.Equal(t, "keep=1; sid=abc", sent("/login"), "the hop after the redirect carries what it set")
+	require.Equal(t, []string{"keep=1", "sid=abc"}, stored(), "and the jar holds it")
+	require.Equal(t, "keep=1; sid=abc", sent("/home"))
+
+	require.Equal(t, "sid=abc", sent("/logout"), "the hop after the redirect goes without what it expired")
+	require.Equal(t, []string{"sid=abc"}, stored())
+	require.Equal(t, "sid=abc", sent("/after"))
+
+	// A redirect with nothing to fetch is the answer of its chain, and is read as any last response.
+	answer := clientTestBClientGet(t, client, "http://example.com/open", Config{MaxRedirects: 5})
+	require.Equal(t, fiber.StatusFound, answer.StatusCode())
+	require.Equal(t, []string{"sid=abc", "opened=1"}, stored())
+}
+
+// Test_CookieJar_RedirectChain covers what the hops of a chain carry once a redirect has set or expired
+// a cookie: under that name, what the jar sends to the hop, so that a cookie a redirect set reaches no
+// host the jar would not send it to. The cookies the request started with stay as the chain carries
+// them, to a subdomain included, under every other name.
+func Test_CookieJar_RedirectChain(t *testing.T) {
+	t.Parallel()
+	const site, tls = "http://example.com", "https://example.com"
+	const sub, other = "http://sub.example.com", "http://attacker.example"
+	type hops = []stubRedirectCall
+	found := clientTestCFoundWith
+	for _, tc := range []struct {
+		wantErr error
+		name    string
+		start   string   // the URL requested
+		cookie  string   // the Cookie header it is requested with
+		calls   hops     // the answers; a 200 follows the last
+		want    []string // the URL and the Cookie header of each request sent
+		holds   []string // a URL and the Cookie header the jar gives a request for it afterwards
+		limit   int      // 5 when left unset
+	}{
+		{
+			name: "set by a redirect", start: site + "/login", calls: hops{found("/home", "sid=abc; Path=/")},
+			want: []string{site + "/login|", site + "/home|sid=abc"}, holds: []string{site + "/|sid=abc"},
+		},
+		{
+			name: "added to what the request carries", start: site + "/login", cookie: "a=1",
+			calls: hops{found("/home", "sid=abc; Path=/")},
+			want:  []string{site + "/login|a=1", site + "/home|a=1; sid=abc"},
+		},
+		{
+			name: "in place of the cookie of its name", start: site + "/login", cookie: "sid=old; a=1",
+			calls: hops{found("/home", "sid=new; Path=/")},
+			want:  []string{site + "/login|sid=old; a=1", site + "/home|sid=new; a=1"},
+		},
+		{
+			name: "expired by Max-Age", start: site + "/logout", cookie: "keep=1; a=1",
+			calls: hops{found("/bye", "keep=; Path=/; Max-Age=0")},
+			want:  []string{site + "/logout|keep=1; a=1", site + "/bye|a=1"},
+		},
+		{
+			name: "expired by Expires", start: site + "/logout", cookie: "keep=1; a=1",
+			calls: hops{found("/bye", "keep=; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT")},
+			want:  []string{site + "/logout|keep=1; a=1", site + "/bye|a=1"},
+		},
+		{
+			name: "kept for the hops after the next", start: site + "/login",
+			calls: hops{found("/a", "sid=abc; Path=/"), found("/b"), found("/c")},
+			want:  []string{site + "/login|", site + "/a|sid=abc", site + "/b|sid=abc", site + "/c|sid=abc"},
+		},
+		{
+			name: "set again and expired by later redirects", start: site + "/login",
+			calls: hops{found("/a", "v=1; Path=/"), found("/b", "v=2; Path=/"), found("/c", "v=; Path=/; Max-Age=0")},
+			want:  []string{site + "/login|", site + "/a|v=1", site + "/b|v=2", site + "/c|"},
+			holds: []string{site + "/|"},
+		},
+		{
+			name: "sent where its Path leads", start: site + "/login",
+			calls: hops{found("/home", "p=1; Path=/admin"), found("/admin/x")},
+			want:  []string{site + "/login|", site + "/home|", site + "/admin/x|p=1"},
+		},
+		{
+			name: "filed under the directory of the redirect", start: site + "/dir/login",
+			calls: hops{found("/other", "d=1"), found("/dir/x")},
+			want:  []string{site + "/dir/login|", site + "/other|", site + "/dir/x|d=1"},
+			holds: []string{site + "/|", site + "/dir/y|d=1"},
+		},
+		{
+			name: "over https with Secure", start: tls + "/login", calls: hops{found("/home", "sid=1; Secure; Path=/")},
+			want: []string{tls + "/login|", tls + "/home|sid=1"}, holds: []string{tls + "/|sid=1", site + "/|"},
+		},
+		{
+			name: "refused by the jar", start: site + "/login", cookie: "sid=mine",
+			calls: hops{found("/home", "sid=1; Secure; Path=/", "sid=2; Domain=other.example", "=sid=3; Path=/")},
+			want:  []string{site + "/login|sid=mine", site + "/home|sid=mine"}, holds: []string{site + "/|"},
+		},
+		{
+			name: "host-only cookie of a subdomain", start: site + "/start", cookie: "a=1",
+			calls: hops{found(sub + "/1"), found("/2", "x=1; Path=/"), found(site + "/3")},
+			want:  []string{site + "/start|a=1", sub + "/1|a=1", sub + "/2|a=1; x=1", site + "/3|a=1"},
+			holds: []string{sub + "/|x=1", site + "/|"},
+		},
+		{
+			name: "Domain cookie for a subdomain", start: site + "/start",
+			calls: hops{found(sub+"/1", "x=1; Domain=example.com; Path=/")},
+			want:  []string{site + "/start|", sub + "/1|x=1"},
+		},
+		{
+			name: "cookie of another host", start: site + "/start", cookie: "session=real",
+			calls: hops{found(other + "/1"), found("/2", "session=planted; Path=/"), found(site + "/back")},
+			want:  []string{site + "/start|session=real", other + "/1|", other + "/2|session=planted", site + "/back|"},
+			holds: []string{other + "/|session=planted", site + "/|"},
+		},
+		{
+			name: "redirect past the limit", start: site + "/login", limit: 1, wantErr: fasthttp.ErrTooManyRedirects,
+			calls: hops{found("/a", "one=1; Path=/"), found("/b", "two=2; Path=/")},
+			want:  []string{site + "/login|", site + "/a|one=1"}, holds: []string{site + "/|one=1; two=2"},
+		},
+		{
+			name: "redirect without a Location", start: site + "/login", wantErr: fasthttp.ErrMissingLocation,
+			calls: hops{{status: new(fasthttp.StatusFound), cookies: []string{"c=1; Path=/"}}},
+			want:  []string{site + "/login|"}, holds: []string{site + "/|c=1"},
+		},
+		{
+			name: "redirect to a Location that is refused", start: tls + "/login", wantErr: ErrRedirectDowngrade,
+			calls: hops{found(site+"/x", "c=1; Path=/")},
+			want:  []string{tls + "/login|"}, holds: []string{tls + "/|c=1"},
+		},
+		{
+			// The caller gets this response, and its response hooks read the cookies.
+			name: "redirect that is the answer", start: site + "/login",
+			calls: hops{found("mailto:user@example.com", "c=1; Path=/")},
+			want:  []string{site + "/login|"}, holds: []string{site + "/|"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			jar := clientTestCJar(t)
+			sent, err := clientTestCChain(t, jar, tc.start, tc.cookie, cmp.Or(tc.limit, 5), tc.calls...)
+			require.ErrorIs(t, err, tc.wantErr)
+			require.Equal(t, tc.want, sent)
+			for _, held := range tc.holds {
+				url, want, _ := strings.Cut(held, "|")
+				require.Equal(t, want, cookieHeaderFor(jar, url), url)
+			}
+		})
+	}
+
+	// Once a redirect has set a name, the jar's own cookie of that name is what a hop carries.
+	t.Run("the jar's cookie for a name a redirect set", func(t *testing.T) {
+		t.Parallel()
+		jar := clientTestCJar(t)
+		clientTestCReceive(jar, "sub.example.com", "/", "sid=sub; Path=/")
+
+		sent, err := clientTestCChain(t, jar, site+"/start", "sid=mine", 5, found(sub+"/1", "sid=site; Path=/"))
+		require.NoError(t, err)
+		require.Equal(t, []string{site + "/start|sid=mine", sub + "/1|sid=sub"}, sent)
+	})
+
+	t.Run("without a jar", func(t *testing.T) {
+		t.Parallel()
+		sent, err := clientTestCChain(t, nil, site+"/login", "a=1", 5, found("/home", "sid=abc; Path=/"))
+		require.NoError(t, err)
+		require.Equal(t, []string{site + "/login|a=1", site + "/home|a=1"}, sent)
+	})
+}
+
+// clientTestCChain sends a GET for start with the Cookie header cookie through the redirect loop, which
+// reads its cookies through jar and gets the answers of calls. It returns the URL and the Cookie header
+// of each request sent, joined by "|", and the error the chain ended on.
+func clientTestCChain(
+	t *testing.T, jar *CookieJar, start, cookie string, limit int, calls ...stubRedirectCall,
+) ([]string, error) {
+	t.Helper()
+
+	req, resp := clientTestCReqResp(t)
+	req.SetRequestURI(start)
+	if cookie != "" {
+		req.Header.Set(fasthttp.HeaderCookie, cookie)
+	}
+
+	var sent []string
+	client := &stubRedirectClient{calls: calls, onRequest: func(req *fasthttp.Request) {
+		sent = append(sent, req.URI().String()+"|"+string(req.Header.Peek(fasthttp.HeaderCookie)))
+	}}
+	err := doRedirectsWithClient(req, resp, &redirectOptions{maxRedirects: limit, jar: jar}, client)
+
+	return sent, err
+}
+
+// Test_CookieJar_RedirectCookieNamesAreBounded checks the list of names a chain keeps: a response decides
+// how many cookies it names, so the list takes each once and no more than maxRedirectCookieNames.
+func Test_CookieJar_RedirectCookieNamesAreBounded(t *testing.T) {
+	t.Parallel()
+	var names cookieNames
+	name := []byte("c0")
+	for i := range 2 * maxRedirectCookieNames {
+		names.add(name)
+		names.add([]byte("c" + strconv.Itoa(i)))
+	}
+	require.Len(t, names, maxRedirectCookieNames)
+	require.Equal(t, "c0", string(names[0]))
+	require.Equal(t, "c1", string(names[1]))
+
+	name[1] = '9'
+	require.Equal(t, "c0", string(names[0]), "the list keeps a copy")
+
+	require.NotPanics(t, func() { (*cookieNames)(nil).add(name) })
 }
 
 // Test_CookieJar_ResponseCookieRules covers what RFC 6265bis Section 5.7 asks of

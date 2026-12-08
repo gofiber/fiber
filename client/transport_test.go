@@ -53,6 +53,7 @@ type stubRedirectCall struct {
 	err      error
 	status   *int
 	location *string
+	cookies  []string // the Set-Cookie lines of the answer
 }
 
 type stubRedirectClient struct {
@@ -82,6 +83,9 @@ func (s *stubRedirectClient) Do(req *fasthttp.Request, resp *fasthttp.Response) 
 	if call.location != nil {
 		resp.Header.Set("Location", *call.location)
 	}
+	for _, cookie := range call.cookies {
+		resp.Header.Add(fasthttp.HeaderSetCookie, cookie)
+	}
 	return call.err
 }
 
@@ -94,6 +98,11 @@ func clientTestCRedirectStub(status int, location string) *stubRedirectClient {
 		{status: new(status), location: new(location)},
 		{status: new(fasthttp.StatusOK)},
 	}}
+}
+
+// clientTestCFoundWith returns the call that answers with a 302 to location and the Set-Cookie lines.
+func clientTestCFoundWith(location string, setCookies ...string) stubRedirectCall {
+	return stubRedirectCall{status: new(fasthttp.StatusFound), location: new(location), cookies: setCookies}
 }
 
 // clientTestCFound returns the calls that answer each of locations with a 302 to it.
