@@ -110,6 +110,11 @@ const maxStatusCode = 599
 // returned. A response that is not final, or whose status is past 599 (RFC 9110 §15), is
 // refused the same way, whatever the policy, as is a 2xx when connect says that it answers a
 // CONNECT request.
+//
+// The HTTP version of the upstream's status line is dropped, so that the response goes out in the
+// proxy's own: an intermediary MUST send its own HTTP-version in what it forwards (RFC 9112 §2.3).
+// Under the status line of an HTTP/1.0 upstream the client took the connection for closed and
+// read a body the proxy sends chunked as it stood.
 func sanitizeUpstreamResponse(res *fasthttp.Response, connect bool, policy SecurityPolicy, except ...string) error { //nolint:revive // flag-parameter: connect is the method of the request answered
 	// fasthttp hands over a 101 and a status below 100 as the result. The proxy does not tunnel, and a front end
 	// that starts relaying bytes on a 101 would hand its client a raw connection to this server. A 2xx to CONNECT
@@ -124,6 +129,7 @@ func sanitizeUpstreamResponse(res *fasthttp.Response, connect bool, policy Secur
 		resetUpstreamResponse(res)
 		return fiber.ErrBadGateway
 	}
+	res.Header.SetProtocol(nil)
 	return nil
 }
 

@@ -2199,6 +2199,8 @@ An upstream response that fails once its header section has been read, with a bo
 
 `DoRedirects` adds a bare `no-store`, `private` or `no-cache` and the `Vary` names of each redirect it follows to the response the chain ends with. No other directive is carried, `max-age` included.
 
+The response of an upstream goes out in the proxy's own HTTP version. The status line used to carry the version the upstream answered in, which an intermediary must not forward ([RFC 9112, Section 2.3](https://www.rfc-editor.org/rfc/rfc9112#section-2.3)): behind an `HTTP/1.0` upstream a client took every response for the last on its connection, and one that streams read the chunk sizes of a body the proxy sent chunked as part of it. `c.Response().Header.Protocol()` now reads `HTTP/1.1` in `ModifyResponse` and after `Do`, `Forward` and `DoRedirects`.
+
 ### Recover
 
 The Recover middleware allows customizing the error it returns. Set a `PanicHandler` in its `Config` to change the default behavior.
