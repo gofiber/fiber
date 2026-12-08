@@ -3185,7 +3185,7 @@ app.Get("/", func(c fiber.Ctx) error {
 ```
 
 :::caution
-Web browsers and other compliant clients will only clear the cookie if the given options are identical to those when creating the cookie, excluding `Expires` and `MaxAge`. `ClearCookie` will not set these values for you - a technique similar to the one shown below should be used to ensure your cookie is deleted.
+A client keeps a cookie under its name, `Domain` and `Path`, and expires it only for a `Set-Cookie` that names the same three ([RFC 6265 §5.3](https://www.rfc-editor.org/rfc/rfc6265#section-5.3)). `ClearCookie` sends `Path=/`, the path [`Cookie`](#cookie) sets when it is given none, and no `Domain`, so it expires a cookie that `Cookie` set without either, whatever the path of the request. For a name with the `__Secure-` or `__Host-` prefix it also sends `Secure`, without which a browser refuses the cookie. A cookie set with another `Path`, or with a `Domain`, is not reached: expire it with `Cookie`, the same two attributes and a past `Expires`, as shown below.
 :::
 
 ```go title="Example"

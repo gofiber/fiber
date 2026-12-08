@@ -23,6 +23,7 @@ import (
 	"mime/multipart"
 	"net"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
 	"os"
@@ -6289,6 +6290,100 @@ func Test_Ctx_ClearCookie_AllNames(t *testing.T) {
 		got = append(got, strings.SplitN(string(line), ";", 2)[0])
 	}
 	require.ElementsMatch(t, []string{"kept=v", "a=", "b="}, got)
+}
+
+// A client replaces a cookie only with one of the same name, domain and path (RFC 6265 Section 5.3), and Cookie
+// sets Path=/ when it is given none. A name with the __Secure- or __Host- prefix is taken only with Secure.
+func Test_Ctx_ClearCookie_Attributes(t *testing.T) {
+	t.Parallel()
+	const expired = "=; expires=Tue, 10 Nov 2009 23:00:00 GMT; path=/"
+	for _, tc := range []struct {
+		name, cookie string
+		names, want  []string
+	}{
+		{"named", "john=doe", []string{"john"}, []string{"john" + expired}},
+		{"several", "", []string{"a", "b"}, []string{"a" + expired, "b" + expired}},
+		{"all", "a=1; b=2", nil, []string{"a" + expired, "b" + expired}},
+		{"__Host- prefix", "", []string{"__Host-sid"}, []string{"__Host-sid" + expired + "; secure"}},
+		{"__Secure- prefix in another case", "", []string{"__secure-sid"}, []string{"__secure-sid" + expired + "; secure"}},
+		{"all, with a prefix", "__Host-sid=1; a=2", nil, []string{"__Host-sid" + expired + "; secure", "a" + expired}},
+		{"a prefix further in is none", "", []string{"x__Host-sid"}, []string{"x__Host-sid" + expired}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c := apptest.Ctx(t, New())
+			if tc.cookie != "" {
+				c.Request().Header.Set(HeaderCookie, tc.cookie)
+			}
+
+			c.ClearCookie(tc.names...)
+			var got []string
+			for _, line := range c.Response().Header.PeekAll(HeaderSetCookie) {
+				got = append(got, string(line))
+			}
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+// What Cookie sets, ClearCookie expires, from whatever path the request is for: a client that follows RFC 6265 files
+// a cookie sent without a Path under the directory of the request path (Section 5.1.4).
+func Test_Ctx_ClearCookie_ExpiresWhatCookieSets(t *testing.T) {
+	t.Parallel()
+	app := New()
+	app.Get("/login", func(c Ctx) error {
+		c.Cookie(&Cookie{Name: "session", Value: "abc"})
+		c.Cookie(&Cookie{Name: "theme", Value: "dark"})
+		return nil
+	})
+	app.Get("/account/settings/logout", func(c Ctx) error {
+		c.ClearCookie("session")
+		return nil
+	})
+	app.Get("/account/settings/reset", func(c Ctx) error {
+		c.ClearCookie()
+		return nil
+	})
+
+	visit := func(t *testing.T, jar http.CookieJar, target string) {
+		t.Helper()
+		u, err := url.Parse("http://example.com" + target)
+		require.NoError(t, err)
+		req := apptest.Req(MethodGet, u.String())
+		for _, cookie := range jar.Cookies(u) {
+			req.AddCookie(cookie)
+		}
+		jar.SetCookies(u, apptest.Expect(t, app, req, StatusOK).Cookies())
+	}
+	names := func(t *testing.T, jar http.CookieJar) []string {
+		t.Helper()
+		u, err := url.Parse("http://example.com/account/settings/")
+		require.NoError(t, err)
+		var held []string
+		for _, cookie := range jar.Cookies(u) {
+			held = append(held, cookie.Name)
+		}
+		return held
+	}
+
+	for _, tc := range []struct {
+		name, target string
+		want         []string
+	}{
+		{"named", "/account/settings/logout", []string{"theme"}},
+		{"all", "/account/settings/reset", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			jar, err := cookiejar.New(nil)
+			require.NoError(t, err)
+
+			visit(t, jar, "/login")
+			require.ElementsMatch(t, []string{"session", "theme"}, names(t, jar))
+			visit(t, jar, tc.target)
+			require.ElementsMatch(t, tc.want, names(t, jar))
+		})
+	}
 }
 
 // ctxTestBCtxGoSource returns the content of ctx.go, the file the SendFile and

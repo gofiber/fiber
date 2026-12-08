@@ -919,6 +919,15 @@ resolve to the **request**; use `c.Res().Get()`, `c.Res().GetHeaders()`, `c.Res(
   put a malformed line on the wire that clients refuse, and `c.Status(0)` or a negative code put `200 OK` there. They
   now answer `500 Internal Server Error` and log the code. `SendStatus`, `Redirect().Status` and an error built with
   `fiber.NewError` go through `Status`, so they follow. Codes from `600` to `999` are still sent as given.
+- **ClearCookie()**: The expiring cookie now carries `Path=/`, the path `Cookie` sets when it is given none. A client
+  keeps a cookie under its name, domain and path and expires it only for a `Set-Cookie` that names the same three
+  ([RFC 6265, Section 5.3](https://www.rfc-editor.org/rfc/rfc6265#section-5.3)); sent without a `Path`, the expiring
+  cookie stood for the directory of the request path
+  ([Section 5.1.4](https://www.rfc-editor.org/rfc/rfc6265#section-5.1.4)), so `c.ClearCookie("session")` in a handler
+  for `/account/logout` left the `Path=/` cookie in the browser. For a name with the `__Secure-` or `__Host-` prefix it
+  also carries `Secure`, without which a browser refuses it. A cookie set with a `Path` other than `/`, which
+  `ClearCookie` used to expire only from a request in that directory, is expired with `Cookie`, that `Path` and a past
+  `Expires`, as one set with a `Domain` always had to be.
 - **Cookie()**: A value with a space or a comma is now written in double quotes, as `net/http` does, because neither is
   a `cookie-octet` ([RFC 6265, Section 4.1.1](https://www.rfc-editor.org/rfc/rfc6265#section-4.1.1)).
   `c.Cookie(&fiber.Cookie{Name: "n", Value: "hello world"})` used to send `n=hello world` and sends `n="hello world"`

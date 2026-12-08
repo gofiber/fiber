@@ -335,17 +335,29 @@ func (r *DefaultRes) Attachment(filename ...string) {
 
 // ClearCookie expires a specific cookie by key on the client side.
 // If no key is provided it expires all cookies that came with the request.
+//
+// A client keeps a cookie under its name, domain and path, and replaces it only with one of the same three
+// (RFC 6265 Section 5.3). The expiring cookie carries Path=/, the path Cookie sets when it is given none; without
+// a Path attribute it would stand for the directory of the request path (Section 5.1.4) and leave that cookie in
+// place. To expire a cookie set with another Path, or with a Domain, call Cookie with both and a past Expires.
 func (r *DefaultRes) ClearCookie(key ...string) {
 	request := &r.c.fasthttp.Request
 	response := &r.c.fasthttp.Response
+	cookie := fasthttp.AcquireCookie()
+	defer fasthttp.ReleaseCookie(cookie)
+	cookie.SetExpire(fasthttp.CookieExpireDelete)
+	cookie.SetPath("/")
 	if len(key) > 0 {
 		for i := range key {
-			response.Header.DelClientCookie(key[i])
+			response.Header.DelCookie(key[i])
+			cookie.SetKey(key[i])
+			cookie.SetSecure(cookieNameAsksSecure(key[i]))
+			response.Header.SetCookie(cookie)
 		}
 		return
 	}
-	// DelClientCookie scans every response cookie, the expired ones it added
-	// included, so one call per request cookie was quadratic.
+	// A delete per request cookie scans every response cookie, the expired ones
+	// added here included, so the names are collected first.
 	n := 0
 	for range request.Header.Cookies() {
 		n++
@@ -355,17 +367,22 @@ func (r *DefaultRes) ClearCookie(key ...string) {
 		names[utils.UnsafeString(k)] = struct{}{}
 		response.Header.DelCookieBytes(k)
 	}
-	cookie := fasthttp.AcquireCookie()
-	cookie.SetExpire(fasthttp.CookieExpireDelete)
 	for k := range request.Header.Cookies() {
 		if _, ok := names[utils.UnsafeString(k)]; !ok {
 			continue // a repeated name, already expired
 		}
 		delete(names, utils.UnsafeString(k))
 		cookie.SetKeyBytes(k)
+		cookie.SetSecure(cookieNameAsksSecure(utils.UnsafeString(k)))
 		response.Header.AddBytesV(HeaderSetCookie, cookie.Cookie())
 	}
-	fasthttp.ReleaseCookie(cookie)
+}
+
+// cookieNameAsksSecure reports whether name carries the __Secure- or __Host- prefix. A client takes a cookie of such
+// a name, the one that expires it included, only with the Secure attribute; __Host- also asks for Path=/ and no
+// Domain (RFC 6265bis Section 4.1.3). The prefixes match case-insensitively.
+func cookieNameAsksSecure(name string) bool {
+	return utils.HasPrefixFold(name, "__Secure-") || utils.HasPrefixFold(name, "__Host-")
 }
 
 // RequestCtx returns *fasthttp.RequestCtx that carries a deadline
