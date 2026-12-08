@@ -316,7 +316,12 @@ func contentDispositionAttachment(fname string) string {
 // Server are replaced, and Transfer-Encoding and Date are ignored because fasthttp
 // writes them itself. Set-Cookie is slotted too but does append, though Cookie
 // builds that field value for you. Trailer accumulates, extending the announced set.
+// A key that is not a token is logged and not added; see Set.
 func (r *DefaultRes) Add(key, val string) {
+	if !fieldname.IsToken(utils.UnsafeBytes(key)) {
+		invalidFieldName(key)
+		return
+	}
 	r.c.fasthttp.Response.Header.Add(key, val)
 }
 
@@ -1624,6 +1629,10 @@ func (r *DefaultRes) SendStreamWriter(streamWriter func(*bufio.Writer)) error {
 }
 
 // Set sets the response's HTTP header field to the specified key, value.
+// A field name is a token (RFC 9110 Section 5.1), so a key that is not one, such
+// as an empty key or one that holds a space, a colon or a non-ASCII byte, names
+// no field: the line fasthttp would write under it is malformed. Such a key is
+// logged and not set, as Add and Append leave it.
 func (r *DefaultRes) Set(key, val string) {
 	// Content-Type, which every error response and most handlers set, goes
 	// straight to its dedicated slot. SetCanonical ends up in the same setter,
@@ -1642,6 +1651,11 @@ func (r *DefaultRes) Set(key, val string) {
 	// Test_Res_Set_MatchesHeaderSet keeps the two paths storing it alike.
 	if fieldname.IsCanonical(key) {
 		r.setCanonical(key, val)
+		return
+	}
+	// A canonical key is a token, so only the other spellings are left to check.
+	if !fieldname.IsToken(utils.UnsafeBytes(key)) {
+		invalidFieldName(key)
 		return
 	}
 	r.c.fasthttp.Response.Header.Set(key, val)

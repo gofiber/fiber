@@ -1188,6 +1188,14 @@ func invalidStatus(status int) int {
 	return StatusInternalServerError
 }
 
+// invalidFieldName logs the key of a response header that Set, Add and Append leave unset because it is not a
+// field name. It stays out of line so that the setters stay small.
+//
+//go:noinline
+func invalidFieldName(key string) {
+	log.Errorf("fiber: %q is not a header field name (RFC 9110 Section 5.1), the response header is not set", key)
+}
+
 // IsMethodSafe reports whether the HTTP method is considered safe.
 // See https://datatracker.ietf.org/doc/html/rfc9110#section-9.2.1
 func IsMethodSafe(m string) bool {

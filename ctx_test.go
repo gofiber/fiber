@@ -8662,6 +8662,75 @@ func Test_Ctx_Set(t *testing.T) {
 	require.Equal(t, "1337", string(c.Response().Header.Peek("x-3")))
 }
 
+// A field name is a token (RFC 9110 Section 5.1): under any other key fasthttp writes a line that is no field line,
+// such as "X Foo: 1", or ": 1" for an empty one.
+func Test_Res_InvalidFieldName(t *testing.T) {
+	t.Parallel()
+	setters := []struct {
+		set  func(c Ctx, key string)
+		name string
+	}{
+		{name: "Set", set: func(c Ctx, key string) { c.Set(key, "value") }},
+		{name: "Add", set: func(c Ctx, key string) { c.Res().Add(key, "value") }},
+		{name: "Append", set: func(c Ctx, key string) { c.Append(key, "value") }},
+	}
+	for _, setter := range setters {
+		for _, key := range []string{
+			"", " ", "X Foo", "X-Foo ", " X-Foo", "X-Foo:", "X-Foo: bar", "X\tFoo", "X-Foo\r\nX-Injected", "X(Foo)", "X@Foo",
+			"X-Foo/1", "X\x00Foo", "X\x7fFoo", "Or\u00edgin", "Content Type", // cspell:disable-line
+		} {
+			t.Run(setter.name+"/refused/"+strconv.Quote(key), func(t *testing.T) {
+				t.Parallel()
+				for _, normalizing := range []bool{true, false} {
+					app := New(Config{DisableHeaderNormalizing: !normalizing})
+					app.Get("/", func(c Ctx) error {
+						setter.set(c, key)
+						return c.SendString("ok")
+					})
+
+					resp := apptest.ExpectBody(t, app, "/", StatusOK, "ok")
+					for name, values := range resp.Header {
+						require.NotContains(t, values, "value", "normalizing=%v: sent as %q", normalizing, name)
+					}
+				}
+			})
+		}
+		// Every spelling of a token is a field name, the bytes outside letters, digits and "-" included.
+		for _, key := range []string{"X-Foo", "x-foo", "X-FOO", "ETag", "X_Foo", "X.Foo", "X!#$%&'*+-.^_`|~0"} {
+			t.Run(setter.name+"/kept/"+key, func(t *testing.T) {
+				t.Parallel()
+				c := apptest.Ctx(t, New())
+
+				setter.set(c, key)
+				require.Equal(t, "value", string(c.Response().Header.Peek(key)))
+			})
+		}
+	}
+}
+
+// conventions:ignore parallel: swaps the package-global logger output
+func Test_Res_InvalidFieldName_Logged(t *testing.T) {
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	c := apptest.Ctx(t, New())
+
+	c.Set("X-Foo", "value")
+	c.Res().Add("x-foo", "value")
+	c.Append("X_Foo", "value")
+	require.Empty(t, logged.String())
+
+	for _, set := range []func(){
+		func() { c.Set("X Foo\r\n", "value") },
+		func() { c.Res().Add("X Foo\r\n", "value") },
+		func() { c.Append("X Foo\r\n", "value") },
+	} {
+		logged.Reset()
+		set()
+		require.Contains(t, logged.String(), `"X Foo\r\n" is not a header field name`)
+	}
+}
+
 func Test_Ctx_Set_Splitter(t *testing.T) {
 	t.Parallel()
 	c := apptest.Ctx(t, New())
@@ -10717,7 +10786,10 @@ func Test_Res_Set_MatchesHeaderSet(t *testing.T) {
 						c.Response().Header.Set("x-upstream-id", "stale")
 						var want fasthttp.ResponseHeader
 						c.Response().Header.CopyTo(&want)
-						want.Set(key, val)
+						// A key that is no field name is not set; see Test_Res_InvalidFieldName.
+						if fieldname.IsToken([]byte(key)) {
+							want.Set(key, val)
+						}
 						c.Set(key, val)
 						require.Equal(t, serverDate.ReplaceAllString(want.String(), ""),
 							serverDate.ReplaceAllString(c.Response().Header.String(), ""),

@@ -909,6 +909,11 @@ resolve to the **request**; use `c.Res().Get()`, `c.Res().GetHeaders()`, `c.Res(
   for `Accept-Encoding: gzip`, where it answered `""`. An unlisted `identity` ranks below every coding the header does
   list. A header that is present but empty now accepts only `identity`; it used to read as absent, which accepts the
   first offer.
+- **Set(), Add() and Append()**: A response header whose name is not a token
+  ([RFC 9110, Section 5.1](https://www.rfc-editor.org/rfc/rfc9110#section-5.1)) is no longer sent. `c.Set("X Foo", "1")`
+  used to put `X Foo: 1` on the wire, an empty name `: 1`, and `c.Set("X-Foo:", "1")` a field named `X-Foo` with the
+  value `: 1`, lines that a recipient refuses or reads as something else. Such a name is now logged as an error and
+  the header is left unset. Every spelling of a valid name is sent as before.
 - **Status(), with `205`**: A `205 Reset Content` response never carries content, which a server must not generate for
   it ([RFC 9110, Section 15.3.6](https://www.rfc-editor.org/rfc/rfc9110#section-15.3.6)).
   `c.Status(fiber.StatusResetContent).SendString("done")` used to send the body. It is now dropped once the handlers

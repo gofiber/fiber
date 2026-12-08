@@ -4256,6 +4256,10 @@ app.Get("/", func(c fiber.Ctx) error {
 
 Sets the response’s HTTP header field to the specified `key`, `value`.
 
+:::caution
+A field name is a token ([RFC 9110 §5.1](https://www.rfc-editor.org/rfc/rfc9110#section-5.1)): letters, digits and ``!#$%&'*+-.^_`|~``. A `key` that is not one, such as an empty key or one with a space, a colon or a non-ASCII character, names no field, and a line written under it would make the response malformed. `Set` logs such a key and leaves the header unset, and so do [`Add`](#add) and [`Append`](#append).
+:::
+
 ```go title="Signature"
 func (c fiber.Ctx) Set(key, val string)
 func (r fiber.Res) Set(key, val string)
