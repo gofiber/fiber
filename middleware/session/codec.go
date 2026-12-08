@@ -466,6 +466,10 @@ func tooDeepContainer(rv reflect.Value, ifaces, depth int) bool {
 }
 
 func (gobFormat) encode(values map[any]any) ([]byte, error) {
+	// A session of plain values, which most are, is written without encoding/gob.
+	if encoded, ok := encodePlainGob(values); ok {
+		return encoded, nil
+	}
 	if nestedTooDeep(values) {
 		return nil, fmt.Errorf("failed to encode session data: %w", errNestedTooDeep)
 	}
