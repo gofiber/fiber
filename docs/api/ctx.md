@@ -4282,6 +4282,10 @@ This method is **chainable**.
 A status line carries three digits ([RFC 9112 §4](https://www.rfc-editor.org/rfc/rfc9112#section-4)), so a code below `100` or above `999` cannot be sent: `99` and `1000` would be malformed status lines that clients refuse, and `0` or a negative number would go out as `200 OK`, reporting a failure as a success. `Status` answers `500 Internal Server Error` for such a code and logs it, which also covers [`SendStatus`](#sendstatus), `Redirect().Status` and an error created with `fiber.NewError`. Codes from `600` to `999` are sent as given, although [RFC 9110 §15](https://www.rfc-editor.org/rfc/rfc9110#section-15) defines only `100` to `599` and clients treat the rest as a `5xx`.
 :::
 
+:::info 205 Reset Content
+A `205` has no content ([RFC 9110 §15.3.6](https://www.rfc-editor.org/rfc/rfc9110#section-15.3.6)), so the body a handler wrote for one is dropped once the handlers have returned, and the response goes out with `Content-Length: 0`; a stream is closed unread. `c.Status(fiber.StatusResetContent).SendString("done")` therefore sends what `c.SendStatus(fiber.StatusResetContent)` does. The body of a `1xx`, `204` or `304` is left off as the response is written.
+:::
+
 ```go title="Signature"
 func (c fiber.Ctx) Status(status int) fiber.Ctx
 func (r fiber.Res) Status(status int) fiber.Ctx

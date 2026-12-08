@@ -8383,6 +8383,91 @@ func Test_Ctx_SendStatusNoBodyResponses(t *testing.T) {
 	}
 }
 
+// A 205 has no content (RFC 9110 Section 15.3.6), however the handler came to send one: fasthttp leaves the content
+// off a 1xx, 204 or 304 it writes, and writes that of a 205.
+func Test_Ctx_ResetContent_NoContent(t *testing.T) {
+	t.Parallel()
+	handlers := []struct {
+		handler Handler
+		name    string
+	}{
+		{name: "string", handler: func(c Ctx) error { return c.Status(StatusResetContent).SendString("content") }},
+		{name: "json", handler: func(c Ctx) error { return c.Status(StatusResetContent).JSON(Map{"a": 1}) }},
+		{name: "status after the body", handler: func(c Ctx) error {
+			require.NoError(t, c.SendString("content"))
+			c.Status(StatusResetContent)
+			return nil
+		}},
+		{name: "declared length", handler: func(c Ctx) error {
+			c.Set(HeaderContentLength, "7")
+			return c.Status(StatusResetContent).SendString("content")
+		}},
+		{name: "stream", handler: func(c Ctx) error { return c.Status(StatusResetContent).SendStream(strings.NewReader("content")) }},
+		{name: "sized stream", handler: func(c Ctx) error { return c.Status(StatusResetContent).SendStream(strings.NewReader("content"), 7) }},
+		{name: "stream writer", handler: func(c Ctx) error {
+			return c.Status(StatusResetContent).SendStreamWriter(func(w *bufio.Writer) { _, _ = w.WriteString("content") }) //nolint:errcheck // never runs
+		}},
+		{name: "error", handler: func(Ctx) error { return NewError(StatusResetContent, "content") }},
+	}
+	for _, ctx := range []struct {
+		app  func(...Config) *App
+		name string
+	}{{name: "default ctx", app: New}, {name: "custom ctx", app: ctxTestACustomApp}} {
+		for _, tc := range handlers {
+			t.Run(ctx.name+"/"+tc.name, func(t *testing.T) {
+				t.Parallel()
+				app := ctx.app()
+				app.Get("/", tc.handler)
+
+				resp := apptest.ExpectBody(t, app, "/", StatusResetContent, "")
+				require.Equal(t, []string{"0"}, resp.Header.Values(HeaderContentLength))
+				require.Empty(t, resp.TransferEncoding)
+			})
+		}
+	}
+
+	t.Run("a stream is closed unread", func(t *testing.T) {
+		t.Parallel()
+		app := New()
+		reader, writer := io.Pipe()
+		app.Get("/", func(c Ctx) error { return c.Status(StatusResetContent).SendStream(reader) })
+
+		apptest.ExpectBody(t, app, "/", StatusResetContent, "")
+		_, err := writer.Write([]byte("content"))
+		require.ErrorIs(t, err, io.ErrClosedPipe)
+	})
+
+	t.Run("any other status keeps its content", func(t *testing.T) {
+		t.Parallel()
+		app := New()
+		app.Get("/", func(c Ctx) error { return c.Status(StatusAccepted).SendString("content") })
+
+		apptest.ExpectBody(t, app, "/", StatusAccepted, "content")
+	})
+}
+
+// End writes the response itself, before the request handler would drop the content of a 205.
+func Test_Ctx_End_ResetContent(t *testing.T) {
+	t.Parallel()
+	app := New()
+	app.Get("/", func(c Ctx) error {
+		require.NoError(t, c.Status(StatusResetContent).SendString("content"))
+		return c.End()
+	})
+	ln := apptest.Serve(t, app, ListenConfig{DisableStartupMessage: true})
+
+	conn := apptest.Dial(t, ln)
+	_, err := conn.Write([]byte("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"))
+	require.NoError(t, err)
+	raw, err := io.ReadAll(conn)
+	require.NoError(t, err)
+	head, body, found := strings.Cut(string(raw), "\r\n\r\n")
+	require.True(t, found)
+	require.True(t, strings.HasPrefix(head, "HTTP/1.1 205 "), head)
+	require.Contains(t, head, "Content-Length: 0\r\n")
+	require.Empty(t, body)
+}
+
 func Test_Ctx_SendString(t *testing.T) {
 	t.Parallel()
 	c := apptest.Ctx(t, New())

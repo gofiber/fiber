@@ -1783,6 +1783,10 @@ func (r *DefaultRes) End() error {
 	if r.c.sentHead || ctx.Request.Header.IsHead() {
 		ctx.Response.SkipBody = true
 	}
+	// The request handler drops the content of a 205 only after the handler returns as well.
+	if ctx.Response.StatusCode() == StatusResetContent {
+		dropResetContent(&ctx.Response)
+	}
 	ctx.Response.SetConnectionClose()
 
 	// fasthttp arms the write deadline of a request only after its handler returns, so the one on
