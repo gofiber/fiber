@@ -141,7 +141,7 @@ app.Get("/assets*", static.New("./dist", static.Config{
 }))
 ```
 
-With `Compress`, a file that has a compressed copy next to it under the suffix of the requested encoding, such as `app.js.gz` for `app.js`, is served from that copy instead of being compressed again. Only a missing copy is compressed and written next to the file.
+With `Compress`, a file that has a compressed copy next to it under the suffix of the requested encoding, such as `app.js.gz` for `app.js`, is served from that copy instead of being compressed again. Only a missing copy is compressed and written next to the file. Every `200`, `206` and `304` for a file then carries `Vary: Accept-Encoding`, whether this client got the file compressed, as stored, or a part of it, which `ByteRange` cuts from the stored file ([RFC 9110 §15.3.7](https://www.rfc-editor.org/rfc/rfc9110#section-15.3.7)), so a cache keeps the answers apart.
 
 - The suffixes are set on the app with `CompressedFileSuffixes`, not on the middleware. Only the `gzip`, `br` and `zstd` keys are allowed; entries you leave out or set to `""` fall back to Fiber's defaults (`.fiber.gz`, `.fiber.br`, `.fiber.zst`). Any other key, a suffix that is only whitespace or contains a path separator or `..`, or two suffixes that are equal case-insensitively make `fiber.New` panic.
 - A copy whose original was modified a second or more after it counts as stale and is overwritten with a new one, so compress the files after the build writes them.

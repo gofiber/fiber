@@ -492,6 +492,15 @@ func New(root string, cfg ...Config) fiber.Handler {
 		status := fctx.Response.StatusCode()
 
 		if status != fiber.StatusNotFound && status != fiber.StatusForbidden {
+			// A file that goes out compressed to the clients that take it is selected by Accept-Encoding whatever this
+			// one got. The file server says so only on a compressed body: not on the file as stored, and not on a
+			// part of it, which it cuts from the stored file alone, though a 206 has to carry the Vary that the 200
+			// to the same request would (RFC 9110 §15.3.7). Without it a cache hands the answer to a client that
+			// asked for another one (§12.5.5).
+			if config.Compress && (status == fiber.StatusOK || status == fiber.StatusPartialContent || status == fiber.StatusNotModified) {
+				c.Vary(fiber.HeaderAcceptEncoding)
+			}
+
 			// Only a served file is an attachment; the header must not leak onto a
 			// miss, a redirect, or an error such as 416.
 			if config.Download && status >= fiber.StatusOK && status < fiber.StatusMultipleChoices {

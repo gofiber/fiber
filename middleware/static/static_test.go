@@ -2017,6 +2017,46 @@ func Test_Static_FutureModificationTime(t *testing.T) {
 	apptest.ExpectBody(t, app, apptest.Req(fiber.MethodGet, "/f.txt", ahead), fiber.StatusOK, "third")
 }
 
+// Test_Static_CompressVaries pins that every answer for a file that is sent compressed to some clients says that it
+// was selected by Accept-Encoding, the part of the file a range request gets from the file as it is stored included:
+// a 206 carries the Vary that the 200 to the same request would (RFC 9110 Sections 12.5.5 and 15.3.7).
+func Test_Static_CompressVaries(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	content := strings.Repeat("compressible ", 1000)
+	require.NoError(t, os.WriteFile(filepath.Join(root, "app.js"), []byte(content), 0o600))
+	gzipped := apptest.WithHeader(fiber.HeaderAcceptEncoding, "gzip")
+	ranged := apptest.WithHeader(fiber.HeaderRange, "bytes=0-9")
+
+	for _, tc := range []struct {
+		name     string
+		vary     string
+		encoding string
+		opts     []apptest.Option
+		config   Config
+		status   int
+	}{
+		{name: "compressed", config: Config{Compress: true}, opts: []apptest.Option{gzipped}, status: 200, vary: fiber.HeaderAcceptEncoding, encoding: "gzip"},
+		{name: "as stored", config: Config{Compress: true}, status: 200, vary: fiber.HeaderAcceptEncoding},
+		{
+			name: "a part, as stored", config: Config{Compress: true, ByteRange: true}, opts: []apptest.Option{gzipped, ranged},
+			status: 206, vary: fiber.HeaderAcceptEncoding,
+		},
+		{name: "never compressed", status: 200, opts: []apptest.Option{gzipped}},
+		{name: "a part, never compressed", config: Config{ByteRange: true}, opts: []apptest.Option{gzipped, ranged}, status: 206},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Use(New(root, tc.config))
+
+			resp := apptest.Expect(t, app, apptest.Req(fiber.MethodGet, "/app.js", tc.opts...), tc.status)
+			require.Equal(t, tc.vary, resp.Header.Get(fiber.HeaderVary))
+			require.Equal(t, tc.encoding, resp.Header.Get(fiber.HeaderContentEncoding))
+		})
+	}
+}
+
 func Test_Static_NotModifiedKeepsHeaders(t *testing.T) {
 	t.Parallel()
 	const private = "private, no-store"

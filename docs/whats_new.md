@@ -984,6 +984,12 @@ resolve to the **request**; use `c.Res().Get()`, `c.Res().GetHeaders()`, `c.Res(
   version written before that date came. Until the clock passes the file's own time, a request with
   `If-Modified-Since` is answered with the file, and an `If-Modified-Since` that is itself later than the current
   time, which a client can hold from a response sent before, is taken for no condition.
+- **SendFile() and the static middleware, with `Compress`**: Every `200`, `206` and `304` for a file carries
+  `Vary: Accept-Encoding`. The file server sent it only with a compressed body, so the file as stored, sent to a
+  client that takes no coding, and a part of it, which `ByteRange` cuts from the stored file, went out without it,
+  though a `206` has to carry the `Vary` of the `200` to the same request
+  ([RFC 9110, Section 15.3.7](https://www.rfc-editor.org/rfc/rfc9110#section-15.3.7)): a cache could hand them to a
+  client that had asked for, and would have got, the compressed file.
 - **Static middleware, with `StrictRouting`**: The `Location` of the redirect to a directory's spelling with the slash
   is always a path on the host that was asked. One that starts with `//`, as a request served outside a route or under
   a route whose prefix starts with `//` can, is written behind `/.` (`/.//name/`); it used to name another host.

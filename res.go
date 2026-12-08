@@ -1606,6 +1606,14 @@ func (r *DefaultRes) SendFile(file string, config ...SendFile) error {
 		return ErrNotFound
 	}
 
+	// A file that goes out compressed to the clients that take it is selected by Accept-Encoding whatever this one
+	// got. The file server says so only on a compressed body: not on the file as stored, and not on a part of it,
+	// which it cuts from the stored file alone, though a 206 has to carry the Vary that the 200 to the same request
+	// would (RFC 9110 §15.3.7). Without it a cache hands the answer to a client that asked for another one (§12.5.5).
+	if cfg.Compress && (fsStatus == StatusOK || fsStatus == StatusPartialContent || fsStatus == StatusNotModified) {
+		r.Vary(HeaderAcceptEncoding)
+	}
+
 	// A status set before SendFile replaces the file server's 200; a 206, 304 or 416 describes the body sent.
 	if status != StatusOK && fsStatus == StatusOK {
 		r.Status(status)

@@ -7382,6 +7382,45 @@ func Test_SendFile_FutureModificationTime(t *testing.T) {
 	require.False(t, at.After(time.Now()), "%s is later than now", sent)
 }
 
+// A file that SendFile compresses for the clients that take it is selected by Accept-Encoding in every answer, a
+// part cut from the stored file included (RFC 9110 Sections 12.5.5 and 15.3.7).
+func Test_SendFile_CompressVaries(t *testing.T) {
+	t.Parallel()
+	fixture := filepath.Join(t.TempDir(), "app.js")
+	require.NoError(t, os.WriteFile(fixture, []byte(strings.Repeat("compressible ", 1000)), 0o600))
+
+	for _, tc := range []struct {
+		name     string
+		vary     string
+		encoding string
+		fields   []string
+		config   SendFile
+		status   int
+	}{
+		{name: "compressed", config: SendFile{Compress: true}, fields: []string{HeaderAcceptEncoding, "gzip"}, status: 200, vary: HeaderAcceptEncoding, encoding: "gzip"},
+		{name: "as stored", config: SendFile{Compress: true}, status: 200, vary: HeaderAcceptEncoding},
+		{
+			name: "a part, as stored", config: SendFile{Compress: true, ByteRange: true},
+			fields: []string{HeaderAcceptEncoding, "gzip", HeaderRange, "bytes=0-9"}, status: 206, vary: HeaderAcceptEncoding,
+		},
+		{name: "never compressed", fields: []string{HeaderAcceptEncoding, "gzip"}, status: 200},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := New()
+			app.Get("/", func(c Ctx) error { return c.SendFile(fixture, tc.config) })
+
+			req := apptest.Req(MethodGet, "/")
+			for i := 0; i < len(tc.fields); i += 2 {
+				req.Header.Set(tc.fields[i], tc.fields[i+1])
+			}
+			resp := apptest.Expect(t, app, req, tc.status)
+			require.Equal(t, tc.vary, resp.Header.Get(HeaderVary))
+			require.Equal(t, tc.encoding, resp.Header.Get(HeaderContentEncoding))
+		})
+	}
+}
+
 func Test_SendFile_NotModifiedKeepsHeaders(t *testing.T) {
 	t.Parallel()
 	const private = "private, no-store"
