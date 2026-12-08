@@ -53,11 +53,14 @@ func setWithinSecond(t *testing.T, store *Storage, key string, val any, ttl time
 	return 0
 }
 
-// expiryOf returns the whole-second expiry stored for key.
+// expiryOf returns the whole-second expiry stored for key, 0 for a key that is not stored.
 func expiryOf(store *Storage, key string) uint32 {
 	store.mu.RLock()
 	defer store.mu.RUnlock()
-	return store.data[key].e
+	if stored, ok := store.data[key]; ok {
+		return stored.e
+	}
+	return 0
 }
 
 func Test_Memory_TTLRoundsUp(t *testing.T) {
@@ -169,4 +172,55 @@ func Test_Memory_DeleteIf(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A key that is stored keeps the copy it was first stored under: a later Set of the key
+// hands over a new value and a new expiry, and nothing of the key it was called with,
+// which the caller may write over once Set returns.
+func Test_Memory_SetKeepsItsOwnKey(t *testing.T) {
+	t.Parallel()
+	store := New()
+	buf := []byte("client-a")
+	key := utils.UnsafeString(buf)
+
+	store.Set(key, 1, 0)
+	now := setWithinSecond(t, store, key, 2, time.Hour)
+	copy(buf, "client-b")
+
+	require.Equal(t, 2, store.Get("client-a"), "the second Set replaced the value")
+	require.Equal(t, now+3600, expiryOf(store, "client-a"), "and the expiry")
+	require.Nil(t, store.Get("client-b"), "the stored key is not the buffer of the caller")
+
+	// A key that was deleted is stored anew, under a copy of its own again.
+	store.Delete("client-a")
+	copy(buf, "client-a")
+	store.Set(key, 3, 0)
+	copy(buf, "client-c")
+	require.Equal(t, 3, store.Get("client-a"))
+	require.Nil(t, store.Get("client-c"))
+}
+
+// A value read before a Set of its key is the value that was stored then.
+func Test_Memory_GetIsNotChangedByALaterSet(t *testing.T) {
+	t.Parallel()
+	store := New()
+	store.Set("key", "first", 0)
+	first := store.Get("key")
+	store.Set("key", "second", 0)
+	require.Equal(t, "first", first)
+	require.Equal(t, "second", store.Get("key"))
+}
+
+// Storing a key again allocates nothing: the rate limiter does it on every request.
+//
+// Intentionally not parallel: testing.AllocsPerRun panics when called from a parallel test.
+func Test_Memory_SetOfAStoredKeyDoesNotAllocate(t *testing.T) {
+	store := New()
+	value := any(new(int))
+	store.Set("203.0.113.7", value, time.Minute)
+
+	allocs := testing.AllocsPerRun(100, func() {
+		store.Set("203.0.113.7", value, time.Minute)
+	})
+	require.Zero(t, allocs)
 }
