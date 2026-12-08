@@ -1799,6 +1799,10 @@ func (app *App) init() *App {
 		app.server.NoDefaultContentType = app.config.DisableDefaultContentType
 		app.server.DisableHeaderNamesNormalizing = app.config.DisableHeaderNormalizing
 		app.server.DisableKeepalive = app.config.DisableKeepalive
+		// A response written while the server shuts down is the last on its connection, and says so: a sender
+		// that intends to close a connection SHOULD send the "close" option (RFC 9112 Section 9.6), without
+		// which the client learns it only when its next request fails.
+		app.server.CloseOnShutdown = true
 		app.server.MaxRequestBodySize = app.config.BodyLimit
 		app.server.NoDefaultServerHeader = app.config.ServerHeader == ""
 		app.server.ReadTimeout = app.config.ReadTimeout

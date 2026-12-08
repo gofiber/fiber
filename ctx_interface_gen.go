@@ -199,6 +199,8 @@ type Ctx interface {
 	// Hijack registers a handler that takes over the connection once the response is
 	// sent, for protocols Fiber does not speak. The connection then closes unless
 	// KeepHijackedConns is set, and the handler must not touch the pooled Ctx.
+	// The handler is not called for a response that closes the connection, as every
+	// response does once the server is shutting down.
 	Hijack(handler fasthttp.HijackHandler)
 	// Hijacked returns true if Hijack has been called on this request, so a later
 	// handler can tell that the connection is already spoken for and leave the

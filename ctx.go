@@ -766,6 +766,8 @@ func (c *DefaultCtx) RemoteAddr() net.Addr {
 // Hijack registers a handler that takes over the connection once the response is
 // sent, for protocols Fiber does not speak. The connection then closes unless
 // KeepHijackedConns is set, and the handler must not touch the pooled Ctx.
+// The handler is not called for a response that closes the connection, as every
+// response does once the server is shutting down.
 func (c *DefaultCtx) Hijack(handler fasthttp.HijackHandler) {
 	c.fasthttp.Hijack(handler)
 }
