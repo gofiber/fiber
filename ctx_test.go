@@ -7366,6 +7366,22 @@ func Test_SendFile_IfMatchAndIfUnmodifiedSince(t *testing.T) {
 	}
 }
 
+// A file dated in the future is sent with the time of the response as its Last-Modified (RFC 9110 Section 8.8.2.1).
+func Test_SendFile_FutureModificationTime(t *testing.T) {
+	t.Parallel()
+	fixture := byteRangeFixture(t)
+	start := time.Now().Truncate(time.Second)
+	require.NoError(t, os.Chtimes(fixture, time.Time{}, start.Add(48*time.Hour)))
+	app := New()
+	app.Get("/", func(c Ctx) error { return c.SendFile(fixture, SendFile{CacheDuration: -1}) })
+
+	sent := apptest.ExpectBody(t, app, "/", StatusOK, byteRangeContent).Header.Get(HeaderLastModified)
+	at, err := http.ParseTime(sent)
+	require.NoError(t, err)
+	require.False(t, at.Before(start), "%s is before the response", sent)
+	require.False(t, at.After(time.Now()), "%s is later than now", sent)
+}
+
 func Test_SendFile_NotModifiedKeepsHeaders(t *testing.T) {
 	t.Parallel()
 	const private = "private, no-store"

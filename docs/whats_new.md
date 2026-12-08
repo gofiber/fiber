@@ -973,6 +973,15 @@ resolve to the **request**; use `c.Res().Get()`, `c.Res().GetHeaders()`, `c.Res(
   ([Section 13.2.2](https://www.rfc-editor.org/rfc/rfc9110#section-13.2.2)), and the `412` has no content and keeps the
   header fields set ahead. Behind the [etag](./middleware/etag.md) middleware the file is sent whole for a request
   with `If-Match`, and that middleware judges the tag it makes of it.
+- **SendFile() and the static middleware, with a file dated in the future**: A file whose modification time is later
+  than the server's clock is sent with the time of the response as its `Last-Modified`, which an origin server must
+  not generate later than `Date`
+  ([RFC 9110, Section 8.8.2.1](https://www.rfc-editor.org/rfc/rfc9110#section-8.8.2.1)). The time of the file system
+  went out as it was, so a file extracted with the dates of another machine, or written while the clock was ahead,
+  carried a `Last-Modified` in the future, and a client that held it was answered `304 Not Modified` for every
+  version written before that date came. Until the clock passes the file's own time, a request with
+  `If-Modified-Since` is answered with the file, and an `If-Modified-Since` that is itself later than the current
+  time, which a client can hold from a response sent before, is taken for no condition.
 - **Static middleware, with `StrictRouting`**: The `Location` of the redirect to a directory's spelling with the slash
   is always a path on the host that was asked. One that starts with `//`, as a request served outside a route or under
   a route whose prefix starts with `//` can, is written behind `/.` (`/.//name/`); it used to name another host.

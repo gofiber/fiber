@@ -1,6 +1,7 @@
 package precondition
 
 import (
+	"net/http"
 	"testing"
 	"time"
 
@@ -264,6 +265,70 @@ func Test_Wrap_RefusalDropsWhatDescribedAnEarlierBody(t *testing.T) {
 	require.Empty(t, ctx.Response.Header.Peek(fasthttp.HeaderContentEncoding))
 	require.Empty(t, ctx.Response.Header.Peek(fasthttp.HeaderLastModified))
 	require.Equal(t, fasthttp.HeaderOrigin, string(ctx.Response.Header.Peek(fasthttp.HeaderVary)))
+}
+
+func Test_Wrap_LastModifiedNotLaterThanNow(t *testing.T) {
+	t.Parallel()
+	start := time.Now().Truncate(time.Second)
+	future := start.Add(48 * time.Hour).UTC().Format(http.TimeFormat)
+	for _, tc := range []struct {
+		name string
+		date string // the Last-Modified the file server sends
+		kept bool
+	}{
+		{name: "a past date", date: modified, kept: true},
+		{name: "a future date", date: future},
+		{name: "a past date after a future one", date: earlier, kept: true},
+		{name: "a future date after a past one", date: future},
+		{name: "no date", kept: true},
+		{name: "no HTTP-date", date: "tomorrow", kept: true},
+	} {
+		// In turn: each row is served after the one before it.
+		ctx := &fasthttp.RequestCtx{}
+		Wrap(func(ctx *fasthttp.RequestCtx) {
+			if tc.date != "" {
+				ctx.Response.Header.Set(fasthttp.HeaderLastModified, tc.date)
+			}
+			ctx.Response.SetBodyString("whole")
+		}, true)(ctx)
+
+		sent := string(ctx.Response.Header.Peek(fasthttp.HeaderLastModified))
+		require.Equal(t, "whole", string(ctx.Response.Body()), tc.name)
+		if tc.kept {
+			require.Equal(t, tc.date, sent, tc.name)
+			continue
+		}
+		at, err := http.ParseTime(sent)
+		require.NoError(t, err, tc.name)
+		require.False(t, at.Before(start), "%s: %s is before the response", tc.name, sent)
+		require.False(t, at.After(time.Now()), "%s: %s is later than now", tc.name, sent)
+	}
+}
+
+func Test_Wrap_IfModifiedSinceLaterThanNow(t *testing.T) {
+	t.Parallel()
+	future := time.Now().Add(48 * time.Hour).UTC().Format(http.TimeFormat)
+	for _, tc := range []struct {
+		name string
+		date string
+		seen string // the If-Modified-Since the file server is run with
+	}{
+		{name: "a past date", date: modified, seen: modified},
+		{name: "a future date", date: future},
+		{name: "no HTTP-date", date: "tomorrow", seen: "tomorrow"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := addLines(&fasthttp.RequestCtx{}, fasthttp.HeaderIfModifiedSince, tc.date)
+
+			Wrap(func(ctx *fasthttp.RequestCtx) {
+				require.Equal(t, tc.seen, string(ctx.Request.Header.Peek(fasthttp.HeaderIfModifiedSince)))
+			}, true)(ctx)
+
+			// The rest of the chain reads the request as it arrived.
+			require.Equal(t, tc.date, string(ctx.Request.Header.Peek(fasthttp.HeaderIfModifiedSince)))
+		})
+	}
 }
 
 // sendsCondition runs for every file that is served, whether the header keeps its names in canonical form or as

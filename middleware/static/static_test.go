@@ -1985,6 +1985,38 @@ func Test_Static_IfMatchAndIfUnmodifiedSince(t *testing.T) {
 	})
 }
 
+// Test_Static_FutureModificationTime pins that a file dated in the future is sent with the time of the response as
+// its Last-Modified (RFC 9110 Section 8.8.2.1), so that a client is not answered 304 for a version written since.
+func Test_Static_FutureModificationTime(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	path := filepath.Join(root, "f.txt")
+	write := func(content string, modified time.Time) {
+		require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+		require.NoError(t, os.Chtimes(path, time.Time{}, modified))
+	}
+	start := time.Now().Truncate(time.Second)
+	write("first", start.Add(48*time.Hour))
+	app := fiber.New()
+	app.Use(New(root, Config{CacheDuration: -1}))
+
+	sent := apptest.ExpectBody(t, app, "/f.txt", fiber.StatusOK, "first").Header.Get(fiber.HeaderLastModified)
+	at, err := http.ParseTime(sent)
+	require.NoError(t, err)
+	require.False(t, at.Before(start), "%s is before the response", sent)
+	require.False(t, at.After(time.Now()), "%s is later than now", sent)
+
+	// A version written since, dated ahead as well, is not the one the client holds.
+	write("second", start.Add(24*time.Hour))
+	revalidate := apptest.Req(fiber.MethodGet, "/f.txt", apptest.WithHeader(fiber.HeaderIfModifiedSince, sent))
+	apptest.ExpectBody(t, app, revalidate, fiber.StatusOK, "second")
+
+	// Nor is one written now what a client holds that was given the future date before, by another server say.
+	write("third", start)
+	ahead := apptest.WithHeader(fiber.HeaderIfModifiedSince, start.Add(48*time.Hour).UTC().Format(http.TimeFormat))
+	apptest.ExpectBody(t, app, apptest.Req(fiber.MethodGet, "/f.txt", ahead), fiber.StatusOK, "third")
+}
+
 func Test_Static_NotModifiedKeepsHeaders(t *testing.T) {
 	t.Parallel()
 	const private = "private, no-store"
