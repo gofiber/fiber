@@ -62,6 +62,8 @@ Unlike Express, Fiber does not strip the mount prefix. Inside the mounted app, `
 
 Passing a slice of prefixes mounts the sub-app under each of them (`app.Use([]string{"/john", "/jane"}, micro)`). Mounting an app onto itself panics.
 
+An app takes in the apps mounted on it when it starts, which [`Listen`](./fiber.md#listen), [`Handler`](#handler) and [`Test`](#test) do: it copies their routes into its own router, in the place of the mount. So mount sub-apps, and register their routes, before the app that serves them starts. An app mounted on one that has already started is taken in the next time that app starts, which [`RebuildTree`](#rebuildtree) does not do; routes and apps added to a sub-app after the app above it took it in do not reach that app.
+
 :::note
 The routes of a mounted app are matched under the settings of the top-level app, at every nesting depth: its [`CaseSensitive`](./fiber.md#casesensitive), [`StrictRouting`](./fiber.md#strictrouting) and [`UnescapePath`](./fiber.md#unescapepath) apply, not the sub-app's own and not those of the app it is mounted on. A sub-app that relies on one of them for its routes needs the top-level app to set it too. The settings that handlers read at request time, such as `JSONEncoder`, `StructValidator` and `PassLocalsToViews`, and those of the server itself, such as `BodyLimit`, come from the top-level app as well.
 

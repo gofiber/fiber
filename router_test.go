@@ -4739,16 +4739,14 @@ func headSetup(steps []headSetupStep, marked bool) headRun { //nolint:revive // 
 	}
 
 	run := headRun{apps: []*App{newApp(false)}}
-	started := make(map[*App]bool)
 	for i, step := range steps {
 		at := step.app % len(run.apps)
 		app, path, prefix := run.apps[at], paths[step.path%len(paths)], prefixes[step.path%len(prefixes)]
 		host, label := hosts[step.host%len(hosts)], strconv.Itoa(i)
 		before := automatic(app)
-		// An app is only mounted into one made before it, so no app holds itself, and
-		// not into one that was started, which has taken the routes of its apps already.
+		// An app is only mounted into one made before it, so no app holds itself.
 		sub := step.other % len(run.apps)
-		mounts := sub > at && !started[app]
+		mounts := sub > at
 		switch step.kind {
 		case headStepGet:
 			app.Get(path, seen("get"+label, false))
@@ -4778,7 +4776,6 @@ func headSetup(steps []headSetupStep, marked bool) headRun { //nolint:revive // 
 			}
 		case headStepStart:
 			app.startupProcess()
-			started[app] = true
 		case headStepRebuild:
 			app.RebuildTree()
 		case headStepRemoveGet:
@@ -4839,11 +4836,8 @@ func answersText(app *App, hosts ...string) string {
 	return text.String()
 }
 
-// An app that holds no automatic HEAD route does not look for one to replace, and that
-// must change nothing: set up in any order, with its apps mounted, started and rebuilt
-// in between, it ends with the routes and the answers of an app that looked every time.
-func Test_App_HoldsAutoHead_ChangesNoRoute(t *testing.T) {
-	t.Parallel()
+// headSetupSteps returns the set-up of a seed: some tens of steps, of every kind, on up to six apps.
+func headSetupSteps(seed uint64) []headSetupStep {
 	kinds := []int{
 		headStepGet, headStepGet, headStepGet, headStepGet,
 		headStepHead, headStepHead, headStepHead, headStepHead,
@@ -4852,14 +4846,24 @@ func Test_App_HoldsAutoHead_ChangesNoRoute(t *testing.T) {
 		headStepNewApp, headStepNewApp, headStepMount, headStepMount, headStepMount, headStepDomainMount, headStepDomainMount,
 		headStepStart, headStepStart, headStepRebuild, headStepRemoveGet, headStepRemoveHead,
 	}
+	rng := rand.New(rand.NewPCG(seed, 1))
+	steps := make([]headSetupStep, 4+rng.IntN(44))
+	for i := range steps {
+		steps[i] = headSetupStep{
+			kind: kinds[rng.IntN(len(kinds))], app: rng.IntN(6), other: rng.IntN(6), path: rng.IntN(15), host: rng.IntN(2),
+		}
+	}
+	return steps
+}
+
+// An app that holds no automatic HEAD route does not look for one to replace, and that
+// must change nothing: set up in any order, with its apps mounted, started and rebuilt
+// in between, it ends with the routes and the answers of an app that looked every time.
+func Test_App_HoldsAutoHead_ChangesNoRoute(t *testing.T) {
+	t.Parallel()
 	var replacements, setups int
 	for seed := range uint64(400) {
-		rng := rand.New(rand.NewPCG(seed, 1))
-		steps := make([]headSetupStep, 4+rng.IntN(44))
-		for i := range steps {
-			steps[i] = headSetupStep{kind: kinds[rng.IntN(len(kinds))], app: rng.IntN(6), other: rng.IntN(6), path: rng.IntN(15), host: rng.IntN(2)}
-		}
-
+		steps := headSetupSteps(seed)
 		plain, marked := headSetup(steps, false), headSetup(steps, true)
 		require.Equal(t, marked.replaced, plain.replaced, "seed %d: the automatic HEAD routes replaced", seed)
 		require.Len(t, plain.apps, len(marked.apps), "seed %d", seed)

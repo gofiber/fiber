@@ -1494,6 +1494,10 @@ func (app *App) addRoute(method string, route *Route, merge bool) { //nolint:rev
 		// Add route to the stack
 		app.stack[m] = append(app.stack[m], route)
 		app.routesChanged()
+		if route.mount {
+			// A mount for the next start to take in, also if the app was started before.
+			app.mountFields.mounts.Add(1)
+		}
 	}
 
 	// Execute onRoute hooks & change latestRoute if not adding mounted route
