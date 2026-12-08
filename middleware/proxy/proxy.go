@@ -319,7 +319,7 @@ func doActionBy(
 	if err := screenFieldNames(&req.Header, ip != nil); err != nil {
 		return err
 	}
-	if err := lastTraceHop(req, normalized); err != nil {
+	if last, err := lastHop(c, req, normalized); last {
 		return err
 	}
 	if !policy.KeepHopByHopHeaders && !stripHopByHopRequestHeaders(req, normalized) {

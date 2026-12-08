@@ -2264,6 +2264,8 @@ An upstream response that fails once its header section has been read, with a bo
 
 The response of an upstream goes out in the proxy's own HTTP version. The status line used to carry the version the upstream answered in, which an intermediary must not forward ([RFC 9112, Section 2.3](https://www.rfc-editor.org/rfc/rfc9112#section-2.3)): behind an `HTTP/1.0` upstream a client took every response for the last on its connection, and one that streams read the chunk sizes of a body the proxy sent chunked as part of it. `c.Response().Header.Protocol()` now reads `HTTP/1.1` in `ModifyResponse` and after `Do`, `Forward` and `DoRedirects`.
 
+An `OPTIONS` request has its `Max-Forwards` counted down as a `TRACE` request has, and one with `Max-Forwards: 0` is no longer forwarded. An intermediary must check and update the field for both methods, and at zero answer as the final recipient ([RFC 9110, Section 7.6.2](https://www.rfc-editor.org/rfc/rfc9110#section-7.6.2)); the proxy used to pass an `OPTIONS` on with the field as received, so a client could not address a hop of the chain with it. The proxy now answers such a request itself with `200 OK`, `Content-Length: 0` and an `Allow` header that names the methods the app routes ([`RequestMethods`](./api/fiber.md#requestmethods)). A `TRACE` with `Max-Forwards: 0` is answered with `501 Not Implemented`, as before.
+
 ### Recover
 
 The Recover middleware allows customizing the error it returns. Set a `PanicHandler` in its `Config` to change the default behavior.

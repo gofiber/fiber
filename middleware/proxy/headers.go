@@ -252,23 +252,40 @@ func isRealIPAlias(name []byte) bool {
 	return true
 }
 
-// lastTraceHop applies Max-Forwards to a TRACE (RFC 9110 Section 7.6.2): it refuses the request at the last hop,
-// and counts the value down otherwise.
-func lastTraceHop(req *fasthttp.Request, normalized bool) error {
-	if !req.Header.IsTrace() {
-		return nil
+// lastHop applies Max-Forwards to a TRACE or an OPTIONS, the two methods an intermediary MUST check and update it
+// for (RFC 9110 Section 7.6.2), and counts the value down for the next hop. It reports true for a request that ends
+// at this hop, with the error to answer it with, if any: at zero the request MUST NOT be forwarded and this hop
+// MUST respond as the final recipient, which the proxy cannot do for a TRACE, as it reflects no request, and does
+// for an OPTIONS, see answerOptions.
+func lastHop(c fiber.Ctx, req *fasthttp.Request, normalized bool) (bool, error) {
+	options := req.Header.IsOptions()
+	if !options && !req.Header.IsTrace() {
+		return false, nil
 	}
 	// A value that is not a count is forwarded as received.
 	if n, err := fasthttp.ParseUint(fieldname.First(&req.Header, fiber.HeaderMaxForwards, normalized)); err == nil {
 		switch {
+		case n == 0 && options:
+			answerOptions(c)
+			return true, nil
 		case n == 0:
-			return fiber.ErrNotImplemented
+			return true, fiber.ErrNotImplemented
 		case fieldname.DelWithin(&req.Header, fiber.HeaderMaxForwards, normalized, maxConnectionOptions) < 0:
-			return fiber.ErrRequestHeaderFieldsTooLarge
+			return true, fiber.ErrRequestHeaderFieldsTooLarge
 		}
 		req.Header.Set(fiber.HeaderMaxForwards, strconv.Itoa(n-1))
 	}
-	return nil
+	return false, nil
+}
+
+// answerOptions answers an OPTIONS request as its final recipient: 200 without content, for which a server MUST
+// send Content-Length: 0 (RFC 9110 Section 9.3.7), as fasthttp does for an empty body, and in Allow the methods the
+// app routes. Those are the ones that reach a proxy mounted with Use or All; a route does not tell which other
+// methods lead to its handler.
+func answerOptions(c fiber.Ctx) {
+	c.Response().ResetBody()
+	c.Status(fiber.StatusOK)
+	c.Append(fiber.HeaderAllow, c.App().Config().RequestMethods...)
 }
 
 // keepForwardingOrder puts the forwarding fields sent on several lines back in the order they were received,

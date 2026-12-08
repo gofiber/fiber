@@ -3341,62 +3341,121 @@ func Test_Proxy_FieldNameNotATokenRefused(t *testing.T) {
 	}
 }
 
-func Test_Proxy_TraceMaxForwards(t *testing.T) {
+// Test_Proxy_MaxForwards checks that every helper applies Max-Forwards to a TRACE and to an OPTIONS (RFC 9110
+// Section 7.6.2): the value is counted down for the upstream, one that is no count is forwarded as received, and a
+// request with Max-Forwards: 0 is not forwarded. The proxy answers it as the final recipient, which it cannot do for
+// a TRACE and does for an OPTIONS: 200 without content, the methods the app routes in Allow.
+func Test_Proxy_MaxForwards(t *testing.T) {
 	t.Parallel()
-	for _, tc := range trailerHandlers() {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			var forwarded atomic.Int32
-			upstream := fiber.New()
-			upstream.Use(func(c fiber.Ctx) error {
-				forwarded.Add(1)
-				return c.SendString(c.Get(fiber.HeaderMaxForwards))
-			})
-			ln := proxyTestListen(t)
-			startServer(upstream, ln)
-			app := fiber.New()
-			app.Use(tc.build(ln.Addr().String()))
-			for maxForwards, want := range map[string]string{"0": "", "2": "1", "": ""} {
-				req := apptest.Req(fiber.MethodTrace, "/", apptest.WithHeaderIf(fiber.HeaderMaxForwards, maxForwards))
-				if maxForwards == "0" {
-					apptest.Expect(t, app, req, fiber.StatusNotImplemented)
-					continue
+	handlers := append(trailerHandlers(), realIPHandler{name: "DoRedirects", build: func(addr string) fiber.Handler {
+		return func(c fiber.Ctx) error { return DoRedirects(c, "http://"+addr, 1) }
+	}})
+	for _, tc := range handlers {
+		for _, method := range []string{fiber.MethodTrace, fiber.MethodOptions} {
+			t.Run(tc.name+" "+method, func(t *testing.T) {
+				t.Parallel()
+				var forwarded atomic.Int32
+				upstream := fiber.New()
+				upstream.Use(func(c fiber.Ctx) error {
+					forwarded.Add(1)
+					return c.SendString(c.Get(fiber.HeaderMaxForwards))
+				})
+				ln := proxyTestListen(t)
+				startServer(upstream, ln)
+				app := fiber.New()
+				app.Use(tc.build(ln.Addr().String()))
+				for maxForwards, want := range map[string]string{"2": "1", "": "", "x": "x"} {
+					req := apptest.Req(method, "/", apptest.WithHeaderIf(fiber.HeaderMaxForwards, maxForwards))
+					apptest.ExpectBody(t, app, req, fiber.StatusOK, want)
 				}
-				apptest.ExpectBody(t, app, req, fiber.StatusOK, want)
-			}
-			require.Equal(t, int32(2), forwarded.Load())
-		})
+
+				last := apptest.Req(method, "/", apptest.WithHeader(fiber.HeaderMaxForwards, "0"))
+				if method == fiber.MethodTrace {
+					apptest.Expect(t, app, last, fiber.StatusNotImplemented)
+				} else {
+					resp := apptest.ExpectBody(t, app, last, fiber.StatusOK, "")
+					require.Equal(t, "0", resp.Header.Get(fiber.HeaderContentLength))
+					require.Equal(t, strings.Join(fiber.DefaultMethods, ", "), resp.Header.Get(fiber.HeaderAllow))
+				}
+				require.Equal(t, int32(3), forwarded.Load(), "the request with Max-Forwards: 0 stays at this hop")
+			})
+		}
+	}
+
+	t.Run("methods of the app", func(t *testing.T) {
+		t.Parallel()
+		_, addr := createProxyTestServerIPv4(t, func(c fiber.Ctx) error { return c.SendString("upstream") })
+		app := fiber.New(fiber.Config{RequestMethods: []string{fiber.MethodGet, fiber.MethodOptions, "PURGE"}})
+		app.Use(func(c fiber.Ctx) error {
+			c.Set(fiber.HeaderVary, fiber.HeaderOrigin)
+			return c.Next()
+		}, Balancer(Config{Servers: []string{addr}}))
+		last := apptest.Req(fiber.MethodOptions, "/", apptest.WithHeader(fiber.HeaderMaxForwards, "0"))
+		resp := apptest.ExpectBody(t, app, last, fiber.StatusOK, "")
+		require.Equal(t, "GET, OPTIONS, PURGE", resp.Header.Get(fiber.HeaderAllow))
+		require.Equal(t, fiber.HeaderOrigin, resp.Header.Get(fiber.HeaderVary), "the answer is the app's own")
+	})
+}
+
+// Test_Proxy_DoRedirects_MaxForwards checks that a redirect hop, sent as the request or as a copy of it, carries the
+// value counted down once, as the first hop does.
+func Test_Proxy_DoRedirects_MaxForwards(t *testing.T) {
+	t.Parallel()
+	target := fiber.New()
+	target.All("/same", func(c fiber.Ctx) error {
+		c.Location("/final")
+		return c.SendStatus(fiber.StatusTemporaryRedirect)
+	})
+	target.All("/other", func(c fiber.Ctx) error {
+		c.Location("http://" + loopbackAlias(t, string(c.Request().Host())) + "/final")
+		return c.SendStatus(fiber.StatusTemporaryRedirect)
+	})
+	target.All("/final", func(c fiber.Ctx) error {
+		return c.SendString(c.Method() + " " + c.Get(fiber.HeaderMaxForwards))
+	})
+	addr := listenUpstream(t, target)
+
+	for _, method := range []string{fiber.MethodTrace, fiber.MethodOptions} {
+		for _, path := range []string{"/same", "/other"} {
+			app := fiber.New()
+			app.Use(func(c fiber.Ctx) error { return DoRedirects(c, "http://"+addr+path, 1) })
+			req := apptest.Req(method, "/", apptest.WithHeader(fiber.HeaderMaxForwards, "2"))
+			apptest.ExpectBody(t, app, req, fiber.StatusOK, method+" 1")
+		}
 	}
 }
 
-// Test_Proxy_TraceMaxForwardsSpellingLimit checks that under DisableHeaderNormalizing a TRACE spelling Max-Forwards
-// in more ways than the proxy removes is refused, not forwarded with the received lines beside the counted one.
-func Test_Proxy_TraceMaxForwardsSpellingLimit(t *testing.T) {
+// Test_Proxy_MaxForwardsSpellingLimit checks that under DisableHeaderNormalizing a TRACE or an OPTIONS spelling
+// Max-Forwards in more ways than the proxy removes is refused, not forwarded with the received lines beside the
+// counted one.
+func Test_Proxy_MaxForwardsSpellingLimit(t *testing.T) {
 	t.Parallel()
 	for _, tc := range trailerHandlers() {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			var forwarded atomic.Int32
-			upstream := fiber.New()
-			upstream.Use(func(c fiber.Ctx) error {
-				forwarded.Add(1)
-				return c.SendStatus(fiber.StatusOK)
-			})
-			ln := proxyTestListen(t)
-			startServer(upstream, ln)
-			app := fiber.New(fiber.Config{DisableHeaderNormalizing: true})
-			app.Use(tc.build(ln.Addr().String()))
-			for n, status := range map[int]int{
-				maxConnectionOptions:     fiber.StatusOK,
-				2 * maxConnectionOptions: fiber.StatusRequestHeaderFieldsTooLarge,
-			} {
-				req := apptest.Req(fiber.MethodTrace, "/")
-				for _, k := range caseSpellings("max-forwards", n) {
-					req.Header[k] = []string{"5"}
+		for _, method := range []string{fiber.MethodTrace, fiber.MethodOptions} {
+			t.Run(tc.name+" "+method, func(t *testing.T) {
+				t.Parallel()
+				var forwarded atomic.Int32
+				upstream := fiber.New()
+				upstream.Use(func(c fiber.Ctx) error {
+					forwarded.Add(1)
+					return c.SendStatus(fiber.StatusOK)
+				})
+				ln := proxyTestListen(t)
+				startServer(upstream, ln)
+				app := fiber.New(fiber.Config{DisableHeaderNormalizing: true})
+				app.Use(tc.build(ln.Addr().String()))
+				for n, status := range map[int]int{
+					maxConnectionOptions:     fiber.StatusOK,
+					2 * maxConnectionOptions: fiber.StatusRequestHeaderFieldsTooLarge,
+				} {
+					req := apptest.Req(method, "/")
+					for _, k := range caseSpellings("max-forwards", n) {
+						req.Header[k] = []string{"5"}
+					}
+					apptest.Expect(t, app, req, status)
 				}
-				apptest.Expect(t, app, req, status)
-			}
-			require.Equal(t, int32(1), forwarded.Load())
-		})
+				require.Equal(t, int32(1), forwarded.Load())
+			})
+		}
 	}
 }
