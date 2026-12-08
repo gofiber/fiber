@@ -492,6 +492,12 @@ func (r *Redirect) sameOriginReferer(location string) (string, bool) {
 		// ("//?x", "//#f", "//@"), which names no origin and resolves nowhere.
 		return location, parsed.Scheme == "" && !strings.HasPrefix(location, "//")
 	}
+	// A userinfo subcomponent, "@" included, is not to be generated in a field value, and its presence in a
+	// reference from an untrusted source is to be treated as an error (RFC 9110 Section 4.2.4). The origin
+	// check does not see it, and a user agent sends none in Referer (Section 10.1.3).
+	if parsed.User != nil {
+		return "", false
+	}
 
 	return location, schemehost.Match(parsed.Scheme, parsed.Host, r.c.Scheme(), r.c.Host())
 }
