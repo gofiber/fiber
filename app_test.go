@@ -1203,6 +1203,111 @@ func Test_App_Route_Naming(t *testing.T) {
 	require.Equal(t, "test", app.GetRoute("test").Name)
 }
 
+// routeNamedInStack is what GetRoute answered before the names were indexed, and what it
+// still answers when they are not: the first route of the stack that carries the name.
+func routeNamedInStack(app *App, name string) *Route {
+	for _, routes := range app.stack {
+		for _, route := range routes {
+			if route.Name == name {
+				return route
+			}
+		}
+	}
+	return nil
+}
+
+// The index of the names, which the tree is built with, answers for every name what the
+// stack answers: the route of a group, of a mounted app, of each method of one
+// registration, the first of two routes that share a name, and nothing for a name no
+// route has.
+func Test_App_GetRoute_IndexMatchesStack(t *testing.T) {
+	t.Parallel()
+	sub := New()
+	sub.Get("/users", emptyHandler).Name("users")
+	sub.Post("/users", emptyHandler).Name("users.add")
+
+	app := New()
+	app.Get("/", emptyHandler).Name("index")
+	app.Add([]string{MethodPost, MethodGet}, "/both", emptyHandler).Name("both")
+	api := app.Group("/api").Name("api.")
+	api.Get("/items/:id", emptyHandler).Name("item")
+	api.Delete("/items/:id", emptyHandler).Name("item.delete")
+	app.Use("/mw", emptyHandler).Name("mw")
+	app.Use("/sub", sub)
+	app.Post("/second", emptyHandler).Name("index")
+	app.Get("/unnamed", emptyHandler)
+	require.Nil(t, app.routeNames.Load(), "there is no index before the tree is built")
+
+	app.startupProcess()
+	names := app.routeNames.Load()
+	require.NotNil(t, names)
+
+	for _, name := range []string{"index", "both", "api.item", "api.item.delete", "mw", "users", "users.add", "missing", "api.", ""} {
+		want := routeNamedInStack(app, name)
+		got := app.namedRoute(name)
+		if want == nil {
+			require.Nil(t, got, name)
+			require.Equal(t, Route{}, app.GetRoute(name), name)
+			continue
+		}
+		require.Same(t, want, got, name)
+		require.Equal(t, *want, app.GetRoute(name), name)
+		if name != "" {
+			require.Same(t, want, (*names)[name], "the index holds the route of %q", name)
+		}
+	}
+	require.Equal(t, "/", app.GetRoute("index").Path, "the first of two routes of a name")
+	require.Equal(t, MethodGet, app.GetRoute("both").Method, "the methods in their order, not in that of the registration")
+	require.Equal(t, "/sub/users", app.GetRoute("users.add").Path)
+	require.NotContains(t, *names, "", "a route without a name is not indexed")
+}
+
+// Whatever changes the routes or their names after the tree was built is answered from the
+// stack, and from the index again once the tree is built anew.
+func Test_App_GetRoute_AfterTheTreeWasBuilt(t *testing.T) {
+	t.Parallel()
+	app := New()
+	app.Get("/a", emptyHandler).Name("a")
+	app.startupProcess()
+	require.NotNil(t, app.routeNames.Load())
+
+	// A route that is registered and named since.
+	app.Get("/b", emptyHandler).Name("b")
+	require.Nil(t, app.routeNames.Load())
+	require.Equal(t, "/b", app.GetRoute("b").Path)
+	require.Equal(t, "/a", app.GetRoute("a").Path)
+	app.RebuildTree()
+	require.Same(t, routeNamedInStack(app, "b"), (*app.routeNames.Load())["b"])
+	require.Equal(t, "/b", app.GetRoute("b").Path)
+
+	// A name that replaces another: the routes are those of the tree, the index is not.
+	app.Name("renamed")
+	require.Nil(t, app.routeNames.Load())
+	require.Equal(t, Route{}, app.GetRoute("b"))
+	require.Equal(t, "/b", app.GetRoute("renamed").Path)
+	app.RebuildTree()
+	names := app.routeNames.Load()
+	require.NotNil(t, names, "the index is built again although the tree is not")
+	require.NotContains(t, *names, "b")
+	require.Equal(t, Route{}, app.GetRoute("b"))
+	require.Equal(t, "/b", app.GetRoute("renamed").Path)
+
+	// A route that is removed.
+	app.RemoveRouteByName("a")
+	require.Nil(t, app.routeNames.Load())
+	require.Equal(t, Route{}, app.GetRoute("a"))
+	app.RebuildTree()
+	require.NotContains(t, *app.routeNames.Load(), "a")
+	require.Equal(t, Route{}, app.GetRoute("a"))
+
+	// A name written to a route of the stack, past Name: the index knows neither that the
+	// route lost the name it holds it under nor the name it has now.
+	routeNamedInStack(app, "renamed").Name = "written"
+	require.NotNil(t, app.routeNames.Load())
+	require.Equal(t, "/b", app.GetRoute("written").Path)
+	require.Equal(t, MethodHead, app.GetRoute("renamed").Method, "the next route of the name, its HEAD route")
+}
+
 func Test_App_New(t *testing.T) {
 	t.Parallel()
 	app := New()

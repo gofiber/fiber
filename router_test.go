@@ -2184,6 +2184,25 @@ func Benchmark_Route_Match_Parallel(b *testing.B) {
 	require.Equal(b, []string{"1337"}, verifyParams[0:len(route.Params)])
 }
 
+// Benchmark_App_GetRoute measures the lookup of a named route in an app of a thousand
+// routes, which Redirect().Route and GetRouteURL do for every URL they build.
+func Benchmark_App_GetRoute(b *testing.B) {
+	app := New()
+	for i := range 1000 {
+		n := strconv.Itoa(i)
+		app.Get("/get"+n+"/:id", emptyHandler).Name("get" + n)
+	}
+	app.Post("/post/:id", emptyHandler).Name("post")
+	app.startupProcess()
+
+	var route Route
+	b.ReportAllocs()
+	for b.Loop() {
+		route = app.GetRoute("post")
+	}
+	require.Equal(b, "/post/:id", route.Path)
+}
+
 func Benchmark_Route_Match_Star_Parallel(b *testing.B) {
 	var match bool
 	var params [maxParams]string

@@ -1235,7 +1235,7 @@ func (app *App) deleteRoute(methods []string, matchFunc func(r *Route) bool) {
 			}
 
 			app.stack[m] = append(app.stack[m][:i], app.stack[m][i+1:]...)
-			app.hasRoutesRefreshed = true
+			app.routesChanged()
 
 			// Decrement global handler count. In middleware routes, only decrement once
 			if _, ok := removedUseRoutes[route.path]; (route.use && slices.Equal(methods, app.config.RequestMethods) && !ok) || !route.use {
@@ -1275,7 +1275,7 @@ func (app *App) pruneAutoHeadRouteLocked(route *Route) {
 			return false
 		}
 
-		app.hasRoutesRefreshed = true
+		app.routesChanged()
 		atomic.AddUint32(&app.handlersCount, ^uint32(len(headRoute.Handlers)-1)) //nolint:gosec // G115 - handler count is always small
 		return true
 	})
@@ -1486,7 +1486,7 @@ func (app *App) addRoute(method string, route *Route, merge bool) { //nolint:rev
 		route.Method = method
 		// Add route to the stack
 		app.stack[m] = append(app.stack[m], route)
-		app.hasRoutesRefreshed = true
+		app.routesChanged()
 	}
 
 	// Execute onRoute hooks & change latestRoute if not adding mounted route
@@ -1645,7 +1645,7 @@ func (app *App) ensureAutoHeadRoutesLocked() {
 		// unchanged while still producing an empty body on the wire.
 
 		merged = append(merged, headRoute)
-		app.hasRoutesRefreshed = true
+		app.routesChanged()
 		added = true
 
 		atomic.AddUint32(&app.handlersCount, uint32(len(headRoute.Handlers))) //nolint:gosec // G115 - handler count is always small
@@ -1774,6 +1774,10 @@ func lastCopyIndex(routes, ahead []*Route) int {
 func (app *App) buildTree() *App {
 	// If routes haven't been refreshed, nothing to do
 	if !app.hasRoutesRefreshed {
+		// But for the names: one given since the tree was built took their index down.
+		if app.routeNames.Load() == nil {
+			app.indexRouteNames()
+		}
 		return app
 	}
 
@@ -1863,6 +1867,7 @@ func (app *App) buildTree() *App {
 	app.hasParamRoutes = hasParamRoutes
 
 	app.buildSkipIndexes()
+	app.indexRouteNames()
 
 	// reset the flag and return
 	app.hasRoutesRefreshed = false

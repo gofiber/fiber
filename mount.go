@@ -894,7 +894,7 @@ func (app *App) processSubAppsRoutes() {
 			i--
 
 			// Mark the parent app's routes as refreshed
-			app.hasRoutesRefreshed = true
+			app.routesChanged()
 			// update stackLen after appending subRoutes to app.stack[m]
 			stackLen = len(app.stack[m])
 		}
