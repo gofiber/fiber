@@ -112,7 +112,8 @@ func Test_Buffer_KeepsParsedMultipartForm(t *testing.T) {
 
 	form, err := req.MultipartFormWithLimit(limit)
 	require.NoError(t, err)
-	require.True(t, req.IsBodyStream())
+	// fasthttp takes the used-up stream off the request once the form is read from it (since 1.82).
+	require.False(t, req.IsBodyStream())
 
 	require.NoError(t, Buffer(&req, limit))
 

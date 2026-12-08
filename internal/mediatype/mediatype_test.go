@@ -132,9 +132,12 @@ func Test_ParsesPostArgs(t *testing.T) {
 	}{
 		{"application/x-www-form-urlencoded", true},
 		{"application/x-www-form-urlencoded; charset=utf-8", true},
-		{"application/x-www-form-urlencoded-not", true},
+		{"application/x-www-form-urlencoded ; charset=utf-8", true},
+		{"application/x-www-form-urlencoded\t", true},
 		{"Application/X-WWW-Form-Urlencoded", true},
-		{"Application/X-WWW-Form-Urlencoded-Not", true},
+
+		{"application/x-www-form-urlencoded-not", false},
+		{"Application/X-WWW-Form-Urlencoded-Not", false},
 
 		{" application/x-www-form-urlencoded", false},
 		{"multipart/form-data", false},

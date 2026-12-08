@@ -98,9 +98,14 @@ func IsForm(ct []byte) bool {
 }
 
 // ParsesPostArgs reports whether fasthttp's PostArgs reads the body under ct: it
-// matches the urlencoded type as a case-insensitive prefix.
+// matches the urlencoded type case-insensitively, followed by nothing, whitespace or
+// its parameters, so application/x-www-form-urlencoded-x is another media type.
 func ParsesPostArgs(ct []byte) bool {
-	return utils.HasPrefixFold(ct, applicationForm)
+	if !utils.HasPrefixFold(ct, applicationForm) {
+		return false
+	}
+	rest := bytes.TrimLeft(ct[len(applicationForm):], " \t")
+	return len(rest) == 0 || rest[0] == ';'
 }
 
 // MaxContentCodings is the longest Content-Encoding list Ctx.Body undoes; curl stops at five as well.

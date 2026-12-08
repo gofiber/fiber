@@ -1124,9 +1124,8 @@ func Test_Ctx_Body_StreamedBodyLimit(t *testing.T) {
 		{name: "BodyRaw", read: func(c Ctx) string { return string(c.BodyRaw()) }, refused: tooLarge},
 		{name: "Body with a coding", coding: StrIdentity, read: readBody, refused: tooLarge},
 		{name: "FormValue", contentType: MIMEApplicationForm, read: readForm, refused: "a=none"},
-		// fasthttp's PostArgs reads any media type with this prefix.
-		{name: "FormValue by prefix", contentType: MIMEApplicationForm + "-x", read: readForm, refused: "a=none"},
-		{name: "FormValue by folded prefix", contentType: "Application/X-WWW-Form-Urlencoded-x", read: readForm, refused: "a=none"},
+		{name: "FormValue with a parameter", contentType: MIMEApplicationForm + "; charset=utf-8", read: readForm, refused: "a=none"},
+		{name: "FormValue folded", contentType: "Application/X-WWW-Form-Urlencoded", read: readForm, refused: "a=none"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

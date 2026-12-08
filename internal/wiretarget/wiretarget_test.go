@@ -42,6 +42,13 @@ func echoRouted(c fiber.Ctx) error {
 
 func Test_Routed(t *testing.T) {
 	t.Parallel()
+	// A request-target holds no fragment (RFC 9112 Section 3.2): fasthttp refuses the request line since 1.82.
+	t.Run("fragment", func(t *testing.T) {
+		t.Parallel()
+		var req fasthttp.Request
+		raw := "GET /a?x=1#frag HTTP/1.1\r\nHost: example.com\r\n\r\n"
+		require.ErrorIs(t, req.Read(bufio.NewReader(strings.NewReader(raw))), fasthttp.ErrorInvalidURI)
+	})
 	t.Run("default", func(t *testing.T) {
 		t.Parallel()
 		app := fiber.New()
@@ -60,7 +67,6 @@ func Test_Routed(t *testing.T) {
 			"/a?":                     "/a",
 			"/a?%zz=%zz":              "/a?%zz=%zz",
 			"/caf%C3%A9?x=caf%C3%A9":  "/caf%C3%A9?x=caf%C3%A9",
-			"/a?x=1#frag":             "/a?x=1",
 			"/sp%20ace/%7Etilde?x=+y": "/sp%20ace/~tilde?x=+y",
 			"/UPPER/%5C?X=1":          "/UPPER/%5C?X=1",
 			// bytes a path may not carry raw are written as their escapes

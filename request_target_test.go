@@ -35,10 +35,6 @@ func Test_Ctx_RequestTarget_OriginForm(t *testing.T) {
 			"other.example|other.example|//internal.example.com/data|//internal.example.com/data?next=http://a|http://other.example|",
 		},
 		{
-			"fragment with ://", "GET //internal.example.com/data#:// HTTP/1.1\r\nHost: other.example\r\n\r\n",
-			"other.example|other.example|//internal.example.com/data|//internal.example.com/data#://|http://other.example|",
-		},
-		{
 			"path with ://", "GET //a/b://c HTTP/1.1\r\nHost: other.example:8080\r\n\r\n",
 			"other.example:8080|other.example|//a/b://c|//a/b://c|http://other.example:8080|",
 		},
@@ -103,7 +99,6 @@ func Test_Ctx_RequestTarget_OriginForm_AfterSendFile(t *testing.T) {
 
 	for _, tc := range []struct{ target, path string }{
 		{"//internal.example.com/data?x=://", "//internal.example.com/data"},
-		{"//internal.example.com/data#://", "//internal.example.com/data"},
 		{"//a/b://c", "//a/b://c"},
 	} {
 		t.Run(tc.target, func(t *testing.T) {
