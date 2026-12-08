@@ -1807,6 +1807,8 @@ Cached responses now include an RFC-compliant Age header, providing a standardiz
 
 The `Age` of a hit is the age the response arrived with plus the time it has spent in the cache ([RFC 9111, Section 4.2.3](https://www.rfc-editor.org/rfc/rfc9111#section-4.2.3)), now also on an entry whose lifetime comes from `Expires`. Such a hit used to report the larger of the two: a response stored with `Age: 120` still read `Age: 120` three seconds later, and one stored with `Age: 2` read `Age: 3`, where they now read `123` and `5`. A request's `max-age` is compared with that age, so it turns down such an entry sooner. The lifetime is unchanged: a date given by `Expires` is still not shortened by the `Age` the response arrives with.
 
+An `Age` that arrives as a list, such as `Age: 10, 20`, now counts by its first member, as a cache should read it ([RFC 9111, Section 5.1](https://www.rfc-editor.org/rfc/rfc9111#section-5.1)). It used to be discarded whole, so the response was stored as if it had just been generated: it was served that much longer than its lifetime allows, a response with no lifetime left was stored all the same, and a hit reported an `Age` that many seconds too low.
+
 Cache keys are now redacted in logs and error messages by default, and a `DisableValueRedaction` boolean (default `false`) lets you opt out when you need the raw value for troubleshooting.
 
 A cache hit now sends a copy of the stored body. It used to send the stored bytes themselves, so a middleware in front of the cache that edited the response body in place, to mask or rewrite part of it, edited what every later hit was sent. The copy is made on every hit, which costs time and memory in proportion to the body, about a microsecond for 30 KiB.

@@ -1503,8 +1503,9 @@ func New(config ...Config) fiber.Handler {
 
 		ageVal := uint64(0)
 		if b := fieldname.First(&c.Response().Header, fiber.HeaderAge, respCanonical); len(b) > 0 {
-			// Age is a delta-seconds too (RFC 9111 Section 5.1).
-			if v, ok := parseUintDirective(b); ok {
+			// Age is a delta-seconds too, and of one sent as a list the first member counts (RFC 9111 Section 5.1).
+			first := headerlist.First(utils.UnsafeString(b))
+			if v, ok := parseUintDirective(utils.UnsafeBytes(first)); ok {
 				ageVal = v
 			}
 		} else {

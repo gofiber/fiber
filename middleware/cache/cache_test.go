@@ -2179,6 +2179,15 @@ func Test_CacheStoreAndServe(t *testing.T) {
 			name: "an upstream Age exhausting max-age", cfg: Config{KeyGenerator: keyedBy("|age-exhausted")},
 			origin: []string{fiber.HeaderCacheControl, "public, max-age=2", fiber.HeaderAge, "2"}, steps: notStored,
 		},
+		// Of an Age sent as a list the first member counts, and no other (RFC 9111 Section 5.1).
+		{
+			name: "an upstream Age list whose first member exhausts max-age", cfg: ConfigDefault,
+			origin: []string{fiber.HeaderCacheControl, "public, max-age=2", fiber.HeaderAge, "2, 0"}, steps: notStored,
+		},
+		{
+			name: "an upstream Age list whose later member would exhaust max-age", cfg: ConfigDefault,
+			origin: []string{fiber.HeaderCacheControl, "public, max-age=60", fiber.HeaderAge, "0, 60"}, steps: stored,
+		},
 		{
 			name:   "request max-age=0 revalidates",
 			cfg:    Config{Expiration: 30 * time.Second, KeyGenerator: keyedBy("|req-max-age-zero")},
@@ -2912,6 +2921,10 @@ func Test_CacheHitAgeAddsTheTimeInTheCache(t *testing.T) {
 		{name: "Expires, an earlier Date", expires: true, dated: 2 * time.Minute, want: 123},
 		{name: "Expires, an Age above what the Date implies", expires: true, age: "120", dated: time.Minute, want: 123},
 		{name: "Expires, no age on arrival", expires: true, want: 3},
+		// Of an Age sent as a list the first member counts (RFC 9111 Section 5.1); one that is no number is ignored.
+		{name: "max-age, an Age list", age: "10, 20", want: 13},
+		{name: "Expires, an Age list", expires: true, age: "10, 20", want: 13},
+		{name: "max-age, an Age list whose first member is no number", age: "ten, 20", want: 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
