@@ -1587,7 +1587,9 @@ func New(config ...Config) fiber.Handler {
 
 		expirationSource := expirationSourceConfig
 		expiresParseError := false
-		mustRevalidate := respCacheControl.mustRevalidate || respCacheControl.proxyRevalidate
+		// s-maxage carries the semantics of proxy-revalidate: a shared cache does not reuse the response
+		// once it is stale (RFC 9111 §5.2.2.10).
+		mustRevalidate := respCacheControl.mustRevalidate || respCacheControl.proxyRevalidate || respCacheControl.sMaxAgeSet
 		// default cache expiration
 		expiration := cfg.Expiration
 		if sharedCacheMode && respCacheControl.sMaxAgeSet {

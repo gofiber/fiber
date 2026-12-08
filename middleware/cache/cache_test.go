@@ -2373,6 +2373,10 @@ func Test_CacheRequestDirectivesAgainstAStoredEntry(t *testing.T) {
 		{name: "only-if-cached does not serve a stale entry", stored: "public, max-age=1", wait: 2 * time.Second, directive: "only-if-cached", cache: cacheUnreachable, calls: 1},
 		{name: "max-stale serves a stale entry", stored: "public, max-age=2", wait: 3 * time.Second, directive: "max-stale=5", cache: cacheHit, body: "1", calls: 1, then: [2]string{cacheMiss, "2"}},
 		{name: "must-revalidate overrides max-stale", stored: "public, max-age=1, must-revalidate", wait: 2 * time.Second, directive: "max-stale=30", cache: cacheMiss, body: "2", calls: 2},
+		// s-maxage carries the semantics of proxy-revalidate (RFC 9111 §5.2.2.10), whatever else the response says.
+		{name: "s-maxage overrides max-stale", stored: "s-maxage=1", wait: 2 * time.Second, directive: "max-stale=30", cache: cacheMiss, body: "2", calls: 2, then: [2]string{cacheHit, "2"}},
+		{name: "s-maxage overrides max-stale without a limit", stored: "public, s-maxage=1, max-age=60", wait: 2 * time.Second, directive: "max-stale", cache: cacheMiss, body: "2", calls: 2},
+		{name: "a fresh s-maxage entry is served", stored: "s-maxage=5", wait: 2 * time.Second, directive: "max-stale=30", cache: cacheHit, body: "1", calls: 1},
 		{
 			name: "proxy-revalidate overrides max-stale for a shared authorized entry", stored: "s-maxage=2, proxy-revalidate", auth: "Bearer abc",
 			wait: 3 * time.Second, directive: "max-stale=30", cache: cacheMiss, body: "2", calls: 2,
