@@ -44,10 +44,17 @@ func NotModified(resp *fasthttp.Response, ahead *fasthttp.ResponseHeader) bool {
 	compressed := headerlist.ContainsFold(utils.UnsafeString(resp.Header.Peek(fasthttp.HeaderVary)), fasthttp.HeaderAcceptEncoding)
 	ahead.CopyTo(&resp.Header)
 	resp.SetStatusCode(fasthttp.StatusNotModified)
-	if describesBody(&resp.Header) {
-		fieldname.DelSet(&resp.Header, bodyFields)
-	}
+	DropBodyFields(&resp.Header)
 	return compressed
+}
+
+// DropBodyFields removes from h the fields that describe a body the response no longer has, the ones the file
+// server writes with the body it sends. They are there when a body was on the response before the file server
+// ran, as after an earlier SendFile, and the header set ahead was put back in place of the file server's answer.
+func DropBodyFields(h *fasthttp.ResponseHeader) {
+	if describesBody(h) {
+		fieldname.DelSet(h, bodyFields)
+	}
 }
 
 // describesBody reports whether h holds one of bodyFields. DelSet allocates even when it finds none, and a 304

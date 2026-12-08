@@ -100,3 +100,22 @@ func AnyMatch(header, etag string) bool {
 
 	return false
 }
+
+// AnyStrongMatch reports whether any entity tag in the raw If-Match field value
+// matches etag. Comparison is strong as defined by RFC 9110 Section 8.8.3.1: a
+// weak tag matches nothing, whichever side it is on. "*" names no tag and is the
+// caller's to answer, since it asks whether there is a representation at all.
+func AnyStrongMatch(header, etag string) bool {
+	want, weak, ok := Parse(etag)
+	if !ok || weak {
+		return false
+	}
+
+	for tag := range headerlist.AllQuoted(header) {
+		if got, weak, ok := Parse(tag); ok && !weak && got == want {
+			return true
+		}
+	}
+
+	return false
+}

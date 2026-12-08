@@ -10,6 +10,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/headerlist"
 	"github.com/gofiber/fiber/v3/internal/headerlookup"
 	"github.com/gofiber/fiber/v3/internal/mediatype"
+	"github.com/gofiber/fiber/v3/internal/precondition"
 	"github.com/gofiber/fiber/v3/internal/sizedstream"
 	"github.com/gofiber/utils/v2"
 	"github.com/valyala/bytebufferpool"
@@ -57,6 +58,14 @@ func New(config ...Config) fiber.Handler {
 		// Don't execute middleware if Next returns true
 		if cfg.Next != nil && cfg.Next(c) {
 			return c.Next()
+		}
+
+		// An If-Match that names entity tags is judged below, against the tag made of the response. A file server
+		// among the handlers has no tag to compare and would refuse the request, so it is told to send the whole
+		// file, which the tag is made of, and to leave the condition to this middleware.
+		ifMatch := isConditional(c.Method()) && sendsIfMatch(c)
+		if ifMatch {
+			precondition.Defer(c.RequestCtx())
 		}
 
 		// Return err if next handler returns one
@@ -113,7 +122,19 @@ func New(config ...Config) fiber.Handler {
 		c.Response().Header.SetCanonical(normalizedHeaderETag, etag)
 
 		// 304 is defined for GET and HEAD only (RFC 9110 §13.1.2); other methods pass through.
-		if method := c.Method(); method != fiber.MethodGet && method != fiber.MethodHead {
+		if !isConditional(c.Method()) {
+			return nil
+		}
+
+		// If-Match comes before If-None-Match (RFC 9110 §13.2.2) and has to match strongly (§13.1.1): "*" holds
+		// for the representation there is, a weak tag for none. A request it fails is answered 412 without the
+		// representation, and so without the fields that describe its content: a coding left on an empty body
+		// fails the client that undoes it.
+		if ifMatch && !matches(c, etag) {
+			c.Res().ResetBody()
+			respHeader.Del(fiber.HeaderContentType)
+			fieldname.Del(respHeader, fiber.HeaderContentEncoding, headerlookup.Canonical(c) && fieldname.Canonical(respHeader))
+			c.Status(fiber.StatusPreconditionFailed)
 			return nil
 		}
 
@@ -132,6 +153,35 @@ func New(config ...Config) fiber.Handler {
 
 		return nil
 	}
+}
+
+// isConditional reports whether method is one whose request the middleware evaluates conditions for.
+func isConditional(method string) bool {
+	return method == fiber.MethodGet || method == fiber.MethodHead
+}
+
+// ifMatchKey is the name If-Match is read under, spelled as fasthttp files it; shared and never written.
+var ifMatchKey = []byte(fiber.HeaderIfMatch)
+
+// sendsIfMatch reports whether the request carries an If-Match. It runs for every GET and HEAD, so a header that
+// keeps its names in canonical form is read as it is stored: a keyed read that normalizes its key first costs
+// several times as much. A request this misses, whose first line of the field is empty, is judged as one without
+// the field, as every request was before.
+func sendsIfMatch(c fiber.Ctx) bool {
+	h := &c.Request().Header
+	if headerlookup.Canonical(c) {
+		return len(h.PeekCanonical(ifMatchKey)) > 0
+	}
+	return len(fieldname.First(h, fiber.HeaderIfMatch, false)) > 0
+}
+
+// matches reports whether the If-Match of the request holds for etag, the entity tag made of the response.
+// If-Match is a list field, so repeated lines are one combined list (RFC 9110 Section 5.2).
+func matches(c fiber.Ctx, etag []byte) bool {
+	wanted := headerlist.Join(fieldname.Lines(&c.Request().Header, fiber.HeaderIfMatch, headerlookup.Canonical(c)))
+	// Both slices are only read for the duration of the comparison.
+	return utils.UnsafeString(utils.TrimSpace(wanted)) == "*" ||
+		internaletag.AnyStrongMatch(utils.UnsafeString(wanted), utils.UnsafeString(etag))
 }
 
 // appendUint appends n to dst and returns the extended dst.

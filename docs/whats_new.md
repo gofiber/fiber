@@ -961,6 +961,18 @@ resolve to the **request**; use `c.Res().Get()`, `c.Res().GetHeaders()`, `c.Res(
   its modification time kept, as a deploy from an archive leaves it, stayed stale in every browser that had it. The
   file is now sent, and the etag middleware answers `304` when the tag still matches. A request with only
   `If-Modified-Since` is answered as before.
+- **SendFile() and the static middleware, with `If-Match` or `If-Unmodified-Since`**: A `GET` or `HEAD` whose
+  condition does not hold is answered `412 Precondition Failed` in place of the file
+  ([RFC 9110, Section 13.1.1](https://www.rfc-editor.org/rfc/rfc9110#section-13.1.1) and
+  [Section 13.1.4](https://www.rfc-editor.org/rfc/rfc9110#section-13.1.4)). The file server read neither field, so a
+  download resumed with `Range: bytes=10-` and `If-Unmodified-Since`, or with `If-Match`, was answered `206` with
+  bytes of the file as it is now and appended to what the client held of the old one. `If-Unmodified-Since` fails for
+  a date earlier than the file's `Last-Modified`; `If-Match` holds for `*`, and for a tag only when it is, compared
+  strongly, an `ETag` set on the response ahead of the file, so a tag the file server never sent is refused. Both
+  come before `If-None-Match`, `If-Modified-Since` and `Range`
+  ([Section 13.2.2](https://www.rfc-editor.org/rfc/rfc9110#section-13.2.2)), and the `412` has no content and keeps the
+  header fields set ahead. Behind the [etag](./middleware/etag.md) middleware the file is sent whole for a request
+  with `If-Match`, and that middleware judges the tag it makes of it.
 - **Static middleware, with `StrictRouting`**: The `Location` of the redirect to a directory's spelling with the slash
   is always a path on the host that was asked. One that starts with `//`, as a request served outside a route or under
   a route whose prefix starts with `//` can, is written behind `/.` (`/.//name/`); it used to name another host.
@@ -1906,6 +1918,8 @@ A new deprecation middleware marks routes as deprecated. It sends the `Deprecati
 ### ETag
 
 A streamed response that declares no length is sent without an `ETag` and no longer read to its end to hash it. A stream of known length is tagged only when it delivers that length without an error; a failed read used to be hashed and sent as the body of a `200` with an `ETag`, which `cache` or `idempotency` registered before it then stored.
+
+A `GET` or `HEAD` that carries `If-Match` is answered `412 Precondition Failed`, with the `ETag` and no content, when none of its tags is the one the middleware makes of the response; the field used to be ignored. The comparison is strong and comes before `If-None-Match` ([RFC 9110, Section 13.1.1](https://www.rfc-editor.org/rfc/rfc9110#section-13.1.1) and [Section 13.2.2](https://www.rfc-editor.org/rfc/rfc9110#section-13.2.2)): `*` holds for any response the middleware tags, a weak tag for none. Other methods pass through as before, since the handler has run by the time there is a tag to judge by.
 
 ### Favicon
 

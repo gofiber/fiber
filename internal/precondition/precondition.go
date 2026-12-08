@@ -1,45 +1,234 @@
-// Package precondition keeps fasthttp's file server to the precedence of the
-// request preconditions (RFC 9110 §13.1.3, §13.2.2): a request that carries
-// If-None-Match is not judged by its If-Modified-Since.
+// Package precondition evaluates the request preconditions fasthttp's file
+// server leaves out, in the order RFC 9110 §13.2.2 gives them. It is shared by
+// Ctx.SendFile and the static middleware.
 //
-// The file server sends no entity tag and evaluates the date alone. A client
-// that holds one, from the etag middleware or from a handler that set an ETag
-// ahead of SendFile, sends both fields, and was answered 304 by the date even
-// though its tag no longer named the file: a file replaced with its
+// If-Match and, without it, If-Unmodified-Since come first and fail a GET or
+// HEAD with 412 Precondition Failed (§13.1.1, §13.1.4). The file server reads
+// neither: a download resumed with "Range" and "If-Unmodified-Since", or with
+// "If-Match", was continued with a part of the file as it is now, whatever the
+// client held of it.
+//
+// A request that carries If-None-Match is not judged by its If-Modified-Since
+// (§13.1.3). The file server sends no entity tag and evaluates the date alone.
+// A client that holds one, from the etag middleware or from a handler that set
+// an ETag ahead of SendFile, sends both fields, and was answered 304 by the
+// date even though its tag no longer named the file: a file replaced with its
 // modification time kept, as a deploy from an archive does, stayed stale.
-// It is shared by Ctx.SendFile and the static middleware.
 package precondition
 
 import (
 	"github.com/gofiber/utils/v2"
 	"github.com/valyala/fasthttp"
 
+	"github.com/gofiber/fiber/v3/internal/etag"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
+	"github.com/gofiber/fiber/v3/internal/filestream"
+	"github.com/gofiber/fiber/v3/internal/headerlist"
 )
 
-// Wrap returns handler, a fasthttp file server, run without the If-Modified-Since
-// field of a request that carries If-None-Match, which a recipient MUST ignore
-// then. The entity tag is left to whoever set it to judge: without the date the
-// file server sends the file, and the etag middleware compares the tag it makes
-// of it. canonical says whether the request header stores its names in fasthttp's
-// canonical form, where a keyed read finds every spelling.
+// deferKey is the user value under which Defer leaves the entity tags of If-Match to its caller.
+type deferKey struct{}
+
+// Defer tells the file server that runs for ctx to leave an If-Match that names
+// entity tags to the caller, which makes the entity tag of the response once
+// the handlers returned, as the etag middleware does. Only the one that makes
+// the tag can compare it, and it needs the whole file to make it of, so the
+// file is then sent without the fields that select a part of it or answer 304.
+// Without it a tag the file server does not know matches nothing.
+func Defer(ctx *fasthttp.RequestCtx) {
+	ctx.SetUserValue(deferKey{}, struct{}{})
+}
+
+// Wrap returns handler, a fasthttp file server, run under the preconditions of
+// the request that the file server does not evaluate itself. canonical says
+// whether the request header stores its names in fasthttp's canonical form,
+// where a keyed read finds every spelling.
+//
+// A GET or HEAD whose If-Match holds for no entity tag set on the response
+// ahead of the file server, or whose If-Unmodified-Since is earlier than the
+// file's Last-Modified, is answered 412 Precondition Failed in place of the
+// file, with the header fields set ahead and no content. Neither is read once
+// a status that is no 2xx was set ahead: the conditions are about a response
+// that would be successful (§13.2.1).
+//
+// The If-Modified-Since field of a request that carries If-None-Match is kept
+// from the file server, which a recipient MUST ignore then. The entity tag is
+// left to whoever set it to judge: without the date the file server sends the
+// file, and the etag middleware compares the tag it makes of it.
 //
 //nolint:revive // flag-parameter: canonical is a property of the header store
 func Wrap(handler fasthttp.RequestHandler, canonical bool) fasthttp.RequestHandler {
 	return func(ctx *fasthttp.RequestCtx) {
-		header := &ctx.Request.Header
-		// The file server reads the canonical name only, so that is the field to keep from it.
-		since := header.PeekCanonical(utils.UnsafeBytes(fasthttp.HeaderIfModifiedSince))
-		if len(since) == 0 || len(fieldname.First(header, fasthttp.HeaderIfNoneMatch, canonical)) == 0 {
-			handler(ctx)
+		if (ctx.IsGet() || ctx.IsHead()) && ctx.Response.StatusCode() < fasthttp.StatusMultipleChoices &&
+			sendsCondition(&ctx.Request.Header, canonical) {
+			header := &ctx.Request.Header
+			// A list field: its lines are one list (§5.3). A line without a value names nothing to judge by.
+			if match := headerlist.Join(fieldname.Lines(header, fasthttp.HeaderIfMatch, canonical)); len(match) > 0 {
+				serveIfMatch(ctx, handler, canonical, match)
+				return
+			}
+			// If-Unmodified-Since is ignored beside an If-Match (§13.1.4).
+			if since := fieldname.First(header, fasthttp.HeaderIfUnmodifiedSince, canonical); len(since) > 0 {
+				serveIfUnmodifiedSince(ctx, handler, canonical, since)
+				return
+			}
+		}
+		serveIfNoneMatch(ctx, handler, canonical)
+	}
+}
+
+// The names the wrapper reads on every request, spelled as fasthttp files them, so that a read skips normalizing
+// its key; shared and never written.
+var (
+	ifMatchKey           = []byte(fasthttp.HeaderIfMatch)
+	ifUnmodifiedSinceKey = []byte(fasthttp.HeaderIfUnmodifiedSince)
+)
+
+// sendsCondition reports whether the request carries an If-Match or an If-Unmodified-Since. It runs for every
+// file, and nearly none is asked for under either, so it reads the names as they are stored, where a keyed read
+// that normalizes its key first costs several times as much, and allocates nothing. A request it misses, whose
+// first line of the field is empty, is served as one without the field, as every request was before. Names kept as
+// they were sent take one walk.
+func sendsCondition(h *fasthttp.RequestHeader, canonical bool) bool { //nolint:revive // flag-parameter: see Wrap
+	if canonical {
+		return len(h.PeekCanonical(ifMatchKey)) > 0 || len(h.PeekCanonical(ifUnmodifiedSinceKey)) > 0
+	}
+	for k, v := range h.All() {
+		if name := utils.UnsafeString(k); len(v) > 0 &&
+			(utils.EqualFold(name, fasthttp.HeaderIfMatch) || utils.EqualFold(name, fasthttp.HeaderIfUnmodifiedSince)) {
+			return true
+		}
+	}
+	return false
+}
+
+// serveIfMatch serves a request that carries If-Match (§13.1.1). match is read
+// before the request header is touched, which it may alias.
+func serveIfMatch(ctx *fasthttp.RequestCtx, handler fasthttp.RequestHandler, canonical bool, match []byte) { //nolint:revive // flag-parameter: see Wrap
+	// "*" holds for any current representation, and the file server answers for a file that is not there.
+	if utils.UnsafeString(utils.TrimSpace(match)) == "*" {
+		serveIfNoneMatch(ctx, handler, canonical)
+		return
+	}
+
+	// The file server sends no entity tag of its own, so the only one there is to
+	// compare is one the caller set ahead, in whatever case it spelled the name.
+	tag := fieldname.First(&ctx.Response.Header, fasthttp.HeaderETag, false)
+	switch {
+	case len(tag) > 0:
+		if etag.AnyStrongMatch(utils.UnsafeString(match), utils.UnsafeString(tag)) {
+			serveIfNoneMatch(ctx, handler, canonical)
 			return
 		}
-
-		// The value is copied because removing the field rearranges the header's storage,
-		// and put back for the rest of the chain, also when the handler panics.
-		original := utils.CopyBytes(since)
-		header.Del(fasthttp.HeaderIfModifiedSince)
-		defer header.SetBytesV(fasthttp.HeaderIfModifiedSince, original)
-		handler(ctx)
+	case ctx.UserValue(deferKey{}) != nil:
+		serveWhole(ctx, handler)
+		return
 	}
+
+	ahead := fasthttp.AcquireResponse()
+	defer fasthttp.ReleaseResponse(ahead)
+	ctx.Response.Header.CopyTo(&ahead.Header)
+	serveWhole(ctx, handler)
+	// Any other answer is no representation the condition could be about: a miss stays a miss.
+	if ctx.Response.StatusCode() == fasthttp.StatusOK {
+		refuse(&ctx.Response, &ahead.Header)
+	}
+}
+
+// serveIfUnmodifiedSince serves a request that carries If-Unmodified-Since and
+// no If-Match (§13.1.4). Only the file server knows the date of the file, so
+// the whole file is asked for first, and the request as it came when the
+// condition holds and it asks for something else than the whole file.
+func serveIfUnmodifiedSince(ctx *fasthttp.RequestCtx, handler fasthttp.RequestHandler, canonical bool, since []byte) { //nolint:revive // flag-parameter: see Wrap
+	// A value that is no HTTP-date, a list of dates among them, is ignored (§13.1.4).
+	date, err := fasthttp.ParseHTTPDate(since)
+	if err != nil {
+		serveIfNoneMatch(ctx, handler, canonical)
+		return
+	}
+
+	ahead := fasthttp.AcquireResponse()
+	defer fasthttp.ReleaseResponse(ahead)
+	ctx.Response.Header.CopyTo(&ahead.Header)
+	whole := serveWhole(ctx, handler)
+	if ctx.Response.StatusCode() != fasthttp.StatusOK {
+		return
+	}
+	if modified, err := fasthttp.ParseHTTPDate(ctx.Response.Header.Peek(fasthttp.HeaderLastModified)); err == nil && modified.After(date) {
+		refuse(&ctx.Response, &ahead.Header)
+		return
+	}
+	if !whole {
+		// Dropping the body closes the file it streams.
+		ctx.Response.ResetBody()
+		ahead.Header.CopyTo(&ctx.Response.Header)
+		serveIfNoneMatch(ctx, handler, canonical)
+	}
+}
+
+// serveIfNoneMatch runs handler without the If-Modified-Since field of a request that carries If-None-Match.
+func serveIfNoneMatch(ctx *fasthttp.RequestCtx, handler fasthttp.RequestHandler, canonical bool) { //nolint:revive // flag-parameter: see Wrap
+	header := &ctx.Request.Header
+	// The file server reads the canonical name only, so that is the field to keep from it.
+	since := header.PeekCanonical(utils.UnsafeBytes(fasthttp.HeaderIfModifiedSince))
+	if len(since) == 0 || len(fieldname.First(header, fasthttp.HeaderIfNoneMatch, canonical)) == 0 {
+		handler(ctx)
+		return
+	}
+
+	// The value is copied because removing the field rearranges the header's storage,
+	// and put back for the rest of the chain, also when the handler panics.
+	original := utils.CopyBytes(since)
+	header.Del(fasthttp.HeaderIfModifiedSince)
+	defer header.SetBytesV(fasthttp.HeaderIfModifiedSince, original)
+	handler(ctx)
+}
+
+// partial names the fields that make the file server answer with something other than the whole file.
+var partial = [...]string{fasthttp.HeaderRange, fasthttp.HeaderIfRange, fasthttp.HeaderIfModifiedSince}
+
+// serveWhole runs handler for the whole file: without the fields of partial,
+// which are put back for the rest of the chain, also when the handler panics.
+// It reports whether the request carried none of them, so that the answer is
+// the one the request as it came would get.
+func serveWhole(ctx *fasthttp.RequestCtx, handler fasthttp.RequestHandler) bool {
+	header := &ctx.Request.Header
+	var values [len(partial)][]byte
+	whole := true
+	for i, name := range partial {
+		// The file server reads the canonical names only. Copied for the reason serveIfNoneMatch gives.
+		if value := header.Peek(name); len(value) > 0 {
+			values[i] = utils.CopyBytes(value)
+			whole = false
+		}
+	}
+	if whole {
+		handler(ctx)
+		return true
+	}
+
+	for i, name := range partial {
+		if values[i] != nil {
+			header.Del(name)
+		}
+	}
+	defer func() {
+		for i, name := range partial {
+			if values[i] != nil {
+				header.SetBytesV(name, values[i])
+			}
+		}
+	}()
+	handler(ctx)
+	return false
+}
+
+// refuse answers 412 Precondition Failed in place of what the file server wrote to resp, from ahead, the
+// response header as the caller had set it, and without content.
+func refuse(resp *fasthttp.Response, ahead *fasthttp.ResponseHeader) {
+	// Dropping the body closes the file it streams.
+	resp.ResetBody()
+	ahead.CopyTo(&resp.Header)
+	filestream.DropBodyFields(&resp.Header)
+	resp.SetStatusCode(fasthttp.StatusPreconditionFailed)
 }

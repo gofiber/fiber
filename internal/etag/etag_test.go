@@ -172,3 +172,31 @@ func Benchmark_Split(b *testing.B) {
 		_ = Split(`"a", "b", "c"`)
 	}
 }
+
+func Test_AnyStrongMatch(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		header string
+		etag   string
+		want   bool
+	}{
+		{name: "the tag", header: `"a"`, etag: `"a"`, want: true},
+		{name: "one of several", header: `"x", "a"`, etag: `"a"`, want: true},
+		{name: "a comma inside the tag", header: `"x,y", "a,b"`, etag: `"a,b"`, want: true},
+		{name: "a weak tag beside the strong one", header: `W/"a", "a"`, etag: `"a"`, want: true},
+		{name: "another tag", header: `"b"`, etag: `"a"`},
+		{name: "weak in the field", header: `W/"a"`, etag: `"a"`},
+		{name: "weak on the response", header: `"a"`, etag: `W/"a"`},
+		{name: "weak on both sides", header: `W/"a"`, etag: `W/"a"`},
+		{name: "the wildcard names no tag", header: `*`, etag: `"a"`},
+		{name: "empty field", header: ``, etag: `"a"`},
+		{name: "unquoted", header: `a`, etag: `"a"`},
+		{name: "no tag on the response", header: `"a"`, etag: ``},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, tc.want, AnyStrongMatch(tc.header, tc.etag))
+		})
+	}
+}

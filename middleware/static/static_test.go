@@ -3,6 +3,7 @@ package static
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"compress/gzip"
 	"embed"
 	"fmt"
@@ -1892,6 +1893,95 @@ func Test_Static_IfNoneMatchBeforeIfModifiedSince(t *testing.T) {
 		app.Use(func(c fiber.Ctx) error { return c.SendString(c.Get(fiber.HeaderIfModifiedSince)) })
 		miss := apptest.Req(fiber.MethodGet, "/missing.css", since, apptest.WithHeader(fiber.HeaderIfNoneMatch, `"a"`))
 		apptest.ExpectBody(t, app, miss, fiber.StatusOK, modified.Format(http.TimeFormat))
+	})
+}
+
+// Test_Static_IfMatchAndIfUnmodifiedSince pins that a request is refused with 412 when the file is not the one
+// the client holds (RFC 9110 Sections 13.1.1, 13.1.4), which a download resumed with a Range relies on;
+// internal/precondition tests the conditions in full.
+func Test_Static_IfMatchAndIfUnmodifiedSince(t *testing.T) {
+	t.Parallel()
+	modified := time.Date(2024, time.May, 6, 7, 8, 9, 0, time.UTC)
+	since := modified.Format(http.TimeFormat)
+	stale := modified.Add(-24 * time.Hour).Format(http.TimeFormat)
+	write := func(t *testing.T, path, content string) {
+		t.Helper()
+		require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+		require.NoError(t, os.Chtimes(path, time.Time{}, modified))
+	}
+	const first, second = "0123456789abcdefghij", "ABCDEFGHIJ0123456789"
+	resume := apptest.WithHeader(fiber.HeaderRange, "bytes=10-")
+
+	t.Run("without an entity tag", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		write(t, filepath.Join(root, "video.bin"), first)
+		app := fiber.New()
+		app.Use(func(c fiber.Ctx) error {
+			c.Set(fiber.HeaderCacheControl, "private")
+			return c.Next()
+		})
+		app.Use(New(root, Config{ByteRange: true, CacheDuration: -1, MaxAge: 60}))
+
+		for _, tc := range []struct {
+			name   string
+			method string
+			path   string
+			body   string
+			opts   []apptest.Option
+			status int
+		}{
+			{name: "resumed, unmodified", opts: []apptest.Option{resume, apptest.WithHeader(fiber.HeaderIfUnmodifiedSince, since)}, status: 206, body: first[10:]},
+			{name: "resumed, modified since", opts: []apptest.Option{resume, apptest.WithHeader(fiber.HeaderIfUnmodifiedSince, stale)}, status: 412},
+			{name: "whole, modified since", opts: []apptest.Option{apptest.WithHeader(fiber.HeaderIfUnmodifiedSince, stale)}, status: 412},
+			{name: "HEAD, modified since", method: fiber.MethodHead, opts: []apptest.Option{apptest.WithHeader(fiber.HeaderIfUnmodifiedSince, stale)}, status: 412},
+			{name: "resumed, any representation", opts: []apptest.Option{resume, apptest.WithHeader(fiber.HeaderIfMatch, "*")}, status: 206, body: first[10:]},
+			{name: "resumed, a tag the file server never sent", opts: []apptest.Option{resume, apptest.WithHeader(fiber.HeaderIfMatch, `"elsewhere"`)}, status: 412},
+			{name: "a file that is not there", path: "/missing.bin", opts: []apptest.Option{apptest.WithHeader(fiber.HeaderIfMatch, `"elsewhere"`)}, status: 404, body: "Not Found"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				method, path := cmp.Or(tc.method, fiber.MethodGet), cmp.Or(tc.path, "/video.bin")
+				resp := apptest.ExpectBody(t, app, apptest.Req(method, path, tc.opts...), tc.status, tc.body)
+				if tc.status != fiber.StatusPreconditionFailed {
+					return
+				}
+				// The refusal keeps what was set ahead and says nothing of the file, not its MaxAge either.
+				require.Equal(t, "private", resp.Header.Get(fiber.HeaderCacheControl))
+				require.Empty(t, resp.Header.Get(fiber.HeaderLastModified))
+				require.Empty(t, resp.Header.Get(fiber.HeaderContentRange))
+			})
+		}
+	})
+
+	t.Run("behind the etag middleware", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		path := filepath.Join(root, "video.bin")
+		write(t, path, first)
+		app := fiber.New()
+		app.Use(etag.New())
+		app.Use(New(root, Config{ByteRange: true, CacheDuration: -1}))
+		get := func(t *testing.T, status int, body string, opts ...apptest.Option) *http.Response {
+			t.Helper()
+			return apptest.ExpectBody(t, app, apptest.Req(fiber.MethodGet, "/video.bin", opts...), status, body)
+		}
+
+		tag := get(t, fiber.StatusOK, first).Header.Get(fiber.HeaderETag)
+		require.NotEmpty(t, tag)
+		held := apptest.WithHeader(fiber.HeaderIfMatch, tag)
+
+		// The tag is made of the whole file, so that is what a request that names it is answered with.
+		require.Equal(t, tag, get(t, fiber.StatusOK, first, held).Header.Get(fiber.HeaderETag))
+		require.Equal(t, tag, get(t, fiber.StatusOK, first, held, resume).Header.Get(fiber.HeaderETag))
+		get(t, fiber.StatusPreconditionFailed, "", apptest.WithHeader(fiber.HeaderIfMatch, `"elsewhere"`), resume)
+
+		// Replaced with the date kept: the bytes the client holds are of another file.
+		write(t, path, second)
+		refused := get(t, fiber.StatusPreconditionFailed, "", held, resume)
+		require.NotEqual(t, tag, refused.Header.Get(fiber.HeaderETag))
+		require.NotEmpty(t, refused.Header.Get(fiber.HeaderETag))
+		require.Empty(t, refused.Header.Get(fiber.HeaderContentType))
 	})
 }
 

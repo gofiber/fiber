@@ -2,6 +2,7 @@ package etag
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"hash/crc32"
 	"io"
@@ -336,6 +337,62 @@ func Test_ETag_IfNoneMatchOnlyForGetHead(t *testing.T) {
 				require.Equal(t, "Hello, World!", string(body))
 			} else {
 				require.Empty(t, body)
+			}
+		})
+	}
+}
+
+// Test_ETag_IfMatch pins that the tag made of the response is what an If-Match is judged by, strongly and
+// ahead of If-None-Match (RFC 9110 Sections 13.1.1, 13.2.2).
+func Test_ETag_IfMatch(t *testing.T) {
+	t.Parallel()
+	const tag = `"13-1831710635"`
+	gzipped := func(c fiber.Ctx) error {
+		c.Set(fiber.HeaderContentEncoding, "gzip")
+		return etagTestHello(c)
+	}
+	for _, tc := range []struct {
+		handler fiber.Handler
+		name    string
+		method  string
+		body    string
+		fields  []string
+		cfg     []Config
+		status  int
+	}{
+		{name: "the tag", fields: []string{fiber.HeaderIfMatch, tag}, status: 200, body: "Hello, World!"},
+		{name: "one of the tags", fields: []string{fiber.HeaderIfMatch, `"other", ` + tag}, status: 200, body: "Hello, World!"},
+		{name: "any representation", fields: []string{fiber.HeaderIfMatch, "*"}, status: 200, body: "Hello, World!"},
+		{name: "another tag", fields: []string{fiber.HeaderIfMatch, `"other"`}, status: 412},
+		{name: "a weak tag never matches", fields: []string{fiber.HeaderIfMatch, "W/" + tag}, status: 412},
+		{name: "a weak tag of the middleware never matches", cfg: []Config{{Weak: true}}, fields: []string{fiber.HeaderIfMatch, "W/" + tag}, status: 412},
+		{name: "another tag on a HEAD", method: fiber.MethodHead, fields: []string{fiber.HeaderIfMatch, `"other"`}, status: 412},
+		{name: "another tag comes before a tag that is held", fields: []string{fiber.HeaderIfMatch, `"other"`, fiber.HeaderIfNoneMatch, tag}, status: 412},
+		{name: "the tag, then a tag that is held", fields: []string{fiber.HeaderIfMatch, tag, fiber.HeaderIfNoneMatch, tag}, status: 304},
+		{name: "another tag, the content coded", handler: gzipped, fields: []string{fiber.HeaderIfMatch, `"other"`}, status: 412},
+		// The method is performed before there is a tag to judge by, so only a GET or HEAD is refused.
+		{name: "another tag on a POST", method: fiber.MethodPost, fields: []string{fiber.HeaderIfMatch, `"other"`}, status: 200, body: "Hello, World!"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Use(New(tc.cfg...))
+			handler := tc.handler
+			if handler == nil {
+				handler = etagTestHello
+			}
+			app.All("/", handler)
+
+			req := apptest.Req(cmp.Or(tc.method, fiber.MethodGet), "/")
+			for i := 0; i < len(tc.fields); i += 2 {
+				req.Header.Set(tc.fields[i], tc.fields[i+1])
+			}
+			resp := apptest.ExpectBody(t, app, req, tc.status, tc.body)
+			require.NotEmpty(t, resp.Header.Get(fiber.HeaderETag))
+			if tc.status == fiber.StatusPreconditionFailed {
+				// Nothing of the representation is sent, so nothing describes its content.
+				require.Empty(t, resp.Header.Get(fiber.HeaderContentType))
+				require.Empty(t, resp.Header.Get(fiber.HeaderContentEncoding))
 			}
 		})
 	}

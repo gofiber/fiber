@@ -7,6 +7,7 @@ package fiber
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"compress/gzip"
 	"compress/zlib"
 	"context"
@@ -7299,6 +7300,68 @@ func Test_SendFile_IfNoneMatchBeforeIfModifiedSince(t *testing.T) {
 			resp := apptest.ExpectBody(t, app, request(tc.tag, `"v1"`, HeaderIfModifiedSince, since), StatusOK, byteRangeContent)
 			require.Equal(t, `"v2"`, resp.Header.Get(HeaderETag))
 			require.Equal(t, since, after, "the handler reads the request as it arrived")
+		})
+	}
+}
+
+// SendFile wires If-Match and If-Unmodified-Since (RFC 9110 Sections 13.1.1, 13.1.4) into the file server;
+// internal/precondition tests them in full.
+func Test_SendFile_IfMatchAndIfUnmodifiedSince(t *testing.T) {
+	t.Parallel()
+	fixture := byteRangeFixture(t)
+	for _, tc := range []struct {
+		config Config
+		name   string
+		method string
+		path   string
+		body   string
+		tag    string // the ETag on the response
+		fields []string
+		status int
+	}{
+		{name: "resumed with the tag", fields: []string{HeaderRange, "bytes=10-", HeaderIfMatch, `"v2"`}, status: 206, body: byteRangeContent[10:], tag: `"v2"`},
+		{name: "resumed with an earlier tag", fields: []string{HeaderRange, "bytes=10-", HeaderIfMatch, `"v1"`}, status: 412, tag: `"v2"`},
+		{name: "a weak tag never matches", fields: []string{HeaderIfMatch, `W/"v2"`}, status: 412, tag: `"v2"`},
+		{name: "any representation", fields: []string{HeaderIfMatch, "*"}, status: 200, body: byteRangeContent, tag: `"v2"`},
+		{name: "the tag beside a stale date", fields: []string{HeaderIfMatch, `"v2"`, HeaderIfUnmodifiedSince, byteRangeStale}, status: 200, body: byteRangeContent, tag: `"v2"`},
+		{name: "resumed, unmodified", path: "/plain", fields: []string{HeaderRange, "bytes=10-", HeaderIfUnmodifiedSince, byteRangeLastModified}, status: 206, body: byteRangeContent[10:]},
+		{name: "resumed, modified since", path: "/plain", fields: []string{HeaderRange, "bytes=10-", HeaderIfUnmodifiedSince, byteRangeStale}, status: 412},
+		{name: "a tag where the response has none", path: "/plain", fields: []string{HeaderIfMatch, `"v2"`}, status: 412},
+		{
+			name: "an earlier tag as the peer spelled the name", config: Config{DisableHeaderNormalizing: true},
+			fields: []string{"if-match", `"v1"`}, status: 412, tag: `"v2"`,
+		},
+		// The conditions are about a GET or HEAD that would succeed.
+		{name: "an error page", path: "/page", fields: []string{HeaderIfMatch, `"v1"`, HeaderIfUnmodifiedSince, byteRangeStale}, status: 404, body: byteRangeContent, tag: `"v2"`},
+		{name: "another method", method: MethodPost, fields: []string{HeaderIfMatch, `"v1"`}, status: 200, body: byteRangeContent, tag: `"v2"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := New(tc.config)
+			tagged := func(c Ctx) error {
+				c.Set(HeaderETag, `"v2"`)
+				return c.SendFile(fixture, SendFile{ByteRange: true, MaxAge: 60})
+			}
+			app.Get("/file", tagged)
+			app.Post("/file", tagged)
+			app.Get("/plain", func(c Ctx) error { return c.SendFile(fixture, SendFile{ByteRange: true, MaxAge: 60}) })
+			app.Get("/page", func(c Ctx) error {
+				c.Set(HeaderETag, `"v2"`)
+				return c.Status(StatusNotFound).SendFile(fixture)
+			})
+
+			req := apptest.Req(cmp.Or(tc.method, MethodGet), cmp.Or(tc.path, "/file"))
+			for i := 0; i < len(tc.fields); i += 2 {
+				req.Header[tc.fields[i]] = []string{tc.fields[i+1]}
+			}
+			resp := apptest.ExpectBody(t, app, req, tc.status, tc.body)
+			require.Equal(t, tc.tag, resp.Header.Get(HeaderETag))
+			if tc.status == StatusPreconditionFailed {
+				// The refusal says nothing of the file, not its MaxAge either.
+				require.Empty(t, resp.Header.Get(HeaderLastModified))
+				require.Empty(t, resp.Header.Get(HeaderContentRange))
+				require.Empty(t, resp.Header.Get(HeaderCacheControl))
+			}
 		})
 	}
 }

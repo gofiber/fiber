@@ -2,6 +2,7 @@ package precondition
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -81,4 +82,215 @@ func Test_Wrap_RestoresDateAfterPanic(t *testing.T) {
 		Wrap(func(*fasthttp.RequestCtx) { panic("file server") }, true)(ctx)
 	})
 	require.Equal(t, modified, string(ctx.Request.Header.Peek(fasthttp.HeaderIfModifiedSince)))
+}
+
+const (
+	earlier = "Wed, 01 Jan 2020 03:04:05 GMT"
+	later   = "Fri, 03 Jan 2020 03:04:05 GMT"
+)
+
+// fileServer stands for fasthttp's, as far as the conditions go: it misses a file that is not there, answers 304
+// to an If-Modified-Since that is not before modified and 206 to a Range, and sends the whole file otherwise.
+type fileServer struct {
+	seen    [][]string // the fields of partial each call was run with
+	missing bool
+}
+
+func (f *fileServer) serve(ctx *fasthttp.RequestCtx) {
+	header := &ctx.Request.Header
+	var seen []string
+	for _, name := range partial {
+		if len(header.Peek(name)) > 0 {
+			seen = append(seen, name)
+		}
+	}
+	f.seen = append(f.seen, seen)
+
+	date, err := fasthttp.ParseHTTPDate(header.Peek(fasthttp.HeaderIfModifiedSince))
+	switch {
+	case f.missing:
+		ctx.Response.SetStatusCode(fasthttp.StatusNotFound)
+	case err == nil && !date.Before(modifiedAt):
+		ctx.Response.Reset()
+		ctx.Response.SetStatusCode(fasthttp.StatusNotModified)
+	default:
+		ctx.Response.Header.Set(fasthttp.HeaderLastModified, modified)
+		ctx.Response.SetStatusCode(fasthttp.StatusOK)
+		ctx.Response.SetBodyString("whole")
+		if len(header.Peek(fasthttp.HeaderRange)) > 0 {
+			ctx.Response.SetStatusCode(fasthttp.StatusPartialContent)
+			ctx.Response.SetBodyString("part")
+		}
+	}
+}
+
+var modifiedAt = time.Date(2020, time.January, 2, 3, 4, 5, 0, time.UTC)
+
+func Test_Wrap_IfMatchAndIfUnmodifiedSince(t *testing.T) {
+	t.Parallel()
+	const (
+		match = fasthttp.HeaderIfMatch
+		since = fasthttp.HeaderIfUnmodifiedSince
+		byRng = fasthttp.HeaderRange
+	)
+	for _, tc := range []struct {
+		name      string
+		method    string
+		tag       string // the ETag set ahead of the file server
+		body      string
+		lines     []string
+		calls     int
+		status    int
+		ahead     int // the status set ahead of the file server
+		missing   bool
+		deferred  bool
+		lowerCase bool // names are stored as the peer sent them
+	}{
+		// If-Unmodified-Since, against the date of the file.
+		{name: "date of the file", lines: []string{since, modified}, status: 200, body: "whole", calls: 1},
+		{name: "later date", lines: []string{since, later}, status: 200, body: "whole", calls: 1},
+		{name: "earlier date", lines: []string{since, earlier}, status: 412, calls: 1},
+		{name: "earlier date and a range", lines: []string{since, earlier, byRng, "bytes=0-3"}, status: 412, calls: 1},
+		{name: "date of the file and a range", lines: []string{since, modified, byRng, "bytes=0-3"}, status: 206, body: "part", calls: 2},
+		{
+			name:  "date of the file, then not modified since",
+			lines: []string{since, modified, fasthttp.HeaderIfModifiedSince, modified}, status: 304, calls: 2,
+		},
+		{name: "earlier date comes before not modified since", lines: []string{since, earlier, fasthttp.HeaderIfModifiedSince, modified}, status: 412, calls: 1},
+		{name: "earlier date in the RFC 850 form", lines: []string{since, "Wednesday, 01-Jan-20 03:04:05 GMT"}, status: 412, calls: 1},
+		{name: "no date", lines: []string{since, "yesterday"}, status: 200, body: "whole", calls: 1},
+		{name: "a list of dates", lines: []string{since, earlier + ", " + earlier}, status: 200, body: "whole", calls: 1},
+		{name: "earlier date for a file that is not there", lines: []string{since, earlier}, missing: true, status: 404, calls: 1},
+		{name: "earlier date on a HEAD", method: fasthttp.MethodHead, lines: []string{since, earlier}, status: 412, calls: 1},
+		{name: "earlier date as the peer spelled the name", lowerCase: true, lines: []string{"if-unmodified-since", earlier}, status: 412, calls: 1},
+
+		// If-Match, against the entity tag set ahead.
+		{name: "wildcard", lines: []string{match, "*"}, status: 200, body: "whole", calls: 1},
+		{name: "wildcard for a file that is not there", lines: []string{match, "*"}, missing: true, status: 404, calls: 1},
+		{name: "tag where the response has none", lines: []string{match, `"a"`}, status: 412, calls: 1},
+		{name: "tag where the response has none, and a range", lines: []string{match, `"a"`, byRng, "bytes=0-3"}, status: 412, calls: 1},
+		{name: "tag for a file that is not there", lines: []string{match, `"a"`}, missing: true, status: 404, calls: 1},
+		{name: "the tag", tag: `"a"`, lines: []string{match, `"a"`}, status: 200, body: "whole", calls: 1},
+		{name: "the tag and a range", tag: `"a"`, lines: []string{match, `"a"`, byRng, "bytes=0-3"}, status: 206, body: "part", calls: 1},
+		{name: "one of the tags", tag: `"a"`, lines: []string{match, `"b", "a"`}, status: 200, body: "whole", calls: 1},
+		{name: "the tag on a later line", tag: `"a"`, lines: []string{match, `"b"`, match, `"a"`}, status: 200, body: "whole", calls: 1},
+		{name: "another tag", tag: `"a"`, lines: []string{match, `"b"`}, status: 412, calls: 1},
+		{name: "weak tag in the field", tag: `"a"`, lines: []string{match, `W/"a"`}, status: 412, calls: 1},
+		{name: "weak tag on the response", tag: `W/"a"`, lines: []string{match, `"a"`}, status: 412, calls: 1},
+		{name: "another tag as the peer spelled the name", lowerCase: true, tag: `"a"`, lines: []string{"if-match", `"b"`}, status: 412, calls: 1},
+
+		// If-Unmodified-Since is ignored beside an If-Match, and a line without a value is none.
+		{name: "the tag beside an earlier date", tag: `"a"`, lines: []string{match, `"a"`, since, earlier}, status: 200, body: "whole", calls: 1},
+		{name: "wildcard beside an earlier date", lines: []string{match, "*", since, earlier}, status: 200, body: "whole", calls: 1},
+		{name: "empty tag field beside an earlier date", lines: []string{match, "", since, earlier}, status: 412, calls: 1},
+
+		// A tag made of the response once the handlers returned is left to the one that makes it.
+		{name: "deferred tag", deferred: true, lines: []string{match, `"a"`}, status: 200, body: "whole", calls: 1},
+		{name: "deferred tag and a range", deferred: true, lines: []string{match, `"a"`, byRng, "bytes=0-3"}, status: 200, body: "whole", calls: 1},
+		{name: "deferred, but the response has a tag", deferred: true, tag: `"b"`, lines: []string{match, `"a"`}, status: 412, calls: 1},
+
+		// The conditions are about a GET or HEAD that would succeed.
+		{name: "another method", method: fasthttp.MethodPost, lines: []string{match, `"a"`, since, earlier}, status: 200, body: "whole", calls: 1},
+		{name: "an error status set ahead", ahead: 404, lines: []string{match, `"a"`, since, earlier}, status: 200, body: "whole", calls: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := &fasthttp.RequestCtx{}
+			if tc.lowerCase {
+				ctx.Request.Header.DisableNormalizing()
+			}
+			if tc.method != "" {
+				ctx.Request.Header.SetMethod(tc.method)
+			}
+			addLines(ctx, tc.lines...)
+			var before fasthttp.RequestHeader
+			ctx.Request.Header.CopyTo(&before)
+			ctx.Response.Header.Set(fasthttp.HeaderCacheControl, "private")
+			if tc.tag != "" {
+				ctx.Response.Header.Set(fasthttp.HeaderETag, tc.tag)
+			}
+			if tc.ahead != 0 {
+				ctx.Response.SetStatusCode(tc.ahead)
+			}
+			if tc.deferred {
+				Defer(ctx)
+			}
+
+			files := &fileServer{missing: tc.missing}
+			Wrap(files.serve, !tc.lowerCase)(ctx)
+
+			require.Equal(t, tc.status, ctx.Response.StatusCode())
+			require.Equal(t, tc.body, string(ctx.Response.Body()))
+			require.Len(t, files.seen, tc.calls)
+			if tc.status == fasthttp.StatusPreconditionFailed {
+				// The refusal says what was set ahead, and nothing of the file.
+				require.Equal(t, "private", string(ctx.Response.Header.Peek(fasthttp.HeaderCacheControl)))
+				require.Equal(t, tc.tag, string(ctx.Response.Header.Peek(fasthttp.HeaderETag)))
+				require.Empty(t, ctx.Response.Header.Peek(fasthttp.HeaderLastModified))
+				require.Empty(t, files.seen[0], "the condition is judged by the whole file")
+			}
+			if tc.deferred && tc.tag == "" {
+				require.Empty(t, files.seen[0], "the tag is made of the whole file")
+			}
+			// The rest of the chain reads the request as it arrived.
+			for name, value := range before.All() {
+				require.Contains(t, ctx.Request.Header.PeekAll(string(name)), value, "%s", name)
+			}
+			require.Equal(t, before.Len(), ctx.Request.Header.Len())
+		})
+	}
+}
+
+func Test_Wrap_RestoresRangeAfterPanic(t *testing.T) {
+	t.Parallel()
+	ctx := addLines(&fasthttp.RequestCtx{}, fasthttp.HeaderIfUnmodifiedSince, modified, fasthttp.HeaderRange, "bytes=0-3")
+
+	require.PanicsWithValue(t, "file server", func() {
+		Wrap(func(*fasthttp.RequestCtx) { panic("file server") }, true)(ctx)
+	})
+	require.Equal(t, "bytes=0-3", string(ctx.Request.Header.Peek(fasthttp.HeaderRange)))
+}
+
+func Test_Wrap_RefusalDropsWhatDescribedAnEarlierBody(t *testing.T) {
+	t.Parallel()
+	ctx := addLines(&fasthttp.RequestCtx{}, fasthttp.HeaderIfUnmodifiedSince, earlier)
+	ctx.Response.Header.Set(fasthttp.HeaderContentEncoding, "gzip")
+	ctx.Response.Header.Set(fasthttp.HeaderLastModified, earlier)
+	ctx.Response.Header.Set(fasthttp.HeaderVary, fasthttp.HeaderOrigin)
+
+	Wrap((&fileServer{}).serve, true)(ctx)
+
+	require.Equal(t, fasthttp.StatusPreconditionFailed, ctx.Response.StatusCode())
+	require.Empty(t, ctx.Response.Header.Peek(fasthttp.HeaderContentEncoding))
+	require.Empty(t, ctx.Response.Header.Peek(fasthttp.HeaderLastModified))
+	require.Equal(t, fasthttp.HeaderOrigin, string(ctx.Response.Header.Peek(fasthttp.HeaderVary)))
+}
+
+// sendsCondition runs for every file that is served, whether the header keeps its names in canonical form or as
+// they were sent. Sequential: testing.AllocsPerRun panics during a parallel test.
+func Test_sendsCondition_DoesNotAllocate(t *testing.T) {
+	for _, tc := range []struct {
+		field     string // the condition the request sends, if any
+		canonical bool
+		want      bool
+	}{
+		{canonical: true},
+		{field: fasthttp.HeaderIfMatch, canonical: true, want: true},
+		{field: fasthttp.HeaderIfUnmodifiedSince, canonical: true, want: true},
+		{},
+		{field: "if-match", want: true},
+		{field: "if-unmodified-since", want: true},
+	} {
+		var h fasthttp.RequestHeader
+		if !tc.canonical {
+			h.DisableNormalizing()
+		}
+		h.Set(fasthttp.HeaderAccept, "text/html")
+		h.Set(fasthttp.HeaderIfNoneMatch, `"v1"`)
+		if tc.field != "" {
+			h.Set(tc.field, `"v1"`)
+		}
+		require.Equal(t, tc.want, sendsCondition(&h, tc.canonical), "%+v", tc)
+		require.Zero(t, testing.AllocsPerRun(100, func() { sendsCondition(&h, tc.canonical) }), "%+v", tc)
+	}
 }
