@@ -4,6 +4,7 @@ package adaptor
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -26,6 +27,8 @@ import (
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/unsent"
+	"github.com/gofiber/fiber/v3/middleware/compress"
+	"github.com/gofiber/fiber/v3/middleware/proxy"
 	"github.com/gofiber/fiber/v3/middleware/sse"
 	"github.com/gofiber/fiber/v3/middleware/timeout"
 	"github.com/gofiber/utils/v2"
@@ -2706,6 +2709,121 @@ func Test_FiberAdaptors_HeadLeavesStreamUnread(t *testing.T) {
 	rec := adaptorTestServe(FiberApp(app), apptest.Req(fiber.MethodGet, "/events"))
 	require.Equal(t, ": open\n\n", rec.Body.String())
 	require.Equal(t, int32(1), handlers.Load())
+}
+
+// Test_FiberAdaptors_ContentLength pins that net/http is handed the Content-Length of the body the adaptor writes,
+// as Fiber's own server sends it, and not the one the response stored for a body that was replaced since: the
+// upstream's, behind the proxy and compress, or a handler's, when a later middleware rewrites the body. A sender must
+// not forward a Content-Length known to be incorrect (RFC 9110 Section 8.6): net/http writes nothing of a body longer
+// than the field says and closes the connection on a shorter one. A stored length stays where no body is sent by
+// rule, for a HEAD request and a 304, and with a stream, which declares its own.
+func Test_FiberAdaptors_ContentLength(t *testing.T) {
+	t.Parallel()
+	text := strings.Repeat("hello world ", 200)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set(fiber.HeaderContentType, fiber.MIMETextPlain)
+		w.Header().Set(fiber.HeaderContentLength, strconv.Itoa(len(text)))
+		_, _ = io.WriteString(w, text) //nolint:errcheck // the test reads what arrived
+	}))
+	t.Cleanup(upstream.Close)
+
+	stored := func(length, body string) fiber.Handler {
+		return func(c fiber.Ctx) error {
+			c.Set(fiber.HeaderContentLength, length)
+			return c.SendString(body)
+		}
+	}
+	app := fiber.New()
+	app.Get("/proxied", compress.New(), proxy.Balancer(proxy.Config{
+		Servers: []string{upstream.URL}, Timeout: 10 * time.Second,
+		SecurityPolicy: &proxy.SecurityPolicy{AllowPrivateIPs: true},
+	}))
+	app.Get("/replaced", func(c fiber.Ctx) error {
+		err := c.Next()
+		c.Response().SetBodyString("[" + string(c.Response().Body()) + "]")
+		return err
+	}, stored("5", "hello"))
+	app.Get("/sized", stored("2400", ""))
+	app.Get("/unchanged", func(c fiber.Ctx) error {
+		c.Set(fiber.HeaderContentLength, "2400")
+		c.Status(fiber.StatusNotModified)
+		return nil
+	})
+	app.Get("/stream", func(c fiber.Ctx) error { return c.SendStream(strings.NewReader("streamed"), len("streamed")) })
+	app.Get("/plain", func(c fiber.Ctx) error { return c.SendString("plain") })
+	handler := FiberApp(app)
+
+	for _, tc := range []struct {
+		handler    http.Handler // FiberApp(app) unless set
+		name       string
+		method     string
+		target     string
+		wantLength string
+		wantBody   string
+		wantStatus int
+	}{
+		{name: "body replaced after the handler", target: "/replaced", wantLength: "7", wantBody: "[hello]"},
+		{name: "body shorter than the length", target: "/sized", wantLength: "0"},
+		{
+			name: "FiberHandler", handler: FiberHandler(stored("5", "[hello]")), target: "/",
+			wantLength: "7", wantBody: "[hello]",
+		},
+		{name: "proxied", target: "/proxied", wantLength: "2400", wantBody: text},
+		// net/http discards the body of a HEAD, which is sent the length of the body it left out.
+		{name: "HEAD for a replaced body", method: fiber.MethodHead, target: "/replaced", wantLength: "7"},
+		{name: "HEAD keeps a stored length", method: fiber.MethodHead, target: "/sized", wantLength: "2400"},
+		{name: "HEAD keeps the upstream's length", method: fiber.MethodHead, target: "/proxied", wantLength: "2400"},
+		{name: "304 keeps its length", target: "/unchanged", wantStatus: fiber.StatusNotModified, wantLength: "2400"},
+		{name: "stream keeps the declared length", target: "/stream", wantLength: "8", wantBody: "streamed"},
+		// net/http frames a body the response stores no length for, as it did.
+		{name: "no length stored", target: "/plain", wantBody: "plain"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			method := cmp.Or(tc.method, fiber.MethodGet)
+			rec := adaptorTestServe(cmp.Or(tc.handler, http.Handler(handler)), apptest.Req(method, tc.target))
+			require.Equal(t, cmp.Or(tc.wantStatus, fiber.StatusOK), rec.Code)
+			require.Equal(t, tc.wantLength, rec.Header().Get(fiber.HeaderContentLength))
+			if method != fiber.MethodHead {
+				require.Equal(t, tc.wantBody, rec.Body.String())
+			}
+		})
+	}
+
+	t.Run("compressed upstream response", func(t *testing.T) {
+		t.Parallel()
+		req := apptest.Req(fiber.MethodGet, "/proxied", apptest.WithHeader(fiber.HeaderAcceptEncoding, "gzip"))
+		rec := adaptorTestServe(handler, req)
+		require.Equal(t, fiber.StatusOK, rec.Code)
+		require.Equal(t, "gzip", rec.Header().Get(fiber.HeaderContentEncoding))
+		require.Less(t, rec.Body.Len(), len(text))
+		require.Equal(t, strconv.Itoa(rec.Body.Len()), rec.Header().Get(fiber.HeaderContentLength))
+		plain, err := fasthttp.AppendGunzipBytes(nil, rec.Body.Bytes())
+		require.NoError(t, err)
+		require.Equal(t, text, string(plain))
+	})
+
+	// What the client of a net/http server saw: the connection closed in the middle of the body, or before any of it.
+	t.Run("net/http server", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewServer(handler)
+		t.Cleanup(srv.Close)
+		for target, want := range map[string]string{"/proxied": text, "/replaced": "[hello]"} {
+			req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL+target, http.NoBody)
+			require.NoError(t, err)
+			// Asked for by the test, so the client leaves the coding in place.
+			req.Header.Set(fiber.HeaderAcceptEncoding, "gzip")
+			resp, err := srv.Client().Do(req)
+			require.NoError(t, err, target)
+			body := apptest.BodyBytes(t, resp)
+			require.Equal(t, int64(len(body)), resp.ContentLength, target)
+			if resp.Header.Get(fiber.HeaderContentEncoding) == "gzip" {
+				body, err = fasthttp.AppendGunzipBytes(nil, body)
+				require.NoError(t, err, target)
+			}
+			require.Equal(t, want, string(body), target)
+		}
+	})
 }
 
 func Test_FiberApp_RequestHeaders_Linear(t *testing.T) {
