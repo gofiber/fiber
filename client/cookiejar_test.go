@@ -1864,6 +1864,45 @@ func Test_CookieJar_RedirectCookieNamesAreBounded(t *testing.T) {
 	require.NotPanics(t, func() { (*cookieNames)(nil).add(name) })
 }
 
+// Test_CookieJar_KeepsQuotedValues covers a cookie value in double quotes. The value is what follows the
+// first "=" with only the whitespace around it removed (RFC 6265 Section 5.2), so the quotes are part of
+// it. fasthttp parses the value without them, and the jar answered a cookie set as pref="dark mode" with
+// pref=dark mode, another value than the server set.
+func Test_CookieJar_KeepsQuotedValues(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ setCookie, want string }{
+		{setCookie: `pref="dark mode"; Path=/`, want: `pref="dark mode"`},
+		{setCookie: `tok="YWJj"`, want: `tok="YWJj"`},
+		{setCookie: `empty=""; Path=/`, want: `empty=""`},
+		{setCookie: `eq="a=b"; Path=/`, want: `eq="a=b"`},
+		{setCookie: "sp= \t\"a b\"\t ; Path=/", want: `sp="a b"`},
+		{setCookie: `bare=a b; Path=/`, want: `bare=a b`},
+	} {
+		t.Run(tc.setCookie, func(t *testing.T) {
+			t.Parallel()
+			jar := clientTestCJar(t)
+			clientTestCReceive(jar, "example.com", "/", tc.setCookie)
+			require.Equal(t, tc.want, cookieHeaderFor(jar, "http://example.com/"))
+			require.Equal(t, []string{tc.want}, clientTestCPairs(jarGet(t, jar, "http://example.com/")))
+		})
+	}
+
+	t.Run("sent back as the server set it", func(t *testing.T) {
+		t.Parallel()
+		client := clientTestAClient(t, func(app *fiber.App) {
+			app.Get("/set", func(c fiber.Ctx) error {
+				c.Set(fiber.HeaderSetCookie, `pref="dark mode"; Path=/`)
+				return c.SendString("set")
+			})
+			app.Get("/", func(c fiber.Ctx) error { return c.SendString(c.Get(fiber.HeaderCookie)) })
+		}).SetCookieJar(clientTestCJar(t))
+
+		set := clientTestBClientGet(t, client, "http://example.com/set")
+		require.Equal(t, "dark mode", string(set.Cookies()[0].Value()), "Response.Cookies reads it as fasthttp parses it")
+		require.Equal(t, `pref="dark mode"`, clientTestBClientGet(t, client, "http://example.com/").String())
+	})
+}
+
 // Test_CookieJar_ResponseCookieRules covers what RFC 6265bis Section 5.7 asks of
 // a cookie a response sets: Secure needs a response over https, and a __Secure-
 // or __Host- name needs the attributes its prefix stands for.

@@ -910,6 +910,10 @@ func (cj *CookieJar) storeCookiesFromResp(host, path []byte, secure bool, resp *
 			}
 		}
 
+		// The double quotes around a value are part of it, and fasthttp parsed the value without them.
+		if quoted := quotedCookieValue(value); quoted != nil {
+			tmp.SetValueBytes(quoted)
+		}
 		c.CopyTo(tmp)
 		cj.hadSecure = cj.hadSecure || tmp.Secure()
 		cj.hostCookies[key] = cookies
@@ -1229,6 +1233,24 @@ func isPublicSuffixDomain(domain string) bool {
 	suffix, _ := publicsuffix.PublicSuffix(domain)
 
 	return suffix == domain
+}
+
+// quotedCookieValue returns the cookie-value of the Set-Cookie line setCookie, with its double quotes,
+// when it stands in them, and nil when it does not. The value is all that follows the first "=" of the
+// name-value pair, less the spaces and tabs around it (RFC 6265 Section 5.2): the quotes belong to it,
+// and a server that set pref="dark mode" expects that back, not pref=dark mode. Of a line fasthttp
+// parsed, what stands between the quotes is the value it read.
+func quotedCookieValue(setCookie []byte) []byte {
+	pair, _, _ := utils.CutByte(setCookie, ';')
+	_, value, found := utils.CutByte(pair, '=')
+	if !found {
+		return nil
+	}
+	value = bytes.Trim(value, " \t")
+	if len(value) < 2 || value[0] != '"' || value[len(value)-1] != '"' {
+		return nil
+	}
+	return value
 }
 
 // lastMaxAge returns the Max-Age a Set-Cookie value asks for: the last
