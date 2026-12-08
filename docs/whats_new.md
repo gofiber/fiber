@@ -1835,6 +1835,11 @@ A new response time middleware measures how long each request takes to process a
 By default it writes the elapsed time to `X-Response-Time`, and you can change the header name. A `Next` hook lets you skip
 endpoints such as health checks.
 
+The value is a Go duration string that `time.ParseDuration` reads back, with microseconds written `us`: `4.959us`. The
+middleware used to send what `time.Duration.String` returns, `4.959µs`, and the micro sign is not ASCII, which a field
+value should be limited to ([RFC 9110, Section 5.5](https://www.rfc-editor.org/rfc/rfc9110#section-5.5)); a client that
+reads header bytes as Latin-1 showed `4.959Âµs`. Every other duration is sent as before.
+
 ### CORS
 
 We've made some changes to the CORS middleware to improve its functionality and flexibility. Here's what's new:
