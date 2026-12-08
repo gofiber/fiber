@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -820,6 +821,156 @@ func Test_Core_RedirectCookies(t *testing.T) {
 			require.Equal(t, tc.wantHeld, cookieHeaderFor(jar, site+"/"), "the redirect that answered late sets no cookie")
 		})
 	}
+}
+
+// Test_Core_BodyStreamIsSentOnce covers a request whose body is a stream, which the transport reads as
+// it sends the request and cannot send again. A 307 or 308, which repeats the request with its content
+// (RFC 9110 Sections 15.4.8 and 15.4.9), and a retry both sent it again with "Content-Length: 0" and no
+// content, and the call reported the answer to that other request as its success.
+func Test_Core_BodyStreamIsSentOnce(t *testing.T) {
+	t.Parallel()
+	const site = "http://example.com"
+	// serve hands the requests of a new server to answer, numbered from 0, and returns the dial function
+	// that reaches the server and what it has received, each request as "METHOD /path body".
+	serve := func(t *testing.T, answer func(n int, ctx *fasthttp.RequestCtx)) (fasthttp.DialFunc, func() []string) {
+		t.Helper()
+
+		var (
+			mu   sync.Mutex
+			seen []string
+		)
+		dial := clientTestCServe(t, func(ctx *fasthttp.RequestCtx) {
+			mu.Lock()
+			n := len(seen)
+			seen = append(seen, string(ctx.Method())+" "+string(ctx.Path())+" "+string(ctx.PostBody()))
+			mu.Unlock()
+			answer(n, ctx)
+		})
+		return dial, func() []string {
+			mu.Lock()
+			defer mu.Unlock()
+			return slices.Clone(seen)
+		}
+	}
+	// first answers the first request with answer and every other with 200.
+	first := func(answer func(ctx *fasthttp.RequestCtx)) func(n int, ctx *fasthttp.RequestCtx) {
+		return func(n int, ctx *fasthttp.RequestCtx) {
+			if n == 0 {
+				answer(ctx)
+			}
+		}
+	}
+	redirect := func(status int, location string) func(ctx *fasthttp.RequestCtx) {
+		return func(ctx *fasthttp.RequestCtx) { ctx.Redirect(location, status) }
+	}
+	// hangUp closes the connection of a request once it has been read, without an answer.
+	hangUp := func(ctx *fasthttp.RequestCtx) {
+		ctx.HijackSetNoResponse(true)
+		ctx.Hijack(func(net.Conn) {})
+	}
+	retrying := &RetryConfig{InitialInterval: time.Millisecond, MaxBackoffTime: 2 * time.Millisecond, MaxRetryCount: 3}
+	// A call that waited before giving up would run into the timeout of its request and fail with that.
+	patient := &RetryConfig{InitialInterval: time.Minute, MaxRetryCount: 3}
+	// streamed returns a request of client that follows redirects and has body as a stream.
+	streamed := func(t *testing.T, client *Client, body string) *Request {
+		t.Helper()
+
+		req := clientTestBRequest(t).SetClient(client).SetMaxRedirects(3).SetTimeout(10 * time.Second)
+		req.RawRequest.SetBodyStream(strings.NewReader(body), len(body))
+		return req
+	}
+
+	for _, tc := range []struct {
+		retry  *RetryConfig
+		name   string
+		status int
+	}{
+		{name: "307 fails the chain", status: fasthttp.StatusTemporaryRedirect},
+		{name: "308 fails the chain", status: fasthttp.StatusPermanentRedirect},
+		{name: "and no retry follows", status: fasthttp.StatusTemporaryRedirect, retry: patient},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dial, seen := serve(t, first(redirect(tc.status, "/v2/search")))
+
+			_, err := streamed(t, New().SetDial(dial).SetRetryConfig(tc.retry), "select 1").Query(site + "/search")
+			require.ErrorIs(t, err, fasthttp.ErrRedirectBodyStream)
+			require.Equal(t, []string{"QUERY /search select 1"}, seen(), "the target is not asked without the content")
+		})
+	}
+
+	t.Run("Client.DoRedirects fails the chain as well", func(t *testing.T) {
+		t.Parallel()
+		dial, seen := serve(t, first(redirect(fasthttp.StatusPermanentRedirect, "/v2")))
+
+		req, resp := clientTestCReqResp(t)
+		req.SetRequestURI(site + "/upload")
+		req.Header.SetMethod(fasthttp.MethodPost)
+		req.SetBodyStream(strings.NewReader("payload"), -1)
+		require.ErrorIs(t, New().SetDial(dial).DoRedirects(req, resp, 3), fasthttp.ErrRedirectBodyStream)
+		require.Equal(t, []string{"POST /upload payload"}, seen())
+	})
+
+	t.Run("303 goes on without the content, and a 307 after it", func(t *testing.T) {
+		t.Parallel()
+		dial, seen := serve(t, func(n int, ctx *fasthttp.RequestCtx) {
+			switch n {
+			case 0:
+				redirect(fasthttp.StatusSeeOther, "/result")(ctx)
+			case 1:
+				redirect(fasthttp.StatusTemporaryRedirect, "/result/1")(ctx)
+			}
+		})
+
+		resp, err := streamed(t, New().SetDial(dial), "select 1").Query(site + "/search")
+		require.NoError(t, err)
+		resp.Close()
+		require.Equal(t, []string{"QUERY /search select 1", "GET /result ", "GET /result/1 "}, seen())
+	})
+
+	t.Run("a retry does not send the request without its content", func(t *testing.T) {
+		t.Parallel()
+		dial, seen := serve(t, first(hangUp))
+
+		_, err := streamed(t, New().SetDial(dial).SetRetryConfig(patient), "payload").Patch(site + "/doc")
+		require.ErrorIs(t, err, fasthttp.ErrConnectionClosed, "the error of the attempt that read the stream")
+		require.Equal(t, []string{"PATCH /doc payload"}, seen())
+	})
+
+	// The documented exception: a 301, 302 or 303 has made the request one without content.
+	t.Run("a retry goes on from a hop that needs no content", func(t *testing.T) {
+		t.Parallel()
+		dial, seen := serve(t, func(n int, ctx *fasthttp.RequestCtx) {
+			switch n {
+			case 0:
+				redirect(fasthttp.StatusSeeOther, "/result")(ctx)
+			case 1:
+				hangUp(ctx)
+			}
+		})
+
+		resp, err := streamed(t, New().SetDial(dial).SetRetryConfig(retrying), "select 1").Query(site + "/search")
+		require.NoError(t, err)
+		resp.Close()
+		require.Equal(t, []string{"QUERY /search select 1", "GET /result ", "GET /result "}, seen())
+	})
+
+	t.Run("a retry sends a stream the transport has not read", func(t *testing.T) {
+		t.Parallel()
+		dial, seen := serve(t, func(int, *fasthttp.RequestCtx) {})
+		var dials atomic.Int32
+		client := New().SetRetryConfig(retrying).SetDial(func(addr string) (net.Conn, error) {
+			if dials.Add(1) == 1 {
+				return nil, errors.New("connection refused")
+			}
+			return dial(addr)
+		})
+
+		resp, err := streamed(t, client, "payload").Patch(site + "/doc")
+		require.NoError(t, err)
+		resp.Close()
+		require.Equal(t, []string{"PATCH /doc payload"}, seen())
+	})
 }
 
 func Test_Core_RedirectSensitiveHeadersConcurrentSet(t *testing.T) {

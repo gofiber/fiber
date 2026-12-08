@@ -649,6 +649,8 @@ func doRedirectsWithClient(req *fasthttp.Request, resp *fasthttp.Response, opts 
 	// Read before the loop: every SetRequestURI parses the URI anew, which resets the flag.
 	asBuilt := req.URI().DisablePathNormalizing
 	initialHostname := hostnameWithoutPort(string(req.URI().Host()))
+	// Asked before the first hop: sending the request reads its body stream, and fasthttp drops it then.
+	streamed := req.IsBodyStream()
 	redirects := 0
 
 	maxRedirects := opts.maxRedirects
@@ -734,6 +736,15 @@ func doRedirectsWithClient(req *fasthttp.Request, resp *fasthttp.Response, opts 
 			}
 			if !redirectbody.Drop(req) {
 				return ErrRedirectTrailers
+			}
+			streamed = false
+		default:
+			// A 307 or 308 repeats the request with its content (RFC 9110 Sections 15.4.8 and 15.4.9),
+			// and the hop it answers has read the stream that content was. Sent again, the request
+			// would go out with "Content-Length: 0", another request than the one redirected, so
+			// the chain ends here, as fasthttp's own loop does.
+			if streamed {
+				return fasthttp.ErrRedirectBodyStream
 			}
 		}
 
