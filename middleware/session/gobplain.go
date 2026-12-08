@@ -39,11 +39,12 @@ import (
 // message it interrupts: the id and the rest of the entries follow in one more message.
 //
 // Everything else stays with encoding/gob, as before: a value of any other type, and a
-// stream of any other shape. Nothing is decided here that gob decides differently. What decodePlainGob returns is
-// what gob.Decoder returns for the same bytes, and what it does not read gob reads; what
-// encodePlainGob returns is a stream a gob.Encoder could have written for the same
-// values, which every gob.Decoder reads, the one of an instance without this code
-// included. Test_PlainGob_MatchesGob and the two fuzz tests hold the pair to that.
+// stream of any other shape. Nothing is decided here that gob decides differently. What
+// decodePlainGob returns is what gob.Decoder returns for the same bytes, and what it
+// does not read gob reads; what encodePlainGob returns is a stream a gob.Encoder could
+// have written for the same values, which every gob.Decoder reads, the one of an
+// instance without this code included. Test_PlainGob_MatchesGob and the two fuzz tests
+// hold the pair to that.
 
 // The ids gob gives its predeclared types on the wire, and the first id a stream may
 // define a type under (see encoding/gob, type.go). They are part of the format.
