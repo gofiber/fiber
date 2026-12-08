@@ -135,6 +135,9 @@ type App struct {
 	skip             skipRouteIndex
 	autoHeadRouteID  uint64
 	autoHeadStackLen int
+	// holdsAutoHead is set once an automatic HEAD route was placed in the stack: until
+	// then there is none for a HEAD registration to replace (pruneAutoHeadRouteLocked).
+	holdsAutoHead bool
 	// sendfilesMutex is a mutex used for sendfile operations
 	sendfilesMutex sync.RWMutex
 	mutex          sync.Mutex

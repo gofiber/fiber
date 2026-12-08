@@ -847,6 +847,9 @@ func (app *App) processSubAppsRoutes() {
 				}
 				// Clone the sub-app's route
 				subAppRouteClone := app.copyRoute(subAppRoute)
+				if subAppRouteClone.autoHead {
+					app.holdsAutoHead = true
+				}
 
 				// The prefix is this app's, and may name a constraint only this
 				// app knows; the route brings the constraints of the apps that

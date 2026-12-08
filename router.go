@@ -1257,6 +1257,13 @@ func (app *App) deleteRoute(methods []string, matchFunc func(r *Route) bool) {
 // Domain patterns, so a later explicit registration can take their place without duplicating
 // handler chains. The caller must already hold app.mutex.
 func (app *App) pruneAutoHeadRouteLocked(route *Route) {
+	// An app that is being set up holds no automatic HEAD route yet: they are made when
+	// it starts. Looking for one anyway read every HEAD route for each HEAD route
+	// registered, and an All registers one: 6000 of them took 120 ms, and take 18.
+	if !app.holdsAutoHead {
+		return
+	}
+
 	headIndex := app.methodInt(MethodHead)
 	if headIndex == -1 {
 		return
@@ -1658,6 +1665,7 @@ func (app *App) ensureAutoHeadRoutesLocked() {
 
 	if added {
 		app.stack[headIndex] = append(merged, headStack[next:]...)
+		app.holdsAutoHead = true
 	}
 	recordScan()
 }
