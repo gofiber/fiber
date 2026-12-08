@@ -42,7 +42,7 @@ type PageInfo struct {
 	cursorData    map[string]any
 	jsonMarshal   utils.JSONMarshal
 	jsonUnmarshal utils.JSONUnmarshal
-	offsetKey     string
+	config        *Config
 	Cursor        string      `json:"cursor,omitempty"`
 	NextCursor    string      `json:"next_cursor,omitempty"`
 	Sort          []SortField `json:"sort"`
@@ -90,9 +90,9 @@ func (p *PageInfo) SortBy(field string, order SortOrder) *PageInfo {
 func (p *PageInfo) NextPageURLWithKeys(baseURL, pageKey, limitKey string) string {
 	key, next := pageKey, p.Page
 	if p.Offset > 0 {
-		key = p.offsetKey
-		if key == "" {
-			key = "offset"
+		key = defaultOffsetKey
+		if p.config != nil {
+			key = p.config.OffsetKey
 		}
 		next = p.Offset + min(max(p.Limit, 0), math.MaxInt-p.Offset)
 	} else if next < math.MaxInt {
@@ -101,23 +101,45 @@ func (p *PageInfo) NextPageURLWithKeys(baseURL, pageKey, limitKey string) string
 	return buildPaginationURL(baseURL, key, utils.FormatInt(int64(next)), limitKey, utils.FormatInt(int64(p.Limit)))
 }
 
-// NextPageURL returns the URL for the next page, advancing a positive offset by Limit.
+// NextPageURL returns the URL for the next page using the configured query keys.
 func (p *PageInfo) NextPageURL(baseURL string) string {
+	if p.config != nil {
+		return p.NextPageURLWithKeys(baseURL, p.config.PageKey, p.config.LimitKey)
+	}
 	return p.NextPageURLWithKeys(baseURL, "page", "limit")
 }
 
 // PreviousPageURLWithKeys returns the URL for the previous page using custom query keys.
-// Returns empty string if on page 1.
+// A positive offset decreases by Limit, down to zero. In page mode, page 1 has no previous URL.
 func (p *PageInfo) PreviousPageURLWithKeys(baseURL, pageKey, limitKey string) string {
+	if p.Offset > 0 {
+		limit := utils.FormatInt(int64(p.Limit))
+		offsetKey := defaultOffsetKey
+		if p.config != nil {
+			offsetKey = p.config.OffsetKey
+		}
+		previous := max(p.Offset-max(p.Limit, 0), 0)
+		if previous > 0 {
+			return buildPaginationURL(baseURL, offsetKey, utils.FormatInt(int64(previous)), limitKey, limit)
+		}
+		// At zero, Start uses the page number. Select page 1 when the default
+		// would otherwise skip the beginning.
+		if p.config != nil && p.config.DefaultPage > 1 {
+			return buildPaginationURL(baseURL, pageKey, "1", limitKey, limit, offsetKey)
+		}
+		return buildPaginationURL(baseURL, offsetKey, "0", limitKey, limit, pageKey)
+	}
 	if p.Page > 1 {
 		return buildPaginationURL(baseURL, pageKey, utils.FormatInt(int64(p.Page-1)), limitKey, utils.FormatInt(int64(p.Limit)))
 	}
 	return ""
 }
 
-// PreviousPageURL returns the URL for the previous page.
-// Returns empty string if on page 1.
+// PreviousPageURL returns the URL for the previous page using the configured query keys.
 func (p *PageInfo) PreviousPageURL(baseURL string) string {
+	if p.config != nil {
+		return p.PreviousPageURLWithKeys(baseURL, p.config.PageKey, p.config.LimitKey)
+	}
 	return p.PreviousPageURLWithKeys(baseURL, "page", "limit")
 }
 
@@ -136,14 +158,17 @@ func (p *PageInfo) NextCursorURL(baseURL string) string {
 	return p.NextCursorURLWithKeys(baseURL, "cursor", "limit")
 }
 
-// buildPaginationURL parses baseURL and sets/replaces two query parameters,
-// preserving any existing query string values.
-func buildPaginationURL(baseURL, pageParam, pageValue, limitParam, limitValue string) string {
+// buildPaginationURL sets the pagination parameters and preserves the rest of
+// the query, except for keys explicitly removed by the caller.
+func buildPaginationURL(baseURL, pageParam, pageValue, limitParam, limitValue string, remove ...string) string {
 	u, err := url.Parse(baseURL)
 	if err != nil {
 		return baseURL
 	}
 	q := u.Query()
+	for _, key := range remove {
+		q.Del(key)
+	}
 	q.Set(pageParam, pageValue)
 	q.Set(limitParam, limitValue)
 	u.RawQuery = encodeQueryValues(q)

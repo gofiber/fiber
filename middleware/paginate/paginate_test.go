@@ -151,9 +151,19 @@ func Test_PageInfoPageURLs(t *testing.T) {
 		{nextWithKeys, "Next with keys", users, users + "?p=3&per_page=10", PageInfo{Page: 2, Limit: 10}},
 		{
 			nextWithKeys, "Next offset with keys", items, items + "?per_page=10&skip=35",
-			PageInfo{offsetKey: "skip", Offset: 25, Limit: 10},
+			PageInfo{config: &Config{OffsetKey: "skip"}, Offset: 25, Limit: 10},
 		},
 		{prevWithKeys, "Previous with keys", items, items + "?p=2&size=15", PageInfo{Page: 3, Limit: 15}},
+		{
+			prev, "Previous offset reaches zero", items + "?page=3&offset=5&filter=active",
+			items + "?filter=active&limit=10&offset=0",
+			PageInfo{Page: 3, Offset: 5, Limit: 10},
+		},
+		{
+			prevWithKeys, "Previous offset with keys reaches zero", items + "?p=3&skip=10&filter=active",
+			items + "?filter=active&size=15&skip=0",
+			PageInfo{config: &Config{OffsetKey: "skip"}, Page: 3, Offset: 10, Limit: 15},
+		},
 		{prevWithKeys, "Previous with keys, first page returns empty", items, "", PageInfo{Page: 1, Limit: 15}},
 		{next, "Next returns an unparsable base URL as is", "http://[::1", "http://[::1", PageInfo{Page: 2, Limit: 10}},
 	} {
@@ -390,33 +400,65 @@ func Test_PaginateWithQueries(t *testing.T) {
 	require.Equal(t, []SortField{{Field: "id", Order: ASC}}, body.Sort)
 }
 
-func Test_PaginateNextPageURLWithOffset(t *testing.T) {
+func Test_PaginatePageURLs(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		offsetKey string
-		target    string
-		wantNext  string
+		name, target, wantNext, wantPrevious string
+		start, nextStart, previousStart      string
+		config                               Config
 	}{
-		{"offset", "/items?offset=25&limit=10&filter=active", "/items?filter=active&limit=10&offset=35"},
-		{"skip", "/items?skip=25&limit=10&filter=active", "/items?filter=active&limit=10&skip=35"},
+		{
+			"offset", "/items?offset=25&limit=10&filter=active",
+			"/items?filter=active&limit=10&offset=35", "/items?filter=active&limit=10&offset=15",
+			"25", "35", "15",
+			Config{},
+		},
+		{
+			"offset and custom keys", "/items?skip=25&p=3&size=10&filter=active",
+			"/items?filter=active&p=3&size=10&skip=35", "/items?filter=active&p=3&size=10&skip=15",
+			"25", "35", "15",
+			Config{OffsetKey: "skip", PageKey: "p", LimitKey: "size"},
+		},
+		{
+			"offset reaching zero and custom keys", "/items?skip=5&p=3&size=10",
+			"/items?p=3&size=10&skip=15", "/items?size=10&skip=0",
+			"5", "15", "0",
+			Config{OffsetKey: "skip", PageKey: "p", LimitKey: "size"},
+		},
+		{
+			"offset reaching zero and custom default page", "/items?offset=5&page=3&limit=10",
+			"/items?limit=10&offset=15&page=3", "/items?limit=10&page=1",
+			"5", "15", "0",
+			Config{DefaultPage: 2},
+		},
+		{
+			"page and custom keys", "/items?p=2&size=5",
+			"/items?p=3&size=5", "/items?p=1&size=5",
+			"5", "10", "0",
+			Config{PageKey: "p", LimitKey: "size"},
+		},
 	} {
-		t.Run(tc.offsetKey, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			app := fiber.New()
-			app.Use(New(Config{OffsetKey: tc.offsetKey}))
+			app.Use(New(tc.config))
 			app.Get("/items", func(c fiber.Ctx) error {
 				info, ok := FromContext(c)
 				if !ok {
 					return fiber.ErrBadRequest
 				}
 				c.Set("X-Next-Page", info.NextPageURL(c.OriginalURL()))
+				c.Set("X-Previous-Page", info.PreviousPageURL(c.OriginalURL()))
 				return c.SendString(strconv.Itoa(info.Start()))
 			})
 
-			first := apptest.ExpectBody(t, app, tc.target, fiber.StatusOK, "25")
+			first := apptest.ExpectBody(t, app, tc.target, fiber.StatusOK, tc.start)
 			next := first.Header.Get("X-Next-Page")
-			apptest.ExpectBody(t, app, next, fiber.StatusOK, "35")
+			previous := first.Header.Get("X-Previous-Page")
+			require.Equal(t, tc.wantPrevious, previous)
 			require.Equal(t, tc.wantNext, next)
+			apptest.ExpectBody(t, app, next, fiber.StatusOK, tc.nextStart)
+			apptest.ExpectBody(t, app, previous, fiber.StatusOK, tc.previousStart)
 		})
 	}
 }
