@@ -1863,6 +1863,14 @@ func New(config ...Config) fiber.Handler {
 
 		e.exp = responseTS + uint64(remainingExpiration.Seconds())
 		e.ttl = uint64(expiration.Seconds())
+		// cachedResponseAge reads e.exp less e.ttl as the time the origin generated the response, which it is once
+		// the age on arrival has been taken off the lifetime. It is not taken off an Expires lifetime, so it goes
+		// into e.ttl here: the Age of a hit is that age plus the time spent in this cache (RFC 9111 Section 4.2.3),
+		// not the larger of the two. No Age above maxDeltaSeconds is written, and a lifetime under a second stays
+		// the zero the lookup tells it by.
+		if expirationSource == expirationSourceExpires && e.ttl > 0 {
+			e.ttl += min(apparentAge, maxDeltaSeconds)
+		}
 		if expiresParseError {
 			e.exp = responseTS + 1
 		}

@@ -2892,6 +2892,55 @@ func Test_CacheRespectsUpstreamAgeForFreshness(t *testing.T) {
 	cacheTestAExpectBody(t, app, "/", cacheMiss, "2")
 }
 
+// The Age of a hit is the age the response arrived with plus the time it has spent here (RFC 9111 Section 4.2.3),
+// also under a lifetime taken from Expires, which that age does not shorten. The response is read as an upstream
+// sends it: fasthttp keeps the Date of a response it read, and drops one a handler sets.
+func Test_CacheHitAgeAddsTheTimeInTheCache(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		age     string        // the Age the response arrives with, if any
+		dated   time.Duration // how long before it arrives the response is dated
+		want    int           // the Age of a hit three seconds later
+		expires bool          // the lifetime is an Expires an hour ahead, in place of max-age=3600
+	}{
+		{name: "max-age", age: "120", want: 123},
+		{name: "Expires", expires: true, age: "120", want: 123},
+		{name: "Expires, an Age below the time spent here", expires: true, age: "2", want: 5},
+		{name: "Expires, an Age past the lifetime", expires: true, age: "7200", want: 7203},
+		{name: "Expires, an Age too large to parse", expires: true, age: "99999999999999999999", want: math.MaxInt32},
+		{name: "Expires, an earlier Date", expires: true, dated: 2 * time.Minute, want: 123},
+		{name: "Expires, an Age above what the Date implies", expires: true, age: "120", dated: time.Minute, want: 123},
+		{name: "Expires, no age on arrival", expires: true, want: 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			clock := cacheTestCClock()
+			app := fiber.New()
+			app.Use(New(Config{clock: clock.Now}))
+			app.Get("/", func(c fiber.Ctx) error {
+				now := clock.Now().UTC()
+				raw := "HTTP/1.1 200 OK\r\nCache-Control: max-age=3600\r\n"
+				if tc.expires {
+					raw = "HTTP/1.1 200 OK\r\nExpires: " + now.Add(time.Hour).Format(http.TimeFormat) + "\r\n"
+				}
+				if tc.age != "" {
+					raw += "Age: " + tc.age + "\r\n"
+				}
+				raw += "Date: " + now.Add(-tc.dated).Format(http.TimeFormat) + "\r\nContent-Length: 2\r\n\r\nok"
+				return c.Response().Read(bufio.NewReader(strings.NewReader(raw)))
+			})
+
+			cacheTestAExpect(t, app, "/", cacheMiss)
+			clock.Add(3 * time.Second)
+			resp := cacheTestAExpect(t, app, "/", cacheHit)
+			require.Equal(t, strconv.Itoa(tc.want), resp.Header.Get(fiber.HeaderAge))
+			// The age a hit reports is the one a request's max-age is held against.
+			cacheTestAExpect(t, app, cacheTestAGetCC("/", "max-age="+strconv.Itoa(tc.want-1)), cacheMiss)
+		})
+	}
+}
+
 func Test_CacheVarySeparatesVariants(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
