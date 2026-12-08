@@ -1379,6 +1379,50 @@ func Test_Transport_DoRedirects_ResolvesTargetAsBuilt(t *testing.T) {
 	}
 }
 
+// Test_Transport_DoRedirects_EscapesLocationQuery covers the query of a Location, which fasthttp and
+// net/url both carry over as it was written, so that its bytes went onto the request line: a space
+// there ends the request-target, and the server reads the rest of the query as the protocol version.
+func Test_Transport_DoRedirects_EscapesLocationQuery(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ name, location, want string }{
+		{name: "space", location: "/search?q=hello world", want: "/search?q=hello%20world"},
+		{name: "what reads as the version", location: "/p?x HTTP/1.1", want: "/p?x%20HTTP/1.1"},
+		{name: "non-ASCII", location: "/p?q=café", want: "/p?q=caf%C3%A9"},
+		{name: "outside the URI grammar", location: "/p?q=\"<>\\^`{|}", want: "/p?q=%22%3C%3E%5C%5E%60%7B%7C%7D"},
+		{
+			name:     "escapes and reserved characters are kept",
+			location: "/p?a=%20%c3%A9&b=x+y&c[]=1;d=:/?@!$'()*,-._~", want: "/p?a=%20%c3%A9&b=x+y&c[]=1;d=:/?@!$'()*,-._~",
+		},
+		{name: "a percent that starts no escape", location: "/p?off=100%&x=%zz", want: "/p?off=100%&x=%zz"},
+		{name: "query alone", location: "?q=a b", want: "/start?q=a%20b"},
+		{name: "relative path", location: "next?q=a b", want: "/next?q=a%20b"},
+		{name: "absolute URL", location: "http://example.com/p?q=a b", want: "/p?q=a%20b"},
+		{name: "fragment is not sent", location: "/p?q=a b#frag ment", want: "/p?q=a%20b"},
+	} {
+		for _, asBuilt := range []bool{false, true} {
+			t.Run(tc.name+"/as built="+strconv.FormatBool(asBuilt), func(t *testing.T) {
+				t.Parallel()
+				seen := make(chan string, 2)
+				dial := clientTestCServe(t, func(ctx *fasthttp.RequestCtx) {
+					seen <- string(ctx.Request.Header.RequestURI())
+					if string(ctx.Path()) == "/start" && ctx.QueryArgs().Len() == 0 {
+						ctx.Response.Header.Set(fiber.HeaderLocation, tc.location)
+						ctx.SetStatusCode(fasthttp.StatusFound)
+					}
+				})
+				req, resp := clientTestCReqResp(t)
+				req.SetRequestURI("http://example.com/start")
+
+				transport := newStandardClientTransport(&fasthttp.Client{DisablePathNormalizing: asBuilt, Dial: dial})
+				require.NoError(t, transport.DoRedirects(req, resp, &redirectOptions{maxRedirects: 3}))
+				require.Equal(t, fasthttp.StatusOK, resp.StatusCode(), "the server refuses a request line it cannot read")
+				require.Equal(t, "/start", <-seen)
+				require.Equal(t, tc.want, <-seen)
+			})
+		}
+	}
+}
+
 // TestDoRedirectsWithClient_DropsTrailerSection pins that a 302 drops the trailer section with the
 // body: fasthttp files a value set under an announced name with that section and returns it to the
 // header section when Trailer alone is deleted, so the value would reach the target, possibly another

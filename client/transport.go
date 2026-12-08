@@ -819,5 +819,52 @@ func composeRedirectURL(base string, location []byte, disablePathNormalizing boo
 		return "", "", ErrRedirectDowngrade
 	}
 
+	// The path was escaped as it was resolved; the query is still what the Location wrote, and it
+	// goes onto the request line as it is, where "/p?x HTTP/1.1" would end the target early.
+	if query := uri.QueryString(); indexQueryEscape(query, 0) < len(query) {
+		uri.SetQueryStringBytes(escapeQuery(query))
+	}
+
 	return uri.String(), string(uri.Host()), nil
+}
+
+// queryEscapeTable marks the bytes a query cannot hold as they are (RFC 3986 Section 3.4): the
+// space, the bytes outside ASCII and "<>\^`{|}, which are neither unreserved nor reserved
+// (Section 2). The controls are marked with them, though a Location that holds one is refused.
+var queryEscapeTable = func() [256]bool {
+	var t [256]bool
+	for c := range t {
+		t[c] = c <= ' ' || c >= 0x7f
+	}
+	for _, c := range []byte("\"<>\\^`{|}") {
+		t[c] = true
+	}
+	return t
+}()
+
+// indexQueryEscape returns the index of the first byte of query, from i on, that escapeQuery
+// encodes, or len(query).
+func indexQueryEscape(query []byte, i int) int {
+	for i < len(query) && !queryEscapeTable[query[i]] {
+		i++
+	}
+	return i
+}
+
+// escapeQuery returns a copy of query with the bytes a request-target cannot hold percent-encoded:
+// no whitespace is allowed in one (RFC 9112 Section 3.2), and a sender must not generate what does
+// not match the grammar (RFC 9110 Section 2.2). Every other byte stays as the Location wrote it:
+// an escape is not encoded again, a reserved character keeps the meaning it has to the target, and
+// a "%" that starts no escape is left to the server, as a browser leaves it.
+func escapeQuery(query []byte) []byte {
+	const upperHex = "0123456789ABCDEF"
+	escaped := make([]byte, 0, len(query)+16)
+	start := 0
+	for i := indexQueryEscape(query, 0); i < len(query); i = indexQueryEscape(query, start) {
+		c := query[i]
+		escaped = append(escaped, query[start:i]...)
+		escaped = append(escaped, '%', upperHex[c>>4], upperHex[c&0x0f])
+		start = i + 1
+	}
+	return append(escaped, query[start:]...)
 }
