@@ -580,8 +580,9 @@ func Test_Redirect_Back_BrowserNormalizedReferer(t *testing.T) {
 		{referer: `/docs#a\b`, expected: `/docs#a\b`},
 		{referer: "/a\\b?next=\\c\t#part\\d", expected: `/a/b?next=\c#part\d`},
 		{referer: `/%5C?q=%09#%0A`, expected: `/%5C?q=%09#%0A`},
-		// Invalid UTF-8 must survive byte-for-byte rather than becoming U+FFFD.
-		{referer: "/back?x=caf\xe9\\y", expected: "/back?x=caf\xe9\\y"},
+		// Invalid UTF-8 must survive as the byte it is, percent-encoded as any byte outside ASCII is in a
+		// Location, rather than becoming U+FFFD.
+		{referer: "/back?x=caf\xe9\\y", expected: `/back?x=caf%E9\y`},
 	}
 
 	for _, tc := range tests {

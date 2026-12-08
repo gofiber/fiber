@@ -193,7 +193,7 @@ func Test_Redirect_SameOriginTargets_Unescaped(t *testing.T) {
 		{"interior tab", "/api/*", "/$1", "/api/%09/evil.com", "/evil.com"},
 
 		// A space is percent-encoded rather than removed, so an interior one forms no authority.
-		{"interior space", "/api/*", "/$1", "/api/%20/evil.com", "/ /evil.com"},
+		{"interior space", "/api/*", "/$1", "/api/%20/evil.com", "/%20/evil.com"},
 		{"ordinary capture", "/api/*", "/$1", "/api/users", "/users"},
 	})
 }

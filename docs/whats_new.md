@@ -1253,6 +1253,8 @@ The default redirect status code has been updated from `302 Found` to `303 See O
 
 `Redirect().Back()` with a `300`, `301` or `308` status adds `Referer` to `Vary`, since the referer picks the target: a cache that stores the redirect must not send one client's target to another.
 
+`Redirect().To()`, and with it `Route()` and `Back()`, percent-encodes the control characters, spaces, non-ASCII characters and `"<>` of the `Location` it sends, and so does `c.Location()`. The field is a URI reference ([RFC 9110, Section 10.2.2](https://www.rfc-editor.org/rfc/rfc9110#section-10.2.2)), which holds none of them ([RFC 3986, Section 2](https://www.rfc-editor.org/rfc/rfc3986#section-2)): `c.Redirect().To("/café?q=a b")` used to put the raw bytes on the wire, which clients decode each in their own way, and sends `/caf%C3%A9?q=a%20b` now. That is the encoding a browser applies to those characters in every part of a URL, so a browser lands where it did before. A tab, which a browser deletes from a URL, and a CR or LF, which fasthttp turned into a space, are encoded as well. Escapes the location already has are kept, and so are a `%` that starts no escape and ``\^`{|}``, which a browser reads differently from one part of a URL to the next.
+
 ## 🌎 Client package
 
 The Gofiber client has been completely rebuilt. It includes numerous new features such as Cookiejar, request/response hooks, and more.

@@ -7824,6 +7824,92 @@ func Test_Ctx_Location(t *testing.T) {
 	require.Equal(t, "http://example.com", string(c.Response().Header.Peek(HeaderLocation)))
 }
 
+// A Location is a URI reference (RFC 9110 Section 10.2.2), which holds no control, space, non-ASCII byte or "<>
+// (RFC 3986 Section 2): they are percent-encoded, as a browser encodes them in every part of a URL. What a browser
+// reads differently from one part to the next stays as it was given.
+func Test_Ctx_Location_Escaped(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ name, location, want string }{
+		{"a URL is kept", "https://example.com:8443/a/b?c=d&e=f#g", "https://example.com:8443/a/b?c=d&e=f#g"},
+		{"reserved and unreserved characters are kept", "/-._~:/?#[]@!$&'()*+,;=", "/-._~:/?#[]@!$&'()*+,;="},
+		{"an IP literal is kept", "http://[::1]:8080/p?a[0]=1", "http://[::1]:8080/p?a[0]=1"},
+		{"escapes are kept", "/a%20b%2Fc%C3%A9", "/a%20b%2Fc%C3%A9"},
+		{"a percent that starts no escape is kept", "/100%?a=%zz", "/100%?a=%zz"},
+		{"a backslash and the like are kept", "/a\\b^c`d{e|f}?g=\\h#\\i", "/a\\b^c`d{e|f}?g=\\h#\\i"},
+		{"empty", "", ""},
+		{"space", "/target?a=b c", "/target?a=b%20c"},
+		{"surrounding spaces", " /x ", "%20/x%20"},
+		{"non-ASCII", "/caf\u00e9?q=\u20ac", "/caf%C3%A9?q=%E2%82%AC"},
+		{"non-ASCII host", "http://\u4f8b\u3048.jp/", "http://%E4%BE%8B%E3%81%88.jp/"},
+		{"invalid UTF-8", "/caf\xe9", "/caf%E9"},
+		{"quote and angle brackets", `/a"b<c>d`, "/a%22b%3Cc%3Ed"},
+		{"tab, CR and LF", "/a\tb\r\nSet-Cookie: x=1", "/a%09b%0D%0ASet-Cookie:%20x=1"},
+		{"NUL and DEL", "/a\x00b\x7f\x1f", "/a%00b%7F%1F"},
+		{"many escapes", strings.Repeat("\u00e9 ", 20), strings.Repeat("%C3%A9%20", 20)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c := apptest.Ctx(t, New())
+
+			c.Location(tc.location)
+			require.Equal(t, tc.want, string(c.Response().Header.Peek(HeaderLocation)))
+
+			c.Response().Header.Del(HeaderLocation)
+			require.NoError(t, c.Redirect().To(tc.location))
+			require.Equal(t, tc.want, string(c.Response().Header.Peek(HeaderLocation)))
+			require.Equal(t, StatusSeeOther, c.Response().StatusCode())
+		})
+	}
+}
+
+// The scan for what to escape reads a word at a time: every byte value is told apart at every place in a word and
+// in the bytes left over behind the last one.
+func Test_Ctx_Location_Escaped_EveryByte(t *testing.T) {
+	t.Parallel()
+	const digits = "0123456789ABCDEF"
+	for length := range 20 {
+		for at := range length {
+			for b := range 256 {
+				c := byte(b)
+				location := []byte(strings.Repeat("a", length))
+				location[at] = c
+				want := string(location)
+				if c <= ' ' || c >= 0x7f || c == '"' || c == '<' || c == '>' {
+					want = string(location[:at]) + "%" + string([]byte{digits[c>>4], digits[c&0x0f]}) + string(location[at+1:])
+				}
+				if got := escapeLocation(string(location)); got != want {
+					t.Fatalf("escapeLocation(%q) = %q, want %q", location, got, want)
+				}
+			}
+		}
+	}
+	// Two escapes in one word, and one in each of two.
+	require.Equal(t, "a%20%20b", escapeLocation("a  b"))
+	require.Equal(t, "%20aaaaaaa%20aaaaaaa%20", escapeLocation(" aaaaaaa aaaaaaa "))
+}
+
+// What is sent parses as the URL a browser makes of the Location that was given.
+func Test_Ctx_Location_Escaped_OnTheWire(t *testing.T) {
+	t.Parallel()
+	app := New()
+	app.Get("/", func(c Ctx) error { return c.Redirect().To(c.Query("to")) })
+
+	for _, tc := range []struct{ to, path, query string }{
+		{"/caf\u00e9 au lait?size=large cup", "/caf\u00e9 au lait", "size=large%20cup"},
+		{"/a\x00b\tc", "/a\x00b\tc", ""},
+		{"/plain?x=1", "/plain", "x=1"},
+	} {
+		t.Run(tc.to, func(t *testing.T) {
+			t.Parallel()
+			resp := apptest.Expect(t, app, "/?to="+url.QueryEscape(tc.to), StatusSeeOther)
+			location, err := resp.Location()
+			require.NoError(t, err)
+			require.Equal(t, tc.path, location.Path)
+			require.Equal(t, tc.query, location.RawQuery)
+		})
+	}
+}
+
 func Test_Ctx_Next(t *testing.T) {
 	t.Parallel()
 	app := New()

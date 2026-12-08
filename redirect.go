@@ -341,8 +341,10 @@ func (r *Redirect) OldInput(key string) OldInputData {
 }
 
 // To redirect to the URL derived from the specified path, with specified status.
+// The Location is sent as Res.Location sends it: a control, a space, a non-ASCII
+// byte and "<> are percent-encoded, and the escapes location already has are kept.
 func (r *Redirect) To(location string) error {
-	r.c.setCanonical(HeaderLocation, location)
+	r.c.setCanonical(HeaderLocation, escapeLocation(location))
 	r.c.Status(r.status)
 
 	r.processFlashMessages()

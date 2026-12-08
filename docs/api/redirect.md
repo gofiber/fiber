@@ -18,6 +18,8 @@ Redirects to a URL built from the given path. Optionally set an HTTP [status](#s
 If unspecified, status defaults to **303 See Other**.
 :::
 
+The `Location` header is written as [`c.Location`](./ctx.md#location) writes it: control characters, spaces, non-ASCII characters and `"<>` are percent-encoded, since a URI reference holds none of them ([RFC 3986 §2](https://www.rfc-editor.org/rfc/rfc3986#section-2)), and the escapes the location already has are kept. `c.Redirect().To("/café?q=a b")` sends `Location: /caf%C3%A9?q=a%20b`.
+
 ```go title="Signature"
 func (r *Redirect) To(location string) error
 ```

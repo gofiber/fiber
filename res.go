@@ -26,6 +26,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/unsent"
 	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/gofiber/utils/v2"
+	"github.com/gofiber/utils/v2/swar"
 	"github.com/valyala/bytebufferpool"
 	"github.com/valyala/fasthttp"
 )
@@ -1079,8 +1080,67 @@ func (r *DefaultRes) Links(link ...string) {
 }
 
 // Location sets the response Location HTTP header to the specified path parameter.
+//
+// The field value is a URI reference (RFC 9110 Section 10.2.2), which holds
+// neither a control, a space, a non-ASCII byte nor any of "<> (RFC 3986
+// Section 2). Those are percent-encoded, as a browser encodes them wherever
+// they stand in a URL; the escapes path already has are kept, so an encoded URL
+// is sent as it was given.
 func (r *DefaultRes) Location(path string) {
-	r.setCanonical(HeaderLocation, path)
+	r.setCanonical(HeaderLocation, escapeLocation(path))
+}
+
+// escapeLocation percent-encodes the bytes of location that no part of a URI
+// reference holds and that a browser encodes in every part of a URL: the C0
+// controls, the space, '"', '<', '>', DEL and the bytes outside ASCII. It
+// returns location itself when it has none.
+//
+// The other bytes RFC 3986 leaves out, a "%" that starts no escape and
+// \^`{|}, stay as they are. A browser reads them differently from one part of a
+// URL to the next, a backslash in the path of an http URL as a slash, so encoding
+// them would send it somewhere else than the same Location did before.
+func escapeLocation(location string) string {
+	i := locationEscapeIndex(location, 0)
+	if i < 0 {
+		return location
+	}
+
+	const upperHex = "0123456789ABCDEF"
+	// Room for a few escapes; a location that needs more grows once.
+	escaped := make([]byte, 0, len(location)+16)
+	start := 0
+	for i >= 0 {
+		c := location[i]
+		escaped = append(escaped, location[start:i]...)
+		escaped = append(escaped, '%', upperHex[c>>4], upperHex[c&0x0F])
+		start = i + 1
+		i = locationEscapeIndex(location, start)
+	}
+	escaped = append(escaped, location[start:]...)
+	return utils.UnsafeString(escaped)
+}
+
+// locationEscapeIndex returns the index of the first byte of s, from i on, that
+// escapeLocation encodes, or -1. It scans eight bytes at a time: every redirect
+// and every link target passes through here, and nearly all of them hold none.
+func locationEscapeIndex(s string, i int) int {
+	n := len(s)
+	for ; i+swar.WordLen <= n; i += swar.WordLen {
+		w := swar.Load8(s, i)
+		// The lanes outside 0x21 to 0x7E, which are the controls, the space, DEL and the bytes
+		// outside ASCII, and the three bytes inside it.
+		m := swar.MatchRangeMask(w, 0x21, 0x7e) ^ swar.HighBits
+		m |= swar.MatchByteMask(w, '"') | swar.MatchByteMask(w, '<') | swar.MatchByteMask(w, '>')
+		if m != 0 {
+			return i + swar.FirstLane(m)
+		}
+	}
+	for ; i < n; i++ {
+		if c := s[i]; c <= ' ' || c >= 0x7f || c == '"' || c == '<' || c == '>' {
+			return i
+		}
+	}
+	return -1
 }
 
 // OriginalURL contains the original request URL.
