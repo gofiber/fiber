@@ -37,7 +37,7 @@ const invalidPathSentinel = "/__fiber_invalid__"
 type rewrite struct {
 	path   []byte
 	sent   []byte                  // the request URI's path as sent, while a listing is built from the routed one
-	header fasthttp.ResponseHeader // the response header before the file server, which wipes it on a 403 and a 304
+	header fasthttp.ResponseHeader // the response header before the file server, which keeps only a 304's own fields
 }
 
 // rewriteKey is the fasthttp user-value key under which PathRewrite finds the rewrite.
@@ -140,7 +140,7 @@ func (s *fileServer) requestPath(dst []byte, p string, end int) ([]byte, bool) {
 	if s.wildcard != "" && end > 0 && !s.plainPrefix(p[:end]) {
 		return dst, false
 	}
-	addTrailingSlash, mountPoint := false, false
+	mountPoint := false
 	switch {
 	case s.rootIsFile:
 		// If the root is a file, we need to reset the path to "/" always. What the
@@ -161,9 +161,6 @@ func (s *fileServer) requestPath(dst []byte, p string, end int) ([]byte, bool) {
 		return dst, false
 	default:
 		p = p[end:]
-		// the slash lets fasthttp serve a directory index without a redirect; under
-		// StrictRouting a directory named without it is redirected to dir/ instead
-		addTrailingSlash = !s.strictRouting
 		mountPoint = s.strictRouting && end > 0 && p == ""
 	}
 
@@ -173,9 +170,6 @@ func (s *fileServer) requestPath(dst []byte, p string, end int) ([]byte, bool) {
 		dst = append(dst, '/')
 	}
 	dst = append(dst, p...)
-	if addTrailingSlash && dst[len(dst)-1] != '/' {
-		dst = append(dst, '/')
-	}
 
 	// PathRewrite skips fasthttp's Path() normalization; fspath lists what
 	// each check covers instead.
@@ -183,12 +177,21 @@ func (s *fileServer) requestPath(dst []byte, p string, end int) ([]byte, bool) {
 		(!s.rootIsFile && fspath.Aliased(dst[start:])) {
 		return dst[:0], false
 	}
-	// fasthttp drops a trailing slash before it opens the name, so file/ would
-	// serve the file the router and middleware matched only as file
-	if s.strictRouting && !s.rootIsFile && len(dst) > start+1 && dst[len(dst)-1] == '/' && s.namesFile(dst[:len(dst)-1]) {
-		return dst[:0], false
+	// fasthttp answers name/ only with a directory, while the router matches file/ as file without StrictRouting;
+	// fasthttp still serves the index of a directory whose request URI ends in the slash.
+	if !s.strictRouting && len(dst) > start+1 && dst[len(dst)-1] == '/' {
+		dst = dst[:len(dst)-1]
 	}
 	return dst, true
+}
+
+// serve runs the file server; a caller's fs.FS runs its code while the response is written.
+func (s *fileServer) serve(fctx *fasthttp.RequestCtx) {
+	if s.fsys == nil {
+		filestream.Serve(fctx, s.handler)
+		return
+	}
+	s.handler(fctx)
 }
 
 // plainPrefix reports whether prefix, the routed path before the name on a parameter
@@ -199,19 +202,6 @@ func (s *fileServer) plainPrefix(prefix string) bool {
 		return false
 	}
 	return !s.browse || (!strings.ContainsAny(prefix, `%\?#`) && utils.IndexControl(prefix) < 0)
-}
-
-// namesFile reports whether p, a path for the file server without its
-// trailing slash, names a regular file.
-func (s *fileServer) namesFile(p []byte) bool {
-	var info fs.FileInfo
-	var err error
-	if s.fsys != nil {
-		info, err = fs.Stat(s.fsys, string(p[1:]))
-	} else {
-		info, err = os.Stat(s.root + string(p))
-	}
-	return err == nil && info.Mode().IsRegular()
 }
 
 // errEmptyRoot is the panic for a root on disk left empty: it would name the
@@ -329,6 +319,7 @@ func New(root string, cfg ...Config) fiber.Handler {
 			CacheDuration:            config.CacheDuration,
 			SkipCache:                skipCache,
 			IndexNames:               config.IndexNames,
+			KeepHeadersOnError:       true,
 			PathNotFound: func(fctx *fasthttp.RequestCtx) {
 				fctx.Response.SetStatusCode(fiber.StatusNotFound)
 			},
@@ -450,24 +441,24 @@ func New(root string, cfg ...Config) fiber.Handler {
 				uri.SetPath(target[:pathEnd(target)])
 			}
 
-			// Serve file. Bridge until fasthttp's FS keeps the headers on an error (valyala/fasthttp#2616): it wipes
-			// the response to refuse a directory without an index, which static passes on as a miss.
-			fctx.Response.Header.CopyTo(&rw.header)
-			if server.fsys == nil {
-				filestream.Serve(fctx, server.handler)
-			} else {
-				server.handler(fctx) // a caller's fs.FS runs its code while the response is written
+			// fasthttp keeps only the fields a 304 must repeat, which has to say what the 200 would: without a
+			// guard's "private, no-store" there, MaxAge below would write "max-age" in its place. Only
+			// If-Modified-Since leads to a 304; the file server sends no ETag.
+			conditional := len(fctx.Request.Header.Peek(fiber.HeaderIfModifiedSince)) > 0
+			if conditional {
+				fctx.Response.Header.CopyTo(&rw.header)
 			}
-			switch fctx.Response.StatusCode() {
-			case fiber.StatusForbidden:
-				rw.header.CopyTo(&fctx.Response.Header)
-				fctx.Response.SetStatusCode(fiber.StatusForbidden)
-			case fiber.StatusNotModified:
-				// fasthttp wipes the response for a 304 too, which has to say what the 200 would: without a guard's
-				// "private, no-store" there, MaxAge below would write "max-age" in its place.
-				if filestream.NotModified(&fctx.Response, &rw.header) {
-					c.Vary(fiber.HeaderAcceptEncoding)
-				}
+			server.serve(fctx)
+			// the router matches dir as dir/ without StrictRouting, so a directory is served, not redirected
+			if !server.strictRouting && fctx.Response.StatusCode() == fiber.StatusFound {
+				fctx.Response.Header.Del(fiber.HeaderLocation)
+				fctx.Response.SetStatusCode(fiber.StatusOK)
+				rw.path = append(rw.path, '/')
+				server.serve(fctx)
+			}
+			if conditional && fctx.Response.StatusCode() == fiber.StatusNotModified &&
+				filestream.NotModified(&fctx.Response, &rw.header) {
+				c.Vary(fiber.HeaderAcceptEncoding)
 			}
 
 			if rerouted {

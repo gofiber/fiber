@@ -482,8 +482,8 @@ func Test_Detach(t *testing.T) {
 	})
 }
 
-// Test_KeepReceivedOrder pins that repeated lines go back to received order after
-// fasthttp's Del moved the last line into the removed one's slot.
+// Test_KeepReceivedOrder pins that repeated lines stay in received order. fasthttp before 1.82 moved the last
+// line into the slot of one Del removed.
 func Test_KeepReceivedOrder(t *testing.T) {
 	t.Parallel()
 	forwarding := func(name []byte) bool { return bytes.HasPrefix(bytes.ToLower(name), []byte("x-forwarded-")) }
@@ -503,17 +503,17 @@ func Test_KeepReceivedOrder(t *testing.T) {
 			require.Equal(t, before, h.String(), "nothing to restore")
 
 			Del(h, "X-Junk", canonical)
-			require.Equal(t, []string{"https", "http"}, lines(h, "X-Forwarded-Proto", canonical))
+			require.Equal(t, []string{"http", "https"}, lines(h, "X-Forwarded-Proto", canonical))
 			require.True(t, KeepReceivedOrder(h, h.RawHeaders(), forwarding))
 			require.Equal(t, []string{"client", "proxy"}, lines(h, "X-Forwarded-For", canonical))
 			require.Equal(t, []string{"http", "https"}, lines(h, "X-Forwarded-Proto", canonical))
 			require.Equal(t, []string{"o"}, lines(h, "X-Other", canonical))
 
-			// An added line, which a later Del moves in front of the received ones, follows them.
+			// An added line follows the received ones.
 			h = readRequestHeader(t, raw, canonical)
 			h.Add("X-Forwarded-For", "app")
 			Del(h, "X-Junk", canonical)
-			require.Equal(t, []string{"app", "client", "proxy"}, lines(h, "X-Forwarded-For", canonical))
+			require.Equal(t, []string{"client", "proxy", "app"}, lines(h, "X-Forwarded-For", canonical))
 			require.True(t, KeepReceivedOrder(h, h.RawHeaders(), forwarding))
 			require.Equal(t, []string{"client", "proxy", "app"}, lines(h, "X-Forwarded-For", canonical))
 			require.Equal(t, []string{"http", "https"}, lines(h, "X-Forwarded-Proto", canonical))
@@ -543,7 +543,7 @@ func Test_KeepReceivedOrder(t *testing.T) {
 		require.True(t, bytes.Contains(h.RawHeaders(), []byte("X-Note: a\n b\n")))
 		h.Add("X-Forwarded-For", "app")
 		Del(h, "X-Junk", true)
-		require.Equal(t, []string{"app", "client"}, lines(h, "X-Forwarded-For", true))
+		require.Equal(t, []string{"client", "app"}, lines(h, "X-Forwarded-For", true))
 		require.True(t, KeepReceivedOrder(h, h.RawHeaders(), forwarding))
 		require.Equal(t, []string{"client", "app"}, lines(h, "X-Forwarded-For", true))
 	})
@@ -555,7 +555,7 @@ func Test_KeepReceivedOrder(t *testing.T) {
 		require.Equal(t, []string{"client "}, lines(h, "X-Forwarded-For", true))
 		h.Add("X-Forwarded-For", "app")
 		Del(h, "X-Junk", true)
-		require.Equal(t, []string{"app", "client "}, lines(h, "X-Forwarded-For", true))
+		require.Equal(t, []string{"client ", "app"}, lines(h, "X-Forwarded-For", true))
 		require.True(t, KeepReceivedOrder(h, h.RawHeaders(), forwarding))
 		require.Equal(t, []string{"client ", "app"}, lines(h, "X-Forwarded-For", true))
 	})
@@ -570,7 +570,7 @@ func Test_KeepReceivedOrder(t *testing.T) {
 		require.Empty(t, h.RawHeaders())
 		h.Add("X-Forwarded-For", "app")
 		Del(h, "X-Junk", true)
-		require.Equal(t, []string{"app", "client, 6.6.6.6"}, lines(h, "X-Forwarded-For", true))
+		require.Equal(t, []string{"client, 6.6.6.6", "app"}, lines(h, "X-Forwarded-For", true))
 		require.True(t, KeepReceivedOrder(h, Received(req), forwarding))
 		require.Equal(t, []string{"client, 6.6.6.6", "app"}, lines(h, "X-Forwarded-For", true))
 	})
@@ -604,7 +604,7 @@ func Test_KeepReceivedOrder_InOrderDoesNotAllocate(t *testing.T) {
 	require.Zero(t, allocs)
 }
 
-// Test_ReceivedOrder pins the order a name's lines are read in after fasthttp's Del moved one of them.
+// Test_ReceivedOrder pins the order a name's lines are read in after a Del.
 func Test_ReceivedOrder(t *testing.T) {
 	t.Parallel()
 	const head = "GET / HTTP/1.1\r\nHost: app.example\r\nX-Junk: 1\r\n"
@@ -619,17 +619,17 @@ func Test_ReceivedOrder(t *testing.T) {
 			t.Parallel()
 			h := readRequestHeader(t, head+"X-Forwarded-For: client\r\nAccept: */*\r\nX-Forwarded-For:\tproxy \r\n\r\n", canonical)
 			Del(h, "X-Junk", canonical)
-			require.Equal(t, []string{"proxy", "client"}, read(h, nil), "the store lost the order")
+			require.Equal(t, []string{"client", "proxy"}, read(h, nil), "the store keeps the order since fasthttp 1.82")
 			require.Equal(t, []string{"client", "proxy"}, read(h, h.RawHeaders()))
 
-			// A line added in code follows the received ones, even once a Del moved it in front of them.
+			// A line added in code follows the received ones.
 			h = readRequestHeader(t, head+"X-Forwarded-For: client\r\nX-Forwarded-For: proxy\r\n\r\n", canonical)
 			h.Add("X-Forwarded-For", "app")
 			Del(h, "X-Junk", canonical)
 			require.Equal(t, []string{"client", "proxy", "app"}, read(h, h.RawHeaders()))
 
 			// Without a received block the stored order stands.
-			require.Equal(t, []string{"app", "client", "proxy"}, read(h, nil))
+			require.Equal(t, []string{"client", "proxy", "app"}, read(h, nil))
 		})
 	}
 
@@ -679,8 +679,8 @@ func Test_ReceivedOrder(t *testing.T) {
 	})
 }
 
-// Test_OrderValues pins that a net/http header filled from the store gets each repeated name's values back in
-// received order after fasthttp's Del moved the last line into the removed one's slot.
+// Test_OrderValues pins that a net/http header filled from the store has each repeated name's values in
+// received order.
 func Test_OrderValues(t *testing.T) {
 	t.Parallel()
 	const raw = "GET / HTTP/1.1\r\nHost: app.example\r\nX-Junk: 1\r\nX-Forwarded-For: client\r\nVia: 1.1 a\r\n" +
@@ -701,13 +701,13 @@ func Test_OrderValues(t *testing.T) {
 			h := readRequestHeader(t, raw, canonical)
 			Del(h, "X-Junk", canonical)
 			values := valuesOf(h)
-			require.Equal(t, []string{"proxy", "client"}, values["X-Forwarded-For"])
+			require.Equal(t, []string{"client", "proxy"}, values["X-Forwarded-For"])
 			OrderValues(h.RawHeaders(), values)
 			require.Equal(t, []string{"client", "proxy"}, values["X-Forwarded-For"])
 			require.Equal(t, []string{"1.1 a", "1.1 b"}, values["Via"])
 			require.Equal(t, []string{"o"}, values["X-Other"])
 
-			// An added line, which a later Del moves in front of the received ones, follows them.
+			// An added line follows the received ones.
 			h = readRequestHeader(t, raw, canonical)
 			h.Add("X-Forwarded-For", "app")
 			h.Add("Via", "1.1 a")
@@ -758,7 +758,7 @@ func Test_OrderValues(t *testing.T) {
 		h := readRequestHeader(t, raw.String()+"\r\n", true)
 		Del(h, "X-Junk", true)
 		values := valuesOf(h)
-		require.NotEqual(t, want, values["Via"])
+		require.Equal(t, want, values["Via"])
 		OrderValues(h.RawHeaders(), values)
 		require.Equal(t, want, values["Via"])
 	})
