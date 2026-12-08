@@ -1358,6 +1358,7 @@ func (r *DefaultRes) SendFile(file string, config ...SendFile) error {
 			CacheDuration:          cfg.CacheDuration,
 			SkipCache:              cfg.CacheDuration < 0 || !cacheHandler,
 			IndexNames:             []string{sendFileIndexName},
+			KeepHeadersOnError:     true,
 			PathNotFound: func(ctx *fasthttp.RequestCtx) {
 				ctx.Response.SetStatusCode(StatusNotFound)
 			},

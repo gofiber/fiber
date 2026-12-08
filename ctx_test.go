@@ -6574,6 +6574,33 @@ func Test_Ctx_SendFile_DirectoryIsNotFound(t *testing.T) {
 	}
 }
 
+func Test_Ctx_SendFile_ErrorKeepsHeaders(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "a.txt"), []byte("0123456789"), 0o600))
+	app := New()
+	app.Get("/*", func(c Ctx) error {
+		c.Set(HeaderCacheControl, "private")
+		c.Cookie(&Cookie{Name: "session", Value: "s1"})
+		return c.SendFile(dir+"/"+c.Params("*"), SendFile{ByteRange: true})
+	})
+
+	for _, tc := range []struct {
+		req    *http.Request
+		status int
+	}{
+		{req: apptest.Req(MethodGet, "/"), status: StatusForbidden},
+		{
+			req:    apptest.Req(MethodGet, "/a.txt", apptest.WithHeader(HeaderRange, "bytes=20-30")),
+			status: StatusRequestedRangeNotSatisfiable,
+		},
+	} {
+		resp := apptest.Expect(t, app, tc.req, tc.status)
+		require.Equal(t, "private", resp.Header.Get(HeaderCacheControl))
+		require.Contains(t, resp.Header.Get(HeaderSetCookie), "session=s1")
+	}
+}
+
 // Test_Ctx_SendFile_DecodedParamWithRoot pins the recipe the SendFile docs give
 // for a name taken from a route parameter under the default configuration,
 // where c.Params keeps the escapes the router keeps: decode the parameter and
