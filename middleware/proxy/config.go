@@ -91,8 +91,8 @@ type Config struct {
 	//
 	// Note: even when KeepConnectionHeader is true, other RFC 9110 §7.6.1
 	// hop-by-hop headers (Keep-Alive, Proxy-Authenticate,
-	// Proxy-Authorization, TE, Trailer, Transfer-Encoding, Upgrade) are
-	// still stripped. To preserve every hop-by-hop header, set
+	// Proxy-Authorization, Proxy-Connection, TE, Trailer, Transfer-Encoding,
+	// Upgrade) are still stripped. To preserve every hop-by-hop header, set
 	// SecurityPolicy.KeepHopByHopHeaders.
 	//
 	// Optional. Default: false

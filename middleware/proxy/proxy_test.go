@@ -2393,7 +2393,8 @@ func matchingFieldLines(c fiber.Ctx, names ...string) []string {
 // header through an intermediary required to drop it.
 func Test_Proxy_HopByHopHeadersStrippedWhateverTheirCase(t *testing.T) {
 	t.Parallel()
-	addr, seen := proxyTestFieldLinesUpstream(t, "upstream", "Upgrade", "TE", "Keep-Alive", "Connection", "X-Smuggled")
+	addr, seen := proxyTestFieldLinesUpstream(t, "upstream",
+		"Upgrade", "TE", "Keep-Alive", "Proxy-Connection", "Connection", "X-Smuggled")
 
 	app := fiber.New(fiber.Config{DisableHeaderNormalizing: true})
 	app.Use(Forward("http://" + addr))
@@ -2403,6 +2404,7 @@ func Test_Proxy_HopByHopHeadersStrippedWhateverTheirCase(t *testing.T) {
 		"x-smuggled: through-the-proxy\r\n"+
 		"upgrade: websocket\r\n"+
 		"te: trailers\r\n"+
+		"proxy-connection: keep-alive\r\n"+
 		"keep-alive: timeout=5\r\n\r\n")
 	require.Equal(t, "upstream", body)
 
@@ -2541,6 +2543,7 @@ func Test_Proxy_ResponseStripIgnoresTheAppsNormalizationSetting(t *testing.T) {
 		c.Response().Header.Set("keep-alive", "timeout=5")
 		c.Response().Header.Set("upgrade", "websocket")
 		c.Response().Header.Set("te", "trailers")
+		c.Response().Header.Set("proxy-connection", "keep-alive")
 		return c.SendString("upstream")
 	})
 	addr := listenUpstream(t, upstream)
@@ -2553,7 +2556,8 @@ func Test_Proxy_ResponseStripIgnoresTheAppsNormalizationSetting(t *testing.T) {
 
 	resp := apptest.Expect(t, app, "/", fiber.StatusOK)
 
-	for _, name := range []string{fiber.HeaderKeepAlive, fiber.HeaderUpgrade, fiber.HeaderTE} {
+	stripped := []string{fiber.HeaderKeepAlive, fiber.HeaderUpgrade, fiber.HeaderTE, fasthttp.HeaderProxyConnection}
+	for _, name := range stripped {
 		require.Empty(t, resp.Header.Values(name),
 			"%s must not reach the client whatever case the upstream wrote it in", name)
 	}

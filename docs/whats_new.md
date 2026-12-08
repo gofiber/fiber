@@ -2266,6 +2266,8 @@ The response of an upstream goes out in the proxy's own HTTP version. The status
 
 An `OPTIONS` request has its `Max-Forwards` counted down as a `TRACE` request has, and one with `Max-Forwards: 0` is no longer forwarded. An intermediary must check and update the field for both methods, and at zero answer as the final recipient ([RFC 9110, Section 7.6.2](https://www.rfc-editor.org/rfc/rfc9110#section-7.6.2)); the proxy used to pass an `OPTIONS` on with the field as received, so a client could not address a hop of the chain with it. The proxy now answers such a request itself with `200 OK`, `Content-Length: 0` and an `Allow` header that names the methods the app routes ([`RequestMethods`](./api/fiber.md#requestmethods)). A `TRACE` with `Max-Forwards: 0` is answered with `501 Not Implemented`, as before.
 
+`Proxy-Connection` is stripped with the other hop-by-hop headers, from the request before it is forwarded and from the upstream's response. It is one of the fields an intermediary should remove whether or not `Connection` lists them ([RFC 9110, Section 7.6.1](https://www.rfc-editor.org/rfc/rfc9110#section-7.6.1)), and the proxy used to pass it on in both directions. `SecurityPolicy.KeepHopByHopHeaders` keeps it along with the others.
+
 ### Recover
 
 The Recover middleware allows customizing the error it returns. Set a `PanicHandler` in its `Config` to change the default behavior.

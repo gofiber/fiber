@@ -16,11 +16,17 @@ import (
 // intermediaries must not forward. Stripping these prevents request
 // smuggling (Transfer-Encoding/TE), proxy-credential forwarding
 // (Proxy-Authorization), and protocol-upgrade leaks.
+//
+// Proxy-Connection is one of the five the section has an intermediary remove
+// whether or not Connection lists them, with Keep-Alive, TE, Transfer-Encoding
+// and Upgrade: what a client sends a proxy in place of Connection (RFC 9112
+// Appendix C.2.2) is about its connection to this hop, not to the next.
 var hopByHopHeaders = []string{
 	fiber.HeaderConnection,
 	fiber.HeaderKeepAlive,
 	fiber.HeaderProxyAuthenticate,
 	fiber.HeaderProxyAuthorization,
+	fasthttp.HeaderProxyConnection, // fiber has no constant for it
 	fiber.HeaderTE,
 	fiber.HeaderTrailer,
 	fiber.HeaderTransferEncoding,
