@@ -28,7 +28,10 @@ type Config struct {
 	SuccessHandler fiber.Handler
 
 	// ErrorHandler defines a function which is executed for an invalid key.
-	// It may be used to define a custom error.
+	// It may be used to define a custom error. Its response keeps the
+	// challenge when it answers 401 or 407, and with a Bearer challenge also
+	// when it answers the status RFC 6750 section 3.1 pairs with Error: 403
+	// for `insufficient_scope` and 400 for `invalid_request`.
 	//
 	// Optional. Default: 401 with the body "missing or invalid API Key" (ErrMissingOrMalformedAPIKey)
 	ErrorHandler fiber.ErrorHandler
@@ -59,7 +62,7 @@ type Config struct {
 	// when the request carried no credentials or used an Authorization
 	// scheme other than Bearer, as RFC 6750 section 3 asks.
 	//
-	// Optional. Default: "".
+	// Optional. Default: "", which sends `invalid_token`.
 	Error string
 
 	// ErrorDescription is the RFC 6750 `error_description` parameter

@@ -2,6 +2,7 @@ package keyauth
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/subtle"
 	"errors"
@@ -402,7 +403,7 @@ func Test_HeaderScheme(t *testing.T) {
 			authorization: "Bearer " + CorrectKey,
 			status:        http.StatusUnauthorized,
 			body:          ErrMissingOrMalformedAPIKey.Error(),
-			challenge:     `Bearer realm="Restricted"`,
+			challenge:     `Bearer realm="Restricted", error="invalid_token"`,
 		},
 	}
 
@@ -436,25 +437,54 @@ func Test_Challenge(t *testing.T) {
 		return func(c fiber.Ctx, _ error) error { return c.Status(status).SendString(text) }
 	}
 	const bearer, apiKey = `Bearer realm="Restricted"`, `ApiKey realm="Restricted"`
+	const invalidToken, scopeRead = `, error="invalid_token"`, `, error="insufficient_scope", scope="read"`
+	// forbidden and badRequest answer a refused request with the status RFC 6750 section 3.1 pairs with
+	// insufficient_scope and with invalid_request.
+	forbidden, badRequest := answerStatus(fiber.StatusForbidden, "forbidden"), answerWith(fiber.ErrBadRequest)
 	queryThenScheme := extractors.Chain(extractors.FromQuery("q"), extractors.FromAuthHeader("MyScheme"))
 	queryThenCookie := extractors.Chain(extractors.FromQuery("q"), extractors.FromCookie("c"))
-	twoSchemes := extractors.Chain(extractors.FromAuthHeader("Bearer"), extractors.FromAuthHeader("ApiKey"))
+	bearerOnly := extractors.FromAuthHeader("Bearer")
+	bearerThenQuery := extractors.Chain(bearerOnly, extractors.FromQuery("q"))
+	twoSchemes := extractors.Chain(bearerOnly, extractors.FromAuthHeader("ApiKey"))
+	// scoped names insufficient_scope as the error of a refused key and answers it with answer.
+	scoped := func(answer fiber.ErrorHandler, from extractors.Extractor) Config {
+		cfg := Config{Validator: invalid, Extractor: from, ErrorHandler: answer}
+		cfg.Error, cfg.Scope = ErrorInsufficientScope, "read"
+		return cfg
+	}
 
 	tests := []struct {
 		name          string
+		target        string // the request target, "/" when empty
 		authorization string
 		www           string // the WWW-Authenticate header of the answer, "" for none
 		proxy         string // the Proxy-Authenticate header of the answer, "" for none
 		config        Config
 		status        int
 	}{
+		// A token that was presented and refused is an invalid_token unless Error says otherwise (RFC 6750 section 3).
 		{
 			name: "default config on failure", config: Config{Validator: failing}, authorization: "Bearer somekey",
-			status: fiber.StatusUnauthorized, www: bearer,
+			status: fiber.StatusUnauthorized, www: bearer + invalidToken,
 		},
 		{
 			name: "custom realm on failure", config: Config{Validator: failing, Realm: "My Custom Realm"},
-			authorization: "Bearer somekey", status: fiber.StatusUnauthorized, www: `Bearer realm="My Custom Realm"`,
+			authorization: "Bearer somekey", status: fiber.StatusUnauthorized,
+			www: `Bearer realm="My Custom Realm"` + invalidToken,
+		},
+		{
+			name: "default config with a malformed token", config: Config{Validator: failing},
+			authorization: "Bearer a b", status: fiber.StatusUnauthorized, www: bearer + invalidToken,
+		},
+		{
+			name: "default config with a refused key from another source", target: "/?q=somekey",
+			config: Config{Validator: failing, Extractor: bearerThenQuery},
+			status: fiber.StatusUnauthorized, www: bearer + invalidToken,
+		},
+		{
+			// RFC 6750 section 3.1 has no error code sent to a request without authentication information.
+			name: "default config with another auth method", config: Config{Validator: failing},
+			authorization: "Basic dXNlcjpwYXNz", status: fiber.StatusUnauthorized, www: bearer,
 		},
 		{
 			name: "default header for non-auth-header extractor", status: fiber.StatusUnauthorized, www: apiKey,
@@ -554,9 +584,47 @@ func Test_Challenge(t *testing.T) {
 				ErrorHandler: answerStatus(fiber.StatusProxyAuthRequired, "proxy auth"),
 			},
 		},
+		// The challenge goes with the status RFC 6750 section 3.1 pairs with the configured error: 403 with
+		// insufficient_scope and 400 with invalid_request, as 401 with invalid_token.
 		{
-			name: "no challenge unless the answer is a 401", authorization: "Bearer bad", status: http.StatusForbidden,
-			config: Config{Validator: invalid, ErrorHandler: answerStatus(fiber.StatusForbidden, "forbidden")},
+			name: "insufficient scope answered 403", authorization: "Bearer k", status: http.StatusForbidden,
+			config: scoped(forbidden, bearerOnly), www: bearer + scopeRead,
+		},
+		{
+			name: "insufficient scope answered a returned 403", authorization: "Bearer k", status: http.StatusForbidden,
+			config: scoped(answerWith(fiber.ErrForbidden), bearerOnly), www: bearer + scopeRead,
+		},
+		{
+			name: "insufficient scope answered 403 in a chain", authorization: "Bearer k", status: http.StatusForbidden,
+			config: scoped(forbidden, twoSchemes), www: bearer + scopeRead + ", " + apiKey,
+		},
+		{
+			// Without credentials the challenge names no error, whatever the status (RFC 6750 section 3.1).
+			name: "insufficient scope answered 403 without credentials", status: http.StatusForbidden,
+			config: scoped(forbidden, bearerOnly), www: bearer,
+		},
+		{
+			name: "invalid request answered 400", authorization: "Bearer a b", status: http.StatusBadRequest,
+			config: Config{Validator: invalid, Error: ErrorInvalidRequest, ErrorHandler: badRequest},
+			www:    bearer + `, error="invalid_request"`,
+		},
+		{
+			name: "no challenge with a 403 unless the error is insufficient_scope", authorization: "Bearer bad",
+			status: http.StatusForbidden, config: Config{Validator: invalid, ErrorHandler: forbidden},
+		},
+		{
+			name: "no challenge with a 403 for invalid_request", authorization: "Bearer bad",
+			config: Config{Validator: invalid, Error: ErrorInvalidRequest, ErrorHandler: forbidden},
+			status: http.StatusForbidden,
+		},
+		{
+			name: "no challenge with a 400 for insufficient_scope", authorization: "Bearer bad",
+			status: http.StatusBadRequest, config: scoped(badRequest, bearerOnly),
+		},
+		{
+			// RFC 6750 is about the Bearer scheme: another one is challenged with a 401 or a 407 alone.
+			name: "no challenge with a 403 for another scheme", authorization: "ApiKey k", status: http.StatusForbidden,
+			config: scoped(forbidden, extractors.FromAuthHeader("ApiKey")),
 		},
 		{
 			name: "default challenge for a non-auth extractor", status: http.StatusUnauthorized, www: apiKey,
@@ -568,7 +636,7 @@ func Test_Challenge(t *testing.T) {
 		},
 		{
 			name: "proxy authentication required", authorization: "Bearer bad",
-			status: http.StatusProxyAuthRequired, proxy: bearer,
+			status: http.StatusProxyAuthRequired, proxy: bearer + invalidToken,
 			config: Config{Validator: invalid, ErrorHandler: answerStatus(fiber.StatusProxyAuthRequired, "proxy auth")},
 		},
 		// The challenge must be set when the ErrorHandler returns the *fiber.Error instead of writing it.
@@ -608,7 +676,9 @@ func Test_Challenge(t *testing.T) {
 			app.Use(New(tc.config))
 			app.Get("/", func(c fiber.Ctx) error { return c.SendString("OK") })
 
-			resp := apptest.Expect(t, app, apptest.Req(fiber.MethodGet, "/", apptest.WithHeaderIf(fiber.HeaderAuthorization, tc.authorization)), tc.status)
+			authorization := apptest.WithHeaderIf(fiber.HeaderAuthorization, tc.authorization)
+			req := apptest.Req(fiber.MethodGet, cmp.Or(tc.target, "/"), authorization)
+			resp := apptest.Expect(t, app, req, tc.status)
 			require.Equal(t, tc.www, resp.Header.Get(fiber.HeaderWWWAuthenticate), fiber.HeaderWWWAuthenticate)
 			require.Equal(t, tc.proxy, resp.Header.Get(fiber.HeaderProxyAuthenticate), fiber.HeaderProxyAuthenticate)
 		})

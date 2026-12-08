@@ -2,6 +2,7 @@ package keyauth
 
 import (
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 
@@ -40,6 +41,7 @@ func New(config ...Config) fiber.Handler {
 	// Built once from config; bareChallenge leaves out the error parameters (RFC 6750 section 3).
 	challengeValue := buildChallenge(&cfg, authSchemes, bearerErrorParams(&cfg))
 	bareChallenge := buildChallenge(&cfg, authSchemes, "")
+	errorStatus := bearerErrorStatus(&cfg, authSchemes)
 
 	// Return middleware handler
 	return func(c fiber.Ctx) error {
@@ -74,7 +76,13 @@ func New(config ...Config) fiber.Handler {
 		if errors.As(handlerErr, &fiberErr) && fiberErr != nil {
 			status = fiberErr.Code
 		}
-		if status == fiber.StatusUnauthorized || status == fiber.StatusProxyAuthRequired {
+		// A resource server must include WWW-Authenticate when a request carries no
+		// token, or none that gives access (RFC 6750 section 3), and the error that
+		// says why does not always go with a 401: section 3.1 pairs
+		// insufficient_scope with 403 and invalid_request with 400. An ErrorHandler
+		// that answers the status of the configured error keeps the challenge, as
+		// one that answers 401 does.
+		if status == fiber.StatusUnauthorized || status == fiber.StatusProxyAuthRequired || status == errorStatus {
 			header := fiber.HeaderWWWAuthenticate
 			if status == fiber.StatusProxyAuthRequired {
 				header = fiber.HeaderProxyAuthenticate
@@ -109,15 +117,43 @@ func usesBearerScheme(header string) bool {
 		(len(header) == len(scheme) || header[len(scheme)] == ' ')
 }
 
-// bearerErrorParams formats the RFC 6750 error parameters configured for
-// Bearer challenges, starting with a separator, or "" when none is set.
+// bearerErrorStatus returns the status RFC 6750 section 3.1 pairs with the
+// error of the Bearer challenge: 403 for insufficient_scope, 400 for
+// invalid_request and 401 for invalid_token. Without a Bearer challenge there is
+// no such error, and the status is the 401 every scheme is challenged with.
+func bearerErrorStatus(cfg *Config, authSchemes []string) int {
+	if !slices.ContainsFunc(authSchemes, isBearer) {
+		return fiber.StatusUnauthorized
+	}
+	switch cfg.Error {
+	case ErrorInsufficientScope:
+		return fiber.StatusForbidden
+	case ErrorInvalidRequest:
+		return fiber.StatusBadRequest
+	default:
+		return fiber.StatusUnauthorized
+	}
+}
+
+// isBearer reports whether scheme names the Bearer scheme, which is
+// case-insensitive as every auth-scheme is.
+func isBearer(scheme string) bool {
+	return utils.EqualFold(scheme, "Bearer")
+}
+
+// bearerErrorParams formats the RFC 6750 error parameters of a Bearer
+// challenge, starting with a separator. Without a configured Error the code is
+// invalid_token: a request that included a token and failed authentication
+// should be told why (RFC 6750 section 3), and that is the code of a token that
+// is "expired, revoked, malformed, or invalid for other reasons" (section 3.1).
 func bearerErrorParams(cfg *Config) string {
-	if cfg.Error == "" {
-		return ""
+	code := cfg.Error
+	if code == "" {
+		code = ErrorInvalidToken
 	}
 	b := make([]byte, 0, 64)
 	b = append(b, `, error="`...)
-	b = append(b, quotedstring.Escape(cfg.Error)...)
+	b = append(b, quotedstring.Escape(code)...)
 	b = append(b, '"')
 	if cfg.ErrorDescription != "" {
 		b = append(b, `, error_description="`...)
@@ -150,7 +186,7 @@ func buildChallenge(cfg *Config, authSchemes []string, errorParams string) strin
 		b = append(b, ` realm="`...)
 		b = append(b, quotedstring.Escape(cfg.Realm)...)
 		b = append(b, '"')
-		if utils.EqualFold(scheme, "Bearer") {
+		if isBearer(scheme) {
 			b = append(b, errorParams...)
 		}
 		challenges = append(challenges, string(b))
