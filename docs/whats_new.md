@@ -1852,6 +1852,8 @@ When all origins are allowed (the default), `Access-Control-Allow-Origin: *` is 
 
 An IPv6 host in `AllowOrigins` is written in the form browsers send in `Origin`, so `http://[0:0:0:0:0:0:0:1]:3000` matches `Origin: http://[::1]:3000`.
 
+A host outside ASCII in `AllowOrigins` is converted to the Punycode form that an `Origin` carries, which is always ASCII ([RFC 6454, Section 7.3](https://www.rfc-editor.org/rfc/rfc6454#section-7.3)): `https://münchen.example` and `https://*.bücher.example` now match `Origin: https://xn--mnchen-3ya.example` and `Origin: https://shop.xn--bcher-kva.example`. Such an entry used to be accepted and to match no browser, while an `Origin` sent in UTF-8, which no browser sends, matched it and was echoed in `Access-Control-Allow-Origin` with its non-ASCII bytes; that value no longer matches.
+
 ### Compression
 
 - Added support for `zstd` compression alongside `gzip`, `deflate`, and `brotli`.
@@ -1876,6 +1878,8 @@ The CSRF middleware now validates the [`Sec-Fetch-Site`](https://developer.mozil
 `csrf.NewCrossOriginProtection` adds a tokenless alternative that follows Go's [`net/http.CrossOriginProtection`](https://pkg.go.dev/net/http#CrossOriginProtection). It rejects unsafe cross-origin browser requests by their `Sec-Fetch-Site` and `Origin` headers and needs no cookie, token, or storage. See [Cross-Origin Protection Without Tokens](./middleware/csrf.md#cross-origin-protection-without-tokens) for the rules and the differences from `net/http`.
 
 An IPv6 host matches in any spelling, in `TrustedOrigins`, in the `Origin` and `Referer` comparison with the request, and in `Redirect().Back()`: `http://[::1]:3000` matches `Host: [0:0:0:0:0:0:0:1]:3000`.
+
+A host outside ASCII in `TrustedOrigins`, of `csrf.New` and of `csrf.NewCrossOriginProtection`, is converted to the Punycode form that `Origin` and `Referer` carry: `https://münchen.example` trusts `Origin: https://xn--mnchen-3ya.example`, which it never matched before.
 
 ### Idempotency
 

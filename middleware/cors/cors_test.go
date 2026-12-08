@@ -352,6 +352,11 @@ func Test_CORS_AllowOriginScheme(t *testing.T) {
 		{pattern: []string{"http://domain-1.com", "http://example.com"}, reqOrigin: "http://example.com", shouldAllowOrigin: true},
 		{pattern: []string{"http://domain-1.com", "http://example.com"}, reqOrigin: "http://domain-2.com", shouldAllowOrigin: false},
 		{pattern: []string{"http://domain-1.com", "http://example.com"}, reqOrigin: "http://domain-1.com", shouldAllowOrigin: true},
+		// An entry outside ASCII stands for the A-label form that an Origin carries (RFC 6454 Section 7.3); a value
+		// that is not ASCII is none a browser sent, and is not answered with.
+		{pattern: []string{"https://münchen.example"}, reqOrigin: "https://xn--mnchen-3ya.example", shouldAllowOrigin: true},
+		{pattern: []string{"https://*.bücher.example"}, reqOrigin: "https://shop.xn--bcher-kva.example", shouldAllowOrigin: true},
+		{pattern: []string{"https://münchen.example"}, reqOrigin: "https://münchen.example", shouldAllowOrigin: false},
 	}
 
 	for _, tt := range tests {

@@ -383,3 +383,33 @@ func Benchmark_AllowList_Contains(b *testing.B) {
 		}
 	})
 }
+
+// Test_InternationalizedHost pins that a host outside ASCII is compared in its A-label form, the one an Origin
+// carries: a serialized origin is ASCII (RFC 6454 Sections 6.2 and 7.3), so an entry configured as a browser shows
+// the name has to match the name as a browser sends it, and a value that is not ASCII is none a browser sent.
+func Test_InternationalizedHost(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ origin, want string }{
+		{origin: "https://münchen.example", want: "https://xn--mnchen-3ya.example"},
+		{origin: "https://MÜNCHEN.example:8443/", want: "https://xn--mnchen-3ya.example:8443"},
+		{origin: "https://shop.bücher.example", want: "https://shop.xn--bcher-kva.example"},
+		{origin: "https://xn--mnchen-3ya.example", want: "https://xn--mnchen-3ya.example"},
+	} {
+		got, ok := Normalize(tc.origin, WebSchemesOnly)
+		require.True(t, ok, tc.origin)
+		require.Equal(t, tc.want, got, tc.origin)
+	}
+
+	list, invalid, ok := ParseAllowList([]string{"https://münchen.example", "https://*.bücher.example"}, WebSchemesOnly)
+	require.True(t, ok, invalid)
+	for origin, want := range map[string]bool{
+		"https://xn--mnchen-3ya.example":     true,
+		"https://shop.xn--bcher-kva.example": true,
+		"https://xn--bcher-kva.example":      false,
+		"https://münchen.example":            false,
+		"https://shop.bücher.example":        false,
+		"https://xn--mnchen-3ya.example.org": false,
+	} {
+		require.Equal(t, want, list.Contains(origin), origin)
+	}
+}
