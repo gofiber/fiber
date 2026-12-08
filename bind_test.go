@@ -2643,3 +2643,177 @@ func Test_Bind_Body_FormKeyTooDeep(t *testing.T) {
 		require.Equal(t, StatusBadRequest, c.Response().StatusCode())
 	})
 }
+
+// bodyOverrideCtx is a custom context that replaces Body.
+type bodyOverrideCtx struct {
+	DefaultCtx
+}
+
+func (*bodyOverrideCtx) Body() []byte { return []byte(`{"name":"override"}`) }
+
+// A body that Body cannot read or decode fails the bind with the error and its status. Body answers such a request
+// 415, 501 or 413 and returns the text of the error in the body's place, which the decoders took for the payload.
+func Test_Bind_Body_UnreadableBody(t *testing.T) {
+	t.Parallel()
+	const limit = 1024
+	type payload struct {
+		Name string `json:"name" xml:"name" cbor:"name" msgpack:"name"`
+	}
+	config := Config{BodyLimit: limit, CBORDecoder: cbor.Unmarshal, MsgPackDecoder: msgpack.Unmarshal}
+	large := ctxTestACompress(t, StrGzip, []byte(`{"name":"`+strings.Repeat("a", 4*limit)+`"}`))
+
+	refusals := []struct {
+		want     *Error
+		name     string
+		encoding string
+		accepted string // the Accept-Encoding of the response
+		body     []byte
+	}{
+		{name: "unsupported coding", encoding: "snappy", body: []byte(`{"name":"john"}`), want: ErrUnsupportedMediaType, accepted: acceptedContentCodings},
+		{name: "unsupported coding behind a supported one", encoding: "snappy, gzip", body: gzipLayers(t, []byte("x"), 1), want: ErrUnsupportedMediaType, accepted: acceptedContentCodings},
+		{name: "more codings than Body undoes", encoding: strings.Repeat("gzip,", 6), body: []byte("x"), want: ErrUnsupportedMediaType, accepted: acceptedContentCodings},
+		{name: "coding that is not implemented", encoding: StrCompress, body: []byte(`{"name":"john"}`), want: ErrNotImplemented, accepted: acceptedContentCodings},
+		{name: "body that inflates past BodyLimit", encoding: StrGzip, body: large, want: ErrRequestEntityTooLarge},
+	}
+	binds := []struct {
+		bind        func(b *Bind, out any) error
+		name        string
+		contentType string
+	}{
+		{name: "Body JSON", contentType: MIMEApplicationJSON, bind: (*Bind).Body},
+		{name: "Body XML", contentType: MIMEApplicationXML, bind: (*Bind).Body},
+		{name: "Body CBOR", contentType: MIMEApplicationCBOR, bind: (*Bind).Body},
+		{name: "Body MsgPack", contentType: MIMEApplicationMsgPack, bind: (*Bind).Body},
+		{name: "JSON", contentType: MIMEApplicationJSON, bind: (*Bind).JSON},
+		{name: "XML", contentType: MIMEApplicationXML, bind: (*Bind).XML},
+		{name: "CBOR", contentType: MIMEApplicationCBOR, bind: (*Bind).CBOR},
+		{name: "MsgPack", contentType: MIMEApplicationMsgPack, bind: (*Bind).MsgPack},
+		{name: "All JSON", contentType: MIMEApplicationJSON, bind: (*Bind).All},
+	}
+	for _, refusal := range refusals {
+		for _, tc := range binds {
+			for _, auto := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/%s/auto=%t", refusal.name, tc.name, auto), func(t *testing.T) {
+					t.Parallel()
+					c := apptest.Ctx(t, New(config))
+					c.Request().Header.SetContentType(tc.contentType)
+					c.Request().Header.Set(HeaderContentEncoding, refusal.encoding)
+					c.Request().SetBody(refusal.body)
+					b := c.Bind()
+					if auto {
+						b = b.WithAutoHandling()
+					}
+
+					out := new(payload)
+					err := tc.bind(b, out)
+					require.Same(t, refusal.want, err)
+					require.Empty(t, out.Name)
+					require.Equal(t, refusal.accepted, string(c.Response().Header.Peek(HeaderAcceptEncoding)))
+					// Only automatic handling answers; a handler that returns the error gets its status.
+					status := StatusOK
+					if auto {
+						status = refusal.want.Code
+					}
+					require.Equal(t, status, c.Response().StatusCode())
+					require.Empty(t, c.Response().Body())
+				})
+			}
+		}
+	}
+
+	// The text of Body's error is a CBOR text string and a MessagePack integer: it used to be bound without an error.
+	for _, tc := range []struct {
+		bind        func(b *Bind, out any) error
+		out         any
+		name        string
+		contentType string
+	}{
+		{name: "CBOR", contentType: MIMEApplicationCBOR, bind: (*Bind).Body, out: new([]byte)},
+		{name: "MsgPack", contentType: MIMEApplicationMsgPack, bind: (*Bind).Body, out: new(int)},
+	} {
+		t.Run("the error text is not bound/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			c := apptest.Ctx(t, New(config))
+			c.Request().Header.SetContentType(tc.contentType)
+			c.Request().Header.Set(HeaderContentEncoding, "snappy")
+			c.Request().SetBody([]byte("x"))
+
+			require.Same(t, ErrUnsupportedMediaType, tc.bind(c.Bind(), tc.out))
+			require.True(t, reflect.ValueOf(tc.out).Elem().IsZero(), "nothing is bound")
+		})
+	}
+
+	t.Run("a streamed body past BodyLimit", func(t *testing.T) {
+		t.Parallel()
+		streamed := config
+		streamed.StreamRequestBody = true
+		stream := strings.NewReader(`{"name":"` + strings.Repeat("a", 4*limit) + `"}`)
+		c := ctxWithStreamedBody(t, New(streamed), MIMEApplicationJSON, stream, -1)
+
+		out := new(payload)
+		require.Same(t, ErrRequestEntityTooLarge, c.Bind().WithAutoHandling().Body(out))
+		require.Empty(t, out.Name)
+		require.Equal(t, StatusRequestEntityTooLarge, c.Response().StatusCode())
+	})
+
+	// A body that is not in the coding it names is malformed: a parse failure, as a body the decoder refuses is.
+	t.Run("a body that is not in its coding", func(t *testing.T) {
+		t.Parallel()
+		for _, auto := range []bool{false, true} {
+			c := apptest.Ctx(t, New(config))
+			c.Request().Header.SetContentType(MIMEApplicationJSON)
+			c.Request().Header.Set(HeaderContentEncoding, StrGzip)
+			c.Request().SetBody([]byte(`{"name":"john"}`))
+			b := c.Bind()
+			if auto {
+				b = b.WithAutoHandling()
+			}
+
+			out := new(payload)
+			err := b.Body(out)
+			require.Empty(t, out.Name)
+			if auto {
+				fiberErr, ok := errors.AsType[*Error](err)
+				require.True(t, ok)
+				require.Equal(t, StatusBadRequest, fiberErr.Code)
+				require.Equal(t, StatusBadRequest, c.Response().StatusCode())
+				continue
+			}
+			require.ErrorIs(t, err, gzip.ErrHeader)
+			bindTestRequireBindError(t, err, BindSourceBody)
+			require.Equal(t, StatusOK, c.Response().StatusCode())
+		}
+	})
+
+	// A handler that returns the error answers the status it carries, with the codings that are accepted.
+	t.Run("returned to the error handler", func(t *testing.T) {
+		t.Parallel()
+		app := New(config)
+		app.Post("/", func(c Ctx) error {
+			out := new(payload)
+			if err := c.Bind().Body(out); err != nil {
+				return err
+			}
+			return c.SendString(out.Name)
+		})
+
+		req := httptest.NewRequest(MethodPost, "/", strings.NewReader(`{"name":"john"}`))
+		req.Header.Set(HeaderContentType, MIMEApplicationJSON)
+		req.Header.Set(HeaderContentEncoding, "snappy")
+		resp := apptest.ExpectBody(t, app, req, StatusUnsupportedMediaType, ErrUnsupportedMediaType.Message)
+		require.Equal(t, acceptedContentCodings, resp.Header.Get(HeaderAcceptEncoding))
+	})
+
+	// A custom context may replace Body, so it is asked through the method it exposes.
+	t.Run("a custom context's Body", func(t *testing.T) {
+		t.Parallel()
+		app := NewWithCustomCtx(func(app *App) CustomCtx { return &bodyOverrideCtx{DefaultCtx: *NewDefaultCtx(app)} })
+		c := apptest.Ctx(t, app)
+		c.Request().Header.SetContentType(MIMEApplicationJSON)
+		c.Request().SetBody([]byte(`{"name":"sent"}`))
+
+		out := new(payload)
+		require.NoError(t, c.Bind().Body(out))
+		require.Equal(t, "override", out.Name)
+	})
+}

@@ -13,6 +13,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/bodystream"
 	"github.com/gofiber/fiber/v3/internal/nilerror"
 	"github.com/gofiber/schema"
+	"github.com/valyala/fasthttp"
 )
 
 // CustomBinder An interface to register custom binders.
@@ -187,6 +188,43 @@ func (b *Bind) returnBindErr(err error, source string) error {
 	return nil
 }
 
+// requestBody returns the request body a body binder decodes, and the error that kept it from being read or
+// decoded. Ctx.Body answers such an error itself and returns its text in the body's place, which a decoder would
+// take for the payload. A custom context is asked through its own Body, which it may have replaced.
+func (b *Bind) requestBody() ([]byte, error) {
+	if c, ok := b.ctx.(*DefaultCtx); ok {
+		return c.bodyOrError()
+	}
+	return b.ctx.Body(), nil
+}
+
+// returnBodyErr returns the failure of a bind whose request body could not be read or decoded. A Content-Encoding
+// Ctx.Body does not undo, one it does not implement and a body past BodyLimit fail the bind with the status it
+// answers them with, 415, 501 and 413, and the first two name the codings that are accepted (RFC 9110 Section
+// 12.5.3); automatic handling sets that status where it sets 400 for a parse failure. Any other failure, such as a
+// body that is not in the coding it names, is a parse failure like the decoder's own.
+func (b *Bind) returnBodyErr(err error) error {
+	var refusal *Error
+	switch {
+	case errors.Is(err, ErrUnsupportedMediaType):
+		refusal = ErrUnsupportedMediaType
+	case errors.Is(err, ErrNotImplemented):
+		refusal = ErrNotImplemented
+	case errors.Is(err, fasthttp.ErrBodyTooLarge):
+		refusal = ErrRequestEntityTooLarge
+	default:
+		return b.returnBindErr(err, BindSourceBody)
+	}
+
+	if refusal != ErrRequestEntityTooLarge {
+		b.ctx.Set(HeaderAcceptEncoding, acceptedContentCodings)
+	}
+	if !b.shouldSkipErrHandling {
+		b.ctx.Status(refusal.Code)
+	}
+	return refusal
+}
+
 // Struct validation.
 func (b *Bind) validateStruct(out any) error {
 	if b.shouldSkipValidation {
@@ -302,7 +340,11 @@ func (b *Bind) JSON(out any) error {
 
 	defer releasePooledBinder(&binder.JSONBinderPool, bind)
 
-	if err := b.returnBindErr(bind.Bind(b.ctx.Body(), out), BindSourceBody); err != nil {
+	body, err := b.requestBody()
+	if err != nil {
+		return b.returnBodyErr(err)
+	}
+	if err := b.returnBindErr(bind.Bind(body, out), BindSourceBody); err != nil {
 		return err
 	}
 
@@ -317,7 +359,11 @@ func (b *Bind) CBOR(out any) error {
 
 	defer releasePooledBinder(&binder.CBORBinderPool, bind)
 
-	if err := b.returnBindErr(bind.Bind(b.ctx.Body(), out), BindSourceBody); err != nil {
+	body, err := b.requestBody()
+	if err != nil {
+		return b.returnBodyErr(err)
+	}
+	if err := b.returnBindErr(bind.Bind(body, out), BindSourceBody); err != nil {
 		return err
 	}
 	return b.validateStruct(out)
@@ -331,7 +377,11 @@ func (b *Bind) XML(out any) error {
 
 	defer releasePooledBinder(&binder.XMLBinderPool, bind)
 
-	if err := b.returnBindErr(bind.Bind(b.ctx.Body(), out), BindSourceBody); err != nil {
+	body, err := b.requestBody()
+	if err != nil {
+		return b.returnBodyErr(err)
+	}
+	if err := b.returnBindErr(bind.Bind(body, out), BindSourceBody); err != nil {
 		return err
 	}
 
@@ -381,7 +431,11 @@ func (b *Bind) MsgPack(out any) error {
 
 	defer releasePooledBinder(&binder.MsgPackBinderPool, bind)
 
-	if err := b.returnBindErr(bind.Bind(b.ctx.Body(), out), BindSourceBody); err != nil {
+	body, err := b.requestBody()
+	if err != nil {
+		return b.returnBodyErr(err)
+	}
+	if err := b.returnBindErr(bind.Bind(body, out), BindSourceBody); err != nil {
 		return err
 	}
 

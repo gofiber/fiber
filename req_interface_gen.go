@@ -46,6 +46,12 @@ type Req interface {
 	// Don't store direct references to the returned data.
 	// If you need to keep the body's data later, make a copy or use the Immutable option.
 	Body() []byte
+	// decodeBody returns the body with the codings its Content-Encoding names undone, as Body returns it, or the error
+	// that kept it from being read or decoded. It answers nothing.
+	decodeBody() ([]byte, error)
+	// bodyOrError returns the request body as Body does, and the error itself where Body returns the text of one. It
+	// answers nothing: Body sets a status for such an error, and the body binders return it to the handler.
+	bodyOrError() ([]byte, error)
 	// BodyStream returns the request body as a stream, non-nil only when
 	// Config.StreamRequestBody is enabled and the body is not already buffered.
 	// Reading it consumes the body, so a later Body call will not see it.
@@ -374,6 +380,9 @@ type Req interface {
 	IsFromLocal() bool
 	// IsFromUnixSocket returns true if the request arrived over a Unix domain socket.
 	IsFromUnixSocket() bool
+	// rawBody is getBody for a caller that takes the error of a streamed body, one past BodyLimit or one whose read
+	// failed, where getBody returns its text. It answers nothing.
+	rawBody() ([]byte, error)
 	getBody() []byte
 	// bufferBodyStream applies BodyLimit to a streamed body and answers a larger one 413 while no response body was written, as the server would.
 	bufferBodyStream() error
