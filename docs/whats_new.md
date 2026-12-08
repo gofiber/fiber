@@ -2271,6 +2271,8 @@ An `OPTIONS` request has its `Max-Forwards` counted down as a `TRACE` request ha
 
 `Proxy-Connection` is stripped with the other hop-by-hop headers, from the request before it is forwarded and from the upstream's response. It is one of the fields an intermediary should remove whether or not `Connection` lists them ([RFC 9110, Section 7.6.1](https://www.rfc-editor.org/rfc/rfc9110#section-7.6.1)), and the proxy used to pass it on in both directions. `SecurityPolicy.KeepHopByHopHeaders` keeps it along with the others.
 
+A header that a message carries on several lines keeps its lines in order through the proxy, in both directions, as a proxy must keep them ([RFC 9110, Section 5.3](https://www.rfc-editor.org/rfc/rfc9110#section-5.3)). Removing a header used to move the last header line into its place, and only the forwarding headers of a request were put back: behind an upstream that answers `Connection: keep-alive`, a second `WWW-Authenticate` or `Link` line reached the client ahead of the first, and once a client's `Connection` line was stripped, its `Via` or `Cache-Control` lines could reach the upstream the other way around. A request with more than 64 forwarding lines is still answered with `431`; of other headers, more than 64 repeated lines are forwarded as they are stored. See [hop-by-hop header stripping](./middleware/proxy.md#rfc-9110-hop-by-hop-header-stripping).
+
 ### Recover
 
 The Recover middleware allows customizing the error it returns. Set a `PanicHandler` in its `Config` to change the default behavior.

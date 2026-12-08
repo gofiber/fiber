@@ -328,7 +328,7 @@ func doActionBy(
 	if ip != nil && !setRealIP(c, ip) {
 		return fiber.ErrRequestHeaderFieldsTooLarge
 	}
-	if !keepForwardingOrder(req) {
+	if !keepReceivedOrder(req) {
 		return fiber.ErrRequestHeaderFieldsTooLarge
 	}
 	if !sendable(c) {

@@ -208,7 +208,7 @@ func BenchmarkKeepForwardingOrder_ManyRepeated(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		src.Header.CopyTo(&req.Header)
-		if !keepForwardingOrder(&req) {
+		if !keepReceivedOrder(&req) {
 			b.Fatal("refused")
 		}
 	}

@@ -121,6 +121,10 @@ const maxStatusCode = 599
 // proxy's own: an intermediary MUST send its own HTTP-version in what it forwards (RFC 9112 §2.3).
 // Under the status line of an HTTP/1.0 upstream the client took the connection for closed and
 // read a body the proxy sends chunked as it stood.
+//
+// The lines of a field the upstream sent on several lines are put back in the order it sent them,
+// which a proxy MUST NOT change when it forwards a message (RFC 9110 §5.3): fasthttp moves the last
+// line into the slot of each line removed here, a second WWW-Authenticate in front of the first.
 func sanitizeUpstreamResponse(res *fasthttp.Response, connect bool, policy SecurityPolicy, except ...string) error { //nolint:revive // flag-parameter: connect is the method of the request answered
 	// fasthttp hands over a 101 and a status below 100 as the result. The proxy does not tunnel, and a front end
 	// that starts relaying bytes on a 101 would hand its client a raw connection to this server. A 2xx to CONNECT
@@ -131,10 +135,13 @@ func sanitizeUpstreamResponse(res *fasthttp.Response, connect bool, policy Secur
 		resetUpstreamResponse(res)
 		return fiber.ErrBadGateway
 	}
+	// Read before a line is removed: a response has no received block to tell the order afterwards.
+	stored := fieldname.RepeatedLines(&res.Header)
 	if !fieldname.DropResponseTrailers(&res.Header) || !policy.KeepHopByHopHeaders && !stripHopByHopResponseHeaders(res, except...) {
 		resetUpstreamResponse(res)
 		return fiber.ErrBadGateway
 	}
+	fieldname.KeepStoredOrder(&res.Header, stored)
 	res.Header.SetProtocol(nil)
 	return nil
 }
@@ -294,11 +301,13 @@ func answerOptions(c fiber.Ctx) {
 	c.Append(fiber.HeaderAllow, c.App().Config().RequestMethods...)
 }
 
-// keepForwardingOrder puts the forwarding fields sent on several lines back in the order they were received,
-// as the last header step before a request goes out: fasthttp moves the last line into the slot of each one
-// it removes. It reports false for more forwarding lines than fieldname.MaxOrderedLines.
-func keepForwardingOrder(req *fasthttp.Request) bool {
-	return fieldname.KeepReceivedOrder(&req.Header, fieldname.Received(req), isOrderedForwardingHeader)
+// keepReceivedOrder puts the lines of every field sent on several lines back in the order they were received, as
+// the last header step before a request goes out: a proxy MUST NOT change that order when it forwards a message
+// (RFC 9110 §5.3), and fasthttp moves the last line into the slot of each one it removes. It reports false for
+// more forwarding lines than fieldname.MaxOrderedLines, the fields an upstream that trusts their last entry goes
+// by; of other fields, more lines than that are forwarded as they are stored.
+func keepReceivedOrder(req *fasthttp.Request) bool {
+	return fieldname.KeepLineOrder(&req.Header, fieldname.Received(req), isOrderedForwardingHeader)
 }
 
 // isOrderedForwardingHeader reports whether name is a forwarding field, or X-Url-Scheme, which Ctx.Scheme reads too.
