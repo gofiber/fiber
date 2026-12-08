@@ -107,7 +107,8 @@ func failedRefusal(c fiber.Ctx, err error) bool {
 }
 
 // reject sets Retry-After (RFC 9110 section 10.2.3, RFC 6585 section 4) and 429, then calls LimitReached.
-func (cfg *Config) reject(c fiber.Ctx, resetInSec uint64) error {
+// retryAfter is the wait in seconds after which the strategy admits the client again.
+func (cfg *Config) reject(c fiber.Ctx, retryAfter uint64) error {
 	// A LimitReached that only writes a body, as c.SendFile does, would otherwise answer 200.
 	c.Status(fiber.StatusTooManyRequests)
 	if !cfg.DisableHeaders {
@@ -115,10 +116,10 @@ func (cfg *Config) reject(c fiber.Ctx, resetInSec uint64) error {
 			// Retry-After is already canonical, so SetCanonical stores the line
 			// c.Set would, copying the value out of the stack buffer.
 			var buf [20]byte
-			c.Response().Header.SetCanonical(utils.UnsafeBytes(fiber.HeaderRetryAfter), utils.AppendUint(buf[:0], resetInSec))
+			c.Response().Header.SetCanonical(utils.UnsafeBytes(fiber.HeaderRetryAfter), utils.AppendUint(buf[:0], retryAfter))
 		} else {
 			// Custom Set implementations may rewrite, suppress or retain the value.
-			c.Set(fiber.HeaderRetryAfter, utils.FormatUint(resetInSec))
+			c.Set(fiber.HeaderRetryAfter, utils.FormatUint(retryAfter))
 		}
 	}
 	return cfg.LimitReached(c)
