@@ -4249,6 +4249,42 @@ func Test_Ctx_Context(t *testing.T) {
 	require.Equal(t, context.Background(), c.Context())
 }
 
+// A request without a context of its own answers with context.Background() and keeps nothing
+// for it: storing that context cost every request that asked a user value to set and to clear.
+func Test_Ctx_Context_StoresNoDefault(t *testing.T) {
+	t.Parallel()
+	c := apptest.CtxAs[*DefaultCtx](t, New())
+
+	require.Equal(t, context.Background(), c.Context())
+	require.False(t, c.isUserContextSet)
+	require.Nil(t, c.RequestCtx().UserValue(userContextKey))
+
+	// A context that is set is still the one returned, and cleared with the request.
+	var testKey testContextKey
+	c.SetContext(context.WithValue(context.Background(), testKey, "value"))
+	require.Equal(t, "value", c.Context().Value(testKey))
+	require.True(t, c.isUserContextSet)
+}
+
+// Benchmark_Ctx_Context measures a request whose handler asks for its context and has set
+// none, as the middleware that hand it to a Storage do.
+func Benchmark_Ctx_Context(b *testing.B) {
+	app := New()
+	app.Get("/", func(c Ctx) error {
+		if c.Context() == nil {
+			return ErrInternalServerError
+		}
+		return nil
+	})
+	appHandler, c := routerBenchHandler(app, MethodGet, "/")
+
+	b.ReportAllocs()
+	for b.Loop() {
+		appHandler(c)
+	}
+	require.Equal(b, StatusOK, c.Response.StatusCode())
+}
+
 func Test_Ctx_Context_AfterHandlerPanics(t *testing.T) {
 	t.Parallel()
 	ctx := ctxTestBReleasedCtx(t, nil)
