@@ -56,13 +56,14 @@ type Request struct {
 
 	formData FormData
 
-	RawRequest *fasthttp.Request
-	url        string
-	method     string
-	userAgent  string
-	boundary   string
-	referer    string
-	files      []*File
+	RawRequest           *fasthttp.Request
+	url                  string
+	method               string
+	userAgent            string
+	boundary             string
+	referer              string
+	generatedContentType string
+	files                []*File
 	// clientHeaderKeys are the headers the last send copied from its client, removed by the next one.
 	clientHeaderKeys [][]byte
 
@@ -75,7 +76,6 @@ type Request struct {
 
 	isPathNormalizingDisabled bool
 	clientOwned               bool
-	hasGeneratedJSONHeaders   bool
 }
 
 // Method returns the HTTP method set in the Request.
@@ -419,22 +419,20 @@ func (r *Request) ResetPathParams() *Request {
 	return r
 }
 
-// dropSentHeaders removes headers copied from the client or generated for the previous JSON body.
+// dropSentHeaders removes headers copied from the client or generated for the previous body.
 // Run before user hooks so they can set those headers for the current send.
 func (r *Request) dropSentHeaders() {
 	header := &r.RawRequest.Header
 	for _, key := range r.clientHeaderKeys {
 		header.DelBytes(key)
 	}
-	if r.hasGeneratedJSONHeaders {
-		if utils.UnsafeString(header.ContentType()) == applicationJSON {
-			header.Del(fiber.HeaderContentType)
-		}
-		if utils.UnsafeString(header.Peek(headerAccept)) == applicationJSON {
-			header.Del(headerAccept)
-		}
-		r.hasGeneratedJSONHeaders = false
+	if r.generatedContentType != "" && string(header.ContentType()) == r.generatedContentType {
+		header.Del(fiber.HeaderContentType)
 	}
+	if r.generatedContentType == applicationJSON && string(header.Peek(headerAccept)) == applicationJSON {
+		header.Del(headerAccept)
+	}
+	r.generatedContentType = ""
 }
 
 // SetJSON sets the request body to a JSON-encoded value.
@@ -743,7 +741,7 @@ func (r *Request) Reset() {
 	r.boundary = boundary
 	r.isPathNormalizingDisabled = false
 	r.clientHeaderKeys = r.clientHeaderKeys[:0]
-	r.hasGeneratedJSONHeaders = false
+	r.generatedContentType = ""
 
 	for len(r.files) != 0 {
 		t := r.files[0]

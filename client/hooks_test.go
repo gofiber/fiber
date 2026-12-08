@@ -467,7 +467,7 @@ func Test_Parser_Request_Header(t *testing.T) {
 
 		require.NoError(t, parserRequestHeader(client, req))
 		require.Contains(t, string(req.RawRequest.Header.MultipartFormBoundary()), "FiberFormBoundary")
-		require.Contains(t, string(req.RawRequest.Header.ContentType()), multipartFormData)
+		require.Contains(t, string(req.RawRequest.Header.ContentType()), "multipart/form-data")
 	})
 
 	t.Run("a referer that is no longer set does not linger on a resend", func(t *testing.T) {

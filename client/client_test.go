@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	stdlog "log" //nolint:depguard // log.DefaultLogger is keyed by the standard library logger type the default logger exposes.
+	"mime"
 	"net"
 	"os"
 	"path/filepath"
@@ -2326,27 +2327,49 @@ func Test_Request_Resend_DropsPreviousBodyHeaders(t *testing.T) {
 		})
 	})
 	const target = "http://example.com/"
+	setJSON := func(req *Request) { req.SetJSON(map[string]string{"report": "weekly"}) }
 	for _, tc := range []struct {
-		setHeaders func(*Request)
-		name       string
+		setBody, setHeaders func(*Request)
+		name, contentType   string
+		accept              string
 	}{
-		{name: "raw defaults"},
-		{name: "explicit headers", setHeaders: func(req *Request) {
-			req.SetHeader(fiber.HeaderContentType, "text/csv").SetHeader(fiber.HeaderAccept, "application/pdf")
+		{setBody: setJSON, name: "JSON", contentType: "application/json", accept: "application/json"},
+		{name: "XML", contentType: "application/xml", setBody: func(req *Request) { req.SetXML("weekly") }},
+		{name: "CBOR", contentType: "application/cbor", setBody: func(req *Request) { req.SetCBOR("weekly") }},
+		{name: "form", contentType: "application/x-www-form-urlencoded", setBody: func(req *Request) {
+			req.SetFormData("report", "weekly")
 		}},
-		{name: "raw header overrides", setHeaders: func(req *Request) {
-			req.RawRequest.Header.Set(fiber.HeaderContentType, "text/csv")
-			req.RawRequest.Header.Set(fiber.HeaderAccept, "application/pdf")
+		{name: "multipart", contentType: "multipart/form-data", setBody: func(req *Request) {
+			req.AddFileWithReader("report.csv", io.NopCloser(strings.NewReader("report,weekly")))
 		}},
+		{
+			setBody: setJSON, name: "explicit headers", contentType: "application/json", accept: "application/json",
+			setHeaders: func(req *Request) {
+				req.SetHeader(fiber.HeaderContentType, "application/json").SetHeader(fiber.HeaderAccept, "application/json")
+			},
+		},
+		{
+			setBody: setJSON, name: "raw header overrides", contentType: "application/json", accept: "application/json",
+			setHeaders: func(req *Request) {
+				req.RawRequest.Header.Set(fiber.HeaderContentType, "text/csv")
+				req.RawRequest.Header.Set(fiber.HeaderAccept, "application/pdf")
+			},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			req := clientTestBRequest(t).SetClient(cc)
-			resp, err := req.SetJSON(map[string]string{"report": "weekly"}).Post(target)
+			tc.setBody(req)
+			resp, err := req.Post(target)
 			require.NoError(t, err)
 			defer resp.Close()
-			require.Equal(t, "application/json", resp.Header("X-Seen-Content-Type"))
-			require.Equal(t, "application/json", resp.Header("X-Seen-Accept"))
+			contentType, params, err := mime.ParseMediaType(resp.Header("X-Seen-Content-Type"))
+			require.NoError(t, err)
+			require.Equal(t, tc.contentType, contentType)
+			require.Equal(t, tc.accept, resp.Header("X-Seen-Accept"))
+			if contentType == "multipart/form-data" {
+				require.NotEmpty(t, params["boundary"])
+			}
 
 			const body = "report,weekly"
 			fresh := clientTestBRequest(t).SetClient(cc)
