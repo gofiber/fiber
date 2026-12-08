@@ -1421,5 +1421,29 @@ func bindMediaType(h *fasthttp.RequestHeader) string {
 	// ToLower returns its input unchanged when there is nothing to fold, so the
 	// common path costs no allocation.
 	lowered := utilsstrings.ToLower(utils.UnsafeString(ct))
-	return binder.FilterFlags(utils.ParseVendorSpecificContentType(lowered))
+	return binder.FilterFlags(utils.ParseVendorSpecificContentType(lastSuffix(lowered)))
+}
+
+// lastSuffix returns mediaType without the structured syntax suffixes that stand
+// before the last one of its subtype. The characters after the last "+" always
+// name the syntax (RFC 6838 Section 4.2), and utils.ParseVendorSpecificContentType
+// reads the suffix from the first: "application/did+ld+json" is JSON, not
+// "application/ld+json". A "+" among the parameters is none of the subtype's.
+func lastSuffix(mediaType string) string {
+	first := strings.IndexByte(mediaType, '+')
+	if first < 0 {
+		return mediaType
+	}
+	end := len(mediaType)
+	if parameters := strings.IndexByte(mediaType, ';'); parameters >= 0 {
+		end = parameters
+	}
+	if first >= end {
+		return mediaType
+	}
+	last := strings.LastIndexByte(mediaType[:end], '+')
+	if last == first {
+		return mediaType
+	}
+	return mediaType[:first] + mediaType[last:]
 }
