@@ -240,6 +240,14 @@ The jar follows RFC 6265 for storage and retrieval:
   the request that set it, not to the whole host. A cookie set by a response to
   `/api/login` defaults to `Path=/api` and is not sent to `/`. Send an explicit
   `Path=/` to scope it host-wide.
+- A cookie path is compared with the path of a request as `fasthttp` reads
+  that path, percent-decoded, and a `Path` attribute that holds an escape is
+  read the same way: a cookie set with `Path=/caf%C3%A9` is sent to
+  `/caf%C3%A9/menu`
+  ([RFC 6265, Section 5.1.4](https://www.rfc-editor.org/rfc/rfc6265#section-5.1.4)
+  matches the two as they were sent). An escaped slash reads as a slash there,
+  in the attribute as in the path of a request. `CookieJar.Get` returns the
+  path decoded.
 - Cookies are identified by the triple (name, domain, path), so the same name
   can be stored at several paths at once. When more than one applies to a
   request, the one with the longest path wins.

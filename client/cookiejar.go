@@ -678,6 +678,26 @@ func setDefaultCookiePath(c *fasthttp.Cookie, path []byte) {
 	}
 }
 
+// decodeCookiePath rewrites the Path attribute c was parsed with, one that holds a percent-escape, the
+// way fasthttp reads the path of a request: decoded and normalized. A request path matches a cookie
+// path as the two were sent (RFC 6265 Sections 5.1.4 and 5.4), and the jar is handed the request path
+// in fasthttp's reading, so the attribute compares with it in that reading alone. As it was written,
+// "/caf%C3%A9" never matched the request for "/caf%C3%A9/menu", whose path reads "/café/menu".
+//
+// An escape can stand for a ";" or a line break, which the path of a fasthttp.Cookie cannot hold.
+// Such an attribute stays as it was written, as before, and its cookie is not sent to the path it
+// names: stored without those bytes, it would be sent to one the server did not name.
+func decodeCookiePath(c *fasthttp.Cookie) {
+	uri := fasthttp.AcquireURI()
+	defer fasthttp.ReleaseURI(uri)
+
+	uri.SetPathBytes(c.Path())
+	if path := uri.Path(); utils.IndexAny3(path, ';', '\r', '\n') == -1 {
+		// SetPathBytes decodes once more, so a "%" the path has by now is written as its escape.
+		c.SetPathBytes(escapePercent(path))
+	}
+}
+
 // escapePercent returns p with every '%' rewritten as "%25", so one round of
 // percent-decoding reproduces p exactly. It returns p unchanged when there is
 // nothing to escape, keeping the common path allocation-free (bytes.ReplaceAll
@@ -841,6 +861,8 @@ func (cj *CookieJar) storeCookiesFromResp(host, path []byte, secure bool, resp *
 		// request path, permanently occupying one of the per-host slots.
 		if p := tmp.Path(); len(p) == 0 || p[0] != '/' {
 			setDefaultCookiePath(tmp, defaultPath)
+		} else if bytes.IndexByte(p, '%') != -1 {
+			decodeCookiePath(tmp)
 		}
 
 		domainBytes := utils.TrimLeft(tmp.Domain(), '.')

@@ -1289,6 +1289,81 @@ func Test_CookieJar_DefaultPathStaysReachable(t *testing.T) {
 	}
 }
 
+// Test_CookieJar_PathAttributeWithEscapes covers a Path attribute that holds a percent-escape. A request
+// path matches a cookie path as the two were sent (RFC 6265 Sections 5.1.4 and 5.4), and the jar compared
+// the attribute as the server wrote it with the request path as fasthttp reads it, decoded: a cookie set
+// with Path=/caf%C3%A9 was never sent back, and one set with Path=/my%20app went to "/my%2520app" alone.
+func Test_CookieJar_PathAttributeWithEscapes(t *testing.T) {
+	t.Parallel()
+	const site = "http://example.com"
+	for _, tc := range []struct {
+		name string
+		path string   // the Path attribute
+		sent []string // request paths that get the cookie
+		not  []string // request paths that do not
+	}{
+		{
+			name: "non-ASCII", path: "/caf%C3%A9",
+			sent: []string{"/caf%C3%A9", "/caf%C3%A9/menu", "/caf%c3%a9/menu"},
+			not:  []string{"/", "/cafe/menu", "/caf%C3%A9s"},
+		},
+		{name: "lower-case hex", path: "/caf%c3%a9", sent: []string{"/caf%C3%A9/menu"}, not: []string{"/"}},
+		{name: "space", path: "/my%20app", sent: []string{"/my%20app/home"}, not: []string{"/my%2520app/home", "/my"}},
+		{name: "percent sign", path: "/100%25", sent: []string{"/100%25/off"}, not: []string{"/100%2525/off", "/100"}},
+		// fasthttp reads an escaped slash as a slash, in the attribute as in a request path.
+		{name: "slash", path: "/a%2Fb", sent: []string{"/a%2Fb/c", "/a/b/c"}, not: []string{"/a", "/a/c"}},
+		{name: "unreserved character", path: "/%61pp", sent: []string{"/app/x"}, not: []string{"/"}},
+		{name: "dot segment", path: "/a/%2E%2E/b", sent: []string{"/b/x"}, not: []string{"/a/x", "/"}},
+		// The path of a fasthttp.Cookie holds no ";": the attribute is kept as written, and the cookie is not sent.
+		{name: "semicolon", path: "/a%3Bb", not: []string{"/a%3Bb/x", "/ab/x", "/a", "/"}},
+		{name: "no escape", path: "/my app", sent: []string{"/my%20app/home"}, not: []string{"/my"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			jar := clientTestCJar(t)
+			clientTestCReceiveURL(t, jar, site+"/set", "a=1; Path="+tc.path, "a=2; Path="+tc.path)
+			for _, path := range tc.sent {
+				require.Equal(t, "a=2", cookieHeaderFor(jar, site+path), path)
+			}
+			for _, path := range tc.not {
+				require.Empty(t, cookieHeaderFor(jar, site+path), path)
+			}
+			require.Len(t, jar.hostCookies["example.com"], 1, "the second cookie replaces the first")
+			if len(tc.sent) > 0 {
+				stored := string(jar.hostCookies["example.com"][0].cookie.Path())
+				require.Equal(t, string(clientTestCURI(t, site+tc.path).Path()), stored, "as a request path reads")
+			}
+		})
+	}
+
+	t.Run("one cookie with the path Set gives it", func(t *testing.T) {
+		t.Parallel()
+		jar := clientTestCJar(t)
+		c := clientTestCCookie(t, "a", "1")
+		c.SetPath("/caf%C3%A9")
+		jar.Set(clientTestCURI(t, site+"/"), c)
+		clientTestCReceiveURL(t, jar, site+"/", "a=2; Path=/caf%C3%A9")
+
+		require.Len(t, jar.hostCookies["example.com"], 1)
+		require.Equal(t, "a=2", cookieHeaderFor(jar, site+"/caf%C3%A9/menu"))
+	})
+
+	for _, asBuilt := range []bool{false, true} {
+		t.Run("sent back, path as built="+strconv.FormatBool(asBuilt), func(t *testing.T) {
+			t.Parallel()
+			client := clientTestAClient(t, func(app *fiber.App) {
+				app.Get("/*", func(c fiber.Ctx) error {
+					c.Set(fiber.HeaderSetCookie, "a=1; Path=/caf%C3%A9")
+					return c.SendString(c.Get(fiber.HeaderCookie))
+				})
+			}).SetCookieJar(clientTestCJar(t)).SetDisablePathNormalizing(asBuilt)
+
+			require.Empty(t, clientTestBClientGet(t, client, site+"/caf%C3%A9/order").String())
+			require.Equal(t, "a=1", clientTestBClientGet(t, client, site+"/caf%C3%A9/menu").String())
+		})
+	}
+}
+
 // Test_CookieJar_BoundsCookiesPerHost checks the per-host ceiling. Scoping
 // path-less cookies to their default-path lets one origin mint an entry per
 // directory it serves, so the host cap alone no longer bounds the jar.
