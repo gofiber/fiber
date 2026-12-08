@@ -2221,9 +2221,15 @@ func Test_CacheStoreAndServe(t *testing.T) {
 			name: "Authorization, must-revalidate", cfg: auth10s, prefix: "ok-",
 			origin: cc("must-revalidate, max-age=60"), req: bearer, steps: stored,
 		},
+		// proxy-revalidate is no such directive: on its own it does not make a response cacheable
+		// (RFC 9111 Section 3.5, Section 5.2.2.8), and it takes nothing away from one that is.
 		{
 			name: "Authorization, proxy-revalidate", cfg: auth10s, prefix: "ok-",
-			origin: cc("proxy-revalidate, max-age=60"), req: bearer, steps: stored,
+			origin: cc("proxy-revalidate, max-age=60"), req: bearer, steps: notStored,
+		},
+		{
+			name: "Authorization, proxy-revalidate beside public", cfg: auth10s, prefix: "ok-",
+			origin: cc("public, proxy-revalidate, max-age=60"), req: bearer, steps: stored,
 		},
 		{
 			name: "Authorization, Expires header", cfg: auth10s, prefix: "ok-",
@@ -2237,7 +2243,7 @@ func Test_CacheStoreAndServe(t *testing.T) {
 		{
 			name:   "Authorization, proxy-revalidate, custom key",
 			cfg:    Config{Expiration: 30 * time.Second, KeyGenerator: keyedBy("|proxy-revalidate-auth")},
-			prefix: "proxy", origin: cc("proxy-revalidate, max-age=60"), req: bearer, steps: stored,
+			prefix: "proxy", origin: cc("proxy-revalidate, max-age=60"), req: bearer, steps: notStored,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -247,8 +247,11 @@ that identifies a single client is not stored at all:
   stored when the session the request names could not be loaded, which the
   session middleware answers with its `ErrorHandler` in place of the page.
 - **A response to a request carrying `Authorization`,** unless the response
-  permits shared caching, per
+  permits shared caching with `public`, `s-maxage` or `must-revalidate`, per
   [RFC 9111 §3.5](https://www.rfc-editor.org/rfc/rfc9111.html#section-3.5).
+  `proxy-revalidate` is not one of them: it says what a shared cache does with
+  a stale response, and on its own does not make one cacheable
+  ([§5.2.2.8](https://www.rfc-editor.org/rfc/rfc9111.html#section-5.2.2.8)).
 - **`Cache-Control: no-store`, `private`, `no-cache`, or `Vary: *`.**
 
 Nor is a response whose `Connection` names `Cache-Control`, `Content-Encoding`, `Content-Type`, `ETag`, `Expires`, `Vary` or one of the [headers that restrict the body](#headers-that-restrict-the-body). The fields `Connection` names are hop-by-hop ([RFC 9110 §7.6.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-7.6.1)) and are left out of an entry, and these label the body, decided how long it is kept or restrict what a client does with it, so it could not be replayed without them.
