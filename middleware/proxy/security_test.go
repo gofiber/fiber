@@ -1908,10 +1908,11 @@ func (r *countingReader) Read(p []byte) (int, error) {
 	return n, err //nolint:wrapcheck // a pass-through
 }
 
-// contentFieldNames are the fields a request without content must not carry (RFC 9110 §8, §10.1.1).
+// contentFieldNames are the fields a request without content must not carry (RFC 9110 §8, §10.1.1, §15.4).
 var contentFieldNames = []string{
 	fiber.HeaderContentEncoding, fiber.HeaderContentLanguage, fiber.HeaderContentLocation,
 	fiber.HeaderExpect, "Digest", "Content-MD5",
+	fiber.HeaderContentRange, fiber.HeaderLastModified, "Content-Digest", "Repr-Digest",
 }
 
 // Test_Security_RedirectRequest_DropsContentFields pins that the fields describing or expecting

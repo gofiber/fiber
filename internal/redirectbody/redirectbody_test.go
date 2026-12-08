@@ -35,6 +35,48 @@ func Test_Drop_RemovesExpect(t *testing.T) {
 	require.Empty(t, req.Body())
 }
 
+// Test_Drop_RemovesWhatDescribedTheContent covers the content-specific fields a request rewritten to a GET is to
+// go without (RFC 9110 Section 15.4): they describe, date, locate or vouch for content that is no longer sent.
+func Test_Drop_RemovesWhatDescribedTheContent(t *testing.T) {
+	t.Parallel()
+	req := pooledRequest(t)
+	req.Header.SetMethod(fasthttp.MethodPost)
+	req.SetBodyString("a=1")
+	gone := map[string]string{
+		fasthttp.HeaderContentType:     "application/x-www-form-urlencoded",
+		fasthttp.HeaderContentEncoding: "identity",
+		fasthttp.HeaderContentLanguage: "en",
+		fasthttp.HeaderContentLocation: "/drafts/1",
+		fasthttp.HeaderContentRange:    "bytes 0-2/3",
+		fasthttp.HeaderLastModified:    "Thu, 02 Jan 2020 03:04:05 GMT",
+		"Digest":                       "sha-256=4REjxQ4yrqUVicfSKYNO/cF9zNj5ANbzgDZt3/h3Qxo=",
+		"Content-Digest":               "sha-256=:4REjxQ4yrqUVicfSKYNO/cF9zNj5ANbzgDZt3/h3Qxo=:",
+		"Repr-Digest":                  "sha-256=:4REjxQ4yrqUVicfSKYNO/cF9zNj5ANbzgDZt3/h3Qxo=:",
+		"Content-MD5":                  "Q2hlY2sgSW50ZWdyaXR5IQ==",
+	}
+	kept := map[string]string{
+		fasthttp.HeaderAccept:          "application/json",
+		fasthttp.HeaderAcceptLanguage:  "en",
+		fasthttp.HeaderIfModifiedSince: "Thu, 02 Jan 2020 03:04:05 GMT",
+		"X-Request-Id":                 "42",
+	}
+	for name, value := range gone {
+		req.Header.Set(name, value)
+	}
+	for name, value := range kept {
+		req.Header.Set(name, value)
+	}
+
+	require.True(t, Drop(req))
+
+	for name := range gone {
+		require.Empty(t, req.Header.Peek(name), name)
+	}
+	for name, value := range kept {
+		require.Equal(t, value, string(req.Header.Peek(name)), name)
+	}
+}
+
 // Test_Drop_ClearsTheParsedForm pins why the PostArgs reset is there:
 // Request.Write falls back to the parsed form when the body is empty, so a
 // caller that had read PostArgs would otherwise have sent the dropped body on
