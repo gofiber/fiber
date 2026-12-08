@@ -31,6 +31,10 @@ var charsetBytes = []byte("charset")
 // maxContentCodings is the longest Content-Encoding list Body undoes, the one the form binders agree with.
 const maxContentCodings = mediatype.MaxContentCodings
 
+// acceptedContentCodings names the content codings Body undoes, which decodeContentCoding decides, as the
+// Accept-Encoding of a response that refuses a request for its coding (RFC 9110 Section 12.5.3).
+const acceptedContentCodings = StrGzip + ", " + StrDeflate + ", " + StrBr + ", " + StrZstd
+
 // Ranks of the headers Scheme reads, lowest first.
 const (
 	schemeRankNone = iota
@@ -228,8 +232,11 @@ func (r *DefaultReq) Body() []byte {
 		case r.c.Written():
 			// a response already written stays as the handler left it
 		case errors.Is(err, ErrUnsupportedMediaType):
+			// The codings that would have been accepted tell the client that the coding was refused, not the media type.
+			r.c.setCanonical(HeaderAcceptEncoding, acceptedContentCodings)
 			_ = r.c.DefaultRes.SendStatus(StatusUnsupportedMediaType) //nolint:errcheck,staticcheck // It is fine to ignore the error and the static check
 		case errors.Is(err, ErrNotImplemented):
+			r.c.setCanonical(HeaderAcceptEncoding, acceptedContentCodings)
 			_ = r.c.DefaultRes.SendStatus(StatusNotImplemented) //nolint:errcheck,staticcheck // It is fine to ignore the error and the static check
 		case errors.Is(err, fasthttp.ErrBodyTooLarge):
 			_ = r.c.DefaultRes.SendStatus(StatusRequestEntityTooLarge) //nolint:errcheck,staticcheck // It is fine to ignore the error and the static check

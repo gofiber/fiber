@@ -1109,13 +1109,18 @@ func Test_Ctx_Body_With_Compression(t *testing.T) {
 					body := c.Body()
 					require.Equal(t, tCase.expectedBody, body)
 
+					// A request refused for its coding is told the codings Body undoes (RFC 9110 Section 12.5.3).
+					acceptEncoding := string(c.Response().Header.Peek(HeaderAcceptEncoding))
 					switch {
 					case strings.Contains(tCase.name, "unsupported"):
 						require.Equal(t, StatusUnsupportedMediaType, c.Response().StatusCode())
+						require.Equal(t, "gzip, deflate, br, zstd", acceptEncoding)
 					case strings.Contains(tCase.name, "compress_not_implemented"):
 						require.Equal(t, StatusNotImplemented, c.Response().StatusCode())
+						require.Equal(t, "gzip, deflate, br, zstd", acceptEncoding)
 					default:
 						require.Equal(t, StatusOK, c.Response().StatusCode())
+						require.Empty(t, acceptEncoding)
 					}
 
 					require.Equal(t, tCase.body, c.Request().Body(), "Body raw must be the same as set before")
@@ -1270,6 +1275,7 @@ func Test_Ctx_Body_FailureKeepsWrittenResponse(t *testing.T) {
 			require.Equal(t, tc.want, string(c.Body()))
 			require.Equal(t, StatusOK, c.Response().StatusCode())
 			require.Equal(t, "ok", string(c.Response().Body()))
+			require.Empty(t, c.Response().Header.Peek(HeaderAcceptEncoding))
 		})
 	}
 }

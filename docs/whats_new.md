@@ -958,6 +958,11 @@ resolve to the **request**; use `c.Res().Get()`, `c.Res().GetHeaders()`, `c.Res(
   a route whose prefix starts with `//` can, is written behind `/.` (`/.//name/`); it used to name another host.
 - **SendFile() and Download()**: A file that is not found returns `fiber.ErrNotFound`. The error used to carry the file
   name, which the default error handler sent to the client along with its directory.
+- **Body()**: The `415` or `501` set for a `Content-Encoding` that cannot be undone now comes with
+  `Accept-Encoding: gzip, deflate, br, zstd`, the codings `Body` decodes. A server that refuses a request for its content
+  coding ought to name the ones it accepts, so the client can tell that case from an unsupported media type
+  ([RFC 9110, Section 12.5.3](https://www.rfc-editor.org/rfc/rfc9110#section-12.5.3) and
+  [Section 15.5.16](https://www.rfc-editor.org/rfc/rfc9110#section-15.5.16)).
 - **Body()**: A `Content-Encoding` list of more than five codings, `identity` members included, is now answered
   `415 Unsupported Media Type` before anything is decoded, since `BodyLimit` bounds each decoding step but not their
   number. A chain of codings is now undone without replacing the request body, so slices returned by an earlier
