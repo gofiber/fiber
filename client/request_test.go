@@ -7,6 +7,7 @@ import (
 	"io"
 	"iter"
 	"maps"
+	"mime"
 	"mime/multipart"
 	"net"
 	"os"
@@ -950,6 +951,57 @@ func Test_Request_Body_With_Server(t *testing.T) {
 			"hello",
 		)
 	})
+}
+
+// Test_Request_Boundary_With_Server covers the boundary parameter of the Content-Type a multipart request
+// is sent with. A boundary may hold characters that are no token (RFC 2046 Section 5.1.1), and a parameter
+// value that is no token is a quoted-string (RFC 9110 Section 5.6.6): written bare, "a:b" or one with a
+// space made a media type that a parser such as mime.ParseMediaType refuses.
+func Test_Request_Boundary_With_Server(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ boundary, param string }{
+		{boundary: "myBoundary", param: "myBoundary"},
+		{boundary: "a'b+c_d-e.f", param: "a'b+c_d-e.f"},
+		{boundary: "with space", param: `"with space"`},
+		{boundary: "a:b", param: `"a:b"`},
+		{boundary: "a/b", param: `"a/b"`},
+		{boundary: "a=b", param: `"a=b"`},
+		{boundary: "a?b", param: `"a?b"`},
+		{boundary: "a,b", param: `"a,b"`},
+		{boundary: "(paren)", param: `"(paren)"`},
+	} {
+		t.Run(tc.boundary, func(t *testing.T) {
+			t.Parallel()
+			client := clientTestAClient(t, func(app *fiber.App) {
+				app.Post("/", func(c fiber.Ctx) error {
+					mf, err := c.MultipartForm()
+					if err != nil {
+						return err
+					}
+					return c.SendString(c.Get(fiber.HeaderContentType) + "|" + strings.Join(mf.Value["foo"], ","))
+				})
+			})
+
+			resp, err := clientTestBRequest(t).SetClient(client).SetBoundary(tc.boundary).SetFormData("foo", "bar").
+				AddFileWithReader("hello.txt", io.NopCloser(strings.NewReader("world"))).
+				Post("http://example.com")
+			require.NoError(t, err)
+			defer resp.Close()
+			require.Equal(t, fiber.StatusOK, resp.StatusCode())
+
+			contentType, field, _ := strings.Cut(resp.String(), "|")
+			require.Equal(t, "multipart/form-data; boundary="+tc.param, contentType)
+			require.Equal(t, "bar", field, "the server read the form")
+
+			_, params, err := mime.ParseMediaType(contentType)
+			require.NoError(t, err)
+			require.Equal(t, tc.boundary, params["boundary"])
+
+			mw := multipart.NewWriter(io.Discard)
+			require.NoError(t, mw.SetBoundary(tc.boundary))
+			require.Equal(t, mw.FormDataContentType(), contentType, "as mime/multipart writes it")
+		})
+	}
 }
 
 func Test_Request_AllFormData(t *testing.T) {

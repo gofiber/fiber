@@ -537,7 +537,7 @@ func (r *Request) Boundary() string
 
 ## SetBoundary
 
-**SetBoundary** sets the multipart boundary for file uploads. Without one, a boundary made of `FiberFormBoundary` and 16 random characters is generated when a request with files is sent.
+**SetBoundary** sets the multipart boundary for file uploads. Without one, a boundary made of `FiberFormBoundary` and 16 random characters is generated when a request with files is sent. A boundary that is not a token, such as `a:b` or one with a space, is written as a quoted string in the `Content-Type` header (`multipart/form-data; boundary="a:b"`), as a parameter value has to be ([RFC 9110, Section 5.6.6](https://www.rfc-editor.org/rfc/rfc9110#section-5.6.6)); the parts of the body are delimited by the boundary as it was set. A boundary that [RFC 2046, Section 5.1.1](https://www.rfc-editor.org/rfc/rfc2046#section-5.1.1) does not allow fails the request before it is sent.
 
 ```go title="Signature"
 func (r *Request) SetBoundary(b string) *Request
