@@ -3707,6 +3707,7 @@ app.Get("/", func(c fiber.Ctx) error {
 
 Joins the links followed by the property to populate the response’s [Link HTTP header](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Link) field.
 Quotes and backslashes in the `rel` value are escaped so the emitted quoted-string stays grammar-valid per RFC 9110.
+A link target stands between `<` and `>` as a URI reference ([RFC 8288 §3](https://www.rfc-editor.org/rfc/rfc8288#section-3)), so the characters one cannot hold are percent-encoded as [`Location`](#location) encodes them: a `>` in a URL would end the target early.
 As in Express, the links are added to a `Link` header that is already set, such as the preload links `SendEarlyHints` writes, instead of replacing it.
 
 ```go title="Signature"

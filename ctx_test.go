@@ -7761,6 +7761,28 @@ func Test_Ctx_Links(t *testing.T) {
 	require.Equal(t, `<http://example.com>; rel="next%09%01\n\r%7F"`, string(c.Response().Header.Peek(HeaderLink)))
 }
 
+// A link target is a URI reference between "<" and ">" (RFC 8288 Section 3): a ">" in one ended it early, and what
+// followed was read as the parameters of the link.
+func Test_Ctx_Links_EscapesTarget(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ name, target, want string }{
+		{"a URL is kept", "https://example.com/a/b?page=2&sort=a,b#c", `<https://example.com/a/b?page=2&sort=a,b#c>; rel="next"`},
+		{"escapes are kept", "/a%20b", `</a%20b>; rel="next"`},
+		{"closing angle bracket", `/x>; rel="stylesheet"; y="`, `</x%3E;%20rel=%22stylesheet%22;%20y=%22>; rel="next"`},
+		{"opening angle bracket", "/a<b", `</a%3Cb>; rel="next"`},
+		{"space and non-ASCII", "/caf\u00e9 au lait", `</caf%C3%A9%20au%20lait>; rel="next"`},
+		{"controls", "/a\r\nX-Injected: 1\x00", `</a%0D%0AX-Injected:%201%00>; rel="next"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c := apptest.Ctx(t, New())
+
+			c.Links(tc.target, "next")
+			require.Equal(t, tc.want, string(c.Response().Header.Peek(HeaderLink)))
+		})
+	}
+}
+
 func Test_Ctx_Links_KeepsEarlierLinks(t *testing.T) {
 	t.Parallel()
 	t.Run("second call", func(t *testing.T) {

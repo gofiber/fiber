@@ -1049,6 +1049,10 @@ func (r *DefaultRes) XML(data any) error {
 // Links joins the links followed by the property to populate the response's Link HTTP header field.
 // Like Express, it adds to a Link header that is already set, such as the preload links
 // SendEarlyHints writes, instead of replacing it.
+//
+// A link target is a URI reference between "<" and ">" (RFC 8288 Section 3), so what one cannot
+// hold is percent-encoded as Location encodes it: a ">" would otherwise end the target early and
+// leave the rest of the link to be read as its parameters.
 func (r *DefaultRes) Links(link ...string) {
 	if len(link) == 0 {
 		return
@@ -1065,7 +1069,7 @@ func (r *DefaultRes) Links(link ...string) {
 	for i := range link {
 		if i%2 == 0 {
 			bb.WriteByte('<')
-			bb.WriteString(link[i])
+			bb.WriteString(escapeLocation(link[i]))
 			bb.WriteByte('>')
 		} else {
 			bb.WriteString(`; rel="`)
