@@ -2671,12 +2671,13 @@ func Test_App_DisablePreParseMultipartForm(t *testing.T) {
 	app := New(Config{DisablePreParseMultipartForm: true, StreamRequestBody: true})
 	app.Post("/", func(c Ctx) error {
 		req := c.Request()
+		// The form is read from the stream, which fasthttp takes off the request afterwards (since 1.82).
+		if !req.IsBodyStream() {
+			return errors.New("not a body stream")
+		}
 		mpf, err := req.MultipartForm()
 		if err != nil {
 			return err
-		}
-		if !req.IsBodyStream() {
-			return errors.New("not a body stream")
 		}
 		file, err := mpf.File["test"][0].Open()
 		if err != nil {

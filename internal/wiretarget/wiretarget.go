@@ -329,9 +329,6 @@ func ReadAsOriginForm(fctx *fasthttp.RequestCtx, target []byte) {
 	if i := bytes.IndexByte(path, '?'); i >= 0 {
 		path, query = path[:i], path[i+1:]
 	}
-	if bytes.Equal(uri.PathOriginal(), path) {
-		return
-	}
 	var buf [64]byte
 	host = append(buf[:0], host...)
 	// Origin-form with the Host header, as fasthttp reads any other path; the target follows. Parsed apart:
@@ -341,8 +338,17 @@ func ReadAsOriginForm(fctx *fasthttp.RequestCtx, target []byte) {
 	// plain target with that header, and cannot reject the request here, where it took the host from the path).
 	scratch := fasthttp.AcquireURI()
 	defer fasthttp.ReleaseURI(scratch)
-	if err := scratch.Parse(host, []byte{'/'}); err != nil {
-		if err = scratch.Parse(nil, []byte{'/'}); err != nil {
+	hostErr := scratch.Parse(host, []byte{'/'})
+	if bytes.Equal(uri.PathOriginal(), path) {
+		// Since 1.82 fasthttp parses the path of a target whose Host header it rejects, and keeps that header
+		// as the host.
+		if hostErr != nil {
+			uri.SetHost("")
+		}
+		return
+	}
+	if hostErr != nil {
+		if err := scratch.Parse(nil, []byte{'/'}); err != nil {
 			return
 		}
 	}

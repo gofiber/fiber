@@ -4031,6 +4031,8 @@ With `ByteRange` on, the file server answers one range of a `GET` request: `Rang
 - A range that cannot be satisfied is answered with `416 Range Not Satisfiable` and `Content-Range: bytes */<size>`.
 :::
 
+Headers set before `SendFile` stay on an error it answers with, such as `403 Forbidden` for a directory named with a trailing slash that holds no `index.html` or `416 Range Not Satisfiable`; only the fields that would describe the file are removed.
+
 :::info Status
 A status set with `Status` before `SendFile` is the status of the whole file. From `300` up, the file is sent whole without looking at `Range`, `If-Range` or `If-Modified-Since`, which apply only to a `2xx` ([RFC 9110 §13.2.1](https://www.rfc-editor.org/rfc/rfc9110#section-13.2.1)). Below `300` it replaces only a `200`: a `206`, `304` or `416` keeps its own. `Download` applies only to a `2xx` and `MaxAge` only below `400`. `MaxAge` sends `max-age=<MaxAge>` without `public`, which would let a shared cache, the [cache](../middleware/cache.md) middleware included, store a file sent with a cookie, and it keeps a `Cache-Control` set before the call, such as a guard's `private, no-store`. A `304` carries the header fields set before the call as the `200` does, that `Cache-Control`, a `Vary` and cookies included ([RFC 9110 §15.4.5](https://www.rfc-editor.org/rfc/rfc9110#section-15.4.5)), so a cache that revalidates the file keeps the guard's policy for it. For a file every client may share, set `Cache-Control: public, max-age=<seconds>` after `SendFile` returns.
 :::

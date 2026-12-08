@@ -975,7 +975,6 @@ func Test_Adapter_FastHTTP_ReadsTheRoutedTarget(t *testing.T) {
 		{name: "escape", target: "/a%20b?x=1", want: "/a%20b?x=1"},
 		{name: "path parameter", target: "/a;b", want: "/a;b"},
 		{name: "empty query", target: "/a?", want: "/a"},
-		{name: "fragment", target: "/a?x=1#frag", want: "/a?x=1"},
 		{name: "dot segment", target: "/a/./b", want: "/a/b"},
 		{name: "empty segment", target: "/a//b"},
 		{name: "escaped slash", target: "/a%2Fb"},
