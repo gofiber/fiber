@@ -487,6 +487,15 @@ func Test_Challenge(t *testing.T) {
 			authorization: "Basic dXNlcjpwYXNz", status: fiber.StatusUnauthorized, www: bearer,
 		},
 		{
+			// The scheme with no token after it carries none either.
+			name: "default config with the scheme and no token", config: Config{Validator: failing},
+			authorization: "Bearer", status: fiber.StatusUnauthorized, www: bearer,
+		},
+		{
+			name: "default config with the scheme in lower case and no token", config: Config{Validator: failing},
+			authorization: "bearer", status: fiber.StatusUnauthorized, www: bearer,
+		},
+		{
 			name: "default header for non-auth-header extractor", status: fiber.StatusUnauthorized, www: apiKey,
 			config: Config{Validator: failing, Extractor: extractors.FromQuery("api_key")},
 		},
@@ -550,6 +559,12 @@ func Test_Challenge(t *testing.T) {
 			status: http.StatusUnauthorized,
 			config: Config{Validator: invalid, Error: ErrorInvalidRequest},
 			www:    bearer + `, error="invalid_request"`,
+		},
+		{
+			name: "bearer error fields with the scheme and no token", authorization: "Bearer",
+			status: http.StatusUnauthorized,
+			config: Config{Validator: invalid, Error: ErrorInvalidRequest},
+			www:    bearer,
 		},
 		{
 			// RFC 6750 section 3 treats an unsupported method like no credentials.

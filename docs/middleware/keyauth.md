@@ -299,8 +299,8 @@ strings. A custom `Challenge` value is emitted verbatim.
 A request that presented a Bearer token and was refused is told why, as
 [RFC 6750 section 3](https://www.rfc-editor.org/rfc/rfc6750#section-3) asks: the
 challenge carries `error="invalid_token"` unless `Error` names another code. A
-request without credentials, or with credentials in another scheme, gets the
-challenge without an error.
+request without credentials, with `Bearer` and no token after it, or with
+credentials in another scheme, gets the challenge without an error.
 
 ```http
 HTTP/1.1 401 Unauthorized

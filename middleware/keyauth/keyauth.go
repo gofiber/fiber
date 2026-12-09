@@ -101,10 +101,14 @@ func New(config ...Config) fiber.Handler {
 }
 
 // omitsBearerErrors reports whether a refused request made no Bearer attempt: it sent
-// no credentials, or ones in another Authorization scheme, well formed or not.
+// no credentials, the Bearer scheme with no token after it, or credentials in another
+// Authorization scheme, well formed or not (RFC 6750 section 3.1).
 func omitsBearerErrors(auth string, extractErr error) bool {
 	if usesBearerScheme(auth) {
-		return false
+		if strings.TrimSpace(auth[len("Bearer"):]) != "" {
+			return false
+		}
+		auth = "" // the scheme alone carries no credentials
 	}
 	return errors.Is(extractErr, extractors.ErrNotFound) || (extractErr == nil && auth != "")
 }

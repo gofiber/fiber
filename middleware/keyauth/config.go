@@ -59,8 +59,9 @@ type Config struct {
 	// `WWW-Authenticate` challenges when validation fails. Allowed values
 	// are `invalid_request`, `invalid_token`, or `insufficient_scope`.
 	// It is omitted, together with ErrorDescription, ErrorURI and Scope,
-	// when the request carried no credentials or used an Authorization
-	// scheme other than Bearer, as RFC 6750 section 3 asks.
+	// when the request carried no credentials, the Bearer scheme with no
+	// token after it, or an Authorization scheme other than Bearer, as RFC
+	// 6750 section 3.1 asks.
 	//
 	// Optional. Default: "", which sends `invalid_token`.
 	Error string
