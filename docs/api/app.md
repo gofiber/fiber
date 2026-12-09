@@ -558,7 +558,7 @@ This method retrieves a route by its name.
 
 The returned `Route` can be inspected or used to generate a URL directly with `route.URL(params)`. When no route has that name, `GetRoute` returns the zero `Route`, and its `URL` method returns `ErrNotFound`.
 
-When several routes share a name, `GetRoute` returns the first, in the order of `RequestMethods` and then of registration. It looks the name up in an index built with the route tree, as [`GetRouteURL`](./ctx.md#getrouteurl) and [`Redirect().Route`](./redirect.md#route) do, so name routes with [`Name`](#name): a name written to a `Route` from [`Stack`](#stack) is found, but a later route that carries the same name is returned in its place.
+When several routes share a name, `GetRoute` returns the first, in the order of `RequestMethods` and then of registration. It looks the name up in an index built with the route tree, as [`GetRouteURL`](./ctx.md#getrouteurl) and [`Redirect().Route`](./redirect.md#route) do, so name routes with [`Name`](#name). A name written to a `Route` from [`Stack`](#stack) is found too, but once the app has started, a later route that already had that name can be returned in its place.
 
 ```go title="Signature"
 func (app *App) GetRoute(name string) Route
