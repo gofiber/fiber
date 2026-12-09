@@ -319,7 +319,12 @@ The jar follows RFC 6265 for storage and retrieval:
   where the jar sends it and nowhere else, unlike the cookies attached before
   the first hop: a host-only cookie that a subdomain sets on the way is not
   carried back to its parent, and a host other than the original one is sent
-  the cookies it set itself. Under every other name the chain carries what the
+  the cookies it set itself. A cookie set with `SetCookie` or a `Cookie` header,
+  on the request or the client, stays on every hop that still carries it, as on
+  the first one, and no redirect replaces or expires it there; once a hop to
+  another host has dropped it, the jar decides under its name as well. A cookie
+  the server is to rotate or clear within the chain belongs in the jar, set with
+  `CookieJar.Set`. Under every other name the chain carries what the
   request started with, as described above. A chain follows at most 256 cookie
   names this way. A redirect that sets or expires a cookie under a name past
   those changes the jar alone: the hops that remain carry what the request

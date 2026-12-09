@@ -528,15 +528,13 @@ func parserRequestHeader(c *Client, req *Request) error {
 // callerCookies sets on the header of own the cookies the caller gave c.req, which parserRequestHeader
 // merged with the jar's: those of the Cookie header of the request, or of the client's where the request
 // has none, and those set with SetCookie on either. It reports false when the client has final request
-// hooks, which may have set cookies of their own on the request after that merge.
+// hooks, which may have set cookies of their own on the request after that merge; own holds the caller's
+// either way.
 func (c *core) callerCookies(own *fasthttp.Request) bool {
 	// The write lock, as for parserRequestHeader: Cookies parses the Cookie lines of a header in place.
 	c.client.mu.Lock()
 	defer c.client.mu.Unlock()
 
-	if len(c.client.finalRequestHooks) > 0 {
-		return false
-	}
 	header := c.req.header.RequestHeader
 	if !hasCookies(header) {
 		header = c.client.header.RequestHeader
@@ -551,7 +549,7 @@ func (c *core) callerCookies(own *fasthttp.Request) bool {
 		own.Header.SetCookie(key, val)
 	}
 
-	return true
+	return len(c.client.finalRequestHooks) == 0
 }
 
 // hasCookies reports whether h carries a cookie.

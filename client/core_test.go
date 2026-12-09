@@ -847,6 +847,76 @@ func Test_Core_RedirectCookies(t *testing.T) {
 		}
 	})
 
+	// The cookie the caller set wins over the jar's on every hop that still carries it, as on the first one. Once a
+	// hop to another host has dropped it, the jar decides under its name as well.
+	t.Run("the cookie of the caller", func(t *testing.T) {
+		t.Parallel()
+		const other = "http://other.test"
+		pin := func(_ *Client, req *Request) { req.SetCookie("sid", "mine") }
+		for _, tc := range []struct {
+			setup func(client *Client, req *Request)
+			name  string
+			calls []stubRedirectCall
+			want  []string // the URL and Cookie header of each request after the one for /start
+		}{
+			{name: "set again", setup: pin, calls: []stubRedirectCall{clientTestCFoundWith("/home", "sid=srv; Path=/")}},
+			{name: "set for another path", setup: pin, calls: []stubRedirectCall{clientTestCFoundWith("/home", "sid=srv; Path=/auth")}},
+			{name: "expired", setup: pin, calls: []stubRedirectCall{clientTestCFoundWith("/home", "sid=gone; Path=/; Max-Age=0")}},
+			{
+				name: "set on the client", calls: []stubRedirectCall{clientTestCFoundWith("/home", "sid=srv; Path=/")},
+				setup: func(client *Client, _ *Request) { client.SetCookie("sid", "mine") },
+			},
+			{
+				name: "in a Cookie header", calls: []stubRedirectCall{clientTestCFoundWith("/home", "sid=srv; Path=/")},
+				setup: func(_ *Client, req *Request) { req.SetHeader(fasthttp.HeaderCookie, "sid=mine") },
+			},
+			{
+				name: "with a final request hook", calls: []stubRedirectCall{clientTestCFoundWith("/home", "sid=srv; Path=/")},
+				setup: func(client *Client, req *Request) {
+					pin(client, req)
+					client.AddFinalRequestHook(func(*Client, *Request) error { return nil })
+				},
+			},
+			{
+				name: "set by a subdomain for its parent", setup: pin, want: []string{sub + "/1|sid=mine", site + "/home|sid=mine"},
+				calls: []stubRedirectCall{
+					clientTestCFoundWith(sub + "/1"), clientTestCFoundWith(site+"/home", "sid=x; Domain=example.com; Path=/"),
+				},
+			},
+			{
+				name: "set on the way back from another host", setup: pin,
+				want: []string{other + "/authorize|", site + "/callback|", site + "/home|sid=new"},
+				calls: []stubRedirectCall{
+					clientTestCFoundWith(other + "/authorize"), clientTestCFoundWith(site + "/callback"),
+					clientTestCFoundWith("/home", "sid=new; Path=/"),
+				},
+			},
+			{
+				name: "set by another host", setup: pin, want: []string{other + "/1|", other + "/2|sid=planted", site + "/back|"},
+				calls: []stubRedirectCall{
+					clientTestCFoundWith(other + "/1"), clientTestCFoundWith("/2", "sid=planted; Path=/"),
+					clientTestCFoundWith(site + "/back"),
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				client, sent := chain(clientTestCJar(t), tc.calls...)
+				req := clientTestBRequest(t).SetClient(client).SetMaxRedirects(5)
+				tc.setup(client, req)
+
+				resp, err := req.Get(site + "/start")
+				require.NoError(t, err)
+				resp.Close()
+				want := tc.want
+				if want == nil {
+					want = []string{site + "/home|sid=mine"}
+				}
+				require.Equal(t, append([]string{site + "/start|sid=mine"}, want...), *sent)
+			})
+		}
+	})
+
 	// The transport goroutine can outlive its call, and the caller may release the jar once it has its answer.
 	// The second request is in flight when the call is canceled, and is answered with a redirect after it.
 	for _, tc := range []struct {
