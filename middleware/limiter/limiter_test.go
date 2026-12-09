@@ -955,7 +955,8 @@ func Test_Limiter_Sliding_Window_ExpiresStalePrevHits(t *testing.T) {
 // Test_Limiter_Sliding_RetryAfter pins the Retry-After of the sliding window as the wait after which the refused
 // client is admitted again, provided it sends nothing in between: its request passes then, and would not a second
 // sooner (RFC 9110 Section 10.2.3). The field used to be the time left in the window, at whose end the sliding window
-// still counts that window in full, refused requests included.
+// still counts that window in full, refused requests included unless SkipFailedRequests leaves them out. Each case
+// also runs with SkipFailedRequests, under which the wait is read off the entry with the refused request taken out.
 func Test_Limiter_Sliding_RetryAfter(t *testing.T) {
 	t.Parallel()
 	const window = 10 * time.Second
@@ -967,7 +968,8 @@ func Test_Limiter_Sliding_RetryAfter(t *testing.T) {
 		name   string
 		bursts []burst // the last request of the last burst is the refused one
 		limit  int
-		want   int // the Retry-After of the refused request, in seconds
+		want   int  // the Retry-After of the refused request, in seconds
+		skip   bool // SkipFailedRequests is set
 	}{
 		// The window after the open one counts it until it has ended itself.
 		{name: "limit 1", limit: 1, bursts: []burst{{n: 2}}, want: 20},
@@ -983,6 +985,17 @@ func Test_Limiter_Sliding_RetryAfter(t *testing.T) {
 		// sooner where the window before has faded enough by then.
 		{name: "limit 2, full window before", limit: 2, bursts: []burst{{n: 2}, {wait: 10, n: 1}}, want: 10},
 		{name: "limit 5, full window before", limit: 5, bursts: []burst{{n: 5}, {wait: 10, n: 1}}, want: 4},
+		// SkipFailedRequests leaves every refused request out: the wait is that of the hits that passed, so retries do
+		// not move it, and it is shorter wherever a refused request weighed.
+		{name: "limit 1, SkipFailedRequests", limit: 1, skip: true, bursts: []burst{{n: 2}}, want: 20},
+		{name: "limit 1, late in the window, SkipFailedRequests", limit: 1, skip: true, bursts: []burst{{n: 1}, {wait: 4, n: 1}}, want: 16},
+		{name: "limit 2, SkipFailedRequests", limit: 2, skip: true, bursts: []burst{{n: 3}}, want: 15},
+		{name: "limit 2, late in the window, SkipFailedRequests", limit: 2, skip: true, bursts: []burst{{n: 2}, {wait: 7, n: 1}}, want: 8},
+		{name: "limit 5, SkipFailedRequests", limit: 5, skip: true, bursts: []burst{{n: 6}}, want: 12},
+		{name: "limit 5, late in the window, SkipFailedRequests", limit: 5, skip: true, bursts: []burst{{n: 1}, {wait: 9, n: 5}}, want: 3},
+		{name: "limit 5, refused again and again, SkipFailedRequests", limit: 5, skip: true, bursts: []burst{{n: 12}}, want: 12},
+		{name: "limit 2, full window before, SkipFailedRequests", limit: 2, skip: true, bursts: []burst{{n: 2}, {wait: 10, n: 1}}, want: 5},
+		{name: "limit 5, full window before, SkipFailedRequests", limit: 5, skip: true, bursts: []burst{{n: 5}, {wait: 10, n: 1}}, want: 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -992,7 +1005,8 @@ func Test_Limiter_Sliding_RetryAfter(t *testing.T) {
 				clock := clocktest.NewClock(time.Unix(1_700_000_000, 0))
 				app := limiterTestApp(&Config{
 					Max: tc.limit, Expiration: window, LimiterMiddleware: SlidingWindow{}, clock: clock.Now,
-					Storage: &expiringStorage{Memory: storagetest.New(), clock: clock, expires: map[string]time.Time{}},
+					SkipFailedRequests: tc.skip,
+					Storage:            &expiringStorage{Memory: storagetest.New(), clock: clock, expires: map[string]time.Time{}},
 				})
 				var resp *http.Response
 				for _, b := range tc.bursts {

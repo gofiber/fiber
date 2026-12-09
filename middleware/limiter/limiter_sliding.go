@@ -222,10 +222,11 @@ func weigh(hits int, resetInSec, windowSec uint64) int {
 // at ts is admitted again, the entry being as that request left it. Retry-After
 // says how long to wait before a follow-up request (RFC 9110 Section 10.2.3),
 // and the time left in the window is not it: when the window ends it becomes the
-// previous one and counts in full, the refused requests in it included, so a
-// client that waited that long was refused again, and with a limit of one every
-// time. Nor is that time the least wait when the previous window is what put the
-// client over the limit, since that one fades while the open one runs.
+// previous one and counts in full, the refused requests in it included unless
+// SkipFailedRequests left them out, so a client that waited that long was
+// refused again, and with a limit of one every time. Nor is that time the least
+// wait when the previous window is what put the client over the limit, since
+// that one fades while the open one runs.
 //
 // The answer is the first second at which a request with the same limit and
 // window passes, if the client sends none before it. A limit below one admits
