@@ -93,7 +93,7 @@ func (FixedWindow) New(cfg *Config) fiber.Handler {
 				key = utils.CopyString(key)
 			}
 			err = cfg.reject(c, resetInSec)
-			if recount && !cfg.skipsHit(c, err) {
+			if recount && !failedRefusal(c, err) {
 				if countErr := countFixed(reqCtx, cfg, manager, mu, key, windowExpiresAt); countErr != nil {
 					return countErr
 				}

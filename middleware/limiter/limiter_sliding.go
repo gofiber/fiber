@@ -101,7 +101,7 @@ func (SlidingWindow) New(cfg *Config) fiber.Handler {
 				key = utils.CopyString(key)
 			}
 			err = cfg.reject(c, resetInSec)
-			if recount && !cfg.skipsHit(c, err) {
+			if recount && !failedRefusal(c, err) {
 				if countErr := countSliding(reqCtx, cfg, manager, mu, key, windowExpiresAt, windowSec); countErr != nil {
 					return countErr
 				}
