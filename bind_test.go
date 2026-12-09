@@ -2756,6 +2756,45 @@ func Test_Bind_Body_UnreadableBody(t *testing.T) {
 		require.Equal(t, StatusRequestEntityTooLarge, c.Response().StatusCode())
 	})
 
+	// All reads the body before it picks the decoder, and fails as Body does on a body it cannot read: with 413
+	// where the JSON decoder would read it, and with a parse failure for a form, as Form does.
+	t.Run("All on a streamed body past BodyLimit", func(t *testing.T) {
+		t.Parallel()
+		streamed := config
+		streamed.StreamRequestBody = true
+		for _, auto := range []bool{false, true} {
+			bind := func(c Ctx) *Bind {
+				if auto {
+					return c.Bind().WithAutoHandling()
+				}
+				return c.Bind()
+			}
+
+			c := ctxWithStreamedBody(t, New(streamed), MIMEApplicationJSON, strings.NewReader(`{"name":"`+strings.Repeat("a", 4*limit)+`"}`), -1)
+			out := new(payload)
+			require.Same(t, ErrRequestEntityTooLarge, bind(c).All(out))
+			require.Empty(t, out.Name)
+			want := StatusOK
+			if auto {
+				want = StatusRequestEntityTooLarge
+			}
+			require.Equal(t, want, c.Response().StatusCode())
+
+			form := ctxWithStreamedBody(t, New(streamed), MIMEApplicationForm, strings.NewReader("name="+strings.Repeat("a", 4*limit)), -1)
+			err := bind(form).All(new(payload))
+			if auto {
+				var fiberErr *Error
+				require.ErrorAs(t, err, &fiberErr)
+				require.Equal(t, StatusBadRequest, fiberErr.Code)
+				require.Equal(t, StatusBadRequest, form.Response().StatusCode())
+			} else {
+				var bindErr *BindError
+				require.ErrorAs(t, err, &bindErr)
+				require.ErrorIs(t, err, fasthttp.ErrBodyTooLarge)
+			}
+		}
+	})
+
 	// A body that is not in the coding it names is malformed: a parse failure, as a body the decoder refuses is.
 	t.Run("a body that is not in its coding", func(t *testing.T) {
 		t.Parallel()

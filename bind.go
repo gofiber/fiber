@@ -552,21 +552,44 @@ func getBindingPrecedence(t reflect.Type) ([]bindSource, error) {
 }
 
 // hasBodySource reports whether All binds the body: both Content-Type and body are set.
-// Content-Type goes first, so a streamed body All does not bind stays unread.
+// Content-Type goes first, so a streamed body All does not bind stays unread. A streamed body that cannot be read
+// fails All as it fails Body: a body past BodyLimit with 413 where Body decodes what Ctx.Body returns, and with a
+// parse failure where Body hands it to the form parser or a custom binder.
 func (b *Bind) hasBodySource() (bool, error) {
 	req := b.ctx.Request()
 	if len(req.Header.ContentType()) == 0 {
 		return false, nil
 	}
 	if err := bodystream.Buffer(req, b.ctx.App().config.BodyLimit); err != nil {
+		if b.decodesRequestBody(bindMediaType(&req.Header)) {
+			return false, b.returnBodyErr(err)
+		}
 		return false, b.returnBindErr(err, BindSourceBody)
 	}
 	return len(req.Body()) > 0, nil
 }
 
+// decodesRequestBody reports whether Body binds a body of media type ctype with one of the decoders of what
+// Ctx.Body returns, JSON, XML, MsgPack and CBOR, rather than with a custom binder or the form parser.
+func (b *Bind) decodesRequestBody(ctype string) bool {
+	for _, customBinder := range b.ctx.App().customBinders {
+		if slices.Contains(customBinder.MIMETypes(), ctype) {
+			return false
+		}
+	}
+	switch ctype {
+	case MIMEApplicationJSON, MIMEApplicationMsgPack, MIMETextXML, MIMEApplicationXML, MIMEApplicationCBOR:
+		return true
+	default:
+		return false
+	}
+}
+
 // All binds values from URI params, the request body, the query string,
 // headers, and cookies into the provided struct in precedence order.
 // Returns *BindError on parse failure (manual mode) or *Error with status 400 (auto-handling mode).
+// A body Body refuses unread fails it the same way, such as a streamed JSON body past BodyLimit with
+// ErrRequestEntityTooLarge in both modes.
 func (b *Bind) All(out any) error {
 	outVal := reflect.ValueOf(out)
 	if outVal.Kind() != reflect.Pointer || outVal.Elem().Kind() != reflect.Struct {
