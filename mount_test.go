@@ -1027,28 +1027,46 @@ func Test_App_Mount_AfterStart(t *testing.T) {
 }
 
 // Test_App_Mount_AfterFailedStart verifies that a start which failed while the routes of the mounts were put in is
-// finished by the next one. It used to count as done, and left the app with the mounts it had not reached.
+// finished by the next one, also when a route was registered in between. It used to count as done, and left the app
+// with the mounts it had not reached. A start that left them half in had the next one give the GET routes it had put
+// in automatic HEAD routes of their own, beside the HEAD routes of their app, which ran a handler twice.
 func Test_App_Mount_AfterFailedStart(t *testing.T) {
 	t.Parallel()
-	first, second := domainTestApp("/first", "first"), domainTestApp("/second", "second")
-	// The automatic HEAD route of first is refused once. The app lists one app for a prefix, which is second, so it
-	// only makes that route where it puts the routes of first in.
-	refused := false
-	first.Hooks().OnRoute(func(Route) error {
-		if refused {
-			return nil
-		}
-		refused = true
-		return errors.New("refused")
-	})
-	app := New()
-	app.Use("/api", first)
-	app.Use("/api", second)
+	for _, registered := range []bool{false, true} {
+		t.Run(fmt.Sprintf("a route registered before the retry: %t", registered), func(t *testing.T) {
+			t.Parallel()
+			// early is reached before first, whose automatic HEAD route is refused once. The app lists one app for a
+			// prefix, which is second, so it only makes that route where it puts the routes of first in.
+			early := domainTestApp("/x", "early")
+			first, second := domainTestApp("/first", "first"), domainTestApp("/second", "second")
+			refused := false
+			first.Hooks().OnRoute(func(Route) error {
+				if refused {
+					return nil
+				}
+				refused = true
+				return errors.New("refused")
+			})
+			app := New()
+			app.Use("/early", early)
+			app.Use("/api", first)
+			app.Use("/api", second)
 
-	require.Panics(t, func() { app.Handler() })
-	apptest.ExpectBody(t, app, "/api/first", StatusOK, "first")
-	apptest.ExpectBody(t, app, "/api/second", StatusOK, "second")
-	apptest.Expect(t, app, apptest.Req(MethodHead, "/api/first"), StatusOK)
+			require.Panics(t, func() { app.Handler() })
+			if registered {
+				app.Get("/late", func(c Ctx) error { return c.SendString("late") })
+			}
+			apptest.ExpectBody(t, app, "/api/first", StatusOK, "first")
+			apptest.ExpectBody(t, app, "/api/second", StatusOK, "second")
+			apptest.ExpectBody(t, app, "/early/x", StatusOK, "early")
+			apptest.Expect(t, app, apptest.Req(MethodHead, "/api/first"), StatusOK)
+			apptest.Expect(t, app, apptest.Req(MethodHead, "/early/x"), StatusOK)
+			heads := slices.DeleteFunc(slices.Clone(app.stack[app.methodInt(MethodHead)]), func(route *Route) bool {
+				return route.Path != "/early/x"
+			})
+			require.Len(t, heads, 1, "one HEAD route for /early/x")
+		})
+	}
 }
 
 // Test_App_Mount_AnyOrder verifies that an app set up in any order, its apps started and mounted on in between, starts

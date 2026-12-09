@@ -839,12 +839,18 @@ func (app *App) appendSubAppLists(appList map[string]*App, parent ...string) {
 // processSubAppsRoutes adds routes of sub-apps recursively when the server is started
 func (app *App) processSubAppsRoutes() {
 	var handlersCount uint32
+	// The routes go into a copy of the stack, which replaces the stack once every mount is
+	// in: a start that fails on the way, as a hook can make it, leaves the stack as it was
+	// for the next one to start over from. Left half in, a mount whose GET routes were in
+	// and whose HEAD routes were not had its GET routes given automatic HEAD routes by the
+	// next start, and then its own HEAD routes beside them.
+	stacks := slices.Clone(app.stack)
 	// Iterate over the stack of the parent app
-	for m := range app.stack {
+	for m := range stacks {
 		// Iterate over each route in the stack
-		stackLen := len(app.stack[m])
+		stackLen := len(stacks[m])
 		for i := 0; i < stackLen; i++ {
-			route := app.stack[m][i]
+			route := stacks[m][i]
 			// Check if the route has a mounted app
 			if !route.mount {
 				if !route.use || (route.use && m == 0) {
@@ -927,19 +933,20 @@ func (app *App) processSubAppsRoutes() {
 			}
 
 			// Insert the sub-app's routes into the parent app's stack
-			newStack := make([]*Route, len(app.stack[m])+len(subRoutes)-1)
-			copy(newStack[:i], app.stack[m][:i])
+			newStack := make([]*Route, len(stacks[m])+len(subRoutes)-1)
+			copy(newStack[:i], stacks[m][:i])
 			copy(newStack[i:i+len(subRoutes)], subRoutes)
-			copy(newStack[i+len(subRoutes):], app.stack[m][i+1:])
-			app.stack[m] = newStack
+			copy(newStack[i+len(subRoutes):], stacks[m][i+1:])
+			stacks[m] = newStack
 
 			i--
 
 			// Mark the parent app's routes as refreshed
 			app.routesChanged()
-			// update stackLen after appending subRoutes to app.stack[m]
-			stackLen = len(app.stack[m])
+			// update stackLen after appending subRoutes to the stack
+			stackLen = len(stacks[m])
 		}
 	}
+	app.stack = stacks
 	atomic.StoreUint32(&app.handlersCount, handlersCount)
 }
