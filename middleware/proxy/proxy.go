@@ -319,8 +319,12 @@ func doActionBy(
 	if err := screenFieldNames(&req.Header, ip != nil); err != nil {
 		return err
 	}
-	if last, err := lastHop(c, req, normalized); last {
-		return err
+	last, restore, hopErr := lastHop(c, req, normalized)
+	if last {
+		return hopErr
+	}
+	if restore != nil {
+		defer restore()
 	}
 	if !policy.KeepHopByHopHeaders && !stripHopByHopRequestHeaders(req, normalized) {
 		return fiber.ErrRequestHeaderFieldsTooLarge

@@ -7292,12 +7292,14 @@ func Test_SendFile_IfNoneMatchBeforeIfModifiedSince(t *testing.T) {
 			t.Parallel()
 			app := New(tc.config)
 			var after string
-			app.Get("/file", func(c Ctx) error {
+			serve := func(c Ctx) error {
 				c.Set(HeaderETag, `"v2"`)
 				err := c.SendFile(fixture)
 				after = c.Get(HeaderIfModifiedSince)
 				return err
-			})
+			}
+			app.Get("/file", serve)
+			app.Post("/file", serve)
 			request := func(pairs ...string) *http.Request {
 				req := apptest.Req(MethodGet, "/file")
 				for i := 0; i < len(pairs); i += 2 {
@@ -7319,6 +7321,11 @@ func Test_SendFile_IfNoneMatchBeforeIfModifiedSince(t *testing.T) {
 				req.Method = method
 				require.Equal(t, `"v2"`, apptest.Expect(t, app, req, StatusNotModified).Header.Get(HeaderETag), method)
 			}
+			// A 304 answers a GET or a HEAD only (RFC 9110 Section 13.1.2): a POST has acted by the time its
+			// file is sent, so the file goes out.
+			req := request(tc.tag, `"v2"`, HeaderIfModifiedSince, since)
+			req.Method = MethodPost
+			apptest.ExpectBody(t, app, req, StatusOK, byteRangeContent)
 		})
 	}
 }

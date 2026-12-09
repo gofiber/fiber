@@ -263,25 +263,49 @@ func isRealIPAlias(name []byte) bool {
 // at this hop, with the error to answer it with, if any: at zero the request MUST NOT be forwarded and this hop
 // MUST respond as the final recipient, which the proxy cannot do for a TRACE, as it reflects no request, and does
 // for an OPTIONS, see answerOptions.
-func lastHop(c fiber.Ctx, req *fasthttp.Request, normalized bool) (bool, error) {
+//
+// For a request it counted down, it also returns the func that puts the lines of the field back as they were
+// received, for the caller to run once the exchange is over, as it puts back the Host and the URI: a handler that
+// tries another upstream after an error then forwards the value counted down once, not twice, and the middleware
+// after the proxy sees the request as it came.
+func lastHop(c fiber.Ctx, req *fasthttp.Request, normalized bool) (last bool, restore func(), err error) { //nolint:revive,nonamedreturns // flag-parameter: normalized is a property of the header store; gocritic unnamedResult requires naming the three results
 	options := req.Header.IsOptions()
 	if !options && !req.Header.IsTrace() {
-		return false, nil
+		return false, nil, nil
 	}
 	// A value that is not a count is forwarded as received.
-	if n, err := fasthttp.ParseUint(fieldname.First(&req.Header, fiber.HeaderMaxForwards, normalized)); err == nil {
+	if n, parseErr := fasthttp.ParseUint(fieldname.First(&req.Header, fiber.HeaderMaxForwards, normalized)); parseErr == nil {
 		switch {
 		case n == 0 && options:
 			answerOptions(c)
-			return true, nil
+			return true, nil, nil
 		case n == 0:
-			return true, fiber.ErrNotImplemented
-		case fieldname.DelWithin(&req.Header, fiber.HeaderMaxForwards, normalized, maxConnectionOptions) < 0:
-			return true, fiber.ErrRequestHeaderFieldsTooLarge
+			return true, nil, fiber.ErrNotImplemented
+		}
+		received := receivedLines(&req.Header, fiber.HeaderMaxForwards)
+		if fieldname.DelWithin(&req.Header, fiber.HeaderMaxForwards, normalized, maxConnectionOptions) < 0 {
+			return true, nil, fiber.ErrRequestHeaderFieldsTooLarge
 		}
 		req.Header.Set(fiber.HeaderMaxForwards, strconv.Itoa(n-1))
+		return false, func() {
+			fieldname.Del(&req.Header, fiber.HeaderMaxForwards, normalized)
+			for _, line := range received {
+				req.Header.Add(line[0], line[1])
+			}
+		}, nil
 	}
-	return false, nil
+	return false, nil, nil
+}
+
+// receivedLines returns a copy of the lines of h named name, in any spelling, each as its name and value.
+func receivedLines(h *fasthttp.RequestHeader, name string) [][2]string {
+	var lines [][2]string
+	for k, v := range h.All() {
+		if utils.EqualFold(utils.UnsafeString(k), name) {
+			lines = append(lines, [2]string{string(k), string(v)})
+		}
+	}
+	return lines
 }
 
 // answerOptions answers an OPTIONS request as its final recipient: 200 without content, for which a server MUST

@@ -303,7 +303,13 @@ request without credentials, with `Bearer` and no token after it, or with
 credentials in another scheme, gets the challenge without an error. The built-in
 extractors fail with `extractors.ErrNotFound` in these three cases; when a
 custom `Extract` function fails with another error in them, the challenge
-carries the error.
+carries the error. Inside an `extractors.Chain` it does so only when no child
+after it fails: a chain that finds no value fails with the last error it met
+([Chain Behavior](../guide/extractors.md#chain-behavior)), so a built-in
+extractor after the custom one replaces its error with `ErrNotFound`, and the
+challenge carries none. Put a custom extractor last in the chain, and have it
+return `extractors.ErrNotFound` when the request carries nothing it reads, so
+that a request without credentials is not told its token is invalid.
 
 ```http
 HTTP/1.1 401 Unauthorized

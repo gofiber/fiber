@@ -309,7 +309,11 @@ func serveIfNoneMatch(ctx *fasthttp.RequestCtx, handler fasthttp.RequestHandler,
 	header.Del(fasthttp.HeaderIfModifiedSince)
 	defer header.SetBytesV(fasthttp.HeaderIfModifiedSince, original)
 	handler(ctx)
-	// In place of the date, the tag set ahead is judged: it is the only one there is (§13.1.2).
+	// In place of the date, the tag set ahead is judged: it is the only one there is (§13.1.2). Only a GET or a
+	// HEAD is answered 304 for it: another method has acted by the time its file is sent, so the file goes out.
+	if !ctx.IsGet() && !ctx.IsHead() {
+		return
+	}
 	if status := ctx.Response.StatusCode(); status == fasthttp.StatusOK || status == fasthttp.StatusPartialContent {
 		tag := fieldname.First(&ctx.Response.Header, fasthttp.HeaderETag, false)
 		noneMatch := headerlist.Join(fieldname.Lines(header, fasthttp.HeaderIfNoneMatch, canonical))

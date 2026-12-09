@@ -3602,6 +3602,90 @@ func Test_Proxy_DoRedirects_MaxForwards(t *testing.T) {
 	}
 }
 
+// Test_Proxy_MaxForwardsPutBack checks that the value counted down for the upstream goes back to the request as it
+// was received once the exchange is over, as the Host and the URI do: a handler that tries another upstream after
+// an error forwards it counted down once, not twice, and the middleware after the proxy reads it as it came, in the
+// spelling it came in.
+func Test_Proxy_MaxForwardsPutBack(t *testing.T) {
+	t.Parallel()
+	upstream := fiber.New()
+	upstream.Use(func(c fiber.Ctx) error { return c.SendString(c.Get(fiber.HeaderMaxForwards)) })
+	addr := listenUpstream(t, upstream)
+	// An upstream that closes every connection it accepts, so a Do against it fails after the countdown.
+	closing := proxyTestListen(t)
+	t.Cleanup(func() { closing.Close() }) //nolint:errcheck // closed when the test ends
+	go func() {
+		for {
+			conn, err := closing.Accept()
+			if err != nil {
+				return
+			}
+			conn.Close() //nolint:errcheck // the close is the only answer
+		}
+	}()
+	failing := "http://" + closing.Addr().String()
+
+	// retry tries the failing upstream first and reports whether that failed, then the one that answers.
+	retry := func(failed *bool) fiber.Handler {
+		return func(c fiber.Ctx) error {
+			*failed = Do(c, failing) != nil
+			return Do(c, "http://"+addr)
+		}
+	}
+	// lines records the Max-Forwards lines the request carries after the handlers, as name and value.
+	lines := func(seen *[]string) fiber.Handler {
+		return func(c fiber.Ctx) error {
+			err := c.Next()
+			for k, v := range c.Request().Header.All() {
+				if utils.EqualFold(string(k), fiber.HeaderMaxForwards) {
+					*seen = append(*seen, string(k)+": "+string(v))
+				}
+			}
+			return err
+		}
+	}
+
+	for _, method := range []string{fiber.MethodTrace, fiber.MethodOptions} {
+		t.Run("Do "+method, func(t *testing.T) {
+			t.Parallel()
+			var seen []string
+			var failed bool
+			app := fiber.New()
+			app.Use(lines(&seen), retry(&failed))
+			for received, forwarded := range map[string]string{"3": "2", "1": "0"} {
+				seen, failed = nil, false
+				req := apptest.Req(method, "/", apptest.WithHeader(fiber.HeaderMaxForwards, received))
+				apptest.ExpectBody(t, app, req, fiber.StatusOK, forwarded)
+				require.True(t, failed, "the first upstream closes the connection")
+				require.Equal(t, []string{fiber.HeaderMaxForwards + ": " + received}, seen)
+			}
+		})
+	}
+
+	t.Run("names as the peer spelled them", func(t *testing.T) {
+		t.Parallel()
+		var seen []string
+		var failed bool
+		app := fiber.New(fiber.Config{DisableHeaderNormalizing: true})
+		app.Use(lines(&seen), retry(&failed))
+		req := apptest.Req(fiber.MethodOptions, "/")
+		req.Header["max-forwards"] = []string{"3"}
+		apptest.ExpectBody(t, app, req, fiber.StatusOK, "2")
+		require.True(t, failed, "the first upstream closes the connection")
+		require.Equal(t, []string{"max-forwards: 3"}, seen)
+	})
+
+	t.Run("Balancer", func(t *testing.T) {
+		t.Parallel()
+		var seen []string
+		app := fiber.New()
+		app.Use(lines(&seen), Balancer(Config{Servers: []string{addr}}))
+		req := apptest.Req(fiber.MethodOptions, "/", apptest.WithHeader(fiber.HeaderMaxForwards, "3"))
+		apptest.ExpectBody(t, app, req, fiber.StatusOK, "2")
+		require.Equal(t, []string{fiber.HeaderMaxForwards + ": 3"}, seen)
+	})
+}
+
 // Test_Proxy_MaxForwardsSpellingLimit checks that under DisableHeaderNormalizing a TRACE or an OPTIONS spelling
 // Max-Forwards in more ways than the proxy removes is refused, not forwarded with the received lines beside the
 // counted one.

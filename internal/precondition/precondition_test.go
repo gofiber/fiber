@@ -82,6 +82,7 @@ func Test_Wrap_IfNoneMatchJudgesTagSetAhead(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		ahead     string   // the ETag set ahead of the file server
+		method    string   // GET when empty
 		lines     []string // the If-None-Match lines, sent with an If-Modified-Since that holds
 		want      int
 		ranged    bool
@@ -97,10 +98,17 @@ func Test_Wrap_IfNoneMatchJudgesTagSetAhead(t *testing.T) {
 		{name: "another tag", ahead: `"a"`, lines: []string{`"b"`}, want: fasthttp.StatusOK},
 		{name: "no tag set ahead", lines: []string{`"a"`}, want: fasthttp.StatusOK},
 		{name: "missing file", ahead: `"a"`, lines: []string{`"a"`}, missing: true, want: fasthttp.StatusNotFound},
+		{name: "HEAD", ahead: `"a"`, lines: []string{`"a"`}, method: fasthttp.MethodHead, want: fasthttp.StatusNotModified},
+		// A 304 answers a GET or a HEAD only (§13.1.2): another method has acted by the time its file is sent.
+		{name: "POST", ahead: `"a"`, lines: []string{`"a"`}, method: fasthttp.MethodPost, want: fasthttp.StatusOK},
+		{name: "DELETE, wildcard", ahead: `"a"`, lines: []string{"*"}, method: fasthttp.MethodDelete, want: fasthttp.StatusOK},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			ctx := &fasthttp.RequestCtx{}
+			if tc.method != "" {
+				ctx.Request.Header.SetMethod(tc.method)
+			}
 			name := fasthttp.HeaderIfNoneMatch
 			if tc.lowerCase {
 				ctx.Request.Header.DisableNormalizing()

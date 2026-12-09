@@ -171,11 +171,15 @@ If you need per-tenant destinations, pick the host in a handler and use
 
 The request's query string is appended to every `Location` as it was received,
 so `/old?a=1;b=2` redirects to `/new?a=1;b=2`, and a query the target already
-carries is merged rather than replaced. Only when a handler ahead of the
-middleware changed the arguments through `c.RequestCtx().QueryArgs()` is it the
-changed arguments, as fasthttp serializes them, which is how the
-[proxy](./proxy.md) forwards a query; reading them, as `c.Query()` does, changes
-nothing. A trailing slash on the request path is
+carries is merged rather than replaced. Only the bytes a URI does not allow in
+a query are percent-encoded, so that the `Location` stays a URI reference
+([RFC 9110 §10.2.2](https://www.rfc-editor.org/rfc/rfc9110#section-10.2.2)): a
+`%` that starts no escape, as in `/old?x=100%`, which redirects to
+`/new?x=100%25`, and bytes such as `|`, `\`, `{`, `[` or `]`. Only when a handler
+ahead of the middleware changed the arguments through
+`c.RequestCtx().QueryArgs()` is it the changed arguments, as fasthttp serializes
+them, which is how the [proxy](./proxy.md) forwards a query; reading them, as
+`c.Query()` does, changes nothing. A trailing slash on the request path is
 trimmed before matching, so `/old/` is answered by the rule for `/old`.
 
 ## Default Config

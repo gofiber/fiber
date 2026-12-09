@@ -1559,8 +1559,9 @@ func (r *DefaultRes) SendFile(file string, config ...SendFile) error {
 
 	// fasthttp wipes the response for a 304, and with it what was set before the call, which has to say what the
 	// 200 would: without a guard's "private, no-store" there, MaxAge below would write "max-age" in its place. The
-	// header is kept for filestream.NotModified to put back. Only If-Modified-Since leads to a 304; the file server
-	// sends no ETag.
+	// header is kept for filestream.NotModified to put back. A 304 needs an If-Modified-Since: the file server, which
+	// sends no ETag, judges the date, and precondition.Wrap judges in its place an If-None-Match beside it against
+	// the ETag set ahead.
 	var ahead *fasthttp.Response
 	if len(request.Header.Peek(HeaderIfModifiedSince)) > 0 {
 		ahead = fasthttp.AcquireResponse()

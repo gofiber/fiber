@@ -572,8 +572,9 @@ func Test_Redirect_CarriesQueryOntoTargetsOwnQuery(t *testing.T) {
 	})
 }
 
-// Test_Redirect_CarriesQueryAsReceived pins that the request's query reaches the Location byte for byte. Written
-// back from the parsed arguments it came out respelled, "a=1;b=2" as the one parameter "a=1%3Bb%3D2".
+// Test_Redirect_CarriesQueryAsReceived pins that the request's query reaches the Location byte for byte, but
+// for the bytes no query holds. Written back from the parsed arguments it came out respelled, "a=1;b=2" as the
+// one parameter "a=1%3Bb%3D2".
 func Test_Redirect_CarriesQueryAsReceived(t *testing.T) {
 	t.Parallel()
 	redirectTestRun(t, false, "/old", []redirectTestCase{
@@ -584,6 +585,11 @@ func Test_Redirect_CarriesQueryAsReceived(t *testing.T) {
 		{name: "no parameters at all", target: "/new", request: "/old?10:00+02:00", want: "/new?10:00+02:00"},
 		{name: "behind the target's own", target: "/new?v=2", request: "/old?a=1;b=2", want: "/new?v=2&a=1;b=2"},
 		{name: "ahead of a fragment", target: "/new#frag", request: "/old?a=1;b=2", want: "/new?a=1;b=2#frag"},
+		// A byte no query holds is escaped, so the Location stays a URI reference (RFC 9110 Section 10.2.2).
+		{name: "a % that starts no escape", target: "/new", request: "/old?x=100%", want: "/new?x=100%25"},
+		{name: "a % before one hex digit", target: "/new", request: "/old?x=%4&y=%zz", want: "/new?x=%254&y=%25zz"},
+		{name: "bytes no query holds", target: "/new", request: "/old?x=a|b^c\\d`e{f}&ids[]=1", want: "/new?x=a%7Cb%5Ec%5Cd%60e%7Bf%7D&ids%5B%5D=1"},
+		{name: "beside an escape", target: "/new?v=2", request: "/old?x=%41|%2", want: "/new?v=2&x=%41%7C%252"},
 	})
 }
 
