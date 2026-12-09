@@ -1022,11 +1022,22 @@ func Test_Limiter_SkipFailedRequests_RefusalsDoNotCount(t *testing.T) {
 }
 
 // A custom LimitReached can answer a refusal with a status SkipFailedRequests does not skip: that refusal counts.
+// A plain error is judged as a 500, as for a handler, so it does not count.
 func Test_Limiter_SkipFailedRequests_CustomRefusalStatus(t *testing.T) {
 	t.Parallel()
+	refusals := []struct {
+		limitReached fiber.Handler
+		name         string
+		status       int
+		counted      bool
+	}{
+		{name: "200", limitReached: func(c fiber.Ctx) error { return c.Status(fiber.StatusOK).SendString("refused") }, status: fiber.StatusOK, counted: true},
+		{name: "503", limitReached: func(c fiber.Ctx) error { return c.Status(fiber.StatusServiceUnavailable).SendString("refused") }, status: fiber.StatusServiceUnavailable},
+		{name: "200+error", limitReached: func(c fiber.Ctx) error { c.Status(fiber.StatusOK); return errors.New("refused") }, status: fiber.StatusInternalServerError},
+	}
 	for _, strategy := range windowStrategies {
-		for _, refusal := range []int{fiber.StatusOK, fiber.StatusServiceUnavailable} {
-			t.Run(fmt.Sprintf("%s/%d", strategy.name, refusal), func(t *testing.T) {
+		for _, refusal := range refusals {
+			t.Run(strategy.name+"/"+refusal.name, func(t *testing.T) {
 				t.Parallel()
 				var maxRequests atomic.Int32
 				maxRequests.Store(2)
@@ -1036,18 +1047,18 @@ func Test_Limiter_SkipFailedRequests_CustomRefusalStatus(t *testing.T) {
 					Expiration:         time.Minute,
 					SkipFailedRequests: true,
 					LimiterMiddleware:  strategy.handler,
-					LimitReached:       func(c fiber.Ctx) error { return c.Status(refusal).SendString("refused") },
+					LimitReached:       refusal.limitReached,
 				}))
 				app.Get("/", func(c fiber.Ctx) error { return c.SendString("ok") })
 				apptest.ExpectBody(t, app, "/", fiber.StatusOK, "ok")
 				apptest.ExpectBody(t, app, "/", fiber.StatusOK, "ok")
 				for range 5 {
-					apptest.ExpectBody(t, app, "/", refusal, "refused")
+					apptest.ExpectBody(t, app, "/", refusal.status, "refused")
 				}
-				// With a higher limit, the 200 refusals counted (7 hits) and still refuse; the 503 ones did not (2 hits).
+				// With a higher limit, counted refusals (7 hits) still refuse; uncounted ones (2 hits) let it pass.
 				maxRequests.Store(4)
-				if refusal == fiber.StatusOK {
-					apptest.ExpectBody(t, app, "/", refusal, "refused")
+				if refusal.counted {
+					apptest.ExpectBody(t, app, "/", refusal.status, "refused")
 				} else {
 					apptest.ExpectBody(t, app, "/", fiber.StatusOK, "ok")
 				}
@@ -1146,36 +1157,64 @@ func Test_Limiter_SkipFailedRequests_CustomRefusalStorageErrors(t *testing.T) {
 	}
 }
 
-// A custom refusal is recounted in the window it was refused in, even when that window ends during LimitReached:
-// the fixed window drops the hit with its window, the sliding window keeps it as a hit of the previous window.
+// A custom refusal is recounted in the window it was refused in, even when that window ends during LimitReached.
 func Test_Limiter_SkipFailedRequests_CustomRefusalAcrossWindows(t *testing.T) {
 	t.Parallel()
-	for _, tc := range []struct {
-		handler Handler
-		name    string
-		want    string
-	}{{name: "fixed", handler: FixedWindow{}, want: "ok"}, {name: "sliding", handler: SlidingWindow{}, want: "refused"}} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			clock := clocktest.NewClock(time.Now().Truncate(time.Second))
-			app := fiber.New()
-			app.Use(New(Config{
-				Max:                1,
-				Expiration:         10 * time.Second,
-				SkipFailedRequests: true,
-				LimiterMiddleware:  tc.handler,
-				clock:              clock.Now,
-				LimitReached: func(c fiber.Ctx) error {
+	// Fixed: a request opens the next window while LimitReached runs. The hit of the ended window is dropped,
+	// not added to the new one, so the new window holds 1 hit and a limit of 2 lets the next request pass.
+	t.Run("fixed", func(t *testing.T) {
+		t.Parallel()
+		clock := clocktest.NewClock(time.Now().Truncate(time.Second))
+		var maxRequests atomic.Int32
+		maxRequests.Store(1)
+		var app *fiber.App
+		var rolled atomic.Bool
+		app = fiber.New()
+		app.Use(New(Config{
+			MaxFunc:            func(fiber.Ctx) int { return int(maxRequests.Load()) },
+			Expiration:         10 * time.Second,
+			SkipFailedRequests: true,
+			LimiterMiddleware:  FixedWindow{},
+			clock:              clock.Now,
+			LimitReached: func(c fiber.Ctx) error {
+				if rolled.CompareAndSwap(false, true) {
 					clock.Add(10 * time.Second)
-					return c.Status(fiber.StatusOK).SendString("refused")
-				},
-			}))
-			app.Get("/", func(c fiber.Ctx) error { return c.SendString("ok") })
-			apptest.ExpectBody(t, app, "/", fiber.StatusOK, "ok")
-			apptest.ExpectBody(t, app, "/", fiber.StatusOK, "refused")
-			apptest.ExpectBody(t, app, "/", fiber.StatusOK, tc.want)
-		})
-	}
+					apptest.ExpectBody(t, app, "/", fiber.StatusOK, "ok")
+				}
+				return c.Status(fiber.StatusOK).SendString("refused")
+			},
+		}))
+		app.Get("/", func(c fiber.Ctx) error { return c.SendString("ok") })
+		apptest.ExpectBody(t, app, "/", fiber.StatusOK, "ok")
+		apptest.ExpectBody(t, app, "/", fiber.StatusOK, "refused")
+		maxRequests.Store(2)
+		apptest.ExpectBody(t, app, "/", fiber.StatusOK, "ok")
+	})
+	// Sliding: the window ends while LimitReached runs. The hit joins the previous window, which weighs half
+	// halfway through the next one: 2 hits there count as 1, so a limit of 2 lets the next request pass.
+	t.Run("sliding", func(t *testing.T) {
+		t.Parallel()
+		clock := clocktest.NewClock(time.Now().Truncate(time.Second))
+		var maxRequests atomic.Int32
+		maxRequests.Store(1)
+		app := fiber.New()
+		app.Use(New(Config{
+			MaxFunc:            func(fiber.Ctx) int { return int(maxRequests.Load()) },
+			Expiration:         10 * time.Second,
+			SkipFailedRequests: true,
+			LimiterMiddleware:  SlidingWindow{},
+			clock:              clock.Now,
+			LimitReached: func(c fiber.Ctx) error {
+				clock.Add(15 * time.Second)
+				return c.Status(fiber.StatusOK).SendString("refused")
+			},
+		}))
+		app.Get("/", func(c fiber.Ctx) error { return c.SendString("ok") })
+		apptest.ExpectBody(t, app, "/", fiber.StatusOK, "ok")
+		apptest.ExpectBody(t, app, "/", fiber.StatusOK, "refused")
+		maxRequests.Store(2)
+		apptest.ExpectBody(t, app, "/", fiber.StatusOK, "ok")
+	})
 }
 
 // The sliding window weighs the previous window: with SkipFailedRequests, refusals there must not lock the next one.

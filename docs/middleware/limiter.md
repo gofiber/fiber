@@ -173,8 +173,9 @@ The key a `KeyGenerator` returns can point into the memory of the request, as th
 A request that passes costs one storage read and one write. A second read and write follows the handler when:
 
 - `SkipSuccessfulRequests` applies to the response (status below 400) or `SkipFailedRequests` does (status 400 or above), to give the hit back.
-- `SkipFailedRequests` is set and a custom `LimitReached` answers a refused request with a status below `400`, to count the hit again. The default `LimitReached` costs a refused request no second read or write.
 - The algorithm is the sliding window and headers are enabled, so that `X-RateLimit-Remaining` and `X-RateLimit-Reset` describe the state at the end of the request. Set `DisableHeaders` to avoid it.
+
+A refused request costs one read and one write. With `SkipFailedRequests`, a custom `LimitReached` whose response is not skipped (a status below `400`, or no final response) adds a second read and write to count the hit.
 
 A request the [timeout middleware](./timeout.md) gave up on is answered with the timeout response, while its handler may still be writing the response in the context. The limiter leaves that response alone: the timeout response carries no `X-RateLimit-*` headers, and `SkipFailedRequests` and `SkipSuccessfulRequests` judge the status of the timeout response.
 

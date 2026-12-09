@@ -2121,7 +2121,7 @@ A custom `Storage` keeps an entry under `limiter:` followed by the key the `KeyG
 
 For a request the timeout middleware gave up on, the limiter leaves the response alone, since the timed-out handler may still be writing it: the timeout response carries no `X-RateLimit-*` headers, and `SkipFailedRequests` and `SkipSuccessfulRequests` judge the timeout response's status.
 
-With `SkipFailedRequests`, a request the limiter refuses with `429` no longer counts as a hit, as a failed request. In v2 every refusal counted, so a client that kept retrying past the limit extended its own lockout, most visibly in the sliding window. A refusal that a custom `LimitReached` answers with a status below `400` still counts.
+With `SkipFailedRequests`, a request the limiter refuses with `429` is a failed request, so it no longer counts as a hit. In v2 every refusal counted, so a client that kept retrying past the limit extended its own lockout, most visibly in the sliding window. A refusal that a custom `LimitReached` answers with a status below `400` still counts.
 
 A custom `LimitReached` runs with the response status already set to `429`, so one that only writes a body, such as `c.SendFile("./toofast.html")`, no longer answers a refused request with `200`. One that lets the request through with `c.Next()` has to set the status itself.
 
