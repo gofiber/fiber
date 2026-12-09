@@ -489,6 +489,34 @@ func Test_Session_PlainValuesSkipGob(t *testing.T) {
 	require.LessOrEqual(t, loaded, float64(40), "gob takes over 200 to load it")
 }
 
+// A session that holds a struct is handed to gob with nothing made of the plain values in
+// front of it: the stream is scanned before anything is read out of it. Copying them first,
+// to be read again by gob, made such a load allocate more than gob alone.
+//
+// Intentionally not parallel: apptest.FewestAllocs runs testing.AllocsPerRun, which panics in a parallel test.
+func Test_PlainGob_GivesUpWithoutAllocating(t *testing.T) {
+	registerPlainGobTypes()
+	mixed := map[any]any{"plain_first": strings.Repeat("x", 512), "struct_after": plainGobProfile{Name: "a", Age: 1}}
+	var stream []byte
+	for range 1000 {
+		candidate := gobStreamOf(mixed)
+		if bytes.Index(candidate, []byte("plain_first")) < bytes.Index(candidate, []byte("struct_after")) {
+			stream = candidate
+			break
+		}
+	}
+	require.NotNil(t, stream, "a stream with the plain value first")
+
+	into := map[any]any{}
+	allocs := apptest.FewestAllocs(5, 100, func() {
+		if decodePlainGob(stream, into) {
+			t.Fatal("a session that holds a struct is read here")
+		}
+	})
+	require.Zero(t, allocs)
+	require.Empty(t, into)
+}
+
 func FuzzPlainGobDecode(f *testing.F) {
 	registerPlainGobTypes()
 	for _, values := range plainGobSessions() {

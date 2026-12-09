@@ -44,7 +44,10 @@ type mountFields struct {
 	// start has collected the sub-apps of, which generates them otherwise
 	appListKeysOnce sync.Once
 	// expanding lets one start at a time put the routes of the mounted apps into
-	// the stack: two apps that mounted this one may start together
+	// this app's stack, so a start that reaches this app while another expands it
+	// waits and then finds it expanded. It does not make it safe to start two apps
+	// that share this one at the same time: their starts still read and write the
+	// stacks of the apps they share.
 	expanding sync.Mutex
 	// mounts counts the mount routes registered on this app. A start takes in the
 	// mounts registered since the last one: collected and expanded are the counts

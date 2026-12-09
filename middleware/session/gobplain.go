@@ -62,10 +62,9 @@ const (
 	// refuses the smallest. No stream that long is written here.
 	gobTooBig = 1 << 30
 
-	// plainGobLimit is the longest stream decodePlainGob reads. A stream it gives up on,
-	// one that holds a struct after a long string, say, is read again by gob, and what
-	// was copied out of it before was copied for nothing. The set-up a gob.Decoder needs
-	// costs little next to reading a longer one, so gob reads it from the start.
+	// plainGobLimit is the longest stream decodePlainGob reads. The set-up of a
+	// gob.Decoder, which is what reading a stream here saves, costs little next to
+	// reading a longer one, so gob reads it from the start.
 	plainGobLimit = 64 << 10
 )
 
@@ -174,6 +173,10 @@ type plainGobReader struct {
 	rest   []byte    // the stream behind that message
 	mapID  int64     // the id the stream defined the map under
 	timeID int64     // the id the stream defined time.Time under, 0 until it has
+	// scan goes through the stream without making anything of it: it checks that every
+	// key and value is of a plain type, and looks no further into a value, which the read
+	// that follows checks. decodePlainGob scans a stream before it reads it.
+	scan bool
 }
 
 // nextMessage makes the message the stream goes on with the one being read.
@@ -191,6 +194,13 @@ func (r *plainGobReader) nextMessage() bool {
 // raw.
 func decodePlainGob(raw []byte, into map[any]any) bool {
 	if len(raw) > plainGobLimit {
+		return false
+	}
+	// Scanned first, which makes nothing: a session that holds a struct after a few
+	// strings goes to gob without the strings copied out of it for nothing. A stream the
+	// scan passes and the read refuses, for a value gob refuses too, is one no encoder
+	// wrote: what was read of it is dropped.
+	if scan := (plainGobReader{rest: raw, scan: true}); !scan.read(nil) {
 		return false
 	}
 	r := plainGobReader{rest: raw}
@@ -239,7 +249,9 @@ func (r *plainGobReader) read(into map[any]any) bool {
 		if !ok {
 			return false
 		}
-		into[key] = value
+		if !r.scan {
+			into[key] = value
+		}
 	}
 	// Gob does not look at what follows the last entry. This does, and leaves it to gob.
 	return len(r.msg.b) == 0 && len(r.rest) == 0
@@ -294,6 +306,9 @@ func (r *plainGobReader) readValue(isKey bool) (any, bool) { //nolint:revive // 
 	body, ok := r.msg.readBytes()
 	if !ok || len(body) == 0 || body[0] != 0 {
 		return nil, false
+	}
+	if r.scan {
+		return nil, true
 	}
 	v := gobCursor{b: body[1:]}
 	var read any
@@ -405,6 +420,9 @@ func (r *plainGobReader) readTime() (any, bool) {
 	body, ok := r.msg.readBytes()
 	if !ok || len(body) == 0 || body[0] != 0 {
 		return nil, false
+	}
+	if r.scan {
+		return nil, true
 	}
 	v := gobCursor{b: body[1:]}
 	encoded, ok := v.readBytes()
