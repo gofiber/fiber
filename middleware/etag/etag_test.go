@@ -479,6 +479,47 @@ func Test_ETag_IfMatchOnAFile(t *testing.T) {
 	}
 }
 
+// Test_ETag_IfMatchOnAnEmptyFile pins that SendFile behind the middleware judges the If-Match of a request for a file
+// without content, of which the middleware makes no tag, as it does without the middleware: no tag the request names
+// can match the file, so the request is refused with 412 before its If-Modified-Since is looked at (RFC 9110 Section
+// 13.1.1 and Section 13.2.2), a HEAD as well, while "*" holds.
+func Test_ETag_IfMatchOnAnEmptyFile(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "empty.txt")
+	require.NoError(t, os.WriteFile(path, nil, 0o600))
+	modified := time.Date(2006, time.January, 2, 15, 4, 5, 0, time.UTC)
+	require.NoError(t, os.Chtimes(path, time.Time{}, modified))
+	date := modified.Format(http.TimeFormat)
+	app := fiber.New()
+	app.Use(New())
+	app.Get("/", func(c fiber.Ctx) error { return c.SendFile(path) })
+
+	im, ims := fiber.HeaderIfMatch, fiber.HeaderIfModifiedSince
+	for _, tc := range []struct {
+		name   string
+		fields []string
+		status int
+	}{
+		{name: "a tag", fields: []string{im, `"other"`}, status: 412},
+		{name: "a tag, then the date", fields: []string{im, `"other"`, ims, date}, status: 412},
+		{name: "the wildcard", fields: []string{im, "*"}, status: 200},
+		{name: "the wildcard, then the date", fields: []string{im, "*", ims, date}, status: 304},
+		{name: "the date alone", fields: []string{ims, date}, status: 304},
+	} {
+		for _, method := range []string{fiber.MethodGet, fiber.MethodHead} {
+			t.Run(method+" "+tc.name, func(t *testing.T) {
+				t.Parallel()
+				req := apptest.Req(method, "/")
+				for i := 0; i < len(tc.fields); i += 2 {
+					req.Header.Set(tc.fields[i], tc.fields[i+1])
+				}
+				resp := apptest.ExpectBody(t, app, req, tc.status, "")
+				require.Empty(t, resp.Header.Get(fiber.HeaderETag), "no tag is made of no content")
+			})
+		}
+	}
+}
+
 // Test_ETag_IfMatchWildcardOnSeveralLines pins that the lines of an If-Match are read as one list: an empty element
 // is skipped (RFC 9110 Section 5.6.1.2) and a wildcard sent twice counts once, whether names are normalized or not.
 func Test_ETag_IfMatchWildcardOnSeveralLines(t *testing.T) {

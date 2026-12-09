@@ -26,6 +26,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/headerlist"
 	"github.com/gofiber/fiber/v3/internal/headerlookup"
+	"github.com/gofiber/fiber/v3/internal/mediatype"
 	"github.com/gofiber/fiber/v3/internal/personalheader"
 	"github.com/gofiber/fiber/v3/internal/precondition"
 	"github.com/gofiber/fiber/v3/internal/sizedstream"
@@ -276,14 +277,16 @@ func invalidates(invalidator func(fiber.Ctx) bool, c fiber.Ctx, m *manager, e *i
 }
 
 // leftToETag reports whether an etag middleware in front judges the request's If-Match by the tag it makes of the
-// response, see precondition.Defer. That middleware makes no tag of a response with an ETag of its own, as one the
-// handler set, so it is asked here as it asks itself, of the response built from the entry.
-func leftToETag(c fiber.Ctx, canonical bool) bool {
-	if !precondition.Deferred(c.RequestCtx()) {
+// response, see precondition.Defer. That middleware makes no tag of a response without content, of an event stream
+// or of one with an ETag of its own, as one the handler set, so it is asked here as it asks itself, of the response
+// built from the entry and of the stored body.
+func leftToETag(c fiber.Ctx, canonical bool, body []byte) bool {
+	if !precondition.Deferred(c.RequestCtx()) || len(body) == 0 {
 		return false
 	}
 	respHeader := &c.Response().Header
-	return len(fieldname.Lines(respHeader, fiber.HeaderETag, canonical && fieldname.Canonical(respHeader))) == 0
+	return !mediatype.IsEventStream(respHeader.ContentType()) &&
+		len(fieldname.Lines(respHeader, fiber.HeaderETag, canonical && fieldname.Canonical(respHeader))) == 0
 }
 
 // New creates a new middleware handler
@@ -1108,11 +1111,11 @@ func New(config ...Config) fiber.Handler {
 					// built above, so the 304 says what the 200 would (Section 15.4.5). It walks every request
 					// header, so it is asked only about a request that sends one of the two fields. An etag
 					// middleware in front that judges an If-Match by the tag it makes of the 200 is sent the 200,
-					// since that condition comes before these (Section 13.2.2). It makes none of a 200 with an ETag
-					// of its own, which is answered as without that middleware: a cache leaves an If-Match alone
-					// (RFC 9111 Section 4.3.2).
+					// since that condition comes before these (Section 13.2.2). It makes none of a 200 without
+					// content, of an event stream or of one with an ETag of its own, which is answered as without that
+					// middleware: a cache leaves an If-Match alone (RFC 9111 Section 4.3.2).
 					notModified := e.status == fiber.StatusOK &&
-						sendsValidator(&c.Request().Header, canonical) && c.Fresh() && !leftToETag(c, canonical)
+						sendsValidator(&c.Request().Header, canonical) && c.Fresh() && !leftToETag(c, canonical, e.body)
 					if !notModified {
 						// Copied, so a middleware that edits the body in place cannot edit the entry.
 						c.Response().SetBody(e.body)

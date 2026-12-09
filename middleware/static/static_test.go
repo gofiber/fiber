@@ -1998,6 +1998,15 @@ func Test_Static_IfMatchAndIfUnmodifiedSince(t *testing.T) {
 		require.Empty(t, whole.Header.Get(fiber.HeaderContentRange))
 		head(t, fiber.StatusPreconditionFailed, apptest.WithHeader(fiber.HeaderIfMatch, `"elsewhere"`), resume)
 
+		// No tag is made of a file without content, so a tag the request names cannot match it, as without the
+		// middleware, and the date the request holds is not looked at.
+		write(t, filepath.Join(root, "empty.bin"), "")
+		for _, method := range []string{fiber.MethodGet, fiber.MethodHead} {
+			req := apptest.Req(method, "/empty.bin", apptest.WithHeader(fiber.HeaderIfMatch, `"elsewhere"`),
+				apptest.WithHeader(fiber.HeaderIfModifiedSince, since))
+			require.Empty(t, apptest.ExpectBody(t, app, req, fiber.StatusPreconditionFailed, "").Header.Get(fiber.HeaderETag))
+		}
+
 		// Replaced with the date kept: the bytes the client holds are of another file.
 		write(t, path, second)
 		refused := get(t, fiber.StatusPreconditionFailed, "", held, resume)

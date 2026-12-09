@@ -1,6 +1,7 @@
 package precondition
 
 import (
+	"bytes"
 	"net/http"
 	"testing"
 	"time"
@@ -96,6 +97,7 @@ type fileServer struct {
 	seen     [][]string // the fields of partial each call was run with
 	missing  bool
 	replaced bool // the file is replaced by a newer one once the first call has read it
+	empty    bool // the file has no content
 }
 
 func (f *fileServer) serve(ctx *fasthttp.RequestCtx) {
@@ -123,6 +125,10 @@ func (f *fileServer) serve(ctx *fasthttp.RequestCtx) {
 		ctx.Response.Header.Set(fasthttp.HeaderLastModified, modified)
 		ctx.Response.SetStatusCode(fasthttp.StatusOK)
 		ctx.Response.SetBodyString("whole")
+		if f.empty {
+			// As fasthttp's file server does, it streams the file, of the length it declares.
+			ctx.Response.SetBodyStream(bytes.NewReader(nil), 0)
+		}
 		if len(header.Peek(fasthttp.HeaderRange)) > 0 {
 			ctx.Response.SetStatusCode(fasthttp.StatusPartialContent)
 			ctx.Response.SetBodyString("part")
@@ -158,6 +164,7 @@ func Test_Wrap_IfMatchAndIfUnmodifiedSince(t *testing.T) {
 		missing   bool
 		replaced  bool
 		deferred  bool
+		empty     bool // the file has no content
 		lowerCase bool // names are stored as the peer sent them
 	}{
 		// If-Unmodified-Since, against the date of the file.
@@ -234,6 +241,18 @@ func Test_Wrap_IfMatchAndIfUnmodifiedSince(t *testing.T) {
 			name: "deferred wildcard on a HEAD", method: fasthttp.MethodHead, deferred: true,
 			lines: []string{match, "*"}, status: 200, calls: 1,
 		},
+		{name: "deferred tag for a file that is not there", deferred: true, missing: true, lines: []string{match, `"a"`}, status: 404, calls: 1},
+		// No tag is made of a file without content, so none the request names can match it.
+		{name: "deferred tag for an empty file", deferred: true, empty: true, lines: []string{match, `"a"`}, status: 412, calls: 1},
+		{
+			name: "deferred tag and a date for an empty file", deferred: true, empty: true,
+			lines: []string{match, `"a"`, fasthttp.HeaderIfModifiedSince, modified}, status: 412, calls: 1,
+		},
+		{
+			name: "deferred tag on a HEAD for an empty file", method: fasthttp.MethodHead, deferred: true, empty: true,
+			lines: []string{match, `"a"`}, status: 412, calls: 1,
+		},
+		{name: "deferred wildcard for an empty file", deferred: true, empty: true, lines: []string{match, "*"}, status: 200, calls: 1},
 
 		// The conditions are about a GET or HEAD that would succeed.
 		{name: "another method", method: fasthttp.MethodPost, lines: []string{match, `"a"`, since, earlier}, status: 200, body: "whole", calls: 1},
@@ -263,7 +282,7 @@ func Test_Wrap_IfMatchAndIfUnmodifiedSince(t *testing.T) {
 				Defer(ctx)
 			}
 
-			files := &fileServer{missing: tc.missing, replaced: tc.replaced}
+			files := &fileServer{missing: tc.missing, replaced: tc.replaced, empty: tc.empty}
 			Wrap(files.serve, !tc.lowerCase)(ctx)
 
 			require.Equal(t, tc.status, ctx.Response.StatusCode())

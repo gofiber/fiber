@@ -834,8 +834,8 @@ func Test_CacheHitAnswersIfModifiedSinceByLastModifiedAsSpelled(t *testing.T) {
 // An etag.New() in front of the cache judges an If-Match by the tag of the response, and a request whose If-Match
 // fails is refused with 412 before its If-None-Match or If-Modified-Since is looked at (RFC 9110 Section 13.2.2): a
 // hit then sends that middleware the stored 200 rather than a 304. Once the If-Match holds, that middleware answers
-// the other two. It makes no tag of a response with an ETag of its own, which is answered as without it: the cache
-// answers the other two and leaves the If-Match alone (RFC 9111 Section 4.3.2).
+// the other two. It makes no tag of a response with an ETag of its own, of an empty one or of an event stream, which
+// is answered as without it: the cache answers the other two and leaves the If-Match alone (RFC 9111 Section 4.3.2).
 func Test_Cache_HitLeavesIfMatchToETag(t *testing.T) {
 	t.Parallel()
 	const modified = "Mon, 02 Jan 2006 15:04:05 GMT"
@@ -847,6 +847,8 @@ func Test_Cache_HitLeavesIfMatchToETag(t *testing.T) {
 		fields []string
 		want   int
 		own    bool
+		empty  bool
+		stream bool
 	}{
 		{
 			name:   "another tag beside any tag",
@@ -880,6 +882,23 @@ func Test_Cache_HitLeavesIfMatchToETag(t *testing.T) {
 			name: "another tag than its own", own: true,
 			fields: []string{fiber.HeaderIfMatch, `"other"`}, want: fiber.StatusOK, body: "hello",
 		},
+		{
+			name: "a tag for an empty response, beside the stored date", empty: true,
+			fields: []string{fiber.HeaderIfMatch, `"other"`, fiber.HeaderIfModifiedSince, modified}, want: fiber.StatusNotModified,
+		},
+		{
+			name: "a tag for an empty response, beside any tag", empty: true,
+			fields: []string{fiber.HeaderIfMatch, `"other"`, fiber.HeaderIfNoneMatch, "*"}, want: fiber.StatusNotModified,
+		},
+		{name: "a tag for an empty response", empty: true, fields: []string{fiber.HeaderIfMatch, `"other"`}, want: fiber.StatusOK},
+		{
+			name: "a tag for an event stream, beside the stored date", stream: true,
+			fields: []string{fiber.HeaderIfMatch, `"other"`, fiber.HeaderIfModifiedSince, modified}, want: fiber.StatusNotModified,
+		},
+		{
+			name: "a tag for an event stream", stream: true,
+			fields: []string{fiber.HeaderIfMatch, `"other"`}, want: fiber.StatusOK, body: "data: hello\n\n",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -890,8 +909,14 @@ func Test_Cache_HitLeavesIfMatchToETag(t *testing.T) {
 			app.Get("/", func(c fiber.Ctx) error {
 				calls.Add(1)
 				c.Set(fiber.HeaderLastModified, modified)
-				if tc.own {
+				switch {
+				case tc.own:
 					c.Set(fiber.HeaderETag, ownTag)
+				case tc.empty:
+					return c.Status(fiber.StatusOK).Send(nil)
+				case tc.stream:
+					c.Set(fiber.HeaderContentType, "text/event-stream")
+					return c.SendString("data: hello\n\n")
 				}
 				return c.SendString("hello")
 			})
@@ -905,8 +930,11 @@ func Test_Cache_HitLeavesIfMatchToETag(t *testing.T) {
 			require.Equal(t, tc.want, got.status)
 			require.Equal(t, tc.body, got.body)
 			require.Equal(t, int32(1), calls.Load(), "answered from the cache")
-			if tc.own {
+			switch {
+			case tc.own:
 				require.Equal(t, ownTag, got.header.Get(fiber.HeaderETag), "the tag of its own, left alone")
+			case tc.empty, tc.stream:
+				require.Empty(t, got.header.Get(fiber.HeaderETag), "no tag is made of it")
 			}
 		})
 	}
