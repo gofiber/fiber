@@ -3,6 +3,8 @@ package redirectbody
 import (
 	"bufio"
 	"bytes"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -74,6 +76,40 @@ func Test_Drop_RemovesWhatDescribedTheContent(t *testing.T) {
 	}
 	for name, value := range kept {
 		require.Equal(t, value, string(req.Header.Peek(name)), name)
+	}
+}
+
+// Test_Drop_RemovesEverySpelling covers a header that keeps field names as they were written
+// (DisableNormalizing), where Del removes the spelling it is given alone: the fields Drop removes go
+// whatever their case, Content-Md5 beside Content-MD5 included. A header that normalizes names files a
+// field under one spelling, which Del finds.
+func Test_Drop_RemovesEverySpelling(t *testing.T) {
+	t.Parallel()
+	for _, normalizing := range []bool{true, false} {
+		t.Run("normalizing="+strconv.FormatBool(normalizing), func(t *testing.T) {
+			t.Parallel()
+			req := pooledRequest(t)
+			if !normalizing {
+				req.Header.DisableNormalizing()
+			}
+			req.Header.SetMethod(fasthttp.MethodPost)
+			req.SetBodyString("a=1")
+			for _, name := range []string{
+				"content-type", "content-encoding", "CONTENT-LANGUAGE", "content-location", "content-range",
+				"last-modified", "expect", "digest", "content-digest", "repr-digest", "Content-Md5", "content-md5",
+				"Content-MD5", "x-kept",
+			} {
+				req.Header.Set(name, "1")
+			}
+
+			require.True(t, Drop(req))
+
+			var left []string
+			for name := range req.Header.All() {
+				left = append(left, strings.ToLower(string(name)))
+			}
+			require.Equal(t, []string{"x-kept"}, left)
+		})
 	}
 }
 

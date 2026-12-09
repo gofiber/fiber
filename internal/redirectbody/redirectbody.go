@@ -5,6 +5,8 @@
 package redirectbody
 
 import (
+	"slices"
+
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/valyala/fasthttp"
 )
@@ -30,13 +32,25 @@ var described = [...]string{
 	"Content-MD5",
 }
 
+// spelled are the fields of described with Content-Encoding and Expect, which a header that keeps names
+// as they were written can hold under several spellings; fasthttp handles Content-Length, Content-Type and
+// Transfer-Encoding apart. The proxy removes the same fields in every spelling after Drop, against the
+// same bound: a request with more spellings than that is left here as it was, and the proxy refuses it.
+var spelled = slices.Concat([]string{fasthttp.HeaderContentEncoding, fasthttp.HeaderExpect}, described[:])
+
+// spareSpellings bounds the further spellings of the fields of spelled that Drop removes, as the proxy
+// bounds its count of them: each one costs a scan of every line.
+const spareSpellings = 32
+
 // Drop removes the body of req and the fields that frame or describe it:
 // Content-Length, Transfer-Encoding and the trailer section signal one (RFC
 // 9112), Content-Type, Content-Encoding and the fields of described describe
 // one no longer there, and Expect asks for one (RFC 9110 §10.1.1), which a
-// strict target answers with 417 instead of serving the bodyless follow-up. It
-// reports false, leaving req as it is, when the trailer section announces more
-// names than fieldname.MaxTrailers.
+// strict target answers with 417 instead of serving the bodyless follow-up.
+// In a header that keeps names as they were written, the fields of spelled go
+// in every spelling, up to spareSpellings further ones. It reports false,
+// leaving req as it is, when the trailer section announces more names than
+// fieldname.MaxTrailers.
 func Drop(req *fasthttp.Request) bool {
 	// The trailer section goes with the body. Deleting Trailer alone would have fasthttp
 	// return the fields filed under the announced names to the header section, and the
@@ -51,6 +65,12 @@ func Drop(req *fasthttp.Request) bool {
 	req.Header.Del(fasthttp.HeaderExpect)
 	for _, name := range described {
 		req.Header.Del(name)
+	}
+	if req.Header.NormalizingDisabled() {
+		// Such a header holds a field under each spelling it was set with, and Del removes the one it is
+		// given alone. Past spareSpellings further spellings DelSetWithin removes none of them, and the
+		// header stays as Del left it.
+		fieldname.DelSetWithin(&req.Header, spelled, spareSpellings)
 	}
 	req.ResetBody()
 	// Load-bearing, not bookkeeping: Request.Write falls back to the parsed form
