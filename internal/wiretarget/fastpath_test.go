@@ -171,7 +171,7 @@ func Test_lineIsTarget_MeetsTheChecks(t *testing.T) {
 	require.Greater(t, accepted, 1000)
 }
 
-// queryOfScanned is queryOf as it was before it left out writing the request URI for a URI without a query: it reads
+// queryOfScanned is QueryOf as it was before it left out writing the request URI for a URI without a query: it reads
 // the query of the request URI always.
 func queryOfScanned(req *fasthttp.Request) []byte {
 	uri := req.URI()
@@ -193,9 +193,9 @@ func queryOfScanned(req *fasthttp.Request) []byte {
 	return current
 }
 
-// Test_queryOf pins that leaving out the request URI for a URI that has no query and no arguments added to it finds
+// Test_QueryOf pins that leaving out the request URI for a URI that has no query and no arguments added to it finds
 // what writing it does, whatever was done to the URI.
-func Test_queryOf(t *testing.T) {
+func Test_QueryOf(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct{ name, line, change, want string }{
 		{name: "no query", line: "/a"},
@@ -218,7 +218,7 @@ func Test_queryOf(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			require.Equal(t, tc.want, string(queryOfScanned(requestFor(tc.line, tc.change))))
-			require.Equal(t, tc.want, string(queryOf(requestFor(tc.line, tc.change))))
+			require.Equal(t, tc.want, string(QueryOf(requestFor(tc.line, tc.change))))
 		})
 	}
 }

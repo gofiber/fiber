@@ -26,7 +26,9 @@ import (
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/headerlist"
 	"github.com/gofiber/fiber/v3/internal/headerlookup"
+	"github.com/gofiber/fiber/v3/internal/mediatype"
 	"github.com/gofiber/fiber/v3/internal/personalheader"
+	"github.com/gofiber/fiber/v3/internal/precondition"
 	"github.com/gofiber/fiber/v3/internal/sizedstream"
 	"github.com/gofiber/fiber/v3/internal/unsent"
 	"github.com/gofiber/fiber/v3/log"
@@ -272,6 +274,19 @@ func invalidates(invalidator func(fiber.Ctx) bool, c fiber.Ctx, m *manager, e *i
 	invalidated := invalidator(c)
 	returned = true
 	return invalidated
+}
+
+// leftToETag reports whether an etag middleware in front judges the request's If-Match by the tag it makes of the
+// response, see precondition.Defer. That middleware makes no tag of a response without content, of an event stream
+// or of one with an ETag of its own, as one the handler set, so it is asked here as it asks itself, of the response
+// built from the entry and of the stored body.
+func leftToETag(c fiber.Ctx, canonical bool, body []byte) bool {
+	if !precondition.Deferred(c.RequestCtx()) || len(body) == 0 {
+		return false
+	}
+	respHeader := &c.Response().Header
+	return !mediatype.IsEventStream(respHeader.ContentType()) &&
+		len(fieldname.Lines(respHeader, fiber.HeaderETag, canonical && fieldname.Canonical(respHeader))) == 0
 }
 
 // New creates a new middleware handler
@@ -964,8 +979,6 @@ func New(config ...Config) fiber.Handler {
 					} else {
 						guard.Unlock()
 					}
-					// Copied, so a middleware that edits the body in place cannot edit the entry.
-					c.Response().SetBody(e.body)
 					// Set response headers from cache
 					c.Response().SetStatusCode(e.status)
 					c.Response().Header.SetContentTypeBytes(e.ctype)
@@ -1091,9 +1104,31 @@ func New(config ...Config) fiber.Handler {
 
 					c.Set(cfg.CacheHeader, cacheHit)
 
+					// A request that validates a response it holds is answered by the validators of the stored one
+					// (RFC 9111 Section 4.3.2): a GET or HEAD about to be sent a stored 200 gets a 304 when its
+					// If-None-Match is "*" or names the ETag or, only without that field, its If-Modified-Since is
+					// no earlier than the Last-Modified (RFC 9110 Section 13.2.2). Fresh judges that by the response
+					// built above, so the 304 says what the 200 would (Section 15.4.5). It walks every request
+					// header, so it is asked only about a request that sends one of the two fields. An etag
+					// middleware in front that judges an If-Match by the tag it makes of the 200 is sent the 200,
+					// since that condition comes before these (Section 13.2.2). It makes none of a 200 without
+					// content, of an event stream or of one with an ETag of its own, which is answered as without that
+					// middleware: a cache leaves an If-Match alone (RFC 9111 Section 4.3.2).
+					notModified := e.status == fiber.StatusOK &&
+						sendsValidator(&c.Request().Header, canonical) && c.Fresh() && !leftToETag(c, canonical, e.body)
+					if !notModified {
+						// Copied, so a middleware that edits the body in place cannot edit the entry.
+						c.Response().SetBody(e.body)
+					}
+
 					// release item allocated from storage
 					if cfg.Storage != nil {
 						manager.release(e)
+					}
+
+					if notModified {
+						// SendStatus leaves a 304 no content and no Content-Length, as the etag middleware sends it.
+						return true, c.SendStatus(fiber.StatusNotModified)
 					}
 
 					// Return response
@@ -1503,8 +1538,9 @@ func New(config ...Config) fiber.Handler {
 
 		ageVal := uint64(0)
 		if b := fieldname.First(&c.Response().Header, fiber.HeaderAge, respCanonical); len(b) > 0 {
-			// Age is a delta-seconds too (RFC 9111 Section 5.1).
-			if v, ok := parseUintDirective(b); ok {
+			// Age is a delta-seconds too, and of one sent as a list the first member counts (RFC 9111 Section 5.1).
+			first := headerlist.First(utils.UnsafeString(b))
+			if v, ok := parseUintDirective(utils.UnsafeBytes(first)); ok {
 				ageVal = v
 			}
 		} else {
@@ -1587,7 +1623,9 @@ func New(config ...Config) fiber.Handler {
 
 		expirationSource := expirationSourceConfig
 		expiresParseError := false
-		mustRevalidate := respCacheControl.mustRevalidate || respCacheControl.proxyRevalidate
+		// s-maxage carries the semantics of proxy-revalidate: a shared cache does not reuse the response
+		// once it is stale (RFC 9111 §5.2.2.10).
+		mustRevalidate := respCacheControl.mustRevalidate || respCacheControl.proxyRevalidate || respCacheControl.sMaxAgeSet
 		// default cache expiration
 		expiration := cfg.Expiration
 		if sharedCacheMode && respCacheControl.sMaxAgeSet {
@@ -1861,6 +1899,14 @@ func New(config ...Config) fiber.Handler {
 
 		e.exp = responseTS + uint64(remainingExpiration.Seconds())
 		e.ttl = uint64(expiration.Seconds())
+		// cachedResponseAge reads e.exp less e.ttl as the time the origin generated the response, which it is once
+		// the age on arrival has been taken off the lifetime. It is not taken off an Expires lifetime, so it goes
+		// into e.ttl here: the Age of a hit is that age plus the time spent in this cache (RFC 9111 Section 4.2.3),
+		// not the larger of the two. No Age above maxDeltaSeconds is written, and a lifetime under a second stays
+		// the zero the lookup tells it by.
+		if expirationSource == expirationSourceExpires && e.ttl > 0 {
+			e.ttl += min(apparentAge, maxDeltaSeconds)
+		}
 		if expiresParseError {
 			e.exp = responseTS + 1
 		}

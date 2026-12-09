@@ -1,6 +1,7 @@
 package limiter
 
 import (
+	"math/rand/v2"
 	"testing"
 	"time"
 
@@ -76,6 +77,80 @@ func Test_item_rate(t *testing.T) {
 
 	// Capped at the whole previous window.
 	require.Equal(t, 6, e.rate(45, 10))
+}
+
+// admits reports whether a request at ts would be admitted, as SlidingWindow judges it. It counts the request on a
+// copy of the entry.
+func (e *item) admits(ts, windowSec uint64, limit int) bool {
+	next := *e
+	resetInSec := next.rotateSliding(ts, windowSec)
+	next.currHits++
+	return next.rate(resetInSec, windowSec) <= limit
+}
+
+// Test_item_retryAfter checks the wait a refused request is told against the limiter itself, for every entry a
+// small limit and window can leave behind: a request sent that many seconds on is admitted, one sent a second
+// sooner is not, and none sent later is refused.
+func Test_item_retryAfter(t *testing.T) {
+	t.Parallel()
+	const ts = 1_700_000_000
+	checked := 0
+	for windowSec := uint64(1); windowSec <= 12; windowSec++ {
+		for limit := 1; limit <= 6; limit++ {
+			// Every pair of counts up to past twice the limit: prevHits from 0, currHits from 1.
+			for counts := range (2*limit + 3) * (2*limit + 2) {
+				prevHits, currHits := counts/(2*limit+2), 1+counts%(2*limit+2)
+				// A window opened for a longer expiration than the request's has more than windowSec left.
+				for resetInSec := uint64(1); resetInSec <= windowSec+2; resetInSec++ {
+					e := item{currHits: currHits, prevHits: prevHits, exp: ts + resetInSec}
+					if e.rate(resetInSec, windowSec) <= limit {
+						continue // the request that left this entry was admitted
+					}
+					checked++
+					left := e
+					wait := e.retryAfter(ts, windowSec, limit)
+					require.Equal(t, left, e, "the entry is left as it was")
+					// Up to a second past the end of the window after the open one, when the entry is forgotten.
+					for after := uint64(1); after <= resetInSec+windowSec+1; after++ {
+						require.Equal(t, after >= wait, e.admits(ts+after, windowSec, limit),
+							"%+v window %d limit %d: %d seconds on, told %d", e, windowSec, limit, after, wait)
+					}
+				}
+			}
+		}
+	}
+	require.Positive(t, checked)
+
+	// A limit below one admits nothing: the wait is the end of the window after the open one.
+	require.Equal(t, uint64(13), (&item{currHits: 1, exp: ts + 3}).retryAfter(ts, 10, -1))
+}
+
+// Test_item_retryAfter_LargeCounts is the same check where the weights are rounded: windows of up to a month and
+// counts in the millions, drawn from a fixed seed. The wait is still the first second that admits.
+func Test_item_retryAfter_LargeCounts(t *testing.T) {
+	t.Parallel()
+	const ts = 1_700_000_000
+	rnd := rand.New(rand.NewPCG(1, 2))
+	checked := 0
+	for range 200_000 {
+		windowSec := 1 + rnd.Uint64N(30*24*3600)
+		limit := 1 + rnd.IntN(5_000_000)
+		// Hits around the limit, where the weight decides, and far beyond it.
+		prevHits, currHits := rnd.IntN(2*limit+2), 1+rnd.IntN(2*limit+2)
+		if rnd.IntN(4) == 0 {
+			currHits = 1 + rnd.IntN(64*limit)
+		}
+		resetInSec := 1 + rnd.Uint64N(windowSec)
+		e := item{currHits: currHits, prevHits: prevHits, exp: ts + resetInSec}
+		if e.rate(resetInSec, windowSec) <= limit {
+			continue
+		}
+		checked++
+		wait := e.retryAfter(ts, windowSec, limit)
+		passes, sooner := e.admits(ts+wait, windowSec, limit), wait > 1 && e.admits(ts+wait-1, windowSec, limit)
+		require.True(t, passes && !sooner, "%+v window %d limit %d: told to wait %d", e, windowSec, limit, wait)
+	}
+	require.Greater(t, checked, 10_000)
 }
 
 func Test_item_ttl(t *testing.T) {

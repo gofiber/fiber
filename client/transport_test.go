@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -53,6 +54,7 @@ type stubRedirectCall struct {
 	err      error
 	status   *int
 	location *string
+	cookies  []string // the Set-Cookie lines of the answer
 }
 
 type stubRedirectClient struct {
@@ -82,6 +84,9 @@ func (s *stubRedirectClient) Do(req *fasthttp.Request, resp *fasthttp.Response) 
 	if call.location != nil {
 		resp.Header.Set("Location", *call.location)
 	}
+	for _, cookie := range call.cookies {
+		resp.Header.Add(fasthttp.HeaderSetCookie, cookie)
+	}
 	return call.err
 }
 
@@ -94,6 +99,11 @@ func clientTestCRedirectStub(status int, location string) *stubRedirectClient {
 		{status: new(status), location: new(location)},
 		{status: new(fasthttp.StatusOK)},
 	}}
+}
+
+// clientTestCFoundWith returns the call that answers with a 302 to location and the Set-Cookie lines.
+func clientTestCFoundWith(location string, setCookies ...string) stubRedirectCall {
+	return stubRedirectCall{status: new(fasthttp.StatusFound), location: new(location), cookies: setCookies}
 }
 
 // clientTestCFound returns the calls that answer each of locations with a 302 to it.
@@ -1374,6 +1384,60 @@ func Test_Transport_DoRedirects_ResolvesTargetAsBuilt(t *testing.T) {
 				<-seen
 				require.Equal(t, tc.want, <-seen, "first redirect")
 				require.Equal(t, tc.want, <-seen, "second redirect")
+			})
+		}
+	}
+}
+
+// Test_Transport_DoRedirects_EscapesLocationQuery covers the query of a Location, which fasthttp and
+// net/url both carry over as it was written, so that its bytes went onto the request line: a space
+// there ends the request-target, and the server reads the rest of the query as the protocol version.
+func Test_Transport_DoRedirects_EscapesLocationQuery(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ name, location, want string }{
+		{name: "space", location: "/search?q=hello world", want: "/search?q=hello%20world"},
+		{name: "what reads as the version", location: "/p?x HTTP/1.1", want: "/p?x%20HTTP/1.1"},
+		{name: "non-ASCII", location: "/p?q=café", want: "/p?q=caf%C3%A9"},
+		{name: "outside the URI grammar", location: "/p?q=\"<>\\^`{|}", want: "/p?q=%22%3C%3E%5C%5E%60%7B%7C%7D"},
+		{
+			name:     "escapes and reserved characters are kept",
+			location: "/p?a=%20%c3%A9&b=x+y&c[]=1;d=:/?@!$'()*,-._~", want: "/p?a=%20%c3%A9&b=x+y&c[]=1;d=:/?@!$'()*,-._~",
+		},
+		{name: "a percent that starts no escape", location: "/p?off=100%&x=%zz", want: "/p?off=100%&x=%zz"},
+		{name: "query alone", location: "?q=a b", want: "/start?q=a%20b"},
+		{name: "relative path", location: "next?q=a b", want: "/next?q=a%20b"},
+		{name: "absolute URL", location: "http://example.com/p?q=a b", want: "/p?q=a%20b"},
+		{name: "fragment is not sent", location: "/p?q=a b#a fragment", want: "/p?q=a%20b"},
+	} {
+		for _, asBuilt := range []bool{false, true} {
+			t.Run(tc.name+"/as built="+strconv.FormatBool(asBuilt), func(t *testing.T) {
+				t.Parallel()
+				// Recorded without blocking the handler, and read once the chain has ended, so that a chain
+				// of other length than two fails the comparison instead of waiting on the server.
+				var (
+					mu   sync.Mutex
+					seen []string
+				)
+				dial := clientTestCServe(t, func(ctx *fasthttp.RequestCtx) {
+					mu.Lock()
+					seen = append(seen, string(ctx.Request.Header.RequestURI()))
+					mu.Unlock()
+					if string(ctx.Path()) == "/start" && ctx.QueryArgs().Len() == 0 {
+						ctx.Response.Header.Set(fiber.HeaderLocation, tc.location)
+						ctx.SetStatusCode(fasthttp.StatusFound)
+					}
+				})
+				req, resp := clientTestCReqResp(t)
+				req.SetRequestURI("http://example.com/start")
+
+				transport := newStandardClientTransport(&fasthttp.Client{
+					DisablePathNormalizing: asBuilt, Dial: dial, ReadTimeout: 5 * time.Second,
+				})
+				require.NoError(t, transport.DoRedirects(req, resp, &redirectOptions{maxRedirects: 3}))
+				require.Equal(t, fasthttp.StatusOK, resp.StatusCode(), "the server refuses a request line it cannot read")
+				mu.Lock()
+				defer mu.Unlock()
+				require.Equal(t, []string{"/start", tc.want}, seen)
 			})
 		}
 	}

@@ -828,6 +828,14 @@ func (c *Client) SetCookieJar(cookieJar *CookieJar) *Client {
 	return c
 }
 
+// jar returns the cookie jar, nil for a client without one.
+func (c *Client) jar() *CookieJar {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	return c.cookieJar
+}
+
 // Get sends a GET request to the specified URL, similar to axios.
 func (c *Client) Get(url string, cfg ...Config) (*Response, error) {
 	req := c.ownedRequest()

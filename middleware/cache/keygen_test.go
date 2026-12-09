@@ -542,6 +542,35 @@ func Test_connectionWithholdsHeader_DoesNotAllocate(t *testing.T) {
 	}
 }
 
+// sendsValidator runs on every hit, whether the header keeps its names in canonical form or as they were sent.
+// Sequential: testing.AllocsPerRun panics during a parallel test.
+func Test_sendsValidator_DoesNotAllocate(t *testing.T) {
+	for _, tc := range []struct {
+		field     string // the validator the request sends, if any
+		canonical bool
+		want      bool
+	}{
+		{canonical: true},
+		{field: fiber.HeaderIfNoneMatch, canonical: true, want: true},
+		{field: fiber.HeaderIfModifiedSince, canonical: true, want: true},
+		{},
+		{field: "if-none-match", want: true},
+		{field: "if-modified-since", want: true},
+	} {
+		var h fasthttp.RequestHeader
+		if !tc.canonical {
+			h.DisableNormalizing()
+		}
+		h.Set(fiber.HeaderAccept, "text/html")
+		h.Set(fiber.HeaderCookie, "session=abc")
+		if tc.field != "" {
+			h.Set(tc.field, `"v1"`)
+		}
+		require.Equal(t, tc.want, sendsValidator(&h, tc.canonical), "%+v", tc)
+		require.Zero(t, testing.AllocsPerRun(100, func() { sendsValidator(&h, tc.canonical) }), "%+v", tc)
+	}
+}
+
 // Sequential: testing.AllocsPerRun panics during a parallel test.
 func Test_credentialsOf_DoesNotAllocate(t *testing.T) {
 	c, cfg := buildKeygenCtx(t, &keygenCase{uri: "/", headers: map[string]string{fiber.HeaderAuthorization: "Basic c2l0ZTpwYXNz"}, cookie: "session=a"})

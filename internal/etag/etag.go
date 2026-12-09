@@ -100,3 +100,44 @@ func AnyMatch(header, etag string) bool {
 
 	return false
 }
+
+// Wildcard reports whether the raw If-Match field value is "*", which holds for
+// any current representation (RFC 9110 Section 13.1.1). The lines of the field
+// are read as one list, so empty list elements are skipped (RFC 9110 Section
+// 5.6.1.2) and a "*" sent on more than one line counts once: "*, " and "*, *"
+// are "*". A value that names an entity tag is not.
+func Wildcard(header string) bool {
+	if utils.TrimSpace(header) == "*" {
+		return true
+	}
+
+	found := false
+	for element := range headerlist.All(header) {
+		if element != "*" {
+			return false
+		}
+		found = true
+	}
+
+	return found
+}
+
+// AnyStrongMatch reports whether any entity tag in the raw If-Match field value
+// matches etag. Comparison is strong as defined by RFC 9110 Section 8.8.3.1: a
+// weak tag matches nothing, whichever side it is on. "*" names no tag and is the
+// caller's to answer with [Wildcard], since it asks whether there is a
+// representation at all.
+func AnyStrongMatch(header, etag string) bool {
+	want, weak, ok := Parse(etag)
+	if !ok || weak {
+		return false
+	}
+
+	for tag := range headerlist.AllQuoted(header) {
+		if got, weak, ok := Parse(tag); ok && !weak && got == want {
+			return true
+		}
+	}
+
+	return false
+}

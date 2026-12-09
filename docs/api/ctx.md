@@ -393,7 +393,7 @@ Pass a different value or use a route that can represent it; do not pre-encode i
 
 ### Hijack
 
-Registers a handler that takes over the connection once the current response is sent, for protocols Fiber does not speak itself. The handler runs on a goroutine of its own once the response has been written, after which the connection is closed unless the server has `KeepHijackedConns` set.
+Registers a handler that takes over the connection once the current response is sent, for protocols Fiber does not speak itself. The handler runs on a goroutine of its own once the response has been written, after which the connection is closed unless the server has `KeepHijackedConns` set. It is not called for a response that closes the connection, one with `Connection: close`, as every response written while the server [shuts down](./fiber.md#server-shutdown) is.
 
 :::caution
 The `Ctx` is pooled and reused, so the hijack handler must not touch it.
@@ -1309,7 +1309,7 @@ app.Get("/", func(c fiber.Ctx) error {
 
 ### Body
 
-As per the header `Content-Encoding`, this method will try to perform a file decompression from the **body** bytes. It decodes `gzip`, `deflate`, `br` and `zstd`, and several codings are undone in reverse order, up to five: a longer list, `identity` members included, is answered `415 Unsupported Media Type` before anything is decoded. In case no `Content-Encoding` header is sent (or when it is set to `identity`), it will perform as [BodyRaw](#bodyraw). If an unknown or unsupported encoding is encountered, the response status will be `415 Unsupported Media Type` or `501 Not Implemented`. Decompression is bounded by the app [BodyLimit](./fiber.md#bodylimit): a body that decompresses to more than that, or a streamed body larger than that under [`StreamRequestBody`](./fiber.md#streamrequestbody), sets `413 Request Entity Too Large`. These statuses are set only while the response has no body; a response already written, or streamed, is left as it is. Whenever reading or decoding fails, the returned slice holds the error message instead of request data.
+As per the header `Content-Encoding`, this method will try to perform a file decompression from the **body** bytes. It decodes `gzip`, `deflate`, `br` and `zstd`, and several codings are undone in reverse order, up to five: a longer list, `identity` members included, is answered `415 Unsupported Media Type` before anything is decoded. In case no `Content-Encoding` header is sent (or when it is set to `identity`), it will perform as [BodyRaw](#bodyraw). If an unknown or unsupported encoding is encountered, the response status will be `415 Unsupported Media Type` or `501 Not Implemented`, and the response carries `Accept-Encoding: gzip, deflate, br, zstd`, the codings that would have been accepted, so the client can tell that the coding was refused and not the media type ([RFC 9110 §12.5.3](https://www.rfc-editor.org/rfc/rfc9110#section-12.5.3)). Decompression is bounded by the app [BodyLimit](./fiber.md#bodylimit): a body that decompresses to more than that, or a streamed body larger than that under [`StreamRequestBody`](./fiber.md#streamrequestbody), sets `413 Request Entity Too Large`. These statuses are set only while the response has no body; a response already written, or streamed, is left as it is. Whenever reading or decoding fails, the returned slice holds the error message instead of request data.
 
 ```go title="Signature"
 func (c fiber.Ctx) Body() []byte
@@ -1615,7 +1615,7 @@ When a client sends the Cache-Control: no-cache request header to indicate an en
 
 The response status must be 2xx or 304. Redirects and errors return false even when the request's validators match, so a freshness check cannot replace them with a 304 response.
 
-The request fields it reads (`If-None-Match`, `If-Modified-Since` and `Cache-Control`) are matched case-insensitively, which matters under [`DisableHeaderNormalizing`](./fiber.md#disableheadernormalizing), where the names are kept as the peer sent them. `If-None-Match` and `Cache-Control` are read across repeated field lines.
+The request fields it reads (`If-None-Match`, `If-Modified-Since` and `Cache-Control`) and the `Last-Modified` of the response are matched case-insensitively, which matters under [`DisableHeaderNormalizing`](./fiber.md#disableheadernormalizing), where the names are kept as the peer sent them or the handler set them. `If-None-Match` and `Cache-Control` are read across repeated field lines.
 
 Read more on [https://expressjs.com/en/4x/api.html\#req.fresh](https://expressjs.com/en/4x/api.html#req.fresh)
 
@@ -3185,7 +3185,7 @@ app.Get("/", func(c fiber.Ctx) error {
 ```
 
 :::caution
-Web browsers and other compliant clients will only clear the cookie if the given options are identical to those when creating the cookie, excluding `Expires` and `MaxAge`. `ClearCookie` will not set these values for you - a technique similar to the one shown below should be used to ensure your cookie is deleted.
+A client keeps a cookie under its name, `Domain` and `Path`, and expires it only for a `Set-Cookie` that names the same three ([RFC 6265 §5.3](https://www.rfc-editor.org/rfc/rfc6265#section-5.3)). `ClearCookie` sends `Path=/`, the path [`Cookie`](#cookie) sets when it is given none, and no `Domain`, so it expires a cookie that `Cookie` set without either, whatever the path of the request. For a name with the `__Secure-` or `__Host-` prefix it also sends `Secure`, without which a browser refuses the cookie. A cookie set with another `Path`, or with a `Domain`, is not reached: expire it with `Cookie`, the same two attributes and a past `Expires`, as shown below.
 :::
 
 ```go title="Example"
@@ -3707,6 +3707,7 @@ app.Get("/", func(c fiber.Ctx) error {
 
 Joins the links followed by the property to populate the response’s [Link HTTP header](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Link) field.
 Quotes and backslashes in the `rel` value are escaped so the emitted quoted-string stays grammar-valid per RFC 9110.
+A link target stands between `<` and `>` as a URI reference ([RFC 8288 §3](https://www.rfc-editor.org/rfc/rfc8288#section-3)), so the characters one cannot hold are percent-encoded as [`Location`](#location) encodes them: a `>` in a URL would end the target early.
 As in Express, the links are added to a `Link` header that is already set, such as the preload links `SendEarlyHints` writes, instead of replacing it.
 
 ```go title="Signature"
@@ -3730,6 +3731,8 @@ app.Get("/", func(c fiber.Ctx) error {
 ### Location
 
 Sets the response [Location](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Location) HTTP header to the specified path parameter.
+
+The field value is a URI reference ([RFC 9110 §10.2.2](https://www.rfc-editor.org/rfc/rfc9110#section-10.2.2)), which holds no control character, space or non-ASCII character and none of `"<>` ([RFC 3986 §2](https://www.rfc-editor.org/rfc/rfc3986#section-2)). `Location` percent-encodes those, as a browser does wherever they stand in a URL, so `c.Location("/über uns")` sends `/%C3%BCber%20uns`. Escapes the path already has are kept, so a URL that is encoded already is sent as it is. The other characters a URI excludes, a `%` that starts no escape and ``\^`{|}``, are sent as given, because a browser reads them differently from one part of a URL to the next. [`Redirect().To()`](./redirect.md#to) sends its `Location` the same way.
 
 ```go title="Signature"
 func (c fiber.Ctx) Location(path string)
@@ -4029,12 +4032,13 @@ With `ByteRange` on, the file server answers one range of a `GET` request: `Rang
 - A request for **several ranges** (`bytes=0-499,1000-1499`), with a **unit the server does not know**, or with a method other than `GET` (`HEAD` included) is answered with the whole file, as if it carried no `Range`. Several ranges used to be refused with `416`, a status that is for ranges that cannot be satisfied.
 - **`If-Range`** makes the range conditional on the file being the one the client holds. The range is served only when the date it carries is exactly the file's `Last-Modified`, and that time is at least two seconds old (the header has whole-second resolution, and a younger file may still change within the second it names); when the file has changed, the whole file is sent instead of a piece that would be spliced onto the client's stale copy. An entity-tag matches only an `ETag` your handler set before calling `SendFile`: the file server sends none. A date cannot tell apart two versions written within the same second, so a file that is replaced in place while clients resume it should carry a strong `ETag`.
 - A range that cannot be satisfied is answered with `416 Range Not Satisfiable` and `Content-Range: bytes */<size>`.
+- With `Compress` on as well, a range is cut from the file as it is stored, while the whole file goes out compressed to a client that accepts it. Every answer for the file therefore carries `Vary: Accept-Encoding`, the `206` and the file sent as stored included, as a `206` has to carry the `Vary` of the `200` to the same request ([RFC 9110 §15.3.7](https://www.rfc-editor.org/rfc/rfc9110#section-15.3.7)).
 :::
 
 Headers set before `SendFile` stay on an error it answers with, such as `403 Forbidden` for a directory named with a trailing slash that holds no `index.html` or `416 Range Not Satisfiable`; only the fields that would describe the file are removed.
 
 :::info Status
-A status set with `Status` before `SendFile` is the status of the whole file. From `300` up, the file is sent whole without looking at `Range`, `If-Range` or `If-Modified-Since`, which apply only to a `2xx` ([RFC 9110 §13.2.1](https://www.rfc-editor.org/rfc/rfc9110#section-13.2.1)). Below `300` it replaces only a `200`: a `206`, `304` or `416` keeps its own. `Download` applies only to a `2xx` and `MaxAge` only below `400`. `MaxAge` sends `max-age=<MaxAge>` without `public`, which would let a shared cache, the [cache](../middleware/cache.md) middleware included, store a file sent with a cookie, and it keeps a `Cache-Control` set before the call, such as a guard's `private, no-store`. A `304` carries the header fields set before the call as the `200` does, that `Cache-Control`, a `Vary` and cookies included ([RFC 9110 §15.4.5](https://www.rfc-editor.org/rfc/rfc9110#section-15.4.5)), so a cache that revalidates the file keeps the guard's policy for it. For a file every client may share, set `Cache-Control: public, max-age=<seconds>` after `SendFile` returns.
+A status set with `Status` before `SendFile` is the status of the whole file. From `300` up, the file is sent whole without looking at `Range`, `If-Range`, `If-Modified-Since`, `If-Match` or `If-Unmodified-Since`, which apply only to a `2xx` ([RFC 9110 §13.2.1](https://www.rfc-editor.org/rfc/rfc9110#section-13.2.1)). Below `300` it replaces only a `200`: a `206`, `304` or `416` keeps its own. `Download` applies only to a `2xx` and `MaxAge` only below `400`. `MaxAge` sends `max-age=<MaxAge>` without `public`, which would let a shared cache, the [cache](../middleware/cache.md) middleware included, store a file sent with a cookie, and it keeps a `Cache-Control` set before the call, such as a guard's `private, no-store`. A `304` carries the header fields set before the call as the `200` does, that `Cache-Control`, a `Vary` and cookies included ([RFC 9110 §15.4.5](https://www.rfc-editor.org/rfc/rfc9110#section-15.4.5)), so a cache that revalidates the file keeps the guard's policy for it. The `304` answers an `If-Modified-Since` that is not older than the file. A request that also carries `If-None-Match` is not judged by that date ([RFC 9110 §13.1.3](https://www.rfc-editor.org/rfc/rfc9110#section-13.1.3)): `SendFile` sends no `ETag` of its own, so an `ETag` set before the call is judged in its place and a match is answered `304`; otherwise the file is sent and the tag is left to whoever set it, the [etag](../middleware/etag.md) middleware or your own check with [`Fresh`](#fresh). Only a `GET` or `HEAD` is answered `304`: any other method has acted by the time the file is sent, and gets the file. A `GET` or `HEAD` whose `If-Match` or `If-Unmodified-Since` does not hold is answered `412 Precondition Failed` in place of the file, ahead of every other condition and of `Range` ([RFC 9110 §13.2.2](https://www.rfc-editor.org/rfc/rfc9110#section-13.2.2)), so a download resumed with a `Range` is not continued with bytes of another file. The `412` has no content and carries the header fields set before the call. `If-Unmodified-Since` fails for a date earlier than the file's modification time and is ignored beside an `If-Match`. `If-Match` is compared, strongly, with an `ETag` set before the call: a tag holds only for that `ETag`, a weak tag for none, and `*` for any file that is there. Without such an `ETag`, a tag that the [etag](../middleware/etag.md) middleware made is judged by that middleware, which is sent the whole file to make its tag of, read for a `HEAD` as for a `GET`. It judges the response that the handlers between them leave it, and refuses one it makes no tag of with `412`, as `SendFile` does without it, such as a file without content or one that a compression middleware turns into a stream. Unless `DisableHeaderNormalizing` is set, `If-Match` is looked for on its first field line only: a request whose first `If-Match` line is empty is answered as one without the field, whatever the lines after it name, unless it also carries `If-Unmodified-Since`. A file whose modification time lies in the future is sent with the time of the response as its `Last-Modified`, which is not to be later than `Date` ([RFC 9110 §8.8.2.1](https://www.rfc-editor.org/rfc/rfc9110#section-8.8.2.1)); until the clock passes the file's own time, a request with `If-Modified-Since` is answered with the file, and one with `If-Unmodified-Since` is refused for every date before that time, the `Last-Modified` it was sent included. An `If-Modified-Since` later than the current time, which a client can hold from a response sent before, is taken for no condition, so the file is sent. For a file every client may share, set `Cache-Control: public, max-age=<seconds>` after `SendFile` returns.
 :::
 
 :::info
@@ -4256,6 +4260,10 @@ app.Get("/", func(c fiber.Ctx) error {
 
 Sets the response’s HTTP header field to the specified `key`, `value`.
 
+:::caution
+A field name is a token ([RFC 9110 §5.1](https://www.rfc-editor.org/rfc/rfc9110#section-5.1)): letters, digits and ``!#$%&'*+-.^_`|~``. A `key` that is not one, such as an empty key or one with a space, a colon or a non-ASCII character, names no field, and a line written under it would make the response malformed. `Set` logs such a key and leaves the header unset, and so do [`Add`](#add) and [`Append`](#append).
+:::
+
 ```go title="Signature"
 func (c fiber.Ctx) Set(key, val string)
 func (r fiber.Res) Set(key, val string)
@@ -4280,6 +4288,10 @@ This method is **chainable**.
 
 :::caution Status codes outside 100 to 999
 A status line carries three digits ([RFC 9112 §4](https://www.rfc-editor.org/rfc/rfc9112#section-4)), so a code below `100` or above `999` cannot be sent: `99` and `1000` would be malformed status lines that clients refuse, and `0` or a negative number would go out as `200 OK`, reporting a failure as a success. `Status` answers `500 Internal Server Error` for such a code and logs it, which also covers [`SendStatus`](#sendstatus), `Redirect().Status` and an error created with `fiber.NewError`. Codes from `600` to `999` are sent as given, although [RFC 9110 §15](https://www.rfc-editor.org/rfc/rfc9110#section-15) defines only `100` to `599` and clients treat the rest as a `5xx`.
+:::
+
+:::info 205 Reset Content
+A `205` has no content ([RFC 9110 §15.3.6](https://www.rfc-editor.org/rfc/rfc9110#section-15.3.6)), so the body a handler wrote for one is dropped once the handlers have returned, and the response goes out with `Content-Length: 0`, the answer to `HEAD` with no `Content-Length`; a stream is closed unread. `c.Status(fiber.StatusResetContent).SendString("done")` therefore sends what `c.SendStatus(fiber.StatusResetContent)` does. The body of a `1xx`, `204` or `304` is left off as the response is written.
 :::
 
 ```go title="Signature"

@@ -42,6 +42,11 @@ var windowStrategies = []struct {
 	{name: "sliding", handler: SlidingWindow{}},
 }
 
+// limiterTestThirdWait is the Retry-After of the last of three requests sent a second apart to a limiter of two
+// requests in ten seconds, by strategy. The fixed window ends 8 seconds on. The sliding one counts its three hits into
+// the window after it, where they weigh one request less than the limit once 3 of its 10 seconds are left.
+var limiterTestThirdWait = map[string]string{"fixed": "8", "sliding": "15"}
+
 // limiterTestMemoryStores are the limiter's own store and an explicit in-memory Storage.
 var limiterTestMemoryStores = []struct {
 	storage func() fiber.Storage
@@ -91,30 +96,22 @@ func (s *countingFailStorage) SetWithContext(ctx context.Context, key string, va
 	return s.Memory.SetWithContext(ctx, key, val, exp)
 }
 
+// limiterTestRetryAfter returns how long resp, the answer to a refused request, tells its client to wait.
+func limiterTestRetryAfter(t *testing.T, resp *http.Response) time.Duration {
+	t.Helper()
+
+	seconds, err := strconv.Atoi(resp.Header.Get(fiber.HeaderRetryAfter))
+	require.NoError(t, err)
+	return time.Duration(seconds) * time.Second
+}
+
+// sleepForRetryAfter waits as long as resp, the answer to a refused request, tells its client to.
 func sleepForRetryAfter(t *testing.T, resp *http.Response) {
 	t.Helper()
 
-	retryAfter := resp.Header.Get(fiber.HeaderRetryAfter)
-	if retryAfter == "" {
-		time.Sleep(500 * time.Millisecond)
-		return
-	}
-
-	seconds, err := strconv.Atoi(retryAfter)
-	require.NoError(t, err)
-
-	delay := time.Duration(seconds) * time.Second
-	// Sliding window needs roughly 2x the reported delay for the previous window to expire.
-	if doubled := 2 * delay; doubled > delay {
-		delay = doubled
-	}
-	if minDelay := 4 * time.Second; delay < minDelay {
-		delay = minDelay
-	}
-
 	// Window accounting reads the cached second clock, so wall time alone is not
 	// enough: a late timestamp updater keeps the old window current.
-	clocktest.SleepPast(t, delay)
+	clocktest.SleepPast(t, limiterTestRetryAfter(t, resp))
 }
 
 // expiringStorage drops entries once their TTL has passed on the test clock.
@@ -596,17 +593,8 @@ func Test_Limiter_Skip_Choices(t *testing.T) {
 		},
 	}
 
-	strategies := []struct {
-		handler Handler
-		wait    func(t *testing.T, resp *http.Response)
-		name    string
-	}{
-		{name: "fixed", handler: FixedWindow{}, wait: func(*testing.T, *http.Response) { time.Sleep(3 * time.Second) }},
-		{name: "sliding", handler: SlidingWindow{}, wait: sleepForRetryAfter},
-	}
-
 	for _, scenario := range scenarios {
-		for _, strategy := range strategies {
+		for _, strategy := range windowStrategies {
 			for _, store := range limiterTestMemoryStores {
 				t.Run(scenario.name+"/"+strategy.name+"/"+store.name, func(t *testing.T) {
 					t.Parallel()
@@ -633,7 +621,8 @@ func Test_Limiter_Skip_Choices(t *testing.T) {
 						return
 					}
 
-					strategy.wait(t, resp)
+					// The last step was refused: the client waits as it was told, and no longer.
+					sleepForRetryAfter(t, resp)
 
 					apptest.Expect(t, app, scenario.after.path, scenario.after.want)
 				})
@@ -696,9 +685,18 @@ func Test_Limiter_ExpirationFunc_NonPositiveUsesConfiguredExpiration(t *testing.
 		// real time while the test moves a fake clock.
 		storage func() fiber.Storage
 		name    string
+		// retryAfter is what the refused request is told to wait: the window, and for the sliding one the window
+		// after it too, which counts both requests until it has ended.
+		retryAfter time.Duration
 	}{
-		{name: "fixed", handler: FixedWindow{}, storage: func() fiber.Storage { return storagetest.New() }},
-		{name: "sliding", handler: SlidingWindow{}, storage: func() fiber.Storage { return nil }},
+		{
+			name: "fixed", handler: FixedWindow{}, storage: func() fiber.Storage { return storagetest.New() },
+			retryAfter: expiration,
+		},
+		{
+			name: "sliding", handler: SlidingWindow{}, storage: func() fiber.Storage { return nil },
+			retryAfter: 2 * expiration,
+		},
 	}
 
 	for _, strategy := range strategies {
@@ -717,11 +715,10 @@ func Test_Limiter_ExpirationFunc_NonPositiveUsesConfiguredExpiration(t *testing.
 				require.Equal(t, "10", resp.Header.Get(xRateLimitReset), "the window is the configured Expiration")
 
 				resp = apptest.Expect(t, app, "/", fiber.StatusTooManyRequests)
-				require.Equal(t, "10", resp.Header.Get(fiber.HeaderRetryAfter))
+				require.Equal(t, strategy.retryAfter, limiterTestRetryAfter(t, resp))
 
-				// Just over the configured window, the client is admitted again. Two
-				// whole windows are needed for the sliding one to forget the last.
-				clock.Add(2*expiration + time.Second)
+				// The client waits as it was told, and is admitted again.
+				clock.Add(strategy.retryAfter)
 
 				apptest.Expect(t, app, "/", fiber.StatusOK)
 			})
@@ -755,15 +752,15 @@ func Test_Limiter_SubSecondExpirationIsOneSecondWindow(t *testing.T) {
 	require.Equal(t, 500*time.Millisecond, configDefault(Config{Expiration: 500 * time.Millisecond}).Expiration)
 
 	for _, tc := range []struct {
-		handler Handler
-		storage func() fiber.Storage
-		name    string
-		advance time.Duration // how far the clock moves to be admitted again
+		handler    Handler
+		storage    func() fiber.Storage
+		name       string
+		retryAfter time.Duration // what the refused request is told to wait to be admitted again
 	}{
 		// Past the one-second window the client is admitted again.
-		{name: "fixed", handler: FixedWindow{}, storage: func() fiber.Storage { return storagetest.New() }, advance: 1300 * time.Millisecond},
+		{name: "fixed", handler: FixedWindow{}, storage: func() fiber.Storage { return storagetest.New() }, retryAfter: time.Second},
 		// Two whole windows on, the previous window carries no weight.
-		{name: "sliding", handler: SlidingWindow{}, storage: func() fiber.Storage { return nil }, advance: 2300 * time.Millisecond},
+		{name: "sliding", handler: SlidingWindow{}, storage: func() fiber.Storage { return nil }, retryAfter: 2 * time.Second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -777,9 +774,9 @@ func Test_Limiter_SubSecondExpirationIsOneSecondWindow(t *testing.T) {
 			apptest.Expect(t, app, "/", fiber.StatusOK)
 
 			resp := apptest.Expect(t, app, "/", fiber.StatusTooManyRequests)
-			require.Equal(t, "1", resp.Header.Get(fiber.HeaderRetryAfter))
+			require.Equal(t, tc.retryAfter, limiterTestRetryAfter(t, resp))
 
-			clock.Add(tc.advance)
+			clock.Add(tc.retryAfter)
 
 			apptest.Expect(t, app, "/", fiber.StatusOK)
 		})
@@ -953,6 +950,87 @@ func Test_Limiter_Sliding_Window_ExpiresStalePrevHits(t *testing.T) {
 
 	resp := apptest.Expect(t, app, "/", fiber.StatusOK)
 	require.Equal(t, "0", resp.Header.Get(xRateLimitRemaining))
+}
+
+// Test_Limiter_Sliding_RetryAfter pins the Retry-After of the sliding window as the wait after which the refused
+// client is admitted again, provided it sends nothing in between: its request passes then, and would not a second
+// sooner (RFC 9110 Section 10.2.3). The field used to be the time left in the window, at whose end the sliding window
+// still counts that window in full, refused requests included unless SkipFailedRequests leaves them out. Each case
+// also runs with SkipFailedRequests, under which the wait is read off the entry with the refused request taken out.
+func Test_Limiter_Sliding_RetryAfter(t *testing.T) {
+	t.Parallel()
+	const window = 10 * time.Second
+	type burst struct {
+		wait int // seconds the clock moves ahead of the requests
+		n    int // requests sent then
+	}
+	for _, tc := range []struct {
+		name   string
+		bursts []burst // the last request of the last burst is the refused one
+		limit  int
+		want   int  // the Retry-After of the refused request, in seconds
+		skip   bool // SkipFailedRequests is set
+	}{
+		// The window after the open one counts it until it has ended itself.
+		{name: "limit 1", limit: 1, bursts: []burst{{n: 2}}, want: 20},
+		{name: "limit 1, late in the window", limit: 1, bursts: []burst{{n: 1}, {wait: 4, n: 1}}, want: 16},
+		// Three hits weigh one request less than the limit once 3 of the next window's 10 seconds are left.
+		{name: "limit 2", limit: 2, bursts: []burst{{n: 3}}, want: 17},
+		{name: "limit 2, late in the window", limit: 2, bursts: []burst{{n: 2}, {wait: 7, n: 1}}, want: 10},
+		{name: "limit 5", limit: 5, bursts: []burst{{n: 6}}, want: 14},
+		{name: "limit 5, late in the window", limit: 5, bursts: []burst{{n: 1}, {wait: 9, n: 5}}, want: 5},
+		// A refused request is a hit like any other, so each one moves the moment further off.
+		{name: "limit 5, refused again and again", limit: 5, bursts: []burst{{n: 12}}, want: 17},
+		// The limit was reached in the window before: the client passes when the open one starts with one hit, and
+		// sooner where the window before has faded enough by then.
+		{name: "limit 2, full window before", limit: 2, bursts: []burst{{n: 2}, {wait: 10, n: 1}}, want: 10},
+		{name: "limit 5, full window before", limit: 5, bursts: []burst{{n: 5}, {wait: 10, n: 1}}, want: 4},
+		// SkipFailedRequests leaves every refused request out: the wait is that of the hits that passed, so retries do
+		// not move it, and it is shorter wherever a refused request weighed.
+		{name: "limit 1, SkipFailedRequests", limit: 1, skip: true, bursts: []burst{{n: 2}}, want: 20},
+		{name: "limit 1, late in the window, SkipFailedRequests", limit: 1, skip: true, bursts: []burst{{n: 1}, {wait: 4, n: 1}}, want: 16},
+		{name: "limit 2, SkipFailedRequests", limit: 2, skip: true, bursts: []burst{{n: 3}}, want: 15},
+		{name: "limit 2, late in the window, SkipFailedRequests", limit: 2, skip: true, bursts: []burst{{n: 2}, {wait: 7, n: 1}}, want: 8},
+		{name: "limit 5, SkipFailedRequests", limit: 5, skip: true, bursts: []burst{{n: 6}}, want: 12},
+		{name: "limit 5, late in the window, SkipFailedRequests", limit: 5, skip: true, bursts: []burst{{n: 1}, {wait: 9, n: 5}}, want: 3},
+		{name: "limit 5, refused again and again, SkipFailedRequests", limit: 5, skip: true, bursts: []burst{{n: 12}}, want: 12},
+		{name: "limit 2, full window before, SkipFailedRequests", limit: 2, skip: true, bursts: []burst{{n: 2}, {wait: 10, n: 1}}, want: 5},
+		{name: "limit 5, full window before, SkipFailedRequests", limit: 5, skip: true, bursts: []burst{{n: 5}, {wait: 10, n: 1}}, want: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			// refuse replays the bursts on an app of its own and returns it as the refused request left it, with its
+			// clock and the wait that request was told.
+			refuse := func() (*fiber.App, *clocktest.Clock, time.Duration) {
+				clock := clocktest.NewClock(time.Unix(1_700_000_000, 0))
+				app := limiterTestApp(&Config{
+					Max: tc.limit, Expiration: window, LimiterMiddleware: SlidingWindow{}, clock: clock.Now,
+					SkipFailedRequests: tc.skip,
+					Storage:            &expiringStorage{Memory: storagetest.New(), clock: clock, expires: map[string]time.Time{}},
+				})
+				var resp *http.Response
+				for _, b := range tc.bursts {
+					clock.Add(time.Duration(b.wait) * time.Second)
+					for range b.n {
+						resp = apptest.Do(t, app, "/")
+					}
+				}
+				require.Equal(t, fiber.StatusTooManyRequests, resp.StatusCode)
+				return app, clock, limiterTestRetryAfter(t, resp)
+			}
+
+			app, clock, retryAfter := refuse()
+			clock.Add(retryAfter)
+			apptest.Expect(t, app, "/", fiber.StatusOK)
+
+			// A second sooner the client is still refused, so the wait is no longer than it has to be.
+			app, clock, _ = refuse()
+			clock.Add(retryAfter - time.Second)
+			apptest.Expect(t, app, "/", fiber.StatusTooManyRequests)
+
+			require.Equal(t, time.Duration(tc.want)*time.Second, retryAfter)
+		})
+	}
 }
 
 func Test_Limiter_Sliding_Window_SkipFailedRequests_DecrementsPreviousWindow(t *testing.T) {
@@ -2197,8 +2275,11 @@ func Test_Limiter_SubSecondExpirationFunc(t *testing.T) {
 				require.Equal(t, "1", resp.Header.Get(xRateLimitReset), "request %d", i)
 			}
 
+			// The fixed window ends in a second. The sliding one counts the six hits into the next, for all of its
+			// one second.
 			resp := apptest.Expect(t, app, "/", fiber.StatusTooManyRequests)
-			require.Equal(t, "1", resp.Header.Get(fiber.HeaderRetryAfter))
+			want := map[string]string{"fixed": "1", "sliding": "2"}[strategy.name]
+			require.Equal(t, want, resp.Header.Get(fiber.HeaderRetryAfter))
 		})
 	}
 }
@@ -2270,8 +2351,9 @@ func Test_Limiter_HeadersExactWireFormat(t *testing.T) {
 			for _, disableHeaders := range []bool{false, true} {
 				t.Run(ws.name+"/"+mode.name+"/disabled="+strconv.FormatBool(disableHeaders), func(t *testing.T) {
 					t.Parallel()
+					retryAfter := "Retry-After: " + limiterTestThirdWait[ws.name] + "\r\n"
 					steps := []step{allowed("1", "10"), allowed("0", "9"), {
-						status: fiber.StatusTooManyRequests, headers: "Retry-After: 8\r\n",
+						status: fiber.StatusTooManyRequests, headers: retryAfter,
 					}}
 					if disableHeaders {
 						for i := range steps {
@@ -2353,6 +2435,7 @@ func Test_Limiter_HeadersCustomCtx(t *testing.T) {
 		for _, disableHeaders := range []bool{false, true} {
 			t.Run(ws.name+"/disabled="+strconv.FormatBool(disableHeaders), func(t *testing.T) {
 				t.Parallel()
+				retryAfter := limiterTestThirdWait[ws.name]
 				var writes []limiterHeaderWrite
 				app := fiber.NewWithCustomCtx(func(app *fiber.App) fiber.CustomCtx {
 					return &limiterHeaderCtx{DefaultCtx: *fiber.NewDefaultCtx(app), writes: &writes}
@@ -2381,7 +2464,7 @@ func Test_Limiter_HeadersCustomCtx(t *testing.T) {
 					} else {
 						require.Equal(t, fiber.StatusTooManyRequests, fctx.Response.StatusCode())
 						if !disableHeaders {
-							require.Equal(t, "8", string(h.Peek(fiber.HeaderRetryAfter)))
+							require.Equal(t, retryAfter, string(h.Peek(fiber.HeaderRetryAfter)))
 						}
 					}
 					clock.Add(time.Second)
@@ -2396,7 +2479,7 @@ func Test_Limiter_HeadersCustomCtx(t *testing.T) {
 						{key: xRateLimitLimit, value: "2"},
 						{key: xRateLimitRemaining, value: "0"},
 						{key: xRateLimitReset, value: "9"},
-						{key: fiber.HeaderRetryAfter, value: "8"},
+						{key: fiber.HeaderRetryAfter, value: retryAfter},
 					}, writes)
 				}
 			})

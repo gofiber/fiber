@@ -5,10 +5,12 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -690,6 +692,436 @@ func Test_Core_RetryRestartsRedirects(t *testing.T) {
 		require.NoError(t, err)
 		resp.Close()
 		require.Empty(t, transport.starts)
+	})
+}
+
+// Test_Core_RedirectCookies covers the cookies the redirects of a chain set, for a chain that is retried
+// and for one sent with Client.DoRedirects.
+func Test_Core_RedirectCookies(t *testing.T) {
+	t.Parallel()
+	const site, sub = "http://example.com", "http://sub.example.com"
+	// chain returns a client with jar whose requests get the answers of calls, 200 after the last, and
+	// the URL and the Cookie header of each request it sent, which are read once a call has returned.
+	chain := func(jar *CookieJar, calls ...stubRedirectCall) (*Client, *[]string) {
+		sent := new([]string)
+		stub := &stubRedirectClient{calls: calls, onRequest: func(req *fasthttp.Request) {
+			*sent = append(*sent, req.URI().String()+"|"+string(req.Header.Peek(fasthttp.HeaderCookie)))
+		}}
+		client := New().SetCookieJar(jar).SetRetryConfig(&RetryConfig{
+			InitialInterval: time.Millisecond, MaxBackoffTime: 2 * time.Millisecond, MaxRetryCount: 2,
+		})
+		client.transport = &clientTestCStubTransport{
+			do: stub.Do,
+			redirects: func(req *fasthttp.Request, resp *fasthttp.Response, opts *redirectOptions) error {
+				return doRedirectsWithClient(req, resp, opts, stub)
+			},
+		}
+		return client, sent
+	}
+	reset := stubRedirectCall{err: errors.New("connection reset")}
+
+	t.Run("a retried chain starts from the request as it was sent", func(t *testing.T) {
+		t.Parallel()
+		jar := clientTestCJar(t)
+		clientTestCReceive(jar, "example.com", "/", "keep=1; Path=/")
+		login := clientTestCFoundWith("/home", "sid=abc; Path=/")
+		client, sent := chain(jar, login, reset, login)
+
+		resp, err := clientTestBRequest(t).SetClient(client).SetMaxRedirects(5).Get(site + "/login")
+		require.NoError(t, err)
+		resp.Close()
+		require.Equal(t, []string{
+			site + "/login|keep=1", site + "/home|keep=1; sid=abc",
+			site + "/login|keep=1", site + "/home|keep=1; sid=abc",
+		}, *sent)
+	})
+
+	// A streamed body cannot be copied, so the retry goes on from the hop the chain reached, with the cookies
+	// its redirects put on the request: the jar still decides where those go.
+	t.Run("a chain retried from the hop it reached", func(t *testing.T) {
+		t.Parallel()
+		client, sent := chain(clientTestCJar(t),
+			stubRedirectCall{status: new(fasthttp.StatusSeeOther), location: new(sub + "/1")},
+			clientTestCFoundWith("/2", "x=1; Path=/"), reset, clientTestCFoundWith("http://deep.sub.example.com/3"))
+
+		req := clientTestBRequest(t).SetClient(client).SetMaxRedirects(5)
+		req.RawRequest.SetBodyStream(strings.NewReader("q"), 1)
+		resp, err := req.Query(site + "/start")
+		require.NoError(t, err)
+		resp.Close()
+		require.Equal(t, []string{
+			site + "/start|", sub + "/1|", sub + "/2|x=1", sub + "/2|x=1", "http://deep.sub.example.com/3|",
+		}, *sent)
+	})
+
+	t.Run("Client.DoRedirects goes without the jar", func(t *testing.T) {
+		t.Parallel()
+		jar := clientTestCJar(t)
+		client, sent := chain(jar, clientTestCFoundWith("/home", "sid=abc; Path=/"))
+
+		req, resp := clientTestCReqResp(t)
+		req.SetRequestURI(site + "/login")
+		require.NoError(t, client.DoRedirects(req, resp, 5))
+		require.Equal(t, []string{site + "/login|", site + "/home|"}, *sent)
+		require.Empty(t, jar.hostCookies)
+	})
+
+	// A hop carries at most maxCookiesPerRequest cookies of the jar, as the first one does: past them, a redirect that
+	// sets cookies leaves those the jar sends to the hop, the most specific first. The cookies the caller gave the
+	// request stay. A final request hook can set cookies that cannot be told from the jar's, so with one all stay.
+	t.Run("a hop carries at most 64 cookies of the jar", func(t *testing.T) {
+		t.Parallel()
+		// numbered returns n cookies named prefix and a number from 00, each followed by rest.
+		numbered := func(prefix string, n int, rest string) []string {
+			list := make([]string, n)
+			for i := range list {
+				list[i] = fmt.Sprintf("%s%02d%s", prefix, i, rest)
+			}
+			return list
+		}
+		header := func(cookies ...[]string) string { return strings.Join(slices.Concat(cookies...), "; ") }
+		stored := numbered("c", maxCookiesPerRequest, "=v")
+		for _, tc := range []struct {
+			setup      func(client *Client, req *Request)
+			name       string
+			first      string   // the Cookie header of the request for /start
+			want       string   // the Cookie header of the request for /next
+			setCookies []string // the Set-Cookie lines of the redirect to /next
+		}{
+			{
+				name: "one cookie past them", setCookies: []string{"new=1; Path=/next"},
+				first: header(stored), want: header(stored[1:], []string{"new=1"}),
+			},
+			{
+				name: "as many past them", setCookies: numbered("new", maxCookiesPerRequest, "=1; Path=/next"),
+				first: header(stored), want: header(numbered("new", maxCookiesPerRequest, "=1")),
+			},
+			{
+				name: "with the cookies of the caller", setCookies: []string{"new=1; Path=/next"},
+				setup: func(client *Client, req *Request) {
+					client.SetCookie("cli", "1")
+					req.SetHeader(fasthttp.HeaderCookie, "hdr=1").SetCookie("own", "1")
+				},
+				first: header([]string{"hdr=1"}, stored, []string{"cli=1", "own=1"}),
+				want:  header([]string{"hdr=1"}, stored[1:], []string{"cli=1", "own=1", "new=1"}),
+			},
+			{
+				name: "a cookie set again beside one of the caller", setCookies: []string{"c05=w; Path=/"},
+				setup: func(_ *Client, req *Request) { req.SetCookie("own", "1") },
+				first: header(stored, []string{"own=1"}),
+				want:  header(stored[:5], []string{"c05=w"}, stored[6:], []string{"own=1"}),
+			},
+			{
+				name: "with the Cookie header of the client", setCookies: []string{"new=1; Path=/next"},
+				setup: func(client *Client, _ *Request) { client.SetHeader(fasthttp.HeaderCookie, "hdr=1") },
+				first: header([]string{"hdr=1"}, stored), want: header([]string{"hdr=1"}, stored[1:], []string{"new=1"}),
+			},
+			{
+				name: "with a final request hook", setCookies: []string{"new=1; Path=/next"},
+				setup: func(client *Client, _ *Request) {
+					client.AddFinalRequestHook(func(_ *Client, req *Request) error {
+						req.RawRequest.Header.SetCookie("hook", "1")
+						return nil
+					})
+				},
+				first: header(stored, []string{"hook=1"}), want: header(stored, []string{"hook=1", "new=1"}),
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				jar := clientTestCJar(t)
+				for _, c := range numbered("c", maxCookiesPerRequest, "=v; Path=/") {
+					clientTestCReceive(jar, "example.com", "/", c)
+				}
+				client, sent := chain(jar, clientTestCFoundWith("/next", tc.setCookies...))
+				req := clientTestBRequest(t).SetClient(client).SetMaxRedirects(5)
+				if tc.setup != nil {
+					tc.setup(client, req)
+				}
+
+				resp, err := req.Get(site + "/start")
+				require.NoError(t, err)
+				resp.Close()
+				require.Equal(t, []string{site + "/start|" + tc.first, site + "/next|" + tc.want}, *sent)
+			})
+		}
+	})
+
+	// The cookie the caller set wins over the jar's on every hop that still carries it, as on the first one. Once a
+	// hop to another host has dropped it, the jar decides under its name as well.
+	t.Run("the cookie of the caller", func(t *testing.T) {
+		t.Parallel()
+		const other = "http://other.test"
+		pin := func(_ *Client, req *Request) { req.SetCookie("sid", "mine") }
+		for _, tc := range []struct {
+			setup func(client *Client, req *Request)
+			name  string
+			calls []stubRedirectCall
+			want  []string // the URL and Cookie header of each request after the one for /start
+		}{
+			{name: "set again", setup: pin, calls: []stubRedirectCall{clientTestCFoundWith("/home", "sid=srv; Path=/")}},
+			{name: "set for another path", setup: pin, calls: []stubRedirectCall{clientTestCFoundWith("/home", "sid=srv; Path=/auth")}},
+			{name: "expired", setup: pin, calls: []stubRedirectCall{clientTestCFoundWith("/home", "sid=gone; Path=/; Max-Age=0")}},
+			{
+				name: "set on the client", calls: []stubRedirectCall{clientTestCFoundWith("/home", "sid=srv; Path=/")},
+				setup: func(client *Client, _ *Request) { client.SetCookie("sid", "mine") },
+			},
+			{
+				name: "in a Cookie header", calls: []stubRedirectCall{clientTestCFoundWith("/home", "sid=srv; Path=/")},
+				setup: func(_ *Client, req *Request) { req.SetHeader(fasthttp.HeaderCookie, "sid=mine") },
+			},
+			{
+				name: "with a final request hook", calls: []stubRedirectCall{clientTestCFoundWith("/home", "sid=srv; Path=/")},
+				setup: func(client *Client, req *Request) {
+					pin(client, req)
+					client.AddFinalRequestHook(func(*Client, *Request) error { return nil })
+				},
+			},
+			{
+				name: "set by a subdomain for its parent", setup: pin, want: []string{sub + "/1|sid=mine", site + "/home|sid=mine"},
+				calls: []stubRedirectCall{
+					clientTestCFoundWith(sub + "/1"), clientTestCFoundWith(site+"/home", "sid=x; Domain=example.com; Path=/"),
+				},
+			},
+			{
+				name: "set on the way back from another host", setup: pin,
+				want: []string{other + "/authorize|", site + "/callback|", site + "/home|sid=new"},
+				calls: []stubRedirectCall{
+					clientTestCFoundWith(other + "/authorize"), clientTestCFoundWith(site + "/callback"),
+					clientTestCFoundWith("/home", "sid=new; Path=/"),
+				},
+			},
+			{
+				name: "set by another host", setup: pin, want: []string{other + "/1|", other + "/2|sid=planted", site + "/back|"},
+				calls: []stubRedirectCall{
+					clientTestCFoundWith(other + "/1"), clientTestCFoundWith("/2", "sid=planted; Path=/"),
+					clientTestCFoundWith(site + "/back"),
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				client, sent := chain(clientTestCJar(t), tc.calls...)
+				req := clientTestBRequest(t).SetClient(client).SetMaxRedirects(5)
+				tc.setup(client, req)
+
+				resp, err := req.Get(site + "/start")
+				require.NoError(t, err)
+				resp.Close()
+				want := tc.want
+				if want == nil {
+					want = []string{site + "/home|sid=mine"}
+				}
+				require.Equal(t, append([]string{site + "/start|sid=mine"}, want...), *sent)
+			})
+		}
+	})
+
+	// The transport goroutine can outlive its call, and the caller may release the jar once it has its answer.
+	// The second request is in flight when the call is canceled, and is answered with a redirect after it.
+	for _, tc := range []struct {
+		name     string
+		wantHeld string
+		first    []string // the Set-Cookie lines of the redirect that answers the first request
+		wantSent []string // a chain with cookies of its redirects to keep ends; any other goes on as before
+	}{
+		{
+			name: "a chain whose call is over ends", first: []string{"sid=abc; Path=/"},
+			wantSent: []string{site + "/login|", site + "/home|sid=abc"}, wantHeld: "sid=abc",
+		},
+		{
+			name:     "a chain whose call is over leaves the jar alone",
+			wantSent: []string{site + "/login|", site + "/home|", site + "/next|"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			jar := clientTestCJar(t)
+			inFlight, answer, ended := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			var sent []string // written before ended closes
+			stub := &stubRedirectClient{
+				calls: []stubRedirectCall{
+					clientTestCFoundWith("/home", tc.first...), clientTestCFoundWith("/next", "late=1; Path=/"),
+				},
+				onRequest: func(req *fasthttp.Request) {
+					sent = append(sent, req.URI().String()+"|"+string(req.Header.Peek(fasthttp.HeaderCookie)))
+					if len(sent) == 2 {
+						close(inFlight)
+						<-answer
+					}
+				},
+			}
+			client := New().SetCookieJar(jar)
+			client.transport = &clientTestCStubTransport{
+				redirects: func(req *fasthttp.Request, resp *fasthttp.Response, opts *redirectOptions) error {
+					defer close(ended)
+					return doRedirectsWithClient(req, resp, opts, stub)
+				},
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			go func() {
+				<-inFlight
+				cancel()
+			}()
+			_, err := clientTestBRequest(t).SetClient(client).SetContext(ctx).SetMaxRedirects(5).Get(site + "/login")
+			require.ErrorIs(t, err, ErrTimeoutOrCancel)
+
+			close(answer)
+			apptest.Recv(t, ended, time.Second, "the chain did not end")
+			require.Equal(t, tc.wantSent, sent)
+			require.Equal(t, tc.wantHeld, cookieHeaderFor(jar, site+"/"), "the redirect that answered late sets no cookie")
+		})
+	}
+}
+
+// Test_Core_BodyStreamIsSentOnce covers a request whose body is a stream, which the transport reads as
+// it sends the request and cannot send again. A 307 or 308, which repeats the request with its content
+// (RFC 9110 Sections 15.4.8 and 15.4.9), and a retry both sent it again with "Content-Length: 0" and no
+// content, and the call reported the answer to that other request as its success.
+func Test_Core_BodyStreamIsSentOnce(t *testing.T) {
+	t.Parallel()
+	const site = "http://example.com"
+	// serve hands the requests of a new server to answer, numbered from 0, and returns the dial function
+	// that reaches the server and what it has received, each request as "METHOD /path body".
+	serve := func(t *testing.T, answer func(n int, ctx *fasthttp.RequestCtx)) (fasthttp.DialFunc, func() []string) {
+		t.Helper()
+
+		var (
+			mu   sync.Mutex
+			seen []string
+		)
+		dial := clientTestCServe(t, func(ctx *fasthttp.RequestCtx) {
+			mu.Lock()
+			n := len(seen)
+			seen = append(seen, string(ctx.Method())+" "+string(ctx.Path())+" "+string(ctx.PostBody()))
+			mu.Unlock()
+			answer(n, ctx)
+		})
+		return dial, func() []string {
+			mu.Lock()
+			defer mu.Unlock()
+			return slices.Clone(seen)
+		}
+	}
+	// first answers the first request with answer and every other with 200.
+	first := func(answer func(ctx *fasthttp.RequestCtx)) func(n int, ctx *fasthttp.RequestCtx) {
+		return func(n int, ctx *fasthttp.RequestCtx) {
+			if n == 0 {
+				answer(ctx)
+			}
+		}
+	}
+	redirect := func(status int, location string) func(ctx *fasthttp.RequestCtx) {
+		return func(ctx *fasthttp.RequestCtx) { ctx.Redirect(location, status) }
+	}
+	// hangUp closes the connection of a request once it has been read, without an answer.
+	hangUp := func(ctx *fasthttp.RequestCtx) {
+		ctx.HijackSetNoResponse(true)
+		ctx.Hijack(func(net.Conn) {})
+	}
+	retrying := &RetryConfig{InitialInterval: time.Millisecond, MaxBackoffTime: 2 * time.Millisecond, MaxRetryCount: 3}
+	// A call that waited before giving up would run into the timeout of its request and fail with that.
+	patient := &RetryConfig{InitialInterval: time.Minute, MaxRetryCount: 3}
+	// streamed returns a request of client that follows redirects and has body as a stream.
+	streamed := func(t *testing.T, client *Client, body string) *Request {
+		t.Helper()
+
+		req := clientTestBRequest(t).SetClient(client).SetMaxRedirects(3).SetTimeout(10 * time.Second)
+		req.RawRequest.SetBodyStream(strings.NewReader(body), len(body))
+		return req
+	}
+
+	for _, tc := range []struct {
+		retry  *RetryConfig
+		name   string
+		status int
+	}{
+		{name: "307 fails the chain", status: fasthttp.StatusTemporaryRedirect},
+		{name: "308 fails the chain", status: fasthttp.StatusPermanentRedirect},
+		{name: "and no retry follows", status: fasthttp.StatusTemporaryRedirect, retry: patient},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dial, seen := serve(t, first(redirect(tc.status, "/v2/search")))
+
+			_, err := streamed(t, New().SetDial(dial).SetRetryConfig(tc.retry), "select 1").Query(site + "/search")
+			require.ErrorIs(t, err, fasthttp.ErrRedirectBodyStream)
+			require.Equal(t, []string{"QUERY /search select 1"}, seen(), "the target is not asked without the content")
+		})
+	}
+
+	t.Run("Client.DoRedirects fails the chain as well", func(t *testing.T) {
+		t.Parallel()
+		dial, seen := serve(t, first(redirect(fasthttp.StatusPermanentRedirect, "/v2")))
+
+		req, resp := clientTestCReqResp(t)
+		req.SetRequestURI(site + "/upload")
+		req.Header.SetMethod(fasthttp.MethodPost)
+		req.SetBodyStream(strings.NewReader("payload"), -1)
+		require.ErrorIs(t, New().SetDial(dial).DoRedirects(req, resp, 3), fasthttp.ErrRedirectBodyStream)
+		require.Equal(t, []string{"POST /upload payload"}, seen())
+	})
+
+	t.Run("303 goes on without the content, and a 307 after it", func(t *testing.T) {
+		t.Parallel()
+		dial, seen := serve(t, func(n int, ctx *fasthttp.RequestCtx) {
+			switch n {
+			case 0:
+				redirect(fasthttp.StatusSeeOther, "/result")(ctx)
+			case 1:
+				redirect(fasthttp.StatusTemporaryRedirect, "/result/1")(ctx)
+			}
+		})
+
+		resp, err := streamed(t, New().SetDial(dial), "select 1").Query(site + "/search")
+		require.NoError(t, err)
+		resp.Close()
+		require.Equal(t, []string{"QUERY /search select 1", "GET /result ", "GET /result/1 "}, seen())
+	})
+
+	t.Run("a retry does not send the request without its content", func(t *testing.T) {
+		t.Parallel()
+		dial, seen := serve(t, first(hangUp))
+
+		_, err := streamed(t, New().SetDial(dial).SetRetryConfig(patient), "payload").Patch(site + "/doc")
+		require.ErrorIs(t, err, fasthttp.ErrConnectionClosed, "the error of the attempt that read the stream")
+		require.Equal(t, []string{"PATCH /doc payload"}, seen())
+	})
+
+	// The documented exception: a 301, 302 or 303 has made the request one without content.
+	t.Run("a retry goes on from a hop that needs no content", func(t *testing.T) {
+		t.Parallel()
+		dial, seen := serve(t, func(n int, ctx *fasthttp.RequestCtx) {
+			switch n {
+			case 0:
+				redirect(fasthttp.StatusSeeOther, "/result")(ctx)
+			case 1:
+				hangUp(ctx)
+			}
+		})
+
+		resp, err := streamed(t, New().SetDial(dial).SetRetryConfig(retrying), "select 1").Query(site + "/search")
+		require.NoError(t, err)
+		resp.Close()
+		require.Equal(t, []string{"QUERY /search select 1", "GET /result ", "GET /result "}, seen())
+	})
+
+	t.Run("a retry sends a stream the transport has not read", func(t *testing.T) {
+		t.Parallel()
+		dial, seen := serve(t, func(int, *fasthttp.RequestCtx) {})
+		var dials atomic.Int32
+		client := New().SetRetryConfig(retrying).SetDial(func(addr string) (net.Conn, error) {
+			if dials.Add(1) == 1 {
+				return nil, errors.New("connection refused")
+			}
+			return dial(addr)
+		})
+
+		resp, err := streamed(t, client, "payload").Patch(site + "/doc")
+		require.NoError(t, err)
+		resp.Close()
+		require.Equal(t, []string{"PATCH /doc payload"}, seen())
 	})
 }
 

@@ -39,9 +39,42 @@ var (
 
 // redirectOptions is passed by pointer: by value it widens the frames of every transport.
 type redirectOptions struct {
-	deadline         time.Time // zero: each hop keeps the request's own timeout
+	deadline time.Time // zero: each hop keeps the request's own timeout
+	// jar reads the Set-Cookie of the redirects of the chain and sets the cookies they changed on the
+	// hops after them. nil: the chain goes without a jar, as that of Client.DoRedirects does.
+	jar *CookieJar
+	// call is the watch of the call the chain belongs to, which the transport goroutine can outlive:
+	// the jar is used under it, so not once the caller, who may release the jar, has its answer.
+	call *cancelContext
+	// caller tells the cookies the caller gave the request from the jar's, of which a hop carries at
+	// most maxCookiesPerRequest, as the first one does. nil: they cannot be told apart, and none is dropped.
+	caller           cookieCaller
 	sensitiveHeaders crosshost.HeaderNames
 	maxRedirects     int
+}
+
+// readCookies hands resp, a redirect that answered req and that the chain will not return, to the jar.
+func (o *redirectOptions) readCookies(req *fasthttp.Request, resp *fasthttp.Response) {
+	if o.jar == nil || !o.call.hold() {
+		return
+	}
+	o.jar.readRedirect(req, resp)
+	o.call.release()
+}
+
+// writeCookies has the jar set, for req's URI, the cookies the redirects before req set or expired.
+// It reports false when there are such cookies and the call is over: the jar can no longer say where
+// they go, and the hop would carry them as the one before it did.
+func (o *redirectOptions) writeCookies(req *fasthttp.Request) bool {
+	if o.jar == nil || req.UserValue(redirectCookiesKey{}) == nil {
+		return true
+	}
+	if !o.call.hold() {
+		return false
+	}
+	o.jar.writeRedirectCookies(req, o.caller)
+	o.call.release()
+	return true
 }
 
 // httpClientTransport unifies the operations exposed by the Fiber client across
@@ -619,6 +652,8 @@ func doRedirectsWithClient(req *fasthttp.Request, resp *fasthttp.Response, opts 
 	// Read before the loop: every SetRequestURI parses the URI anew, which resets the flag.
 	asBuilt := req.URI().DisablePathNormalizing
 	initialHostname := hostnameWithoutPort(string(req.URI().Host()))
+	// Asked before the first hop: sending the request reads its body stream, and fasthttp drops it then.
+	streamed := req.IsBodyStream()
 	redirects := 0
 
 	maxRedirects := opts.maxRedirects
@@ -649,6 +684,12 @@ func doRedirectsWithClient(req *fasthttp.Request, resp *fasthttp.Response, opts 
 			req.SetTimeout(remaining)
 		}
 
+		// The cookies the redirects before this hop set or expired, as the jar sends them to it. They
+		// are set after the request lost its own for a hop off the initial host, which so carries them.
+		if !opts.writeCookies(req) {
+			return errExchangeCanceled
+		}
+
 		if err := client.Do(req, resp); err != nil {
 			return err
 		}
@@ -658,23 +699,29 @@ func doRedirectsWithClient(req *fasthttp.Request, resp *fasthttp.Response, opts 
 			return nil
 		}
 
+		// From here on the jar reads a redirect before the chain ends on it or goes on: the caller, whose
+		// response hooks read the cookies of a response, sees neither kind.
 		redirects++
 		if redirects > maxRedirects {
+			opts.readCookies(req, resp)
 			return fasthttp.ErrTooManyRedirects
 		}
 
 		location := resp.Header.Peek("Location")
 		if len(location) == 0 {
+			opts.readCookies(req, resp)
 			return fasthttp.ErrMissingLocation
 		}
 		// mailto:, tel: or an app callback has nothing to fetch, and UpdateBytes
 		// would resolve it as a path on this host: the redirect is the answer.
 		if fasthttp.HasNonHTTPSchemeWithoutAuthority(location) {
 			if utils.IndexControl(location) != -1 {
+				opts.readCookies(req, resp)
 				return fasthttp.ErrorInvalidURI
 			}
 			return nil
 		}
+		opts.readCookies(req, resp)
 
 		nextURL, nextHost, err := composeRedirectURL(currentURL, location, asBuilt)
 		if err != nil {
@@ -692,6 +739,15 @@ func doRedirectsWithClient(req *fasthttp.Request, resp *fasthttp.Response, opts 
 			}
 			if !redirectbody.Drop(req) {
 				return ErrRedirectTrailers
+			}
+			streamed = false
+		default:
+			// A 307 or 308 repeats the request with its content (RFC 9110 Sections 15.4.8 and 15.4.9),
+			// and the hop it answers has read the stream that content was. Sent again, the request
+			// would go out with "Content-Length: 0", another request than the one redirected, so
+			// the chain ends here, as fasthttp's own loop does.
+			if streamed {
+				return fasthttp.ErrRedirectBodyStream
 			}
 		}
 
@@ -819,5 +875,52 @@ func composeRedirectURL(base string, location []byte, disablePathNormalizing boo
 		return "", "", ErrRedirectDowngrade
 	}
 
+	// The path was escaped as it was resolved; the query is still what the Location wrote, and it
+	// goes onto the request line as it is, where "/p?x HTTP/1.1" would end the target early.
+	if query := uri.QueryString(); indexQueryEscape(query, 0) < len(query) {
+		uri.SetQueryStringBytes(escapeQuery(query))
+	}
+
 	return uri.String(), string(uri.Host()), nil
+}
+
+// queryEscapeTable marks the bytes a query cannot hold as they are (RFC 3986 Section 3.4): the
+// space, the bytes outside ASCII and "<>\^`{|}, which are neither unreserved nor reserved
+// (Section 2). The controls are marked with them, though a Location that holds one is refused.
+var queryEscapeTable = func() [256]bool {
+	var t [256]bool
+	for c := range t {
+		t[c] = c <= ' ' || c >= 0x7f
+	}
+	for _, c := range []byte("\"<>\\^`{|}") {
+		t[c] = true
+	}
+	return t
+}()
+
+// indexQueryEscape returns the index of the first byte of query, from i on, that escapeQuery
+// encodes, or len(query).
+func indexQueryEscape(query []byte, i int) int {
+	for i < len(query) && !queryEscapeTable[query[i]] {
+		i++
+	}
+	return i
+}
+
+// escapeQuery returns a copy of query with the bytes a request-target cannot hold percent-encoded:
+// no whitespace is allowed in one (RFC 9112 Section 3.2), and a sender must not generate what does
+// not match the grammar (RFC 9110 Section 2.2). Every other byte stays as the Location wrote it:
+// an escape is not encoded again, a reserved character keeps the meaning it has to the target, and
+// a "%" that starts no escape is left to the server, as a browser leaves it.
+func escapeQuery(query []byte) []byte {
+	const upperHex = "0123456789ABCDEF"
+	escaped := make([]byte, 0, len(query)+16)
+	start := 0
+	for i := indexQueryEscape(query, 0); i < len(query); i = indexQueryEscape(query, start) {
+		c := query[i]
+		escaped = append(escaped, query[start:i]...)
+		escaped = append(escaped, '%', upperHex[c>>4], upperHex[c&0x0f])
+		start = i + 1
+	}
+	return append(escaped, query[start:]...)
 }

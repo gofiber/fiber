@@ -111,7 +111,9 @@ where the order is yours.
 ## How captures are placed
 
 The values a rule captures come from the request path, so a `$N` may stand in
-the path, the query or the fragment of a target, but never in its authority.
+the path, the query or the fragment of a target, but never in its authority. A
+value keeps the percent-escapes of the request path:
+`{From: "/old/*", To: "/new/$1"}` redirects `/old/a%3Fb` to `/new/a%3Fb`.
 
 **A target with no scheme and no authority**, `{From: "/api/*", To: "/$1"}`,
 always redirects within this application. The composed location is read the way
@@ -126,10 +128,24 @@ including slashes; it can only add to the path.
 
 **A capture never climbs out of the target's path.** The router resolves the `.`
 and `..` segments of the request before a rule sees it, but a composed location
-can spell new ones: `{From: "/@*", To: "/users/$1"}` against `/@../admin`, or
-`/a/.%09./x` under `UnescapePath`, whose decoded tab a client deletes. A location
-holding more dot segments than the target itself is not used, and the next rule
-is tried. `%2e` counts as a dot there, and a backslash, `%2f` and `%5c` as a slash.
+can spell new ones: `{From: "/@*", To: "/users/$1"}` against `/@../admin`. A
+location holding more dot segments than the target itself is not used, and the
+next rule is tried. `%2e` counts as a dot there, and a backslash, `%2f` and `%5c`
+as a slash.
+
+**With [`UnescapePath`](../api/fiber.md#config) a capture is percent-encoded
+again.** The router has decoded the path a rule reads, so what a `$N` stands for
+is data, and data is escaped when a URL is built from it
+([RFC 3986 §2.4](https://www.rfc-editor.org/rfc/rfc3986#section-2.4)).
+`/old/a%3Fb` is redirected to `/new/a%3Fb` and `/old/100%25` to `/new/100%25`, as
+they are without `UnescapePath`: a decoded `?` would start a query, and a bare
+`%` leaves no URL at all. Each segment is escaped as `url.PathEscape` escapes
+one, and a decoded `/` stays the separator it is for the router. In the query of
+a target `&`, `=` and `+` are escaped as well, so a capture is one value and
+cannot add a parameter: `{From: "/old/*", To: "/find?q=$1"}` redirects
+`/old/a%26b` to `/find?q=a%26b`. The decoded path no longer tells how the client
+spelled a reserved character, so `!'()*,;` are escaped even where the client
+sent them as they are.
 
 **A target naming a scheme but no authority**, `{From: "/m/*", To: "myapp:$1"}`,
 also leaves this application, so the rooting above does not apply to it. A
@@ -153,10 +169,18 @@ If you need per-tenant destinations, pick the host in a handler and use
 
 ## What the location carries
 
-The request's query string is appended to every `Location`, so `/old?a=1`
-redirects to `/new?a=1`, and a query the target already carries is merged rather
-than replaced. A trailing slash on the request path is trimmed before matching,
-so `/old/` is answered by the rule for `/old`.
+The request's query string is appended to every `Location` as it was received,
+so `/old?a=1;b=2` redirects to `/new?a=1;b=2`, and a query the target already
+carries is merged rather than replaced. Only the bytes a URI does not allow in
+a query are percent-encoded, so that the `Location` stays a URI reference
+([RFC 9110 §10.2.2](https://www.rfc-editor.org/rfc/rfc9110#section-10.2.2)): a
+`%` that starts no escape, as in `/old?x=100%`, which redirects to
+`/new?x=100%25`, and bytes such as `|`, `\`, `{`, `[` or `]`. Only when a handler
+ahead of the middleware changed the arguments through
+`c.RequestCtx().QueryArgs()` is it the changed arguments, as fasthttp serializes
+them, which is how the [proxy](./proxy.md) forwards a query; reading them, as
+`c.Query()` does, changes nothing. A trailing slash on the request path is
+trimmed before matching, so `/old/` is answered by the rule for `/old`.
 
 ## Default Config
 

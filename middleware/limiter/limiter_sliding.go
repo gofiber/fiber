@@ -73,6 +73,13 @@ func (SlidingWindow) New(cfg *Config) fiber.Handler {
 			e.currHits--
 		}
 
+		// What a refused client is told to wait is read off the entry as this
+		// request leaves it, and here: set hands the entry on to the storage.
+		retryAfter := resetInSec
+		if remaining < 0 && !cfg.DisableHeaders {
+			retryAfter = e.retryAfter(ts, windowSec, maxRequests)
+		}
+
 		// Update storage. Garbage collect when the next window ends.
 		// |--------------------------|--------------------------|
 		//               ^            ^               ^          ^
@@ -100,7 +107,7 @@ func (SlidingWindow) New(cfg *Config) fiber.Handler {
 			if recount && manager.copiesKeys() {
 				key = utils.CopyString(key)
 			}
-			err = cfg.reject(c, resetInSec)
+			err = cfg.reject(c, retryAfter)
 			if recount && !failedRefusal(c, err) {
 				if countErr := countSliding(reqCtx, cfg, manager, mu, key, windowExpiresAt, windowSec); countErr != nil {
 					return countErr
@@ -198,11 +205,67 @@ func (e *item) rotateSliding(ts, windowSec uint64) uint64 {
 }
 
 func (e *item) rate(resetInSec, windowSec uint64) int {
+	return weigh(e.prevHits, resetInSec, windowSec) + e.currHits
+}
+
+// weigh returns what hits of the previous window count for while the open one
+// has resetInSec left.
+func weigh(hits int, resetInSec, windowSec uint64) int {
 	// weight = time until current window reset / total window length, capped at 1
 	// since the open window may be longer than this request's
 	weight := min(float64(resetInSec)/float64(windowSec), 1)
 
-	return int(math.Ceil(float64(e.prevHits)*weight)) + e.currHits
+	return int(math.Ceil(float64(hits) * weight))
+}
+
+// retryAfter returns how many seconds after ts the client of a request refused
+// at ts is admitted again, the entry being as that request left it. Retry-After
+// says how long to wait before a follow-up request (RFC 9110 Section 10.2.3),
+// and the time left in the window is not it: when the window ends it becomes the
+// previous one and counts in full, the refused requests in it included unless
+// SkipFailedRequests left them out, so a client that waited that long was
+// refused again, and with a limit of one every time. Nor is that time the least
+// wait when the previous window is what put the client over the limit, since
+// that one fades while the open one runs.
+//
+// The answer is the first second at which a request with the same limit and
+// window passes, if the client sends none before it. A limit below one admits
+// no request at all, and the answer for it is the last second considered: the
+// end of the window after the open one, when the entry is forgotten.
+func (e *item) retryAfter(ts, windowSec uint64, maxRequests int) uint64 {
+	untilReset := e.exp - ts
+	// While the window is open the follow-up is one more hit in it, beside what
+	// the hits of the previous window still weigh.
+	if left := longestReset(e.prevHits, maxRequests-e.currHits-1, untilReset-1, windowSec); left > 0 {
+		return untilReset - left
+	}
+	// In the window after it is the first hit, beside what the hits of this one
+	// weigh there, and once that window has ended as well, the only one.
+	return untilReset + windowSec - longestReset(e.currHits, maxRequests-1, windowSec, windowSec)
+}
+
+// longestReset returns the longest a window may have left, limit at most, for
+// hits of the window before it to weigh no more than allowed. It is 0 when they
+// weigh more however little is left.
+func longestReset(hits, allowed int, limit, windowSec uint64) uint64 {
+	if allowed < 0 {
+		return 0
+	}
+	if hits <= allowed {
+		return limit
+	}
+	// With allowed/hits of the window left the hits weigh allowed, give or take
+	// the rounding of this division and of the one in weigh. The loops settle
+	// the second with weigh itself, which the follow-up is judged by, and take
+	// a step at most.
+	left := min(uint64(float64(allowed)*float64(windowSec)/float64(hits)), limit)
+	for left < limit && weigh(hits, left+1, windowSec) <= allowed {
+		left++
+	}
+	for left > 0 && weigh(hits, left, windowSec) > allowed {
+		left--
+	}
+	return left
 }
 
 // hitBucket returns the counter holding a hit from the window ending at hitWindowEnd, or nil if aged out.

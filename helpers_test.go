@@ -1928,11 +1928,18 @@ func Test_bindMediaType(t *testing.T) {
 		{ct: "Application/JSON", want: MIMEApplicationJSON},
 		{ct: "APPLICATION/JSON; CHARSET=UTF-8", want: MIMEApplicationJSON},
 		{ct: "application/vnd.api+json", want: MIMEApplicationJSON},
+		// The characters after the last "+" name the syntax (RFC 6838 Section 4.2).
+		{ct: "application/did+ld+json", want: MIMEApplicationJSON},
+		{ct: "Application/VC+LD+JSON; charset=utf-8", want: MIMEApplicationJSON},
+		{ct: "application/a+json+xml", want: MIMEApplicationXML},
+		{ct: "application/a+b+unknown", want: "application/unknown"},
+		{ct: "application/ld+json; profile=a+b", want: MIMEApplicationJSON},
 		{ct: "application/jsonx", want: "application/jsonx"},
 		{ct: "application/x-www-form-urlencoded", want: MIMEApplicationForm},
 		{ct: "application/x-www-form-urlencoded; charset=UTF-8", want: MIMEApplicationForm},
 		{ct: "Application/X-WWW-Form-Urlencoded", want: MIMEApplicationForm},
 		{ct: "multipart/form-data; boundary=X", want: MIMEMultipartForm},
+		{ct: "multipart/form-data; boundary=a+b+c", want: MIMEMultipartForm},
 		{ct: "text/xml", want: MIMETextXML},
 		{ct: "", want: ""},
 	} {

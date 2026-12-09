@@ -994,6 +994,10 @@ func (app *App) defaultRequestHandler(rctx *fasthttp.RequestCtx) {
 			_ = ctx.SendStatus(StatusInternalServerError) //nolint:errcheck // Always return nil
 		}
 	}
+	// A handler a timeout gave up on may still write the response, so it is only read when none did.
+	if !ctx.IsAbandoned() && rctx.Response.StatusCode() == StatusResetContent {
+		dropResetContent(&rctx.Response)
+	}
 }
 
 func (app *App) customRequestHandler(rctx *fasthttp.RequestCtx) {
@@ -1042,6 +1046,21 @@ func (app *App) customRequestHandler(rctx *fasthttp.RequestCtx) {
 			_ = ctx.SendStatus(StatusInternalServerError) //nolint:errcheck // Always return nil
 		}
 	}
+	// As in defaultRequestHandler.
+	if !ctx.IsAbandoned() && rctx.Response.StatusCode() == StatusResetContent {
+		dropResetContent(&rctx.Response)
+	}
+}
+
+// dropResetContent leaves a 205 without content, which a server MUST NOT generate for it (RFC 9110 Section 15.3.6).
+// fasthttp leaves the content off a 1xx, 204 or 304 as it writes them, and writes that of a 205. The Content-Length
+// or chunked framing of the content dropped goes with it, as SendStatus drops it: the response then goes out with
+// Content-Length: 0, the framing that a 205, unlike those, still needs (RFC 9112 Section 6.3), and the answer to HEAD
+// announces no length the GET would not send (RFC 9110 Section 8.6). A stream is closed unread.
+func dropResetContent(resp *fasthttp.Response) {
+	resp.ResetBody()
+	resp.Header.Del(HeaderContentLength)
+	resp.Header.Del(HeaderTransferEncoding)
 }
 
 // dropTrailers drops the trailer section a request carries into the handlers, since fasthttp files a later Set or

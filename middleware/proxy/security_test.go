@@ -240,6 +240,7 @@ func Test_Security_HopByHopRequestStripping(t *testing.T) {
 		fiber.HeaderKeepAlive,
 		fiber.HeaderProxyAuthenticate,
 		fiber.HeaderProxyAuthorization,
+		fasthttp.HeaderProxyConnection,
 		fiber.HeaderTE,
 		fiber.HeaderTrailer,
 		fiber.HeaderTransferEncoding,
@@ -303,6 +304,7 @@ func Test_Security_HopByHopResponseStripping(t *testing.T) {
 	_, addr := createProxyTestServerIPv4(t, func(c fiber.Ctx) error {
 		c.Set(fiber.HeaderProxyAuthenticate, "Basic")
 		c.Set(fiber.HeaderKeepAlive, "timeout=5")
+		c.Set(fasthttp.HeaderProxyConnection, "keep-alive")
 		c.Set("X-Custom-Hop", "leak-me")
 		c.Set(fiber.HeaderConnection, "X-Custom-Hop")
 		return c.SendString("ok")
@@ -314,6 +316,7 @@ func Test_Security_HopByHopResponseStripping(t *testing.T) {
 	resp := apptest.Do(t, app, apptest.Req(fiber.MethodGet, "/", apptest.WithHost(addr)))
 	require.Empty(t, resp.Header.Get(fiber.HeaderProxyAuthenticate))
 	require.Empty(t, resp.Header.Get(fiber.HeaderKeepAlive))
+	require.Empty(t, resp.Header.Get(fasthttp.HeaderProxyConnection))
 	require.Empty(t, resp.Header.Get("X-Custom-Hop"))
 }
 
@@ -1905,10 +1908,11 @@ func (r *countingReader) Read(p []byte) (int, error) {
 	return n, err //nolint:wrapcheck // a pass-through
 }
 
-// contentFieldNames are the fields a request without content must not carry (RFC 9110 §8, §10.1.1).
+// contentFieldNames are the fields a request without content must not carry (RFC 9110 §8, §10.1.1, §15.4).
 var contentFieldNames = []string{
 	fiber.HeaderContentEncoding, fiber.HeaderContentLanguage, fiber.HeaderContentLocation,
 	fiber.HeaderExpect, "Digest", "Content-MD5",
+	fiber.HeaderContentRange, fiber.HeaderLastModified, "Content-Digest", "Repr-Digest",
 }
 
 // Test_Security_RedirectRequest_DropsContentFields pins that the fields describing or expecting
@@ -2023,6 +2027,37 @@ func Test_Security_KeepHopByHopHeaders_Balancer(t *testing.T) {
 			require.Empty(t, resp.Header.Get(fiber.HeaderProxyAuthenticate))
 			require.Empty(t, resp.Header.Get(fiber.HeaderKeepAlive))
 		})
+	}
+}
+
+// Test_Security_ProxyConnectionIsHopByHop checks that Proxy-Connection, which RFC 9110 Section 7.6.1 names among the
+// fields an intermediary removes whether or not Connection lists them, reaches neither the upstream nor the client
+// unless the policy keeps the hop-by-hop fields.
+func Test_Security_ProxyConnectionIsHopByHop(t *testing.T) {
+	t.Parallel()
+	seen := make(chan string, 1)
+	_, addr := createProxyTestServerIPv4(t, func(c fiber.Ctx) error {
+		seen <- c.Get(fasthttp.HeaderProxyConnection)
+		c.Set(fasthttp.HeaderProxyConnection, "close")
+		return c.SendString("upstream")
+	})
+
+	for _, keep := range []bool{false, true} {
+		policy := proxyTestAllowPrivatePolicy()
+		policy.KeepHopByHopHeaders = keep
+		sent, received := "", ""
+		if keep {
+			sent, received = "keep-alive", "close"
+		}
+		for name, handler := range proxyTestHandlersUnder(addr, policy, nil) {
+			app := fiber.New()
+			app.Use(handler)
+			req := apptest.Req(fiber.MethodGet, "/", apptest.WithHeader(fasthttp.HeaderProxyConnection, "keep-alive"))
+			resp := apptest.ExpectBody(t, app, req, fiber.StatusOK, "upstream")
+			require.Equal(t, sent, apptest.Recv(t, seen, 5*time.Second), "%s keep=%v: to the upstream", name, keep)
+			got := resp.Header.Get(fasthttp.HeaderProxyConnection)
+			require.Equal(t, received, got, "%s keep=%v: to the client", name, keep)
+		}
 	}
 }
 

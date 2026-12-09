@@ -87,6 +87,9 @@ func (c *core) execFunc() (*Response, error) {
 	var redirects *redirectOptions // nil: the request follows no redirects
 	if c.req.maxRedirects > 0 && (method == fiber.MethodGet || method == fiber.MethodHead || method == fiber.MethodQuery) {
 		opts := c.client.redirectOptionsFor(c.req.maxRedirects, c.req.redirectSensitiveHeaders)
+		// The jar that gave the request its cookies reads those its redirects set, as it reads the last
+		// response's, while the call is waited for.
+		opts.jar, opts.call, opts.caller = c.client.jar(), &c.cancel, c
 		redirects = &opts
 	}
 
@@ -126,6 +129,7 @@ func (c *core) execFunc() (*Response, error) {
 				reqv.CopyTo(sent)
 				defer fasthttp.ReleaseRequest(sent)
 			}
+			streamed := reqv.IsBodyStream()
 			// Retry stops early only on nil, so an attempt nobody waits for any more ends it that way.
 			var attemptErr error
 			err = retry.NewExponentialBackoff(*cfg).Retry(func() error {
@@ -141,6 +145,11 @@ func (c *core) execFunc() (*Response, error) {
 					attemptErr = c.callErr(attemptErr)
 				}
 				if errors.Is(attemptErr, ErrTimeoutOrCancel) {
+					return nil
+				}
+				// The attempt read the body stream, and the request still announces that body: sent
+				// again it would go out without content, so the failure of this attempt is the answer.
+				if streamed && bodyStreamSpent(reqv) {
 					return nil
 				}
 				return attemptErr
@@ -207,6 +216,14 @@ func (c *core) execFunc() (*Response, error) {
 		}()
 		return nil, ErrTimeoutOrCancel
 	}
+}
+
+// bodyStreamSpent reports whether req, whose body was set as a stream, can no longer be sent as the
+// request it was: the transport read the stream as it wrote the request, and fasthttp drops a stream
+// it has written. A stream no attempt got to write is still there, and a request that a 301, 302 or 303
+// has turned into one without a body announces none; either is sent again.
+func bodyStreamSpent(req *fasthttp.Request) bool {
+	return !req.IsBodyStream() && req.Header.ContentLength() != 0
 }
 
 // lentBody stops the transport goroutine, which can outlive its call, from reading the

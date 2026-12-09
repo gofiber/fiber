@@ -1503,6 +1503,52 @@ func Test_App_Shutdown(t *testing.T) {
 	})
 }
 
+// Test_App_Shutdown_AnnouncesConnectionClose pins that a response written while the server shuts down says that the
+// connection closes after it (RFC 9112 Section 9.6), so that the client sends no further request on it.
+func Test_App_Shutdown_AnnouncesConnectionClose(t *testing.T) {
+	t.Parallel()
+	app := New()
+	started, release := make(chan struct{}), make(chan struct{})
+	// Released once the response is due, and when the test returns whatever failed before: the cleanup of
+	// apptest.Serve shuts the app down, which waits for the handler.
+	releaseHandler := sync.OnceFunc(func() { close(release) })
+	defer releaseHandler()
+	app.Get("/slow", func(c Ctx) error {
+		close(started)
+		<-release
+		return c.SendString("slow")
+	})
+	app.Get("/fast", func(c Ctx) error { return c.SendString("fast") })
+	ln := apptest.Serve(t, app, ListenConfig{DisableStartupMessage: true})
+	conn := apptest.Dial(t, ln)
+	reader := bufio.NewReader(conn)
+	exchange := func(path string, wait func()) *http.Response {
+		_, err := conn.Write([]byte("GET " + path + " HTTP/1.1\r\nHost: example.com\r\n\r\n"))
+		require.NoError(t, err)
+		wait()
+		resp, err := http.ReadResponse(reader, nil)
+		require.NoError(t, err)
+		require.Equal(t, path[1:], apptest.Body(t, resp))
+		return resp
+	}
+
+	require.False(t, exchange("/fast", func() {}).Close, "a connection that stays open is not announced as closing")
+
+	stopped := make(chan error, 1)
+	resp := exchange("/slow", func() {
+		apptest.Recv(t, started, 5*time.Second)
+		go func() { stopped <- app.Shutdown() }()
+		// The listener closes once the server was told to stop, while the request is still being handled.
+		require.Eventually(t, func() bool {
+			probe, err := ln.Dial()
+			return err != nil || probe.Close() != nil
+		}, 5*time.Second, 5*time.Millisecond)
+		releaseHandler()
+	})
+	require.True(t, resp.Close, "the response does not carry Connection: close")
+	require.NoError(t, apptest.Recv(t, stopped, 5*time.Second))
+}
+
 func Test_App_ShutdownWithTimeout(t *testing.T) {
 	t.Parallel()
 	app := New()

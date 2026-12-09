@@ -16,11 +16,17 @@ import (
 // intermediaries must not forward. Stripping these prevents request
 // smuggling (Transfer-Encoding/TE), proxy-credential forwarding
 // (Proxy-Authorization), and protocol-upgrade leaks.
+//
+// Proxy-Connection is one of the five the section has an intermediary remove
+// whether or not Connection lists them, with Keep-Alive, TE, Transfer-Encoding
+// and Upgrade: what a client sends a proxy in place of Connection (RFC 9112
+// Appendix C.2.2) is about its connection to this hop, not to the next.
 var hopByHopHeaders = []string{
 	fiber.HeaderConnection,
 	fiber.HeaderKeepAlive,
 	fiber.HeaderProxyAuthenticate,
 	fiber.HeaderProxyAuthorization,
+	fasthttp.HeaderProxyConnection, // fiber has no constant for it
 	fiber.HeaderTE,
 	fiber.HeaderTrailer,
 	fiber.HeaderTransferEncoding,
@@ -110,6 +116,11 @@ const maxStatusCode = 599
 // returned. A response that is not final, or whose status is past 599 (RFC 9110 §15), is
 // refused the same way, whatever the policy, as is a 2xx when connect says that it answers a
 // CONNECT request.
+//
+// The HTTP version of the upstream's status line is dropped, so that the response goes out in the
+// proxy's own: an intermediary MUST send its own HTTP-version in what it forwards (RFC 9112 §2.3).
+// Under the status line of an HTTP/1.0 upstream the client took the connection for closed and
+// read a body the proxy sends chunked as it stood.
 func sanitizeUpstreamResponse(res *fasthttp.Response, connect bool, policy SecurityPolicy, except ...string) error { //nolint:revive // flag-parameter: connect is the method of the request answered
 	// fasthttp hands over a 101 and a status below 100 as the result. The proxy does not tunnel, and a front end
 	// that starts relaying bytes on a 101 would hand its client a raw connection to this server. A 2xx to CONNECT
@@ -124,6 +135,7 @@ func sanitizeUpstreamResponse(res *fasthttp.Response, connect bool, policy Secur
 		resetUpstreamResponse(res)
 		return fiber.ErrBadGateway
 	}
+	res.Header.SetProtocol(nil)
 	return nil
 }
 
@@ -246,23 +258,64 @@ func isRealIPAlias(name []byte) bool {
 	return true
 }
 
-// lastTraceHop applies Max-Forwards to a TRACE (RFC 9110 Section 7.6.2): it refuses the request at the last hop,
-// and counts the value down otherwise.
-func lastTraceHop(req *fasthttp.Request, normalized bool) error {
-	if !req.Header.IsTrace() {
-		return nil
+// lastHop applies Max-Forwards to a TRACE or an OPTIONS, the two methods an intermediary MUST check and update it
+// for (RFC 9110 Section 7.6.2), and counts the value down for the next hop. It reports true for a request that ends
+// at this hop, with the error to answer it with, if any: at zero the request MUST NOT be forwarded and this hop
+// MUST respond as the final recipient, which the proxy cannot do for a TRACE, as it reflects no request, and does
+// for an OPTIONS, see answerOptions.
+//
+// For a request it counted down, it also returns the func that puts the lines of the field back as they were
+// received, for the caller to run once the exchange is over, as it puts back the Host and the URI: a handler that
+// tries another upstream after an error then forwards the value counted down once, not twice, and the middleware
+// after the proxy sees the request as it came.
+func lastHop(c fiber.Ctx, req *fasthttp.Request, normalized bool) (last bool, restore func(), err error) { //nolint:revive,nonamedreturns // flag-parameter: normalized is a property of the header store; gocritic unnamedResult requires naming the three results
+	options := req.Header.IsOptions()
+	if !options && !req.Header.IsTrace() {
+		return false, nil, nil
 	}
 	// A value that is not a count is forwarded as received.
-	if n, err := fasthttp.ParseUint(fieldname.First(&req.Header, fiber.HeaderMaxForwards, normalized)); err == nil {
+	if n, parseErr := fasthttp.ParseUint(fieldname.First(&req.Header, fiber.HeaderMaxForwards, normalized)); parseErr == nil {
 		switch {
+		case n == 0 && options:
+			answerOptions(c)
+			return true, nil, nil
 		case n == 0:
-			return fiber.ErrNotImplemented
-		case fieldname.DelWithin(&req.Header, fiber.HeaderMaxForwards, normalized, maxConnectionOptions) < 0:
-			return fiber.ErrRequestHeaderFieldsTooLarge
+			return true, nil, fiber.ErrNotImplemented
+		}
+		received := receivedLines(&req.Header, fiber.HeaderMaxForwards)
+		if fieldname.DelWithin(&req.Header, fiber.HeaderMaxForwards, normalized, maxConnectionOptions) < 0 {
+			return true, nil, fiber.ErrRequestHeaderFieldsTooLarge
 		}
 		req.Header.Set(fiber.HeaderMaxForwards, strconv.Itoa(n-1))
+		return false, func() {
+			fieldname.Del(&req.Header, fiber.HeaderMaxForwards, normalized)
+			for _, line := range received {
+				req.Header.Add(line[0], line[1])
+			}
+		}, nil
 	}
-	return nil
+	return false, nil, nil
+}
+
+// receivedLines returns a copy of the lines of h named name, in any spelling, each as its name and value.
+func receivedLines(h *fasthttp.RequestHeader, name string) [][2]string {
+	var lines [][2]string
+	for k, v := range h.All() {
+		if utils.EqualFold(utils.UnsafeString(k), name) {
+			lines = append(lines, [2]string{string(k), string(v)})
+		}
+	}
+	return lines
+}
+
+// answerOptions answers an OPTIONS request as its final recipient: 200 without content, for which a server MUST
+// send Content-Length: 0 (RFC 9110 Section 9.3.7), as fasthttp does for an empty body, and in Allow the app's
+// RequestMethods, whatever routes are registered. Those are the methods that reach a proxy mounted with Use or All;
+// a route does not tell which other methods lead to its handler.
+func answerOptions(c fiber.Ctx) {
+	c.Response().ResetBody()
+	c.Status(fiber.StatusOK)
+	c.Append(fiber.HeaderAllow, c.App().Config().RequestMethods...)
 }
 
 // keepForwardingOrder puts the forwarding fields sent on several lines back in the order they were received,

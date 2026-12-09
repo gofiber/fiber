@@ -279,12 +279,12 @@ Refer to the [Extractors Guide](../guide/extractors) for details, security notes
 |:----------------|:-----------------------------------------|:-------------------------------------------------------------------------------------------------------|:------------------------------|
 | Next            | `func(fiber.Ctx) bool`                   | Next defines a function to skip this middleware when it returns true.                                    | `nil`                         |
 | SuccessHandler  | `fiber.Handler`                          | SuccessHandler defines a function which is executed for a valid key.                                   | `c.Next()`                         |
-| ErrorHandler    | `fiber.ErrorHandler`                     | ErrorHandler defines a function which is executed for an invalid key. It receives the extraction or validation error, which is `nil` when the `Validator` returned `false` without an error. By default a 401 response with the body `missing or invalid API Key` (`keyauth.ErrMissingOrMalformedAPIKey`) and a `WWW-Authenticate` challenge is sent. The challenge is also added when a custom handler returns a `*fiber.Error` instead of writing the response itself: as `WWW-Authenticate` for status 401, and as `Proxy-Authenticate` for status 407. | Default error handler  |
+| ErrorHandler    | `fiber.ErrorHandler`                     | ErrorHandler defines a function which is executed for an invalid key. It receives the extraction or validation error, which is `nil` when the `Validator` returned `false` without an error. By default a 401 response with the body `missing or invalid API Key` (`keyauth.ErrMissingOrMalformedAPIKey`) and a `WWW-Authenticate` challenge is sent. The challenge is also added when a custom handler returns a `*fiber.Error` instead of writing the response itself: as `WWW-Authenticate` for status 401, and as `Proxy-Authenticate` for status 407. A Bearer challenge is added as well for the status that goes with `Error`, see [Error codes and statuses](#error-codes-and-statuses). | Default error handler  |
 | Validator       | `func(fiber.Ctx, string) (bool, error)`  | **Required.** Validator is a function to validate the key.                                                           | `nil` (panic) |
 | Extractor       | `extractors.Extractor`                 | Extractor defines how to retrieve the key from the request. Use helper functions from the shared extractors package, e.g. `extractors.FromAuthHeader("Bearer")` or `extractors.FromCookie("access_token")`. | `extractors.FromAuthHeader("Bearer")` |
 | Realm           | `string`                                 | Realm specifies the protected area name used in the `WWW-Authenticate` header. | `"Restricted"` |
 | Challenge       | `string`                                 | Value of the `WWW-Authenticate` header when no `Authorization` scheme is present. | `ApiKey realm="Restricted"` |
-| Error           | `string`                                 | Error code appended as the `error` parameter in Bearer challenges when the request presented credentials that were malformed or failed validation. It is omitted, together with `ErrorDescription`, `ErrorURI` and `Scope`, when the request carried no credentials or used an Authorization scheme other than Bearer, as RFC 6750 asks. Must be `invalid_request`, `invalid_token`, or `insufficient_scope`, available as the constants `keyauth.ErrorInvalidRequest`, `keyauth.ErrorInvalidToken`, and `keyauth.ErrorInsufficientScope`. Any other value panics. | `""` |
+| Error           | `string`                                 | Error code appended as the `error` parameter in Bearer challenges when the request presented credentials that were malformed or failed validation. It is omitted, together with `ErrorDescription`, `ErrorURI` and `Scope`, when the request carried no credentials, `Bearer` with no token after it or an Authorization scheme other than Bearer, as RFC 6750 asks, unless the extractor failed with an error other than `extractors.ErrNotFound`, see [Error codes and statuses](#error-codes-and-statuses). Must be `invalid_request`, `invalid_token`, or `insufficient_scope`, available as the constants `keyauth.ErrorInvalidRequest`, `keyauth.ErrorInvalidToken`, and `keyauth.ErrorInsufficientScope`. Any other value panics. | `""`, which sends `invalid_token` |
 | ErrorDescription| `string`                                 | Human-readable text for the `error_description` parameter in Bearer challenges. Requires `Error`. | `""` |
 | ErrorURI        | `string`                                 | URI identifying a human-readable web page with information about the `error` in Bearer challenges. Requires `Error` and must be an absolute URI. | `""` |
 | Scope           | `string`                                 | Space-delimited list of scopes for the `scope` parameter in Bearer challenges. Each token must conform to the RFC 6750 `scope-token` syntax. Only valid with `Error` set to `insufficient_scope`, which in turn requires `Scope`. | `""` |
@@ -293,6 +293,58 @@ When the extractor reads the `Authorization` header with `extractors.FromAuthHea
 
 Generated challenge parameter values are escaped as RFC 9110 HTTP quoted
 strings. A custom `Challenge` value is emitted verbatim.
+
+### Error codes and statuses
+
+A request that presented a Bearer token and was refused is told why, as
+[RFC 6750 section 3](https://www.rfc-editor.org/rfc/rfc6750#section-3) asks: the
+challenge carries `error="invalid_token"` unless `Error` names another code. A
+request without credentials, with `Bearer` and no token after it, or with
+credentials in another scheme, gets the challenge without an error. The built-in
+extractors fail with `extractors.ErrNotFound` in these three cases; when a
+custom `Extract` function fails with another error in them, the challenge
+carries the error. Inside an `extractors.Chain` it does so only when no child
+after it fails: a chain that finds no value fails with the last error it met
+([Chain Behavior](../guide/extractors.md#chain-behavior)), so a built-in
+extractor after the custom one replaces its error with `ErrNotFound`, and the
+challenge carries none. Put a custom extractor last in the chain, and have it
+return `extractors.ErrNotFound` when the request carries nothing it reads, so
+that a request without credentials is not told its token is invalid.
+
+```http
+HTTP/1.1 401 Unauthorized
+WWW-Authenticate: Bearer realm="Restricted", error="invalid_token"
+```
+
+`Error` is one code for every refused token, and the default `ErrorHandler`
+answers `401` with each of them. RFC 6750 pairs `insufficient_scope` with `403`
+and `invalid_request` with `400`
+([section 3.1](https://www.rfc-editor.org/rfc/rfc6750#section-3.1)): answer that
+status from your own `ErrorHandler`, and the response keeps the Bearer challenge
+that a `401` carries.
+
+```go
+app.Use(keyauth.New(keyauth.Config{
+    Validator: validateAPIKey,
+    Error:     keyauth.ErrorInsufficientScope,
+    Scope:     "read",
+    ErrorHandler: func(c fiber.Ctx, err error) error {
+        if c.Get(fiber.HeaderAuthorization) == "" {
+            return fiber.ErrUnauthorized // no token: challenged without an error
+        }
+        return fiber.ErrForbidden
+    },
+}))
+```
+
+```http
+HTTP/1.1 403 Forbidden
+WWW-Authenticate: Bearer realm="Restricted", error="insufficient_scope", scope="read"
+```
+
+A response with any other status than `401`, `407` and the one that goes with
+`Error` is sent without a challenge, and so is a `403` or `400` when the
+extractor names no Bearer scheme.
 
 ## Default Config
 

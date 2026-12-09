@@ -465,6 +465,11 @@ func Test_Redirect_Back_WithCrossOriginReferer(t *testing.T) {
 		{name: "scheme mismatch is rejected", referer: "https://example.com/dashboard", want: "/"},
 		{name: "port mismatch is rejected", referer: "http://example.com:8080/admin", want: "/"},
 		{name: "relative path referer is accepted (no host in URL)", referer: "/back", want: "/back"},
+		// A userinfo subcomponent is not to be sent in a field value (RFC 9110 Section 4.2.4).
+		{name: "same-origin referer with userinfo is rejected", referer: "http://user:pw@example.com/prev", want: "/"},
+		{name: "same-origin referer with a user only is rejected", referer: "http://user@example.com/prev", want: "/"},
+		{name: "same-origin referer with an empty userinfo is rejected", referer: "http://@example.com/prev", want: "/"},
+		{name: "an at sign in the path is no userinfo", referer: "http://example.com/prev@x", want: "http://example.com/prev@x"},
 		// Scheme-only referrers are rejected.
 		{name: "javascript scheme-only referer is rejected", referer: "javascript:alert(1)", want: "/"},
 		{name: "mailto scheme-only referer is rejected", referer: "mailto:test@example.com", want: "/"},
@@ -580,8 +585,9 @@ func Test_Redirect_Back_BrowserNormalizedReferer(t *testing.T) {
 		{referer: `/docs#a\b`, expected: `/docs#a\b`},
 		{referer: "/a\\b?next=\\c\t#part\\d", expected: `/a/b?next=\c#part\d`},
 		{referer: `/%5C?q=%09#%0A`, expected: `/%5C?q=%09#%0A`},
-		// Invalid UTF-8 must survive byte-for-byte rather than becoming U+FFFD.
-		{referer: "/back?x=caf\xe9\\y", expected: "/back?x=caf\xe9\\y"},
+		// Invalid UTF-8 must survive as the byte it is, percent-encoded as any byte outside ASCII is in a
+		// Location, rather than becoming U+FFFD.
+		{referer: "/back?x=caf\xe9\\y", expected: `/back?x=caf%E9\y`},
 	}
 
 	for _, tc := range tests {

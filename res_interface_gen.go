@@ -20,17 +20,30 @@ type Res interface {
 	// Members are compared byte-exactly, because some lists (Link, Cache-Control)
 	// are not all field names. For Vary field names, use Vary, which folds case.
 	Append(field string, values ...string)
+	// storedUnderOtherSpelling reports whether the field line Append or Vary read
+	// for key (existing) is stored under a spelling other than the one Set writes,
+	// as a lower-case name kept by DisableHeaderNormalizing is. Set only rewrites
+	// the first line stored under key's own spelling, so such a line, like the
+	// extra lines of a multi-line field, has to be removed with Del, which removes
+	// every spelling.
+	storedUnderOtherSpelling(key string, existing []byte) bool
 	// Add appends the value as a new field line, where Append folds values into one
 	// comma-separated line. The headers fasthttp keeps in a slot of their own are
 	// the exception: Content-Type, Content-Encoding, Content-Length, Connection and
 	// Server are replaced, and Transfer-Encoding and Date are ignored because fasthttp
 	// writes them itself. Set-Cookie is slotted too but does append, though Cookie
 	// builds that field value for you. Trailer accumulates, extending the announced set.
+	// A key that is not a token is logged and not added; see Set.
 	Add(key, val string)
 	// Attachment sets the HTTP response Content-Disposition header field to attachment.
 	Attachment(filename ...string)
 	// ClearCookie expires a specific cookie by key on the client side.
 	// If no key is provided it expires all cookies that came with the request.
+	//
+	// A client keeps a cookie under its name, domain and path, and replaces it only with one of the same three
+	// (RFC 6265 Section 5.3). The expiring cookie carries Path=/, the path Cookie sets when it is given none; without
+	// a Path attribute it would stand for the directory of the request path (Section 5.1.4) and leave that cookie in
+	// place. To expire a cookie set with another Path, or with a Domain, call Cookie with both and a past Expires.
 	ClearCookie(key ...string)
 	// RequestCtx returns *fasthttp.RequestCtx that carries a deadline
 	// a cancellation signal, and other values across API boundaries.
@@ -132,8 +145,18 @@ type Res interface {
 	// Links joins the links followed by the property to populate the response's Link HTTP header field.
 	// Like Express, it adds to a Link header that is already set, such as the preload links
 	// SendEarlyHints writes, instead of replacing it.
+	//
+	// A link target is a URI reference between "<" and ">" (RFC 8288 Section 3), so what one cannot
+	// hold is percent-encoded as Location encodes it: a ">" would otherwise end the target early and
+	// leave the rest of the link to be read as its parameters.
 	Links(link ...string)
 	// Location sets the response Location HTTP header to the specified path parameter.
+	//
+	// The field value is a URI reference (RFC 9110 Section 10.2.2), which holds
+	// neither a control, a space, a non-ASCII byte nor any of "<> (RFC 3986
+	// Section 2). Those are percent-encoded, as a browser encodes them wherever
+	// they stand in a URL; the escapes path already has are kept, so an encoded URL
+	// is sent as it was given.
 	Location(path string)
 	// OriginalURL contains the original request URL.
 	// Returned value is only valid within the handler. Do not store any references.
@@ -203,6 +226,10 @@ type Res interface {
 	// SendStreamWriter sets response body stream writer
 	SendStreamWriter(streamWriter func(*bufio.Writer)) error
 	// Set sets the response's HTTP header field to the specified key, value.
+	// A field name is a token (RFC 9110 Section 5.1), so a key that is not one, such
+	// as an empty key or one that holds a space, a colon or a non-ASCII byte, names
+	// no field: the line fasthttp would write under it is malformed. Such a key is
+	// logged and not set, as Add and Append leave it.
 	Set(key, val string)
 	setCanonical(key, val string)
 	// Status sets the HTTP status for the response.

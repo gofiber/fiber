@@ -31,6 +31,10 @@ var charsetBytes = []byte("charset")
 // maxContentCodings is the longest Content-Encoding list Body undoes, the one the form binders agree with.
 const maxContentCodings = mediatype.MaxContentCodings
 
+// acceptedContentCodings names the content codings Body undoes, which decodeContentCoding decides, as the
+// Accept-Encoding of a response that refuses a request for its coding (RFC 9110 Section 12.5.3).
+const acceptedContentCodings = StrGzip + ", " + StrDeflate + ", " + StrBr + ", " + StrZstd
+
 // Ranks of the headers Scheme reads, lowest first.
 const (
 	schemeRankNone = iota
@@ -187,15 +191,6 @@ func (r *DefaultReq) decodeContentCoding(src *fasthttp.Request, encoding string)
 // Don't store direct references to the returned data.
 // If you need to keep the body's data later, make a copy or use the Immutable option.
 func (r *DefaultReq) Body() []byte {
-	var (
-		err            error
-		body           []byte
-		headerEncoding string
-		encodingOrder  = []string{"", "", ""}
-	)
-
-	request := &r.c.fasthttp.Request
-
 	// Fast path: no Content-Encoding header at all. PeekAll matches the stored
 	// key byte-exactly, which is decisive only while fasthttp normalized the
 	// names on the way in — under DisableHeaderNormalizing a lower-case
@@ -203,33 +198,21 @@ func (r *DefaultReq) Body() []byte {
 	// An empty value is still a present field line and must be joined with
 	// duplicates below before RFC 9110 empty-list elements are ignored. Counted,
 	// since fasthttp stores an empty first line as nil in a slot that never held one.
-	if !r.c.app.config.DisableHeaderNormalizing && len(request.Header.PeekAll(HeaderContentEncoding)) == 0 {
+	if !r.c.app.config.DisableHeaderNormalizing && len(r.c.fasthttp.Request.Header.PeekAll(HeaderContentEncoding)) == 0 {
 		return r.getBody()
 	}
 
-	// Multiple field lines form one list (RFC 9110 §5.2), so join before splitting.
-	// The result aliases the header storage, so fold into a new string; ToLower
-	// returns its input unchanged without an uppercase byte, so this stays free.
-	encodedBytes := peekJoinedRequestHeader(&request.Header, HeaderContentEncoding)
-	headerEncoding = utilsstrings.ToLower(utils.UnsafeString(encodedBytes))
-
-	// Split and get the encodings list, in order to attend the
-	// rule defined at: https://www.rfc-editor.org/rfc/rfc9110#section-8.4-5
-	// The splitter drops empty list elements (RFC 9110 Section 5.6.1.2), and
-	// headerEncoding was already lowercased wholesale above.
-	encodingOrder = headerlist.Append(encodingOrder, headerEncoding)
-	if len(encodingOrder) == 0 {
-		return r.getBody()
-	}
-
-	body, err = r.tryDecodeBodyInOrder(encodingOrder)
+	body, err := r.decodeBody()
 	if err != nil {
 		switch {
 		case r.c.Written():
 			// a response already written stays as the handler left it
 		case errors.Is(err, ErrUnsupportedMediaType):
+			// The codings that would have been accepted tell the client that the coding was refused, not the media type.
+			r.c.setCanonical(HeaderAcceptEncoding, acceptedContentCodings)
 			_ = r.c.DefaultRes.SendStatus(StatusUnsupportedMediaType) //nolint:errcheck,staticcheck // It is fine to ignore the error and the static check
 		case errors.Is(err, ErrNotImplemented):
+			r.c.setCanonical(HeaderAcceptEncoding, acceptedContentCodings)
 			_ = r.c.DefaultRes.SendStatus(StatusNotImplemented) //nolint:errcheck,staticcheck // It is fine to ignore the error and the static check
 		case errors.Is(err, fasthttp.ErrBodyTooLarge):
 			_ = r.c.DefaultRes.SendStatus(StatusRequestEntityTooLarge) //nolint:errcheck,staticcheck // It is fine to ignore the error and the static check
@@ -239,7 +222,45 @@ func (r *DefaultReq) Body() []byte {
 		return []byte(err.Error())
 	}
 
-	return r.c.app.GetBytes(body)
+	return body
+}
+
+// decodeBody returns the body with the codings its Content-Encoding names undone, as Body returns it, or the error
+// that kept it from being read or decoded. It answers nothing.
+func (r *DefaultReq) decodeBody() ([]byte, error) {
+	encodingOrder := []string{"", "", ""}
+	request := &r.c.fasthttp.Request
+
+	// Multiple field lines form one list (RFC 9110 §5.2), so join before splitting.
+	// The result aliases the header storage, so fold into a new string; ToLower
+	// returns its input unchanged without an uppercase byte, so this stays free.
+	encodedBytes := peekJoinedRequestHeader(&request.Header, HeaderContentEncoding)
+	headerEncoding := utilsstrings.ToLower(utils.UnsafeString(encodedBytes))
+
+	// Split and get the encodings list, in order to attend the
+	// rule defined at: https://www.rfc-editor.org/rfc/rfc9110#section-8.4-5
+	// The splitter drops empty list elements (RFC 9110 Section 5.6.1.2), and
+	// headerEncoding was already lowercased wholesale above.
+	encodingOrder = headerlist.Append(encodingOrder, headerEncoding)
+	if len(encodingOrder) == 0 {
+		return r.rawBody()
+	}
+
+	body, err := r.tryDecodeBodyInOrder(encodingOrder)
+	if err != nil {
+		return nil, err
+	}
+	return r.c.app.GetBytes(body), nil
+}
+
+// bodyOrError returns the request body as Body does, and the error itself where Body returns the text of one. It
+// answers nothing: Body sets a status for such an error, and the body binders return it to the handler.
+func (r *DefaultReq) bodyOrError() ([]byte, error) {
+	// As in Body.
+	if !r.c.app.config.DisableHeaderNormalizing && len(r.c.fasthttp.Request.Header.PeekAll(HeaderContentEncoding)) == 0 {
+		return r.rawBody()
+	}
+	return r.decodeBody()
 }
 
 // BodyStream returns the request body as a stream, non-nil only when
@@ -641,7 +662,8 @@ func (r *DefaultReq) Fresh() bool {
 	// if-modified-since (only reached when if-none-match is absent)
 	if len(modifiedSince) > 0 {
 		response := &r.c.fasthttp.Response
-		lastModified := response.Header.Peek(HeaderLastModified)
+		// Read whatever case the name was set in under DisableHeaderNormalizing, as the cache replays a stored one.
+		lastModified := fieldname.First(&response.Header, HeaderLastModified, !r.c.app.config.DisableHeaderNormalizing)
 		if len(lastModified) == 0 {
 			return false
 		}
@@ -1911,6 +1933,17 @@ func (r *DefaultReq) IsFromLocal() bool {
 func (r *DefaultReq) IsFromUnixSocket() bool {
 	_, ok := r.c.fasthttp.RemoteAddr().(*net.UnixAddr)
 	return ok
+}
+
+// rawBody is getBody for a caller that takes the error of a streamed body, one past BodyLimit or one whose read
+// failed, where getBody returns its text. It answers nothing.
+func (r *DefaultReq) rawBody() ([]byte, error) {
+	if r.c.fasthttp.Request.IsBodyStream() {
+		if err := bodystream.Buffer(&r.c.fasthttp.Request, r.c.app.config.BodyLimit); err != nil {
+			return nil, err
+		}
+	}
+	return r.c.app.GetBytes(r.c.fasthttp.Request.Body()), nil
 }
 
 func (r *DefaultReq) getBody() []byte {

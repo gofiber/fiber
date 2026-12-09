@@ -206,7 +206,9 @@ func allowsSharedCacheDirectives(cc responseCacheControl) bool {
 	if cc.hasPrivate {
 		return false
 	}
-	if cc.hasPublic || cc.sMaxAgeSet || cc.mustRevalidate || cc.proxyRevalidate {
+	// The three directives RFC 9111 Section 3.5 names. proxy-revalidate is not one of them: it says what a
+	// shared cache does with a stale response, and on its own does not make one cacheable (Section 5.2.2.8).
+	if cc.hasPublic || cc.sMaxAgeSet || cc.mustRevalidate {
 		return true
 	}
 

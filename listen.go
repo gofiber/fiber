@@ -43,6 +43,9 @@ var figletFiberText = `
 
 const (
 	globalIpv4Addr = "0.0.0.0"
+
+	// alpnHTTP11 is the ALPN protocol ID of HTTP/1.1 (RFC 7301 Section 6), the protocol the server speaks.
+	alpnHTTP11 = "http/1.1"
 )
 
 // ErrCertFileAndKeyRequired indicates that only one of CertFile and CertKeyFile was set.
@@ -263,6 +266,11 @@ func (app *App) Listen(addr string, config ...ListenConfig) error {
 					cert,
 				},
 				GetCertificate: tlsHandler.GetClientInfo,
+				// The one protocol the server speaks. Named, it is selected for a client that offers it, and a client
+				// that offers only others is refused with no_application_protocol (RFC 7301 Section 3.2) instead of
+				// having its bytes read as HTTP, which is how one protocol is turned against another on a shared
+				// certificate (RFC 9325 Section 3.8). A client that sends no ALPN extension is served as before.
+				NextProtos: []string{alpnHTTP11},
 			}
 
 		case cfg.CertFile != "" || cfg.CertKeyFile != "":
@@ -273,7 +281,7 @@ func (app *App) Listen(addr string, config ...ListenConfig) error {
 			tlsConfig = &tls.Config{
 				MinVersion:     cfg.TLSMinVersion,
 				GetCertificate: cfg.AutoCertManager.GetCertificate,
-				NextProtos:     []string{"http/1.1", "acme-tls/1"},
+				NextProtos:     []string{alpnHTTP11, "acme-tls/1"},
 			}
 		default:
 		}

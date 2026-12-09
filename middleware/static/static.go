@@ -21,6 +21,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/filestream"
 	"github.com/gofiber/fiber/v3/internal/fspath"
+	"github.com/gofiber/fiber/v3/internal/precondition"
 	"github.com/gofiber/fiber/v3/internal/urlnorm"
 	"github.com/gofiber/fiber/v3/internal/wiretarget"
 )
@@ -338,6 +339,7 @@ func New(root string, cfg ...Config) fiber.Handler {
 		if config.ByteRange {
 			handler = byterange.Wrap(handler)
 		}
+		handler = precondition.Wrap(handler, !cfg.DisableHeaderNormalizing)
 
 		server := &fileServer{
 			handler:       handler,
@@ -442,8 +444,9 @@ func New(root string, cfg ...Config) fiber.Handler {
 			}
 
 			// fasthttp keeps only the fields a 304 must repeat, which has to say what the 200 would: without a
-			// guard's "private, no-store" there, MaxAge below would write "max-age" in its place. Only
-			// If-Modified-Since leads to a 304; the file server sends no ETag.
+			// guard's "private, no-store" there, MaxAge below would write "max-age" in its place. A 304 needs
+			// an If-Modified-Since: the file server, which sends no ETag, judges the date, and precondition.Wrap
+			// judges in its place an If-None-Match beside it against the ETag set ahead.
 			conditional := len(fctx.Request.Header.Peek(fiber.HeaderIfModifiedSince)) > 0
 			if conditional {
 				fctx.Response.Header.CopyTo(&rw.header)
@@ -490,6 +493,15 @@ func New(root string, cfg ...Config) fiber.Handler {
 		status := fctx.Response.StatusCode()
 
 		if status != fiber.StatusNotFound && status != fiber.StatusForbidden {
+			// A file that goes out compressed to the clients that take it is selected by Accept-Encoding whatever this
+			// one got. The file server says so only on a compressed body: not on the file as stored, and not on a
+			// part of it, which it cuts from the stored file alone, though a 206 has to carry the Vary that the 200
+			// to the same request would (RFC 9110 §15.3.7). Without it a cache hands the answer to a client that
+			// asked for another one (§12.5.5).
+			if config.Compress && (status == fiber.StatusOK || status == fiber.StatusPartialContent || status == fiber.StatusNotModified) {
+				c.Vary(fiber.HeaderAcceptEncoding)
+			}
+
 			// Only a served file is an attachment; the header must not leak onto a
 			// miss, a redirect, or an error such as 416.
 			if config.Download && status >= fiber.StatusOK && status < fiber.StatusMultipleChoices {

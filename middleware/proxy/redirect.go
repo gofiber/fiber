@@ -227,9 +227,13 @@ var contentFields = []string{
 	fasthttp.HeaderContentEncoding,
 	fasthttp.HeaderContentLanguage,
 	fasthttp.HeaderContentLocation,
+	fasthttp.HeaderContentRange,
 	fasthttp.HeaderExpect,
-	// fasthttp has no constants for these two.
+	fasthttp.HeaderLastModified,
+	// fasthttp has no constants for these.
 	"Digest",
+	"Content-Digest",
+	"Repr-Digest",
 	"Content-MD5",
 }
 

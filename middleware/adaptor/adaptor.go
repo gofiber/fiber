@@ -1029,6 +1029,10 @@ func flush(w http.ResponseWriter) error {
 // rootTarget is the target a host is parsed with; shared and never written.
 var rootTarget = []byte{'/'}
 
+// contentLengthKey is the name a stored Content-Length is read under, spelled as fasthttp files it, so that the read
+// on every response skips normalizing it; shared and never written.
+var contentLengthKey = []byte(fiber.HeaderContentLength)
+
 func handlerFunc(app *fiber.App, h ...fiber.Handler) http.HandlerFunc {
 	// App.Config returns the config by value, so read the body limit once at
 	// construction instead of copying the whole 624-byte struct on every
@@ -1245,10 +1249,23 @@ func handlerFunc(app *fiber.App, h ...fiber.Handler) http.HandlerFunc {
 			_ = resp.CloseBodyStream() //nolint:errcheck // not needed
 			panic(http.ErrAbortHandler)
 		}
+		bodyStream := resp.BodyStream()
+		// A Content-Length the response stores is that of the body it was given first: the upstream's, when
+		// compress encodes what the proxy read, or a handler's, when a later middleware rewrites the body.
+		// fasthttp's server writes the length of the body it sends over it, where net/http takes the field at
+		// its word: it writes none of a body longer than that and closes the connection on a shorter one. A
+		// sender MUST NOT forward a Content-Length known to be incorrect (RFC 9110 Section 8.6), so a stored one
+		// becomes the length of the body written below. As in fasthttp's writer, it stays where no body is sent by
+		// rule: beside the empty body of a HEAD, and with a 1xx, 204 or 304, which SetContentLength leaves alone.
+		// A stream declares its own, and a response that stores none is left to net/http, as before.
+		if bodyStream == nil && len(resp.Header.PeekCanonical(contentLengthKey)) > 0 {
+			if n := len(resp.Body()); n > 0 || r.Method != http.MethodHead {
+				resp.Header.SetContentLength(n)
+			}
+		}
 		copyResponseHeaders(w.Header(), &resp.Header)
 		w.WriteHeader(resp.StatusCode())
 
-		bodyStream := resp.BodyStream()
 		if bodyStream != nil && r.Method == http.MethodHead {
 			// net/http discards a HEAD body, so as fasthttp's server does, close the stream unread.
 			_ = resp.CloseBodyStream() //nolint:errcheck // not needed

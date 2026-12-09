@@ -25,6 +25,7 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/gofiber/fiber/v3/internal/hostname"
 	"github.com/gofiber/fiber/v3/internal/ipv6host"
 	"github.com/gofiber/utils/v2"
 	utilsstrings "github.com/gofiber/utils/v2/strings"
@@ -93,9 +94,26 @@ func Normalize(raw string, policy SchemePolicy) (string, bool) {
 // invalid one can match nothing there.
 //
 // An IPv6 host is written as a browser serializes it, so "[0:0:0:0:0:0:0:1]"
-// matches the "[::1]" an Origin header carries.
+// matches the "[::1]" an Origin header carries. A host outside ASCII is written
+// in its A-label form for the same reason: a serialized origin is ASCII
+// (RFC 6454 Sections 6.2 and 7.3), so "https://münchen.example" in an allow list
+// is the "https://xn--mnchen-3ya.example" a browser sends, and a header value that
+// is not ASCII, which no browser sends, no longer equals what it normalizes to.
 func FromURL(u *url.URL) string {
-	return utilsstrings.ToLower(u.Scheme) + schemeSep + ipv6host.Canonical(utilsstrings.ToLower(u.Host))
+	return utilsstrings.ToLower(u.Scheme) + schemeSep + ipv6host.Canonical(asciiHost(utilsstrings.ToLower(u.Host)))
+}
+
+// asciiHost returns host, a "host[:port]", with its name in A-label form. A name
+// IDNA rejects is left as it is, so it fails by matching nothing.
+func asciiHost(host string) string {
+	if utils.IsASCII(host) {
+		return host
+	}
+	name, port := hostname.SplitPort(host)
+	if port == "" {
+		return hostname.ToASCII(name)
+	}
+	return hostname.ToASCII(name) + ":" + port
 }
 
 // Subdomain is a configured wildcard pattern such as "https://*.example.com",

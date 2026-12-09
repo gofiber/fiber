@@ -240,6 +240,16 @@ The jar follows RFC 6265 for storage and retrieval:
   the request that set it, not to the whole host. A cookie set by a response to
   `/api/login` defaults to `Path=/api` and is not sent to `/`. Send an explicit
   `Path=/` to scope it host-wide.
+- A cookie path is compared with the path of a request as `fasthttp` reads
+  that path, percent-decoded, and a `Path` attribute that holds an escape is
+  read the same way: a cookie set with `Path=/%C3%BCber` is sent to
+  `/%C3%BCber/team`
+  ([RFC 6265, Section 5.1.4](https://www.rfc-editor.org/rfc/rfc6265#section-5.1.4)
+  matches the two as they were sent). An escaped slash reads as a slash there,
+  in the attribute as in the path of a request. `CookieJar.Get` returns the
+  path decoded. An attribute whose escapes decode to `;`, a CR or an LF, which
+  the path of a cookie cannot hold, is kept as written instead, so its cookie
+  is not sent to the path it names.
 - Cookies are identified by the triple (name, domain, path), so the same name
   can be stored at several paths at once. When more than one applies to a
   request, the one with the longest path wins.
@@ -295,7 +305,37 @@ The jar follows RFC 6265 for storage and retrieval:
   `Request.SetMaxRedirects` or `Config{MaxRedirects: 0}` — and issue each hop
   yourself, so the jar decides for each one. A header of your own that must not
   follow a redirect to another host, such as `X-Api-Key`, can be named with
-  [SetRedirectSensitiveHeaders](./rest.md#setredirectsensitiveheaders).
+  [SetRedirectSensitiveHeaders](./rest.md#setredirectsensitiveheaders). A
+  cookie that a redirect of the chain sets or expires goes by the jar instead,
+  as the next item describes.
+- The `Set-Cookie` of a redirect is stored as that of any other response
+  ([RFC 6265, Section 3](https://www.rfc-editor.org/rfc/rfc6265#section-3)),
+  for the host, path and scheme of the hop that sent it, also when the chain
+  fails on that redirect. The hops after it go by the jar for the cookies it
+  names, so a login that answers `302` with the session cookie reaches the page
+  it redirects to with that cookie: a cookie a redirect sets is added to the
+  `Cookie` header, in place of one of the same name, on every later hop the jar
+  sends it to, and a cookie a redirect expires is removed. Such a cookie goes
+  where the jar sends it and nowhere else, unlike the cookies attached before
+  the first hop: a host-only cookie that a subdomain sets on the way is not
+  carried back to its parent, and a host other than the original one is sent
+  the cookies it set itself. A cookie set with `SetCookie` or a `Cookie` header,
+  on the request or the client, stays on every hop that still carries it, as on
+  the first one, and no redirect replaces or expires it there; once a hop to
+  another host has dropped it, the jar decides under its name as well. A cookie
+  the server is to rotate or clear within the chain belongs in the jar, set with
+  `CookieJar.Set`. Under every other name the chain carries what the
+  request started with, as described above. A chain follows at most 256 cookie
+  names this way. A redirect that sets or expires a cookie under a name past
+  those changes the jar alone: the hops that remain carry what the request
+  carried under that name, so a new cookie is not sent on them, and a cookie
+  the request carried keeps its value, even once expired, unless the limit
+  below drops it. A hop carries at most 64 cookies of the jar, as the first
+  request does: past that, it keeps those the jar sends to it, the most
+  specific first. The cookies set with `SetCookie` or a `Cookie` header, on the
+  request or the client, are kept and not counted, and a client with a final
+  request hook, which can set cookies that cannot be told from the jar's, drops
+  none.
 
 ### Request
 

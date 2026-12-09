@@ -7,6 +7,7 @@ package fiber
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"compress/gzip"
 	"compress/zlib"
 	"context"
@@ -23,6 +24,7 @@ import (
 	"mime/multipart"
 	"net"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
 	"os"
@@ -1108,13 +1110,18 @@ func Test_Ctx_Body_With_Compression(t *testing.T) {
 					body := c.Body()
 					require.Equal(t, tCase.expectedBody, body)
 
+					// A request refused for its coding is told the codings Body undoes (RFC 9110 Section 12.5.3).
+					acceptEncoding := string(c.Response().Header.Peek(HeaderAcceptEncoding))
 					switch {
 					case strings.Contains(tCase.name, "unsupported"):
 						require.Equal(t, StatusUnsupportedMediaType, c.Response().StatusCode())
+						require.Equal(t, "gzip, deflate, br, zstd", acceptEncoding)
 					case strings.Contains(tCase.name, "compress_not_implemented"):
 						require.Equal(t, StatusNotImplemented, c.Response().StatusCode())
+						require.Equal(t, "gzip, deflate, br, zstd", acceptEncoding)
 					default:
 						require.Equal(t, StatusOK, c.Response().StatusCode())
+						require.Empty(t, acceptEncoding)
 					}
 
 					require.Equal(t, tCase.body, c.Request().Body(), "Body raw must be the same as set before")
@@ -1269,6 +1276,7 @@ func Test_Ctx_Body_FailureKeepsWrittenResponse(t *testing.T) {
 			require.Equal(t, tc.want, string(c.Body()))
 			require.Equal(t, StatusOK, c.Response().StatusCode())
 			require.Equal(t, "ok", string(c.Response().Body()))
+			require.Empty(t, c.Response().Header.Peek(HeaderAcceptEncoding))
 		})
 	}
 }
@@ -2460,6 +2468,18 @@ func Test_Ctx_Fresh_ModifiedSince(t *testing.T) {
 			require.Equal(t, tc.fresh, c.Fresh())
 		})
 	}
+}
+
+// Under DisableHeaderNormalizing, a Last-Modified set in another case than the canonical one is read, as the cache
+// replays one it stored as the handler spelled it.
+func Test_Ctx_Fresh_LastModifiedAsSpelled(t *testing.T) {
+	t.Parallel()
+	const date = "Wed, 21 Oct 2015 07:28:00 GMT"
+	c := apptest.Ctx(t, New(Config{DisableHeaderNormalizing: true}))
+	c.Request().Header.Set(HeaderIfModifiedSince, date)
+	c.Response().Header.DisableNormalizing()
+	c.Response().Header.Set("last-modified", date)
+	require.True(t, c.Fresh())
 }
 
 // Test_Ctx_Fresh_MethodGuard verifies that freshness only applies to GET and
@@ -6291,6 +6311,100 @@ func Test_Ctx_ClearCookie_AllNames(t *testing.T) {
 	require.ElementsMatch(t, []string{"kept=v", "a=", "b="}, got)
 }
 
+// A client replaces a cookie only with one of the same name, domain and path (RFC 6265 Section 5.3), and Cookie
+// sets Path=/ when it is given none. A name with the __Secure- or __Host- prefix is taken only with Secure.
+func Test_Ctx_ClearCookie_Attributes(t *testing.T) {
+	t.Parallel()
+	const expired = "=; expires=Tue, 10 Nov 2009 23:00:00 GMT; path=/"
+	for _, tc := range []struct {
+		name, cookie string
+		names, want  []string
+	}{
+		{"named", "john=doe", []string{"john"}, []string{"john" + expired}},
+		{"several", "", []string{"a", "b"}, []string{"a" + expired, "b" + expired}},
+		{"all", "a=1; b=2", nil, []string{"a" + expired, "b" + expired}},
+		{"__Host- prefix", "", []string{"__Host-sid"}, []string{"__Host-sid" + expired + "; secure"}},
+		{"__Secure- prefix in another case", "", []string{"__secure-sid"}, []string{"__secure-sid" + expired + "; secure"}},
+		{"all, with a prefix", "__Host-sid=1; a=2", nil, []string{"__Host-sid" + expired + "; secure", "a" + expired}},
+		{"a prefix further in is none", "", []string{"x__Host-sid"}, []string{"x__Host-sid" + expired}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c := apptest.Ctx(t, New())
+			if tc.cookie != "" {
+				c.Request().Header.Set(HeaderCookie, tc.cookie)
+			}
+
+			c.ClearCookie(tc.names...)
+			var got []string
+			for _, line := range c.Response().Header.PeekAll(HeaderSetCookie) {
+				got = append(got, string(line))
+			}
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+// What Cookie sets, ClearCookie expires, from whatever path the request is for: a client that follows RFC 6265 files
+// a cookie sent without a Path under the directory of the request path (Section 5.1.4).
+func Test_Ctx_ClearCookie_ExpiresWhatCookieSets(t *testing.T) {
+	t.Parallel()
+	app := New()
+	app.Get("/login", func(c Ctx) error {
+		c.Cookie(&Cookie{Name: "session", Value: "abc"})
+		c.Cookie(&Cookie{Name: "theme", Value: "dark"})
+		return nil
+	})
+	app.Get("/account/settings/logout", func(c Ctx) error {
+		c.ClearCookie("session")
+		return nil
+	})
+	app.Get("/account/settings/reset", func(c Ctx) error {
+		c.ClearCookie()
+		return nil
+	})
+
+	visit := func(t *testing.T, jar http.CookieJar, target string) {
+		t.Helper()
+		u, err := url.Parse("http://example.com" + target)
+		require.NoError(t, err)
+		req := apptest.Req(MethodGet, u.String())
+		for _, cookie := range jar.Cookies(u) {
+			req.AddCookie(cookie)
+		}
+		jar.SetCookies(u, apptest.Expect(t, app, req, StatusOK).Cookies())
+	}
+	names := func(t *testing.T, jar http.CookieJar) []string {
+		t.Helper()
+		u, err := url.Parse("http://example.com/account/settings/")
+		require.NoError(t, err)
+		var held []string
+		for _, cookie := range jar.Cookies(u) {
+			held = append(held, cookie.Name)
+		}
+		return held
+	}
+
+	for _, tc := range []struct {
+		name, target string
+		want         []string
+	}{
+		{"named", "/account/settings/logout", []string{"theme"}},
+		{"all", "/account/settings/reset", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			jar, err := cookiejar.New(nil)
+			require.NoError(t, err)
+
+			visit(t, jar, "/login")
+			require.ElementsMatch(t, []string{"session", "theme"}, names(t, jar))
+			visit(t, jar, tc.target)
+			require.ElementsMatch(t, tc.want, names(t, jar))
+		})
+	}
+}
+
 // ctxTestBCtxGoSource returns the content of ctx.go, the file the SendFile and
 // Download tests serve and compare against.
 func ctxTestBCtxGoSource(t *testing.T) []byte {
@@ -7159,6 +7273,184 @@ func Test_SendFile_KeepsFileServerAnswer(t *testing.T) {
 // fasthttp wipes the response for a 304. A cache replaces the fields it stored with the ones a 304 carries
 // (RFC 9111 §3.2), so what was set before SendFile has to be on it as on the 200 (RFC 9110 §15.4.5): a guard's
 // "private, no-store" where MaxAge would write "max-age", its Vary and its cookie.
+// A request with If-None-Match is not judged by its If-Modified-Since (RFC 9110 §13.1.3): the file server goes by
+// the date alone, and answered 304 to a client whose tag was not the one the handler set ahead.
+func Test_SendFile_IfNoneMatchBeforeIfModifiedSince(t *testing.T) {
+	t.Parallel()
+	fixture := byteRangeFixture(t)
+	since := time.Date(2020, time.January, 2, 3, 4, 5, 0, time.UTC).Format(http.TimeFormat)
+
+	for _, tc := range []struct {
+		name   string
+		config Config
+		tag    string // the If-None-Match field name as the client spells it
+	}{
+		{name: "canonical names", tag: HeaderIfNoneMatch},
+		{name: "names as the peer spelled them", config: Config{DisableHeaderNormalizing: true}, tag: "if-none-match"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := New(tc.config)
+			var after string
+			serve := func(c Ctx) error {
+				c.Set(HeaderETag, `"v2"`)
+				err := c.SendFile(fixture)
+				after = c.Get(HeaderIfModifiedSince)
+				return err
+			}
+			app.Get("/file", serve)
+			app.Post("/file", serve)
+			request := func(pairs ...string) *http.Request {
+				req := apptest.Req(MethodGet, "/file")
+				for i := 0; i < len(pairs); i += 2 {
+					req.Header[pairs[i]] = []string{pairs[i+1]}
+				}
+				return req
+			}
+
+			// The date alone is judged as before.
+			apptest.Expect(t, app, request(HeaderIfModifiedSince, since), StatusNotModified)
+
+			resp := apptest.ExpectBody(t, app, request(tc.tag, `"v1"`, HeaderIfModifiedSince, since), StatusOK, byteRangeContent)
+			require.Equal(t, `"v2"`, resp.Header.Get(HeaderETag))
+			require.Equal(t, since, after, "the handler reads the request as it arrived")
+
+			// The tag set ahead is judged in place of the date.
+			for _, method := range []string{MethodGet, MethodHead} {
+				req := request(tc.tag, `"v2"`, HeaderIfModifiedSince, since)
+				req.Method = method
+				require.Equal(t, `"v2"`, apptest.Expect(t, app, req, StatusNotModified).Header.Get(HeaderETag), method)
+			}
+			// A 304 answers a GET or a HEAD only (RFC 9110 Section 13.1.2): a POST has acted by the time its
+			// file is sent, so the file goes out.
+			req := request(tc.tag, `"v2"`, HeaderIfModifiedSince, since)
+			req.Method = MethodPost
+			apptest.ExpectBody(t, app, req, StatusOK, byteRangeContent)
+		})
+	}
+}
+
+// SendFile wires If-Match and If-Unmodified-Since (RFC 9110 Sections 13.1.1, 13.1.4) into the file server;
+// internal/precondition tests them in full.
+func Test_SendFile_IfMatchAndIfUnmodifiedSince(t *testing.T) {
+	t.Parallel()
+	fixture := byteRangeFixture(t)
+	for _, tc := range []struct {
+		config Config
+		name   string
+		method string
+		path   string
+		body   string
+		tag    string // the ETag on the response
+		fields []string
+		status int
+	}{
+		{name: "resumed with the tag", fields: []string{HeaderRange, "bytes=10-", HeaderIfMatch, `"v2"`}, status: 206, body: byteRangeContent[10:], tag: `"v2"`},
+		{name: "resumed with an earlier tag", fields: []string{HeaderRange, "bytes=10-", HeaderIfMatch, `"v1"`}, status: 412, tag: `"v2"`},
+		{name: "a weak tag never matches", fields: []string{HeaderIfMatch, `W/"v2"`}, status: 412, tag: `"v2"`},
+		{name: "any representation", fields: []string{HeaderIfMatch, "*"}, status: 200, body: byteRangeContent, tag: `"v2"`},
+		{name: "the tag beside a stale date", fields: []string{HeaderIfMatch, `"v2"`, HeaderIfUnmodifiedSince, byteRangeStale}, status: 200, body: byteRangeContent, tag: `"v2"`},
+		{name: "resumed, unmodified", path: "/plain", fields: []string{HeaderRange, "bytes=10-", HeaderIfUnmodifiedSince, byteRangeLastModified}, status: 206, body: byteRangeContent[10:]},
+		{name: "resumed, modified since", path: "/plain", fields: []string{HeaderRange, "bytes=10-", HeaderIfUnmodifiedSince, byteRangeStale}, status: 412},
+		{name: "a tag where the response has none", path: "/plain", fields: []string{HeaderIfMatch, `"v2"`}, status: 412},
+		{
+			name: "an earlier tag as the peer spelled the name", config: Config{DisableHeaderNormalizing: true},
+			fields: []string{"if-match", `"v1"`}, status: 412, tag: `"v2"`,
+		},
+		// The conditions are about a GET or HEAD that would succeed.
+		{name: "an error page", path: "/page", fields: []string{HeaderIfMatch, `"v1"`, HeaderIfUnmodifiedSince, byteRangeStale}, status: 404, body: byteRangeContent, tag: `"v2"`},
+		{name: "another method", method: MethodPost, fields: []string{HeaderIfMatch, `"v1"`}, status: 200, body: byteRangeContent, tag: `"v2"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := New(tc.config)
+			tagged := func(c Ctx) error {
+				c.Set(HeaderETag, `"v2"`)
+				return c.SendFile(fixture, SendFile{ByteRange: true, MaxAge: 60})
+			}
+			app.Get("/file", tagged)
+			app.Post("/file", tagged)
+			app.Get("/plain", func(c Ctx) error { return c.SendFile(fixture, SendFile{ByteRange: true, MaxAge: 60}) })
+			app.Get("/page", func(c Ctx) error {
+				c.Set(HeaderETag, `"v2"`)
+				return c.Status(StatusNotFound).SendFile(fixture)
+			})
+
+			req := apptest.Req(cmp.Or(tc.method, MethodGet), cmp.Or(tc.path, "/file"))
+			for i := 0; i < len(tc.fields); i += 2 {
+				req.Header[tc.fields[i]] = []string{tc.fields[i+1]}
+			}
+			resp := apptest.ExpectBody(t, app, req, tc.status, tc.body)
+			require.Equal(t, tc.tag, resp.Header.Get(HeaderETag))
+			if tc.status == StatusPreconditionFailed {
+				// The refusal says nothing of the file, not its MaxAge either.
+				require.Empty(t, resp.Header.Get(HeaderLastModified))
+				require.Empty(t, resp.Header.Get(HeaderContentRange))
+				require.Empty(t, resp.Header.Get(HeaderCacheControl))
+			}
+		})
+	}
+}
+
+// A file dated in the future is sent with the time of the response as its Last-Modified (RFC 9110 Section 8.8.2.1).
+func Test_SendFile_FutureModificationTime(t *testing.T) {
+	t.Parallel()
+	fixture := byteRangeFixture(t)
+	start := time.Now().Truncate(time.Second)
+	require.NoError(t, os.Chtimes(fixture, time.Time{}, start.Add(48*time.Hour)))
+	app := New()
+	app.Get("/", func(c Ctx) error { return c.SendFile(fixture, SendFile{CacheDuration: -1}) })
+
+	sent := apptest.ExpectBody(t, app, "/", StatusOK, byteRangeContent).Header.Get(HeaderLastModified)
+	at, err := http.ParseTime(sent)
+	require.NoError(t, err)
+	require.False(t, at.Before(start), "%s is before the response", sent)
+	require.False(t, at.After(time.Now()), "%s is later than now", sent)
+}
+
+// A file that SendFile compresses for the clients that take it is selected by Accept-Encoding in every answer, a
+// part cut from the stored file included (RFC 9110 Sections 12.5.5 and 15.3.7).
+func Test_SendFile_CompressVaries(t *testing.T) {
+	t.Parallel()
+	fixture := filepath.Join(t.TempDir(), "app.js")
+	require.NoError(t, os.WriteFile(fixture, []byte(strings.Repeat("compressible ", 1000)), 0o600))
+
+	for _, tc := range []struct {
+		name     string
+		vary     string
+		encoding string
+		fields   []string
+		config   SendFile
+		status   int
+	}{
+		{name: "compressed", config: SendFile{Compress: true}, fields: []string{HeaderAcceptEncoding, "gzip"}, status: 200, vary: HeaderAcceptEncoding, encoding: "gzip"},
+		{name: "as stored", config: SendFile{Compress: true}, status: 200, vary: HeaderAcceptEncoding},
+		{
+			name: "a part, as stored", config: SendFile{Compress: true, ByteRange: true},
+			fields: []string{HeaderAcceptEncoding, "gzip", HeaderRange, "bytes=0-9"}, status: 206, vary: HeaderAcceptEncoding,
+		},
+		{name: "never compressed", fields: []string{HeaderAcceptEncoding, "gzip"}, status: 200},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			// Without the file cache, which keeps the file open after the response, and Windows cannot remove the
+			// temporary directory of a file that is still open.
+			config := tc.config
+			config.CacheDuration = -1
+			app := New()
+			app.Get("/", func(c Ctx) error { return c.SendFile(fixture, config) })
+
+			req := apptest.Req(MethodGet, "/")
+			for i := 0; i < len(tc.fields); i += 2 {
+				req.Header.Set(tc.fields[i], tc.fields[i+1])
+			}
+			resp := apptest.Expect(t, app, req, tc.status)
+			require.Equal(t, tc.vary, resp.Header.Get(HeaderVary))
+			require.Equal(t, tc.encoding, resp.Header.Get(HeaderContentEncoding))
+		})
+	}
+}
+
 func Test_SendFile_NotModifiedKeepsHeaders(t *testing.T) {
 	t.Parallel()
 	const private = "private, no-store"
@@ -7660,6 +7952,28 @@ func Test_Ctx_Links(t *testing.T) {
 	require.Equal(t, `<http://example.com>; rel="next%09%01\n\r%7F"`, string(c.Response().Header.Peek(HeaderLink)))
 }
 
+// A link target is a URI reference between "<" and ">" (RFC 8288 Section 3): a ">" in one ended it early, and what
+// followed was read as the parameters of the link.
+func Test_Ctx_Links_EscapesTarget(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ name, target, want string }{
+		{"a URL is kept", "https://example.com/a/b?page=2&sort=a,b#c", `<https://example.com/a/b?page=2&sort=a,b#c>; rel="next"`},
+		{"escapes are kept", "/a%20b", `</a%20b>; rel="next"`},
+		{"closing angle bracket", `/x>; rel="stylesheet"; y="`, `</x%3E;%20rel=%22stylesheet%22;%20y=%22>; rel="next"`},
+		{"opening angle bracket", "/a<b", `</a%3Cb>; rel="next"`},
+		{"space and non-ASCII", "/caf\u00e9 au lait", `</caf%C3%A9%20au%20lait>; rel="next"`},
+		{"controls", "/a\r\nX-Injected: 1\x00", `</a%0D%0AX-Injected:%201%00>; rel="next"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c := apptest.Ctx(t, New())
+
+			c.Links(tc.target, "next")
+			require.Equal(t, tc.want, string(c.Response().Header.Peek(HeaderLink)))
+		})
+	}
+}
+
 func Test_Ctx_Links_KeepsEarlierLinks(t *testing.T) {
 	t.Parallel()
 	t.Run("second call", func(t *testing.T) {
@@ -7727,6 +8041,92 @@ func Test_Ctx_Location(t *testing.T) {
 
 	c.Location("http://example.com")
 	require.Equal(t, "http://example.com", string(c.Response().Header.Peek(HeaderLocation)))
+}
+
+// A Location is a URI reference (RFC 9110 Section 10.2.2), which holds no control, space, non-ASCII byte or "<>
+// (RFC 3986 Section 2): they are percent-encoded, as a browser encodes them in every part of a URL. What a browser
+// reads differently from one part to the next stays as it was given.
+func Test_Ctx_Location_Escaped(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ name, location, want string }{
+		{"a URL is kept", "https://example.com:8443/a/b?c=d&e=f#g", "https://example.com:8443/a/b?c=d&e=f#g"},
+		{"reserved and unreserved characters are kept", "/-._~:/?#[]@!$&'()*+,;=", "/-._~:/?#[]@!$&'()*+,;="},
+		{"an IP literal is kept", "http://[::1]:8080/p?a[0]=1", "http://[::1]:8080/p?a[0]=1"},
+		{"escapes are kept", "/a%20b%2Fc%C3%A9", "/a%20b%2Fc%C3%A9"},
+		{"a percent that starts no escape is kept", "/100%?a=%zz", "/100%?a=%zz"},
+		{"a backslash and the like are kept", "/a\\b^c`d{e|f}?g=\\h#\\i", "/a\\b^c`d{e|f}?g=\\h#\\i"},
+		{"empty", "", ""},
+		{"space", "/target?a=b c", "/target?a=b%20c"},
+		{"surrounding spaces", " /x ", "%20/x%20"},
+		{"non-ASCII", "/caf\u00e9?q=\u20ac", "/caf%C3%A9?q=%E2%82%AC"},
+		{"non-ASCII host", "http://\u4f8b\u3048.jp/", "http://%E4%BE%8B%E3%81%88.jp/"},
+		{"invalid UTF-8", "/caf\xe9", "/caf%E9"},
+		{"quote and angle brackets", `/a"b<c>d`, "/a%22b%3Cc%3Ed"},
+		{"tab, CR and LF", "/a\tb\r\nSet-Cookie: x=1", "/a%09b%0D%0ASet-Cookie:%20x=1"},
+		{"NUL and DEL", "/a\x00b\x7f\x1f", "/a%00b%7F%1F"},
+		{"many escapes", strings.Repeat("\u00e9 ", 20), strings.Repeat("%C3%A9%20", 20)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c := apptest.Ctx(t, New())
+
+			c.Location(tc.location)
+			require.Equal(t, tc.want, string(c.Response().Header.Peek(HeaderLocation)))
+
+			c.Response().Header.Del(HeaderLocation)
+			require.NoError(t, c.Redirect().To(tc.location))
+			require.Equal(t, tc.want, string(c.Response().Header.Peek(HeaderLocation)))
+			require.Equal(t, StatusSeeOther, c.Response().StatusCode())
+		})
+	}
+}
+
+// The scan for what to escape reads a word at a time: every byte value is told apart at every place in a word and
+// in the bytes left over behind the last one.
+func Test_Ctx_Location_Escaped_EveryByte(t *testing.T) {
+	t.Parallel()
+	const digits = "0123456789ABCDEF"
+	for length := range 20 {
+		for at := range length {
+			for b := range 256 {
+				c := byte(b)
+				location := []byte(strings.Repeat("a", length))
+				location[at] = c
+				want := string(location)
+				if c <= ' ' || c >= 0x7f || c == '"' || c == '<' || c == '>' {
+					want = string(location[:at]) + "%" + string([]byte{digits[c>>4], digits[c&0x0f]}) + string(location[at+1:])
+				}
+				if got := escapeLocation(string(location)); got != want {
+					t.Fatalf("escapeLocation(%q) = %q, want %q", location, got, want)
+				}
+			}
+		}
+	}
+	// Two escapes in one word, and one in each of two.
+	require.Equal(t, "a%20%20b", escapeLocation("a  b"))
+	require.Equal(t, "%20aaaaaaa%20aaaaaaa%20", escapeLocation(" aaaaaaa aaaaaaa "))
+}
+
+// What is sent parses as the URL a browser makes of the Location that was given.
+func Test_Ctx_Location_Escaped_OnTheWire(t *testing.T) {
+	t.Parallel()
+	app := New()
+	app.Get("/", func(c Ctx) error { return c.Redirect().To(c.Query("to")) })
+
+	for _, tc := range []struct{ to, path, query string }{
+		{"/caf\u00e9 au lait?size=large cup", "/caf\u00e9 au lait", "size=large%20cup"},
+		{"/a\x00b\tc", "/a\x00b\tc", ""},
+		{"/plain?x=1", "/plain", "x=1"},
+	} {
+		t.Run(tc.to, func(t *testing.T) {
+			t.Parallel()
+			resp := apptest.Expect(t, app, "/?to="+url.QueryEscape(tc.to), StatusSeeOther)
+			location, err := resp.Location()
+			require.NoError(t, err)
+			require.Equal(t, tc.path, location.Path)
+			require.Equal(t, tc.query, location.RawQuery)
+		})
+	}
 }
 
 func Test_Ctx_Next(t *testing.T) {
@@ -8383,6 +8783,96 @@ func Test_Ctx_SendStatusNoBodyResponses(t *testing.T) {
 	}
 }
 
+// A 205 has no content (RFC 9110 Section 15.3.6), however the handler came to send one: fasthttp leaves the content
+// off a 1xx, 204 or 304 it writes, and writes that of a 205.
+func Test_Ctx_ResetContent_NoContent(t *testing.T) {
+	t.Parallel()
+	handlers := []struct {
+		handler Handler
+		name    string
+	}{
+		{name: "string", handler: func(c Ctx) error { return c.Status(StatusResetContent).SendString("content") }},
+		{name: "json", handler: func(c Ctx) error { return c.Status(StatusResetContent).JSON(Map{"a": 1}) }},
+		{name: "status after the body", handler: func(c Ctx) error {
+			require.NoError(t, c.SendString("content"))
+			c.Status(StatusResetContent)
+			return nil
+		}},
+		{name: "declared length", handler: func(c Ctx) error {
+			c.Set(HeaderContentLength, "7")
+			return c.Status(StatusResetContent).SendString("content")
+		}},
+		{name: "stream", handler: func(c Ctx) error { return c.Status(StatusResetContent).SendStream(strings.NewReader("content")) }},
+		{name: "sized stream", handler: func(c Ctx) error { return c.Status(StatusResetContent).SendStream(strings.NewReader("content"), 7) }},
+		{name: "stream writer", handler: func(c Ctx) error {
+			return c.Status(StatusResetContent).SendStreamWriter(func(w *bufio.Writer) { _, _ = w.WriteString("content") }) //nolint:errcheck // never runs
+		}},
+		{name: "error", handler: func(Ctx) error { return NewError(StatusResetContent, "content") }},
+	}
+	for _, ctx := range []struct {
+		app  func(...Config) *App
+		name string
+	}{{name: "default ctx", app: New}, {name: "custom ctx", app: ctxTestACustomApp}} {
+		for _, tc := range handlers {
+			t.Run(ctx.name+"/"+tc.name, func(t *testing.T) {
+				t.Parallel()
+				app := ctx.app()
+				app.Get("/", tc.handler)
+
+				resp := apptest.ExpectBody(t, app, "/", StatusResetContent, "")
+				require.Equal(t, []string{"0"}, resp.Header.Values(HeaderContentLength))
+				require.Empty(t, resp.TransferEncoding)
+
+				// The answer to HEAD announces no length the GET would not send (RFC 9110 Section 8.6).
+				resp = apptest.ExpectBody(t, app, apptest.Req(MethodHead, "/"), StatusResetContent, "")
+				require.Empty(t, resp.Header.Values(HeaderContentLength))
+				require.Empty(t, resp.TransferEncoding)
+			})
+		}
+	}
+
+	t.Run("a stream is closed unread", func(t *testing.T) {
+		t.Parallel()
+		app := New()
+		reader, writer := io.Pipe()
+		app.Get("/", func(c Ctx) error { return c.Status(StatusResetContent).SendStream(reader) })
+
+		apptest.ExpectBody(t, app, "/", StatusResetContent, "")
+		_, err := writer.Write([]byte("content"))
+		require.ErrorIs(t, err, io.ErrClosedPipe)
+	})
+
+	t.Run("any other status keeps its content", func(t *testing.T) {
+		t.Parallel()
+		app := New()
+		app.Get("/", func(c Ctx) error { return c.Status(StatusAccepted).SendString("content") })
+
+		apptest.ExpectBody(t, app, "/", StatusAccepted, "content")
+	})
+}
+
+// End writes the response itself, before the request handler would drop the content of a 205.
+func Test_Ctx_End_ResetContent(t *testing.T) {
+	t.Parallel()
+	app := New()
+	app.Get("/", func(c Ctx) error {
+		require.NoError(t, c.Status(StatusResetContent).SendString("content"))
+		return c.End()
+	})
+	ln := apptest.Serve(t, app, ListenConfig{DisableStartupMessage: true})
+
+	conn := apptest.Dial(t, ln)
+	_, err := conn.Write([]byte("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"))
+	require.NoError(t, err)
+	raw, err := io.ReadAll(conn)
+	require.NoError(t, err)
+	head, body, found := strings.Cut(string(raw), "\r\n\r\n")
+	require.True(t, found)
+	require.True(t, strings.HasPrefix(head, "HTTP/1.1 205 "), head)
+	require.Contains(t, head, "Content-Length: 0\r\n")
+	require.Empty(t, body)
+}
+
 func Test_Ctx_SendString(t *testing.T) {
 	t.Parallel()
 	c := apptest.Ctx(t, New())
@@ -8480,6 +8970,75 @@ func Test_Ctx_Set(t *testing.T) {
 	require.Equal(t, "1", string(c.Response().Header.Peek("x-1")))
 	require.Equal(t, "2", string(c.Response().Header.Peek("x-2")))
 	require.Equal(t, "1337", string(c.Response().Header.Peek("x-3")))
+}
+
+// A field name is a token (RFC 9110 Section 5.1): under any other key fasthttp writes a line that is no field line,
+// such as "X Foo: 1", or ": 1" for an empty one.
+func Test_Res_InvalidFieldName(t *testing.T) {
+	t.Parallel()
+	setters := []struct {
+		set  func(c Ctx, key string)
+		name string
+	}{
+		{name: "Set", set: func(c Ctx, key string) { c.Set(key, "value") }},
+		{name: "Add", set: func(c Ctx, key string) { c.Res().Add(key, "value") }},
+		{name: "Append", set: func(c Ctx, key string) { c.Append(key, "value") }},
+	}
+	for _, setter := range setters {
+		for _, key := range []string{
+			"", " ", "X Foo", "X-Foo ", " X-Foo", "X-Foo:", "X-Foo: bar", "X\tFoo", "X-Foo\r\nX-Injected", "X(Foo)", "X@Foo",
+			"X-Foo/1", "X\x00Foo", "X\x7fFoo", "Or\u00edgin", "Content Type", // cspell:disable-line
+		} {
+			t.Run(setter.name+"/refused/"+strconv.Quote(key), func(t *testing.T) {
+				t.Parallel()
+				for _, normalizing := range []bool{true, false} {
+					app := New(Config{DisableHeaderNormalizing: !normalizing})
+					app.Get("/", func(c Ctx) error {
+						setter.set(c, key)
+						return c.SendString("ok")
+					})
+
+					resp := apptest.ExpectBody(t, app, "/", StatusOK, "ok")
+					for name, values := range resp.Header {
+						require.NotContains(t, values, "value", "normalizing=%v: sent as %q", normalizing, name)
+					}
+				}
+			})
+		}
+		// Every spelling of a token is a field name, the bytes outside letters, digits and "-" included.
+		for _, key := range []string{"X-Foo", "x-foo", "X-FOO", "ETag", "X_Foo", "X.Foo", "X!#$%&'*+-.^_`|~0"} {
+			t.Run(setter.name+"/kept/"+key, func(t *testing.T) {
+				t.Parallel()
+				c := apptest.Ctx(t, New())
+
+				setter.set(c, key)
+				require.Equal(t, "value", string(c.Response().Header.Peek(key)))
+			})
+		}
+	}
+}
+
+// conventions:ignore parallel: swaps the package-global logger output
+func Test_Res_InvalidFieldName_Logged(t *testing.T) {
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	c := apptest.Ctx(t, New())
+
+	c.Set("X-Foo", "value")
+	c.Res().Add("x-foo", "value")
+	c.Append("X_Foo", "value")
+	require.Empty(t, logged.String())
+
+	for _, set := range []func(){
+		func() { c.Set("X Foo\r\n", "value") },
+		func() { c.Res().Add("X Foo\r\n", "value") },
+		func() { c.Append("X Foo\r\n", "value") },
+	} {
+		logged.Reset()
+		set()
+		require.Contains(t, logged.String(), `"X Foo\r\n" is not a header field name`)
+	}
 }
 
 func Test_Ctx_Set_Splitter(t *testing.T) {
@@ -10537,7 +11096,10 @@ func Test_Res_Set_MatchesHeaderSet(t *testing.T) {
 						c.Response().Header.Set("x-upstream-id", "stale")
 						var want fasthttp.ResponseHeader
 						c.Response().Header.CopyTo(&want)
-						want.Set(key, val)
+						// A key that is no field name is not set; see Test_Res_InvalidFieldName.
+						if fieldname.IsToken([]byte(key)) {
+							want.Set(key, val)
+						}
 						c.Set(key, val)
 						require.Equal(t, serverDate.ReplaceAllString(want.String(), ""),
 							serverDate.ReplaceAllString(c.Response().Header.String(), ""),

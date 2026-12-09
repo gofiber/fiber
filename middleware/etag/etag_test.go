@@ -2,16 +2,21 @@ package etag
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
+	"fmt"
 	"hash/crc32"
 	"io"
 	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
 	"testing/iotest"
+	"time"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/apptest"
@@ -338,6 +343,263 @@ func Test_ETag_IfNoneMatchOnlyForGetHead(t *testing.T) {
 				require.Empty(t, body)
 			}
 		})
+	}
+}
+
+// Test_ETag_IfMatch pins that the tag made of the response is what an If-Match is judged by, strongly and
+// ahead of If-None-Match (RFC 9110 Sections 13.1.1, 13.2.2).
+func Test_ETag_IfMatch(t *testing.T) {
+	t.Parallel()
+	const tag = `"13-1831710635"`
+	gzipped := func(c fiber.Ctx) error {
+		c.Set(fiber.HeaderContentEncoding, "gzip")
+		return etagTestHello(c)
+	}
+	const modified = "Mon, 02 Jan 2006 15:04:05 GMT"
+	dated := func(c fiber.Ctx) error {
+		c.Set(fiber.HeaderLastModified, modified)
+		return etagTestHello(c)
+	}
+	for _, tc := range []struct {
+		handler fiber.Handler
+		name    string
+		method  string
+		body    string
+		fields  []string
+		cfg     []Config
+		status  int
+	}{
+		{name: "the tag", fields: []string{fiber.HeaderIfMatch, tag}, status: 200, body: "Hello, World!"},
+		{name: "one of the tags", fields: []string{fiber.HeaderIfMatch, `"other", ` + tag}, status: 200, body: "Hello, World!"},
+		{name: "any representation", fields: []string{fiber.HeaderIfMatch, "*"}, status: 200, body: "Hello, World!"},
+		{name: "another tag", fields: []string{fiber.HeaderIfMatch, `"other"`}, status: 412},
+		{name: "a weak tag never matches", fields: []string{fiber.HeaderIfMatch, "W/" + tag}, status: 412},
+		{name: "a weak tag of the middleware never matches", cfg: []Config{{Weak: true}}, fields: []string{fiber.HeaderIfMatch, "W/" + tag}, status: 412},
+		{name: "another tag on a HEAD", method: fiber.MethodHead, fields: []string{fiber.HeaderIfMatch, `"other"`}, status: 412},
+		{name: "another tag comes before a tag that is held", fields: []string{fiber.HeaderIfMatch, `"other"`, fiber.HeaderIfNoneMatch, tag}, status: 412},
+		{name: "the tag, then a tag that is held", fields: []string{fiber.HeaderIfMatch, tag, fiber.HeaderIfNoneMatch, tag}, status: 304},
+		{name: "another tag, the content coded", handler: gzipped, fields: []string{fiber.HeaderIfMatch, `"other"`}, status: 412},
+		// Without an If-None-Match, the If-Modified-Since comes after an If-Match that holds (RFC 9110 §13.2.2).
+		{name: "the tag, then the date of the response", handler: dated, fields: []string{fiber.HeaderIfMatch, tag, fiber.HeaderIfModifiedSince, modified}, status: 304},
+		{name: "the tag, then a later date", handler: dated, fields: []string{fiber.HeaderIfMatch, tag, fiber.HeaderIfModifiedSince, "Tue, 03 Jan 2006 15:04:05 GMT"}, status: 304},
+		{name: "the tag, then the date in the RFC 850 format", handler: dated, fields: []string{fiber.HeaderIfMatch, tag, fiber.HeaderIfModifiedSince, "Monday, 02-Jan-06 15:04:05 GMT"}, status: 304},
+		{name: "the tag, then the date, on a HEAD", method: fiber.MethodHead, handler: dated, fields: []string{fiber.HeaderIfMatch, tag, fiber.HeaderIfModifiedSince, modified}, status: 304},
+		{name: "any representation, then the date", handler: dated, fields: []string{fiber.HeaderIfMatch, "*", fiber.HeaderIfModifiedSince, modified}, status: 304},
+		{name: "the tag, then an earlier date", handler: dated, fields: []string{fiber.HeaderIfMatch, tag, fiber.HeaderIfModifiedSince, "Sun, 01 Jan 2006 15:04:05 GMT"}, status: 200, body: "Hello, World!"},
+		{name: "the tag, then a date that is none", handler: dated, fields: []string{fiber.HeaderIfMatch, tag, fiber.HeaderIfModifiedSince, "yesterday"}, status: 200, body: "Hello, World!"},
+		{name: "the tag, then a date, the response without one", fields: []string{fiber.HeaderIfMatch, tag, fiber.HeaderIfModifiedSince, modified}, status: 200, body: "Hello, World!"},
+		{name: "the tag and a tag not held, then the date", handler: dated, fields: []string{fiber.HeaderIfMatch, tag, fiber.HeaderIfNoneMatch, `"other"`, fiber.HeaderIfModifiedSince, modified}, status: 200, body: "Hello, World!"},
+		{name: "another tag, then the date", handler: dated, fields: []string{fiber.HeaderIfMatch, `"other"`, fiber.HeaderIfModifiedSince, modified}, status: 412},
+		// The handler answers the date of a request without If-Match itself, so it is not judged here.
+		{name: "the date alone", handler: dated, fields: []string{fiber.HeaderIfModifiedSince, modified}, status: 200, body: "Hello, World!"},
+		// The method is performed before there is a tag to judge by, so only a GET or HEAD is refused.
+		{name: "another tag on a POST", method: fiber.MethodPost, fields: []string{fiber.HeaderIfMatch, `"other"`}, status: 200, body: "Hello, World!"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Use(New(tc.cfg...))
+			handler := tc.handler
+			if handler == nil {
+				handler = etagTestHello
+			}
+			app.All("/", handler)
+
+			req := apptest.Req(cmp.Or(tc.method, fiber.MethodGet), "/")
+			for i := 0; i < len(tc.fields); i += 2 {
+				req.Header.Set(tc.fields[i], tc.fields[i+1])
+			}
+			resp := apptest.ExpectBody(t, app, req, tc.status, tc.body)
+			require.NotEmpty(t, resp.Header.Get(fiber.HeaderETag))
+			if tc.status == fiber.StatusPreconditionFailed {
+				// Nothing of the representation is sent, so nothing describes its content.
+				require.Empty(t, resp.Header.Get(fiber.HeaderContentType))
+				require.Empty(t, resp.Header.Get(fiber.HeaderContentEncoding))
+			}
+		})
+	}
+}
+
+// Test_ETag_IfMatchOnAFile pins that a HEAD to SendFile behind the middleware is answered as the GET is (RFC 9110
+// Section 9.3.2). The file server reads no file for a HEAD, so for one whose If-Match names a tag the file is read as
+// for a GET, to have the tag made of it, and the server sends no content. A HEAD without If-Match is not read.
+func Test_ETag_IfMatchOnAFile(t *testing.T) {
+	t.Parallel()
+	const content = "Hello, file!"
+	path := filepath.Join(t.TempDir(), "f.txt")
+	require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+	modified := time.Date(2006, time.January, 2, 15, 4, 5, 0, time.UTC)
+	require.NoError(t, os.Chtimes(path, time.Time{}, modified))
+	date, tag := modified.Format(http.TimeFormat), string(Generate([]byte(content)))
+	app := fiber.New()
+	app.Use(New())
+	app.Get("/", func(c fiber.Ctx) error { return c.SendFile(path) })
+
+	im, inm, ims := fiber.HeaderIfMatch, fiber.HeaderIfNoneMatch, fiber.HeaderIfModifiedSince
+	for _, tc := range []struct {
+		name     string
+		fields   []string
+		status   int
+		tagged   bool
+		headOnly bool
+	}{
+		{name: "the tag", fields: []string{im, tag}, status: 200, tagged: true},
+		{name: "another tag", fields: []string{im, `"other"`}, status: 412, tagged: true},
+		{name: "the tag, then the date", fields: []string{im, tag, ims, date}, status: 304, tagged: true},
+		{name: "another tag, then the date", fields: []string{im, `"other"`, ims, date}, status: 412, tagged: true},
+		{name: "the tag, then a tag that is held", fields: []string{im, tag, inm, tag}, status: 304, tagged: true},
+		{name: "no condition", status: 200, headOnly: true},
+		{name: "the date alone", fields: []string{ims, date}, status: 304, headOnly: true},
+	} {
+		for _, method := range []string{fiber.MethodGet, fiber.MethodHead} {
+			if tc.headOnly && method == fiber.MethodGet {
+				continue
+			}
+			t.Run(method+" "+tc.name, func(t *testing.T) {
+				t.Parallel()
+				req := apptest.Req(method, "/")
+				for i := 0; i < len(tc.fields); i += 2 {
+					req.Header.Set(tc.fields[i], tc.fields[i+1])
+				}
+				body := ""
+				if method == fiber.MethodGet && tc.status == fiber.StatusOK {
+					body = content
+				}
+				resp := apptest.ExpectBody(t, app, req, tc.status, body)
+				if tc.tagged {
+					require.Equal(t, tag, resp.Header.Get(fiber.HeaderETag))
+				} else {
+					require.Empty(t, resp.Header.Get(fiber.HeaderETag))
+				}
+				if tc.status == fiber.StatusOK {
+					require.Equal(t, int64(len(content)), resp.ContentLength)
+				}
+			})
+		}
+	}
+}
+
+// Test_ETag_IfMatchOnAnEmptyFile pins that the middleware judges the If-Match SendFile leaves to it for a file without
+// content, of which it makes no tag, as SendFile does without the middleware: no tag the request names can match the
+// file, so the request is refused with 412 before its If-Modified-Since is looked at (RFC 9110 Section 13.1.1 and
+// Section 13.2.2), a HEAD as well, while "*" holds.
+func Test_ETag_IfMatchOnAnEmptyFile(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "empty.txt")
+	require.NoError(t, os.WriteFile(path, nil, 0o600))
+	modified := time.Date(2006, time.January, 2, 15, 4, 5, 0, time.UTC)
+	require.NoError(t, os.Chtimes(path, time.Time{}, modified))
+	date := modified.Format(http.TimeFormat)
+	app := fiber.New()
+	app.Use(New())
+	app.Get("/", func(c fiber.Ctx) error { return c.SendFile(path) })
+
+	im, ims := fiber.HeaderIfMatch, fiber.HeaderIfModifiedSince
+	for _, tc := range []struct {
+		name   string
+		fields []string
+		status int
+	}{
+		{name: "a tag", fields: []string{im, `"other"`}, status: 412},
+		{name: "a tag, then the date", fields: []string{im, `"other"`, ims, date}, status: 412},
+		{name: "the wildcard", fields: []string{im, "*"}, status: 200},
+		{name: "the wildcard, then the date", fields: []string{im, "*", ims, date}, status: 304},
+		{name: "the date alone", fields: []string{ims, date}, status: 304},
+	} {
+		for _, method := range []string{fiber.MethodGet, fiber.MethodHead} {
+			t.Run(method+" "+tc.name, func(t *testing.T) {
+				t.Parallel()
+				req := apptest.Req(method, "/")
+				for i := 0; i < len(tc.fields); i += 2 {
+					req.Header.Set(tc.fields[i], tc.fields[i+1])
+				}
+				resp := apptest.ExpectBody(t, app, req, tc.status, "")
+				require.Empty(t, resp.Header.Get(fiber.HeaderETag), "no tag is made of no content")
+			})
+		}
+	}
+}
+
+// Test_ETag_IfMatchOnAFileAHandlerChanges pins that the If-Match SendFile leaves to the middleware is judged by the
+// response a handler between them makes of the file (RFC 9110 Section 13.1.1): the tag of the content it gives a file
+// without any holds, and a response it takes the content of is refused, as a file without content is. A response
+// without content that is no file is not judged, as the middleware makes no tag of it.
+func Test_ETag_IfMatchOnAFileAHandlerChanges(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "empty.txt"), nil, 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "f.txt"), []byte("file"), 0o600))
+	app := fiber.New()
+	app.Use(New())
+	// A layout wraps every successful response, unless the request asks for the content to be taken away.
+	app.Use(func(c fiber.Ctx) error {
+		if err := c.Next(); err != nil || c.Response().StatusCode() != fiber.StatusOK {
+			return err
+		}
+		if c.Query("strip") != "" {
+			c.Response().ResetBody()
+		} else {
+			c.Response().SetBodyString("layout:" + string(c.Response().Body()))
+		}
+		return nil
+	})
+	app.Get("/file/:name", func(c fiber.Ctx) error { return c.SendFile(filepath.Join(dir, c.Params("name"))) })
+	app.Get("/none", func(c fiber.Ctx) error { return c.SendString("") })
+
+	wrapped, wrappedFile := string(Generate([]byte("layout:"))), string(Generate([]byte("layout:file")))
+	get, head := fiber.MethodGet, fiber.MethodHead
+	for _, tc := range []struct {
+		method, target, ifMatch string
+		body, tag               string // the content and the ETag the response carries
+		status                  int
+	}{
+		{method: get, target: "/file/empty.txt", ifMatch: wrapped, status: 200, body: "layout:", tag: wrapped},
+		{method: head, target: "/file/empty.txt", ifMatch: wrapped, status: 200, tag: wrapped},
+		{method: get, target: "/file/empty.txt", ifMatch: `"other"`, status: 412, tag: wrapped},
+		{method: get, target: "/file/f.txt", ifMatch: wrappedFile, status: 200, body: "layout:file", tag: wrappedFile},
+		{method: get, target: "/file/f.txt?strip=1", ifMatch: string(Generate([]byte("file"))), status: 412},
+		{method: head, target: "/file/f.txt?strip=1", ifMatch: `"other"`, status: 412},
+		{method: get, target: "/file/f.txt?strip=1", ifMatch: "*", status: 200},
+		{method: get, target: "/none?strip=1", ifMatch: `"other"`, status: 200},
+	} {
+		t.Run(tc.method+" "+tc.target+" "+tc.ifMatch, func(t *testing.T) {
+			t.Parallel()
+			req := apptest.Req(tc.method, tc.target, apptest.WithHeader(fiber.HeaderIfMatch, tc.ifMatch))
+			resp := apptest.ExpectBody(t, app, req, tc.status, tc.body)
+			require.Equal(t, tc.tag, resp.Header.Get(fiber.HeaderETag))
+		})
+	}
+}
+
+// Test_ETag_IfMatchWildcardOnSeveralLines pins that the lines of an If-Match are read as one list: an empty element
+// is skipped (RFC 9110 Section 5.6.1.2) and a wildcard sent twice counts once, whether names are normalized or not.
+func Test_ETag_IfMatchWildcardOnSeveralLines(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		body   string
+		lines  []string // the values of the If-Match lines, in order
+		status int
+	}{
+		{name: "the wildcard, then an empty line", lines: []string{"*", ""}, status: 200, body: "Hello, World!"},
+		{name: "the wildcard on two lines", lines: []string{"*", "*"}, status: 200, body: "Hello, World!"},
+		{name: "an empty line, then the wildcard", lines: []string{"", "*"}, status: 200, body: "Hello, World!"},
+		{name: "the wildcard beside another tag", lines: []string{"*", `"other"`}, status: 412},
+	} {
+		for _, disable := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, DisableHeaderNormalizing %v", tc.name, disable), func(t *testing.T) {
+				t.Parallel()
+				app := fiber.New(fiber.Config{DisableHeaderNormalizing: disable})
+				app.Use(New())
+				app.Get("/", etagTestHello)
+
+				req := apptest.Req(fiber.MethodGet, "/")
+				for _, line := range tc.lines {
+					req.Header.Add(fiber.HeaderIfMatch, line)
+				}
+				apptest.ExpectBody(t, app, req, tc.status, tc.body)
+			})
+		}
 	}
 }
 

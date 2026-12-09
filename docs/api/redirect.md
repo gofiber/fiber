@@ -18,6 +18,8 @@ Redirects to a URL built from the given path. Optionally set an HTTP [status](#s
 If unspecified, status defaults to **303 See Other**.
 :::
 
+The `Location` header is written as [`c.Location`](./ctx.md#location) writes it: control characters, spaces, non-ASCII characters and `"<>` are percent-encoded, since a URI reference holds none of them ([RFC 3986 §2](https://www.rfc-editor.org/rfc/rfc3986#section-2)), and the escapes the location already has are kept. `c.Redirect().To("/über?q=a b")` sends `Location: /%C3%BCber?q=a%20b`.
+
 ```go title="Signature"
 func (r *Redirect) To(location string) error
 ```
@@ -130,7 +132,11 @@ The check reads the referer the way a browser does — folding backslashes,
 dropping ASCII tab, CR and LF, and collapsing a leading run of slashes — so a
 value like `/\evil.com`, which a browser resolves to `//evil.com`, is not
 mistaken for a local path. A referer that is missing, cross-origin, or
-unparsable falls back to the provided URL. If there is no fallback either,
+unparsable falls back to the provided URL, and so does one that names a user or
+password before the host (`http://user:pw@example.com/`), which is not to be
+sent in a `Location`
+([RFC 9110, Section 4.2.4](https://www.rfc-editor.org/rfc/rfc9110#section-4.2.4)).
+If there is no fallback either,
 `Back` returns `fiber.ErrRedirectBackNoFallback`, an error with status 500.
 With a `300`, `301` or `308` status, which a cache may store by default, `Back` adds
 `Referer` to `Vary` on the redirect, so the cache keys it by the referer it was built from.

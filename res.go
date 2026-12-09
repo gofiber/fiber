@@ -22,10 +22,12 @@ import (
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/filestream"
 	"github.com/gofiber/fiber/v3/internal/headerlist"
+	"github.com/gofiber/fiber/v3/internal/precondition"
 	"github.com/gofiber/fiber/v3/internal/quotedstring"
 	"github.com/gofiber/fiber/v3/internal/unsent"
 	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/gofiber/utils/v2"
+	"github.com/gofiber/utils/v2/swar"
 	"github.com/valyala/bytebufferpool"
 	"github.com/valyala/fasthttp"
 )
@@ -316,7 +318,12 @@ func contentDispositionAttachment(fname string) string {
 // Server are replaced, and Transfer-Encoding and Date are ignored because fasthttp
 // writes them itself. Set-Cookie is slotted too but does append, though Cookie
 // builds that field value for you. Trailer accumulates, extending the announced set.
+// A key that is not a token is logged and not added; see Set.
 func (r *DefaultRes) Add(key, val string) {
+	if !fieldname.IsToken(utils.UnsafeBytes(key)) {
+		invalidFieldName(key)
+		return
+	}
 	r.c.fasthttp.Response.Header.Add(key, val)
 }
 
@@ -335,17 +342,29 @@ func (r *DefaultRes) Attachment(filename ...string) {
 
 // ClearCookie expires a specific cookie by key on the client side.
 // If no key is provided it expires all cookies that came with the request.
+//
+// A client keeps a cookie under its name, domain and path, and replaces it only with one of the same three
+// (RFC 6265 Section 5.3). The expiring cookie carries Path=/, the path Cookie sets when it is given none; without
+// a Path attribute it would stand for the directory of the request path (Section 5.1.4) and leave that cookie in
+// place. To expire a cookie set with another Path, or with a Domain, call Cookie with both and a past Expires.
 func (r *DefaultRes) ClearCookie(key ...string) {
 	request := &r.c.fasthttp.Request
 	response := &r.c.fasthttp.Response
+	cookie := fasthttp.AcquireCookie()
+	defer fasthttp.ReleaseCookie(cookie)
+	cookie.SetExpire(fasthttp.CookieExpireDelete)
+	cookie.SetPath("/")
 	if len(key) > 0 {
 		for i := range key {
-			response.Header.DelClientCookie(key[i])
+			response.Header.DelCookie(key[i])
+			cookie.SetKey(key[i])
+			cookie.SetSecure(cookieNameAsksSecure(key[i]))
+			response.Header.SetCookie(cookie)
 		}
 		return
 	}
-	// DelClientCookie scans every response cookie, the expired ones it added
-	// included, so one call per request cookie was quadratic.
+	// A delete per request cookie scans every response cookie, the expired ones
+	// added here included, so the names are collected first.
 	n := 0
 	for range request.Header.Cookies() {
 		n++
@@ -355,17 +374,22 @@ func (r *DefaultRes) ClearCookie(key ...string) {
 		names[utils.UnsafeString(k)] = struct{}{}
 		response.Header.DelCookieBytes(k)
 	}
-	cookie := fasthttp.AcquireCookie()
-	cookie.SetExpire(fasthttp.CookieExpireDelete)
 	for k := range request.Header.Cookies() {
 		if _, ok := names[utils.UnsafeString(k)]; !ok {
 			continue // a repeated name, already expired
 		}
 		delete(names, utils.UnsafeString(k))
 		cookie.SetKeyBytes(k)
+		cookie.SetSecure(cookieNameAsksSecure(utils.UnsafeString(k)))
 		response.Header.AddBytesV(HeaderSetCookie, cookie.Cookie())
 	}
-	fasthttp.ReleaseCookie(cookie)
+}
+
+// cookieNameAsksSecure reports whether name carries the __Secure- or __Host- prefix. A client takes a cookie of such
+// a name, the one that expires it included, only with the Secure attribute; __Host- also asks for Path=/ and no
+// Domain (RFC 6265bis Section 4.1.3). The prefixes match case-insensitively.
+func cookieNameAsksSecure(name string) bool {
+	return utils.HasPrefixFold(name, "__Secure-") || utils.HasPrefixFold(name, "__Host-")
 }
 
 // RequestCtx returns *fasthttp.RequestCtx that carries a deadline
@@ -1026,6 +1050,10 @@ func (r *DefaultRes) XML(data any) error {
 // Links joins the links followed by the property to populate the response's Link HTTP header field.
 // Like Express, it adds to a Link header that is already set, such as the preload links
 // SendEarlyHints writes, instead of replacing it.
+//
+// A link target is a URI reference between "<" and ">" (RFC 8288 Section 3), so what one cannot
+// hold is percent-encoded as Location encodes it: a ">" would otherwise end the target early and
+// leave the rest of the link to be read as its parameters.
 func (r *DefaultRes) Links(link ...string) {
 	if len(link) == 0 {
 		return
@@ -1042,7 +1070,7 @@ func (r *DefaultRes) Links(link ...string) {
 	for i := range link {
 		if i%2 == 0 {
 			bb.WriteByte('<')
-			bb.WriteString(link[i])
+			bb.WriteString(escapeLocation(link[i]))
 			bb.WriteByte('>')
 		} else {
 			bb.WriteString(`; rel="`)
@@ -1057,8 +1085,67 @@ func (r *DefaultRes) Links(link ...string) {
 }
 
 // Location sets the response Location HTTP header to the specified path parameter.
+//
+// The field value is a URI reference (RFC 9110 Section 10.2.2), which holds
+// neither a control, a space, a non-ASCII byte nor any of "<> (RFC 3986
+// Section 2). Those are percent-encoded, as a browser encodes them wherever
+// they stand in a URL; the escapes path already has are kept, so an encoded URL
+// is sent as it was given.
 func (r *DefaultRes) Location(path string) {
-	r.setCanonical(HeaderLocation, path)
+	r.setCanonical(HeaderLocation, escapeLocation(path))
+}
+
+// escapeLocation percent-encodes the bytes of location that no part of a URI
+// reference holds and that a browser encodes in every part of a URL: the C0
+// controls, the space, '"', '<', '>', DEL and the bytes outside ASCII. It
+// returns location itself when it has none.
+//
+// The other bytes RFC 3986 leaves out, a "%" that starts no escape and
+// \^`{|}, stay as they are. A browser reads them differently from one part of a
+// URL to the next, a backslash in the path of an http URL as a slash, so encoding
+// them would send it somewhere else than the same Location did before.
+func escapeLocation(location string) string {
+	i := locationEscapeIndex(location, 0)
+	if i < 0 {
+		return location
+	}
+
+	const upperHex = "0123456789ABCDEF"
+	// Room for a few escapes; a location that needs more grows once.
+	escaped := make([]byte, 0, len(location)+16)
+	start := 0
+	for i >= 0 {
+		c := location[i]
+		escaped = append(escaped, location[start:i]...)
+		escaped = append(escaped, '%', upperHex[c>>4], upperHex[c&0x0F])
+		start = i + 1
+		i = locationEscapeIndex(location, start)
+	}
+	escaped = append(escaped, location[start:]...)
+	return utils.UnsafeString(escaped)
+}
+
+// locationEscapeIndex returns the index of the first byte of s, from i on, that
+// escapeLocation encodes, or -1. It scans eight bytes at a time: every redirect
+// and every link target passes through here, and nearly all of them hold none.
+func locationEscapeIndex(s string, i int) int {
+	n := len(s)
+	for ; i+swar.WordLen <= n; i += swar.WordLen {
+		w := swar.Load8(s, i)
+		// The lanes outside 0x21 to 0x7E, which are the controls, the space, DEL and the bytes
+		// outside ASCII, and the three bytes inside it.
+		m := swar.MatchRangeMask(w, 0x21, 0x7e) ^ swar.HighBits
+		m |= swar.MatchByteMask(w, '"') | swar.MatchByteMask(w, '<') | swar.MatchByteMask(w, '>')
+		if m != 0 {
+			return i + swar.FirstLane(m)
+		}
+	}
+	for ; i < n; i++ {
+		if c := s[i]; c <= ' ' || c >= 0x7f || c == '"' || c == '<' || c == '>' {
+			return i
+		}
+	}
+	return -1
 }
 
 // OriginalURL contains the original request URL.
@@ -1378,6 +1465,7 @@ func (r *DefaultRes) SendFile(file string, config ...SendFile) error {
 		if cfg.ByteRange {
 			handler = byterange.Wrap(handler)
 		}
+		handler = precondition.Wrap(handler, !app.config.DisableHeaderNormalizing)
 		sf := &sendFileStore{
 			config:  cfg,
 			handler: handler,
@@ -1471,8 +1559,9 @@ func (r *DefaultRes) SendFile(file string, config ...SendFile) error {
 
 	// fasthttp wipes the response for a 304, and with it what was set before the call, which has to say what the
 	// 200 would: without a guard's "private, no-store" there, MaxAge below would write "max-age" in its place. The
-	// header is kept for filestream.NotModified to put back. Only If-Modified-Since leads to a 304; the file server
-	// sends no ETag.
+	// header is kept for filestream.NotModified to put back. A 304 needs an If-Modified-Since: the file server, which
+	// sends no ETag, judges the date, and precondition.Wrap judges in its place an If-None-Match beside it against
+	// the ETag set ahead.
 	var ahead *fasthttp.Response
 	if len(request.Header.Peek(HeaderIfModifiedSince)) > 0 {
 		ahead = fasthttp.AcquireResponse()
@@ -1516,6 +1605,14 @@ func (r *DefaultRes) SendFile(file string, config ...SendFile) error {
 	// The error carries no name: it is a filesystem path the error handler would send.
 	if status != StatusNotFound && fsStatus == StatusNotFound {
 		return ErrNotFound
+	}
+
+	// A file that goes out compressed to the clients that take it is selected by Accept-Encoding whatever this one
+	// got. The file server says so only on a compressed body: not on the file as stored, and not on a part of it,
+	// which it cuts from the stored file alone, though a 206 has to carry the Vary that the 200 to the same request
+	// would (RFC 9110 §15.3.7). Without it a cache hands the answer to a client that asked for another one (§12.5.5).
+	if cfg.Compress && (fsStatus == StatusOK || fsStatus == StatusPartialContent || fsStatus == StatusNotModified) {
+		r.Vary(HeaderAcceptEncoding)
 	}
 
 	// A status set before SendFile replaces the file server's 200; a 206, 304 or 416 describes the body sent.
@@ -1607,6 +1704,10 @@ func (r *DefaultRes) SendStreamWriter(streamWriter func(*bufio.Writer)) error {
 }
 
 // Set sets the response's HTTP header field to the specified key, value.
+// A field name is a token (RFC 9110 Section 5.1), so a key that is not one, such
+// as an empty key or one that holds a space, a colon or a non-ASCII byte, names
+// no field: the line fasthttp would write under it is malformed. Such a key is
+// logged and not set, as Add and Append leave it.
 func (r *DefaultRes) Set(key, val string) {
 	// Content-Type, which every error response and most handlers set, goes
 	// straight to its dedicated slot. SetCanonical ends up in the same setter,
@@ -1625,6 +1726,11 @@ func (r *DefaultRes) Set(key, val string) {
 	// Test_Res_Set_MatchesHeaderSet keeps the two paths storing it alike.
 	if fieldname.IsCanonical(key) {
 		r.setCanonical(key, val)
+		return
+	}
+	// A canonical key is a token, so only the other spellings are left to check.
+	if !fieldname.IsToken(utils.UnsafeBytes(key)) {
+		invalidFieldName(key)
 		return
 	}
 	r.c.fasthttp.Response.Header.Set(key, val)
@@ -1782,6 +1888,10 @@ func (r *DefaultRes) End() error {
 	// connection is closed below, so both are announced here.
 	if r.c.sentHead || ctx.Request.Header.IsHead() {
 		ctx.Response.SkipBody = true
+	}
+	// The request handler drops the content of a 205 only after the handler returns as well.
+	if ctx.Response.StatusCode() == StatusResetContent {
+		dropResetContent(&ctx.Response)
 	}
 	ctx.Response.SetConnectionClose()
 

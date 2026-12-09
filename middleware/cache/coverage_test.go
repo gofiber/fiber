@@ -394,7 +394,9 @@ func Test_allowsSharedCacheDirectives(t *testing.T) {
 	require.True(t, allowsSharedCacheDirectives(responseCacheControl{hasPublic: true}))
 	require.True(t, allowsSharedCacheDirectives(responseCacheControl{sMaxAgeSet: true}))
 	require.True(t, allowsSharedCacheDirectives(responseCacheControl{mustRevalidate: true}))
-	require.True(t, allowsSharedCacheDirectives(responseCacheControl{proxyRevalidate: true}))
+	// RFC 9111 Section 3.5 names the three above; proxy-revalidate alone allows nothing (Section 5.2.2.8).
+	require.False(t, allowsSharedCacheDirectives(responseCacheControl{proxyRevalidate: true}))
+	require.True(t, allowsSharedCacheDirectives(responseCacheControl{proxyRevalidate: true, hasPublic: true}))
 	require.False(t, allowsSharedCacheDirectives(responseCacheControl{}))
 }
 
@@ -404,9 +406,9 @@ func Test_allowsSharedCacheStorage(t *testing.T) {
 	require.True(t, allowsSharedCacheStorage(responseCacheControl{sMaxAgeSet: true}))
 	require.False(t, allowsSharedCacheStorage(responseCacheControl{}))
 
-	// The revalidate directives part company with allowsSharedCacheDirectives:
-	// they say when a stale entry may be reused, not that the body is
-	// impersonal, and this middleware never revalidates.
+	// must-revalidate parts company with allowsSharedCacheDirectives, which
+	// refuses proxy-revalidate too: they say when a stale entry may be reused,
+	// not that the body is impersonal, and this middleware never revalidates.
 	require.False(t, allowsSharedCacheStorage(responseCacheControl{mustRevalidate: true}))
 	require.False(t, allowsSharedCacheStorage(responseCacheControl{proxyRevalidate: true}))
 
