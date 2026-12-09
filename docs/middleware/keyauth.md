@@ -284,7 +284,7 @@ Refer to the [Extractors Guide](../guide/extractors) for details, security notes
 | Extractor       | `extractors.Extractor`                 | Extractor defines how to retrieve the key from the request. Use helper functions from the shared extractors package, e.g. `extractors.FromAuthHeader("Bearer")` or `extractors.FromCookie("access_token")`. | `extractors.FromAuthHeader("Bearer")` |
 | Realm           | `string`                                 | Realm specifies the protected area name used in the `WWW-Authenticate` header. | `"Restricted"` |
 | Challenge       | `string`                                 | Value of the `WWW-Authenticate` header when no `Authorization` scheme is present. | `ApiKey realm="Restricted"` |
-| Error           | `string`                                 | Error code appended as the `error` parameter in Bearer challenges when the request presented credentials that were malformed or failed validation. It is omitted, together with `ErrorDescription`, `ErrorURI` and `Scope`, when the request carried no credentials or used an Authorization scheme other than Bearer, as RFC 6750 asks. Must be `invalid_request`, `invalid_token`, or `insufficient_scope`, available as the constants `keyauth.ErrorInvalidRequest`, `keyauth.ErrorInvalidToken`, and `keyauth.ErrorInsufficientScope`. Any other value panics. | `""`, which sends `invalid_token` |
+| Error           | `string`                                 | Error code appended as the `error` parameter in Bearer challenges when the request presented credentials that were malformed or failed validation. It is omitted, together with `ErrorDescription`, `ErrorURI` and `Scope`, when the request carried no credentials (the extractor failed with `extractors.ErrNotFound`) or used an Authorization scheme other than Bearer, as RFC 6750 asks. Must be `invalid_request`, `invalid_token`, or `insufficient_scope`, available as the constants `keyauth.ErrorInvalidRequest`, `keyauth.ErrorInvalidToken`, and `keyauth.ErrorInsufficientScope`. Any other value panics. | `""`, which sends `invalid_token` |
 | ErrorDescription| `string`                                 | Human-readable text for the `error_description` parameter in Bearer challenges. Requires `Error`. | `""` |
 | ErrorURI        | `string`                                 | URI identifying a human-readable web page with information about the `error` in Bearer challenges. Requires `Error` and must be an absolute URI. | `""` |
 | Scope           | `string`                                 | Space-delimited list of scopes for the `scope` parameter in Bearer challenges. Each token must conform to the RFC 6750 `scope-token` syntax. Only valid with `Error` set to `insufficient_scope`, which in turn requires `Scope`. | `""` |
@@ -300,7 +300,10 @@ A request that presented a Bearer token and was refused is told why, as
 [RFC 6750 section 3](https://www.rfc-editor.org/rfc/rfc6750#section-3) asks: the
 challenge carries `error="invalid_token"` unless `Error` names another code. A
 request without credentials, with `Bearer` and no token after it, or with
-credentials in another scheme, gets the challenge without an error.
+credentials in another scheme, gets the challenge without an error. The built-in
+extractors report missing credentials with `extractors.ErrNotFound`; a custom
+`Extract` function that fails with another error for them gets the challenge
+with the error.
 
 ```http
 HTTP/1.1 401 Unauthorized
