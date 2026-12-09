@@ -8812,6 +8812,7 @@ func Test_Ctx_ResetContent_NoContent(t *testing.T) {
 				// The answer to HEAD announces no length the GET would not send (RFC 9110 Section 8.6).
 				resp = apptest.ExpectBody(t, app, apptest.Req(MethodHead, "/"), StatusResetContent, "")
 				require.Empty(t, resp.Header.Values(HeaderContentLength))
+				require.Empty(t, resp.TransferEncoding)
 			})
 		}
 	}

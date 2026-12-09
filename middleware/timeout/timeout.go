@@ -204,6 +204,7 @@ func sendTimeoutResponse(ctx fiber.Ctx, resp *fasthttp.Response, isHead bool) *f
 		if resp.StatusCode() == fiber.StatusResetContent {
 			resp.ResetBody()
 			resp.Header.Del(fiber.HeaderContentLength)
+			resp.Header.Del(fiber.HeaderTransferEncoding)
 		}
 		ctx.RequestCtx().TimeoutErrorWithResponse(resp)
 	}
