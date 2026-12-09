@@ -64,6 +64,12 @@ func (SlidingWindow) New(cfg *Config) fiber.Handler {
 		// Calculate how many hits can be made based on the current rate
 		remaining := maxRequests - e.rate(resetInSec, windowSec)
 
+		// A refusal answers 429, a failed request: SkipFailedRequests does not count it,
+		// so a client that retries is not refused for longer than one that waits.
+		if remaining < 0 && cfg.SkipFailedRequests {
+			e.currHits--
+		}
+
 		// Update storage. Garbage collect when the next window ends.
 		// |--------------------------|--------------------------|
 		//               ^            ^               ^          ^

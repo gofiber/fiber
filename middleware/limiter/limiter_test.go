@@ -979,6 +979,63 @@ func Test_Limiter_Sliding_Window_SkipFailedRequests_DecrementsPreviousWindow(t *
 	assert.NotEmpty(t, resp.Header.Get(xRateLimitReset))
 }
 
+// A refusal is a 429, so SkipFailedRequests does not count it, as express-rate-limit does; without the option it counts.
+func Test_Limiter_SkipFailedRequests_RefusalsDoNotCount(t *testing.T) {
+	t.Parallel()
+	for _, strategy := range windowStrategies {
+		for _, skip := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/skip=%t", strategy.name, skip), func(t *testing.T) {
+				t.Parallel()
+				var maxRequests atomic.Int32
+				maxRequests.Store(2)
+				app := fiber.New()
+				app.Use(New(Config{
+					MaxFunc:            func(fiber.Ctx) int { return int(maxRequests.Load()) },
+					Expiration:         time.Minute,
+					SkipFailedRequests: skip,
+					LimiterMiddleware:  strategy.handler,
+				}))
+				app.Get("/", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
+				apptest.Expect(t, app, "/", fiber.StatusOK)
+				apptest.Expect(t, app, "/", fiber.StatusOK)
+				for range 5 {
+					apptest.Expect(t, app, "/", fiber.StatusTooManyRequests)
+				}
+				// With a higher limit, only the counted hits decide: 2 with the option, 7 without.
+				maxRequests.Store(4)
+				want := fiber.StatusTooManyRequests
+				if skip {
+					want = fiber.StatusOK
+				}
+				apptest.Expect(t, app, "/", want)
+			})
+		}
+	}
+}
+
+// The sliding window weighs the previous window: with SkipFailedRequests, refusals there must not lock the next one.
+func Test_Limiter_Sliding_Window_SkipFailedRequests_RefusalsDoNotLockNextWindow(t *testing.T) {
+	t.Parallel()
+	clock := clocktest.NewClock(time.Now().Truncate(time.Second))
+	app := fiber.New()
+	app.Use(New(Config{
+		Max:                2,
+		Expiration:         10 * time.Second,
+		SkipFailedRequests: true,
+		LimiterMiddleware:  SlidingWindow{},
+		clock:              clock.Now,
+	}))
+	app.Get("/", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
+	apptest.Expect(t, app, "/", fiber.StatusOK)
+	apptest.Expect(t, app, "/", fiber.StatusOK)
+	for range 10 {
+		apptest.Expect(t, app, "/", fiber.StatusTooManyRequests)
+	}
+	// Halfway through the next window, half of the previous window's 2 hits count, so one request fits.
+	clock.Add(15 * time.Second)
+	apptest.Expect(t, app, "/", fiber.StatusOK)
+}
+
 func Test_Limiter_Fixed_Window_SkipSuccessfulRequests_DoesNotCreditNextWindow(t *testing.T) {
 	t.Parallel()
 	clock := clocktest.NewClock(time.Now().Truncate(time.Second))

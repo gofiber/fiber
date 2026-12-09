@@ -67,6 +67,12 @@ func (FixedWindow) New(cfg *Config) fiber.Handler {
 		// Set how many hits we have left
 		remaining := maxRequests - e.currHits
 
+		// A refusal answers 429, a failed request: SkipFailedRequests does not count it,
+		// so a client that retries is not refused for longer than one that waits.
+		if remaining < 0 && cfg.SkipFailedRequests {
+			e.currHits--
+		}
+
 		// Update storage
 		if setErr := manager.set(reqCtx, key, e, e.ttl(ts)); setErr != nil {
 			mu.Unlock()
