@@ -1509,6 +1509,10 @@ func Test_App_Shutdown_AnnouncesConnectionClose(t *testing.T) {
 	t.Parallel()
 	app := New()
 	started, release := make(chan struct{}), make(chan struct{})
+	// Released once the response is due, and when the test returns whatever failed before: the cleanup of
+	// apptest.Serve shuts the app down, which waits for the handler.
+	releaseHandler := sync.OnceFunc(func() { close(release) })
+	defer releaseHandler()
 	app.Get("/slow", func(c Ctx) error {
 		close(started)
 		<-release
@@ -1539,7 +1543,7 @@ func Test_App_Shutdown_AnnouncesConnectionClose(t *testing.T) {
 			probe, err := ln.Dial()
 			return err != nil || probe.Close() != nil
 		}, 5*time.Second, 5*time.Millisecond)
-		close(release)
+		releaseHandler()
 	})
 	require.True(t, resp.Close, "the response does not carry Connection: close")
 	require.NoError(t, apptest.Recv(t, stopped, 5*time.Second))
