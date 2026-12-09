@@ -888,8 +888,9 @@ resolve to the **request**; use `c.Res().Get()`, `c.Res().GetHeaders()`, `c.Res(
   run is refused with `431 Request Header Fields Too Large`. With `StreamRequestBody`, the trailer section arrives
   at the end of the body and is dropped once the body has been read; when it names more than 16 fields, reading
   the body also fails with `ErrRequestHeaderFieldsTooLarge`.
-- **Fresh()**: `If-None-Match`, `If-Modified-Since` and `Cache-Control` are read case-insensitively for the
-  same reason, so `c.Fresh()` can now return `true` where it returned `false` under `DisableHeaderNormalizing`.
+- **Fresh()**: `If-None-Match`, `If-Modified-Since` and `Cache-Control`, and the `Last-Modified` of the response,
+  are read case-insensitively for the same reason, so `c.Fresh()` can now return `true` where it returned `false`
+  under `DisableHeaderNormalizing`.
   That changes which requests are answered `304 Not Modified`.
 - **SendStatus()**: For a status that cannot carry a body — `1xx`, `204`, `205` and `304` — the response body and
   any `Content-Length` already set are now dropped.

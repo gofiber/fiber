@@ -2470,6 +2470,18 @@ func Test_Ctx_Fresh_ModifiedSince(t *testing.T) {
 	}
 }
 
+// Under DisableHeaderNormalizing, a Last-Modified set in another case than the canonical one is read, as the cache
+// replays one it stored as the handler spelled it.
+func Test_Ctx_Fresh_LastModifiedAsSpelled(t *testing.T) {
+	t.Parallel()
+	const date = "Wed, 21 Oct 2015 07:28:00 GMT"
+	c := apptest.Ctx(t, New(Config{DisableHeaderNormalizing: true}))
+	c.Request().Header.Set(HeaderIfModifiedSince, date)
+	c.Response().Header.DisableNormalizing()
+	c.Response().Header.Set("last-modified", date)
+	require.True(t, c.Fresh())
+}
+
 // Test_Ctx_Fresh_MethodGuard verifies that freshness only applies to GET and
 // HEAD requests. RFC 9110 §13.1.3 requires If-Modified-Since to be ignored for
 // other methods, and a 304 Not Modified response is only defined for GET/HEAD.

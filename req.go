@@ -662,7 +662,8 @@ func (r *DefaultReq) Fresh() bool {
 	// if-modified-since (only reached when if-none-match is absent)
 	if len(modifiedSince) > 0 {
 		response := &r.c.fasthttp.Response
-		lastModified := response.Header.Peek(HeaderLastModified)
+		// Read whatever case the name was set in under DisableHeaderNormalizing, as the cache replays a stored one.
+		lastModified := fieldname.First(&response.Header, HeaderLastModified, !r.c.app.config.DisableHeaderNormalizing)
 		if len(lastModified) == 0 {
 			return false
 		}

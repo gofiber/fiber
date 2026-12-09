@@ -808,6 +808,29 @@ func Test_CacheHitAnswersTheValidatorsOfTheRequest(t *testing.T) {
 	}
 }
 
+// Under DisableHeaderNormalizing, a stored Last-Modified that the handler spelled in lower case still answers the
+// If-Modified-Since of a hit.
+func Test_CacheHitAnswersIfModifiedSinceByLastModifiedAsSpelled(t *testing.T) {
+	t.Parallel()
+	const modified = "Mon, 02 Jan 2006 15:04:05 GMT"
+	var calls atomic.Int32
+	app := fiber.New(fiber.Config{DisableHeaderNormalizing: true})
+	app.Use(New(Config{StoreResponseHeaders: true}))
+	app.Get("/", func(c fiber.Ctx) error {
+		calls.Add(1)
+		c.Set("cache-control", "public, max-age=60")
+		c.Set("last-modified", modified)
+		return c.SendString("hello")
+	})
+
+	cacheTestAExpect(t, app, apptest.Req(fiber.MethodGet, "/"), cacheMiss)
+	got := doRequest(t, app, apptest.Req(fiber.MethodGet, "/", apptest.WithHeader(fiber.HeaderIfModifiedSince, modified)))
+	require.Equal(t, cacheHit, got.cache)
+	require.Equal(t, fiber.StatusNotModified, got.status)
+	require.Empty(t, got.body)
+	require.Equal(t, int32(1), calls.Load())
+}
+
 // An etag.New() in front of the cache judges an If-Match by the tag of the response, and a request whose If-Match
 // fails is refused with 412 before its If-None-Match or If-Modified-Since is looked at (RFC 9110 Section 13.2.2): a
 // hit then sends that middleware the stored 200 rather than a 304.
