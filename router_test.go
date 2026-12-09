@@ -2444,6 +2444,21 @@ func Test_Route_URL(t *testing.T) {
 	})
 }
 
+func Test_App_NameOnUseDoesNotRenameConcreteRoutes(t *testing.T) {
+	t.Parallel()
+	app := New()
+	app.Get("/", testEmptyHandler).Name("home")
+	app.Use(func(c Ctx) error { return c.Next() }).Name("mymw")
+
+	for _, route := range app.stack[app.methodInt(MethodGet)] {
+		if !route.use {
+			require.Equal(t, "home", route.Name)
+		} else {
+			require.Equal(t, "mymw", route.Name)
+		}
+	}
+}
+
 // newSkipApp builds an app with SkipUnmatchedRoutes enabled plus a benign
 // middleware, so requests actually exercise the lookahead fast path (which is
 // gated on the presence of middleware).
