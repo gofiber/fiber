@@ -101,8 +101,13 @@ type Config struct {
 	// Default: false
 	DisableValueRedaction bool
 
-	// customLimitReached is true when LimitReached is not the default one, so the refusal may not answer 429.
+	// customLimitReached is true when LimitReached is not the built-in one, so the refusal may not answer 429.
 	customLimitReached bool
+}
+
+// defaultLimitReached is the built-in LimitReached: it answers 429.
+func defaultLimitReached(c fiber.Ctx) error {
+	return c.SendStatus(fiber.StatusTooManyRequests)
 }
 
 // ConfigDefault is the default config
@@ -114,9 +119,7 @@ var ConfigDefault = Config{
 	KeyGenerator: func(c fiber.Ctx) string {
 		return c.IP()
 	},
-	LimitReached: func(c fiber.Ctx) error {
-		return c.SendStatus(fiber.StatusTooManyRequests)
-	},
+	LimitReached:           defaultLimitReached,
 	SkipFailedRequests:     false,
 	SkipSuccessfulRequests: false,
 	DisableHeaders:         false,
@@ -150,7 +153,7 @@ func configDefault(config ...Config) Config {
 	if cfg.LimitReached == nil {
 		cfg.LimitReached = ConfigDefault.LimitReached
 	}
-	cfg.customLimitReached = reflect.ValueOf(cfg.LimitReached).Pointer() != reflect.ValueOf(ConfigDefault.LimitReached).Pointer()
+	cfg.customLimitReached = reflect.ValueOf(cfg.LimitReached).Pointer() != reflect.ValueOf(defaultLimitReached).Pointer()
 	if cfg.LimiterMiddleware == nil {
 		cfg.LimiterMiddleware = ConfigDefault.LimiterMiddleware
 	}

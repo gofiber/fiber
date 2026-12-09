@@ -1048,6 +1048,18 @@ func Test_Limiter_SkipFailedRequests_CustomRefusalStatus(t *testing.T) {
 	}
 }
 
+// An app may replace ConfigDefault.LimitReached: the limiter compares with its built-in handler, not with that default.
+//
+// Intentionally not parallel: it changes ConfigDefault, which every other test reads.
+// conventions:ignore parallel: installs ConfigDefault.LimitReached, package-level state other tests read
+func Test_Limiter_SkipFailedRequests_ReplacedDefaultLimitReached(t *testing.T) {
+	saved := ConfigDefault.LimitReached
+	t.Cleanup(func() { ConfigDefault.LimitReached = saved })
+	ConfigDefault.LimitReached = func(c fiber.Ctx) error { return c.SendString("refused") }
+	require.True(t, configDefault(Config{}).customLimitReached)
+	require.False(t, configDefault(Config{LimitReached: saved}).customLimitReached)
+}
+
 // The sliding window weighs the previous window: with SkipFailedRequests, refusals there must not lock the next one.
 func Test_Limiter_Sliding_Window_SkipFailedRequests_RefusalsDoNotLockNextWindow(t *testing.T) {
 	t.Parallel()

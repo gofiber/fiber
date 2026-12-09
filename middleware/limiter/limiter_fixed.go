@@ -94,7 +94,7 @@ func (FixedWindow) New(cfg *Config) fiber.Handler {
 			}
 			err = cfg.reject(c, resetInSec)
 			if recount && !cfg.skipsHit(c, err) {
-				if countErr := countFixed(reqCtx, manager, mu, key, windowExpiresAt, cfg.currentSecond()); countErr != nil {
+				if countErr := countFixed(reqCtx, cfg, manager, mu, key, windowExpiresAt); countErr != nil {
 					return countErr
 				}
 			}
@@ -150,7 +150,7 @@ func (e *item) rotateFixed(ts, windowSec uint64) {
 }
 
 // countFixed counts the hit of a refusal whose response SkipFailedRequests does not skip, if its window is still open.
-func countFixed(ctx context.Context, m *manager, mu *sync.Mutex, key string, windowExpiresAt, ts uint64) error {
+func countFixed(ctx context.Context, cfg *Config, m *manager, mu *sync.Mutex, key string, windowExpiresAt uint64) error {
 	mu.Lock()
 	defer mu.Unlock()
 	e, err := m.get(ctx, key)
@@ -160,7 +160,7 @@ func countFixed(ctx context.Context, m *manager, mu *sync.Mutex, key string, win
 	if e.exp == windowExpiresAt {
 		e.currHits++
 	}
-	if err := m.set(ctx, key, e, e.ttl(ts)); err != nil {
+	if err := m.set(ctx, key, e, e.ttl(cfg.currentSecond())); err != nil {
 		return errPersist(err)
 	}
 	return nil

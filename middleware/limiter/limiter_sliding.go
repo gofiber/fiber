@@ -102,7 +102,7 @@ func (SlidingWindow) New(cfg *Config) fiber.Handler {
 			}
 			err = cfg.reject(c, resetInSec)
 			if recount && !cfg.skipsHit(c, err) {
-				if countErr := countSliding(reqCtx, manager, mu, key, windowExpiresAt, cfg.currentSecond(), windowSec); countErr != nil {
+				if countErr := countSliding(reqCtx, cfg, manager, mu, key, windowExpiresAt, windowSec); countErr != nil {
 					return countErr
 				}
 			}
@@ -155,13 +155,15 @@ func (SlidingWindow) New(cfg *Config) fiber.Handler {
 }
 
 // countSliding counts the hit of a refusal whose response SkipFailedRequests does not skip, in the window it was taken in.
-func countSliding(ctx context.Context, m *manager, mu *sync.Mutex, key string, windowExpiresAt, ts, windowSec uint64) error {
+func countSliding(ctx context.Context, cfg *Config, m *manager, mu *sync.Mutex, key string, windowExpiresAt, windowSec uint64) error {
 	mu.Lock()
 	defer mu.Unlock()
 	e, err := m.get(ctx, key)
 	if err != nil {
 		return err
 	}
+	// Read the time under the lock: another request may have rotated the entry since the refusal.
+	ts := cfg.currentSecond()
 	resetInSec := e.rotateSliding(ts, windowSec)
 	if counter := e.hitBucket(windowExpiresAt, ts, windowSec); counter != nil {
 		*counter++
