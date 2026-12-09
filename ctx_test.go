@@ -129,18 +129,18 @@ func Test_Ctx_AcceptsHelpers(t *testing.T) {
 func Test_Ctx_AcceptsHelpers_CharsetRanges(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
+		check  func(Ctx) bool
 		name   string
 		accept string
-		check  func(Ctx) bool
 		want   bool
 	}{
-		{"json", "application/json; charset=utf-8", Ctx.AcceptsJSON, true},
-		{"json-case", "application/json; CHARSET=UTF-8", Ctx.AcceptsJSON, true},
-		{"html", "text/html; charset=utf-8", Ctx.AcceptsHTML, true},
-		{"xml", "application/xml; charset=utf-8", Ctx.AcceptsXML, true},
-		{"xml-text", "text/xml; charset=utf-8", Ctx.AcceptsXML, true},
-		{"json-other-charset", "application/json; charset=iso-8859-1", Ctx.AcceptsJSON, false},
-		{"html-other-charset", "text/html; charset=iso-8859-1", Ctx.AcceptsHTML, false},
+		{Ctx.AcceptsJSON, "json", "application/json; charset=utf-8", true},
+		{Ctx.AcceptsJSON, "json-case", "application/json; CHARSET=UTF-8", true},
+		{Ctx.AcceptsHTML, "html", "text/html; charset=utf-8", true},
+		{Ctx.AcceptsXML, "xml", "application/xml; charset=utf-8", true},
+		{Ctx.AcceptsXML, "xml-text", "text/xml; charset=utf-8", true},
+		{Ctx.AcceptsJSON, "json-other-charset", "application/json; charset=iso-8859-1", false},
+		{Ctx.AcceptsHTML, "html-other-charset", "text/html; charset=iso-8859-1", false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
