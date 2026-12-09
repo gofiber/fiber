@@ -199,6 +199,12 @@ func sendTimeoutResponse(ctx fiber.Ctx, resp *fasthttp.Response, isHead bool) *f
 		resp.SkipBody = resp.SkipBody || isHead
 		// The handler given up on keeps the connection and may still write to it (c.End, a hijack).
 		resp.SetConnectionClose()
+		// fasthttp sends the copy as it is, so a 205 is left without content here, as Fiber leaves one a
+		// handler sends (RFC 9110 Section 15.3.6).
+		if resp.StatusCode() == fiber.StatusResetContent {
+			resp.ResetBody()
+			resp.Header.Del(fiber.HeaderContentLength)
+		}
 		ctx.RequestCtx().TimeoutErrorWithResponse(resp)
 	}
 	// The copy carries no body stream, and nothing else closes one OnTimeout left on resp.

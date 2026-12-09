@@ -1236,6 +1236,41 @@ func Test_Timeout_HEADResponseHasNoBody(t *testing.T) {
 	}
 }
 
+// A 205 OnTimeout answers with carries no content, as one a handler sends (RFC 9110 Section 15.3.6), and the
+// answer to HEAD announces no length the GET would not send.
+func Test_Timeout_OnTimeoutResetContent(t *testing.T) {
+	t.Parallel()
+	for method, length := range map[string][]string{fiber.MethodGet: {"0"}, fiber.MethodHead: nil} {
+		t.Run(method, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			// Held until the timeout response has been read, as in Test_Timeout_HEADResponseHasNoBody.
+			release := make(chan struct{})
+			defer close(release)
+			app.Get("/slow", New(func(fiber.Ctx) error { <-release; return nil }, Config{
+				Timeout: 20 * time.Millisecond,
+				OnTimeout: func(c fiber.Ctx) error {
+					return c.Status(fiber.StatusResetContent).SendString("timeout body")
+				},
+			}))
+
+			conn := apptest.Dial(t, apptest.Serve(t, app, fiber.ListenConfig{DisableStartupMessage: true}))
+			_, err := conn.Write([]byte(method + " /slow HTTP/1.1\r\nHost: example.com\r\n\r\n"))
+			require.NoError(t, err)
+
+			br := bufio.NewReader(conn)
+			resp, err := http.ReadResponse(br, &http.Request{Method: method})
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+			require.Equal(t, fiber.StatusResetContent, resp.StatusCode)
+			require.Equal(t, length, resp.Header.Values(fiber.HeaderContentLength))
+			rest, err := io.ReadAll(br)
+			require.NoError(t, err)
+			require.Empty(t, rest)
+		})
+	}
+}
+
 // The handler given up on keeps the connection and may still write to it (c.End, a hijack), so the timeout
 // response is the last one on it: a late write must not answer the next request.
 func Test_Timeout_ClosesConnection(t *testing.T) {
