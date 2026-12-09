@@ -189,7 +189,7 @@ func TestCacheStorageErrors(t *testing.T) {
 
 			var failures cacheTestAFailures
 			app := failures.app()
-			app.Use(New(Config{Storage: storage, Expiration: time.Second}))
+			app.Use(New(Config{Storage: storage, Expiration: time.Hour}))
 			var calls atomic.Int32
 			app.Get("/", func(c fiber.Ctx) error { calls.Add(1); return c.SendString("ok") })
 
