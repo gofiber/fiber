@@ -2,6 +2,7 @@ package limiter
 
 import (
 	"math"
+	"reflect"
 	"time"
 
 	"github.com/gofiber/fiber/v3"
@@ -99,6 +100,9 @@ type Config struct {
 	//
 	// Default: false
 	DisableValueRedaction bool
+
+	// customLimitReached is true when LimitReached is not the default one, so the refusal may not answer 429.
+	customLimitReached bool
 }
 
 // ConfigDefault is the default config
@@ -146,6 +150,7 @@ func configDefault(config ...Config) Config {
 	if cfg.LimitReached == nil {
 		cfg.LimitReached = ConfigDefault.LimitReached
 	}
+	cfg.customLimitReached = reflect.ValueOf(cfg.LimitReached).Pointer() != reflect.ValueOf(ConfigDefault.LimitReached).Pointer()
 	if cfg.LimiterMiddleware == nil {
 		cfg.LimiterMiddleware = ConfigDefault.LimiterMiddleware
 	}

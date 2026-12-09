@@ -1,7 +1,9 @@
 package limiter
 
 import (
+	"context"
 	"math"
+	"sync"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/utils/v2"
@@ -66,7 +68,8 @@ func (SlidingWindow) New(cfg *Config) fiber.Handler {
 
 		// A refusal answers 429, a failed request: SkipFailedRequests does not count it,
 		// so a client that retries is not refused for longer than one that waits.
-		if remaining < 0 && cfg.SkipFailedRequests {
+		uncounted := remaining < 0 && cfg.SkipFailedRequests
+		if uncounted {
 			e.currHits--
 		}
 
@@ -92,7 +95,18 @@ func (SlidingWindow) New(cfg *Config) fiber.Handler {
 
 		// Check if hits exceed the allowed maximum for this request
 		if remaining < 0 {
-			return cfg.reject(c, resetInSec)
+			// A custom LimitReached can replace the 429: if SkipFailedRequests does not skip its status, the hit counts.
+			recount := uncounted && cfg.customLimitReached
+			if recount && manager.copiesKeys() {
+				key = utils.CopyString(key)
+			}
+			err = cfg.reject(c, resetInSec)
+			if recount && !cfg.skipsHit(c, err) {
+				if countErr := countSliding(reqCtx, manager, mu, key, windowExpiresAt, cfg.currentSecond(), windowSec); countErr != nil {
+					return countErr
+				}
+			}
+			return err
 		}
 
 		if rereads && manager.copiesKeys() {
@@ -138,6 +152,24 @@ func (SlidingWindow) New(cfg *Config) fiber.Handler {
 
 		return err
 	}
+}
+
+// countSliding counts the hit of a refusal whose response SkipFailedRequests does not skip, in the window it was taken in.
+func countSliding(ctx context.Context, m *manager, mu *sync.Mutex, key string, windowExpiresAt, ts, windowSec uint64) error {
+	mu.Lock()
+	defer mu.Unlock()
+	e, err := m.get(ctx, key)
+	if err != nil {
+		return err
+	}
+	resetInSec := e.rotateSliding(ts, windowSec)
+	if counter := e.hitBucket(windowExpiresAt, ts, windowSec); counter != nil {
+		*counter++
+	}
+	if err := m.set(ctx, key, e, ttlDuration(resetInSec, windowSec)); err != nil {
+		return errPersist(err)
+	}
+	return nil
 }
 
 func (e *item) rotateSliding(ts, windowSec uint64) uint64 {
