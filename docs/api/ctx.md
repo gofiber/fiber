@@ -3732,7 +3732,7 @@ app.Get("/", func(c fiber.Ctx) error {
 
 Sets the response [Location](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Location) HTTP header to the specified path parameter.
 
-The field value is a URI reference ([RFC 9110 §10.2.2](https://www.rfc-editor.org/rfc/rfc9110#section-10.2.2)), which holds no control character, space or non-ASCII character and none of `"<>` ([RFC 3986 §2](https://www.rfc-editor.org/rfc/rfc3986#section-2)). `Location` percent-encodes those, as a browser does wherever they stand in a URL, so `c.Location("/café au lait")` sends `/caf%C3%A9%20au%20lait`. Escapes the path already has are kept, so a URL that is encoded already is sent as it is. The other characters a URI excludes, a `%` that starts no escape and ``\^`{|}``, are sent as given, because a browser reads them differently from one part of a URL to the next. [`Redirect().To()`](./redirect.md#to) sends its `Location` the same way.
+The field value is a URI reference ([RFC 9110 §10.2.2](https://www.rfc-editor.org/rfc/rfc9110#section-10.2.2)), which holds no control character, space or non-ASCII character and none of `"<>` ([RFC 3986 §2](https://www.rfc-editor.org/rfc/rfc3986#section-2)). `Location` percent-encodes those, as a browser does wherever they stand in a URL, so `c.Location("/über uns")` sends `/%C3%BCber%20uns`. Escapes the path already has are kept, so a URL that is encoded already is sent as it is. The other characters a URI excludes, a `%` that starts no escape and ``\^`{|}``, are sent as given, because a browser reads them differently from one part of a URL to the next. [`Redirect().To()`](./redirect.md#to) sends its `Location` the same way.
 
 ```go title="Signature"
 func (c fiber.Ctx) Location(path string)

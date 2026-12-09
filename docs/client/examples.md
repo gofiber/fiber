@@ -242,8 +242,8 @@ The jar follows RFC 6265 for storage and retrieval:
   `Path=/` to scope it host-wide.
 - A cookie path is compared with the path of a request as `fasthttp` reads
   that path, percent-decoded, and a `Path` attribute that holds an escape is
-  read the same way: a cookie set with `Path=/caf%C3%A9` is sent to
-  `/caf%C3%A9/menu`
+  read the same way: a cookie set with `Path=/%C3%BCber` is sent to
+  `/%C3%BCber/team`
   ([RFC 6265, Section 5.1.4](https://www.rfc-editor.org/rfc/rfc6265#section-5.1.4)
   matches the two as they were sent). An escaped slash reads as a slash there,
   in the attribute as in the path of a request. `CookieJar.Get` returns the
