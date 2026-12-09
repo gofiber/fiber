@@ -146,6 +146,11 @@ func Test_PageInfoPageURLs(t *testing.T) {
 		{prev, "Previous, first page returns empty", users, "", PageInfo{Page: 1, Limit: 20}},
 		{next, "Next keeps the query", filtered, filtered + "&limit=10&page=3", PageInfo{Page: 2, Limit: 10}},
 		{prev, "Previous keeps the query", filtered, filtered + "&limit=10&page=2", PageInfo{Page: 3, Limit: 10}},
+		{
+			next, "Next keeps pairs with ';' or a stray '%'", "/items?filter=a;b&q=100%",
+			"/items?filter=a%3Bb&limit=10&page=3&q=100%25",
+			PageInfo{Page: 2, Limit: 10},
+		},
 		{next, "Next does not overflow", "/items", capped, PageInfo{Page: math.MaxInt, Limit: 10}},
 		{next, "Next offset does not overflow", "/items", cappedOffset, PageInfo{Offset: math.MaxInt - 5, Limit: 10}},
 		{nextWithKeys, "Next with keys", users, users + "?p=3&per_page=10", PageInfo{Page: 2, Limit: 10}},

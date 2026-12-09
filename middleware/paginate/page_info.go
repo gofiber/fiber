@@ -10,6 +10,7 @@ import (
 	"slices"
 
 	"github.com/gofiber/utils/v2"
+	"github.com/valyala/fasthttp"
 )
 
 // ErrCursorEncode is returned when cursor values cannot be encoded.
@@ -165,7 +166,16 @@ func buildPaginationURL(baseURL, pageParam, pageValue, limitParam, limitValue st
 	if err != nil {
 		return baseURL
 	}
-	q := u.Query()
+	// Parse the query the way c.Query does: u.Query would drop a pair holding
+	// a ';' or a stray '%', which Fiber reads literally.
+	args := fasthttp.AcquireArgs()
+	defer fasthttp.ReleaseArgs(args)
+	args.Parse(u.RawQuery)
+	q := url.Values{}
+	for k, v := range args.All() {
+		// No copy needed: args is released only after u.String() has copied the result.
+		q.Add(utils.UnsafeString(k), utils.UnsafeString(v))
+	}
 	for _, key := range remove {
 		q.Del(key)
 	}
