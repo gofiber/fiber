@@ -1,7 +1,9 @@
 package limiter
 
 import (
+	"context"
 	"math"
+	"sync"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/utils/v2"
@@ -64,6 +66,13 @@ func (SlidingWindow) New(cfg *Config) fiber.Handler {
 		// Calculate how many hits can be made based on the current rate
 		remaining := maxRequests - e.rate(resetInSec, windowSec)
 
+		// A refusal answers 429, a failed request: SkipFailedRequests does not count it,
+		// so a client that retries is not refused for longer than one that waits.
+		uncounted := remaining < 0 && cfg.SkipFailedRequests
+		if uncounted {
+			e.currHits--
+		}
+
 		// Update storage. Garbage collect when the next window ends.
 		// |--------------------------|--------------------------|
 		//               ^            ^               ^          ^
@@ -86,7 +95,18 @@ func (SlidingWindow) New(cfg *Config) fiber.Handler {
 
 		// Check if hits exceed the allowed maximum for this request
 		if remaining < 0 {
-			return cfg.reject(c, resetInSec)
+			// A custom LimitReached can replace the 429: if SkipFailedRequests does not skip its status, the hit counts.
+			recount := uncounted && cfg.customLimitReached
+			if recount && manager.copiesKeys() {
+				key = utils.CopyString(key)
+			}
+			err = cfg.reject(c, resetInSec)
+			if recount && !failedRefusal(c, err) {
+				if countErr := countSliding(reqCtx, cfg, manager, mu, key, windowExpiresAt, windowSec); countErr != nil {
+					return countErr
+				}
+			}
+			return err
 		}
 
 		if rereads && manager.copiesKeys() {
@@ -132,6 +152,26 @@ func (SlidingWindow) New(cfg *Config) fiber.Handler {
 
 		return err
 	}
+}
+
+// countSliding counts the hit of a refusal whose response SkipFailedRequests does not skip, in the window it was taken in.
+func countSliding(ctx context.Context, cfg *Config, m *manager, mu *sync.Mutex, key string, windowExpiresAt, windowSec uint64) error {
+	mu.Lock()
+	defer mu.Unlock()
+	e, err := m.get(ctx, key)
+	if err != nil {
+		return err
+	}
+	// Read the time under the lock: another request may have rotated the entry since the refusal.
+	ts := cfg.currentSecond()
+	resetInSec := e.rotateSliding(ts, windowSec)
+	if counter := e.hitBucket(windowExpiresAt, ts, windowSec); counter != nil {
+		*counter++
+	}
+	if err := m.set(ctx, key, e, ttlDuration(resetInSec, windowSec)); err != nil {
+		return errPersist(err)
+	}
+	return nil
 }
 
 func (e *item) rotateSliding(ts, windowSec uint64) uint64 {

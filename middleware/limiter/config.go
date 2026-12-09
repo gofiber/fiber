@@ -2,6 +2,7 @@ package limiter
 
 import (
 	"math"
+	"reflect"
 	"time"
 
 	"github.com/gofiber/fiber/v3"
@@ -79,6 +80,7 @@ type Config struct {
 
 	// When set to true, requests with StatusCode >= 400 won't be counted.
 	// A handler error that is not a *fiber.Error counts as a 500 unless it set an error status.
+	// A refusal counts by the status LimitReached answers with: the default 429 does not count.
 	//
 	// Default: false
 	SkipFailedRequests bool
@@ -99,6 +101,14 @@ type Config struct {
 	//
 	// Default: false
 	DisableValueRedaction bool
+
+	// customLimitReached is true when LimitReached is not the built-in one, so the refusal may not answer 429.
+	customLimitReached bool
+}
+
+// defaultLimitReached is the built-in LimitReached: it answers 429.
+func defaultLimitReached(c fiber.Ctx) error {
+	return c.SendStatus(fiber.StatusTooManyRequests)
 }
 
 // ConfigDefault is the default config
@@ -110,9 +120,7 @@ var ConfigDefault = Config{
 	KeyGenerator: func(c fiber.Ctx) string {
 		return c.IP()
 	},
-	LimitReached: func(c fiber.Ctx) error {
-		return c.SendStatus(fiber.StatusTooManyRequests)
-	},
+	LimitReached:           defaultLimitReached,
 	SkipFailedRequests:     false,
 	SkipSuccessfulRequests: false,
 	DisableHeaders:         false,
@@ -146,6 +154,7 @@ func configDefault(config ...Config) Config {
 	if cfg.LimitReached == nil {
 		cfg.LimitReached = ConfigDefault.LimitReached
 	}
+	cfg.customLimitReached = reflect.ValueOf(cfg.LimitReached).Pointer() != reflect.ValueOf(defaultLimitReached).Pointer()
 	if cfg.LimiterMiddleware == nil {
 		cfg.LimiterMiddleware = ConfigDefault.LimiterMiddleware
 	}
