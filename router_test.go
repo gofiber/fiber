@@ -2952,6 +2952,32 @@ func Test_App_SkipUnmatchedRoutes_ErrorSentinels(t *testing.T) {
 	require.ErrorIs(t, got, ErrMethodNotAllowed)
 }
 
+// An error handler that answers a skipped 404 or 405 with a 205 sends no content, as one called after the handlers.
+func Test_App_SkipUnmatchedRoutes_ResetContent(t *testing.T) {
+	t.Parallel()
+	for _, ctx := range []struct {
+		app  func(...Config) *App
+		name string
+	}{{name: "default ctx", app: New}, {name: "custom ctx", app: newCustomApp}} {
+		t.Run(ctx.name, func(t *testing.T) {
+			t.Parallel()
+			app := ctx.app(Config{
+				SkipUnmatchedRoutes: true,
+				ErrorHandler: func(c Ctx, _ error) error {
+					return c.Status(StatusResetContent).SendString("reset by the error handler")
+				},
+			})
+			app.Use(func(c Ctx) error { return c.Next() })
+			app.Get("/ok", func(c Ctx) error { return c.SendString("ok") })
+
+			for _, req := range []*http.Request{apptest.Req(MethodGet, "/nope"), apptest.Req(MethodPost, "/ok")} {
+				resp := apptest.ExpectBody(t, app, req, StatusResetContent, "")
+				require.Equal(t, []string{"0"}, resp.Header.Values(HeaderContentLength))
+			}
+		})
+	}
+}
+
 func Benchmark_SkipUnmatchedRoutes(b *testing.B) {
 	scenarios := []struct {
 		name        string
