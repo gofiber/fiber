@@ -121,6 +121,37 @@ func Test_Ctx_AcceptsHelpers(t *testing.T) {
 	require.True(t, c.AcceptsEventStream())
 }
 
+// A client that asks for a type with "; charset=utf-8" still allows that type:
+// the server answers JSON, HTML and XML with charset=utf-8, so the helpers
+// must not report the type as unacceptable. (#4977 fixed the same mismatch
+// in AutoFormat by offering the charset-carrying types; the helpers still
+// offer only the bare types.)
+func Test_Ctx_AcceptsHelpers_CharsetRanges(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		check  func(Ctx) bool
+		name   string
+		accept string
+		want   bool
+	}{
+		{Ctx.AcceptsJSON, "json", "application/json; charset=utf-8", true},
+		{Ctx.AcceptsJSON, "json-case", "application/json; CHARSET=UTF-8", true},
+		{Ctx.AcceptsHTML, "html", "text/html; charset=utf-8", true},
+		{Ctx.AcceptsXML, "xml", "application/xml; charset=utf-8", true},
+		{Ctx.AcceptsXML, "xml-text", "text/xml; charset=utf-8", true},
+		{Ctx.AcceptsJSON, "json-other-charset", "application/json; charset=iso-8859-1", false},
+		{Ctx.AcceptsHTML, "html-other-charset", "text/html; charset=iso-8859-1", false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c := apptest.Ctx(t, New())
+			c.Request().Header.Set(HeaderAccept, tc.accept)
+			require.Equal(t, tc.want, tc.check(c))
+		})
+	}
+}
+
 func Test_Ctx_ContentTypeHelpers(t *testing.T) {
 	t.Parallel()
 	c := apptest.Ctx(t, New())
