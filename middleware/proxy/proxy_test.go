@@ -1757,9 +1757,9 @@ func Test_Proxy_DoRedirects_ForwardingLinesKeepReceivedOrder(t *testing.T) {
 }
 
 // Test_Proxy_RepeatedLinesKeepReceivedOrder checks that the lines of any field a client sent on several lines reach
-// the upstream in the order they were received, which a proxy must not change (RFC 9110 Section 5.3): fasthttp moves
-// the last line into the slot of each line the proxy removes. A line the application added follows the received
-// ones, and a request that repeats more lines than the order is kept for is forwarded all the same.
+// the upstream in the order they were received, which a proxy must not change (RFC 9110 Section 5.3), also once the
+// proxy has removed lines between them. A line the application added follows the received ones, and a request that
+// repeats more lines than the forwarding lines are ordered for is forwarded all the same.
 func Test_Proxy_RepeatedLinesKeepReceivedOrder(t *testing.T) {
 	t.Parallel()
 	_, addr := createProxyTestServerIPv4(t, func(c fiber.Ctx) error {
@@ -1784,7 +1784,7 @@ func Test_Proxy_RepeatedLinesKeepReceivedOrder(t *testing.T) {
 			app := fiber.New()
 			app.Use(tc.build(addr))
 			require.Equal(t, want, sendRaw(t, app, rawGet+lines+"\r\n"))
-			// What a browser sends ahead of its other lines moves the last of them to the front.
+			// What a browser sends ahead of its other lines is removed without moving them.
 			browser := "Connection: keep-alive\r\nVia: 1.0 a\r\nVia: 1.1 b\r\n"
 			require.Equal(t, "Via=1.0 a,Via=1.1 b", sendRaw(t, app, rawGet+browser+"\r\n"))
 			many := "Connection: keep-alive\r\n" + items + "Via: 1.0 a\r\n"
@@ -1937,7 +1937,7 @@ func Test_Proxy_ForwardingOrderInOrderDoesNotAllocate(t *testing.T) {
 	strip := testing.AllocsPerRun(100, func() { stripHopByHopRequestHeaders(req, true) })
 	both := testing.AllocsPerRun(100, func() {
 		stripHopByHopRequestHeaders(req, true)
-		if !keepReceivedOrder(req) {
+		if !keepForwardingOrder(req) {
 			t.Fatal("refused")
 		}
 	})

@@ -97,7 +97,7 @@ func followRedirects(cli *fasthttp.Client, req *fasthttp.Request, resp *fasthttp
 			if crossOrigin && !crosshost.StripWithin(&hop.Header, crosshost.NewHeaderNames(policy.RedirectSensitiveHeaders), maxConnectionOptions) {
 				return fiber.ErrRequestHeaderFieldsTooLarge
 			}
-			if !keepReceivedOrder(hop) {
+			if !keepForwardingOrder(hop) {
 				return fiber.ErrRequestHeaderFieldsTooLarge
 			}
 		}
@@ -143,8 +143,6 @@ func (k *hopCaching) apply(h *fasthttp.ResponseHeader) {
 	if len(k.directives) == 0 && len(k.vary) == 0 {
 		return
 	}
-	// A Del below moves the last line into the freed slot, as the strip's do: see sanitizeUpstreamResponse.
-	stored := fieldname.RepeatedLines(h)
 	canonical := fieldname.Canonical(h)
 	cacheControl := string(headerlist.Join(fieldname.Lines(h, fiber.HeaderCacheControl, canonical)))
 	updated := cacheControl
@@ -168,7 +166,6 @@ func (k *hopCaching) apply(h *fasthttp.ResponseHeader) {
 		fieldname.Del(h, fiber.HeaderVary, canonical)
 		h.Set(fiber.HeaderVary, vary)
 	}
-	fieldname.KeepStoredOrder(h, stored)
 }
 
 // holdsDirective reports whether cacheControl holds name as a bare directive. A comma or a directive inside a

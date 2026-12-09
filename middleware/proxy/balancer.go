@@ -179,8 +179,8 @@ func Balancer(config ...Config) fiber.Handler {
 				return err
 			}
 		}
-		// Last: a Del in ModifyRequest can move a line as the strip's can.
-		if !keepReceivedOrder(req) {
+		// Last: a Del in ModifyRequest can move a forwarding line as the strip's can.
+		if !keepForwardingOrder(req) {
 			return fiber.ErrRequestHeaderFieldsTooLarge
 		}
 
