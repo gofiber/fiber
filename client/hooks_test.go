@@ -467,7 +467,7 @@ func Test_Parser_Request_Header(t *testing.T) {
 
 		require.NoError(t, parserRequestHeader(client, req))
 		require.Contains(t, string(req.RawRequest.Header.MultipartFormBoundary()), "FiberFormBoundary")
-		require.Contains(t, string(req.RawRequest.Header.ContentType()), multipartFormData)
+		require.Contains(t, string(req.RawRequest.Header.ContentType()), "multipart/form-data")
 	})
 
 	t.Run("a referer that is no longer set does not linger on a resend", func(t *testing.T) {
@@ -495,7 +495,7 @@ func Test_Parser_Request_Header(t *testing.T) {
 		require.Equal(t, "Bearer first", string(req.RawRequest.Header.Peek("Authorization")))
 		require.Len(t, req.RawRequest.Header.PeekAll("X-Api-Key"), 2)
 
-		req.dropClientHeaders()
+		req.dropSentHeaders()
 		require.NoError(t, parserRequestHeader(second, req))
 		require.Empty(t, req.RawRequest.Header.Peek("Authorization"))
 		require.Empty(t, req.RawRequest.Header.PeekAll("X-Api-Key"))
@@ -503,7 +503,7 @@ func Test_Parser_Request_Header(t *testing.T) {
 		require.Equal(t, "kept", string(req.RawRequest.Header.Peek("X-Own")))
 		require.Equal(t, "kept", string(req.RawRequest.Header.Peek("X-Raw")))
 
-		req.dropClientHeaders()
+		req.dropSentHeaders()
 		require.NoError(t, parserRequestHeader(first, req))
 		require.Equal(t, "Bearer first", string(req.RawRequest.Header.Peek("Authorization")))
 		require.Empty(t, req.RawRequest.Header.Peek("X-Second"))
@@ -532,7 +532,7 @@ func Test_Parser_Request_Header(t *testing.T) {
 		require.Equal(t, "internal.example", string(req.RawRequest.Header.Host()))
 
 		client.Reset()
-		req.dropClientHeaders()
+		req.dropSentHeaders()
 		require.NoError(t, parserRequestHeader(client, req))
 		require.Empty(t, req.RawRequest.Header.Peek("Authorization"))
 		require.Empty(t, req.RawRequest.Header.Host())

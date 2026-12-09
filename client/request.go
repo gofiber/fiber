@@ -56,13 +56,14 @@ type Request struct {
 
 	formData FormData
 
-	RawRequest *fasthttp.Request
-	url        string
-	method     string
-	userAgent  string
-	boundary   string
-	referer    string
-	files      []*File
+	RawRequest           *fasthttp.Request
+	url                  string
+	method               string
+	userAgent            string
+	boundary             string
+	referer              string
+	generatedContentType string
+	files                []*File
 	// clientHeaderKeys are the headers the last send copied from its client, removed by the next one.
 	clientHeaderKeys [][]byte
 
@@ -418,12 +419,20 @@ func (r *Request) ResetPathParams() *Request {
 	return r
 }
 
-// dropClientHeaders removes the headers the previous send took from its client, which may be another one or
-// reset since. It runs before the request hooks, so a header a hook sets under such a key is kept.
-func (r *Request) dropClientHeaders() {
+// dropSentHeaders removes headers copied from the client or generated for the previous body.
+// Run before user hooks so they can set those headers for the current send.
+func (r *Request) dropSentHeaders() {
+	header := &r.RawRequest.Header
 	for _, key := range r.clientHeaderKeys {
-		r.RawRequest.Header.DelBytes(key)
+		header.DelBytes(key)
 	}
+	if r.generatedContentType != "" && string(header.ContentType()) == r.generatedContentType {
+		header.Del(fiber.HeaderContentType)
+	}
+	if r.generatedContentType == applicationJSON && string(header.Peek(headerAccept)) == applicationJSON {
+		header.Del(headerAccept)
+	}
+	r.generatedContentType = ""
 }
 
 // SetJSON sets the request body to a JSON-encoded value.
@@ -733,6 +742,7 @@ func (r *Request) Reset() {
 	r.boundary = boundary
 	r.isPathNormalizingDisabled = false
 	r.clientHeaderKeys = r.clientHeaderKeys[:0]
+	r.generatedContentType = ""
 
 	files := r.files
 	r.files = r.files[:0]

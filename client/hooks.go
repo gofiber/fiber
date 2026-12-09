@@ -29,12 +29,11 @@ var fileBufPool = sync.Pool{
 }
 
 const (
-	headerAccept      = "Accept"
-	applicationJSON   = "application/json"
-	applicationCBOR   = "application/cbor"
-	applicationXML    = "application/xml"
-	applicationForm   = "application/x-www-form-urlencoded"
-	multipartFormData = "multipart/form-data"
+	headerAccept    = "Accept"
+	applicationJSON = "application/json"
+	applicationCBOR = "application/cbor"
+	applicationXML  = "application/xml"
+	applicationForm = "application/x-www-form-urlencoded"
 
 	letterBytes = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 )
@@ -453,19 +452,19 @@ func parserRequestHeader(c *Client, req *Request) error {
 		req.RawRequest.Header.AddBytesKV(key, value)
 	}
 
-	// Set Content-Type and Accept headers based on the request body type.
+	// Track generated headers so they can be cleared before the next send.
+	var contentType string
 	switch req.bodyType {
 	case jsonBody:
-		req.RawRequest.Header.SetContentType(applicationJSON)
+		contentType = applicationJSON
 		req.RawRequest.Header.Set(headerAccept, applicationJSON)
 	case xmlBody:
-		req.RawRequest.Header.SetContentType(applicationXML)
+		contentType = applicationXML
 	case cborBody:
-		req.RawRequest.Header.SetContentType(applicationCBOR)
+		contentType = applicationCBOR
 	case formBody:
-		req.RawRequest.Header.SetContentType(applicationForm)
+		contentType = applicationForm
 	case filesBody:
-		req.RawRequest.Header.SetContentType(multipartFormData)
 		// If boundary is default, append a random string to it.
 		if req.boundary == boundary {
 			randStr, err := unsafeRandString(16)
@@ -475,8 +474,14 @@ func parserRequestHeader(c *Client, req *Request) error {
 			req.boundary += randStr
 		}
 		req.RawRequest.Header.SetMultipartFormBoundary(req.boundary)
+		// Copy the full value. The header's buffer can change before a resend.
+		req.generatedContentType = string(req.RawRequest.Header.ContentType())
 	default:
 		// noBody or rawBody do not require special handling here.
+	}
+	if contentType != "" {
+		req.RawRequest.Header.SetContentType(contentType)
+		req.generatedContentType = contentType
 	}
 
 	// Set User-Agent header.
