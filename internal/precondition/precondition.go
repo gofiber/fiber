@@ -13,7 +13,8 @@
 // A client that holds one, from the etag middleware or from a handler that set
 // an ETag ahead of SendFile, sends both fields, and was answered 304 by the
 // date even though its tag no longer named the file: a file replaced with its
-// modification time kept, as a deploy from an archive does, stayed stale.
+// modification time kept, as a deploy from an archive does, stayed stale. A
+// tag set ahead is judged in place of the date, and a match is answered 304.
 //
 // The date those conditions are judged by is kept from lying in the future, see
 // capLastModified, and an If-Modified-Since that does is no condition, see
@@ -292,7 +293,7 @@ func modifiedAfter(resp *fasthttp.Response, date time.Time) bool {
 }
 
 // serveIfNoneMatch runs handler without the If-Modified-Since field of a request that carries If-None-Match, or
-// whose date lies in the future.
+// whose date lies in the future, and answers 304 when the If-None-Match names the tag set ahead.
 func serveIfNoneMatch(ctx *fasthttp.RequestCtx, handler fasthttp.RequestHandler, canonical bool) { //nolint:revive // flag-parameter: see Wrap
 	header := &ctx.Request.Header
 	// The file server reads the canonical name only, so that is the field to keep from it.
@@ -308,6 +309,15 @@ func serveIfNoneMatch(ctx *fasthttp.RequestCtx, handler fasthttp.RequestHandler,
 	header.Del(fasthttp.HeaderIfModifiedSince)
 	defer header.SetBytesV(fasthttp.HeaderIfModifiedSince, original)
 	handler(ctx)
+	// In place of the date, the tag set ahead is judged: it is the only one there is (§13.1.2).
+	if status := ctx.Response.StatusCode(); status == fasthttp.StatusOK || status == fasthttp.StatusPartialContent {
+		tag := fieldname.First(&ctx.Response.Header, fasthttp.HeaderETag, false)
+		noneMatch := headerlist.Join(fieldname.Lines(header, fasthttp.HeaderIfNoneMatch, canonical))
+		if len(tag) > 0 && etag.AnyMatch(utils.UnsafeString(noneMatch), utils.UnsafeString(tag)) {
+			// The 304 the file server gives, which SendFile and static complete with the fields set ahead.
+			ctx.NotModified()
+		}
+	}
 }
 
 // partial names the fields that make the file server answer with something other than the whole file.

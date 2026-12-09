@@ -7312,6 +7312,13 @@ func Test_SendFile_IfNoneMatchBeforeIfModifiedSince(t *testing.T) {
 			resp := apptest.ExpectBody(t, app, request(tc.tag, `"v1"`, HeaderIfModifiedSince, since), StatusOK, byteRangeContent)
 			require.Equal(t, `"v2"`, resp.Header.Get(HeaderETag))
 			require.Equal(t, since, after, "the handler reads the request as it arrived")
+
+			// The tag set ahead is judged in place of the date.
+			for _, method := range []string{MethodGet, MethodHead} {
+				req := request(tc.tag, `"v2"`, HeaderIfModifiedSince, since)
+				req.Method = method
+				require.Equal(t, `"v2"`, apptest.Expect(t, app, req, StatusNotModified).Header.Get(HeaderETag), method)
+			}
 		})
 	}
 }

@@ -962,8 +962,8 @@ resolve to the **request**; use `c.Res().Get()`, `c.Res().GetHeaders()`, `c.Res(
   and went by the date alone, so behind the [etag](./middleware/etag.md) middleware, or a handler that sets an `ETag`
   ahead of `SendFile`, a client whose tag no longer named the file still got `304 Not Modified`: a file replaced with
   its modification time kept, as a deploy from an archive leaves it, stayed stale in every browser that had it. The
-  file is now sent, and the etag middleware answers `304` when the tag still matches. A request with only
-  `If-Modified-Since` is answered as before.
+  file is now sent, and the etag middleware answers `304` when the tag still matches; an `ETag` set ahead is judged in
+  place of the date. A request with only `If-Modified-Since` is answered as before.
 - **SendFile() and the static middleware, with `If-Match` or `If-Unmodified-Since`**: A `GET` or `HEAD` whose
   condition does not hold is answered `412 Precondition Failed` in place of the file
   ([RFC 9110, Section 13.1.1](https://www.rfc-editor.org/rfc/rfc9110#section-13.1.1) and

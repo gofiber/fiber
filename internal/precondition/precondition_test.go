@@ -76,6 +76,58 @@ func Test_Wrap(t *testing.T) {
 	}
 }
 
+// The If-None-Match of a request that also carries a date is judged against the tag set ahead (RFC 9110 §13.1.2).
+func Test_Wrap_IfNoneMatchJudgesTagSetAhead(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name      string
+		ahead     string   // the ETag set ahead of the file server
+		lines     []string // the If-None-Match lines, sent with an If-Modified-Since that holds
+		want      int
+		ranged    bool
+		missing   bool
+		lowerCase bool
+	}{
+		{name: "tag set ahead", ahead: `"a"`, lines: []string{`"a"`}, want: fasthttp.StatusNotModified},
+		{name: "weak, in a list", ahead: `"a"`, lines: []string{`"b", W/"a"`}, want: fasthttp.StatusNotModified},
+		{name: "on a later line", ahead: `"a"`, lines: []string{`"b"`, `"a"`}, want: fasthttp.StatusNotModified},
+		{name: "wildcard", ahead: `"a"`, lines: []string{"*"}, want: fasthttp.StatusNotModified},
+		{name: "range", ahead: `"a"`, lines: []string{`"a"`}, ranged: true, want: fasthttp.StatusNotModified},
+		{name: "peer spelling", ahead: `"a"`, lines: []string{`"a"`}, lowerCase: true, want: fasthttp.StatusNotModified},
+		{name: "another tag", ahead: `"a"`, lines: []string{`"b"`}, want: fasthttp.StatusOK},
+		{name: "no tag set ahead", lines: []string{`"a"`}, want: fasthttp.StatusOK},
+		{name: "missing file", ahead: `"a"`, lines: []string{`"a"`}, missing: true, want: fasthttp.StatusNotFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := &fasthttp.RequestCtx{}
+			name := fasthttp.HeaderIfNoneMatch
+			if tc.lowerCase {
+				ctx.Request.Header.DisableNormalizing()
+				name = "if-none-match"
+			}
+			for _, line := range tc.lines {
+				addLines(ctx, name, line)
+			}
+			addLines(ctx, fasthttp.HeaderIfModifiedSince, modified)
+			if tc.ranged {
+				addLines(ctx, fasthttp.HeaderRange, "bytes=0-3")
+			}
+			if tc.ahead != "" {
+				ctx.Response.Header.Set(fasthttp.HeaderETag, tc.ahead)
+			}
+
+			Wrap((&fileServer{missing: tc.missing}).serve, !tc.lowerCase)(ctx)
+
+			require.Equal(t, tc.want, ctx.Response.StatusCode())
+			if tc.want == fasthttp.StatusNotModified {
+				require.Empty(t, ctx.Response.Body())
+				require.Equal(t, tc.ahead, string(ctx.Response.Header.Peek(fasthttp.HeaderETag)))
+			}
+		})
+	}
+}
+
 func Test_Wrap_RestoresDateAfterPanic(t *testing.T) {
 	t.Parallel()
 	ctx := addLines(&fasthttp.RequestCtx{}, fasthttp.HeaderIfNoneMatch, `"a"`, fasthttp.HeaderIfModifiedSince, modified)
