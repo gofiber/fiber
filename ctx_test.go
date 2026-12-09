@@ -7407,8 +7407,12 @@ func Test_SendFile_CompressVaries(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
+			// Without the file cache, which keeps the file open after the response, and Windows cannot remove the
+			// temporary directory of a file that is still open.
+			config := tc.config
+			config.CacheDuration = -1
 			app := New()
-			app.Get("/", func(c Ctx) error { return c.SendFile(fixture, tc.config) })
+			app.Get("/", func(c Ctx) error { return c.SendFile(fixture, config) })
 
 			req := apptest.Req(MethodGet, "/")
 			for i := 0; i < len(tc.fields); i += 2 {
