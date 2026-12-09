@@ -834,16 +834,19 @@ func Test_CacheHitAnswersIfModifiedSinceByLastModifiedAsSpelled(t *testing.T) {
 // An etag.New() in front of the cache judges an If-Match by the tag of the response, and a request whose If-Match
 // fails is refused with 412 before its If-None-Match or If-Modified-Since is looked at (RFC 9110 Section 13.2.2): a
 // hit then sends that middleware the stored 200 rather than a 304. Once the If-Match holds, that middleware answers
-// the other two.
+// the other two. It makes no tag of a response with an ETag of its own, which is answered as without it: the cache
+// answers the other two and leaves the If-Match alone (RFC 9111 Section 4.3.2).
 func Test_Cache_HitLeavesIfMatchToETag(t *testing.T) {
 	t.Parallel()
 	const modified = "Mon, 02 Jan 2006 15:04:05 GMT"
+	const ownTag = `"v1"`
 	tag := string(etag.Generate([]byte("hello")))
 	for _, tc := range []struct {
 		name   string
 		body   string
 		fields []string
 		want   int
+		own    bool
 	}{
 		{
 			name:   "another tag beside any tag",
@@ -861,6 +864,22 @@ func Test_Cache_HitLeavesIfMatchToETag(t *testing.T) {
 		},
 		{name: "any tag", fields: []string{fiber.HeaderIfNoneMatch, "*"}, want: fiber.StatusNotModified},
 		{name: "the stored date", fields: []string{fiber.HeaderIfModifiedSince, modified}, want: fiber.StatusNotModified},
+		{
+			name: "its own tag beside its own tag", own: true,
+			fields: []string{fiber.HeaderIfMatch, ownTag, fiber.HeaderIfNoneMatch, ownTag}, want: fiber.StatusNotModified,
+		},
+		{
+			name: "its own tag beside the stored date", own: true,
+			fields: []string{fiber.HeaderIfMatch, ownTag, fiber.HeaderIfModifiedSince, modified}, want: fiber.StatusNotModified,
+		},
+		{
+			name: "another tag than its own beside the stored date", own: true,
+			fields: []string{fiber.HeaderIfMatch, `"other"`, fiber.HeaderIfModifiedSince, modified}, want: fiber.StatusNotModified,
+		},
+		{
+			name: "another tag than its own", own: true,
+			fields: []string{fiber.HeaderIfMatch, `"other"`}, want: fiber.StatusOK, body: "hello",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -871,6 +890,9 @@ func Test_Cache_HitLeavesIfMatchToETag(t *testing.T) {
 			app.Get("/", func(c fiber.Ctx) error {
 				calls.Add(1)
 				c.Set(fiber.HeaderLastModified, modified)
+				if tc.own {
+					c.Set(fiber.HeaderETag, ownTag)
+				}
 				return c.SendString("hello")
 			})
 
@@ -883,6 +905,9 @@ func Test_Cache_HitLeavesIfMatchToETag(t *testing.T) {
 			require.Equal(t, tc.want, got.status)
 			require.Equal(t, tc.body, got.body)
 			require.Equal(t, int32(1), calls.Load(), "answered from the cache")
+			if tc.own {
+				require.Equal(t, ownTag, got.header.Get(fiber.HeaderETag), "the tag of its own, left alone")
+			}
 		})
 	}
 }
