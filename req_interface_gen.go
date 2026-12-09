@@ -117,10 +117,15 @@ type Req interface {
 	// IsMultipart reports whether the Content-Type header is multipart form data.
 	IsMultipart() bool
 	// AcceptsJSON reports whether the Accept header allows JSON.
+	// The charset-carrying offer is included because the server answers JSON
+	// with charset=utf-8; a range such as "application/json; charset=utf-8"
+	// only matches an offer that carries that parameter.
 	AcceptsJSON() bool
 	// AcceptsHTML reports whether the Accept header allows HTML.
+	// The charset-carrying offer is included for the same reason as AcceptsJSON.
 	AcceptsHTML() bool
 	// AcceptsXML reports whether the Accept header allows XML.
+	// The charset-carrying offers are included for the same reason as AcceptsJSON.
 	AcceptsXML() bool
 	// AcceptsEventStream reports whether the Accept header allows text/event-stream.
 	AcceptsEventStream() bool

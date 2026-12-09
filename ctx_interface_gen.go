@@ -383,10 +383,15 @@ type Ctx interface {
 	// IsMultipart reports whether the Content-Type header is multipart form data.
 	IsMultipart() bool
 	// AcceptsJSON reports whether the Accept header allows JSON.
+	// The charset-carrying offer is included because the server answers JSON
+	// with charset=utf-8; a range such as "application/json; charset=utf-8"
+	// only matches an offer that carries that parameter.
 	AcceptsJSON() bool
 	// AcceptsHTML reports whether the Accept header allows HTML.
+	// The charset-carrying offer is included for the same reason as AcceptsJSON.
 	AcceptsHTML() bool
 	// AcceptsXML reports whether the Accept header allows XML.
+	// The charset-carrying offers are included for the same reason as AcceptsJSON.
 	AcceptsXML() bool
 	// AcceptsEventStream reports whether the Accept header allows text/event-stream.
 	AcceptsEventStream() bool
@@ -632,6 +637,13 @@ type Ctx interface {
 	// Members are compared byte-exactly, because some lists (Link, Cache-Control)
 	// are not all field names. For Vary field names, use Vary, which folds case.
 	Append(field string, values ...string)
+	// storedUnderOtherSpelling reports whether the field line Append or Vary read
+	// for key (existing) is stored under a spelling other than the one Set writes,
+	// as a lower-case name kept by DisableHeaderNormalizing is. Set only rewrites
+	// the first line stored under key's own spelling, so such a line, like the
+	// extra lines of a multi-line field, has to be removed with Del, which removes
+	// every spelling.
+	storedUnderOtherSpelling(key string, existing []byte) bool
 	// Add appends the value as a new field line, where Append folds values into one
 	// comma-separated line. The headers fasthttp keeps in a slot of their own are
 	// the exception: Content-Type, Content-Encoding, Content-Length, Connection and
