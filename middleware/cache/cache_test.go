@@ -833,12 +833,15 @@ func Test_CacheHitAnswersIfModifiedSinceByLastModifiedAsSpelled(t *testing.T) {
 
 // An etag.New() in front of the cache judges an If-Match by the tag of the response, and a request whose If-Match
 // fails is refused with 412 before its If-None-Match or If-Modified-Since is looked at (RFC 9110 Section 13.2.2): a
-// hit then sends that middleware the stored 200 rather than a 304.
+// hit then sends that middleware the stored 200 rather than a 304. Once the If-Match holds, that middleware answers
+// the other two.
 func Test_Cache_HitLeavesIfMatchToETag(t *testing.T) {
 	t.Parallel()
 	const modified = "Mon, 02 Jan 2006 15:04:05 GMT"
+	tag := string(etag.Generate([]byte("hello")))
 	for _, tc := range []struct {
 		name   string
+		body   string
 		fields []string
 		want   int
 	}{
@@ -849,6 +852,12 @@ func Test_Cache_HitLeavesIfMatchToETag(t *testing.T) {
 		{
 			name:   "another tag beside the stored date",
 			fields: []string{fiber.HeaderIfMatch, `"other"`, fiber.HeaderIfModifiedSince, modified}, want: fiber.StatusPreconditionFailed,
+		},
+		{name: "the tag beside any tag", fields: []string{fiber.HeaderIfMatch, tag, fiber.HeaderIfNoneMatch, "*"}, want: fiber.StatusNotModified},
+		{name: "the tag beside the stored date", fields: []string{fiber.HeaderIfMatch, tag, fiber.HeaderIfModifiedSince, modified}, want: fiber.StatusNotModified},
+		{
+			name:   "the tag beside an earlier date",
+			fields: []string{fiber.HeaderIfMatch, tag, fiber.HeaderIfModifiedSince, "Sun, 01 Jan 2006 15:04:05 GMT"}, want: fiber.StatusOK, body: "hello",
 		},
 		{name: "any tag", fields: []string{fiber.HeaderIfNoneMatch, "*"}, want: fiber.StatusNotModified},
 		{name: "the stored date", fields: []string{fiber.HeaderIfModifiedSince, modified}, want: fiber.StatusNotModified},
@@ -872,7 +881,7 @@ func Test_Cache_HitLeavesIfMatchToETag(t *testing.T) {
 			}
 			got := doRequest(t, app, apptest.Req(fiber.MethodGet, "/", opts...))
 			require.Equal(t, tc.want, got.status)
-			require.Empty(t, got.body)
+			require.Equal(t, tc.body, got.body)
 			require.Equal(t, int32(1), calls.Load(), "answered from the cache")
 		})
 	}

@@ -151,8 +151,31 @@ func New(config ...Config) fiber.Handler {
 			return c.SendStatus(fiber.StatusNotModified)
 		}
 
+		// After an If-Match that holds comes If-Modified-Since, when the request carries no If-None-Match (RFC 9110
+		// §13.2.2). The file server and the cache behind this middleware sent the whole representation to have the
+		// If-Match judged here, so they answered neither, and the date is judged here as well.
+		if ifMatch && len(clientEtag) == 0 && notModifiedSince(c) {
+			c.Res().ResetBody()
+
+			return c.SendStatus(fiber.StatusNotModified)
+		}
+
 		return nil
 	}
+}
+
+// notModifiedSince reports whether the Last-Modified of the response is no later than the If-Modified-Since of the
+// request (RFC 9110 Section 13.1.3). A field that is none of the HTTP-date formats, and a response without a date of
+// its own, leave the condition unevaluated, and the response goes out as it is.
+func notModifiedSince(c fiber.Ctx) bool {
+	since, err := c.IfModifiedSince()
+	if err != nil {
+		return false
+	}
+	respHeader := &c.Response().Header
+	lastModified := fieldname.First(respHeader, fiber.HeaderLastModified, headerlookup.Canonical(c) && fieldname.Canonical(respHeader))
+	modified, err := utils.ParseHTTPDate(lastModified)
+	return err == nil && !modified.After(since)
 }
 
 // isConditional reports whether method is one whose request the middleware evaluates conditions for.

@@ -1866,6 +1866,11 @@ func Test_Static_IfNoneMatchBeforeIfModifiedSince(t *testing.T) {
 
 		// Unchanged: the tag still names the file, and the 304 says so.
 		require.Equal(t, tag, get(t, app, fiber.StatusNotModified, validators...).Header.Get(fiber.HeaderETag))
+		// An If-Match that holds leaves the date to be judged after it (RFC 9110 §13.2.2), once the file is sent
+		// whole for the middleware to make the tag of.
+		ifMatch := apptest.WithHeader(fiber.HeaderIfMatch, tag)
+		require.Equal(t, tag, get(t, app, fiber.StatusNotModified, ifMatch, validators[1]).Header.Get(fiber.HeaderETag))
+		get(t, app, fiber.StatusPreconditionFailed, apptest.WithHeader(fiber.HeaderIfMatch, `"other"`), validators[1])
 
 		// Replaced with the date kept: the tag decides, not the date.
 		write(t, path, "body{color:blue}")

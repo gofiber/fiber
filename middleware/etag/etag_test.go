@@ -352,6 +352,11 @@ func Test_ETag_IfMatch(t *testing.T) {
 		c.Set(fiber.HeaderContentEncoding, "gzip")
 		return etagTestHello(c)
 	}
+	const modified = "Mon, 02 Jan 2006 15:04:05 GMT"
+	dated := func(c fiber.Ctx) error {
+		c.Set(fiber.HeaderLastModified, modified)
+		return etagTestHello(c)
+	}
 	for _, tc := range []struct {
 		handler fiber.Handler
 		name    string
@@ -371,6 +376,19 @@ func Test_ETag_IfMatch(t *testing.T) {
 		{name: "another tag comes before a tag that is held", fields: []string{fiber.HeaderIfMatch, `"other"`, fiber.HeaderIfNoneMatch, tag}, status: 412},
 		{name: "the tag, then a tag that is held", fields: []string{fiber.HeaderIfMatch, tag, fiber.HeaderIfNoneMatch, tag}, status: 304},
 		{name: "another tag, the content coded", handler: gzipped, fields: []string{fiber.HeaderIfMatch, `"other"`}, status: 412},
+		// Without an If-None-Match, the If-Modified-Since comes after an If-Match that holds (RFC 9110 §13.2.2).
+		{name: "the tag, then the date of the response", handler: dated, fields: []string{fiber.HeaderIfMatch, tag, fiber.HeaderIfModifiedSince, modified}, status: 304},
+		{name: "the tag, then a later date", handler: dated, fields: []string{fiber.HeaderIfMatch, tag, fiber.HeaderIfModifiedSince, "Tue, 03 Jan 2006 15:04:05 GMT"}, status: 304},
+		{name: "the tag, then the date in the RFC 850 format", handler: dated, fields: []string{fiber.HeaderIfMatch, tag, fiber.HeaderIfModifiedSince, "Monday, 02-Jan-06 15:04:05 GMT"}, status: 304},
+		{name: "the tag, then the date, on a HEAD", method: fiber.MethodHead, handler: dated, fields: []string{fiber.HeaderIfMatch, tag, fiber.HeaderIfModifiedSince, modified}, status: 304},
+		{name: "any representation, then the date", handler: dated, fields: []string{fiber.HeaderIfMatch, "*", fiber.HeaderIfModifiedSince, modified}, status: 304},
+		{name: "the tag, then an earlier date", handler: dated, fields: []string{fiber.HeaderIfMatch, tag, fiber.HeaderIfModifiedSince, "Sun, 01 Jan 2006 15:04:05 GMT"}, status: 200, body: "Hello, World!"},
+		{name: "the tag, then a date that is none", handler: dated, fields: []string{fiber.HeaderIfMatch, tag, fiber.HeaderIfModifiedSince, "yesterday"}, status: 200, body: "Hello, World!"},
+		{name: "the tag, then a date, the response without one", fields: []string{fiber.HeaderIfMatch, tag, fiber.HeaderIfModifiedSince, modified}, status: 200, body: "Hello, World!"},
+		{name: "the tag and a tag not held, then the date", handler: dated, fields: []string{fiber.HeaderIfMatch, tag, fiber.HeaderIfNoneMatch, `"other"`, fiber.HeaderIfModifiedSince, modified}, status: 200, body: "Hello, World!"},
+		{name: "another tag, then the date", handler: dated, fields: []string{fiber.HeaderIfMatch, `"other"`, fiber.HeaderIfModifiedSince, modified}, status: 412},
+		// The handler answers the date of a request without If-Match itself, so it is not judged here.
+		{name: "the date alone", handler: dated, fields: []string{fiber.HeaderIfModifiedSince, modified}, status: 200, body: "Hello, World!"},
 		// The method is performed before there is a tag to judge by, so only a GET or HEAD is refused.
 		{name: "another tag on a POST", method: fiber.MethodPost, fields: []string{fiber.HeaderIfMatch, `"other"`}, status: 200, body: "Hello, World!"},
 	} {
