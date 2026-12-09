@@ -919,8 +919,8 @@ resolve to the **request**; use `c.Res().Get()`, `c.Res().GetHeaders()`, `c.Res(
 - **Status(), with `205`**: A `205 Reset Content` response never carries content, which a server must not generate for
   it ([RFC 9110, Section 15.3.6](https://www.rfc-editor.org/rfc/rfc9110#section-15.3.6)).
   `c.Status(fiber.StatusResetContent).SendString("done")` used to send the body. It is now dropped once the handlers
-  have returned, a stream is closed unread, and the response goes out with `Content-Length: 0`, as
-  `c.SendStatus(205)` already sent it. `End` drops it as well.
+  have returned, a stream is closed unread, and the response goes out with `Content-Length: 0`, the answer to
+  `HEAD` with none, as `c.SendStatus(205)` already sent it. `End` drops it as well.
 - **Status()**: A code outside `100` to `999` cannot be written as a status line
   ([RFC 9112, Section 4](https://www.rfc-editor.org/rfc/rfc9112#section-4)). `c.Status(99)` and `c.Status(1000)` used to
   put a malformed line on the wire that clients refuse, and `c.Status(0)` or a negative code put `200 OK` there. They

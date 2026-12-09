@@ -4291,7 +4291,7 @@ A status line carries three digits ([RFC 9112 §4](https://www.rfc-editor.org/rf
 :::
 
 :::info 205 Reset Content
-A `205` has no content ([RFC 9110 §15.3.6](https://www.rfc-editor.org/rfc/rfc9110#section-15.3.6)), so the body a handler wrote for one is dropped once the handlers have returned, and the response goes out with `Content-Length: 0`; a stream is closed unread. `c.Status(fiber.StatusResetContent).SendString("done")` therefore sends what `c.SendStatus(fiber.StatusResetContent)` does. The body of a `1xx`, `204` or `304` is left off as the response is written.
+A `205` has no content ([RFC 9110 §15.3.6](https://www.rfc-editor.org/rfc/rfc9110#section-15.3.6)), so the body a handler wrote for one is dropped once the handlers have returned, and the response goes out with `Content-Length: 0`, the answer to `HEAD` with no `Content-Length`; a stream is closed unread. `c.Status(fiber.StatusResetContent).SendString("done")` therefore sends what `c.SendStatus(fiber.StatusResetContent)` does. The body of a `1xx`, `204` or `304` is left off as the response is written.
 :::
 
 ```go title="Signature"
