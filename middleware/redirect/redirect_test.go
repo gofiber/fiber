@@ -587,6 +587,40 @@ func Test_Redirect_CarriesQueryAsReceived(t *testing.T) {
 	})
 }
 
+// Test_Redirect_CarriesQueryEditedAhead pins that the arguments a handler ahead of the middleware changed through
+// QueryArgs() are carried, as fasthttp writes them, and that one that only read them leaves the query as received.
+func Test_Redirect_CarriesQueryEditedAhead(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		edit            func(c fiber.Ctx)
+		name, req, want string
+	}{
+		{name: "read", req: "/old?a=1;b=2&c=%20&d", edit: func(c fiber.Ctx) { _ = c.Query("c") }, want: "/new?a=1;b=2&c=%20&d"},
+		{name: "set", req: "/old?x=old", edit: func(c fiber.Ctx) { c.RequestCtx().QueryArgs().Set("x", "new") }, want: "/new?x=new"},
+		{
+			name: "deleted", req: "/old?x=old&y=1",
+			edit: func(c fiber.Ctx) { c.RequestCtx().QueryArgs().Del("x") }, want: "/new?y=1",
+		},
+		{name: "the only one deleted", req: "/old?x=old", edit: func(c fiber.Ctx) { c.RequestCtx().QueryArgs().Del("x") }, want: "/new"},
+		{name: "added to none", req: "/old", edit: func(c fiber.Ctx) { c.RequestCtx().QueryArgs().Add("z", "1") }, want: "/new?z=1"},
+		{
+			name: "set as a string", req: "/old?x=old",
+			edit: func(c fiber.Ctx) { c.RequestCtx().URI().SetQueryString("x=set") }, want: "/new?x=set",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Use(func(c fiber.Ctx) error {
+				tc.edit(c)
+				return c.Next()
+			})
+			app.Use(New(Config{RuleList: []Rule{{From: "/old", To: "/new"}}, StatusCode: fiber.StatusFound}))
+			redirectTestRequireFound(t, app, tc.req, tc.want)
+		})
+	}
+}
+
 // Test_Redirect_UnescapePathSendsTheSameLocation pins that a request is sent to the same Location whether or
 // not UnescapePath decodes the path its rule reads. A capture of a decoded path is data, and it used to be
 // placed in the target as it was: a decoded "?", "#" or "%" became the syntax of the URL the client was sent to.

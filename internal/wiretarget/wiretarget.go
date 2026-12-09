@@ -113,7 +113,7 @@ func routedFor[App any](c Ctx[App], path, line string) string {
 	if path == "" || path[0] != '/' {
 		path = "/" + path
 	}
-	query := queryOf(c.Request())
+	query := QueryOf(c.Request())
 	if appconfig.Of(c.App()).UnescapePath {
 		target := make([]byte, 0, len(path)+len(query)+9)
 		target = utils.AppendPathSegmentsEscape(target, path)
@@ -757,14 +757,15 @@ func pathOf(target string) string {
 	return path
 }
 
-// queryOf returns the query of req's request target without its "?": the one
+// QueryOf returns the query of req's request target without its "?": the one
 // the client sent, unless a handler changed the arguments through QueryArgs(),
 // in which case it is the changed arguments as fasthttp serializes them. A
 // handler that only read them left them parsed, and their serialization then
 // differs from what was sent in spelling alone, which parsing what was sent
 // and serializing that tells apart. Unlike Request.RequestURI, URI.RequestURI
-// leaves the request itself alone.
-func queryOf(req *fasthttp.Request) []byte {
+// leaves the request itself alone. The proxy forwards this query, and the
+// redirect middleware carries it on.
+func QueryOf(req *fasthttp.Request) []byte {
 	uri := req.URI()
 	sent := uri.QueryString()
 	// A URI that holds no query and no arguments has none in its request URI either, which the rest finds out by
@@ -827,14 +828,14 @@ func plainPath(path string) bool {
 
 // lineIsTarget reports whether line, the request line of req, is the target routedFor makes of path, which is c.Path(),
 // and the checks of Serve let through, found out in one scan of path rather than the several they make: path is
-// plain, and line is that path, or that path, a "?" and the query queryOf finds, which is not empty. It says nothing
+// plain, and line is that path, or that path, a "?" and the query QueryOf finds, which is not empty. It says nothing
 // under UnescapePath, which respells the path, and the caller does not ask then.
 func lineIsTarget(req *fasthttp.Request, path, line string) bool {
 	rest, ok := strings.CutPrefix(line, path)
 	if !ok || !plainPath(path) {
 		return false
 	}
-	query := queryOf(req)
+	query := QueryOf(req)
 	if rest == "" {
 		return len(query) == 0
 	}

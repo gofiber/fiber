@@ -11,6 +11,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/appconfig"
 	"github.com/gofiber/fiber/v3/internal/rulematch"
 	"github.com/gofiber/fiber/v3/internal/urlnorm"
+	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/gofiber/fiber/v3/log"
 	"github.com/gofiber/utils/v2"
 )
@@ -288,11 +289,13 @@ func New(config ...Config) fiber.Handler {
 			if rule.sameOrigin {
 				location = keepSameOrigin(location)
 			}
-			// The query goes on as it was received. Written back from the parsed
-			// arguments it was spelled anew: "a=1;b=2" left as "a=1%3Bb%3D2" and
-			// "%20" as "+", and a reserved character and its escape do not stand
-			// for the same thing (RFC 3986 Section 2.2).
-			location = withRequestQuery(location, utils.UnsafeString(c.RequestCtx().URI().QueryString()))
+			// The query goes on as it was received, unless a handler ahead changed
+			// the arguments through QueryArgs(), as the proxy forwards it. Written
+			// back from arguments that were only parsed it was spelled anew:
+			// "a=1;b=2" left as "a=1%3Bb%3D2" and "%20" as "+", and a reserved
+			// character and its escape do not stand for the same thing (RFC 3986
+			// Section 2.2).
+			location = withRequestQuery(location, utils.UnsafeString(wiretarget.QueryOf(c.Request())))
 			return c.Redirect().Status(statusCode).To(location)
 		}
 		return c.Next()
