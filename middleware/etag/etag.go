@@ -62,7 +62,7 @@ func New(config ...Config) fiber.Handler {
 
 		// An If-Match that names entity tags is judged below, against the tag made of the response. A file server
 		// among the handlers has no tag to compare and would refuse the request, so it is told to send the whole
-		// file, which the tag is made of, and to leave the condition to this middleware.
+		// file, which the tag is made of, to read it for a HEAD as well, and to leave the condition to this middleware.
 		ifMatch := isConditional(c.Method()) && sendsIfMatch(c)
 		if ifMatch {
 			precondition.Defer(c.RequestCtx())

@@ -127,6 +127,13 @@ func (f *fileServer) serve(ctx *fasthttp.RequestCtx) {
 			ctx.Response.SetStatusCode(fasthttp.StatusPartialContent)
 			ctx.Response.SetBodyString("part")
 		}
+		// As fasthttp's file server does, it reads no file for a HEAD, and sends only the length.
+		if ctx.IsHead() {
+			n := len(ctx.Response.Body())
+			ctx.Response.ResetBody()
+			ctx.Response.SkipBody = true
+			ctx.Response.Header.SetContentLength(n)
+		}
 	}
 }
 
@@ -209,6 +216,24 @@ func Test_Wrap_IfMatchAndIfUnmodifiedSince(t *testing.T) {
 		{name: "deferred tag", deferred: true, lines: []string{match, `"a"`}, status: 200, body: "whole", calls: 1},
 		{name: "deferred tag and a range", deferred: true, lines: []string{match, `"a"`, byRng, "bytes=0-3"}, status: 200, body: "whole", calls: 1},
 		{name: "deferred, but the response has a tag", deferred: true, tag: `"b"`, lines: []string{match, `"a"`}, status: 412, calls: 1},
+		// The file server reads no file for a HEAD, so a deferred one is served the file a GET is, to be tagged.
+		{
+			name: "deferred tag on a HEAD", method: fasthttp.MethodHead, deferred: true,
+			lines: []string{match, `"a"`}, status: 200, body: "whole", calls: 1,
+		},
+		{
+			name: "deferred tag and a date on a HEAD", method: fasthttp.MethodHead, deferred: true,
+			lines:  []string{match, `"a"`, fasthttp.HeaderIfModifiedSince, modified},
+			status: 200, body: "whole", calls: 1,
+		},
+		{
+			name: "the tag on a HEAD", method: fasthttp.MethodHead, tag: `"a"`,
+			lines: []string{match, `"a"`}, status: 200, calls: 1,
+		},
+		{
+			name: "deferred wildcard on a HEAD", method: fasthttp.MethodHead, deferred: true,
+			lines: []string{match, "*"}, status: 200, calls: 1,
+		},
 
 		// The conditions are about a GET or HEAD that would succeed.
 		{name: "another method", method: fasthttp.MethodPost, lines: []string{match, `"a"`, since, earlier}, status: 200, body: "whole", calls: 1},
@@ -224,6 +249,7 @@ func Test_Wrap_IfMatchAndIfUnmodifiedSince(t *testing.T) {
 				ctx.Request.Header.SetMethod(tc.method)
 			}
 			addLines(ctx, tc.lines...)
+			method := string(ctx.Method())
 			var before fasthttp.RequestHeader
 			ctx.Request.Header.CopyTo(&before)
 			ctx.Response.Header.Set(fasthttp.HeaderCacheControl, "private")
@@ -258,8 +284,21 @@ func Test_Wrap_IfMatchAndIfUnmodifiedSince(t *testing.T) {
 				require.Contains(t, ctx.Request.Header.PeekAll(string(name)), value, "%s", name)
 			}
 			require.Equal(t, before.Len(), ctx.Request.Header.Len())
+			require.Equal(t, method, string(ctx.Method()))
 		})
 	}
+}
+
+func Test_Wrap_RestoresMethodAfterPanic(t *testing.T) {
+	t.Parallel()
+	ctx := addLines(&fasthttp.RequestCtx{}, fasthttp.HeaderIfMatch, `"a"`)
+	ctx.Request.Header.SetMethod(fasthttp.MethodHead)
+	Defer(ctx)
+
+	require.PanicsWithValue(t, "file server", func() {
+		Wrap(func(*fasthttp.RequestCtx) { panic("file server") }, true)(ctx)
+	})
+	require.True(t, ctx.IsHead())
 }
 
 func Test_Wrap_RestoresRangeAfterPanic(t *testing.T) {

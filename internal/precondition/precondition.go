@@ -41,7 +41,8 @@ type deferKey struct{}
 // entity tags to the caller, which makes the entity tag of the response once
 // the handlers returned, as the etag middleware does. Only the one that makes
 // the tag can compare it, and it needs the whole file to make it of, so the
-// file is then sent without the fields that select a part of it or answer 304.
+// file is then sent without the fields that select a part of it or answer 304,
+// and read for a HEAD as for a GET, see serveDeferred.
 // Without it a tag the file server does not know matches nothing.
 func Defer(ctx *fasthttp.RequestCtx) {
 	ctx.SetUserValue(deferKey{}, struct{}{})
@@ -203,7 +204,7 @@ func serveIfMatch(ctx *fasthttp.RequestCtx, handler fasthttp.RequestHandler, can
 			return
 		}
 	case Deferred(ctx):
-		serveWhole(ctx, handler)
+		serveDeferred(ctx, handler)
 		return
 	}
 
@@ -215,6 +216,18 @@ func serveIfMatch(ctx *fasthttp.RequestCtx, handler fasthttp.RequestHandler, can
 	if ctx.Response.StatusCode() == fasthttp.StatusOK {
 		refuse(&ctx.Response, &ahead.Header)
 	}
+}
+
+// serveDeferred serves the whole file to a request whose If-Match the caller judges, see Defer. The file server reads
+// no file for a HEAD, so the caller would have nothing to make the tag of, and the HEAD would go out with neither its
+// If-Match nor its If-Modified-Since judged. A HEAD is served the file a GET is instead, to be answered as that GET
+// would be (RFC 9110 §9.3.2); the server sends no content in answer to a HEAD, whatever the response holds.
+func serveDeferred(ctx *fasthttp.RequestCtx, handler fasthttp.RequestHandler) {
+	if ctx.IsHead() {
+		ctx.Request.Header.SetMethod(fasthttp.MethodGet)
+		defer ctx.Request.Header.SetMethod(fasthttp.MethodHead)
+	}
+	serveWhole(ctx, handler)
 }
 
 // serveIfUnmodifiedSince serves a request that carries If-Unmodified-Since and

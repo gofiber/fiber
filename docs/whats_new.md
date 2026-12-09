@@ -975,8 +975,9 @@ resolve to the **request**; use `c.Res().Get()`, `c.Res().GetHeaders()`, `c.Res(
   come before `If-None-Match`, `If-Modified-Since` and `Range`
   ([Section 13.2.2](https://www.rfc-editor.org/rfc/rfc9110#section-13.2.2)), and the `412` has no content and keeps the
   header fields set ahead. Behind the [etag](./middleware/etag.md) middleware the file is sent whole for a request
-  with `If-Match`, and that middleware judges the tag it makes of it, then answers the `If-None-Match` or, without
-  one, the `If-Modified-Since` of a request whose tag holds with a `304`, as the file server would.
+  with `If-Match`, read for a `HEAD` as for a `GET`, and that middleware judges the tag it makes of it, then answers
+  the `If-None-Match` or, without one, the `If-Modified-Since` of a request whose tag holds with a `304`, as the file
+  server would.
 - **SendFile() and the static middleware, with a file dated in the future**: A file whose modification time is later
   than the server's clock is sent with the time of the response as its `Last-Modified`, which an origin server must
   not generate later than `Date`

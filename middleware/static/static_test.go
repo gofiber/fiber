@@ -1871,6 +1871,13 @@ func Test_Static_IfNoneMatchBeforeIfModifiedSince(t *testing.T) {
 		ifMatch := apptest.WithHeader(fiber.HeaderIfMatch, tag)
 		require.Equal(t, tag, get(t, app, fiber.StatusNotModified, ifMatch, validators[1]).Header.Get(fiber.HeaderETag))
 		get(t, app, fiber.StatusPreconditionFailed, apptest.WithHeader(fiber.HeaderIfMatch, `"other"`), validators[1])
+		// A HEAD is answered as the GET is, the file read for the middleware to make the tag of and not sent.
+		head := func(t *testing.T, status int, opts ...apptest.Option) *http.Response {
+			t.Helper()
+			return apptest.ExpectBody(t, app, apptest.Req(fiber.MethodHead, "/a.css", opts...), status, "")
+		}
+		require.Equal(t, tag, head(t, fiber.StatusNotModified, ifMatch, validators[1]).Header.Get(fiber.HeaderETag))
+		head(t, fiber.StatusPreconditionFailed, apptest.WithHeader(fiber.HeaderIfMatch, `"other"`), validators[1])
 
 		// Replaced with the date kept: the tag decides, not the date.
 		write(t, path, "body{color:blue}")
@@ -1980,6 +1987,16 @@ func Test_Static_IfMatchAndIfUnmodifiedSince(t *testing.T) {
 		require.Equal(t, tag, get(t, fiber.StatusOK, first, held).Header.Get(fiber.HeaderETag))
 		require.Equal(t, tag, get(t, fiber.StatusOK, first, held, resume).Header.Get(fiber.HeaderETag))
 		get(t, fiber.StatusPreconditionFailed, "", apptest.WithHeader(fiber.HeaderIfMatch, `"elsewhere"`), resume)
+		// So is a HEAD, without the content: the file is read for the tag, whatever the Range, as for the GET.
+		head := func(t *testing.T, status int, opts ...apptest.Option) *http.Response {
+			t.Helper()
+			return apptest.ExpectBody(t, app, apptest.Req(fiber.MethodHead, "/video.bin", opts...), status, "")
+		}
+		whole := head(t, fiber.StatusOK, held, resume)
+		require.Equal(t, tag, whole.Header.Get(fiber.HeaderETag))
+		require.Equal(t, int64(len(first)), whole.ContentLength)
+		require.Empty(t, whole.Header.Get(fiber.HeaderContentRange))
+		head(t, fiber.StatusPreconditionFailed, apptest.WithHeader(fiber.HeaderIfMatch, `"elsewhere"`), resume)
 
 		// Replaced with the date kept: the bytes the client holds are of another file.
 		write(t, path, second)

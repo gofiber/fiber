@@ -10,10 +10,13 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
 	"testing/iotest"
+	"time"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/apptest"
@@ -414,6 +417,65 @@ func Test_ETag_IfMatch(t *testing.T) {
 				require.Empty(t, resp.Header.Get(fiber.HeaderContentEncoding))
 			}
 		})
+	}
+}
+
+// Test_ETag_IfMatchOnAFile pins that a HEAD to SendFile behind the middleware is answered as the GET is (RFC 9110
+// Section 9.3.2). The file server reads no file for a HEAD, so for one whose If-Match names a tag the file is read as
+// for a GET, to have the tag made of it, and the server sends no content. A HEAD without If-Match is not read.
+func Test_ETag_IfMatchOnAFile(t *testing.T) {
+	t.Parallel()
+	const content = "Hello, file!"
+	path := filepath.Join(t.TempDir(), "f.txt")
+	require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+	modified := time.Date(2006, time.January, 2, 15, 4, 5, 0, time.UTC)
+	require.NoError(t, os.Chtimes(path, time.Time{}, modified))
+	date, tag := modified.Format(http.TimeFormat), string(Generate([]byte(content)))
+	app := fiber.New()
+	app.Use(New())
+	app.Get("/", func(c fiber.Ctx) error { return c.SendFile(path) })
+
+	im, inm, ims := fiber.HeaderIfMatch, fiber.HeaderIfNoneMatch, fiber.HeaderIfModifiedSince
+	for _, tc := range []struct {
+		name     string
+		fields   []string
+		status   int
+		tagged   bool
+		headOnly bool
+	}{
+		{name: "the tag", fields: []string{im, tag}, status: 200, tagged: true},
+		{name: "another tag", fields: []string{im, `"other"`}, status: 412, tagged: true},
+		{name: "the tag, then the date", fields: []string{im, tag, ims, date}, status: 304, tagged: true},
+		{name: "another tag, then the date", fields: []string{im, `"other"`, ims, date}, status: 412, tagged: true},
+		{name: "the tag, then a tag that is held", fields: []string{im, tag, inm, tag}, status: 304, tagged: true},
+		{name: "no condition", status: 200, headOnly: true},
+		{name: "the date alone", fields: []string{ims, date}, status: 304, headOnly: true},
+	} {
+		for _, method := range []string{fiber.MethodGet, fiber.MethodHead} {
+			if tc.headOnly && method == fiber.MethodGet {
+				continue
+			}
+			t.Run(method+" "+tc.name, func(t *testing.T) {
+				t.Parallel()
+				req := apptest.Req(method, "/")
+				for i := 0; i < len(tc.fields); i += 2 {
+					req.Header.Set(tc.fields[i], tc.fields[i+1])
+				}
+				body := ""
+				if method == fiber.MethodGet && tc.status == fiber.StatusOK {
+					body = content
+				}
+				resp := apptest.ExpectBody(t, app, req, tc.status, body)
+				if tc.tagged {
+					require.Equal(t, tag, resp.Header.Get(fiber.HeaderETag))
+				} else {
+					require.Empty(t, resp.Header.Get(fiber.HeaderETag))
+				}
+				if tc.status == fiber.StatusOK {
+					require.Equal(t, int64(len(content)), resp.ContentLength)
+				}
+			})
+		}
 	}
 }
 
