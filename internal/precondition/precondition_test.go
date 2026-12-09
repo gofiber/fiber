@@ -190,6 +190,16 @@ func Test_Wrap_IfMatchAndIfUnmodifiedSince(t *testing.T) {
 		{name: "weak tag on the response", tag: `W/"a"`, lines: []string{match, `"a"`}, status: 412, calls: 1},
 		{name: "another tag as the peer spelled the name", lowerCase: true, tag: `"a"`, lines: []string{"if-match", `"b"`}, status: 412, calls: 1},
 
+		// The lines of If-Match are one list: an empty element is skipped, and a wildcard sent twice counts once.
+		{name: "wildcard, then an empty line", lines: []string{match, "*", match, ""}, status: 200, body: "whole", calls: 1},
+		{name: "wildcard on two lines", lines: []string{match, "*", match, "*"}, status: 200, body: "whole", calls: 1},
+		{name: "an empty line, then the wildcard", lines: []string{match, "", match, "*"}, status: 200, body: "whole", calls: 1},
+		{
+			name: "an empty line, then the wildcard, as the peer spelled the name", lowerCase: true,
+			lines: []string{"if-match", "", "if-match", "*"}, status: 200, body: "whole", calls: 1,
+		},
+		{name: "wildcard beside another tag", tag: `"a"`, lines: []string{match, "*", match, `"b"`}, status: 412, calls: 1},
+
 		// If-Unmodified-Since is ignored beside an If-Match, and a line without a value is none.
 		{name: "the tag beside an earlier date", tag: `"a"`, lines: []string{match, `"a"`, since, earlier}, status: 200, body: "whole", calls: 1},
 		{name: "wildcard beside an earlier date", lines: []string{match, "*", since, earlier}, status: 200, body: "whole", calls: 1},

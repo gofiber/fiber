@@ -173,6 +173,36 @@ func Benchmark_Split(b *testing.B) {
 	}
 }
 
+func Test_Wildcard(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		header string
+		want   bool
+	}{
+		{name: "the wildcard", header: `*`, want: true},
+		{name: "with spaces around it", header: " \t* ", want: true},
+		{name: "beside an empty line after it", header: `*,`, want: true},
+		{name: "beside an empty line before it", header: `,*`, want: true},
+		{name: "beside empty elements and spaces", header: ` , *, ,`, want: true},
+		{name: "on two lines", header: `*,*`, want: true},
+		{name: "on two lines with a space", header: `*, *`, want: true},
+		{name: "empty field", header: ``},
+		{name: "empty elements only", header: ` , ,`},
+		{name: "a tag", header: `"a"`},
+		{name: "a tag beside it", header: `*, "a"`},
+		{name: "a tag before it", header: `"a", *`},
+		{name: "a tag that holds it", header: `"*"`},
+		{name: "a weak tag that holds it", header: `W/"*"`},
+		{name: "twice in one element", header: `**`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, tc.want, Wildcard(tc.header))
+		})
+	}
+}
+
 func Test_AnyStrongMatch(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {

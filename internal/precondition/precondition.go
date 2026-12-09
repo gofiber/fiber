@@ -188,7 +188,7 @@ func capLastModified(resp *fasthttp.Response) {
 // before the request header is touched, which it may alias.
 func serveIfMatch(ctx *fasthttp.RequestCtx, handler fasthttp.RequestHandler, canonical bool, match []byte) { //nolint:revive // flag-parameter: see Wrap
 	// "*" holds for any current representation, and the file server answers for a file that is not there.
-	if utils.UnsafeString(utils.TrimSpace(match)) == "*" {
+	if etag.Wildcard(utils.UnsafeString(match)) {
 		serveIfNoneMatch(ctx, handler, canonical)
 		return
 	}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"errors"
+	"fmt"
 	"hash/crc32"
 	"io"
 	"math/rand/v2"
@@ -395,6 +396,38 @@ func Test_ETag_IfMatch(t *testing.T) {
 				require.Empty(t, resp.Header.Get(fiber.HeaderContentEncoding))
 			}
 		})
+	}
+}
+
+// Test_ETag_IfMatchWildcardOnSeveralLines pins that the lines of an If-Match are read as one list: an empty element
+// is skipped (RFC 9110 Section 5.6.1.2) and a wildcard sent twice counts once, whether names are normalized or not.
+func Test_ETag_IfMatchWildcardOnSeveralLines(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		body   string
+		lines  []string // the values of the If-Match lines, in order
+		status int
+	}{
+		{name: "the wildcard, then an empty line", lines: []string{"*", ""}, status: 200, body: "Hello, World!"},
+		{name: "the wildcard on two lines", lines: []string{"*", "*"}, status: 200, body: "Hello, World!"},
+		{name: "an empty line, then the wildcard", lines: []string{"", "*"}, status: 200, body: "Hello, World!"},
+		{name: "the wildcard beside another tag", lines: []string{"*", `"other"`}, status: 412},
+	} {
+		for _, disable := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, DisableHeaderNormalizing %v", tc.name, disable), func(t *testing.T) {
+				t.Parallel()
+				app := fiber.New(fiber.Config{DisableHeaderNormalizing: disable})
+				app.Use(New())
+				app.Get("/", etagTestHello)
+
+				req := apptest.Req(fiber.MethodGet, "/")
+				for _, line := range tc.lines {
+					req.Header.Add(fiber.HeaderIfMatch, line)
+				}
+				apptest.ExpectBody(t, app, req, tc.status, tc.body)
+			})
+		}
 	}
 }
 

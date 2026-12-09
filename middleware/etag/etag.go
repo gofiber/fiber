@@ -180,7 +180,7 @@ func sendsIfMatch(c fiber.Ctx) bool {
 func matches(c fiber.Ctx, etag []byte) bool {
 	wanted := headerlist.Join(fieldname.Lines(&c.Request().Header, fiber.HeaderIfMatch, headerlookup.Canonical(c)))
 	// Both slices are only read for the duration of the comparison.
-	return utils.UnsafeString(utils.TrimSpace(wanted)) == "*" ||
+	return internaletag.Wildcard(utils.UnsafeString(wanted)) ||
 		internaletag.AnyStrongMatch(utils.UnsafeString(wanted), utils.UnsafeString(etag))
 }
 
