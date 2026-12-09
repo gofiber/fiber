@@ -82,8 +82,7 @@ func Test_ToUnicode(t *testing.T) {
 		{"CJK label decodes", "xn--wgv71a119e.jp", "日本語.jp"},
 		{"invalid Punycode label, unchanged", "xn--a.example.com", "xn--a.example.com"},
 		{"upper-case XN-- is not decoded", "XN--BCHER-KVA.EXAMPLE.COM", "XN--BCHER-KVA.EXAMPLE.COM"},
-		// x/net quirk, not a contract: UTS #46 calls an empty decoded label an error. Update this row when x/net does.
-		{"bare xn-- prefix, empty label from x/net", "xn--.example.com", ".example.com"},
+		{"bare xn-- prefix, unchanged", "xn--.example.com", "xn--.example.com"},
 		// "xn--" anywhere sends the whole host through idna.Lookup; without it nothing is mapped.
 		{"xn-- substring maps the other labels", "\uff41pp.axn--b.example.com", "app.axn--b.example.com"},
 		{"xn-- substring maps soft hyphens and dots", "s\u00adoft\uff0exn--bcher-kva.com", "soft.bücher.com"},
