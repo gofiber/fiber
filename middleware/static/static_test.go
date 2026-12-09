@@ -26,6 +26,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/gofiber/fiber/v3/middleware/compress"
 	"github.com/gofiber/fiber/v3/middleware/etag"
 )
 
@@ -1998,8 +1999,8 @@ func Test_Static_IfMatchAndIfUnmodifiedSince(t *testing.T) {
 		require.Empty(t, whole.Header.Get(fiber.HeaderContentRange))
 		head(t, fiber.StatusPreconditionFailed, apptest.WithHeader(fiber.HeaderIfMatch, `"elsewhere"`), resume)
 
-		// No tag is made of a file without content, so a tag the request names cannot match it, as without the
-		// middleware, and the date the request holds is not looked at.
+		// The middleware makes no tag of a file without content, so it refuses a tag the request names, as the file
+		// server does without it, before the date the request holds is looked at.
 		write(t, filepath.Join(root, "empty.bin"), "")
 		for _, method := range []string{fiber.MethodGet, fiber.MethodHead} {
 			req := apptest.Req(method, "/empty.bin", apptest.WithHeader(fiber.HeaderIfMatch, `"elsewhere"`),
@@ -2014,6 +2015,47 @@ func Test_Static_IfMatchAndIfUnmodifiedSince(t *testing.T) {
 		require.NotEmpty(t, refused.Header.Get(fiber.HeaderETag))
 		require.Empty(t, refused.Header.Get(fiber.HeaderContentType))
 	})
+}
+
+// Test_Static_IfMatchOfAnUntaggedFileBehindETag pins that the etag middleware refuses the If-Match the static
+// middleware leaves to it for a file it makes no tag of, as one a compression middleware between them turns into a
+// stream: no tag the request names is the tag of what is sent, so the request is refused with 412 (RFC 9110 Section
+// 13.1.1), as it is without the etag middleware, while "*" holds. A miss that a later handler answers is no file, and
+// is not judged.
+func Test_Static_IfMatchOfAnUntaggedFileBehindETag(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	content := strings.Repeat("compressible ", 100)
+	require.NoError(t, os.WriteFile(filepath.Join(root, "a.txt"), []byte(content), 0o600))
+	app := fiber.New()
+	app.Use(etag.New())
+	app.Use(compress.New())
+	app.Use(New(root, Config{CacheDuration: -1}))
+	app.Get("/elsewhere", func(c fiber.Ctx) error { return c.SendString("") })
+	gzipped := apptest.WithHeader(fiber.HeaderAcceptEncoding, "gzip")
+	ifMatch := func(value string) apptest.Option { return apptest.WithHeader(fiber.HeaderIfMatch, value) }
+
+	// Sent as it is stored, the file is tagged, and judged by its tag.
+	tag := apptest.ExpectBody(t, app, "/a.txt", fiber.StatusOK, content).Header.Get(fiber.HeaderETag)
+	require.NotEmpty(t, tag)
+	apptest.ExpectBody(t, app, apptest.Req(fiber.MethodGet, "/a.txt", ifMatch(tag)), fiber.StatusOK, content)
+
+	// Compressed, it is a stream the middleware does not read, so it has no tag the request could name.
+	resp := apptest.Expect(t, app, apptest.Req(fiber.MethodGet, "/a.txt", gzipped, ifMatch("*")), fiber.StatusOK)
+	require.Equal(t, "gzip", resp.Header.Get(fiber.HeaderContentEncoding))
+	require.Empty(t, resp.Header.Get(fiber.HeaderETag))
+	unzipped, err := gzip.NewReader(bytes.NewReader(apptest.BodyBytes(t, resp)))
+	require.NoError(t, err)
+	plain, err := io.ReadAll(unzipped)
+	require.NoError(t, err)
+	require.Equal(t, content, string(plain))
+	for _, held := range []string{tag, `"other"`} {
+		req := apptest.Req(fiber.MethodGet, "/a.txt", gzipped, ifMatch(held))
+		require.Empty(t, apptest.ExpectBody(t, app, req, fiber.StatusPreconditionFailed, "").Header.Get(fiber.HeaderContentEncoding))
+	}
+
+	// A miss passed on to a later handler leaves no file to judge.
+	apptest.ExpectBody(t, app, apptest.Req(fiber.MethodGet, "/elsewhere", ifMatch(`"other"`)), fiber.StatusOK, "")
 }
 
 // Test_Static_FutureModificationTime pins that a file dated in the future is sent with the time of the response as

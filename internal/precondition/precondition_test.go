@@ -164,6 +164,7 @@ func Test_Wrap_IfMatchAndIfUnmodifiedSince(t *testing.T) {
 		missing   bool
 		replaced  bool
 		deferred  bool
+		left      bool // the file is sent and the condition left to the caller, see Left
 		empty     bool // the file has no content
 		lowerCase bool // names are stored as the peer sent them
 	}{
@@ -220,18 +221,21 @@ func Test_Wrap_IfMatchAndIfUnmodifiedSince(t *testing.T) {
 		{name: "empty tag field beside an earlier date", lines: []string{match, "", since, earlier}, status: 412, calls: 1},
 
 		// A tag made of the response once the handlers returned is left to the one that makes it.
-		{name: "deferred tag", deferred: true, lines: []string{match, `"a"`}, status: 200, body: "whole", calls: 1},
-		{name: "deferred tag and a range", deferred: true, lines: []string{match, `"a"`, byRng, "bytes=0-3"}, status: 200, body: "whole", calls: 1},
+		{name: "deferred tag", deferred: true, lines: []string{match, `"a"`}, status: 200, body: "whole", calls: 1, left: true},
+		{
+			name: "deferred tag and a range", deferred: true, lines: []string{match, `"a"`, byRng, "bytes=0-3"},
+			status: 200, body: "whole", calls: 1, left: true,
+		},
 		{name: "deferred, but the response has a tag", deferred: true, tag: `"b"`, lines: []string{match, `"a"`}, status: 412, calls: 1},
 		// The file server reads no file for a HEAD, so a deferred one is served the file a GET is, to be tagged.
 		{
 			name: "deferred tag on a HEAD", method: fasthttp.MethodHead, deferred: true,
-			lines: []string{match, `"a"`}, status: 200, body: "whole", calls: 1,
+			lines: []string{match, `"a"`}, status: 200, body: "whole", calls: 1, left: true,
 		},
 		{
 			name: "deferred tag and a date on a HEAD", method: fasthttp.MethodHead, deferred: true,
 			lines:  []string{match, `"a"`, fasthttp.HeaderIfModifiedSince, modified},
-			status: 200, body: "whole", calls: 1,
+			status: 200, body: "whole", calls: 1, left: true,
 		},
 		{
 			name: "the tag on a HEAD", method: fasthttp.MethodHead, tag: `"a"`,
@@ -241,16 +245,18 @@ func Test_Wrap_IfMatchAndIfUnmodifiedSince(t *testing.T) {
 			name: "deferred wildcard on a HEAD", method: fasthttp.MethodHead, deferred: true,
 			lines: []string{match, "*"}, status: 200, calls: 1,
 		},
+		// A miss is no file the condition could be about, and leaves nothing to the caller.
 		{name: "deferred tag for a file that is not there", deferred: true, missing: true, lines: []string{match, `"a"`}, status: 404, calls: 1},
-		// No tag is made of a file without content, so none the request names can match it.
-		{name: "deferred tag for an empty file", deferred: true, empty: true, lines: []string{match, `"a"`}, status: 412, calls: 1},
+		// A file without content is left to the caller too: a handler between them may give the response content, and
+		// the caller refuses one it makes no tag of.
+		{name: "deferred tag for an empty file", deferred: true, empty: true, lines: []string{match, `"a"`}, status: 200, calls: 1, left: true},
 		{
 			name: "deferred tag and a date for an empty file", deferred: true, empty: true,
-			lines: []string{match, `"a"`, fasthttp.HeaderIfModifiedSince, modified}, status: 412, calls: 1,
+			lines: []string{match, `"a"`, fasthttp.HeaderIfModifiedSince, modified}, status: 200, calls: 1, left: true,
 		},
 		{
 			name: "deferred tag on a HEAD for an empty file", method: fasthttp.MethodHead, deferred: true, empty: true,
-			lines: []string{match, `"a"`}, status: 412, calls: 1,
+			lines: []string{match, `"a"`}, status: 200, calls: 1, left: true,
 		},
 		{name: "deferred wildcard for an empty file", deferred: true, empty: true, lines: []string{match, "*"}, status: 200, calls: 1},
 
@@ -288,6 +294,7 @@ func Test_Wrap_IfMatchAndIfUnmodifiedSince(t *testing.T) {
 			require.Equal(t, tc.status, ctx.Response.StatusCode())
 			require.Equal(t, tc.body, string(ctx.Response.Body()))
 			require.Len(t, files.seen, tc.calls)
+			require.Equal(t, tc.left, Left(ctx))
 			if tc.status == fasthttp.StatusPreconditionFailed {
 				// The refusal says what was set ahead, and nothing of the file.
 				require.Equal(t, "private", string(ctx.Response.Header.Peek(fasthttp.HeaderCacheControl)))

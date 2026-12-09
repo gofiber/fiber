@@ -73,13 +73,6 @@ func New(config ...Config) fiber.Handler {
 			return err
 		}
 
-		// Never generate ETags for Server-Sent Events or a stream of unknown length: hashing the
-		// body would materialize the stream and break real-time delivery.
-		if mediatype.IsEventStream(c.Response().Header.ContentType()) ||
-			(c.Response().IsBodyStream() && c.Response().Header.ContentLength() < 0) {
-			return nil
-		}
-
 		// Don't generate ETags for invalid responses
 		if c.Res().StatusCode() != fiber.StatusOK {
 			return nil
@@ -96,13 +89,14 @@ func New(config ...Config) fiber.Handler {
 		if len(fieldname.Lines(respHeader, fiber.HeaderETag, headerlookup.Canonical(c) && fieldname.Canonical(respHeader))) > 0 {
 			return nil
 		}
-		// Body keeps a read error as the body; a stream that fails or delivers other than it declares goes out untagged.
-		if c.Response().IsBodyStream() && !sizedstream.Read(c.Response(), c.Response().Header.ContentLength()) {
-			return nil
-		}
-		body := c.Response().Body()
-		// Skips ETag if no response body is present
+		body := tagSource(c)
 		if len(body) == 0 {
+			// A file server among the handlers sent a file and left its If-Match here, and the response holds no tag
+			// the request names now: the request is refused, as the file server refuses it without this middleware,
+			// also when a handler between them gave the file another body after the file server returned.
+			if ifMatch && precondition.Left(c.RequestCtx()) {
+				refuse(c)
+			}
 			return nil
 		}
 
@@ -127,14 +121,9 @@ func New(config ...Config) fiber.Handler {
 		}
 
 		// If-Match comes before If-None-Match (RFC 9110 §13.2.2) and has to match strongly (§13.1.1): "*" holds
-		// for the representation there is, a weak tag for none. A request it fails is answered 412 without the
-		// representation, and so without the fields that describe its content: a coding left on an empty body
-		// fails the client that undoes it.
+		// for the representation there is, a weak tag for none.
 		if ifMatch && !matches(c, etag) {
-			c.Res().ResetBody()
-			respHeader.Del(fiber.HeaderContentType)
-			fieldname.Del(respHeader, fiber.HeaderContentEncoding, headerlookup.Canonical(c) && fieldname.Canonical(respHeader))
-			c.Status(fiber.StatusPreconditionFailed)
+			refuse(c)
 			return nil
 		}
 
@@ -162,6 +151,34 @@ func New(config ...Config) fiber.Handler {
 
 		return nil
 	}
+}
+
+// tagSource returns the content of the response the entity tag is made of, or nil for a response the middleware makes
+// no tag of: one without content, Server-Sent Events or a stream of unknown length, which hashing would materialize and
+// so break real-time delivery, and a stream that fails or delivers other than it declares, since Body keeps a read
+// error as the body.
+func tagSource(c fiber.Ctx) []byte {
+	resp := c.Response()
+	if mediatype.IsEventStream(resp.Header.ContentType()) {
+		return nil
+	}
+	if resp.IsBodyStream() {
+		if length := resp.Header.ContentLength(); length < 0 || !sizedstream.Read(resp, length) {
+			return nil
+		}
+	}
+	return resp.Body()
+}
+
+// refuse answers 412 Precondition Failed in place of the response (RFC 9110 Section 13.1.1): without the
+// representation, and so without the fields that describe its content, since a coding left on an empty body fails
+// the client that undoes it.
+func refuse(c fiber.Ctx) {
+	c.Res().ResetBody()
+	respHeader := &c.Response().Header
+	respHeader.Del(fiber.HeaderContentType)
+	fieldname.Del(respHeader, fiber.HeaderContentEncoding, headerlookup.Canonical(c) && fieldname.Canonical(respHeader))
+	c.Status(fiber.StatusPreconditionFailed)
 }
 
 // notModifiedSince reports whether the Last-Modified of the response is no later than the If-Modified-Since of the

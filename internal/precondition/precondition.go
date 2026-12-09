@@ -37,13 +37,18 @@ import (
 // deferKey is the user value under which Defer leaves the entity tags of If-Match to its caller.
 type deferKey struct{}
 
+// leftKey is the user value under which the file server records that it sent a file and left its If-Match to the
+// caller, see Left.
+type leftKey struct{}
+
 // Defer tells the file server that runs for ctx to leave an If-Match that names
 // entity tags to the caller, which makes the entity tag of the response once
 // the handlers returned, as the etag middleware does. Only the one that makes
 // the tag can compare it, and it needs the whole file to make it of, so the
 // file is then sent without the fields that select a part of it or answer 304,
-// and read for a HEAD as for a GET, see serveDeferred. A file without content,
-// which the caller makes no tag of, is refused all the same, see serveIfMatch.
+// and read for a HEAD as for a GET, see serveDeferred. A handler between them
+// may still change the response, and give a file without content some, so the
+// condition is left to the caller even then, see Left.
 // Without it a tag the file server does not know matches nothing.
 func Defer(ctx *fasthttp.RequestCtx) {
 	ctx.SetUserValue(deferKey{}, struct{}{})
@@ -54,6 +59,15 @@ func Defer(ctx *fasthttp.RequestCtx) {
 // condition is judged first (RFC 9110 Section 13.2.2).
 func Deferred(ctx *fasthttp.RequestCtx) bool {
 	return ctx.UserValue(deferKey{}) != nil
+}
+
+// Left reports whether a file server that ran for ctx sent a file, and left the If-Match of the request to the
+// caller, see Defer: an If-Match that names entity tags, with no entity tag set on the response ahead of the file
+// server. A response the caller makes no tag of, as the etag middleware makes none of one without content or of a
+// stream it does not read, such as one a compression middleware between them made, holds no tag the request names.
+// The caller refuses it with 412 Precondition Failed then, as the file server does without the caller.
+func Left(ctx *fasthttp.RequestCtx) bool {
+	return ctx.UserValue(leftKey{}) != nil
 }
 
 // Wrap returns handler, a fasthttp file server, run under the preconditions of
@@ -198,37 +212,29 @@ func serveIfMatch(ctx *fasthttp.RequestCtx, handler fasthttp.RequestHandler, can
 	// The file server sends no entity tag of its own, so the only one there is to
 	// compare is one the caller set ahead, in whatever case it spelled the name.
 	tag := fieldname.First(&ctx.Response.Header, fasthttp.HeaderETag, false)
-	if len(tag) > 0 && etag.AnyStrongMatch(utils.UnsafeString(match), utils.UnsafeString(tag)) {
-		serveIfNoneMatch(ctx, handler, canonical)
+	switch {
+	case len(tag) > 0:
+		if etag.AnyStrongMatch(utils.UnsafeString(match), utils.UnsafeString(tag)) {
+			serveIfNoneMatch(ctx, handler, canonical)
+			return
+		}
+	case Deferred(ctx):
+		serveDeferred(ctx, handler)
+		// Any other answer is no representation the condition could be about: a miss stays a miss.
+		if ctx.Response.StatusCode() == fasthttp.StatusOK {
+			ctx.SetUserValue(leftKey{}, struct{}{})
+		}
 		return
 	}
 
 	ahead := fasthttp.AcquireResponse()
 	defer fasthttp.ReleaseResponse(ahead)
 	ctx.Response.Header.CopyTo(&ahead.Header)
-	if len(tag) == 0 && Deferred(ctx) {
-		serveDeferred(ctx, handler)
-		// The caller makes no tag of a file without content, as the etag middleware makes none of an empty body,
-		// so no tag the request names can match it: the condition fails here, as it does without the caller.
-		if !noContent(&ctx.Response) {
-			return
-		}
-	} else {
-		serveWhole(ctx, handler)
-	}
+	serveWhole(ctx, handler)
 	// Any other answer is no representation the condition could be about: a miss stays a miss.
 	if ctx.Response.StatusCode() == fasthttp.StatusOK {
 		refuse(&ctx.Response, &ahead.Header)
 	}
-}
-
-// noContent reports whether resp, as the file server made it, holds no content: fasthttp's file server streams a
-// file of the length it declares.
-func noContent(resp *fasthttp.Response) bool {
-	if resp.IsBodyStream() {
-		return resp.Header.ContentLength() == 0
-	}
-	return len(resp.Body()) == 0
 }
 
 // serveDeferred serves the whole file to a request whose If-Match the caller judges, see Defer. The file server reads

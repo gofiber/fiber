@@ -976,8 +976,9 @@ resolve to the **request**; use `c.Res().Get()`, `c.Res().GetHeaders()`, `c.Res(
   ([Section 13.2.2](https://www.rfc-editor.org/rfc/rfc9110#section-13.2.2)), and the `412` has no content and keeps the
   header fields set ahead. Behind the [etag](./middleware/etag.md) middleware the file is sent whole for a request
   with `If-Match`, read for a `HEAD` as for a `GET`, and that middleware judges the tag it makes of it, then answers
-  the `If-None-Match` or, without one, the `If-Modified-Since` of a request whose tag holds with a `304`. It makes no
-  tag of a file without content, so a tag the request names is refused with `412` there, as without that middleware.
+  the `If-None-Match` or, without one, the `If-Modified-Since` of a request whose tag holds with a `304`. It judges
+  the response that the handlers between them leave it, and refuses one it makes no tag of with `412`, as without
+  that middleware, such as a file without content or one that a compression middleware turns into a stream.
 - **SendFile() and the static middleware, with a file dated in the future**: A file whose modification time is later
   than the server's clock is sent with the time of the response as its `Last-Modified`, which an origin server must
   not generate later than `Date`
@@ -1966,7 +1967,7 @@ A new deprecation middleware marks routes as deprecated. It sends the `Deprecati
 
 A streamed response that declares no length is sent without an `ETag` and no longer read to its end to hash it. A stream of known length is tagged only when it delivers that length without an error; a failed read used to be hashed and sent as the body of a `200` with an `ETag`, which `cache` or `idempotency` registered before it then stored.
 
-A `GET` or `HEAD` that carries `If-Match` is answered `412 Precondition Failed`, with the `ETag` and no content, when none of its tags is the one the middleware makes of the response; the field used to be ignored. The comparison is strong and comes before `If-None-Match` ([RFC 9110, Section 13.1.1](https://www.rfc-editor.org/rfc/rfc9110#section-13.1.1) and [Section 13.2.2](https://www.rfc-editor.org/rfc/rfc9110#section-13.2.2)): `*` holds for any response the middleware tags, a weak tag for none. Where the `If-Match` holds and the request carries no `If-None-Match`, a response whose `Last-Modified` is no later than its `If-Modified-Since` is answered `304`, since the file server and the cache behind the middleware send the whole response to have the tag made of it. Other methods pass through as before, since the handler has run by the time there is a tag to judge by.
+A `GET` or `HEAD` that carries `If-Match` is answered `412 Precondition Failed`, with the `ETag` and no content, when none of its tags is the one the middleware makes of the response; the field used to be ignored. The comparison is strong and comes before `If-None-Match` ([RFC 9110, Section 13.1.1](https://www.rfc-editor.org/rfc/rfc9110#section-13.1.1) and [Section 13.2.2](https://www.rfc-editor.org/rfc/rfc9110#section-13.2.2)): `*` holds for any response the middleware tags, a weak tag for none. Where the `If-Match` holds and the request carries no `If-None-Match`, a response whose `Last-Modified` is no later than its `If-Modified-Since` is answered `304`, since the file server and the cache behind the middleware send the whole response to have the tag made of it. A file it makes no tag of, as one without content or one that a compression middleware between them turns into a stream, is refused with `412` when its `If-Match` names tags, as `SendFile` and the static middleware refuse it without the etag middleware. Other methods pass through as before, since the handler has run by the time there is a tag to judge by.
 
 ### Favicon
 

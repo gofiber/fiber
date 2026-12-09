@@ -479,10 +479,10 @@ func Test_ETag_IfMatchOnAFile(t *testing.T) {
 	}
 }
 
-// Test_ETag_IfMatchOnAnEmptyFile pins that SendFile behind the middleware judges the If-Match of a request for a file
-// without content, of which the middleware makes no tag, as it does without the middleware: no tag the request names
-// can match the file, so the request is refused with 412 before its If-Modified-Since is looked at (RFC 9110 Section
-// 13.1.1 and Section 13.2.2), a HEAD as well, while "*" holds.
+// Test_ETag_IfMatchOnAnEmptyFile pins that the middleware judges the If-Match SendFile leaves to it for a file without
+// content, of which it makes no tag, as SendFile does without the middleware: no tag the request names can match the
+// file, so the request is refused with 412 before its If-Modified-Since is looked at (RFC 9110 Section 13.1.1 and
+// Section 13.2.2), a HEAD as well, while "*" holds.
 func Test_ETag_IfMatchOnAnEmptyFile(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), "empty.txt")
@@ -517,6 +517,57 @@ func Test_ETag_IfMatchOnAnEmptyFile(t *testing.T) {
 				require.Empty(t, resp.Header.Get(fiber.HeaderETag), "no tag is made of no content")
 			})
 		}
+	}
+}
+
+// Test_ETag_IfMatchOnAFileAHandlerChanges pins that the If-Match SendFile leaves to the middleware is judged by the
+// response a handler between them makes of the file (RFC 9110 Section 13.1.1): the tag of the content it gives a file
+// without any holds, and a response it takes the content of is refused, as a file without content is. A response
+// without content that is no file is not judged, as the middleware makes no tag of it.
+func Test_ETag_IfMatchOnAFileAHandlerChanges(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "empty.txt"), nil, 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "f.txt"), []byte("file"), 0o600))
+	app := fiber.New()
+	app.Use(New())
+	// A layout wraps every successful response, unless the request asks for the content to be taken away.
+	app.Use(func(c fiber.Ctx) error {
+		if err := c.Next(); err != nil || c.Response().StatusCode() != fiber.StatusOK {
+			return err
+		}
+		if c.Query("strip") != "" {
+			c.Response().ResetBody()
+		} else {
+			c.Response().SetBodyString("layout:" + string(c.Response().Body()))
+		}
+		return nil
+	})
+	app.Get("/file/:name", func(c fiber.Ctx) error { return c.SendFile(filepath.Join(dir, c.Params("name"))) })
+	app.Get("/none", func(c fiber.Ctx) error { return c.SendString("") })
+
+	wrapped, wrappedFile := string(Generate([]byte("layout:"))), string(Generate([]byte("layout:file")))
+	get, head := fiber.MethodGet, fiber.MethodHead
+	for _, tc := range []struct {
+		method, target, ifMatch string
+		body, tag               string // the content and the ETag the response carries
+		status                  int
+	}{
+		{method: get, target: "/file/empty.txt", ifMatch: wrapped, status: 200, body: "layout:", tag: wrapped},
+		{method: head, target: "/file/empty.txt", ifMatch: wrapped, status: 200, tag: wrapped},
+		{method: get, target: "/file/empty.txt", ifMatch: `"other"`, status: 412, tag: wrapped},
+		{method: get, target: "/file/f.txt", ifMatch: wrappedFile, status: 200, body: "layout:file", tag: wrappedFile},
+		{method: get, target: "/file/f.txt?strip=1", ifMatch: string(Generate([]byte("file"))), status: 412},
+		{method: head, target: "/file/f.txt?strip=1", ifMatch: `"other"`, status: 412},
+		{method: get, target: "/file/f.txt?strip=1", ifMatch: "*", status: 200},
+		{method: get, target: "/none?strip=1", ifMatch: `"other"`, status: 200},
+	} {
+		t.Run(tc.method+" "+tc.target+" "+tc.ifMatch, func(t *testing.T) {
+			t.Parallel()
+			req := apptest.Req(tc.method, tc.target, apptest.WithHeader(fiber.HeaderIfMatch, tc.ifMatch))
+			resp := apptest.ExpectBody(t, app, req, tc.status, tc.body)
+			require.Equal(t, tc.tag, resp.Header.Get(fiber.HeaderETag))
+		})
 	}
 }
 
