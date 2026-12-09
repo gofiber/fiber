@@ -532,6 +532,10 @@ func (d *domainRouter) cloneRoutesForDomain(dst, src *App) {
 	// its opt-out covers everything flattened into it, so it seeds the whole walk.
 	for m, routes := range d.domainRoutes(dst, src, &domainClone{skipAutoHead: d.app.config.DisableHeadAutoRegister}) {
 		dst.stack[m] = routes
+		// An app that was started before it was mounted brings its automatic HEAD routes.
+		if slices.ContainsFunc(routes, func(route *Route) bool { return route.autoHead }) {
+			dst.holdsAutoHead = true
+		}
 	}
 }
 

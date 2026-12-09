@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
 	neturl "net/url"
@@ -2182,6 +2183,44 @@ func Benchmark_Route_Match_Parallel(b *testing.B) {
 	match := route.match("/user/keys/1337", "/user/keys/1337", &verifyParams, 3)
 	require.True(b, match)
 	require.Equal(b, []string{"1337"}, verifyParams[0:len(route.Params)])
+}
+
+// Benchmark_App_All measures the registration of a thousand routes for every method, HEAD
+// among them, in an app that was not started.
+func Benchmark_App_All(b *testing.B) {
+	paths := make([]string, 1000)
+	for i := range paths {
+		paths[i] = "/resource" + strconv.Itoa(i) + "/items"
+	}
+
+	var app *App
+	b.ReportAllocs()
+	for b.Loop() {
+		app = New()
+		for _, path := range paths {
+			app.All(path, emptyHandler)
+		}
+	}
+	require.Len(b, app.stack[app.methodInt(MethodHead)], len(paths))
+}
+
+// Benchmark_App_GetRoute measures the lookup of a named route in an app of a thousand
+// routes, which Redirect().Route and GetRouteURL do for every URL they build.
+func Benchmark_App_GetRoute(b *testing.B) {
+	app := New()
+	for i := range 1000 {
+		n := strconv.Itoa(i)
+		app.Get("/get"+n+"/:id", emptyHandler).Name("get" + n)
+	}
+	app.Post("/post/:id", emptyHandler).Name("post")
+	app.startupProcess()
+
+	var route Route
+	b.ReportAllocs()
+	for b.Loop() {
+		route = app.GetRoute("post")
+	}
+	require.Equal(b, "/post/:id", route.Path)
 }
 
 func Benchmark_Route_Match_Star_Parallel(b *testing.B) {
@@ -4514,6 +4553,332 @@ func Test_App_RebuildTree_RegistersAutoHead(t *testing.T) {
 		handler(fctx)
 		require.Equal(t, StatusOK, fctx.Response.StatusCode(), "HEAD %s", path)
 	}
+}
+
+// stackHoldsAutoHead reports whether a stack of app holds an automatic HEAD route.
+func stackHoldsAutoHead(app *App) bool {
+	for _, routes := range app.stack {
+		if slices.ContainsFunc(routes, func(route *Route) bool { return route.autoHead }) {
+			return true
+		}
+	}
+	return false
+}
+
+// mountedApps adds app to apps, with every app mounted into it. The wrapper a domain mount
+// builds is only reached through the route that stands for the mount until the app starts.
+func mountedApps(app *App, apps map[*App]struct{}) {
+	if _, seen := apps[app]; seen {
+		return
+	}
+	apps[app] = struct{}{}
+	for _, sub := range app.mountFields.appList {
+		mountedApps(sub, apps)
+	}
+	for _, mounted := range app.mountFields.domainAppList {
+		mountedApps(mounted.app, apps)
+	}
+	for _, routes := range app.stack {
+		for _, route := range routes {
+			if route.mount && route.group != nil && route.group.app != nil {
+				mountedApps(route.group.app, apps)
+			}
+		}
+	}
+}
+
+// A HEAD registration only looks for an automatic HEAD route to replace in an app that
+// holds one, which holdsAutoHead says: it has to be set wherever such a route is placed
+// in a stack, by the app's own start, by a mount, and by a domain mount, also of an app
+// that was started before it was mounted.
+func Test_App_HoldsAutoHead_WhereverOneIsPlaced(t *testing.T) {
+	t.Parallel()
+	started := func(path string) *App {
+		sub := domainTestApp(path, "sub")
+		sub.startupProcess()
+		return sub
+	}
+	for name, build := range map[string]func() *App{
+		"its own routes": func() *App { return domainTestApp("/a", "a") },
+		"no GET route": func() *App {
+			app := New()
+			app.Post("/a", emptyHandler)
+			return app
+		},
+		"a mounted app": func() *App {
+			app := New()
+			app.Use("/sub", domainTestApp("/a", "a"))
+			return app
+		},
+		"a mounted app that was started": func() *App {
+			app := New()
+			app.Use("/sub", started("/a"))
+			return app
+		},
+		"a nested mount": func() *App {
+			inner := started("/a")
+			outer := New()
+			outer.Use("/inner", inner)
+			app := New()
+			app.Use("/outer", outer)
+			return app
+		},
+		"a domain mount": func() *App {
+			app := New()
+			app.Domain("example.com").Use("/sub", domainTestApp("/a", "a"))
+			return app
+		},
+		"a domain mount of an app that was started": func() *App {
+			app := New()
+			app.Domain("example.com").Use("/sub", started("/a"))
+			return app
+		},
+		"an app that makes none, over one that was started": func() *App {
+			app := New(Config{DisableHeadAutoRegister: true})
+			app.Use("/sub", started("/a"))
+			return app
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := build()
+			requireFlag := func(when string) {
+				t.Helper()
+				apps := make(map[*App]struct{})
+				mountedApps(app, apps)
+				for a := range apps {
+					require.True(t, a.holdsAutoHead || !stackHoldsAutoHead(a), "%s: an app holds an automatic HEAD route unmarked", when)
+				}
+			}
+			requireFlag("before the start")
+			require.False(t, app.holdsAutoHead, "an app that was not started holds none")
+
+			app.startupProcess()
+			requireFlag("started")
+
+			// A route registered since, and the HEAD route that replaces its automatic one.
+			app.Get("/late", emptyHandler)
+			app.RebuildTree()
+			requireFlag("rebuilt")
+			app.Head("/late", func(c Ctx) error { return c.SendStatus(StatusNoContent) })
+			app.RebuildTree()
+			requireFlag("with a HEAD route of its own")
+			apptest.Expect(t, app, apptest.Req(MethodHead, "/late"), StatusNoContent)
+			var late []*Route
+			for _, route := range app.stack[app.methodInt(MethodHead)] {
+				if route.Path == "/late" {
+					late = append(late, route)
+				}
+			}
+			require.Len(t, late, 1, "the automatic HEAD route is replaced, not kept beside the one that replaces it")
+			require.False(t, late[0].autoHead)
+		})
+	}
+}
+
+// headSetupStep is one step of a generated set-up: a registration, a mount, a start.
+type headSetupStep struct {
+	kind, app, other, path, host int
+}
+
+// The kinds of step a set-up is made of.
+const (
+	headStepGet = iota
+	headStepHead
+	headStepAll
+	headStepPost
+	headStepUse
+	headStepGroupHead
+	headStepDomainGet
+	headStepDomainHead
+	headStepNewApp
+	headStepMount
+	headStepDomainMount
+	headStepStart
+	headStepRebuild
+	headStepRemoveGet
+	headStepRemoveHead
+)
+
+// headRun is a set-up that was replayed: every app it made, the root first and started,
+// and the number of its registrations that replaced an automatic HEAD route.
+type headRun struct {
+	apps     []*App
+	replaced int
+}
+
+// headSetup replays steps. With marked, each app has holdsAutoHead set from the start,
+// so it looks for an automatic HEAD route at every HEAD registration, as every app did
+// before the flag was there.
+func headSetup(steps []headSetupStep, marked bool) headRun { //nolint:revive // flag-parameter: the two set-ups differ in this alone
+	paths := []string{"/", "/a", "/b", "/a/b", "/p/:id"}
+	prefixes := []string{"/m", "/n", "/a"}
+	hosts := []string{"a.example.com", ":tenant.example.com"}
+	seen := func(label string, passesOn bool) Handler {
+		return func(c Ctx) error {
+			c.Append("X-Seen", label)
+			if passesOn {
+				return c.Next()
+			}
+			return nil
+		}
+	}
+	newApp := func(noHead bool) *App {
+		app := New(Config{DisableHeadAutoRegister: noHead})
+		app.holdsAutoHead = marked
+		return app
+	}
+	automatic := func(app *App) int {
+		var n int
+		for _, route := range app.stack[app.methodInt(MethodHead)] {
+			if route.autoHead {
+				n++
+			}
+		}
+		return n
+	}
+
+	run := headRun{apps: []*App{newApp(false)}}
+	for i, step := range steps {
+		at := step.app % len(run.apps)
+		app, path, prefix := run.apps[at], paths[step.path%len(paths)], prefixes[step.path%len(prefixes)]
+		host, label := hosts[step.host%len(hosts)], strconv.Itoa(i)
+		before := automatic(app)
+		// An app is only mounted into one made before it, so no app holds itself.
+		sub := step.other % len(run.apps)
+		mounts := sub > at
+		switch step.kind {
+		case headStepGet:
+			app.Get(path, seen("get"+label, false))
+		case headStepHead:
+			app.Head(path, seen("head"+label, false))
+		case headStepAll:
+			app.All(path, seen("all"+label, false))
+		case headStepPost:
+			app.Post(path, seen("post"+label, false))
+		case headStepUse:
+			app.Use(path, seen("use"+label, true))
+		case headStepGroupHead:
+			app.Group(prefix).Head(path, seen("grouphead"+label, false)).Get(path, seen("groupget"+label, false))
+		case headStepDomainGet:
+			app.Domain(host).Get(path, seen("domainget"+label, false))
+		case headStepDomainHead:
+			app.Domain(host).Head(path, seen("domainhead"+label, false))
+		case headStepNewApp:
+			run.apps = append(run.apps, newApp(step.other%4 == 0))
+		case headStepMount:
+			if mounts {
+				app.Use(prefix, run.apps[sub])
+			}
+		case headStepDomainMount:
+			if mounts {
+				app.Domain(host).Use(prefix, run.apps[sub])
+			}
+		case headStepStart:
+			app.startupProcess()
+		case headStepRebuild:
+			app.RebuildTree()
+		case headStepRemoveGet:
+			app.RemoveRoute(path, MethodGet)
+		case headStepRemoveHead:
+			app.RemoveRoute(path, MethodHead)
+		default:
+			panic("a step of no kind")
+		}
+		if step.kind != headStepRemoveHead && automatic(app) < before {
+			run.replaced++
+		}
+	}
+	run.apps[0].startupProcess()
+	return run
+}
+
+// routesText lists the routes of app in the order of its stacks, without what differs
+// between two apps that were set up alike: the ids, and the handlers themselves.
+func routesText(app *App) string {
+	var text strings.Builder
+	for m, routes := range app.stack {
+		for _, route := range routes {
+			fmt.Fprintf(&text, "%s %s %q auto=%t use=%t mount=%t handlers=%d\n",
+				app.method(m), route.Method, route.Path, route.autoHead, route.use, route.mount, len(route.Handlers))
+		}
+	}
+	fmt.Fprintf(&text, "handlers=%d\n", app.HandlersCount())
+	return text.String()
+}
+
+// answersText lists what app answers to a HEAD and a GET request for each path it has a
+// route for, on each of hosts: the status, and the handlers that ran.
+func answersText(app *App, hosts ...string) string {
+	var paths []string
+	for _, routes := range app.stack {
+		for _, route := range routes {
+			paths = append(paths, route.Path)
+		}
+	}
+	slices.Sort(paths)
+	paths = slices.Compact(paths)
+
+	var text strings.Builder
+	handler := app.Handler()
+	for _, path := range paths {
+		for _, host := range hosts {
+			for _, method := range []string{MethodHead, MethodGet} {
+				fctx := &fasthttp.RequestCtx{}
+				fctx.Request.Header.SetMethod(method)
+				fctx.Request.SetRequestURI(path)
+				fctx.Request.Header.SetHost(host)
+				handler(fctx)
+				fmt.Fprintf(&text, "%s %s%s: %d %s\n", method, host, path, fctx.Response.StatusCode(), fctx.Response.Header.Peek("X-Seen"))
+			}
+		}
+	}
+	return text.String()
+}
+
+// headSetupSteps returns the set-up of a seed: some tens of steps, of every kind, on up to six apps.
+func headSetupSteps(seed uint64) []headSetupStep {
+	kinds := []int{
+		headStepGet, headStepGet, headStepGet, headStepGet,
+		headStepHead, headStepHead, headStepHead, headStepHead,
+		headStepAll, headStepAll, headStepPost, headStepUse, headStepGroupHead, headStepGroupHead,
+		headStepDomainGet, headStepDomainHead, headStepDomainHead,
+		headStepNewApp, headStepNewApp, headStepMount, headStepMount, headStepMount, headStepDomainMount, headStepDomainMount,
+		headStepStart, headStepStart, headStepRebuild, headStepRemoveGet, headStepRemoveHead,
+	}
+	rng := rand.New(rand.NewPCG(seed, 1))
+	steps := make([]headSetupStep, 4+rng.IntN(44))
+	for i := range steps {
+		steps[i] = headSetupStep{
+			kind: kinds[rng.IntN(len(kinds))], app: rng.IntN(6), other: rng.IntN(6), path: rng.IntN(15), host: rng.IntN(2),
+		}
+	}
+	return steps
+}
+
+// An app that holds no automatic HEAD route does not look for one to replace, and that
+// must change nothing: set up in any order, with its apps mounted, started and rebuilt
+// in between, it ends with the routes and the answers of an app that looked every time.
+func Test_App_HoldsAutoHead_ChangesNoRoute(t *testing.T) {
+	t.Parallel()
+	var replacements, setups int
+	for seed := range uint64(400) {
+		steps := headSetupSteps(seed)
+		plain, marked := headSetup(steps, false), headSetup(steps, true)
+		require.Equal(t, marked.replaced, plain.replaced, "seed %d: the automatic HEAD routes replaced", seed)
+		require.Len(t, plain.apps, len(marked.apps), "seed %d", seed)
+		for i := range marked.apps {
+			require.Equal(t, routesText(marked.apps[i]), routesText(plain.apps[i]), "seed %d: the routes of app %d", seed, i)
+		}
+		hosts := []string{"", "a.example.com", "b.example.com"}
+		require.Equal(t, answersText(marked.apps[0], hosts...), answersText(plain.apps[0], hosts...), "seed %d: the answers", seed)
+		if plain.replaced > 0 {
+			replacements += plain.replaced
+			setups++
+		}
+	}
+	// What the test is for: set-ups in which a HEAD route does replace an automatic one.
+	require.Greater(t, setups, 50, "%d automatic HEAD routes were replaced", replacements)
 }
 
 func Test_Mount_Nested_AutoHead_SingleStartup(t *testing.T) {

@@ -361,8 +361,7 @@ func (r *Redirect) Route(name string, config ...RedirectConfig) error {
 
 	// Get location from route name. buildRouteURL already holds the composed
 	// path to this origin, so only the query is left to place.
-	route := r.c.App().GetRoute(name)
-	location, err := r.c.getLocationFromRoute(&route, cfg.Params)
+	location, err := r.c.getLocationFromRoute(r.c.App().namedRoute(name), cfg.Params)
 	if err != nil {
 		return err
 	}

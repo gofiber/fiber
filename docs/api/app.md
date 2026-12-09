@@ -62,6 +62,8 @@ Unlike Express, Fiber does not strip the mount prefix. Inside the mounted app, `
 
 Passing a slice of prefixes mounts the sub-app under each of them (`app.Use([]string{"/john", "/jane"}, micro)`). Mounting an app onto itself panics.
 
+An app takes in the apps mounted on it when it starts, which [`Listen`](./fiber.md#listen), [`Handler`](#handler) and [`Test`](#test) do: it copies their routes into its own router, in the place of the mount. So mount sub-apps, and register their routes, before the app that serves them starts. An app mounted on one that has already started is taken in the next time that app starts, which [`RebuildTree`](#rebuildtree) does not do; routes and apps added to a sub-app after the app above it took it in do not reach that app.
+
 :::note
 The routes of a mounted app are matched under the settings of the top-level app, at every nesting depth: its [`CaseSensitive`](./fiber.md#casesensitive), [`StrictRouting`](./fiber.md#strictrouting) and [`UnescapePath`](./fiber.md#unescapepath) apply, not the sub-app's own and not those of the app it is mounted on. A sub-app that relies on one of them for its routes needs the top-level app to set it too. The settings that handlers read at request time, such as `JSONEncoder`, `StructValidator` and `PassLocalsToViews`, and those of the server itself, such as `BodyLimit`, come from the top-level app as well.
 
@@ -555,6 +557,8 @@ func main() {
 This method retrieves a route by its name.
 
 The returned `Route` can be inspected or used to generate a URL directly with `route.URL(params)`. When no route has that name, `GetRoute` returns the zero `Route`, and its `URL` method returns `ErrNotFound`.
+
+When several routes share a name, `GetRoute` returns the first in the order of [`Stack`](#stack): by `RequestMethods`, and then by position, where the routes of a mounted app take the place of its mount when the app starts. It looks the name up in an index built with the route tree, as [`GetRouteURL`](./ctx.md#getrouteurl) and [`Redirect().Route`](./redirect.md#route) do, so name routes with [`Name`](#name). A name written to a `Route` from [`Stack`](#stack) is found too, but once the route tree is built, when the app starts or [`RebuildTree`](#rebuildtree) runs, a later route that already had that name can be returned in its place.
 
 ```go title="Signature"
 func (app *App) GetRoute(name string) Route

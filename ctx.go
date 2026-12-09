@@ -234,9 +234,9 @@ func (c *DefaultCtx) Context() context.Context {
 	if ctx, ok := c.fasthttp.UserValue(userContextKey).(context.Context); ok && ctx != nil {
 		return ctx
 	}
-	ctx := context.Background()
-	c.SetContext(ctx)
-	return ctx
+	// Not stored: it is the same context on every call, and keeping it cost each request
+	// that asked a write to the user values and another to clear it on release.
+	return context.Background()
 }
 
 // SetContext sets a context implementation by user.

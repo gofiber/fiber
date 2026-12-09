@@ -40,12 +40,25 @@ type mountFields struct {
 	routeConstraints map[*Route][]CustomConstraint
 	// Ordered keys of apps (sorted by key length for Render)
 	appListKeys []string
-	// guards one-time generation of appListKeys
+	// guards the generation of appListKeys by the first Render of an app that no
+	// start has collected the sub-apps of, which generates them otherwise
 	appListKeysOnce sync.Once
-	// check added routes of sub-apps
-	subAppsRoutesAdded sync.Once
-	// check mounted sub-apps
-	subAppsProcessed sync.Once
+	// expanding lets one start at a time put the routes of the mounted apps into
+	// this app's stack, so a start that reaches this app while another expands it
+	// waits and then finds it expanded. It does not make it safe to start two apps
+	// that share this one at the same time: their starts still read and write the
+	// stacks of the apps they share.
+	expanding sync.Mutex
+	// mounts counts the mount routes registered on this app. A start takes in the
+	// mounts registered since the last one: collected and expanded are the counts
+	// its two steps last ran for, so a mount makes both of them due again
+	mounts atomic.Uint32
+	// collected is the count the sub-apps were last collected for (collectSubApps);
+	// guarded by the app's mutex
+	collected uint32
+	// expanded is the count the routes of the mounted apps were last put into the
+	// stack for (expandMounts); guarded by expanding
+	expanded uint32
 	// Whether this app's routes only answer for the hostnames the mount they
 	// came from matches, which is true of the wrapper a domain mount builds
 	hostScopedRoutes bool
@@ -735,32 +748,61 @@ func (app *App) mountStartupProcess() {
 	if app.hasMountedApps() {
 		app.collectSubApps()
 		// adds the routes of the sub-apps to the current application.
-		app.mountFields.subAppsRoutesAdded.Do(func() {
-			app.processSubAppsRoutes()
-		})
+		app.expandMounts()
 	}
 }
 
-// collectSubApps gathers the sub-apps mounted at any depth into appList. It runs once.
+// expandMounts puts the routes of the apps mounted on app into its stack, in the place
+// of their mounts, for the mounts registered since it last did.
+//
+// It used to do so once per app. A mount registered on an app that had been started, by
+// itself or by an app it was mounted on, then stayed in the stack as it was: its routes
+// were never served, and the next app to mount this one copied the mount without the app
+// it stands for (copyRoute leaves the group behind) and failed on it with a nil pointer
+// dereference when it started.
+func (app *App) expandMounts() {
+	fields := app.mountFields
+	fields.expanding.Lock()
+	defer fields.expanding.Unlock()
+
+	// Noted once the routes are in: a start that failed halfway is finished by the next
+	// one, and a mount registered meanwhile is one for the next one too.
+	if registered := fields.mounts.Load(); registered != fields.expanded {
+		app.processSubAppsRoutes()
+		fields.expanded = registered
+	}
+}
+
+// collectSubApps gathers the sub-apps mounted at any depth into appList, and sorts its
+// keys, for the mounts registered since it last did: an app that was started, or that
+// rendered a view, still takes in the error handlers and the views of what is mounted
+// on it afterwards. The caller holds app.mutex.
 func (app *App) collectSubApps() {
 	if !app.hasMountedApps() {
 		return
 	}
-	app.mountFields.subAppsProcessed.Do(func() {
-		app.appendSubAppLists(app.mountFields.appList)
-		app.mountFields.appListKeysOnce.Do(app.generateAppListKeys)
-	})
+	registered := app.mountFields.mounts.Load()
+	if registered == app.mountFields.collected {
+		return
+	}
+
+	app.appendSubAppLists(app.mountFields.appList)
+	// The keys are generated here from now on, not by the first Render, which only
+	// generates them for an app nothing was mounted on.
+	app.mountFields.appListKeysOnce.Do(func() {})
+	app.generateAppListKeys()
+	app.mountFields.collected = registered
 }
 
 // generateAppListKeys generates app list keys for Render, should work after appendSubAppLists
 func (app *App) generateAppListKeys() {
+	keys := make([]string, 0, len(app.mountFields.appList))
 	for key := range app.mountFields.appList {
-		app.mountFields.appListKeys = append(app.mountFields.appListKeys, key)
+		keys = append(keys, key)
 	}
 
-	sort.Slice(app.mountFields.appListKeys, func(i, j int) bool {
-		return len(app.mountFields.appListKeys[i]) < len(app.mountFields.appListKeys[j])
-	})
+	sort.Slice(keys, func(i, j int) bool { return len(keys[i]) < len(keys[j]) })
+	app.mountFields.appListKeys = keys
 }
 
 // appendSubAppLists supports nested for sub apps
@@ -800,12 +842,18 @@ func (app *App) appendSubAppLists(appList map[string]*App, parent ...string) {
 // processSubAppsRoutes adds routes of sub-apps recursively when the server is started
 func (app *App) processSubAppsRoutes() {
 	var handlersCount uint32
+	// The routes go into a copy of the stack, which replaces the stack once every mount is
+	// in: a start that fails on the way, as a hook can make it, leaves the stack as it was
+	// for the next one to start over from. Left half in, a mount whose GET routes were in
+	// and whose HEAD routes were not had its GET routes given automatic HEAD routes by the
+	// next start, and then its own HEAD routes beside them.
+	stacks := slices.Clone(app.stack)
 	// Iterate over the stack of the parent app
-	for m := range app.stack {
+	for m := range stacks {
 		// Iterate over each route in the stack
-		stackLen := len(app.stack[m])
+		stackLen := len(stacks[m])
 		for i := 0; i < stackLen; i++ {
-			route := app.stack[m][i]
+			route := stacks[m][i]
 			// Check if the route has a mounted app
 			if !route.mount {
 				if !route.use || (route.use && m == 0) {
@@ -818,9 +866,9 @@ func (app *App) processSubAppsRoutes() {
 			// routes come first, so a flattened child's HEAD route cannot stand in for them.
 			subApp := route.group.app
 			subApp.ensureAutoHeadRoutes()
-			if subApp.hasMountedApps() {
-				subApp.mountFields.subAppsRoutesAdded.Do(subApp.processSubAppsRoutes)
-			}
+			// Every mount of the app, also one registered since it was last started: its
+			// routes are copied below without the apps their mounts stand for.
+			subApp.expandMounts()
 
 			// Read the sub-app's routes by method rather than by stack index:
 			// an app is free to configure its own RequestMethods, and the two
@@ -847,6 +895,9 @@ func (app *App) processSubAppsRoutes() {
 				}
 				// Clone the sub-app's route
 				subAppRouteClone := app.copyRoute(subAppRoute)
+				if subAppRouteClone.autoHead {
+					app.holdsAutoHead = true
+				}
 
 				// The prefix is this app's, and may name a constraint only this
 				// app knows; the route brings the constraints of the apps that
@@ -885,19 +936,20 @@ func (app *App) processSubAppsRoutes() {
 			}
 
 			// Insert the sub-app's routes into the parent app's stack
-			newStack := make([]*Route, len(app.stack[m])+len(subRoutes)-1)
-			copy(newStack[:i], app.stack[m][:i])
+			newStack := make([]*Route, len(stacks[m])+len(subRoutes)-1)
+			copy(newStack[:i], stacks[m][:i])
 			copy(newStack[i:i+len(subRoutes)], subRoutes)
-			copy(newStack[i+len(subRoutes):], app.stack[m][i+1:])
-			app.stack[m] = newStack
+			copy(newStack[i+len(subRoutes):], stacks[m][i+1:])
+			stacks[m] = newStack
 
 			i--
 
 			// Mark the parent app's routes as refreshed
-			app.hasRoutesRefreshed = true
-			// update stackLen after appending subRoutes to app.stack[m]
-			stackLen = len(app.stack[m])
+			app.routesChanged()
+			// update stackLen after appending subRoutes to the stack
+			stackLen = len(stacks[m])
 		}
 	}
+	app.stack = stacks
 	atomic.StoreUint32(&app.handlersCount, handlersCount)
 }

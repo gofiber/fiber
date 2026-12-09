@@ -398,26 +398,38 @@ func (d *data) decode(rawData []byte) ([]byte, error) {
 			return nil, err
 		}
 	} else {
-		byteBuffer := byteBufferPool.Get().(*bytes.Buffer) //nolint:forcetypeassert,errcheck // We store nothing else in the pool
-		defer byteBufferPool.Put(byteBuffer)
-		defer byteBuffer.Reset()
-		_, _ = byteBuffer.Write(raw)
-		// A copy, so that only this branch has the variable escape: gob needs its address.
-		gobDecoded := decoded
-		if err := decodeGob(byteBuffer, &gobDecoded); err != nil {
-			// Gob keeps the entries it decoded before the one that failed, a value of a type
-			// this process has not registered for instance. The map was empty, or is the one
-			// made for this decode.
-			clear(gobDecoded)
-			return nil, fmt.Errorf("failed to decode session data: %w", err)
+		// A session of plain values, which most are, is read without encoding/gob.
+		if decoded == nil || !decodePlainGob(raw, decoded) {
+			var err error
+			if decoded, err = decodeGobInto(raw, decoded); err != nil {
+				return nil, err
+			}
 		}
-		decoded = gobDecoded
 		d.format = gobStream
 	}
 	d.Data = decoded
 	d.dirty.Store(false)
 	d.mutated.Store(false)
 	return raw, nil
+}
+
+// decodeGobInto reads raw, a gob stream, into decoded with encoding/gob, and returns the
+// map that holds the values, which is decoded unless that is nil. It is a function of its
+// own so that only a stream gob has to read pays for the buffer and for a map that
+// escapes: gob needs its address.
+func decodeGobInto(raw []byte, decoded map[any]any) (map[any]any, error) {
+	byteBuffer := byteBufferPool.Get().(*bytes.Buffer) //nolint:forcetypeassert,errcheck // We store nothing else in the pool
+	defer byteBufferPool.Put(byteBuffer)
+	defer byteBuffer.Reset()
+	_, _ = byteBuffer.Write(raw)
+	if err := decodeGob(byteBuffer, &decoded); err != nil {
+		// Gob keeps the entries it decoded before the one that failed, a value of a type
+		// this process has not registered for instance. The map was empty, or is the one
+		// made for this decode.
+		clear(decoded)
+		return nil, fmt.Errorf("failed to decode session data: %w", err)
+	}
+	return decoded, nil
 }
 
 // decodeRecord is decode for a record that takes the place of data held as gob: the

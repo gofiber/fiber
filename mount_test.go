@@ -898,6 +898,205 @@ func Test_App_Mount_RootMountKeepsParentAutoHead(t *testing.T) {
 	apptest.Expect(t, app, apptest.Req(MethodHead, "/doe"), StatusMethodNotAllowed)
 }
 
+// mountTestApp returns a new app with all that an app brings to the one it is mounted on: a route that answers name at
+// /x, one that renders a page with its own views at /view, and one that fails at /fail, for its own error handler to
+// answer "<name> failed" as a teapot.
+func mountTestApp(t *testing.T, name string) *App {
+	t.Helper()
+	app := New(Config{
+		Views:        domainTestEngine(t, "testdata2"),
+		ErrorHandler: domainTestErrorHandler(StatusTeapot, name+" failed"),
+	})
+	app.Get("/x", func(c Ctx) error { return c.SendString(name) })
+	app.Get("/view", func(c Ctx) error { return c.Render("bruh.tmpl", Map{}) })
+	app.Get("/fail", domainTestBoom)
+	return app
+}
+
+// Test_App_Mount_AfterStart verifies that an app takes in what is mounted on it after it was started, by itself or by
+// an app it is mounted on. A start used to take the mounts in once: a later one stayed in the stack as a mount, its
+// routes were not served, and the next app to mount this one copied it without the app behind it and failed with a
+// nil pointer dereference when it started.
+func Test_App_Mount_AfterStart(t *testing.T) {
+	t.Parallel()
+	host := apptest.WithHost("example.com")
+	tests := []struct {
+		// build starts mid with start, mounts late on it and returns the app that serves the two.
+		build  func(mid, late *App, start func(*App)) *App
+		name   string
+		prefix string // where the app that serves has the routes of mid
+		late   string // where mid has the routes of late
+	}{
+		{
+			name: "and is then mounted", prefix: "/mid", late: "/late",
+			build: func(mid, late *App, start func(*App)) *App {
+				start(mid)
+				mid.Use("/late", late)
+				return routerDomainWith("/mid", mid)
+			},
+		},
+		{
+			name: "started by an app it is mounted on", prefix: "/mid", late: "/late",
+			build: func(mid, late *App, start func(*App)) *App {
+				start(routerDomainWith("/first", mid))
+				mid.Use("/late", late)
+				return routerDomainWith("/mid", mid)
+			},
+		},
+		{
+			name: "the mount on a group", prefix: "/mid", late: "/v1/late",
+			build: func(mid, late *App, start func(*App)) *App {
+				start(mid)
+				mid.Group("/v1").Use("/late", late)
+				return routerDomainWith("/mid", mid)
+			},
+		},
+		{
+			name: "the mount behind a domain", prefix: "/mid", late: "/late",
+			build: func(mid, late *App, start func(*App)) *App {
+				start(mid)
+				mid.Domain("example.com").Use("/late", late)
+				return routerDomainWith("/mid", mid)
+			},
+		},
+		{
+			name: "and is then mounted behind a domain", prefix: "/mid", late: "/late",
+			build: func(mid, late *App, start func(*App)) *App {
+				start(mid)
+				mid.Use("/late", late)
+				app := New()
+				app.Domain("example.com").Use("/mid", mid)
+				return app
+			},
+		},
+		{
+			name: "started more than once", prefix: "/mid", late: "/late",
+			build: func(mid, late *App, start func(*App)) *App {
+				start(mid)
+				mid.Use("/other", domainTestApp("/x", "other"))
+				start(mid)
+				mid.Use("/late", late)
+				return routerDomainWith("/mid", mid)
+			},
+		},
+		{
+			name: "and serves the mount itself", late: "/late",
+			build: func(mid, late *App, start func(*App)) *App {
+				start(mid)
+				mid.Use("/late", late)
+				return mid
+			},
+		},
+		{
+			name: "and serves the mount behind a domain itself", late: "/late",
+			build: func(mid, late *App, start func(*App)) *App {
+				start(mid)
+				mid.Domain("example.com").Use("/late", late)
+				return mid
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			build := func(start func(*App)) *App {
+				mid := routerDomainWith("/early", domainTestApp("/x", "early"))
+				mid.Get("/own", func(c Ctx) error { return c.SendString("own") })
+				return tc.build(mid, mountTestApp(t, "late"), start)
+			}
+
+			app := build(func(started *App) { started.Handler() })
+			target := tc.prefix + tc.late
+			// Twice: app.Test runs the startup process on every call, and the second pass sees the mount expanded.
+			for range 2 {
+				apptest.ExpectBody(t, app, apptest.Req(MethodGet, target+"/x", host), StatusOK, "late")
+				apptest.ExpectBody(t, app, apptest.Req(MethodGet, tc.prefix+"/early/x", host), StatusOK, "early")
+				apptest.ExpectBody(t, app, apptest.Req(MethodGet, tc.prefix+"/own", host), StatusOK, "own")
+			}
+			// All of it: the automatic HEAD route, the error handler and the views of the app mounted later.
+			apptest.Expect(t, app, apptest.Req(MethodHead, target+"/x", host), StatusOK)
+			apptest.ExpectBody(t, app, apptest.Req(MethodGet, target+"/fail", host), StatusTeapot, "late failed")
+			apptest.ExpectBody(t, app, apptest.Req(MethodGet, target+"/view", host), StatusOK, "<h1>I'm Bruh</h1>")
+
+			// The routes of an app that had everything mounted on it before anything was started.
+			before := build(func(*App) {})
+			before.Handler()
+			require.Equal(t, routesText(before), routesText(app))
+		})
+	}
+}
+
+// Test_App_Mount_AfterFailedStart verifies that a start which failed while the routes of the mounts were put in is
+// finished by the next one, also when a route was registered in between. It used to count as done, and left the app
+// with the mounts it had not reached. A start that left them half in had the next one give the GET routes it had put
+// in automatic HEAD routes of their own, beside the HEAD routes of their app, which ran a handler twice.
+func Test_App_Mount_AfterFailedStart(t *testing.T) {
+	t.Parallel()
+	for _, registered := range []bool{false, true} {
+		t.Run(fmt.Sprintf("a route registered before the retry: %t", registered), func(t *testing.T) {
+			t.Parallel()
+			// early is reached before first, whose automatic HEAD route is refused once. The app lists one app for a
+			// prefix, which is second, so it only makes that route where it puts the routes of first in.
+			early := domainTestApp("/x", "early")
+			first, second := domainTestApp("/first", "first"), domainTestApp("/second", "second")
+			refused := false
+			first.Hooks().OnRoute(func(Route) error {
+				if refused {
+					return nil
+				}
+				refused = true
+				return errors.New("refused")
+			})
+			app := New()
+			app.Use("/early", early)
+			app.Use("/api", first)
+			app.Use("/api", second)
+
+			require.Panics(t, func() { app.Handler() })
+			if registered {
+				app.Get("/late", func(c Ctx) error { return c.SendString("late") })
+			}
+			apptest.ExpectBody(t, app, "/api/first", StatusOK, "first")
+			apptest.ExpectBody(t, app, "/api/second", StatusOK, "second")
+			apptest.ExpectBody(t, app, "/early/x", StatusOK, "early")
+			apptest.Expect(t, app, apptest.Req(MethodHead, "/api/first"), StatusOK)
+			apptest.Expect(t, app, apptest.Req(MethodHead, "/early/x"), StatusOK)
+			heads := slices.DeleteFunc(slices.Clone(app.stack[app.methodInt(MethodHead)]), func(route *Route) bool {
+				return route.Path != "/early/x"
+			})
+			require.Len(t, heads, 1, "one HEAD route for /early/x")
+		})
+	}
+}
+
+// Test_App_Mount_AnyOrder verifies that an app set up in any order, its apps started and mounted on in between, starts
+// with every mount taken in: none is left in its stack for the next app to copy.
+func Test_App_Mount_AnyOrder(t *testing.T) {
+	t.Parallel()
+	for seed := range uint64(400) {
+		app := headSetup(headSetupSteps(seed), false).apps[0]
+		for _, routes := range app.stack {
+			left := slices.ContainsFunc(routes, func(route *Route) bool { return route.mount })
+			require.False(t, left, "seed %d: a mount is left in the stack", seed)
+		}
+	}
+}
+
+// Test_App_Mount_AfterRender verifies that an app which rendered a view before an app was mounted on it uses the
+// views and the error handler of that app under its prefix: the first Render used to settle which prefixes have any.
+func Test_App_Mount_AfterRender(t *testing.T) {
+	t.Parallel()
+	app := New(Config{Views: domainTestEngine(t, "")})
+	app.Get("/test", func(c Ctx) error { return c.Render("index.tmpl", Map{"Title": "Hello, World!"}) })
+	apptest.ExpectBody(t, app, "/test", StatusOK, "<h1>Hello, World!</h1>")
+
+	app.Use("/sub", mountTestApp(t, "sub"))
+
+	apptest.ExpectBody(t, app, "/sub/view", StatusOK, "<h1>I'm Bruh</h1>")
+	apptest.ExpectBody(t, app, "/sub/fail", StatusTeapot, "sub failed")
+	apptest.ExpectBody(t, app, "/test", StatusOK, "<h1>Hello, World!</h1>")
+}
+
 // Test_App_Mount_ParametricPrefix verifies that a mount prefix carrying a
 // parameter is matched as a pattern, also when an outer mount applies the
 // prefix a second time. The prefix rewrites every route of the mounted app, so
