@@ -2978,6 +2978,34 @@ func Test_App_SkipUnmatchedRoutes_ResetContent(t *testing.T) {
 	}
 }
 
+// The response of a skipped 404 or 405 whose error handler gave the request up, as a timeout does, is not read
+// after that handler: the handler given up on may still write it, so even the content of a 205 is left to it, as
+// after the handlers.
+func Test_App_SkipUnmatchedRoutes_AbandonedResponse(t *testing.T) {
+	t.Parallel()
+	for _, ctx := range []struct {
+		app  func(...Config) *App
+		name string
+	}{{name: "default ctx", app: New}, {name: "custom ctx", app: newCustomApp}} {
+		t.Run(ctx.name, func(t *testing.T) {
+			t.Parallel()
+			app := ctx.app(Config{
+				SkipUnmatchedRoutes: true,
+				ErrorHandler: func(c Ctx, _ error) error {
+					c.Abandon()
+					return c.Status(StatusResetContent).SendString("left to the abandoned handler")
+				},
+			})
+			app.Use(func(c Ctx) error { return c.Next() })
+			app.Get("/ok", func(c Ctx) error { return c.SendString("ok") })
+
+			for _, req := range []*http.Request{apptest.Req(MethodGet, "/nope"), apptest.Req(MethodPost, "/ok")} {
+				apptest.ExpectBody(t, app, req, StatusResetContent, "left to the abandoned handler")
+			}
+		})
+	}
+}
+
 func Benchmark_SkipUnmatchedRoutes(b *testing.B) {
 	scenarios := []struct {
 		name        string
