@@ -553,8 +553,9 @@ func getBindingPrecedence(t reflect.Type) ([]bindSource, error) {
 
 // hasBodySource reports whether All binds the body: both Content-Type and body are set.
 // Content-Type goes first, so a streamed body All does not bind stays unread. A streamed body that cannot be read
-// fails All as it fails Body: a body past BodyLimit with 413 where Body decodes what Ctx.Body returns, and with a
-// parse failure where Body hands it to the form parser or a custom binder.
+// fails All here, before Body runs, and so for a custom context as well, whose own Body is not asked: a body past
+// BodyLimit with 413 where Body decodes what Ctx.Body returns, as Body fails it for DefaultCtx, and with a parse
+// failure where Body hands it to the form parser or a custom binder.
 func (b *Bind) hasBodySource() (bool, error) {
 	req := b.ctx.Request()
 	if len(req.Header.ContentType()) == 0 {
@@ -588,8 +589,8 @@ func (b *Bind) decodesRequestBody(ctype string) bool {
 // All binds values from URI params, the request body, the query string,
 // headers, and cookies into the provided struct in precedence order.
 // Returns *BindError on parse failure (manual mode) or *Error with status 400 (auto-handling mode).
-// A body Body refuses unread fails it the same way, such as a streamed JSON body past BodyLimit with
-// ErrRequestEntityTooLarge in both modes.
+// A streamed body that cannot be read fails it before Body runs, for a custom context as well: one past BodyLimit
+// with ErrRequestEntityTooLarge in both modes where Body would decode it as JSON, XML, MsgPack or CBOR.
 func (b *Bind) All(out any) error {
 	outVal := reflect.ValueOf(out)
 	if outVal.Kind() != reflect.Pointer || outVal.Elem().Kind() != reflect.Struct {

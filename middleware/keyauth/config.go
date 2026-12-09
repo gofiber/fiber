@@ -61,7 +61,8 @@ type Config struct {
 	// It is omitted, together with ErrorDescription, ErrorURI and Scope,
 	// when the request carried no credentials, the Bearer scheme with no
 	// token after it, or an Authorization scheme other than Bearer, as RFC
-	// 6750 section 3.1 asks.
+	// 6750 section 3.1 asks, unless the extractor failed with an error
+	// other than extractors.ErrNotFound.
 	//
 	// Optional. Default: "", which sends `invalid_token`.
 	Error string
