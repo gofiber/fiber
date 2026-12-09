@@ -27,6 +27,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/headerlist"
 	"github.com/gofiber/fiber/v3/internal/headerlookup"
 	"github.com/gofiber/fiber/v3/internal/personalheader"
+	"github.com/gofiber/fiber/v3/internal/precondition"
 	"github.com/gofiber/fiber/v3/internal/sizedstream"
 	"github.com/gofiber/fiber/v3/internal/unsent"
 	"github.com/gofiber/fiber/v3/log"
@@ -1094,9 +1095,11 @@ func New(config ...Config) fiber.Handler {
 					// If-None-Match is "*" or names the ETag or, only without that field, its If-Modified-Since is
 					// no earlier than the Last-Modified (RFC 9110 Section 13.2.2). Fresh judges that by the response
 					// built above, so the 304 says what the 200 would (Section 15.4.5). It walks every request
-					// header, so it is asked only about a request that sends one of the two fields.
+					// header, so it is asked only about a request that sends one of the two fields. An etag
+					// middleware in front that judges an If-Match by the tag of the 200 is sent the 200, since that
+					// condition comes before these (Section 13.2.2).
 					notModified := e.status == fiber.StatusOK &&
-						sendsValidator(&c.Request().Header, canonical) && c.Fresh()
+						sendsValidator(&c.Request().Header, canonical) && c.Fresh() && !precondition.Deferred(c.RequestCtx())
 					if !notModified {
 						// Copied, so a middleware that edits the body in place cannot edit the entry.
 						c.Response().SetBody(e.body)

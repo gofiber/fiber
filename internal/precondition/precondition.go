@@ -47,6 +47,13 @@ func Defer(ctx *fasthttp.RequestCtx) {
 	ctx.SetUserValue(deferKey{}, struct{}{})
 }
 
+// Deferred reports whether Defer was called for ctx. A handler that answers in place of the file server, as the cache
+// does with a stored response, then leaves the If-Match to the caller as well, and answers no 304 before it: the
+// condition is judged first (RFC 9110 Section 13.2.2).
+func Deferred(ctx *fasthttp.RequestCtx) bool {
+	return ctx.UserValue(deferKey{}) != nil
+}
+
 // Wrap returns handler, a fasthttp file server, run under the preconditions of
 // the request that the file server does not evaluate itself. canonical says
 // whether the request header stores its names in fasthttp's canonical form,
@@ -195,7 +202,7 @@ func serveIfMatch(ctx *fasthttp.RequestCtx, handler fasthttp.RequestHandler, can
 			serveIfNoneMatch(ctx, handler, canonical)
 			return
 		}
-	case ctx.UserValue(deferKey{}) != nil:
+	case Deferred(ctx):
 		serveWhole(ctx, handler)
 		return
 	}
