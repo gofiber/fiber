@@ -1406,7 +1406,7 @@ func Test_Transport_DoRedirects_EscapesLocationQuery(t *testing.T) {
 		{name: "query alone", location: "?q=a b", want: "/start?q=a%20b"},
 		{name: "relative path", location: "next?q=a b", want: "/next?q=a%20b"},
 		{name: "absolute URL", location: "http://example.com/p?q=a b", want: "/p?q=a%20b"},
-		{name: "fragment is not sent", location: "/p?q=a b#frag ment", want: "/p?q=a%20b"},
+		{name: "fragment is not sent", location: "/p?q=a b#a fragment", want: "/p?q=a%20b"},
 	} {
 		for _, asBuilt := range []bool{false, true} {
 			t.Run(tc.name+"/as built="+strconv.FormatBool(asBuilt), func(t *testing.T) {
