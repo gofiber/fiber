@@ -206,12 +206,20 @@ func (r *DefaultRes) Append(field string, values ...string) {
 	if updated == "" {
 		return
 	}
-	if multiLine {
-		// Set only rewrites the first field line; drop the extras that are
-		// now folded into the combined value.
-		r.c.fasthttp.Response.Header.Del(field)
+	if multiLine || r.storedUnderOtherSpelling(field, existing) {
+		r.Del(field)
 	}
 	r.Set(field, updated)
+}
+
+// storedUnderOtherSpelling reports whether the field line Append or Vary read
+// for key (existing) is stored under a spelling other than the one Set writes,
+// as a lower-case name kept by DisableHeaderNormalizing is. Set only rewrites
+// the first line stored under key's own spelling, so such a line, like the
+// extra lines of a multi-line field, has to be removed with Del, which removes
+// every spelling.
+func (r *DefaultRes) storedUnderOtherSpelling(key string, existing []byte) bool {
+	return len(existing) > 0 && len(r.c.fasthttp.Response.Header.Peek(key)) == 0
 }
 
 // varyAccept is the field list Format and AutoFormat add to Vary. It is
@@ -1712,9 +1720,8 @@ func (r *DefaultRes) Vary(fields ...string) {
 	existing, multiLine := peekJoinedResponseHeader(&r.c.fasthttp.Response.Header, HeaderVary)
 	existingStr := utils.UnsafeString(existing)
 	if slices.Contains(fields, "*") || headerlist.Contains(existingStr, "*") {
-		if multiLine {
-			// setCanonical only rewrites the first field line.
-			r.c.fasthttp.Response.Header.Del(HeaderVary)
+		if multiLine || r.storedUnderOtherSpelling(HeaderVary, existing) {
+			r.Del(HeaderVary)
 		}
 		r.setCanonical(HeaderVary, "*")
 		return
@@ -1723,9 +1730,8 @@ func (r *DefaultRes) Vary(fields ...string) {
 	if updated == "" {
 		return
 	}
-	if multiLine {
-		// Set only rewrites the first field line; fold the extras into one.
-		r.c.fasthttp.Response.Header.Del(HeaderVary)
+	if multiLine || r.storedUnderOtherSpelling(HeaderVary, existing) {
+		r.Del(HeaderVary)
 	}
 	r.Set(HeaderVary, updated)
 }

@@ -8820,6 +8820,51 @@ func Test_Ctx_Vary_CaseInsensitive(t *testing.T) {
 	})
 }
 
+// Test_Ctx_Vary_Append_LowerCaseName checks that Vary and Append fold a field
+// line kept under a lower-case name by DisableHeaderNormalizing into the line
+// they set, as Links does, rather than leave it beside that line.
+func Test_Ctx_Vary_Append_LowerCaseName(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		call  func(c Ctx)
+		name  string
+		key   string
+		value string
+		want  []string
+	}{
+		{name: "vary", key: "vary", value: "Origin", call: func(c Ctx) { c.Vary("Accept") }, want: []string{"Origin, Accept"}},
+		{name: "vary wildcard", key: "vary", value: "Origin", call: func(c Ctx) { c.Vary("*") }, want: []string{"*"}},
+		{
+			name: "vary on two lines", key: "vary", value: "Origin",
+			call: func(c Ctx) {
+				c.Response().Header.Add(HeaderVary, "Accept")
+				c.Vary("User-Agent")
+			},
+			want: []string{"Origin,Accept, User-Agent"},
+		},
+		{
+			name: "append", key: "cache-control", value: "no-store",
+			call: func(c Ctx) { c.Append(HeaderCacheControl, "private") }, want: []string{"no-store, private"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c := apptest.Ctx(t, New(Config{DisableHeaderNormalizing: true}))
+			c.Response().Header.DisableNormalizing()
+			c.Response().Header.Set(tc.key, tc.value)
+			tc.call(c)
+
+			var got []string
+			for k, v := range c.Response().Header.All() {
+				if utils.EqualFold(string(k), tc.key) {
+					got = append(got, string(v))
+				}
+			}
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
 func Benchmark_Ctx_Vary(b *testing.B) {
 	c := apptest.CtxAs[*DefaultCtx](b, New())
 
