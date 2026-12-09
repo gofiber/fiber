@@ -313,7 +313,7 @@ func Test_PlainGob_RefusesWhatGobRefuses(t *testing.T) {
 		"a count of more than there is":  session(2, str("k"), str("v")),
 		"a count of less than there is":  session(0, str("k"), str("v")),
 		"a count no stream holds":        session(math.MaxUint64, str("k"), str("v")),
-		"a name gob does not know":       session(1, str("k"), value("strin", gobString, message("v"))),
+		"a name gob does not know":       session(1, str("k"), value("strin", gobString, message("v"))), // cspell:disable-line
 		"a string under the id of ints":  session(1, str("k"), value("string", gobInt, message("v"))),
 		"an int under the id of strings": session(1, str("k"), value("int", gobString, uv(2))),
 		"an id of more than 32 bits":     session(1, str("k"), value("string", gobString+1<<32, message("v"))),
