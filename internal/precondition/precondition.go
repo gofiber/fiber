@@ -229,7 +229,7 @@ func serveIfUnmodifiedSince(ctx *fasthttp.RequestCtx, handler fasthttp.RequestHa
 	if ctx.Response.StatusCode() != fasthttp.StatusOK {
 		return
 	}
-	if modified, err := fasthttp.ParseHTTPDate(ctx.Response.Header.Peek(fasthttp.HeaderLastModified)); err == nil && modified.After(date) {
+	if modifiedAfter(&ctx.Response, date) {
 		refuse(&ctx.Response, &ahead.Header)
 		return
 	}
@@ -238,7 +238,18 @@ func serveIfUnmodifiedSince(ctx *fasthttp.RequestCtx, handler fasthttp.RequestHa
 		ctx.Response.ResetBody()
 		ahead.Header.CopyTo(&ctx.Response.Header)
 		serveIfNoneMatch(ctx, handler, canonical)
+		// The file may have been replaced since the first call read it, and the condition is about the one sent.
+		if status := ctx.Response.StatusCode(); (status == fasthttp.StatusOK || status == fasthttp.StatusPartialContent) &&
+			modifiedAfter(&ctx.Response, date) {
+			refuse(&ctx.Response, &ahead.Header)
+		}
 	}
+}
+
+// modifiedAfter reports whether the Last-Modified the file server wrote to resp is later than date.
+func modifiedAfter(resp *fasthttp.Response, date time.Time) bool {
+	modified, err := fasthttp.ParseHTTPDate(resp.Header.Peek(fasthttp.HeaderLastModified))
+	return err == nil && modified.After(date)
 }
 
 // serveIfNoneMatch runs handler without the If-Modified-Since field of a request that carries If-None-Match, or

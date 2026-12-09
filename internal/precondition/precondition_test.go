@@ -93,8 +93,9 @@ const (
 // fileServer stands for fasthttp's, as far as the conditions go: it misses a file that is not there, answers 304
 // to an If-Modified-Since that is not before modified and 206 to a Range, and sends the whole file otherwise.
 type fileServer struct {
-	seen    [][]string // the fields of partial each call was run with
-	missing bool
+	seen     [][]string // the fields of partial each call was run with
+	missing  bool
+	replaced bool // the file is replaced by a newer one once the first call has read it
 }
 
 func (f *fileServer) serve(ctx *fasthttp.RequestCtx) {
@@ -114,6 +115,10 @@ func (f *fileServer) serve(ctx *fasthttp.RequestCtx) {
 	case err == nil && !date.Before(modifiedAt):
 		ctx.Response.Reset()
 		ctx.Response.SetStatusCode(fasthttp.StatusNotModified)
+	case f.replaced && len(f.seen) > 1:
+		ctx.Response.Header.Set(fasthttp.HeaderLastModified, later)
+		ctx.Response.SetStatusCode(fasthttp.StatusPartialContent)
+		ctx.Response.SetBodyString("part of the newer file")
 	default:
 		ctx.Response.Header.Set(fasthttp.HeaderLastModified, modified)
 		ctx.Response.SetStatusCode(fasthttp.StatusOK)
@@ -144,6 +149,7 @@ func Test_Wrap_IfMatchAndIfUnmodifiedSince(t *testing.T) {
 		status    int
 		ahead     int // the status set ahead of the file server
 		missing   bool
+		replaced  bool
 		deferred  bool
 		lowerCase bool // names are stored as the peer sent them
 	}{
@@ -153,6 +159,10 @@ func Test_Wrap_IfMatchAndIfUnmodifiedSince(t *testing.T) {
 		{name: "earlier date", lines: []string{since, earlier}, status: 412, calls: 1},
 		{name: "earlier date and a range", lines: []string{since, earlier, byRng, "bytes=0-3"}, status: 412, calls: 1},
 		{name: "date of the file and a range", lines: []string{since, modified, byRng, "bytes=0-3"}, status: 206, body: "part", calls: 2},
+		{
+			name: "date of the file and a range, the file replaced in between", replaced: true,
+			lines: []string{since, modified, byRng, "bytes=0-3"}, status: 412, calls: 2,
+		},
 		{
 			name:  "date of the file, then not modified since",
 			lines: []string{since, modified, fasthttp.HeaderIfModifiedSince, modified}, status: 304, calls: 2,
@@ -217,7 +227,7 @@ func Test_Wrap_IfMatchAndIfUnmodifiedSince(t *testing.T) {
 				Defer(ctx)
 			}
 
-			files := &fileServer{missing: tc.missing}
+			files := &fileServer{missing: tc.missing, replaced: tc.replaced}
 			Wrap(files.serve, !tc.lowerCase)(ctx)
 
 			require.Equal(t, tc.status, ctx.Response.StatusCode())
