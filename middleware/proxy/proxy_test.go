@@ -3521,7 +3521,7 @@ func Test_Proxy_FieldNameNotATokenRefused(t *testing.T) {
 // Test_Proxy_MaxForwards checks that every helper applies Max-Forwards to a TRACE and to an OPTIONS (RFC 9110
 // Section 7.6.2): the value is counted down for the upstream, one that is no count is forwarded as received, and a
 // request with Max-Forwards: 0 is not forwarded. The proxy answers it as the final recipient, which it cannot do for
-// a TRACE and does for an OPTIONS: 200 without content, the methods the app routes in Allow.
+// a TRACE and does for an OPTIONS: 200 without content, the app's RequestMethods in Allow.
 func Test_Proxy_MaxForwards(t *testing.T) {
 	t.Parallel()
 	handlers := append(trailerHandlers(), realIPHandler{name: "DoRedirects", build: func(addr string) fiber.Handler {

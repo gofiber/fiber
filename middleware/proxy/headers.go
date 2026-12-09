@@ -285,9 +285,9 @@ func lastHop(c fiber.Ctx, req *fasthttp.Request, normalized bool) (bool, error) 
 }
 
 // answerOptions answers an OPTIONS request as its final recipient: 200 without content, for which a server MUST
-// send Content-Length: 0 (RFC 9110 Section 9.3.7), as fasthttp does for an empty body, and in Allow the methods the
-// app routes. Those are the ones that reach a proxy mounted with Use or All; a route does not tell which other
-// methods lead to its handler.
+// send Content-Length: 0 (RFC 9110 Section 9.3.7), as fasthttp does for an empty body, and in Allow the app's
+// RequestMethods, whatever routes are registered. Those are the methods that reach a proxy mounted with Use or All;
+// a route does not tell which other methods lead to its handler.
 func answerOptions(c fiber.Ctx) {
 	c.Response().ResetBody()
 	c.Status(fiber.StatusOK)
