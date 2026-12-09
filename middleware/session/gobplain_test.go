@@ -75,8 +75,9 @@ func plainGobSessions() map[string]map[any]any {
 		"deadline":        {absExpirationKey: at},
 		"deadline first":  {absExpirationKey: at, "john": "doe", "visits": 42},
 		"times":           {"utc": at, "local": at.In(time.Local), "fixed": at.In(fixed), "odd": at.In(odd), "zero": time.Time{}, at: "a key"},
-		"long string":     {"long": strings.Repeat("x", 300), "longer": strings.Repeat("y", 70_000), strings.Repeat("k", 200): 1},
-		"long bytes":      {"long": bytes.Repeat([]byte{0, 0xff}, 40_000)},
+		"long string":     {"long": strings.Repeat("x", 300), "longer": strings.Repeat("y", 60_000), strings.Repeat("k", 200): 1},
+		"long bytes":      {"long": bytes.Repeat([]byte{0, 0xff}, 30_000)},
+		"over the limit":  {"longest": strings.Repeat("z", 70_000), "bytes": bytes.Repeat([]byte{0, 0xff}, 40_000)},
 		"binary":          {"bytes": []byte{0, 0x7f, 0x80, 0xff}, "string": "\x00\xff\n\"", "gob": "\x0d\x7f\x04\x01\x02"},
 		"session of note": {"csrf": "0123456789abcdef0123456789abcdef", "theme": "dark", "locale": "en-US", "cart": int64(7), "ratio": 0.25},
 	}
@@ -158,8 +159,8 @@ func plainValueText(v any) string {
 }
 
 // Gob reads what encodePlainGob writes, and decodePlainGob reads what gob writes, into the
-// values gob reads: the two streams are one format. A session of one entry has one
-// encoding, and that is the one a gob.Encoder writes, byte for byte.
+// values gob reads, up to plainGobLimit: the two streams are one format. A session of one
+// entry has one encoding, and that is the one a gob.Encoder writes, byte for byte.
 func Test_PlainGob_MatchesGob(t *testing.T) {
 	t.Parallel()
 	registerPlainGobTypes()
@@ -170,12 +171,12 @@ func Test_PlainGob_MatchesGob(t *testing.T) {
 			for range 8 {
 				fromGob := gobStreamOf(values)
 				require.NotNil(t, fromGob)
-				require.True(t, requireReadAsGobReads(t, fromGob), "the stream of a gob.Encoder is read")
+				require.Equal(t, len(fromGob) <= plainGobLimit, requireReadAsGobReads(t, fromGob), "the stream of a gob.Encoder is read")
 
 				written, ok := encodePlainGob(values)
 				require.True(t, ok, "a session of plain values is encoded")
 				requireSameSession(t, viaGob(t, fromGob), viaGob(t, written))
-				require.True(t, requireReadAsGobReads(t, written), "what is written here is read here")
+				require.Equal(t, len(written) <= plainGobLimit, requireReadAsGobReads(t, written), "what is written here is read here")
 				if len(values) <= 1 {
 					require.Equal(t, fromGob, written, "one entry has one encoding")
 				}
@@ -358,6 +359,31 @@ func gobIDOf(tb testing.TB, opening string) int64 {
 	return id
 }
 
+// A stream longer than plainGobLimit is left to gob, which reads it, and one that is not is
+// read here.
+func Test_PlainGob_LeavesLongStreamsToGob(t *testing.T) {
+	t.Parallel()
+	registerPlainGobTypes()
+	// The streams of a session of one string, the longest within the limit and the shortest
+	// over it: the overhead grows with the string, so not every length is one of them.
+	var under, over []byte
+	for n := plainGobLimit - 256; n <= plainGobLimit; n++ {
+		stream, ok := encodePlainGob(map[any]any{"k": strings.Repeat("x", n)})
+		require.True(t, ok)
+		if len(stream) <= plainGobLimit {
+			under = stream
+		} else if over == nil {
+			over = stream
+		}
+	}
+	require.Greater(t, len(under), plainGobLimit-8)
+	require.Less(t, len(over), plainGobLimit+8)
+
+	require.True(t, requireReadAsGobReads(t, under), "a stream of %d bytes is read", len(under))
+	require.False(t, requireReadAsGobReads(t, over), "a stream of %d bytes is left to gob", len(over))
+	require.Contains(t, viaGob(t, over), "k", "gob reads it")
+}
+
 // A session of plain values is stored and loaded without encoding/gob, with the values, and
 // the types, it was given; one that holds anything else is stored and loaded as before.
 func Test_Session_PlainValuesAreStoredAsGob(t *testing.T) {
@@ -435,6 +461,34 @@ func Test_Session_LoadsWhatGobStored(t *testing.T) {
 	require.IsType(t, time.Time{}, fromGob[absExpirationKey])
 }
 
+// Saving and loading a session of plain values takes a few allocations, where gob takes tens
+// to save it and hundreds to load it. gobFormat.encode and data.decode are what Save and Get
+// call, so either of them handing such a session to gob fails here, which the tests of the
+// stream alone would not notice.
+//
+// Intentionally not parallel: apptest.FewestAllocs runs testing.AllocsPerRun, which panics in a parallel test.
+func Test_Session_PlainValuesSkipGob(t *testing.T) {
+	registerPlainGobTypes()
+	values := map[any]any{"user_id": 123, "name": "john", "authenticated": true, absExpirationKey: time.Unix(1_700_000_000, 0).UTC()}
+	raw, err := (gobFormat{}).encode(values)
+	require.NoError(t, err)
+
+	saved := apptest.FewestAllocs(5, 100, func() {
+		if _, err := (gobFormat{}).encode(values); err != nil {
+			t.Fatal(err)
+		}
+	})
+	loaded := apptest.FewestAllocs(5, 100, func() {
+		d := acquireData()
+		if _, err := d.decode(raw); err != nil {
+			t.Fatal(err)
+		}
+		releaseData(d)
+	})
+	require.LessOrEqual(t, saved, float64(10), "gob takes over 30 to save it")
+	require.LessOrEqual(t, loaded, float64(40), "gob takes over 200 to load it")
+}
+
 func FuzzPlainGobDecode(f *testing.F) {
 	registerPlainGobTypes()
 	for _, values := range plainGobSessions() {
@@ -477,8 +531,8 @@ func FuzzPlainGobEncode(f *testing.F) {
 			return
 		}
 		require.True(t, ok)
-		require.True(t, requireReadAsGobReads(t, fromGob))
-		require.True(t, requireReadAsGobReads(t, written))
+		require.Equal(t, len(fromGob) <= plainGobLimit, requireReadAsGobReads(t, fromGob))
+		require.Equal(t, len(written) <= plainGobLimit, requireReadAsGobReads(t, written))
 		requireSameSession(t, viaGob(t, fromGob), viaGob(t, written))
 	})
 }

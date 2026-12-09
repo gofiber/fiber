@@ -59,8 +59,14 @@ const (
 	gobFirstUserID = 64
 
 	// gobTooBig is the size from which gob refuses a message, on the platforms where it
-	// refuses the smallest. No stream that long is read or written here.
+	// refuses the smallest. No stream that long is written here.
 	gobTooBig = 1 << 30
+
+	// plainGobLimit is the longest stream decodePlainGob reads. A stream it gives up on,
+	// one that holds a struct after a long string, say, is read again by gob, and what
+	// was copied out of it before was copied for nothing. The set-up a gob.Decoder needs
+	// costs little next to reading a longer one, so gob reads it from the start.
+	plainGobLimit = 64 << 10
 )
 
 // The description of map[interface{}]interface{} as gob writes it, around the id of the
@@ -179,11 +185,12 @@ func (r *plainGobReader) nextMessage() bool {
 }
 
 // decodePlainGob reads raw, the gob stream of a session, into into, which is empty, if
-// it is the stream of a session of plain values (see the head of the file). It reports
-// whether it did: a stream it does not read is one for encoding/gob, and leaves into
-// empty. The values are copies that share nothing with raw.
+// it is the stream of a session of plain values (see the head of the file) of no more
+// than plainGobLimit bytes. It reports whether it did: a stream it does not read is one
+// for encoding/gob, and leaves into empty. The values are copies that share nothing with
+// raw.
 func decodePlainGob(raw []byte, into map[any]any) bool {
-	if len(raw) >= gobTooBig {
+	if len(raw) > plainGobLimit {
 		return false
 	}
 	r := plainGobReader{rest: raw}
@@ -656,6 +663,18 @@ func (w *plainGobWriter) appendTime(dst []byte, t time.Time) ([]byte, bool) {
 	return appendGobCounted(append(dst, w.time.value...), encoded), true
 }
 
+// isPlainGobValue reports whether appendValue writes v: whether it is nil or a plain
+// value. A time.Time it may still refuse, for a zone gob cannot send.
+func isPlainGobValue(v any) bool {
+	switch v.(type) {
+	case nil, string, bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, uintptr,
+		float32, float64, complex64, complex128, []byte, time.Time, absExpirationKeyType:
+		return true
+	default:
+		return false
+	}
+}
+
 // appendValue appends v, a key or a value of a session, as gob sends an interface{} that
 // holds it. It reports false for a value that is not plain.
 func (w *plainGobWriter) appendValue(dst []byte, v any) ([]byte, bool) {
@@ -716,6 +735,14 @@ func (w *plainGobWriter) appendValue(dst []byte, v any) ([]byte, bool) {
 // them, and their keys, are plain values (see the head of the file). It reports whether
 // they are: a session that holds anything else is one for encoding/gob.
 func encodePlainGob(values map[any]any) ([]byte, bool) {
+	// Every key and value is looked at before anything is written: gob encodes a session
+	// that holds anything else, and a long string or []byte in front of that would have
+	// been copied here for nothing.
+	for key, value := range values {
+		if !isPlainGobValue(key) || !isPlainGobValue(value) {
+			return nil, false
+		}
+	}
 	mapWords := gobMapWords()
 	if mapWords == nil {
 		return nil, false
