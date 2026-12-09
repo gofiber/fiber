@@ -14,9 +14,7 @@ import (
 	"sync"
 	"unicode/utf8"
 
-	"github.com/gofiber/fiber/v3/internal/mediatype"
 	"github.com/gofiber/fiber/v3/internal/paramdelim"
-	"github.com/gofiber/fiber/v3/internal/quotedstring"
 	"github.com/gofiber/utils/v2"
 	"github.com/valyala/fasthttp"
 )
@@ -475,7 +473,8 @@ func parserRequestHeader(c *Client, req *Request) error {
 			}
 			req.boundary += randStr
 		}
-		req.RawRequest.Header.SetMultipartFormBoundary(boundaryParam(req.boundary))
+		// fasthttp writes a boundary that is not a token as a quoted-string (RFC 9110 Section 5.6.6).
+		req.RawRequest.Header.SetMultipartFormBoundary(req.boundary)
 		// Copy the full value. The header's buffer can change before a resend.
 		req.generatedContentType = string(req.RawRequest.Header.ContentType())
 	default:
@@ -524,17 +523,6 @@ func parserRequestHeader(c *Client, req *Request) error {
 	}
 
 	return nil
-}
-
-// boundaryParam returns boundary as the value of the Content-Type parameter, which is a token or a
-// quoted-string (RFC 9110 Section 5.6.6). The boundaries RFC 2046 Section 5.1.1 allows include some
-// that are no token, such as "a:b" or one with a space: those are written in quotes, as
-// mime/multipart's FormDataContentType writes them, and a token goes out as it is.
-func boundaryParam(boundary string) string {
-	if mediatype.IsToken(utils.UnsafeBytes(boundary)) {
-		return boundary
-	}
-	return `"` + quotedstring.Escape(boundary) + `"`
 }
 
 // parserRequestBody serializes the request body based on its type and sets it into the RawRequest.
