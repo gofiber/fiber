@@ -247,7 +247,9 @@ The jar follows RFC 6265 for storage and retrieval:
   ([RFC 6265, Section 5.1.4](https://www.rfc-editor.org/rfc/rfc6265#section-5.1.4)
   matches the two as they were sent). An escaped slash reads as a slash there,
   in the attribute as in the path of a request. `CookieJar.Get` returns the
-  path decoded.
+  path decoded. An attribute whose escapes decode to `;`, a CR or an LF, which
+  the path of a cookie cannot hold, is kept as written instead, so its cookie
+  is not sent to the path it names.
 - Cookies are identified by the triple (name, domain, path), so the same name
   can be stored at several paths at once. When more than one applies to a
   request, the one with the longest path wins.
@@ -319,8 +321,16 @@ The jar follows RFC 6265 for storage and retrieval:
   carried back to its parent, and a host other than the original one is sent
   the cookies it set itself. Under every other name the chain carries what the
   request started with, as described above. A chain follows at most 256 cookie
-  names this way; a cookie named past that is stored and left off the hops that
-  remain.
+  names this way. A redirect that sets or expires a cookie under a name past
+  those changes the jar alone: the hops that remain carry what the request
+  carried under that name, so a new cookie is not sent on them, and a cookie
+  the request carried keeps its value, even once expired, unless the limit
+  below drops it. A hop carries at most 64 cookies of the jar, as the first
+  request does: past that, it keeps those the jar sends to it, the most
+  specific first. The cookies set with `SetCookie` or a `Cookie` header, on the
+  request or the client, are kept and not counted, and a client with a final
+  request hook, which can set cookies that cannot be told from the jar's, drops
+  none.
 
 ### Request
 

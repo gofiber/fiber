@@ -567,7 +567,8 @@ const maxRedirectCookieNames = 256
 type cookieNames [][]byte
 
 // add notes a copy of name unless it is noted already. A nil list notes nothing, and neither does a
-// full one: a name left out is never written by writeRedirectCookies, so it reaches no later hop.
+// full one. writeRedirectCookies never writes a name left out: the later hops carry the cookie the
+// request carried under it, if any, even one the redirect expired, unless limitRedirectCookies drops it.
 func (n *cookieNames) add(name []byte) {
 	if n == nil || len(*n) >= maxRedirectCookieNames {
 		return
