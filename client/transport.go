@@ -45,7 +45,10 @@ type redirectOptions struct {
 	jar *CookieJar
 	// call is the watch of the call the chain belongs to, which the transport goroutine can outlive:
 	// the jar is used under it, so not once the caller, who may release the jar, has its answer.
-	call             *cancelContext
+	call *cancelContext
+	// caller tells the cookies the caller gave the request from the jar's, of which a hop carries at
+	// most maxCookiesPerRequest, as the first one does. nil: they cannot be told apart, and none is dropped.
+	caller           cookieCaller
 	sensitiveHeaders crosshost.HeaderNames
 	maxRedirects     int
 }
@@ -69,7 +72,7 @@ func (o *redirectOptions) writeCookies(req *fasthttp.Request) bool {
 	if !o.call.hold() {
 		return false
 	}
-	o.jar.writeRedirectCookies(req)
+	o.jar.writeRedirectCookies(req, o.caller)
 	o.call.release()
 	return true
 }

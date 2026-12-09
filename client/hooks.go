@@ -525,6 +525,43 @@ func parserRequestHeader(c *Client, req *Request) error {
 	return nil
 }
 
+// callerCookies sets on the header of own the cookies the caller gave c.req, which parserRequestHeader
+// merged with the jar's: those of the Cookie header of the request, or of the client's where the request
+// has none, and those set with SetCookie on either. It reports false when the client has final request
+// hooks, which may have set cookies of their own on the request after that merge.
+func (c *core) callerCookies(own *fasthttp.Request) bool {
+	// The write lock, as for parserRequestHeader: Cookies parses the Cookie lines of a header in place.
+	c.client.mu.Lock()
+	defer c.client.mu.Unlock()
+
+	if len(c.client.finalRequestHooks) > 0 {
+		return false
+	}
+	header := c.req.header.RequestHeader
+	if !hasCookies(header) {
+		header = c.client.header.RequestHeader
+	}
+	for key, val := range header.Cookies() {
+		own.Header.SetCookieBytesKV(key, val)
+	}
+	for key, val := range c.client.cookies.All() {
+		own.Header.SetCookie(key, val)
+	}
+	for key, val := range c.req.cookies.All() {
+		own.Header.SetCookie(key, val)
+	}
+
+	return true
+}
+
+// hasCookies reports whether h carries a cookie.
+func hasCookies(h *fasthttp.RequestHeader) bool {
+	for range h.Cookies() {
+		return true
+	}
+	return false
+}
+
 // parserRequestBody serializes the request body based on its type and sets it into the RawRequest.
 // It runs outside the client lock (see runBuiltinRequestHooks), so it takes the marshalers through their getters.
 func parserRequestBody(c *Client, req *Request) error {

@@ -611,8 +611,10 @@ func (cj *CookieJar) readRedirect(req *fasthttp.Request, resp *fasthttp.Response
 // sends it to and no other, whatever host the chain started on, and the one it expires goes.
 //
 // The cookies req was given before the first hop are left as they are under every other name:
-// a chain does not pick its cookies anew for each hop.
-func (cj *CookieJar) writeRedirectCookies(req *fasthttp.Request) {
+// a chain does not pick its cookies anew for each hop. A hop carries at most maxCookiesPerRequest
+// cookies of the jar all the same, as the first one does (limitRedirectCookies): caller tells the
+// cookies the caller gave the request, which it keeps, from the jar's.
+func (cj *CookieJar) writeRedirectCookies(req *fasthttp.Request, caller cookieCaller) {
 	names, noted := req.UserValue(redirectCookiesKey{}).(*cookieNames)
 	if !noted {
 		return
@@ -629,9 +631,69 @@ func (cj *CookieJar) writeRedirectCookies(req *fasthttp.Request) {
 			req.Header.DelCookieBytes(name)
 		}
 	}
+	limitRedirectCookies(req, cookies, caller)
 
 	for _, c := range cookies {
 		fasthttp.ReleaseCookie(c)
+	}
+}
+
+// cookieCaller tells the cookies the caller gave a request from those its jar gave it.
+type cookieCaller interface {
+	// callerCookies sets on the header of own the cookies the caller gave the request and reports
+	// whether it could: false when some of them cannot be told from the jar's.
+	callerCookies(own *fasthttp.Request) bool
+}
+
+// limitRedirectCookies holds req, whose Cookie header writeRedirectCookies has brought in line, to
+// maxCookiesPerRequest cookies of the jar, as dumpCookiesToReq holds the first hop: the cookies the
+// redirects set, of up to maxRedirectCookieNames names, were added to those req started with.
+// cookies are those the jar sends to the URI of req, the most specific first. Over the limit, req
+// keeps those of its cookies that come first in that order, a cookie the jar does not send there
+// coming after them all. The cookies the caller gave the request are kept and not counted, and none
+// is dropped when caller is nil or cannot tell them from the jar's.
+func limitRedirectCookies(req *fasthttp.Request, cookies []*fasthttp.Cookie, caller cookieCaller) {
+	if caller == nil {
+		return
+	}
+	carried := 0
+	for range req.Header.Cookies() {
+		carried++
+	}
+	if carried <= maxCookiesPerRequest {
+		return
+	}
+	own := fasthttp.AcquireRequest()
+	defer fasthttp.ReleaseRequest(own)
+	if !caller.callerCookies(own) {
+		return
+	}
+
+	type rankedCookie struct {
+		name []byte
+		rank int // the place of the jar's cookie of name in cookies; past them all for one it does not send
+	}
+	jar := make([]rankedCookie, 0, carried)
+	for name := range req.Header.Cookies() {
+		if requestHasCookie(own, name) {
+			continue
+		}
+		rank := len(cookies) + len(jar)
+		for i, c := range cookies {
+			if bytes.Equal(c.Key(), name) {
+				rank = i
+				break
+			}
+		}
+		// A copy: deleting a cookie moves the others, names included.
+		jar = append(jar, rankedCookie{name: bytes.Clone(name), rank: rank})
+	}
+	if len(jar) <= maxCookiesPerRequest {
+		return
+	}
+	slices.SortStableFunc(jar, func(a, b rankedCookie) int { return cmp.Compare(a.rank, b.rank) })
+	for _, c := range jar[maxCookiesPerRequest:] {
+		req.Header.DelCookieBytes(c.name)
 	}
 }
 

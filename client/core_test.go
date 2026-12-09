@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -763,6 +764,87 @@ func Test_Core_RedirectCookies(t *testing.T) {
 		require.NoError(t, client.DoRedirects(req, resp, 5))
 		require.Equal(t, []string{site + "/login|", site + "/home|"}, *sent)
 		require.Empty(t, jar.hostCookies)
+	})
+
+	// A hop carries at most maxCookiesPerRequest cookies of the jar, as the first one does: past them, a redirect that
+	// sets cookies leaves those the jar sends to the hop, the most specific first. The cookies the caller gave the
+	// request stay. A final request hook can set cookies that cannot be told from the jar's, so with one all stay.
+	t.Run("a hop carries at most 64 cookies of the jar", func(t *testing.T) {
+		t.Parallel()
+		// numbered returns n cookies named prefix and a number from 00, each followed by rest.
+		numbered := func(prefix string, n int, rest string) []string {
+			list := make([]string, n)
+			for i := range list {
+				list[i] = fmt.Sprintf("%s%02d%s", prefix, i, rest)
+			}
+			return list
+		}
+		header := func(cookies ...[]string) string { return strings.Join(slices.Concat(cookies...), "; ") }
+		stored := numbered("c", maxCookiesPerRequest, "=v")
+		for _, tc := range []struct {
+			setup      func(client *Client, req *Request)
+			name       string
+			first      string   // the Cookie header of the request for /start
+			want       string   // the Cookie header of the request for /next
+			setCookies []string // the Set-Cookie lines of the redirect to /next
+		}{
+			{
+				name: "one cookie past them", setCookies: []string{"new=1; Path=/next"},
+				first: header(stored), want: header(stored[1:], []string{"new=1"}),
+			},
+			{
+				name: "as many past them", setCookies: numbered("new", maxCookiesPerRequest, "=1; Path=/next"),
+				first: header(stored), want: header(numbered("new", maxCookiesPerRequest, "=1")),
+			},
+			{
+				name: "with the cookies of the caller", setCookies: []string{"new=1; Path=/next"},
+				setup: func(client *Client, req *Request) {
+					client.SetCookie("cli", "1")
+					req.SetHeader(fasthttp.HeaderCookie, "hdr=1").SetCookie("own", "1")
+				},
+				first: header([]string{"hdr=1"}, stored, []string{"cli=1", "own=1"}),
+				want:  header([]string{"hdr=1"}, stored[1:], []string{"cli=1", "own=1", "new=1"}),
+			},
+			{
+				name: "a cookie set again beside one of the caller", setCookies: []string{"c05=w; Path=/"},
+				setup: func(_ *Client, req *Request) { req.SetCookie("own", "1") },
+				first: header(stored, []string{"own=1"}),
+				want:  header(stored[:5], []string{"c05=w"}, stored[6:], []string{"own=1"}),
+			},
+			{
+				name: "with the Cookie header of the client", setCookies: []string{"new=1; Path=/next"},
+				setup: func(client *Client, _ *Request) { client.SetHeader(fasthttp.HeaderCookie, "hdr=1") },
+				first: header([]string{"hdr=1"}, stored), want: header([]string{"hdr=1"}, stored[1:], []string{"new=1"}),
+			},
+			{
+				name: "with a final request hook", setCookies: []string{"new=1; Path=/next"},
+				setup: func(client *Client, _ *Request) {
+					client.AddFinalRequestHook(func(_ *Client, req *Request) error {
+						req.RawRequest.Header.SetCookie("hook", "1")
+						return nil
+					})
+				},
+				first: header(stored, []string{"hook=1"}), want: header(stored, []string{"hook=1", "new=1"}),
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				jar := clientTestCJar(t)
+				for _, c := range numbered("c", maxCookiesPerRequest, "=v; Path=/") {
+					clientTestCReceive(jar, "example.com", "/", c)
+				}
+				client, sent := chain(jar, clientTestCFoundWith("/next", tc.setCookies...))
+				req := clientTestBRequest(t).SetClient(client).SetMaxRedirects(5)
+				if tc.setup != nil {
+					tc.setup(client, req)
+				}
+
+				resp, err := req.Get(site + "/start")
+				require.NoError(t, err)
+				resp.Close()
+				require.Equal(t, []string{site + "/start|" + tc.first, site + "/next|" + tc.want}, *sent)
+			})
+		}
 	})
 
 	// The transport goroutine can outlive its call, and the caller may release the jar once it has its answer.
