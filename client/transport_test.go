@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1411,9 +1412,16 @@ func Test_Transport_DoRedirects_EscapesLocationQuery(t *testing.T) {
 		for _, asBuilt := range []bool{false, true} {
 			t.Run(tc.name+"/as built="+strconv.FormatBool(asBuilt), func(t *testing.T) {
 				t.Parallel()
-				seen := make(chan string, 2)
+				// Recorded without blocking the handler, and read once the chain has ended, so that a chain
+				// of other length than two fails the comparison instead of waiting on the server.
+				var (
+					mu   sync.Mutex
+					seen []string
+				)
 				dial := clientTestCServe(t, func(ctx *fasthttp.RequestCtx) {
-					seen <- string(ctx.Request.Header.RequestURI())
+					mu.Lock()
+					seen = append(seen, string(ctx.Request.Header.RequestURI()))
+					mu.Unlock()
 					if string(ctx.Path()) == "/start" && ctx.QueryArgs().Len() == 0 {
 						ctx.Response.Header.Set(fiber.HeaderLocation, tc.location)
 						ctx.SetStatusCode(fasthttp.StatusFound)
@@ -1422,11 +1430,14 @@ func Test_Transport_DoRedirects_EscapesLocationQuery(t *testing.T) {
 				req, resp := clientTestCReqResp(t)
 				req.SetRequestURI("http://example.com/start")
 
-				transport := newStandardClientTransport(&fasthttp.Client{DisablePathNormalizing: asBuilt, Dial: dial})
+				transport := newStandardClientTransport(&fasthttp.Client{
+					DisablePathNormalizing: asBuilt, Dial: dial, ReadTimeout: 5 * time.Second,
+				})
 				require.NoError(t, transport.DoRedirects(req, resp, &redirectOptions{maxRedirects: 3}))
 				require.Equal(t, fasthttp.StatusOK, resp.StatusCode(), "the server refuses a request line it cannot read")
-				require.Equal(t, "/start", <-seen)
-				require.Equal(t, tc.want, <-seen)
+				mu.Lock()
+				defer mu.Unlock()
+				require.Equal(t, []string{"/start", tc.want}, seen)
 			})
 		}
 	}
