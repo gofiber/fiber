@@ -178,14 +178,18 @@ Each `SortField` has a `Field` name and an `Order`, serialized as `field` and `o
 |:------------------------------------------------|:---------------------------------------------------------------|
 | `Start() int`                                   | Returns calculated start index (from page/limit or offset)     |
 | `SortBy(field, order)`                          | Adds a sort field (chainable)                                  |
-| `NextPageURL(baseURL)`                          | Generates next page URL with default keys                      |
+| `NextPageURL(baseURL)`                          | Generates next page URL with configured keys                      |
 | `NextPageURLWithKeys(baseURL, pageKey, limitKey)` | Generates next page URL with custom query keys               |
-| `PreviousPageURL(baseURL)`                      | Generates previous page URL (empty on page 1)                  |
+| `PreviousPageURL(baseURL)`                      | Generates previous page URL with configured keys                  |
 | `PreviousPageURLWithKeys(baseURL, pageKey, limitKey)` | Generates previous page URL with custom query keys       |
 | `NextCursorURL(baseURL)`                        | Generates next cursor URL (empty if no more)                   |
 | `NextCursorURLWithKeys(baseURL, cursorKey, limitKey)` | Generates next cursor URL with custom query keys         |
 | `CursorValues()`                                | Decodes cursor token into key-value map (`nil` for an empty or invalid token); numbers decode as `float64` with the default JSON decoder |
 | `SetNextCursor(values)`                         | Encodes values into cursor token, sets `NextCursor` and `HasMore`; returns an error wrapping `paginate.ErrCursorEncode` |
+
+With a positive `Offset`, next and previous links move the offset by `Limit` using the configured `OffsetKey`. For example, `/items?offset=25&limit=10` links to offsets `35` and `15`. A previous link that reaches zero starts at the beginning. In page mode, the first page has no previous link.
+
+`NextPageURL` and `PreviousPageURL` use the configured `PageKey` and `LimitKey`. A manually created `PageInfo` uses `page`, `limit`, and `offset` by default.
 
 ## Safety
 
@@ -197,4 +201,4 @@ Each `SortField` has a `Field` name and an `Order`, serialized as `field` and `o
 - `SetNextCursor` returns an error if the encoded token would exceed 2048 characters, preventing the server from issuing cursors it would later reject
 - Invalid cursor tokens return `400 Bad Request` via Fiber's error handler
 - If `DefaultSort` is not included in `AllowedSorts`, it falls back to the first allowed sort field
-- URL helpers preserve existing query parameters when building pagination links
+- URL helpers preserve filters and other query parameters unrelated to pagination

@@ -6,6 +6,8 @@ import (
 	"github.com/gofiber/fiber/v3"
 )
 
+const defaultOffsetKey = "offset"
+
 // Config defines the config for the pagination middleware.
 type Config struct {
 	// Next defines a function to skip this middleware when returned true.
@@ -76,7 +78,7 @@ var ConfigDefault = Config{
 	DefaultLimit: 10,
 	MaxLimit:     DefaultMaxLimit,
 	DefaultSort:  "id",
-	OffsetKey:    "offset",
+	OffsetKey:    defaultOffsetKey,
 	CursorKey:    "cursor",
 }
 
