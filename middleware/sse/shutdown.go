@@ -74,16 +74,21 @@ var appShutdowns shutdownSignals
 func (s *shutdownSignals) of(app *fiber.App) *shutdownSignal {
 	key := weak.Make(app)
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if signal, ok := s.byApp[key]; ok {
+	signal, known := s.byApp[key]
+	if !known {
+		signal = newShutdownSignal()
+		if s.byApp == nil {
+			s.byApp = make(map[weak.Pointer[fiber.App]]*shutdownSignal)
+		}
+		s.byApp[key] = signal
+	}
+	s.mu.Unlock()
+	if known {
 		return signal
 	}
 
-	signal := newShutdownSignal()
-	if s.byApp == nil {
-		s.byApp = make(map[weak.Pointer[fiber.App]]*shutdownSignal)
-	}
-	s.byApp[key] = signal
+	// Outside the lock of the registry, which the apps share: registering a hook takes the
+	// lock of the app.
 	hooks := app.Hooks()
 	hooks.OnPreShutdown(func() error {
 		signal.begin()

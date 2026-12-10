@@ -1225,8 +1225,8 @@ func Test_SSE_ShutdownSignal(t *testing.T) {
 }
 
 // Test_SSE_ShutdownSignals covers the registry of the signals: one for each app, whichever
-// handler asks, and none for an app that has been collected, which the registry must not
-// keep alive.
+// handler asks and however often, hooked into the shutdown of the app once, and none for an
+// app that has been collected, which the registry must not keep alive.
 func Test_SSE_ShutdownSignals(t *testing.T) {
 	t.Parallel()
 	var signals shutdownSignals
@@ -1234,6 +1234,17 @@ func Test_SSE_ShutdownSignals(t *testing.T) {
 	signal := signals.of(app)
 	require.Same(t, signal, signals.of(app))
 	require.NotSame(t, signal, signals.of(other))
+
+	// Each hook that feeds the signal counts the shutdown it sees begin.
+	var hooked int
+	app.Hooks().OnPreShutdown(func() error {
+		signal.mu.Lock()
+		defer signal.mu.Unlock()
+		hooked = signal.running
+		return nil
+	})
+	require.NoError(t, app.Shutdown())
+	require.Equal(t, 1, hooked, "a request after the first hooked into the shutdown again")
 
 	collected := func() weak.Pointer[fiber.App] {
 		gone := fiber.New()
