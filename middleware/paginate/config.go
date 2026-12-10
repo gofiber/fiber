@@ -13,6 +13,15 @@ type Config struct {
 	// Next defines a function to skip this middleware when returned true.
 	Next func(c fiber.Ctx) bool
 
+	// LinkBaseURL returns the URL of the current page that the targets of the
+	// Link header are built from, for clients that do not resolve relative
+	// references, such as "https://api.example.com" + c.OriginalURL(). Build
+	// it from a host you trust, not from the request's Host header.
+	//
+	// Optional. Default: nil, which uses c.OriginalURL() and makes the targets
+	// references relative to the request URI (RFC 8288 Section 3.1).
+	LinkBaseURL func(c fiber.Ctx) string
+
 	// PageKey is the query string key for page number.
 	//
 	// Optional. Default: "page"
@@ -67,6 +76,15 @@ type Config struct {
 	//
 	// Optional. Default: 100
 	MaxLimit int
+
+	// LinkHeader adds the links of the page to the response's Link header
+	// (RFC 8288) after the handler returned without an error and with a 2xx
+	// status, from the total or the next cursor the handler set. A handler that
+	// sends the response itself, with c.End() for example, calls
+	// PageInfo.SetLinkHeader before.
+	//
+	// Optional. Default: false
+	LinkHeader bool
 }
 
 // ConfigDefault is the default config.

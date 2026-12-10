@@ -166,8 +166,16 @@ func Test_PageInfoPageURLs(t *testing.T) {
 		},
 		{prevWithKeys, "Previous with keys, first page returns empty", items, "", PageInfo{Page: 1, Limit: 15}},
 		{next, "Next returns an unparsable base URL as is", "http://[::1", "http://[::1", PageInfo{Page: 2, Limit: 10}},
-		{next, "Next keeps a value holding a semicolon", "/items?filter=a;b&page=2", "/items?filter=a%3Bb&limit=10&page=3", PageInfo{Page: 2, Limit: 10}},
-		{next, "Next keeps a percent sign that starts no escape", "/items?q=100%&page=2", "/items?limit=10&page=3&q=100%25", PageInfo{Page: 2, Limit: 10}},
+		{
+			next, "Next keeps a value holding a semicolon", "/items?filter=a;b&page=2",
+			"/items?filter=a%3Bb&limit=10&page=3",
+			PageInfo{Page: 2, Limit: 10},
+		},
+		{
+			next, "Next keeps a percent sign that starts no escape", "/items?q=100%&page=2",
+			"/items?limit=10&page=3&q=100%25",
+			PageInfo{Page: 2, Limit: 10},
+		},
 		{next, "Next replaces an encoded page key", "/items?p%61ge=2&x=1", "/items?limit=10&page=3&x=1", PageInfo{Page: 2, Limit: 10}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -217,10 +225,12 @@ func Test_PaginatePageLinksKeepQuery(t *testing.T) {
 			return fiber.ErrBadRequest
 		}
 		c.Set("X-Next", info.NextPageURL(c.OriginalURL()))
-		return c.SendString(c.Query("filter") + "|" + c.Query("q") + "|" + c.Query("name") + "|" + strconv.Itoa(info.Page))
+		values := []string{c.Query("filter"), c.Query("q"), c.Query("name"), strconv.Itoa(info.Page)}
+		return c.SendString(strings.Join(values, "|"))
 	})
 
-	resp := apptest.ExpectBody(t, app, "/items?filter=a;b&q=100%&name=caf%C3%A9&page=2", fiber.StatusOK, "a;b|100%|café|2")
+	const target = "/items?filter=a;b&q=100%&name=caf%C3%A9&page=2"
+	resp := apptest.ExpectBody(t, app, target, fiber.StatusOK, "a;b|100%|café|2")
 	apptest.ExpectBody(t, app, resp.Header.Get("X-Next"), fiber.StatusOK, "a;b|100%|café|3")
 }
 
@@ -317,7 +327,10 @@ func Test_NextCursorURL(t *testing.T) {
 			(*PageInfo).NextCursorURL, "drops the old cursor, the page and the offset",
 			users + "?page=3&offset=20&cursor=old&filter=active", users + "?cursor=%s&filter=active&limit=20", true,
 		},
-		{withKeys, "with keys drops the default cursor key", users + "?cursor=old&page=3", users + "?after=%s&per_page=20", true},
+		{
+			withKeys, "with keys drops the default cursor key",
+			users + "?cursor=old&page=3", users + "?after=%s&per_page=20", true,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -537,7 +550,10 @@ func Test_PaginateCursorLinksAdvance(t *testing.T) {
 	}{
 		{"default keys", "/?limit=5&page=3&offset=20", "cursor", "limit", Config{}, 1},
 		{"custom keys through the alias", "/?starting_after=" + cursorFor(0) + "&size=5&page=3", "after", "size", renamed, 1},
-		{"key wins over the alias", "/?after=" + cursorFor(7) + "&starting_after=" + cursorFor(1) + "&size=5", "after", "size", renamed, 8},
+		{
+			"key wins over the alias", "/?after=" + cursorFor(7) + "&starting_after=" + cursorFor(1) + "&size=5",
+			"after", "size", renamed, 8,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -725,7 +741,10 @@ func Test_ParseSortQuery(t *testing.T) {
 		{"Dash in comma list is skipped", "name,-,email", nil, "id", idAsc},
 		{"Repeated field counts once", "name,name,-name", all, "id", nameAsc},
 		{"First direction of a repeated field wins", "-name,name", all, "id", []SortField{{Field: "name", Order: DESC}}},
-		{"Repeated field keeps its first place", "name,date,name", all, "id", []SortField{{Field: "name", Order: ASC}, {Field: "date", Order: ASC}}},
+		{
+			"Repeated field keeps its first place", "name,date,name", all, "id",
+			[]SortField{{Field: "name", Order: ASC}, {Field: "date", Order: ASC}},
+		},
 	}
 
 	for _, tt := range tests {

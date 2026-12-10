@@ -1,0 +1,309 @@
+package paginate
+
+import (
+	"encoding/json"
+	"math"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/stretchr/testify/require"
+)
+
+// Test_PageInfoTotal covers the total a handler sets and the number of pages
+// it makes with the page's limit.
+func Test_PageInfoTotal(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		set       *int // nil: SetTotal is not called
+		wantTotal *int
+		name      string
+		limit     int
+		wantPages int
+	}{
+		{name: "unknown", limit: 10},
+		{name: "partial last page", set: new(95), wantTotal: new(95), limit: 10, wantPages: 10},
+		{name: "full last page", set: new(100), wantTotal: new(100), limit: 10, wantPages: 10},
+		{name: "no items is one page", set: new(0), wantTotal: new(0), limit: 10, wantPages: 1},
+		{name: "a negative total counts as zero", set: new(-3), wantTotal: new(0), limit: 10, wantPages: 1},
+		{name: "a limit below 1 has no pages", set: new(95), wantTotal: new(95), limit: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			p := &PageInfo{Page: 1, Limit: tc.limit}
+			if tc.set != nil {
+				p.SetTotal(*tc.set)
+			}
+			require.Equal(t, tc.wantTotal, p.Total)
+			require.Equal(t, tc.wantPages, p.TotalPages())
+		})
+	}
+}
+
+// Test_PageInfoTotalJSON covers the total in the JSON of a PageInfo: a known
+// zero is written, an unknown total is left out.
+func Test_PageInfoTotalJSON(t *testing.T) {
+	t.Parallel()
+	p := NewPageInfo(1, 10, 0, nil)
+	data, err := json.Marshal(p)
+	require.NoError(t, err)
+	require.NotContains(t, string(data), `"total"`)
+
+	p.SetTotal(0)
+	data, err = json.Marshal(p)
+	require.NoError(t, err)
+	require.Contains(t, string(data), `"total":0`)
+}
+
+// Test_PageInfoLinks covers which links a page has and where they lead, in
+// page, offset and cursor mode, with and without a total.
+func Test_PageInfoLinks(t *testing.T) {
+	t.Parallel()
+	const base = "/items"
+	page := func(n int) string { return base + "?limit=10&page=" + strconv.Itoa(n) }
+	offset := func(n int) string { return base + "?limit=10&offset=" + strconv.Itoa(n) }
+	const unknown = -1 // SetTotal is not called
+	for _, tc := range []struct {
+		name, base string
+		want       Links
+		pageInfo   PageInfo
+		total      int
+	}{
+		{"first page", base, Links{Next: page(2), Last: page(10)}, PageInfo{Page: 1, Limit: 10}, 95},
+		{
+			"middle page", base,
+			Links{First: page(1), Prev: page(2), Next: page(4), Last: page(10)},
+			PageInfo{Page: 3, Limit: 10},
+			95,
+		},
+		{"last page", base, Links{First: page(1), Prev: page(9)}, PageInfo{Page: 10, Limit: 10}, 95},
+		{
+			"past the last page", base,
+			Links{First: page(1), Prev: page(11), Last: page(10)},
+			PageInfo{Page: 12, Limit: 10},
+			95,
+		},
+		{"no items", base, Links{}, PageInfo{Page: 1, Limit: 10}, 0},
+		{"no total", base, Links{First: page(1), Prev: page(1)}, PageInfo{Page: 2, Limit: 10}, unknown},
+		{
+			"no total but more", base,
+			Links{First: page(1), Prev: page(1), Next: page(3)},
+			PageInfo{Page: 2, Limit: 10, HasMore: true},
+			unknown,
+		},
+		{
+			"offset", base,
+			Links{First: offset(0), Prev: offset(15), Next: offset(35), Last: offset(85)},
+			PageInfo{Page: 1, Offset: 25, Limit: 10},
+			95,
+		},
+		{
+			"offset on the last page", base,
+			Links{First: offset(0), Prev: offset(75)},
+			PageInfo{Page: 1, Offset: 85, Limit: 10},
+			95,
+		},
+		{
+			"offset past the last page", base,
+			Links{First: offset(0), Prev: offset(90), Last: offset(90)},
+			PageInfo{Page: 1, Offset: 100, Limit: 10},
+			95,
+		},
+		{
+			"offset whose last page starts at zero", base,
+			Links{First: offset(0), Prev: offset(5), Last: offset(0)},
+			PageInfo{Page: 1, Offset: 15, Limit: 10},
+			3,
+		},
+		{
+			"offset near MaxInt", base,
+			Links{
+				First: offset(0), Prev: offset(math.MaxInt - 35),
+				Next: offset(math.MaxInt - 15), Last: offset(math.MaxInt - 5),
+			},
+			PageInfo{Page: 1, Offset: math.MaxInt - 25, Limit: 10},
+			math.MaxInt,
+		},
+		{
+			"repeated page key", base + "?page=2&page=5",
+			Links{First: page(1), Prev: page(1), Next: page(3), Last: page(10)},
+			PageInfo{Page: 2, Limit: 10},
+			95,
+		},
+		{
+			"cursor request", base + "?cursor=abc&limit=10&filter=x",
+			Links{First: base + "?filter=x&limit=10", Next: base + "?cursor=def&filter=x&limit=10"},
+			PageInfo{Cursor: "abc", Limit: 10, HasMore: true, NextCursor: "def"},
+			unknown,
+		},
+		{
+			"first cursor page", base + "?limit=10",
+			Links{Next: base + "?cursor=def&limit=10"},
+			PageInfo{Page: 1, Limit: 10, HasMore: true, NextCursor: "def"},
+			unknown,
+		},
+		{
+			"cursor request without more", base + "?cursor=abc",
+			Links{First: base + "?limit=10"},
+			PageInfo{Cursor: "abc", Limit: 10, HasMore: true},
+			unknown,
+		},
+		{"unparsable base URL", "http://[::1", Links{}, PageInfo{Page: 3, Limit: 10}, 95},
+		{"limit below 1", base, Links{}, PageInfo{Page: 3}, 95},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if tc.total != unknown {
+				tc.pageInfo.SetTotal(tc.total)
+			}
+			require.Equal(t, tc.want, tc.pageInfo.Links(tc.base))
+		})
+	}
+}
+
+// linkTargets returns the target of each relation in a Link header the
+// middleware wrote, whose targets hold no comma.
+func linkTargets(t *testing.T, header string) map[string]string {
+	t.Helper()
+	targets := map[string]string{}
+	for value := range strings.SplitSeq(header, ",") {
+		target, rel, ok := strings.Cut(value, `>; rel="`)
+		require.True(t, ok, value)
+		targets[strings.TrimSuffix(rel, `"`)] = strings.TrimPrefix(target, "<")
+	}
+	return targets
+}
+
+// Test_PaginateLinkHeader covers the Link header a handler writes with
+// SetLinkHeader, and follows each of its links back through the app.
+func Test_PaginateLinkHeader(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(New())
+	app.Get("/items", func(c fiber.Ctx) error {
+		info, ok := FromContext(c)
+		if !ok {
+			return fiber.ErrBadRequest
+		}
+		c.Links("/docs", "help")
+		info.SetTotal(95)
+		info.SetLinkHeader(c)
+		info.SetLinkHeader(c)
+		return c.SendString(strconv.Itoa(info.Start()))
+	})
+
+	resp := apptest.ExpectBody(t, app, "/items?page=3&limit=10", fiber.StatusOK, "20")
+	header := resp.Header.Get(fiber.HeaderLink)
+	require.Equal(t, `</docs>; rel="help",</items?limit=10&page=1>; rel="first",</items?limit=10&page=2>; rel="prev",`+
+		`</items?limit=10&page=4>; rel="next",</items?limit=10&page=10>; rel="last"`, header)
+	targets := linkTargets(t, header)
+	for rel, start := range map[string]string{"first": "0", "prev": "10", "next": "30", "last": "90"} {
+		apptest.ExpectBody(t, app, targets[rel], fiber.StatusOK, start)
+	}
+}
+
+// Test_PaginateLinkHeaderAuto covers the Link header the middleware writes by
+// itself with LinkHeader: only for a successful response, and only once.
+func Test_PaginateLinkHeaderAuto(t *testing.T) {
+	t.Parallel()
+	const firstPage = `</items?limit=10&page=2>; rel="next",</items?limit=10&page=10>; rel="last"`
+	totalHandler := func(h func(c fiber.Ctx, info *PageInfo) error) fiber.Handler {
+		return func(c fiber.Ctx) error {
+			info, ok := FromContext(c)
+			if !ok {
+				return fiber.ErrBadRequest
+			}
+			info.SetTotal(95)
+			return h(c, info)
+		}
+	}
+	const absolute = `<https://api.example.com/items?limit=10&page=2>; rel="next",` +
+		`<https://api.example.com/items?limit=10&page=10>; rel="last"`
+	ok := totalHandler(func(c fiber.Ctx, _ *PageInfo) error { return c.SendString("ok") })
+	conflict := totalHandler(func(fiber.Ctx, *PageInfo) error { return fiber.ErrConflict })
+	notFound := totalHandler(func(c fiber.Ctx, _ *PageInfo) error { return c.SendStatus(fiber.StatusNotFound) })
+	linked := totalHandler(func(c fiber.Ctx, info *PageInfo) error {
+		info.SetLinkHeader(c)
+		return c.SendString("ok")
+	})
+	absoluteBase := Config{LinkBaseURL: func(c fiber.Ctx) string { return "https://api.example.com" + c.OriginalURL() }}
+	for _, tc := range []struct {
+		handler    fiber.Handler
+		name, link string
+		cfg        Config
+		status     int
+	}{
+		{ok, "success", firstPage, Config{}, fiber.StatusOK},
+		{conflict, "error", "", Config{}, fiber.StatusConflict},
+		{notFound, "not found", "", Config{}, fiber.StatusNotFound},
+		{linked, "handler writes the header too", firstPage, Config{}, fiber.StatusOK},
+		{func(c fiber.Ctx) error { return c.SendString("ok") }, "no total", "", Config{}, fiber.StatusOK},
+		{ok, "absolute links", absolute, absoluteBase, fiber.StatusOK},
+		{ok, "skipped", "", Config{Next: func(fiber.Ctx) bool { return true }}, fiber.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tc.cfg.LinkHeader = true
+			app := fiber.New()
+			app.Use(New(tc.cfg))
+			app.Get("/items", tc.handler)
+			resp := apptest.Expect(t, app, "/items", tc.status)
+			require.Equal(t, tc.link, resp.Header.Get(fiber.HeaderLink))
+		})
+	}
+}
+
+// Test_PaginateLinkHeaderAutoRestartRouting covers a request that restarts
+// routing: the middleware runs again, and only the run whose PageInfo the last
+// handler saw writes links, not the first run, whose PageInfo the handler that
+// restarted routing gave a total of its own.
+func Test_PaginateLinkHeaderAutoRestartRouting(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(New(Config{LinkHeader: true}))
+	app.Get("/old", func(c fiber.Ctx) error {
+		info, ok := FromContext(c)
+		if !ok {
+			return fiber.ErrBadRequest
+		}
+		info.SetTotal(500)
+		c.Path("/items")
+		return c.RestartRouting()
+	})
+	app.Get("/items", func(c fiber.Ctx) error {
+		info, ok := FromContext(c)
+		if !ok {
+			return fiber.ErrBadRequest
+		}
+		info.SetTotal(95)
+		return c.SendString("items")
+	})
+
+	resp := apptest.ExpectBody(t, app, "/old", fiber.StatusOK, "items")
+	const want = `</old?limit=10&page=2>; rel="next",</old?limit=10&page=10>; rel="last"`
+	require.Equal(t, want, resp.Header.Get(fiber.HeaderLink))
+}
+
+// Test_PaginateLinkHeaderAutoEnd covers a handler that sends its response
+// itself with c.End(): the Link header written after it does not break it.
+func Test_PaginateLinkHeaderAutoEnd(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(New(Config{LinkHeader: true}))
+	app.Get("/items", func(c fiber.Ctx) error {
+		info, ok := FromContext(c)
+		if !ok {
+			return fiber.ErrBadRequest
+		}
+		info.SetTotal(95)
+		if err := c.SendString("ended"); err != nil {
+			return err
+		}
+		return c.End()
+	})
+
+	resp := apptest.ExpectBody(t, app, "/items", fiber.StatusOK, "ended")
+	require.Empty(t, resp.Header.Get(fiber.HeaderLink))
+}

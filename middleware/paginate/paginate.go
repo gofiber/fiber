@@ -77,8 +77,7 @@ func New(config ...Config) fiber.Handler {
 				jsonMarshal:   appCfg.JSONEncoder,
 				jsonUnmarshal: appCfg.JSONDecoder,
 			}
-			fiber.StoreInContext(c, pageInfoKey, pageInfo)
-			return c.Next()
+			return run(c, &cfg, pageInfo)
 		}
 
 		page := max(fiber.Query(c, cfg.PageKey, cfg.DefaultPage), 1)
@@ -88,9 +87,29 @@ func New(config ...Config) fiber.Handler {
 		pageInfo.config = &cfg
 		pageInfo.jsonMarshal = appCfg.JSONEncoder
 		pageInfo.jsonUnmarshal = appCfg.JSONDecoder
-		fiber.StoreInContext(c, pageInfoKey, pageInfo)
+		return run(c, &cfg, pageInfo)
+	}
+}
+
+// run stores pageInfo on the request, calls the rest of the chain and, with
+// LinkHeader, adds the links of the page to a successful response.
+func run(c fiber.Ctx, cfg *Config, pageInfo *PageInfo) error {
+	fiber.StoreInContext(c, pageInfoKey, pageInfo)
+	if !cfg.LinkHeader {
 		return c.Next()
 	}
+	if err := c.Next(); err != nil {
+		return err
+	}
+	if status := c.Response().StatusCode(); status < fiber.StatusOK || status >= fiber.StatusMultipleChoices {
+		return nil
+	}
+	// A request that restarted routing ran the middleware again, and that run
+	// stored the PageInfo the handler saw and writes its links.
+	if current, ok := FromContext(c); ok && current == pageInfo {
+		pageInfo.SetLinkHeader(c)
+	}
+	return nil
 }
 
 // FromContext returns the PageInfo from the request context.

@@ -44,13 +44,18 @@ type PageInfo struct {
 	jsonMarshal   utils.JSONMarshal
 	jsonUnmarshal utils.JSONUnmarshal
 	config        *Config
-	Cursor        string      `json:"cursor,omitempty"`
-	NextCursor    string      `json:"next_cursor,omitempty"`
-	Sort          []SortField `json:"sort"`
-	Page          int         `json:"page"`
-	Limit         int         `json:"limit"`
-	Offset        int         `json:"offset"`
-	HasMore       bool        `json:"has_more,omitempty"`
+	// Total is the number of items in all pages, set by SetTotal. It is nil
+	// while unknown, so a known total of zero is still written to the JSON.
+	Total      *int        `json:"total,omitempty"`
+	Cursor     string      `json:"cursor,omitempty"`
+	NextCursor string      `json:"next_cursor,omitempty"`
+	Sort       []SortField `json:"sort"`
+	Page       int         `json:"page"`
+	Limit      int         `json:"limit"`
+	Offset     int         `json:"offset"`
+	HasMore    bool        `json:"has_more,omitempty"`
+	// linked is set once SetLinkHeader wrote the links of this page.
+	linked bool
 }
 
 // NewPageInfo creates a new PageInfo.
@@ -80,6 +85,24 @@ func (p *PageInfo) Start() int {
 	return (p.Page - 1) * p.Limit
 }
 
+// SetTotal records the number of items in all pages, which decides whether a
+// next page exists and makes the last one known. A negative total counts as
+// zero.
+func (p *PageInfo) SetTotal(total int) {
+	total = max(total, 0)
+	p.Total = &total
+}
+
+// TotalPages returns the number of pages the total fills at the page's limit,
+// at least 1, or 0 while the total is unknown or the limit is below 1.
+func (p *PageInfo) TotalPages() int {
+	if p.Total == nil || p.Limit < 1 {
+		return 0
+	}
+	// Written so that a total near math.MaxInt cannot overflow.
+	return max(*p.Total/p.Limit+min(*p.Total%p.Limit, 1), 1)
+}
+
 // SortBy adds a sort field. Chainable.
 func (p *PageInfo) SortBy(field string, order SortOrder) *PageInfo {
 	p.Sort = append(p.Sort, SortField{Field: field, Order: order})
@@ -99,7 +122,8 @@ func (p *PageInfo) NextPageURLWithKeys(baseURL, pageKey, limitKey string) string
 	} else if next < math.MaxInt {
 		next++
 	}
-	return buildPaginationURL(baseURL, nil, key, utils.FormatInt(int64(next)), limitKey, utils.FormatInt(int64(p.Limit)))
+	limit := utils.FormatInt(int64(p.Limit))
+	return buildPaginationURL(baseURL, nil, key, utils.FormatInt(int64(next)), limitKey, limit)
 }
 
 // NextPageURL returns the URL for the next page using the configured query keys.
@@ -123,17 +147,24 @@ func (p *PageInfo) PreviousPageURLWithKeys(baseURL, pageKey, limitKey string) st
 		if previous > 0 {
 			return buildPaginationURL(baseURL, nil, offsetKey, utils.FormatInt(int64(previous)), limitKey, limit)
 		}
-		// At zero, Start uses the page number. Select page 1 when the default
-		// would otherwise skip the beginning.
-		if p.config != nil && p.config.DefaultPage > 1 {
-			return buildPaginationURL(baseURL, []string{offsetKey}, pageKey, "1", limitKey, limit)
-		}
-		return buildPaginationURL(baseURL, []string{pageKey}, offsetKey, "0", limitKey, limit)
+		return p.firstOffsetURL(baseURL, pageKey, limitKey, offsetKey)
 	}
 	if p.Page > 1 {
-		return buildPaginationURL(baseURL, nil, pageKey, utils.FormatInt(int64(p.Page-1)), limitKey, utils.FormatInt(int64(p.Limit)))
+		previous := utils.FormatInt(int64(p.Page - 1))
+		return buildPaginationURL(baseURL, nil, pageKey, previous, limitKey, utils.FormatInt(int64(p.Limit)))
 	}
 	return ""
+}
+
+// firstOffsetURL returns the URL of the first page for a page in offset mode.
+// At offset zero, Start uses the page number, so the URL selects page 1 when
+// the default page would otherwise skip the beginning, and offset 0 otherwise.
+func (p *PageInfo) firstOffsetURL(baseURL, pageKey, limitKey, offsetKey string) string {
+	limit := utils.FormatInt(int64(p.Limit))
+	if p.config != nil && p.config.DefaultPage > 1 {
+		return buildPaginationURL(baseURL, []string{offsetKey}, pageKey, "1", limitKey, limit)
+	}
+	return buildPaginationURL(baseURL, []string{pageKey}, offsetKey, "0", limitKey, limit)
 }
 
 // PreviousPageURL returns the URL for the previous page using the configured query keys.
@@ -153,7 +184,8 @@ func (p *PageInfo) NextCursorURLWithKeys(baseURL, cursorKey, limitKey string) st
 	if !p.HasMore {
 		return ""
 	}
-	return buildPaginationURL(baseURL, p.cursorStaleKeys(), cursorKey, p.NextCursor, limitKey, utils.FormatInt(int64(p.Limit)))
+	limit := utils.FormatInt(int64(p.Limit))
+	return buildPaginationURL(baseURL, p.cursorStaleKeys(), cursorKey, p.NextCursor, limitKey, limit)
 }
 
 // NextCursorURL returns the URL for the next cursor page using the configured query keys.

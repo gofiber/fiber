@@ -107,6 +107,56 @@ app.Get("/feed", func(c fiber.Ctx) error {
 
 A request with a non-empty cursor is handled as cursor pagination: the page and offset parameters are ignored, so `Page` and `Offset` are `0` and `Start()` returns `0`. An empty cursor falls back to page-based pagination.
 
+### Link Header
+
+A handler that knows the number of items sets it with `SetTotal`, and the middleware adds a `Link` header ([RFC 8288](https://www.rfc-editor.org/rfc/rfc8288)) with the first, previous, next and last pages to a successful response:
+
+```go
+app.Use(paginate.New(paginate.Config{
+    LinkHeader: true,
+}))
+
+app.Get("/users", func(c fiber.Ctx) error {
+    pageInfo, ok := paginate.FromContext(c)
+    if !ok {
+        return fiber.ErrBadRequest
+    }
+
+    total, users := countAndList(pageInfo.Start(), pageInfo.Limit)
+    pageInfo.SetTotal(total)
+
+    return c.JSON(fiber.Map{
+        "data":  users,
+        "total": total,
+        "links": pageInfo.Links(c.OriginalURL()),
+    })
+})
+
+// GET /users?page=3&limit=10 with 95 users:
+// Link: </users?limit=10&page=1>; rel="first",</users?limit=10&page=2>; rel="prev",
+//       </users?limit=10&page=4>; rel="next",</users?limit=10&page=10>; rel="last"
+```
+
+Without `LinkHeader`, a handler calls `pageInfo.SetLinkHeader(c)` itself, which also works for a response it sends with `c.End()`. The middleware writes the header only after the handler returned without an error and with a 2xx status, and writes the links of a page once, so a handler that calls `SetLinkHeader` as well does not repeat them. Links already in the header, such as the ones the deprecation middleware writes, are kept.
+
+A page links to:
+
+- `first` and `prev` unless it is the first page.
+- `next` when the total says a later page exists or, without a total, when the handler set `HasMore`. A page with neither has no `next` link, so a client or crawler that follows `next` links stops.
+- `last` when the total is known and the page is not the last one. With a positive offset, `last` is the offset that following `next` links from the page ends on: `/items?offset=25&limit=10` with 95 items links to offset `85`.
+- With a cursor, `first` is the URL without one, `next` needs `SetNextCursor`, and there is no `last`.
+
+The link targets are relative references built from the request URI, which RFC 8288 Section 3.1 has recipients resolve against the URL of the request. For clients that follow a link as given, such as Python's `requests`, `LinkBaseURL` builds them from an absolute URL. Take its host from your configuration, not from the request's `Host` header:
+
+```go
+app.Use(paginate.New(paginate.Config{
+    LinkHeader: true,
+    LinkBaseURL: func(c fiber.Ctx) string {
+        return "https://api.example.com" + c.OriginalURL()
+    },
+}))
+```
+
 ### Custom Configuration
 
 ```go
@@ -139,6 +189,8 @@ app.Use(paginate.New(paginate.Config{
 | CursorKey    | `string`                 | Query string key for cursor-based pagination.                      | `"cursor"` |
 | CursorParam  | `string`                 | Optional alias for the cursor query key.                           | `""`       |
 | MaxLimit     | `int`                    | Maximum items per page. A value below 1 selects the default.       | `100` (`paginate.DefaultMaxLimit`) |
+| LinkHeader   | `bool`                   | Adds the page's links to the `Link` header of a response the handler returned without an error and with a 2xx status. | `false`    |
+| LinkBaseURL  | `func(fiber.Ctx) string` | Returns the URL of the current page that link targets are built from. `nil` builds them from `c.OriginalURL()`, as references relative to the request URI. | `nil`      |
 
 ## Default Config
 
@@ -168,7 +220,8 @@ The `PageInfo` struct is stored in the request context. Its fields, with the JSO
 | `Sort`       | `sort`        | Parsed sort fields as `[]SortField`. It holds the default sort, ascending, when the request names no allowed field. |
 | `Cursor`     | `cursor`      | Cursor token of the request. Omitted from the JSON when empty.                                   |
 | `NextCursor` | `next_cursor` | Token for the next page, set by `SetNextCursor`. Omitted from the JSON when empty.               |
-| `HasMore`    | `has_more`    | Set to `true` by `SetNextCursor`. Omitted from the JSON when `false`.                            |
+| `HasMore`    | `has_more`    | Set to `true` by `SetNextCursor`. Omitted from the JSON when `false`. In page or offset mode, a handler without a total sets it for a `next` link. |
+| `Total`      | `total`       | Number of items in all pages as a `*int`, set by `SetTotal`. `nil` while unknown and then omitted from the JSON; a known `0` is written. |
 
 Each `SortField` has a `Field` name and an `Order`, serialized as `field` and `order`. `Order` is a `SortOrder` string, either `paginate.ASC` (`"asc"`) or `paginate.DESC` (`"desc"`).
 
@@ -186,6 +239,10 @@ Each `SortField` has a `Field` name and an `Order`, serialized as `field` and `o
 | `NextCursorURLWithKeys(baseURL, cursorKey, limitKey)` | Generates next cursor URL with custom query keys (empty if no more) |
 | `CursorValues()`                                | Decodes cursor token into key-value map (`nil` for an empty or invalid token); numbers decode as `float64` with the default JSON decoder |
 | `SetNextCursor(values)`                         | Encodes values into cursor token, sets `NextCursor` and `HasMore`; returns an error wrapping `paginate.ErrCursorEncode` |
+| `SetTotal(total)`                               | Sets `Total`; a negative total counts as `0`                   |
+| `TotalPages() int`                              | Number of pages the total fills at `Limit`, at least `1`; `0` while the total is unknown |
+| `Links(baseURL) Links`                          | Returns the `First`, `Prev`, `Next` and `Last` URLs (JSON `first`, `prev`, `next`, `last`, each omitted when empty), built from `baseURL` with the configured keys |
+| `SetLinkHeader(c)`                              | Adds the links to the response's `Link` header, once per `PageInfo` |
 
 With a positive `Offset`, next and previous links move the offset by `Limit` using the configured `OffsetKey`. For example, `/items?offset=25&limit=10` links to offsets `35` and `15`. A previous link that reaches zero starts at the beginning. In page mode, the first page has no previous link.
 
@@ -203,4 +260,5 @@ A cursor link drops the page and offset parameters, which a cursor request ignor
 - `SetNextCursor` returns an error if the encoded token would exceed 2048 characters, preventing the server from issuing cursors it would later reject
 - Invalid cursor tokens return `400 Bad Request` via Fiber's error handler
 - If `DefaultSort` is not included in `AllowedSorts`, it falls back to the first allowed sort field
+- The `Link` header has no `next` link unless the handler set the total or `HasMore`, and its targets are relative unless `LinkBaseURL` makes them absolute, so the request's `Host` header does not reach them
 - URL helpers preserve filters and other query parameters unrelated to pagination. They read the base URL's query the way Fiber reads the request's, so a value holding `;` or a `%` that starts no escape is kept, encoded as `%3B` or `%25`; the parameters come out sorted by key
