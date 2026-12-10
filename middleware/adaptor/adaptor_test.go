@@ -2389,6 +2389,30 @@ func Test_FiberApp_ImmediateHeaderFlush(t *testing.T) {
 			require.Equal(t, immediate, rec.Flushed)
 		})
 	}
+	// An app whose handler asks for the header to go out first, with a stream that notes when it is closed.
+	asking := func(closed *atomic.Bool) *fiber.App {
+		app := fiber.New()
+		app.Get("/", func(c fiber.Ctx) error {
+			c.Response().ImmediateHeaderFlush = true
+			return c.SendStream(&closeTrackingReader{ReadCloser: io.NopCloser(strings.NewReader("data")), closed: closed})
+		})
+		return app
+	}
+	t.Run("asked for, by a writer that cannot flush", func(t *testing.T) {
+		t.Parallel()
+		rec := httptest.NewRecorder()
+		FiberApp(asking(&atomic.Bool{}))(struct{ http.ResponseWriter }{rec}, apptest.Req(http.MethodGet, "/"))
+		require.Equal(t, "data", rec.Body.String(), "the stream is written without the flush")
+		require.False(t, rec.Flushed)
+	})
+	t.Run("asked for, by a writer whose flush fails", func(t *testing.T) {
+		t.Parallel()
+		closed := &atomic.Bool{}
+		w := &failingFlushWriter{}
+		FiberApp(asking(closed))(w, apptest.Req(http.MethodGet, "/"))
+		require.Empty(t, w.body, "the stream was read once the client was gone")
+		require.True(t, closed.Load(), "the stream was not closed")
+	})
 }
 
 // Test_FiberApp_LocalAddr pins that Fiber sees the address net/http's server took the connection on, where it saw
