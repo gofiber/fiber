@@ -684,6 +684,36 @@ func Test_SSE_WriteTimeoutReplacesTheServerWriteTimeout(t *testing.T) {
 	require.Equal(t, "data: one\n\ndata: two\n\ndata: three\n\n", apptest.Body(t, resp))
 }
 
+// A request without a connection, as a test builds one, takes no write deadline:
+// nothing bounds its writes, so a body closed later is no write timeout.
+func Test_SSE_WriteTimeoutWithoutAConnection(t *testing.T) {
+	t.Parallel()
+	closeErr := make(chan error, 1)
+	app := fiber.New()
+	app.Get("/events", New(Config{
+		DisableHeartbeat: true,
+		WriteTimeout:     time.Millisecond,
+		Handler: func(_ fiber.Ctx, stream *Stream) error {
+			if err := stream.Comment("open"); err != nil {
+				return err
+			}
+			<-stream.Done()
+			return stream.Err()
+		},
+		OnClose: func(_ fiber.Ctx, err error) { closeErr <- err },
+	}))
+
+	fctx := &fasthttp.RequestCtx{}
+	fctx.Request.SetRequestURI("/events")
+	app.Handler()(fctx)
+	n, err := fctx.Response.BodyStream().Read(make([]byte, 64))
+	require.NoError(t, err)
+	require.Positive(t, n)
+	time.Sleep(10 * time.Millisecond) // past the deadline the write would have had
+	require.NoError(t, fctx.Response.CloseBodyStream())
+	require.ErrorIs(t, apptest.Recv(t, closeErr, time.Second, "OnClose was not called"), errStreamClosed)
+}
+
 // A client that leaves fails the next write at once: that is no write timeout, also
 // with a WriteTimeout so long that the deadline it gives overflows.
 func Test_SSE_ClientThatLeavesIsNoWriteTimeout(t *testing.T) {
