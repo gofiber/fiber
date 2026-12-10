@@ -1,0 +1,218 @@
+package openapi
+
+// Tests for validation.go: the fields of a failed validation, named as the client sends them.
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+
+	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/apptest"
+
+	"github.com/stretchr/testify/require"
+)
+
+// fakeFieldError has the methods of a field error of go-playground/validator that the middleware reads.
+type fakeFieldError struct{ namespace, field, tag, param string }
+
+func (e fakeFieldError) Tag() string             { return e.tag }
+func (e fakeFieldError) Param() string           { return e.param }
+func (e fakeFieldError) Field() string           { return e.field }
+func (e fakeFieldError) StructNamespace() string { return e.namespace }
+
+// fieldErrorLike is the interface go-playground's ValidationErrors holds its elements as.
+type fieldErrorLike interface {
+	Tag() string
+	Param() string
+	Field() string
+	StructNamespace() string
+}
+
+// fakeValidationErrors has the shape of go-playground/validator's ValidationErrors: a slice of field errors.
+type fakeValidationErrors []fieldErrorLike
+
+func (e fakeValidationErrors) Error() string {
+	parts := make([]string, len(e))
+	for i, field := range e {
+		parts[i] = "Key: '" + field.StructNamespace() + "' failed on '" + field.Tag() + "'"
+	}
+	return strings.Join(parts, "\n")
+}
+
+// fixedValidator rejects every struct with its errors.
+type fixedValidator struct{ err error }
+
+func (v fixedValidator) Validate(any) error { return v.err }
+
+type validatedAddress struct {
+	Street string `json:"street"`
+}
+
+type validatedItem struct {
+	SKU string `json:"sku"`
+}
+
+type validatedPaging struct {
+	Limit int `query:"limit"`
+}
+
+type validatedMeta struct {
+	Note string `json:"note"`
+}
+
+type validatedUser struct {
+	validatedMeta
+	Name    string           `json:"name"`
+	Token   string           `header:"X-Token"`
+	Address validatedAddress `json:"address"`
+	Items   []validatedItem  `json:"items"`
+	validatedPaging
+	ID int `uri:"id"`
+}
+
+type validatedForm struct {
+	Name string `form:"full_name"`
+}
+
+func Test_OpenAPI_ValidationErrorsNameFieldsAsTheClientSendsThem(t *testing.T) {
+	t.Parallel()
+	errs := fakeValidationErrors{
+		fakeFieldError{namespace: "validatedUser.Name", field: "Name", tag: "required"},
+		fakeFieldError{namespace: "validatedUser.Address.Street", field: "Street", tag: "min", param: "3"},
+		fakeFieldError{namespace: "validatedUser.Items[1].SKU", field: "SKU", tag: "required"},
+		fakeFieldError{namespace: "validatedUser.ID", field: "ID", tag: "gte", param: "1"},
+		fakeFieldError{namespace: "validatedUser.Token", field: "Token", tag: "jwt"},
+		fakeFieldError{namespace: "validatedUser.validatedPaging.Limit", field: "Limit", tag: "max", param: "100"},
+		fakeFieldError{namespace: "validatedUser.validatedMeta.Note", field: "Note", tag: "ascii"},
+		fakeFieldError{namespace: "validatedUser.Missing", field: "Missing", tag: "required"},
+	}
+	app := fiber.New(fiber.Config{StructValidator: fixedValidator{err: errs}, ErrorHandler: ProblemErrorHandler})
+	Typed(app, fiber.MethodPost, "/users/:id", func(_ fiber.Ctx, _ *validatedUser) (*Empty, error) { return &Empty{}, nil })
+	resp := apptest.Expect(t, app, rfJSONPost("/users/0", `{"name":""}`), fiber.StatusBadRequest)
+	require.Equal(t, "application/problem+json", resp.Header.Get(fiber.HeaderContentType))
+	require.JSONEq(t, `{"title":"Bad Request","status":400,"detail":"The request failed validation.","errors":[
+		{"field":"name","in":"body","rule":"required","detail":"is required"},
+		{"field":"address.street","in":"body","rule":"min","param":"3","detail":"must be at least 3"},
+		{"field":"items[1].sku","in":"body","rule":"required","detail":"is required"},
+		{"field":"id","in":"path","rule":"gte","param":"1","detail":"must be at least 1"},
+		{"field":"X-Token","in":"header","rule":"jwt","detail":"must match the jwt pattern"},
+		{"field":"limit","in":"query","rule":"max","param":"100","detail":"must be at most 100"},
+		{"field":"note","in":"body","rule":"ascii","detail":"must match the ascii pattern"},
+		{"field":"Missing","rule":"required","detail":"is required"}
+	]}`, apptest.Body(t, resp))
+}
+
+func Test_OpenAPI_ValidationErrorsOfFormAndAnonymousRequests(t *testing.T) {
+	t.Parallel()
+	form := fakeValidationErrors{fakeFieldError{namespace: "validatedForm.Name", field: "Name", tag: "required"}}
+	anonymous := fakeValidationErrors{
+		fakeFieldError{namespace: ".Name", field: "Name", tag: "required"},
+		fakeFieldError{namespace: "Name", field: "name", tag: "required"}, // no struct segment: the validator's name
+	}
+	for name, tc := range map[string]struct {
+		register func(app *fiber.App)
+		want     string
+		errs     fakeValidationErrors
+	}{
+		"form": {errs: form, want: `[{"field":"full_name","in":"body","rule":"required","detail":"is required"}]`, register: func(app *fiber.App) {
+			Typed(app, fiber.MethodPost, "/", func(_ fiber.Ctx, _ *validatedForm) (*Empty, error) { return &Empty{}, nil })
+		}},
+		"anonymous": {errs: anonymous, want: `[{"field":"title","in":"body","rule":"required","detail":"is required"},
+			{"field":"name","rule":"required","detail":"is required"}]`, register: func(app *fiber.App) {
+			Typed(app, fiber.MethodPost, "/", func(_ fiber.Ctx, _ *struct {
+				Name string `json:"title"`
+			},
+			) (*Empty, error) {
+				return &Empty{}, nil
+			})
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New(fiber.Config{StructValidator: fixedValidator{err: tc.errs}, ErrorHandler: ProblemErrorHandler})
+			tc.register(app)
+			var problem struct {
+				Errors json.RawMessage `json:"errors"`
+			}
+			require.NoError(t, json.Unmarshal([]byte(apptest.Body(t, apptest.Expect(t, app, rfJSONPost("/", `{}`), fiber.StatusBadRequest))), &problem))
+			require.JSONEq(t, tc.want, string(problem.Errors))
+		})
+	}
+}
+
+func Test_OpenAPI_ValidationErrorKeepsTheDefaultErrorHandlerAnswer(t *testing.T) {
+	t.Parallel()
+	errs := fakeValidationErrors{fakeFieldError{namespace: "searchRequest.Q", field: "Q", tag: "required"}}
+	app := fiber.New(fiber.Config{StructValidator: fixedValidator{err: errs}})
+	Typed(app, fiber.MethodGet, "/", func(_ fiber.Ctx, _ *searchRequest) (*Empty, error) { return &Empty{}, nil })
+	apptest.ExpectBody(t, app, "/", fiber.StatusBadRequest, "Bad request: Key: 'searchRequest.Q' failed on 'required'")
+
+	var captured error
+	app = fiber.New(fiber.Config{StructValidator: fixedValidator{err: errs}, ErrorHandler: func(c fiber.Ctx, err error) error {
+		captured = err
+		return fiber.DefaultErrorHandler(c, err)
+	}})
+	Typed(app, fiber.MethodGet, "/", func(_ fiber.Ctx, _ *searchRequest) (*Empty, error) { return &Empty{}, nil })
+	apptest.Expect(t, app, "/", fiber.StatusBadRequest)
+	ve, ok := errors.AsType[*ValidationError](captured)
+	require.True(t, ok)
+	require.Equal(t, []FieldError{{Field: "q", In: "query", Rule: "required", Detail: "is required"}}, ve.Fields)
+	_, ok = errors.AsType[fakeValidationErrors](captured)
+	require.True(t, ok, "the validator's error is wrapped")
+	fe, ok := errors.AsType[*fiber.Error](captured)
+	require.True(t, ok)
+	require.Equal(t, fiber.StatusBadRequest, fe.Code)
+}
+
+func Test_OpenAPI_ValidatorErrorsWithoutFieldsStayAPlainBadRequest(t *testing.T) {
+	t.Parallel()
+	app := fiber.New(fiber.Config{StructValidator: fixedValidator{err: errors.New("rejected")}, ErrorHandler: ProblemErrorHandler})
+	Typed(app, fiber.MethodGet, "/", func(_ fiber.Ctx, _ *searchRequest) (*Empty, error) { return &Empty{}, nil })
+	resp := apptest.Expect(t, app, "/", fiber.StatusBadRequest)
+	require.JSONEq(t, `{"title":"Bad Request","status":400,"detail":"Bad request: rejected"}`, apptest.Body(t, resp))
+}
+
+func Test_OpenAPI_ProblemErrorHandlerListsAValidatorErrorOfAPlainHandler(t *testing.T) {
+	t.Parallel()
+	errs := fakeValidationErrors{fakeFieldError{namespace: "Login.Email", field: "email", tag: "email"}}
+	app := fiber.New(fiber.Config{ErrorHandler: ProblemErrorHandler})
+	app.Post("/login", func(fiber.Ctx) error { return fmt.Errorf("bind: %w", errs) })
+	resp := apptest.Expect(t, app, apptest.Req(fiber.MethodPost, "/login"), fiber.StatusBadRequest)
+	require.JSONEq(t, `{"title":"Bad Request","status":400,"detail":"The request failed validation.",
+		"errors":[{"field":"email","rule":"email","detail":"must be a valid email"}]}`, apptest.Body(t, resp))
+}
+
+func Test_OpenAPI_FieldDetail(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ rule, param, want string }{
+		{"required", "", "is required"},
+		{"gt", "0", "must be greater than 0"},
+		{"lt", "9", "must be less than 9"},
+		{"len", "4", "must have length 4"},
+		{"eq", "x", "must equal x"},
+		{"ne", "x", "must not equal x"},
+		{"oneof", "a b", "must be one of: a b"},
+		{"uuid", "", "must be a valid uuid"},
+		{"alphanum", "", "must match the alphanum pattern"},
+		{"custom", "", "failed the custom rule"},
+	} {
+		require.Equal(t, tc.want, fieldDetail(tc.rule, tc.param), tc.rule)
+	}
+}
+
+func Test_OpenAPI_ValidatorFieldErrorsSearchesWrappedErrors(t *testing.T) {
+	t.Parallel()
+	errs := fakeValidationErrors{fakeFieldError{tag: "required"}}
+	require.Len(t, validatorFieldErrors(errors.Join(errors.New("other"), fmt.Errorf("w: %w", errs))), 1)
+	require.Nil(t, validatorFieldErrors(errors.Join(errors.New("a"), errors.New("b"))))
+	require.Nil(t, validatorFieldErrors(fakeValidationErrors{}), "an empty slice holds no fields")
+	require.Nil(t, validatorFieldErrors(stringsError{"a"}), "a slice of something else is no field list")
+}
+
+// stringsError is an error that is a slice, but not of field errors.
+type stringsError []string
+
+func (e stringsError) Error() string { return strings.Join(e, ",") }

@@ -42,6 +42,8 @@ const (
 	memberDetail   = "detail"
 	memberInstance = "instance"
 	keyDescription = "description"
+	// memberErrors is the extension member that lists the fields of a request that failed validation.
+	memberErrors = "errors"
 )
 
 // problemMembers are the standard members of a problem details object, which an extension cannot replace.
@@ -92,6 +94,21 @@ func (Problem) OpenAPISchema() map[string]any {
 			memberStatus:   status,
 			memberDetail:   property(schemaTypeString, "A human-readable explanation specific to this occurrence of the problem."),
 			memberInstance: uriReference("A URI reference that identifies this occurrence of the problem."),
+			memberErrors: map[string]any{
+				schemaKeyType:  schemaTypeArray,
+				keyDescription: "The fields of a request that failed validation.",
+				schemaKeyItems: map[string]any{
+					schemaKeyType: schemaTypeObject,
+					schemaKeyProperties: map[string]any{
+						"field":      property(schemaTypeString, "The field's path in the body, or the parameter's name."),
+						"in":         map[string]any{schemaKeyType: schemaTypeString, schemaKeyEnum: []any{"body", "path", "query", "header", "cookie"}},
+						"rule":       property(schemaTypeString, "The validation rule that failed."),
+						"param":      property(schemaTypeString, "The rule's parameter."),
+						memberDetail: property(schemaTypeString, "What the field must be."),
+					},
+					schemaKeyRequired: []any{"field", memberDetail},
+				},
+			},
 		},
 		schemaKeyAdditional: true,
 	}
@@ -124,6 +141,9 @@ func (e *ProblemError) Error() string {
 // ProblemErrorHandler is a fiber.ErrorHandler that answers every error with an RFC 9457 problem details
 // document (application/problem+json):
 //
+//   - a [*ValidationError] is a 400 that lists the fields that failed under "errors" (field, in, rule, param and
+//     detail), as is an error in the shape of go-playground/validator's ValidationErrors, which c.Bind()
+//     returns as it is; the values of the fields are never written;
 //   - a [*ProblemError] is written as its Problem; an unset title becomes the text of its status;
 //   - a [*fiber.Error] gets its code as the status, the status text as the title, and its message as the
 //     detail when it says more than the title;
@@ -138,6 +158,10 @@ func ProblemErrorHandler(c fiber.Ctx, err error) error {
 
 // problemFor is the problem ProblemErrorHandler writes for err.
 func problemFor(err error) Problem {
+	// Before *fiber.Error, which a ValidationError wraps.
+	if ve, ok := errors.AsType[*ValidationError](err); ok && ve != nil {
+		return validationProblem(ve.Fields)
+	}
 	if pe, ok := errors.AsType[*ProblemError](err); ok && pe != nil {
 		problem := pe.Problem
 		problem.Status = problemStatus(problem.Status)
@@ -154,7 +178,24 @@ func problemFor(err error) Problem {
 		}
 		return problem
 	}
+	// A validator's error returned as it is, as c.Bind() does: a client error, described without the values.
+	if fields := validatorFieldErrors(err); fields != nil {
+		return validationProblem(fieldErrorsFor(fields, nil, ""))
+	}
 	return Problem{Status: fiber.StatusInternalServerError, Title: utils.StatusMessage(fiber.StatusInternalServerError)}
+}
+
+// validationProblem is the 400 problem of a request whose fields failed validation, listed under "errors".
+func validationProblem(fields []FieldError) Problem {
+	problem := Problem{
+		Status: fiber.StatusBadRequest,
+		Title:  utils.StatusMessage(fiber.StatusBadRequest),
+		Detail: "The request failed validation.",
+	}
+	if len(fields) > 0 {
+		problem.Extensions = map[string]any{memberErrors: fields}
+	}
+	return problem
 }
 
 // problemStatus is the status a problem is sent with: status itself, or 500 when it is no HTTP status code.

@@ -131,7 +131,18 @@ func Typed[Req, Res any](router fiber.Router, method, path string, handler func(
 	transformRequest := typedRequestTransform[Req](cfg.requestTransform)
 	transformResponse := typedResponseTransform[Res](cfg.responseTransform)
 
-	binding := newTypedBinding(reflect.TypeFor[Req](), method)
+	reqType := reflect.TypeFor[Req]()
+	bodyTag := tagJSON
+	if derefType(reqType).Kind() == reflect.Struct {
+		switch media := bodyMediaTypes(derefType(reqType)); {
+		case slices.Contains(media, fiber.MIMEApplicationForm):
+			bodyTag = tagForm
+		case slices.Contains(media, fiber.MIMEApplicationXML):
+			bodyTag = tagXML
+		default:
+		}
+	}
+	binding := newTypedBinding(reqType, method)
 	wrapped := func(c fiber.Ctx) error {
 		encoder := &encoders[0]
 		if negotiates {
@@ -151,7 +162,7 @@ func Typed[Req, Res any](router fiber.Router, method, path string, handler func(
 		if err := transformRequest(c, req); err != nil {
 			return err
 		}
-		if err := validateTyped(c, req); err != nil {
+		if err := validateTyped(c, req, reqType, bodyTag); err != nil {
 			return err
 		}
 		res, err := handler(c, req)
@@ -231,14 +242,15 @@ func typedTransform[T any](option any, iface reflect.Type, name string, own func
 	}
 }
 
-// validateTyped validates a bound request with the app's StructValidator, answering 400 when it fails.
-func validateTyped(c fiber.Ctx, req any) error {
+// validateTyped validates a bound request with the app's StructValidator, answering 400 when it fails: a
+// [ValidationError] that names each field as the client sends it when the validator reports its fields.
+func validateTyped(c fiber.Ctx, req any, reqType reflect.Type, bodyTag string) error {
 	if reflect.ValueOf(req).Elem().Kind() != reflect.Struct {
 		return nil
 	}
 	if validator := c.App().Config().StructValidator; validator != nil {
 		if err := validator.Validate(req); err != nil {
-			return typedBadRequest(err)
+			return validationFailed(err, reqType, bodyTag)
 		}
 	}
 	return nil

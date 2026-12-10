@@ -91,7 +91,7 @@ func Test_OpenAPI_ProblemDetailsDocumentsErrorResponses(t *testing.T) {
 	}
 	problem := requireMap(t, modelSchemas(t, spec)["Problem"])
 	require.Equal(t, true, problem["additionalProperties"])
-	require.ElementsMatch(t, []string{"type", "title", "status", "detail", "instance"}, rfKeys(requireMap(t, problem["properties"])),
+	require.ElementsMatch(t, []string{"type", "title", "status", "detail", "instance", "errors"}, rfKeys(requireMap(t, problem["properties"])),
 		"the SchemaProvider wins over the json.Marshaler, which would leave the schema empty")
 
 	// What the document says is what the handler writes.

@@ -725,7 +725,7 @@ func (t *validateTarget) apply(key, value string) {
 	// An empty value is allowed after omitempty.
 	if t.omitted {
 		switch key {
-		case "min", "gte", "gt", "len", "oneof", "eq", "port", "startswith", "endswith", ruleContains:
+		case ruleMin, ruleGTE, "gt", ruleLen, ruleOneOf, "eq", "port", "startswith", "endswith", ruleContains:
 			return
 		}
 		if _, isPattern := validatePatterns[key]; isPattern && key != "ascii" {
@@ -733,7 +733,7 @@ func (t *validateTarget) apply(key, value string) {
 		}
 	}
 	switch key {
-	case "min", "gte":
+	case ruleMin, ruleGTE:
 		t.bound(value, lowerBound)
 	case "max", "lte":
 		t.bound(value, upperBound)
@@ -741,10 +741,10 @@ func (t *validateTarget) apply(key, value string) {
 		t.exclusiveBound(value, lowerBound)
 	case "lt":
 		t.exclusiveBound(value, upperBound)
-	case "len":
+	case ruleLen:
 		t.bound(value, lowerBound)
 		t.bound(value, upperBound)
-	case "oneof":
+	case ruleOneOf:
 		values := splitRuleParams(value)
 		enum := make([]any, len(values))
 		for i, v := range values {

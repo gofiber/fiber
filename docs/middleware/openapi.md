@@ -749,6 +749,8 @@ component) and an unset `ErrorProduces` `application/problem+json`, even with
 
 The handler writes:
 
+- for a request that failed validation, a `400` that lists each field under
+  `errors` (see below);
 - for an `*openapi.ProblemError`, its `Problem`, with an unset `title` filled in
   from the status;
 - for a `*fiber.Error`, its code as the `status`, the status text as the
@@ -773,6 +775,44 @@ return &openapi.ProblemError{Problem: openapi.Problem{
 `Extensions` are written beside the standard members; a key that names one
 (`type`, `title`, `status`, `detail` or `instance`) is left out. Problems are
 written as JSON only.
+
+#### Validation errors
+
+When the `StructValidator` rejects the request of a [typed route](#typed-routes),
+the route returns an `*openapi.ValidationError`, and the handler lists the
+fields that failed. Each field is named as the client sends it: its path in the
+body, by its `json` tags (or `form` or `xml` ones for such a body), or the name
+of the parameter, with `in` saying where it is read from:
+
+```json
+{
+  "title": "Bad Request",
+  "status": 400,
+  "detail": "The request failed validation.",
+  "errors": [
+    {"field": "address.street", "in": "body", "rule": "min", "param": "3", "detail": "must be at least 3"},
+    {"field": "items[1].sku", "in": "body", "rule": "required", "detail": "is required"},
+    {"field": "limit", "in": "query", "rule": "max", "param": "100", "detail": "must be at most 100"}
+  ]
+}
+```
+
+The fields are read from an error in the shape of go-playground/validator's
+`ValidationErrors`: a slice of values with `Tag`, `Param`, `Field` and
+`StructNamespace` methods. Fiber does not depend on that package, so any
+validator returning that shape works. The values of the fields are never
+written, and a validator error of another shape stays a plain `400` with its
+message as the `detail`.
+
+`ValidationError` wraps the `400` `*fiber.Error` the route answered with before,
+so fiber's default error handler still writes `Bad request: …` as text, and it
+wraps the validator's error, for `errors.As`. Its `Fields` hold the
+`openapi.FieldError` entries (`Field`, `In`, `Rule`, `Param`, `Detail`).
+
+A plain handler that returns what `c.Bind()` returned gets the same `400`, with
+the fields named by the validator's `Field` (its struct field name, or the name
+a tag name function gives it) and no `in`. The `Problem` schema documents
+`errors`.
 
 ### Operation id, callbacks and servers
 

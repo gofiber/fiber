@@ -29,7 +29,11 @@ const (
 	locCookie           = "cookie"
 	locHeader           = "header"
 	ruleContains        = "contains" // the validate rule, and the schema keyword of that name
-	keyDefault          = "default"  // the default response, and the schema keyword of that name
+	ruleMin             = "min"
+	ruleGTE             = "gte"
+	ruleLen             = "len"
+	ruleOneOf           = "oneof"
+	keyDefault          = "default" // the default response, and the schema keyword of that name
 	keyNameField        = "name"
 	schemaKeyItems      = "items"
 	schemaTypeNull      = "null"
