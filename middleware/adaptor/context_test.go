@@ -536,6 +536,23 @@ func Test_FiberApp_ContextCarriesRequestContext(t *testing.T) {
 	}
 }
 
+// Test_FiberApp_Server pins what a net/http server hands the app through FiberApp: the context of its request, which
+// holds the server, reaches c.Context(), and a TLS connection makes the request secure.
+func Test_FiberApp_Server(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Get("/", func(c fiber.Ctx) error {
+		_, hasServer := c.Context().Value(http.ServerContextKey).(*http.Server)
+		return c.SendString(fmt.Sprintf("%s|%v", c.Scheme(), hasServer))
+	})
+	srv := httptest.NewTLSServer(FiberApp(app))
+	t.Cleanup(srv.Close)
+	resp, err := srv.Client().Get(srv.URL)
+	require.NoError(t, err)
+	require.Equal(t, fiber.StatusOK, resp.StatusCode)
+	require.Equal(t, "https|true", apptest.Body(t, resp))
+}
+
 // Test_ConvertRequest_RouteAndContext pins that the request ConvertRequest builds is given what an adapted handler's
 // request is: the params of the route as path values, decoded once, its path as the pattern, which a middleware is
 // not given, and a context that answers with c.Locals as they were, then with c.Context(), and never ends.

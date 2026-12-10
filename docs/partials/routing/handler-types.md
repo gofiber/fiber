@@ -32,7 +32,7 @@ Fiber has no Express-style four-argument error handler (`func(err, req, res, nex
 ### net/http handlers (cases 13-15)
 
 - **Case 13.** `http.HandlerFunc`
-- **Case 14.** `http.Handler`, but for a `*fiber.App`, which [`Use`](../../api/app.md#use) mounts: passed as a handler, it panics.
+- **Case 14.** `http.Handler`
 - **Case 15.** `func(http.ResponseWriter, *http.Request)`
 
 :::caution Compatibility overhead

@@ -34,15 +34,6 @@ func TestToFiberHandler_Nil(t *testing.T) {
 	require.Nil(t, converted)
 }
 
-// TestToFiberHandler_App pins that an app is not adapted as the http.Handler it is, which would serve it through two
-// bridges: Use mounts an app, and the callers say so before they get here.
-func TestToFiberHandler_App(t *testing.T) {
-	t.Parallel()
-	converted, ok := toFiberHandler(New())
-	require.False(t, ok)
-	require.Nil(t, converted)
-}
-
 func TestToFiberHandler_FiberHandler(t *testing.T) {
 	t.Parallel()
 	fiberHandler := func(c Ctx) error { return c.SendStatus(http.StatusAccepted) }

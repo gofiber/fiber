@@ -641,7 +641,7 @@ func Test_FiberApp_UploadBehindServer(t *testing.T) {
 	for protocol, http2 := range map[string]bool{"HTTP/1.1": false, "HTTP/2": true} {
 		t.Run(protocol, func(t *testing.T) {
 			t.Parallel()
-			srv := httptest.NewUnstartedServer(app)
+			srv := httptest.NewUnstartedServer(FiberApp(app))
 			srv.EnableHTTP2 = http2
 			srv.StartTLS()
 			t.Cleanup(srv.Close)
@@ -1763,7 +1763,7 @@ func Test_FiberApp_AbortsAStreamThatFails(t *testing.T) {
 		closed := &atomic.Bool{}
 		rec := httptest.NewRecorder()
 		require.PanicsWithValue(t, http.ErrAbortHandler, func() {
-			newApp(closed).ServeHTTP(rec, apptest.Req(http.MethodGet, "/"))
+			FiberApp(newApp(closed))(rec, apptest.Req(http.MethodGet, "/"))
 		})
 		require.Equal(t, "partial", rec.Body.String())
 		require.True(t, closed.Load(), "the stream that failed was not closed")
@@ -1772,7 +1772,7 @@ func Test_FiberApp_AbortsAStreamThatFails(t *testing.T) {
 	t.Run("behind a server", func(t *testing.T) {
 		t.Parallel()
 		closed := &atomic.Bool{}
-		srv := httptest.NewServer(newApp(closed))
+		srv := httptest.NewServer(FiberApp(newApp(closed)))
 		defer srv.Close()
 		resp, err := srv.Client().Get(srv.URL)
 		require.NoError(t, err)
@@ -1798,7 +1798,7 @@ func Test_FiberApp_ImmediateHeaderFlush(t *testing.T) {
 				return c.SendStreamWriter(func(*bufio.Writer) {}) // a stream that ends without a byte
 			})
 			rec := httptest.NewRecorder()
-			app.ServeHTTP(rec, apptest.Req(http.MethodGet, "/"))
+			FiberApp(app)(rec, apptest.Req(http.MethodGet, "/"))
 			require.Equal(t, fiber.StatusOK, rec.Code)
 			require.Equal(t, immediate, rec.Flushed)
 		})
@@ -1812,13 +1812,13 @@ func Test_FiberApp_LocalAddr(t *testing.T) {
 	app := fiber.New()
 	app.Get("/", func(c fiber.Ctx) error { return c.SendString(c.RequestCtx().LocalAddr().String()) })
 
-	srv := httptest.NewServer(app)
+	srv := httptest.NewServer(FiberApp(app))
 	defer srv.Close()
 	resp, err := srv.Client().Get(srv.URL)
 	require.NoError(t, err)
 	require.Equal(t, srv.Listener.Addr().String(), apptest.Body(t, resp))
 
-	require.Equal(t, ":0", adaptorTestServe(app, apptest.Req(http.MethodGet, "/")).Body.String())
+	require.Equal(t, ":0", adaptorTestServe(FiberApp(app), apptest.Req(http.MethodGet, "/")).Body.String())
 }
 
 // trailerSettingReader is a response stream that sets a trailer field on its response as it reports its end, as a
@@ -1884,9 +1884,9 @@ func Test_FiberApp_Trailers(t *testing.T) {
 		w.Header().Set(http.TrailerPrefix+"X-Checksum", "bare")
 	}))
 
-	h1 := httptest.NewServer(app)
+	h1 := httptest.NewServer(FiberApp(app))
 	t.Cleanup(h1.Close)
-	h2 := httptest.NewUnstartedServer(app)
+	h2 := httptest.NewUnstartedServer(FiberApp(app))
 	h2.EnableHTTP2 = true
 	h2.StartTLS()
 	t.Cleanup(h2.Close)
@@ -1903,7 +1903,7 @@ func Test_FiberApp_Trailers(t *testing.T) {
 		"HTTP/1.1": behind(h1, 1),
 		"HTTP/2":   behind(h2, 2),
 		"a recorder": func(_ *testing.T, path string) *http.Response {
-			return adaptorTestServe(app, apptest.Req(http.MethodGet, path)).Result()
+			return adaptorTestServe(FiberApp(app), apptest.Req(http.MethodGet, path)).Result()
 		},
 	}
 	type fields = map[string][]string
@@ -1967,9 +1967,9 @@ func Test_FiberApp_TrailersOrContentLength(t *testing.T) {
 		return c.SendString(body)
 	})
 
-	h1 := httptest.NewServer(app)
+	h1 := httptest.NewServer(FiberApp(app))
 	t.Cleanup(h1.Close)
-	h2 := httptest.NewUnstartedServer(app)
+	h2 := httptest.NewUnstartedServer(FiberApp(app))
 	h2.EnableHTTP2 = true
 	h2.StartTLS()
 	t.Cleanup(h2.Close)
@@ -2000,7 +2000,7 @@ func Test_FiberApp_TrailersOrContentLength(t *testing.T) {
 		http11: behind(h1, 1),
 		http2:  behind(h2, 2),
 		recorder: func(_ *testing.T, method, path string) *http.Response {
-			return adaptorTestServe(app, apptest.Req(method, path)).Result()
+			return adaptorTestServe(FiberApp(app), apptest.Req(method, path)).Result()
 		},
 	}
 	for name, tc := range map[string]struct {
