@@ -36,12 +36,13 @@ const (
 )
 
 var (
-	timeType          = reflect.TypeFor[time.Time]()
-	fileHeaderType    = reflect.TypeFor[multipart.FileHeader]()
-	jsonNumberType    = reflect.TypeFor[json.Number]()
-	xmlNameType       = reflect.TypeFor[xml.Name]()
-	jsonMarshalerType = reflect.TypeFor[json.Marshaler]()
-	textMarshalerType = reflect.TypeFor[encoding.TextMarshaler]()
+	timeType            = reflect.TypeFor[time.Time]()
+	fileHeaderType      = reflect.TypeFor[multipart.FileHeader]()
+	jsonNumberType      = reflect.TypeFor[json.Number]()
+	xmlNameType         = reflect.TypeFor[xml.Name]()
+	jsonMarshalerType   = reflect.TypeFor[json.Marshaler]()
+	jsonUnmarshalerType = reflect.TypeFor[json.Unmarshaler]()
+	textMarshalerType   = reflect.TypeFor[encoding.TextMarshaler]()
 )
 
 // openapiDirectiveRe finds each directive's start; a value runs to the next one.
@@ -137,7 +138,7 @@ func typeSchema(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRegist
 		}
 		visited = markVisited(visited, t)
 		defer delete(visited, t)
-		return customSchema(t, visited, reg)
+		return reg.customSchemaNotStrict(t, visited)
 	}
 
 	if t == timeType {
@@ -207,7 +208,7 @@ func typeSchema(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRegist
 		if reg != nil && t.Name() != "" {
 			return reg.ref(t)
 		}
-		return structSchema(t, visited, reg)
+		return reg.strictSchema(t, structSchema(t, visited, reg))
 	case reflect.Interface:
 		return map[string]any{}
 	default:

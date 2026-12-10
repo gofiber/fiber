@@ -20,6 +20,8 @@ type schemaKey struct {
 	tag string
 	// request is set for a struct that has fields bound from elsewhere than the body, which a request body leaves out.
 	request bool
+	// strict is set for a struct of the JSON body of a strict typed route, which rejects unknown fields.
+	strict bool
 }
 
 const (
@@ -45,6 +47,9 @@ type schemaRegistry struct {
 	// request is set while a request body is converted: its structs leave out the fields bound from the query,
 	// the path, the headers and the cookies, which are parameters.
 	request bool
+	// strict is set while the request body of a strict typed route is converted: its JSON structs reject
+	// unknown fields, documented as additionalProperties: false.
+	strict bool
 }
 
 // configured reports whether Config.TypeSchemas gives t its schema, which is then written inline.
@@ -91,19 +96,46 @@ func (reg *schemaRegistry) itemSchemas() bool {
 // ref registers a named struct type and returns a reference to it. The name is claimed first so
 // self-referencing types do not recurse; the component is built independent of registration order.
 func (reg *schemaRegistry) ref(t reflect.Type) map[string]any {
-	key := schemaKey{t: t, tag: reg.tagKey(), request: reg.request && reg.requestSpecific(t)}
+	key := schemaKey{t: t, tag: reg.tagKey(), request: reg.request && reg.requestSpecific(t), strict: reg.strictFor(t)}
 	name, ok := reg.names[key]
 	if !ok {
 		name = reg.claimName(t, &key)
 		reg.names[key] = name
 		reg.schemas[name] = nil // reserve the entry so a recursive reference finds the name taken
 		if hasCustomSchema(t, reg) {
-			reg.schemas[name] = customSchema(t, nil, reg)
+			reg.schemas[name] = reg.customSchemaNotStrict(t, nil)
 		} else {
-			reg.schemas[name] = structSchema(t, nil, reg)
+			reg.schemas[name] = reg.strictSchema(t, structSchema(t, nil, reg))
 		}
 	}
 	return map[string]any{schemaKeyRef: componentsSchemasRef + name}
+}
+
+// strictFor reports whether a struct is described as rejecting unknown fields: it is part of the JSON body of a
+// strict typed route and is decoded by encoding/json itself, which rejects them; a type with its own UnmarshalJSON
+// decodes its own fields, and a type with a schema of its own describes itself.
+func (reg *schemaRegistry) strictFor(t reflect.Type) bool {
+	return reg != nil && reg.strict && reg.request && reg.tagKey() == tagJSON && t.Kind() == reflect.Struct &&
+		!hasCustomSchema(t, reg) && !implementsMarshaler(t, jsonUnmarshalerType)
+}
+
+// strictSchema adds additionalProperties: false to the schema of a struct strictFor accepts.
+func (reg *schemaRegistry) strictSchema(t reflect.Type, schema map[string]any) map[string]any {
+	if schema != nil && reg.strictFor(t) {
+		schema[schemaKeyAdditional] = false
+	}
+	return schema
+}
+
+// customSchemaNotStrict is the schema a type describes itself with. The models it names are not strict: a
+// strict schema combined with allOf would reject the fields of the other parts.
+func (reg *schemaRegistry) customSchemaNotStrict(t reflect.Type, visited map[reflect.Type]bool) map[string]any {
+	if reg == nil || !reg.strict {
+		return customSchema(t, visited, reg)
+	}
+	reg.strict = false
+	defer func() { reg.strict = true }()
+	return customSchema(t, visited, reg)
 }
 
 // requestSpecific reports whether t describes a request body differently from a response, so it needs a component
@@ -172,6 +204,9 @@ func (reg *schemaRegistry) claimName(t reflect.Type, key *schemaKey) string {
 	}
 	if key.request {
 		suffix += "_request"
+	}
+	if key.strict {
+		suffix += "_strict"
 	}
 	typeName := t.Name()
 	custom := ""

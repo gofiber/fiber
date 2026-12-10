@@ -3,8 +3,12 @@ package openapi
 // Tests for typed.go: response negotiation (WithProduces) and the request and response transforms.
 
 import (
+	"encoding/json"
 	"encoding/xml"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -236,4 +240,143 @@ func Test_OpenAPI_TypedRequestTransformerAloneRuns(t *testing.T) {
 		return &userResponse{Echo: req.Email}, nil
 	})
 	require.JSONEq(t, `{"echo":"b@x.io"}`, apptest.Body(t, apptest.Expect(t, app, rfJSONPost("/users", `{"email":" B@X.io"}`), fiber.StatusOK)))
+}
+
+type strictAddress struct {
+	Street string `json:"street"`
+}
+
+// strictMoney decodes itself, so a strict body cannot reject its unknown fields.
+type strictMoney struct {
+	Amount string `json:"amount"`
+}
+
+func (m *strictMoney) UnmarshalJSON(data []byte) error {
+	var raw map[string]any
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return fmt.Errorf("money: %w", err)
+	}
+	m.Amount = fmt.Sprint(raw["amount"])
+	return nil
+}
+
+type strictOrder struct {
+	Meta *struct {
+		Note string `json:"note"`
+	} `json:"meta,omitempty"`
+	Price   strictMoney   `json:"price"`
+	Name    string        `json:"name"`
+	Address strictAddress `json:"address"`
+	Pet     Problem       `json:"pet"` // a type with a schema of its own
+	ID      int           `uri:"id"`
+}
+
+// strictApp registers POST /orders/:id with a strict body, and a lenient route with the same types.
+func strictApp() *fiber.App {
+	app := fiber.New(fiber.Config{ErrorHandler: ProblemErrorHandler})
+	echo := func(_ fiber.Ctx, req *strictOrder) (*strictOrder, error) { return req, nil }
+	Typed(app, fiber.MethodPost, "/orders/:id", echo, WithStrictBody())
+	Typed(app, fiber.MethodPost, "/lenient/:id", echo)
+	return app
+}
+
+func strictPost(target, contentType, body string) *http.Request {
+	req := httptest.NewRequest(fiber.MethodPost, target, strings.NewReader(body))
+	req.Header.Set(fiber.HeaderContentType, contentType)
+	return req
+}
+
+func Test_OpenAPI_TypedStrictBodyRejectsUnknownFields(t *testing.T) {
+	t.Parallel()
+	app := strictApp()
+	for _, tc := range []struct {
+		name, target, contentType, body, want string
+		status                                int
+	}{
+		{name: "known fields", target: "/orders/7", contentType: fiber.MIMEApplicationJSON, body: `{"name":"a","address":{"street":"b"}}`, status: fiber.StatusOK},
+		{name: "vendor json", target: "/orders/7", contentType: "application/vnd.shop+json; charset=utf-8", body: `{"name":"a"}`, status: fiber.StatusOK},
+		{name: "own unmarshaler", target: "/orders/7", contentType: fiber.MIMEApplicationJSON, body: `{"price":{"amount":3,"extra":1}}`, status: fiber.StatusOK},
+		{name: "empty body", target: "/orders/7", contentType: fiber.MIMEApplicationJSON, status: fiber.StatusOK},
+		{
+			name: "unknown field", target: "/orders/7", contentType: fiber.MIMEApplicationJSON, body: `{"name":"a","admin":true}`, status: fiber.StatusBadRequest,
+			want: `{"title":"Bad Request","status":400,"detail":"The request failed validation.","errors":[{"field":"admin","in":"body","rule":"unknown","detail":"is not a field of the body"}]}`,
+		},
+		{name: "nested unknown field", target: "/orders/7", contentType: fiber.MIMEApplicationJSON, body: `{"address":{"zip":"1"}}`, status: fiber.StatusBadRequest},
+		{name: "parameter key", target: "/orders/7", contentType: fiber.MIMEApplicationJSON, body: `{"ID":9}`, status: fiber.StatusBadRequest},
+		{
+			name: "trailing data", target: "/orders/7", contentType: fiber.MIMEApplicationJSON, body: `{"name":"a"} {}`, status: fiber.StatusBadRequest,
+			want: `{"title":"Bad Request","status":400,"detail":"Bad request: data after the JSON body"}`,
+		},
+		{name: "malformed", target: "/orders/7", contentType: fiber.MIMEApplicationJSON, body: `{"name":`, status: fiber.StatusBadRequest},
+		{name: "form body", target: "/orders/7", contentType: fiber.MIMEApplicationForm, body: "name=a&admin=1", status: fiber.StatusUnsupportedMediaType},
+		{name: "lenient route", target: "/lenient/7", contentType: fiber.MIMEApplicationJSON, body: `{"name":"a","admin":true,"ID":9}`, status: fiber.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			body := apptest.Body(t, apptest.Expect(t, app, strictPost(tc.target, tc.contentType, tc.body), tc.status))
+			if tc.want != "" {
+				require.JSONEq(t, tc.want, body)
+			}
+		})
+	}
+	var order struct {
+		Address strictAddress `json:"address"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(apptest.Body(t, apptest.Expect(t, app,
+		strictPost("/orders/7", fiber.MIMEApplicationJSON, `{"name":"a","address":{"street":"b"}}`), fiber.StatusOK))), &order))
+	require.Equal(t, "b", order.Address.Street)
+}
+
+func Test_OpenAPI_TypedStrictBodyDocumentsAdditionalPropertiesFalse(t *testing.T) {
+	t.Parallel()
+	spec := modelSpec(t, strictApp())
+	schemas := modelSchemas(t, spec)
+	strictBody := contentSchema(t, requireMap(t, modelOperation(t, spec, "/orders/{id}", "post")["requestBody"]))
+	require.Equal(t, componentRef("strictOrder_request_strict"), strictBody)
+	order := requireMap(t, schemas["strictOrder_request_strict"])
+	require.Equal(t, false, order["additionalProperties"])
+	props := requireMap(t, order["properties"])
+	require.Equal(t, componentRef("strictAddress_strict"), props["address"])
+	require.Equal(t, false, requireMap(t, schemas["strictAddress_strict"])["additionalProperties"])
+	meta := requireMap(t, props["meta"])
+	require.Contains(t, fmt.Sprint(meta), "additionalProperties:false", "an anonymous struct is strict too")
+	require.Equal(t, componentRef("strictMoney"), props["price"], "a type that decodes itself is not strict")
+	require.Equal(t, componentRef("Problem"), props["pet"], "a type with a schema of its own is not strict")
+	require.Equal(t, true, requireMap(t, schemas["Problem"])["additionalProperties"])
+
+	// The same types elsewhere are not strict.
+	require.Equal(t, componentRef("strictOrder_request"), contentSchema(t, requireMap(t, modelOperation(t, spec, "/lenient/{id}", "post")["requestBody"])))
+	require.NotContains(t, requireMap(t, schemas["strictOrder_request"]), "additionalProperties")
+	require.Equal(t, componentRef("strictOrder"), contentSchema(t, rfResp(t, spec, "/orders/{id}", "post", "200")))
+	require.NotContains(t, requireMap(t, schemas["strictAddress"]), "additionalProperties")
+
+	responses := chainResponses(t, modelOperation(t, spec, "/orders/{id}", "post"))
+	require.Contains(t, responses, "400", "without a validator")
+	require.Contains(t, responses, "415")
+	require.NotContains(t, chainResponses(t, modelOperation(t, spec, "/lenient/{id}", "post")), "415")
+}
+
+func Test_OpenAPI_TypedStrictBodyNeedsAJSONBody(t *testing.T) {
+	t.Parallel()
+	empty := func(_ fiber.Ctx, _ *Empty) (*Empty, error) { return &Empty{}, nil }
+	search := func(_ fiber.Ctx, _ *searchRequest) (*Empty, error) { return &Empty{}, nil }
+	form := func(_ fiber.Ctx, _ *validatedForm) (*Empty, error) { return &Empty{}, nil }
+	body := func(_ fiber.Ctx, _ *plainBody) (*Empty, error) { return &Empty{}, nil }
+	require.PanicsWithValue(t, "openapi: WithStrictBody needs a route with a JSON body, which GET /a has not",
+		func() { Typed(fiber.New(), fiber.MethodGet, "/a", body, WithStrictBody()) })
+	require.PanicsWithValue(t, "openapi: WithStrictBody needs a route with a JSON body, which POST /b has not",
+		func() { Typed(fiber.New(), fiber.MethodPost, "/b", search, WithStrictBody()) })
+	require.PanicsWithValue(t, "openapi: WithStrictBody needs a route with a JSON body, which POST /c has not",
+		func() { Typed(fiber.New(), fiber.MethodPost, "/c", form, WithStrictBody()) })
+	require.Panics(t, func() { Typed(fiber.New(), fiber.MethodPost, "/d", empty, WithStrictBody()) })
+}
+
+func Test_OpenAPI_TypedStrictBodyStillBindsParameters(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	Typed(app, fiber.MethodPost, "/users/:id", func(_ fiber.Ctx, req *userRequest) (*userResponse, error) {
+		return &userResponse{Echo: fmt.Sprint(req.ID, req.Q, req.Name)}, nil
+	}, WithStrictBody())
+	resp := apptest.Expect(t, app, strictPost("/users/7?q=x", fiber.MIMEApplicationJSON, `{"name":"ann"}`), fiber.StatusOK)
+	require.JSONEq(t, `{"echo":"7xann"}`, apptest.Body(t, resp))
 }

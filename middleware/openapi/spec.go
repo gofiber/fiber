@@ -636,6 +636,15 @@ func (b *specBuilder) buildOperation(r *fiber.Route, facts *routeFacts, variant 
 			added = true
 		}
 	}
+	if doc.strictBody {
+		// A strict route rejects unknown fields and bodies that are not JSON, with or without a validator.
+		for status, description := range map[string]string{"400": "Bad Request", "415": "Unsupported Media Type"} {
+			if _, ok := responses[status]; !ok {
+				responses[status] = errorResponse(description, cfg, b.reg)
+				added = true
+			}
+		}
+	}
 	if doc.negotiates {
 		if _, ok := responses["406"]; !ok {
 			responses["406"] = errorResponse("Not Acceptable", cfg, b.reg)
@@ -663,9 +672,9 @@ func (b *specBuilder) buildOperation(r *fiber.Route, facts *routeFacts, variant 
 	// A body that is not documented must not publish the schemas it would use either.
 	var reqBody *requestBody
 	if r.Method != fiber.MethodTrace && (cfg.DocumentGetBodies || (r.Method != fiber.MethodGet && r.Method != fiber.MethodHead)) {
-		b.reg.request = true
+		b.reg.request, b.reg.strict = true, doc.strictBody
 		reqBody = buildRequestBody(doc.RequestBody, facts.bodyType, b.reg)
-		b.reg.request = false
+		b.reg.request, b.reg.strict = false, false
 		if reqBody == nil && facts.ownConsumes != "" {
 			reqBody = &requestBody{Content: map[string]map[string]any{facts.ownConsumes: {}}}
 		}

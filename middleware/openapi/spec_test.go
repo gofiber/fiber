@@ -1510,6 +1510,8 @@ func exportApp(version string) *fiber.App {
 	Typed(app, fiber.MethodGet, "/search", func(_ fiber.Ctx, _ *searchRequest) (*Empty, error) { return &Empty{}, nil })
 	Typed(app, fiber.MethodGet, "/negotiated", func(_ fiber.Ctx, _ *searchRequest) (*userResponse, error) { return &userResponse{}, nil },
 		WithProduces(fiber.MIMEApplicationJSON, fiber.MIMEApplicationXML))
+	Typed(app, fiber.MethodPut, "/strict/:id", func(_ fiber.Ctx, _ *userRequest) (*userResponse, error) { return &userResponse{}, nil },
+		WithStrictBody(), WithErrors(fiber.StatusConflict), WithErrorsFrom(fiber.NewError(fiber.StatusNotFound, "No such user")))
 
 	Doc(app.Get("/files/*", listUsers)).Produces(fiber.MIMEOctetStream)
 	app.Get("/items/:id?", listUsers)

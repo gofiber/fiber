@@ -26,6 +26,7 @@ func WithRequestTransform[Req any](transform func(c fiber.Ctx, req *Req) error) 
 func WithResponseTransform[Res any](transform func(c fiber.Ctx, res *Res) error) TypedOption
 func ProblemErrorHandler(c fiber.Ctx, err error) error
 func WithErrors(statuses ...int) TypedOption
+func WithStrictBody() TypedOption
 func WithErrorsFrom(errs ...error) TypedOption
 func OneOf(models ...any) map[string]any
 func AnyOf(models ...any) map[string]any
@@ -723,6 +724,36 @@ the response type alone: a struct with a field `encoding/xml` cannot write, such
 as a map, passes it, and its XML answer fails when it is encoded, after the
 handler ran, as a `500`.
 
+#### Strict bodies
+
+`WithStrictBody` makes a typed route reject a JSON body that has a field its
+request type does not have, nested structs included, or data after the JSON
+value. It answers `400` (with the field under `errors`, see
+[Validation errors](#validation-errors)), and documents its body schemas with
+`additionalProperties: false`, so clients and the server agree:
+
+```go
+openapi.Typed(app, fiber.MethodPost, "/users", createUser, openapi.WithStrictBody())
+```
+
+- The body is decoded with `encoding/json` and `DisallowUnknownFields`, not the
+  app's `JSONDecoder`. A body that is not JSON (a `+json` type counts) is
+  answered with `415`, so a client cannot skip the check by sending a form.
+- A key named after a parameter field, such as `ID` for a `uri:"id"` field, is an
+  unknown field: a lenient typed route ignores it, a strict one rejects it.
+- The schemas get their own components (`User_strict`, or
+  `CreateUser_request_strict` for a body that leaves out parameter fields), so
+  the same types elsewhere are documented as before. A type with its own
+  `UnmarshalJSON` decodes its own fields and a type with a schema of its own
+  (`SchemaProvider`, `TypeSchemas`) describes itself, so neither is marked, nor
+  are the models a custom schema names, where `allOf` would make a strict schema
+  reject the fields of its other parts.
+- The route documents a `400` and a `415`, with or without a `StructValidator`.
+
+`Typed` panics when the route has no JSON body: a `GET`, `HEAD`, `TRACE`,
+`OPTIONS` or `CONNECT` route, a request type without body fields, or one bound
+from a form or XML.
+
 #### Error responses of a typed route
 
 `WithErrors` and `WithErrorsFrom` document error responses of a typed route, as
@@ -1132,6 +1163,7 @@ than a malformed spec served in production:
 | `RequestBodyContent`, `ResponseContent` | two media types are the same once trimmed (`"application/json"` and `" application/json"`) |
 | `Params` | the model is not a struct, or the location is not `path`/`query`/`header`/`cookie` |
 | `Errors`, `ErrorsFrom`, `Typed` with `WithErrors`, `WithErrorsFrom` | a status is outside 400–599, or an error is nil |
+| `Typed` with `WithStrictBody` | the route has no JSON body |
 | `Typed` with `WithProduces` | a media type has no encoder, is listed twice, or is XML for a response that is not a struct |
 | `Typed` with `WithRequestTransform`, `WithResponseTransform` | the transform is for another type than the route's request or response |
 | `OperationID` | the id is empty |

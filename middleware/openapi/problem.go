@@ -101,7 +101,7 @@ func (Problem) OpenAPISchema() map[string]any {
 					schemaKeyType: schemaTypeObject,
 					schemaKeyProperties: map[string]any{
 						"field":      property(schemaTypeString, "The field's path in the body, or the parameter's name."),
-						"in":         map[string]any{schemaKeyType: schemaTypeString, schemaKeyEnum: []any{"body", "path", "query", "header", "cookie"}},
+						"in":         map[string]any{schemaKeyType: schemaTypeString, schemaKeyEnum: []any{locationBody, "path", "query", "header", "cookie"}},
 						"rule":       property(schemaTypeString, "The validation rule that failed."),
 						"param":      property(schemaTypeString, "The rule's parameter."),
 						memberDetail: property(schemaTypeString, "What the field must be."),

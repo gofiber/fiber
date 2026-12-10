@@ -9,6 +9,9 @@ import (
 	"github.com/gofiber/utils/v2"
 )
 
+// locationBody is the location of a field read from the request body.
+const locationBody = "body"
+
 // FieldError is one field that failed validation, as [ProblemErrorHandler] lists it under "errors".
 type FieldError struct {
 	// Field is the field's name as the client sends it: its path in the body (address.street, items[0].name)
@@ -178,7 +181,7 @@ func clientFieldPath(namespace string, req reflect.Type, bodyTag string) (path, 
 			continue // its fields are promoted, so it is no segment of the path
 		}
 		if top {
-			in = "body"
+			in = locationBody
 			top = false
 		}
 		names = append(names, tagName(&field, bodyTag)+index)

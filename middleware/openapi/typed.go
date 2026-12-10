@@ -1,13 +1,17 @@
 package openapi
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
+	"io"
 	"reflect"
 	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/binder"
 	"github.com/gofiber/utils/v2"
 	utilsstrings "github.com/gofiber/utils/v2/strings"
 )
@@ -43,6 +47,7 @@ type typedConfig struct {
 	produces          []string
 	errors            []ErrorDoc
 	status            int
+	strict            bool
 }
 
 // WithStatus sets the status a typed route answers with and documents. Default: 200, or 204 for an [Empty] response.
@@ -65,6 +70,16 @@ func WithMiddleware(handlers ...any) TypedOption {
 // and on XML for a response that is not a struct, which has no root element. Default: application/json.
 func WithProduces(mediaTypes ...string) TypedOption {
 	return func(c *typedConfig) { c.produces = append(c.produces, mediaTypes...) }
+}
+
+// WithStrictBody makes a typed route reject a JSON body with a field its request type does not have, or with data
+// after the JSON value, answering 400, and documents its body schemas with additionalProperties: false. The body
+// is decoded with encoding/json (with DisallowUnknownFields) instead of the app's JSONDecoder, and a body that is
+// not JSON is answered with 415. A key named after a parameter field, which a typed route otherwise ignores, is
+// an unknown field too. Typed panics when the route has no JSON body: a GET, HEAD, TRACE, OPTIONS or CONNECT
+// route, a request type without body fields, or one bound from a form or XML.
+func WithStrictBody() TypedOption {
+	return func(c *typedConfig) { c.strict = true }
 }
 
 // WithRequestTransform runs transform on a typed route's request once it is bound, after the request type's own
@@ -144,6 +159,12 @@ func Typed[Req, Res any](router fiber.Router, method, path string, handler func(
 		}
 	}
 	binding := newTypedBinding(reqType, method)
+	if cfg.strict {
+		if binding.body == nil || bodyTag != tagJSON {
+			panic("openapi: WithStrictBody needs a route with a JSON body, which " + method + " " + path + " has not")
+		}
+		binding.strict = true
+	}
 	wrapped := func(c fiber.Ctx) error {
 		encoder := &encoders[0]
 		if negotiates {
@@ -185,8 +206,8 @@ func Typed[Req, Res any](router fiber.Router, method, path string, handler func(
 	handlers := append(slices.Clone(cfg.middleware), wrapped)
 	doc := Doc(router.Add([]string{method}, path, handlers[0], handlers[1:]...))
 	documentTyped(doc, method, reflect.TypeFor[Req](), reflect.TypeFor[Res](), cfg.status, cfg.produces)
-	if negotiates {
-		doc.apply(func(op *Operation) { op.negotiates = true })
+	if negotiates || cfg.strict {
+		doc.apply(func(op *Operation) { op.negotiates, op.strictBody = negotiates, cfg.strict })
 	}
 	if len(cfg.errors) > 0 {
 		doc.apply(docAddErrors(cfg.errors))
@@ -481,6 +502,7 @@ func anyField(t reflect.Type, seen map[reflect.Type]bool, descend, match func(*r
 type typedBinding struct {
 	body      *sourceView
 	locations []locationView
+	strict    bool // the JSON body rejects unknown fields
 }
 
 type locationView struct {
@@ -526,12 +548,16 @@ func (b *typedBinding) bind(c fiber.Ctx, req any) error {
 	if dst.Kind() != reflect.Struct {
 		return nil
 	}
-	binder := c.Bind().SkipValidation(true)
-	defer binder.SkipValidation(false)
+	bind := c.Bind().SkipValidation(true)
+	defer bind.SkipValidation(false)
 
 	if b.body != nil && len(c.Request().Body()) > 0 {
 		view := reflect.New(b.body.typ)
-		if err := binder.Body(view.Interface()); err != nil {
+		if b.strict {
+			if err := decodeStrictJSON(c, view.Interface()); err != nil {
+				return err
+			}
+		} else if err := bind.Body(view.Interface()); err != nil {
 			return typedBadRequest(err)
 		}
 		b.body.copyInto(dst, view.Elem())
@@ -541,13 +567,13 @@ func (b *typedBinding) bind(c fiber.Ctx, req any) error {
 		var err error
 		switch source.location {
 		case ParamInPath:
-			err = binder.URI(view.Interface())
+			err = bind.URI(view.Interface())
 		case ParamInQuery:
-			err = binder.Query(view.Interface())
+			err = bind.Query(view.Interface())
 		case ParamInHeader:
-			err = binder.Header(view.Interface())
+			err = bind.Header(view.Interface())
 		case ParamInCookie:
-			err = binder.Cookie(view.Interface())
+			err = bind.Cookie(view.Interface())
 		default:
 		}
 		if err != nil {
@@ -657,6 +683,35 @@ func settableField(v reflect.Value, path []int) (reflect.Value, bool) {
 		v = v.Field(index)
 	}
 	return v, v.CanSet()
+}
+
+// decodeStrictJSON decodes the JSON body of a strict typed route into out, rejecting a field out does not have and
+// data after the JSON value with 400, and a body that is not JSON with 415.
+func decodeStrictJSON(c fiber.Ctx, out any) error {
+	contentType := utilsstrings.ToLower(utils.UnsafeString(c.Request().Header.ContentType()))
+	if binder.FilterFlags(utils.ParseVendorSpecificContentType(contentType)) != fiber.MIMEApplicationJSON {
+		return fiber.ErrUnsupportedMediaType
+	}
+	decoder := json.NewDecoder(bytes.NewReader(c.Body()))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(out); err != nil {
+		if quoted, unknown := strings.CutPrefix(err.Error(), "json: unknown field "); unknown {
+			name, unquoteErr := strconv.Unquote(quoted)
+			if unquoteErr != nil {
+				name = quoted
+			}
+			return &ValidationError{
+				cause:      err,
+				badRequest: fiber.NewError(fiber.StatusBadRequest, "Bad request: unknown field "+strconv.Quote(name)),
+				Fields:     []FieldError{{Field: name, In: locationBody, Rule: "unknown", Detail: "is not a field of the body"}},
+			}
+		}
+		return typedBadRequest(err)
+	}
+	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
+		return fiber.NewError(fiber.StatusBadRequest, "Bad request: data after the JSON body")
+	}
+	return nil
 }
 
 func typedBadRequest(err error) error {
