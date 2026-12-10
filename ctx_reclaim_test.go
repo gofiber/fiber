@@ -325,7 +325,10 @@ func TestDefaultCtx_ScheduleReclaim_ClosesTimedOutRequest(t *testing.T) {
 			c.Locals("closer", reclaimCloser{closed: &closed})
 			// Closed after "closer", which by then must be gone from the request: its Close may have pooled it.
 			c.Locals("check", reclaimCloser{closed: &closed, onClose: func() { cleared.Store(fctx.UserValue("closer") == nil) }})
-			require.NoError(t, c.SendStream(reclaimCloser{Reader: strings.NewReader("body"), closed: &closed}))
+			// The body stream is closed before the ctx is pooled: its Close may still use the ctx, as sse's OnDiscard does.
+			var bodyFirst atomic.Bool
+			onBodyClose := func() { bodyFirst.Store(c.IsAbandoned()) }
+			require.NoError(t, c.SendStream(reclaimCloser{Reader: strings.NewReader("body"), closed: &closed, onClose: onBodyClose}))
 			if tc.timedOut {
 				c.RequestCtx().TimeoutErrorWithResponse(&fasthttp.Response{})
 			}
@@ -351,6 +354,7 @@ func TestDefaultCtx_ScheduleReclaim_ClosesTimedOutRequest(t *testing.T) {
 			}
 			require.Eventually(t, func() bool { return closed.Load() == 3 && !onDisk() }, time.Second, 5*time.Millisecond)
 			require.True(t, cleared.Load(), "a closed value was left in the request")
+			require.True(t, bodyFirst.Load(), "the body stream was closed after the ctx went back to the pool")
 		})
 	}
 }

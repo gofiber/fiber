@@ -14,6 +14,8 @@ It intentionally does not include a hub, topics, authentication, replay storage,
 func New(config ...Config) fiber.Handler
 
 type Handler func(c fiber.Ctx, stream *Stream) error
+
+var ErrWriteTimeout = errors.New("sse: write timed out")
 ```
 
 ## Examples
@@ -46,7 +48,7 @@ app.Get("/events", sse.New(sse.Config{
 
 Before `Handler` runs, the middleware sets `Content-Type: text/event-stream`, `Cache-Control: no-cache`, `Connection: keep-alive`, and `X-Accel-Buffering: no`, which stops nginx from buffering the stream.
 
-`Handler` runs in its own goroutine, which starts when the server begins to send the response body. By then every middleware registered before the route has returned from `c.Next()`, the response headers are on their way, and a session middleware has already saved its session, so read what `Handler` needs from such middleware in a handler that runs before `sse.New`. A response whose body is never sent, such as the answer to a `HEAD` request, runs neither `Handler` nor `OnClose`.
+`Handler` runs in its own goroutine, which starts when the server begins to send the response body. By then every middleware registered before the route has returned from `c.Next()`, the response headers are on their way, and a session middleware has already saved its session, so read what `Handler` needs from such middleware in a handler that runs before `sse.New`. A response whose body is never sent runs neither `Handler` nor `OnClose`, but `OnDiscard`: the answer to a `HEAD` request, a response that another middleware or the error handler replaced, and one that the timeout middleware answered for. Stop work started for the stream there, such as a job a handler before `sse.New` started for `Handler` to report on.
 
 For long-running streams, subscribe each client to its own event channel and stop when the client disconnects.
 A single shared channel load-balances messages across clients; use a fan-out source when every client must receive every event:
@@ -101,9 +103,11 @@ app.Get("/events", sse.New(sse.Config{
 | Property          | Type                     | Description                                                                                          | Default               |
 |:------------------|:-------------------------|:-----------------------------------------------------------------------------------------------------|:----------------------|
 | Handler           | `sse.Handler`            | Required. Writes events to the stream. `New` panics if this field is omitted or `nil`.              | required (`nil` panics) |
-| OnClose           | `func(fiber.Ctx, error)` | Called when the stream ends, with `nil` when the handler returned successfully and no stream write failed. A panic in `Handler` is recovered and passed here as an error (`sse: handler panic: ...`). Not called when `Handler` never ran. | `nil`              |
+| OnClose           | `func(fiber.Ctx, error)` | Called when the stream ends, with `nil` when the handler returned successfully and no stream write failed. A panic in `Handler` is recovered and passed here as an error (`sse: handler panic: ...`). Not called when `Handler` never ran: `OnDiscard` is called then. | `nil`              |
+| OnDiscard         | `func(fiber.Ctx)`        | Called instead of `Handler` and `OnClose` when the response body is closed before the server reads it, so the stream never starts. `c` is the stream's request. | `nil`              |
 | Retry             | `time.Duration`          | Initial EventSource reconnect delay.                                                                 | `0`                |
 | HeartbeatInterval | `time.Duration`          | Interval for SSE comment heartbeats. A value less than or equal to zero uses the default.            | `15 * time.Second` |
+| WriteTimeout      | `time.Duration`          | Bounds each write to the client: once the server has been writing for this long, the connection is closed and the stream ends with `ErrWriteTimeout`. A value less than or equal to zero disables it. | `0`                |
 | DisableHeartbeat  | `bool`                   | Disable automatic heartbeat comments. When disabled, disconnected clients may not be detected until the next write. | `false`            |
 
 ## Default Config
@@ -112,8 +116,10 @@ app.Get("/events", sse.New(sse.Config{
 var ConfigDefault = Config{
     Handler:           nil,
     OnClose:           nil,
+    OnDiscard:         nil,
     Retry:             0,
     HeartbeatInterval: 15 * time.Second,
+    WriteTimeout:      0,
     DisableHeartbeat:  false,
 }
 ```
@@ -155,9 +161,22 @@ func (s *Stream) LastEventID() string
 
 Every write is flushed. A failed write closes `Done`, stores the error returned by `Err`, and lets the handler stop without relying on `fasthttp.RequestCtx.Done`, which is not a per-client disconnect signal. A connection error during writing or flushing can leave the last frame incomplete. `Event` validates `ID` and `Name` and encodes `Data` before it writes any part of the event. In every error case the stream ends and later writes return the same error. After a normal handler return, `Done` is closed and `Context()` is canceled while `Err()` remains `nil`; writes after that return `sse: stream closed`.
 
-The stream also ends, with `Err()` returning `sse: stream closed`, when the server closes the response body, for example after a write to a client that has gone failed. The server waits for `Handler` and `OnClose` to return before it reuses the request, so `c` stays the stream's own request in both, and a handler that ignores `Done` and `Context()` holds its connection until it returns. Write to the client only through `stream`: replacing the response body through `c` (`Send`, `SendString`, `JSON` and the like) inside either callback waits for that callback and never returns.
+The stream also ends, with `Err()` returning `sse: stream closed`, when the server closes the response body, for example after a write to a client that has gone failed, and with `sse.ErrWriteTimeout` when it closed it because a write took longer than `WriteTimeout`. The server waits for `Handler` and `OnClose` to return before it reuses the request, so `c` stays the stream's own request in both, and a handler that ignores `Done` and `Context()` holds its connection until it returns. Write to the client only through `stream`: replacing the response body through `c` (`Send`, `SendString`, `JSON` and the like) inside either callback waits for that callback and never returns.
 
 Automatic heartbeat comments keep idle streams active and make silent client disconnects observable through the next flush error. If heartbeats are disabled, a handler waiting on an external source might not notice a disconnected client until it writes again. Stopping a stream waits for an in-flight heartbeat write to finish, so a very slow client can delay shutdown until the underlying write unblocks.
+
+A client that keeps its connection open without reading does not make a write fail: once the socket buffers are full, the write blocks, and with it the handler, its heartbeat and the connection, until TCP gives up, which may be never. Set `WriteTimeout` to cut such a client:
+
+```go
+app.Get("/events", sse.New(sse.Config{
+    WriteTimeout: 30 * time.Second,
+    Handler: func(c fiber.Ctx, stream *sse.Stream) error {
+        // ...
+    },
+}))
+```
+
+Each write of the stream then gets `WriteTimeout` from the time the server starts it, the end of the response included. When one takes longer, the connection is closed, the write the handler is in or makes next returns `sse.ErrWriteTimeout`, `Done` is closed, and `OnClose` receives `sse.ErrWriteTimeout`. Waiting for the next event does not count, so a stream can stay idle for longer, and a client that reads slowly is not cut as long as each write completes in time. While the stream is sent, `WriteTimeout` takes the place of the server's `WriteTimeout` (`fiber.Config.WriteTimeout`), which otherwise bounds the whole response and so ends a stream once it has run that long. The connection must honor write deadlines, as `net.Conn` implementations do.
 
 `LastEventID` returns the `Last-Event-ID` header sent by a reconnecting client, or an empty string.
 
