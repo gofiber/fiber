@@ -361,6 +361,28 @@ func Test_SSE_NewWritesHeadersAndEvents(t *testing.T) {
 	require.Equal(t, "retry: 1000\n\nevent: ready\ndata: ok\n\n", apptest.Body(t, resp))
 }
 
+// The client gets the response header, so EventSource fires open, while the handler
+// has nothing to send yet, not with the first event or heartbeat.
+func Test_SSE_HeaderGoesOutBeforeTheFirstEvent(t *testing.T) {
+	t.Parallel()
+	release := make(chan struct{})
+	app := fiber.New()
+	app.Get("/events", New(Config{
+		DisableHeartbeat: true,
+		Handler: func(_ fiber.Ctx, stream *Stream) error {
+			<-release
+			return stream.Event(Event{Data: "first"})
+		},
+	}))
+
+	conn := sseTestTCPConn(t, app, "/events")
+	t.Cleanup(func() { close(release) })
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	require.NoError(t, err, "the header waited for the first event")
+	require.Equal(t, fiber.StatusOK, resp.StatusCode)
+	require.Equal(t, fiber.MIMETextEventStream, resp.Header.Get(fiber.HeaderContentType))
+}
+
 func Test_SSE_NewWritesHeartbeat(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()

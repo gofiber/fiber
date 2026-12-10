@@ -68,10 +68,15 @@ func New(config ...Config) fiber.Handler {
 
 		c.Abandon()
 
+		fctx := c.RequestCtx()
+		// The server holds the header until the first bytes of the body: send it at once, so the
+		// client knows the stream is open (EventSource fires open) before there is an event to send.
+		fctx.Response.ImmediateHeaderFlush = true
+
 		body := &streamBody{stream: stream, c: c, onDiscard: cfg.OnDiscard, done: make(chan struct{})}
 		// Only on a connection fasthttp's server serves, which numbers its requests from one:
 		// a deadline on the connection of a context built with Init panics.
-		if fctx := c.RequestCtx(); cfg.WriteTimeout > 0 && fctx.ConnRequestNum() > 0 {
+		if cfg.WriteTimeout > 0 && fctx.ConnRequestNum() > 0 {
 			body.base = time.Now()
 			body.fctx = fctx
 			body.writeTimeout = cfg.WriteTimeout

@@ -2347,7 +2347,8 @@ disconnect detection through flush errors while leaving application-level hubs, 
 pub/sub bridges to user code or recipes.
 
 `Handler` starts when the server begins to send the response body, after the middleware before the route has
-returned from `c.Next()`, and the server waits for `Handler` and `OnClose` before it reuses the request. A
+returned from `c.Next()` and the response header has gone out, so a client sees the stream open before the first
+event. The server waits for `Handler` and `OnClose` before it reuses the request. A
 response whose body is never sent, such as the answer to a `HEAD` request or one that another middleware or the
 error handler replaced, runs neither, but `OnDiscard`, where work started for the stream can be stopped.
 
