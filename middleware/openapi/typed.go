@@ -4,20 +4,44 @@ import (
 	"errors"
 	"reflect"
 	"slices"
+	"strconv"
+	"strings"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/utils/v2"
+	utilsstrings "github.com/gofiber/utils/v2/strings"
 )
 
 // Empty is the response type of a typed route that answers with no body.
 type Empty struct{}
 
+// RequestTransformer is implemented by a typed route's request type to change the request once it is bound and
+// before it is validated, such as to trim or lower-case fields. An error is returned as it is, so return a
+// *fiber.Error (or a [*ProblemError]) to choose the status; any other error is the app's 500.
+type RequestTransformer interface {
+	TransformRequest(c fiber.Ctx) error
+}
+
+// ResponseTransformer is implemented by a typed route's response type to change the response the handler
+// returned before it is encoded, such as to mask fields. An error is returned as it is.
+type ResponseTransformer interface {
+	TransformResponse(c fiber.Ctx) error
+}
+
+var (
+	requestTransformerType  = reflect.TypeFor[RequestTransformer]()
+	responseTransformerType = reflect.TypeFor[ResponseTransformer]()
+)
+
 // TypedOption configures [Typed].
 type TypedOption func(*typedConfig)
 
 type typedConfig struct {
-	middleware []any
-	status     int
+	requestTransform  any
+	responseTransform any
+	middleware        []any
+	produces          []string
+	status            int
 }
 
 // WithStatus sets the status a typed route answers with and documents. Default: 200, or 204 for an [Empty] response.
@@ -30,6 +54,32 @@ func WithMiddleware(handlers ...any) TypedOption {
 	return func(c *typedConfig) { c.middleware = append(c.middleware, handlers...) }
 }
 
+// WithProduces sets the media types a typed route can answer with, in order of preference, and documents the
+// response under each. With more than one, the route picks the first the Accept header accepts (the first when
+// there is none), answers 406 Not Acceptable when it accepts none, before the request is bound or the handler
+// runs, and sets Vary: Accept. A media type is encoded with the app's encoder for its format: JSON
+// (application/json or a +json type), XML (application/xml, text/xml or a +xml type), CBOR (application/cbor
+// or a +cbor type) or MessagePack (application/msgpack, application/vnd.msgpack or application/x-msgpack). CBOR
+// and MessagePack need the app's CBOREncoder or MsgPackEncoder configured. Typed panics on another media type,
+// and on XML for a response that is not a struct, which has no root element. Default: application/json.
+func WithProduces(mediaTypes ...string) TypedOption {
+	return func(c *typedConfig) { c.produces = append(c.produces, mediaTypes...) }
+}
+
+// WithRequestTransform runs transform on a typed route's request once it is bound, after the request type's own
+// [RequestTransformer] and before validation. Req must be the route's request type: Typed panics otherwise. An
+// error is returned as it is.
+func WithRequestTransform[Req any](transform func(c fiber.Ctx, req *Req) error) TypedOption {
+	return func(c *typedConfig) { c.requestTransform = transform }
+}
+
+// WithResponseTransform runs transform on the response a typed route's handler returned, after the response
+// type's own [ResponseTransformer] and before it is encoded. Res must be the route's response type: Typed panics
+// otherwise. An error is returned as it is.
+func WithResponseTransform[Res any](transform func(c fiber.Ctx, res *Res) error) TypedOption {
+	return func(c *typedConfig) { c.responseTransform = transform }
+}
+
 // Typed registers a route whose handler takes its request as a struct and returns its response as a struct, and
 // documents the route from those two types instead of from calls you repeat for each route: the parameters
 // from the fields tagged `uri`, `query`, `header` and `cookie`, the request body from the fields bound from the
@@ -38,7 +88,11 @@ func WithMiddleware(handlers ...any) TypedOption {
 // a field tagged only for a parameter is neither part of the body schema nor filled from the body. That is
 // stricter than c.Bind().All, which also matches a field by its Go name in every source. Each source is decoded
 // with only its own fields, so a key named after a field of another source is ignored, not rejected. A request
-// that does not bind or validate is answered with 400. The result is written as JSON.
+// that does not bind or validate is answered with 400.
+//
+// A request is bound, transformed ([RequestTransformer], then [WithRequestTransform]) and validated with the
+// app's StructValidator; the handler's response is transformed ([ResponseTransformer], then
+// [WithResponseTransform]) and encoded as JSON, or as the media type [WithProduces] negotiates.
 //
 // Handlers are not inspected for their types, so a plain handler has to be documented with Accepts, Returns and
 // Params; Typed is the registration that does it for you. It returns the route's [RouteDoc], to document it
@@ -58,32 +112,227 @@ func Typed[Req, Res any](router fiber.Router, method, path string, handler func(
 			cfg.status = fiber.StatusNoContent
 		}
 	}
+	var bodyType reflect.Type // nil for an Empty response, which writes no body
+	if !empty {
+		bodyType = reflect.TypeFor[Res]()
+	}
+	encoders := newTypedEncoders(cfg.produces, bodyType)
+	negotiates := len(encoders) > 1 && !empty // a response without a body has nothing to negotiate
+	// Each encoder offers its media type and, when it differs, the Content-Type it sends: a range with a
+	// parameter, such as "application/json; charset=utf-8", only matches an offer that carries it.
+	offers := make([]string, 0, 2*len(encoders))
+	offerEncoder := make([]int, 0, 2*len(encoders))
+	for i := range encoders {
+		offers, offerEncoder = append(offers, encoders[i].offer), append(offerEncoder, i)
+		if encoders[i].contentType != encoders[i].offer {
+			offers, offerEncoder = append(offers, encoders[i].contentType), append(offerEncoder, i)
+		}
+	}
+	transformRequest := typedRequestTransform[Req](cfg.requestTransform)
+	transformResponse := typedResponseTransform[Res](cfg.responseTransform)
 
 	binding := newTypedBinding(reflect.TypeFor[Req](), method)
 	wrapped := func(c fiber.Ctx) error {
+		encoder := &encoders[0]
+		if negotiates {
+			// Before the request is bound and the handler runs: a request that cannot be answered changes nothing.
+			c.Vary(fiber.HeaderAccept)
+			offer := c.Accepts(offers...)
+			index := slices.Index(offers, offer)
+			if index < 0 {
+				return fiber.ErrNotAcceptable
+			}
+			encoder = &encoders[offerEncoder[index]]
+		}
 		req := new(Req)
 		if err := binding.bind(c, req); err != nil {
+			return err
+		}
+		if err := transformRequest(c, req); err != nil {
+			return err
+		}
+		if err := validateTyped(c, req); err != nil {
 			return err
 		}
 		res, err := handler(c, req)
 		if err != nil {
 			return err
 		}
+		if res != nil {
+			if err := transformResponse(c, res); err != nil {
+				return err
+			}
+		}
 		if empty || res == nil {
 			// Send, not SendStatus: SendStatus writes the status text as the body of a status that allows one.
 			return c.Status(cfg.status).Send(nil)
 		}
-		return c.Status(cfg.status).JSON(res)
+		return encoder.encode(c.Status(cfg.status), res)
 	}
 
 	handlers := append(slices.Clone(cfg.middleware), wrapped)
 	doc := Doc(router.Add([]string{method}, path, handlers[0], handlers[1:]...))
-	documentTyped(doc, method, reflect.TypeFor[Req](), reflect.TypeFor[Res](), cfg.status)
+	documentTyped(doc, method, reflect.TypeFor[Req](), reflect.TypeFor[Res](), cfg.status, cfg.produces)
+	if negotiates {
+		doc.apply(func(op *Operation) { op.negotiates = true })
+	}
 	return doc
 }
 
+// typedRequestTransform is the request transform of a typed route: the request type's RequestTransformer, then
+// the one of WithRequestTransform. It panics when that one is for another request type.
+func typedRequestTransform[Req any](option any) func(fiber.Ctx, *Req) error {
+	return typedTransform[Req](option, requestTransformerType, "WithRequestTransform", func(c fiber.Ctx, v any) error {
+		transformer, ok := v.(RequestTransformer)
+		if !ok {
+			return nil
+		}
+		return transformer.TransformRequest(c)
+	})
+}
+
+// typedResponseTransform is the response transform of a typed route: the response type's ResponseTransformer,
+// then the one of WithResponseTransform. It panics when that one is for another response type.
+func typedResponseTransform[Res any](option any) func(fiber.Ctx, *Res) error {
+	return typedTransform[Res](option, responseTransformerType, "WithResponseTransform", func(c fiber.Ctx, v any) error {
+		transformer, ok := v.(ResponseTransformer)
+		if !ok {
+			return nil
+		}
+		return transformer.TransformResponse(c)
+	})
+}
+
+// typedTransform combines the transform a type implements through iface, which own calls, with the one an option
+// set, resolving both when the route is registered.
+func typedTransform[T any](option any, iface reflect.Type, name string, own func(fiber.Ctx, any) error) func(fiber.Ctx, *T) error {
+	var fn func(fiber.Ctx, *T) error
+	if option != nil {
+		var ok bool
+		if fn, ok = option.(func(fiber.Ctx, *T) error); !ok {
+			panic("openapi: " + name + " takes a func(fiber.Ctx, *" + reflect.TypeFor[T]().String() + ") error for this route, got " + reflect.TypeOf(option).String())
+		}
+	}
+	implements := reflect.PointerTo(reflect.TypeFor[T]()).Implements(iface)
+	switch {
+	case implements && fn != nil:
+		return func(c fiber.Ctx, v *T) error {
+			if err := own(c, v); err != nil {
+				return err
+			}
+			return fn(c, v)
+		}
+	case implements:
+		return func(c fiber.Ctx, v *T) error { return own(c, v) }
+	case fn != nil:
+		return fn
+	default:
+		return func(fiber.Ctx, *T) error { return nil }
+	}
+}
+
+// validateTyped validates a bound request with the app's StructValidator, answering 400 when it fails.
+func validateTyped(c fiber.Ctx, req any) error {
+	if reflect.ValueOf(req).Elem().Kind() != reflect.Struct {
+		return nil
+	}
+	if validator := c.App().Config().StructValidator; validator != nil {
+		if err := validator.Validate(req); err != nil {
+			return typedBadRequest(err)
+		}
+	}
+	return nil
+}
+
+// typedEncoding is the format a typed route encodes its response in.
+type typedEncoding uint8
+
+const (
+	encodeJSON typedEncoding = iota
+	encodeXML
+	encodeCBOR
+	encodeMsgPack
+)
+
+// typedEncoder encodes a typed route's response as one media type.
+type typedEncoder struct {
+	offer       string // the media type without parameters, which Accept is matched against
+	contentType string // the Content-Type sent
+	encoding    typedEncoding
+}
+
+// newTypedEncoders returns the encoders of the media types a typed route produces, JSON when there are none. It
+// panics on a media type no encoder handles, and on XML when res, the response type of a route that writes a body
+// (nil for one that writes none), is not a struct.
+func newTypedEncoders(mediaTypes []string, res reflect.Type) []typedEncoder {
+	if len(mediaTypes) == 0 {
+		return []typedEncoder{{offer: fiber.MIMEApplicationJSON, contentType: fiber.MIMEApplicationJSONCharsetUTF8, encoding: encodeJSON}}
+	}
+	encoders := make([]typedEncoder, 0, len(mediaTypes))
+	for _, mediaType := range mediaTypes {
+		mediaType = utils.TrimSpace(mediaType)
+		base, _, _ := utils.CutByte(mediaType, ';')
+		base = utilsstrings.ToLower(utils.TrimSpace(base))
+		encoding, ok := encodingOf(base)
+		if !ok {
+			panic("openapi: WithProduces has no encoder for media type " + strconv.Quote(mediaType) + "; use a JSON, XML, CBOR or MessagePack media type")
+		}
+		if encoding == encodeXML && res != nil && derefType(res).Kind() != reflect.Struct {
+			panic("openapi: WithProduces cannot encode " + res.String() + " as XML, which needs a struct for its root element")
+		}
+		if slices.ContainsFunc(encoders, func(e typedEncoder) bool { return e.offer == base }) {
+			panic("openapi: WithProduces lists media type " + strconv.Quote(base) + " twice")
+		}
+		// A plain JSON or XML media type gets the charset fiber writes for it; one with parameters is sent as written.
+		contentType := mediaType
+		switch mediaType {
+		case fiber.MIMEApplicationJSON:
+			contentType = fiber.MIMEApplicationJSONCharsetUTF8
+		case fiber.MIMEApplicationXML:
+			contentType = fiber.MIMEApplicationXMLCharsetUTF8
+		default:
+		}
+		encoders = append(encoders, typedEncoder{offer: base, contentType: contentType, encoding: encoding})
+	}
+	return encoders
+}
+
+// encodingOf is the format a media type, lower-cased and without parameters, is encoded in.
+func encodingOf(base string) (typedEncoding, bool) {
+	switch {
+	case base == fiber.MIMEApplicationJSON || strings.HasSuffix(base, "+json"):
+		return encodeJSON, true
+	case base == fiber.MIMEApplicationXML || base == fiber.MIMETextXML || strings.HasSuffix(base, "+xml"):
+		return encodeXML, true
+	case base == fiber.MIMEApplicationCBOR || strings.HasSuffix(base, "+cbor"):
+		return encodeCBOR, true
+	case base == "application/msgpack" || base == fiber.MIMEApplicationMsgPack || base == "application/x-msgpack":
+		return encodeMsgPack, true
+	default:
+		return 0, false
+	}
+}
+
+// encode writes res as the encoder's media type.
+func (e *typedEncoder) encode(c fiber.Ctx, res any) error {
+	switch e.encoding {
+	case encodeXML:
+		if err := c.XML(res); err != nil {
+			return err
+		}
+		c.Set(fiber.HeaderContentType, e.contentType)
+		return nil
+	case encodeCBOR:
+		return c.CBOR(res, e.contentType)
+	case encodeMsgPack:
+		return c.MsgPack(res, e.contentType)
+	default:
+		return c.JSON(res, e.contentType)
+	}
+}
+
 // documentTyped documents a route from its request and response types.
-func documentTyped(route *RouteDoc, method string, req, res reflect.Type, status int) {
+func documentTyped(route *RouteDoc, method string, req, res reflect.Type, status int, produces []string) {
 	if reqType := derefType(req); reqType.Kind() == reflect.Struct {
 		model := reflect.New(reqType).Interface()
 		for _, location := range [...]ParamLocation{ParamInPath, ParamInQuery, ParamInHeader, ParamInCookie} {
@@ -103,7 +352,7 @@ func documentTyped(route *RouteDoc, method string, req, res reflect.Type, status
 		route.Response(status, "")
 		return
 	}
-	route.Returns(status, reflect.New(derefType(res)).Interface())
+	route.Returns(status, reflect.New(derefType(res)).Interface(), produces...)
 }
 
 // bodyMediaTypes picks the media types a typed request body is documented under: the default (JSON) while a field
@@ -289,12 +538,6 @@ func (b *typedBinding) bind(c fiber.Ctx, req any) error {
 			return typedBadRequest(err)
 		}
 		source.view.copyInto(dst, view.Elem())
-	}
-
-	if validator := c.App().Config().StructValidator; validator != nil {
-		if err := validator.Validate(req); err != nil {
-			return typedBadRequest(err)
-		}
 	}
 	return nil
 }

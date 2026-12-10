@@ -1486,7 +1486,8 @@ func exportApp(version string) *fiber.App {
 			Tags:       []string{"api"},
 			Responses:  map[int]RouteResponse{fiber.StatusNotFound: {Description: "Not found"}},
 		}},
-		PathItems: map[string]PathItem{"/api/users": {Summary: "User collection"}},
+		PathItems:      map[string]PathItem{"/api/users": {Summary: "User collection"}},
+		ProblemDetails: true,
 	}))
 
 	api := app.Group("/api", chainKeyAuth())
@@ -1507,6 +1508,8 @@ func exportApp(version string) *fiber.App {
 
 	Typed(app, fiber.MethodPost, "/typed/:id", func(_ fiber.Ctx, _ *userRequest) (*userResponse, error) { return &userResponse{}, nil }, WithStatus(fiber.StatusCreated))
 	Typed(app, fiber.MethodGet, "/search", func(_ fiber.Ctx, _ *searchRequest) (*Empty, error) { return &Empty{}, nil })
+	Typed(app, fiber.MethodGet, "/negotiated", func(_ fiber.Ctx, _ *searchRequest) (*userResponse, error) { return &userResponse{}, nil },
+		WithProduces(fiber.MIMEApplicationJSON, fiber.MIMEApplicationXML))
 
 	Doc(app.Get("/files/*", listUsers)).Produces(fiber.MIMEOctetStream)
 	app.Get("/items/:id?", listUsers)

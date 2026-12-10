@@ -349,6 +349,11 @@ type Config struct {
 	// Servers lists the servers hosting the API; it takes precedence over ServerURL. Optional. Default: nil
 	Servers []Server
 
+	// ProblemDetails documents error responses as RFC 9457 problem details: an unset ErrorSchema becomes Problem{}
+	// and an unset ErrorProduces "application/problem+json". It documents what ProblemErrorHandler writes, so
+	// install that as the app's ErrorHandler too. Optional. Default: false
+	ProblemDetails bool
+
 	// DisableDefaultMediaTypes stops filling in unset DefaultProduces, DefaultConsumes and ErrorProduces. Optional. Default: false
 	DisableDefaultMediaTypes bool
 
@@ -530,6 +535,14 @@ func configDefault(config ...Config) Config {
 	}
 	if cfg.OpenAPIVersion == "" {
 		cfg.OpenAPIVersion = ConfigDefault.OpenAPIVersion
+	}
+	if cfg.ProblemDetails {
+		if cfg.ErrorSchema == nil {
+			cfg.ErrorSchema = Problem{}
+		}
+		if cfg.ErrorProduces == "" {
+			cfg.ErrorProduces = MIMEApplicationProblemJSON
+		}
 	}
 	if !cfg.DisableDefaultMediaTypes {
 		if cfg.DefaultProduces == "" {

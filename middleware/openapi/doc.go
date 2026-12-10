@@ -736,6 +736,9 @@ type Operation struct {
 	Deprecated bool
 	// Hidden excludes the route from the generated specification.
 	Hidden bool
+	// negotiates is set by Typed on a route that picks its response media type from Accept and answers 406
+	// when none is acceptable.
+	negotiates bool
 }
 
 // operationAnnotation is the key the Operation of a route is stored under with fiber's Annotate.

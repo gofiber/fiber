@@ -625,6 +625,12 @@ func (b *specBuilder) buildOperation(r *fiber.Route, facts *routeFacts, variant 
 			added = true
 		}
 	}
+	if doc.negotiates {
+		if _, ok := responses["406"]; !ok {
+			responses["406"] = errorResponse("Not Acceptable", cfg, b.reg)
+			added = true
+		}
+	}
 	for key, resp := range convertRouteResponses(facts.defaultResponses, facts.respType, b.reg) {
 		if _, ok := responses[key]; !ok {
 			responses[key] = resp

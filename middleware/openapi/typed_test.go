@@ -1,0 +1,239 @@
+package openapi
+
+// Tests for typed.go: response negotiation (WithProduces) and the request and response transforms.
+
+import (
+	"encoding/xml"
+	"errors"
+	"strings"
+	"testing"
+
+	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/apptest"
+
+	"github.com/stretchr/testify/require"
+)
+
+// negotiatedPet has only json tags, so XML names its elements after the Go fields, as the _xml component does.
+type negotiatedPet struct {
+	Name string `json:"name"`
+	Age  int    `json:"age"`
+}
+
+// negotiatedApp registers GET /pet, which produces JSON and XML, and counts the handler's calls.
+func negotiatedApp(calls *int) *fiber.App {
+	app := fiber.New()
+	Typed(app, fiber.MethodGet, "/pet", func(_ fiber.Ctx, _ *Empty) (*negotiatedPet, error) {
+		*calls++
+		return &negotiatedPet{Name: "rex", Age: 3}, nil
+	}, WithProduces(fiber.MIMEApplicationJSON, fiber.MIMEApplicationXML))
+	return app
+}
+
+func Test_OpenAPI_TypedNegotiatesTheResponseMediaType(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, accept, contentType, body string
+	}{
+		{name: "no accept", contentType: fiber.MIMEApplicationJSONCharsetUTF8, body: `{"name":"rex","age":3}`},
+		{name: "any", accept: "*/*", contentType: fiber.MIMEApplicationJSONCharsetUTF8, body: `{"name":"rex","age":3}`},
+		{name: "json", accept: fiber.MIMEApplicationJSON, contentType: fiber.MIMEApplicationJSONCharsetUTF8, body: `{"name":"rex","age":3}`},
+		{name: "xml", accept: fiber.MIMEApplicationXML, contentType: fiber.MIMEApplicationXMLCharsetUTF8, body: "<negotiatedPet><Name>rex</Name><Age>3</Age></negotiatedPet>"},
+		{name: "json with charset", accept: fiber.MIMEApplicationJSONCharsetUTF8, contentType: fiber.MIMEApplicationJSONCharsetUTF8, body: `{"name":"rex","age":3}`},
+		{name: "xml with charset", accept: fiber.MIMEApplicationXMLCharsetUTF8, contentType: fiber.MIMEApplicationXMLCharsetUTF8, body: "<negotiatedPet><Name>rex</Name><Age>3</Age></negotiatedPet>"},
+		{name: "xml preferred", accept: "application/json;q=0.5, application/xml", contentType: fiber.MIMEApplicationXMLCharsetUTF8, body: "<negotiatedPet><Name>rex</Name><Age>3</Age></negotiatedPet>"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			calls := 0
+			resp := apptest.Expect(t, negotiatedApp(&calls), apptest.Req(fiber.MethodGet, "/pet", apptest.WithHeaderIf(fiber.HeaderAccept, tc.accept)), fiber.StatusOK)
+			require.Equal(t, tc.contentType, resp.Header.Get(fiber.HeaderContentType))
+			require.Equal(t, fiber.HeaderAccept, resp.Header.Get(fiber.HeaderVary))
+			require.Equal(t, tc.body, apptest.Body(t, resp))
+			require.Equal(t, 1, calls)
+		})
+	}
+}
+
+func Test_OpenAPI_TypedAnswersNotAcceptableBeforeTheHandlerRuns(t *testing.T) {
+	t.Parallel()
+	calls := 0
+	app := negotiatedApp(&calls)
+	resp := apptest.Expect(t, app, apptest.Req(fiber.MethodGet, "/pet", apptest.WithHeader(fiber.HeaderAccept, "text/html")), fiber.StatusNotAcceptable)
+	require.Equal(t, fiber.HeaderAccept, resp.Header.Get(fiber.HeaderVary))
+	require.Zero(t, calls)
+}
+
+func Test_OpenAPI_TypedSingleMediaTypeIgnoresAccept(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	pet := func(_ fiber.Ctx, _ *Empty) (*negotiatedPet, error) { return &negotiatedPet{Name: "rex"}, nil }
+	Typed(app, fiber.MethodGet, "/json", pet)
+	Typed(app, fiber.MethodGet, "/xml", pet, WithProduces(fiber.MIMEApplicationXML))
+	Typed(app, fiber.MethodGet, "/vendor", pet, WithProduces("application/vnd.pets+json; version=2"))
+	for path, contentType := range map[string]string{
+		"/json":   fiber.MIMEApplicationJSONCharsetUTF8,
+		"/xml":    fiber.MIMEApplicationXMLCharsetUTF8,
+		"/vendor": "application/vnd.pets+json; version=2",
+	} {
+		resp := apptest.Expect(t, app, apptest.Req(fiber.MethodGet, path, apptest.WithHeader(fiber.HeaderAccept, "text/html")), fiber.StatusOK)
+		require.Equal(t, contentType, resp.Header.Get(fiber.HeaderContentType), path)
+		require.Empty(t, resp.Header.Get(fiber.HeaderVary), path)
+	}
+}
+
+func Test_OpenAPI_TypedEmptyResponseDoesNotNegotiate(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	Typed(app, fiber.MethodDelete, "/pet", func(_ fiber.Ctx, _ *Empty) (*Empty, error) { return &Empty{}, nil },
+		WithProduces(fiber.MIMEApplicationJSON, fiber.MIMEApplicationXML))
+	apptest.Expect(t, app, apptest.Req(fiber.MethodDelete, "/pet", apptest.WithHeader(fiber.HeaderAccept, "text/html")), fiber.StatusNoContent)
+	require.NotContains(t, chainResponses(t, modelOperation(t, modelSpec(t, app), "/pet", "delete")), "406")
+}
+
+func Test_OpenAPI_TypedEncodesCBORAndMsgPackWithTheAppEncoders(t *testing.T) {
+	t.Parallel()
+	app := fiber.New(fiber.Config{
+		CBOREncoder:    func(any) ([]byte, error) { return []byte("cbor"), nil },
+		MsgPackEncoder: func(any) ([]byte, error) { return []byte("msgpack"), nil },
+	})
+	Typed(app, fiber.MethodGet, "/pet", func(_ fiber.Ctx, _ *Empty) (*negotiatedPet, error) { return &negotiatedPet{}, nil },
+		WithProduces(fiber.MIMEApplicationCBOR, "application/msgpack"))
+	for accept, body := range map[string]string{fiber.MIMEApplicationCBOR: "cbor", "application/msgpack": "msgpack"} {
+		resp := apptest.Expect(t, app, apptest.Req(fiber.MethodGet, "/pet", apptest.WithHeader(fiber.HeaderAccept, accept)), fiber.StatusOK)
+		require.Equal(t, accept, resp.Header.Get(fiber.HeaderContentType))
+		require.Equal(t, body, apptest.Body(t, resp))
+	}
+}
+
+func Test_OpenAPI_TypedDocumentsEveryProducedMediaTypeAndTheNotAcceptable(t *testing.T) {
+	t.Parallel()
+	calls := 0
+	app := negotiatedApp(&calls)
+	spec := modelSpec(t, app)
+	content := requireMap(t, rfResp(t, spec, "/pet", "get", "200")["content"])
+	require.ElementsMatch(t, []string{fiber.MIMEApplicationJSON, fiber.MIMEApplicationXML}, rfKeys(content))
+	require.Equal(t, componentRef("negotiatedPet_xml"), requireMap(t, requireMap(t, content[fiber.MIMEApplicationXML])["schema"]))
+	// The documented element names are the ones encoding/xml writes.
+	xmlProps := requireMap(t, requireMap(t, modelSchemas(t, spec)["negotiatedPet_xml"])["properties"])
+	require.ElementsMatch(t, []string{"Name", "Age"}, rfKeys(xmlProps))
+	encoded, err := xml.Marshal(negotiatedPet{}) //nolint:musttag // only json tags: the elements are named after the Go fields
+
+	require.NoError(t, err)
+	for name := range xmlProps {
+		require.Contains(t, string(encoded), "<"+name+">")
+	}
+	notAcceptable := rfResp(t, spec, "/pet", "get", "406")
+	require.Equal(t, "Not Acceptable", notAcceptable["description"])
+	require.Contains(t, requireMap(t, notAcceptable["content"]), fiber.MIMETextPlainCharsetUTF8, "the default error handler writes text")
+}
+
+func Test_OpenAPI_TypedRejectsMediaTypesItCannotEncode(t *testing.T) {
+	t.Parallel()
+	pets := func(_ fiber.Ctx, _ *Empty) (*[]negotiatedPet, error) { return &[]negotiatedPet{}, nil }
+	pet := func(_ fiber.Ctx, _ *Empty) (*negotiatedPet, error) { return &negotiatedPet{}, nil }
+	require.PanicsWithValue(t, `openapi: WithProduces has no encoder for media type "text/html"; use a JSON, XML, CBOR or MessagePack media type`,
+		func() { Typed(fiber.New(), fiber.MethodGet, "/", pet, WithProduces("text/html")) })
+	require.PanicsWithValue(t, "openapi: WithProduces cannot encode []openapi.negotiatedPet as XML, which needs a struct for its root element",
+		func() { Typed(fiber.New(), fiber.MethodGet, "/", pets, WithProduces(fiber.MIMEApplicationXML)) })
+	require.PanicsWithValue(t, `openapi: WithProduces lists media type "application/json" twice`,
+		func() {
+			Typed(fiber.New(), fiber.MethodGet, "/", pet, WithProduces(fiber.MIMEApplicationJSON, "Application/JSON; charset=utf-8"))
+		})
+	require.NotPanics(t, func() {
+		Typed(fiber.New(), fiber.MethodGet, "/", pets, WithProduces(fiber.MIMEApplicationJSON, "application/problem+json"))
+	})
+}
+
+// transformedUser trims and lower-cases its email before validation, and masks it in a response.
+type transformedUser struct {
+	Email string `json:"email"`
+}
+
+func (u *transformedUser) TransformRequest(fiber.Ctx) error {
+	u.Email = strings.ToLower(strings.TrimSpace(u.Email))
+	if u.Email == "" {
+		return fiber.NewError(fiber.StatusUnprocessableEntity, "email is required")
+	}
+	return nil
+}
+
+func (u *transformedUser) TransformResponse(fiber.Ctx) error {
+	if at := strings.IndexByte(u.Email, '@'); at > 0 {
+		u.Email = u.Email[:1] + "***" + u.Email[at:]
+	}
+	return nil
+}
+
+// recordingValidator records the requests it validated.
+type recordingValidator struct{ seen *[]string }
+
+func (v recordingValidator) Validate(out any) error {
+	if user, ok := out.(*transformedUser); ok {
+		*v.seen = append(*v.seen, "validate:"+user.Email)
+	}
+	return nil
+}
+
+func Test_OpenAPI_TypedTransformsTheRequestBeforeValidationAndTheResponseBeforeEncoding(t *testing.T) {
+	t.Parallel()
+	var seen []string
+	app := fiber.New(fiber.Config{StructValidator: recordingValidator{seen: &seen}})
+	Typed(app, fiber.MethodPost, "/users", func(_ fiber.Ctx, req *transformedUser) (*transformedUser, error) {
+		seen = append(seen, "handler:"+req.Email)
+		return &transformedUser{Email: req.Email}, nil
+	},
+		WithRequestTransform(func(_ fiber.Ctx, req *transformedUser) error {
+			seen = append(seen, "option:"+req.Email)
+			return nil
+		}),
+		WithResponseTransform(func(_ fiber.Ctx, res *transformedUser) error {
+			seen = append(seen, "response:"+res.Email)
+			return nil
+		}))
+	resp := apptest.Expect(t, app, rfJSONPost("/users", `{"email":"  Ann@Example.com "}`), fiber.StatusOK)
+	require.JSONEq(t, `{"email":"a***@example.com"}`, apptest.Body(t, resp))
+	require.Equal(t, []string{"option:ann@example.com", "validate:ann@example.com", "handler:ann@example.com", "response:a***@example.com"}, seen)
+
+	seen = nil
+	apptest.Expect(t, app, rfJSONPost("/users", `{"email":"  "}`), fiber.StatusUnprocessableEntity)
+	require.Empty(t, seen, "a failed request transform stops the request")
+}
+
+func Test_OpenAPI_TypedTransformErrorsAreReturnedAsTheyAre(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	handler := func(_ fiber.Ctx, _ *searchRequest) (*userResponse, error) { return &userResponse{}, nil }
+	Typed(app, fiber.MethodGet, "/request", handler,
+		WithRequestTransform(func(fiber.Ctx, *searchRequest) error { return errors.New("internal") }))
+	Typed(app, fiber.MethodGet, "/response", handler,
+		WithResponseTransform(func(fiber.Ctx, *userResponse) error { return fiber.ErrTeapot }))
+	Typed(app, fiber.MethodGet, "/nil", func(_ fiber.Ctx, _ *searchRequest) (*userResponse, error) {
+		return nil, nil //nolint:nilnil // a nil response is the case under test
+	}, WithResponseTransform(func(fiber.Ctx, *userResponse) error { return fiber.ErrTeapot }))
+	apptest.Expect(t, app, "/request", fiber.StatusInternalServerError)
+	apptest.Expect(t, app, "/response", fiber.StatusTeapot)
+	apptest.Expect(t, app, "/nil", fiber.StatusOK) // nothing to transform
+}
+
+func Test_OpenAPI_TypedTransformForAnotherTypePanics(t *testing.T) {
+	t.Parallel()
+	handler := func(_ fiber.Ctx, _ *searchRequest) (*userResponse, error) { return &userResponse{}, nil }
+	require.PanicsWithValue(t, "openapi: WithRequestTransform takes a func(fiber.Ctx, *openapi.searchRequest) error for this route, got func(fiber.Ctx, *openapi.userResponse) error",
+		func() {
+			Typed(fiber.New(), fiber.MethodGet, "/", handler, WithRequestTransform(func(fiber.Ctx, *userResponse) error { return nil }))
+		})
+	require.PanicsWithValue(t, "openapi: WithResponseTransform takes a func(fiber.Ctx, *openapi.userResponse) error for this route, got func(fiber.Ctx, *openapi.searchRequest) error",
+		func() {
+			Typed(fiber.New(), fiber.MethodGet, "/", handler, WithResponseTransform(func(fiber.Ctx, *searchRequest) error { return nil }))
+		})
+}
+
+func Test_OpenAPI_TypedRequestTransformerAloneRuns(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	Typed(app, fiber.MethodPost, "/users", func(_ fiber.Ctx, req *transformedUser) (*userResponse, error) {
+		return &userResponse{Echo: req.Email}, nil
+	})
+	require.JSONEq(t, `{"echo":"b@x.io"}`, apptest.Body(t, apptest.Expect(t, app, rfJSONPost("/users", `{"email":" B@X.io"}`), fiber.StatusOK)))
+}

@@ -21,6 +21,10 @@ func OperationOf(route *fiber.Route) *Operation
 func Typed[Req, Res any](router fiber.Router, method, path string, handler func(c fiber.Ctx, req *Req) (*Res, error), options ...TypedOption) *RouteDoc
 func WithStatus(status int) TypedOption
 func WithMiddleware(handlers ...any) TypedOption
+func WithProduces(mediaTypes ...string) TypedOption
+func WithRequestTransform[Req any](transform func(c fiber.Ctx, req *Req) error) TypedOption
+func WithResponseTransform[Res any](transform func(c fiber.Ctx, res *Res) error) TypedOption
+func ProblemErrorHandler(c fiber.Ctx, err error) error
 func OneOf(models ...any) map[string]any
 func AnyOf(models ...any) map[string]any
 func AllOf(models ...any) map[string]any
@@ -644,10 +648,81 @@ bind it (a field tagged `json:"-" form:"name"` is a form field).
   `*fiber.Error` of its own, such as the `422` for a body whose `Content-Type`
   it cannot decode.
 - **Response**: written as JSON with the status from `WithStatus` (`200` by
-  default). `Empty` as the response type answers with no body (`204` by default).
+  default), or as a media type `WithProduces` negotiates (see below). `Empty` as
+  the response type answers with no body (`204` by default).
 - **Options**: `WithMiddleware` runs handlers before the typed one. `Typed`
   returns the route's `*RouteDoc`, so `Summary`, `Tags` and the other helpers
   chain on it.
+
+#### Response media types
+
+`WithProduces` lists the media types a typed route answers with, in order of
+preference, and documents the response under each (an XML one from the `xml`
+tags, as a `_xml` component):
+
+```go
+openapi.Typed(app, fiber.MethodGet, "/users/:id", getUser,
+    openapi.WithProduces(fiber.MIMEApplicationJSON, fiber.MIMEApplicationXML))
+```
+
+With more than one, the route picks the first the `Accept` header accepts (the
+first listed when there is none) and sets `Vary: Accept`. When `Accept` accepts
+none, it answers `406 Not Acceptable` before the request is bound or the handler
+runs, so an unacceptable `POST` changes nothing; the `406` is documented with the
+error media type and schema. A route with one media type ignores `Accept`, as
+before, and an `Empty` response negotiates nothing.
+
+| Format | Media types | Encoder |
+|:-------|:------------|:--------|
+| JSON | `application/json`, any `+json` type | `JSONEncoder` |
+| XML | `application/xml`, `text/xml`, any `+xml` type | `XMLEncoder` |
+| CBOR | `application/cbor`, any `+cbor` type | `CBOREncoder`, which must be configured |
+| MessagePack | `application/msgpack`, `application/vnd.msgpack`, `application/x-msgpack` | `MsgPackEncoder`, which must be configured |
+
+The `Content-Type` is the media type as listed, except that plain
+`application/json` and `application/xml` get `; charset=utf-8`. `Typed` panics
+on any other media type, on one listed twice, and on XML for a response that is
+not a struct, since a slice or a map has no root element. That check looks at
+the response type alone: a struct with a field `encoding/xml` cannot write, such
+as a map, passes it, and its XML answer fails when it is encoded, after the
+handler ran, as a `500`.
+
+#### Transforms
+
+A request type that implements `openapi.RequestTransformer` is changed once it is
+bound and before it is validated, and a response type that implements
+`openapi.ResponseTransformer` before it is encoded:
+
+```go
+func (u *CreateUser) TransformRequest(c fiber.Ctx) error {
+    u.Email = strings.ToLower(strings.TrimSpace(u.Email))
+    return nil
+}
+
+func (u *User) TransformResponse(c fiber.Ctx) error {
+    u.Email = mask(u.Email)
+    return nil
+}
+```
+
+`WithRequestTransform` and `WithResponseTransform` add a transform for one route,
+which runs after the type's own:
+
+```go
+openapi.Typed(app, fiber.MethodPost, "/users", createUser,
+    openapi.WithRequestTransform(func(c fiber.Ctx, req *CreateUser) error {
+        req.Tenant = fiber.Locals[string](c, "tenant")
+        return nil
+    }))
+```
+
+The order is: bind, the type's `TransformRequest`, the route's request transform,
+validation, the handler, the type's `TransformResponse`, the route's response
+transform, encoding. A response the handler returns as `nil` is not transformed.
+A transform's error is returned as it is, so return a `*fiber.Error` or an
+`*openapi.ProblemError` to choose the status; any other error reaches the app's
+error handler as a `500`. `Typed` panics when an option's transform is for
+another type than the route's.
 
 A struct used as a request body leaves out its parameter-only fields. If that
 makes it differ from the same type used as a response, the body gets its own
@@ -655,6 +730,49 @@ component with a `_request` suffix, and so does every struct that holds it,
 since its reference changes too. Which fields count as parameter-only depends on
 the body's media type: a field tagged `json:"value" query:"v"` is part of a JSON
 body but a parameter for a form or XML body.
+
+### Problem details (RFC 9457)
+
+`openapi.ProblemErrorHandler` is an error handler that answers every error with
+an [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) problem details document
+(`application/problem+json`), and `ProblemDetails` documents the error responses
+with its schema. Set both, as the document cannot see which handler the app uses:
+
+```go
+app := fiber.New(fiber.Config{ErrorHandler: openapi.ProblemErrorHandler})
+app.Use(openapi.New(openapi.Config{ProblemDetails: true}))
+```
+
+`ProblemDetails` makes an unset `ErrorSchema` `openapi.Problem{}` (the `Problem`
+component) and an unset `ErrorProduces` `application/problem+json`, even with
+`DisableDefaultMediaTypes`; an explicit `ErrorSchema` or `ErrorProduces` wins.
+
+The handler writes:
+
+- for an `*openapi.ProblemError`, its `Problem`, with an unset `title` filled in
+  from the status;
+- for a `*fiber.Error`, its code as the `status`, the status text as the
+  `title`, and its message as the `detail` when it says more than the title
+  (`{"title":"Bad Request","status":400,"detail":"Bad request: …"}`);
+- for any other error, a `500` without a `detail`, as the message may hold
+  internal details.
+
+A status outside 100–599 is answered as `500`, and the `status` member always
+equals the status sent. A handler sets the problem type, the detail or extension
+members by returning a `ProblemError`:
+
+```go
+return &openapi.ProblemError{Problem: openapi.Problem{
+    Type:       "https://example.com/problems/out-of-stock",
+    Status:     fiber.StatusConflict,
+    Detail:     "Item 7 is out of stock",
+    Extensions: map[string]any{"item": 7},
+}}
+```
+
+`Extensions` are written beside the standard members; a key that names one
+(`type`, `title`, `status`, `detail` or `instance`) is left out. Problems are
+written as JSON only.
 
 ### Operation id, callbacks and servers
 
@@ -925,6 +1043,8 @@ than a malformed spec served in production:
 | `ResponseHeader`, `ResponseLink` | the header or link name is empty |
 | `RequestBodyContent`, `ResponseContent` | two media types are the same once trimmed (`"application/json"` and `" application/json"`) |
 | `Params` | the model is not a struct, or the location is not `path`/`query`/`header`/`cookie` |
+| `Typed` with `WithProduces` | a media type has no encoder, is listed twice, or is XML for a response that is not a struct |
+| `Typed` with `WithRequestTransform`, `WithResponseTransform` | the transform is for another type than the route's request or response |
 | `OperationID` | the id is empty |
 | `OperationExternalDocs` | the URL is empty |
 | `Callback` | the name is empty, or the callback holds no expression |
@@ -973,7 +1093,10 @@ Anything a route sets explicitly wins over what is described here.
   declares a body or parameters gets a `400`. `DisableValidationResponses`
   turns this off.
 - **Error bodies**: inferred error responses use `ErrorProduces` and
-  `ErrorSchema`, which should match your app's error handler.
+  `ErrorSchema`, which should match your app's error handler
+  (`ProblemDetails` matches `ProblemErrorHandler`).
+- **Not Acceptable**: a typed route with several `WithProduces` media types gets
+  a `406`.
 
 #### Recognized middleware
 
@@ -1160,8 +1283,9 @@ on a prefix that covers its path, documents itself:
 | Self | `string` | `$self` (3.2). | `""` |
 | DefaultProduces | `string` | Media type of a response that declares none. | `"application/json"` |
 | DefaultConsumes | `string` | Media type of a request body that declares none. | `"application/json"` |
-| ErrorProduces | `string` | Media type of inferred error responses. | `"text/plain; charset=utf-8"`, or `"application/json"` when `ErrorSchema` is set |
+| ErrorProduces | `string` | Media type of inferred error responses. | `"text/plain; charset=utf-8"`, or `"application/json"` when `ErrorSchema` is set, or `"application/problem+json"` with `ProblemDetails` |
 | ErrorSchema | `any` | Schema, or Go value, of those error responses. | `nil` |
+| ProblemDetails | `bool` | Documents error responses as RFC 9457 problem details: an unset `ErrorSchema` becomes `Problem{}` and an unset `ErrorProduces` `application/problem+json`. Pair it with `ProblemErrorHandler`. | `false` |
 | DisableDefaultMediaTypes | `bool` | Leaves a response or body without a media type without content: an empty `DefaultProduces`, `DefaultConsumes` or `ErrorProduces` stays empty. Set `ErrorProduces` yourself for `ErrorSchema` to apply. | `false` |
 | DisableMiddlewareInference | `bool` | Stops documenting recognized middleware. | `false` |
 | DisableValidationResponses | `bool` | Stops documenting the `400` of a `StructValidator`. | `false` |
