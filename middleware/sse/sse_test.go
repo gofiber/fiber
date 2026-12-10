@@ -79,21 +79,21 @@ func sseTestOnClose(t *testing.T, handler func(fiber.Ctx, *Stream) error) error 
 }
 
 // sseTestConn serves app on an in-memory listener and returns a connection that
-// has sent GET path. Unlike the connection of app.Test, its pipe honors the write
+// has sent GET /events. Unlike the connection of app.Test, its pipe honors the write
 // deadlines of the server, and a client that does not read blocks the server.
-func sseTestConn(t *testing.T, app *fiber.App, path string) net.Conn {
+func sseTestConn(t *testing.T, app *fiber.App) net.Conn {
 	t.Helper()
 
 	conn := apptest.Dial(t, apptest.Serve(t, app, fiber.ListenConfig{DisableStartupMessage: true}))
-	_, err := io.WriteString(conn, "GET "+path+" HTTP/1.1\r\nHost: x\r\n\r\n")
+	_, err := io.WriteString(conn, "GET /events HTTP/1.1\r\nHost: x\r\n\r\n")
 	require.NoError(t, err)
 	return conn
 }
 
 // sseTestTCPConn serves app on loopback TCP and returns a connection that has sent
-// GET path. Unlike the pipe of sseTestConn, a socket fails a write past its deadline
+// GET /events. Unlike the pipe of sseTestConn, a socket fails a write past its deadline
 // at once, even when its buffer has room.
-func sseTestTCPConn(t *testing.T, app *fiber.App, path string) net.Conn {
+func sseTestTCPConn(t *testing.T, app *fiber.App) net.Conn {
 	t.Helper()
 
 	ln, err := net.Listen(fiber.NetworkTCP4, "127.0.0.1:0")
@@ -108,7 +108,7 @@ func sseTestTCPConn(t *testing.T, app *fiber.App, path string) net.Conn {
 		<-served
 	})
 	require.NoError(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
-	_, err = io.WriteString(conn, "GET "+path+" HTTP/1.1\r\nHost: x\r\n\r\n")
+	_, err = io.WriteString(conn, "GET /events HTTP/1.1\r\nHost: x\r\n\r\n")
 	require.NoError(t, err)
 	return conn
 }
@@ -413,7 +413,7 @@ func Test_SSE_HeaderGoesOutBeforeTheFirstEvent(t *testing.T) {
 		},
 	}))
 
-	conn := sseTestTCPConn(t, app, "/events")
+	conn := sseTestTCPConn(t, app)
 	t.Cleanup(func() { close(release) })
 	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
 	require.NoError(t, err, "the header waited for the first event")
@@ -671,7 +671,7 @@ func Test_SSE_WriteTimeoutCutsAClientThatStopsReading(t *testing.T) {
 				OnClose: func(_ fiber.Ctx, err error) { closeErr <- err },
 			}))
 
-			conn := sseTestConn(t, app, "/events")
+			conn := sseTestConn(t, app)
 			require.ErrorIs(t, apptest.Recv(t, handlerErr, time.Second, "the handler did not end"), ErrWriteTimeout)
 			require.ErrorIs(t, apptest.Recv(t, closeErr, time.Second, "OnClose was not called"), ErrWriteTimeout)
 			// The server closed the connection: what it wrote before the cut ends in EOF.
@@ -703,7 +703,7 @@ func Test_SSE_WriteTimeoutClosesTheConnectionOfABusyHandler(t *testing.T) {
 		},
 	}))
 
-	conn := sseTestConn(t, app, "/events")
+	conn := sseTestConn(t, app)
 	t.Cleanup(func() { close(release) })
 	apptest.Recv(t, cut, time.Second, "the write to the client that does not read did not time out")
 	// Only now does the client read: what the server wrote before the cut, then EOF.
@@ -875,7 +875,7 @@ func Test_SSE_WriteTimeoutLeavesAReadingClient(t *testing.T) {
 	}))
 	app.Get("/ping", func(c fiber.Ctx) error { return c.SendString("pong") })
 
-	conn := sseTestTCPConn(t, app, "/events")
+	conn := sseTestTCPConn(t, app)
 	responses := bufio.NewReader(conn)
 	resp, err := http.ReadResponse(responses, nil)
 	require.NoError(t, err)
@@ -910,7 +910,7 @@ func Test_SSE_WriteTimeoutReplacesTheServerWriteTimeout(t *testing.T) {
 		},
 	}))
 
-	resp, err := http.ReadResponse(bufio.NewReader(sseTestTCPConn(t, app, "/events")), nil)
+	resp, err := http.ReadResponse(bufio.NewReader(sseTestTCPConn(t, app)), nil)
 	require.NoError(t, err)
 	require.Equal(t, "data: one\n\ndata: two\n\ndata: three\n\n", apptest.Body(t, resp))
 }
@@ -1054,7 +1054,7 @@ func Test_SSE_ClientThatLeavesIsNoWriteTimeout(t *testing.T) {
 				OnClose: func(_ fiber.Ctx, err error) { closeErr <- err },
 			}))
 
-			conn := sseTestConn(t, app, "/events")
+			conn := sseTestConn(t, app)
 			_, err := http.ReadResponse(bufio.NewReader(conn), nil)
 			require.NoError(t, err)
 			require.NoError(t, conn.Close())
@@ -1064,6 +1064,46 @@ func Test_SSE_ClientThatLeavesIsNoWriteTimeout(t *testing.T) {
 			require.NotErrorIs(t, err, ErrWriteTimeout)
 		})
 	}
+}
+
+// Shutdown waits for every connection, so an open stream must end for it to finish: a handler
+// that waits for its next event learns of the shutdown from Done.
+func Test_SSE_ShutdownEndsTheStream(t *testing.T) {
+	t.Parallel()
+	opened, handlerErr, closeErr := make(chan struct{}), make(chan error, 1), make(chan error, 1)
+	app := fiber.New()
+	app.Get("/events", New(Config{
+		// Ends the stream once the client is gone, also when the shutdown does not.
+		HeartbeatInterval: 50 * time.Millisecond,
+		Handler: func(_ fiber.Ctx, stream *Stream) error {
+			close(opened)
+			<-stream.Done()
+			handlerErr <- stream.Event(Event{Data: "late"})
+			return nil // OnClose gets the error of the stream
+		},
+		OnClose: func(_ fiber.Ctx, err error) { closeErr <- err },
+	}))
+
+	_, err := http.ReadResponse(bufio.NewReader(sseTestTCPConn(t, app)), nil)
+	require.NoError(t, err)
+	apptest.Recv(t, opened, time.Second, "the stream did not start")
+	require.NoError(t, app.ShutdownWithTimeout(time.Second), "the shutdown waited for the stream")
+	require.ErrorIs(t, apptest.Recv(t, handlerErr, time.Second, "the handler did not end"), ErrShutdown)
+	require.ErrorIs(t, apptest.Recv(t, closeErr, time.Second, "OnClose was not called"), ErrShutdown)
+}
+
+// The shutdown watcher of a stream returns once the stream ends, so it does not outlive it.
+func Test_SSE_ShutdownWatcherEndsWithTheStream(t *testing.T) {
+	t.Parallel()
+	stream, _ := sseTestStream(t)
+	returned := make(chan struct{})
+	go func() {
+		stream.endOnShutdown(make(chan struct{}))
+		close(returned)
+	}()
+	stream.closeStream()
+	apptest.Recv(t, returned, time.Second, "the watcher outlived the stream")
+	require.NoError(t, stream.Err())
 }
 
 func Test_SSE_HandlerErrorCallsOnClose(t *testing.T) {

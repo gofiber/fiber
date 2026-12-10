@@ -16,6 +16,8 @@ func New(config ...Config) fiber.Handler
 type Handler func(c fiber.Ctx, stream *Stream) error
 
 var ErrWriteTimeout = errors.New("sse: write timed out")
+
+var ErrShutdown = errors.New("sse: server is shutting down")
 ```
 
 ## Examples
@@ -162,6 +164,8 @@ func (s *Stream) LastEventID() string
 Every write is flushed. A failed write closes `Done`, stores the error returned by `Err`, and lets the handler stop without relying on `fasthttp.RequestCtx.Done`, which is not a per-client disconnect signal. A connection error during writing or flushing can leave the last frame incomplete. `Event` validates `ID` and `Name` and encodes `Data` before it writes any part of the event. In every error case the stream ends and later writes return the same error. After a normal handler return, `Done` is closed and `Context()` is canceled while `Err()` remains `nil`; writes after that return `sse: stream closed`.
 
 The stream also ends, with `Err()` returning `sse: stream closed`, when the server closes the response body, for example after a write to a client that has gone failed, and with `sse.ErrWriteTimeout` when it closed it because a write took longer than `WriteTimeout`. The server waits for `Handler` and `OnClose` to return before it reuses the request, so `c` stays the stream's own request in both, and a handler that ignores `Done` and `Context()` holds its request until it returns, and its connection too unless `WriteTimeout` closed it. Write to the client only through `stream`: replacing the response body through `c` (`Send`, `SendString`, `JSON` and the like) inside either callback waits for that callback and never returns.
+
+When the server shuts down (`app.Shutdown`, `ShutdownWithTimeout` or `ShutdownWithContext`), every open stream ends with `sse.ErrShutdown`: `Done` is closed, `Context()` is canceled, and writes return the error, which `OnClose` receives too. The shutdown waits for every connection to close, so it finishes once each handler has returned: at once for a handler that watches `Done` or `Context()`, and for one that does not when its next write fails. The `OnPreShutdown` hooks run before the streams end, so an app that keeps track of its streams can still write to them there, for example to send a last event. A client reconnects after the `retry` delay, as it does after any end of the stream.
 
 Automatic heartbeat comments keep idle streams active and make silent client disconnects observable through the next flush error. If heartbeats are disabled, a handler waiting on an external source might not notice a disconnected client until it writes again. Stopping a stream waits for an in-flight heartbeat write to finish, so a very slow client can delay shutdown until the underlying write unblocks.
 

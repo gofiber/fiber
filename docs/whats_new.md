@@ -2360,6 +2360,9 @@ fail: once the server has been writing for that long, the connection is closed a
 `sse.ErrWriteTimeout`. It bounds each write, not the wait for the next event, and while the stream is sent it takes
 the place of the server's `WriteTimeout`, which bounds the whole response.
 
+A shutdown of the app ends every open stream with `sse.ErrShutdown`, so a handler that watches `Done` or `Context()`
+returns, and the shutdown, which waits for every connection to close, no longer waits for the clients to leave.
+
 ### Timeout
 
 The timeout middleware is now configurable. A new `Config` struct allows customizing the timeout duration, defining a handler that runs when a timeout occurs, and specifying errors to treat as timeouts. The `New` function now accepts a `Config` value instead of a duration.

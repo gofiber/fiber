@@ -28,6 +28,9 @@ var errStreamClosed = errors.New("sse: stream closed")
 // Config.WriteTimeout.
 var ErrWriteTimeout = errors.New("sse: write timed out")
 
+// ErrShutdown ends a stream that is open when the server shuts down.
+var ErrShutdown = errors.New("sse: server is shutting down")
+
 // streamBody starts Handler on the first Read, once the middleware chain has returned. Close waits
 // for Handler and OnClose, as fasthttp reuses the RequestCtx next; an unread body runs OnDiscard instead.
 type streamBody struct {
@@ -76,13 +79,22 @@ func New(config ...Config) fiber.Handler {
 
 		body := &streamBody{stream: stream, c: c, onDiscard: cfg.OnDiscard, done: make(chan struct{})}
 		// Only on a connection fasthttp's server serves, which numbers its requests from one:
-		// a deadline on the connection of a context built with Init panics.
-		if cfg.WriteTimeout > 0 && fctx.ConnRequestNum() > 0 {
-			body.base = time.Now()
-			body.fctx = fctx
-			body.writeTimeout = cfg.WriteTimeout
+		// a deadline on the connection of a context built with Init panics, and Done panics
+		// on a context that no server set up.
+		var shutdown <-chan struct{}
+		if fctx.ConnRequestNum() > 0 {
+			// Closed when the server begins to shut down; nil when it serves no listener.
+			shutdown = fctx.Done()
+			if cfg.WriteTimeout > 0 {
+				body.base = time.Now()
+				body.fctx = fctx
+				body.writeTimeout = cfg.WriteTimeout
+			}
 		}
 		body.run = func() {
+			if shutdown != nil {
+				go stream.endOnShutdown(shutdown)
+			}
 			var streamErr error
 			defer func() {
 				if cfg.OnClose != nil {
@@ -242,7 +254,7 @@ func (s *Stream) Context() context.Context {
 }
 
 // Done returns a channel closed when a write fails, the server closes the
-// response body, or the handler returns.
+// response body or begins to shut down, or the handler returns.
 func (s *Stream) Done() <-chan struct{} {
 	return s.done
 }
@@ -321,12 +333,29 @@ func (s *Stream) failLocked(err error) error {
 
 // abort ends a stream the handler has not finished, so Err reports it.
 func (s *Stream) abort() {
+	err := errStreamClosed
+	if s.timedOut.Load() {
+		err = ErrWriteTimeout
+	}
+	s.end(err)
+}
+
+// endOnShutdown ends the stream with ErrShutdown once the server begins to shut down, which
+// closes shutdown, so a handler that watches Done returns and the shutdown can finish. It
+// returns when the stream ends either way.
+func (s *Stream) endOnShutdown(shutdown <-chan struct{}) {
+	select {
+	case <-shutdown:
+		s.end(ErrShutdown)
+	case <-s.done:
+	}
+}
+
+// end ends a stream that is still open with err, which Err and later writes report.
+func (s *Stream) end(err error) {
 	s.mu.Lock()
 	if !s.isClosed {
-		s.err = errStreamClosed
-		if s.timedOut.Load() {
-			s.err = ErrWriteTimeout
-		}
+		s.err = err
 	}
 	s.mu.Unlock()
 	s.closeStream()
