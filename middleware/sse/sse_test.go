@@ -803,6 +803,74 @@ func Test_SSE_WriteTimeoutWithoutAConnection(t *testing.T) {
 	}
 }
 
+// deadlineRefusingListener serves connections that refuse a write deadline, as some net.Conn
+// wrappers do, with small write buffers, so that a client that does not read blocks a write soon.
+type deadlineRefusingListener struct{ net.Listener }
+
+func (l deadlineRefusingListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err //nolint:wrapcheck // the listener's own error
+	}
+	if tcp, ok := conn.(*net.TCPConn); ok {
+		if err := tcp.SetWriteBuffer(4 << 10); err != nil {
+			return nil, err //nolint:wrapcheck // the connection's own error
+		}
+	}
+	return deadlineRefusingConn{conn}, nil
+}
+
+type deadlineRefusingConn struct{ net.Conn }
+
+func (deadlineRefusingConn) SetWriteDeadline(time.Time) error {
+	return errors.New("write deadlines are not supported")
+}
+
+// A connection that refuses the write deadline is served without one: a write to a client
+// that stopped reading stays blocked, and its failure once the client is gone is no write timeout.
+func Test_SSE_WriteTimeoutOnAConnectionThatRefusesIt(t *testing.T) {
+	t.Parallel()
+	closeErr := make(chan error, 1)
+	app := fiber.New()
+	app.Get("/events", New(Config{
+		DisableHeartbeat: true,
+		WriteTimeout:     time.Millisecond,
+		Handler: func(_ fiber.Ctx, stream *Stream) error {
+			for {
+				if err := stream.Event(Event{Data: strings.Repeat("x", 64<<10)}); err != nil {
+					return err
+				}
+			}
+		},
+		OnClose: func(_ fiber.Ctx, err error) { closeErr <- err },
+	}))
+
+	ln, err := net.Listen(fiber.NetworkTCP4, "127.0.0.1:0")
+	require.NoError(t, err)
+	served := make(chan error, 1)
+	go func() {
+		served <- app.Listener(deadlineRefusingListener{ln}, fiber.ListenConfig{DisableStartupMessage: true})
+	}()
+	t.Cleanup(func() {
+		require.NoError(t, app.Shutdown())
+		<-served
+	})
+	conn, err := net.Dial(fiber.NetworkTCP4, ln.Addr().String())
+	require.NoError(t, err)
+	tcp, ok := conn.(*net.TCPConn)
+	require.True(t, ok)
+	require.NoError(t, tcp.SetReadBuffer(4<<10))
+	_, err = io.WriteString(conn, "GET /events HTTP/1.1\r\nHost: x\r\n\r\n")
+	require.NoError(t, err)
+
+	require.Never(t, func() bool { return len(closeErr) > 0 }, 100*time.Millisecond, 10*time.Millisecond,
+		"the stream ended while its client was still connected")
+	require.NoError(t, conn.Close())
+	err = apptest.Recv(t, closeErr, time.Second, "OnClose was not called")
+	require.Error(t, err)
+	require.NotErrorIs(t, err, ErrWriteTimeout)
+}
+
 // A client that leaves fails the next write at once: that is no write timeout, also
 // with a WriteTimeout so long that the deadline it gives overflows.
 func Test_SSE_ClientThatLeavesIsNoWriteTimeout(t *testing.T) {
