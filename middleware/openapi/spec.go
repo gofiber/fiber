@@ -619,6 +619,13 @@ func (b *specBuilder) buildOperation(r *fiber.Route, facts *routeFacts, variant 
 	if facts.chain.has(kindHealthcheck) && len(doc.Responses) == 0 {
 		responses = healthResponses(cfg)
 	}
+	// The error responses the route documents come before the ones middleware writes, which only add their
+	// headers to a status the route already has.
+	for key, description := range errorDescriptions(doc.Errors) {
+		if _, ok := responses[key]; !ok {
+			responses[key] = errorResponse(description, cfg, b.reg)
+		}
+	}
 	if facts.chain != 0 {
 		applyMiddlewareResponses(responses, r.Method, facts.chain, cfg, b.reg)
 	}

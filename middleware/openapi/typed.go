@@ -41,6 +41,7 @@ type typedConfig struct {
 	responseTransform any
 	middleware        []any
 	produces          []string
+	errors            []ErrorDoc
 	status            int
 }
 
@@ -186,6 +187,9 @@ func Typed[Req, Res any](router fiber.Router, method, path string, handler func(
 	documentTyped(doc, method, reflect.TypeFor[Req](), reflect.TypeFor[Res](), cfg.status, cfg.produces)
 	if negotiates {
 		doc.apply(func(op *Operation) { op.negotiates = true })
+	}
+	if len(cfg.errors) > 0 {
+		doc.apply(docAddErrors(cfg.errors))
 	}
 	return doc
 }

@@ -728,7 +728,10 @@ type Operation struct {
 	Parameters  []RouteParameter
 	// ParameterModels are structs expanded into parameters when the spec is built.
 	ParameterModels []RouteParameterModel
-	Tags            []string
+	// Errors are the error responses Errors and ErrorsFrom documented, written with the error media type and
+	// schema of the config.
+	Errors []ErrorDoc
+	Tags   []string
 	// Security holds the OpenAPI security requirements; a non-nil empty slice means none are needed.
 	Security []map[string][]string
 	// Servers are the operation's own Server Objects, which replace the ones a Domain router implies.
@@ -768,6 +771,7 @@ func cloneOperation(current any) *Operation {
 	op.RequestBody = cloneRouteRequestBody(src.RequestBody)
 	op.Parameters = cloneRouteParameters(src.Parameters)
 	op.ParameterModels = slices.Clone(src.ParameterModels)
+	op.Errors = slices.Clone(src.Errors)
 	op.Responses = cloneRouteResponses(src.Responses)
 	op.Tags = slices.Clone(src.Tags)
 	op.Security = deepcopy.Security(src.Security)

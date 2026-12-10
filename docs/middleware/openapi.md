@@ -25,6 +25,8 @@ func WithProduces(mediaTypes ...string) TypedOption
 func WithRequestTransform[Req any](transform func(c fiber.Ctx, req *Req) error) TypedOption
 func WithResponseTransform[Res any](transform func(c fiber.Ctx, res *Res) error) TypedOption
 func ProblemErrorHandler(c fiber.Ctx, err error) error
+func WithErrors(statuses ...int) TypedOption
+func WithErrorsFrom(errs ...error) TypedOption
 func OneOf(models ...any) map[string]any
 func AnyOf(models ...any) map[string]any
 func AllOf(models ...any) map[string]any
@@ -516,6 +518,40 @@ openapi.Doc(app.Post("/users", createUser)).
     ResponseHeader(fiber.StatusCreated, "Location", "URL of the created user", map[string]any{"type": "string"})
 ```
 
+### Error responses
+
+`Errors` documents the error responses of a route by status, and `ErrorsFrom` the
+ones it answers with when it returns the given errors. Both use the error media
+type and schema of the config (`ErrorProduces` and `ErrorSchema`, or the
+`Problem` of [`ProblemDetails`](#problem-details-rfc-9457)), so they match what
+the app's error handler writes:
+
+```go
+var ErrUserNotFound = fiber.NewError(fiber.StatusNotFound, "No user has this ID")
+
+openapi.Doc(app.Get("/users/:id", getUser)).
+    Returns(fiber.StatusOK, User{}).
+    Errors(fiber.StatusForbidden).   // described as "Forbidden"
+    ErrorsFrom(ErrUserNotFound)      // a 404 described as "No user has this ID"
+```
+
+What an error documents:
+
+- an `openapi.ErrorDocProvider` (`ErrorDocs() []openapi.ErrorDoc`), the statuses
+  and descriptions it lists, for a domain error that stands for several
+  statuses or one the error handler answers with a status it does not carry;
+- an `*openapi.ProblemError`, its status and title;
+- a `*fiber.Error`, its code and its message (none when the message is the
+  status text);
+- any other error, a `500`, which is how an error handler answers it; its
+  message is internal and is not written.
+
+Several descriptions of one status are joined with `; `. A response the route
+documents itself for a status wins, and recognized middleware still adds its
+headers, such as `WWW-Authenticate` on a `401`. Unlike `Response`, they keep the
+default `200` of a route that declares no other response. Both panic on a status
+outside 400–599, and `ErrorsFrom` on a nil error.
+
 ### Response links
 
 `ResponseLink(status, name, link)` documents an OpenAPI link for a response:
@@ -687,6 +723,17 @@ the response type alone: a struct with a field `encoding/xml` cannot write, such
 as a map, passes it, and its XML answer fails when it is encoded, after the
 handler ran, as a `500`.
 
+#### Error responses of a typed route
+
+`WithErrors` and `WithErrorsFrom` document error responses of a typed route, as
+[`Errors` and `ErrorsFrom`](#error-responses) do:
+
+```go
+openapi.Typed(app, fiber.MethodGet, "/users/:id", getUser,
+    openapi.WithErrors(fiber.StatusForbidden),
+    openapi.WithErrorsFrom(ErrUserNotFound, ErrUserSuspended))
+```
+
 #### Transforms
 
 A request type that implements `openapi.RequestTransformer` is changed once it is
@@ -856,11 +903,12 @@ app.Group("/internal-docs", auth).Use(openapi.New(openapi.Config{Title: "Interna
 
 What the helpers of `openapi.Doc` record is stored on the route as an
 `openapi.Operation` (with the fields `Summary`, `Description`, `Consumes`,
-`Produces`, `Responses`, `RequestBody`, `Parameters`, `ParameterModels`, `Tags`,
+`Produces`, `Responses`, `RequestBody`, `Parameters`, `ParameterModels`, `Errors`, `Tags`,
 `Security`, `ExternalDocs`, `OperationExtensions`, `Callbacks`, `Servers`,
 `OperationID`, `Deprecated` and `Hidden`; `RequestBody` is a
 `*openapi.RouteRequestBody` and `ParameterModels` holds the
-`openapi.RouteParameterModel` entries `Params` adds).
+`openapi.RouteParameterModel` entries `Params` adds, and `Errors` the
+`openapi.ErrorDoc` entries `Errors` and `ErrorsFrom` add).
 `openapi.OperationOf(route)` returns it, or `nil` for a route that was never
 documented. The `Operation` is shared with every copy of the route, so read it
 but do not modify it. A `Filter` can
@@ -1083,6 +1131,7 @@ than a malformed spec served in production:
 | `ResponseHeader`, `ResponseLink` | the header or link name is empty |
 | `RequestBodyContent`, `ResponseContent` | two media types are the same once trimmed (`"application/json"` and `" application/json"`) |
 | `Params` | the model is not a struct, or the location is not `path`/`query`/`header`/`cookie` |
+| `Errors`, `ErrorsFrom`, `Typed` with `WithErrors`, `WithErrorsFrom` | a status is outside 400–599, or an error is nil |
 | `Typed` with `WithProduces` | a media type has no encoder, is listed twice, or is XML for a response that is not a struct |
 | `Typed` with `WithRequestTransform`, `WithResponseTransform` | the transform is for another type than the route's request or response |
 | `OperationID` | the id is empty |
