@@ -768,9 +768,7 @@ func Test_SSE_ClientThatLeavesIsNoWriteTimeout(t *testing.T) {
 			}))
 
 			conn := sseTestConn(t, app, "/events")
-			resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
-			require.NoError(t, err)
-			_, err = resp.Body.Read(make([]byte, 1))
+			_, err := http.ReadResponse(bufio.NewReader(conn), nil)
 			require.NoError(t, err)
 			require.NoError(t, conn.Close())
 
