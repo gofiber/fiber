@@ -58,8 +58,9 @@ func encodeCursor(
 }
 
 // decodeCursor decodes a cursor token into its values. With a secret, the
-// token must carry the MAC encodeCursor gives the payload for the same
-// direction, which is checked, in constant time, before the JSON is read.
+// token must carry the signature encodeCursor gives the payload for the same
+// direction, spelled as encodeCursor spells it, which is checked, in constant
+// time, before the JSON is read.
 func decodeCursor(
 	token string, unmarshal utils.JSONUnmarshal, secret []byte, direction cursorDirection,
 ) (map[string]any, error) {
@@ -69,8 +70,12 @@ func decodeCursor(
 		// without one has an empty signature, which matches no MAC.
 		var signature string
 		payload, signature, _ = strings.Cut(token, ".")
-		mac, err := base64.RawURLEncoding.DecodeString(signature)
-		if err != nil || !hmac.Equal(mac, cursorMAC(secret, direction, payload)) {
+		// The signature is compared as encodeCursor spells it, not decoded,
+		// so a cursor has one valid spelling: base64 decoding also takes
+		// another last character that differs in a padding bit, and skips
+		// line breaks.
+		want := base64.RawURLEncoding.EncodeToString(cursorMAC(secret, direction, payload))
+		if !hmac.Equal(utils.UnsafeBytes(signature), utils.UnsafeBytes(want)) {
 			return nil, errInvalidCursor
 		}
 	}

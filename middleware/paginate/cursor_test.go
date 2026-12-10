@@ -55,11 +55,20 @@ func Test_SignedCursor(t *testing.T) {
 	require.NoError(t, err)
 	flipped := []byte(mac)
 	flipped[0] ^= 'A' ^ 'B'
+	// The last of the 43 characters of a 32-byte MAC holds 4 bits and 2 zero
+	// padding bits: another character that differs in a padding bit decodes to
+	// the same MAC, but is not the spelling SetNextCursor made.
+	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+	respelled := []byte(mac)
+	respelled[len(respelled)-1] = alphabet[strings.IndexByte(alphabet, mac[len(mac)-1])^1]
 	for _, tc := range []struct{ name, target string }{
 		{"payload changed", "/?cursor=" + forged + "." + mac},
 		{"signature changed", "/?cursor=" + payload + "." + string(flipped)},
 		{"no signature", "/?cursor=" + payload},
 		{"empty signature", "/?cursor=" + payload + "."},
+		{"signature spelled with another last character", "/?cursor=" + payload + "." + string(respelled)},
+		{"signature with a line break", "/?cursor=" + payload + "." + mac[:20] + "%0A" + mac[20:]},
+		{"signature with a trailing CRLF", "/?cursor=" + payload + "." + mac + "%0D%0A"},
 		{"another secret", "/?cursor=" + otherSecret},
 		{"next cursor sent backward", "/?before=" + next},
 		{"previous cursor sent forward", "/?cursor=" + previous},
