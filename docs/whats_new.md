@@ -2364,7 +2364,8 @@ A shutdown of the app ends every open stream with `sse.ErrShutdown`, so a handle
 returns, and the shutdown, which waits for every connection to close, no longer waits for the clients to leave.
 
 `Stream.Event` rejects an `ID` that would not come back in `Last-Event-ID` as it was written, one that holds a NUL
-character, which a client ignores, or that is not UTF-8.
+character, which a client ignores, or that is not UTF-8. `Stream.ResetLastEventID` writes the empty `id` field that
+clears the client's last event ID, which an `Event` cannot express.
 
 ### Timeout
 

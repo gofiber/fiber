@@ -299,6 +299,19 @@ func (s *Stream) Retry(retry time.Duration) error {
 	})
 }
 
+// ResetLastEventID writes an empty id field and flushes it to the client, which clears
+// its last event ID: until an event sets another, it reconnects without a Last-Event-ID
+// header. The frame dispatches no event.
+func (s *Stream) ResetLastEventID() error {
+	return s.write(func(w *bufio.Writer) error {
+		writeEventField(w, "id: ", "")
+		if err := w.WriteByte('\n'); err != nil {
+			return fmt.Errorf("sse: write id: %w", err)
+		}
+		return nil
+	})
+}
+
 func (s *Stream) write(fn func(w *bufio.Writer) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

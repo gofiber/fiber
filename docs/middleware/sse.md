@@ -159,6 +159,7 @@ func (s *Stream) Context() context.Context
 func (s *Stream) Done() <-chan struct{}
 func (s *Stream) Err() error
 func (s *Stream) LastEventID() string
+func (s *Stream) ResetLastEventID() error
 ```
 
 Every write is flushed. A failed write closes `Done`, stores the error returned by `Err`, and lets the handler stop without relying on `fasthttp.RequestCtx.Done`, which is not a per-client disconnect signal. A connection error during writing or flushing can leave the last frame incomplete. `Event` validates `ID` and `Name` and encodes `Data` before it writes any part of the event. In every error case the stream ends and later writes return the same error. After a normal handler return, `Done` is closed and `Context()` is canceled while `Err()` remains `nil`; writes after that return `sse: stream closed`.
@@ -183,5 +184,7 @@ app.Get("/events", sse.New(sse.Config{
 Each write of the stream then gets `WriteTimeout` from the time the server starts it, the end of the response included. When one takes longer, the connection is closed at once, also while the handler is still busy, the write the handler is in or makes next returns `sse.ErrWriteTimeout`, `Done` is closed, and `OnClose` receives `sse.ErrWriteTimeout`. A write the server makes after `Handler` has returned, of the last events it buffered or of the end of the response, still closes the connection when it takes longer, but `OnClose` has run by then with what `Handler` returned. Waiting for the next event does not count, so a stream can stay idle for longer, and a client that reads slowly is not cut as long as each write completes in time. While the stream is sent, `WriteTimeout` takes the place of the server's `WriteTimeout` (`fiber.Config.WriteTimeout`), which otherwise bounds the whole response and so ends a stream once it has run that long. The connection must honor write deadlines, as `net.Conn` implementations do.
 
 `LastEventID` returns the `Last-Event-ID` header sent by a reconnecting client, or an empty string.
+
+`ResetLastEventID` writes an empty `id` field, which clears the client's last event ID: until an event sets an `ID` again, the client reconnects without `Last-Event-ID`, for example once the events it would resume from are gone. An `Event` with an empty `ID` writes no `id` field and leaves the client's last event ID as it was.
 
 `Config.Retry` sends the initial reconnect delay when the stream opens. `Event.Retry` changes the reconnect delay for a specific event, following the SSE wire format. The delay is sent in whole milliseconds, rounded up, so a value below one millisecond becomes `retry: 1` rather than `retry: 0`.

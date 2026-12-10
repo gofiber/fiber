@@ -462,6 +462,15 @@ func Test_SSE_StreamComment(t *testing.T) {
 	require.Equal(t, ": hello\n\n", buf.String())
 }
 
+// An empty id field clears the last event ID of the client, so it reconnects without
+// Last-Event-ID, though the frame dispatches no event.
+func Test_SSE_StreamResetLastEventID(t *testing.T) {
+	t.Parallel()
+	stream, buf := sseTestStream(t)
+	require.NoError(t, stream.ResetLastEventID())
+	require.Equal(t, "id: \n\n", buf.String())
+}
+
 func Test_SSE_StreamRetryIgnoresNonPositiveDuration(t *testing.T) {
 	t.Parallel()
 	stream, buf := sseTestStream(t)
@@ -503,6 +512,7 @@ func Test_SSE_StreamReturnsWriterError(t *testing.T) {
 	}{
 		{name: "comment", write: func(s *Stream) error { return s.Comment("hello") }},
 		{name: "retry", write: func(s *Stream) error { return s.Retry(time.Second) }},
+		{name: "reset last event ID", write: func(s *Stream) error { return s.ResetLastEventID() }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
