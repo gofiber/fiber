@@ -684,35 +684,41 @@ func Test_SSE_WriteTimeoutReplacesTheServerWriteTimeout(t *testing.T) {
 	require.Equal(t, "data: one\n\ndata: two\n\ndata: three\n\n", apptest.Body(t, resp))
 }
 
-// A client that leaves fails the next write at once: that is no write timeout.
+// A client that leaves fails the next write at once: that is no write timeout, also
+// with a WriteTimeout so long that the deadline it gives overflows.
 func Test_SSE_ClientThatLeavesIsNoWriteTimeout(t *testing.T) {
 	t.Parallel()
-	closeErr := make(chan error, 1)
-	app := fiber.New()
-	app.Get("/events", New(Config{
-		DisableHeartbeat: true,
-		WriteTimeout:     time.Hour,
-		Handler: func(_ fiber.Ctx, stream *Stream) error {
-			for {
-				if err := stream.Event(Event{Data: "tick"}); err != nil {
-					return err
-				}
-				time.Sleep(time.Millisecond)
-			}
-		},
-		OnClose: func(_ fiber.Ctx, err error) { closeErr <- err },
-	}))
+	for name, writeTimeout := range map[string]time.Duration{"hour": time.Hour, "max": math.MaxInt64} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			closeErr := make(chan error, 1)
+			app := fiber.New()
+			app.Get("/events", New(Config{
+				DisableHeartbeat: true,
+				WriteTimeout:     writeTimeout,
+				Handler: func(_ fiber.Ctx, stream *Stream) error {
+					for {
+						if err := stream.Event(Event{Data: "tick"}); err != nil {
+							return err
+						}
+						time.Sleep(time.Millisecond)
+					}
+				},
+				OnClose: func(_ fiber.Ctx, err error) { closeErr <- err },
+			}))
 
-	conn := sseTestConn(t, app, "/events")
-	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
-	require.NoError(t, err)
-	_, err = resp.Body.Read(make([]byte, 1))
-	require.NoError(t, err)
-	require.NoError(t, conn.Close())
+			conn := sseTestConn(t, app, "/events")
+			resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+			require.NoError(t, err)
+			_, err = resp.Body.Read(make([]byte, 1))
+			require.NoError(t, err)
+			require.NoError(t, conn.Close())
 
-	err = apptest.Recv(t, closeErr, time.Second, "OnClose was not called")
-	require.Error(t, err)
-	require.NotErrorIs(t, err, ErrWriteTimeout)
+			err = apptest.Recv(t, closeErr, time.Second, "OnClose was not called")
+			require.Error(t, err)
+			require.NotErrorIs(t, err, ErrWriteTimeout)
+		})
+	}
 }
 
 func Test_SSE_HandlerErrorCallsOnClose(t *testing.T) {
@@ -935,8 +941,12 @@ func Test_SSE_ReplacedResponseRunsOnDiscard(t *testing.T) {
 			t.Error("Handler ran for a discarded stream")
 			return nil
 		},
-		OnClose:   func(fiber.Ctx, error) { t.Error("OnClose ran for a discarded stream") },
-		OnDiscard: func(c fiber.Ctx) { discarded <- c.Locals("user") },
+		OnClose: func(fiber.Ctx, error) { t.Error("OnClose ran for a discarded stream") },
+		OnDiscard: func(c fiber.Ctx) {
+			discarded <- c.Locals("user")
+			// Closes the body of the stream again, which must not wait for this call.
+			require.NoError(t, c.SendString("discarded"))
+		},
 	}))
 
 	apptest.ExpectBody(t, app, "/events", fiber.StatusBadGateway, "replaced")

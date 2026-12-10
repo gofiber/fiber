@@ -1088,6 +1088,7 @@ func (c *DefaultCtx) ScheduleReclaim(handlerDone <-chan struct{}, cancel context
 				return
 			}
 			// Before pooling: the Close of the body stream may still use the ctx, as an sse stream's OnDiscard does.
+			// A Close that blocks keeps the ctx out of the pool until it returns.
 			closeTimedOutResponse(fctx)
 			c.isAbandoned.Store(false)
 			c.releaseAbandoned()

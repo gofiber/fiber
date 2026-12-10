@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -145,7 +146,11 @@ func (b *streamBody) armWriteDeadline() {
 	if err := b.fctx.SetWriteDeadline(now.Add(b.writeTimeout)); err != nil {
 		return // no connection, or a request that timed out: nothing bounds the write
 	}
-	b.writeDue.Store(int64(now.Sub(b.base)+b.writeTimeout) + 1)
+	due := now.Sub(b.base) + b.writeTimeout
+	if due < 0 { // a WriteTimeout near math.MaxInt64 overflows: the write never times out
+		due = math.MaxInt64 - 1
+	}
+	b.writeDue.Store(int64(due) + 1)
 }
 
 // writeTimedOut reports whether the server stopped in a write past its deadline, which is
@@ -156,14 +161,13 @@ func (b *streamBody) writeTimedOut() bool {
 }
 
 func (b *streamBody) Close() error {
+	discarded := false
 	b.closeOnce.Do(func() {
 		started := true
 		b.startOnce.Do(func() { started = false })
 		if !started {
 			b.stream.closeStream()
-			if b.onDiscard != nil {
-				b.onDiscard(b.c)
-			}
+			discarded = true
 			return
 		}
 		if b.writeTimedOut() {
@@ -174,6 +178,10 @@ func (b *streamBody) Close() error {
 		b.stream.abort()
 		<-b.done
 	})
+	// Outside closeOnce: replacing the response through c in OnDiscard closes this body again.
+	if discarded && b.onDiscard != nil {
+		b.onDiscard(b.c)
+	}
 	return b.closeErr
 }
 
