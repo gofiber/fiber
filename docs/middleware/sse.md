@@ -100,6 +100,21 @@ app.Get("/events", sse.New(sse.Config{
 }))
 ```
 
+A client reconnects whenever a stream ends, after the `retry` delay. To make it stop, answer its next request with `204 No Content` from a handler before `sse.New`: `EventSource` treats any response that is not `200 OK` with `text/event-stream` as final and does not reconnect, which also means the stream itself must go out as `200 OK`.
+
+```go
+app.Get("/events", func(c fiber.Ctx) error {
+    if jobs.Done(c.Query("job")) {
+        return c.SendStatus(fiber.StatusNoContent) // the client stops reconnecting
+    }
+    return c.Next()
+}, sse.New(sse.Config{
+    Handler: func(c fiber.Ctx, stream *sse.Stream) error {
+        // ...
+    },
+}))
+```
+
 ## Config
 
 | Property          | Type                     | Description                                                                                          | Default               |
@@ -148,6 +163,8 @@ type Event struct {
 
 `ID` and `Name` must not contain a carriage return or line feed, which would start a new field. `ID` must also be valid UTF-8 without a NUL character: a client ignores an `id` field that holds NUL and decodes the stream as UTF-8, so neither would come back in `Last-Event-ID` as it was written. `Stream.Event` returns an error instead of writing such a value. Write `Name` and string or byte `Data` as UTF-8 too, as the client replaces invalid bytes with U+FFFD.
 Keep `[]byte` and `json.RawMessage` payloads unchanged until `Stream.Event` returns.
+
+An event without `Data` dispatches nothing: `EventSource` fires no event for it, but its `ID` still becomes the client's last event ID and its `Retry` the reconnect delay, so it moves the point a reconnecting client resumes from without sending a message.
 
 ## Stream
 
