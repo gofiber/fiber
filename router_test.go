@@ -6,7 +6,6 @@ package fiber
 
 import (
 	"bufio"
-	"bytes"
 	"cmp"
 	"encoding/json"
 	"errors"
@@ -30,7 +29,6 @@ import (
 	"unsafe"
 
 	"github.com/gofiber/fiber/v3/internal/apptest"
-	"github.com/gofiber/fiber/v3/log"
 	"github.com/gofiber/utils/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -6264,72 +6262,4 @@ func Test_RouteParser_GreedyWildcardDoesNotYield(t *testing.T) {
 	app.Get("/*+:x?", func(c Ctx) error { return c.SendStatus(StatusOK) })
 
 	apptest.Expect(t, app, "/-", StatusNotFound)
-}
-
-// Test_ServeMuxHints pins which paths are taken for net/http ServeMux patterns, which Fiber registers as literal text
-// that then matches nothing, and how each is told to be written: a method in front of the path and whole wildcard
-// segments, but no brace of a constraint or in the middle of a segment. The end marker is told apart for a
-// middleware, whose prefix matches more than the one path the marker stands for.
-func Test_ServeMuxHints(t *testing.T) {
-	t.Parallel()
-	for path, want := range map[string][]string{
-		"/users/{id}":            {`write "{id}" as ":id"`},
-		"GET /users":             {`register "/users" with the function of its method, such as app.Get, or with app.Add`},
-		"POST\t/files/{path...}": {`register "/files/{path...}" with the function of its method, such as app.Get, or with app.Add`, `write "{path...}" as "*", which c.Params("*") reads`},
-		"/{$}":                   {`drop "{$}": a Fiber route matches its path exactly`},
-		"/a/{x}/{y}":             {`write "{x}" as ":x"`, `write "{y}" as ":y"`},
-		`/:id<regex(\d{3})>`:     nil,
-		`/:p<regex(a/{b})>/c`:    nil,
-		"/a{b}c":                 nil,
-		"/{1x}":                  nil,
-		"/{}":                    nil,
-		"/files/{...}":           nil, // a wildcard needs a name
-		"/users/:id":             nil,
-		"users":                  nil,
-		"/my path":               nil,
-		"get /users":             nil,
-		"Get /users":             nil, // a method is in upper case throughout
-		"M-SEARCH /x":            {`register "/x" with the function of its method, such as app.Get, or with app.Add`},
-	} {
-		t.Run(path, func(t *testing.T) {
-			t.Parallel()
-			require.Equal(t, want, serveMuxHints(path, false))
-		})
-	}
-	// A middleware matches every path under its prefix, so the end marker has no spelling of its own there.
-	for path, want := range map[string][]string{
-		"/{$}":         {`drop "{$}" and compare c.Path() in the handler: Use matches every path under its prefix`},
-		"/admin/{$}":   {`drop "{$}" and compare c.Path() in the handler: Use matches every path under its prefix`},
-		"/users/{id}":  {`write "{id}" as ":id"`},
-		"/users/:id":   nil,
-		"/static/{$x}": nil,
-	} {
-		t.Run("Use "+path, func(t *testing.T) {
-			t.Parallel()
-			require.Equal(t, want, serveMuxHints(path, true))
-		})
-	}
-}
-
-// Test_Register_WarnsOfServeMuxPattern pins that a route written as a ServeMux pattern is warned of once per
-// registration: not per method, nor for its automatic HEAD route, the tree rebuilt or the routes of a mounted app.
-// conventions:ignore parallel: redirects the output of the default logger, which every test shares
-func Test_Register_WarnsOfServeMuxPattern(t *testing.T) {
-	var logged bytes.Buffer
-	log.SetOutput(&logged)
-	t.Cleanup(func() { log.SetOutput(os.Stderr) })
-
-	handler := func(c Ctx) error { return c.SendStatus(StatusOK) }
-	app := New()
-	app.Get("/users/{id}", handler)
-	app.Add([]string{MethodGet, MethodPost}, "GET /x", handler)
-	app.Get("/users/:id", handler)
-	sub := New()
-	sub.Get("/{id}", handler)
-	app.Use("/api", sub)
-	app.RebuildTree()
-	apptest.Expect(t, app, "/users/42", StatusOK)
-
-	require.Equal(t, 3, strings.Count(logged.String(), "ServeMux pattern"), logged.String())
-	require.Contains(t, logged.String(), `route "/users/{id}" is written as a net/http ServeMux pattern, which Fiber matches as literal text: write "{id}" as ":id"`)
 }

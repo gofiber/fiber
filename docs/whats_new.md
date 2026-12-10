@@ -431,10 +431,6 @@ Likewise, a prefix without wildcards whose last segment ends in a named paramete
 
 On every route, such a parameter ends the same way when a `/` and another parameter or wildcard follow its literal text: `app.Get("/files/:name.json/*", auth)`, `app.Use("/files/:name.json/:part", auth)` and an `auth` registered on `/*` in a `Group` or sub-app on `/files/:name.json` now cover `/files/a.json.json/raw`, which they skipped before while `/files/:name.json/raw` answered it. A route of that shape also answers such a path itself, with `name` set to `a.json`, where it answered **404** before.
 
-### ServeMux patterns
-
-Registering a path written as a `net/http` `ServeMux` pattern, such as `/users/{id}`, `/files/{path...}`, `/{$}` or `GET /users`, logs a warning that says how to write it for Fiber (`:id`, `*`, the method's own function). Fiber registers such a path as literal text, which matches no request, as before. A brace in a constraint, as in `:id<regex(\d{3})>`, is not taken for one.
-
 ### Use with a sub-app
 
 `Use` panics when one call receives both handlers and a sub-app, as in `app.Use("/admin", auth, adminApp)`, on an `App`, a `Group` and a `Domain` router. Before, it mounted the sub-app and dropped the handlers without an error. Register them in separate calls: `app.Use("/admin", auth)`, then `app.Use("/admin", adminApp)`. It also panics on two sub-apps in one call, which mounted only the last, and on two path arguments, such as `app.Use("/admin", "/internal", auth)` or a path next to a `[]string`, which registered the handlers on only one of them. Pass several paths as one `[]string`.
