@@ -1087,6 +1087,9 @@ func (c *DefaultCtx) ScheduleReclaim(handlerDone <-chan struct{}, cancel context
 				// A fasthttp handler gave up on the request since and still runs on it: leave both to the GC.
 				return
 			}
+			// Before pooling: the Close of the body stream may still use the ctx, as an sse stream's OnDiscard does.
+			// A Close that blocks keeps the ctx out of the pool until it returns.
+			closeTimedOutResponse(fctx)
 			c.isAbandoned.Store(false)
 			c.releaseAbandoned()
 			// After pooling: a value's Close may wait for a goroutine the handler left behind.
@@ -1095,13 +1098,21 @@ func (c *DefaultCtx) ScheduleReclaim(handlerDone <-chan struct{}, cancel context
 	}()
 }
 
-// closeTimedOutRequest closes what a request fasthttp answered with a timeout response left open, as the reset
-// fasthttp never runs on it would: the response body stream, io.Closer user values and multipart temp files.
-func closeTimedOutRequest(fctx *fasthttp.RequestCtx) {
+// closeTimedOutResponse closes the body stream of a response fasthttp never sends, as it answered the request with
+// a timeout response, which the reset fasthttp never runs on such a request would close.
+func closeTimedOutResponse(fctx *fasthttp.RequestCtx) {
 	if fctx == nil || fctx.LastTimeoutErrorResponse() == nil {
 		return
 	}
 	_ = fctx.Response.CloseBodyStream() //nolint:errcheck // the response is never sent
+}
+
+// closeTimedOutRequest closes what else such a request left open, as that reset would: io.Closer user values and
+// multipart temp files.
+func closeTimedOutRequest(fctx *fasthttp.RequestCtx) {
+	if fctx == nil || fctx.LastTimeoutErrorResponse() == nil {
+		return
+	}
 	// Cleared too: a Close may pool its value for another request.
 	fctx.ResetUserValues()
 	fctx.Request.RemoveMultipartFormFiles()

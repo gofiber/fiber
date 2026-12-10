@@ -12,7 +12,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gofiber/fiber/v3"
@@ -22,14 +24,28 @@ import (
 
 var errStreamClosed = errors.New("sse: stream closed")
 
+// ErrWriteTimeout ends a stream whose client did not take a write within
+// Config.WriteTimeout.
+var ErrWriteTimeout = errors.New("sse: write timed out")
+
 // streamBody starts Handler on the first Read, once the middleware chain has returned. Close waits
-// for Handler and OnClose, as fasthttp reuses the RequestCtx next; an unread body runs neither.
+// for Handler and OnClose, as fasthttp reuses the RequestCtx next; an unread body runs OnDiscard instead.
 type streamBody struct {
+	// base is the origin of writeDue. Its monotonic clock reading keeps a step of the wall clock from
+	// moving a deadline.
+	base      time.Time
 	reader    io.ReadCloser
+	c         fiber.Ctx
 	stream    *Stream
 	run       func()
+	onDiscard func(c fiber.Ctx)
 	done      chan struct{}
 	closeErr  error
+	// fctx is the request whose write deadline WriteTimeout sets, nil without one.
+	fctx         *fasthttp.RequestCtx
+	writeTimeout time.Duration
+	// writeDue is the deadline of the write the server is in, in ns since base plus one; 0 if none.
+	writeDue  atomic.Int64
 	startOnce sync.Once
 	closeOnce sync.Once
 }
@@ -52,7 +68,15 @@ func New(config ...Config) fiber.Handler {
 
 		c.Abandon()
 
-		return c.SendStream(&streamBody{stream: stream, done: make(chan struct{}), run: func() {
+		body := &streamBody{stream: stream, c: c, onDiscard: cfg.OnDiscard, done: make(chan struct{})}
+		// Only on a connection fasthttp's server serves, which numbers its requests from one:
+		// a deadline on the connection of a context built with Init panics.
+		if fctx := c.RequestCtx(); cfg.WriteTimeout > 0 && fctx.ConnRequestNum() > 0 {
+			body.base = time.Now()
+			body.fctx = fctx
+			body.writeTimeout = cfg.WriteTimeout
+		}
+		body.run = func() {
 			var streamErr error
 			defer func() {
 				if cfg.OnClose != nil {
@@ -88,7 +112,8 @@ func New(config ...Config) fiber.Handler {
 			if streamErr == nil {
 				streamErr = stream.Err()
 			}
-		}})
+		}
+		return c.SendStream(body)
 	}
 }
 
@@ -105,22 +130,70 @@ func (b *streamBody) Read(p []byte) (int, error) {
 	if b.reader == nil {
 		return 0, io.ErrClosedPipe
 	}
-	return b.reader.Read(p) //nolint:wrapcheck // fasthttp expects the reader's own io.EOF
+	if b.writeTimeout <= 0 {
+		return b.reader.Read(p) //nolint:wrapcheck // fasthttp expects the reader's own io.EOF
+	}
+	// The server is back for more, so it has written what the last Read returned.
+	b.writeDue.Store(0)
+	n, err := b.reader.Read(p)
+	// It writes what this one returns next, the end of the response included.
+	b.armWriteDeadline()
+	return n, err //nolint:wrapcheck // fasthttp expects the reader's own io.EOF
+}
+
+// armWriteDeadline gives the write the server makes next WriteTimeout. fasthttp lifts a write
+// deadline that the handler set once it is done with the response.
+func (b *streamBody) armWriteDeadline() {
+	now := time.Now()
+	if err := b.fctx.SetWriteDeadline(now.Add(b.writeTimeout)); err != nil {
+		return // no connection, or a request that timed out: nothing bounds the write
+	}
+	due := now.Sub(b.base) + b.writeTimeout
+	if due < 0 { // a WriteTimeout near math.MaxInt64 overflows: the write never times out
+		due = math.MaxInt64 - 1
+	}
+	b.writeDue.Store(int64(due) + 1)
+}
+
+// writeTimedOut reports whether the server stopped in a write past its deadline, which is
+// then what failed it.
+func (b *streamBody) writeTimedOut() bool {
+	due := b.writeDue.Load()
+	return due != 0 && int64(time.Since(b.base))+1 >= due
 }
 
 func (b *streamBody) Close() error {
+	discarded := false
 	b.closeOnce.Do(func() {
 		started := true
 		b.startOnce.Do(func() { started = false })
 		if !started {
 			b.stream.closeStream()
+			discarded = true
 			return
+		}
+		if b.writeTimedOut() {
+			b.stream.timedOut.Store(true)
+			select {
+			case <-b.done:
+			default:
+				// A handler that does not watch the stream can take long to return: close the
+				// connection of the client that did not take the write now, not only after it.
+				// On its own goroutine: a TLS Close can block for seconds on its close_notify,
+				// and abort waits for an event that is encoded under the stream lock.
+				conn := b.fctx.Conn()
+				go func() { _ = conn.Close() }() //nolint:errcheck // a write to it failed already, and fasthttp closes it too
+			}
 		}
 		// Closing the pipe first frees a write that holds the stream lock.
 		b.closeErr = b.reader.Close()
 		b.stream.abort()
 		<-b.done
 	})
+	// Outside closeOnce: replacing the response through c in OnDiscard closes this body again.
+	if discarded && b.onDiscard != nil {
+		b.onDiscard(b.c)
+	}
 	return b.closeErr
 }
 
@@ -135,8 +208,11 @@ type Stream struct {
 	jsonMarshal utils.JSONMarshal
 	lastEventID string
 	isClosed    bool
-	once        sync.Once
-	mu          sync.Mutex
+	// timedOut is set when the server cut a client that did not take a write: the write
+	// that fails on it then reports ErrWriteTimeout.
+	timedOut atomic.Bool
+	once     sync.Once
+	mu       sync.Mutex
 }
 
 func newStream(ctx context.Context, w *bufio.Writer, lastEventID string, jsonMarshal ...utils.JSONMarshal) *Stream { //nolint:contextcheck // ctx is the parent for the derived stream lifecycle context.
@@ -225,6 +301,9 @@ func (s *Stream) write(fn func(w *bufio.Writer) error) error {
 }
 
 func (s *Stream) failLocked(err error) error {
+	if s.timedOut.Load() {
+		err = ErrWriteTimeout
+	}
 	s.err = err
 	s.isClosed = true
 	s.once.Do(func() {
@@ -239,6 +318,9 @@ func (s *Stream) abort() {
 	s.mu.Lock()
 	if !s.isClosed {
 		s.err = errStreamClosed
+		if s.timedOut.Load() {
+			s.err = ErrWriteTimeout
+		}
 	}
 	s.mu.Unlock()
 	s.closeStream()

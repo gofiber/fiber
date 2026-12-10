@@ -21,6 +21,15 @@ type Config struct {
 	// Optional. Default: nil
 	OnClose func(c fiber.Ctx, err error)
 
+	// OnDiscard is called instead of Handler and OnClose when the response body is
+	// closed before the server reads it, so the stream never starts: another
+	// middleware or the error handler replaced the response, the request was a
+	// HEAD request, or the timeout middleware answered it. Use it to stop work
+	// started for the stream. c is the stream's request, as in OnClose.
+	//
+	// Optional. Default: nil
+	OnDiscard func(c fiber.Ctx)
+
 	// Retry controls the reconnection delay sent to clients.
 	// Values less than or equal to zero disable the initial retry field.
 	//
@@ -35,6 +44,16 @@ type Config struct {
 	// Optional. Default: 15 * time.Second
 	HeartbeatInterval time.Duration
 
+	// WriteTimeout bounds each write of the stream to the client. A client that
+	// keeps its connection open without reading makes a write block instead of
+	// fail: once the server has been writing for this long, the connection is
+	// closed and the stream ends with ErrWriteTimeout. While the stream is sent,
+	// it takes the place of the server's WriteTimeout, which bounds the whole
+	// response. Values less than or equal to zero disable it.
+	//
+	// Optional. Default: 0
+	WriteTimeout time.Duration
+
 	// DisableHeartbeat disables automatic comment heartbeats.
 	//
 	// Optional. Default: false
@@ -45,8 +64,10 @@ type Config struct {
 var ConfigDefault = Config{
 	Handler:           nil,
 	OnClose:           nil,
+	OnDiscard:         nil,
 	Retry:             0,
 	HeartbeatInterval: 15 * time.Second,
+	WriteTimeout:      0,
 	DisableHeartbeat:  false,
 }
 
