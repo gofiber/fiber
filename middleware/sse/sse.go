@@ -170,19 +170,23 @@ func (b *streamBody) Close() error {
 			discarded = true
 			return
 		}
-		if b.writeTimedOut() {
+		timedOut := b.writeTimedOut()
+		if timedOut {
 			b.stream.timedOut.Store(true)
+		}
+		// Closing the pipe first frees a write that holds the stream lock.
+		b.closeErr = b.reader.Close()
+		b.stream.abort()
+		if timedOut {
 			select {
 			case <-b.done:
 			default:
 				// A handler that does not watch the stream can take long to return: close the
 				// connection of the client that did not take the write now, not only after it.
+				// After abort, as a TLS Close can block for seconds on its close_notify.
 				_ = b.fctx.Conn().Close() //nolint:errcheck // a write to it failed already, and fasthttp closes it too
 			}
 		}
-		// Closing the pipe first frees a write that holds the stream lock.
-		b.closeErr = b.reader.Close()
-		b.stream.abort()
 		<-b.done
 	})
 	// Outside closeOnce: replacing the response through c in OnDiscard closes this body again.

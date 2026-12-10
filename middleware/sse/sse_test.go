@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -647,6 +648,46 @@ func Test_SSE_WriteTimeoutClosesTheConnectionOfABusyHandler(t *testing.T) {
 	// Only now does the client read: what the server wrote before the cut, then EOF.
 	_, err := io.Copy(io.Discard, conn)
 	require.NoError(t, err, "the connection stayed open while the handler ran")
+}
+
+// The handler learns of the cut at once also over TLS, whose Close can wait up to
+// 5 seconds to send close_notify to a client that does not read.
+func Test_SSE_WriteTimeoutCutsATLSClientAtOnce(t *testing.T) {
+	t.Parallel()
+	cert, err := tls.LoadX509KeyPair("../../.github/testdata/ssl.pem", "../../.github/testdata/ssl.key")
+	require.NoError(t, err)
+	handlerErr := make(chan error, 1)
+	app := fiber.New()
+	app.Get("/events", New(Config{
+		DisableHeartbeat: true,
+		WriteTimeout:     50 * time.Millisecond,
+		Handler: func(_ fiber.Ctx, stream *Stream) error {
+			for {
+				if writeErr := stream.Event(Event{Data: strings.Repeat("x", 1024)}); writeErr != nil {
+					handlerErr <- writeErr
+					return writeErr
+				}
+			}
+		},
+	}))
+
+	ln, err := net.Listen(fiber.NetworkTCP4, "127.0.0.1:0")
+	require.NoError(t, err)
+	served := make(chan error, 1)
+	go func() {
+		tlsLn := tls.NewListener(ln, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12})
+		served <- app.Listener(tlsLn, fiber.ListenConfig{DisableStartupMessage: true})
+	}()
+	conn, err := tls.Dial(fiber.NetworkTCP4, ln.Addr().String(), &tls.Config{InsecureSkipVerify: true})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, conn.Close())
+		require.NoError(t, app.Shutdown())
+		<-served
+	})
+	_, err = io.WriteString(conn, "GET /events HTTP/1.1\r\nHost: x\r\n\r\n")
+	require.NoError(t, err)
+	require.ErrorIs(t, apptest.Recv(t, handlerErr, 2*time.Second, "the handler waited for the close of the connection"), ErrWriteTimeout)
 }
 
 // WriteTimeout bounds a write, not the wait for the next event or the end: a client
