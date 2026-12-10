@@ -77,6 +77,14 @@ type Config struct {
 	// Optional. Default: 100
 	MaxLimit int
 
+	// Strict answers 400 Bad Request, instead of using the defaults, for a
+	// page, limit or offset that is not an integer, a page or limit below 1, a
+	// limit above MaxLimit, a negative offset, and a sort element that names no
+	// field of AllowedSorts. An empty value counts as absent.
+	//
+	// Optional. Default: false
+	Strict bool
+
 	// LinkHeader adds the links of the page to the response's Link header
 	// (RFC 8288) after the handler returned without an error and with a 2xx
 	// status, from the total or the next cursor the handler set. A handler that

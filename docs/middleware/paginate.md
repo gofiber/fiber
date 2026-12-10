@@ -189,6 +189,7 @@ app.Use(paginate.New(paginate.Config{
 | CursorKey    | `string`                 | Query string key for cursor-based pagination.                      | `"cursor"` |
 | CursorParam  | `string`                 | Optional alias for the cursor query key.                           | `""`       |
 | MaxLimit     | `int`                    | Maximum items per page. A value below 1 selects the default.       | `100` (`paginate.DefaultMaxLimit`) |
+| Strict       | `bool`                   | Answers `400 Bad Request` for a page, limit or offset that is not an integer or is out of range, and for a sort field outside `AllowedSorts`, instead of using the defaults. See [Strict Mode](#strict-mode). | `false`    |
 | LinkHeader   | `bool`                   | Adds the page's links to the `Link` header of a response the handler returned without an error and with a 2xx status. | `false`    |
 | LinkBaseURL  | `func(fiber.Ctx) string` | Returns the URL of the current page that link targets are built from. `nil` builds them from `c.OriginalURL()`, as references relative to the request URI. | `nil`      |
 
@@ -249,6 +250,19 @@ With a positive `Offset`, next and previous links move the offset by `Limit` usi
 `NextPageURL` and `PreviousPageURL` use the configured `PageKey` and `LimitKey`, and `NextCursorURL` the configured `CursorKey` and `LimitKey`. A manually created `PageInfo` uses `page`, `limit`, `offset`, and `cursor` by default.
 
 A cursor link drops the page and offset parameters, which a cursor request ignores, and the cursor under any other key the middleware reads, such as the `CursorParam` alias: an old cursor left there would bring the client back to the same page. For example, with `CursorKey: "after"` and `CursorParam: "starting_after"`, the next link of `/feed?starting_after=<token>&page=2` is `/feed?after=<next token>&limit=10`.
+
+## Strict Mode
+
+By default the middleware is lenient: a value it cannot use falls back to the default, so `?page=abc` reads page 1, `?limit=500` reads `MaxLimit`, and `?sort=email` reads the default sort when `email` is not allowed. With `Strict: true` it answers [`400 Bad Request`](https://www.rfc-editor.org/rfc/rfc9110#section-15.5.1) instead, through Fiber's error handler, so a client learns that it asked for something the API does not serve:
+
+| Request | Response body |
+|:--------|:--------------|
+| a page that is not an integer, or below 1 | `invalid page` |
+| a limit that is not an integer, below 1, or above `MaxLimit` | `invalid limit` |
+| an offset that is not an integer, or negative | `invalid offset` |
+| a sort element naming no field of `AllowedSorts`, or a bare `-` (any sort element when `AllowedSorts` is empty) | `invalid sort` |
+
+An empty value, such as `?page=`, counts as absent, as an empty cursor does. A sort field named twice is still merged, and a request with a cursor ignores the page and offset in strict mode too.
 
 ## Safety
 

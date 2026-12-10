@@ -715,6 +715,65 @@ func Test_PaginateBadRequest(t *testing.T) {
 	}
 }
 
+// Test_PaginateStrictRejects covers the requests Strict answers with 400 Bad
+// Request, where the middleware would otherwise use the defaults.
+func Test_PaginateStrictRejects(t *testing.T) {
+	t.Parallel()
+	strict := Config{Strict: true, SortKey: "sort", AllowedSorts: []string{"id", "name"}}
+	for _, tc := range []struct {
+		target, want string
+		cfg          Config
+	}{
+		{"/?page=abc", "invalid page", strict},
+		{"/?page=0", "invalid page", strict},
+		{"/?page=-1", "invalid page", strict},
+		{"/?page=1.5", "invalid page", strict},
+		{"/?page=99999999999999999999", "invalid page", strict},
+		{"/?limit=0", "invalid limit", strict},
+		{"/?limit=101", "invalid limit", strict},
+		{"/?limit=x", "invalid limit", strict},
+		{"/?offset=-1", "invalid offset", strict},
+		{"/?offset=y", "invalid offset", strict},
+		{"/?sort=email", "invalid sort", strict},
+		{"/?sort=-", "invalid sort", strict},
+		{"/?sort=name,email", "invalid sort", strict},
+		{"/?sort=id", "invalid sort", Config{Strict: true, SortKey: "sort"}},
+	} {
+		t.Run(tc.target, func(t *testing.T) {
+			t.Parallel()
+			apptest.ExpectBody(t, paginateTestApp(tc.cfg), tc.target, fiber.StatusBadRequest, tc.want)
+		})
+	}
+}
+
+// Test_PaginateStrictAccepts covers the requests Strict lets through: empty
+// values count as absent, a repeated sort field is merged, and a cursor
+// request ignores the page.
+func Test_PaginateStrictAccepts(t *testing.T) {
+	t.Parallel()
+	strict := Config{Strict: true, SortKey: "sort", AllowedSorts: []string{"id", "name"}}
+	idAsc := []SortField{{Field: "id", Order: ASC}}
+	for _, tc := range []struct {
+		target string
+		want   PageInfo
+	}{
+		{"/?page=&limit=&offset=", PageInfo{Page: 1, Limit: 10, Sort: idAsc}},
+		{"/?page=2&limit=100&offset=5", PageInfo{Page: 2, Limit: 100, Offset: 5, Sort: idAsc}},
+		{"/?sort=name,-name", PageInfo{Page: 1, Limit: 10, Sort: []SortField{{Field: "name", Order: ASC}}}},
+		{"/?cursor=" + cursorFor(1) + "&page=abc", PageInfo{Cursor: cursorFor(1), Limit: 10, Sort: idAsc}},
+	} {
+		t.Run(tc.target, func(t *testing.T) {
+			t.Parallel()
+			resp := apptest.Expect(t, paginateTestApp(strict), tc.target, fiber.StatusOK)
+			var got PageInfo
+			require.NoError(t, json.Unmarshal(apptest.BodyBytes(t, resp), &got))
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+// Test_ParseSortQuery covers the sort fields a query gives and whether each of
+// its elements names an allowed field, which Strict requires.
 func Test_ParseSortQuery(t *testing.T) {
 	t.Parallel()
 	all := []string{"id", "name", "date"}
@@ -723,35 +782,44 @@ func Test_ParseSortQuery(t *testing.T) {
 	tests := []struct {
 		name         string
 		query        string
-		allowedSorts []string
 		defaultSort  string
+		allowedSorts []string
 		expected     []SortField
+		valid        bool
 	}{
-		{"Empty query", "", all, "id", idAsc},
-		{"Single allowed field", "name", all, "id", nameAsc},
+		{"Empty query", "", "id", all, idAsc, true},
+		{"Single allowed field", "name", "id", all, nameAsc, true},
 		{
-			"Multiple fields with mixed order", "name,-date,id", all, "id",
+			"Multiple fields with mixed order", "name,-date,id", "id", all,
 			[]SortField{{Field: "name", Order: ASC}, {Field: "date", Order: DESC}, {Field: "id", Order: ASC}},
+			true,
 		},
-		{"Disallowed field", "email,name", all, "id", nameAsc},
-		{"All disallowed fields", "email,phone", all, "id", idAsc},
-		{"Nil AllowedSorts falls back to default sort", "email,-phone", nil, "id", idAsc},
-		{"Empty AllowedSorts falls back to default sort", "email,-phone", []string{}, "id", idAsc},
-		{"Bare dash is skipped", "-", nil, "id", idAsc},
-		{"Dash in comma list is skipped", "name,-,email", nil, "id", idAsc},
-		{"Repeated field counts once", "name,name,-name", all, "id", nameAsc},
-		{"First direction of a repeated field wins", "-name,name", all, "id", []SortField{{Field: "name", Order: DESC}}},
+		{"Disallowed field", "email,name", "id", all, nameAsc, false},
+		{"All disallowed fields", "email,phone", "id", all, idAsc, false},
+		{"Nil AllowedSorts falls back to default sort", "email,-phone", "id", nil, idAsc, false},
+		{"Empty AllowedSorts falls back to default sort", "email,-phone", "id", []string{}, idAsc, false},
+		{"Bare dash is skipped", "-", "id", nil, idAsc, false},
+		{"Dash in comma list is skipped", "name,-,email", "id", nil, idAsc, false},
+		{"Bare dash beside an allowed field", "name,-", "id", all, nameAsc, false},
+		{"Empty elements are no fields", " , ,", "id", nil, idAsc, true},
+		{"Repeated field counts once", "name,name,-name", "id", all, nameAsc, true},
 		{
-			"Repeated field keeps its first place", "name,date,name", all, "id",
+			"First direction of a repeated field wins", "-name,name", "id", all,
+			[]SortField{{Field: "name", Order: DESC}}, true,
+		},
+		{
+			"Repeated field keeps its first place", "name,date,name", "id", all,
 			[]SortField{{Field: "name", Order: ASC}, {Field: "date", Order: ASC}},
+			true,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			result := parseSortQuery(tt.query, tt.allowedSorts, tt.defaultSort)
+			result, valid := parseSortQuery(tt.query, tt.allowedSorts, tt.defaultSort)
 			require.Equal(t, tt.expected, result)
+			require.Equal(t, tt.valid, valid)
 		})
 	}
 }
