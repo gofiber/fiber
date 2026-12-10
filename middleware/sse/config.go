@@ -16,7 +16,9 @@ type Config struct {
 	// Required.
 	Handler Handler
 
-	// OnClose is called after the stream handler returns or the client disconnects.
+	// OnClose is called when the stream ends, with the handler's error or, when it
+	// returned nil, the one that ended the stream (see Stream.Err), such as
+	// ErrWriteTimeout or ErrShutdown.
 	//
 	// Optional. Default: nil
 	OnClose func(c fiber.Ctx, err error)

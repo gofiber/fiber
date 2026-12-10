@@ -264,7 +264,9 @@ func (s *Stream) LastEventID() string {
 	return s.lastEventID
 }
 
-// Err returns the first stream write error.
+// Err returns the error that ended the stream: the first error a write returned,
+// ErrWriteTimeout, ErrShutdown, or "sse: stream closed" when the server closed the response
+// body. It is nil while the stream is open and after a normal handler return.
 func (s *Stream) Err() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
