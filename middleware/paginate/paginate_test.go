@@ -156,6 +156,61 @@ func Test_PageInfoPageURLs(t *testing.T) {
 			"/files/100%?limit=10&page=3#50%",
 			PageInfo{Page: 2, Limit: 10},
 		},
+		{
+			next, "Next keeps a stray '%' in the path without a query", "/files/100%",
+			"/files/100%?limit=10&page=3",
+			PageInfo{Page: 2, Limit: 10},
+		},
+		{
+			prev, "Previous keeps a stray '%' in the path", "/files/100%?page=2",
+			"/files/100%?limit=10&page=1",
+			PageInfo{Page: 2, Limit: 10},
+		},
+		{
+			next, "Next keeps an escaped path as it is", "/a%20b/c%2Fd?page=2",
+			"/a%20b/c%2Fd?limit=10&page=3",
+			PageInfo{Page: 2, Limit: 10},
+		},
+		{
+			next, "Next keeps a fragment without a query", "/items#top",
+			"/items?limit=10&page=3#top",
+			PageInfo{Page: 2, Limit: 10},
+		},
+		{
+			next, "Next treats a '?' after '#' as part of the fragment", "/items#a?page=9",
+			"/items?limit=10&page=3#a?page=9",
+			PageInfo{Page: 2, Limit: 10},
+		},
+		{
+			next, "Next with an empty query", "/items?",
+			"/items?limit=10&page=3",
+			PageInfo{Page: 2, Limit: 10},
+		},
+		{
+			next, "Next keeps repeated keys in order", "/items?tag=b&tag=a&page=2",
+			"/items?limit=10&page=3&tag=b&tag=a",
+			PageInfo{Page: 2, Limit: 10},
+		},
+		{
+			next, "Next keeps a key without a value", "/items?debug&page=2",
+			"/items?debug=&limit=10&page=3",
+			PageInfo{Page: 2, Limit: 10},
+		},
+		{
+			next, "Next decodes '+' and escapes like c.Query", "/items?q=a+b%26c&page=2",
+			"/items?limit=10&page=3&q=a+b%26c",
+			PageInfo{Page: 2, Limit: 10},
+		},
+		{
+			next, "Next replaces a repeated page key", "/items?page=1&page=2",
+			"/items?limit=10&page=3",
+			PageInfo{Page: 2, Limit: 10},
+		},
+		{
+			prev, "Previous keeps pairs with ';' or a stray '%'", "/items?filter=a;b&q=100%&page=2",
+			"/items?filter=a%3Bb&limit=10&page=1&q=100%25",
+			PageInfo{Page: 2, Limit: 10},
+		},
 		{next, "Next does not overflow", "/items", capped, PageInfo{Page: math.MaxInt, Limit: 10}},
 		{next, "Next offset does not overflow", "/items", cappedOffset, PageInfo{Offset: math.MaxInt - 5, Limit: 10}},
 		{nextWithKeys, "Next with keys", users, users + "?p=3&per_page=10", PageInfo{Page: 2, Limit: 10}},
