@@ -24,7 +24,10 @@ func newShutdownSignal() *shutdownSignal {
 	return &shutdownSignal{done: make(chan struct{})}
 }
 
-// begin runs when a shutdown of the app starts.
+// begin runs when a shutdown of the app starts. A finish follows each begin, as the app
+// defers its post-shutdown hooks once the pre-shutdown hooks have run. Only a pre-shutdown
+// hook registered after this one that panics keeps the two apart: a caller of the shutdown
+// that recovers from it and goes on serving is left with a signal that stays closed.
 func (s *shutdownSignal) begin() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
