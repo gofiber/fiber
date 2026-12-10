@@ -185,7 +185,7 @@ var ctxPool = sync.Pool{
 func (p *pooledCtx) reset() {
 	p.fctx.Request.Reset()
 	p.fctx.Response.Reset()
-	// After the values, which may still read the context as they are closed.
+	// After the values, which may still read the addresses and the TLS state as they are closed.
 	p.conn.remoteAddr, p.conn.localAddr = nil, nil
 	p.tlsConn.remoteAddr, p.tlsConn.localAddr = nil, nil
 	p.tlsConn.state = tls.ConnectionState{}
