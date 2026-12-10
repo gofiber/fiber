@@ -182,14 +182,16 @@ Each `SortField` has a `Field` name and an `Order`, serialized as `field` and `o
 | `NextPageURLWithKeys(baseURL, pageKey, limitKey)` | Generates next page URL with custom query keys               |
 | `PreviousPageURL(baseURL)`                      | Generates previous page URL with configured keys                  |
 | `PreviousPageURLWithKeys(baseURL, pageKey, limitKey)` | Generates previous page URL with custom query keys       |
-| `NextCursorURL(baseURL)`                        | Generates next cursor URL (empty if no more)                   |
-| `NextCursorURLWithKeys(baseURL, cursorKey, limitKey)` | Generates next cursor URL with custom query keys         |
+| `NextCursorURL(baseURL)`                        | Generates next cursor URL with configured keys (empty if no more) |
+| `NextCursorURLWithKeys(baseURL, cursorKey, limitKey)` | Generates next cursor URL with custom query keys (empty if no more) |
 | `CursorValues()`                                | Decodes cursor token into key-value map (`nil` for an empty or invalid token); numbers decode as `float64` with the default JSON decoder |
 | `SetNextCursor(values)`                         | Encodes values into cursor token, sets `NextCursor` and `HasMore`; returns an error wrapping `paginate.ErrCursorEncode` |
 
 With a positive `Offset`, next and previous links move the offset by `Limit` using the configured `OffsetKey`. For example, `/items?offset=25&limit=10` links to offsets `35` and `15`. A previous link that reaches zero starts at the beginning. In page mode, the first page has no previous link.
 
-`NextPageURL` and `PreviousPageURL` use the configured `PageKey` and `LimitKey`. A manually created `PageInfo` uses `page`, `limit`, and `offset` by default.
+`NextPageURL` and `PreviousPageURL` use the configured `PageKey` and `LimitKey`, and `NextCursorURL` the configured `CursorKey` and `LimitKey`. A manually created `PageInfo` uses `page`, `limit`, `offset`, and `cursor` by default.
+
+A cursor link drops the page and offset parameters, which a cursor request ignores, and the cursor under any other key the middleware reads, such as the `CursorParam` alias: an old cursor left there would bring the client back to the same page. For example, with `CursorKey: "after"` and `CursorParam: "starting_after"`, the next link of `/feed?starting_after=<token>&page=2` is `/feed?after=<next token>&limit=10`.
 
 ## Safety
 

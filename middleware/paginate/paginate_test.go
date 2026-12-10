@@ -254,15 +254,20 @@ func Test_NextCursorURL(t *testing.T) {
 	withKeys := func(p *PageInfo, base string) string { return p.NextCursorURLWithKeys(base, "after", "per_page") }
 
 	for _, tc := range []struct {
-		cursorURL func(*PageInfo, string) string
-		name      string
-		expected  string // %s stands for the next cursor
-		hasMore   bool
+		cursorURL  func(*PageInfo, string) string
+		name, base string
+		expected   string // %s stands for the next cursor
+		hasMore    bool
 	}{
-		{(*PageInfo).NextCursorURL, "with HasMore", users + "?cursor=%s&limit=20", true},
-		{(*PageInfo).NextCursorURL, "without HasMore", "", false},
-		{withKeys, "with keys, has more", users + "?after=%s&per_page=20", true},
-		{withKeys, "with keys, no more", "", false},
+		{(*PageInfo).NextCursorURL, "with HasMore", users, users + "?cursor=%s&limit=20", true},
+		{(*PageInfo).NextCursorURL, "without HasMore", users, "", false},
+		{withKeys, "with keys, has more", users, users + "?after=%s&per_page=20", true},
+		{withKeys, "with keys, no more", users, "", false},
+		{
+			(*PageInfo).NextCursorURL, "drops the old cursor, the page and the offset",
+			users + "?page=3&offset=20&cursor=old&filter=active", users + "?cursor=%s&filter=active&limit=20", true,
+		},
+		{withKeys, "with keys drops the default cursor key", users + "?cursor=old&page=3", users + "?after=%s&per_page=20", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -272,7 +277,7 @@ func Test_NextCursorURL(t *testing.T) {
 				require.NoError(t, p.SetNextCursor(map[string]any{"id": float64(42)}))
 				expected = fmt.Sprintf(expected, p.NextCursor)
 			}
-			require.Equal(t, expected, tc.cursorURL(p, users))
+			require.Equal(t, expected, tc.cursorURL(p, tc.base))
 		})
 	}
 }
@@ -459,6 +464,62 @@ func Test_PaginatePageURLs(t *testing.T) {
 			require.Equal(t, tc.wantNext, next)
 			apptest.ExpectBody(t, app, next, fiber.StatusOK, tc.nextStart)
 			apptest.ExpectBody(t, app, previous, fiber.StatusOK, tc.previousStart)
+		})
+	}
+}
+
+// cursorFor returns the cursor token of {"id": id}, as SetNextCursor makes it.
+func cursorFor(id int) string {
+	return base64.RawURLEncoding.EncodeToString([]byte(`{"id":` + strconv.Itoa(id) + `}`))
+}
+
+// Test_PaginateCursorLinksAdvance follows the next cursor link a handler builds
+// back through the app: each request must read the cursor the link carries, so
+// the position moves on, also with renamed keys and a first request through the
+// CursorParam alias, whose old cursor the link must not carry along.
+func Test_PaginateCursorLinksAdvance(t *testing.T) {
+	t.Parallel()
+	renamed := Config{CursorKey: "after", LimitKey: "size", CursorParam: "starting_after"}
+	for _, tc := range []struct {
+		name, first, cursorKey, limitKey string
+		cfg                              Config
+		firstID                          int // id of the first next cursor
+	}{
+		{"default keys", "/?limit=5&page=3&offset=20", "cursor", "limit", Config{}, 1},
+		{"custom keys through the alias", "/?starting_after=" + cursorFor(0) + "&size=5&page=3", "after", "size", renamed, 1},
+		{"key wins over the alias", "/?after=" + cursorFor(7) + "&starting_after=" + cursorFor(1) + "&size=5", "after", "size", renamed, 8},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Use(New(tc.cfg))
+			app.Get("/", func(c fiber.Ctx) error {
+				info, ok := FromContext(c)
+				if !ok {
+					return fiber.ErrBadRequest
+				}
+				id, ok := info.CursorValues()["id"].(float64)
+				if !ok {
+					id = 0
+				}
+				if err := info.SetNextCursor(map[string]any{"id": int(id) + 1}); err != nil {
+					return err
+				}
+				c.Set("X-Next", info.NextCursorURL(c.OriginalURL()))
+				return c.SendString(strconv.Itoa(int(id) + 1))
+			})
+
+			target := tc.first
+			for want := tc.firstID; want < tc.firstID+3; want++ {
+				resp := apptest.ExpectBody(t, app, target, fiber.StatusOK, strconv.Itoa(want))
+				target = resp.Header.Get("X-Next")
+				link, err := url.Parse(target)
+				require.NoError(t, err)
+				q := link.Query()
+				require.Equal(t, []string{cursorFor(want)}, q[tc.cursorKey], target)
+				require.Equal(t, []string{"5"}, q[tc.limitKey], target)
+				require.Len(t, q, 2, target)
+			}
 		})
 	}
 }

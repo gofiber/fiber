@@ -73,6 +73,7 @@ func New(config ...Config) fiber.Handler {
 				Sort:          sorts,
 				Cursor:        cursorRaw,
 				cursorData:    obj,
+				config:        &cfg,
 				jsonMarshal:   appCfg.JSONEncoder,
 				jsonUnmarshal: appCfg.JSONDecoder,
 			}

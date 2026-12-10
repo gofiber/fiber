@@ -144,18 +144,38 @@ func (p *PageInfo) PreviousPageURL(baseURL string) string {
 }
 
 // NextCursorURLWithKeys returns the URL for the next cursor page using custom query keys.
-// Returns empty string if HasMore is false.
+// Returns empty string if HasMore is false. The link drops the other cursor
+// keys and the page and offset keys, which a cursor request ignores: an old
+// cursor left under another key the middleware reads would bring the client
+// back to the same page.
 func (p *PageInfo) NextCursorURLWithKeys(baseURL, cursorKey, limitKey string) string {
 	if !p.HasMore {
 		return ""
 	}
-	return buildPaginationURL(baseURL, cursorKey, p.NextCursor, limitKey, utils.FormatInt(int64(p.Limit)))
+	return buildPaginationURL(baseURL, cursorKey, p.NextCursor, limitKey, utils.FormatInt(int64(p.Limit)), p.cursorStaleKeys()...)
 }
 
-// NextCursorURL returns the URL for the next cursor page.
+// NextCursorURL returns the URL for the next cursor page using the configured query keys.
 // Returns empty string if HasMore is false.
 func (p *PageInfo) NextCursorURL(baseURL string) string {
+	if p.config != nil {
+		return p.NextCursorURLWithKeys(baseURL, p.config.CursorKey, p.config.LimitKey)
+	}
 	return p.NextCursorURLWithKeys(baseURL, "cursor", "limit")
+}
+
+// cursorStaleKeys returns the query keys a cursor link removes: those the
+// middleware reads a cursor from, and the page and offset keys. Without a
+// config they are the default keys.
+func (p *PageInfo) cursorStaleKeys() []string {
+	if p.config == nil {
+		return []string{ConfigDefault.CursorKey, ConfigDefault.PageKey, defaultOffsetKey}
+	}
+	keys := []string{p.config.CursorKey, p.config.PageKey, p.config.OffsetKey}
+	if p.config.CursorParam != "" {
+		keys = append(keys, p.config.CursorParam)
+	}
+	return keys
 }
 
 // buildPaginationURL sets the pagination parameters and preserves the rest of
