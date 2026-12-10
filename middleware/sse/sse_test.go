@@ -759,30 +759,48 @@ func Test_SSE_WriteTimeoutReplacesTheServerWriteTimeout(t *testing.T) {
 // nothing bounds its writes, so a body closed later is no write timeout.
 func Test_SSE_WriteTimeoutWithoutAConnection(t *testing.T) {
 	t.Parallel()
-	closeErr := make(chan error, 1)
-	app := fiber.New()
-	app.Get("/events", New(Config{
-		DisableHeartbeat: true,
-		WriteTimeout:     time.Millisecond,
-		Handler: func(_ fiber.Ctx, stream *Stream) error {
-			if err := stream.Comment("open"); err != nil {
-				return err
-			}
-			<-stream.Done()
-			return stream.Err()
+	for name, newRequest := range map[string]func() *fasthttp.RequestCtx{
+		"no connection": func() *fasthttp.RequestCtx {
+			fctx := &fasthttp.RequestCtx{}
+			fctx.Request.SetRequestURI("/events")
+			return fctx
 		},
-		OnClose: func(_ fiber.Ctx, err error) { closeErr <- err },
-	}))
+		// Init leaves a connection whose SetWriteDeadline panics.
+		"built with Init": func() *fasthttp.RequestCtx {
+			var req fasthttp.Request
+			req.SetRequestURI("/events")
+			fctx := &fasthttp.RequestCtx{}
+			fctx.Init(&req, nil, nil)
+			return fctx
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			closeErr := make(chan error, 1)
+			app := fiber.New()
+			app.Get("/events", New(Config{
+				DisableHeartbeat: true,
+				WriteTimeout:     time.Millisecond,
+				Handler: func(_ fiber.Ctx, stream *Stream) error {
+					if err := stream.Comment("open"); err != nil {
+						return err
+					}
+					<-stream.Done()
+					return stream.Err()
+				},
+				OnClose: func(_ fiber.Ctx, err error) { closeErr <- err },
+			}))
 
-	fctx := &fasthttp.RequestCtx{}
-	fctx.Request.SetRequestURI("/events")
-	app.Handler()(fctx)
-	n, err := fctx.Response.BodyStream().Read(make([]byte, 64))
-	require.NoError(t, err)
-	require.Positive(t, n)
-	time.Sleep(10 * time.Millisecond) // past the deadline the write would have had
-	require.NoError(t, fctx.Response.CloseBodyStream())
-	require.ErrorIs(t, apptest.Recv(t, closeErr, time.Second, "OnClose was not called"), errStreamClosed)
+			fctx := newRequest()
+			app.Handler()(fctx)
+			n, err := fctx.Response.BodyStream().Read(make([]byte, 64))
+			require.NoError(t, err)
+			require.Positive(t, n)
+			time.Sleep(10 * time.Millisecond) // past the deadline the write would have had
+			require.NoError(t, fctx.Response.CloseBodyStream())
+			require.ErrorIs(t, apptest.Recv(t, closeErr, time.Second, "OnClose was not called"), errStreamClosed)
+		})
+	}
 }
 
 // A client that leaves fails the next write at once: that is no write timeout, also

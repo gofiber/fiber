@@ -69,9 +69,11 @@ func New(config ...Config) fiber.Handler {
 		c.Abandon()
 
 		body := &streamBody{stream: stream, c: c, onDiscard: cfg.OnDiscard, done: make(chan struct{})}
-		if cfg.WriteTimeout > 0 {
+		// Only on a connection fasthttp's server serves, which numbers its requests from one:
+		// a deadline on the connection of a context built with Init panics.
+		if fctx := c.RequestCtx(); cfg.WriteTimeout > 0 && fctx.ConnRequestNum() > 0 {
 			body.base = time.Now()
-			body.fctx = c.RequestCtx()
+			body.fctx = fctx
 			body.writeTimeout = cfg.WriteTimeout
 		}
 		body.run = func() {
