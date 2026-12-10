@@ -28,7 +28,8 @@ var errStreamClosed = errors.New("sse: stream closed")
 // Config.WriteTimeout.
 var ErrWriteTimeout = errors.New("sse: write timed out")
 
-// ErrShutdown ends a stream that is open when its app shuts down, or that starts while it does.
+// ErrShutdown ends a stream that is open when its app or server shuts down, or that starts
+// while one does.
 var ErrShutdown = errors.New("sse: server is shutting down")
 
 // streamBody starts Handler on the first Read, once the middleware chain has returned. Close waits
@@ -73,13 +74,24 @@ func New(config ...Config) fiber.Handler {
 		c.Abandon()
 
 		shutdown := appShutdowns.of(c.App())
+		var serverShutdown <-chan struct{}
 		body := &streamBody{stream: stream, c: c, onDiscard: cfg.OnDiscard, done: make(chan struct{})}
 		// Only on a connection fasthttp's server serves, which numbers its requests from one:
-		// a deadline on the connection of a context built with Init panics.
-		if fctx := c.RequestCtx(); cfg.WriteTimeout > 0 && fctx.ConnRequestNum() > 0 {
-			body.base = time.Now()
-			body.fctx = fctx
-			body.writeTimeout = cfg.WriteTimeout
+		// a deadline on the connection of a context built with Init panics, and Done panics on
+		// a context that no server set up.
+		if fctx := c.RequestCtx(); fctx.ConnRequestNum() > 0 {
+			// fasthttp closes this channel when the shutdown of its server begins, after the
+			// pre-shutdown hooks of the app, so it also ends the first stream of an app that
+			// starts during those hooks, too late for the hook it adds. One already closed says
+			// nothing: fasthttp leaves it closed after a shutdown that gave up waiting.
+			if done := fctx.Done(); !isClosed(done) {
+				serverShutdown = done
+			}
+			if cfg.WriteTimeout > 0 {
+				body.base = time.Now()
+				body.fctx = fctx
+				body.writeTimeout = cfg.WriteTimeout
+			}
 		}
 		body.run = func() {
 			var streamErr error
@@ -112,7 +124,7 @@ func New(config ...Config) fiber.Handler {
 			}
 			// Only now, so that a client that connects while the app shuts down still gets the
 			// bytes above, the retry delay among them, before its stream ends.
-			stream.watchShutdown(shutdown.wait())
+			stream.watchShutdown(shutdown.wait(), serverShutdown)
 
 			if !cfg.DisableHeartbeat {
 				stopHeartbeat := stream.startHeartbeat(cfg.HeartbeatInterval)
@@ -351,25 +363,36 @@ func (s *Stream) abort() {
 }
 
 // watchShutdown ends the stream with ErrShutdown once its app begins to shut down, which
-// closes shutdown, so that a handler that watches Done returns and the shutdown, which waits
-// for every connection, can finish. A stream that starts while the app shuts down ends
-// before Handler runs.
-func (s *Stream) watchShutdown(shutdown <-chan struct{}) {
-	select {
-	case <-shutdown:
+// closes app, or its server does, which closes server, so that a handler that watches Done
+// returns and the shutdown, which waits for every connection, can finish. A stream that
+// starts while a shutdown runs ends before Handler runs.
+func (s *Stream) watchShutdown(app, server <-chan struct{}) {
+	if isClosed(app) || isClosed(server) {
 		s.end(ErrShutdown)
-	default:
-		go s.endOnShutdown(shutdown)
+		return
+	}
+	go s.endOnShutdown(app, server)
+}
+
+// endOnShutdown waits for app or server to be closed and ends the stream then. It returns
+// when the stream ends either way.
+func (s *Stream) endOnShutdown(app, server <-chan struct{}) {
+	select {
+	case <-app:
+		s.end(ErrShutdown)
+	case <-server:
+		s.end(ErrShutdown)
+	case <-s.done:
 	}
 }
 
-// endOnShutdown waits for shutdown to be closed and ends the stream then. It returns when
-// the stream ends either way.
-func (s *Stream) endOnShutdown(shutdown <-chan struct{}) {
+// isClosed reports whether ch is closed; a nil channel never is.
+func isClosed(ch <-chan struct{}) bool {
 	select {
-	case <-shutdown:
-		s.end(ErrShutdown)
-	case <-s.done:
+	case <-ch:
+		return true
+	default:
+		return false
 	}
 }
 

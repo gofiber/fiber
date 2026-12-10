@@ -1395,13 +1395,39 @@ func Test_SSE_ShutdownHooksAreRegisteredOncePerApp(t *testing.T) {
 	require.NoError(t, app.ShutdownWithTimeout(5*time.Second))
 }
 
+// The first stream of an app, which hooks the middleware into the app's shutdowns, can start
+// while a shutdown runs its pre-shutdown hooks, too late for that one to call the hook it
+// adds. The shutdown of the server, which follows those hooks, ends it all the same.
+func Test_SSE_FirstStreamDuringAShutdownEnds(t *testing.T) {
+	t.Parallel()
+	closeErr := make(chan error, 1)
+	app := fiber.New()
+	app.Get("/events", New(Config{
+		// Ends the stream once the client is gone, also when the shutdown does not.
+		HeartbeatInterval: 50 * time.Millisecond,
+		Handler: func(_ fiber.Ctx, stream *Stream) error {
+			<-stream.Done()
+			return stream.Err()
+		},
+		OnClose: func(_ fiber.Ctx, err error) { closeErr <- err },
+	}))
+
+	ln := apptest.Serve(t, app, fiber.ListenConfig{DisableStartupMessage: true})
+	app.Hooks().OnPreShutdown(func() error {
+		sseTestGet(t, ln)
+		return nil
+	})
+	require.NoError(t, app.ShutdownWithTimeout(5*time.Second), "the shutdown waited for the stream")
+	require.ErrorIs(t, apptest.Recv(t, closeErr, time.Second, "OnClose was not called"), ErrShutdown)
+}
+
 // The shutdown watcher of a stream returns once the stream ends, so it does not outlive it.
 func Test_SSE_ShutdownWatcherEndsWithTheStream(t *testing.T) {
 	t.Parallel()
 	stream, _ := sseTestStream(t)
 	returned := make(chan struct{})
 	go func() {
-		stream.endOnShutdown(make(chan struct{}))
+		stream.endOnShutdown(make(chan struct{}), make(chan struct{}))
 		close(returned)
 	}()
 	stream.closeStream()
