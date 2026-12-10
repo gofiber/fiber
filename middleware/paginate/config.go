@@ -73,8 +73,10 @@ type Config struct {
 	// make with HMAC-SHA256, and the middleware answers 400 to a cursor whose
 	// signature does not match, so a client can neither forge a cursor nor
 	// change the values in one. The values stay readable: a signed cursor is
-	// not encrypted. It must hold at least 32 bytes from a secure random
-	// source; changing it ends the cursors clients hold.
+	// not encrypted. Nor is it bound to a user or a route: it is valid wherever
+	// the same secret is used, so take the user's scope from the request. It
+	// must hold at least 32 bytes from a secure random source; changing it
+	// ends the cursors clients hold.
 	//
 	// Optional. Default: nil, which leaves cursors unsigned.
 	CursorSecret []byte

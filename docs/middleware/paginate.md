@@ -76,10 +76,11 @@ app.Get("/feed", func(c fiber.Ctx) error {
     if pageInfo.Cursor != "" {
         // Decode the cursor to get keyset values
         values := pageInfo.CursorValues()
-        // Use values["id"], values["created_at"], etc. for WHERE clause. The
-        // client can forge the cursor unless CursorSecret signs it: check each
-        // value's type, pass it as a bound query parameter, and take the user or
-        // tenant scope from the request's authentication, never from the cursor
+        // Use values["id"], values["created_at"], etc. for WHERE clause. Check
+        // each value's type, pass it as a bound query parameter, and take the
+        // user or tenant scope from the request's authentication, never from
+        // the cursor: a client can forge an unsigned cursor, and a signed one
+        // (CursorSecret) is valid for any user and on any route
     }
 
     // results is a slice of items from your database query
@@ -116,6 +117,8 @@ app.Use(paginate.New(paginate.Config{
     CursorSecret: cursorSecret, // at least 32 bytes from crypto/rand, kept out of the code
 }))
 ```
+
+A signature shows that the middleware made the cursor, not for whom or where: a signed cursor is valid for any user, with any sort or limit, and on any route whose middleware shares the secret. Keep checking each value, and take the user or tenant scope from the request's authentication, never from a cursor.
 
 A signed token is the unsigned one, a `.`, and the base64url of the signature, 44 characters longer, and the 2048-character limit counts all of it. The values are still readable, so leave out what a client must not see. Changing the secret ends the cursors clients hold: their next request with one is answered `400`. `New` panics for a secret shorter than 32 bytes, the size of a SHA-256 output.
 
@@ -333,7 +336,7 @@ An empty value, such as `?page=`, counts as absent, as an empty cursor does. A s
 - Sort fields are validated against `AllowedSorts`, and a field named more than once counts once, in the place and direction it was first given: `sort=name,-name,date` sorts by `name` ascending, then `date`
 - Cursor tokens exceeding 2048 characters are rejected with `400 Bad Request`
 - `SetNextCursor` returns an error if the encoded token would exceed 2048 characters, preventing the server from issuing cursors it would later reject
-- Invalid cursor tokens return `400 Bad Request` via Fiber's error handler. Without `CursorSecret` a client can write any cursor, so check each value's type and take the user or tenant scope from the request's authentication, never from a cursor
+- Invalid cursor tokens return `400 Bad Request` via Fiber's error handler. Check each cursor value's type and take the user or tenant scope from the request's authentication, never from a cursor: a client can write any unsigned cursor, and a signed one is valid for every user and on every route that shares the secret
 - If `DefaultSort` is not included in `AllowedSorts`, it falls back to the first allowed sort field
 - The `Link` header has no `next` link unless the handler set the total or `HasMore`, and its targets are references to the requested path on the same origin unless `LinkPrefix` names another, so neither the request's `Host` header nor the authority of its request line reaches them
 - URL helpers preserve filters and other query parameters unrelated to pagination. They read the base URL's query the way Fiber reads the request's, so a value holding `;` or a `%` that starts no escape is kept, encoded as `%3B` or `%25`; the parameters come out sorted by key
