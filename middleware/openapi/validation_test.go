@@ -216,3 +216,20 @@ func Test_OpenAPI_ValidatorFieldErrorsSearchesWrappedErrors(t *testing.T) {
 type stringsError []string
 
 func (e stringsError) Error() string { return strings.Join(e, ",") }
+
+func Test_OpenAPI_HandBuiltValidationError(t *testing.T) {
+	t.Parallel()
+	fields := []FieldError{{Field: "name", In: "body", Rule: "required", Detail: "is required"}}
+	handler := func(fiber.Ctx) error { return &ValidationError{Fields: fields} }
+
+	app := fiber.New()
+	app.Get("/", handler)
+	apptest.ExpectBody(t, app, "/", fiber.StatusBadRequest, "Bad request: the request failed validation")
+
+	app = fiber.New(fiber.Config{ErrorHandler: ProblemErrorHandler})
+	app.Get("/", handler)
+	require.JSONEq(t, `{"title":"Bad Request","status":400,"detail":"The request failed validation.",
+		"errors":[{"field":"name","in":"body","rule":"required","detail":"is required"}]}`,
+		apptest.Body(t, apptest.Expect(t, app, "/", fiber.StatusBadRequest)))
+	require.Len(t, (&ValidationError{}).Unwrap(), 1, "no validator error to unwrap")
+}

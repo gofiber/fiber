@@ -205,7 +205,12 @@ func Typed[Req, Res any](router fiber.Router, method, path string, handler func(
 
 	handlers := append(slices.Clone(cfg.middleware), wrapped)
 	doc := Doc(router.Add([]string{method}, path, handlers[0], handlers[1:]...))
-	documentTyped(doc, method, reflect.TypeFor[Req](), reflect.TypeFor[Res](), cfg.status, cfg.produces)
+	var consumes []string
+	if cfg.strict {
+		// A strict route answers 415 to anything but JSON, whatever Config.DefaultConsumes says.
+		consumes = []string{fiber.MIMEApplicationJSON}
+	}
+	documentTyped(doc, method, reflect.TypeFor[Req](), reflect.TypeFor[Res](), cfg.status, cfg.produces, consumes)
 	handlerName := funcName(handler)
 	doc.apply(func(op *Operation) {
 		op.negotiates, op.strictBody, op.handlerName = negotiates, cfg.strict, handlerName
@@ -369,8 +374,9 @@ func (e *typedEncoder) encode(c fiber.Ctx, res any) error {
 	}
 }
 
-// documentTyped documents a route from its request and response types.
-func documentTyped(route *RouteDoc, method string, req, res reflect.Type, status int, produces []string) {
+// documentTyped documents a route from its request and response types; consumes, when set, are the media types
+// of the request body, which are otherwise picked from its tags.
+func documentTyped(route *RouteDoc, method string, req, res reflect.Type, status int, produces, consumes []string) {
 	if reqType := derefType(req); reqType.Kind() == reflect.Struct {
 		model := reflect.New(reqType).Interface()
 		for _, location := range [...]ParamLocation{ParamInPath, ParamInQuery, ParamInHeader, ParamInCookie} {
@@ -383,7 +389,10 @@ func documentTyped(route *RouteDoc, method string, req, res reflect.Type, status
 			}
 		}
 		if hasBodyFields(reqType) && !isBodylessMethod(method) {
-			route.Accepts(model, bodyMediaTypes(reqType)...)
+			if consumes == nil {
+				consumes = bodyMediaTypes(reqType)
+			}
+			route.Accepts(model, consumes...)
 		}
 	}
 	if res == reflect.TypeFor[Empty]() {

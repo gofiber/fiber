@@ -380,3 +380,12 @@ func Test_OpenAPI_TypedStrictBodyStillBindsParameters(t *testing.T) {
 	resp := apptest.Expect(t, app, strictPost("/users/7?q=x", fiber.MIMEApplicationJSON, `{"name":"ann"}`), fiber.StatusOK)
 	require.JSONEq(t, `{"echo":"7xann"}`, apptest.Body(t, resp))
 }
+
+func Test_OpenAPI_TypedStrictBodyIsDocumentedAsJSON(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	Typed(app, fiber.MethodPost, "/users", func(_ fiber.Ctx, _ *plainBody) (*Empty, error) { return &Empty{}, nil }, WithStrictBody())
+	body := requireMap(t, modelOperation(t, modelSpec(t, app, Config{DefaultConsumes: fiber.MIMEApplicationXML}), "/users", "post")["requestBody"])
+	require.Equal(t, []string{fiber.MIMEApplicationJSON}, rfKeys(requireMap(t, body["content"])), "whatever DefaultConsumes says")
+	require.Equal(t, componentRef("plainBody_strict"), contentSchema(t, body))
+}

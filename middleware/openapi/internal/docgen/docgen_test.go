@@ -219,3 +219,24 @@ func Test_Docgen_Sentences(t *testing.T) {
 		require.Equal(t, tc.rest, rest, tc.text)
 	}
 }
+
+func Test_Docgen_DescriptionMarkdownWorksOutsideGodoc(t *testing.T) {
+	t.Parallel()
+	pkg, err := Parse(writePackage(t, `package app
+
+import "github.com/gofiber/fiber/v3"
+
+// Handle answers.
+//
+// # Details
+//
+// It serves a [net/http.Handler] and a [fiber.Ctx].
+func Handle(c fiber.Ctx) error { return nil }
+`), "example.com/app", "")
+	require.NoError(t, err)
+	require.Len(t, pkg.Docs, 1)
+	description := pkg.Docs[0].Description
+	require.NotContains(t, description, "{#", "no godoc heading anchor")
+	require.Contains(t, description, "Details")
+	require.Contains(t, description, "(https://pkg.go.dev/net/http#Handler)")
+}

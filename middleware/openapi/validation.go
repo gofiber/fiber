@@ -28,7 +28,7 @@ type FieldError struct {
 }
 
 // ValidationError is the error a typed route returns for a request that fails validation: a 400 that lists
-// each field that failed. It wraps the *fiber.Error the route answered with before, so an error handler that
+// each field that failed. A handler may return one of its own, such as &ValidationError{Fields: fields}. It wraps the *fiber.Error the route answered with before, so an error handler that
 // knows nothing of it, such as fiber's default one, answers the same 400 with the same message, and it wraps
 // the validator's own error, for errors.As.
 type ValidationError struct {
@@ -40,12 +40,23 @@ type ValidationError struct {
 
 // Error returns the message of the 400: "Bad request: " and the validator's message.
 func (e *ValidationError) Error() string {
-	return e.badRequest.Message
+	return e.fiberError().Message
 }
 
 // Unwrap returns the 400 *fiber.Error and the validator's error.
 func (e *ValidationError) Unwrap() []error {
-	return []error{e.badRequest, e.cause}
+	if e.cause == nil {
+		return []error{e.fiberError()}
+	}
+	return []error{e.fiberError(), e.cause}
+}
+
+// fiberError is the 400 the error stands for; one built by hand, without it, is a generic 400.
+func (e *ValidationError) fiberError() *fiber.Error {
+	if e.badRequest == nil {
+		return fiber.NewError(fiber.StatusBadRequest, "Bad request: the request failed validation")
+	}
+	return e.badRequest
 }
 
 // validatorFieldError is the part of a field error of github.com/go-playground/validator, read without

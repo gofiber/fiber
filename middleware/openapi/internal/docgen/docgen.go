@@ -227,7 +227,8 @@ func parseDoc(fn *ast.FuncDecl) (Doc, error) {
 	summary, rest := firstSentence(text)
 	doc.Summary = withoutName(summary, fn.Name.Name)
 	if rest = strings.TrimSpace(rest); rest != "" {
-		var printer comment.Printer
+		// Headings get no anchor and doc links point at pkg.go.dev: the description is read outside godoc.
+		printer := comment.Printer{HeadingID: func(*comment.Heading) string { return "" }, DocLinkBaseURL: "https://pkg.go.dev"}
 		var p comment.Parser
 		doc.Description = strings.TrimSpace(string(printer.Markdown(p.Parse(rest))))
 	}
