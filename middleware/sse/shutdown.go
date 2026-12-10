@@ -1,7 +1,9 @@
 package sse
 
 import (
+	"runtime"
 	"sync"
+	"weak"
 
 	"github.com/gofiber/fiber/v3"
 )
@@ -54,28 +56,34 @@ func (s *shutdownSignal) wait() <-chan struct{} {
 	return s.done
 }
 
-// shutdownSignals holds the signal of each app a handler serves: one, unless the handler is
-// registered on several apps. A handler keeps its own, so no app outlives its handlers here.
+// shutdownSignals holds the signal of each app that has served a stream. Every handler of an
+// app shares it, so one that is built for each request does not hook into the app each time.
+// The keys are weak: the registry keeps no app alive, and an app that is collected takes its
+// entry along.
 type shutdownSignals struct {
-	byApp map[*fiber.App]*shutdownSignal
+	byApp map[weak.Pointer[fiber.App]]*shutdownSignal
 	mu    sync.Mutex
 }
+
+// appShutdowns is the registry the handlers of this package share.
+var appShutdowns shutdownSignals
 
 // of returns the signal of app, the one that serves the request, also for a route of a
 // mounted app. The first call for an app registers the hooks that feed the signal, which so
 // run after the shutdown hooks the app had by then.
 func (s *shutdownSignals) of(app *fiber.App) *shutdownSignal {
+	key := weak.Make(app)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if signal, ok := s.byApp[app]; ok {
+	if signal, ok := s.byApp[key]; ok {
 		return signal
 	}
 
 	signal := newShutdownSignal()
 	if s.byApp == nil {
-		s.byApp = make(map[*fiber.App]*shutdownSignal, 1)
+		s.byApp = make(map[weak.Pointer[fiber.App]]*shutdownSignal)
 	}
-	s.byApp[app] = signal
+	s.byApp[key] = signal
 	hooks := app.Hooks()
 	hooks.OnPreShutdown(func() error {
 		signal.begin()
@@ -85,5 +93,13 @@ func (s *shutdownSignals) of(app *fiber.App) *shutdownSignal {
 		signal.finish()
 		return nil
 	})
+	runtime.AddCleanup(app, s.forget, key)
 	return signal
+}
+
+// forget drops the entry of an app that has been collected.
+func (s *shutdownSignals) forget(key weak.Pointer[fiber.App]) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.byApp, key)
 }

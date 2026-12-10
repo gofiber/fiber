@@ -60,9 +60,6 @@ func New(config ...Config) fiber.Handler {
 		panic("sse: Handler must not be nil")
 	}
 
-	// What tells the streams of the handler that their app is shutting down.
-	var shutdowns shutdownSignals
-
 	return func(c fiber.Ctx) error {
 		c.Set(fiber.HeaderContentType, fiber.MIMETextEventStream)
 		c.Set(fiber.HeaderCacheControl, "no-cache")
@@ -75,7 +72,7 @@ func New(config ...Config) fiber.Handler {
 
 		c.Abandon()
 
-		shutdown := shutdowns.of(c.App())
+		shutdown := appShutdowns.of(c.App())
 		body := &streamBody{stream: stream, c: c, onDiscard: cfg.OnDiscard, done: make(chan struct{})}
 		// Only on a connection fasthttp's server serves, which numbers its requests from one:
 		// a deadline on the connection of a context built with Init panics.

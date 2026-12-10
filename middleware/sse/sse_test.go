@@ -15,11 +15,13 @@ import (
 	"net/http/httptest"
 	"net/textproto"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"weak"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/apptest"
@@ -1222,6 +1224,34 @@ func Test_SSE_ShutdownSignal(t *testing.T) {
 	}
 }
 
+// Test_SSE_ShutdownSignals covers the registry of the signals: one for each app, whichever
+// handler asks, and none for an app that has been collected, which the registry must not
+// keep alive.
+func Test_SSE_ShutdownSignals(t *testing.T) {
+	t.Parallel()
+	var signals shutdownSignals
+	app, other := fiber.New(), fiber.New()
+	signal := signals.of(app)
+	require.Same(t, signal, signals.of(app))
+	require.NotSame(t, signal, signals.of(other))
+
+	collected := func() weak.Pointer[fiber.App] {
+		gone := fiber.New()
+		signals.of(gone)
+		require.Len(t, signals.byApp, 3)
+		return weak.Make(gone)
+	}()
+	require.Eventually(t, func() bool {
+		runtime.GC()
+		signals.mu.Lock()
+		defer signals.mu.Unlock()
+		_, kept := signals.byApp[collected]
+		return !kept
+	}, 5*time.Second, 10*time.Millisecond, "the registry kept the entry of an app that was collected")
+	runtime.KeepAlive(app)
+	runtime.KeepAlive(other)
+}
+
 // sseTestGet sends GET /events on a new connection to ln and returns the response once its
 // header has arrived, which a stream sends with its first bytes.
 func sseTestGet(t *testing.T, ln *fasthttputil.InmemoryListener) *http.Response {
@@ -1323,6 +1353,35 @@ func Test_SSE_StreamStartedDuringShutdownEndsAtOnce(t *testing.T) {
 	for range 2 {
 		require.ErrorIs(t, apptest.Recv(t, closeErr, time.Second, "OnClose was not called"), ErrShutdown)
 	}
+}
+
+// The middleware hooks into the shutdown of an app once, with the first stream of the app,
+// also when every request builds a handler of its own: the streams of all of them end
+// together, before a hook the app registered since.
+func Test_SSE_ShutdownHooksAreRegisteredOncePerApp(t *testing.T) {
+	t.Parallel()
+	closeErr := make(chan error, 2)
+	cfg := Config{
+		DisableHeartbeat: true,
+		Handler: func(_ fiber.Ctx, stream *Stream) error {
+			<-stream.Done()
+			return stream.Err()
+		},
+		OnClose: func(_ fiber.Ctx, err error) { closeErr <- err },
+	}
+	app := fiber.New()
+	app.Get("/events", func(c fiber.Ctx) error { return New(cfg)(c) })
+
+	ln := apptest.Serve(t, app, fiber.ListenConfig{DisableStartupMessage: true})
+	sseTestGet(t, ln)
+	app.Hooks().OnPreShutdown(func() error {
+		for range 2 {
+			require.ErrorIs(t, apptest.Recv(t, closeErr, time.Second, "a stream was still open"), ErrShutdown)
+		}
+		return nil
+	})
+	sseTestGet(t, ln) // its handler is new, and must not hook in after the hook above
+	require.NoError(t, app.ShutdownWithTimeout(5*time.Second))
 }
 
 // The shutdown watcher of a stream returns once the stream ends, so it does not outlive it.
