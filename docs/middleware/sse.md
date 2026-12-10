@@ -146,7 +146,7 @@ type Event struct {
 | Name  | `string`        | Sets the `event` field, trimmed and omitted like `ID`.                                                                                                                                                                            |
 | Retry | `time.Duration` | Sets the `retry` field for this event. Values less than or equal to zero are omitted.                                                                                                                                             |
 
-`ID` and `Name` must not contain a carriage return or line feed. `Stream.Event` returns an error instead of writing a value that could start a new field.
+`ID` and `Name` must not contain a carriage return or line feed, which would start a new field. `ID` must also be valid UTF-8 without a NUL character: a client ignores an `id` field that holds NUL and decodes the stream as UTF-8, so neither would come back in `Last-Event-ID` as it was written. `Stream.Event` returns an error instead of writing such a value. Write `Name` and string or byte `Data` as UTF-8 too, as the client replaces invalid bytes with U+FFFD.
 Keep `[]byte` and `json.RawMessage` payloads unchanged until `Stream.Event` returns.
 
 ## Stream

@@ -2363,6 +2363,9 @@ the place of the server's `WriteTimeout`, which bounds the whole response.
 A shutdown of the app ends every open stream with `sse.ErrShutdown`, so a handler that watches `Done` or `Context()`
 returns, and the shutdown, which waits for every connection to close, no longer waits for the clients to leave.
 
+`Stream.Event` rejects an `ID` that would not come back in `Last-Event-ID` as it was written, one that holds a NUL
+character, which a client ignores, or that is not UTF-8.
+
 ### Timeout
 
 The timeout middleware is now configurable. A new `Config` struct allows customizing the timeout duration, defining a handler that runs when a timeout occurs, and specifying errors to treat as timeouts. The `New` function now accepts a `Config` value instead of a duration.

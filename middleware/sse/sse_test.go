@@ -131,6 +131,9 @@ func Test_SSE_EventFrames(t *testing.T) {
 		// panicStringer.String panics: a typed nil must be JSON encoded, never stringified.
 		{name: "JSON encodes typed nil stringer", event: Event{Data: (*panicStringer)(nil)}, want: "data: null\n\n"},
 		{name: "omits data for untyped nil", event: Event{ID: "42"}, want: "id: 42\n\n"},
+		// Only an id must not hold NUL: a client keeps it in an event name or the data.
+		{name: "keeps NUL in name and data", event: Event{Name: "a\x00b", Data: "c\x00d"}, want: "event: a\x00b\ndata: c\x00d\n\n"},
+		{name: "writes UTF-8 id", event: Event{ID: "évé-1", Data: "x"}, want: "id: évé-1\ndata: x\n\n"},
 		{name: "writes raw JSON data", event: Event{Data: json.RawMessage(`{"hello":"world"}`)}, want: "data: {\"hello\":\"world\"}\n\n"},
 		{name: "writes byte slice data", event: Event{Data: []byte("hello\nworld")}, want: "data: hello\ndata: world\n\n"},
 		{name: "writes typed nil byte slice", event: Event{Data: []byte(nil)}, want: "data: \n\n"},
@@ -235,17 +238,22 @@ func Test_SSE_EventAllocations(t *testing.T) {
 func Test_SSE_EventRejectsFieldInjection(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
+		want  error
 		name  string
 		event Event
 	}{
-		{name: "invalid id", event: Event{ID: "42\nretry: 1", Data: "ignored"}},
-		{name: "invalid name", event: Event{ID: "42", Name: "update\rretry: 1", Data: "ignored"}},
+		{name: "invalid id", event: Event{ID: "42\nretry: 1", Data: "ignored"}, want: errInvalidField},
+		{name: "invalid name", event: Event{ID: "42", Name: "update\rretry: 1", Data: "ignored"}, want: errInvalidField},
+		// A client ignores an id that holds NUL, and decodes one that is not UTF-8 into
+		// another, so neither comes back in Last-Event-ID as it was written.
+		{name: "id with NUL", event: Event{ID: "4\x002", Data: "ignored"}, want: errInvalidID},
+		{name: "id not UTF-8", event: Event{ID: "42\xff", Data: "ignored"}, want: errInvalidID},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			var buf bytes.Buffer
 			w := bufio.NewWriter(&buf)
-			require.ErrorIs(t, writeEvent(w, tc.event), errInvalidField)
+			require.ErrorIs(t, writeEvent(w, tc.event), tc.want)
 			require.NoError(t, w.Flush())
 			require.Empty(t, buf.String())
 		})

@@ -7,12 +7,18 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gofiber/utils/v2"
 	"github.com/gofiber/utils/v2/simd"
 )
 
-var errInvalidField = errors.New("field must not contain CR or LF")
+var (
+	errInvalidField = errors.New("field must not contain CR or LF")
+	// errInvalidID marks an id that would not come back in Last-Event-ID as it was written: a
+	// client ignores an id field that holds NUL and decodes the stream as UTF-8.
+	errInvalidID = errors.New("field must be UTF-8 without NUL")
+)
 
 // Event defines a single Server-Sent Event frame.
 type Event struct {
@@ -43,6 +49,9 @@ func writeEvent(w *bufio.Writer, event Event, jsonMarshal ...utils.JSONMarshal) 
 		id, err = sanitizeField(id)
 		if err != nil {
 			return fmt.Errorf("sse: invalid id: %w", err)
+		}
+		if strings.IndexByte(id, 0) >= 0 || !utf8.ValidString(id) {
+			return fmt.Errorf("sse: invalid id: %w", errInvalidID)
 		}
 	}
 	if name != "" {
