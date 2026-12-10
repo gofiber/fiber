@@ -176,10 +176,10 @@ func Test_statusHasNoBody(t *testing.T) {
 
 func Test_handlerSummary_Guards(t *testing.T) {
 	t.Parallel()
-	require.Empty(t, handlerSummary(nil))
-	require.Empty(t, handlerSummary([]fiber.Handler{}))
-	require.Empty(t, handlerSummary([]fiber.Handler{listUsers, nil}))
-	require.Equal(t, "List users", handlerSummary([]fiber.Handler{passThrough, listUsers}))
+	require.Empty(t, summaryFromFuncName(lastHandlerName(nil)))
+	require.Empty(t, summaryFromFuncName(lastHandlerName([]fiber.Handler{})))
+	require.Empty(t, summaryFromFuncName(lastHandlerName([]fiber.Handler{listUsers, nil})))
+	require.Equal(t, "List users", summaryFromFuncName(lastHandlerName([]fiber.Handler{passThrough, listUsers})))
 }
 
 func Test_isVersionSegment(t *testing.T) {

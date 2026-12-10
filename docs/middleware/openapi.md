@@ -25,6 +25,8 @@ func WithProduces(mediaTypes ...string) TypedOption
 func WithRequestTransform[Req any](transform func(c fiber.Ctx, req *Req) error) TypedOption
 func WithResponseTransform[Res any](transform func(c fiber.Ctx, res *Res) error) TypedOption
 func ProblemErrorHandler(c fiber.Ctx, err error) error
+func RegisterHandlerDocs(docs map[string]HandlerDoc)
+func HandlerDocOf(name string) (HandlerDoc, bool)
 func WithErrors(statuses ...int) TypedOption
 func WithStrictBody() TypedOption
 func WithErrorsFrom(errs ...error) TypedOption
@@ -892,6 +894,56 @@ the fields named by the validator's `Field` (its struct field name, or the name
 a tag name function gives it) and no `in`. The `Problem` schema documents
 `errors`.
 
+### Doc comments
+
+The `openapidoc` generator reads the doc comments of a package's handlers at
+build time and writes a file that registers them, so routes are documented from
+the comments you already write, and nothing reads source files at runtime (a
+binary in a distroless image works the same):
+
+```go
+//go:generate go run github.com/gofiber/fiber/v3/middleware/openapi/cmd/openapidoc
+
+// ListPets returns every pet in the shop.
+//
+// The list is sorted by name.
+//
+//openapi:tags pets
+func ListPets(c fiber.Ctx) error { … }
+
+// GetPet returns one pet.
+//
+// Deprecated: list the pets with ListPets instead.
+//
+//openapi:id fetchPet
+func GetPet(c fiber.Ctx) error { … }
+```
+
+`go generate` writes `openapi_docs_gen.go` beside them, whose `init` calls
+`openapi.RegisterHandlerDocs`. Commit it, and run `openapidoc -check` in CI to
+fail when it is out of date (`-o` names another file).
+
+From each documented function shaped like a handler, `func(fiber.Ctx) error` or a
+[typed](#typed-routes) `func(fiber.Ctx, *Req) (*Res, error)`, methods included:
+
+- the first sentence, without the function's leading name and final period, is
+  the summary (`Returns every pet in the shop`);
+- the rest of the comment, as Markdown, is the description;
+- a `Deprecated:` paragraph, Go's own convention, marks the operation deprecated;
+- an `//openapi:id` directive sets the `operationId`, and `//openapi:tags` the
+  tags (comma-separated). Go leaves directive lines out of the doc text, and the
+  generator fails on an `//openapi:` directive it does not know.
+
+A route takes from its handler's documentation what it does not set itself: the
+summary and description (before a summary derived from the handler's name), the
+`operationId` (before the route's `Name`), the tags (before group tags and
+`Defaults`) and the deprecated flag. A typed route is documented from the handler
+passed to `Typed`, other routes from their last handler. The documentation is
+found by the handler's runtime name, so a method value (`server.GetPet`) and an
+instantiated generic function work too; a closure has no doc comment.
+`DisableHandlerSummaries` does not turn this off, as a doc comment is not a Go
+name. `openapi.HandlerDocOf(name)` returns what is registered for a runtime name.
+
 ### Operation id, callbacks and servers
 
 `OperationID` sets the `operationId` of a route, which otherwise comes from its
@@ -1192,8 +1244,11 @@ Anything a route sets explicitly wins over what is described here.
 
 - **Responses**: a route that declares none gets `200 OK`, or `204 No Content`
   for `DELETE`. Declaring any response turns this off.
-- **Summary**: derived from the handler's function name, so `listUsers` becomes
-  `List users` and `(*Server).GetUserByID` becomes `Get user by ID`. A closure
+- **Summary**: the first sentence of the handler's doc comment, with the
+  [`openapidoc` generator](#doc-comments), or else derived from the handler's
+  function name, so `listUsers` becomes `List users` and
+  `(*Server).GetUserByID` becomes `Get user by ID`. A typed route uses the
+  handler passed to `Typed`. A closure
   falls back to `"METHOD /path"`. This puts Go function names in a public
   document; set `DisableHandlerSummaries` if they are internal.
 - **Tags**: taken from the enclosing group: the last segment of its name

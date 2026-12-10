@@ -1,8 +1,6 @@
 package openapi
 
 import (
-	"reflect"
-	"runtime"
 	"slices"
 	"strings"
 	"unicode"
@@ -65,19 +63,12 @@ func isVersionSegment(segment string) bool {
 	return true
 }
 
-func handlerSummary(handlers []fiber.Handler) string {
+// lastHandlerName is the runtime name of the last of handlers, the one a route is documented from; "" for none.
+func lastHandlerName(handlers []fiber.Handler) string {
 	if len(handlers) == 0 {
 		return ""
 	}
-	handler := handlers[len(handlers)-1]
-	if handler == nil {
-		return ""
-	}
-	fn := runtime.FuncForPC(reflect.ValueOf(handler).Pointer())
-	if fn == nil {
-		return ""
-	}
-	return summaryFromFuncName(fn.Name())
+	return funcName(handlers[len(handlers)-1])
 }
 
 // stripTypeArguments removes bracketed type-argument lists from a runtime function name.
@@ -290,6 +281,8 @@ type routeFacts struct {
 func resolveRoute(r *fiber.Route, covering []coveringMiddleware, policy *routePolicy) routeFacts {
 	// A private copy: what the generator derives from it must not reach the Operation every route copy shares.
 	doc := cloneOperation(r.Annotation(operationAnnotation{}))
+	handler := routeHandlerName(r, doc)
+	applyHandlerDoc(doc, handler)
 	facts := routeFacts{
 		doc:         doc,
 		summary:     doc.Summary,
@@ -301,7 +294,7 @@ func resolveRoute(r *fiber.Route, covering []coveringMiddleware, policy *routePo
 			len(doc.Parameters) > 0,
 	}
 	if facts.summary == "" && policy.handlerSummaries {
-		facts.summary = handlerSummary(r.InnerHandlers())
+		facts.summary = summaryFromFuncName(handler)
 	}
 	if len(facts.tags) == 0 && policy.groupTags {
 		if tag := groupTag(r); tag != "" {

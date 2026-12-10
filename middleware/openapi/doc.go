@@ -725,6 +725,8 @@ type Operation struct {
 	Description string
 	Consumes    string
 	Produces    string
+	// handlerName is the runtime name of the handler Typed was given, which the route is documented from.
+	handlerName string
 	Parameters  []RouteParameter
 	// ParameterModels are structs expanded into parameters when the spec is built.
 	ParameterModels []RouteParameterModel

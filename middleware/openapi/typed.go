@@ -206,9 +206,10 @@ func Typed[Req, Res any](router fiber.Router, method, path string, handler func(
 	handlers := append(slices.Clone(cfg.middleware), wrapped)
 	doc := Doc(router.Add([]string{method}, path, handlers[0], handlers[1:]...))
 	documentTyped(doc, method, reflect.TypeFor[Req](), reflect.TypeFor[Res](), cfg.status, cfg.produces)
-	if negotiates || cfg.strict {
-		doc.apply(func(op *Operation) { op.negotiates, op.strictBody = negotiates, cfg.strict })
-	}
+	handlerName := funcName(handler)
+	doc.apply(func(op *Operation) {
+		op.negotiates, op.strictBody, op.handlerName = negotiates, cfg.strict, handlerName
+	})
 	if len(cfg.errors) > 0 {
 		doc.apply(docAddErrors(cfg.errors))
 	}
