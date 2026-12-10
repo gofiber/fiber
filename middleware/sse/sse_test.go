@@ -388,6 +388,8 @@ func Test_SSE_ConnectionHeaderFollowsTheConnection(t *testing.T) {
 	}{
 		{name: "HTTP/1.1", request: "GET /events HTTP/1.1\r\nHost: x\r\n\r\n"},
 		{name: "HTTP/1.1 close", request: "GET /events HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", want: []string{"close"}},
+		// fasthttp frames the stream chunked for these two as well, which RFC 9112, Section 6.1
+		// rules out for an HTTP/1.0 request: a deviation the middleware cannot undo, named in the docs.
 		{name: "HTTP/1.0", request: "GET /events HTTP/1.0\r\n\r\n", want: []string{"close"}},
 		{name: "HTTP/1.0 keep-alive", request: "GET /events HTTP/1.0\r\nConnection: keep-alive\r\n\r\n", want: []string{"keep-alive"}},
 	} {
