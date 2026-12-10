@@ -112,13 +112,12 @@ func New(config ...Config) fiber.Handler {
 			// at once: the client then knows the stream is open (EventSource fires open) before
 			// Handler has an event to send, and the header goes out in a write that WriteTimeout
 			// bounds. Without a retry field to send, a comment does it, which a client ignores.
+			// A write that fails ends the stream, and Handler still runs, so that OnClose never
+			// does without it: Done and its own first write tell it.
 			if cfg.Retry > 0 {
-				streamErr = stream.Retry(cfg.Retry)
+				stream.Retry(cfg.Retry) //nolint:errcheck // the stream keeps the error for Handler and OnClose
 			} else {
-				streamErr = stream.Comment("")
-			}
-			if streamErr != nil {
-				return
+				stream.Comment("") //nolint:errcheck // the stream keeps the error for Handler and OnClose
 			}
 
 			if !cfg.DisableHeartbeat {

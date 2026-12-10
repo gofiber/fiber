@@ -1186,6 +1186,42 @@ func Test_SSE_ShutdownWatcherEndsWithTheStream(t *testing.T) {
 	require.NoError(t, stream.Err())
 }
 
+// A stream whose first write fails still runs Handler, which finds it ended: OnClose, which
+// gets the error, never runs for a stream Handler did not see.
+func Test_SSE_HandlerRunsWhenTheFirstWriteFails(t *testing.T) {
+	t.Parallel()
+	for name, retry := range map[string]time.Duration{"comment": 0, "retry field": time.Second} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			writeErr := errors.New("write failed")
+			handlerErr, closeErr := make(chan error, 1), make(chan error, 1)
+			app := fiber.New()
+			app.Get("/events", New(Config{
+				Retry:            retry,
+				DisableHeartbeat: true,
+				Handler: func(_ fiber.Ctx, stream *Stream) error {
+					handlerErr <- stream.Err()
+					return nil
+				},
+				OnClose: func(_ fiber.Ctx, err error) { closeErr <- err },
+			}))
+
+			fctx := &fasthttp.RequestCtx{}
+			fctx.Request.SetRequestURI("/events")
+			app.Handler()(fctx)
+			body, ok := fctx.Response.BodyStream().(*streamBody)
+			require.True(t, ok)
+			body.stream.end(writeErr) // the state a failed write leaves, which fails the first one
+			n, err := body.Read(make([]byte, 64))
+			require.ErrorIs(t, err, io.EOF)
+			require.Zero(t, n)
+			require.NoError(t, fctx.Response.CloseBodyStream())
+			require.ErrorIs(t, apptest.Recv(t, handlerErr, time.Second, "Handler did not run"), writeErr)
+			require.ErrorIs(t, apptest.Recv(t, closeErr, time.Second, "OnClose was not called"), writeErr)
+		})
+	}
+}
+
 func Test_SSE_HandlerErrorCallsOnClose(t *testing.T) {
 	t.Parallel()
 	handlerErr := errors.New("boom")
