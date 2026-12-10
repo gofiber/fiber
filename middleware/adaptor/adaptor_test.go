@@ -2426,9 +2426,15 @@ func (r *trailerSettingReader) Read(p []byte) (int, error) {
 // Test_FiberApp_Trailers pins that the trailer fields of a response reach the client behind net/http as they do from
 // Fiber's own server: after the body, once, and not in the header block, whether a Fiber handler set them on a
 // stream or a body, before or as it ended, or a net/http handler the app adapts announced them or added them under
-// http.TrailerPrefix. fasthttp keeps their values apart from the header fields, and the bridge handed on none.
+// http.TrailerPrefix. Trailer fields follow a chunked body, which HTTP/1.0 has none of, and a Content-Length leaves
+// HTTP/1.1 no chunks to write: there a body the response holds whole goes out without the length a handler set for
+// it, while a stream keeps its length, as on Fiber's own server, at the price of its trailer fields, and so do a HEAD
+// request and HTTP/2, which carries both.
 func Test_FiberApp_Trailers(t *testing.T) {
 	t.Parallel()
+	// More than net/http holds back of a response, so that it gives the response no length of its own.
+	large := strings.Repeat("data", 4<<10)
+	size := strconv.Itoa(len(large))
 	app := fiber.New()
 	announce := func(c fiber.Ctx, names string) *fasthttp.ResponseHeader {
 		h := &c.Response().Header
@@ -2469,88 +2475,18 @@ func Test_FiberApp_Trailers(t *testing.T) {
 	app.Get("/bare", HTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set(http.TrailerPrefix+"X-Checksum", "bare")
 	}))
-
-	h1 := httptest.NewServer(FiberApp(app))
-	t.Cleanup(h1.Close)
-	h2 := httptest.NewUnstartedServer(FiberApp(app))
-	h2.EnableHTTP2 = true
-	h2.StartTLS()
-	t.Cleanup(h2.Close)
-	behind := func(srv *httptest.Server, major int) func(*testing.T, string) *http.Response {
-		return func(t *testing.T, path string) *http.Response {
-			t.Helper()
-			resp, err := srv.Client().Get(srv.URL + path)
-			require.NoError(t, err)
-			require.Equal(t, major, resp.ProtoMajor)
-			return resp
-		}
-	}
-	transports := map[string]func(*testing.T, string) *http.Response{
-		"HTTP/1.1": behind(h1, 1),
-		"HTTP/2":   behind(h2, 2),
-		"a recorder": func(_ *testing.T, path string) *http.Response {
-			return adaptorTestServe(FiberApp(app), apptest.Req(http.MethodGet, path)).Result()
-		},
-	}
-	type fields = map[string][]string
-	checksum := func(value string) fields { return fields{"X-Checksum": {value}} }
-	for name, tc := range map[string]struct {
-		want fields
-		path string
-		body string
-	}{
-		"a stream, set as it ends":        {path: "/eof", body: "data", want: checksum("eof")},
-		"a stream, set before it":         {path: "/early", body: "data", want: checksum("early")},
-		"a body":                          {path: "/body", body: "data", want: checksum("body")},
-		"an adapted handler, announced":   {path: "/announced", body: "data", want: checksum("announced")},
-		"an adapted handler, unannounced": {path: "/prefixed", body: "data", want: checksum("prefixed")},
-		"an adapted handler without body": {path: "/bare", want: checksum("bare")},
-		"several, one of them never given": {
-			path: "/several", body: "data", want: fields{"X-One": {"1a", "1b"}, "X-Two": {"2"}, "X-Unset": nil},
-		},
-	} {
-		for transport, get := range transports {
-			t.Run(name+", "+transport, func(t *testing.T) {
-				t.Parallel()
-				resp := get(t, tc.path)
-				require.Equal(t, tc.body, apptest.Body(t, resp))
-				for field, want := range tc.want {
-					require.Empty(t, resp.Header.Values(field), "the trailer field is in the header block")
-					require.Equal(t, want, resp.Trailer.Values(field))
-				}
-			})
-		}
-	}
-}
-
-// Test_FiberApp_TrailersOrContentLength pins which of the two frames a response that has both, as Fiber's own server
-// decides it. Trailer fields follow a chunked body, and a Content-Length leaves HTTP/1.1 no chunks to write: there a
-// body the response holds whole goes out without the length a handler set for it. The length stays wherever no chunk
-// is written: for a stream, whose length Fiber's server keeps as well, at the price of its trailer fields; for
-// HTTP/1.0 and for a HEAD request; and over HTTP/2, which carries both.
-func Test_FiberApp_TrailersOrContentLength(t *testing.T) {
-	t.Parallel()
-	// More than net/http holds back of a response, so that it gives the response no length of its own.
-	body := strings.Repeat("data", 4<<10)
-	size := strconv.Itoa(len(body))
-	app := fiber.New()
-	announce := func(c fiber.Ctx, value string) {
-		h := &c.Response().Header
-		require.NoError(t, h.SetTrailer("X-Checksum"))
-		h.Set("X-Checksum", value)
-	}
-	app.Get("/body", func(c fiber.Ctx) error {
-		announce(c, "body")
+	app.Get("/sized", func(c fiber.Ctx) error {
+		announce(c, "X-Checksum").Set("X-Checksum", "sized")
 		c.Set(fiber.HeaderContentLength, size)
-		return c.SendString(body)
+		return c.SendString(large)
 	})
-	app.Get("/stream", func(c fiber.Ctx) error {
-		announce(c, "stream")
-		return c.SendStream(strings.NewReader(body), len(body))
+	app.Get("/sized-stream", func(c fiber.Ctx) error {
+		announce(c, "X-Checksum").Set("X-Checksum", "sized stream")
+		return c.SendStream(strings.NewReader(large), len(large))
 	})
 	app.Get("/plain", func(c fiber.Ctx) error {
 		c.Set(fiber.HeaderContentLength, size)
-		return c.SendString(body)
+		return c.SendString(large)
 	})
 
 	h1 := httptest.NewServer(FiberApp(app))
@@ -2589,41 +2525,63 @@ func Test_FiberApp_TrailersOrContentLength(t *testing.T) {
 			return adaptorTestServe(FiberApp(app), apptest.Req(method, path)).Result()
 		},
 	}
+	type fields = map[string][]string
+	checksum := func(value string) fields { return fields{"X-Checksum": {value}} }
+	everywhereButHTTP10 := []string{http11, http2, recorder}
 	for name, tc := range map[string]struct {
-		method, path string
-		checksum     string   // the trailer field of a response whose body and trailer fields are looked at
-		chunked      []string // the transports on which the response goes without its length
-		trailers     []string // the transports on which its trailer field arrives
+		want         fields   // the trailer fields, on the transports that carry them
+		method, path string   // a GET unless method says otherwise
+		body         string   // what a GET reads
+		length       string   // the Content-Length a handler set, if any
+		trailers     []string // the transports that carry the trailer fields: all but HTTP/1.0 unless set
+		chunked      []string // the transports on which the length a handler set is left out
 	}{
-		"a body": {
-			method: http.MethodGet, path: "/body", checksum: "body",
-			chunked: []string{http11, recorder}, trailers: []string{http11, http2, recorder},
+		"a stream, set as it ends":        {path: "/eof", body: "data", want: checksum("eof")},
+		"a stream, set before it":         {path: "/early", body: "data", want: checksum("early")},
+		"a body":                          {path: "/body", body: "data", want: checksum("body")},
+		"an adapted handler, announced":   {path: "/announced", body: "data", want: checksum("announced")},
+		"an adapted handler, unannounced": {path: "/prefixed", body: "data", want: checksum("prefixed")},
+		"an adapted handler without body": {path: "/bare", want: checksum("bare")},
+		"several, one of them never given": {
+			path: "/several", body: "data", want: fields{"X-One": {"1a", "1b"}, "X-Two": {"2"}, "X-Unset": nil},
 		},
-		"a stream": {
-			method: http.MethodGet, path: "/stream", checksum: "stream", trailers: []string{http2, recorder},
+		"a body with a length": {
+			path: "/sized", body: large, length: size, want: checksum("sized"), chunked: []string{http11, recorder},
 		},
-		"a body, for HEAD":    {method: http.MethodHead, path: "/body"},
-		"a body, no trailers": {method: http.MethodGet, path: "/plain"},
+		"a stream with a length": {
+			path: "/sized-stream", body: large, length: size, want: checksum("sized stream"),
+			trailers: []string{http2, recorder},
+		},
+		"a body with a length, for HEAD":    {method: http.MethodHead, path: "/sized", length: size},
+		"a body with a length, no trailers": {path: "/plain", body: large, length: size},
 	} {
 		for transport, send := range transports {
 			t.Run(name+", "+transport, func(t *testing.T) {
 				t.Parallel()
-				resp := send(t, tc.method, tc.path)
+				resp := send(t, cmp.Or(tc.method, http.MethodGet), tc.path)
 				got := apptest.Body(t, resp)
-				length := size
-				if slices.Contains(tc.chunked, transport) {
-					length = ""
+				if tc.method == "" {
+					require.Equal(t, tc.body, got)
 				}
-				require.Equal(t, length, resp.Header.Get(fiber.HeaderContentLength))
-				if tc.checksum == "" {
-					return
+				if tc.length != "" {
+					length := tc.length
+					if slices.Contains(tc.chunked, transport) {
+						length = ""
+					}
+					require.Equal(t, length, resp.Header.Get(fiber.HeaderContentLength))
 				}
-				require.Equal(t, body, got)
-				var trailer []string
-				if slices.Contains(tc.trailers, transport) {
-					trailer = []string{tc.checksum}
+				carriers := tc.trailers
+				if carriers == nil {
+					carriers = everywhereButHTTP10
 				}
-				require.Equal(t, trailer, resp.Trailer.Values("X-Checksum"))
+				carried := slices.Contains(carriers, transport)
+				for field, want := range tc.want {
+					require.Empty(t, resp.Header.Values(field), "the trailer field is in the header block")
+					if !carried {
+						want = nil
+					}
+					require.Equal(t, want, resp.Trailer.Values(field))
+				}
 			})
 		}
 	}
