@@ -203,4 +203,4 @@ A cursor link drops the page and offset parameters, which a cursor request ignor
 - `SetNextCursor` returns an error if the encoded token would exceed 2048 characters, preventing the server from issuing cursors it would later reject
 - Invalid cursor tokens return `400 Bad Request` via Fiber's error handler
 - If `DefaultSort` is not included in `AllowedSorts`, it falls back to the first allowed sort field
-- URL helpers preserve filters and other query parameters unrelated to pagination
+- URL helpers preserve filters and other query parameters unrelated to pagination. They read the base URL's query the way Fiber reads the request's, so a value holding `;` or a `%` that starts no escape is kept, encoded as `%3B` or `%25`; the parameters come out sorted by key

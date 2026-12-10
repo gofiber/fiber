@@ -10,6 +10,7 @@ import (
 	"slices"
 
 	"github.com/gofiber/utils/v2"
+	"github.com/valyala/fasthttp"
 )
 
 // ErrCursorEncode is returned when cursor values cannot be encoded.
@@ -98,7 +99,7 @@ func (p *PageInfo) NextPageURLWithKeys(baseURL, pageKey, limitKey string) string
 	} else if next < math.MaxInt {
 		next++
 	}
-	return buildPaginationURL(baseURL, key, utils.FormatInt(int64(next)), limitKey, utils.FormatInt(int64(p.Limit)))
+	return buildPaginationURL(baseURL, nil, key, utils.FormatInt(int64(next)), limitKey, utils.FormatInt(int64(p.Limit)))
 }
 
 // NextPageURL returns the URL for the next page using the configured query keys.
@@ -120,17 +121,17 @@ func (p *PageInfo) PreviousPageURLWithKeys(baseURL, pageKey, limitKey string) st
 		}
 		previous := max(p.Offset-max(p.Limit, 0), 0)
 		if previous > 0 {
-			return buildPaginationURL(baseURL, offsetKey, utils.FormatInt(int64(previous)), limitKey, limit)
+			return buildPaginationURL(baseURL, nil, offsetKey, utils.FormatInt(int64(previous)), limitKey, limit)
 		}
 		// At zero, Start uses the page number. Select page 1 when the default
 		// would otherwise skip the beginning.
 		if p.config != nil && p.config.DefaultPage > 1 {
-			return buildPaginationURL(baseURL, pageKey, "1", limitKey, limit, offsetKey)
+			return buildPaginationURL(baseURL, []string{offsetKey}, pageKey, "1", limitKey, limit)
 		}
-		return buildPaginationURL(baseURL, offsetKey, "0", limitKey, limit, pageKey)
+		return buildPaginationURL(baseURL, []string{pageKey}, offsetKey, "0", limitKey, limit)
 	}
 	if p.Page > 1 {
-		return buildPaginationURL(baseURL, pageKey, utils.FormatInt(int64(p.Page-1)), limitKey, utils.FormatInt(int64(p.Limit)))
+		return buildPaginationURL(baseURL, nil, pageKey, utils.FormatInt(int64(p.Page-1)), limitKey, utils.FormatInt(int64(p.Limit)))
 	}
 	return ""
 }
@@ -152,7 +153,7 @@ func (p *PageInfo) NextCursorURLWithKeys(baseURL, cursorKey, limitKey string) st
 	if !p.HasMore {
 		return ""
 	}
-	return buildPaginationURL(baseURL, cursorKey, p.NextCursor, limitKey, utils.FormatInt(int64(p.Limit)), p.cursorStaleKeys()...)
+	return buildPaginationURL(baseURL, p.cursorStaleKeys(), cursorKey, p.NextCursor, limitKey, utils.FormatInt(int64(p.Limit)))
 }
 
 // NextCursorURL returns the URL for the next cursor page using the configured query keys.
@@ -178,21 +179,43 @@ func (p *PageInfo) cursorStaleKeys() []string {
 	return keys
 }
 
-// buildPaginationURL sets the pagination parameters and preserves the rest of
-// the query, except for keys explicitly removed by the caller.
-func buildPaginationURL(baseURL, pageParam, pageValue, limitParam, limitValue string, remove ...string) string {
+// buildPaginationURL returns baseURL with the query keys in remove deleted and
+// each key and value pair of kv set, and the rest of the query kept. A baseURL
+// that does not parse is returned as it is.
+func buildPaginationURL(baseURL string, remove []string, kv ...string) string {
 	u, err := url.Parse(baseURL)
 	if err != nil {
 		return baseURL
 	}
-	q := u.Query()
+	q := parseQuery(u.RawQuery)
 	for _, key := range remove {
 		q.Del(key)
 	}
-	q.Set(pageParam, pageValue)
-	q.Set(limitParam, limitValue)
+	for i := 0; i+1 < len(kv); i += 2 {
+		q.Set(kv[i], kv[i+1])
+	}
 	u.RawQuery = encodeQueryValues(q)
 	return u.String()
+}
+
+// parseQuery reads raw the way fasthttp reads the query of a request, which is
+// where the middleware and the handler take the parameters from: pairs split
+// on '&' alone, '+' is a space, and a '%' that starts no escape stays as it is.
+// url.ParseQuery drops a pair holding ';' or such a '%', so a link built from
+// it lost a filter the request carried.
+func parseQuery(raw string) url.Values {
+	q := url.Values{}
+	if raw == "" {
+		return q
+	}
+	args := fasthttp.AcquireArgs()
+	args.Parse(raw)
+	for k, v := range args.All() {
+		key := string(k)
+		q[key] = append(q[key], string(v))
+	}
+	fasthttp.ReleaseArgs(args)
+	return q
 }
 
 // encodeQueryValues renders q exactly like url.Values.Encode — keys sorted,

@@ -166,12 +166,62 @@ func Test_PageInfoPageURLs(t *testing.T) {
 		},
 		{prevWithKeys, "Previous with keys, first page returns empty", items, "", PageInfo{Page: 1, Limit: 15}},
 		{next, "Next returns an unparsable base URL as is", "http://[::1", "http://[::1", PageInfo{Page: 2, Limit: 10}},
+		{next, "Next keeps a value holding a semicolon", "/items?filter=a;b&page=2", "/items?filter=a%3Bb&limit=10&page=3", PageInfo{Page: 2, Limit: 10}},
+		{next, "Next keeps a percent sign that starts no escape", "/items?q=100%&page=2", "/items?limit=10&page=3&q=100%25", PageInfo{Page: 2, Limit: 10}},
+		{next, "Next replaces an encoded page key", "/items?p%61ge=2&x=1", "/items?limit=10&page=3&x=1", PageInfo{Page: 2, Limit: 10}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			require.Equal(t, tc.expected, tc.pageURL(&tc.pageInfo, tc.base))
 		})
 	}
+}
+
+// Test_parseQuery covers how the URL helpers read the query of a base URL: as
+// fasthttp reads the request's, so a link keeps every parameter the middleware
+// and the handler saw.
+func Test_parseQuery(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		want url.Values
+		raw  string
+	}{
+		{url.Values{"filter": {"a;b"}}, "filter=a;b"},
+		{url.Values{"q": {"100%"}}, "q=100%"},
+		{url.Values{"q": {"%zz"}, "x": {"A"}}, "q=%zz&x=%41"},
+		{url.Values{"a b": {"c d"}}, "a+b=c+d"},
+		{url.Values{"flag": {""}, "x": {"1"}}, "flag&x=1"},
+		{url.Values{"": {"v"}}, "=v"},
+		{url.Values{"x": {"1"}}, "&&x=1&"},
+		{url.Values{"k": {"1", "2"}}, "k=1&k=2"},
+		{url.Values{"page": {"2"}}, "p%61ge=2"},
+		{url.Values{}, ""},
+	} {
+		t.Run(tc.raw, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, tc.want, parseQuery(tc.raw))
+		})
+	}
+}
+
+// Test_PaginatePageLinksKeepQuery follows a next page link back through the
+// app: the handler must read the same parameters from it as from the request
+// it was made for, whatever they hold.
+func Test_PaginatePageLinksKeepQuery(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(New())
+	app.Get("/items", func(c fiber.Ctx) error {
+		info, ok := FromContext(c)
+		if !ok {
+			return fiber.ErrBadRequest
+		}
+		c.Set("X-Next", info.NextPageURL(c.OriginalURL()))
+		return c.SendString(c.Query("filter") + "|" + c.Query("q") + "|" + c.Query("name") + "|" + strconv.Itoa(info.Page))
+	})
+
+	resp := apptest.ExpectBody(t, app, "/items?filter=a;b&q=100%&name=caf%C3%A9&page=2", fiber.StatusOK, "a;b|100%|café|2")
+	apptest.ExpectBody(t, app, resp.Header.Get("X-Next"), fiber.StatusOK, "a;b|100%|café|3")
 }
 
 func Test_encodeQueryValues(t *testing.T) {
