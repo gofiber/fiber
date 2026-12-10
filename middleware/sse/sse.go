@@ -28,7 +28,7 @@ var errStreamClosed = errors.New("sse: stream closed")
 // Config.WriteTimeout.
 var ErrWriteTimeout = errors.New("sse: write timed out")
 
-// ErrShutdown ends a stream that is open when the server shuts down.
+// ErrShutdown ends a stream that is open when its app shuts down, or that starts while it does.
 var ErrShutdown = errors.New("sse: server is shutting down")
 
 // streamBody starts Handler on the first Read, once the middleware chain has returned. Close waits
@@ -60,6 +60,9 @@ func New(config ...Config) fiber.Handler {
 		panic("sse: Handler must not be nil")
 	}
 
+	// What tells the streams of the handler that their app is shutting down.
+	var shutdowns shutdownSignals
+
 	return func(c fiber.Ctx) error {
 		c.Set(fiber.HeaderContentType, fiber.MIMETextEventStream)
 		c.Set(fiber.HeaderCacheControl, "no-cache")
@@ -72,25 +75,16 @@ func New(config ...Config) fiber.Handler {
 
 		c.Abandon()
 
-		fctx := c.RequestCtx()
+		shutdown := shutdowns.of(c.App())
 		body := &streamBody{stream: stream, c: c, onDiscard: cfg.OnDiscard, done: make(chan struct{})}
 		// Only on a connection fasthttp's server serves, which numbers its requests from one:
-		// a deadline on the connection of a context built with Init panics, and Done panics
-		// on a context that no server set up.
-		var shutdown <-chan struct{}
-		if fctx.ConnRequestNum() > 0 {
-			// Closed when the server begins to shut down; nil when it serves no listener.
-			shutdown = fctx.Done()
-			if cfg.WriteTimeout > 0 {
-				body.base = time.Now()
-				body.fctx = fctx
-				body.writeTimeout = cfg.WriteTimeout
-			}
+		// a deadline on the connection of a context built with Init panics.
+		if fctx := c.RequestCtx(); cfg.WriteTimeout > 0 && fctx.ConnRequestNum() > 0 {
+			body.base = time.Now()
+			body.fctx = fctx
+			body.writeTimeout = cfg.WriteTimeout
 		}
 		body.run = func() {
-			if shutdown != nil {
-				go stream.endOnShutdown(shutdown)
-			}
 			var streamErr error
 			defer func() {
 				if cfg.OnClose != nil {
@@ -119,6 +113,9 @@ func New(config ...Config) fiber.Handler {
 			} else {
 				stream.Comment("") //nolint:errcheck // the stream keeps the error for Handler and OnClose
 			}
+			// Only now, so that a client that connects while the app shuts down still gets the
+			// bytes above, the retry delay among them, before its stream ends.
+			stream.watchShutdown(shutdown.wait())
 
 			if !cfg.DisableHeartbeat {
 				stopHeartbeat := stream.startHeartbeat(cfg.HeartbeatInterval)
@@ -255,7 +252,7 @@ func (s *Stream) Context() context.Context {
 }
 
 // Done returns a channel closed when a write fails, the server closes the
-// response body or begins to shut down, or the handler returns.
+// response body, the app begins to shut down, or the handler returns.
 func (s *Stream) Done() <-chan struct{} {
 	return s.done
 }
@@ -356,9 +353,21 @@ func (s *Stream) abort() {
 	s.end(err)
 }
 
-// endOnShutdown ends the stream with ErrShutdown once the server begins to shut down, which
-// closes shutdown, so a handler that watches Done returns and the shutdown can finish. It
-// returns when the stream ends either way.
+// watchShutdown ends the stream with ErrShutdown once its app begins to shut down, which
+// closes shutdown, so that a handler that watches Done returns and the shutdown, which waits
+// for every connection, can finish. A stream that starts while the app shuts down ends
+// before Handler runs.
+func (s *Stream) watchShutdown(shutdown <-chan struct{}) {
+	select {
+	case <-shutdown:
+		s.end(ErrShutdown)
+	default:
+		go s.endOnShutdown(shutdown)
+	}
+}
+
+// endOnShutdown waits for shutdown to be closed and ends the stream then. It returns when
+// the stream ends either way.
 func (s *Stream) endOnShutdown(shutdown <-chan struct{}) {
 	select {
 	case <-shutdown:

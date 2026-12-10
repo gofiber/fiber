@@ -28,6 +28,7 @@ import (
 	"github.com/gofiber/utils/v2"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
+	"github.com/valyala/fasthttp/fasthttputil"
 )
 
 const dataFrameOverhead = len("data: \n\n")
@@ -1146,30 +1147,182 @@ func Test_SSE_ClientThatLeavesIsNoWriteTimeout(t *testing.T) {
 }
 
 // Shutdown waits for every connection, so an open stream must end for it to finish: a handler
-// that waits for its next event learns of the shutdown from Done.
+// that waits for its next event learns of the shutdown from Done. The stream of a mounted app
+// ends with the shutdown of the app that serves it, whose hooks tell the middleware.
 func Test_SSE_ShutdownEndsTheStream(t *testing.T) {
 	t.Parallel()
-	opened, handlerErr, closeErr := make(chan struct{}), make(chan error, 1), make(chan error, 1)
+	for name, mounted := range map[string]bool{"app": false, "mounted app": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			opened, handlerErr, closeErr := make(chan struct{}), make(chan error, 1), make(chan error, 1)
+			events := New(Config{
+				// Ends the stream once the client is gone, also when the shutdown does not.
+				HeartbeatInterval: 50 * time.Millisecond,
+				Handler: func(_ fiber.Ctx, stream *Stream) error {
+					close(opened)
+					<-stream.Done()
+					handlerErr <- stream.Event(Event{Data: "late"})
+					return nil // OnClose gets the error of the stream
+				},
+				OnClose: func(_ fiber.Ctx, err error) { closeErr <- err },
+			})
+			app := fiber.New()
+			if mounted {
+				sub := fiber.New()
+				sub.Get("/events", events)
+				app.Use("/", sub)
+			} else {
+				app.Get("/events", events)
+			}
+
+			_, err := http.ReadResponse(bufio.NewReader(sseTestTCPConn(t, app)), nil)
+			require.NoError(t, err)
+			apptest.Recv(t, opened, time.Second, "the stream did not start")
+			// fasthttp looks for open connections every 100ms: leave a slow runner some of those.
+			require.NoError(t, app.ShutdownWithTimeout(5*time.Second), "the shutdown waited for the stream")
+			require.ErrorIs(t, apptest.Recv(t, handlerErr, time.Second, "the handler did not end"), ErrShutdown)
+			require.ErrorIs(t, apptest.Recv(t, closeErr, time.Second, "OnClose was not called"), ErrShutdown)
+		})
+	}
+}
+
+// Test_SSE_ShutdownSignal covers the signal the shutdown hooks of an app feed: closed while a
+// shutdown of the app runs, and open again once every one that began has returned.
+func Test_SSE_ShutdownSignal(t *testing.T) {
+	t.Parallel()
+	begin, finish := (*shutdownSignal).begin, (*shutdownSignal).finish
+	for _, tc := range []struct {
+		name   string
+		steps  []func(*shutdownSignal)
+		closed bool
+	}{
+		{name: "no shutdown"},
+		{name: "shutdown runs", steps: []func(*shutdownSignal){begin}, closed: true},
+		{name: "shutdown returned", steps: []func(*shutdownSignal){begin, finish}},
+		{name: "one of two shutdowns returned", steps: []func(*shutdownSignal){begin, begin, finish}, closed: true},
+		{name: "both shutdowns returned", steps: []func(*shutdownSignal){begin, begin, finish, finish}},
+		// Hooks registered while a shutdown runs see only its end.
+		{name: "end of an unseen shutdown", steps: []func(*shutdownSignal){finish}},
+		{name: "shutdown after an unseen one", steps: []func(*shutdownSignal){finish, begin}, closed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			signal := newShutdownSignal()
+			for _, step := range tc.steps {
+				step(signal)
+			}
+			closed := false
+			select {
+			case <-signal.wait():
+				closed = true
+			default:
+			}
+			require.Equal(t, tc.closed, closed)
+		})
+	}
+}
+
+// sseTestGet sends GET /events on a new connection to ln and returns the response once its
+// header has arrived, which a stream sends with its first bytes.
+func sseTestGet(t *testing.T, ln *fasthttputil.InmemoryListener) *http.Response {
+	t.Helper()
+
+	conn := apptest.Dial(t, ln)
+	_, err := io.WriteString(conn, "GET /events HTTP/1.1\r\nHost: x\r\n\r\n")
+	require.NoError(t, err)
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	require.NoError(t, err)
+	return resp
+}
+
+// A shutdown that gives up waiting, as one does for a handler that ignores it, leaves the
+// server's own signal, RequestCtx.Done, closed for good. A stream opened once the app serves
+// again stays open all the same, and ends with the next shutdown.
+func Test_SSE_ShutdownSignalOutlastsAShutdownThatGaveUp(t *testing.T) {
+	t.Parallel()
+	entered, release := make(chan struct{}), make(chan struct{})
+	write, state, closeErr := make(chan struct{}, 1), make(chan error, 2), make(chan error, 2)
 	app := fiber.New()
+	app.Get("/stuck", func(fiber.Ctx) error {
+		close(entered)
+		<-release
+		return nil
+	})
 	app.Get("/events", New(Config{
-		// Ends the stream once the client is gone, also when the shutdown does not.
-		HeartbeatInterval: 50 * time.Millisecond,
+		DisableHeartbeat: true,
+		// Reports a write the test asks for, or else the end of the stream.
 		Handler: func(_ fiber.Ctx, stream *Stream) error {
-			close(opened)
+			select {
+			case <-write:
+				state <- stream.Event(Event{Data: "still open"})
+			case <-stream.Done():
+				state <- stream.Err()
+			}
 			<-stream.Done()
-			handlerErr <- stream.Event(Event{Data: "late"})
-			return nil // OnClose gets the error of the stream
+			return stream.Err()
 		},
 		OnClose: func(_ fiber.Ctx, err error) { closeErr <- err },
 	}))
 
-	_, err := http.ReadResponse(bufio.NewReader(sseTestTCPConn(t, app)), nil)
+	// The first stream hooks the middleware into the shutdown, which gives up on /stuck.
+	ln := apptest.Serve(t, app, fiber.ListenConfig{DisableStartupMessage: true})
+	// Also when the test fails: the shutdown that ends a run waits for /stuck.
+	free := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(free)
+	sseTestGet(t, ln)
+	_, err := io.WriteString(apptest.Dial(t, ln), "GET /stuck HTTP/1.1\r\nHost: x\r\n\r\n")
 	require.NoError(t, err)
-	apptest.Recv(t, opened, time.Second, "the stream did not start")
-	// fasthttp looks for open connections every 100ms: leave a slow runner some of those.
-	require.NoError(t, app.ShutdownWithTimeout(5*time.Second), "the shutdown waited for the stream")
-	require.ErrorIs(t, apptest.Recv(t, handlerErr, time.Second, "the handler did not end"), ErrShutdown)
+	apptest.Recv(t, entered, time.Second, "the handler that ignores the shutdown did not start")
+	require.ErrorIs(t, app.ShutdownWithTimeout(100*time.Millisecond), context.DeadlineExceeded)
+	require.ErrorIs(t, apptest.Recv(t, state, time.Second, "the first stream did not end"), ErrShutdown)
 	require.ErrorIs(t, apptest.Recv(t, closeErr, time.Second, "OnClose was not called"), ErrShutdown)
+
+	ln = apptest.Serve(t, app, fiber.ListenConfig{DisableStartupMessage: true})
+	t.Cleanup(free)
+	sseTestGet(t, ln)
+	write <- struct{}{}
+	require.NoError(t, apptest.Recv(t, state, time.Second, "the stream did not write"), "the stream ended though the app serves again")
+	free()
+	require.NoError(t, app.ShutdownWithTimeout(5*time.Second))
+	require.ErrorIs(t, apptest.Recv(t, closeErr, time.Second, "OnClose was not called"), ErrShutdown)
+}
+
+// A stream that starts while its app shuts down has ended when Handler runs, after the bytes
+// that open it, so a client that connects then still learns the retry delay.
+func Test_SSE_StreamStartedDuringShutdownEndsAtOnce(t *testing.T) {
+	t.Parallel()
+	atStart, closeErr := make(chan error, 2), make(chan error, 2)
+	app := fiber.New()
+	app.Get("/events", New(Config{
+		Retry:            time.Second,
+		DisableHeartbeat: true,
+		Handler: func(_ fiber.Ctx, stream *Stream) error {
+			atStart <- stream.Err()
+			<-stream.Done()
+			return stream.Err()
+		},
+		OnClose: func(_ fiber.Ctx, err error) { closeErr <- err },
+	}))
+
+	ln := apptest.Serve(t, app, fiber.ListenConfig{DisableStartupMessage: true})
+	sseTestGet(t, ln) // the first stream hooks the middleware into the shutdown
+	require.NoError(t, apptest.Recv(t, atStart, time.Second, "Handler did not run"))
+	var (
+		late        string
+		lateAtStart error
+	)
+	// Registered after that hook, so it runs once the shutdown has begun for the streams.
+	app.Hooks().OnPreShutdown(func() error {
+		late = apptest.Body(t, sseTestGet(t, ln))
+		lateAtStart = apptest.Recv(t, atStart, time.Second, "Handler did not run")
+		return nil
+	})
+	require.NoError(t, app.ShutdownWithTimeout(5*time.Second))
+	require.Equal(t, "retry: 1000\n\n", late)
+	require.ErrorIs(t, lateAtStart, ErrShutdown)
+	for range 2 {
+		require.ErrorIs(t, apptest.Recv(t, closeErr, time.Second, "OnClose was not called"), ErrShutdown)
+	}
 }
 
 // The shutdown watcher of a stream returns once the stream ends, so it does not outlive it.

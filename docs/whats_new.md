@@ -2361,7 +2361,8 @@ fail: once the server has been writing for that long, the connection is closed a
 the place of the server's `WriteTimeout`, which bounds the whole response.
 
 A shutdown of the app ends every open stream with `sse.ErrShutdown`, so a handler that watches `Done` or `Context()`
-returns, and the shutdown, which waits for every connection to close, no longer waits for the clients to leave.
+returns, and the shutdown, which waits for every connection to close, no longer waits for the clients to leave. The
+middleware learns of it from the app's shutdown hooks, so a shutdown of the `fasthttp.Server` alone ends no stream.
 
 `Stream.Event` rejects an `ID` that would not come back in `Last-Event-ID` as it was written, one that holds a NUL
 character, which a client ignores, or that is not UTF-8. `Stream.ResetLastEventID` writes the empty `id` field that
