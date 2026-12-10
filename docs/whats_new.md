@@ -2631,6 +2631,13 @@ An adapted handler reads the params of its route with `r.PathValue` and its path
 rather than being the request's `*fasthttp.RequestCtx` (see the adaptor's
 [notes and limitations](./middleware/adaptor.md#notes-and-limitations)).
 
+A panic in an adapted handler no longer reaches the recover middleware, and no longer
+takes the process down without it: the adaptor recovers it, logs it with its stack
+and hands the `ErrorHandler` an error, which the default one answers with `500`. A
+`StackTraceHandler` that reported such panics sees none of them; read the panic value
+with `errors.Unwrap` and the stack with the error's `Stack()` method in the
+`ErrorHandler` instead (see [Recover](./middleware/recover.md)).
+
 ```go
 httpHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
     if _, err := w.Write([]byte("served by net/http")); err != nil {
