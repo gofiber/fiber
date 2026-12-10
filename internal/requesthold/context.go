@@ -17,6 +17,11 @@ import (
 
 type handoffKey struct{}
 
+// UserContextKey is the user value Ctx.Context returns a context from, which Ctx.SetContext stores. The adaptor
+// middleware stores the values of a net/http request's context under it before it runs the request, as the context of
+// the Fiber context of that request.
+type UserContextKey struct{}
+
 // Ctx is what Offer reads of a fiber.Ctx.
 type Ctx interface {
 	Context() context.Context

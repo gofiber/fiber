@@ -59,20 +59,16 @@ func (*disableLogger) Printf(string, ...any) {
 // SendEarlyHints) degrade gracefully: the final response is still delivered
 // through the http.ResponseWriter copy-back. It records a Close, as c.Drop and
 // c.End make, and whether a final response was written before it, as c.End does.
-// It carries the context of the net/http request as well, which RequestContext
-// reads.
 type noopConn struct {
 	remoteAddr net.Addr
-	localAddr  net.Addr        // the address net/http's server took the connection on, nil when it names none
-	ctx        context.Context //nolint:containedctx // the net/http request's, for RequestContext
+	localAddr  net.Addr // the address net/http's server took the connection on, nil when it names none
 	closed     atomic.Bool
 	answered   atomic.Bool
 }
 
-func (c *noopConn) reset(ctx context.Context, remoteAddr, localAddr net.Addr) {
+func (c *noopConn) reset(remoteAddr, localAddr net.Addr) {
 	c.remoteAddr = remoteAddr
 	c.localAddr = localAddr
-	c.ctx = ctx
 	c.closed.Store(false)
 	c.answered.Store(false)
 }
@@ -201,8 +197,8 @@ func (p *pooledCtx) reset() {
 	p.fctx.Request.Reset()
 	p.fctx.Response.Reset()
 	// After the values, which may still read the context as they are closed.
-	p.conn.ctx, p.conn.remoteAddr, p.conn.localAddr = nil, nil, nil
-	p.tlsConn.ctx, p.tlsConn.remoteAddr, p.tlsConn.localAddr = nil, nil, nil
+	p.conn.remoteAddr, p.conn.localAddr = nil, nil
+	p.tlsConn.remoteAddr, p.tlsConn.localAddr = nil, nil
 	p.tlsConn.state = tls.ConnectionState{}
 }
 
@@ -650,24 +646,6 @@ func flush(w http.ResponseWriter) error {
 	return http.NewResponseController(w).Flush() //nolint:wrapcheck // the writer's own error, as the cases above
 }
 
-// RequestContext returns the values of the context of the net/http request Serve built ctx of, but not its
-// cancellation, and nil for a ctx Serve did not build. Fiber's handlers and middleware are written for a context that
-// is not canceled while they run, as c.Context() is not under Fiber's own server: timeout.New would take a client that
-// left for a timeout of its own and answer for it, and the storage calls of the limiter and the cache would fail.
-func RequestContext(ctx *fasthttp.RequestCtx) context.Context {
-	var reqCtx context.Context
-	switch conn := ctx.Conn().(type) {
-	case *noopConn:
-		reqCtx = conn.ctx
-	case *tlsNoopConn:
-		reqCtx = conn.ctx
-	}
-	if reqCtx != nil && reqCtx.Done() != nil {
-		return context.WithoutCancel(reqCtx)
-	}
-	return reqCtx
-}
-
 // rootTarget is the target a host is parsed with; shared and never written.
 var rootTarget = []byte{'/'}
 
@@ -726,7 +704,7 @@ func Serve(w http.ResponseWriter, r *http.Request, app App, maxBodySize int64, r
 		pctx.tlsConn.state = *r.TLS
 		conn = &pctx.tlsConn
 	}
-	noop.reset(r.Context(), remoteAddr, localAddr)
+	noop.reset(remoteAddr, localAddr)
 
 	// Init2 mirrors fasthttp's RequestCtx.Init, but with a no-op
 	// connection instead of fasthttp's fakeAddrer, whose Write panics.
@@ -867,6 +845,16 @@ func Serve(w http.ResponseWriter, r *http.Request, app App, maxBodySize int64, r
 		// A removed line moves the store's last one into its slot; c.IP() and the proxy read this order instead.
 		fieldname.SetReceived(req, &pctx.received)
 	}
+
+	// c.Context() holds the values of the net/http request's context, as a context SetContext stored, but not its
+	// cancellation: Fiber's handlers and middleware are written for a context that is not canceled while they run, as
+	// c.Context() is not under Fiber's own server. timeout.New would take a client that left for a timeout of its own
+	// and answer for it, and the storage calls of the limiter and the cache would fail.
+	reqCtx := r.Context()
+	if reqCtx.Done() != nil {
+		reqCtx = context.WithoutCancel(reqCtx)
+	}
+	fctx.SetUserValue(requesthold.UserContextKey{}, reqCtx)
 
 	switch {
 	case methodRefused:
