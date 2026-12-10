@@ -1,6 +1,7 @@
 package paginate
 
 import (
+	"bufio"
 	"encoding/json"
 	"maps"
 	"math"
@@ -12,6 +13,7 @@ import (
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/stretchr/testify/require"
+	"github.com/valyala/fasthttp"
 )
 
 // Test_PageInfoTotal covers the total a handler sets and the number of pages
@@ -230,7 +232,7 @@ func Test_PaginateLinkHeaderAuto(t *testing.T) {
 		info.SetLinkHeader(c)
 		return c.SendString("ok")
 	})
-	absoluteBase := Config{LinkBaseURL: func(c fiber.Ctx) string { return "https://api.example.com" + c.OriginalURL() }}
+	absoluteBase := Config{LinkPrefix: func(fiber.Ctx) string { return "https://api.example.com" }}
 	for _, tc := range []struct {
 		handler    fiber.Handler
 		name, link string
@@ -361,5 +363,72 @@ func Test_PaginateCursorLinksBothWays(t *testing.T) {
 		resp = apptest.ExpectBody(t, app, target, fiber.StatusOK, step.body)
 		links = linkTargets(t, resp.Header.Get(fiber.HeaderLink))
 		require.Equal(t, step.rels, slices.Sorted(maps.Keys(links)), target)
+	}
+}
+
+// rawRequest sends a GET request with a target app.Test cannot send, as
+// fasthttp reads it off a connection, and returns a copy of the response.
+func rawRequest(t *testing.T, app *fiber.App, target string) *fasthttp.Response {
+	t.Helper()
+	var ctx fasthttp.RequestCtx
+	raw := "GET " + target + " HTTP/1.1\r\nHost: good.example\r\n\r\n"
+	require.NoError(t, ctx.Request.Read(bufio.NewReader(strings.NewReader(raw))))
+	app.Handler()(&ctx)
+	resp := &fasthttp.Response{}
+	ctx.Response.CopyTo(resp)
+	return resp
+}
+
+// Test_PaginateLinkHeaderRequestTarget covers request targets that do not
+// read as the path they name: an absolute-form target, a path that starts with
+// two slashes, which reads as an authority, and one url.Parse refuses. Every
+// link must lead to the path the request named, on this origin unless
+// LinkPrefix names another, and RequestLinks must give the same links.
+func Test_PaginateLinkHeaderRequestTarget(t *testing.T) {
+	t.Parallel()
+	links := func(path string) string {
+		return "<" + path + `?limit=10&page=1>; rel="first",<` + path + `?limit=10&page=1>; rel="prev",<` +
+			path + `?limit=10&page=3>; rel="next",<` + path + `?limit=10&page=10>; rel="last"`
+	}
+	prefix := func(s string) Config { return Config{LinkPrefix: func(fiber.Ctx) string { return s }} }
+	for _, tc := range []struct {
+		name, target, path string
+		cfg                Config
+	}{
+		{"origin form", "/items?page=2", "/items", Config{}},
+		{"path that starts with two slashes", "//evil.example/items?page=2", "/.//evil.example/items", Config{}},
+		{"absolute form", "http://evil.example/items?page=2", "/items", Config{}},
+		{"absolute form without a path", "http://evil.example?page=2", "/", Config{}},
+		{"percent sign that starts no escape", "/files/a%?page=2", "/files/a%25", Config{}},
+		{"prefix", "/items?page=2", "https://api.example.com/items", prefix("https://api.example.com")},
+		{"prefix with a path", "/items?page=2", "https://example.com/api/items", prefix("https://example.com/api/")},
+		{
+			"prefix and a path that starts with two slashes", "//evil.example/items?page=2",
+			"https://api.example.com/.//evil.example/items", prefix("https://api.example.com"),
+		},
+		{
+			"prefix and absolute form", "http://evil.example/items?page=2",
+			"https://api.example.com/items", prefix("https://api.example.com"),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tc.cfg.LinkHeader = true
+			app := fiber.New()
+			app.Use(New(tc.cfg))
+			app.Get("/*", func(c fiber.Ctx) error {
+				info, ok := FromContext(c)
+				if !ok {
+					return fiber.ErrBadRequest
+				}
+				info.SetTotal(95)
+				c.Set("X-Next", info.RequestLinks(c).Next)
+				return c.SendString("ok")
+			})
+			resp := rawRequest(t, app, tc.target)
+			require.Equal(t, fiber.StatusOK, resp.StatusCode())
+			require.Equal(t, links(tc.path), string(resp.Header.Peek(fiber.HeaderLink)))
+			require.Equal(t, tc.path+"?limit=10&page=3", string(resp.Header.Peek("X-Next")))
+		})
 	}
 }

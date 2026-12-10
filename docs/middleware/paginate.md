@@ -179,7 +179,7 @@ app.Get("/users", func(c fiber.Ctx) error {
     return c.JSON(fiber.Map{
         "data":  users,
         "total": total,
-        "links": pageInfo.Links(c.OriginalURL()),
+        "links": pageInfo.RequestLinks(c),
     })
 })
 
@@ -197,13 +197,15 @@ A page links to:
 - `last` when the total is known and the page is not the last one. With a positive offset, `last` is the offset that following `next` links from the page ends on: `/items?offset=25&limit=10` with 95 items links to offset `85`.
 - With a cursor, `first` is the URL without one, `next` needs `SetNextCursor`, `prev` needs `SetPreviousCursor` and a `PreviousCursorKey`, and there is no `last`.
 
-The link targets are relative references built from the request URI, which RFC 8288 Section 3.1 has recipients resolve against the URL of the request. For clients that follow a link as given, such as Python's `requests`, `LinkBaseURL` builds them from an absolute URL. Take its host from your configuration, not from the request's `Host` header:
+The link targets are built from the path and query of the request's target, as the client sent it, and name no scheme or host: they are references relative to the request's URL, which RFC 8288 Section 3.1 has recipients resolve against it, so they lead to the same origin whatever the request line held. An absolute-form target such as `http://evil.example/items` gives `/items`, and a path that starts with two slashes, which a client would read as a host, is written with a leading `/.`: `//evil.example/items` gives `/.//evil.example/items`, which resolves to that path on this origin. `RequestLinks(c)` returns the same links for a response body.
+
+For clients that follow a link as given, such as Python's `requests`, `LinkPrefix` puts an absolute URL before each target. Return a URL from your configuration, not one built from the request's `Host` header. Behind a proxy that strips a path prefix, include it:
 
 ```go
 app.Use(paginate.New(paginate.Config{
     LinkHeader: true,
-    LinkBaseURL: func(c fiber.Ctx) string {
-        return "https://api.example.com" + c.OriginalURL()
+    LinkPrefix: func(c fiber.Ctx) string {
+        return "https://example.com/api" // /users?page=2 links to https://example.com/api/users?limit=10&page=3
     },
 }))
 ```
@@ -244,7 +246,7 @@ app.Use(paginate.New(paginate.Config{
 | MaxLimit     | `int`                    | Maximum items per page. A value below 1 selects the default.       | `100` (`paginate.DefaultMaxLimit`) |
 | Strict       | `bool`                   | Answers `400 Bad Request` for a page, limit or offset that is not an integer or is out of range, and for a sort field outside `AllowedSorts`, instead of using the defaults. See [Strict Mode](#strict-mode). | `false`    |
 | LinkHeader   | `bool`                   | Adds the page's links to the `Link` header of a response the handler returned without an error and with a 2xx status. | `false`    |
-| LinkBaseURL  | `func(fiber.Ctx) string` | Returns the URL of the current page that link targets are built from. `nil` builds them from `c.OriginalURL()`, as references relative to the request URI. | `nil`      |
+| LinkPrefix   | `func(fiber.Ctx) string` | Returns an absolute URL put before the request's path and query in each link target, such as `"https://api.example.com"`. `nil` leaves the targets relative to the request's URL. | `nil`      |
 
 ## Default Config
 
@@ -301,7 +303,8 @@ Each `SortField` has a `Field` name and an `Order`, serialized as `field` and `o
 | `SetTotal(total)`                               | Sets `Total`; a negative total counts as `0`                   |
 | `TotalPages() int`                              | Number of pages the total fills at `Limit`, at least `1`; `0` while the total is unknown |
 | `Links(baseURL) Links`                          | Returns the `First`, `Prev`, `Next` and `Last` URLs (JSON `first`, `prev`, `next`, `last`, each omitted when empty), built from `baseURL` with the configured keys |
-| `SetLinkHeader(c)`                              | Adds the links to the response's `Link` header, once per `PageInfo` |
+| `RequestLinks(c) Links`                         | Returns the links for the request `c`, built from the path and query of its target as `SetLinkHeader` builds them |
+| `SetLinkHeader(c)`                              | Adds the links `RequestLinks` returns to the response's `Link` header, once per `PageInfo`; call it after `SetTotal` and the cursor setters |
 
 With a positive `Offset`, next and previous links move the offset by `Limit` using the configured `OffsetKey`. For example, `/items?offset=25&limit=10` links to offsets `35` and `15`. A previous link that reaches zero starts at the beginning. In page mode, the first page has no previous link.
 
@@ -332,5 +335,5 @@ An empty value, such as `?page=`, counts as absent, as an empty cursor does. A s
 - `SetNextCursor` returns an error if the encoded token would exceed 2048 characters, preventing the server from issuing cursors it would later reject
 - Invalid cursor tokens return `400 Bad Request` via Fiber's error handler. Without `CursorSecret` a client can write any cursor, so check each value's type and take the user or tenant scope from the request's authentication, never from a cursor
 - If `DefaultSort` is not included in `AllowedSorts`, it falls back to the first allowed sort field
-- The `Link` header has no `next` link unless the handler set the total or `HasMore`, and its targets are relative unless `LinkBaseURL` makes them absolute, so the request's `Host` header does not reach them
+- The `Link` header has no `next` link unless the handler set the total or `HasMore`, and its targets are references to the requested path on the same origin unless `LinkPrefix` names another, so neither the request's `Host` header nor the authority of its request line reaches them
 - URL helpers preserve filters and other query parameters unrelated to pagination. They read the base URL's query the way Fiber reads the request's, so a value holding `;` or a `%` that starts no escape is kept, encoded as `%3B` or `%25`; the parameters come out sorted by key

@@ -13,14 +13,16 @@ type Config struct {
 	// Next defines a function to skip this middleware when returned true.
 	Next func(c fiber.Ctx) bool
 
-	// LinkBaseURL returns the URL of the current page that the targets of the
-	// Link header are built from, for clients that do not resolve relative
-	// references, such as "https://api.example.com" + c.OriginalURL(). Build
-	// it from a host you trust, not from the request's Host header.
+	// LinkPrefix returns an absolute URL that the Link header and
+	// PageInfo.RequestLinks put before the request's path and query, for
+	// clients that do not resolve relative references: "https://api.example.com",
+	// or "https://example.com/api" behind a proxy that strips /api from the
+	// path. Return a URL you trust, not one built from the request's Host
+	// header. A trailing slash is ignored.
 	//
-	// Optional. Default: nil, which uses c.OriginalURL() and makes the targets
-	// references relative to the request URI (RFC 8288 Section 3.1).
-	LinkBaseURL func(c fiber.Ctx) string
+	// Optional. Default: nil, which makes the targets references relative to
+	// the request's URL (RFC 8288 Section 3.1).
+	LinkPrefix func(c fiber.Ctx) string
 
 	// PageKey is the query string key for page number.
 	//

@@ -1,6 +1,7 @@
 package paginate
 
 import (
+	"bytes"
 	"net/url"
 
 	"github.com/gofiber/fiber/v3"
@@ -81,23 +82,18 @@ func (p *PageInfo) Links(baseURL string) Links {
 	return links
 }
 
-// SetLinkHeader adds the links of this page to the response's Link header
-// (RFC 8288), in the order first, prev, next and last, after the links the
-// header already holds. The targets are built from Config.LinkBaseURL, or else
-// from the request URI, which makes them references relative to it: RFC 8288
-// Section 3.1 has recipients resolve them against the request's URL. It writes
-// the links of a PageInfo once, so a handler that calls it does not repeat the
-// ones Config.LinkHeader writes.
+// SetLinkHeader adds the links of this page, as RequestLinks builds them, to
+// the response's Link header (RFC 8288), in the order first, prev, next and
+// last, after the links the header already holds. It writes the links of a
+// PageInfo once, so a handler that calls it does not repeat the ones
+// Config.LinkHeader writes. Call it after SetTotal, SetNextCursor and
+// SetPreviousCursor.
 func (p *PageInfo) SetLinkHeader(c fiber.Ctx) {
 	if p.linked {
 		return
 	}
 	p.linked = true
-	baseURL := c.OriginalURL()
-	if p.config != nil && p.config.LinkBaseURL != nil {
-		baseURL = p.config.LinkBaseURL(c)
-	}
-	links := p.Links(baseURL)
+	links := p.RequestLinks(c)
 	rels := [...][2]string{{links.First, "first"}, {links.Prev, "prev"}, {links.Next, "next"}, {links.Last, "last"}}
 	pairs := make([]string, 0, 2*len(rels))
 	for _, link := range rels {
@@ -106,6 +102,70 @@ func (p *PageInfo) SetLinkHeader(c fiber.Ctx) {
 		}
 	}
 	c.Links(pairs...)
+}
+
+// RequestLinks returns the links of this page for the request c, built from
+// the path and query of its target. They are references relative to the
+// request's URL, which RFC 8288 Section 3.1 has recipients resolve against
+// it, so they lead to the path the request named on the same origin, whatever
+// the request line held. Config.LinkPrefix puts an absolute URL before them.
+func (p *PageInfo) RequestLinks(c fiber.Ctx) Links {
+	baseURL := requestPath(c)
+	if p.config != nil && p.config.LinkPrefix != nil {
+		baseURL = utils.TrimRight(p.config.LinkPrefix(c), '/') + baseURL
+	}
+	return p.Links(baseURL)
+}
+
+// requestPath returns the path and query of the request's target, as the
+// client sent it before any rewrite, as an absolute-path reference (RFC 3986
+// Section 4.2), which names no scheme or host: an absolute-form target such
+// as http://evil.example/items gives /items. A path that starts with two
+// slashes would read as a host, so //evil.example/items is written
+// /.//evil.example/items, which resolves to that path on this origin (RFC
+// 3986 Section 5.2.4). A '%' that starts no escape, and a control byte, are
+// percent-encoded, as url.Parse refuses them.
+func requestPath(c fiber.Ctx) string {
+	target := c.Request().Header.RequestURI()
+	if len(target) > 0 && target[0] != '/' {
+		// An absolute-form target: what follows the authority, if anything.
+		rest := target[:0]
+		if i := bytes.Index(target, []byte("://")); i >= 0 {
+			if j := bytes.IndexAny(target[i+3:], "/?"); j >= 0 {
+				rest = target[i+3+j:]
+			}
+		}
+		target = rest
+	}
+	path, query, _ := bytes.Cut(target, []byte{'?'})
+	buf := make([]byte, 0, len(path)+len(query)+4)
+	switch {
+	case len(path) == 0 || path[0] != '/':
+		buf = append(buf, '/')
+	case len(path) > 1 && path[1] == '/':
+		buf = append(buf, '/', '.')
+	}
+	const upperHex = "0123456789ABCDEF"
+	for i, b := range path {
+		switch {
+		case b == '%' && (i+2 >= len(path) || !isHex(path[i+1]) || !isHex(path[i+2])):
+			buf = append(buf, "%25"...)
+		case b < 0x20 || b == 0x7f:
+			buf = append(buf, '%', upperHex[b>>4], upperHex[b&0x0f])
+		default:
+			buf = append(buf, b)
+		}
+	}
+	if len(query) > 0 {
+		buf = append(buf, '?')
+		buf = append(buf, query...)
+	}
+	return string(buf)
+}
+
+// isHex reports whether b is a hexadecimal digit.
+func isHex(b byte) bool {
+	return '0' <= b && b <= '9' || 'a' <= b && b <= 'f' || 'A' <= b && b <= 'F'
 }
 
 // keyConfig returns the config of the middleware that made p, whose query
