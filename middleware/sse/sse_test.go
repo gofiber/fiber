@@ -87,6 +87,29 @@ func sseTestConn(t *testing.T, app *fiber.App, path string) net.Conn {
 	return conn
 }
 
+// sseTestTCPConn serves app on loopback TCP and returns a connection that has sent
+// GET path. Unlike the pipe of sseTestConn, a socket fails a write past its deadline
+// at once, even when its buffer has room.
+func sseTestTCPConn(t *testing.T, app *fiber.App, path string) net.Conn {
+	t.Helper()
+
+	ln, err := net.Listen(fiber.NetworkTCP4, "127.0.0.1:0")
+	require.NoError(t, err)
+	served := make(chan error, 1)
+	go func() { served <- app.Listener(ln, fiber.ListenConfig{DisableStartupMessage: true}) }()
+	conn, err := net.Dial(fiber.NetworkTCP4, ln.Addr().String())
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, conn.Close())
+		require.NoError(t, app.Shutdown())
+		<-served
+	})
+	require.NoError(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
+	_, err = io.WriteString(conn, "GET "+path+" HTTP/1.1\r\nHost: x\r\n\r\n")
+	require.NoError(t, err)
+	return conn
+}
+
 // Test_SSE_EventFrames covers the frame writeEvent writes for an event.
 func Test_SSE_EventFrames(t *testing.T) {
 	t.Parallel()
@@ -597,12 +620,11 @@ func Test_SSE_WriteTimeoutCutsAClientThatStopsReading(t *testing.T) {
 }
 
 // WriteTimeout bounds a write, not the wait for the next event or the end: a client
-// that reads gets the whole stream, and its connection serves the next request. The
-// connection is loopback TCP, which fails a write past its deadline at once, where
-// the pipe of sseTestConn only does once its buffer is full.
+// that reads gets the whole stream, and its connection serves the next request.
 func Test_SSE_WriteTimeoutLeavesAReadingClient(t *testing.T) {
 	t.Parallel()
-	const writeTimeout = 20 * time.Millisecond
+	// Each write gets the deadline, so it must allow for a scheduler that is slow under load.
+	const writeTimeout = 100 * time.Millisecond
 	closeErr := make(chan error, 1)
 	app := fiber.New()
 	app.Get("/events", New(Config{
@@ -610,32 +632,19 @@ func Test_SSE_WriteTimeoutLeavesAReadingClient(t *testing.T) {
 		WriteTimeout:     writeTimeout,
 		Handler: func(_ fiber.Ctx, stream *Stream) error {
 			for _, data := range []string{"one", "two"} {
-				time.Sleep(3 * writeTimeout)
+				time.Sleep(2 * writeTimeout)
 				if err := stream.Event(Event{Data: data}); err != nil {
 					return err
 				}
 			}
-			time.Sleep(3 * writeTimeout)
+			time.Sleep(2 * writeTimeout)
 			return nil
 		},
 		OnClose: func(_ fiber.Ctx, err error) { closeErr <- err },
 	}))
 	app.Get("/ping", func(c fiber.Ctx) error { return c.SendString("pong") })
 
-	ln, err := net.Listen(fiber.NetworkTCP4, "127.0.0.1:0")
-	require.NoError(t, err)
-	served := make(chan error, 1)
-	go func() { served <- app.Listener(ln, fiber.ListenConfig{DisableStartupMessage: true}) }()
-	conn, err := net.Dial(fiber.NetworkTCP4, ln.Addr().String())
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		require.NoError(t, conn.Close())
-		require.NoError(t, app.Shutdown())
-		<-served
-	})
-	require.NoError(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
-	_, err = io.WriteString(conn, "GET /events HTTP/1.1\r\nHost: x\r\n\r\n")
-	require.NoError(t, err)
+	conn := sseTestTCPConn(t, app, "/events")
 	responses := bufio.NewReader(conn)
 	resp, err := http.ReadResponse(responses, nil)
 	require.NoError(t, err)
@@ -648,6 +657,31 @@ func Test_SSE_WriteTimeoutLeavesAReadingClient(t *testing.T) {
 	resp, err = http.ReadResponse(responses, nil)
 	require.NoError(t, err, "the connection was closed")
 	require.Equal(t, "pong", apptest.Body(t, resp))
+}
+
+// While the stream is sent, WriteTimeout takes the place of the server's WriteTimeout,
+// which would end a stream once it had run that long.
+func Test_SSE_WriteTimeoutReplacesTheServerWriteTimeout(t *testing.T) {
+	t.Parallel()
+	const serverTimeout = 50 * time.Millisecond
+	app := fiber.New(fiber.Config{WriteTimeout: serverTimeout})
+	app.Get("/events", New(Config{
+		DisableHeartbeat: true,
+		WriteTimeout:     time.Minute,
+		Handler: func(_ fiber.Ctx, stream *Stream) error {
+			for _, data := range []string{"one", "two", "three"} {
+				time.Sleep(2 * serverTimeout)
+				if err := stream.Event(Event{Data: data}); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	}))
+
+	resp, err := http.ReadResponse(bufio.NewReader(sseTestTCPConn(t, app, "/events")), nil)
+	require.NoError(t, err)
+	require.Equal(t, "data: one\n\ndata: two\n\ndata: three\n\n", apptest.Body(t, resp))
 }
 
 // A client that leaves fails the next write at once: that is no write timeout.
