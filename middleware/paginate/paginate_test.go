@@ -151,6 +151,11 @@ func Test_PageInfoPageURLs(t *testing.T) {
 			"/items?filter=a%3Bb&limit=10&page=3&q=100%25",
 			PageInfo{Page: 2, Limit: 10},
 		},
+		{
+			next, "Next keeps a stray '%' in the path and the fragment", "/files/100%?page=2#50%",
+			"/files/100%?limit=10&page=3#50%",
+			PageInfo{Page: 2, Limit: 10},
+		},
 		{next, "Next does not overflow", "/items", capped, PageInfo{Page: math.MaxInt, Limit: 10}},
 		{next, "Next offset does not overflow", "/items", cappedOffset, PageInfo{Offset: math.MaxInt - 5, Limit: 10}},
 		{nextWithKeys, "Next with keys", users, users + "?p=3&per_page=10", PageInfo{Page: 2, Limit: 10}},
@@ -170,7 +175,7 @@ func Test_PageInfoPageURLs(t *testing.T) {
 			PageInfo{config: &Config{OffsetKey: "skip"}, Page: 3, Offset: 10, Limit: 15},
 		},
 		{prevWithKeys, "Previous with keys, first page returns empty", items, "", PageInfo{Page: 1, Limit: 15}},
-		{next, "Next returns an unparsable base URL as is", "http://[::1", "http://[::1", PageInfo{Page: 2, Limit: 10}},
+		{next, "Next keeps a base URL that url.Parse rejects", "http://[::1", "http://[::1?limit=10&page=3", PageInfo{Page: 2, Limit: 10}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

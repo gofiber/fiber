@@ -8,6 +8,7 @@ import (
 	"math"
 	"net/url"
 	"slices"
+	"strings"
 
 	"github.com/gofiber/utils/v2"
 	"github.com/valyala/fasthttp"
@@ -162,18 +163,22 @@ func (p *PageInfo) NextCursorURL(baseURL string) string {
 // buildPaginationURL sets the pagination parameters and preserves the rest of
 // the query, except for keys explicitly removed by the caller.
 func buildPaginationURL(baseURL, pageParam, pageValue, limitParam, limitValue string, remove ...string) string {
-	u, err := url.Parse(baseURL)
-	if err != nil {
-		return baseURL
+	// Only the query is rebuilt. The path and the fragment are kept byte for
+	// byte: url.Parse would reject a stray '%' in them, and the link would then
+	// point back at the current page.
+	rest, fragment := baseURL, ""
+	if i := strings.IndexByte(rest, '#'); i >= 0 {
+		rest, fragment = rest[:i], rest[i:]
 	}
-	// Parse the query the way c.Query does: u.Query would drop a pair holding
-	// a ';' or a stray '%', which Fiber reads literally.
+	path, rawQuery, _ := strings.Cut(rest, "?")
+	// Parse the query the way c.Query does: url.ParseQuery would drop a pair
+	// holding a ';' or a stray '%', which Fiber reads literally.
 	args := fasthttp.AcquireArgs()
 	defer fasthttp.ReleaseArgs(args)
-	args.Parse(u.RawQuery)
+	args.Parse(rawQuery)
 	q := url.Values{}
 	for k, v := range args.All() {
-		// No copy needed: args is released only after u.String() has copied the result.
+		// No copy needed: args is released only after the result has been built.
 		q.Add(utils.UnsafeString(k), utils.UnsafeString(v))
 	}
 	for _, key := range remove {
@@ -181,8 +186,7 @@ func buildPaginationURL(baseURL, pageParam, pageValue, limitParam, limitValue st
 	}
 	q.Set(pageParam, pageValue)
 	q.Set(limitParam, limitValue)
-	u.RawQuery = encodeQueryValues(q)
-	return u.String()
+	return path + "?" + encodeQueryValues(q) + fragment
 }
 
 // encodeQueryValues renders q exactly like url.Values.Encode — keys sorted,
