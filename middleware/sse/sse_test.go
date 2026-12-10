@@ -1326,6 +1326,31 @@ func Test_SSE_UnreadBodyRunsOnDiscard(t *testing.T) {
 	require.Equal(t, int32(20), discards.Load(), "the response ends after OnDiscard")
 }
 
+// The server sends the response header before it reads the body, so a connection that
+// fails then, as one to a client that has left does, closes the body unread: OnDiscard
+// runs instead of Handler and OnClose.
+func Test_SSE_ConnectionGoneBeforeTheHeaderRunsOnDiscard(t *testing.T) {
+	t.Parallel()
+	discarded := make(chan struct{})
+	app := fiber.New()
+	app.Get("/events", func(c fiber.Ctx) error {
+		if err := c.RequestCtx().Conn().Close(); err != nil {
+			return fmt.Errorf("close the connection: %w", err)
+		}
+		return c.Next()
+	}, New(Config{
+		Handler: func(fiber.Ctx, *Stream) error {
+			t.Error("Handler ran for a connection that was gone")
+			return nil
+		},
+		OnClose:   func(fiber.Ctx, error) { t.Error("OnClose ran for a connection that was gone") },
+		OnDiscard: func(fiber.Ctx) { close(discarded) },
+	}))
+
+	sseTestConn(t, app)
+	apptest.Recv(t, discarded, time.Second, "OnDiscard was not called")
+}
+
 // A middleware or the error handler that replaces the response closes the body of
 // the stream unread, which runs OnDiscard with the stream's request.
 func Test_SSE_ReplacedResponseRunsOnDiscard(t *testing.T) {
