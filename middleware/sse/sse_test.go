@@ -619,6 +619,36 @@ func Test_SSE_WriteTimeoutCutsAClientThatStopsReading(t *testing.T) {
 	}
 }
 
+// The connection of a client that did not take a write is closed at once, not when a
+// handler that does not watch the stream gets around to returning.
+func Test_SSE_WriteTimeoutClosesTheConnectionOfABusyHandler(t *testing.T) {
+	t.Parallel()
+	cut, release := make(chan struct{}), make(chan struct{})
+	app := fiber.New()
+	app.Get("/events", New(Config{
+		DisableHeartbeat: true,
+		WriteTimeout:     50 * time.Millisecond,
+		Handler: func(_ fiber.Ctx, stream *Stream) error {
+			go func() {
+				<-stream.Done()
+				close(cut)
+			}()
+			if err := stream.Event(Event{Data: strings.Repeat("x", 64<<10)}); err != nil {
+				return err
+			}
+			<-release // a call that does not watch the stream
+			return nil
+		},
+	}))
+
+	conn := sseTestConn(t, app, "/events")
+	t.Cleanup(func() { close(release) })
+	apptest.Recv(t, cut, time.Second, "the write to the client that does not read did not time out")
+	// Only now does the client read: what the server wrote before the cut, then EOF.
+	_, err := io.Copy(io.Discard, conn)
+	require.NoError(t, err, "the connection stayed open while the handler ran")
+}
+
 // WriteTimeout bounds a write, not the wait for the next event or the end: a client
 // that reads gets the whole stream, and its connection serves the next request.
 func Test_SSE_WriteTimeoutLeavesAReadingClient(t *testing.T) {

@@ -172,6 +172,13 @@ func (b *streamBody) Close() error {
 		}
 		if b.writeTimedOut() {
 			b.stream.timedOut.Store(true)
+			select {
+			case <-b.done:
+			default:
+				// A handler that does not watch the stream can take long to return: close the
+				// connection of the client that did not take the write now, not only after it.
+				_ = b.fctx.Conn().Close() //nolint:errcheck // a write to it failed already, and fasthttp closes it too
+			}
 		}
 		// Closing the pipe first frees a write that holds the stream lock.
 		b.closeErr = b.reader.Close()
