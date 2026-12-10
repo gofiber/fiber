@@ -2,7 +2,9 @@ package paginate
 
 import (
 	"encoding/json"
+	"maps"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -306,4 +308,58 @@ func Test_PaginateLinkHeaderAutoEnd(t *testing.T) {
 
 	resp := apptest.ExpectBody(t, app, "/items", fiber.StatusOK, "ended")
 	require.Empty(t, resp.Header.Get(fiber.HeaderLink))
+}
+
+// Test_PaginateCursorLinksBothWays pages ids 1 to 30 by 10, forward and back,
+// following the next and prev links of the Link header through the app.
+func Test_PaginateCursorLinksBothWays(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(New(Config{LinkHeader: true, PreviousCursorKey: "before"}))
+	app.Get("/items", func(c fiber.Ctx) error {
+		info, ok := FromContext(c)
+		if !ok {
+			return fiber.ErrBadRequest
+		}
+		first, last := 1, 10
+		if id, ok := info.CursorValues()["id"].(float64); ok {
+			if info.Backward {
+				last = int(id) - 1
+				first = max(last-9, 1)
+			} else {
+				first = int(id) + 1
+				last = min(first+9, 30)
+			}
+		}
+		if first > 1 {
+			if err := info.SetPreviousCursor(map[string]any{"id": first}); err != nil {
+				return err
+			}
+		}
+		if last < 30 {
+			if err := info.SetNextCursor(map[string]any{"id": last}); err != nil {
+				return err
+			}
+		}
+		return c.SendString(strconv.Itoa(first) + "-" + strconv.Itoa(last))
+	})
+
+	resp := apptest.ExpectBody(t, app, "/items", fiber.StatusOK, "1-10")
+	links := linkTargets(t, resp.Header.Get(fiber.HeaderLink))
+	require.Equal(t, []string{"next"}, slices.Sorted(maps.Keys(links)))
+	for _, step := range []struct {
+		follow, body string
+		rels         []string
+	}{
+		{"next", "11-20", []string{"first", "next", "prev"}},
+		{"next", "21-30", []string{"first", "prev"}},
+		{"prev", "11-20", []string{"first", "next", "prev"}},
+		{"prev", "1-10", []string{"first", "next"}},
+		{"next", "11-20", []string{"first", "next", "prev"}},
+	} {
+		target := links[step.follow]
+		resp = apptest.ExpectBody(t, app, target, fiber.StatusOK, step.body)
+		links = linkTargets(t, resp.Header.Get(fiber.HeaderLink))
+		require.Equal(t, step.rels, slices.Sorted(maps.Keys(links)), target)
+	}
 }

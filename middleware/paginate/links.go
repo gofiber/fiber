@@ -118,9 +118,9 @@ func (p *PageInfo) keyConfig() *Config {
 }
 
 // cursorMode reports whether p pages by cursor: the request carried a cursor,
-// or the handler set the cursor of the next page.
+// or the handler set the cursor of the next or the previous page.
 func (p *PageInfo) cursorMode() bool {
-	return p.Cursor != "" || p.NextCursor != ""
+	return p.Cursor != "" || p.NextCursor != "" || p.PreviousCursor != ""
 }
 
 // cursorLinks returns the links of a page in cursor mode.
@@ -129,6 +129,7 @@ func (p *PageInfo) cursorLinks(baseURL string, cfg *Config) Links {
 	if p.Cursor != "" {
 		links.First = buildPaginationURL(baseURL, p.cursorStaleKeys(), cfg.LimitKey, utils.FormatInt(int64(p.Limit)))
 	}
+	links.Prev = p.PreviousCursorURL(baseURL)
 	// A next link with an empty cursor would lead back to the first page.
 	if p.NextCursor != "" {
 		links.Next = p.NextCursorURL(baseURL)

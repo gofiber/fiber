@@ -57,6 +57,16 @@ type Config struct {
 	// Optional. Default: ""
 	CursorParam string
 
+	// PreviousCursorKey is the query string key for a cursor that pages
+	// backward, such as "before": the page holds the items just before the
+	// cursor's position, and PageInfo.Backward is set. SetPreviousCursor and
+	// PreviousCursorURL make the cursor and the link a client sends it with.
+	// It must differ from CursorKey and CursorParam, and a request that
+	// carries both a forward and a backward cursor is answered 400.
+	//
+	// Optional. Default: "", which disables backward cursors.
+	PreviousCursorKey string
+
 	// AllowedSorts is the list of allowed sort fields.
 	//
 	// Optional. Default: nil
@@ -147,6 +157,9 @@ func configDefault(config ...Config) Config {
 	}
 	if len(cfg.AllowedSorts) > 0 && !slices.Contains(cfg.AllowedSorts, cfg.DefaultSort) {
 		cfg.DefaultSort = cfg.AllowedSorts[0]
+	}
+	if previous := cfg.PreviousCursorKey; previous != "" && (previous == cfg.CursorKey || previous == cfg.CursorParam) {
+		panic("paginate: PreviousCursorKey must differ from CursorKey and CursorParam")
 	}
 
 	return cfg

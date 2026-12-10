@@ -107,6 +107,45 @@ app.Get("/feed", func(c fiber.Ctx) error {
 
 A request with a non-empty cursor is handled as cursor pagination: the page and offset parameters are ignored, so `Page` and `Offset` are `0` and `Start()` returns `0`. An empty cursor falls back to page-based pagination.
 
+### Backward Cursors
+
+`PreviousCursorKey` names a second cursor parameter that pages backward, as Stripe's `ending_before` does. A request with it sets `Backward`: the page holds the items just before the cursor's position, so the handler queries in the reverse order and reverses the rows it gets. `SetPreviousCursor` makes the cursor of the previous page:
+
+```go
+app.Use(paginate.New(paginate.Config{
+    PreviousCursorKey: "before",
+    LinkHeader:        true,
+}))
+
+app.Get("/feed", func(c fiber.Ctx) error {
+    pageInfo, ok := paginate.FromContext(c)
+    if !ok {
+        return fiber.ErrBadRequest
+    }
+
+    // Backward: WHERE id < cursor ORDER BY id DESC, then reverse the rows.
+    // Otherwise: WHERE id > cursor ORDER BY id ASC.
+    items, hasNext, hasPrevious := query(pageInfo.CursorValues(), pageInfo.Backward, pageInfo.Limit)
+
+    if hasPrevious {
+        if err := pageInfo.SetPreviousCursor(map[string]any{"id": items[0].ID}); err != nil {
+            return err
+        }
+    }
+    if hasNext {
+        if err := pageInfo.SetNextCursor(map[string]any{"id": items[len(items)-1].ID}); err != nil {
+            return err
+        }
+    }
+    return c.JSON(fiber.Map{"data": items, "page": pageInfo})
+})
+
+// GET /feed?cursor=<token>  pages forward
+// GET /feed?before=<token>  pages backward
+```
+
+A request that carries both a forward and a backward cursor is answered `400 Bad Request` with `conflicting cursors`. `PreviousCursorKey` is empty by default, so the middleware reads no `before` parameter an application may use for something else, and it must differ from `CursorKey` and `CursorParam`, or `New` panics. Without it, `PreviousCursorURL` returns an empty string and the `Link` header has no `prev` link in cursor mode, since the middleware would not read the cursor of such a link.
+
 ### Link Header
 
 A handler that knows the number of items sets it with `SetTotal`, and the middleware adds a `Link` header ([RFC 8288](https://www.rfc-editor.org/rfc/rfc8288)) with the first, previous, next and last pages to a successful response:
@@ -144,7 +183,7 @@ A page links to:
 - `first` and `prev` unless it is the first page.
 - `next` when the total says a later page exists or, without a total, when the handler set `HasMore`. A page with neither has no `next` link, so a client or crawler that follows `next` links stops.
 - `last` when the total is known and the page is not the last one. With a positive offset, `last` is the offset that following `next` links from the page ends on: `/items?offset=25&limit=10` with 95 items links to offset `85`.
-- With a cursor, `first` is the URL without one, `next` needs `SetNextCursor`, and there is no `last`.
+- With a cursor, `first` is the URL without one, `next` needs `SetNextCursor`, `prev` needs `SetPreviousCursor` and a `PreviousCursorKey`, and there is no `last`.
 
 The link targets are relative references built from the request URI, which RFC 8288 Section 3.1 has recipients resolve against the URL of the request. For clients that follow a link as given, such as Python's `requests`, `LinkBaseURL` builds them from an absolute URL. Take its host from your configuration, not from the request's `Host` header:
 
@@ -188,6 +227,7 @@ app.Use(paginate.New(paginate.Config{
 | OffsetKey    | `string`                 | Query string key for offset.                                       | `"offset"` |
 | CursorKey    | `string`                 | Query string key for cursor-based pagination.                      | `"cursor"` |
 | CursorParam  | `string`                 | Optional alias for the cursor query key.                           | `""`       |
+| PreviousCursorKey | `string`            | Query string key for a cursor that pages backward. Empty disables backward cursors. See [Backward Cursors](#backward-cursors). | `""`       |
 | MaxLimit     | `int`                    | Maximum items per page. A value below 1 selects the default.       | `100` (`paginate.DefaultMaxLimit`) |
 | Strict       | `bool`                   | Answers `400 Bad Request` for a page, limit or offset that is not an integer or is out of range, and for a sort field outside `AllowedSorts`, instead of using the defaults. See [Strict Mode](#strict-mode). | `false`    |
 | LinkHeader   | `bool`                   | Adds the page's links to the `Link` header of a response the handler returned without an error and with a 2xx status. | `false`    |
@@ -221,6 +261,8 @@ The `PageInfo` struct is stored in the request context. Its fields, with the JSO
 | `Sort`       | `sort`        | Parsed sort fields as `[]SortField`. It holds the default sort, ascending, when the request names no allowed field. |
 | `Cursor`     | `cursor`      | Cursor token of the request. Omitted from the JSON when empty.                                   |
 | `NextCursor` | `next_cursor` | Token for the next page, set by `SetNextCursor`. Omitted from the JSON when empty.               |
+| `PreviousCursor` | `previous_cursor` | Token for the previous page, set by `SetPreviousCursor`. Omitted from the JSON when empty. |
+| `Backward`   | `backward`    | `true` when `Cursor` came through `PreviousCursorKey`: the page holds the items before the cursor's position. Omitted from the JSON when `false`. |
 | `HasMore`    | `has_more`    | Set to `true` by `SetNextCursor`. Omitted from the JSON when `false`. In page or offset mode, a handler without a total sets it for a `next` link. |
 | `Total`      | `total`       | Number of items in all pages as a `*int`, set by `SetTotal`. `nil` while unknown and then omitted from the JSON; a known `0` is written. |
 
@@ -240,6 +282,9 @@ Each `SortField` has a `Field` name and an `Order`, serialized as `field` and `o
 | `NextCursorURLWithKeys(baseURL, cursorKey, limitKey)` | Generates next cursor URL with custom query keys (empty if no more) |
 | `CursorValues()`                                | Decodes cursor token into key-value map (`nil` for an empty or invalid token); numbers decode as `float64` with the default JSON decoder |
 | `SetNextCursor(values)`                         | Encodes values into cursor token, sets `NextCursor` and `HasMore`; returns an error wrapping `paginate.ErrCursorEncode` |
+| `SetPreviousCursor(values)`                     | Encodes values into the previous page's cursor token and sets `PreviousCursor`; returns an error wrapping `paginate.ErrCursorEncode` |
+| `PreviousCursorURL(baseURL)`                    | Generates previous cursor URL with the configured `PreviousCursorKey` (empty without a previous cursor or the key) |
+| `PreviousCursorURLWithKeys(baseURL, cursorKey, limitKey)` | Generates previous cursor URL with custom query keys (empty without a previous cursor) |
 | `SetTotal(total)`                               | Sets `Total`; a negative total counts as `0`                   |
 | `TotalPages() int`                              | Number of pages the total fills at `Limit`, at least `1`; `0` while the total is unknown |
 | `Links(baseURL) Links`                          | Returns the `First`, `Prev`, `Next` and `Last` URLs (JSON `first`, `prev`, `next`, `last`, each omitted when empty), built from `baseURL` with the configured keys |

@@ -57,6 +57,16 @@ func New(config ...Config) fiber.Handler {
 		if cursorRaw == "" && cfg.CursorParam != "" {
 			cursorRaw = c.Query(cfg.CursorParam)
 		}
+		backward := false
+		if cfg.PreviousCursorKey != "" {
+			if previous := c.Query(cfg.PreviousCursorKey); previous != "" {
+				// Which way to page would be a guess.
+				if cursorRaw != "" {
+					return fiber.NewError(fiber.StatusBadRequest, "conflicting cursors")
+				}
+				cursorRaw, backward = previous, true
+			}
+		}
 
 		if cursorRaw != "" {
 			if len(cursorRaw) > maxCursorLen {
@@ -76,6 +86,7 @@ func New(config ...Config) fiber.Handler {
 				Limit:         limit,
 				Sort:          sorts,
 				Cursor:        cursorRaw,
+				Backward:      backward,
 				cursorData:    obj,
 				config:        &cfg,
 				jsonMarshal:   appCfg.JSONEncoder,

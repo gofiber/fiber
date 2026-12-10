@@ -46,14 +46,20 @@ type PageInfo struct {
 	config        *Config
 	// Total is the number of items in all pages, set by SetTotal. It is nil
 	// while unknown, so a known total of zero is still written to the JSON.
-	Total      *int        `json:"total,omitempty"`
-	Cursor     string      `json:"cursor,omitempty"`
-	NextCursor string      `json:"next_cursor,omitempty"`
-	Sort       []SortField `json:"sort"`
-	Page       int         `json:"page"`
-	Limit      int         `json:"limit"`
-	Offset     int         `json:"offset"`
-	HasMore    bool        `json:"has_more,omitempty"`
+	Total      *int   `json:"total,omitempty"`
+	Cursor     string `json:"cursor,omitempty"`
+	NextCursor string `json:"next_cursor,omitempty"`
+	// PreviousCursor is the cursor of the previous page, set by
+	// SetPreviousCursor.
+	PreviousCursor string      `json:"previous_cursor,omitempty"`
+	Sort           []SortField `json:"sort"`
+	Page           int         `json:"page"`
+	Limit          int         `json:"limit"`
+	Offset         int         `json:"offset"`
+	HasMore        bool        `json:"has_more,omitempty"`
+	// Backward is set when Cursor came through Config.PreviousCursorKey: the
+	// page holds the items just before the cursor's position.
+	Backward bool `json:"backward,omitempty"`
 	// linked is set once SetLinkHeader wrote the links of this page.
 	linked bool
 }
@@ -197,6 +203,29 @@ func (p *PageInfo) NextCursorURL(baseURL string) string {
 	return p.NextCursorURLWithKeys(baseURL, "cursor", "limit")
 }
 
+// PreviousCursorURLWithKeys returns the URL for the previous cursor page using
+// custom query keys. Returns empty string if PreviousCursor is empty. Like
+// NextCursorURLWithKeys, the link drops the other cursor keys and the page and
+// offset keys.
+func (p *PageInfo) PreviousCursorURLWithKeys(baseURL, cursorKey, limitKey string) string {
+	if p.PreviousCursor == "" {
+		return ""
+	}
+	limit := utils.FormatInt(int64(p.Limit))
+	return buildPaginationURL(baseURL, p.cursorStaleKeys(), cursorKey, p.PreviousCursor, limitKey, limit)
+}
+
+// PreviousCursorURL returns the URL for the previous cursor page using the
+// configured PreviousCursorKey and LimitKey. Returns empty string if
+// PreviousCursor is empty or no PreviousCursorKey is configured, as the
+// middleware would not read the cursor of such a link.
+func (p *PageInfo) PreviousCursorURL(baseURL string) string {
+	if p.config == nil || p.config.PreviousCursorKey == "" {
+		return ""
+	}
+	return p.PreviousCursorURLWithKeys(baseURL, p.config.PreviousCursorKey, p.config.LimitKey)
+}
+
 // cursorStaleKeys returns the query keys a cursor link removes: those the
 // middleware reads a cursor from, and the page and offset keys. Without a
 // config they are the default keys.
@@ -207,6 +236,9 @@ func (p *PageInfo) cursorStaleKeys() []string {
 	keys := []string{p.config.CursorKey, p.config.PageKey, p.config.OffsetKey}
 	if p.config.CursorParam != "" {
 		keys = append(keys, p.config.CursorParam)
+	}
+	if p.config.PreviousCursorKey != "" {
+		keys = append(keys, p.config.PreviousCursorKey)
 	}
 	return keys
 }
@@ -316,22 +348,42 @@ func (p *PageInfo) CursorValues() map[string]any {
 // SetNextCursor encodes a key-value map into an opaque cursor token
 // and sets both NextCursor and HasMore on the PageInfo.
 func (p *PageInfo) SetNextCursor(values map[string]any) error {
+	encoded, err := p.encodeCursor(values)
+	if err != nil {
+		return err
+	}
+	p.NextCursor = encoded
+	p.HasMore = true
+	return nil
+}
+
+// SetPreviousCursor encodes a key-value map into the opaque cursor token of
+// the previous page and sets PreviousCursor on the PageInfo. A client sends
+// it back with Config.PreviousCursorKey, which PreviousCursorURL builds the
+// link with.
+func (p *PageInfo) SetPreviousCursor(values map[string]any) error {
+	encoded, err := p.encodeCursor(values)
+	if err != nil {
+		return err
+	}
+	p.PreviousCursor = encoded
+	return nil
+}
+
+// encodeCursor encodes values into a cursor token.
+func (p *PageInfo) encodeCursor(values map[string]any) (string, error) {
 	marshal := p.jsonMarshal
 	if marshal == nil {
 		marshal = json.Marshal
 	}
 	data, err := marshal(values)
 	if err != nil {
-		return fmt.Errorf("%w: %w", ErrCursorEncode, err)
+		return "", fmt.Errorf("%w: %w", ErrCursorEncode, err)
 	}
 
 	encoded := base64.RawURLEncoding.EncodeToString(data)
 	if len(encoded) > maxCursorLen {
-		return fmt.Errorf("%w: cursor token exceeds maximum length (%d)", ErrCursorEncode, maxCursorLen)
+		return "", fmt.Errorf("%w: cursor token exceeds maximum length (%d)", ErrCursorEncode, maxCursorLen)
 	}
-
-	p.NextCursor = encoded
-	p.HasMore = true
-
-	return nil
+	return encoded, nil
 }
