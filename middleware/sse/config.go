@@ -26,16 +26,16 @@ type Config struct {
 	// OnDiscard is called instead of Handler and OnClose when the response body is
 	// closed before the server reads it, so the stream never starts: another
 	// middleware or the error handler replaced the response, the request was a
-	// HEAD request, the timeout middleware answered it, or the connection failed
-	// as the server sent the response header, as it does to a client that has
-	// left. Use it to stop work started for the stream. c is the stream's request,
-	// as in OnClose.
+	// HEAD request, or the timeout middleware answered it. Use it to stop work
+	// started for the stream. c is the stream's request, as in OnClose.
 	//
 	// Optional. Default: nil
 	OnDiscard func(c fiber.Ctx)
 
 	// Retry controls the reconnection delay sent to clients.
-	// Values less than or equal to zero disable the initial retry field.
+	// Values less than or equal to zero disable the initial retry field: the
+	// stream then starts with an empty comment, which like that field takes the
+	// response header to the client before Handler has an event to send.
 	//
 	// Optional. Default: 0
 	Retry time.Duration

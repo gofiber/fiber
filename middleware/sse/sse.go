@@ -73,10 +73,6 @@ func New(config ...Config) fiber.Handler {
 		c.Abandon()
 
 		fctx := c.RequestCtx()
-		// The server holds the header until the first bytes of the body: send it at once, so the
-		// client knows the stream is open (EventSource fires open) before there is an event to send.
-		fctx.Response.ImmediateHeaderFlush = true
-
 		body := &streamBody{stream: stream, c: c, onDiscard: cfg.OnDiscard, done: make(chan struct{})}
 		// Only on a connection fasthttp's server serves, which numbers its requests from one:
 		// a deadline on the connection of a context built with Init panics, and Done panics
@@ -112,11 +108,17 @@ func New(config ...Config) fiber.Handler {
 			}()
 			defer stream.closeStream()
 
+			// The server sends the response header with the first bytes of the body, so write some
+			// at once: the client then knows the stream is open (EventSource fires open) before
+			// Handler has an event to send, and the header goes out in a write that WriteTimeout
+			// bounds. Without a retry field to send, a comment does it, which a client ignores.
 			if cfg.Retry > 0 {
 				streamErr = stream.Retry(cfg.Retry)
-				if streamErr != nil {
-					return
-				}
+			} else {
+				streamErr = stream.Comment("")
+			}
+			if streamErr != nil {
+				return
 			}
 
 			if !cfg.DisableHeartbeat {

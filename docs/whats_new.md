@@ -2347,13 +2347,13 @@ Fiber now includes an [SSE middleware](./middleware/sse.md) for Server-Sent Even
 disconnect detection through flush errors while leaving application-level hubs, topics, replay stores, and
 pub/sub bridges to user code or recipes.
 
-`Handler` starts when the server begins to send the response body, after the middleware before the route has
-returned from `c.Next()` and the response header has gone out, so a client sees the stream open before the first
-event. The server waits for `Handler` and `OnClose` before it reuses the request. The middleware no longer sets
-`Connection: keep-alive`: an HTTP/1.1 connection persists without it, and it went out next to the `Connection: close`
-the server sends when a connection ends with the response. A
-response whose body is never sent, such as the answer to a `HEAD` request or one that another middleware or the
-error handler replaced, runs neither, but `OnDiscard`, where work started for the stream can be stopped.
+`Handler` starts when the server begins to send the response body, after the middleware before the route has returned
+from `c.Next()`. A stream begins with its `retry` field or, without one, an empty comment, which takes the response
+header to the client, so that it sees the stream open before the first event. The server waits for `Handler` and
+`OnClose` before it reuses the request. The middleware no longer sets `Connection: keep-alive`: an HTTP/1.1 connection
+persists without it, and it went out next to the `Connection: close` the server sends when a connection ends with the
+response. A response whose body is never sent, such as the answer to a `HEAD` request or one that another middleware
+or the error handler replaced, runs neither, but `OnDiscard`, where work started for the stream can be stopped.
 
 `WriteTimeout` cuts a client that keeps its connection open without reading, which makes a write block instead of
 fail: once the server has been writing for that long, the connection is closed and the stream ends with
