@@ -60,7 +60,8 @@ func New(config ...Config) fiber.Handler {
 	return func(c fiber.Ctx) error {
 		c.Set(fiber.HeaderContentType, fiber.MIMETextEventStream)
 		c.Set(fiber.HeaderCacheControl, "no-cache")
-		c.Set(fiber.HeaderConnection, "keep-alive")
+		// No Connection field: an HTTP/1.1 connection persists by default, and the server sends
+		// keep-alive to an HTTP/1.0 client that asked for it and close when it ends the connection.
 		c.Set("X-Accel-Buffering", "no")
 
 		// A Stream kept past the request must not alias its header buffer.

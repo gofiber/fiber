@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/textproto"
 	"os"
 	"strings"
 	"sync"
@@ -355,10 +356,47 @@ func Test_SSE_NewWritesHeadersAndEvents(t *testing.T) {
 	require.Equal(t, fiber.StatusOK, resp.StatusCode)
 	require.Equal(t, fiber.MIMETextEventStream, resp.Header.Get(fiber.HeaderContentType))
 	require.Equal(t, "no-cache", resp.Header.Get(fiber.HeaderCacheControl))
-	require.Equal(t, "keep-alive", resp.Header.Get(fiber.HeaderConnection))
 	require.Equal(t, "no", resp.Header.Get("X-Accel-Buffering"))
 
 	require.Equal(t, "retry: 1000\n\nevent: ready\ndata: ok\n\n", apptest.Body(t, resp))
+}
+
+// The server says whether the connection persists: nothing for HTTP/1.1, where it is the
+// default, keep-alive for an HTTP/1.0 client that asked for it, close otherwise. A stream
+// adds no Connection field of its own, which would contradict a close.
+func Test_SSE_ConnectionHeaderFollowsTheConnection(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Get("/events", New(Config{
+		DisableHeartbeat: true,
+		Handler:          func(_ fiber.Ctx, stream *Stream) error { return stream.Comment("open") },
+	}))
+	ln := apptest.Serve(t, app, fiber.ListenConfig{DisableStartupMessage: true})
+
+	for _, tc := range []struct {
+		name    string
+		request string
+		want    []string
+	}{
+		{name: "HTTP/1.1", request: "GET /events HTTP/1.1\r\nHost: x\r\n\r\n"},
+		{name: "HTTP/1.1 close", request: "GET /events HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", want: []string{"close"}},
+		{name: "HTTP/1.0", request: "GET /events HTTP/1.0\r\n\r\n", want: []string{"close"}},
+		{name: "HTTP/1.0 keep-alive", request: "GET /events HTTP/1.0\r\nConnection: keep-alive\r\n\r\n", want: []string{"keep-alive"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			conn := apptest.Dial(t, ln)
+			_, err := io.WriteString(conn, tc.request)
+			require.NoError(t, err)
+			// Not http.ReadResponse, which drops a Connection field that holds close.
+			response := textproto.NewReader(bufio.NewReader(conn))
+			_, err = response.ReadLine()
+			require.NoError(t, err)
+			header, err := response.ReadMIMEHeader()
+			require.NoError(t, err)
+			require.Equal(t, tc.want, header.Values(fiber.HeaderConnection))
+		})
+	}
 }
 
 // The client gets the response header, so EventSource fires open, while the handler

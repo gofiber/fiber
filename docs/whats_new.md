@@ -1066,8 +1066,6 @@ With this new method, you can implement:
 app.Get("/sse", func(c fiber.Ctx) error {
     c.Set("Content-Type", "text/event-stream")
     c.Set("Cache-Control", "no-cache")
-    c.Set("Connection", "keep-alive")
-    c.Set("Transfer-Encoding", "chunked")
 
     return c.SendStreamWriter(func(w *bufio.Writer) {
         // Pace the events: a loop without a pause streams to every client as
@@ -1086,6 +1084,9 @@ app.Get("/sse", func(c fiber.Ctx) error {
     })
 })
 ```
+
+The server frames the stream and manages the `Connection` and `Transfer-Encoding` fields itself. For Server-Sent
+Events, the [SSE middleware](./middleware/sse.md) adds heartbeats, event formatting and disconnect detection.
 
 You can find more details about this feature in [/docs/api/ctx.md](./api/ctx.md).
 
@@ -2348,7 +2349,9 @@ pub/sub bridges to user code or recipes.
 
 `Handler` starts when the server begins to send the response body, after the middleware before the route has
 returned from `c.Next()` and the response header has gone out, so a client sees the stream open before the first
-event. The server waits for `Handler` and `OnClose` before it reuses the request. A
+event. The server waits for `Handler` and `OnClose` before it reuses the request. The middleware no longer sets
+`Connection: keep-alive`: an HTTP/1.1 connection persists without it, and it went out next to the `Connection: close`
+the server sends when a connection ends with the response. A
 response whose body is never sent, such as the answer to a `HEAD` request or one that another middleware or the
 error handler replaced, runs neither, but `OnDiscard`, where work started for the stream can be stopped.
 
