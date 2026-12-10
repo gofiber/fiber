@@ -723,6 +723,9 @@ func Test_ParseSortQuery(t *testing.T) {
 		{"Empty AllowedSorts falls back to default sort", "email,-phone", []string{}, "id", idAsc},
 		{"Bare dash is skipped", "-", nil, "id", idAsc},
 		{"Dash in comma list is skipped", "name,-,email", nil, "id", idAsc},
+		{"Repeated field counts once", "name,name,-name", all, "id", nameAsc},
+		{"First direction of a repeated field wins", "-name,name", all, "id", []SortField{{Field: "name", Order: DESC}}},
+		{"Repeated field keeps its first place", "name,date,name", all, "id", []SortField{{Field: "name", Order: ASC}, {Field: "date", Order: ASC}}},
 	}
 
 	for _, tt := range tests {

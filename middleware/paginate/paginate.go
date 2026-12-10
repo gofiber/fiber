@@ -101,14 +101,15 @@ func FromContext(ctx any) (*PageInfo, bool) {
 }
 
 func parseSortQuery(query string, allowedSorts []string, defaultSort string) []SortField {
-	if query == "" {
+	if query == "" || len(allowedSorts) == 0 {
 		return []SortField{{Field: defaultSort, Order: ASC}}
 	}
 
-	// One comma-separated element per sort field, so the comma count bounds
-	// the result; counting is allocation-free, unlike the []string that
-	// strings.Split materialized for the same number on every request.
-	sortFields := make([]SortField, 0, strings.Count(query, ",")+1)
+	// One comma-separated element per sort field, and each allowed field
+	// counts once, so both bound the result; counting is allocation-free,
+	// unlike the []string that strings.Split materialized for the same number
+	// on every request.
+	sortFields := make([]SortField, 0, min(strings.Count(query, ",")+1, len(allowedSorts)))
 
 	// SplitTrimSeq walks the elements of an HTTP list field (RFC 9110
 	// Section 5.6.1) in place: already trimmed, empty elements skipped.
@@ -121,7 +122,9 @@ func parseSortQuery(query string, allowedSorts []string, defaultSort string) []S
 				continue
 			}
 		}
-		if slices.Contains(allowedSorts, field) {
+		// A field named again would sort by a key the first one already
+		// ordered by, and repeating it makes the list as long as the URL.
+		if slices.Contains(allowedSorts, field) && !hasSortField(sortFields, field) {
 			sortFields = append(sortFields, SortField{Field: field, Order: order})
 		}
 	}
@@ -131,4 +134,14 @@ func parseSortQuery(query string, allowedSorts []string, defaultSort string) []S
 	}
 
 	return sortFields
+}
+
+// hasSortField reports whether fields already sorts by field.
+func hasSortField(fields []SortField, field string) bool {
+	for _, f := range fields {
+		if f.Field == field {
+			return true
+		}
+	}
+	return false
 }

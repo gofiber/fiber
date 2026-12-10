@@ -198,7 +198,7 @@ A cursor link drops the page and offset parameters, which a cursor request ignor
 - Limit is capped at `MaxLimit` (default: 100, configurable) to prevent excessive memory usage
 - Page values below 1 reset to 1
 - Negative offsets reset to 0
-- Sort fields are validated against `AllowedSorts`
+- Sort fields are validated against `AllowedSorts`, and a field named more than once counts once, in the place and direction it was first given: `sort=name,-name,date` sorts by `name` ascending, then `date`
 - Cursor tokens exceeding 2048 characters are rejected with `400 Bad Request`
 - `SetNextCursor` returns an error if the encoded token would exceed 2048 characters, preventing the server from issuing cursors it would later reject
 - Invalid cursor tokens return `400 Bad Request` via Fiber's error handler
