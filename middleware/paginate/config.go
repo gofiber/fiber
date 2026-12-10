@@ -67,6 +67,16 @@ type Config struct {
 	// Optional. Default: "", which disables backward cursors.
 	PreviousCursorKey string
 
+	// CursorSecret signs the cursor tokens SetNextCursor and SetPreviousCursor
+	// make with HMAC-SHA256, and the middleware answers 400 to a cursor whose
+	// signature does not match, so a client can neither forge a cursor nor
+	// change the values in one. The values stay readable: a signed cursor is
+	// not encrypted. It must hold at least 32 bytes from a secure random
+	// source; changing it ends the cursors clients hold.
+	//
+	// Optional. Default: nil, which leaves cursors unsigned.
+	CursorSecret []byte
+
 	// AllowedSorts is the list of allowed sort fields.
 	//
 	// Optional. Default: nil
@@ -158,6 +168,11 @@ func configDefault(config ...Config) Config {
 	if len(cfg.AllowedSorts) > 0 && !slices.Contains(cfg.AllowedSorts, cfg.DefaultSort) {
 		cfg.DefaultSort = cfg.AllowedSorts[0]
 	}
+	if n := len(cfg.CursorSecret); n > 0 && n < minCursorSecretLen {
+		panic("paginate: CursorSecret must hold at least 32 bytes")
+	}
+	// The config keeps its own copy, which the caller cannot change later.
+	cfg.CursorSecret = slices.Clone(cfg.CursorSecret)
 	if previous := cfg.PreviousCursorKey; previous != "" && (previous == cfg.CursorKey || previous == cfg.CursorParam) {
 		panic("paginate: PreviousCursorKey must differ from CursorKey and CursorParam")
 	}

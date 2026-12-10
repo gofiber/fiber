@@ -1,7 +1,6 @@
 package paginate
 
 import (
-	"encoding/base64"
 	"slices"
 	"strings"
 
@@ -57,14 +56,14 @@ func New(config ...Config) fiber.Handler {
 		if cursorRaw == "" && cfg.CursorParam != "" {
 			cursorRaw = c.Query(cfg.CursorParam)
 		}
-		backward := false
+		direction := cursorNext
 		if cfg.PreviousCursorKey != "" {
 			if previous := c.Query(cfg.PreviousCursorKey); previous != "" {
 				// Which way to page would be a guess.
 				if cursorRaw != "" {
 					return fiber.NewError(fiber.StatusBadRequest, "conflicting cursors")
 				}
-				cursorRaw, backward = previous, true
+				cursorRaw, direction = previous, cursorPrevious
 			}
 		}
 
@@ -73,12 +72,8 @@ func New(config ...Config) fiber.Handler {
 				return fiber.NewError(fiber.StatusBadRequest, "cursor too long")
 			}
 
-			data, err := base64.RawURLEncoding.DecodeString(cursorRaw)
+			obj, err := decodeCursor(cursorRaw, appCfg.JSONDecoder, cfg.CursorSecret, direction)
 			if err != nil {
-				return fiber.NewError(fiber.StatusBadRequest, "invalid cursor")
-			}
-			var obj map[string]any
-			if err := appCfg.JSONDecoder(data, &obj); err != nil {
 				return fiber.NewError(fiber.StatusBadRequest, "invalid cursor")
 			}
 
@@ -86,7 +81,7 @@ func New(config ...Config) fiber.Handler {
 				Limit:         limit,
 				Sort:          sorts,
 				Cursor:        cursorRaw,
-				Backward:      backward,
+				Backward:      direction == cursorPrevious,
 				cursorData:    obj,
 				config:        &cfg,
 				jsonMarshal:   appCfg.JSONEncoder,

@@ -1,10 +1,7 @@
 package paginate
 
 import (
-	"encoding/base64"
-	"encoding/json"
 	"errors"
-	"fmt"
 	"math"
 	"net/url"
 	"slices"
@@ -326,17 +323,12 @@ func (p *PageInfo) CursorValues() map[string]any {
 		return nil
 	}
 
-	data, err := base64.RawURLEncoding.DecodeString(p.Cursor)
+	direction := cursorNext
+	if p.Backward {
+		direction = cursorPrevious
+	}
+	values, err := decodeCursor(p.Cursor, p.jsonUnmarshal, p.cursorSecret(), direction)
 	if err != nil {
-		return nil
-	}
-
-	var values map[string]any
-	unmarshal := p.jsonUnmarshal
-	if unmarshal == nil {
-		unmarshal = json.Unmarshal
-	}
-	if err := unmarshal(data, &values); err != nil {
 		return nil
 	}
 
@@ -348,7 +340,7 @@ func (p *PageInfo) CursorValues() map[string]any {
 // SetNextCursor encodes a key-value map into an opaque cursor token
 // and sets both NextCursor and HasMore on the PageInfo.
 func (p *PageInfo) SetNextCursor(values map[string]any) error {
-	encoded, err := p.encodeCursor(values)
+	encoded, err := encodeCursor(values, p.jsonMarshal, p.cursorSecret(), cursorNext)
 	if err != nil {
 		return err
 	}
@@ -362,7 +354,7 @@ func (p *PageInfo) SetNextCursor(values map[string]any) error {
 // it back with Config.PreviousCursorKey, which PreviousCursorURL builds the
 // link with.
 func (p *PageInfo) SetPreviousCursor(values map[string]any) error {
-	encoded, err := p.encodeCursor(values)
+	encoded, err := encodeCursor(values, p.jsonMarshal, p.cursorSecret(), cursorPrevious)
 	if err != nil {
 		return err
 	}
@@ -370,20 +362,11 @@ func (p *PageInfo) SetPreviousCursor(values map[string]any) error {
 	return nil
 }
 
-// encodeCursor encodes values into a cursor token.
-func (p *PageInfo) encodeCursor(values map[string]any) (string, error) {
-	marshal := p.jsonMarshal
-	if marshal == nil {
-		marshal = json.Marshal
+// cursorSecret returns the secret the middleware that made p signs cursors
+// with, or nil.
+func (p *PageInfo) cursorSecret() []byte {
+	if p.config == nil {
+		return nil
 	}
-	data, err := marshal(values)
-	if err != nil {
-		return "", fmt.Errorf("%w: %w", ErrCursorEncode, err)
-	}
-
-	encoded := base64.RawURLEncoding.EncodeToString(data)
-	if len(encoded) > maxCursorLen {
-		return "", fmt.Errorf("%w: cursor token exceeds maximum length (%d)", ErrCursorEncode, maxCursorLen)
-	}
-	return encoded, nil
+	return p.config.CursorSecret
 }
