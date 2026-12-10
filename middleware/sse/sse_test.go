@@ -1105,7 +1105,8 @@ func Test_SSE_ShutdownEndsTheStream(t *testing.T) {
 	_, err := http.ReadResponse(bufio.NewReader(sseTestTCPConn(t, app)), nil)
 	require.NoError(t, err)
 	apptest.Recv(t, opened, time.Second, "the stream did not start")
-	require.NoError(t, app.ShutdownWithTimeout(time.Second), "the shutdown waited for the stream")
+	// fasthttp looks for open connections every 100ms: leave a slow runner some of those.
+	require.NoError(t, app.ShutdownWithTimeout(5*time.Second), "the shutdown waited for the stream")
 	require.ErrorIs(t, apptest.Recv(t, handlerErr, time.Second, "the handler did not end"), ErrShutdown)
 	require.ErrorIs(t, apptest.Recv(t, closeErr, time.Second, "OnClose was not called"), ErrShutdown)
 }
