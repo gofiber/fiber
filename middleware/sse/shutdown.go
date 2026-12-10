@@ -91,14 +91,17 @@ func (s *shutdownSignals) of(app *fiber.App) *shutdownSignal {
 	}
 
 	// Outside the lock of the registry, which the apps share: registering a hook takes the
-	// lock of the app.
+	// lock of the app. The post-shutdown hook goes first. A shutdown takes its pre-shutdown
+	// hooks when it begins and its post-shutdown hooks when it returns, so one that calls
+	// begin then calls finish too, even if it runs while these two calls are made: one that
+	// calls only finish is one whose start the signal did not see, which finish leaves alone.
 	hooks := app.Hooks()
-	hooks.OnPreShutdown(func() error {
-		signal.begin()
-		return nil
-	})
 	hooks.OnPostShutdown(func(error) error {
 		signal.finish()
+		return nil
+	})
+	hooks.OnPreShutdown(func() error {
+		signal.begin()
 		return nil
 	})
 	runtime.AddCleanup(app, s.forget, key)
