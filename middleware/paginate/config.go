@@ -168,7 +168,9 @@ func configDefault(config ...Config) Config {
 	if len(cfg.AllowedSorts) > 0 && !slices.Contains(cfg.AllowedSorts, cfg.DefaultSort) {
 		cfg.DefaultSort = cfg.AllowedSorts[0]
 	}
-	if n := len(cfg.CursorSecret); n > 0 && n < minCursorSecretLen {
+	// Only nil leaves cursors unsigned: an empty secret is one that failed to
+	// load, such as []byte(os.Getenv(name)) with the variable unset.
+	if cfg.CursorSecret != nil && len(cfg.CursorSecret) < minCursorSecretLen {
 		panic("paginate: CursorSecret must hold at least 32 bytes")
 	}
 	// The config keeps its own copy, which the caller cannot change later.

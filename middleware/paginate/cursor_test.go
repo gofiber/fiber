@@ -92,11 +92,14 @@ func Test_SignedCursorLength(t *testing.T) {
 	require.False(t, p.HasMore)
 }
 
-// Test_CursorSecretLength covers the secrets New accepts: none, or at least
-// the 32 bytes of a SHA-256 output.
+// Test_CursorSecretLength covers the secrets New accepts: none (nil), or at
+// least the 32 bytes of a SHA-256 output. An empty secret is refused, so a
+// secret that failed to load does not leave cursors unsigned.
 func Test_CursorSecretLength(t *testing.T) {
 	t.Parallel()
 	require.Panics(t, func() { New(Config{CursorSecret: make([]byte, 31)}) })
+	// What []byte(os.Getenv("CURSOR_SECRET")) gives while the variable is unset.
+	require.Panics(t, func() { New(Config{CursorSecret: []byte("")}) })
 	require.NotPanics(t, func() { New(Config{CursorSecret: make([]byte, 32)}) })
 	require.NotPanics(t, func() { New(Config{}) })
 }
