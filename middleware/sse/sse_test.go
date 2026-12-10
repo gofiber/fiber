@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -648,6 +649,105 @@ func Test_SSE_WriteTimeoutClosesTheConnectionOfABusyHandler(t *testing.T) {
 	// Only now does the client read: what the server wrote before the cut, then EOF.
 	_, err := io.Copy(io.Discard, conn)
 	require.NoError(t, err, "the connection stayed open while the handler ran")
+}
+
+// stallingListener serves stallingConns.
+type stallingListener struct {
+	net.Listener
+	conns chan *stallingConn
+}
+
+func (l stallingListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err //nolint:wrapcheck // the listener's own error
+	}
+	stalling := &stallingConn{Conn: conn, closed: make(chan struct{})}
+	l.conns <- stalling
+	return stalling, nil
+}
+
+// stallingConn holds every write made once stalled until its deadline, as a client that
+// stopped reading does, and reports its Close.
+type stallingConn struct {
+	net.Conn
+	closed    chan struct{}
+	deadline  atomic.Int64
+	closeOnce sync.Once
+	stalled   atomic.Bool
+}
+
+func (c *stallingConn) SetWriteDeadline(deadline time.Time) error {
+	c.deadline.Store(deadline.UnixNano())
+	return c.Conn.SetWriteDeadline(deadline) //nolint:wrapcheck // the connection's own error
+}
+
+func (c *stallingConn) Write(p []byte) (int, error) {
+	if c.stalled.Load() {
+		time.Sleep(time.Until(time.Unix(0, c.deadline.Load())))
+		return 0, os.ErrDeadlineExceeded
+	}
+	return c.Conn.Write(p) //nolint:wrapcheck // the connection's own error
+}
+
+func (c *stallingConn) Close() error {
+	c.closeOnce.Do(func() { close(c.closed) })
+	return c.Conn.Close() //nolint:wrapcheck // the connection's own error
+}
+
+// blockingJSON holds the stream lock while it is encoded, as a MarshalJSON that waits
+// for other work does.
+type blockingJSON struct{ encoding, release chan struct{} }
+
+func (b blockingJSON) MarshalJSON() ([]byte, error) {
+	close(b.encoding)
+	<-b.release
+	return []byte(`"late"`), nil
+}
+
+// The connection of a client that did not take a write is closed also while the handler
+// encodes its next event, which holds the stream lock.
+func Test_SSE_WriteTimeoutClosesTheConnectionWhileAnEventIsEncoded(t *testing.T) {
+	t.Parallel()
+	data := blockingJSON{encoding: make(chan struct{}), release: make(chan struct{})}
+	conns := make(chan *stallingConn, 1)
+	app := fiber.New()
+	app.Get("/events", New(Config{
+		DisableHeartbeat: true,
+		WriteTimeout:     100 * time.Millisecond,
+		Handler: func(c fiber.Ctx, stream *Stream) error {
+			conn, ok := c.RequestCtx().Conn().(*stallingConn)
+			if !ok {
+				return errors.New("not a stallingConn")
+			}
+			conn.stalled.Store(true)
+			if err := stream.Event(Event{Data: "first"}); err != nil {
+				return err
+			}
+			return stream.Event(Event{Data: data})
+		},
+	}))
+
+	ln, err := net.Listen(fiber.NetworkTCP4, "127.0.0.1:0")
+	require.NoError(t, err)
+	served := make(chan error, 1)
+	go func() {
+		served <- app.Listener(stallingListener{Listener: ln, conns: conns}, fiber.ListenConfig{DisableStartupMessage: true})
+	}()
+	client, err := net.Dial(fiber.NetworkTCP4, ln.Addr().String())
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		close(data.release)
+		require.NoError(t, client.Close())
+		require.NoError(t, app.Shutdown())
+		<-served
+	})
+	_, err = io.WriteString(client, "GET /events HTTP/1.1\r\nHost: x\r\n\r\n")
+	require.NoError(t, err)
+
+	conn := apptest.Recv(t, conns, time.Second, "the server did not accept the connection")
+	apptest.Recv(t, data.encoding, time.Second, "the second event was not encoded")
+	apptest.Recv(t, conn.closed, time.Second, "the connection stayed open while an event was encoded")
 }
 
 // The handler learns of the cut at once also over TLS, whose Close can wait up to
