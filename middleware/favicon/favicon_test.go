@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/fstest"
 
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -42,6 +43,12 @@ func Test_Middleware_Favicon_Panics(t *testing.T) {
 		{name: "file not found", config: Config{File: "non-exist.ico"}},
 		{name: "file larger than MaxBytes", config: Config{File: filepath.Join(dir, "favicon.ico"), MaxBytes: 10}},
 		{name: "file in the FileSystem larger than MaxBytes", config: Config{File: "favicon.ico", FileSystem: os.DirFS(dir), MaxBytes: 10}},
+		// mime.ParseMediaType accepts a lone token, which is no media type; New checks it without an icon too.
+		{name: "content type without a subtype", config: Config{ContentType: "svg"}},
+		{
+			name:   "content type with an invalid parameter",
+			config: Config{Data: []byte("icon"), ContentType: "image/svg+xml; charset"},
+		},
 	}
 
 	for _, tc := range tests {
@@ -55,22 +62,56 @@ func Test_Middleware_Favicon_Panics(t *testing.T) {
 func Test_Middleware_Favicon_Serves(t *testing.T) {
 	t.Parallel()
 	const dir, file, year = "../../.github/testdata", "../../.github/testdata/favicon.ico", "public, max-age=31536000"
+	const xIcon = "image/x-icon"
+	const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="7"/></svg>`
 	data, err := os.ReadFile(file)
 	require.NoError(t, err)
+	png := []byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+	tmp := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(tmp, "favicon.svg"), []byte(svg), 0o600))
+	icons := fstest.MapFS{
+		"favicon.svg":  {Data: []byte(svg)},
+		"favicon.html": {Data: []byte(svg)},
+		"favicon.svgz": {Data: []byte("\x1f\x8b\x08\x00\x00\x00\x00\x00")}, // gzip
+	}
 
 	tests := []struct {
 		name         string
 		target       string
+		contentType  string
 		cacheControl string // not checked when empty
 		config       Config
 	}{
-		{"file", "/favicon.ico", year, Config{File: file}},
-		{"custom URL", "/favicon.svg", "", Config{File: file, URL: "/favicon.svg"}},
-		{"data", "/favicon.ico", year, Config{Data: data}},
-		{"file system", "/favicon.ico", year, Config{File: "favicon.ico", FileSystem: os.DirFS(dir)}},
+		{"file", "/favicon.ico", xIcon, year, Config{File: file}},
+		{"custom URL", "/favicon.svg", xIcon, "", Config{File: file, URL: "/favicon.svg"}},
+		{"data", "/favicon.ico", xIcon, year, Config{Data: data}},
+		{"file system", "/favicon.ico", xIcon, year, Config{File: "favicon.ico", FileSystem: os.DirFS(dir)}},
 		{
-			"custom cache control", "/favicon.ico", "public, max-age=100",
+			"custom cache control", "/favicon.ico", xIcon, "public, max-age=100",
 			Config{CacheControl: "public, max-age=100", File: file},
+		},
+		// File's extension decides first, when it names an image type; .svgz would need Content-Encoding.
+		{"svg file on disk", "/favicon.ico", "image/svg+xml", "", Config{File: filepath.Join(tmp, "favicon.svg")}},
+		{"svg file in FileSystem", "/favicon.ico", "image/svg+xml", "", Config{File: "favicon.svg", FileSystem: icons}},
+		{"svgz file", "/favicon.ico", xIcon, "", Config{File: "favicon.svgz", FileSystem: icons}},
+		{
+			"file with an extension of another type", "/favicon.svg", "image/svg+xml", "",
+			Config{File: "favicon.html", FileSystem: icons, URL: "/favicon.svg"},
+		},
+		// Then the bytes of a raster image, then the URL's extension, when it names an image type.
+		{"png data", "/favicon.ico", "image/png", "", Config{Data: png}},
+		{"ico data at an svg URL", "/favicon.svg", xIcon, "", Config{Data: data, URL: "/favicon.svg"}},
+		{"svg data at an svg URL", "/favicon.svg", "image/svg+xml", "", Config{Data: []byte(svg), URL: "/favicon.svg"}},
+		{
+			"svg data at a URL of unknown type", "/favicon.foo", xIcon, "",
+			Config{Data: []byte(svg), URL: "/favicon.foo"},
+		},
+		// Data is served in place of File, so File's extension does not count.
+		{"data and file", "/favicon.ico", xIcon, "", Config{Data: data, File: "favicon.svg"}},
+		// ContentType overrides all of it, parameters included.
+		{
+			"content type", "/favicon.ico", "image/svg+xml; charset=utf-8", "",
+			Config{Data: []byte(svg), ContentType: "image/svg+xml; charset=utf-8"},
 		},
 	}
 
@@ -82,7 +123,7 @@ func Test_Middleware_Favicon_Serves(t *testing.T) {
 			app.Get("/", func(_ fiber.Ctx) error { return nil })
 
 			resp := apptest.Expect(t, app, tc.target, fiber.StatusOK)
-			require.Equal(t, "image/x-icon", resp.Header.Get(fiber.HeaderContentType))
+			require.Equal(t, tc.contentType, resp.Header.Get(fiber.HeaderContentType))
 			if tc.cacheControl != "" {
 				require.Equal(t, tc.cacheControl, resp.Header.Get(fiber.HeaderCacheControl), "CacheControl Control")
 			}

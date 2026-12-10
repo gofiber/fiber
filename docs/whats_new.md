@@ -1978,6 +1978,8 @@ A `GET` or `HEAD` that carries `If-Match` is answered `412 Precondition Failed`,
 The favicon middleware now caps cached favicon assets with a configurable `MaxBytes` limit (default `1 MiB`) and uses a limited reader to guard against oversized files when loading from disk.
 A request the server refused while reading it, such as one over `BodyLimit`, gets its error response without the icon's `Cache-Control`, so a shared cache does not store the refusal as the icon.
 
+An icon is served with its own media type instead of always `image/x-icon`: the type comes from `File`'s extension, the bytes of a raster image, or `URL`'s extension, whichever first names an image type, so `File: "./favicon.svg"` is served as `image/svg+xml`, which browsers need to render an SVG icon. An ICO icon is still served as `image/x-icon`. The new `ContentType` setting sets the type outright, for example for an SVG passed as `Data` at a URL with no image extension. See [Favicon](./middleware/favicon.md).
+
 ### EnvVar
 
 The `ExcludeVars` field has been removed from the EnvVar middleware configuration. When upgrading, remove any references to this field and explicitly list the variables you wish to expose using `ExportVars`.

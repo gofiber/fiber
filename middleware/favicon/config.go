@@ -34,6 +34,14 @@ type Config struct {
 	// Optional. Default: "public, max-age=31536000"
 	CacheControl string `json:"cache_control"`
 
+	// ContentType sets the Content-Type the icon is served with, parameters included. New panics
+	// when it is not a media type. Left empty, the type comes from File's extension, then from the
+	// icon's bytes when they are a raster image, then from URL's extension, each counting only when
+	// it names an image type; "image/x-icon" when none does.
+	//
+	// Optional. Default: ""
+	ContentType string `json:"content_type"`
+
 	// Raw data of the favicon file
 	//
 	// Optional. Default: nil
@@ -51,6 +59,7 @@ var ConfigDefault = Config{
 	File:         "",
 	URL:          fPath,
 	CacheControl: "public, max-age=31536000",
+	ContentType:  "",
 	MaxBytes:     1024 * 1024,
 }
 
