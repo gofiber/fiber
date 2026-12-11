@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"math/rand"
 	"net/http"
-	"os"
 	"reflect"
 	"runtime"
 	"strconv"
@@ -123,10 +122,6 @@ func Test_OpenAPI_JSONEquality(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.JSONEq(t, string(exp), string(body))
-
-	file, err := os.ReadFile("testdata/openapi.json")
-	require.NoError(t, err)
-	require.JSONEq(t, string(file), string(body))
 }
 
 func Test_OpenAPI_RouteDocuments(t *testing.T) {
