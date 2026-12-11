@@ -469,3 +469,24 @@ func Test_OpenAPI_SchemaValidationAndStrictBodyKeepBodyReadRefusals(t *testing.T
 		apptest.Expect(t, app, rfJSONPost(path, "{\"name\":\"a\"}\n \t"), fiber.StatusNoContent)
 	}
 }
+
+type svParams struct {
+	Filter map[string]string `query:"filter,required"`
+	Sort   string            `query:",required" validate:"oneof=name age"`
+	Page   int               `query:"page" validate:"lte=100"`
+}
+
+func Test_OpenAPI_SchemaValidationReadsParametersAsTheBinder(t *testing.T) {
+	t.Parallel()
+	app := fiber.New(fiber.Config{ErrorHandler: ProblemErrorHandler})
+	Typed(app, fiber.MethodGet, "/", func(_ fiber.Ctx, _ *svParams) (*Empty, error) { return &Empty{}, nil }, WithSchemaValidation(), WithStrict())
+	apptest.Expect(t, app, "/?filter[name]=x&Sort=name&page=101&page=2", fiber.StatusNoContent) // the last value is the one bound
+	require.Equal(t, []FieldError{{Field: "page", In: "query", Rule: "maximum", Param: "100", Detail: "must be at most 100"}},
+		svErrors(t, app, apptest.Req(fiber.MethodGet, "/?filter.name=x&Sort=name&page=2&page=101")))
+	require.Equal(t, []FieldError{{Field: "filter", In: "query", Rule: "required", Detail: "is required"}},
+		svErrors(t, app, apptest.Req(fiber.MethodGet, "/?Sort=age")), "an object is present through any nested key")
+	require.Equal(t, []FieldError{
+		{Field: "x", In: "query", Rule: "unknown", Detail: "is not a parameter of the route"},
+		{Field: "y", In: "query", Rule: "unknown", Detail: "is not a parameter of the route"},
+	}, svErrors(t, app, apptest.Req(fiber.MethodGet, "/?filter.a=1&Sort=age&x=1&y=2&x=3")), "each unknown key once, in order")
+}

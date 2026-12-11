@@ -141,12 +141,12 @@ func fieldDetail(rule, param string) string {
 
 // fieldErrorsFor turns validator field errors into FieldErrors. With a request type it names each field as the
 // client sends it, from the struct path the validator reports; without one, it uses the validator's field name.
-func fieldErrorsFor(fields []validatorFieldError, req reflect.Type, bodyTag string) []FieldError {
+func fieldErrorsFor(fields []validatorFieldError, req reflect.Type, bodyTag string, fromBody map[string]bool) []FieldError {
 	out := make([]FieldError, 0, len(fields))
 	for _, field := range fields {
 		fe := FieldError{Rule: field.Tag(), Param: field.Param(), Detail: fieldDetail(field.Tag(), field.Param())}
 		if req != nil {
-			fe.Field, fe.In = clientFieldPath(field.StructNamespace(), req, bodyTag)
+			fe.Field, fe.In = clientFieldPath(field.StructNamespace(), req, bodyTag, fromBody)
 		}
 		if fe.Field == "" {
 			fe.Field = field.Field()
@@ -159,12 +159,15 @@ func fieldErrorsFor(fields []validatorFieldError, req reflect.Type, bodyTag stri
 // clientFieldPath maps a validator struct namespace (Request.Address.Street, Request.Items[0].Name) to the path
 // the client sends the field under and where it is read from. The first segment names the struct, and is dropped;
 // a segment the type does not have keeps its Go name.
-func clientFieldPath(namespace string, req reflect.Type, bodyTag string) (path, in string) { //nolint:nonamedreturns // two strings read better named
-	_, rest, found := strings.Cut(namespace, ".")
-	if !found {
+//
+// A field bound both from the body and from a parameter is reported where its value came from: the body when
+// fromBody holds its Go name, as the body's value then wins, and the parameter otherwise.
+func clientFieldPath(namespace string, req reflect.Type, bodyTag string, fromBody map[string]bool) (path, in string) { //nolint:nonamedreturns // two strings read better named
+	segments := namespaceSegments(namespace)
+	if len(segments) < 2 {
 		return "", ""
 	}
-	segments := strings.Split(rest, ".")
+	segments = segments[1:]
 	t := derefType(req)
 	names := make([]string, 0, len(segments))
 	top := true // no segment named yet, so a field here is promoted to the request struct itself
@@ -180,7 +183,7 @@ func clientFieldPath(namespace string, req reflect.Type, bodyTag string) (path, 
 			continue
 		}
 		t = elemType(field.Type)
-		if top {
+		if top && (!fromBody[field.Name] || !isBodyField(&field)) {
 			if location, name := parameterOf(&field); location != "" {
 				in = location
 				names = append(names, name+index)
@@ -198,6 +201,30 @@ func clientFieldPath(namespace string, req reflect.Type, bodyTag string) (path, 
 		names = append(names, tagName(&field, bodyTag)+index)
 	}
 	return strings.Join(names, "."), in
+}
+
+// namespaceSegments splits a validator namespace at the dots outside brackets, so a map key such as Items[a.b] stays
+// one segment.
+func namespaceSegments(namespace string) []string {
+	var segments []string
+	depth, start := 0, 0
+	for i := 0; i < len(namespace); i++ {
+		switch namespace[i] {
+		case '[':
+			depth++
+		case ']':
+			if depth > 0 {
+				depth--
+			}
+		case '.':
+			if depth == 0 {
+				segments = append(segments, namespace[start:i])
+				start = i + 1
+			}
+		default:
+		}
+	}
+	return append(segments, namespace[start:])
 }
 
 // structField returns the field of a struct type by Go name; false when t is no struct or has none.
@@ -232,6 +259,9 @@ func parameterOf(field *reflect.StructField) (location, name string) { //nolint:
 		if name == "-" {
 			continue
 		}
+		if name == "" {
+			name = field.Name // a tag with options only binds the Go name
+		}
 		return string(loc), name
 	}
 	return "", ""
@@ -253,7 +283,7 @@ func tagName(field *reflect.StructField, tag string) string {
 
 // validationFailed is the error a typed route returns when the validator rejects req: a ValidationError when the
 // validator reports its fields in go-playground/validator's shape, else the plain 400.
-func validationFailed(err error, req reflect.Type, bodyTag string) error {
+func validationFailed(err error, req reflect.Type, bodyTag string, fromBody map[string]bool) error {
 	badRequest := typedBadRequest(err)
 	fe, ok := errors.AsType[*fiber.Error](badRequest)
 	if !ok || fe.Code != fiber.StatusBadRequest {
@@ -263,5 +293,5 @@ func validationFailed(err error, req reflect.Type, bodyTag string) error {
 	if fields == nil {
 		return badRequest
 	}
-	return &ValidationError{cause: err, badRequest: fe, Fields: fieldErrorsFor(fields, req, bodyTag)}
+	return &ValidationError{cause: err, badRequest: fe, Fields: fieldErrorsFor(fields, req, bodyTag, fromBody)}
 }

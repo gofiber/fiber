@@ -149,10 +149,15 @@ func (e *ProblemError) Error() string {
 //     detail when it says more than the title;
 //   - any other error is a 500 whose message is not written, as it may hold internal details.
 //
-// A status outside 100–599 is answered as 500, and the status member always equals the status sent. Install it
+// A status outside 100–599 is answered as 500, and the status member always equals the status sent; a status that
+// has no body (1xx, 204, 205, 304) is sent without the document. Install it
 // with fiber.Config{ErrorHandler: openapi.ProblemErrorHandler}, and set Config.ProblemDetails to document it.
 func ProblemErrorHandler(c fiber.Ctx, err error) error {
 	problem := problemFor(err)
+	if bodylessStatus(problem.Status) {
+		// A 1xx, 204, 205 or 304 cannot carry the document (RFC 9110), so it is sent as the bare status.
+		return c.Status(problem.Status).Send(nil)
+	}
 	return c.Status(problem.Status).JSON(&problem, MIMEApplicationProblemJSON)
 }
 
@@ -180,7 +185,7 @@ func problemFor(err error) Problem {
 	}
 	// A validator's error returned as it is, as c.Bind() does: a client error, described without the values.
 	if fields := validatorFieldErrors(err); fields != nil {
-		return validationProblem(fieldErrorsFor(fields, nil, ""))
+		return validationProblem(fieldErrorsFor(fields, nil, "", nil))
 	}
 	return Problem{Status: fiber.StatusInternalServerError, Title: utils.StatusMessage(fiber.StatusInternalServerError)}
 }

@@ -233,3 +233,31 @@ func Test_OpenAPI_HandBuiltValidationError(t *testing.T) {
 		apptest.Body(t, apptest.Expect(t, app, "/", fiber.StatusBadRequest)))
 	require.Len(t, (&ValidationError{}).Unwrap(), 1, "no validator error to unwrap")
 }
+
+type sourcedEmail struct {
+	Items map[string]validatedItem `json:"items"`
+	Email string                   `json:"email" query:"e"`
+}
+
+func Test_OpenAPI_ValidationErrorsReportTheSuppliedSourceAndMapKeys(t *testing.T) {
+	t.Parallel()
+	errs := fakeValidationErrors{
+		fakeFieldError{namespace: "sourcedEmail.Email", field: "Email", tag: "email"},
+		fakeFieldError{namespace: "sourcedEmail.Items[a.b].SKU", field: "SKU", tag: "required"},
+	}
+	app := fiber.New(fiber.Config{StructValidator: fixedValidator{err: errs}, ErrorHandler: ProblemErrorHandler})
+	Typed(app, fiber.MethodPost, "/", func(_ fiber.Ctx, _ *sourcedEmail) (*Empty, error) { return &Empty{}, nil })
+	var problem struct {
+		Errors []FieldError `json:"errors"`
+	}
+	body := apptest.Body(t, apptest.Expect(t, app, rfJSONPost("/?e=good", `{"email":"bad"}`), fiber.StatusBadRequest))
+	require.NoError(t, json.Unmarshal([]byte(body), &problem))
+	require.Equal(t, []FieldError{
+		{Field: "email", In: "body", Rule: "email", Detail: "must be a valid email"},
+		{Field: "items[a.b].sku", In: "body", Rule: "required", Detail: "is required"},
+	}, problem.Errors, "the body supplied the rejected value, and a dot inside a map key is no separator")
+	body = apptest.Body(t, apptest.Expect(t, app, rfJSONPost("/?e=bad", `{}`), fiber.StatusBadRequest))
+	require.NoError(t, json.Unmarshal([]byte(body), &problem))
+	require.Equal(t, FieldError{Field: "e", In: "query", Rule: "email", Detail: "must be a valid email"}, problem.Errors[0], "only the query supplied it")
+	require.Equal(t, []string{"A", "B[x.y]", "C"}, namespaceSegments("A.B[x.y].C"))
+}

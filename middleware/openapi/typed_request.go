@@ -63,7 +63,11 @@ func newTypedRequest[Req any](method, path string, cfg *typedConfig) *typedReque
 				continue
 			}
 			for i := range source.view.typ.NumField() {
-				name, _, _ := utils.CutByte(source.view.typ.Field(i).Tag.Get(modelTagByLocation[ParamInQuery]), ',')
+				field := source.view.typ.Field(i)
+				name, _, _ := utils.CutByte(field.Tag.Get(modelTagByLocation[ParamInQuery]), ',')
+				if name == "" {
+					name = field.Name // a tag with options only, such as query:",required", binds the Go name
+				}
 				r.strictQuery[utilsstrings.ToLower(name)] = struct{}{}
 			}
 		}
@@ -84,13 +88,14 @@ func (r *typedRequest[Req]) read(c fiber.Ctx) (*Req, error) {
 		}
 	}
 	req := new(Req)
-	if err := r.binding.bind(c, req); err != nil {
+	fromBody, err := r.binding.bind(c, req)
+	if err != nil {
 		return nil, err
 	}
 	if err := r.transform(c, req); err != nil {
 		return nil, err
 	}
-	if err := validateTyped(c, req, r.reqType, r.bodyTag); err != nil {
+	if err := validateTyped(c, req, r.reqType, r.bodyTag, fromBody); err != nil {
 		return nil, err
 	}
 	return req, nil
@@ -99,6 +104,7 @@ func (r *typedRequest[Req]) read(c fiber.Ctx) (*Req, error) {
 // rejectUnknownQuery answers 400 for each query parameter the request declares no field for.
 func (r *typedRequest[Req]) rejectUnknownQuery(c fiber.Ctx) error {
 	var fields []FieldError
+	var reported map[string]struct{}
 	for key := range c.RequestCtx().QueryArgs().All() {
 		name := utils.UnsafeString(key)
 		if cut := strings.IndexAny(name, "[."); cut > 0 {
@@ -107,10 +113,14 @@ func (r *typedRequest[Req]) rejectUnknownQuery(c fiber.Ctx) error {
 		if _, known := r.strictQuery[utilsstrings.ToLower(name)]; known {
 			continue
 		}
-		name = string(key)
-		if slices.ContainsFunc(fields, func(f FieldError) bool { return f.Field == name }) {
+		if reported == nil {
+			reported = map[string]struct{}{}
+		}
+		if _, seen := reported[utils.UnsafeString(key)]; seen {
 			continue
 		}
+		name = string(key)
+		reported[name] = struct{}{}
 		fields = append(fields, FieldError{Field: name, In: string(ParamInQuery), Rule: "unknown", Detail: "is not a parameter of the route"})
 	}
 	if len(fields) == 0 {

@@ -301,13 +301,13 @@ func typedTransform[T any](option any, iface reflect.Type, name string, own func
 
 // validateTyped validates a bound request with the app's StructValidator, answering 400 when it fails: a
 // [ValidationError] that names each field as the client sends it when the validator reports its fields.
-func validateTyped(c fiber.Ctx, req any, reqType reflect.Type, bodyTag string) error {
+func validateTyped(c fiber.Ctx, req any, reqType reflect.Type, bodyTag string, fromBody map[string]bool) error {
 	if reflect.ValueOf(req).Elem().Kind() != reflect.Struct {
 		return nil
 	}
 	if validator := c.App().Config().StructValidator; validator != nil {
 		if err := validator.Validate(req); err != nil {
-			return validationFailed(err, reqType, bodyTag)
+			return validationFailed(err, reqType, bodyTag, fromBody)
 		}
 	}
 	return nil
@@ -602,11 +602,13 @@ var bodyTags = [...]string{tagJSON, tagForm, tagXML, "cbor", "msgpack"}
 // bind fills req from the request. Fiber's binders match an untagged field by its Go name, in every source, so each
 // source is decoded into a view that holds only the fields bound from it, and the view is copied into req: a
 // client cannot set a body field from a header, a cookie or the query, nor a parameter from the body, and a key
-// named after a field of another source is ignored instead of failing the request.
-func (b *typedBinding) bind(c fiber.Ctx, req any) error {
+// named after a field of another source is ignored instead of failing the request. It returns the Go names of the
+// fields the body set.
+func (b *typedBinding) bind(c fiber.Ctx, req any) (map[string]bool, error) {
+	var fromBody map[string]bool // the Go names of the fields the body set
 	dst := reflect.ValueOf(req).Elem()
 	if dst.Kind() != reflect.Struct {
-		return nil
+		return fromBody, nil
 	}
 	bind := c.Bind().SkipValidation(true)
 	defer bind.SkipValidation(false)
@@ -616,26 +618,28 @@ func (b *typedBinding) bind(c fiber.Ctx, req any) error {
 		if b.strict {
 			body, err := readJSONBody(c)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			if err := decodeOneJSON(json.NewDecoder(bytes.NewReader(body)), decoded.Interface()); err != nil {
-				return typedBadRequest(err)
+				return nil, typedBadRequest(err)
 			}
 		} else if err := bind.Body(decoded.Interface()); err != nil {
-			return typedBadRequest(err)
+			return nil, typedBadRequest(err)
 		}
 		// Only the body's fields: a parameter field its UnmarshalJSON set is left to the parameter's source.
-		b.body.copyFieldsInto(dst, decoded.Elem())
+		fromBody = map[string]bool{}
+		b.body.copyFieldsInto(dst, decoded.Elem(), fromBody)
 	} else if b.body != nil && len(c.Request().Body()) > 0 {
 		view := reflect.New(b.body.typ)
 		if b.strict {
 			if err := decodeStrictJSON(c, view.Interface()); err != nil {
-				return err
+				return nil, err
 			}
 		} else if err := bind.Body(view.Interface()); err != nil {
-			return typedBadRequest(err)
+			return nil, typedBadRequest(err)
 		}
-		b.body.copyInto(dst, view.Elem())
+		fromBody = map[string]bool{}
+		b.body.copyInto(dst, view.Elem(), fromBody)
 	}
 	for _, source := range b.locations {
 		view := reflect.New(source.view.typ)
@@ -652,11 +656,11 @@ func (b *typedBinding) bind(c fiber.Ctx, req any) error {
 		default:
 		}
 		if err != nil {
-			return typedBadRequest(err)
+			return nil, typedBadRequest(err)
 		}
-		source.view.copyInto(dst, view.Elem())
+		source.view.copyInto(dst, view.Elem(), nil)
 	}
-	return nil
+	return fromBody, nil
 }
 
 // sourceView is a struct type that holds only the fields one source binds, with the fields of embedded structs
@@ -729,8 +733,8 @@ func newSourceView(t reflect.Type, descend, keep func(*reflect.StructField) bool
 
 // copyFieldsInto copies the fields of the view's paths from src, a value of the request type, into dst, keeping a
 // value dst already holds.
-func (v *sourceView) copyFieldsInto(dst, src reflect.Value) {
-	for _, path := range v.paths {
+func (v *sourceView) copyFieldsInto(dst, src reflect.Value, set map[string]bool) {
+	for i, path := range v.paths {
 		value, ok := fieldAt(src, path)
 		if !ok || value.IsZero() {
 			continue
@@ -738,6 +742,9 @@ func (v *sourceView) copyFieldsInto(dst, src reflect.Value) {
 		target, settable := settableField(dst, path)
 		if settable && target.IsZero() {
 			target.Set(value)
+			if set != nil {
+				set[v.typ.Field(i).Name] = true
+			}
 		}
 	}
 }
@@ -910,8 +917,9 @@ func convertInto(dst, src reflect.Value) {
 }
 
 // copyInto copies the fields a source set in view into dst. A value already set, by the body or an earlier
-// source, is kept; an embedded struct held by a nil pointer is allocated when one of its fields is set.
-func (v *sourceView) copyInto(dst, view reflect.Value) {
+// source, is kept; an embedded struct held by a nil pointer is allocated when one of its fields is set. The Go names
+// of the fields it set are added to set, when set is not nil.
+func (v *sourceView) copyInto(dst, view reflect.Value, set map[string]bool) {
 	for i, path := range v.paths {
 		value := view.Field(i)
 		if value.IsZero() {
@@ -920,6 +928,9 @@ func (v *sourceView) copyInto(dst, view reflect.Value) {
 		target, ok := settableField(dst, path)
 		if ok && target.IsZero() {
 			convertInto(target, value)
+			if set != nil {
+				set[v.typ.Field(i).Name] = true
+			}
 		}
 	}
 }

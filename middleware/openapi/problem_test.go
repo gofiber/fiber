@@ -109,3 +109,11 @@ func Test_OpenAPI_ProblemDetailsKeepsAnExplicitErrorSchema(t *testing.T) {
 	require.Equal(t, Problem{}, cfg.ErrorSchema)
 	require.Equal(t, "application/problem+json", cfg.ErrorProduces, "ProblemDetails is a choice of its own, not a default")
 }
+
+func Test_OpenAPI_ProblemErrorHandlerSendsBodylessStatusesBare(t *testing.T) {
+	t.Parallel()
+	app := fiber.New(fiber.Config{ErrorHandler: ProblemErrorHandler})
+	app.Get("/", func(fiber.Ctx) error { return &ProblemError{Problem: Problem{Status: fiber.StatusNotModified}} })
+	resp := apptest.ExpectBody(t, app, "/", fiber.StatusNotModified, "")
+	require.NotEqual(t, MIMEApplicationProblemJSON, resp.Header.Get(fiber.HeaderContentType))
+}

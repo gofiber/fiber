@@ -86,10 +86,10 @@ func Test_OpenAPI_TypedWithErrors(t *testing.T) {
 
 func Test_OpenAPI_ErrorDescriptionsJoinDistinctOnes(t *testing.T) {
 	t.Parallel()
-	require.Nil(t, errorDescriptions(nil))
+	require.Nil(t, errorDescriptions(nil, 500))
 	require.Equal(t, map[string]string{"404": "No user; No order", "500": "Internal Server Error"}, errorDescriptions([]ErrorDoc{
 		{Status: 404, Description: "No user"}, {Status: 404}, {Status: 404, Description: "No order"}, {Status: 404, Description: "No user"}, {Status: 500},
-	}))
+	}, 500))
 }
 
 func Test_OpenAPI_ErrorsRejectStatusesThatAreNoErrors(t *testing.T) {
@@ -104,4 +104,20 @@ func Test_OpenAPI_ErrorsRejectStatusesThatAreNoErrors(t *testing.T) {
 			Typed(app, fiber.MethodGet, "/c", func(_ fiber.Ctx, _ *Empty) (*Empty, error) { return &Empty{}, nil }, WithErrors(600))
 		})
 	require.PanicsWithValue(t, "openapi: ErrorsFrom got a nil error", func() { Doc(app.Get("/d", listUsers)).ErrorsFrom(nil) })
+}
+
+// rawValidationErrors has the shape of go-playground/validator's ValidationErrors, without wrapping a *fiber.Error.
+type rawValidationErrors []fieldErrorLike
+
+func (rawValidationErrors) Error() string { return "invalid" }
+
+func Test_OpenAPI_ErrorsFromAValidatorErrorFollowTheErrorHandler(t *testing.T) {
+	t.Parallel()
+	raw := rawValidationErrors{fakeFieldError{namespace: "R.Name", field: "Name", tag: "required"}}
+	for problemDetails, status := range map[bool]string{true: "400", false: "500"} {
+		app := fiber.New()
+		Doc(app.Post("/", listUsers)).ErrorsFrom(raw)
+		responses := chainResponses(t, modelOperation(t, modelSpec(t, app, Config{ProblemDetails: problemDetails}), "/", "post"))
+		require.Contains(t, responses, status, "ProblemDetails=%v", problemDetails)
+	}
 }

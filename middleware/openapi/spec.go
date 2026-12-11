@@ -624,7 +624,11 @@ func (b *specBuilder) buildOperation(r *fiber.Route, facts *routeFacts, variant 
 	}
 	// The error responses the route documents come before the ones middleware writes, which only add their
 	// headers to a status the route already has.
-	for key, description := range errorDescriptions(doc.Errors) {
+	validationStatus := fiber.StatusInternalServerError // what an error handler that knows nothing of it answers
+	if cfg.ProblemDetails {
+		validationStatus = fiber.StatusBadRequest // ProblemErrorHandler's answer
+	}
+	for key, description := range errorDescriptions(doc.Errors, validationStatus) {
 		if _, ok := responses[key]; !ok {
 			responses[key] = errorResponse(description, cfg, b.reg)
 		}

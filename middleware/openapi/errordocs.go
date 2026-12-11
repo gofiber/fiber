@@ -16,6 +16,9 @@ type ErrorDoc struct {
 	Description string
 	// Status is the response's status code, from 400 to 599.
 	Status int
+	// validation marks a validator's own error, which ProblemErrorHandler answers with 400 and any other error
+	// handler, which knows nothing of it, with 500: the document picks by Config.ProblemDetails.
+	validation bool
 }
 
 // ErrorDocProvider is implemented by an error that documents the error responses it is answered with, for
@@ -92,6 +95,9 @@ func errorDocsOf(err error) []ErrorDoc {
 		}
 		return []ErrorDoc{{Status: status, Description: description}}
 	}
+	if validatorFieldErrors(err) != nil {
+		return []ErrorDoc{{Status: fiber.StatusBadRequest, Description: "The request failed validation.", validation: true}}
+	}
 	// The message of any other error is internal: an error handler answers it with a 500 that does not show it.
 	return []ErrorDoc{{Status: fiber.StatusInternalServerError}}
 }
@@ -107,14 +113,18 @@ func docAddErrors(docs []ErrorDoc) func(op *Operation) {
 	}
 }
 
-// errorDescriptions merges error docs by status: the distinct descriptions of a status are joined, in the order
+// errorDescriptions merges error docs by status, a validator's error as validationStatus, the status the documented
+// error handler answers it with (see ErrorDoc): the distinct descriptions of a status are joined, in the order
 // they were documented, and a status with none gets its status text.
-func errorDescriptions(docs []ErrorDoc) map[string]string {
+func errorDescriptions(docs []ErrorDoc, validationStatus int) map[string]string {
 	if len(docs) == 0 {
 		return nil
 	}
 	byStatus := make(map[int][]string, len(docs))
 	for _, doc := range docs {
+		if doc.validation && validationStatus != doc.Status {
+			doc = ErrorDoc{Status: validationStatus}
+		}
 		descriptions := byStatus[doc.Status]
 		if doc.Description != "" && !slices.Contains(descriptions, doc.Description) {
 			descriptions = append(descriptions, doc.Description)

@@ -114,6 +114,14 @@ func (rs *requestSchema) validate(c fiber.Ctx) error {
 // checkParam checks the value of a parameter, read as the binder reads it.
 func (rs *requestSchema) checkParam(c fiber.Ctx, param *parameter, state *checkState) {
 	state.in = string(param.In)
+	if primaryType(rs.checker.deref(param.Schema)) == schemaTypeObject {
+		// The binder fills an object from nested keys (filter[name], filter.name), which are not checked; a
+		// required one is present when any of them is sent.
+		if param.Required && !hasNestedQueryKeys(c, param) {
+			state.fail(param.Name, schemaKeyRequired, "", "is required")
+		}
+		return
+	}
 	raw := paramValues(c, param)
 	if raw == nil {
 		// The router answers a request without a path parameter of the route, and one the route does not carry
@@ -127,6 +135,24 @@ func (rs *requestSchema) checkParam(c fiber.Ctx, param *parameter, state *checkS
 	if checkable {
 		rs.checker.check(param.Schema, value, param.Name, state, 0)
 	}
+}
+
+// hasNestedQueryKeys reports whether the request sends a key the binder fills an object parameter from: its name, or
+// its name followed by "[" or ".", case-insensitively.
+func hasNestedQueryKeys(c fiber.Ctx, param *parameter) bool {
+	if param.In != ParamInQuery {
+		return paramValues(c, param) != nil
+	}
+	for key := range c.RequestCtx().QueryArgs().All() {
+		name := utils.UnsafeString(key)
+		if cut := strings.IndexAny(name, "[."); cut > 0 {
+			name = name[:cut]
+		}
+		if utils.EqualFold(name, param.Name) {
+			return true
+		}
+	}
+	return false
 }
 
 // paramValues returns the raw values of a parameter, or nil when the request does not send it. A query parameter is
@@ -193,7 +219,8 @@ func (rs *requestSchema) paramValue(raw []string, schema map[string]any, splitSt
 		}
 		return list, true
 	default:
-		return scalarParam(raw[0], primaryType(resolved)), true
+		// The binder keeps the last of several values for a scalar.
+		return scalarParam(raw[len(raw)-1], primaryType(resolved)), true
 	}
 }
 
