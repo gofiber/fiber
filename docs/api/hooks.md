@@ -44,10 +44,10 @@ type OnMountHandler = func(*App) error
 
 Runs after each route is registered. The callback receives the route so you can inspect its properties.
 
-A registration that covers several methods runs the hook once per method: `Add` runs it once for each method it lists, and `Use` and `All` once for each entry of `RequestMethods`. Fiber also runs it for every `HEAD` route it generates for a `GET` route, which happens when the app starts or when [`RebuildTree`](./app.md#rebuildtree) runs.
+A registration that covers several methods runs the hook once per method: `Add` runs it once for each method it lists, and `Use` and `All` once for each entry of `RequestMethods`. Fiber also runs it for every `HEAD` route it generates for a `GET` route, which happens when the app starts or when [`RebuildTree`](./app.md#rebuildtree) runs. If the hook returns an error for one of those, Fiber panics with it, and the generated routes not yet notified, that one included, are notified the next time the app starts or `RebuildTree` runs.
 
 :::note
-The callback runs after the router lock is released and receives a snapshot of the route, so it may call other `App` methods such as `GetRoute` or `Name`. Assigning a field of the snapshot does not change the route, but its slices, such as `Handlers` and `Params`, and its annotation values are shared with the route, so treat them as read-only.
+The callback runs after the router lock is released and receives a snapshot of the route, so it may call other `App` methods such as `GetRoute` or `GetRoutes`. `Name` does not deadlock there either, but it names the app's latest registration, not the route passed to the hook: to name a generated `HEAD` route, name its `GET` route before the app starts. Assigning a field of the snapshot does not change the route, but its slices, such as `Handlers` and `Params`, and its annotation values are shared with the route, so treat them as read-only.
 :::
 
 ```go title="Signature"

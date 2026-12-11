@@ -104,10 +104,12 @@ func (app *App) applyToRegIDLocked(regID uint64, apply func(route *Route)) bool 
 }
 
 // remember records regID as the registration the helpers target, on the router and on its group.
+// A registration through a route chain counts too, so Name names it rather than setting the group's name prefix.
 func (d *domainRouter) remember(regID uint64) {
 	d.cursor.Store(regID)
 	if d.group != nil {
 		d.group.cursor.Store(regID)
+		d.group.hasAnyRoute = true
 	}
 }
 
@@ -119,9 +121,13 @@ func (d *domainRouter) registerWrapped(methods []string, path string, group *Gro
 
 // trackRegistrationLocked records that registration id filed route: it indexes the entry, makes id the
 // latest registration when it is newer and bumps the routes revision. The caller must hold app.mutex.
-func (app *App) trackRegistrationLocked(id uint64, route *Route) {
+func (app *App) trackRegistrationLocked(id uint64, route *Route, group *Group) {
 	app.bumpRoutesRevision()
 	app.indexRouteLocked(id, route)
+	if app.regGroups == nil {
+		app.regGroups = make(map[uint64]*Group)
+	}
+	app.regGroups[id] = group
 	if id > app.latestRegID {
 		app.latestRegID = id
 	}
@@ -146,6 +152,7 @@ func (app *App) unindexRouteLocked(route *Route) {
 		entries := slices.DeleteFunc(app.regEntries[id], func(entry *Route) bool { return entry == route })
 		if len(entries) == 0 {
 			delete(app.regEntries, id)
+			delete(app.regGroups, id)
 			continue
 		}
 		app.regEntries[id] = entries

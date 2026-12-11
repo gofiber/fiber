@@ -133,6 +133,7 @@ func (r *Registering) Add(methods []string, handler any, handlers ...any) Regist
 		r.domain.remember(regID)
 	case r.group != nil:
 		r.group.cursor.Store(regID)
+		r.group.hasAnyRoute = true // Name now names this route, as after the group's own registrations
 	}
 	return r
 }

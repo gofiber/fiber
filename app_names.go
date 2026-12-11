@@ -43,10 +43,16 @@ func (app *App) nameRoutesLocked(regID uint64, name string) *Route {
 		gets  []*Route
 		named *Route
 	)
+	// The prefix is the name of the group the registration was made through: a route two groups registered
+	// carries the group of the later one, which is not this registration's when it is the earlier.
+	group, recorded := app.regGroups[regID]
 	setName := func(route *Route) {
+		if !recorded {
+			group = route.group
+		}
 		route.Name = name
-		if route.group != nil {
-			route.Name = route.group.name + name
+		if group != nil {
+			route.Name = group.name + name
 		}
 	}
 	app.applyToRegIDLocked(regID, func(route *Route) {

@@ -593,6 +593,20 @@ func Test_Name_ReachesRoutesRegisteredThroughRouteChain(t *testing.T) {
 		require.Equal(t, "/b", app.GetRoute("x").Path)
 	})
 
+	t.Run("chain as the first route", func(t *testing.T) {
+		t.Parallel()
+		app := New()
+		d := app.Group("/api").Domain("api.example.com")
+		d.RouteChain("/a").Get(testHandlerOK)
+		d.Name("a")
+		require.Equal(t, "/api/a", app.GetRoute("a").Path, "the chain's route is named, not the group's prefix")
+
+		g := app.Group("/g")
+		g.RouteChain("/b").Get(testHandlerOK)
+		g.Name("b")
+		require.Equal(t, "/g/b", app.GetRoute("b").Path)
+	})
+
 	t.Run("group with middleware", func(t *testing.T) {
 		t.Parallel()
 		app := New()
@@ -774,4 +788,22 @@ func Test_Name_EdgeCases(t *testing.T) {
 		app.Get("/a", testHandlerOK).Name("a")
 		require.Equal(t, "/a", app.GetRoute("a").Path)
 	})
+}
+
+func Test_Name_MergedRouteTakesTheNamingRegistrationsGroup(t *testing.T) {
+	t.Parallel()
+	app := New()
+	first := app.Group("/g").Name("first.")
+	second := app.Group("/g").Name("second.")
+	first.Get("/x", testHandlerOK)
+	second.Get("/x", testHandlerOK)
+	first.Name("item")
+	app.startupProcess()
+
+	require.Equal(t, "/g/x", app.GetRoute("first.item").Path)
+	for _, route := range app.GetRoutes() {
+		require.Equal(t, "first.item", route.Name, "%s %s", route.Method, route.Path)
+	}
+	second.Name("other")
+	require.Equal(t, "/g/x", app.GetRoute("second.other").Path)
 }

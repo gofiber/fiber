@@ -1602,7 +1602,7 @@ func (app *App) insertRoute(method string, route *Route, merge bool) *Route { //
 		}
 	}
 
-	app.trackRegistrationLocked(route.id, liveRoute)
+	app.trackRegistrationLocked(route.id, liveRoute, route.group)
 
 	if !route.mount && len(app.hooks.onRoute) > 0 {
 		return app.copyRoute(liveRoute)
@@ -1775,12 +1775,31 @@ func (app *App) ensureAutoHeadRoutesLocked() []*Route {
 	return twins
 }
 
+// fireOnRouteHooks runs the OnRoute hooks for automatic HEAD routes, after the ones still pending from a run a hook
+// aborted. The caller holds no router lock. When a hook fails, the routes not yet notified stay pending, the failed one
+// included, so the next run notifies them: the routes are installed already, and a later scan would not report them.
 func (app *App) fireOnRouteHooks(routes []*Route) {
-	for _, route := range routes {
+	app.mutex.Lock()
+	pending := append(app.pendingRouteHooks, routes...) //nolint:gocritic // appendAssign: the pending list is taken over
+	app.pendingRouteHooks = nil
+	app.mutex.Unlock()
+
+	for i, route := range pending {
 		if err := app.hooks.executeOnRouteHooks(route); err != nil {
+			app.queueRouteHooks(pending[i:])
 			panic(err)
 		}
 	}
+}
+
+// queueRouteHooks keeps automatic HEAD routes whose OnRoute hooks have not run, ahead of any queued meanwhile.
+func (app *App) queueRouteHooks(routes []*Route) {
+	if len(routes) == 0 {
+		return
+	}
+	app.mutex.Lock()
+	app.pendingRouteHooks = append(slices.Clone(routes), app.pendingRouteHooks...)
+	app.mutex.Unlock()
 }
 
 // RebuildTree rebuilds the prefix tree from the previously registered routes.

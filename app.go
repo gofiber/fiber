@@ -92,6 +92,12 @@ type App struct {
 	// Hooks
 	hooks      *Hooks
 	regEntries map[uint64][]*Route
+	// regGroups is the group each registration was made through, which names its routes even after a
+	// later registration through another group merged into them. Guarded by mutex.
+	regGroups map[uint64]*Group
+	// pendingRouteHooks are automatic HEAD routes whose OnRoute hooks have not run because an earlier one
+	// failed. Guarded by mutex.
+	pendingRouteHooks []*Route
 	// entryRegs is the reverse of regEntries. Guarded by mutex.
 	entryRegs map[*Route][]uint64
 	// newCtxFunc
@@ -2162,9 +2168,13 @@ func (app *App) startupProcess() {
 	app.resolveDeferredRegexes(regexes)
 
 	// Hooks fire after the lock is released so they may call locking app methods, sub-apps' included.
+	// The sub-apps' notifications are queued first, so a hook that fails leaves the others for the next start.
+	for _, sub := range subTwins {
+		sub.app.queueRouteHooks(sub.twins)
+	}
 	app.fireOnRouteHooks(twins)
 	for _, sub := range subTwins {
-		sub.app.fireOnRouteHooks(sub.twins)
+		sub.app.fireOnRouteHooks(nil)
 	}
 }
 

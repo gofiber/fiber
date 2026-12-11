@@ -5519,6 +5519,33 @@ func Test_App_AutoHead_PanickingHookLeavesScanIncomplete(t *testing.T) {
 	apptest.Expect(t, app, apptest.Req(MethodHead, "/ping"), StatusOK)
 }
 
+func Test_App_AutoHead_FailedHookKeepsTheRestPending(t *testing.T) {
+	t.Parallel()
+	app := New()
+	var notified []string
+	failOnce := true
+	app.Hooks().OnRoute(func(r Route) error {
+		if r.Method != MethodHead {
+			return nil
+		}
+		if r.Path == "/a" && failOnce {
+			failOnce = false
+			return errors.New("boom")
+		}
+		notified = append(notified, r.Path)
+		return nil
+	})
+	app.Get("/a", testEmptyHandler)
+	app.Get("/b", testEmptyHandler)
+
+	require.Panics(t, func() { app.RebuildTree() })
+	require.Empty(t, notified)
+	app.RebuildTree()
+	require.Equal(t, []string{"/a", "/b"}, notified, "the failed and the undispatched HEAD routes are notified once")
+	app.RebuildTree()
+	require.Equal(t, []string{"/a", "/b"}, notified, "nothing is notified twice")
+}
+
 // Test_Route_Fingerprint_MatchesMatch is the safety contract of the static-path
 // filter in next() and nextCustom(): the filter is only ever allowed to reject
 // what Route.match would reject anyway. A route the filter speaks for (a

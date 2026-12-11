@@ -54,7 +54,7 @@ func Test_App_Mount_ExpansionLockOrder(t *testing.T) {
 	apptest.Bounded(t, boundedTimeout, "a sub-app expanding its mounts while its parent expands them", sub.mountStartupProcess)
 	released = true
 	sub.mutex.Unlock()
-	<-expanded
+	apptest.Recv(t, expanded, boundedTimeout, "the parent finishing its expansion")
 
 	apptest.Expect(t, parent, "/sub/leaf/x", StatusOK)
 }
