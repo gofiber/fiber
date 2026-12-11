@@ -391,8 +391,22 @@ func mountPatternMatches(pattern, path string, equal segmentEqual) bool {
 	if strings.Trim(path, "/") == "" {
 		pathSegs = nil
 	}
-	var match func(i, j int) bool
-	match = func(i, j int) bool {
+	var matchSegment func(i, j int) bool
+	// Each (pattern segment, path segment) state is tried once: a state that failed fails again, and the
+	// optional and greedy branches would otherwise retry it for every combination of the segments before.
+	width := len(pathSegs) + 1
+	failed := make([]bool, (len(patternSegs)+1)*width)
+	match := func(i, j int) bool {
+		if failed[i*width+j] {
+			return false
+		}
+		if matchSegment(i, j) {
+			return true
+		}
+		failed[i*width+j] = true
+		return false
+	}
+	matchSegment = func(i, j int) bool {
 		if i == len(patternSegs) {
 			return j == len(pathSegs)
 		}
@@ -654,9 +668,20 @@ func setLengthBound(schema map[string]any, key string, args []string, idx int, s
 	setIntBound(schema, key, args, idx, side)
 }
 
+// sharedUnicodeCategories are the general categories "\p{...}" names alike in Go and ECMA-262.
+var sharedUnicodeCategories = map[string]bool{
+	"L": true, "Lu": true, "Ll": true, "Lt": true, "Lm": true, "Lo": true,
+	"M": true, "Mn": true, "Mc": true, "Me": true,
+	"N": true, "Nd": true, "Nl": true, "No": true,
+	"P": true, "Pc": true, "Pd": true, "Ps": true, "Pe": true, "Pi": true, "Pf": true, "Po": true,
+	"S": true, "Sm": true, "Sc": true, "Sk": true, "So": true,
+	"Z": true, "Zs": true, "Zl": true, "Zp": true,
+	"C": true, "Cc": true, "Cf": true, "Co": true, "Cs": true,
+}
+
 // ecmaCompatiblePattern reports whether a Go regular expression reads the same as the ECMA-262 pattern
 // OpenAPI defines. It rejects the Go-only syntax: inline flags ("(?i)", "(?s:...)"), "(?P<name>...)",
-// "\A", "\z", "\C", "\pL", "\Q...\E" and POSIX classes ("[[:alpha:]]"); a constraint using them is enforced by the
+// "\A", "\z", "\C", "\pL", Unicode script names ("\p{Greek}"), "\Q...\E" and POSIX classes ("[[:alpha:]]"); a constraint using them is enforced by the
 // router but published without a pattern rather than with one clients would reject or misread.
 func ecmaCompatiblePattern(pattern string) bool {
 	if strings.Contains(pattern, "[[:") {
@@ -670,8 +695,10 @@ func ecmaCompatiblePattern(pattern string) bool {
 				case 'A', 'z', 'Q', 'E', 'C':
 					return false
 				case 'p', 'P':
-					// Go's one-letter "\pL" has no ECMA form; "\p{L}" is the same in both.
-					if i+2 >= len(pattern) || pattern[i+2] != '{' {
+					// Go's one-letter "\pL" and its script names ("\p{Greek}") have no ECMA form; a general
+					// category ("\p{L}", "\p{Nd}") is the same in both.
+					end := strings.IndexByte(pattern[i+2:], '}')
+					if i+2 >= len(pattern) || pattern[i+2] != '{' || end < 0 || !sharedUnicodeCategories[pattern[i+3:i+2+end]] {
 						return false
 					}
 				default:

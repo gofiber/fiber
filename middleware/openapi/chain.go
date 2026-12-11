@@ -313,6 +313,17 @@ func paramSegmentCovers(prefixSegment, routeSegment string) bool {
 // plainParamSegment reports whether a segment is a single ":name" placeholder, optionally constrained, with no
 // literal text around it.
 func plainParamSegment(segment string) bool {
+	// An escaped byte is literal text (":name\.json" needs ".json"), which routeTokens drops with its escape.
+	for i := 0; i < len(segment); i++ {
+		switch segment[i] {
+		case constraintEscapeChar:
+			return false
+		case constraintSpanStart:
+			_, next := scanConstraintSpan(segment, i)
+			i = next - 1
+		default:
+		}
+	}
 	tokens := routeTokens(segment)
 	if len(tokens) < 2 || tokens[0] != ':' {
 		return false

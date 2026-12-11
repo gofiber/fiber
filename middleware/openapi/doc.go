@@ -1001,8 +1001,10 @@ func (d *RouteDoc) Errors(statuses ...int) *RouteDoc {
 
 // ErrorsFrom documents the error responses the route answers with when it returns errs, as [RouteDoc.Errors]
 // does: an [ErrorDocProvider] documents what it lists, a [*ProblemError] its status and title, a [*fiber.Error]
-// its code and message, and any other error a 500, which is what an error handler answers it with. It panics
-// on a nil error, and on a status outside 400–599.
+// its code and message, and a validator's error (validator.ValidationErrors, as a StructValidator returns it)
+// the validation failure: a 400 with Config.ProblemDetails, whose ProblemErrorHandler answers it so, and a 500
+// without, as the default error handler answers it. Any other error documents a 500, which is what an error
+// handler answers it with. It panics on a nil error, and on a status outside 400–599.
 func (d *RouteDoc) ErrorsFrom(errs ...error) *RouteDoc {
 	var docs []ErrorDoc
 	for _, err := range errs {

@@ -151,10 +151,17 @@ type listedPackage struct {
 	Error *struct {
 		Err string `json:"Err"`
 	} `json:"Error"`
-	ImportPath string   `json:"ImportPath"`
-	Name       string   `json:"Name"`
-	GoFiles    []string `json:"GoFiles"`
-	CgoFiles   []string `json:"CgoFiles"`
+	ImportPath     string   `json:"ImportPath"`
+	Name           string   `json:"Name"`
+	GoFiles        []string `json:"GoFiles"`
+	CgoFiles       []string `json:"CgoFiles"`
+	InvalidGoFiles []string `json:"InvalidGoFiles"`
+	IgnoredGoFiles []string `json:"IgnoredGoFiles"`
+}
+
+// empty reports whether the package has no Go file at all, for any build configuration.
+func (pkg *listedPackage) empty() bool {
+	return len(pkg.GoFiles)+len(pkg.CgoFiles)+len(pkg.InvalidGoFiles)+len(pkg.IgnoredGoFiles) == 0
 }
 
 // sourceFiles lists the Go files the build compiles, cgo ones included, without output.
@@ -195,7 +202,8 @@ func listPackage(dir, hide string) (*listedPackage, error) {
 	if err := json.Unmarshal(out, pkg); err != nil {
 		return nil, fmt.Errorf("go list: %w", err)
 	}
-	if pkg.Error != nil {
+	// With the generated file hidden, a package with no other Go file is not an error: the file is obsolete.
+	if pkg.Error != nil && (hide == "" || !pkg.empty()) {
 		return nil, fmt.Errorf("go list: %s", pkg.Error.Err)
 	}
 	return pkg, nil

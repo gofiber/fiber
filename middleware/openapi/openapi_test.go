@@ -2295,4 +2295,12 @@ func Test_OpenAPI_DynamicMountPrefixMatchesThePattern(t *testing.T) {
 	require.True(t, mountPatternMatches("/:v?/x", "/x", stringsEqual))
 	require.False(t, mountPatternMatches("/:a", "", stringsEqual))
 	require.True(t, mountPatternMatches("", "", stringsEqual))
+
+	// Every optional segment present before a literal that does not match: the states are each tried once.
+	pattern := strings.Repeat("/:p?", 24) + "/never"
+	path := strings.Repeat("/x", 24) + "/other"
+	apptest.Bounded(t, boundedTimeout, "matching many optional segments", func() {
+		require.False(t, mountPatternMatches(pattern, path, stringsEqual))
+		require.True(t, mountPatternMatches(pattern, strings.Repeat("/x", 24)+"/never", stringsEqual))
+	})
 }

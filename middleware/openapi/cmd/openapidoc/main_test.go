@@ -122,6 +122,19 @@ func Test_Openapidoc_RegeneratesAfterAPackageRename(t *testing.T) {
 	require.ErrorContains(t, generate(dir, "openapi_docs_gen.go", false), "go list: found packages")
 }
 
+func Test_Openapidoc_RemovesTheFileWhenNoSourceRemains(t *testing.T) {
+	t.Parallel()
+	dir := moduleDir(t, map[string]string{"app.go": handlerSource})
+	require.NoError(t, generate(dir, "openapi_docs_gen.go", false))
+	require.FileExists(t, filepath.Join(dir, "openapi_docs_gen.go"))
+	require.NoError(t, os.Remove(filepath.Join(dir, "app.go")))
+
+	require.ErrorIs(t, generate(dir, "openapi_docs_gen.go", true), errStale, "check reports the obsolete file")
+	require.NoError(t, generate(dir, "openapi_docs_gen.go", false))
+	require.NoFileExists(t, filepath.Join(dir, "openapi_docs_gen.go"))
+	require.Error(t, generate(dir, "openapi_docs_gen.go", false), "with nothing hidden, an empty directory is still an error")
+}
+
 // Sequential: t.Setenv sets GOFLAGS and CGO_ENABLED for the go command, which a parallel test cannot.
 func Test_Openapidoc_ReadsTheFilesTheBuildCompiles(t *testing.T) {
 	t.Setenv("GOFLAGS", "-tags=api")

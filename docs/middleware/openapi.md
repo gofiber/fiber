@@ -497,7 +497,7 @@ app.Get("/pages/:n<range(1,10)>", getPage)           // {"type": "integer", "min
 | `alpha` | `{"type": "string"}` |
 | `guid` | `{"type": "string", "format": "uuid"}` |
 | `datetime(layout)` | `{"type": "string"}`, plus `format` for the `date`, `time` and `date-time` layouts |
-| `regex(p)` | `{"type": "string", "pattern": "p"}`, published as written and checked by clients against one path segment; a pattern containing `/` is left out, as no segment can match it, and so is one using Go-only syntax with no ECMA-262 equivalent (inline flags such as `(?i)`, `(?P<name>…)`, `\A`, `\z`, `\Q…\E`, `\pL`, POSIX classes) |
+| `regex(p)` | `{"type": "string", "pattern": "p"}`, published as written and checked by clients against one path segment; a pattern containing `/` is left out, as no segment can match it, and so is one using Go-only syntax with no ECMA-262 equivalent (inline flags such as `(?i)`, `(?P<name>…)`, `\A`, `\z`, `\Q…\E`, `\pL`, script names such as `\p{Greek}`, POSIX classes) |
 | `minLen(n)` / `maxLen(n)` / `len(n)` / `betweenLen(a,b)` | `{"type": "string"}` with `minLength` / `maxLength`; a negative lower bound restricts nothing and is left out, and a negative upper bound, which no value meets, becomes `"not": {}` |
 | `min(n)` / `max(n)` / `range(a,b)` | `{"type": "integer"}` with `minimum` / `maximum` |
 
@@ -551,6 +551,10 @@ What an error documents:
 - an `*openapi.ProblemError`, its status and title;
 - a `*fiber.Error`, its code and its message (none when the message is the
   status text);
+- a validator's error (`validator.ValidationErrors`, as a `StructValidator`
+  returns it), the validation failure: a `400` with `ProblemDetails`, whose
+  `ProblemErrorHandler` answers it so, and a `500` without, as the default error
+  handler answers it;
 - any other error, a `500`, which is how an error handler answers it; its
   message is internal and is not written.
 
