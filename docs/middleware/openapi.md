@@ -1482,8 +1482,10 @@ on a prefix that covers its path, documents itself:
   ```
 
 - **Precedence**: an explicit `Security(...)` replaces every inferred
-  authentication detail, the `401` included. Headers and responses a route
-  documents itself are kept. For a status, the route's own response wins, then
+  authentication detail, the `401` included. For a `Middleware` entry that sets
+  `Security`, that means its requirement, its `SecuritySchemes` and its `401`
+  and `403`; its other parameters, headers and responses stay. Headers and
+  responses a route documents itself are kept. For a status, the route's own response wins, then
   one a `Middleware` entry declares, then the built-in one: a `MiddlewareDoc`
   with a `429` replaces the limiter's generic answer. The headers a middleware
   writes, such as `Retry-After`, are added to whichever response is chosen.
@@ -1491,7 +1493,12 @@ on a prefix that covers its path, documents itself:
   answers passes it, so `/admin` covers `/admin/x` but not `/administrators`.
   A wildcard followed by literal segments covers only the routes whose later
   segments match the rest: `/files/+/private` covers `/files/x/private` but not
-  `/files/public`, and a parameter after the wildcard is never claimed.
+  `/files/public`, and a parameter after the wildcard is never claimed. A
+  segment mixing literal text with a wildcard or parameter (`/files/prefix*`,
+  `/files/:name.json`) covers only the identical route segment, and a final `+`
+  covers only a route whose rest cannot be empty, so `/+` does not cover `/`.
+  A declared response header keeps its own spelling and schema over an inferred
+  one of any casing.
   Middleware on a `Domain` router covers the routes of that host.
 - **Your own middleware**: only the middleware of the `fiber` module is
   recognized by default, not a fork or a package of yours. Describe yours in
@@ -1511,7 +1518,8 @@ on a prefix that covers its path, documents itself:
 
   A `MiddlewareDoc` can also add `Parameters`. `Middleware` holds at most 47
   entries (64 minus the 17 middleware recognized by default), and `New` panics
-  on more, or on an entry without a `Handler`.
+  on more, on an entry without a `Handler`, or on two entries whose handlers the
+  same constructor built, since only one of them could ever be recognized.
 
 `DisableMiddlewareInference` turns all of this off.
 

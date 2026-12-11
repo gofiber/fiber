@@ -206,6 +206,7 @@ type routePolicy struct {
 	defaultConsumes     string
 	names               []string // the names of the Config.Middleware entries, by kind from kindCustom
 	defaults            []Defaults
+	customAuth          middlewareSet // the Config.Middleware entries that add a security requirement
 	handlerSummaries    bool
 	groupTags           bool
 	middlewareInference bool
@@ -219,9 +220,7 @@ func customKinds(docs []MiddlewareDoc) map[codeSite]middlewareKind {
 	}
 	kinds := make(map[codeSite]middlewareKind, len(docs))
 	for i := range docs {
-		if _, taken := kinds[siteOf(docs[i].Handler)]; !taken {
-			kinds[siteOf(docs[i].Handler)] = kindCustom + middlewareKind(i)
-		}
+		kinds[siteOf(docs[i].Handler)] = kindCustom + middlewareKind(i) // the config rejects two entries for one constructor
 	}
 	return kinds
 }
@@ -239,10 +238,15 @@ func (p *routePolicy) middlewareName(kind middlewareKind) string {
 
 func newRoutePolicy(cfg *Config, env specEnv) routePolicy {
 	names := make([]string, len(cfg.Middleware))
+	var customAuth middlewareSet
 	for i := range cfg.Middleware {
 		names[i] = cfg.Middleware[i].Name
+		if len(cfg.Middleware[i].Security) > 0 {
+			customAuth.add(kindCustom + middlewareKind(i))
+		}
 	}
 	return routePolicy{
+		customAuth:          customAuth,
 		custom:              customKinds(cfg.Middleware),
 		infer:               cfg.InferMiddleware,
 		names:               names,
@@ -272,6 +276,7 @@ type routeFacts struct {
 	tags               []string
 	declared           []RouteParameter
 	chain              middlewareSet
+	authReplaced       middlewareSet // custom authentication middleware whose scheme and 401/403 an explicit Security replaces
 	documentsInput     bool
 	parametersDeclared bool
 	badRequest         bool
@@ -312,7 +317,11 @@ func resolveRoute(r *fiber.Route, covering []coveringMiddleware, policy *routePo
 		facts.chain = middlewareOn(covering, r, policy)
 	}
 	if doc.Security != nil {
+		// Explicit security replaces what authentication middleware documents: built-in authentication is dropped
+		// altogether, and a Config.Middleware entry that adds a requirement keeps only its other headers,
+		// parameters and responses.
 		facts.chain &^= authMiddleware
+		facts.authReplaced = facts.chain & policy.customAuth
 		security := doc.Security
 		facts.security = &security
 	}

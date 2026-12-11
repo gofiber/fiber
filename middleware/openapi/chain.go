@@ -211,7 +211,9 @@ func coversRoute(prefix, path string, equal segmentEqual) bool {
 		kind, tokens := classifySegment(segment)
 		switch {
 		case kind == segmentGreedy && !more:
-			return !pathDone || greedyMarker(segment) != plusMarker
+			// A literal beside the wildcard ("prefix*") must match too, so only a bare wildcard is claimed: "*"
+			// matches any remainder, "+" only one the route guarantees is not empty.
+			return segment == "*" || (segment == "+" && !pathDone && nonEmptyRest(pathRest))
 		case kind == segmentGreedy:
 			return !pathDone && greedyCovers(segment, nextPrefix, pathRest, equal)
 		case kind == segmentOptional, pathDone:
@@ -233,6 +235,23 @@ func coversRoute(prefix, path string, equal segmentEqual) bool {
 			return true
 		}
 		prefixRest = nextPrefix
+	}
+}
+
+// nonEmptyRest reports whether every request the rest of a route answers has a non-empty remainder there:
+// its first segment is a literal, a required parameter or a "+" wildcard.
+func nonEmptyRest(pathRest string) bool {
+	segment, _, _ := utils.CutByte(pathRest, '/')
+	if segment == "" {
+		return false
+	}
+	switch kind, _ := classifySegment(segment); kind {
+	case segmentLiteral, segmentParam:
+		return true
+	case segmentGreedy:
+		return greedyMarker(segment) == plusMarker
+	default:
+		return false
 	}
 }
 
@@ -263,10 +282,14 @@ func greedyCovers(segment, prefixRest, pathRest string, equal segmentEqual) bool
 }
 
 // paramSegmentCovers reports whether a parameter prefix segment is passed by every request the route segment answers;
-// a constraint is covered only by the same constraint.
+// a constraint is covered only by the same constraint. A compound segment (":name.json", ":a-:b") also needs its
+// literal parts, so it covers only the identical route segment.
 func paramSegmentCovers(prefixSegment, routeSegment string) bool {
 	if routeSegment == "" {
 		return false
+	}
+	if !plainParamSegment(prefixSegment) {
+		return prefixSegment == routeSegment
 	}
 	kind, _ := classifySegment(routeSegment)
 	if kind == segmentOptional || kind == segmentGreedy {
@@ -288,18 +311,36 @@ func paramSegmentCovers(prefixSegment, routeSegment string) bool {
 	return literalSatisfies(want, routeSegment)
 }
 
+// plainParamSegment reports whether a segment is a single ":name" placeholder, optionally constrained, with no
+// literal text around it.
+func plainParamSegment(segment string) bool {
+	tokens := routeTokens(segment)
+	if len(tokens) < 2 || tokens[0] != ':' {
+		return false
+	}
+	for i := 1; i < len(tokens); i++ {
+		if parameterEnd[tokens[i]] || tokens[i] == ':' || tokens[i] == '\\' {
+			return false
+		}
+	}
+	return true
+}
+
+// literalSatisfies reports whether a literal route segment passes a constraint, judged as the router does.
 func literalSatisfies(constraint, literal string) bool {
 	if literal == "" {
 		return false
 	}
 	switch constraint {
 	case "<int>":
-		digits := strings.TrimPrefix(strings.TrimPrefix(literal, "-"), "+")
-		return digits != "" && strings.Trim(digits, "0123456789") == ""
+		// As intConstraintType: utils.ParseInt, then the value must fit the platform's int.
+		n, err := utils.ParseInt(literal)
+		return err == nil && int64(int(n)) == n
 	case "<alpha>":
 		return strings.Trim(literal, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ") == ""
 	case "<bool>":
-		return literal == "true" || literal == "false"
+		_, err := strconv.ParseBool(literal)
+		return err == nil
 	default:
 		return false
 	}
@@ -443,9 +484,13 @@ func headerObject(description, schemaType string) map[string]any {
 	return header
 }
 
+// addHeader adds an inferred response header unless the response already declares it; header names are
+// case-insensitive, so a declared "x-request-id" keeps its own key and schema over an inferred "X-Request-ID".
 func addHeader(resp *response, name string, header map[string]any) {
-	if _, ok := resp.Headers[name]; ok {
-		return
+	for declared := range resp.Headers {
+		if utils.EqualFold(declared, name) {
+			return
+		}
 	}
 	if resp.Headers == nil {
 		resp.Headers = make(map[string]any)
@@ -487,7 +532,8 @@ func applyErrorSchema(responses map[string]response, declared map[string]RouteRe
 
 // applyMiddlewareResponses adds the responses and headers recognized middleware writes; declared responses only gain
 // missing headers. For a status, the route's own response wins, then one of Config.Middleware, then the built-in one.
-func applyMiddlewareResponses(responses map[string]response, method string, set middlewareSet, cfg *Config, reg *schemaRegistry) {
+// The Config.Middleware entries in authReplaced leave out their 401 and 403, which the route's explicit security replaced.
+func applyMiddlewareResponses(responses map[string]response, method string, set, authReplaced middlewareSet, cfg *Config, reg *schemaRegistry) {
 	readsOnly := method == fiber.MethodGet || method == fiber.MethodHead
 	addError := func(status, description string) {
 		if _, ok := responses[status]; !ok {
@@ -499,8 +545,12 @@ func applyMiddlewareResponses(responses map[string]response, method string, set 
 		if !set.has(kindCustom + middlewareKind(i)) {
 			continue
 		}
+		replaced := authReplaced.has(kindCustom + middlewareKind(i))
 		declared := make(map[string]RouteResponse, len(cfg.Middleware[i].Responses))
 		for status, resp := range cfg.Middleware[i].Responses {
+			if replaced && (status == fiber.StatusUnauthorized || status == fiber.StatusForbidden) {
+				continue
+			}
 			key := keyDefault
 			if status != 0 {
 				key = utils.FormatInt(int64(status))

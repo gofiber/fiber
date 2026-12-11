@@ -101,14 +101,15 @@ type Defaults struct {
 }
 
 // MiddlewareDoc documents a middleware of your own. Handler is one instance of the middleware: every handler
-// built by the same constructor is recognized, the way Fiber's own middleware is.
+// built by the same constructor is recognized, the way Fiber's own middleware is, so each constructor takes one entry.
 type MiddlewareDoc struct {
 	// Handler is an instance of the middleware, as returned by its constructor.
 	Handler fiber.Handler
 	// SecuritySchemes are declared under components.securitySchemes when a route the middleware covers is documented.
 	SecuritySchemes map[string]any
 	// Security is the requirement the middleware adds: scheme name to scopes. It joins the requirement of any
-	// authentication middleware chained with it, and an explicit Security(...) on a route replaces it.
+	// authentication middleware chained with it. An explicit Security(...) on a route replaces it, and with it the
+	// entry's SecuritySchemes and its 401 and 403 Responses; the rest of the entry is still documented.
 	Security map[string][]string
 	// Responses are documented on a route the middleware covers, keyed by status (0 is the default response), unless
 	// the route declares the status; they replace what a recognized middleware documents for the same status.
@@ -638,10 +639,22 @@ func cloneExtensions(cfg *Config) {
 	if len(cfg.Middleware) > maxCustomMiddleware {
 		panic("openapi: Middleware holds at most " + strconv.Itoa(maxCustomMiddleware) + " entries")
 	}
+	sites := make(map[codeSite]int, len(cfg.Middleware))
 	for i := range cfg.Middleware {
 		if cfg.Middleware[i].Handler == nil {
 			panic("openapi: Middleware[" + strconv.Itoa(i) + "].Handler is required")
 		}
+		// Every handler of a constructor is recognized as the same middleware, so a second entry for it could
+		// never document anything.
+		site := siteOf(cfg.Middleware[i].Handler)
+		if site == (codeSite{}) {
+			continue
+		}
+		if first, taken := sites[site]; taken {
+			panic("openapi: Middleware[" + strconv.Itoa(i) + "] and Middleware[" + strconv.Itoa(first) +
+				"] have handlers built by the same constructor; merge them into one entry")
+		}
+		sites[site] = i
 	}
 	original := cfg.Middleware
 	cfg.Middleware = cloneAny(original)

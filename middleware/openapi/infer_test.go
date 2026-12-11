@@ -372,8 +372,12 @@ func Test_OpenAPI_MiddlewareKeepsDocumentedHeaders(t *testing.T) {
 	spec := rfSpec(t, func(app *fiber.App) {
 		app.Use(requestid.New())
 		Doc(app.Get("/x", listUsers)).ResponseHeader(fiber.StatusOK, fiber.HeaderXRequestID, "Mine", nil)
+		Doc(app.Get("/y", listUsers)).ResponseHeader(fiber.StatusOK, "x-request-id", "Lower", nil)
 	})
 	require.Equal(t, "Mine", requireMap(t, chainHeaders(t, rfResp(t, spec, "/x", "get", "200"))[fiber.HeaderXRequestID])["description"])
+	lower := chainHeaders(t, rfResp(t, spec, "/y", "get", "200"))
+	require.Equal(t, "Lower", requireMap(t, lower["x-request-id"])["description"])
+	require.NotContains(t, lower, fiber.HeaderXRequestID, "the declared header is the same field whatever its casing")
 }
 
 func Test_OpenAPI_ValidationResponse(t *testing.T) {
@@ -464,6 +468,22 @@ func Test_coversRoute(t *testing.T) {
 		{"/a/:b?/c", "/a/c", false},
 		{"/v-:n", "/v-1", false},
 		{"/v-:n", "/v-:n", true},
+		{"/files/prefix*", "/files/other", false},
+		{"/files/prefix*", "/files/prefix", false},
+		{"/+", "/", false},
+		{"/+", "/a", true},
+		{"/+", "/:id", true},
+		{"/+", "/:id?", false},
+		{"/+", "/*", false},
+		{"/+", "/+", true},
+		{"/*", "/", true},
+		{"/files/:name.json", "/files/readme", false},
+		{"/files/:name.json", "/files/:name.json", true},
+		{"/files/:name.json", "/files/:name", false},
+		{"/users/:id<int>", "/users/9223372036854775808", false},
+		{"/users/:id<int>", "/users/-7", true},
+		{"/flags/:on<bool>", "/flags/1", true},
+		{"/flags/:on<bool>", "/flags/yes", false},
 	} {
 		require.Equal(t, tc.want, coversRoute(tc.prefix, tc.path, fold), "%q covers %q", tc.prefix, tc.path)
 	}

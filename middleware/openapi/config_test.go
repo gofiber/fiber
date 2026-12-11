@@ -549,11 +549,28 @@ func Test_OpenAPI_CustomMiddlewareDocumentsItself(t *testing.T) {
 	require.Nil(t, rfSecurity(t, spec, "/open/a"))
 	require.NotContains(t, chainHeaders(t, rfResp(t, spec, "/open/a", "get", "200")), "X-Served-By")
 
+	// An explicit Security replaces the custom scheme and its 401; the middleware's other metadata stays.
+	explicit := rfSpec(t, func(app *fiber.App) {
+		app.Use("/secure", customAuth())
+		Doc(app.Get("/secure/a", listUsers)).Security()
+	}, cfg)
+	require.Equal(t, []any{}, modelOperation(t, explicit, "/secure/a", "get")["security"])
+	require.NotContains(t, requireMap(t, modelOperation(t, explicit, "/secure/a", "get")["responses"]), "401")
+	require.NotContains(t, explicit, "components", "no scheme is declared for the replaced middleware")
+	require.Contains(t, chainParams(t, modelOperation(t, explicit, "/secure/a", "get")), "header:X-Tenant")
+	require.Contains(t, chainHeaders(t, rfResp(t, explicit, "/secure/a", "get", "200")), "X-Served-By")
+
 	cfg.InferMiddleware = func(_ *fiber.Route, name string) bool { return name != "customauth" }
 	require.Nil(t, rfSecurity(t, rfSpec(t, register, cfg), "/secure/a"), "InferMiddleware reaches custom middleware by name")
 
 	require.Panics(t, func() { New(Config{Middleware: []MiddlewareDoc{{}}}) })
 	require.Panics(t, func() { New(Config{Middleware: make([]MiddlewareDoc, maxCustomMiddleware+1)}) })
+	require.PanicsWithValue(t, "openapi: Middleware[1] and Middleware[0] have handlers built by the same constructor; merge them into one entry",
+		func() {
+			New(Config{Middleware: []MiddlewareDoc{
+				{Handler: customAuth()}, {Handler: customAuth(), ResponseHeaders: map[string]any{"X-Other": "never documented"}},
+			}})
+		})
 }
 
 func Test_OpenAPI_ServedDocumentCarriesTheNewConfigThroughACachedBuild(t *testing.T) {

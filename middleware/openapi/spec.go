@@ -573,7 +573,7 @@ func (b *specBuilder) addVariant(r *fiber.Route, facts *routeFacts, variant *pat
 	}
 
 	// Only a route that stays in the document declares the schemes and schemas it uses.
-	b.schemes.use(facts.chain)
+	b.schemes.use(facts.chain &^ facts.authReplaced)
 	b.declareParameters(r, facts)
 	if b.paths[variant.Path] == nil {
 		b.paths[variant.Path] = make(map[string]operation)
@@ -666,7 +666,7 @@ func (b *specBuilder) buildOperation(r *fiber.Route, facts *routeFacts, variant 
 		}
 	}
 	if facts.chain != 0 {
-		applyMiddlewareResponses(responses, r.Method, facts.chain, cfg, b.reg)
+		applyMiddlewareResponses(responses, r.Method, facts.chain, facts.authReplaced, cfg, b.reg)
 	}
 	added := false
 	if facts.badRequest {
@@ -705,7 +705,7 @@ func (b *specBuilder) buildOperation(r *fiber.Route, facts *routeFacts, variant 
 	// The responses middleware writes won above; a second pass only gives the ones added since the headers
 	// middleware sets on every response, as it adds no status already present and keeps the headers declared.
 	if added && facts.chain != 0 {
-		applyMiddlewareResponses(responses, r.Method, facts.chain, cfg, b.reg)
+		applyMiddlewareResponses(responses, r.Method, facts.chain, facts.authReplaced, cfg, b.reg)
 	}
 	applyErrorSchema(responses, doc.Responses, cfg, b.reg)
 

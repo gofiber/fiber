@@ -135,7 +135,9 @@ func Test_OpenAPI_GenerationEdgeCases(t *testing.T) {
 		app := fiber.New(fiber.Config{RequestMethods: append(append([]string{}, fiber.DefaultMethods...), "PROPFIND")})
 		app.Add([]string{"PROPFIND"}, "/res", listUsers)
 		app.Use(New())
-		require.NotContains(t, string(fetchSpecBody(t, app)), "propfind")
+		var spec map[string]any
+		require.NoError(t, json.Unmarshal(fetchSpecBody(t, app), &spec))
+		require.NotContains(t, spec["paths"], "/res", "the default dialect has no field for a custom method")
 	})
 
 	t.Run("HeadDefaultMirrorsGet", func(t *testing.T) {
@@ -941,9 +943,10 @@ func parameterKeys(tb testing.TB, method, pathKey string, rawParams any) map[str
 	return keys
 }
 
-// querystringRule enforces OpenAPI 3.2: at most one querystring parameter, and none beside a query parameter, counting
-// what an operation inherits from its path item (an own parameter overrides an inherited one of the same name).
-func (docValidator) querystringRule(tb testing.TB, method, pathKey string, own, inherited map[string]string) {
+// querystringRule enforces OpenAPI 3.2: the querystring location exists only from 3.2, at most one querystring
+// parameter, and none beside a query parameter, counting what an operation inherits from its path item (an own
+// parameter overrides an inherited one of the same name).
+func (v docValidator) querystringRule(tb testing.TB, method, pathKey string, own, inherited map[string]string) {
 	tb.Helper()
 	effective := make(map[string]string, len(inherited)+len(own))
 	maps.Copy(effective, inherited)
@@ -952,6 +955,7 @@ func (docValidator) querystringRule(tb testing.TB, method, pathKey string, own, 
 	for _, in := range effective {
 		counts[in]++
 	}
+	require.Falsef(tb, counts["querystring"] > 0 && !v.is32(), "%s %s querystring parameter needs OpenAPI 3.2", method, pathKey)
 	require.LessOrEqualf(tb, counts["querystring"], 1, "%s %s has more than one querystring parameter", method, pathKey)
 	require.Falsef(tb, counts["querystring"] > 0 && counts["query"] > 0, "%s %s has querystring and query parameters", method, pathKey)
 }
@@ -1230,6 +1234,9 @@ func Test_validateOpenAPIDocument_VersionRules(t *testing.T) {
 		{name: "inherited other querystring", raw: doc("3.2.0", "", `"parameters":[`+qs+`],`+op(qsB)), reject: true},
 		{name: "overridden querystring", raw: doc("3.2.0", "", `"parameters":[`+qs+`],`+op(qs))},
 		{name: "one querystring", raw: doc("3.2.0", "", op(qs))},
+		{name: "querystring on 3.1", raw: doc("3.1.0", "", op(qs)), reject: true},
+		{name: "path item querystring on 3.1", raw: doc("3.1.0", "", `"parameters":[`+qs+`],"get":{`+ok+`}`), reject: true},
+		{name: "path item querystring on 3.2", raw: doc("3.2.0", "", `"parameters":[`+qs+`],"get":{`+ok+`}`)},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
