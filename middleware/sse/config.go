@@ -16,7 +16,9 @@ type Config struct {
 	// Required.
 	Handler Handler
 
-	// OnClose is called after the stream handler returns or the client disconnects.
+	// OnClose is called when the stream ends, with the handler's error or, when it
+	// returned nil, the one that ended the stream (see Stream.Err), such as
+	// ErrWriteTimeout or ErrShutdown.
 	//
 	// Optional. Default: nil
 	OnClose func(c fiber.Ctx, err error)
@@ -31,7 +33,9 @@ type Config struct {
 	OnDiscard func(c fiber.Ctx)
 
 	// Retry controls the reconnection delay sent to clients.
-	// Values less than or equal to zero disable the initial retry field.
+	// Values less than or equal to zero disable the initial retry field: the
+	// stream then starts with an empty comment, which like that field takes the
+	// response header to the client before Handler has an event to send.
 	//
 	// Optional. Default: 0
 	Retry time.Duration
@@ -58,17 +62,26 @@ type Config struct {
 	//
 	// Optional. Default: false
 	DisableHeartbeat bool
+
+	// KeepOpenOnShutdown leaves the stream to Handler when the app or its server
+	// shuts down, instead of ending it with ErrShutdown. The shutdown then waits
+	// for Handler to return, up to its timeout, which suits a stream that ends on
+	// its own, such as a model's answer that a shutdown should not cut off.
+	//
+	// Optional. Default: false
+	KeepOpenOnShutdown bool
 }
 
 // ConfigDefault is the default config.
 var ConfigDefault = Config{
-	Handler:           nil,
-	OnClose:           nil,
-	OnDiscard:         nil,
-	Retry:             0,
-	HeartbeatInterval: 15 * time.Second,
-	WriteTimeout:      0,
-	DisableHeartbeat:  false,
+	Handler:            nil,
+	OnClose:            nil,
+	OnDiscard:          nil,
+	Retry:              0,
+	HeartbeatInterval:  15 * time.Second,
+	WriteTimeout:       0,
+	DisableHeartbeat:   false,
+	KeepOpenOnShutdown: false,
 }
 
 // Helper function to set default values.

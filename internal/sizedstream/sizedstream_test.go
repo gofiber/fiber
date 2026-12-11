@@ -124,10 +124,10 @@ func Test_Read_CostsNoMoreThanBodyOnceThePoolSettled(t *testing.T) {
 	var resp fasthttp.Response
 	src := bytes.NewReader(nil)
 	var stream io.Reader = struct{ io.Reader }{src} // no WriteTo, so it arrives in chunks, as a file does
-	fewestBytes := func(body []byte, read func()) uint64 {
+	fewestBytes := func(reads int, body []byte, read func()) uint64 {
 		fewest := uint64(math.MaxUint64)
 		var before, after runtime.MemStats
-		for range 10 {
+		for range reads {
 			src.Reset(body)
 			resp.SetBodyStream(stream, len(body))
 			runtime.ReadMemStats(&before)
@@ -146,12 +146,15 @@ func Test_Read_CostsNoMoreThanBodyOnceThePoolSettled(t *testing.T) {
 		require.True(t, Read(&resp, len(small)))
 	}
 
+	// The fewest of 50: a read takes two buffers from pools, and under -race sync.Pool drops a quarter of what
+	// it is handed, so about 7 reads in 16 allocate; all of 10 did about once in 1,500 runs.
 	exact := bytes.Repeat([]byte("x"), 1024)
-	require.Zero(t, fewestBytes(exact, func() { Read(&resp, len(exact)) }))
+	require.Zero(t, fewestBytes(50, exact, func() { Read(&resp, len(exact)) }))
 
+	// Here dropped buffers add under 2 KB, while the two costs differ by some 600 KB.
 	large := bytes.Repeat([]byte("x"), 1500000)
-	viaBody := fewestBytes(large, func() { resp.Body() })
-	require.LessOrEqual(t, fewestBytes(large, func() { Read(&resp, len(large)) }), viaBody)
+	viaBody := fewestBytes(10, large, func() { resp.Body() })
+	require.LessOrEqual(t, fewestBytes(10, large, func() { Read(&resp, len(large)) }), viaBody)
 }
 
 func Test_ReadRequest_FailureLeavesNoBufferInThePool(t *testing.T) {

@@ -3438,7 +3438,8 @@ func Test_FiberAdaptors_HeadLeavesStreamUnread(t *testing.T) {
 	require.Zero(t, handlers.Load())
 
 	rec := adaptorTestServe(FiberApp(app), apptest.Req(fiber.MethodGet, "/events"))
-	require.Equal(t, ": open\n\n", rec.Body.String())
+	// A stream starts with an empty comment, which takes the response header to the client.
+	require.Equal(t, ":\n\n: open\n\n", rec.Body.String())
 	require.Equal(t, int32(1), handlers.Load())
 }
 
