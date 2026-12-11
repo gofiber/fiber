@@ -205,37 +205,14 @@ func mergeRouteParameters(params []parameter, index map[parameterKey]int, extras
 		}
 		if param.In == ParamInPath {
 			param.Required = true
-			// AddParameter's default string schema must not replace one derived from the route constraint.
-			if idx, ok := index[parameterKey{param.In, param.Name}]; ok && extra.SchemaRef == "" && param.Content == nil && isDefaultStringSchema(extra.Schema) {
+			// A schema the caller left out must not replace one derived from the route constraint; one they gave does.
+			if idx, ok := index[parameterKey{param.In, param.Name}]; ok && extra.SchemaRef == "" && param.Content == nil && (extra.Schema == nil || extra.schemaDefaulted) {
 				param.Schema = params[idx].Schema
 			}
 		}
 		params = appendOrReplaceParameter(params, index, &param)
 	}
 	return params
-}
-
-func isDefaultStringSchema(schema any) bool {
-	if schema == nil {
-		return true
-	}
-	values, ok := schemautil.AsMap(schema)
-	if !ok {
-		return false
-	}
-	return isDefaultStringSchemaMap(values)
-}
-
-func isDefaultStringSchemaMap(schema map[string]any) bool {
-	switch len(schema) {
-	case 0:
-		return true
-	case 1:
-		typ, ok := schema[schemaKeyType].(string)
-		return ok && typ == schemaTypeString
-	default:
-		return false
-	}
 }
 
 func appendOrReplaceParameter(params []parameter, index map[parameterKey]int, p *parameter) []parameter {

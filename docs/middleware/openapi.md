@@ -497,8 +497,8 @@ app.Get("/pages/:n<range(1,10)>", getPage)           // {"type": "integer", "min
 | `alpha` | `{"type": "string"}` |
 | `guid` | `{"type": "string", "format": "uuid"}` |
 | `datetime(layout)` | `{"type": "string"}`, plus `format` for the `date`, `time` and `date-time` layouts |
-| `regex(p)` | `{"type": "string", "pattern": "p"}`, published as written and checked by clients against one path segment; a pattern containing `/` is left out, as no segment can match it |
-| `minLen(n)` / `maxLen(n)` / `len(n)` / `betweenLen(a,b)` | `{"type": "string"}` with `minLength` / `maxLength` |
+| `regex(p)` | `{"type": "string", "pattern": "p"}`, published as written and checked by clients against one path segment; a pattern containing `/` is left out, as no segment can match it, and so is one using Go-only syntax with no ECMA-262 equivalent (inline flags such as `(?i)`, `(?P<name>…)`, `\A`, `\z`, `\Q…\E`, `\pL`, POSIX classes) |
+| `minLen(n)` / `maxLen(n)` / `len(n)` / `betweenLen(a,b)` | `{"type": "string"}` with `minLength` / `maxLength`; a negative lower bound restricts nothing and is left out, and a negative upper bound, which no value meets, becomes `"not": {}` |
 | `min(n)` / `max(n)` / `range(a,b)` | `{"type": "integer"}` with `minimum` / `maximum` |
 
 The UI renders the derived schema:
@@ -509,7 +509,8 @@ Chained constraints (`:id<int;min(5)>`) are merged, and a custom constraint
 leaves `{"type": "string"}`. The router enforces every bound of a chain, so the
 strongest one is documented whatever the order: the largest lower bound and the
 smallest upper bound (`min(1);min(9)` documents `"minimum": 9`). An explicit
-`AddParameter` schema for the same name wins.
+`AddParameter` schema for the same name wins, even a plain `{"type": "string"}`;
+leaving `Schema` out keeps the derived one.
 
 The length constraints count bytes at runtime, while `minLength`/`maxLength`
 count characters, so the bound is approximate for non-ASCII values.

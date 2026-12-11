@@ -314,14 +314,6 @@ func Test_expandParameterModels_SkipsWhatIsNotAStruct(t *testing.T) {
 	require.Len(t, expandParameterModels([]RouteParameterModel{{In: "query", Model: &modelPaging{}}}, nil), 2)
 }
 
-func Test_isDefaultStringSchema(t *testing.T) {
-	t.Parallel()
-	require.True(t, isDefaultStringSchema(nil))
-	require.True(t, isDefaultStringSchema(map[string]any{"type": "string"}))
-	require.False(t, isDefaultStringSchema(map[string]any{"type": "integer"}))
-	require.False(t, isDefaultStringSchema(modelAddress{}))
-}
-
 func Test_resolveHeaderSchemas(t *testing.T) {
 	t.Parallel()
 	require.Nil(t, resolveHeaderSchemas(nil, nil))

@@ -706,6 +706,17 @@ func Test_BuildOpenAPIPathVariants(t *testing.T) {
 		{"empty route", "", nil, []pathVariant{{Path: "/"}}},
 		{"constraint argument with a delimiter", "/:id<range(1<2)>", nil, []pathVariant{{Path: "/{id}", ParamNames: []string{"id"}}}},
 		{"plain parameter", "/:id", nil, []pathVariant{{Path: "/{id}", ParamNames: []string{"id"}}}},
+		{"registered empty segment is kept", "/a//b", nil, []pathVariant{{Path: "/a//b"}}},
+		{
+			"registered empty segment beside an optional one", "/a//:p?/b",
+			[]string{"p"},
+			[]pathVariant{{Path: "/a//{p}/b", ParamNames: []string{"p"}}},
+		},
+		{
+			"omitted interior segment is dropped", "/a/:p?/b",
+			[]string{"p"},
+			[]pathVariant{{Path: "/a/{p}/b", ParamNames: []string{"p"}}},
+		},
 	}
 
 	for _, tt := range tests {
@@ -723,6 +734,14 @@ func Test_BuildOpenAPIPathVariants(t *testing.T) {
 	}
 
 	require.Equal(t, "wildcard1", buildOpenAPIPathVariants("/files/*", []string{"*1"}, false)[0].PathParamAliases["*1"])
+
+	// Branches discarded for an empty segment do not use up the variant limit: every trailing omission,
+	// down to the bare "/a" the router matches when all seven are left out, is still published.
+	many := buildOpenAPIPathVariants("/a/:p1?/:p2?/:p3?/:p4?/:p5?/:p6?/:p7?", nil, false)
+	require.Len(t, many, 8)
+	require.Equal(t, "/a", many[len(many)-1].Path)
+	require.Len(t, buildOpenAPIPathVariants(strings.Repeat("/:p?/x", 12), nil, false), 1)
+	require.LessOrEqual(t, len(buildOpenAPIPathVariants(strings.Repeat("/x:p?", 12), nil, false)), maxPathVariants)
 	seen := map[string]struct{}{}
 	for _, v := range buildOpenAPIPathVariants("/:a?/:a?", nil, false) {
 		key := v.Path + "|" + strings.Join(v.ParamNames, ",")
@@ -1534,6 +1553,14 @@ func Test_OpenAPI_ConstraintSchemas(t *testing.T) {
 		}, check: func(t omT, spec map[string]any) {
 			omHas(t, omMap(t, spec, "paths", "/users/{id}", "get", "parameters", 0),
 				map[string]any{"description": "User ID", "schema": map[string]any{"type": "integer"}})
+		}},
+		{name: "an explicit string schema replaces the constraint schema", register: func(app *fiber.App) {
+			Doc(app.Get("/users/:id<int>", omOK)).
+				AddParameter(RouteParameter{Name: "id", In: "path", Schema: map[string]any{"type": "string"}})
+			Doc(app.Get("/teams/:id<int>", omOK)).AddParameter(RouteParameter{Name: "id", In: "path", Schema: map[string]any{}})
+		}, check: func(t omT, spec map[string]any) {
+			require.Equal(t, map[string]any{"type": "string"}, omAt(t, spec, "paths", "/users/{id}", "get", "parameters", 0, "schema"))
+			require.Equal(t, map[string]any{"type": "integer"}, omAt(t, spec, "paths", "/teams/{id}", "get", "parameters", 0, "schema"))
 		}},
 		{name: "optional parameter", register: func(app *fiber.App) {
 			app.Get("/pages/:page<int>?", omOK)

@@ -412,7 +412,7 @@ func Test_AddParameter_SchemaSelection(t *testing.T) {
 		{Name: "ref", In: ParamInQuery, SchemaRef: "#/components/schemas/ID", Schema: map[string]any{"$ref": "#/components/schemas/ID"}},
 		{Name: "qs", In: ParamInQuerystring},
 		{Name: "plain", In: ParamInQuery, Schema: map[string]any{"type": "string"}},
-		{Name: "id", In: ParamInPath, Required: true, Schema: map[string]any{"type": "string"}},
+		{Name: "id", In: ParamInPath, Required: true, Schema: map[string]any{"type": "string"}, schemaDefaulted: true},
 		{Name: "ids", In: ParamInQuery, Schema: map[string]any{"type": "string"}, Explode: &stillTrue},
 	}, opFor(t, app, fiber.MethodGet, "/items/:id").Parameters)
 }

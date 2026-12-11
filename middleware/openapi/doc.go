@@ -336,6 +336,7 @@ func docAddParameter(param RouteParameter) func(op *Operation) {
 				schema, ok = map[string]any{}, true
 			}
 			if ok {
+				paramCopy.schemaDefaulted = location == ParamInPath && len(schema) == 0
 				if typ, ok := schemautil.DefaultType(schema, schemaTypeString); ok {
 					schema["type"] = typ
 				}
@@ -811,6 +812,9 @@ type RouteParameter struct {
 	Deprecated      bool                      `json:"deprecated,omitempty"`
 	AllowEmptyValue bool                      `json:"allowEmptyValue,omitempty"` //nolint:tagliatelle // OpenAPI spec uses camelCase
 	AllowReserved   bool                      `json:"allowReserved,omitempty"`   //nolint:tagliatelle // OpenAPI spec uses camelCase
+	// schemaDefaulted marks a Schema AddParameter filled in because the caller gave none, so a schema
+	// derived from the route constraint keeps precedence over it while an explicit one replaces it.
+	schemaDefaulted bool
 }
 
 // RouteParameterModel declares parameters through a Go struct, expanded by the OpenAPI middleware.

@@ -487,6 +487,22 @@ func Test_PathParamSchema(t *testing.T) {
 		{map[string]any{"type": "string", "minLength": 4, "maxLength": 4}, "len after minLen", "minLen(3);len(4)"},
 
 		{map[string]any{"type": "string", "pattern": `a\;b`}, "escaped separator", `regex(a\;b)`},
+		{map[string]any{"type": "integer", "minimum": 5}, "space before the arguments", "min (5)"},
+		{map[string]any{"type": "string", "minLength": 2}, "space around a length name", " minLen (2)"},
+		{map[string]any{"type": "string"}, "negative minLen restricts nothing", "minLen(-1)"},
+		{map[string]any{"type": "string", "not": map[string]any{}}, "negative maxLen matches nothing", "maxLen(-1)"},
+		{map[string]any{"type": "string", "not": map[string]any{}}, "negative len matches nothing", "len(-2)"},
+		{map[string]any{"type": "string", "minLength": 1, "not": map[string]any{}}, "negative upper length", "betweenLen(1,-1)"},
+		{map[string]any{"type": "string"}, "go inline flag", "regex((?i)^abc$)"},
+		{map[string]any{"type": "string"}, "go flag group", "regex((?s:a.b))"},
+		{map[string]any{"type": "string"}, "go named group", "regex((?P<x>a))"},
+		{map[string]any{"type": "string"}, "go text anchors", `regex(\Aabc\z)`},
+		{map[string]any{"type": "string"}, "go quoted literal", `regex(\Qa.b\E)`},
+		{map[string]any{"type": "string"}, "posix class", "regex([[:alpha:]]+)"},
+		{map[string]any{"type": "string"}, "one-letter unicode class", `regex(\pL+)`},
+		{map[string]any{"type": "string", "pattern": `\p{L}+`}, "braced unicode class", `regex(\p{L}+)`},
+		{map[string]any{"type": "string", "pattern": "(?:a|b)(?<n>c)(?=d)"}, "groups ecma shares", "regex((?:a|b)(?<n>c)(?=d))"},
+		{map[string]any{"type": "string", "pattern": `\(?i\)`}, "escaped parenthesis is literal", `regex(\(?i\))`},
 		{map[string]any{"type": "string", "pattern": `a\,b`}, "escaped argument separator", `regex(a\,b)`},
 	}
 

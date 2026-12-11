@@ -17,6 +17,10 @@ const wildcardParamName = "wildcard"
 
 const maxPathVariants = 64
 
+// maxPathWalk bounds the optional-segment expansion separately from maxPathVariants, so branches
+// discarded during normalization neither crowd out valid variants nor let the walk grow unbounded.
+const maxPathWalk = 1024
+
 type pathVariant struct {
 	PathParamAliases map[string]string
 	ParamConstraints map[string]string // Parameter name -> raw "<...>" constraint text
@@ -59,6 +63,7 @@ type pathState struct {
 	constraints map[string]string // Parameter name -> raw "<...>" constraint text
 	path        string
 	params      []string
+	holes       []int // Offsets in path where an omitted optional segment would have been
 	paramIdx    int
 }
 
@@ -79,21 +84,26 @@ func (s *pathState) addParam(resolved resolvedParamName, tokenName, rawConstrain
 	s.paramIdx++
 }
 
-func (s pathState) clone() pathState {
+func (s *pathState) clone() pathState {
 	return pathState{
 		path:        s.path,
 		params:      append([]string(nil), s.params...),
 		aliases:     maps.Clone(s.aliases),
 		constraints: maps.Clone(s.constraints),
+		holes:       append([]int(nil), s.holes...),
 		paramIdx:    s.paramIdx,
 	}
 }
 
 func buildOpenAPIPathVariants(fiberPath string, params []string, strict bool) []pathVariant {
 	var (
-		length   = len(fiberPath)
-		variants []pathVariant
+		length    = len(fiberPath)
+		leaves    int
+		seen      = map[string]struct{}{}
+		variants  []pathVariant
+		keepSlash = strict && strings.HasSuffix(fiberPath, "/")
 	)
+	more := func() bool { return len(variants) < maxPathVariants && leaves < maxPathWalk }
 
 	var walk func(i int, current pathState)
 	walk = func(i int, current pathState) {
@@ -162,9 +172,10 @@ func buildOpenAPIPathVariants(fiberPath string, params []string, strict bool) []
 			if isOptional {
 				exclude := current.clone()
 				exclude.paramIdx++
+				exclude.holes = append(exclude.holes, len(exclude.path))
 				current.addParam(resolved, tokenName, rawConstraints)
 				walk(i, current)
-				if len(variants) < maxPathVariants {
+				if more() {
 					walk(i, exclude)
 				}
 				return
@@ -172,12 +183,27 @@ func buildOpenAPIPathVariants(fiberPath string, params []string, strict bool) []
 			current.addParam(resolved, tokenName, rawConstraints)
 		}
 
-		finalPath := current.path
-		if finalPath == "" {
-			finalPath = "/"
+		leaves++
+		path := current.path
+		// A path of only slashes is the root; under StrictRouting a trailing slash is kept, so a variant dropping an optional segment ends in "//" and is discarded.
+		if path != "" && !keepSlash {
+			path = utils.TrimRight(path, '/')
 		}
+		if path == "" {
+			path = "/"
+		}
+		// An empty segment left by an omitted optional segment would invent an endpoint; one written in the
+		// registered path ("/a//b") is matched literally by the router and stays.
+		if hasOmittedEmptySegment(path, current.holes) {
+			return
+		}
+		key := path + "|" + strings.Join(current.params, ",")
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
 		variants = append(variants, pathVariant{
-			Path:             finalPath,
+			Path:             path,
 			ParamNames:       current.params,
 			PathParamAliases: current.aliases,
 			ParamConstraints: current.constraints,
@@ -191,32 +217,18 @@ func buildOpenAPIPathVariants(fiberPath string, params []string, strict bool) []
 		paramIdx: 0,
 	})
 
-	seen := make(map[string]struct{}, len(variants))
-	unique := make([]pathVariant, 0, len(variants))
-	keepSlash := strict && strings.HasSuffix(fiberPath, "/")
-	for _, variant := range variants {
-		path := variant.Path
-		// A path of only slashes is the root; under StrictRouting a trailing slash is kept, so a variant dropping an optional segment ends in "//" and is discarded.
-		if path != "" && !keepSlash {
-			if path = utils.TrimRight(path, '/'); path == "" {
-				path = "/"
-			}
-		}
-		// An interior empty segment only matches a literal "//" request; documenting it would invent an endpoint.
-		if strings.Contains(path, "//") {
-			continue
-		}
-		variant.Path = path
+	return variants
+}
 
-		key := variant.Path + "|" + strings.Join(variant.ParamNames, ",")
-		if _, ok := seen[key]; ok {
-			continue
+// hasOmittedEmptySegment reports whether path has an empty segment ("//") whose second slash
+// directly follows an omitted optional segment.
+func hasOmittedEmptySegment(path string, holes []int) bool {
+	for _, hole := range holes {
+		if hole > 0 && hole < len(path) && path[hole-1] == '/' && path[hole] == '/' {
+			return true
 		}
-		seen[key] = struct{}{}
-		unique = append(unique, variant)
 	}
-
-	return unique
+	return false
 }
 
 func encodeLiteralBraces(literal string) string {
@@ -515,23 +527,23 @@ func applyConstraintToSchema(schema map[string]any, name string, args []string) 
 		}
 	case fiber.ConstraintRegex:
 		setSchemaType(schema, schemaTypeString)
-		if len(args) > 0 && args[0] != "" && !strings.Contains(args[0], "/") {
+		if len(args) > 0 && args[0] != "" && !strings.Contains(args[0], "/") && ecmaCompatiblePattern(args[0]) {
 			setSchemaKey(schema, "pattern", args[0])
 		}
 	case fiber.ConstraintMinLen:
 		setSchemaType(schema, schemaTypeString)
-		setIntBound(schema, "minLength", args, 0, lowerBound)
+		setLengthBound(schema, "minLength", args, 0, lowerBound)
 	case fiber.ConstraintMaxLen:
 		setSchemaType(schema, schemaTypeString)
-		setIntBound(schema, "maxLength", args, 0, upperBound)
+		setLengthBound(schema, "maxLength", args, 0, upperBound)
 	case fiber.ConstraintLen:
 		setSchemaType(schema, schemaTypeString)
-		setIntBound(schema, "minLength", args, 0, lowerBound)
-		setIntBound(schema, "maxLength", args, 0, upperBound)
+		setLengthBound(schema, "minLength", args, 0, lowerBound)
+		setLengthBound(schema, "maxLength", args, 0, upperBound)
 	case fiber.ConstraintBetweenLen:
 		setSchemaType(schema, schemaTypeString)
-		setIntBound(schema, "minLength", args, 0, lowerBound)
-		setIntBound(schema, "maxLength", args, 1, upperBound)
+		setLengthBound(schema, "minLength", args, 0, lowerBound)
+		setLengthBound(schema, "maxLength", args, 1, upperBound)
 	case fiber.ConstraintMin:
 		setSchemaType(schema, schemaTypeInteger)
 		setIntBound(schema, schemaKeyMinimum, args, 0, lowerBound)
@@ -607,6 +619,66 @@ func setIntBound(schema map[string]any, key string, args []string, idx int, side
 	schema[key] = n
 }
 
+// setLengthBound is setIntBound for a string length, which no schema may give as negative. The router
+// reads a negative lower bound as no restriction and a negative upper bound as matching nothing, so the
+// first is left out and the second becomes a "not": {} that rejects every value.
+func setLengthBound(schema map[string]any, key string, args []string, idx int, side boundSide) {
+	if idx >= len(args) {
+		return
+	}
+	parsed, err := utils.ParseInt(utils.TrimSpace(args[idx]))
+	if err != nil {
+		return
+	}
+	if parsed < 0 {
+		if side == upperBound {
+			schema["not"] = map[string]any{}
+		}
+		return
+	}
+	setIntBound(schema, key, args, idx, side)
+}
+
+// ecmaCompatiblePattern reports whether a Go regular expression reads the same as the ECMA-262 pattern
+// OpenAPI defines. It rejects the Go-only syntax: inline flags ("(?i)", "(?s:...)"), "(?P<name>...)",
+// "\A", "\z", "\C", "\pL", "\Q...\E" and POSIX classes ("[[:alpha:]]"); a constraint using them is enforced by the
+// router but published without a pattern rather than with one clients would reject or misread.
+func ecmaCompatiblePattern(pattern string) bool {
+	if strings.Contains(pattern, "[[:") {
+		return false
+	}
+	for i := 0; i < len(pattern); i++ {
+		switch pattern[i] {
+		case '\\':
+			if i+1 < len(pattern) {
+				switch pattern[i+1] {
+				case 'A', 'z', 'Q', 'E', 'C':
+					return false
+				case 'p', 'P':
+					// Go's one-letter "\pL" has no ECMA form; "\p{L}" is the same in both.
+					if i+2 >= len(pattern) || pattern[i+2] != '{' {
+						return false
+					}
+				default:
+				}
+			}
+			i++
+		case '(':
+			if i+1 < len(pattern) && pattern[i+1] == '?' {
+				if i+2 >= len(pattern) {
+					return false
+				}
+				// "(?:", "(?=", "(?!" and "(?<name>" read the same in both; "(?<=" and "(?<!" are lookbehinds Go rejects anyway.
+				if !strings.ContainsRune(":=!<", rune(pattern[i+2])) {
+					return false
+				}
+			}
+		default:
+		}
+	}
+	return true
+}
+
 type parsedConstraint struct {
 	name string
 	args []string
@@ -620,7 +692,7 @@ func splitConstraintEntry(entry string) parsedConstraint {
 	if start == -1 || end == -1 || end < start {
 		return parsedConstraint{name: entry}
 	}
-	name := entry[:start]
+	name := utils.TrimSpace(entry[:start])
 	raw := entry[start+1 : end]
 	if resolveConstraintName(name) == fiber.ConstraintRegex {
 		return parsedConstraint{name: name, args: []string{raw}}
