@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"reflect"
 	"slices"
@@ -46,14 +47,29 @@ type typedConfig struct {
 	middleware        []any
 	produces          []string
 	errors            []ErrorDoc
-	status            int
+	statuses          []int
 	strict            bool // WithStrictBody: the route must have a JSON body, which rejects unknown fields
 	strictAll         bool // WithStrict: unknown query parameters are rejected, and unknown fields of a JSON body
 }
 
-// WithStatus sets the status a typed route answers with and documents. Default: 200, or 204 for an [Empty] response.
-func WithStatus(status int) TypedOption {
-	return func(c *typedConfig) { c.status = status }
+// WithStatus sets the statuses a typed route answers with, each documented with the response type: the first is
+// the default, and a response that implements [StatusCoder] picks another per request. A status with no body
+// (1xx, 204, 205, 304) is answered without one. Typed panics on a status outside 100–599, or on WithStatus with
+// none. Default: 200, or 204 for an [Empty] response.
+func WithStatus(statuses ...int) TypedOption {
+	return func(c *typedConfig) {
+		if len(statuses) == 0 {
+			c.statuses = append(c.statuses, 0) // reported by Typed
+		}
+		c.statuses = append(c.statuses, statuses...)
+	}
+}
+
+// StatusCoder is implemented by the response type of a typed route that picks its status per request, such as
+// 201 for a resource it created and 200 for one that existed: StatusCode returns it, or 0 for the default status
+// of [WithStatus]. A status WithStatus does not list is sent all the same, but is not documented.
+type StatusCoder interface {
+	StatusCode() int
 }
 
 // WithMiddleware runs handlers before a typed route's handler, in order.
@@ -132,10 +148,15 @@ func Typed[Req, Res any](router fiber.Router, method, path string, handler func(
 		option(&cfg)
 	}
 	empty := reflect.TypeFor[Res]() == reflect.TypeFor[Empty]()
-	if cfg.status == 0 {
-		cfg.status = fiber.StatusOK
+	if len(cfg.statuses) == 0 {
+		cfg.statuses = []int{fiber.StatusOK}
 		if empty {
-			cfg.status = fiber.StatusNoContent
+			cfg.statuses = []int{fiber.StatusNoContent}
+		}
+	}
+	for _, status := range cfg.statuses {
+		if status < 100 || status > 599 {
+			panic("openapi: WithStatus needs statuses from 100 to 599, got " + strconv.Itoa(status) + " for " + method + " " + path)
 		}
 	}
 	var bodyType reflect.Type // nil for an Empty response, which writes no body
@@ -182,11 +203,20 @@ func Typed[Req, Res any](router fiber.Router, method, path string, handler func(
 				return err
 			}
 		}
-		if empty || res == nil {
-			// Send, not SendStatus: SendStatus writes the status text as the body of a status that allows one.
-			return c.Status(cfg.status).Send(nil)
+		status := cfg.statuses[0]
+		if coder, ok := any(res).(StatusCoder); ok && res != nil {
+			if picked := coder.StatusCode(); picked != 0 {
+				if picked < 100 || picked > 599 {
+					return fmt.Errorf("openapi: %T.StatusCode returned %d, which is no HTTP status", res, picked)
+				}
+				status = picked
+			}
 		}
-		return encoder.encode(c.Status(cfg.status), res)
+		if empty || res == nil || bodylessStatus(status) {
+			// Send, not SendStatus: SendStatus writes the status text as the body of a status that allows one.
+			return c.Status(status).Send(nil)
+		}
+		return encoder.encode(c.Status(status), res)
 	}
 
 	handlers := append(slices.Clone(cfg.middleware), wrapped)
@@ -196,7 +226,7 @@ func Typed[Req, Res any](router fiber.Router, method, path string, handler func(
 		// A strict route answers 415 to anything but JSON, whatever Config.DefaultConsumes says.
 		consumes = []string{fiber.MIMEApplicationJSON}
 	}
-	documentTyped(doc, method, reflect.TypeFor[Req](), reflect.TypeFor[Res](), cfg.status, cfg.produces, consumes)
+	documentTyped(doc, method, reflect.TypeFor[Req](), reflect.TypeFor[Res](), cfg.statuses, cfg.produces, consumes)
 	handlerName := funcName(handler)
 	doc.apply(func(op *Operation) {
 		op.negotiates, op.handlerName = negotiates, handlerName
@@ -363,7 +393,7 @@ func (e *typedEncoder) encode(c fiber.Ctx, res any) error {
 
 // documentTyped documents a route from its request and response types; consumes, when set, are the media types
 // of the request body, which are otherwise picked from its tags.
-func documentTyped(route *RouteDoc, method string, req, res reflect.Type, status int, produces, consumes []string) {
+func documentTyped(route *RouteDoc, method string, req, res reflect.Type, statuses []int, produces, consumes []string) {
 	if reqType := derefType(req); reqType.Kind() == reflect.Struct {
 		model := reflect.New(reqType).Interface()
 		for _, location := range [...]ParamLocation{ParamInPath, ParamInQuery, ParamInHeader, ParamInCookie} {
@@ -383,10 +413,15 @@ func documentTyped(route *RouteDoc, method string, req, res reflect.Type, status
 		}
 	}
 	if res == reflect.TypeFor[Empty]() {
-		route.Response(status, "")
+		for _, status := range statuses {
+			route.Response(status, "")
+		}
 		return
 	}
-	route.Returns(status, reflect.New(derefType(res)).Interface(), produces...)
+	model := reflect.New(derefType(res)).Interface()
+	for _, status := range statuses {
+		route.Returns(status, model, produces...)
+	}
 }
 
 // bodyMediaTypes picks the media types a typed request body is documented under: the default (JSON) while a field
@@ -419,6 +454,11 @@ func bodyMediaTypes(t reflect.Type) []string {
 	default:
 		return nil
 	}
+}
+
+// bodylessStatus reports whether a response with status has no body (RFC 9110: 1xx, 204, 205 and 304).
+func bodylessStatus(status int) bool {
+	return status < 200 || status == fiber.StatusNoContent || status == fiber.StatusResetContent || status == fiber.StatusNotModified
 }
 
 func isBodylessMethod(method string) bool {

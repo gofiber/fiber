@@ -458,3 +458,69 @@ func Test_OpenAPI_TypedStrictDocumentsTheBadRequest(t *testing.T) {
 	require.Contains(t, chainResponses(t, post), "415")
 	require.Equal(t, componentRef("userRequest_request_strict"), contentSchema(t, requireMap(t, post["requestBody"])))
 }
+
+// upserted picks 201 for a created user and the default status for an existing one.
+type upserted struct {
+	Name    string `json:"name"`
+	created bool
+	status  int
+}
+
+func (u *upserted) StatusCode() int {
+	switch {
+	case u.status != 0:
+		return u.status
+	case u.created:
+		return fiber.StatusCreated
+	default:
+		return 0
+	}
+}
+
+func Test_OpenAPI_TypedPicksTheStatusPerRequest(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	Typed(app, fiber.MethodPut, "/users", func(c fiber.Ctx, _ *Empty) (*upserted, error) {
+		switch c.Query("case") {
+		case "created":
+			return &upserted{Name: "new", created: true}, nil
+		case "unchanged":
+			return &upserted{status: fiber.StatusNotModified}, nil
+		case "invalid":
+			return &upserted{status: 42}, nil
+		case "nil":
+			return nil, nil //nolint:nilnil // a nil response is the case under test
+		default:
+			return &upserted{Name: "old"}, nil
+		}
+	}, WithStatus(fiber.StatusOK, fiber.StatusCreated, fiber.StatusNotModified))
+	apptest.ExpectBody(t, app, apptest.Req(fiber.MethodPut, "/users"), fiber.StatusOK, `{"name":"old"}`)
+	apptest.ExpectBody(t, app, apptest.Req(fiber.MethodPut, "/users?case=created"), fiber.StatusCreated, `{"name":"new"}`)
+	apptest.ExpectBody(t, app, apptest.Req(fiber.MethodPut, "/users?case=unchanged"), fiber.StatusNotModified, "")
+	apptest.ExpectBody(t, app, apptest.Req(fiber.MethodPut, "/users?case=nil"), fiber.StatusOK, "")
+	resp := apptest.Expect(t, app, apptest.Req(fiber.MethodPut, "/users?case=invalid"), fiber.StatusInternalServerError)
+	require.Contains(t, apptest.Body(t, resp), "openapi: *openapi.upserted.StatusCode returned 42, which is no HTTP status")
+
+	responses := chainResponses(t, modelOperation(t, modelSpec(t, app), "/users", "put"))
+	require.ElementsMatch(t, []string{"200", "201", "304"}, rfKeys(responses))
+	require.Equal(t, componentRef("upserted"), contentSchema(t, requireMap(t, responses["201"])))
+	require.NotContains(t, requireMap(t, responses["304"]), "content", "a status without a body")
+}
+
+func Test_OpenAPI_TypedStatusesOfAnEmptyResponse(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	Typed(app, fiber.MethodPost, "/jobs", func(_ fiber.Ctx, _ *Empty) (*Empty, error) { return &Empty{}, nil },
+		WithStatus(fiber.StatusAccepted, fiber.StatusNoContent))
+	apptest.ExpectBody(t, app, apptest.Req(fiber.MethodPost, "/jobs"), fiber.StatusAccepted, "")
+	require.ElementsMatch(t, []string{"202", "204"}, rfKeys(chainResponses(t, modelOperation(t, modelSpec(t, app), "/jobs", "post"))))
+}
+
+func Test_OpenAPI_TypedRejectsInvalidStatuses(t *testing.T) {
+	t.Parallel()
+	ok := func(_ fiber.Ctx, _ *Empty) (*Empty, error) { return &Empty{}, nil }
+	require.PanicsWithValue(t, "openapi: WithStatus needs statuses from 100 to 599, got 600 for GET /a",
+		func() { Typed(fiber.New(), fiber.MethodGet, "/a", ok, WithStatus(fiber.StatusOK, 600)) })
+	require.PanicsWithValue(t, "openapi: WithStatus needs statuses from 100 to 599, got 0 for GET /b",
+		func() { Typed(fiber.New(), fiber.MethodGet, "/b", ok, WithStatus()) })
+}

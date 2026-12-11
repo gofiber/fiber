@@ -19,7 +19,7 @@ func SchemaOf(v any) map[string]any
 func Doc(route any) *RouteDoc
 func OperationOf(route *fiber.Route) *Operation
 func Typed[Req, Res any](router fiber.Router, method, path string, handler func(c fiber.Ctx, req *Req) (*Res, error), options ...TypedOption) *RouteDoc
-func WithStatus(status int) TypedOption
+func WithStatus(statuses ...int) TypedOption
 func WithMiddleware(handlers ...any) TypedOption
 func WithProduces(mediaTypes ...string) TypedOption
 func WithRequestTransform[Req any](transform func(c fiber.Ctx, req *Req) error) TypedOption
@@ -688,11 +688,40 @@ bind it (a field tagged `json:"-" form:"name"` is a form field).
   `*fiber.Error` of its own, such as the `422` for a body whose `Content-Type`
   it cannot decode.
 - **Response**: written as JSON with the status from `WithStatus` (`200` by
-  default), or as a media type `WithProduces` negotiates (see below). `Empty` as
+  default, or one the response picks, see [Statuses](#statuses)), or as a media
+  type `WithProduces` negotiates (see below). `Empty` as
   the response type answers with no body (`204` by default).
 - **Options**: `WithMiddleware` runs handlers before the typed one. `Typed`
   returns the route's `*RouteDoc`, so `Summary`, `Tags` and the other helpers
   chain on it.
+
+#### Statuses
+
+`WithStatus` lists the statuses a typed route answers with, each documented with
+the response type; the first is the default. A response type that implements
+`openapi.StatusCoder` picks one per request, returning `0` for the default:
+
+```go
+type UserResult struct {
+    User
+    created bool
+}
+
+func (r *UserResult) StatusCode() int {
+    if r.created {
+        return fiber.StatusCreated
+    }
+    return 0 // the default, 200
+}
+
+openapi.Typed(app, fiber.MethodPut, "/users/:id", upsertUser,
+    openapi.WithStatus(fiber.StatusOK, fiber.StatusCreated))
+```
+
+A status without a body (`1xx`, `204`, `205`, `304`) is answered without one. A
+status `WithStatus` does not list is sent all the same but is not documented, and
+one outside 100–599 makes the route answer `500`. `Typed` panics on a listed
+status outside 100–599, or on `WithStatus()` with none.
 
 #### Response media types
 
