@@ -614,6 +614,7 @@ func Test_New_KeyHeaders(t *testing.T) {
 		{name: "only empty", lines: [][2]string{{std, ""}}, status: fiber.StatusOK},
 		{name: "parameters", lines: [][2]string{{std, quoted + `;v=1`}}, status: fiber.StatusOK, stored: validKey},
 		{name: "unterminated", lines: [][2]string{{std, `"` + validKey}}, status: fiber.StatusBadRequest},
+		{name: "legacy unterminated", lines: [][2]string{{legacy, `"` + validKey}}, status: fiber.StatusBadRequest},
 		{name: "escaped quote", lines: [][2]string{{std, `"` + validKey[:35] + `\""`}}, status: fiber.StatusOK, stored: validKey[:35] + `"`},
 		{name: "explicit legacy header", cfg: Config{KeyHeader: legacy}, lines: [][2]string{{std, validKey}}, status: fiber.StatusOK},
 		{name: "ConfigDefault falls back", cfg: ConfigDefault, lines: [][2]string{{legacy, validKey}}, status: fiber.StatusOK, stored: validKey},
