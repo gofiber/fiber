@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1402,4 +1404,91 @@ func Test_App_Mount_StrictRouting_RootMiddleware(t *testing.T) {
 			}
 		}
 	}
+}
+
+// Test_Mount_RegexHandlerMayCallTheParent checks that the RegexHandler of a mounted app runs outside the parent's
+// router lock when the parent expands the mount, so it may call GetRoutes or RegisterCustomConstraint on it.
+func Test_Mount_RegexHandlerMayCallTheParent(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, prefix string
+		nested       bool
+	}{
+		{name: "plain mount", prefix: "/api"},
+		{name: "regex in the prefix", prefix: "/:v<regex(^v[0-9]$)>"},
+		{name: "nested mount", prefix: "/api", nested: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			parent := New()
+			var calls atomic.Int32
+			handler := func(pattern string) *regexp.Regexp {
+				if calls.Add(1) > 2 { // the child's own registration compiles first; later calls come from the parent
+					_ = parent.GetRoutes() // the call must not block
+					parent.RegisterCustomConstraint(&customConstraint{})
+				}
+				return regexp.MustCompile(pattern)
+			}
+			child := New(Config{RegexHandler: handler})
+			child.Get("/items/:id<regex(^[0-9]+$)>", func(c Ctx) error { return c.SendString(c.Params("id")) })
+			if tc.nested {
+				middle := New(Config{RegexHandler: handler})
+				middle.Use("/mid", child)
+				parent.Use(tc.prefix, middle)
+			} else {
+				parent.Use(tc.prefix, child)
+			}
+			base := strings.Replace(tc.prefix, "/:v<regex(^v[0-9]$)>", "/v1", 1)
+			if tc.nested {
+				base += "/mid"
+			}
+			apptest.Bounded(t, boundedTimeout, "starting the parent", func() {
+				apptest.ExpectBody(t, parent, base+"/items/42", StatusOK, "42")
+			})
+			apptest.Expect(t, parent, base+"/items/x", StatusNotFound)
+			require.Positive(t, calls.Load())
+			for _, route := range parent.GetRoutes(true) {
+				for _, seg := range route.routeParser.segs {
+					for _, c := range seg.Constraints {
+						if c.Name == ConstraintRegex {
+							require.NotNil(t, c.RegexCompiler, "the deprecated field is still set for %s", route.Path)
+						}
+					}
+				}
+			}
+		})
+	}
+}
+
+func Test_Mount_DeferredRegexHandlerPanicFailsTheStart(t *testing.T) {
+	t.Parallel()
+	var calls atomic.Int32
+	child := New(Config{RegexHandler: func(pattern string) *regexp.Regexp {
+		if calls.Add(1) > 2 {
+			panic("bad pattern " + pattern)
+		}
+		return regexp.MustCompile(pattern)
+	}})
+	child.Get("/:id<regex(^[0-9]+$)>", testEmptyHandler)
+	parent := New()
+	parent.Use("/api", child)
+	require.PanicsWithValue(t, "bad pattern ^[0-9]+$", func() { parent.startupProcess() })
+	stub := &deferredRegex{handler: child.config.RegexHandler, pattern: "x"}
+	require.Panics(t, func() { stub.MatchString("x") })
+	require.Panics(t, func() { stub.MatchString("x") }, "the panic is kept for every later use")
+}
+
+func Test_Mount_DomainRegexHandlerMayCallTheParent(t *testing.T) {
+	t.Parallel()
+	parent := New()
+	child := New(Config{RegexHandler: func(pattern string) *regexp.Regexp {
+		_ = parent.GetRoutes() // the call must not block
+		return regexp.MustCompile(pattern)
+	}})
+	child.Get("/items/:id<regex(^[0-9]+$)>", func(c Ctx) error { return c.SendString(c.Params("id")) })
+	parent.Domain("api.example.com").Use("/v1", child)
+	apptest.Bounded(t, boundedTimeout, "starting the parent", func() {
+		apptest.ExpectBody(t, parent, apptest.Req(MethodGet, "/v1/items/42", apptest.WithHost("api.example.com")), StatusOK, "42")
+	})
+	apptest.Expect(t, parent, apptest.Req(MethodGet, "/v1/items/x", apptest.WithHost("api.example.com")), StatusNotFound)
 }

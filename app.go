@@ -620,7 +620,9 @@ type Config struct { //nolint:govet // Aligning the struct fields is not necessa
 	// Compiled matchers are reused across requests, so the returned value must
 	// be safe for concurrent use. Fiber may invoke RegexHandler more than once
 	// per route while parsing raw and normalized route patterns during
-	// registration.
+	// registration. When an app starts, the routes of the apps mounted on it
+	// are compiled again after its router lock is released, so the handler
+	// may call App methods such as GetRoutes or RegisterCustomConstraint.
 	//
 	// Example with standard library (default):
 	//     import "regexp"
@@ -2154,7 +2156,10 @@ func hasMessagePrefix(err error, prefix string) bool {
 
 // startupProcess Is the method which executes all the necessary processes just before the start of the server.
 func (app *App) startupProcess() {
-	twins, subTwins := app.prepareStartup()
+	twins, subTwins, regexes := app.prepareStartup()
+	// The RegexHandler calls held back while mounts were expanded under the lock, so a bad pattern still fails
+	// the start and the handler may call locking app methods.
+	app.resolveDeferredRegexes(regexes)
 
 	// Hooks fire after the lock is released so they may call locking app methods, sub-apps' included.
 	app.fireOnRouteHooks(twins)
@@ -2164,8 +2169,9 @@ func (app *App) startupProcess() {
 }
 
 // prepareStartup does the work of startupProcess under the router lock, released even if that
-// panics, and returns the automatic HEAD routes created for the app and for each mounted app.
-func (app *App) prepareStartup() ([]*Route, []subAppTwins) {
+// panics, and returns the automatic HEAD routes created for the app and for each mounted app, and the
+// regex() matchers of mounted routes whose RegexHandler call waits for the lock to be released.
+func (app *App) prepareStartup() ([]*Route, []subAppTwins, []*deferredRegex) {
 	app.mutex.Lock()
 	defer app.mutex.Unlock()
 
@@ -2188,7 +2194,7 @@ func (app *App) prepareStartup() ([]*Route, []subAppTwins) {
 	// build route tree stack
 	app.buildTree()
 
-	return twins, subTwins
+	return twins, subTwins, app.takeDeferredRegexesLocked()
 }
 
 // subAppTwins pairs a mounted app with the HEAD routes created for it at startup.

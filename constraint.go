@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -39,6 +40,9 @@ func isNilRegexMatcher(matcher regexMatcher) bool {
 }
 
 func compileRegex(handler any, pattern string) regexMatcher {
+	if deferring, ok := handler.(*deferringRegexHandler); ok {
+		return deferring.stub(pattern)
+	}
 	result := reflect.ValueOf(handler).Call([]reflect.Value{reflect.ValueOf(pattern)})
 	matcher, ok := reflect.TypeAssert[regexMatcher](result[0])
 	if !ok {
@@ -48,6 +52,72 @@ func compileRegex(handler any, pattern string) regexMatcher {
 		panic("fiber: Config.RegexHandler must not return nil")
 	}
 	return matcher
+}
+
+// deferringRegexHandler stands in for a RegexHandler where routes are parsed under an app's router lock, as
+// when an app expands its mounts at startup. The handler is user code that may call locking App methods
+// (GetRoutes, RegisterCustomConstraint), so it is not called there: each pattern gets a deferredRegex,
+// compiled once the lock is released (resolveDeferredRegexes), or at its first match at the latest.
+type deferringRegexHandler struct {
+	handler any
+	pending *[]*deferredRegex // the caller holds the lock that guards it
+}
+
+func (d *deferringRegexHandler) stub(pattern string) regexMatcher {
+	stub := &deferredRegex{handler: d.handler, pattern: pattern}
+	*d.pending = append(*d.pending, stub)
+	return stub
+}
+
+// deferredRegex is a regex() matcher whose RegexHandler call was deferred; see deferringRegexHandler.
+type deferredRegex struct {
+	handler     any
+	matcher     regexMatcher
+	recovered   any // what the handler panicked with, re-raised by every later use
+	pattern     string
+	constraints []*Constraint // the constraints built on it, given the compiled matcher (and RegexCompiler) once it compiles
+	once        sync.Once
+}
+
+func (d *deferredRegex) resolve() regexMatcher {
+	d.once.Do(func() {
+		defer func() { d.recovered = recover() }()
+		d.matcher = compileRegex(d.handler, d.pattern)
+	})
+	if d.recovered != nil {
+		panic(d.recovered)
+	}
+	return d.matcher
+}
+
+// MatchString implements regexMatcher.
+func (d *deferredRegex) MatchString(s string) bool {
+	return d.resolve().MatchString(s)
+}
+
+// resolveDeferredRegexes compiles deferred matchers, then sets RegexCompiler on their constraints under app's
+// router lock, as newConstraint does for the default engine. The caller holds no router lock.
+func (app *App) resolveDeferredRegexes(pending []*deferredRegex) {
+	if len(pending) == 0 {
+		return
+	}
+	for _, stub := range pending {
+		stub.resolve()
+	}
+	app.mutex.Lock()
+	defer app.mutex.Unlock()
+	for _, stub := range pending {
+		re, isRegexp := stub.matcher.(*regexp.Regexp)
+		for _, c := range stub.constraints {
+			// The compiled matcher replaces the stub, so a request never goes through its sync.Once.
+			if len(c.typedData) > 0 && c.typedData[0] == regexMatcher(stub) {
+				c.typedData = []any{stub.matcher}
+			}
+			if isRegexp {
+				c.RegexCompiler = re
+			}
+		}
+	}
 }
 
 func validateRegexHandler(handler any) any {
@@ -231,8 +301,12 @@ func newConstraint(handler ConstraintHandler, rawName string, args []string) *Co
 	}
 	// Populate RegexCompiler for backward compat when using default engine.
 	if canonical == ConstraintRegex && len(c.typedData) > 0 {
-		if re, ok := c.typedData[0].(*regexp.Regexp); ok {
-			c.RegexCompiler = re
+		switch matcher := c.typedData[0].(type) {
+		case *regexp.Regexp:
+			c.RegexCompiler = matcher
+		case *deferredRegex:
+			matcher.constraints = append(matcher.constraints, c) // set when it compiles
+		default:
 		}
 	}
 	return c
