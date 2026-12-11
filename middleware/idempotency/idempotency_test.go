@@ -1492,6 +1492,37 @@ func Test_New_RequireKey_RefusedRequest(t *testing.T) {
 	}
 }
 
+// Test_New_ReplayHeader pins that ReplayHeader marks a replay, and only a replay, so a client can tell the
+// stored response from a first answer, which goes out as the handler wrote it.
+func Test_New_ReplayHeader(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, header, set string // set: the value the handler writes to the header, none when empty
+		first, replay     []string
+	}{
+		{name: "marked", header: "Idempotent-Replayed", replay: []string{"true"}},
+		{name: "handler sets it", header: "Idempotent-Replayed", set: "false", first: []string{"false"}, replay: []string{"true"}},
+		{name: "off"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Use(New(Config{Storage: &storagetest.Memory{}, Lock: &stubLock{}, ReplayHeader: tc.header}))
+			app.Post("/", func(c fiber.Ctx) error {
+				if tc.set != "" {
+					c.Set("Idempotent-Replayed", tc.set)
+				}
+				return c.SendString("ok")
+			})
+
+			first := apptest.ExpectBody(t, app, keyedRequest(fiber.MethodPost, "/", ""), fiber.StatusOK, "ok")
+			require.Equal(t, tc.first, first.Header.Values("Idempotent-Replayed"))
+			replay := apptest.ExpectBody(t, app, keyedRequest(fiber.MethodPost, "/", ""), fiber.StatusOK, "ok")
+			require.Equal(t, tc.replay, replay.Header.Values("Idempotent-Replayed"))
+		})
+	}
+}
+
 // Test_New_PanicUnlocksKey pins that a handler that panics releases its key: the next request with it runs
 // the handler instead of being refused with 409 for as long as the process lives.
 func Test_New_PanicUnlocksKey(t *testing.T) {

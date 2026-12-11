@@ -155,6 +155,11 @@ func New(config ...Config) fiber.Handler {
 				}
 			}
 
+			// Set over any value stored for it: only a replay is marked.
+			if cfg.ReplayHeader != "" {
+				c.Set(cfg.ReplayHeader, "true")
+			}
+
 			_ = ctxlocal.Set(c, localsKeyIsFromCache, true)
 
 			return true, nil

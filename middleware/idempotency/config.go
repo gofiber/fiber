@@ -79,6 +79,13 @@ type Config struct {
 	// Optional. Default: Idempotency-Key
 	KeyHeader string
 
+	// ReplayHeader is the name of a header set to "true" on a replayed response, such as
+	// Idempotent-Replayed, so that a client can tell the stored response from a first answer. It is set
+	// over any value the stored response holds for it, and not on the first response.
+	//
+	// Optional. Default: "" (a replay carries no such header)
+	ReplayHeader string
+
 	// KeepResponseHeaders is a list of headers that should be kept from the original response.
 	// Unchanged header lines already present before the downstream handler runs are not
 	// stored, even when named here: earlier middleware sets them again for each request.
@@ -129,6 +136,8 @@ var ConfigDefault = Config{
 	KeyScope: nil,
 
 	Fingerprint: nil,
+
+	ReplayHeader: "",
 
 	KeepResponseHeaders: nil,
 

@@ -1963,6 +1963,8 @@ The new `Fingerprint` option returns the bytes that identify a request's payload
 
 The new `RequireKey` option refuses a request the middleware applies to that carries no key with `400 Bad Request` (`ErrMissingIdempotencyKey`), as the draft asks of an operation documented to require the header. The four errors the middleware answers with, `ErrInvalidIdempotencyKey`, `ErrMissingIdempotencyKey`, `ErrRequestInProgress` and `ErrReusedIdempotencyKey`, are `*fiber.Error` values an `ErrorHandler` can match to answer with problem details.
 
+The new `ReplayHeader` option names a header, such as `Idempotent-Replayed`, that a replayed response carries with the value `true`, so a client can tell it from a first answer without a middleware of its own reading `IsFromCache`.
+
 ### Deprecation
 
 A new deprecation middleware marks routes as deprecated. It sends the `Deprecation` header ([RFC 9745](https://www.rfc-editor.org/rfc/rfc9745)), the `Sunset` header ([RFC 8594](https://www.rfc-editor.org/rfc/rfc8594)), or both, and can add `Link` relations to the deprecation and sunset documentation, also on their own to publish a policy. See the [deprecation middleware](./middleware/deprecation.md) docs.
@@ -3818,6 +3820,7 @@ app.Use(csrf.New(csrf.Config{
 - **409 for a request in progress**: the default `Lock` is now `NewConflictLock()`, which answers a duplicate that arrives while the first request runs with `409 Conflict` instead of making it wait. Pass `Lock: idempotency.NewMemoryLock()` to wait as before.
 - **Fingerprint**: a function returning the bytes that identify a request's payload. A request whose key was stored for another payload, method, path or query is refused with `422` instead of getting the response stored for another request. Without it, a reused key is replayed as before.
 - **RequireKey**: refuses a request that carries no key with `400`. Without it the header stays optional, as before.
+- **ReplayHeader**: the name of a header set to `true` on a replayed response. Unset, a replay carries no such header, as before.
 
 #### Timeout
 
