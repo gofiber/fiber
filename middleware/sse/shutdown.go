@@ -38,8 +38,12 @@ func (s *shutdownSignal) begin() {
 }
 
 // finish runs when a shutdown of the app has returned, also one that gave up waiting, after
-// which the app can serve again. It leaves the signal alone for a shutdown whose start it
-// did not see, one that ran while the hooks were registered.
+// which the app can serve again. The hooks carry no identity, so it cannot tell which
+// shutdown it ends. While none it saw begin runs, it leaves the signal alone, as for a
+// shutdown that was already running when the hooks were registered. While one runs, it counts
+// as that one's end, so a shutdown that began before the registration and returns while a
+// later one runs reopens the signal early. Closing that gap needs a shutdown signal from
+// Fiber itself.
 func (s *shutdownSignal) finish() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -94,7 +98,7 @@ func (s *shutdownSignals) of(app *fiber.App) *shutdownSignal {
 	// lock of the app. The post-shutdown hook goes first. A shutdown takes its pre-shutdown
 	// hooks when it begins and its post-shutdown hooks when it returns, so one that calls
 	// begin then calls finish too, even if it runs while these two calls are made: one that
-	// calls only finish is one whose start the signal did not see, which finish leaves alone.
+	// calls only finish is one whose start the signal did not see (see finish).
 	hooks := app.Hooks()
 	hooks.OnPostShutdown(func(error) error {
 		signal.finish()
