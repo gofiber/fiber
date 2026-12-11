@@ -1449,8 +1449,9 @@ func handlerFunc(app *fiber.App, h ...fiber.Handler) http.HandlerFunc {
 		// cancellation: Fiber's handlers and middleware are written for a context that is not canceled while they run,
 		// as c.Context() is not under Fiber's own server. timeout.New would take a client that left for a timeout of
 		// its own and answer for it, and the storage calls of the limiter and the cache would fail.
+		// Wrapped as well when it is an io.Closer: the pooled ctx closes such user values when it is reset.
 		reqCtx := r.Context()
-		if reqCtx.Done() != nil {
+		if _, closer := reqCtx.(io.Closer); closer || reqCtx.Done() != nil {
 			reqCtx = context.WithoutCancel(reqCtx)
 		}
 		fctx.SetUserValue(requesthold.UserContextKey{}, reqCtx)

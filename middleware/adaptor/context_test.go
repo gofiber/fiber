@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -534,6 +535,29 @@ func Test_FiberApp_ContextCarriesRequestContext(t *testing.T) {
 			require.Equal(t, "span|<nil>", rec.Body.String())
 		})
 	}
+}
+
+// closerContext is a request context that implements io.Closer, which a pooled ctx closes among its user values.
+type closerContext struct {
+	context.Context //nolint:containedctx // the context is the request's, which the test checks is not closed
+	closed          *atomic.Int32
+}
+
+func (c closerContext) Close() error {
+	c.closed.Add(1)
+	return nil
+}
+
+func Test_FiberApp_DoesNotCloseRequestContext(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Get("/", func(c fiber.Ctx) error { return c.SendString("ok") })
+	var closed atomic.Int32
+	req := httptest.NewRequest(http.MethodGet, "/", http.NoBody).WithContext(closerContext{Context: context.Background(), closed: &closed})
+	rec := httptest.NewRecorder()
+	FiberApp(app)(rec, req)
+	require.Equal(t, "ok", rec.Body.String())
+	require.Zero(t, closed.Load())
 }
 
 // Test_FiberApp_Server pins what a net/http server hands the app through FiberApp: the context of its request, which
