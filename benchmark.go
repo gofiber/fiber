@@ -55,11 +55,15 @@ type BenchmarkConfig struct {
 // GOMAXPROCS, as b.SetParallelism starts, set up their own connection or context on it.
 // Allocations are reported, and neither the OnListen hooks nor the startup message run.
 //
-// An iteration that fails stops the benchmark with b.Fatal: one the app answers by
-// closing the connection, which is tried once more on a fresh connection when it was
-// a kept-alive one, or one whose handler leaves its goroutine, as b.Fatal or a failed
-// require in the handler does, which reports ErrHandlerExited. Go's -timeout does not
-// apply to benchmarks, so a handler that never answers blocks the benchmark.
+// An iteration fails, and stops the benchmark with b.Fatal, in two cases:
+//   - The app closes the connection without a response, or sends one that cannot be
+//     read. A request that finds its kept-alive connection closed before anything was
+//     answered is tried once more on a new connection first.
+//   - The handler leaves its goroutine, as b.Fatal or a failed require in a handler does.
+//     This reports ErrHandlerExited.
+//
+// Go's -timeout does not apply to benchmarks, so a handler that never answers blocks
+// the benchmark.
 func (app *App) Benchmark(b *testing.B, req *http.Request, config ...BenchmarkConfig) *http.Response {
 	b.Helper()
 	cfg := BenchmarkConfig{}
@@ -349,6 +353,10 @@ func (r *benchRun) response(c benchClient) (*http.Response, error) {
 	// A response read off the connection keeps the Content-Type it came with; a handler-only
 	// one gets the default only when the server would give it one.
 	resp.Header.SetNoDefaultContentType(r.handler == nil || r.app.server.NoDefaultContentType)
+	// WriteTo dates every response, as only fasthttp's server can tell it not to, so the Date
+	// the response came with, or its lack of one, is put back where the server would not date it.
+	keepDate := r.handler == nil || r.app.server.NoDefaultDate
+	date := string(resp.Header.Peek(HeaderDate))
 	if resp.Header.ContentLength() == -1 && !resp.IsBodyStream() {
 		// A body read off a chunked response is written chunked again, as it arrived.
 		resp.SetBodyStream(bytes.NewReader(bytes.Clone(resp.Body())), -1)
@@ -360,6 +368,13 @@ func (r *benchRun) response(c benchClient) (*http.Response, error) {
 	res, err := httpReadResponse(bufio.NewReader(&raw), r.req)
 	if err != nil {
 		return nil, fmt.Errorf("benchmark: read response: %w", err)
+	}
+	if keepDate {
+		if date == "" {
+			res.Header.Del(HeaderDate)
+		} else {
+			res.Header.Set(HeaderDate, date)
+		}
 	}
 	return res, nil
 }

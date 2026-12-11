@@ -148,6 +148,7 @@ func Test_App_Benchmark_ReadsResponseAsTest(t *testing.T) {
 		{name: "no default content type", method: MethodGet, config: Config{DisableDefaultContentType: true}, handler: func(c Ctx) error {
 			return c.Send([]byte("raw"))
 		}},
+		{name: "no default date", method: MethodGet, config: Config{DisableDefaultDate: true}, handler: ok},
 		{name: "head", method: MethodHead, handler: ok},
 		{name: "early hints", method: MethodGet, handler: func(c Ctx) error {
 			if err := c.SendEarlyHints([]string{"</style.css>; rel=preload; as=style"}); err != nil {
@@ -177,6 +178,7 @@ func Test_App_Benchmark_ReadsResponseAsTest(t *testing.T) {
 				got := benchResponse(t, r, c, 2)
 				require.Equal(t, want.StatusCode, got.StatusCode)
 				require.Equal(t, want.Header.Values(HeaderContentType), got.Header.Values(HeaderContentType))
+				require.Equal(t, want.Header.Get(HeaderDate) == "", got.Header.Get(HeaderDate) == "", "a Date header in only one of them")
 				require.Equal(t, want.ContentLength, got.ContentLength)
 				require.Equal(t, want.TransferEncoding, got.TransferEncoding)
 				require.Equal(t, apptest.Body(t, want), apptest.Body(t, got))
