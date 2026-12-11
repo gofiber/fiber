@@ -358,21 +358,36 @@ func Test_App_Benchmark_StoppedRun(t *testing.T) {
 	require.ErrorContains(t, r.client().do(), "benchmark: dial")
 }
 
-// A response the client cannot read fails the iteration.
+// A response the client cannot read fails the iteration, on a fresh connection and on a
+// kept-alive one alike: it is not tried again, which would run the handler twice and hide
+// the failure behind the next response.
 func Test_App_Benchmark_UnreadableResponse(t *testing.T) {
 	t.Parallel()
-	app := New()
-	app.Get("/", func(c Ctx) error {
-		c.RequestCtx().HijackSetNoResponse(true) // the hijacked connection carries only what the handler writes
-		c.RequestCtx().Hijack(func(conn net.Conn) {
-			if _, err := conn.Write([]byte("not a response\r\n\r\n")); err != nil {
-				return
+	for _, answered := range []int64{0, 1} {
+		t.Run(fmt.Sprintf("after %d answered", answered), func(t *testing.T) {
+			t.Parallel()
+			var calls atomic.Int64
+			app := New()
+			app.Get("/", func(c Ctx) error {
+				if calls.Add(1) != answered+1 {
+					return c.SendString("ok")
+				}
+				c.RequestCtx().HijackSetNoResponse(true) // the hijacked connection carries only what the handler writes
+				c.RequestCtx().Hijack(func(conn net.Conn) {
+					if _, err := conn.Write([]byte("not a response\r\n\r\n")); err != nil {
+						return
+					}
+				})
+				return nil
+			})
+			_, c := benchRunFor(t, app, apptest.Req(MethodGet, "/"), BenchmarkConfig{})
+			for range answered {
+				require.NoError(t, c.do())
 			}
+			require.ErrorContains(t, c.do(), "benchmark: read response")
+			require.Equal(t, answered+1, calls.Load())
 		})
-		return nil
-	})
-	_, c := benchRunFor(t, app, apptest.Req(MethodGet, "/"), BenchmarkConfig{})
-	require.ErrorContains(t, c.do(), "benchmark: read response")
+	}
 }
 
 // A last response that cannot be read back fails the benchmark.

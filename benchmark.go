@@ -51,8 +51,9 @@ type BenchmarkConfig struct {
 // read back. With BenchmarkConfig.HandlerOnly a copy of the parsed request goes
 // straight to the app's handler on a reused request context instead, which leaves
 // parsing and writing out. BenchmarkConfig.Parallel runs the iterations with
-// b.RunParallel. Setup and teardown stay off the timer, allocations are reported,
-// and neither the OnListen hooks nor the startup message run.
+// b.RunParallel. Setup and teardown stay off the timer, except that goroutines past
+// GOMAXPROCS, as b.SetParallelism starts, set up their own connection or context on it.
+// Allocations are reported, and neither the OnListen hooks nor the startup message run.
 //
 // An iteration that fails stops the benchmark with b.Fatal: one the app answers by
 // closing the connection, which is tried once more on a fresh connection when it was
@@ -87,6 +88,9 @@ func (app *App) Benchmark(b *testing.B, req *http.Request, config ...BenchmarkCo
 
 // errBenchNoResponse reports a connection the app closed before it answered.
 var errBenchNoResponse = errors.New("benchmark: the app closed the connection without a response")
+
+// errBenchWrite reports a request that could not be written on the connection.
+var errBenchWrite = errors.New("benchmark: write request")
 
 // benchReadBufferSize bounds the response header a benchmark client can read.
 const benchReadBufferSize = 64 * 1024
@@ -452,7 +456,7 @@ type connClient struct {
 func (c *connClient) do() error {
 	reused := c.conn != nil && c.served
 	err := c.roundTrip()
-	if err != nil && reused && !c.run.exited.Load() {
+	if reused && staleConn(err) && !c.run.exited.Load() {
 		// The server may close a kept-alive connection between iterations;
 		// a fresh connection tells that apart from a request it cannot answer.
 		err = c.roundTrip()
@@ -488,7 +492,7 @@ func (c *connClient) roundTrip() error {
 	}
 	if _, err := c.conn.Write(c.run.dump); err != nil {
 		c.closeConn()
-		return fmt.Errorf("benchmark: write request: %w", err)
+		return fmt.Errorf("%w: %w", errBenchWrite, err)
 	}
 	if err := c.resp.Read(c.br); err != nil {
 		c.closeConn()
@@ -503,6 +507,13 @@ func (c *connClient) roundTrip() error {
 		c.served = true
 	}
 	return nil
+}
+
+// staleConn reports whether err is what a kept-alive connection the server closed
+// between iterations gives: a request it cannot take, or no byte of a response. A
+// response that fails to parse is the app's answer and is not tried again.
+func staleConn(err error) bool {
+	return errors.Is(err, errBenchWrite) || errors.Is(err, errBenchNoResponse)
 }
 
 func (c *connClient) dial() error {
