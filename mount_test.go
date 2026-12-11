@@ -7,6 +7,8 @@ package fiber
 import (
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"regexp"
 	"slices"
 	"strings"
@@ -15,6 +17,7 @@ import (
 	"time"
 
 	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -1491,4 +1494,63 @@ func Test_Mount_DomainRegexHandlerMayCallTheParent(t *testing.T) {
 		apptest.ExpectBody(t, parent, apptest.Req(MethodGet, "/v1/items/42", apptest.WithHost("api.example.com")), StatusOK, "42")
 	})
 	apptest.Expect(t, parent, apptest.Req(MethodGet, "/v1/items/x", apptest.WithHost("api.example.com")), StatusNotFound)
+}
+
+func Test_Mount_StartupConcurrentSubAppDocHelpers(t *testing.T) {
+	t.Parallel()
+	sub := New()
+	sub.Get("/x", testHandlerOK)
+
+	app := New()
+	app.Use("/api", sub)
+
+	workUntilCleanup(t, func(i int) { annotate(t, sub.Get(fmt.Sprintf("/x%d", i), testHandlerOK), "ok") })
+
+	apptest.Expect(t, app, "/api/x", StatusOK)
+}
+
+// workUntilCleanup calls work with 0, 1, 2, ... on another goroutine until the test ends, even when it fails,
+// and then waits a bounded time for the goroutine to stop.
+func workUntilCleanup(t *testing.T, work func(i int)) {
+	t.Helper()
+	stop, done := make(chan struct{}), make(chan struct{})
+	t.Cleanup(func() {
+		close(stop)
+		apptest.Recv(t, done, boundedTimeout, "the worker goroutine did not stop")
+	})
+	go func() {
+		defer close(done)
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			work(i)
+		}
+	}()
+}
+
+func Test_Mount_StartupConcurrentWithNestedSubApp(t *testing.T) {
+	t.Parallel()
+	inner := New()
+	inner.Get("/leaf", testHandlerOK)
+	sub := New()
+	sub.Get("/x", testHandlerOK)
+	sub.Use("/inner", inner)
+
+	app := New()
+	app.Use("/api", sub)
+
+	workUntilCleanup(t, func(i int) {
+		annotate(t, sub.Get(fmt.Sprintf("/y%d", i), testHandlerOK), "ok")
+		_ = sub.GetRoutes()
+	})
+
+	apptest.Bounded(t, boundedTimeout, "startup with a nested mount", func() {
+		resp, err := app.Test(httptest.NewRequest(MethodGet, "/api/inner/leaf", http.NoBody))
+		if assert.NoError(t, err) {
+			assert.Equal(t, StatusOK, resp.StatusCode)
+		}
+	})
 }

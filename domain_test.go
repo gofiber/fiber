@@ -2304,3 +2304,26 @@ func Test_Domain_Mount_FiresOnRouteForAutoHeadRoutes(t *testing.T) {
 	routerDomainMount(sub)
 	require.Equal(t, []string{"/x"}, heads)
 }
+
+func Test_Domain_UseRejectsInvalidHandler(t *testing.T) {
+	t.Parallel()
+	require.Panics(t, func() { New().Domain("api.example.com").Use(12345) })
+}
+
+func Benchmark_Route_Domain_Dispatch(b *testing.B) {
+	app := New()
+	app.Domain("api.example").Get("/x", func(c Ctx) error { return c.SendStatus(StatusNoContent) })
+	app.startupProcess()
+	h := app.Handler()
+	b.ReportAllocs()
+
+	fctx := &fasthttp.RequestCtx{}
+	fctx.Request.Header.SetMethod(MethodGet)
+	fctx.Request.SetRequestURI("/x")
+	fctx.Request.Header.SetHost("api.example")
+
+	for b.Loop() {
+		h(fctx)
+	}
+	require.Equal(b, StatusNoContent, fctx.Response.StatusCode())
+}
