@@ -2645,7 +2645,8 @@ rather than being the request's `*fasthttp.RequestCtx` (see the adaptor's
 
 A panic in an adapted handler no longer reaches the recover middleware, and no longer
 takes the process down without it: the adaptor recovers it, logs it with its stack
-and hands the `ErrorHandler` an error, which the default one answers with `500`. A
+and hands the `ErrorHandler` an error, which the default one answers with `500`, or
+with the status of a `*fiber.Error` the handler panicked with. A
 `StackTraceHandler` that reported such panics sees none of them; read the panic value
 with `errors.Unwrap` and the stack with the error's `Stack()` method in the
 `ErrorHandler` instead (see [Recover](./middleware/recover.md)).
