@@ -9,7 +9,6 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/middleware/openapi/internal/deepcopy"
-	"github.com/gofiber/fiber/v3/middleware/openapi/internal/schemautil"
 	"github.com/gofiber/utils/v2"
 )
 
@@ -560,7 +559,7 @@ func configDefault(config ...Config) Config {
 			}
 		}
 	}
-	if schema, ok := schemautil.AsMap(cfg.ErrorSchema); ok {
+	if schema, ok := asMap(cfg.ErrorSchema); ok {
 		cfg.ErrorSchema = deepcopy.Map(schema)
 	}
 	if _, ok := parseVersion(cfg.OpenAPIVersion); !ok {

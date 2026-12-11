@@ -6,7 +6,6 @@ import (
 	"strings"
 
 	"github.com/gofiber/fiber/v3"
-	"github.com/gofiber/fiber/v3/middleware/openapi/internal/schemautil"
 	"github.com/gofiber/utils/v2"
 )
 
@@ -239,7 +238,7 @@ func schemaFrom(schema any, schemaRef, defaultType string, reg *schemaRegistry) 
 	}
 	// A reference, composition or const describes its type elsewhere; an enum takes its values' type.
 	if defaultType != "" {
-		if typ, ok := schemautil.DefaultType(copied, defaultType); ok {
+		if typ, ok := defaultSchemaType(copied, defaultType); ok {
 			copied[schemaKeyType] = typ
 		}
 	}

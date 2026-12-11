@@ -11,7 +11,6 @@ import (
 	"sync"
 
 	"github.com/gofiber/fiber/v3"
-	"github.com/gofiber/fiber/v3/middleware/openapi/internal/schemautil"
 	"github.com/gofiber/utils/v2"
 )
 
@@ -640,7 +639,7 @@ func applyMiddlewareResponses(responses map[string]response, method string, set,
 // headerValue is a response header of Config.Middleware as the document carries it: a map is the Header Object
 // itself, and a bare string is its description.
 func headerValue(header any) map[string]any {
-	if object, ok := schemautil.AsMap(header); ok {
+	if object, ok := asMap(header); ok {
 		return object
 	}
 	description, _ := header.(string) //nolint:errcheck // anything else documents a header without a description

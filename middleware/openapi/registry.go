@@ -9,7 +9,6 @@ import (
 	"strings"
 
 	"github.com/gofiber/fiber/v3"
-	"github.com/gofiber/fiber/v3/middleware/openapi/internal/schemautil"
 	"github.com/gofiber/utils/v2"
 )
 
@@ -84,7 +83,7 @@ func (reg *schemaRegistry) resolve(schema any) map[string]any {
 	if models, ok := schema.(modelSchema); ok {
 		return schemaMap(schemaValue(map[string]any(models), nil, reg))
 	}
-	if value, ok := schemautil.AsMap(schema); ok {
+	if value, ok := asMap(schema); ok {
 		if len(value) == 0 {
 			return nil
 		}
@@ -560,7 +559,7 @@ func appendSchemaModels(models []reflect.Type, v any) []reflect.Type {
 	case reflect.Type:
 		return append(models, value)
 	}
-	object, ok := schemautil.AsMap(v)
+	object, ok := asMap(v)
 	if !ok {
 		return append(models, reflect.TypeOf(v))
 	}
@@ -576,13 +575,13 @@ func appendSchemaModels(models []reflect.Type, v any) []reflect.Type {
 		}
 	}
 	for _, key := range schemaMapKeyword {
-		entries, _ := schemautil.AsMap(object[key]) // a value that is not a map holds no models
+		entries, _ := asMap(object[key]) // a value that is not a map holds no models
 		for _, item := range entries {
 			models = appendSchemaModels(models, item)
 		}
 	}
-	if discriminator, has := schemautil.AsMap(object["discriminator"]); has {
-		mapping, _ := schemautil.AsMap(discriminator["mapping"]) // no mapping holds no models
+	if discriminator, has := asMap(object["discriminator"]); has {
+		mapping, _ := asMap(discriminator["mapping"]) // no mapping holds no models
 		for _, target := range mapping {
 			models = appendSchemaModels(models, target)
 		}
@@ -601,7 +600,7 @@ func schemaValue(v any, visited map[reflect.Type]bool, reg *schemaRegistry) any 
 	case typeModel:
 		return typeSchemaOrAny(value.t, visited, reg)
 	}
-	if object, ok := schemautil.AsMap(v); ok {
+	if object, ok := asMap(v); ok {
 		return resolveSchemaModels(object, visited, reg)
 	}
 	return typeSchemaOrAny(reflect.TypeOf(v), visited, reg)
@@ -639,7 +638,7 @@ func resolveSchemaModels(schema map[string]any, visited map[reflect.Type]bool, r
 		}
 	}
 	for _, key := range schemaMapKeyword {
-		if entries, ok := schemautil.AsMap(out[key]); ok {
+		if entries, ok := asMap(out[key]); ok {
 			resolved := make(map[string]any, len(entries))
 			for _, name := range sortedKeys(entries) {
 				resolved[name] = schemaValue(entries[name], visited, reg)
@@ -647,7 +646,7 @@ func resolveSchemaModels(schema map[string]any, visited map[reflect.Type]bool, r
 			out[key] = resolved
 		}
 	}
-	if discriminator, ok := schemautil.AsMap(out["discriminator"]); ok {
+	if discriminator, ok := asMap(out["discriminator"]); ok {
 		out["discriminator"] = resolveDiscriminator(discriminator, visited, reg)
 	}
 	return out
@@ -672,7 +671,7 @@ func listOf(v any) ([]any, bool) {
 // resolveDiscriminator turns the models of a discriminator mapping into the references that name them.
 func resolveDiscriminator(discriminator map[string]any, visited map[reflect.Type]bool, reg *schemaRegistry) map[string]any {
 	out := maps.Clone(discriminator)
-	mapping, ok := schemautil.AsMap(out["mapping"])
+	mapping, ok := asMap(out["mapping"])
 	if !ok {
 		return out
 	}

@@ -11,7 +11,6 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/middleware/openapi/internal/deepcopy"
-	"github.com/gofiber/fiber/v3/middleware/openapi/internal/schemautil"
 	"github.com/gofiber/utils/v2"
 	utilsstrings "github.com/gofiber/utils/v2/strings"
 )
@@ -236,7 +235,7 @@ func hasSchema(schema any) bool {
 	if schema == nil {
 		return false
 	}
-	if value, ok := schemautil.AsMap(schema); ok {
+	if value, ok := asMap(schema); ok {
 		return len(value) > 0
 	}
 	return true
@@ -247,7 +246,7 @@ func copySchema(schema any) any {
 	if models, ok := schema.(modelSchema); ok {
 		return modelSchema(deepcopy.Map(models)) // keeps the type, which tells the builder to resolve its models
 	}
-	if value, ok := schemautil.AsMap(schema); ok {
+	if value, ok := asMap(schema); ok {
 		if len(value) == 0 {
 			return nil
 		}
@@ -339,7 +338,7 @@ func docAddParameter(param RouteParameter) func(op *Operation) {
 			}
 			if ok {
 				paramCopy.schemaDefaulted = location == ParamInPath && len(schema) == 0
-				if typ, ok := schemautil.DefaultType(schema, schemaTypeString); ok {
+				if typ, ok := defaultSchemaType(schema, schemaTypeString); ok {
 					schema["type"] = typ
 				}
 				paramCopy.Schema = schema
@@ -365,7 +364,7 @@ func getOrCreateResponse(op *Operation, key string) RouteResponse {
 	}
 	resp, ok := op.Responses[key]
 	if !ok {
-		resp = RouteResponse{Description: schemautil.ResponseDescription(key)}
+		resp = RouteResponse{Description: responseDescription(key)}
 	}
 	return resp
 }
@@ -377,7 +376,7 @@ func docAddResponse(status int, description string, schema any, schemaRef string
 
 	explicitDescription := description != ""
 	if !explicitDescription {
-		description = schemautil.ResponseDescription(key)
+		description = responseDescription(key)
 	}
 
 	resp := RouteResponse{Description: description, MediaTypes: sanitized, Example: example, Examples: examples}

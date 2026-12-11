@@ -10,7 +10,6 @@ import (
 	"strings"
 
 	"github.com/gofiber/fiber/v3"
-	"github.com/gofiber/fiber/v3/middleware/openapi/internal/schemautil"
 	utilsstrings "github.com/gofiber/utils/v2/strings"
 )
 
@@ -1068,7 +1067,7 @@ func exampleObjectsOf(examples map[string]any, dataValues bool) map[string]any {
 	}
 	out := make(map[string]any, len(examples))
 	for name, example := range examples {
-		if object, ok := schemautil.AsMap(example); ok && isExampleObject(object, dataValues) {
+		if object, ok := asMap(example); ok && isExampleObject(object, dataValues) {
 			out[name] = maps.Clone(object)
 			continue
 		}
@@ -1155,7 +1154,7 @@ func convertRouteResponses(routeResponses map[string]RouteResponse, fallbackMedi
 		}
 		description := resp.Description
 		if description == "" {
-			description = schemautil.ResponseDescription(code)
+			description = responseDescription(code)
 		}
 		merged[code] = response{
 			Description: description,
@@ -1234,13 +1233,13 @@ func resolveHeaderSchemas(headers map[string]any, reg *schemaRegistry) map[strin
 	resolved := make(map[string]any, len(headers))
 	for _, name := range sortedKeys(headers) {
 		raw := headers[name]
-		header, ok := schemautil.AsMap(raw)
+		header, ok := asMap(raw)
 		if !ok {
 			resolved[name] = raw
 			continue
 		}
 		if schema, ok := header["schema"]; ok {
-			if _, isMap := schemautil.AsMap(schema); !isMap {
+			if _, isMap := asMap(schema); !isMap {
 				header = maps.Clone(header)
 				header["schema"] = reg.resolve(schema)
 			}
