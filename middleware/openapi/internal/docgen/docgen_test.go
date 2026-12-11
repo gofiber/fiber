@@ -28,7 +28,7 @@ func runtimeKey(t *testing.T, fn any) string {
 
 func parseFixture(t *testing.T) *Package {
 	t.Helper()
-	pkg, err := Parse("fixture", fixturePath, "openapi_docs_gen.go")
+	pkg, err := Parse("fixture", fixturePath, []string{"fixture.go"})
 	require.NoError(t, err)
 	return pkg
 }
@@ -89,6 +89,9 @@ func Test_Docgen_RenderMatchesTheCommittedFile(t *testing.T) {
 }
 
 // writePackage writes a package of one file to a new directory and returns the directory.
+// mainFile is the one file writePackage writes.
+var mainFile = []string{"main.go"}
+
 func writePackage(t *testing.T, source string) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -165,7 +168,7 @@ func (p Pair[K, V]) Handle(c fiber.Ctx) error { return nil }
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			pkg, err := Parse(writePackage(t, tc.source), "example.com/app", "")
+			pkg, err := Parse(writePackage(t, tc.source), "example.com/app", mainFile)
 			require.NoError(t, err)
 			var keys []string
 			for _, doc := range pkg.Docs {
@@ -186,14 +189,23 @@ import "github.com/gofiber/fiber/v3"
 //
 //openapi:summery Typo
 func Handle(c fiber.Ctx) error { return nil }
-`), "example.com/app", "")
+`), "example.com/app", mainFile)
 	require.ErrorIs(t, err, errUnknownDirective)
 	require.ErrorContains(t, err, "//openapi:summery")
 
-	_, err = Parse(writePackage(t, "package app\nfunc {"), "example.com/app", "")
+	_, err = Parse(writePackage(t, "package app\nfunc {"), "example.com/app", mainFile)
 	require.Error(t, err)
-	_, err = Parse(filepath.Join(t.TempDir(), "missing"), "example.com/app", "")
-	require.ErrorContains(t, err, "docgen: read package")
+	_, err = Parse(filepath.Join(t.TempDir(), "missing"), "example.com/app", mainFile)
+	require.ErrorContains(t, err, "docgen: open")
+
+	mixed := writePackage(t, "package app\n")
+	require.NoError(t, os.WriteFile(filepath.Join(mixed, "other.go"), []byte("package other\n"), 0o600))
+	_, err = Parse(mixed, "example.com/app", []string{"main.go", "other.go"})
+	require.ErrorContains(t, err, "docgen: found packages app and other")
+
+	empty, err := Parse(t.TempDir(), "example.com/app", nil)
+	require.NoError(t, err)
+	require.Empty(t, empty.Docs)
 }
 
 func Test_Docgen_RuntimePrefix(t *testing.T) {
@@ -232,7 +244,7 @@ import "github.com/gofiber/fiber/v3"
 //
 // It serves a [net/http.Handler] and a [fiber.Ctx].
 func Handle(c fiber.Ctx) error { return nil }
-`), "example.com/app", "")
+`), "example.com/app", mainFile)
 	require.NoError(t, err)
 	require.Len(t, pkg.Docs, 1)
 	description := pkg.Docs[0].Description

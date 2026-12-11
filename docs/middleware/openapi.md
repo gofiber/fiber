@@ -1084,7 +1084,11 @@ func GetPet(c fiber.Ctx) error { … }
 
 `go generate` writes `openapi_docs_gen.go` beside them, whose `init` calls
 `openapi.RegisterHandlerDocs`. Commit it, and run `openapidoc -check` in CI to
-fail when it is out of date (`-o` names another file).
+fail when it is out of date (`-o` names another file). The generator reads the
+files the build compiles, as `go list` selects them: build tags from `GOFLAGS`,
+`GOOS`, `GOARCH` and cgo files are honored, so run it with the same settings as
+the build. It ignores its own earlier output, so a package rename regenerates
+cleanly.
 
 From each documented function shaped like a handler, `func(fiber.Ctx) error` or a
 [typed](#typed-routes) `func(fiber.Ctx, *Req) (*Res, error)`, methods included:

@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"go/ast"
-	"go/build"
 	"go/doc/comment"
 	"go/format"
 	"go/parser"
@@ -38,29 +37,31 @@ type Package struct {
 	Docs []Doc
 }
 
-// Parse reads the Go files of the package in dir that build for the current platform, except the file named
-// exclude (the generated one), and returns the documentation of each documented function shaped like a Fiber
-// handler (func(fiber.Ctx) error) or a typed handler (func(fiber.Ctx, *Req) (*Res, error)). importPath is the
-// package's import path, which runtime function names start with.
-func Parse(dir, importPath, exclude string) (*Package, error) {
-	info, err := build.Default.ImportDir(dir, 0)
-	if err != nil {
-		return nil, fmt.Errorf("docgen: read package in %s: %w", dir, err)
-	}
-	prefix := runtimePrefix(importPath)
-	if info.Name == "main" {
-		prefix = "main" // the runtime names the functions of a command main.F
-	}
-	pkg := &Package{Name: info.Name}
+// Parse reads files, the names of the Go files of the package in dir that the build compiles (the go command's
+// GoFiles and CgoFiles, without the generated file), and returns the documentation of each documented function
+// shaped like a Fiber handler (func(fiber.Ctx) error) or a typed handler (func(fiber.Ctx, *Req) (*Res, error)).
+// importPath is the package's import path, which runtime function names start with.
+func Parse(dir, importPath string, files []string) (*Package, error) {
+	pkg := &Package{}
 	fset := token.NewFileSet()
-	for _, name := range info.GoFiles {
-		if name == exclude {
-			continue
-		}
+	parsed := make([]*ast.File, 0, len(files))
+	for _, name := range files {
 		file, err := parser.ParseFile(fset, filepath.Join(dir, name), nil, parser.ParseComments|parser.SkipObjectResolution)
 		if err != nil {
 			return nil, fmt.Errorf("docgen: %w", err)
 		}
+		if pkg.Name == "" {
+			pkg.Name = file.Name.Name
+		} else if file.Name.Name != pkg.Name {
+			return nil, fmt.Errorf("docgen: found packages %s and %s in %s", pkg.Name, file.Name.Name, dir)
+		}
+		parsed = append(parsed, file)
+	}
+	prefix := runtimePrefix(importPath)
+	if pkg.Name == "main" {
+		prefix = "main" // the runtime names the functions of a command main.F
+	}
+	for _, file := range parsed {
 		fiberName := importName(file, fiberImportPath)
 		if fiberName == "" {
 			continue
