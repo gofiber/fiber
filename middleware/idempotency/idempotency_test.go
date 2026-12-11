@@ -1,6 +1,7 @@
 package idempotency
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -357,7 +358,7 @@ func Benchmark_Idempotency(b *testing.B) {
 	}
 
 	b.Run("hit", func(b *testing.B) {
-		c := post("X-Idempotency-Key", validKey)
+		c := post(ConfigDefault.KeyHeader, validKey)
 
 		b.ReportAllocs()
 		for b.Loop() {
@@ -380,7 +381,7 @@ func Benchmark_Idempotency(b *testing.B) {
 	hs := scoped.Handler()
 
 	b.Run("scoped hit", func(b *testing.B) {
-		c := post("X-Idempotency-Key", validKey, "X-User", "alice")
+		c := post(ConfigDefault.KeyHeader, validKey, "X-User", "alice")
 
 		b.ReportAllocs()
 		for b.Loop() {
@@ -402,7 +403,7 @@ func Test_configDefault_defaults(t *testing.T) {
 	require.NotNil(t, cfg.Lock)
 	require.NotNil(t, cfg.Storage)
 	require.Equal(t, ConfigDefault.Lifetime, cfg.Lifetime)
-	require.Equal(t, ConfigDefault.KeyHeader, cfg.KeyHeader)
+	require.Equal(t, fiber.HeaderIdempotencyKey, cfg.KeyHeader)
 	require.Nil(t, cfg.KeepResponseHeaders)
 	require.Nil(t, cfg.KeyScope)
 
@@ -558,6 +559,108 @@ func Test_New_Errors(t *testing.T) {
 			require.Contains(t, body, tc.contains)
 		})
 	}
+}
+
+// withLines adds header lines to a request as they are spelled, empty ones included, which Header.Add would
+// canonicalize.
+func withLines(lines [][2]string) apptest.Option {
+	return func(req *http.Request) {
+		for _, line := range lines {
+			req.Header[line[0]] = append(req.Header[line[0]], line[1])
+		}
+	}
+}
+
+// Test_New_KeyHeaders pins how the key is read: Idempotency-Key, quoted or bare, falls back on
+// X-Idempotency-Key, and a value that cannot be read as one key is refused with 400 rather than passed on
+// without idempotency.
+func Test_New_KeyHeaders(t *testing.T) {
+	t.Parallel()
+	const legacy, otherKey = "X-Idempotency-Key", "11111111-1111-1111-1111-111111111111"
+	std, quoted := fiber.HeaderIdempotencyKey, `"`+validKey+`"`
+	for _, tc := range []struct {
+		app    fiber.Config
+		name   string
+		stored string // the key the response is stored under, none when empty
+		lines  [][2]string
+		cfg    Config
+		status int
+	}{
+		{name: "standard quoted", lines: [][2]string{{std, quoted}}, status: fiber.StatusOK, stored: validKey},
+		{name: "standard bare", lines: [][2]string{{std, validKey}}, status: fiber.StatusOK, stored: validKey},
+		{name: "legacy bare", lines: [][2]string{{legacy, validKey}}, status: fiber.StatusOK, stored: validKey},
+		{name: "legacy quoted", lines: [][2]string{{legacy, quoted}}, status: fiber.StatusOK, stored: validKey},
+		{name: "both, one quoted", lines: [][2]string{{std, quoted}, {legacy, validKey}}, status: fiber.StatusOK, stored: validKey},
+		{name: "both differ", lines: [][2]string{{std, validKey}, {legacy, otherKey}}, status: fiber.StatusBadRequest},
+		{name: "standard twice", lines: [][2]string{{std, validKey}, {std, validKey}}, status: fiber.StatusBadRequest},
+		{name: "empty then value", lines: [][2]string{{std, ""}, {std, validKey}}, status: fiber.StatusBadRequest},
+		{name: "only empty", lines: [][2]string{{std, ""}}, status: fiber.StatusOK},
+		{name: "parameters", lines: [][2]string{{std, quoted + `;v=1`}}, status: fiber.StatusOK, stored: validKey},
+		{name: "unterminated", lines: [][2]string{{std, `"` + validKey}}, status: fiber.StatusBadRequest},
+		{name: "escaped quote", lines: [][2]string{{std, `"` + validKey[:35] + `\""`}}, status: fiber.StatusOK, stored: validKey[:35] + `"`},
+		{name: "explicit legacy header", cfg: Config{KeyHeader: legacy}, lines: [][2]string{{std, validKey}}, status: fiber.StatusOK},
+		{name: "ConfigDefault falls back", cfg: ConfigDefault, lines: [][2]string{{legacy, validKey}}, status: fiber.StatusOK, stored: validKey},
+		{
+			name: "lower case, names kept", app: fiber.Config{DisableHeaderNormalizing: true},
+			lines: [][2]string{{"idempotency-key", validKey}}, status: fiber.StatusOK, stored: validKey,
+		},
+		{name: "immutable", app: fiber.Config{Immutable: true}, lines: [][2]string{{std, quoted}}, status: fiber.StatusOK, stored: validKey},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			s := &storagetest.Memory{}
+			cfg := tc.cfg
+			cfg.Storage, cfg.Lock = s, &stubLock{}
+			app := fiber.New(tc.app)
+			app.Use(New(cfg))
+			calls := 0
+			app.Post("/", func(c fiber.Ctx) error { calls++; return c.SendString("ok") })
+
+			resp := apptest.Do(t, app, apptest.Req(fiber.MethodPost, "/", withLines(tc.lines)))
+			require.Equal(t, tc.status, resp.StatusCode, apptest.Body(t, resp))
+			if tc.stored == "" {
+				require.Empty(t, s.Keys())
+				return
+			}
+			require.Equal(t, []string{storagePrefix + tc.stored}, s.Keys())
+			apptest.ExpectBody(t, app, apptest.Req(fiber.MethodPost, "/", withLines(tc.lines)), fiber.StatusOK, "ok")
+			require.Equal(t, 1, calls, "the second request is a replay")
+		})
+	}
+}
+
+// Test_New_RepeatedKeyHeader pins the answer to a key header repeated on several lines: 400, naming the header
+// and what is wrong with it, without the key.
+func Test_New_RepeatedKeyHeader(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(New(Config{Storage: &storagetest.Memory{}, Lock: &stubLock{}}))
+	app.Post("/", func(c fiber.Ctx) error { return c.SendString("ok") })
+
+	lines := [][2]string{{fiber.HeaderIdempotencyKey, validKey}, {fiber.HeaderIdempotencyKey, validKey}}
+	apptest.ExpectBody(t, app, apptest.Req(fiber.MethodPost, "/", withLines(lines)), fiber.StatusBadRequest,
+		"invalid idempotency key: Idempotency-Key is repeated")
+}
+
+// Test_New_KeyInTrailer pins that a key sent in the trailer section is not read: the draft defines a header,
+// and the router drops a request's trailer section before any handler runs, so the request goes through
+// without idempotency, as it did before.
+func Test_New_KeyInTrailer(t *testing.T) {
+	t.Parallel()
+	s := &storagetest.Memory{}
+	app := fiber.New()
+	app.Use(New(Config{Storage: s, Lock: &stubLock{}}))
+	app.Post("/", func(c fiber.Ctx) error { return c.SendString("ok") })
+
+	conn := apptest.Dial(t, apptest.Serve(t, app, fiber.ListenConfig{DisableStartupMessage: true}))
+	_, err := conn.Write([]byte("POST / HTTP/1.1\r\nHost: app.example\r\nTransfer-Encoding: chunked\r\nTrailer: Idempotency-Key\r\n" +
+		"Connection: close\r\n\r\n2\r\nok\r\n0\r\nIdempotency-Key: " + validKey + "\r\n\r\n"))
+	require.NoError(t, err)
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	require.NoError(t, err)
+	require.Equal(t, fiber.StatusOK, resp.StatusCode)
+	require.Equal(t, "ok", apptest.Body(t, resp))
+	require.Empty(t, s.Keys())
 }
 
 // Test_New_KeyHeaderValidateStatus pins the status a refused key gets: a validator's error wrapping
@@ -1011,12 +1114,12 @@ func Test_New_RoutedThroughTwice(t *testing.T) {
 		"another key in between": func(app *fiber.App, handler fiber.Handler) {
 			app.Use(New())
 			app.Post("/v1", func(c fiber.Ctx) error {
-				c.Request().Header.Set("X-Idempotency-Key", "11111111-1111-1111-1111-111111111111")
+				c.Request().Header.Set(ConfigDefault.KeyHeader, "11111111-1111-1111-1111-111111111111")
 				c.Path("/v2")
 				return c.RestartRouting()
 			})
 			app.Post("/v2", func(c fiber.Ctx) error {
-				c.Request().Header.Set("X-Idempotency-Key", validKey)
+				c.Request().Header.Set(ConfigDefault.KeyHeader, validKey)
 				c.Path("/v3")
 				return c.RestartRouting()
 			})

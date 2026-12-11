@@ -6,7 +6,7 @@ id: idempotency
 
 The Idempotency middleware helps build fault-tolerant APIs. Duplicate requests—such as retries after network issues—won't trigger the same action twice on the server.
 
-Refer to [IETF RFC 7231 §4.2.2](https://tools.ietf.org/html/rfc7231#section-4.2.2) for definitions of safe and idempotent HTTP methods.
+It follows the [Idempotency-Key HTTP header field draft](https://datatracker.ietf.org/doc/html/draft-ietf-httpapi-idempotency-key-header-09) (draft-ietf-httpapi-idempotency-key-header-09); [Differences from the Draft](#differences-from-the-draft) lists where it departs from it. Refer to [RFC 9110 §9.2.1](https://www.rfc-editor.org/rfc/rfc9110#section-9.2.1) and [§9.2.2](https://www.rfc-editor.org/rfc/rfc9110#section-9.2.2) for definitions of safe and idempotent HTTP methods.
 
 ## HTTP Method Categories
 
@@ -35,7 +35,9 @@ type Locker interface {
 
 ## Behavior
 
-* A request passes through untouched when `Next` returns `true` or when it has no `KeyHeader` value. The header is optional: nothing rejects a request that omits it.
+* A request passes through untouched when `Next` returns `true` or when it carries no key. The header is optional: nothing rejects a request that omits it.
+* The key is read from `KeyHeader`, `Idempotency-Key` by default. With that default, a request that does not carry it is read from `X-Idempotency-Key`, the header earlier versions read by default, so their clients keep working; a request that carries both with different keys is refused. A value in double quotes, as the draft writes it (`Idempotency-Key: "8e03978e-40d5-43e8-bc93-6894a57f9324"`), is read as a Structured Field String ([RFC 9651](https://www.rfc-editor.org/rfc/rfc9651)): the key is what the quotes hold, unescaped, and any parameters after it are checked and ignored. Any other value is the key as it is, so the quoted and the bare spelling of a key name the same key and share its stored response. `KeyHeaderValidate` is given the key without the quotes.
+* A header that cannot be read as one key is refused with `ErrInvalidIdempotencyKey` (`400 Bad Request`) rather than passed on without idempotency: one repeated on several lines, empty ones included, or one quoted but malformed. A single empty header counts as no key. A key sent in the trailer section is not read, since the router drops a request's trailer section before any handler runs.
 * The first request with a key runs the handler. If the handler returns without an error, its status, body and headers are stored under the key for `Lifetime`, whatever the status code. A handler that returns an error is not stored, so the next request with that key runs the handler again.
 * Header lines already present before the handler runs are left out of the stored response when their name and value are unchanged. Earlier middleware runs on every request, so its CORS decisions and request IDs are not replayed from the first request. New or changed lines from the handler and downstream middleware are still stored, subject to `KeepResponseHeaders`; repeated identical lines are counted individually. This does not change how stored headers are added on replay or merge list-valued fields such as `Vary`.
 * Register middleware whose decisions must be made for every request, such as CORS and request ID, before idempotency. Middleware registered after it runs only on a cache miss, and its response headers are replayed with the stored response. Entries written before upstream header filtering was introduced retain their original headers until they expire; the storage keys are unchanged, so upgrading does not cause an already-recorded operation to run again.
@@ -51,6 +53,11 @@ type Locker interface {
 :::caution Treat a key as a secret
 Whoever sends a stored key receives the response stored for it, whatever the user, route, method or body of their request: its status, its body and every header the config keeps. The default validator checks only the length, so `00000000-0000-0000-0000-000000000000` passes. Have clients draw keys from a cryptographically secure random source, such as a version 4 UUID, and never derive one from a counter, a timestamp or an identifier like a user ID that another client can guess. When responses differ per user, set `KeyScope` to something that identifies the caller, so that a key someone else sent or guessed returns nothing stored for you. If you name a cookie in `KeepResponseHeaders`, scope the keys too: an unscoped replay would hand that cookie to whoever sends the key. Only the cookies are left out by default. A session or token carried in another response header, such as the session ID the session middleware writes to the header it reads it from, is stored and replayed like any header: list the headers to replay in `KeepResponseHeaders` so that it is left out, or scope the keys.
 :::
+
+## Differences from the Draft
+
+* A value that is not in double quotes is read as the key as it is, as earlier versions read it, although the draft defines the field as a Structured Field String only. Clients that send a bare UUID keep working.
+* A header that does not parse, is repeated or holds two different keys across `Idempotency-Key` and `X-Idempotency-Key` is answered with `400 Bad Request`. The draft names no status for it; [RFC 9651 §4.2](https://www.rfc-editor.org/rfc/rfc9651#section-4.2) lets a recipient treat such a message as malformed, and ignoring the field would run a retry its client meant to be idempotent.
 
 :::caution Bound the storage
 The default storage keeps every response until its `Lifetime` ends and has no size limit, so each new key a client sends adds an entry as large as the response. In production, pass a `Storage` that limits its size or evicts entries, such as Redis with `maxmemory` set, and put the [limiter](./limiter.md) before this middleware.
@@ -143,7 +150,7 @@ Idempotency keys are hidden in logs and error messages by default. Set `DisableV
 |:--------------------|:-----------------------|:----------------------------------------------------------------------------------------------------------------------------------------|:-------------------------------------------------------------------|
 | Next                | `func(fiber.Ctx) bool` | Function to skip this middleware when it returns `true`; use `IsMethodSafe` or `IsMethodIdempotent`. | `func(c fiber.Ctx) bool { return fiber.IsMethodSafe(c.Method()) }` |
 | Lifetime            | `time.Duration`        | Maximum lifetime of an idempotency key.                                                                                                 | `30 * time.Minute`                                                 |
-| KeyHeader           | `string`               | Header name containing the idempotency key.                                                                                             | `"X-Idempotency-Key"`                                              |
+| KeyHeader           | `string`               | Header that carries the idempotency key. The default also reads `X-Idempotency-Key` when it is absent. A quoted value is read as an RFC 9651 String. | `"Idempotency-Key"`                                                |
 | KeyHeaderValidate   | `func(string) error`   | Function to validate idempotency header syntax (e.g., UUID). The error it returns is passed to the error handler as is; the default one wraps `ErrInvalidIdempotencyKey`, which answers `400`. | UUID length check (`36` characters)                                |
 | KeyScope            | `func(fiber.Ctx) string` | Returns the scope a key belongs to, such as the ID of the authenticated user. A response is stored and replayed per scope and key, so a key another user sent or guessed returns nothing stored for you. Requests for which it returns the same string share a scope, the empty one included. | `nil` (the key alone identifies a request)                         |
 | KeepResponseHeaders | `[]string`             | List of headers to preserve from original response, matched case-insensitively. An empty list keeps all headers, like `nil`, but for `Set-Cookie` and `Set-Cookie2`, which are kept only when named. | `nil` (keep all headers but the cookies)                           |
@@ -162,7 +169,7 @@ var ConfigDefault = Config{
 
     Lifetime: 30 * time.Minute,
 
-    KeyHeader: "X-Idempotency-Key",
+    KeyHeader: fiber.HeaderIdempotencyKey,
     KeyHeaderValidate: func(k string) error {
         if l, wl := len(k), 36; l != wl { // UUID length is 36 chars
             return fmt.Errorf("%w: invalid length: %d != %d", ErrInvalidIdempotencyKey, l, wl)

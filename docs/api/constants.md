@@ -282,6 +282,7 @@ const (
     HeaderAltSvc                             = "Alt-Svc"
     HeaderDate                               = "Date"
     HeaderDeprecation                        = "Deprecation"
+    HeaderIdempotencyKey                     = "Idempotency-Key"
     HeaderIndex                              = "Index"
     HeaderLargeAllocation                    = "Large-Allocation"
     HeaderLink                               = "Link"

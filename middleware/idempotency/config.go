@@ -31,9 +31,10 @@ type Config struct {
 	// Optional. Default: a function which skips the middleware on safe HTTP request method.
 	Next func(c fiber.Ctx) bool
 
-	// KeyHeaderValidate defines a function to validate the syntax of the idempotency header.
+	// KeyHeaderValidate defines a function to validate the syntax of the idempotency key. It is given
+	// the key without the quotes and escapes of a quoted value.
 	//
-	// Optional. Default: a function which ensures the header is 36 characters long (the size of an UUID).
+	// Optional. Default: a function which ensures the key is 36 characters long (the size of an UUID).
 	// It checks the length only, so it accepts a key that is easy to guess; see KeyScope.
 	KeyHeaderValidate func(string) error
 
@@ -46,9 +47,15 @@ type Config struct {
 	// Optional. Default: nil (the key alone identifies a request)
 	KeyScope func(c fiber.Ctx) string
 
-	// KeyHeader is the name of the header that contains the idempotency key.
+	// KeyHeader is the name of the header that carries the idempotency key. With Idempotency-Key, the
+	// default, a request that does not carry it is read from X-Idempotency-Key, the default of earlier
+	// versions, and one that carries both with different keys is refused with ErrInvalidIdempotencyKey.
+	// A value in double quotes is read as the Structured Field String the draft defines (RFC 9651), with
+	// any parameters ignored; any other value is the key as it is. A header repeated on several lines, or
+	// quoted but malformed, is refused with ErrInvalidIdempotencyKey; a key sent in the trailer section is not
+	// read, since the router drops a request's trailer section.
 	//
-	// Optional. Default: X-Idempotency-Key
+	// Optional. Default: Idempotency-Key
 	KeyHeader string
 
 	// KeepResponseHeaders is a list of headers that should be kept from the original response.
@@ -83,7 +90,7 @@ var ConfigDefault = Config{
 
 	Lifetime: 30 * time.Minute,
 
-	KeyHeader: "X-Idempotency-Key",
+	KeyHeader: fiber.HeaderIdempotencyKey,
 	KeyHeaderValidate: func(k string) error {
 		if l, wl := len(k), 36; l != wl { // UUID length is 36 chars
 			return fmt.Errorf("%w: invalid length: %d != %d", ErrInvalidIdempotencyKey, l, wl)
