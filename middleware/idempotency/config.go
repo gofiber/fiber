@@ -103,6 +103,14 @@ type Config struct {
 	// Optional. Default: 30 * time.Minute
 	Lifetime time.Duration
 
+	// MaxEntries is the most responses the default in-memory storage keeps. Once it holds that many,
+	// storing another drops the one stored longest ago, and a retry with the dropped key runs the handler
+	// again. It bounds the default storage only: New panics when it is set together with Storage, whose
+	// size is the storage's own to bound, or when it is negative.
+	//
+	// Optional. Default: 0 (no limit)
+	MaxEntries int
+
 	// RequireKey refuses a request the middleware applies to that carries no idempotency key with
 	// ErrMissingIdempotencyKey (400 Bad Request).
 	//
@@ -144,6 +152,7 @@ var ConfigDefault = Config{
 	Lock: nil, // Set in configDefault so we don't allocate data here.
 
 	Storage:               nil, // Set in configDefault so we don't allocate data here.
+	MaxEntries:            0,
 	RequireKey:            false,
 	DisableValueRedaction: false,
 }
@@ -157,6 +166,7 @@ func configDefault(config ...Config) Config {
 		cfg.Lock = NewConflictLock()
 		cfg.Storage = memory.New(memory.Config{
 			GCInterval: cfg.Lifetime / 2, // Half the lifetime interval
+			MaxEntries: cfg.MaxEntries,
 		})
 
 		return cfg
@@ -190,10 +200,16 @@ func configDefault(config ...Config) Config {
 		cfg.Lock = NewConflictLock()
 	}
 
+	if cfg.MaxEntries < 0 {
+		panic("idempotency: MaxEntries must not be negative")
+	}
 	if cfg.Storage == nil {
 		cfg.Storage = memory.New(memory.Config{
 			GCInterval: cfg.Lifetime / 2,
+			MaxEntries: cfg.MaxEntries,
 		})
+	} else if cfg.MaxEntries > 0 {
+		panic("idempotency: MaxEntries bounds the default storage only and cannot be set with Storage")
 	}
 
 	return cfg

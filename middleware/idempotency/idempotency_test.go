@@ -1523,6 +1523,43 @@ func Test_New_ReplayHeader(t *testing.T) {
 	}
 }
 
+// Test_New_MaxEntries pins that MaxEntries bounds the default storage: storing a response beyond it drops the
+// oldest, whose retry runs the handler again, while the newer one still replays.
+func Test_New_MaxEntries(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(New(Config{MaxEntries: 1}))
+	calls := 0
+	app.Post("/", func(c fiber.Ctx) error { calls++; return c.SendString(strconv.Itoa(calls)) })
+
+	const otherKey = "11111111-1111-1111-1111-111111111111"
+	for _, step := range []struct{ key, want string }{{validKey, "1"}, {otherKey, "2"}, {otherKey, "2"}, {validKey, "3"}, {validKey, "3"}} {
+		_, body := idempotencyTestPost(t, app, "/", step.key)
+		require.Equal(t, step.want, body)
+	}
+}
+
+// Test_New_MaxEntries_Panics pins that a MaxEntries that cannot bound anything stops the app at start: one
+// below zero, or one set with a Storage of the app's own, which MaxEntries does not reach.
+func Test_New_MaxEntries_Panics(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, want string
+		cfg        Config
+	}{
+		{name: "negative", cfg: Config{MaxEntries: -1}, want: "idempotency: MaxEntries must not be negative"},
+		{
+			name: "with storage", cfg: Config{MaxEntries: 1, Storage: &storagetest.Memory{}},
+			want: "idempotency: MaxEntries bounds the default storage only and cannot be set with Storage",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			require.PanicsWithValue(t, tc.want, func() { New(tc.cfg) })
+		})
+	}
+}
+
 // Test_New_PanicUnlocksKey pins that a handler that panics releases its key: the next request with it runs
 // the handler instead of being refused with 409 for as long as the process lives.
 func Test_New_PanicUnlocksKey(t *testing.T) {

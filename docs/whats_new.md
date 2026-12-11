@@ -1965,6 +1965,8 @@ The new `RequireKey` option refuses a request the middleware applies to that car
 
 The new `ReplayHeader` option names a header, such as `Idempotent-Replayed`, that a replayed response carries with the value `true`, so a client can tell it from a first answer without a middleware of its own reading `IsFromCache`.
 
+The new `MaxEntries` option bounds the default in-memory storage to that many responses, dropping the one stored longest ago to make room for another, so a client sending many new keys can no longer grow it without limit; a retry with a dropped key runs the handler again. It panics when set together with `Storage`, which bounds itself.
+
 ### Deprecation
 
 A new deprecation middleware marks routes as deprecated. It sends the `Deprecation` header ([RFC 9745](https://www.rfc-editor.org/rfc/rfc9745)), the `Sunset` header ([RFC 8594](https://www.rfc-editor.org/rfc/rfc8594)), or both, and can add `Link` relations to the deprecation and sunset documentation, also on their own to publish a policy. See the [deprecation middleware](./middleware/deprecation.md) docs.
@@ -3821,6 +3823,7 @@ app.Use(csrf.New(csrf.Config{
 - **Fingerprint**: a function returning the bytes that identify a request's payload. A request whose key was stored for another payload, method, path or query is refused with `422` instead of getting the response stored for another request. Without it, a reused key is replayed as before.
 - **RequireKey**: refuses a request that carries no key with `400`. Without it the header stays optional, as before.
 - **ReplayHeader**: the name of a header set to `true` on a replayed response. Unset, a replay carries no such header, as before.
+- **MaxEntries**: the most responses the default storage keeps, the one stored longest ago dropped first. Unset, the default storage has no limit, as before.
 
 #### Timeout
 

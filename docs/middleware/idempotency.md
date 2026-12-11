@@ -66,7 +66,7 @@ Whoever sends a stored key receives the response stored for it, whatever the use
 * A header that does not parse, is repeated or holds two different keys across `Idempotency-Key` and `X-Idempotency-Key` is answered with `400 Bad Request`. The draft names no status for it; [RFC 9651 §4.2](https://www.rfc-editor.org/rfc/rfc9651#section-4.2) lets a recipient treat such a message as malformed, and ignoring the field would run a retry its client meant to be idempotent.
 
 :::caution Bound the storage
-The default storage keeps every response until its `Lifetime` ends and has no size limit, so each new key a client sends adds an entry as large as the response. In production, pass a `Storage` that limits its size or evicts entries, such as Redis with `maxmemory` set, and put the [limiter](./limiter.md) before this middleware.
+The default storage keeps every response until its `Lifetime` ends and has no size limit unless `MaxEntries` is set, so each new key a client sends adds an entry as large as the response. With `MaxEntries`, it keeps at most that many responses and drops the one stored longest ago to make room for another: memory stays bounded, but a client that sends many new keys can push out another client's response, whose retry then runs the handler again. In production, pass a `Storage` that limits its size or evicts entries, such as Redis with `maxmemory` set, or set `MaxEntries`, and put the [limiter](./limiter.md) before this middleware either way.
 :::
 
 ## Examples
@@ -207,6 +207,7 @@ Idempotency keys are hidden in logs and error messages by default. Set `DisableV
 | Fingerprint         | `func(fiber.Ctx) []byte` | Returns the bytes that identify a request's payload, such as `c.Body()`. A SHA-256 digest of them, the method and the path and query is stored with the response, and a request with the same key whose digest differs is refused with `422`. | `nil` (a reused key gets the stored response)                      |
 | ReplayHeader        | `string`               | Header set to `true` on a replayed response, such as `Idempotent-Replayed`, so a client can tell it from a first answer. | `""` (none)                                                        |
 | KeepResponseHeaders | `[]string`             | List of headers to preserve from original response, matched case-insensitively. An empty list keeps all headers, like `nil`, but for `Set-Cookie` and `Set-Cookie2`, which are kept only when named. | `nil` (keep all headers but the cookies)                           |
+| MaxEntries          | `int`                  | Most responses the default in-memory storage keeps; storing another drops the one stored longest ago. Panics when negative or set with `Storage`. | `0` (no limit)                                                     |
 | RequireKey          | `bool`                 | Refuses a request the middleware applies to that carries no key with `ErrMissingIdempotencyKey` (`400`). | `false`                                                            |
 | DisableValueRedaction | `bool`                | Disables idempotency key redaction in logs and error messages. | `false`                                              |
 | Lock                | `Locker`               | Locks an idempotency key while its first request runs. The default refuses a duplicate with `409 Conflict`; `NewMemoryLock()` makes it wait instead. Both only lock within this process. | `NewConflictLock()` (in-memory locker)                             |
@@ -243,6 +244,7 @@ var ConfigDefault = Config{
     Lock: nil, // Set in configDefault so we don't allocate data here.
 
     Storage: nil, // Set in configDefault so we don't allocate data here.
+    MaxEntries: 0,
     RequireKey: false,
     DisableValueRedaction: false,
 }
