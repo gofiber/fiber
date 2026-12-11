@@ -636,13 +636,19 @@ func (b *specBuilder) buildOperation(r *fiber.Route, facts *routeFacts, variant 
 			added = true
 		}
 	}
+	// A strict route rejects what it does not declare, with or without a validator; a strict body also a body
+	// that is not JSON.
+	strictErrors := map[string]string{}
+	if doc.strictBody || doc.strictQuery {
+		strictErrors["400"] = "Bad Request"
+	}
 	if doc.strictBody {
-		// A strict route rejects unknown fields and bodies that are not JSON, with or without a validator.
-		for status, description := range map[string]string{"400": "Bad Request", "415": "Unsupported Media Type"} {
-			if _, ok := responses[status]; !ok {
-				responses[status] = errorResponse(description, cfg, b.reg)
-				added = true
-			}
+		strictErrors["415"] = "Unsupported Media Type"
+	}
+	for status, description := range strictErrors {
+		if _, ok := responses[status]; !ok {
+			responses[status] = errorResponse(description, cfg, b.reg)
+			added = true
 		}
 	}
 	if doc.negotiates {

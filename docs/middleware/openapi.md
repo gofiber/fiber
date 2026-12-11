@@ -29,6 +29,7 @@ func RegisterHandlerDocs(docs map[string]HandlerDoc)
 func HandlerDocOf(name string) (HandlerDoc, bool)
 func WithErrors(statuses ...int) TypedOption
 func WithStrictBody() TypedOption
+func WithStrict() TypedOption
 func WithErrorsFrom(errs ...error) TypedOption
 func OneOf(models ...any) map[string]any
 func AnyOf(models ...any) map[string]any
@@ -755,6 +756,20 @@ openapi.Typed(app, fiber.MethodPost, "/users", createUser, openapi.WithStrictBod
 `Typed` panics when the route has no JSON body: a `GET`, `HEAD`, `TRACE`,
 `OPTIONS` or `CONNECT` route, a request type without body fields, or one bound
 from a form or XML.
+
+`WithStrict` goes further: it also rejects a query parameter the request type
+declares no field for, answering `400` with each one under `errors`, and makes
+the body strict as `WithStrictBody` does when the route has a JSON body. It needs
+no body, so it suits a `GET` route:
+
+```go
+openapi.Typed(app, fiber.MethodGet, "/users", listUsers, openapi.WithStrict())
+// GET /users?page=2&admin=1 → 400: "admin" is not a parameter of the route
+```
+
+Query names match as the binder matches them: case-insensitively, and by the
+name before a `[` or a `.`, so `ids[]=1` and `filter[name]=x` reach the fields
+`ids` and `filter`. The route documents the `400`.
 
 #### Error responses of a typed route
 

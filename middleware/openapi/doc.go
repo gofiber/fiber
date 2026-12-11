@@ -746,6 +746,8 @@ type Operation struct {
 	negotiates bool
 	// strictBody is set by Typed with WithStrictBody: the route's JSON body rejects unknown fields.
 	strictBody bool
+	// strictQuery is set by Typed with WithStrict: the route rejects query parameters it does not declare.
+	strictQuery bool
 }
 
 // operationAnnotation is the key the Operation of a route is stored under with fiber's Annotate.

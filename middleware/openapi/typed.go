@@ -47,7 +47,8 @@ type typedConfig struct {
 	produces          []string
 	errors            []ErrorDoc
 	status            int
-	strict            bool
+	strict            bool // WithStrictBody: the route must have a JSON body, which rejects unknown fields
+	strictAll         bool // WithStrict: unknown query parameters are rejected, and unknown fields of a JSON body
 }
 
 // WithStatus sets the status a typed route answers with and documents. Default: 200, or 204 for an [Empty] response.
@@ -80,6 +81,15 @@ func WithProduces(mediaTypes ...string) TypedOption {
 // route, a request type without body fields, or one bound from a form or XML.
 func WithStrictBody() TypedOption {
 	return func(c *typedConfig) { c.strict = true }
+}
+
+// WithStrict makes a typed route reject what its request type does not declare: a query parameter it has no
+// field for answers 400, and, on a route with a JSON body, the body is strict as [WithStrictBody] makes it. Query
+// names are matched as the binder matches them, case-insensitively, and by the name before a "[" or a ".", so
+// ids[]=1 and filter[name]=x reach the fields ids and filter. Unlike WithStrictBody, it does not need a body, so
+// it suits a GET route.
+func WithStrict() TypedOption {
+	return func(c *typedConfig) { c.strictAll = true }
 }
 
 // WithRequestTransform runs transform on a typed route's request once it is bound, after the request type's own
@@ -144,27 +154,9 @@ func Typed[Req, Res any](router fiber.Router, method, path string, handler func(
 			offers, offerEncoder = append(offers, encoders[i].contentType), append(offerEncoder, i)
 		}
 	}
-	transformRequest := typedRequestTransform[Req](cfg.requestTransform)
+	request := newTypedRequest[Req](method, path, &cfg)
 	transformResponse := typedResponseTransform[Res](cfg.responseTransform)
 
-	reqType := reflect.TypeFor[Req]()
-	bodyTag := tagJSON
-	if derefType(reqType).Kind() == reflect.Struct {
-		switch media := bodyMediaTypes(derefType(reqType)); {
-		case slices.Contains(media, fiber.MIMEApplicationForm):
-			bodyTag = tagForm
-		case slices.Contains(media, fiber.MIMEApplicationXML):
-			bodyTag = tagXML
-		default:
-		}
-	}
-	binding := newTypedBinding(reqType, method)
-	if cfg.strict {
-		if binding.body == nil || bodyTag != tagJSON {
-			panic("openapi: WithStrictBody needs a route with a JSON body, which " + method + " " + path + " has not")
-		}
-		binding.strict = true
-	}
 	wrapped := func(c fiber.Ctx) error {
 		encoder := &encoders[0]
 		if negotiates {
@@ -177,14 +169,8 @@ func Typed[Req, Res any](router fiber.Router, method, path string, handler func(
 			}
 			encoder = &encoders[offerEncoder[index]]
 		}
-		req := new(Req)
-		if err := binding.bind(c, req); err != nil {
-			return err
-		}
-		if err := transformRequest(c, req); err != nil {
-			return err
-		}
-		if err := validateTyped(c, req, reqType, bodyTag); err != nil {
+		req, err := request.read(c)
+		if err != nil {
 			return err
 		}
 		res, err := handler(c, req)
@@ -206,14 +192,15 @@ func Typed[Req, Res any](router fiber.Router, method, path string, handler func(
 	handlers := append(slices.Clone(cfg.middleware), wrapped)
 	doc := Doc(router.Add([]string{method}, path, handlers[0], handlers[1:]...))
 	var consumes []string
-	if cfg.strict {
+	if request.binding.strict {
 		// A strict route answers 415 to anything but JSON, whatever Config.DefaultConsumes says.
 		consumes = []string{fiber.MIMEApplicationJSON}
 	}
 	documentTyped(doc, method, reflect.TypeFor[Req](), reflect.TypeFor[Res](), cfg.status, cfg.produces, consumes)
 	handlerName := funcName(handler)
 	doc.apply(func(op *Operation) {
-		op.negotiates, op.strictBody, op.handlerName = negotiates, cfg.strict, handlerName
+		op.negotiates, op.handlerName = negotiates, handlerName
+		op.strictBody, op.strictQuery = request.binding.strict, request.strictQuery != nil
 	})
 	if len(cfg.errors) > 0 {
 		doc.apply(docAddErrors(cfg.errors))

@@ -389,3 +389,72 @@ func Test_OpenAPI_TypedStrictBodyIsDocumentedAsJSON(t *testing.T) {
 	require.Equal(t, []string{fiber.MIMEApplicationJSON}, rfKeys(requireMap(t, body["content"])), "whatever DefaultConsumes says")
 	require.Equal(t, componentRef("plainBody_strict"), contentSchema(t, body))
 }
+
+type strictSearch struct {
+	Filter map[string]string `query:"filter"`
+	Q      string            `query:"q"`
+	IDs    []int             `query:"ids"`
+	validatedPaging
+}
+
+func Test_OpenAPI_TypedStrictRejectsUnknownQueryParameters(t *testing.T) {
+	t.Parallel()
+	app := fiber.New(fiber.Config{ErrorHandler: ProblemErrorHandler})
+	Typed(app, fiber.MethodGet, "/search", func(_ fiber.Ctx, req *strictSearch) (*userResponse, error) {
+		return &userResponse{Echo: fmt.Sprint(req.Q, req.Limit, req.IDs)}, nil
+	}, WithStrict())
+	Typed(app, fiber.MethodGet, "/lenient", func(_ fiber.Ctx, _ *strictSearch) (*Empty, error) { return &Empty{}, nil })
+	Typed(app, fiber.MethodPost, "/users/:id", func(_ fiber.Ctx, _ *userRequest) (*Empty, error) { return &Empty{}, nil }, WithStrict())
+
+	for _, tc := range []struct {
+		name, target, want string
+		status             int
+	}{
+		{name: "declared", target: "/search?q=a&limit=5&ids=1&ids=2", status: fiber.StatusOK, want: `{"echo":"a5 [1 2]"}`},
+		{name: "case-insensitive", target: "/search?Q=a&LIMIT=5", status: fiber.StatusOK, want: `{"echo":"a5 []"}`},
+		{name: "brackets and dots", target: "/search?ids[]=1&filter[name]=x&filter.kind=y", status: fiber.StatusOK},
+		{
+			name: "unknown", target: "/search?q=a&admin=1&debug&admin=2", status: fiber.StatusBadRequest,
+			want: `{"title":"Bad Request","status":400,"detail":"The request failed validation.","errors":[
+				{"field":"admin","in":"query","rule":"unknown","detail":"is not a parameter of the route"},
+				{"field":"debug","in":"query","rule":"unknown","detail":"is not a parameter of the route"}]}`,
+		},
+		{name: "lenient route", target: "/lenient?admin=1", status: fiber.StatusNoContent},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			body := apptest.Body(t, apptest.Expect(t, app, tc.target, tc.status))
+			if tc.want != "" {
+				require.JSONEq(t, tc.want, body)
+			}
+		})
+	}
+	// With a JSON body, WithStrict also makes the body strict.
+	apptest.Expect(t, app, strictPost("/users/1?q=x", fiber.MIMEApplicationJSON, `{"name":"a"}`), fiber.StatusNoContent)
+	apptest.Expect(t, app, strictPost("/users/1", fiber.MIMEApplicationJSON, `{"name":"a","admin":true}`), fiber.StatusBadRequest)
+	apptest.Expect(t, app, strictPost("/users/1?admin=1", fiber.MIMEApplicationJSON, `{"name":"a"}`), fiber.StatusBadRequest)
+
+	var captured error
+	plain := fiber.New(fiber.Config{ErrorHandler: func(c fiber.Ctx, err error) error {
+		captured = err
+		return fiber.DefaultErrorHandler(c, err)
+	}})
+	Typed(plain, fiber.MethodGet, "/", func(_ fiber.Ctx, _ *searchRequest) (*Empty, error) { return &Empty{}, nil }, WithStrict())
+	apptest.ExpectBody(t, plain, "/?x=1&y=2", fiber.StatusBadRequest, `Bad request: unknown query parameter "x", "y"`)
+	_, ok := errors.AsType[*ValidationError](captured)
+	require.True(t, ok)
+}
+
+func Test_OpenAPI_TypedStrictDocumentsTheBadRequest(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	Typed(app, fiber.MethodGet, "/search", func(_ fiber.Ctx, _ *strictSearch) (*Empty, error) { return &Empty{}, nil }, WithStrict())
+	Typed(app, fiber.MethodPost, "/users/:id", func(_ fiber.Ctx, _ *userRequest) (*Empty, error) { return &Empty{}, nil }, WithStrict())
+	spec := modelSpec(t, app)
+	search := chainResponses(t, modelOperation(t, spec, "/search", "get"))
+	require.Contains(t, search, "400")
+	require.NotContains(t, search, "415", "a route without a body does not check its media type")
+	post := modelOperation(t, spec, "/users/{id}", "post")
+	require.Contains(t, chainResponses(t, post), "415")
+	require.Equal(t, componentRef("userRequest_request_strict"), contentSchema(t, requireMap(t, post["requestBody"])))
+}
