@@ -289,6 +289,29 @@ func Test_RemoveRouteFunc_MatchesAgainstSnapshot(t *testing.T) {
 	require.Equal(t, "keep", route.Name)
 }
 
+func Test_RemoveRouteFunc_MatcherCannotRewriteHandlers(t *testing.T) {
+	t.Parallel()
+	app := New()
+	app.Get("/a/:id", testHandlerOK)
+	app.RemoveRouteFunc(func(r *Route) bool {
+		r.Handlers[0] = func(c Ctx) error { return c.SendStatus(StatusTeapot) }
+		r.Params[0] = "other"
+		r.InnerHandlers()[0] = r.Handlers[0]
+		return false
+	})
+	app.RebuildTree()
+	apptest.Expect(t, app, "/a/7", StatusOK)
+	require.Equal(t, []string{"id"}, findRoute(t, app, MethodGet, "/a/:id").Params)
+}
+
+func Test_RemoveRouteFunc_NilMatcherPanics(t *testing.T) {
+	t.Parallel()
+	app := New()
+	app.Get("/a", testHandlerOK)
+	require.PanicsWithValue(t, "RemoveRouteFunc: matchFunc must not be nil", func() { app.RemoveRouteFunc(nil, MethodGet) })
+	require.Len(t, app.GetRoutes(true), 1, "GET /a remains")
+}
+
 func Test_AutoHeadPrune_IsDomainScoped(t *testing.T) {
 	t.Parallel()
 	app := New()

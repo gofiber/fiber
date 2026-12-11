@@ -1211,7 +1211,7 @@ func (app *App) RemoveRouteByName(name string, methods ...string)
 
 This method removes a route by function having `*Route` parameter. The `Path` field the function sees is the path as it was registered, not the normalized one.
 If no methods are specified, the route will be removed for all HTTP methods defined in the app. To limit removal to specific methods, provide them as additional arguments.
-The matcher receives a copy of each route, so it may call other `App` methods, and any writes to the copy are discarded.
+The matcher receives a copy of each route, with its own `Handlers` and `Params`, so it may call other `App` methods, and writes to the copy and to those slices are discarded. Annotation values are still shared with the live route and must not be modified. A nil matcher panics.
 
 ```go title="Signature"
 func (app *App) RemoveRouteFunc(matchFunc func(r *Route) bool, methods ...string)

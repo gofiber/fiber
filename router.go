@@ -1180,8 +1180,12 @@ func (app *App) RemoveRouteByName(name string, methods ...string) {
 // If no methods are specified, it will remove the route for all methods defined in the app.
 // You should call RebuildTree after using this to ensure consistency of the tree.
 // Note: The route.Path is original path, not the normalized path.
-// The matcher receives a copy of each route.
+// The matcher receives a copy of each route. It panics when matchFunc is nil.
 func (app *App) RemoveRouteFunc(matchFunc func(r *Route) bool, methods ...string) {
+	if matchFunc == nil {
+		// deleteRoutes reads a nil filter as "every route"; a missing matcher must not delete them all.
+		panic("RemoveRouteFunc: matchFunc must not be nil")
+	}
 	app.deleteRoutes(methods, nil, matchFunc)
 }
 
@@ -1211,9 +1215,13 @@ func (app *App) deleteRoutes(methods []string, inLock, user func(r *Route) bool)
 			app.removeMatchedLocked(methods, indexes, matched)
 			return nil, nil
 		}
+		// The matcher gets its own Handlers and Params, so writing through them cannot change a live route.
 		snapshots := make([]Route, len(candidates))
 		for i, route := range candidates {
 			app.copyRouteInto(&snapshots[i], route)
+			snapshots[i].Handlers = slices.Clone(route.Handlers)
+			snapshots[i].Params = slices.Clone(route.Params)
+			snapshots[i].docHandlers = slices.Clone(route.docHandlers)
 		}
 		return candidates, snapshots
 	}()
