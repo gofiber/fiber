@@ -71,9 +71,11 @@ func (FixedWindow) New(cfg *Config) fiber.Handler {
 
 		// A refusal is not a request that ran: a skip option does not count it, so a client whose
 		// requests all succeed is not locked by its own refusals, and one that retries is not
-		// refused for longer than one that waits. A custom LimitReached response the skip options
-		// do not skip is counted again below.
-		uncounted := remaining < 0 && (cfg.SkipFailedRequests || cfg.SkipSuccessfulRequests)
+		// refused for longer than one that waits. With a custom LimitReached the hit stays
+		// counted while it runs, so a request admitted in the meantime sees it, as on main,
+		// and is given back only once the response it answered with is known to be skipped.
+		keepHit := remaining < 0 && (cfg.SkipFailedRequests || cfg.SkipSuccessfulRequests) && cfg.customLimitReached
+		uncounted := remaining < 0 && (cfg.SkipFailedRequests || cfg.SkipSuccessfulRequests) && !cfg.customLimitReached
 		if uncounted {
 			e.currHits--
 		}
@@ -89,14 +91,14 @@ func (FixedWindow) New(cfg *Config) fiber.Handler {
 
 		// Check if hits exceed the max
 		if remaining < 0 {
-			// A custom LimitReached can replace the 429: if no skip option skips its status, the hit counts.
-			recount := uncounted && cfg.customLimitReached
-			if recount && manager.copiesKeys() {
+			// A custom LimitReached can replace the 429: if a skip option skips its status, the
+			// hit is given back below; otherwise it was never taken out.
+			if keepHit && manager.copiesKeys() {
 				key = utils.CopyString(key)
 			}
 			err = cfg.reject(c, resetInSec)
-			if recount && !cfg.skipsHit(c, err) {
-				if countErr := countFixed(reqCtx, cfg, manager, mu, key, windowExpiresAt); countErr != nil {
+			if keepHit && cfg.skipsHit(c, err) {
+				if countErr := uncountFixed(reqCtx, cfg, manager, mu, key, windowExpiresAt); countErr != nil {
 					return countErr
 				}
 			}
@@ -151,16 +153,16 @@ func (e *item) rotateFixed(ts, windowSec uint64) {
 	}
 }
 
-// countFixed counts the hit of a refusal whose response no skip option skips, if its window is still open.
-func countFixed(ctx context.Context, cfg *Config, m *manager, mu *sync.Mutex, key string, windowExpiresAt uint64) error {
+// uncountFixed gives back the hit of a refusal whose response a skip option skips, if its window is still open.
+func uncountFixed(ctx context.Context, cfg *Config, m *manager, mu *sync.Mutex, key string, windowExpiresAt uint64) error {
 	mu.Lock()
 	defer mu.Unlock()
 	e, err := m.get(ctx, key)
 	if err != nil {
 		return err
 	}
-	if e.exp == windowExpiresAt {
-		e.currHits++
+	if e.exp == windowExpiresAt && e.currHits > 0 {
+		e.currHits--
 	}
 	if err := m.set(ctx, key, e, e.ttl(cfg.currentSecond())); err != nil {
 		return errPersist(err)

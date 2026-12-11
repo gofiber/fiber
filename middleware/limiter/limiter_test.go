@@ -1033,9 +1033,9 @@ func Test_Limiter_Sliding_RetryAfter(t *testing.T) {
 	}
 }
 
-// A recounted custom refusal leaves its hit in the entry, so the sliding window's Retry-After
+// A counted custom refusal keeps its hit in the entry, so the sliding window's Retry-After
 // is read off the entry with the hit in it, not the one the refusal was first taken out of.
-// With a limit of two in ten seconds, two handler responses fill the window and the recounted
+// With a limit of two in ten seconds, two handler responses fill the window and the counted
 // refusal makes three: the client is admitted again after 17 seconds, not 15.
 func Test_Limiter_Sliding_RetryAfter_RecountedCustomRefusal(t *testing.T) {
 	t.Parallel()
@@ -1083,6 +1083,133 @@ func Test_Limiter_Sliding_RetryAfter_RecountedCustomRefusal(t *testing.T) {
 			apptest.ExpectBody(t, app, "/", tc.refusalStatus, "refused")
 
 			require.Equal(t, 17*time.Second, retryAfter)
+		})
+	}
+}
+
+// A custom LimitReached that sets its own Retry-After keeps it: the refusal it answers is counted,
+// but the header it set is its own, not the one reject wrote.
+func Test_Limiter_Sliding_RetryAfter_CustomRefusalHeader(t *testing.T) {
+	t.Parallel()
+	const window = 10 * time.Second
+	for _, tc := range []struct {
+		name           string
+		handlerStatus  int
+		refusalStatus  int
+		skipSuccessful bool
+		skipFailed     bool
+	}{
+		{name: "SkipSuccessfulRequests, 503 refusal", handlerStatus: fiber.StatusInternalServerError, refusalStatus: fiber.StatusServiceUnavailable, skipSuccessful: true},
+		{name: "SkipFailedRequests, 200 refusal", handlerStatus: fiber.StatusOK, refusalStatus: fiber.StatusOK, skipFailed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			refuse := func() (*fiber.App, *clocktest.Clock, *http.Response) {
+				clock := clocktest.NewClock(time.Unix(1_700_000_000, 0))
+				app := fiber.New()
+				app.Use(New(Config{
+					Max: 2, Expiration: window, LimiterMiddleware: SlidingWindow{}, clock: clock.Now,
+					SkipSuccessfulRequests: tc.skipSuccessful, SkipFailedRequests: tc.skipFailed,
+					LimitReached: func(c fiber.Ctx) error {
+						c.Set(fiber.HeaderRetryAfter, "120")
+						return c.Status(tc.refusalStatus).SendString("refused")
+					},
+					Storage: &expiringStorage{Memory: storagetest.New(), clock: clock, expires: map[string]time.Time{}},
+				}))
+				app.Get("/*", func(c fiber.Ctx) error { return c.Status(tc.handlerStatus).SendString("ok") })
+				var resp *http.Response
+				for range 3 {
+					resp = apptest.Do(t, app, "/")
+				}
+				require.Equal(t, tc.refusalStatus, resp.StatusCode)
+				require.Equal(t, "120", resp.Header.Get(fiber.HeaderRetryAfter))
+				return app, clock, resp
+			}
+
+			app, clock, _ := refuse()
+			clock.Add(17 * time.Second)
+			apptest.ExpectBody(t, app, "/", tc.handlerStatus, "ok")
+
+			app, clock, _ = refuse()
+			clock.Add(16 * time.Second)
+			apptest.ExpectBody(t, app, "/", tc.refusalStatus, "refused")
+		})
+	}
+}
+
+// A refusal whose LimitReached ends the response itself still answers the wait the counted entry
+// leaves: nothing may rewrite the header after LimitReached returns.
+func Test_Limiter_Sliding_RetryAfter_CustomRefusalEndsResponse(t *testing.T) {
+	t.Parallel()
+	clock := clocktest.NewClock(time.Unix(1_700_000_000, 0))
+	app := fiber.New()
+	app.Use(New(Config{
+		Max: 2, Expiration: 10 * time.Second, LimiterMiddleware: SlidingWindow{}, clock: clock.Now,
+		SkipSuccessfulRequests: true,
+		LimitReached: func(c fiber.Ctx) error {
+			if err := c.Status(fiber.StatusServiceUnavailable).SendString("refused"); err != nil {
+				return err
+			}
+			return c.Res().End()
+		},
+		Storage: &expiringStorage{Memory: storagetest.New(), clock: clock, expires: map[string]time.Time{}},
+	}))
+	app.Get("/", func(c fiber.Ctx) error { return c.Status(fiber.StatusInternalServerError).SendString("ok") })
+	var resp *http.Response
+	for range 3 {
+		resp = apptest.Do(t, app, "/")
+	}
+	require.Equal(t, fiber.StatusServiceUnavailable, resp.StatusCode)
+	require.Equal(t, "17", resp.Header.Get(fiber.HeaderRetryAfter))
+}
+
+// A counted custom refusal keeps its slot while LimitReached runs: a request admitted in the
+// meantime sees it, as on main. Only the first LimitReached call blocks; the refused request
+// after it answers at once.
+func Test_Limiter_CustomRefusalKeepsHitWhileLimitReachedRuns(t *testing.T) {
+	t.Parallel()
+	for _, strategy := range windowStrategies {
+		t.Run(strategy.name, func(t *testing.T) {
+			t.Parallel()
+			inLR, releaseLR := make(chan struct{}), make(chan struct{})
+			slowIn, releaseSlow := make(chan struct{}), make(chan struct{})
+			enteredLR := sync.OnceFunc(func() { close(inLR) })
+			enteredSlow := sync.OnceFunc(func() { close(slowIn) })
+			releaseSlowOnce := sync.OnceFunc(func() { close(releaseSlow) })
+			releaseLROnce := sync.OnceFunc(func() { close(releaseLR) })
+			t.Cleanup(releaseSlowOnce)
+			t.Cleanup(releaseLROnce)
+			var firstLR atomic.Bool
+			app := fiber.New()
+			app.Use(New(Config{
+				Max: 1, Expiration: time.Minute, SkipSuccessfulRequests: true,
+				LimiterMiddleware: strategy.handler,
+				LimitReached: func(c fiber.Ctx) error {
+					enteredLR()
+					if firstLR.CompareAndSwap(false, true) {
+						<-releaseLR
+					}
+					return fiber.ErrForbidden
+				},
+			}))
+			app.Get("/slow", func(c fiber.Ctx) error {
+				enteredSlow()
+				<-releaseSlow
+				return c.SendString("ok")
+			})
+			app.Get("/bad", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusBadRequest) })
+
+			waitSlow := limiterTestAsync(t, app, apptest.Req(fiber.MethodGet, "/slow"))
+			apptest.Recv(t, slowIn, time.Second, "the admitted request never reached the handler")
+			waitRefused := limiterTestAsync(t, app, apptest.Req(fiber.MethodGet, "/slow"))
+			apptest.Recv(t, inLR, time.Second, "the refused request never reached LimitReached")
+			releaseSlowOnce()
+			resp := waitSlow()
+			require.Equal(t, fiber.StatusOK, resp.StatusCode)
+			apptest.Expect(t, app, "/bad", fiber.StatusForbidden)
+			releaseLROnce()
+			resp = waitRefused()
+			require.Equal(t, fiber.StatusForbidden, resp.StatusCode)
 		})
 	}
 }
@@ -1252,7 +1379,7 @@ func Test_Limiter_SkipFailedRequests_UnsentRefusalCounts(t *testing.T) {
 	}
 }
 
-// The recount of a custom refusal re-reads and rewrites the entry: an error there reaches the app and releases the shard.
+// The uncount of a skipped custom refusal re-reads and rewrites the entry: an error there reaches the app and releases the shard.
 func Test_Limiter_SkipFailedRequests_CustomRefusalStorageErrors(t *testing.T) {
 	t.Parallel()
 	for _, strategy := range windowStrategies {
@@ -1261,7 +1388,7 @@ func Test_Limiter_SkipFailedRequests_CustomRefusalStorageErrors(t *testing.T) {
 			name       string
 			wantErr    string
 		}{
-			// Request 1 reads and writes once; request 2 reads and writes once before its recount.
+			// Request 1 reads and writes once; request 2 reads and writes once before its uncount.
 			{name: "get", newStorage: limiterTestFailingThirdGet, wantErr: "limiter: failed to get key"},
 			{name: "set", newStorage: func() fiber.Storage { return newCountingFailStorage(2, errors.New("third set failed")) }, wantErr: "limiter: failed to persist state"},
 		} {
@@ -1276,7 +1403,7 @@ func Test_Limiter_SkipFailedRequests_CustomRefusalStorageErrors(t *testing.T) {
 					SkipFailedRequests: true,
 					DisableHeaders:     true,
 					KeyGenerator:       func(fiber.Ctx) string { return testLimiterClientKey },
-					LimitReached:       func(c fiber.Ctx) error { return c.Status(fiber.StatusOK).SendString("refused") },
+					LimitReached:       func(c fiber.Ctx) error { return c.Status(fiber.StatusServiceUnavailable).SendString("refused") },
 				}, captured.config())
 				apptest.Expect(t, app, "/", fiber.StatusOK)
 				apptest.Expect(t, app, "/", fiber.StatusInternalServerError)
@@ -1289,7 +1416,7 @@ func Test_Limiter_SkipFailedRequests_CustomRefusalStorageErrors(t *testing.T) {
 	}
 }
 
-// A custom refusal is recounted in the window it was refused in, even when that window ends during LimitReached.
+// A custom refusal is kept in the window it was refused in, even when that window ends during LimitReached.
 func Test_Limiter_SkipFailedRequests_CustomRefusalAcrossWindows(t *testing.T) {
 	t.Parallel()
 	// Fixed: a request opens the next window while LimitReached runs. The hit of the ended window is dropped,
@@ -1528,8 +1655,8 @@ func Test_Limiter_SkipSuccessfulRequests_UnsentRefusalCounts(t *testing.T) {
 	}
 }
 
-// The recount of a custom refusal re-reads and rewrites the entry: an error there reaches the app and
-// releases the shard. The refusal answers 503, which SkipSuccessfulRequests does not skip, so it counts.
+// The uncount of a skipped custom refusal re-reads and rewrites the entry: an error there reaches the app and
+// releases the shard. The refusal answers 200, which SkipSuccessfulRequests skips, so it is given back.
 func Test_Limiter_SkipSuccessfulRequests_CustomRefusalStorageErrors(t *testing.T) {
 	t.Parallel()
 	for _, strategy := range windowStrategies {
@@ -1538,7 +1665,7 @@ func Test_Limiter_SkipSuccessfulRequests_CustomRefusalStorageErrors(t *testing.T
 			name       string
 			wantErr    string
 		}{
-			// Request 1 reads and writes once; request 2 reads and writes once before its recount.
+			// Request 1 reads and writes once; request 2 reads and writes once before its uncount.
 			{name: "get", newStorage: limiterTestFailingThirdGet, wantErr: "limiter: failed to get key"},
 			{name: "set", newStorage: func() fiber.Storage { return newCountingFailStorage(2, errors.New("third set failed")) }, wantErr: "limiter: failed to persist state"},
 		} {
@@ -1554,7 +1681,7 @@ func Test_Limiter_SkipSuccessfulRequests_CustomRefusalStorageErrors(t *testing.T
 					SkipSuccessfulRequests: true,
 					DisableHeaders:         true,
 					KeyGenerator:           func(fiber.Ctx) string { return testLimiterClientKey },
-					LimitReached:           func(c fiber.Ctx) error { return c.Status(fiber.StatusServiceUnavailable).SendString("refused") },
+					LimitReached:           func(c fiber.Ctx) error { return c.Status(fiber.StatusOK).SendString("refused") },
 				}))
 				app.Get("/", func(c fiber.Ctx) error { return c.Status(fiber.StatusInternalServerError).SendString("ok") })
 				apptest.ExpectBody(t, app, "/", fiber.StatusInternalServerError, "ok")
@@ -1568,7 +1695,7 @@ func Test_Limiter_SkipSuccessfulRequests_CustomRefusalStorageErrors(t *testing.T
 	}
 }
 
-// A custom refusal is recounted in the window it was refused in, even when that window ends during
+// A custom refusal is kept in the window it was refused in, even when that window ends during
 // LimitReached. The refusal answers 503, which SkipSuccessfulRequests does not skip, so it counts.
 func Test_Limiter_SkipSuccessfulRequests_CustomRefusalAcrossWindows(t *testing.T) {
 	t.Parallel()

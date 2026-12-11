@@ -68,9 +68,14 @@ func (SlidingWindow) New(cfg *Config) fiber.Handler {
 
 		// A refusal is not a request that ran: a skip option does not count it, so a client whose
 		// requests all succeed is not locked by its own refusals, and one that retries is not
-		// refused for longer than one that waits. A custom LimitReached response the skip options
-		// do not skip is counted again below.
-		uncounted := remaining < 0 && (cfg.SkipFailedRequests || cfg.SkipSuccessfulRequests)
+		// refused for longer than one that waits. With a custom LimitReached the hit stays
+		// counted while it runs, so a request admitted in the meantime sees it, as on main,
+		// and is given back only once the response it answered with is known to be skipped.
+		// The wait the refusal answered with already includes the hit, so nothing is written
+		// after LimitReached returns: a Retry-After it set itself stands, and a response it
+		// already sent is never touched again.
+		keepHit := remaining < 0 && (cfg.SkipFailedRequests || cfg.SkipSuccessfulRequests) && cfg.customLimitReached
+		uncounted := remaining < 0 && (cfg.SkipFailedRequests || cfg.SkipSuccessfulRequests) && !cfg.customLimitReached
 		if uncounted {
 			e.currHits--
 		}
@@ -104,20 +109,16 @@ func (SlidingWindow) New(cfg *Config) fiber.Handler {
 
 		// Check if hits exceed the allowed maximum for this request
 		if remaining < 0 {
-			// A custom LimitReached can replace the 429: if no skip option skips its status, the hit counts.
-			recount := uncounted && cfg.customLimitReached
-			if recount && manager.copiesKeys() {
+			// A custom LimitReached can replace the 429: if a skip option skips its status, the
+			// hit is given back below; otherwise it was never taken out.
+			if keepHit && manager.copiesKeys() {
 				key = utils.CopyString(key)
 			}
 			err = cfg.reject(c, retryAfter)
-			if recount && !cfg.skipsHit(c, err) {
-				// The refusal counts after all, so the wait it answered with is read off the
-				// entry with the hit in it, not the one it was first taken out of.
-				recounted, countErr := countSliding(reqCtx, cfg, manager, mu, key, windowExpiresAt, windowSec, maxRequests)
-				if countErr != nil {
+			if keepHit && cfg.skipsHit(c, err) {
+				if countErr := uncountSliding(reqCtx, cfg, manager, mu, key, windowExpiresAt, windowSec); countErr != nil {
 					return countErr
 				}
-				cfg.setRetryAfterHeader(c, recounted)
 			}
 			return err
 		}
@@ -167,26 +168,24 @@ func (SlidingWindow) New(cfg *Config) fiber.Handler {
 	}
 }
 
-// countSliding counts the hit of a refusal whose response no skip option skips, in the window it was taken in.
-// It returns the wait after which the client is admitted again, read off the entry as the recount leaves it.
-func countSliding(ctx context.Context, cfg *Config, m *manager, mu *sync.Mutex, key string, windowExpiresAt, windowSec uint64, maxRequests int) (uint64, error) {
+// uncountSliding gives back the hit of a refusal whose response a skip option skips, in the window it was taken in.
+func uncountSliding(ctx context.Context, cfg *Config, m *manager, mu *sync.Mutex, key string, windowExpiresAt, windowSec uint64) error {
 	mu.Lock()
 	defer mu.Unlock()
 	e, err := m.get(ctx, key)
 	if err != nil {
-		return 0, err
+		return err
 	}
 	// Read the time under the lock: another request may have rotated the entry since the refusal.
 	ts := cfg.currentSecond()
 	resetInSec := e.rotateSliding(ts, windowSec)
-	if counter := e.hitBucket(windowExpiresAt, ts, windowSec); counter != nil {
-		*counter++
+	if counter := e.hitBucket(windowExpiresAt, ts, windowSec); counter != nil && *counter > 0 {
+		*counter--
 	}
-	retryAfter := e.retryAfter(ts, windowSec, maxRequests)
 	if err := m.set(ctx, key, e, ttlDuration(resetInSec, windowSec)); err != nil {
-		return 0, errPersist(err)
+		return errPersist(err)
 	}
-	return retryAfter, nil
+	return nil
 }
 
 func (e *item) rotateSliding(ts, windowSec uint64) uint64 {
