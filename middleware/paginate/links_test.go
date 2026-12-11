@@ -110,6 +110,18 @@ func Test_PageInfoLinks(t *testing.T) {
 			95,
 		},
 		{
+			"offset without a total", base,
+			Links{First: offset(0), Prev: offset(15)},
+			PageInfo{Page: 1, Offset: 25, Limit: 10},
+			unknown,
+		},
+		{
+			"offset without a total but more", base,
+			Links{First: offset(0), Prev: offset(15), Next: offset(35)},
+			PageInfo{Page: 1, Offset: 25, Limit: 10, HasMore: true},
+			unknown,
+		},
+		{
 			"offset past the last page", base,
 			Links{First: offset(0), Prev: offset(90), Last: offset(90)},
 			PageInfo{Page: 1, Offset: 100, Limit: 10},
@@ -431,6 +443,33 @@ func Test_PaginateLinkHeaderRequestTarget(t *testing.T) {
 			require.Equal(t, fiber.StatusOK, resp.StatusCode())
 			require.Equal(t, links(tc.path), string(resp.Header.Peek(fiber.HeaderLink)))
 			require.Equal(t, tc.path+"?limit=10&page=3", string(resp.Header.Peek("X-Next")))
+		})
+	}
+}
+
+// Test_requestPath covers the reference requestPath makes of a request target,
+// including what a middleware that rewrote the target may leave in it: a
+// path keeps its valid escapes, and a '%' that starts no escape and a control
+// byte are encoded, so url.Parse takes the result.
+func Test_requestPath(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	for _, tc := range []struct{ target, want string }{
+		{"/items?page=2", "/items?page=2"},
+		{"/caf%C3%A9?page=2", "/caf%C3%A9?page=2"},
+		{"/a%zzb%4?page=2", "/a%25zzb%254?page=2"},
+		{"/a\x01b\x7f?page=2", "/a%01b%7F?page=2"},
+		{"//evil.example/items", "/.//evil.example/items"},
+		{"http://evil.example/items?page=2", "/items?page=2"},
+		{"http://evil.example?page=2", "/?page=2"},
+		{"http://evil.example", "/"},
+		{"/items?", "/items"},
+	} {
+		t.Run(tc.target, func(t *testing.T) {
+			t.Parallel()
+			fctx := &fasthttp.RequestCtx{}
+			fctx.Request.Header.SetRequestURI(tc.target)
+			require.Equal(t, tc.want, requestPath(apptest.CtxFor(t, app, fctx)))
 		})
 	}
 }

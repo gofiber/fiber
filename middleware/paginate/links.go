@@ -139,8 +139,9 @@ func requestPath(c fiber.Ctx) string {
 	}
 	path, query, _ := bytes.Cut(target, []byte{'?'})
 	buf := make([]byte, 0, len(path)+len(query)+4)
+	// target now starts with '/' or '?', or is empty.
 	switch {
-	case len(path) == 0 || path[0] != '/':
+	case len(path) == 0:
 		buf = append(buf, '/')
 	case len(path) > 1 && path[1] == '/':
 		buf = append(buf, '/', '.')

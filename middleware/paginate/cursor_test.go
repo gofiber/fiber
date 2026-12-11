@@ -125,4 +125,11 @@ func Test_CursorValuesSigned(t *testing.T) {
 	payload, _, signed := strings.Cut(token, ".")
 	require.True(t, signed, token)
 	require.Nil(t, (&PageInfo{Cursor: payload, config: &cfg}).CursorValues())
+
+	// A backward cursor is checked for its own direction.
+	previous, err := encodeCursor(map[string]any{"id": 2}, nil, cfg.CursorSecret, cursorPrevious)
+	require.NoError(t, err)
+	backward := &PageInfo{Cursor: previous, Backward: true, config: &cfg}
+	require.Equal(t, map[string]any{"id": float64(2)}, backward.CursorValues())
+	require.Nil(t, (&PageInfo{Cursor: previous, config: &cfg}).CursorValues())
 }
