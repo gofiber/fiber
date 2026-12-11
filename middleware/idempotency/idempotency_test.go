@@ -1613,6 +1613,19 @@ func Test_New_Fingerprint_QuerySpelling(t *testing.T) {
 	apptest.ExpectBody(t, app, keyedRequest(fiber.MethodPost, "/?a=%20b", "x"), fiber.StatusOK, "/?a=%20b")
 }
 
+// Test_New_Fingerprint_Delimiters pins that the parts of the digest cannot run into each other: with
+// UnescapePath, a decoded path may hold '?' or NUL, and /a with the body "/b?\x00P" is not /a%3F%00/b with "P".
+func Test_New_Fingerprint_Delimiters(t *testing.T) {
+	t.Parallel()
+	app := fiber.New(fiber.Config{UnescapePath: true})
+	app.Use(New(Config{Storage: &storagetest.Memory{}, Lock: &stubLock{}, Fingerprint: fingerprintBody}))
+	app.Post("/*", func(c fiber.Ctx) error { return c.SendString("ok") })
+
+	apptest.ExpectBody(t, app, keyedRequest(fiber.MethodPost, "/a", "/b?\x00P"), fiber.StatusOK, "ok")
+	apptest.ExpectBody(t, app, keyedRequest(fiber.MethodPost, "/a%3F%00/b", "P"), fiber.StatusUnprocessableEntity,
+		"idempotency key reused with a different request")
+}
+
 // Test_New_Fingerprint_UndecodableBody pins why the documented Fingerprint reads the body as received: with a
 // Content-Encoding Fiber cannot decode, c.Body() answers 415 and returns the same error text for every body,
 // while the raw body leaves the response alone and still tells two requests apart.
