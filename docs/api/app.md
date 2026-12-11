@@ -1083,6 +1083,7 @@ app.Benchmark(b, req, fiber.BenchmarkConfig{HandlerOnly: true, Parallel: true})
 - An iteration that fails stops the benchmark with `b.Fatal`. A request the app answers by closing the connection, as [`Drop`](./ctx.md#drop) does, fails when it is closed on a fresh connection too: a kept-alive connection that closes is tried once more on a new one. A handler that leaves its goroutine, as `b.Fatal` or a failed `require` in the handler does, fails the iteration with `ErrHandlerExited`. With `HandlerOnly` no connection is involved, so `Drop` does not fail the benchmark.
 - Go's `-timeout` flag does not apply to benchmarks, so a handler that never answers blocks the benchmark until the run is interrupted.
 - With `HandlerOnly`, a body the handler streams, for example with `SendStreamWriter`, is not read during the iterations, so producing it is not measured.
+- With `HandlerOnly`, a handler that answers with fasthttp's timeout response, as the [timeout middleware](../middleware/timeout.md) does, returns that response, and the next iteration gets a new request context, as the server gives the next request one, because the handler it gave up on may still use the old one.
 
 ## Hooks
 

@@ -231,15 +231,15 @@ func (r *benchRun) client() benchClient {
 // ctxClient returns a handler-only client with its own copy of the parsed request,
 // on a context whose connection reports what Test's connection reports.
 func (r *benchRun) ctxClient() *ctxClient {
-	c := &ctxClient{handler: r.handler}
-	r.mu.Lock()
-	r.tmpl.CopyTo(&c.tmpl)
-	r.mu.Unlock()
 	var conn net.Conn = &benchCtxConn{}
 	if r.tlsState != nil {
 		conn = &testTLSConn{Conn: conn, state: *r.tlsState}
 	}
-	c.ctx.Init2(conn, &disableLogger{}, false)
+	c := &ctxClient{handler: r.handler, conn: conn}
+	r.mu.Lock()
+	r.tmpl.CopyTo(&c.tmpl)
+	r.mu.Unlock()
+	c.ctx = c.newCtx()
 	return c
 }
 
@@ -247,8 +247,19 @@ func (r *benchRun) ctxClient() *ctxClient {
 func (r *benchRun) loop(b *testing.B) benchClient {
 	b.Helper()
 	c := r.client()
+	inDo := false
+	defer func() {
+		if inDo {
+			// A handler-only handler runs on this goroutine, so one that leaves it, as
+			// runtime.Goexit and b.Fatal do, ends the benchmark here, past every return.
+			b.Error(fmt.Errorf("benchmark: %w", ErrHandlerExited))
+		}
+	}()
 	for b.Loop() {
-		if err := c.do(); err != nil {
+		inDo = true
+		err := c.do()
+		inDo = false
+		if err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -289,8 +300,18 @@ func (r *benchRun) loopParallel(b *testing.B) benchClient {
 		} else {
 			c = r.client()
 		}
+		inDo := false
+		defer func() {
+			if inDo {
+				// A handler-only handler that left this goroutine, as runtime.Goexit does.
+				fail(fmt.Errorf("benchmark: %w", ErrHandlerExited))
+			}
+		}()
 		for pb.Next() {
-			if err := c.do(); err != nil {
+			inDo = true
+			err := c.do()
+			inDo = false
+			if err != nil {
 				fail(err)
 				return
 			}
@@ -373,17 +394,33 @@ func (*benchCtxConn) Write(b []byte) (int, error) { return len(b), nil }
 // a request context it reuses, the way Fiber's own benchmarks call the handler.
 type ctxClient struct {
 	handler fasthttp.RequestHandler
+	conn    net.Conn
+	ctx     *fasthttp.RequestCtx
 	tmpl    fasthttp.Request
-	ctx     fasthttp.RequestCtx
 	done    bool
 }
 
+// newCtx returns a request context on the client's connection.
+func (c *ctxClient) newCtx() *fasthttp.RequestCtx {
+	ctx := new(fasthttp.RequestCtx)
+	ctx.Init2(c.conn, &disableLogger{}, false)
+	return ctx
+}
+
 func (c *ctxClient) do() error {
-	c.tmpl.CopyTo(&c.ctx.Request)
+	// The server ends a request by writing its response, which closes a body stream,
+	// and then drops its user values, closing any io.Closer among them.
 	c.ctx.Response.Reset()
-	c.handler(&c.ctx)
-	// The server drops the request's user values, closing an io.Closer, once the handler returns.
 	c.ctx.ResetUserValues()
+	c.tmpl.CopyTo(&c.ctx.Request)
+	c.handler(c.ctx)
+	if timedOut := c.ctx.LastTimeoutErrorResponse(); timedOut != nil {
+		// As the server does, answer with the timeout response from a new context: the
+		// handler given up on may still use this one, so no later iteration touches it.
+		next := c.newCtx()
+		timedOut.CopyTo(&next.Response)
+		c.ctx = next
+	}
 	c.done = true
 	return nil
 }
@@ -396,7 +433,9 @@ func (c *ctxClient) last() *fasthttp.Response {
 }
 
 func (c *ctxClient) release() {
-	c.ctx.Response.Reset() // ends a body stream the last response left open
+	// Kept until now, so the last response, which may stream from them, could be read.
+	c.ctx.Response.Reset()
+	c.ctx.ResetUserValues()
 }
 
 // connClient sends the dumped request over a kept-alive in-memory connection and

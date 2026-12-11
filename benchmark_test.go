@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -381,8 +382,9 @@ func Test_App_Benchmark_ResponseReadError(t *testing.T) {
 	rootMiscBStubReadResponse(t, func(*bufio.Reader, *http.Request) (*http.Response, error) { return nil, errErrorReader })
 	app := New()
 	app.Get("/", func(c Ctx) error { return c.SendString("ok") })
-	res, _ := benchmarkResult(app, func() *http.Request { return apptest.Req(MethodGet, "/") }, BenchmarkConfig{}, 0)
-	require.Zero(t, res.N)
+	out := benchmarkResult(app, func() *http.Request { return apptest.Req(MethodGet, "/") }, BenchmarkConfig{}, 0)
+	require.True(t, out.failed)
+	require.Zero(t, out.result.N)
 }
 
 // A benchmark run serves next to a running server without firing the OnListen hooks,
@@ -467,6 +469,74 @@ func Test_App_Benchmark_HandlerOnlyDropsConnectionWrites(t *testing.T) {
 	require.Less(t, perRun, uint64(len(hint)), "bytes allocated per run")
 }
 
+// closingReader is a response body that cannot be read once closed, as a file cannot.
+type closingReader struct {
+	r      *strings.Reader
+	closed atomic.Bool
+}
+
+func (c *closingReader) Read(p []byte) (int, error) {
+	if c.closed.Load() {
+		return 0, os.ErrClosed
+	}
+	return c.r.Read(p) //nolint:wrapcheck // io.EOF must reach the reader as it is
+}
+
+func (c *closingReader) Close() error {
+	c.closed.Store(true)
+	return nil
+}
+
+// A response streamed from a value the handler stored in Locals is read before the value
+// is closed, in either mode: the server writes a response before it drops the request's values.
+func Test_App_Benchmark_StreamFromLocals(t *testing.T) {
+	t.Parallel()
+	for _, mode := range benchModes {
+		t.Run(mode.name, func(t *testing.T) {
+			t.Parallel()
+			app := New()
+			app.Get("/", func(c Ctx) error {
+				body := &closingReader{r: strings.NewReader("streamed")}
+				c.Locals("body", body)
+				return c.SendStream(body)
+			})
+			r, c := benchRunFor(t, app, apptest.Req(MethodGet, "/"), mode.config)
+			require.Equal(t, "streamed", apptest.Body(t, benchResponse(t, r, c, 2)))
+		})
+	}
+}
+
+// A handler that answers with fasthttp's timeout response, as the timeout middleware
+// does, and leaves a goroutine using its context gets that response back, and the next
+// iteration a context of its own, in either mode, as the server does.
+func Test_App_Benchmark_TimedOutHandler(t *testing.T) {
+	t.Parallel()
+	for _, mode := range benchModes {
+		t.Run(mode.name, func(t *testing.T) {
+			t.Parallel()
+			var late sync.WaitGroup
+			release := make(chan struct{})
+			app := New()
+			app.Get("/", func(c Ctx) error {
+				ctx := c.RequestCtx()
+				ctx.TimeoutError("timed out")
+				late.Go(func() {
+					<-release
+					ctx.Response.SetBodyString("late") // the handler given up on still writes to its context
+				})
+				return nil
+			})
+			r, c := benchRunFor(t, app, apptest.Req(MethodGet, "/"), mode.config)
+			require.NoError(t, c.do())
+			close(release) // the first iteration's handler now writes while the next one runs
+			got := benchResponse(t, r, c, 1)
+			late.Wait()
+			require.Equal(t, StatusRequestTimeout, got.StatusCode)
+			require.Equal(t, "timed out", apptest.Body(t, got))
+		})
+	}
+}
+
 // Both modes run an app's custom context.
 func Test_App_Benchmark_CustomCtx(t *testing.T) {
 	t.Parallel()
@@ -481,18 +551,28 @@ func Test_App_Benchmark_CustomCtx(t *testing.T) {
 	}
 }
 
+// benchmarkOutcome is what benchmarkResult reports of a benchmark run.
+type benchmarkOutcome struct {
+	resp   *http.Response // returned by the last call of app.Benchmark
+	result testing.BenchmarkResult
+	failed bool // the benchmark was marked failed
+}
+
 // benchmarkResult runs app.Benchmark on a request newReq builds under testing.Benchmark,
-// as go test -bench runs a benchmark function, and returns the result with the response
-// the last run returned. A positive parallelism is set with b.SetParallelism first.
-func benchmarkResult(app *App, newReq func() *http.Request, cfg BenchmarkConfig, parallelism int) (testing.BenchmarkResult, *http.Response) {
-	var resp *http.Response
-	res := testing.Benchmark(func(b *testing.B) { //nolint:thelper // the literal is the benchmark function itself, not a helper
+// as go test -bench runs a benchmark function. A positive parallelism is set with
+// b.SetParallelism first.
+func benchmarkResult(app *App, newReq func() *http.Request, cfg BenchmarkConfig, parallelism int) benchmarkOutcome {
+	var out benchmarkOutcome
+	var failed atomic.Bool
+	out.result = testing.Benchmark(func(b *testing.B) { //nolint:thelper // the literal is the benchmark function itself, not a helper
+		b.Cleanup(func() { failed.Store(b.Failed()) })
 		if parallelism > 0 {
 			b.SetParallelism(parallelism)
 		}
-		resp = app.Benchmark(b, newReq(), cfg)
+		out.resp = app.Benchmark(b, newReq(), cfg)
 	})
-	return res, resp
+	out.failed = failed.Load()
+	return out
 }
 
 // Benchmark runs either mode, sequentially or in parallel, and returns the response to
@@ -511,14 +591,15 @@ func Test_App_Benchmark_Runs(t *testing.T) {
 				})
 				cfg := mode.config
 				cfg.Parallel = parallel
-				res, resp := benchmarkResult(app, func() *http.Request { return apptest.Req(MethodGet, "/") }, cfg, 0)
-				require.Positive(t, res.N)
-				require.Equal(t, StatusOK, resp.StatusCode)
-				require.Equal(t, "ok", apptest.Body(t, resp))
+				out := benchmarkResult(app, func() *http.Request { return apptest.Req(MethodGet, "/") }, cfg, 0)
+				require.False(t, out.failed)
+				require.Positive(t, out.result.N)
+				require.Equal(t, StatusOK, out.resp.StatusCode)
+				require.Equal(t, "ok", apptest.Body(t, out.resp))
 				if parallel {
-					require.GreaterOrEqual(t, calls.Load(), int64(res.N))
+					require.GreaterOrEqual(t, calls.Load(), int64(out.result.N))
 				} else {
-					require.Equal(t, int64(res.N), calls.Load())
+					require.Equal(t, int64(out.result.N), calls.Load())
 				}
 			})
 		}
@@ -543,49 +624,87 @@ func Test_App_Benchmark_FailsOnError(t *testing.T) {
 			app := New()
 			app.Get("/drop", func(c Ctx) error { return c.Drop() })
 			app.Get("/", func(c Ctx) error { return c.SendString("ok") })
-			res, _ := benchmarkResult(app, tc.req, tc.config, 0)
-			require.Zero(t, res.N)
+			out := benchmarkResult(app, tc.req, tc.config, 0)
+			require.True(t, out.failed)
+			require.Zero(t, out.result.N)
 			apptest.ExpectBody(t, app, "/", StatusOK, "ok")
 		})
 	}
 }
 
-// benchFailsMidRunEnv lets Benchmark_App_Benchmark_FailsMidRun run instead of skipping.
-const benchFailsMidRunEnv = "FIBER_BENCHMARK_FAILS_MID_RUN"
+// benchSubprocessEnv names the scenario Benchmark_App_Benchmark_Subprocess runs; unset, it skips.
+const benchSubprocessEnv = "FIBER_BENCHMARK_SUBPROCESS"
 
-// A parallel benchmark that fails after its first round reports its own error, not
-// RunParallel's. testing.Benchmark discards what a benchmark reports, so the benchmark
-// runs in a subprocess of this test binary.
-func Test_App_Benchmark_ReportsParallelFailure(t *testing.T) {
+// A benchmark that fails reports its own error, also when it fails after its first round,
+// on a goroutine RunParallel started, or by a handler-only handler leaving the benchmark's
+// goroutine. testing.Benchmark discards what a benchmark reports, so each scenario runs in
+// a subprocess of this test binary.
+func Test_App_Benchmark_ReportsFailure(t *testing.T) {
 	t.Parallel()
 	exe, err := os.Executable()
 	require.NoError(t, err)
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, exe, "-test.run=^$", "-test.bench=^Benchmark_App_Benchmark_FailsMidRun$", "-test.benchtime=1000x")
-	cmd.Env = append(os.Environ(), benchFailsMidRunEnv+"=1")
-	out, err := cmd.CombinedOutput()
-	output := string(out)
-	require.Error(t, err, output)
-	require.Contains(t, output, errBenchNoResponse.Error(), output)
-	require.NotContains(t, output, "body exited without pb.Next", output)
+	for _, tc := range []struct{ scenario, want string }{
+		{scenario: "fails-mid-run", want: errBenchNoResponse.Error()},
+		{scenario: "handler-exits", want: ErrHandlerExited.Error()},
+		{scenario: "handler-exits-parallel", want: ErrHandlerExited.Error()},
+	} {
+		t.Run(tc.scenario, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, exe, "-test.run=^$", "-test.bench=^Benchmark_App_Benchmark_Subprocess$", "-test.benchtime=1000x")
+			cmd.Env = append(os.Environ(), benchSubprocessEnv+"="+tc.scenario)
+			out, err := cmd.CombinedOutput()
+			output := string(out)
+			require.Error(t, err, output)
+			require.Contains(t, output, tc.want, output)
+			require.NotContains(t, output, "body exited without pb.Next", output)
+		})
+	}
 }
 
-// Benchmark_App_Benchmark_FailsMidRun is the subprocess of the test above: its app answers
-// the first requests, so the first round passes, and then closes every connection unanswered.
-func Benchmark_App_Benchmark_FailsMidRun(b *testing.B) {
-	if os.Getenv(benchFailsMidRunEnv) != "1" {
-		b.Skip("runs as the subprocess of Test_App_Benchmark_ReportsParallelFailure")
-	}
+// Benchmark_App_Benchmark_Subprocess runs the scenario of Test_App_Benchmark_ReportsFailure
+// that benchSubprocessEnv names, and skips without one.
+func Benchmark_App_Benchmark_Subprocess(b *testing.B) {
 	var calls atomic.Int64
 	app := New()
-	app.Get("/", func(c Ctx) error {
-		if calls.Add(1) > 5 {
-			return c.Drop()
-		}
-		return c.SendString("ok")
-	})
-	app.Benchmark(b, apptest.Req(MethodGet, "/"), BenchmarkConfig{Parallel: true})
+	switch scenario := os.Getenv(benchSubprocessEnv); scenario {
+	case "fails-mid-run":
+		// The first requests are answered, so the first round passes; every later one is dropped.
+		app.Get("/", func(c Ctx) error {
+			if calls.Add(1) > 5 {
+				return c.Drop()
+			}
+			return c.SendString("ok")
+		})
+		app.Benchmark(b, apptest.Req(MethodGet, "/"), BenchmarkConfig{Parallel: true})
+	case "handler-exits", "handler-exits-parallel":
+		app.Get("/", func(Ctx) error {
+			runtime.Goexit()
+			return nil
+		})
+		app.Benchmark(b, apptest.Req(MethodGet, "/"), BenchmarkConfig{HandlerOnly: true, Parallel: scenario == "handler-exits-parallel"})
+	default:
+		b.Skip("runs as a subprocess of Test_App_Benchmark_ReportsFailure")
+	}
+}
+
+// A handler-only handler that leaves the goroutine it runs on, as runtime.Goexit does,
+// fails the benchmark instead of ending it as if it had passed.
+func Test_App_Benchmark_HandlerOnlyHandlerExits(t *testing.T) {
+	t.Parallel()
+	for _, parallel := range []bool{false, true} {
+		t.Run(fmt.Sprintf("parallel=%t", parallel), func(t *testing.T) {
+			t.Parallel()
+			app := New()
+			app.Get("/", func(Ctx) error {
+				runtime.Goexit()
+				return nil
+			})
+			cfg := BenchmarkConfig{HandlerOnly: true, Parallel: parallel}
+			require.True(t, benchmarkResult(app, func() *http.Request { return apptest.Req(MethodGet, "/") }, cfg, 0).failed)
+		})
+	}
 }
 
 // A parallel benchmark that runs more goroutines than it made clients for up front
@@ -599,9 +718,10 @@ func Test_App_Benchmark_SetParallelism(t *testing.T) {
 			app.Get("/", func(c Ctx) error { return c.SendString("ok") })
 			cfg := mode.config
 			cfg.Parallel = true
-			res, resp := benchmarkResult(app, func() *http.Request { return apptest.Req(MethodGet, "/") }, cfg, 4)
-			require.Positive(t, res.N)
-			require.Equal(t, StatusOK, resp.StatusCode)
+			out := benchmarkResult(app, func() *http.Request { return apptest.Req(MethodGet, "/") }, cfg, 4)
+			require.False(t, out.failed)
+			require.Positive(t, out.result.N)
+			require.Equal(t, StatusOK, out.resp.StatusCode)
 		})
 	}
 }
