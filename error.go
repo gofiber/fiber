@@ -17,7 +17,7 @@ var (
 	// ErrNotRunning indicates that a Shutdown method was called on an App without a server, one
 	// that New did not create. An app that does not serve yet is no error: see App.Shutdown.
 	ErrNotRunning = errors.New("shutdown: server is not running")
-	// ErrHandlerExited is returned by App.Test if a handler panics or calls runtime.Goexit().
+	// ErrHandlerExited is returned by App.Test, and reported by App.Benchmark, if a handler panics or calls runtime.Goexit().
 	ErrHandlerExited = errors.New("runtime.Goexit() called in handler or server panic")
 	// ErrNoViewEngineConfigured indicates that a helper requiring a view engine was invoked without one configured.
 	ErrNoViewEngineConfigured = errors.New("fiber: no view engine configured")
