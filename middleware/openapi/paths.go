@@ -492,14 +492,14 @@ func applyConstraintToSchema(schema map[string]any, name string, args []string) 
 		setIntBound(schema, "maxLength", args, 1, upperBound)
 	case fiber.ConstraintMin:
 		setSchemaType(schema, schemaTypeInteger)
-		setIntBound(schema, "minimum", args, 0, lowerBound)
+		setIntBound(schema, schemaKeyMinimum, args, 0, lowerBound)
 	case fiber.ConstraintMax:
 		setSchemaType(schema, schemaTypeInteger)
-		setIntBound(schema, "maximum", args, 0, upperBound)
+		setIntBound(schema, schemaKeyMaximum, args, 0, upperBound)
 	case fiber.ConstraintRange:
 		setSchemaType(schema, schemaTypeInteger)
-		setIntBound(schema, "minimum", args, 0, lowerBound)
-		setIntBound(schema, "maximum", args, 1, upperBound)
+		setIntBound(schema, schemaKeyMinimum, args, 0, lowerBound)
+		setIntBound(schema, schemaKeyMaximum, args, 1, upperBound)
 	default:
 	}
 }

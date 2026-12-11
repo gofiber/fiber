@@ -84,7 +84,7 @@ func (Problem) OpenAPISchema() map[string]any {
 		return schema
 	}
 	status := property(schemaTypeInteger, "The HTTP status code of the response.")
-	status["minimum"], status["maximum"] = 100, 599
+	status[schemaKeyMinimum], status[schemaKeyMaximum] = 100, 599
 	return map[string]any{
 		schemaKeyType:  schemaTypeObject,
 		keyDescription: "An RFC 9457 problem details object.",

@@ -1512,6 +1512,10 @@ func exportApp(version string) *fiber.App {
 		WithProduces(fiber.MIMEApplicationJSON, fiber.MIMEApplicationXML))
 	Typed(app, fiber.MethodPut, "/strict/:id", func(_ fiber.Ctx, _ *userRequest) (*userResponse, error) { return &userResponse{}, nil },
 		WithStrictBody(), WithErrors(fiber.StatusConflict), WithErrorsFrom(fiber.NewError(fiber.StatusNotFound, "No such user")))
+	TypedSSE(app, "/events/:id", map[string]any{"status": orderStatus{}, "shipped": orderShipment{}, "note": ""},
+		func(_ fiber.Ctx, _ *orderRef, _ *SSESender) error { return nil }, WithStrict())
+	Typed(app, fiber.MethodPut, "/upsert", func(_ fiber.Ctx, _ *Empty) (*upserted, error) { return &upserted{}, nil },
+		WithStatus(fiber.StatusOK, fiber.StatusCreated, fiber.StatusNotModified))
 
 	Doc(app.Get("/files/*", listUsers)).Produces(fiber.MIMEOctetStream)
 	app.Get("/items/:id?", listUsers)

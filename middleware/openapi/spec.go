@@ -30,6 +30,8 @@ const (
 	locHeader           = "header"
 	ruleContains        = "contains" // the validate rule, and the schema keyword of that name
 	ruleMin             = "min"
+	schemaKeyMinimum    = "minimum"
+	schemaKeyMaximum    = "maximum"
 	ruleGTE             = "gte"
 	ruleLen             = "len"
 	ruleOneOf           = "oneof"

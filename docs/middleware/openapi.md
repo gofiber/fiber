@@ -30,6 +30,8 @@ func HandlerDocOf(name string) (HandlerDoc, bool)
 func WithErrors(statuses ...int) TypedOption
 func WithStrictBody() TypedOption
 func WithStrict() TypedOption
+func TypedSSE[Req any](router fiber.Router, path string, events map[string]any, handler func(c fiber.Ctx, req *Req, send *SSESender) error, options ...TypedOption) *RouteDoc
+func WithSSEConfig(cfg sse.Config) TypedOption
 func WithErrorsFrom(errs ...error) TypedOption
 func OneOf(models ...any) map[string]any
 func AnyOf(models ...any) map[string]any
@@ -854,6 +856,48 @@ component with a `_request` suffix, and so does every struct that holds it,
 since its reference changes too. Which fields count as parameter-only depends on
 the body's media type: a field tagged `json:"value" query:"v"` is part of a JSON
 body but a parameter for a form or XML body.
+
+### Typed event streams
+
+`openapi.TypedSSE` registers a `GET` route that streams Server-Sent Events with
+the [`sse` middleware](./sse.md), and documents its events. `events` maps each
+event name to a value of the type of its data, and the handler sends values
+through an `*openapi.SSESender`, which names each event by the type of its data:
+
+```go
+openapi.TypedSSE(app, "/orders/:id/events", map[string]any{
+    "status":  OrderStatus{},
+    "shipped": Shipment{},
+}, func(c fiber.Ctx, req *OrderRef, send *openapi.SSESender) error {
+    if err := send.Send(OrderStatus{State: "packed"}); err != nil { // event: status
+        return err
+    }
+    return send.SendWithID("7", Shipment{Carrier: "post"})       // id: 7, event: shipped
+})
+```
+
+- The request (`*OrderRef`) is bound, transformed and validated before the stream
+  starts, as on a [typed route](#typed-routes), so a bad request is answered with
+  a `400` rather than a stream; `WithStrict` rejects undeclared query parameters.
+- `Send` writes strings and byte slices as they are and other values as JSON. It
+  returns `openapi.ErrUnknownEvent` for data of a type no event has, and the
+  stream's error once the stream has ended, such as when the client went away.
+  `Stream()` returns the `*sse.Stream`, for comments, the retry delay,
+  `LastEventID` and the stream's context.
+- `WithSSEConfig(sse.Config{...})` sets the stream's retry delay, heartbeat,
+  write timeout, `OnClose` and the rest; `TypedSSE` sets its `Handler`.
+- The `200` is documented as `text/event-stream` whose items are one of the
+  events: an object with the event name (`event`, an `enum` of one), the schema
+  of its data (`data`, a component for a struct), `id` and `retry`. OpenAPI 3.2
+  writes it as `itemSchema`, earlier versions as an array of those items, as for
+  any [streaming response](#streaming-responses-openapi-32). One event needs no
+  `oneOf`.
+
+`TypedSSE` takes `WithMiddleware`, `WithStrict`, `WithRequestTransform`,
+`WithErrors` and `WithErrorsFrom`. It panics on `WithStatus`, `WithProduces`,
+`WithResponseTransform` or `WithStrictBody`, which shape a response or a body,
+on no events, on an empty event name or one with a line break, on a nil value,
+and on two events of the same type, as a sent value could not name its event.
 
 ### Problem details (RFC 9457)
 

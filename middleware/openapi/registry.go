@@ -79,6 +79,9 @@ func (reg *schemaRegistry) resolve(schema any) map[string]any {
 	if schema == nil {
 		return nil
 	}
+	if models, ok := schema.(modelSchema); ok {
+		return schemaMap(schemaValue(map[string]any(models), nil, reg))
+	}
 	if value, ok := schemautil.AsMap(schema); ok {
 		if len(value) == 0 {
 			return nil
@@ -87,6 +90,15 @@ func (reg *schemaRegistry) resolve(schema any) map[string]any {
 	}
 	return typeSchema(reflect.TypeOf(schema), nil, reg)
 }
+
+// modelSchema is a schema built by the middleware whose schema positions may hold Go models (values or
+// reflect.Types), which are replaced by their types' schemas when the document is built, as in the schema of a
+// SchemaProvider.
+type modelSchema map[string]any
+
+// typeModel stands for a Go type in a modelSchema. Unlike a reflect.Type, which the deep copy of a documented
+// schema would rebuild field by field, a struct with an unexported field is copied as it is.
+type typeModel struct{ t reflect.Type }
 
 // itemSchemas reports whether the document may carry itemSchema in a media type.
 func (reg *schemaRegistry) itemSchemas() bool {
@@ -511,6 +523,8 @@ func schemaValue(v any, visited map[reflect.Type]bool, reg *schemaRegistry) any 
 		return value
 	case reflect.Type:
 		return typeSchemaOrAny(value, visited, reg)
+	case typeModel:
+		return typeSchemaOrAny(value.t, visited, reg)
 	}
 	if object, ok := schemautil.AsMap(v); ok {
 		return resolveSchemaModels(object, visited, reg)

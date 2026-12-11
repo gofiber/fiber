@@ -81,8 +81,8 @@ var boundKeywords = map[string][2]string{
 	schemaTypeString:  {"minLength", "maxLength"},
 	schemaTypeArray:   {"minItems", "maxItems"},
 	schemaTypeObject:  {"minProperties", "maxProperties"},
-	schemaTypeInteger: {"minimum", "maximum"},
-	schemaTypeNumber:  {"minimum", "maximum"},
+	schemaTypeInteger: {schemaKeyMinimum, schemaKeyMaximum},
+	schemaTypeNumber:  {schemaKeyMinimum, schemaKeyMaximum},
 }
 
 // SchemaOf generates an OpenAPI JSON Schema from a Go value by reflection.
@@ -771,7 +771,7 @@ func (t *validateTarget) apply(key, value string) {
 		}
 	case "port":
 		if t.schema[schemaKeyType] == schemaTypeInteger {
-			t.schema["minimum"], t.schema["maximum"] = 1, 65535
+			t.schema[schemaKeyMinimum], t.schema[schemaKeyMaximum] = 1, 65535
 		}
 	case "startswith":
 		t.pattern("^" + regexp.QuoteMeta(value))

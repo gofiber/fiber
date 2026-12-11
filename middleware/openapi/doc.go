@@ -242,6 +242,9 @@ func hasSchema(schema any) bool {
 
 // copySchema detaches a schema from its caller; a Go model struct is kept as it is, since only its type is read.
 func copySchema(schema any) any {
+	if models, ok := schema.(modelSchema); ok {
+		return modelSchema(deepcopy.Map(models)) // keeps the type, which tells the builder to resolve its models
+	}
 	if value, ok := schemautil.AsMap(schema); ok {
 		if len(value) == 0 {
 			return nil

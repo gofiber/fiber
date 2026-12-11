@@ -13,6 +13,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/binder"
+	"github.com/gofiber/fiber/v3/middleware/sse"
 	"github.com/gofiber/utils/v2"
 	utilsstrings "github.com/gofiber/utils/v2/strings"
 )
@@ -44,6 +45,7 @@ type TypedOption func(*typedConfig)
 type typedConfig struct {
 	requestTransform  any
 	responseTransform any
+	sse               *sse.Config
 	middleware        []any
 	produces          []string
 	errors            []ErrorDoc
@@ -394,6 +396,21 @@ func (e *typedEncoder) encode(c fiber.Ctx, res any) error {
 // documentTyped documents a route from its request and response types; consumes, when set, are the media types
 // of the request body, which are otherwise picked from its tags.
 func documentTyped(route *RouteDoc, method string, req, res reflect.Type, statuses []int, produces, consumes []string) {
+	documentTypedRequest(route, method, req, consumes)
+	if res == reflect.TypeFor[Empty]() {
+		for _, status := range statuses {
+			route.Response(status, "")
+		}
+		return
+	}
+	model := reflect.New(derefType(res)).Interface()
+	for _, status := range statuses {
+		route.Returns(status, model, produces...)
+	}
+}
+
+// documentTypedRequest documents the parameters and the body of a typed route's request type.
+func documentTypedRequest(route *RouteDoc, method string, req reflect.Type, consumes []string) {
 	if reqType := derefType(req); reqType.Kind() == reflect.Struct {
 		model := reflect.New(reqType).Interface()
 		for _, location := range [...]ParamLocation{ParamInPath, ParamInQuery, ParamInHeader, ParamInCookie} {
@@ -411,16 +428,6 @@ func documentTyped(route *RouteDoc, method string, req, res reflect.Type, status
 			}
 			route.Accepts(model, consumes...)
 		}
-	}
-	if res == reflect.TypeFor[Empty]() {
-		for _, status := range statuses {
-			route.Response(status, "")
-		}
-		return
-	}
-	model := reflect.New(derefType(res)).Interface()
-	for _, status := range statuses {
-		route.Returns(status, model, produces...)
 	}
 }
 
