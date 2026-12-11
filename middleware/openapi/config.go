@@ -720,6 +720,9 @@ func validateDocParameters(field string, params []RouteParameter) {
 		if location := params[i].In.Normalize(); location != "" && !validParamLocation(location, true) {
 			panic("openapi: " + param + ".In is not a parameter location: " + strconv.Quote(string(params[i].In)))
 		}
+		if location := effectiveLocation(params[i].In); !validParamStyle(location, params[i].Style) {
+			panic("openapi: " + param + ".Style " + strconv.Quote(params[i].Style) + " is not allowed for a " + string(location) + " parameter")
+		}
 	}
 }
 

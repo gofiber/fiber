@@ -308,6 +308,9 @@ func docAddParameter(param RouteParameter) func(op *Operation) {
 		panic("AddParameter: invalid parameter location: " + string(param.In))
 	}
 	param.In = location
+	if !validParamStyle(location, param.Style) {
+		panic("AddParameter: style " + strconv.Quote(param.Style) + " is not allowed for a " + string(location) + " parameter: " + param.Name)
+	}
 
 	injectType := false
 	switch {
@@ -660,6 +663,20 @@ func docReturns(status int, model any, mediaTypes ...string) func(op *Operation)
 }
 
 // validParamLocation reports whether the normalized location is one a parameter may have; models cannot use "querystring".
+// parameterStyles are the styles OpenAPI allows a parameter of each location (Parameter Object, style values). A
+// querystring parameter is described by its content, and takes none.
+var parameterStyles = map[ParamLocation][]string{
+	ParamInPath:   {"matrix", "label", "simple"},
+	ParamInQuery:  {"form", "spaceDelimited", "pipeDelimited", "deepObject"},
+	ParamInHeader: {"simple"},
+	ParamInCookie: {"form"},
+}
+
+// validParamStyle reports whether a parameter of location may have style; no style is always valid.
+func validParamStyle(location ParamLocation, style string) bool {
+	return style == "" || slices.Contains(parameterStyles[location], style)
+}
+
 func validParamLocation(location ParamLocation, querystring bool) bool {
 	switch location {
 	case ParamInPath, ParamInQuery, ParamInHeader, ParamInCookie:

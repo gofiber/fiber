@@ -681,6 +681,8 @@ func Test_OpenAPI_NewValidatesDocumentedResponsesAndParameters(t *testing.T) {
 		{"openapi: Middleware[0].Responses has an invalid status code: -1", Config{Middleware: []MiddlewareDoc{{Handler: handler, Responses: map[int]RouteResponse{-1: {}}}}}},
 		{"openapi: Middleware[0].Parameters[0].Name is required", Config{Middleware: []MiddlewareDoc{{Handler: handler, Parameters: []RouteParameter{{}}}}}},
 		{`openapi: Middleware[0].Parameters[0].In is not a parameter location: "nowhere"`, Config{Middleware: []MiddlewareDoc{{Handler: handler, Parameters: []RouteParameter{{Name: "x", In: "nowhere"}}}}}},
+		{`openapi: Defaults[0].Parameters[0].Style "invalid" is not allowed for a query parameter`, Config{Defaults: []Defaults{{Parameters: []RouteParameter{{Name: "q", Style: "invalid"}}}}}},
+		{`openapi: PathItems["/a"].Parameters[0].Style "form" is not allowed for a header parameter`, Config{PathItems: map[string]PathItem{"/a": {Parameters: []RouteParameter{{Name: "X-A", In: ParamInHeader, Style: "form"}}}}}},
 	} {
 		require.PanicsWithValue(t, tc.want, func() { New(tc.cfg) })
 	}

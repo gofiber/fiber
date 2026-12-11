@@ -885,3 +885,21 @@ func Test_OpenAPI_ErrorsFromAValidatorErrorFollowTheErrorHandler(t *testing.T) {
 		require.Contains(t, responses, status, "ProblemDetails=%v", problemDetails)
 	}
 }
+
+func Test_AddParameter_RejectsAStyleTheLocationDoesNotHave(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	route := Doc(app.Get("/items/:id", omOK))
+	require.PanicsWithValue(t, `AddParameter: style "invalid" is not allowed for a query parameter: q`,
+		func() { route.AddParameter(RouteParameter{Name: "q", In: ParamInQuery, Style: "invalid"}) })
+	require.PanicsWithValue(t, `AddParameter: style "deepObject" is not allowed for a path parameter: id`,
+		func() { route.AddParameter(RouteParameter{Name: "id", In: ParamInPath, Style: "deepObject"}) })
+	require.PanicsWithValue(t, `AddParameter: style "form" is not allowed for a querystring parameter: raw`,
+		func() { route.AddParameter(RouteParameter{Name: "raw", In: ParamInQuerystring, Style: "form"}) })
+	require.NotPanics(t, func() {
+		route.AddParameter(RouteParameter{Name: "filter", In: ParamInQuery, Style: "deepObject"}).
+			AddParameter(RouteParameter{Name: "id", In: ParamInPath, Style: "label"}).
+			AddParameter(RouteParameter{Name: "X-Trace", In: ParamInHeader, Style: "simple"}).
+			AddParameter(RouteParameter{Name: "session", In: ParamInCookie, Style: "form"})
+	})
+}

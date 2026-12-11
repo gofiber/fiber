@@ -477,6 +477,12 @@ openapi.Doc(app.Get("/items", listItems)).
     })
 ```
 
+`Style` must be one OpenAPI allows for the location: `matrix`, `label` or `simple`
+for `path`; `form`, `spaceDelimited`, `pipeDelimited` or `deepObject` for
+`query`; `simple` for `header`; `form` for `cookie`; and none for `querystring`,
+which its `Content` describes. Another one panics, in `AddParameter` and in the
+parameters of `Defaults`, `PathItems` and `Middleware`.
+
 ### Path parameter constraints
 
 Path parameters are derived from the route pattern, and a
@@ -1405,7 +1411,7 @@ than a malformed spec served in production:
 | Helper | Panics when |
 |:-------|:------------|
 | `Consumes`, `Produces`, `RequestBody*`, `Response*`, `RequestBodyContent`, `ResponseContent` | a media type is not a parseable `type/subtype` |
-| `Parameter*`, `AddParameter` | the name is empty, `In` is not `path`/`query`/`header`/`cookie`/`querystring`, or `Content` holds more than one media type |
+| `Parameter*`, `AddParameter` | the name is empty, `In` is not `path`/`query`/`header`/`cookie`/`querystring`, `Style` is not one the location allows, or `Content` holds more than one media type |
 | `Response*`, `ResponseHeader`, `ResponseLink`, `ResponseContent` | the status is outside 100–599 (`0` is allowed and means `default`) |
 | `ResponseHeader`, `ResponseLink` | the header or link name is empty |
 | `RequestBodyContent`, `ResponseContent` | two media types are the same once trimmed (`"application/json"` and `" application/json"`) |
