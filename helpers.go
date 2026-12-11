@@ -1072,10 +1072,14 @@ func (c *testConn) Close() error {
 }
 
 // LocalAddr implements net.Conn and returns a placeholder address.
-func (*testConn) LocalAddr() net.Addr { return &net.TCPAddr{Port: 0, Zone: "", IP: net.IPv4zero} }
+func (*testConn) LocalAddr() net.Addr { return testConnAddr }
 
 // RemoteAddr implements net.Conn and returns a placeholder address.
-func (*testConn) RemoteAddr() net.Addr { return &net.TCPAddr{Port: 0, Zone: "", IP: net.IPv4zero} }
+func (*testConn) RemoteAddr() net.Addr { return testConnAddr }
+
+// testConnAddr is the address both ends of a connection Test or Benchmark serves report.
+// It is shared, so asking for it allocates nothing; nothing may change it.
+var testConnAddr net.Addr = &net.TCPAddr{Port: 0, Zone: "", IP: net.IPv4zero}
 
 // SetDeadline implements net.Conn but is a no-op for the in-memory connection.
 func (*testConn) SetDeadline(_ time.Time) error { return nil }
@@ -1086,10 +1090,10 @@ func (*testConn) SetReadDeadline(_ time.Time) error { return nil }
 // SetWriteDeadline implements net.Conn but is a no-op for the in-memory connection.
 func (*testConn) SetWriteDeadline(_ time.Time) error { return nil }
 
-// testTLSConn is the testConn Test serves a request with a TLS state on;
+// testTLSConn is the connection Test and Benchmark serve a request with a TLS state on;
 // fasthttp detects TLS by its Handshake and ConnectionState methods.
 type testTLSConn struct {
-	*testConn
+	net.Conn
 	state tls.ConnectionState
 }
 
