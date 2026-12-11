@@ -1584,10 +1584,10 @@ func (app *App) runShutdown(ctx context.Context) error {
 }
 
 // ShutdownSignal returns a channel that is closed while a shutdown of the app runs, from the
-// end of its OnPreShutdown hooks until it returns, also one that gave up waiting. Once every
-// shutdown has returned, the next call returns a new, open channel. A handler that blocks can
-// watch it to return, as the shutdown waits for every connection. A shutdown of the server
-// alone, such as app.Server().Shutdown(), does not close it.
+// end of its OnPreShutdown hooks until the server has shut down or the shutdown gave up waiting,
+// before its OnPostShutdown hooks. Once no shutdown is in that span, the next call returns a new,
+// open channel. A handler that blocks can watch it to return, as the shutdown waits for every
+// connection. A shutdown of the server alone, such as app.Server().Shutdown(), does not close it.
 func (app *App) ShutdownSignal() <-chan struct{} {
 	return app.shutdowns.wait()
 }

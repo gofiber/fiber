@@ -1148,7 +1148,7 @@ func Test_SSE_ClientThatLeavesIsNoWriteTimeout(t *testing.T) {
 
 // Shutdown waits for every connection, so an open stream must end for it to finish: a handler
 // that waits for its next event learns of the shutdown from Done. The stream of a mounted app
-// ends with the shutdown of the app that serves it, whose hooks tell the middleware.
+// ends with the shutdown of the app that serves it.
 func Test_SSE_ShutdownEndsTheStream(t *testing.T) {
 	t.Parallel()
 	for name, mounted := range map[string]bool{"app": false, "mounted app": true} {
@@ -1278,8 +1278,7 @@ func Test_SSE_ShutdownSignalOutlastsAShutdownThatGaveUp(t *testing.T) {
 // A stream that starts while its app shuts down has ended when Handler runs, after the bytes
 // that open it, so a client that connects then still learns the retry delay. Its request
 // reaches the middleware once the server's own signal has closed, which the middleware cannot
-// tell from one a shutdown that gave up left closed, so only the app's signal ends it; it is
-// the app's first stream as well.
+// tell from one a shutdown that gave up left closed, so only the app's signal ends it.
 func Test_SSE_StreamStartedDuringShutdownEndsAtOnce(t *testing.T) {
 	t.Parallel()
 	atStart, closeErr := make(chan error, 1), make(chan error, 1)
@@ -1344,14 +1343,15 @@ func Test_SSE_PreShutdownHookWritesToAnOpenStream(t *testing.T) {
 
 // A stream that starts while a shutdown runs its pre-shutdown hooks stays open through them
 // and ends with the shutdown all the same.
-func Test_SSE_FirstStreamDuringAShutdownEnds(t *testing.T) {
+func Test_SSE_StreamStartedInAPreShutdownHookEnds(t *testing.T) {
 	t.Parallel()
-	closeErr := make(chan error, 1)
+	atStart, closeErr := make(chan error, 1), make(chan error, 1)
 	app := fiber.New()
 	app.Get("/events", New(Config{
 		// Ends the stream once the client is gone, also when the shutdown does not.
 		HeartbeatInterval: 50 * time.Millisecond,
 		Handler: func(_ fiber.Ctx, stream *Stream) error {
+			atStart <- stream.Err()
 			<-stream.Done()
 			return stream.Err()
 		},
@@ -1361,6 +1361,7 @@ func Test_SSE_FirstStreamDuringAShutdownEnds(t *testing.T) {
 	ln := apptest.Serve(t, app, fiber.ListenConfig{DisableStartupMessage: true})
 	app.Hooks().OnPreShutdown(func() error {
 		sseTestGet(t, ln)
+		require.NoError(t, apptest.Recv(t, atStart, time.Second, "Handler did not run"))
 		return nil
 	})
 	require.NoError(t, app.ShutdownWithTimeout(5*time.Second), "the shutdown waited for the stream")

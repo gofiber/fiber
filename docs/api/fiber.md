@@ -444,7 +444,7 @@ With prefork enabled, `Shutdown*` and `GracefulContext` act only on the process 
 
 ### ShutdownSignal
 
-`ShutdownSignal` returns a channel that is closed while a shutdown of the app runs: from the end of its `OnPreShutdown` hooks until `Shutdown*` returns, also when it gave up waiting. A handler that blocks, such as one that streams, can watch it to return in time, as the shutdown waits for every connection. Once every running shutdown has returned, the next call returns a new, open channel, so take it for each request. A shutdown of the server alone, such as `app.Server().Shutdown()`, does not close it.
+`ShutdownSignal` returns a channel that is closed while a shutdown of the app runs: from the end of its `OnPreShutdown` hooks until the server has shut down or the shutdown gave up waiting, before its `OnPostShutdown` hooks. A handler that blocks, such as one that streams, can watch it to return in time, as the shutdown waits for every connection. Once no shutdown is in that span, the next call returns a new, open channel, so take it for each request. A shutdown of the server alone, such as `app.Server().Shutdown()`, does not close it.
 
 ```go title="Signature"
 func (app *App) ShutdownSignal() <-chan struct{}

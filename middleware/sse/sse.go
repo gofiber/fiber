@@ -29,7 +29,7 @@ var errStreamClosed = errors.New("sse: stream closed")
 var ErrWriteTimeout = errors.New("sse: write timed out")
 
 // ErrShutdown ends a stream that is open when its app or server shuts down, or that starts
-// while one does, unless Config.KeepOpenOnShutdown is set.
+// while the app does, unless Config.KeepOpenOnShutdown is set.
 var ErrShutdown = errors.New("sse: server is shutting down")
 
 // streamBody starts Handler on the first Read, once the middleware chain has returned. Close waits
@@ -365,7 +365,7 @@ func (s *Stream) abort() {
 // watchShutdown ends the stream with ErrShutdown once its app begins to shut down, which
 // closes app, or its server does, which closes server, so that a handler that watches Done
 // returns and the shutdown, which waits for every connection, can finish. A stream that
-// starts while a shutdown runs ends before Handler runs.
+// starts while app is closed ends before Handler runs.
 func (s *Stream) watchShutdown(app, server <-chan struct{}) {
 	if isClosed(app) || isClosed(server) {
 		s.end(ErrShutdown)
