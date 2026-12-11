@@ -7,15 +7,18 @@ import (
 	"cmp"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -44,7 +47,12 @@ const (
 	expectedRemoteAddr = "1.2.3.4:6789"
 )
 
-// adaptorTestServe sends req through h and returns what the handler recorded.
+// discardLogger is a fasthttp logger that drops what it is given.
+type discardLogger struct{}
+
+// Printf drops the message.
+func (discardLogger) Printf(string, ...any) {}
+
 func adaptorTestServe(h http.Handler, req *http.Request) *httptest.ResponseRecorder {
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -131,7 +139,7 @@ func Test_HTTPHandler(t *testing.T) {
 			remoteAddr, err := net.ResolveTCPAddr("tcp", expectedRemoteAddr)
 			require.NoError(t, err)
 
-			fctx.Init(&req, remoteAddr, &disableLogger{})
+			fctx.Init(&req, remoteAddr, discardLogger{})
 			ctx := apptest.CtxFor(t, fiber.New(), &fctx)
 
 			err = fiberH(ctx)
@@ -567,6 +575,84 @@ func Test_FiberHandler_BodyLimit(t *testing.T) {
 			}
 
 			require.Equal(t, tt.status, adaptorTestServe(handlerFunc, req).Code)
+		})
+	}
+}
+
+// Test_FiberApp_DeclaredBodyLength pins that the length a request declares is a hint to the bridge and no more: a
+// handler in front may have replaced the body and left the length, in the ContentLength of the request and in its
+// header, as one that decompresses does. The handler gets the body as it is, with the Content-Length of that body, as
+// does a net/http handler the app adapts, and the body limit holds for the bytes that are there.
+func Test_FiberApp_DeclaredBodyLength(t *testing.T) {
+	t.Parallel()
+	const limit = 256 << 10
+	app := fiber.New(fiber.Config{BodyLimit: limit})
+	app.Post("/", func(c fiber.Ctx) error {
+		c.Set("X-Length", strconv.Itoa(c.Request().Header.ContentLength()))
+		return c.Send(c.BodyRaw())
+	})
+	app.Post("/adapted", HTTPHandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Length", strconv.FormatInt(r.ContentLength, 10))
+		io.Copy(w, r.Body) //nolint:errcheck // not needed
+	}))
+	handler := FiberApp(app)
+	for name, tc := range map[string]struct {
+		size     int   // of the body
+		declared int64 // the Content-Length of the request
+		status   int
+	}{
+		"as declared":                      {size: 100, declared: 100, status: fiber.StatusOK},
+		"as declared, past the first read": {size: 200 << 10, declared: 200 << 10, status: fiber.StatusOK},
+		"longer than declared":             {size: 200 << 10, declared: 10, status: fiber.StatusOK},
+		"shorter than declared":            {size: 10, declared: 200 << 10, status: fiber.StatusOK},
+		"empty":                            {size: 0, declared: 100, status: fiber.StatusOK},
+		"at the limit":                     {size: limit, declared: limit, status: fiber.StatusOK},
+		"over the limit, declared within":  {size: limit + 1, declared: 100, status: fiber.StatusRequestEntityTooLarge},
+		"declared over the limit":          {size: 10, declared: limit + 1, status: fiber.StatusRequestEntityTooLarge},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			body := bytes.Repeat([]byte(name), tc.size/len(name)+1)[:tc.size]
+			// More than once: a request reads into the buffer one before it left in the pool.
+			for i := range 4 {
+				req := httptest.NewRequest(http.MethodPost, []string{"/", "/adapted"}[i%2], bytes.NewReader(body))
+				req.ContentLength = tc.declared
+				req.Header.Set(fiber.HeaderContentLength, strconv.FormatInt(tc.declared, 10)) // as net/http's server leaves it
+				w := adaptorTestServe(handler, req)
+				require.Equal(t, tc.status, w.Code)
+				if tc.status == fiber.StatusOK {
+					require.Equal(t, strconv.Itoa(tc.size), w.Header().Get("X-Length"))
+					require.True(t, bytes.Equal(body, w.Body.Bytes()), "the handler got the body as it was sent")
+				}
+			}
+		})
+	}
+}
+
+// Test_FiberApp_UploadBehindServer pins that the bodies net/http's own servers hand a handler arrive whole: that of
+// HTTP/1.1 ends together with its last bytes, that of HTTP/2 in a read of its own.
+func Test_FiberApp_UploadBehindServer(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Post("/", func(c fiber.Ctx) error {
+		c.Set("X-Protocol", c.Protocol())
+		return c.Send(c.BodyRaw())
+	})
+	for protocol, http2 := range map[string]bool{"HTTP/1.1": false, "HTTP/2": true} {
+		t.Run(protocol, func(t *testing.T) {
+			t.Parallel()
+			srv := httptest.NewUnstartedServer(FiberApp(app))
+			srv.EnableHTTP2 = http2
+			srv.StartTLS()
+			t.Cleanup(srv.Close)
+			for _, size := range []int{1, 4096, 32 << 10, 32<<10 + 1, 300 << 10} {
+				body := bytes.Repeat([]byte("upload"), size/6+1)[:size]
+				resp, err := srv.Client().Post(srv.URL, fiber.MIMEOctetStream, bytes.NewReader(body))
+				require.NoError(t, err)
+				require.Equal(t, fiber.StatusOK, resp.StatusCode)
+				require.Equal(t, protocol, resp.Header.Get("X-Protocol"))
+				require.True(t, bytes.Equal(body, apptest.BodyBytes(t, resp)), "a body of %d bytes arrived whole", size)
+			}
 		})
 	}
 }
@@ -1839,6 +1925,319 @@ func Test_resolveRemoteAddr_FastPath(t *testing.T) {
 	})
 }
 
+// Test_appendReceived pins the block appendReceived builds: a line for each value of the field, and none for a field
+// one of whose values holds a CR or an LF, wherever it is in the value, since such a line would not read back as stored.
+func Test_appendReceived(t *testing.T) {
+	t.Parallel()
+	long := strings.Repeat("a", 70)
+	for name, tc := range map[string]struct {
+		want string
+		vals []string
+	}{
+		"no value":                {},
+		"one value":               {vals: []string{"a"}, want: "X-A: a\r\n"},
+		"an empty value":          {vals: []string{""}, want: "X-A: \r\n"},
+		"two values":              {vals: []string{"a", "b"}, want: "X-A: a\r\nX-A: b\r\n"},
+		"a long value":            {vals: []string{long}, want: "X-A: " + long + "\r\n"},
+		"an LF":                   {vals: []string{"a\nb"}},
+		"a CR":                    {vals: []string{"a\rb"}},
+		"an LF first":             {vals: []string{"\na"}},
+		"a CR last":               {vals: []string{"a\r"}},
+		"an LF far into a value":  {vals: []string{long + "\n" + long}},
+		"a CR far into a value":   {vals: []string{long + "\r" + long}},
+		"a CR in the last value":  {vals: []string{"a", "b", "c\r"}},
+		"an LF in the first of 2": {vals: []string{"a\n", "b"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, "Host: x\r\n"+tc.want, string(appendReceived([]byte("Host: x\r\n"), "X-A", tc.vals)))
+		})
+	}
+}
+
+// strictReader is a request body that fails its test when Read is handed an empty slice, which a reader may answer
+// with no bytes and no error for good. It counts the bytes it gave out.
+type strictReader struct {
+	t    *testing.T
+	r    io.Reader
+	read int
+}
+
+func (s *strictReader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		s.t.Error("Read was handed an empty slice")
+		return 0, io.ErrNoProgress
+	}
+	n, err := s.r.Read(p)
+	s.read += n
+	return n, err //nolint:wrapcheck // the reader's own error is what the test compares
+}
+
+// stallingReader answers every other Read with no bytes and no error, as a reader may.
+type stallingReader struct {
+	r     io.Reader
+	stall bool
+}
+
+func (s *stallingReader) Read(p []byte) (int, error) {
+	if s.stall = !s.stall; s.stall {
+		return 0, nil
+	}
+	return s.r.Read(p) //nolint:wrapcheck // the reader's own error is what the test compares
+}
+
+// Test_readDeclared pins how a body that declares its length is read: whole, whatever the length it declared and
+// however its reader hands it out, into a buffer of the declared length that grows with the bytes that arrive, and
+// no further than the limit.
+func Test_readDeclared(t *testing.T) {
+	t.Parallel()
+	const mib = 1 << 20
+	errBroken := errors.New("broken")
+	errWrappedEOF := fmt.Errorf("cut off: %w", io.EOF)
+	plain := func(r io.Reader) io.Reader { return r }
+	failing := func(err error) func(io.Reader) io.Reader {
+		return func(io.Reader) io.Reader { return iotest.ErrReader(err) }
+	}
+	for name, tc := range map[string]struct {
+		wrap     func(io.Reader) io.Reader // how the reader hands the body out, plain when nil
+		wantErr  error
+		pooled   []byte // the buffer the request's body holds before
+		size     int    // of the body
+		declared int64
+		limit    int64 // the most to read: the body limit and a byte, 2 MiB when 0
+		wantRead int   // bytes read, size when 0
+		wantCap  int   // capacity of the buffer after, not checked when 0
+	}{
+		"as declared":                    {size: 10, declared: 10, wantCap: 10},
+		"as declared, a byte at a time":  {size: 300, declared: 300, wrap: iotest.OneByteReader, wantCap: 300},
+		"as declared, by halves":         {size: 300, declared: 300, wrap: iotest.HalfReader, wantCap: 300},
+		"as declared, end with the data": {size: 300, declared: 300, wrap: iotest.DataErrReader, wantCap: 300},
+		"as declared, with empty reads": {
+			size: 300, declared: 300, wantCap: 300,
+			wrap: func(r io.Reader) io.Reader { return &stallingReader{r: r} },
+		},
+		"as declared, past the copy buffer": {size: bufferSize + 1, declared: bufferSize + 1, wantCap: bufferSize + 1},
+		"as declared, a megabyte and a bit": {size: mib + 3, declared: mib + 3, wantCap: mib + 3},
+		"as declared, in a larger buffer":   {size: 100, declared: 100, pooled: make([]byte, 0, 4096), wantCap: 4096},
+		"as declared, in a used buffer": {
+			size: 100, declared: 100, pooled: bytes.Repeat([]byte("old"), 100)[:300:300], wantCap: 300,
+		},
+		"as declared, in a smaller buffer":   {size: 100, declared: 100, pooled: make([]byte, 0, 99), wantCap: 100},
+		"as declared, in a buffer that fits": {size: 100, declared: 100, pooled: make([]byte, 0, 100), wantCap: 100},
+		// The declared length is not allocated before the bytes are there.
+		"shorter than declared": {size: 10, declared: mib, wantCap: bufferSize},
+		"far shorter than declared": {
+			size: 3 * bufferSize, declared: 64 * mib, limit: 65 * mib, wantCap: 4 * bufferSize,
+		},
+		"empty":                       {size: 0, declared: 100, wantCap: 100},
+		"longer than declared":        {size: 100, declared: 10, wantCap: minBodyGrowth},
+		"far longer than declared":    {size: mib, declared: 1},
+		"a byte longer than declared": {size: 4097, declared: 4096, wantCap: 8192},
+		// The body limit holds whatever was declared, and no byte past the one that tells is taken.
+		"at the limit":   {size: 60, declared: 60, limit: 61, wantCap: 60},
+		"over the limit": {size: 100, declared: 50, limit: 61, wantRead: 61},
+		"over the limit, a byte at a time": {
+			size: 100, declared: 50, limit: 61, wantRead: 61, wrap: iotest.OneByteReader,
+		},
+		"over the limit in a larger buffer": {
+			size: 100, declared: 50, limit: 61, wantRead: 61, pooled: make([]byte, 0, 4096),
+		},
+		"over the limit, as declared at first": {size: 100, declared: 60, limit: 61, wantRead: 61},
+		"over the limit past the copy buffer": {
+			size: 3 * bufferSize, declared: bufferSize, limit: 2*bufferSize + 1, wantRead: 2*bufferSize + 1,
+		},
+		"no limit": {size: 100, declared: 100, limit: math.MaxInt64, wantCap: 100},
+		// Only io.EOF itself ends a body, as for io.Copy: any other error, one that wraps it too, fails the read.
+		"a reader that fails": {
+			size: 100, declared: 100, wrap: iotest.TimeoutReader, wantErr: iotest.ErrTimeout, wantRead: -1,
+		},
+		"a reader that fails at once": {
+			size: 100, declared: 100, wrap: failing(errBroken), wantErr: errBroken, wantRead: -1,
+		},
+		"a body that is cut short": {
+			size: 100, declared: 100, wrap: failing(io.ErrUnexpectedEOF), wantErr: io.ErrUnexpectedEOF, wantRead: -1,
+		},
+		"a reader that ends with a wrapped EOF": {
+			size: 100, declared: 100, wrap: failing(errWrappedEOF), wantErr: errWrappedEOF, wantRead: -1,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			body := make([]byte, tc.size)
+			for i := range body {
+				body[i] = byte('a' + i%26)
+			}
+			if tc.wrap == nil {
+				tc.wrap = plain
+			}
+			if tc.limit == 0 {
+				tc.limit = 2*mib + 1
+			}
+			src := &strictReader{t: t, r: tc.wrap(bytes.NewReader(body))}
+			var req fasthttp.Request
+			req.SwapBody(tc.pooled)
+			var probe [1]byte
+
+			n, err := readDeclared(&req, src, probe[:], tc.declared, tc.limit)
+
+			require.ErrorIs(t, err, tc.wantErr)
+			got := req.Body()
+			require.Len(t, got, int(n), "the body the request holds is what was read")
+			require.Len(t, got, src.read, "every byte taken from the reader is in the body")
+			require.Equal(t, body[:len(got)], got)
+			switch {
+			case tc.wantRead < 0: // as far as the reader got
+			case tc.wantRead > 0:
+				require.Len(t, got, tc.wantRead)
+			default:
+				require.Len(t, got, tc.size)
+			}
+			if tc.wantCap > 0 {
+				require.Equal(t, tc.wantCap, cap(got))
+			}
+		})
+	}
+}
+
+// Test_growBody pins how the buffer of a declared body grows: by doubling, to the declared length exactly when that
+// is within reach, past it by doubling again for a body longer than declared, and never past the limit.
+func Test_growBody(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct{ size, declared, limit, want int64 }{
+		"doubles toward the declared length":    {size: 32 << 10, declared: 1 << 20, limit: 4 << 20, want: 64 << 10},
+		"stops at the declared length":          {size: 512 << 10, declared: 600_000, limit: 4 << 20, want: 600_000},
+		"doubles past the declared length":      {size: 600_000, declared: 600_000, limit: 4 << 20, want: 1_200_000},
+		"stops at the limit":                    {size: 1000, declared: 5000, limit: 1500, want: 1500},
+		"stops at the limit past the declared":  {size: 1000, declared: 1000, limit: 1001, want: 1001},
+		"grows a small buffer by a useful size": {size: 2, declared: 2, limit: 4 << 20, want: minBodyGrowth},
+		"grows an empty buffer":                 {size: 0, declared: 0, limit: 4 << 20, want: minBodyGrowth},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			buf := bytes.Repeat([]byte("x"), int(tc.size))
+			grown := growBody(buf, tc.declared, tc.limit)
+			require.Equal(t, buf, grown)
+			require.Equal(t, int(tc.want), cap(grown))
+		})
+	}
+}
+
+// Benchmark_readDeclared reads a body that declares its length into a request: "grown" into one that holds no buffer,
+// so the buffer grows to the declared length, and "pooled" into the buffer the request before left. Serve reads into
+// either, depending on the sizes fasthttp's pool of body buffers has seen, so a benchmark through it measures both.
+func Benchmark_readDeclared(b *testing.B) {
+	for _, size := range []int{64 << 10, 1 << 20} {
+		for _, mode := range []string{"grown", "pooled"} {
+			b.Run(strconv.Itoa(size>>10)+"KiB/"+mode, func(b *testing.B) {
+				payload := make([]byte, size)
+				body := bytes.NewReader(payload)
+				var (
+					req   fasthttp.Request
+					probe [1]byte
+				)
+				b.SetBytes(int64(size))
+				b.ReportAllocs()
+				for b.Loop() {
+					body.Reset(payload)
+					if mode == "grown" {
+						req.SwapBody(nil)
+					}
+					n, err := readDeclared(&req, body, probe[:], int64(size), int64(size)+1)
+					if err != nil || n != int64(size) {
+						b.Fatalf("read %d bytes: %v", n, err)
+					}
+				}
+			})
+		}
+	}
+}
+
+// resetValue is a request value that notes that it was closed, and what its request still held then.
+type resetValue struct {
+	fctx                          *fasthttp.RequestCtx
+	closed, sawResponse, sawState bool
+}
+
+func (v *resetValue) Close() error {
+	v.closed = true
+	v.sawResponse = string(v.fctx.Response.Body()) == "response"
+	state := v.fctx.TLSConnectionState()
+	v.sawState = state != nil && state.ServerName == "example.com"
+	return nil
+}
+
+// Test_pooledCtx_reset pins what is left of a request on the context that goes back to the pool: nothing. Its values
+// are closed while its response and the state of its connection are still there, and then its bodies, its headers,
+// its addresses and that state are let go of.
+func Test_pooledCtx_reset(t *testing.T) {
+	t.Parallel()
+	for name, overTLS := range map[string]bool{"plain": false, "over TLS": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			p := new(pooledCtx)
+			noop, conn := &p.conn, net.Conn(&p.conn)
+			if overTLS {
+				noop, conn = &p.tlsConn.noopConn, &p.tlsConn
+				p.tlsConn.state.ServerName = "example.com"
+				p.tlsConn.state.PeerCertificates = []*x509.Certificate{{}}
+			}
+			remote := &net.TCPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 1234}
+			local := &net.TCPAddr{IP: net.IPv4(192, 0, 2, 2), Port: 80}
+			noop.reset(remote, local)
+			require.Equal(t, local, conn.LocalAddr())
+			p.fctx.Init2(conn, disabledLogger, true)
+			value := &resetValue{fctx: &p.fctx}
+			p.fctx.SetUserValue("value", value)
+			p.fctx.Request.SetBodyString("request")
+			p.fctx.Request.Header.Set("X-Request", "1")
+			p.fctx.Response.SetBodyString("response")
+			p.fctx.Response.Header.Set("X-Response", "1")
+
+			p.reset()
+
+			require.True(t, value.closed)
+			require.True(t, value.sawResponse, "the response was reset before the values of its request were closed")
+			require.Equal(t, overTLS, value.sawState)
+			require.Nil(t, p.fctx.UserValue("value"))
+			require.Empty(t, p.fctx.Request.Body())
+			require.Zero(t, p.fctx.Request.Header.Len())
+			require.Empty(t, p.fctx.Response.Body())
+			require.Empty(t, p.fctx.Response.Header.Peek("X-Response"))
+			require.Nil(t, noop.remoteAddr)
+			require.Nil(t, noop.localAddr)
+			require.Equal(t, &net.TCPAddr{}, conn.LocalAddr(), "without a local address, an empty one")
+			require.Equal(t, tls.ConnectionState{}, p.tlsConn.state)
+		})
+	}
+}
+
+// Test_copyResponseTrailers pins what the bridge hands net/http of the trailer fields of a response: each under
+// http.TrailerPrefix with its values, none for a field that was announced and never set, no header field, and in
+// strings of their own, since net/http writes them once the handler has returned and the response was reset.
+func Test_copyResponseTrailers(t *testing.T) {
+	t.Parallel()
+	var src fasthttp.ResponseHeader
+	require.NoError(t, src.SetTrailer("X-One, X-Two, X-Unset"))
+	src.Add("X-One", "1a")
+	src.Add("X-One", "1b")
+	src.Set("X-Two", "2")
+	src.Set("X-Header", "h")
+	want := http.Header{http.TrailerPrefix + "X-One": {"1a", "1b"}, http.TrailerPrefix + "X-Two": {"2"}}
+
+	dst := http.Header{}
+	copyResponseTrailers(dst, &src)
+	require.Equal(t, want, dst)
+
+	// What the next response writes into the buffers of this one is not in what was handed on.
+	src.Set("X-One", "zz")
+	src.Set("X-Two", "9")
+	src.Reset()
+	require.Equal(t, want, dst, "the values handed on are those of the response's buffers")
+
+	copyResponseTrailers(dst, &fasthttp.ResponseHeader{})
+	require.Equal(t, want, dst, "a response without trailer fields changes nothing")
+}
+
 // closedValue is a request value that implements io.Closer, as a value of an application or of a
 // middleware may: it notes whether the response of its request was still there when it was closed.
 type closedValue struct {
@@ -1852,32 +2251,364 @@ func (v *closedValue) Close() error {
 	return nil
 }
 
-// The pooled context of a request is reset for the next one request first, as fasthttp's server
-// resets it: its values are closed while the response is still that of their own request, so what a
-// value writes to the response as it is closed does not end up in the response of the next request.
+// The pooled context of a request is reset once the request is served, as fasthttp's server resets it, and its
+// request first. The values of a request are closed by then, not when the pool hands the context to another request,
+// if it ever does; and while the response is still that of their request, so that what a value writes to the
+// response as it is closed does not end up in the response of another request.
 func Test_FiberApp_ClosesRequestValuesBeforeTheResponseIsReset(t *testing.T) {
 	t.Parallel()
-	var value atomic.Pointer[closedValue]
-	app := fiber.New()
-	app.Get("/first", func(c fiber.Ctx) error {
-		value.Store(&closedValue{fctx: c.RequestCtx()})
-		c.Locals("value", value.Load())
-		c.Set("X-First", "1")
-		return c.SendString("first")
-	})
-	app.Get("/next", func(c fiber.Ctx) error { return c.SendString("next") })
-	h := FiberApp(app)
+	viaApp := func(h fiber.Handler) http.Handler {
+		app := fiber.New()
+		app.Get("/first", h)
+		return FiberApp(app)
+	}
+	viaHandler := func(h fiber.Handler) http.Handler { return FiberHandlerFunc(h) }
+	body := func(c fiber.Ctx) error { return c.SendString("first") }
+	stream := func(c fiber.Ctx) error {
+		return c.SendStreamWriter(func(w *bufio.Writer) {
+			w.WriteString("first") //nolint:errcheck // not needed
+		})
+	}
+	for name, tc := range map[string]struct {
+		serve   func(fiber.Handler) http.Handler
+		respond fiber.Handler
+	}{
+		"an app, a body":       {serve: viaApp, respond: body},
+		"an app, a stream":     {serve: viaApp, respond: stream},
+		"a handler, a body":    {serve: viaHandler, respond: body},
+		"a handler, a stream":  {serve: viaHandler, respond: stream},
+		"an app, an error":     {serve: viaApp, respond: func(fiber.Ctx) error { return fiber.ErrTeapot }},
+		"an app, no response":  {serve: viaApp, respond: func(fiber.Ctx) error { return nil }},
+		"a handler, a failure": {serve: viaHandler, respond: func(fiber.Ctx) error { return errors.New("failed") }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var value *closedValue
+			h := tc.serve(func(c fiber.Ctx) error {
+				value = &closedValue{fctx: c.RequestCtx()}
+				c.Locals("value", value)
+				c.Set("X-First", "1")
+				return tc.respond(c)
+			})
 
-	// The pool hands a request the context of the one before it, unless it dropped it: several rounds.
-	for range 100 {
-		adaptorTestServe(h, apptest.Req(http.MethodGet, "/first"))
-		adaptorTestServe(h, apptest.Req(http.MethodGet, "/next"))
-		if v := value.Load(); v.closed.Load() {
-			require.True(t, v.sawItsResp.Load(), "the response was reset before the values of its request were closed")
-			return
+			w := adaptorTestServe(h, apptest.Req(http.MethodGet, "/first"))
+
+			require.Equal(t, "1", w.Header().Get("X-First"))
+			require.True(t, value.closed.Load(), "the values of the request were still open when it was served")
+			require.True(t, value.sawItsResp.Load(), "the response was reset before the values of its request")
+		})
+	}
+}
+
+// Test_FiberHandler_ReleasesItsContext pins that the Fiber context a handler ran on goes back to its pool whether the
+// handler returns or panics. The bridge releases the context a handler returned with once the response was written
+// back, and is handed none by a handler that panics; a context that stays out is not reclaimed after a timeout either.
+func Test_FiberHandler_ReleasesItsContext(t *testing.T) {
+	t.Parallel()
+	for name, panics := range map[string]bool{"a handler that returns": false, "a handler that panics": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var ctx fiber.Ctx
+			h := FiberHandlerFunc(func(c fiber.Ctx) error {
+				ctx = c
+				if panics {
+					panic("handler panicked")
+				}
+				return c.SendString("ok")
+			})
+			serve := func() { h(httptest.NewRecorder(), apptest.Req(http.MethodGet, "/")) }
+
+			if panics {
+				require.PanicsWithValue(t, "handler panicked", serve)
+			} else {
+				serve()
+			}
+
+			require.Nil(t, ctx.RequestCtx(), "the context is still out of its pool")
+		})
+	}
+}
+
+// Test_FiberApp_AbortsAStreamThatFails pins that a response whose stream fails is not ended as a whole one: the bridge
+// ends the exchange as net/http's own reverse proxy does, and as Fiber's server does, which closes the connection
+// without the end of the body, so that the client does not take what it got for all there was.
+func Test_FiberApp_AbortsAStreamThatFails(t *testing.T) {
+	t.Parallel()
+	errBroken := errors.New("upstream broke")
+	newApp := func(closed *atomic.Bool) *fiber.App {
+		app := fiber.New()
+		app.Get("/", func(c fiber.Ctx) error {
+			stream := io.MultiReader(strings.NewReader("partial"), iotest.ErrReader(errBroken))
+			return c.SendStream(&closeTrackingReader{ReadCloser: io.NopCloser(stream), closed: closed})
+		})
+		return app
+	}
+
+	t.Run("outside a server", func(t *testing.T) {
+		t.Parallel()
+		closed := &atomic.Bool{}
+		rec := httptest.NewRecorder()
+		require.PanicsWithValue(t, http.ErrAbortHandler, func() {
+			FiberApp(newApp(closed))(rec, apptest.Req(http.MethodGet, "/"))
+		})
+		require.Equal(t, "partial", rec.Body.String())
+		require.True(t, closed.Load(), "the stream that failed was not closed")
+	})
+
+	t.Run("behind a server", func(t *testing.T) {
+		t.Parallel()
+		closed := &atomic.Bool{}
+		srv := httptest.NewServer(FiberApp(newApp(closed)))
+		defer srv.Close()
+		resp, err := srv.Client().Get(srv.URL)
+		require.NoError(t, err)
+		defer resp.Body.Close() //nolint:errcheck // not needed
+		// conventions:ignore body-read: the test asserts the read error
+		body, readErr := io.ReadAll(resp.Body)
+		require.ErrorIs(t, readErr, io.ErrUnexpectedEOF, "the response ended as if it were whole")
+		require.Equal(t, "partial", string(body))
+	})
+}
+
+// Test_FiberApp_ImmediateHeaderFlush pins that the bridge honors fasthttp's ImmediateHeaderFlush, as Fiber's server
+// does: the header goes out before the stream has its first byte, for a stream that waits for what the client does
+// once it has the header.
+func Test_FiberApp_ImmediateHeaderFlush(t *testing.T) {
+	t.Parallel()
+	for name, immediate := range map[string]bool{"asked for": true, "not asked for": false} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Get("/", func(c fiber.Ctx) error {
+				c.Response().ImmediateHeaderFlush = immediate
+				return c.SendStreamWriter(func(*bufio.Writer) {}) // a stream that ends without a byte
+			})
+			rec := httptest.NewRecorder()
+			FiberApp(app)(rec, apptest.Req(http.MethodGet, "/"))
+			require.Equal(t, fiber.StatusOK, rec.Code)
+			require.Equal(t, immediate, rec.Flushed)
+		})
+	}
+	// An app whose handler asks for the header to go out first, with a stream that notes when it is closed.
+	asking := func(closed *atomic.Bool) *fiber.App {
+		app := fiber.New()
+		app.Get("/", func(c fiber.Ctx) error {
+			c.Response().ImmediateHeaderFlush = true
+			return c.SendStream(&closeTrackingReader{ReadCloser: io.NopCloser(strings.NewReader("data")), closed: closed})
+		})
+		return app
+	}
+	t.Run("asked for, by a writer that cannot flush", func(t *testing.T) {
+		t.Parallel()
+		rec := httptest.NewRecorder()
+		FiberApp(asking(&atomic.Bool{}))(struct{ http.ResponseWriter }{rec}, apptest.Req(http.MethodGet, "/"))
+		require.Equal(t, "data", rec.Body.String(), "the stream is written without the flush")
+		require.False(t, rec.Flushed)
+	})
+	t.Run("asked for, by a writer whose flush fails", func(t *testing.T) {
+		t.Parallel()
+		closed := &atomic.Bool{}
+		w := &failingFlushWriter{}
+		FiberApp(asking(closed))(w, apptest.Req(http.MethodGet, "/"))
+		require.Empty(t, w.body, "the stream was read once the client was gone")
+		require.True(t, closed.Load(), "the stream was not closed")
+	})
+}
+
+// Test_FiberApp_LocalAddr pins that Fiber sees the address net/http's server took the connection on, where it saw
+// none, and still none for a request no server handed over.
+func Test_FiberApp_LocalAddr(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Get("/", func(c fiber.Ctx) error { return c.SendString(c.RequestCtx().LocalAddr().String()) })
+
+	srv := httptest.NewServer(FiberApp(app))
+	defer srv.Close()
+	resp, err := srv.Client().Get(srv.URL)
+	require.NoError(t, err)
+	require.Equal(t, srv.Listener.Addr().String(), apptest.Body(t, resp))
+
+	require.Equal(t, ":0", adaptorTestServe(FiberApp(app), apptest.Req(http.MethodGet, "/")).Body.String())
+}
+
+// trailerSettingReader is a response stream that sets a trailer field on its response as it reports its end, as a
+// handler that sums what it streams does. It sets it on the goroutine that reads the stream.
+type trailerSettingReader struct {
+	io.Reader
+	header     *fasthttp.ResponseHeader
+	key, value string
+}
+
+func (r *trailerSettingReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	if errors.Is(err, io.EOF) {
+		r.header.Set(r.key, r.value)
+	}
+	return n, err //nolint:wrapcheck // io.Reader passes io.EOF through as is
+}
+
+// Test_FiberApp_Trailers pins that the trailer fields of a response reach the client behind net/http as they do from
+// Fiber's own server: after the body, once, and not in the header block, whether a Fiber handler set them on a
+// stream or a body, before or as it ended, or a net/http handler the app adapts announced them or added them under
+// http.TrailerPrefix. Trailer fields follow a chunked body, which HTTP/1.0 has none of, and a Content-Length leaves
+// HTTP/1.1 no chunks to write: there a body the response holds whole goes out without the length a handler set for
+// it, while a stream keeps its length, as on Fiber's own server, at the price of its trailer fields, and so do a HEAD
+// request and HTTP/2, which carries both.
+func Test_FiberApp_Trailers(t *testing.T) {
+	t.Parallel()
+	// More than net/http holds back of a response, so that it gives the response no length of its own.
+	large := strings.Repeat("data", 4<<10)
+	size := strconv.Itoa(len(large))
+	app := fiber.New()
+	announce := func(c fiber.Ctx, names string) *fasthttp.ResponseHeader {
+		h := &c.Response().Header
+		require.NoError(t, h.SetTrailer(names))
+		return h
+	}
+	app.Get("/eof", func(c fiber.Ctx) error {
+		h := announce(c, "X-Checksum")
+		stream := &trailerSettingReader{Reader: strings.NewReader("data"), header: h, key: "X-Checksum", value: "eof"}
+		return c.SendStream(stream)
+	})
+	app.Get("/early", func(c fiber.Ctx) error {
+		announce(c, "X-Checksum").Set("X-Checksum", "early")
+		return c.SendStream(strings.NewReader("data"))
+	})
+	app.Get("/body", func(c fiber.Ctx) error {
+		announce(c, "X-Checksum").Set("X-Checksum", "body")
+		return c.SendString("data")
+	})
+	app.Get("/several", func(c fiber.Ctx) error {
+		h := announce(c, "X-One, X-Two, X-Unset")
+		h.Add("X-One", "1a")
+		h.Add("X-One", "1b")
+		h.Set("X-Two", "2")
+		return c.SendStream(strings.NewReader("data"))
+	})
+	app.Get("/announced", HTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set(fiber.HeaderTrailer, "X-Checksum")
+		io.WriteString(w, "data")             //nolint:errcheck // not needed
+		http.NewResponseController(w).Flush() //nolint:errcheck // not needed
+		w.Header().Set("X-Checksum", "announced")
+	}))
+	app.Get("/prefixed", HTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		io.WriteString(w, "data")             //nolint:errcheck // not needed
+		http.NewResponseController(w).Flush() //nolint:errcheck // not needed
+		w.Header().Set(http.TrailerPrefix+"X-Checksum", "prefixed")
+	}))
+	app.Get("/bare", HTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set(http.TrailerPrefix+"X-Checksum", "bare")
+	}))
+	app.Get("/sized", func(c fiber.Ctx) error {
+		announce(c, "X-Checksum").Set("X-Checksum", "sized")
+		c.Set(fiber.HeaderContentLength, size)
+		return c.SendString(large)
+	})
+	app.Get("/sized-stream", func(c fiber.Ctx) error {
+		announce(c, "X-Checksum").Set("X-Checksum", "sized stream")
+		return c.SendStream(strings.NewReader(large), len(large))
+	})
+	app.Get("/plain", func(c fiber.Ctx) error {
+		c.Set(fiber.HeaderContentLength, size)
+		return c.SendString(large)
+	})
+
+	h1 := httptest.NewServer(FiberApp(app))
+	t.Cleanup(h1.Close)
+	h2 := httptest.NewUnstartedServer(FiberApp(app))
+	h2.EnableHTTP2 = true
+	h2.StartTLS()
+	t.Cleanup(h2.Close)
+	behind := func(srv *httptest.Server, major int) func(*testing.T, string, string) *http.Response {
+		return func(t *testing.T, method, path string) *http.Response {
+			t.Helper()
+			req, err := http.NewRequestWithContext(t.Context(), method, srv.URL+path, http.NoBody)
+			require.NoError(t, err)
+			resp, err := srv.Client().Do(req)
+			require.NoError(t, err)
+			require.Equal(t, major, resp.ProtoMajor)
+			return resp
 		}
 	}
-	require.FailNow(t, "the pool never handed a request the context of the one before it")
+	const http10, http11, http2, recorder = "HTTP/1.0", "HTTP/1.1", "HTTP/2", "a recorder"
+	transports := map[string]func(*testing.T, string, string) *http.Response{
+		http10: func(t *testing.T, method, path string) *http.Response {
+			t.Helper()
+			conn, err := net.Dial("tcp", h1.Listener.Addr().String())
+			require.NoError(t, err)
+			t.Cleanup(func() { conn.Close() }) //nolint:errcheck // not needed
+			_, err = fmt.Fprintf(conn, "%s %s HTTP/1.0\r\n\r\n", method, path)
+			require.NoError(t, err)
+			resp, err := http.ReadResponse(bufio.NewReader(conn), apptest.Req(method, path))
+			require.NoError(t, err)
+			return resp
+		},
+		http11: behind(h1, 1),
+		http2:  behind(h2, 2),
+		recorder: func(_ *testing.T, method, path string) *http.Response {
+			return adaptorTestServe(FiberApp(app), apptest.Req(method, path)).Result()
+		},
+	}
+	type fields = map[string][]string
+	checksum := func(value string) fields { return fields{"X-Checksum": {value}} }
+	everywhereButHTTP10 := []string{http11, http2, recorder}
+	for name, tc := range map[string]struct {
+		want         fields   // the trailer fields, on the transports that carry them
+		method, path string   // a GET unless method says otherwise
+		body         string   // what a GET reads
+		length       string   // the Content-Length a handler set, if any
+		trailers     []string // the transports that carry the trailer fields: all but HTTP/1.0 unless set
+		chunked      []string // the transports on which the length a handler set is left out
+	}{
+		"a stream, set as it ends":        {path: "/eof", body: "data", want: checksum("eof")},
+		"a stream, set before it":         {path: "/early", body: "data", want: checksum("early")},
+		"a body":                          {path: "/body", body: "data", want: checksum("body")},
+		"an adapted handler, announced":   {path: "/announced", body: "data", want: checksum("announced")},
+		"an adapted handler, unannounced": {path: "/prefixed", body: "data", want: checksum("prefixed")},
+		"an adapted handler without body": {path: "/bare", want: checksum("bare")},
+		"several, one of them never given": {
+			path: "/several", body: "data", want: fields{"X-One": {"1a", "1b"}, "X-Two": {"2"}, "X-Unset": nil},
+		},
+		"a body with a length": {
+			path: "/sized", body: large, length: size, want: checksum("sized"), chunked: []string{http11, recorder},
+		},
+		"a stream with a length": {
+			path: "/sized-stream", body: large, length: size, want: checksum("sized stream"),
+			trailers: []string{http2, recorder},
+		},
+		"a body with a length, for HEAD":    {method: http.MethodHead, path: "/sized", length: size},
+		"a body with a length, no trailers": {path: "/plain", body: large, length: size},
+	} {
+		for transport, send := range transports {
+			t.Run(name+", "+transport, func(t *testing.T) {
+				t.Parallel()
+				resp := send(t, cmp.Or(tc.method, http.MethodGet), tc.path)
+				got := apptest.Body(t, resp)
+				if tc.method == "" {
+					require.Equal(t, tc.body, got)
+				}
+				if tc.length != "" {
+					length := tc.length
+					if slices.Contains(tc.chunked, transport) {
+						length = ""
+					}
+					require.Equal(t, length, resp.Header.Get(fiber.HeaderContentLength))
+				}
+				carriers := tc.trailers
+				if carriers == nil {
+					carriers = everywhereButHTTP10
+				}
+				carried := slices.Contains(carriers, transport)
+				for field, want := range tc.want {
+					require.Empty(t, resp.Header.Values(field), "the trailer field is in the header block")
+					if !carried {
+						want = nil
+					}
+					require.Equal(t, want, resp.Trailer.Values(field))
+				}
+			})
+		}
+	}
 }
 
 func Test_FiberApp_NoBody(t *testing.T) {
@@ -2707,7 +3438,8 @@ func Test_FiberAdaptors_HeadLeavesStreamUnread(t *testing.T) {
 	require.Zero(t, handlers.Load())
 
 	rec := adaptorTestServe(FiberApp(app), apptest.Req(fiber.MethodGet, "/events"))
-	require.Equal(t, ": open\n\n", rec.Body.String())
+	// A stream starts with an empty comment, which takes the response header to the client.
+	require.Equal(t, ":\n\n: open\n\n", rec.Body.String())
 	require.Equal(t, int32(1), handlers.Load())
 }
 

@@ -5,6 +5,7 @@ import (
 	"math"
 	"net/url"
 	"slices"
+	"strings"
 
 	"github.com/gofiber/utils/v2"
 	"github.com/valyala/fasthttp"
@@ -241,22 +242,48 @@ func (p *PageInfo) cursorStaleKeys() []string {
 }
 
 // buildPaginationURL returns baseURL with the query keys in remove deleted and
-// each key and value pair of kv set, and the rest of the query kept. A baseURL
-// that does not parse is returned as it is.
+// each key and value pair of kv set, and the rest of the query kept.
 func buildPaginationURL(baseURL string, remove []string, kv ...string) string {
-	u, err := url.Parse(baseURL)
-	if err != nil {
-		return baseURL
+	// Only the query is rebuilt. The path and the fragment keep their escapes:
+	// url.Parse would reject a stray '%' in them, and the link would then point
+	// back at the current page.
+	rest, fragment := baseURL, ""
+	if i := strings.IndexByte(rest, '#'); i >= 0 {
+		rest, fragment = rest[:i], rest[i:]
 	}
-	q := parseQuery(u.RawQuery)
+	path, rawQuery, _ := strings.Cut(rest, "?")
+	q := parseQuery(rawQuery)
 	for _, key := range remove {
 		q.Del(key)
 	}
 	for i := 0; i+1 < len(kv); i += 2 {
 		q.Set(kv[i], kv[i+1])
 	}
-	u.RawQuery = encodeQueryValues(q)
-	return u.String()
+	return escapeURIBytes(path) + "?" + encodeQueryValues(q) + escapeURIBytes(fragment)
+}
+
+// escapeURIBytes percent-encodes the bytes a URI may not hold (controls, space,
+// DEL, non-ASCII, '"', '<', '>') and '\', which a browser reads as '/'.
+func escapeURIBytes(s string) string {
+	const upperHex = "0123456789ABCDEF"
+	var buf []byte
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c > ' ' && c < 0x7f && c != '"' && c != '<' && c != '>' && c != '\\' {
+			if buf != nil {
+				buf = append(buf, c)
+			}
+			continue
+		}
+		if buf == nil {
+			buf = append(make([]byte, 0, len(s)+8), s[:i]...)
+		}
+		buf = append(buf, '%', upperHex[c>>4], upperHex[c&0x0F])
+	}
+	if buf == nil {
+		return s
+	}
+	return string(buf)
 }
 
 // parseQuery reads raw the way fasthttp reads the query of a request, which is

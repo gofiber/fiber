@@ -28,6 +28,7 @@ type earlierKey string
 type streamReading struct {
 	localAfter                                    any    // what the context HTTPHandlerWithContext stores holds
 	earlierAfter                                  string // the values c.Locals stored before the handler was reached
+	paramAfter                                    string // the path value of the route's wildcard
 	authBefore, authAfter, pathBefore, pathAfter  string
 	hostBefore, hostAfter, methodAfter, bodyAfter string
 }
@@ -75,6 +76,7 @@ func newDetachServer(t *testing.T, register func(app *fiber.App, h http.Handler)
 			got.localAfter = local.Value(localKey{})
 		}
 		got.earlierAfter = fmt.Sprint(r.Context().Value(earlierKey("a")), "|", r.Context().Value(earlierKey("b")))
+		got.paramAfter = r.PathValue("*")
 		s.readings <- got
 	})
 
@@ -101,18 +103,11 @@ func newDetachServer(t *testing.T, register func(app *fiber.App, h http.Handler)
 }
 
 // Test_HTTPHandler_FlushedHandlerKeepsItsRequest pins that a handler that flushed reads its own request until it
-// returns, whatever the server did with the connection and the request context in the meantime.
+// returns, whatever the server did with the connection and the request context in the meantime: the path values too,
+// which the Fiber context that held them no longer does once it went back to the pool.
 func Test_HTTPHandler_FlushedHandlerKeepsItsRequest(t *testing.T) {
 	t.Parallel()
-	for name, register := range map[string]func(app *fiber.App, h http.Handler){
-		"HTTPHandler":            func(app *fiber.App, h http.Handler) { app.All("/stream/*", HTTPHandler(h)) },
-		"HTTPHandlerFunc":        func(app *fiber.App, h http.Handler) { app.All("/stream/*", HTTPHandlerFunc(h.ServeHTTP)) },
-		"HTTPHandlerWithContext": func(app *fiber.App, h http.Handler) { app.All("/stream/*", HTTPHandlerWithContext(h)) },
-		"HTTPMiddleware": func(app *fiber.App, h http.Handler) {
-			app.All("/stream/*", HTTPMiddleware(func(http.Handler) http.Handler { return h }))
-		},
-		"direct": func(app *fiber.App, h http.Handler) { app.All("/stream/*", h) },
-	} {
+	for name, register := range adaptedRegistrations {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			s := newDetachServer(t, register)
@@ -160,7 +155,7 @@ func Test_HTTPHandler_FlushedHandlerKeepsItsRequest(t *testing.T) {
 				authBefore: "Bearer token-a", authAfter: "Bearer token-a",
 				pathBefore: "/stream/path-a", pathAfter: "/stream/path-a",
 				hostBefore: "host-a.example", hostAfter: "host-a.example",
-				methodAfter: "POST", bodyAfter: payload, localAfter: local, earlierAfter: "v1|v2",
+				methodAfter: "POST", bodyAfter: payload, localAfter: local, earlierAfter: "v1|v2", paramAfter: "path-a",
 			}, apptest.Recv(t, s.readings, 10*time.Second))
 		})
 	}
@@ -192,4 +187,70 @@ func Test_FiberApp_FlushedHandlerKeepsItsCtxOutOfThePool(t *testing.T) {
 		answered <- rec.Body.String()
 	}()
 	require.Equal(t, "pong", apptest.Recv(t, answered, 5*time.Second, "the next request waits for the handler that outlived its response"))
+}
+
+// closeNoter is a request value that tells when it is closed, and panics then if it is told to.
+type closeNoter struct {
+	closed chan struct{}
+	panics bool
+}
+
+func (v closeNoter) Close() error {
+	close(v.closed)
+	if v.panics {
+		panic("in the Close of a request value")
+	}
+	return nil
+}
+
+// Test_FiberApp_ClosesValuesOnceAnOutlivedHandlerReturns pins what becomes of the values of a request whose adapted
+// net/http handler outlived its response, as it does once the client has left: they are closed once that handler has
+// returned, as Fiber's own server closes them then, and not under the handler, which may still use them. The bridge
+// has returned by then: it leaves the wait to a goroutine of its own, on which a Close that panics must not end the
+// process, as it would without a recover and with it this test binary.
+func Test_FiberApp_ClosesValuesOnceAnOutlivedHandlerReturns(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct{ handlerPanics, closePanics bool }{
+		"a handler that returns":     {},
+		"a handler that panics":      {handlerPanics: true},
+		"a value whose Close panics": {closePanics: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			release := make(chan struct{})
+			var once sync.Once
+			t.Cleanup(func() { once.Do(func() { close(release) }) })
+			value := closeNoter{closed: make(chan struct{}), panics: tc.closePanics}
+			app := fiber.New()
+			app.Use(func(c fiber.Ctx) error {
+				c.Locals("value", value)
+				return c.Next()
+			})
+			app.Get("/stream", HTTPHandler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, err := io.WriteString(w, "first chunk\n")
+				assert.NoError(t, err)
+				assert.NoError(t, http.NewResponseController(w).Flush())
+				<-release
+				// The stream ended with the response, so what the handler still writes fails.
+				_, err = io.WriteString(w, "second chunk\n")
+				assert.Error(t, err)
+				if tc.handlerPanics {
+					panic("after its response")
+				}
+			})))
+
+			// The writer fails, as the connection of a client that left does: the bridge returns, the handler runs on.
+			w := &failingStreamWriter{header: http.Header{}}
+			FiberApp(app)(w, httptest.NewRequest(fiber.MethodGet, "/stream", http.NoBody))
+			// Time for a reset that does not wait for the handler to close the value under it.
+			time.Sleep(20 * time.Millisecond)
+			select {
+			case <-value.closed:
+				t.Fatal("the values were closed while the handler still ran")
+			default:
+			}
+			once.Do(func() { close(release) })
+			apptest.Recv(t, value.closed, 10*time.Second, "the values of the request were never closed")
+		})
+	}
 }

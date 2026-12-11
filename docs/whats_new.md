@@ -255,6 +255,7 @@ Requests that the server refuses before routing, because of how they are framed 
 - **ALPN with `CertFile` and `CertKeyFile`**: the TLS config Fiber builds from a certificate file names `http/1.1` as its ALPN protocol, as the one for `AutoCertManager` already did. A client that offers `http/1.1` has it selected, and a client that offers only protocols the server does not speak, such as `h2`, now fails the handshake with `no_application_protocol` ([RFC 7301, Section 3.2](https://www.rfc-editor.org/rfc/rfc7301#section-3.2)); its bytes used to be read as an HTTP/1.1 request and answered `400`, the confusion between protocols that [RFC 9325, Section 3.8](https://www.rfc-editor.org/rfc/rfc9325#section-3.8) has servers rule out. A client that sends no ALPN extension is served as before, and `TLSConfigFunc` can change `NextProtos`.
 - **`Content-Length` together with `Transfer-Encoding`**: the request is processed as before, by its `Transfer-Encoding` or, when the field says `identity`, which fasthttp ignores, by its `Content-Length`, and the connection is now closed after the response (`Connection: close`). The two fields are how a request-smuggling message looks, and the bytes behind it on the connection may belong to a request that another recipient framed differently. Fiber installs this check right before the server it starts begins to serve (`Listen`, `Listener`, `Test`), and keeps the `HeaderReceived` callback you set on `app.Server()` up to then, in `ListenConfig.BeforeServeFunc` too. A callback you set again between two starts is wrapped at the next one. The same holds for a `ConnState` callback, which Fiber wraps to drop the `ClientHelloInfo` the `TLSHandler` keeps for a closed connection: one set in an `OnListen` hook or `BeforeServeFunc` no longer replaces that wrapper. A `fasthttp.Server` of your own that serves `app.Handler()` needs the same check in its own `HeaderReceived` callback.
 - **Responses during a shutdown**: a response written once `Shutdown`, `ShutdownWithTimeout`, `ShutdownWithContext` or a `GracefulContext` has begun to stop the server carries `Connection: close`, as a sender that is about to close a connection should send ([RFC 9112, Section 9.6](https://www.rfc-editor.org/rfc/rfc9112#section-9.6)). The connection was closed after such a response before as well, but nothing said so, and a client that had its next request on the way lost it. A handler registered with `c.Hijack` is not called for such a response.
+- **`ShutdownSignal`**: `app.ShutdownSignal()` returns a channel that is closed while a shutdown of the app runs, from the end of its `OnPreShutdown` hooks until the server has shut down, so a handler that blocks can return in time for the shutdown, which waits for every connection.
 
 ## 🎣 Hooks
 
@@ -1066,8 +1067,6 @@ With this new method, you can implement:
 app.Get("/sse", func(c fiber.Ctx) error {
     c.Set("Content-Type", "text/event-stream")
     c.Set("Cache-Control", "no-cache")
-    c.Set("Connection", "keep-alive")
-    c.Set("Transfer-Encoding", "chunked")
 
     return c.SendStreamWriter(func(w *bufio.Writer) {
         // Pace the events: a loop without a pause streams to every client as
@@ -1086,6 +1085,9 @@ app.Get("/sse", func(c fiber.Ctx) error {
     })
 })
 ```
+
+The server frames the stream and manages the `Connection` and `Transfer-Encoding` fields itself. For Server-Sent
+Events, the [SSE middleware](./middleware/sse.md) adds heartbeats, event formatting and disconnect detection.
 
 You can find more details about this feature in [/docs/api/ctx.md](./api/ctx.md).
 
@@ -1758,7 +1760,25 @@ The adaptor also propagates the request's protocol version, normalized to Fiber'
 
 An adapted `net/http` handler, middleware or `ConvertRequest` request is built from the path the router matched, `c.Path()`, followed by the query as the client sent it, rather than from the request line as it arrived, so a `net/http` guard on `r.URL.Path` sees the `/admin/x` that `/a/../admin/x` was routed as. A byte a path may not carry raw is written as its escape, and the request keeps the host Fiber saw, including the one an absolute-form request line names. `HTTPHandler`, `HTTPHandlerFunc` and `HTTPHandlerWithContext` answer `404 Not Found` for a routed path with an empty segment or an escaped slash, such as `//admin/x` or `/public/..%2Fadmin/x`, which `net/http` would otherwise decode and clean into a path no Fiber middleware ran for, and for one with a backslash, a dot segment carrying parameters (`..;`) or a segment of parameters alone before another (`/;x/admin`), which an upstream behind a handler such as `httputil.ReverseProxy` may resolve into another path; a handler that must serve such names can be wrapped with `HTTPMiddleware` instead. They answer `404 Not Found` as well for a path spelled other than `net/http` would write it back: the router keeps `/R&D` and `/R%26D`, `/user@corp` and `/user%40corp`, `/%C3%BCber` and a raw `/über` apart, so a middleware mounted on one of them does not run for the other, while `http.FileServer` serves the same directory for each. A path reaches the handler under one spelling, the one a middleware can be mounted on: the sub-delimiters, `:` and `@` raw, everything a path may not carry raw, such as a space, a byte of UTF-8, `[`, `]`, `|` or `^`, as an escape with upper-case hex digits. `/R&D/x`, `/%C3%BCber/x` and `/my%20dir/x` are handed on; `/R%26D/x`, `/user%40corp/x`, `/über/x` and `/a[1]/x` are answered with `404`, so a client that percent-encodes `&`, `+` or `,` (`encodeURIComponent` does) is refused behind the adapter, and a path that a middleware set with `c.Path(...)` has to be written escaped. So is a `CONNECT` target that is no host and port, such as `CONNECT über`. With `UnescapePath` the spelling does not matter, but `..%3B` and `/%3Bx/admin` are refused like `..;` and `/;x/admin`, since the router decodes the `%3B`. A `net/http` handler that flushed its response keeps running after the adapter returned and reads the request it was given until it returns, as under `net/http`: Fiber does not reuse the request's `fasthttp.RequestCtx` while it runs, so a handler that ignores its failing writes and blocks keeps its connection, and a slot in `Concurrency` and `MaxConnsPerIP`, until it returns. `HTTPMiddleware` answers `400 Bad Request`, and `ConvertRequest` returns `fiber.ErrBadRequest`, for a routed path fasthttp would read as an authority rather than a path: one that begins with `//` and holds `://`, or one beginning with `//` on a request without a `Host` header. A routed path holding an escape of an unreserved character, which only a stray `%` can forge, is `404 Not Found` from the handler adapters and `400 Bad Request` from `HTTPMiddleware` and `ConvertRequest`, since `URL.Path` would read a forged `%2e%2e` as `..`. A routed path holding a `%` that begins no escape, such as `/100%/x`, is `400 Bad Request` from all of them, as `net/http`'s own server answers it: the router keeps it apart from `/100%25/x`, while `URL.Path` reads both as `/100%/x`. `FiberHandler`, `FiberHandlerFunc` and `FiberApp` route `r.RequestURI` as received, so a raw `/über` is routed as a Fiber server routes it, and when `r.URL` no longer matches that line, the request line `net/http` would write for `r`: a rewritten `r.URL`, as `http.StripPrefix` produces, a request built in code without a `RequestURI`, and the authority of a `CONNECT` request in the authority form. Fiber drops the trailer section of a chunked request as the request arrives or, with `StreamRequestBody`, once its body has been read, so a trailer no longer stands in for a header the wrapped middleware removed or replaced. See the adaptor's [notes and limitations](./middleware/adaptor.md#notes-and-limitations).
 
-A request the timeout middleware gave up on behind `FiberHandler`, `FiberHandlerFunc` or `FiberApp` is answered with its timeout response, as on Fiber's own server, and its `fasthttp.RequestCtx` no longer goes back to the pool while the timed-out handler may still run on it. The pooled context is reset for the next request in the order Fiber's own server uses, the request before the response, so a request value that implements `io.Closer` is closed before the response is reused. The body stream of a response to a `HEAD` request is closed unread, as Fiber's own server does, so a stream writer or an SSE `Handler` does not run for it.
+Adapted `net/http` handlers behave more as they do under a `net/http` server, whether they are registered directly or wrapped with `HTTPHandler`, `HTTPHandlerFunc`, `HTTPHandlerWithContext` or `HTTPMiddleware`:
+
+- `r.PathValue` reads the params of their route, decoded once as `net/http`'s `ServeMux` decodes them, and `r.Pattern` is the route's path, except for `HTTPMiddleware`.
+- `r.Context()` carries `c.Locals` as they were when the handler started, the values of `c.Context()` and `http.LocalAddrContextKey`, and ends when the server shuts down, not with `c.Context()`. It is no longer the `*fasthttp.RequestCtx`: code that asserted that has to take it from a Fiber middleware instead. A handler that flushed no longer races with a middleware that stores locals after `c.Next()`.
+- A `c.Context()` derived from `c` itself, such as `context.WithValue(c, key, value)`, hands none of its values on. Derive it from `c.Context()` instead.
+- A panic is recovered and logged with its stack, as `net/http`'s server does, and the error handler answers it: with `500 Internal Server Error` by default, or with the status of a `*fiber.Error` the handler panicked with. It used to take the process down unless the recover middleware caught it, and that middleware no longer sees it. `errors.Unwrap` returns what the handler panicked with (that error, or an error made of any other value), and the error has a `Stack() []byte` method. A handler that panics after it flushed still has its stream cut, and `http.ErrAbortHandler` still ends the exchange without a response.
+- The request `ConvertRequest` returns gets the same path values, pattern and context values, where its context was `context.Background()`. That context never ends, as before.
+
+Behind `FiberHandler`, `FiberHandlerFunc` and `FiberApp`:
+
+- `c.Context()` carries the values of `r.Context()`, such as a trace span a `net/http` middleware in front stored, where it was `context.Background()`. Its cancellation is not handed on: the timeout middleware would answer a request whose client left as one that timed out, and the storage calls of the limiter and the cache would fail halfway.
+- The request's `Content-Length` is that of the body that was read, whatever a handler in front left in `r.Header`.
+- `c.RequestCtx().LocalAddr()` is the address the `net/http` server took the connection on, where it was an empty address.
+- `c.Response().ImmediateHeaderFlush` is honored: the header is flushed before the stream has its first byte.
+- A response stream whose read fails ends the exchange with `panic(http.ErrAbortHandler)`, as Fiber's own server closes the connection, instead of being ended as a whole response.
+- The trailer fields of a response are sent after its body, as Fiber's own server sends them, where none reached the client. On HTTP/1.1 they need the chunked framing, so a body that announces trailer fields goes out without the `Content-Length` a handler set for it, while a stream of a given length keeps it and has no trailer fields there.
+- Where an adapted `net/http` handler outlives the response, as it does once the client has left, the pooled context is reset once that handler has returned. The values of such a request are closed then, where they never were, and the context is not pooled.
+
+A request the timeout middleware gave up on behind `FiberHandler`, `FiberHandlerFunc` or `FiberApp` is answered with its timeout response, as on Fiber's own server, and its `fasthttp.RequestCtx` no longer goes back to the pool while the timed-out handler may still run on it. The pooled context is reset as soon as its request is served, as Fiber's own server resets it, the request before the response: a request value that implements `io.Closer` is closed when its own request ends, and a context waiting in the pool holds nothing of it. The body stream of a response to a `HEAD` request is closed unread, as Fiber's own server does, so a stream writer or an SSE `Handler` does not run for it.
 
 `FiberHandler`, `FiberHandlerFunc` and `FiberApp` build the request as Fiber's own server would read it: the host is `r.Host` alone, a `#` in the request line is routed as `%23`, a path `http.StripPrefix` left without its leading slash gets it back, and a `Trailer` field is dropped. A request line `net/http` reads as an opaque URL, such as `http:admin/users`, and a `Host` fasthttp cannot parse are answered with `400 Bad Request`. `FiberApp` applies `GETOnly`, answering any other method with `405 Method Not Allowed` without reading its body. A streamed response is written in chunks to any `http.ResponseWriter` and flushed through `http.ResponseController` instead of being buffered whole when the writer has no `Flush`, and `c.Drop`, `c.Hijack` or an aborted `net/http` handler behind the adaptor ends the exchange without a response (`panic(http.ErrAbortHandler)`). `HTTPMiddleware` copies a request with more than 64 header lines back in one pass, so `RawHeaders()` is empty behind it for such a request; its docs now state that the Fiber handlers run after the wrapped middleware has returned.
 
@@ -2356,15 +2376,28 @@ Fiber now includes an [SSE middleware](./middleware/sse.md) for Server-Sent Even
 disconnect detection through flush errors while leaving application-level hubs, topics, replay stores, and
 pub/sub bridges to user code or recipes.
 
-`Handler` starts when the server begins to send the response body, after the middleware before the route has
-returned from `c.Next()`, and the server waits for `Handler` and `OnClose` before it reuses the request. A
-response whose body is never sent, such as the answer to a `HEAD` request or one that another middleware or the
-error handler replaced, runs neither, but `OnDiscard`, where work started for the stream can be stopped.
+`Handler` starts when the server begins to send the response body, after the middleware before the route has returned
+from `c.Next()`. A stream begins with its `retry` field or, without one, an empty comment, which takes the response
+header to the client, so that it sees the stream open before the first event. The server waits for `Handler` and
+`OnClose` before it reuses the request. The middleware no longer sets `Connection: keep-alive`: an HTTP/1.1 connection
+persists without it, and it went out next to the `Connection: close` the server sends when a connection ends with the
+response. A response whose body is never sent, such as the answer to a `HEAD` request or one that another middleware
+or the error handler replaced, runs neither, but `OnDiscard`, where work started for the stream can be stopped.
 
 `WriteTimeout` cuts a client that keeps its connection open without reading, which makes a write block instead of
 fail: once the server has been writing for that long, the connection is closed and the stream ends with
 `sse.ErrWriteTimeout`. It bounds each write, not the wait for the next event, and while the stream is sent it takes
 the place of the server's `WriteTimeout`, which bounds the whole response.
+
+A shutdown of the app ends every open stream with `sse.ErrShutdown`, so a handler that watches `Done` or `Context()`
+returns, and the shutdown, which waits for every connection to close, no longer waits for the clients to leave. The
+middleware learns of it from the new `app.ShutdownSignal()` and from the server, which closes the `Done` channel of its
+requests as its own shutdown begins. `KeepOpenOnShutdown` leaves a stream to its handler instead, for one that ends on
+its own and that the shutdown should wait for.
+
+`Stream.Event` rejects an `ID` that would not come back in `Last-Event-ID` as it was written, one that holds a NUL
+character, which a client ignores, or that is not UTF-8, and like any failed write that ends the stream. `Stream.ResetLastEventID` writes the empty `id` field that
+clears the client's last event ID, which an `Event` cannot express.
 
 ### Timeout
 
@@ -2629,6 +2662,19 @@ than `net/http` would write it back, such as `/R%26D/x` for `/R&D/x`, is answere
 `404 Not Found`, since the handler would decode and clean it into a path no Fiber
 middleware ran for. A `net/http` handler is answered with `400 Bad Request` for a path
 whose `%` begins no escape, such as `/100%/x`, as `net/http`'s own server answers it.
+
+An adapted handler reads the params of its route with `r.PathValue` and its path as
+`r.Pattern`, and its `r.Context()` carries `c.Locals` and the values of `c.Context()`,
+rather than being the request's `*fasthttp.RequestCtx` (see the adaptor's
+[notes and limitations](./middleware/adaptor.md#notes-and-limitations)).
+
+A panic in an adapted handler no longer reaches the recover middleware, and no longer
+takes the process down without it: the adaptor recovers it, logs it with its stack
+and hands the `ErrorHandler` an error, which the default one answers with `500`, or
+with the status of a `*fiber.Error` the handler panicked with. A
+`StackTraceHandler` that reported such panics sees none of them; read the panic value
+with `errors.Unwrap` and the stack with the error's `Stack()` method in the
+`ErrorHandler` instead (see [Recover](./middleware/recover.md)).
 
 ```go
 httpHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -82,6 +82,30 @@ app.Use(recoverer.New(recoverer.Config{PanicHandler: func(c fiber.Ctx, r any) er
 }}))
 ```
 
+### Panics in adapted `net/http` handlers
+
+A panic in a `net/http` handler that Fiber adapts does not reach this middleware. That covers handlers registered
+directly and those wrapped with the [adaptor](./adaptor.md) (`HTTPHandler`, `HTTPHandlerFunc`,
+`HTTPHandlerWithContext`, `HTTPMiddleware`). The adaptor recovers the panic, as `net/http`'s server does, logs it with
+its stack and hands the `ErrorHandler` an error, so `PanicHandler` and `StackTraceHandler` never see it. Read it in
+the `ErrorHandler` instead: `errors.Unwrap` returns what the handler panicked with (that error, or an error made of
+any other value), and the error has a `Stack() []byte` method.
+
+```go
+app := fiber.New(fiber.Config{
+    ErrorHandler: func(c fiber.Ctx, err error) error {
+        var panicked interface {
+            error
+            Stack() []byte
+        }
+        if errors.As(err, &panicked) {
+            log.Errorf("net/http handler panicked: %v\n%s", errors.Unwrap(panicked), panicked.Stack())
+        }
+        return fiber.DefaultErrorHandler(c, err)
+    },
+})
+```
+
 ## Config
 
 | Property          | Type                         | Description                                           | Default                    |

@@ -131,6 +131,8 @@ type App struct {
 	// from, which is the one GetRoute answers with, or nil since the stack or a
 	// name changed: GetRoute then reads the stack. See indexRouteNames.
 	routeNames atomic.Pointer[map[string]*Route]
+	// shutdowns is the channel ShutdownSignal returns
+	shutdowns shutdownSignal
 	// Precomputed unmatched-route indexes, rebuilt with the tree (router_skip.go)
 	skip             skipRouteIndex
 	autoHeadRouteID  uint64
@@ -1571,10 +1573,63 @@ func (app *App) runShutdown(ctx context.Context) error {
 	// `defer ...(err)` would capture the nil value at registration time.
 	defer func() { app.hooks.executeOnPostShutdownHooks(err) }()
 
+	// Closed after the pre-shutdown hooks, so they can still write to what watches it.
+	app.shutdowns.begin()
+	defer app.shutdowns.end()
+
 	app.beginDraining(keep)
 
 	err = server.ShutdownWithContext(ctx)
 	return err
+}
+
+// ShutdownSignal returns a channel that is closed while a shutdown of the app runs, from the
+// end of its OnPreShutdown hooks until the server has shut down or the shutdown gave up waiting,
+// before its OnPostShutdown hooks. Once no shutdown is in that span, the next call returns a new,
+// open channel. A handler that blocks can watch it to return, as the shutdown waits for every
+// connection. A shutdown of the server alone, such as app.Server().Shutdown(), does not close it.
+func (app *App) ShutdownSignal() <-chan struct{} {
+	return app.shutdowns.wait()
+}
+
+// shutdownSignal counts the shutdowns that run, as calls can overlap, and keeps its
+// channel closed until all of them have returned.
+type shutdownSignal struct {
+	done    chan struct{}
+	running int
+	mu      sync.Mutex
+}
+
+func (s *shutdownSignal) begin() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.running == 0 {
+		close(s.channelLocked())
+	}
+	s.running++
+}
+
+func (s *shutdownSignal) end() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.running--
+	if s.running == 0 {
+		s.done = make(chan struct{})
+	}
+}
+
+func (s *shutdownSignal) wait() <-chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.channelLocked()
+}
+
+// channelLocked makes the channel on first use, so an App built without New has one too.
+func (s *shutdownSignal) channelLocked() chan struct{} {
+	if s.done == nil {
+		s.done = make(chan struct{})
+	}
+	return s.done
 }
 
 // Server returns the underlying fasthttp server
@@ -1936,6 +1991,10 @@ func (app *App) serverErrorHandler(fctx *fasthttp.RequestCtx, err error) {
 	rctx.SetRemoteAddr(fctx.RemoteAddr())
 	fctx.Request.CopyTo(&rctx.Request)
 	fctx.Response.CopyTo(&rctx.Response) // with the options the server set
+	// The context the adaptor seeds from a net/http request; the other user values stay on fctx, which Rebind relies on.
+	if ctx := fctx.UserValue(userContextKey); ctx != nil {
+		rctx.SetUserValue(userContextKey, ctx)
+	}
 	app.answerRefusedRequest(rctx, err)
 
 	if timeoutResp := rctx.LastTimeoutErrorResponse(); timeoutResp != nil {

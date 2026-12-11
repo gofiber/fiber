@@ -320,7 +320,13 @@ func wrapHTTPHandler(handler http.Handler) Handler {
 			}
 			return ErrBadRequest
 		}
-		switch wiretarget.Serve(c, adapted) {
+		offer := offerRoute(c)
+		outcome := wiretarget.Serve(c, adapted)
+		requesthold.Withdraw(c.RequestCtx())
+		if err := offer.Failure(); err != nil { // the handler panicked
+			return err
+		}
+		switch outcome {
 		case wiretarget.BadRequest: // as net/http's server answers a "%" that begins no escape
 			return ErrBadRequest
 		case wiretarget.NotFound:
@@ -329,6 +335,21 @@ func wrapHTTPHandler(handler http.Handler) Handler {
 			return nil
 		}
 	}
+}
+
+// offerRoute leaves c.Context() and the route c runs, its path as the pattern and its params as the path values, for
+// the net/http handler about to run on the request (see requesthold.Offer), and returns the offer. A context that runs
+// no route is offered none: Route would build one out of the request path.
+func offerRoute(c Ctx) *requesthold.Context {
+	var (
+		pattern string
+		names   []string
+	)
+	if c.Matched() || c.IsMiddleware() {
+		route := c.Route()
+		pattern, names = route.Path, route.Params
+	}
+	return requesthold.Offer(c, pattern, names, c.App().config.UnescapePath)
 }
 
 // collectHandlers converts a slice of handler arguments to Fiber handlers.

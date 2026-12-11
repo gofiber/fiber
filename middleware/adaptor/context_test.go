@@ -1,0 +1,652 @@
+package adaptor
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"mime/multipart"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/gofiber/fiber/v3/middleware/timeout"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"golang.org/x/net/webdav"
+)
+
+// laterKey names a value that a middleware stores with c.Locals after the handler behind it flushed.
+type laterKey int
+
+// adaptedRegistrations mount h on /stream/* through each way Fiber adapts a net/http handler.
+var adaptedRegistrations = map[string]func(app *fiber.App, h http.Handler){
+	"HTTPHandler":            func(app *fiber.App, h http.Handler) { app.All("/stream/*", HTTPHandler(h)) },
+	"HTTPHandlerFunc":        func(app *fiber.App, h http.Handler) { app.All("/stream/*", HTTPHandlerFunc(h.ServeHTTP)) },
+	"HTTPHandlerWithContext": func(app *fiber.App, h http.Handler) { app.All("/stream/*", HTTPHandlerWithContext(h)) },
+	"HTTPMiddleware": func(app *fiber.App, h http.Handler) {
+		app.All("/stream/*", HTTPMiddleware(func(http.Handler) http.Handler { return h }))
+	},
+	"direct": func(app *fiber.App, h http.Handler) { app.All("/stream/*", h) },
+}
+
+// Test_HTTPHandler_FlushedHandlerReadsContextWhileLocalsChange pins that a handler that flushed reads the values its
+// request context held when it started, while the middleware in front of it stores more with c.Locals: the request
+// context must not read the user values of the request, which that goroutine changes. The first read of the loop is
+// unordered with those writes, so go test -race reports a handler that reads them.
+func Test_HTTPHandler_FlushedHandlerReadsContextWhileLocalsChange(t *testing.T) {
+	t.Parallel()
+	for name, register := range adaptedRegistrations {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			written := make(chan struct{})
+			type reading struct{ earlier, later any }
+			readings := make(chan reading, 1)
+			app := fiber.New()
+			app.Use(func(c fiber.Ctx) error {
+				c.Locals(earlierKey("a"), "v1")
+				err := c.Next() // returns once the handler flushed
+				for i := range 32 {
+					c.Locals(laterKey(i), i)
+				}
+				close(written)
+				return err
+			})
+			register(app, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, err := io.WriteString(w, "first chunk\n")
+				assert.NoError(t, err)
+				assert.NoError(t, http.NewResponseController(w).Flush())
+				for {
+					earlier := r.Context().Value(earlierKey("a"))
+					select {
+					case <-written:
+						readings <- reading{earlier: earlier, later: r.Context().Value(laterKey(0))}
+						return
+					default:
+					}
+				}
+			}))
+
+			resp := apptest.Do(t, app, "/stream/x")
+			require.Equal(t, fiber.StatusOK, resp.StatusCode)
+			require.Equal(t, "first chunk\n", apptest.Body(t, resp))
+			// what was stored before the handler started is there, what was stored after it is not
+			require.Equal(t, reading{earlier: "v1"}, apptest.Recv(t, readings, 10*time.Second))
+		})
+	}
+}
+
+// Test_HTTPHandler_FlushedHandlerWithContextDerivedFromCtx pins that a c.Context() derived from c, as
+// context.WithValue(c, k, v) is, does not lead the request context back to the request's user values: c reads them as
+// they are now, and those of another request once it went back to the pool. A key the locals lacked when the handler
+// started reads as nil, which go test -race checks with the loop's first read.
+func Test_HTTPHandler_FlushedHandlerWithContextDerivedFromCtx(t *testing.T) {
+	t.Parallel()
+	type ctxKey struct{}
+	for name, register := range adaptedRegistrations {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			written := make(chan struct{})
+			type reading struct{ earlier, later, derived any }
+			readings := make(chan reading, 1)
+			app := fiber.New()
+			app.Use(func(c fiber.Ctx) error {
+				c.SetContext(context.WithValue(c, ctxKey{}, "derived"))
+				c.Locals(earlierKey("a"), "v1")
+				err := c.Next() // returns once the handler flushed
+				for i := range 32 {
+					c.Locals(laterKey(i), i)
+				}
+				close(written)
+				return err
+			})
+			register(app, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, err := io.WriteString(w, "first chunk\n")
+				assert.NoError(t, err)
+				assert.NoError(t, http.NewResponseController(w).Flush())
+				for {
+					later := r.Context().Value(laterKey(0))
+					select {
+					case <-written:
+						readings <- reading{earlier: r.Context().Value(earlierKey("a")), later: later, derived: r.Context().Value(ctxKey{})}
+						return
+					default:
+					}
+				}
+			}))
+
+			resp := apptest.Do(t, app, "/stream/x")
+			require.Equal(t, fiber.StatusOK, resp.StatusCode)
+			require.Equal(t, "first chunk\n", apptest.Body(t, resp))
+			// the values of such a context are not handed on, as the request's would be read with them
+			require.Equal(t, reading{earlier: "v1"}, apptest.Recv(t, readings, 10*time.Second))
+		})
+	}
+}
+
+// errBoom is the value a handler panics with.
+var errBoom = errors.New("boom")
+
+// Test_HTTPHandler_PanicReachesErrorHandler pins that a panic in an adapted handler is recovered, as net/http's server
+// recovers one, and answered by the ErrorHandler with an error that keeps the panic value and its stack, rather than
+// taking the process down, which it did with no recover middleware installed. The default error handler answers it
+// with a 500, or with the status of a *fiber.Error the handler panicked with, as it answers a panic the recover
+// middleware caught in a Fiber handler, and with the message of the panic's error, not of its value, either way.
+func Test_HTTPHandler_PanicReachesErrorHandler(t *testing.T) {
+	t.Parallel()
+	for value, tc := range map[string]struct {
+		panics any
+		status int
+	}{
+		"an error":      {panics: errBoom, status: fiber.StatusInternalServerError},
+		"a fiber error": {panics: fiber.ErrUnauthorized, status: fiber.StatusUnauthorized},
+		"another value": {panics: "boom", status: fiber.StatusInternalServerError},
+	} {
+		for name, register := range adaptedRegistrations {
+			t.Run(value+", "+name, func(t *testing.T) {
+				t.Parallel()
+				handled := make(chan error, 1)
+				app := fiber.New(fiber.Config{ErrorHandler: func(c fiber.Ctx, err error) error {
+					handled <- err
+					return fiber.DefaultErrorHandler(c, err)
+				}})
+				register(app, http.HandlerFunc(func(http.ResponseWriter, *http.Request) { panic(tc.panics) }))
+
+				apptest.ExpectBody(t, app, "/stream/x", tc.status, "net/http handler panicked")
+				err := apptest.Recv(t, handled, 10*time.Second)
+				if cause, isError := tc.panics.(error); isError {
+					require.ErrorIs(t, err, cause)
+				} else {
+					require.EqualError(t, errors.Unwrap(err), "boom", "the error is made of the value")
+				}
+				var withStack interface{ Stack() []byte }
+				require.ErrorAs(t, err, &withStack)
+				require.Contains(t, string(withStack.Stack()), "context_test.go", "the stack is the handler's")
+			})
+		}
+	}
+}
+
+// Test_HTTPHandler_PanicAfterFlushCutsTheStream pins that a handler that panics once it flushed has its stream cut,
+// as net/http's server cuts it, so the client cannot take what it got for the whole response.
+func Test_HTTPHandler_PanicAfterFlushCutsTheStream(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Get("/stream", func(w http.ResponseWriter, _ *http.Request) {
+		_, err := io.WriteString(w, "first chunk\n")
+		assert.NoError(t, err)
+		assert.NoError(t, http.NewResponseController(w).Flush())
+		panic(errBoom)
+	})
+	_, err := app.Test(apptest.Req(fiber.MethodGet, "/stream"))
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF, "the stream should end cut, not complete")
+}
+
+// Test_HTTPHandler_AbortHandlerAborts pins that a panic with http.ErrAbortHandler still ends the exchange without a
+// response, as under net/http, rather than being answered for as a panic.
+func Test_HTTPHandler_AbortHandlerAborts(t *testing.T) {
+	t.Parallel()
+	handled := make(chan error, 1)
+	app := fiber.New(fiber.Config{ErrorHandler: func(_ fiber.Ctx, err error) error {
+		handled <- err
+		return nil
+	}})
+	app.Get("/abort", func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) })
+	_, err := app.Test(apptest.Req(fiber.MethodGet, "/abort"))
+	require.Error(t, err, "the exchange should end without a response")
+	require.Empty(t, handled, "an aborted exchange is not answered")
+}
+
+// Test_HTTPHandler_PanicBehindTimeout pins that the panic of a handler behind timeout.New reaches the ErrorHandler as
+// the handler's own, with its value, rather than as the timeout middleware's recovered panic.
+func Test_HTTPHandler_PanicBehindTimeout(t *testing.T) {
+	t.Parallel()
+	handled := make(chan error, 1)
+	app := fiber.New(fiber.Config{ErrorHandler: func(c fiber.Ctx, err error) error {
+		handled <- err
+		return fiber.DefaultErrorHandler(c, err)
+	}})
+	app.Get("/panic", timeout.New(HTTPHandlerFunc(func(http.ResponseWriter, *http.Request) { panic(errBoom) }),
+		timeout.Config{Timeout: 10 * time.Second}))
+	apptest.Expect(t, app, "/panic", fiber.StatusInternalServerError)
+	require.ErrorIs(t, apptest.Recv(t, handled, 10*time.Second), errBoom)
+}
+
+// Test_HTTPHandler_PathValuesAndPattern pins that each adaptation gives the handler the route's params as path values,
+// decoded as net/http decodes them, and, but for HTTPMiddleware, the route's path as the pattern.
+func Test_HTTPHandler_PathValuesAndPattern(t *testing.T) {
+	t.Parallel()
+	for name, register := range adaptedRegistrations {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			register(app, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, err := fmt.Fprintf(w, "%q %q %q", r.PathValue("*"), r.PathValue("*1"), r.Pattern)
+				assert.NoError(t, err)
+			}))
+			pattern := "/stream/*"
+			if name == "HTTPMiddleware" {
+				pattern = "" // the route that serves the request is not chosen yet
+			}
+			apptest.ExpectBody(t, app, "/stream/a%20b/c", fiber.StatusOK, fmt.Sprintf("%q %q %q", "a b/c", "a b/c", pattern))
+		})
+	}
+}
+
+// Test_HTTPHandler_PathValuesDecodedOnce pins that a path value reads as ServeMux reads it, decoded once, whether the
+// router kept the escapes of the path or decoded them (UnescapePath).
+func Test_HTTPHandler_PathValuesDecodedOnce(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		target, want string
+		unescape     bool
+	}{
+		{target: "/users/a%20b", want: "a b"},
+		{target: "/users/a%20b", want: "a b", unescape: true},
+		{target: "/users/%c3%a9", want: "é"},
+		{target: "/users/%C3%A9", want: "é", unescape: true},
+		{target: "/users/a+b", want: "a+b"},
+		{target: "/users/a%2Bb", want: "a+b", unescape: true},
+		{target: "/users/%2570", want: "%70"},
+		{target: "/users/%2570", want: "%70", unescape: true},
+		{target: "/files/x%20y/z", want: "x y/z"},
+		{target: "/files/x%20y/z", want: "x y/z", unescape: true},
+		{target: "/files/a/long/path/to/some%20file/in/a/deep/tree.txt", want: "a/long/path/to/some file/in/a/deep/tree.txt"},
+		{target: "/opt", want: ""},
+	} {
+		t.Run(fmt.Sprintf("%s/unescape=%v", tc.target, tc.unescape), func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New(fiber.Config{UnescapePath: tc.unescape})
+			h := HTTPHandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, err := io.WriteString(w, r.PathValue("id")+r.PathValue("*"))
+				assert.NoError(t, err)
+			})
+			app.Get("/users/:id", h)
+			app.Get("/files/*", h)
+			app.Get("/opt/:id?", h)
+			apptest.ExpectBody(t, app, tc.target, fiber.StatusOK, tc.want)
+		})
+	}
+}
+
+// Test_HTTPHandler_PathValuesOfGroupRoute pins the names a route's params are handed on under, the group's
+// included, and the "+" that c.Params reads the first plus parameter under as well.
+func Test_HTTPHandler_PathValuesOfGroupRoute(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Group("/orgs/:org").Get("/repos/:repo/files/+", HTTPHandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, err := fmt.Fprintf(w, "%s|%s|%s|%s|%s", r.PathValue("org"), r.PathValue("repo"), r.PathValue("+"), r.PathValue("+1"), r.Pattern)
+		assert.NoError(t, err)
+	}))
+	apptest.ExpectBody(t, app, "/orgs/gofiber/repos/fiber/files/a/b", fiber.StatusOK,
+		"gofiber|fiber|a/b|a/b|/orgs/:org/repos/:repo/files/+")
+}
+
+// Test_HTTPMiddleware_PathValuesOfItsRoute pins that a middleware is given the params of the route it is mounted on
+// but no pattern: the route that serves the request is not chosen yet, as for a middleware in front of a ServeMux.
+func Test_HTTPMiddleware_PathValuesOfItsRoute(t *testing.T) {
+	t.Parallel()
+	seen := make(chan string, 1)
+	app := fiber.New()
+	app.Use("/orgs/:org", HTTPMiddleware(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			seen <- fmt.Sprintf("%s|%q", r.PathValue("org"), r.Pattern)
+			next.ServeHTTP(w, r)
+		})
+	}))
+	app.Get("/orgs/:org/repos", func(c fiber.Ctx) error { return c.SendString("repos of " + c.Params("org")) })
+	apptest.ExpectBody(t, app, "/orgs/gofiber/repos", fiber.StatusOK, "repos of gofiber")
+	require.Equal(t, `gofiber|""`, apptest.Recv(t, seen, 10*time.Second))
+}
+
+// Test_HTTPHandler_MountedServeMuxRoutes pins that a ServeMux mounted on a route routes the request as it would on its
+// own: its pattern and path values stand over those the route hands on, and the route's own params stay readable.
+func Test_HTTPHandler_MountedServeMuxRoutes(t *testing.T) {
+	t.Parallel()
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /orgs/{name}/items/{id}", func(w http.ResponseWriter, r *http.Request) {
+		_, err := fmt.Fprintf(w, "%s|%s|%s|%s", r.PathValue("id"), r.PathValue("name"), r.PathValue("org"), r.Pattern)
+		assert.NoError(t, err)
+	})
+	app := fiber.New()
+	app.Use("/orgs/:org", mux)
+	apptest.ExpectBody(t, app, "/orgs/acme/items/7", fiber.StatusOK, "7|acme|acme|GET /orgs/{name}/items/{id}")
+}
+
+// Test_HTTPHandler_RequestContextCarriesFiberContext pins that the handler's request context answers with c.Locals,
+// then with the values of c.Context(), but not its deadline or cancellation (see
+// Test_HTTPHandler_StreamOutlivesCancelingMiddleware), and with the address the request arrived at, as net/http's
+// server sets it.
+func Test_HTTPHandler_RequestContextCarriesFiberContext(t *testing.T) {
+	t.Parallel()
+	type ctxKey struct{}
+	deadline := time.Now().Add(-time.Minute)
+	for name, register := range adaptedRegistrations {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Use(func(c fiber.Ctx) error {
+				c.Locals(earlierKey("a"), "local")
+				ctx, cancel := context.WithDeadline(context.WithValue(c.Context(), ctxKey{}, "span"), deadline)
+				defer cancel()
+				c.SetContext(ctx)
+				return c.Next()
+			})
+			register(app, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				ctx := r.Context()
+				got, ok := ctx.Deadline()
+				addr, isAddr := ctx.Value(http.LocalAddrContextKey).(net.Addr)
+				_, err := fmt.Fprintf(w, "%v|%v|%v|%v|%v|%v", ctx.Value(earlierKey("a")), ctx.Value(ctxKey{}), ok && got.Equal(deadline),
+					ctx.Err(), isAddr, addr)
+				assert.NoError(t, err)
+			}))
+			apptest.ExpectBody(t, app, "/stream/x", fiber.StatusOK, "local|span|false|<nil>|true|0.0.0.0:0")
+		})
+	}
+}
+
+// Test_HTTPHandler_StreamOutlivesCancelingMiddleware pins that a handler that flushed keeps its request context once
+// the Fiber handlers in front of it returned, although a middleware cancels its c.Context() as c.Next() returns, as
+// timeout.New does once its handler returned: a net/http server ends it only once the client has left.
+func Test_HTTPHandler_StreamOutlivesCancelingMiddleware(t *testing.T) {
+	t.Parallel()
+	setups := map[string]func(app *fiber.App, h http.Handler){
+		"timeout.New": func(app *fiber.App, h http.Handler) {
+			app.All("/stream/*", timeout.New(HTTPHandler(h), timeout.Config{Timeout: 10 * time.Second}))
+		},
+	}
+	for name, register := range adaptedRegistrations {
+		setups["cancel on return/"+name] = func(app *fiber.App, h http.Handler) {
+			app.Use(func(c fiber.Ctx) error {
+				ctx, cancel := context.WithCancel(c.Context())
+				defer cancel()
+				c.SetContext(ctx)
+				return c.Next()
+			})
+			register(app, h)
+		}
+	}
+	for name, setup := range setups {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			unwound, ended := make(chan struct{}), make(chan error, 1)
+			app := fiber.New()
+			app.Use(func(c fiber.Ctx) error {
+				err := c.Next() // returns once the handler flushed and the middleware behind canceled its context
+				close(unwound)
+				return err
+			})
+			setup(app, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, err := io.WriteString(w, "first chunk\n")
+				assert.NoError(t, err)
+				assert.NoError(t, http.NewResponseController(w).Flush())
+				select {
+				case <-unwound:
+				case <-time.After(10 * time.Second):
+				}
+				ended <- r.Context().Err()
+				_, err = io.WriteString(w, "last chunk\n")
+				assert.NoError(t, err)
+			}))
+			resp := apptest.Do(t, app, "/stream/x")
+			require.Equal(t, "first chunk\nlast chunk\n", apptest.Body(t, resp))
+			require.NoError(t, apptest.Recv(t, ended, 10*time.Second), "the stream was ended with the middleware's context")
+		})
+	}
+}
+
+// Test_HTTPHandler_RequestContextEndsOnShutdown pins that, where c.Context() cannot be canceled, the handler's
+// request context ends when the server shuts down, as the RequestCtx it stands in for did, so that a streaming loop
+// waiting on it returns.
+func Test_HTTPHandler_RequestContextEndsOnShutdown(t *testing.T) {
+	t.Parallel()
+	for name, register := range adaptedRegistrations {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			waiting, ended := make(chan struct{}), make(chan error, 1)
+			app := fiber.New()
+			register(app, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				close(waiting)
+				select {
+				case <-r.Context().Done():
+					ended <- r.Context().Err()
+				case <-time.After(10 * time.Second):
+					ended <- errors.New("the shutdown did not reach the handler")
+				}
+			}))
+			conn := apptest.Dial(t, apptest.Serve(t, app, fiber.ListenConfig{DisableStartupMessage: true}))
+			_, err := io.WriteString(conn, "GET /stream/x HTTP/1.1\r\nHost: example.com\r\n\r\n")
+			require.NoError(t, err)
+			apptest.Recv(t, waiting, 10*time.Second, "the handler did not start")
+			require.NoError(t, app.Shutdown())
+			require.ErrorIs(t, apptest.Recv(t, ended, 10*time.Second), context.Canceled)
+		})
+	}
+}
+
+// Test_HTTPHandler_RemovesMultipartFiles pins that the temporary files of a form the handler parsed are removed once
+// it returned, as net/http's server removes them: fasthttpadaptor removes those of the request it built, so the
+// handler has to be given that request, with the context of its own set in place, and no copy.
+func Test_HTTPHandler_RemovesMultipartFiles(t *testing.T) {
+	t.Parallel()
+	var body bytes.Buffer
+	form := multipart.NewWriter(&body)
+	part, err := form.CreateFormFile("file", "upload.txt")
+	require.NoError(t, err)
+	_, err = io.WriteString(part, "more than the one byte the form may keep in memory")
+	require.NoError(t, err)
+	require.NoError(t, form.Close())
+	for name, register := range adaptedRegistrations {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			files := make(chan string, 1)
+			app := fiber.New()
+			register(app, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				name := ""
+				defer func() { files <- name }()
+				if !assert.NoError(t, r.ParseMultipartForm(1)) {
+					return
+				}
+				f, err := r.MultipartForm.File["file"][0].Open()
+				if !assert.NoError(t, err) {
+					return
+				}
+				if onDisk, ok := f.(*os.File); assert.True(t, ok, "the part should be in a temporary file") {
+					name = onDisk.Name()
+				}
+				assert.NoError(t, f.Close())
+			}))
+			req := httptest.NewRequest(fiber.MethodPost, "/stream/x", bytes.NewReader(body.Bytes()))
+			req.Header.Set(fiber.HeaderContentType, form.FormDataContentType())
+			apptest.Expect(t, app, req, fiber.StatusOK)
+			file := apptest.Recv(t, files, 10*time.Second)
+			require.NotEmpty(t, file)
+			_, err := os.Stat(file)
+			require.ErrorIs(t, err, os.ErrNotExist, "the temporary file of the form is left behind")
+		})
+	}
+}
+
+// Test_HTTPMiddleware_CopiesOnlyWhatTheMiddlewareAdded pins that the values HTTPMiddleware copies onto c.Locals are
+// those the middleware added to its request context, not those of c.Context() the adaptor put into it.
+func Test_HTTPMiddleware_CopiesOnlyWhatTheMiddlewareAdded(t *testing.T) {
+	t.Parallel()
+	type userKey struct{}
+	type middlewareKey struct{}
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		c.SetContext(context.WithValue(c.Context(), userKey{}, "user"))
+		return c.Next()
+	})
+	app.Use(HTTPMiddleware(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), middlewareKey{}, "middleware")))
+		})
+	}))
+	app.Get("/", func(c fiber.Ctx) error {
+		return c.SendString(fmt.Sprintf("%v|%v", c.Locals(userKey{}), c.Locals(middlewareKey{})))
+	})
+	apptest.ExpectBody(t, app, "/", fiber.StatusOK, "<nil>|middleware")
+}
+
+// Test_FiberApp_ContextCarriesRequestContext pins that c.Context() holds the values of the net/http request's context,
+// as a middleware in front stores them, whichever way the adaptor serves Fiber, and hands them on to a net/http handler
+// the app adapts, but not its cancellation: a client that left is no timeout for timeout.New, which answers as its
+// handler does.
+func Test_FiberApp_ContextCarriesRequestContext(t *testing.T) {
+	t.Parallel()
+	type ctxKey struct{}
+	read := func(c fiber.Ctx) error {
+		ctx := c.Context()
+		return c.SendString(fmt.Sprintf("%v|%v", ctx.Value(ctxKey{}), ctx.Err()))
+	}
+	app := fiber.New()
+	app.Get("/", read)
+	app.Get("/timeout", timeout.New(read, timeout.Config{Timeout: 10 * time.Second}))
+	app.Get("/adapted", HTTPHandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, err := fmt.Fprintf(w, "%v|%v", r.Context().Value(ctxKey{}), r.Context().Err())
+		assert.NoError(t, err)
+	}))
+	ctx, cancel := context.WithCancel(context.WithValue(context.Background(), ctxKey{}, "span"))
+	cancel() // as when the client left
+	for _, tc := range []struct {
+		h            http.Handler
+		name, target string
+	}{
+		{name: "FiberApp", h: FiberApp(app), target: "/"},
+		{name: "FiberApp behind timeout.New", h: FiberApp(app), target: "/timeout"},
+		{name: "FiberApp to an adapted handler", h: FiberApp(app), target: "/adapted"},
+		{name: "FiberHandlerFunc", h: FiberHandlerFunc(read), target: "/"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			rec := httptest.NewRecorder()
+			tc.h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.target, http.NoBody).WithContext(ctx))
+			require.Equal(t, http.StatusOK, rec.Code)
+			require.Equal(t, "span|<nil>", rec.Body.String())
+		})
+	}
+}
+
+// closerContext is a request context that implements io.Closer, which a pooled ctx closes among its user values.
+type closerContext struct {
+	context.Context //nolint:containedctx // the context is the request's, which the test checks is not closed
+	closed          *atomic.Int32
+}
+
+func (c closerContext) Close() error {
+	c.closed.Add(1)
+	return nil
+}
+
+func Test_FiberApp_DoesNotCloseRequestContext(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Get("/", func(c fiber.Ctx) error { return c.SendString("ok") })
+	var closed atomic.Int32
+	req := httptest.NewRequest(http.MethodGet, "/", http.NoBody).WithContext(closerContext{Context: context.Background(), closed: &closed})
+	rec := httptest.NewRecorder()
+	FiberApp(app)(rec, req)
+	require.Equal(t, "ok", rec.Body.String())
+	require.Zero(t, closed.Load())
+}
+
+func Test_FiberApp_GETOnlyErrorHandlerReadsRequestContext(t *testing.T) {
+	t.Parallel()
+	type ctxKey struct{}
+	app := fiber.New(fiber.Config{
+		GETOnly: true,
+		ErrorHandler: func(c fiber.Ctx, _ error) error {
+			return c.Status(fiber.StatusMethodNotAllowed).SendString(fmt.Sprint(c.Context().Value(ctxKey{})))
+		},
+	})
+	app.Get("/", func(c fiber.Ctx) error { return c.SendString("ok") })
+	req := httptest.NewRequest(http.MethodPost, "/", http.NoBody)
+	req = req.WithContext(context.WithValue(req.Context(), ctxKey{}, "span"))
+	rec := httptest.NewRecorder()
+	FiberApp(app)(rec, req)
+	require.Equal(t, fiber.StatusMethodNotAllowed, rec.Code)
+	require.Equal(t, "span", rec.Body.String())
+}
+
+// Test_FiberApp_Server pins what a net/http server hands the app through FiberApp: the context of its request, which
+// holds the server, reaches c.Context(), and a TLS connection makes the request secure.
+func Test_FiberApp_Server(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Get("/", func(c fiber.Ctx) error {
+		_, hasServer := c.Context().Value(http.ServerContextKey).(*http.Server)
+		return c.SendString(fmt.Sprintf("%s|%v", c.Scheme(), hasServer))
+	})
+	srv := httptest.NewTLSServer(FiberApp(app))
+	t.Cleanup(srv.Close)
+	resp, err := srv.Client().Get(srv.URL)
+	require.NoError(t, err)
+	require.Equal(t, fiber.StatusOK, resp.StatusCode)
+	require.Equal(t, "https|true", apptest.Body(t, resp))
+}
+
+// Test_ConvertRequest_RouteAndContext pins that the request ConvertRequest builds is given what an adapted handler's
+// request is: the params of the route as path values, decoded once, its path as the pattern, which a middleware is
+// not given, and a context that answers with c.Locals as they were, then with c.Context(), and never ends.
+func Test_ConvertRequest_RouteAndContext(t *testing.T) {
+	t.Parallel()
+	type ctxKey struct{}
+	describe := func(c fiber.Ctx) (string, error) {
+		c.Locals("local", "from-locals")
+		c.SetContext(context.WithValue(c.Context(), ctxKey{}, "span"))
+		r, err := ConvertRequest(c, true)
+		if err != nil {
+			return "", err
+		}
+		c.Locals("local", "changed")
+		ctx := r.Context()
+		return fmt.Sprintf("%s|%s|%s|%v|%v|%v|%v", r.PathValue("id"), r.PathValue("*"), r.Pattern, ctx.Value("local"),
+			ctx.Value(ctxKey{}), ctx.Done() == nil, ctx.Err()), nil
+	}
+	app := fiber.New()
+	app.Use("/mw/:id", func(c fiber.Ctx) error {
+		desc, err := describe(c)
+		if err != nil {
+			return err
+		}
+		return c.SendString(desc)
+	})
+	app.Get("/users/:id/files/*", func(c fiber.Ctx) error {
+		desc, err := describe(c)
+		if err != nil {
+			return err
+		}
+		return c.SendString(desc)
+	})
+	apptest.ExpectBody(t, app, "/users/a%20b/files/x/y", fiber.StatusOK, "a b|x/y|/users/:id/files/*|from-locals|span|true|<nil>")
+	apptest.ExpectBody(t, app, "/mw/7/z", fiber.StatusOK, "7|||from-locals|span|true|<nil>")
+}
+
+// Test_HTTPHandler_WebDAV pins that the WebDAV handler of golang.org/x/net serves its methods through Use once the app
+// takes them (RequestMethods), and that an app that does not answers them with 501 Not Implemented before any handler.
+func Test_HTTPHandler_WebDAV(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "a.txt"), []byte("hello"), 0o600))
+	dav := &webdav.Handler{Prefix: "/dav", FileSystem: webdav.Dir(dir), LockSystem: webdav.NewMemLS()}
+	app := fiber.New(fiber.Config{RequestMethods: append(slices.Clone(fiber.DefaultMethods), "PROPFIND", "MKCOL")})
+	app.Use("/dav", dav)
+	resp := apptest.Expect(t, app, apptest.Req("PROPFIND", "/dav/", apptest.WithHeader("Depth", "1")), fiber.StatusMultiStatus)
+	require.Contains(t, apptest.Body(t, resp), "<D:href>/dav/a.txt</D:href>")
+	apptest.Expect(t, app, apptest.Req("MKCOL", "/dav/sub"), fiber.StatusCreated)
+	apptest.ExpectBody(t, app, "/dav/a.txt", fiber.StatusOK, "hello")
+
+	plain := fiber.New()
+	plain.Use("/dav", dav)
+	apptest.Expect(t, plain, apptest.Req("PROPFIND", "/dav/"), fiber.StatusNotImplemented)
+}

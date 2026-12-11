@@ -1633,6 +1633,84 @@ func Test_App_ShutdownWithTimeout_WaitsForStreamedBody(t *testing.T) {
 	require.True(t, <-streamDone, "shutdown returned while the body was still being written")
 }
 
+// Test_App_ShutdownSignal covers the counting: closed while a shutdown runs, and open
+// again once every one that began has returned.
+func Test_App_ShutdownSignal(t *testing.T) {
+	t.Parallel()
+	begin, end := (*shutdownSignal).begin, (*shutdownSignal).end
+	for _, tc := range []struct {
+		name   string
+		steps  []func(*shutdownSignal)
+		closed bool
+	}{
+		{name: "no shutdown"},
+		{name: "shutdown runs", steps: []func(*shutdownSignal){begin}, closed: true},
+		{name: "shutdown returned", steps: []func(*shutdownSignal){begin, end}},
+		{name: "one of two shutdowns returned", steps: []func(*shutdownSignal){begin, begin, end}, closed: true},
+		{name: "both shutdowns returned", steps: []func(*shutdownSignal){begin, begin, end, end}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var signal shutdownSignal
+			for _, step := range tc.steps {
+				step(&signal)
+			}
+			closed := false
+			select {
+			case <-signal.wait():
+				closed = true
+			default:
+			}
+			require.Equal(t, tc.closed, closed)
+		})
+	}
+}
+
+// The signal closes once the pre-shutdown hooks are done, so a handler that waits for it lets
+// the shutdown finish, and it is open again for the post-shutdown hooks.
+func Test_App_ShutdownSignalDuringShutdown(t *testing.T) {
+	t.Parallel()
+	app := New()
+	entered := make(chan struct{})
+	app.Get("/", func(c Ctx) error {
+		close(entered)
+		<-c.App().ShutdownSignal()
+		return nil
+	})
+	isClosed := func() bool {
+		select {
+		case <-app.ShutdownSignal():
+			return true
+		default:
+			return false
+		}
+	}
+	var closedInPre, closedInPost bool
+	app.Hooks().OnPreShutdown(func() error {
+		closedInPre = isClosed()
+		return nil
+	})
+	app.Hooks().OnPostShutdown(func(error) error {
+		closedInPost = isClosed()
+		return nil
+	})
+	ln := appListen(t, app, ListenConfig{DisableStartupMessage: true})
+
+	conn, err := ln.Dial()
+	require.NoError(t, err)
+	_, err = conn.Write([]byte("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"))
+	require.NoError(t, err)
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("the handler did not start")
+	}
+	require.NoError(t, app.ShutdownWithTimeout(5*time.Second), "the shutdown waited for the handler")
+	require.False(t, closedInPre)
+	require.False(t, closedInPost)
+	require.False(t, isClosed())
+}
+
 // Test_App_Shutdown_ContextNotCanceled pins #3431: c.Context() stays usable for
 // in-flight work during graceful shutdown (unlike RequestCtx.Done()).
 func Test_App_Shutdown_ContextNotCanceled(t *testing.T) {

@@ -1,6 +1,7 @@
 package fiber
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -704,6 +705,31 @@ func TestCollectHandlers_Nil(t *testing.T) {
 	require.PanicsWithValue(t, "nil: invalid handler #0 (<nil>)\n", func() { collectHandlers("nil", nil) })
 }
 
+// Test_HTTPHandler_Direct_PathValuesAndContext pins what a directly registered handler is given besides the request
+// line: the route's params as path values, decoded once whatever UnescapePath says, the route's path as the pattern,
+// and a request context that answers with c.Locals and c.Context().
+func Test_HTTPHandler_Direct_PathValuesAndContext(t *testing.T) {
+	t.Parallel()
+	type ctxKey struct{}
+	for _, unescape := range []bool{false, true} {
+		t.Run(fmt.Sprint("unescape=", unescape), func(t *testing.T) {
+			t.Parallel()
+			app := New(Config{UnescapePath: unescape})
+			app.Use(func(c Ctx) error {
+				c.Locals("local", "from-locals")
+				c.SetContext(context.WithValue(c.Context(), ctxKey{}, "from-context"))
+				return c.Next()
+			})
+			app.Get("/users/:id/files/*", func(w http.ResponseWriter, r *http.Request) {
+				_, err := fmt.Fprintf(w, "%s|%s|%s|%v|%v", r.PathValue("id"), r.PathValue("*"), r.Pattern,
+					r.Context().Value("local"), r.Context().Value(ctxKey{}))
+				assert.NoError(t, err)
+			})
+			apptest.ExpectBody(t, app, "/users/%2570/files/a%20b/c", StatusOK, "%70|a b/c|/users/:id/files/*|from-locals|from-context")
+		})
+	}
+}
+
 // serveRawTarget runs app on a request whose request line carries target as is.
 func serveRawTarget(t *testing.T, app *App, target string) *fasthttp.Response {
 	t.Helper()
@@ -1220,25 +1246,28 @@ func Test_HTTPHandler_Direct_RestoresRequestLine(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			var after string
+			var (
+				after   string
+				nextErr error
+			)
 			app := New()
 			app.Use(func(c Ctx) error {
-				defer func() {
-					after = c.OriginalURL()
-					if recover() != nil {
-						c.Status(StatusTeapot)
-					}
-				}()
-				return c.Next()
+				nextErr = c.Next()
+				after = c.OriginalURL()
+				return nextErr
 			})
 			app.Get("/pub/*", tc.handler)
 
 			resp := serveRawTarget(t, app, target)
 			require.Equal(t, target, after)
 			if tc.panics {
-				require.Equal(t, StatusTeapot, resp.StatusCode())
+				// The panic is answered for: c.Next() returns it, with its value, and the ErrorHandler answers 500.
+				require.EqualError(t, nextErr, "net/http handler panicked")
+				require.EqualError(t, errors.Unwrap(nextErr), "direct handler")
+				require.Equal(t, StatusInternalServerError, resp.StatusCode())
 				return
 			}
+			require.NoError(t, nextErr)
 			require.Equal(t, StatusOK, resp.StatusCode())
 			require.Equal(t, "/pub/x%20y?q=%2F /pub/x y", string(resp.Body()))
 		})
