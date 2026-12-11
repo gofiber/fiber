@@ -95,15 +95,14 @@ func (cfg *Config) skipsHit(c fiber.Ctx, err error) bool {
 		(cfg.SkipFailedRequests && statusCode >= fiber.StatusBadRequest)
 }
 
-// failedRefusal reports whether the response a custom LimitReached gave a refusal is a failure, which
-// SkipFailedRequests skips. SkipSuccessfulRequests does not apply: it never skipped a refusal.
-func failedRefusal(c fiber.Ctx, err error) bool {
+// skipsRefusal reports whether a custom LimitReached kept the 429 or returned a failure that SkipFailedRequests skips.
+func (cfg *Config) skipsRefusal(c fiber.Ctx, err error) bool {
 	statusCode := getEffectiveStatusCode(c, err)
 	// A timed-out request is judged by the timeout response alone: its abandoned handler may still write c.
 	if timeoutResponse(c) == nil && unsent.NoFinal(c.RequestCtx(), statusCode) {
 		return false
 	}
-	return statusCode >= fiber.StatusBadRequest
+	return statusCode == fiber.StatusTooManyRequests || (cfg.SkipFailedRequests && statusCode >= fiber.StatusBadRequest)
 }
 
 // reject sets Retry-After (RFC 9110 section 10.2.3, RFC 6585 section 4) and 429, then calls LimitReached.

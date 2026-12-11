@@ -1507,7 +1507,7 @@ func Test_Limiter_RawConfigIsNotModified(t *testing.T) {
 	}
 }
 
-// Remaining reads 0 although rejected requests keep their hit.
+// A custom 403 refusal still counts with SkipSuccessfulRequests, so remaining must be clamped to zero.
 func Test_Limiter_RemainingHeaderIsNeverNegative(t *testing.T) {
 	t.Parallel()
 	for _, strategy := range windowStrategies {
@@ -1521,6 +1521,7 @@ func Test_Limiter_RemainingHeaderIsNeverNegative(t *testing.T) {
 				Expiration:             time.Minute,
 				SkipSuccessfulRequests: true,
 				LimiterMiddleware:      strategy.handler,
+				LimitReached:           func(fiber.Ctx) error { return fiber.ErrForbidden },
 				clock:                  clock.Now,
 				Storage:                storagetest.New(),
 			}))
@@ -1539,7 +1540,7 @@ func Test_Limiter_RemainingHeaderIsNeverNegative(t *testing.T) {
 
 			<-started
 			for range 2 {
-				apptest.Expect(t, app, "/fast", fiber.StatusTooManyRequests)
+				apptest.Expect(t, app, "/fast", fiber.StatusForbidden)
 			}
 			close(release)
 

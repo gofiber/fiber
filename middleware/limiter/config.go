@@ -86,6 +86,7 @@ type Config struct {
 	SkipFailedRequests bool
 
 	// When set to true, requests with StatusCode < 400 won't be counted.
+	// A 429 from LimitReached is also skipped. A 429 from an application handler still counts.
 	// A handler error that is not a *fiber.Error counts as a 500 unless it set an error status.
 	//
 	// Default: false
