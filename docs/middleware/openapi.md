@@ -576,7 +576,8 @@ openapi.Doc(app.Post("/users", createUser)).
 ### The `default` response
 
 A status of `0` addresses the OpenAPI `default` response — the one that applies
-to any status code not listed explicitly. Every status-taking helper accepts it:
+to any status code not listed explicitly. The response helpers accept it; the
+error helpers (`Errors`, `WithErrors`) take a status from 400 to 599 only:
 
 ```go
 openapi.Doc(app.Get("/users", listUsers)).
@@ -954,9 +955,15 @@ openapi.TypedSSE(app, "/orders/:id/events", map[string]any{
 - The request (`*OrderRef`) is bound, transformed and validated before the stream
   starts, as on a [typed route](#typed-routes), so a bad request is answered with
   a `400` rather than a stream; `WithStrict` rejects undeclared query parameters.
-- `Send` writes strings and byte slices as they are and other values as JSON. It
-  returns `openapi.ErrUnknownEvent` for data of a type no event has, and the
-  stream's error once the stream has ended, such as when the client went away.
+- `Send` writes strings, byte slices and `json.RawMessage` as they are (pointers
+  to them too) and other values as JSON, so a `[]byte` event is documented as a
+  string and a `json.RawMessage` one with an empty schema. It returns
+  `openapi.ErrUnknownEvent` for data of a type no event has, and the stream's
+  error once the stream has ended, such as when the client went away.
+- The status and headers are sent when the stream opens, before the handler
+  runs, so an error the handler returns cannot become an HTTP error: the
+  stream's `OnClose` receives it. `WithErrors` document the answers given
+  before the stream opens.
   `Stream()` returns the `*sse.Stream`, for comments, the retry delay,
   `LastEventID` and the stream's context.
 - `WithSSEConfig(sse.Config{...})` sets the stream's retry delay, heartbeat,
@@ -971,7 +978,8 @@ openapi.TypedSSE(app, "/orders/:id/events", map[string]any{
 `TypedSSE` takes `WithMiddleware`, `WithStrict`, `WithRequestTransform`,
 `WithErrors` and `WithErrorsFrom`. It panics on `WithStatus`, `WithProduces`,
 `WithResponseTransform` or `WithStrictBody`, which shape a response or a body,
-on no events, on an empty event name or one with a line break, on a nil value,
+on no events, on an empty event name, one with a line break or one with
+surrounding spaces (which the stream would trim), on a nil value,
 and on two events of the same type, as a sent value could not name its event.
 
 ### Problem details (RFC 9457)
@@ -1320,7 +1328,8 @@ openapi.Doc(app.Get("/events", events)).ResponseContent(fiber.StatusOK, "A strea
 ### Tag metadata (OpenAPI 3.2)
 
 `Tag` also has `Summary`, `Parent` and `Kind`, written for 3.2 only. `Parent`
-must name another tag of `Tags`; `New` panics otherwise.
+must name another tag of `Tags`, and following the parents must never lead back
+to the tag (`a` → `b` → `a`); `New` panics otherwise.
 
 ### OpenAPI 3.2 document fields
 
@@ -1590,9 +1599,10 @@ on a prefix that covers its path, documents itself:
   - `Path` equal to `UIPath`, or an `OAuth2RedirectPath` equal to either;
   - a `Servers` entry the specification rejects (a variable without a
     `Default`, a `Default` outside its `Enum`, or an undeclared `{name}` in the
-    URL);
+    URL); an empty `Default` is accepted when `Enum` lists `""`;
   - an `Extensions` or `InfoExtensions` key that does not start with `x-`;
-  - a `Tag.Parent` that names no other tag of `Tags`;
+  - a `Tag.Parent` that names no other tag of `Tags`, or parents that lead back
+    to the tag;
   - a nil key in `TypeSchemas`;
   - more than 47 `Middleware` entries, or one without a `Handler`;
   - a `KeyAuthLookup` whose `In` is not `header`, `query` or `cookie`, or a
