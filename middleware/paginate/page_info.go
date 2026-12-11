@@ -189,14 +189,14 @@ func buildPaginationURL(baseURL, pageParam, pageValue, limitParam, limitValue st
 	return escapeURIBytes(path) + "?" + encodeQueryValues(q) + escapeURIBytes(fragment)
 }
 
-// escapeURIBytes percent-encodes the bytes a URI may not hold, as redirects and
-// c.Links do: controls, space, DEL, non-ASCII, '"', '<' and '>'.
+// escapeURIBytes percent-encodes the bytes a URI may not hold (controls, space,
+// DEL, non-ASCII, '"', '<', '>') and '\', which a browser reads as '/'.
 func escapeURIBytes(s string) string {
 	const upperHex = "0123456789ABCDEF"
 	var buf []byte
 	for i := 0; i < len(s); i++ {
 		c := s[i]
-		if c > ' ' && c < 0x7f && c != '"' && c != '<' && c != '>' {
+		if c > ' ' && c < 0x7f && c != '"' && c != '<' && c != '>' && c != '\\' {
 			if buf != nil {
 				buf = append(buf, c)
 			}

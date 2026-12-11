@@ -172,6 +172,12 @@ func Test_PageInfoPageURLs(t *testing.T) {
 			PageInfo{Page: 2, Limit: 10},
 		},
 		{
+			// /\evil.example would lead a browser to that host
+			next, "Next escapes a backslash", "/\\evil.example/items?page=2",
+			"/%5Cevil.example/items?limit=10&page=3",
+			PageInfo{Page: 2, Limit: 10},
+		},
+		{
 			next, "Next keeps an escaped path as it is", "/a%20b/c%2Fd?page=2",
 			"/a%20b/c%2Fd?limit=10&page=3",
 			PageInfo{Page: 2, Limit: 10},
