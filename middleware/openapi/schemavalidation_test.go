@@ -438,6 +438,35 @@ func Test_OpenAPI_SchemaCheckUniqueItems(t *testing.T) {
 	require.False(t, jsonEqual("1", json.Number("1")))
 }
 
+func Test_OpenAPI_SchemaCheckBooleanSubschemasAndTypedEnums(t *testing.T) {
+	t.Parallel()
+	require.Equal(t, []string{"not"}, checkValue(t, map[string]any{"not": true}, `1`), "not: true excludes every value")
+	require.Empty(t, checkValue(t, map[string]any{"not": false}, `1`))
+	require.Empty(t, checkValue(t, map[string]any{"anyOf": []any{true}}, `1`), "anyOf: [true] matches every value")
+	require.Equal(t, []string{"anyOf"}, checkValue(t, map[string]any{"anyOf": []any{false}}, `1`))
+	require.Equal(t, []string{"oneOf"}, checkValue(t, map[string]any{"oneOf": []any{true, true}}, `1`))
+	require.Empty(t, checkValue(t, map[string]any{"oneOf": []any{true, false}}, `1`))
+	require.Equal(t, []string{"false"}, checkValue(t, map[string]any{"allOf": []any{false}}, `1`))
+	require.Equal(t, []string{"false"}, checkValue(t, map[string]any{"if": true, "then": false}, `1`))
+	require.Empty(t, checkValue(t, map[string]any{"if": false, "then": false}, `1`))
+	require.Equal(t, []string{"false"}, checkValue(t, map[string]any{"type": "array", "items": false}, `[1]`))
+	require.Equal(t, []string{"false"}, checkValue(t, map[string]any{"type": "object", "properties": map[string]any{"a": false}}, `{"a":1}`))
+
+	typed := map[string]any{"type": "string", "enum": []string{"ok"}}
+	require.Empty(t, checkValue(t, typed, `"ok"`))
+	require.Equal(t, []string{"enum"}, checkValue(t, typed, `"other"`), "an enum written as []string is enforced")
+
+	require.NotPanics(t, func() {
+		newSchemaChecker("test", nil, map[string]any{"type": "object", "example": map[string]any{"pattern": "["}, "default": map[string]any{"pattern": "("}})
+	}, "a pattern key inside an example or a default is data, not a schema")
+	require.Panics(t, func() {
+		newSchemaChecker("test", nil, map[string]any{"type": "object", "properties": map[string]any{"a": map[string]any{"pattern": "["}}})
+	})
+	require.Panics(t, func() {
+		newSchemaChecker("test", nil, map[string]any{"allOf": []any{map[string]any{"items": map[string]any{"pattern": "["}}}})
+	})
+}
+
 func Test_jsonDecimal(t *testing.T) {
 	t.Parallel()
 	parse := func(text string) jsonDecimal {

@@ -336,26 +336,35 @@ func newSchemaChecker(owner string, components map[string]map[string]any, schema
 	c := &schemaChecker{components: components, patterns: map[string]*regexp.Regexp{}}
 	var walk func(v any, depth int)
 	walk = func(v any, depth int) {
-		if depth > maxSchemaDepth {
-			return
+		node, ok := v.(map[string]any)
+		if !ok || depth > maxSchemaDepth {
+			return // a Boolean schema, or a value that is no schema
 		}
-		switch node := v.(type) {
-		case map[string]any:
-			if pattern, ok := node["pattern"].(string); ok {
-				if _, known := c.patterns[pattern]; !known {
-					compiled, err := regexp.Compile(pattern)
-					if err != nil {
-						panic(fmt.Sprintf("openapi: WithSchemaValidation on %s cannot compile the pattern %q: %v", owner, pattern, err))
-					}
-					c.patterns[pattern] = compiled
+		if pattern, ok := node["pattern"].(string); ok {
+			if _, known := c.patterns[pattern]; !known {
+				compiled, err := regexp.Compile(pattern)
+				if err != nil {
+					panic(fmt.Sprintf("openapi: WithSchemaValidation on %s cannot compile the pattern %q: %v", owner, pattern, err))
+				}
+				c.patterns[pattern] = compiled
+			}
+		}
+		// Only the keywords that hold subschemas: an example or a default can hold a "pattern" key that is data.
+		for _, key := range [...]string{schemaKeyItems, schemaKeyAdditional, schemaKeyNot, "if", schemaKeyThen, schemaKeyElse, ruleContains, "propertyNames"} {
+			walk(node[key], depth+1)
+		}
+		for _, key := range [...]string{schemaKeyAllOf, schemaKeyAnyOf, schemaKeyOneOf, "prefixItems"} {
+			if list, ok := node[key].([]any); ok {
+				for _, sub := range list {
+					walk(sub, depth+1)
 				}
 			}
-			for _, child := range node {
-				walk(child, depth+1)
-			}
-		case []any:
-			for _, child := range node {
-				walk(child, depth+1)
+		}
+		for _, key := range [...]string{schemaKeyProperties, "patternProperties", "$defs", "definitions", "dependentSchemas"} {
+			if subs, ok := node[key].(map[string]any); ok {
+				for _, sub := range subs {
+					walk(sub, depth+1)
+				}
 			}
 		}
 	}
@@ -389,6 +398,32 @@ func (c *schemaChecker) valid(schema map[string]any, value any, depth int) bool 
 	scratch := checkState{limit: 1}
 	c.check(schema, value, "", &scratch, depth)
 	return len(scratch.errs) == 0
+}
+
+// validSub reports whether value matches a subschema, which JSON Schema allows to be a Boolean: true matches every
+// value and false none. Anything else is no schema and constrains nothing.
+func (c *schemaChecker) validSub(sub, value any, depth int) bool {
+	switch schema := sub.(type) {
+	case bool:
+		return schema
+	case map[string]any:
+		return c.valid(schema, value, depth)
+	default:
+		return true
+	}
+}
+
+// checkSub checks value against a subschema, recording its errors: a false subschema rejects every value.
+func (c *schemaChecker) checkSub(sub, value any, path string, s *checkState, depth int) {
+	switch schema := sub.(type) {
+	case bool:
+		if !schema {
+			s.fail(path, "false", "", "is not allowed")
+		}
+	case map[string]any:
+		c.check(schema, value, path, s, depth)
+	default:
+	}
 }
 
 // deref follows the references of a schema to the one that holds its keywords.
@@ -510,7 +545,8 @@ func hasJSONType(value any, name string) bool {
 
 // checkValues checks enum and const.
 func (*schemaChecker) checkValues(schema map[string]any, value any, path string, s *checkState) {
-	if enum, ok := schema[schemaKeyEnum].([]any); ok && !slices.ContainsFunc(enum, func(allowed any) bool { return jsonEqual(allowed, value) }) {
+	// listOf: a SchemaProvider can write the enum as a typed slice, such as []string, which the document publishes too.
+	if enum, ok := listOf(schema[schemaKeyEnum]); ok && !slices.ContainsFunc(enum, func(allowed any) bool { return jsonEqual(allowed, value) }) {
 		names := make([]string, len(enum))
 		for i, allowed := range enum {
 			names[i] = displayValue(allowed)
@@ -927,9 +963,9 @@ func (c *schemaChecker) checkArray(schema map[string]any, value []any, path stri
 			seen[key] = struct{}{}
 		}
 	}
-	if items, ok := schema[schemaKeyItems].(map[string]any); ok {
+	if items, ok := schema[schemaKeyItems]; ok {
 		for i, item := range value {
-			c.check(items, item, path+"["+strconv.Itoa(i)+"]", s, depth+1)
+			c.checkSub(items, item, path+"["+strconv.Itoa(i)+"]", s, depth+1)
 		}
 	}
 }
@@ -960,6 +996,10 @@ func (c *schemaChecker) checkObject(schema, value map[string]any, path string, s
 				continue
 			}
 			c.check(property, item, joinPath(path, name), s, depth+1)
+			continue
+		}
+		if property, known := properties[name].(bool); known {
+			c.checkSub(property, item, joinPath(path, name), s, depth+1)
 			continue
 		}
 		switch extra := additional.(type) {
@@ -1016,25 +1056,21 @@ func joinPath(path, name string) string {
 
 // checkComposition checks allOf, anyOf, oneOf, not and if/then/else; a failed branch records nothing itself.
 func (c *schemaChecker) checkComposition(schema map[string]any, value any, path string, s *checkState, depth int) {
+	// A subschema can be a Boolean as well as an object: validSub and checkSub read both.
 	if all, ok := schema[schemaKeyAllOf].([]any); ok {
 		for _, part := range all {
-			if sub, isSchema := part.(map[string]any); isSchema {
-				c.check(sub, value, path, s, depth+1)
-			}
+			c.checkSub(part, value, path, s, depth+1)
 		}
 	}
 	if anyOf, ok := schema[schemaKeyAnyOf].([]any); ok {
-		if !slices.ContainsFunc(anyOf, func(part any) bool {
-			sub, isSchema := part.(map[string]any)
-			return isSchema && c.valid(sub, value, depth+1)
-		}) {
+		if !slices.ContainsFunc(anyOf, func(part any) bool { return c.validSub(part, value, depth+1) }) {
 			s.fail(path, schemaKeyAnyOf, "", "must match at least one of the allowed schemas")
 		}
 	}
 	if oneOf, ok := schema[schemaKeyOneOf].([]any); ok {
 		matched := 0
 		for _, part := range oneOf {
-			if sub, isSchema := part.(map[string]any); isSchema && c.valid(sub, value, depth+1) {
+			if c.validSub(part, value, depth+1) {
 				matched++
 			}
 		}
@@ -1042,16 +1078,16 @@ func (c *schemaChecker) checkComposition(schema map[string]any, value any, path 
 			s.fail(path, schemaKeyOneOf, "", "must match exactly one of the allowed schemas")
 		}
 	}
-	if not, ok := schema[schemaKeyNot].(map[string]any); ok && c.valid(not, value, depth+1) {
+	if not, ok := schema[schemaKeyNot]; ok && c.validSub(not, value, depth+1) {
 		s.fail(path, schemaKeyNot, "", "must not match the excluded schema")
 	}
-	if condition, ok := schema["if"].(map[string]any); ok {
-		branch := "else"
-		if c.valid(condition, value, depth+1) {
+	if condition, ok := schema["if"]; ok {
+		branch := schemaKeyElse
+		if c.validSub(condition, value, depth+1) {
 			branch = schemaKeyThen
 		}
-		if sub, isSchema := schema[branch].(map[string]any); isSchema {
-			c.check(sub, value, path, s, depth+1)
+		if sub, present := schema[branch]; present {
+			c.checkSub(sub, value, path, s, depth+1)
 		}
 	}
 }

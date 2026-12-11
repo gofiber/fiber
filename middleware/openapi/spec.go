@@ -32,6 +32,7 @@ const (
 	ruleMin             = "min"
 	schemaKeyMinimum    = "minimum"
 	schemaKeyThen       = "then"
+	schemaKeyElse       = "else"
 	schemaKeyMaximum    = "maximum"
 	ruleGTE             = "gte"
 	ruleLen             = "len"
