@@ -158,6 +158,24 @@ func Test_Storage_Memory_MaxEntries_Compacts(t *testing.T) {
 	}
 }
 
+// Test_Storage_Memory_MaxEntries_StampWrap pins that eviction drops the entry set longest ago across a wrap of
+// the stamp counter: an entry set again after the wrap is not mistaken for its first slot.
+func Test_Storage_Memory_MaxEntries_StampWrap(t *testing.T) {
+	t.Parallel()
+	val := []byte("v")
+	store := New(Config{MaxEntries: 2})
+	require.NoError(t, store.Set("a", val, 0))
+	store.mux.Lock()
+	store.seq = math.MaxUint32 // as after 2^32-1 Sets of other keys
+	store.mux.Unlock()
+	for _, key := range []string{"b", "a", "c"} {
+		require.NoError(t, store.Set(key, val, 0))
+	}
+	requireMissing(t, store, "b")
+	requireValue(t, store, "a", val)
+	requireValue(t, store, "c", val)
+}
+
 // Test_Storage_Memory_MaxEntries_Reset pins that Reset forgets the order keys were set in along with them.
 func Test_Storage_Memory_MaxEntries_Reset(t *testing.T) {
 	t.Parallel()

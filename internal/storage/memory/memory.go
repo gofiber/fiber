@@ -115,6 +115,9 @@ func (s *Storage) Set(key string, val []byte, exp time.Duration) error {
 	e := Entry{data: valCopy, expiry: expire}
 	s.mux.Lock()
 	if s.maxEntries > 0 {
+		if s.seq == math.MaxUint32 {
+			s.restamp()
+		}
 		s.seq++
 		e.seq = s.seq
 		s.order = append(s.order, orderedKey{key: keyCopy, seq: e.seq})
@@ -125,6 +128,23 @@ func (s *Storage) Set(key string, val []byte, exp time.Duration) error {
 	}
 	s.mux.Unlock()
 	return nil
+}
+
+// restamp numbers the live slots of order afresh from 1, in order, and drops the stale ones, so that the stamps
+// the next Sets take match no slot: called before the counter wraps, once in 2^32 Sets. Called with mux held.
+func (s *Storage) restamp() {
+	live := s.order[:0]
+	var n uint32
+	for _, slot := range s.order[s.head:] {
+		if e, ok := s.db[slot.key]; ok && e.seq == slot.seq {
+			n++
+			e.seq, slot.seq = n, n
+			s.db[slot.key] = e
+			live = append(live, slot)
+		}
+	}
+	clear(s.order[len(live):])
+	s.order, s.head, s.seq = live, 0, n
 }
 
 // evict drops the entries set longest ago until db holds at most maxEntries, skipping the stale slots of
