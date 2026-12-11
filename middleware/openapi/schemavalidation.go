@@ -473,8 +473,8 @@ func hasJSONType(value any, name string) bool {
 		if name != schemaTypeInteger {
 			return false
 		}
-		r, ok := new(big.Rat).SetString(string(v))
-		return ok && r.IsInt()
+		d, ok := parseDecimal(string(v))
+		return ok && d.isInt()
 	case string:
 		return name == schemaTypeString
 	case []any:
@@ -513,10 +513,11 @@ func appendCanonical(dst []byte, v any) []byte {
 	case bool:
 		return strconv.AppendBool(dst, value)
 	case json.Number:
-		if r, ok := new(big.Rat).SetString(string(value)); ok {
-			return append(append(dst, 'n'), r.RatString()...)
+		// The compact form: 1, 1.0 and 10e-1 share a key, and 1e1000000 stays a few bytes long.
+		if d, ok := parseDecimal(string(value)); ok {
+			return d.appendKey(append(dst, 'n'))
 		}
-		return append(append(dst, 'n'), value...)
+		return append(append(dst, 'N'), value...)
 	case string:
 		return strconv.AppendQuote(append(dst, 's'), value)
 	case []any:
@@ -553,9 +554,9 @@ func displayValue(v any) string {
 // jsonEqual compares a schema value (Go numbers, strings, slices, maps) with a decoded JSON value.
 func jsonEqual(schemaValue, value any) bool {
 	if number, ok := value.(json.Number); ok {
-		want, known := numberRat(schemaValue)
-		got, valid := new(big.Rat).SetString(string(number))
-		return known && valid && want.Cmp(got) == 0
+		want, known := schemaDecimal(schemaValue)
+		got, valid := parseDecimal(string(number))
+		return known && valid && want.cmp(got) == 0
 	}
 	switch v := value.(type) {
 	case []any:
@@ -583,6 +584,161 @@ func jsonEqual(schemaValue, value any) bool {
 	default:
 		return schemaValue == value
 	}
+}
+
+// maxDecimalExponentDigits bounds the exponent of a request number; a longer one is rejected, not computed with.
+const maxDecimalExponentDigits = 15
+
+// jsonDecimal is a JSON number as digits × 10^exp, its digits without leading or trailing zeros ("" for zero). It
+// compares and tests numbers exactly without expanding them: 1e1000000 is the digit 1 and an exponent.
+type jsonDecimal struct {
+	digits string
+	exp    int64
+	neg    bool
+}
+
+// parseDecimal reads a number in JSON syntax; false for another syntax or an exponent of more than
+// maxDecimalExponentDigits digits.
+func parseDecimal(text string) (jsonDecimal, bool) {
+	var d jsonDecimal
+	if strings.HasPrefix(text, "-") {
+		d.neg, text = true, text[1:]
+	}
+	mantissa, exponent, hasExponent := strings.Cut(strings.ReplaceAll(text, "E", "e"), "e")
+	whole, fraction, _ := strings.Cut(mantissa, ".")
+	if whole == "" || strings.Trim(whole, "0123456789") != "" || strings.Trim(fraction, "0123456789") != "" {
+		return jsonDecimal{}, false
+	}
+	if hasExponent {
+		digits := strings.TrimLeft(strings.TrimPrefix(strings.TrimPrefix(exponent, "+"), "-"), "0")
+		if strings.TrimLeft(exponent, "+-") == "" || strings.Trim(digits, "0123456789") != "" || len(digits) > maxDecimalExponentDigits {
+			return jsonDecimal{}, false
+		}
+		if digits != "" {
+			n, err := strconv.ParseInt(digits, 10, 64)
+			if err != nil {
+				return jsonDecimal{}, false
+			}
+			d.exp = n
+			if strings.HasPrefix(exponent, "-") {
+				d.exp = -n
+			}
+		}
+	}
+	d.digits = strings.TrimLeft(whole+fraction, "0")
+	d.exp -= int64(len(fraction))
+	trimmed := strings.TrimRight(d.digits, "0")
+	d.exp += int64(len(d.digits) - len(trimmed))
+	d.digits = trimmed
+	if d.digits == "" {
+		return jsonDecimal{}, true // zero, whatever its sign
+	}
+	return d, true
+}
+
+// schemaDecimal reads a number a schema holds, as numberRat does.
+func schemaDecimal(v any) (jsonDecimal, bool) {
+	r, ok := numberRat(v)
+	if !ok {
+		return jsonDecimal{}, false
+	}
+	return parseDecimal(r.FloatString(decimalPlaces(r)))
+}
+
+// decimalPlaces is how many decimal places write r exactly, or a bound when it has no finite decimal form.
+func decimalPlaces(r *big.Rat) int {
+	if r.IsInt() {
+		return 0
+	}
+	denominator := new(big.Int).Set(r.Denom())
+	places := 0
+	for _, factor := range [...]int64{2, 5} {
+		f, rem := big.NewInt(factor), new(big.Int)
+		count := 0
+		for {
+			q, m := new(big.Int).QuoRem(denominator, f, rem)
+			if m.Sign() != 0 {
+				break
+			}
+			denominator, count = q, count+1
+		}
+		places = max(places, count)
+	}
+	if denominator.Cmp(big.NewInt(1)) != 0 {
+		return 64 // a fraction such as 1/3, read to 64 places
+	}
+	return places
+}
+
+func (d jsonDecimal) sign() int {
+	switch {
+	case d.digits == "":
+		return 0
+	case d.neg:
+		return -1
+	default:
+		return 1
+	}
+}
+
+// cmp compares two decimals: -1, 0 or 1.
+func (d jsonDecimal) cmp(o jsonDecimal) int {
+	if a, b := d.sign(), o.sign(); a != b || a == 0 {
+		return cmpInt(a, b)
+	}
+	// Same sign: compare the magnitudes by the position of the first digit, then digit by digit.
+	magnitude := cmpInt64(int64(len(d.digits))+d.exp, int64(len(o.digits))+o.exp)
+	if magnitude == 0 {
+		magnitude = strings.Compare(d.digits, o.digits)
+	}
+	if d.neg {
+		return -magnitude
+	}
+	return magnitude
+}
+
+func cmpInt(a, b int) int { return cmpInt64(int64(a), int64(b)) }
+
+func cmpInt64(a, b int64) int {
+	switch {
+	case a < b:
+		return -1
+	case a > b:
+		return 1
+	default:
+		return 0
+	}
+}
+
+func (d jsonDecimal) isInt() bool { return d.digits == "" || d.exp >= 0 }
+
+// multipleOf reports whether d is an integer multiple of the non-zero m. With d = a × 10^p and m = b × 10^q, a and b
+// without trailing zeros: for p < q, a would need a factor 10; else a × 10^(p-q) mod b is computed by modular
+// exponentiation, so a large p costs its logarithm.
+func (d jsonDecimal) multipleOf(m jsonDecimal) bool {
+	if d.digits == "" {
+		return true
+	}
+	if d.exp < m.exp {
+		return false
+	}
+	a, okA := new(big.Int).SetString(d.digits, 10)
+	b, okB := new(big.Int).SetString(m.digits, 10)
+	if !okA || !okB {
+		return false
+	}
+	power := new(big.Int).Exp(big.NewInt(10), big.NewInt(d.exp-m.exp), b)
+	a.Mod(a, b).Mul(a, power).Mod(a, b)
+	return a.Sign() == 0
+}
+
+// appendKey writes the decimal in a form two equal numbers share.
+func (d jsonDecimal) appendKey(dst []byte) []byte {
+	if d.neg {
+		dst = append(dst, '-')
+	}
+	dst = append(append(dst, d.digits...), 'e')
+	return strconv.AppendInt(dst, d.exp, 10)
 }
 
 // numberRat reads a number a schema holds, of any Go numeric type, or a json.Number; a string is no number. A float
@@ -618,8 +774,9 @@ func finiteRat(f float64, bits int) (*big.Rat, bool) {
 }
 
 func (*schemaChecker) checkNumber(schema map[string]any, value json.Number, path string, s *checkState) {
-	got, ok := new(big.Rat).SetString(string(value))
+	got, ok := parseDecimal(string(value))
 	if !ok {
+		s.fail(path, schemaKeyType, schemaTypeNumber, "must be a number with an exponent of at most "+strconv.Itoa(maxDecimalExponentDigits)+" digits")
 		return
 	}
 	bound := func(keyword string, violated func(cmp int) bool, detail string) {
@@ -630,9 +787,10 @@ func (*schemaChecker) checkNumber(schema map[string]any, value json.Number, path
 		if _, isFlag := raw.(bool); isFlag {
 			return // the OpenAPI 3.0 flag; the schemas checked are written for 3.1, where the bound is a number
 		}
-		limit, known := numberRat(raw)
-		if known && violated(got.Cmp(limit)) {
-			s.fail(path, keyword, limit.RatString(), detail+" "+limit.RatString())
+		limit, known := schemaDecimal(raw)
+		shown, readable := numberRat(raw) // the schema's own number, for the message
+		if known && readable && violated(got.cmp(limit)) {
+			s.fail(path, keyword, shown.RatString(), detail+" "+shown.RatString())
 		}
 	}
 	bound(schemaKeyMinimum, func(cmp int) bool { return cmp < 0 }, "must be at least")
@@ -640,10 +798,10 @@ func (*schemaChecker) checkNumber(schema map[string]any, value json.Number, path
 	bound("exclusiveMinimum", func(cmp int) bool { return cmp <= 0 }, "must be greater than")
 	bound("exclusiveMaximum", func(cmp int) bool { return cmp >= 0 }, "must be less than")
 	if raw, present := schema["multipleOf"]; present {
-		if divisor, known := numberRat(raw); known && divisor.Sign() != 0 {
-			if !new(big.Rat).Quo(got, divisor).IsInt() {
-				s.fail(path, "multipleOf", divisor.RatString(), "must be a multiple of "+divisor.RatString())
-			}
+		divisor, known := schemaDecimal(raw)
+		shown, readable := numberRat(raw)
+		if known && readable && divisor.digits != "" && !got.multipleOf(divisor) {
+			s.fail(path, "multipleOf", shown.RatString(), "must be a multiple of "+shown.RatString())
 		}
 	}
 	if format, ok := schema[schemaKeyFormat].(string); ok {

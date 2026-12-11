@@ -484,13 +484,17 @@ func (c cyclicSchema) MarshalJSON() ([]byte, error) {
 	return nil, fmt.Errorf("%w: the schema of %s (a map or slice of it refers back to itself; refer to a Go model instead, which becomes a component)", errCyclicSchema, c.owner)
 }
 
-// containsCycle reports whether a value holds a map or slice inside itself.
+// containsCycle reports whether a value holds a map or slice inside itself. A container is identified by its
+// type, address and, for a slice, length: a shorter slice of the same array ("s[:1]" inside "s") is another value.
+// A container whose walk finished is not walked again, so a value that shares one many times is walked once.
 func containsCycle(v any) bool {
 	type container struct {
+		typ  reflect.Type
 		ptr  uintptr
-		kind reflect.Kind
+		size int
 	}
 	active := map[container]bool{}
+	done := map[container]bool{}
 	var walk func(rv reflect.Value, depth int) bool
 	walk = func(rv reflect.Value, depth int) bool {
 		if depth > maxSchemaDepth*4 {
@@ -507,12 +511,21 @@ func containsCycle(v any) bool {
 			if rv.IsNil() || (rv.Kind() == reflect.Slice && rv.Len() == 0) {
 				return false
 			}
-			key := container{ptr: rv.Pointer(), kind: rv.Kind()}
+			key := container{typ: rv.Type(), ptr: rv.Pointer()}
+			if rv.Kind() == reflect.Slice {
+				key.size = rv.Len()
+			}
 			if active[key] {
 				return true
 			}
+			if done[key] {
+				return false
+			}
 			active[key] = true
-			defer delete(active, key)
+			defer func() {
+				delete(active, key)
+				done[key] = true
+			}()
 			if rv.Kind() == reflect.Map {
 				iter := rv.MapRange()
 				for iter.Next() {

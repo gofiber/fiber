@@ -438,6 +438,63 @@ func Test_OpenAPI_SchemaCheckUniqueItems(t *testing.T) {
 	require.False(t, jsonEqual("1", json.Number("1")))
 }
 
+func Test_jsonDecimal(t *testing.T) {
+	t.Parallel()
+	parse := func(text string) jsonDecimal {
+		t.Helper()
+		d, ok := parseDecimal(text)
+		require.True(t, ok, text)
+		return d
+	}
+	for _, equal := range [][2]string{{"1", "1.0"}, {"10e-1", "1"}, {"100", "1e2"}, {"0", "-0.0"}, {"-2.50", "-25E-1"}, {"1e+2", "100"}} {
+		require.Zero(t, parse(equal[0]).cmp(parse(equal[1])), equal)
+		require.Equal(t, string(parse(equal[0]).appendKey(nil)), string(parse(equal[1]).appendKey(nil)), equal)
+	}
+	for _, ordered := range [][2]string{{"1", "2"}, {"0.12", "0.123"}, {"-3", "-2"}, {"-1", "0"}, {"9", "10"}, {"1e1000000", "1e1000001"}, {"-1e5", "1e-5"}} {
+		require.Equal(t, -1, parse(ordered[0]).cmp(parse(ordered[1])), ordered)
+		require.Equal(t, 1, parse(ordered[1]).cmp(parse(ordered[0])), ordered)
+	}
+	for _, bad := range []string{"", "-", "1e", "1e+", "a", "1.2.3", "1e1234567890123456", ".5"} {
+		_, ok := parseDecimal(bad)
+		require.False(t, ok, bad)
+	}
+	require.True(t, parse("1e1000000").isInt())
+	require.False(t, parse("1.5").isInt())
+	require.True(t, parse("20").isInt())
+	for _, tc := range []struct {
+		value, divisor string
+		want           bool
+	}{
+		{"10", "5", true},
+		{"10", "3", false},
+		{"0.3", "0.1", true},
+		{"0.35", "0.1", false},
+		{"1e1000000", "7", false},
+		{"1e1000000", "5", true},
+		{"7e999999999", "7", true},
+		{"0", "0.7", true},
+		{"1", "0.5", true},
+	} {
+		require.Equal(t, tc.want, parse(tc.value).multipleOf(parse(tc.divisor)), "%s multipleOf %s", tc.value, tc.divisor)
+	}
+}
+
+func Test_OpenAPI_SchemaCheckLargeExponentsStayCheap(t *testing.T) {
+	t.Parallel()
+	huge := strings.Repeat("1e1000000,", 200) + "1e1000000"
+	apptest.Bounded(t, boundedTimeout, "checking numbers with large exponents", func() {
+		require.Equal(t, []string{"uniqueItems"}, checkValue(t, map[string]any{"type": "array", "uniqueItems": true}, "["+huge+"]"))
+		bounded := map[string]any{"type": "array", "items": map[string]any{"type": "integer", "maximum": 10, "multipleOf": 3}}
+		rules := checkValue(t, bounded, "["+huge+"]")
+		require.Len(t, rules, maxSchemaErrors)
+		require.Equal(t, []string{"maximum"}, checkValue(t, map[string]any{"type": "number", "maximum": 10}, "1e1000000"))
+		require.Equal(t, []string{"minimum"}, checkValue(t, map[string]any{"type": "number", "minimum": 0.1}, "1e-1000000"))
+	})
+	require.Equal(t, []string{"type"}, checkValue(t, map[string]any{"type": "number"}, "1e1234567890123456"))
+	require.Equal(t, []string{"type"}, checkValue(t, map[string]any{"type": "integer"}, "1e1234567890123456"))
+	require.Empty(t, checkValue(t, map[string]any{"type": "number", "multipleOf": 0.1}, "0.3"), "0.1 is read as 1/10, not as its float")
+}
+
 func Test_OpenAPI_NullableKeepsNullAndConstSatisfiable(t *testing.T) {
 	t.Parallel()
 	d31 := newDialect("3.1.0")

@@ -1219,6 +1219,27 @@ func Test_OpenAPI_CyclicSchemaMapFailsTheDocument(t *testing.T) {
 	require.False(t, containsCycle([]any{map[string]any{"a": []any{1}}, []any{}}))
 }
 
+func Test_containsCycle(t *testing.T) {
+	t.Parallel()
+	prefix := []any{"a", nil}
+	prefix[1] = prefix[:1] // the same array, but a shorter slice: ["a",["a"]]
+	require.False(t, containsCycle(prefix))
+
+	self := []any{"a", nil}
+	self[1] = self
+	require.True(t, containsCycle(self))
+	shortSelf := make([]any, 2)
+	shortSelf[0] = shortSelf[:1]
+	require.True(t, containsCycle(shortSelf))
+
+	// Each level holds the one below twice: a walk that forgets finished containers takes 2^depth steps.
+	shared := []any{"leaf"}
+	for range 40 {
+		shared = []any{shared, shared}
+	}
+	apptest.Bounded(t, boundedTimeout, "a value that shares its containers", func() { require.False(t, containsCycle(shared)) })
+}
+
 type diamondLeaf struct {
 	X int `json:"x" query:"x"`
 }

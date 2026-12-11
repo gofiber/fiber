@@ -853,7 +853,9 @@ up to 32 of them, without the values:
   formats, the array and object keywords, `required`, `additionalProperties`
   (an unknown field is reported as `unknown`, as `WithStrictBody` reports it),
   `allOf`, `anyOf`, `oneOf`, `not` and `if`/`then`/`else`. Another keyword or
-  format is ignored.
+  format is ignored. Numbers are compared exactly from their decimal digits and
+  exponent, without expanding them, so `1e1000000` costs no more than `1`; a
+  number whose exponent has more than 15 digits is rejected.
 - **Parameters** are read as the binder reads them: a query name
   case-insensitively and with `ids[]` for `ids`; a list from repeated values and
   at commas; a boolean as `strconv.ParseBool` reads it. A parameter sent with an
