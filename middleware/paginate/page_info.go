@@ -8,8 +8,10 @@ import (
 	"math"
 	"net/url"
 	"slices"
+	"strings"
 
 	"github.com/gofiber/utils/v2"
+	"github.com/valyala/fasthttp"
 )
 
 // ErrCursorEncode is returned when cursor values cannot be encoded.
@@ -161,18 +163,54 @@ func (p *PageInfo) NextCursorURL(baseURL string) string {
 // buildPaginationURL sets the pagination parameters and preserves the rest of
 // the query, except for keys explicitly removed by the caller.
 func buildPaginationURL(baseURL, pageParam, pageValue, limitParam, limitValue string, remove ...string) string {
-	u, err := url.Parse(baseURL)
-	if err != nil {
-		return baseURL
+	// Only the query is rebuilt. The path and the fragment keep their escapes:
+	// url.Parse would reject a stray '%' in them, and the link would then point
+	// back at the current page.
+	rest, fragment := baseURL, ""
+	if i := strings.IndexByte(rest, '#'); i >= 0 {
+		rest, fragment = rest[:i], rest[i:]
 	}
-	q := u.Query()
+	path, rawQuery, _ := strings.Cut(rest, "?")
+	// Parse the query the way c.Query does: url.ParseQuery would drop a pair
+	// holding a ';' or a stray '%', which Fiber reads literally.
+	args := fasthttp.AcquireArgs()
+	defer fasthttp.ReleaseArgs(args)
+	args.Parse(rawQuery)
+	q := url.Values{}
+	for k, v := range args.All() {
+		// No copy needed: args is released only after the result has been built.
+		q.Add(utils.UnsafeString(k), utils.UnsafeString(v))
+	}
 	for _, key := range remove {
 		q.Del(key)
 	}
 	q.Set(pageParam, pageValue)
 	q.Set(limitParam, limitValue)
-	u.RawQuery = encodeQueryValues(q)
-	return u.String()
+	return escapeURIBytes(path) + "?" + encodeQueryValues(q) + escapeURIBytes(fragment)
+}
+
+// escapeURIBytes percent-encodes the bytes a URI may not hold (controls, space,
+// DEL, non-ASCII, '"', '<', '>') and '\', which a browser reads as '/'.
+func escapeURIBytes(s string) string {
+	const upperHex = "0123456789ABCDEF"
+	var buf []byte
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c > ' ' && c < 0x7f && c != '"' && c != '<' && c != '>' && c != '\\' {
+			if buf != nil {
+				buf = append(buf, c)
+			}
+			continue
+		}
+		if buf == nil {
+			buf = append(make([]byte, 0, len(s)+8), s[:i]...)
+		}
+		buf = append(buf, '%', upperHex[c>>4], upperHex[c&0x0F])
+	}
+	if buf == nil {
+		return s
+	}
+	return string(buf)
 }
 
 // encodeQueryValues renders q exactly like url.Values.Encode — keys sorted,
