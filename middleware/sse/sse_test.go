@@ -1703,9 +1703,6 @@ func Test_SSE_CloseWaitsForCallbacks(t *testing.T) {
 		DisableHeartbeat: true,
 		Handler: func(c fiber.Ctx, stream *Stream) error {
 			started <- stream
-			if err := stream.Comment("open"); err != nil {
-				return err
-			}
 			<-stream.Done()
 			handlerSaw <- seen{user: c.Locals("user"), authorization: utils.CopyString(c.Get(fiber.HeaderAuthorization))}
 			return stream.Err()
