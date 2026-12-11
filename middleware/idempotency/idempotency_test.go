@@ -491,8 +491,8 @@ func Test_New_SharedStorage_KeyNamespace(t *testing.T) {
 	require.Contains(t, s.Data, storagePrefix+validKey)
 }
 
-// Test_New_Errors covers the failures of the key, the storage and the lock: each
-// ends the request with a 500 whose body names the step that failed.
+// Test_New_Errors covers the failures of the key, the storage and the lock: an invalid key is the client's
+// error and ends the request with a 400, the others with a 500, each body naming the step that failed.
 func Test_New_Errors(t *testing.T) {
 	t.Parallel()
 	secondPassStorage := &storagetest.Memory{}
@@ -502,8 +502,9 @@ func Test_New_Errors(t *testing.T) {
 		key      string
 		contains string
 		cfg      []Config // none: the default storage and lock
+		status   int      // zero: 500
 	}{
-		{name: "invalid key", key: "bad", contains: "invalid length"},
+		{name: "invalid key", key: "bad", contains: "invalid length", status: fiber.StatusBadRequest},
 		{
 			name:     "storage get error",
 			key:      validKey,
@@ -549,8 +550,39 @@ func Test_New_Errors(t *testing.T) {
 			app.Post("/", func(c fiber.Ctx) error { return c.SendString("ok") })
 
 			resp, body := idempotencyTestPost(t, app, "/", tc.key)
-			require.Equal(t, fiber.StatusInternalServerError, resp.StatusCode)
+			want := tc.status
+			if want == 0 {
+				want = fiber.StatusInternalServerError
+			}
+			require.Equal(t, want, resp.StatusCode)
 			require.Contains(t, body, tc.contains)
+		})
+	}
+}
+
+// Test_New_KeyHeaderValidateStatus pins the status a refused key gets: a validator's error wrapping
+// ErrInvalidIdempotencyKey answers 400, a *fiber.Error keeps its own status and a plain error stays a 500.
+func Test_New_KeyHeaderValidateStatus(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		err    error
+		name   string
+		body   string
+		status int
+	}{
+		{name: "plain error", err: errors.New("nope"), status: fiber.StatusInternalServerError, body: "nope"},
+		{name: "fiber error", err: fiber.NewError(fiber.StatusUnprocessableEntity, "custom"), status: fiber.StatusUnprocessableEntity, body: "custom"},
+		{name: "wrapped sentinel", err: fmt.Errorf("%w: custom", ErrInvalidIdempotencyKey), status: fiber.StatusBadRequest, body: "invalid idempotency key: custom"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Use(New(Config{Storage: &storagetest.Memory{}, Lock: &stubLock{}, KeyHeaderValidate: func(string) error { return tc.err }}))
+			app.Post("/", func(c fiber.Ctx) error { return c.SendString("ok") })
+
+			resp, body := idempotencyTestPost(t, app, "/", validKey)
+			require.Equal(t, tc.status, resp.StatusCode)
+			require.Equal(t, tc.body, body)
 		})
 	}
 }
@@ -834,7 +866,7 @@ func Test_New_KeyScope_NotConsulted(t *testing.T) {
 	require.Zero(t, asked, "no key")
 
 	resp, _ := idempotencyTestPost(t, app, "/", "bad")
-	require.Equal(t, fiber.StatusInternalServerError, resp.StatusCode)
+	require.Equal(t, fiber.StatusBadRequest, resp.StatusCode)
 	require.Zero(t, asked, "invalid key")
 
 	idempotencyTestPost(t, app, "/", validKey)

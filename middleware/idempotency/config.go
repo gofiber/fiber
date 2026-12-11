@@ -1,7 +1,6 @@
 package idempotency
 
 import (
-	"errors"
 	"fmt"
 	"time"
 
@@ -9,7 +8,11 @@ import (
 	"github.com/gofiber/fiber/v3/internal/storage/memory"
 )
 
-var ErrInvalidIdempotencyKey = errors.New("invalid idempotency key")
+// ErrInvalidIdempotencyKey is returned, wrapped with the reason, for an idempotency key the middleware
+// refuses, such as one the default KeyHeaderValidate finds of the wrong length. It is a *fiber.Error, so
+// the error handler answers 400 Bad Request. A KeyHeaderValidate of your own gets that status by wrapping
+// it, another by returning a *fiber.Error; a plain error it returns is answered with 500.
+var ErrInvalidIdempotencyKey error = fiber.NewError(fiber.StatusBadRequest, "invalid idempotency key")
 
 // Config defines the config for middleware.
 type Config struct {

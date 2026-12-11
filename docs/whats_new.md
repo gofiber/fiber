@@ -1953,6 +1953,8 @@ A response is stored under `idempotency:` followed by the key (or its digest wit
 
 A request that reaches the middleware again with a key it holds the lock of, by `RestartRouting` or by a second registration, no longer waits for itself forever: it runs on, and the pass that took the lock stores the response. This holds for every idempotency middleware on the route, whatever its `Lock`, so a second registration with its own `Storage` stores nothing for a key the first one holds. `MemoryLock` lets at most 100 requests wait for one key and refuses the next with `ErrTooManyWaiters` (`409 Conflict`). The default storage has no size limit, so pass a bounded `Storage` in production, see [Bound the storage](./middleware/idempotency.md#behavior).
 
+An idempotency key that fails `KeyHeaderValidate` now answers `400 Bad Request` with the default validator: `ErrInvalidIdempotencyKey` is a `*fiber.Error`. It was a plain error, which the default error handler answered with `500`. A validator of your own keeps its errors: wrap `ErrInvalidIdempotencyKey` for a `400`, or return a `*fiber.Error` for another status. Stored responses are not affected.
+
 ### Deprecation
 
 A new deprecation middleware marks routes as deprecated. It sends the `Deprecation` header ([RFC 9745](https://www.rfc-editor.org/rfc/rfc9745)), the `Sunset` header ([RFC 8594](https://www.rfc-editor.org/rfc/rfc8594)), or both, and can add `Link` relations to the deprecation and sunset documentation, also on their own to publish a policy. See the [deprecation middleware](./middleware/deprecation.md) docs.
@@ -3803,6 +3805,7 @@ app.Use(csrf.New(csrf.Config{
 - **DisableValueRedaction Toggle**: The idempotency middleware now hides keys in logs and error paths by default, with a `DisableValueRedaction` boolean (default `false`) to reveal them when needed.
 - **KeyScope**: A function that returns the scope a key belongs to, such as the ID of the authenticated user. A response is stored, replayed and locked per scope and key, so a key another user sent or guessed returns nothing stored for you. Without it the key alone identifies a request, as before.
 - **Cookies are not replayed**: `Set-Cookie` and `Set-Cookie2` are left out of the stored response and out of a replay unless `KeepResponseHeaders` names them. Before, a response with `KeepResponseHeaders` unset replayed the cookie of the first client to every request that sent the key. A retry that needs the cookie must now name it, together with `KeyScope`.
+- **Invalid key answers 400**: `ErrInvalidIdempotencyKey` is now a `*fiber.Error` with code `400`, so a key the default validator refuses is answered with `400 Bad Request` instead of `500`. `errors.Is(err, idempotency.ErrInvalidIdempotencyKey)` still matches it; an error handler that hid every plain error behind a `500` now shows this one with its status.
 
 #### Timeout
 
