@@ -75,8 +75,9 @@ app.Post("/", func(c fiber.Ctx) error {
 ### Context
 
 Returns a `context.Context` that was previously set with [`SetContext`](#setcontext).
-If no context was set, it returns `context.Background()`. Unlike `fiber.Ctx` itself,
-the returned context is safe to use after the handler completes.
+If no context was set, it returns `context.Background()`, or, for a request the [adaptor middleware](../middleware/adaptor.md)
+hands to the app (`FiberApp`, `FiberHandler`, `FiberHandlerFunc`), the values of the `net/http` request's context
+without its cancellation. Unlike `fiber.Ctx` itself, the returned context is safe to use after the handler completes.
 
 ```go title="Signature"
 func (c fiber.Ctx) Context() context.Context

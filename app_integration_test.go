@@ -549,18 +549,25 @@ func Test_Integration_App_ServerErrorHandler_MiddlewareCombinationHeaders(t *tes
 	}
 }
 
-// Answering a refused request leaves the user values alone that a flushed net/http handler of the replay still reads.
+// Answering a refused request leaves the user values alone of the RequestCtx a flushed net/http handler of the replay
+// still holds.
 func Test_Integration_App_ServerErrorHandler_LeavesUserValuesAlone(t *testing.T) {
 	t.Parallel()
 	app := fiber.New(fiber.Config{BodyLimit: 8})
 	answered, marked := make(chan struct{}), make(chan bool, 1)
-	app.Use(adaptor.HTTPHandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	// The handler's request context is not the RequestCtx: the middleware in front hands it over, before the
+	// handler's goroutine starts.
+	var held *fasthttp.RequestCtx
+	app.Use(func(c fiber.Ctx) error {
+		held = c.RequestCtx()
+		return c.Next()
+	})
+	app.Use(adaptor.HTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		if err := http.NewResponseController(w).Flush(); err != nil {
 			return
 		}
 		<-answered
-		ctx, ok := r.Context().(*fasthttp.RequestCtx)
-		marked <- ok && errorreplay.Active(ctx)
+		marked <- errorreplay.Active(held)
 	}))
 
 	var resp *fasthttp.Response

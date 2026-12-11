@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/textproto"
 	"reflect"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
@@ -20,12 +21,14 @@ import (
 	"unsafe"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/appconfig"
 	"github.com/gofiber/fiber/v3/internal/bodystream"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/headerlist"
 	"github.com/gofiber/fiber/v3/internal/requesthold"
 	"github.com/gofiber/fiber/v3/internal/unsent"
 	"github.com/gofiber/fiber/v3/internal/wiretarget"
+	"github.com/gofiber/fiber/v3/log"
 	"github.com/gofiber/utils/v2"
 	"github.com/valyala/fasthttp"
 	"github.com/valyala/fasthttp/fasthttpadaptor"
@@ -47,12 +50,14 @@ func (*disableLogger) Printf(string, ...any) {
 // c.End make, and whether a final response was written before it, as c.End does.
 type noopConn struct {
 	remoteAddr net.Addr
+	localAddr  net.Addr // the address net/http's server took the connection on, nil when it names none
 	closed     atomic.Bool
 	answered   atomic.Bool
 }
 
-func (c *noopConn) reset(remoteAddr net.Addr) {
+func (c *noopConn) reset(remoteAddr, localAddr net.Addr) {
 	c.remoteAddr = remoteAddr
+	c.localAddr = localAddr
 	c.closed.Store(false)
 	c.answered.Store(false)
 }
@@ -92,7 +97,12 @@ func (c *noopConn) Close() error {
 	return nil
 }
 
-func (*noopConn) LocalAddr() net.Addr { return &net.TCPAddr{} }
+func (c *noopConn) LocalAddr() net.Addr {
+	if c.localAddr == nil {
+		return &net.TCPAddr{}
+	}
+	return c.localAddr
+}
 
 func (c *noopConn) RemoteAddr() net.Addr {
 	if c.remoteAddr == nil {
@@ -156,12 +166,42 @@ type pooledCtx struct {
 	received []byte
 	uri      fasthttp.URI
 	fctx     fasthttp.RequestCtx
+	probe    [1]byte // takes the read that reports the end of a body, see readDeclared
 }
 
 var ctxPool = sync.Pool{
 	New: func() any {
 		return new(pooledCtx)
 	},
+}
+
+// reset resets p once its request was answered, as fasthttp's server resets a ctx then, and not when the pool hands
+// it to another request, if it ever does: the values of the request are closed when the request ends, and a ctx that
+// waits in the pool holds nothing of the request before, not its values, its bodies or its context, nor its address
+// or the state of its TLS connection.
+//
+// The request first, as fasthttp's server resets them: that closes the values the request left on it, and what a
+// value still writes to the response as it is closed must not be in the response of another request.
+func (p *pooledCtx) reset() {
+	p.fctx.Request.Reset()
+	p.fctx.Response.Reset()
+	// After the values, which may still read the addresses and the TLS state as they are closed.
+	p.conn.remoteAddr, p.conn.localAddr = nil, nil
+	p.tlsConn.remoteAddr, p.tlsConn.localAddr = nil, nil
+	p.tlsConn.state = tls.ConnectionState{}
+}
+
+// resetAfterHandler resets p for a request whose net/http handler outlived the response: the hold is the first value of
+// the request, and its Close waits for the handler before any other value is closed and before anything of the request
+// is given up. It runs on a goroutine of its own, where the panic of a value's Close would end the process and not the
+// one exchange net/http's server ends for a panic in handlerFunc, so it is logged with its stack and goes no further.
+func (p *pooledCtx) resetAfterHandler() {
+	defer func() {
+		if rec := recover(); rec != nil {
+			log.Errorw("panic recovered in the reset of a request", "panic", rec, "stack", string(debug.Stack()))
+		}
+	}()
+	p.reset()
 }
 
 // disabledLogger is shared: it is stateless, and reusing one value keeps
@@ -212,6 +252,75 @@ func copyBody(dst io.Writer, src io.Reader) (int64, error) {
 
 	n, err := io.CopyBuffer(dst, src, bufPtr[:])
 	return n, err //nolint:wrapcheck // the caller maps this onto a status code
+}
+
+// minBodyGrowth is the least capacity growBody gives a buffer, so that a body far longer than declared is not read a
+// few bytes at a time.
+const minBodyGrowth = 512
+
+// readDeclared reads body, which declares its length, into the buffer of req's body, and returns how many bytes it
+// read: no more than limit. It reads straight into that buffer and sizes it by the declared length, where copyBody
+// goes through the copy buffer and leaves the growing to append, which for a megabyte allocates five times that in
+// buffers it outgrows, unless the pool happens to hold one that large.
+//
+// The declared length is a hint and no more. A handler in front may have replaced the body and left the length, as
+// one that decompresses does, so the body is read to its end, shorter or longer than declared. Nor is the declared
+// length allocated up front, which a client could then have the server do for the price of a header: the buffer
+// starts no larger than the copy buffer, and doubles as the bytes arrive until it has the declared length.
+//
+// The buffer is given that length exactly, not a byte more for the read that reports the end: fasthttp's pool drops a
+// buffer larger than the bodies it mostly holds, which a body of 4096 bytes in 4097 would be every time. probe, a
+// byte of scratch, takes that read instead.
+func readDeclared(req *fasthttp.Request, body io.Reader, probe []byte, declared, limit int64) (int64, error) {
+	buf := req.SwapBody(nil)[:0] // the buffer of the request's body, which fasthttp pools
+	if first := min(declared, bufferSize); int64(cap(buf)) < first {
+		buf = make([]byte, 0, first)
+	}
+
+	var err error
+	for err == nil && int64(len(buf)) < limit {
+		if len(buf) == cap(buf) && int64(len(buf)) < declared {
+			buf = growBody(buf, declared, limit)
+		}
+		end := cap(buf)
+		if int64(end) > limit {
+			end = int(limit)
+		}
+		// The buffer, or once it is full of a body that has its declared length, and so most likely ends here,
+		// the probe: Read is never handed an empty slice, and only a body longer than declared grows the buffer.
+		into := buf[len(buf):end]
+		if len(into) == 0 {
+			into = probe[:1]
+		}
+		var n int
+		n, err = body.Read(into)
+		switch {
+		case n <= 0:
+		case len(buf) < cap(buf):
+			buf = buf[:len(buf)+n]
+		default:
+			buf = append(growBody(buf, declared, limit), probe[:n]...)
+		}
+	}
+	// On an error as well: the buffer taken out above goes back into the request, and with it into the pool.
+	req.SwapBody(buf)
+	if err == io.EOF { // by identity, as io.Copy tells the end of what it reads from an error
+		err = nil
+	}
+	return int64(len(buf)), err // the caller maps this onto a status code
+}
+
+// growBody returns buf, which is full and shorter than limit, with twice its capacity, though no more than declared
+// while buf is shorter than that, nor than limit: the buffer ends up with the length the request declared when the
+// body has it, and limit is the most that is read.
+func growBody(buf []byte, declared, limit int64) []byte {
+	size := max(2*int64(cap(buf)), minBodyGrowth)
+	if int64(len(buf)) < declared {
+		size = min(size, declared)
+	}
+	grown := make([]byte, len(buf), min(size, limit))
+	copy(grown, buf)
+	return grown
 }
 
 // copyResponseHeaders copies the fasthttp response headers onto the net/http
@@ -291,6 +400,37 @@ func copyResponseHeaders(dst http.Header, src *fasthttp.ResponseHeader) {
 	}
 }
 
+// trailersNeedChunks reports whether resp, whose body it holds whole, has to go out without the length a handler set
+// for it: it announces trailer fields, which follow a chunked body, and a Content-Length leaves net/http no chunks to
+// write on HTTP/1.1, so that it sends none of them. fasthttp's server decides it the same way, and likewise keeps
+// the length where no chunk is written: for a HEAD request, and for a request that is not HTTP/1.1, as HTTP/1.0 has
+// no chunks and HTTP/2 carries both. With a status that has no body, net/http sends no length either way.
+func trailersNeedChunks(r *http.Request, resp *fasthttp.Response) bool {
+	http11 := r.ProtoMajor == 1 && r.ProtoMinor >= 1
+	return http11 && r.Method != http.MethodHead && len(resp.Header.PeekTrailerKeys()) > 0
+}
+
+// copyResponseTrailers hands dst the trailer fields of src once the body was written to its end, each under
+// http.TrailerPrefix, which net/http takes for a trailer field set after the header was written: those the Trailer
+// field announced, and those added as the response ends, as a net/http handler the app adapts may add them. fasthttp
+// keeps the values of trailer fields apart from the header fields, so All, which the header is copied with, yields the
+// announcement and none of them, and Fiber's server writes them after the last chunk.
+//
+// The values are copied: net/http writes them once the handler has returned, and the response is reset by then.
+func copyResponseTrailers(dst http.Header, src *fasthttp.ResponseHeader) {
+	for _, key := range src.PeekTrailerKeys() {
+		values := src.PeekAllTrailer(utils.UnsafeString(key))
+		if len(values) == 0 {
+			continue // announced and never set: Fiber's server writes no line for it either
+		}
+		owned := make([]string, len(values))
+		for i, v := range values {
+			owned[i] = string(v)
+		}
+		dst[http.TrailerPrefix+textproto.CanonicalMIMEHeaderKey(string(key))] = owned
+	}
+}
+
 var (
 	ErrRemoteAddrEmpty   = errors.New("remote address cannot be empty")
 	ErrRemoteAddrTooLong = errors.New("remote address too long")
@@ -301,7 +441,9 @@ func HTTPHandlerFunc(h http.HandlerFunc) fiber.Handler {
 	return HTTPHandler(h)
 }
 
-// HTTPHandler wraps net/http handler to fiber handler
+// HTTPHandler wraps net/http handler to fiber handler. The handler's request carries the path values of the route
+// (r.PathValue), its path as r.Pattern, and a context that answers with c.Locals and the values of c.Context() (see
+// requesthold.Context).
 func HTTPHandler(h http.Handler) fiber.Handler {
 	handler := requesthold.NewFastHTTPHandler(h)
 	return func(c fiber.Ctx) error {
@@ -309,7 +451,8 @@ func HTTPHandler(h http.Handler) fiber.Handler {
 	}
 }
 
-// HTTPHandlerWithContext is like HTTPHandler, but additionally stores Fiber’s user context in the request context
+// HTTPHandlerWithContext is like HTTPHandler, but additionally stores Fiber’s user context in the request context,
+// so that LocalContextFromHTTPRequest returns it. Its values are in r.Context() with any of the adaptors.
 func HTTPHandlerWithContext(h http.Handler) fiber.Handler {
 	handler := requesthold.NewFastHTTPHandler(h)
 	return func(c fiber.Ctx) error {
@@ -326,7 +469,13 @@ func serveRouted(c fiber.Ctx, handler fasthttp.RequestHandler) error {
 	if err := bufferBodyStream(c); err != nil {
 		return err
 	}
-	switch wiretarget.Serve(c, handler) {
+	offer := offerRoute(c)
+	outcome := wiretarget.Serve(c, handler)
+	requesthold.Withdraw(c.RequestCtx())
+	if err := offer.Failure(); err != nil { // the handler panicked
+		return err
+	}
+	switch outcome {
 	case wiretarget.BadRequest: // as net/http's server answers a "%" that begins no escape
 		return fiber.ErrBadRequest
 	case wiretarget.NotFound:
@@ -334,6 +483,38 @@ func serveRouted(c fiber.Ctx, handler fasthttp.RequestHandler) error {
 	default:
 		return nil
 	}
+}
+
+// offerRoute leaves c.Context() and the route c runs, its path as the pattern and its params as the path values, for
+// the net/http handler about to run on the request (see requesthold.Offer), and returns the offer.
+func offerRoute(c fiber.Ctx) *requesthold.Context {
+	var (
+		pattern string
+		names   []string
+	)
+	if route := currentRoute(c); route != nil {
+		pattern, names = route.Path, route.Params
+	}
+	return requesthold.Offer(c, pattern, names, appconfig.Of(c.App()).UnescapePath)
+}
+
+// offerParams is offerRoute for a middleware, which is given no pattern: the route that serves the request is not
+// chosen yet, as for a middleware in front of a ServeMux.
+func offerParams(c fiber.Ctx) *requesthold.Context {
+	var names []string
+	if route := currentRoute(c); route != nil {
+		names = route.Params
+	}
+	return requesthold.Offer(c, "", names, appconfig.Of(c.App()).UnescapePath)
+}
+
+// currentRoute returns the route c runs, or nil for a context that runs none, for which Route would build one out of
+// the request path.
+func currentRoute(c fiber.Ctx) *fiber.Route {
+	if c.Matched() || c.IsMiddleware() {
+		return c.Route()
+	}
+	return nil
 }
 
 // bufferBodyStream applies BodyLimit to a streamed body, which fasthttpadaptor would read whatever its size.
@@ -382,7 +563,10 @@ func LocalContextFromHTTPRequest(r *http.Request) (context.Context, bool) {
 // would be the same for "/100%" and "/100%25", which the router keeps apart.
 // A streamed body over the app's BodyLimit returns
 // fiber.ErrRequestEntityTooLarge. The lines of a repeated header are in the
-// order they were received.
+// order they were received. The request is given what the request of an
+// adapted handler is: the params of the route as path values, its path as
+// the pattern unless c runs a middleware, and a context that answers with
+// c.Locals as they are now, then with c.Context(), and that never ends.
 func ConvertRequest(c fiber.Ctx, forServer bool) (*http.Request, error) {
 	if wiretarget.StrayPercent(c) {
 		return nil, fiber.ErrBadRequest
@@ -400,7 +584,25 @@ func ConvertRequest(c fiber.Ctx, forServer bool) (*http.Request, error) {
 		return nil, err //nolint:wrapcheck // This must not be wrapped
 	}
 	fieldname.OrderValues(fieldname.Received(c.Request()), req.Header)
+	attachRoute(c, &req)
 	return &req, nil
+}
+
+// attachRoute gives r, which ConvertRequest built of the request on c, what offerRoute and offerParams leave the
+// request of an adapted handler (see requesthold.Attach): the params of the route c runs as path values, its path as
+// the pattern unless c runs a middleware, and a context of c.Locals and c.Context().
+func attachRoute(c fiber.Ctx, r *http.Request) {
+	var (
+		pattern string
+		names   []string
+	)
+	if route := currentRoute(c); route != nil {
+		names = route.Params
+		if !c.IsMiddleware() {
+			pattern = route.Path
+		}
+	}
+	requesthold.Attach(c, r, pattern, names, appconfig.Of(c.App()).UnescapePath)
 }
 
 // CopyContextToFiberContext copies the values of context.Context to a fasthttp.RequestCtx.
@@ -427,6 +629,11 @@ type visitedContext struct {
 // enough.
 func copyContextValues(src any, requestContext *fasthttp.RequestCtx, seen map[visitedContext]struct{}) {
 	if requestContext == nil {
+		return
+	}
+	// The context the adaptor gave the request holds the locals the walk would copy back onto themselves, and
+	// c.Context(), whose values are no locals.
+	if requesthold.IsContext(src) {
 		return
 	}
 
@@ -792,12 +999,18 @@ func HTTPMiddleware(mw func(http.Handler) http.Handler) fiber.Handler {
 		// built on every request, and its error result is always nil. A middleware that flushes
 		// keeps running after this handler returned, so it is held like the handlers are
 		// (see requesthold).
+		offer := offerParams(c)
 		requesthold.NewFastHTTPHandler(mw(nextHandler))(c.RequestCtx())
+		requesthold.Withdraw(c.RequestCtx())
 
 		mu.Lock()
 		returned = true
 		ranNext, closeConnection := next, connectionClose
 		mu.Unlock()
+
+		if err := offer.Failure(); err != nil { // the middleware panicked: the handlers behind it do not run
+			return err
+		}
 
 		var err error
 		if ranNext {
@@ -1000,7 +1213,8 @@ func fromHex(c byte) byte {
 func appendReceived(dst []byte, key string, vals []string) []byte {
 	for _, v := range vals {
 		// CR or LF would not read back as stored, so such a field, only ever set in code, keeps the stored order.
-		if strings.ContainsAny(v, "\r\n") {
+		// Two IndexByte, which the runtime vectorizes, where ContainsAny tests the value byte by byte.
+		if strings.IndexByte(v, '\n') >= 0 || strings.IndexByte(v, '\r') >= 0 {
 			return dst
 		}
 	}
@@ -1045,19 +1259,22 @@ func handlerFunc(app *fiber.App, h ...fiber.Handler) http.HandlerFunc {
 		// New fasthttp Ctx from pool
 		pctx := ctxPool.Get().(*pooledCtx) //nolint:forcetypeassert,errcheck // not needed
 		fctx := &pctx.fctx
-		// The request first, as fasthttp's server resets them: that closes the values the
-		// last request left on it, and what a value still writes to the response as it is
-		// closed must not be in the response of this request.
-		fctx.Request.Reset()
-		fctx.Response.Reset()
 		// The connection is net/http's, so a hijack here sends no response, whatever flag the handler sets: middleware
 		// must not store or count one.
 		unsent.MarkHijack(fctx)
 		defer func() {
-			// As fasthttp's server does, leave a timed-out ctx to the handler that may still run on it. So for
-			// a net/http handler that flushed and outlived its response: the next Reset would wait for it.
-			// A hijack stays on the ctx, which no Reset clears, so a hijacked ctx is not reused either.
-			if fctx.LastTimeoutErrorResponse() == nil && !requesthold.Pending(fctx) && !fctx.Hijacked() {
+			switch {
+			case fctx.LastTimeoutErrorResponse() != nil || fctx.Hijacked():
+				// As fasthttp's server does, a timed-out ctx is left to the handler that may still run on it. A hijack
+				// stays on the ctx, which no Reset clears, so a hijacked ctx is not reused either.
+			case requesthold.Pending(fctx):
+				// A net/http handler flushed and outlived its response, as it does once the client has left. The reset
+				// waits for it, which Fiber's server does on the goroutine of the connection; net/http's server ends
+				// the exchange when this returns, so the reset is left to a goroutine. The ctx is not reused after it:
+				// what the handler left running still reads the strings of its request, which are views of this ctx.
+				go pctx.resetAfterHandler()
+			default:
+				pctx.reset()
 				ctxPool.Put(pctx)
 			}
 		}()
@@ -1069,7 +1286,12 @@ func handlerFunc(app *fiber.App, h ...fiber.Handler) http.HandlerFunc {
 			return
 		}
 
-		remoteAddr, err := resolveRemoteAddr(r.RemoteAddr, r.Context().Value(http.LocalAddrContextKey))
+		// The address net/http's server took the connection on, which it leaves in the context of the request.
+		localAddr, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr)
+		if !ok {
+			localAddr = nil
+		}
+		remoteAddr, err := resolveRemoteAddr(r.RemoteAddr, localAddr)
 		if err != nil {
 			remoteAddr = nil // Fallback to nil
 		}
@@ -1081,7 +1303,7 @@ func handlerFunc(app *fiber.App, h ...fiber.Handler) http.HandlerFunc {
 			pctx.tlsConn.state = *r.TLS
 			conn = &pctx.tlsConn
 		}
-		noop.reset(remoteAddr)
+		noop.reset(remoteAddr, localAddr)
 
 		// Init2 mirrors fasthttp's RequestCtx.Init, but with a no-op
 		// connection instead of fasthttp's fakeAddrer, whose Write panics.
@@ -1098,6 +1320,7 @@ func handlerFunc(app *fiber.App, h ...fiber.Handler) http.HandlerFunc {
 		methodRefused := app.Server().GetOnly && !req.Header.IsGet() && !req.Header.IsHead()
 
 		// Convert net/http -> fasthttp request with size limit
+		bodyLength := int64(-1) // of the body once it was read
 		if r.Body != nil && !methodRefused {
 			if r.ContentLength > maxBodySize {
 				http.Error(w, utils.StatusMessage(fiber.StatusRequestEntityTooLarge), fiber.StatusRequestEntityTooLarge)
@@ -1112,15 +1335,19 @@ func handlerFunc(app *fiber.App, h ...fiber.Handler) http.HandlerFunc {
 				if limit < math.MaxInt64 {
 					limit++
 				}
-				// The LimitedReader lives in the pooled ctx and the copy
-				// buffer comes from the shared pool: io.Copy would otherwise
-				// allocate a fresh 32 KiB buffer on every single request.
-				pctx.lr.R = r.Body
-				pctx.lr.N = limit
-
 				var err error
-				n, err = copyBody(req.BodyWriter(), &pctx.lr)
-				pctx.lr.R = nil // don't keep the request body alive in the pool
+				if r.ContentLength > 0 {
+					// A body that declares its length is read straight into a buffer of that length.
+					n, err = readDeclared(req, r.Body, pctx.probe[:], r.ContentLength, limit)
+				} else {
+					// The LimitedReader lives in the pooled ctx and the copy
+					// buffer comes from the shared pool: io.Copy would otherwise
+					// allocate a fresh 32 KiB buffer on every single request.
+					pctx.lr.R = r.Body
+					pctx.lr.N = limit
+					n, err = copyBody(req.BodyWriter(), &pctx.lr)
+					pctx.lr.R = nil // don't keep the request body alive in the pool
+				}
 				if err != nil {
 					http.Error(w, utils.StatusMessage(fiber.StatusInternalServerError), fiber.StatusInternalServerError)
 					return
@@ -1132,7 +1359,7 @@ func handlerFunc(app *fiber.App, h ...fiber.Handler) http.HandlerFunc {
 				}
 			}
 
-			req.Header.SetContentLength(int(n))
+			bodyLength = n
 		}
 		// net/http reads no fragment in a request line, where fasthttp would end the path or the query.
 		req.SetRequestURI(strings.ReplaceAll(routedRequestURI(r), "#", "%23"))
@@ -1207,11 +1434,27 @@ func handlerFunc(app *fiber.App, h ...fiber.Handler) http.HandlerFunc {
 			}
 			received = appendReceived(received, key, vals)
 		}
+		if bodyLength >= 0 {
+			// After the fields of the request, which hold a Content-Length: that of the body net/http read, which a
+			// handler in front may have replaced without it, as one that decompresses does.
+			req.Header.SetContentLength(int(bodyLength))
+		}
 		pctx.received = received
 		if len(received) > 0 {
 			// A removed line moves the store's last one into its slot; c.IP() and the proxy read this order instead.
 			fieldname.SetReceived(req, &pctx.received)
 		}
+
+		// c.Context() holds the values of the net/http request's context, as a context SetContext stored, but not its
+		// cancellation: Fiber's handlers and middleware are written for a context that is not canceled while they run,
+		// as c.Context() is not under Fiber's own server. timeout.New would take a client that left for a timeout of
+		// its own and answer for it, and the storage calls of the limiter and the cache would fail.
+		// Wrapped as well when it is an io.Closer: the pooled ctx closes such user values when it is reset.
+		reqCtx := r.Context()
+		if _, closer := reqCtx.(io.Closer); closer || reqCtx.Done() != nil {
+			reqCtx = context.WithoutCancel(reqCtx)
+		}
+		fctx.SetUserValue(requesthold.UserContextKey{}, reqCtx)
 
 		switch {
 		case methodRefused:
@@ -1264,6 +1507,9 @@ func handlerFunc(app *fiber.App, h ...fiber.Handler) http.HandlerFunc {
 			}
 		}
 		copyResponseHeaders(w.Header(), &resp.Header)
+		if bodyStream == nil && trailersNeedChunks(r, resp) {
+			w.Header().Del("Content-Length")
+		}
 		w.WriteHeader(resp.StatusCode())
 
 		if bodyStream != nil && r.Method == http.MethodHead {
@@ -1273,6 +1519,7 @@ func handlerFunc(app *fiber.App, h ...fiber.Handler) http.HandlerFunc {
 		}
 		if bodyStream == nil {
 			_, _ = w.Write(resp.Body()) //nolint:errcheck // not needed
+			copyResponseTrailers(w.Header(), &resp.Header)
 			return
 		}
 
@@ -1289,6 +1536,15 @@ func handlerFunc(app *fiber.App, h ...fiber.Handler) http.HandlerFunc {
 		defer bufferPool.Put(bufPtr)
 
 		canFlush := true
+		if resp.ImmediateHeaderFlush {
+			// As Fiber's server does when a handler asks for it: the header goes out before the stream has its first
+			// byte, which a stream that waits for what the client does with the header would never have.
+			if flushErr := flush(w); errors.Is(flushErr, http.ErrNotSupported) {
+				canFlush = false
+			} else if flushErr != nil {
+				return // the client is gone; closing the stream tells its writer
+			}
+		}
 		buf := bufPtr[:]
 		for {
 			n, err := bodyStream.Read(buf)
@@ -1306,6 +1562,14 @@ func handlerFunc(app *fiber.App, h ...fiber.Handler) http.HandlerFunc {
 			}
 
 			if err != nil {
+				if !errors.Is(err, io.EOF) {
+					// The stream failed, and what was written is not all of the response. Fiber's server then closes
+					// the connection without the end of the body; net/http would end the body as that of a whole
+					// response, so the exchange is ended as its own reverse proxy ends one whose copy fails.
+					panic(http.ErrAbortHandler)
+				}
+				// The stream ended whole, and what set a trailer field as it ended has: the fields follow the body.
+				copyResponseTrailers(w.Header(), &resp.Header)
 				break
 			}
 		}

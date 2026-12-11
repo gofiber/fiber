@@ -218,6 +218,10 @@ Route parameters are dynamic segments in a path, either named or unnamed, used t
 
 The characters `:`, `+`, and `*` introduce parameters. Append `?` to a named parameter to make it optional. `+` is a greedy, required wildcard (it must match at least one character); `*` is a greedy, optional wildcard (it can match nothing).
 
+:::note Coming from `net/http`
+Fiber does not read the patterns of `net/http`'s `ServeMux`: it registers `/users/{id}` as literal text, which matches no request. Write `{id}` as `:id`, `{path...}` as `*` and drop `{$}`, since a Fiber route matches its path exactly. A middleware mounted with `Use` matches every path under its prefix instead, so one that stood behind `{$}` has to compare `c.Path()` itself. Register the method with its own function, `app.Get("/users", h)`, rather than in the path: `"GET /users"` is registered as literal text as well.
+:::
+
 An optional parameter makes only its value optional, never the text around it: literal characters after it must still be present. `/user/:name?/books` matches `/user/john/books` and `/user//books`, but not `/user/books`, so register a second route for the shorter form. At the end of a path the slash before the parameter can be left out as well: `/user/:name?` matches `/user`, `/user/` and `/user/john`. An optional parameter followed by a single character stays within its path segment: `/file/:name?.:ext` matches `/file/b.txt` but not `/file/a/b.txt`.
 
 If an optional parameter sits directly before another parameter and the value it consumed makes the rest of the pattern fail, Fiber retries it as empty: `/:a?:b` matches `/x` with `a` empty and `b` set to `x`. Matching allows at most 16 such retries per route to bound the work for adjacent optional parameters. A route that needs more retries does not match, even if a valid assignment exists. Greedy wildcards do not participate in these retries, and a value that fails its constraint is not retried as empty.
