@@ -218,14 +218,15 @@ func Test_OpenAPI_ValidationErrorsOfFormAndAnonymousRequests(t *testing.T) {
 		fakeFieldError{namespace: "Name", field: "name", tag: "required"}, // no struct segment: the validator's name
 	}
 	for name, tc := range map[string]struct {
-		register func(app *fiber.App)
-		want     string
-		errs     fakeValidationErrors
+		register    func(app *fiber.App)
+		want        string
+		contentType string
+		errs        fakeValidationErrors
 	}{
-		"form": {errs: form, want: `[{"field":"full_name","in":"body","rule":"required","detail":"is required"}]`, register: func(app *fiber.App) {
+		"form": {errs: form, contentType: fiber.MIMEApplicationForm, want: `[{"field":"full_name","in":"body","rule":"required","detail":"is required"}]`, register: func(app *fiber.App) {
 			Typed(app, fiber.MethodPost, "/", func(_ fiber.Ctx, _ *validatedForm) (*Empty, error) { return &Empty{}, nil })
 		}},
-		"anonymous": {errs: anonymous, want: `[{"field":"title","in":"body","rule":"required","detail":"is required"},
+		"anonymous": {errs: anonymous, contentType: fiber.MIMEApplicationJSON, want: `[{"field":"title","in":"body","rule":"required","detail":"is required"},
 			{"field":"name","rule":"required","detail":"is required"}]`, register: func(app *fiber.App) {
 			Typed(app, fiber.MethodPost, "/", func(_ fiber.Ctx, _ *struct {
 				Name string `json:"title"`
@@ -242,9 +243,39 @@ func Test_OpenAPI_ValidationErrorsOfFormAndAnonymousRequests(t *testing.T) {
 			var problem struct {
 				Errors json.RawMessage `json:"errors"`
 			}
-			require.NoError(t, json.Unmarshal([]byte(apptest.Body(t, apptest.Expect(t, app, rfJSONPost("/", `{}`), fiber.StatusBadRequest))), &problem))
+			body := "{}"
+			if tc.contentType == fiber.MIMEApplicationForm {
+				body = "x=1"
+			}
+			require.NoError(t, json.Unmarshal([]byte(apptest.Body(t, apptest.Expect(t, app, strictPost("/", tc.contentType, body), fiber.StatusBadRequest))), &problem))
 			require.JSONEq(t, tc.want, string(problem.Errors))
 		})
+	}
+}
+
+type jsonOrForm struct {
+	Name string `json:"name" form:"full_name"`
+}
+
+func Test_OpenAPI_ValidationErrorsNameBodyFieldsByTheRequestsEncoding(t *testing.T) {
+	t.Parallel()
+	errs := fakeValidationErrors{fakeFieldError{namespace: "jsonOrForm.Name", field: "Name", tag: "required"}}
+	app := fiber.New(fiber.Config{StructValidator: fixedValidator{err: errs}, ErrorHandler: ProblemErrorHandler})
+	Typed(app, fiber.MethodPost, "/", func(_ fiber.Ctx, _ *jsonOrForm) (*Empty, error) { return &Empty{}, nil })
+	for contentType, want := range map[string]string{
+		fiber.MIMEApplicationJSON:            "name",
+		fiber.MIMEApplicationForm:            "full_name",
+		fiber.MIMEApplicationJSONCharsetUTF8: "name",
+	} {
+		body := "{}"
+		if contentType == fiber.MIMEApplicationForm {
+			body = "x=1"
+		}
+		var problem struct {
+			Errors []FieldError `json:"errors"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(apptest.Body(t, apptest.Expect(t, app, strictPost("/", contentType, body), fiber.StatusBadRequest))), &problem))
+		require.Equal(t, want, problem.Errors[0].Field, contentType)
 	}
 }
 

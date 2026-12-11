@@ -1254,7 +1254,7 @@ func (r *typedRequest[Req]) read(c fiber.Ctx) (*Req, error) {
 	if err := r.transform(c, req); err != nil {
 		return nil, err
 	}
-	if err := validateTyped(c, req, r.reqType, r.bodyTag, sources); err != nil {
+	if err := validateTyped(c, req, r.reqType, requestBodyTag(c, r.bodyTag), sources); err != nil {
 		return nil, err
 	}
 	return req, nil
@@ -1299,6 +1299,22 @@ func (s querySuffixes) allow(suffix string) bool {
 		return true // a key the binder fills the map, struct or list from
 	default:
 		return false
+	}
+}
+
+// requestBodyTag is the tag the binder read the body of c by, as its Content-Type selects the decoder: form for a
+// form, xml for XML, json for JSON, and fallback, the tag the route documents, for anything else.
+func requestBodyTag(c fiber.Ctx, fallback string) string {
+	contentType := utilsstrings.ToLower(utils.UnsafeString(c.Request().Header.ContentType()))
+	switch binder.FilterFlags(utils.ParseVendorSpecificContentType(contentType)) {
+	case fiber.MIMEApplicationForm, fiber.MIMEMultipartForm:
+		return tagForm
+	case fiber.MIMEApplicationXML, fiber.MIMETextXML:
+		return tagXML
+	case fiber.MIMEApplicationJSON:
+		return tagJSON
+	default:
+		return fallback
 	}
 }
 
