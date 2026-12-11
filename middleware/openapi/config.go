@@ -605,10 +605,22 @@ func cloneExtensions(cfg *Config) {
 	for i := range cfg.Tags {
 		declared[cfg.Tags[i].Name] = struct{}{}
 	}
+	parents := make(map[string]string, len(cfg.Tags))
 	for i := range cfg.Tags {
 		parent := cfg.Tags[i].Parent
 		if _, known := declared[parent]; parent != "" && (!known || parent == cfg.Tags[i].Name) {
 			panic("openapi: the parent " + strconv.Quote(parent) + " of tag " + strconv.Quote(cfg.Tags[i].Name) + " must be another tag of Tags")
+		}
+		parents[cfg.Tags[i].Name] = parent
+	}
+	// OpenAPI forbids a circular parent chain, however long.
+	for i := range cfg.Tags {
+		seen := map[string]bool{cfg.Tags[i].Name: true}
+		for parent := parents[cfg.Tags[i].Name]; parent != ""; parent = parents[parent] {
+			if seen[parent] {
+				panic("openapi: the parents of tag " + strconv.Quote(cfg.Tags[i].Name) + " lead back to " + strconv.Quote(parent))
+			}
+			seen[parent] = true
 		}
 	}
 	if len(cfg.TypeSchemas) > 0 {
@@ -707,7 +719,8 @@ func validateServers(servers []Server) {
 			continue
 		}
 		for name, variable := range server.Variables {
-			if variable.Default == "" {
+			// An empty Default is a valid value, but a Go string cannot tell it from a forgotten one: Enum must list it.
+			if variable.Default == "" && !slices.Contains(variable.Enum, "") {
 				panic("openapi: Servers[" + utils.FormatInt(int64(i)) + "] variable " + name + " needs a Default")
 			}
 			if len(variable.Enum) > 0 && !slices.Contains(variable.Enum, variable.Default) {

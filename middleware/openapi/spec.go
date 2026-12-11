@@ -6,6 +6,7 @@ import (
 	"maps"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/gofiber/fiber/v3"
@@ -347,18 +348,42 @@ func operationIDFromName(name string) string {
 	return id
 }
 
-func uniqueOperationID(id string, used map[string]struct{}) string {
+// uniqueOperationID returns id, or id with the first numeric suffix no operation uses yet. next remembers, per id,
+// the suffix to try first, so many operations sharing an id take linear time; used still decides, so an id declared
+// as dup_2 is not taken again.
+func uniqueOperationID(id string, used map[string]struct{}, next map[string]int) string {
 	if id == "" {
 		id = "operation"
 	}
-	candidate := id
-	for i := 2; ; i++ {
+	if _, exists := used[id]; !exists {
+		used[id] = struct{}{}
+		return id
+	}
+	for i := max(next[id], 2); ; i++ {
+		candidate := id + "_" + strconv.Itoa(i)
 		if _, exists := used[candidate]; !exists {
 			used[candidate] = struct{}{}
+			next[id] = i + 1
 			return candidate
 		}
-		candidate = fmt.Sprintf("%s_%d", id, i)
 	}
+}
+
+// configuredStatus reports whether Config.Defaults or a Config.Middleware entry on the route documents status.
+func configuredStatus(facts *routeFacts, cfg *Config, status string) bool {
+	if _, ok := facts.defaultResponses[status]; ok {
+		return true
+	}
+	code, err := strconv.Atoi(status)
+	if err != nil {
+		return false
+	}
+	for i := range cfg.Middleware {
+		if _, ok := cfg.Middleware[i].Responses[code]; ok && facts.chain.has(kindCustom+middlewareKind(i)) {
+			return true
+		}
+	}
+	return false
 }
 
 // undeclaredTags lists, sorted, the tags operations use that Config.Tags does not describe.
@@ -408,6 +433,7 @@ type specBuilder struct {
 	schemes          *securitySchemes
 	paths            map[string]map[string]operation
 	usedOperationIDs map[string]struct{}
+	nextIDSuffix     map[string]int
 	hierarchyPaths   map[string]canonicalPathItem
 	env              specEnv
 	policy           routePolicy
@@ -424,6 +450,7 @@ func generateSpec(routes []fiber.Route, cfg *Config, env specEnv) openAPISpec {
 		schemes:          newSecuritySchemes(cfg),
 		paths:            make(map[string]map[string]operation),
 		usedOperationIDs: make(map[string]struct{}),
+		nextIDSuffix:     make(map[string]int),
 		hierarchyPaths:   make(map[string]canonicalPathItem),
 		policy:           newRoutePolicy(cfg, env),
 	}
@@ -612,12 +639,17 @@ func (b *specBuilder) buildOperation(r *fiber.Route, facts *routeFacts, variant 
 	if operationID == "" {
 		operationID = generateOperationID(r.Method, variant.Path)
 	}
-	operationID = uniqueOperationID(operationID, b.usedOperationIDs)
+	operationID = uniqueOperationID(operationID, b.usedOperationIDs, b.nextIDSuffix)
 
 	responses := convertRouteResponses(doc.Responses, facts.respType, b.reg)
 	if len(responses) == 0 {
+		// The synthetic success response only when no configuration documents that status: Config.Defaults and
+		// the route's Config.Middleware entries are merged below.
 		status, defaultResp := defaultResponseForMethod(r.Method, facts.respType)
-		responses = map[string]response{status: defaultResp}
+		responses = map[string]response{}
+		if !configuredStatus(facts, cfg, status) {
+			responses[status] = defaultResp
+		}
 	}
 	if facts.chain.has(kindHealthcheck) && len(doc.Responses) == 0 {
 		responses = healthResponses(cfg)
@@ -780,7 +812,12 @@ func (b *specBuilder) pathExtras() map[string]pathExtra {
 			continue
 		}
 		item := b.cfg.PathItems[path]
-		declared := item.Parameters
+		// A path parameter must name a placeholder of the path; one that does not could never be sent.
+		placeholders := pathPlaceholders(path)
+		declared := slices.DeleteFunc(slices.Clone(item.Parameters), func(p RouteParameter) bool {
+			_, named := placeholders[p.Name]
+			return effectiveLocation(p.In) == ParamInPath && !named
+		})
 		if b.dialect.hasQuerystringLocation() {
 			declared = dropQueryAlongsideQuerystring(declared)
 		} else {
@@ -798,6 +835,23 @@ func (b *specBuilder) pathExtras() map[string]pathExtra {
 		extras[path] = extra
 	}
 	return extras
+}
+
+// pathPlaceholders returns the names of the {placeholders} of an OpenAPI path.
+func pathPlaceholders(path string) map[string]struct{} {
+	names := map[string]struct{}{}
+	for rest := path; ; {
+		_, after, found := strings.Cut(rest, "{")
+		if !found {
+			return names
+		}
+		name, tail, closed := strings.Cut(after, "}")
+		if !closed {
+			return names
+		}
+		names[name] = struct{}{}
+		rest = tail
+	}
 }
 
 // settlePathItem applies settlePathQuerystring to the operations of path, custom methods included, and returns the

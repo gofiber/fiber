@@ -1732,11 +1732,16 @@ func Test_PathPrefixSegments(t *testing.T) {
 
 func Test_uniqueOperationID(t *testing.T) {
 	t.Parallel()
-	used := map[string]struct{}{}
-	require.Equal(t, "operation", uniqueOperationID("", used))
-	require.Equal(t, "op", uniqueOperationID("op", used))
-	require.Equal(t, "op_2", uniqueOperationID("op", used))
-	require.Equal(t, "op_3", uniqueOperationID("op", used))
+	used, next := map[string]struct{}{}, map[string]int{}
+	require.Equal(t, "operation", uniqueOperationID("", used, next))
+	require.Equal(t, "op", uniqueOperationID("op", used, next))
+	require.Equal(t, "op_2", uniqueOperationID("op", used, next))
+	used["op_3"] = struct{}{} // declared by another operation: still skipped
+	require.Equal(t, "op_4", uniqueOperationID("op", used, next))
+	// Many operations sharing an id: each picks up where the last stopped.
+	for i := 5; i < 20005; i++ {
+		require.Equal(t, "op_"+strconv.Itoa(i), uniqueOperationID("op", used, next))
+	}
 }
 
 func Test_appendOrReplaceParameter_Guards(t *testing.T) {

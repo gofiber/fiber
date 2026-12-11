@@ -741,3 +741,23 @@ func Test_coversRoute_GreedySegmentBeforeMorePrefix(t *testing.T) {
 	require.Nil(t, rfSecurity(t, spec, "/files/public"))
 	require.Equal(t, rfRequirement("bearerAuth"), rfSecurity(t, spec, "/files/x/private"))
 }
+
+func Test_OpenAPI_ConfigRejectsCircularTagParents(t *testing.T) {
+	t.Parallel()
+	require.PanicsWithValue(t, `openapi: the parents of tag "a" lead back to "a"`, func() {
+		New(Config{OpenAPIVersion: "3.2.0", Tags: []Tag{{Name: "a", Parent: "b"}, {Name: "b", Parent: "c"}, {Name: "c", Parent: "a"}}})
+	})
+	require.NotPanics(t, func() {
+		New(Config{OpenAPIVersion: "3.2.0", Tags: []Tag{{Name: "a", Parent: "b"}, {Name: "b", Parent: "c"}, {Name: "c"}}})
+	})
+}
+
+func Test_OpenAPI_ServerVariableMayDefaultToEmptyWhenEnumListsIt(t *testing.T) {
+	t.Parallel()
+	require.NotPanics(t, func() {
+		New(Config{Servers: []Server{{URL: "https://api.example.com/{base}", Variables: map[string]ServerVariable{"base": {Default: "", Enum: []string{"", "v1"}}}}}})
+	})
+	require.Panics(t, func() {
+		New(Config{Servers: []Server{{URL: "https://api.example.com/{base}", Variables: map[string]ServerVariable{"base": {Default: ""}}}}})
+	}, "an empty Default that Enum does not list reads as forgotten")
+}

@@ -1550,3 +1550,37 @@ func Test_OpenAPI_ExportDocuments(t *testing.T) {
 		})
 	}
 }
+
+func Test_OpenAPI_PathItemPathParametersNeedAPlaceholder(t *testing.T) {
+	t.Parallel()
+	spec := modelSpec(t, func() *fiber.App {
+		app := fiber.New()
+		app.Get("/x/:id", listUsers)
+		return app
+	}(), Config{PathItems: map[string]PathItem{"/x/{id}": {Parameters: []RouteParameter{
+		{Name: "ghost", In: ParamInPath},
+		{Name: "id", In: ParamInPath, Description: "The id"},
+		{Name: "X-Region", In: ParamInHeader},
+	}}}})
+	item := requireMap(t, requireMap(t, spec["paths"])["/x/{id}"])
+	var names []string
+	for _, p := range requireSlice(t, item["parameters"]) {
+		names = append(names, requireMap(t, p)["name"].(string)) //nolint:errcheck,forcetypeassert // names are strings
+	}
+	require.Equal(t, []string{"id", "X-Region"}, names)
+}
+
+func Test_OpenAPI_ConfiguredSuccessResponseReplacesTheSyntheticOne(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Get("/d", listUsers)
+	app.Get("/e", listUsers)
+	spec := modelSpec(t, app, Config{Defaults: []Defaults{
+		{PathPrefix: "/d", Responses: map[int]RouteResponse{fiber.StatusOK: {Description: "The pets", Schema: negotiatedPet{}}}},
+		{PathPrefix: "/e", Responses: map[int]RouteResponse{fiber.StatusTeapot: {Description: "Tea"}}},
+	}})
+	ok := rfResp(t, spec, "/d", "get", "200")
+	require.Equal(t, "The pets", ok["description"])
+	require.Equal(t, componentRef("negotiatedPet"), contentSchema(t, ok))
+	require.Equal(t, "OK", rfResp(t, spec, "/e", "get", "200")["description"], "configuration with only other statuses keeps it")
+}
