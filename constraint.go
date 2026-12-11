@@ -56,32 +56,41 @@ func compileRegex(handler any, pattern string) regexMatcher {
 
 // deferringRegexHandler stands in for a RegexHandler where routes are parsed under an app's router lock, as
 // when an app expands its mounts at startup. The handler is user code that may call locking App methods
-// (GetRoutes, RegisterCustomConstraint), so it is not called there: each pattern gets a deferredRegex,
-// compiled once the lock is released (resolveDeferredRegexes), or at its first match at the latest.
+// (GetRoutes, RegisterCustomConstraint), so it is not called there: each pattern gets a deferredConstraint,
+// compiled once the lock is released (resolveDeferredConstraints), or at its first match at the latest. The
+// Analyze of a custom constraint parsed there is user code too, and is deferred the same way.
 type deferringRegexHandler struct {
 	handler any
-	pending *[]*deferredRegex // the caller holds the lock that guards it
+	pending *[]*deferredConstraint // the caller holds the lock that guards it
 }
 
 func (d *deferringRegexHandler) stub(pattern string) regexMatcher {
-	stub := &deferredRegex{handler: d.handler, pattern: pattern}
+	stub := &deferredConstraint{handler: d.handler, pattern: pattern}
 	*d.pending = append(*d.pending, stub)
 	return stub
 }
 
-// deferredRegex is a regex() matcher whose RegexHandler call was deferred; see deferringRegexHandler.
-type deferredRegex struct {
+// deferredConstraint is the user code a constraint parsed under a router lock waits to run, see
+// deferringRegexHandler: the RegexHandler call of a regex() matcher, or the Analyze of a custom constraint.
+type deferredConstraint struct {
 	handler     any
 	matcher     regexMatcher
-	recovered   any // what the handler panicked with, re-raised by every later use
+	recovered   any                // what the handler panicked with, re-raised by every later use
+	analyzer    ConstraintAnalyzer // a custom constraint's own Analyze; nil for a regex() matcher
+	analyzeErr  error              // what analyzer returned: the constraint then gets no typed data, as at registration
 	pattern     string
-	constraints []*Constraint // the constraints built on it, given the compiled matcher (and RegexCompiler) once it compiles
+	args        []string      // the arguments analyzer reads
+	constraints []*Constraint // the constraints built on it, given the result once it is resolved
 	once        sync.Once
 }
 
-func (d *deferredRegex) resolve() regexMatcher {
+func (d *deferredConstraint) resolve() regexMatcher {
 	d.once.Do(func() {
 		defer func() { d.recovered = recover() }()
+		if d.analyzer != nil {
+			_, d.analyzeErr = d.analyzer.Analyze(d.args)
+			return
+		}
 		d.matcher = compileRegex(d.handler, d.pattern)
 	})
 	if d.recovered != nil {
@@ -91,13 +100,13 @@ func (d *deferredRegex) resolve() regexMatcher {
 }
 
 // MatchString implements regexMatcher.
-func (d *deferredRegex) MatchString(s string) bool {
+func (d *deferredConstraint) MatchString(s string) bool {
 	return d.resolve().MatchString(s)
 }
 
-// resolveDeferredRegexes compiles deferred matchers, then sets RegexCompiler on their constraints under app's
+// resolveDeferredConstraints compiles deferred matchers, then sets RegexCompiler on their constraints under app's
 // router lock, as newConstraint does for the default engine. The caller holds no router lock.
-func (app *App) resolveDeferredRegexes(pending []*deferredRegex) {
+func (app *App) resolveDeferredConstraints(pending []*deferredConstraint) {
 	if len(pending) == 0 {
 		return
 	}
@@ -107,7 +116,7 @@ func (app *App) resolveDeferredRegexes(pending []*deferredRegex) {
 				if recovered := recover(); recovered != nil {
 					// The failed matcher and the ones after it stay pending, so the next start fails or compiles them.
 					app.mutex.Lock()
-					app.mountFields.deferredRegexes = append(slices.Clone(pending[i:]), app.mountFields.deferredRegexes...)
+					app.mountFields.deferredConstraints = append(slices.Clone(pending[i:]), app.mountFields.deferredConstraints...)
 					app.mutex.Unlock()
 					panic(recovered)
 				}
@@ -118,6 +127,19 @@ func (app *App) resolveDeferredRegexes(pending []*deferredRegex) {
 	app.mutex.Lock()
 	defer app.mutex.Unlock()
 	for _, stub := range pending {
+		if stub.analyzer != nil {
+			for _, c := range stub.constraints {
+				// The stub held the constraint's place in its typed data until Analyze ran; a failed Analyze leaves no
+				// typed data, as the same failure at registration does.
+				if len(c.typedData) == 2 && c.typedData[1] == any(stub) {
+					c.typedData = c.typedData[:1:1]
+					if stub.analyzeErr != nil {
+						c.typedData = nil
+					}
+				}
+			}
+			continue
+		}
 		re, isRegexp := stub.matcher.(*regexp.Regexp)
 		for _, c := range stub.constraints {
 			// The compiled matcher replaces the stub, so a request never goes through its sync.Once.
@@ -180,10 +202,17 @@ type CustomConstraint interface {
 
 type customConstraintWrapper struct {
 	CustomConstraint
+	// deferred, when set, holds the route being parsed under a router lock: Analyze is then left for after it.
+	deferred *[]*deferredConstraint
 }
 
 func (w *customConstraintWrapper) Analyze(args []string) ([]any, error) {
 	parsedArgs := parseConstraintArgs(args)
+	if analyzer, ok := w.CustomConstraint.(ConstraintAnalyzer); ok && w.deferred != nil {
+		stub := &deferredConstraint{analyzer: analyzer, args: parsedArgs}
+		*w.deferred = append(*w.deferred, stub)
+		return []any{parsedArgs, stub}, nil // Execute reads only the arguments; the stub marks the constraint to settle
+	}
 	if analyzer, ok := w.CustomConstraint.(ConstraintAnalyzer); ok {
 		if _, err := analyzer.Analyze(parsedArgs); err != nil {
 			return nil, err
@@ -255,7 +284,11 @@ var builtinConstraints = []ConstraintHandler{
 func findConstraintHandler(name string, regexHandler any, customs []CustomConstraint) ConstraintHandler {
 	for _, cc := range customs {
 		if cc.Name() == name {
-			return &customConstraintWrapper{CustomConstraint: cc}
+			wrapper := &customConstraintWrapper{CustomConstraint: cc}
+			if deferring, ok := regexHandler.(*deferringRegexHandler); ok {
+				wrapper.deferred = deferring.pending
+			}
+			return wrapper
 		}
 	}
 	// A built-in name matches however the pattern spells it: the pattern is now
@@ -315,9 +348,14 @@ func newConstraint(handler ConstraintHandler, rawName string, args []string) *Co
 		switch matcher := c.typedData[0].(type) {
 		case *regexp.Regexp:
 			c.RegexCompiler = matcher
-		case *deferredRegex:
+		case *deferredConstraint:
 			matcher.constraints = append(matcher.constraints, c) // set when it compiles
 		default:
+		}
+	}
+	if len(c.typedData) == 2 {
+		if stub, deferred := c.typedData[1].(*deferredConstraint); deferred {
+			stub.constraints = append(stub.constraints, c) // a custom constraint whose Analyze runs later
 		}
 	}
 	return c

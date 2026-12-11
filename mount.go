@@ -29,7 +29,7 @@ type mountFields struct {
 	// HEAD routes created for mounted apps while expanding mounts, whose hooks fire after the lock is released.
 	createdTwins []subAppTwins
 	// regex() matchers parsed while expanding mounts, whose RegexHandler runs after the lock is released
-	deferredRegexes []*deferredRegex
+	deferredConstraints []*deferredConstraint
 	// Routes that arrived from a mount which registers no automatic HEAD
 	// routes, kept by route because a path can belong to a mount and to this
 	// app at once
@@ -713,7 +713,7 @@ func (app *App) appendDomainMounts(dst, mounts []domainMountedApp, prefix string
 		ancestors := append([]*App{owner}, mount.ancestors...)
 
 		// collectSubApps runs under app's lock: the RegexHandler calls wait for the startup to release it.
-		deferring := &deferringRegexHandler{handler: app.config.RegexHandler, pending: &app.mountFields.deferredRegexes}
+		deferring := &deferringRegexHandler{handler: app.config.RegexHandler, pending: &app.mountFields.deferredConstraints}
 		moved := app.newDomainMount(mount.app, getGroupPath(prefix, mount.pattern), mount.matchers, ancestors, mount.declared, deferring)
 		dst = addDomainMount(dst, &moved)
 	}
@@ -857,17 +857,17 @@ func (app *App) appendSubAppLists(appList map[string]*App, parent ...string) {
 // did, under its lock, taken before expandMounts' as in the app's own startup, so a parent expanding it
 // cannot deadlock against it starting by itself. It returns the automatic HEAD routes the expansion
 // created, whose hooks the caller fires unlocked.
-func (app *App) expandMountsOfMounted() ([]subAppTwins, []*deferredRegex) {
+func (app *App) expandMountsOfMounted() ([]subAppTwins, []*deferredConstraint) {
 	app.mutex.Lock()
 	defer app.mutex.Unlock()
 	app.expandMounts()
-	return app.takeCreatedTwinsLocked(), app.takeDeferredRegexesLocked()
+	return app.takeCreatedTwinsLocked(), app.takeDeferredConstraintsLocked()
 }
 
-// takeDeferredRegexesLocked hands over the regex() matchers parsed while expanding mounts, to be compiled unlocked.
-func (app *App) takeDeferredRegexesLocked() []*deferredRegex {
-	pending := app.mountFields.deferredRegexes
-	app.mountFields.deferredRegexes = nil
+// takeDeferredConstraintsLocked hands over the regex() matchers parsed while expanding mounts, to be compiled unlocked.
+func (app *App) takeDeferredConstraintsLocked() []*deferredConstraint {
+	pending := app.mountFields.deferredConstraints
+	app.mountFields.deferredConstraints = nil
 	return pending
 }
 
@@ -948,7 +948,7 @@ func (app *App) processSubAppsRoutes() {
 			// routes are copied below without the apps their mounts stand for.
 			nestedTwins, nestedRegexes := subApp.expandMountsOfMounted()
 			app.mountFields.createdTwins = append(app.mountFields.createdTwins, nestedTwins...)
-			app.mountFields.deferredRegexes = append(app.mountFields.deferredRegexes, nestedRegexes...)
+			app.mountFields.deferredConstraints = append(app.mountFields.deferredConstraints, nestedRegexes...)
 
 			// Read the sub-app's routes by method rather than by stack index:
 			// an app is free to configure its own RequestMethods, and the two
@@ -975,7 +975,7 @@ func (app *App) processSubAppsRoutes() {
 				// The prefix is parsed again, so it has to be the pattern as written:
 				// route.path lost the case and escapes parameters are read from.
 				// The sub-app's RegexHandler is user code and this app's lock is held: compile its patterns later.
-				deferring := &deferringRegexHandler{handler: subApp.config.RegexHandler, pending: &app.mountFields.deferredRegexes}
+				deferring := &deferringRegexHandler{handler: subApp.config.RegexHandler, pending: &app.mountFields.deferredConstraints}
 				app.addPrefixToRoute(route.Path, source.clone, deferring, route.routeParser.paramConstraints(), constraints...)
 				app.markRouteConstraints(source.clone, constraints)
 

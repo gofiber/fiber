@@ -1477,7 +1477,7 @@ func Test_Mount_DeferredRegexHandlerPanicFailsTheStart(t *testing.T) {
 	parent.Use("/api", child)
 	require.PanicsWithValue(t, "bad pattern ^[0-9]+$", func() { parent.startupProcess() })
 	require.PanicsWithValue(t, "bad pattern ^[0-9]+$", func() { parent.startupProcess() }, "the next start fails on it again")
-	stub := &deferredRegex{handler: child.config.RegexHandler, pattern: "x"}
+	stub := &deferredConstraint{handler: child.config.RegexHandler, pattern: "x"}
 	require.Panics(t, func() { stub.MatchString("x") })
 	require.Panics(t, func() { stub.MatchString("x") }, "the panic is kept for every later use")
 }
@@ -1586,4 +1586,90 @@ func Test_Mount_DomainPrefixRegexHandlerMayCallTheApp(t *testing.T) {
 			apptest.Expect(t, parent, apptest.Req(MethodGet, strings.Replace(path, "v1", "x1", 1), apptest.WithHost("api.example.com")), StatusNotFound)
 		})
 	}
+}
+
+// lockProbeConstraint is a custom constraint whose Analyze calls a locking method of an app, and rejects "bad".
+type lockProbeConstraint struct {
+	app *atomic.Pointer[App]
+}
+
+func (lockProbeConstraint) Name() string { return "probe" }
+
+func (lockProbeConstraint) Execute(param string, args ...string) bool {
+	return len(args) == 1 && strings.HasPrefix(param, args[0])
+}
+
+func (p lockProbeConstraint) Analyze(args []string) ([]any, error) {
+	if app := p.app.Load(); app != nil {
+		_ = app.GetRoutes() // the call must not block
+	}
+	if len(args) == 1 && args[0] == "bad" {
+		return nil, errors.New("bad argument")
+	}
+	return nil, nil
+}
+
+func Test_Mount_CustomConstraintAnalyzeMayCallTheParent(t *testing.T) {
+	t.Parallel()
+	var target atomic.Pointer[App]
+	child := New()
+	child.RegisterCustomConstraint(lockProbeConstraint{app: &target})
+	child.Get("/items/:id<probe(a)>", func(c Ctx) error { return c.SendString(c.Params("id")) })
+	child.Get("/other/:id<probe(bad)>", func(c Ctx) error { return c.SendString("other") })
+	parent := New()
+	target.Store(parent)
+	parent.Use("/api", child)
+	apptest.Bounded(t, boundedTimeout, "starting the parent", func() {
+		apptest.ExpectBody(t, parent, "/api/items/abc", StatusOK, "abc")
+	})
+	apptest.Expect(t, parent, "/api/items/xyz", StatusNotFound)
+
+	// A failing Analyze leaves the constraint as it is at registration, on the child itself.
+	direct := apptest.Do(t, child, "/other/bad1")
+	apptest.Expect(t, parent, "/api/other/bad1", direct.StatusCode)
+}
+
+func Test_Mount_ConcurrentFirstStartsSettleTheConstraints(t *testing.T) {
+	t.Parallel()
+	var calls atomic.Int32
+	child := New(Config{RegexHandler: func(pattern string) *regexp.Regexp {
+		if calls.Add(1) > 2 {
+			time.Sleep(20 * time.Millisecond) // the parent's compile, after its lock is released: a window for the other start
+		}
+		return regexp.MustCompile(pattern)
+	}})
+	child.Get("/:id<regex(^[0-9]+$)>", testEmptyHandler)
+	parent := New()
+	parent.Use("/api", child)
+
+	// unsettled reports whether a route still holds a constraint waiting for its deferred compile.
+	unsettled := func() bool {
+		parent.mutex.Lock()
+		defer parent.mutex.Unlock()
+		for _, routes := range parent.stack {
+			for _, route := range routes {
+				for _, seg := range route.routeParser.segs {
+					for _, c := range seg.Constraints {
+						if len(c.typedData) > 0 {
+							if _, deferred := c.typedData[0].(*deferredConstraint); deferred {
+								return true
+							}
+						}
+					}
+				}
+			}
+		}
+		return false
+	}
+	results := make(chan bool, 2)
+	for range 2 {
+		go func() {
+			parent.startupProcess()
+			results <- unsettled()
+		}()
+	}
+	for range 2 {
+		require.False(t, apptest.Recv(t, results, boundedTimeout, "a start"), "a start returned before the constraints were settled")
+	}
+	apptest.Expect(t, parent, "/api/7", StatusOK)
 }

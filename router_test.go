@@ -5519,6 +5519,34 @@ func Test_App_AutoHead_PanickingHookLeavesScanIncomplete(t *testing.T) {
 	apptest.Expect(t, app, apptest.Req(MethodHead, "/ping"), StatusOK)
 }
 
+func Test_App_AutoHead_FailedHookOfAMountedAppIsRetried(t *testing.T) {
+	t.Parallel()
+	child := New()
+	var notified []string
+	failOnce := true
+	child.Hooks().OnRoute(func(r Route) error {
+		if r.Method != MethodHead {
+			return nil
+		}
+		if failOnce {
+			failOnce = false
+			return errors.New("boom")
+		}
+		notified = append(notified, r.Path)
+		return nil
+	})
+	child.Get("/a", testEmptyHandler)
+	parent := New()
+	parent.Use("/api", child)
+
+	require.Panics(t, func() { parent.startupProcess() })
+	require.Empty(t, notified)
+	parent.startupProcess() // the child creates no new HEAD route now, and still retries the pending one
+	require.Equal(t, []string{"/api/a"}, notified)
+	parent.startupProcess()
+	require.Equal(t, []string{"/api/a"}, notified, "nothing is notified twice")
+}
+
 func Test_App_AutoHead_FailedHookKeepsTheRestPending(t *testing.T) {
 	t.Parallel()
 	app := New()

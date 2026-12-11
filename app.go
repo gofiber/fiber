@@ -154,6 +154,10 @@ type App struct {
 	// sendfilesMutex is a mutex used for sendfile operations
 	sendfilesMutex sync.RWMutex
 	mutex          sync.Mutex
+	// startupMutex makes a start wait for one in progress to finish parsing its routes, the user code it defers
+	// past the router lock included, so no start returns while route constraints are still being settled. It is
+	// taken before mutex and never held while hooks run.
+	startupMutex sync.Mutex
 	// Amount of registered handlers
 	handlersCount uint32
 	// contains the information if the route stack has been changed to build the optimized tree
@@ -2162,17 +2166,7 @@ func hasMessagePrefix(err error, prefix string) bool {
 
 // startupProcess Is the method which executes all the necessary processes just before the start of the server.
 func (app *App) startupProcess() {
-	twins, subTwins, regexes := app.prepareStartup()
-	// Every HEAD route notification is queued first, so a RegexHandler or a hook that fails below leaves the
-	// rest for the next start.
-	for _, sub := range subTwins {
-		sub.app.queueRouteHooks(sub.twins)
-	}
-	app.queueRouteHooks(twins)
-
-	// The RegexHandler calls held back while mounts were expanded under the lock, so a bad pattern still fails
-	// the start and the handler may call locking app methods.
-	app.resolveDeferredRegexes(regexes)
+	subTwins := app.prepareRoutes()
 
 	// Hooks fire after the lock is released so they may call locking app methods, sub-apps' included.
 	app.fireOnRouteHooks(nil)
@@ -2181,10 +2175,29 @@ func (app *App) startupProcess() {
 	}
 }
 
+// prepareRoutes prepares the routes for a start, waiting for another start to have done so, queues the OnRoute
+// notifications of the automatic HEAD routes it created, and returns the mounted apps whose notifications to fire.
+func (app *App) prepareRoutes() []subAppTwins {
+	app.startupMutex.Lock()
+	defer app.startupMutex.Unlock()
+	twins, subTwins, regexes := app.prepareStartup()
+	// Every HEAD route notification is queued first, so a RegexHandler or a hook that fails below leaves the
+	// rest for the next start.
+	for _, sub := range subTwins {
+		sub.app.queueRouteHooks(sub.twins)
+	}
+	app.queueRouteHooks(twins)
+
+	// The RegexHandler and Analyze calls held back while mounts were expanded under the lock, so a bad pattern
+	// still fails the start and the handler may call locking app methods.
+	app.resolveDeferredConstraints(regexes)
+	return subTwins
+}
+
 // prepareStartup does the work of startupProcess under the router lock, released even if that
 // panics, and returns the automatic HEAD routes created for the app and for each mounted app, and the
 // regex() matchers of mounted routes whose RegexHandler call waits for the lock to be released.
-func (app *App) prepareStartup() ([]*Route, []subAppTwins, []*deferredRegex) {
+func (app *App) prepareStartup() ([]*Route, []subAppTwins, []*deferredConstraint) {
 	app.mutex.Lock()
 	defer app.mutex.Unlock()
 
@@ -2197,9 +2210,9 @@ func (app *App) prepareStartup() ([]*Route, []subAppTwins, []*deferredRegex) {
 		if prefix == "" {
 			continue
 		}
-		if created := subApp.ensureAutoHeadRoutes(); len(created) > 0 {
-			subTwins = append(subTwins, subAppTwins{app: subApp, twins: created})
-		}
+		// Every mounted app is listed, with no new HEAD routes too, so the notifications a failed hook left pending
+		// on it are retried by this start.
+		subTwins = append(subTwins, subAppTwins{app: subApp, twins: subApp.ensureAutoHeadRoutes()})
 	}
 	app.mountStartupProcess()
 	subTwins = append(subTwins, app.takeCreatedTwinsLocked()...)
@@ -2207,7 +2220,7 @@ func (app *App) prepareStartup() ([]*Route, []subAppTwins, []*deferredRegex) {
 	// build route tree stack
 	app.buildTree()
 
-	return twins, subTwins, app.takeDeferredRegexesLocked()
+	return twins, subTwins, app.takeDeferredConstraintsLocked()
 }
 
 // subAppTwins pairs a mounted app with the HEAD routes created for it at startup.
