@@ -59,7 +59,8 @@ type Config struct {
 	// Optional. Default: nil (the key alone identifies a request)
 	KeyScope func(c fiber.Ctx) string
 
-	// Fingerprint returns the bytes that identify the payload of a request, such as its body. The
+	// Fingerprint returns the bytes that identify the payload of a request, such as its body as received,
+	// c.Request().Body(); c.Body() decodes a Content-Encoding and answers 415 for one it does not support. The
 	// middleware stores a SHA-256 digest of them, together with the method and the path and query of the
 	// request, with the response, and a later request with the same key whose digest differs is refused
 	// with ErrReusedIdempotencyKey (422 Unprocessable Content) instead of getting the stored response.
@@ -162,6 +163,7 @@ func configDefault(config ...Config) Config {
 	// Return default config if nothing provided
 	if len(config) < 1 {
 		cfg := ConfigDefault
+		checkMaxEntries(cfg.MaxEntries)
 
 		cfg.Lock = NewConflictLock()
 		cfg.Storage = memory.New(memory.Config{
@@ -200,9 +202,7 @@ func configDefault(config ...Config) Config {
 		cfg.Lock = NewConflictLock()
 	}
 
-	if cfg.MaxEntries < 0 {
-		panic("idempotency: MaxEntries must not be negative")
-	}
+	checkMaxEntries(cfg.MaxEntries)
 	if cfg.Storage == nil {
 		cfg.Storage = memory.New(memory.Config{
 			GCInterval: cfg.Lifetime / 2,
@@ -213,4 +213,12 @@ func configDefault(config ...Config) Config {
 	}
 
 	return cfg
+}
+
+// checkMaxEntries panics on a MaxEntries no storage can honor, whether it was passed in a Config or set on
+// ConfigDefault.
+func checkMaxEntries(n int) {
+	if n < 0 {
+		panic("idempotency: MaxEntries must not be negative")
+	}
 }

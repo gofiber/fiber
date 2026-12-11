@@ -133,12 +133,12 @@ With `Fingerprint`, a request that sends a stored key with another body, method,
 ```go
 app.Use(idempotency.New(idempotency.Config{
     Fingerprint: func(c fiber.Ctx) []byte {
-        return c.Body()
+        return c.Request().Body()
     },
 }))
 ```
 
-Return only what identifies the operation: a field the client changes on every retry, such as a timestamp in the body, makes each retry a different request.
+`c.Request().Body()` is the body as received, which a retry sends again byte for byte. `c.Body()` decodes a `Content-Encoding` first, and for one it does not support it answers `415` and returns the same error text for every body. Return only what identifies the operation: a field the client changes on every retry, such as a timestamp in the body, makes each retry a different request.
 
 ### Answer with Problem Details
 
@@ -204,7 +204,7 @@ Idempotency keys are hidden in logs and error messages by default. Set `DisableV
 | KeyHeader           | `string`               | Header that carries the idempotency key. The default also reads `X-Idempotency-Key` when it is absent. A quoted value is read as an RFC 9651 String. | `"Idempotency-Key"`                                                |
 | KeyHeaderValidate   | `func(string) error`   | Function to validate the syntax of the idempotency key (e.g., UUID), given without the quotes of a quoted value. The error it returns is passed to the error handler as is; the default one wraps `ErrInvalidIdempotencyKey`, which answers `400`. | UUID length check (`36` characters)                                |
 | KeyScope            | `func(fiber.Ctx) string` | Returns the scope a key belongs to, such as the ID of the authenticated user. A response is stored and replayed per scope and key, so a key another user sent or guessed returns nothing stored for you. Requests for which it returns the same string share a scope, the empty one included. | `nil` (the key alone identifies a request)                         |
-| Fingerprint         | `func(fiber.Ctx) []byte` | Returns the bytes that identify a request's payload, such as `c.Body()`. A SHA-256 digest of them, the method and the path and query is stored with the response, and a request with the same key whose digest differs is refused with `422`. | `nil` (a reused key gets the stored response)                      |
+| Fingerprint         | `func(fiber.Ctx) []byte` | Returns the bytes that identify a request's payload, such as `c.Request().Body()`. A SHA-256 digest of them, the method and the path and query is stored with the response, and a request with the same key whose digest differs is refused with `422`. | `nil` (a reused key gets the stored response)                      |
 | ReplayHeader        | `string`               | Header set to `true` on a replayed response, such as `Idempotent-Replayed`, so a client can tell it from a first answer. | `""` (none)                                                        |
 | KeepResponseHeaders | `[]string`             | List of headers to preserve from original response, matched case-insensitively. An empty list keeps all headers, like `nil`, but for `Set-Cookie` and `Set-Cookie2`, which are kept only when named. | `nil` (keep all headers but the cookies)                           |
 | MaxEntries          | `int`                  | Most responses the default in-memory storage keeps; storing another drops the one stored longest ago. Panics when negative or set with `Storage`. | `0` (no limit)                                                     |

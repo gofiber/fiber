@@ -1309,8 +1309,8 @@ func Test_New_MemoryLockWaits(t *testing.T) {
 	require.Equal(t, int32(1), calls.Load())
 }
 
-// fingerprintBody is a Config.Fingerprint that identifies a request by its body.
-func fingerprintBody(c fiber.Ctx) []byte { return c.Body() }
+// fingerprintBody is a Config.Fingerprint that identifies a request by its body as received, as the docs do.
+func fingerprintBody(c fiber.Ctx) []byte { return c.Request().Body() }
 
 // Test_New_Fingerprint pins that, with Fingerprint set, a key is replayed only to the request it was stored
 // for: another body, query, path or method gets 422 without running the handler or reading as a replay.
@@ -1559,6 +1559,49 @@ func Test_New_MaxEntries_Panics(t *testing.T) {
 			require.PanicsWithValue(t, tc.want, func() { New(tc.cfg) })
 		})
 	}
+}
+
+// Test_New_Fingerprint_EncodedSlash pins that the digest keeps the path as Fiber routes it: /a%2Fb, one
+// segment, and /a/b, two, are different requests, so the key stored for one is refused on the other.
+func Test_New_Fingerprint_EncodedSlash(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(New(Config{Storage: &storagetest.Memory{}, Lock: &stubLock{}, Fingerprint: fingerprintBody}))
+	app.Post("/:name", func(c fiber.Ctx) error { return c.SendString("one segment") })
+	app.Post("/a/b", func(c fiber.Ctx) error { return c.SendString("two segments") })
+
+	apptest.ExpectBody(t, app, keyedRequest(fiber.MethodPost, "/a%2Fb", "x"), fiber.StatusOK, "one segment")
+	apptest.ExpectBody(t, app, keyedRequest(fiber.MethodPost, "/a/b", "x"), fiber.StatusUnprocessableEntity,
+		"idempotency key reused with a different request")
+}
+
+// Test_New_Fingerprint_UndecodableBody pins why the documented Fingerprint reads the body as received: with a
+// Content-Encoding Fiber cannot decode, c.Body() answers 415 and returns the same error text for every body,
+// while the raw body leaves the response alone and still tells two requests apart.
+func Test_New_Fingerprint_UndecodableBody(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(New(Config{Storage: &storagetest.Memory{}, Lock: &stubLock{}, Fingerprint: fingerprintBody}))
+	app.Post("/", func(c fiber.Ctx) error { return c.SendString("done") })
+	encoded := func(body string) *http.Request {
+		req := keyedRequest(fiber.MethodPost, "/", body)
+		req.Header.Set(fiber.HeaderContentEncoding, "unknown")
+		return req
+	}
+
+	apptest.ExpectBody(t, app, encoded("a"), fiber.StatusOK, "done")
+	apptest.ExpectBody(t, app, encoded("b"), fiber.StatusUnprocessableEntity, "idempotency key reused with a different request")
+}
+
+// Test_New_MaxEntries_NegativeDefault pins that New() with no config refuses a negative MaxEntries set on
+// ConfigDefault, as it does one passed in a Config.
+//
+// conventions:ignore parallel: it changes ConfigDefault, which every parallel test that calls New() reads
+func Test_New_MaxEntries_NegativeDefault(t *testing.T) {
+	saved := ConfigDefault
+	t.Cleanup(func() { ConfigDefault = saved })
+	ConfigDefault.MaxEntries = -1
+	require.PanicsWithValue(t, "idempotency: MaxEntries must not be negative", func() { New() })
 }
 
 // Test_New_PanicUnlocksKey pins that a handler that panics releases its key: the next request with it runs
