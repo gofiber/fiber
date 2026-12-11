@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"runtime"
@@ -30,8 +31,7 @@ func benchRunFor(tb testing.TB, app *App, req *http.Request, cfg BenchmarkConfig
 	r, err := app.newBenchRun(req, cfg)
 	require.NoError(tb, err)
 	tb.Cleanup(r.stop)
-	c, err := r.client()
-	require.NoError(tb, err)
+	c := r.client()
 	return r, c
 }
 
@@ -97,6 +97,10 @@ func Test_App_Benchmark_SeesRequestAsTest(t *testing.T) {
 			return httptest.NewRequest(MethodPost, "/", io.MultiReader(strings.NewReader("hello")))
 		}},
 		{name: "https target", req: func() *http.Request { return apptest.Req(MethodGet, "https://example.com/secure") }},
+		{name: "host only in the URL", req: func() *http.Request {
+			u := &url.URL{Scheme: "http", Host: "example.org", Path: "/u"}
+			return &http.Request{Method: MethodGet, URL: u, Proto: "HTTP/1.1", ProtoMajor: 1, ProtoMinor: 1, Header: http.Header{}, Body: http.NoBody}
+		}},
 		{name: "expect continue", req: expect},
 	} {
 		for _, mode := range benchModes {
@@ -262,10 +266,123 @@ func Test_App_Benchmark_RedialsClosedConnection(t *testing.T) {
 	require.NoError(t, c.do())
 }
 
+// A body that cannot be read fails the run at setup, whether it is measured first or
+// read by the dump.
 func Test_App_Benchmark_DumpError(t *testing.T) {
 	t.Parallel()
-	_, err := New().newBenchRun(httptest.NewRequest(MethodGet, "/", errorReader(0)), BenchmarkConfig{})
-	require.ErrorIs(t, err, errErrorReader)
+	sized := func() *http.Request {
+		req := httptest.NewRequest(MethodPost, "/", errorReader(0))
+		req.ContentLength = 5
+		return req
+	}
+	for _, tc := range []struct {
+		req  func() *http.Request
+		name string
+	}{
+		{name: "unsized", req: func() *http.Request { return httptest.NewRequest(MethodPost, "/", errorReader(0)) }},
+		{name: "sized", req: sized},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := New().newBenchRun(tc.req(), BenchmarkConfig{})
+			require.ErrorIs(t, err, errErrorReader)
+		})
+	}
+}
+
+// A request the server cannot parse fails a handler-only run at setup, while the
+// listener mode measures the 400 the server answers it with.
+func Test_App_Benchmark_UnparsableRequest(t *testing.T) {
+	t.Parallel()
+	req := func() *http.Request {
+		r := httptest.NewRequest(MethodPost, "/", strings.NewReader("hello"))
+		r.TransferEncoding = []string{"chunked"}
+		r.Header.Set(HeaderContentLength, "") // dumped next to the measured Content-Length
+		return r
+	}
+	app := New()
+	app.Post("/", func(c Ctx) error { return c.SendString("ok") })
+	_, err := app.newBenchRun(req(), BenchmarkConfig{HandlerOnly: true})
+	require.ErrorContains(t, err, "benchmark: parse request")
+	r, c := benchRunFor(t, app, req(), BenchmarkConfig{})
+	require.Equal(t, StatusBadRequest, benchResponse(t, r, c, 1).StatusCode)
+}
+
+// With DisableHeaderNormalizing a handler sees header names as they were sent, in
+// either mode, as through Test.
+func Test_App_Benchmark_HeaderNamesAsSent(t *testing.T) {
+	t.Parallel()
+	req := func() *http.Request {
+		r := apptest.Req(MethodGet, "/")
+		r.Header["x-lower-case"] = []string{"v"}
+		return r
+	}
+	for _, mode := range benchModes {
+		t.Run(mode.name, func(t *testing.T) {
+			t.Parallel()
+			app := New(Config{DisableHeaderNormalizing: true})
+			app.Get("/", func(c Ctx) error {
+				return c.SendString(strconv.FormatBool(strings.Contains(string(c.Request().Header.Header()), "x-lower-case: v")))
+			})
+			require.Equal(t, "true", apptest.Body(t, apptest.Do(t, app, req())))
+			r, c := benchRunFor(t, app, req(), mode.config)
+			require.Equal(t, "true", apptest.Body(t, benchResponse(t, r, c, 1)))
+		})
+	}
+}
+
+// A client that has not run yet has no response to return.
+func Test_App_Benchmark_ResponseBeforeRun(t *testing.T) {
+	t.Parallel()
+	for _, mode := range benchModes {
+		t.Run(mode.name, func(t *testing.T) {
+			t.Parallel()
+			app := New()
+			app.Get("/", func(c Ctx) error { return c.SendString("ok") })
+			r, c := benchRunFor(t, app, apptest.Req(MethodGet, "/"), mode.config)
+			_, err := r.response(c)
+			require.ErrorIs(t, err, errBenchNoResponse)
+		})
+	}
+}
+
+// A client of a stopped run fails its iteration instead of waiting for a server that is gone.
+func Test_App_Benchmark_StoppedRun(t *testing.T) {
+	t.Parallel()
+	app := New()
+	app.Get("/", func(c Ctx) error { return c.SendString("ok") })
+	r, c := benchRunFor(t, app, apptest.Req(MethodGet, "/"), BenchmarkConfig{})
+	r.stop()
+	require.ErrorContains(t, c.do(), "benchmark: dial")
+	require.ErrorContains(t, r.client().do(), "benchmark: dial")
+}
+
+// A response the client cannot read fails the iteration.
+func Test_App_Benchmark_UnreadableResponse(t *testing.T) {
+	t.Parallel()
+	app := New()
+	app.Get("/", func(c Ctx) error {
+		c.RequestCtx().HijackSetNoResponse(true) // the hijacked connection carries only what the handler writes
+		c.RequestCtx().Hijack(func(conn net.Conn) {
+			if _, err := conn.Write([]byte("not a response\r\n\r\n")); err != nil {
+				return
+			}
+		})
+		return nil
+	})
+	_, c := benchRunFor(t, app, apptest.Req(MethodGet, "/"), BenchmarkConfig{})
+	require.ErrorContains(t, c.do(), "benchmark: read response")
+}
+
+// A last response that cannot be read back fails the benchmark.
+//
+// conventions:ignore parallel: stubs the package-level httpReadResponse
+func Test_App_Benchmark_ResponseReadError(t *testing.T) {
+	rootMiscBStubReadResponse(t, func(*bufio.Reader, *http.Request) (*http.Response, error) { return nil, errErrorReader })
+	app := New()
+	app.Get("/", func(c Ctx) error { return c.SendString("ok") })
+	res, _ := benchmarkResult(app, func() *http.Request { return apptest.Req(MethodGet, "/") }, BenchmarkConfig{}, 0)
+	require.Zero(t, res.N)
 }
 
 // A benchmark run serves next to a running server without firing the OnListen hooks,

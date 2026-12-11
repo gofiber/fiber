@@ -164,14 +164,13 @@ func (r *benchRun) parseRequest() error {
 	}
 	// Sized to the dump: fasthttp reads the whole header from the buffer, however large it is.
 	br := bufio.NewReaderSize(bytes.NewReader(r.dump), len(r.dump))
-	if err := r.tmpl.Read(br); err != nil {
-		return fmt.Errorf("benchmark: parse request: %w", err)
-	}
-	if r.tmpl.MayContinue() {
+	err := r.tmpl.Read(br)
+	if err == nil && r.tmpl.MayContinue() {
 		// The server reads such a body once it has sent 100 Continue.
-		if err := r.tmpl.ContinueReadBody(br, 0); err != nil {
-			return fmt.Errorf("benchmark: parse request body: %w", err)
-		}
+		err = r.tmpl.ContinueReadBody(br, 0)
+	}
+	if err != nil {
+		return fmt.Errorf("benchmark: parse request: %w", err)
 	}
 	if r.tlsState != nil {
 		// The server gives a request read off a TLS connection an https URI.
@@ -208,9 +207,9 @@ func (r *benchRun) accept() {
 	}
 }
 
-// client returns a new client of the run, connected and ready to send. It is safe
-// for concurrent use; stop closes every client it returned.
-func (r *benchRun) client() (benchClient, error) {
+// client returns a new client of the run, ready to send. It is safe for concurrent
+// use; stop closes every client it returned.
+func (r *benchRun) client() benchClient {
 	var c benchClient
 	if r.handler != nil {
 		c = r.ctxClient()
@@ -218,15 +217,15 @@ func (r *benchRun) client() (benchClient, error) {
 		cc := &connClient{run: r, br: bufio.NewReaderSize(nil, benchReadBufferSize)}
 		cc.resp.SkipBody = r.head
 		cc.resp.KeepBodyBuffer = true // every iteration reads into the same response
-		if err := cc.dial(); err != nil {
-			return nil, err
-		}
+		// Dialed now, so the first iteration does not pay for it. A dial that fails can
+		// only follow stop; the first do dials again and reports it.
+		cc.dial() //nolint:errcheck // do dials again and returns the error
 		c = cc
 	}
 	r.mu.Lock()
 	r.clients = append(r.clients, c)
 	r.mu.Unlock()
-	return c, nil
+	return c
 }
 
 // ctxClient returns a handler-only client with its own copy of the parsed request,
@@ -247,10 +246,7 @@ func (r *benchRun) ctxClient() *ctxClient {
 // loop runs one client through every iteration of b.
 func (r *benchRun) loop(b *testing.B) benchClient {
 	b.Helper()
-	c, err := r.client()
-	if err != nil {
-		b.Fatal(err)
-	}
+	c := r.client()
 	for b.Loop() {
 		if err := c.do(); err != nil {
 			b.Fatal(err)
@@ -267,18 +263,13 @@ func (r *benchRun) loopParallel(b *testing.B) benchClient {
 	b.Helper()
 	clients := make([]benchClient, runtime.GOMAXPROCS(0))
 	for i := range clients {
-		c, err := r.client()
-		if err != nil {
-			b.Fatal(err)
-		}
-		clients[i] = c
+		clients[i] = r.client()
 	}
 
 	var (
-		next   atomic.Int64
-		failed atomic.Bool
-		mu     sync.Mutex
-		first  error
+		next  atomic.Int64
+		mu    sync.Mutex
+		first error
 	)
 	fail := func(err error) {
 		mu.Lock()
@@ -289,7 +280,6 @@ func (r *benchRun) loopParallel(b *testing.B) benchClient {
 		// Marked failed, RunParallel lets a goroutine return before pb.Next reports false
 		// instead of failing the benchmark with its own message, so first is reported below.
 		b.Fail()
-		failed.Store(true)
 	}
 	b.ResetTimer()
 	b.RunParallel(func(pb *testing.PB) {
@@ -297,16 +287,9 @@ func (r *benchRun) loopParallel(b *testing.B) benchClient {
 		if i := int(next.Add(1) - 1); i < len(clients) {
 			c = clients[i]
 		} else {
-			var err error
-			if c, err = r.client(); err != nil {
-				fail(err)
-				return
-			}
+			c = r.client()
 		}
 		for pb.Next() {
-			if failed.Load() {
-				return // another goroutine failed; the benchmark stops with its error
-			}
 			if err := c.do(); err != nil {
 				fail(err)
 				return
