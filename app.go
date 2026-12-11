@@ -1936,6 +1936,10 @@ func (app *App) serverErrorHandler(fctx *fasthttp.RequestCtx, err error) {
 	rctx.SetRemoteAddr(fctx.RemoteAddr())
 	fctx.Request.CopyTo(&rctx.Request)
 	fctx.Response.CopyTo(&rctx.Response) // with the options the server set
+	// The context the adaptor seeds from a net/http request; the other user values stay on fctx, which Rebind relies on.
+	if ctx := fctx.UserValue(userContextKey); ctx != nil {
+		rctx.SetUserValue(userContextKey, ctx)
+	}
 	app.answerRefusedRequest(rctx, err)
 
 	if timeoutResp := rctx.LastTimeoutErrorResponse(); timeoutResp != nil {

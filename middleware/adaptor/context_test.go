@@ -560,6 +560,24 @@ func Test_FiberApp_DoesNotCloseRequestContext(t *testing.T) {
 	require.Zero(t, closed.Load())
 }
 
+func Test_FiberApp_GETOnlyErrorHandlerReadsRequestContext(t *testing.T) {
+	t.Parallel()
+	type ctxKey struct{}
+	app := fiber.New(fiber.Config{
+		GETOnly: true,
+		ErrorHandler: func(c fiber.Ctx, _ error) error {
+			return c.Status(fiber.StatusMethodNotAllowed).SendString(fmt.Sprint(c.Context().Value(ctxKey{})))
+		},
+	})
+	app.Get("/", func(c fiber.Ctx) error { return c.SendString("ok") })
+	req := httptest.NewRequest(http.MethodPost, "/", http.NoBody)
+	req = req.WithContext(context.WithValue(req.Context(), ctxKey{}, "span"))
+	rec := httptest.NewRecorder()
+	FiberApp(app)(rec, req)
+	require.Equal(t, fiber.StatusMethodNotAllowed, rec.Code)
+	require.Equal(t, "span", rec.Body.String())
+}
+
 // Test_FiberApp_Server pins what a net/http server hands the app through FiberApp: the context of its request, which
 // holds the server, reaches c.Context(), and a TLS connection makes the request secure.
 func Test_FiberApp_Server(t *testing.T) {
