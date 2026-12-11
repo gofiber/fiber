@@ -400,6 +400,11 @@ type strictSearch struct {
 	validatedPaging
 }
 
+// recursiveQuery has a query field of a type that holds itself.
+type recursiveQuery struct {
+	Nodes recursiveNodes `query:"nodes"`
+}
+
 func Test_OpenAPI_TypedStrictRejectsUnknownQueryParameters(t *testing.T) {
 	t.Parallel()
 	app := fiber.New(fiber.Config{ErrorHandler: ProblemErrorHandler})
@@ -424,13 +429,14 @@ func Test_OpenAPI_TypedStrictRejectsUnknownQueryParameters(t *testing.T) {
 		},
 		{name: "lenient route", target: "/lenient?admin=1", status: fiber.StatusNoContent},
 		{
-			name: "suffix a field cannot bind", target: "/search?q.typo=x&q[k]=y&ids[0]=1&limit[]=2", status: fiber.StatusBadRequest,
+			name: "suffix a field cannot bind", target: "/search?q.typo=x&q[k]=y&ids[0]=1", status: fiber.StatusBadRequest,
 			want: `{"title":"Bad Request","status":400,"detail":"The request failed validation.","errors":[
 				{"field":"q.typo","in":"query","rule":"unknown","detail":"is not a parameter of the route"},
 				{"field":"q[k]","in":"query","rule":"unknown","detail":"is not a parameter of the route"},
-				{"field":"ids[0]","in":"query","rule":"unknown","detail":"is not a parameter of the route"},
-				{"field":"limit[]","in":"query","rule":"unknown","detail":"is not a parameter of the route"}]}`,
+				{"field":"ids[0]","in":"query","rule":"unknown","detail":"is not a parameter of the route"}]}`,
 		},
+		// The binder drops an empty pair of brackets, so limit[] is limit, a scalar too.
+		{name: "empty brackets on a scalar", target: "/search?limit[]=7", status: fiber.StatusOK, want: `{"echo":"7 []"}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -444,6 +450,12 @@ func Test_OpenAPI_TypedStrictRejectsUnknownQueryParameters(t *testing.T) {
 	apptest.Expect(t, app, strictPost("/users/1?q=x", fiber.MIMEApplicationJSON, `{"name":"a"}`), fiber.StatusNoContent)
 	apptest.Expect(t, app, strictPost("/users/1", fiber.MIMEApplicationJSON, `{"name":"a","admin":true}`), fiber.StatusBadRequest)
 	apptest.Expect(t, app, strictPost("/users/1?admin=1", fiber.MIMEApplicationJSON, `{"name":"a"}`), fiber.StatusBadRequest)
+
+	apptest.Bounded(t, boundedTimeout, "a strict route with a query field that holds itself", func() {
+		Typed(app, fiber.MethodGet, "/nodes", func(_ fiber.Ctx, _ *recursiveQuery) (*Empty, error) { return &Empty{}, nil }, WithStrict())
+	})
+	apptest.Expect(t, app, "/nodes?nodes=1", fiber.StatusNoContent)
+	apptest.Expect(t, app, "/nodes?nodes.x=1", fiber.StatusBadRequest)
 
 	var captured error
 	plain := fiber.New(fiber.Config{ErrorHandler: func(c fiber.Ctx, err error) error {
@@ -656,13 +668,68 @@ func Test_OpenAPI_TypedAnalysesEachNestedTypeOnce(t *testing.T) {
 		})
 	}
 	var b *bodyTypes
+	var changed bool
 	apptest.Bounded(t, boundedTimeout, "rebuilding a type with many paths", func() {
 		b = newBodyTypes()
-		_, changed, cyclic := b.rebuild(level)
-		require.True(t, changed)
-		require.False(t, cyclic)
+		_, changed = b.rebuild(level)
 	})
+	require.True(t, changed)
 	require.Equal(t, 13+12, len(b.done), "each of the 13 structs and 12 pointers is analyzed once") //nolint:testifylint // len, so a failure does not print the types
+
+	// The same shape over a recursive leaf: the leaf is kept and cleared, and the levels above it are still analyzed
+	// once each, not once per path.
+	level = reflect.TypeFor[cyclicNode]()
+	for i := range 12 {
+		level = reflect.StructOf([]reflect.StructField{
+			{Name: "A", Type: reflect.PointerTo(level), Tag: reflect.StructTag(fmt.Sprintf(`json:"a%d"`, i))},
+			{Name: "B", Type: reflect.PointerTo(level), Tag: reflect.StructTag(fmt.Sprintf(`json:"b%d"`, i))},
+		})
+	}
+	apptest.Bounded(t, boundedTimeout, "rebuilding a type with many paths to a recursive leaf", func() {
+		b = newBodyTypes()
+		_, changed = b.rebuild(level)
+	})
+	require.False(t, changed, "nothing above the recursive leaf needs rebuilding")
+	require.True(t, b.paramOnly.marked[reflect.TypeFor[*cyclicNode]()], "the recursive leaf, reached through its pointer, is cleared after decoding")
+	require.Equal(t, 12+12, len(b.done), "each of the 12 levels and 12 pointers is analyzed once") //nolint:testifylint // len, so a failure does not print the types
+}
+
+// embeddedHidden embeds an unexported struct, so it cannot be rebuilt, and has a query-only field.
+type embeddedHidden struct {
+	hiddenPart
+	Name string `json:"name"`
+	Page int    `query:"page"`
+}
+
+type hiddenPart struct {
+	Note string `json:"note"`
+}
+
+type hiddenBody struct {
+	Inner embeddedHidden `json:"inner"`
+}
+
+func Test_OpenAPI_TypedClearsWhatItCannotRebuild(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	Typed(app, fiber.MethodPost, "/", func(_ fiber.Ctx, req *hiddenBody) (*userResponse, error) {
+		return &userResponse{Echo: fmt.Sprintf("%s %d", req.Inner.Name, req.Inner.Page)}, nil
+	})
+	Typed(app, fiber.MethodPost, "/strict", func(_ fiber.Ctx, req *hiddenBody) (*userResponse, error) {
+		return &userResponse{Echo: fmt.Sprintf("%s %d", req.Inner.Name, req.Inner.Page)}, nil
+	}, WithStrictBody())
+	for _, path := range []string{"/", "/strict"} {
+		require.JSONEq(t, `{"echo":"a 0"}`, apptest.Body(t, apptest.Expect(t, app, rfJSONPost(path, `{"inner":{"name":"a","page":5}}`), fiber.StatusOK)), path)
+	}
+
+	// Concurrent first requests only read what registration prepared (run with -race).
+	results := make(chan int, 8)
+	for range 8 {
+		go func() { results <- apptest.Do(t, app, rfJSONPost("/", `{"inner":{"name":"a","page":5}}`)).StatusCode }()
+	}
+	for range 8 {
+		require.Equal(t, fiber.StatusOK, apptest.Recv(t, results, boundedTimeout, "a request"))
+	}
 }
 
 // legacyUser accepts the legacy key full_name for name; its UnmarshalJSON also sets the query-only Role.
@@ -885,6 +952,32 @@ func Test_OpenAPI_TypedSSERejectsWhatCannotStream(t *testing.T) {
 	} {
 		require.PanicsWithValue(t, want, register)
 	}
+}
+
+// sseSelfPointer never reaches a value.
+type sseSelfPointer *sseSelfPointer
+
+// pointerEncoded encodes itself only through a pointer receiver.
+type pointerEncoded struct {
+	V int
+}
+
+func (*pointerEncoded) MarshalJSON() ([]byte, error) { return []byte(`"ptr"`), nil } //nolint:revive // the pointer receiver is the case under test
+
+func Test_OpenAPI_TypedSSEPointerData(t *testing.T) {
+	t.Parallel()
+	require.PanicsWithValue(t, "openapi: TypedSSE event loop has a pointer type that never reaches a value: openapi.sseSelfPointer", func() {
+		TypedSSE(fiber.New(), "/", map[string]any{"loop": sseSelfPointer(nil)}, func(_ fiber.Ctx, _ *Empty, _ *SSESender) error { return nil })
+	})
+	app := fiber.New()
+	TypedSSE(app, "/", map[string]any{"encoded": pointerEncoded{}}, func(_ fiber.Ctx, _ *Empty, send *SSESender) error {
+		value := &pointerEncoded{V: 1}
+		if err := send.Send(value); err != nil {
+			return err
+		}
+		return send.Send(&value)
+	}, WithSSEConfig(sse.Config{DisableHeartbeat: true}))
+	apptest.ExpectBody(t, app, "/", fiber.StatusOK, ":\n\nevent: encoded\ndata: \"ptr\"\n\nevent: encoded\ndata: \"ptr\"\n\n")
 }
 
 func Test_OpenAPI_TypedSSEEventsAsTheyAreSent(t *testing.T) {

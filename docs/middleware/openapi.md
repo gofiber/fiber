@@ -818,9 +818,11 @@ openapi.Typed(app, fiber.MethodGet, "/users", listUsers, openapi.WithStrict())
 
 Query names match as the binder matches them: case-insensitively, and by the
 name before a `[` or a `.`, so `ids[]=1` and `filter[name]=x` reach the fields
-`ids` and `filter`. A suffix must suit its field: `[]` a list of scalars, and a
-nested key (`filter[name]`, `filter.name`, `items[0]`) a map, a struct or a list
-of them; `q.typo` for a plain string is rejected, as the binder would ignore it.
+`ids` and `filter`. Keys are read with the binder's bracket rules, so an empty
+`[]` is dropped (`limit[]=2` is `limit=2`), and what follows the name must suit
+its field: a nested key (`filter[name]`, `filter.name`, `items[0]`) only a map,
+a struct or a list of them; `q.typo` for a plain string is rejected, as the
+binder would ignore it.
 The route documents the `400`. Only the request type's
 fields count: a query parameter the route's documentation gets elsewhere
 (`AddParameter`, `Defaults`, `PathItems`, or a `keyauth` key read from the query)
@@ -978,8 +980,10 @@ openapi.TypedSSE(app, "/orders/:id/events", map[string]any{
   a `400` rather than a stream; `WithStrict` rejects undeclared query parameters.
 - `Send` writes strings, byte slices and `json.RawMessage` as they are and other
   values as JSON, so a `[]byte` event is documented as a string and a
-  `json.RawMessage` one with an empty schema. A pointer, at any depth, is sent as
-  the value it points to, and a nil one returns `openapi.ErrNilEventData`. It
+  `json.RawMessage` one with an empty schema. A pointer to one of those, at any
+  depth, is sent as the value it points to; other data is encoded as given, so a
+  `MarshalJSON` on a pointer receiver applies. A nil pointer returns
+  `openapi.ErrNilEventData`, and an event type that is a pointer to itself panics. It
   returns `openapi.ErrUnknownEvent` for data of a type no event has, and the
   stream's error once the stream has ended, such as when the client went away.
 - The status and headers are sent when the stream opens, before the handler

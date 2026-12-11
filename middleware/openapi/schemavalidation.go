@@ -268,11 +268,11 @@ func scalarParam(raw, typeName string) any {
 	switch typeName {
 	case schemaTypeInteger:
 		if integerPattern.MatchString(raw) {
-			return json.Number(raw)
+			return json.Number(strings.TrimPrefix(raw, "+")) // the binder reads +2 as 2; JSON has no leading +
 		}
 	case schemaTypeNumber:
 		if _, err := strconv.ParseFloat(raw, 64); err == nil && !strings.ContainsAny(raw, "xXpPiInN_") {
-			return json.Number(raw)
+			return json.Number(strings.TrimPrefix(raw, "+"))
 		}
 	case schemaTypeBoolean:
 		if parsed, err := strconv.ParseBool(raw); err == nil {
@@ -694,38 +694,44 @@ func parseDecimal(text string) (jsonDecimal, bool) {
 	return d, true
 }
 
-// schemaDecimal reads a number a schema holds, as numberRat does.
+// schemaDecimal reads a number a schema holds, as numberRat does, straight into the compact form: a json.Number
+// such as 1e-100000 is not expanded. A float is read from its shortest decimal form, so the bound 0.1 is exactly 1/10.
 func schemaDecimal(v any) (jsonDecimal, bool) {
-	r, ok := numberRat(v)
-	if !ok {
+	switch n := v.(type) {
+	case json.Number:
+		return parseDecimal(string(n))
+	case float64:
+		return floatDecimal(n, 64)
+	case float32:
+		return floatDecimal(float64(n), 32)
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return parseDecimal(strconv.FormatInt(rv.Int(), 10))
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		return parseDecimal(strconv.FormatUint(rv.Uint(), 10))
+	case reflect.Float32, reflect.Float64:
+		return floatDecimal(rv.Float(), rv.Type().Bits())
+	default:
 		return jsonDecimal{}, false
 	}
-	return parseDecimal(r.FloatString(decimalPlaces(r)))
 }
 
-// decimalPlaces is how many decimal places write r exactly, or a bound when it has no finite decimal form.
-func decimalPlaces(r *big.Rat) int {
-	if r.IsInt() {
-		return 0
+// floatDecimal is the shortest decimal that reads back as f; false for NaN and the infinities.
+func floatDecimal(f float64, bits int) (jsonDecimal, bool) {
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return jsonDecimal{}, false
 	}
-	denominator := new(big.Int).Set(r.Denom())
-	places := 0
-	for _, factor := range [...]int64{2, 5} {
-		f, rem := big.NewInt(factor), new(big.Int)
-		count := 0
-		for {
-			q, m := new(big.Int).QuoRem(denominator, f, rem)
-			if m.Sign() != 0 {
-				break
-			}
-			denominator, count = q, count+1
-		}
-		places = max(places, count)
+	return parseDecimal(strconv.FormatFloat(f, 'g', -1, bits))
+}
+
+// shownNumber writes a number a schema holds for a message, only once a check failed against it.
+func shownNumber(v any) string {
+	if r, ok := numberRat(v); ok {
+		return r.RatString()
 	}
-	if denominator.Cmp(big.NewInt(1)) != 0 {
-		return 64 // a fraction such as 1/3, read to 64 places
-	}
-	return places
+	return fmt.Sprint(v)
 }
 
 func (d jsonDecimal) sign() int {
@@ -845,10 +851,9 @@ func (*schemaChecker) checkNumber(schema map[string]any, value json.Number, path
 		if _, isFlag := raw.(bool); isFlag {
 			return // the OpenAPI 3.0 flag; the schemas checked are written for 3.1, where the bound is a number
 		}
-		limit, known := schemaDecimal(raw)
-		shown, readable := numberRat(raw) // the schema's own number, for the message
-		if known && readable && violated(got.cmp(limit)) {
-			s.fail(path, keyword, shown.RatString(), detail+" "+shown.RatString())
+		if limit, known := schemaDecimal(raw); known && violated(got.cmp(limit)) {
+			shown := shownNumber(raw)
+			s.fail(path, keyword, shown, detail+" "+shown)
 		}
 	}
 	bound(schemaKeyMinimum, func(cmp int) bool { return cmp < 0 }, "must be at least")
@@ -856,10 +861,9 @@ func (*schemaChecker) checkNumber(schema map[string]any, value json.Number, path
 	bound("exclusiveMinimum", func(cmp int) bool { return cmp <= 0 }, "must be greater than")
 	bound("exclusiveMaximum", func(cmp int) bool { return cmp >= 0 }, "must be less than")
 	if raw, present := schema["multipleOf"]; present {
-		divisor, known := schemaDecimal(raw)
-		shown, readable := numberRat(raw)
-		if known && readable && divisor.digits != "" && !got.multipleOf(divisor) {
-			s.fail(path, "multipleOf", shown.RatString(), "must be a multiple of "+shown.RatString())
+		if divisor, known := schemaDecimal(raw); known && divisor.digits != "" && !got.multipleOf(divisor) {
+			shown := shownNumber(raw)
+			s.fail(path, "multipleOf", shown, "must be a multiple of "+shown)
 		}
 	}
 	if format, ok := schema[schemaKeyFormat].(string); ok {

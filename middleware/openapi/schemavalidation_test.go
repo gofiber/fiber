@@ -3,6 +3,8 @@ package openapi
 // Tests for schemavalidation.go: requests validated against the schemas their route documents.
 
 import (
+	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -260,6 +262,14 @@ func Test_OpenAPI_SchemaValidationOfAnEventStream(t *testing.T) {
 // checkValue checks a JSON document against a schema with components, returning the rules that failed.
 func checkValue(t *testing.T, schema map[string]any, document string, components ...map[string]map[string]any) []string {
 	t.Helper()
+	rules, err := checkRules(schema, document, components...)
+	require.NoError(t, err)
+	return rules
+}
+
+// checkRules is checkValue without assertions, for a check run off the test goroutine: it returns the rules the
+// document breaks, or the error decoding it.
+func checkRules(schema map[string]any, document string, components ...map[string]map[string]any) ([]string, error) {
 	var all map[string]map[string]any
 	if len(components) > 0 {
 		all = components[0]
@@ -268,14 +278,16 @@ func checkValue(t *testing.T, schema map[string]any, document string, components
 	decoder := json.NewDecoder(strings.NewReader(document))
 	decoder.UseNumber()
 	var value any
-	require.NoError(t, decoder.Decode(&value))
+	if err := decoder.Decode(&value); err != nil {
+		return nil, fmt.Errorf("decode %q: %w", document, err)
+	}
 	state := checkState{limit: maxSchemaErrors}
 	checker.check(schema, value, "", &state, 0)
 	rules := make([]string, len(state.errs))
 	for i, e := range state.errs {
 		rules[i] = e.Rule
 	}
-	return rules
+	return rules, nil
 }
 
 func Test_OpenAPI_SchemaCheckKeywords(t *testing.T) {
@@ -511,14 +523,32 @@ func Test_jsonDecimal(t *testing.T) {
 func Test_OpenAPI_SchemaCheckLargeExponentsStayCheap(t *testing.T) {
 	t.Parallel()
 	huge := strings.Repeat("1e1000000,", 200) + "1e1000000"
+	// The checks run within the deadline, and their results are asserted here, on the test goroutine.
+	cases := []struct {
+		err      error
+		schema   map[string]any
+		document string
+		rules    []string
+	}{
+		{schema: map[string]any{"type": "array", "uniqueItems": true}, document: "[" + huge + "]"},
+		{schema: map[string]any{"type": "array", "items": map[string]any{"type": "integer", "maximum": 10, "multipleOf": 3}}, document: "[" + huge + "]"},
+		{schema: map[string]any{"type": "number", "maximum": 10}, document: "1e1000000"},
+		{schema: map[string]any{"type": "number", "minimum": 0.1}, document: "1e-1000000"},
+		{schema: map[string]any{"type": "number", "minimum": json.Number("1e-100000")}, document: "1"},
+	}
 	apptest.Bounded(t, boundedTimeout, "checking numbers with large exponents", func() {
-		require.Equal(t, []string{"uniqueItems"}, checkValue(t, map[string]any{"type": "array", "uniqueItems": true}, "["+huge+"]"))
-		bounded := map[string]any{"type": "array", "items": map[string]any{"type": "integer", "maximum": 10, "multipleOf": 3}}
-		rules := checkValue(t, bounded, "["+huge+"]")
-		require.Len(t, rules, maxSchemaErrors)
-		require.Equal(t, []string{"maximum"}, checkValue(t, map[string]any{"type": "number", "maximum": 10}, "1e1000000"))
-		require.Equal(t, []string{"minimum"}, checkValue(t, map[string]any{"type": "number", "minimum": 0.1}, "1e-1000000"))
+		for i := range cases {
+			cases[i].rules, cases[i].err = checkRules(cases[i].schema, cases[i].document)
+		}
 	})
+	for _, tc := range cases {
+		require.NoError(t, tc.err)
+	}
+	require.Equal(t, []string{"uniqueItems"}, cases[0].rules)
+	require.Len(t, cases[1].rules, maxSchemaErrors)
+	require.Equal(t, []string{"maximum"}, cases[2].rules)
+	require.Equal(t, []string{"minimum"}, cases[3].rules)
+	require.Empty(t, cases[4].rules, "a bound with a large exponent is compared without expanding it")
 	require.Equal(t, []string{"type"}, checkValue(t, map[string]any{"type": "number"}, "1e1234567890123456"))
 	require.Equal(t, []string{"type"}, checkValue(t, map[string]any{"type": "integer"}, "1e1234567890123456"))
 	require.Empty(t, checkValue(t, map[string]any{"type": "number", "multipleOf": 0.1}, "0.3"), "0.1 is read as 1/10, not as its float")
@@ -586,6 +616,15 @@ func Test_OpenAPI_TypedStreamedBodyKeepsTheBodyLimit(t *testing.T) {
 		apptest.Expect(t, app, rfJSONPost(path, small), fiber.StatusNoContent)
 		apptest.Expect(t, app, rfJSONPost(path, large), fiber.StatusRequestEntityTooLarge)
 	}
+	// A gzip body that decodes to nothing is a body on the wire: it fails as a malformed JSON body, not as none.
+	var empty bytes.Buffer
+	zw := gzip.NewWriter(&empty)
+	require.NoError(t, zw.Close())
+	for _, path := range []string{"/schema", "/strict"} {
+		req := rfJSONPost(path, empty.String())
+		req.Header.Set(fiber.HeaderContentEncoding, "gzip")
+		apptest.Expect(t, app, req, fiber.StatusBadRequest)
+	}
 }
 
 type svParams struct {
@@ -603,6 +642,9 @@ func Test_OpenAPI_SchemaValidationReadsParametersAsTheBinder(t *testing.T) {
 	require.Equal(t, []FieldError{{Field: "page", In: "query", Rule: "maximum", Param: "100", Detail: "must be at most 100"}},
 		svErrors(t, app, apptest.Req(fiber.MethodGet, "/?filter[name]=x&Sort=name&page=101&Page=102&page=2")))
 	apptest.Expect(t, app, "/?filter[name]=x&Sort=name&Page=102&page=101&page=2", fiber.StatusNoContent)
+	apptest.Expect(t, app, "/?filter[name]=x&Sort=name&page=%2B2", fiber.StatusNoContent) // the binder reads +2 as 2
+	require.Equal(t, []FieldError{{Field: "page", In: "query", Rule: "maximum", Param: "100", Detail: "must be at most 100"}},
+		svErrors(t, app, apptest.Req(fiber.MethodGet, "/?filter[name]=x&Sort=name&page=%2B101")))
 	require.Equal(t, []FieldError{{Field: "page", In: "query", Rule: "maximum", Param: "100", Detail: "must be at most 100"}},
 		svErrors(t, app, apptest.Req(fiber.MethodGet, "/?filter.name=x&Sort=name&page=2&page=101")))
 	require.Equal(t, []FieldError{{Field: "filter", In: "query", Rule: "required", Detail: "is required"}},

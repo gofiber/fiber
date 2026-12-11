@@ -375,7 +375,8 @@ func clientFieldPath(namespace string, req reflect.Type, bodyTag string, sources
 	segments = segments[1:]
 	t := derefType(req)
 	names := make([]string, 0, len(segments))
-	top := true // no segment named yet, so a field here is promoted to the request struct itself
+	top := true  // no segment named yet, so a field here is promoted to the request struct itself
+	var at []int // the index path from the request struct, while the path is still at its top
 	for _, segment := range segments {
 		goName, index, _ := strings.Cut(segment, "[")
 		if index != "" {
@@ -388,9 +389,14 @@ func clientFieldPath(namespace string, req reflect.Type, bodyTag string, sources
 			continue
 		}
 		t = elemType(field.Type)
-		if top && (sources[field.Name] != locationBody || !isBodyField(&field)) {
+		var source string
+		if top {
+			at = append(at, field.Index...)
+			source = sources[fieldPathKey(at)]
+		}
+		if top && (source != locationBody || !isBodyField(&field)) {
 			location, name := parameterOf(&field)
-			if source := sources[field.Name]; source != "" && source != locationBody {
+			if source != "" && source != locationBody {
 				if named, ok := parameterNameIn(&field, ParamLocation(source)); ok {
 					location, name = source, named
 				}

@@ -585,6 +585,7 @@ func newTypedBinding(t reflect.Type, method string) *typedBinding {
 				binding.root = t
 				binding.paramOnly = newParamOnlyTypes()
 				binding.paramOnly.mark(t)
+				binding.paramOnly.prepare(t)
 			} else {
 				binding.paramOnly = binding.body.isolateNested()
 			}
@@ -776,7 +777,7 @@ func newSourceView(t reflect.Type, descend, keep func(*reflect.StructField) bool
 // copyFieldsInto copies the fields of the view's paths from src, a value of the request type, into dst, keeping a
 // value dst already holds.
 func (v *sourceView) copyFieldsInto(dst, src reflect.Value, sources fieldSources) {
-	for i, path := range v.paths {
+	for _, path := range v.paths {
 		value, ok := fieldAt(src, path)
 		if !ok || value.IsZero() {
 			continue
@@ -784,7 +785,7 @@ func (v *sourceView) copyFieldsInto(dst, src reflect.Value, sources fieldSources
 		target, settable := settableField(dst, path)
 		if settable && target.IsZero() {
 			target.Set(value)
-			sources[v.typ.Field(i).Name] = locationBody
+			sources[fieldPathKey(path)] = locationBody
 		}
 	}
 }
@@ -805,16 +806,16 @@ func fieldAt(v reflect.Value, path []int) (reflect.Value, bool) {
 
 // isolateNested rebuilds the type of each body field that holds, at any depth, a struct with a field bound only
 // from a parameter, leaving that field out, so the body cannot set it inside a nested value either, as the body
-// schema leaves it out. A type that cannot be rebuilt is kept: one that decodes itself keeps its decoder, and one
-// a cycle reaches is not rebuilt where the cycle closes. It returns those of them that reach a parameter-only field,
-// whose values have the field cleared once decoded.
+// schema leaves it out. A type that cannot be rebuilt is kept: one that decodes itself keeps its decoder, one that is
+// part of a recursive type is not rebuilt, and one with an unexported embedded struct keeps its promoted fields. It
+// returns those of them that reach a parameter-only field, whose values have the field cleared once decoded.
 func (v *sourceView) isolateNested() paramOnlyTypes {
 	b := newBodyTypes()
 	fields := make([]reflect.StructField, v.typ.NumField())
 	changed := false
 	for i := range fields {
 		fields[i] = v.typ.Field(i)
-		if rebuilt, ok, _ := b.rebuild(fields[i].Type); ok {
+		if rebuilt, ok := b.rebuild(fields[i].Type); ok {
 			fields[i].Type = rebuilt
 			changed = true
 		}
@@ -822,15 +823,17 @@ func (v *sourceView) isolateNested() paramOnlyTypes {
 	if changed {
 		v.typ = reflect.StructOf(fields)
 	}
+	b.paramOnly.prepare(v.typ)
 	return b.paramOnly
 }
 
-// bodyTypes rebuilds the types of body values without their parameter-only fields. Each type is analyzed once:
-// the result of a type outside a cycle is kept and reused wherever it appears again, so a model that reuses a
-// type in many fields costs its size, not the number of its paths.
+// bodyTypes rebuilds the types of body values without their parameter-only fields. Each type is analyzed once, and
+// its result reused wherever it appears again, so a model that reuses a type in many fields costs its size, not the
+// number of its paths. A type that is part of a recursive type is found before rebuilding (recursiveTypes) and kept.
 type bodyTypes struct {
 	done      map[reflect.Type]rebuiltType
-	active    map[reflect.Type]bool // the types on the path being rebuilt, to stop at a cycle
+	recursive map[reflect.Type]bool
+	analyzed  map[reflect.Type]bool // the types recursiveTypes has looked at
 	paramOnly paramOnlyTypes
 }
 
@@ -840,71 +843,147 @@ type rebuiltType struct {
 }
 
 func newBodyTypes() *bodyTypes {
-	return &bodyTypes{done: map[reflect.Type]rebuiltType{}, active: map[reflect.Type]bool{}, paramOnly: newParamOnlyTypes()}
+	return &bodyTypes{
+		done:      map[reflect.Type]rebuiltType{},
+		recursive: map[reflect.Type]bool{},
+		analyzed:  map[reflect.Type]bool{},
+		paramOnly: newParamOnlyTypes(),
+	}
 }
 
-// rebuild returns t with every struct it reaches rebuilt without the fields bound only from a parameter, true when
-// that changed anything, and true when the result depends on a cycle, which keeps it from being reused.
-func (b *bodyTypes) rebuild(t reflect.Type) (reflect.Type, bool, bool) {
-	if done, ok := b.done[t]; ok {
-		return done.typ, done.changed, false
-	}
-	if b.active[t] {
-		// The cycle closes here: the type is kept, so its parameter-only fields are cleared after decoding instead.
-		b.paramOnly.mark(t)
-		return t, false, true
-	}
-	if t == timeType {
-		return t, false, false
-	}
-	if implementsMarshaler(t, jsonUnmarshalerType) || implementsMarshaler(t, textUnmarshalerType) {
-		// A type that decodes itself keeps its decoder, container or struct; its parameter-only fields are cleared
-		// after decoding instead.
-		b.paramOnly.mark(t)
-		b.done[t] = rebuiltType{typ: t}
-		return t, false, false
-	}
-	b.active[t] = true
-	typ, changed, cyclic := b.rebuildKind(t)
-	delete(b.active, t)
-	if !cyclic {
-		b.done[t] = rebuiltType{typ: typ, changed: changed}
-	}
-	return typ, changed, cyclic
+// decodesItself reports whether a type decodes its own JSON or text, so its form is its own business.
+func decodesItself(t reflect.Type) bool {
+	return t == timeType || implementsMarshaler(t, jsonUnmarshalerType) || implementsMarshaler(t, textUnmarshalerType)
 }
 
-func (b *bodyTypes) rebuildKind(t reflect.Type) (reflect.Type, bool, bool) {
+// bodyTypeChildren are the types a value of t holds that a rebuild descends into.
+func bodyTypeChildren(t reflect.Type) []reflect.Type {
 	switch t.Kind() {
 	case reflect.Pointer, reflect.Slice, reflect.Array, reflect.Map:
-		elem, changed, cyclic := b.rebuild(t.Elem())
+		return []reflect.Type{t.Elem()}
+	case reflect.Struct:
+		children := make([]reflect.Type, 0, t.NumField())
+		for i := range t.NumField() {
+			if field := t.Field(i); field.IsExported() {
+				children = append(children, field.Type)
+			}
+		}
+		return children
+	default:
+		return nil
+	}
+}
+
+// recursiveTypes marks the types reachable from t that are part of a cycle, with Tarjan's strongly connected
+// components: a component of several types, or one type that holds itself. A type that decodes itself is a leaf.
+func (b *bodyTypes) recursiveTypes(t reflect.Type) {
+	if b.analyzed[t] {
+		return
+	}
+	index := map[reflect.Type]int{}
+	low := map[reflect.Type]int{}
+	onStack := map[reflect.Type]bool{}
+	var stack []reflect.Type
+	var visit func(t reflect.Type)
+	visit = func(t reflect.Type) {
+		index[t], low[t] = len(index), len(index)
+		stack = append(stack, t)
+		onStack[t] = true
+		selfLoop := false
+		if !decodesItself(t) {
+			for _, child := range bodyTypeChildren(t) {
+				if child == t {
+					selfLoop = true
+				}
+				if b.analyzed[child] {
+					continue
+				}
+				if _, seen := index[child]; !seen {
+					visit(child)
+					low[t] = min(low[t], low[child])
+				} else if onStack[child] {
+					low[t] = min(low[t], index[child])
+				}
+			}
+		}
+		if low[t] != index[t] {
+			return
+		}
+		var component []reflect.Type
+		for {
+			top := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			onStack[top] = false
+			component = append(component, top)
+			if top == t {
+				break
+			}
+		}
+		for _, member := range component {
+			b.analyzed[member] = true
+			if len(component) > 1 || selfLoop {
+				b.recursive[member] = true
+			}
+		}
+	}
+	visit(t)
+}
+
+// rebuild returns t with every struct it reaches rebuilt without the fields bound only from a parameter, and true
+// when that changed anything.
+func (b *bodyTypes) rebuild(t reflect.Type) (reflect.Type, bool) {
+	if done, ok := b.done[t]; ok {
+		return done.typ, done.changed
+	}
+	b.recursiveTypes(t)
+	result := rebuiltType{typ: t}
+	switch {
+	case decodesItself(t), b.recursive[t]:
+		// A type that decodes itself keeps its decoder, and a recursive one cannot be rebuilt: their parameter-only
+		// fields are cleared after decoding instead.
+		b.paramOnly.mark(t)
+	default:
+		result.typ, result.changed = b.rebuildKind(t)
+	}
+	b.done[t] = result
+	return result.typ, result.changed
+}
+
+func (b *bodyTypes) rebuildKind(t reflect.Type) (reflect.Type, bool) {
+	switch t.Kind() {
+	case reflect.Pointer, reflect.Slice, reflect.Array, reflect.Map:
+		elem, changed := b.rebuild(t.Elem())
 		if !changed {
-			return t, false, cyclic
+			return t, false
 		}
 		switch t.Kind() {
 		case reflect.Pointer:
-			return reflect.PointerTo(elem), true, cyclic
+			return reflect.PointerTo(elem), true
 		case reflect.Slice:
-			return reflect.SliceOf(elem), true, cyclic
+			return reflect.SliceOf(elem), true
 		case reflect.Array:
-			return reflect.ArrayOf(t.Len(), elem), true, cyclic
+			return reflect.ArrayOf(t.Len(), elem), true
 		default:
-			return reflect.MapOf(t.Key(), elem), true, cyclic
+			return reflect.MapOf(t.Key(), elem), true
 		}
 	case reflect.Struct:
 		return b.rebuildStruct(t)
 	default:
-		return t, false, false
+		return t, false
 	}
 }
 
-func (b *bodyTypes) rebuildStruct(t reflect.Type) (reflect.Type, bool, bool) {
+func (b *bodyTypes) rebuildStruct(t reflect.Type) (reflect.Type, bool) {
 	fields := make([]reflect.StructField, 0, t.NumField())
-	changed, cyclic := false, false
+	changed := false
 	for i := range t.NumField() {
 		field := t.Field(i)
 		if !field.IsExported() {
 			if field.Anonymous {
-				return t, false, cyclic // its promoted fields cannot be kept in a rebuilt struct
+				// Its promoted fields cannot be kept in a rebuilt struct, so the struct is kept, and its
+				// parameter-only fields are cleared after decoding.
+				b.paramOnly.mark(t)
+				return t, false
 			}
 			continue // encoding/json ignores it, so a rebuilt struct leaves it out
 		}
@@ -912,18 +991,16 @@ func (b *bodyTypes) rebuildStruct(t reflect.Type) (reflect.Type, bool, bool) {
 			changed = true
 			continue
 		}
-		rebuilt, fieldChanged, fieldCyclic := b.rebuild(field.Type)
-		cyclic = cyclic || fieldCyclic
-		if fieldChanged {
+		if rebuilt, fieldChanged := b.rebuild(field.Type); fieldChanged {
 			field.Type = rebuilt
 			changed = true
 		}
 		fields = append(fields, reflect.StructField{Name: field.Name, Type: field.Type, Tag: field.Tag, Anonymous: field.Anonymous})
 	}
 	if !changed {
-		return t, false, cyclic
+		return t, false
 	}
-	return reflect.StructOf(fields), true, cyclic
+	return reflect.StructOf(fields), true
 }
 
 // isParamOnlyField reports whether a struct field is bound only from a parameter, never from the body.
@@ -985,6 +1062,24 @@ func (p paramOnlyTypes) reach(t reflect.Type) bool {
 	return found
 }
 
+// prepare works out, for every type a value of t can hold, whether it reaches a parameter-only field, so clearing
+// only reads the cache: it runs on requests, concurrently.
+func (p paramOnlyTypes) prepare(t reflect.Type) {
+	seen := map[reflect.Type]bool{}
+	var walk func(t reflect.Type)
+	walk = func(t reflect.Type) {
+		if seen[t] {
+			return
+		}
+		seen[t] = true
+		p.reach(t)
+		for _, child := range bodyTypeChildren(t) {
+			walk(child)
+		}
+	}
+	walk(t)
+}
+
 // clearIn clears the parameter-only fields of the values of the marked types that v holds, at any depth, v itself
 // included. A body view is never marked itself: its type is built from the body's fields alone.
 func (p paramOnlyTypes) clearIn(v reflect.Value) {
@@ -1001,7 +1096,7 @@ func (p paramOnlyTypes) clearValue(v reflect.Value, entered int, visited map[uin
 	if p.marked[t] {
 		entered++
 	}
-	if !p.reach(t) {
+	if !p.reaches[t] { // read-only: prepare filled it at registration
 		return
 	}
 	switch v.Kind() {
@@ -1093,9 +1188,22 @@ func convertInto(dst, src reflect.Value) {
 	}
 }
 
-// fieldSources records, by Go name, where the value of each field a typed request bound came from: locationBody or
-// a parameter location.
+// fieldSources records where the value of each field a typed request bound came from, locationBody or a parameter
+// location, by the field's index path in the request struct (fieldPathKey): an embedded struct's field can share
+// its Go name with another.
 type fieldSources map[string]string
+
+// fieldPathKey is the key of a field's index path in fieldSources.
+func fieldPathKey(path []int) string {
+	key := make([]byte, 0, 4*len(path))
+	for i, index := range path {
+		if i > 0 {
+			key = append(key, '.')
+		}
+		key = strconv.AppendInt(key, int64(index), 10)
+	}
+	return string(key)
+}
 
 // copyInto copies the fields source set in view into dst. A value already set, by the body or an earlier source,
 // is kept; an embedded struct held by a nil pointer is allocated when one of its fields is set. The fields it sets
@@ -1109,7 +1217,7 @@ func (v *sourceView) copyInto(dst, view reflect.Value, sources fieldSources, sou
 		target, ok := settableField(dst, path)
 		if ok && target.IsZero() {
 			convertInto(target, value)
-			sources[v.typ.Field(i).Name] = source
+			sources[fieldPathKey(path)] = source
 		}
 	}
 }
@@ -1260,46 +1368,60 @@ func (r *typedRequest[Req]) read(c fiber.Ctx) (*Req, error) {
 	return req, nil
 }
 
-// querySuffixes says what may follow the name of a query parameter in a key: nothing for a scalar, "[]" for a list
-// of scalars (ids[]=1), and a nested key for a map, a struct or a list of them (filter[name], filter.name, items[0]).
+// querySuffixes says what may follow the name of a query parameter in a key, once the key is read as the binder
+// reads it (bracketKey): nothing for a scalar or a list of scalars, and a nested key for a map, a struct or a list
+// of them (filter.name, from filter[name] too).
 type querySuffixes uint8
 
 const (
 	querySuffixNone querySuffixes = iota
-	querySuffixList
 	querySuffixNested
 )
 
-// querySuffixesOf is what the binder accepts after the name of a query field of type t.
+// querySuffixesOf is what the binder accepts after the name of a query field of type t. A type that holds itself
+// (type Nodes []Nodes) is classified by what it is before it repeats.
 func querySuffixesOf(t reflect.Type) querySuffixes {
-	t = derefType(t)
-	if reflect.PointerTo(t).Implements(textUnmarshalerType) {
-		return querySuffixNone // read from the value as a whole
-	}
-	switch t.Kind() {
-	case reflect.Map, reflect.Struct:
-		return querySuffixNested
-	case reflect.Slice, reflect.Array:
-		if querySuffixesOf(t.Elem()) == querySuffixNested {
-			return querySuffixNested
+	seen := map[reflect.Type]bool{}
+	for {
+		t = derefType(t)
+		if seen[t] || reflect.PointerTo(t).Implements(textUnmarshalerType) {
+			return querySuffixNone // read from the value as a whole
 		}
-		return querySuffixList
-	default:
-		return querySuffixNone
+		seen[t] = true
+		switch t.Kind() {
+		case reflect.Map, reflect.Struct:
+			return querySuffixNested
+		case reflect.Slice, reflect.Array:
+			t = t.Elem()
+		default:
+			return querySuffixNone
+		}
 	}
 }
 
 func (s querySuffixes) allow(suffix string) bool {
-	switch {
-	case suffix == "":
-		return true
-	case s == querySuffixList:
-		return suffix == "[]"
-	case s == querySuffixNested:
-		return true // a key the binder fills the map, struct or list from
-	default:
-		return false
+	return suffix == "" || s == querySuffixNested
+}
+
+// bracketKey reads a query key as the binder does (parseParamSquareBrackets): a bracketed part is a dotted one, and
+// an empty pair of brackets is dropped, so ids[] is ids, limit[] is limit and filter[name] is filter.name.
+func bracketKey(key string) string {
+	if strings.IndexByte(key, '[') < 0 {
+		return key
 	}
+	out := make([]byte, 0, len(key))
+	for i := 0; i < len(key); i++ {
+		switch key[i] {
+		case '[':
+			if i+1 < len(key) && key[i+1] != ']' {
+				out = append(out, '.')
+			}
+		case ']':
+		default:
+			out = append(out, key[i])
+		}
+	}
+	return string(out)
 }
 
 // requestBodyTag is the tag the binder read the body of c by, as its Content-Type selects the decoder: form for a
@@ -1324,8 +1446,8 @@ func (r *typedRequest[Req]) rejectUnknownQuery(c fiber.Ctx) error {
 	var fields []FieldError
 	var reported map[string]struct{}
 	for key := range c.RequestCtx().QueryArgs().All() {
-		name, suffix := utils.UnsafeString(key), ""
-		if cut := strings.IndexAny(name, "[."); cut > 0 {
+		name, suffix := bracketKey(utils.UnsafeString(key)), ""
+		if cut := strings.IndexByte(name, '.'); cut > 0 {
 			name, suffix = name[:cut], name[cut:]
 		}
 		if accepts, known := r.strictQuery[utilsstrings.ToLower(name)]; known && accepts.allow(suffix) {
@@ -1386,14 +1508,22 @@ func readBody(c fiber.Ctx) ([]byte, error) {
 	}
 }
 
-// hasRequestBody reports whether the request carries a body. A streamed body is read through readBody, so that
-// BodyLimit applies before anything else drains it; fasthttp's own read of a stream has no limit.
+// hasRequestBody reports whether the request carries a body, by its bytes on the wire: a gzip body that decodes to
+// nothing is still a body, which the decoder then rejects. A streamed body is read through Ctx.BodyRaw, which holds
+// it to BodyLimit before anything else drains it (fasthttp's own read of a stream has no limit), and answers one
+// over the limit 413.
 func hasRequestBody(c fiber.Ctx) (bool, error) {
 	if !c.Request().IsBodyStream() {
 		return len(c.Request().Body()) > 0, nil
 	}
-	body, err := readBody(c)
-	return len(body) > 0, err
+	prior := c.Response().StatusCode()
+	c.Response().SetStatusCode(fiber.StatusOK)
+	raw := c.BodyRaw()
+	if c.Response().StatusCode() == fiber.StatusRequestEntityTooLarge {
+		return false, fiber.ErrRequestEntityTooLarge
+	}
+	c.Response().SetStatusCode(prior)
+	return len(raw) > 0, nil
 }
 
 // decodeOneJSON decodes the single JSON value a decoder reads into out, returning errTrailingJSON for anything but
@@ -1437,17 +1567,25 @@ func (s *SSESender) SendWithID(id string, data any) error {
 	if !ok {
 		return fmt.Errorf("%w: %T", ErrUnknownEvent, data)
 	}
-	// The stream writes a string, a byte slice and raw JSON as they are, and any other value as JSON. The event was
-	// found by the type behind every pointer, so the value is sent from there too, whatever the pointer depth; a nil
-	// pointer has no value to send.
+	// The event was found by the type behind every pointer; a nil pointer on the way has no value to send. The
+	// registered types have a value within maxPointerDepth pointers, so the walk ends there.
 	rv := reflect.ValueOf(data)
-	for rv.Kind() == reflect.Pointer {
+	for range maxPointerDepth {
+		if rv.Kind() != reflect.Pointer {
+			break
+		}
 		if rv.IsNil() {
 			return fmt.Errorf("%w: event %q", ErrNilEventData, name)
 		}
 		rv = rv.Elem()
 	}
-	data = rv.Interface()
+	// The raw forms are written from the value; any other data is encoded as it was given, so a MarshalJSON on a
+	// pointer receiver still applies.
+	switch value := rv.Interface().(type) {
+	case string, []byte, json.RawMessage:
+		data = value
+	default:
+	}
 	if err := s.stream.Event(sse.Event{Name: name, ID: id, Data: data}); err != nil {
 		return fmt.Errorf("openapi: send event %q: %w", name, err)
 	}
@@ -1555,6 +1693,10 @@ func sseEvents(events map[string]any) (map[reflect.Type]string, modelSchema) {
 			panic("openapi: TypedSSE event " + name + " needs a value of the type of its data")
 		}
 		t := derefType(reflect.TypeOf(model))
+		if t.Kind() == reflect.Pointer {
+			// type P *P never reaches a value: a sent one could only be followed without end.
+			panic("openapi: TypedSSE event " + name + " has a pointer type that never reaches a value: " + reflect.TypeOf(model).String())
+		}
 		if other, taken := names[t]; taken {
 			first, second := min(name, other), max(name, other)
 			panic("openapi: TypedSSE events " + first + " and " + second + " have the same data type " + t.String() + ", so a sent value cannot name its event")

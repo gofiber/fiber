@@ -407,3 +407,27 @@ func Test_OpenAPI_ValidationErrorsReportTheSuppliedSourceAndMapKeys(t *testing.T
 		"no source supplied it: the first parameter tag names it")
 	require.Equal(t, []string{"A", "B[x.y]", "C"}, namespaceSegments("A.B[x.y].C"))
 }
+
+// SourcedInner is embedded in sourcedOuter, whose own Email shares its Go name.
+type SourcedInner struct {
+	Email string `query:"e" header:"X-E"`
+}
+
+type sourcedOuter struct {
+	SourcedInner
+	Email string `header:"X-E"`
+}
+
+func Test_OpenAPI_ValidationErrorsTellApartFieldsOfOneName(t *testing.T) {
+	t.Parallel()
+	errs := fakeValidationErrors{fakeFieldError{namespace: "sourcedOuter.SourcedInner.Email", field: "Email", tag: "email"}}
+	app := fiber.New(fiber.Config{StructValidator: fixedValidator{err: errs}, ErrorHandler: ProblemErrorHandler})
+	Typed(app, fiber.MethodGet, "/", func(_ fiber.Ctx, _ *sourcedOuter) (*Empty, error) { return &Empty{}, nil })
+	req := apptest.Req(fiber.MethodGet, "/?e=bad", apptest.WithHeader("X-E", "good"))
+	var problem struct {
+		Errors []FieldError `json:"errors"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(apptest.Body(t, apptest.Expect(t, app, req, fiber.StatusBadRequest))), &problem))
+	require.Equal(t, FieldError{Field: "e", In: "query", Rule: "email", Detail: "must be a valid email"}, problem.Errors[0],
+		"the embedded field was set from the query; the header set the outer field of the same name")
+}
