@@ -167,6 +167,11 @@ func Test_PageInfoPageURLs(t *testing.T) {
 			PageInfo{Page: 2, Limit: 10},
 		},
 		{
+			next, "Next escapes bytes a URL may not hold", "/ü/a\"<b>?x=1#ü",
+			"/%C3%BC/a%22%3Cb%3E?limit=10&page=3&x=1#%C3%BC",
+			PageInfo{Page: 2, Limit: 10},
+		},
+		{
 			next, "Next keeps an escaped path as it is", "/a%20b/c%2Fd?page=2",
 			"/a%20b/c%2Fd?limit=10&page=3",
 			PageInfo{Page: 2, Limit: 10},

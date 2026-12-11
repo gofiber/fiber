@@ -163,9 +163,9 @@ func (p *PageInfo) NextCursorURL(baseURL string) string {
 // buildPaginationURL sets the pagination parameters and preserves the rest of
 // the query, except for keys explicitly removed by the caller.
 func buildPaginationURL(baseURL, pageParam, pageValue, limitParam, limitValue string, remove ...string) string {
-	// Only the query is rebuilt. The path and the fragment are kept byte for
-	// byte: url.Parse would reject a stray '%' in them, and the link would then
-	// point back at the current page.
+	// Only the query is rebuilt. The path and the fragment keep their escapes:
+	// url.Parse would reject a stray '%' in them, and the link would then point
+	// back at the current page.
 	rest, fragment := baseURL, ""
 	if i := strings.IndexByte(rest, '#'); i >= 0 {
 		rest, fragment = rest[:i], rest[i:]
@@ -186,7 +186,31 @@ func buildPaginationURL(baseURL, pageParam, pageValue, limitParam, limitValue st
 	}
 	q.Set(pageParam, pageValue)
 	q.Set(limitParam, limitValue)
-	return path + "?" + encodeQueryValues(q) + fragment
+	return escapeURIBytes(path) + "?" + encodeQueryValues(q) + escapeURIBytes(fragment)
+}
+
+// escapeURIBytes percent-encodes the bytes a URI may not hold, as redirects and
+// c.Links do: controls, space, DEL, non-ASCII, '"', '<' and '>'.
+func escapeURIBytes(s string) string {
+	const upperHex = "0123456789ABCDEF"
+	var buf []byte
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c > ' ' && c < 0x7f && c != '"' && c != '<' && c != '>' {
+			if buf != nil {
+				buf = append(buf, c)
+			}
+			continue
+		}
+		if buf == nil {
+			buf = append(make([]byte, 0, len(s)+8), s[:i]...)
+		}
+		buf = append(buf, '%', upperHex[c>>4], upperHex[c&0x0F])
+	}
+	if buf == nil {
+		return s
+	}
+	return string(buf)
 }
 
 // encodeQueryValues renders q exactly like url.Values.Encode — keys sorted,
