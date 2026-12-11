@@ -1209,9 +1209,7 @@ func Test_SSE_KeepOpenOnShutdown(t *testing.T) {
 	apptest.Recv(t, opened, time.Second, "the stream did not start")
 	require.NoError(t, app.ShutdownWithTimeout(5*time.Second), "the shutdown did not wait for the handler")
 	require.NoError(t, apptest.Recv(t, handlerErr, time.Second, "the handler did not end"))
-	body, err := io.ReadAll(resp.Body)
-	require.NoError(t, err)
-	require.Contains(t, string(body), "data: last\n\n")
+	require.Contains(t, apptest.Body(t, resp), "data: last\n\n")
 }
 
 // Test_SSE_ShutdownSignal covers the signal the shutdown hooks of an app feed: closed while a
