@@ -133,8 +133,10 @@ var ConfigDefault = Config{
 }
 
 func configDefault(config ...Config) Config {
+	// ConfigDefault is exported and can be changed, so it goes through the
+	// same checks as a config passed in.
 	if len(config) < 1 {
-		return ConfigDefault
+		config = []Config{ConfigDefault}
 	}
 
 	cfg := config[0]

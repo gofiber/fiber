@@ -811,6 +811,22 @@ func Test_SetPreviousCursorErrors(t *testing.T) {
 	require.Empty(t, p.PreviousCursor)
 }
 
+// Test_NewChecksConfigDefault runs serially because it changes ConfigDefault,
+// which New reads when it gets no config: a secret or key set there is checked
+// as one passed to New is.
+// conventions:ignore parallel: changes the package-global ConfigDefault
+func Test_NewChecksConfigDefault(t *testing.T) {
+	saved := ConfigDefault
+	t.Cleanup(func() { ConfigDefault = saved })
+	for _, secret := range [][]byte{[]byte(""), make([]byte, 31)} {
+		ConfigDefault.CursorSecret = secret
+		require.Panics(t, func() { New() })
+	}
+	ConfigDefault.CursorSecret = nil
+	ConfigDefault.PreviousCursorKey = ConfigDefault.CursorKey
+	require.Panics(t, func() { New() })
+}
+
 // Test_ConfigDefaultPanics covers the configs New refuses: a PreviousCursorKey
 // the middleware already reads a forward cursor from.
 func Test_ConfigDefaultPanics(t *testing.T) {
