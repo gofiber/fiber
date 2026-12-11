@@ -102,8 +102,9 @@ type mountedRoute struct {
 
 // newDomainMount records a mount of mounted at path, normalized and parsed
 // with the routing rules of the app it is being mounted on, so the lookups
-// recognize it the same way the router recognizes its routes.
-func (app *App) newDomainMount(mounted *App, path string, matchers []domainMatcher, ancestors []*App, declared []CustomConstraint) domainMountedApp {
+// recognize it the same way the router recognizes its routes. The caller holds
+// app's lock, so regexHandler defers app's RegexHandler (deferringRegexHandler).
+func (app *App) newDomainMount(mounted *App, path string, matchers []domainMatcher, ancestors []*App, declared []CustomConstraint, regexHandler any) domainMountedApp {
 	raw, pretty, clean := normalizeRoutePattern(path, &app.config, true)
 
 	mount := domainMountedApp{
@@ -120,9 +121,9 @@ func (app *App) newDomainMount(mounted *App, path string, matchers []domainMatch
 	// define a name, as they do when a mount's routes are re-parsed.
 	constraints := mergeCustomConstraints(slices.Clone(declared), app.customConstraints)
 
-	if parser := parseRoute(pretty, app.config.RegexHandler, constraints...); len(parser.params) > 0 {
+	if parser := parseRoute(pretty, regexHandler, constraints...); len(parser.params) > 0 {
 		// As in register: the constraints come from the pattern as written.
-		rawParser := parseRoute(raw, app.config.RegexHandler, constraints...)
+		rawParser := parseRoute(raw, regexHandler, constraints...)
 		parser.adoptConstraints(&rawParser)
 		parser.markTail()
 		mount.parser = &parser
@@ -711,7 +712,9 @@ func (app *App) appendDomainMounts(dst, mounts []domainMountedApp, prefix string
 		// ancestors are the apps between it and them, and it is the outermost.
 		ancestors := append([]*App{owner}, mount.ancestors...)
 
-		moved := app.newDomainMount(mount.app, getGroupPath(prefix, mount.pattern), mount.matchers, ancestors, mount.declared)
+		// collectSubApps runs under app's lock: the RegexHandler calls wait for the startup to release it.
+		deferring := &deferringRegexHandler{handler: app.config.RegexHandler, pending: &app.mountFields.deferredRegexes}
+		moved := app.newDomainMount(mount.app, getGroupPath(prefix, mount.pattern), mount.matchers, ancestors, mount.declared, deferring)
 		dst = addDomainMount(dst, &moved)
 	}
 

@@ -101,8 +101,19 @@ func (app *App) resolveDeferredRegexes(pending []*deferredRegex) {
 	if len(pending) == 0 {
 		return
 	}
-	for _, stub := range pending {
-		stub.resolve()
+	for i, stub := range pending {
+		func() {
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					// The failed matcher and the ones after it stay pending, so the next start fails or compiles them.
+					app.mutex.Lock()
+					app.mountFields.deferredRegexes = append(slices.Clone(pending[i:]), app.mountFields.deferredRegexes...)
+					app.mutex.Unlock()
+					panic(recovered)
+				}
+			}()
+			stub.resolve()
+		}()
 	}
 	app.mutex.Lock()
 	defer app.mutex.Unlock()

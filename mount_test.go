@@ -1476,6 +1476,7 @@ func Test_Mount_DeferredRegexHandlerPanicFailsTheStart(t *testing.T) {
 	parent := New()
 	parent.Use("/api", child)
 	require.PanicsWithValue(t, "bad pattern ^[0-9]+$", func() { parent.startupProcess() })
+	require.PanicsWithValue(t, "bad pattern ^[0-9]+$", func() { parent.startupProcess() }, "the next start fails on it again")
 	stub := &deferredRegex{handler: child.config.RegexHandler, pattern: "x"}
 	require.Panics(t, func() { stub.MatchString("x") })
 	require.Panics(t, func() { stub.MatchString("x") }, "the panic is kept for every later use")
@@ -1553,4 +1554,36 @@ func Test_Mount_StartupConcurrentWithNestedSubApp(t *testing.T) {
 			assert.Equal(t, StatusOK, resp.StatusCode)
 		}
 	})
+}
+
+func Test_Mount_DomainPrefixRegexHandlerMayCallTheApp(t *testing.T) {
+	t.Parallel()
+	for _, nested := range []bool{false, true} {
+		t.Run(fmt.Sprintf("nested=%v", nested), func(t *testing.T) {
+			t.Parallel()
+			// Every app's RegexHandler calls GetRoutes on the apps, while each parses a domain mount's path.
+			var apps []*App
+			handler := func(pattern string) *regexp.Regexp {
+				for _, app := range apps {
+					_ = app.GetRoutes() // the call must not block
+				}
+				return regexp.MustCompile(pattern)
+			}
+			parent, middle, child := New(Config{RegexHandler: handler}), New(Config{RegexHandler: handler}), New()
+			apps = []*App{parent, middle}
+			child.Get("/x", func(c Ctx) error { return c.SendString(c.Params("v")) })
+			path := "/v1/x"
+			apptest.Bounded(t, boundedTimeout, "registering and starting", func() {
+				if nested {
+					middle.Domain("api.example.com").Use("/:v<regex(^v[0-9]$)>", child)
+					parent.Use("/api", middle)
+					path = "/api/v1/x"
+				} else {
+					parent.Domain("api.example.com").Use("/:v<regex(^v[0-9]$)>", child)
+				}
+				apptest.Expect(t, parent, apptest.Req(MethodGet, path, apptest.WithHost("api.example.com")), StatusOK)
+			})
+			apptest.Expect(t, parent, apptest.Req(MethodGet, strings.Replace(path, "v1", "x1", 1), apptest.WithHost("api.example.com")), StatusNotFound)
+		})
+	}
 }

@@ -483,15 +483,19 @@ func (d *domainRouter) mount(prefix string, subApp *App) Router {
 		mount.app.mutex.Unlock()
 	}
 
+	// The mount paths are parsed under the lock, so their regex() patterns are compiled once it is released.
+	var regexes []*deferredRegex
+	deferring := &deferringRegexHandler{handler: d.app.config.RegexHandler, pending: &regexes}
 	d.app.mutex.Lock()
 	// Support for configs of mounted-apps and sub-mounted-apps
 	for i := range pending {
 		mount := &pending[i]
-		recorded := d.app.newDomainMount(mount.app, mount.path, append(slices.Clone(mount.matchers), d.matcher), mount.ancestors, mount.declared)
+		recorded := d.app.newDomainMount(mount.app, mount.path, append(slices.Clone(mount.matchers), d.matcher), mount.ancestors, mount.declared, deferring)
 
 		d.app.mountFields.domainAppList = addDomainMount(d.app.mountFields.domainAppList, &recorded)
 	}
 	d.app.mutex.Unlock()
+	d.app.resolveDeferredRegexes(regexes)
 
 	// Create a mount group referencing the wrapper app (not the original).
 	// During route expansion (processSubAppsRoutes), Fiber reads routes from

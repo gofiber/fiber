@@ -2163,16 +2163,19 @@ func hasMessagePrefix(err error, prefix string) bool {
 // startupProcess Is the method which executes all the necessary processes just before the start of the server.
 func (app *App) startupProcess() {
 	twins, subTwins, regexes := app.prepareStartup()
+	// Every HEAD route notification is queued first, so a RegexHandler or a hook that fails below leaves the
+	// rest for the next start.
+	for _, sub := range subTwins {
+		sub.app.queueRouteHooks(sub.twins)
+	}
+	app.queueRouteHooks(twins)
+
 	// The RegexHandler calls held back while mounts were expanded under the lock, so a bad pattern still fails
 	// the start and the handler may call locking app methods.
 	app.resolveDeferredRegexes(regexes)
 
 	// Hooks fire after the lock is released so they may call locking app methods, sub-apps' included.
-	// The sub-apps' notifications are queued first, so a hook that fails leaves the others for the next start.
-	for _, sub := range subTwins {
-		sub.app.queueRouteHooks(sub.twins)
-	}
-	app.fireOnRouteHooks(twins)
+	app.fireOnRouteHooks(nil)
 	for _, sub := range subTwins {
 		sub.app.fireOnRouteHooks(nil)
 	}
