@@ -87,6 +87,8 @@ type Config struct {
 
 	// When set to true, requests with StatusCode < 400 won't be counted.
 	// A handler error that is not a *fiber.Error counts as a 500 unless it set an error status.
+	// A refusal counts by the status LimitReached answers with: the default 429 does not count.
+	// With both skip options on, only a refusal with no final response counts.
 	//
 	// Default: false
 	SkipSuccessfulRequests bool

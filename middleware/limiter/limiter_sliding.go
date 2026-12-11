@@ -66,9 +66,11 @@ func (SlidingWindow) New(cfg *Config) fiber.Handler {
 		// Calculate how many hits can be made based on the current rate
 		remaining := maxRequests - e.rate(resetInSec, windowSec)
 
-		// A refusal answers 429, a failed request: SkipFailedRequests does not count it,
-		// so a client that retries is not refused for longer than one that waits.
-		uncounted := remaining < 0 && cfg.SkipFailedRequests
+		// A refusal is not a request that ran: a skip option does not count it, so a client whose
+		// requests all succeed is not locked by its own refusals, and one that retries is not
+		// refused for longer than one that waits. A custom LimitReached response the skip options
+		// do not skip is counted again below.
+		uncounted := remaining < 0 && (cfg.SkipFailedRequests || cfg.SkipSuccessfulRequests)
 		if uncounted {
 			e.currHits--
 		}
@@ -102,13 +104,13 @@ func (SlidingWindow) New(cfg *Config) fiber.Handler {
 
 		// Check if hits exceed the allowed maximum for this request
 		if remaining < 0 {
-			// A custom LimitReached can replace the 429: if SkipFailedRequests does not skip its status, the hit counts.
+			// A custom LimitReached can replace the 429: if no skip option skips its status, the hit counts.
 			recount := uncounted && cfg.customLimitReached
 			if recount && manager.copiesKeys() {
 				key = utils.CopyString(key)
 			}
 			err = cfg.reject(c, retryAfter)
-			if recount && !failedRefusal(c, err) {
+			if recount && !cfg.skipsHit(c, err) {
 				if countErr := countSliding(reqCtx, cfg, manager, mu, key, windowExpiresAt, windowSec); countErr != nil {
 					return countErr
 				}
@@ -161,7 +163,7 @@ func (SlidingWindow) New(cfg *Config) fiber.Handler {
 	}
 }
 
-// countSliding counts the hit of a refusal whose response SkipFailedRequests does not skip, in the window it was taken in.
+// countSliding counts the hit of a refusal whose response no skip option skips, in the window it was taken in.
 func countSliding(ctx context.Context, cfg *Config, m *manager, mu *sync.Mutex, key string, windowExpiresAt, windowSec uint64) error {
 	mu.Lock()
 	defer mu.Unlock()
@@ -223,7 +225,7 @@ func weigh(hits int, resetInSec, windowSec uint64) int {
 // says how long to wait before a follow-up request (RFC 9110 Section 10.2.3),
 // and the time left in the window is not it: when the window ends it becomes the
 // previous one and counts in full, the refused requests in it included unless
-// SkipFailedRequests left them out, so a client that waited that long was
+// a skip option left them out, so a client that waited that long was
 // refused again, and with a limit of one every time. Nor is that time the least
 // wait when the previous window is what put the client over the limit, since
 // that one fades while the open one runs.
