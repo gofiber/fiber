@@ -1,10 +1,7 @@
 package paginate
 
 import (
-	"encoding/base64"
-	"encoding/json"
 	"errors"
-	"fmt"
 	"math"
 	"net/url"
 	"slices"
@@ -45,13 +42,24 @@ type PageInfo struct {
 	jsonMarshal   utils.JSONMarshal
 	jsonUnmarshal utils.JSONUnmarshal
 	config        *Config
-	Cursor        string      `json:"cursor,omitempty"`
-	NextCursor    string      `json:"next_cursor,omitempty"`
-	Sort          []SortField `json:"sort"`
-	Page          int         `json:"page"`
-	Limit         int         `json:"limit"`
-	Offset        int         `json:"offset"`
-	HasMore       bool        `json:"has_more,omitempty"`
+	// Total is the number of items in all pages, set by SetTotal. It is nil
+	// while unknown, so a known total of zero is still written to the JSON.
+	Total      *int   `json:"total,omitempty"`
+	Cursor     string `json:"cursor,omitempty"`
+	NextCursor string `json:"next_cursor,omitempty"`
+	// PreviousCursor is the cursor of the previous page, set by
+	// SetPreviousCursor.
+	PreviousCursor string      `json:"previous_cursor,omitempty"`
+	Sort           []SortField `json:"sort"`
+	Page           int         `json:"page"`
+	Limit          int         `json:"limit"`
+	Offset         int         `json:"offset"`
+	HasMore        bool        `json:"has_more,omitempty"`
+	// Backward is set when Cursor came through Config.PreviousCursorKey: the
+	// page holds the items just before the cursor's position.
+	Backward bool `json:"backward,omitempty"`
+	// linked is set once SetLinkHeader wrote the links of this page.
+	linked bool
 }
 
 // NewPageInfo creates a new PageInfo.
@@ -81,6 +89,24 @@ func (p *PageInfo) Start() int {
 	return (p.Page - 1) * p.Limit
 }
 
+// SetTotal records the number of items in all pages, which decides whether a
+// next page exists and makes the last one known. A negative total counts as
+// zero.
+func (p *PageInfo) SetTotal(total int) {
+	total = max(total, 0)
+	p.Total = &total
+}
+
+// TotalPages returns the number of pages the total fills at the page's limit,
+// at least 1, or 0 while the total is unknown or the limit is below 1.
+func (p *PageInfo) TotalPages() int {
+	if p.Total == nil || p.Limit < 1 {
+		return 0
+	}
+	// Written so that a total near math.MaxInt cannot overflow.
+	return max(*p.Total/p.Limit+min(*p.Total%p.Limit, 1), 1)
+}
+
 // SortBy adds a sort field. Chainable.
 func (p *PageInfo) SortBy(field string, order SortOrder) *PageInfo {
 	p.Sort = append(p.Sort, SortField{Field: field, Order: order})
@@ -100,7 +126,8 @@ func (p *PageInfo) NextPageURLWithKeys(baseURL, pageKey, limitKey string) string
 	} else if next < math.MaxInt {
 		next++
 	}
-	return buildPaginationURL(baseURL, key, utils.FormatInt(int64(next)), limitKey, utils.FormatInt(int64(p.Limit)))
+	limit := utils.FormatInt(int64(p.Limit))
+	return buildPaginationURL(baseURL, nil, key, utils.FormatInt(int64(next)), limitKey, limit)
 }
 
 // NextPageURL returns the URL for the next page using the configured query keys.
@@ -122,19 +149,26 @@ func (p *PageInfo) PreviousPageURLWithKeys(baseURL, pageKey, limitKey string) st
 		}
 		previous := max(p.Offset-max(p.Limit, 0), 0)
 		if previous > 0 {
-			return buildPaginationURL(baseURL, offsetKey, utils.FormatInt(int64(previous)), limitKey, limit)
+			return buildPaginationURL(baseURL, nil, offsetKey, utils.FormatInt(int64(previous)), limitKey, limit)
 		}
-		// At zero, Start uses the page number. Select page 1 when the default
-		// would otherwise skip the beginning.
-		if p.config != nil && p.config.DefaultPage > 1 {
-			return buildPaginationURL(baseURL, pageKey, "1", limitKey, limit, offsetKey)
-		}
-		return buildPaginationURL(baseURL, offsetKey, "0", limitKey, limit, pageKey)
+		return p.firstOffsetURL(baseURL, pageKey, limitKey, offsetKey)
 	}
 	if p.Page > 1 {
-		return buildPaginationURL(baseURL, pageKey, utils.FormatInt(int64(p.Page-1)), limitKey, utils.FormatInt(int64(p.Limit)))
+		previous := utils.FormatInt(int64(p.Page - 1))
+		return buildPaginationURL(baseURL, nil, pageKey, previous, limitKey, utils.FormatInt(int64(p.Limit)))
 	}
 	return ""
+}
+
+// firstOffsetURL returns the URL of the first page for a page in offset mode.
+// At offset zero, Start uses the page number, so the URL selects page 1 when
+// the default page would otherwise skip the beginning, and offset 0 otherwise.
+func (p *PageInfo) firstOffsetURL(baseURL, pageKey, limitKey, offsetKey string) string {
+	limit := utils.FormatInt(int64(p.Limit))
+	if p.config != nil && p.config.DefaultPage > 1 {
+		return buildPaginationURL(baseURL, []string{offsetKey}, pageKey, "1", limitKey, limit)
+	}
+	return buildPaginationURL(baseURL, []string{pageKey}, offsetKey, "0", limitKey, limit)
 }
 
 // PreviousPageURL returns the URL for the previous page using the configured query keys.
@@ -146,23 +180,70 @@ func (p *PageInfo) PreviousPageURL(baseURL string) string {
 }
 
 // NextCursorURLWithKeys returns the URL for the next cursor page using custom query keys.
-// Returns empty string if HasMore is false.
+// Returns empty string if HasMore is false. The link drops the other cursor
+// keys and the page and offset keys, which a cursor request ignores: an old
+// cursor left under another key the middleware reads would bring the client
+// back to the same page.
 func (p *PageInfo) NextCursorURLWithKeys(baseURL, cursorKey, limitKey string) string {
 	if !p.HasMore {
 		return ""
 	}
-	return buildPaginationURL(baseURL, cursorKey, p.NextCursor, limitKey, utils.FormatInt(int64(p.Limit)))
+	limit := utils.FormatInt(int64(p.Limit))
+	return buildPaginationURL(baseURL, p.cursorStaleKeys(), cursorKey, p.NextCursor, limitKey, limit)
 }
 
-// NextCursorURL returns the URL for the next cursor page.
+// NextCursorURL returns the URL for the next cursor page using the configured query keys.
 // Returns empty string if HasMore is false.
 func (p *PageInfo) NextCursorURL(baseURL string) string {
+	if p.config != nil {
+		return p.NextCursorURLWithKeys(baseURL, p.config.CursorKey, p.config.LimitKey)
+	}
 	return p.NextCursorURLWithKeys(baseURL, "cursor", "limit")
 }
 
-// buildPaginationURL sets the pagination parameters and preserves the rest of
-// the query, except for keys explicitly removed by the caller.
-func buildPaginationURL(baseURL, pageParam, pageValue, limitParam, limitValue string, remove ...string) string {
+// PreviousCursorURLWithKeys returns the URL for the previous cursor page using
+// custom query keys. Returns empty string if PreviousCursor is empty. Like
+// NextCursorURLWithKeys, the link drops the other cursor keys and the page and
+// offset keys.
+func (p *PageInfo) PreviousCursorURLWithKeys(baseURL, cursorKey, limitKey string) string {
+	if p.PreviousCursor == "" {
+		return ""
+	}
+	limit := utils.FormatInt(int64(p.Limit))
+	return buildPaginationURL(baseURL, p.cursorStaleKeys(), cursorKey, p.PreviousCursor, limitKey, limit)
+}
+
+// PreviousCursorURL returns the URL for the previous cursor page using the
+// configured PreviousCursorKey and LimitKey. Returns empty string if
+// PreviousCursor is empty or no PreviousCursorKey is configured, as the
+// middleware would not read the cursor of such a link.
+func (p *PageInfo) PreviousCursorURL(baseURL string) string {
+	if p.config == nil || p.config.PreviousCursorKey == "" {
+		return ""
+	}
+	return p.PreviousCursorURLWithKeys(baseURL, p.config.PreviousCursorKey, p.config.LimitKey)
+}
+
+// cursorStaleKeys returns the query keys a cursor link removes: those the
+// middleware reads a cursor from, and the page and offset keys. Without a
+// config they are the default keys.
+func (p *PageInfo) cursorStaleKeys() []string {
+	if p.config == nil {
+		return []string{ConfigDefault.CursorKey, ConfigDefault.PageKey, defaultOffsetKey}
+	}
+	keys := []string{p.config.CursorKey, p.config.PageKey, p.config.OffsetKey}
+	if p.config.CursorParam != "" {
+		keys = append(keys, p.config.CursorParam)
+	}
+	if p.config.PreviousCursorKey != "" {
+		keys = append(keys, p.config.PreviousCursorKey)
+	}
+	return keys
+}
+
+// buildPaginationURL returns baseURL with the query keys in remove deleted and
+// each key and value pair of kv set, and the rest of the query kept.
+func buildPaginationURL(baseURL string, remove []string, kv ...string) string {
 	// Only the query is rebuilt. The path and the fragment keep their escapes:
 	// url.Parse would reject a stray '%' in them, and the link would then point
 	// back at the current page.
@@ -171,21 +252,13 @@ func buildPaginationURL(baseURL, pageParam, pageValue, limitParam, limitValue st
 		rest, fragment = rest[:i], rest[i:]
 	}
 	path, rawQuery, _ := strings.Cut(rest, "?")
-	// Parse the query the way c.Query does: url.ParseQuery would drop a pair
-	// holding a ';' or a stray '%', which Fiber reads literally.
-	args := fasthttp.AcquireArgs()
-	defer fasthttp.ReleaseArgs(args)
-	args.Parse(rawQuery)
-	q := url.Values{}
-	for k, v := range args.All() {
-		// No copy needed: args is released only after the result has been built.
-		q.Add(utils.UnsafeString(k), utils.UnsafeString(v))
-	}
+	q := parseQuery(rawQuery)
 	for _, key := range remove {
 		q.Del(key)
 	}
-	q.Set(pageParam, pageValue)
-	q.Set(limitParam, limitValue)
+	for i := 0; i+1 < len(kv); i += 2 {
+		q.Set(kv[i], kv[i+1])
+	}
 	return escapeURIBytes(path) + "?" + encodeQueryValues(q) + escapeURIBytes(fragment)
 }
 
@@ -211,6 +284,26 @@ func escapeURIBytes(s string) string {
 		return s
 	}
 	return string(buf)
+}
+
+// parseQuery reads raw the way fasthttp reads the query of a request, which is
+// where the middleware and the handler take the parameters from: pairs split
+// on '&' alone, '+' is a space, and a '%' that starts no escape stays as it is.
+// url.ParseQuery drops a pair holding ';' or such a '%', so a link built from
+// it lost a filter the request carried.
+func parseQuery(raw string) url.Values {
+	q := url.Values{}
+	if raw == "" {
+		return q
+	}
+	args := fasthttp.AcquireArgs()
+	args.Parse(raw)
+	for k, v := range args.All() {
+		key := string(k)
+		q[key] = append(q[key], string(v))
+	}
+	fasthttp.ReleaseArgs(args)
+	return q
 }
 
 // encodeQueryValues renders q exactly like url.Values.Encode — keys sorted,
@@ -257,17 +350,12 @@ func (p *PageInfo) CursorValues() map[string]any {
 		return nil
 	}
 
-	data, err := base64.RawURLEncoding.DecodeString(p.Cursor)
+	direction := cursorNext
+	if p.Backward {
+		direction = cursorPrevious
+	}
+	values, err := decodeCursor(p.Cursor, p.jsonUnmarshal, p.cursorSecret(), direction)
 	if err != nil {
-		return nil
-	}
-
-	var values map[string]any
-	unmarshal := p.jsonUnmarshal
-	if unmarshal == nil {
-		unmarshal = json.Unmarshal
-	}
-	if err := unmarshal(data, &values); err != nil {
 		return nil
 	}
 
@@ -279,22 +367,33 @@ func (p *PageInfo) CursorValues() map[string]any {
 // SetNextCursor encodes a key-value map into an opaque cursor token
 // and sets both NextCursor and HasMore on the PageInfo.
 func (p *PageInfo) SetNextCursor(values map[string]any) error {
-	marshal := p.jsonMarshal
-	if marshal == nil {
-		marshal = json.Marshal
-	}
-	data, err := marshal(values)
+	encoded, err := encodeCursor(values, p.jsonMarshal, p.cursorSecret(), cursorNext)
 	if err != nil {
-		return fmt.Errorf("%w: %w", ErrCursorEncode, err)
+		return err
 	}
-
-	encoded := base64.RawURLEncoding.EncodeToString(data)
-	if len(encoded) > maxCursorLen {
-		return fmt.Errorf("%w: cursor token exceeds maximum length (%d)", ErrCursorEncode, maxCursorLen)
-	}
-
 	p.NextCursor = encoded
 	p.HasMore = true
-
 	return nil
+}
+
+// SetPreviousCursor encodes a key-value map into the opaque cursor token of
+// the previous page and sets PreviousCursor on the PageInfo. A client sends
+// it back with Config.PreviousCursorKey, which PreviousCursorURL builds the
+// link with.
+func (p *PageInfo) SetPreviousCursor(values map[string]any) error {
+	encoded, err := encodeCursor(values, p.jsonMarshal, p.cursorSecret(), cursorPrevious)
+	if err != nil {
+		return err
+	}
+	p.PreviousCursor = encoded
+	return nil
+}
+
+// cursorSecret returns the secret the middleware that made p signs cursors
+// with, or nil.
+func (p *PageInfo) cursorSecret() []byte {
+	if p.config == nil {
+		return nil
+	}
+	return p.config.CursorSecret
 }

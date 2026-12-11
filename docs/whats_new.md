@@ -2265,6 +2265,16 @@ Deprecated fields `Duration`, `Store`, and `Key` have been removed in v3. Use `E
 
 Monitor middleware is migrated to the [Contrib package](https://github.com/gofiber/contrib/tree/main/v3/monitor) with [PR #1172](https://github.com/gofiber/contrib/pull/1172).
 
+### Paginate
+
+Fiber now includes a [paginate middleware](./middleware/paginate.md) that reads page, offset or cursor pagination and sorting from the query string and stores them in the request context as a `PageInfo`.
+
+A handler that sets the number of items with `SetTotal` gets the links of the pages around the current one: `Links` returns the `first`, `prev`, `next` and `last` URLs, and `SetLinkHeader`, or the `LinkHeader` option after a 2xx response, adds them to the `Link` header ([RFC 8288](https://www.rfc-editor.org/rfc/rfc8288)). A page has a `next` link only when the total or `HasMore` says a later page exists, so a crawler that follows them stops. The targets are built from the path and query of the request's target and name no scheme or host, so they lead to the same origin whatever the request line held; RFC 8288 Section 3.1 has recipients resolve them against the request's URL, and `LinkPrefix` puts an absolute URL before them.
+
+`Strict` answers `400 Bad Request` for a page, limit or offset that is not an integer or out of range, and for a sort field outside `AllowedSorts`, where the middleware otherwise falls back to the defaults. `PreviousCursorKey` adds a cursor that pages backward, set with `SetPreviousCursor` and linked as `prev`, and `CursorSecret` signs cursors with HMAC-SHA256, so a client cannot forge or edit one.
+
+A cursor link now uses the configured `CursorKey` and `LimitKey` and drops the cursor under any other key the middleware reads, such as the `CursorParam` alias, which brought a client following the link back to the same page. The URL helpers keep a query parameter that holds `;` or a `%` that starts no escape, which they used to drop, and a sort field named twice counts once.
+
 ### Proxy
 
 The proxy middleware has been updated to improve consistency with Go naming conventions. The `TlsConfig` field in the configuration struct has been renamed to `TLSConfig`. Additionally, the `WithTlsConfig` method has been removed; you should now configure TLS directly via the `TLSConfig` property within the `Config` struct.

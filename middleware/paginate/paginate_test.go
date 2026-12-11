@@ -242,12 +242,72 @@ func Test_PageInfoPageURLs(t *testing.T) {
 		},
 		{prevWithKeys, "Previous with keys, first page returns empty", items, "", PageInfo{Page: 1, Limit: 15}},
 		{next, "Next keeps a base URL that url.Parse rejects", "http://[::1", "http://[::1?limit=10&page=3", PageInfo{Page: 2, Limit: 10}},
+		{
+			next, "Next keeps a value holding a semicolon", "/items?filter=a;b&page=2",
+			"/items?filter=a%3Bb&limit=10&page=3",
+			PageInfo{Page: 2, Limit: 10},
+		},
+		{
+			next, "Next keeps a percent sign that starts no escape", "/items?q=100%&page=2",
+			"/items?limit=10&page=3&q=100%25",
+			PageInfo{Page: 2, Limit: 10},
+		},
+		{next, "Next replaces an encoded page key", "/items?p%61ge=2&x=1", "/items?limit=10&page=3&x=1", PageInfo{Page: 2, Limit: 10}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			require.Equal(t, tc.expected, tc.pageURL(&tc.pageInfo, tc.base))
 		})
 	}
+}
+
+// Test_parseQuery covers how the URL helpers read the query of a base URL: as
+// fasthttp reads the request's, so a link keeps every parameter the middleware
+// and the handler saw.
+func Test_parseQuery(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		want url.Values
+		raw  string
+	}{
+		{url.Values{"filter": {"a;b"}}, "filter=a;b"},
+		{url.Values{"q": {"100%"}}, "q=100%"},
+		{url.Values{"q": {"%zz"}, "x": {"A"}}, "q=%zz&x=%41"},
+		{url.Values{"a b": {"c d"}}, "a+b=c+d"},
+		{url.Values{"flag": {""}, "x": {"1"}}, "flag&x=1"},
+		{url.Values{"": {"v"}}, "=v"},
+		{url.Values{"x": {"1"}}, "&&x=1&"},
+		{url.Values{"k": {"1", "2"}}, "k=1&k=2"},
+		{url.Values{"page": {"2"}}, "p%61ge=2"},
+		{url.Values{}, ""},
+	} {
+		t.Run(tc.raw, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, tc.want, parseQuery(tc.raw))
+		})
+	}
+}
+
+// Test_PaginatePageLinksKeepQuery follows a next page link back through the
+// app: the handler must read the same parameters from it as from the request
+// it was made for, whatever they hold.
+func Test_PaginatePageLinksKeepQuery(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(New())
+	app.Get("/items", func(c fiber.Ctx) error {
+		info, ok := FromContext(c)
+		if !ok {
+			return fiber.ErrBadRequest
+		}
+		c.Set("X-Next", info.NextPageURL(c.OriginalURL()))
+		values := []string{c.Query("filter"), c.Query("q"), c.Query("name"), strconv.Itoa(info.Page)}
+		return c.SendString(strings.Join(values, "|"))
+	})
+
+	const target = "/items?filter=a;b&q=100%&name=caf%C3%A9&page=2"
+	resp := apptest.ExpectBody(t, app, target, fiber.StatusOK, "a;b|100%|café|2")
+	apptest.ExpectBody(t, app, resp.Header.Get("X-Next"), fiber.StatusOK, "a;b|100%|café|3")
 }
 
 func Test_encodeQueryValues(t *testing.T) {
@@ -330,15 +390,23 @@ func Test_NextCursorURL(t *testing.T) {
 	withKeys := func(p *PageInfo, base string) string { return p.NextCursorURLWithKeys(base, "after", "per_page") }
 
 	for _, tc := range []struct {
-		cursorURL func(*PageInfo, string) string
-		name      string
-		expected  string // %s stands for the next cursor
-		hasMore   bool
+		cursorURL  func(*PageInfo, string) string
+		name, base string
+		expected   string // %s stands for the next cursor
+		hasMore    bool
 	}{
-		{(*PageInfo).NextCursorURL, "with HasMore", users + "?cursor=%s&limit=20", true},
-		{(*PageInfo).NextCursorURL, "without HasMore", "", false},
-		{withKeys, "with keys, has more", users + "?after=%s&per_page=20", true},
-		{withKeys, "with keys, no more", "", false},
+		{(*PageInfo).NextCursorURL, "with HasMore", users, users + "?cursor=%s&limit=20", true},
+		{(*PageInfo).NextCursorURL, "without HasMore", users, "", false},
+		{withKeys, "with keys, has more", users, users + "?after=%s&per_page=20", true},
+		{withKeys, "with keys, no more", users, "", false},
+		{
+			(*PageInfo).NextCursorURL, "drops the old cursor, the page and the offset",
+			users + "?page=3&offset=20&cursor=old&filter=active", users + "?cursor=%s&filter=active&limit=20", true,
+		},
+		{
+			withKeys, "with keys drops the default cursor key",
+			users + "?cursor=old&page=3", users + "?after=%s&per_page=20", true,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -348,7 +416,7 @@ func Test_NextCursorURL(t *testing.T) {
 				require.NoError(t, p.SetNextCursor(map[string]any{"id": float64(42)}))
 				expected = fmt.Sprintf(expected, p.NextCursor)
 			}
-			require.Equal(t, expected, tc.cursorURL(p, users))
+			require.Equal(t, expected, tc.cursorURL(p, tc.base))
 		})
 	}
 }
@@ -539,6 +607,65 @@ func Test_PaginatePageURLs(t *testing.T) {
 	}
 }
 
+// cursorFor returns the cursor token of {"id": id}, as SetNextCursor makes it.
+func cursorFor(id int) string {
+	return base64.RawURLEncoding.EncodeToString([]byte(`{"id":` + strconv.Itoa(id) + `}`))
+}
+
+// Test_PaginateCursorLinksAdvance follows the next cursor link a handler builds
+// back through the app: each request must read the cursor the link carries, so
+// the position moves on, also with renamed keys and a first request through the
+// CursorParam alias, whose old cursor the link must not carry along.
+func Test_PaginateCursorLinksAdvance(t *testing.T) {
+	t.Parallel()
+	renamed := Config{CursorKey: "after", LimitKey: "size", CursorParam: "starting_after"}
+	for _, tc := range []struct {
+		name, first, cursorKey, limitKey string
+		cfg                              Config
+		firstID                          int // id of the first next cursor
+	}{
+		{"default keys", "/?limit=5&page=3&offset=20", "cursor", "limit", Config{}, 1},
+		{"custom keys through the alias", "/?starting_after=" + cursorFor(0) + "&size=5&page=3", "after", "size", renamed, 1},
+		{
+			"key wins over the alias", "/?after=" + cursorFor(7) + "&starting_after=" + cursorFor(1) + "&size=5",
+			"after", "size", renamed, 8,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Use(New(tc.cfg))
+			app.Get("/", func(c fiber.Ctx) error {
+				info, ok := FromContext(c)
+				if !ok {
+					return fiber.ErrBadRequest
+				}
+				id, ok := info.CursorValues()["id"].(float64)
+				if !ok {
+					id = 0
+				}
+				if err := info.SetNextCursor(map[string]any{"id": int(id) + 1}); err != nil {
+					return err
+				}
+				c.Set("X-Next", info.NextCursorURL(c.OriginalURL()))
+				return c.SendString(strconv.Itoa(int(id) + 1))
+			})
+
+			target := tc.first
+			for want := tc.firstID; want < tc.firstID+3; want++ {
+				resp := apptest.ExpectBody(t, app, target, fiber.StatusOK, strconv.Itoa(want))
+				target = resp.Header.Get("X-Next")
+				link, err := url.Parse(target)
+				require.NoError(t, err)
+				q := link.Query()
+				require.Equal(t, []string{cursorFor(want)}, q[tc.cursorKey], target)
+				require.Equal(t, []string{"5"}, q[tc.limitKey], target)
+				require.Len(t, q, 2, target)
+			}
+		})
+	}
+}
+
 // Test_PaginateRequests covers what the middleware reads from the query (page,
 // limit, offset, sort and cursor), the configuration that renames, defaults or
 // bounds those parameters and the PageInfo a handler then finds on the request
@@ -664,6 +791,199 @@ func Test_PaginateBadRequest(t *testing.T) {
 	}
 }
 
+// Test_PaginateBackwardCursor covers a cursor that comes through
+// PreviousCursorKey, and one that comes with a forward cursor beside it.
+func Test_PaginateBackwardCursor(t *testing.T) {
+	t.Parallel()
+	idAsc := []SortField{{Field: "id", Order: ASC}}
+	before := []Config{{PreviousCursorKey: "before", CursorParam: "starting_after"}}
+	for _, tc := range []struct {
+		name, target string
+		cfg          []Config
+		want         PageInfo
+	}{
+		{
+			"backward cursor", "/?before=" + cursorFor(5), before,
+			PageInfo{Cursor: cursorFor(5), Backward: true, Limit: 10, Sort: idAsc},
+		},
+		{"empty backward cursor is the first page", "/?before=", before, PageInfo{Page: 1, Limit: 10, Sort: idAsc}},
+		{"key not configured", "/?before=junk", nil, PageInfo{Page: 1, Limit: 10, Sort: idAsc}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			resp := apptest.Expect(t, paginateTestApp(tc.cfg...), tc.target, fiber.StatusOK)
+			var got PageInfo
+			require.NoError(t, json.Unmarshal(apptest.BodyBytes(t, resp), &got))
+			require.Equal(t, tc.want, got)
+		})
+	}
+
+	for _, target := range []string{
+		"/?cursor=" + cursorFor(1) + "&before=" + cursorFor(5),
+		"/?starting_after=" + cursorFor(1) + "&before=" + cursorFor(5),
+	} {
+		t.Run(target, func(t *testing.T) {
+			t.Parallel()
+			apptest.ExpectBody(t, paginateTestApp(before...), target, fiber.StatusBadRequest, "conflicting cursors")
+		})
+	}
+}
+
+// Test_PreviousCursorURL covers the previous cursor link, with the configured
+// keys and with custom ones.
+func Test_PreviousCursorURL(t *testing.T) {
+	t.Parallel()
+	withKey := configDefault(Config{PreviousCursorKey: "before", CursorParam: "starting_after"})
+	withoutKey := configDefault()
+	withKeys := func(p *PageInfo, base string) string {
+		return p.PreviousCursorURLWithKeys(base, "ending_before", "per_page")
+	}
+	for _, tc := range []struct {
+		cursorURL  func(*PageInfo, string) string
+		config     *Config
+		name, base string
+		expected   string // %s stands for the previous cursor
+		set        bool
+	}{
+		{
+			(*PageInfo).PreviousCursorURL, &withKey, "drops the other cursors, the page and the offset",
+			"/items?cursor=old&page=2&offset=5&starting_after=x&filter=a", "/items?before=%s&filter=a&limit=20", true,
+		},
+		{(*PageInfo).PreviousCursorURL, &withKey, "without a previous cursor", "/items", "", false},
+		{(*PageInfo).PreviousCursorURL, &withoutKey, "key not configured", "/items", "", true},
+		{(*PageInfo).PreviousCursorURL, nil, "no config", "/items", "", true},
+		{withKeys, nil, "with keys", "/items?cursor=old", "/items?ending_before=%s&per_page=20", true},
+		{withKeys, nil, "with keys, without a previous cursor", "/items", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			p := &PageInfo{Limit: 20, config: tc.config}
+			expected := tc.expected
+			if tc.set {
+				require.NoError(t, p.SetPreviousCursor(map[string]any{"id": float64(7)}))
+				require.NotEmpty(t, p.PreviousCursor)
+				if expected != "" {
+					expected = fmt.Sprintf(expected, p.PreviousCursor)
+				}
+			}
+			require.Equal(t, expected, tc.cursorURL(p, tc.base))
+		})
+	}
+}
+
+// Test_SetPreviousCursorErrors covers the values SetPreviousCursor cannot turn
+// into a cursor: it returns ErrCursorEncode and leaves PreviousCursor unset.
+func Test_SetPreviousCursorErrors(t *testing.T) {
+	t.Parallel()
+	errMarshal := errors.New("marshal failed")
+	p := &PageInfo{jsonMarshal: func(any) ([]byte, error) { return nil, errMarshal }}
+	err := p.SetPreviousCursor(map[string]any{"id": float64(1)})
+	require.ErrorIs(t, err, ErrCursorEncode)
+	require.ErrorIs(t, err, errMarshal)
+	require.Empty(t, p.PreviousCursor)
+
+	p = &PageInfo{}
+	require.ErrorIs(t, p.SetPreviousCursor(map[string]any{"id": strings.Repeat("a", maxCursorLen)}), ErrCursorEncode)
+	require.Empty(t, p.PreviousCursor)
+}
+
+// Test_NewChecksConfigDefault runs serially because it changes ConfigDefault,
+// which New reads when it gets no config: a secret or key set there is checked
+// as one passed to New is.
+// conventions:ignore parallel: changes the package-global ConfigDefault
+func Test_NewChecksConfigDefault(t *testing.T) {
+	saved := ConfigDefault
+	t.Cleanup(func() { ConfigDefault = saved })
+	for _, secret := range [][]byte{[]byte(""), make([]byte, 31)} {
+		ConfigDefault.CursorSecret = secret
+		require.Panics(t, func() { New() })
+	}
+	ConfigDefault.CursorSecret = nil
+	ConfigDefault.PreviousCursorKey = ConfigDefault.CursorKey
+	require.Panics(t, func() { New() })
+}
+
+// Test_ConfigDefaultPanics covers the configs New refuses: a PreviousCursorKey
+// the middleware already reads another query value from.
+func Test_ConfigDefaultPanics(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		cfg  Config
+	}{
+		{"PreviousCursorKey is CursorKey", Config{PreviousCursorKey: "cursor"}},
+		{"PreviousCursorKey is CursorParam", Config{PreviousCursorKey: "after", CursorParam: "after"}},
+		{"PreviousCursorKey is PageKey", Config{PreviousCursorKey: "page"}},
+		{"PreviousCursorKey is LimitKey", Config{PreviousCursorKey: "limit"}},
+		{"PreviousCursorKey is OffsetKey", Config{PreviousCursorKey: "offset"}},
+		{"PreviousCursorKey is SortKey", Config{PreviousCursorKey: "sort", SortKey: "sort"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			require.Panics(t, func() { New(tc.cfg) })
+		})
+	}
+}
+
+// Test_PaginateStrictRejects covers the requests Strict answers with 400 Bad
+// Request, where the middleware would otherwise use the defaults.
+func Test_PaginateStrictRejects(t *testing.T) {
+	t.Parallel()
+	strict := Config{Strict: true, SortKey: "sort", AllowedSorts: []string{"id", "name"}}
+	for _, tc := range []struct {
+		target, want string
+		cfg          Config
+	}{
+		{"/?page=abc", "invalid page", strict},
+		{"/?page=0", "invalid page", strict},
+		{"/?page=-1", "invalid page", strict},
+		{"/?page=1.5", "invalid page", strict},
+		{"/?page=99999999999999999999", "invalid page", strict},
+		{"/?limit=0", "invalid limit", strict},
+		{"/?limit=101", "invalid limit", strict},
+		{"/?limit=x", "invalid limit", strict},
+		{"/?offset=-1", "invalid offset", strict},
+		{"/?offset=y", "invalid offset", strict},
+		{"/?sort=email", "invalid sort", strict},
+		{"/?sort=-", "invalid sort", strict},
+		{"/?sort=name,email", "invalid sort", strict},
+		{"/?sort=id", "invalid sort", Config{Strict: true, SortKey: "sort"}},
+	} {
+		t.Run(tc.target, func(t *testing.T) {
+			t.Parallel()
+			apptest.ExpectBody(t, paginateTestApp(tc.cfg), tc.target, fiber.StatusBadRequest, tc.want)
+		})
+	}
+}
+
+// Test_PaginateStrictAccepts covers the requests Strict lets through: empty
+// values count as absent, a repeated sort field is merged, and a cursor
+// request ignores the page.
+func Test_PaginateStrictAccepts(t *testing.T) {
+	t.Parallel()
+	strict := Config{Strict: true, SortKey: "sort", AllowedSorts: []string{"id", "name"}}
+	idAsc := []SortField{{Field: "id", Order: ASC}}
+	for _, tc := range []struct {
+		target string
+		want   PageInfo
+	}{
+		{"/?page=&limit=&offset=", PageInfo{Page: 1, Limit: 10, Sort: idAsc}},
+		{"/?page=2&limit=100&offset=5", PageInfo{Page: 2, Limit: 100, Offset: 5, Sort: idAsc}},
+		{"/?sort=name,-name", PageInfo{Page: 1, Limit: 10, Sort: []SortField{{Field: "name", Order: ASC}}}},
+		{"/?cursor=" + cursorFor(1) + "&page=abc", PageInfo{Cursor: cursorFor(1), Limit: 10, Sort: idAsc}},
+	} {
+		t.Run(tc.target, func(t *testing.T) {
+			t.Parallel()
+			resp := apptest.Expect(t, paginateTestApp(strict), tc.target, fiber.StatusOK)
+			var got PageInfo
+			require.NoError(t, json.Unmarshal(apptest.BodyBytes(t, resp), &got))
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+// Test_ParseSortQuery covers the sort fields a query gives and whether each of
+// its elements names an allowed field, which Strict requires.
 func Test_ParseSortQuery(t *testing.T) {
 	t.Parallel()
 	all := []string{"id", "name", "date"}
@@ -672,29 +992,45 @@ func Test_ParseSortQuery(t *testing.T) {
 	tests := []struct {
 		name         string
 		query        string
-		allowedSorts []string
 		defaultSort  string
+		allowedSorts []string
 		expected     []SortField
+		valid        bool
 	}{
-		{"Empty query", "", all, "id", idAsc},
-		{"Single allowed field", "name", all, "id", nameAsc},
+		{"Empty query", "", "id", all, idAsc, true},
+		{"Single allowed field", "name", "id", all, nameAsc, true},
 		{
-			"Multiple fields with mixed order", "name,-date,id", all, "id",
+			"Multiple fields with mixed order", "name,-date,id", "id", all,
 			[]SortField{{Field: "name", Order: ASC}, {Field: "date", Order: DESC}, {Field: "id", Order: ASC}},
+			true,
 		},
-		{"Disallowed field", "email,name", all, "id", nameAsc},
-		{"All disallowed fields", "email,phone", all, "id", idAsc},
-		{"Nil AllowedSorts falls back to default sort", "email,-phone", nil, "id", idAsc},
-		{"Empty AllowedSorts falls back to default sort", "email,-phone", []string{}, "id", idAsc},
-		{"Bare dash is skipped", "-", nil, "id", idAsc},
-		{"Dash in comma list is skipped", "name,-,email", nil, "id", idAsc},
+		{"Disallowed field", "email,name", "id", all, nameAsc, false},
+		{"All disallowed fields", "email,phone", "id", all, idAsc, false},
+		{"Nil AllowedSorts falls back to default sort", "email,-phone", "id", nil, idAsc, false},
+		{"Empty AllowedSorts falls back to default sort", "email,-phone", "id", []string{}, idAsc, false},
+		{"Bare dash is skipped", "-", "id", nil, idAsc, false},
+		{"Dash in comma list is skipped", "name,-,email", "id", nil, idAsc, false},
+		{"Bare dash beside an allowed field", "name,-", "id", all, nameAsc, false},
+		{"Empty elements are no fields", " , ,", "id", nil, idAsc, true},
+		{"Repeated field counts once", "name,name,-name", "id", all, nameAsc, true},
+		{
+			"First direction of a repeated field wins", "-name,name", "id", all,
+			[]SortField{{Field: "name", Order: DESC}},
+			true,
+		},
+		{
+			"Repeated field keeps its first place", "name,date,name", "id", all,
+			[]SortField{{Field: "name", Order: ASC}, {Field: "date", Order: ASC}},
+			true,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			result := parseSortQuery(tt.query, tt.allowedSorts, tt.defaultSort)
+			result, valid := parseSortQuery(tt.query, tt.allowedSorts, tt.defaultSort)
 			require.Equal(t, tt.expected, result)
+			require.Equal(t, tt.valid, valid)
 		})
 	}
 }

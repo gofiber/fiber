@@ -1,7 +1,6 @@
 package paginate
 
 import (
-	"encoding/base64"
 	"slices"
 	"strings"
 
@@ -34,24 +33,38 @@ func New(config ...Config) fiber.Handler {
 
 		appCfg := c.App().Config()
 
-		limit := fiber.Query(c, cfg.LimitKey, cfg.DefaultLimit)
+		limit, ok := queryInt(c, cfg.LimitKey, cfg.DefaultLimit)
+		if cfg.Strict && (!ok || limit < 1 || limit > cfg.MaxLimit) {
+			return fiber.NewError(fiber.StatusBadRequest, "invalid limit")
+		}
 		if limit < 1 {
 			limit = cfg.DefaultLimit
 		}
-		if limit > cfg.MaxLimit {
-			limit = cfg.MaxLimit
-		}
+		limit = min(limit, cfg.MaxLimit)
 
 		// Without a SortKey the query is not consulted: c.Query("") would read a nameless parameter.
 		sortQuery := ""
 		if cfg.SortKey != "" {
 			sortQuery = c.Query(cfg.SortKey)
 		}
-		sorts := parseSortQuery(sortQuery, cfg.AllowedSorts, cfg.DefaultSort)
+		sorts, ok := parseSortQuery(sortQuery, cfg.AllowedSorts, cfg.DefaultSort)
+		if cfg.Strict && !ok {
+			return fiber.NewError(fiber.StatusBadRequest, "invalid sort")
+		}
 
 		cursorRaw := c.Query(cfg.CursorKey)
 		if cursorRaw == "" && cfg.CursorParam != "" {
 			cursorRaw = c.Query(cfg.CursorParam)
+		}
+		direction := cursorNext
+		if cfg.PreviousCursorKey != "" {
+			if previous := c.Query(cfg.PreviousCursorKey); previous != "" {
+				// Which way to page would be a guess.
+				if cursorRaw != "" {
+					return fiber.NewError(fiber.StatusBadRequest, "conflicting cursors")
+				}
+				cursorRaw, direction = previous, cursorPrevious
+			}
 		}
 
 		if cursorRaw != "" {
@@ -59,12 +72,8 @@ func New(config ...Config) fiber.Handler {
 				return fiber.NewError(fiber.StatusBadRequest, "cursor too long")
 			}
 
-			data, err := base64.RawURLEncoding.DecodeString(cursorRaw)
+			obj, err := decodeCursor(cursorRaw, appCfg.JSONDecoder, cfg.CursorSecret, direction)
 			if err != nil {
-				return fiber.NewError(fiber.StatusBadRequest, "invalid cursor")
-			}
-			var obj map[string]any
-			if err := appCfg.JSONDecoder(data, &obj); err != nil {
 				return fiber.NewError(fiber.StatusBadRequest, "invalid cursor")
 			}
 
@@ -72,24 +81,51 @@ func New(config ...Config) fiber.Handler {
 				Limit:         limit,
 				Sort:          sorts,
 				Cursor:        cursorRaw,
+				Backward:      direction == cursorPrevious,
 				cursorData:    obj,
+				config:        &cfg,
 				jsonMarshal:   appCfg.JSONEncoder,
 				jsonUnmarshal: appCfg.JSONDecoder,
 			}
-			fiber.StoreInContext(c, pageInfoKey, pageInfo)
-			return c.Next()
+			return run(c, &cfg, pageInfo)
 		}
 
-		page := max(fiber.Query(c, cfg.PageKey, cfg.DefaultPage), 1)
-		offset := max(fiber.Query(c, cfg.OffsetKey, 0), 0)
+		page, ok := queryInt(c, cfg.PageKey, cfg.DefaultPage)
+		if cfg.Strict && (!ok || page < 1) {
+			return fiber.NewError(fiber.StatusBadRequest, "invalid page")
+		}
+		offset, ok := queryInt(c, cfg.OffsetKey, 0)
+		if cfg.Strict && (!ok || offset < 0) {
+			return fiber.NewError(fiber.StatusBadRequest, "invalid offset")
+		}
 
-		pageInfo := NewPageInfo(page, limit, offset, sorts)
+		pageInfo := NewPageInfo(max(page, 1), limit, max(offset, 0), sorts)
 		pageInfo.config = &cfg
 		pageInfo.jsonMarshal = appCfg.JSONEncoder
 		pageInfo.jsonUnmarshal = appCfg.JSONDecoder
-		fiber.StoreInContext(c, pageInfoKey, pageInfo)
+		return run(c, &cfg, pageInfo)
+	}
+}
+
+// run stores pageInfo on the request, calls the rest of the chain and, with
+// LinkHeader, adds the links of the page to a successful response.
+func run(c fiber.Ctx, cfg *Config, pageInfo *PageInfo) error {
+	fiber.StoreInContext(c, pageInfoKey, pageInfo)
+	if !cfg.LinkHeader {
 		return c.Next()
 	}
+	if err := c.Next(); err != nil {
+		return err
+	}
+	if status := c.Response().StatusCode(); status < fiber.StatusOK || status >= fiber.StatusMultipleChoices {
+		return nil
+	}
+	// A request that restarted routing ran the middleware again, and that run
+	// stored the PageInfo the handler saw and writes its links.
+	if current, ok := FromContext(c); ok && current == pageInfo {
+		pageInfo.SetLinkHeader(c)
+	}
+	return nil
 }
 
 // FromContext returns the PageInfo from the request context.
@@ -99,35 +135,68 @@ func FromContext(ctx any) (*PageInfo, bool) {
 	return fiber.ValueFromContext[*PageInfo](ctx, pageInfoKey)
 }
 
-func parseSortQuery(query string, allowedSorts []string, defaultSort string) []SortField {
+// queryInt returns the integer query parameter key, or def when it is absent
+// or empty. It reports false, with def, when the value is not an integer that
+// fits an int, where fiber.Query would quietly return def.
+func queryInt(c fiber.Ctx, key string, def int) (int, bool) {
+	raw := c.RequestCtx().QueryArgs().Peek(key)
+	if len(raw) == 0 {
+		return def, true
+	}
+	n, err := utils.ParseNativeInt(raw)
+	if err != nil {
+		return def, false
+	}
+	return n, true
+}
+
+// parseSortQuery returns the sort fields the query names that AllowedSorts
+// holds, or the default sort when it names none. It reports false when an
+// element names no allowed field, which Strict refuses.
+func parseSortQuery(query string, allowedSorts []string, defaultSort string) ([]SortField, bool) {
 	if query == "" {
-		return []SortField{{Field: defaultSort, Order: ASC}}
+		return []SortField{{Field: defaultSort, Order: ASC}}, true
 	}
 
-	// One comma-separated element per sort field, so the comma count bounds
-	// the result; counting is allocation-free, unlike the []string that
-	// strings.Split materialized for the same number on every request.
-	sortFields := make([]SortField, 0, strings.Count(query, ",")+1)
+	// One comma-separated element per sort field, and each allowed field
+	// counts once, so both bound the result; counting is allocation-free,
+	// unlike the []string that strings.Split materialized for the same number
+	// on every request.
+	sortFields := make([]SortField, 0, min(strings.Count(query, ",")+1, len(allowedSorts)))
 
 	// SplitTrimSeq walks the elements of an HTTP list field (RFC 9110
 	// Section 5.6.1) in place: already trimmed, empty elements skipped.
+	valid := true
 	for field := range utils.SplitTrimSeq(query, ',') {
 		order := ASC
 		if field[0] == '-' {
 			order = DESC
 			field = utils.TrimSpace(field[1:])
-			if field == "" {
-				continue
-			}
 		}
-		if slices.Contains(allowedSorts, field) {
+		if field == "" || !slices.Contains(allowedSorts, field) {
+			valid = false
+			continue
+		}
+		// A field named again would sort by a key the first one already
+		// ordered by, and repeating it makes the list as long as the URL.
+		if !hasSortField(sortFields, field) {
 			sortFields = append(sortFields, SortField{Field: field, Order: order})
 		}
 	}
 
 	if len(sortFields) == 0 {
-		return []SortField{{Field: defaultSort, Order: ASC}}
+		return []SortField{{Field: defaultSort, Order: ASC}}, valid
 	}
 
-	return sortFields
+	return sortFields, valid
+}
+
+// hasSortField reports whether fields already sorts by field.
+func hasSortField(fields []SortField, field string) bool {
+	for _, f := range fields {
+		if f.Field == field {
+			return true
+		}
+	}
+	return false
 }
