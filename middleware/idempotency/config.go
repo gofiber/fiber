@@ -61,8 +61,8 @@ type Config struct {
 
 	// Fingerprint returns the bytes that identify the payload of a request, such as its body as received,
 	// c.Request().Body(); c.Body() decodes a Content-Encoding and answers 415 for one it does not support. The
-	// middleware stores a SHA-256 digest of them, together with the method and the path and query of the
-	// request, with the response, and a later request with the same key whose digest differs is refused
+	// middleware stores a SHA-256 digest of them, together with the method, the path and the query arguments
+	// of the request as the handler sees them, with the response, and a later request with the same key whose digest differs is refused
 	// with ErrReusedIdempotencyKey (422 Unprocessable Content) instead of getting the stored response.
 	// Only the digest is stored. A response stored without a digest is replayed.
 	//

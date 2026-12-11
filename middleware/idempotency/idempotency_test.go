@@ -1575,6 +1575,29 @@ func Test_New_Fingerprint_EncodedSlash(t *testing.T) {
 		"idempotency key reused with a different request")
 }
 
+// Test_New_Fingerprint_EffectiveQuery pins that the digest covers the request as the handler sees it: a query
+// argument middleware set before this one, here from a header, tells apart two requests that sent the same query,
+// while the honest retry still replays.
+func Test_New_Fingerprint_EffectiveQuery(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		c.Request().URI().QueryArgs().Set("tenant", c.Get("X-Tenant"))
+		return c.Next()
+	})
+	app.Use(New(Config{Storage: &storagetest.Memory{}, Lock: &stubLock{}, Fingerprint: fingerprintBody}))
+	app.Post("/", func(c fiber.Ctx) error { return c.SendString("tenant " + c.Query("tenant")) })
+	tenant := func(name string) *http.Request {
+		req := keyedRequest(fiber.MethodPost, "/?tenant=", "x")
+		req.Header.Set("X-Tenant", name)
+		return req
+	}
+
+	apptest.ExpectBody(t, app, tenant("a"), fiber.StatusOK, "tenant a")
+	apptest.ExpectBody(t, app, tenant("b"), fiber.StatusUnprocessableEntity, "idempotency key reused with a different request")
+	apptest.ExpectBody(t, app, tenant("a"), fiber.StatusOK, "tenant a")
+}
+
 // Test_New_Fingerprint_UndecodableBody pins why the documented Fingerprint reads the body as received: with a
 // Content-Encoding Fiber cannot decode, c.Body() answers 415 and returns the same error text for every body,
 // while the raw body leaves the response alone and still tells two requests apart.
