@@ -371,7 +371,7 @@ func (s *Stream) abort() {
 // watchShutdown ends the stream with ErrShutdown once its app begins to shut down, which
 // closes app, or its server does, which closes server, so that a handler that watches Done
 // returns and the shutdown, which waits for every connection, can finish. A stream that
-// starts while a shutdown runs ends before Handler runs.
+// starts while a shutdown runs ends before Handler runs, once one of the two is closed.
 func (s *Stream) watchShutdown(app, server <-chan struct{}) {
 	if isClosed(app) || isClosed(server) {
 		s.end(ErrShutdown)
