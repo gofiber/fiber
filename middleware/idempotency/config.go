@@ -14,6 +14,11 @@ import (
 // it, another by returning a *fiber.Error; a plain error it returns is answered with 500.
 var ErrInvalidIdempotencyKey error = fiber.NewError(fiber.StatusBadRequest, "invalid idempotency key")
 
+// ErrReusedIdempotencyKey is returned for a request whose key was stored for another request, one whose
+// Config.Fingerprint digest differs. It answers 422 Unprocessable Content, as
+// draft-ietf-httpapi-idempotency-key-header-09 Section 2.7 asks; the stored response is not sent.
+var ErrReusedIdempotencyKey = fiber.NewError(fiber.StatusUnprocessableEntity, "idempotency key reused with a different request")
+
 // Config defines the config for middleware.
 type Config struct {
 	// Lock locks an idempotency key while its first request runs. The default refuses a duplicate that
@@ -48,6 +53,15 @@ type Config struct {
 	//
 	// Optional. Default: nil (the key alone identifies a request)
 	KeyScope func(c fiber.Ctx) string
+
+	// Fingerprint returns the bytes that identify the payload of a request, such as its body. The
+	// middleware stores a SHA-256 digest of them, together with the method and the path and query of the
+	// request, with the response, and a later request with the same key whose digest differs is refused
+	// with ErrReusedIdempotencyKey (422 Unprocessable Content) instead of getting the stored response.
+	// Only the digest is stored. A response stored without a digest is replayed.
+	//
+	// Optional. Default: nil (a key reused with another payload gets the stored response)
+	Fingerprint func(c fiber.Ctx) []byte
 
 	// KeyHeader is the name of the header that carries the idempotency key. With Idempotency-Key, the
 	// default, a request that does not carry it is read from X-Idempotency-Key, the default of earlier
@@ -102,6 +116,8 @@ var ConfigDefault = Config{
 	},
 
 	KeyScope: nil,
+
+	Fingerprint: nil,
 
 	KeepResponseHeaders: nil,
 

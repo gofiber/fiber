@@ -3,6 +3,7 @@ package idempotency
 import (
 	"bytes"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -119,13 +120,19 @@ func New(config ...Config) fiber.Handler {
 		})
 	}
 
-	maybeWriteCachedResponse := func(c fiber.Ctx, key string) (bool, error) {
+	// maybeWriteCachedResponse writes the response stored under key, if there is one. One stored with a
+	// fingerprint other than digest answers another request: nothing of it is written, and the request
+	// ends with ErrReusedIdempotencyKey.
+	maybeWriteCachedResponse := func(c fiber.Ctx, key string, digest []byte) (bool, error) {
 		if val, err := cfg.Storage.GetWithContext(c, key); err != nil {
 			return false, fmt.Errorf("failed to read response: %w", err)
 		} else if val != nil {
 			var res response
 			if _, err := res.UnmarshalMsg(val); err != nil {
 				return false, fmt.Errorf("failed to unmarshal response: %w", err)
+			}
+			if digest != nil && len(res.Fingerprint) != 0 && subtle.ConstantTimeCompare(res.Fingerprint, digest) != 1 {
+				return true, ErrReusedIdempotencyKey
 			}
 
 			_ = c.Status(res.StatusCode)
@@ -214,8 +221,19 @@ func New(config ...Config) fiber.Handler {
 			return c.Next()
 		}
 
+		// The digest a stored response must have been stored with, when the config fingerprints requests.
+		// Taken before the handler runs, which may rewrite the request.
+		var digest []byte
+		if cfg.Fingerprint != nil {
+			sum := requestDigest(c, cfg.Fingerprint(c))
+			digest = sum[:]
+		}
+
 		// First-pass: if the idempotency key is in the storage, get and return the response
-		if ok, err := maybeWriteCachedResponse(c, entryKey); err != nil {
+		if ok, err := maybeWriteCachedResponse(c, entryKey, digest); err != nil {
+			if errors.Is(err, ErrReusedIdempotencyKey) {
+				return err
+			}
 			return fmt.Errorf("failed to write cached response at fastpath: %w", err)
 		} else if ok {
 			return nil
@@ -247,7 +265,10 @@ func New(config ...Config) fiber.Handler {
 		}()
 
 		// Lock acquired. If the idempotency key now is in the storage, get and return the response
-		if ok, err := maybeWriteCachedResponse(c, entryKey); err != nil {
+		if ok, err := maybeWriteCachedResponse(c, entryKey, digest); err != nil {
+			if errors.Is(err, ErrReusedIdempotencyKey) {
+				return err
+			}
 			return fmt.Errorf("failed to write cached response while locked: %w", err)
 		} else if ok {
 			return nil
@@ -285,8 +306,9 @@ func New(config ...Config) fiber.Handler {
 
 		// Construct response
 		res := &response{
-			StatusCode: c.Res().StatusCode(),
-			Body:       c.Response().Body(),
+			StatusCode:  c.Res().StatusCode(),
+			Body:        c.Response().Body(),
+			Fingerprint: digest,
 		}
 		{
 			// Read the header lines as the handler wrote them. The response

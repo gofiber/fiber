@@ -2,6 +2,7 @@ package idempotency
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -1220,14 +1221,20 @@ func Test_MemoryLock_WaiterCap(t *testing.T) {
 	require.Equal(t, ErrTooManyWaiters.Message, body, "a status the lock chose reads as the lock wrote it")
 }
 
-// postAsync sends a POST / carrying key through app from another goroutine and returns the channel its
-// response arrives on, for a test that has to send a second request while the first one runs.
-func postAsync(t *testing.T, app *fiber.App, key string) <-chan *http.Response {
+// keyedRequest returns a request for method and target that carries body and the idempotency key validKey.
+func keyedRequest(method, target, body string) *http.Request {
+	req := httptest.NewRequest(method, target, strings.NewReader(body))
+	req.Header.Set(ConfigDefault.KeyHeader, validKey)
+	return req
+}
+
+// postAsync sends a POST / carrying body and the key validKey through app from another goroutine and returns
+// the channel its response arrives on, for a test that has to send a second request while the first one runs.
+func postAsync(t *testing.T, app *fiber.App, body string) <-chan *http.Response {
 	t.Helper()
 	answered := make(chan *http.Response, 1)
 	go func() {
-		req := apptest.Req(fiber.MethodPost, "/", apptest.WithHeader(ConfigDefault.KeyHeader, key))
-		resp, err := app.Test(req, fiber.TestConfig{Timeout: 10 * time.Second, FailOnTimeout: true})
+		resp, err := app.Test(keyedRequest(fiber.MethodPost, "/", body), fiber.TestConfig{Timeout: 10 * time.Second, FailOnTimeout: true})
 		assert.NoError(t, err)
 		answered <- resp
 	}()
@@ -1256,7 +1263,7 @@ func Test_New_ConflictWhileInProgress(t *testing.T) {
 	app.Use(New())
 	app.Post("/", blockingHandler(entered, release, &calls))
 
-	first := postAsync(t, app, validKey)
+	first := postAsync(t, app, "")
 	apptest.Recv(t, entered, 5*time.Second, "the first request reached the handler")
 	resp, body := idempotencyTestPost(t, app, "/", validKey)
 	require.Equal(t, fiber.StatusConflict, resp.StatusCode)
@@ -1282,9 +1289,9 @@ func Test_New_MemoryLockWaits(t *testing.T) {
 	app.Use(New(Config{Lock: lock}))
 	app.Post("/", blockingHandler(entered, release, &calls))
 
-	first := postAsync(t, app, validKey)
+	first := postAsync(t, app, "")
 	apptest.Recv(t, entered, 5*time.Second, "the first request reached the handler")
-	second := postAsync(t, app, validKey)
+	second := postAsync(t, app, "")
 	require.Eventually(t, func() bool {
 		lock.mu.Lock()
 		defer lock.mu.Unlock()
@@ -1299,6 +1306,148 @@ func Test_New_MemoryLockWaits(t *testing.T) {
 		require.Equal(t, "done", apptest.Body(t, resp))
 	}
 	require.Equal(t, int32(1), calls.Load())
+}
+
+// fingerprintBody is a Config.Fingerprint that identifies a request by its body.
+func fingerprintBody(c fiber.Ctx) []byte { return c.Body() }
+
+// Test_New_Fingerprint pins that, with Fingerprint set, a key is replayed only to the request it was stored
+// for: another body, query, path or method gets 422 without running the handler or reading as a replay.
+func Test_New_Fingerprint(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, method, target, body string
+		status                     int
+	}{
+		{name: "same request", method: fiber.MethodPost, target: "/", body: "a", status: fiber.StatusOK},
+		{name: "other body", method: fiber.MethodPost, target: "/", body: "b", status: fiber.StatusUnprocessableEntity},
+		{name: "other query", method: fiber.MethodPost, target: "/?x=1", body: "a", status: fiber.StatusUnprocessableEntity},
+		{name: "other path", method: fiber.MethodPost, target: "/other", body: "a", status: fiber.StatusUnprocessableEntity},
+		{name: "other method", method: fiber.MethodPut, target: "/", body: "a", status: fiber.StatusUnprocessableEntity},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			var fromCache []bool
+			app.Use(func(c fiber.Ctx) error {
+				err := c.Next()
+				fromCache = append(fromCache, IsFromCache(c))
+				return err
+			})
+			app.Use(New(Config{Storage: &storagetest.Memory{}, Lock: &stubLock{}, Fingerprint: fingerprintBody}))
+			calls := 0
+			handler := func(c fiber.Ctx) error { calls++; return c.SendString(string(c.Body()) + ":" + strconv.Itoa(calls)) }
+			app.Post("/", handler)
+			app.Post("/other", handler)
+			app.Put("/", handler)
+
+			apptest.ExpectBody(t, app, keyedRequest(fiber.MethodPost, "/", "a"), fiber.StatusOK, "a:1")
+			want := "a:1"
+			if tc.status != fiber.StatusOK {
+				want = "idempotency key reused with a different request"
+			}
+			apptest.ExpectBody(t, app, keyedRequest(tc.method, tc.target, tc.body), tc.status, want)
+			require.Equal(t, 1, calls)
+			require.Equal(t, []bool{false, tc.status == fiber.StatusOK}, fromCache)
+		})
+	}
+}
+
+// Test_New_Fingerprint_StoredEntries pins how a fingerprint meets an entry stored without one, by an earlier
+// version or an instance without Fingerprint, and a stored one meets a config without it: both replay.
+func Test_New_Fingerprint_StoredEntries(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		fingerprint func(fiber.Ctx) []byte
+		name        string
+		stored      []byte // the digest stored with the entry
+	}{
+		{name: "entry without digest", fingerprint: fingerprintBody},
+		{name: "config without fingerprint", stored: bytes.Repeat([]byte{1}, 32)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			bs, err := (&response{Body: []byte("stored"), StatusCode: fiber.StatusCreated, Fingerprint: tc.stored}).MarshalMsg(nil)
+			require.NoError(t, err)
+			app := fiber.New()
+			app.Use(New(Config{
+				Storage:     &storagetest.Memory{Data: map[string][]byte{storagePrefix + validKey: bs}},
+				Lock:        &stubLock{},
+				Fingerprint: tc.fingerprint,
+			}))
+			app.Post("/", func(fiber.Ctx) error { return errors.New("the handler must not run") })
+
+			apptest.ExpectBody(t, app, keyedRequest(fiber.MethodPost, "/", "a"), fiber.StatusCreated, "stored")
+		})
+	}
+}
+
+// Test_New_Fingerprint_Waiter pins that a duplicate with another body that waited behind the first request,
+// as MemoryLock lets it, is refused with 422 once the first one is stored.
+func Test_New_Fingerprint_Waiter(t *testing.T) {
+	t.Parallel()
+	entered, release := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	lock := NewMemoryLock()
+	app := fiber.New()
+	app.Use(New(Config{Lock: lock, Fingerprint: fingerprintBody}))
+	app.Post("/", blockingHandler(entered, release, &calls))
+
+	first := postAsync(t, app, "a")
+	apptest.Recv(t, entered, 5*time.Second, "the first request reached the handler")
+	second := postAsync(t, app, "b")
+	require.Eventually(t, func() bool {
+		lock.mu.Lock()
+		defer lock.mu.Unlock()
+		held, ok := lock.keys[validKey]
+		return ok && held.locked == 2
+	}, 5*time.Second, time.Millisecond, "the second request waits for the lock")
+
+	close(release)
+	resp := apptest.Recv(t, first, 10*time.Second)
+	require.Equal(t, fiber.StatusOK, resp.StatusCode)
+	require.Equal(t, "done", apptest.Body(t, resp))
+	resp = apptest.Recv(t, second, 10*time.Second)
+	require.Equal(t, fiber.StatusUnprocessableEntity, resp.StatusCode)
+	require.Equal(t, "idempotency key reused with a different request", apptest.Body(t, resp))
+	require.Equal(t, int32(1), calls.Load())
+}
+
+// Test_New_Fingerprint_NotStored pins that a digest of the payload is stored with the response, never the
+// payload itself.
+func Test_New_Fingerprint_NotStored(t *testing.T) {
+	t.Parallel()
+	s := &storagetest.Memory{}
+	app := fiber.New()
+	app.Use(New(Config{Storage: s, Lock: &stubLock{}, Fingerprint: fingerprintBody}))
+	app.Post("/", func(c fiber.Ctx) error { return c.SendString("ok") })
+
+	apptest.ExpectBody(t, app, keyedRequest(fiber.MethodPost, "/", "secret-payload"), fiber.StatusOK, "ok")
+	require.Len(t, s.Data, 1)
+	require.NotContains(t, string(s.Data[storagePrefix+validKey]), "secret-payload")
+	var res response
+	_, err := res.UnmarshalMsg(s.Data[storagePrefix+validKey])
+	require.NoError(t, err)
+	require.Len(t, res.Fingerprint, 32)
+}
+
+// Test_New_Fingerprint_HandlerRewritesBody pins that the digest is taken before the handler runs, so a
+// handler that rewrites the request body does not turn the honest retry into a 422.
+func Test_New_Fingerprint_HandlerRewritesBody(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(New(Config{Storage: &storagetest.Memory{}, Lock: &stubLock{}, Fingerprint: fingerprintBody}))
+	calls := 0
+	app.Post("/", func(c fiber.Ctx) error {
+		calls++
+		c.Request().SetBodyString("changed")
+		return c.SendString("ok")
+	})
+
+	for range 2 {
+		apptest.ExpectBody(t, app, keyedRequest(fiber.MethodPost, "/", "a"), fiber.StatusOK, "ok")
+	}
+	require.Equal(t, 1, calls)
 }
 
 // Test_New_PanicUnlocksKey pins that a handler that panics releases its key: the next request with it runs

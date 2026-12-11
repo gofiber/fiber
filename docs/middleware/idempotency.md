@@ -45,7 +45,8 @@ type Locker interface {
 * A streamed response that declares no length (`SendStreamWriter`, or `SendStream` without a size) is sent as it is produced and not stored, since storing it would mean reading it to its end first. The next request with that key runs the handler again. A stream of known length, such as `SendFile` serves, is read and stored like any other response when it is no longer than 1 MiB and delivers that length without an error; otherwise it is sent as read and not stored.
 * Cookies are not stored: `Set-Cookie` and the obsolete `Set-Cookie2` are left out of the stored response unless `KeepResponseHeaders` names them. The client that caused the miss still receives them, and a replay does not, so a retry after a lost response does not set the cookie. A stored entry is replayed through the same filter, so one that holds a cookie, written by an earlier version or under a configuration that named it, is replayed without it.
 * Later requests with the same key receive the stored response and the handler does not run. A request that arrives while the first is still running is refused with `ErrRequestInProgress` (`409 Conflict`) by the default `Lock`, and its retry, once the first is done, receives the stored response; with `NewMemoryLock` it waits for `Lock` and then receives the stored response. A request that reaches the middleware again with a key it holds the lock of, by `RestartRouting` or by a second registration, does not wait for itself: it runs on, and the pass that took the lock stores the response. This holds for every idempotency middleware on the route, whatever its `Lock`, so a second registration with its own `Storage` stores nothing for a key the first one holds.
-* The key alone identifies a request, unless `KeyScope` is set. The method, path and body are not compared, so a retry with the same key but a different payload, or on another route, gets the original response, and so does anyone else who sends the key.
+* The key alone identifies a request, unless `KeyScope` is set. The method, path and body are not compared unless `Fingerprint` is set, so a retry with the same key but a different payload, or on another route, gets the original response, and so does anyone else who sends the key.
+* With `Fingerprint`, a key is replayed only to the request it was stored for. `Fingerprint` returns the bytes that identify a request's payload, such as its body; a SHA-256 digest of them, of the method and of the path and query is stored with the response, and a later request with the key whose digest differs is refused with `ErrReusedIdempotencyKey` (`422 Unprocessable Content`), as the draft asks, without running the handler or sending the stored response. Only the digest is stored, never the payload. It is taken before the handler runs, so a handler that rewrites the request does not change it. A response stored without a digest, by an earlier version or by an instance without `Fingerprint`, is replayed. A duplicate that arrives while the first request still runs gets `409 Conflict` whatever its payload, since the digest of a request in progress is stored only once it is done; its retry then gets `422` if the payload differs.
 * With `KeyScope`, a response is stored under the scope and the key together. A request replays only what was stored in its own scope, and a request in another scope that sends the same key runs the handler and stores a response of its own.
 * A key that fails `KeyHeaderValidate` ends the request with the error the validator returns. The default validator wraps `ErrInvalidIdempotencyKey`, a `*fiber.Error` that answers `400 Bad Request`. A validator of your own gets that status by wrapping `ErrInvalidIdempotencyKey` too, or another by returning a `*fiber.Error`; a plain error it returns is answered with `500`.
 * A request the server refused while reading it, such as one declaring a body over `BodyLimit`, runs no handler, so nothing is stored under its key and the retry with that key runs the handler.
@@ -58,6 +59,7 @@ Whoever sends a stored key receives the response stored for it, whatever the use
 ## Differences from the Draft
 
 * A value that is not in double quotes is read as the key as it is, as earlier versions read it, although the draft defines the field as a Structured Field String only. Clients that send a bare UUID keep working.
+* Without `Fingerprint`, which is off by default, a key reused with another payload gets the stored response. Draft -09 §2.4 allows this for a resource that does not fingerprint requests; set `Fingerprint` to have such a request refused with `422`.
 * With `NewMemoryLock`, a request that arrives while the first one with its key still runs waits for it, where the draft asks for `409 Conflict`. The default `ConflictLock` answers `409`.
 * A header that does not parse, is repeated or holds two different keys across `Idempotency-Key` and `X-Idempotency-Key` is answered with `400 Bad Request`. The draft names no status for it; [RFC 9651 §4.2](https://www.rfc-editor.org/rfc/rfc9651#section-4.2) lets a recipient treat such a message as malformed, and ignoring the field would run a retry its client meant to be idempotent.
 
@@ -120,6 +122,20 @@ app.Use(idempotency.New(idempotency.Config{
 
 The scope and the key are hashed together into the key the storage sees, so a user ID never appears in it and a long scope fits a storage that limits the length of its keys. Requests for which the function returns the same string share a scope, the empty string included, so return something for every request that has a key. Scoped and unscoped entries share one keyspace, so give an instance with `KeyScope` a storage of its own, or the same `KeyScope` to every instance that shares the storage.
 
+### Refuse a Reused Key
+
+With `Fingerprint`, a request that sends a stored key with another body, method, path or query is refused with `422 Unprocessable Content` instead of getting the response stored for the first request:
+
+```go
+app.Use(idempotency.New(idempotency.Config{
+    Fingerprint: func(c fiber.Ctx) []byte {
+        return c.Body()
+    },
+}))
+```
+
+Return only what identifies the operation: a field the client changes on every retry, such as a timestamp in the body, makes each retry a different request.
+
 ### Keep a Cookie
 
 A cookie is stored and replayed only when `KeepResponseHeaders` names it. Name the headers you want to replay, and scope the keys:
@@ -155,6 +171,7 @@ Idempotency keys are hidden in logs and error messages by default. Set `DisableV
 | KeyHeader           | `string`               | Header that carries the idempotency key. The default also reads `X-Idempotency-Key` when it is absent. A quoted value is read as an RFC 9651 String. | `"Idempotency-Key"`                                                |
 | KeyHeaderValidate   | `func(string) error`   | Function to validate idempotency header syntax (e.g., UUID). The error it returns is passed to the error handler as is; the default one wraps `ErrInvalidIdempotencyKey`, which answers `400`. | UUID length check (`36` characters)                                |
 | KeyScope            | `func(fiber.Ctx) string` | Returns the scope a key belongs to, such as the ID of the authenticated user. A response is stored and replayed per scope and key, so a key another user sent or guessed returns nothing stored for you. Requests for which it returns the same string share a scope, the empty one included. | `nil` (the key alone identifies a request)                         |
+| Fingerprint         | `func(fiber.Ctx) []byte` | Returns the bytes that identify a request's payload, such as `c.Body()`. A SHA-256 digest of them, the method and the path and query is stored with the response, and a request with the same key whose digest differs is refused with `422`. | `nil` (a reused key gets the stored response)                      |
 | KeepResponseHeaders | `[]string`             | List of headers to preserve from original response, matched case-insensitively. An empty list keeps all headers, like `nil`, but for `Set-Cookie` and `Set-Cookie2`, which are kept only when named. | `nil` (keep all headers but the cookies)                           |
 | DisableValueRedaction | `bool`                | Disables idempotency key redaction in logs and error messages. | `false`                                              |
 | Lock                | `Locker`               | Locks an idempotency key while its first request runs. The default refuses a duplicate with `409 Conflict`; `NewMemoryLock()` makes it wait instead. Both only lock within this process. | `NewConflictLock()` (in-memory locker)                             |
@@ -181,6 +198,8 @@ var ConfigDefault = Config{
     },
 
     KeyScope: nil,
+
+    Fingerprint: nil,
 
     KeepResponseHeaders: nil,
 
