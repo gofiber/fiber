@@ -1188,6 +1188,32 @@ func Test_SSE_ShutdownEndsTheStream(t *testing.T) {
 	}
 }
 
+func Test_SSE_KeepOpenOnShutdown(t *testing.T) {
+	t.Parallel()
+	opened, handlerErr := make(chan struct{}), make(chan error, 1)
+	app := fiber.New()
+	app.Get("/events", New(Config{
+		DisableHeartbeat:   true,
+		KeepOpenOnShutdown: true,
+		Handler: func(c fiber.Ctx, stream *Stream) error {
+			close(opened)
+			<-c.RequestCtx().Done() // the server's shutdown has begun
+			err := stream.Event(Event{Data: "last"})
+			handlerErr <- err
+			return err
+		},
+	}))
+
+	resp, err := http.ReadResponse(bufio.NewReader(sseTestTCPConn(t, app)), nil)
+	require.NoError(t, err)
+	apptest.Recv(t, opened, time.Second, "the stream did not start")
+	require.NoError(t, app.ShutdownWithTimeout(5*time.Second), "the shutdown did not wait for the handler")
+	require.NoError(t, apptest.Recv(t, handlerErr, time.Second, "the handler did not end"))
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.Contains(t, string(body), "data: last\n\n")
+}
+
 // Test_SSE_ShutdownSignal covers the signal the shutdown hooks of an app feed: closed while a
 // shutdown of the app runs, and open again once every one that began has returned.
 func Test_SSE_ShutdownSignal(t *testing.T) {

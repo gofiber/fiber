@@ -128,18 +128,20 @@ app.Get("/events", func(c fiber.Ctx) error {
 | HeartbeatInterval | `time.Duration`          | Interval for SSE comment heartbeats. A value less than or equal to zero uses the default.            | `15 * time.Second` |
 | WriteTimeout      | `time.Duration`          | Bounds each write to the client: once the server has been writing for this long, the connection is closed and the stream ends with `ErrWriteTimeout`. A value less than or equal to zero disables it. | `0`                |
 | DisableHeartbeat  | `bool`                   | Disable automatic heartbeat comments. When disabled, disconnected clients may not be detected until the next write. | `false`            |
+| KeepOpenOnShutdown | `bool`                  | Leave the stream to `Handler` when the app or its server shuts down instead of ending it with `sse.ErrShutdown`. The shutdown then waits for `Handler` to return, up to its timeout. | `false`            |
 
 ## Default Config
 
 ```go
 var ConfigDefault = Config{
-    Handler:           nil,
-    OnClose:           nil,
-    OnDiscard:         nil,
-    Retry:             0,
-    HeartbeatInterval: 15 * time.Second,
-    WriteTimeout:      0,
-    DisableHeartbeat:  false,
+    Handler:            nil,
+    OnClose:            nil,
+    OnDiscard:          nil,
+    Retry:              0,
+    HeartbeatInterval:  15 * time.Second,
+    WriteTimeout:       0,
+    DisableHeartbeat:   false,
+    KeepOpenOnShutdown: false,
 }
 ```
 
@@ -185,7 +187,7 @@ Every write is flushed. A failed write closes `Done`, stores the error returned 
 
 The stream also ends, with `Err()` returning `sse: stream closed`, when the server closes the response body, for example after a write to a client that has gone failed, and with `sse.ErrWriteTimeout` when it closed it because a write took longer than `WriteTimeout`. The server waits for `Handler` and `OnClose` to return before it reuses the request, so `c` stays the stream's own request in both, and a handler that ignores `Done` and `Context()` holds its request until it returns, and its connection too unless `WriteTimeout` closed it. Write to the client only through `stream`: replacing the response body through `c` (`Send`, `SendString`, `JSON` and the like) inside either callback waits for that callback and never returns.
 
-When the app shuts down (`app.Shutdown`, `ShutdownWithTimeout`, `ShutdownWithContext` or a `GracefulContext` that is canceled), every open stream ends with `sse.ErrShutdown`: `Done` is closed, `Context()` is canceled, and writes return the error, which `OnClose` receives too. The shutdown waits for every connection to close, so it finishes once each handler has returned: at once for a handler that watches `Done` or `Context()`, and for one that does not when its next write fails. A stream whose client stopped reading ends only once the write it is in returns, so without `WriteTimeout` such a client can keep the shutdown waiting. A stream that starts while the app shuts down still sends the bytes that open it, the `retry` field among them, and has ended when `Handler` runs. A client reconnects after the `retry` delay, as it does after any end of the stream.
+When the app shuts down (`app.Shutdown`, `ShutdownWithTimeout`, `ShutdownWithContext` or a `GracefulContext` that is canceled), every open stream ends with `sse.ErrShutdown`: `Done` is closed, `Context()` is canceled, and writes return the error, which `OnClose` receives too. The shutdown waits for every connection to close, so it finishes once each handler has returned: at once for a handler that watches `Done` or `Context()`, and for one that does not when its next write fails. A stream whose client stopped reading ends only once the write it is in returns, so without `WriteTimeout` such a client can keep the shutdown waiting. A stream that starts while the app shuts down still sends the bytes that open it, the `retry` field among them, and has ended when `Handler` runs. A client reconnects after the `retry` delay, as it does after any end of the stream. With `KeepOpenOnShutdown`, a shutdown leaves the stream to its handler, which suits a stream that ends on its own, such as a model's answer: the shutdown then waits for the handler to return, up to its timeout.
 
 The middleware learns of the shutdown from an `OnPreShutdown` hook, which it registers on the app once, when it handles its first request there, and from the server, which closes the `Done` channel of its requests when its own shutdown begins, after those hooks. The `OnPreShutdown` hooks the app had by then run before the streams end, so an app that keeps track of its streams can still write to them there, for example to send a last event; a hook registered later runs after they ended. A shutdown of the server alone, such as `app.Server().Shutdown()`, runs no hooks, so it ends a stream only through that channel, and only one whose request reached `sse.New` before that shutdown began. The middleware ignores a channel that is already closed when a request arrives: fasthttp leaves it closed after a shutdown that gave up waiting for its connections, and such a channel looks the same as one a shutdown in progress has closed. So a server-only shutdown does not end a stream that starts while it runs, and after a shutdown that gave up, it ends none. Shut down through the app to end them all.
 

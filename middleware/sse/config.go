@@ -62,17 +62,26 @@ type Config struct {
 	//
 	// Optional. Default: false
 	DisableHeartbeat bool
+
+	// KeepOpenOnShutdown leaves the stream to Handler when the app or its server
+	// shuts down, instead of ending it with ErrShutdown. The shutdown then waits
+	// for Handler to return, up to its timeout, which suits a stream that ends on
+	// its own, such as a model's answer that a shutdown should not cut off.
+	//
+	// Optional. Default: false
+	KeepOpenOnShutdown bool
 }
 
 // ConfigDefault is the default config.
 var ConfigDefault = Config{
-	Handler:           nil,
-	OnClose:           nil,
-	OnDiscard:         nil,
-	Retry:             0,
-	HeartbeatInterval: 15 * time.Second,
-	WriteTimeout:      0,
-	DisableHeartbeat:  false,
+	Handler:            nil,
+	OnClose:            nil,
+	OnDiscard:          nil,
+	Retry:              0,
+	HeartbeatInterval:  15 * time.Second,
+	WriteTimeout:       0,
+	DisableHeartbeat:   false,
+	KeepOpenOnShutdown: false,
 }
 
 // Helper function to set default values.
