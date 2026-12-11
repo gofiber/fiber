@@ -178,7 +178,7 @@ func Test_App_Benchmark_ReadsResponseAsTest(t *testing.T) {
 				got := benchResponse(t, r, c, 2)
 				require.Equal(t, want.StatusCode, got.StatusCode)
 				require.Equal(t, want.Header.Values(HeaderContentType), got.Header.Values(HeaderContentType))
-				require.Equal(t, want.Header.Get(HeaderDate) == "", got.Header.Get(HeaderDate) == "", "a Date header in only one of them")
+				require.Len(t, got.Header.Values(HeaderDate), len(want.Header.Values(HeaderDate)), "Date headers")
 				require.Equal(t, want.ContentLength, got.ContentLength)
 				require.Equal(t, want.TransferEncoding, got.TransferEncoding)
 				require.Equal(t, apptest.Body(t, want), apptest.Body(t, got))
@@ -390,6 +390,29 @@ func Test_App_Benchmark_UnreadableResponse(t *testing.T) {
 			require.Equal(t, answered+1, calls.Load())
 		})
 	}
+}
+
+// The returned response keeps the Date header a response came off the connection with,
+// also one that is present but empty, as a raw response written on a hijacked
+// connection can carry: fasthttp itself never writes an empty header.
+func Test_App_Benchmark_KeepsDateAsSent(t *testing.T) {
+	t.Parallel()
+	app := New()
+	app.Get("/", func(c Ctx) error {
+		c.RequestCtx().HijackSetNoResponse(true) // the hijacked connection carries only what the handler writes
+		c.RequestCtx().Hijack(func(conn net.Conn) {
+			if _, err := conn.Write([]byte("HTTP/1.1 200 OK\r\nDate: \r\nContent-Length: 2\r\n\r\nok")); err != nil {
+				return
+			}
+		})
+		return nil
+	})
+	r, c := benchRunFor(t, app, apptest.Req(MethodGet, "/"), BenchmarkConfig{})
+	got := benchResponse(t, r, c, 1)
+	dates, ok := got.Header[HeaderDate]
+	require.True(t, ok, "Date header kept")
+	require.Equal(t, []string{""}, dates)
+	require.Equal(t, "ok", apptest.Body(t, got))
 }
 
 // A last response that cannot be read back fails the benchmark.

@@ -356,7 +356,10 @@ func (r *benchRun) response(c benchClient) (*http.Response, error) {
 	// WriteTo dates every response, as only fasthttp's server can tell it not to, so the Date
 	// the response came with, or its lack of one, is put back where the server would not date it.
 	keepDate := r.handler == nil || r.app.server.NoDefaultDate
-	date := string(resp.Header.Peek(HeaderDate))
+	var dates []string // PeekAll tells an empty Date from none, which Peek does not
+	for _, date := range resp.Header.PeekAll(HeaderDate) {
+		dates = append(dates, string(date))
+	}
 	if resp.Header.ContentLength() == -1 && !resp.IsBodyStream() {
 		// A body read off a chunked response is written chunked again, as it arrived.
 		resp.SetBodyStream(bytes.NewReader(bytes.Clone(resp.Body())), -1)
@@ -370,10 +373,10 @@ func (r *benchRun) response(c benchClient) (*http.Response, error) {
 		return nil, fmt.Errorf("benchmark: read response: %w", err)
 	}
 	if keepDate {
-		if date == "" {
+		if len(dates) == 0 {
 			res.Header.Del(HeaderDate)
 		} else {
-			res.Header.Set(HeaderDate, date)
+			res.Header[HeaderDate] = dates
 		}
 	}
 	return res, nil
