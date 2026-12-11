@@ -828,7 +828,7 @@ func Test_NewChecksConfigDefault(t *testing.T) {
 }
 
 // Test_ConfigDefaultPanics covers the configs New refuses: a PreviousCursorKey
-// the middleware already reads a forward cursor from.
+// the middleware already reads another query value from.
 func Test_ConfigDefaultPanics(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -837,6 +837,10 @@ func Test_ConfigDefaultPanics(t *testing.T) {
 	}{
 		{"PreviousCursorKey is CursorKey", Config{PreviousCursorKey: "cursor"}},
 		{"PreviousCursorKey is CursorParam", Config{PreviousCursorKey: "after", CursorParam: "after"}},
+		{"PreviousCursorKey is PageKey", Config{PreviousCursorKey: "page"}},
+		{"PreviousCursorKey is LimitKey", Config{PreviousCursorKey: "limit"}},
+		{"PreviousCursorKey is OffsetKey", Config{PreviousCursorKey: "offset"}},
+		{"PreviousCursorKey is SortKey", Config{PreviousCursorKey: "sort", SortKey: "sort"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

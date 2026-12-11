@@ -63,7 +63,7 @@ type Config struct {
 	// backward, such as "before": the page holds the items just before the
 	// cursor's position, and PageInfo.Backward is set. SetPreviousCursor and
 	// PreviousCursorURL make the cursor and the link a client sends it with.
-	// It must differ from CursorKey and CursorParam, and a request that
+	// It must differ from the other query keys, and a request that
 	// carries both a forward and a backward cursor is answered 400.
 	//
 	// Optional. Default: "", which disables backward cursors.
@@ -181,8 +181,9 @@ func configDefault(config ...Config) Config {
 	}
 	// The config keeps its own copy, which the caller cannot change later.
 	cfg.CursorSecret = slices.Clone(cfg.CursorSecret)
-	if previous := cfg.PreviousCursorKey; previous != "" && (previous == cfg.CursorKey || previous == cfg.CursorParam) {
-		panic("paginate: PreviousCursorKey must differ from CursorKey and CursorParam")
+	if previous := cfg.PreviousCursorKey; previous != "" &&
+		slices.Contains([]string{cfg.CursorKey, cfg.CursorParam, cfg.PageKey, cfg.LimitKey, cfg.OffsetKey, cfg.SortKey}, previous) {
+		panic("paginate: PreviousCursorKey must differ from the other query keys")
 	}
 
 	return cfg

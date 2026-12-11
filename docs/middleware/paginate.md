@@ -159,7 +159,7 @@ app.Get("/feed", func(c fiber.Ctx) error {
 // GET /feed?before=<token>  pages backward
 ```
 
-A request that carries both a forward and a backward cursor is answered `400 Bad Request` with `conflicting cursors`. `PreviousCursorKey` is empty by default, so the middleware reads no `before` parameter an application may use for something else, and it must differ from `CursorKey` and `CursorParam`, or `New` panics. Without it, `PreviousCursorURL` returns an empty string and the `Link` header has no `prev` link in cursor mode, since the middleware would not read the cursor of such a link.
+A request that carries both a forward and a backward cursor is answered `400 Bad Request` with `conflicting cursors`. `PreviousCursorKey` is empty by default, so the middleware reads no `before` parameter an application may use for something else, and it must differ from the other query keys (`CursorKey`, `CursorParam`, `PageKey`, `LimitKey`, `OffsetKey` and `SortKey`), or `New` panics. Without it, `PreviousCursorURL` returns an empty string and the `Link` header has no `prev` link in cursor mode, since the middleware would not read the cursor of such a link.
 
 ### Link Header
 
