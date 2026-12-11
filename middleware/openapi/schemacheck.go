@@ -4,10 +4,12 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"math"
 	"math/big"
 	"net/mail"
 	"net/netip"
 	"net/url"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -131,9 +133,8 @@ func (c *schemaChecker) check(schema map[string]any, value any, path string, s *
 	if !c.checkType(schema, value, path, s) {
 		return
 	}
-	if value == nil {
-		return // null passed the type: nothing else applies to it
-	}
+	// A null that passed the type still meets enum, const and the composition keywords: a schema without a type
+	// accepts null only as far as they allow.
 	c.checkValues(schema, value, path, s)
 	switch v := value.(type) {
 	case json.Number:
@@ -150,17 +151,7 @@ func (c *schemaChecker) check(schema map[string]any, value any, path string, s *
 
 // checkType reports whether value has a type the schema allows, recording when it has not.
 func (*schemaChecker) checkType(schema map[string]any, value any, path string, s *checkState) bool {
-	var types []string
-	switch t := schema[schemaKeyType].(type) {
-	case string:
-		types = []string{t}
-	case []any:
-		for _, entry := range t {
-			if name, ok := entry.(string); ok {
-				types = append(types, name)
-			}
-		}
-	}
+	types := typeNames(schema[schemaKeyType])
 	if value == nil {
 		if nullable, ok := schema["nullable"].(bool); ok && nullable {
 			return true
@@ -179,6 +170,16 @@ func (*schemaChecker) checkType(schema map[string]any, value any, path string, s
 		s.fail(path, schemaKeyType, strings.Join(allowed, ","), "must be one of the types "+strings.Join(allowed, ", "))
 	}
 	return false
+}
+
+// typeNames reads a type keyword: one name, or a list of them as []any or []string.
+func typeNames(v any) []string {
+	switch t := v.(type) {
+	case string:
+		return []string{t}
+	default:
+		return stringList(t)
+	}
 }
 
 func article(typeName string) string {
@@ -220,13 +221,63 @@ func (*schemaChecker) checkValues(schema map[string]any, value any, path string,
 	if enum, ok := schema[schemaKeyEnum].([]any); ok && !slices.ContainsFunc(enum, func(allowed any) bool { return jsonEqual(allowed, value) }) {
 		names := make([]string, len(enum))
 		for i, allowed := range enum {
-			names[i] = fmt.Sprint(allowed)
+			names[i] = displayValue(allowed)
 		}
 		s.fail(path, schemaKeyEnum, strings.Join(names, ","), "must be one of: "+strings.Join(names, ", "))
 	}
 	if allowed, ok := schema[schemaKeyConst]; ok && !jsonEqual(allowed, value) {
-		s.fail(path, schemaKeyConst, fmt.Sprint(allowed), "must be "+fmt.Sprint(allowed))
+		s.fail(path, schemaKeyConst, displayValue(allowed), "must be "+displayValue(allowed))
 	}
+}
+
+// canonicalJSON is a key that two decoded JSON values share exactly when JSON Schema calls them equal: numbers by
+// value (1 and 1.0 alike), strings apart from numbers, objects whatever their key order.
+func canonicalJSON(v any) string {
+	return string(appendCanonical(nil, v))
+}
+
+func appendCanonical(dst []byte, v any) []byte {
+	switch value := v.(type) {
+	case nil:
+		return append(dst, "null"...)
+	case bool:
+		return strconv.AppendBool(dst, value)
+	case json.Number:
+		if r, ok := new(big.Rat).SetString(string(value)); ok {
+			return append(append(dst, 'n'), r.RatString()...)
+		}
+		return append(append(dst, 'n'), value...)
+	case string:
+		return strconv.AppendQuote(append(dst, 's'), value)
+	case []any:
+		dst = append(dst, '[')
+		for _, item := range value {
+			dst = append(appendCanonical(dst, item), ',')
+		}
+		return append(dst, ']')
+	case map[string]any:
+		keys := make([]string, 0, len(value))
+		for key := range value {
+			keys = append(keys, key)
+		}
+		slices.Sort(keys)
+		dst = append(dst, '{')
+		for _, key := range keys {
+			dst = append(strconv.AppendQuote(dst, key), ':')
+			dst = append(appendCanonical(dst, value[key]), ',')
+		}
+		return append(dst, '}')
+	default:
+		return fmt.Appendf(dst, "?%v", value)
+	}
+}
+
+// displayValue writes a value of a schema for a message: null as null, the rest as fmt prints it.
+func displayValue(v any) string {
+	if v == nil {
+		return schemaTypeNull
+	}
+	return fmt.Sprint(v)
 }
 
 // jsonEqual compares a schema value (Go numbers, strings, slices, maps) with a decoded JSON value.
@@ -264,26 +315,36 @@ func jsonEqual(schemaValue, value any) bool {
 	}
 }
 
-// numberRat reads a number a schema holds, of any Go numeric type.
+// numberRat reads a number a schema holds, of any Go numeric type, or a json.Number; a string is no number. A float
+// is read from its shortest decimal form, the one the document publishes, so the bound 0.1 is exactly 1/10.
 func numberRat(v any) (*big.Rat, bool) {
 	switch n := v.(type) {
 	case json.Number:
 		return new(big.Rat).SetString(string(n))
-	case int:
-		return new(big.Rat).SetInt64(int64(n)), true
-	case int64:
-		return new(big.Rat).SetInt64(n), true
-	case uint64:
-		return new(big.Rat).SetUint64(n), true
 	case float64:
-		r := new(big.Rat)
-		if r.SetFloat64(n) == nil {
-			return nil, false
-		}
-		return r, true
-	default:
-		return new(big.Rat).SetString(fmt.Sprint(v))
+		return finiteRat(n, 64)
+	case float32:
+		return finiteRat(float64(n), 32)
 	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return new(big.Rat).SetInt64(rv.Int()), true
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		return new(big.Rat).SetUint64(rv.Uint()), true
+	case reflect.Float32, reflect.Float64:
+		return finiteRat(rv.Float(), rv.Type().Bits())
+	default:
+		return nil, false
+	}
+}
+
+// finiteRat is the exact value of the shortest decimal that reads back as f; false for NaN and the infinities.
+func finiteRat(f float64, bits int) (*big.Rat, bool) {
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return nil, false
+	}
+	return new(big.Rat).SetString(strconv.FormatFloat(f, 'g', -1, bits))
 }
 
 func (*schemaChecker) checkNumber(schema map[string]any, value json.Number, path string, s *checkState) {
@@ -405,12 +466,15 @@ func (c *schemaChecker) checkArray(schema map[string]any, value []any, path stri
 	if limit, ok := intKeyword(schema, "maxItems"); ok && len(value) > limit {
 		s.fail(path, "maxItems", strconv.Itoa(limit), "must have at most "+strconv.Itoa(limit)+" items")
 	}
-	if unique, ok := schema["uniqueItems"].(bool); ok && unique {
-		for i := 1; i < len(value); i++ {
-			if slices.ContainsFunc(value[:i], func(earlier any) bool { return jsonEqual(earlier, value[i]) }) {
+	if unique, ok := schema["uniqueItems"].(bool); ok && unique && !s.full() {
+		seen := make(map[string]struct{}, len(value))
+		for _, item := range value {
+			key := canonicalJSON(item)
+			if _, duplicate := seen[key]; duplicate {
 				s.fail(path, "uniqueItems", "", "must not have duplicate items")
 				break
 			}
+			seen[key] = struct{}{}
 		}
 	}
 	if items, ok := schema[schemaKeyItems].(map[string]any); ok {

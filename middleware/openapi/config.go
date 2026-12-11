@@ -804,13 +804,23 @@ func (d dialect) license(license License) License {
 // A schema with no type (a $ref or composition) takes an anyOf with a null-only branch.
 func (d dialect) nullable(schema map[string]any) map[string]any {
 	schema = maps.Clone(schema)
+	null := map[string]any{schemaKeyType: schemaTypeNull}
+	if !d.hasJSONSchemaDialect() {
+		null = map[string]any{schemaKeyType: schemaTypeObject, "nullable": true, schemaKeyEnum: []any{nil}}
+	}
+	if _, constant := schema[schemaKeyConst]; constant {
+		// A const rejects null whatever the type says, so the whole constrained schema becomes one branch.
+		return map[string]any{schemaKeyAnyOf: []any{schema, null}}
+	}
 	if enum, ok := enumValues(schema[schemaKeyEnum]); ok && !slices.Contains(enum, nil) {
 		schema[schemaKeyEnum] = append(enum, nil)
 	}
 	if d.hasJSONSchemaDialect() {
 		switch typ := schema[schemaKeyType].(type) {
 		case string:
-			schema[schemaKeyType] = []any{typ, schemaTypeNull}
+			if typ != schemaTypeNull {
+				schema[schemaKeyType] = []any{typ, schemaTypeNull}
+			}
 			return schema
 		case []string:
 			types := make([]any, 0, len(typ)+1)
@@ -828,10 +838,6 @@ func (d dialect) nullable(schema map[string]any) map[string]any {
 		return schema
 	}
 
-	null := map[string]any{schemaKeyType: schemaTypeNull}
-	if !d.hasJSONSchemaDialect() {
-		null = map[string]any{schemaKeyType: schemaTypeObject, "nullable": true, schemaKeyEnum: []any{nil}}
-	}
 	if target, isRef := schema[schemaKeyRef].(string); isRef {
 		delete(schema, schemaKeyRef)
 		schema[schemaKeyAnyOf] = []any{map[string]any{schemaKeyRef: target}, null}

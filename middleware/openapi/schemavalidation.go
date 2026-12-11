@@ -8,9 +8,7 @@ import (
 	"strings"
 
 	"github.com/gofiber/fiber/v3"
-	"github.com/gofiber/fiber/v3/binder"
 	"github.com/gofiber/utils/v2"
-	utilsstrings "github.com/gofiber/utils/v2/strings"
 )
 
 // validationVersion is the OpenAPI version the schemas a request is validated against are written for: its JSON
@@ -201,14 +199,9 @@ func (rs *requestSchema) paramValue(raw []string, schema map[string]any, splitSt
 
 // primaryType is the type of a schema other than null, or "" when it names none.
 func primaryType(schema map[string]any) string {
-	switch t := schema[schemaKeyType].(type) {
-	case string:
-		return t
-	case []any:
-		for _, entry := range t {
-			if name, ok := entry.(string); ok && name != schemaTypeNull {
-				return name
-			}
+	for _, name := range typeNames(schema[schemaKeyType]) {
+		if name != schemaTypeNull {
+			return name
 		}
 	}
 	return ""
@@ -243,14 +236,14 @@ func (rs *requestSchema) checkBody(c fiber.Ctx, state *checkState) error {
 		}
 		return nil
 	}
-	contentType := utilsstrings.ToLower(utils.UnsafeString(c.Request().Header.ContentType()))
-	if binder.FilterFlags(utils.ParseVendorSpecificContentType(contentType)) != fiber.MIMEApplicationJSON {
-		return fiber.ErrUnsupportedMediaType
+	body, err := readJSONBody(c)
+	if err != nil {
+		return err
 	}
-	decoder := json.NewDecoder(bytes.NewReader(c.Body()))
+	decoder := json.NewDecoder(bytes.NewReader(body))
 	decoder.UseNumber()
 	var value any
-	if err := decoder.Decode(&value); err != nil {
+	if err := decodeOneJSON(decoder, &value); err != nil {
 		return typedBadRequest(err)
 	}
 	rs.checker.check(rs.body, value, "", state, 0)

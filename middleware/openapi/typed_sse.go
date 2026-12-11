@@ -83,6 +83,7 @@ func TypedSSE[Req any](router fiber.Router, path string, events map[string]any, 
 		panic("openapi: TypedSSE takes no WithStatus, WithProduces, WithResponseTransform or WithStrictBody, which shape a response or a body")
 	}
 	names, schema := sseEvents(events)
+	addErrors := docAddErrors(cfg.errors) // checked now: a route the call panics for is not left registered
 	request := newTypedRequest[Req](fiber.MethodGet, path, &cfg)
 
 	streamConfig := sse.Config{}
@@ -117,9 +118,7 @@ func TypedSSE[Req any](router fiber.Router, path string, events map[string]any, 
 		op.handlerName, op.strictQuery = handlerName, request.strictQuery != nil
 		op.validatesSchema = request.schema != nil
 	})
-	if len(cfg.errors) > 0 {
-		doc.apply(docAddErrors(cfg.errors))
-	}
+	doc.apply(addErrors)
 	return doc
 }
 

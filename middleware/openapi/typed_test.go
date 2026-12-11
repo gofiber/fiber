@@ -524,3 +524,122 @@ func Test_OpenAPI_TypedRejectsInvalidStatuses(t *testing.T) {
 	require.PanicsWithValue(t, "openapi: WithStatus needs statuses from 100 to 599, got 0 for GET /b",
 		func() { Typed(fiber.New(), fiber.MethodGet, "/b", ok, WithStatus()) })
 }
+
+type nestedMeta struct {
+	Note string `json:"note"`
+	ID   int    `query:"id"`
+}
+
+type nestedBody struct {
+	Items []nestedMeta `json:"items"`
+	Meta  nestedMeta   `json:"meta"`
+	ID    int          `query:"id"`
+}
+
+func Test_OpenAPI_TypedKeepsParameterFieldsOutOfNestedBodies(t *testing.T) {
+	t.Parallel()
+	for _, strict := range []bool{false, true} {
+		app := fiber.New()
+		var options []TypedOption
+		if strict {
+			options = append(options, WithStrictBody())
+		}
+		Typed(app, fiber.MethodPost, "/", func(_ fiber.Ctx, req *nestedBody) (*userResponse, error) {
+			return &userResponse{Echo: fmt.Sprintf("%d %d %s %d %s %d", req.ID, req.Meta.ID, req.Meta.Note, len(req.Items), req.Items[0].Note, req.Items[0].ID)}, nil
+		}, options...)
+		resp := apptest.Expect(t, app, rfJSONPost("/?id=3", `{"meta":{"note":"x"},"items":[{"note":"y"}]}`), fiber.StatusOK)
+		require.JSONEq(t, `{"echo":"3 0 x 1 y 0"}`, apptest.Body(t, resp), "strict=%v", strict)
+		smuggled := rfJSONPost("/?id=3", `{"meta":{"note":"x","id":7},"items":[{"note":"y","id":8}]}`)
+		if strict {
+			apptest.Expect(t, app, smuggled, fiber.StatusBadRequest)
+		} else {
+			require.JSONEq(t, `{"echo":"3 0 x 1 y 0"}`, apptest.Body(t, apptest.Expect(t, app, smuggled, fiber.StatusOK)), "the nested id is not bound")
+		}
+	}
+}
+
+// legacyUser accepts the legacy key full_name for name; its UnmarshalJSON also sets the query-only Role.
+type legacyUser struct {
+	Name string `json:"name"`
+	Role string `query:"role"`
+}
+
+func (u *legacyUser) UnmarshalJSON(data []byte) error {
+	var raw map[string]string
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return fmt.Errorf("legacy user: %w", err)
+	}
+	u.Name, u.Role = raw["name"], "from-body"
+	if u.Name == "" {
+		u.Name = raw["full_name"]
+	}
+	return nil
+}
+
+func Test_OpenAPI_TypedHonorsTheRequestsOwnUnmarshalJSON(t *testing.T) {
+	t.Parallel()
+	for _, strict := range []bool{false, true} {
+		app := fiber.New()
+		var options []TypedOption
+		if strict {
+			options = append(options, WithStrictBody())
+		}
+		Typed(app, fiber.MethodPost, "/", func(_ fiber.Ctx, req *legacyUser) (*userResponse, error) {
+			return &userResponse{Echo: req.Name + "|" + req.Role}, nil
+		}, options...)
+		require.JSONEq(t, `{"echo":"ann|admin"}`, apptest.Body(t, apptest.Expect(t, app, rfJSONPost("/?role=admin", `{"full_name":"ann"}`), fiber.StatusOK)),
+			"strict=%v: the legacy key is the type's own, and the query-only field stays the query's", strict)
+		require.JSONEq(t, `{"echo":"ann|"}`, apptest.Body(t, apptest.Expect(t, app, rfJSONPost("/", `{"full_name":"ann"}`), fiber.StatusOK)))
+	}
+}
+
+func Test_OpenAPI_TypedLeavesNoRouteBehindAPanic(t *testing.T) {
+	t.Parallel()
+	ok := func(_ fiber.Ctx, _ *plainBody) (*Empty, error) { return &Empty{}, nil }
+	stream := func(_ fiber.Ctx, _ *Empty, _ *SSESender) error { return nil }
+	for name, register := range map[string]func(app *fiber.App){
+		"errors":   func(app *fiber.App) { Typed(app, fiber.MethodPost, "/", ok, WithErrors(302)) },
+		"status":   func(app *fiber.App) { Typed(app, fiber.MethodPost, "/", ok, WithStatus(600)) },
+		"produces": func(app *fiber.App) { Typed(app, fiber.MethodPost, "/", ok, WithProduces("text/html")) },
+		"transform": func(app *fiber.App) {
+			Typed(app, fiber.MethodPost, "/", ok, WithRequestTransform(func(fiber.Ctx, *Empty) error { return nil }))
+		},
+		"strict body": func(app *fiber.App) { Typed(app, fiber.MethodGet, "/", ok, WithStrictBody()) },
+		"schema form": func(app *fiber.App) {
+			Typed(app, fiber.MethodPost, "/", func(_ fiber.Ctx, _ *validatedForm) (*Empty, error) { return &Empty{}, nil }, WithSchemaValidation())
+		},
+		"sse errors": func(app *fiber.App) {
+			TypedSSE(app, "/", map[string]any{"tick": orderStatus{}}, stream, WithErrors(302))
+		},
+		"sse status": func(app *fiber.App) {
+			TypedSSE(app, "/", map[string]any{"tick": orderStatus{}}, stream, WithStatus(201))
+		},
+		"sse no events": func(app *fiber.App) { TypedSSE(app, "/", map[string]any{}, stream) },
+		"sse errors from": func(app *fiber.App) {
+			TypedSSE(app, "/", map[string]any{"tick": orderStatus{}}, stream, WithErrorsFrom(nil))
+		},
+	} {
+		app := fiber.New()
+		require.Panics(t, func() { register(app) }, name)
+		require.Empty(t, app.GetRoutes(), name)
+	}
+}
+
+func Test_OpenAPI_TypedDoesNotNegotiateABodylessOnlyStatus(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	Typed(app, fiber.MethodDelete, "/", func(_ fiber.Ctx, _ *Empty) (*negotiatedPet, error) { return &negotiatedPet{}, nil },
+		WithStatus(fiber.StatusNoContent), WithProduces(fiber.MIMEApplicationJSON, fiber.MIMEApplicationXML))
+	Typed(app, fiber.MethodPut, "/", func(_ fiber.Ctx, _ *Empty) (*upserted, error) { return &upserted{}, nil },
+		WithStatus(fiber.StatusNoContent), WithProduces(fiber.MIMEApplicationJSON, fiber.MIMEApplicationXML))
+	apptest.Expect(t, app, apptest.Req(fiber.MethodDelete, "/", apptest.WithHeader(fiber.HeaderAccept, "text/html")), fiber.StatusNoContent)
+	apptest.Expect(t, app, apptest.Req(fiber.MethodPut, "/", apptest.WithHeader(fiber.HeaderAccept, "text/html")), fiber.StatusNotAcceptable) // a StatusCoder may pick a status with a body
+}
+
+func Test_OpenAPI_TypedNormalizesTheMethod(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	Typed(app, "get", "/users", func(_ fiber.Ctx, _ *plainBody) (*Empty, error) { return &Empty{}, nil })
+	apptest.Expect(t, app, "/users", fiber.StatusNoContent)
+	require.NotContains(t, modelOperation(t, modelSpec(t, app), "/users", "get"), "requestBody", "a GET has no body, however it is spelled")
+}

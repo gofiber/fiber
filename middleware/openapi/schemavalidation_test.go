@@ -394,3 +394,78 @@ func Test_OpenAPI_SchemaValidationRejectsWhatIsNestedTooDeeply(t *testing.T) {
 	errs := svErrors(t, app, rfJSONPost("/", nested(40)))
 	require.Equal(t, []FieldError{{Field: "child", In: "body", Rule: "anyOf", Detail: "must match at least one of the allowed schemas"}}, errs)
 }
+
+func Test_OpenAPI_SchemaCheckNullMeetsValueConstraints(t *testing.T) {
+	t.Parallel()
+	require.Equal(t, []string{"not"}, checkValue(t, map[string]any{"not": map[string]any{"type": "null"}}, `null`))
+	require.Equal(t, []string{"enum"}, checkValue(t, map[string]any{"enum": []any{"a"}}, `null`))
+	require.Equal(t, []string{"const"}, checkValue(t, map[string]any{"const": "x"}, `null`))
+	require.Empty(t, checkValue(t, map[string]any{"type": []any{"string", "null"}, "enum": []any{"a", nil}}, `null`))
+	require.Equal(t, []string{"type"}, checkValue(t, map[string]any{"type": []string{"string", "null"}}, `1`), "a []string type union")
+	require.Empty(t, checkValue(t, map[string]any{"type": []string{"string", "null"}}, `null`))
+}
+
+type svNullable struct {
+	Kind  *string  `json:"kind" validate:"omitempty,oneof=a b"`
+	Step  *float64 `json:"step,omitempty" openapi:"multipleOf:0.1"`
+	Price float64  `json:"price" validate:"min=0.1"`
+}
+
+func Test_OpenAPI_SchemaValidationOfNullablesAndDecimals(t *testing.T) {
+	t.Parallel()
+	app := fiber.New(fiber.Config{ErrorHandler: ProblemErrorHandler})
+	Typed(app, fiber.MethodPost, "/", func(_ fiber.Ctx, _ *svNullable) (*Empty, error) { return &Empty{}, nil }, WithSchemaValidation())
+	apptest.Expect(t, app, rfJSONPost("/", `{"kind":null,"price":0.1,"step":0.3}`), fiber.StatusNoContent) // the documented boundary passes
+	apptest.Expect(t, app, rfJSONPost("/", `{"kind":"a","price":1}`), fiber.StatusNoContent)
+	require.Equal(t, []FieldError{
+		{Field: "kind", In: "body", Rule: "enum", Param: "a,b,null", Detail: "must be one of: a, b, null"},
+		{Field: "price", In: "body", Rule: "minimum", Param: "1/10", Detail: "must be at least 1/10"},
+	}, svErrors(t, app, rfJSONPost("/", `{"kind":"c","price":0.09}`)))
+}
+
+func Test_OpenAPI_SchemaCheckUniqueItems(t *testing.T) {
+	t.Parallel()
+	unique := map[string]any{"type": "array", "uniqueItems": true}
+	require.Empty(t, checkValue(t, unique, `["1",1]`), "a string is not a number")
+	require.Empty(t, checkValue(t, unique, `[1,"1"]`))
+	require.Equal(t, []string{"uniqueItems"}, checkValue(t, unique, `[1,1.0]`))
+	require.Equal(t, []string{"uniqueItems"}, checkValue(t, unique, `[{"a":1,"b":[true,null]},{"b":[true,null],"a":1}]`))
+	items := make([]string, 20000)
+	for i := range items {
+		items[i] = fmt.Sprintf("%q", fmt.Sprint("item", i))
+	}
+	require.Empty(t, checkValue(t, unique, "["+strings.Join(items, ",")+"]"), "linear in the items")
+	require.False(t, jsonEqual("1", json.Number("1")))
+}
+
+func Test_OpenAPI_NullableKeepsNullAndConstSatisfiable(t *testing.T) {
+	t.Parallel()
+	d31 := newDialect("3.1.0")
+	require.Equal(t, map[string]any{"type": "null"}, d31.nullable(map[string]any{"type": "null"}), "no duplicate null")
+	constant := map[string]any{"type": "string", "const": "x"}
+	require.Equal(t, map[string]any{"anyOf": []any{constant, map[string]any{"type": "null"}}}, d31.nullable(constant))
+	require.Empty(t, checkValue(t, d31.nullable(constant), `null`))
+	require.Empty(t, checkValue(t, d31.nullable(constant), `"x"`))
+	d30 := newDialect("3.0.3")
+	wrapped := d30.nullable(constant)
+	require.Len(t, wrapped["anyOf"], 2)
+}
+
+func Test_OpenAPI_SchemaValidationAndStrictBodyKeepBodyReadRefusals(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	ok := func(_ fiber.Ctx, _ *plainBody) (*Empty, error) { return &Empty{}, nil }
+	Typed(app, fiber.MethodPost, "/schema", ok, WithSchemaValidation())
+	Typed(app, fiber.MethodPost, "/strict", ok, WithStrictBody())
+	Typed(app, fiber.MethodPost, "/plain", ok)
+	for _, path := range []string{"/schema", "/strict", "/plain"} {
+		req := rfJSONPost(path, `{"name":"a"}`)
+		req.Header.Set(fiber.HeaderContentEncoding, "x-unknown")
+		resp := apptest.Expect(t, app, req, fiber.StatusUnsupportedMediaType)
+		require.NotEmpty(t, resp.Header.Get(fiber.HeaderAcceptEncoding), path)
+	}
+	for _, path := range []string{"/schema", "/strict"} {
+		apptest.ExpectBody(t, app, rfJSONPost(path, `{"name":"a"} {"name":"b"}`), fiber.StatusBadRequest, "Bad request: data after the JSON body")
+		apptest.Expect(t, app, rfJSONPost(path, "{\"name\":\"a\"}\n \t"), fiber.StatusNoContent)
+	}
+}

@@ -1,12 +1,16 @@
 package openapi
 
 import (
+	"encoding/json"
+	"errors"
+	"io"
 	"reflect"
 	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/binder"
 	"github.com/gofiber/utils/v2"
 	utilsstrings "github.com/gofiber/utils/v2/strings"
 )
@@ -120,4 +124,37 @@ func (r *typedRequest[Req]) rejectUnknownQuery(c fiber.Ctx) error {
 		badRequest: fiber.NewError(fiber.StatusBadRequest, "Bad request: unknown query parameter "+strings.Join(names, ", ")),
 		Fields:     fields,
 	}
+}
+
+// errTrailingJSON is the 400 for a JSON body with data after its value.
+var errTrailingJSON = fiber.NewError(fiber.StatusBadRequest, "Bad request: data after the JSON body")
+
+// readJSONBody returns the body of a JSON request with its content codings undone, as the binder reads it: 415 for
+// another media type, and the status Ctx.Body answers a body it cannot read or decode with (415 for a coding it
+// does not undo, 501 for one it does not implement, 413 past BodyLimit), with the Accept-Encoding it sets, where
+// decoding the text Ctx.Body returns instead would make it a 400.
+func readJSONBody(c fiber.Ctx) ([]byte, error) {
+	contentType := utilsstrings.ToLower(utils.UnsafeString(c.Request().Header.ContentType()))
+	if binder.FilterFlags(utils.ParseVendorSpecificContentType(contentType)) != fiber.MIMEApplicationJSON {
+		return nil, fiber.ErrUnsupportedMediaType
+	}
+	before := c.Response().StatusCode()
+	body := c.Body()
+	if after := c.Response().StatusCode(); after != before &&
+		(after == fiber.StatusUnsupportedMediaType || after == fiber.StatusNotImplemented || after == fiber.StatusRequestEntityTooLarge) {
+		return nil, fiber.NewError(after)
+	}
+	return body, nil
+}
+
+// decodeOneJSON decodes the single JSON value a decoder reads into out, returning errTrailingJSON for anything but
+// white space after it.
+func decodeOneJSON(decoder *json.Decoder, out any) error {
+	if err := decoder.Decode(out); err != nil {
+		return err //nolint:wrapcheck // the caller classifies the decoder's own error
+	}
+	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
+		return errTrailingJSON
+	}
+	return nil
 }

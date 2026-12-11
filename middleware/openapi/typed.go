@@ -5,14 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"reflect"
 	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/gofiber/fiber/v3"
-	"github.com/gofiber/fiber/v3/binder"
 	"github.com/gofiber/fiber/v3/middleware/sse"
 	"github.com/gofiber/utils/v2"
 	utilsstrings "github.com/gofiber/utils/v2/strings"
@@ -67,6 +65,8 @@ func WithStatus(statuses ...int) TypedOption {
 		c.statuses = append(c.statuses, statuses...)
 	}
 }
+
+var statusCoderType = reflect.TypeFor[StatusCoder]()
 
 // StatusCoder is implemented by the response type of a typed route that picks its status per request, such as
 // 201 for a resource it created and 200 for one that existed: StatusCode returns it, or 0 for the default status
@@ -146,10 +146,13 @@ func WithResponseTransform[Res any](transform func(c fiber.Ctx, res *Res) error)
 //	openapi.Typed(app, fiber.MethodPost, "/users", createUser, openapi.WithStatus(fiber.StatusCreated)).
 //	    Summary("Create a user")
 func Typed[Req, Res any](router fiber.Router, method, path string, handler func(c fiber.Ctx, req *Req) (*Res, error), options ...TypedOption) *RouteDoc {
+	method = utilsstrings.ToUpper(method) // as the router registers it
 	cfg := typedConfig{}
 	for _, option := range options {
 		option(&cfg)
 	}
+	// Checked now: a route the call panics for is not left registered.
+	addErrors := docAddErrors(cfg.errors)
 	empty := reflect.TypeFor[Res]() == reflect.TypeFor[Empty]()
 	if len(cfg.statuses) == 0 {
 		cfg.statuses = []int{fiber.StatusOK}
@@ -167,7 +170,11 @@ func Typed[Req, Res any](router fiber.Router, method, path string, handler func(
 		bodyType = reflect.TypeFor[Res]()
 	}
 	encoders := newTypedEncoders(cfg.produces, bodyType)
-	negotiates := len(encoders) > 1 && !empty // a response without a body has nothing to negotiate
+	// A response that can never carry a body has nothing to negotiate: an Empty one, or one with only bodyless
+	// statuses that picks no other.
+	canHaveBody := !empty && (reflect.PointerTo(reflect.TypeFor[Res]()).Implements(statusCoderType) ||
+		slices.ContainsFunc(cfg.statuses, func(status int) bool { return !bodylessStatus(status) }))
+	negotiates := len(encoders) > 1 && canHaveBody
 	// Each encoder offers its media type and, when it differs, the Content-Type it sends: a range with a
 	// parameter, such as "application/json; charset=utf-8", only matches an offer that carries it.
 	offers := make([]string, 0, 2*len(encoders))
@@ -236,9 +243,7 @@ func Typed[Req, Res any](router fiber.Router, method, path string, handler func(
 		op.strictBody, op.strictQuery = request.binding.strict, request.strictQuery != nil
 		op.validatesSchema, op.validatesBody = request.schema != nil, request.schema != nil && request.schema.body != nil
 	})
-	if len(cfg.errors) > 0 {
-		doc.apply(docAddErrors(cfg.errors))
-	}
+	doc.apply(addErrors)
 	return doc
 }
 
@@ -547,6 +552,7 @@ func anyField(t reflect.Type, seen map[reflect.Type]bool, descend, match func(*r
 // tagged fields.
 type typedBinding struct {
 	body      *sourceView
+	root      reflect.Type // the request type, when it decodes its own JSON (json.Unmarshaler); nil otherwise
 	locations []locationView
 	strict    bool // the JSON body rejects unknown fields
 }
@@ -576,6 +582,14 @@ func newTypedBinding(t reflect.Type, method string) *typedBinding {
 	}
 	if !isBodylessMethod(method) {
 		binding.body = newSourceView(t, embedsBodyStruct, isBodyField)
+		if binding.body != nil {
+			if reflect.PointerTo(t).Implements(jsonUnmarshalerType) {
+				// Its own UnmarshalJSON decides which keys mean what, so the body is decoded into the type itself.
+				binding.root = t
+			} else {
+				binding.body.isolateNested()
+			}
+		}
 	}
 	return binding
 }
@@ -597,7 +611,22 @@ func (b *typedBinding) bind(c fiber.Ctx, req any) error {
 	bind := c.Bind().SkipValidation(true)
 	defer bind.SkipValidation(false)
 
-	if b.body != nil && len(c.Request().Body()) > 0 {
+	if b.body != nil && len(c.Request().Body()) > 0 && b.root != nil {
+		decoded := reflect.New(b.root)
+		if b.strict {
+			body, err := readJSONBody(c)
+			if err != nil {
+				return err
+			}
+			if err := decodeOneJSON(json.NewDecoder(bytes.NewReader(body)), decoded.Interface()); err != nil {
+				return typedBadRequest(err)
+			}
+		} else if err := bind.Body(decoded.Interface()); err != nil {
+			return typedBadRequest(err)
+		}
+		// Only the body's fields: a parameter field its UnmarshalJSON set is left to the parameter's source.
+		b.body.copyFieldsInto(dst, decoded.Elem())
+	} else if b.body != nil && len(c.Request().Body()) > 0 {
 		view := reflect.New(b.body.typ)
 		if b.strict {
 			if err := decodeStrictJSON(c, view.Interface()); err != nil {
@@ -698,6 +727,188 @@ func newSourceView(t reflect.Type, descend, keep func(*reflect.StructField) bool
 	return view
 }
 
+// copyFieldsInto copies the fields of the view's paths from src, a value of the request type, into dst, keeping a
+// value dst already holds.
+func (v *sourceView) copyFieldsInto(dst, src reflect.Value) {
+	for _, path := range v.paths {
+		value, ok := fieldAt(src, path)
+		if !ok || value.IsZero() {
+			continue
+		}
+		target, settable := settableField(dst, path)
+		if settable && target.IsZero() {
+			target.Set(value)
+		}
+	}
+}
+
+// fieldAt returns the field at path in v, or false through a nil pointer.
+func fieldAt(v reflect.Value, path []int) (reflect.Value, bool) {
+	for depth, index := range path {
+		if depth > 0 && v.Kind() == reflect.Pointer {
+			if v.IsNil() {
+				return reflect.Value{}, false
+			}
+			v = v.Elem()
+		}
+		v = v.Field(index)
+	}
+	return v, true
+}
+
+// isolateNested rebuilds the type of each body field that holds, at any depth, a struct with a field bound only
+// from a parameter, leaving that field out, so the body cannot set it inside a nested value either, as the body
+// schema leaves it out. A type that cannot be rebuilt (recursive, with an unexported embedded struct, or decoding
+// itself) is kept.
+func (v *sourceView) isolateNested() {
+	fields := make([]reflect.StructField, v.typ.NumField())
+	changed := false
+	for i := range fields {
+		fields[i] = v.typ.Field(i)
+		if rebuilt, ok := bodyValueType(fields[i].Type, map[reflect.Type]bool{}); ok {
+			fields[i].Type = rebuilt
+			changed = true
+		}
+	}
+	if changed {
+		v.typ = reflect.StructOf(fields)
+	}
+}
+
+// bodyValueType returns t with every struct it reaches rebuilt without the fields bound only from a parameter, and
+// true when that changed anything.
+func bodyValueType(t reflect.Type, seen map[reflect.Type]bool) (reflect.Type, bool) {
+	switch t.Kind() {
+	case reflect.Pointer:
+		if elem, ok := bodyValueType(t.Elem(), seen); ok {
+			return reflect.PointerTo(elem), true
+		}
+	case reflect.Slice:
+		if elem, ok := bodyValueType(t.Elem(), seen); ok {
+			return reflect.SliceOf(elem), true
+		}
+	case reflect.Array:
+		if elem, ok := bodyValueType(t.Elem(), seen); ok {
+			return reflect.ArrayOf(t.Len(), elem), true
+		}
+	case reflect.Map:
+		if elem, ok := bodyValueType(t.Elem(), seen); ok {
+			return reflect.MapOf(t.Key(), elem), true
+		}
+	case reflect.Struct:
+		return bodyStructType(t, seen)
+	default:
+	}
+	return t, false
+}
+
+func bodyStructType(t reflect.Type, seen map[reflect.Type]bool) (reflect.Type, bool) {
+	if seen[t] || t == timeType || implementsMarshaler(t, jsonUnmarshalerType) || implementsMarshaler(t, textUnmarshalerType) {
+		return t, false // a cycle cannot be rebuilt, and a type that decodes itself keeps its decoder
+	}
+	seen[t] = true
+	defer delete(seen, t)
+	fields := make([]reflect.StructField, 0, t.NumField())
+	changed := false
+	for i := range t.NumField() {
+		field := t.Field(i)
+		if !field.IsExported() {
+			if field.Anonymous {
+				return t, false // its promoted fields cannot be kept in a rebuilt struct
+			}
+			changed = true // encoding/json ignores it, so the rebuilt struct leaves it out
+			continue
+		}
+		if field.Tag.Get(tagJSON) != "-" && !isBodyField(&field) {
+			changed = true
+			continue
+		}
+		if rebuilt, ok := bodyValueType(field.Type, seen); ok {
+			field.Type = rebuilt
+			changed = true
+		}
+		fields = append(fields, reflect.StructField{Name: field.Name, Type: field.Type, Tag: field.Tag, Anonymous: field.Anonymous})
+	}
+	if !changed || !hasParamOnlyField(t, map[reflect.Type]bool{}) {
+		return t, false
+	}
+	return reflect.StructOf(fields), true
+}
+
+// hasParamOnlyField reports whether t reaches a struct field bound only from a parameter.
+func hasParamOnlyField(t reflect.Type, seen map[reflect.Type]bool) bool {
+	for t.Kind() == reflect.Pointer || t.Kind() == reflect.Slice || t.Kind() == reflect.Array || t.Kind() == reflect.Map {
+		t = t.Elem()
+	}
+	if t.Kind() != reflect.Struct || seen[t] || t == timeType {
+		return false
+	}
+	seen[t] = true
+	for i := range t.NumField() {
+		field := t.Field(i)
+		if !field.IsExported() {
+			continue
+		}
+		if field.Tag.Get(tagJSON) != "-" && !isBodyField(&field) {
+			return true
+		}
+		if hasParamOnlyField(field.Type, seen) {
+			return true
+		}
+	}
+	return false
+}
+
+// convertInto sets dst from src, a value of a type isolateNested rebuilt from dst's, field by field by name.
+func convertInto(dst, src reflect.Value) {
+	if src.Type() == dst.Type() {
+		dst.Set(src)
+		return
+	}
+	switch src.Kind() {
+	case reflect.Pointer:
+		if src.IsNil() {
+			return
+		}
+		target := reflect.New(dst.Type().Elem())
+		convertInto(target.Elem(), src.Elem())
+		dst.Set(target)
+	case reflect.Slice:
+		if src.IsNil() {
+			return
+		}
+		target := reflect.MakeSlice(dst.Type(), src.Len(), src.Len())
+		for i := range src.Len() {
+			convertInto(target.Index(i), src.Index(i))
+		}
+		dst.Set(target)
+	case reflect.Array:
+		for i := range src.Len() {
+			convertInto(dst.Index(i), src.Index(i))
+		}
+	case reflect.Map:
+		if src.IsNil() {
+			return
+		}
+		target := reflect.MakeMapWithSize(dst.Type(), src.Len())
+		iter := src.MapRange()
+		for iter.Next() {
+			elem := reflect.New(dst.Type().Elem()).Elem()
+			convertInto(elem, iter.Value())
+			target.SetMapIndex(iter.Key(), elem)
+		}
+		dst.Set(target)
+	case reflect.Struct:
+		for i := range src.NumField() {
+			if field := dst.FieldByName(src.Type().Field(i).Name); field.IsValid() && field.CanSet() {
+				convertInto(field, src.Field(i))
+			}
+		}
+	default:
+		dst.Set(src)
+	}
+}
+
 // copyInto copies the fields a source set in view into dst. A value already set, by the body or an earlier
 // source, is kept; an embedded struct held by a nil pointer is allocated when one of its fields is set.
 func (v *sourceView) copyInto(dst, view reflect.Value) {
@@ -708,7 +919,7 @@ func (v *sourceView) copyInto(dst, view reflect.Value) {
 		}
 		target, ok := settableField(dst, path)
 		if ok && target.IsZero() {
-			target.Set(value)
+			convertInto(target, value)
 		}
 	}
 }
@@ -734,13 +945,13 @@ func settableField(v reflect.Value, path []int) (reflect.Value, bool) {
 // decodeStrictJSON decodes the JSON body of a strict typed route into out, rejecting a field out does not have and
 // data after the JSON value with 400, and a body that is not JSON with 415.
 func decodeStrictJSON(c fiber.Ctx, out any) error {
-	contentType := utilsstrings.ToLower(utils.UnsafeString(c.Request().Header.ContentType()))
-	if binder.FilterFlags(utils.ParseVendorSpecificContentType(contentType)) != fiber.MIMEApplicationJSON {
-		return fiber.ErrUnsupportedMediaType
+	body, err := readJSONBody(c)
+	if err != nil {
+		return err
 	}
-	decoder := json.NewDecoder(bytes.NewReader(c.Body()))
+	decoder := json.NewDecoder(bytes.NewReader(body))
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(out); err != nil {
+	if err := decodeOneJSON(decoder, out); err != nil {
 		if quoted, unknown := strings.CutPrefix(err.Error(), "json: unknown field "); unknown {
 			name, unquoteErr := strconv.Unquote(quoted)
 			if unquoteErr != nil {
@@ -753,9 +964,6 @@ func decodeStrictJSON(c fiber.Ctx, out any) error {
 			}
 		}
 		return typedBadRequest(err)
-	}
-	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
-		return fiber.NewError(fiber.StatusBadRequest, "Bad request: data after the JSON body")
 	}
 	return nil
 }
