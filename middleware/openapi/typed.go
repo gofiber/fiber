@@ -620,7 +620,15 @@ func (b *typedBinding) bind(c fiber.Ctx, req any) (map[string]bool, error) {
 	bind := c.Bind().SkipValidation(true)
 	defer bind.SkipValidation(false)
 
-	if b.body != nil && len(c.Request().Body()) > 0 && b.root != nil {
+	hasBody := false
+	if b.body != nil {
+		present, err := hasRequestBody(c)
+		if err != nil {
+			return nil, err
+		}
+		hasBody = present
+	}
+	if hasBody && b.root != nil {
 		decoded := reflect.New(b.root)
 		if b.strict {
 			body, err := readJSONBody(c)
@@ -636,7 +644,7 @@ func (b *typedBinding) bind(c fiber.Ctx, req any) (map[string]bool, error) {
 		// Only the body's fields: a parameter field its UnmarshalJSON set is left to the parameter's source.
 		fromBody = map[string]bool{}
 		b.body.copyFieldsInto(dst, decoded.Elem(), fromBody)
-	} else if b.body != nil && len(c.Request().Body()) > 0 {
+	} else if hasBody {
 		view := reflect.New(b.body.typ)
 		if b.strict {
 			if err := decodeStrictJSON(c, view.Interface()); err != nil {
@@ -1157,13 +1165,34 @@ func readJSONBody(c fiber.Ctx) ([]byte, error) {
 	if binder.FilterFlags(utils.ParseVendorSpecificContentType(contentType)) != fiber.MIMEApplicationJSON {
 		return nil, fiber.ErrUnsupportedMediaType
 	}
-	before := c.Response().StatusCode()
+	return readBody(c)
+}
+
+// readBody reads the request body through Ctx.Body, which undoes its content codings and holds a streamed body to
+// BodyLimit, and returns its refusal as an error: 415 for a coding it does not support, 501 for one it does not
+// implement, 413 for a body over the limit. Ctx.Body answers a refusal by setting the status (and Accept-Encoding);
+// the status is set to a sentinel first so that one an earlier handler set cannot hide it, and restored after.
+func readBody(c fiber.Ctx) ([]byte, error) {
+	prior := c.Response().StatusCode()
+	c.Response().SetStatusCode(fiber.StatusOK)
 	body := c.Body()
-	if after := c.Response().StatusCode(); after != before &&
-		(after == fiber.StatusUnsupportedMediaType || after == fiber.StatusNotImplemented || after == fiber.StatusRequestEntityTooLarge) {
-		return nil, fiber.NewError(after)
+	switch status := c.Response().StatusCode(); status {
+	case fiber.StatusUnsupportedMediaType, fiber.StatusNotImplemented, fiber.StatusRequestEntityTooLarge:
+		return nil, fiber.NewError(status)
+	default:
+		c.Response().SetStatusCode(prior)
+		return body, nil
 	}
-	return body, nil
+}
+
+// hasRequestBody reports whether the request carries a body. A streamed body is read through readBody, so that
+// BodyLimit applies before anything else drains it; fasthttp's own read of a stream has no limit.
+func hasRequestBody(c fiber.Ctx) (bool, error) {
+	if !c.Request().IsBodyStream() {
+		return len(c.Request().Body()) > 0, nil
+	}
+	body, err := readBody(c)
+	return len(body) > 0, err
 }
 
 // decodeOneJSON decodes the single JSON value a decoder reads into out, returning errTrailingJSON for anything but

@@ -268,7 +268,11 @@ func scalarParam(raw, typeName string) any {
 // checkBody checks a JSON body against its schema, answering 415 for a body of another media type.
 func (rs *requestSchema) checkBody(c fiber.Ctx, state *checkState) error {
 	state.in = locationBody
-	if len(c.Request().Body()) == 0 {
+	present, err := hasRequestBody(c)
+	if err != nil {
+		return err
+	}
+	if !present {
 		if rs.bodyRequired {
 			state.fail("", schemaKeyRequired, "", "a body is required")
 		}

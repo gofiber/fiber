@@ -527,6 +527,38 @@ func Test_OpenAPI_SchemaValidationAndStrictBodyKeepBodyReadRefusals(t *testing.T
 	}
 }
 
+func Test_OpenAPI_TypedBodyReadsRefuseWhateverStatusCameBefore(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	// An earlier handler that sets 415 itself must not hide the refusal of the body's coding.
+	app.Use(func(c fiber.Ctx) error { c.Status(fiber.StatusUnsupportedMediaType); return c.Next() })
+	ok := func(_ fiber.Ctx, _ *plainBody) (*Empty, error) { return &Empty{}, nil }
+	Typed(app, fiber.MethodPost, "/schema", ok, WithSchemaValidation())
+	Typed(app, fiber.MethodPost, "/strict", ok, WithStrictBody())
+	for _, path := range []string{"/schema", "/strict"} {
+		req := rfJSONPost(path, `{"name":"a"}`)
+		req.Header.Set(fiber.HeaderContentEncoding, "x-unknown")
+		resp := apptest.Expect(t, app, req, fiber.StatusUnsupportedMediaType)
+		require.NotEmpty(t, resp.Header.Get(fiber.HeaderAcceptEncoding), path)
+		apptest.Expect(t, app, rfJSONPost(path, `{"name":"a"}`), fiber.StatusNoContent)
+	}
+}
+
+func Test_OpenAPI_TypedStreamedBodyKeepsTheBodyLimit(t *testing.T) {
+	t.Parallel()
+	app := fiber.New(fiber.Config{StreamRequestBody: true, BodyLimit: 64})
+	ok := func(_ fiber.Ctx, _ *plainBody) (*Empty, error) { return &Empty{}, nil }
+	Typed(app, fiber.MethodPost, "/schema", ok, WithSchemaValidation())
+	Typed(app, fiber.MethodPost, "/strict", ok, WithStrictBody())
+	Typed(app, fiber.MethodPost, "/plain", ok)
+	small := `{"name":"a"}`
+	large := `{"name":"` + strings.Repeat("a", 4096) + `"}`
+	for _, path := range []string{"/schema", "/strict", "/plain"} {
+		apptest.Expect(t, app, rfJSONPost(path, small), fiber.StatusNoContent)
+		apptest.Expect(t, app, rfJSONPost(path, large), fiber.StatusRequestEntityTooLarge)
+	}
+}
+
 type svParams struct {
 	Filter map[string]string `query:"filter,required"`
 	Sort   string            `query:",required" validate:"oneof=name age"`
