@@ -345,7 +345,9 @@ func Test_App_Benchmark_HandlerOnlyDropsConnectionWrites(t *testing.T) {
 		require.NoError(t, c.do())
 	}
 	runtime.ReadMemStats(&after)
-	require.Less(t, (after.TotalAlloc-before.TotalAlloc)/runs, uint64(len(hint)), "bytes allocated per run")
+	perRun := (after.TotalAlloc - before.TotalAlloc) / runs
+	t.Logf("%d bytes allocated per run", perRun)
+	require.Less(t, perRun, uint64(len(hint)), "bytes allocated per run")
 }
 
 // Both modes run an app's custom context.
