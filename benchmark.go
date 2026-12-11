@@ -9,7 +9,10 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"runtime"
 	"sync"
+	"sync/atomic"
+	"testing"
 
 	"github.com/valyala/fasthttp"
 	"github.com/valyala/fasthttp/fasthttputil"
@@ -30,6 +33,52 @@ type BenchmarkConfig struct {
 	//
 	// Default: false
 	Parallel bool
+}
+
+// Benchmark measures req through the app once per iteration of b and returns the
+// response to the last iteration, read back as Test returns one. Call it once in a
+// benchmark function, and use b.Run to measure several requests:
+//
+//	func BenchmarkHello(b *testing.B) {
+//		app := fiber.New()
+//		app.Get("/", func(c fiber.Ctx) error { return c.SendString("Hello, World!") })
+//		app.Benchmark(b, httptest.NewRequest(fiber.MethodGet, "/", nil))
+//	}
+//
+// The request is prepared as Test prepares it and sent over a kept-alive in-memory
+// connection, so every iteration takes the whole server path: fasthttp parses the
+// request, the app routes it and runs its handlers, and the response is written and
+// read back. With BenchmarkConfig.HandlerOnly a copy of the parsed request goes
+// straight to the app's handler on a reused request context instead, which leaves
+// parsing and writing out. BenchmarkConfig.Parallel runs the iterations with
+// b.RunParallel. Setup and teardown stay off the timer, allocations are reported,
+// and neither the OnListen hooks nor the startup message run. A request that fails,
+// such as one the app answers by closing the connection, stops the benchmark with
+// b.Fatal.
+func (app *App) Benchmark(b *testing.B, req *http.Request, config ...BenchmarkConfig) *http.Response {
+	b.Helper()
+	cfg := BenchmarkConfig{}
+	if len(config) > 0 {
+		cfg = config[0]
+	}
+	r, err := app.newBenchRun(req, cfg)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer r.stop()
+
+	b.ReportAllocs()
+	var last benchClient
+	if cfg.Parallel {
+		last = r.loopParallel(b)
+	} else {
+		last = r.loop(b)
+	}
+	resp, err := r.response(last)
+	if err != nil {
+		b.Fatal(err)
+	}
+	return resp
 }
 
 // errBenchNoResponse reports a connection the app closed before it answered.
@@ -74,7 +123,7 @@ type benchRun struct {
 func (app *App) newBenchRun(req *http.Request, cfg BenchmarkConfig) (*benchRun, error) {
 	dump, err := testRequestDump(req)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("benchmark: %w", err)
 	}
 	r := &benchRun{
 		app:      app,
@@ -175,12 +224,97 @@ func (r *benchRun) ctxClient() *ctxClient {
 	return c
 }
 
+// loop runs one client through every iteration of b.
+func (r *benchRun) loop(b *testing.B) benchClient {
+	b.Helper()
+	c, err := r.client()
+	if err != nil {
+		b.Fatal(err)
+	}
+	for b.Loop() {
+		if err := c.do(); err != nil {
+			b.Fatal(err)
+		}
+	}
+	return c
+}
+
+// loopParallel runs the iterations of b with b.RunParallel, each goroutine on its own
+// client. The clients for GOMAXPROCS goroutines are made before the timer starts; a
+// goroutine past them, as b.SetParallelism starts, makes its own. It returns a client
+// that ran.
+func (r *benchRun) loopParallel(b *testing.B) benchClient {
+	b.Helper()
+	clients := make([]benchClient, runtime.GOMAXPROCS(0))
+	for i := range clients {
+		c, err := r.client()
+		if err != nil {
+			b.Fatal(err)
+		}
+		clients[i] = c
+	}
+
+	var (
+		next   atomic.Int64
+		failed atomic.Bool
+		mu     sync.Mutex
+		first  error
+	)
+	fail := func(err error) {
+		mu.Lock()
+		if first == nil {
+			first = err
+		}
+		mu.Unlock()
+		failed.Store(true)
+	}
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		var c benchClient
+		if i := int(next.Add(1) - 1); i < len(clients) {
+			c = clients[i]
+		} else {
+			var err error
+			if c, err = r.client(); err != nil {
+				fail(err)
+				return
+			}
+		}
+		for pb.Next() {
+			if failed.Load() {
+				return // another goroutine failed; the benchmark stops with its error
+			}
+			if err := c.do(); err != nil {
+				fail(err)
+				return
+			}
+		}
+	})
+	b.StopTimer()
+	if first != nil {
+		b.Fatal(first)
+	}
+	return r.ranClient()
+}
+
+// ranClient returns the first client that has a response, or nil when none has one.
+func (r *benchRun) ranClient() benchClient {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, c := range r.clients {
+		if c.last() != nil {
+			return c
+		}
+	}
+	return nil
+}
+
 // response returns the last response c read, as Test returns one.
 func (r *benchRun) response(c benchClient) (*http.Response, error) {
-	resp := c.last()
-	if resp == nil {
+	if c == nil || c.last() == nil {
 		return nil, errBenchNoResponse
 	}
+	resp := c.last()
 	if resp.Header.ContentLength() == -1 && !resp.IsBodyStream() {
 		// A body read off a chunked response is written chunked again, as it arrived.
 		resp.SetBodyStream(bytes.NewReader(bytes.Clone(resp.Body())), -1)

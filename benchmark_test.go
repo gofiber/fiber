@@ -292,3 +292,109 @@ func Test_App_Benchmark_CustomCtx(t *testing.T) {
 		})
 	}
 }
+
+// benchmarkResult runs app.Benchmark on a request newReq builds under testing.Benchmark,
+// as go test -bench runs a benchmark function, and returns the result with the response
+// the last run returned. A positive parallelism is set with b.SetParallelism first.
+func benchmarkResult(app *App, newReq func() *http.Request, cfg BenchmarkConfig, parallelism int) (testing.BenchmarkResult, *http.Response) {
+	var resp *http.Response
+	res := testing.Benchmark(func(b *testing.B) { //nolint:thelper // the literal is the benchmark function itself, not a helper
+		if parallelism > 0 {
+			b.SetParallelism(parallelism)
+		}
+		resp = app.Benchmark(b, newReq(), cfg)
+	})
+	return res, resp
+}
+
+// Benchmark runs either mode, sequentially or in parallel, and returns the response to
+// the last iteration.
+func Test_App_Benchmark_Runs(t *testing.T) {
+	t.Parallel()
+	for _, mode := range benchModes {
+		for _, parallel := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/parallel=%t", mode.name, parallel), func(t *testing.T) {
+				t.Parallel()
+				var calls atomic.Int64
+				app := New()
+				app.Get("/", func(c Ctx) error {
+					calls.Add(1)
+					return c.SendString("ok")
+				})
+				cfg := mode.config
+				cfg.Parallel = parallel
+				res, resp := benchmarkResult(app, func() *http.Request { return apptest.Req(MethodGet, "/") }, cfg, 0)
+				require.Positive(t, res.N)
+				require.Equal(t, StatusOK, resp.StatusCode)
+				require.Equal(t, "ok", apptest.Body(t, resp))
+				if parallel {
+					require.GreaterOrEqual(t, calls.Load(), int64(res.N))
+				} else {
+					require.Equal(t, int64(res.N), calls.Load())
+				}
+			})
+		}
+	}
+}
+
+// A benchmark whose request fails stops with the failure and leaves the app usable.
+func Test_App_Benchmark_FailsOnError(t *testing.T) {
+	t.Parallel()
+	drop := func() *http.Request { return apptest.Req(MethodGet, "/drop") }
+	for _, tc := range []struct {
+		req    func() *http.Request
+		name   string
+		config BenchmarkConfig
+	}{
+		{name: "no response", req: drop},
+		{name: "no response in parallel", req: drop, config: BenchmarkConfig{Parallel: true}},
+		{name: "unreadable body", req: func() *http.Request { return httptest.NewRequest(MethodPost, "/", errorReader(0)) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := New()
+			app.Get("/drop", func(c Ctx) error { return c.Drop() })
+			app.Get("/", func(c Ctx) error { return c.SendString("ok") })
+			res, _ := benchmarkResult(app, tc.req, tc.config, 0)
+			require.Zero(t, res.N)
+			apptest.ExpectBody(t, app, "/", StatusOK, "ok")
+		})
+	}
+}
+
+// A parallel benchmark that runs more goroutines than it made clients for up front
+// gives each one its own client.
+func Test_App_Benchmark_SetParallelism(t *testing.T) {
+	t.Parallel()
+	for _, mode := range benchModes {
+		t.Run(mode.name, func(t *testing.T) {
+			t.Parallel()
+			app := New()
+			app.Get("/", func(c Ctx) error { return c.SendString("ok") })
+			cfg := mode.config
+			cfg.Parallel = true
+			res, resp := benchmarkResult(app, func() *http.Request { return apptest.Req(MethodGet, "/") }, cfg, 4)
+			require.Positive(t, res.N)
+			require.Equal(t, StatusOK, resp.StatusCode)
+		})
+	}
+}
+
+// benchHelloApp returns the app the Benchmark_App_Benchmark benchmarks measure.
+func benchHelloApp() *App {
+	app := New()
+	app.Get("/", func(c Ctx) error { return c.SendString("Hello, World!") })
+	return app
+}
+
+func Benchmark_App_Benchmark(b *testing.B) {
+	benchHelloApp().Benchmark(b, apptest.Req(MethodGet, "/"))
+}
+
+func Benchmark_App_Benchmark_HandlerOnly(b *testing.B) {
+	benchHelloApp().Benchmark(b, apptest.Req(MethodGet, "/"), BenchmarkConfig{HandlerOnly: true})
+}
+
+func Benchmark_App_Benchmark_Parallel(b *testing.B) {
+	benchHelloApp().Benchmark(b, apptest.Req(MethodGet, "/"), BenchmarkConfig{Parallel: true})
+}
