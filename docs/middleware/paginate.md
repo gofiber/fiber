@@ -198,7 +198,7 @@ A page links to:
 - `first` and `prev` unless it is the first page.
 - `next` when the total says a later page exists or, without a total, when the handler set `HasMore`. A page with neither has no `next` link, so a client or crawler that follows `next` links stops.
 - `last` when the total is known and the page is not the last one. With a positive offset, `last` is the offset that following `next` links from the page ends on: `/items?offset=25&limit=10` with 95 items links to offset `85`.
-- With a cursor, `first` is the URL without one, `next` needs `SetNextCursor`, `prev` needs `SetPreviousCursor` and a `PreviousCursorKey`, and there is no `last`.
+- With a cursor, `first` is the URL without one, with `page=1` when `DefaultPage` is above 1, and every page but the first has it, also one at a page or offset the request named before the handler set a cursor. `next` needs `SetNextCursor`, `prev` needs `SetPreviousCursor` and a `PreviousCursorKey`, and there is no `last`.
 
 The link targets are built from the path and query of the request's target, as the client sent it, and name no scheme or host: they are references relative to the request's URL, which RFC 8288 Section 3.1 has recipients resolve against it, so they lead to the same origin whatever the request line held. An absolute-form target such as `http://evil.example/items` gives `/items`, and a path that starts with two slashes, which a client would read as a host, is written with a leading `/.`: `//evil.example/items` gives `/.//evil.example/items`, which resolves to that path on this origin. `RequestLinks(c)` returns the same links for a response body.
 

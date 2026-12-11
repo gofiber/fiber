@@ -473,3 +473,55 @@ func Test_requestPath(t *testing.T) {
 		})
 	}
 }
+
+// Test_PageInfoLinksCursorFirst covers the first link of a page in cursor
+// mode: every page but the first has one, also a page or offset the request
+// named before the handler set a cursor, and it selects page 1 when the
+// default page would skip the beginning.
+func Test_PageInfoLinksCursorFirst(t *testing.T) {
+	t.Parallel()
+	defaults, laterDefault := configDefault(), configDefault(Config{DefaultPage: 2})
+	for _, tc := range []struct {
+		config     *Config
+		name, base string
+		want       Links
+		pageInfo   PageInfo
+	}{
+		{
+			&defaults, "later page", "/items?page=3&limit=10",
+			Links{First: "/items?limit=10", Next: "/items?cursor=def&limit=10"},
+			PageInfo{Page: 3, Limit: 10, HasMore: true, NextCursor: "def"},
+		},
+		{
+			&defaults, "offset", "/items?offset=20&limit=10",
+			Links{First: "/items?limit=10", Next: "/items?cursor=def&limit=10"},
+			PageInfo{Page: 1, Offset: 20, Limit: 10, HasMore: true, NextCursor: "def"},
+		},
+		{
+			&defaults, "first page", "/items?limit=10",
+			Links{Next: "/items?cursor=def&limit=10"},
+			PageInfo{Page: 1, Limit: 10, HasMore: true, NextCursor: "def"},
+		},
+		{
+			&laterDefault, "cursor request, default page 2", "/items?cursor=abc",
+			Links{First: "/items?limit=10&page=1"},
+			PageInfo{Cursor: "abc", Limit: 10},
+		},
+		{
+			&laterDefault, "default page 2", "/items",
+			Links{First: "/items?limit=10&page=1", Next: "/items?cursor=def&limit=10"},
+			PageInfo{Page: 2, Limit: 10, HasMore: true, NextCursor: "def"},
+		},
+		{
+			&laterDefault, "page 1, default page 2", "/items?page=1",
+			Links{Next: "/items?cursor=def&limit=10"},
+			PageInfo{Page: 1, Limit: 10, HasMore: true, NextCursor: "def"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tc.pageInfo.config = tc.config
+			require.Equal(t, tc.want, tc.pageInfo.Links(tc.base))
+		})
+	}
+}

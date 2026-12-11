@@ -187,8 +187,16 @@ func (p *PageInfo) cursorMode() bool {
 // cursorLinks returns the links of a page in cursor mode.
 func (p *PageInfo) cursorLinks(baseURL string, cfg *Config) Links {
 	var links Links
-	if p.Cursor != "" {
-		links.First = buildPaginationURL(baseURL, p.cursorStaleKeys(), cfg.LimitKey, utils.FormatInt(int64(p.Limit)))
+	// Every page but the first links to it: one a cursor led to, and one at a
+	// page or offset the request named before the handler set a cursor.
+	if p.Cursor != "" || p.Page > 1 || p.Offset > 0 {
+		limit := utils.FormatInt(int64(p.Limit))
+		if cfg.DefaultPage > 1 {
+			// Without a page, the request would start at the default one.
+			links.First = buildPaginationURL(baseURL, p.cursorStaleKeys(), cfg.PageKey, "1", cfg.LimitKey, limit)
+		} else {
+			links.First = buildPaginationURL(baseURL, p.cursorStaleKeys(), cfg.LimitKey, limit)
+		}
 	}
 	links.Prev = p.PreviousCursorURL(baseURL)
 	// A next link with an empty cursor would lead back to the first page.
