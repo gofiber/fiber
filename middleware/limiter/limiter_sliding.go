@@ -111,9 +111,13 @@ func (SlidingWindow) New(cfg *Config) fiber.Handler {
 			}
 			err = cfg.reject(c, retryAfter)
 			if recount && !cfg.skipsHit(c, err) {
-				if countErr := countSliding(reqCtx, cfg, manager, mu, key, windowExpiresAt, windowSec); countErr != nil {
+				// The refusal counts after all, so the wait it answered with is read off the
+				// entry with the hit in it, not the one it was first taken out of.
+				recounted, countErr := countSliding(reqCtx, cfg, manager, mu, key, windowExpiresAt, windowSec, maxRequests)
+				if countErr != nil {
 					return countErr
 				}
+				cfg.setRetryAfterHeader(c, recounted)
 			}
 			return err
 		}
@@ -164,12 +168,13 @@ func (SlidingWindow) New(cfg *Config) fiber.Handler {
 }
 
 // countSliding counts the hit of a refusal whose response no skip option skips, in the window it was taken in.
-func countSliding(ctx context.Context, cfg *Config, m *manager, mu *sync.Mutex, key string, windowExpiresAt, windowSec uint64) error {
+// It returns the wait after which the client is admitted again, read off the entry as the recount leaves it.
+func countSliding(ctx context.Context, cfg *Config, m *manager, mu *sync.Mutex, key string, windowExpiresAt, windowSec uint64, maxRequests int) (uint64, error) {
 	mu.Lock()
 	defer mu.Unlock()
 	e, err := m.get(ctx, key)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	// Read the time under the lock: another request may have rotated the entry since the refusal.
 	ts := cfg.currentSecond()
@@ -177,10 +182,11 @@ func countSliding(ctx context.Context, cfg *Config, m *manager, mu *sync.Mutex, 
 	if counter := e.hitBucket(windowExpiresAt, ts, windowSec); counter != nil {
 		*counter++
 	}
+	retryAfter := e.retryAfter(ts, windowSec, maxRequests)
 	if err := m.set(ctx, key, e, ttlDuration(resetInSec, windowSec)); err != nil {
-		return errPersist(err)
+		return 0, errPersist(err)
 	}
-	return nil
+	return retryAfter, nil
 }
 
 func (e *item) rotateSliding(ts, windowSec uint64) uint64 {

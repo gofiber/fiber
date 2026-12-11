@@ -1033,6 +1033,60 @@ func Test_Limiter_Sliding_RetryAfter(t *testing.T) {
 	}
 }
 
+// A recounted custom refusal leaves its hit in the entry, so the sliding window's Retry-After
+// is read off the entry with the hit in it, not the one the refusal was first taken out of.
+// With a limit of two in ten seconds, two handler responses fill the window and the recounted
+// refusal makes three: the client is admitted again after 17 seconds, not 15.
+func Test_Limiter_Sliding_RetryAfter_RecountedCustomRefusal(t *testing.T) {
+	t.Parallel()
+	const window = 10 * time.Second
+	for _, tc := range []struct {
+		name           string
+		handlerStatus  int
+		refusalStatus  int
+		skipSuccessful bool
+		skipFailed     bool
+	}{
+		{name: "SkipSuccessfulRequests, 503 refusal", handlerStatus: fiber.StatusInternalServerError, refusalStatus: fiber.StatusServiceUnavailable, skipSuccessful: true},
+		{name: "SkipFailedRequests, 200 refusal", handlerStatus: fiber.StatusOK, refusalStatus: fiber.StatusOK, skipFailed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			refuse := func() (*fiber.App, *clocktest.Clock, time.Duration) {
+				clock := clocktest.NewClock(time.Unix(1_700_000_000, 0))
+				cfg := &Config{
+					Max: 2, Expiration: window, LimiterMiddleware: SlidingWindow{}, clock: clock.Now,
+					SkipSuccessfulRequests: tc.skipSuccessful, SkipFailedRequests: tc.skipFailed,
+					LimitReached: func(c fiber.Ctx) error {
+						return c.Status(tc.refusalStatus).SendString("refused")
+					},
+					Storage: &expiringStorage{Memory: storagetest.New(), clock: clock, expires: map[string]time.Time{}},
+				}
+				app := fiber.New()
+				app.Use(New(*cfg))
+				app.Get("/*", func(c fiber.Ctx) error { return c.Status(tc.handlerStatus).SendString("ok") })
+				var resp *http.Response
+				for range 3 {
+					resp = apptest.Do(t, app, "/")
+				}
+				require.Equal(t, tc.refusalStatus, resp.StatusCode)
+				return app, clock, limiterTestRetryAfter(t, resp)
+			}
+
+			app, clock, retryAfter := refuse()
+			clock.Add(retryAfter)
+			apptest.ExpectBody(t, app, "/", tc.handlerStatus, "ok")
+
+			// A second sooner the client is still refused, so the wait is no longer than it has to be.
+			app, clock, _ = refuse()
+			clock.Add(retryAfter - time.Second)
+			apptest.ExpectBody(t, app, "/", tc.refusalStatus, "refused")
+
+			require.Equal(t, 17*time.Second, retryAfter)
+		})
+	}
+}
+
 func Test_Limiter_Sliding_Window_SkipFailedRequests_DecrementsPreviousWindow(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
