@@ -23,6 +23,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/storagetest"
 	"github.com/gofiber/fiber/v3/middleware/adaptor"
 	"github.com/gofiber/fiber/v3/middleware/cors"
+	recoverer "github.com/gofiber/fiber/v3/middleware/recover"
 	"github.com/gofiber/fiber/v3/middleware/requestid"
 	"github.com/valyala/fasthttp"
 
@@ -287,11 +288,14 @@ func Test_Idempotency(t *testing.T) {
 		return c.SendString(strconv.Itoa(nextCount()))
 	})
 
-	doReq := func(method, route, idempotencyKey string) string {
+	doReqStatus := func(method, route, idempotencyKey string) (int, string) {
 		req := apptest.Req(method, route, apptest.WithHeaderIf("X-Idempotency-Key", idempotencyKey))
 		resp := apptest.Do(t, app, req, fiber.TestConfig{Timeout: 15 * time.Second, FailOnTimeout: true})
-		body := apptest.Body(t, resp)
-		require.Equal(t, fiber.StatusOK, resp.StatusCode, body)
+		return resp.StatusCode, apptest.Body(t, resp)
+	}
+	doReq := func(method, route, idempotencyKey string) string {
+		status, body := doReqStatus(method, route, idempotencyKey)
+		require.Equal(t, fiber.StatusOK, status, body)
 		return body
 	}
 
@@ -314,15 +318,27 @@ func Test_Idempotency(t *testing.T) {
 	require.Equal(t, "10", doReq(fiber.MethodPost, "/", validKey))
 	require.Equal(t, "10", doReq(fiber.MethodPost, "/", validKey))
 
-	// Test raciness
+	// Test raciness: of 100 requests sent at once with one key, one runs the handler and the others are
+	// refused with 409 while it runs; the next request gets the stored response.
 	{
 		var wg sync.WaitGroup
+		var served, refused atomic.Int32
 		for range 100 {
 			wg.Go(func() {
-				assert.Equal(t, "11", doReq(fiber.MethodPost, "/slow", "22222222-2222-2222-2222-222222222222"))
+				status, body := doReqStatus(fiber.MethodPost, "/slow", "22222222-2222-2222-2222-222222222222")
+				switch {
+				case status == fiber.StatusOK && body == "11":
+					served.Add(1)
+				case status == fiber.StatusConflict:
+					refused.Add(1)
+				default:
+					assert.Failf(t, "unexpected answer", "%d %q", status, body)
+				}
 			})
 		}
 		wg.Wait()
+		require.Equal(t, int32(1), served.Load())
+		require.Equal(t, int32(99), refused.Load())
 		require.Equal(t, "11", doReq(fiber.MethodPost, "/slow", "22222222-2222-2222-2222-222222222222"))
 	}
 	time.Sleep(3 * lifetime)
@@ -400,7 +416,7 @@ func Benchmark_scopedKey(b *testing.B) {
 func Test_configDefault_defaults(t *testing.T) {
 	t.Parallel()
 	cfg := configDefault()
-	require.NotNil(t, cfg.Lock)
+	require.IsType(t, &ConflictLock{}, cfg.Lock)
 	require.NotNil(t, cfg.Storage)
 	require.Equal(t, ConfigDefault.Lifetime, cfg.Lifetime)
 	require.Equal(t, fiber.HeaderIdempotencyKey, cfg.KeyHeader)
@@ -1199,8 +1215,112 @@ func Test_MemoryLock_WaiterCap(t *testing.T) {
 	app := fiber.New()
 	app.Use(New(Config{Lock: &stubLock{lockErr: ErrTooManyWaiters}, Storage: &storagetest.Memory{}}))
 	app.Post("/", func(c fiber.Ctx) error { return c.SendString("ok") })
-	resp, _ := idempotencyTestPost(t, app, "/", validKey)
+	resp, body := idempotencyTestPost(t, app, "/", validKey)
 	require.Equal(t, fiber.StatusConflict, resp.StatusCode)
+	require.Equal(t, ErrTooManyWaiters.Message, body, "a status the lock chose reads as the lock wrote it")
+}
+
+// postAsync sends a POST / carrying key through app from another goroutine and returns the channel its
+// response arrives on, for a test that has to send a second request while the first one runs.
+func postAsync(t *testing.T, app *fiber.App, key string) <-chan *http.Response {
+	t.Helper()
+	answered := make(chan *http.Response, 1)
+	go func() {
+		req := apptest.Req(fiber.MethodPost, "/", apptest.WithHeader(ConfigDefault.KeyHeader, key))
+		resp, err := app.Test(req, fiber.TestConfig{Timeout: 10 * time.Second, FailOnTimeout: true})
+		assert.NoError(t, err)
+		answered <- resp
+	}()
+	return answered
+}
+
+// blockingHandler is a handler that, on its first call, signals entered and waits for release; it counts
+// its calls in calls.
+func blockingHandler(entered, release chan struct{}, calls *atomic.Int32) fiber.Handler {
+	return func(c fiber.Ctx) error {
+		if calls.Add(1) == 1 {
+			close(entered)
+			<-release
+		}
+		return c.SendString("done")
+	}
+}
+
+// Test_New_ConflictWhileInProgress pins the default answer to a duplicate whose first request still runs:
+// 409 at once, as draft -09 asks, and the stored response once the first one is done.
+func Test_New_ConflictWhileInProgress(t *testing.T) {
+	t.Parallel()
+	entered, release := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	app := fiber.New()
+	app.Use(New())
+	app.Post("/", blockingHandler(entered, release, &calls))
+
+	first := postAsync(t, app, validKey)
+	apptest.Recv(t, entered, 5*time.Second, "the first request reached the handler")
+	resp, body := idempotencyTestPost(t, app, "/", validKey)
+	require.Equal(t, fiber.StatusConflict, resp.StatusCode)
+	require.Equal(t, "a request with this idempotency key is still in progress", body)
+
+	close(release)
+	resp = apptest.Recv(t, first, 10*time.Second, "the first request finished")
+	require.Equal(t, fiber.StatusOK, resp.StatusCode)
+	require.Equal(t, "done", apptest.Body(t, resp))
+	_, body = idempotencyTestPost(t, app, "/", validKey)
+	require.Equal(t, "done", body)
+	require.Equal(t, int32(1), calls.Load())
+}
+
+// Test_New_MemoryLockWaits pins that MemoryLock keeps the waiting of earlier versions: a duplicate that
+// arrives while the first request runs waits for it and gets the stored response.
+func Test_New_MemoryLockWaits(t *testing.T) {
+	t.Parallel()
+	entered, release := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	lock := NewMemoryLock()
+	app := fiber.New()
+	app.Use(New(Config{Lock: lock}))
+	app.Post("/", blockingHandler(entered, release, &calls))
+
+	first := postAsync(t, app, validKey)
+	apptest.Recv(t, entered, 5*time.Second, "the first request reached the handler")
+	second := postAsync(t, app, validKey)
+	require.Eventually(t, func() bool {
+		lock.mu.Lock()
+		defer lock.mu.Unlock()
+		held, ok := lock.keys[validKey]
+		return ok && held.locked == 2
+	}, 5*time.Second, time.Millisecond, "the second request waits for the lock")
+
+	close(release)
+	for _, answered := range []<-chan *http.Response{first, second} {
+		resp := apptest.Recv(t, answered, 10*time.Second)
+		require.Equal(t, fiber.StatusOK, resp.StatusCode)
+		require.Equal(t, "done", apptest.Body(t, resp))
+	}
+	require.Equal(t, int32(1), calls.Load())
+}
+
+// Test_New_PanicUnlocksKey pins that a handler that panics releases its key: the next request with it runs
+// the handler instead of being refused with 409 for as long as the process lives.
+func Test_New_PanicUnlocksKey(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(recoverer.New())
+	app.Use(New())
+	var calls atomic.Int32
+	app.Post("/", func(c fiber.Ctx) error {
+		if calls.Add(1) == 1 {
+			panic("boom")
+		}
+		return c.SendString("ok")
+	})
+
+	resp, _ := idempotencyTestPost(t, app, "/", validKey)
+	require.Equal(t, fiber.StatusInternalServerError, resp.StatusCode)
+	resp, body := idempotencyTestPost(t, app, "/", validKey)
+	require.Equal(t, fiber.StatusOK, resp.StatusCode)
+	require.Equal(t, "ok", body)
 }
 
 // The response is stored after the handler returns, so a handler's own deferred

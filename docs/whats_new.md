@@ -1957,6 +1957,8 @@ An idempotency key that fails `KeyHeaderValidate` now answers `400 Bad Request` 
 
 The key is read from `Idempotency-Key`, the header the [IETF draft](https://datatracker.ietf.org/doc/html/draft-ietf-httpapi-idempotency-key-header-09) defines, and from `X-Idempotency-Key`, the previous default, when a request does not carry it, so existing clients keep their idempotency. A request carrying both with different keys is refused with `400`. A quoted value, as the draft writes it (`"8e03978e-…"`), is read as a Structured Field String, so a quoted UUID now passes the default validator instead of failing its length check; a bare value is read as before. A header repeated on several lines, or quoted but malformed, is refused with `400` where the first non-empty line used to be read. Stored responses keep their storage keys: a bare key reaches the same entry as before the upgrade. A quoted key that a validator of your own accepted was stored with its quotes and now reaches the unquoted entry, so a retry of such a request after the upgrade runs the handler again.
 
+A request that arrives while the first request with its key still runs is now refused at once with `409 Conflict` (`ErrRequestInProgress`), as the draft asks, instead of waiting for it: the default `Lock` is the new `ConflictLock`, and the retry receives the stored response. `Lock: idempotency.NewMemoryLock()` keeps the waiting. A `*fiber.Error` that a `Locker` returns now reaches the error handler as it is, without the `failed to lock:` prefix. Stored responses are not affected.
+
 ### Deprecation
 
 A new deprecation middleware marks routes as deprecated. It sends the `Deprecation` header ([RFC 9745](https://www.rfc-editor.org/rfc/rfc9745)), the `Sunset` header ([RFC 8594](https://www.rfc-editor.org/rfc/rfc8594)), or both, and can add `Link` relations to the deprecation and sunset documentation, also on their own to publish a policy. See the [deprecation middleware](./middleware/deprecation.md) docs.
@@ -3809,6 +3811,7 @@ app.Use(csrf.New(csrf.Config{
 - **Cookies are not replayed**: `Set-Cookie` and `Set-Cookie2` are left out of the stored response and out of a replay unless `KeepResponseHeaders` names them. Before, a response with `KeepResponseHeaders` unset replayed the cookie of the first client to every request that sent the key. A retry that needs the cookie must now name it, together with `KeyScope`.
 - **Invalid key answers 400**: `ErrInvalidIdempotencyKey` is now a `*fiber.Error` with code `400`, so a key the default validator refuses is answered with `400 Bad Request` instead of `500`. `errors.Is(err, idempotency.ErrInvalidIdempotencyKey)` still matches it; an error handler that hid every plain error behind a `500` now shows this one with its status.
 - **Default header**: `KeyHeader` defaults to `Idempotency-Key` (`fiber.HeaderIdempotencyKey`), and with that default `X-Idempotency-Key` is still read when `Idempotency-Key` is absent. Set `KeyHeader: "X-Idempotency-Key"` to read the old header alone. Code that sends `ConfigDefault.KeyHeader` now sends `Idempotency-Key`.
+- **409 for a request in progress**: the default `Lock` is now `NewConflictLock()`, which answers a duplicate that arrives while the first request runs with `409 Conflict` instead of making it wait. Pass `Lock: idempotency.NewMemoryLock()` to wait as before.
 
 #### Timeout
 

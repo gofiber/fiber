@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"slices"
 	"sync"
@@ -221,6 +222,10 @@ func New(config ...Config) fiber.Handler {
 		}
 
 		if err := cfg.Lock.Lock(storageKey); err != nil {
+			// A status the locker chose, such as ErrRequestInProgress, reaches the client as it wrote it.
+			if _, ok := errors.AsType[*fiber.Error](err); ok {
+				return err
+			}
 			return fmt.Errorf("failed to lock: %w", err)
 		}
 		if !holding {

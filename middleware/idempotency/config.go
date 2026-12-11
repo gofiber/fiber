@@ -16,9 +16,11 @@ var ErrInvalidIdempotencyKey error = fiber.NewError(fiber.StatusBadRequest, "inv
 
 // Config defines the config for middleware.
 type Config struct {
-	// Lock locks an idempotency key.
+	// Lock locks an idempotency key while its first request runs. The default refuses a duplicate that
+	// arrives meanwhile with ErrRequestInProgress (409 Conflict), as the draft asks; NewMemoryLock makes it
+	// wait for the first request and get its stored response instead.
 	//
-	// Optional. Default: an in-memory locker for this process only.
+	// Optional. Default: NewConflictLock(), an in-memory locker for this process only.
 	Lock Locker
 
 	// Storage stores response data by idempotency key.
@@ -115,7 +117,7 @@ func configDefault(config ...Config) Config {
 	if len(config) < 1 {
 		cfg := ConfigDefault
 
-		cfg.Lock = NewMemoryLock()
+		cfg.Lock = NewConflictLock()
 		cfg.Storage = memory.New(memory.Config{
 			GCInterval: cfg.Lifetime / 2, // Half the lifetime interval
 		})
@@ -148,7 +150,7 @@ func configDefault(config ...Config) Config {
 	}
 
 	if cfg.Lock == nil {
-		cfg.Lock = NewMemoryLock()
+		cfg.Lock = NewConflictLock()
 	}
 
 	if cfg.Storage == nil {
