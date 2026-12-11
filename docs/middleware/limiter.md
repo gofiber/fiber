@@ -111,6 +111,27 @@ The previous window therefore counts in full at the start of a window and fades 
 
 A request over the limit gets status `429`, which a custom `LimitReached` may replace. Unless `DisableHeaders` is set, it also gets `Retry-After`: the number of seconds after which the client's next request passes, if every request on its key has the same limit and expiration and nothing else is counted against the key in between, a request of another client with the same key included ([RFC 9110 §10.2.3](https://www.rfc-editor.org/rfc/rfc9110#section-10.2.3)). The fixed window sends the time left in the window. For the sliding window that is too short, because the window still counts once it has ended, refused requests included: a refused request is a hit like any other, unless `SkipFailedRequests` leaves it out. The wait runs until the hits have faded far enough to leave room for one more request, which is the end of the window after the open one at the latest. With `Max: 1` it always runs that long: a client refused 4 seconds into a 10-second window is told `Retry-After: 16`. A negative limit from `MaxFunc` lets no request through, however long the client waits; it is told that latest end. Where the previous window is what put the client over the limit, the wait can also end before the open window does.
 
+## Several instances: atomic fixed window
+
+`FixedWindow` and `SlidingWindow` serialize the requests for a key within one limiter only. Limiters on several instances that share a storage, such as Redis behind a load balancer, read and write the same entry without a shared lock, so their writes overwrite each other: under a burst for one key, N instances admit up to about N times `Max`.
+
+`AtomicFixedWindow` counts each hit with one atomic increment of a storage that implements the optional `fiber.IncrementStorage` interface, so all instances together admit at most `Max` requests per window and key:
+
+```go
+app.Use(limiter.New(limiter.Config{
+    Max:               20,
+    Expiration:        30 * time.Second,
+    Storage:           storage, // implements fiber.IncrementStorage
+    LimiterMiddleware: limiter.AtomicFixedWindow{},
+}))
+```
+
+The window opens with the first hit of its key and lasts `Expiration`, as in the fixed window. The storage keeps that time, so the clocks of the instances need not agree. The counters live under `limiter-count:<key>`, apart from the entries of the other strategies, so every window starts over once when you switch.
+
+A request that passes costs one increment, and one more when `SkipSuccessfulRequests` or `SkipFailedRequests` gives its hit back. A hit is only given back while its window is still open by the instance's clock, so a window that has just ended keeps what it counted rather than taking a hit from the next one. A refused request costs one increment, and one more when `SkipFailedRequests` gives it back.
+
+With a storage that lacks `IncrementWithContext`, the built-in store included, `AtomicFixedWindow` is `FixedWindow`. There is no atomic sliding window: its rotation moves the counts of two windows and the expiry together, which one increment cannot express.
+
 ## Dynamic limit
 
 You can also calculate the limit dynamically using the `MaxFunc` parameter. It receives the request context and allows you to compute a different limit for each request. Returning `0` skips the limiter for that request, and a negative value rejects every request. `Next` runs before `MaxFunc`, so a request that `Next` skips never reaches it.
@@ -166,13 +187,13 @@ A key built from the path still gives every value of a route parameter its own w
 
 ## Concurrency and storage access
 
-The limiter reads an entry, updates it and writes it back while holding a lock, so concurrent requests for one key through the same limiter never read the same count. Keys are spread over 64 locks, which lets requests for different keys run in parallel. A lock is held for the storage round trips of its request: with a slow external storage, keys that share a lock wait for each other, and requests for one key are handled one at a time. That is the price of exact counts within one limiter, because `fiber.Storage` offers no atomic increment to rely on. The locks are not shared between limiters, so two limiters, in one process or several, that use the same storage and key can still admit a few extra requests when they handle that key at the same moment.
+The limiter reads an entry, updates it and writes it back while holding a lock, so concurrent requests for one key through the same limiter never read the same count. Keys are spread over 64 locks, which lets requests for different keys run in parallel. A lock is held for the storage round trips of its request: with a slow external storage, keys that share a lock wait for each other, and requests for one key are handled one at a time. That is the price of exact counts within one limiter, because `fiber.Storage` offers no atomic increment to rely on. The locks are not shared between limiters, so limiters, in one process or several, that use the same storage and key overwrite each other's counts: under a burst for one key, each limiter can admit up to `Max` on its own. To count exactly across limiters, use [`AtomicFixedWindow`](#several-instances-atomic-fixed-window) with a storage that implements `fiber.IncrementStorage`.
 
 Limiters that share a `Storage` share one counter per key, whatever each key means to its limiter. Give each limiter its own key prefix, such as `"login:" + c.FormValue("username")`, when one keys on a value the client chooses: otherwise a client can send another client's IP address as that value and spend the address-keyed limit of that client.
 
 The key a `KeyGenerator` returns can point into the memory of the request, as the result of `c.Get` does, which fasthttp reuses for the next request on the connection. The built-in store copies the keys it keeps. A custom `Storage` may keep the key it is given, so the limiter hands it a copy: one allocation per request, taken before the storage is read.
 
-A request that passes costs one storage read and one write. A second read and write follows the handler when:
+With `FixedWindow` and `SlidingWindow`, a request that passes costs one storage read and one write. A second read and write follows the handler when:
 
 - `SkipSuccessfulRequests` applies to the response (status below 400) or `SkipFailedRequests` does (status 400 or above), to give the hit back.
 - The algorithm is the sliding window and headers are enabled, so that `X-RateLimit-Remaining` and `X-RateLimit-Reset` describe the state at the end of the request. Set `DisableHeaders` to avoid it.
@@ -198,11 +219,11 @@ A request that is sent no final response, because the handler ends it with `c.Dr
 | SkipSuccessfulRequests | `bool`                    | When set to `true`, requests with status code < 400 aren't counted. A handler that returns an error other than a `*fiber.Error` counts as a 500 unless it already set an error status. | false                                    |
 | DisableHeaders         | `bool`                    | When set to `true`, the middleware omits rate limit headers (`X-RateLimit-*` and `Retry-After`). Otherwise a request that passes carries `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset` (seconds until the window ends), and a rejected one carries `Retry-After` (seconds until the client's next request passes). | false                                    |
 | DisableValueRedaction  | `bool`                    | Disables redaction of limiter keys in error messages and logs. A key longer than 192 bytes is shown as its SHA-256 digest. | false                                    |
-| Storage                | `fiber.Storage`           | Persists middleware state. A custom storage keeps an entry under `limiter:<key>`, at most 200 bytes, so it can be shared with other middleware; the in-memory default keeps the bounded key alone, at most 192 bytes. Counters stored by an earlier version are not read after the upgrade, so every window starts over once, and the old entries expire on their own. | An in-memory store for this process only |
-| LimiterMiddleware      | `limiter.Handler`         | Selects the algorithm implementation. Implementations now receive a pointer to the active config when their `New` method is invoked. `FixedWindow` and `SlidingWindow` give a field that config leaves unset its default, so calling their `New` directly with a partial config works. `New` works on a copy, which leaves the config you pass as it is. | A new Fixed Window Rate Limiter          |
+| Storage                | `fiber.Storage`           | Persists middleware state. A custom storage keeps an entry under `limiter:<key>`, at most 200 bytes, so it can be shared with other middleware; the in-memory default keeps the bounded key alone, at most 192 bytes. Counters stored by an earlier version are not read after the upgrade, so every window starts over once, and the old entries expire on their own. `AtomicFixedWindow` keeps a counter under `limiter-count:<key>` instead. | An in-memory store for this process only |
+| LimiterMiddleware      | `limiter.Handler`         | Selects the algorithm implementation. Implementations now receive a pointer to the active config when their `New` method is invoked. `AtomicFixedWindow` counts across instances that share a storage implementing `fiber.IncrementStorage`. `FixedWindow`, `SlidingWindow` and `AtomicFixedWindow` give a field that config leaves unset its default, so calling their `New` directly with a partial config works. `New` works on a copy, which leaves the config you pass as it is. | A new Fixed Window Rate Limiter          |
 
 :::note
-A custom store can be used if it implements the `fiber.Storage` interface, which is declared in [`storage_interface.go`](https://github.com/gofiber/fiber/blob/main/storage_interface.go).
+A custom store can be used if it implements the `fiber.Storage` interface, which is declared in [`storage_interface.go`](https://github.com/gofiber/fiber/blob/main/storage_interface.go). `AtomicFixedWindow` also needs the optional `fiber.IncrementStorage` interface declared beside it.
 :::
 
 ## Default Config

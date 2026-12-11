@@ -44,3 +44,19 @@ type Storage interface {
 	// collectors and open connections.
 	Close() error
 }
+
+// IncrementStorage is an optional capability of a Storage: atomic counters that
+// expire. Middleware detects it with a type assertion, as the limiter's
+// AtomicFixedWindow does, and falls back to Get and Set under its own lock when
+// a Storage lacks it. A storage that many processes share, such as Redis, makes
+// the counters exact across all of them.
+type IncrementStorage interface {
+	// IncrementWithContext atomically adds delta to the counter under key and
+	// returns the new count and the time left until the counter expires. A key
+	// that holds no live counter with an expiry starts a new counter at delta,
+	// expiring after exp, which must be positive. The expiry of a live counter
+	// never changes. A delta below 1 never starts a counter: for a key without
+	// a live counter it stores nothing and returns 0 and 0. A key holding a
+	// value that is not a counter may return an error.
+	IncrementWithContext(ctx context.Context, key string, delta int64, exp time.Duration) (count int64, ttl time.Duration, err error)
+}

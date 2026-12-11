@@ -3,10 +3,14 @@ package storagetest
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/gofiber/fiber/v3/internal/clocktest"
 )
 
 func Test_Memory_StoresCopies(t *testing.T) {
@@ -255,4 +259,107 @@ func Test_Failing(t *testing.T) {
 			require.True(t, f.Closed())
 		})
 	}
+}
+
+func Test_Counters_Increment(t *testing.T) {
+	t.Parallel()
+	type step struct {
+		advance time.Duration
+		delta   int64
+		count   int64
+		ttl     time.Duration
+	}
+	for _, tc := range []struct {
+		seed  []byte // a value Set under the key before the steps
+		name  string
+		steps []step
+		held  bool // whether the key holds a value after the steps
+	}{
+		{name: "starts at delta, keeps its expiry", held: true, steps: []step{
+			{delta: 1, count: 1, ttl: time.Minute}, {advance: 20 * time.Second, delta: 2, count: 3, ttl: 40 * time.Second},
+		}},
+		{name: "an expired counter starts over", held: true, steps: []step{
+			{delta: 1, count: 1, ttl: time.Minute}, {advance: time.Minute, delta: 1, count: 1, ttl: time.Minute},
+		}},
+		{name: "a negative delta credits a live counter", held: true, steps: []step{
+			{delta: 2, count: 2, ttl: time.Minute}, {advance: time.Second, delta: -1, count: 1, ttl: 59 * time.Second},
+		}},
+		{name: "a delta below 1 starts no counter", steps: []step{{delta: -1}, {delta: 0}}},
+		{name: "a negative delta after expiry stores nothing", steps: []step{
+			{delta: 1, count: 1, ttl: time.Minute}, {advance: 2 * time.Minute, delta: -1},
+		}},
+		{name: "a positive delta replaces a value that is no counter", seed: []byte("x"), held: true, steps: []step{
+			{delta: 1, count: 1, ttl: time.Minute},
+		}},
+		{name: "a negative delta keeps a value that is no counter", seed: []byte("x"), held: true, steps: []step{{delta: -1}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			clock := clocktest.NewClock(time.Unix(1_700_000_000, 0))
+			c := NewCounters(clock.Now)
+			if tc.seed != nil {
+				require.NoError(t, c.Set("k", tc.seed, 0))
+			}
+			for i, s := range tc.steps {
+				clock.Add(s.advance)
+				count, ttl, err := c.IncrementWithContext(context.Background(), "k", s.delta, time.Minute)
+				require.NoError(t, err, "step %d", i)
+				require.Equal(t, s.count, count, "step %d count", i)
+				require.Equal(t, s.ttl, ttl, "step %d ttl", i)
+			}
+			require.Equal(t, tc.held, c.Holds("k"))
+		})
+	}
+}
+
+func Test_Counters_ErrorsAndCalls(t *testing.T) {
+	t.Parallel()
+	errBoom := errors.New("boom")
+	c := NewCounters(nil)
+	c.SetErr(OpIncrement, "k", errBoom)
+	_, _, err := c.IncrementWithContext(Marked("req"), "k", 1, time.Second)
+	require.ErrorIs(t, err, errBoom)
+	require.False(t, c.Holds("k"), "a failed increment stores nothing")
+
+	c.ClearErrs()
+	count, ttl, err := c.IncrementWithContext(context.Background(), "k", 1, time.Second)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), count)
+	require.Positive(t, ttl)
+	require.Equal(t, []Call{
+		{Op: OpIncrement, Key: "k", Value: []byte("1"), TTL: time.Second, Marker: "req"},
+		{Op: OpIncrement, Key: "k", Value: []byte("1"), TTL: time.Second},
+	}, c.Calls(OpIncrement))
+}
+
+// Concurrent increments never lose one another: every caller sees a distinct count.
+func Test_Counters_ConcurrentIncrements(t *testing.T) {
+	t.Parallel()
+	const workers, perWorker = 32, 50
+	c := NewCounters(nil)
+	seen := make([]bool, workers*perWorker+1)
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			for range perWorker {
+				count, _, err := c.IncrementWithContext(context.Background(), "k", 1, time.Minute)
+				if !assertCount(t, err, count, len(seen)) {
+					return
+				}
+				mu.Lock()
+				assert.False(t, seen[count], "count %d returned twice", count)
+				seen[count] = true
+				mu.Unlock()
+			}
+		})
+	}
+	wg.Wait()
+	require.Equal(t, []byte("1600"), c.Data["k"])
+}
+
+// assertCount reports whether an increment succeeded with a count in [1, limit).
+func assertCount(t *testing.T, err error, count int64, limit int) bool {
+	t.Helper()
+	return assert.NoError(t, err) && assert.Positive(t, count) && assert.Less(t, count, int64(limit))
 }
