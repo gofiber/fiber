@@ -1040,9 +1040,9 @@ type typedRequest[Req any] struct {
 	reqType   reflect.Type
 	// schema is what WithSchemaValidation validates the request against; nil without it.
 	schema *requestSchema
-	// strictQuery holds the lower-cased names of the query parameters the request declares, when WithStrict
-	// rejects the others; nil otherwise.
-	strictQuery map[string]struct{}
+	// strictQuery holds the lower-cased names of the query parameters the request declares, with the key suffixes
+	// each binds, when WithStrict rejects the others; nil otherwise.
+	strictQuery map[string]querySuffixes
 	bodyTag     string
 }
 
@@ -1074,7 +1074,7 @@ func newTypedRequest[Req any](method, path string, cfg *typedConfig) *typedReque
 		r.schema = newRequestSchema(reqType, method, path, r.binding.strict, r.bodyTag)
 	}
 	if cfg.strictAll {
-		r.strictQuery = map[string]struct{}{}
+		r.strictQuery = map[string]querySuffixes{}
 		for _, source := range r.binding.locations {
 			if source.location != ParamInQuery {
 				continue
@@ -1085,7 +1085,7 @@ func newTypedRequest[Req any](method, path string, cfg *typedConfig) *typedReque
 				if name == "" {
 					name = field.Name // a tag with options only, such as query:",required", binds the Go name
 				}
-				r.strictQuery[utilsstrings.ToLower(name)] = struct{}{}
+				r.strictQuery[utilsstrings.ToLower(name)] = querySuffixesOf(field.Type)
 			}
 		}
 	}
@@ -1118,16 +1118,59 @@ func (r *typedRequest[Req]) read(c fiber.Ctx) (*Req, error) {
 	return req, nil
 }
 
-// rejectUnknownQuery answers 400 for each query parameter the request declares no field for.
+// querySuffixes says what may follow the name of a query parameter in a key: nothing for a scalar, "[]" for a list
+// of scalars (ids[]=1), and a nested key for a map, a struct or a list of them (filter[name], filter.name, items[0]).
+type querySuffixes uint8
+
+const (
+	querySuffixNone querySuffixes = iota
+	querySuffixList
+	querySuffixNested
+)
+
+// querySuffixesOf is what the binder accepts after the name of a query field of type t.
+func querySuffixesOf(t reflect.Type) querySuffixes {
+	t = derefType(t)
+	if reflect.PointerTo(t).Implements(textUnmarshalerType) {
+		return querySuffixNone // read from the value as a whole
+	}
+	switch t.Kind() {
+	case reflect.Map, reflect.Struct:
+		return querySuffixNested
+	case reflect.Slice, reflect.Array:
+		if querySuffixesOf(t.Elem()) == querySuffixNested {
+			return querySuffixNested
+		}
+		return querySuffixList
+	default:
+		return querySuffixNone
+	}
+}
+
+func (s querySuffixes) allow(suffix string) bool {
+	switch {
+	case suffix == "":
+		return true
+	case s == querySuffixList:
+		return suffix == "[]"
+	case s == querySuffixNested:
+		return true // a key the binder fills the map, struct or list from
+	default:
+		return false
+	}
+}
+
+// rejectUnknownQuery answers 400 for each query parameter the request declares no field for, or sends with a
+// suffix its field cannot bind.
 func (r *typedRequest[Req]) rejectUnknownQuery(c fiber.Ctx) error {
 	var fields []FieldError
 	var reported map[string]struct{}
 	for key := range c.RequestCtx().QueryArgs().All() {
-		name := utils.UnsafeString(key)
+		name, suffix := utils.UnsafeString(key), ""
 		if cut := strings.IndexAny(name, "[."); cut > 0 {
-			name = name[:cut]
+			name, suffix = name[:cut], name[cut:]
 		}
-		if _, known := r.strictQuery[utilsstrings.ToLower(name)]; known {
+		if accepts, known := r.strictQuery[utilsstrings.ToLower(name)]; known && accepts.allow(suffix) {
 			continue
 		}
 		if reported == nil {

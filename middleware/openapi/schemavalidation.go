@@ -167,7 +167,9 @@ func hasNestedQueryKeys(c fiber.Ctx, param *parameter) bool {
 }
 
 // paramValues returns the raw values of a parameter, or nil when the request does not send it. A query parameter is
-// matched as the binder matches it: case-insensitively, and named ids by ids[] too.
+// matched as the binder matches it: case-insensitively, and named ids by ids[] too. The binder groups the values by
+// the exact spelling of their key, in the order each spelling first appears, and the group it reads last replaces
+// the others: for ?page=1&Page=2&page=3 it binds 2, from the group of Page.
 func paramValues(c fiber.Ctx, param *parameter) []string {
 	switch param.In {
 	case ParamInPath:
@@ -175,17 +177,33 @@ func paramValues(c fiber.Ctx, param *parameter) []string {
 			return []string{value}
 		}
 	case ParamInQuery:
-		var values []string
+		var (
+			groups [][]string
+			index  map[string]int
+		)
 		for key, value := range c.RequestCtx().QueryArgs().All() {
 			name := utils.UnsafeString(key)
 			if base, found := strings.CutSuffix(name, "[]"); found {
 				name = base
 			}
-			if utils.EqualFold(name, param.Name) {
-				values = append(values, string(value))
+			if !utils.EqualFold(name, param.Name) {
+				continue
 			}
+			if index == nil {
+				index = map[string]int{}
+			}
+			i, seen := index[name]
+			if !seen {
+				i = len(groups)
+				index[strings.Clone(name)] = i
+				groups = append(groups, nil)
+			}
+			groups[i] = append(groups[i], string(value))
 		}
-		return values
+		if len(groups) == 0 {
+			return nil
+		}
+		return groups[len(groups)-1]
 	case ParamInHeader:
 		if isReservedHeader(param.Name) {
 			return nil

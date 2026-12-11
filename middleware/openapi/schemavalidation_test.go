@@ -570,6 +570,10 @@ func Test_OpenAPI_SchemaValidationReadsParametersAsTheBinder(t *testing.T) {
 	app := fiber.New(fiber.Config{ErrorHandler: ProblemErrorHandler})
 	Typed(app, fiber.MethodGet, "/", func(_ fiber.Ctx, _ *svParams) (*Empty, error) { return &Empty{}, nil }, WithSchemaValidation(), WithStrict())
 	apptest.Expect(t, app, "/?filter[name]=x&Sort=name&page=101&page=2", fiber.StatusNoContent) // the last value is the one bound
+	// The binder reads the values of each spelling of the key in turn, so Page's 102 is bound here, not the last 2.
+	require.Equal(t, []FieldError{{Field: "page", In: "query", Rule: "maximum", Param: "100", Detail: "must be at most 100"}},
+		svErrors(t, app, apptest.Req(fiber.MethodGet, "/?filter[name]=x&Sort=name&page=101&Page=102&page=2")))
+	apptest.Expect(t, app, "/?filter[name]=x&Sort=name&Page=102&page=101&page=2", fiber.StatusNoContent)
 	require.Equal(t, []FieldError{{Field: "page", In: "query", Rule: "maximum", Param: "100", Detail: "must be at most 100"}},
 		svErrors(t, app, apptest.Req(fiber.MethodGet, "/?filter.name=x&Sort=name&page=2&page=101")))
 	require.Equal(t, []FieldError{{Field: "filter", In: "query", Rule: "required", Detail: "is required"}},

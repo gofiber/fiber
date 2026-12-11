@@ -808,7 +808,10 @@ openapi.Typed(app, fiber.MethodGet, "/users", listUsers, openapi.WithStrict())
 
 Query names match as the binder matches them: case-insensitively, and by the
 name before a `[` or a `.`, so `ids[]=1` and `filter[name]=x` reach the fields
-`ids` and `filter`. The route documents the `400`. Only the request type's
+`ids` and `filter`. A suffix must suit its field: `[]` a list of scalars, and a
+nested key (`filter[name]`, `filter.name`, `items[0]`) a map, a struct or a list
+of them; `q.typo` for a plain string is rejected, as the binder would ignore it.
+The route documents the `400`. Only the request type's
 fields count: a query parameter the route's documentation gets elsewhere
 (`AddParameter`, `Defaults`, `PathItems`, or a `keyauth` key read from the query)
 is rejected all the same.
@@ -857,7 +860,9 @@ up to 32 of them, without the values:
   exponent, without expanding them, so `1e1000000` costs no more than `1`; a
   number whose exponent has more than 15 digits is rejected.
 - **Parameters** are read as the binder reads them: a query name
-  case-insensitively and with `ids[]` for `ids`; a list from repeated values and
+  case-insensitively and with `ids[]` for `ids`, and from the spelling of the
+  name that appears last in the request where several do (`?page=1&Page=2&page=3`
+  reads `2`); a list from repeated values and
   at commas; a boolean as `strconv.ParseBool` reads it. A parameter sent with an
   empty value (`?page=`) is present, so it must match its schema. The headers the
   document leaves out (`Accept`, `Content-Type`, `Authorization`) are not checked.

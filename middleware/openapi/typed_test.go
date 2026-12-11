@@ -422,6 +422,14 @@ func Test_OpenAPI_TypedStrictRejectsUnknownQueryParameters(t *testing.T) {
 				{"field":"debug","in":"query","rule":"unknown","detail":"is not a parameter of the route"}]}`,
 		},
 		{name: "lenient route", target: "/lenient?admin=1", status: fiber.StatusNoContent},
+		{
+			name: "suffix a field cannot bind", target: "/search?q.typo=x&q[k]=y&ids[0]=1&limit[]=2", status: fiber.StatusBadRequest,
+			want: `{"title":"Bad Request","status":400,"detail":"The request failed validation.","errors":[
+				{"field":"q.typo","in":"query","rule":"unknown","detail":"is not a parameter of the route"},
+				{"field":"q[k]","in":"query","rule":"unknown","detail":"is not a parameter of the route"},
+				{"field":"ids[0]","in":"query","rule":"unknown","detail":"is not a parameter of the route"},
+				{"field":"limit[]","in":"query","rule":"unknown","detail":"is not a parameter of the route"}]}`,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
