@@ -1099,6 +1099,51 @@ func Test_Limiter_SkipFailedRequests_RefusalsDoNotCount(t *testing.T) {
 	}
 }
 
+func Test_Limiter_SkipSuccessfulRequests_Refusal(t *testing.T) {
+	t.Parallel()
+	for _, strategy := range windowStrategies {
+		for _, tc := range []struct {
+			refuse      fiber.Handler
+			name        string
+			status      int
+			want        int
+			slidingWait int
+		}{
+			{name: "default", status: 429, want: 200, slidingWait: 15},
+			{name: "custom 429", refuse: func(fiber.Ctx) error { return fiber.ErrTooManyRequests }, status: 429, want: 200, slidingWait: 17},
+			{name: "custom 403", refuse: func(fiber.Ctx) error { return fiber.ErrForbidden }, status: 403, want: 403, slidingWait: 17},
+		} {
+			t.Run(strategy.name+"/"+tc.name, func(t *testing.T) {
+				t.Parallel()
+				app := fiber.New()
+				app.Use(New(Config{
+					LimiterMiddleware: strategy.handler, SkipSuccessfulRequests: true, LimitReached: tc.refuse,
+					Expiration: 10 * time.Second, clock: clocktest.NewClock(time.Unix(100, 0)).Now,
+					MaxFunc: func(c fiber.Ctx) int {
+						if c.Path() == "/extra-slot" {
+							return 3
+						}
+						return 2
+					},
+				}))
+				app.Get("/upstream", func(c fiber.Ctx) error { return c.Status(fiber.StatusTooManyRequests).SendString("upstream") })
+				app.Get("/*", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
+
+				for range 2 {
+					apptest.ExpectBody(t, app, "/upstream", fiber.StatusTooManyRequests, "upstream")
+				}
+				refusal := apptest.Expect(t, app, "/", tc.status)
+				wantWait := 10
+				if strategy.name == "sliding" {
+					wantWait = tc.slidingWait
+				}
+				require.Equal(t, time.Duration(wantWait)*time.Second, limiterTestRetryAfter(t, refusal))
+				apptest.Expect(t, app, "/extra-slot", tc.want)
+			})
+		}
+	}
+}
+
 // A custom LimitReached can answer a refusal with a status SkipFailedRequests does not skip: that refusal counts.
 // A plain error is judged as a 500, as for a handler, so it does not count.
 func Test_Limiter_SkipFailedRequests_CustomRefusalStatus(t *testing.T) {
