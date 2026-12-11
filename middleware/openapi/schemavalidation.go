@@ -2,10 +2,21 @@ package openapi
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
+	"fmt"
+	"math"
+	"math/big"
+	"net/mail"
+	"net/netip"
+	"net/url"
 	"reflect"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
+	"time"
+	"unicode/utf8"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/utils/v2"
@@ -275,4 +286,592 @@ func (rs *requestSchema) checkBody(c fiber.Ctx, state *checkState) error {
 	}
 	rs.checker.check(rs.body, value, "", state, 0)
 	return nil
+}
+
+// The limits of a schema check, so that a large invalid request cannot make an equally large answer or a deep
+// one exhaust the stack.
+const (
+	maxSchemaErrors = 32
+	maxSchemaDepth  = 64
+)
+
+var (
+	uuidPattern     = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	hostnamePattern = regexp.MustCompile(`^(?i:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)(?:\.(?i:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?))*$`)
+	integerPattern  = regexp.MustCompile(`^[+-]?\d+$`)
+)
+
+// schemaChecker checks JSON values against the schemas the middleware generates: the keywords its reflector
+// writes, with references into the components it registered. A keyword or format it does not know is ignored.
+type schemaChecker struct {
+	components map[string]map[string]any
+	patterns   map[string]*regexp.Regexp
+}
+
+// newSchemaChecker prepares the checking of values against schemas that reference components, compiling every
+// pattern they hold. It panics on a pattern Go's regexp package cannot compile, naming owner.
+func newSchemaChecker(owner string, components map[string]map[string]any, schemas ...map[string]any) *schemaChecker {
+	c := &schemaChecker{components: components, patterns: map[string]*regexp.Regexp{}}
+	var walk func(v any, depth int)
+	walk = func(v any, depth int) {
+		if depth > maxSchemaDepth {
+			return
+		}
+		switch node := v.(type) {
+		case map[string]any:
+			if pattern, ok := node["pattern"].(string); ok {
+				if _, known := c.patterns[pattern]; !known {
+					compiled, err := regexp.Compile(pattern)
+					if err != nil {
+						panic(fmt.Sprintf("openapi: WithSchemaValidation on %s cannot compile the pattern %q: %v", owner, pattern, err))
+					}
+					c.patterns[pattern] = compiled
+				}
+			}
+			for _, child := range node {
+				walk(child, depth+1)
+			}
+		case []any:
+			for _, child := range node {
+				walk(child, depth+1)
+			}
+		}
+	}
+	for _, schema := range schemas {
+		walk(schema, 0)
+	}
+	for _, schema := range components {
+		walk(schema, 0)
+	}
+	return c
+}
+
+// checkState collects the errors of a check, where the values are read from.
+type checkState struct {
+	in   string
+	errs []FieldError
+	// limit stops the check at that many errors; a branch that only needs to know whether it passes uses 1.
+	limit int
+}
+
+func (s *checkState) full() bool { return len(s.errs) >= s.limit }
+
+func (s *checkState) fail(path, rule, param, detail string) {
+	if !s.full() {
+		s.errs = append(s.errs, FieldError{Field: path, In: s.in, Rule: rule, Param: param, Detail: detail})
+	}
+}
+
+// valid reports whether value passes schema, without recording why not, for the branches of if, not, anyOf and oneOf.
+func (c *schemaChecker) valid(schema map[string]any, value any, depth int) bool {
+	scratch := checkState{limit: 1}
+	c.check(schema, value, "", &scratch, depth)
+	return len(scratch.errs) == 0
+}
+
+// deref follows the references of a schema to the one that holds its keywords.
+func (c *schemaChecker) deref(schema map[string]any) map[string]any {
+	for range maxSchemaDepth {
+		ref, ok := schema[schemaKeyRef].(string)
+		if !ok {
+			return schema
+		}
+		target, found := c.components[strings.TrimPrefix(ref, componentsSchemasRef)]
+		if !found {
+			return schema
+		}
+		schema = target
+	}
+	return schema
+}
+
+// check records in s each way value breaks schema, under path.
+func (c *schemaChecker) check(schema map[string]any, value any, path string, s *checkState, depth int) {
+	if schema == nil || s.full() {
+		return
+	}
+	if depth > maxSchemaDepth {
+		// Deeper than any schema of the middleware nests: what lies below is not checked, so it is not accepted.
+		s.fail(path, "depth", strconv.Itoa(maxSchemaDepth), "is nested too deeply")
+		return
+	}
+	if ref, ok := schema[schemaKeyRef].(string); ok {
+		if target, found := c.components[strings.TrimPrefix(ref, componentsSchemasRef)]; found {
+			c.check(target, value, path, s, depth+1)
+		}
+	}
+	if !c.checkType(schema, value, path, s) {
+		return
+	}
+	// A null that passed the type still meets enum, const and the composition keywords: a schema without a type
+	// accepts null only as far as they allow.
+	c.checkValues(schema, value, path, s)
+	switch v := value.(type) {
+	case json.Number:
+		c.checkNumber(schema, v, path, s)
+	case string:
+		c.checkString(schema, v, path, s)
+	case []any:
+		c.checkArray(schema, v, path, s, depth)
+	case map[string]any:
+		c.checkObject(schema, v, path, s, depth)
+	}
+	c.checkComposition(schema, value, path, s, depth)
+}
+
+// checkType reports whether value has a type the schema allows, recording when it has not.
+func (*schemaChecker) checkType(schema map[string]any, value any, path string, s *checkState) bool {
+	types := typeNames(schema[schemaKeyType])
+	if value == nil {
+		if nullable, ok := schema["nullable"].(bool); ok && nullable {
+			return true
+		}
+	}
+	if len(types) == 0 || slices.ContainsFunc(types, func(name string) bool { return hasJSONType(value, name) }) {
+		return true
+	}
+	allowed := slices.DeleteFunc(slices.Clone(types), func(name string) bool { return name == schemaTypeNull })
+	switch {
+	case value == nil:
+		s.fail(path, schemaKeyType, strings.Join(types, ","), "must not be null")
+	case len(allowed) == 1:
+		s.fail(path, schemaKeyType, allowed[0], "must be "+article(allowed[0])+" "+allowed[0])
+	default:
+		s.fail(path, schemaKeyType, strings.Join(allowed, ","), "must be one of the types "+strings.Join(allowed, ", "))
+	}
+	return false
+}
+
+// typeNames reads a type keyword: one name, or a list of them as []any or []string.
+func typeNames(v any) []string {
+	switch t := v.(type) {
+	case string:
+		return []string{t}
+	default:
+		return stringList(t)
+	}
+}
+
+func article(typeName string) string {
+	if typeName == schemaTypeInteger || typeName == schemaTypeObject || typeName == schemaTypeArray {
+		return "an"
+	}
+	return "a"
+}
+
+// hasJSONType reports whether a decoded JSON value has a JSON Schema type.
+func hasJSONType(value any, name string) bool {
+	switch v := value.(type) {
+	case nil:
+		return name == schemaTypeNull
+	case bool:
+		return name == schemaTypeBoolean
+	case json.Number:
+		if name == schemaTypeNumber {
+			return true
+		}
+		if name != schemaTypeInteger {
+			return false
+		}
+		r, ok := new(big.Rat).SetString(string(v))
+		return ok && r.IsInt()
+	case string:
+		return name == schemaTypeString
+	case []any:
+		return name == schemaTypeArray
+	case map[string]any:
+		return name == schemaTypeObject
+	default:
+		return false
+	}
+}
+
+// checkValues checks enum and const.
+func (*schemaChecker) checkValues(schema map[string]any, value any, path string, s *checkState) {
+	if enum, ok := schema[schemaKeyEnum].([]any); ok && !slices.ContainsFunc(enum, func(allowed any) bool { return jsonEqual(allowed, value) }) {
+		names := make([]string, len(enum))
+		for i, allowed := range enum {
+			names[i] = displayValue(allowed)
+		}
+		s.fail(path, schemaKeyEnum, strings.Join(names, ","), "must be one of: "+strings.Join(names, ", "))
+	}
+	if allowed, ok := schema[schemaKeyConst]; ok && !jsonEqual(allowed, value) {
+		s.fail(path, schemaKeyConst, displayValue(allowed), "must be "+displayValue(allowed))
+	}
+}
+
+// canonicalJSON is a key that two decoded JSON values share exactly when JSON Schema calls them equal: numbers by
+// value (1 and 1.0 alike), strings apart from numbers, objects whatever their key order.
+func canonicalJSON(v any) string {
+	return string(appendCanonical(nil, v))
+}
+
+func appendCanonical(dst []byte, v any) []byte {
+	switch value := v.(type) {
+	case nil:
+		return append(dst, "null"...)
+	case bool:
+		return strconv.AppendBool(dst, value)
+	case json.Number:
+		if r, ok := new(big.Rat).SetString(string(value)); ok {
+			return append(append(dst, 'n'), r.RatString()...)
+		}
+		return append(append(dst, 'n'), value...)
+	case string:
+		return strconv.AppendQuote(append(dst, 's'), value)
+	case []any:
+		dst = append(dst, '[')
+		for _, item := range value {
+			dst = append(appendCanonical(dst, item), ',')
+		}
+		return append(dst, ']')
+	case map[string]any:
+		keys := make([]string, 0, len(value))
+		for key := range value {
+			keys = append(keys, key)
+		}
+		slices.Sort(keys)
+		dst = append(dst, '{')
+		for _, key := range keys {
+			dst = append(strconv.AppendQuote(dst, key), ':')
+			dst = append(appendCanonical(dst, value[key]), ',')
+		}
+		return append(dst, '}')
+	default:
+		return fmt.Appendf(dst, "?%v", value)
+	}
+}
+
+// displayValue writes a value of a schema for a message: null as null, the rest as fmt prints it.
+func displayValue(v any) string {
+	if v == nil {
+		return schemaTypeNull
+	}
+	return fmt.Sprint(v)
+}
+
+// jsonEqual compares a schema value (Go numbers, strings, slices, maps) with a decoded JSON value.
+func jsonEqual(schemaValue, value any) bool {
+	if number, ok := value.(json.Number); ok {
+		want, known := numberRat(schemaValue)
+		got, valid := new(big.Rat).SetString(string(number))
+		return known && valid && want.Cmp(got) == 0
+	}
+	switch v := value.(type) {
+	case []any:
+		list, ok := schemaValue.([]any)
+		if !ok || len(list) != len(v) {
+			return false
+		}
+		for i := range list {
+			if !jsonEqual(list[i], v[i]) {
+				return false
+			}
+		}
+		return true
+	case map[string]any:
+		object, ok := schemaValue.(map[string]any)
+		if !ok || len(object) != len(v) {
+			return false
+		}
+		for key, item := range object {
+			if other, found := v[key]; !found || !jsonEqual(item, other) {
+				return false
+			}
+		}
+		return true
+	default:
+		return schemaValue == value
+	}
+}
+
+// numberRat reads a number a schema holds, of any Go numeric type, or a json.Number; a string is no number. A float
+// is read from its shortest decimal form, the one the document publishes, so the bound 0.1 is exactly 1/10.
+func numberRat(v any) (*big.Rat, bool) {
+	switch n := v.(type) {
+	case json.Number:
+		return new(big.Rat).SetString(string(n))
+	case float64:
+		return finiteRat(n, 64)
+	case float32:
+		return finiteRat(float64(n), 32)
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return new(big.Rat).SetInt64(rv.Int()), true
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		return new(big.Rat).SetUint64(rv.Uint()), true
+	case reflect.Float32, reflect.Float64:
+		return finiteRat(rv.Float(), rv.Type().Bits())
+	default:
+		return nil, false
+	}
+}
+
+// finiteRat is the exact value of the shortest decimal that reads back as f; false for NaN and the infinities.
+func finiteRat(f float64, bits int) (*big.Rat, bool) {
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return nil, false
+	}
+	return new(big.Rat).SetString(strconv.FormatFloat(f, 'g', -1, bits))
+}
+
+func (*schemaChecker) checkNumber(schema map[string]any, value json.Number, path string, s *checkState) {
+	got, ok := new(big.Rat).SetString(string(value))
+	if !ok {
+		return
+	}
+	bound := func(keyword string, violated func(cmp int) bool, detail string) {
+		raw, present := schema[keyword]
+		if !present {
+			return
+		}
+		if _, isFlag := raw.(bool); isFlag {
+			return // the OpenAPI 3.0 flag; the schemas checked are written for 3.1, where the bound is a number
+		}
+		limit, known := numberRat(raw)
+		if known && violated(got.Cmp(limit)) {
+			s.fail(path, keyword, limit.RatString(), detail+" "+limit.RatString())
+		}
+	}
+	bound(schemaKeyMinimum, func(cmp int) bool { return cmp < 0 }, "must be at least")
+	bound(schemaKeyMaximum, func(cmp int) bool { return cmp > 0 }, "must be at most")
+	bound("exclusiveMinimum", func(cmp int) bool { return cmp <= 0 }, "must be greater than")
+	bound("exclusiveMaximum", func(cmp int) bool { return cmp >= 0 }, "must be less than")
+	if raw, present := schema["multipleOf"]; present {
+		if divisor, known := numberRat(raw); known && divisor.Sign() != 0 {
+			if !new(big.Rat).Quo(got, divisor).IsInt() {
+				s.fail(path, "multipleOf", divisor.RatString(), "must be a multiple of "+divisor.RatString())
+			}
+		}
+	}
+	if format, ok := schema[schemaKeyFormat].(string); ok {
+		limits := map[string]int{"int32": 32, "int64": 64}
+		if bits, sized := limits[format]; sized {
+			if _, err := strconv.ParseInt(string(value), 10, bits); err != nil {
+				s.fail(path, schemaKeyFormat, format, "must be a valid "+format)
+			}
+		}
+	}
+}
+
+func (c *schemaChecker) checkString(schema map[string]any, value, path string, s *checkState) {
+	length := utf8.RuneCountInString(value)
+	if limit, ok := intKeyword(schema, "minLength"); ok && length < limit {
+		s.fail(path, "minLength", strconv.Itoa(limit), "must have at least "+strconv.Itoa(limit)+" characters")
+	}
+	if limit, ok := intKeyword(schema, "maxLength"); ok && length > limit {
+		s.fail(path, "maxLength", strconv.Itoa(limit), "must have at most "+strconv.Itoa(limit)+" characters")
+	}
+	if pattern, ok := schema["pattern"].(string); ok {
+		if compiled := c.patterns[pattern]; compiled != nil && !compiled.MatchString(value) {
+			s.fail(path, "pattern", pattern, "must match the pattern "+pattern)
+		}
+	}
+	if format, ok := schema[schemaKeyFormat].(string); ok && !validFormat(format, value) {
+		s.fail(path, schemaKeyFormat, format, "must be a valid "+format)
+	}
+}
+
+// validFormat reports whether value has a format; a format it does not know is valid.
+func validFormat(format, value string) bool {
+	switch format {
+	case formatDateTime:
+		_, err := time.Parse(time.RFC3339, value)
+		return err == nil
+	case "date":
+		_, err := time.Parse(time.DateOnly, value)
+		return err == nil
+	case "time":
+		_, err := time.Parse("15:04:05Z07:00", value)
+		if err != nil {
+			_, err = time.Parse(time.TimeOnly, value)
+		}
+		return err == nil
+	case formatEmail:
+		address, err := mail.ParseAddress(value)
+		return err == nil && address.Address == value
+	case formatUUID:
+		return uuidPattern.MatchString(value)
+	case formatURI:
+		parsed, err := url.Parse(value)
+		return err == nil && parsed.Scheme != ""
+	case "uri-reference":
+		_, err := url.Parse(value)
+		return err == nil
+	case formatIPv4:
+		addr, err := netip.ParseAddr(value)
+		return err == nil && addr.Is4()
+	case formatIPv6:
+		addr, err := netip.ParseAddr(value)
+		return err == nil && addr.Is6()
+	case formatHostname:
+		return len(value) <= 253 && hostnamePattern.MatchString(value)
+	case formatByte:
+		_, err := base64.StdEncoding.DecodeString(value)
+		return err == nil
+	default:
+		return true
+	}
+}
+
+// intKeyword reads a keyword whose value is a count.
+func intKeyword(schema map[string]any, keyword string) (int, bool) {
+	raw, present := schema[keyword]
+	if !present {
+		return 0, false
+	}
+	r, ok := numberRat(raw)
+	if !ok || !r.IsInt() || !r.Num().IsInt64() {
+		return 0, false
+	}
+	return int(r.Num().Int64()), true
+}
+
+func (c *schemaChecker) checkArray(schema map[string]any, value []any, path string, s *checkState, depth int) {
+	if limit, ok := intKeyword(schema, "minItems"); ok && len(value) < limit {
+		s.fail(path, "minItems", strconv.Itoa(limit), "must have at least "+strconv.Itoa(limit)+" items")
+	}
+	if limit, ok := intKeyword(schema, "maxItems"); ok && len(value) > limit {
+		s.fail(path, "maxItems", strconv.Itoa(limit), "must have at most "+strconv.Itoa(limit)+" items")
+	}
+	if unique, ok := schema["uniqueItems"].(bool); ok && unique && !s.full() {
+		seen := make(map[string]struct{}, len(value))
+		for _, item := range value {
+			key := canonicalJSON(item)
+			if _, duplicate := seen[key]; duplicate {
+				s.fail(path, "uniqueItems", "", "must not have duplicate items")
+				break
+			}
+			seen[key] = struct{}{}
+		}
+	}
+	if items, ok := schema[schemaKeyItems].(map[string]any); ok {
+		for i, item := range value {
+			c.check(items, item, path+"["+strconv.Itoa(i)+"]", s, depth+1)
+		}
+	}
+}
+
+func (c *schemaChecker) checkObject(schema, value map[string]any, path string, s *checkState, depth int) {
+	properties, _ := schema[schemaKeyProperties].(map[string]any) //nolint:errcheck // no properties is a nil map
+	for _, name := range stringList(schema[schemaKeyRequired]) {
+		if _, present := value[name]; present {
+			continue
+		}
+		// A read-only property is never sent in a request, required or not.
+		if property, known := properties[name].(map[string]any); known && c.readOnly(property) {
+			continue
+		}
+		s.fail(joinPath(path, name), schemaKeyRequired, "", "is required")
+	}
+	names := make([]string, 0, len(value))
+	for name := range value {
+		names = append(names, name)
+	}
+	slices.Sort(names) // the errors come in a stable order
+	additional, hasAdditional := schema[schemaKeyAdditional]
+	for _, name := range names {
+		item := value[name]
+		if property, known := properties[name].(map[string]any); known {
+			if c.readOnly(property) {
+				s.fail(joinPath(path, name), "readOnly", "", "is read-only and must not be sent")
+				continue
+			}
+			c.check(property, item, joinPath(path, name), s, depth+1)
+			continue
+		}
+		switch extra := additional.(type) {
+		case bool:
+			if hasAdditional && !extra {
+				s.fail(joinPath(path, name), "unknown", "", "is not a known field")
+			}
+		case map[string]any:
+			c.check(extra, item, joinPath(path, name), s, depth+1)
+		}
+	}
+	if limit, ok := intKeyword(schema, "minProperties"); ok && len(value) < limit {
+		s.fail(path, "minProperties", strconv.Itoa(limit), "must have at least "+strconv.Itoa(limit)+" entries")
+	}
+	if limit, ok := intKeyword(schema, "maxProperties"); ok && len(value) > limit {
+		s.fail(path, "maxProperties", strconv.Itoa(limit), "must have at most "+strconv.Itoa(limit)+" entries")
+	}
+}
+
+// stringList reads a keyword whose value is a list of names, which the generator writes as []string and a
+// SchemaProvider may write as []any.
+func stringList(v any) []string {
+	switch list := v.(type) {
+	case []string:
+		return list
+	case []any:
+		names := make([]string, 0, len(list))
+		for _, entry := range list {
+			if name, ok := entry.(string); ok {
+				names = append(names, name)
+			}
+		}
+		return names
+	default:
+		return nil
+	}
+}
+
+// readOnly reports whether a property schema, or the one it references, is read-only.
+func (c *schemaChecker) readOnly(property map[string]any) bool {
+	if flag, ok := property["readOnly"].(bool); ok {
+		return flag
+	}
+	flag, ok := c.deref(property)["readOnly"].(bool)
+	return ok && flag
+}
+
+func joinPath(path, name string) string {
+	if path == "" {
+		return name
+	}
+	return path + "." + name
+}
+
+// checkComposition checks allOf, anyOf, oneOf, not and if/then/else; a failed branch records nothing itself.
+func (c *schemaChecker) checkComposition(schema map[string]any, value any, path string, s *checkState, depth int) {
+	if all, ok := schema[schemaKeyAllOf].([]any); ok {
+		for _, part := range all {
+			if sub, isSchema := part.(map[string]any); isSchema {
+				c.check(sub, value, path, s, depth+1)
+			}
+		}
+	}
+	if anyOf, ok := schema[schemaKeyAnyOf].([]any); ok {
+		if !slices.ContainsFunc(anyOf, func(part any) bool {
+			sub, isSchema := part.(map[string]any)
+			return isSchema && c.valid(sub, value, depth+1)
+		}) {
+			s.fail(path, schemaKeyAnyOf, "", "must match at least one of the allowed schemas")
+		}
+	}
+	if oneOf, ok := schema[schemaKeyOneOf].([]any); ok {
+		matched := 0
+		for _, part := range oneOf {
+			if sub, isSchema := part.(map[string]any); isSchema && c.valid(sub, value, depth+1) {
+				matched++
+			}
+		}
+		if matched != 1 {
+			s.fail(path, schemaKeyOneOf, "", "must match exactly one of the allowed schemas")
+		}
+	}
+	if not, ok := schema[schemaKeyNot].(map[string]any); ok && c.valid(not, value, depth+1) {
+		s.fail(path, schemaKeyNot, "", "must not match the excluded schema")
+	}
+	if condition, ok := schema["if"].(map[string]any); ok {
+		branch := "else"
+		if c.valid(condition, value, depth+1) {
+			branch = schemaKeyThen
+		}
+		if sub, isSchema := schema[branch].(map[string]any); isSchema {
+			c.check(sub, value, path, s, depth+1)
+		}
+	}
 }

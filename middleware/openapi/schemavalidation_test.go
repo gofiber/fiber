@@ -1,6 +1,6 @@
 package openapi
 
-// Tests for schemavalidation.go and schemacheck.go: requests validated against the schemas their route documents.
+// Tests for schemavalidation.go: requests validated against the schemas their route documents.
 
 import (
 	"encoding/json"
