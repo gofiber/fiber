@@ -172,10 +172,9 @@ func Typed[Req, Res any](router fiber.Router, method, path string, handler func(
 		bodyType = reflect.TypeFor[Res]()
 	}
 	encoders := newTypedEncoders(cfg.produces, bodyType)
-	// A response that can never carry a body has nothing to negotiate: an Empty one, or one with only bodyless
-	// statuses that picks no other.
-	canHaveBody := !empty && (reflect.PointerTo(reflect.TypeFor[Res]()).Implements(statusCoderType) ||
-		slices.ContainsFunc(cfg.statuses, func(status int) bool { return !bodylessStatus(status) }))
+	// A response that can never carry a body has nothing to negotiate: an Empty one, or one without a StatusCoder whose
+	// first status, the one it always answers with, has none. A StatusCoder may pick any status, one with a body too.
+	canHaveBody := !empty && (reflect.PointerTo(reflect.TypeFor[Res]()).Implements(statusCoderType) || !bodylessStatus(cfg.statuses[0]))
 	negotiates := len(encoders) > 1 && canHaveBody
 	// Each encoder offers its media type and, when it differs, the Content-Type it sends: a range with a
 	// parameter, such as "application/json; charset=utf-8", only matches an offer that carries it.
@@ -1182,14 +1181,18 @@ func decodeOneJSON(decoder *json.Decoder, out any) error {
 // ErrUnknownEvent is returned by [SSESender.Send] for data whose type no event of the route is registered for.
 var ErrUnknownEvent = errors.New("openapi: no event of the route has the type of the data")
 
+// ErrNilEventData is returned by [SSESender.Send] for a nil pointer, which has no data to send.
+var ErrNilEventData = errors.New("openapi: the event data is a nil pointer")
+
 // SSESender writes the events of a [TypedSSE] route, naming each by the type of its data.
 type SSESender struct {
 	stream *sse.Stream
 	names  map[reflect.Type]string
 }
 
-// Send writes data as the event its type is registered under. Strings and byte slices are written as they are,
-// other values as JSON. It returns ErrUnknownEvent for data of another type, and the stream's error once the
+// Send writes data as the event its type is registered under. Strings, byte slices and json.RawMessage are written
+// as they are, other values as JSON; a pointer, at any depth, is sent as the value it points to. It returns
+// ErrUnknownEvent for data of another type, ErrNilEventData for a nil pointer, and the stream's error once the
 // stream has ended, such as when the client went away.
 func (s *SSESender) Send(data any) error {
 	return s.SendWithID("", data)
@@ -1204,22 +1207,17 @@ func (s *SSESender) SendWithID(id string, data any) error {
 	if !ok {
 		return fmt.Errorf("%w: %T", ErrUnknownEvent, data)
 	}
-	// The stream writes a string, a byte slice and raw JSON as they are, and any other value as JSON: a pointer to
-	// one of them is sent as the value, as its event's schema describes it.
-	switch value := data.(type) {
-	case *string:
-		if value != nil {
-			data = *value
+	// The stream writes a string, a byte slice and raw JSON as they are, and any other value as JSON. The event was
+	// found by the type behind every pointer, so the value is sent from there too, whatever the pointer depth; a nil
+	// pointer has no value to send.
+	rv := reflect.ValueOf(data)
+	for rv.Kind() == reflect.Pointer {
+		if rv.IsNil() {
+			return fmt.Errorf("%w: event %q", ErrNilEventData, name)
 		}
-	case *[]byte:
-		if value != nil {
-			data = *value
-		}
-	case *json.RawMessage:
-		if value != nil {
-			data = *value
-		}
+		rv = rv.Elem()
 	}
+	data = rv.Interface()
 	if err := s.stream.Event(sse.Event{Name: name, ID: id, Data: data}); err != nil {
 		return fmt.Errorf("openapi: send event %q: %w", name, err)
 	}

@@ -636,6 +636,10 @@ func Test_OpenAPI_TypedDoesNotNegotiateABodylessOnlyStatus(t *testing.T) {
 		WithStatus(fiber.StatusNoContent), WithProduces(fiber.MIMEApplicationJSON, fiber.MIMEApplicationXML))
 	apptest.Expect(t, app, apptest.Req(fiber.MethodDelete, "/", apptest.WithHeader(fiber.HeaderAccept, "text/html")), fiber.StatusNoContent)
 	apptest.Expect(t, app, apptest.Req(fiber.MethodPut, "/", apptest.WithHeader(fiber.HeaderAccept, "text/html")), fiber.StatusNotAcceptable) // a StatusCoder may pick a status with a body
+	// Without a StatusCoder the first status is the only one answered, so a later status with a body changes nothing.
+	Typed(app, fiber.MethodPatch, "/", func(_ fiber.Ctx, _ *Empty) (*negotiatedPet, error) { return &negotiatedPet{}, nil },
+		WithStatus(fiber.StatusNoContent, fiber.StatusOK), WithProduces(fiber.MIMEApplicationJSON, fiber.MIMEApplicationXML))
+	apptest.Expect(t, app, apptest.Req(fiber.MethodPatch, "/", apptest.WithHeader(fiber.HeaderAccept, "text/html")), fiber.StatusNoContent)
 }
 
 func Test_OpenAPI_TypedNormalizesTheMethod(t *testing.T) {
@@ -786,14 +790,20 @@ func Test_OpenAPI_TypedSSEEventsAsTheyAreSent(t *testing.T) {
 	app := fiber.New()
 	TypedSSE(app, "/", map[string]any{"note": "", "raw": []byte(nil), "json": json.RawMessage(nil)}, func(_ fiber.Ctx, _ *Empty, send *SSESender) error {
 		note, raw, doc := "ready", []byte("hi"), json.RawMessage(`{"a":1}`)
-		for _, data := range []any{&note, &raw, &doc} {
+		notePtr := &note
+		var nilNote *string
+		if err := send.Send(&nilNote); !errors.Is(err, ErrNilEventData) {
+			return fmt.Errorf("a nil pointer at any depth sends nothing, got %w", err)
+		}
+		for _, data := range []any{&note, &notePtr, &raw, &doc} {
 			if err := send.Send(data); err != nil {
 				return err
 			}
 		}
 		return nil
 	}, WithSSEConfig(sse.Config{DisableHeartbeat: true}))
-	apptest.ExpectBody(t, app, "/", fiber.StatusOK, ":\n\nevent: note\ndata: ready\n\nevent: raw\ndata: hi\n\nevent: json\ndata: {\"a\":1}\n\n")
+	apptest.ExpectBody(t, app, "/", fiber.StatusOK,
+		":\n\nevent: note\ndata: ready\n\nevent: note\ndata: ready\n\nevent: raw\ndata: hi\n\nevent: json\ndata: {\"a\":1}\n\n")
 	spec := modelSpec(t, app, Config{OpenAPIVersion: "3.2.0"})
 	media := requireMap(t, requireMap(t, rfResp(t, spec, "/", "get", "200")["content"])[fiber.MIMETextEventStream])
 	data := map[string]any{}

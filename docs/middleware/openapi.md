@@ -961,11 +961,12 @@ openapi.TypedSSE(app, "/orders/:id/events", map[string]any{
 - The request (`*OrderRef`) is bound, transformed and validated before the stream
   starts, as on a [typed route](#typed-routes), so a bad request is answered with
   a `400` rather than a stream; `WithStrict` rejects undeclared query parameters.
-- `Send` writes strings, byte slices and `json.RawMessage` as they are (pointers
-  to them too) and other values as JSON, so a `[]byte` event is documented as a
-  string and a `json.RawMessage` one with an empty schema. It returns
-  `openapi.ErrUnknownEvent` for data of a type no event has, and the stream's
-  error once the stream has ended, such as when the client went away.
+- `Send` writes strings, byte slices and `json.RawMessage` as they are and other
+  values as JSON, so a `[]byte` event is documented as a string and a
+  `json.RawMessage` one with an empty schema. A pointer, at any depth, is sent as
+  the value it points to, and a nil one returns `openapi.ErrNilEventData`. It
+  returns `openapi.ErrUnknownEvent` for data of a type no event has, and the
+  stream's error once the stream has ended, such as when the client went away.
 - The status and headers are sent when the stream opens, before the handler
   runs, so an error the handler returns cannot become an HTTP error: the
   stream's `OnClose` receives it. `WithErrors` document the answers given
