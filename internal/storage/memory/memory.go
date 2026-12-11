@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"strconv"
 	"sync"
 	"time"
 
@@ -237,6 +238,33 @@ func (s *Storage) Keys() ([][]byte, error) {
 	}
 
 	return keys, nil
+}
+
+// IncrementWithContext atomically adds delta to the counter under key, the
+// optional fiber.IncrementStorage capability: a key without a live counter
+// starts one at delta that expires after exp, unless delta is below 1, and the
+// expiry of a live counter never changes. Counters expire by whole seconds, as
+// every entry does, so the time left it returns is whole seconds too.
+func (s *Storage) IncrementWithContext(ctx context.Context, key string, delta int64, exp time.Duration) (int64, time.Duration, error) {
+	if err := wrapContextError(ctx, "increment"); err != nil {
+		return 0, 0, err
+	}
+	now := utils.Timestamp()
+	s.mux.Lock()
+	defer s.mux.Unlock()
+	if v, ok := s.db[key]; ok && v.expiry > now {
+		if count, err := strconv.ParseInt(utils.UnsafeString(v.data), 10, 64); err == nil {
+			count += delta
+			// A string key is stored anew on assignment, so it is copied as Set copies it.
+			s.db[utils.CopyString(key)] = Entry{data: strconv.AppendInt(nil, count, 10), expiry: v.expiry}
+			return count, time.Duration(v.expiry-now) * time.Second, nil
+		}
+	}
+	if delta < 1 {
+		return 0, 0, nil
+	}
+	s.db[utils.CopyString(key)] = Entry{data: strconv.AppendInt(nil, delta, 10), expiry: absoluteExpiry(exp)}
+	return delta, time.Duration(ceilSeconds(exp)) * time.Second, nil
 }
 
 func wrapContextError(ctx context.Context, op string) error {

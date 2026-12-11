@@ -1,0 +1,305 @@
+package limiter
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/gofiber/fiber/v3/internal/clocktest"
+	"github.com/gofiber/fiber/v3/internal/storage/memory"
+	"github.com/gofiber/fiber/v3/internal/storagetest"
+)
+
+// slowCounters adds a round-trip delay to every operation, as a network storage would.
+type slowCounters struct {
+	*storagetest.Counters
+	delay time.Duration
+}
+
+func (s *slowCounters) GetWithContext(ctx context.Context, key string) ([]byte, error) {
+	time.Sleep(s.delay)
+	return s.Counters.GetWithContext(ctx, key)
+}
+
+func (s *slowCounters) SetWithContext(ctx context.Context, key string, val []byte, exp time.Duration) error {
+	time.Sleep(s.delay)
+	return s.Counters.SetWithContext(ctx, key, val, exp)
+}
+
+func (s *slowCounters) IncrementWithContext(ctx context.Context, key string, delta int64, exp time.Duration) (int64, time.Duration, error) {
+	time.Sleep(s.delay)
+	return s.Counters.IncrementWithContext(ctx, key, delta, exp)
+}
+
+// sendConcurrently sends n requests split over apps at once and returns how many were admitted.
+func sendConcurrently(t *testing.T, apps []*fiber.App, n int) int64 {
+	t.Helper()
+	var admitted atomic.Int64
+	var wg sync.WaitGroup
+	for i := range n {
+		app := apps[i%len(apps)]
+		wg.Go(func() {
+			resp := apptest.Do(t, app, "/", fiber.TestConfig{Timeout: 30 * time.Second, FailOnTimeout: true})
+			if resp.StatusCode == fiber.StatusOK {
+				admitted.Add(1)
+			}
+		})
+	}
+	wg.Wait()
+	return admitted.Load()
+}
+
+// Limiters that share a storage and a key, as instances behind a load balancer do, admit exactly Max
+// between them: each hit is one atomic increment, so no limiter's count overwrites another's.
+// FixedWindow admits up to about Max per limiter here, since each limiter serializes only its own requests.
+func Test_Limiter_AtomicFixedWindow_SharedStorage(t *testing.T) {
+	t.Parallel()
+	const maxRequests, requests = 50, 400
+	for _, tc := range []struct {
+		name     string
+		limiters int
+		delay    time.Duration
+	}{
+		{name: "2 limiters", limiters: 2},
+		{name: "2 limiters, slow storage", limiters: 2, delay: 200 * time.Microsecond},
+		{name: "4 limiters, slow storage", limiters: 4, delay: 200 * time.Microsecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			storage := &slowCounters{Counters: storagetest.NewCounters(nil), delay: tc.delay}
+			apps := make([]*fiber.App, tc.limiters)
+			for i := range apps {
+				apps[i] = limiterTestApp(&Config{
+					Storage:           storage,
+					Max:               maxRequests,
+					Expiration:        time.Minute,
+					LimiterMiddleware: AtomicFixedWindow{},
+					KeyGenerator:      func(fiber.Ctx) string { return "shared" },
+				})
+			}
+			require.Equal(t, int64(maxRequests), sendConcurrently(t, apps, requests))
+			require.Equal(t, []byte("400"), storage.Data[counterPrefix+"shared"], "every request counted once")
+		})
+	}
+}
+
+// The window opens with the first hit and lasts Expiration as the storage keeps it; the headers and
+// Retry-After count down from there.
+func Test_Limiter_AtomicFixedWindow_Window(t *testing.T) {
+	t.Parallel()
+	clock := clocktest.NewClock(time.Unix(1_700_000_000, 0))
+	storage := storagetest.NewCounters(clock.Now)
+	app := limiterTestApp(&Config{Storage: storage, Max: 2, Expiration: 10 * time.Second, LimiterMiddleware: AtomicFixedWindow{}, clock: clock.Now})
+
+	expect := func(status int, remaining, reset string) {
+		t.Helper()
+		resp := apptest.Expect(t, app, "/", status)
+		if status == fiber.StatusOK {
+			require.Equal(t, "2", resp.Header.Get(xRateLimitLimit))
+			require.Equal(t, remaining, resp.Header.Get(xRateLimitRemaining))
+			require.Equal(t, reset, resp.Header.Get(xRateLimitReset))
+			return
+		}
+		require.Equal(t, reset, resp.Header.Get(fiber.HeaderRetryAfter))
+	}
+	expect(fiber.StatusOK, "1", "10")
+	clock.Add(3 * time.Second)
+	expect(fiber.StatusOK, "0", "7")
+	expect(fiber.StatusTooManyRequests, "", "7")
+	clock.Add(6500 * time.Millisecond)
+	expect(fiber.StatusTooManyRequests, "", "1")
+	clock.Add(500 * time.Millisecond)
+	expect(fiber.StatusOK, "1", "10")
+}
+
+// The Skip options give a hit back with a second increment of -1, while its window is open.
+func Test_Limiter_AtomicFixedWindow_Skip(t *testing.T) {
+	t.Parallel()
+	failing := func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusInternalServerError) }
+	passing := func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) }
+	for _, tc := range []struct {
+		handler      fiber.Handler
+		limitReached fiber.Handler
+		name         string
+		count        string // the counter after the requests
+		statuses     []int
+		skipFailed   bool
+		skipSuccess  bool
+	}{
+		{name: "no skip counts every request", handler: passing, statuses: []int{200, 429, 429}, count: "3"},
+		{name: "skip failed gives failed requests back", handler: failing, skipFailed: true, statuses: []int{500, 500, 500}, count: "0"},
+		{name: "skip failed gives refusals back", handler: passing, skipFailed: true, statuses: []int{200, 429, 429}, count: "1"},
+		{
+			name: "a refusal answered below 400 counts", handler: passing, skipFailed: true, statuses: []int{200, 200, 200}, count: "3",
+			limitReached: func(c fiber.Ctx) error { return c.Status(fiber.StatusOK).SendString("slow down") },
+		},
+		{name: "skip successful gives passing requests back", handler: passing, skipSuccess: true, statuses: []int{200, 200, 200}, count: "0"},
+		{name: "skip successful keeps refusals", handler: failing, skipSuccess: true, statuses: []int{500, 429, 429}, count: "3"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			storage := storagetest.NewCounters(nil)
+			app := fiber.New()
+			app.Use(New(Config{
+				Storage: storage, Max: 1, Expiration: time.Minute, LimiterMiddleware: AtomicFixedWindow{},
+				SkipFailedRequests: tc.skipFailed, SkipSuccessfulRequests: tc.skipSuccess, LimitReached: tc.limitReached,
+			}))
+			app.Get("/", tc.handler)
+			for i, status := range tc.statuses {
+				require.Equal(t, status, apptest.Do(t, app, "/").StatusCode, "request %d", i)
+			}
+			require.Equal(t, []byte(tc.count), storage.Data[counterPrefix+"0.0.0.0"])
+		})
+	}
+}
+
+// A hit is not given back once its window has ended: the counter may already belong to the next window.
+func Test_Limiter_AtomicFixedWindow_NoCreditAfterWindow(t *testing.T) {
+	t.Parallel()
+	clock := clocktest.NewClock(time.Unix(1_700_000_000, 0))
+	storage := storagetest.NewCounters(clock.Now)
+	app := fiber.New()
+	app.Use(New(Config{
+		Storage: storage, Max: 5, Expiration: 10 * time.Second, LimiterMiddleware: AtomicFixedWindow{},
+		SkipSuccessfulRequests: true, clock: clock.Now,
+	}))
+	app.Get("/", func(c fiber.Ctx) error {
+		clock.Add(10 * time.Second)
+		return c.SendStatus(fiber.StatusOK)
+	})
+	apptest.Expect(t, app, "/", fiber.StatusOK)
+	require.Len(t, storage.Calls(storagetest.OpIncrement), 1, "only the hit, no credit")
+}
+
+func Test_Limiter_AtomicFixedWindow_StorageErrors(t *testing.T) {
+	t.Parallel()
+	errBoom := errors.New("boom")
+	for _, tc := range []struct {
+		name     string
+		want     string
+		failOn   int64 // the delta whose increment fails
+		redacted bool
+		skip     bool
+	}{
+		{name: "counting fails, key redacted", failOn: 1, redacted: true, want: "limiter: failed to count key"},
+		{name: "counting fails, key shown", failOn: 1, want: `limiter: failed to count key "` + counterPrefix + "0.0.0.0"},
+		{name: "giving back fails", failOn: -1, skip: true, redacted: true, want: "limiter: failed to persist state"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			storage := &failingDelta{Counters: storagetest.NewCounters(nil), delta: tc.failOn, err: errBoom}
+			var captured limiterTestCapture
+			app := limiterTestApp(&Config{
+				Storage: storage, LimiterMiddleware: AtomicFixedWindow{}, DisableValueRedaction: !tc.redacted,
+				SkipSuccessfulRequests: tc.skip,
+			}, captured.config())
+			apptest.Expect(t, app, "/", fiber.StatusInternalServerError)
+			require.ErrorIs(t, captured.err, errBoom)
+			require.ErrorContains(t, captured.err, tc.want)
+			if tc.redacted {
+				require.NotContains(t, captured.err.Error(), "0.0.0.0")
+			}
+		})
+	}
+}
+
+// failingDelta fails the increments of one delta with err.
+type failingDelta struct {
+	*storagetest.Counters
+	err   error
+	delta int64
+}
+
+func (f *failingDelta) IncrementWithContext(ctx context.Context, key string, delta int64, exp time.Duration) (int64, time.Duration, error) {
+	if delta == f.delta {
+		return 0, 0, f.err
+	}
+	return f.Counters.IncrementWithContext(ctx, key, delta, exp)
+}
+
+// Without fiber.IncrementStorage, AtomicFixedWindow is FixedWindow: it reads and writes the entry.
+func Test_Limiter_AtomicFixedWindow_Fallback(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		storage *storagetest.Memory
+		name    string
+	}{
+		{name: "built-in store"},
+		{name: "storage without increments", storage: storagetest.New()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := &Config{Max: 1, Expiration: time.Minute, LimiterMiddleware: AtomicFixedWindow{}}
+			if tc.storage != nil {
+				cfg.Storage = tc.storage
+			}
+			app := limiterTestApp(cfg)
+			apptest.Expect(t, app, "/", fiber.StatusOK)
+			apptest.Expect(t, app, "/", fiber.StatusTooManyRequests)
+			if tc.storage != nil {
+				require.Equal(t, []string{storagePrefix + "0.0.0.0", storagePrefix + "0.0.0.0"}, tc.storage.CallKeys(storagetest.OpSet))
+			}
+		})
+	}
+}
+
+// Counters live under their own prefix, bounded as FixedWindow bounds its keys, apart from the entries
+// FixedWindow keeps in the same storage.
+func Test_Limiter_AtomicFixedWindow_Keys(t *testing.T) {
+	t.Parallel()
+	long := strings.Repeat("k", maxKeyLength+1)
+	storage := storagetest.NewCounters(nil)
+	require.NoError(t, storage.Set(storagePrefix+"client", []byte("entry"), 0))
+	app := limiterTestApp(&Config{
+		Storage: storage, LimiterMiddleware: AtomicFixedWindow{}, KeyGenerator: func(c fiber.Ctx) string { return c.Get("X-Client") },
+	})
+	apptest.Expect(t, app, apptest.Req(fiber.MethodGet, "/", apptest.WithHeader("X-Client", "client")), fiber.StatusOK)
+	apptest.Expect(t, app, apptest.Req(fiber.MethodGet, "/", apptest.WithHeader("X-Client", long)), fiber.StatusOK)
+	require.Equal(t, []string{counterPrefix + "client", counterPrefix + boundKey(long)}, storage.CallKeys(storagetest.OpIncrement))
+	require.Equal(t, []byte("entry"), storage.Data[storagePrefix+"client"], "FixedWindow's entry is left alone")
+}
+
+// Next and a zero MaxFunc skip the limiter without touching the storage.
+func Test_Limiter_AtomicFixedWindow_Skipped(t *testing.T) {
+	t.Parallel()
+	for _, cfg := range []Config{
+		{Next: func(fiber.Ctx) bool { return true }},
+		{MaxFunc: func(fiber.Ctx) int { return 0 }},
+	} {
+		storage := storagetest.NewCounters(nil)
+		cfg.Storage, cfg.LimiterMiddleware = storage, AtomicFixedWindow{}
+		apptest.Expect(t, limiterTestApp(&cfg), "/", fiber.StatusOK)
+		require.Empty(t, storage.Calls(storagetest.OpIncrement))
+	}
+}
+
+// The storage call carries the request's context.
+func Test_Limiter_AtomicFixedWindow_RequestContext(t *testing.T) {
+	t.Parallel()
+	storage := storagetest.NewCounters(nil)
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		c.SetContext(storagetest.Marked("request"))
+		return c.Next()
+	})
+	app.Use(New(Config{Storage: storage, LimiterMiddleware: AtomicFixedWindow{}}))
+	app.Get("/", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
+	apptest.Expect(t, app, "/", fiber.StatusOK)
+	require.Equal(t, "request", storage.Calls(storagetest.OpIncrement)[0].Marker)
+}
+
+func Benchmark_Limiter_Atomic(b *testing.B) {
+	h, fctx := limiterBenchHandler(&Config{Max: 100, Expiration: 60 * time.Second, Storage: memory.New(), LimiterMiddleware: AtomicFixedWindow{}})
+
+	for b.Loop() {
+		h(fctx)
+	}
+}
