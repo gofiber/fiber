@@ -1034,6 +1034,55 @@ This would make a Test that has no timeout.
 
 :::
 
+## Benchmark
+
+`Benchmark` measures a request through the app in a Go benchmark. Call it once in a benchmark function, with a request built as for [`Test`](#test): it runs the iterations, keeps its own setup and teardown off the timer and reports allocations. It returns the response to the last iteration, as `Test` returns one, so the benchmark can check that it measured the response it meant to.
+
+```go title="Signature"
+func (app *App) Benchmark(b *testing.B, req *http.Request, config ...BenchmarkConfig) *http.Response
+```
+
+```go title="hello_test.go"
+package main
+
+import (
+    "net/http/httptest"
+    "testing"
+
+    "github.com/gofiber/fiber/v3"
+)
+
+func BenchmarkHello(b *testing.B) {
+    app := fiber.New()
+    app.Get("/hello", func(c fiber.Ctx) error {
+        return c.SendString("Hello, World!")
+    })
+
+    resp := app.Benchmark(b, httptest.NewRequest(fiber.MethodGet, "/hello", nil))
+    if resp.StatusCode != fiber.StatusOK {
+        b.Fatalf("status = %d", resp.StatusCode)
+    }
+}
+```
+
+Run it with `go test -bench Hello`. By default every iteration sends the request over a kept-alive in-memory connection, so it takes the path a request takes through a running server: fasthttp parses the request, the app routes it and runs its handlers, and the response is written and read back. Set `HandlerOnly` to measure the app alone: a copy of the parsed request is passed straight to the app's [`Handler`](#handler) on a reused request context, which leaves out parsing the request, the server's limits such as `BodyLimit`, writing the response and the headers the server adds to it, such as `Date`.
+
+| Property    | Type   | Description                                                                                                                                              | Default |
+|:------------|:-------|:---------------------------------------------------------------------------------------------------------------------------------------------------------|:--------|
+| HandlerOnly | `bool` | Pass a copy of the parsed request straight to the app's handler on a reused request context instead of sending it over an in-memory connection.         | `false` |
+| Parallel    | `bool` | Run the iterations with `b.RunParallel`, each goroutine on its own connection, or on its own request context with `HandlerOnly`.                         | `false` |
+
+```go title="Handler only, in parallel"
+app.Benchmark(b, req, fiber.BenchmarkConfig{HandlerOnly: true, Parallel: true})
+```
+
+- The request is prepared as `Test` prepares it: a body of unknown length is read once and sent with its measured `Content-Length` on every iteration, and an `https://` target is served as a TLS connection.
+- `Benchmark` serves the app the way `Test` does. It runs neither the [`OnListen`](./hooks.md#onlisten) hooks nor the startup message, it can run while the app serves on a listener, and once it returns the app can serve, be tested and shut down as before.
+- A response that closes the connection, such as the response to a `Connection: close` request or any response of an app with `DisableKeepalive`, makes the next iteration dial again, and a connection the server closes after [`IdleTimeout`](./fiber.md#idletimeout) is replaced.
+- `Benchmark` runs `b.Loop` or `b.RunParallel` itself, so call it once per benchmark function and use `b.Run` to measure several requests. With `Parallel`, it returns the last response of one of the goroutines.
+- A request that fails, such as one the app answers by closing the connection with [`Drop`](./ctx.md#drop), stops the benchmark with `b.Fatal`. A handler that never answers blocks the benchmark until `go test -timeout` ends the run.
+- With `HandlerOnly`, a body the handler streams, for example with `SendStreamWriter`, is not read during the iterations, so producing it is not measured.
+
 ## Hooks
 
 `Hooks` is a method to return the [hooks](./hooks.md) property.

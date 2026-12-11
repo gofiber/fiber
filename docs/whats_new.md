@@ -108,6 +108,7 @@ We have made several changes to the Fiber app, including:
 - **GetBytes / GetString**: Helpers that detach values only when `Immutable` is enabled and the data still references request or response buffers. Access via `c.App().GetString` and `c.App().GetBytes`.
 - **ReloadViews**: Lets you re-run the configured view engine's `Load()` logic at runtime, including guard rails for missing or nil view engines so development hot-reload hooks can refresh templates safely.
 - **Render**: Renders a template through the configured view engine to any `io.Writer`, applying `Config.ViewsLayout` unless you pass layouts, and returns `ErrNoViewEngineConfigured` when no engine is set. See [Render](./api/app.md#render).
+- **Benchmark**: Runs a request through the app in a Go benchmark with `app.Benchmark(b, req)`, over a kept-alive in-memory connection or, with `BenchmarkConfig.HandlerOnly`, straight through the app's handler, and `BenchmarkConfig.Parallel` spreads the iterations over `b.RunParallel`. Unlike `app.Test`, which sets everything up again for every request, it sets up once and reuses the connection, so the numbers measure the app. See [Benchmark](./api/app.md#benchmark).
 
 #### Custom Route Constraints
 

@@ -165,3 +165,4 @@ func main() {
 
 - [Zero Allocation](../intro.md#zero-allocation): why `Ctx` values are reused across requests and how to copy them safely
 - [Benchmarks](../extra/benchmarks.md): how Fiber compares to other frameworks
+- [`app.Benchmark`](../api/app.md#benchmark): measure a request through your own app with `go test -bench`
