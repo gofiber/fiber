@@ -1514,6 +1514,8 @@ func exportApp(version string) *fiber.App {
 		WithStrictBody(), WithErrors(fiber.StatusConflict), WithErrorsFrom(fiber.NewError(fiber.StatusNotFound, "No such user")))
 	TypedSSE(app, "/events/:id", map[string]any{"status": orderStatus{}, "shipped": orderShipment{}, "note": ""},
 		func(_ fiber.Ctx, _ *orderRef, _ *SSESender) error { return nil }, WithStrict())
+	Typed(app, fiber.MethodPut, "/validated/:id", func(_ fiber.Ctx, _ *svOrder) (*Empty, error) { return &Empty{}, nil },
+		WithSchemaValidation(), WithStrict())
 	Typed(app, fiber.MethodPut, "/upsert", func(_ fiber.Ctx, _ *Empty) (*upserted, error) { return &upserted{}, nil },
 		WithStatus(fiber.StatusOK, fiber.StatusCreated, fiber.StatusNotModified))
 

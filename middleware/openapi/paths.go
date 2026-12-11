@@ -524,7 +524,7 @@ func datetimeLayoutFormat(args []string) string {
 	}
 	switch args[0] {
 	case time.RFC3339, time.RFC3339Nano:
-		return "date-time"
+		return formatDateTime
 	case time.DateOnly:
 		return "date"
 	case time.TimeOnly:

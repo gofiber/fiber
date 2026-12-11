@@ -1,0 +1,355 @@
+package openapi
+
+// Tests for schemavalidation.go and schemacheck.go: requests validated against the schemas their route documents.
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/gofiber/fiber/v3/middleware/sse"
+
+	"github.com/stretchr/testify/require"
+)
+
+type svAddress struct {
+	Street string `json:"street" validate:"required,min=3"`
+	Zip    string `json:"zip,omitempty" validate:"omitempty,len=5"`
+}
+
+type svItem struct {
+	SKU string `json:"sku" validate:"required"`
+	Qty int    `json:"qty" validate:"gte=1,lte=10"`
+}
+
+type svOrder struct {
+	Note     *string   `json:"note"`
+	Token    string    `header:"X-Token" validate:"omitempty,uuid"`
+	Email    string    `json:"email" validate:"required,email"`
+	Kind     string    `json:"kind" validate:"oneof=a b"`
+	ServerID string    `json:"server_id" openapi:"readOnly"`
+	Address  svAddress `json:"address"`
+	Tags     []string  `query:"tags"`
+	Items    []svItem  `json:"items" validate:"min=1,dive"`
+	ID       int       `uri:"id" validate:"gte=1"`
+	Page     int       `query:"page,required" validate:"lte=100"`
+	Debug    bool      `query:"debug"`
+}
+
+const svValidBody = `{"email":"a@b.co","kind":"a","note":null,"address":{"street":"Main"},"items":[{"sku":"x","qty":2}]}`
+
+// svApp registers PUT /orders/:id with schema validation, and the same route with a strict body.
+func svApp() *fiber.App {
+	app := fiber.New(fiber.Config{ErrorHandler: ProblemErrorHandler})
+	echo := func(_ fiber.Ctx, req *svOrder) (*userResponse, error) { return &userResponse{Echo: req.Email}, nil }
+	Typed(app, fiber.MethodPut, "/orders/:id", echo, WithSchemaValidation())
+	Typed(app, fiber.MethodPut, "/strict/:id", echo, WithSchemaValidation(), WithStrictBody())
+	return app
+}
+
+func svPut(target, body string, opts ...func(*http.Request)) *http.Request {
+	req := strictPost(target, fiber.MIMEApplicationJSON, body)
+	req.Method = fiber.MethodPut
+	for _, opt := range opts {
+		opt(req)
+	}
+	return req
+}
+
+// svErrors sends req and returns the errors of the 400 it is answered with.
+func svErrors(t *testing.T, app *fiber.App, req *http.Request) []FieldError {
+	t.Helper()
+	var problem struct {
+		Errors []FieldError `json:"errors"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(apptest.Body(t, apptest.Expect(t, app, req, fiber.StatusBadRequest))), &problem))
+	return problem.Errors
+}
+
+func Test_OpenAPI_SchemaValidationAcceptsAValidRequest(t *testing.T) {
+	t.Parallel()
+	app := svApp()
+	apptest.ExpectBody(t, app, svPut("/orders/3?page=2&tags=a,b&debug=1&PAGE=2", svValidBody), fiber.StatusOK, `{"echo":"a@b.co"}`)
+	apptest.ExpectBody(t, app, svPut("/orders/3?page=2&tags[]=a", svValidBody, func(r *http.Request) {
+		r.Header.Set("X-Token", "0b7f7fd8-6b1c-4f8e-9c55-2a6a39e8a1c0")
+	}), fiber.StatusOK, `{"echo":"a@b.co"}`)
+}
+
+func Test_OpenAPI_SchemaValidationListsEachFailure(t *testing.T) {
+	t.Parallel()
+	app := svApp()
+	for _, tc := range []struct {
+		req  *http.Request
+		name string
+		want []FieldError
+	}{
+		{name: "parameters", req: svPut("/orders/0?page=abc&debug=yes", svValidBody, func(r *http.Request) { r.Header.Set("X-Token", "nope") }), want: []FieldError{
+			{Field: "id", In: "path", Rule: "minimum", Param: "1", Detail: "must be at least 1"},
+			{Field: "page", In: "query", Rule: "type", Param: "integer", Detail: "must be an integer"},
+			{Field: "debug", In: "query", Rule: "type", Param: "boolean", Detail: "must be a boolean"},
+			{Field: "X-Token", In: "header", Rule: "format", Param: "uuid", Detail: "must be a valid uuid"},
+		}},
+		{name: "missing and empty parameters", req: svPut("/orders/1?page=", svValidBody), want: []FieldError{
+			{Field: "page", In: "query", Rule: "type", Param: "integer", Detail: "must be an integer"},
+		}},
+		{name: "required parameter", req: svPut("/orders/1", svValidBody), want: []FieldError{
+			{Field: "page", In: "query", Rule: "required", Detail: "is required"},
+		}},
+		{name: "bounds", req: svPut("/orders/1?page=101", svValidBody), want: []FieldError{
+			{Field: "page", In: "query", Rule: "maximum", Param: "100", Detail: "must be at most 100"},
+		}},
+		{name: "body", req: svPut("/orders/1?page=1", `{"email":"nope","kind":"c","note":3,"server_id":"s","address":{"street":"ab","zip":"1"},"items":[{"qty":11},{"sku":"y","qty":1.5}]}`), want: []FieldError{
+			{Field: "address.street", In: "body", Rule: "minLength", Param: "3", Detail: "must have at least 3 characters"},
+			{Field: "email", In: "body", Rule: "format", Param: "email", Detail: "must be a valid email"},
+			{Field: "items[0].sku", In: "body", Rule: "required", Detail: "is required"},
+			{Field: "items[0].qty", In: "body", Rule: "maximum", Param: "10", Detail: "must be at most 10"},
+			{Field: "items[1].qty", In: "body", Rule: "type", Param: "integer", Detail: "must be an integer"},
+			{Field: "kind", In: "body", Rule: "enum", Param: "a,b", Detail: "must be one of: a, b"},
+			{Field: "note", In: "body", Rule: "type", Param: "string", Detail: "must be a string"},
+			{Field: "server_id", In: "body", Rule: "readOnly", Detail: "is read-only and must not be sent"},
+		}},
+		{name: "keys match exactly", req: svPut("/orders/1?page=1", `{"EMAIL":"a@b.co","kind":"a","note":null,"address":{"street":"Main"},"items":[{"sku":"x","qty":2}]}`), want: []FieldError{
+			{Field: "email", In: "body", Rule: "required", Detail: "is required"},
+		}},
+		{name: "empty body", req: svPut("/orders/1?page=1", ""), want: []FieldError{
+			{In: "body", Rule: "required", Detail: "a body is required"},
+		}},
+		{name: "strict body", req: svPut("/strict/1?page=1", `{"email":"a@b.co","kind":"a","note":null,"address":{"street":"Main","zip2":"x"},"items":[{"sku":"x","qty":2}]}`), want: []FieldError{
+			{Field: "address.zip2", In: "body", Rule: "unknown", Detail: "is not a known field"},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, tc.want, svErrors(t, app, tc.req))
+		})
+	}
+}
+
+func Test_OpenAPI_SchemaValidationAnswersOtherBodies(t *testing.T) {
+	t.Parallel()
+	app := svApp()
+	form := strictPost("/orders/1?page=1", fiber.MIMEApplicationForm, "email=a")
+	form.Method = fiber.MethodPut
+	apptest.Expect(t, app, form, fiber.StatusUnsupportedMediaType)
+	apptest.Expect(t, app, svPut("/orders/1?page=1", `{"email":`), fiber.StatusBadRequest)
+
+	var captured error
+	plain := fiber.New(fiber.Config{ErrorHandler: func(c fiber.Ctx, err error) error {
+		captured = err
+		return fiber.DefaultErrorHandler(c, err)
+	}})
+	Typed(plain, fiber.MethodGet, "/", func(_ fiber.Ctx, _ *svOrder) (*Empty, error) { return &Empty{}, nil }, WithSchemaValidation())
+	apptest.ExpectBody(t, plain, "/", fiber.StatusBadRequest, "Bad request: the request does not match its schema")
+	ve, ok := captured.(*ValidationError) //nolint:errorlint // the route returns it unwrapped
+	require.True(t, ok)
+	require.Equal(t, []FieldError{{Field: "page", In: "query", Rule: "required", Detail: "is required"}}, ve.Fields, "a GET has no body to check")
+}
+
+func Test_OpenAPI_SchemaValidationCapsTheErrors(t *testing.T) {
+	t.Parallel()
+	items := make([]string, 100)
+	for i := range items {
+		items[i] = `{"qty":0}`
+	}
+	body := `{"email":"a@b.co","kind":"a","note":null,"address":{"street":"Main"},"items":[` + strings.Join(items, ",") + `]}`
+	require.Len(t, svErrors(t, svApp(), svPut("/orders/1?page=1", body)), maxSchemaErrors)
+}
+
+type svConditional struct {
+	A string `json:"a,omitempty"`
+	B string `json:"b,omitempty" validate:"required_with=A"`
+}
+
+func Test_OpenAPI_SchemaValidationEnforcesConditionalRules(t *testing.T) {
+	t.Parallel()
+	app := fiber.New(fiber.Config{ErrorHandler: ProblemErrorHandler})
+	Typed(app, fiber.MethodPost, "/", func(_ fiber.Ctx, _ *svConditional) (*Empty, error) { return &Empty{}, nil }, WithSchemaValidation())
+	apptest.Expect(t, app, rfJSONPost("/", `{}`), fiber.StatusNoContent)
+	apptest.Expect(t, app, rfJSONPost("/", `{"a":"x","b":"y"}`), fiber.StatusNoContent)
+	require.Equal(t, []FieldError{{Field: "b", In: "body", Rule: "required", Detail: "is required"}}, svErrors(t, app, rfJSONPost("/", `{"a":"x"}`)))
+}
+
+func Test_OpenAPI_SchemaValidationDocumentsItsAnswers(t *testing.T) {
+	t.Parallel()
+	app := svApp()
+	Typed(app, fiber.MethodGet, "/search", func(_ fiber.Ctx, _ *searchRequest) (*Empty, error) { return &Empty{}, nil }, WithSchemaValidation())
+	spec := modelSpec(t, app, Config{DefaultConsumes: fiber.MIMEApplicationXML})
+	put := modelOperation(t, spec, "/orders/{id}", "put")
+	require.Contains(t, chainResponses(t, put), "400", "without a StructValidator")
+	require.Contains(t, chainResponses(t, put), "415")
+	require.Equal(t, []string{fiber.MIMEApplicationJSON}, rfKeys(requireMap(t, requireMap(t, put["requestBody"])["content"])))
+	search := chainResponses(t, modelOperation(t, spec, "/search", "get"))
+	require.Contains(t, search, "400")
+	require.NotContains(t, search, "415")
+}
+
+// Test_OpenAPI_SchemaValidationMatchesTheDocument checks that a route validates against exactly what a 3.1 document
+// publishes for it: the body schema, the components it references and the parameter schemas.
+func Test_OpenAPI_SchemaValidationMatchesTheDocument(t *testing.T) {
+	t.Parallel()
+	for _, strict := range []bool{false, true} {
+		app := fiber.New()
+		var options []TypedOption
+		if strict {
+			options = append(options, WithStrictBody())
+		}
+		Typed(app, fiber.MethodPut, "/orders/:id", func(_ fiber.Ctx, _ *svOrder) (*Empty, error) { return &Empty{}, nil }, options...)
+		spec := modelSpec(t, app, Config{OpenAPIVersion: validationVersion})
+		rs := newRequestSchema(reflect.TypeFor[svOrder](), fiber.MethodPut, "/orders/:id", strict, tagJSON)
+
+		op := modelOperation(t, spec, "/orders/{id}", "put")
+		require.Equal(t, normalizeJSON(t, contentSchema(t, requireMap(t, op["requestBody"]))), normalizeJSON(t, rs.body), "strict=%v", strict)
+		components := modelSchemas(t, spec)
+		for name, schema := range rs.checker.components {
+			require.Equal(t, normalizeJSON(t, components[name]), normalizeJSON(t, schema), "strict=%v: component %s", strict, name)
+		}
+		params := chainParams(t, op)
+		require.Len(t, rs.params, len(params))
+		for i := range rs.params {
+			key := string(rs.params[i].In) + ":" + rs.params[i].Name
+			require.Equal(t, normalizeJSON(t, params[key]["schema"]), normalizeJSON(t, rs.params[i].Schema), key)
+			require.Equal(t, params[key]["required"], rs.params[i].Required, key)
+		}
+	}
+}
+
+// normalizeJSON round-trips a value through JSON, so a schema built in Go compares with one read from a document.
+func normalizeJSON(t *testing.T, v any) any {
+	t.Helper()
+	data, err := json.Marshal(v)
+	require.NoError(t, err)
+	var out any
+	require.NoError(t, json.Unmarshal(data, &out))
+	return out
+}
+
+type svBadPattern struct {
+	Code string `json:"code" openapi:"pattern:(?<=x)y"`
+}
+
+func Test_OpenAPI_SchemaValidationRejectsWhatItCannotCheck(t *testing.T) {
+	t.Parallel()
+	require.PanicsWithValue(t, "openapi: WithSchemaValidation validates a JSON body, and POST /f binds its body from a form or XML",
+		func() {
+			Typed(fiber.New(), fiber.MethodPost, "/f", func(_ fiber.Ctx, _ *validatedForm) (*Empty, error) { return &Empty{}, nil }, WithSchemaValidation())
+		})
+	require.Panics(t, func() {
+		Typed(fiber.New(), fiber.MethodPost, "/p", func(_ fiber.Ctx, _ *svBadPattern) (*Empty, error) { return &Empty{}, nil }, WithSchemaValidation())
+	})
+	require.NotPanics(t, func() {
+		Typed(fiber.New(), fiber.MethodGet, "/s", func(_ fiber.Ctx, _ *string) (*Empty, error) { return &Empty{}, nil }, WithSchemaValidation())
+	})
+}
+
+func Test_OpenAPI_SchemaValidationOfAnEventStream(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	TypedSSE(app, "/events/:id", map[string]any{"status": orderStatus{}}, func(_ fiber.Ctx, _ *svOrder, send *SSESender) error {
+		return send.Send(orderStatus{State: "ok"})
+	}, WithSchemaValidation(), WithSSEConfig(sse.Config{DisableHeartbeat: true}))
+	apptest.Expect(t, app, "/events/1", fiber.StatusBadRequest)
+	apptest.ExpectBody(t, app, "/events/1?page=1", fiber.StatusOK, ":\n\nevent: status\ndata: {\"state\":\"ok\"}\n\n")
+	require.Contains(t, chainResponses(t, modelOperation(t, modelSpec(t, app), "/events/{id}", "get")), "400")
+}
+
+// checkValue checks a JSON document against a schema with components, returning the rules that failed.
+func checkValue(t *testing.T, schema map[string]any, document string, components ...map[string]map[string]any) []string {
+	t.Helper()
+	var all map[string]map[string]any
+	if len(components) > 0 {
+		all = components[0]
+	}
+	checker := newSchemaChecker("test", all, schema)
+	decoder := json.NewDecoder(strings.NewReader(document))
+	decoder.UseNumber()
+	var value any
+	require.NoError(t, decoder.Decode(&value))
+	state := checkState{limit: maxSchemaErrors}
+	checker.check(schema, value, "", &state, 0)
+	rules := make([]string, len(state.errs))
+	for i, e := range state.errs {
+		rules[i] = e.Rule
+	}
+	return rules
+}
+
+func Test_OpenAPI_SchemaCheckKeywords(t *testing.T) {
+	t.Parallel()
+	str := map[string]any{"type": "string"}
+	integer := map[string]any{"type": "integer"}
+	for _, tc := range []struct {
+		schema   map[string]any
+		document string
+		want     []string
+	}{
+		{schema: map[string]any{"type": "number", "multipleOf": 0.5}, document: `1.5`},
+		{schema: map[string]any{"type": "number", "multipleOf": 0.5}, document: `1.2`, want: []string{"multipleOf"}},
+		{schema: map[string]any{"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1}, document: `0`, want: []string{"exclusiveMinimum"}},
+		{schema: map[string]any{"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1}, document: `1`, want: []string{"exclusiveMaximum"}},
+		{schema: map[string]any{"type": "integer", "exclusiveMinimum": true, "minimum": 0}, document: `0`},
+		{schema: map[string]any{"type": "integer", "format": "int32"}, document: `4294967296`, want: []string{"format"}},
+		{schema: map[string]any{"type": "integer", "enum": []any{int64(1), 2.0}}, document: `2`},
+		{schema: map[string]any{"type": "string", "nullable": true}, document: `null`},
+		{schema: map[string]any{"type": []any{"string", "null"}}, document: `null`},
+		{schema: map[string]any{"type": "string"}, document: `null`, want: []string{"type"}},
+		{schema: map[string]any{"const": "x"}, document: `"y"`, want: []string{"const"}},
+		{schema: map[string]any{"type": "array", "items": integer, "minItems": 2, "uniqueItems": true}, document: `[1,1]`, want: []string{"uniqueItems"}},
+		{schema: map[string]any{"type": "array", "maxItems": 1}, document: `[1,2]`, want: []string{"maxItems"}},
+		{schema: map[string]any{"enum": []any{[]any{1, 2}, map[string]any{"a": 1}}}, document: `{"a":1}`},
+		{schema: map[string]any{"enum": []any{[]any{1, 2}}}, document: `[1,3]`, want: []string{"enum"}},
+		{schema: map[string]any{"type": "object", "additionalProperties": integer, "minProperties": 1, "maxProperties": 1}, document: `{"a":"x","b":1}`, want: []string{"type", "maxProperties"}},
+		{schema: map[string]any{"type": "object", "minProperties": 1}, document: `{}`, want: []string{"minProperties"}},
+		{schema: map[string]any{"oneOf": []any{str, integer}}, document: `1`},
+		{schema: map[string]any{"oneOf": []any{str, map[string]any{}}}, document: `"x"`, want: []string{"oneOf"}},
+		{schema: map[string]any{"anyOf": []any{str, integer}}, document: `true`, want: []string{"anyOf"}},
+		{schema: map[string]any{"not": str}, document: `"x"`, want: []string{"not"}},
+		{schema: map[string]any{"if": map[string]any{"required": []any{"a"}}, "then": map[string]any{"required": []any{"b"}}, "else": map[string]any{"required": []any{"c"}}}, document: `{}`, want: []string{"required"}},
+		{schema: map[string]any{"type": "string", "maxLength": 2, "pattern": "^a"}, document: `"bcd"`, want: []string{"maxLength", "pattern"}},
+		{schema: map[string]any{"$ref": "#/components/schemas/Missing"}, document: `1`},
+		{schema: map[string]any{"type": "string", "format": "unknown-format"}, document: `"x"`},
+	} {
+		got := checkValue(t, tc.schema, tc.document)
+		if tc.want == nil {
+			tc.want = []string{}
+		}
+		require.Equal(t, tc.want, got, "%v against %s", tc.schema, tc.document)
+	}
+	loop := map[string]map[string]any{"A": {"$ref": "#/components/schemas/A"}}
+	require.Empty(t, checkValue(t, map[string]any{"$ref": "#/components/schemas/A"}, `1`, loop), "a reference loop ends")
+}
+
+func Test_OpenAPI_SchemaCheckFormats(t *testing.T) {
+	t.Parallel()
+	for format, cases := range map[string][2]string{
+		"date-time":     {"2026-12-11T10:00:00Z", "2026-12-11"},
+		"date":          {"2026-12-11", "11/12/2026"},
+		"time":          {"10:00:00", "10h"},
+		"email":         {"a@b.co", "Ann <a@b.co>"},
+		"uuid":          {"0b7f7fd8-6b1c-4f8e-9c55-2a6a39e8a1c0", "0b7f7fd8"},
+		"uri":           {"https://x.io/a", "/a"},
+		"uri-reference": {"/a", "%zz"},
+		"ipv4":          {"10.0.0.1", "::1"},
+		"ipv6":          {"::1", "10.0.0.1"},
+		"hostname":      {"api.example.com", "-bad-.com"},
+		"byte":          {"aGk=", "!!"},
+	} {
+		require.Empty(t, checkValue(t, map[string]any{"type": "string", "format": format}, fmt.Sprintf("%q", cases[0])), format)
+		require.Equal(t, []string{"format"}, checkValue(t, map[string]any{"type": "string", "format": format}, fmt.Sprintf("%q", cases[1])), format)
+	}
+}
+
+func Test_OpenAPI_ScalarParam(t *testing.T) {
+	t.Parallel()
+	require.Equal(t, json.Number("-3"), scalarParam("-3", "integer"))
+	require.Equal(t, "1.5", scalarParam("1.5", "integer"))
+	require.Equal(t, json.Number("1.5"), scalarParam("1.5", "number"))
+	require.Equal(t, "NaN", scalarParam("NaN", "number"))
+	require.Equal(t, true, scalarParam("T", "boolean"))
+	require.Equal(t, "x", scalarParam("x", ""))
+	require.Empty(t, primaryType(map[string]any{"type": []any{"null"}}))
+}

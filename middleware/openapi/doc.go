@@ -751,6 +751,10 @@ type Operation struct {
 	strictBody bool
 	// strictQuery is set by Typed with WithStrict: the route rejects query parameters it does not declare.
 	strictQuery bool
+	// validatesSchema is set by Typed with WithSchemaValidation: the route validates its requests against their
+	// schemas; validatesBody when it has a JSON body, which it answers 415 to in another media type.
+	validatesSchema bool
+	validatesBody   bool
 }
 
 // operationAnnotation is the key the Operation of a route is stored under with fiber's Annotate.

@@ -541,7 +541,7 @@ func typeSchemaOrAny(t reflect.Type, visited map[reflect.Type]bool, reg *schemaR
 
 // schemaPositions are the keywords whose value is a schema, or a list or map of schemas.
 var (
-	schemaKeywords    = []string{"items", schemaKeyAdditional, schemaKeyNot, "if", "then", "else", ruleContains, "propertyNames", "unevaluatedItems", "unevaluatedProperties"}
+	schemaKeywords    = []string{"items", schemaKeyAdditional, schemaKeyNot, "if", schemaKeyThen, "else", ruleContains, "propertyNames", "unevaluatedItems", "unevaluatedProperties"}
 	schemaListKeyword = []string{schemaKeyOneOf, schemaKeyAnyOf, schemaKeyAllOf, "prefixItems"}
 	schemaMapKeyword  = []string{schemaKeyProperties, "patternProperties", "$defs", "dependentSchemas"}
 )

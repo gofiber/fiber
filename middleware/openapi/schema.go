@@ -22,6 +22,7 @@ const maxPointerDepth = 32
 
 const (
 	formatEmail    = "email"
+	formatDateTime = "date-time"
 	formatUUID     = "uuid"
 	formatURI      = "uri"
 	formatIPv4     = "ipv4"
@@ -142,7 +143,7 @@ func typeSchema(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRegist
 	}
 
 	if t == timeType {
-		return map[string]any{schemaKeyType: schemaTypeString, schemaKeyFormat: "date-time"}
+		return map[string]any{schemaKeyType: schemaTypeString, schemaKeyFormat: formatDateTime}
 	}
 
 	if t == fileHeaderType {
@@ -756,7 +757,7 @@ func (t *validateTarget) apply(key, value string) {
 		}
 	case "datetime":
 		if value == time.RFC3339 {
-			setFormat(t.schema, "date-time")
+			setFormat(t.schema, formatDateTime)
 		}
 	case "eq":
 		t.equal(value)
@@ -1049,7 +1050,9 @@ func conditionalSchema(property string, rule conditionalRule, goNames map[string
 	present := func(name string) map[string]any { return filled(name, goTypes[name]) }
 	absent := func(name string) map[string]any { return map[string]any{schemaKeyNot: present(name)} }
 	then := present(property)
-	when := func(condition map[string]any) map[string]any { return map[string]any{"if": condition, "then": then} }
+	when := func(condition map[string]any) map[string]any {
+		return map[string]any{"if": condition, schemaKeyThen: then}
+	}
 
 	names := make([]string, 0, len(rule.args))
 	pairs := strings.HasSuffix(rule.name, "_if") || strings.HasSuffix(rule.name, "_unless")

@@ -31,6 +31,7 @@ const (
 	ruleContains        = "contains" // the validate rule, and the schema keyword of that name
 	ruleMin             = "min"
 	schemaKeyMinimum    = "minimum"
+	schemaKeyThen       = "then"
 	schemaKeyMaximum    = "maximum"
 	ruleGTE             = "gte"
 	ruleLen             = "len"
@@ -641,10 +642,10 @@ func (b *specBuilder) buildOperation(r *fiber.Route, facts *routeFacts, variant 
 	// A strict route rejects what it does not declare, with or without a validator; a strict body also a body
 	// that is not JSON.
 	strictErrors := map[string]string{}
-	if doc.strictBody || doc.strictQuery {
+	if doc.strictBody || doc.strictQuery || doc.validatesSchema {
 		strictErrors["400"] = "Bad Request"
 	}
-	if doc.strictBody {
+	if doc.strictBody || doc.validatesBody {
 		strictErrors["415"] = "Unsupported Media Type"
 	}
 	for status, description := range strictErrors {

@@ -51,6 +51,7 @@ type typedConfig struct {
 	errors            []ErrorDoc
 	statuses          []int
 	strict            bool // WithStrictBody: the route must have a JSON body, which rejects unknown fields
+	schemaValidation  bool
 	strictAll         bool // WithStrict: unknown query parameters are rejected, and unknown fields of a JSON body
 }
 
@@ -224,8 +225,8 @@ func Typed[Req, Res any](router fiber.Router, method, path string, handler func(
 	handlers := append(slices.Clone(cfg.middleware), wrapped)
 	doc := Doc(router.Add([]string{method}, path, handlers[0], handlers[1:]...))
 	var consumes []string
-	if request.binding.strict {
-		// A strict route answers 415 to anything but JSON, whatever Config.DefaultConsumes says.
+	if request.binding.strict || request.schema != nil {
+		// A strict or validating route answers 415 to anything but JSON, whatever Config.DefaultConsumes says.
 		consumes = []string{fiber.MIMEApplicationJSON}
 	}
 	documentTyped(doc, method, reflect.TypeFor[Req](), reflect.TypeFor[Res](), cfg.statuses, cfg.produces, consumes)
@@ -233,6 +234,7 @@ func Typed[Req, Res any](router fiber.Router, method, path string, handler func(
 	doc.apply(func(op *Operation) {
 		op.negotiates, op.handlerName = negotiates, handlerName
 		op.strictBody, op.strictQuery = request.binding.strict, request.strictQuery != nil
+		op.validatesSchema, op.validatesBody = request.schema != nil, request.schema != nil && request.schema.body != nil
 	})
 	if len(cfg.errors) > 0 {
 		doc.apply(docAddErrors(cfg.errors))

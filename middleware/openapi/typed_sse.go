@@ -115,6 +115,7 @@ func TypedSSE[Req any](router fiber.Router, path string, events map[string]any, 
 	handlerName := funcName(handler)
 	doc.apply(func(op *Operation) {
 		op.handlerName, op.strictQuery = handlerName, request.strictQuery != nil
+		op.validatesSchema = request.schema != nil
 	})
 	if len(cfg.errors) > 0 {
 		doc.apply(docAddErrors(cfg.errors))

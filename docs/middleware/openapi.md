@@ -30,6 +30,7 @@ func HandlerDocOf(name string) (HandlerDoc, bool)
 func WithErrors(statuses ...int) TypedOption
 func WithStrictBody() TypedOption
 func WithStrict() TypedOption
+func WithSchemaValidation() TypedOption
 func TypedSSE[Req any](router fiber.Router, path string, events map[string]any, handler func(c fiber.Ctx, req *Req, send *SSESender) error, options ...TypedOption) *RouteDoc
 func WithSSEConfig(cfg sse.Config) TypedOption
 func WithErrorsFrom(errs ...error) TypedOption
@@ -802,6 +803,70 @@ Query names match as the binder matches them: case-insensitively, and by the
 name before a `[` or a `.`, so `ids[]=1` and `filter[name]=x` reach the fields
 `ids` and `filter`. The route documents the `400`.
 
+#### Schema validation
+
+`WithSchemaValidation` makes a typed route validate each request against the
+schemas it documents, so the document and what the route accepts cannot drift
+apart, with no `StructValidator` needed:
+
+```go
+openapi.Typed(app, fiber.MethodPost, "/orders/:id", createOrder, openapi.WithSchemaValidation())
+```
+
+Before the request is bound, the value of each parameter the request type
+declares and a JSON body are checked against their schemas, and every failure is
+listed under `errors` of a `400` (see [Validation errors](#validation-errors)),
+up to 32 of them, without the values:
+
+```json
+{"errors": [
+  {"field": "page", "in": "query", "rule": "maximum", "param": "100", "detail": "must be at most 100"},
+  {"field": "items[0].sku", "in": "body", "rule": "required", "detail": "is required"},
+  {"field": "address.zip2", "in": "body", "rule": "unknown", "detail": "is not a known field"}
+]}
+```
+
+- **Same schemas.** They are built when the route is registered, with the
+  reflection that documents it, in the JSON Schema dialect of OpenAPI 3.1, which
+  has every keyword the middleware generates. A document of another version
+  describes the same rules, but a 3.0 document leaves out the conditional
+  `required_*` rules, which validation still enforces.
+- **The schema is the contract.** It is stricter than the `validate` tags in
+  places: a field without `omitempty` is required, `null` is rejected for a
+  field that is not a pointer, and `""` breaks a `format`. It is weaker in
+  others: a rule the reflection does not map (see
+  [Validate rules](#validate-rules)) is not checked; keep a `StructValidator`
+  for those. A read-only property must not be sent, and is never required.
+- **Keywords.** `type`, `enum`, `const`, the numeric bounds and `multipleOf`, the
+  string lengths, `pattern`, the `date-time`, `date`, `time`, `email`, `uuid`,
+  `uri`, `uri-reference`, `ipv4`, `ipv6`, `hostname`, `byte`, `int32` and `int64`
+  formats, the array and object keywords, `required`, `additionalProperties`
+  (an unknown field is reported as `unknown`, as `WithStrictBody` reports it),
+  `allOf`, `anyOf`, `oneOf`, `not` and `if`/`then`/`else`. Another keyword or
+  format is ignored.
+- **Parameters** are read as the binder reads them: a query name
+  case-insensitively and with `ids[]` for `ids`; a list from repeated values and
+  at commas; a boolean as `strconv.ParseBool` reads it. A parameter sent with an
+  empty value (`?page=`) is present, so it must match its schema. The headers the
+  document leaves out (`Accept`, `Content-Type`, `Authorization`) are not checked.
+- **The body** is matched by its exact keys, unlike `encoding/json`, which also
+  binds a key that differs only in case. A body of another media type is
+  answered with `415`, so a client cannot skip the check by sending a form.
+- **Order.** Validation sees the request as it was sent: it runs before binding
+  and before a [transform](#transforms), so a trim there does not help a
+  `minLength`. Binding, the transforms and a `StructValidator` still run after it.
+- **What it does not see**: what is added to the route's documentation after
+  `Typed` returns (`AddParameter`, `Accepts`, `RequestBody*`), the parameters of
+  `Defaults`, `PathItems` or recognized middleware, and `Config.TypeSchemas`,
+  which the route cannot read when it is registered (a `SchemaProvider` on the
+  type is seen).
+
+The route documents its `400`, and a `415` when it has a JSON body, whose media
+type is documented as `application/json` whatever `DefaultConsumes` says. `Typed`
+panics on a route whose body is bound from a form or XML, and on a pattern Go's
+`regexp` package cannot compile. `TypedSSE` takes it too, for the stream's
+request.
+
 #### Error responses of a typed route
 
 `WithErrors` and `WithErrorsFrom` document error responses of a typed route, as
@@ -1304,6 +1369,7 @@ than a malformed spec served in production:
 | `Params` | the model is not a struct, or the location is not `path`/`query`/`header`/`cookie` |
 | `Errors`, `ErrorsFrom`, `Typed` with `WithErrors`, `WithErrorsFrom` | a status is outside 400–599, or an error is nil |
 | `Typed` with `WithStrictBody` | the route has no JSON body |
+| `Typed` with `WithSchemaValidation` | the body is bound from a form or XML, or a pattern does not compile |
 | `Typed` with `WithProduces` | a media type has no encoder, is listed twice, or is XML for a response that is not a struct |
 | `Typed` with `WithRequestTransform`, `WithResponseTransform` | the transform is for another type than the route's request or response |
 | `OperationID` | the id is empty |

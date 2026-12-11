@@ -17,6 +17,8 @@ type typedRequest[Req any] struct {
 	binding   *typedBinding
 	transform func(fiber.Ctx, *Req) error
 	reqType   reflect.Type
+	// schema is what WithSchemaValidation validates the request against; nil without it.
+	schema *requestSchema
 	// strictQuery holds the lower-cased names of the query parameters the request declares, when WithStrict
 	// rejects the others; nil otherwise.
 	strictQuery map[string]struct{}
@@ -47,6 +49,9 @@ func newTypedRequest[Req any](method, path string, cfg *typedConfig) *typedReque
 		panic("openapi: WithStrictBody needs a route with a JSON body, which " + method + " " + path + " has not")
 	}
 	r.binding.strict = cfg.strict || (cfg.strictAll && jsonBody)
+	if cfg.schemaValidation {
+		r.schema = newRequestSchema(reqType, method, path, r.binding.strict, r.bodyTag)
+	}
 	if cfg.strictAll {
 		r.strictQuery = map[string]struct{}{}
 		for _, source := range r.binding.locations {
@@ -66,6 +71,11 @@ func newTypedRequest[Req any](method, path string, cfg *typedConfig) *typedReque
 func (r *typedRequest[Req]) read(c fiber.Ctx) (*Req, error) {
 	if r.strictQuery != nil {
 		if err := r.rejectUnknownQuery(c); err != nil {
+			return nil, err
+		}
+	}
+	if r.schema != nil {
+		if err := r.schema.validate(c); err != nil {
 			return nil, err
 		}
 	}
