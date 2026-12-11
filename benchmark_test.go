@@ -2,11 +2,16 @@ package fiber
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -47,8 +52,8 @@ func benchResponse(tb testing.TB, r *benchRun, c benchClient, n int) *http.Respo
 func benchEchoApp() *App {
 	app := New()
 	app.All("/*", func(c Ctx) error {
-		echo := fmt.Sprintf("%s %s host=%s scheme=%s secure=%t ip=%s body=%q type=%q length=%q custom=%q",
-			c.Method(), c.OriginalURL(), c.Host(), c.Scheme(), c.Secure(), c.IP(), c.Body(),
+		echo := fmt.Sprintf("%s %s uri=%s host=%s scheme=%s secure=%t ip=%s body=%q type=%q length=%q custom=%q",
+			c.Method(), c.OriginalURL(), c.Request().URI(), c.Host(), c.Scheme(), c.Secure(), c.IP(), c.Body(),
 			c.Get(HeaderContentType), c.Get(HeaderContentLength), c.Get("X-Custom"))
 		c.Request().Header.Set("X-Custom", "changed")
 		c.Request().SetBodyString("changed")
@@ -106,16 +111,38 @@ func Test_App_Benchmark_SeesRequestAsTest(t *testing.T) {
 	}
 }
 
+// A request header the app's read buffer holds reaches the handler in either mode, as
+// through Test, also when it is larger than a default bufio.Reader.
+func Test_App_Benchmark_LargeRequestHeader(t *testing.T) {
+	t.Parallel()
+	big := strings.Repeat("x", 8000)
+	for _, mode := range benchModes {
+		t.Run(mode.name, func(t *testing.T) {
+			t.Parallel()
+			app := New(Config{ReadBufferSize: 16384})
+			app.Get("/", func(c Ctx) error { return c.SendString(strconv.Itoa(len(c.Get("X-Big")))) })
+			req := func() *http.Request { return apptest.Req(MethodGet, "/", apptest.WithHeader("X-Big", big)) }
+			require.Equal(t, "8000", apptest.Body(t, apptest.Do(t, app, req())))
+			r, c := benchRunFor(t, app, req(), mode.config)
+			require.Equal(t, "8000", apptest.Body(t, benchResponse(t, r, c, 1)))
+		})
+	}
+}
+
 // A benchmark run reads the app's response back as Test reads it.
 func Test_App_Benchmark_ReadsResponseAsTest(t *testing.T) {
 	t.Parallel()
 	ok := func(c Ctx) error { return c.SendString("ok") }
 	for _, tc := range []struct {
+		config  Config
 		handler Handler
 		method  string
 		name    string
 	}{
 		{name: "text", method: MethodGet, handler: ok},
+		{name: "no default content type", method: MethodGet, config: Config{DisableDefaultContentType: true}, handler: func(c Ctx) error {
+			return c.Send([]byte("raw"))
+		}},
 		{name: "head", method: MethodHead, handler: ok},
 		{name: "early hints", method: MethodGet, handler: func(c Ctx) error {
 			if err := c.SendEarlyHints([]string{"</style.css>; rel=preload; as=style"}); err != nil {
@@ -135,19 +162,21 @@ func Test_App_Benchmark_ReadsResponseAsTest(t *testing.T) {
 		{name: "large body", method: MethodGet, handler: func(c Ctx) error { return c.SendString(strings.Repeat("x", 100<<10)) }},
 		{name: "no content", method: MethodGet, handler: func(c Ctx) error { return c.SendStatus(StatusNoContent) }},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			app := New()
-			app.Get("/", tc.handler)
-			want := apptest.Do(t, app, apptest.Req(tc.method, "/"))
-			r, c := benchRunFor(t, app, apptest.Req(tc.method, "/"), BenchmarkConfig{})
-			got := benchResponse(t, r, c, 2)
-			require.Equal(t, want.StatusCode, got.StatusCode)
-			require.Equal(t, want.Header.Get(HeaderContentType), got.Header.Get(HeaderContentType))
-			require.Equal(t, want.ContentLength, got.ContentLength)
-			require.Equal(t, want.TransferEncoding, got.TransferEncoding)
-			require.Equal(t, apptest.Body(t, want), apptest.Body(t, got))
-		})
+		for _, mode := range benchModes {
+			t.Run(tc.name+"/"+mode.name, func(t *testing.T) {
+				t.Parallel()
+				app := New(tc.config)
+				app.Get("/", tc.handler)
+				want := apptest.Do(t, app, apptest.Req(tc.method, "/"))
+				r, c := benchRunFor(t, app, apptest.Req(tc.method, "/"), mode.config)
+				got := benchResponse(t, r, c, 2)
+				require.Equal(t, want.StatusCode, got.StatusCode)
+				require.Equal(t, want.Header.Values(HeaderContentType), got.Header.Values(HeaderContentType))
+				require.Equal(t, want.ContentLength, got.ContentLength)
+				require.Equal(t, want.TransferEncoding, got.TransferEncoding)
+				require.Equal(t, apptest.Body(t, want), apptest.Body(t, got))
+			})
+		}
 	}
 }
 
@@ -198,6 +227,21 @@ func Test_App_Benchmark_Connections(t *testing.T) {
 			require.Equal(t, tc.want, closed.Load())
 		})
 	}
+}
+
+// A handler that leaves its goroutine, as b.Fatal or a failed require does, fails the
+// iteration with ErrHandlerExited instead of leaving it waiting for a response.
+func Test_App_Benchmark_HandlerExits(t *testing.T) {
+	t.Parallel()
+	app := New()
+	app.Get("/", func(Ctx) error {
+		runtime.Goexit()
+		return nil
+	})
+	_, c := benchRunFor(t, app, apptest.Req(MethodGet, "/"), BenchmarkConfig{})
+	done := make(chan error, 1)
+	go func() { done <- c.do() }()
+	require.ErrorIs(t, apptest.Recv(t, done, 5*time.Second, "the iteration still waits for a response"), ErrHandlerExited)
 }
 
 // A kept-alive connection the server closed between iterations is replaced, not
@@ -277,6 +321,31 @@ func Test_App_Benchmark_HandlerOnlyResetsLocals(t *testing.T) {
 	app.Get("/", func(c Ctx) error { return c.SendString("ok") })
 	r, c := benchRunFor(t, app, apptest.Req(MethodGet, "/"), BenchmarkConfig{HandlerOnly: true})
 	require.Equal(t, StatusOK, benchResponse(t, r, c, 2).StatusCode)
+}
+
+// A handler-only run drops what a handler writes to the connection itself, such as
+// early hints, instead of keeping it for the rest of the run.
+//
+// conventions:ignore parallel: measures process-wide allocations, which parallel tests would add to
+func Test_App_Benchmark_HandlerOnlyDropsConnectionWrites(t *testing.T) {
+	hint := "</" + strings.Repeat("x", 16<<10) + ">; rel=preload"
+	app := New()
+	app.Get("/", func(c Ctx) error {
+		if err := c.SendEarlyHints([]string{hint}); err != nil {
+			return err
+		}
+		return c.SendString("ok")
+	})
+	_, c := benchRunFor(t, app, apptest.Req(MethodGet, "/"), BenchmarkConfig{HandlerOnly: true})
+	require.NoError(t, c.do())
+	const runs = 200
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for range runs {
+		require.NoError(t, c.do())
+	}
+	runtime.ReadMemStats(&after)
+	require.Less(t, (after.TotalAlloc-before.TotalAlloc)/runs, uint64(len(hint)), "bytes allocated per run")
 }
 
 // Both modes run an app's custom context.
@@ -360,6 +429,44 @@ func Test_App_Benchmark_FailsOnError(t *testing.T) {
 			apptest.ExpectBody(t, app, "/", StatusOK, "ok")
 		})
 	}
+}
+
+// benchFailsMidRunEnv lets Benchmark_App_Benchmark_FailsMidRun run instead of skipping.
+const benchFailsMidRunEnv = "FIBER_BENCHMARK_FAILS_MID_RUN"
+
+// A parallel benchmark that fails after its first round reports its own error, not
+// RunParallel's. testing.Benchmark discards what a benchmark reports, so the benchmark
+// runs in a subprocess of this test binary.
+func Test_App_Benchmark_ReportsParallelFailure(t *testing.T) {
+	t.Parallel()
+	exe, err := os.Executable()
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, exe, "-test.run=^$", "-test.bench=^Benchmark_App_Benchmark_FailsMidRun$", "-test.benchtime=1000x")
+	cmd.Env = append(os.Environ(), benchFailsMidRunEnv+"=1")
+	out, err := cmd.CombinedOutput()
+	output := string(out)
+	require.Error(t, err, output)
+	require.Contains(t, output, errBenchNoResponse.Error(), output)
+	require.NotContains(t, output, "body exited without pb.Next", output)
+}
+
+// Benchmark_App_Benchmark_FailsMidRun is the subprocess of the test above: its app answers
+// the first requests, so the first round passes, and then closes every connection unanswered.
+func Benchmark_App_Benchmark_FailsMidRun(b *testing.B) {
+	if os.Getenv(benchFailsMidRunEnv) != "1" {
+		b.Skip("runs as the subprocess of Test_App_Benchmark_ReportsParallelFailure")
+	}
+	var calls atomic.Int64
+	app := New()
+	app.Get("/", func(c Ctx) error {
+		if calls.Add(1) > 5 {
+			return c.Drop()
+		}
+		return c.SendString("ok")
+	})
+	app.Benchmark(b, apptest.Req(MethodGet, "/"), BenchmarkConfig{Parallel: true})
 }
 
 // A parallel benchmark that runs more goroutines than it made clients for up front

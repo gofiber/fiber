@@ -52,9 +52,13 @@ type BenchmarkConfig struct {
 // straight to the app's handler on a reused request context instead, which leaves
 // parsing and writing out. BenchmarkConfig.Parallel runs the iterations with
 // b.RunParallel. Setup and teardown stay off the timer, allocations are reported,
-// and neither the OnListen hooks nor the startup message run. A request that fails,
-// such as one the app answers by closing the connection, stops the benchmark with
-// b.Fatal.
+// and neither the OnListen hooks nor the startup message run.
+//
+// An iteration that fails stops the benchmark with b.Fatal: one the app answers by
+// closing the connection, which is tried once more on a fresh connection when it was
+// a kept-alive one, or one whose handler leaves its goroutine, as b.Fatal or a failed
+// require in the handler does, which reports ErrHandlerExited. Go's -timeout does not
+// apply to benchmarks, so a handler that never answers blocks the benchmark.
 func (app *App) Benchmark(b *testing.B, req *http.Request, config ...BenchmarkConfig) *http.Response {
 	b.Helper()
 	cfg := BenchmarkConfig{}
@@ -115,6 +119,7 @@ type benchRun struct {
 	serving  sync.WaitGroup
 	mu       sync.Mutex
 	stopOnce sync.Once
+	exited   atomic.Bool // a handler left its goroutine before the server ended the connection
 	head     bool
 }
 
@@ -157,7 +162,8 @@ func (r *benchRun) parseRequest() error {
 	if r.app.server.DisableHeaderNamesNormalizing {
 		r.tmpl.Header.DisableNormalizing()
 	}
-	br := bufio.NewReader(bytes.NewReader(r.dump))
+	// Sized to the dump: fasthttp reads the whole header from the buffer, however large it is.
+	br := bufio.NewReaderSize(bytes.NewReader(r.dump), len(r.dump))
 	if err := r.tmpl.Read(br); err != nil {
 		return fmt.Errorf("benchmark: parse request: %w", err)
 	}
@@ -166,6 +172,10 @@ func (r *benchRun) parseRequest() error {
 		if err := r.tmpl.ContinueReadBody(br, 0); err != nil {
 			return fmt.Errorf("benchmark: parse request body: %w", err)
 		}
+	}
+	if r.tlsState != nil {
+		// The server gives a request read off a TLS connection an https URI.
+		r.tmpl.URI().SetScheme("https")
 	}
 	return nil
 }
@@ -183,7 +193,17 @@ func (r *benchRun) accept() {
 			served = &testTLSConn{Conn: conn, state: *r.tlsState}
 		}
 		r.serving.Go(func() {
+			returned := false
+			defer func() {
+				if !returned {
+					// The handler left this goroutine, as runtime.Goexit and so b.Fatal do, before the
+					// server ended the connection: end it, so its client stops waiting for a response.
+					r.exited.Store(true)
+					served.Close() //nolint:errcheck // the connection is done with either way
+				}
+			}()
 			r.app.server.ServeConn(served) //nolint:errcheck // the client reads the outcome off the connection
+			returned = true
 		})
 	}
 }
@@ -216,7 +236,7 @@ func (r *benchRun) ctxClient() *ctxClient {
 	r.mu.Lock()
 	r.tmpl.CopyTo(&c.tmpl)
 	r.mu.Unlock()
-	var conn net.Conn = &testConn{}
+	var conn net.Conn = &benchCtxConn{}
 	if r.tlsState != nil {
 		conn = &testTLSConn{Conn: conn, state: *r.tlsState}
 	}
@@ -266,6 +286,9 @@ func (r *benchRun) loopParallel(b *testing.B) benchClient {
 			first = err
 		}
 		mu.Unlock()
+		// Marked failed, RunParallel lets a goroutine return before pb.Next reports false
+		// instead of failing the benchmark with its own message, so first is reported below.
+		b.Fail()
 		failed.Store(true)
 	}
 	b.ResetTimer()
@@ -315,6 +338,9 @@ func (r *benchRun) response(c benchClient) (*http.Response, error) {
 		return nil, errBenchNoResponse
 	}
 	resp := c.last()
+	// A response read off the connection keeps the Content-Type it came with; a handler-only
+	// one gets the default only when the server would give it one.
+	resp.Header.SetNoDefaultContentType(r.handler == nil || r.app.server.NoDefaultContentType)
 	if resp.Header.ContentLength() == -1 && !resp.IsBodyStream() {
 		// A body read off a chunked response is written chunked again, as it arrived.
 		resp.SetBodyStream(bytes.NewReader(bytes.Clone(resp.Body())), -1)
@@ -349,6 +375,16 @@ func (r *benchRun) stop() {
 		r.serving.Wait()
 	})
 }
+
+// benchCtxConn is the connection a handler-only context sits on. It reports the
+// addresses Test's connection reports and drops what a handler writes to it, such
+// as early hints, which nothing reads.
+type benchCtxConn struct {
+	testConn
+}
+
+// Write drops b.
+func (*benchCtxConn) Write(b []byte) (int, error) { return len(b), nil }
 
 // ctxClient passes its copy of the parsed request straight to the app's handler on
 // a request context it reuses, the way Fiber's own benchmarks call the handler.
@@ -394,12 +430,15 @@ type connClient struct {
 func (c *connClient) do() error {
 	reused := c.conn != nil && c.served
 	err := c.roundTrip()
-	if err != nil && reused {
+	if err != nil && reused && !c.run.exited.Load() {
 		// The server may close a kept-alive connection between iterations;
 		// a fresh connection tells that apart from a request it cannot answer.
 		err = c.roundTrip()
 	}
 	if err != nil {
+		if c.run.exited.Load() {
+			return fmt.Errorf("benchmark: %w", ErrHandlerExited)
+		}
 		return err
 	}
 	c.done = true
