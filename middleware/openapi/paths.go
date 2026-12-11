@@ -108,6 +108,10 @@ func buildOpenAPIPathVariants(fiberPath string, params []string, strict bool) []
 	var walk func(i int, current pathState)
 	walk = func(i int, current pathState) {
 		for i < length {
+			// A branch whose omitted segment left an interior "//" can only end in discarded variants.
+			if hasInteriorOmittedSegment(current.path, current.holes) {
+				return
+			}
 			var (
 				resolved                  resolvedParamName
 				tokenName, rawConstraints string
@@ -218,6 +222,17 @@ func buildOpenAPIPathVariants(fiberPath string, params []string, strict bool) []
 	})
 
 	return variants
+}
+
+// hasInteriorOmittedSegment reports whether an empty segment left by an omitted optional segment is followed by
+// more than slashes, so no trailing-slash trim can remove it.
+func hasInteriorOmittedSegment(path string, holes []int) bool {
+	for _, hole := range holes {
+		if hole > 0 && hole+1 < len(path) && path[hole-1] == '/' && path[hole] == '/' && path[hole+1] != '/' {
+			return true
+		}
+	}
+	return false
 }
 
 // hasOmittedEmptySegment reports whether path has an empty segment ("//") whose second slash

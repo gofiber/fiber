@@ -741,6 +741,9 @@ func Test_BuildOpenAPIPathVariants(t *testing.T) {
 	require.Len(t, many, 8)
 	require.Equal(t, "/a", many[len(many)-1].Path)
 	require.Len(t, buildOpenAPIPathVariants(strings.Repeat("/:p?/x", 12), nil, false), 1)
+	wide := buildOpenAPIPathVariants("/a"+strings.Repeat("/:p?", 16), nil, false)
+	require.Len(t, wide, 17, "pruned branches keep the walk linear, so the bare path survives many optional segments")
+	require.Equal(t, "/a", wide[len(wide)-1].Path)
 	require.LessOrEqual(t, len(buildOpenAPIPathVariants(strings.Repeat("/x:p?", 12), nil, false)), maxPathVariants)
 	seen := map[string]struct{}{}
 	for _, v := range buildOpenAPIPathVariants("/:a?/:a?", nil, false) {
