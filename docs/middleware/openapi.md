@@ -1554,7 +1554,9 @@ on a prefix that covers its path, documents itself:
 - `openapi.Doc` on a `Group`, `RouteChain` or `Domain` router documents that
   router's latest registration, and its helpers do nothing before its first one.
 - A sub-app's routes are copied into the parent when the app starts (or when
-  `Domain(...).Use` is called), so document them in the sub-app, before that.
+  `Domain(...).Use` is called), so document them in the sub-app, before that:
+  what the copies carry is fixed then, and a later `openapi.Doc` on the sub-app's
+  route changes neither the parent's document nor `Generate(parent)`.
   The mount (`app.Use("/api", subApp)`) is not a route of its own, so there is
   nothing on it to document.
 - The document describes the whole application, wherever the middleware is

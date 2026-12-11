@@ -341,7 +341,7 @@ func resolveDynamicMountPrefix(pattern, requestPath, specPath, uiPath string, eq
 		}
 		candidate := requestPath[:len(requestPath)-len(target)]
 		n := strings.Count(candidate, "/")
-		if n < minSegments || (maxSegments >= 0 && n > maxSegments) {
+		if n < minSegments || (maxSegments >= 0 && n > maxSegments) || !mountPatternMatches(pattern, candidate, equal) {
 			continue
 		}
 		if !found || len(candidate) < len(best) {
@@ -349,6 +349,48 @@ func resolveDynamicMountPrefix(pattern, requestPath, specPath, uiPath string, eq
 		}
 	}
 	return best, found
+}
+
+// mountPatternMatches reports whether a request path prefix matches a mount pattern segment by segment: a literal
+// segment equally, a parameter any one segment, an optional parameter none or one, and a greedy wildcard any number
+// (at least one for "+"). A segment mixing literal text and a parameter matches any one segment, as its text is not
+// checked here.
+func mountPatternMatches(pattern, path string, equal segmentEqual) bool {
+	patternSegs := strings.Split(strings.Trim(pattern, "/"), "/")
+	if strings.Trim(pattern, "/") == "" {
+		patternSegs = nil
+	}
+	pathSegs := strings.Split(strings.Trim(path, "/"), "/")
+	if strings.Trim(path, "/") == "" {
+		pathSegs = nil
+	}
+	var match func(i, j int) bool
+	match = func(i, j int) bool {
+		if i == len(patternSegs) {
+			return j == len(pathSegs)
+		}
+		kind, tokens := classifySegment(patternSegs[i])
+		switch kind {
+		case segmentGreedy:
+			least := 0
+			if strings.Contains(tokens, "+") {
+				least = 1
+			}
+			for k := j + least; k <= len(pathSegs); k++ {
+				if match(i+1, k) {
+					return true
+				}
+			}
+			return false
+		case segmentOptional:
+			return match(i+1, j) || (j < len(pathSegs) && match(i+1, j+1))
+		case segmentParam:
+			return j < len(pathSegs) && pathSegs[j] != "" && match(i+1, j+1)
+		default:
+			return j < len(pathSegs) && equal(pathSegs[j], strings.ReplaceAll(patternSegs[i], `\`, "")) && match(i+1, j+1)
+		}
+	}
+	return match(0, 0)
 }
 
 type segmentKind uint8

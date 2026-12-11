@@ -54,10 +54,12 @@ func (b cachedBody) send(c fiber.Ctx, contentType string) error {
 	c.Set(fiber.HeaderContentType, contentType)
 	c.Set(fiber.HeaderETag, b.etag)
 	c.Set(fiber.HeaderCacheControl, "no-cache")
+	// The status first: Fresh answers only for a 2xx, and an earlier middleware may have set another.
+	c.Status(fiber.StatusOK)
 	if c.Fresh() {
 		return c.SendStatus(fiber.StatusNotModified)
 	}
-	return c.Status(fiber.StatusOK).Send(b.data)
+	return c.Send(b.data)
 }
 
 // New creates a new middleware handler that serves the generated OpenAPI specification.
@@ -187,6 +189,9 @@ func New(config ...Config) fiber.Handler {
 		targets.uiOK = targets.uiOK && uiOn
 
 		switch {
+		// Before the spec: on its own exact route, the redirect page would otherwise read as the document.
+		case oauthOn && hasSuffix(request, oauthPath, equal) && resolveTargets(c, specPath, oauthPath, equal).isUI(request, equal):
+			return oauthBody.send(c, fiber.MIMETextHTMLCharsetUTF8)
 		case targets.specOK && equal(request, targets.spec):
 			body, err := specBytes(c.App())
 			if err != nil {
@@ -208,8 +213,6 @@ func New(config ...Config) fiber.Handler {
 				return err
 			}
 			return body.send(c, fiber.MIMETextHTMLCharsetUTF8)
-		case oauthOn && resolveTargets(c, specPath, oauthPath, equal).isUI(request, equal):
-			return oauthBody.send(c, fiber.MIMETextHTMLCharsetUTF8)
 		default:
 			return c.Next()
 		}

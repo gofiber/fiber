@@ -3,6 +3,7 @@ package openapi
 // Tests for typed_sse.go: a typed stream of Server-Sent Events and its documentation.
 
 import (
+	"encoding/json"
 	"errors"
 	"testing"
 
@@ -125,10 +126,10 @@ func Test_OpenAPI_TypedSSERejectsWhatCannotStream(t *testing.T) {
 	events := map[string]any{"tick": orderStatus{}}
 	for want, register := range map[string]func(){
 		"openapi: TypedSSE needs at least one event": func() { TypedSSE(fiber.New(), "/", map[string]any{}, handler) },
-		`openapi: TypedSSE event name "" must be non-empty, without line breaks`: func() {
+		`openapi: TypedSSE event name "" must be non-empty, without line breaks or surrounding spaces`: func() {
 			TypedSSE(fiber.New(), "/", map[string]any{"": orderStatus{}}, handler)
 		},
-		`openapi: TypedSSE event name "a\nb" must be non-empty, without line breaks`: func() {
+		`openapi: TypedSSE event name "a\nb" must be non-empty, without line breaks or surrounding spaces`: func() {
 			TypedSSE(fiber.New(), "/", map[string]any{"a\nb": orderStatus{}}, handler)
 		},
 		"openapi: TypedSSE event tick needs a value of the type of its data": func() {
@@ -143,4 +144,32 @@ func Test_OpenAPI_TypedSSERejectsWhatCannotStream(t *testing.T) {
 	} {
 		require.PanicsWithValue(t, want, register)
 	}
+}
+
+func Test_OpenAPI_TypedSSEEventsAsTheyAreSent(t *testing.T) {
+	t.Parallel()
+	require.PanicsWithValue(t, `openapi: TypedSSE event name " note" must be non-empty, without line breaks or surrounding spaces`, func() {
+		TypedSSE(fiber.New(), "/", map[string]any{" note": "", "note": orderStatus{}}, func(_ fiber.Ctx, _ *Empty, _ *SSESender) error { return nil }) //nolint:gocritic // mapKey: the spaces are the case under test
+	})
+	app := fiber.New()
+	TypedSSE(app, "/", map[string]any{"note": "", "raw": []byte(nil), "json": json.RawMessage(nil)}, func(_ fiber.Ctx, _ *Empty, send *SSESender) error {
+		note, raw, doc := "ready", []byte("hi"), json.RawMessage(`{"a":1}`)
+		for _, data := range []any{&note, &raw, &doc} {
+			if err := send.Send(data); err != nil {
+				return err
+			}
+		}
+		return nil
+	}, WithSSEConfig(sse.Config{DisableHeartbeat: true}))
+	apptest.ExpectBody(t, app, "/", fiber.StatusOK, ":\n\nevent: note\ndata: ready\n\nevent: raw\ndata: hi\n\nevent: json\ndata: {\"a\":1}\n\n")
+	spec := modelSpec(t, app, Config{OpenAPIVersion: "3.2.0"})
+	media := requireMap(t, requireMap(t, rfResp(t, spec, "/", "get", "200")["content"])[fiber.MIMETextEventStream])
+	data := map[string]any{}
+	for _, variant := range requireSlice(t, requireMap(t, media["itemSchema"])["oneOf"]) {
+		v := requireMap(t, variant)
+		data[v["title"].(string)] = requireMap(t, v["properties"])["data"] //nolint:errcheck,forcetypeassert // titles are strings
+	}
+	require.Equal(t, map[string]any{"type": "string"}, data["raw"], "a byte slice is sent as its text, not base64")
+	require.Equal(t, map[string]any{}, data["json"], "raw JSON is any JSON value")
+	require.Equal(t, map[string]any{"type": "string"}, data["note"])
 }

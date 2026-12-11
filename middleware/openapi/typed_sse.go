@@ -1,6 +1,7 @@
 package openapi
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
@@ -36,6 +37,22 @@ func (s *SSESender) SendWithID(id string, data any) error {
 	if !ok {
 		return fmt.Errorf("%w: %T", ErrUnknownEvent, data)
 	}
+	// The stream writes a string, a byte slice and raw JSON as they are, and any other value as JSON: a pointer to
+	// one of them is sent as the value, as its event's schema describes it.
+	switch value := data.(type) {
+	case *string:
+		if value != nil {
+			data = *value
+		}
+	case *[]byte:
+		if value != nil {
+			data = *value
+		}
+	case *json.RawMessage:
+		if value != nil {
+			data = *value
+		}
+	}
 	if err := s.stream.Event(sse.Event{Name: name, ID: id, Data: data}); err != nil {
 		return fmt.Errorf("openapi: send event %q: %w", name, err)
 	}
@@ -69,6 +86,10 @@ type sseRequestKey struct{}
 // The request is read before the stream starts, so a request that does not bind or validate is answered with 400
 // as on a typed route; then handler writes the events through send, which names each by the type of its data.
 // The stream is the one of the sse middleware: [WithSSEConfig] sets its retry delay, heartbeat and the rest.
+//
+// The response's status and headers are sent when the stream opens, before handler runs, so an error handler returns
+// cannot become an HTTP error: WithSSEConfig's OnClose receives it. WithErrors and WithErrorsFrom document the
+// answers given before the stream opens, by the request's reading or by middleware.
 //
 // The response is documented as text/event-stream whose items are one of the events: an object with the event's
 // name, its data's schema, an id and a retry delay (itemSchema in OpenAPI 3.2, an array before). TypedSSE takes
@@ -131,8 +152,9 @@ func sseEvents(events map[string]any) (map[reflect.Type]string, modelSchema) {
 	names := make(map[reflect.Type]string, len(events))
 	ordered := make([]string, 0, len(events))
 	for name, model := range events {
-		if name == "" || strings.ContainsAny(name, "\r\n") {
-			panic(fmt.Sprintf("openapi: TypedSSE event name %q must be non-empty, without line breaks", name))
+		// The stream trims the spaces around a name, so a name must be what is sent.
+		if name == "" || strings.ContainsAny(name, "\r\n") || strings.Trim(name, " ") != name {
+			panic(fmt.Sprintf("openapi: TypedSSE event name %q must be non-empty, without line breaks or surrounding spaces", name))
 		}
 		if model == nil {
 			panic("openapi: TypedSSE event " + name + " needs a value of the type of its data")
@@ -150,13 +172,24 @@ func sseEvents(events map[string]any) (map[reflect.Type]string, modelSchema) {
 	for t, name := range names {
 		byName[name] = t
 	}
+	// The stream writes a byte slice as its text and raw JSON as itself, not as JSON base64 or a string.
+	dataSchema := func(t reflect.Type) any {
+		switch t {
+		case reflect.TypeFor[[]byte]():
+			return map[string]any{schemaKeyType: schemaTypeString}
+		case reflect.TypeFor[json.RawMessage]():
+			return map[string]any{}
+		default:
+			return typeModel{t: t}
+		}
+	}
 	variant := func(name string) map[string]any {
 		return map[string]any{
 			"title":       name,
 			schemaKeyType: schemaTypeObject,
 			schemaKeyProperties: map[string]any{
 				"event": map[string]any{schemaKeyType: schemaTypeString, schemaKeyEnum: []any{name}},
-				"data":  typeModel{t: byName[name]},
+				"data":  dataSchema(byName[name]),
 				"id":    map[string]any{schemaKeyType: schemaTypeString},
 				"retry": map[string]any{schemaKeyType: schemaTypeInteger, schemaKeyMinimum: 0, keyDescription: "The reconnection delay, in milliseconds."},
 			},

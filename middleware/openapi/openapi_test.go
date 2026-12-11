@@ -2130,6 +2130,9 @@ func legacyResolveDynamicMountPrefix(pattern, requestPath, specPath, uiPath stri
 		if !ok {
 			break
 		}
+		if !mountPatternMatches(pattern, candidate, equal) {
+			continue // a prefix the mount pattern's literal segments reject is no mount prefix
+		}
 		if specPath != "" && equal(candidate+specPath, requestPath) {
 			return candidate, true
 		}
@@ -2224,4 +2227,42 @@ func Test_OpenAPI_GenerateReportsAnUndecodableDocument(t *testing.T) {
 	app.Get("/a", omOK)
 	_, err := Generate(app, Config{Transform: func(map[string]any) error { return nil }})
 	require.ErrorContains(t, err, "decode spec for Transform")
+}
+
+func Test_OpenAPI_ServesTheOAuth2RedirectOnItsExactRoute(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	handler := New(Config{OAuth2RedirectPath: "/oauth2-redirect.html"})
+	app.Get("/openapi.json", handler)
+	app.Get("/swagger", handler)
+	app.Get("/oauth2-redirect.html", handler)
+	resp := apptest.Expect(t, app, "/oauth2-redirect.html", fiber.StatusOK)
+	require.Equal(t, fiber.MIMETextHTMLCharsetUTF8, resp.Header.Get(fiber.HeaderContentType))
+	require.Equal(t, fiber.MIMEApplicationJSONCharsetUTF8, apptest.Expect(t, app, "/openapi.json", fiber.StatusOK).Header.Get(fiber.HeaderContentType))
+	require.Equal(t, fiber.MIMETextHTMLCharsetUTF8, apptest.Expect(t, app, "/swagger", fiber.StatusOK).Header.Get(fiber.HeaderContentType))
+}
+
+func Test_OpenAPI_RevalidatesAfterAnEarlierStatus(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		c.Status(fiber.StatusNotFound)
+		return c.Next()
+	})
+	app.Use(New())
+	etag := apptest.Expect(t, app, "/openapi.json", fiber.StatusOK).Header.Get(fiber.HeaderETag)
+	apptest.Expect(t, app, apptest.Req(fiber.MethodGet, "/openapi.json", apptest.WithHeader(fiber.HeaderIfNoneMatch, etag)), fiber.StatusNotModified)
+}
+
+func Test_OpenAPI_DynamicMountPrefixMatchesThePattern(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use("/files/*/docs", New())
+	apptest.Expect(t, app, "/files/a/docs/swagger", fiber.StatusOK)
+	apptest.Expect(t, app, "/files/a/docs/foo/swagger", fiber.StatusNotFound) // /files/a/docs/foo is no prefix the mount names
+	require.True(t, mountPatternMatches("/files/*/docs", "/files/a/b/docs", stringsEqual))
+	require.False(t, mountPatternMatches("/files/+/docs", "/files/docs", stringsEqual))
+	require.True(t, mountPatternMatches("/:v?/x", "/x", stringsEqual))
+	require.False(t, mountPatternMatches("/:a", "", stringsEqual))
+	require.True(t, mountPatternMatches("", "", stringsEqual))
 }
