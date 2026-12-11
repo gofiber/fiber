@@ -320,7 +320,7 @@ func Test_OpenAPI_SchemaCheckKeywords(t *testing.T) {
 		require.Equal(t, tc.want, got, "%v against %s", tc.schema, tc.document)
 	}
 	loop := map[string]map[string]any{"A": {"$ref": "#/components/schemas/A"}}
-	require.Empty(t, checkValue(t, map[string]any{"$ref": "#/components/schemas/A"}, `1`, loop), "a reference loop ends")
+	require.Equal(t, []string{"depth"}, checkValue(t, map[string]any{"$ref": "#/components/schemas/A"}, `1`, loop), "a reference loop ends, unaccepted")
 }
 
 func Test_OpenAPI_SchemaCheckFormats(t *testing.T) {
@@ -352,4 +352,45 @@ func Test_OpenAPI_ScalarParam(t *testing.T) {
 	require.Equal(t, true, scalarParam("T", "boolean"))
 	require.Equal(t, "x", scalarParam("x", ""))
 	require.Empty(t, primaryType(map[string]any{"type": []any{"null"}}))
+}
+
+type svLists struct {
+	Tags []string `query:"tags" validate:"dive,min=2"`
+	IDs  []int    `query:"ids"`
+}
+
+func Test_OpenAPI_SchemaValidationSplitsListsAsTheBinder(t *testing.T) {
+	t.Parallel()
+	for _, split := range []bool{false, true} {
+		app := fiber.New(fiber.Config{EnableSplittingOnParsers: split, ErrorHandler: ProblemErrorHandler})
+		Typed(app, fiber.MethodGet, "/", func(_ fiber.Ctx, _ *svLists) (*Empty, error) { return &Empty{}, nil }, WithSchemaValidation())
+		// Integers are split at commas whatever the setting, strings only when splitting is on.
+		require.Equal(t, []FieldError{{Field: "ids[1]", In: "query", Rule: "type", Param: "integer", Detail: "must be an integer"}},
+			svErrors(t, app, apptest.Req(fiber.MethodGet, "/?ids=1,x")), "split=%v", split)
+		if split {
+			require.Equal(t, []FieldError{{Field: "tags[0]", In: "query", Rule: "minLength", Param: "2", Detail: "must have at least 2 characters"}},
+				svErrors(t, app, apptest.Req(fiber.MethodGet, "/?tags=a,bb")))
+		} else {
+			apptest.Expect(t, app, "/?tags=a,bb", fiber.StatusNoContent) // one value, "a,bb", as the binder binds it
+		}
+		apptest.Expect(t, app, "/?tags[0]=a", fiber.StatusNoContent) // a key the binder does not bind either
+	}
+}
+
+type svNode struct {
+	Child *svNode `json:"child,omitempty"`
+	Name  string  `json:"name"`
+}
+
+func Test_OpenAPI_SchemaValidationRejectsWhatIsNestedTooDeeply(t *testing.T) {
+	t.Parallel()
+	app := fiber.New(fiber.Config{ErrorHandler: ProblemErrorHandler})
+	Typed(app, fiber.MethodPost, "/", func(_ fiber.Ctx, _ *svNode) (*Empty, error) { return &Empty{}, nil }, WithSchemaValidation())
+	nested := func(levels int) string {
+		return strings.Repeat(`{"name":"n","child":`, levels) + `{"name":"leaf"}` + strings.Repeat("}", levels)
+	}
+	apptest.Expect(t, app, rfJSONPost("/", nested(5)), fiber.StatusNoContent)
+	// The cap is reached inside the anyOf that makes the pointer field nullable, so it fails that schema.
+	errs := svErrors(t, app, rfJSONPost("/", nested(40)))
+	require.Equal(t, []FieldError{{Field: "child", In: "body", Rule: "anyOf", Detail: "must match at least one of the allowed schemas"}}, errs)
 }

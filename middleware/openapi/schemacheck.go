@@ -115,7 +115,12 @@ func (c *schemaChecker) deref(schema map[string]any) map[string]any {
 
 // check records in s each way value breaks schema, under path.
 func (c *schemaChecker) check(schema map[string]any, value any, path string, s *checkState, depth int) {
-	if schema == nil || s.full() || depth > maxSchemaDepth {
+	if schema == nil || s.full() {
+		return
+	}
+	if depth > maxSchemaDepth {
+		// Deeper than any schema of the middleware nests: what lies below is not checked, so it is not accepted.
+		s.fail(path, "depth", strconv.Itoa(maxSchemaDepth), "is nested too deeply")
 		return
 	}
 	if ref, ok := schema[schemaKeyRef].(string); ok {

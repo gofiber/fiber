@@ -125,7 +125,7 @@ func (rs *requestSchema) checkParam(c fiber.Ctx, param *parameter, state *checkS
 		}
 		return
 	}
-	value, checkable := rs.paramValue(raw, param.Schema)
+	value, checkable := rs.paramValue(raw, param.Schema, c.App().Config().EnableSplittingOnParsers)
 	if checkable {
 		rs.checker.check(param.Schema, value, param.Name, state, 0)
 	}
@@ -170,9 +170,11 @@ func paramValues(c fiber.Ctx, param *parameter) []string {
 }
 
 // paramValue converts the raw values of a parameter to the JSON value its schema describes: a number or a boolean
-// that parses as the binder parses it, a list split at commas, and a string otherwise, which then fails the type
-// of a schema that is not one. checkable is false for an object, which the binder fills from nested keys.
-func (rs *requestSchema) paramValue(raw []string, schema map[string]any) (value any, checkable bool) { //nolint:nonamedreturns // the value and whether to check it read better named
+// that parses as the binder parses it, and a string otherwise, which then fails the type of a schema that is not
+// one. A list holds every value, split at commas as the binder splits them: always for items that are not strings,
+// and for strings when the app enables splitting. checkable is false for an object, which the binder fills from
+// nested keys.
+func (rs *requestSchema) paramValue(raw []string, schema map[string]any, splitStrings bool) (value any, checkable bool) { //nolint:nonamedreturns // the value and whether to check it read better named
 	resolved := rs.checker.deref(schema)
 	switch primaryType(resolved) {
 	case schemaTypeObject:
@@ -180,8 +182,13 @@ func (rs *requestSchema) paramValue(raw []string, schema map[string]any) (value 
 	case schemaTypeArray:
 		items, _ := resolved[schemaKeyItems].(map[string]any) //nolint:errcheck // no items leaves strings
 		itemType := primaryType(rs.checker.deref(items))
+		split := splitStrings || (itemType != schemaTypeString && itemType != "")
 		var list []any
 		for _, entry := range raw {
+			if !split {
+				list = append(list, scalarParam(entry, itemType))
+				continue
+			}
 			for part := range strings.SplitSeq(entry, ",") {
 				list = append(list, scalarParam(part, itemType))
 			}

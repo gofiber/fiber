@@ -553,7 +553,7 @@ What an error documents:
 - any other error, a `500`, which is how an error handler answers it; its
   message is internal and is not written.
 
-Several descriptions of one status are joined with `; `. A response the route
+Several descriptions of one status are joined with semicolons. A response the route
 documents itself for a status wins, and recognized middleware still adds its
 headers, such as `WWW-Authenticate` on a `401`. Unlike `Response`, they keep the
 default `200` of a route that declares no other response. Both panic on a status
@@ -723,8 +723,9 @@ openapi.Typed(app, fiber.MethodPut, "/users/:id", upsertUser,
 
 A status without a body (`1xx`, `204`, `205`, `304`) is answered without one. A
 status `WithStatus` does not list is sent all the same but is not documented, and
-one outside 100–599 makes the route answer `500`. `Typed` panics on a listed
-status outside 100–599, or on `WithStatus()` with none.
+one outside 100–599 makes the route answer `500`. Several `WithStatus` options
+add up, the first status of the first one being the default. `Typed` panics on a
+listed status outside 100–599, or on `WithStatus()` with none.
 
 #### Response media types
 
@@ -801,7 +802,10 @@ openapi.Typed(app, fiber.MethodGet, "/users", listUsers, openapi.WithStrict())
 
 Query names match as the binder matches them: case-insensitively, and by the
 name before a `[` or a `.`, so `ids[]=1` and `filter[name]=x` reach the fields
-`ids` and `filter`. The route documents the `400`.
+`ids` and `filter`. The route documents the `400`. Only the request type's
+fields count: a query parameter the route's documentation gets elsewhere
+(`AddParameter`, `Defaults`, `PathItems`, or a `keyauth` key read from the query)
+is rejected all the same.
 
 #### Schema validation
 
@@ -852,6 +856,8 @@ up to 32 of them, without the values:
 - **The body** is matched by its exact keys, unlike `encoding/json`, which also
   binds a key that differs only in case. A body of another media type is
   answered with `415`, so a client cannot skip the check by sending a form.
+- **Lists** are split at commas as the binder splits them: always for items that
+  are not strings, and for strings when `EnableSplittingOnParsers` is set.
 - **Order.** Validation sees the request as it was sent: it runs before binding
   and before a [transform](#transforms), so a trim there does not help a
   `minLength`. Binding, the transforms and a `StructValidator` still run after it.
@@ -859,7 +865,10 @@ up to 32 of them, without the values:
   `Typed` returns (`AddParameter`, `Accepts`, `RequestBody*`), the parameters of
   `Defaults`, `PathItems` or recognized middleware, and `Config.TypeSchemas`,
   which the route cannot read when it is registered (a `SchemaProvider` on the
-  type is seen).
+  type is seen). An object parameter, such as a map the binder fills from
+  `filter[name]` keys, is not validated.
+- **Depth.** A value nested deeper than any schema of the middleware nests, as
+  through a recursive type, is rejected rather than accepted unchecked.
 
 The route documents its `400`, and a `415` when it has a JSON body, whose media
 type is documented as `application/json` whatever `DefaultConsumes` says. `Typed`
