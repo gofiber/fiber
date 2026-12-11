@@ -1598,6 +1598,21 @@ func Test_New_Fingerprint_EffectiveQuery(t *testing.T) {
 	apptest.ExpectBody(t, app, tenant("a"), fiber.StatusOK, "tenant a")
 }
 
+// Test_New_Fingerprint_QuerySpelling pins that the digest keeps the query as the client spelled it while no
+// middleware changed the arguments: /?a=%20b and /?a=+b carry the same argument, but a handler reading
+// c.OriginalURL() tells them apart, so the key stored for one is refused on the other.
+func Test_New_Fingerprint_QuerySpelling(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(New(Config{Storage: &storagetest.Memory{}, Lock: &stubLock{}, Fingerprint: fingerprintBody}))
+	app.Post("/", func(c fiber.Ctx) error { return c.SendString(c.OriginalURL()) })
+
+	apptest.ExpectBody(t, app, keyedRequest(fiber.MethodPost, "/?a=%20b", "x"), fiber.StatusOK, "/?a=%20b")
+	apptest.ExpectBody(t, app, keyedRequest(fiber.MethodPost, "/?a=+b", "x"), fiber.StatusUnprocessableEntity,
+		"idempotency key reused with a different request")
+	apptest.ExpectBody(t, app, keyedRequest(fiber.MethodPost, "/?a=%20b", "x"), fiber.StatusOK, "/?a=%20b")
+}
+
 // Test_New_Fingerprint_UndecodableBody pins why the documented Fingerprint reads the body as received: with a
 // Content-Encoding Fiber cannot decode, c.Body() answers 415 and returns the same error text for every body,
 // while the raw body leaves the response alone and still tells two requests apart.
