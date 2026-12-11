@@ -1961,6 +1961,8 @@ A request that arrives while the first request with its key still runs is now re
 
 The new `Fingerprint` option returns the bytes that identify a request's payload, such as its body. A SHA-256 digest of them, the method and the path and query is stored with the response, and a request with the same key whose digest differs is refused with `422 Unprocessable Content` (`ErrReusedIdempotencyKey`), as the draft asks, instead of getting the response stored for another request. Only the digest is stored. Responses stored before the upgrade have no digest and are replayed as before.
 
+The new `RequireKey` option refuses a request the middleware applies to that carries no key with `400 Bad Request` (`ErrMissingIdempotencyKey`), as the draft asks of an operation documented to require the header. The four errors the middleware answers with, `ErrInvalidIdempotencyKey`, `ErrMissingIdempotencyKey`, `ErrRequestInProgress` and `ErrReusedIdempotencyKey`, are `*fiber.Error` values an `ErrorHandler` can match to answer with problem details.
+
 ### Deprecation
 
 A new deprecation middleware marks routes as deprecated. It sends the `Deprecation` header ([RFC 9745](https://www.rfc-editor.org/rfc/rfc9745)), the `Sunset` header ([RFC 8594](https://www.rfc-editor.org/rfc/rfc8594)), or both, and can add `Link` relations to the deprecation and sunset documentation, also on their own to publish a policy. See the [deprecation middleware](./middleware/deprecation.md) docs.
@@ -3815,6 +3817,7 @@ app.Use(csrf.New(csrf.Config{
 - **Default header**: `KeyHeader` defaults to `Idempotency-Key` (`fiber.HeaderIdempotencyKey`), and with that default `X-Idempotency-Key` is still read when `Idempotency-Key` is absent. Set `KeyHeader: "X-Idempotency-Key"` to read the old header alone. Code that sends `ConfigDefault.KeyHeader` now sends `Idempotency-Key`.
 - **409 for a request in progress**: the default `Lock` is now `NewConflictLock()`, which answers a duplicate that arrives while the first request runs with `409 Conflict` instead of making it wait. Pass `Lock: idempotency.NewMemoryLock()` to wait as before.
 - **Fingerprint**: a function returning the bytes that identify a request's payload. A request whose key was stored for another payload, method, path or query is refused with `422` instead of getting the response stored for another request. Without it, a reused key is replayed as before.
+- **RequireKey**: refuses a request that carries no key with `400`. Without it the header stays optional, as before.
 
 #### Timeout
 

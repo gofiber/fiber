@@ -19,6 +19,11 @@ var ErrInvalidIdempotencyKey error = fiber.NewError(fiber.StatusBadRequest, "inv
 // draft-ietf-httpapi-idempotency-key-header-09 Section 2.7 asks; the stored response is not sent.
 var ErrReusedIdempotencyKey = fiber.NewError(fiber.StatusUnprocessableEntity, "idempotency key reused with a different request")
 
+// ErrMissingIdempotencyKey is returned, with Config.RequireKey set, for a request the middleware applies to
+// that carries no idempotency key. It answers 400 Bad Request, as
+// draft-ietf-httpapi-idempotency-key-header-09 Section 2.7 asks.
+var ErrMissingIdempotencyKey = fiber.NewError(fiber.StatusBadRequest, "missing idempotency key")
+
 // Config defines the config for middleware.
 type Config struct {
 	// Lock locks an idempotency key while its first request runs. The default refuses a duplicate that
@@ -91,6 +96,12 @@ type Config struct {
 	// Optional. Default: 30 * time.Minute
 	Lifetime time.Duration
 
+	// RequireKey refuses a request the middleware applies to that carries no idempotency key with
+	// ErrMissingIdempotencyKey (400 Bad Request).
+	//
+	// Optional. Default: false
+	RequireKey bool
+
 	// DisableValueRedaction turns off masking idempotency keys in logs and errors when set to true.
 	//
 	// Optional. Default: false
@@ -124,6 +135,7 @@ var ConfigDefault = Config{
 	Lock: nil, // Set in configDefault so we don't allocate data here.
 
 	Storage:               nil, // Set in configDefault so we don't allocate data here.
+	RequireKey:            false,
 	DisableValueRedaction: false,
 }
 

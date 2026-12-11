@@ -36,7 +36,7 @@ type Locker interface {
 
 ## Behavior
 
-* A request passes through untouched when `Next` returns `true` or when it carries no key. The header is optional: nothing rejects a request that omits it.
+* A request passes through untouched when `Next` returns `true` or when it carries no key. The header is optional unless `RequireKey` is set: then a request that omits it is refused with `ErrMissingIdempotencyKey` (`400 Bad Request`), as the draft asks of an operation documented to require it, except one the server refused while reading it, which keeps that refusal.
 * The key is read from `KeyHeader`, `Idempotency-Key` by default. With that default, a request that does not carry it is read from `X-Idempotency-Key`, the header earlier versions read by default, so their clients keep working; a request that carries both with different keys is refused. A value in double quotes, as the draft writes it (`Idempotency-Key: "8e03978e-40d5-43e8-bc93-6894a57f9324"`), is read as a Structured Field String ([RFC 9651](https://www.rfc-editor.org/rfc/rfc9651)): the key is what the quotes hold, unescaped, and any parameters after it are checked and ignored. Any other value is the key as it is, so the quoted and the bare spelling of a key name the same key and share its stored response. `KeyHeaderValidate` is given the key without the quotes.
 * A header that cannot be read as one key is refused with `ErrInvalidIdempotencyKey` (`400 Bad Request`) rather than passed on without idempotency: one repeated on several lines, empty ones included, or one quoted but malformed. A single empty header counts as no key. A key sent in the trailer section is not read, since the router drops a request's trailer section before any handler runs.
 * The first request with a key runs the handler. If the handler returns without an error, its status, body and headers are stored under the key for `Lifetime`, whatever the status code. A handler that returns an error is not stored, so the next request with that key runs the handler again.
@@ -60,6 +60,7 @@ Whoever sends a stored key receives the response stored for it, whatever the use
 
 * A value that is not in double quotes is read as the key as it is, as earlier versions read it, although the draft defines the field as a Structured Field String only. Clients that send a bare UUID keep working.
 * Without `Fingerprint`, which is off by default, a key reused with another payload gets the stored response. Draft -09 §2.4 allows this for a resource that does not fingerprint requests; set `Fingerprint` to have such a request refused with `422`.
+* The errors carry the status the draft gives them, `400`, `409` or `422`, with the plain-text body of the default error handler. The draft asks for a body or a `Link` header that points to documentation; an `ErrorHandler` that answers with problem details adds it, as [Answer with Problem Details](#answer-with-problem-details) shows.
 * With `NewMemoryLock`, a request that arrives while the first one with its key still runs waits for it, where the draft asks for `409 Conflict`. The default `ConflictLock` answers `409`.
 * A header that does not parse, is repeated or holds two different keys across `Idempotency-Key` and `X-Idempotency-Key` is answered with `400 Bad Request`. The draft names no status for it; [RFC 9651 §4.2](https://www.rfc-editor.org/rfc/rfc9651#section-4.2) lets a recipient treat such a message as malformed, and ignoring the field would run a retry its client meant to be idempotent.
 
@@ -73,6 +74,8 @@ Import the middleware package:
 
 ```go
 import (
+    "errors"
+    "slices"
     "time"
 
     "github.com/gofiber/fiber/v3"
@@ -136,6 +139,35 @@ app.Use(idempotency.New(idempotency.Config{
 
 Return only what identifies the operation: a field the client changes on every retry, such as a timestamp in the body, makes each retry a different request.
 
+### Answer with Problem Details
+
+The middleware returns its errors as `*fiber.Error` values with the status the draft gives them, and the app's `ErrorHandler` writes the response. To answer with [problem details](https://www.rfc-editor.org/rfc/rfc9457) and a link to your documentation, as the draft's examples do, match the errors there:
+
+```go
+idempotencyErrors := []error{
+    idempotency.ErrInvalidIdempotencyKey, // 400: malformed, repeated or rejected by KeyHeaderValidate
+    idempotency.ErrMissingIdempotencyKey, // 400: no key, with RequireKey
+    idempotency.ErrRequestInProgress,     // 409: the first request with the key still runs
+    idempotency.ErrReusedIdempotencyKey,  // 422: the key was stored for another request, with Fingerprint
+}
+
+app := fiber.New(fiber.Config{
+    ErrorHandler: func(c fiber.Ctx, err error) error {
+        fe, ok := errors.AsType[*fiber.Error](err)
+        if !ok || !slices.ContainsFunc(idempotencyErrors, func(target error) bool { return errors.Is(err, target) }) {
+            return fiber.DefaultErrorHandler(c, err)
+        }
+        c.Set(fiber.HeaderLink, `<https://example.com/docs/idempotency>; rel="describedby"; type="text/html"`)
+        return c.Status(fe.Code).JSON(fiber.Map{
+            "type":   "https://example.com/docs/idempotency",
+            "title":  fe.Message,
+            "status": fe.Code,
+            "detail": err.Error(),
+        }, "application/problem+json")
+    },
+})
+```
+
 ### Keep a Cookie
 
 A cookie is stored and replayed only when `KeepResponseHeaders` names it. Name the headers you want to replay, and scope the keys:
@@ -173,6 +205,7 @@ Idempotency keys are hidden in logs and error messages by default. Set `DisableV
 | KeyScope            | `func(fiber.Ctx) string` | Returns the scope a key belongs to, such as the ID of the authenticated user. A response is stored and replayed per scope and key, so a key another user sent or guessed returns nothing stored for you. Requests for which it returns the same string share a scope, the empty one included. | `nil` (the key alone identifies a request)                         |
 | Fingerprint         | `func(fiber.Ctx) []byte` | Returns the bytes that identify a request's payload, such as `c.Body()`. A SHA-256 digest of them, the method and the path and query is stored with the response, and a request with the same key whose digest differs is refused with `422`. | `nil` (a reused key gets the stored response)                      |
 | KeepResponseHeaders | `[]string`             | List of headers to preserve from original response, matched case-insensitively. An empty list keeps all headers, like `nil`, but for `Set-Cookie` and `Set-Cookie2`, which are kept only when named. | `nil` (keep all headers but the cookies)                           |
+| RequireKey          | `bool`                 | Refuses a request the middleware applies to that carries no key with `ErrMissingIdempotencyKey` (`400`). | `false`                                                            |
 | DisableValueRedaction | `bool`                | Disables idempotency key redaction in logs and error messages. | `false`                                              |
 | Lock                | `Locker`               | Locks an idempotency key while its first request runs. The default refuses a duplicate with `409 Conflict`; `NewMemoryLock()` makes it wait instead. Both only lock within this process. | `NewConflictLock()` (in-memory locker)                             |
 | Storage             | `fiber.Storage`        | Stores response data by idempotency key. An entry is stored under `idempotency:` followed by the key, or by its digest with `KeyScope`, so the storage can be shared with other middleware. Responses stored by an earlier version are not replayed after the upgrade, so a retry with such a key runs the handler again, and the old entries expire on their own. The default store is private to this process and has no size limit. | In-memory storage                                                  |
@@ -206,6 +239,7 @@ var ConfigDefault = Config{
     Lock: nil, // Set in configDefault so we don't allocate data here.
 
     Storage: nil, // Set in configDefault so we don't allocate data here.
+    RequireKey: false,
     DisableValueRedaction: false,
 }
 ```

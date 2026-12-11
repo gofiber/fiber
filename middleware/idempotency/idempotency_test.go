@@ -1450,6 +1450,48 @@ func Test_New_Fingerprint_HandlerRewritesBody(t *testing.T) {
 	require.Equal(t, 1, calls)
 }
 
+// Test_New_RequireKey pins that, with RequireKey set, a request the middleware applies to that carries no key
+// is refused with 400, as the draft asks of an operation documented to require the header.
+func Test_New_RequireKey(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(New(Config{Storage: &storagetest.Memory{}, Lock: &stubLock{}, RequireKey: true}))
+	calls := 0
+	handler := func(c fiber.Ctx) error { calls++; return c.SendString("ok") }
+	app.Get("/", handler)
+	app.Post("/", handler)
+
+	apptest.ExpectBody(t, app, apptest.Req(fiber.MethodPost, "/"), fiber.StatusBadRequest, "missing idempotency key")
+	empty := apptest.Req(fiber.MethodPost, "/", withLines([][2]string{{fiber.HeaderIdempotencyKey, ""}}))
+	apptest.ExpectBody(t, app, empty, fiber.StatusBadRequest, "missing idempotency key")
+	require.Zero(t, calls)
+	apptest.ExpectBody(t, app, "/", fiber.StatusOK, "ok") // Next skips a safe method
+	apptest.ExpectBody(t, app, keyedRequest(fiber.MethodPost, "/", ""), fiber.StatusOK, "ok")
+	require.Equal(t, 2, calls)
+}
+
+// Test_New_RequireKey_RefusedRequest pins that RequireKey leaves a request the server refused while reading it
+// to that refusal: the Use chain replayed for it gets no 400 of its own.
+func Test_New_RequireKey_RefusedRequest(t *testing.T) {
+	t.Parallel()
+	app := fiber.New(fiber.Config{BodyLimit: 8})
+	var seen []error
+	app.Use(func(c fiber.Ctx) error {
+		err := c.Next()
+		seen = append(seen, err)
+		return err
+	})
+	app.Use(New(Config{Storage: &storagetest.Memory{}, Lock: &stubLock{}, RequireKey: true}))
+	app.Post("/", func(c fiber.Ctx) error { return c.SendString("ok") })
+
+	_, err := app.Test(httptest.NewRequest(fiber.MethodPost, "/", strings.NewReader(strings.Repeat("x", 64))))
+	require.ErrorIs(t, err, fasthttp.ErrBodyTooLarge)
+	require.NotEmpty(t, seen, "the Use chain ran for the refused request")
+	for _, err := range seen {
+		require.NotErrorIs(t, err, ErrMissingIdempotencyKey)
+	}
+}
+
 // Test_New_PanicUnlocksKey pins that a handler that panics releases its key: the next request with it runs
 // the handler instead of being refused with 409 for as long as the process lives.
 func Test_New_PanicUnlocksKey(t *testing.T) {
