@@ -692,7 +692,11 @@ bind it (a field tagged `json:"-" form:"name"` is a form field).
   source, so a client cannot set a body field such as `IsAdmin` with a header,
   a cookie or a query parameter. Each source is decoded with only its own
   fields, so a key named after a field of another source, such as `ID` in the
-  JSON body for a `uri:"id"` field, is ignored rather than rejected. A request
+  JSON body for a `uri:"id"` field, is ignored rather than rejected. That holds
+  inside nested values too: a parameter-only field of a nested struct is left
+  out of the type the body decodes into, and where the type is kept (one with
+  its own `UnmarshalJSON`, or one a recursive type reaches again) the field is
+  cleared after decoding. A request
   that does not bind or validate gets a `400`, except where the binder returns a
   `*fiber.Error` of its own, such as the `422` for a body whose `Content-Type`
   it cannot decode.
@@ -1045,7 +1049,11 @@ When the `StructValidator` rejects the request of a [typed route](#typed-routes)
 the route returns an `*openapi.ValidationError`, and the handler lists the
 fields that failed. Each field is named as the client sends it: its path in the
 body, by its `json` tags (or `form` or `xml` ones for such a body), or the name
-of the parameter, with `in` saying where it is read from:
+of the parameter, with `in` saying where it is read from. A field several
+sources bind is named after the one that supplied its value, so a field tagged
+`json:"email" query:"e" header:"X-Email"` that only the header set is reported
+as `X-Email` in `header`; a field no source set is named by its first parameter
+tag:
 
 ```json
 {

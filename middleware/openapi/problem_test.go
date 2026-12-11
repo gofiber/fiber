@@ -341,7 +341,7 @@ func Test_OpenAPI_HandBuiltValidationError(t *testing.T) {
 
 type sourcedEmail struct {
 	Items map[string]validatedItem `json:"items"`
-	Email string                   `json:"email" query:"e"`
+	Email string                   `json:"email" query:"e" header:"X-Email"`
 }
 
 func Test_OpenAPI_ValidationErrorsReportTheSuppliedSourceAndMapKeys(t *testing.T) {
@@ -364,5 +364,15 @@ func Test_OpenAPI_ValidationErrorsReportTheSuppliedSourceAndMapKeys(t *testing.T
 	body = apptest.Body(t, apptest.Expect(t, app, rfJSONPost("/?e=bad", `{}`), fiber.StatusBadRequest))
 	require.NoError(t, json.Unmarshal([]byte(body), &problem))
 	require.Equal(t, FieldError{Field: "e", In: "query", Rule: "email", Detail: "must be a valid email"}, problem.Errors[0], "only the query supplied it")
+	headerOnly := rfJSONPost("/", `{}`)
+	headerOnly.Header.Set("X-Email", "bad")
+	body = apptest.Body(t, apptest.Expect(t, app, headerOnly, fiber.StatusBadRequest))
+	require.NoError(t, json.Unmarshal([]byte(body), &problem))
+	require.Equal(t, FieldError{Field: "X-Email", In: "header", Rule: "email", Detail: "must be a valid email"}, problem.Errors[0],
+		"the header supplied it, though the query tag comes first")
+	body = apptest.Body(t, apptest.Expect(t, app, rfJSONPost("/", `{}`), fiber.StatusBadRequest))
+	require.NoError(t, json.Unmarshal([]byte(body), &problem))
+	require.Equal(t, FieldError{Field: "e", In: "query", Rule: "email", Detail: "must be a valid email"}, problem.Errors[0],
+		"no source supplied it: the first parameter tag names it")
 	require.Equal(t, []string{"A", "B[x.y]", "C"}, namespaceSegments("A.B[x.y].C"))
 }

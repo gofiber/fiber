@@ -302,13 +302,13 @@ func typedTransform[T any](option any, iface reflect.Type, name string, own func
 
 // validateTyped validates a bound request with the app's StructValidator, answering 400 when it fails: a
 // [ValidationError] that names each field as the client sends it when the validator reports its fields.
-func validateTyped(c fiber.Ctx, req any, reqType reflect.Type, bodyTag string, fromBody map[string]bool) error {
+func validateTyped(c fiber.Ctx, req any, reqType reflect.Type, bodyTag string, sources fieldSources) error {
 	if reflect.ValueOf(req).Elem().Kind() != reflect.Struct {
 		return nil
 	}
 	if validator := c.App().Config().StructValidator; validator != nil {
 		if err := validator.Validate(req); err != nil {
-			return validationFailed(err, reqType, bodyTag, fromBody)
+			return validationFailed(err, reqType, bodyTag, sources)
 		}
 	}
 	return nil
@@ -552,7 +552,10 @@ func anyField(t reflect.Type, seen map[reflect.Type]bool, descend, match func(*r
 // typedBinding is how a typed route fills its request: a view for the body and one for each location that has
 // tagged fields.
 type typedBinding struct {
-	body      *sourceView
+	body *sourceView
+	// paramOnly lists the types whose values the body decodes with their parameter-only fields still settable: a
+	// type that decodes itself, or one a cycle kept from being rebuilt. Those fields are cleared after decoding.
+	paramOnly paramOnlyTypes
 	root      reflect.Type // the request type, when it decodes its own JSON (json.Unmarshaler); nil otherwise
 	locations []locationView
 	strict    bool // the JSON body rejects unknown fields
@@ -580,8 +583,10 @@ func newTypedBinding(t reflect.Type, method string) *typedBinding {
 			if reflect.PointerTo(t).Implements(jsonUnmarshalerType) {
 				// Its own UnmarshalJSON decides which keys mean what, so the body is decoded into the type itself.
 				binding.root = t
+				binding.paramOnly = newParamOnlyTypes()
+				binding.paramOnly.mark(t)
 			} else {
-				binding.body.isolateNested()
+				binding.paramOnly = binding.body.isolateNested()
 			}
 		}
 	}
@@ -609,13 +614,13 @@ var bodyTags = [...]string{tagJSON, tagForm, tagXML, "cbor", "msgpack"}
 // bind fills req from the request. Fiber's binders match an untagged field by its Go name, in every source, so each
 // source is decoded into a view that holds only the fields bound from it, and the view is copied into req: a
 // client cannot set a body field from a header, a cookie or the query, nor a parameter from the body, and a key
-// named after a field of another source is ignored instead of failing the request. It returns the Go names of the
-// fields the body set.
-func (b *typedBinding) bind(c fiber.Ctx, req any) (map[string]bool, error) {
-	var fromBody map[string]bool // the Go names of the fields the body set
+// named after a field of another source is ignored instead of failing the request. It returns where the value of
+// each field it set came from.
+func (b *typedBinding) bind(c fiber.Ctx, req any) (fieldSources, error) {
+	sources := fieldSources{}
 	dst := reflect.ValueOf(req).Elem()
 	if dst.Kind() != reflect.Struct {
-		return fromBody, nil
+		return sources, nil
 	}
 	bind := c.Bind().SkipValidation(true)
 	defer bind.SkipValidation(false)
@@ -641,9 +646,9 @@ func (b *typedBinding) bind(c fiber.Ctx, req any) (map[string]bool, error) {
 		} else if err := bind.Body(decoded.Interface()); err != nil {
 			return nil, typedBadRequest(err)
 		}
+		b.paramOnly.clearIn(decoded.Elem())
 		// Only the body's fields: a parameter field its UnmarshalJSON set is left to the parameter's source.
-		fromBody = map[string]bool{}
-		b.body.copyFieldsInto(dst, decoded.Elem(), fromBody)
+		b.body.copyFieldsInto(dst, decoded.Elem(), sources)
 	} else if hasBody {
 		view := reflect.New(b.body.typ)
 		if b.strict {
@@ -653,8 +658,8 @@ func (b *typedBinding) bind(c fiber.Ctx, req any) (map[string]bool, error) {
 		} else if err := bind.Body(view.Interface()); err != nil {
 			return nil, typedBadRequest(err)
 		}
-		fromBody = map[string]bool{}
-		b.body.copyInto(dst, view.Elem(), fromBody)
+		b.paramOnly.clearIn(view.Elem())
+		b.body.copyInto(dst, view.Elem(), sources, locationBody)
 	}
 	for _, source := range b.locations {
 		view := reflect.New(source.view.typ)
@@ -673,9 +678,9 @@ func (b *typedBinding) bind(c fiber.Ctx, req any) (map[string]bool, error) {
 		if err != nil {
 			return nil, typedBadRequest(err)
 		}
-		source.view.copyInto(dst, view.Elem(), nil)
+		source.view.copyInto(dst, view.Elem(), sources, string(source.location))
 	}
-	return fromBody, nil
+	return sources, nil
 }
 
 // sourceView is a struct type that holds only the fields one source binds, with the fields of embedded structs
@@ -770,7 +775,7 @@ func newSourceView(t reflect.Type, descend, keep func(*reflect.StructField) bool
 
 // copyFieldsInto copies the fields of the view's paths from src, a value of the request type, into dst, keeping a
 // value dst already holds.
-func (v *sourceView) copyFieldsInto(dst, src reflect.Value, set map[string]bool) {
+func (v *sourceView) copyFieldsInto(dst, src reflect.Value, sources fieldSources) {
 	for i, path := range v.paths {
 		value, ok := fieldAt(src, path)
 		if !ok || value.IsZero() {
@@ -779,9 +784,7 @@ func (v *sourceView) copyFieldsInto(dst, src reflect.Value, set map[string]bool)
 		target, settable := settableField(dst, path)
 		if settable && target.IsZero() {
 			target.Set(value)
-			if set != nil {
-				set[v.typ.Field(i).Name] = true
-			}
+			sources[v.typ.Field(i).Name] = locationBody
 		}
 	}
 }
@@ -802,14 +805,16 @@ func fieldAt(v reflect.Value, path []int) (reflect.Value, bool) {
 
 // isolateNested rebuilds the type of each body field that holds, at any depth, a struct with a field bound only
 // from a parameter, leaving that field out, so the body cannot set it inside a nested value either, as the body
-// schema leaves it out. A type that cannot be rebuilt (recursive, with an unexported embedded struct, or decoding
-// itself) is kept.
-func (v *sourceView) isolateNested() {
+// schema leaves it out. A type that cannot be rebuilt is kept: one that decodes itself keeps its decoder, and one
+// a cycle reaches is not rebuilt where the cycle closes. It returns those of them that reach a parameter-only field,
+// whose values have the field cleared once decoded.
+func (v *sourceView) isolateNested() paramOnlyTypes {
+	b := newBodyTypes()
 	fields := make([]reflect.StructField, v.typ.NumField())
 	changed := false
 	for i := range fields {
 		fields[i] = v.typ.Field(i)
-		if rebuilt, ok := bodyValueType(fields[i].Type, map[reflect.Type]bool{}); ok {
+		if rebuilt, ok, _ := b.rebuild(fields[i].Type); ok {
 			fields[i].Type = rebuilt
 			changed = true
 		}
@@ -817,90 +822,225 @@ func (v *sourceView) isolateNested() {
 	if changed {
 		v.typ = reflect.StructOf(fields)
 	}
+	return b.paramOnly
 }
 
-// bodyValueType returns t with every struct it reaches rebuilt without the fields bound only from a parameter, and
-// true when that changed anything.
-func bodyValueType(t reflect.Type, seen map[reflect.Type]bool) (reflect.Type, bool) {
+// bodyTypes rebuilds the types of body values without their parameter-only fields. Each type is analyzed once:
+// the result of a type outside a cycle is kept and reused wherever it appears again, so a model that reuses a
+// type in many fields costs its size, not the number of its paths.
+type bodyTypes struct {
+	done      map[reflect.Type]rebuiltType
+	active    map[reflect.Type]bool // the types on the path being rebuilt, to stop at a cycle
+	paramOnly paramOnlyTypes
+}
+
+type rebuiltType struct {
+	typ     reflect.Type
+	changed bool
+}
+
+func newBodyTypes() *bodyTypes {
+	return &bodyTypes{done: map[reflect.Type]rebuiltType{}, active: map[reflect.Type]bool{}, paramOnly: newParamOnlyTypes()}
+}
+
+// rebuild returns t with every struct it reaches rebuilt without the fields bound only from a parameter, true when
+// that changed anything, and true when the result depends on a cycle, which keeps it from being reused.
+func (b *bodyTypes) rebuild(t reflect.Type) (reflect.Type, bool, bool) {
+	if done, ok := b.done[t]; ok {
+		return done.typ, done.changed, false
+	}
+	if b.active[t] {
+		// The cycle closes here: the type is kept, so its parameter-only fields are cleared after decoding instead.
+		b.paramOnly.mark(t)
+		return t, false, true
+	}
+	if t == timeType {
+		return t, false, false
+	}
+	if implementsMarshaler(t, jsonUnmarshalerType) || implementsMarshaler(t, textUnmarshalerType) {
+		// A type that decodes itself keeps its decoder, container or struct; its parameter-only fields are cleared
+		// after decoding instead.
+		b.paramOnly.mark(t)
+		b.done[t] = rebuiltType{typ: t}
+		return t, false, false
+	}
+	b.active[t] = true
+	typ, changed, cyclic := b.rebuildKind(t)
+	delete(b.active, t)
+	if !cyclic {
+		b.done[t] = rebuiltType{typ: typ, changed: changed}
+	}
+	return typ, changed, cyclic
+}
+
+func (b *bodyTypes) rebuildKind(t reflect.Type) (reflect.Type, bool, bool) {
 	switch t.Kind() {
-	case reflect.Pointer:
-		if elem, ok := bodyValueType(t.Elem(), seen); ok {
-			return reflect.PointerTo(elem), true
+	case reflect.Pointer, reflect.Slice, reflect.Array, reflect.Map:
+		elem, changed, cyclic := b.rebuild(t.Elem())
+		if !changed {
+			return t, false, cyclic
 		}
-	case reflect.Slice:
-		if elem, ok := bodyValueType(t.Elem(), seen); ok {
-			return reflect.SliceOf(elem), true
-		}
-	case reflect.Array:
-		if elem, ok := bodyValueType(t.Elem(), seen); ok {
-			return reflect.ArrayOf(t.Len(), elem), true
-		}
-	case reflect.Map:
-		if elem, ok := bodyValueType(t.Elem(), seen); ok {
-			return reflect.MapOf(t.Key(), elem), true
+		switch t.Kind() {
+		case reflect.Pointer:
+			return reflect.PointerTo(elem), true, cyclic
+		case reflect.Slice:
+			return reflect.SliceOf(elem), true, cyclic
+		case reflect.Array:
+			return reflect.ArrayOf(t.Len(), elem), true, cyclic
+		default:
+			return reflect.MapOf(t.Key(), elem), true, cyclic
 		}
 	case reflect.Struct:
-		return bodyStructType(t, seen)
+		return b.rebuildStruct(t)
 	default:
+		return t, false, false
 	}
-	return t, false
 }
 
-func bodyStructType(t reflect.Type, seen map[reflect.Type]bool) (reflect.Type, bool) {
-	if seen[t] || t == timeType || implementsMarshaler(t, jsonUnmarshalerType) || implementsMarshaler(t, textUnmarshalerType) {
-		return t, false // a cycle cannot be rebuilt, and a type that decodes itself keeps its decoder
-	}
-	seen[t] = true
-	defer delete(seen, t)
+func (b *bodyTypes) rebuildStruct(t reflect.Type) (reflect.Type, bool, bool) {
 	fields := make([]reflect.StructField, 0, t.NumField())
-	changed := false
+	changed, cyclic := false, false
 	for i := range t.NumField() {
 		field := t.Field(i)
 		if !field.IsExported() {
 			if field.Anonymous {
-				return t, false // its promoted fields cannot be kept in a rebuilt struct
+				return t, false, cyclic // its promoted fields cannot be kept in a rebuilt struct
 			}
-			changed = true // encoding/json ignores it, so the rebuilt struct leaves it out
-			continue
+			continue // encoding/json ignores it, so a rebuilt struct leaves it out
 		}
-		if field.Tag.Get(tagJSON) != "-" && !isBodyField(&field) {
+		if isParamOnlyField(&field) {
 			changed = true
 			continue
 		}
-		if rebuilt, ok := bodyValueType(field.Type, seen); ok {
+		rebuilt, fieldChanged, fieldCyclic := b.rebuild(field.Type)
+		cyclic = cyclic || fieldCyclic
+		if fieldChanged {
 			field.Type = rebuilt
 			changed = true
 		}
 		fields = append(fields, reflect.StructField{Name: field.Name, Type: field.Type, Tag: field.Tag, Anonymous: field.Anonymous})
 	}
-	if !changed || !hasParamOnlyField(t, map[reflect.Type]bool{}) {
-		return t, false
+	if !changed {
+		return t, false, cyclic
 	}
-	return reflect.StructOf(fields), true
+	return reflect.StructOf(fields), true, cyclic
 }
 
-// hasParamOnlyField reports whether t reaches a struct field bound only from a parameter.
-func hasParamOnlyField(t reflect.Type, seen map[reflect.Type]bool) bool {
-	for t.Kind() == reflect.Pointer || t.Kind() == reflect.Slice || t.Kind() == reflect.Array || t.Kind() == reflect.Map {
-		t = t.Elem()
+// isParamOnlyField reports whether a struct field is bound only from a parameter, never from the body.
+func isParamOnlyField(field *reflect.StructField) bool {
+	return field.Tag.Get(tagJSON) != "-" && !isBodyField(field)
+}
+
+// paramOnlyTypes are the types whose decoded values have their parameter-only fields cleared, and, for each type
+// met while clearing, whether its values can reach such a field at all.
+type paramOnlyTypes struct {
+	marked  map[reflect.Type]bool
+	reaches map[reflect.Type]bool
+}
+
+func newParamOnlyTypes() paramOnlyTypes {
+	return paramOnlyTypes{marked: map[reflect.Type]bool{}, reaches: map[reflect.Type]bool{}}
+}
+
+// mark records t when it reaches a parameter-only field.
+func (p paramOnlyTypes) mark(t reflect.Type) {
+	if p.reach(t) {
+		p.marked[t] = true
 	}
-	if t.Kind() != reflect.Struct || seen[t] || t == timeType {
-		return false
+}
+
+// reach reports whether values of t can hold a parameter-only field, at any depth.
+func (p paramOnlyTypes) reach(t reflect.Type) bool {
+	if known, ok := p.reaches[t]; ok {
+		return known
 	}
-	seen[t] = true
-	for i := range t.NumField() {
-		field := t.Field(i)
-		if !field.IsExported() {
-			continue
+	found := false
+	visited := map[reflect.Type]bool{}
+	var walk func(t reflect.Type)
+	walk = func(t reflect.Type) {
+		if found || visited[t] || t == timeType {
+			return
 		}
-		if field.Tag.Get(tagJSON) != "-" && !isBodyField(&field) {
-			return true
-		}
-		if hasParamOnlyField(field.Type, seen) {
-			return true
+		visited[t] = true
+		switch t.Kind() {
+		case reflect.Pointer, reflect.Slice, reflect.Array, reflect.Map:
+			walk(t.Elem())
+		case reflect.Struct:
+			for i := range t.NumField() {
+				field := t.Field(i)
+				if !field.IsExported() {
+					continue
+				}
+				if isParamOnlyField(&field) {
+					found = true
+					return
+				}
+				walk(field.Type)
+			}
+		default:
 		}
 	}
-	return false
+	walk(t)
+	p.reaches[t] = found
+	return found
+}
+
+// clearIn clears the parameter-only fields of the values of the marked types that v holds, at any depth, v itself
+// included. A body view is never marked itself: its type is built from the body's fields alone.
+func (p paramOnlyTypes) clearIn(v reflect.Value) {
+	if len(p.marked) == 0 {
+		return
+	}
+	p.clearValue(v, 0, map[uintptr]bool{})
+}
+
+// clearValue walks v, counting in entered the marked types it has entered on the way down; inside one, it clears
+// the parameter-only fields it meets.
+func (p paramOnlyTypes) clearValue(v reflect.Value, entered int, visited map[uintptr]bool) {
+	t := v.Type()
+	if p.marked[t] {
+		entered++
+	}
+	if !p.reach(t) {
+		return
+	}
+	switch v.Kind() {
+	case reflect.Pointer:
+		if v.IsNil() || visited[v.Pointer()] {
+			return
+		}
+		visited[v.Pointer()] = true
+		p.clearValue(v.Elem(), entered, visited)
+	case reflect.Slice, reflect.Array:
+		for i := range v.Len() {
+			p.clearValue(v.Index(i), entered, visited)
+		}
+	case reflect.Map:
+		iter := v.MapRange()
+		for iter.Next() {
+			elem := reflect.New(t.Elem()).Elem()
+			elem.Set(iter.Value())
+			p.clearValue(elem, entered, visited)
+			v.SetMapIndex(iter.Key(), elem)
+		}
+	case reflect.Struct:
+		for i := range t.NumField() {
+			field := t.Field(i)
+			if !field.IsExported() {
+				continue
+			}
+			if entered > 0 && isParamOnlyField(&field) {
+				if fv := v.Field(i); fv.CanSet() {
+					fv.SetZero()
+				}
+				continue
+			}
+			if fv := v.Field(i); fv.CanSet() {
+				p.clearValue(fv, entered, visited)
+			}
+		}
+	default:
+	}
 }
 
 // convertInto sets dst from src, a value of a type isolateNested rebuilt from dst's, field by field by name.
@@ -953,10 +1093,14 @@ func convertInto(dst, src reflect.Value) {
 	}
 }
 
-// copyInto copies the fields a source set in view into dst. A value already set, by the body or an earlier
-// source, is kept; an embedded struct held by a nil pointer is allocated when one of its fields is set. The Go names
-// of the fields it set are added to set, when set is not nil.
-func (v *sourceView) copyInto(dst, view reflect.Value, set map[string]bool) {
+// fieldSources records, by Go name, where the value of each field a typed request bound came from: locationBody or
+// a parameter location.
+type fieldSources map[string]string
+
+// copyInto copies the fields source set in view into dst. A value already set, by the body or an earlier source,
+// is kept; an embedded struct held by a nil pointer is allocated when one of its fields is set. The fields it sets
+// are recorded under source.
+func (v *sourceView) copyInto(dst, view reflect.Value, sources fieldSources, source string) {
 	for i, path := range v.paths {
 		value := view.Field(i)
 		if value.IsZero() {
@@ -965,9 +1109,7 @@ func (v *sourceView) copyInto(dst, view reflect.Value, set map[string]bool) {
 		target, ok := settableField(dst, path)
 		if ok && target.IsZero() {
 			convertInto(target, value)
-			if set != nil {
-				set[v.typ.Field(i).Name] = true
-			}
+			sources[v.typ.Field(i).Name] = source
 		}
 	}
 }
@@ -1105,14 +1247,14 @@ func (r *typedRequest[Req]) read(c fiber.Ctx) (*Req, error) {
 		}
 	}
 	req := new(Req)
-	fromBody, err := r.binding.bind(c, req)
+	sources, err := r.binding.bind(c, req)
 	if err != nil {
 		return nil, err
 	}
 	if err := r.transform(c, req); err != nil {
 		return nil, err
 	}
-	if err := validateTyped(c, req, r.reqType, r.bodyTag, fromBody); err != nil {
+	if err := validateTyped(c, req, r.reqType, r.bodyTag, sources); err != nil {
 		return nil, err
 	}
 	return req, nil

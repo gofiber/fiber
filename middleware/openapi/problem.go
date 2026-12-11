@@ -345,12 +345,12 @@ func fieldDetail(rule, param string) string {
 
 // fieldErrorsFor turns validator field errors into FieldErrors. With a request type it names each field as the
 // client sends it, from the struct path the validator reports; without one, it uses the validator's field name.
-func fieldErrorsFor(fields []validatorFieldError, req reflect.Type, bodyTag string, fromBody map[string]bool) []FieldError {
+func fieldErrorsFor(fields []validatorFieldError, req reflect.Type, bodyTag string, sources fieldSources) []FieldError {
 	out := make([]FieldError, 0, len(fields))
 	for _, field := range fields {
 		fe := FieldError{Rule: field.Tag(), Param: field.Param(), Detail: fieldDetail(field.Tag(), field.Param())}
 		if req != nil {
-			fe.Field, fe.In = clientFieldPath(field.StructNamespace(), req, bodyTag, fromBody)
+			fe.Field, fe.In = clientFieldPath(field.StructNamespace(), req, bodyTag, sources)
 		}
 		if fe.Field == "" {
 			fe.Field = field.Field()
@@ -364,9 +364,10 @@ func fieldErrorsFor(fields []validatorFieldError, req reflect.Type, bodyTag stri
 // the client sends the field under and where it is read from. The first segment names the struct, and is dropped;
 // a segment the type does not have keeps its Go name.
 //
-// A field bound both from the body and from a parameter is reported where its value came from: the body when
-// fromBody holds its Go name, as the body's value then wins, and the parameter otherwise.
-func clientFieldPath(namespace string, req reflect.Type, bodyTag string, fromBody map[string]bool) (path, in string) { //nolint:nonamedreturns // two strings read better named
+// A field bound from several sources is reported where its value came from, as sources records it: the body, or
+// the parameter location that supplied it. A field no source set (a missing required one) is reported as its first
+// parameter tag declares it, else as a body field.
+func clientFieldPath(namespace string, req reflect.Type, bodyTag string, sources fieldSources) (path, in string) { //nolint:nonamedreturns // two strings read better named
 	segments := namespaceSegments(namespace)
 	if len(segments) < 2 {
 		return "", ""
@@ -387,8 +388,14 @@ func clientFieldPath(namespace string, req reflect.Type, bodyTag string, fromBod
 			continue
 		}
 		t = elemType(field.Type)
-		if top && (!fromBody[field.Name] || !isBodyField(&field)) {
-			if location, name := parameterOf(&field); location != "" {
+		if top && (sources[field.Name] != locationBody || !isBodyField(&field)) {
+			location, name := parameterOf(&field)
+			if source := sources[field.Name]; source != "" && source != locationBody {
+				if named, ok := parameterNameIn(&field, ParamLocation(source)); ok {
+					location, name = source, named
+				}
+			}
+			if location != "" {
 				in = location
 				names = append(names, name+index)
 				top = false
@@ -455,20 +462,27 @@ func elemType(t reflect.Type) reflect.Type {
 // parameterOf returns the location and name of a field a typed route binds as a parameter; "" for a body field.
 func parameterOf(field *reflect.StructField) (location, name string) { //nolint:nonamedreturns // two strings read better named
 	for _, loc := range typedLocations {
-		value := field.Tag.Get(modelTagByLocation[loc])
-		if value == "" {
-			continue
+		if name, ok := parameterNameIn(field, loc); ok {
+			return string(loc), name
 		}
-		name, _, _ := utils.CutByte(value, ',')
-		if name == "-" {
-			continue
-		}
-		if name == "" {
-			name = field.Name // a tag with options only binds the Go name
-		}
-		return string(loc), name
 	}
 	return "", ""
+}
+
+// parameterNameIn is the name a field is bound under from loc, and false when it is not bound from there.
+func parameterNameIn(field *reflect.StructField, loc ParamLocation) (string, bool) {
+	value := field.Tag.Get(modelTagByLocation[loc])
+	if value == "" {
+		return "", false
+	}
+	name, _, _ := utils.CutByte(value, ',')
+	if name == "-" {
+		return "", false
+	}
+	if name == "" {
+		name = field.Name // a tag with options only binds the Go name
+	}
+	return name, true
 }
 
 // tagName is the name a field has under tag: the tag's name, or the Go name when the tag names none.
@@ -487,7 +501,7 @@ func tagName(field *reflect.StructField, tag string) string {
 
 // validationFailed is the error a typed route returns when the validator rejects req: a ValidationError when the
 // validator reports its fields in go-playground/validator's shape, else the plain 400.
-func validationFailed(err error, req reflect.Type, bodyTag string, fromBody map[string]bool) error {
+func validationFailed(err error, req reflect.Type, bodyTag string, sources fieldSources) error {
 	badRequest := typedBadRequest(err)
 	fe, ok := errors.AsType[*fiber.Error](badRequest)
 	if !ok || fe.Code != fiber.StatusBadRequest {
@@ -497,5 +511,5 @@ func validationFailed(err error, req reflect.Type, bodyTag string, fromBody map[
 	if fields == nil {
 		return badRequest
 	}
-	return &ValidationError{cause: err, badRequest: fe, Fields: fieldErrorsFor(fields, req, bodyTag, fromBody)}
+	return &ValidationError{cause: err, badRequest: fe, Fields: fieldErrorsFor(fields, req, bodyTag, sources)}
 }

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -566,6 +567,102 @@ func Test_OpenAPI_TypedKeepsParameterFieldsOutOfNestedBodies(t *testing.T) {
 			require.JSONEq(t, `{"echo":"3 0 x 1 y 0"}`, apptest.Body(t, apptest.Expect(t, app, smuggled, fiber.StatusOK)), "the nested id is not bound")
 		}
 	}
+}
+
+// recursiveNodes is a container type that holds itself.
+type recursiveNodes []recursiveNodes
+
+type recursiveBody struct {
+	Nodes recursiveNodes `json:"nodes"`
+}
+
+// csvTags is a named slice that decodes itself from "a,b", and whose elements have a query-only field.
+type csvTags []csvTag
+
+type csvTag struct {
+	Name string `json:"name"`
+	Page int    `query:"page"`
+}
+
+func (t *csvTags) UnmarshalJSON(data []byte) error {
+	var raw string
+	if err := json.Unmarshal(data, &raw); err != nil {
+		var tags []csvTag
+		if err := json.Unmarshal(data, &tags); err != nil { //nolint:musttag // Page is a query parameter, untagged for JSON on purpose
+			return fmt.Errorf("csv tags: %w", err)
+		}
+		*t = tags
+		return nil
+	}
+	for name := range strings.SplitSeq(raw, ",") {
+		*t = append(*t, csvTag{Name: name, Page: 9}) // a query-only field the decoder sets
+	}
+	return nil
+}
+
+type csvBody struct {
+	Tags csvTags `json:"tags"`
+}
+
+// cyclicNode reaches itself, with a query-only field at every level.
+type cyclicNode struct {
+	Next *cyclicNode `json:"next"`
+	Name string      `json:"name"`
+	Page int         `query:"page"`
+}
+
+type cyclicBody struct {
+	Root cyclicNode `json:"root"`
+}
+
+func Test_OpenAPI_TypedNestedBodiesOfEveryShape(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	apptest.Bounded(t, boundedTimeout, "registering a container that holds itself", func() {
+		Typed(app, fiber.MethodPost, "/nodes", func(_ fiber.Ctx, req *recursiveBody) (*userResponse, error) {
+			return &userResponse{Echo: fmt.Sprint(len(req.Nodes), len(req.Nodes[0]))}, nil
+		})
+	})
+	require.JSONEq(t, `{"echo":"1 2"}`, apptest.Body(t, apptest.Expect(t, app, rfJSONPost("/nodes", `{"nodes":[[[],[]]]}`), fiber.StatusOK)))
+
+	Typed(app, fiber.MethodPost, "/tags", func(_ fiber.Ctx, req *csvBody) (*userResponse, error) {
+		return &userResponse{Echo: fmt.Sprintf("%d %s %d", len(req.Tags), req.Tags[0].Name, req.Tags[0].Page)}, nil
+	})
+	require.JSONEq(t, `{"echo":"2 a 0"}`, apptest.Body(t, apptest.Expect(t, app, rfJSONPost("/tags", `{"tags":"a,b"}`), fiber.StatusOK)),
+		"the named slice keeps its own decoder, and the query-only field it set is cleared")
+	require.JSONEq(t, `{"echo":"1 a 0"}`, apptest.Body(t, apptest.Expect(t, app, rfJSONPost("/tags", `{"tags":[{"name":"a","page":5}]}`), fiber.StatusOK)))
+
+	Typed(app, fiber.MethodPost, "/cycle", func(_ fiber.Ctx, req *cyclicBody) (*userResponse, error) {
+		return &userResponse{Echo: fmt.Sprintf("%s %d %s %d %d", req.Root.Name, req.Root.Page, req.Root.Next.Name, req.Root.Next.Page, req.Root.Next.Next.Page)}, nil
+	})
+	body := `{"root":{"name":"a","page":1,"next":{"name":"b","page":2,"next":{"page":3}}}}`
+	require.JSONEq(t, `{"echo":"a 0 b 0 0"}`, apptest.Body(t, apptest.Expect(t, app, rfJSONPost("/cycle", body), fiber.StatusOK)),
+		"a query-only field is not bound from the body at any depth of a recursive type")
+}
+
+// wideLevel0 is the deepest level of the type Test_OpenAPI_TypedAnalysesEachNestedTypeOnce builds.
+type wideLevel0 struct {
+	Page int `query:"page"`
+}
+
+func Test_OpenAPI_TypedAnalysesEachNestedTypeOnce(t *testing.T) {
+	t.Parallel()
+	// Built with reflect: 12 levels, each holding the level below twice, so 4096 paths reach the deepest level.
+	level := reflect.TypeFor[wideLevel0]()
+	for i := range 12 {
+		level = reflect.StructOf([]reflect.StructField{
+			{Name: "A", Type: reflect.PointerTo(level), Tag: reflect.StructTag(fmt.Sprintf(`json:"a%d"`, i))},
+			{Name: "B", Type: reflect.PointerTo(level), Tag: reflect.StructTag(fmt.Sprintf(`json:"b%d"`, i))},
+		})
+	}
+	var b *bodyTypes
+	apptest.Bounded(t, boundedTimeout, "rebuilding a type with many paths", func() {
+		b = newBodyTypes()
+		_, changed, cyclic := b.rebuild(level)
+		require.True(t, changed)
+		require.False(t, cyclic)
+	})
+	require.Equal(t, 13+12, len(b.done), "each of the 13 structs and 12 pointers is analyzed once") //nolint:testifylint // len, so a failure does not print the types
 }
 
 // legacyUser accepts the legacy key full_name for name; its UnmarshalJSON also sets the query-only Role.
