@@ -35,9 +35,6 @@ type BenchmarkConfig struct {
 // errBenchNoResponse reports a connection the app closed before it answered.
 var errBenchNoResponse = errors.New("benchmark: the app closed the connection without a response")
 
-// errBenchHandlerOnly is returned until the handler-only mode exists.
-var errBenchHandlerOnly = errors.New("benchmark: HandlerOnly is not supported yet")
-
 // benchReadBufferSize bounds the response header a benchmark client can read.
 const benchReadBufferSize = 64 * 1024
 
@@ -53,16 +50,19 @@ type benchClient interface {
 }
 
 // benchRun is what one Benchmark call measures against: the request, dumped once
-// the way Test sends it, and the app serving the connections its clients dial on
-// an in-memory listener, each one with ServeConn as Test serves its connection.
+// the way Test sends it, and either the app serving the connections its clients
+// dial on an in-memory listener, each one with ServeConn as Test serves its
+// connection, or, with HandlerOnly, the app's handler and the request parsed once.
 type benchRun struct {
 	app      *App
 	req      *http.Request
-	ln       *fasthttputil.InmemoryListener
+	ln       *fasthttputil.InmemoryListener // nil with HandlerOnly
 	tlsState *tls.ConnectionState
-	accepted chan struct{} // closed once the accept loop has returned
+	accepted chan struct{}           // closed once the accept loop has returned
+	handler  fasthttp.RequestHandler // set with HandlerOnly
 	dump     []byte
 	clients  []benchClient
+	tmpl     fasthttp.Request // the parsed request, with HandlerOnly
 	serving  sync.WaitGroup
 	mu       sync.Mutex
 	stopOnce sync.Once
@@ -72,9 +72,6 @@ type benchRun struct {
 // newBenchRun prepares req as Test does and starts serving the app for it. The
 // caller must call stop.
 func (app *App) newBenchRun(req *http.Request, cfg BenchmarkConfig) (*benchRun, error) {
-	if cfg.HandlerOnly {
-		return nil, errBenchHandlerOnly
-	}
 	dump, err := testRequestDump(req)
 	if err != nil {
 		return nil, err
@@ -85,10 +82,17 @@ func (app *App) newBenchRun(req *http.Request, cfg BenchmarkConfig) (*benchRun, 
 		dump:     dump,
 		tlsState: testTLSState(req),
 		head:     req.Method == MethodHead,
-		ln:       fasthttputil.NewInmemoryListener(),
-		accepted: make(chan struct{}),
 	}
+	if cfg.HandlerOnly {
+		if err := r.parseRequest(); err != nil {
+			return nil, err
+		}
+		r.handler = app.Handler() // prepares the app as a server start does
+		return r, nil
+	}
+	r.ln = fasthttputil.NewInmemoryListener()
 	r.ln.SetLocalAddr(testConnAddr)
+	r.accepted = make(chan struct{})
 
 	// prepare the server for the start, as Test does
 	app.startupProcess()
@@ -96,6 +100,25 @@ func (app *App) newBenchRun(req *http.Request, cfg BenchmarkConfig) (*benchRun, 
 
 	go r.accept()
 	return r, nil
+}
+
+// parseRequest reads the dumped request into the template every handler-only
+// client copies, as the server would read it off a connection.
+func (r *benchRun) parseRequest() error {
+	if r.app.server.DisableHeaderNamesNormalizing {
+		r.tmpl.Header.DisableNormalizing()
+	}
+	br := bufio.NewReader(bytes.NewReader(r.dump))
+	if err := r.tmpl.Read(br); err != nil {
+		return fmt.Errorf("benchmark: parse request: %w", err)
+	}
+	if r.tmpl.MayContinue() {
+		// The server reads such a body once it has sent 100 Continue.
+		if err := r.tmpl.ContinueReadBody(br, 0); err != nil {
+			return fmt.Errorf("benchmark: parse request body: %w", err)
+		}
+	}
+	return nil
 }
 
 // accept serves every connection a client dials until the listener is closed.
@@ -119,16 +142,37 @@ func (r *benchRun) accept() {
 // client returns a new client of the run, connected and ready to send. It is safe
 // for concurrent use; stop closes every client it returned.
 func (r *benchRun) client() (benchClient, error) {
-	c := &connClient{run: r, br: bufio.NewReaderSize(nil, benchReadBufferSize)}
-	c.resp.SkipBody = r.head
-	c.resp.KeepBodyBuffer = true // every iteration reads into the same response
-	if err := c.dial(); err != nil {
-		return nil, err
+	var c benchClient
+	if r.handler != nil {
+		c = r.ctxClient()
+	} else {
+		cc := &connClient{run: r, br: bufio.NewReaderSize(nil, benchReadBufferSize)}
+		cc.resp.SkipBody = r.head
+		cc.resp.KeepBodyBuffer = true // every iteration reads into the same response
+		if err := cc.dial(); err != nil {
+			return nil, err
+		}
+		c = cc
 	}
 	r.mu.Lock()
 	r.clients = append(r.clients, c)
 	r.mu.Unlock()
 	return c, nil
+}
+
+// ctxClient returns a handler-only client with its own copy of the parsed request,
+// on a context whose connection reports what Test's connection reports.
+func (r *benchRun) ctxClient() *ctxClient {
+	c := &ctxClient{handler: r.handler}
+	r.mu.Lock()
+	r.tmpl.CopyTo(&c.tmpl)
+	r.mu.Unlock()
+	var conn net.Conn = &testConn{}
+	if r.tlsState != nil {
+		conn = &testTLSConn{Conn: conn, state: *r.tlsState}
+	}
+	c.ctx.Init2(conn, &disableLogger{}, false)
+	return c
 }
 
 // response returns the last response c read, as Test returns one.
@@ -163,10 +207,43 @@ func (r *benchRun) stop() {
 		for _, c := range clients {
 			c.release()
 		}
+		if r.ln == nil {
+			return // a handler-only run serves no connection
+		}
 		r.ln.Close() //nolint:errcheck // only a second Close fails, and stop closes it once
 		<-r.accepted
 		r.serving.Wait()
 	})
+}
+
+// ctxClient passes its copy of the parsed request straight to the app's handler on
+// a request context it reuses, the way Fiber's own benchmarks call the handler.
+type ctxClient struct {
+	handler fasthttp.RequestHandler
+	tmpl    fasthttp.Request
+	ctx     fasthttp.RequestCtx
+	done    bool
+}
+
+func (c *ctxClient) do() error {
+	c.tmpl.CopyTo(&c.ctx.Request)
+	c.ctx.Response.Reset()
+	c.handler(&c.ctx)
+	// The server drops the request's user values, closing an io.Closer, once the handler returns.
+	c.ctx.ResetUserValues()
+	c.done = true
+	return nil
+}
+
+func (c *ctxClient) last() *fasthttp.Response {
+	if !c.done {
+		return nil
+	}
+	return &c.ctx.Response
+}
+
+func (c *ctxClient) release() {
+	c.ctx.Response.Reset() // ends a body stream the last response left open
 }
 
 // connClient sends the dumped request over a kept-alive in-memory connection and

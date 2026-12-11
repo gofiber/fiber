@@ -57,6 +57,15 @@ func benchEchoApp() *App {
 	return app
 }
 
+// benchModes are the two ways a benchmark run sends its request through the app.
+var benchModes = []struct {
+	name   string
+	config BenchmarkConfig
+}{
+	{name: "listener", config: BenchmarkConfig{}},
+	{name: "handler only", config: BenchmarkConfig{HandlerOnly: true}},
+}
+
 // A handler sees a request sent through a benchmark run as it sees the same request
 // sent through Test, on every iteration.
 func Test_App_Benchmark_SeesRequestAsTest(t *testing.T) {
@@ -85,13 +94,15 @@ func Test_App_Benchmark_SeesRequestAsTest(t *testing.T) {
 		{name: "https target", req: func() *http.Request { return apptest.Req(MethodGet, "https://example.com/secure") }},
 		{name: "expect continue", req: expect},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			app := benchEchoApp()
-			want := apptest.Body(t, apptest.Do(t, app, tc.req()))
-			r, c := benchRunFor(t, app, tc.req(), BenchmarkConfig{})
-			require.Equal(t, want, apptest.Body(t, benchResponse(t, r, c, 2)))
-		})
+		for _, mode := range benchModes {
+			t.Run(tc.name+"/"+mode.name, func(t *testing.T) {
+				t.Parallel()
+				app := benchEchoApp()
+				want := apptest.Body(t, apptest.Do(t, app, tc.req()))
+				r, c := benchRunFor(t, app, tc.req(), mode.config)
+				require.Equal(t, want, apptest.Body(t, benchResponse(t, r, c, 2)))
+			})
+		}
 	}
 }
 
@@ -238,13 +249,46 @@ func Test_App_Benchmark_LeavesAppUsable(t *testing.T) {
 //
 // Not parallel: apptest.FewestAllocs runs testing.AllocsPerRun, which panics in a parallel test.
 func Test_App_Benchmark_DoesNotAllocate(t *testing.T) {
+	for _, mode := range benchModes {
+		app := New()
+		app.Get("/", func(c Ctx) error { return c.SendString("ok") })
+		_, c := benchRunFor(t, app, apptest.Req(MethodGet, "/"), mode.config)
+		require.NoError(t, c.do())
+		require.Zero(t, apptest.FewestAllocs(200, 1, func() {
+			if err := c.do(); err != nil {
+				t.Error(err)
+			}
+		}), mode.name)
+	}
+}
+
+// A handler-only run gives every iteration a clean context, as the server gives every
+// request.
+func Test_App_Benchmark_HandlerOnlyResetsLocals(t *testing.T) {
+	t.Parallel()
 	app := New()
-	app.Get("/", func(c Ctx) error { return c.SendString("ok") })
-	_, c := benchRunFor(t, app, apptest.Req(MethodGet, "/"), BenchmarkConfig{})
-	require.NoError(t, c.do())
-	require.Zero(t, apptest.FewestAllocs(200, 1, func() {
-		if err := c.do(); err != nil {
-			t.Error(err)
+	app.Use(func(c Ctx) error {
+		if c.Locals("seen") != nil {
+			return c.SendStatus(StatusInternalServerError)
 		}
-	}))
+		c.Locals("seen", true)
+		return c.Next()
+	})
+	app.Get("/", func(c Ctx) error { return c.SendString("ok") })
+	r, c := benchRunFor(t, app, apptest.Req(MethodGet, "/"), BenchmarkConfig{HandlerOnly: true})
+	require.Equal(t, StatusOK, benchResponse(t, r, c, 2).StatusCode)
+}
+
+// Both modes run an app's custom context.
+func Test_App_Benchmark_CustomCtx(t *testing.T) {
+	t.Parallel()
+	for _, mode := range benchModes {
+		t.Run(mode.name, func(t *testing.T) {
+			t.Parallel()
+			app := ctxTestACustomApp()
+			app.Get("/:id", func(c Ctx) error { return c.SendString(c.Params("id")) })
+			r, c := benchRunFor(t, app, apptest.Req(MethodGet, "/v3"), mode.config)
+			require.Equal(t, "prefix_v3", apptest.Body(t, benchResponse(t, r, c, 1)))
+		})
+	}
 }
