@@ -2367,7 +2367,7 @@ requests as its own shutdown begins. `KeepOpenOnShutdown` leaves a stream to its
 its own and that the shutdown should wait for.
 
 `Stream.Event` rejects an `ID` that would not come back in `Last-Event-ID` as it was written, one that holds a NUL
-character, which a client ignores, or that is not UTF-8. `Stream.ResetLastEventID` writes the empty `id` field that
+character, which a client ignores, or that is not UTF-8, and like any failed write that ends the stream. `Stream.ResetLastEventID` writes the empty `id` field that
 clears the client's last event ID, which an `Event` cannot express.
 
 ### Timeout
