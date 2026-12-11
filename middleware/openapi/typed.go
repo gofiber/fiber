@@ -569,14 +569,7 @@ func newTypedBinding(t reflect.Type, method string) *typedBinding {
 		return binding
 	}
 	for _, location := range typedLocations {
-		tag := modelTagByLocation[location]
-		descend := func(field *reflect.StructField) bool { return embedsParamStruct(field, tag) }
-		taggedFor := func(field *reflect.StructField) bool {
-			value := field.Tag.Get(tag)
-			name, _, _ := utils.CutByte(value, ',')
-			return value != "" && name != "-"
-		}
-		if view := newSourceView(t, descend, taggedFor); view != nil {
+		if view := newLocationView(t, location); view != nil {
 			binding.locations = append(binding.locations, locationView{location: location, view: view})
 		}
 	}
@@ -595,6 +588,19 @@ func newTypedBinding(t reflect.Type, method string) *typedBinding {
 }
 
 var typedLocations = [...]ParamLocation{ParamInPath, ParamInQuery, ParamInHeader, ParamInCookie}
+
+// newLocationView is the view of the fields a typed route binds from a parameter location: those tagged for it,
+// searching the embedded structs not tagged for it; nil when there are none.
+func newLocationView(t reflect.Type, location ParamLocation) *sourceView {
+	tag := modelTagByLocation[location]
+	descend := func(field *reflect.StructField) bool { return embedsParamStruct(field, tag) }
+	taggedFor := func(field *reflect.StructField) bool {
+		value := field.Tag.Get(tag)
+		name, _, _ := utils.CutByte(value, ',')
+		return value != "" && name != "-"
+	}
+	return newSourceView(t, descend, taggedFor)
+}
 
 // bodyTags are the tags of the body decoders.
 var bodyTags = [...]string{tagJSON, tagForm, tagXML, "cbor", "msgpack"}
@@ -680,26 +686,48 @@ func newSourceView(t reflect.Type, descend, keep func(*reflect.StructField) bool
 		depth int
 	}
 	var candidates []candidate
-	var walk func(t reflect.Type, prefix []int, depth int, seen map[reflect.Type]bool)
-	walk = func(t reflect.Type, prefix []int, depth int, seen map[reflect.Type]bool) {
-		if seen[t] {
-			return
-		}
-		seen[t] = true
-		defer delete(seen, t)
-		for i := range t.NumField() {
-			field := t.Field(i)
-			path := append(slices.Clip(prefix), i)
-			if descend(&field) {
-				walk(derefType(field.Type), path, depth+1, seen)
-				continue
-			}
-			if field.IsExported() && keep(&field) {
-				candidates = append(candidates, candidate{field: field, path: path, depth: depth})
-			}
-		}
+	// Breadth first, a level per depth. A type two embeds reach at one depth is walked once and counted twice, so
+	// each of its fields is a candidate twice and ambiguous, as for encoding/json, and a chain of diamonds stays
+	// linear; a type reached at a shallower depth already is not walked again, as its fields there hide these.
+	type node struct {
+		t      reflect.Type
+		prefix []int
+		count  int
 	}
-	walk(t, nil, 0, map[reflect.Type]bool{})
+	level := []node{{t: t, count: 1}}
+	expanded := map[reflect.Type]bool{t: true}
+	for depth := 0; len(level) > 0; depth++ {
+		var next []node
+		queued := make(map[reflect.Type]int)
+		for _, n := range level {
+			for i := range n.t.NumField() {
+				field := n.t.Field(i)
+				path := append(slices.Clip(n.prefix), i)
+				if descend(&field) {
+					embedded := derefType(field.Type)
+					if expanded[embedded] {
+						continue
+					}
+					if k, ok := queued[embedded]; ok {
+						next[k].count = min(next[k].count+n.count, 2)
+						continue
+					}
+					queued[embedded] = len(next)
+					next = append(next, node{t: embedded, prefix: path, count: n.count})
+					continue
+				}
+				if field.IsExported() && keep(&field) {
+					for range n.count {
+						candidates = append(candidates, candidate{field: field, path: path, depth: depth})
+					}
+				}
+			}
+		}
+		for _, n := range next {
+			expanded[n.t] = true
+		}
+		level = next
+	}
 
 	byName := make(map[string][]int, len(candidates))
 	for i := range candidates {

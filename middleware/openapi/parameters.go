@@ -350,6 +350,19 @@ func expandParameterModels(models []RouteParameterModel, reg *schemaRegistry) []
 		if t.Kind() != reflect.Struct {
 			continue
 		}
+		if model.taggedOnly {
+			// A typed route documents what its binder binds: the fields of the location's view, which leaves out
+			// a field two embeds promote at one depth.
+			if view := newLocationView(t, model.In); view != nil {
+				for _, path := range view.paths {
+					field := t.FieldByIndex(path)
+					if param, ok := modelParameter(&field, model.In, modelTagByLocation[model.In], true, reg); ok {
+						params = append(params, param)
+					}
+				}
+			}
+			continue
+		}
 		params = appendModelFields(params, t, model.In, modelTagByLocation[model.In], model.taggedOnly, reg, map[reflect.Type]bool{t: true})
 	}
 	return params
@@ -434,47 +447,58 @@ func appendModelFields(params []RouteParameter, t reflect.Type, in ParamLocation
 			}
 			continue
 		}
-		if !field.IsExported() {
-			continue
+		if param, ok := modelParameter(&field, in, tagKey, taggedOnly, reg); ok {
+			params = append(params, param)
 		}
-		if name == "" {
-			// A tag with options only, such as `query:",required"`, binds the field under its Go name.
-			if field.Tag.Get(tagKey) == "" && (taggedOnly || taggedForAnotherLocation(&field, tagKey)) {
-				continue
-			}
-			name = field.Name
-		}
-
-		schema := typeSchema(field.Type, nil, reg)
-		if schema == nil {
-			continue
-		}
-		applyOpenAPITag(&field, schema)
-		required := applyValidateTag(&field, schema)
-		// The binder rejects a request that lacks a field whose location tag carries the required option.
-		_, options, _ := utils.CutByte(field.Tag.Get(tagKey), ',')
-		for option := range strings.SplitSeq(options, ",") {
-			required = required || option == schemaKeyRequired
-		}
-
-		param := RouteParameter{
-			Name:     name,
-			In:       in,
-			Schema:   schema,
-			Required: required || in == ParamInPath,
-		}
-		if description, ok := schema["description"].(string); ok {
-			param.Description = description
-			delete(schema, "description")
-		}
-		if example, ok := schema["example"]; ok {
-			param.Example = example
-			delete(schema, "example")
-		}
-		param.Schema = reg.withRefSiblings(schema)
-		params = append(params, param)
 	}
 	return params
+}
+
+// modelParameter documents a field of a parameter model as a parameter; false for a field that is none.
+func modelParameter(field *reflect.StructField, in ParamLocation, tagKey string, taggedOnly bool, reg *schemaRegistry) (RouteParameter, bool) { //nolint:revive // flag-parameter: taggedOnly is a property of the model
+	if !field.IsExported() {
+		return RouteParameter{}, false
+	}
+	name, _, _ := utils.CutByte(field.Tag.Get(tagKey), ',')
+	if name == "-" {
+		return RouteParameter{}, false
+	}
+	if name == "" {
+		// A tag with options only, such as `query:",required"`, binds the field under its Go name.
+		if field.Tag.Get(tagKey) == "" && (taggedOnly || taggedForAnotherLocation(field, tagKey)) {
+			return RouteParameter{}, false
+		}
+		name = field.Name
+	}
+
+	schema := typeSchema(field.Type, nil, reg)
+	if schema == nil {
+		return RouteParameter{}, false
+	}
+	applyOpenAPITag(field, schema)
+	required := applyValidateTag(field, schema)
+	// The binder rejects a request that lacks a field whose location tag carries the required option.
+	_, options, _ := utils.CutByte(field.Tag.Get(tagKey), ',')
+	for option := range strings.SplitSeq(options, ",") {
+		required = required || option == schemaKeyRequired
+	}
+
+	param := RouteParameter{
+		Name:     name,
+		In:       in,
+		Schema:   schema,
+		Required: required || in == ParamInPath,
+	}
+	if description, ok := schema["description"].(string); ok {
+		param.Description = description
+		delete(schema, "description")
+	}
+	if example, ok := schema["example"]; ok {
+		param.Example = example
+		delete(schema, "example")
+	}
+	param.Schema = reg.withRefSiblings(schema)
+	return param, true
 }
 
 // derefElem strips pointers, slices, arrays and maps from a type, down to what a field holds.

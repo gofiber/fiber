@@ -1101,8 +1101,17 @@ func Test_OpenAPI_ConditionalRulesEdgeCases(t *testing.T) {
 		}},
 		"then": filledString("e"),
 	})
-	require.Equal(t, "1", constantFor("not a schema", "1"))
-	require.Equal(t, "x", constantFor(map[string]any{"type": "number"}, "x"), "text that is no number stays text")
+	constant := func(schema any, text string) any {
+		value, ok := constantFor(schema, text)
+		require.True(t, ok)
+		return value
+	}
+	require.Equal(t, "1", constant("not a schema", "1"))
+	require.Equal(t, "x", constant(map[string]any{"type": "number"}, "x"), "text that is no number stays text")
+	for _, text := range []string{"NaN", "Inf", "-Inf"} {
+		_, ok := constantFor(map[string]any{"type": "number"}, text)
+		require.False(t, ok, text)
+	}
 }
 
 type nullableCountModel struct {
@@ -1123,7 +1132,9 @@ func Test_OpenAPI_ConditionalRuleConstantOfANullableProperty(t *testing.T) {
 		{map[string]any{"type": []any{"null"}}, "2"},
 		{map[string]any{"type": []any{1, "integer"}}, "2"},
 	} {
-		require.Equal(t, tc.want, constantFor(tc.schema, "2"), "%v", tc.schema)
+		got, ok := constantFor(tc.schema, "2")
+		require.True(t, ok)
+		require.Equal(t, tc.want, got, "%v", tc.schema)
 	}
 	spec := rfSpec(t, func(app *fiber.App) { Doc(app.Post("/c", listUsers)).Accepts(nullableCountModel{}) })
 	rules := requireSlice(t, requireMap(t, modelSchemas(t, spec)["nullableCountModel"])["allOf"])

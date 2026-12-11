@@ -1,6 +1,8 @@
 package openapi
 
 import (
+	"errors"
+	"fmt"
 	"maps"
 	"reflect"
 	"slices"
@@ -173,10 +175,11 @@ func (reg *schemaRegistry) requestSpecific(t reflect.Type) bool {
 // customRequestIn reports whether the schema of t reaches a type with a schema of its own that references a Go model
 // with a field bound only from elsewhere than the body, which hasLocationOnlyFields does not look into.
 func (reg *schemaRegistry) customRequestIn(t reflect.Type, seen map[reflect.Type]bool) bool {
-	if seen[t] || t == timeType {
+	if seen[t] {
 		return false
 	}
 	seen[t] = true
+	// Before the time.Time shortcut: Config.TypeSchemas may give time.Time a schema of its own with models in it.
 	if hasCustomSchema(t, reg) {
 		for _, model := range customSchemaModels(t, reg) {
 			if model == nil {
@@ -189,7 +192,7 @@ func (reg *schemaRegistry) customRequestIn(t reflect.Type, seen map[reflect.Type
 		}
 		return false
 	}
-	if t.Kind() != reflect.Struct {
+	if t.Kind() != reflect.Struct || t == timeType {
 		return false
 	}
 	tagKey := reg.tagKey()
@@ -446,16 +449,90 @@ func hasCustomSchema(t reflect.Type, reg *schemaRegistry) bool {
 
 // customSchema is the schema t describes itself with. Go values in it are replaced by their types' schemas.
 func customSchema(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRegistry) map[string]any {
+	raw, ok := customSchemaValue(t, reg)
+	if !ok {
+		return map[string]any{}
+	}
+	if containsCycle(raw) {
+		// Resolving it would never end; the document fails to encode with this error instead.
+		return map[string]any{"x-invalid": cyclicSchema{owner: t.String()}}
+	}
+	return schemaMap(schemaValue(raw, visited, reg))
+}
+
+// customSchemaValue is the schema a type describes itself with, from Config.TypeSchemas or a SchemaProvider.
+func customSchemaValue(t reflect.Type, reg *schemaRegistry) (any, bool) {
 	if reg != nil {
 		if configured, ok := reg.typeSchemas[t]; ok {
-			return schemaMap(schemaValue(configured, visited, reg))
+			return configured, true
 		}
 	}
 	provider, ok := reflect.TypeAssert[SchemaProvider](reflect.New(t))
 	if !ok {
-		return map[string]any{}
+		return nil, false
 	}
-	return schemaMap(schemaValue(provider.OpenAPISchema(), visited, reg))
+	return provider.OpenAPISchema(), true
+}
+
+// errCyclicSchema reports a schema a type describes itself with that contains itself.
+var errCyclicSchema = errors.New("openapi: a schema contains itself")
+
+// cyclicSchema stands for a schema that contains itself, and fails the encoding of the document that holds it.
+type cyclicSchema struct{ owner string }
+
+// MarshalJSON fails, naming the type whose schema contains itself.
+func (c cyclicSchema) MarshalJSON() ([]byte, error) {
+	return nil, fmt.Errorf("%w: the schema of %s (a map or slice of it refers back to itself; refer to a Go model instead, which becomes a component)", errCyclicSchema, c.owner)
+}
+
+// containsCycle reports whether a value holds a map or slice inside itself.
+func containsCycle(v any) bool {
+	type container struct {
+		ptr  uintptr
+		kind reflect.Kind
+	}
+	active := map[container]bool{}
+	var walk func(rv reflect.Value, depth int) bool
+	walk = func(rv reflect.Value, depth int) bool {
+		if depth > maxSchemaDepth*4 {
+			return true // deeper than any schema written by hand; treated as endless
+		}
+		for rv.Kind() == reflect.Interface || rv.Kind() == reflect.Pointer {
+			if rv.IsNil() {
+				return false
+			}
+			rv = rv.Elem()
+		}
+		switch rv.Kind() {
+		case reflect.Map, reflect.Slice:
+			if rv.IsNil() || (rv.Kind() == reflect.Slice && rv.Len() == 0) {
+				return false
+			}
+			key := container{ptr: rv.Pointer(), kind: rv.Kind()}
+			if active[key] {
+				return true
+			}
+			active[key] = true
+			defer delete(active, key)
+			if rv.Kind() == reflect.Map {
+				iter := rv.MapRange()
+				for iter.Next() {
+					if walk(iter.Value(), depth+1) {
+						return true
+					}
+				}
+				return false
+			}
+			for i := range rv.Len() {
+				if walk(rv.Index(i), depth+1) {
+					return true
+				}
+			}
+		default:
+		}
+		return false
+	}
+	return walk(reflect.ValueOf(v), 0)
 }
 
 func schemaMap(v any) map[string]any {
@@ -468,11 +545,9 @@ func schemaMap(v any) map[string]any {
 // customSchemaModels returns the types of the Go models in the schema positions of the schema t describes itself
 // with, which that schema is resolved to references of.
 func customSchemaModels(t reflect.Type, reg *schemaRegistry) []reflect.Type {
-	var raw any
-	if configured, ok := reg.typeSchemas[t]; ok {
-		raw = configured
-	} else if provider, ok := reflect.TypeAssert[SchemaProvider](reflect.New(t)); ok {
-		raw = provider.OpenAPISchema()
+	raw, ok := customSchemaValue(t, reg)
+	if !ok || containsCycle(raw) {
+		return nil // a cyclic schema fails the document when it is encoded
 	}
 	return appendSchemaModels(nil, raw)
 }

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"errors"
+	"fmt"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -1193,4 +1194,108 @@ func Test_OpenAPI_TypedSourceViewEdgeCases(t *testing.T) {
 	req.Header.Set("X-Token", "tok")
 	require.NoError(t, json.Unmarshal(apptest.BodyBytes(t, apptest.Expect(t, app, req, fiber.StatusOK)), &got))
 	require.Equal(t, strictEcho{Plain: "x"}, got)
+}
+
+func Test_OpenAPI_TypedDocumentsOnlyTheParametersItBinds(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	Typed(app, fiber.MethodGet, "/d", func(_ fiber.Ctx, _ *typedDiamond) (*Empty, error) { return &Empty{}, nil })
+	require.NotContains(t, chainParams(t, modelOperation(t, modelSpec(t, app), "/d", "get")), "query:x",
+		"two embeds promote X at one depth, so the binder drops it")
+}
+
+// cyclicProvider returns a schema map that holds itself.
+type cyclicProvider struct{}
+
+func (cyclicProvider) OpenAPISchema() map[string]any {
+	schema := map[string]any{"type": "array"}
+	schema["items"] = schema
+	return schema
+}
+
+type cyclicHolder struct {
+	Value cyclicProvider `json:"value"`
+}
+
+func Test_OpenAPI_CyclicSchemaMapFailsTheDocument(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	Doc(app.Post("/c", listUsers)).Accepts(cyclicHolder{}).Returns(fiber.StatusOK, cyclicHolder{})
+	_, err := Generate(app)
+	require.ErrorIs(t, err, errCyclicSchema)
+	require.ErrorContains(t, err, "openapi.cyclicProvider")
+	require.False(t, containsCycle([]any{map[string]any{"a": []any{1}}, []any{}}))
+}
+
+type diamondLeaf struct {
+	X int `json:"x" query:"x"`
+}
+
+// diamondChain builds a struct type of n nested diamonds: each level embeds two structs that both embed the
+// previous level.
+func diamondChain(n int) reflect.Type {
+	prev := reflect.TypeFor[diamondLeaf]()
+	for i := range n {
+		left := reflect.StructOf([]reflect.StructField{{Name: fmt.Sprintf("L%d", i), Type: prev, Anonymous: true}})
+		right := reflect.StructOf([]reflect.StructField{{Name: fmt.Sprintf("R%d", i), Type: prev, Anonymous: true}})
+		prev = reflect.StructOf([]reflect.StructField{
+			{Name: fmt.Sprintf("A%d", i), Type: left, Anonymous: true},
+			{Name: fmt.Sprintf("B%d", i), Type: right, Anonymous: true},
+			{Name: fmt.Sprintf("Own%d", i), Type: reflect.TypeFor[int](), Tag: reflect.StructTag(fmt.Sprintf(`json:"own%d" query:"own%d"`, i, i))},
+		})
+	}
+	return prev
+}
+
+func Test_OpenAPI_DiamondEmbedsStayLinear(t *testing.T) {
+	t.Parallel()
+	// reflect.StructOf names a type by its whole definition, so the chain stays short; the expansion is linear in it.
+	t30 := diamondChain(8)
+	schema := typeSchema(t30, nil, nil)
+	props := requireMap(t, schema["properties"])
+	require.Contains(t, props, "own7")
+	require.NotContains(t, props, "x", "reached through two embeds at one depth, so ambiguous")
+	view := newLocationView(t30, ParamInQuery)
+	require.NotNil(t, view)
+	names := make([]string, view.typ.NumField())
+	for i := range names {
+		names[i] = view.typ.Field(i).Name
+	}
+	require.Contains(t, names, "Own7")
+	require.NotContains(t, names, "X")
+}
+
+type nanRule struct {
+	Note  string  `json:"note,omitempty" validate:"required_if=Price NaN"`
+	Price float64 `json:"price"`
+}
+
+func Test_OpenAPI_ConditionalRuleWithANonFiniteNumberIsLeftOut(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	Doc(app.Post("/n", listUsers)).Accepts(nanRule{})
+	data, err := Generate(app)
+	require.NoError(t, err)
+	require.NotContains(t, string(data), "NaN")
+}
+
+type timeInner struct {
+	Note string `json:"note"`
+	Page int    `query:"page"`
+}
+
+type timeHolder struct {
+	When time.Time `json:"when"`
+}
+
+func Test_OpenAPI_ConfiguredTimeSchemaCountsForRequestComponents(t *testing.T) {
+	t.Parallel()
+	cfg := Config{TypeSchemas: map[reflect.Type]any{reflect.TypeFor[time.Time](): OneOf(timeInner{})}}
+	schemas := modelSchemas(t, rfSpec(t, func(app *fiber.App) {
+		Doc(app.Post("/t", listUsers)).Returns(fiber.StatusOK, timeHolder{}).Accepts(timeHolder{})
+	}, cfg))
+	require.Contains(t, schemas, "timeHolder")
+	require.Contains(t, schemas, "timeHolder_request", "its time.Time schema names a model with a query-only field")
+	require.NotContains(t, requireMap(t, requireMap(t, schemas["timeInner_request"])["properties"]), "Page")
+	require.Contains(t, requireMap(t, requireMap(t, schemas["timeInner"])["properties"]), "Page")
 }

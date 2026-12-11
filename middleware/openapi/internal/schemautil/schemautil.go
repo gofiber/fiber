@@ -47,10 +47,12 @@ func marshalsItself(t reflect.Type) bool {
 
 // enumType names the JSON Schema type all the enum's values share. An enum that allows null names none: a
 // single type would exclude the null value the enum explicitly permits, and neither does one with a value that
-// marshals itself (a json.Marshaler or encoding.TextMarshaler), whose JSON type its Go kind does not tell.
+// marshals itself (a json.Marshaler or encoding.TextMarshaler), whose JSON type its Go kind does not tell, nor does a
+// list that marshals itself.
 func enumType(values any) (string, bool) {
 	list := reflect.ValueOf(values)
-	if list.Kind() != reflect.Slice {
+	// A list that marshals itself is written as it says, whatever its elements' kinds.
+	if list.Kind() != reflect.Slice || marshalsItself(list.Type()) {
 		return "", false
 	}
 	shared := ""

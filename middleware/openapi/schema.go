@@ -243,6 +243,7 @@ func structSchema(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRegi
 	}
 	type embedRef struct {
 		t        reflect.Type
+		count    int // the paths that reach t at this depth, up to 2: a field reached twice is ambiguous
 		optional bool
 	}
 
@@ -251,7 +252,7 @@ func structSchema(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRegi
 	// The object's own title, description and extensions, from a blank field tagged openapi, and its XML name.
 	objectMeta := map[string]any{}
 
-	level := []embedRef{{t: t}}
+	level := []embedRef{{t: t, count: 1}}
 	expanded := map[reflect.Type]bool{t: true}
 	dropped := make(map[string]bool)
 	goNames := make(map[string]string)
@@ -260,6 +261,7 @@ func structSchema(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRegi
 
 	for len(level) > 0 {
 		var nextLevel []embedRef
+		queued := make(map[reflect.Type]int) // the index in nextLevel of each type already queued
 		candidates := make(map[string][]fieldCandidate)
 		var order []string
 
@@ -300,10 +302,16 @@ func structSchema(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRegi
 					if expanded[embeddedType] {
 						continue
 					}
-					nextLevel = append(nextLevel, embedRef{
-						t:        embeddedType,
-						optional: ref.optional || tagInfo.omit || field.Type.Kind() == reflect.Pointer,
-					})
+					optional := ref.optional || tagInfo.omit || field.Type.Kind() == reflect.Pointer
+					// A type two embeds reach at one depth is expanded once, counted twice, so the next level does
+					// not grow with every diamond.
+					if k, ok := queued[embeddedType]; ok {
+						nextLevel[k].count = min(nextLevel[k].count+ref.count, 2)
+						nextLevel[k].optional = nextLevel[k].optional || optional
+						continue
+					}
+					queued[embeddedType] = len(nextLevel)
+					nextLevel = append(nextLevel, embedRef{t: embeddedType, count: ref.count, optional: optional})
 					continue
 				}
 
@@ -337,7 +345,7 @@ func structSchema(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRegi
 				if _, ok := candidates[name]; !ok {
 					order = append(order, name)
 				}
-				candidates[name] = append(candidates[name], fieldCandidate{
+				candidate := fieldCandidate{
 					schema:     fieldSchema,
 					example:    fieldExample,
 					hasExample: hasExample,
@@ -346,7 +354,10 @@ func structSchema(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRegi
 					goType:     field.Type,
 					goName:     field.Name,
 					conditions: conditionalRules(&field),
-				})
+				}
+				for range ref.count {
+					candidates[name] = append(candidates[name], candidate)
+				}
 			}
 		}
 
@@ -1069,7 +1080,11 @@ func conditionalSchema(property string, rule conditionalRule, goNames map[string
 				return nil
 			}
 			i++
-			values = append(values, constantFor(properties[name], rule.args[i]))
+			value, representable := constantFor(properties[name], rule.args[i])
+			if !representable {
+				return nil // NaN or an infinity, which JSON cannot hold
+			}
+			values = append(values, value)
 		}
 	}
 	if len(names) == 0 {
@@ -1175,26 +1190,30 @@ func scalarType(typ any) string {
 	return single
 }
 
-// constantFor reads a rule's text as a value of the property's type.
-func constantFor(schema any, text string) any {
+// constantFor reads a rule's text as a value of the property's type; false for a number JSON cannot hold (NaN or
+// an infinity).
+func constantFor(schema any, text string) (any, bool) {
 	typed, ok := schema.(map[string]any)
 	if !ok {
-		return text
+		return text, true
 	}
 	switch scalarType(typed[schemaKeyType]) {
 	case schemaTypeInteger:
 		if n, err := strconv.ParseInt(text, 10, 64); err == nil {
-			return n
+			return n, true
 		}
 	case schemaTypeNumber:
 		if f, err := strconv.ParseFloat(text, 64); err == nil {
-			return f
+			if math.IsNaN(f) || math.IsInf(f, 0) {
+				return nil, false
+			}
+			return f, true
 		}
 	case schemaTypeBoolean:
 		if b, err := strconv.ParseBool(text); err == nil {
-			return b
+			return b, true
 		}
 	default:
 	}
-	return text
+	return text, true
 }

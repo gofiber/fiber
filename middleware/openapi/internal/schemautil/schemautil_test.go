@@ -122,3 +122,17 @@ func Test_DefaultType_SelfMarshalingEnum(t *testing.T) {
 	require.True(t, ok, "a plain integer enum keeps its type")
 	require.Equal(t, "integer", got)
 }
+
+// sizes is a list of ints that marshals itself as strings.
+type sizes []int
+
+func (sizes) MarshalJSON() ([]byte, error) { return []byte(`["small","large"]`), nil }
+
+func Test_DefaultType_ListThatMarshalsItself(t *testing.T) {
+	t.Parallel()
+	_, ok := DefaultType(map[string]any{"enum": sizes{1, 2}}, "string")
+	require.False(t, ok, "its JSON type is not its elements' kind")
+	typ, ok := DefaultType(map[string]any{"enum": []int{1, 2}}, "string")
+	require.True(t, ok)
+	require.Equal(t, "integer", typ)
+}
