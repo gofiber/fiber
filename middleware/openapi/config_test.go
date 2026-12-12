@@ -232,8 +232,8 @@ func Test_OpenAPI_AlternativeUIPages(t *testing.T) {
 		ui       UI
 		contains []string
 	}{
-		{"redoc", UIRedoc, []string{`<redoc spec-url="/openapi.json">`, "redoc@2.5.0/bundles/redoc.standalone.js", `integrity="sha384-`}},
-		{"scalar", UIScalar, []string{`id="api-reference" data-url="/openapi.json"`, "@scalar/api-reference@1.81.0", `integrity="sha384-`}},
+		{"redoc", UIRedoc, []string{`<redoc spec-url="/openapi.json">`, "redoc@2.5.0/bundles/redoc.standalone.js"}},
+		{"scalar", UIScalar, []string{`id="api-reference" data-url="/openapi.json"`, "@scalar/api-reference@1.81.0"}},
 		{"swagger", UISwagger, []string{`id="swagger-ui"`}},
 		{"default", "", []string{`id="swagger-ui"`}},
 	} {
@@ -248,7 +248,6 @@ func Test_OpenAPI_AlternativeUIPages(t *testing.T) {
 
 	page := rfPage(t, &Config{UI: UIRedoc, RedocBundleURL: "https://cdn.example.com/redoc.js"}, "/swagger")
 	require.Contains(t, page, "https://cdn.example.com/redoc.js")
-	require.NotContains(t, page, "integrity=", "a custom URL carries no default hash")
 	require.Panics(t, func() { New(Config{UI: "elements"}) })
 }
 

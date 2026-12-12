@@ -405,21 +405,6 @@ var ConfigDefault = Config{
 	DisableRateLimitHeaders: false,
 }
 
-// assetIntegrity is the Subresource Integrity hash a page checks the asset at url against: the pinned hash of a
-// default asset, and none for another URL, whose content the middleware cannot know.
-func assetIntegrity(url string) string {
-	return pinnedIntegrity[url]
-}
-
-// pinnedIntegrity are the hashes of the default assets, at their pinned versions.
-var pinnedIntegrity = map[string]string{
-	ConfigDefault.SwaggerCSSURL:              "sha384-9Q2fpS+xeS4ffJy6CagnwoUl+4ldAYhOs9pgZuEKxypVModhmZFzeMlvVsAjf7uT",
-	ConfigDefault.SwaggerBundleURL:           "sha384-EYdOaiRwn44zNjrw+Tfs06qYz9BGQVo2f4/pLY5i7VorbjnZNhdplAbTBk8FXHUJ",
-	ConfigDefault.SwaggerStandalonePresetURL: "sha384-49fpFaVrAWI/qdgl9Vv5E/4NXxRUiJX5vGuLws1NUpTWGtEqzWEx8gHTw2UTehFK",
-	ConfigDefault.RedocBundleURL:             "sha384-4vOjrBu7SuDWXcAw1qFznVLA/sKL+0l4nn+J1HY8w7cpa6twQEYuh4b0Cwuo7CyX",
-	ConfigDefault.ScalarBundleURL:            "sha384-DXupxC0wR1MllQMEexwTowkgKaBvZGJuwz+TU+7cHC09aC+q5vPMiJS2TW3GWjPN",
-}
-
 func defaultAsset(url *string, defaultURL string) {
 	if *url == "" {
 		*url = defaultURL

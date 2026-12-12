@@ -181,9 +181,8 @@ UI's validator badge would otherwise send the document's URL to
 app.Use(openapi.New(openapi.Config{UI: openapi.UIScalar}))
 ```
 
-Redoc and Scalar each load one script from a pinned CDN URL with a Subresource
-Integrity hash. Override it with `RedocBundleURL` or `ScalarBundleURL`; the
-hash fits only the default URL, so an overridden one is loaded without it.
+Redoc and Scalar each load one script from a pinned CDN URL. Override it with
+`RedocBundleURL` or `ScalarBundleURL`.
 The `Swagger*` fields apply to Swagger UI only.
 
 Under a strict Content-Security-Policy, both need the CDN in `script-src` and
@@ -256,23 +255,15 @@ leave unset still points at the CDN.
 For Redoc or Scalar, vendor the one script and set `RedocBundleURL` or
 `ScalarBundleURL` the same way.
 
-#### Content-Security-Policy and integrity
+#### Content-Security-Policy
 
-- **Inline script**: the Swagger UI page has one inline script, identical on
-  every page. Allow it by hash with `openapi.UIScriptCSPSource` instead of
-  `'unsafe-inline'`:
+The Swagger UI page has one inline script, identical on every page. Allow it by
+hash with `openapi.UIScriptCSPSource` instead of `'unsafe-inline'`:
 
-  ```go
-  c.Set(fiber.HeaderContentSecurityPolicy,
-      "script-src 'self' https://unpkg.com "+openapi.UIScriptCSPSource)
-  ```
-
-- **Subresource Integrity**: the default URLs carry an `integrity` hash, pinned
-  in the middleware, so a browser refuses a file the CDN changed. A URL you
-  override gets no hash: serve it from an origin you trust, such as your own.
-- **Cross-origin assets**: a tag with an `integrity` value also carries
-  `crossorigin="anonymous"`, so assets on another origin must send
-  `Access-Control-Allow-Origin`.
+```go
+c.Set(fiber.HeaderContentSecurityPolicy,
+    "script-src 'self' https://unpkg.com "+openapi.UIScriptCSPSource)
+```
 
 ### Domain routers
 

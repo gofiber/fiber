@@ -469,10 +469,6 @@ type swaggerUITemplateData struct {
 	SwaggerCSSURL              string
 	SwaggerBundleURL           string
 	SwaggerStandalonePresetURL string
-
-	SwaggerCSSIntegrity              string
-	SwaggerBundleIntegrity           string
-	SwaggerStandalonePresetIntegrity string
 }
 
 var swaggerUITemplate = htemplate.Must(htemplate.New("swagger-ui").Parse(`<!doctype html>
@@ -483,24 +479,14 @@ var swaggerUITemplate = htemplate.Must(htemplate.New("swagger-ui").Parse(`<!doct
     <title>{{ .Title }} - Swagger UI</title>
     <link
       rel="stylesheet"
-      href="{{ .SwaggerCSSURL }}"{{ if .SwaggerCSSIntegrity }}
-      integrity="{{ .SwaggerCSSIntegrity }}"
-      crossorigin="anonymous"{{ end }}
+      href="{{ .SwaggerCSSURL }}"
     />
   </head>
   <body>
     <div id="swagger-ui" data-url="{{ .OpenAPIURL }}" data-swagger-options='{{ .SwaggerOptionsJSON }}'{{ if .OAuth2RedirectURL }} data-oauth2-redirect="{{ .OAuth2RedirectURL }}"{{ end }}></div>
 
-    <script
-      src="{{ .SwaggerBundleURL }}"{{ if .SwaggerBundleIntegrity }}
-      integrity="{{ .SwaggerBundleIntegrity }}"
-      crossorigin="anonymous"{{ end }}
-    ></script>
-    {{ if .SwaggerStandalonePresetURL }}<script
-      src="{{ .SwaggerStandalonePresetURL }}"{{ if .SwaggerStandalonePresetIntegrity }}
-      integrity="{{ .SwaggerStandalonePresetIntegrity }}"
-      crossorigin="anonymous"{{ end }}
-    ></script>{{ end }}
+    <script src="{{ .SwaggerBundleURL }}"></script>
+    {{ if .SwaggerStandalonePresetURL }}<script src="{{ .SwaggerStandalonePresetURL }}"></script>{{ end }}
     <script>{{ .InitScript }}</script>
   </body>
 </html>
@@ -510,7 +496,6 @@ type scriptPageData struct {
 	Title      string
 	OpenAPIURL string
 	BundleURL  string
-	Integrity  string
 }
 
 var redocTemplate = htemplate.Must(htemplate.New("redoc").Parse(`<!doctype html>
@@ -522,11 +507,7 @@ var redocTemplate = htemplate.Must(htemplate.New("redoc").Parse(`<!doctype html>
   </head>
   <body>
     <redoc spec-url="{{ .OpenAPIURL }}"></redoc>
-    <script
-      src="{{ .BundleURL }}"{{ if .Integrity }}
-      integrity="{{ .Integrity }}"
-      crossorigin="anonymous"{{ end }}
-    ></script>
+    <script src="{{ .BundleURL }}"></script>
   </body>
 </html>
 `))
@@ -540,11 +521,7 @@ var scalarTemplate = htemplate.Must(htemplate.New("scalar").Parse(`<!doctype htm
   </head>
   <body>
     <script id="api-reference" data-url="{{ .OpenAPIURL }}"></script>
-    <script
-      src="{{ .BundleURL }}"{{ if .Integrity }}
-      integrity="{{ .Integrity }}"
-      crossorigin="anonymous"{{ end }}
-    ></script>
+    <script src="{{ .BundleURL }}"></script>
   </body>
 </html>
 `))
@@ -557,9 +534,9 @@ func buildUIPage(openAPIURL, oauth2RedirectURL string, cfg *Config, encode utils
 	)
 	switch cfg.UI {
 	case UIRedoc:
-		tmpl, data = redocTemplate, scriptPageData{BundleURL: cfg.RedocBundleURL, Integrity: assetIntegrity(cfg.RedocBundleURL)}
+		tmpl, data = redocTemplate, scriptPageData{BundleURL: cfg.RedocBundleURL}
 	case UIScalar:
-		tmpl, data = scalarTemplate, scriptPageData{BundleURL: cfg.ScalarBundleURL, Integrity: assetIntegrity(cfg.ScalarBundleURL)}
+		tmpl, data = scalarTemplate, scriptPageData{BundleURL: cfg.ScalarBundleURL}
 	case UISwagger:
 		return buildSwaggerUIPage(openAPIURL, oauth2RedirectURL, cfg, encode)
 	default:
@@ -601,11 +578,7 @@ func buildSwaggerUIPage(openAPIURL, oauth2RedirectURL string, cfg *Config, encod
 		SwaggerCSSURL:              cfg.SwaggerCSSURL,
 		SwaggerBundleURL:           cfg.SwaggerBundleURL,
 		SwaggerStandalonePresetURL: cfg.SwaggerStandalonePresetURL,
-
-		SwaggerCSSIntegrity:              assetIntegrity(cfg.SwaggerCSSURL),
-		SwaggerBundleIntegrity:           assetIntegrity(cfg.SwaggerBundleURL),
-		SwaggerStandalonePresetIntegrity: assetIntegrity(cfg.SwaggerStandalonePresetURL),
-		SwaggerOptionsJSON:               string(swaggerOptionsJSON),
+		SwaggerOptionsJSON:         string(swaggerOptionsJSON),
 	}
 
 	var builder strings.Builder

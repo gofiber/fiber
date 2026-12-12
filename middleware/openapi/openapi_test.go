@@ -2002,22 +2002,15 @@ func Test_OpenAPI_SharedHandler(t *testing.T) {
 
 func Test_OpenAPI_SwaggerUI_Assets(t *testing.T) {
 	t.Parallel()
-	// html/template escapes "+" in an attribute, and the browser decodes it back.
-	attr := func(value string) string { return strings.ReplaceAll(value, "+", "&#43;") }
-	hashes := []string{
-		assetIntegrity(ConfigDefault.SwaggerCSSURL), assetIntegrity(ConfigDefault.SwaggerBundleURL), assetIntegrity(ConfigDefault.SwaggerStandalonePresetURL),
-	}
-
-	t.Run("defaults carry the pinned hashes", func(t *testing.T) {
+	t.Run("defaults load from the pinned CDN release", func(t *testing.T) {
 		t.Parallel()
 		body := omPage(t, "/swagger")
-		for _, hash := range hashes {
-			require.Contains(t, body, `integrity="`+attr(hash)+`"`)
+		for _, url := range []string{ConfigDefault.SwaggerCSSURL, ConfigDefault.SwaggerBundleURL, ConfigDefault.SwaggerStandalonePresetURL} {
+			require.Contains(t, body, url)
 		}
-		require.Equal(t, 3, strings.Count(body, `crossorigin="anonymous"`))
 	})
 
-	t.Run("self hosted assets leave no external URL or hash", func(t *testing.T) {
+	t.Run("self hosted assets leave no external URL", func(t *testing.T) {
 		t.Parallel()
 		body := omPage(t, "/swagger", Config{
 			SwaggerCSSURL:              "/swagger-ui/swagger-ui.css",
@@ -2028,9 +2021,6 @@ func Test_OpenAPI_SwaggerUI_Assets(t *testing.T) {
 		require.Contains(t, body, `href="/swagger-ui/swagger-ui.css"`)
 		require.Contains(t, body, `src="/swagger-ui/swagger-ui-bundle.js"`)
 		require.Contains(t, body, `src="/swagger-ui/swagger-ui-standalone-preset.js"`)
-		require.NotContains(t, body, "integrity=")
-		// Without a hash there is no CORS requirement, so a CDN that sends no CORS headers still works.
-		require.NotContains(t, body, "crossorigin=")
 	})
 
 	t.Run("only the overridden asset changes", func(t *testing.T) {
@@ -2038,25 +2028,12 @@ func Test_OpenAPI_SwaggerUI_Assets(t *testing.T) {
 		body := omPage(t, "/swagger", Config{SwaggerBundleURL: "/js/bundle.js"})
 		require.Contains(t, body, ConfigDefault.SwaggerStandalonePresetURL,
 			"an omitted asset URL falls back to the default")
-		require.NotContains(t, body, attr(assetIntegrity(ConfigDefault.SwaggerBundleURL)))
-		require.Contains(t, body, attr(assetIntegrity(ConfigDefault.SwaggerCSSURL)))
-		require.Contains(t, body, attr(assetIntegrity(ConfigDefault.SwaggerStandalonePresetURL)))
-	})
-
-	t.Run("every default asset has a pinned hash", func(t *testing.T) {
-		t.Parallel()
-		for _, url := range []string{
-			ConfigDefault.SwaggerCSSURL, ConfigDefault.SwaggerBundleURL, ConfigDefault.SwaggerStandalonePresetURL,
-			ConfigDefault.RedocBundleURL, ConfigDefault.ScalarBundleURL,
-		} {
-			require.True(t, strings.HasPrefix(assetIntegrity(url), "sha384-"), url)
-		}
-		require.Empty(t, assetIntegrity("/js/bundle.js"))
+		require.NotContains(t, body, ConfigDefault.SwaggerBundleURL)
 	})
 
 	t.Run("default assets share one pinned version", func(t *testing.T) {
 		t.Parallel()
-		// The default hashes match swagger-ui-dist at the URLs' version; the URLs must share one release.
+		// The stylesheet, bundle and preset must come from one swagger-ui-dist release.
 		versions := make(map[string]struct{})
 		for _, url := range []string{ConfigDefault.SwaggerCSSURL, ConfigDefault.SwaggerBundleURL, ConfigDefault.SwaggerStandalonePresetURL} {
 			_, rest, ok := strings.Cut(url, "swagger-ui-dist@")
@@ -2067,9 +2044,6 @@ func Test_OpenAPI_SwaggerUI_Assets(t *testing.T) {
 			versions[version] = struct{}{}
 		}
 		require.Len(t, versions, 1)
-		for _, hash := range hashes {
-			require.True(t, strings.HasPrefix(hash, "sha384-"), hash)
-		}
 	})
 
 	t.Run("inline script is constant and hashed", func(t *testing.T) {
