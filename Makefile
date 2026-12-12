@@ -63,7 +63,7 @@ tidy:
 betteralign:
 	GOTOOLCHAIN=$(if $(findstring +,$(GOVERSION)),$(GOVERSION),$(GOVERSION:go%=go%+auto)) go run github.com/dkorunic/betteralign/cmd/betteralign@v0.16.3 -test_files -generated_files -apply ./...
 
-## generate: ⚡️ Generate msgp && interface implementations
+## generate: ⚡️ Generate msgp, interface implementations and API docs
 .PHONY: generate
 generate:
 	go install github.com/tinylib/msgp@latest
