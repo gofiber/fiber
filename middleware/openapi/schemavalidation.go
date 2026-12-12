@@ -652,6 +652,9 @@ func jsonEqual(schemaValue, value any) bool {
 		}
 		return true
 	case string:
+		if _, number := schemaValue.(json.Number); number {
+			return false // a number, though its Go kind is string
+		}
 		text := reflect.ValueOf(schemaValue)
 		return text.Kind() == reflect.String && text.String() == v
 	case bool:

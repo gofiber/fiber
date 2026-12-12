@@ -1005,15 +1005,11 @@ func (b *bodyTypes) rebuildStruct(t reflect.Type) (reflect.Type, bool) {
 	return reflect.StructOf(fields), true
 }
 
-// promotedEmbed reports whether field is an unexported embedded struct whose exported fields encoding/json decodes
-// as the outer struct's own: one with no name in its json tag. A pointer to an unexported struct is not, since the
-// decoder cannot allocate one.
+// promotedEmbed reports whether field is an unexported embedded struct whose exported fields encoding/json decodes:
+// as the outer struct's own without a name in its json tag, and as a nested object under one. A pointer to an
+// unexported struct is not, since the decoder cannot allocate one.
 func promotedEmbed(field *reflect.StructField) bool {
-	if field.IsExported() || !field.Anonymous || field.Type.Kind() != reflect.Struct {
-		return false
-	}
-	name, _, _ := strings.Cut(field.Tag.Get(tagJSON), ",")
-	return name == ""
+	return !field.IsExported() && field.Anonymous && field.Type.Kind() == reflect.Struct && field.Tag.Get(tagJSON) != "-"
 }
 
 // isParamOnlyField reports whether a struct field is bound only from a parameter, never from the body.

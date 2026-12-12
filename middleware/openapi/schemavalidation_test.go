@@ -477,6 +477,8 @@ func Test_OpenAPI_SchemaCheckBooleanSubschemasAndTypedEnums(t *testing.T) {
 	require.Empty(t, checkValue(t, map[string]any{"const": map[string]int{"a": 1}}, `{"a":1}`))
 	require.Equal(t, []string{"const"}, checkValue(t, map[string]any{"const": map[string]int{"a": 1}}, `{"a":2}`))
 	require.Empty(t, checkValue(t, map[string]any{"const": [2]int{1, 2}}, `[1,2]`))
+	require.Equal(t, []string{"const"}, checkValue(t, map[string]any{"const": json.Number("1")}, `"1"`), "a json.Number is a number, not a string")
+	require.Empty(t, checkValue(t, map[string]any{"const": json.Number("1")}, `1`))
 
 	require.NotPanics(t, func() {
 		newSchemaChecker("test", nil, map[string]any{"type": "object", "example": map[string]any{"pattern": "["}, "default": map[string]any{"pattern": "("}})

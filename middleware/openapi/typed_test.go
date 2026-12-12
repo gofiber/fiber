@@ -753,6 +753,15 @@ type hiddenQueryBody struct {
 	Inner embedsHiddenQuery `json:"inner"`
 }
 
+// namesHiddenQuery embeds hiddenQueryPart under a json name, which encoding/json decodes as a nested object.
+type namesHiddenQuery struct {
+	hiddenQueryPart `json:"part"`
+}
+
+type namedHiddenQueryBody struct {
+	Inner namesHiddenQuery `json:"inner"`
+}
+
 func Test_OpenAPI_TypedClearsFieldsPromotedFromUnexportedEmbeds(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
@@ -766,6 +775,11 @@ func Test_OpenAPI_TypedClearsFieldsPromotedFromUnexportedEmbeds(t *testing.T) {
 		rfJSONPost("/nested", `{"inner":{"name":"a","note":"n","limit":5}}`), fiber.StatusOK)), "the body cannot set a promoted query-only field")
 	require.JSONEq(t, `{"echo":"a n 0"}`, apptest.Body(t, apptest.Expect(t, app,
 		rfJSONPost("/top", `{"name":"a","note":"n","limit":5}`), fiber.StatusOK)), "nor at the top level")
+	Typed(app, fiber.MethodPost, "/named", func(_ fiber.Ctx, req *namedHiddenQueryBody) (*userResponse, error) {
+		return &userResponse{Echo: fmt.Sprintf("%s %d", req.Inner.Note, req.Inner.Limit)}, nil
+	})
+	require.JSONEq(t, `{"echo":"n 0"}`, apptest.Body(t, apptest.Expect(t, app,
+		rfJSONPost("/named", `{"inner":{"part":{"note":"n","limit":5}}}`), fiber.StatusOK)), "nor through an embed decoded by its json name")
 }
 
 func Test_OpenAPI_TypedClearsWhatItCannotRebuild(t *testing.T) {

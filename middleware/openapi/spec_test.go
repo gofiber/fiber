@@ -1276,11 +1276,20 @@ func Test_OpenAPI_CookieStyleNeedsOpenAPI32(t *testing.T) {
 		t.Run(version, func(t *testing.T) {
 			t.Parallel()
 			app := fiber.New()
+			consent := func(c fiber.Ctx) error { return c.Next() }
+			app.Use(consent)
 			Doc(app.Get("/a", omOK)).AddParameter(RouteParameter{Name: "prefs", In: ParamInCookie, Style: "cookie"})
 			cookie := []RouteParameter{{Name: "theme", In: ParamInCookie, Style: "cookie"}}
-			spec := modelSpec(t, app, Config{OpenAPIVersion: version, PathItems: map[string]PathItem{"/a": {Parameters: cookie}}})
+			spec := modelSpec(t, app, Config{
+				OpenAPIVersion: version, PathItems: map[string]PathItem{"/a": {Parameters: cookie}},
+				Defaults:   []Defaults{{Parameters: []RouteParameter{{Name: "lang", In: ParamInCookie, Style: "cookie"}}}},
+				Middleware: []MiddlewareDoc{{Handler: consent, Parameters: []RouteParameter{{Name: "consent", In: ParamInCookie, Style: "cookie"}}}},
+			})
 			// Before 3.2 the style is left out: form, the default there, explodes by default as cookie does.
-			require.Equal(t, want, chainParams(t, modelOperation(t, spec, "/a", "get"))["cookie:prefs"]["style"])
+			params := chainParams(t, modelOperation(t, spec, "/a", "get"))
+			require.Equal(t, want, params["cookie:prefs"]["style"])
+			require.Equal(t, want, params["cookie:lang"]["style"])
+			require.Equal(t, want, params["cookie:consent"]["style"])
 			require.Equal(t, want, chainParams(t, pathItem(t, spec, "/a"))["cookie:theme"]["style"])
 			require.Equal(t, "cookie", cookie[0].Style, "the configuration is not changed")
 		})
