@@ -83,14 +83,24 @@ type App struct {
 	configured Config
 	// Ctx pool
 	pool sync.Pool
+
+	docTarget[Router]
 	// Fasthttp server
 	server *fasthttp.Server
 	// Converts byte slice to a string
 	toString func(b []byte) string
 	// Hooks
-	hooks *Hooks
-	// Latest route & group
-	latestRoute *Route
+	hooks      *Hooks
+	regEntries map[uint64][]*Route
+	// regGroups is the group each registration was made through, which names its routes even after a
+	// later registration through another group merged into them. Guarded by mutex.
+	regGroups map[uint64]*Group
+	// pendingRouteHooks are automatic HEAD routes whose OnRoute hooks have not run because an earlier one
+	// failed. Guarded by mutex.
+	pendingRouteHooks []*Route
+	// entryRegs is the reverse of regEntries for the registrations that merged into a route after the one that
+	// filed it, whose id the route holds itself; most routes have none. Guarded by mutex.
+	entryRegs map[*Route][]uint64
 	// newCtxFunc
 	newCtxFunc func(app *App) CustomCtx
 	// TLS handler
@@ -137,12 +147,18 @@ type App struct {
 	skip             skipRouteIndex
 	autoHeadRouteID  uint64
 	autoHeadStackLen int
+	latestRegID      uint64
+	routesRevision   atomic.Uint64
 	// holdsAutoHead is set once an automatic HEAD route was placed in the stack: until
 	// then there is none for a HEAD registration to replace (pruneAutoHeadRouteLocked).
 	holdsAutoHead bool
 	// sendfilesMutex is a mutex used for sendfile operations
 	sendfilesMutex sync.RWMutex
 	mutex          sync.Mutex
+	// startupMutex makes a start wait for one in progress to finish parsing its routes, the user code it defers
+	// past the router lock included, so no start returns while route constraints are still being settled. It is
+	// taken before mutex and never held while hooks run.
+	startupMutex sync.Mutex
 	// Amount of registered handlers
 	handlersCount uint32
 	// contains the information if the route stack has been changed to build the optimized tree
@@ -615,7 +631,9 @@ type Config struct { //nolint:govet // Aligning the struct fields is not necessa
 	// Compiled matchers are reused across requests, so the returned value must
 	// be safe for concurrent use. Fiber may invoke RegexHandler more than once
 	// per route while parsing raw and normalized route patterns during
-	// registration.
+	// registration. When an app starts, the routes of the apps mounted on it
+	// are compiled again after its router lock is released, so the handler
+	// may call App methods such as GetRoutes or RegisterCustomConstraint.
 	//
 	// Example with standard library (default):
 	//     import "regexp"
@@ -805,10 +823,10 @@ func New(config ...Config) *App {
 		// Create config
 		config:        Config{},
 		toString:      utils.UnsafeString,
-		latestRoute:   &Route{},
 		customBinders: []CustomBinder{},
 		sendfiles:     []*sendFileStore{},
 	}
+	app.docTarget = docTarget[Router]{app: app, self: app}
 
 	// Create Ctx pool
 	app.pool = sync.Pool{
@@ -996,7 +1014,9 @@ func (app *App) setCtxFunc(function func(app *App) CustomCtx) {
 
 // RegisterCustomConstraint allows to register custom constraint.
 func (app *App) RegisterCustomConstraint(constraint CustomConstraint) {
+	app.mutex.Lock()
 	app.customConstraints = append(app.customConstraints, constraint)
+	app.mutex.Unlock()
 }
 
 // RegisterCustomBinder Allows to register custom binders to use as Bind().Custom("name").
@@ -1076,40 +1096,10 @@ func (app *App) SetTLSHandler(tlsHandler *TLSHandler) {
 // Name Assign name to specific route.
 func (app *App) Name(name string) Router {
 	app.mutex.Lock()
-	defer app.mutex.Unlock()
+	named := app.nameRegistrationLocked(app.latestRegID, name)
+	app.mutex.Unlock()
 
-	hosts := matchersKey(app.latestRoute.hosts)
-	// The names GetRoute looks up are those of the last buildTree, which this is not one of.
-	app.routeNames.Store(nil)
-
-	for _, routes := range app.stack {
-		for _, route := range routes {
-			// The shared registration id covers every method of a multi-method
-			// Add, and only those: matching on the method as well would rename
-			// an older route that merely shares the path, and would do it only
-			// when the registration happened to finish on that method. It is
-			// latestID rather than id because a method whose route the
-			// registration merged into keeps the id of the registration that
-			// created it.
-			isMethodValid := route.latestID == app.latestRoute.latestID ||
-				app.latestRoute.use ||
-				(app.latestRoute.Method == MethodGet && route.Method == MethodHead)
-
-			// The path alone does not make it the same route: another Domain
-			// pattern can serve it too, under a name of its own.
-			if route.Path == app.latestRoute.Path && isMethodValid && matchersKey(route.hosts) == hosts {
-				route.Name = name
-				if route.group != nil {
-					route.Name = route.group.name + route.Name
-				}
-			}
-		}
-	}
-
-	if err := app.hooks.executeOnNameHooks(app.latestRoute); err != nil {
-		panic(err)
-	}
-
+	app.fireOnNameHooks(named)
 	return app
 }
 
@@ -1170,26 +1160,37 @@ func (app *App) indexRouteNames() {
 }
 
 // routesChanged notes that the stack is no longer the one the tree was built from: the
-// next buildTree builds it again, and GetRoute reads the stack until then. The caller
-// holds app.mutex.
+// next buildTree builds it again, GetRoute reads the stack until then, and RoutesRevision
+// moves on. The caller holds app.mutex.
 func (app *App) routesChanged() {
 	app.hasRoutesRefreshed = true
 	app.routeNames.Store(nil)
+	app.bumpRoutesRevision()
 }
 
 // GetRoutes Get all routes. When filterUseOption equal to true, it will filter the routes registered by the middleware.
+// The returned routes are copies; Handlers and Params are shared and must not be modified.
 func (app *App) GetRoutes(filterUseOption ...bool) []Route {
-	var rs []Route
 	var filterUse bool
 	if len(filterUseOption) != 0 {
 		filterUse = filterUseOption[0]
 	}
+
+	app.mutex.Lock()
+	defer app.mutex.Unlock()
+
+	n := 0
+	for _, routes := range app.stack {
+		n += len(routes)
+	}
+	rs := make([]Route, 0, n)
 	for _, routes := range app.stack {
 		for _, route := range routes {
 			if filterUse && route.use {
 				continue
 			}
-			rs = append(rs, *route)
+			rs = append(rs, Route{})
+			app.copyRouteInto(&rs[len(rs)-1], route)
 		}
 	}
 	return rs
@@ -1348,10 +1349,10 @@ func (app *App) All(path string, handler any, handlers ...any) Router {
 //	api := app.Group("/api")
 //	api.Get("/users", handler)
 func (app *App) Group(prefix string, handlers ...any) Router {
-	grp := &Group{Prefix: prefix, app: app}
+	grp := newGroup(app, prefix, nil)
 	if len(handlers) > 0 {
 		converted := collectHandlers("group", handlers...)
-		app.register([]string{methodUse}, prefix, grp, converted...)
+		grp.cursor.Store(app.register([]string{methodUse}, prefix, grp, converted...))
 	}
 	if err := app.hooks.executeOnGroupHooks(*grp); err != nil {
 		panic(err)
@@ -1383,10 +1384,7 @@ func (app *App) Group(prefix string, handlers ...any) Router {
 //	    return c.SendString("Hello, " + user)
 //	})
 func (app *App) Domain(host string) Router {
-	return &domainRouter{
-		app:     app,
-		matcher: parseDomainPattern(host),
-	}
+	return newDomainRouter(app, nil, parseDomainPattern(host), 0)
 }
 
 // RouteChain creates a Registering instance that lets you declare a stack of
@@ -1394,7 +1392,7 @@ func (app *App) Domain(host string) Router {
 // scoped to the provided path.
 func (app *App) RouteChain(path string) Register {
 	// Create new route
-	route := &Registering{app: app, path: path}
+	route := newRegistering(app, nil, nil, path)
 
 	return route
 }
@@ -2169,23 +2167,67 @@ func hasMessagePrefix(err error, prefix string) bool {
 
 // startupProcess Is the method which executes all the necessary processes just before the start of the server.
 func (app *App) startupProcess() {
+	subTwins := app.prepareRoutes()
+
+	// Hooks fire after the lock is released so they may call locking app methods, sub-apps' included.
+	app.fireOnRouteHooks(nil)
+	for _, sub := range subTwins {
+		sub.app.fireOnRouteHooks(nil)
+	}
+}
+
+// prepareRoutes prepares the routes for a start, waiting for another start to have done so, queues the OnRoute
+// notifications of the automatic HEAD routes it created, and returns the mounted apps whose notifications to fire.
+func (app *App) prepareRoutes() []subAppTwins {
+	app.startupMutex.Lock()
+	defer app.startupMutex.Unlock()
+	twins, subTwins, regexes := app.prepareStartup()
+	// Every HEAD route notification is queued first, so a RegexHandler or a hook that fails below leaves the
+	// rest for the next start.
+	for _, sub := range subTwins {
+		sub.app.queueRouteHooks(sub.twins)
+	}
+	app.queueRouteHooks(twins)
+
+	// The RegexHandler and Analyze calls held back while mounts were expanded under the lock, so a bad pattern
+	// still fails the start and the handler may call locking app methods.
+	app.resolveDeferredConstraints(regexes)
+	return subTwins
+}
+
+// prepareStartup does the work of startupProcess under the router lock, released even if that
+// panics, and returns the automatic HEAD routes created for the app and for each mounted app, and the
+// regex() matchers of mounted routes whose RegexHandler call waits for the lock to be released.
+func (app *App) prepareStartup() ([]*Route, []subAppTwins, []*deferredConstraint) {
 	app.mutex.Lock()
 	defer app.mutex.Unlock()
 
 	app.hookConnState()
 	// Collect every mounted app first, nested ones included, so all get their automatic HEAD routes.
 	app.collectSubApps()
-	app.ensureAutoHeadRoutesLocked()
+	twins := app.ensureAutoHeadRoutesLocked()
+	var subTwins []subAppTwins
 	for prefix, subApp := range app.mountFields.appList {
 		if prefix == "" {
 			continue
 		}
-		subApp.ensureAutoHeadRoutes()
+		// Every mounted app is listed, with no new HEAD routes too, so the notifications a failed hook left pending
+		// on it are retried by this start.
+		subTwins = append(subTwins, subAppTwins{app: subApp, twins: subApp.ensureAutoHeadRoutes()})
 	}
 	app.mountStartupProcess()
+	subTwins = append(subTwins, app.takeCreatedTwinsLocked()...)
 
 	// build route tree stack
 	app.buildTree()
+
+	return twins, subTwins, app.takeDeferredConstraintsLocked()
+}
+
+// subAppTwins pairs a mounted app with the HEAD routes created for it at startup.
+type subAppTwins struct {
+	app   *App
+	twins []*Route
 }
 
 // hookConnState makes the server report new and closed connections to the TLS
@@ -2265,4 +2307,81 @@ func (app *App) runOnListenHooks(listenData *ListenData) {
 	if err := app.hooks.executeOnListenHooks(listenData); err != nil {
 		panic(err)
 	}
+}
+
+func (app *App) applyNameToRegistration(regID uint64, name string) {
+	if regID == 0 {
+		return
+	}
+
+	app.mutex.Lock()
+	named := app.nameRegistrationLocked(regID, name)
+	app.mutex.Unlock()
+
+	app.fireOnNameHooks(named)
+}
+
+// nameRegistrationLocked names the entries of regID and returns a snapshot of the last for the OnName hooks.
+func (app *App) nameRegistrationLocked(regID uint64, name string) *Route {
+	named := app.nameRoutesLocked(regID, name)
+	if named == nil {
+		return nil
+	}
+	// The names GetRoute looks up are those of the last buildTree, which this is not one of.
+	app.routeNames.Store(nil)
+	app.bumpRoutesRevision()
+	if len(app.hooks.onName) == 0 {
+		return nil
+	}
+	// Snapshot under the lock: the hook runs without it.
+	return app.copyRoute(named)
+}
+
+func (app *App) fireOnNameHooks(named *Route) {
+	if named == nil {
+		return
+	}
+	if err := app.hooks.executeOnNameHooks(named); err != nil {
+		panic(err)
+	}
+}
+
+// nameRoutesLocked names the entries of regID and the auto-HEAD twin of each GET, returning the last named.
+func (app *App) nameRoutesLocked(regID uint64, name string) *Route {
+	var (
+		gets  []*Route
+		named *Route
+	)
+	// The prefix is the name of the group the registration was made through: a route two groups registered
+	// carries the group of the later one, which is not this registration's when it is the earlier.
+	group, recorded := app.regGroups[regID]
+	setName := func(route *Route) {
+		if !recorded {
+			group = route.group
+		}
+		route.Name = name
+		if group != nil {
+			route.Name = group.name + name
+		}
+	}
+	app.applyToRegIDLocked(regID, func(route *Route) {
+		setName(route)
+		if route.Method == MethodGet && !route.use {
+			gets = append(gets, route)
+		}
+		named = route
+	})
+	if len(gets) == 0 {
+		return named
+	}
+	headIndex := app.methodInt(MethodHead)
+	if headIndex == -1 {
+		return named
+	}
+	for _, get := range gets {
+		if twin := app.autoHeadTwinLocked(headIndex, get); twin != nil {
+			twin.Name = get.Name
+		}
+	}
+	return named
 }

@@ -430,3 +430,27 @@ func Test_Pairs(t *testing.T) {
 	odd := strings.Fields("name")
 	require.Panics(t, func() { apptest.Pairs(odd) }, "a name without a value is a mistake in the test")
 }
+
+func Test_Bounded(t *testing.T) {
+	t.Parallel()
+	t.Run("returns once fn returns", func(t *testing.T) {
+		t.Parallel()
+		ran := false
+		apptest.Bounded(t, time.Second, "fn", func() { ran = true })
+		require.True(t, ran)
+	})
+
+	t.Run("fails when fn panics", func(t *testing.T) {
+		t.Parallel()
+		out := failure(t, func(tb *fakeTB) { apptest.Bounded(tb, time.Second, "the call", func() { panic("boom") }) })
+		require.Contains(t, out, "the call panicked: boom")
+	})
+
+	t.Run("fails when fn does not return in time", func(t *testing.T) {
+		t.Parallel()
+		release := make(chan struct{})
+		t.Cleanup(func() { close(release) })
+		out := failure(t, func(tb *fakeTB) { apptest.Bounded(tb, time.Millisecond, "the call", func() { <-release }) })
+		require.Contains(t, out, "the call did not return within 1ms")
+	})
+}

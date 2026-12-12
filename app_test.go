@@ -4293,3 +4293,427 @@ func Test_App_SendStreamWriter_HTTP10_ClientLeaves(t *testing.T) {
 
 	apptest.Recv(t, ended, 5*time.Second, "the writer kept running after the client left")
 }
+
+func testHandlerOK(c Ctx) error { return c.SendStatus(StatusOK) }
+
+func routesFor(app *App, path string) map[string]Route {
+	out := make(map[string]Route)
+	routes := app.GetRoutes()
+	for i := range routes {
+		if routes[i].Path == path && !routes[i].IsMiddleware() {
+			out[routes[i].Method] = routes[i]
+		}
+	}
+	return out
+}
+
+// boundedTimeout is how long apptest.Bounded waits before calling a deadlock.
+const boundedTimeout = 10 * time.Second
+
+func Test_Shutdown_WithInflightGetRoutes(t *testing.T) {
+	t.Parallel()
+	app := New()
+
+	started := make(chan struct{})
+	proceed := make(chan struct{})
+	var once sync.Once
+	app.Get("/routes", func(c Ctx) error {
+		once.Do(func() { close(started) })
+		<-proceed
+		return c.SendString(strconv.Itoa(len(c.App().GetRoutes())))
+	})
+
+	ln := fasthttputil.NewInmemoryListener()
+	go func() {
+		assert.NoError(t, app.Listener(ln, ListenConfig{DisableStartupMessage: true}))
+	}()
+
+	conn, err := ln.Dial()
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, conn.Close()) }()
+	_, err = conn.Write([]byte("GET /routes HTTP/1.1\r\nHost: example.com\r\n\r\n"))
+	require.NoError(t, err)
+
+	apptest.Recv(t, started, boundedTimeout, "the request never reached the handler")
+
+	shuttingDown := make(chan struct{})
+	app.Hooks().OnPreShutdown(func() error { close(shuttingDown); return nil })
+	done := make(chan error, 1)
+	go func() { done <- app.Shutdown() }()
+
+	// Shutdown is now running while the handler is still in flight.
+	apptest.Recv(t, shuttingDown, boundedTimeout, "shutdown never started")
+	close(proceed)
+	require.NoError(t, apptest.Recv(t, done, boundedTimeout, "shutdown deadlocked on in-flight GetRoutes call"))
+}
+
+func Test_Name_ReachesAutoHeadTwin(t *testing.T) {
+	t.Parallel()
+	app := New()
+	app.Get("/a", testHandlerOK)
+	apptest.Do(t, app, "/a")
+
+	app.Name("users")
+	require.Equal(t, "users", findRoute(t, app, MethodGet, "/a").Name)
+	require.Equal(t, "users", findRoute(t, app, MethodHead, "/a").Name)
+
+	grp := app.Group("/g")
+	grp.Get("/b", testHandlerOK)
+	apptest.Do(t, app, "/g/b")
+	grp.Name("things")
+	require.Equal(t, "things", findRoute(t, app, MethodHead, "/g/b").Name)
+}
+
+func Test_Name_NoHookForMountPlaceholder(t *testing.T) {
+	t.Parallel()
+	app := New()
+	var fired []string
+	app.Hooks().OnName(func(r Route) error {
+		fired = append(fired, r.Method+" "+r.Path+" "+r.Name)
+		return nil
+	})
+	app.Get("/a", testHandlerOK)
+	app.Use("/sub", New()).Name("sub")
+
+	require.Empty(t, fired)
+	require.Empty(t, findRoute(t, app, MethodGet, "/a").Name)
+
+	app.Get("/c", testHandlerOK).Name("c")
+	require.Equal(t, []string{"GET /c c"}, fired)
+}
+
+func Test_LockingLookups_FromCallbacks(t *testing.T) {
+	t.Parallel()
+	t.Run("RemoveRouteFunc matcher", func(t *testing.T) {
+		t.Parallel()
+		app := New()
+		app.Get("/old", testHandlerOK).Name("old")
+		app.Get("/keep", testHandlerOK)
+
+		apptest.Bounded(t, boundedTimeout, "RemoveRouteFunc with a matcher that calls GetRoute", func() {
+			app.RemoveRouteFunc(func(r *Route) bool { return r.Path == app.GetRoute("old").Path })
+		})
+		require.Len(t, app.GetRoutes(true), 1)
+	})
+
+	t.Run("sub-app OnRoute hook during parent startup", func(t *testing.T) {
+		t.Parallel()
+		parent := New()
+		sub := New()
+		sub.Get("/x", testHandlerOK)
+		var seen int
+		sub.Hooks().OnRoute(func(Route) error {
+			seen = len(parent.GetRoutes())
+			return nil
+		})
+		parent.Use("/api", sub)
+
+		apptest.Bounded(t, boundedTimeout, "startup with a sub-app hook that calls the parent's GetRoutes", func() {
+			resp, err := parent.Test(httptest.NewRequest(MethodHead, "/api/x", http.NoBody))
+			if assert.NoError(t, err) {
+				assert.Equal(t, StatusOK, resp.StatusCode)
+			}
+		})
+		require.Positive(t, seen)
+	})
+}
+
+func Test_NamedRoute_CarriesAnnotationsForURLs(t *testing.T) {
+	t.Parallel()
+	app := New()
+	annotate(t, app.Get("/users/:id", testHandlerOK).Name("user"), "user")
+
+	route := app.namedRoute("user")
+	require.NotNil(t, route)
+	require.Equal(t, "/users/:id", route.Path)
+	require.Equal(t, "user", annotationOf(route))
+	require.Nil(t, app.namedRoute("missing"))
+
+	app.Get("/go", func(c Ctx) error { return c.Redirect().Route("user", RedirectConfig{Params: Map{"id": "7"}}) })
+	resp := apptest.Do(t, app, "/go")
+	require.Equal(t, "/users/7", resp.Header.Get(HeaderLocation))
+}
+
+const benchRouteCount = 100
+
+func benchRoutes(b *testing.B) *App {
+	b.Helper()
+	app := New()
+	for i := range benchRouteCount {
+		path := "/bench/" + strconv.Itoa(i) + "/:id"
+		route := app.Get(path, testHandlerOK).Name("bench" + strconv.Itoa(i))
+		if i%4 == 0 {
+			annotate(b, route, "summary")
+		}
+	}
+	return app
+}
+
+func Benchmark_App_GetRoute_Undocumented(b *testing.B) {
+	app := benchRoutes(b)
+	b.ReportAllocs()
+
+	var route Route
+	for b.Loop() {
+		route = app.GetRoute("bench99")
+	}
+	require.Equal(b, "/bench/99/:id", route.Path)
+}
+
+func Benchmark_App_GetRoute_Documented(b *testing.B) {
+	app := benchRoutes(b)
+	b.ReportAllocs()
+
+	var route Route
+	for b.Loop() {
+		route = app.GetRoute("bench96")
+	}
+	require.Equal(b, "summary", annotationOf(&route))
+}
+
+func Benchmark_App_GetRoutes(b *testing.B) {
+	app := benchRoutes(b)
+	b.ReportAllocs()
+
+	var routes []Route
+	for b.Loop() {
+		routes = app.GetRoutes(true)
+	}
+	require.NotEmpty(b, routes)
+}
+
+func Benchmark_App_namedRoute(b *testing.B) {
+	app := benchRoutes(b)
+	b.ReportAllocs()
+
+	var route *Route
+	for b.Loop() {
+		route = app.namedRoute("bench96")
+	}
+	require.Equal(b, "/bench/96/:id", route.Path)
+}
+
+// scanNamedRoute is the linear-scan reference the name index must agree with.
+func scanNamedRoute(app *App, name string) (Route, bool) {
+	app.mutex.Lock()
+	defer app.mutex.Unlock()
+	for _, routes := range app.stack {
+		for _, route := range routes {
+			if route.Name == name {
+				var found Route
+				app.copyRouteInto(&found, route)
+				return found, true
+			}
+		}
+	}
+	return Route{}, false
+}
+
+func requireNamedRoutesMatchScan(t *testing.T, app *App, names []string) {
+	t.Helper()
+	for _, name := range names {
+		want, ok := scanNamedRoute(app, name)
+		got := app.GetRoute(name)
+		require.Equal(t, want.Path, got.Path, "name %q", name)
+		require.Equal(t, want.Method, got.Method, "name %q", name)
+		require.Equal(t, want.Name, got.Name, "name %q", name)
+		require.Equal(t, annotationOf(&want), annotationOf(&got), "name %q", name)
+		if !ok {
+			require.Empty(t, got.Path, "name %q", name)
+		}
+		if ok {
+			require.Equal(t, want.Path, app.namedRoute(name).Path, "name %q", name)
+		} else {
+			require.Nil(t, app.namedRoute(name), "name %q", name)
+		}
+	}
+}
+
+func Test_NamedRouteIndex_TracksTableChanges(t *testing.T) {
+	t.Parallel()
+	app := New()
+	names := []string{"", "a", "b", "c", "renamed", "grouped.x", "missing"}
+	h := func(c Ctx) error { return c.SendStatus(StatusOK) }
+
+	app.Get("/a", h).Name("a")
+	annotate(t, app.Get("/b", h).Name("b"), "first b")
+	requireNamedRoutesMatchScan(t, app, names)
+
+	// Same name twice: the earlier route in stack order wins.
+	app.Post("/b2", h).Name("b")
+	requireNamedRoutesMatchScan(t, app, names)
+
+	app.Get("/c", h).Name("c")
+	require.Equal(t, "/c", app.GetRoute("c").Path)
+	app.Name("renamed")
+	requireNamedRoutesMatchScan(t, app, names)
+	annotated := app.Get("/a2", h).Name("a2")
+	got := app.GetRoute("a2")
+	require.Empty(t, annotationOf(&got))
+	annotate(t, annotated, "annotated after index")
+	requireNamedRoutesMatchScan(t, app, append(names, "a2"))
+	got = app.GetRoute("a2")
+	require.Equal(t, "annotated after index", annotationOf(&got))
+
+	g := app.Group("/g").Name("grouped.")
+	g.Get("/x", h).Name("x")
+	requireNamedRoutesMatchScan(t, app, names)
+	require.Equal(t, "/g/x", app.GetRoute("grouped.x").Path)
+
+	app.RemoveRouteByName("b", MethodGet)
+	requireNamedRoutesMatchScan(t, app, names)
+	app.RemoveRoute("/a", MethodGet)
+	requireNamedRoutesMatchScan(t, app, names)
+	app.RemoveRouteFunc(func(r *Route) bool { return r.Name == "c" })
+	requireNamedRoutesMatchScan(t, app, names)
+	require.Empty(t, app.GetRoute("c").Path)
+
+	apptest.Do(t, app, "/g/x")
+	app.Get("/late", h).Name("late")
+	require.Equal(t, "/late", app.GetRoute("late").Path)
+}
+
+func Test_NamedRouteIndex_ReturnsIndependentCopies(t *testing.T) {
+	t.Parallel()
+	app := New()
+	annotate(t, app.Get("/a", func(Ctx) error { return nil }).Name("a"), "s")
+
+	got := app.GetRoute("a")
+	got.annotations = nil
+	got.Path = "/changed"
+	fresh := app.GetRoute("a")
+	require.Equal(t, "s", annotationOf(&fresh))
+	require.Equal(t, "/a", fresh.Path)
+}
+
+func Test_Name_ReachesRoutesRegisteredThroughDomainRouters(t *testing.T) {
+	t.Parallel()
+	t.Run("group name after a domain route", func(t *testing.T) {
+		t.Parallel()
+		app := New()
+		api := app.Group("/api")
+		api.Domain("a.example.com").Get("/x", testHandlerOK)
+		api.Name("foo")
+
+		require.Equal(t, "/api/x", app.GetRoute("foo").Path)
+	})
+
+	t.Run("domain name from a group that has routes", func(t *testing.T) {
+		t.Parallel()
+		app := New()
+		api := app.Group("/api")
+		api.Get("/y", testHandlerOK)
+		domain := api.Domain("b.example.com")
+		domain.Name("bar")
+		require.Empty(t, app.GetRoute("bar").Path, "Name does nothing before the domain router's first registration")
+
+		domain.Get("/z", testHandlerOK).Name("baz")
+		require.Equal(t, "/api/z", app.GetRoute("baz").Path)
+	})
+}
+
+func Test_Name_ReachesRoutesRegisteredThroughRouteChain(t *testing.T) {
+	t.Parallel()
+	t.Run("group", func(t *testing.T) {
+		t.Parallel()
+		app := New()
+		api := app.Group("/api")
+		api.Get("/a", testHandlerOK)
+		api.RouteChain("/b").Get(testHandlerOK)
+		annotate(t, api.Name("x"), "S")
+
+		route := app.GetRoute("x")
+		require.Equal(t, "/api/b", route.Path)
+		require.Equal(t, "S", annotationOf(&route))
+	})
+
+	t.Run("domain router", func(t *testing.T) {
+		t.Parallel()
+		app := New()
+		d := app.Domain("x.example.com")
+		d.RouteChain("/b").Get(testHandlerOK)
+		d.Name("x")
+
+		require.Equal(t, "/b", app.GetRoute("x").Path)
+	})
+
+	t.Run("chain as the first route", func(t *testing.T) {
+		t.Parallel()
+		app := New()
+		d := app.Group("/api").Domain("api.example.com")
+		d.RouteChain("/a").Get(testHandlerOK)
+		d.Name("a")
+		require.Equal(t, "/api/a", app.GetRoute("a").Path, "the chain's route is named, not the group's prefix")
+
+		g := app.Group("/g")
+		g.RouteChain("/b").Get(testHandlerOK)
+		g.Name("b")
+		require.Equal(t, "/g/b", app.GetRoute("b").Path)
+	})
+
+	t.Run("group with middleware", func(t *testing.T) {
+		t.Parallel()
+		app := New()
+		g := app.Group("/g")
+		g.Use(testHandlerOK)
+		g.RouteChain("/b").Get(testHandlerOK)
+		g.Name("x")
+
+		require.Equal(t, "/g/b", app.GetRoute("x").Path)
+	})
+}
+
+func Test_Name_AfterRepeatedUseNamesOnlyTheLatestRegistration(t *testing.T) {
+	t.Parallel()
+	app := New()
+	app.Use("/a", testHandlerOK).Name("first")
+	app.Get("/a/x", testHandlerOK)
+	app.Use("/a", testHandlerOK).Name("second")
+
+	var names []string
+	for _, route := range app.GetRoutes() {
+		if route.Path == "/a" && route.Method == MethodGet {
+			names = append(names, route.Name)
+		}
+	}
+	require.Equal(t, []string{"first", "second"}, names, "naming the second Use leaves the first one's name alone")
+	require.Equal(t, "/a", app.GetRoute("first").Path)
+	require.Empty(t, routesFor(app, "/a/x")[MethodGet].Name, "a route at another path is not renamed")
+}
+
+func Test_Name_EdgeCases(t *testing.T) {
+	t.Parallel()
+	t.Run("a chain with no route yet names nothing", func(t *testing.T) {
+		t.Parallel()
+		app := New()
+		app.Get("/a", testHandlerOK)
+		app.RouteChain("/b").Name("x")
+		require.Empty(t, app.GetRoute("x").Path)
+		require.Empty(t, routesFor(app, "/a")[MethodGet].Name, "the app's latest route is not renamed either")
+	})
+
+	t.Run("an app without HEAD names its GET route", func(t *testing.T) {
+		t.Parallel()
+		app := New(Config{RequestMethods: []string{MethodGet}})
+		app.Get("/a", testHandlerOK).Name("a")
+		require.Equal(t, "/a", app.GetRoute("a").Path)
+	})
+}
+
+func Test_Name_MergedRouteTakesTheNamingRegistrationsGroup(t *testing.T) {
+	t.Parallel()
+	app := New()
+	first := app.Group("/g").Name("first.")
+	second := app.Group("/g").Name("second.")
+	first.Get("/x", testHandlerOK)
+	second.Get("/x", testHandlerOK)
+	first.Name("item")
+	app.startupProcess()
+
+	require.Equal(t, "/g/x", app.GetRoute("first.item").Path)
+	for _, route := range app.GetRoutes() {
+		require.Equal(t, "first.item", route.Name, "%s %s", route.Method, route.Path)
+	}
+	second.Name("other")
+	require.Equal(t, "/g/x", app.GetRoute("second.other").Path)
+}

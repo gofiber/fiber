@@ -1,0 +1,1788 @@
+package openapi
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"reflect"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/binder"
+	"github.com/gofiber/fiber/v3/internal/bodystream"
+	"github.com/gofiber/fiber/v3/middleware/sse"
+	"github.com/gofiber/utils/v2"
+	utilsstrings "github.com/gofiber/utils/v2/strings"
+	"github.com/valyala/fasthttp"
+)
+
+// Empty is the response type of a typed route that answers with no body.
+type Empty struct{}
+
+// RequestTransformer is implemented by a typed route's request type to change the request once it is bound and
+// before it is validated, such as to trim or lower-case fields. An error is returned as it is, so return a
+// *fiber.Error (or a [*ProblemError]) to choose the status; any other error is the app's 500.
+type RequestTransformer interface {
+	TransformRequest(c fiber.Ctx) error
+}
+
+// ResponseTransformer is implemented by a typed route's response type to change the response the handler
+// returned before it is encoded, such as to mask fields. An error is returned as it is.
+type ResponseTransformer interface {
+	TransformResponse(c fiber.Ctx) error
+}
+
+var (
+	requestTransformerType  = reflect.TypeFor[RequestTransformer]()
+	responseTransformerType = reflect.TypeFor[ResponseTransformer]()
+)
+
+// TypedOption configures [Typed].
+type TypedOption func(*typedConfig)
+
+type typedConfig struct {
+	requestTransform  any
+	responseTransform any
+	sse               *sse.Config
+	middleware        []any
+	produces          []string
+	errors            []ErrorDoc
+	statuses          []int
+	strict            bool // WithStrictBody: the route must have a JSON body, which rejects unknown fields
+	schemaValidation  bool
+	strictAll         bool // WithStrict: unknown query parameters are rejected, and unknown fields of a JSON body
+}
+
+// WithStatus sets the statuses a typed route answers with, each documented with the response type: the first is
+// the default, and a response that implements [StatusCoder] picks another per request. A status with no body
+// (1xx, 204, 205, 304) is answered without one. Typed panics on a status outside 100–599, or on WithStatus with
+// none. Default: 200, or 204 for an [Empty] response.
+func WithStatus(statuses ...int) TypedOption {
+	return func(c *typedConfig) {
+		if len(statuses) == 0 {
+			c.statuses = append(c.statuses, 0) // reported by Typed
+		}
+		c.statuses = append(c.statuses, statuses...)
+	}
+}
+
+var statusCoderType = reflect.TypeFor[StatusCoder]()
+
+// StatusCoder is implemented by the response type of a typed route that picks its status per request, such as
+// 201 for a resource it created and 200 for one that existed: StatusCode returns it, or 0 for the default status
+// of [WithStatus]. A status WithStatus does not list is sent all the same, but is not documented.
+type StatusCoder interface {
+	StatusCode() int
+}
+
+// WithMiddleware runs handlers before a typed route's handler, in order.
+func WithMiddleware(handlers ...any) TypedOption {
+	return func(c *typedConfig) { c.middleware = append(c.middleware, handlers...) }
+}
+
+// WithProduces sets the media types a typed route can answer with, in order of preference, and documents the
+// response under each. With more than one, the route picks the first the Accept header accepts (the first when
+// there is none), answers 406 Not Acceptable when it accepts none, before the request is bound or the handler
+// runs, and sets Vary: Accept. A media type is encoded with the app's encoder for its format: JSON
+// (application/json or a +json type), XML (application/xml, text/xml or a +xml type), CBOR (application/cbor
+// or a +cbor type) or MessagePack (application/msgpack, application/vnd.msgpack or application/x-msgpack). CBOR
+// and MessagePack need the app's CBOREncoder or MsgPackEncoder configured. Typed panics on another media type,
+// and on XML for a response that is not a struct, which has no root element. Default: application/json.
+func WithProduces(mediaTypes ...string) TypedOption {
+	return func(c *typedConfig) { c.produces = append(c.produces, mediaTypes...) }
+}
+
+// WithStrictBody makes a typed route reject a JSON body with a field its request type does not have, or with data
+// after the JSON value, answering 400, and documents its body schemas with additionalProperties: false. The body
+// is decoded with encoding/json (with DisallowUnknownFields) instead of the app's JSONDecoder, and a body that is
+// not JSON is answered with 415. A key named after a parameter field, which a typed route otherwise ignores, is
+// an unknown field too. Typed panics when the route has no JSON body: a GET, HEAD, TRACE, OPTIONS or CONNECT
+// route, a request type without body fields, or one bound from a form or XML.
+func WithStrictBody() TypedOption {
+	return func(c *typedConfig) { c.strict = true }
+}
+
+// WithStrict makes a typed route reject what its request type does not declare: a query parameter it has no
+// field for answers 400, and, on a route with a JSON body, the body is strict as [WithStrictBody] makes it. Query
+// names are matched as the binder matches them, case-insensitively, and by the name before a "[" or a ".", so
+// ids[]=1 and filter[name]=x reach the fields ids and filter. Unlike WithStrictBody, it does not need a body, so
+// it suits a GET route.
+func WithStrict() TypedOption {
+	return func(c *typedConfig) { c.strictAll = true }
+}
+
+// WithRequestTransform runs transform on a typed route's request once it is bound, after the request type's own
+// [RequestTransformer] and before validation. Req must be the route's request type: Typed panics otherwise. An
+// error is returned as it is.
+func WithRequestTransform[Req any](transform func(c fiber.Ctx, req *Req) error) TypedOption {
+	return func(c *typedConfig) { c.requestTransform = transform }
+}
+
+// WithResponseTransform runs transform on the response a typed route's handler returned, after the response
+// type's own [ResponseTransformer] and before it is encoded. Res must be the route's response type: Typed panics
+// otherwise. An error is returned as it is.
+func WithResponseTransform[Res any](transform func(c fiber.Ctx, res *Res) error) TypedOption {
+	return func(c *typedConfig) { c.responseTransform = transform }
+}
+
+// Typed registers a route whose handler takes its request as a struct and returns its response as a struct, and
+// documents the route from those two types instead of from calls you repeat for each route: the parameters
+// from the fields tagged `uri`, `query`, `header` and `cookie`, the request body from the fields bound from the
+// body (`json`, `form`, `xml` or untagged), and the success response from Res. The request is bound as it is
+// documented: a field is filled from the query, the path, a header or a cookie only when it carries that tag, and
+// a field tagged only for a parameter is neither part of the body schema nor filled from the body. That is
+// stricter than c.Bind().All, which also matches a field by its Go name in every source. Each source is decoded
+// with only its own fields, so a key named after a field of another source is ignored, not rejected. A request
+// that does not bind or validate is answered with 400.
+//
+// A request is bound, transformed ([RequestTransformer], then [WithRequestTransform]) and validated with the
+// app's StructValidator; the handler's response is transformed ([ResponseTransformer], then
+// [WithResponseTransform]) and encoded as JSON, or as the media type [WithProduces] negotiates.
+//
+// Handlers are not inspected for their types, so a plain handler has to be documented with Accepts, Returns and
+// Params; Typed is the registration that does it for you. It returns the route's [RouteDoc], to document it
+// further:
+//
+//	openapi.Typed(app, fiber.MethodPost, "/users", createUser, openapi.WithStatus(fiber.StatusCreated)).
+//	    Summary("Create a user")
+func Typed[Req, Res any](router fiber.Router, method, path string, handler func(c fiber.Ctx, req *Req) (*Res, error), options ...TypedOption) *RouteDoc {
+	method = utilsstrings.ToUpper(method) // as the router registers it
+	cfg := typedConfig{}
+	for _, option := range options {
+		option(&cfg)
+	}
+	// Checked now: a route the call panics for is not left registered.
+	addErrors := docAddErrors(cfg.errors)
+	empty := reflect.TypeFor[Res]() == reflect.TypeFor[Empty]()
+	if len(cfg.statuses) == 0 {
+		cfg.statuses = []int{fiber.StatusOK}
+		if empty {
+			cfg.statuses = []int{fiber.StatusNoContent}
+		}
+	}
+	for _, status := range cfg.statuses {
+		if status < 100 || status > 599 {
+			panic("openapi: WithStatus needs statuses from 100 to 599, got " + strconv.Itoa(status) + " for " + method + " " + path)
+		}
+	}
+	var bodyType reflect.Type // nil for an Empty response, which writes no body
+	if !empty {
+		bodyType = reflect.TypeFor[Res]()
+	}
+	encoders := newTypedEncoders(cfg.produces, bodyType)
+	// A response that can never carry a body has nothing to negotiate: an Empty one, or one without a StatusCoder whose
+	// first status, the one it always answers with, has none. A StatusCoder may pick any status, one with a body too.
+	canHaveBody := !empty && (reflect.PointerTo(reflect.TypeFor[Res]()).Implements(statusCoderType) || !bodylessStatus(cfg.statuses[0]))
+	negotiates := len(encoders) > 1 && canHaveBody
+	// Each encoder offers its media type and, when it differs, the Content-Type it sends: a range with a
+	// parameter, such as "application/json; charset=utf-8", only matches an offer that carries it.
+	offers := make([]string, 0, 2*len(encoders))
+	offerEncoder := make([]int, 0, 2*len(encoders))
+	for i := range encoders {
+		offers, offerEncoder = append(offers, encoders[i].offer), append(offerEncoder, i)
+		if encoders[i].contentType != encoders[i].offer {
+			offers, offerEncoder = append(offers, encoders[i].contentType), append(offerEncoder, i)
+		}
+	}
+	request := newTypedRequest[Req](method, path, &cfg)
+	transformResponse := typedResponseTransform[Res](cfg.responseTransform)
+
+	wrapped := func(c fiber.Ctx) error {
+		encoder := &encoders[0]
+		if negotiates {
+			// Before the request is bound and the handler runs: a request that cannot be answered changes nothing.
+			c.Vary(fiber.HeaderAccept)
+			offer := c.Accepts(offers...)
+			index := slices.Index(offers, offer)
+			if index < 0 {
+				return fiber.ErrNotAcceptable
+			}
+			encoder = &encoders[offerEncoder[index]]
+		}
+		req, err := request.read(c)
+		if err != nil {
+			return err
+		}
+		res, err := handler(c, req)
+		if err != nil {
+			return err
+		}
+		if res != nil {
+			if err := transformResponse(c, res); err != nil {
+				return err
+			}
+		}
+		status := cfg.statuses[0]
+		if coder, ok := any(res).(StatusCoder); ok && res != nil {
+			if picked := coder.StatusCode(); picked != 0 {
+				if picked < 100 || picked > 599 {
+					return fmt.Errorf("openapi: %T.StatusCode returned %d, which is no HTTP status", res, picked)
+				}
+				status = picked
+			}
+		}
+		if empty || res == nil || bodylessStatus(status) {
+			// Send, not SendStatus: SendStatus writes the status text as the body of a status that allows one.
+			return c.Status(status).Send(nil)
+		}
+		return encoder.encode(c.Status(status), res)
+	}
+
+	handlers := append(slices.Clone(cfg.middleware), wrapped)
+	doc := Doc(router.Add([]string{method}, path, handlers[0], handlers[1:]...))
+	var consumes []string
+	if request.binding.strict || request.schema != nil {
+		// A strict or validating route answers 415 to anything but JSON, whatever Config.DefaultConsumes says.
+		consumes = []string{fiber.MIMEApplicationJSON}
+	}
+	documentTyped(doc, method, reflect.TypeFor[Req](), reflect.TypeFor[Res](), cfg.statuses, cfg.produces, consumes)
+	handlerName := funcName(handler)
+	doc.apply(func(op *Operation) {
+		op.negotiates, op.handlerName = negotiates, handlerName
+		op.strictBody, op.strictQuery = request.binding.strict, request.strictQuery != nil
+		op.validatesSchema, op.validatesBody = request.schema != nil, request.schema != nil && request.schema.body != nil
+	})
+	doc.apply(addErrors)
+	return doc
+}
+
+// typedRequestTransform is the request transform of a typed route: the request type's RequestTransformer, then
+// the one of WithRequestTransform. It panics when that one is for another request type.
+func typedRequestTransform[Req any](option any) func(fiber.Ctx, *Req) error {
+	return typedTransform[Req](option, requestTransformerType, "WithRequestTransform", func(c fiber.Ctx, v any) error {
+		transformer, ok := v.(RequestTransformer)
+		if !ok {
+			return nil
+		}
+		return transformer.TransformRequest(c)
+	})
+}
+
+// typedResponseTransform is the response transform of a typed route: the response type's ResponseTransformer,
+// then the one of WithResponseTransform. It panics when that one is for another response type.
+func typedResponseTransform[Res any](option any) func(fiber.Ctx, *Res) error {
+	return typedTransform[Res](option, responseTransformerType, "WithResponseTransform", func(c fiber.Ctx, v any) error {
+		transformer, ok := v.(ResponseTransformer)
+		if !ok {
+			return nil
+		}
+		return transformer.TransformResponse(c)
+	})
+}
+
+// typedTransform combines the transform a type implements through iface, which own calls, with the one an option
+// set, resolving both when the route is registered.
+func typedTransform[T any](option any, iface reflect.Type, name string, own func(fiber.Ctx, any) error) func(fiber.Ctx, *T) error {
+	var fn func(fiber.Ctx, *T) error
+	if option != nil {
+		var ok bool
+		if fn, ok = option.(func(fiber.Ctx, *T) error); !ok {
+			panic("openapi: " + name + " takes a func(fiber.Ctx, *" + reflect.TypeFor[T]().String() + ") error for this route, got " + reflect.TypeOf(option).String())
+		}
+	}
+	implements := reflect.PointerTo(reflect.TypeFor[T]()).Implements(iface)
+	switch {
+	case implements && fn != nil:
+		return func(c fiber.Ctx, v *T) error {
+			if err := own(c, v); err != nil {
+				return err
+			}
+			return fn(c, v)
+		}
+	case implements:
+		return func(c fiber.Ctx, v *T) error { return own(c, v) }
+	case fn != nil:
+		return fn
+	default:
+		return func(fiber.Ctx, *T) error { return nil }
+	}
+}
+
+// validateTyped validates a bound request with the app's StructValidator, answering 400 when it fails: a
+// [ValidationError] that names each field as the client sends it when the validator reports its fields.
+func validateTyped(c fiber.Ctx, req any, reqType reflect.Type, bodyTag string, sources fieldSources) error {
+	if reflect.ValueOf(req).Elem().Kind() != reflect.Struct {
+		return nil
+	}
+	if validator := c.App().Config().StructValidator; validator != nil {
+		if err := validator.Validate(req); err != nil {
+			return validationFailed(err, reqType, bodyTag, sources)
+		}
+	}
+	return nil
+}
+
+// typedEncoding is the format a typed route encodes its response in.
+type typedEncoding uint8
+
+const (
+	encodeJSON typedEncoding = iota
+	encodeXML
+	encodeCBOR
+	encodeMsgPack
+)
+
+// typedEncoder encodes a typed route's response as one media type.
+type typedEncoder struct {
+	offer       string // the media type without parameters, which Accept is matched against
+	contentType string // the Content-Type sent
+	encoding    typedEncoding
+}
+
+// newTypedEncoders returns the encoders of the media types a typed route produces, JSON when there are none. It
+// panics on a media type no encoder handles, and on XML when res, the response type of a route that writes a body
+// (nil for one that writes none), is not a struct.
+func newTypedEncoders(mediaTypes []string, res reflect.Type) []typedEncoder {
+	if len(mediaTypes) == 0 {
+		return []typedEncoder{{offer: fiber.MIMEApplicationJSON, contentType: fiber.MIMEApplicationJSONCharsetUTF8, encoding: encodeJSON}}
+	}
+	encoders := make([]typedEncoder, 0, len(mediaTypes))
+	for _, mediaType := range mediaTypes {
+		mediaType = utils.TrimSpace(mediaType)
+		base, _, _ := utils.CutByte(mediaType, ';')
+		base = utilsstrings.ToLower(utils.TrimSpace(base))
+		encoding, ok := encodingOf(base)
+		if !ok {
+			panic("openapi: WithProduces has no encoder for media type " + strconv.Quote(mediaType) + "; use a JSON, XML, CBOR or MessagePack media type")
+		}
+		if encoding == encodeXML && res != nil && derefType(res).Kind() != reflect.Struct {
+			panic("openapi: WithProduces cannot encode " + res.String() + " as XML, which needs a struct for its root element")
+		}
+		if slices.ContainsFunc(encoders, func(e typedEncoder) bool { return e.offer == base }) {
+			panic("openapi: WithProduces lists media type " + strconv.Quote(base) + " twice")
+		}
+		// A plain JSON or XML media type gets the charset fiber writes for it; one with parameters is sent as written.
+		contentType := mediaType
+		switch mediaType {
+		case fiber.MIMEApplicationJSON:
+			contentType = fiber.MIMEApplicationJSONCharsetUTF8
+		case fiber.MIMEApplicationXML:
+			contentType = fiber.MIMEApplicationXMLCharsetUTF8
+		default:
+		}
+		encoders = append(encoders, typedEncoder{offer: base, contentType: contentType, encoding: encoding})
+	}
+	return encoders
+}
+
+// encodingOf is the format a media type, lower-cased and without parameters, is encoded in.
+func encodingOf(base string) (typedEncoding, bool) {
+	switch {
+	case base == fiber.MIMEApplicationJSON || strings.HasSuffix(base, "+json"):
+		return encodeJSON, true
+	case base == fiber.MIMEApplicationXML || base == fiber.MIMETextXML || strings.HasSuffix(base, "+xml"):
+		return encodeXML, true
+	case base == fiber.MIMEApplicationCBOR || strings.HasSuffix(base, "+cbor"):
+		return encodeCBOR, true
+	case base == "application/msgpack" || base == fiber.MIMEApplicationMsgPack || base == "application/x-msgpack":
+		return encodeMsgPack, true
+	default:
+		return 0, false
+	}
+}
+
+// encode writes res as the encoder's media type.
+func (e *typedEncoder) encode(c fiber.Ctx, res any) error {
+	switch e.encoding {
+	case encodeXML:
+		if err := c.XML(res); err != nil {
+			return err
+		}
+		c.Set(fiber.HeaderContentType, e.contentType)
+		return nil
+	case encodeCBOR:
+		return c.CBOR(res, e.contentType)
+	case encodeMsgPack:
+		return c.MsgPack(res, e.contentType)
+	default:
+		return c.JSON(res, e.contentType)
+	}
+}
+
+// documentTyped documents a route from its request and response types; consumes, when set, are the media types
+// of the request body, which are otherwise picked from its tags.
+func documentTyped(route *RouteDoc, method string, req, res reflect.Type, statuses []int, produces, consumes []string) {
+	documentTypedRequest(route, method, req, consumes)
+	if res == reflect.TypeFor[Empty]() {
+		for _, status := range statuses {
+			route.Response(status, "")
+		}
+		return
+	}
+	model := reflect.New(derefType(res)).Interface()
+	for _, status := range statuses {
+		route.Returns(status, model, produces...)
+	}
+}
+
+// documentTypedRequest documents the parameters and the body of a typed route's request type.
+func documentTypedRequest(route *RouteDoc, method string, req reflect.Type, consumes []string) {
+	if reqType := derefType(req); reqType.Kind() == reflect.Struct {
+		model := reflect.New(reqType).Interface()
+		for _, location := range [...]ParamLocation{ParamInPath, ParamInQuery, ParamInHeader, ParamInCookie} {
+			if hasTaggedField(reqType, modelTagByLocation[location]) {
+				// Only the fields tagged for the location: Typed binds nothing else from it, unlike Params,
+				// which also documents an untagged field under its Go name.
+				route.apply(func(op *Operation) {
+					op.ParameterModels = append(op.ParameterModels, RouteParameterModel{In: location, Model: model, taggedOnly: true})
+				})
+			}
+		}
+		if hasBodyFields(reqType) && !isBodylessMethod(method) {
+			if consumes == nil {
+				consumes = bodyMediaTypes(reqType)
+			}
+			route.Accepts(model, consumes...)
+		}
+	}
+}
+
+// bodyMediaTypes picks the media types a typed request body is documented under: the default (JSON) while a field
+// is bound from a JSON body, otherwise the form or XML media types its tags bind it from.
+func bodyMediaTypes(t reflect.Type) []string {
+	tagged := func(tag string) func(*reflect.StructField) bool {
+		return func(field *reflect.StructField) bool {
+			value := field.Tag.Get(tag)
+			return value != "" && value != "-"
+		}
+	}
+	// A field with no json tag is bound from JSON by its Go name, unless a form or XML tag says where it comes from.
+	jsonField := func(field *reflect.StructField) bool {
+		switch field.Tag.Get(tagJSON) {
+		case "-":
+			return false
+		case "":
+			return !tagged(tagForm)(field) && !tagged(tagXML)(field) && !taggedForAnotherLocation(field, tagJSON)
+		default:
+			return true
+		}
+	}
+	switch {
+	case anyField(t, map[reflect.Type]bool{}, embedsBodyStruct, jsonField):
+		return nil
+	case anyField(t, map[reflect.Type]bool{}, embedsBodyStruct, tagged(tagForm)):
+		return []string{fiber.MIMEApplicationForm, fiber.MIMEMultipartForm}
+	case anyField(t, map[reflect.Type]bool{}, embedsBodyStruct, tagged(tagXML)):
+		return []string{fiber.MIMEApplicationXML}
+	default:
+		return nil
+	}
+}
+
+// bodylessStatus reports whether a response with status has no body (RFC 9110: 1xx, 204, 205 and 304).
+func bodylessStatus(status int) bool {
+	return status < 200 || status == fiber.StatusNoContent || status == fiber.StatusResetContent || status == fiber.StatusNotModified
+}
+
+func isBodylessMethod(method string) bool {
+	switch method {
+	case fiber.MethodGet, fiber.MethodHead, fiber.MethodTrace, fiber.MethodOptions, fiber.MethodConnect:
+		return true
+	default:
+		return false
+	}
+}
+
+// hasTaggedField reports whether a struct, or one it embeds, has an exported field with the tag. An embedded
+// struct is searched whatever its json tag: json:"-" hides it from a JSON body, not from the parameter binders.
+func hasTaggedField(t reflect.Type, tag string) bool {
+	descend := func(field *reflect.StructField) bool { return embedsParamStruct(field, tag) }
+	return anyField(t, map[reflect.Type]bool{}, descend, func(field *reflect.StructField) bool { return field.Tag.Get(tag) != "" })
+}
+
+// hasBodyFields reports whether a struct has a field bound from the body: one with a body tag, or one with no
+// tag for another location.
+func hasBodyFields(t reflect.Type) bool {
+	return anyField(t, map[reflect.Type]bool{}, embedsBodyStruct, isBodyField)
+}
+
+// isBodyField reports whether a field is bound from the body: it has a body tag other than "-", or no tag at all
+// for another location. json:"-" only keeps a field out of a JSON body.
+func isBodyField(field *reflect.StructField) bool {
+	if hasBodyTag(field) {
+		return true
+	}
+	if field.Tag.Get(tagJSON) == "-" {
+		return false
+	}
+	return !taggedForAnotherLocation(field, tagJSON)
+}
+
+// embedsStruct reports whether a field embeds a struct whose fields are promoted to the parameter binders.
+func embedsStruct(field *reflect.StructField) bool {
+	return field.Anonymous && derefType(field.Type).Kind() == reflect.Struct
+}
+
+// embedsParamStruct reports whether a field embeds a struct whose fields are promoted to the binder of the tag:
+// an embed tagged for it is a parameter of its own, as appendModelFields documents it.
+func embedsParamStruct(field *reflect.StructField, tag string) bool {
+	return embedsStruct(field) && field.Tag.Get(tag) == ""
+}
+
+// embedsBodyStruct reports whether a field embeds a struct whose fields are promoted into a JSON body: a json
+// tag either hides it ("-") or makes it a nested object.
+func embedsBodyStruct(field *reflect.StructField) bool {
+	return embedsStruct(field) && field.Tag.Get(tagJSON) == ""
+}
+
+// anyField reports whether a struct has an exported field that matches, searching the embedded structs descend
+// accepts.
+func anyField(t reflect.Type, seen map[reflect.Type]bool, descend, match func(*reflect.StructField) bool) bool {
+	if t.Kind() != reflect.Struct || seen[t] {
+		return false
+	}
+	seen[t] = true
+	for i := range t.NumField() {
+		field := t.Field(i)
+		if descend(&field) {
+			if anyField(derefType(field.Type), seen, descend, match) {
+				return true
+			}
+			continue
+		}
+		if field.IsExported() && match(&field) {
+			return true
+		}
+	}
+	return false
+}
+
+// typedBinding is how a typed route fills its request: a view for the body and one for each location that has
+// tagged fields.
+type typedBinding struct {
+	body *sourceView
+	// paramOnly lists the types whose values the body decodes with their parameter-only fields still settable: a
+	// type that decodes itself, or one a cycle kept from being rebuilt. Those fields are cleared after decoding.
+	paramOnly paramOnlyTypes
+	root      reflect.Type // the request type, when it decodes its own JSON (json.Unmarshaler); nil otherwise
+	locations []locationView
+	strict    bool // the JSON body rejects unknown fields
+}
+
+type locationView struct {
+	view     *sourceView
+	location ParamLocation
+}
+
+func newTypedBinding(t reflect.Type, method string) *typedBinding {
+	binding := &typedBinding{}
+	t = derefType(t)
+	if t.Kind() != reflect.Struct {
+		return binding
+	}
+	for _, location := range typedLocations {
+		if view := newLocationView(t, location); view != nil {
+			binding.locations = append(binding.locations, locationView{location: location, view: view})
+		}
+	}
+	if !isBodylessMethod(method) {
+		binding.body = newSourceView(t, embedsBodyStruct, isBodyField)
+		if binding.body != nil {
+			if reflect.PointerTo(t).Implements(jsonUnmarshalerType) {
+				// Its own UnmarshalJSON decides which keys mean what, so the body is decoded into the type itself.
+				binding.root = t
+				binding.paramOnly = newParamOnlyTypes()
+				binding.paramOnly.mark(t)
+				binding.paramOnly.prepare(t)
+			} else {
+				binding.paramOnly = binding.body.isolateNested()
+			}
+		}
+	}
+	return binding
+}
+
+var typedLocations = [...]ParamLocation{ParamInPath, ParamInQuery, ParamInHeader, ParamInCookie}
+
+// newLocationView is the view of the fields a typed route binds from a parameter location: those tagged for it,
+// searching the embedded structs not tagged for it; nil when there are none.
+func newLocationView(t reflect.Type, location ParamLocation) *sourceView {
+	tag := modelTagByLocation[location]
+	descend := func(field *reflect.StructField) bool { return embedsParamStruct(field, tag) }
+	taggedFor := func(field *reflect.StructField) bool {
+		value := field.Tag.Get(tag)
+		name, _, _ := utils.CutByte(value, ',')
+		return value != "" && name != "-"
+	}
+	return newSourceView(t, descend, taggedFor)
+}
+
+// bodyTags are the tags of the body decoders.
+var bodyTags = [...]string{tagJSON, tagForm, tagXML, "cbor", "msgpack"}
+
+// bind fills req from the request. Fiber's binders match an untagged field by its Go name, in every source, so each
+// source is decoded into a view that holds only the fields bound from it, and the view is copied into req: a
+// client cannot set a body field from a header, a cookie or the query, nor a parameter from the body, and a key
+// named after a field of another source is ignored instead of failing the request. It returns where the value of
+// each field it set came from.
+func (b *typedBinding) bind(c fiber.Ctx, req any) (fieldSources, error) {
+	sources := fieldSources{}
+	dst := reflect.ValueOf(req).Elem()
+	if dst.Kind() != reflect.Struct {
+		return sources, nil
+	}
+	bind := c.Bind().SkipValidation(true)
+	defer bind.SkipValidation(false)
+
+	hasBody := false
+	if b.body != nil {
+		present, err := hasRequestBody(c)
+		if err != nil {
+			return nil, err
+		}
+		hasBody = present
+	}
+	if hasBody && b.root != nil {
+		decoded := reflect.New(b.root)
+		if b.strict {
+			body, err := readJSONBody(c)
+			if err != nil {
+				return nil, err
+			}
+			if err := decodeOneJSON(json.NewDecoder(bytes.NewReader(body)), decoded.Interface()); err != nil {
+				return nil, typedBadRequest(err)
+			}
+		} else if err := bind.Body(decoded.Interface()); err != nil {
+			return nil, typedBadRequest(err)
+		}
+		b.paramOnly.clearIn(decoded.Elem())
+		// Only the body's fields: a parameter field its UnmarshalJSON set is left to the parameter's source.
+		b.body.copyFieldsInto(dst, decoded.Elem(), sources)
+	} else if hasBody {
+		view := reflect.New(b.body.typ)
+		if b.strict {
+			if err := decodeStrictJSON(c, view.Interface()); err != nil {
+				return nil, err
+			}
+		} else if err := bind.Body(view.Interface()); err != nil {
+			return nil, typedBadRequest(err)
+		}
+		b.paramOnly.clearIn(view.Elem())
+		b.body.copyInto(dst, view.Elem(), sources, locationBody)
+	}
+	for _, source := range b.locations {
+		view := reflect.New(source.view.typ)
+		var err error
+		switch source.location {
+		case ParamInPath:
+			err = bind.URI(view.Interface())
+		case ParamInQuery:
+			err = bind.Query(view.Interface())
+		case ParamInHeader:
+			err = bind.Header(view.Interface())
+		case ParamInCookie:
+			err = bind.Cookie(view.Interface())
+		default:
+		}
+		if err != nil {
+			return nil, typedBadRequest(err)
+		}
+		source.view.copyInto(dst, view.Elem(), sources, string(source.location))
+	}
+	return sources, nil
+}
+
+// sourceView is a struct type that holds only the fields one source binds, with the fields of embedded structs
+// promoted to the top as the decoders promote them, and the index path of each field in the request struct.
+type sourceView struct {
+	typ   reflect.Type
+	paths [][]int
+}
+
+// newSourceView builds the view of the fields of t that keep accepts, searching the embedded structs descend
+// accepts; nil when no field is kept. As in Go, a shallower field hides a deeper one of the same name, and two
+// at the same depth hide each other.
+func newSourceView(t reflect.Type, descend, keep func(*reflect.StructField) bool) *sourceView {
+	type candidate struct {
+		path  []int
+		field reflect.StructField
+		depth int
+	}
+	var candidates []candidate
+	// Breadth first, a level per depth. A type two embeds reach at one depth is walked once and counted twice, so
+	// each of its fields is a candidate twice and ambiguous, as for encoding/json, and a chain of diamonds stays
+	// linear; a type reached at a shallower depth already is not walked again, as its fields there hide these.
+	type node struct {
+		t      reflect.Type
+		prefix []int
+		count  int
+	}
+	level := []node{{t: t, count: 1}}
+	expanded := map[reflect.Type]bool{t: true}
+	for depth := 0; len(level) > 0; depth++ {
+		var next []node
+		queued := make(map[reflect.Type]int)
+		for _, n := range level {
+			for i := range n.t.NumField() {
+				field := n.t.Field(i)
+				path := append(slices.Clip(n.prefix), i)
+				if descend(&field) {
+					embedded := derefType(field.Type)
+					if expanded[embedded] {
+						continue
+					}
+					if k, ok := queued[embedded]; ok {
+						next[k].count = min(next[k].count+n.count, 2)
+						continue
+					}
+					queued[embedded] = len(next)
+					next = append(next, node{t: embedded, prefix: path, count: n.count})
+					continue
+				}
+				if field.IsExported() && keep(&field) {
+					for range n.count {
+						candidates = append(candidates, candidate{field: field, path: path, depth: depth})
+					}
+				}
+			}
+		}
+		for _, n := range next {
+			expanded[n.t] = true
+		}
+		level = next
+	}
+
+	byName := make(map[string][]int, len(candidates))
+	for i := range candidates {
+		byName[candidates[i].field.Name] = append(byName[candidates[i].field.Name], i)
+	}
+	view := &sourceView{}
+	var fields []reflect.StructField
+	for i := range candidates {
+		shallowest, count := candidates[i].depth, 0
+		for _, j := range byName[candidates[i].field.Name] {
+			shallowest = min(shallowest, candidates[j].depth)
+		}
+		for _, j := range byName[candidates[i].field.Name] {
+			if candidates[j].depth == shallowest {
+				count++
+			}
+		}
+		if candidates[i].depth != shallowest || count > 1 {
+			continue
+		}
+		field := candidates[i].field
+		fields = append(fields, reflect.StructField{Name: field.Name, Type: field.Type, Tag: field.Tag})
+		view.paths = append(view.paths, candidates[i].path)
+	}
+	if len(fields) == 0 {
+		return nil
+	}
+	view.typ = reflect.StructOf(fields)
+	return view
+}
+
+// copyFieldsInto copies the fields of the view's paths from src, a value of the request type, into dst, keeping a
+// value dst already holds.
+func (v *sourceView) copyFieldsInto(dst, src reflect.Value, sources fieldSources) {
+	for _, path := range v.paths {
+		value, ok := fieldAt(src, path)
+		if !ok || value.IsZero() {
+			continue
+		}
+		target, settable := settableField(dst, path)
+		if settable && target.IsZero() {
+			target.Set(value)
+			sources[fieldPathKey(path)] = locationBody
+		}
+	}
+}
+
+// fieldAt returns the field at path in v, or false through a nil pointer.
+func fieldAt(v reflect.Value, path []int) (reflect.Value, bool) {
+	for depth, index := range path {
+		if depth > 0 && v.Kind() == reflect.Pointer {
+			if v.IsNil() {
+				return reflect.Value{}, false
+			}
+			v = v.Elem()
+		}
+		v = v.Field(index)
+	}
+	return v, true
+}
+
+// isolateNested rebuilds the type of each body field that holds, at any depth, a struct with a field bound only
+// from a parameter, leaving that field out, so the body cannot set it inside a nested value either, as the body
+// schema leaves it out. A type that cannot be rebuilt is kept: one that decodes itself keeps its decoder, one that is
+// part of a recursive type is not rebuilt, and one with an unexported embedded struct keeps its promoted fields. It
+// returns those of them that reach a parameter-only field, whose values have the field cleared once decoded.
+func (v *sourceView) isolateNested() paramOnlyTypes {
+	b := newBodyTypes()
+	fields := make([]reflect.StructField, v.typ.NumField())
+	changed := false
+	for i := range fields {
+		fields[i] = v.typ.Field(i)
+		if rebuilt, ok := b.rebuild(fields[i].Type); ok {
+			fields[i].Type = rebuilt
+			changed = true
+		}
+	}
+	if changed {
+		v.typ = reflect.StructOf(fields)
+	}
+	b.paramOnly.prepare(v.typ)
+	return b.paramOnly
+}
+
+// bodyTypes rebuilds the types of body values without their parameter-only fields. Each type is analyzed once, and
+// its result reused wherever it appears again, so a model that reuses a type in many fields costs its size, not the
+// number of its paths. A type that is part of a recursive type is found before rebuilding (recursiveTypes) and kept.
+type bodyTypes struct {
+	done      map[reflect.Type]rebuiltType
+	recursive map[reflect.Type]bool
+	analyzed  map[reflect.Type]bool // the types recursiveTypes has looked at
+	paramOnly paramOnlyTypes
+}
+
+type rebuiltType struct {
+	typ     reflect.Type
+	changed bool
+}
+
+func newBodyTypes() *bodyTypes {
+	return &bodyTypes{
+		done:      map[reflect.Type]rebuiltType{},
+		recursive: map[reflect.Type]bool{},
+		analyzed:  map[reflect.Type]bool{},
+		paramOnly: newParamOnlyTypes(),
+	}
+}
+
+// decodesItself reports whether a type decodes its own JSON or text, so its form is its own business.
+func decodesItself(t reflect.Type) bool {
+	return t == timeType || implementsMarshaler(t, jsonUnmarshalerType) || implementsMarshaler(t, textUnmarshalerType)
+}
+
+// bodyTypeChildren are the types a value of t holds that a rebuild descends into.
+func bodyTypeChildren(t reflect.Type) []reflect.Type {
+	switch t.Kind() {
+	case reflect.Pointer, reflect.Slice, reflect.Array, reflect.Map:
+		return []reflect.Type{t.Elem()}
+	case reflect.Struct:
+		children := make([]reflect.Type, 0, t.NumField())
+		for i := range t.NumField() {
+			if field := t.Field(i); field.IsExported() || promotedEmbed(&field) {
+				children = append(children, field.Type)
+			}
+		}
+		return children
+	default:
+		return nil
+	}
+}
+
+// recursiveTypes marks the types reachable from t that are part of a cycle, with Tarjan's strongly connected
+// components: a component of several types, or one type that holds itself. A type that decodes itself is a leaf.
+func (b *bodyTypes) recursiveTypes(t reflect.Type) {
+	if b.analyzed[t] {
+		return
+	}
+	index := map[reflect.Type]int{}
+	low := map[reflect.Type]int{}
+	onStack := map[reflect.Type]bool{}
+	var stack []reflect.Type
+	var visit func(t reflect.Type)
+	visit = func(t reflect.Type) {
+		index[t], low[t] = len(index), len(index)
+		stack = append(stack, t)
+		onStack[t] = true
+		selfLoop := false
+		if !decodesItself(t) {
+			for _, child := range bodyTypeChildren(t) {
+				if child == t {
+					selfLoop = true
+				}
+				if b.analyzed[child] {
+					continue
+				}
+				if _, seen := index[child]; !seen {
+					visit(child)
+					low[t] = min(low[t], low[child])
+				} else if onStack[child] {
+					low[t] = min(low[t], index[child])
+				}
+			}
+		}
+		if low[t] != index[t] {
+			return
+		}
+		var component []reflect.Type
+		for {
+			top := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			onStack[top] = false
+			component = append(component, top)
+			if top == t {
+				break
+			}
+		}
+		for _, member := range component {
+			b.analyzed[member] = true
+			if len(component) > 1 || selfLoop {
+				b.recursive[member] = true
+			}
+		}
+	}
+	visit(t)
+}
+
+// rebuild returns t with every struct it reaches rebuilt without the fields bound only from a parameter, and true
+// when that changed anything.
+func (b *bodyTypes) rebuild(t reflect.Type) (reflect.Type, bool) {
+	if done, ok := b.done[t]; ok {
+		return done.typ, done.changed
+	}
+	b.recursiveTypes(t)
+	result := rebuiltType{typ: t}
+	switch {
+	case decodesItself(t), b.recursive[t]:
+		// A type that decodes itself keeps its decoder, and a recursive one cannot be rebuilt: their parameter-only
+		// fields are cleared after decoding instead.
+		b.paramOnly.mark(t)
+	default:
+		result.typ, result.changed = b.rebuildKind(t)
+	}
+	b.done[t] = result
+	return result.typ, result.changed
+}
+
+func (b *bodyTypes) rebuildKind(t reflect.Type) (reflect.Type, bool) {
+	switch t.Kind() {
+	case reflect.Pointer, reflect.Slice, reflect.Array, reflect.Map:
+		elem, changed := b.rebuild(t.Elem())
+		if !changed {
+			return t, false
+		}
+		switch t.Kind() {
+		case reflect.Pointer:
+			return reflect.PointerTo(elem), true
+		case reflect.Slice:
+			return reflect.SliceOf(elem), true
+		case reflect.Array:
+			return reflect.ArrayOf(t.Len(), elem), true
+		default:
+			return reflect.MapOf(t.Key(), elem), true
+		}
+	case reflect.Struct:
+		return b.rebuildStruct(t)
+	default:
+		return t, false
+	}
+}
+
+func (b *bodyTypes) rebuildStruct(t reflect.Type) (reflect.Type, bool) {
+	fields := make([]reflect.StructField, 0, t.NumField())
+	changed := false
+	for i := range t.NumField() {
+		field := t.Field(i)
+		if !field.IsExported() {
+			if field.Anonymous {
+				// Its promoted fields cannot be kept in a rebuilt struct, so the struct is kept, and its
+				// parameter-only fields are cleared after decoding.
+				b.paramOnly.mark(t)
+				return t, false
+			}
+			continue // encoding/json ignores it, so a rebuilt struct leaves it out
+		}
+		if isParamOnlyField(&field) {
+			changed = true
+			continue
+		}
+		if rebuilt, fieldChanged := b.rebuild(field.Type); fieldChanged {
+			field.Type = rebuilt
+			changed = true
+		}
+		fields = append(fields, reflect.StructField{Name: field.Name, Type: field.Type, Tag: field.Tag, Anonymous: field.Anonymous})
+	}
+	if !changed {
+		return t, false
+	}
+	return reflect.StructOf(fields), true
+}
+
+// promotedEmbed reports whether field is an unexported embedded struct whose exported fields encoding/json decodes:
+// as the outer struct's own without a name in its json tag, and as a nested object under one. A pointer to an
+// unexported struct is not, since the decoder cannot allocate one.
+func promotedEmbed(field *reflect.StructField) bool {
+	return !field.IsExported() && field.Anonymous && field.Type.Kind() == reflect.Struct && field.Tag.Get(tagJSON) != "-"
+}
+
+// isParamOnlyField reports whether a struct field is bound only from a parameter, never from the body.
+func isParamOnlyField(field *reflect.StructField) bool {
+	return field.Tag.Get(tagJSON) != "-" && !isBodyField(field)
+}
+
+// paramOnlyTypes are the types whose decoded values have their parameter-only fields cleared, and, for each type
+// met while clearing, whether its values can reach such a field at all.
+type paramOnlyTypes struct {
+	marked  map[reflect.Type]bool
+	reaches map[reflect.Type]bool
+}
+
+func newParamOnlyTypes() paramOnlyTypes {
+	return paramOnlyTypes{marked: map[reflect.Type]bool{}, reaches: map[reflect.Type]bool{}}
+}
+
+// mark records t when it reaches a parameter-only field.
+func (p paramOnlyTypes) mark(t reflect.Type) {
+	if p.reach(t) {
+		p.marked[t] = true
+	}
+}
+
+// reach reports whether values of t can hold a parameter-only field, at any depth.
+func (p paramOnlyTypes) reach(t reflect.Type) bool {
+	if known, ok := p.reaches[t]; ok {
+		return known
+	}
+	found := false
+	visited := map[reflect.Type]bool{}
+	var walk func(t reflect.Type)
+	walk = func(t reflect.Type) {
+		if found || visited[t] || t == timeType {
+			return
+		}
+		visited[t] = true
+		switch t.Kind() {
+		case reflect.Pointer, reflect.Slice, reflect.Array, reflect.Map:
+			walk(t.Elem())
+		case reflect.Struct:
+			for i := range t.NumField() {
+				field := t.Field(i)
+				if !field.IsExported() {
+					if promotedEmbed(&field) {
+						walk(field.Type)
+					}
+					continue
+				}
+				if isParamOnlyField(&field) {
+					found = true
+					return
+				}
+				walk(field.Type)
+			}
+		default:
+		}
+	}
+	walk(t)
+	p.reaches[t] = found
+	return found
+}
+
+// prepare works out, for every type a value of t can hold, whether it reaches a parameter-only field, so clearing
+// only reads the cache: it runs on requests, concurrently.
+func (p paramOnlyTypes) prepare(t reflect.Type) {
+	seen := map[reflect.Type]bool{}
+	var walk func(t reflect.Type)
+	walk = func(t reflect.Type) {
+		if seen[t] {
+			return
+		}
+		seen[t] = true
+		p.reach(t)
+		for _, child := range bodyTypeChildren(t) {
+			walk(child)
+		}
+	}
+	walk(t)
+}
+
+// clearIn clears the parameter-only fields of the values of the marked types that v holds, at any depth, v itself
+// included. A body view is never marked itself: its type is built from the body's fields alone.
+func (p paramOnlyTypes) clearIn(v reflect.Value) {
+	if len(p.marked) == 0 {
+		return
+	}
+	p.clearValue(v, 0, map[uintptr]bool{})
+}
+
+// clearValue walks v, counting in entered the marked types it has entered on the way down; inside one, it clears
+// the parameter-only fields it meets.
+func (p paramOnlyTypes) clearValue(v reflect.Value, entered int, visited map[uintptr]bool) {
+	t := v.Type()
+	if p.marked[t] {
+		entered++
+	}
+	if !p.reaches[t] { // read-only: prepare filled it at registration
+		return
+	}
+	switch v.Kind() {
+	case reflect.Pointer:
+		if v.IsNil() || visited[v.Pointer()] {
+			return
+		}
+		visited[v.Pointer()] = true
+		p.clearValue(v.Elem(), entered, visited)
+	case reflect.Slice, reflect.Array:
+		for i := range v.Len() {
+			p.clearValue(v.Index(i), entered, visited)
+		}
+	case reflect.Map:
+		iter := v.MapRange()
+		for iter.Next() {
+			elem := reflect.New(t.Elem()).Elem()
+			elem.Set(iter.Value())
+			p.clearValue(elem, entered, visited)
+			v.SetMapIndex(iter.Key(), elem)
+		}
+	case reflect.Struct:
+		for i := range t.NumField() {
+			field := t.Field(i)
+			if !field.IsExported() {
+				if promotedEmbed(&field) {
+					// The embed itself cannot be set, but the exported fields it promotes can, as the decoder sets them.
+					p.clearValue(v.Field(i), entered, visited)
+				}
+				continue
+			}
+			if entered > 0 && isParamOnlyField(&field) {
+				if fv := v.Field(i); fv.CanSet() {
+					fv.SetZero()
+				}
+				continue
+			}
+			if fv := v.Field(i); fv.CanSet() {
+				p.clearValue(fv, entered, visited)
+			}
+		}
+	default:
+	}
+}
+
+// convertInto sets dst from src, a value of a type isolateNested rebuilt from dst's, field by field by name.
+func convertInto(dst, src reflect.Value) {
+	if src.Type() == dst.Type() {
+		dst.Set(src)
+		return
+	}
+	switch src.Kind() {
+	case reflect.Pointer:
+		if src.IsNil() {
+			return
+		}
+		target := reflect.New(dst.Type().Elem())
+		convertInto(target.Elem(), src.Elem())
+		dst.Set(target)
+	case reflect.Slice:
+		if src.IsNil() {
+			return
+		}
+		target := reflect.MakeSlice(dst.Type(), src.Len(), src.Len())
+		for i := range src.Len() {
+			convertInto(target.Index(i), src.Index(i))
+		}
+		dst.Set(target)
+	case reflect.Array:
+		for i := range src.Len() {
+			convertInto(dst.Index(i), src.Index(i))
+		}
+	case reflect.Map:
+		if src.IsNil() {
+			return
+		}
+		target := reflect.MakeMapWithSize(dst.Type(), src.Len())
+		iter := src.MapRange()
+		for iter.Next() {
+			elem := reflect.New(dst.Type().Elem()).Elem()
+			convertInto(elem, iter.Value())
+			target.SetMapIndex(iter.Key(), elem)
+		}
+		dst.Set(target)
+	case reflect.Struct:
+		for i := range src.NumField() {
+			if field := dst.FieldByName(src.Type().Field(i).Name); field.IsValid() && field.CanSet() {
+				convertInto(field, src.Field(i))
+			}
+		}
+	default:
+		dst.Set(src)
+	}
+}
+
+// fieldSources records where the value of each field a typed request bound came from, locationBody or a parameter
+// location, by the field's index path in the request struct (fieldPathKey): an embedded struct's field can share
+// its Go name with another.
+type fieldSources map[string]string
+
+// fieldPathKey is the key of a field's index path in fieldSources.
+func fieldPathKey(path []int) string {
+	key := make([]byte, 0, 4*len(path))
+	for i, index := range path {
+		if i > 0 {
+			key = append(key, '.')
+		}
+		key = strconv.AppendInt(key, int64(index), 10)
+	}
+	return string(key)
+}
+
+// copyInto copies the fields source set in view into dst. A value already set, by the body or an earlier source,
+// is kept; an embedded struct held by a nil pointer is allocated when one of its fields is set. The fields it sets
+// are recorded under source.
+func (v *sourceView) copyInto(dst, view reflect.Value, sources fieldSources, source string) {
+	for i, path := range v.paths {
+		value := view.Field(i)
+		if value.IsZero() {
+			continue
+		}
+		target, ok := settableField(dst, path)
+		if ok && target.IsZero() {
+			convertInto(target, value)
+			sources[fieldPathKey(path)] = source
+		}
+	}
+}
+
+// settableField returns the field at path in v, allocating the embedded structs held by nil pointers on the way;
+// false when it cannot be set, as through a nil pointer to an unexported struct.
+func settableField(v reflect.Value, path []int) (reflect.Value, bool) {
+	for depth, index := range path {
+		if depth > 0 && v.Kind() == reflect.Pointer {
+			if v.IsNil() {
+				if !v.CanSet() {
+					return reflect.Value{}, false
+				}
+				v.Set(reflect.New(v.Type().Elem()))
+			}
+			v = v.Elem()
+		}
+		v = v.Field(index)
+	}
+	return v, v.CanSet()
+}
+
+// decodeStrictJSON decodes the JSON body of a strict typed route into out, rejecting a field out does not have and
+// data after the JSON value with 400, and a body that is not JSON with 415.
+func decodeStrictJSON(c fiber.Ctx, out any) error {
+	body, err := readJSONBody(c)
+	if err != nil {
+		return err
+	}
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.DisallowUnknownFields()
+	if err := decodeOneJSON(decoder, out); err != nil {
+		if quoted, unknown := strings.CutPrefix(err.Error(), "json: unknown field "); unknown {
+			name, unquoteErr := strconv.Unquote(quoted)
+			if unquoteErr != nil {
+				name = quoted
+			}
+			return &ValidationError{
+				cause:      err,
+				badRequest: fiber.NewError(fiber.StatusBadRequest, "Bad request: unknown field "+strconv.Quote(name)),
+				Fields:     []FieldError{{Field: name, In: locationBody, Rule: "unknown", Detail: "is not a field of the body"}},
+			}
+		}
+		return typedBadRequest(err)
+	}
+	return nil
+}
+
+func typedBadRequest(err error) error {
+	if _, ok := errors.AsType[*fiber.Error](err); ok {
+		return err
+	}
+	return fiber.NewError(fiber.StatusBadRequest, "Bad request: "+err.Error())
+}
+
+func hasBodyTag(field *reflect.StructField) bool {
+	for _, tag := range bodyTags {
+		if value := field.Tag.Get(tag); value != "" && value != "-" {
+			return true
+		}
+	}
+	return false
+}
+
+// typedRequest reads the request of a typed route: it rejects undeclared query parameters when strict, binds the
+// request, transforms it and validates it.
+type typedRequest[Req any] struct {
+	binding   *typedBinding
+	transform func(fiber.Ctx, *Req) error
+	reqType   reflect.Type
+	// schema is what WithSchemaValidation validates the request against; nil without it.
+	schema *requestSchema
+	// strictQuery holds the lower-cased names of the query parameters the request declares, with the key suffixes
+	// each binds, when WithStrict rejects the others; nil otherwise.
+	strictQuery map[string]querySuffixes
+	bodyTag     string
+}
+
+// newTypedRequest prepares the reading of the request of a typed route. It panics when WithStrictBody is set on a
+// route without a JSON body.
+func newTypedRequest[Req any](method, path string, cfg *typedConfig) *typedRequest[Req] {
+	reqType := reflect.TypeFor[Req]()
+	r := &typedRequest[Req]{
+		reqType:   reqType,
+		bodyTag:   tagJSON,
+		transform: typedRequestTransform[Req](cfg.requestTransform),
+		binding:   newTypedBinding(reqType, method),
+	}
+	if derefType(reqType).Kind() == reflect.Struct {
+		switch media := bodyMediaTypes(derefType(reqType)); {
+		case slices.Contains(media, fiber.MIMEApplicationForm):
+			r.bodyTag = tagForm
+		case slices.Contains(media, fiber.MIMEApplicationXML):
+			r.bodyTag = tagXML
+		default:
+		}
+	}
+	jsonBody := r.binding.body != nil && r.bodyTag == tagJSON
+	if cfg.strict && !jsonBody {
+		panic("openapi: WithStrictBody needs a route with a JSON body, which " + method + " " + path + " has not")
+	}
+	r.binding.strict = cfg.strict || (cfg.strictAll && jsonBody)
+	if cfg.schemaValidation {
+		r.schema = newRequestSchema(reqType, method, path, r.binding.strict, r.bodyTag)
+	}
+	if cfg.strictAll {
+		r.strictQuery = map[string]querySuffixes{}
+		for _, source := range r.binding.locations {
+			if source.location != ParamInQuery {
+				continue
+			}
+			for i := range source.view.typ.NumField() {
+				field := source.view.typ.Field(i)
+				name, _, _ := utils.CutByte(field.Tag.Get(modelTagByLocation[ParamInQuery]), ',')
+				if name == "" {
+					name = field.Name // a tag with options only, such as query:",required", binds the Go name
+				}
+				r.strictQuery[utilsstrings.ToLower(name)] = querySuffixesOf(field.Type)
+			}
+		}
+	}
+	return r
+}
+
+// read returns the request of c, or the error to answer with.
+func (r *typedRequest[Req]) read(c fiber.Ctx) (*Req, error) {
+	if r.strictQuery != nil {
+		if err := r.rejectUnknownQuery(c); err != nil {
+			return nil, err
+		}
+	}
+	if r.schema != nil {
+		if err := r.schema.validate(c); err != nil {
+			return nil, err
+		}
+	}
+	req := new(Req)
+	bodyTag := requestBodyTag(c, r.bodyTag) // as the binder reads it, before a transform can change the Content-Type
+	sources, err := r.binding.bind(c, req)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.transform(c, req); err != nil {
+		return nil, err
+	}
+	if err := validateTyped(c, req, r.reqType, bodyTag, sources); err != nil {
+		return nil, err
+	}
+	return req, nil
+}
+
+// querySuffixes says what may follow the name of a query parameter in a key, once the key is read as the binder
+// reads it (bracketKey): nothing for a scalar or a list of scalars, and a nested key for a map, a struct or a list
+// of them (filter.name, from filter[name] too).
+type querySuffixes uint8
+
+const (
+	querySuffixNone querySuffixes = iota
+	querySuffixNested
+)
+
+// querySuffixesOf is what the binder accepts after the name of a query field of type t. A type that holds itself
+// (type Nodes []Nodes) is classified by what it is before it repeats.
+func querySuffixesOf(t reflect.Type) querySuffixes {
+	seen := map[reflect.Type]bool{}
+	for {
+		t = derefType(t)
+		if seen[t] || reflect.PointerTo(t).Implements(textUnmarshalerType) {
+			return querySuffixNone // read from the value as a whole
+		}
+		seen[t] = true
+		switch t.Kind() {
+		case reflect.Map, reflect.Struct:
+			return querySuffixNested
+		case reflect.Slice, reflect.Array:
+			t = t.Elem()
+		default:
+			return querySuffixNone
+		}
+	}
+}
+
+func (s querySuffixes) allow(suffix string) bool {
+	return suffix == "" || s == querySuffixNested
+}
+
+// bracketKey reads a query key as the binder does (parseParamSquareBrackets): a bracketed part is a dotted one, and
+// an empty pair of brackets is dropped, so ids[] is ids, pa[]ge is page and filter[name] is filter.name. It is false
+// for a key whose brackets do not match, such as limit[, which the binder rejects; a key without "[" is read as is.
+func bracketKey(key string) (string, bool) {
+	if strings.IndexByte(key, '[') < 0 {
+		return key, true
+	}
+	out := make([]byte, 0, len(key))
+	open := 0
+	for i := 0; i < len(key); i++ {
+		switch key[i] {
+		case '[':
+			open++
+			if i+1 < len(key) && key[i+1] != ']' {
+				out = append(out, '.')
+			}
+		case ']':
+			open--
+			if open < 0 {
+				return "", false
+			}
+		default:
+			out = append(out, key[i])
+		}
+	}
+	return string(out), open == 0
+}
+
+// requestBodyTag is the tag the binder read the body of c by, as its Content-Type selects the decoder: form for a
+// form, xml for XML, json for JSON, and fallback, the tag the route documents, for anything else.
+func requestBodyTag(c fiber.Ctx, fallback string) string {
+	contentType := utilsstrings.ToLower(utils.UnsafeString(c.Request().Header.ContentType()))
+	switch binder.FilterFlags(utils.ParseVendorSpecificContentType(contentType)) {
+	case fiber.MIMEApplicationForm, fiber.MIMEMultipartForm:
+		return tagForm
+	case fiber.MIMEApplicationXML, fiber.MIMETextXML:
+		return tagXML
+	case fiber.MIMEApplicationJSON:
+		return tagJSON
+	default:
+		return fallback
+	}
+}
+
+// rejectUnknownQuery answers 400 for each query parameter the request declares no field for, or sends with a
+// suffix its field cannot bind.
+func (r *typedRequest[Req]) rejectUnknownQuery(c fiber.Ctx) error {
+	var fields []FieldError
+	var reported map[string]struct{}
+	for key := range c.RequestCtx().QueryArgs().All() {
+		name, wellFormed := bracketKey(utils.UnsafeString(key))
+		suffix := ""
+		if cut := strings.IndexByte(name, '.'); cut > 0 {
+			name, suffix = name[:cut], name[cut:]
+		}
+		if accepts, known := r.strictQuery[utilsstrings.ToLower(name)]; wellFormed && known && accepts.allow(suffix) {
+			continue
+		}
+		if reported == nil {
+			reported = map[string]struct{}{}
+		}
+		if _, seen := reported[utils.UnsafeString(key)]; seen {
+			continue
+		}
+		name = string(key)
+		reported[name] = struct{}{}
+		fields = append(fields, FieldError{Field: name, In: string(ParamInQuery), Rule: "unknown", Detail: "is not a parameter of the route"})
+	}
+	if len(fields) == 0 {
+		return nil
+	}
+	names := make([]string, len(fields))
+	for i := range fields {
+		names[i] = strconv.Quote(fields[i].Field)
+	}
+	return &ValidationError{
+		badRequest: fiber.NewError(fiber.StatusBadRequest, "Bad request: unknown query parameter "+strings.Join(names, ", ")),
+		Fields:     fields,
+	}
+}
+
+// errTrailingJSON is the 400 for a JSON body with data after its value.
+var errTrailingJSON = fiber.NewError(fiber.StatusBadRequest, "Bad request: data after the JSON body")
+
+// readJSONBody returns the body of a JSON request with its content codings undone, as the binder reads it: 415 for
+// another media type, and the status Ctx.Body answers a body it cannot read or decode with (415 for a coding it
+// does not undo, 501 for one it does not implement, 413 past BodyLimit), with the Accept-Encoding it sets, where
+// decoding the text Ctx.Body returns instead would make it a 400.
+func readJSONBody(c fiber.Ctx) ([]byte, error) {
+	contentType := utilsstrings.ToLower(utils.UnsafeString(c.Request().Header.ContentType()))
+	if binder.FilterFlags(utils.ParseVendorSpecificContentType(contentType)) != fiber.MIMEApplicationJSON {
+		return nil, fiber.ErrUnsupportedMediaType
+	}
+	return readBody(c)
+}
+
+// readBody reads the request body through Ctx.Body, which undoes its content codings and holds a streamed body to
+// BodyLimit, and returns its refusal as an error: 415 for a coding it does not support, 501 for one it does not
+// implement, 413 for a body over the limit. Ctx.Body answers a refusal by setting the status (and Accept-Encoding),
+// unless a response body was written already: so the status is set to a sentinel first, so that one an earlier
+// handler set cannot hide it, and a body an earlier handler wrote is set aside while the request body is read; both
+// are restored after.
+func readBody(c fiber.Ctx) ([]byte, error) {
+	resp := c.Response()
+	prior := resp.StatusCode()
+	resp.SetStatusCode(fiber.StatusOK)
+	// A body set by Send is raw, the caller's own bytes, which SwapBody drops instead of returning: it is put back
+	// with SetBodyRaw, a buffered one with SwapBody.
+	var raw, buffered []byte
+	if !resp.IsBodyStream() {
+		if written := resp.Body(); len(written) > 0 {
+			if buffered = resp.SwapBody(nil); len(buffered) == 0 {
+				raw = written
+			}
+		}
+	}
+	body := c.Body()
+	switch {
+	case raw != nil:
+		resp.SetBodyRaw(raw)
+	case len(buffered) > 0:
+		resp.SwapBody(buffered)
+	default:
+	}
+	switch status := resp.StatusCode(); status {
+	case fiber.StatusUnsupportedMediaType, fiber.StatusNotImplemented, fiber.StatusRequestEntityTooLarge:
+		return nil, fiber.NewError(status)
+	default:
+		resp.SetStatusCode(prior)
+		return body, nil
+	}
+}
+
+// hasRequestBody reports whether the request carries a body, by its bytes on the wire: a gzip body that decodes to
+// nothing is still a body, which the decoder then rejects. A streamed body is buffered first, held to BodyLimit
+// before anything else drains it (fasthttp's own read of a stream has no limit), and its failure is returned as the
+// body binders return it, whatever the response holds: 413 past the limit, 400 for a read that failed.
+func hasRequestBody(c fiber.Ctx) (bool, error) {
+	req := c.Request()
+	if req.IsBodyStream() {
+		if err := bodystream.Buffer(req, c.App().Server().MaxRequestBodySize); err != nil {
+			if errors.Is(err, fasthttp.ErrBodyTooLarge) {
+				return false, fiber.ErrRequestEntityTooLarge
+			}
+			return false, fiber.NewError(fiber.StatusBadRequest, "Bad request: the body could not be read")
+		}
+	}
+	return len(req.Body()) > 0, nil
+}
+
+// decodeOneJSON decodes the single JSON value a decoder reads into out, returning errTrailingJSON for anything but
+// white space after it.
+func decodeOneJSON(decoder *json.Decoder, out any) error {
+	if err := decoder.Decode(out); err != nil {
+		return err //nolint:wrapcheck // the caller classifies the decoder's own error
+	}
+	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
+		return errTrailingJSON
+	}
+	return nil
+}
+
+// ErrUnknownEvent is returned by [SSESender.Send] for data whose type no event of the route is registered for.
+var ErrUnknownEvent = errors.New("openapi: no event of the route has the type of the data")
+
+// ErrNilEventData is returned by [SSESender.Send] for a nil pointer, which has no data to send.
+var ErrNilEventData = errors.New("openapi: the event data is a nil pointer")
+
+// SSESender writes the events of a [TypedSSE] route, naming each by the type of its data.
+type SSESender struct {
+	stream *sse.Stream
+	names  map[reflect.Type]string
+}
+
+// Send writes data as the event its type is registered under. Strings, byte slices and json.RawMessage are written
+// as they are, other values as JSON; a pointer, at any depth, is sent as the value it points to. It returns
+// ErrUnknownEvent for data of another type, ErrNilEventData for a nil pointer, and the stream's error once the
+// stream has ended, such as when the client went away.
+func (s *SSESender) Send(data any) error {
+	return s.SendWithID("", data)
+}
+
+// SendWithID is Send with the event's id, which a reconnecting client sends back in Last-Event-ID.
+func (s *SSESender) SendWithID(id string, data any) error {
+	if data == nil {
+		return fmt.Errorf("%w: <nil>", ErrUnknownEvent)
+	}
+	name, ok := s.names[derefType(reflect.TypeOf(data))]
+	if !ok {
+		return fmt.Errorf("%w: %T", ErrUnknownEvent, data)
+	}
+	// The event was found by the type behind every pointer; a nil pointer on the way has no value to send. The
+	// registered types have a value within maxPointerDepth pointers, so the walk ends there.
+	rv := reflect.ValueOf(data)
+	for range maxPointerDepth {
+		if rv.Kind() != reflect.Pointer {
+			break
+		}
+		if rv.IsNil() {
+			return fmt.Errorf("%w: event %q", ErrNilEventData, name)
+		}
+		rv = rv.Elem()
+	}
+	// The raw forms are written from the value; any other data is encoded as it was given, so a MarshalJSON on a
+	// pointer receiver still applies.
+	switch value := rv.Interface().(type) {
+	case string, []byte, json.RawMessage:
+		data = value
+	default:
+	}
+	if err := s.stream.Event(sse.Event{Name: name, ID: id, Data: data}); err != nil {
+		return fmt.Errorf("openapi: send event %q: %w", name, err)
+	}
+	return nil
+}
+
+// Stream returns the underlying stream, for comments, the retry delay, Last-Event-ID and the stream's context.
+func (s *SSESender) Stream() *sse.Stream {
+	return s.stream
+}
+
+// WithSSEConfig configures the stream of a [TypedSSE] route: its retry delay, heartbeat, write timeout, OnClose
+// and the other fields of sse.Config, whose Handler TypedSSE sets.
+func WithSSEConfig(cfg sse.Config) TypedOption {
+	return func(c *typedConfig) { c.sse = &cfg }
+}
+
+// sseRequestKey is the key of the request a TypedSSE route read, in the Locals of the stream's request.
+type sseRequestKey struct{}
+
+// TypedSSE registers a GET route that streams Server-Sent Events, and documents its request from Req, as [Typed]
+// does, and its events from events, which maps each event name to a value of the type of its data:
+//
+//	openapi.TypedSSE(app, "/orders/:id/events", map[string]any{
+//	    "status":  OrderStatus{},
+//	    "shipped": Shipment{},
+//	}, func(c fiber.Ctx, req *OrderRef, send *openapi.SSESender) error {
+//	    return send.Send(OrderStatus{State: "packed"}) // an event named status
+//	})
+//
+// The request is read before the stream starts, so a request that does not bind or validate is answered with 400
+// as on a typed route; then handler writes the events through send, which names each by the type of its data.
+// The stream is the one of the sse middleware: [WithSSEConfig] sets its retry delay, heartbeat and the rest.
+//
+// The response's status and headers are sent when the stream opens, before handler runs, so an error handler returns
+// cannot become an HTTP error: WithSSEConfig's OnClose receives it. WithErrors and WithErrorsFrom document the
+// answers given before the stream opens, by the request's reading or by middleware.
+//
+// The response is documented as text/event-stream whose items are one of the events: an object with the event's
+// name, its data's schema, an id and a retry delay (itemSchema in OpenAPI 3.2, an array before). TypedSSE takes
+// WithMiddleware, WithStrict, WithRequestTransform, WithErrors and WithErrorsFrom; it panics on the options that
+// shape a response or a body, on an empty or invalid event name, on no events, and on two events of one type.
+func TypedSSE[Req any](router fiber.Router, path string, events map[string]any, handler func(c fiber.Ctx, req *Req, send *SSESender) error, options ...TypedOption) *RouteDoc {
+	cfg := typedConfig{}
+	for _, option := range options {
+		option(&cfg)
+	}
+	if len(cfg.statuses) > 0 || len(cfg.produces) > 0 || cfg.responseTransform != nil || cfg.strict {
+		panic("openapi: TypedSSE takes no WithStatus, WithProduces, WithResponseTransform or WithStrictBody, which shape a response or a body")
+	}
+	names, schema := sseEvents(events)
+	addErrors := docAddErrors(cfg.errors) // checked now: a route the call panics for is not left registered
+	request := newTypedRequest[Req](fiber.MethodGet, path, &cfg)
+
+	streamConfig := sse.Config{}
+	if cfg.sse != nil {
+		streamConfig = *cfg.sse
+	}
+	streamConfig.Handler = func(c fiber.Ctx, stream *sse.Stream) error {
+		req, ok := c.Locals(sseRequestKey{}).(*Req)
+		if !ok {
+			return errors.New("openapi: the stream's request is missing")
+		}
+		return handler(c, req, &SSESender{stream: stream, names: names})
+	}
+	stream := sse.New(streamConfig)
+	wrapped := func(c fiber.Ctx) error {
+		req, err := request.read(c)
+		if err != nil {
+			return err
+		}
+		c.Locals(sseRequestKey{}, req)
+		return stream(c)
+	}
+
+	handlers := append(slices.Clone(cfg.middleware), wrapped)
+	doc := Doc(router.Add([]string{fiber.MethodGet}, path, handlers[0], handlers[1:]...))
+	documentTypedRequest(doc, fiber.MethodGet, reflect.TypeFor[Req](), nil)
+	doc.ResponseContent(fiber.StatusOK, "A stream of events", map[string]RouteMediaType{
+		fiber.MIMETextEventStream: {ItemSchema: schema},
+	})
+	handlerName := funcName(handler)
+	doc.apply(func(op *Operation) {
+		op.handlerName, op.strictQuery = handlerName, request.strictQuery != nil
+		op.validatesSchema = request.schema != nil
+	})
+	doc.apply(addErrors)
+	return doc
+}
+
+// sseEvents returns the event name of each data type, and the schema of an event of the stream. It panics on no
+// events, an empty name or one with a line break, a nil value, and two events of one type.
+func sseEvents(events map[string]any) (map[reflect.Type]string, modelSchema) {
+	if len(events) == 0 {
+		panic("openapi: TypedSSE needs at least one event")
+	}
+	names := make(map[reflect.Type]string, len(events))
+	ordered := make([]string, 0, len(events))
+	for name, model := range events {
+		// The stream trims the spaces around a name, so a name must be what is sent.
+		if name == "" || strings.ContainsAny(name, "\r\n") || strings.Trim(name, " ") != name {
+			panic(fmt.Sprintf("openapi: TypedSSE event name %q must be non-empty, without line breaks or surrounding spaces", name))
+		}
+		if model == nil {
+			panic("openapi: TypedSSE event " + name + " needs a value of the type of its data")
+		}
+		t := derefType(reflect.TypeOf(model))
+		if t.Kind() == reflect.Pointer {
+			// type P *P never reaches a value: a sent one could only be followed without end.
+			panic("openapi: TypedSSE event " + name + " has a pointer type that never reaches a value: " + reflect.TypeOf(model).String())
+		}
+		if other, taken := names[t]; taken {
+			first, second := min(name, other), max(name, other)
+			panic("openapi: TypedSSE events " + first + " and " + second + " have the same data type " + t.String() + ", so a sent value cannot name its event")
+		}
+		names[t] = name
+		ordered = append(ordered, name)
+	}
+	slices.Sort(ordered)
+	byName := make(map[string]reflect.Type, len(names))
+	for t, name := range names {
+		byName[name] = t
+	}
+	// The stream writes a byte slice as its text and raw JSON as itself, not as JSON base64 or a string.
+	dataSchema := func(t reflect.Type) any {
+		switch t {
+		case reflect.TypeFor[[]byte]():
+			return map[string]any{schemaKeyType: schemaTypeString}
+		case reflect.TypeFor[json.RawMessage]():
+			return map[string]any{}
+		default:
+			return typeModel{t: t}
+		}
+	}
+	variant := func(name string) map[string]any {
+		return map[string]any{
+			"title":       name,
+			schemaKeyType: schemaTypeObject,
+			schemaKeyProperties: map[string]any{
+				"event": map[string]any{schemaKeyType: schemaTypeString, schemaKeyEnum: []any{name}},
+				"data":  dataSchema(byName[name]),
+				"id":    map[string]any{schemaKeyType: schemaTypeString},
+				"retry": map[string]any{schemaKeyType: schemaTypeInteger, schemaKeyMinimum: 0, keyDescription: "The reconnection delay, in milliseconds."},
+			},
+			schemaKeyRequired: []any{"event", "data"},
+		}
+	}
+	if len(ordered) == 1 {
+		return names, variant(ordered[0])
+	}
+	variants := make([]any, len(ordered))
+	for i, name := range ordered {
+		variants[i] = variant(name)
+	}
+	return names, modelSchema{schemaKeyOneOf: variants}
+}

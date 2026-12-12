@@ -7,13 +7,60 @@ package fiber
 import (
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"regexp"
 	"slices"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// Test_App_Mount_ExpansionLockOrder checks that a parent expanding the mounts of a sub-app takes the sub-app's
+// lock before its Once, in the order the sub-app's own startup does. Taken inside the Once, a parent and a
+// sub-app starting together deadlock: the parent holds the Once and waits for the lock, the sub-app holds the
+// lock and waits for the Once.
+func Test_App_Mount_ExpansionLockOrder(t *testing.T) {
+	t.Parallel()
+	leaf := New()
+	leaf.Get("/x", testEmptyHandler)
+	sub := New()
+	sub.Use("/leaf", leaf)
+	parent := New()
+	parent.Use("/sub", sub)
+
+	// The sub-app's own startup holds its lock throughout, mount expansion included.
+	sub.mutex.Lock()
+	released := false
+	defer func() {
+		if !released {
+			sub.mutex.Unlock()
+		}
+	}()
+	sub.collectSubApps()
+
+	expanded := make(chan struct{})
+	go func() {
+		defer close(expanded)
+		parent.mutex.Lock()
+		defer parent.mutex.Unlock()
+		parent.mountStartupProcess()
+	}()
+	// Let the parent reach the sub-app, where taking the lock inside the Once would leave it holding the Once.
+	time.Sleep(50 * time.Millisecond)
+
+	apptest.Bounded(t, boundedTimeout, "a sub-app expanding its mounts while its parent expands them", sub.mountStartupProcess)
+	released = true
+	sub.mutex.Unlock()
+	apptest.Recv(t, expanded, boundedTimeout, "the parent finishing its expansion")
+
+	apptest.Expect(t, parent, "/sub/leaf/x", StatusOK)
+}
 
 func Test_App_Mount_PreservesSubAppRegexHandler(t *testing.T) {
 	t.Parallel()
@@ -1360,4 +1407,269 @@ func Test_App_Mount_StrictRouting_RootMiddleware(t *testing.T) {
 			}
 		}
 	}
+}
+
+// Test_Mount_RegexHandlerMayCallTheParent checks that the RegexHandler of a mounted app runs outside the parent's
+// router lock when the parent expands the mount, so it may call GetRoutes or RegisterCustomConstraint on it.
+func Test_Mount_RegexHandlerMayCallTheParent(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, prefix string
+		nested       bool
+	}{
+		{name: "plain mount", prefix: "/api"},
+		{name: "regex in the prefix", prefix: "/:v<regex(^v[0-9]$)>"},
+		{name: "nested mount", prefix: "/api", nested: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			parent := New()
+			var calls atomic.Int32
+			handler := func(pattern string) *regexp.Regexp {
+				if calls.Add(1) > 2 { // the child's own registration compiles first; later calls come from the parent
+					_ = parent.GetRoutes() // the call must not block
+					parent.RegisterCustomConstraint(&customConstraint{})
+				}
+				return regexp.MustCompile(pattern)
+			}
+			child := New(Config{RegexHandler: handler})
+			child.Get("/items/:id<regex(^[0-9]+$)>", func(c Ctx) error { return c.SendString(c.Params("id")) })
+			if tc.nested {
+				middle := New(Config{RegexHandler: handler})
+				middle.Use("/mid", child)
+				parent.Use(tc.prefix, middle)
+			} else {
+				parent.Use(tc.prefix, child)
+			}
+			base := strings.Replace(tc.prefix, "/:v<regex(^v[0-9]$)>", "/v1", 1)
+			if tc.nested {
+				base += "/mid"
+			}
+			apptest.Bounded(t, boundedTimeout, "starting the parent", func() {
+				apptest.ExpectBody(t, parent, base+"/items/42", StatusOK, "42")
+			})
+			apptest.Expect(t, parent, base+"/items/x", StatusNotFound)
+			require.Positive(t, calls.Load())
+			for _, route := range parent.GetRoutes(true) {
+				for _, seg := range route.routeParser.segs {
+					for _, c := range seg.Constraints {
+						if c.Name == ConstraintRegex {
+							require.NotNil(t, c.RegexCompiler, "the deprecated field is still set for %s", route.Path)
+						}
+					}
+				}
+			}
+		})
+	}
+}
+
+func Test_Mount_DeferredRegexHandlerPanicFailsTheStart(t *testing.T) {
+	t.Parallel()
+	var calls atomic.Int32
+	child := New(Config{RegexHandler: func(pattern string) *regexp.Regexp {
+		if calls.Add(1) > 2 {
+			panic("bad pattern " + pattern)
+		}
+		return regexp.MustCompile(pattern)
+	}})
+	child.Get("/:id<regex(^[0-9]+$)>", testEmptyHandler)
+	parent := New()
+	parent.Use("/api", child)
+	require.PanicsWithValue(t, "bad pattern ^[0-9]+$", func() { parent.startupProcess() })
+	require.PanicsWithValue(t, "bad pattern ^[0-9]+$", func() { parent.startupProcess() }, "the next start fails on it again")
+	stub := &deferredConstraint{handler: child.config.RegexHandler, pattern: "x"}
+	require.Panics(t, func() { stub.MatchString("x") })
+	require.Panics(t, func() { stub.MatchString("x") }, "the panic is kept for every later use")
+}
+
+func Test_Mount_DomainRegexHandlerMayCallTheParent(t *testing.T) {
+	t.Parallel()
+	parent := New()
+	child := New(Config{RegexHandler: func(pattern string) *regexp.Regexp {
+		_ = parent.GetRoutes() // the call must not block
+		return regexp.MustCompile(pattern)
+	}})
+	child.Get("/items/:id<regex(^[0-9]+$)>", func(c Ctx) error { return c.SendString(c.Params("id")) })
+	parent.Domain("api.example.com").Use("/v1", child)
+	apptest.Bounded(t, boundedTimeout, "starting the parent", func() {
+		apptest.ExpectBody(t, parent, apptest.Req(MethodGet, "/v1/items/42", apptest.WithHost("api.example.com")), StatusOK, "42")
+	})
+	apptest.Expect(t, parent, apptest.Req(MethodGet, "/v1/items/x", apptest.WithHost("api.example.com")), StatusNotFound)
+}
+
+func Test_Mount_StartupConcurrentSubAppDocHelpers(t *testing.T) {
+	t.Parallel()
+	sub := New()
+	sub.Get("/x", testHandlerOK)
+
+	app := New()
+	app.Use("/api", sub)
+
+	workUntilCleanup(t, func(i int) { annotate(t, sub.Get(fmt.Sprintf("/x%d", i), testHandlerOK), "ok") })
+
+	apptest.Expect(t, app, "/api/x", StatusOK)
+}
+
+// workUntilCleanup calls work with 0, 1, 2, ... on another goroutine until the test ends, even when it fails,
+// and then waits a bounded time for the goroutine to stop.
+func workUntilCleanup(t *testing.T, work func(i int)) {
+	t.Helper()
+	stop, done := make(chan struct{}), make(chan struct{})
+	t.Cleanup(func() {
+		close(stop)
+		apptest.Recv(t, done, boundedTimeout, "the worker goroutine did not stop")
+	})
+	go func() {
+		defer close(done)
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			work(i)
+		}
+	}()
+}
+
+func Test_Mount_StartupConcurrentWithNestedSubApp(t *testing.T) {
+	t.Parallel()
+	inner := New()
+	inner.Get("/leaf", testHandlerOK)
+	sub := New()
+	sub.Get("/x", testHandlerOK)
+	sub.Use("/inner", inner)
+
+	app := New()
+	app.Use("/api", sub)
+
+	workUntilCleanup(t, func(i int) {
+		annotate(t, sub.Get(fmt.Sprintf("/y%d", i), testHandlerOK), "ok")
+		_ = sub.GetRoutes()
+	})
+
+	apptest.Bounded(t, boundedTimeout, "startup with a nested mount", func() {
+		resp, err := app.Test(httptest.NewRequest(MethodGet, "/api/inner/leaf", http.NoBody))
+		if assert.NoError(t, err) {
+			assert.Equal(t, StatusOK, resp.StatusCode)
+		}
+	})
+}
+
+func Test_Mount_DomainPrefixRegexHandlerMayCallTheApp(t *testing.T) {
+	t.Parallel()
+	for _, nested := range []bool{false, true} {
+		t.Run(fmt.Sprintf("nested=%v", nested), func(t *testing.T) {
+			t.Parallel()
+			// Every app's RegexHandler calls GetRoutes on the apps, while each parses a domain mount's path.
+			var apps []*App
+			handler := func(pattern string) *regexp.Regexp {
+				for _, app := range apps {
+					_ = app.GetRoutes() // the call must not block
+				}
+				return regexp.MustCompile(pattern)
+			}
+			parent, middle, child := New(Config{RegexHandler: handler}), New(Config{RegexHandler: handler}), New()
+			apps = []*App{parent, middle}
+			child.Get("/x", func(c Ctx) error { return c.SendString(c.Params("v")) })
+			path := "/v1/x"
+			apptest.Bounded(t, boundedTimeout, "registering and starting", func() {
+				if nested {
+					middle.Domain("api.example.com").Use("/:v<regex(^v[0-9]$)>", child)
+					parent.Use("/api", middle)
+					path = "/api/v1/x"
+				} else {
+					parent.Domain("api.example.com").Use("/:v<regex(^v[0-9]$)>", child)
+				}
+				apptest.Expect(t, parent, apptest.Req(MethodGet, path, apptest.WithHost("api.example.com")), StatusOK)
+			})
+			apptest.Expect(t, parent, apptest.Req(MethodGet, strings.Replace(path, "v1", "x1", 1), apptest.WithHost("api.example.com")), StatusNotFound)
+		})
+	}
+}
+
+// lockProbeConstraint is a custom constraint whose Analyze calls a locking method of an app, and rejects "bad".
+type lockProbeConstraint struct {
+	app *atomic.Pointer[App]
+}
+
+func (lockProbeConstraint) Name() string { return "probe" }
+
+func (lockProbeConstraint) Execute(param string, args ...string) bool {
+	return len(args) == 1 && strings.HasPrefix(param, args[0])
+}
+
+func (p lockProbeConstraint) Analyze(args []string) ([]any, error) {
+	if app := p.app.Load(); app != nil {
+		_ = app.GetRoutes() // the call must not block
+	}
+	if len(args) == 1 && args[0] == "bad" {
+		return nil, errors.New("bad argument")
+	}
+	return nil, nil
+}
+
+func Test_Mount_CustomConstraintAnalyzeMayCallTheParent(t *testing.T) {
+	t.Parallel()
+	var target atomic.Pointer[App]
+	child := New()
+	child.RegisterCustomConstraint(lockProbeConstraint{app: &target})
+	child.Get("/items/:id<probe(a)>", func(c Ctx) error { return c.SendString(c.Params("id")) })
+	child.Get("/other/:id<probe(bad)>", func(c Ctx) error { return c.SendString("other") })
+	parent := New()
+	target.Store(parent)
+	parent.Use("/api", child)
+	apptest.Bounded(t, boundedTimeout, "starting the parent", func() {
+		apptest.ExpectBody(t, parent, "/api/items/abc", StatusOK, "abc")
+	})
+	apptest.Expect(t, parent, "/api/items/xyz", StatusNotFound)
+
+	// A failing Analyze leaves the constraint as it is at registration, on the child itself.
+	direct := apptest.Do(t, child, "/other/bad1")
+	apptest.Expect(t, parent, "/api/other/bad1", direct.StatusCode)
+}
+
+func Test_Mount_ConcurrentFirstStartsSettleTheConstraints(t *testing.T) {
+	t.Parallel()
+	var calls atomic.Int32
+	child := New(Config{RegexHandler: func(pattern string) *regexp.Regexp {
+		if calls.Add(1) > 2 {
+			time.Sleep(20 * time.Millisecond) // the parent's compile, after its lock is released: a window for the other start
+		}
+		return regexp.MustCompile(pattern)
+	}})
+	child.Get("/:id<regex(^[0-9]+$)>", testEmptyHandler)
+	parent := New()
+	parent.Use("/api", child)
+
+	// unsettled reports whether a route still holds a constraint waiting for its deferred compile.
+	unsettled := func() bool {
+		parent.mutex.Lock()
+		defer parent.mutex.Unlock()
+		for _, routes := range parent.stack {
+			for _, route := range routes {
+				for _, seg := range route.routeParser.segs {
+					for _, c := range seg.Constraints {
+						if len(c.typedData) > 0 {
+							if _, deferred := c.typedData[0].(*deferredConstraint); deferred {
+								return true
+							}
+						}
+					}
+				}
+			}
+		}
+		return false
+	}
+	results := make(chan bool, 2)
+	for range 2 {
+		go func() {
+			parent.startupProcess()
+			results <- unsettled()
+		}()
+	}
+	for range 2 {
+		require.False(t, apptest.Recv(t, results, boundedTimeout, "a start"), "a start returned before the constraints were settled")
+	}
+	apptest.Expect(t, parent, "/api/7", StatusOK)
 }

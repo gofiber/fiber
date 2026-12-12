@@ -11294,3 +11294,18 @@ func Test_Ctx_End_WriteDeadlineError(t *testing.T) {
 	fctx.Init2(deadlineRefusingConn{err: refused}, nil, true)
 	require.ErrorIs(t, apptest.CtxFor(t, app, fctx).End(), refused)
 }
+
+func Benchmark_Ctx_GetRouteURL(b *testing.B) {
+	app := New()
+	c := app.AcquireCtx(&fasthttp.RequestCtx{}).(*DefaultCtx) //nolint:errcheck,forcetypeassert // not needed
+	app.Get("/user/:name", testHandlerOK).Name("User")
+	b.ReportAllocs()
+
+	var location string
+	var err error
+	for b.Loop() {
+		location, err = c.GetRouteURL("User", Map{"name": "fiber"})
+	}
+	require.NoError(b, err)
+	require.Equal(b, "/user/fiber", location)
+}

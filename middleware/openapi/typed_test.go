@@ -1,0 +1,1101 @@
+package openapi
+
+// Tests for typed.go: response negotiation (WithProduces), the request and response transforms, and TypedSSE, a
+// typed stream of Server-Sent Events, and its documentation.
+
+import (
+	"encoding/json"
+	"encoding/xml"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/binder"
+	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/gofiber/fiber/v3/middleware/sse"
+
+	"github.com/stretchr/testify/require"
+	"github.com/valyala/fasthttp"
+)
+
+// negotiatedPet has only json tags, so XML names its elements after the Go fields, as the _xml component does.
+type negotiatedPet struct {
+	Name string `json:"name"`
+	Age  int    `json:"age"`
+}
+
+// negotiatedApp registers GET /pet, which produces JSON and XML, and counts the handler's calls.
+func negotiatedApp(calls *int) *fiber.App {
+	app := fiber.New()
+	Typed(app, fiber.MethodGet, "/pet", func(_ fiber.Ctx, _ *Empty) (*negotiatedPet, error) {
+		*calls++
+		return &negotiatedPet{Name: "rex", Age: 3}, nil
+	}, WithProduces(fiber.MIMEApplicationJSON, fiber.MIMEApplicationXML))
+	return app
+}
+
+func Test_OpenAPI_TypedNegotiatesTheResponseMediaType(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, accept, contentType, body string
+	}{
+		{name: "no accept", contentType: fiber.MIMEApplicationJSONCharsetUTF8, body: `{"name":"rex","age":3}`},
+		{name: "any", accept: "*/*", contentType: fiber.MIMEApplicationJSONCharsetUTF8, body: `{"name":"rex","age":3}`},
+		{name: "json", accept: fiber.MIMEApplicationJSON, contentType: fiber.MIMEApplicationJSONCharsetUTF8, body: `{"name":"rex","age":3}`},
+		{name: "xml", accept: fiber.MIMEApplicationXML, contentType: fiber.MIMEApplicationXMLCharsetUTF8, body: "<negotiatedPet><Name>rex</Name><Age>3</Age></negotiatedPet>"},
+		{name: "json with charset", accept: fiber.MIMEApplicationJSONCharsetUTF8, contentType: fiber.MIMEApplicationJSONCharsetUTF8, body: `{"name":"rex","age":3}`},
+		{name: "xml with charset", accept: fiber.MIMEApplicationXMLCharsetUTF8, contentType: fiber.MIMEApplicationXMLCharsetUTF8, body: "<negotiatedPet><Name>rex</Name><Age>3</Age></negotiatedPet>"},
+		{name: "xml preferred", accept: "application/json;q=0.5, application/xml", contentType: fiber.MIMEApplicationXMLCharsetUTF8, body: "<negotiatedPet><Name>rex</Name><Age>3</Age></negotiatedPet>"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			calls := 0
+			resp := apptest.Expect(t, negotiatedApp(&calls), apptest.Req(fiber.MethodGet, "/pet", apptest.WithHeaderIf(fiber.HeaderAccept, tc.accept)), fiber.StatusOK)
+			require.Equal(t, tc.contentType, resp.Header.Get(fiber.HeaderContentType))
+			require.Equal(t, fiber.HeaderAccept, resp.Header.Get(fiber.HeaderVary))
+			require.Equal(t, tc.body, apptest.Body(t, resp))
+			require.Equal(t, 1, calls)
+		})
+	}
+}
+
+func Test_OpenAPI_TypedAnswersNotAcceptableBeforeTheHandlerRuns(t *testing.T) {
+	t.Parallel()
+	calls := 0
+	app := negotiatedApp(&calls)
+	resp := apptest.Expect(t, app, apptest.Req(fiber.MethodGet, "/pet", apptest.WithHeader(fiber.HeaderAccept, "text/html")), fiber.StatusNotAcceptable)
+	require.Equal(t, fiber.HeaderAccept, resp.Header.Get(fiber.HeaderVary))
+	require.Zero(t, calls)
+}
+
+func Test_OpenAPI_TypedSingleMediaTypeIgnoresAccept(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	pet := func(_ fiber.Ctx, _ *Empty) (*negotiatedPet, error) { return &negotiatedPet{Name: "rex"}, nil }
+	Typed(app, fiber.MethodGet, "/json", pet)
+	Typed(app, fiber.MethodGet, "/xml", pet, WithProduces(fiber.MIMEApplicationXML))
+	Typed(app, fiber.MethodGet, "/vendor", pet, WithProduces("application/vnd.pets+json; version=2"))
+	for path, contentType := range map[string]string{
+		"/json":   fiber.MIMEApplicationJSONCharsetUTF8,
+		"/xml":    fiber.MIMEApplicationXMLCharsetUTF8,
+		"/vendor": "application/vnd.pets+json; version=2",
+	} {
+		resp := apptest.Expect(t, app, apptest.Req(fiber.MethodGet, path, apptest.WithHeader(fiber.HeaderAccept, "text/html")), fiber.StatusOK)
+		require.Equal(t, contentType, resp.Header.Get(fiber.HeaderContentType), path)
+		require.Empty(t, resp.Header.Get(fiber.HeaderVary), path)
+	}
+}
+
+func Test_OpenAPI_TypedEmptyResponseDoesNotNegotiate(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	Typed(app, fiber.MethodDelete, "/pet", func(_ fiber.Ctx, _ *Empty) (*Empty, error) { return &Empty{}, nil },
+		WithProduces(fiber.MIMEApplicationJSON, fiber.MIMEApplicationXML))
+	apptest.Expect(t, app, apptest.Req(fiber.MethodDelete, "/pet", apptest.WithHeader(fiber.HeaderAccept, "text/html")), fiber.StatusNoContent)
+	require.NotContains(t, chainResponses(t, modelOperation(t, modelSpec(t, app), "/pet", "delete")), "406")
+}
+
+func Test_OpenAPI_TypedEncodesCBORAndMsgPackWithTheAppEncoders(t *testing.T) {
+	t.Parallel()
+	app := fiber.New(fiber.Config{
+		CBOREncoder:    func(any) ([]byte, error) { return []byte("cbor"), nil },
+		MsgPackEncoder: func(any) ([]byte, error) { return []byte("msgpack"), nil },
+	})
+	Typed(app, fiber.MethodGet, "/pet", func(_ fiber.Ctx, _ *Empty) (*negotiatedPet, error) { return &negotiatedPet{}, nil },
+		WithProduces(fiber.MIMEApplicationCBOR, "application/msgpack"))
+	for accept, body := range map[string]string{fiber.MIMEApplicationCBOR: "cbor", "application/msgpack": "msgpack"} {
+		resp := apptest.Expect(t, app, apptest.Req(fiber.MethodGet, "/pet", apptest.WithHeader(fiber.HeaderAccept, accept)), fiber.StatusOK)
+		require.Equal(t, accept, resp.Header.Get(fiber.HeaderContentType))
+		require.Equal(t, body, apptest.Body(t, resp))
+	}
+}
+
+func Test_OpenAPI_TypedDocumentsEveryProducedMediaTypeAndTheNotAcceptable(t *testing.T) {
+	t.Parallel()
+	calls := 0
+	app := negotiatedApp(&calls)
+	spec := modelSpec(t, app)
+	content := requireMap(t, rfResp(t, spec, "/pet", "get", "200")["content"])
+	require.ElementsMatch(t, []string{fiber.MIMEApplicationJSON, fiber.MIMEApplicationXML}, rfKeys(content))
+	require.Equal(t, componentRef("negotiatedPet_xml"), requireMap(t, requireMap(t, content[fiber.MIMEApplicationXML])["schema"]))
+	// The documented element names are the ones encoding/xml writes.
+	xmlProps := requireMap(t, requireMap(t, modelSchemas(t, spec)["negotiatedPet_xml"])["properties"])
+	require.ElementsMatch(t, []string{"Name", "Age"}, rfKeys(xmlProps))
+	encoded, err := xml.Marshal(negotiatedPet{}) //nolint:musttag // only json tags: the elements are named after the Go fields
+
+	require.NoError(t, err)
+	for name := range xmlProps {
+		require.Contains(t, string(encoded), "<"+name+">")
+	}
+	notAcceptable := rfResp(t, spec, "/pet", "get", "406")
+	require.Equal(t, "Not Acceptable", notAcceptable["description"])
+	require.Contains(t, requireMap(t, notAcceptable["content"]), fiber.MIMETextPlainCharsetUTF8, "the default error handler writes text")
+}
+
+func Test_OpenAPI_TypedRejectsMediaTypesItCannotEncode(t *testing.T) {
+	t.Parallel()
+	pets := func(_ fiber.Ctx, _ *Empty) (*[]negotiatedPet, error) { return &[]negotiatedPet{}, nil }
+	pet := func(_ fiber.Ctx, _ *Empty) (*negotiatedPet, error) { return &negotiatedPet{}, nil }
+	require.PanicsWithValue(t, `openapi: WithProduces has no encoder for media type "text/html"; use a JSON, XML, CBOR or MessagePack media type`,
+		func() { Typed(fiber.New(), fiber.MethodGet, "/", pet, WithProduces("text/html")) })
+	require.PanicsWithValue(t, "openapi: WithProduces cannot encode []openapi.negotiatedPet as XML, which needs a struct for its root element",
+		func() { Typed(fiber.New(), fiber.MethodGet, "/", pets, WithProduces(fiber.MIMEApplicationXML)) })
+	require.PanicsWithValue(t, `openapi: WithProduces lists media type "application/json" twice`,
+		func() {
+			Typed(fiber.New(), fiber.MethodGet, "/", pet, WithProduces(fiber.MIMEApplicationJSON, "Application/JSON; charset=utf-8"))
+		})
+	require.NotPanics(t, func() {
+		Typed(fiber.New(), fiber.MethodGet, "/", pets, WithProduces(fiber.MIMEApplicationJSON, "application/problem+json"))
+	})
+}
+
+// transformedUser trims and lower-cases its email before validation, and masks it in a response.
+type transformedUser struct {
+	Email string `json:"email"`
+}
+
+func (u *transformedUser) TransformRequest(fiber.Ctx) error {
+	u.Email = strings.ToLower(strings.TrimSpace(u.Email))
+	if u.Email == "" {
+		return fiber.NewError(fiber.StatusUnprocessableEntity, "email is required")
+	}
+	return nil
+}
+
+func (u *transformedUser) TransformResponse(fiber.Ctx) error {
+	if at := strings.IndexByte(u.Email, '@'); at > 0 {
+		u.Email = u.Email[:1] + "***" + u.Email[at:]
+	}
+	return nil
+}
+
+// recordingValidator records the requests it validated.
+type recordingValidator struct{ seen *[]string }
+
+func (v recordingValidator) Validate(out any) error {
+	if user, ok := out.(*transformedUser); ok {
+		*v.seen = append(*v.seen, "validate:"+user.Email)
+	}
+	return nil
+}
+
+func Test_OpenAPI_TypedTransformsTheRequestBeforeValidationAndTheResponseBeforeEncoding(t *testing.T) {
+	t.Parallel()
+	var seen []string
+	app := fiber.New(fiber.Config{StructValidator: recordingValidator{seen: &seen}})
+	Typed(app, fiber.MethodPost, "/users", func(_ fiber.Ctx, req *transformedUser) (*transformedUser, error) {
+		seen = append(seen, "handler:"+req.Email)
+		return &transformedUser{Email: req.Email}, nil
+	},
+		WithRequestTransform(func(_ fiber.Ctx, req *transformedUser) error {
+			seen = append(seen, "option:"+req.Email)
+			return nil
+		}),
+		WithResponseTransform(func(_ fiber.Ctx, res *transformedUser) error {
+			seen = append(seen, "response:"+res.Email)
+			return nil
+		}))
+	resp := apptest.Expect(t, app, rfJSONPost("/users", `{"email":"  Ann@Example.com "}`), fiber.StatusOK)
+	require.JSONEq(t, `{"email":"a***@example.com"}`, apptest.Body(t, resp))
+	require.Equal(t, []string{"option:ann@example.com", "validate:ann@example.com", "handler:ann@example.com", "response:a***@example.com"}, seen)
+
+	seen = nil
+	apptest.Expect(t, app, rfJSONPost("/users", `{"email":"  "}`), fiber.StatusUnprocessableEntity)
+	require.Empty(t, seen, "a failed request transform stops the request")
+}
+
+func Test_OpenAPI_TypedTransformErrorsAreReturnedAsTheyAre(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	handler := func(_ fiber.Ctx, _ *searchRequest) (*userResponse, error) { return &userResponse{}, nil }
+	Typed(app, fiber.MethodGet, "/request", handler,
+		WithRequestTransform(func(fiber.Ctx, *searchRequest) error { return errors.New("internal") }))
+	Typed(app, fiber.MethodGet, "/response", handler,
+		WithResponseTransform(func(fiber.Ctx, *userResponse) error { return fiber.ErrTeapot }))
+	Typed(app, fiber.MethodGet, "/nil", func(_ fiber.Ctx, _ *searchRequest) (*userResponse, error) {
+		return nil, nil //nolint:nilnil // a nil response is the case under test
+	}, WithResponseTransform(func(fiber.Ctx, *userResponse) error { return fiber.ErrTeapot }))
+	apptest.Expect(t, app, "/request", fiber.StatusInternalServerError)
+	apptest.Expect(t, app, "/response", fiber.StatusTeapot)
+	apptest.Expect(t, app, "/nil", fiber.StatusOK) // nothing to transform
+}
+
+func Test_OpenAPI_TypedTransformForAnotherTypePanics(t *testing.T) {
+	t.Parallel()
+	handler := func(_ fiber.Ctx, _ *searchRequest) (*userResponse, error) { return &userResponse{}, nil }
+	require.PanicsWithValue(t, "openapi: WithRequestTransform takes a func(fiber.Ctx, *openapi.searchRequest) error for this route, got func(fiber.Ctx, *openapi.userResponse) error",
+		func() {
+			Typed(fiber.New(), fiber.MethodGet, "/", handler, WithRequestTransform(func(fiber.Ctx, *userResponse) error { return nil }))
+		})
+	require.PanicsWithValue(t, "openapi: WithResponseTransform takes a func(fiber.Ctx, *openapi.userResponse) error for this route, got func(fiber.Ctx, *openapi.searchRequest) error",
+		func() {
+			Typed(fiber.New(), fiber.MethodGet, "/", handler, WithResponseTransform(func(fiber.Ctx, *searchRequest) error { return nil }))
+		})
+}
+
+func Test_OpenAPI_TypedRequestTransformerAloneRuns(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	Typed(app, fiber.MethodPost, "/users", func(_ fiber.Ctx, req *transformedUser) (*userResponse, error) {
+		return &userResponse{Echo: req.Email}, nil
+	})
+	require.JSONEq(t, `{"echo":"b@x.io"}`, apptest.Body(t, apptest.Expect(t, app, rfJSONPost("/users", `{"email":" B@X.io"}`), fiber.StatusOK)))
+}
+
+type strictAddress struct {
+	Street string `json:"street"`
+}
+
+// strictMoney decodes itself, so a strict body cannot reject its unknown fields.
+type strictMoney struct {
+	Amount string `json:"amount"`
+}
+
+func (m *strictMoney) UnmarshalJSON(data []byte) error {
+	var raw map[string]any
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return fmt.Errorf("money: %w", err)
+	}
+	m.Amount = fmt.Sprint(raw["amount"])
+	return nil
+}
+
+type strictOrder struct {
+	Meta *struct {
+		Note string `json:"note"`
+	} `json:"meta,omitempty"`
+	Price   strictMoney   `json:"price"`
+	Name    string        `json:"name"`
+	Address strictAddress `json:"address"`
+	Pet     Problem       `json:"pet"` // a type with a schema of its own
+	ID      int           `uri:"id"`
+}
+
+// strictApp registers POST /orders/:id with a strict body, and a lenient route with the same types.
+func strictApp() *fiber.App {
+	app := fiber.New(fiber.Config{ErrorHandler: ProblemErrorHandler})
+	echo := func(_ fiber.Ctx, req *strictOrder) (*strictOrder, error) { return req, nil }
+	Typed(app, fiber.MethodPost, "/orders/:id", echo, WithStrictBody())
+	Typed(app, fiber.MethodPost, "/lenient/:id", echo)
+	return app
+}
+
+func strictPost(target, contentType, body string) *http.Request {
+	req := httptest.NewRequest(fiber.MethodPost, target, strings.NewReader(body))
+	req.Header.Set(fiber.HeaderContentType, contentType)
+	return req
+}
+
+func Test_OpenAPI_TypedStrictBodyRejectsUnknownFields(t *testing.T) {
+	t.Parallel()
+	app := strictApp()
+	for _, tc := range []struct {
+		name, target, contentType, body, want string
+		status                                int
+	}{
+		{name: "known fields", target: "/orders/7", contentType: fiber.MIMEApplicationJSON, body: `{"name":"a","address":{"street":"b"}}`, status: fiber.StatusOK},
+		{name: "vendor json", target: "/orders/7", contentType: "application/vnd.shop+json; charset=utf-8", body: `{"name":"a"}`, status: fiber.StatusOK},
+		{name: "own unmarshaler", target: "/orders/7", contentType: fiber.MIMEApplicationJSON, body: `{"price":{"amount":3,"extra":1}}`, status: fiber.StatusOK},
+		{name: "empty body", target: "/orders/7", contentType: fiber.MIMEApplicationJSON, status: fiber.StatusOK},
+		{
+			name: "unknown field", target: "/orders/7", contentType: fiber.MIMEApplicationJSON, body: `{"name":"a","admin":true}`, status: fiber.StatusBadRequest,
+			want: `{"title":"Bad Request","status":400,"detail":"The request failed validation.","errors":[{"field":"admin","in":"body","rule":"unknown","detail":"is not a field of the body"}]}`,
+		},
+		{name: "nested unknown field", target: "/orders/7", contentType: fiber.MIMEApplicationJSON, body: `{"address":{"zip":"1"}}`, status: fiber.StatusBadRequest},
+		{name: "parameter key", target: "/orders/7", contentType: fiber.MIMEApplicationJSON, body: `{"ID":9}`, status: fiber.StatusBadRequest},
+		{
+			name: "trailing data", target: "/orders/7", contentType: fiber.MIMEApplicationJSON, body: `{"name":"a"} {}`, status: fiber.StatusBadRequest,
+			want: `{"title":"Bad Request","status":400,"detail":"Bad request: data after the JSON body"}`,
+		},
+		{name: "malformed", target: "/orders/7", contentType: fiber.MIMEApplicationJSON, body: `{"name":`, status: fiber.StatusBadRequest},
+		{name: "form body", target: "/orders/7", contentType: fiber.MIMEApplicationForm, body: "name=a&admin=1", status: fiber.StatusUnsupportedMediaType},
+		{name: "lenient route", target: "/lenient/7", contentType: fiber.MIMEApplicationJSON, body: `{"name":"a","admin":true,"ID":9}`, status: fiber.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			body := apptest.Body(t, apptest.Expect(t, app, strictPost(tc.target, tc.contentType, tc.body), tc.status))
+			if tc.want != "" {
+				require.JSONEq(t, tc.want, body)
+			}
+		})
+	}
+	var order struct {
+		Address strictAddress `json:"address"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(apptest.Body(t, apptest.Expect(t, app,
+		strictPost("/orders/7", fiber.MIMEApplicationJSON, `{"name":"a","address":{"street":"b"}}`), fiber.StatusOK))), &order))
+	require.Equal(t, "b", order.Address.Street)
+}
+
+func Test_OpenAPI_TypedStrictBodyDocumentsAdditionalPropertiesFalse(t *testing.T) {
+	t.Parallel()
+	spec := modelSpec(t, strictApp())
+	schemas := modelSchemas(t, spec)
+	strictBody := contentSchema(t, requireMap(t, modelOperation(t, spec, "/orders/{id}", "post")["requestBody"]))
+	require.Equal(t, componentRef("strictOrder_request_strict"), strictBody)
+	order := requireMap(t, schemas["strictOrder_request_strict"])
+	require.Equal(t, false, order["additionalProperties"])
+	props := requireMap(t, order["properties"])
+	require.Equal(t, componentRef("strictAddress_strict"), props["address"])
+	require.Equal(t, false, requireMap(t, schemas["strictAddress_strict"])["additionalProperties"])
+	meta := requireMap(t, props["meta"])
+	require.Contains(t, fmt.Sprint(meta), "additionalProperties:false", "an anonymous struct is strict too")
+	require.Equal(t, componentRef("strictMoney"), props["price"], "a type that decodes itself is not strict")
+	require.Equal(t, componentRef("Problem"), props["pet"], "a type with a schema of its own is not strict")
+	require.Equal(t, true, requireMap(t, schemas["Problem"])["additionalProperties"])
+
+	// The same types elsewhere are not strict.
+	require.Equal(t, componentRef("strictOrder_request"), contentSchema(t, requireMap(t, modelOperation(t, spec, "/lenient/{id}", "post")["requestBody"])))
+	require.NotContains(t, requireMap(t, schemas["strictOrder_request"]), "additionalProperties")
+	require.Equal(t, componentRef("strictOrder"), contentSchema(t, rfResp(t, spec, "/orders/{id}", "post", "200")))
+	require.NotContains(t, requireMap(t, schemas["strictAddress"]), "additionalProperties")
+
+	responses := chainResponses(t, modelOperation(t, spec, "/orders/{id}", "post"))
+	require.Contains(t, responses, "400", "without a validator")
+	require.Contains(t, responses, "415")
+	require.NotContains(t, chainResponses(t, modelOperation(t, spec, "/lenient/{id}", "post")), "415")
+}
+
+func Test_OpenAPI_TypedStrictBodyNeedsAJSONBody(t *testing.T) {
+	t.Parallel()
+	empty := func(_ fiber.Ctx, _ *Empty) (*Empty, error) { return &Empty{}, nil }
+	search := func(_ fiber.Ctx, _ *searchRequest) (*Empty, error) { return &Empty{}, nil }
+	form := func(_ fiber.Ctx, _ *validatedForm) (*Empty, error) { return &Empty{}, nil }
+	body := func(_ fiber.Ctx, _ *plainBody) (*Empty, error) { return &Empty{}, nil }
+	require.PanicsWithValue(t, "openapi: WithStrictBody needs a route with a JSON body, which GET /a has not",
+		func() { Typed(fiber.New(), fiber.MethodGet, "/a", body, WithStrictBody()) })
+	require.PanicsWithValue(t, "openapi: WithStrictBody needs a route with a JSON body, which POST /b has not",
+		func() { Typed(fiber.New(), fiber.MethodPost, "/b", search, WithStrictBody()) })
+	require.PanicsWithValue(t, "openapi: WithStrictBody needs a route with a JSON body, which POST /c has not",
+		func() { Typed(fiber.New(), fiber.MethodPost, "/c", form, WithStrictBody()) })
+	require.Panics(t, func() { Typed(fiber.New(), fiber.MethodPost, "/d", empty, WithStrictBody()) })
+}
+
+func Test_OpenAPI_TypedStrictBodyStillBindsParameters(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	Typed(app, fiber.MethodPost, "/users/:id", func(_ fiber.Ctx, req *userRequest) (*userResponse, error) {
+		return &userResponse{Echo: fmt.Sprint(req.ID, req.Q, req.Name)}, nil
+	}, WithStrictBody())
+	resp := apptest.Expect(t, app, strictPost("/users/7?q=x", fiber.MIMEApplicationJSON, `{"name":"ann"}`), fiber.StatusOK)
+	require.JSONEq(t, `{"echo":"7xann"}`, apptest.Body(t, resp))
+}
+
+func Test_OpenAPI_TypedStrictBodyIsDocumentedAsJSON(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	Typed(app, fiber.MethodPost, "/users", func(_ fiber.Ctx, _ *plainBody) (*Empty, error) { return &Empty{}, nil }, WithStrictBody())
+	body := requireMap(t, modelOperation(t, modelSpec(t, app, Config{DefaultConsumes: fiber.MIMEApplicationXML}), "/users", "post")["requestBody"])
+	require.Equal(t, []string{fiber.MIMEApplicationJSON}, rfKeys(requireMap(t, body["content"])), "whatever DefaultConsumes says")
+	require.Equal(t, componentRef("plainBody_strict"), contentSchema(t, body))
+}
+
+type strictSearch struct {
+	Filter map[string]string `query:"filter"`
+	Q      string            `query:"q"`
+	IDs    []int             `query:"ids"`
+	validatedPaging
+}
+
+// recursiveQuery has a query field of a type that holds itself.
+type recursiveQuery struct {
+	Nodes recursiveNodes `query:"nodes"`
+}
+
+// Test_OpenAPI_BracketKeyMatchesTheBinder runs each key through the query binder, which files a value under the key
+// as it reads it, and through bracketKey.
+func Test_OpenAPI_BracketKeyMatchesTheBinder(t *testing.T) {
+	t.Parallel()
+	for _, key := range []string{"page", "ids[]", "pa[]ge", "filter[name]", "a[b][c]", "a[]b[]", "limit[", "limit]", "a]b[", "q[a", "[]", "x[[y]]"} {
+		t.Run(key, func(t *testing.T) {
+			t.Parallel()
+			var req fasthttp.Request
+			req.URI().QueryArgs().Add(key, "1")
+			out := map[string][]string{}
+			err := (&binder.QueryBinding{}).Bind(&req, &out)
+			got, ok := bracketKey(key)
+			require.Equal(t, err == nil, ok)
+			if ok {
+				require.Equal(t, map[string][]string{got: {"1"}}, out)
+			}
+		})
+	}
+}
+
+func Test_OpenAPI_TypedStrictRejectsUnknownQueryParameters(t *testing.T) {
+	t.Parallel()
+	app := fiber.New(fiber.Config{ErrorHandler: ProblemErrorHandler})
+	Typed(app, fiber.MethodGet, "/search", func(_ fiber.Ctx, req *strictSearch) (*userResponse, error) {
+		return &userResponse{Echo: fmt.Sprint(req.Q, req.Limit, req.IDs)}, nil
+	}, WithStrict())
+	Typed(app, fiber.MethodGet, "/lenient", func(_ fiber.Ctx, _ *strictSearch) (*Empty, error) { return &Empty{}, nil })
+	Typed(app, fiber.MethodPost, "/users/:id", func(_ fiber.Ctx, _ *userRequest) (*Empty, error) { return &Empty{}, nil }, WithStrict())
+
+	for _, tc := range []struct {
+		name, target, want string
+		status             int
+	}{
+		{name: "declared", target: "/search?q=a&limit=5&ids=1&ids=2", status: fiber.StatusOK, want: `{"echo":"a5 [1 2]"}`},
+		{name: "case-insensitive", target: "/search?Q=a&LIMIT=5", status: fiber.StatusOK, want: `{"echo":"a5 []"}`},
+		{name: "brackets and dots", target: "/search?ids[]=1&filter[name]=x&filter.kind=y", status: fiber.StatusOK},
+		{
+			name: "unknown", target: "/search?q=a&admin=1&debug&admin=2", status: fiber.StatusBadRequest,
+			want: `{"title":"Bad Request","status":400,"detail":"The request failed validation.","errors":[
+				{"field":"admin","in":"query","rule":"unknown","detail":"is not a parameter of the route"},
+				{"field":"debug","in":"query","rule":"unknown","detail":"is not a parameter of the route"}]}`,
+		},
+		{name: "lenient route", target: "/lenient?admin=1", status: fiber.StatusNoContent},
+		{
+			name: "suffix a field cannot bind", target: "/search?q.typo=x&q[k]=y&ids[0]=1", status: fiber.StatusBadRequest,
+			want: `{"title":"Bad Request","status":400,"detail":"The request failed validation.","errors":[
+				{"field":"q.typo","in":"query","rule":"unknown","detail":"is not a parameter of the route"},
+				{"field":"q[k]","in":"query","rule":"unknown","detail":"is not a parameter of the route"},
+				{"field":"ids[0]","in":"query","rule":"unknown","detail":"is not a parameter of the route"}]}`,
+		},
+		// The binder drops an empty pair of brackets, so limit[] is limit, a scalar too.
+		{name: "empty brackets on a scalar", target: "/search?limit[]=7", status: fiber.StatusOK, want: `{"echo":"7 []"}`},
+		{
+			name: "unmatched brackets", target: "/search?limit%5B=7&limit%5D=8&q[a=1", status: fiber.StatusBadRequest,
+			want: `{"title":"Bad Request","status":400,"detail":"The request failed validation.","errors":[
+				{"field":"limit[","in":"query","rule":"unknown","detail":"is not a parameter of the route"},
+				{"field":"limit]","in":"query","rule":"unknown","detail":"is not a parameter of the route"},
+				{"field":"q[a","in":"query","rule":"unknown","detail":"is not a parameter of the route"}]}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			body := apptest.Body(t, apptest.Expect(t, app, tc.target, tc.status))
+			if tc.want != "" {
+				require.JSONEq(t, tc.want, body)
+			}
+		})
+	}
+	// With a JSON body, WithStrict also makes the body strict.
+	apptest.Expect(t, app, strictPost("/users/1?q=x", fiber.MIMEApplicationJSON, `{"name":"a"}`), fiber.StatusNoContent)
+	apptest.Expect(t, app, strictPost("/users/1", fiber.MIMEApplicationJSON, `{"name":"a","admin":true}`), fiber.StatusBadRequest)
+	apptest.Expect(t, app, strictPost("/users/1?admin=1", fiber.MIMEApplicationJSON, `{"name":"a"}`), fiber.StatusBadRequest)
+
+	apptest.Bounded(t, boundedTimeout, "a strict route with a query field that holds itself", func() {
+		Typed(app, fiber.MethodGet, "/nodes", func(_ fiber.Ctx, _ *recursiveQuery) (*Empty, error) { return &Empty{}, nil }, WithStrict())
+	})
+	apptest.Expect(t, app, "/nodes?nodes=1", fiber.StatusNoContent)
+	apptest.Expect(t, app, "/nodes?nodes.x=1", fiber.StatusBadRequest)
+
+	var captured error
+	plain := fiber.New(fiber.Config{ErrorHandler: func(c fiber.Ctx, err error) error {
+		captured = err
+		return fiber.DefaultErrorHandler(c, err)
+	}})
+	Typed(plain, fiber.MethodGet, "/", func(_ fiber.Ctx, _ *searchRequest) (*Empty, error) { return &Empty{}, nil }, WithStrict())
+	apptest.ExpectBody(t, plain, "/?x=1&y=2", fiber.StatusBadRequest, `Bad request: unknown query parameter "x", "y"`)
+	_, ok := errors.AsType[*ValidationError](captured)
+	require.True(t, ok)
+}
+
+func Test_OpenAPI_TypedStrictDocumentsTheBadRequest(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	Typed(app, fiber.MethodGet, "/search", func(_ fiber.Ctx, _ *strictSearch) (*Empty, error) { return &Empty{}, nil }, WithStrict())
+	Typed(app, fiber.MethodPost, "/users/:id", func(_ fiber.Ctx, _ *userRequest) (*Empty, error) { return &Empty{}, nil }, WithStrict())
+	spec := modelSpec(t, app)
+	search := chainResponses(t, modelOperation(t, spec, "/search", "get"))
+	require.Contains(t, search, "400")
+	require.NotContains(t, search, "415", "a route without a body does not check its media type")
+	post := modelOperation(t, spec, "/users/{id}", "post")
+	require.Contains(t, chainResponses(t, post), "415")
+	require.Equal(t, componentRef("userRequest_request_strict"), contentSchema(t, requireMap(t, post["requestBody"])))
+}
+
+// upserted picks 201 for a created user and the default status for an existing one.
+type upserted struct {
+	Name    string `json:"name"`
+	created bool
+	status  int
+}
+
+func (u *upserted) StatusCode() int {
+	switch {
+	case u.status != 0:
+		return u.status
+	case u.created:
+		return fiber.StatusCreated
+	default:
+		return 0
+	}
+}
+
+func Test_OpenAPI_TypedPicksTheStatusPerRequest(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	Typed(app, fiber.MethodPut, "/users", func(c fiber.Ctx, _ *Empty) (*upserted, error) {
+		switch c.Query("case") {
+		case "created":
+			return &upserted{Name: "new", created: true}, nil
+		case "unchanged":
+			return &upserted{status: fiber.StatusNotModified}, nil
+		case "invalid":
+			return &upserted{status: 42}, nil
+		case "nil":
+			return nil, nil //nolint:nilnil // a nil response is the case under test
+		default:
+			return &upserted{Name: "old"}, nil
+		}
+	}, WithStatus(fiber.StatusOK, fiber.StatusCreated, fiber.StatusNotModified))
+	apptest.ExpectBody(t, app, apptest.Req(fiber.MethodPut, "/users"), fiber.StatusOK, `{"name":"old"}`)
+	apptest.ExpectBody(t, app, apptest.Req(fiber.MethodPut, "/users?case=created"), fiber.StatusCreated, `{"name":"new"}`)
+	apptest.ExpectBody(t, app, apptest.Req(fiber.MethodPut, "/users?case=unchanged"), fiber.StatusNotModified, "")
+	apptest.ExpectBody(t, app, apptest.Req(fiber.MethodPut, "/users?case=nil"), fiber.StatusOK, "")
+	resp := apptest.Expect(t, app, apptest.Req(fiber.MethodPut, "/users?case=invalid"), fiber.StatusInternalServerError)
+	require.Contains(t, apptest.Body(t, resp), "openapi: *openapi.upserted.StatusCode returned 42, which is no HTTP status")
+
+	responses := chainResponses(t, modelOperation(t, modelSpec(t, app), "/users", "put"))
+	require.ElementsMatch(t, []string{"200", "201", "304"}, rfKeys(responses))
+	require.Equal(t, componentRef("upserted"), contentSchema(t, requireMap(t, responses["201"])))
+	require.NotContains(t, requireMap(t, responses["304"]), "content", "a status without a body")
+}
+
+func Test_OpenAPI_TypedStatusesOfAnEmptyResponse(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	Typed(app, fiber.MethodPost, "/jobs", func(_ fiber.Ctx, _ *Empty) (*Empty, error) { return &Empty{}, nil },
+		WithStatus(fiber.StatusAccepted, fiber.StatusNoContent))
+	apptest.ExpectBody(t, app, apptest.Req(fiber.MethodPost, "/jobs"), fiber.StatusAccepted, "")
+	require.ElementsMatch(t, []string{"202", "204"}, rfKeys(chainResponses(t, modelOperation(t, modelSpec(t, app), "/jobs", "post"))))
+}
+
+func Test_OpenAPI_TypedRejectsInvalidStatuses(t *testing.T) {
+	t.Parallel()
+	ok := func(_ fiber.Ctx, _ *Empty) (*Empty, error) { return &Empty{}, nil }
+	require.PanicsWithValue(t, "openapi: WithStatus needs statuses from 100 to 599, got 600 for GET /a",
+		func() { Typed(fiber.New(), fiber.MethodGet, "/a", ok, WithStatus(fiber.StatusOK, 600)) })
+	require.PanicsWithValue(t, "openapi: WithStatus needs statuses from 100 to 599, got 0 for GET /b",
+		func() { Typed(fiber.New(), fiber.MethodGet, "/b", ok, WithStatus()) })
+}
+
+type nestedMeta struct {
+	Note string `json:"note"`
+	ID   int    `query:"id"`
+}
+
+type nestedBody struct {
+	Items []nestedMeta `json:"items"`
+	Meta  nestedMeta   `json:"meta"`
+	ID    int          `query:"id"`
+}
+
+func Test_OpenAPI_TypedKeepsParameterFieldsOutOfNestedBodies(t *testing.T) {
+	t.Parallel()
+	for _, strict := range []bool{false, true} {
+		app := fiber.New()
+		var options []TypedOption
+		if strict {
+			options = append(options, WithStrictBody())
+		}
+		Typed(app, fiber.MethodPost, "/", func(_ fiber.Ctx, req *nestedBody) (*userResponse, error) {
+			return &userResponse{Echo: fmt.Sprintf("%d %d %s %d %s %d", req.ID, req.Meta.ID, req.Meta.Note, len(req.Items), req.Items[0].Note, req.Items[0].ID)}, nil
+		}, options...)
+		resp := apptest.Expect(t, app, rfJSONPost("/?id=3", `{"meta":{"note":"x"},"items":[{"note":"y"}]}`), fiber.StatusOK)
+		require.JSONEq(t, `{"echo":"3 0 x 1 y 0"}`, apptest.Body(t, resp), "strict=%v", strict)
+		smuggled := rfJSONPost("/?id=3", `{"meta":{"note":"x","id":7},"items":[{"note":"y","id":8}]}`)
+		if strict {
+			apptest.Expect(t, app, smuggled, fiber.StatusBadRequest)
+		} else {
+			require.JSONEq(t, `{"echo":"3 0 x 1 y 0"}`, apptest.Body(t, apptest.Expect(t, app, smuggled, fiber.StatusOK)), "the nested id is not bound")
+		}
+	}
+}
+
+// recursiveNodes is a container type that holds itself.
+type recursiveNodes []recursiveNodes
+
+type recursiveBody struct {
+	Nodes recursiveNodes `json:"nodes"`
+}
+
+// csvTags is a named slice that decodes itself from "a,b", and whose elements have a query-only field.
+type csvTags []csvTag
+
+type csvTag struct {
+	Name string `json:"name"`
+	Page int    `query:"page"`
+}
+
+func (t *csvTags) UnmarshalJSON(data []byte) error {
+	var raw string
+	if err := json.Unmarshal(data, &raw); err != nil {
+		var tags []csvTag
+		if err := json.Unmarshal(data, &tags); err != nil { //nolint:musttag // Page is a query parameter, untagged for JSON on purpose
+			return fmt.Errorf("csv tags: %w", err)
+		}
+		*t = tags
+		return nil
+	}
+	for name := range strings.SplitSeq(raw, ",") {
+		*t = append(*t, csvTag{Name: name, Page: 9}) // a query-only field the decoder sets
+	}
+	return nil
+}
+
+type csvBody struct {
+	Tags csvTags `json:"tags"`
+}
+
+// cyclicNode reaches itself, with a query-only field at every level.
+type cyclicNode struct {
+	Next *cyclicNode `json:"next"`
+	Name string      `json:"name"`
+	Page int         `query:"page"`
+}
+
+type cyclicBody struct {
+	Root cyclicNode `json:"root"`
+}
+
+func Test_OpenAPI_TypedNestedBodiesOfEveryShape(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	apptest.Bounded(t, boundedTimeout, "registering a container that holds itself", func() {
+		Typed(app, fiber.MethodPost, "/nodes", func(_ fiber.Ctx, req *recursiveBody) (*userResponse, error) {
+			return &userResponse{Echo: fmt.Sprint(len(req.Nodes), len(req.Nodes[0]))}, nil
+		})
+	})
+	require.JSONEq(t, `{"echo":"1 2"}`, apptest.Body(t, apptest.Expect(t, app, rfJSONPost("/nodes", `{"nodes":[[[],[]]]}`), fiber.StatusOK)))
+
+	Typed(app, fiber.MethodPost, "/tags", func(_ fiber.Ctx, req *csvBody) (*userResponse, error) {
+		return &userResponse{Echo: fmt.Sprintf("%d %s %d", len(req.Tags), req.Tags[0].Name, req.Tags[0].Page)}, nil
+	})
+	require.JSONEq(t, `{"echo":"2 a 0"}`, apptest.Body(t, apptest.Expect(t, app, rfJSONPost("/tags", `{"tags":"a,b"}`), fiber.StatusOK)),
+		"the named slice keeps its own decoder, and the query-only field it set is cleared")
+	require.JSONEq(t, `{"echo":"1 a 0"}`, apptest.Body(t, apptest.Expect(t, app, rfJSONPost("/tags", `{"tags":[{"name":"a","page":5}]}`), fiber.StatusOK)))
+
+	Typed(app, fiber.MethodPost, "/cycle", func(_ fiber.Ctx, req *cyclicBody) (*userResponse, error) {
+		return &userResponse{Echo: fmt.Sprintf("%s %d %s %d %d", req.Root.Name, req.Root.Page, req.Root.Next.Name, req.Root.Next.Page, req.Root.Next.Next.Page)}, nil
+	})
+	body := `{"root":{"name":"a","page":1,"next":{"name":"b","page":2,"next":{"page":3}}}}`
+	require.JSONEq(t, `{"echo":"a 0 b 0 0"}`, apptest.Body(t, apptest.Expect(t, app, rfJSONPost("/cycle", body), fiber.StatusOK)),
+		"a query-only field is not bound from the body at any depth of a recursive type")
+}
+
+// wideLevel0 is the deepest level of the type Test_OpenAPI_TypedAnalysesEachNestedTypeOnce builds.
+type wideLevel0 struct {
+	Page int `query:"page"`
+}
+
+func Test_OpenAPI_TypedAnalysesEachNestedTypeOnce(t *testing.T) {
+	t.Parallel()
+	// Built with reflect: 12 levels, each holding the level below twice, so 4096 paths reach the deepest level.
+	level := reflect.TypeFor[wideLevel0]()
+	for i := range 12 {
+		level = reflect.StructOf([]reflect.StructField{
+			{Name: "A", Type: reflect.PointerTo(level), Tag: reflect.StructTag(fmt.Sprintf(`json:"a%d"`, i))},
+			{Name: "B", Type: reflect.PointerTo(level), Tag: reflect.StructTag(fmt.Sprintf(`json:"b%d"`, i))},
+		})
+	}
+	var b *bodyTypes
+	var changed bool
+	apptest.Bounded(t, boundedTimeout, "rebuilding a type with many paths", func() {
+		b = newBodyTypes()
+		_, changed = b.rebuild(level)
+	})
+	require.True(t, changed)
+	require.Equal(t, 13+12, len(b.done), "each of the 13 structs and 12 pointers is analyzed once") //nolint:testifylint // len, so a failure does not print the types
+
+	// The same shape over a recursive leaf: the leaf is kept and cleared, and the levels above it are still analyzed
+	// once each, not once per path.
+	level = reflect.TypeFor[cyclicNode]()
+	for i := range 12 {
+		level = reflect.StructOf([]reflect.StructField{
+			{Name: "A", Type: reflect.PointerTo(level), Tag: reflect.StructTag(fmt.Sprintf(`json:"a%d"`, i))},
+			{Name: "B", Type: reflect.PointerTo(level), Tag: reflect.StructTag(fmt.Sprintf(`json:"b%d"`, i))},
+		})
+	}
+	apptest.Bounded(t, boundedTimeout, "rebuilding a type with many paths to a recursive leaf", func() {
+		b = newBodyTypes()
+		_, changed = b.rebuild(level)
+	})
+	require.False(t, changed, "nothing above the recursive leaf needs rebuilding")
+	require.True(t, b.paramOnly.marked[reflect.TypeFor[*cyclicNode]()], "the recursive leaf, reached through its pointer, is cleared after decoding")
+	require.Equal(t, 12+12, len(b.done), "each of the 12 levels and 12 pointers is analyzed once") //nolint:testifylint // len, so a failure does not print the types
+}
+
+// embeddedHidden embeds an unexported struct, so it cannot be rebuilt, and has a query-only field.
+type embeddedHidden struct {
+	hiddenPart
+	Name string `json:"name"`
+	Page int    `query:"page"`
+}
+
+type hiddenPart struct {
+	Note string `json:"note"`
+}
+
+type hiddenBody struct {
+	Inner embeddedHidden `json:"inner"`
+}
+
+// hiddenQueryPart is an unexported embed whose promoted Limit is query-only, beside a promoted body field.
+type hiddenQueryPart struct {
+	Note  string `json:"note"`
+	Limit int    `query:"limit"`
+}
+
+type embedsHiddenQuery struct {
+	Name string `json:"name"`
+	hiddenQueryPart
+}
+
+type hiddenQueryBody struct {
+	Inner embedsHiddenQuery `json:"inner"`
+}
+
+// namesHiddenQuery embeds hiddenQueryPart under a json name, which encoding/json decodes as a nested object.
+type namesHiddenQuery struct {
+	hiddenQueryPart `json:"part"`
+}
+
+type namedHiddenQueryBody struct {
+	Inner namesHiddenQuery `json:"inner"`
+}
+
+func Test_OpenAPI_TypedClearsFieldsPromotedFromUnexportedEmbeds(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	Typed(app, fiber.MethodPost, "/nested", func(_ fiber.Ctx, req *hiddenQueryBody) (*userResponse, error) {
+		return &userResponse{Echo: fmt.Sprintf("%s %s %d", req.Inner.Name, req.Inner.Note, req.Inner.Limit)}, nil
+	})
+	Typed(app, fiber.MethodPost, "/top", func(_ fiber.Ctx, req *embedsHiddenQuery) (*userResponse, error) {
+		return &userResponse{Echo: fmt.Sprintf("%s %s %d", req.Name, req.Note, req.Limit)}, nil
+	})
+	require.JSONEq(t, `{"echo":"a n 0"}`, apptest.Body(t, apptest.Expect(t, app,
+		rfJSONPost("/nested", `{"inner":{"name":"a","note":"n","limit":5}}`), fiber.StatusOK)), "the body cannot set a promoted query-only field")
+	require.JSONEq(t, `{"echo":"a n 0"}`, apptest.Body(t, apptest.Expect(t, app,
+		rfJSONPost("/top", `{"name":"a","note":"n","limit":5}`), fiber.StatusOK)), "nor at the top level")
+	Typed(app, fiber.MethodPost, "/named", func(_ fiber.Ctx, req *namedHiddenQueryBody) (*userResponse, error) {
+		return &userResponse{Echo: fmt.Sprintf("%s %d", req.Inner.Note, req.Inner.Limit)}, nil
+	})
+	require.JSONEq(t, `{"echo":"n 0"}`, apptest.Body(t, apptest.Expect(t, app,
+		rfJSONPost("/named", `{"inner":{"part":{"note":"n","limit":5}}}`), fiber.StatusOK)), "nor through an embed decoded by its json name")
+}
+
+func Test_OpenAPI_TypedClearsWhatItCannotRebuild(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	echo := func(_ fiber.Ctx, req *hiddenBody) (*userResponse, error) {
+		return &userResponse{Echo: fmt.Sprintf("%s %d", req.Inner.Name, req.Inner.Page)}, nil
+	}
+	Typed(app, fiber.MethodPost, "/", echo)
+	Typed(app, fiber.MethodPost, "/strict", echo, WithStrictBody())
+	Typed(app, fiber.MethodPost, "/fresh", echo)
+	for _, path := range []string{"/", "/strict"} {
+		require.JSONEq(t, `{"echo":"a 0"}`, apptest.Body(t, apptest.Expect(t, app, rfJSONPost(path, `{"inner":{"name":"a","page":5}}`), fiber.StatusOK)), path)
+	}
+
+	// Concurrent first requests to a route no request reached yet only read what registration prepared (run with
+	// -race). The workers only send what they got: the assertions run here, on the test goroutine.
+	type result struct {
+		err  error
+		resp *http.Response
+	}
+	start, results := make(chan struct{}), make(chan result, 8)
+	for range 8 {
+		go func() {
+			<-start
+			resp, err := app.Test(rfJSONPost("/fresh", `{"inner":{"name":"a","page":5}}`))
+			results <- result{resp: resp, err: err}
+		}()
+	}
+	close(start)
+	for range 8 {
+		got := apptest.Recv(t, results, boundedTimeout, "a request")
+		require.NoError(t, got.err)
+		require.Equal(t, fiber.StatusOK, got.resp.StatusCode)
+		require.JSONEq(t, `{"echo":"a 0"}`, apptest.Body(t, got.resp))
+	}
+}
+
+// legacyUser accepts the legacy key full_name for name; its UnmarshalJSON also sets the query-only Role.
+type legacyUser struct {
+	Name string `json:"name"`
+	Role string `query:"role"`
+}
+
+func (u *legacyUser) UnmarshalJSON(data []byte) error {
+	var raw map[string]string
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return fmt.Errorf("legacy user: %w", err)
+	}
+	u.Name, u.Role = raw["name"], "from-body"
+	if u.Name == "" {
+		u.Name = raw["full_name"]
+	}
+	return nil
+}
+
+func Test_OpenAPI_TypedHonorsTheRequestsOwnUnmarshalJSON(t *testing.T) {
+	t.Parallel()
+	for _, strict := range []bool{false, true} {
+		app := fiber.New()
+		var options []TypedOption
+		if strict {
+			options = append(options, WithStrictBody())
+		}
+		Typed(app, fiber.MethodPost, "/", func(_ fiber.Ctx, req *legacyUser) (*userResponse, error) {
+			return &userResponse{Echo: req.Name + "|" + req.Role}, nil
+		}, options...)
+		require.JSONEq(t, `{"echo":"ann|admin"}`, apptest.Body(t, apptest.Expect(t, app, rfJSONPost("/?role=admin", `{"full_name":"ann"}`), fiber.StatusOK)),
+			"strict=%v: the legacy key is the type's own, and the query-only field stays the query's", strict)
+		require.JSONEq(t, `{"echo":"ann|"}`, apptest.Body(t, apptest.Expect(t, app, rfJSONPost("/", `{"full_name":"ann"}`), fiber.StatusOK)))
+	}
+}
+
+func Test_OpenAPI_TypedLeavesNoRouteBehindAPanic(t *testing.T) {
+	t.Parallel()
+	ok := func(_ fiber.Ctx, _ *plainBody) (*Empty, error) { return &Empty{}, nil }
+	stream := func(_ fiber.Ctx, _ *Empty, _ *SSESender) error { return nil }
+	for name, register := range map[string]func(app *fiber.App){
+		"errors":   func(app *fiber.App) { Typed(app, fiber.MethodPost, "/", ok, WithErrors(302)) },
+		"status":   func(app *fiber.App) { Typed(app, fiber.MethodPost, "/", ok, WithStatus(600)) },
+		"produces": func(app *fiber.App) { Typed(app, fiber.MethodPost, "/", ok, WithProduces("text/html")) },
+		"transform": func(app *fiber.App) {
+			Typed(app, fiber.MethodPost, "/", ok, WithRequestTransform(func(fiber.Ctx, *Empty) error { return nil }))
+		},
+		"strict body": func(app *fiber.App) { Typed(app, fiber.MethodGet, "/", ok, WithStrictBody()) },
+		"schema form": func(app *fiber.App) {
+			Typed(app, fiber.MethodPost, "/", func(_ fiber.Ctx, _ *validatedForm) (*Empty, error) { return &Empty{}, nil }, WithSchemaValidation())
+		},
+		"sse errors": func(app *fiber.App) {
+			TypedSSE(app, "/", map[string]any{"tick": orderStatus{}}, stream, WithErrors(302))
+		},
+		"sse status": func(app *fiber.App) {
+			TypedSSE(app, "/", map[string]any{"tick": orderStatus{}}, stream, WithStatus(201))
+		},
+		"sse no events": func(app *fiber.App) { TypedSSE(app, "/", map[string]any{}, stream) },
+		"sse errors from": func(app *fiber.App) {
+			TypedSSE(app, "/", map[string]any{"tick": orderStatus{}}, stream, WithErrorsFrom(nil))
+		},
+	} {
+		app := fiber.New()
+		require.Panics(t, func() { register(app) }, name)
+		require.Empty(t, app.GetRoutes(), name)
+	}
+}
+
+func Test_OpenAPI_TypedDoesNotNegotiateABodylessOnlyStatus(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	Typed(app, fiber.MethodDelete, "/", func(_ fiber.Ctx, _ *Empty) (*negotiatedPet, error) { return &negotiatedPet{}, nil },
+		WithStatus(fiber.StatusNoContent), WithProduces(fiber.MIMEApplicationJSON, fiber.MIMEApplicationXML))
+	Typed(app, fiber.MethodPut, "/", func(_ fiber.Ctx, _ *Empty) (*upserted, error) { return &upserted{}, nil },
+		WithStatus(fiber.StatusNoContent), WithProduces(fiber.MIMEApplicationJSON, fiber.MIMEApplicationXML))
+	apptest.Expect(t, app, apptest.Req(fiber.MethodDelete, "/", apptest.WithHeader(fiber.HeaderAccept, "text/html")), fiber.StatusNoContent)
+	apptest.Expect(t, app, apptest.Req(fiber.MethodPut, "/", apptest.WithHeader(fiber.HeaderAccept, "text/html")), fiber.StatusNotAcceptable) // a StatusCoder may pick a status with a body
+	// Without a StatusCoder the first status is the only one answered, so a later status with a body changes nothing.
+	Typed(app, fiber.MethodPatch, "/", func(_ fiber.Ctx, _ *Empty) (*negotiatedPet, error) { return &negotiatedPet{}, nil },
+		WithStatus(fiber.StatusNoContent, fiber.StatusOK), WithProduces(fiber.MIMEApplicationJSON, fiber.MIMEApplicationXML))
+	apptest.Expect(t, app, apptest.Req(fiber.MethodPatch, "/", apptest.WithHeader(fiber.HeaderAccept, "text/html")), fiber.StatusNoContent)
+}
+
+func Test_OpenAPI_TypedNormalizesTheMethod(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	Typed(app, "get", "/users", func(_ fiber.Ctx, _ *plainBody) (*Empty, error) { return &Empty{}, nil })
+	apptest.Expect(t, app, "/users", fiber.StatusNoContent)
+	require.NotContains(t, modelOperation(t, modelSpec(t, app), "/users", "get"), "requestBody", "a GET has no body, however it is spelled")
+}
+
+type orderStatus struct {
+	State string `json:"state"`
+}
+
+type orderShipment struct {
+	Carrier string `json:"carrier"`
+}
+
+type orderRef struct {
+	Since string `query:"since"`
+	ID    int    `uri:"id"`
+}
+
+// sseApp registers GET /orders/:id/events, which sends a status, a shipment by pointer and a plain string, and
+// stores in sendErr what sending an unregistered type returned.
+func sseApp(t *testing.T, sendErr *error) *fiber.App { //nolint:gocritic // ptrToRefParam: the stream writes the error back
+	t.Helper()
+	app := fiber.New(fiber.Config{StructValidator: fixedValidator{err: nil}, ErrorHandler: ProblemErrorHandler})
+	TypedSSE(app, "/orders/:id/events", map[string]any{
+		"status":  orderStatus{},
+		"shipped": &orderShipment{},
+		"note":    "",
+	}, func(_ fiber.Ctx, req *orderRef, send *SSESender) error {
+		if req.ID == 0 {
+			return errors.New("unbound")
+		}
+		*sendErr = send.Send(42)
+		if err := send.Send(orderStatus{State: "packed"}); err != nil {
+			return err
+		}
+		if err := send.SendWithID("7", &orderShipment{Carrier: "post"}); err != nil {
+			return err
+		}
+		return send.Send("since " + req.Since + " " + send.Stream().LastEventID())
+	}, WithSSEConfig(sse.Config{DisableHeartbeat: true}), WithStrict())
+	return app
+}
+
+func Test_OpenAPI_TypedSSESendsEventsNamedByType(t *testing.T) {
+	t.Parallel()
+	var sendErr error
+	app := sseApp(t, &sendErr)
+	req := apptest.Req(fiber.MethodGet, "/orders/3/events?since=today", apptest.WithHeader(fiber.HeaderLastEventID, "6"))
+	resp := apptest.ExpectBody(t, app, req, fiber.StatusOK, ":\n\n"+
+		"event: status\ndata: {\"state\":\"packed\"}\n\n"+
+		"id: 7\nevent: shipped\ndata: {\"carrier\":\"post\"}\n\n"+
+		"event: note\ndata: since today 6\n\n")
+	require.Equal(t, fiber.MIMETextEventStream, resp.Header.Get(fiber.HeaderContentType))
+	require.ErrorIs(t, sendErr, ErrUnknownEvent)
+	require.ErrorContains(t, sendErr, "int")
+	require.ErrorIs(t, (&SSESender{}).Send(nil), ErrUnknownEvent)
+}
+
+func Test_OpenAPI_TypedSSEReadsTheRequestBeforeTheStream(t *testing.T) {
+	t.Parallel()
+	var sendErr error
+	app := sseApp(t, &sendErr)
+	resp := apptest.Expect(t, app, "/orders/3/events?admin=1", fiber.StatusBadRequest)
+	require.Equal(t, "application/problem+json", resp.Header.Get(fiber.HeaderContentType), "an answer, not a stream")
+	apptest.Expect(t, app, "/orders/x/events", fiber.StatusBadRequest)
+}
+
+func Test_OpenAPI_TypedSSEDocumentsItsEvents(t *testing.T) {
+	t.Parallel()
+	var sendErr error
+	for _, version := range []string{"3.1.0", "3.2.0"} {
+		spec := modelSpec(t, sseApp(t, &sendErr), Config{OpenAPIVersion: version})
+		op := modelOperation(t, spec, "/orders/{id}/events", "get")
+		require.Contains(t, chainParams(t, op), "path:id")
+		require.Contains(t, chainParams(t, op), "query:since")
+		require.Contains(t, chainResponses(t, op), "400", "WithStrict")
+		media := requireMap(t, requireMap(t, rfResp(t, spec, "/orders/{id}/events", "get", "200")["content"])[fiber.MIMETextEventStream])
+		var item map[string]any
+		if version == "3.2.0" {
+			item = requireMap(t, media["itemSchema"])
+		} else {
+			item = requireMap(t, requireMap(t, media["schema"])["items"])
+		}
+		variants := requireSlice(t, item["oneOf"])
+		require.Len(t, variants, 3)
+		titles := make([]any, len(variants))
+		for i, v := range variants {
+			titles[i] = requireMap(t, v)["title"]
+		}
+		require.Equal(t, []any{"note", "shipped", "status"}, titles, "sorted by name")
+		shipped := requireMap(t, requireMap(t, variants[1])["properties"])
+		require.Equal(t, map[string]any{"type": "string", "enum": []any{"shipped"}}, shipped["event"])
+		require.Equal(t, componentRef("orderShipment"), shipped["data"])
+		require.Equal(t, map[string]any{"type": "string"}, requireMap(t, requireMap(t, variants[0])["properties"])["data"])
+		require.Contains(t, modelSchemas(t, spec), "orderStatus")
+	}
+}
+
+func Test_OpenAPI_TypedSSEWithOneEvent(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	TypedSSE(app, "/ticks", map[string]any{"tick": orderStatus{}}, func(_ fiber.Ctx, _ *Empty, send *SSESender) error {
+		return send.Send(orderStatus{State: "1"})
+	}, WithSSEConfig(sse.Config{DisableHeartbeat: true}), WithErrors(fiber.StatusServiceUnavailable))
+	apptest.ExpectBody(t, app, "/ticks", fiber.StatusOK, ":\n\nevent: tick\ndata: {\"state\":\"1\"}\n\n")
+	spec := modelSpec(t, app, Config{OpenAPIVersion: "3.2.0"})
+	media := requireMap(t, requireMap(t, rfResp(t, spec, "/ticks", "get", "200")["content"])[fiber.MIMETextEventStream])
+	require.Equal(t, "tick", requireMap(t, media["itemSchema"])["title"], "one event needs no oneOf")
+	require.Contains(t, chainResponses(t, modelOperation(t, spec, "/ticks", "get")), "503")
+}
+
+func Test_OpenAPI_TypedSSERejectsWhatCannotStream(t *testing.T) {
+	t.Parallel()
+	handler := func(_ fiber.Ctx, _ *Empty, _ *SSESender) error { return nil }
+	events := map[string]any{"tick": orderStatus{}}
+	for want, register := range map[string]func(){
+		"openapi: TypedSSE needs at least one event": func() { TypedSSE(fiber.New(), "/", map[string]any{}, handler) },
+		`openapi: TypedSSE event name "" must be non-empty, without line breaks or surrounding spaces`: func() {
+			TypedSSE(fiber.New(), "/", map[string]any{"": orderStatus{}}, handler)
+		},
+		`openapi: TypedSSE event name "a\nb" must be non-empty, without line breaks or surrounding spaces`: func() {
+			TypedSSE(fiber.New(), "/", map[string]any{"a\nb": orderStatus{}}, handler)
+		},
+		"openapi: TypedSSE event tick needs a value of the type of its data": func() {
+			TypedSSE(fiber.New(), "/", map[string]any{"tick": nil}, handler)
+		},
+		"openapi: TypedSSE events a and b have the same data type openapi.orderStatus, so a sent value cannot name its event": func() {
+			TypedSSE(fiber.New(), "/", map[string]any{"a": orderStatus{}, "b": &orderStatus{}}, handler)
+		},
+		"openapi: TypedSSE takes no WithStatus, WithProduces, WithResponseTransform or WithStrictBody, which shape a response or a body": func() {
+			TypedSSE(fiber.New(), "/", events, handler, WithStatus(fiber.StatusCreated))
+		},
+	} {
+		require.PanicsWithValue(t, want, register)
+	}
+}
+
+// sseSelfPointer never reaches a value.
+type sseSelfPointer *sseSelfPointer
+
+// pointerEncoded encodes itself only through a pointer receiver.
+type pointerEncoded struct {
+	V int
+}
+
+func (*pointerEncoded) MarshalJSON() ([]byte, error) { return []byte(`"ptr"`), nil } //nolint:revive // the pointer receiver is the case under test
+
+func Test_OpenAPI_TypedSSEPointerData(t *testing.T) {
+	t.Parallel()
+	require.PanicsWithValue(t, "openapi: TypedSSE event loop has a pointer type that never reaches a value: openapi.sseSelfPointer", func() {
+		TypedSSE(fiber.New(), "/", map[string]any{"loop": sseSelfPointer(nil)}, func(_ fiber.Ctx, _ *Empty, _ *SSESender) error { return nil })
+	})
+	app := fiber.New()
+	TypedSSE(app, "/", map[string]any{"encoded": pointerEncoded{}}, func(_ fiber.Ctx, _ *Empty, send *SSESender) error {
+		value := &pointerEncoded{V: 1}
+		if err := send.Send(value); err != nil {
+			return err
+		}
+		return send.Send(&value)
+	}, WithSSEConfig(sse.Config{DisableHeartbeat: true}))
+	apptest.ExpectBody(t, app, "/", fiber.StatusOK, ":\n\nevent: encoded\ndata: \"ptr\"\n\nevent: encoded\ndata: \"ptr\"\n\n")
+}
+
+func Test_OpenAPI_TypedSSEEventsAsTheyAreSent(t *testing.T) {
+	t.Parallel()
+	require.PanicsWithValue(t, `openapi: TypedSSE event name " note" must be non-empty, without line breaks or surrounding spaces`, func() {
+		TypedSSE(fiber.New(), "/", map[string]any{" note": "", "note": orderStatus{}}, func(_ fiber.Ctx, _ *Empty, _ *SSESender) error { return nil }) //nolint:gocritic // mapKey: the spaces are the case under test
+	})
+	app := fiber.New()
+	TypedSSE(app, "/", map[string]any{"note": "", "raw": []byte(nil), "json": json.RawMessage(nil)}, func(_ fiber.Ctx, _ *Empty, send *SSESender) error {
+		note, raw, doc := "ready", []byte("hi"), json.RawMessage(`{"a":1}`)
+		notePtr := &note
+		var nilNote *string
+		if err := send.Send(&nilNote); !errors.Is(err, ErrNilEventData) {
+			return fmt.Errorf("a nil pointer at any depth sends nothing, got %w", err)
+		}
+		for _, data := range []any{&note, &notePtr, &raw, &doc} {
+			if err := send.Send(data); err != nil {
+				return err
+			}
+		}
+		return nil
+	}, WithSSEConfig(sse.Config{DisableHeartbeat: true}))
+	apptest.ExpectBody(t, app, "/", fiber.StatusOK,
+		":\n\nevent: note\ndata: ready\n\nevent: note\ndata: ready\n\nevent: raw\ndata: hi\n\nevent: json\ndata: {\"a\":1}\n\n")
+	spec := modelSpec(t, app, Config{OpenAPIVersion: "3.2.0"})
+	media := requireMap(t, requireMap(t, rfResp(t, spec, "/", "get", "200")["content"])[fiber.MIMETextEventStream])
+	data := map[string]any{}
+	for _, variant := range requireSlice(t, requireMap(t, media["itemSchema"])["oneOf"]) {
+		v := requireMap(t, variant)
+		data[v["title"].(string)] = requireMap(t, v["properties"])["data"] //nolint:errcheck,forcetypeassert // titles are strings
+	}
+	require.Equal(t, map[string]any{"type": "string"}, data["raw"], "a byte slice is sent as its text, not base64")
+	require.Equal(t, map[string]any{}, data["json"], "raw JSON is any JSON value")
+	require.Equal(t, map[string]any{"type": "string"}, data["note"])
+}
