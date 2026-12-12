@@ -1376,6 +1376,32 @@ func Test_SetValWithStruct_EmptyTagOptionFallsBackToFieldName(t *testing.T) {
 	require.Equal(t, []string{"x"}, req.Param("Field"))
 }
 
+func Test_SetValWithStruct_DashTagSkipsField(t *testing.T) {
+	t.Parallel()
+	req := AcquireRequest()
+	defer ReleaseRequest(req)
+
+	type login struct {
+		User   string `param:"user" cookie:"user" path:"user" form:"user"`
+		Secret string `param:"-" cookie:"-" path:"-" form:"-"`
+		Token  string `param:"-,omitempty" cookie:"-,omitempty" path:"-,omitempty" form:"-,omitempty"` //nolint:revive // an option must not bring an ignored field back
+	}
+	v := login{User: "john", Secret: "s3cret", Token: "t0ken"}
+
+	// A value the caller set under "-" is not one of the struct's fields
+	req.SetParam("-", "kept")
+	req.SetParamsWithStruct(v).SetCookiesWithStruct(v).SetPathParamsWithStruct(v).SetFormDataWithStruct(v)
+
+	require.Equal(t, []string{"john"}, req.Param("user"))
+	require.Equal(t, []string{"kept"}, req.Param("-"))
+	require.Equal(t, "john", req.Cookie("user"))
+	require.Empty(t, req.Cookie("-"))
+	require.Equal(t, "john", req.PathParam("user"))
+	require.Empty(t, req.PathParam("-"))
+	require.Equal(t, []string{"john"}, req.FormData("user"))
+	require.Empty(t, req.FormData("-"))
+}
+
 func Benchmark_SetValWithStruct(b *testing.B) {
 	type args = clientTestBStructArgs
 
