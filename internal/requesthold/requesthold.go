@@ -2,8 +2,9 @@
 // handler adapted for it runs.
 //
 // fasthttpadaptor builds the *http.Request out of views of the buffers of the RequestCtx (method, URL, host,
-// every header key and value, the body) and makes the RequestCtx its context. It runs the handler in a
-// goroutine, and once the handler flushes the response it returns, without waiting for the handler.
+// every header key and value, the body) and gives it a context that reads the user values of the RequestCtx and
+// answers fasthttpadaptor.RequestCtxKey with the RequestCtx until the request is hijacked. It runs the handler in
+// a goroutine, and once the handler flushes the response it returns, without waiting for the handler.
 // When the client leaves, the server closes the response stream, takes the RequestCtx back and the next
 // request overwrites its buffers while the handler still runs: its r.Header.Get, r.URL.Path, r.Host,
 // r.Method, the strings it read earlier and r.Context().Value then answer for another request. A net/http
@@ -13,12 +14,15 @@
 // closes the user values of a request when it resets it for the next one, which happens after the
 // response was written and before the buffers are reused, and the hold's Close waits for the handler.
 // A handler that returns before the adaptor does, which is nearly all of them, leaves nothing to wait for.
+// When the handler hijacks the connection, the adaptor moves the io.Closer values of the request, the hold among
+// them, to the handler's context and closes them once the handler returns. The adaptor returns on hijack,
+// so we put the hold back on the request before the server can reset it (see NewFastHTTPHandler).
 //
 // The hold covers the call of the handler. A goroutine the handler leaves running after it returned, such as the
 // one http.TimeoutHandler runs the wrapped handler in once it has answered 503, is not waited for: it reads a
 // RequestCtx that may already serve the next request, as it did before the hold.
 //
-// The handler's request does not have the RequestCtx as its context either, but a Context: the user values of the
+// The handler's request does not have the adaptor's context either, but a Context: the user values of the
 // request as they were when the handler started, then the values of c.Context(), which the caller hands over with
 // Offer together with the path values and the pattern of the route.
 package requesthold
@@ -40,7 +44,8 @@ type holdKey struct{}
 
 // hold counts the net/http handler of one request that is still running.
 type hold struct {
-	resp    *fasthttp.Response
+	// resp is the response whose stream Close ends: nil once a hijack left it unwritten, and while the hold is pooled.
+	resp    atomic.Pointer[fasthttp.Response]
 	wg      sync.WaitGroup
 	running atomic.Int32
 }
@@ -55,10 +60,11 @@ func acquire() *hold {
 var holds sync.Pool
 
 // Close ends the response stream, so that a handler blocked on a write returns, and waits for the handler.
-// fasthttp calls it when it resets the request, after it wrote the response.
+// fasthttp calls it when it resets the request, after it wrote the response, and fasthttpadaptor once the handler of
+// a hijacked request returned (see NewFastHTTPHandler).
 func (h *hold) Close() error {
-	if h.resp != nil {
-		_ = h.resp.CloseBodyStream() //nolint:errcheck // nothing to do with it: the response is done
+	if resp := h.resp.Load(); resp != nil {
+		_ = resp.CloseBodyStream() //nolint:errcheck // nothing to do with it: the response is done
 	}
 	h.wg.Wait()
 	return nil
@@ -70,7 +76,7 @@ func (h *hold) Close() error {
 // returns: the ones stored before, such as the user context adaptor.HTTPHandlerWithContext stores for the
 // handler to read, are moved behind it.
 func first(ctx *fasthttp.RequestCtx, hd *hold) {
-	hd.resp = &ctx.Response
+	hd.resp.Store(&ctx.Response)
 	ctx.SetUserValue(holdKey{}, hd)
 	var key, value any
 	ctx.VisitUserValuesAll(func(k, v any) {
@@ -92,13 +98,14 @@ func first(ctx *fasthttp.RequestCtx, hd *hold) {
 // an h that hijacked the connection ends with h (see Context.recordPanic).
 func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 	adapted := fasthttpadaptor.NewFastHTTPHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// fasthttpadaptor makes the RequestCtx the request's context.
-		ctx, ok := r.Context().(*fasthttp.RequestCtx)
+		// fasthttpadaptor answers RequestCtxKey with the RequestCtx until the request is hijacked.
+		ctx, ok := r.Context().Value(fasthttpadaptor.RequestCtxKey).(*fasthttp.RequestCtx)
 		if !ok {
 			h.ServeHTTP(w, r)
 			return
 		}
-		if hd, ok := ctx.UserValue(holdKey{}).(*hold); ok {
+		hd, held := ctx.UserValue(holdKey{}).(*hold)
+		if held {
 			hd.wg.Add(1)
 			hd.running.Add(1)
 			defer func() {
@@ -110,6 +117,7 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 		fieldname.OrderValues(fieldname.Received(&ctx.Request), r.Header)
 		hc := handOver(ctx, r)
 		hc.writer.ResponseWriter = w
+		hc.writer.hd = hd
 		defer func() { hc.recordPanic(recover()) }()
 		h.ServeHTTP(&hc.writer, r)
 	}))
@@ -122,15 +130,21 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 			first(ctx, hd)
 		}
 		defer func() {
-			// A streamed or hijacked response leaves the handler running: the hold stays until fasthttp
-			// closes it. Otherwise the handler returned before the adaptor did, or never started.
-			// A hold this call found registered belongs to an earlier adaptation of the request, whose handler
-			// may still run whatever this one answered: only the call that took the hold gives it back.
-			if registered || ctx.Response.IsBodyStream() || ctx.Hijacked() {
+			if ctx.Hijacked() && ctx.HijackNoResponse() {
+				// The adaptor moved the hold to the handler's context. Restore it before reset.
+				// A stream here belongs to an earlier handler: this one cannot hijack after
+				// flushing. No response will be sent, so unblock any writer on that stream.
+				hd.resp.Store(nil)
+				ctx.SetUserValue(holdKey{}, hd)
+				_ = ctx.Response.CloseBodyStream() //nolint:errcheck // the connection was hijacked
+				return
+			}
+			// A stream or an earlier adaptation can still have a running handler.
+			if registered || ctx.Response.IsBodyStream() {
 				return
 			}
 			ctx.RemoveUserValue(holdKey{})
-			hd.resp = nil
+			hd.resp.Store(nil)
 			holds.Put(hd)
 		}()
 		if offered {
@@ -140,37 +154,22 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 	}
 }
 
-// watchedWriter is the writer a handler adapted by NewFastHTTPHandler is given: fasthttpadaptor's, which it records a
-// hijack and a flush of. It has the optional methods of fasthttpadaptor's writer, and no Unwrap, so that the handler
-// takes the connection over through its Hijack, whether it asserts http.Hijacker or asks http.ResponseController.
+// watchedWriter records successful hijacks for panic handling. Forward the optional
+// methods directly so http.ResponseController cannot bypass Hijack through Unwrap.
 type watchedWriter struct {
 	http.ResponseWriter
-	hijacked atomic.Bool // the handler took the connection over
-	streamed atomic.Bool // the handler flushed before it took the connection over, so its response is a stream
+	hd       *hold
+	hijacked atomic.Bool
 }
 
-// tookOver reports whether the handler took the connection over before its response became a stream, which is when
-// fasthttpadaptor reads the RequestCtx for its panic with nothing to keep the server from having reused it. It is read
-// on the handler's goroutine.
-func (w *watchedWriter) tookOver() bool {
-	return w.hijacked.Load() && !w.streamed.Load()
-}
-
-// Flush flushes as fasthttpadaptor's writer does, which streams the response from the first flush on unless the
-// handler took the connection over.
+// Flush starts streaming. fasthttpadaptor rejects Hijack after Flush.
 func (w *watchedWriter) Flush() {
-	flusher, ok := w.ResponseWriter.(http.Flusher)
-	if !ok {
-		return
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
 	}
-	if !w.hijacked.Load() {
-		w.streamed.Store(true)
-	}
-	flusher.Flush()
 }
 
-// Hijack hands the connection over as fasthttpadaptor's writer does, and records that it did. A hijack that fails
-// leaves the goroutine that ran the adaptor waiting for the handler, as one that never happened does.
+// Hijack records the takeover only if the adaptor handed over the connection.
 func (w *watchedWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	hijacker, ok := w.ResponseWriter.(http.Hijacker)
 	if !ok {
@@ -178,6 +177,11 @@ func (w *watchedWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	}
 	conn, rw, err := hijacker.Hijack()
 	if err == nil {
+		// The adaptor can close the detached hold as soon as the handler returns,
+		// even before the server goroutine has seen the hijack. Leave the response alone.
+		if w.hd != nil {
+			w.hd.resp.Store(nil)
+		}
 		w.hijacked.Store(true)
 	}
 	return conn, rw, err //nolint:wrapcheck // the adaptor's own, which a handler compares with http.ErrHijacked
@@ -197,7 +201,7 @@ func (w *watchedWriter) SetWriteDeadline(deadline time.Time) error {
 // is closed by resp alone.
 func Rebind(ctx *fasthttp.RequestCtx, resp *fasthttp.Response) {
 	if hd, ok := ctx.UserValue(holdKey{}).(*hold); ok {
-		hd.resp = resp
+		hd.resp.Store(resp)
 	}
 }
 
