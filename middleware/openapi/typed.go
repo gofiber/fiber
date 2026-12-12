@@ -1526,13 +1526,23 @@ func readBody(c fiber.Ctx) ([]byte, error) {
 	resp := c.Response()
 	prior := resp.StatusCode()
 	resp.SetStatusCode(fiber.StatusOK)
-	var written []byte
-	if !resp.IsBodyStream() && len(resp.Body()) > 0 {
-		written = resp.SwapBody(nil)
+	// A body set by Send is raw, the caller's own bytes, which SwapBody drops instead of returning: it is put back
+	// with SetBodyRaw, a buffered one with SwapBody.
+	var raw, buffered []byte
+	if !resp.IsBodyStream() {
+		if written := resp.Body(); len(written) > 0 {
+			if buffered = resp.SwapBody(nil); len(buffered) == 0 {
+				raw = written
+			}
+		}
 	}
 	body := c.Body()
-	if written != nil {
-		resp.SwapBody(written)
+	switch {
+	case raw != nil:
+		resp.SetBodyRaw(raw)
+	case len(buffered) > 0:
+		resp.SwapBody(buffered)
+	default:
 	}
 	switch status := resp.StatusCode(); status {
 	case fiber.StatusUnsupportedMediaType, fiber.StatusNotImplemented, fiber.StatusRequestEntityTooLarge:

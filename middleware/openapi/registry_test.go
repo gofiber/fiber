@@ -1231,6 +1231,10 @@ func Test_containsCycle(t *testing.T) {
 	shortSelf := make([]any, 2)
 	shortSelf[0] = shortSelf[:1]
 	require.True(t, containsCycle(shortSelf))
+	throughArray := map[string]any{}
+	throughArray["allOf"] = [1]any{throughArray}
+	require.True(t, containsCycle(throughArray), "an array holds what it refers to too")
+	require.False(t, containsCycle(map[string]any{"enum": [2]any{"a", map[string]any{"b": [1]int{1}}}}))
 
 	// Each level holds the one below twice: a walk that forgets finished containers takes 2^depth steps.
 	shared := []any{"leaf"}

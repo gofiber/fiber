@@ -540,6 +540,13 @@ func containsCycle(v any) bool {
 					return true
 				}
 			}
+		case reflect.Array:
+			// An array is a value, never shared, but what its elements refer to can be.
+			for i := range rv.Len() {
+				if walk(rv.Index(i), depth+1) {
+					return true
+				}
+			}
 		default:
 		}
 		return false

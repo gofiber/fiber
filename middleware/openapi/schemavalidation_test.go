@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -479,6 +480,13 @@ func Test_OpenAPI_SchemaCheckBooleanSubschemasAndTypedEnums(t *testing.T) {
 	require.Empty(t, checkValue(t, map[string]any{"const": [2]int{1, 2}}, `[1,2]`))
 	require.Equal(t, []string{"const"}, checkValue(t, map[string]any{"const": json.Number("1")}, `"1"`), "a json.Number is a number, not a string")
 	require.Empty(t, checkValue(t, map[string]any{"const": json.Number("1")}, `1`))
+	// Literals compare as they encode: a []byte is base64 text, and a type's own MarshalJSON decides its form.
+	bytesEnum := map[string]any{"enum": []any{[]byte("a")}}
+	require.Empty(t, checkValue(t, bytesEnum, `"YQ=="`))
+	require.Equal(t, []string{"enum"}, checkValue(t, bytesEnum, `[97]`))
+	require.Empty(t, checkValue(t, map[string]any{"const": svLevel(2)}, `"high"`))
+	require.Equal(t, []string{"const"}, checkValue(t, map[string]any{"const": svLevel(2)}, `2`))
+	require.Empty(t, checkValue(t, map[string]any{"enum": []any{[]svColor{"red"}}}, `["red"]`), "a typed value inside a plain list")
 
 	require.NotPanics(t, func() {
 		newSchemaChecker("test", nil, map[string]any{"type": "object", "example": map[string]any{"pattern": "["}, "default": map[string]any{"pattern": "("}})
@@ -645,6 +653,22 @@ func Test_OpenAPI_TypedStreamedBodyKeepsTheBodyLimit(t *testing.T) {
 		apptest.Expect(t, app, rfJSONPost(path, small), fiber.StatusNoContent)
 		apptest.Expect(t, app, rfJSONPost(path, large), fiber.StatusRequestEntityTooLarge)
 	}
+	// Reading the body leaves what the middleware wrote as it was, by SetBodyString or by Send.
+	for name, write := range map[string]func(c fiber.Ctx) error{
+		"buffered": func(c fiber.Ctx) error { c.Response().SetBodyString("partial"); return nil },
+		"raw":      func(c fiber.Ctx) error { return c.Send([]byte("partial")) },
+	} {
+		kept := app.Group("/kept/"+name, func(c fiber.Ctx) error {
+			if err := write(c); err != nil {
+				return err
+			}
+			return c.Next()
+		})
+		Typed(kept, fiber.MethodPost, "/", func(c fiber.Ctx, _ *plainBody) (*userResponse, error) {
+			return &userResponse{Echo: string(c.Response().Body())}, nil
+		}, WithStrictBody())
+		require.JSONEq(t, `{"echo":"partial"}`, apptest.Body(t, apptest.Expect(t, app, rfJSONPost("/kept/"+name+"/", small), fiber.StatusOK)), name)
+	}
 	// Nor does it answer a coding it refuses: the route still does, with the codings it accepts.
 	for _, path := range []string{"/written/schema", "/written/strict"} {
 		for coding, status := range map[string]int{"x-unknown": fiber.StatusUnsupportedMediaType, "compress": fiber.StatusNotImplemented} {
@@ -670,6 +694,13 @@ type (
 	svColor string
 	svFlag  bool
 )
+
+// svLevel encodes itself as a word, not as its number.
+type svLevel int
+
+func (l svLevel) MarshalJSON() ([]byte, error) {
+	return []byte(strconv.Quote([...]string{"low", "mid", "high"}[l])), nil
+}
 
 type svParams struct {
 	Filter map[string]string `query:"filter,required"`

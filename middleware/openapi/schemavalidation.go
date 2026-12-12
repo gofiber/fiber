@@ -325,12 +325,59 @@ var (
 type schemaChecker struct {
 	components map[string]map[string]any
 	patterns   map[string]*regexp.Regexp
+	// literals are the enum and const of each schema node, keyed by the node's map, as the JSON they encode to:
+	// worked out at registration, so a request never encodes them.
+	literals map[uintptr]schemaLiterals
+}
+
+// schemaLiterals are the enum and const of a schema node as plain JSON values (jsonLiteral).
+type schemaLiterals struct {
+	constant any
+	enum     []any
+	hasEnum  bool
+	hasConst bool
+}
+
+// literalsOf reads the enum and const of schema as plain JSON values.
+func literalsOf(schema map[string]any) schemaLiterals {
+	var out schemaLiterals
+	if enum, ok := listOf(schema[schemaKeyEnum]); ok {
+		out.enum, out.hasEnum = make([]any, len(enum)), true
+		for i := range enum {
+			out.enum[i] = jsonLiteral(enum[i])
+		}
+	}
+	if constant, ok := schema[schemaKeyConst]; ok {
+		out.constant, out.hasConst = jsonLiteral(constant), true
+	}
+	return out
+}
+
+// jsonLiteral is v as the JSON it encodes to, decoded back into plain values (json.Number for numbers): a []byte
+// is its base64 text, a named string its string, and a type with its own MarshalJSON what that writes. A value
+// that does not encode is kept as it is, and matches no request value but itself.
+func jsonLiteral(v any) any {
+	switch v.(type) {
+	case nil, bool, string, json.Number, float64, float32, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
+		return v
+	}
+	data, err := json.Marshal(v)
+	if err != nil {
+		return v
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	var out any
+	if err := decoder.Decode(&out); err != nil {
+		return v
+	}
+	return out
 }
 
 // newSchemaChecker prepares the checking of values against schemas that reference components, compiling every
 // pattern they hold. It panics on a pattern Go's regexp package cannot compile, naming owner.
 func newSchemaChecker(owner string, components map[string]map[string]any, schemas ...map[string]any) *schemaChecker {
-	c := &schemaChecker{components: components, patterns: map[string]*regexp.Regexp{}}
+	c := &schemaChecker{components: components, patterns: map[string]*regexp.Regexp{}, literals: map[uintptr]schemaLiterals{}}
 	var walk func(v any, depth int)
 	walk = func(v any, depth int) {
 		node, ok := v.(map[string]any)
@@ -348,6 +395,10 @@ func newSchemaChecker(owner string, components map[string]map[string]any, schema
 					panic(fmt.Sprintf("openapi: WithSchemaValidation on %s cannot hold the %s %v exactly", owner, key, raw))
 				}
 			}
+		}
+		_, enum := node[schemaKeyEnum]
+		if _, constant := node[schemaKeyConst]; enum || constant {
+			c.literals[reflect.ValueOf(node).Pointer()] = literalsOf(node)
 		}
 		if pattern, ok := node["pattern"].(string); ok {
 			if _, known := c.patterns[pattern]; !known {
@@ -552,18 +603,21 @@ func hasJSONType(value any, name string) bool {
 	}
 }
 
-// checkValues checks enum and const.
-func (*schemaChecker) checkValues(schema map[string]any, value any, path string, s *checkState) {
-	// listOf: a SchemaProvider can write the enum as a typed slice, such as []string, which the document publishes too.
-	if enum, ok := listOf(schema[schemaKeyEnum]); ok && !slices.ContainsFunc(enum, func(allowed any) bool { return jsonEqual(allowed, value) }) {
-		names := make([]string, len(enum))
-		for i, allowed := range enum {
+// checkValues checks enum and const, compared as the JSON their literals encode to.
+func (c *schemaChecker) checkValues(schema map[string]any, value any, path string, s *checkState) {
+	literals, prepared := c.literals[reflect.ValueOf(schema).Pointer()]
+	if !prepared {
+		literals = literalsOf(schema) // a node the registration walk did not reach
+	}
+	if literals.hasEnum && !slices.ContainsFunc(literals.enum, func(allowed any) bool { return jsonEqual(allowed, value) }) {
+		names := make([]string, len(literals.enum))
+		for i, allowed := range literals.enum {
 			names[i] = displayValue(allowed)
 		}
 		s.fail(path, schemaKeyEnum, strings.Join(names, ","), "must be one of: "+strings.Join(names, ", "))
 	}
-	if allowed, ok := schema[schemaKeyConst]; ok && !jsonEqual(allowed, value) {
-		s.fail(path, schemaKeyConst, displayValue(allowed), "must be "+displayValue(allowed))
+	if literals.hasConst && !jsonEqual(literals.constant, value) {
+		s.fail(path, schemaKeyConst, displayValue(literals.constant), "must be "+displayValue(literals.constant))
 	}
 }
 
@@ -618,18 +672,16 @@ func displayValue(v any) string {
 	return fmt.Sprint(v)
 }
 
-// jsonEqual compares a schema value (Go numbers, strings, slices, maps) with a decoded JSON value.
+// jsonEqual compares a schema literal, as jsonLiteral reads it (Go numbers too), with a decoded JSON value.
 func jsonEqual(schemaValue, value any) bool {
 	if number, ok := value.(json.Number); ok {
 		want, known := schemaDecimal(schemaValue)
 		got, valid := parseDecimal(string(number))
 		return known && valid && want.cmp(got) == 0
 	}
-	// The schema side may be written in Go types, such as [][]string or a named string type, which compare as the
-	// JSON they publish: by kind, element by element.
 	switch v := value.(type) {
 	case []any:
-		list, ok := listOf(schemaValue)
+		list, ok := schemaValue.([]any)
 		if !ok || len(list) != len(v) {
 			return false
 		}
@@ -640,26 +692,16 @@ func jsonEqual(schemaValue, value any) bool {
 		}
 		return true
 	case map[string]any:
-		object := reflect.ValueOf(schemaValue)
-		if object.Kind() != reflect.Map || object.Type().Key().Kind() != reflect.String || object.Len() != len(v) {
+		object, ok := schemaValue.(map[string]any)
+		if !ok || len(object) != len(v) {
 			return false
 		}
-		iter := object.MapRange()
-		for iter.Next() {
-			if other, found := v[iter.Key().String()]; !found || !jsonEqual(iter.Value().Interface(), other) {
+		for key, item := range object {
+			if other, found := v[key]; !found || !jsonEqual(item, other) {
 				return false
 			}
 		}
 		return true
-	case string:
-		if _, number := schemaValue.(json.Number); number {
-			return false // a number, though its Go kind is string
-		}
-		text := reflect.ValueOf(schemaValue)
-		return text.Kind() == reflect.String && text.String() == v
-	case bool:
-		flag := reflect.ValueOf(schemaValue)
-		return flag.Kind() == reflect.Bool && flag.Bool() == v
 	default:
 		return schemaValue == value
 	}
