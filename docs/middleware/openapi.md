@@ -182,8 +182,8 @@ app.Use(openapi.New(openapi.Config{UI: openapi.UIScalar}))
 ```
 
 Redoc and Scalar each load one script from a pinned CDN URL with a Subresource
-Integrity hash. Override it with `RedocBundleURL` or `ScalarBundleURL`, and set
-the matching `*Integrity` field, as the default hash fits only the default URL.
+Integrity hash. Override it with `RedocBundleURL` or `ScalarBundleURL`; the
+hash fits only the default URL, so an overridden one is loaded without it.
 The `Swagger*` fields apply to Swagger UI only.
 
 Under a strict Content-Security-Policy, both need the CDN in `script-src` and
@@ -267,9 +267,9 @@ For Redoc or Scalar, vendor the one script and set `RedocBundleURL` or
       "script-src 'self' https://unpkg.com "+openapi.UIScriptCSPSource)
   ```
 
-- **Subresource Integrity**: the default URLs carry an `integrity` hash, so a
-  browser refuses a file the CDN changed. A URL you override gets no hash
-  unless you set the matching `*Integrity` field.
+- **Subresource Integrity**: the default URLs carry an `integrity` hash, pinned
+  in the middleware, so a browser refuses a file the CDN changed. A URL you
+  override gets no hash: serve it from an origin you trust, such as your own.
 - **Cross-origin assets**: a tag with an `integrity` value also carries
   `crossorigin="anonymous"`, so assets on another origin must send
   `Access-Control-Allow-Origin`.
@@ -1666,9 +1666,6 @@ on a prefix that covers its path, documents itself:
 | SwaggerCSSURL | `string` | Swagger UI stylesheet URL. | `"https://unpkg.com/swagger-ui-dist@5.32.6/swagger-ui.css"` |
 | SwaggerBundleURL | `string` | Swagger UI script URL. | `"https://unpkg.com/swagger-ui-dist@5.32.6/swagger-ui-bundle.js"` |
 | SwaggerStandalonePresetURL | `string` | Swagger UI standalone preset URL; always loaded. | `"https://unpkg.com/swagger-ui-dist@5.32.6/swagger-ui-standalone-preset.js"` |
-| SwaggerCSSIntegrity | `string` | Integrity hash for `SwaggerCSSURL`; defaults only with the default URL. | the hash of the default stylesheet |
-| SwaggerBundleIntegrity | `string` | Integrity hash for `SwaggerBundleURL`. | the hash of the default bundle |
-| SwaggerStandalonePresetIntegrity | `string` | Integrity hash for `SwaggerStandalonePresetURL`. | the hash of the default preset |
 | SwaggerOptions | `map[string]any` | Options merged into the `SwaggerUIBundle` call. | `nil` |
 | OpenAPIVersion | `string` | Any 3.0.x, 3.1.x or 3.2.x release; `New` panics on anything else. | `"3.1.0"` |
 | Components | `map[string]any` | Reusable definitions emitted under `components`. | `nil` |
@@ -1712,9 +1709,7 @@ on a prefix that covers its path, documents itself:
 | DisableUI | `bool` | Serves only the document. | `false` |
 | OAuth2RedirectPath | `string` | Route of Swagger UI's OAuth2 redirect page; ignored for Redoc, Scalar or `DisableUI`. | `""` |
 | RedocBundleURL | `string` | Redoc script URL. | `"https://unpkg.com/redoc@2.5.0/bundles/redoc.standalone.js"` |
-| RedocBundleIntegrity | `string` | Integrity hash for `RedocBundleURL`. | the hash of the default bundle |
 | ScalarBundleURL | `string` | Scalar script URL. | `"https://cdn.jsdelivr.net/npm/@scalar/api-reference@1.81.0/dist/browser/standalone.min.js"` |
-| ScalarBundleIntegrity | `string` | Integrity hash for `ScalarBundleURL`. | the hash of the default bundle |
 | TypeSchemas | `map[reflect.Type]any` | Schema of your choice for a Go type, written inline. | `nil` |
 | SchemaName | `func(reflect.Type) string` | Names a model's component; `""` keeps the default. | `nil` |
 | DocumentGetBodies | `bool` | Documents `GET` and `HEAD` request bodies. | `false` |
@@ -1753,7 +1748,6 @@ var ConfigDefault = Config{
     SwaggerStandalonePresetURL: "https://unpkg.com/swagger-ui-dist@5.32.6/swagger-ui-standalone-preset.js",
     RedocBundleURL:             "https://unpkg.com/redoc@2.5.0/bundles/redoc.standalone.js",
     ScalarBundleURL:            "https://cdn.jsdelivr.net/npm/@scalar/api-reference@1.81.0/dist/browser/standalone.min.js",
-    // Each default URL also has its Subresource Integrity hash in the matching *Integrity field.
     DefaultProduces:            "application/json",
     DefaultConsumes:            "application/json",
     ErrorProduces:              "text/plain; charset=utf-8",

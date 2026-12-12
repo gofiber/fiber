@@ -2004,7 +2004,9 @@ func Test_OpenAPI_SwaggerUI_Assets(t *testing.T) {
 	t.Parallel()
 	// html/template escapes "+" in an attribute, and the browser decodes it back.
 	attr := func(value string) string { return strings.ReplaceAll(value, "+", "&#43;") }
-	hashes := []string{ConfigDefault.SwaggerCSSIntegrity, ConfigDefault.SwaggerBundleIntegrity, ConfigDefault.SwaggerStandalonePresetIntegrity}
+	hashes := []string{
+		assetIntegrity(ConfigDefault.SwaggerCSSURL), assetIntegrity(ConfigDefault.SwaggerBundleURL), assetIntegrity(ConfigDefault.SwaggerStandalonePresetURL),
+	}
 
 	t.Run("defaults carry the pinned hashes", func(t *testing.T) {
 		t.Parallel()
@@ -2036,16 +2038,20 @@ func Test_OpenAPI_SwaggerUI_Assets(t *testing.T) {
 		body := omPage(t, "/swagger", Config{SwaggerBundleURL: "/js/bundle.js"})
 		require.Contains(t, body, ConfigDefault.SwaggerStandalonePresetURL,
 			"an omitted asset URL falls back to the default")
-		require.NotContains(t, body, attr(ConfigDefault.SwaggerBundleIntegrity))
-		require.Contains(t, body, attr(ConfigDefault.SwaggerCSSIntegrity))
-		require.Contains(t, body, attr(ConfigDefault.SwaggerStandalonePresetIntegrity))
+		require.NotContains(t, body, attr(assetIntegrity(ConfigDefault.SwaggerBundleURL)))
+		require.Contains(t, body, attr(assetIntegrity(ConfigDefault.SwaggerCSSURL)))
+		require.Contains(t, body, attr(assetIntegrity(ConfigDefault.SwaggerStandalonePresetURL)))
 	})
 
-	t.Run("a custom URL takes the hash given for it", func(t *testing.T) {
+	t.Run("every default asset has a pinned hash", func(t *testing.T) {
 		t.Parallel()
-		body := omPage(t, "/swagger",
-			Config{SwaggerBundleURL: "/js/bundle.js", SwaggerBundleIntegrity: "sha384-custom+hash/="})
-		require.Contains(t, body, `integrity="`+attr("sha384-custom+hash/=")+`"`)
+		for _, url := range []string{
+			ConfigDefault.SwaggerCSSURL, ConfigDefault.SwaggerBundleURL, ConfigDefault.SwaggerStandalonePresetURL,
+			ConfigDefault.RedocBundleURL, ConfigDefault.ScalarBundleURL,
+		} {
+			require.True(t, strings.HasPrefix(assetIntegrity(url), "sha384-"), url)
+		}
+		require.Empty(t, assetIntegrity("/js/bundle.js"))
 	})
 
 	t.Run("default assets share one pinned version", func(t *testing.T) {

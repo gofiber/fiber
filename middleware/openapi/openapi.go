@@ -557,9 +557,9 @@ func buildUIPage(openAPIURL, oauth2RedirectURL string, cfg *Config, encode utils
 	)
 	switch cfg.UI {
 	case UIRedoc:
-		tmpl, data = redocTemplate, scriptPageData{BundleURL: cfg.RedocBundleURL, Integrity: cfg.RedocBundleIntegrity}
+		tmpl, data = redocTemplate, scriptPageData{BundleURL: cfg.RedocBundleURL, Integrity: assetIntegrity(cfg.RedocBundleURL)}
 	case UIScalar:
-		tmpl, data = scalarTemplate, scriptPageData{BundleURL: cfg.ScalarBundleURL, Integrity: cfg.ScalarBundleIntegrity}
+		tmpl, data = scalarTemplate, scriptPageData{BundleURL: cfg.ScalarBundleURL, Integrity: assetIntegrity(cfg.ScalarBundleURL)}
 	case UISwagger:
 		return buildSwaggerUIPage(openAPIURL, oauth2RedirectURL, cfg, encode)
 	default:
@@ -602,9 +602,9 @@ func buildSwaggerUIPage(openAPIURL, oauth2RedirectURL string, cfg *Config, encod
 		SwaggerBundleURL:           cfg.SwaggerBundleURL,
 		SwaggerStandalonePresetURL: cfg.SwaggerStandalonePresetURL,
 
-		SwaggerCSSIntegrity:              cfg.SwaggerCSSIntegrity,
-		SwaggerBundleIntegrity:           cfg.SwaggerBundleIntegrity,
-		SwaggerStandalonePresetIntegrity: cfg.SwaggerStandalonePresetIntegrity,
+		SwaggerCSSIntegrity:              assetIntegrity(cfg.SwaggerCSSURL),
+		SwaggerBundleIntegrity:           assetIntegrity(cfg.SwaggerBundleURL),
+		SwaggerStandalonePresetIntegrity: assetIntegrity(cfg.SwaggerStandalonePresetURL),
 		SwaggerOptionsJSON:               string(swaggerOptionsJSON),
 	}
 

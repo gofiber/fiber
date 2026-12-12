@@ -222,14 +222,8 @@ type Config struct {
 	// RedocBundleURL is the Redoc script URL. Optional. Default: "https://unpkg.com/redoc@2.5.0/bundles/redoc.standalone.js"
 	RedocBundleURL string
 
-	// RedocBundleIntegrity is the SRI value checked against RedocBundleURL. Optional. Default: the hash of the default bundle
-	RedocBundleIntegrity string
-
 	// ScalarBundleURL is the Scalar API Reference script URL. Optional. Default: "https://cdn.jsdelivr.net/npm/@scalar/api-reference@1.81.0/dist/browser/standalone.min.js"
 	ScalarBundleURL string
-
-	// ScalarBundleIntegrity is the SRI value checked against ScalarBundleURL. Optional. Default: the hash of the default bundle
-	ScalarBundleIntegrity string
 
 	// SwaggerOptions holds extra options merged into the SwaggerUIBundle call. Optional. Default: nil
 	SwaggerOptions map[string]any
@@ -296,15 +290,6 @@ type Config struct {
 
 	// SwaggerCSSURL is the stylesheet URL used by the generated Swagger UI page. Optional. Default: "https://unpkg.com/swagger-ui-dist@5.32.6/swagger-ui.css"
 	SwaggerCSSURL string
-
-	// SwaggerCSSIntegrity is the SRI value checked against SwaggerCSSURL. The default applies only with the default URL. Optional. Default: the hash of the default stylesheet
-	SwaggerCSSIntegrity string
-
-	// SwaggerBundleIntegrity is the SRI value checked against SwaggerBundleURL, defaulting like SwaggerCSSIntegrity. Optional. Default: the hash of the default bundle
-	SwaggerBundleIntegrity string
-
-	// SwaggerStandalonePresetIntegrity is the SRI value checked against SwaggerStandalonePresetURL, defaulting like SwaggerCSSIntegrity. Optional. Default: the hash of the default preset
-	SwaggerStandalonePresetIntegrity string
 
 	// TypeSchemas gives a Go type the schema you choose, written inline wherever the type is used: a generic
 	// map, or a Go value reflected like any model. It wins over a SchemaProvider, and serves types you cannot
@@ -393,30 +378,25 @@ var ConfigDefault = Config{
 	SwaggerBundleURL:           "https://unpkg.com/swagger-ui-dist@5.32.6/swagger-ui-bundle.js",
 	SwaggerStandalonePresetURL: "https://unpkg.com/swagger-ui-dist@5.32.6/swagger-ui-standalone-preset.js",
 
-	SwaggerCSSIntegrity:              "sha384-9Q2fpS+xeS4ffJy6CagnwoUl+4ldAYhOs9pgZuEKxypVModhmZFzeMlvVsAjf7uT",
-	SwaggerBundleIntegrity:           "sha384-EYdOaiRwn44zNjrw+Tfs06qYz9BGQVo2f4/pLY5i7VorbjnZNhdplAbTBk8FXHUJ",
-	SwaggerStandalonePresetIntegrity: "sha384-49fpFaVrAWI/qdgl9Vv5E/4NXxRUiJX5vGuLws1NUpTWGtEqzWEx8gHTw2UTehFK",
-	SwaggerOptions:                   nil,
-	UI:                               UISwagger,
-	RedocBundleURL:                   "https://unpkg.com/redoc@2.5.0/bundles/redoc.standalone.js",
-	RedocBundleIntegrity:             "sha384-4vOjrBu7SuDWXcAw1qFznVLA/sKL+0l4nn+J1HY8w7cpa6twQEYuh4b0Cwuo7CyX",
-	ScalarBundleURL:                  "https://cdn.jsdelivr.net/npm/@scalar/api-reference@1.81.0/dist/browser/standalone.min.js",
-	ScalarBundleIntegrity:            "sha384-DXupxC0wR1MllQMEexwTowkgKaBvZGJuwz+TU+7cHC09aC+q5vPMiJS2TW3GWjPN",
-	OpenAPIVersion:                   versionOpenAPI31,
-	DefaultProduces:                  fiber.MIMEApplicationJSON,
-	DefaultConsumes:                  fiber.MIMEApplicationJSON,
-	ErrorProduces:                    fiber.MIMETextPlainCharsetUTF8,
-	DisableGroupTags:                 false,
-	DisableHandlerSummaries:          false,
-	DisableDefaultMediaTypes:         false,
-	DisableMiddlewareInference:       false,
-	DisableValidationResponses:       false,
-	RequestIDHeader:                  fiber.HeaderXRequestID,
-	CacheHeader:                      "X-Cache",
-	CSRFHeader:                       "X-Csrf-Token",
-	IdempotencyKeyHeader:             "X-Idempotency-Key",
-	HealthcheckProduces:              fiber.MIMETextPlainCharsetUTF8,
-	ResponseTimeHeader:               fiber.HeaderXResponseTime,
+	SwaggerOptions:             nil,
+	UI:                         UISwagger,
+	RedocBundleURL:             "https://unpkg.com/redoc@2.5.0/bundles/redoc.standalone.js",
+	ScalarBundleURL:            "https://cdn.jsdelivr.net/npm/@scalar/api-reference@1.81.0/dist/browser/standalone.min.js",
+	OpenAPIVersion:             versionOpenAPI31,
+	DefaultProduces:            fiber.MIMEApplicationJSON,
+	DefaultConsumes:            fiber.MIMEApplicationJSON,
+	ErrorProduces:              fiber.MIMETextPlainCharsetUTF8,
+	DisableGroupTags:           false,
+	DisableHandlerSummaries:    false,
+	DisableDefaultMediaTypes:   false,
+	DisableMiddlewareInference: false,
+	DisableValidationResponses: false,
+	RequestIDHeader:            fiber.HeaderXRequestID,
+	CacheHeader:                "X-Cache",
+	CSRFHeader:                 "X-Csrf-Token",
+	IdempotencyKeyHeader:       "X-Idempotency-Key",
+	HealthcheckProduces:        fiber.MIMETextPlainCharsetUTF8,
+	ResponseTimeHeader:         fiber.HeaderXResponseTime,
 	RateLimitHeaders: RateLimitHeaders{
 		Limit:     "X-RateLimit-Limit",
 		Remaining: "X-RateLimit-Remaining",
@@ -425,13 +405,24 @@ var ConfigDefault = Config{
 	DisableRateLimitHeaders: false,
 }
 
-func defaultAsset(url, integrity *string, defaultURL, defaultIntegrity string) {
-	if *url != "" {
-		return
-	}
-	*url = defaultURL
-	if *integrity == "" {
-		*integrity = defaultIntegrity
+// assetIntegrity is the Subresource Integrity hash a page checks the asset at url against: the pinned hash of a
+// default asset, and none for another URL, whose content the middleware cannot know.
+func assetIntegrity(url string) string {
+	return pinnedIntegrity[url]
+}
+
+// pinnedIntegrity are the hashes of the default assets, at their pinned versions.
+var pinnedIntegrity = map[string]string{
+	ConfigDefault.SwaggerCSSURL:              "sha384-9Q2fpS+xeS4ffJy6CagnwoUl+4ldAYhOs9pgZuEKxypVModhmZFzeMlvVsAjf7uT",
+	ConfigDefault.SwaggerBundleURL:           "sha384-EYdOaiRwn44zNjrw+Tfs06qYz9BGQVo2f4/pLY5i7VorbjnZNhdplAbTBk8FXHUJ",
+	ConfigDefault.SwaggerStandalonePresetURL: "sha384-49fpFaVrAWI/qdgl9Vv5E/4NXxRUiJX5vGuLws1NUpTWGtEqzWEx8gHTw2UTehFK",
+	ConfigDefault.RedocBundleURL:             "sha384-4vOjrBu7SuDWXcAw1qFznVLA/sKL+0l4nn+J1HY8w7cpa6twQEYuh4b0Cwuo7CyX",
+	ConfigDefault.ScalarBundleURL:            "sha384-DXupxC0wR1MllQMEexwTowkgKaBvZGJuwz+TU+7cHC09aC+q5vPMiJS2TW3GWjPN",
+}
+
+func defaultAsset(url *string, defaultURL string) {
+	if *url == "" {
+		*url = defaultURL
 	}
 }
 
@@ -484,11 +475,11 @@ func configDefault(config ...Config) Config {
 	if cfg.UIPath == "" {
 		cfg.UIPath = ConfigDefault.UIPath
 	}
-	defaultAsset(&cfg.SwaggerCSSURL, &cfg.SwaggerCSSIntegrity, ConfigDefault.SwaggerCSSURL, ConfigDefault.SwaggerCSSIntegrity)
-	defaultAsset(&cfg.SwaggerBundleURL, &cfg.SwaggerBundleIntegrity, ConfigDefault.SwaggerBundleURL, ConfigDefault.SwaggerBundleIntegrity)
-	defaultAsset(&cfg.SwaggerStandalonePresetURL, &cfg.SwaggerStandalonePresetIntegrity, ConfigDefault.SwaggerStandalonePresetURL, ConfigDefault.SwaggerStandalonePresetIntegrity)
-	defaultAsset(&cfg.RedocBundleURL, &cfg.RedocBundleIntegrity, ConfigDefault.RedocBundleURL, ConfigDefault.RedocBundleIntegrity)
-	defaultAsset(&cfg.ScalarBundleURL, &cfg.ScalarBundleIntegrity, ConfigDefault.ScalarBundleURL, ConfigDefault.ScalarBundleIntegrity)
+	defaultAsset(&cfg.SwaggerCSSURL, ConfigDefault.SwaggerCSSURL)
+	defaultAsset(&cfg.SwaggerBundleURL, ConfigDefault.SwaggerBundleURL)
+	defaultAsset(&cfg.SwaggerStandalonePresetURL, ConfigDefault.SwaggerStandalonePresetURL)
+	defaultAsset(&cfg.RedocBundleURL, ConfigDefault.RedocBundleURL)
+	defaultAsset(&cfg.ScalarBundleURL, ConfigDefault.ScalarBundleURL)
 	if cfg.UI == "" {
 		cfg.UI = ConfigDefault.UI
 	}
