@@ -1183,7 +1183,7 @@ func ReleaseFile(f *File) {
 // Fields in `v` should be string, int, int8, int16, int32, int64, uint,
 // uint8, uint16, uint32, uint64, float32, float64, complex64,
 // complex128 or bool. Arrays or slices are inserted sequentially with the
-// same key. Other types are ignored.
+// same key. Other types are ignored, and so is a field tagged "-".
 func SetValWithStruct(p WithStruct, tagName string, v any) {
 	valueOfV := reflect.ValueOf(v)
 	typeOfV := reflect.TypeOf(v)
@@ -1236,6 +1236,10 @@ func SetValWithStruct(p WithStruct, tagName string, v any) {
 		// same comma cut the binder's fieldName makes.
 		if first, _, found := utils.CutByte(name, ','); found {
 			name = first
+		}
+		// "-" keeps a field out, as it does for the binder.
+		if name == "-" {
+			continue
 		}
 		if name == "" {
 			name = field.Name
