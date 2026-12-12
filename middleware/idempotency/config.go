@@ -1,7 +1,6 @@
 package idempotency
 
 import (
-	"errors"
 	"fmt"
 	"time"
 
@@ -9,13 +8,29 @@ import (
 	"github.com/gofiber/fiber/v3/internal/storage/memory"
 )
 
-var ErrInvalidIdempotencyKey = errors.New("invalid idempotency key")
+// ErrInvalidIdempotencyKey is returned, wrapped with the reason, for an idempotency key the middleware
+// refuses, such as one the default KeyHeaderValidate finds of the wrong length. It is a *fiber.Error, so
+// the error handler answers 400 Bad Request. A KeyHeaderValidate of your own gets that status by wrapping
+// it, another by returning a *fiber.Error; a plain error it returns is answered with 500.
+var ErrInvalidIdempotencyKey error = fiber.NewError(fiber.StatusBadRequest, "invalid idempotency key")
+
+// ErrReusedIdempotencyKey is returned for a request whose key was stored for another request, one whose
+// Config.Fingerprint digest differs. It answers 422 Unprocessable Content, as
+// draft-ietf-httpapi-idempotency-key-header-09 Section 2.7 asks; the stored response is not sent.
+var ErrReusedIdempotencyKey = fiber.NewError(fiber.StatusUnprocessableEntity, "idempotency key reused with a different request")
+
+// ErrMissingIdempotencyKey is returned, with Config.RequireKey set, for a request the middleware applies to
+// that carries no idempotency key. It answers 400 Bad Request, as
+// draft-ietf-httpapi-idempotency-key-header-09 Section 2.7 asks.
+var ErrMissingIdempotencyKey = fiber.NewError(fiber.StatusBadRequest, "missing idempotency key")
 
 // Config defines the config for middleware.
 type Config struct {
-	// Lock locks an idempotency key.
+	// Lock locks an idempotency key while its first request runs. The default refuses a duplicate that
+	// arrives meanwhile with ErrRequestInProgress (409 Conflict), as the draft asks; NewMemoryLock makes it
+	// wait for the first request and get its stored response instead.
 	//
-	// Optional. Default: an in-memory locker for this process only.
+	// Optional. Default: NewConflictLock(), an in-memory locker for this process only.
 	Lock Locker
 
 	// Storage stores response data by idempotency key.
@@ -28,9 +43,11 @@ type Config struct {
 	// Optional. Default: a function which skips the middleware on safe HTTP request method.
 	Next func(c fiber.Ctx) bool
 
-	// KeyHeaderValidate defines a function to validate the syntax of the idempotency header.
+	// KeyHeaderValidate defines a function to validate the syntax of the idempotency key. It is given
+	// the key without the quotes and escapes of a quoted value, and never an empty key: a quoted empty
+	// value ("") is refused with ErrInvalidIdempotencyKey before it is called.
 	//
-	// Optional. Default: a function which ensures the header is 36 characters long (the size of an UUID).
+	// Optional. Default: a function which ensures the key is 36 characters long (the size of an UUID).
 	// It checks the length only, so it accepts a key that is easy to guess; see KeyScope.
 	KeyHeaderValidate func(string) error
 
@@ -43,10 +60,34 @@ type Config struct {
 	// Optional. Default: nil (the key alone identifies a request)
 	KeyScope func(c fiber.Ctx) string
 
-	// KeyHeader is the name of the header that contains the idempotency key.
+	// Fingerprint returns the bytes that identify the payload of a request, such as its body as received,
+	// c.Request().Body(); c.Body() decodes a Content-Encoding and answers 415 for one it does not support. The
+	// middleware stores a SHA-256 digest of them, together with the method, the path and the query of the
+	// request as the handler sees them, with the response, and a later request with the same key whose digest differs is refused
+	// with ErrReusedIdempotencyKey (422 Unprocessable Content) instead of getting the stored response.
+	// Only the digest is stored. A response stored without a digest is replayed.
 	//
-	// Optional. Default: X-Idempotency-Key
+	// Optional. Default: nil (a key reused with another payload gets the stored response)
+	Fingerprint func(c fiber.Ctx) []byte
+
+	// KeyHeader is the name of the header that carries the idempotency key. With Idempotency-Key, the
+	// default, a request that does not carry it is read from X-Idempotency-Key, the default of earlier
+	// versions, and one that carries both with different keys is refused with ErrInvalidIdempotencyKey.
+	// A value in double quotes is read as the Structured Field String the draft defines (RFC 9651), with
+	// any parameters ignored; any other value is the key as it is. A header repeated on several lines,
+	// quoted but malformed, or quoted and empty ("") is refused with ErrInvalidIdempotencyKey; an empty
+	// header carries no key, and a key sent in the trailer section is not read, since the router drops a
+	// request's trailer section.
+	//
+	// Optional. Default: Idempotency-Key
 	KeyHeader string
+
+	// ReplayHeader is the name of a header set to "true" on a replayed response, such as
+	// Idempotent-Replayed, so that a client can tell the stored response from a first answer. It is set
+	// over any value the stored response holds for it, and not on the first response.
+	//
+	// Optional. Default: "" (a replay carries no such header)
+	ReplayHeader string
 
 	// KeepResponseHeaders is a list of headers that should be kept from the original response.
 	// Unchanged header lines already present before the downstream handler runs are not
@@ -65,6 +106,20 @@ type Config struct {
 	// Optional. Default: 30 * time.Minute
 	Lifetime time.Duration
 
+	// MaxEntries is the most responses the default in-memory storage keeps. Once it holds that many,
+	// storing another drops the one stored longest ago, and a retry with the dropped key runs the handler
+	// again. It bounds the default storage only: New panics when it is set together with Storage, whose
+	// size is the storage's own to bound, or when it is negative.
+	//
+	// Optional. Default: 0 (no limit)
+	MaxEntries int
+
+	// RequireKey refuses a request the middleware applies to that carries no idempotency key with
+	// ErrMissingIdempotencyKey (400 Bad Request).
+	//
+	// Optional. Default: false
+	RequireKey bool
+
 	// DisableValueRedaction turns off masking idempotency keys in logs and errors when set to true.
 	//
 	// Optional. Default: false
@@ -80,7 +135,7 @@ var ConfigDefault = Config{
 
 	Lifetime: 30 * time.Minute,
 
-	KeyHeader: "X-Idempotency-Key",
+	KeyHeader: fiber.HeaderIdempotencyKey,
 	KeyHeaderValidate: func(k string) error {
 		if l, wl := len(k), 36; l != wl { // UUID length is 36 chars
 			return fmt.Errorf("%w: invalid length: %d != %d", ErrInvalidIdempotencyKey, l, wl)
@@ -91,11 +146,17 @@ var ConfigDefault = Config{
 
 	KeyScope: nil,
 
+	Fingerprint: nil,
+
+	ReplayHeader: "",
+
 	KeepResponseHeaders: nil,
 
 	Lock: nil, // Set in configDefault so we don't allocate data here.
 
 	Storage:               nil, // Set in configDefault so we don't allocate data here.
+	MaxEntries:            0,
+	RequireKey:            false,
 	DisableValueRedaction: false,
 }
 
@@ -104,10 +165,12 @@ func configDefault(config ...Config) Config {
 	// Return default config if nothing provided
 	if len(config) < 1 {
 		cfg := ConfigDefault
+		checkMaxEntries(cfg.MaxEntries)
 
-		cfg.Lock = NewMemoryLock()
+		cfg.Lock = NewConflictLock()
 		cfg.Storage = memory.New(memory.Config{
 			GCInterval: cfg.Lifetime / 2, // Half the lifetime interval
+			MaxEntries: cfg.MaxEntries,
 		})
 
 		return cfg
@@ -138,14 +201,26 @@ func configDefault(config ...Config) Config {
 	}
 
 	if cfg.Lock == nil {
-		cfg.Lock = NewMemoryLock()
+		cfg.Lock = NewConflictLock()
 	}
 
+	checkMaxEntries(cfg.MaxEntries)
 	if cfg.Storage == nil {
 		cfg.Storage = memory.New(memory.Config{
 			GCInterval: cfg.Lifetime / 2,
+			MaxEntries: cfg.MaxEntries,
 		})
+	} else if cfg.MaxEntries > 0 {
+		panic("idempotency: MaxEntries bounds the default storage only and cannot be set with Storage")
 	}
 
 	return cfg
+}
+
+// checkMaxEntries panics on a MaxEntries no storage can honor, whether it was passed in a Config or set on
+// ConfigDefault.
+func checkMaxEntries(n int) {
+	if n < 0 {
+		panic("idempotency: MaxEntries must not be negative")
+	}
 }

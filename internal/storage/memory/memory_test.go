@@ -3,6 +3,7 @@ package memory
 import (
 	"context"
 	"math"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -96,6 +97,101 @@ func Test_Storage_Memory_CanceledContext(t *testing.T) {
 			requireKeys(t, testStore, len(tc.seeded))
 		})
 	}
+}
+
+// Test_Storage_Memory_MaxEntries pins that MaxEntries keeps the storage to that many entries, dropping the one
+// set longest ago, an entry set again counting from then, while without it every entry stays.
+func Test_Storage_Memory_MaxEntries(t *testing.T) {
+	t.Parallel()
+	val := []byte("v")
+	store := New(Config{MaxEntries: 2})
+	for _, key := range []string{"a", "b", "c"} {
+		require.NoError(t, store.Set(key, val, 0))
+	}
+	requireMissing(t, store, "a")
+	requireValue(t, store, "b", val)
+	requireValue(t, store, "c", val)
+
+	require.NoError(t, store.Set("b", val, 0))
+	require.NoError(t, store.Set("d", val, 0))
+	requireMissing(t, store, "c")
+	requireValue(t, store, "b", val)
+	requireValue(t, store, "d", val)
+
+	require.NoError(t, store.Delete("d"))
+	require.NoError(t, store.Set("e", val, 0))
+	require.NoError(t, store.Set("f", val, 0))
+	requireMissing(t, store, "b")
+	requireKeys(t, store, 2)
+
+	unbounded := New()
+	for i := range 100 {
+		require.NoError(t, unbounded.Set(strconv.Itoa(i), val, 0))
+	}
+	requireKeys(t, unbounded, 100)
+}
+
+// Test_Storage_Memory_MaxEntries_Compacts pins that the record of the order keys were set in stays in
+// proportion to the entries, whether the keys are deleted, set again or evicted.
+func Test_Storage_Memory_MaxEntries_Compacts(t *testing.T) {
+	t.Parallel()
+	val := []byte("v")
+	store := New(Config{MaxEntries: 2})
+	requireBounded := func() {
+		t.Helper()
+		store.mux.RLock()
+		defer store.mux.RUnlock()
+		bound := 2*len(store.db) + 64
+		require.LessOrEqual(t, len(store.order)-store.head, bound)
+		require.LessOrEqual(t, len(store.order), 2*bound)
+	}
+	for i := range 1000 {
+		key := strconv.Itoa(i)
+		require.NoError(t, store.Set(key, val, 0))
+		require.NoError(t, store.Set("kept", val, 0)) // set again, so its earlier slot goes stale
+		requireBounded()
+		require.NoError(t, store.Delete(key))
+	}
+	for i := range 1000 {
+		require.NoError(t, store.Set("evicted"+strconv.Itoa(i), val, 0))
+		requireBounded()
+	}
+}
+
+// Test_Storage_Memory_MaxEntries_StampWrap pins that eviction drops the entry set longest ago across a wrap of
+// the stamp counter: an entry set again after the wrap is not mistaken for its first slot.
+func Test_Storage_Memory_MaxEntries_StampWrap(t *testing.T) {
+	t.Parallel()
+	val := []byte("v")
+	store := New(Config{MaxEntries: 2})
+	require.NoError(t, store.Set("a", val, 0))
+	store.mux.Lock()
+	store.seq = math.MaxUint32 // as after 2^32-1 Sets of other keys
+	store.mux.Unlock()
+	for _, key := range []string{"b", "a", "c"} {
+		require.NoError(t, store.Set(key, val, 0))
+	}
+	requireMissing(t, store, "b")
+	requireValue(t, store, "a", val)
+	requireValue(t, store, "c", val)
+}
+
+// Test_Storage_Memory_MaxEntries_Reset pins that Reset forgets the order keys were set in along with them.
+func Test_Storage_Memory_MaxEntries_Reset(t *testing.T) {
+	t.Parallel()
+	val := []byte("v")
+	store := New(Config{MaxEntries: 2})
+	require.NoError(t, store.Set("a", val, 0))
+	require.NoError(t, store.Set("b", val, 0))
+	require.NoError(t, store.Reset())
+	store.mux.RLock()
+	require.Empty(t, store.order[store.head:])
+	store.mux.RUnlock()
+	require.NoError(t, store.Set("c", val, 0))
+	require.NoError(t, store.Set("d", val, 0))
+	requireValue(t, store, "c", val)
+	requireValue(t, store, "d", val)
+	requireKeys(t, store, 2)
 }
 
 func Test_Storage_Memory_Set_Override(t *testing.T) {

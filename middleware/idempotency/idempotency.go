@@ -1,8 +1,11 @@
 package idempotency
 
 import (
+	"bytes"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"slices"
 	"sync"
@@ -19,8 +22,9 @@ import (
 	"github.com/gofiber/fiber/v3/log"
 )
 
-// Inspired by https://datatracker.ietf.org/doc/html/draft-ietf-httpapi-idempotency-key-header-02
-// and https://github.com/penguin-statistics/backend-next/blob/f2f7d5ba54fc8a58f168d153baa17b2ad4a14e45/internal/pkg/middlewares/idempotency.go
+// Follows https://datatracker.ietf.org/doc/html/draft-ietf-httpapi-idempotency-key-header-09, where the
+// docs list the differences. Inspired by
+// https://github.com/penguin-statistics/backend-next/blob/f2f7d5ba54fc8a58f168d153baa17b2ad4a14e45/internal/pkg/middlewares/idempotency.go
 
 // The contextKey type is unexported to prevent collisions with context keys defined in
 // other packages.
@@ -95,6 +99,9 @@ func New(config ...Config) fiber.Handler {
 
 	maskKey := redact.Masker(!cfg.DisableValueRedaction)
 
+	// The standard header falls back on the one earlier versions read by default.
+	fallback := utils.EqualFold(cfg.KeyHeader, fiber.HeaderIdempotencyKey)
+
 	// Snapshot the configured names so later mutation of the caller's slice
 	// cannot change an already-constructed handler. Matching uses
 	// utils.EqualFold, so no lowercased copies are needed and comparing
@@ -113,13 +120,19 @@ func New(config ...Config) fiber.Handler {
 		})
 	}
 
-	maybeWriteCachedResponse := func(c fiber.Ctx, key string) (bool, error) {
+	// maybeWriteCachedResponse writes the response stored under key, if there is one. One stored with a
+	// fingerprint other than digest answers another request: nothing of it is written, and the request
+	// ends with ErrReusedIdempotencyKey.
+	maybeWriteCachedResponse := func(c fiber.Ctx, key string, digest []byte) (bool, error) {
 		if val, err := cfg.Storage.GetWithContext(c, key); err != nil {
 			return false, fmt.Errorf("failed to read response: %w", err)
 		} else if val != nil {
 			var res response
 			if _, err := res.UnmarshalMsg(val); err != nil {
 				return false, fmt.Errorf("failed to unmarshal response: %w", err)
+			}
+			if digest != nil && len(res.Fingerprint) != 0 && subtle.ConstantTimeCompare(res.Fingerprint, digest) != 1 {
+				return true, ErrReusedIdempotencyKey
 			}
 
 			_ = c.Status(res.StatusCode)
@@ -142,6 +155,11 @@ func New(config ...Config) fiber.Handler {
 				}
 			}
 
+			// Set over any value stored for it: only a replay is marked.
+			if cfg.ReplayHeader != "" {
+				c.Set(cfg.ReplayHeader, "true")
+			}
+
 			_ = ctxlocal.Set(c, localsKeyIsFromCache, true)
 
 			return true, nil
@@ -156,20 +174,42 @@ func New(config ...Config) fiber.Handler {
 			return c.Next()
 		}
 
-		// Don't execute middleware if the idempotency key is empty
-		key := c.Get(cfg.KeyHeader)
-		if key == "" {
+		// The key is read into a buffer that already holds storagePrefix, so the entry key costs one copy.
+		// A UUID fits the array; a longer key grows onto the heap.
+		var buf, legacyBuf [128]byte
+		dst, found, keyErr := headerKey(c, append(buf[:0], storagePrefix...), cfg.KeyHeader)
+		if fallback && keyErr == nil {
+			legacy, legacyFound, legacyErr := headerKey(c, append(legacyBuf[:0], storagePrefix...), legacyKeyHeader)
+			switch {
+			case legacyErr != nil:
+				found, keyErr = true, legacyErr
+			case legacyFound && !found:
+				dst, found = legacy, true
+			case legacyFound && !bytes.Equal(dst, legacy):
+				keyErr = fmt.Errorf("%w: %s and %s differ", ErrInvalidIdempotencyKey, cfg.KeyHeader, legacyKeyHeader)
+			}
+		}
+
+		// Don't execute middleware if the request carries no idempotency key
+		if !found {
+			// A request the server refused while reading it keeps that refusal.
+			if cfg.RequireKey && !errorreplay.Active(c.RequestCtx()) {
+				return ErrMissingIdempotencyKey
+			}
 			return c.Next()
 		}
 		// A refused request runs no handler, so there is nothing to store for its retry.
 		if errorreplay.Active(c.RequestCtx()) {
 			return c.Next()
 		}
+		if keyErr != nil {
+			return keyErr
+		}
 		// Copied once, before anything reads it: the validator may keep what it
 		// is handed, a handler that rewrote the header would not change what is
 		// hashed or logged, and the lock and the storage retain the unscoped key.
-		entryKey := storagePrefix + key
-		key = entryKey[len(storagePrefix):]
+		entryKey := string(dst)
+		key := entryKey[len(storagePrefix):]
 
 		// Validate key
 		if err := cfg.KeyHeaderValidate(key); err != nil {
@@ -190,14 +230,29 @@ func New(config ...Config) fiber.Handler {
 			return c.Next()
 		}
 
+		// The digest a stored response must have been stored with, when the config fingerprints requests.
+		// Taken before the handler runs, which may rewrite the request.
+		var digest []byte
+		if cfg.Fingerprint != nil {
+			sum := requestDigest(c, cfg.Fingerprint(c))
+			digest = sum[:]
+		}
+
 		// First-pass: if the idempotency key is in the storage, get and return the response
-		if ok, err := maybeWriteCachedResponse(c, entryKey); err != nil {
+		if ok, err := maybeWriteCachedResponse(c, entryKey, digest); err != nil {
+			if errors.Is(err, ErrReusedIdempotencyKey) {
+				return err
+			}
 			return fmt.Errorf("failed to write cached response at fastpath: %w", err)
 		} else if ok {
 			return nil
 		}
 
 		if err := cfg.Lock.Lock(storageKey); err != nil {
+			// A status the locker chose, such as ErrRequestInProgress, reaches the client as it wrote it.
+			if _, ok := errors.AsType[*fiber.Error](err); ok {
+				return err
+			}
 			return fmt.Errorf("failed to lock: %w", err)
 		}
 		if !holding {
@@ -219,7 +274,10 @@ func New(config ...Config) fiber.Handler {
 		}()
 
 		// Lock acquired. If the idempotency key now is in the storage, get and return the response
-		if ok, err := maybeWriteCachedResponse(c, entryKey); err != nil {
+		if ok, err := maybeWriteCachedResponse(c, entryKey, digest); err != nil {
+			if errors.Is(err, ErrReusedIdempotencyKey) {
+				return err
+			}
 			return fmt.Errorf("failed to write cached response while locked: %w", err)
 		} else if ok {
 			return nil
@@ -257,8 +315,9 @@ func New(config ...Config) fiber.Handler {
 
 		// Construct response
 		res := &response{
-			StatusCode: c.Res().StatusCode(),
-			Body:       c.Response().Body(),
+			StatusCode:  c.Res().StatusCode(),
+			Body:        c.Response().Body(),
+			Fingerprint: digest,
 		}
 		{
 			// Read the header lines as the handler wrote them. The response

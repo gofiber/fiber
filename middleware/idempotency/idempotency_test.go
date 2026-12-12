@@ -1,6 +1,8 @@
 package idempotency
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -22,6 +24,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/storagetest"
 	"github.com/gofiber/fiber/v3/middleware/adaptor"
 	"github.com/gofiber/fiber/v3/middleware/cors"
+	recoverer "github.com/gofiber/fiber/v3/middleware/recover"
 	"github.com/gofiber/fiber/v3/middleware/requestid"
 	"github.com/valyala/fasthttp"
 
@@ -286,11 +289,14 @@ func Test_Idempotency(t *testing.T) {
 		return c.SendString(strconv.Itoa(nextCount()))
 	})
 
-	doReq := func(method, route, idempotencyKey string) string {
+	doReqStatus := func(method, route, idempotencyKey string) (int, string) {
 		req := apptest.Req(method, route, apptest.WithHeaderIf("X-Idempotency-Key", idempotencyKey))
 		resp := apptest.Do(t, app, req, fiber.TestConfig{Timeout: 15 * time.Second, FailOnTimeout: true})
-		body := apptest.Body(t, resp)
-		require.Equal(t, fiber.StatusOK, resp.StatusCode, body)
+		return resp.StatusCode, apptest.Body(t, resp)
+	}
+	doReq := func(method, route, idempotencyKey string) string {
+		status, body := doReqStatus(method, route, idempotencyKey)
+		require.Equal(t, fiber.StatusOK, status, body)
 		return body
 	}
 
@@ -313,15 +319,27 @@ func Test_Idempotency(t *testing.T) {
 	require.Equal(t, "10", doReq(fiber.MethodPost, "/", validKey))
 	require.Equal(t, "10", doReq(fiber.MethodPost, "/", validKey))
 
-	// Test raciness
+	// Test raciness: of 100 requests sent at once with one key, one runs the handler and the others are
+	// refused with 409 while it runs; the next request gets the stored response.
 	{
 		var wg sync.WaitGroup
+		var served, refused atomic.Int32
 		for range 100 {
 			wg.Go(func() {
-				assert.Equal(t, "11", doReq(fiber.MethodPost, "/slow", "22222222-2222-2222-2222-222222222222"))
+				status, body := doReqStatus(fiber.MethodPost, "/slow", "22222222-2222-2222-2222-222222222222")
+				switch {
+				case status == fiber.StatusOK && body == "11":
+					served.Add(1)
+				case status == fiber.StatusConflict:
+					refused.Add(1)
+				default:
+					assert.Failf(t, "unexpected answer", "%d %q", status, body)
+				}
 			})
 		}
 		wg.Wait()
+		require.Equal(t, int32(1), served.Load())
+		require.Equal(t, int32(99), refused.Load())
 		require.Equal(t, "11", doReq(fiber.MethodPost, "/slow", "22222222-2222-2222-2222-222222222222"))
 	}
 	time.Sleep(3 * lifetime)
@@ -357,7 +375,7 @@ func Benchmark_Idempotency(b *testing.B) {
 	}
 
 	b.Run("hit", func(b *testing.B) {
-		c := post("X-Idempotency-Key", validKey)
+		c := post(ConfigDefault.KeyHeader, validKey)
 
 		b.ReportAllocs()
 		for b.Loop() {
@@ -380,7 +398,7 @@ func Benchmark_Idempotency(b *testing.B) {
 	hs := scoped.Handler()
 
 	b.Run("scoped hit", func(b *testing.B) {
-		c := post("X-Idempotency-Key", validKey, "X-User", "alice")
+		c := post(ConfigDefault.KeyHeader, validKey, "X-User", "alice")
 
 		b.ReportAllocs()
 		for b.Loop() {
@@ -399,10 +417,10 @@ func Benchmark_scopedKey(b *testing.B) {
 func Test_configDefault_defaults(t *testing.T) {
 	t.Parallel()
 	cfg := configDefault()
-	require.NotNil(t, cfg.Lock)
+	require.IsType(t, &ConflictLock{}, cfg.Lock)
 	require.NotNil(t, cfg.Storage)
 	require.Equal(t, ConfigDefault.Lifetime, cfg.Lifetime)
-	require.Equal(t, ConfigDefault.KeyHeader, cfg.KeyHeader)
+	require.Equal(t, fiber.HeaderIdempotencyKey, cfg.KeyHeader)
 	require.Nil(t, cfg.KeepResponseHeaders)
 	require.Nil(t, cfg.KeyScope)
 
@@ -491,8 +509,8 @@ func Test_New_SharedStorage_KeyNamespace(t *testing.T) {
 	require.Contains(t, s.Data, storagePrefix+validKey)
 }
 
-// Test_New_Errors covers the failures of the key, the storage and the lock: each
-// ends the request with a 500 whose body names the step that failed.
+// Test_New_Errors covers the failures of the key, the storage and the lock: an invalid key is the client's
+// error and ends the request with a 400, the others with a 500, each body naming the step that failed.
 func Test_New_Errors(t *testing.T) {
 	t.Parallel()
 	secondPassStorage := &storagetest.Memory{}
@@ -502,8 +520,9 @@ func Test_New_Errors(t *testing.T) {
 		key      string
 		contains string
 		cfg      []Config // none: the default storage and lock
+		status   int      // zero: 500
 	}{
-		{name: "invalid key", key: "bad", contains: "invalid length"},
+		{name: "invalid key", key: "bad", contains: "invalid length", status: fiber.StatusBadRequest},
 		{
 			name:     "storage get error",
 			key:      validKey,
@@ -549,8 +568,176 @@ func Test_New_Errors(t *testing.T) {
 			app.Post("/", func(c fiber.Ctx) error { return c.SendString("ok") })
 
 			resp, body := idempotencyTestPost(t, app, "/", tc.key)
-			require.Equal(t, fiber.StatusInternalServerError, resp.StatusCode)
+			want := tc.status
+			if want == 0 {
+				want = fiber.StatusInternalServerError
+			}
+			require.Equal(t, want, resp.StatusCode)
 			require.Contains(t, body, tc.contains)
+		})
+	}
+}
+
+// withLines adds header lines to a request as they are spelled, empty ones included, which Header.Add would
+// canonicalize.
+func withLines(lines [][2]string) apptest.Option {
+	return func(req *http.Request) {
+		for _, line := range lines {
+			req.Header[line[0]] = append(req.Header[line[0]], line[1])
+		}
+	}
+}
+
+// Test_New_KeyHeaders pins how the key is read: Idempotency-Key, quoted or bare, falls back on
+// X-Idempotency-Key, and a value that cannot be read as one key is refused with 400 rather than passed on
+// without idempotency.
+func Test_New_KeyHeaders(t *testing.T) {
+	t.Parallel()
+	const legacy, otherKey = "X-Idempotency-Key", "11111111-1111-1111-1111-111111111111"
+	std, quoted := fiber.HeaderIdempotencyKey, `"`+validKey+`"`
+	for _, tc := range []struct {
+		app    fiber.Config
+		name   string
+		stored string // the key the response is stored under, none when empty
+		lines  [][2]string
+		cfg    Config
+		status int
+	}{
+		{name: "standard quoted", lines: [][2]string{{std, quoted}}, status: fiber.StatusOK, stored: validKey},
+		{name: "standard bare", lines: [][2]string{{std, validKey}}, status: fiber.StatusOK, stored: validKey},
+		{name: "legacy bare", lines: [][2]string{{legacy, validKey}}, status: fiber.StatusOK, stored: validKey},
+		{name: "legacy quoted", lines: [][2]string{{legacy, quoted}}, status: fiber.StatusOK, stored: validKey},
+		{name: "both, one quoted", lines: [][2]string{{std, quoted}, {legacy, validKey}}, status: fiber.StatusOK, stored: validKey},
+		{name: "both differ", lines: [][2]string{{std, validKey}, {legacy, otherKey}}, status: fiber.StatusBadRequest},
+		{name: "standard twice", lines: [][2]string{{std, validKey}, {std, validKey}}, status: fiber.StatusBadRequest},
+		{name: "empty then value", lines: [][2]string{{std, ""}, {std, validKey}}, status: fiber.StatusBadRequest},
+		{name: "only empty", lines: [][2]string{{std, ""}}, status: fiber.StatusOK},
+		{name: "parameters", lines: [][2]string{{std, quoted + `;v=1`}}, status: fiber.StatusOK, stored: validKey},
+		{name: "unterminated", lines: [][2]string{{std, `"` + validKey}}, status: fiber.StatusBadRequest},
+		{name: "legacy unterminated", lines: [][2]string{{legacy, `"` + validKey}}, status: fiber.StatusBadRequest},
+		{name: "escaped quote", lines: [][2]string{{std, `"` + validKey[:35] + `\""`}}, status: fiber.StatusOK, stored: validKey[:35] + `"`},
+		{name: "explicit legacy header", cfg: Config{KeyHeader: legacy}, lines: [][2]string{{std, validKey}}, status: fiber.StatusOK},
+		{name: "ConfigDefault falls back", cfg: ConfigDefault, lines: [][2]string{{legacy, validKey}}, status: fiber.StatusOK, stored: validKey},
+		{
+			name: "lower case, names kept", app: fiber.Config{DisableHeaderNormalizing: true},
+			lines: [][2]string{{"idempotency-key", validKey}}, status: fiber.StatusOK, stored: validKey,
+		},
+		{name: "immutable", app: fiber.Config{Immutable: true}, lines: [][2]string{{std, quoted}}, status: fiber.StatusOK, stored: validKey},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			s := &storagetest.Memory{}
+			cfg := tc.cfg
+			cfg.Storage, cfg.Lock = s, &stubLock{}
+			app := fiber.New(tc.app)
+			app.Use(New(cfg))
+			calls := 0
+			app.Post("/", func(c fiber.Ctx) error { calls++; return c.SendString("ok") })
+
+			resp := apptest.Do(t, app, apptest.Req(fiber.MethodPost, "/", withLines(tc.lines)))
+			require.Equal(t, tc.status, resp.StatusCode, apptest.Body(t, resp))
+			if tc.stored == "" {
+				require.Empty(t, s.Keys())
+				return
+			}
+			require.Equal(t, []string{storagePrefix + tc.stored}, s.Keys())
+			apptest.ExpectBody(t, app, apptest.Req(fiber.MethodPost, "/", withLines(tc.lines)), fiber.StatusOK, "ok")
+			require.Equal(t, 1, calls, "the second request is a replay")
+		})
+	}
+}
+
+// Test_New_RepeatedKeyHeader pins the answer to a key header repeated on several lines: 400, naming the header
+// and what is wrong with it, without the key.
+func Test_New_RepeatedKeyHeader(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(New(Config{Storage: &storagetest.Memory{}, Lock: &stubLock{}}))
+	app.Post("/", func(c fiber.Ctx) error { return c.SendString("ok") })
+
+	lines := [][2]string{{fiber.HeaderIdempotencyKey, validKey}, {fiber.HeaderIdempotencyKey, validKey}}
+	apptest.ExpectBody(t, app, apptest.Req(fiber.MethodPost, "/", withLines(lines)), fiber.StatusBadRequest,
+		"invalid idempotency key: Idempotency-Key is repeated")
+}
+
+// Test_New_EmptyQuotedKey pins that a quoted value carrying an empty key, "", is refused with 400 whatever
+// KeyHeaderValidate accepts, on either header: an empty key cannot tell one request from another, so every
+// client sending it would share one stored response. An empty header still carries no key.
+func Test_New_EmptyQuotedKey(t *testing.T) {
+	t.Parallel()
+	const legacy = "X-Idempotency-Key"
+	std, empty := fiber.HeaderIdempotencyKey, "invalid idempotency key: Idempotency-Key is empty"
+	for _, tc := range []struct {
+		name  string
+		body  string
+		lines [][2]string
+	}{
+		{name: "standard", lines: [][2]string{{std, `""`}}, body: empty},
+		{name: "parameters", lines: [][2]string{{std, `"";a=1`}}, body: empty},
+		{name: "legacy", lines: [][2]string{{legacy, `""`}}, body: "invalid idempotency key: X-Idempotency-Key is empty"},
+		{name: "standard beside a key", lines: [][2]string{{std, `""`}, {legacy, validKey}}, body: empty},
+		{name: "legacy beside a key", lines: [][2]string{{std, validKey}, {legacy, `""`}}, body: "invalid idempotency key: X-Idempotency-Key is empty"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			s := &storagetest.Memory{}
+			app := fiber.New()
+			app.Use(New(Config{Storage: s, Lock: &stubLock{}, KeyHeaderValidate: func(k string) error {
+				t.Errorf("KeyHeaderValidate was handed %q", k)
+				return nil
+			}}))
+			app.Post("/", func(fiber.Ctx) error { t.Error("the handler ran"); return nil })
+
+			apptest.ExpectBody(t, app, apptest.Req(fiber.MethodPost, "/", withLines(tc.lines)), fiber.StatusBadRequest, tc.body)
+			require.Empty(t, s.Keys())
+		})
+	}
+}
+
+// Test_New_KeyInTrailer pins that a key sent in the trailer section is not read: the draft defines a header,
+// and the router drops a request's trailer section before any handler runs, so the request goes through
+// without idempotency, as it did before.
+func Test_New_KeyInTrailer(t *testing.T) {
+	t.Parallel()
+	s := &storagetest.Memory{}
+	app := fiber.New()
+	app.Use(New(Config{Storage: s, Lock: &stubLock{}}))
+	app.Post("/", func(c fiber.Ctx) error { return c.SendString("ok") })
+
+	conn := apptest.Dial(t, apptest.Serve(t, app, fiber.ListenConfig{DisableStartupMessage: true}))
+	_, err := conn.Write([]byte("POST / HTTP/1.1\r\nHost: app.example\r\nTransfer-Encoding: chunked\r\nTrailer: Idempotency-Key\r\n" +
+		"Connection: close\r\n\r\n2\r\nok\r\n0\r\nIdempotency-Key: " + validKey + "\r\n\r\n"))
+	require.NoError(t, err)
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	require.NoError(t, err)
+	require.Equal(t, fiber.StatusOK, resp.StatusCode)
+	require.Equal(t, "ok", apptest.Body(t, resp))
+	require.Empty(t, s.Keys())
+}
+
+// Test_New_KeyHeaderValidateStatus pins the status a refused key gets: a validator's error wrapping
+// ErrInvalidIdempotencyKey answers 400, a *fiber.Error keeps its own status and a plain error stays a 500.
+func Test_New_KeyHeaderValidateStatus(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		err    error
+		name   string
+		body   string
+		status int
+	}{
+		{name: "plain error", err: errors.New("nope"), status: fiber.StatusInternalServerError, body: "nope"},
+		{name: "fiber error", err: fiber.NewError(fiber.StatusUnprocessableEntity, "custom"), status: fiber.StatusUnprocessableEntity, body: "custom"},
+		{name: "wrapped sentinel", err: fmt.Errorf("%w: custom", ErrInvalidIdempotencyKey), status: fiber.StatusBadRequest, body: "invalid idempotency key: custom"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Use(New(Config{Storage: &storagetest.Memory{}, Lock: &stubLock{}, KeyHeaderValidate: func(string) error { return tc.err }}))
+			app.Post("/", func(c fiber.Ctx) error { return c.SendString("ok") })
+
+			resp, body := idempotencyTestPost(t, app, "/", validKey)
+			require.Equal(t, tc.status, resp.StatusCode)
+			require.Equal(t, tc.body, body)
 		})
 	}
 }
@@ -834,7 +1021,7 @@ func Test_New_KeyScope_NotConsulted(t *testing.T) {
 	require.Zero(t, asked, "no key")
 
 	resp, _ := idempotencyTestPost(t, app, "/", "bad")
-	require.Equal(t, fiber.StatusInternalServerError, resp.StatusCode)
+	require.Equal(t, fiber.StatusBadRequest, resp.StatusCode)
 	require.Zero(t, asked, "invalid key")
 
 	idempotencyTestPost(t, app, "/", validKey)
@@ -979,12 +1166,12 @@ func Test_New_RoutedThroughTwice(t *testing.T) {
 		"another key in between": func(app *fiber.App, handler fiber.Handler) {
 			app.Use(New())
 			app.Post("/v1", func(c fiber.Ctx) error {
-				c.Request().Header.Set("X-Idempotency-Key", "11111111-1111-1111-1111-111111111111")
+				c.Request().Header.Set(ConfigDefault.KeyHeader, "11111111-1111-1111-1111-111111111111")
 				c.Path("/v2")
 				return c.RestartRouting()
 			})
 			app.Post("/v2", func(c fiber.Ctx) error {
-				c.Request().Header.Set("X-Idempotency-Key", validKey)
+				c.Request().Header.Set(ConfigDefault.KeyHeader, validKey)
 				c.Path("/v3")
 				return c.RestartRouting()
 			})
@@ -1064,8 +1251,464 @@ func Test_MemoryLock_WaiterCap(t *testing.T) {
 	app := fiber.New()
 	app.Use(New(Config{Lock: &stubLock{lockErr: ErrTooManyWaiters}, Storage: &storagetest.Memory{}}))
 	app.Post("/", func(c fiber.Ctx) error { return c.SendString("ok") })
-	resp, _ := idempotencyTestPost(t, app, "/", validKey)
+	resp, body := idempotencyTestPost(t, app, "/", validKey)
 	require.Equal(t, fiber.StatusConflict, resp.StatusCode)
+	require.Equal(t, ErrTooManyWaiters.Message, body, "a status the lock chose reads as the lock wrote it")
+}
+
+// keyedRequest returns a request for method and target that carries body and the idempotency key validKey.
+func keyedRequest(method, target, body string) *http.Request {
+	req := httptest.NewRequest(method, target, strings.NewReader(body))
+	req.Header.Set(ConfigDefault.KeyHeader, validKey)
+	return req
+}
+
+// postAsync sends a POST / carrying body and the key validKey through app from another goroutine and returns
+// the channel its response arrives on, for a test that has to send a second request while the first one runs.
+func postAsync(t *testing.T, app *fiber.App, body string) <-chan *http.Response {
+	t.Helper()
+	answered := make(chan *http.Response, 1)
+	go func() {
+		resp, err := app.Test(keyedRequest(fiber.MethodPost, "/", body), fiber.TestConfig{Timeout: 10 * time.Second, FailOnTimeout: true})
+		assert.NoError(t, err)
+		answered <- resp
+	}()
+	return answered
+}
+
+// blockingHandler is a handler that, on its first call, signals entered and waits for release; it counts
+// its calls in calls.
+func blockingHandler(entered, release chan struct{}, calls *atomic.Int32) fiber.Handler {
+	return func(c fiber.Ctx) error {
+		if calls.Add(1) == 1 {
+			close(entered)
+			<-release
+		}
+		return c.SendString("done")
+	}
+}
+
+// Test_New_ConflictWhileInProgress pins the default answer to a duplicate whose first request still runs:
+// 409 at once, as draft -09 asks, and the stored response once the first one is done.
+func Test_New_ConflictWhileInProgress(t *testing.T) {
+	t.Parallel()
+	entered, release := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	app := fiber.New()
+	app.Use(New())
+	app.Post("/", blockingHandler(entered, release, &calls))
+
+	first := postAsync(t, app, "")
+	apptest.Recv(t, entered, 5*time.Second, "the first request reached the handler")
+	resp, body := idempotencyTestPost(t, app, "/", validKey)
+	require.Equal(t, fiber.StatusConflict, resp.StatusCode)
+	require.Equal(t, "a request with this idempotency key is still in progress", body)
+
+	close(release)
+	resp = apptest.Recv(t, first, 10*time.Second, "the first request finished")
+	require.Equal(t, fiber.StatusOK, resp.StatusCode)
+	require.Equal(t, "done", apptest.Body(t, resp))
+	_, body = idempotencyTestPost(t, app, "/", validKey)
+	require.Equal(t, "done", body)
+	require.Equal(t, int32(1), calls.Load())
+}
+
+// Test_New_MemoryLockWaits pins that MemoryLock keeps the waiting of earlier versions: a duplicate that
+// arrives while the first request runs waits for it and gets the stored response.
+func Test_New_MemoryLockWaits(t *testing.T) {
+	t.Parallel()
+	entered, release := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	lock := NewMemoryLock()
+	app := fiber.New()
+	app.Use(New(Config{Lock: lock}))
+	app.Post("/", blockingHandler(entered, release, &calls))
+
+	first := postAsync(t, app, "")
+	apptest.Recv(t, entered, 5*time.Second, "the first request reached the handler")
+	second := postAsync(t, app, "")
+	require.Eventually(t, func() bool {
+		lock.mu.Lock()
+		defer lock.mu.Unlock()
+		held, ok := lock.keys[validKey]
+		return ok && held.locked == 2
+	}, 5*time.Second, time.Millisecond, "the second request waits for the lock")
+
+	close(release)
+	for _, answered := range []<-chan *http.Response{first, second} {
+		resp := apptest.Recv(t, answered, 10*time.Second)
+		require.Equal(t, fiber.StatusOK, resp.StatusCode)
+		require.Equal(t, "done", apptest.Body(t, resp))
+	}
+	require.Equal(t, int32(1), calls.Load())
+}
+
+// fingerprintBody is a Config.Fingerprint that identifies a request by its body as received, as the docs do.
+func fingerprintBody(c fiber.Ctx) []byte { return c.Request().Body() }
+
+// Test_New_Fingerprint pins that, with Fingerprint set, a key is replayed only to the request it was stored
+// for: another body, query, path or method gets 422 without running the handler or reading as a replay.
+func Test_New_Fingerprint(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, method, target, body string
+		status                     int
+	}{
+		{name: "same request", method: fiber.MethodPost, target: "/", body: "a", status: fiber.StatusOK},
+		{name: "other body", method: fiber.MethodPost, target: "/", body: "b", status: fiber.StatusUnprocessableEntity},
+		{name: "other query", method: fiber.MethodPost, target: "/?x=1", body: "a", status: fiber.StatusUnprocessableEntity},
+		{name: "other path", method: fiber.MethodPost, target: "/other", body: "a", status: fiber.StatusUnprocessableEntity},
+		{name: "other method", method: fiber.MethodPut, target: "/", body: "a", status: fiber.StatusUnprocessableEntity},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			var fromCache []bool
+			app.Use(func(c fiber.Ctx) error {
+				err := c.Next()
+				fromCache = append(fromCache, IsFromCache(c))
+				return err
+			})
+			app.Use(New(Config{Storage: &storagetest.Memory{}, Lock: &stubLock{}, Fingerprint: fingerprintBody}))
+			calls := 0
+			handler := func(c fiber.Ctx) error { calls++; return c.SendString(string(c.Body()) + ":" + strconv.Itoa(calls)) }
+			app.Post("/", handler)
+			app.Post("/other", handler)
+			app.Put("/", handler)
+
+			apptest.ExpectBody(t, app, keyedRequest(fiber.MethodPost, "/", "a"), fiber.StatusOK, "a:1")
+			want := "a:1"
+			if tc.status != fiber.StatusOK {
+				want = "idempotency key reused with a different request"
+			}
+			apptest.ExpectBody(t, app, keyedRequest(tc.method, tc.target, tc.body), tc.status, want)
+			require.Equal(t, 1, calls)
+			require.Equal(t, []bool{false, tc.status == fiber.StatusOK}, fromCache)
+		})
+	}
+}
+
+// Test_New_Fingerprint_StoredEntries pins how a fingerprint meets an entry stored without one, by an earlier
+// version or an instance without Fingerprint, and a stored one meets a config without it: both replay.
+func Test_New_Fingerprint_StoredEntries(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		fingerprint func(fiber.Ctx) []byte
+		name        string
+		stored      []byte // the digest stored with the entry
+	}{
+		{name: "entry without digest", fingerprint: fingerprintBody},
+		{name: "config without fingerprint", stored: bytes.Repeat([]byte{1}, 32)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			bs, err := (&response{Body: []byte("stored"), StatusCode: fiber.StatusCreated, Fingerprint: tc.stored}).MarshalMsg(nil)
+			require.NoError(t, err)
+			app := fiber.New()
+			app.Use(New(Config{
+				Storage:     &storagetest.Memory{Data: map[string][]byte{storagePrefix + validKey: bs}},
+				Lock:        &stubLock{},
+				Fingerprint: tc.fingerprint,
+			}))
+			app.Post("/", func(fiber.Ctx) error { return errors.New("the handler must not run") })
+
+			apptest.ExpectBody(t, app, keyedRequest(fiber.MethodPost, "/", "a"), fiber.StatusCreated, "stored")
+		})
+	}
+}
+
+// Test_New_Fingerprint_Waiter pins that a duplicate with another body that waited behind the first request,
+// as MemoryLock lets it, is refused with 422 once the first one is stored.
+func Test_New_Fingerprint_Waiter(t *testing.T) {
+	t.Parallel()
+	entered, release := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	lock := NewMemoryLock()
+	app := fiber.New()
+	app.Use(New(Config{Lock: lock, Fingerprint: fingerprintBody}))
+	app.Post("/", blockingHandler(entered, release, &calls))
+
+	first := postAsync(t, app, "a")
+	apptest.Recv(t, entered, 5*time.Second, "the first request reached the handler")
+	second := postAsync(t, app, "b")
+	require.Eventually(t, func() bool {
+		lock.mu.Lock()
+		defer lock.mu.Unlock()
+		held, ok := lock.keys[validKey]
+		return ok && held.locked == 2
+	}, 5*time.Second, time.Millisecond, "the second request waits for the lock")
+
+	close(release)
+	resp := apptest.Recv(t, first, 10*time.Second)
+	require.Equal(t, fiber.StatusOK, resp.StatusCode)
+	require.Equal(t, "done", apptest.Body(t, resp))
+	resp = apptest.Recv(t, second, 10*time.Second)
+	require.Equal(t, fiber.StatusUnprocessableEntity, resp.StatusCode)
+	require.Equal(t, "idempotency key reused with a different request", apptest.Body(t, resp))
+	require.Equal(t, int32(1), calls.Load())
+}
+
+// Test_New_Fingerprint_NotStored pins that a digest of the payload is stored with the response, never the
+// payload itself.
+func Test_New_Fingerprint_NotStored(t *testing.T) {
+	t.Parallel()
+	s := &storagetest.Memory{}
+	app := fiber.New()
+	app.Use(New(Config{Storage: s, Lock: &stubLock{}, Fingerprint: fingerprintBody}))
+	app.Post("/", func(c fiber.Ctx) error { return c.SendString("ok") })
+
+	apptest.ExpectBody(t, app, keyedRequest(fiber.MethodPost, "/", "secret-payload"), fiber.StatusOK, "ok")
+	require.Len(t, s.Data, 1)
+	require.NotContains(t, string(s.Data[storagePrefix+validKey]), "secret-payload")
+	var res response
+	_, err := res.UnmarshalMsg(s.Data[storagePrefix+validKey])
+	require.NoError(t, err)
+	require.Len(t, res.Fingerprint, 32)
+}
+
+// Test_New_Fingerprint_HandlerRewritesBody pins that the digest is taken before the handler runs, so a
+// handler that rewrites the request body does not turn the honest retry into a 422.
+func Test_New_Fingerprint_HandlerRewritesBody(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(New(Config{Storage: &storagetest.Memory{}, Lock: &stubLock{}, Fingerprint: fingerprintBody}))
+	calls := 0
+	app.Post("/", func(c fiber.Ctx) error {
+		calls++
+		c.Request().SetBodyString("changed")
+		return c.SendString("ok")
+	})
+
+	for range 2 {
+		apptest.ExpectBody(t, app, keyedRequest(fiber.MethodPost, "/", "a"), fiber.StatusOK, "ok")
+	}
+	require.Equal(t, 1, calls)
+}
+
+// Test_New_RequireKey pins that, with RequireKey set, a request the middleware applies to that carries no key
+// is refused with 400, as the draft asks of an operation documented to require the header.
+func Test_New_RequireKey(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(New(Config{Storage: &storagetest.Memory{}, Lock: &stubLock{}, RequireKey: true}))
+	calls := 0
+	handler := func(c fiber.Ctx) error { calls++; return c.SendString("ok") }
+	app.Get("/", handler)
+	app.Post("/", handler)
+
+	apptest.ExpectBody(t, app, apptest.Req(fiber.MethodPost, "/"), fiber.StatusBadRequest, "missing idempotency key")
+	empty := apptest.Req(fiber.MethodPost, "/", withLines([][2]string{{fiber.HeaderIdempotencyKey, ""}}))
+	apptest.ExpectBody(t, app, empty, fiber.StatusBadRequest, "missing idempotency key")
+	require.Zero(t, calls)
+	apptest.ExpectBody(t, app, "/", fiber.StatusOK, "ok") // Next skips a safe method
+	apptest.ExpectBody(t, app, keyedRequest(fiber.MethodPost, "/", ""), fiber.StatusOK, "ok")
+	require.Equal(t, 2, calls)
+}
+
+// Test_New_RequireKey_RefusedRequest pins that RequireKey leaves a request the server refused while reading it
+// to that refusal: the Use chain replayed for it gets no 400 of its own.
+func Test_New_RequireKey_RefusedRequest(t *testing.T) {
+	t.Parallel()
+	app := fiber.New(fiber.Config{BodyLimit: 8})
+	var seen []error
+	app.Use(func(c fiber.Ctx) error {
+		err := c.Next()
+		seen = append(seen, err)
+		return err
+	})
+	app.Use(New(Config{Storage: &storagetest.Memory{}, Lock: &stubLock{}, RequireKey: true}))
+	app.Post("/", func(c fiber.Ctx) error { return c.SendString("ok") })
+
+	_, err := app.Test(httptest.NewRequest(fiber.MethodPost, "/", strings.NewReader(strings.Repeat("x", 64))))
+	require.ErrorIs(t, err, fasthttp.ErrBodyTooLarge)
+	require.NotEmpty(t, seen, "the Use chain ran for the refused request")
+	for _, err := range seen {
+		require.NotErrorIs(t, err, ErrMissingIdempotencyKey)
+	}
+}
+
+// Test_New_ReplayHeader pins that ReplayHeader marks a replay, and only a replay, so a client can tell the
+// stored response from a first answer, which goes out as the handler wrote it.
+func Test_New_ReplayHeader(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, header, set string // set: the value the handler writes to the header, none when empty
+		first, replay     []string
+	}{
+		{name: "marked", header: "Idempotent-Replayed", replay: []string{"true"}},
+		{name: "handler sets it", header: "Idempotent-Replayed", set: "false", first: []string{"false"}, replay: []string{"true"}},
+		{name: "off"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Use(New(Config{Storage: &storagetest.Memory{}, Lock: &stubLock{}, ReplayHeader: tc.header}))
+			app.Post("/", func(c fiber.Ctx) error {
+				if tc.set != "" {
+					c.Set("Idempotent-Replayed", tc.set)
+				}
+				return c.SendString("ok")
+			})
+
+			first := apptest.ExpectBody(t, app, keyedRequest(fiber.MethodPost, "/", ""), fiber.StatusOK, "ok")
+			require.Equal(t, tc.first, first.Header.Values("Idempotent-Replayed"))
+			replay := apptest.ExpectBody(t, app, keyedRequest(fiber.MethodPost, "/", ""), fiber.StatusOK, "ok")
+			require.Equal(t, tc.replay, replay.Header.Values("Idempotent-Replayed"))
+		})
+	}
+}
+
+// Test_New_MaxEntries pins that MaxEntries bounds the default storage: storing a response beyond it drops the
+// oldest, whose retry runs the handler again, while the newer one still replays.
+func Test_New_MaxEntries(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(New(Config{MaxEntries: 1}))
+	calls := 0
+	app.Post("/", func(c fiber.Ctx) error { calls++; return c.SendString(strconv.Itoa(calls)) })
+
+	const otherKey = "11111111-1111-1111-1111-111111111111"
+	for _, step := range []struct{ key, want string }{{validKey, "1"}, {otherKey, "2"}, {otherKey, "2"}, {validKey, "3"}, {validKey, "3"}} {
+		_, body := idempotencyTestPost(t, app, "/", step.key)
+		require.Equal(t, step.want, body)
+	}
+}
+
+// Test_New_MaxEntries_Panics pins that a MaxEntries that cannot bound anything stops the app at start: one
+// below zero, or one set with a Storage of the app's own, which MaxEntries does not reach.
+func Test_New_MaxEntries_Panics(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, want string
+		cfg        Config
+	}{
+		{name: "negative", cfg: Config{MaxEntries: -1}, want: "idempotency: MaxEntries must not be negative"},
+		{
+			name: "with storage", cfg: Config{MaxEntries: 1, Storage: &storagetest.Memory{}},
+			want: "idempotency: MaxEntries bounds the default storage only and cannot be set with Storage",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			require.PanicsWithValue(t, tc.want, func() { New(tc.cfg) })
+		})
+	}
+}
+
+// Test_New_Fingerprint_EncodedSlash pins that the digest keeps the path as Fiber routes it: /a%2Fb, one
+// segment, and /a/b, two, are different requests, so the key stored for one is refused on the other.
+func Test_New_Fingerprint_EncodedSlash(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(New(Config{Storage: &storagetest.Memory{}, Lock: &stubLock{}, Fingerprint: fingerprintBody}))
+	app.Post("/:name", func(c fiber.Ctx) error { return c.SendString("one segment") })
+	app.Post("/a/b", func(c fiber.Ctx) error { return c.SendString("two segments") })
+
+	apptest.ExpectBody(t, app, keyedRequest(fiber.MethodPost, "/a%2Fb", "x"), fiber.StatusOK, "one segment")
+	apptest.ExpectBody(t, app, keyedRequest(fiber.MethodPost, "/a/b", "x"), fiber.StatusUnprocessableEntity,
+		"idempotency key reused with a different request")
+}
+
+// Test_New_Fingerprint_EffectiveQuery pins that the digest covers the request as the handler sees it: a query
+// argument middleware set before this one, here from a header, tells apart two requests that sent the same query,
+// while the honest retry still replays.
+func Test_New_Fingerprint_EffectiveQuery(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		c.Request().URI().QueryArgs().Set("tenant", c.Get("X-Tenant"))
+		return c.Next()
+	})
+	app.Use(New(Config{Storage: &storagetest.Memory{}, Lock: &stubLock{}, Fingerprint: fingerprintBody}))
+	app.Post("/", func(c fiber.Ctx) error { return c.SendString("tenant " + c.Query("tenant")) })
+	tenant := func(name string) *http.Request {
+		req := keyedRequest(fiber.MethodPost, "/?tenant=", "x")
+		req.Header.Set("X-Tenant", name)
+		return req
+	}
+
+	apptest.ExpectBody(t, app, tenant("a"), fiber.StatusOK, "tenant a")
+	apptest.ExpectBody(t, app, tenant("b"), fiber.StatusUnprocessableEntity, "idempotency key reused with a different request")
+	apptest.ExpectBody(t, app, tenant("a"), fiber.StatusOK, "tenant a")
+}
+
+// Test_New_Fingerprint_QuerySpelling pins that the digest keeps the query as the client spelled it while no
+// middleware changed the arguments: /?a=%20b and /?a=+b carry the same argument, but a handler reading
+// c.OriginalURL() tells them apart, so the key stored for one is refused on the other.
+func Test_New_Fingerprint_QuerySpelling(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(New(Config{Storage: &storagetest.Memory{}, Lock: &stubLock{}, Fingerprint: fingerprintBody}))
+	app.Post("/", func(c fiber.Ctx) error { return c.SendString(c.OriginalURL()) })
+
+	apptest.ExpectBody(t, app, keyedRequest(fiber.MethodPost, "/?a=%20b", "x"), fiber.StatusOK, "/?a=%20b")
+	apptest.ExpectBody(t, app, keyedRequest(fiber.MethodPost, "/?a=+b", "x"), fiber.StatusUnprocessableEntity,
+		"idempotency key reused with a different request")
+	apptest.ExpectBody(t, app, keyedRequest(fiber.MethodPost, "/?a=%20b", "x"), fiber.StatusOK, "/?a=%20b")
+}
+
+// Test_New_Fingerprint_Delimiters pins that the parts of the digest cannot run into each other: with
+// UnescapePath, a decoded path may hold '?' or NUL, and /a with the body "/b?\x00P" is not /a%3F%00/b with "P".
+func Test_New_Fingerprint_Delimiters(t *testing.T) {
+	t.Parallel()
+	app := fiber.New(fiber.Config{UnescapePath: true})
+	app.Use(New(Config{Storage: &storagetest.Memory{}, Lock: &stubLock{}, Fingerprint: fingerprintBody}))
+	app.Post("/*", func(c fiber.Ctx) error { return c.SendString("ok") })
+
+	apptest.ExpectBody(t, app, keyedRequest(fiber.MethodPost, "/a", "/b?\x00P"), fiber.StatusOK, "ok")
+	apptest.ExpectBody(t, app, keyedRequest(fiber.MethodPost, "/a%3F%00/b", "P"), fiber.StatusUnprocessableEntity,
+		"idempotency key reused with a different request")
+}
+
+// Test_New_Fingerprint_UndecodableBody pins why the documented Fingerprint reads the body as received: with a
+// Content-Encoding Fiber cannot decode, c.Body() answers 415 and returns the same error text for every body,
+// while the raw body leaves the response alone and still tells two requests apart.
+func Test_New_Fingerprint_UndecodableBody(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(New(Config{Storage: &storagetest.Memory{}, Lock: &stubLock{}, Fingerprint: fingerprintBody}))
+	app.Post("/", func(c fiber.Ctx) error { return c.SendString("done") })
+	encoded := func(body string) *http.Request {
+		req := keyedRequest(fiber.MethodPost, "/", body)
+		req.Header.Set(fiber.HeaderContentEncoding, "unknown")
+		return req
+	}
+
+	apptest.ExpectBody(t, app, encoded("a"), fiber.StatusOK, "done")
+	apptest.ExpectBody(t, app, encoded("b"), fiber.StatusUnprocessableEntity, "idempotency key reused with a different request")
+}
+
+// Test_New_MaxEntries_NegativeDefault pins that New() with no config refuses a negative MaxEntries set on
+// ConfigDefault, as it does one passed in a Config.
+//
+// conventions:ignore parallel: it changes ConfigDefault, which every parallel test that calls New() reads
+func Test_New_MaxEntries_NegativeDefault(t *testing.T) {
+	saved := ConfigDefault
+	t.Cleanup(func() { ConfigDefault = saved })
+	ConfigDefault.MaxEntries = -1
+	require.PanicsWithValue(t, "idempotency: MaxEntries must not be negative", func() { New() })
+}
+
+// Test_New_PanicUnlocksKey pins that a handler that panics releases its key: the next request with it runs
+// the handler instead of being refused with 409 for as long as the process lives.
+func Test_New_PanicUnlocksKey(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(recoverer.New())
+	app.Use(New())
+	var calls atomic.Int32
+	app.Post("/", func(c fiber.Ctx) error {
+		if calls.Add(1) == 1 {
+			panic("boom")
+		}
+		return c.SendString("ok")
+	})
+
+	resp, _ := idempotencyTestPost(t, app, "/", validKey)
+	require.Equal(t, fiber.StatusInternalServerError, resp.StatusCode)
+	resp, body := idempotencyTestPost(t, app, "/", validKey)
+	require.Equal(t, fiber.StatusOK, resp.StatusCode)
+	require.Equal(t, "ok", body)
 }
 
 // The response is stored after the handler returns, so a handler's own deferred

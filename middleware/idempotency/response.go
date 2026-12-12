@@ -9,6 +9,9 @@ package idempotency
 type response struct {
 	Headers map[string][]string `msg:"hs,limit=1024"` // HTTP header count norms are well below this.
 
-	Body       []byte `msg:"b"` // Idempotency bodies are bounded by storage policy, not msgp limits.
-	StatusCode int    `msg:"sc"`
+	Body []byte `msg:"b"` // Idempotency bodies are bounded by storage policy, not msgp limits.
+	// Fingerprint is the SHA-256 digest of the request the response answers, when Config.Fingerprint is
+	// set, and empty otherwise.
+	Fingerprint []byte `msg:"fp,omitempty,zerocopy"` // Left out when empty; compared within the request only, so it may share the stored bytes.
+	StatusCode  int    `msg:"sc"`
 }

@@ -79,6 +79,12 @@ func (z *response) DecodeMsg(dc *msgp.Reader) (err error) {
 				err = msgp.WrapError(err, "Body")
 				return
 			}
+		case "fp":
+			z.Fingerprint, err = dc.ReadBytes(z.Fingerprint)
+			if err != nil {
+				err = msgp.WrapError(err, "Fingerprint")
+				return
+			}
 		case "sc":
 			z.StatusCode, err = dc.ReadInt()
 			if err != nil {
@@ -98,55 +104,83 @@ func (z *response) DecodeMsg(dc *msgp.Reader) (err error) {
 
 // EncodeMsg implements msgp.Encodable
 func (z *response) EncodeMsg(en *msgp.Writer) (err error) {
-	// map header, size 3
-	// write "hs"
-	err = en.Append(0x83, 0xa2, 0x68, 0x73)
+	// check for omitted fields
+	zb0001Len := uint32(4)
+	var zb0001Mask uint8 /* 4 bits */
+	_ = zb0001Mask
+	if z.Fingerprint == nil {
+		zb0001Len--
+		zb0001Mask |= 0x4
+	}
+	// variable map header, size zb0001Len
+	err = en.Append(0x80 | uint8(zb0001Len))
 	if err != nil {
 		return
 	}
-	err = en.WriteMapHeader(uint32(len(z.Headers)))
-	if err != nil {
-		err = msgp.WrapError(err, "Headers")
-		return
-	}
-	for za0001, za0002 := range z.Headers {
-		err = en.WriteString(za0001)
+
+	// skip if no fields are to be emitted
+	if zb0001Len != 0 {
+		// write "hs"
+		err = en.Append(0xa2, 0x68, 0x73)
+		if err != nil {
+			return
+		}
+		err = en.WriteMapHeader(uint32(len(z.Headers)))
 		if err != nil {
 			err = msgp.WrapError(err, "Headers")
 			return
 		}
-		err = en.WriteArrayHeader(uint32(len(za0002)))
+		for za0001, za0002 := range z.Headers {
+			err = en.WriteString(za0001)
+			if err != nil {
+				err = msgp.WrapError(err, "Headers")
+				return
+			}
+			err = en.WriteArrayHeader(uint32(len(za0002)))
+			if err != nil {
+				err = msgp.WrapError(err, "Headers", za0001)
+				return
+			}
+			for za0003 := range za0002 {
+				err = en.WriteString(za0002[za0003])
+				if err != nil {
+					err = msgp.WrapError(err, "Headers", za0001, za0003)
+					return
+				}
+			}
+		}
+		// write "b"
+		err = en.Append(0xa1, 0x62)
 		if err != nil {
-			err = msgp.WrapError(err, "Headers", za0001)
 			return
 		}
-		for za0003 := range za0002 {
-			err = en.WriteString(za0002[za0003])
+		err = en.WriteBytes(z.Body)
+		if err != nil {
+			err = msgp.WrapError(err, "Body")
+			return
+		}
+		if (zb0001Mask & 0x4) == 0 { // if not omitted
+			// write "fp"
+			err = en.Append(0xa2, 0x66, 0x70)
 			if err != nil {
-				err = msgp.WrapError(err, "Headers", za0001, za0003)
+				return
+			}
+			err = en.WriteBytes(z.Fingerprint)
+			if err != nil {
+				err = msgp.WrapError(err, "Fingerprint")
 				return
 			}
 		}
-	}
-	// write "b"
-	err = en.Append(0xa1, 0x62)
-	if err != nil {
-		return
-	}
-	err = en.WriteBytes(z.Body)
-	if err != nil {
-		err = msgp.WrapError(err, "Body")
-		return
-	}
-	// write "sc"
-	err = en.Append(0xa2, 0x73, 0x63)
-	if err != nil {
-		return
-	}
-	err = en.WriteInt(z.StatusCode)
-	if err != nil {
-		err = msgp.WrapError(err, "StatusCode")
-		return
+		// write "sc"
+		err = en.Append(0xa2, 0x73, 0x63)
+		if err != nil {
+			return
+		}
+		err = en.WriteInt(z.StatusCode)
+		if err != nil {
+			err = msgp.WrapError(err, "StatusCode")
+			return
+		}
 	}
 	return
 }
@@ -154,23 +188,41 @@ func (z *response) EncodeMsg(en *msgp.Writer) (err error) {
 // MarshalMsg implements msgp.Marshaler
 func (z *response) MarshalMsg(b []byte) (o []byte, err error) {
 	o = msgp.Require(b, z.Msgsize())
-	// map header, size 3
-	// string "hs"
-	o = append(o, 0x83, 0xa2, 0x68, 0x73)
-	o = msgp.AppendMapHeader(o, uint32(len(z.Headers)))
-	for za0001, za0002 := range z.Headers {
-		o = msgp.AppendString(o, za0001)
-		o = msgp.AppendArrayHeader(o, uint32(len(za0002)))
-		for za0003 := range za0002 {
-			o = msgp.AppendString(o, za0002[za0003])
-		}
+	// check for omitted fields
+	zb0001Len := uint32(4)
+	var zb0001Mask uint8 /* 4 bits */
+	_ = zb0001Mask
+	if z.Fingerprint == nil {
+		zb0001Len--
+		zb0001Mask |= 0x4
 	}
-	// string "b"
-	o = append(o, 0xa1, 0x62)
-	o = msgp.AppendBytes(o, z.Body)
-	// string "sc"
-	o = append(o, 0xa2, 0x73, 0x63)
-	o = msgp.AppendInt(o, z.StatusCode)
+	// variable map header, size zb0001Len
+	o = append(o, 0x80|uint8(zb0001Len))
+
+	// skip if no fields are to be emitted
+	if zb0001Len != 0 {
+		// string "hs"
+		o = append(o, 0xa2, 0x68, 0x73)
+		o = msgp.AppendMapHeader(o, uint32(len(z.Headers)))
+		for za0001, za0002 := range z.Headers {
+			o = msgp.AppendString(o, za0001)
+			o = msgp.AppendArrayHeader(o, uint32(len(za0002)))
+			for za0003 := range za0002 {
+				o = msgp.AppendString(o, za0002[za0003])
+			}
+		}
+		// string "b"
+		o = append(o, 0xa1, 0x62)
+		o = msgp.AppendBytes(o, z.Body)
+		if (zb0001Mask & 0x4) == 0 { // if not omitted
+			// string "fp"
+			o = append(o, 0xa2, 0x66, 0x70)
+			o = msgp.AppendBytes(o, z.Fingerprint)
+		}
+		// string "sc"
+		o = append(o, 0xa2, 0x73, 0x63)
+		o = msgp.AppendInt(o, z.StatusCode)
+	}
 	return
 }
 
@@ -247,6 +299,12 @@ func (z *response) UnmarshalMsg(bts []byte) (o []byte, err error) {
 				err = msgp.WrapError(err, "Body")
 				return
 			}
+		case "fp":
+			z.Fingerprint, bts, err = msgp.ReadBytesZC(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "Fingerprint")
+				return
+			}
 		case "sc":
 			z.StatusCode, bts, err = msgp.ReadIntBytes(bts)
 			if err != nil {
@@ -277,6 +335,6 @@ func (z *response) Msgsize() (s int) {
 			}
 		}
 	}
-	s += 2 + msgp.BytesPrefixSize + len(z.Body) + 3 + msgp.IntSize
+	s += 2 + msgp.BytesPrefixSize + len(z.Body) + 3 + msgp.BytesPrefixSize + len(z.Fingerprint) + 3 + msgp.IntSize
 	return
 }
