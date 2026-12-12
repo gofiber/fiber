@@ -15,10 +15,12 @@ import (
 	"testing"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/binder"
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/gofiber/fiber/v3/middleware/sse"
 
 	"github.com/stretchr/testify/require"
+	"github.com/valyala/fasthttp"
 )
 
 // negotiatedPet has only json tags, so XML names its elements after the Go fields, as the _xml component does.
@@ -405,6 +407,26 @@ type recursiveQuery struct {
 	Nodes recursiveNodes `query:"nodes"`
 }
 
+// Test_OpenAPI_BracketKeyMatchesTheBinder runs each key through the query binder, which files a value under the key
+// as it reads it, and through bracketKey.
+func Test_OpenAPI_BracketKeyMatchesTheBinder(t *testing.T) {
+	t.Parallel()
+	for _, key := range []string{"page", "ids[]", "pa[]ge", "filter[name]", "a[b][c]", "a[]b[]", "limit[", "limit]", "a]b[", "q[a", "[]", "x[[y]]"} {
+		t.Run(key, func(t *testing.T) {
+			t.Parallel()
+			var req fasthttp.Request
+			req.URI().QueryArgs().Add(key, "1")
+			out := map[string][]string{}
+			err := (&binder.QueryBinding{}).Bind(&req, &out)
+			got, ok := bracketKey(key)
+			require.Equal(t, err == nil, ok)
+			if ok {
+				require.Equal(t, map[string][]string{got: {"1"}}, out)
+			}
+		})
+	}
+}
+
 func Test_OpenAPI_TypedStrictRejectsUnknownQueryParameters(t *testing.T) {
 	t.Parallel()
 	app := fiber.New(fiber.Config{ErrorHandler: ProblemErrorHandler})
@@ -437,6 +459,13 @@ func Test_OpenAPI_TypedStrictRejectsUnknownQueryParameters(t *testing.T) {
 		},
 		// The binder drops an empty pair of brackets, so limit[] is limit, a scalar too.
 		{name: "empty brackets on a scalar", target: "/search?limit[]=7", status: fiber.StatusOK, want: `{"echo":"7 []"}`},
+		{
+			name: "unmatched brackets", target: "/search?limit%5B=7&limit%5D=8&q[a=1", status: fiber.StatusBadRequest,
+			want: `{"title":"Bad Request","status":400,"detail":"The request failed validation.","errors":[
+				{"field":"limit[","in":"query","rule":"unknown","detail":"is not a parameter of the route"},
+				{"field":"limit]","in":"query","rule":"unknown","detail":"is not a parameter of the route"},
+				{"field":"q[a","in":"query","rule":"unknown","detail":"is not a parameter of the route"}]}`,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -709,26 +738,69 @@ type hiddenBody struct {
 	Inner embeddedHidden `json:"inner"`
 }
 
+// hiddenQueryPart is an unexported embed whose promoted Limit is query-only, beside a promoted body field.
+type hiddenQueryPart struct {
+	Note  string `json:"note"`
+	Limit int    `query:"limit"`
+}
+
+type embedsHiddenQuery struct {
+	Name string `json:"name"`
+	hiddenQueryPart
+}
+
+type hiddenQueryBody struct {
+	Inner embedsHiddenQuery `json:"inner"`
+}
+
+func Test_OpenAPI_TypedClearsFieldsPromotedFromUnexportedEmbeds(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	Typed(app, fiber.MethodPost, "/nested", func(_ fiber.Ctx, req *hiddenQueryBody) (*userResponse, error) {
+		return &userResponse{Echo: fmt.Sprintf("%s %s %d", req.Inner.Name, req.Inner.Note, req.Inner.Limit)}, nil
+	})
+	Typed(app, fiber.MethodPost, "/top", func(_ fiber.Ctx, req *embedsHiddenQuery) (*userResponse, error) {
+		return &userResponse{Echo: fmt.Sprintf("%s %s %d", req.Name, req.Note, req.Limit)}, nil
+	})
+	require.JSONEq(t, `{"echo":"a n 0"}`, apptest.Body(t, apptest.Expect(t, app,
+		rfJSONPost("/nested", `{"inner":{"name":"a","note":"n","limit":5}}`), fiber.StatusOK)), "the body cannot set a promoted query-only field")
+	require.JSONEq(t, `{"echo":"a n 0"}`, apptest.Body(t, apptest.Expect(t, app,
+		rfJSONPost("/top", `{"name":"a","note":"n","limit":5}`), fiber.StatusOK)), "nor at the top level")
+}
+
 func Test_OpenAPI_TypedClearsWhatItCannotRebuild(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
-	Typed(app, fiber.MethodPost, "/", func(_ fiber.Ctx, req *hiddenBody) (*userResponse, error) {
+	echo := func(_ fiber.Ctx, req *hiddenBody) (*userResponse, error) {
 		return &userResponse{Echo: fmt.Sprintf("%s %d", req.Inner.Name, req.Inner.Page)}, nil
-	})
-	Typed(app, fiber.MethodPost, "/strict", func(_ fiber.Ctx, req *hiddenBody) (*userResponse, error) {
-		return &userResponse{Echo: fmt.Sprintf("%s %d", req.Inner.Name, req.Inner.Page)}, nil
-	}, WithStrictBody())
+	}
+	Typed(app, fiber.MethodPost, "/", echo)
+	Typed(app, fiber.MethodPost, "/strict", echo, WithStrictBody())
+	Typed(app, fiber.MethodPost, "/fresh", echo)
 	for _, path := range []string{"/", "/strict"} {
 		require.JSONEq(t, `{"echo":"a 0"}`, apptest.Body(t, apptest.Expect(t, app, rfJSONPost(path, `{"inner":{"name":"a","page":5}}`), fiber.StatusOK)), path)
 	}
 
-	// Concurrent first requests only read what registration prepared (run with -race).
-	results := make(chan int, 8)
-	for range 8 {
-		go func() { results <- apptest.Do(t, app, rfJSONPost("/", `{"inner":{"name":"a","page":5}}`)).StatusCode }()
+	// Concurrent first requests to a route no request reached yet only read what registration prepared (run with
+	// -race). The workers only send what they got: the assertions run here, on the test goroutine.
+	type result struct {
+		err  error
+		resp *http.Response
 	}
+	start, results := make(chan struct{}), make(chan result, 8)
 	for range 8 {
-		require.Equal(t, fiber.StatusOK, apptest.Recv(t, results, boundedTimeout, "a request"))
+		go func() {
+			<-start
+			resp, err := app.Test(rfJSONPost("/fresh", `{"inner":{"name":"a","page":5}}`))
+			results <- result{resp: resp, err: err}
+		}()
+	}
+	close(start)
+	for range 8 {
+		got := apptest.Recv(t, results, boundedTimeout, "a request")
+		require.NoError(t, got.err)
+		require.Equal(t, fiber.StatusOK, got.resp.StatusCode)
+		require.JSONEq(t, `{"echo":"a 0"}`, apptest.Body(t, got.resp))
 	}
 }
 

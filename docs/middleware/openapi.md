@@ -479,9 +479,12 @@ openapi.Doc(app.Get("/items", listItems)).
 
 `Style` must be one OpenAPI allows for the location: `matrix`, `label` or `simple`
 for `path`; `form`, `spaceDelimited`, `pipeDelimited` or `deepObject` for
-`query`; `simple` for `header`; `form` for `cookie`; and none for `querystring`,
-which its `Content` describes. Another one panics, in `AddParameter` and in the
-parameters of `Defaults`, `PathItems` and `Middleware`.
+`query`; `simple` for `header`; `form` or `cookie` for `cookie`; and none for
+`querystring`, which its `Content` describes. Another one panics, in
+`AddParameter` and in the parameters of `Defaults`, `PathItems` and
+`Middleware`. The `cookie` style is new in OpenAPI 3.2: an older document
+leaves it out, so the parameter has `form`, the default there, which explodes
+by default as `cookie` does.
 
 ### Path parameter constraints
 
@@ -701,8 +704,9 @@ bind it (a field tagged `json:"-" form:"name"` is a form field).
   JSON body for a `uri:"id"` field, is ignored rather than rejected. That holds
   inside nested values too: a parameter-only field of a nested struct is left
   out of the type the body decodes into, and where the type is kept (one with
-  its own `UnmarshalJSON`, or one a recursive type reaches again) the field is
-  cleared after decoding. A request
+  its own `UnmarshalJSON`, one a recursive type reaches again, or one that
+  embeds an unexported struct) the field is cleared after decoding, including a
+  field such an embedded struct promotes. A request
   that does not bind or validate gets a `400`, except where the binder returns a
   `*fiber.Error` of its own, such as the `422` for a body whose `Content-Type`
   it cannot decode.
@@ -819,7 +823,9 @@ openapi.Typed(app, fiber.MethodGet, "/users", listUsers, openapi.WithStrict())
 Query names match as the binder matches them: case-insensitively, and by the
 name before a `[` or a `.`, so `ids[]=1` and `filter[name]=x` reach the fields
 `ids` and `filter`. Keys are read with the binder's bracket rules, so an empty
-`[]` is dropped (`limit[]=2` is `limit=2`), and what follows the name must suit
+`[]` is dropped (`limit[]=2` and `li[]mit=2` are `limit=2`), a key whose
+brackets do not match (`limit[=2`) is rejected as unknown, and what follows the
+name must suit
 its field: a nested key (`filter[name]`, `filter.name`, `items[0]`) only a map,
 a struct or a list of them; `q.typo` for a plain string is rejected, as the
 binder would ignore it.
@@ -870,7 +876,8 @@ up to 32 of them, without the values:
   `allOf`, `anyOf`, `oneOf`, `not` and `if`/`then`/`else`. Another keyword or
   format is ignored. Numbers are compared exactly from their decimal digits and
   exponent, without expanding them, so `1e1000000` costs no more than `1`; a
-  number whose exponent has more than 15 digits is rejected.
+  number whose exponent has more than 15 digits is rejected, unless it is zero
+  (`0e1000000000000000` is `0`).
 - **Parameters** are read as the binder reads them: a query name
   case-insensitively and with `ids[]` for `ids`, and from the spelling of the
   name that appears last in the request where several do (`?page=1&Page=2&page=3`
@@ -897,8 +904,10 @@ up to 32 of them, without the values:
 
 The route documents its `400`, and a `415` when it has a JSON body, whose media
 type is documented as `application/json` whatever `DefaultConsumes` says. `Typed`
-panics on a route whose body is bound from a form or XML, and on a pattern Go's
-`regexp` package cannot compile. `TypedSSE` takes it too, for the stream's
+panics on a route whose body is bound from a form or XML, on a pattern Go's
+`regexp` package cannot compile, and on a numeric bound (`minimum`, `maximum`,
+their exclusive forms, `multipleOf`) the checker cannot hold exactly, such as a
+`json.Number` whose exponent has more than 15 digits. `TypedSSE` takes it too, for the stream's
 request.
 
 #### Error responses of a typed route
@@ -1422,7 +1431,7 @@ than a malformed spec served in production:
 | `Params` | the model is not a struct, or the location is not `path`/`query`/`header`/`cookie` |
 | `Errors`, `ErrorsFrom`, `Typed` with `WithErrors`, `WithErrorsFrom` | a status is outside 400–599, or an error is nil |
 | `Typed` with `WithStrictBody` | the route has no JSON body |
-| `Typed` with `WithSchemaValidation` | the body is bound from a form or XML, or a pattern does not compile |
+| `Typed` with `WithSchemaValidation` | the body is bound from a form or XML, a pattern does not compile, or a numeric bound cannot be held exactly |
 | `Typed` with `WithProduces` | a media type has no encoder, is listed twice, or is XML for a response that is not a struct |
 | `Typed` with `WithRequestTransform`, `WithResponseTransform` | the transform is for another type than the route's request or response |
 | `OperationID` | the id is empty |

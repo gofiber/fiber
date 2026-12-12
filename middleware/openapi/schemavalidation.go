@@ -155,11 +155,11 @@ func hasNestedQueryKeys(c fiber.Ctx, param *parameter) bool {
 		return paramValues(c, param) != nil
 	}
 	for key := range c.RequestCtx().QueryArgs().All() {
-		name := utils.UnsafeString(key)
-		if cut := strings.IndexAny(name, "[."); cut > 0 {
+		name, wellFormed := bracketKey(utils.UnsafeString(key))
+		if cut := strings.IndexByte(name, '.'); cut > 0 {
 			name = name[:cut]
 		}
-		if utils.EqualFold(name, param.Name) {
+		if wellFormed && utils.EqualFold(name, param.Name) {
 			return true
 		}
 	}
@@ -167,9 +167,9 @@ func hasNestedQueryKeys(c fiber.Ctx, param *parameter) bool {
 }
 
 // paramValues returns the raw values of a parameter, or nil when the request does not send it. A query parameter is
-// matched as the binder matches it: case-insensitively, and named ids by ids[] too. The binder groups the values by
-// the exact spelling of their key, in the order each spelling first appears, and the group it reads last replaces
-// the others: for ?page=1&Page=2&page=3 it binds 2, from the group of Page.
+// matched as the binder matches it: case-insensitively, its key read by bracketKey, so ids[] and i[]ds are ids too.
+// The binder groups the values by the exact spelling of their key once read so, in the order each spelling first
+// appears, and the group it reads last replaces the others: for ?page=1&Page=2&page=3 it binds 2, from Page's group.
 func paramValues(c fiber.Ctx, param *parameter) []string {
 	switch param.In {
 	case ParamInPath:
@@ -182,11 +182,8 @@ func paramValues(c fiber.Ctx, param *parameter) []string {
 			index  map[string]int
 		)
 		for key, value := range c.RequestCtx().QueryArgs().All() {
-			name := utils.UnsafeString(key)
-			if base, found := strings.CutSuffix(name, "[]"); found {
-				name = base
-			}
-			if !utils.EqualFold(name, param.Name) {
+			name, wellFormed := bracketKey(utils.UnsafeString(key))
+			if !wellFormed || !utils.EqualFold(name, param.Name) {
 				continue
 			}
 			if index == nil {
@@ -339,6 +336,18 @@ func newSchemaChecker(owner string, components map[string]map[string]any, schema
 		node, ok := v.(map[string]any)
 		if !ok || depth > maxSchemaDepth {
 			return // a Boolean schema, or a value that is no schema
+		}
+		for _, key := range [...]string{schemaKeyMinimum, schemaKeyMaximum, "exclusiveMinimum", "exclusiveMaximum", "multipleOf"} {
+			// A bound the checker cannot hold exactly would be skipped on every request; a 3.0 exclusive bound is a
+			// Boolean, not a number.
+			if raw, found := node[key]; found {
+				if _, flag := raw.(bool); flag {
+					continue
+				}
+				if _, known := schemaDecimal(raw); !known {
+					panic(fmt.Sprintf("openapi: WithSchemaValidation on %s cannot hold the %s %v exactly", owner, key, raw))
+				}
+			}
 		}
 		if pattern, ok := node["pattern"].(string); ok {
 			if _, known := c.patterns[pattern]; !known {
@@ -616,9 +625,11 @@ func jsonEqual(schemaValue, value any) bool {
 		got, valid := parseDecimal(string(number))
 		return known && valid && want.cmp(got) == 0
 	}
+	// The schema side may be written in Go types, such as [][]string or a named string type, which compare as the
+	// JSON they publish: by kind, element by element.
 	switch v := value.(type) {
 	case []any:
-		list, ok := schemaValue.([]any)
+		list, ok := listOf(schemaValue)
 		if !ok || len(list) != len(v) {
 			return false
 		}
@@ -629,16 +640,23 @@ func jsonEqual(schemaValue, value any) bool {
 		}
 		return true
 	case map[string]any:
-		object, ok := schemaValue.(map[string]any)
-		if !ok || len(object) != len(v) {
+		object := reflect.ValueOf(schemaValue)
+		if object.Kind() != reflect.Map || object.Type().Key().Kind() != reflect.String || object.Len() != len(v) {
 			return false
 		}
-		for key, item := range object {
-			if other, found := v[key]; !found || !jsonEqual(item, other) {
+		iter := object.MapRange()
+		for iter.Next() {
+			if other, found := v[iter.Key().String()]; !found || !jsonEqual(iter.Value().Interface(), other) {
 				return false
 			}
 		}
 		return true
+	case string:
+		text := reflect.ValueOf(schemaValue)
+		return text.Kind() == reflect.String && text.String() == v
+	case bool:
+		flag := reflect.ValueOf(schemaValue)
+		return flag.Kind() == reflect.Bool && flag.Bool() == v
 	default:
 		return schemaValue == value
 	}
@@ -655,8 +673,8 @@ type jsonDecimal struct {
 	neg    bool
 }
 
-// parseDecimal reads a number in JSON syntax; false for another syntax or an exponent of more than
-// maxDecimalExponentDigits digits.
+// parseDecimal reads a number in JSON syntax; false for another syntax or, unless the number is zero, an exponent of
+// more than maxDecimalExponentDigits digits.
 func parseDecimal(text string) (jsonDecimal, bool) {
 	var d jsonDecimal
 	if strings.HasPrefix(text, "-") {
@@ -669,7 +687,13 @@ func parseDecimal(text string) (jsonDecimal, bool) {
 	}
 	if hasExponent {
 		digits := strings.TrimLeft(strings.TrimPrefix(strings.TrimPrefix(exponent, "+"), "-"), "0")
-		if strings.TrimLeft(exponent, "+-") == "" || strings.Trim(digits, "0123456789") != "" || len(digits) > maxDecimalExponentDigits {
+		if strings.TrimLeft(exponent, "+-") == "" || strings.Trim(digits, "0123456789") != "" {
+			return jsonDecimal{}, false
+		}
+		if strings.Trim(whole+fraction, "0") == "" {
+			return jsonDecimal{}, true // zero, whatever its exponent
+		}
+		if len(digits) > maxDecimalExponentDigits {
 			return jsonDecimal{}, false
 		}
 		if digits != "" {

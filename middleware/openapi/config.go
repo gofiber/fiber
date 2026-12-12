@@ -799,6 +799,8 @@ func (d dialect) hasQueryMethod() bool { return d.since(release32) }
 
 func (d dialect) hasQuerystringLocation() bool { return d.since(release32) }
 
+func (d dialect) hasCookieStyle() bool { return d.since(release32) }
+
 func (d dialect) hasServerName() bool { return d.since(release32) }
 
 // hasTagMetadata reports whether a Tag Object may carry a summary, a parent and a kind (3.2+).

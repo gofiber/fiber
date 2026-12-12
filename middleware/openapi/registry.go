@@ -665,13 +665,13 @@ func resolveSchemaModels(schema map[string]any, visited map[reflect.Type]bool, r
 	return out
 }
 
-// listOf reads any slice as a list of values.
+// listOf reads any slice or array as a list of values, as encoding/json publishes both.
 func listOf(v any) ([]any, bool) {
 	if v == nil {
 		return nil, false
 	}
 	rv := reflect.ValueOf(v)
-	if rv.Kind() != reflect.Slice {
+	if rv.Kind() != reflect.Slice && rv.Kind() != reflect.Array {
 		return nil, false
 	}
 	list := make([]any, rv.Len())

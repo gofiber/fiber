@@ -277,6 +277,19 @@ func Test_OpenAPI_ValidationErrorsNameBodyFieldsByTheRequestsEncoding(t *testing
 		require.NoError(t, json.Unmarshal([]byte(apptest.Body(t, apptest.Expect(t, app, strictPost("/", contentType, body), fiber.StatusBadRequest))), &problem))
 		require.Equal(t, want, problem.Errors[0].Field, contentType)
 	}
+
+	// The body was decoded as JSON before the transform changed the Content-Type, so the error names the JSON key.
+	Typed(app, fiber.MethodPost, "/transformed", func(_ fiber.Ctx, _ *jsonOrForm) (*Empty, error) { return &Empty{}, nil },
+		WithRequestTransform(func(c fiber.Ctx, _ *jsonOrForm) error {
+			c.Request().Header.SetContentType(fiber.MIMEApplicationForm)
+			return nil
+		}))
+	var problem struct {
+		Errors []FieldError `json:"errors"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(apptest.Body(t, apptest.Expect(t, app,
+		strictPost("/transformed", fiber.MIMEApplicationJSON, "{}"), fiber.StatusBadRequest))), &problem))
+	require.Equal(t, "name", problem.Errors[0].Field)
 }
 
 func Test_OpenAPI_ValidationErrorKeepsTheDefaultErrorHandlerAnswer(t *testing.T) {

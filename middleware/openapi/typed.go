@@ -13,9 +13,11 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/binder"
+	"github.com/gofiber/fiber/v3/internal/bodystream"
 	"github.com/gofiber/fiber/v3/middleware/sse"
 	"github.com/gofiber/utils/v2"
 	utilsstrings "github.com/gofiber/utils/v2/strings"
+	"github.com/valyala/fasthttp"
 )
 
 // Empty is the response type of a typed route that answers with no body.
@@ -864,7 +866,7 @@ func bodyTypeChildren(t reflect.Type) []reflect.Type {
 	case reflect.Struct:
 		children := make([]reflect.Type, 0, t.NumField())
 		for i := range t.NumField() {
-			if field := t.Field(i); field.IsExported() {
+			if field := t.Field(i); field.IsExported() || promotedEmbed(&field) {
 				children = append(children, field.Type)
 			}
 		}
@@ -1003,6 +1005,17 @@ func (b *bodyTypes) rebuildStruct(t reflect.Type) (reflect.Type, bool) {
 	return reflect.StructOf(fields), true
 }
 
+// promotedEmbed reports whether field is an unexported embedded struct whose exported fields encoding/json decodes
+// as the outer struct's own: one with no name in its json tag. A pointer to an unexported struct is not, since the
+// decoder cannot allocate one.
+func promotedEmbed(field *reflect.StructField) bool {
+	if field.IsExported() || !field.Anonymous || field.Type.Kind() != reflect.Struct {
+		return false
+	}
+	name, _, _ := strings.Cut(field.Tag.Get(tagJSON), ",")
+	return name == ""
+}
+
 // isParamOnlyField reports whether a struct field is bound only from a parameter, never from the body.
 func isParamOnlyField(field *reflect.StructField) bool {
 	return field.Tag.Get(tagJSON) != "-" && !isBodyField(field)
@@ -1046,6 +1059,9 @@ func (p paramOnlyTypes) reach(t reflect.Type) bool {
 			for i := range t.NumField() {
 				field := t.Field(i)
 				if !field.IsExported() {
+					if promotedEmbed(&field) {
+						walk(field.Type)
+					}
 					continue
 				}
 				if isParamOnlyField(&field) {
@@ -1122,6 +1138,10 @@ func (p paramOnlyTypes) clearValue(v reflect.Value, entered int, visited map[uin
 		for i := range t.NumField() {
 			field := t.Field(i)
 			if !field.IsExported() {
+				if promotedEmbed(&field) {
+					// The embed itself cannot be set, but the exported fields it promotes can, as the decoder sets them.
+					p.clearValue(v.Field(i), entered, visited)
+				}
 				continue
 			}
 			if entered > 0 && isParamOnlyField(&field) {
@@ -1355,6 +1375,7 @@ func (r *typedRequest[Req]) read(c fiber.Ctx) (*Req, error) {
 		}
 	}
 	req := new(Req)
+	bodyTag := requestBodyTag(c, r.bodyTag) // as the binder reads it, before a transform can change the Content-Type
 	sources, err := r.binding.bind(c, req)
 	if err != nil {
 		return nil, err
@@ -1362,7 +1383,7 @@ func (r *typedRequest[Req]) read(c fiber.Ctx) (*Req, error) {
 	if err := r.transform(c, req); err != nil {
 		return nil, err
 	}
-	if err := validateTyped(c, req, r.reqType, requestBodyTag(c, r.bodyTag), sources); err != nil {
+	if err := validateTyped(c, req, r.reqType, bodyTag, sources); err != nil {
 		return nil, err
 	}
 	return req, nil
@@ -1404,24 +1425,31 @@ func (s querySuffixes) allow(suffix string) bool {
 }
 
 // bracketKey reads a query key as the binder does (parseParamSquareBrackets): a bracketed part is a dotted one, and
-// an empty pair of brackets is dropped, so ids[] is ids, limit[] is limit and filter[name] is filter.name.
-func bracketKey(key string) string {
+// an empty pair of brackets is dropped, so ids[] is ids, pa[]ge is page and filter[name] is filter.name. It is false
+// for a key whose brackets do not match, such as limit[, which the binder rejects; a key without "[" is read as is.
+func bracketKey(key string) (string, bool) {
 	if strings.IndexByte(key, '[') < 0 {
-		return key
+		return key, true
 	}
 	out := make([]byte, 0, len(key))
+	open := 0
 	for i := 0; i < len(key); i++ {
 		switch key[i] {
 		case '[':
+			open++
 			if i+1 < len(key) && key[i+1] != ']' {
 				out = append(out, '.')
 			}
 		case ']':
+			open--
+			if open < 0 {
+				return "", false
+			}
 		default:
 			out = append(out, key[i])
 		}
 	}
-	return string(out)
+	return string(out), open == 0
 }
 
 // requestBodyTag is the tag the binder read the body of c by, as its Content-Type selects the decoder: form for a
@@ -1446,11 +1474,12 @@ func (r *typedRequest[Req]) rejectUnknownQuery(c fiber.Ctx) error {
 	var fields []FieldError
 	var reported map[string]struct{}
 	for key := range c.RequestCtx().QueryArgs().All() {
-		name, suffix := bracketKey(utils.UnsafeString(key)), ""
+		name, wellFormed := bracketKey(utils.UnsafeString(key))
+		suffix := ""
 		if cut := strings.IndexByte(name, '.'); cut > 0 {
 			name, suffix = name[:cut], name[cut:]
 		}
-		if accepts, known := r.strictQuery[utilsstrings.ToLower(name)]; known && accepts.allow(suffix) {
+		if accepts, known := r.strictQuery[utilsstrings.ToLower(name)]; wellFormed && known && accepts.allow(suffix) {
 			continue
 		}
 		if reported == nil {
@@ -1509,21 +1538,20 @@ func readBody(c fiber.Ctx) ([]byte, error) {
 }
 
 // hasRequestBody reports whether the request carries a body, by its bytes on the wire: a gzip body that decodes to
-// nothing is still a body, which the decoder then rejects. A streamed body is read through Ctx.BodyRaw, which holds
-// it to BodyLimit before anything else drains it (fasthttp's own read of a stream has no limit), and answers one
-// over the limit 413.
+// nothing is still a body, which the decoder then rejects. A streamed body is buffered first, held to BodyLimit
+// before anything else drains it (fasthttp's own read of a stream has no limit), and its failure is returned as the
+// body binders return it, whatever the response holds: 413 past the limit, 400 for a read that failed.
 func hasRequestBody(c fiber.Ctx) (bool, error) {
-	if !c.Request().IsBodyStream() {
-		return len(c.Request().Body()) > 0, nil
+	req := c.Request()
+	if req.IsBodyStream() {
+		if err := bodystream.Buffer(req, c.App().Server().MaxRequestBodySize); err != nil {
+			if errors.Is(err, fasthttp.ErrBodyTooLarge) {
+				return false, fiber.ErrRequestEntityTooLarge
+			}
+			return false, fiber.NewError(fiber.StatusBadRequest, "Bad request: the body could not be read")
+		}
 	}
-	prior := c.Response().StatusCode()
-	c.Response().SetStatusCode(fiber.StatusOK)
-	raw := c.BodyRaw()
-	if c.Response().StatusCode() == fiber.StatusRequestEntityTooLarge {
-		return false, fiber.ErrRequestEntityTooLarge
-	}
-	c.Response().SetStatusCode(prior)
-	return len(raw) > 0, nil
+	return len(req.Body()) > 0, nil
 }
 
 // decodeOneJSON decodes the single JSON value a decoder reads into out, returning errTrailingJSON for anything but

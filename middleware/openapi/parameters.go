@@ -40,6 +40,22 @@ func filterParams(extras []RouteParameter, drop func(p *RouteParameter) bool) []
 	return extras
 }
 
+// settleCookieStyle leaves out the cookie style before OpenAPI 3.2, which does not have it: such a parameter has the
+// form style, the default for a cookie, which explodes by default as the cookie style does. The parameters are
+// copied before one is changed, since they belong to the route or the configuration.
+func settleCookieStyle(params []RouteParameter, d dialect) []RouteParameter {
+	if d.hasCookieStyle() || !slices.ContainsFunc(params, func(p RouteParameter) bool { return p.Style == paramStyleCookie }) {
+		return params
+	}
+	params = slices.Clone(params)
+	for i := range params {
+		if params[i].Style == paramStyleCookie {
+			params[i].Style = ""
+		}
+	}
+	return params
+}
+
 func dropQuerystringParameters(extras []RouteParameter) []RouteParameter {
 	return filterParams(extras, func(p *RouteParameter) bool { return effectiveLocation(p.In) == ParamInQuerystring })
 }

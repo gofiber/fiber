@@ -664,13 +664,17 @@ func docReturns(status int, model any, mediaTypes ...string) func(op *Operation)
 
 // validParamLocation reports whether the normalized location is one a parameter may have; models cannot use "querystring".
 // parameterStyles are the styles OpenAPI allows a parameter of each location (Parameter Object, style values). A
-// querystring parameter is described by its content, and takes none.
+// querystring parameter is described by its content, and takes none. The cookie style is OpenAPI 3.2's: an older
+// document leaves it out (settleCookieStyle).
 var parameterStyles = map[ParamLocation][]string{
 	ParamInPath:   {"matrix", "label", "simple"},
 	ParamInQuery:  {"form", "spaceDelimited", "pipeDelimited", "deepObject"},
 	ParamInHeader: {"simple"},
-	ParamInCookie: {"form"},
+	ParamInCookie: {"form", paramStyleCookie},
 }
+
+// paramStyleCookie is the style OpenAPI 3.2 adds for a cookie parameter.
+const paramStyleCookie = "cookie"
 
 // validParamStyle reports whether a parameter of location may have style; no style is always valid.
 func validParamStyle(location ParamLocation, style string) bool {

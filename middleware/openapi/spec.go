@@ -621,6 +621,7 @@ func (b *specBuilder) buildOperation(r *fiber.Route, facts *routeFacts, variant 
 	// What Config.Defaults supplies comes first, so a declared parameter of the same name and location replaces it.
 	declared := append(slices.Clone(facts.defaultParams), facts.declared...)
 	extras := remapRouteParameters(append(declared, doc.Parameters...), variant.PathParamAliases, variant.ParamNames)
+	extras = settleCookieStyle(extras, b.dialect)
 	if b.dialect.hasQuerystringLocation() {
 		extras = dropQueryAlongsideQuerystring(extras)
 	} else {
@@ -818,6 +819,7 @@ func (b *specBuilder) pathExtras() map[string]pathExtra {
 			_, named := placeholders[p.Name]
 			return effectiveLocation(p.In) == ParamInPath && !named
 		})
+		declared = settleCookieStyle(declared, b.dialect)
 		if b.dialect.hasQuerystringLocation() {
 			declared = dropQueryAlongsideQuerystring(declared)
 		} else {

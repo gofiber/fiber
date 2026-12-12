@@ -888,6 +888,7 @@ func (v docValidator) pathItem(tb testing.TB, pathKey string, item map[string]an
 	templateParams := pathTemplateNames(pathKey)
 	inherited := parameterKeys(tb, "path item", pathKey, item["parameters"])
 	v.querystringRule(tb, "path item", pathKey, inherited, nil)
+	v.cookieStyleRule(tb, "path item", pathKey, item["parameters"])
 	v.servers(tb, item["servers"], "path "+pathKey)
 	for method, rawOp := range item {
 		switch method {
@@ -943,6 +944,21 @@ func parameterKeys(tb testing.TB, method, pathKey string, rawParams any) map[str
 	return keys
 }
 
+// cookieStyleRule enforces the cookie style of OpenAPI 3.2: it exists only from 3.2, and only for a cookie.
+func (v docValidator) cookieStyleRule(tb testing.TB, method, pathKey string, rawParams any) {
+	tb.Helper()
+	params, ok := rawParams.([]any)
+	if !ok {
+		return
+	}
+	for _, rawParam := range params {
+		if param, isObject := rawParam.(map[string]any); isObject && param["style"] == "cookie" {
+			require.Truef(tb, v.is32(), "%s %s cookie style needs OpenAPI 3.2", method, pathKey)
+			require.Equalf(tb, "cookie", param["in"], "%s %s cookie style is only for a cookie", method, pathKey)
+		}
+	}
+}
+
 // querystringRule enforces OpenAPI 3.2: the querystring location exists only from 3.2, at most one querystring
 // parameter, and none beside a query parameter, counting what an operation inherits from its path item (an own
 // parameter overrides an inherited one of the same name).
@@ -982,6 +998,7 @@ func (v docValidator) operation(tb testing.TB, method, pathKey string, op map[st
 
 	declaredPathParams := validateParameters(tb, method, pathKey, op)
 	v.querystringRule(tb, method, pathKey, parameterKeys(tb, method, pathKey, op["parameters"]), inherited)
+	v.cookieStyleRule(tb, method, pathKey, op["parameters"])
 	for name := range templateParams {
 		_, declared := declaredPathParams[name]
 		require.Truef(tb, declared, "%s %s missing path parameter %q for template", method, pathKey, name)
@@ -1129,7 +1146,8 @@ func Test_OpenAPI_GeneratedSpecIsValid(t *testing.T) {
 				Name: "fields", In: "query", Style: "form", Explode: new(true),
 				Deprecated: true, AllowEmptyValue: true, AllowReserved: true,
 				Schema: map[string]any{"type": "array"},
-			})
+			}).
+			AddParameter(RouteParameter{Name: "prefs", In: ParamInCookie, Style: "cookie"})
 		app.Get("/files/*", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
 		app.Get("/items/:id?", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
 		Doc(app.Query("/search", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })).
@@ -1207,6 +1225,8 @@ func Test_validateOpenAPIDocument_VersionRules(t *testing.T) {
 		qs     = `{"name":"qs","in":"querystring","content":{"application/x-www-form-urlencoded":{}}}`
 		qsB    = `{"name":"other","in":"querystring","content":{"application/x-www-form-urlencoded":{}}}`
 		server = `[{"url":"https://example.com","name":"prod"}]`
+		// cookieStyle uses the cookie style OpenAPI 3.2 adds.
+		cookieStyle = `{"name":"prefs","in":"cookie","style":"cookie","schema":{}}`
 	)
 	doc := func(version, top, item string) string {
 		return `{"openapi":"` + version + `","info":{"title":"t","version":"1"}` + top + `,"paths":{"/x":{` + item + `}}}`
@@ -1237,11 +1257,32 @@ func Test_validateOpenAPIDocument_VersionRules(t *testing.T) {
 		{name: "querystring on 3.1", raw: doc("3.1.0", "", op(qs)), reject: true},
 		{name: "path item querystring on 3.1", raw: doc("3.1.0", "", `"parameters":[`+qs+`],"get":{`+ok+`}`), reject: true},
 		{name: "path item querystring on 3.2", raw: doc("3.2.0", "", `"parameters":[`+qs+`],"get":{`+ok+`}`)},
+		{name: "cookie style on 3.1", raw: doc("3.1.0", "", op(cookieStyle)), reject: true},
+		{name: "path item cookie style on 3.1", raw: doc("3.1.0", "", `"parameters":[`+cookieStyle+`],"get":{`+ok+`}`), reject: true},
+		{name: "cookie style on 3.2", raw: doc("3.2.0", "", op(cookieStyle))},
+		{name: "cookie style on a query", raw: doc("3.2.0", "", op(`{"name":"q","in":"query","style":"cookie","schema":{}}`)), reject: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			require.Equal(t, tc.reject, rejectsDocument(t, tc.raw))
+		})
+	}
+}
+
+func Test_OpenAPI_CookieStyleNeedsOpenAPI32(t *testing.T) {
+	t.Parallel()
+	for version, want := range map[string]any{"3.2.0": "cookie", "3.1.1": nil, "3.0.3": nil} {
+		t.Run(version, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			Doc(app.Get("/a", omOK)).AddParameter(RouteParameter{Name: "prefs", In: ParamInCookie, Style: "cookie"})
+			cookie := []RouteParameter{{Name: "theme", In: ParamInCookie, Style: "cookie"}}
+			spec := modelSpec(t, app, Config{OpenAPIVersion: version, PathItems: map[string]PathItem{"/a": {Parameters: cookie}}})
+			// Before 3.2 the style is left out: form, the default there, explodes by default as cookie does.
+			require.Equal(t, want, chainParams(t, modelOperation(t, spec, "/a", "get"))["cookie:prefs"]["style"])
+			require.Equal(t, want, chainParams(t, pathItem(t, spec, "/a"))["cookie:theme"]["style"])
+			require.Equal(t, "cookie", cookie[0].Style, "the configuration is not changed")
 		})
 	}
 }

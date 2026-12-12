@@ -467,6 +467,16 @@ func Test_OpenAPI_SchemaCheckBooleanSubschemasAndTypedEnums(t *testing.T) {
 	typed := map[string]any{"type": "string", "enum": []string{"ok"}}
 	require.Empty(t, checkValue(t, typed, `"ok"`))
 	require.Equal(t, []string{"enum"}, checkValue(t, typed, `"other"`), "an enum written as []string is enforced")
+	nested := map[string]any{"enum": [][]string{{"a"}}}
+	require.Empty(t, checkValue(t, nested, `["a"]`), "a typed entry compares as the JSON it publishes")
+	require.Equal(t, []string{"enum"}, checkValue(t, nested, `["b"]`))
+	require.Empty(t, checkValue(t, map[string]any{"enum": []svColor{"red"}}, `"red"`), "a named string type compares as its string")
+	require.Equal(t, []string{"enum"}, checkValue(t, map[string]any{"enum": []svColor{"red"}}, `"blue"`))
+	require.Empty(t, checkValue(t, map[string]any{"const": svColor("red")}, `"red"`))
+	require.Empty(t, checkValue(t, map[string]any{"const": svFlag(true)}, `true`))
+	require.Empty(t, checkValue(t, map[string]any{"const": map[string]int{"a": 1}}, `{"a":1}`))
+	require.Equal(t, []string{"const"}, checkValue(t, map[string]any{"const": map[string]int{"a": 1}}, `{"a":2}`))
+	require.Empty(t, checkValue(t, map[string]any{"const": [2]int{1, 2}}, `[1,2]`))
 
 	require.NotPanics(t, func() {
 		newSchemaChecker("test", nil, map[string]any{"type": "object", "example": map[string]any{"pattern": "["}, "default": map[string]any{"pattern": "("}})
@@ -499,6 +509,16 @@ func Test_jsonDecimal(t *testing.T) {
 		_, ok := parseDecimal(bad)
 		require.False(t, ok, bad)
 	}
+	for _, zero := range []string{"0e1000000000000000", "-0.00E-99999999999999999999", "0e+1234567890123456789012"} {
+		require.Zero(t, parse(zero).sign(), "a zero is zero whatever its exponent: %s", zero)
+	}
+	require.Equal(t, []string{"maximum"}, checkValue(t, map[string]any{"maximum": json.Number("0e1000000000000000")}, `1`))
+	require.PanicsWithValue(t, `openapi: WithSchemaValidation on test cannot hold the maximum 1e1000000000000000 exactly`, func() {
+		newSchemaChecker("test", nil, map[string]any{"properties": map[string]any{"n": map[string]any{"maximum": json.Number("1e1000000000000000")}}})
+	})
+	require.NotPanics(t, func() {
+		newSchemaChecker("test", nil, map[string]any{"minimum": 1, "maximum": 2.5, "multipleOf": json.Number("0.5"), "exclusiveMinimum": true})
+	}, "a 3.0 exclusiveMinimum is a Boolean, not a bound")
 	require.True(t, parse("1e1000000").isInt())
 	require.False(t, parse("1.5").isInt())
 	require.True(t, parse("20").isInt())
@@ -612,7 +632,14 @@ func Test_OpenAPI_TypedStreamedBodyKeepsTheBodyLimit(t *testing.T) {
 	Typed(app, fiber.MethodPost, "/plain", ok)
 	small := `{"name":"a"}`
 	large := `{"name":"` + strings.Repeat("a", 4096) + `"}`
-	for _, path := range []string{"/schema", "/strict", "/plain"} {
+	// Behind a middleware that wrote a response body, Ctx.Body no longer answers 413 itself: the limit still holds.
+	written := app.Group("/written", func(c fiber.Ctx) error {
+		c.Response().SetBodyString("partial")
+		return c.Next()
+	})
+	Typed(written, fiber.MethodPost, "/schema", ok, WithSchemaValidation())
+	Typed(written, fiber.MethodPost, "/strict", ok, WithStrictBody())
+	for _, path := range []string{"/schema", "/strict", "/plain", "/written/schema", "/written/strict"} {
 		apptest.Expect(t, app, rfJSONPost(path, small), fiber.StatusNoContent)
 		apptest.Expect(t, app, rfJSONPost(path, large), fiber.StatusRequestEntityTooLarge)
 	}
@@ -626,6 +653,12 @@ func Test_OpenAPI_TypedStreamedBodyKeepsTheBodyLimit(t *testing.T) {
 		apptest.Expect(t, app, req, fiber.StatusBadRequest)
 	}
 }
+
+// svColor and svFlag are named types a SchemaProvider can write an enum or a const with.
+type (
+	svColor string
+	svFlag  bool
+)
 
 type svParams struct {
 	Filter map[string]string `query:"filter,required"`
@@ -647,6 +680,10 @@ func Test_OpenAPI_SchemaValidationReadsParametersAsTheBinder(t *testing.T) {
 		svErrors(t, app, apptest.Req(fiber.MethodGet, "/?filter[name]=x&Sort=name&page=%2B101")))
 	require.Equal(t, []FieldError{{Field: "page", In: "query", Rule: "maximum", Param: "100", Detail: "must be at most 100"}},
 		svErrors(t, app, apptest.Req(fiber.MethodGet, "/?filter.name=x&Sort=name&page=2&page=101")))
+	// The binder drops empty brackets inside a key too, so pa[]ge is page, read with it as one spelling.
+	require.Equal(t, []FieldError{{Field: "page", In: "query", Rule: "maximum", Param: "100", Detail: "must be at most 100"}},
+		svErrors(t, app, apptest.Req(fiber.MethodGet, "/?filter[name]=x&Sort=name&page=2&pa[]ge=101")))
+	apptest.Expect(t, app, "/?fil[]ter[name]=x&Sort=name", fiber.StatusNoContent)
 	require.Equal(t, []FieldError{{Field: "filter", In: "query", Rule: "required", Detail: "is required"}},
 		svErrors(t, app, apptest.Req(fiber.MethodGet, "/?Sort=age")), "an object is present through any nested key")
 	require.Equal(t, []FieldError{
