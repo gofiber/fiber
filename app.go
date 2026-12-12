@@ -98,7 +98,8 @@ type App struct {
 	// pendingRouteHooks are automatic HEAD routes whose OnRoute hooks have not run because an earlier one
 	// failed. Guarded by mutex.
 	pendingRouteHooks []*Route
-	// entryRegs is the reverse of regEntries. Guarded by mutex.
+	// entryRegs is the reverse of regEntries for the registrations that merged into a route after the one that
+	// filed it, whose id the route holds itself; most routes have none. Guarded by mutex.
 	entryRegs map[*Route][]uint64
 	// newCtxFunc
 	newCtxFunc func(app *App) CustomCtx

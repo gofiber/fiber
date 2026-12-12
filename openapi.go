@@ -136,28 +136,42 @@ func (app *App) trackRegistrationLocked(id uint64, route *Route, group *Group) {
 func (app *App) indexRouteLocked(id uint64, route *Route) {
 	if app.regEntries == nil {
 		app.regEntries = make(map[uint64][]*Route)
-		app.entryRegs = make(map[*Route][]uint64)
 	}
 	entries := app.regEntries[id]
 	if n := len(entries); n > 0 && entries[n-1] == route {
 		return
 	}
+	if entries == nil && id == route.id {
+		// The registration files one copy in each of its stacks: size the list once.
+		entries = make([]*Route, 0, max(route.copies, 1))
+	}
 	app.regEntries[id] = append(entries, route)
-	app.entryRegs[route] = append(app.entryRegs[route], id)
+	if id != route.id {
+		// A later registration merged into the route: the route holds only the id of the one that filed it.
+		if app.entryRegs == nil {
+			app.entryRegs = make(map[*Route][]uint64)
+		}
+		app.entryRegs[route] = append(app.entryRegs[route], id)
+	}
 }
 
 // unindexRouteLocked drops a removed entry from its registrations; the caller must hold app.mutex.
 func (app *App) unindexRouteLocked(route *Route) {
+	app.unindexFromLocked(route.id, route)
 	for _, id := range app.entryRegs[route] {
-		entries := slices.DeleteFunc(app.regEntries[id], func(entry *Route) bool { return entry == route })
-		if len(entries) == 0 {
-			delete(app.regEntries, id)
-			delete(app.regGroups, id)
-			continue
-		}
-		app.regEntries[id] = entries
+		app.unindexFromLocked(id, route)
 	}
 	delete(app.entryRegs, route)
+}
+
+func (app *App) unindexFromLocked(id uint64, route *Route) {
+	entries := slices.DeleteFunc(app.regEntries[id], func(entry *Route) bool { return entry == route })
+	if len(entries) == 0 {
+		delete(app.regEntries, id)
+		delete(app.regGroups, id)
+		return
+	}
+	app.regEntries[id] = entries
 }
 
 // RoutesRevision returns a counter bumped on every route change, for lock-free staleness checks.

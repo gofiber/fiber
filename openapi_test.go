@@ -495,6 +495,10 @@ func Test_RemoveRoute_ClearsBothRegistrationIndexes(t *testing.T) {
 	app.Get("/a", testHandlerOK).Name("a")
 	app.Get("/a", testHandlerOK)
 	app.Get("/b", testHandlerOK).Name("b")
+	app.mutex.Lock()
+	merged := len(app.entryRegs)
+	app.mutex.Unlock()
+	require.Equal(t, 1, merged, "only the merge is in the reverse index: a route holds the id that filed it")
 
 	app.RemoveRoute("/a", MethodGet)
 	app.mutex.Lock()
@@ -502,7 +506,7 @@ func Test_RemoveRoute_ClearsBothRegistrationIndexes(t *testing.T) {
 	reverse := len(app.entryRegs)
 	app.mutex.Unlock()
 	require.Equal(t, 1, remaining, "only /b stays indexed")
-	require.Equal(t, 1, reverse)
+	require.Zero(t, reverse)
 	require.Empty(t, app.GetRoute("a").Path)
 	require.Equal(t, "/b", app.GetRoute("b").Path)
 

@@ -645,6 +645,15 @@ func Test_OpenAPI_TypedStreamedBodyKeepsTheBodyLimit(t *testing.T) {
 		apptest.Expect(t, app, rfJSONPost(path, small), fiber.StatusNoContent)
 		apptest.Expect(t, app, rfJSONPost(path, large), fiber.StatusRequestEntityTooLarge)
 	}
+	// Nor does it answer a coding it refuses: the route still does, with the codings it accepts.
+	for _, path := range []string{"/written/schema", "/written/strict"} {
+		for coding, status := range map[string]int{"x-unknown": fiber.StatusUnsupportedMediaType, "compress": fiber.StatusNotImplemented} {
+			req := rfJSONPost(path, small)
+			req.Header.Set(fiber.HeaderContentEncoding, coding)
+			resp := apptest.Expect(t, app, req, status)
+			require.NotEmpty(t, resp.Header.Get(fiber.HeaderAcceptEncoding), "%s %s", path, coding)
+		}
+	}
 	// A gzip body that decodes to nothing is a body on the wire: it fails as a malformed JSON body, not as none.
 	var empty bytes.Buffer
 	zw := gzip.NewWriter(&empty)

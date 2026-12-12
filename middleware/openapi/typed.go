@@ -1518,17 +1518,27 @@ func readJSONBody(c fiber.Ctx) ([]byte, error) {
 
 // readBody reads the request body through Ctx.Body, which undoes its content codings and holds a streamed body to
 // BodyLimit, and returns its refusal as an error: 415 for a coding it does not support, 501 for one it does not
-// implement, 413 for a body over the limit. Ctx.Body answers a refusal by setting the status (and Accept-Encoding);
-// the status is set to a sentinel first so that one an earlier handler set cannot hide it, and restored after.
+// implement, 413 for a body over the limit. Ctx.Body answers a refusal by setting the status (and Accept-Encoding),
+// unless a response body was written already: so the status is set to a sentinel first, so that one an earlier
+// handler set cannot hide it, and a body an earlier handler wrote is set aside while the request body is read; both
+// are restored after.
 func readBody(c fiber.Ctx) ([]byte, error) {
-	prior := c.Response().StatusCode()
-	c.Response().SetStatusCode(fiber.StatusOK)
+	resp := c.Response()
+	prior := resp.StatusCode()
+	resp.SetStatusCode(fiber.StatusOK)
+	var written []byte
+	if !resp.IsBodyStream() && len(resp.Body()) > 0 {
+		written = resp.SwapBody(nil)
+	}
 	body := c.Body()
-	switch status := c.Response().StatusCode(); status {
+	if written != nil {
+		resp.SwapBody(written)
+	}
+	switch status := resp.StatusCode(); status {
 	case fiber.StatusUnsupportedMediaType, fiber.StatusNotImplemented, fiber.StatusRequestEntityTooLarge:
 		return nil, fiber.NewError(status)
 	default:
-		c.Response().SetStatusCode(prior)
+		resp.SetStatusCode(prior)
 		return body, nil
 	}
 }
