@@ -17,8 +17,8 @@ const legacyKeyHeader = "X-Idempotency-Key"
 
 // headerKey appends to dst the idempotency key the request carries in the header name, and reports whether
 // it carries one: a missing or empty header carries none. A header that cannot be read as one key, because
-// it is repeated or quoted but not an RFC 9651 String, is an error wrapping ErrInvalidIdempotencyKey.
-// Passing such a request on would run a retry its client meant to be idempotent.
+// it is repeated, quoted but not an RFC 9651 String, or an empty String, is an error wrapping
+// ErrInvalidIdempotencyKey. Passing such a request on would run a retry its client meant to be idempotent.
 func headerKey(c fiber.Ctx, dst []byte, name string) (out []byte, found bool, err error) { //nolint:nonamedreturns // gocritic unnamedResult asks for names
 	value, ok := headerlookup.Value(c, name)
 	if !ok {
@@ -31,6 +31,11 @@ func headerKey(c fiber.Ctx, dst []byte, name string) (out []byte, found bool, er
 	out, ok = parseKey(dst, value)
 	if !ok {
 		return dst, true, fmt.Errorf("%w: %s is not a valid quoted string", ErrInvalidIdempotencyKey, name)
+	}
+	if len(out) == len(dst) {
+		// Only a quoted value, "", carries an empty key. Such a key cannot tell one request from another, so
+		// it is refused whatever KeyHeaderValidate would accept.
+		return dst, true, fmt.Errorf("%w: %s is empty", ErrInvalidIdempotencyKey, name)
 	}
 	return out, true, nil
 }

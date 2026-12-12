@@ -44,7 +44,8 @@ type Config struct {
 	Next func(c fiber.Ctx) bool
 
 	// KeyHeaderValidate defines a function to validate the syntax of the idempotency key. It is given
-	// the key without the quotes and escapes of a quoted value.
+	// the key without the quotes and escapes of a quoted value, and never an empty key: a quoted empty
+	// value ("") is refused with ErrInvalidIdempotencyKey before it is called.
 	//
 	// Optional. Default: a function which ensures the key is 36 characters long (the size of an UUID).
 	// It checks the length only, so it accepts a key that is easy to guess; see KeyScope.
@@ -73,9 +74,10 @@ type Config struct {
 	// default, a request that does not carry it is read from X-Idempotency-Key, the default of earlier
 	// versions, and one that carries both with different keys is refused with ErrInvalidIdempotencyKey.
 	// A value in double quotes is read as the Structured Field String the draft defines (RFC 9651), with
-	// any parameters ignored; any other value is the key as it is. A header repeated on several lines, or
-	// quoted but malformed, is refused with ErrInvalidIdempotencyKey; a key sent in the trailer section is not
-	// read, since the router drops a request's trailer section.
+	// any parameters ignored; any other value is the key as it is. A header repeated on several lines,
+	// quoted but malformed, or quoted and empty ("") is refused with ErrInvalidIdempotencyKey; an empty
+	// header carries no key, and a key sent in the trailer section is not read, since the router drops a
+	// request's trailer section.
 	//
 	// Optional. Default: Idempotency-Key
 	KeyHeader string

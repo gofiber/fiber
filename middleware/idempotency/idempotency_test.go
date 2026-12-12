@@ -660,6 +660,40 @@ func Test_New_RepeatedKeyHeader(t *testing.T) {
 		"invalid idempotency key: Idempotency-Key is repeated")
 }
 
+// Test_New_EmptyQuotedKey pins that a quoted value carrying an empty key, "", is refused with 400 whatever
+// KeyHeaderValidate accepts, on either header: an empty key cannot tell one request from another, so every
+// client sending it would share one stored response. An empty header still carries no key.
+func Test_New_EmptyQuotedKey(t *testing.T) {
+	t.Parallel()
+	const legacy = "X-Idempotency-Key"
+	std, empty := fiber.HeaderIdempotencyKey, "invalid idempotency key: Idempotency-Key is empty"
+	for _, tc := range []struct {
+		name  string
+		body  string
+		lines [][2]string
+	}{
+		{name: "standard", lines: [][2]string{{std, `""`}}, body: empty},
+		{name: "parameters", lines: [][2]string{{std, `"";a=1`}}, body: empty},
+		{name: "legacy", lines: [][2]string{{legacy, `""`}}, body: "invalid idempotency key: X-Idempotency-Key is empty"},
+		{name: "standard beside a key", lines: [][2]string{{std, `""`}, {legacy, validKey}}, body: empty},
+		{name: "legacy beside a key", lines: [][2]string{{std, validKey}, {legacy, `""`}}, body: "invalid idempotency key: X-Idempotency-Key is empty"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			s := &storagetest.Memory{}
+			app := fiber.New()
+			app.Use(New(Config{Storage: s, Lock: &stubLock{}, KeyHeaderValidate: func(k string) error {
+				t.Errorf("KeyHeaderValidate was handed %q", k)
+				return nil
+			}}))
+			app.Post("/", func(fiber.Ctx) error { t.Error("the handler ran"); return nil })
+
+			apptest.ExpectBody(t, app, apptest.Req(fiber.MethodPost, "/", withLines(tc.lines)), fiber.StatusBadRequest, tc.body)
+			require.Empty(t, s.Keys())
+		})
+	}
+}
+
 // Test_New_KeyInTrailer pins that a key sent in the trailer section is not read: the draft defines a header,
 // and the router drops a request's trailer section before any handler runs, so the request goes through
 // without idempotency, as it did before.
