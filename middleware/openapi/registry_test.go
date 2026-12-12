@@ -1235,6 +1235,20 @@ func Test_containsCycle(t *testing.T) {
 	throughArray["allOf"] = [1]any{throughArray}
 	require.True(t, containsCycle(throughArray), "an array holds what it refers to too")
 	require.False(t, containsCycle(map[string]any{"enum": [2]any{"a", map[string]any{"b": [1]int{1}}}}))
+	var selfPointer any
+	selfPointer = &selfPointer
+	apptest.Bounded(t, boundedTimeout, "a pointer to itself", func() { require.True(t, containsCycle(map[string]any{"x-value": selfPointer})) })
+	finite := 1
+	require.False(t, containsCycle(map[string]any{"x-value": &finite}), "a pointer chain that ends is walked")
+
+	// Each level points twice to the one below, through an array: a walk that forgets pointees takes 2^depth steps.
+	type pair [2]any
+	level := pair{"leaf", "leaf"}
+	for range 40 {
+		child := level
+		level = pair{&child, &child}
+	}
+	apptest.Bounded(t, boundedTimeout, "arrays that share their pointees", func() { require.False(t, containsCycle(map[string]any{"x-dag": level})) })
 
 	// Each level holds the one below twice: a walk that forgets finished containers takes 2^depth steps.
 	shared := []any{"leaf"}

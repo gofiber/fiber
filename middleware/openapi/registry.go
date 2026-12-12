@@ -500,9 +500,29 @@ func containsCycle(v any) bool {
 		if depth > maxSchemaDepth*4 {
 			return true // deeper than any schema written by hand; treated as endless
 		}
+		// A pointer is followed once: one met again on the way down is a cycle (var p any; p = &p), and one walked
+		// already is not walked again, as maps and slices are not.
+		var pointers []container
+		defer func() {
+			for _, key := range pointers {
+				delete(active, key)
+				done[key] = true
+			}
+		}()
 		for rv.Kind() == reflect.Interface || rv.Kind() == reflect.Pointer {
 			if rv.IsNil() {
 				return false
+			}
+			if rv.Kind() == reflect.Pointer {
+				key := container{typ: rv.Type(), ptr: rv.Pointer()}
+				if active[key] {
+					return true
+				}
+				if done[key] {
+					return false
+				}
+				active[key] = true
+				pointers = append(pointers, key)
 			}
 			rv = rv.Elem()
 		}
