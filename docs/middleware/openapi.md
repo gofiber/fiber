@@ -172,22 +172,7 @@ UI's validator badge would otherwise send the document's URL to
 `validator.swagger.io`. To serve the assets yourself, see
 [Offline and air-gapped deployments](#offline-and-air-gapped-deployments).
 
-### Choose the documentation page
-
-`UI` selects the page served at `UIPath`: `openapi.UISwagger` (the default),
-`openapi.UIRedoc` or `openapi.UIScalar`. `DisableUI` serves only the document.
-
-```go
-app.Use(openapi.New(openapi.Config{UI: openapi.UIScalar}))
-```
-
-Redoc and Scalar each load one script from a pinned CDN URL. Override it with
-`RedocBundleURL` or `ScalarBundleURL`.
-The `Swagger*` fields apply to Swagger UI only.
-
-Under a strict Content-Security-Policy, both need the CDN in `script-src` and
-`'unsafe-inline'` in `style-src`; neither needs an inline script. Redoc also
-wants `worker-src blob:`, and still renders without it.
+`DisableUI` serves only the document, without the Swagger UI page.
 
 #### OAuth2 redirect page
 
@@ -195,9 +180,8 @@ Swagger UI's authorization code flow opens a popup that must land on a page of
 your origin. Set `OAuth2RedirectPath` and the middleware serves that page and
 points Swagger UI at it; register the same path as the redirect URI at your
 identity provider. The page has one inline script, which a strict policy can
-allow with `openapi.OAuth2RedirectScriptCSPSource`. The page is served only
-with Swagger UI: `OAuth2RedirectPath` is ignored for Redoc, Scalar or
-`DisableUI`.
+allow with `openapi.OAuth2RedirectScriptCSPSource`. `OAuth2RedirectPath` is
+ignored with `DisableUI`.
 
 ### Offline and air-gapped deployments
 
@@ -251,9 +235,6 @@ the assets and point the config at your copies.
 An empty URL means "use the default", not "disable". Any of the three fields you
 leave unset still points at the CDN.
 :::
-
-For Redoc or Scalar, vendor the one script and set `RedocBundleURL` or
-`ScalarBundleURL` the same way.
 
 #### Content-Security-Policy
 
@@ -1625,7 +1606,6 @@ on a prefix that covers its path, documents itself:
 - Generating the document while routes are being registered is safe.
 - `New` validates its config at startup and panics on:
   - an `OpenAPIVersion` that is not a 3.0.x, 3.1.x or 3.2.x release;
-  - a `UI` other than `UISwagger`, `UIRedoc` or `UIScalar`;
   - `Path` equal to `UIPath`, or an `OAuth2RedirectPath` equal to either;
   - a `Servers` entry the specification rejects (a variable without a
     `Default`, a `Default` outside its `Enum`, or an undeclared `{name}` in the
@@ -1696,11 +1676,8 @@ on a prefix that covers its path, documents itself:
 | InfoExtensions | `map[string]any` | `x-` fields on `info`. | `nil` |
 | PathItems | `map[string]PathItem` | Summary, description and parameters of a path, keyed by OpenAPI path. | `nil` |
 | Defaults | `[]Defaults` | Tags, security, parameters and responses by path prefix. | `nil` |
-| UI | `UI` | `UISwagger`, `UIRedoc` or `UIScalar`. | `UISwagger` |
 | DisableUI | `bool` | Serves only the document. | `false` |
-| OAuth2RedirectPath | `string` | Route of Swagger UI's OAuth2 redirect page; ignored for Redoc, Scalar or `DisableUI`. | `""` |
-| RedocBundleURL | `string` | Redoc script URL. | `"https://unpkg.com/redoc@2.5.0/bundles/redoc.standalone.js"` |
-| ScalarBundleURL | `string` | Scalar script URL. | `"https://cdn.jsdelivr.net/npm/@scalar/api-reference@1.81.0/dist/browser/standalone.min.js"` |
+| OAuth2RedirectPath | `string` | Route of Swagger UI's OAuth2 redirect page; ignored with `DisableUI`. | `""` |
 | TypeSchemas | `map[reflect.Type]any` | Schema of your choice for a Go type, written inline. | `nil` |
 | SchemaName | `func(reflect.Type) string` | Names a model's component; `""` keeps the default. | `nil` |
 | DocumentGetBodies | `bool` | Documents `GET` and `HEAD` request bodies. | `false` |
@@ -1733,12 +1710,9 @@ var ConfigDefault = Config{
     Path:                       "/openapi.json",
     UIPath:                     "/swagger",
     OpenAPIVersion:             "3.1.0",
-    UI:                         UISwagger,
     SwaggerCSSURL:              "https://unpkg.com/swagger-ui-dist@5.32.6/swagger-ui.css",
     SwaggerBundleURL:           "https://unpkg.com/swagger-ui-dist@5.32.6/swagger-ui-bundle.js",
     SwaggerStandalonePresetURL: "https://unpkg.com/swagger-ui-dist@5.32.6/swagger-ui-standalone-preset.js",
-    RedocBundleURL:             "https://unpkg.com/redoc@2.5.0/bundles/redoc.standalone.js",
-    ScalarBundleURL:            "https://cdn.jsdelivr.net/npm/@scalar/api-reference@1.81.0/dist/browser/standalone.min.js",
     DefaultProduces:            "application/json",
     DefaultConsumes:            "application/json",
     ErrorProduces:              "text/plain; charset=utf-8",

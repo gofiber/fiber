@@ -124,9 +124,9 @@ func New(config ...Config) fiber.Handler {
 		if body, ok := cache.uiPages[key]; ok {
 			return body, nil
 		}
-		data, err := buildUIPage(targetPath, redirectPath, &cfg, app.Config().JSONEncoder)
+		data, err := buildSwaggerUIPage(targetPath, redirectPath, &cfg, app.Config().JSONEncoder)
 		if err != nil {
-			return cachedBody{}, fmt.Errorf("openapi: build %s page: %w", cfg.UI, err)
+			return cachedBody{}, fmt.Errorf("openapi: build swagger ui page: %w", err)
 		}
 		body := newCachedBody(data)
 		if len(cache.uiPages) >= maxCachedEntries {
@@ -140,7 +140,7 @@ func New(config ...Config) fiber.Handler {
 	specPath := utils.TrimRight(normalizedPath(cfg.Path), '/')
 	uiPath := utils.TrimRight(normalizedPath(cfg.UIPath), '/')
 	uiOn := !cfg.DisableUI
-	oauthOn := uiOn && cfg.UI == UISwagger && cfg.OAuth2RedirectPath != ""
+	oauthOn := uiOn && cfg.OAuth2RedirectPath != ""
 	oauthPath := utils.TrimRight(normalizedPath(cfg.OAuth2RedirectPath), '/')
 	oauthBody := newCachedBody([]byte(oauth2RedirectPage))
 
@@ -491,65 +491,6 @@ var swaggerUITemplate = htemplate.Must(htemplate.New("swagger-ui").Parse(`<!doct
   </body>
 </html>
 `))
-
-type scriptPageData struct {
-	Title      string
-	OpenAPIURL string
-	BundleURL  string
-}
-
-var redocTemplate = htemplate.Must(htemplate.New("redoc").Parse(`<!doctype html>
-<html lang="en">
-  <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>{{ .Title }} - Redoc</title>
-  </head>
-  <body>
-    <redoc spec-url="{{ .OpenAPIURL }}"></redoc>
-    <script src="{{ .BundleURL }}"></script>
-  </body>
-</html>
-`))
-
-var scalarTemplate = htemplate.Must(htemplate.New("scalar").Parse(`<!doctype html>
-<html lang="en">
-  <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>{{ .Title }} - API Reference</title>
-  </head>
-  <body>
-    <script id="api-reference" data-url="{{ .OpenAPIURL }}"></script>
-    <script src="{{ .BundleURL }}"></script>
-  </body>
-</html>
-`))
-
-// buildUIPage renders the documentation page cfg selects.
-func buildUIPage(openAPIURL, oauth2RedirectURL string, cfg *Config, encode utils.JSONMarshal) ([]byte, error) {
-	var (
-		tmpl *htemplate.Template
-		data scriptPageData
-	)
-	switch cfg.UI {
-	case UIRedoc:
-		tmpl, data = redocTemplate, scriptPageData{BundleURL: cfg.RedocBundleURL}
-	case UIScalar:
-		tmpl, data = scalarTemplate, scriptPageData{BundleURL: cfg.ScalarBundleURL}
-	case UISwagger:
-		return buildSwaggerUIPage(openAPIURL, oauth2RedirectURL, cfg, encode)
-	default:
-		return nil, fmt.Errorf("unknown UI %q", cfg.UI)
-	}
-	data.Title, data.OpenAPIURL = cfg.Title, openAPIURL
-
-	var builder strings.Builder
-	if err := tmpl.Execute(&builder, data); err != nil {
-		return nil, fmt.Errorf("execute %s template: %w", cfg.UI, err)
-	}
-	return []byte(builder.String()), nil
-}
 
 func buildSwaggerUIPage(openAPIURL, oauth2RedirectURL string, cfg *Config, encode utils.JSONMarshal) ([]byte, error) {
 	if encode == nil {

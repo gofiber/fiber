@@ -225,32 +225,6 @@ func rfPage(t *testing.T, cfg *Config, path string) string {
 	return apptest.Body(t, apptest.Expect(t, app, path, fiber.StatusOK))
 }
 
-func Test_OpenAPI_AlternativeUIPages(t *testing.T) {
-	t.Parallel()
-	for _, tc := range []struct {
-		name     string
-		ui       UI
-		contains []string
-	}{
-		{"redoc", UIRedoc, []string{`<redoc spec-url="/openapi.json">`, "redoc@2.5.0/bundles/redoc.standalone.js"}},
-		{"scalar", UIScalar, []string{`id="api-reference" data-url="/openapi.json"`, "@scalar/api-reference@1.81.0"}},
-		{"swagger", UISwagger, []string{`id="swagger-ui"`}},
-		{"default", "", []string{`id="swagger-ui"`}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			page := rfPage(t, &Config{UI: tc.ui, Title: "Pets"}, "/swagger")
-			for _, want := range append(tc.contains, "Pets") {
-				require.Contains(t, page, want)
-			}
-		})
-	}
-
-	page := rfPage(t, &Config{UI: UIRedoc, RedocBundleURL: "https://cdn.example.com/redoc.js"}, "/swagger")
-	require.Contains(t, page, "https://cdn.example.com/redoc.js")
-	require.Panics(t, func() { New(Config{UI: "elements"}) })
-}
-
 func Test_OpenAPI_OAuth2RedirectPage(t *testing.T) {
 	t.Parallel()
 	sum := sha256.Sum256([]byte(oauth2RedirectScript))

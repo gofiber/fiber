@@ -59,19 +59,6 @@ type Tag struct {
 	Kind string `json:"kind,omitempty"`
 }
 
-// UI selects the documentation page the middleware serves at UIPath.
-type UI string
-
-// The documentation pages the middleware can serve.
-const (
-	// UISwagger serves Swagger UI, the default.
-	UISwagger UI = "swagger"
-	// UIRedoc serves Redoc.
-	UIRedoc UI = "redoc"
-	// UIScalar serves Scalar API Reference.
-	UIScalar UI = "scalar"
-)
-
 // PathItem holds the fields a Path Item carries beside its operations, shared by every method of the path.
 type PathItem struct {
 	// Summary is a short summary of the path.
@@ -215,15 +202,6 @@ type Config struct {
 	// OAuth2RedirectPath is the route where the OAuth2 redirect page of Swagger UI is served, for the
 	// authorization code flow; Swagger UI is pointed at it. Optional. Default: "", which serves none
 	OAuth2RedirectPath string
-
-	// UI selects the documentation page served at UIPath. Optional. Default: UISwagger
-	UI UI
-
-	// RedocBundleURL is the Redoc script URL. Optional. Default: "https://unpkg.com/redoc@2.5.0/bundles/redoc.standalone.js"
-	RedocBundleURL string
-
-	// ScalarBundleURL is the Scalar API Reference script URL. Optional. Default: "https://cdn.jsdelivr.net/npm/@scalar/api-reference@1.81.0/dist/browser/standalone.min.js"
-	ScalarBundleURL string
 
 	// SwaggerOptions holds extra options merged into the SwaggerUIBundle call. Optional. Default: nil
 	SwaggerOptions map[string]any
@@ -379,9 +357,6 @@ var ConfigDefault = Config{
 	SwaggerStandalonePresetURL: "https://unpkg.com/swagger-ui-dist@5.32.6/swagger-ui-standalone-preset.js",
 
 	SwaggerOptions:             nil,
-	UI:                         UISwagger,
-	RedocBundleURL:             "https://unpkg.com/redoc@2.5.0/bundles/redoc.standalone.js",
-	ScalarBundleURL:            "https://cdn.jsdelivr.net/npm/@scalar/api-reference@1.81.0/dist/browser/standalone.min.js",
 	OpenAPIVersion:             versionOpenAPI31,
 	DefaultProduces:            fiber.MIMEApplicationJSON,
 	DefaultConsumes:            fiber.MIMEApplicationJSON,
@@ -463,16 +438,6 @@ func configDefault(config ...Config) Config {
 	defaultAsset(&cfg.SwaggerCSSURL, ConfigDefault.SwaggerCSSURL)
 	defaultAsset(&cfg.SwaggerBundleURL, ConfigDefault.SwaggerBundleURL)
 	defaultAsset(&cfg.SwaggerStandalonePresetURL, ConfigDefault.SwaggerStandalonePresetURL)
-	defaultAsset(&cfg.RedocBundleURL, ConfigDefault.RedocBundleURL)
-	defaultAsset(&cfg.ScalarBundleURL, ConfigDefault.ScalarBundleURL)
-	if cfg.UI == "" {
-		cfg.UI = ConfigDefault.UI
-	}
-	switch cfg.UI {
-	case UISwagger, UIRedoc, UIScalar:
-	default:
-		panic("openapi: UI must be UISwagger, UIRedoc or UIScalar, got " + strconv.Quote(string(cfg.UI)))
-	}
 	cloneExtensions(&cfg)
 	cfg.SwaggerOptions = deepcopy.Map(cfg.SwaggerOptions)
 	cfg.Components = deepcopy.Map(cfg.Components)
