@@ -115,7 +115,7 @@ A request over the limit gets status `429`, which a custom `LimitReached` may re
 
 `FixedWindow` and `SlidingWindow` serialize the requests for a key within one limiter only. Limiters on several instances that share a storage, such as Redis behind a load balancer, read and write the same entry without a shared lock, so their writes overwrite each other: under a burst for one key, N instances admit up to about N times `Max`.
 
-`AtomicFixedWindow` counts each hit with one atomic increment of a storage that implements the optional `fiber.IncrementStorage` interface, so all instances together admit at most `Max` requests per window and key:
+`AtomicFixedWindow` counts each hit with one atomic increment of a storage that implements the optional `fiber.IncrementStorage` interface, so all instances together count at most `Max` hits per window and key. A hit that `SkipSuccessfulRequests` or `SkipFailedRequests` gives back no longer counts, so more requests than `Max` can pass in that window:
 
 ```go
 app.Use(limiter.New(limiter.Config{
@@ -126,9 +126,9 @@ app.Use(limiter.New(limiter.Config{
 }))
 ```
 
-The window opens with the first hit of its key and lasts `Expiration`, as in the fixed window. The storage keeps that time, so the clocks of the instances need not agree. The counters live under `limiter-count:<key>`, apart from the entries of the other strategies, so every window starts over once when you switch.
+The window opens with the first hit of its key and lasts `Expiration`, as in the fixed window. The storage keeps that time, so the clocks of the instances need not agree. The counters live under `limiter-count:<key>`, apart from the entries of the other strategies, so a window starts over when you switch, unless the namespace you switch to still holds a live entry for the key, as after switching back within one window.
 
-A request that passes costs one increment, and one more when `SkipSuccessfulRequests` or `SkipFailedRequests` gives its hit back. A hit is only given back while its window is still open by the instance's clock, so a window that has just ended keeps what it counted rather than taking a hit from the next one. A refused request costs one increment, and one more when `SkipFailedRequests` gives it back.
+A request that passes costs one increment, and one more when `SkipSuccessfulRequests` or `SkipFailedRequests` gives its hit back. A hit is only given back while its window is still open by the instance's clock, so a window that has just ended keeps what it counted rather than taking a hit from the next one. A credit that reaches the storage within one round trip of the window's end can still take one hit off the next window. A refused request costs one increment, and one more when `SkipFailedRequests` gives it back.
 
 With a storage that lacks `IncrementWithContext`, the built-in store included, `AtomicFixedWindow` is `FixedWindow`. There is no atomic sliding window: its rotation moves the counts of two windows and the expiry together, which one increment cannot express.
 
@@ -187,7 +187,7 @@ A key built from the path still gives every value of a route parameter its own w
 
 ## Concurrency and storage access
 
-The limiter reads an entry, updates it and writes it back while holding a lock, so concurrent requests for one key through the same limiter never read the same count. Keys are spread over 64 locks, which lets requests for different keys run in parallel. A lock is held for the storage round trips of its request: with a slow external storage, keys that share a lock wait for each other, and requests for one key are handled one at a time. That is the price of exact counts within one limiter, because `fiber.Storage` offers no atomic increment to rely on. The locks are not shared between limiters, so limiters, in one process or several, that use the same storage and key overwrite each other's counts: under a burst for one key, each limiter can admit up to `Max` on its own. To count exactly across limiters, use [`AtomicFixedWindow`](#several-instances-atomic-fixed-window) with a storage that implements `fiber.IncrementStorage`.
+The limiter reads an entry, updates it and writes it back while holding a lock, so concurrent requests for one key through the same limiter never read the same count. Keys are spread over 64 locks, which lets requests for different keys run in parallel. A lock is held for the storage round trips of its request: with a slow external storage, keys that share a lock wait for each other, and requests for one key are handled one at a time. That is the price of exact counts within one limiter, because `fiber.Storage` offers no atomic increment to rely on. The locks are not shared between limiters, so limiters, in one process or several, that use the same storage and key overwrite each other's counts: under a burst for one key, a stale write undoes hits that others counted, so together they admit far more than `Max`, and a single limiter can pass more than `Max` too. To count exactly across limiters, use [`AtomicFixedWindow`](#several-instances-atomic-fixed-window) with a storage that implements `fiber.IncrementStorage`.
 
 Limiters that share a `Storage` share one counter per key, whatever each key means to its limiter. Give each limiter its own key prefix, such as `"login:" + c.FormValue("username")`, when one keys on a value the client chooses: otherwise a client can send another client's IP address as that value and spend the address-keyed limit of that client.
 
