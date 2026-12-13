@@ -616,12 +616,19 @@ func goFieldName(field *reflect.StructField) (name string, tagged bool) { //noli
 	return field.Name, false
 }
 
-// jsonFieldName names a field as encoding/json does: by the name of its json tag, else by its Go name.
+// jsonFieldName names a field as encoding/json does: by the name of its json tag, else by its Go name. A field
+// json:"-" hides from JSON, read only from another body such as a form, so no JSON name can collide with it: it
+// is told apart by its Go name, in a space of names of its own.
 func jsonFieldName(field *reflect.StructField) (name string, tagged bool) { //nolint:nonamedreturns // the name and whether a tag gave it read better named
-	if tagName, _, _ := strings.Cut(field.Tag.Get(tagJSON), ","); tagName != "" {
+	tagName, _, _ := strings.Cut(field.Tag.Get(tagJSON), ",")
+	switch tagName {
+	case "-":
+		return "\x00" + field.Name, false
+	case "":
+		return field.Name, false
+	default:
 		return tagName, true
 	}
-	return field.Name, false
 }
 
 // bodyTags are the tags of the body decoders.
@@ -813,26 +820,46 @@ func newSourceView(t reflect.Type, descend, keep func(*reflect.StructField) bool
 }
 
 // namedBodyTags returns tag with name written into its json, form and xml keys where they give none, so a field
-// renamed in a view is still decoded by the name it had.
+// renamed in a view is still decoded by the name it had. The tag is parsed into its entries, as reflect reads it,
+// and written back, so an entry spelled with escapes ("\x2comitempty") is found by its value.
 func namedBodyTags(tag reflect.StructTag, name string) reflect.StructTag {
-	out := string(tag)
-	for _, key := range [...]string{tagJSON, tagForm, tagXML} {
-		value, ok := tag.Lookup(key)
-		if !ok {
-			out = strings.TrimSpace(out + " " + key + ":" + strconv.Quote(name))
-			continue
+	type entry struct{ key, value string }
+	var entries []entry
+	for rest := string(tag); ; {
+		rest = strings.TrimLeft(rest, " ")
+		colon := strings.IndexByte(rest, ':')
+		if colon <= 0 || colon+1 >= len(rest) || rest[colon+1] != '"' {
+			break
 		}
-		tagName, options, hasOptions := strings.Cut(value, ",")
-		if tagName != "" {
-			continue
+		quoted, err := strconv.QuotedPrefix(rest[colon+1:])
+		if err != nil {
+			break
 		}
-		named := name
-		if hasOptions {
-			named += "," + options
+		value, err := strconv.Unquote(quoted)
+		if err != nil {
+			break
 		}
-		out = strings.Replace(out, key+":"+strconv.Quote(value), key+":"+strconv.Quote(named), 1)
+		entries = append(entries, entry{key: rest[:colon], value: value})
+		rest = rest[colon+1+len(quoted):]
 	}
-	return reflect.StructTag(out)
+	for _, key := range [...]string{tagJSON, tagForm, tagXML} {
+		i := slices.IndexFunc(entries, func(e entry) bool { return e.key == key })
+		if i < 0 {
+			entries = append(entries, entry{key: key, value: name})
+			continue
+		}
+		if tagName, options, hasOptions := strings.Cut(entries[i].value, ","); tagName == "" {
+			entries[i].value = name
+			if hasOptions {
+				entries[i].value += "," + options
+			}
+		}
+	}
+	parts := make([]string, len(entries))
+	for i, e := range entries {
+		parts[i] = e.key + ":" + strconv.Quote(e.value)
+	}
+	return reflect.StructTag(strings.Join(parts, " "))
 }
 
 // copyFieldsInto copies the fields of the view's paths from src, a value of the request type, into dst, keeping a

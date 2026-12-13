@@ -1249,3 +1249,47 @@ func Test_OpenAPI_TypedBodyPromotesFieldsAsEncodingJSON(t *testing.T) {
 		require.JSONEq(t, `{"echo":"x|"}`, apptest.Body(t, apptest.Expect(t, app, rfJSONPost(prefix+"/tagged", `{"Name":"x"}`), fiber.StatusOK)), prefix)
 	}
 }
+
+// formOnly has two fields read only from a form body; json:"-" must not make them one JSON name.
+type formOnly struct {
+	A string `json:"-" form:"a"`
+	B string `json:"-" form:"b"`
+}
+
+// EscapedID spells its json tag with an escape, which a renamed copy must keep reading as ",omitempty" on "ID".
+type EscapedID struct {
+	ID int `json:"\x2comitempty"` //nolint:tagliatelle // the JSON name must be the Go name, as the escape spells no name
+}
+
+// OtherID holds the field whose Go name ID the view keeps, under the JSON name "other".
+type OtherID struct {
+	ID int `json:"other"`
+}
+
+type escapedTwoIDs struct {
+	OtherID
+	EscapedID
+}
+
+func Test_OpenAPI_TypedBodyViewKeepsDecoderNames(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	Typed(app, fiber.MethodPost, "/form", func(_ fiber.Ctx, req *formOnly) (*userResponse, error) {
+		return &userResponse{Echo: req.A + req.B}, nil
+	})
+	req := httptest.NewRequest(fiber.MethodPost, "/form", strings.NewReader("a=x&b=y"))
+	req.Header.Set(fiber.HeaderContentType, fiber.MIMEApplicationForm)
+	require.JSONEq(t, `{"echo":"xy"}`, apptest.Body(t, apptest.Expect(t, app, req, fiber.StatusOK)), "fields hidden from JSON are no JSON name")
+
+	for _, strict := range []bool{false, true} {
+		var options []TypedOption
+		path := "/escaped"
+		if strict {
+			options, path = append(options, WithStrictBody()), "/escaped-strict"
+		}
+		Typed(app, fiber.MethodPost, path, func(_ fiber.Ctx, req *escapedTwoIDs) (*userResponse, error) {
+			return &userResponse{Echo: fmt.Sprint(req.OtherID.ID, req.EscapedID.ID)}, nil
+		}, options...)
+		require.JSONEq(t, `{"echo":"1 5"}`, apptest.Body(t, apptest.Expect(t, app, rfJSONPost(path, `{"other":1,"ID":5}`), fiber.StatusOK)), path)
+	}
+}
