@@ -170,13 +170,22 @@ func (r *benchRun) parseRequest() error {
 	br := bufio.NewReaderSize(bytes.NewReader(r.dump), len(r.dump))
 	err := r.tmpl.Header.Read(br)
 	if err == nil {
-		// With StreamRequestBody the server streams the body of every request that declares
-		// a length (-2 means it declares none), an empty one too. Reading the body sets a
-		// missing length to 0 for methods other than GET and HEAD, so this is decided first.
-		r.streams = r.app.server.StreamRequestBody && r.tmpl.Header.ContentLength() != -2
-		// The server reads the body, after it has sent 100 Continue when the request expects it,
+		// The server reads the body after it has sent 100 Continue when the request expects it,
 		// and reads a multipart form up front unless DisablePreParseMultipartForm is set.
-		err = r.tmpl.ContinueReadBody(br, 0, !r.app.server.DisablePreParseMultipartForm)
+		s := r.app.server
+		preParse := !s.DisablePreParseMultipartForm
+		if s.StreamRequestBody {
+			// Read as the server reads it, so an iteration streams the body when the server would.
+			err = r.tmpl.ContinueReadBodyStream(br, s.MaxRequestBodySize, preParse)
+			r.streams = r.tmpl.IsBodyStream()
+			if r.streams {
+				var body []byte
+				body, err = io.ReadAll(r.tmpl.BodyStream())
+				r.tmpl.SetBody(body) // kept for every iteration to stream again
+			}
+		} else {
+			err = r.tmpl.ContinueReadBody(br, 0, preParse)
+		}
 	}
 	if err != nil {
 		return fmt.Errorf("benchmark: parse request: %w", err)
@@ -394,6 +403,8 @@ func (r *benchRun) stop() {
 		clients := r.clients
 		r.clients = nil
 		r.stopped = true
+		// A multipart form the template read up front may keep a file part on disk.
+		r.tmpl.RemoveMultipartFormFiles()
 		r.mu.Unlock()
 		for _, c := range clients {
 			c.release()

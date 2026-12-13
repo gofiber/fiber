@@ -2,9 +2,11 @@ package fiber
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -583,8 +585,9 @@ func Test_App_Benchmark_StreamRequestBody(t *testing.T) {
 
 // A multipart body reaches the handler in either mode as Test's server hands it over:
 // written again from the form the server reads up front by default, and as it was sent
-// when DisablePreParseMultipartForm or StreamRequestBody turns that off. The part's own
-// Content-Type is what writing the form again drops.
+// when DisablePreParseMultipartForm or StreamRequestBody turns that off, on a stream with
+// StreamRequestBody unless the server is set to read the form up front all the same. The
+// part's own Content-Type is what writing the form again drops.
 func Test_App_Benchmark_MultipartBody(t *testing.T) {
 	t.Parallel()
 	const form = "--XYZ\r\nContent-Disposition: form-data; name=\"a\"\r\nContent-Type: text/plain\r\n\r\none\r\n--XYZ--\r\n"
@@ -594,26 +597,31 @@ func Test_App_Benchmark_MultipartBody(t *testing.T) {
 		return req
 	}
 	for _, tc := range []struct {
-		config Config
-		name   string
+		config   Config
+		name     string
+		preParse bool // the server reads the form up front whatever the config says
 	}{
 		{name: "pre-parsed", config: Config{}},
 		{name: "not pre-parsed", config: Config{DisablePreParseMultipartForm: true}},
 		{name: "streamed", config: Config{StreamRequestBody: true}},
+		{name: "streamed but pre-parsed", config: Config{StreamRequestBody: true}, preParse: true},
 	} {
 		for _, mode := range benchModes {
 			t.Run(tc.name+"/"+mode.name, func(t *testing.T) {
 				t.Parallel()
 				app := New(tc.config)
+				if tc.preParse {
+					app.Server().DisablePreParseMultipartForm = false
+				}
 				app.Post("/", func(c Ctx) error {
 					if !c.Request().IsBodyStream() {
-						return c.Send(c.Body())
+						return c.SendString("body=" + string(c.Body()))
 					}
 					body, err := io.ReadAll(c.Request().BodyStream())
 					if err != nil {
 						return fmt.Errorf("read body stream: %w", err)
 					}
-					return c.Send(body)
+					return c.SendString("stream=" + string(body))
 				})
 				want := apptest.Body(t, apptest.Do(t, app, req()))
 				r, c := benchRunFor(t, app, req(), mode.config)
@@ -621,6 +629,34 @@ func Test_App_Benchmark_MultipartBody(t *testing.T) {
 			})
 		}
 	}
+}
+
+// A handler-only run reads a multipart form up front as the server does, which keeps a
+// file part too large for memory in a temporary file; the run removes it once it stops.
+func Test_App_Benchmark_HandlerOnlyRemovesFormFiles(t *testing.T) {
+	t.Parallel()
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	part, err := mw.CreateFormFile("f", "big.bin")
+	require.NoError(t, err)
+	_, err = part.Write(make([]byte, 16<<20+1)) // past the 16 MiB fasthttp keeps in memory
+	require.NoError(t, err)
+	require.NoError(t, mw.Close())
+	req := httptest.NewRequest(MethodPost, "/", &body)
+	req.Header.Set(HeaderContentType, mw.FormDataContentType())
+	r, err := New().newBenchRun(req, BenchmarkConfig{HandlerOnly: true})
+	require.NoError(t, err)
+	t.Cleanup(r.stop)
+	form, err := r.tmpl.MultipartForm()
+	require.NoError(t, err)
+	f, err := form.File["f"][0].Open()
+	require.NoError(t, err)
+	file, ok := f.(*os.File)
+	require.True(t, ok, "the file part is not on disk")
+	path := file.Name()
+	require.NoError(t, f.Close())
+	r.stop()
+	require.NoFileExists(t, path)
 }
 
 // A handler-only run drops what a handler writes to the connection itself, such as
