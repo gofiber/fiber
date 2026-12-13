@@ -130,6 +130,7 @@ type benchRun struct {
 	exited   atomic.Bool // a handler left its goroutine before the server ended the connection
 	stopped  bool        // guarded by mu: stop has begun, so no connection is served
 	head     bool
+	streams  bool // with HandlerOnly: the server hands the handler the body as a stream
 }
 
 // newBenchRun prepares req as Test does and starts serving the app for it. The
@@ -167,9 +168,13 @@ func (r *benchRun) parseRequest() error {
 	}
 	// Sized to the dump: fasthttp reads the whole header from the buffer, however large it is.
 	br := bufio.NewReaderSize(bytes.NewReader(r.dump), len(r.dump))
-	err := r.tmpl.Read(br)
-	if err == nil && r.tmpl.MayContinue() {
-		// The server reads such a body once it has sent 100 Continue.
+	err := r.tmpl.Header.Read(br)
+	if err == nil {
+		// With StreamRequestBody the server streams the body of every request that declares
+		// a length (-2 means it declares none), an empty one too. Reading the body sets a
+		// missing length to 0 for methods other than GET and HEAD, so this is decided first.
+		r.streams = r.app.server.StreamRequestBody && r.tmpl.Header.ContentLength() != -2
+		// The server reads the body, after it has sent 100 Continue when the request expects it.
 		err = r.tmpl.ContinueReadBody(br, 0)
 	}
 	if err != nil {
@@ -242,7 +247,7 @@ func (r *benchRun) ctxClient() *ctxClient {
 	r.mu.Lock()
 	r.tmpl.CopyTo(&c.tmpl)
 	r.mu.Unlock()
-	if c.server.StreamRequestBody && len(c.tmpl.Body()) > 0 {
+	if r.streams {
 		c.stream = new(bytes.Reader)
 	}
 	c.ctx = new(fasthttp.RequestCtx)

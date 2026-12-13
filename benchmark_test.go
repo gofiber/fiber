@@ -68,7 +68,7 @@ var benchModes = []struct {
 	name   string
 	config BenchmarkConfig
 }{
-	{name: "listener", config: BenchmarkConfig{}},
+	{name: "connection", config: BenchmarkConfig{}},
 	{name: "handler only", config: BenchmarkConfig{HandlerOnly: true}},
 }
 
@@ -312,7 +312,7 @@ func Test_App_Benchmark_DumpError(t *testing.T) {
 }
 
 // A request the server cannot parse fails a handler-only run at setup, while the
-// listener mode measures the 400 the server answers it with.
+// default mode, over a connection, measures the 400 the server answers it with.
 func Test_App_Benchmark_UnparsableRequest(t *testing.T) {
 	t.Parallel()
 	req := func() *http.Request {
@@ -533,27 +533,51 @@ func Test_App_Benchmark_PerRequestState(t *testing.T) {
 	}
 }
 
-// With StreamRequestBody, the handler reads the request body from a stream in either
-// mode, as from a server that streams it.
+// With StreamRequestBody, the handler gets the request body as a stream in either mode
+// exactly when Test's server streams it: whenever the request declares a length, an
+// empty body included, and not when it declares none.
 func Test_App_Benchmark_StreamRequestBody(t *testing.T) {
 	t.Parallel()
-	for _, mode := range benchModes {
-		t.Run(mode.name, func(t *testing.T) {
-			t.Parallel()
-			app := New(Config{StreamRequestBody: true})
-			app.Post("/", func(c Ctx) error {
-				if !c.Request().IsBodyStream() {
-					return c.SendString("no stream")
+	payload := func() io.Reader { return strings.NewReader("payload") }
+	for _, method := range []string{MethodGet, MethodPost} {
+		for _, tc := range []struct {
+			body   func() io.Reader
+			name   string
+			want   string
+			expect bool
+		}{
+			{name: "no length", body: func() io.Reader { return nil }, want: "no stream"},
+			{name: "empty body", body: func() io.Reader { return strings.NewReader("") }, want: "stream="},
+			{name: "sized body", body: payload, want: "stream=payload"},
+			{name: "expect continue", body: payload, want: "stream=payload", expect: true},
+		} {
+			req := func() *http.Request {
+				req := httptest.NewRequest(method, "/", tc.body())
+				if tc.expect {
+					req.Header.Set(HeaderExpect, "100-continue")
 				}
-				body, err := io.ReadAll(c.Request().BodyStream())
-				if err != nil {
-					return fmt.Errorf("read body stream: %w", err)
-				}
-				return c.SendString("stream=" + string(body))
-			})
-			r, c := benchRunFor(t, app, httptest.NewRequest(MethodPost, "/", strings.NewReader("payload")), mode.config)
-			require.Equal(t, "stream=payload", apptest.Body(t, benchResponse(t, r, c, 2)))
-		})
+				return req
+			}
+			for _, mode := range benchModes {
+				t.Run(method+" "+tc.name+"/"+mode.name, func(t *testing.T) {
+					t.Parallel()
+					app := New(Config{StreamRequestBody: true})
+					app.All("/", func(c Ctx) error {
+						if !c.Request().IsBodyStream() {
+							return c.SendString("no stream")
+						}
+						body, err := io.ReadAll(c.Request().BodyStream())
+						if err != nil {
+							return fmt.Errorf("read body stream: %w", err)
+						}
+						return c.SendString("stream=" + string(body))
+					})
+					apptest.ExpectBody(t, app, req(), StatusOK, tc.want)
+					r, c := benchRunFor(t, app, req(), mode.config)
+					require.Equal(t, tc.want, apptest.Body(t, benchResponse(t, r, c, 2)))
+				})
+			}
+		}
 	}
 }
 
