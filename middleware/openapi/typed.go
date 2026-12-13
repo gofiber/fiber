@@ -12,7 +12,6 @@ import (
 	"strings"
 
 	"github.com/gofiber/fiber/v3"
-	"github.com/gofiber/fiber/v3/binder"
 	"github.com/gofiber/fiber/v3/internal/bodystream"
 	"github.com/gofiber/fiber/v3/middleware/sse"
 	"github.com/gofiber/utils/v2"
@@ -640,8 +639,11 @@ func (b *typedBinding) bind(c fiber.Ctx, req any) (fieldSources, error) {
 	if dst.Kind() != reflect.Struct {
 		return sources, nil
 	}
-	bind := c.Bind().SkipValidation(true)
-	defer bind.SkipValidation(false)
+	// The views are validated as the whole request once bound; the setting a caller chose is put back after.
+	bind := c.Bind()
+	skipped := bind.ValidationSkipped()
+	bind.SkipValidation(true)
+	defer bind.SkipValidation(skipped)
 
 	hasBody := false
 	if b.body != nil {
@@ -1529,11 +1531,10 @@ func bracketKey(key string) (string, bool) {
 	return string(out), open == 0
 }
 
-// requestBodyTag is the tag the binder read the body of c by, as its Content-Type selects the decoder: form for a
-// form, xml for XML, json for JSON, and fallback, the tag the route documents, for anything else.
+// requestBodyTag is the tag the binder read the body of c by, as its media type (Bind.MediaType) selects the
+// decoder: form for a form, xml for XML, json for JSON, and fallback, the tag the route documents, for anything else.
 func requestBodyTag(c fiber.Ctx, fallback string) string {
-	contentType := utilsstrings.ToLower(utils.UnsafeString(c.Request().Header.ContentType()))
-	switch binder.FilterFlags(utils.ParseVendorSpecificContentType(contentType)) {
+	switch c.Bind().MediaType() {
 	case fiber.MIMEApplicationForm, fiber.MIMEMultipartForm:
 		return tagForm
 	case fiber.MIMEApplicationXML, fiber.MIMETextXML:
@@ -1585,53 +1586,16 @@ func (r *typedRequest[Req]) rejectUnknownQuery(c fiber.Ctx) error {
 // errTrailingJSON is the 400 for a JSON body with data after its value.
 var errTrailingJSON = fiber.NewError(fiber.StatusBadRequest, "Bad request: data after the JSON body")
 
-// readJSONBody returns the body of a JSON request with its content codings undone, as the binder reads it: 415 for
-// another media type, and the status Ctx.Body answers a body it cannot read or decode with (415 for a coding it
-// does not undo, 501 for one it does not implement, 413 past BodyLimit), with the Accept-Encoding it sets, where
-// decoding the text Ctx.Body returns instead would make it a 400.
+// readJSONBody returns the body of a JSON request as the binder reads it, through Bind.BodyBytes: 415 for another
+// media type (Bind.MediaType, so "application/vnd.api+json" is JSON), and the binder's own refusals of a body it
+// cannot read or decode (415 or 501 for a coding, with the accepted codings, and 413 past BodyLimit), whatever
+// the response already holds.
 func readJSONBody(c fiber.Ctx) ([]byte, error) {
-	contentType := utilsstrings.ToLower(utils.UnsafeString(c.Request().Header.ContentType()))
-	if binder.FilterFlags(utils.ParseVendorSpecificContentType(contentType)) != fiber.MIMEApplicationJSON {
+	bind := c.Bind()
+	if bind.MediaType() != fiber.MIMEApplicationJSON {
 		return nil, fiber.ErrUnsupportedMediaType
 	}
-	return readBody(c)
-}
-
-// readBody reads the request body through Ctx.Body, which undoes its content codings and holds a streamed body to
-// BodyLimit, and returns its refusal as an error: 415 for a coding it does not support, 501 for one it does not
-// implement, 413 for a body over the limit. Ctx.Body answers a refusal by setting the status (and Accept-Encoding),
-// unless a response body was written already: so the status is set to a sentinel first, so that one an earlier
-// handler set cannot hide it, and a body an earlier handler wrote is set aside while the request body is read; both
-// are restored after.
-func readBody(c fiber.Ctx) ([]byte, error) {
-	resp := c.Response()
-	prior := resp.StatusCode()
-	resp.SetStatusCode(fiber.StatusOK)
-	// A body set by Send is raw, the caller's own bytes, which SwapBody drops instead of returning: it is put back
-	// with SetBodyRaw, a buffered one with SwapBody.
-	var raw, buffered []byte
-	if !resp.IsBodyStream() {
-		if written := resp.Body(); len(written) > 0 {
-			if buffered = resp.SwapBody(nil); len(buffered) == 0 {
-				raw = written
-			}
-		}
-	}
-	body := c.Body()
-	switch {
-	case raw != nil:
-		resp.SetBodyRaw(raw)
-	case len(buffered) > 0:
-		resp.SwapBody(buffered)
-	default:
-	}
-	switch status := resp.StatusCode(); status {
-	case fiber.StatusUnsupportedMediaType, fiber.StatusNotImplemented, fiber.StatusRequestEntityTooLarge:
-		return nil, fiber.NewError(status)
-	default:
-		resp.SetStatusCode(prior)
-		return body, nil
-	}
+	return bind.BodyBytes()
 }
 
 // hasRequestBody reports whether the request carries a body, by its bytes on the wire: a gzip body that decodes to

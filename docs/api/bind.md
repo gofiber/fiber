@@ -1127,6 +1127,50 @@ The setting is not limited to one call: it applies to every later bind of the re
 func (b *Bind) SkipValidation(skip bool) *Bind
 ```
 
+### ValidationSkipped
+
+`ValidationSkipped` reports the setting `SkipValidation` made, so code that changes it for its own binds, such as a middleware, can put back what it found.
+
+```go title="Signature"
+func (b *Bind) ValidationSkipped() bool
+```
+
+```go
+skipped := c.Bind().ValidationSkipped()
+c.Bind().SkipValidation(true)
+defer c.Bind().SkipValidation(skipped)
+```
+
+## Reading the body yourself
+
+To decode a body yourself, as a middleware may, read it the way the body binders do.
+
+### BodyBytes
+
+`BodyBytes` returns the request body with its content codings undone and a streamed body held to `BodyLimit`. It fails as the body binders fail, whatever the response already holds: `ErrUnsupportedMediaType` for a `Content-Encoding` the body cannot be decoded from, `ErrNotImplemented` for one that is not implemented (both setting `Accept-Encoding` to the accepted codings), `ErrRequestEntityTooLarge` past `BodyLimit`, and a bind error for any other read failure. Unlike `c.Body()`, it never returns the text of an error in the body's place.
+
+```go title="Signature"
+func (b *Bind) BodyBytes() ([]byte, error)
+```
+
+### MediaType
+
+`MediaType` returns the media type [`Body`](#body) picks its decoder by: lower-cased, without parameters, and with a structured syntax suffix read from its last `+`, so `application/vnd.api+json` and `application/did+ld+json` are `application/json`.
+
+```go title="Signature"
+func (b *Bind) MediaType() string
+```
+
+```go
+if c.Bind().MediaType() != fiber.MIMEApplicationJSON {
+    return fiber.ErrUnsupportedMediaType
+}
+body, err := c.Bind().BodyBytes()
+if err != nil {
+    return err
+}
+```
+
 ## SetParserDecoder
 
 Allows you to configure the decoder behind the Cookie, Form, Header, Query, RespHeader, and URI binders (and `Body` for form content) based on schema options, providing the possibility to add custom types for parsing. JSON, XML, CBOR, and MsgPack bodies are not affected. The function lives in the `github.com/gofiber/fiber/v3/binder` package.

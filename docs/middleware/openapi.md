@@ -768,6 +768,11 @@ openapi.Typed(app, fiber.MethodPost, "/users", createUser, openapi.WithStrictBod
   answered with `415`, so a client cannot skip the check by sending a form.
 - A key named after a parameter field, such as `ID` for a `uri:"id"` field, is an
   unknown field: a lenient typed route ignores it, a strict one rejects it.
+  One exception: a nested type that is decoded as it is, rather than rebuilt
+  without its parameter fields, accepts such a key, and its value is cleared
+  after decoding instead of rejected. That is a type with its own
+  `UnmarshalJSON`, one a recursive type reaches again, or one that embeds an
+  unexported struct; the route still never sees the value.
 - The schemas get their own components (`User_strict`, or
   `CreateUser_request_strict` for a body that leaves out parameter fields), so
   the same types elsewhere are documented as before. A type with its own

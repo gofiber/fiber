@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -1314,4 +1315,36 @@ func Test_OpenAPI_TypedBodyViewRenamesToAnUnusedName(t *testing.T) {
 		})
 	})
 	require.JSONEq(t, `{"echo":"9 1 2"}`, apptest.Body(t, apptest.Expect(t, app, rfJSONPost("/", `{"z":9,"left":1,"right":2}`), fiber.StatusOK)))
+}
+
+func Test_OpenAPI_TypedReadsTheBodyAsTheBinder(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	ok := func(_ fiber.Ctx, _ *plainBody) (*Empty, error) { return &Empty{}, nil }
+	Typed(app, fiber.MethodPost, "/strict", ok, WithStrictBody())
+
+	// A structured syntax suffix is read from its last "+", as the binder reads it.
+	apptest.Expect(t, app, strictPost("/strict", "application/did+ld+json", `{"name":"a"}`), fiber.StatusNoContent)
+	apptest.Expect(t, app, strictPost("/strict", fiber.MIMEApplicationForm, "name=a"), fiber.StatusUnsupportedMediaType)
+
+	// Behind a middleware that installed a response stream, a refused coding is still answered 415.
+	streamed := app.Group("/streamed", func(c fiber.Ctx) error {
+		c.Response().SetBodyStream(strings.NewReader("partial"), -1)
+		return c.Next()
+	})
+	Typed(streamed, fiber.MethodPost, "/", ok, WithStrictBody())
+	req := rfJSONPost("/streamed/", `{"name":"a"}`)
+	req.Header.Set(fiber.HeaderContentEncoding, "x-unknown")
+	resp := apptest.Expect(t, app, req, fiber.StatusUnsupportedMediaType)
+	require.NotEmpty(t, resp.Header.Get(fiber.HeaderAcceptEncoding))
+
+	// The binder's validation setting a middleware chose holds after the typed route binds.
+	skipping := app.Group("/skipping", func(c fiber.Ctx) error {
+		c.Bind().SkipValidation(true)
+		return c.Next()
+	})
+	Typed(skipping, fiber.MethodPost, "/", func(c fiber.Ctx, _ *plainBody) (*userResponse, error) {
+		return &userResponse{Echo: strconv.FormatBool(c.Bind().ValidationSkipped())}, nil
+	})
+	require.JSONEq(t, `{"echo":"true"}`, apptest.Body(t, apptest.Expect(t, app, rfJSONPost("/skipping/", `{"name":"a"}`), fiber.StatusOK)))
 }
