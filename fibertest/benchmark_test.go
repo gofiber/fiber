@@ -278,6 +278,11 @@ func Test_Benchmark_Connections(t *testing.T) {
 	ok := func(c fiber.Ctx) error { return c.SendString("ok") }
 	chunked := httptest.NewRequest(fiber.MethodGet, "/", strings.NewReader("hello"))
 	chunked.TransferEncoding = []string{"chunked"}
+	// A request framed both ways closes its connection (RFC 9112 §6.1). fasthttp does that
+	// itself, so a run needs none of the hooks a server start adds for it.
+	bothFramings := httptest.NewRequest(fiber.MethodGet, "/", strings.NewReader("hello"))
+	bothFramings.TransferEncoding = []string{"chunked"}
+	bothFramings.Header.Set(fiber.HeaderContentLength, "5")
 	closing := func(c fiber.Ctx) error {
 		c.Set(fiber.HeaderConnection, "close")
 		return c.SendString("ok")
@@ -291,6 +296,7 @@ func Test_Benchmark_Connections(t *testing.T) {
 	}{
 		{name: "kept alive", handler: ok, req: apptest.Req(fiber.MethodGet, "/"), want: 1},
 		{name: "chunked request", handler: ok, req: chunked, want: 1},
+		{name: "request framed both ways", handler: ok, req: bothFramings, want: 3},
 		{name: "response closes", handler: closing, req: apptest.Req(fiber.MethodGet, "/"), want: 3},
 		{name: "request closes", handler: ok, req: apptest.Req(fiber.MethodGet, "/", apptest.WithHeader(fiber.HeaderConnection, "close")), want: 3},
 		{name: "keep-alive disabled", handler: ok, req: apptest.Req(fiber.MethodGet, "/"), config: fiber.Config{DisableKeepalive: true}, want: 3},
