@@ -1108,6 +1108,8 @@ resp, err := http.ReadResponse(bufio.NewReader(client), nil)
 
 `ServeConn` returns `nil` when every request on the connection was served, and otherwise the error that ended it. It closes `conn` before it returns. As with any connection the server serves, writes on `conn` must reach the client at once, or a request can hang.
 
+Shutdown waits only for the connections of a listener. A connection served with `ServeConn` is the caller's to end, by closing it: [Shutdown](./fiber.md#server-shutdown) does not wait for its handlers, so an app that serves only this way runs its [`OnPostShutdown`](./hooks.md#onpostshutdown) hooks while they may still be working. A handler can watch [`ShutdownSignal`](./fiber.md#shutdownsignal) to finish early.
+
 ## Hooks
 
 `Hooks` is a method to return the [hooks](./hooks.md) property.

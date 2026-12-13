@@ -1782,7 +1782,9 @@ func (app *App) Test(req *http.Request, config ...TestConfig) (*http.Response, e
 // ended it, if any. It prepares the app as Test does, building its routes and hooking
 // its server, but runs neither the OnListen hooks nor the startup message, so a
 // connection from anywhere, such as one end of a net.Pipe, can be served without a
-// listener.
+// listener. Shutdown waits only for the connections of a listener: a connection
+// served with ServeConn is the caller's to end, by closing it, and Shutdown does not
+// wait for its handlers.
 func (app *App) ServeConn(conn net.Conn) error {
 	app.prepareServe()
 	return app.server.ServeConn(conn)
