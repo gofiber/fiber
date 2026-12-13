@@ -3,6 +3,7 @@ package limiter
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -160,7 +161,7 @@ func Test_Limiter_AtomicFixedWindow_Skip(t *testing.T) {
 	}
 }
 
-// A hit is not given back once its window has ended: the counter may already belong to the next window.
+// A hit is not given back once its counter must have expired: a credit then could only reach the next window's.
 func Test_Limiter_AtomicFixedWindow_NoCreditAfterWindow(t *testing.T) {
 	t.Parallel()
 	clock := clocktest.NewClock(time.Unix(1_700_000_000, 0))
@@ -171,7 +172,7 @@ func Test_Limiter_AtomicFixedWindow_NoCreditAfterWindow(t *testing.T) {
 		SkipSuccessfulRequests: true, clock: clock.Now,
 	}))
 	app.Get("/", func(c fiber.Ctx) error {
-		clock.Add(10 * time.Second)
+		clock.Add(11 * time.Second)
 		return c.SendStatus(fiber.StatusOK)
 	})
 	apptest.Expect(t, app, "/", fiber.StatusOK)
@@ -190,7 +191,7 @@ func (s lateCounters) IncrementWithContext(ctx context.Context, key string, delt
 	return count, ttl, err
 }
 
-// The answer's latency does not stretch the window: a hit is not given back after the Storage's window ended.
+// The answer's latency does not stretch the window: a credit after the Storage's window ended reaches no counter.
 func Test_Limiter_AtomicFixedWindow_NoCreditAfterLateAnswer(t *testing.T) {
 	t.Parallel()
 	clock := clocktest.NewClock(time.Unix(1_700_000_000, 0))
@@ -205,7 +206,8 @@ func Test_Limiter_AtomicFixedWindow_NoCreditAfterLateAnswer(t *testing.T) {
 		return c.SendStatus(fiber.StatusOK)
 	})
 	apptest.Expect(t, app, "/", fiber.StatusOK)
-	require.Len(t, storage.Calls(storagetest.OpIncrement), 1, "only the hit, no credit")
+	require.Len(t, storage.Calls(storagetest.OpIncrement), 2, "the hit and its credit")
+	require.False(t, storage.Holds(counterPrefix+"0.0.0.0"), "the credit found the counter expired")
 }
 
 // A Storage that keeps sub-second lifetimes, as Redis does, still gets a hit back in the last second of its window.
@@ -264,6 +266,54 @@ func (s *gatedCredits) IncrementWithContext(ctx context.Context, key string, del
 		<-s.release
 	}
 	return s.Counters.IncrementWithContext(ctx, key, delta, exp)
+}
+
+// stalledCredits holds every credit until its context ends, as a connection pool that a flood exhausted does.
+type stalledCredits struct{ *storagetest.Counters }
+
+func (s stalledCredits) IncrementWithContext(ctx context.Context, key string, delta int64, exp time.Duration) (int64, time.Duration, error) {
+	if delta < 0 {
+		<-ctx.Done()
+		return 0, 0, fmt.Errorf("credit stalled: %w", ctx.Err())
+	}
+	return s.Counters.IncrementWithContext(ctx, key, delta, exp)
+}
+
+// A credit that cannot reach the Storage before its counter must have expired is abandoned, not an error.
+func Test_Limiter_AtomicFixedWindow_StalledCredit(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		path  string
+		count string // the counter afterwards
+		code  int
+	}{
+		{name: "a skipped success", path: "/ok", code: fiber.StatusOK, count: "1"},
+		{name: "a refusal", path: "/late", code: fiber.StatusTooManyRequests, count: "2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			clock := clocktest.NewClock(time.Unix(1_700_000_000, 0))
+			storage := stalledCredits{storagetest.NewCounters(clock.Now)}
+			app := fiber.New()
+			app.Use(New(Config{
+				Storage: storage, Max: 1, Expiration: 10 * time.Second, LimiterMiddleware: AtomicFixedWindow{},
+				SkipSuccessfulRequests: true, SkipFailedRequests: true, clock: clock.Now,
+			}))
+			app.Get("/ok", func(c fiber.Ctx) error {
+				clock.Add(9950 * time.Millisecond)
+				return c.SendStatus(fiber.StatusOK)
+			})
+			app.Get("/late", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
+			if tc.path == "/late" {
+				_, _, err := storage.IncrementWithContext(context.Background(), counterPrefix+"0.0.0.0", 1, 10*time.Second)
+				require.NoError(t, err)
+				clock.Add(9950 * time.Millisecond)
+			}
+			apptest.Expect(t, app, tc.path, tc.code)
+			require.Equal(t, []byte(tc.count), storage.Data[counterPrefix+"0.0.0.0"])
+		})
+	}
 }
 
 // A credit sent before its window ended that reaches the Storage after the next window opened takes no hit from it.
@@ -379,23 +429,30 @@ func Test_Limiter_AtomicFixedWindow_StorageErrors(t *testing.T) {
 		name     string
 		want     string
 		failOn   int64 // the delta whose increment fails
+		passes   int   // how many increments of that delta succeed first
 		redacted bool
 		skip     bool
 		refusal  bool // SkipFailedRequests gives a refusal back, after one request that passes
+		recount  bool // a custom LimitReached answers the refusal 200, so it counts again
 	}{
 		{name: "counting fails, key redacted", failOn: 1, redacted: true, want: "limiter: failed to count key"},
 		{name: "counting fails, key shown", failOn: 1, want: `limiter: failed to count key "` + counterPrefix + "0.0.0.0"},
 		{name: "giving back fails", failOn: -1, skip: true, redacted: true, want: "limiter: failed to persist state"},
 		{name: "giving a refusal back fails", failOn: -1, refusal: true, redacted: true, want: "limiter: failed to persist state"},
+		{name: "counting a refusal again fails", failOn: 1, passes: 2, refusal: true, recount: true, redacted: true, want: "limiter: failed to persist state"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			storage := &failingDelta{Counters: storagetest.NewCounters(nil), delta: tc.failOn, err: errBoom}
+			storage := &failingDelta{Counters: storagetest.NewCounters(nil), delta: tc.failOn, passes: tc.passes, err: errBoom}
 			var captured limiterTestCapture
-			app := limiterTestApp(&Config{
+			cfg := &Config{
 				Storage: storage, Max: 1, LimiterMiddleware: AtomicFixedWindow{}, DisableValueRedaction: !tc.redacted,
 				SkipSuccessfulRequests: tc.skip, SkipFailedRequests: tc.refusal,
-			}, captured.config())
+			}
+			if tc.recount {
+				cfg.LimitReached = func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) }
+			}
+			app := limiterTestApp(cfg, captured.config())
 			if tc.refusal {
 				apptest.Expect(t, app, "/", fiber.StatusOK)
 			}
@@ -409,16 +466,20 @@ func Test_Limiter_AtomicFixedWindow_StorageErrors(t *testing.T) {
 	}
 }
 
-// failingDelta fails the increments of one delta with err.
+// failingDelta fails the increments of one delta with err, after the first passes of them.
 type failingDelta struct {
 	*storagetest.Counters
-	err   error
-	delta int64
+	err    error
+	delta  int64
+	passes int
 }
 
 func (f *failingDelta) IncrementWithContext(ctx context.Context, key string, delta int64, exp time.Duration) (int64, time.Duration, error) {
 	if delta == f.delta {
-		return 0, 0, f.err
+		if f.passes == 0 {
+			return 0, 0, f.err
+		}
+		f.passes--
 	}
 	return f.Counters.IncrementWithContext(ctx, key, delta, exp)
 }

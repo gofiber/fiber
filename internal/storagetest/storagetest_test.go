@@ -326,6 +326,18 @@ func Test_Counters_Increment(t *testing.T) {
 	}
 }
 
+func Test_Counters_ExpirationMustBePositive(t *testing.T) {
+	t.Parallel()
+	c := NewCounters(nil)
+	for _, delta := range []int64{1, -1} {
+		for _, exp := range []time.Duration{0, -time.Second} {
+			_, _, err := c.IncrementWithContext(context.Background(), "k", delta, exp)
+			require.ErrorIs(t, err, ErrExpiration)
+		}
+	}
+	require.False(t, c.Holds("k"))
+}
+
 func Test_Counters_SetReplacesCounter(t *testing.T) {
 	t.Parallel()
 	c := NewCounters(nil)

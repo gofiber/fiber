@@ -257,6 +257,9 @@ func (m *Memory) Reset() error { return m.ResetWithContext(context.Background())
 // Close does nothing and keeps the data.
 func (*Memory) Close() error { return nil }
 
+// ErrExpiration is what Counters returns for an increment whose exp is not positive, as the drivers do.
+var ErrExpiration = errors.New("storagetest: an increment's exp must be positive")
+
 // Counters is a Memory with the atomic counters of fiber.IncrementStorage. A
 // counter lives in Data as its decimal text, so Holds, Keys and Get see it, and
 // expires by Now: once its expiry has passed, the next increment starts a new
@@ -302,6 +305,9 @@ func (c *Counters) IncrementWithContext(ctx context.Context, key string, delta i
 	defer c.Mu.Unlock()
 	if err := c.begin(ctx, &Call{Op: OpIncrement, Key: key, Value: strconv.AppendInt(nil, delta, 10), TTL: exp}); err != nil {
 		return 0, 0, err
+	}
+	if exp <= 0 {
+		return 0, 0, ErrExpiration
 	}
 	now := time.Now()
 	if c.Now != nil {

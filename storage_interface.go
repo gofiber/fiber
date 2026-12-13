@@ -64,7 +64,8 @@ type IncrementStorage interface {
 	// exp bounds: it applies only to a live counter with at most exp left, at
 	// the store's resolution with exp rounded up, and only if the count stays
 	// at 0 or above. Otherwise it changes nothing and returns the live
-	// counter's count and time left, so a credit that arrives late never
-	// takes a hit from the next window.
+	// counter's count and time left. A later window's counter has more left
+	// than the bound unless the credit took about a window to arrive, so a
+	// late credit misses it.
 	IncrementWithContext(ctx context.Context, key string, delta int64, exp time.Duration) (count int64, ttl time.Duration, err error)
 }
