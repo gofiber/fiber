@@ -1894,6 +1894,31 @@ func Test_Static_ModifyResponseError(t *testing.T) {
 	}
 }
 
+// Test_Static_ModifyResponseErrorWithholdsARefusal pins that a refusal whose ModifyResponse failed goes out without
+// its freshness when the error handler leaves the response as it is.
+func Test_Static_ModifyResponseErrorWithholdsARefusal(t *testing.T) {
+	t.Parallel()
+	root := staticTestRoot(t, map[string]string{"app.js": "console.log(1)"})
+	app := fiber.New(fiber.Config{ErrorHandler: func(fiber.Ctx, error) error { return nil }})
+	app.Use(func(c fiber.Ctx) error {
+		c.Set(fiber.HeaderCacheControl, "public, max-age=60")
+		return c.Next()
+	})
+	app.Use(New(root, Config{ByteRange: true, ModifyResponse: func(fiber.Ctx) error { return fiber.ErrTeapot }}))
+
+	for _, refusal := range []struct {
+		field, value string
+		status       int
+	}{
+		{field: fiber.HeaderIfMatch, value: `"other"`, status: fiber.StatusPreconditionFailed},
+		{field: fiber.HeaderRange, value: "bytes=999-", status: fiber.StatusRequestedRangeNotSatisfiable},
+	} {
+		req := apptest.Req(fiber.MethodGet, "/app.js", apptest.WithHeader(refusal.field, refusal.value))
+		resp := apptest.Expect(t, app, req, refusal.status)
+		require.Empty(t, resp.Header.Get(fiber.HeaderCacheControl), refusal.field)
+	}
+}
+
 // A guard's "private, no-store" must reach a shared cache as the guard wrote it, whatever case it spelled the name in.
 func Test_Static_MaxAge_KeepsCacheControl(t *testing.T) {
 	t.Parallel()

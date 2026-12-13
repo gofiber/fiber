@@ -525,10 +525,10 @@ func New(root string, cfg ...Config) fiber.Handler {
 				fctx.Response.Header.Set(fiber.HeaderCacheControl, cacheControlValue)
 			}
 
+			// A refusal ModifyResponse fails on is still marked: an error handler may leave it as it is.
+			var err error
 			if config.ModifyResponse != nil {
-				if err := config.ModifyResponse(c); err != nil {
-					return err
-				}
+				err = config.ModifyResponse(c)
 				status = fctx.Response.StatusCode()
 			}
 
@@ -540,7 +540,7 @@ func New(root string, cfg ...Config) fiber.Handler {
 				freshness.Mark(fctx)
 			}
 
-			return nil
+			return err
 		}
 
 		// Return custom 404 handler if provided.
