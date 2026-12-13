@@ -20,7 +20,7 @@
 
 ## Usage
 
-The following samples will assist you to become as comfortable as possible with `Fiber Client` library.
+The following samples show how to use the `Fiber Client` library.
 
 ```go
 // Import Fiber Client into your code and refer it as `client`.
