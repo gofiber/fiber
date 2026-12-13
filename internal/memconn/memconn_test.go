@@ -98,6 +98,22 @@ func Test_Dump(t *testing.T) {
 			want: "GET /u HTTP/1.1\r\nHost: localhost\r\n\r\n",
 		},
 		{
+			name: "no header map",
+			req: func() *http.Request {
+				return &http.Request{Method: http.MethodGet, URL: &url.URL{Path: "/u"}, ProtoMajor: 1, ProtoMinor: 1}
+			},
+			want: "GET /u HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+		},
+		{
+			name: "chunked body",
+			req: func() *http.Request {
+				req := post(strings.NewReader("hello"))
+				req.TransferEncoding = []string{"chunked"}
+				return req
+			},
+			want: "POST /p HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+		},
+		{
 			name: "absolute request URI",
 			req: func() *http.Request {
 				req := httptest.NewRequest(http.MethodGet, "http://example.net/a?b=1", http.NoBody)
@@ -163,5 +179,15 @@ func Test_TLSConn(t *testing.T) {
 	require.Equal(t, "example.com", conn.ConnectionState().ServerName)
 	require.ErrorIs(t, conn.Handshake(), errNoHandshake)
 	require.Equal(t, server.LocalAddr(), conn.LocalAddr())
-	require.Equal(t, "0.0.0.0:0", Addr.String())
+}
+
+// NewAddr returns 0.0.0.0:0, a new one each time, so a connection that owns one shares
+// none of it, its IP included, with another.
+func Test_NewAddr(t *testing.T) {
+	t.Parallel()
+	a, b := NewAddr(), NewAddr()
+	require.Equal(t, "0.0.0.0:0", a.String())
+	require.NotSame(t, a, b)
+	a.Port, a.IP[len(a.IP)-1] = 1, 1
+	require.Equal(t, "0.0.0.0:0", b.String())
 }

@@ -205,15 +205,15 @@ func (r *benchRun) parseRequest() error {
 	return nil
 }
 
-// serve serves conn, the server end of a client's connection, until it is closed. It
-// reports false once stop has begun.
-func (r *benchRun) serve(conn net.Conn) bool {
+// serve serves conn, the server end of a client's connection, until it is closed, and
+// closes conn.served once App.ServeConn has returned. It reports false once stop has begun.
+func (r *benchRun) serve(conn *benchServedConn) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.stopped {
 		return false
 	}
-	served := conn
+	var served net.Conn = conn
 	if r.tlsState != nil {
 		served = &memconn.TLSConn{Conn: conn, State: *r.tlsState}
 	}
@@ -226,6 +226,7 @@ func (r *benchRun) serve(conn net.Conn) bool {
 				r.exited.Store(true)
 				served.Close() //nolint:errcheck // the connection is done with either way
 			}
+			close(conn.served)
 		}()
 		r.app.ServeConn(served) //nolint:errcheck // the client reads the outcome off the connection
 		returned = true
@@ -245,7 +246,14 @@ func (r *benchRun) client() benchClient {
 		cc.resp.KeepBodyBuffer = true // every iteration reads into the same response
 		// Dialed now, so the first iteration does not pay for it. A dial that fails can
 		// only follow stop; the first do dials again and reports it.
-		cc.dial() //nolint:errcheck // do dials again and returns the error
+		if cc.dial() == nil {
+			// The server has read, once App.ServeConn has prepared the app, or let go of the
+			// connection, which the first iteration then reports: setup ends here, off the timer.
+			select {
+			case <-cc.server.reading:
+			case <-cc.server.served:
+			}
+		}
 		c = cc
 	}
 	r.mu.Lock()
@@ -257,11 +265,11 @@ func (r *benchRun) client() benchClient {
 // ctxClient returns a handler-only client with its own copy of the parsed request,
 // on a context whose connection reports what App.Test's connection reports.
 func (r *benchRun) ctxClient() *ctxClient {
-	var conn net.Conn = &benchCtxConn{}
+	var conn net.Conn = &benchCtxConn{addr: memconn.NewAddr()}
 	if r.tlsState != nil {
 		conn = &memconn.TLSConn{Conn: conn, State: *r.tlsState}
 	}
-	c := &ctxClient{handler: r.handler, server: r.app.Server(), conn: conn}
+	c := &ctxClient{handler: r.handler, server: r.app.Server(), conn: conn, serverName: serverName(r.app.Server())}
 	r.mu.Lock()
 	r.tmpl.CopyTo(&c.tmpl)
 	r.mu.Unlock()
@@ -421,10 +429,12 @@ func (r *benchRun) stop() {
 	})
 }
 
-// benchCtxConn is the connection a handler-only context sits on. It reports the
-// addresses the connection App.Test serves reports, has nothing to read, and drops
+// benchCtxConn is the connection a handler-only context sits on. It reports an address
+// of its own, as the connection App.Test serves does, has nothing to read, and drops
 // what a handler writes to it, such as early hints, which nothing reads.
-type benchCtxConn struct{}
+type benchCtxConn struct {
+	addr *net.TCPAddr
+}
 
 // Read reports the end of the connection: no request is read off it.
 func (*benchCtxConn) Read([]byte) (int, error) { return 0, io.EOF }
@@ -435,11 +445,11 @@ func (*benchCtxConn) Write(b []byte) (int, error) { return len(b), nil }
 // Close does nothing: the connection holds nothing.
 func (*benchCtxConn) Close() error { return nil }
 
-// LocalAddr returns the address App.Test's connection reports.
-func (*benchCtxConn) LocalAddr() net.Addr { return memconn.Addr }
+// LocalAddr returns the connection's address.
+func (c *benchCtxConn) LocalAddr() net.Addr { return c.addr }
 
-// RemoteAddr returns the address App.Test's connection reports.
-func (*benchCtxConn) RemoteAddr() net.Addr { return memconn.Addr }
+// RemoteAddr returns the connection's address.
+func (c *benchCtxConn) RemoteAddr() net.Addr { return c.addr }
 
 // SetDeadline does nothing: no read or write on the connection waits.
 func (*benchCtxConn) SetDeadline(time.Time) error { return nil }
@@ -449,6 +459,15 @@ func (*benchCtxConn) SetReadDeadline(time.Time) error { return nil }
 
 // SetWriteDeadline does nothing: no write on the connection waits.
 func (*benchCtxConn) SetWriteDeadline(time.Time) error { return nil }
+
+// serverName returns the Server header s gives each response before the handler runs,
+// as fasthttp names it: s.Name, or fasthttp's own name unless NoDefaultServerHeader.
+func serverName(s *fasthttp.Server) string {
+	if s.Name == "" && !s.NoDefaultServerHeader {
+		return "fasthttp"
+	}
+	return s.Name
+}
 
 // discardLogger is the logger of a handler-only context: it drops what fasthttp logs.
 type discardLogger struct{}
@@ -462,13 +481,14 @@ var readResponse = http.ReadResponse
 // ctxClient passes its copy of the parsed request straight to the app's handler on
 // a request context it reuses, the way Fiber's own benchmarks call the handler.
 type ctxClient struct {
-	handler fasthttp.RequestHandler
-	server  *fasthttp.Server
-	conn    net.Conn
-	ctx     *fasthttp.RequestCtx
-	stream  *bytes.Reader // the body stream of every request, with StreamRequestBody
-	tmpl    fasthttp.Request
-	done    bool
+	serverName string // the Server header the server gives each response, if any
+	handler    fasthttp.RequestHandler
+	server     *fasthttp.Server
+	conn       net.Conn
+	ctx        *fasthttp.RequestCtx
+	stream     *bytes.Reader // the body stream of every request, with StreamRequestBody
+	tmpl       fasthttp.Request
+	done       bool
 }
 
 func (c *ctxClient) do() error {
@@ -493,7 +513,8 @@ func (c *ctxClient) do() error {
 }
 
 // begin gives the context the request and the state the server sets up for each
-// request it reads: a new ID and start time, no hijack, and the response defaults.
+// request it reads: a new ID and start time, no hijack, and the response defaults,
+// the Server header among them.
 func (c *ctxClient) begin() {
 	ctx := c.ctx
 	ctx.Init2(c.conn, &discardLogger{}, false)
@@ -501,6 +522,9 @@ func (c *ctxClient) begin() {
 	ctx.Hijack(nil)
 	ctx.HijackSetNoResponse(false)
 	ctx.Response.Header.SetNoDefaultContentType(c.server.NoDefaultContentType)
+	if c.serverName != "" {
+		ctx.Response.Header.SetServer(c.serverName) // a handler can still set its own
+	}
 	if c.server.DisableHeaderNamesNormalizing {
 		ctx.Response.Header.DisableNormalizing()
 	}
@@ -590,7 +614,9 @@ func (c *connClient) roundTrip() error {
 		}
 		return fmt.Errorf("benchmark: read response: %w", err)
 	}
-	if c.resp.ConnectionClose() {
+	// After a response that closes the connection, or a 101 Switching Protocols, which hands
+	// it to another protocol, the next iteration dials a new one.
+	if c.resp.ConnectionClose() || c.resp.StatusCode() == fasthttp.StatusSwitchingProtocols {
 		c.closeConn()
 	} else {
 		c.served = true
@@ -610,9 +636,15 @@ var errBenchStopped = errors.New("benchmark: dial: the run is stopped")
 
 // dial connects the client to the app over a new in-memory connection the run serves.
 func (c *connClient) dial() error {
+	if c.server != nil {
+		// As a client's next connection follows its last, the server lets go of the last one
+		// first: one it is still closing keeps its place in limits such as Concurrency.
+		<-c.server.served
+	}
 	pc := fasthttputil.NewPipeConns()
-	pc.SetAddresses(memconn.Addr, memconn.Addr, memconn.Addr, memconn.Addr)
-	server := &benchServedConn{Conn: pc.Conn2()}
+	addr := memconn.NewAddr() // the connection's own, as App.Test's connection has
+	pc.SetAddresses(addr, addr, addr, addr)
+	server := &benchServedConn{Conn: pc.Conn2(), reading: make(chan struct{}), served: make(chan struct{})}
 	if !c.run.serve(server) {
 		pc.Close() //nolint:errcheck // neither end was used
 		return errBenchStopped
@@ -623,13 +655,18 @@ func (c *connClient) dial() error {
 }
 
 // benchServedConn is the server end of a benchmark connection. It counts the bytes the
-// server reads, so its client can tell a request the server read from one it never saw.
+// server reads, so its client can tell a request the server read from one it never saw,
+// and tells when the server first reads and when it has let go of the connection.
 type benchServedConn struct {
 	net.Conn
-	read atomic.Int64
+	reading chan struct{} // closed at the server's first read, once App.ServeConn has prepared the app
+	served  chan struct{} // closed once App.ServeConn has returned
+	read    atomic.Int64
+	first   sync.Once
 }
 
 func (c *benchServedConn) Read(p []byte) (int, error) {
+	c.first.Do(func() { close(c.reading) })
 	n, err := c.Conn.Read(p)
 	c.read.Add(int64(n))
 	return n, err //nolint:wrapcheck // the server reads the connection's error as it is

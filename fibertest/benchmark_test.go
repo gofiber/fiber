@@ -195,6 +195,9 @@ func Test_Benchmark_ReadsResponseAsTest(t *testing.T) {
 			return c.Send([]byte("raw"))
 		}},
 		{name: "no default date", method: fiber.MethodGet, config: fiber.Config{DisableDefaultDate: true}, handler: ok},
+		{name: "server header", method: fiber.MethodGet, config: fiber.Config{ServerHeader: "example"}, handler: func(c fiber.Ctx) error {
+			return c.SendString("server=" + string(c.Response().Header.Server()))
+		}},
 		{name: "head", method: fiber.MethodHead, handler: ok},
 		{name: "early hints", method: fiber.MethodGet, handler: func(c fiber.Ctx) error {
 			if err := c.SendEarlyHints([]string{"</style.css>; rel=preload; as=style"}); err != nil {
@@ -225,6 +228,7 @@ func Test_Benchmark_ReadsResponseAsTest(t *testing.T) {
 				require.Equal(t, want.StatusCode, got.StatusCode)
 				require.Equal(t, want.Header.Values(fiber.HeaderContentType), got.Header.Values(fiber.HeaderContentType))
 				require.Len(t, got.Header.Values(fiber.HeaderDate), len(want.Header.Values(fiber.HeaderDate)), "Date headers")
+				require.Equal(t, want.Header.Values(fiber.HeaderServer), got.Header.Values(fiber.HeaderServer))
 				require.Equal(t, want.ContentLength, got.ContentLength)
 				require.Equal(t, want.TransferEncoding, got.TransferEncoding)
 				require.Equal(t, apptest.Body(t, want), apptest.Body(t, got))
@@ -259,11 +263,13 @@ func Test_Benchmark_DropOnReusedConnection(t *testing.T) {
 	require.Equal(t, int64(2), calls.Load(), "handler calls")
 }
 
-// A benchmark run keeps one connection alive across iterations, and dials again
-// whenever the server closes it.
+// A benchmark run keeps one connection alive across iterations, a chunked request's too,
+// and dials again whenever the server closes it.
 func Test_Benchmark_Connections(t *testing.T) {
 	t.Parallel()
 	ok := func(c fiber.Ctx) error { return c.SendString("ok") }
+	chunked := httptest.NewRequest(fiber.MethodGet, "/", strings.NewReader("hello"))
+	chunked.TransferEncoding = []string{"chunked"}
 	closing := func(c fiber.Ctx) error {
 		c.Set(fiber.HeaderConnection, "close")
 		return c.SendString("ok")
@@ -276,6 +282,7 @@ func Test_Benchmark_Connections(t *testing.T) {
 		want    int64
 	}{
 		{name: "kept alive", handler: ok, req: apptest.Req(fiber.MethodGet, "/"), want: 1},
+		{name: "chunked request", handler: ok, req: chunked, want: 1},
 		{name: "response closes", handler: closing, req: apptest.Req(fiber.MethodGet, "/"), want: 3},
 		{name: "request closes", handler: ok, req: apptest.Req(fiber.MethodGet, "/", apptest.WithHeader(fiber.HeaderConnection, "close")), want: 3},
 		{name: "keep-alive disabled", handler: ok, req: apptest.Req(fiber.MethodGet, "/"), config: fiber.Config{DisableKeepalive: true}, want: 3},
@@ -298,6 +305,87 @@ func Test_Benchmark_Connections(t *testing.T) {
 			require.Equal(t, tc.want, closed.Load())
 		})
 	}
+}
+
+// Setting up a run over connections waits until the server serves its first connection,
+// so App.ServeConn has prepared the app, and hooked its server, before the timer starts.
+func Test_Benchmark_ServesFirstConnectionAtSetup(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Get("/", func(c fiber.Ctx) error { return c.SendString("ok") })
+	benchRunFor(t, app, apptest.Req(fiber.MethodGet, "/"), BenchmarkConfig{})
+	require.NotNil(t, app.Server().HeaderReceived, "the server is not hooked yet")
+}
+
+// An iteration that dials a new connection waits until the server has let go of the last
+// one, as a client's next connection follows its last, so a server that admits one
+// connection at a time serves every iteration even when it lets go of one late.
+func Test_Benchmark_RedialFollowsTheLastConnection(t *testing.T) {
+	t.Parallel()
+	var calls atomic.Int64
+	app := fiber.New(fiber.Config{Concurrency: 1, DisableKeepalive: true})
+	app.Server().ConnState = func(_ net.Conn, state fasthttp.ConnState) {
+		if state == fasthttp.StateClosed {
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	app.Get("/", func(c fiber.Ctx) error {
+		calls.Add(1)
+		return c.SendString("ok")
+	})
+	_, c := benchRunFor(t, app, apptest.Req(fiber.MethodGet, "/"), BenchmarkConfig{})
+	for range 3 {
+		require.NoError(t, c.do())
+		require.Equal(t, fiber.StatusOK, c.last().StatusCode())
+	}
+	require.Equal(t, int64(3), calls.Load())
+}
+
+// A handler-only iteration starts with the Server header fasthttp gives the response:
+// the server's name, fasthttp's own when it has none, or none at all.
+func Test_Benchmark_ServerName(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		server *fasthttp.Server
+		name   string
+		want   string
+	}{
+		{name: "named", server: &fasthttp.Server{Name: "example"}, want: "example"},
+		{name: "unnamed", server: &fasthttp.Server{}, want: "fasthttp"},
+		{name: "no default", server: &fasthttp.Server{NoDefaultServerHeader: true}, want: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, tc.want, serverName(tc.server))
+		})
+	}
+}
+
+// A 101 Switching Protocols hands the connection to another protocol, so the next
+// iteration dials a new one instead of sending HTTP to it.
+func Test_Benchmark_SwitchingProtocols(t *testing.T) {
+	t.Parallel()
+	var upgrades atomic.Int64
+	app := fiber.New()
+	app.Get("/", func(c fiber.Ctx) error {
+		upgrades.Add(1)
+		c.Set(fiber.HeaderConnection, "Upgrade")
+		c.Set(fiber.HeaderUpgrade, "test")
+		c.RequestCtx().Hijack(func(conn net.Conn) { io.Copy(io.Discard, conn) }) //nolint:errcheck // reads until the client leaves
+		return c.SendStatus(fiber.StatusSwitchingProtocols)
+	})
+	_, c := benchRunFor(t, app, apptest.Req(fiber.MethodGet, "/"), BenchmarkConfig{})
+	done := make(chan error, 1)
+	go func() {
+		var err error
+		for i := 0; i < 2 && err == nil; i++ {
+			err = c.do()
+		}
+		done <- err
+	}()
+	require.NoError(t, apptest.Recv(t, done, 5*time.Second, "an iteration got no response"))
+	require.Equal(t, int64(2), upgrades.Load())
+	require.Equal(t, fiber.StatusSwitchingProtocols, c.last().StatusCode())
 }
 
 // A handler that leaves its goroutine, as b.Fatal or a failed require does, fails the
@@ -364,7 +452,7 @@ func Test_Benchmark_UnparsableRequest(t *testing.T) {
 	req := func() *http.Request {
 		r := httptest.NewRequest(fiber.MethodPost, "/", strings.NewReader("hello"))
 		r.TransferEncoding = []string{"chunked"}
-		r.Header.Set(fiber.HeaderContentLength, "") // dumped next to the measured Content-Length
+		r.Header.Set(fiber.HeaderContentLength, "") // an empty Content-Length, which no server parses
 		return r
 	}
 	app := fiber.New()
@@ -747,11 +835,11 @@ func Test_Benchmark_HandlerOnlyRemovesStreamedFormFiles(t *testing.T) {
 }
 
 // The connection a handler-only context sits on has nothing to read, drops what is
-// written to it, reports the addresses App.Test's connection reports, and keeps no
-// deadline; the context's logger drops what fasthttp logs.
+// written to it, reports its own address, and keeps no deadline; the context's logger
+// drops what fasthttp logs.
 func Test_Benchmark_HandlerOnlyConn(t *testing.T) {
 	t.Parallel()
-	conn := &benchCtxConn{}
+	conn := &benchCtxConn{addr: memconn.NewAddr()}
 	n, err := conn.Read(make([]byte, 1))
 	require.Zero(t, n)
 	require.ErrorIs(t, err, io.EOF)
@@ -759,8 +847,8 @@ func Test_Benchmark_HandlerOnlyConn(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, len("early hints"), n)
 	require.NoError(t, conn.Close())
-	require.Equal(t, memconn.Addr, conn.LocalAddr())
-	require.Equal(t, memconn.Addr, conn.RemoteAddr())
+	require.Equal(t, "0.0.0.0:0", conn.LocalAddr().String())
+	require.Same(t, conn.LocalAddr(), conn.RemoteAddr())
 	require.NoError(t, conn.SetDeadline(time.Now()))
 	require.NoError(t, conn.SetReadDeadline(time.Now()))
 	require.NoError(t, conn.SetWriteDeadline(time.Now()))

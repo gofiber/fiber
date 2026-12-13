@@ -17,15 +17,19 @@ import (
 	"github.com/gofiber/utils/v2"
 )
 
-// Addr is the address both ends of an in-memory connection report. It is shared,
-// so asking for it allocates nothing; nothing may change it.
-var Addr net.Addr = &net.TCPAddr{Port: 0, Zone: "", IP: net.IPv4zero}
+// NewAddr returns the address both ends of an in-memory connection report, 0.0.0.0:0. Each
+// call returns a new one, so a connection that owns it shares none of it with another: a
+// handler that changes the address of its connection changes no other connection's.
+func NewAddr() *net.TCPAddr { return &net.TCPAddr{IP: net.IPv4(0, 0, 0, 0)} }
 
-// Dump gives req what the app is sent it with, a Content-Length for its body, a Host
-// and an origin-form request line, and returns it as raw bytes.
+// Dump gives req what the app is sent it with, a Content-Length for its body unless it is
+// chunked, a Host and an origin-form request line, and returns it as raw bytes.
 func Dump(req *http.Request) ([]byte, error) {
+	// DumpRequest writes the body of a chunked request in chunks: a Content-Length next to
+	// them would give the request both framings, after which the server closes the connection.
+	chunked := len(req.TransferEncoding) > 0 && req.TransferEncoding[0] == "chunked"
 	// Add Content-Length if not provided with body
-	if req.Body != http.NoBody && req.Header.Get("Content-Length") == "" {
+	if !chunked && req.Body != http.NoBody && req.Header.Get("Content-Length") == "" {
 		// net/http reports a body it cannot size as -1, or as 0 with a body
 		if req.Body != nil && req.ContentLength <= 0 {
 			body, err := io.ReadAll(req.Body)
@@ -37,6 +41,9 @@ func Dump(req *http.Request) ([]byte, error) {
 			}
 			req.Body = io.NopCloser(bytes.NewReader(body))
 			req.ContentLength = int64(len(body))
+		}
+		if req.Header == nil {
+			req.Header = make(http.Header, 1)
 		}
 		req.Header.Add("Content-Length", utils.FormatInt(req.ContentLength))
 	}

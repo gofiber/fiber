@@ -1038,10 +1038,22 @@ func hasHeaderField(raw []byte, name string) bool {
 var errTestConnClosed = errors.New("testConn is closed")
 
 type testConn struct {
+	addr     *net.TCPAddr // made on first use, see address
 	r        bytes.Buffer
 	w        bytes.Buffer
 	isClosed bool
 	sync.Mutex
+}
+
+// address returns the address both ends of the connection report. It is the
+// connection's own, so a handler that changes it changes no other connection's.
+func (c *testConn) address() net.Addr {
+	c.Lock()
+	defer c.Unlock()
+	if c.addr == nil {
+		c.addr = memconn.NewAddr()
+	}
+	return c.addr
 }
 
 // Read implements net.Conn by reading from the buffered input.
@@ -1073,10 +1085,10 @@ func (c *testConn) Close() error {
 }
 
 // LocalAddr implements net.Conn and returns a placeholder address.
-func (*testConn) LocalAddr() net.Addr { return memconn.Addr }
+func (c *testConn) LocalAddr() net.Addr { return c.address() }
 
 // RemoteAddr implements net.Conn and returns a placeholder address.
-func (*testConn) RemoteAddr() net.Addr { return memconn.Addr }
+func (c *testConn) RemoteAddr() net.Addr { return c.address() }
 
 // SetDeadline implements net.Conn but is a no-op for the in-memory connection.
 func (*testConn) SetDeadline(_ time.Time) error { return nil }

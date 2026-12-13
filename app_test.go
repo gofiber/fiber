@@ -4249,6 +4249,24 @@ func Test_App_Test_ClosesAfterContentLengthWithTransferEncoding(t *testing.T) {
 	require.True(t, resp.Close, "Connection: close expected")
 }
 
+// Test serves each request on a connection with an address of its own: a handler that
+// changes it changes no address another request sees.
+func Test_App_Test_ConnectionOwnsItsAddress(t *testing.T) {
+	t.Parallel()
+	app := New()
+	app.Get("/", func(c Ctx) error {
+		addr, ok := c.RequestCtx().RemoteAddr().(*net.TCPAddr)
+		if !ok {
+			return c.SendString("not a TCP address")
+		}
+		port := addr.Port
+		addr.Port = 1
+		return c.SendString(strconv.Itoa(port))
+	})
+	require.Equal(t, "0", apptest.Body(t, apptest.Do(t, app, "/")))
+	require.Equal(t, "0", apptest.Body(t, apptest.Do(t, app, "/")), "the first request changed the address of the second")
+}
+
 // ServeConn serves the requests that arrive on a connection with the app prepared as
 // Test prepares it: its routes built, a mounted app's and the automatic HEAD routes
 // included, and its server hooked. It runs no OnListen hook, and returns once the
