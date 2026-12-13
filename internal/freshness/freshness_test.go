@@ -21,7 +21,18 @@ func Test_Withhold(t *testing.T) {
 		{name: "public freshness", fields: []string{"Cache-Control", "public, max-age=3600"}},
 		{name: "freshness alone", fields: []string{"Cache-Control", "max-age=60"}},
 		{name: "freshness for shared caches", fields: []string{"Cache-Control", "s-maxage=60"}},
-		{name: "stored and revalidated", fields: []string{"Cache-Control", "no-cache, max-age=60"}},
+		// A cache that stores it has to ask the origin server again before every reuse (RFC 9111 Section 5.2.2.4).
+		{name: "stored and revalidated", fields: []string{"Cache-Control", "no-cache, max-age=60"}, kept: []string{"Cache-Control", "no-cache, max-age=60"}},
+		{name: "no-cache", fields: []string{"Cache-Control", "no-cache"}, kept: []string{"Cache-Control", "no-cache"}},
+		{name: "no-cache for one field", fields: []string{"Cache-Control", `no-cache="Set-Cookie", max-age=60`}},
+		{name: "no freshness", fields: []string{"Cache-Control", "max-age=0"}, kept: []string{"Cache-Control", "max-age=0"}},
+		{name: "no freshness, quoted", fields: []string{"Cache-Control", `max-age="0"`}, kept: []string{"Cache-Control", `max-age="0"`}},
+		// A shared cache reads s-maxage in place of max-age (RFC 9111 Section 5.2.2.10).
+		{
+			name: "no freshness for shared caches", fields: []string{"Cache-Control", "max-age=60, s-maxage=0"},
+			kept: []string{"Cache-Control", "max-age=60, s-maxage=0"},
+		},
+		{name: "freshness for shared caches alone", fields: []string{"Cache-Control", "max-age=0, s-maxage=60"}},
 		{name: "private", fields: []string{"Cache-Control", "private"}, kept: []string{"Cache-Control", "private"}},
 		{
 			name: "private with freshness", fields: []string{"Cache-Control", "private, max-age=60"},
@@ -51,6 +62,9 @@ func Test_Withhold(t *testing.T) {
 			kept:   []string{"cache-control", "max-age=60", "Cache-Control", "private"},
 		},
 		{name: "a date to keep it until", fields: []string{"Expires", date}},
+		// A date that is no HTTP-date, "0" above all, is one in the past (RFC 9111 Section 5.3).
+		{name: "already expired", fields: []string{"Expires", "0"}, kept: []string{"Expires", "0"}},
+		{name: "a date in the past", fields: []string{"Expires", "Thu, 01 Jan 1970 00:00:00 GMT"}, kept: []string{"Expires", "Thu, 01 Jan 1970 00:00:00 GMT"}},
 		{name: "a date beside a guard's say", fields: []string{"Cache-Control", "private", "Expires", date}, kept: []string{"Cache-Control", "private"}},
 		{name: "freshness for CDNs", fields: []string{"CDN-Cache-Control", "max-age=600"}},
 		{name: "freshness for one CDN", fields: []string{"Cloudflare-CDN-Cache-Control", "max-age=600"}},
@@ -59,6 +73,7 @@ func Test_Withhold(t *testing.T) {
 		{name: "no-store for surrogates", fields: []string{"Surrogate-Control", "no-store"}, kept: []string{"Surrogate-Control", "no-store"}},
 		{name: "a time for nginx", fields: []string{"X-Accel-Expires", "3600"}},
 		{name: "no time for nginx", fields: []string{"X-Accel-Expires", "0"}, kept: []string{"X-Accel-Expires", "0"}},
+		{name: "no time for nginx, as a number", fields: []string{"X-Accel-Expires", "00"}, kept: []string{"X-Accel-Expires", "00"}},
 		{name: "no time and a time for nginx", fields: []string{"X-Accel-Expires", "0", "X-Accel-Expires", "3600"}},
 		// A cache reads the field written for it ahead of Cache-Control (RFC 9213 Section 2.2), so each is judged alone.
 		{
@@ -99,31 +114,31 @@ func Test_Withhold(t *testing.T) {
 	}
 }
 
-// Test_Finish pins that the freshness written to a response after it was refused is withheld as well, and that a
-// response nothing here refused is left as it is.
+// Test_Finish pins that Finish withholds the freshness of a response Mark was called for, also what was written to it
+// after Mark, and leaves a response Mark was not called for as it is.
 func Test_Finish(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		name    string
-		kept    string // the Cache-Control that goes out
-		refused bool
+		name   string
+		kept   string // the Cache-Control that goes out
+		marked bool
 	}{
-		{name: "written after the refusal", refused: true},
-		{name: "on a response that was not refused", kept: "public, max-age=60"},
+		{name: "a refusal", marked: true},
+		{name: "a response that was not refused", kept: "public, max-age=60"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			var ctx fasthttp.RequestCtx
-			ctx.Response.Header.Set(fasthttp.HeaderCacheControl, "public, max-age=3600")
-			if tc.refused {
-				Refuse(&ctx)
-				require.Empty(t, ctx.Response.Header.Peek(fasthttp.HeaderCacheControl))
+			ctx.Response.Header.Set(fasthttp.HeaderExpires, "Wed, 21 Oct 2099 07:28:00 GMT")
+			if tc.marked {
+				Mark(&ctx)
 			}
 			ctx.Response.Header.Set(fasthttp.HeaderCacheControl, "public, max-age=60")
 
 			Finish(&ctx)
 
 			require.Equal(t, tc.kept, string(ctx.Response.Header.Peek(fasthttp.HeaderCacheControl)))
+			require.Equal(t, !tc.marked, len(ctx.Response.Header.Peek(fasthttp.HeaderExpires)) > 0)
 		})
 	}
 }

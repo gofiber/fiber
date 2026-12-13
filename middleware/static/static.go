@@ -534,9 +534,10 @@ func New(root string, cfg ...Config) fiber.Handler {
 
 			// A 412 or a 416 answers the If-Match, the If-Unmodified-Since or the Range of this request, which no
 			// cache keys on. Under the freshness the file was given, by middleware ahead or by ModifyResponse, a
-			// shared cache would keep the refusal for every client that asks for the file.
+			// shared cache would keep the refusal for every client that asks for the file: the request handler
+			// withholds it if the response still refuses the request once the handlers returned.
 			if status == fiber.StatusPreconditionFailed || status == fiber.StatusRequestedRangeNotSatisfiable {
-				freshness.Refuse(fctx)
+				freshness.Mark(fctx)
 			}
 
 			return nil

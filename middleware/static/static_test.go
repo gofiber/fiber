@@ -1849,6 +1849,34 @@ func Test_Static_RefusalWithholdsFreshness(t *testing.T) {
 	}
 }
 
+// Test_Static_RefusalTurnedIntoAnotherAnswerKeepsItsHeaders pins that a 412 or a 416 that middleware around static
+// turns into another answer, such as a fallback page, keeps the header fields set for the file.
+func Test_Static_RefusalTurnedIntoAnotherAnswerKeepsItsHeaders(t *testing.T) {
+	t.Parallel()
+	root := staticTestRoot(t, map[string]string{"app.js": "console.log(1)"})
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		c.Set(fiber.HeaderCacheControl, "public, max-age=60")
+		if err := c.Next(); err != nil {
+			return err
+		}
+		if status := c.Response().StatusCode(); status == fiber.StatusPreconditionFailed ||
+			status == fiber.StatusRequestedRangeNotSatisfiable {
+			return c.Status(fiber.StatusOK).SendString("fallback")
+		}
+		return nil
+	})
+	app.Use(New(root, Config{ByteRange: true}))
+
+	for _, req := range []*http.Request{
+		apptest.Req(fiber.MethodGet, "/app.js", apptest.WithHeader(fiber.HeaderRange, "bytes=999-")),
+		apptest.Req(fiber.MethodGet, "/app.js", apptest.WithHeader(fiber.HeaderIfMatch, `"other"`)),
+	} {
+		resp := apptest.ExpectBody(t, app, req, fiber.StatusOK, "fallback")
+		require.Equal(t, "public, max-age=60", resp.Header.Get(fiber.HeaderCacheControl))
+	}
+}
+
 // Test_Static_ModifyResponseError pins that an error ModifyResponse returns reaches the error handler, for a file and
 // for a refusal alike.
 func Test_Static_ModifyResponseError(t *testing.T) {

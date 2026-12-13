@@ -174,14 +174,15 @@ func tagSource(c fiber.Ctx) []byte {
 // refuse answers 412 Precondition Failed in place of the response (RFC 9110 Section 13.1.1): without the
 // representation, and so without the fields that describe its content, since a coding left on an empty body fails
 // the client that undoes it. The freshness the response was given, by a handler or by the cache middleware on a
-// hit, is withheld as well: no cache keys on If-Match, so a shared cache would keep the refusal for every client
-// that asks for the response, see freshness.Refuse.
+// hit, is withheld as well if the response still refuses the request once the handlers returned: no cache keys on
+// If-Match, so a shared cache would keep the refusal for every client that asks for the response, see
+// freshness.Mark.
 func refuse(c fiber.Ctx) {
 	c.Res().ResetBody()
 	respHeader := &c.Response().Header
 	respHeader.Del(fiber.HeaderContentType)
 	fieldname.Del(respHeader, fiber.HeaderContentEncoding, headerlookup.Canonical(c) && fieldname.Canonical(respHeader))
-	freshness.Refuse(c.RequestCtx())
+	freshness.Mark(c.RequestCtx())
 	c.Status(fiber.StatusPreconditionFailed)
 }
 

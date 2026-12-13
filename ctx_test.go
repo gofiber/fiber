@@ -7507,6 +7507,61 @@ func Test_SendFile_StatusSetBeforeKeepsItsHeaders(t *testing.T) {
 	}
 }
 
+// Test_SendFile_RefusalTurnedIntoAnotherAnswerKeepsItsHeaders pins that a 412 or a 416 SendFile answered keeps the
+// header fields set for the file when the handler turns it into another answer, such as a fallback page: only a
+// response that still refuses the request when it goes out loses its freshness.
+func Test_SendFile_RefusalTurnedIntoAnotherAnswerKeepsItsHeaders(t *testing.T) {
+	t.Parallel()
+	fixture := byteRangeFixture(t)
+	app := New()
+	app.Get("/", func(c Ctx) error {
+		c.Set(HeaderCacheControl, "public, max-age=60")
+		if err := c.SendFile(fixture, SendFile{ByteRange: true}); err != nil {
+			return err
+		}
+		if status := c.Response().StatusCode(); status == StatusPreconditionFailed || status == StatusRequestedRangeNotSatisfiable {
+			return c.Status(StatusOK).SendString("fallback")
+		}
+		return nil
+	})
+
+	for _, req := range []*http.Request{
+		apptest.Req(MethodGet, "/", apptest.WithHeader(HeaderRange, "bytes=50-60")),
+		apptest.Req(MethodGet, "/", apptest.WithHeader(HeaderIfMatch, `"other"`)),
+	} {
+		resp := apptest.ExpectBody(t, app, req, StatusOK, "fallback")
+		require.Equal(t, "public, max-age=60", resp.Header.Get(HeaderCacheControl))
+	}
+}
+
+// Test_SendFile_RefusalKeepsWhatKeepsItFromCaches pins that a 412 or a 416 keeps the fields that keep a cache from
+// storing or reusing it. nginx stores a response of any status under "proxy_cache_valid any" unless one of them says
+// not to, so without them the refusal would become storable.
+func Test_SendFile_RefusalKeepsWhatKeepsItFromCaches(t *testing.T) {
+	t.Parallel()
+	fixture := byteRangeFixture(t)
+	app := New()
+	app.Get("/", func(c Ctx) error {
+		c.Set(HeaderCacheControl, "no-cache")
+		c.Set(HeaderExpires, "0")
+		c.Set("X-Accel-Expires", "00")
+		return c.SendFile(fixture, SendFile{ByteRange: true})
+	})
+
+	for _, tc := range []struct {
+		field, value string
+		status       int
+	}{
+		{field: HeaderRange, value: "bytes=50-60", status: StatusRequestedRangeNotSatisfiable},
+		{field: HeaderIfMatch, value: `"other"`, status: StatusPreconditionFailed},
+	} {
+		resp := apptest.Expect(t, app, apptest.Req(MethodGet, "/", apptest.WithHeader(tc.field, tc.value)), tc.status)
+		require.Equal(t, "no-cache", resp.Header.Get(HeaderCacheControl), tc.field)
+		require.Equal(t, "0", resp.Header.Get(HeaderExpires), tc.field)
+		require.Equal(t, "00", resp.Header.Get("X-Accel-Expires"), tc.field)
+	}
+}
+
 // Test_App_RefusalOfAHandlerKeepsItsHeaders pins that a 412 or a 416 a handler answers itself goes out as the
 // handler wrote it: only the refusals of SendFile, the static middleware and the etag middleware lose their
 // freshness. The proxy middleware relays such a response, and a proxy passes the cache directives of an upstream on

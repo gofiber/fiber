@@ -998,7 +998,7 @@ func (app *App) defaultRequestHandler(rctx *fasthttp.RequestCtx) {
 		}
 	}
 	// A handler a timeout gave up on may still write the response, so it is only read when none did.
-	if !ctx.IsAbandoned() {
+	if !ctx.IsAbandoned() && finishes(rctx.Response.StatusCode()) {
 		finishResponse(rctx)
 	}
 }
@@ -1050,9 +1050,16 @@ func (app *App) customRequestHandler(rctx *fasthttp.RequestCtx) {
 		}
 	}
 	// As in defaultRequestHandler.
-	if !ctx.IsAbandoned() {
+	if !ctx.IsAbandoned() && finishes(rctx.Response.StatusCode()) {
 		finishResponse(rctx)
 	}
+}
+
+// finishes reports whether finishResponse has anything to do for a response of status. It is small enough to inline,
+// so that a request whose response has none of these statuses, nearly every one, makes no call.
+func finishes(status int) bool {
+	return status == StatusResetContent || status == StatusPreconditionFailed ||
+		status == StatusRequestedRangeNotSatisfiable
 }
 
 // finishResponse leaves the response on rctx as it is to go out, once nothing writes it anymore: a 205 without
