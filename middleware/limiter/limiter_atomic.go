@@ -55,10 +55,13 @@ func (AtomicFixedWindow) New(cfg *Config) fiber.Handler {
 			return fmt.Errorf("limiter: failed to count key %q in storage: %w", redact.Value(key, shouldRedact), err)
 		}
 
-		// The window, as the Storage keeps it, ends ttl from now: Reset rounds up, while a hit
-		// is only given back before the window would have ended by this instance's clock.
+		// The window, as the Storage keeps it, ends ttl from now: Reset rounds up, while a hit is only given back
+		// before then by this instance's clock, read to the sub-second so the last second of a Redis ttl counts.
 		resetInSec := max(ceilSeconds(ttl), 1)
-		windowEnd := cfg.currentSecond() + wholeSeconds(ttl)
+		var windowEnd time.Time
+		if cfg.SkipFailedRequests || cfg.SkipSuccessfulRequests {
+			windowEnd = cfg.now().Add(ttl)
+		}
 
 		remaining := -1
 		if count <= int64(maxRequests) {
@@ -68,7 +71,7 @@ func (AtomicFixedWindow) New(cfg *Config) fiber.Handler {
 		if remaining < 0 {
 			err = cfg.reject(c, resetInSec)
 			// SkipFailedRequests does not count a refusal unless a custom LimitReached answers it below 400.
-			if cfg.SkipFailedRequests && failedRefusal(c, err) && cfg.currentSecond() < windowEnd {
+			if cfg.SkipFailedRequests && failedRefusal(c, err) && cfg.now().Before(windowEnd) {
 				if _, creditErr := credit(ctx, counters, key, window); creditErr != nil {
 					return creditErr
 				}
@@ -79,12 +82,12 @@ func (AtomicFixedWindow) New(cfg *Config) fiber.Handler {
 		err = c.Next()
 
 		// A window that has ended keeps what it counted: its counter may already belong to the next window.
-		if cfg.skipsHit(c, err) && cfg.currentSecond() < windowEnd {
+		if cfg.skipsHit(c, err) && cfg.now().Before(windowEnd) {
 			left, creditErr := credit(ctx, counters, key, window)
 			if creditErr != nil {
 				return creditErr
 			}
-			remaining = max(remaining, maxRequests-left)
+			remaining = maxRequests - left
 		}
 
 		cfg.setRateLimitHeaders(c, maxRequests, remaining, resetInSec)
@@ -116,12 +119,4 @@ func ceilSeconds(d time.Duration) uint64 {
 		secs++
 	}
 	return secs
-}
-
-// wholeSeconds rounds d down to whole seconds; a negative d, which a Storage should not return, is 0.
-func wholeSeconds(d time.Duration) uint64 {
-	if d <= 0 {
-		return 0
-	}
-	return uint64(d / time.Second)
 }

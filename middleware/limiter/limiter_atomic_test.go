@@ -179,6 +179,51 @@ func Test_Limiter_AtomicFixedWindow_NoCreditAfterWindow(t *testing.T) {
 	require.Len(t, storage.Calls(storagetest.OpIncrement), 1, "only the hit, no credit")
 }
 
+// A Storage that keeps sub-second lifetimes, as Redis does, still gets a hit back in the last second of its window.
+func Test_Limiter_AtomicFixedWindow_CreditInLastSecond(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		expiration, later time.Duration
+	}{
+		{expiration: 2 * time.Second, later: 1400 * time.Millisecond},
+		{expiration: time.Second, later: 500 * time.Millisecond},
+	} {
+		t.Run(tc.expiration.String(), func(t *testing.T) {
+			t.Parallel()
+			clock := clocktest.NewClock(time.Unix(1_700_000_000, 0))
+			storage := storagetest.NewCounters(clock.Now)
+			app := fiber.New()
+			app.Use(New(Config{
+				Storage: storage, Max: 1, Expiration: tc.expiration, LimiterMiddleware: AtomicFixedWindow{},
+				SkipSuccessfulRequests: true, clock: clock.Now,
+			}))
+			app.Get("/", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
+			apptest.Expect(t, app, "/", fiber.StatusOK)
+			clock.Add(tc.later)
+			apptest.Expect(t, app, "/", fiber.StatusOK)
+			require.Equal(t, []byte("0"), storage.Data[counterPrefix+"0.0.0.0"])
+		})
+	}
+}
+
+// Remaining after a credit is what the window holds then, not what this request saw before other hits landed.
+func Test_Limiter_AtomicFixedWindow_RemainingAfterCredit(t *testing.T) {
+	t.Parallel()
+	storage := storagetest.NewCounters(nil)
+	app := fiber.New()
+	app.Use(New(Config{
+		Storage: storage, Max: 3, Expiration: time.Minute, LimiterMiddleware: AtomicFixedWindow{},
+		SkipSuccessfulRequests: true,
+	}))
+	app.Get("/", func(c fiber.Ctx) error {
+		_, _, err := storage.IncrementWithContext(c.Context(), counterPrefix+"0.0.0.0", 2, time.Minute)
+		require.NoError(t, err)
+		return c.SendStatus(fiber.StatusOK)
+	})
+	resp := apptest.Expect(t, app, "/", fiber.StatusOK)
+	require.Equal(t, "1", resp.Header.Get(xRateLimitRemaining))
+}
+
 func Test_Limiter_AtomicFixedWindow_StorageErrors(t *testing.T) {
 	t.Parallel()
 	errBoom := errors.New("boom")
