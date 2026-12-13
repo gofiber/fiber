@@ -3568,10 +3568,11 @@ func Test_FiberApp_RequestHeaders_Linear(t *testing.T) {
 	}
 	got := make(chan seen, 1)
 	app.Get("/", func(c fiber.Ctx) error {
+		// Copied: c.Get points into the request, which the next request reuses once FiberApp returns.
 		s := seen{
 			repeated: strings.Join(c.GetReqHeaders()["X-Repeated"], ","),
-			cookie:   c.Get(fiber.HeaderCookie), agent: c.Get(fiber.HeaderUserAgent), ctype: c.Get(fiber.HeaderContentType),
-			last: c.Get("X-Name-" + strconv.Itoa(n-1)),
+			cookie:   utils.CopyString(c.Get(fiber.HeaderCookie)), agent: utils.CopyString(c.Get(fiber.HeaderUserAgent)),
+			ctype: utils.CopyString(c.Get(fiber.HeaderContentType)), last: utils.CopyString(c.Get("X-Name-" + strconv.Itoa(n-1))),
 		}
 		for name := range c.Request().Header.All() {
 			if strings.HasPrefix(string(name), "X-Name-") {
