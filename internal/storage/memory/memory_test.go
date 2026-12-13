@@ -3,6 +3,7 @@ package memory
 import (
 	"context"
 	"math"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -514,6 +515,14 @@ func Test_Storage_Memory_Increment(t *testing.T) {
 	count, _, err = store.IncrementWithContext(ctx, "v", 1, time.Minute)
 	require.NoError(t, err)
 	require.Equal(t, int64(1), count, "a value without an expiry is no counter and is replaced")
+
+	_, _, err = store.IncrementWithContext(ctx, "max", math.MaxInt64, time.Minute)
+	require.NoError(t, err)
+	_, _, err = store.IncrementWithContext(ctx, "max", 1, time.Minute)
+	require.ErrorIs(t, err, errCounterOverflow)
+	got, err = store.Get("max")
+	require.NoError(t, err)
+	require.Equal(t, []byte(strconv.FormatInt(math.MaxInt64, 10)), got, "an overflow leaves the count")
 
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()

@@ -312,6 +312,19 @@ func Test_Counters_Increment(t *testing.T) {
 	}
 }
 
+func Test_Counters_SetReplacesCounter(t *testing.T) {
+	t.Parallel()
+	c := NewCounters(nil)
+	ctx := context.Background()
+	_, _, err := c.IncrementWithContext(ctx, "k", 1, time.Minute)
+	require.NoError(t, err)
+	require.NoError(t, c.Set("k", []byte("5"), 0))
+	count, ttl, err := c.IncrementWithContext(ctx, "k", 1, time.Second)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), count, "a value Set stored is no counter")
+	require.Equal(t, time.Second, ttl)
+}
+
 func Test_Counters_ErrorsAndCalls(t *testing.T) {
 	t.Parallel()
 	errBoom := errors.New("boom")

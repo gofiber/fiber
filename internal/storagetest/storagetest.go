@@ -272,6 +272,22 @@ func NewCounters(now func() time.Time) *Counters {
 	return &Counters{Memory: New(), Now: now}
 }
 
+// SetWithContext stores val as Memory does. The value is no counter, so the next increment replaces it.
+func (c *Counters) SetWithContext(ctx context.Context, key string, val []byte, exp time.Duration) error {
+	if err := c.Memory.SetWithContext(ctx, key, val, exp); err != nil {
+		return err
+	}
+	c.Mu.Lock()
+	delete(c.expires, key)
+	c.Mu.Unlock()
+	return nil
+}
+
+// Set is SetWithContext with a background context.
+func (c *Counters) Set(key string, val []byte, exp time.Duration) error {
+	return c.SetWithContext(context.Background(), key, val, exp)
+}
+
 // IncrementWithContext adds delta to the counter under key, as
 // fiber.IncrementStorage describes: a key with no live counter starts one at
 // delta that expires after exp, unless delta is below 1.
