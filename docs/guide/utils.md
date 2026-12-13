@@ -9,8 +9,7 @@ toc_max_heading_level: 4
 
 ### Convert
 
-Converts a string to a specific type while handling errors and optional defaults.
-It wraps conversion and fallback logic to keep your code clean and consistent.
+Converts a string to a specific type, handling conversion errors and an optional default value.
 
 ```go title="Signature"
 func Convert[T any](value string, converter func(string) (T, error), defaultValue ...T) (T, error)

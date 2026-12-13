@@ -50,7 +50,7 @@ app.Get("/", func(c fiber.Ctx) error {
 ### Using context outside the handler
 
 `fiber.Ctx` is recycled after each request. If you need a context that lives
-longer—for example, for work performed in a new goroutine—obtain it with
+longer (for example, for work performed in a new goroutine), obtain it with
 `c.Context()` before returning from the handler.
 
 ```go title="Async work"
@@ -284,7 +284,7 @@ The handler then waits for either:
 - a result from the goroutine, or
 - the `context timeout` (which returns a 504 Gateway Timeout)
 
-This pattern ensures that long-running operations (database queries, external API calls, background tasks) do not continue running after the request has ended.
+This pattern keeps long-running operations (database queries, external API calls, background tasks) from running on after the request has ended.
 
 ```go
 func Handler(c fiber.Ctx) error {
@@ -315,8 +315,6 @@ func Handler(c fiber.Ctx) error {
 }
 ```
 
-This approach provides safe cancellation semantics for goroutine-based work while allowing you to integrate Fiber handlers with context-aware APIs.
-
 ## Summary
 
 - `fiber.Ctx` satisfies `context.Context` but its `Deadline`, `Done`, and `Err`
@@ -327,7 +325,7 @@ This approach provides safe cancellation semantics for goroutine-based work whil
   `c.Locals()` and, when `fiber.Config.PassLocalsToContext` is enabled, in
   `c.Context()` as well, so they are available through either API.
 - Middleware helpers like `requestid.FromContext` or `session.FromContext`
-  make it easy to retrieve request-scoped data. Copy a string that comes from
+  retrieve request-scoped data. Copy a string that comes from
   the request, or set `Immutable`, before a goroutine keeps it.
 - Standard helpers such as `context.WithTimeout` should wrap `c.Context()`,
   not `fiber.Ctx`, to create derived contexts that honor deadlines and can
@@ -338,6 +336,3 @@ This approach provides safe cancellation semantics for goroutine-based work whil
   compatibility, while `ValueFromContext` keeps reading from `c.Locals()`.
 - Use `c.Context()` to obtain a `context.Context` that can outlive the handler,
   and `c.SetContext()` to customize it with additional values or deadlines.
-
-With these tools, you can seamlessly integrate Fiber applications with
-Go's context-based APIs and manage request-scoped data effectively.

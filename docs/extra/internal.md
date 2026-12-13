@@ -6,7 +6,7 @@ sidebar_position: 3
 ---
 ## Overall Architecture
 
-At the heart of Fiber is the **App** struct. It is responsible for configuring the server, managing a pool of Contexts (either our default implementation, **DefaultCtx**, or a user‑supplied **CustomCtx**), and holding the router stack with all registered routes and groups. In addition, the App contains mount fields to support sub‑applications and hooks that allow developers to run custom code at key stages (e.g. when registering routes or starting the server).
+Fiber is built around the **App** struct. It configures the server, manages a pool of Contexts (either our default implementation, **DefaultCtx**, or a user-supplied **CustomCtx**), and holds the router stack with all registered routes and groups. The App also contains mount fields for sub-applications, and hooks that let developers run custom code at key stages (e.g. when registering routes or starting the server).
 
 ```mermaid
 flowchart TD
@@ -31,22 +31,22 @@ flowchart TD
 ### Explanation
 
 - App: The central object that bootstraps and runs the Fiber server.
-- Configuration (Config): Contains settings for body limits, timeouts, TLS options, routing behavior (e.g. case‑sensitivity, strict routing), and more.
+- Configuration (Config): Contains settings for body limits, timeouts, TLS options, routing behavior (e.g. case-sensitivity, strict routing), and more.
 - Context Pool: A synchronized pool from which Contexts are acquired per request. This design minimizes allocations by recycling DefaultCtx (or CustomCtx) instances.
-- Router Stack: Organizes all registered routes. It is later processed into a tree structure for fast route‑matching.
-- MountFields: Support for mounting sub‑applications so that large APIs can be segmented into independent routers.
+- Router Stack: Organizes all registered routes. It is later processed into a tree structure for fast route-matching.
+- MountFields: Support for mounting sub-applications so that large APIs can be segmented into independent routers.
 - Hooks: Allow for custom behavior at critical points (e.g., on route registration, route naming, on listen, on shutdown, etc.).
 
 ## Request Processing Flow
 
-Fiber’s request processing is designed for performance and minimal overhead. When an HTTP request is received by the underlying fasthttp server, the flow is as follows:
+Fiber's request processing is designed for performance and minimal overhead. When an HTTP request is received by the underlying fasthttp server, the flow is as follows:
 
 1. Request Arrival: The fasthttp server receives the HTTP request.
 2. Context Acquisition: The App calls AcquireCtx() to fetch a Context from the pool.
-3. Context Reset: The acquired Context is reset (via DefaultCtx.Reset()) with the new request’s data.
+3. Context Reset: The acquired Context is reset (via DefaultCtx.Reset()) with the new request's data.
 4. Request Handling: The request handler (default or custom) is invoked.
-5. Route Matching: The framework uses the next() (or nextCustom()) function to traverse the pre‑built route tree and find a matching route based on the URL and HTTP method.
-6. Middleware Chain Execution: The matched route’s handler chain is executed in sequence.
+5. Route Matching: The framework uses the next() (or nextCustom()) function to traverse the pre-built route tree and find a matching route based on the URL and HTTP method.
+6. Middleware Chain Execution: The matched route's handler chain is executed in sequence.
 7. Error Handling (if required): Any errors encountered trigger the registered error handler.
 8. Response Generation: The response is sent back to the client.
 9. Context Release: Finally, the Context is cleaned up and returned to the pool.
@@ -75,17 +75,17 @@ flowchart LR
 
 ### Additional Note
 
-Fiber minimizes memory allocations by reusing Context objects and uses an optimized route‑matching algorithm to rapidly determine the correct handler chain.
+Fiber minimizes memory allocations by reusing Context objects and uses an optimized route-matching algorithm to rapidly determine the correct handler chain.
 
 ## Routing & Path Parsing
 
-Fiber allows you to register routes using helper methods (e.g. Get(), Post()) or by creating groups and sub‑routers. Internally, the route pattern is parsed by the parseRoute() function. This function decomposes the route string into segments:
+You register routes with helper methods (e.g. Get(), Post()) or by creating groups and sub-routers. Internally, the route pattern is parsed by the parseRoute() function. This function decomposes the route string into segments:
 
 - Constant Segments: Fixed parts of the path (e.g. /api).
 - Parameter Segments: Dynamic parts that begin with a colon. For example, a route may be defined as:
   /api/\:userId&lt;int&gt;
   Here, the segment \:userId&lt;int&gt; is a parameter segment with a type constraint (an integer).
-- Constraints: Constraints (such as int, bool, datetime, or even regular expressions) are extracted from the parameter part and stored in the route’s metadata for validation at runtime.
+- Constraints: Constraints (such as int, bool, datetime, or even regular expressions) are extracted from the parameter part and stored in the route's metadata for validation at runtime.
 
 ```mermaid
 flowchart TD
@@ -106,14 +106,14 @@ flowchart TD
 ### Explanation
 
 - parseRoute(): Takes a route string and returns a routeParser struct that includes a list of routeSegment objects.
-- routeSegment: Represents a portion of the route. If it is a parameter segment, it may include constraints that determine the allowed format (for example, ensuring that a parameter is an integer).
-- Extracted Parameter Names: These are later used to populate the request’s Context with the actual values parsed from the URL.
+- routeSegment: Represents a portion of the route. If it is a parameter segment, it may include constraints that determine the allowed format (for example, requiring that a parameter is an integer).
+- Extracted Parameter Names: These are later used to populate the request's Context with the actual values parsed from the URL.
 
 ## Route Matching and Parameter Extraction
 
-When a request is processed, Fiber uses its pre‑computed route tree (the treeStack) to efficiently match the incoming URL against registered routes.
+When a request is processed, Fiber uses its pre-computed route tree (the treeStack) to efficiently match the incoming URL against registered routes.
 
-1. Normalization: The request path is normalized as [RFC 3986 Section 6.2.2](https://www.rfc-editor.org/rfc/rfc3986#section-6.2.2) describes (percent-encoded unreserved characters are decoded and dot segments are removed). The “detection path” that routes are matched against is that path in lowercase unless `CaseSensitive` is set, with trailing slashes trimmed unless `StrictRouting` is set.
+1. Normalization: The request path is normalized as [RFC 3986 Section 6.2.2](https://www.rfc-editor.org/rfc/rfc3986#section-6.2.2) describes (percent-encoded unreserved characters are decoded and dot segments are removed). The "detection path" that routes are matched against is that path in lowercase unless `CaseSensitive` is set, with trailing slashes trimmed unless `StrictRouting` is set.
 2. Tree Traversal: The route tree, grouped by common prefixes, is traversed based on the HTTP method.
 3. Candidate Filtering: Before a route's segments are walked, cheap precomputed checks discard most candidates: the leading bytes of the path are compared against the route's first constant, the number of `/` bytes in the path is checked against the bounds the pattern allows, and for parametric routes the first constant segment that follows a parameter is compared at the `/` it has to start at.
 4. Matching: Constant segments are compared exactly, while parameter segments extract dynamic values.
@@ -145,7 +145,7 @@ flowchart TD
 
 ### Insight
 
-This efficient matching mechanism leverages pre‑grouped routes to minimize comparisons, while dynamic segments allow for flexible URL structures and runtime validation.
+Grouping the routes in advance keeps the number of comparisons low, and dynamic segments allow flexible URL structures with validation at runtime.
 
 ## Middleware Chain Execution
 
@@ -172,20 +172,19 @@ flowchart TD
 ### Explanation
 
 - Each handler in the chain can perform operations (e.g. authentication, logging, transformation) before calling Next() to forward control.
-- This sequential processing ensures that middleware are executed in the order they were registered.
 - If an error occurs or a handler does not call Next(), the chain may be terminated early, and an error handler may be invoked.
 
 ### Observations
 
-Middleware are executed in the order they are registered. This sequential design allows each handler to perform tasks such as authentication, logging, or transformation before delegating to the next handler.
+Middleware are executed in the order they are registered.
 
 ## Sub-Application Mounting & Grouping
 
-Fiber allows mounting sub‑applications (or sub‑routers) under specific path prefixes. This enables modular design of large APIs. The mounting process works as follows:
+Fiber can mount sub-applications (or sub-routers) under specific path prefixes. Mounting works as follows:
 
 1. Defining a Mount Point: A parent application (or group) calls `Use` with a sub-app, which triggers the internal mount path logic.
-2. Merging Mount Fields: The sub‑app’s mount fields are updated with the prefix of the parent, and its routes are integrated into the parent’s routing structure.
-3. Processing Sub‑App Routes: During startup, the parent app collects routes from mounted sub‑apps and builds a unified route tree.
+2. Merging Mount Fields: The sub-app's mount fields are updated with the prefix of the parent, and its routes are integrated into the parent's routing structure.
+3. Processing Sub-App Routes: During startup, the parent app collects routes from mounted sub-apps and builds a unified route tree.
 
 ```mermaid
 flowchart TD
@@ -205,14 +204,14 @@ flowchart TD
 
 ### Impact
 
-This mechanism enables large APIs to be broken down into smaller, maintainable modules while still benefiting from Fiber’s optimized routing and request handling.
+Large APIs can be broken down into smaller, maintainable modules that still benefit from Fiber's optimized routing and request handling.
 
 ## Route Tree Building
 
 Fiber builds a route tree (the treeStack) to optimize route matching. This involves grouping routes based on a prefix (usually the first few characters) to reduce the number of comparisons during a request.
 
 1. Iterating Over the Router Stack: Each registered route is examined.
-2. Computing the Tree Key: A key is computed from the route’s normalized path (e.g. the first 3 characters).
+2. Computing the Tree Key: A key is computed from the route's normalized path (e.g. the first 3 characters).
 3. Grouping Routes: Routes are added to the appropriate branch of the tree.
 4. Ordering: Within each group, routes keep their registration order (routes without a prefix key are added to every group at their original position), so the first registered route that matches wins.
 
@@ -235,16 +234,16 @@ flowchart TD
 ### Explanation
 
 - Building a route tree is an optimization step that reduces the matching overhead by limiting the search space to a subset of routes that share a common prefix.
-- The tree is rebuilt whenever new routes are registered, ensuring that the latest routing configuration is always used for matching.
+- The tree is rebuilt whenever new routes are registered, so matching always uses the latest routing configuration.
 
 ## Context Lifecycle Management
 
 Fiber minimizes allocations by pooling Context objects. The lifecycle of a Context is as follows:
 
-1. **Acquisition:** When a new HTTP request arrives, a Context is retrieved from the pool via `App.AcquireCtx()`.
-2. **Reset:** The acquired Context is reset with the current `fasthttp.RequestCtx` to clear previous data and initialize new request‑specific values.
-3. **Processing:** The Context is passed along the middleware and handler chain.
-4. **Release:** After processing the request (or when an error occurs), the Context is released back to the pool via `App.ReleaseCtx()`, making it available for reuse.
+1. Acquisition: When a new HTTP request arrives, a Context is retrieved from the pool via `App.AcquireCtx()`.
+2. Reset: The acquired Context is reset with the current `fasthttp.RequestCtx` to clear previous data and initialize new request-specific values.
+3. Processing: The Context is passed along the middleware and handler chain.
+4. Release: After processing the request (or when an error occurs), the Context is released back to the pool via `App.ReleaseCtx()`, making it available for reuse.
 
 ```mermaid
 flowchart TD
@@ -264,11 +263,11 @@ flowchart TD
 
 ### Key Benefit
 
-Reusing Context objects significantly reduces garbage collection overhead, ensuring Fiber remains fast and memory‑efficient even under heavy load.
+Reusing Context objects significantly reduces garbage collection overhead, so Fiber stays fast and memory-efficient under heavy load.
 
 ## Preforking Mechanism
 
-To take full advantage of multi‑core systems, Fiber offers a prefork mode. In this mode, the master process spawns several child processes that listen on the same port. On Linux, this is typically done with `SO_REUSEPORT`; on Windows, Fiber falls back to a `SO_REUSEADDR`-based behavior that does not provide identical kernel-level load-distribution semantics.
+To take full advantage of multi-core systems, Fiber offers a prefork mode. In this mode, the master process spawns several child processes that listen on the same port. On Linux, this is typically done with `SO_REUSEPORT`; on Windows, Fiber falls back to a `SO_REUSEADDR`-based behavior that does not provide identical kernel-level load-distribution semantics.
 
 ```mermaid
 flowchart LR
@@ -288,11 +287,11 @@ flowchart LR
 
 - Master Process: The main process determines the number of available CPU cores and spawns that many child processes.
 - Child Processes: Each child sets GOMAXPROCS(1) to run on a single CPU core and listens on the shared port.
-- watchMaster(): Each child process runs a watchdog routine to monitor the master process; if the master exits (or its parent process ID becomes 1 on Unix‑like systems), the child terminates gracefully.
+- watchMaster(): Each child process runs a watchdog routine to monitor the master process; if the master exits (or its parent process ID becomes 1 on Unix-like systems), the child terminates gracefully.
 
 ### Detailed Preforking Workflow
 
-Fiber’s prefork mode uses OS‑level mechanisms to allow multiple processes to listen on the same port. Here’s a more detailed look:
+Fiber's prefork mode uses OS-level mechanisms to let multiple processes listen on the same port:
 
 1. Master Process Spawning: The master process detects the number of CPU cores and spawns that many child processes.
 2. Child Process Initialization: Each child process sets GOMAXPROCS(1) so that it runs on a single core.
@@ -324,20 +323,20 @@ flowchart TD
 
 - Preforking improves performance by allowing multiple processes to handle requests concurrently.
 - Linux `SO_REUSEPORT` and Windows fallback behavior are functionally different; do not assume identical security or scheduling characteristics across operating systems.
-- The watchdog routine in each child ensures that they exit if the master process is no longer running, maintaining process integrity.
+- The watchdog routine in each child makes it exit if the master process is no longer running.
 
 ### Security Considerations
 
 Prefork intentionally relaxes strict single-owner assumptions on a listening socket. In multi-tenant or shared-host environments, a local co-resident attacker with sufficient local privileges may attempt to bind to the same address/port and compete for or observe traffic, depending on OS behavior, account boundaries, and deployment configuration.
 
-- **Privilege and user-boundary assumptions:** Prefork is safest when all participating workers run under the same dedicated service identity and within an isolated trust boundary.
-- **Linux vs Windows behavior:** Linux `SO_REUSEPORT` provides explicit multi-listener semantics; Windows fallback behavior differs and should be evaluated carefully before enabling prefork in sensitive environments.
-- **Strict ownership requirement:** If you require strict single-owner port semantics, run Fiber **without** prefork.
-- **Hardening guidance:** Prefer a dedicated service user, strong container/VM isolation, and avoid shared host namespaces between unrelated workloads.
+- Privilege and user-boundary assumptions: Prefork is safest when all participating workers run under the same dedicated service identity and within an isolated trust boundary.
+- Linux vs Windows behavior: Linux `SO_REUSEPORT` provides explicit multi-listener semantics; Windows fallback behavior differs and should be evaluated carefully before enabling prefork in sensitive environments.
+- Strict ownership requirement: If you require strict single-owner port semantics, run Fiber **without** prefork.
+- Hardening guidance: Prefer a dedicated service user, strong container/VM isolation, and avoid shared host namespaces between unrelated workloads.
 
 ## Redirection & Flash Messages
 
-Fiber’s redirection mechanism is implemented via the Redirect struct. This structure allows not only setting a new location for redirection but also passing along flash messages and old input data via a special cookie.
+Fiber's redirection mechanism is implemented by the Redirect struct. Besides setting a new location, it can pass flash messages and old input data along in a special cookie.
 
 ```mermaid
 flowchart LR
@@ -392,13 +391,13 @@ flowchart TD
 
 - Flash messages provide a way to pass transient data (such as notifications or error messages) to the next request after a redirect.
 - The data is stored temporarily in a cookie, which is then read and cleared upon processing the next request.
-- This mechanism is essential for implementing post‑redirect‑get patterns and ensuring a smooth user experience.
+- This mechanism supports post-redirect-get patterns.
 
 ## Hooks, Error Handling & Context Lifecycle
 
 ### Hooks
 
-Fiber provides a comprehensive hook system that allows you to run custom functions at key moments:
+Fiber's hooks run custom functions at these moments:
 
 - OnRoute: Called when a route is registered.
 - OnName: Invoked when a route is assigned a name.
@@ -410,7 +409,7 @@ Fiber provides a comprehensive hook system that allows you to run custom functio
 - OnPreShutdown: Runs before the application shuts down.
 - OnPostShutdown: Runs after shutdown and receives the shutdown result.
 - OnFork: Invoked when a child process is forked.
-- OnMount: Used when a sub‑application is mounted.
+- OnMount: Used when a sub-application is mounted.
 
 ```mermaid
 flowchart TD
@@ -447,7 +446,7 @@ flowchart TD
 
 ### Error Handling & Context Lifecycle
 
-Fiber’s DefaultCtx (or CustomCtx) represents the per‑request context. The lifecycle is as follows:
+Fiber's DefaultCtx (or CustomCtx) represents the per-request context. The lifecycle is as follows:
 
 - Acquire: A Context is obtained from the pool at the beginning of a request.
 - Processing: The context is passed along to the route handlers and middleware.
@@ -468,8 +467,8 @@ flowchart LR
 
 #### Explanation
 
-- This lifecycle ensures that Fiber minimizes allocations by reusing Context objects.
-- Errors are propagated and handled consistently, and the context is properly reset after every request.
+- Reusing Context objects through this lifecycle keeps allocations to a minimum.
+- Errors are propagated and handled consistently, and the context is reset after every request.
 
 ## Control Characters
 

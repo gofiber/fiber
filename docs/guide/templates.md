@@ -219,7 +219,7 @@ app.Get("/", func (c fiber.Ctx) error {
 </TabItem>
 </Tabs>
 
-* For more advanced template documentation, please visit the [gofiber/template GitHub Repository](https://github.com/gofiber/template).
+For more advanced template documentation, see the [gofiber/template GitHub repository](https://github.com/gofiber/template).
 
 ## Full Example
 

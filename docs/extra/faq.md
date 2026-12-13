@@ -73,7 +73,7 @@ app := fiber.New(fiber.Config{
 })
 ```
 
-We have a dedicated page explaining how error handling works in Fiber, see [Error Handling](../guide/error-handling.md).
+The [Error Handling](../guide/error-handling.md) guide explains how error handling works in Fiber.
 
 ## Which template engines does Fiber support?
 
@@ -177,12 +177,12 @@ For more information, see issue [#750](https://github.com/gofiber/fiber/issues/7
 
 ## How can I handle conversions between Fiber and net/http?
 
-Fiber can register common `net/http` handlers directly—just pass an
+Fiber can register common `net/http` handlers directly: pass an
 `http.Handler`, `http.HandlerFunc`, compatible function, or even a native
 `fasthttp.RequestHandler` to your routing method. For other interoperability scenarios, the `adaptor` middleware provides
-utilities for converting between Fiber and `net/http`. It allows seamless
-integration of `net/http` handlers, middleware, and requests into Fiber
-applications, and vice versa.
+utilities for converting between Fiber and `net/http`. It lets you use
+`net/http` handlers, middleware, and requests in Fiber
+applications, and the other way around.
 
 :::caution Performance trade-offs
 Converted `net/http` handlers run through a compatibility layer. They won't expose
@@ -191,17 +191,15 @@ than native Fiber handlers. Use them when interoperability matters, but prefer F
 handlers for maximum performance.
 :::
 
-For details on how to:
+The [Adaptor Documentation](../middleware/adaptor.md) explains how to:
 
 * Convert `net/http` handlers to Fiber handlers
 * Convert Fiber handlers to `net/http` handlers
 * Convert `fiber.Ctx` to `http.Request`
 
-See the dedicated documentation: [Adaptor Documentation](../middleware/adaptor.md).
-
 ## Troubleshooting common errors
 
-Crashes that surface in unrelated packages, with stack traces that never mention Fiber, usually trace back to a context value kept past the handler. The cases below name the symptom so a search for the panic text lands here.
+Crashes that surface in unrelated packages, with stack traces that never mention Fiber, usually trace back to a context value kept past the handler.
 
 ### Panic `id (N) <= evictCount (M)` (hpack / HTTP/2 / gRPC) {#panic-id-evictcount-hpack-grpc}
 

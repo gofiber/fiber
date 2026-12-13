@@ -7,21 +7,21 @@ Fiber's adapter converts a variety of handler shapes into native `func(fiber.Ctx
 
 ### Fiber-native handlers (cases 1-2)
 
-- **Case 1.** `fiber.Handler` - the canonical `func(fiber.Ctx) error` form.
-- **Case 2.** `func(fiber.Ctx)` - Fiber runs the function and treats it as if it returned `nil`.
+- Case 1: `fiber.Handler`, the canonical `func(fiber.Ctx) error` form.
+- Case 2: `func(fiber.Ctx)`. Fiber runs the function and treats it as if it returned `nil`.
 
 ### Express-style request handlers (cases 3-12)
 
-- **Case 3.** `func(fiber.Req, fiber.Res) error`
-- **Case 4.** `func(fiber.Req, fiber.Res)`
-- **Case 5.** `func(fiber.Req, fiber.Res, func() error) error`
-- **Case 6.** `func(fiber.Req, fiber.Res, func() error)`
-- **Case 7.** `func(fiber.Req, fiber.Res, func()) error`
-- **Case 8.** `func(fiber.Req, fiber.Res, func())`
-- **Case 9.** `func(fiber.Req, fiber.Res, func(error))`
-- **Case 10.** `func(fiber.Req, fiber.Res, func(error)) error`
-- **Case 11.** `func(fiber.Req, fiber.Res, func(error) error)`
-- **Case 12.** `func(fiber.Req, fiber.Res, func(error) error) error`
+- Case 3: `func(fiber.Req, fiber.Res) error`
+- Case 4: `func(fiber.Req, fiber.Res)`
+- Case 5: `func(fiber.Req, fiber.Res, func() error) error`
+- Case 6: `func(fiber.Req, fiber.Res, func() error)`
+- Case 7: `func(fiber.Req, fiber.Res, func()) error`
+- Case 8: `func(fiber.Req, fiber.Res, func())`
+- Case 9: `func(fiber.Req, fiber.Res, func(error))`
+- Case 10: `func(fiber.Req, fiber.Res, func(error)) error`
+- Case 11: `func(fiber.Req, fiber.Res, func(error) error)`
+- Case 12: `func(fiber.Req, fiber.Res, func(error) error) error`
 
 The adapter injects a `next` callback when your signature accepts one. Fiber propagates downstream errors from `c.Next()` back through the wrapper, so returning those errors remains optional. If you never call the injected `next` function, the handler chain stops, matching Express semantics.
 
@@ -31,9 +31,9 @@ Fiber has no Express-style four-argument error handler (`func(err, req, res, nex
 
 ### net/http handlers (cases 13-15)
 
-- **Case 13.** `http.HandlerFunc`
-- **Case 14.** `http.Handler`
-- **Case 15.** `func(http.ResponseWriter, *http.Request)`
+- Case 13: `http.HandlerFunc`
+- Case 14: `http.Handler`
+- Case 15: `func(http.ResponseWriter, *http.Request)`
 
 :::caution Compatibility overhead
 Fiber adapts these handlers through `fasthttpadaptor`. They do not receive `fiber.Ctx`, cannot call `c.Next()`, and therefore always terminate the handler chain. The compatibility layer also adds more overhead than running a native Fiber handler, so prefer the other forms when possible.
@@ -45,8 +45,8 @@ They read the params of their route with `r.PathValue`, decoded once as `net/htt
 
 ### fasthttp handlers (cases 16-17)
 
-- **Case 16.** `fasthttp.RequestHandler` - the named fasthttp type; a plain `func(*fasthttp.RequestCtx)` has to be converted to it first.
-- **Case 17.** `func(*fasthttp.RequestCtx) error`
+- Case 16: `fasthttp.RequestHandler`, the named fasthttp type; a plain `func(*fasthttp.RequestCtx)` has to be converted to it first.
+- Case 17: `func(*fasthttp.RequestCtx) error`
 
 fasthttp handlers run with full access to the underlying `fasthttp.RequestCtx`. They are expected to manage the response directly. Fiber will propagate any error returned by the `func(*fasthttp.RequestCtx) error` variant but otherwise does not inspect the context state.
 

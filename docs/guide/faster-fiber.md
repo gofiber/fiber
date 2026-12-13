@@ -141,9 +141,9 @@ func main() {
 
 ### What it costs
 
-- **One request at a time per connection:** each request takes its read, write
+- One request at a time per connection: each request takes its read, write
   and body buffers from the pools again, so the extra CPU per request is small.
-- **Pipelined requests:** each response is flushed on its own instead of several
+- Pipelined requests: each response is flushed on its own instead of several
   responses being written in one go, so the CPU per request grows a lot and the
   throughput drops. Leave it off for clients that pipeline.
 

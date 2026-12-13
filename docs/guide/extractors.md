@@ -6,21 +6,21 @@ sidebar_position: 7
 toc_max_heading_level: 4
 ---
 
-The extractors package provides shared value extraction utilities for Fiber middleware packages. It helps reduce code duplication across middleware packages while ensuring consistent behavior and security practices.
+The extractors package provides shared value extraction utilities for Fiber middleware packages.
 
 ## Overview
 
-The `github.com/gofiber/fiber/v3/extractors` module provides standardized value extraction utilities integrated into Fiber's middleware ecosystem. This approach:
-
-- **Reduces Code Duplication**: Eliminates redundant extractor implementations across middleware packages
-- **Ensures Consistency**: Maintains identical behavior and security practices across all extractors
-- **Simplifies Maintenance**: Changes to extraction logic only need to be made in one place
-- **Enables Direct Usage**: Middleware can import and use extractors directly
-- **Improves Performance**: Shared, optimized extraction functions reduce overhead
+The `github.com/gofiber/fiber/v3/extractors` module provides standardized value extraction utilities for Fiber's middleware. Middleware packages import and use the extractors directly instead of each carrying its own implementation, so all extractors share the same behavior and security practices, and a change to the extraction logic is made in one place. The shared extraction functions are optimized to reduce overhead.
 
 ## What Are Extractors?
 
 Extractors are utilities that middleware uses to get values from different parts of HTTP requests:
+
+- Headers: `Authorization`, `X-API-Key`, custom headers
+- Cookies: session cookies, authentication tokens
+- Query parameters: URL parameters like `?token=abc123`
+- Form data: form fields of a url-encoded or multipart body (`FromForm` also checks the query string, see [Extractor Behavior](#extractor-behavior))
+- URL parameters: route parameters like `/users/:id`
 
 ### Available Extractors
 
@@ -32,7 +32,7 @@ Extractors are utilities that middleware uses to get values from different parts
 - `FromQuery(param string)`: Extract from URL query parameters
 - `FromCustom(key string, fn func(fiber.Ctx) (string, error))`: Define custom extraction logic with metadata
 - `Chain(extractors ...Extractor)`: Chain multiple extractors with fallback logic
-- `Resolve(e Extractor, c fiber.Ctx) (Result, error)`: Return the value and which extractor supplied it — `Result.Value`, `Result.Key`, `Result.Source` (preferred for security decisions on chains)
+- `Resolve(e Extractor, c fiber.Ctx) (Result, error)`: Return the value and which extractor supplied it: `Result.Value`, `Result.Key`, `Result.Source` (preferred for security decisions on chains)
 - `Extractor.Walk(fn func(Extractor) bool)`: Visit this extractor and every nested chained extractor, depth first and in chain order, stopping early when `fn` returns false
 - `Extractor.Contains(pred func(Extractor) bool)`: Check whether this extractor, or any nested chained extractor, matches a predicate
 
@@ -64,7 +64,7 @@ An empty value counts as missing for every extractor. A few more details matter 
 
 ### Extractor Structure
 
-Each `Extractor` contains the fields below (order matches the Go struct). Prefer **keyed** composite literals when constructing `Extractor` values. Source-aware extraction is provided by the package function `Resolve` — it is **not** a field on `Extractor`, so existing unkeyed literals keep compiling.
+Each `Extractor` contains the fields below (order matches the Go struct). Prefer **keyed** composite literals when constructing `Extractor` values. Source-aware extraction is provided by the package function `Resolve`. It is **not** a field on `Extractor`, so existing unkeyed literals keep compiling.
 
 ```go
 type Extractor struct {
@@ -90,14 +90,8 @@ type Result struct {
 `Resolved` is false when a chain's own `Extract` answered without any child being
 observed to win. `Key` and `Source` are then the chain's declared metadata (its
 first child) and say nothing about where the value came from, so a security
-decision — such as writing a value back to where it was read from — must refuse
+decision, such as writing a value back to where it was read from, must refuse
 rather than trust them.
-
-- **Headers**: `Authorization`, `X-API-Key`, custom headers
-- **Cookies**: Session cookies, authentication tokens
-- **Query Parameters**: URL parameters like `?token=abc123`
-- **Form Data**: Form fields of a url-encoded or multipart body (`FromForm` also checks the query string, see [Extractor Behavior](#extractor-behavior))
-- **URL Parameters**: Route parameters like `/users/:id`
 
 ### Source-Aware Extraction
 
@@ -107,7 +101,7 @@ rather than trust them.
 - `SourceHeader` is the zero value of `Source`. A legacy `Extract`-only callback that omits `Source` therefore reports `SourceHeader` via `Resolve`.
 - Error paths may return static or last-child source metadata even when no value was supplied. Use the returned source for security decisions **only when `err == nil`**, and only when that source metadata is known to be accurate for your extractor.
 
-When middleware needs to know which extractor actually produced the value — to apply a stricter policy, or to write the value back to where it came from — call the package function `Resolve`:
+When middleware needs to know which extractor actually produced the value, for example to apply a stricter policy or to write the value back to where it came from, call the package function `Resolve`:
 
 ```go
 tokenExtractor := extractors.Chain(
@@ -130,7 +124,7 @@ if res.Source == extractors.SourceQuery {
 }
 ```
 
-`Resolve` always uses the public `Extract` callback when set (so leaf and chain-level `Extract` overrides for validation/normalization are honored). For a built-in `Chain`, that single `Extract` pass records the winning child and `Resolve` reads the capture — children are not extracted a second time. If `Extract` is fully replaced without delegating to the original (no capture), the declared static metadata is returned rather than re-walking `Chain` children. Leaves return `Extract`'s result with the static metadata. There is no second callback field to clear or re-point.
+`Resolve` always uses the public `Extract` callback when set (so leaf and chain-level `Extract` overrides for validation/normalization are honored). For a built-in `Chain`, that single `Extract` pass records the winning child and `Resolve` reads the capture; children are not extracted a second time. If `Extract` is fully replaced without delegating to the original (no capture), the declared static metadata is returned rather than re-walking `Chain` children. Leaves return `Extract`'s result with the static metadata. There is no second callback field to clear or re-point.
 
 When `Extract` is `nil`, `Resolve` walks the extractor's own `Chain` instead, nested chains included. An extractor with neither returns `ErrNotFound`.
 
@@ -140,12 +134,12 @@ The `Chain` function creates extractors that try multiple sources in order:
 
 - Returns the first successful extraction (non-empty value with no error)
 - If all extractors fail, returns the last error encountered or `ErrNotFound`
-- **Robust error handling**: Skips children with a `nil` `Extract` (and zero-value trailing children)
-- **Cycle prevention**: Detects recursive chain re-entry and returns `ErrChainCycle` (shared across `Extract` and `Resolve`)
+- Skips children with a `nil` `Extract` (and zero-value trailing children)
+- Detects recursive chain re-entry and returns `ErrChainCycle` (shared across `Extract` and `Resolve`)
 - Preserves `Source` and `Key` from the first extractor for static metadata (not `AuthScheme`)
 - On success with `Resolved` true, `Resolve` reports the winning child's `Key` and `Source` at runtime
-- On failure, the returned source is fallback metadata only — do not treat it as the origin of an extracted value
-- Exposes a **defensive copy** of children via the `Chain` field for introspection; mutating that slice does not change which children `Extract` runs
+- On failure, the returned source is fallback metadata only; do not treat it as the origin of an extracted value
+- Exposes a defensive copy of children via the `Chain` field for introspection; mutating that slice does not change which children `Extract` runs
 - An empty `Chain()` always fails with `ErrNotFound`
 
 ### Chain Introspection
@@ -177,12 +171,7 @@ chain.Walk(func(e extractors.Extractor) bool {
 
 ## Why Middleware Uses Extractors
 
-Middleware needs to extract values from requests for authentication, authorization, and other purposes. Extractors provide:
-
-- **Security Awareness**: Different sources have different security implications
-- **Fallback Support**: Try multiple sources if the first one doesn't have the value
-- **Consistency**: Same extraction logic across all middleware packages
-- **Source Tracking**: Know where values came from for security decisions
+Middleware needs to extract values from requests for authentication, authorization, and other purposes. Extractors give every middleware package the same extraction logic, try further sources when the first one doesn't have the value, and record where a value came from. That record matters for security decisions, because different sources have different security implications.
 
 ## Usage Examples
 
@@ -306,37 +295,28 @@ Different extraction sources have different security properties and use cases:
 
 #### Headers (Generally Preferred)
 
-- **Authorization Header**: Standard for authentication tokens, widely supported
-- **Custom Headers**: Application-specific, less likely to be logged by default
-- **Considerations**: Can be intercepted without HTTPS, may be stripped by proxies
+The Authorization header is the standard place for authentication tokens and is widely supported. Custom headers are application-specific and less likely to be logged by default. Without HTTPS, headers can be intercepted, and proxies may strip them.
 
 #### Cookies (Good for Sessions)
 
-- **Session Cookies**: Designed for secure client-side storage
-- **Considerations**: Require proper `Secure`, `HttpOnly`, and `SameSite` flags
-- **Best for**: Session management, remember-me tokens
+Session cookies are designed for secure client-side storage, but they require proper `Secure`, `HttpOnly`, and `SameSite` flags. They suit session management and remember-me tokens.
 
 #### Query Parameters (Use Sparingly)
 
-- **Query parameters**: Convenient for simple APIs and debugging
-- **Considerations**: Always visible in URLs, logged by servers/proxies, stored in browser history
-- **Best for**: Non-sensitive parameters, public identifiers
+Query parameters are convenient for simple APIs and debugging, but they are always visible in URLs, logged by servers and proxies, and stored in browser history. Keep them for non-sensitive parameters and public identifiers.
 
 #### Form Data (Context Dependent)
 
-- **POST Bodies**: Suitable for form submissions and API requests
-- **Considerations**: Avoid putting sensitive data in query strings; ensure request bodies aren’t logged and use the correct content type
-- **Query string fallback**: `FromForm` also accepts the field from the query string, so a value in the URL satisfies it, and the query string wins when both carry the field
-- **Best for**: User-generated content, file uploads
+POST bodies suit form submissions and API requests, and work best for user-generated content and file uploads. Keep sensitive data out of query strings, make sure request bodies aren't logged, and use the correct content type. `FromForm` also accepts the field from the query string, so a value in the URL satisfies it, and the query string wins when both carry the field.
 
 ### Security Best Practices
 
-1. **Use HTTPS**: Encrypt all traffic to protect extracted values in transit
-2. **Validate Input**: Always validate and sanitize extracted values
-3. **Log Carefully**: Avoid logging sensitive values from any source
-4. **Choose Appropriate Sources**: Match the source to your security requirements
-5. **Test Thoroughly**: Verify extraction works in your environment
-6. **Monitor Security**: Watch for extraction failures or unusual patterns
+1. Use HTTPS to protect extracted values in transit
+2. Validate and sanitize extracted values
+3. Avoid logging sensitive values from any source
+4. Match the source to your security requirements
+5. Verify that extraction works in your environment
+6. Watch for extraction failures or unusual patterns
 
 ### Chain Ordering Strategy
 
@@ -350,7 +330,7 @@ extractors.Chain(
 )
 ```
 
-The "best" source depends on your specific use case, security requirements, and application architecture. A chain accepts a value from whichever of its sources has one, so a credential chain is only as safe as its weakest source: a query string fallback puts the credential in the URL whenever a client uses it (see [Leaky URLs](#leaky-urls)).
+Which source is best depends on your use case, security requirements, and application architecture. A chain accepts a value from whichever of its sources has one, so a credential chain is only as safe as its weakest source: a query string fallback puts the credential in the URL whenever a client uses it (see [Leaky URLs](#leaky-urls)).
 
 ### Common Security Issues
 
@@ -405,15 +385,13 @@ app.Use(csrf.New(csrf.Config{
 
 ### Understanding Trade-offs
 
-**No extractor is universally "secure" - security depends on:**
+No extractor is secure or insecure in itself. Security depends on:
 
 - Whether you're using HTTPS
 - How you configure cookies (Secure, HttpOnly, SameSite flags)
 - Your logging and monitoring setup
 - The sensitivity of the data being extracted
 - Your threat model and security requirements
-
-Choose extractors based on your specific use case and security needs, not blanket "secure" vs "insecure" labels.
 
 ## Standards Compliance
 
@@ -423,26 +401,24 @@ The `FromAuthHeader` extractor validates the Authorization header format describ
 
 #### RFC 9110 Compliance (Authorization Header Format)
 
-- **Section 11.6.2 Format**: Enforces `credentials = auth-scheme SP token68` structure
-- **Single space (intentional deviation)**: RFC 9110 allows `1*SP` between the auth-scheme and the token. The extractor requires exactly one space, which is what clients send, and rejects anything else, so the parse stays unambiguous
-- **Case-insensitive scheme matching**: `Bearer`, `bearer`, `BEARER` all work correctly
-- **Proper whitespace handling**: Rejects tabs between scheme and token (only a single space is allowed)
-- **token68 credentials only**: When a scheme is given, credentials made of `auth-param` lists (such as `Digest`) are rejected. Use `FromAuthHeader("")` to read the raw header value instead
+- Section 11.6.2 format: enforces the `credentials = auth-scheme SP token68` structure
+- Single space (intentional deviation): RFC 9110 allows `1*SP` between the auth-scheme and the token. The extractor requires exactly one space, which is what clients send, and rejects anything else, so the parse stays unambiguous
+- Case-insensitive scheme matching: `Bearer`, `bearer` and `BEARER` all work
+- Rejects tabs between scheme and token (only a single space is allowed)
+- token68 credentials only: when a scheme is given, credentials made of `auth-param` lists (such as `Digest`) are rejected. Use `FromAuthHeader("")` to read the raw header value instead
 
 #### RFC 7235 Token68 Validation
 
 The extractor implements strict token68 character validation per RFC 7235:
 
-- **Allowed characters**: `A-Z`, `a-z`, `0-9`, `-`, `.`, `_`, `~`, `+`, `/`, `=`
-- **Padding rules**: `=` characters only allowed at the end of tokens
-- **Security validation**: Prevents tokens starting with `=` or having non-padding characters after `=`
-- **Whitespace rejection**: Rejects tokens containing spaces, tabs, or any other whitespace
+- Allowed characters: `A-Z`, `a-z`, `0-9`, `-`, `.`, `_`, `~`, `+`, `/`, `=`
+- Padding: `=` characters are only allowed at the end of tokens
+- Rejects tokens starting with `=` or having non-padding characters after `=`
+- Rejects tokens containing spaces, tabs, or any other whitespace
 
 #### Security Features
 
-- **Header injection prevention**: Strict parsing prevents malformed authorization headers from bypassing authentication
-- **Token validation**: Ensures extracted tokens conform to standards, preventing authentication bypass
-- **Consistent error handling**: Returns `ErrNotFound` for all invalid cases
+Strict parsing and token validation keep malformed authorization headers and tokens that do not conform to the standards from bypassing authentication. Every invalid case returns `ErrNotFound`.
 
 #### Examples
 
@@ -472,25 +448,20 @@ rawExtractor := extractors.FromAuthHeader("")
 
 #### Benefits
 
-- **Standards Compliance**: Follows RFC 9110 and RFC 7235 for the supported format, with the single-space restriction above as its one intentional deviation
-- **Security Hardening**: Prevents common authentication bypass vulnerabilities
-- **Consistent Behavior**: Reliable parsing across different client implementations
-- **Developer Confidence**: Clear validation rules reduce authentication bugs
+The extractor follows RFC 9110 and RFC 7235 for the supported format, with the single-space restriction above as its one intentional deviation. Its parsing prevents common authentication bypass vulnerabilities and behaves the same across client implementations, and its clear validation rules reduce authentication bugs.
 
 ## Troubleshooting
 
 ### Extraction Fails
 
-**Problem**: Middleware returns "value not found" or authentication fails
+When middleware returns "value not found" or authentication fails:
 
-**Solutions**:
-
-1. Check if the expected header/cookie/query parameter is present
+1. Check that the expected header, cookie, or query parameter is present
 2. Verify the key name matches exactly (headers are case-insensitive; params/cookies/query keys are case-sensitive)
-3. Ensure the request uses the correct HTTP method (GET vs POST)
-4. Check if middleware is configured with the right extractor
+3. Make sure the request uses the correct HTTP method (GET vs POST)
+4. Check that the middleware is configured with the right extractor
 
-**Debug Example**:
+Debug example:
 
 ```go
 // Add simple debug logging (avoid logging secrets in production)
@@ -506,23 +477,19 @@ app.Use(func(c fiber.Ctx) error {
 
 ### Wrong Source Used
 
-**Problem**: Values extracted from unexpected sources
+When values are extracted from unexpected sources:
 
-**Solutions**:
-
-1. Check middleware configuration order
-2. Verify chain order (first successful extraction wins)
+1. Check the middleware configuration order
+2. Verify the chain order (the first successful extraction wins)
 3. Use more specific extractors when needed
 
 ### Security Warnings
 
-**Problem**: Getting security warnings in logs
+When security warnings show up in the logs:
 
-**Solutions**:
-
-1. Switch to more secure sources (headers/cookies)
+1. Switch to more secure sources (headers or cookies)
 2. Use HTTPS to encrypt traffic
-3. Review if sensitive data should be in that source
+3. Review whether sensitive data should be in that source
 
 ## Advanced Usage
 
@@ -542,20 +509,11 @@ customExtractor := extractors.FromCustom("my-source", func(c fiber.Ctx) (string,
 ```
 
 :::warning
-**Custom extractors break source awareness.** When you use `FromCustom`, middleware cannot determine where the value came from, which means:
+Custom extractors break source awareness. When you use `FromCustom`, middleware cannot determine where the value came from, so it gives no automatic security warnings for potentially insecure sources and no source-based logging or monitoring. Making sure the extraction is secure and appropriate is up to you.
 
-- **No automatic security warnings** for potentially insecure sources
-- **No source-based logging** or monitoring capabilities
-- **Developer responsibility** for ensuring the extraction is secure and appropriate
+Only use `FromCustom` when the standard extractors don't meet your needs and you have carefully evaluated the security of your custom extraction logic, knowing that middleware cannot give source-aware security guidance for it.
 
-**Only use `FromCustom` when:**
-
-- Standard extractors don't meet your needs
-- You've carefully evaluated the security implications
-- You're confident in the security of your custom extraction logic
-- You understand that middleware cannot provide source-aware security guidance
-
-**Note:** If you pass `nil` as the function parameter, `FromCustom` will return an extractor that always fails with `ErrNotFound`.
+If you pass `nil` as the function parameter, `FromCustom` returns an extractor that always fails with `ErrNotFound`.
 :::
 
 ### Multiple Middleware Coordination
