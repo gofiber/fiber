@@ -420,6 +420,60 @@ func Test_ETag_IfMatch(t *testing.T) {
 	}
 }
 
+// Test_ETag_IfMatchRefusalWithholdsFreshness pins that the 412 does not carry the freshness the response it stands
+// for is given, by its handler or by middleware around this one. No cache keys on If-Match, so a shared cache that
+// stored the refusal under "public, max-age" would answer every client that asks for the page with it. What a guard
+// said stays.
+func Test_ETag_IfMatchRefusalWithholdsFreshness(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name         string
+		cacheControl string // what the response is marked with
+		refused      string // the Cache-Control of the 412
+		around       bool   // by middleware around this one, once the handlers returned, instead of by the handler
+	}{
+		{name: "public freshness", cacheControl: "public, max-age=3600"},
+		{name: "public freshness written around the middleware", cacheControl: "public, max-age=3600", around: true},
+		{name: "a guard's say", cacheControl: "private, no-store", refused: "private, no-store"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			mark := func(c fiber.Ctx) {
+				c.Set(fiber.HeaderCacheControl, tc.cacheControl)
+				c.Set(fiber.HeaderExpires, "Wed, 21 Oct 2099 07:28:00 GMT")
+				c.Set("CDN-Cache-Control", "max-age=86400")
+			}
+			app := fiber.New()
+			app.Use(func(c fiber.Ctx) error {
+				err := c.Next()
+				if tc.around {
+					mark(c)
+				}
+				return err
+			})
+			app.Use(New())
+			app.Get("/", func(c fiber.Ctx) error {
+				if !tc.around {
+					mark(c)
+				}
+				return etagTestHello(c)
+			})
+
+			// The page itself goes out as the handler marked it.
+			resp := apptest.ExpectBody(t, app, "/", fiber.StatusOK, "Hello, World!")
+			require.Equal(t, tc.cacheControl, resp.Header.Get(fiber.HeaderCacheControl))
+			require.NotEmpty(t, resp.Header.Get(fiber.HeaderExpires))
+
+			refusal := apptest.Req(fiber.MethodGet, "/", apptest.WithHeader(fiber.HeaderIfMatch, `"other"`))
+			resp = apptest.ExpectBody(t, app, refusal, fiber.StatusPreconditionFailed, "")
+			require.Equal(t, tc.refused, resp.Header.Get(fiber.HeaderCacheControl))
+			require.Empty(t, resp.Header.Get(fiber.HeaderExpires))
+			require.Empty(t, resp.Header.Get("CDN-Cache-Control"))
+			require.Equal(t, `"13-1831710635"`, resp.Header.Get(fiber.HeaderETag))
+		})
+	}
+}
+
 // Test_ETag_IfMatchOnAFile pins that a HEAD to SendFile behind the middleware is answered as the GET is (RFC 9110
 // Section 9.3.2). The file server reads no file for a HEAD, so for one whose If-Match names a tag the file is read as
 // for a GET, to have the tag made of it, and the server sends no content. A HEAD without If-Match is not read.

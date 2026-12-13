@@ -7429,6 +7429,157 @@ func Test_SendFile_IfMatchAndIfUnmodifiedSince(t *testing.T) {
 	}
 }
 
+// Test_SendFile_RefusalWithholdsFreshness pins that a 412 and a 416 do not carry the freshness the handler gives the
+// file, whether it sets it before the call or once SendFile returned, which it does without an error for both. No
+// cache keys on If-Match, If-Unmodified-Since or Range, so a shared cache that stored the refusal under "public,
+// max-age" would answer every client that asks for the file with it. What a guard said stays, see
+// Test_Ctx_SendFile_ErrorKeepsHeaders.
+func Test_SendFile_RefusalWithholdsFreshness(t *testing.T) {
+	t.Parallel()
+	const public = "public, max-age=3600"
+	fixture := byteRangeFixture(t)
+	mark := func(c Ctx) {
+		c.Set(HeaderCacheControl, public)
+		c.Set(HeaderExpires, "Wed, 21 Oct 2099 07:28:00 GMT")
+	}
+
+	for _, ctx := range []struct {
+		app  func(...Config) *App
+		name string
+	}{{name: "default ctx", app: New}, {name: "custom ctx", app: ctxTestACustomApp}} {
+		t.Run(ctx.name, func(t *testing.T) {
+			t.Parallel()
+			app := ctx.app()
+			app.Get("/before", func(c Ctx) error {
+				mark(c)
+				return c.SendFile(fixture, SendFile{ByteRange: true})
+			})
+			app.Get("/after", func(c Ctx) error {
+				if err := c.SendFile(fixture, SendFile{ByteRange: true}); err != nil {
+					return err
+				}
+				mark(c)
+				return nil
+			})
+
+			for _, target := range []string{"/before", "/after"} {
+				// The file itself goes out as the handler marked it.
+				resp := apptest.ExpectBody(t, app, target, StatusOK, byteRangeContent)
+				require.Equal(t, public, resp.Header.Get(HeaderCacheControl), target)
+
+				for _, tc := range []struct {
+					field, value string
+					status       int
+				}{
+					{field: HeaderIfMatch, value: `"other"`, status: StatusPreconditionFailed},
+					{field: HeaderIfUnmodifiedSince, value: byteRangeStale, status: StatusPreconditionFailed},
+					{field: HeaderRange, value: "bytes=999-", status: StatusRequestedRangeNotSatisfiable},
+				} {
+					resp := apptest.Expect(t, app, apptest.Req(MethodGet, target, apptest.WithHeader(tc.field, tc.value)), tc.status)
+					require.Empty(t, resp.Header.Get(HeaderCacheControl), "%s %s", target, tc.field)
+					require.Empty(t, resp.Header.Get(HeaderExpires), "%s %s", target, tc.field)
+				}
+			}
+		})
+	}
+}
+
+// Test_SendFile_StatusSetBeforeKeepsItsHeaders pins that a 412 or a 416 the handler set before SendFile, for a page
+// sent as the body of its own refusal, keeps the cache directives the handler gave it: the file server refused nothing.
+func Test_SendFile_StatusSetBeforeKeepsItsHeaders(t *testing.T) {
+	t.Parallel()
+	fixture := byteRangeFixture(t)
+	for _, status := range []int{StatusPreconditionFailed, StatusRequestedRangeNotSatisfiable} {
+		app := New()
+		app.Get("/", func(c Ctx) error {
+			c.Set(HeaderCacheControl, "public, max-age=60")
+			return c.Status(status).SendFile(fixture, SendFile{ByteRange: true})
+		})
+
+		for _, req := range []*http.Request{
+			apptest.Req(MethodGet, "/"),
+			apptest.Req(MethodGet, "/", apptest.WithHeader(HeaderIfMatch, `"other"`)),
+			apptest.Req(MethodGet, "/", apptest.WithHeader(HeaderRange, "bytes=999-")),
+		} {
+			resp := apptest.ExpectBody(t, app, req, status, byteRangeContent)
+			require.Equal(t, "public, max-age=60", resp.Header.Get(HeaderCacheControl), status)
+		}
+	}
+}
+
+// Test_SendFile_RefusalTurnedIntoAnotherAnswerKeepsItsHeaders pins that a 412 or a 416 SendFile answered keeps the
+// header fields set for the file when the handler turns it into another answer, such as a fallback page: only a
+// response that still refuses the request when it goes out loses its freshness.
+func Test_SendFile_RefusalTurnedIntoAnotherAnswerKeepsItsHeaders(t *testing.T) {
+	t.Parallel()
+	fixture := byteRangeFixture(t)
+	app := New()
+	app.Get("/", func(c Ctx) error {
+		c.Set(HeaderCacheControl, "public, max-age=60")
+		if err := c.SendFile(fixture, SendFile{ByteRange: true}); err != nil {
+			return err
+		}
+		if status := c.Response().StatusCode(); status == StatusPreconditionFailed || status == StatusRequestedRangeNotSatisfiable {
+			return c.Status(StatusOK).SendString("fallback")
+		}
+		return nil
+	})
+
+	for _, req := range []*http.Request{
+		apptest.Req(MethodGet, "/", apptest.WithHeader(HeaderRange, "bytes=50-60")),
+		apptest.Req(MethodGet, "/", apptest.WithHeader(HeaderIfMatch, `"other"`)),
+	} {
+		resp := apptest.ExpectBody(t, app, req, StatusOK, "fallback")
+		require.Equal(t, "public, max-age=60", resp.Header.Get(HeaderCacheControl))
+	}
+}
+
+// Test_SendFile_RefusalKeepsWhatKeepsItFromCaches pins that a 412 or a 416 keeps the fields that keep a cache from
+// storing or reusing it. nginx stores a response of any status under "proxy_cache_valid any" unless one of them says
+// not to, so without them the refusal would become storable.
+func Test_SendFile_RefusalKeepsWhatKeepsItFromCaches(t *testing.T) {
+	t.Parallel()
+	fixture := byteRangeFixture(t)
+	app := New()
+	app.Get("/", func(c Ctx) error {
+		c.Set(HeaderCacheControl, "no-cache")
+		c.Set(HeaderExpires, "0")
+		c.Set("X-Accel-Expires", "00")
+		return c.SendFile(fixture, SendFile{ByteRange: true})
+	})
+
+	for _, tc := range []struct {
+		field, value string
+		status       int
+	}{
+		{field: HeaderRange, value: "bytes=50-60", status: StatusRequestedRangeNotSatisfiable},
+		{field: HeaderIfMatch, value: `"other"`, status: StatusPreconditionFailed},
+	} {
+		resp := apptest.Expect(t, app, apptest.Req(MethodGet, "/", apptest.WithHeader(tc.field, tc.value)), tc.status)
+		require.Equal(t, "no-cache", resp.Header.Get(HeaderCacheControl), tc.field)
+		require.Equal(t, "0", resp.Header.Get(HeaderExpires), tc.field)
+		require.Equal(t, "00", resp.Header.Get("X-Accel-Expires"), tc.field)
+	}
+}
+
+// Test_App_RefusalOfAHandlerKeepsItsHeaders pins that a 412 or a 416 a handler answers itself goes out as the
+// handler wrote it: only the refusals of SendFile, the static middleware and the etag middleware lose their
+// freshness. The proxy middleware relays such a response, and a proxy passes the cache directives of an upstream on
+// (RFC 9111 Section 5.2).
+func Test_App_RefusalOfAHandlerKeepsItsHeaders(t *testing.T) {
+	t.Parallel()
+	for _, status := range []int{StatusPreconditionFailed, StatusRequestedRangeNotSatisfiable} {
+		app := New()
+		app.Get("/", func(c Ctx) error {
+			c.Set(HeaderCacheControl, "public, max-age=60")
+			return c.SendStatus(status)
+		})
+
+		resp := apptest.Expect(t, app, "/", status)
+		require.Equal(t, "public, max-age=60", resp.Header.Get(HeaderCacheControl))
+	}
+}
+
 // A file dated in the future is sent with the time of the response as its Last-Modified (RFC 9110 Section 8.8.2.1).
 func Test_SendFile_FutureModificationTime(t *testing.T) {
 	t.Parallel()

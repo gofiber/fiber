@@ -20,6 +20,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/errorreplay"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/filestream"
+	"github.com/gofiber/fiber/v3/internal/freshness"
 	"github.com/gofiber/fiber/v3/internal/fspath"
 	"github.com/gofiber/fiber/v3/internal/precondition"
 	"github.com/gofiber/fiber/v3/internal/urlnorm"
@@ -524,11 +525,22 @@ func New(root string, cfg ...Config) fiber.Handler {
 				fctx.Response.Header.Set(fiber.HeaderCacheControl, cacheControlValue)
 			}
 
+			// A refusal ModifyResponse fails on is still marked: an error handler may leave it as it is.
+			var err error
 			if config.ModifyResponse != nil {
-				return config.ModifyResponse(c)
+				err = config.ModifyResponse(c)
+				status = fctx.Response.StatusCode()
 			}
 
-			return nil
+			// A 412 or a 416 answers the If-Match, the If-Unmodified-Since or the Range of this request, which no
+			// cache keys on. Under the freshness the file was given, by middleware ahead or by ModifyResponse, a
+			// shared cache would keep the refusal for every client that asks for the file: the request handler
+			// withholds it if the response still refuses the request once the handlers returned.
+			if status == fiber.StatusPreconditionFailed || status == fiber.StatusRequestedRangeNotSatisfiable {
+				freshness.Mark(fctx)
+			}
+
+			return err
 		}
 
 		// Return custom 404 handler if provided.

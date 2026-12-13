@@ -1778,6 +1778,147 @@ func Test_Static_MaxAge_NotOnErrorResponses(t *testing.T) {
 	require.Equal(t, "max-age=3600", resp.Header.Get(fiber.HeaderCacheControl))
 }
 
+// Test_Static_RefusalWithholdsFreshness pins that a 412 and a 416 do not carry the freshness that middleware in
+// front of static or around it, or ModifyResponse, gives the file. No cache keys on If-Match, If-Unmodified-Since or
+// Range, so a shared cache that stored the refusal under "public, max-age" would answer every client that asks for
+// the file with it. What a guard said stays.
+func Test_Static_RefusalWithholdsFreshness(t *testing.T) {
+	t.Parallel()
+	const public = "public, max-age=3600"
+	root := staticTestRoot(t, map[string]string{"app.js": "console.log(1)"})
+	ahead := func(cacheControl string) fiber.Handler {
+		return func(c fiber.Ctx) error {
+			c.Set(fiber.HeaderCacheControl, cacheControl)
+			c.Set(fiber.HeaderExpires, "Wed, 21 Oct 2099 07:28:00 GMT")
+			return c.Next()
+		}
+	}
+
+	// around marks the response once static returned, as middleware that adds headers to every response does.
+	around := func(c fiber.Ctx) error {
+		err := c.Next()
+		c.Set(fiber.HeaderCacheControl, public)
+		c.Set(fiber.HeaderExpires, "Wed, 21 Oct 2099 07:28:00 GMT")
+		return err
+	}
+
+	for _, tc := range []struct {
+		front   fiber.Handler // registered ahead of static
+		name    string
+		served  string // the Cache-Control of the file
+		refused string // the Cache-Control of a refusal
+		config  Config
+	}{
+		{name: "set by middleware in front", front: ahead(public), config: Config{ByteRange: true}, served: public},
+		{name: "set by middleware around static", front: around, config: Config{ByteRange: true}, served: public},
+		{
+			name: "set by ModifyResponse", served: public,
+			config: Config{ByteRange: true, ModifyResponse: func(c fiber.Ctx) error {
+				c.Set(fiber.HeaderCacheControl, public)
+				return nil
+			}},
+		},
+		{name: "a guard's say", front: ahead("private"), config: Config{ByteRange: true}, served: "private", refused: "private"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			if tc.front != nil {
+				app.Use(tc.front)
+			}
+			app.Use(New(root, tc.config))
+
+			// The file itself goes out as it was marked.
+			resp := apptest.ExpectBody(t, app, "/app.js", fiber.StatusOK, "console.log(1)")
+			require.Equal(t, tc.served, resp.Header.Get(fiber.HeaderCacheControl))
+
+			for _, refusal := range []struct {
+				field, value string
+				status       int
+			}{
+				{field: fiber.HeaderIfMatch, value: `"other"`, status: fiber.StatusPreconditionFailed},
+				{field: fiber.HeaderIfUnmodifiedSince, value: "Thu, 01 Jan 1970 00:00:01 GMT", status: fiber.StatusPreconditionFailed},
+				{field: fiber.HeaderRange, value: "bytes=999-", status: fiber.StatusRequestedRangeNotSatisfiable},
+			} {
+				req := apptest.Req(fiber.MethodGet, "/app.js", apptest.WithHeader(refusal.field, refusal.value))
+				resp := apptest.Expect(t, app, req, refusal.status)
+				require.Equal(t, tc.refused, resp.Header.Get(fiber.HeaderCacheControl), refusal.field)
+				require.Empty(t, resp.Header.Get(fiber.HeaderExpires), refusal.field)
+			}
+		})
+	}
+}
+
+// Test_Static_RefusalTurnedIntoAnotherAnswerKeepsItsHeaders pins that a 412 or a 416 that middleware around static
+// turns into another answer, such as a fallback page, keeps the header fields set for the file.
+func Test_Static_RefusalTurnedIntoAnotherAnswerKeepsItsHeaders(t *testing.T) {
+	t.Parallel()
+	root := staticTestRoot(t, map[string]string{"app.js": "console.log(1)"})
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		c.Set(fiber.HeaderCacheControl, "public, max-age=60")
+		if err := c.Next(); err != nil {
+			return err
+		}
+		if status := c.Response().StatusCode(); status == fiber.StatusPreconditionFailed ||
+			status == fiber.StatusRequestedRangeNotSatisfiable {
+			return c.Status(fiber.StatusOK).SendString("fallback")
+		}
+		return nil
+	})
+	app.Use(New(root, Config{ByteRange: true}))
+
+	for _, req := range []*http.Request{
+		apptest.Req(fiber.MethodGet, "/app.js", apptest.WithHeader(fiber.HeaderRange, "bytes=999-")),
+		apptest.Req(fiber.MethodGet, "/app.js", apptest.WithHeader(fiber.HeaderIfMatch, `"other"`)),
+	} {
+		resp := apptest.ExpectBody(t, app, req, fiber.StatusOK, "fallback")
+		require.Equal(t, "public, max-age=60", resp.Header.Get(fiber.HeaderCacheControl))
+	}
+}
+
+// Test_Static_ModifyResponseError pins that an error ModifyResponse returns reaches the error handler, for a file and
+// for a refusal alike.
+func Test_Static_ModifyResponseError(t *testing.T) {
+	t.Parallel()
+	root := staticTestRoot(t, map[string]string{"app.js": "console.log(1)"})
+	app := fiber.New()
+	app.Use(New(root, Config{ByteRange: true, ModifyResponse: func(fiber.Ctx) error { return fiber.ErrTeapot }}))
+
+	for _, req := range []*http.Request{
+		apptest.Req(fiber.MethodGet, "/app.js"),
+		apptest.Req(fiber.MethodGet, "/app.js", apptest.WithHeader(fiber.HeaderIfMatch, `"other"`)),
+		apptest.Req(fiber.MethodGet, "/app.js", apptest.WithHeader(fiber.HeaderRange, "bytes=999-")),
+	} {
+		apptest.ExpectBody(t, app, req, fiber.StatusTeapot, "I'm a teapot")
+	}
+}
+
+// Test_Static_ModifyResponseErrorWithholdsARefusal pins that a refusal whose ModifyResponse failed goes out without
+// its freshness when the error handler leaves the response as it is.
+func Test_Static_ModifyResponseErrorWithholdsARefusal(t *testing.T) {
+	t.Parallel()
+	root := staticTestRoot(t, map[string]string{"app.js": "console.log(1)"})
+	app := fiber.New(fiber.Config{ErrorHandler: func(fiber.Ctx, error) error { return nil }})
+	app.Use(func(c fiber.Ctx) error {
+		c.Set(fiber.HeaderCacheControl, "public, max-age=60")
+		return c.Next()
+	})
+	app.Use(New(root, Config{ByteRange: true, ModifyResponse: func(fiber.Ctx) error { return fiber.ErrTeapot }}))
+
+	for _, refusal := range []struct {
+		field, value string
+		status       int
+	}{
+		{field: fiber.HeaderIfMatch, value: `"other"`, status: fiber.StatusPreconditionFailed},
+		{field: fiber.HeaderRange, value: "bytes=999-", status: fiber.StatusRequestedRangeNotSatisfiable},
+	} {
+		req := apptest.Req(fiber.MethodGet, "/app.js", apptest.WithHeader(refusal.field, refusal.value))
+		resp := apptest.Expect(t, app, req, refusal.status)
+		require.Empty(t, resp.Header.Get(fiber.HeaderCacheControl), refusal.field)
+	}
+}
+
 // A guard's "private, no-store" must reach a shared cache as the guard wrote it, whatever case it spelled the name in.
 func Test_Static_MaxAge_KeepsCacheControl(t *testing.T) {
 	t.Parallel()

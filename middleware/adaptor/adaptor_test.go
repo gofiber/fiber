@@ -29,6 +29,7 @@ import (
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
+	"github.com/gofiber/fiber/v3/internal/loggertest"
 	"github.com/gofiber/fiber/v3/internal/unsent"
 	"github.com/gofiber/fiber/v3/middleware/compress"
 	"github.com/gofiber/fiber/v3/middleware/proxy"
@@ -192,6 +193,84 @@ func Test_HTTPHandler_Flush_App_Test(t *testing.T) {
 		require.ErrorIs(t, err, os.ErrDeadlineExceeded)
 		require.Nil(t, resp)
 	})
+}
+
+// Test_HTTPHandler_WriterMethods pins the optional methods of the writer an adapted handler is given, those of
+// fasthttpadaptor's writer: asserted on the writer and through http.ResponseController alike.
+func Test_HTTPHandler_WriterMethods(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Get("/", HTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, flusher := w.(http.Flusher)
+		_, hijacker := w.(http.Hijacker)
+		rc := http.NewResponseController(w)
+		read := rc.SetReadDeadline(time.Now().Add(time.Minute))
+		write := rc.SetWriteDeadline(time.Now().Add(time.Minute))
+		flush := rc.Flush()
+		fmt.Fprintf(w, "flusher=%v hijacker=%v read=%v write=%v flush=%v", flusher, hijacker, read, write, flush)
+	}))
+	apptest.ExpectBody(t, app, "/", fiber.StatusOK, "flusher=true hijacker=true read=<nil> write=<nil> flush=<nil>")
+}
+
+// Test_HTTPHandler_Hijack pins that an adapted handler takes the connection over on Fiber's own server, by asserting
+// http.Hijacker or through http.ResponseController, and that one that panics once it did leaves the panic to itself:
+// the server is not told of it, and goes on serving.
+func Test_HTTPHandler_Hijack(t *testing.T) {
+	t.Parallel()
+	hijack := map[string]func(http.ResponseWriter) (net.Conn, *bufio.ReadWriter, error){
+		"Hijacker": func(w http.ResponseWriter) (net.Conn, *bufio.ReadWriter, error) {
+			hijacker, ok := w.(http.Hijacker)
+			if !ok {
+				return nil, nil, http.ErrNotSupported
+			}
+			return hijacker.Hijack()
+		},
+		"ResponseController": func(w http.ResponseWriter) (net.Conn, *bufio.ReadWriter, error) {
+			return http.NewResponseController(w).Hijack()
+		},
+	}
+	for name, hijack := range hijack {
+		for _, panics := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/panics=%v", name, panics), func(t *testing.T) {
+				t.Parallel()
+				var logged atomic.Int32
+				app := fiber.New()
+				// fasthttpadaptor logs a panic it is handed through the request's RequestCtx, which puts the message
+				// among the arguments of a line of its own.
+				app.Server().Logger = loggertest.PrintfFunc(func(format string, args ...any) {
+					if strings.Contains(fmt.Sprintf(format, args...), "panic in net/http handler") {
+						logged.Add(1)
+					}
+				})
+				app.Get("/ws", HTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					conn, rw, err := hijack(w)
+					if err != nil {
+						return
+					}
+					//nolint:errcheck // the client reads what arrived
+					rw.WriteString("HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nhijacked")
+					rw.Flush()   //nolint:errcheck // the client reads what arrived
+					conn.Close() //nolint:errcheck // the client reads what arrived
+					if panics {
+						panic("after the hijack")
+					}
+				}))
+				app.Get("/next", func(c fiber.Ctx) error { return c.SendString(c.Path()) })
+				ln := apptest.Serve(t, app, fiber.ListenConfig{DisableStartupMessage: true})
+
+				for _, tc := range []struct{ target, body string }{{"/ws", "hijacked"}, {"/next", "/next"}} {
+					conn := apptest.Dial(t, ln)
+					_, err := conn.Write([]byte("GET " + tc.target + " HTTP/1.1\r\nHost: app.example\r\nConnection: close\r\n\r\n"))
+					require.NoError(t, err)
+					resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+					require.NoError(t, err)
+					require.Equal(t, tc.body, apptest.Body(t, resp), tc.target)
+				}
+				require.Never(t, func() bool { return logged.Load() > 0 }, 100*time.Millisecond, time.Millisecond,
+					"fasthttpadaptor logged the panic through the request's RequestCtx")
+			})
+		}
+	}
 }
 
 func Test_LocalContextFromHTTPRequest(t *testing.T) {
@@ -485,6 +564,39 @@ func Test_FiberHandler(t *testing.T) {
 // version reaches the fiber ctx, so protocol-dependent behavior (e.g. the
 // RFC 9110 rule against sending 1xx responses to HTTP/1.0 clients) sees the
 // real version instead of fasthttp's HTTP/1.1 default.
+// Test_FiberHandler_RefusalWithholdsFreshness pins that a 412 or a 416 SendFile answered behind FiberHandler goes out
+// without the freshness the handler set once SendFile returned, as on Fiber's own server, while the file keeps it.
+func Test_FiberHandler_RefusalWithholdsFreshness(t *testing.T) {
+	t.Parallel()
+	file := filepath.Join(t.TempDir(), "app.js")
+	require.NoError(t, os.WriteFile(file, []byte("console.log(1)"), 0o600))
+	handler := FiberHandlerFunc(func(c fiber.Ctx) error {
+		if err := c.SendFile(file, fiber.SendFile{ByteRange: true}); err != nil {
+			return err
+		}
+		c.Set(fiber.HeaderCacheControl, "public, max-age=60")
+		return nil
+	})
+
+	for _, tc := range []struct {
+		field, value, cacheControl string
+		status                     int
+	}{
+		{status: fiber.StatusOK, cacheControl: "public, max-age=60"},
+		{field: fiber.HeaderIfMatch, value: `"other"`, status: fiber.StatusPreconditionFailed},
+		{field: fiber.HeaderRange, value: "bytes=999-", status: fiber.StatusRequestedRangeNotSatisfiable},
+	} {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(fiber.MethodGet, "/app.js", http.NoBody)
+		if tc.field != "" {
+			r.Header.Set(tc.field, tc.value)
+		}
+		handler(w, r)
+		require.Equal(t, tc.status, w.Code, tc.field)
+		require.Equal(t, tc.cacheControl, w.Header().Get(fiber.HeaderCacheControl), tc.field)
+	}
+}
+
 func Test_FiberHandler_ProtocolPropagation(t *testing.T) {
 	t.Parallel()
 	handler := FiberHandlerFunc(func(c fiber.Ctx) error { return c.SendString(c.Protocol()) })
@@ -3359,6 +3471,25 @@ func Test_HTTPMiddleware_NoRewriteKeepsChainPosition(t *testing.T) {
 			require.False(t, authRan.Load())
 		})
 	}
+}
+
+// Test_FiberHandler_TimedOutHandlerSetsAStatus pins that a handler a timeout gave up on behind FiberHandler, which goes
+// on writing the response, is not raced with once the handlers returned: the status is read for a refusal only when no
+// timeout gave the request up. Under -race the read before that check was a race with the handler's write.
+func Test_FiberHandler_TimedOutHandlerSetsAStatus(t *testing.T) {
+	t.Parallel()
+	finished := make(chan struct{})
+	handler := FiberHandler(timeout.New(func(c fiber.Ctx) error {
+		defer close(finished)
+		// No channel from the request's goroutine tells it when that is done: it would order the read before the write.
+		time.Sleep(100 * time.Millisecond)
+		c.Status(fiber.StatusPreconditionFailed)
+		return nil
+	}, timeout.Config{Timeout: 10 * time.Millisecond}))
+
+	rec := adaptorTestServe(handler, apptest.Req(fiber.MethodGet, "/"))
+	require.Equal(t, fiber.StatusServiceUnavailable, rec.Code)
+	apptest.Recv(t, finished, 10*time.Second, "the timed-out handler did not finish")
 }
 
 func Test_FiberAdaptors_TimedOutRequest(t *testing.T) {
