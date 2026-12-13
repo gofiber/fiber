@@ -236,6 +236,19 @@ func Test_Limiter_AtomicFixedWindow_CreditInLastSecond(t *testing.T) {
 	}
 }
 
+// A negative limit refuses every request, even when late credits left the counter below zero.
+func Test_Limiter_AtomicFixedWindow_NegativeLimit(t *testing.T) {
+	t.Parallel()
+	storage := storagetest.NewCounters(nil)
+	key := counterPrefix + "0.0.0.0"
+	_, _, err := storage.IncrementWithContext(context.Background(), key, 1, time.Minute)
+	require.NoError(t, err)
+	_, _, err = storage.IncrementWithContext(context.Background(), key, -5, time.Minute)
+	require.NoError(t, err)
+	app := limiterTestApp(&Config{Storage: storage, MaxFunc: func(fiber.Ctx) int { return -1 }, LimiterMiddleware: AtomicFixedWindow{}})
+	apptest.Expect(t, app, "/", fiber.StatusTooManyRequests)
+}
+
 // Remaining after a credit is what the window holds then, not what this request saw before other hits landed.
 func Test_Limiter_AtomicFixedWindow_RemainingAfterCredit(t *testing.T) {
 	t.Parallel()
@@ -263,19 +276,24 @@ func Test_Limiter_AtomicFixedWindow_StorageErrors(t *testing.T) {
 		failOn   int64 // the delta whose increment fails
 		redacted bool
 		skip     bool
+		refusal  bool // SkipFailedRequests gives a refusal back, after one request that passes
 	}{
 		{name: "counting fails, key redacted", failOn: 1, redacted: true, want: "limiter: failed to count key"},
 		{name: "counting fails, key shown", failOn: 1, want: `limiter: failed to count key "` + counterPrefix + "0.0.0.0"},
 		{name: "giving back fails", failOn: -1, skip: true, redacted: true, want: "limiter: failed to persist state"},
+		{name: "giving a refusal back fails", failOn: -1, refusal: true, redacted: true, want: "limiter: failed to persist state"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			storage := &failingDelta{Counters: storagetest.NewCounters(nil), delta: tc.failOn, err: errBoom}
 			var captured limiterTestCapture
 			app := limiterTestApp(&Config{
-				Storage: storage, LimiterMiddleware: AtomicFixedWindow{}, DisableValueRedaction: !tc.redacted,
-				SkipSuccessfulRequests: tc.skip,
+				Storage: storage, Max: 1, LimiterMiddleware: AtomicFixedWindow{}, DisableValueRedaction: !tc.redacted,
+				SkipSuccessfulRequests: tc.skip, SkipFailedRequests: tc.refusal,
 			}, captured.config())
+			if tc.refusal {
+				apptest.Expect(t, app, "/", fiber.StatusOK)
+			}
 			apptest.Expect(t, app, "/", fiber.StatusInternalServerError)
 			require.ErrorIs(t, captured.err, errBoom)
 			require.ErrorContains(t, captured.err, tc.want)

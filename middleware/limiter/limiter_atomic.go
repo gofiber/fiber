@@ -65,8 +65,9 @@ func (AtomicFixedWindow) New(cfg *Config) fiber.Handler {
 		resetInSec := max(ceilSeconds(ttl), 1)
 		windowEnd := start.Add(ttl)
 
+		// A negative limit refuses every request, whatever late credits did to the count.
 		remaining := -1
-		if count <= int64(maxRequests) {
+		if maxRequests > 0 && count <= int64(maxRequests) {
 			remaining = maxRequests - int(count)
 		}
 
