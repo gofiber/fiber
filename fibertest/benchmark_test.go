@@ -654,19 +654,27 @@ func Test_Benchmark_MultipartBody(t *testing.T) {
 	}
 }
 
-// A handler-only run reads a multipart form up front as the server does, which keeps a
-// file part too large for memory in a temporary file; the run removes it once it stops.
-func Test_Benchmark_HandlerOnlyRemovesFormFiles(t *testing.T) {
-	t.Parallel()
+// formFileRequest returns a request whose multipart form holds one file part, f, of size
+// bytes.
+func formFileRequest(t *testing.T, size int) *http.Request {
+	t.Helper()
 	var body bytes.Buffer
 	mw := multipart.NewWriter(&body)
-	part, err := mw.CreateFormFile("f", "big.bin")
+	part, err := mw.CreateFormFile("f", "f.bin")
 	require.NoError(t, err)
-	_, err = part.Write(make([]byte, 16<<20+1)) // past the 16 MiB fasthttp keeps in memory
+	_, err = part.Write(make([]byte, size))
 	require.NoError(t, err)
 	require.NoError(t, mw.Close())
 	req := httptest.NewRequest(fiber.MethodPost, "/", &body)
 	req.Header.Set(fiber.HeaderContentType, mw.FormDataContentType())
+	return req
+}
+
+// A handler-only run reads a multipart form up front as the server does, which keeps a
+// file part too large for memory in a temporary file; the run removes it once it stops.
+func Test_Benchmark_HandlerOnlyRemovesFormFiles(t *testing.T) {
+	t.Parallel()
+	req := formFileRequest(t, 16<<20+1) // past the 16 MiB fasthttp keeps in memory
 	r, err := newBenchRun(fiber.New(), req, BenchmarkConfig{HandlerOnly: true})
 	require.NoError(t, err)
 	t.Cleanup(r.stop)
@@ -680,6 +688,39 @@ func Test_Benchmark_HandlerOnlyRemovesFormFiles(t *testing.T) {
 	require.NoError(t, f.Close())
 	r.stop()
 	require.NoFileExists(t, path)
+}
+
+// A handler that reads a form off a streamed body keeps a file part larger than 8 KiB in
+// a temporary file, which the server removes when the request ends. A handler-only run
+// removes it when the next iteration starts, and the last iteration's when it stops.
+func Test_Benchmark_HandlerOnlyRemovesStreamedFormFiles(t *testing.T) {
+	t.Parallel()
+	var paths []string // the iterations run on this goroutine
+	app := fiber.New(fiber.Config{StreamRequestBody: true})
+	app.Post("/", func(c fiber.Ctx) error {
+		fh, err := c.FormFile("f")
+		if err != nil {
+			return fmt.Errorf("form file: %w", err)
+		}
+		f, err := fh.Open()
+		if err != nil {
+			return fmt.Errorf("open: %w", err)
+		}
+		if file, ok := f.(*os.File); ok {
+			paths = append(paths, file.Name())
+		}
+		if err := f.Close(); err != nil {
+			return fmt.Errorf("close: %w", err)
+		}
+		return c.SendStatus(fiber.StatusOK)
+	})
+	r, c := benchRunFor(t, app, formFileRequest(t, 8<<10+1), BenchmarkConfig{HandlerOnly: true})
+	require.Equal(t, fiber.StatusOK, benchResponse(t, r, c, 2).StatusCode)
+	require.Len(t, paths, 2, "the file parts are not on disk")
+	r.stop()
+	for _, path := range paths {
+		require.NoFileExists(t, path)
+	}
 }
 
 // The connection a handler-only context sits on has nothing to read, drops what is

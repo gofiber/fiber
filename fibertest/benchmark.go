@@ -518,6 +518,9 @@ func (c *ctxClient) release() {
 	// Kept until now, so the last response, which may stream from them, could be read.
 	c.ctx.Response.Reset()
 	c.ctx.ResetUserValues()
+	// The server ends a request by removing the files of a form the handler read; the
+	// next iteration did so for the one before.
+	c.ctx.Request.RemoveMultipartFormFiles()
 }
 
 // connClient sends the dumped request over a kept-alive in-memory connection and
