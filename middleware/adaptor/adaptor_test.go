@@ -3473,6 +3473,25 @@ func Test_HTTPMiddleware_NoRewriteKeepsChainPosition(t *testing.T) {
 	}
 }
 
+// Test_FiberHandler_TimedOutHandlerSetsAStatus pins that a handler a timeout gave up on behind FiberHandler, which goes
+// on writing the response, is not raced with once the handlers returned: the status is read for a refusal only when no
+// timeout gave the request up. Under -race the read before that check was a race with the handler's write.
+func Test_FiberHandler_TimedOutHandlerSetsAStatus(t *testing.T) {
+	t.Parallel()
+	finished := make(chan struct{})
+	handler := FiberHandler(timeout.New(func(c fiber.Ctx) error {
+		defer close(finished)
+		// No channel from the request's goroutine tells it when that is done: it would order the read before the write.
+		time.Sleep(100 * time.Millisecond)
+		c.Status(fiber.StatusPreconditionFailed)
+		return nil
+	}, timeout.Config{Timeout: 10 * time.Millisecond}))
+
+	rec := adaptorTestServe(handler, apptest.Req(fiber.MethodGet, "/"))
+	require.Equal(t, fiber.StatusServiceUnavailable, rec.Code)
+	apptest.Recv(t, finished, 10*time.Second, "the timed-out handler did not finish")
+}
+
 func Test_FiberAdaptors_TimedOutRequest(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
