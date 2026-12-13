@@ -195,6 +195,24 @@ func Test_App_Benchmark_NoResponse(t *testing.T) {
 	require.ErrorIs(t, c.do(), errBenchNoResponse)
 }
 
+// A request the app drops on a kept-alive connection fails the iteration: the server
+// read it, so it is not sent again as on a connection closed between iterations.
+func Test_App_Benchmark_DropOnReusedConnection(t *testing.T) {
+	t.Parallel()
+	var calls atomic.Int64
+	app := New()
+	app.Get("/", func(c Ctx) error {
+		if calls.Add(1) == 2 {
+			return c.Drop()
+		}
+		return c.SendString("ok")
+	})
+	_, c := benchRunFor(t, app, apptest.Req(MethodGet, "/"), BenchmarkConfig{})
+	require.NoError(t, c.do())
+	require.ErrorIs(t, c.do(), errBenchNoResponse)
+	require.Equal(t, int64(2), calls.Load(), "handler calls")
+}
+
 // A benchmark run keeps one connection alive across iterations, and dials again
 // whenever the server closes it.
 func Test_App_Benchmark_Connections(t *testing.T) {
@@ -480,6 +498,63 @@ func Test_App_Benchmark_HandlerOnlyResetsLocals(t *testing.T) {
 	app.Get("/", func(c Ctx) error { return c.SendString("ok") })
 	r, c := benchRunFor(t, app, apptest.Req(MethodGet, "/"), BenchmarkConfig{HandlerOnly: true})
 	require.Equal(t, StatusOK, benchResponse(t, r, c, 2).StatusCode)
+}
+
+// Every iteration gets the state the server sets up for each request it reads, in
+// either mode: its own ID and start time, no hijack left from the one before, and the
+// response header defaults of the config.
+func Test_App_Benchmark_PerRequestState(t *testing.T) {
+	t.Parallel()
+	for _, mode := range benchModes {
+		t.Run(mode.name, func(t *testing.T) {
+			t.Parallel()
+			app := New(Config{DisableDefaultContentType: true, DisableHeaderNormalizing: true})
+			var (
+				lastID  uint64
+				lastEnd time.Time
+			)
+			app.Get("/", func(c Ctx) error {
+				var keys []string
+				c.Set("x-lower", "1")
+				for k := range c.Response().Header.All() {
+					keys = append(keys, string(k))
+				}
+				state := fmt.Sprintf("newID=%t fresh=%t hijacked=%t type=%q keys=%v", c.ID() != lastID,
+					!c.StartTime().Before(lastEnd), c.RequestCtx().Hijacked(), c.Response().Header.ContentType(), keys)
+				if mode.config.HandlerOnly {
+					c.RequestCtx().Hijack(func(net.Conn) {}) // no server runs it, so only the next iteration can tell
+				}
+				lastID, lastEnd = c.ID(), time.Now()
+				return c.SendString(state)
+			})
+			r, c := benchRunFor(t, app, apptest.Req(MethodGet, "/"), mode.config)
+			require.Equal(t, `newID=true fresh=true hijacked=false type="" keys=[x-lower]`, apptest.Body(t, benchResponse(t, r, c, 2)))
+		})
+	}
+}
+
+// With StreamRequestBody, the handler reads the request body from a stream in either
+// mode, as from a server that streams it.
+func Test_App_Benchmark_StreamRequestBody(t *testing.T) {
+	t.Parallel()
+	for _, mode := range benchModes {
+		t.Run(mode.name, func(t *testing.T) {
+			t.Parallel()
+			app := New(Config{StreamRequestBody: true})
+			app.Post("/", func(c Ctx) error {
+				if !c.Request().IsBodyStream() {
+					return c.SendString("no stream")
+				}
+				body, err := io.ReadAll(c.Request().BodyStream())
+				if err != nil {
+					return fmt.Errorf("read body stream: %w", err)
+				}
+				return c.SendString("stream=" + string(body))
+			})
+			r, c := benchRunFor(t, app, httptest.NewRequest(MethodPost, "/", strings.NewReader("payload")), mode.config)
+			require.Equal(t, "stream=payload", apptest.Body(t, benchResponse(t, r, c, 2)))
+		})
+	}
 }
 
 // A handler-only run drops what a handler writes to the connection itself, such as

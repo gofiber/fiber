@@ -57,13 +57,15 @@ type BenchmarkConfig struct {
 //
 // An iteration fails, and stops the benchmark with b.Fatal, in two cases:
 //   - The app closes the connection without a response, or sends one that cannot be
-//     read. A request that finds its kept-alive connection closed before anything was
-//     answered is tried once more on a new connection first.
+//     read, such as one whose header is larger than 64 KiB. A request the server did not
+//     read, because it closed the kept-alive connection between iterations, is tried once
+//     more on a new connection first.
 //   - The handler leaves its goroutine, as b.Fatal or a failed require in a handler does.
 //     This reports ErrHandlerExited.
 //
-// Go's -timeout does not apply to benchmarks, so a handler that never answers blocks
-// the benchmark.
+// A response that closes the connection, as every response does with DisableKeepalive,
+// makes the next iteration dial a new one on the timer. Go's -timeout does not apply to
+// benchmarks, so a handler that never answers blocks the benchmark.
 func (app *App) Benchmark(b *testing.B, req *http.Request, config ...BenchmarkConfig) *http.Response {
 	b.Helper()
 	cfg := BenchmarkConfig{}
@@ -111,15 +113,13 @@ type benchClient interface {
 }
 
 // benchRun is what one Benchmark call measures against: the request, dumped once
-// the way Test sends it, and either the app serving the connections its clients
-// dial on an in-memory listener, each one with ServeConn as Test serves its
-// connection, or, with HandlerOnly, the app's handler and the request parsed once.
+// the way Test sends it, and either the app serving the in-memory connections its
+// clients dial, each one with ServeConn as Test serves its connection, or, with
+// HandlerOnly, the app's handler and the request parsed once.
 type benchRun struct {
 	app      *App
 	req      *http.Request
-	ln       *fasthttputil.InmemoryListener // nil with HandlerOnly
 	tlsState *tls.ConnectionState
-	accepted chan struct{}           // closed once the accept loop has returned
 	handler  fasthttp.RequestHandler // set with HandlerOnly
 	dump     []byte
 	clients  []benchClient
@@ -128,6 +128,7 @@ type benchRun struct {
 	mu       sync.Mutex
 	stopOnce sync.Once
 	exited   atomic.Bool // a handler left its goroutine before the server ended the connection
+	stopped  bool        // guarded by mu: stop has begun, so no connection is served
 	head     bool
 }
 
@@ -152,15 +153,9 @@ func (app *App) newBenchRun(req *http.Request, cfg BenchmarkConfig) (*benchRun, 
 		r.handler = app.Handler() // prepares the app as a server start does
 		return r, nil
 	}
-	r.ln = fasthttputil.NewInmemoryListener()
-	r.ln.SetLocalAddr(testConnAddr)
-	r.accepted = make(chan struct{})
-
 	// prepare the server for the start, as Test does
 	app.startupProcess()
 	app.hookServer()
-
-	go r.accept()
 	return r, nil
 }
 
@@ -187,32 +182,32 @@ func (r *benchRun) parseRequest() error {
 	return nil
 }
 
-// accept serves every connection a client dials until the listener is closed.
-func (r *benchRun) accept() {
-	defer close(r.accepted)
-	for {
-		conn, err := r.ln.Accept()
-		if err != nil {
-			return // stop closed the listener
-		}
-		served := conn
-		if r.tlsState != nil {
-			served = &testTLSConn{Conn: conn, state: *r.tlsState}
-		}
-		r.serving.Go(func() {
-			returned := false
-			defer func() {
-				if !returned {
-					// The handler left this goroutine, as runtime.Goexit and so b.Fatal do, before the
-					// server ended the connection: end it, so its client stops waiting for a response.
-					r.exited.Store(true)
-					served.Close() //nolint:errcheck // the connection is done with either way
-				}
-			}()
-			r.app.server.ServeConn(served) //nolint:errcheck // the client reads the outcome off the connection
-			returned = true
-		})
+// serve serves conn, the server end of a client's connection, until it is closed. It
+// reports false once stop has begun.
+func (r *benchRun) serve(conn net.Conn) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.stopped {
+		return false
 	}
+	served := conn
+	if r.tlsState != nil {
+		served = &testTLSConn{Conn: conn, state: *r.tlsState}
+	}
+	r.serving.Go(func() {
+		returned := false
+		defer func() {
+			if !returned {
+				// The handler left this goroutine, as runtime.Goexit and so b.Fatal do, before the
+				// server ended the connection: end it, so its client stops waiting for a response.
+				r.exited.Store(true)
+				served.Close() //nolint:errcheck // the connection is done with either way
+			}
+		}()
+		r.app.server.ServeConn(served) //nolint:errcheck // the client reads the outcome off the connection
+		returned = true
+	})
+	return true
 }
 
 // client returns a new client of the run, ready to send. It is safe for concurrent
@@ -243,11 +238,14 @@ func (r *benchRun) ctxClient() *ctxClient {
 	if r.tlsState != nil {
 		conn = &testTLSConn{Conn: conn, state: *r.tlsState}
 	}
-	c := &ctxClient{handler: r.handler, conn: conn}
+	c := &ctxClient{handler: r.handler, server: r.app.server, conn: conn}
 	r.mu.Lock()
 	r.tmpl.CopyTo(&c.tmpl)
 	r.mu.Unlock()
-	c.ctx = c.newCtx()
+	if c.server.StreamRequestBody && len(c.tmpl.Body()) > 0 {
+		c.stream = new(bytes.Reader)
+	}
+	c.ctx = new(fasthttp.RequestCtx)
 	return c
 }
 
@@ -382,22 +380,18 @@ func (r *benchRun) response(c benchClient) (*http.Response, error) {
 	return res, nil
 }
 
-// stop closes the clients and the listener, and waits until every connection the
-// app served has ended. Calls after the first do nothing.
+// stop closes the clients and waits until every connection the app served has ended.
+// Calls after the first do nothing.
 func (r *benchRun) stop() {
 	r.stopOnce.Do(func() {
 		r.mu.Lock()
 		clients := r.clients
 		r.clients = nil
+		r.stopped = true
 		r.mu.Unlock()
 		for _, c := range clients {
 			c.release()
 		}
-		if r.ln == nil {
-			return // a handler-only run serves no connection
-		}
-		r.ln.Close() //nolint:errcheck // only a second Close fails, and stop closes it once
-		<-r.accepted
 		r.serving.Wait()
 	})
 }
@@ -416,17 +410,12 @@ func (*benchCtxConn) Write(b []byte) (int, error) { return len(b), nil }
 // a request context it reuses, the way Fiber's own benchmarks call the handler.
 type ctxClient struct {
 	handler fasthttp.RequestHandler
+	server  *fasthttp.Server
 	conn    net.Conn
 	ctx     *fasthttp.RequestCtx
+	stream  *bytes.Reader // the body stream of every request, with StreamRequestBody
 	tmpl    fasthttp.Request
 	done    bool
-}
-
-// newCtx returns a request context on the client's connection.
-func (c *ctxClient) newCtx() *fasthttp.RequestCtx {
-	ctx := new(fasthttp.RequestCtx)
-	ctx.Init2(c.conn, &disableLogger{}, false)
-	return ctx
 }
 
 func (c *ctxClient) do() error {
@@ -434,17 +423,35 @@ func (c *ctxClient) do() error {
 	// and then drops its user values, closing any io.Closer among them.
 	c.ctx.Response.Reset()
 	c.ctx.ResetUserValues()
-	c.tmpl.CopyTo(&c.ctx.Request)
+	c.begin()
 	c.handler(c.ctx)
 	if timedOut := c.ctx.LastTimeoutErrorResponse(); timedOut != nil {
 		// As the server does, answer with the timeout response from a new context: the
 		// handler given up on may still use this one, so no later iteration touches it.
-		next := c.newCtx()
+		next := new(fasthttp.RequestCtx)
 		timedOut.CopyTo(&next.Response)
 		c.ctx = next
 	}
 	c.done = true
 	return nil
+}
+
+// begin gives the context the request and the state the server sets up for each
+// request it reads: a new ID and start time, no hijack, and the response defaults.
+func (c *ctxClient) begin() {
+	ctx := c.ctx
+	ctx.Init2(c.conn, &disableLogger{}, false)
+	c.tmpl.CopyTo(&ctx.Request)
+	ctx.Hijack(nil)
+	ctx.HijackSetNoResponse(false)
+	ctx.Response.Header.SetNoDefaultContentType(c.server.NoDefaultContentType)
+	if c.server.DisableHeaderNamesNormalizing {
+		ctx.Response.Header.DisableNormalizing()
+	}
+	if c.stream != nil {
+		c.stream.Reset(c.tmpl.Body())
+		ctx.Request.SetBodyStream(c.stream, ctx.Request.Header.ContentLength())
+	}
 }
 
 func (c *ctxClient) last() *fasthttp.Response {
@@ -465,6 +472,7 @@ func (c *ctxClient) release() {
 type connClient struct {
 	run    *benchRun
 	conn   net.Conn
+	server *benchServedConn // the server end of conn
 	br     *bufio.Reader
 	resp   fasthttp.Response
 	served bool // conn has carried a response
@@ -472,11 +480,15 @@ type connClient struct {
 }
 
 func (c *connClient) do() error {
-	reused := c.conn != nil && c.served
+	server, reused := c.server, c.conn != nil && c.served
+	var read int64
+	if reused {
+		read = server.read.Load()
+	}
 	err := c.roundTrip()
-	if reused && staleConn(err) && !c.run.exited.Load() {
-		// The server may close a kept-alive connection between iterations;
-		// a fresh connection tells that apart from a request it cannot answer.
+	if reused && staleConn(err) && server.read.Load() == read && !c.run.exited.Load() {
+		// The server may close a kept-alive connection between iterations, before it reads
+		// the next request; a fresh connection tells that apart from a request it cannot answer.
 		err = c.roundTrip()
 	}
 	if err != nil {
@@ -534,14 +546,34 @@ func staleConn(err error) bool {
 	return errors.Is(err, errBenchWrite) || errors.Is(err, errBenchNoResponse)
 }
 
+// errBenchStopped reports a connection dialed after the run was stopped.
+var errBenchStopped = errors.New("benchmark: dial: the run is stopped")
+
+// dial connects the client to the app over a new in-memory connection the run serves.
 func (c *connClient) dial() error {
-	conn, err := c.run.ln.DialWithLocalAddr(testConnAddr)
-	if err != nil {
-		return fmt.Errorf("benchmark: dial: %w", err)
+	pc := fasthttputil.NewPipeConns()
+	pc.SetAddresses(testConnAddr, testConnAddr, testConnAddr, testConnAddr)
+	server := &benchServedConn{Conn: pc.Conn2()}
+	if !c.run.serve(server) {
+		pc.Close() //nolint:errcheck // neither end was used
+		return errBenchStopped
 	}
-	c.conn, c.served = conn, false
-	c.br.Reset(conn)
+	c.conn, c.server, c.served = pc.Conn1(), server, false
+	c.br.Reset(c.conn)
 	return nil
+}
+
+// benchServedConn is the server end of a benchmark connection. It counts the bytes the
+// server reads, so its client can tell a request the server read from one it never saw.
+type benchServedConn struct {
+	net.Conn
+	read atomic.Int64
+}
+
+func (c *benchServedConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	c.read.Add(int64(n))
+	return n, err //nolint:wrapcheck // the server reads the connection's error as it is
 }
 
 func (c *connClient) closeConn() {
