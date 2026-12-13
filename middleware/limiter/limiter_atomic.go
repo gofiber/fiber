@@ -50,18 +50,20 @@ func (AtomicFixedWindow) New(cfg *Config) fiber.Handler {
 		key := counterPrefix + boundKey(cfg.KeyGenerator(c))
 		ctx := c.Context()
 
+		// Read before the increment, so start+ttl is never later than the end of the window the Storage keeps.
+		var start time.Time
+		if cfg.SkipFailedRequests || cfg.SkipSuccessfulRequests {
+			start = cfg.now()
+		}
 		count, ttl, err := counters.IncrementWithContext(ctx, key, 1, window)
 		if err != nil {
 			return fmt.Errorf("limiter: failed to count key %q in storage: %w", redact.Value(key, shouldRedact), err)
 		}
 
-		// The window, as the Storage keeps it, ends ttl from now: Reset rounds up, while a hit is only given back
-		// before then by this instance's clock, read to the sub-second so the last second of a Redis ttl counts.
+		// Reset rounds up, while a hit is only given back before the window ends by this instance's clock,
+		// to the sub-second, so the last second of a Redis ttl counts.
 		resetInSec := max(ceilSeconds(ttl), 1)
-		var windowEnd time.Time
-		if cfg.SkipFailedRequests || cfg.SkipSuccessfulRequests {
-			windowEnd = cfg.now().Add(ttl)
-		}
+		windowEnd := start.Add(ttl)
 
 		remaining := -1
 		if count <= int64(maxRequests) {

@@ -179,6 +179,36 @@ func Test_Limiter_AtomicFixedWindow_NoCreditAfterWindow(t *testing.T) {
 	require.Len(t, storage.Calls(storagetest.OpIncrement), 1, "only the hit, no credit")
 }
 
+// lateCounters answers an increment 300ms after it measured the ttl, as a storage across a network does.
+type lateCounters struct {
+	*storagetest.Counters
+	clock *clocktest.Clock
+}
+
+func (s lateCounters) IncrementWithContext(ctx context.Context, key string, delta int64, exp time.Duration) (int64, time.Duration, error) {
+	count, ttl, err := s.Counters.IncrementWithContext(ctx, key, delta, exp)
+	s.clock.Add(300 * time.Millisecond)
+	return count, ttl, err
+}
+
+// The answer's latency does not stretch the window: a hit is not given back after the Storage's window ended.
+func Test_Limiter_AtomicFixedWindow_NoCreditAfterLateAnswer(t *testing.T) {
+	t.Parallel()
+	clock := clocktest.NewClock(time.Unix(1_700_000_000, 0))
+	storage := lateCounters{Counters: storagetest.NewCounters(clock.Now), clock: clock}
+	app := fiber.New()
+	app.Use(New(Config{
+		Storage: storage, Max: 5, Expiration: time.Second, LimiterMiddleware: AtomicFixedWindow{},
+		SkipSuccessfulRequests: true, clock: clock.Now,
+	}))
+	app.Get("/", func(c fiber.Ctx) error {
+		clock.Add(800 * time.Millisecond) // past the Storage's window, not past answer time + ttl
+		return c.SendStatus(fiber.StatusOK)
+	})
+	apptest.Expect(t, app, "/", fiber.StatusOK)
+	require.Len(t, storage.Calls(storagetest.OpIncrement), 1, "only the hit, no credit")
+}
+
 // A Storage that keeps sub-second lifetimes, as Redis does, still gets a hit back in the last second of its window.
 func Test_Limiter_AtomicFixedWindow_CreditInLastSecond(t *testing.T) {
 	t.Parallel()
