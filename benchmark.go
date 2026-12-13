@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/gofiber/fiber/v3/internal/memconn"
 	"github.com/valyala/fasthttp"
 	"github.com/valyala/fasthttp/fasthttputil"
 )
@@ -136,7 +137,7 @@ type benchRun struct {
 // newBenchRun prepares req as Test does and starts serving the app for it. The
 // caller must call stop.
 func (app *App) newBenchRun(req *http.Request, cfg BenchmarkConfig) (*benchRun, error) {
-	dump, err := testRequestDump(req)
+	dump, err := memconn.Dump(req)
 	if err != nil {
 		return nil, fmt.Errorf("benchmark: %w", err)
 	}
@@ -144,7 +145,7 @@ func (app *App) newBenchRun(req *http.Request, cfg BenchmarkConfig) (*benchRun, 
 		app:      app,
 		req:      req,
 		dump:     dump,
-		tlsState: testTLSState(req),
+		tlsState: memconn.TLSState(req),
 		head:     req.Method == MethodHead,
 	}
 	if cfg.HandlerOnly {
@@ -207,7 +208,7 @@ func (r *benchRun) serve(conn net.Conn) bool {
 	}
 	served := conn
 	if r.tlsState != nil {
-		served = &testTLSConn{Conn: conn, state: *r.tlsState}
+		served = &memconn.TLSConn{Conn: conn, State: *r.tlsState}
 	}
 	r.serving.Go(func() {
 		returned := false
@@ -251,7 +252,7 @@ func (r *benchRun) client() benchClient {
 func (r *benchRun) ctxClient() *ctxClient {
 	var conn net.Conn = &benchCtxConn{}
 	if r.tlsState != nil {
-		conn = &testTLSConn{Conn: conn, state: *r.tlsState}
+		conn = &memconn.TLSConn{Conn: conn, State: *r.tlsState}
 	}
 	c := &ctxClient{handler: r.handler, server: r.app.server, conn: conn}
 	r.mu.Lock()
@@ -572,7 +573,7 @@ var errBenchStopped = errors.New("benchmark: dial: the run is stopped")
 // dial connects the client to the app over a new in-memory connection the run serves.
 func (c *connClient) dial() error {
 	pc := fasthttputil.NewPipeConns()
-	pc.SetAddresses(testConnAddr, testConnAddr, testConnAddr, testConnAddr)
+	pc.SetAddresses(memconn.Addr, memconn.Addr, memconn.Addr, memconn.Addr)
 	server := &benchServedConn{Conn: pc.Conn2()}
 	if !c.run.serve(server) {
 		pc.Close() //nolint:errcheck // neither end was used

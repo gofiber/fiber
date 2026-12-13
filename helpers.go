@@ -35,6 +35,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/headerlist"
 	"github.com/gofiber/fiber/v3/internal/mediatype"
+	"github.com/gofiber/fiber/v3/internal/memconn"
 	"github.com/gofiber/fiber/v3/log"
 
 	"github.com/valyala/fasthttp"
@@ -1072,14 +1073,10 @@ func (c *testConn) Close() error {
 }
 
 // LocalAddr implements net.Conn and returns a placeholder address.
-func (*testConn) LocalAddr() net.Addr { return testConnAddr }
+func (*testConn) LocalAddr() net.Addr { return memconn.Addr }
 
 // RemoteAddr implements net.Conn and returns a placeholder address.
-func (*testConn) RemoteAddr() net.Addr { return testConnAddr }
-
-// testConnAddr is the address both ends of a connection Test or Benchmark serves report.
-// It is shared, so asking for it allocates nothing; nothing may change it.
-var testConnAddr net.Addr = &net.TCPAddr{Port: 0, Zone: "", IP: net.IPv4zero}
+func (*testConn) RemoteAddr() net.Addr { return memconn.Addr }
 
 // SetDeadline implements net.Conn but is a no-op for the in-memory connection.
 func (*testConn) SetDeadline(_ time.Time) error { return nil }
@@ -1089,23 +1086,6 @@ func (*testConn) SetReadDeadline(_ time.Time) error { return nil }
 
 // SetWriteDeadline implements net.Conn but is a no-op for the in-memory connection.
 func (*testConn) SetWriteDeadline(_ time.Time) error { return nil }
-
-// testTLSConn is the connection Test and Benchmark serve a request with a TLS state on;
-// fasthttp detects TLS by its Handshake and ConnectionState methods.
-type testTLSConn struct {
-	net.Conn
-	state tls.ConnectionState
-}
-
-// errTestTLSHandshake keeps fasthttp from passing the connection to a NextProto handler.
-var errTestTLSHandshake = errors.New("testTLSConn has no TLS handshake")
-
-// ConnectionState returns the TLS state of the request being served.
-func (c *testTLSConn) ConnectionState() tls.ConnectionState { return c.state }
-
-// Handshake fails, so fasthttp serves the dumped request even when the state names a
-// negotiated protocol such as h2.
-func (*testTLSConn) Handshake() error { return errTestTLSHandshake }
 
 func toStringImmutable(b []byte) string {
 	return string(b)
