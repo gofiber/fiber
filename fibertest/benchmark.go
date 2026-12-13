@@ -1,4 +1,7 @@
-package fiber
+// Package fibertest helps measure a Fiber app in Go's tests, as net/http/httptest
+// helps test a net/http handler. It is a package of its own, so that package fiber
+// does not import testing and an app built with Fiber links none of it.
+package fibertest
 
 import (
 	"bufio"
@@ -13,7 +16,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/memconn"
 	"github.com/valyala/fasthttp"
 	"github.com/valyala/fasthttp/fasthttputil"
@@ -36,20 +41,21 @@ type BenchmarkConfig struct {
 	Parallel bool
 }
 
-// Benchmark measures req through the app once per iteration of b and returns the
-// response to the last iteration, read back as Test returns one. Call it once in a
-// benchmark function, and use b.Run to measure several requests:
+// Benchmark measures req through app once per iteration of b and returns the
+// response to the last iteration, read back as App.Test returns one. Call it once in
+// a benchmark function, and use b.Run to measure several requests:
 //
 //	func BenchmarkHello(b *testing.B) {
 //		app := fiber.New()
 //		app.Get("/", func(c fiber.Ctx) error { return c.SendString("Hello, World!") })
-//		app.Benchmark(b, httptest.NewRequest(fiber.MethodGet, "/", nil))
+//		fibertest.Benchmark(b, app, httptest.NewRequest(fiber.MethodGet, "/", nil))
 //	}
 //
-// The request is prepared as Test prepares it and sent over a kept-alive in-memory
-// connection, so every iteration takes the whole server path: fasthttp parses the
-// request, the app routes it and runs its handlers, and the response is written and
-// read back. With BenchmarkConfig.HandlerOnly a copy of the parsed request goes
+// The request is prepared as App.Test prepares it and sent over a kept-alive in-memory
+// connection the app serves with App.ServeConn, so every iteration takes the whole
+// server path: fasthttp parses the request, the app routes it and runs its handlers,
+// and the response is written and read back. With BenchmarkConfig.HandlerOnly a copy
+// of the parsed request goes
 // straight to the app's handler on a reused request context instead, which leaves
 // parsing and writing out. BenchmarkConfig.Parallel runs the iterations with
 // b.RunParallel. Setup and teardown stay off the timer, except that goroutines past
@@ -62,18 +68,19 @@ type BenchmarkConfig struct {
 //     read, because it closed the kept-alive connection between iterations, is tried once
 //     more on a new connection first.
 //   - The handler leaves its goroutine, as b.Fatal or a failed require in a handler does.
-//     This reports ErrHandlerExited.
+//     This reports fiber.ErrHandlerExited.
 //
 // A response that closes the connection, as every response does with DisableKeepalive,
-// makes the next iteration dial a new one on the timer. Go's -timeout does not apply to
-// benchmarks, so a handler that never answers blocks the benchmark.
-func (app *App) Benchmark(b *testing.B, req *http.Request, config ...BenchmarkConfig) *http.Response {
+// makes the next iteration dial a new one on the timer, which App.ServeConn prepares the
+// app for again. Go's -timeout does not apply to benchmarks, so a handler that never
+// answers blocks the benchmark.
+func Benchmark(b *testing.B, app *fiber.App, req *http.Request, config ...BenchmarkConfig) *http.Response {
 	b.Helper()
 	cfg := BenchmarkConfig{}
 	if len(config) > 0 {
 		cfg = config[0]
 	}
-	r, err := app.newBenchRun(req, cfg)
+	r, err := newBenchRun(app, req, cfg)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -114,11 +121,11 @@ type benchClient interface {
 }
 
 // benchRun is what one Benchmark call measures against: the request, dumped once
-// the way Test sends it, and either the app serving the in-memory connections its
-// clients dial, each one with ServeConn as Test serves its connection, or, with
-// HandlerOnly, the app's handler and the request parsed once.
+// the way App.Test sends it, and either the app serving the in-memory connections its
+// clients dial, each one with App.ServeConn, or, with HandlerOnly, the app's handler
+// and the request parsed once.
 type benchRun struct {
-	app      *App
+	app      *fiber.App
 	req      *http.Request
 	tlsState *tls.ConnectionState
 	handler  fasthttp.RequestHandler // set with HandlerOnly
@@ -134,9 +141,9 @@ type benchRun struct {
 	streams  bool // with HandlerOnly: the server hands the handler the body as a stream
 }
 
-// newBenchRun prepares req as Test does and starts serving the app for it. The
-// caller must call stop.
-func (app *App) newBenchRun(req *http.Request, cfg BenchmarkConfig) (*benchRun, error) {
+// newBenchRun prepares req as App.Test does and sets up app to measure it. The caller
+// must call stop.
+func newBenchRun(app *fiber.App, req *http.Request, cfg BenchmarkConfig) (*benchRun, error) {
 	dump, err := memconn.Dump(req)
 	if err != nil {
 		return nil, fmt.Errorf("benchmark: %w", err)
@@ -146,7 +153,7 @@ func (app *App) newBenchRun(req *http.Request, cfg BenchmarkConfig) (*benchRun, 
 		req:      req,
 		dump:     dump,
 		tlsState: memconn.TLSState(req),
-		head:     req.Method == MethodHead,
+		head:     req.Method == fiber.MethodHead,
 	}
 	if cfg.HandlerOnly {
 		if err := r.parseRequest(); err != nil {
@@ -155,16 +162,13 @@ func (app *App) newBenchRun(req *http.Request, cfg BenchmarkConfig) (*benchRun, 
 		r.handler = app.Handler() // prepares the app as a server start does
 		return r, nil
 	}
-	// prepare the server for the start, as Test does
-	app.startupProcess()
-	app.hookServer()
-	return r, nil
+	return r, nil // App.ServeConn prepares the app for each connection
 }
 
 // parseRequest reads the dumped request into the template every handler-only
 // client copies, as the server would read it off a connection.
 func (r *benchRun) parseRequest() error {
-	if r.app.server.DisableHeaderNamesNormalizing {
+	if r.app.Server().DisableHeaderNamesNormalizing {
 		r.tmpl.Header.DisableNormalizing()
 	}
 	// Sized to the dump: fasthttp reads the whole header from the buffer, however large it is.
@@ -173,7 +177,7 @@ func (r *benchRun) parseRequest() error {
 	if err == nil {
 		// The server reads the body after it has sent 100 Continue when the request expects it,
 		// and reads a multipart form up front unless DisablePreParseMultipartForm is set.
-		s := r.app.server
+		s := r.app.Server()
 		preParse := !s.DisablePreParseMultipartForm
 		if s.StreamRequestBody {
 			// Read as the server reads it, so an iteration streams the body when the server would.
@@ -220,7 +224,7 @@ func (r *benchRun) serve(conn net.Conn) bool {
 				served.Close() //nolint:errcheck // the connection is done with either way
 			}
 		}()
-		r.app.server.ServeConn(served) //nolint:errcheck // the client reads the outcome off the connection
+		r.app.ServeConn(served) //nolint:errcheck // the client reads the outcome off the connection
 		returned = true
 	})
 	return true
@@ -248,13 +252,13 @@ func (r *benchRun) client() benchClient {
 }
 
 // ctxClient returns a handler-only client with its own copy of the parsed request,
-// on a context whose connection reports what Test's connection reports.
+// on a context whose connection reports what App.Test's connection reports.
 func (r *benchRun) ctxClient() *ctxClient {
 	var conn net.Conn = &benchCtxConn{}
 	if r.tlsState != nil {
 		conn = &memconn.TLSConn{Conn: conn, State: *r.tlsState}
 	}
-	c := &ctxClient{handler: r.handler, server: r.app.server, conn: conn}
+	c := &ctxClient{handler: r.handler, server: r.app.Server(), conn: conn}
 	r.mu.Lock()
 	r.tmpl.CopyTo(&c.tmpl)
 	r.mu.Unlock()
@@ -274,7 +278,7 @@ func (r *benchRun) loop(b *testing.B) benchClient {
 		if inDo {
 			// A handler-only handler runs on this goroutine, so one that leaves it, as
 			// runtime.Goexit and b.Fatal do, ends the benchmark here, past every return.
-			b.Error(fmt.Errorf("benchmark: %w", ErrHandlerExited))
+			b.Error(fmt.Errorf("benchmark: %w", fiber.ErrHandlerExited))
 		}
 	}()
 	for b.Loop() {
@@ -326,7 +330,7 @@ func (r *benchRun) loopParallel(b *testing.B) benchClient {
 		defer func() {
 			if inDo {
 				// A handler-only handler that left this goroutine, as runtime.Goexit does.
-				fail(fmt.Errorf("benchmark: %w", ErrHandlerExited))
+				fail(fmt.Errorf("benchmark: %w", fiber.ErrHandlerExited))
 			}
 		}()
 		for pb.Next() {
@@ -358,7 +362,7 @@ func (r *benchRun) ranClient() benchClient {
 	return nil
 }
 
-// response returns the last response c read, as Test returns one.
+// response returns the last response c read, as App.Test returns one.
 func (r *benchRun) response(c benchClient) (*http.Response, error) {
 	if c == nil || c.last() == nil {
 		return nil, errBenchNoResponse
@@ -366,12 +370,12 @@ func (r *benchRun) response(c benchClient) (*http.Response, error) {
 	resp := c.last()
 	// A response read off the connection keeps the Content-Type it came with; a handler-only
 	// one gets the default only when the server would give it one.
-	resp.Header.SetNoDefaultContentType(r.handler == nil || r.app.server.NoDefaultContentType)
+	resp.Header.SetNoDefaultContentType(r.handler == nil || r.app.Server().NoDefaultContentType)
 	// WriteTo dates every response, as only fasthttp's server can tell it not to, so the Date
 	// the response came with, or its lack of one, is put back where the server would not date it.
-	keepDate := r.handler == nil || r.app.server.NoDefaultDate
+	keepDate := r.handler == nil || r.app.Server().NoDefaultDate
 	var dates []string // PeekAll tells an empty Date from none, which Peek does not
-	for _, date := range resp.Header.PeekAll(HeaderDate) {
+	for _, date := range resp.Header.PeekAll(fiber.HeaderDate) {
 		dates = append(dates, string(date))
 	}
 	if resp.Header.ContentLength() == -1 && !resp.IsBodyStream() {
@@ -382,15 +386,15 @@ func (r *benchRun) response(c benchClient) (*http.Response, error) {
 	if _, err := resp.WriteTo(&raw); err != nil {
 		return nil, fmt.Errorf("benchmark: write response: %w", err)
 	}
-	res, err := httpReadResponse(bufio.NewReader(&raw), r.req)
+	res, err := readResponse(bufio.NewReader(&raw), r.req)
 	if err != nil {
 		return nil, fmt.Errorf("benchmark: read response: %w", err)
 	}
 	if keepDate {
 		if len(dates) == 0 {
-			res.Header.Del(HeaderDate)
+			res.Header.Del(fiber.HeaderDate)
 		} else {
-			res.Header[HeaderDate] = dates
+			res.Header[fiber.HeaderDate] = dates
 		}
 	}
 	return res, nil
@@ -415,14 +419,42 @@ func (r *benchRun) stop() {
 }
 
 // benchCtxConn is the connection a handler-only context sits on. It reports the
-// addresses Test's connection reports and drops what a handler writes to it, such
-// as early hints, which nothing reads.
-type benchCtxConn struct {
-	testConn
-}
+// addresses the connection App.Test serves reports, has nothing to read, and drops
+// what a handler writes to it, such as early hints, which nothing reads.
+type benchCtxConn struct{}
+
+// Read reports the end of the connection: no request is read off it.
+func (*benchCtxConn) Read([]byte) (int, error) { return 0, io.EOF }
 
 // Write drops b.
 func (*benchCtxConn) Write(b []byte) (int, error) { return len(b), nil }
+
+// Close does nothing: the connection holds nothing.
+func (*benchCtxConn) Close() error { return nil }
+
+// LocalAddr returns the address App.Test's connection reports.
+func (*benchCtxConn) LocalAddr() net.Addr { return memconn.Addr }
+
+// RemoteAddr returns the address App.Test's connection reports.
+func (*benchCtxConn) RemoteAddr() net.Addr { return memconn.Addr }
+
+// SetDeadline does nothing: no read or write on the connection waits.
+func (*benchCtxConn) SetDeadline(time.Time) error { return nil }
+
+// SetReadDeadline does nothing: no read on the connection waits.
+func (*benchCtxConn) SetReadDeadline(time.Time) error { return nil }
+
+// SetWriteDeadline does nothing: no write on the connection waits.
+func (*benchCtxConn) SetWriteDeadline(time.Time) error { return nil }
+
+// discardLogger is the logger of a handler-only context: it drops what fasthttp logs.
+type discardLogger struct{}
+
+// Printf drops the message.
+func (*discardLogger) Printf(string, ...any) {}
+
+// readResponse reads the response Benchmark returns; tests replace it.
+var readResponse = http.ReadResponse
 
 // ctxClient passes its copy of the parsed request straight to the app's handler on
 // a request context it reuses, the way Fiber's own benchmarks call the handler.
@@ -461,7 +493,7 @@ func (c *ctxClient) do() error {
 // request it reads: a new ID and start time, no hijack, and the response defaults.
 func (c *ctxClient) begin() {
 	ctx := c.ctx
-	ctx.Init2(c.conn, &disableLogger{}, false)
+	ctx.Init2(c.conn, &discardLogger{}, false)
 	c.tmpl.CopyTo(&ctx.Request)
 	ctx.Hijack(nil)
 	ctx.HijackSetNoResponse(false)
@@ -514,7 +546,7 @@ func (c *connClient) do() error {
 	}
 	if err != nil {
 		if c.run.exited.Load() {
-			return fmt.Errorf("benchmark: %w", ErrHandlerExited)
+			return fmt.Errorf("benchmark: %w", fiber.ErrHandlerExited)
 		}
 		return err
 	}

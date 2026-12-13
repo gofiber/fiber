@@ -32,6 +32,7 @@ Here's a quick overview of the changes in Fiber `v3`:
 - [🧠 Context](#-context)
 - [📎 Binding](#-binding)
 - [🔬 Extractors Package](#-extractors-package)
+- [🧪 Fibertest package](#-fibertest-package)
 - [🔄️ Redirect](#-redirect)
 - [🌎 Client package](#-client-package)
 - [🧰 Generic functions](#-generic-functions)
@@ -110,7 +111,6 @@ We have made several changes to the Fiber app, including:
 - **ReloadViews**: Lets you re-run the configured view engine's `Load()` logic at runtime, including guard rails for missing or nil view engines so development hot-reload hooks can refresh templates safely.
 - **Render**: Renders a template through the configured view engine to any `io.Writer`, applying `Config.ViewsLayout` unless you pass layouts, and returns `ErrNoViewEngineConfigured` when no engine is set. See [Render](./api/app.md#render).
 - **ServeConn**: Serves the requests that arrive on one connection, with the app prepared as `Test` prepares it and without a listener, the OnListen hooks or the startup message, for example on one end of a `net.Pipe`. See [ServeConn](./api/app.md#serveconn).
-- **Benchmark**: Runs a request through the app in a Go benchmark with `app.Benchmark(b, req)`, over a kept-alive in-memory connection or, with `BenchmarkConfig.HandlerOnly`, straight through the app's handler, and `BenchmarkConfig.Parallel` spreads the iterations over `b.RunParallel`. Unlike `app.Test`, which sets everything up again for every request, it sets up once and reuses the connection, so the numbers measure the app. See [Benchmark](./api/app.md#benchmark).
 
 #### Custom Route Constraints
 
@@ -1287,6 +1287,23 @@ Middleware packages in Fiber v3 now use the shared extractors package instead of
 - **Consistency**: Standardized extraction behavior across all middleware
 - **Maintainability**: Single source of truth for extraction logic
 - **Security**: Unified security considerations and warnings
+
+## 🧪 Fibertest package
+
+Fiber v3 adds a `fibertest` package that measures a request through an app in a Go benchmark, as `net/http/httptest` helps test a `net/http` handler. It is a package of its own, so an app built with Fiber does not link Go's `testing` package.
+
+`fibertest.Benchmark(b, app, req)` sends the request over a kept-alive in-memory connection, which the app serves with [`ServeConn`](./api/app.md#serveconn), or, with `BenchmarkConfig.HandlerOnly`, straight through the app's handler, and `BenchmarkConfig.Parallel` spreads the iterations over `b.RunParallel`. Unlike `app.Test`, which sets everything up again for every request, it sets up once and reuses the connection, so the numbers measure the app. See [Fibertest](./api/fibertest.md).
+
+```go
+func BenchmarkHello(b *testing.B) {
+    app := fiber.New()
+    app.Get("/hello", func(c fiber.Ctx) error {
+        return c.SendString("Hello, World!")
+    })
+
+    fibertest.Benchmark(b, app, httptest.NewRequest(fiber.MethodGet, "/hello", nil))
+}
+```
 
 ## 🔄 Redirect
 
