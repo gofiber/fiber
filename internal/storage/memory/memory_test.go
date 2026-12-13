@@ -501,7 +501,8 @@ func Test_Storage_Memory_Increment(t *testing.T) {
 	count, ttl, err = store.IncrementWithContext(ctx, "n", 2, 1500*time.Millisecond)
 	require.NoError(t, err)
 	require.Equal(t, int64(2), count)
-	require.Equal(t, 2*time.Second, ttl, "the expiry rounds up to whole seconds")
+	require.Positive(t, ttl)
+	require.LessOrEqual(t, ttl, 2*time.Second, "the expiry rounds up to whole seconds")
 
 	count, ttl, err = store.IncrementWithContext(ctx, "n", -1, time.Hour)
 	require.NoError(t, err)
@@ -543,7 +544,28 @@ func Test_Storage_Memory_Increment_Expires(t *testing.T) {
 	count, ttl, err := store.IncrementWithContext(ctx, "n", 1, time.Second)
 	require.NoError(t, err)
 	require.Equal(t, int64(1), count, "an expired counter starts over")
-	require.Equal(t, time.Second, ttl)
+	require.Positive(t, ttl)
+	require.LessOrEqual(t, ttl, time.Second)
+}
+
+// The ttl never outlives the counter: a limiter gives a hit back only within it.
+func Test_Storage_Memory_Increment_TTLNotOverstated(t *testing.T) {
+	t.Parallel()
+	store := New()
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	ctx := context.Background()
+	for ts := utils.Timestamp(); utils.Timestamp() == ts; {
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(600 * time.Millisecond) // a counter started late in a second lives less than its whole seconds
+	start := time.Now()
+	_, ttl, err := store.IncrementWithContext(ctx, "n", 1, time.Second)
+	require.NoError(t, err)
+	for end := start.Add(ttl); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+		count, _, err := store.IncrementWithContext(ctx, "n", 0, time.Second)
+		require.NoError(t, err)
+		require.Equal(t, int64(1), count, "the counter ended %v after start, within its ttl %v", time.Since(start), ttl)
+	}
 }
 
 func Test_Storage_Memory_Increment_Concurrent(t *testing.T) {

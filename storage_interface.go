@@ -52,7 +52,8 @@ type Storage interface {
 // the counters exact across all of them.
 type IncrementStorage interface {
 	// IncrementWithContext atomically adds delta to the counter under key and
-	// returns the new count and the time left until the counter expires. A key
+	// returns the new count and the time left until the counter expires, never
+	// more than the counter still lives, since a limiter relies on it. A key
 	// that holds no live counter with an expiry starts a new counter at delta,
 	// expiring after exp, which must be positive. The expiry of a live counter
 	// never changes. A delta below 1 never starts a counter: for a key without
