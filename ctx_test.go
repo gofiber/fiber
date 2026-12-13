@@ -6466,6 +6466,9 @@ func Test_Ctx_Download_ErrorIsNoAttachment(t *testing.T) {
 	resp := apptest.Expect(t, app, "/file", StatusOK)
 	require.Equal(t, `attachment; filename="report.pdf"`, resp.Header.Get(HeaderContentDisposition))
 
+	notModified := apptest.Req(MethodGet, "/file", apptest.WithHeader(HeaderIfModifiedSince, resp.Header.Get(HeaderLastModified)))
+	require.Empty(t, apptest.Expect(t, app, notModified, StatusNotModified).Header.Get(HeaderContentDisposition))
+
 	// A status the handler set goes out with the file, which stays an attachment.
 	resp = apptest.Expect(t, app, "/teapot", StatusTeapot)
 	require.Equal(t, "%PDF", apptest.Body(t, resp))
