@@ -4251,9 +4251,9 @@ func Test_App_Test_ClosesAfterContentLengthWithTransferEncoding(t *testing.T) {
 
 // ServeConn serves the requests that arrive on a connection with the app prepared as
 // Test prepares it: its routes built, a mounted app's and the automatic HEAD routes
-// included. It runs no OnListen hook, and returns once the connection has ended, here
-// after a request with both Content-Length and Transfer-Encoding, which the server
-// answers and then closes the connection on.
+// included, and its server hooked. It runs no OnListen hook, and returns once the
+// connection has ended, here after a request with both Content-Length and
+// Transfer-Encoding, which the server answers and then closes the connection on.
 func Test_App_ServeConn(t *testing.T) {
 	t.Parallel()
 	var listened atomic.Bool
@@ -4279,6 +4279,7 @@ func Test_App_ServeConn(t *testing.T) {
 		return resp
 	}
 	require.Equal(t, "root", apptest.Body(t, roundTrip(MethodGet, "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")))
+	require.NotNil(t, app.Server().HeaderReceived, "the server is not hooked") // New leaves it nil
 	require.Equal(t, "sub", apptest.Body(t, roundTrip(MethodGet, "GET /sub/x HTTP/1.1\r\nHost: example.com\r\n\r\n")))
 	require.Equal(t, StatusOK, roundTrip(MethodHead, "HEAD / HTTP/1.1\r\nHost: example.com\r\n\r\n").StatusCode)
 	resp := roundTrip(MethodPost, "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n")
