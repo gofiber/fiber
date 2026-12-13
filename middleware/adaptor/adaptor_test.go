@@ -194,6 +194,84 @@ func Test_HTTPHandler_Flush_App_Test(t *testing.T) {
 	})
 }
 
+// printfFunc is a fasthttp.Logger.
+type printfFunc func(format string, args ...any)
+
+func (f printfFunc) Printf(format string, args ...any) { f(format, args...) }
+
+// Test_HTTPHandler_WriterMethods pins the optional methods of the writer an adapted handler is given, those of
+// fasthttpadaptor's writer: asserted on the writer and through http.ResponseController alike.
+func Test_HTTPHandler_WriterMethods(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Get("/", HTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, flusher := w.(http.Flusher)
+		_, hijacker := w.(http.Hijacker)
+		rc := http.NewResponseController(w)
+		read := rc.SetReadDeadline(time.Now().Add(time.Minute))
+		write := rc.SetWriteDeadline(time.Now().Add(time.Minute))
+		flush := rc.Flush()
+		fmt.Fprintf(w, "flusher=%v hijacker=%v read=%v write=%v flush=%v", flusher, hijacker, read, write, flush)
+	}))
+	apptest.ExpectBody(t, app, "/", fiber.StatusOK, "flusher=true hijacker=true read=<nil> write=<nil> flush=<nil>")
+}
+
+// Test_HTTPHandler_Hijack pins that an adapted handler takes the connection over on Fiber's own server, by asserting
+// http.Hijacker or through http.ResponseController, and that one that panics once it did leaves the panic to itself:
+// the server is not told of it, and goes on serving.
+func Test_HTTPHandler_Hijack(t *testing.T) {
+	t.Parallel()
+	hijack := map[string]func(http.ResponseWriter) (net.Conn, *bufio.ReadWriter, error){
+		"Hijacker": func(w http.ResponseWriter) (net.Conn, *bufio.ReadWriter, error) {
+			hijacker, ok := w.(http.Hijacker)
+			if !ok {
+				return nil, nil, http.ErrNotSupported
+			}
+			return hijacker.Hijack()
+		},
+		"ResponseController": func(w http.ResponseWriter) (net.Conn, *bufio.ReadWriter, error) {
+			return http.NewResponseController(w).Hijack()
+		},
+	}
+	for name, hijack := range hijack {
+		for _, panics := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/panics=%v", name, panics), func(t *testing.T) {
+				t.Parallel()
+				var logged atomic.Int32
+				app := fiber.New()
+				// fasthttpadaptor logs a panic it is handed through the request's RequestCtx.
+				app.Server().Logger = fasthttp.Logger(printfFunc(func(string, ...any) { logged.Add(1) }))
+				app.Get("/ws", HTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					conn, rw, err := hijack(w)
+					if err != nil {
+						return
+					}
+					//nolint:errcheck // the client reads what arrived
+					rw.WriteString("HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nhijacked")
+					rw.Flush()   //nolint:errcheck // the client reads what arrived
+					conn.Close() //nolint:errcheck // the client reads what arrived
+					if panics {
+						panic("after the hijack")
+					}
+				}))
+				app.Get("/next", func(c fiber.Ctx) error { return c.SendString(c.Path()) })
+				ln := apptest.Serve(t, app, fiber.ListenConfig{DisableStartupMessage: true})
+
+				for _, tc := range []struct{ target, body string }{{"/ws", "hijacked"}, {"/next", "/next"}} {
+					conn := apptest.Dial(t, ln)
+					_, err := conn.Write([]byte("GET " + tc.target + " HTTP/1.1\r\nHost: app.example\r\nConnection: close\r\n\r\n"))
+					require.NoError(t, err)
+					resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+					require.NoError(t, err)
+					require.Equal(t, tc.body, apptest.Body(t, resp), tc.target)
+				}
+				require.Never(t, func() bool { return logged.Load() > 0 }, 100*time.Millisecond, time.Millisecond,
+					"fasthttpadaptor logged the panic through the request's RequestCtx")
+			})
+		}
+	}
+}
+
 func Test_LocalContextFromHTTPRequest(t *testing.T) {
 	t.Parallel()
 	t.Run("nil request", func(t *testing.T) {

@@ -46,6 +46,7 @@ type Context struct {
 	failure     error                // panicked, once contained on the goroutine that ran the adaptor (see Failure)
 	rctx        *fasthttp.RequestCtx // the request's, which answers Deadline, Done and Err
 	panicked    *panicError          // the handler's panic, recorded on its goroutine before fasthttpadaptor panics again
+	writer      watchedWriter        // the writer the handler is given, which tells whether it hijacked the connection
 	inlineV     [2]string            // backs values
 	pattern     string               // the path of the route, for http.Request.Pattern
 	locals      []local              // the user values of the request when the handler started
@@ -168,16 +169,31 @@ func (e *panicError) Stack() []byte {
 }
 
 // recordPanic, given what recover returned on the handler's goroutine, logs the handler's panic with its stack, as
-// net/http's server does, records it and panics again with it: fasthttpadaptor then cuts the stream of a handler that
-// flushed, and takes the panic of one that did not to the goroutine that ran the adaptor, where contain answers for
-// it. A panic with http.ErrAbortHandler aborts the exchange, as under net/http, and is neither logged nor recorded.
+// net/http's server does. A panic with http.ErrAbortHandler aborts the exchange, as under net/http, and is not logged.
+//
+// The panic of a handler that hijacked the connection ends here, as net/http's server ends it: the connection is the
+// handler's, and the goroutine that ran the adaptor has returned. fasthttpadaptor would log it through the RequestCtx
+// once the hold has let go of that, when the server may already have reset it and read the next request of another
+// connection into it, which then skipped parsing its target and was routed as "/".
+//
+// Any other panic is recorded and panicked again. fasthttpadaptor then cuts the stream of a handler that flushed, and
+// logs the panic only while the server has not closed that stream. It takes the panic of one that did not to the
+// goroutine that ran the adaptor, which still waits for the handler, where contain answers for it. Either way the
+// RequestCtx is still the request's when fasthttpadaptor reads it.
 func (c *Context) recordPanic(rec any) {
 	if rec == nil {
 		return
 	}
-	if rec != http.ErrAbortHandler { //nolint:err113,errorlint // by identity, as fasthttpadaptor and net/http's server compare it
-		stack := debug.Stack()
+	abort := rec == http.ErrAbortHandler //nolint:err113,errorlint // by identity, as fasthttpadaptor and net/http's server compare it
+	var stack []byte
+	if !abort {
+		stack = debug.Stack()
 		log.Errorw("panic recovered in net/http handler", "panic", rec, "stack", string(stack))
+	}
+	if c.writer.hijacked.Load() {
+		return
+	}
+	if !abort {
 		cause, ok := rec.(error)
 		if !ok {
 			cause = fmt.Errorf("%v", rec)

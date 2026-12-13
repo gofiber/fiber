@@ -24,9 +24,12 @@
 package requesthold
 
 import (
+	"bufio"
+	"net"
 	"net/http"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/valyala/fasthttp"
@@ -85,7 +88,8 @@ func first(ctx *fasthttp.RequestCtx, hd *hold) {
 // NewFastHTTPHandler is fasthttpadaptor.NewFastHTTPHandler(h) that does not let the RequestCtx be reused
 // while h still runs, hands h the lines of a repeated header in the order they were received, and gives h's
 // request the context, the path values and the pattern Offer left for it (see Context). A panic of h that
-// has not flushed is answered for with an error the offer's Failure returns, rather than going on.
+// has not flushed is answered for with an error the offer's Failure returns, rather than going on, and one of
+// an h that hijacked the connection ends with h (see Context.recordPanic).
 func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 	adapted := fasthttpadaptor.NewFastHTTPHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// fasthttpadaptor makes the RequestCtx the request's context.
@@ -105,8 +109,9 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 		// r.Header was filled from the store, where a removed line leaves the last one in its slot.
 		fieldname.OrderValues(fieldname.Received(&ctx.Request), r.Header)
 		hc := handOver(ctx, r)
+		hc.writer.ResponseWriter = w
 		defer func() { hc.recordPanic(recover()) }()
-		h.ServeHTTP(w, r)
+		h.ServeHTTP(&hc.writer, r)
 	}))
 	return func(ctx *fasthttp.RequestCtx) {
 		// What the caller offered, which the handler's goroutine takes, and where its panic is answered for.
@@ -133,6 +138,45 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 		}
 		adapted(ctx)
 	}
+}
+
+// watchedWriter is the writer a handler adapted by NewFastHTTPHandler is given: fasthttpadaptor's, which it records a
+// hijack of. It has the optional methods of fasthttpadaptor's writer, and no Unwrap, so that the handler takes the
+// connection over through its Hijack, whether it asserts http.Hijacker or asks http.ResponseController.
+type watchedWriter struct {
+	http.ResponseWriter
+	hijacked atomic.Bool // the handler took the connection over; read on its goroutine once it panicked
+}
+
+// Flush flushes as fasthttpadaptor's writer does.
+func (w *watchedWriter) Flush() {
+	if flusher, ok := w.ResponseWriter.(http.Flusher); ok {
+		flusher.Flush()
+	}
+}
+
+// Hijack hands the connection over as fasthttpadaptor's writer does, and records that it did. A hijack that fails
+// leaves the goroutine that ran the adaptor waiting for the handler, as one that never happened does.
+func (w *watchedWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	hijacker, ok := w.ResponseWriter.(http.Hijacker)
+	if !ok {
+		return nil, nil, http.ErrNotSupported
+	}
+	conn, rw, err := hijacker.Hijack()
+	if err == nil {
+		w.hijacked.Store(true)
+	}
+	return conn, rw, err //nolint:wrapcheck // the adaptor's own, which a handler compares with http.ErrHijacked
+}
+
+// SetReadDeadline sets the read deadline as fasthttpadaptor's writer does, for http.ResponseController.
+func (w *watchedWriter) SetReadDeadline(deadline time.Time) error {
+	return http.NewResponseController(w.ResponseWriter).SetReadDeadline(deadline) //nolint:wrapcheck // as the adaptor's
+}
+
+// SetWriteDeadline sets the write deadline as fasthttpadaptor's writer does, for http.ResponseController.
+func (w *watchedWriter) SetWriteDeadline(deadline time.Time) error {
+	return http.NewResponseController(w.ResponseWriter).SetWriteDeadline(deadline) //nolint:wrapcheck // as the adaptor's
 }
 
 // Rebind points the hold on ctx, if any, at resp, the response that took over its body stream, so that the stream

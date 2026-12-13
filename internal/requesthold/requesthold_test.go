@@ -1,7 +1,9 @@
 package requesthold
 
 import (
+	"net"
 	"net/http"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -96,4 +98,42 @@ func Test_NewFastHTTPHandler_SecondAdapterLeavesTheHold(t *testing.T) {
 	require.Same(t, hold, ctx.UserValue(holdKey{}))
 	requireResetWaits(t, ctx, release)
 	require.False(t, Pending(ctx))
+}
+
+// printfFunc is a fasthttp.Logger.
+type printfFunc func(format string, args ...any)
+
+func (f printfFunc) Printf(format string, args ...any) { f(format, args...) }
+
+// Test_NewFastHTTPHandler_HijackedHandlerPanics pins that the panic of a handler that hijacked the connection ends with
+// the handler. fasthttpadaptor logs a panic it is handed through the RequestCtx once the hold has let go of it, when
+// the server may already have reset it and read the next request of another connection into it: that request then
+// skipped parsing its target, and was routed as "/".
+func Test_NewFastHTTPHandler_HijackedHandlerPanics(t *testing.T) {
+	t.Parallel()
+	server, client := net.Pipe()
+	t.Cleanup(func() { require.NoError(t, client.Close()) })
+	var logged atomic.Int32
+	ctx := new(fasthttp.RequestCtx)
+	ctx.Init2(server, printfFunc(func(string, ...any) { logged.Add(1) }), false)
+	ctx.Request.SetRequestURI("/ws")
+	ctx.Request.Header.SetHost("example.com")
+
+	hijacked := make(chan error, 1)
+	NewFastHTTPHandler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		conn, _, err := http.NewResponseController(w).Hijack()
+		if err == nil {
+			err = conn.Close()
+		}
+		hijacked <- err
+		panic("after the hijack")
+	}))(ctx)
+	require.NoError(t, apptest.Recv(t, hijacked, 10*time.Second, "the handler did not hijack"))
+	require.True(t, ctx.Hijacked())
+
+	// The server lets go of the RequestCtx once the handler closed the connection: it resets the request, which waits
+	// for the hold.
+	ctx.ResetUserValues()
+	require.Never(t, func() bool { return logged.Load() > 0 }, 100*time.Millisecond, time.Millisecond,
+		"fasthttpadaptor logged the panic through the RequestCtx the hold no longer kept")
 }
