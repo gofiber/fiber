@@ -56,7 +56,7 @@ Here's a quick overview of the changes in Fiber `v3`:
   - [KeyAuth](#keyauth)
   - [Logger](#logger)
   - [Monitor](#monitor)
-  - [OpenAPI](#openapi)
+  - [OpenAPI [Beta]](#openapi)
   - [Proxy](#proxy)
   - [Recover](#recover)
   - [Session](#session)
@@ -2323,7 +2323,7 @@ Deprecated fields `Duration`, `Store`, and `Key` have been removed in v3. Use `E
 
 Monitor middleware is migrated to the [Contrib package](https://github.com/gofiber/contrib/tree/main/v3/monitor) with [PR #1172](https://github.com/gofiber/contrib/pull/1172).
 
-### OpenAPI
+### OpenAPI [Beta] {#openapi}
 
 Introduces an `openapi` middleware that inspects registered routes and serves a generated OpenAPI specification plus a Swagger UI page backed by that spec. The middleware supports **OpenAPI 3.0.x, 3.1.x (default 3.1.0) and 3.2.x**: `OpenAPIVersion` takes any such release, such as `"3.0.3"`, and writes it to the document as given, while `New` panics on any other value. Each operation includes a summary and a default response (`200`, or `204 No Content` for `DELETE`).
 
