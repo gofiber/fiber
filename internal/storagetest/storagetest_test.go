@@ -265,6 +265,7 @@ func Test_Counters_Increment(t *testing.T) {
 	t.Parallel()
 	type step struct {
 		advance time.Duration
+		exp     time.Duration // the increment's exp, a minute when 0
 		delta   int64
 		count   int64
 		ttl     time.Duration
@@ -284,6 +285,15 @@ func Test_Counters_Increment(t *testing.T) {
 		{name: "a negative delta credits a live counter", held: true, steps: []step{
 			{delta: 2, count: 2, ttl: time.Minute}, {advance: time.Second, delta: -1, count: 1, ttl: 59 * time.Second},
 		}},
+		{name: "a credit applies to a counter with exp left", held: true, steps: []step{
+			{delta: 1, count: 1, ttl: time.Minute}, {advance: time.Second, exp: 59 * time.Second, delta: -1, ttl: 59 * time.Second},
+		}},
+		{name: "a credit skips a counter with more than exp left", held: true, steps: []step{
+			{delta: 1, count: 1, ttl: time.Minute}, {advance: time.Second, exp: 30 * time.Second, delta: -1, count: 1, ttl: 59 * time.Second},
+		}},
+		{name: "a credit never takes the count below 0", held: true, steps: []step{
+			{delta: 1, count: 1, ttl: time.Minute}, {delta: -2, count: 1, ttl: time.Minute},
+		}},
 		{name: "a delta below 1 starts no counter", steps: []step{{delta: -1}, {delta: 0}}},
 		{name: "a negative delta after expiry stores nothing", steps: []step{
 			{delta: 1, count: 1, ttl: time.Minute}, {advance: 2 * time.Minute, delta: -1},
@@ -302,7 +312,11 @@ func Test_Counters_Increment(t *testing.T) {
 			}
 			for i, s := range tc.steps {
 				clock.Add(s.advance)
-				count, ttl, err := c.IncrementWithContext(context.Background(), "k", s.delta, time.Minute)
+				exp := s.exp
+				if exp == 0 {
+					exp = time.Minute
+				}
+				count, ttl, err := c.IncrementWithContext(context.Background(), "k", s.delta, exp)
 				require.NoError(t, err, "step %d", i)
 				require.Equal(t, s.count, count, "step %d count", i)
 				require.Equal(t, s.ttl, ttl, "step %d ttl", i)

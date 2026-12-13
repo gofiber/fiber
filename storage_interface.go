@@ -59,5 +59,12 @@ type IncrementStorage interface {
 	// never changes. A delta below 1 never starts a counter: for a key without
 	// a live counter it stores nothing and returns 0 and 0. A key holding a
 	// value that is not a counter may return an error.
+	//
+	// A delta below 0 gives hits back to one window's counter, whose time left
+	// exp bounds: it applies only to a live counter with at most exp left, at
+	// the store's resolution with exp rounded up, and only if the count stays
+	// at 0 or above. Otherwise it changes nothing and returns the live
+	// counter's count and time left, so a credit that arrives late never
+	// takes a hit from the next window.
 	IncrementWithContext(ctx context.Context, key string, delta int64, exp time.Duration) (count int64, ttl time.Duration, err error)
 }

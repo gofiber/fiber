@@ -295,7 +295,8 @@ func (c *Counters) Set(key string, val []byte, exp time.Duration) error {
 
 // IncrementWithContext adds delta to the counter under key, as
 // fiber.IncrementStorage describes: a key with no live counter starts one at
-// delta that expires after exp, unless delta is below 1.
+// delta that expires after exp, unless delta is below 1, and a credit applies
+// only to a counter with at most exp left whose count stays at 0 or above.
 func (c *Counters) IncrementWithContext(ctx context.Context, key string, delta int64, exp time.Duration) (int64, time.Duration, error) {
 	c.Mu.Lock()
 	defer c.Mu.Unlock()
@@ -309,9 +310,13 @@ func (c *Counters) IncrementWithContext(ctx context.Context, key string, delta i
 	if expiry, counted := c.expires[key]; counted {
 		if now.Before(expiry) {
 			if count, err := strconv.ParseInt(string(c.Data[key]), 10, 64); err == nil {
+				left := expiry.Sub(now)
+				if delta < 0 && (left > exp || count+delta < 0) {
+					return count, left, nil
+				}
 				count += delta
 				c.Data[key] = strconv.AppendInt(nil, count, 10)
-				return count, expiry.Sub(now), nil
+				return count, left, nil
 			}
 		} else {
 			delete(c.Data, key) // the expired counter
