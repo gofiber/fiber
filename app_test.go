@@ -4267,45 +4267,6 @@ func Test_App_Test_ConnectionOwnsItsAddress(t *testing.T) {
 	require.Equal(t, "0", apptest.Body(t, apptest.Do(t, app, "/")), "the first request changed the address of the second")
 }
 
-// ServeConn serves the requests that arrive on a connection with the app prepared as
-// Test prepares it: its routes built, a mounted app's and the automatic HEAD routes
-// included, and its server hooked. It runs no OnListen hook, and returns once the
-// connection has ended, here after a request with both Content-Length and
-// Transfer-Encoding, which the server answers and then closes the connection on.
-func Test_App_ServeConn(t *testing.T) {
-	t.Parallel()
-	var listened atomic.Bool
-	app := New()
-	app.Hooks().OnListen(func(ListenData) error {
-		listened.Store(true)
-		return nil
-	})
-	app.Get("/", func(c Ctx) error { return c.SendString("root") })
-	sub := New()
-	sub.Get("/x", func(c Ctx) error { return c.SendString("sub") })
-	app.Use("/sub", sub)
-
-	pc := fasthttputil.NewPipeConns()
-	served := make(chan error, 1)
-	go func() { served <- app.ServeConn(pc.Conn2()) }()
-	br := bufio.NewReader(pc.Conn1())
-	roundTrip := func(method, raw string) *http.Response {
-		_, err := pc.Conn1().Write([]byte(raw))
-		require.NoError(t, err)
-		resp, err := http.ReadResponse(br, &http.Request{Method: method})
-		require.NoError(t, err)
-		return resp
-	}
-	require.Equal(t, "root", apptest.Body(t, roundTrip(MethodGet, "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")))
-	require.NotNil(t, app.Server().HeaderReceived, "the server is not hooked") // New leaves it nil
-	require.Equal(t, "sub", apptest.Body(t, roundTrip(MethodGet, "GET /sub/x HTTP/1.1\r\nHost: example.com\r\n\r\n")))
-	require.Equal(t, StatusOK, roundTrip(MethodHead, "HEAD / HTTP/1.1\r\nHost: example.com\r\n\r\n").StatusCode)
-	resp := roundTrip(MethodPost, "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n")
-	require.True(t, resp.Close, "Connection: close expected")
-	require.NoError(t, apptest.Recv(t, served, time.Second, "ServeConn did not return"))
-	require.False(t, listened.Load(), "an OnListen hook ran")
-}
-
 // A client older than HTTP/1.1 that leaves must free the writer. The response is
 // written as it is produced, so the writer's Flush fails once the client is gone;
 // buffering it instead would hold the handler, and its connection slot, until the

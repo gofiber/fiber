@@ -1090,26 +1090,6 @@ This would make a Test that has no timeout.
 
 :::
 
-## ServeConn
-
-`ServeConn` serves the HTTP requests that arrive on one connection, as the app serves each connection of a listener, and returns once the connection ends. It prepares the app the way `Test` does, building its routes, mounted apps included, but runs neither the [`OnListen`](./hooks.md#onlisten) hooks nor the startup message. Use it to serve a connection without a listener, such as one end of a `net.Pipe` that a test or a tool holds the other end of; [`fibertest.Benchmark`](./fibertest.md#benchmark) serves its in-memory connections with it.
-
-```go title="Signature"
-func (app *App) ServeConn(conn net.Conn) error
-```
-
-```go title="Example"
-client, server := net.Pipe()
-go app.ServeConn(server)
-
-fmt.Fprint(client, "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
-resp, err := http.ReadResponse(bufio.NewReader(client), nil)
-```
-
-`ServeConn` returns `nil` when every request on the connection was served, and otherwise the error that ended it. It closes `conn` before it returns. As with any connection the server serves, writes on `conn` must reach the client at once, or a request can hang.
-
-Shutdown waits only for the connections of a listener. A connection served with `ServeConn` is the caller's to end, by closing it: [Shutdown](./fiber.md#server-shutdown) does not wait for its handlers, so an app that serves only this way runs its [`OnPostShutdown`](./hooks.md#onpostshutdown) hooks while they may still be working. A handler can watch [`ShutdownSignal`](./fiber.md#shutdownsignal) to finish early.
-
 ## Hooks
 
 `Hooks` is a method to return the [hooks](./hooks.md) property.
