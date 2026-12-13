@@ -1,8 +1,9 @@
 // Package storagetest provides the fiber.Storage fakes that the tests of the
 // root package and of the storage-backed middleware keep needing: a map-backed
 // storage with a per-operation error table and a log of the calls it served,
-// and a storage that always fails. The fakes do not expire entries; Call.TTL
-// records the expiration each Set was given.
+// the same storage with the atomic counters of fiber.IncrementStorage, and a
+// storage that always fails. Only counters expire, by a clock the test sets;
+// Call.TTL records the expiration each Set or increment was given.
 //
 // Like internal/apptest, this package does not import fiber, so the in-package
 // tests of the fiber package itself can use it without an import cycle. Every
@@ -29,6 +30,8 @@ const (
 	OpSet    = "set"
 	OpDelete = "del"
 	OpReset  = "reset"
+	// OpIncrement is Counters.IncrementWithContext.
+	OpIncrement = "incr"
 )
 
 // markerKey is the context key under which Marked keeps its label.
@@ -97,7 +100,7 @@ func New() *Memory {
 // or succeed again when err is nil. It returns m to chain, and panics when op
 // is none of the Op constants, which would otherwise inject nothing.
 func (m *Memory) SetErr(op, key string, err error) *Memory {
-	if !slices.Contains([]string{OpGet, OpSet, OpDelete, OpReset}, op) {
+	if !slices.Contains([]string{OpGet, OpSet, OpDelete, OpReset, OpIncrement}, op) {
 		panic("storagetest: unknown operation " + strconv.Quote(op))
 	}
 	m.Mu.Lock()
@@ -202,6 +205,11 @@ func (m *Memory) Get(key string) ([]byte, error) { return m.GetWithContext(conte
 func (m *Memory) SetWithContext(ctx context.Context, key string, val []byte, exp time.Duration) error {
 	m.Mu.Lock()
 	defer m.Mu.Unlock()
+	return m.store(ctx, key, val, exp)
+}
+
+// store is SetWithContext with Mu held.
+func (m *Memory) store(ctx context.Context, key string, val []byte, exp time.Duration) error {
 	if err := m.begin(ctx, &Call{Op: OpSet, Key: key, Value: bytes.Clone(val), TTL: exp}); err != nil {
 		return err
 	}
@@ -248,6 +256,92 @@ func (m *Memory) Reset() error { return m.ResetWithContext(context.Background())
 
 // Close does nothing and keeps the data.
 func (*Memory) Close() error { return nil }
+
+// ErrExpiration is what Counters returns for an increment whose exp is not positive, as the drivers do.
+var ErrExpiration = errors.New("storagetest: an increment's exp must be positive")
+
+// Counters is a Memory with the atomic counters of fiber.IncrementStorage. A
+// counter lives in Data as its decimal text, so Holds, Keys and Get see it, and
+// expires by Now: once its expiry has passed, the next increment starts a new
+// counter. A value that Set stored is no counter, and an increment replaces it.
+// Each increment holds Mu for its whole read-modify-write, so concurrent
+// increments never lose one another.
+type Counters struct {
+	*Memory
+	// Now is the clock counters expire by. Nil uses time.Now.
+	Now func() time.Time
+	// expires holds each counter's expiry, guarded by Mu.
+	expires map[string]time.Time
+}
+
+// NewCounters returns empty Counters that expire by now, or by time.Now when
+// now is nil.
+func NewCounters(now func() time.Time) *Counters {
+	return &Counters{Memory: New(), Now: now}
+}
+
+// SetWithContext stores val as Memory does. The value is no counter, so the next increment replaces it.
+func (c *Counters) SetWithContext(ctx context.Context, key string, val []byte, exp time.Duration) error {
+	c.Mu.Lock()
+	defer c.Mu.Unlock()
+	if err := c.store(ctx, key, val, exp); err != nil {
+		return err
+	}
+	delete(c.expires, key)
+	return nil
+}
+
+// Set is SetWithContext with a background context.
+func (c *Counters) Set(key string, val []byte, exp time.Duration) error {
+	return c.SetWithContext(context.Background(), key, val, exp)
+}
+
+// IncrementWithContext adds delta to the counter under key, as
+// fiber.IncrementStorage describes: a key with no live counter starts one at
+// delta that expires after exp, unless delta is below 1, and a credit applies
+// only to a counter with at most exp left whose count stays at 0 or above.
+func (c *Counters) IncrementWithContext(ctx context.Context, key string, delta int64, exp time.Duration) (int64, time.Duration, error) {
+	c.Mu.Lock()
+	defer c.Mu.Unlock()
+	if err := c.begin(ctx, &Call{Op: OpIncrement, Key: key, Value: strconv.AppendInt(nil, delta, 10), TTL: exp}); err != nil {
+		return 0, 0, err
+	}
+	if exp <= 0 {
+		return 0, 0, ErrExpiration
+	}
+	now := time.Now()
+	if c.Now != nil {
+		now = c.Now()
+	}
+	if expiry, counted := c.expires[key]; counted {
+		if now.Before(expiry) {
+			if count, err := strconv.ParseInt(string(c.Data[key]), 10, 64); err == nil {
+				left := expiry.Sub(now)
+				if delta < 0 && (left > exp || count+delta < 0) {
+					return count, left, nil
+				}
+				count += delta
+				c.Data[key] = strconv.AppendInt(nil, count, 10)
+				return count, left, nil
+			}
+		} else {
+			delete(c.Data, key) // the expired counter
+		}
+		delete(c.expires, key)
+	}
+	if delta < 1 {
+		return 0, 0, nil
+	}
+	if c.Data == nil {
+		c.Data = make(map[string][]byte)
+	}
+	if c.expires == nil {
+		c.expires = make(map[string]time.Time)
+	}
+	c.Data[key] = strconv.AppendInt(nil, delta, 10)
+	c.expires[key] = now.Add(exp)
+	return delta, exp, nil
+}
 
 // Failing is a storage whose every operation fails with Err, which may be nil.
 type Failing struct {

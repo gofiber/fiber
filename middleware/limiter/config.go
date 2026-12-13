@@ -207,6 +207,14 @@ func (cfg *Config) currentSecond() uint64 {
 	return uint64(utils.Timestamp())
 }
 
+// now is the clock for sub-second deadlines: the injected test clock, or time.Now.
+func (cfg *Config) now() time.Time {
+	if cfg.clock != nil {
+		return cfg.clock()
+	}
+	return time.Now()
+}
+
 func secondsToDuration(seconds uint64) (time.Duration, bool) {
 	const maxSeconds = math.MaxInt64 / int64(time.Second)
 
