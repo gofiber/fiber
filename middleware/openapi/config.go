@@ -380,6 +380,13 @@ var ConfigDefault = Config{
 	DisableRateLimitHeaders: false,
 }
 
+// defaultAssetIntegrity holds the SRI hash of each default UI asset; an asset from any other URL loads without one.
+var defaultAssetIntegrity = map[string]string{
+	"https://unpkg.com/swagger-ui-dist@5.32.6/swagger-ui.css":                  "sha384-9Q2fpS+xeS4ffJy6CagnwoUl+4ldAYhOs9pgZuEKxypVModhmZFzeMlvVsAjf7uT",
+	"https://unpkg.com/swagger-ui-dist@5.32.6/swagger-ui-bundle.js":            "sha384-EYdOaiRwn44zNjrw+Tfs06qYz9BGQVo2f4/pLY5i7VorbjnZNhdplAbTBk8FXHUJ",
+	"https://unpkg.com/swagger-ui-dist@5.32.6/swagger-ui-standalone-preset.js": "sha384-49fpFaVrAWI/qdgl9Vv5E/4NXxRUiJX5vGuLws1NUpTWGtEqzWEx8gHTw2UTehFK",
+}
+
 func defaultAsset(url *string, defaultURL string) {
 	if *url == "" {
 		*url = defaultURL

@@ -487,6 +487,12 @@ func Test_OpenAPI_SwaggerUI(t *testing.T) {
 		require.Contains(t, body, `data-swagger-options='{&#34;validatorUrl&#34;:null}'`,
 			"the validator badge is off by default")
 		require.NotContains(t, body, "persistAuthorization")
+		for _, url := range []string{ConfigDefault.SwaggerStylesURL, ConfigDefault.SwaggerBundleURL, ConfigDefault.SwaggerPresetURL} {
+			hash, ok := defaultAssetIntegrity[url]
+			require.True(t, ok, "no SRI hash for the default asset %s", url)
+			require.Contains(t, body, `integrity="`+strings.ReplaceAll(hash, "+", "&#43;")+`"`) // the browser reads &#43; as +
+		}
+		require.Equal(t, 3, strings.Count(body, `crossorigin="anonymous"`))
 	})
 
 	t.Run("configurable assets and options", func(t *testing.T) {
@@ -508,6 +514,7 @@ func Test_OpenAPI_SwaggerUI(t *testing.T) {
 		} {
 			require.Contains(t, body, want)
 		}
+		require.NotContains(t, body, "integrity=", "a hash of the default asset does not apply to another URL")
 	})
 
 	t.Run("group path", func(t *testing.T) {

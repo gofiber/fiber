@@ -185,7 +185,10 @@ ignored with `DisableUI`.
 ### Offline and air-gapped deployments
 
 The document is served by the middleware itself, but the UI page loads its
-assets from a CDN by default. In an air-gapped network, or under a strict
+assets from a CDN by default, each checked against its
+[Subresource Integrity](https://www.w3.org/TR/SRI/) hash, so a changed file on
+the CDN does not run on your origin. An asset from any other URL loads without
+a hash. In an air-gapped network, or under a strict
 `Content-Security-Policy`, those requests fail and the page stays blank. Vendor
 the assets and point the config at your copies.
 

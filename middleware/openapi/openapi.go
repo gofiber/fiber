@@ -469,6 +469,10 @@ type swaggerUITemplateData struct {
 	SwaggerStylesURL   string
 	SwaggerBundleURL   string
 	SwaggerPresetURL   string
+
+	SwaggerStylesIntegrity string
+	SwaggerBundleIntegrity string
+	SwaggerPresetIntegrity string
 }
 
 var swaggerUITemplate = htemplate.Must(htemplate.New("swagger-ui").Parse(`<!doctype html>
@@ -479,14 +483,16 @@ var swaggerUITemplate = htemplate.Must(htemplate.New("swagger-ui").Parse(`<!doct
     <title>{{ .Title }} - Swagger UI</title>
     <link
       rel="stylesheet"
-      href="{{ .SwaggerStylesURL }}"
+      href="{{ .SwaggerStylesURL }}"{{ with .SwaggerStylesIntegrity }}
+      integrity="{{ . }}"
+      crossorigin="anonymous"{{ end }}
     />
   </head>
   <body>
     <div id="swagger-ui" data-url="{{ .OpenAPIURL }}" data-swagger-options='{{ .SwaggerOptionsJSON }}'{{ if .OAuth2RedirectURL }} data-oauth2-redirect="{{ .OAuth2RedirectURL }}"{{ end }}></div>
 
-    <script src="{{ .SwaggerBundleURL }}"></script>
-    {{ if .SwaggerPresetURL }}<script src="{{ .SwaggerPresetURL }}"></script>{{ end }}
+    <script src="{{ .SwaggerBundleURL }}"{{ with .SwaggerBundleIntegrity }} integrity="{{ . }}" crossorigin="anonymous"{{ end }}></script>
+    {{ if .SwaggerPresetURL }}<script src="{{ .SwaggerPresetURL }}"{{ with .SwaggerPresetIntegrity }} integrity="{{ . }}" crossorigin="anonymous"{{ end }}></script>{{ end }}
     <script>{{ .InitScript }}</script>
   </body>
 </html>
@@ -520,6 +526,10 @@ func buildSwaggerUIPage(openAPIURL, oauth2RedirectURL string, cfg *Config, encod
 		SwaggerBundleURL:   cfg.SwaggerBundleURL,
 		SwaggerPresetURL:   cfg.SwaggerPresetURL,
 		SwaggerOptionsJSON: string(swaggerOptionsJSON),
+
+		SwaggerStylesIntegrity: defaultAssetIntegrity[cfg.SwaggerStylesURL],
+		SwaggerBundleIntegrity: defaultAssetIntegrity[cfg.SwaggerBundleURL],
+		SwaggerPresetIntegrity: defaultAssetIntegrity[cfg.SwaggerPresetURL],
 	}
 
 	var builder strings.Builder

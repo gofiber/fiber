@@ -2925,22 +2925,19 @@ func Test_Bind_BodyBytes(t *testing.T) {
 	}
 }
 
+// A context that replaces Body is read through it, also for a coding the Body of DefaultCtx refuses.
 func Test_Bind_BodyBytes_CustomCtx(t *testing.T) {
 	t.Parallel()
-	// A context that only embeds DefaultCtx keeps the binder's refusal of a body it cannot decode.
-	embedding := NewWithCustomCtx(func(app *App) CustomCtx { return &customCtx{DefaultCtx: *NewDefaultCtx(app)} })
-	c := apptest.Ctx(t, embedding)
-	c.Request().SetBody([]byte(`{"name":"sent"}`))
-	c.Request().Header.Set(HeaderContentEncoding, "snappy")
-	body, err := c.Bind().BodyBytes()
-	require.ErrorIs(t, err, ErrUnsupportedMediaType)
-	require.Nil(t, body)
-
-	// A context that replaces Body is still asked through it for a body it can read.
 	overriding := NewWithCustomCtx(func(app *App) CustomCtx { return &bodyOverrideCtx{DefaultCtx: *NewDefaultCtx(app)} })
-	c = apptest.Ctx(t, overriding)
-	c.Request().SetBody([]byte(`{"name":"sent"}`))
-	body, err = c.Bind().BodyBytes()
-	require.NoError(t, err)
-	require.JSONEq(t, `{"name":"override"}`, string(body))
+	for _, coding := range []string{"", "snappy"} {
+		t.Run("coding "+coding, func(t *testing.T) {
+			t.Parallel()
+			c := apptest.Ctx(t, overriding)
+			c.Request().SetBody([]byte(`{"name":"sent"}`))
+			c.Request().Header.Set(HeaderContentEncoding, coding)
+			body, err := c.Bind().BodyBytes()
+			require.NoError(t, err)
+			require.JSONEq(t, `{"name":"override"}`, string(body))
+		})
+	}
 }

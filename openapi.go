@@ -33,7 +33,7 @@ func (t *docTarget[R]) document(apply func(route *Route)) R {
 // metadata on a route, like the OpenAPI middleware, use an unexported key type so their keys cannot clash.
 // update runs once per route of the registration (a Use or multi-method Add has one per method) while the
 // router lock is held, so it must not call methods of the app, such as GetRoute, GetRoutes or Name, which
-// would deadlock.
+// would deadlock. Like Name, call it during setup: it is not synchronized with handlers reading Annotation.
 func (t *docTarget[R]) Annotate(key any, update func(current any) any) {
 	t.document(func(route *Route) {
 		next := make(map[any]any, len(route.annotations)+1)
