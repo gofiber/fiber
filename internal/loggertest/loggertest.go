@@ -1,7 +1,8 @@
 // Package loggertest provides shared helpers for the middleware ctx-logger
 // integration tests. The helpers consolidate the SetOutput / SetContextTemplate
 // / cleanup boilerplate that would otherwise be duplicated across every
-// middleware that registers a context tag.
+// middleware that registers a context tag. PrintfFunc records what a fasthttp
+// server or RequestCtx logs.
 package loggertest
 
 import (
@@ -32,3 +33,10 @@ func CaptureContextLog(tb testing.TB, format string) *bytes.Buffer {
 
 	return &buf
 }
+
+// PrintfFunc is a fasthttp.Logger that hands what it is given to the function,
+// for a test that checks what a fasthttp server or RequestCtx logs.
+type PrintfFunc func(format string, args ...any)
+
+// Printf calls f.
+func (f PrintfFunc) Printf(format string, args ...any) { f(format, args...) }

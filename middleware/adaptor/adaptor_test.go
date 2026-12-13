@@ -29,6 +29,7 @@ import (
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
+	"github.com/gofiber/fiber/v3/internal/loggertest"
 	"github.com/gofiber/fiber/v3/internal/unsent"
 	"github.com/gofiber/fiber/v3/middleware/compress"
 	"github.com/gofiber/fiber/v3/middleware/proxy"
@@ -194,11 +195,6 @@ func Test_HTTPHandler_Flush_App_Test(t *testing.T) {
 	})
 }
 
-// printfFunc is a fasthttp.Logger.
-type printfFunc func(format string, args ...any)
-
-func (f printfFunc) Printf(format string, args ...any) { f(format, args...) }
-
 // Test_HTTPHandler_WriterMethods pins the optional methods of the writer an adapted handler is given, those of
 // fasthttpadaptor's writer: asserted on the writer and through http.ResponseController alike.
 func Test_HTTPHandler_WriterMethods(t *testing.T) {
@@ -239,8 +235,13 @@ func Test_HTTPHandler_Hijack(t *testing.T) {
 				t.Parallel()
 				var logged atomic.Int32
 				app := fiber.New()
-				// fasthttpadaptor logs a panic it is handed through the request's RequestCtx.
-				app.Server().Logger = fasthttp.Logger(printfFunc(func(string, ...any) { logged.Add(1) }))
+				// fasthttpadaptor logs a panic it is handed through the request's RequestCtx, which puts the message
+				// among the arguments of a line of its own.
+				app.Server().Logger = loggertest.PrintfFunc(func(format string, args ...any) {
+					if strings.Contains(fmt.Sprintf(format, args...), "panic in net/http handler") {
+						logged.Add(1)
+					}
+				})
 				app.Get("/ws", HTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 					conn, rw, err := hijack(w)
 					if err != nil {

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/gofiber/fiber/v3/internal/loggertest"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 )
@@ -100,11 +101,6 @@ func Test_NewFastHTTPHandler_SecondAdapterLeavesTheHold(t *testing.T) {
 	require.False(t, Pending(ctx))
 }
 
-// printfFunc is a fasthttp.Logger.
-type printfFunc func(format string, args ...any)
-
-func (f printfFunc) Printf(format string, args ...any) { f(format, args...) }
-
 // Test_NewFastHTTPHandler_HijackedHandlerPanics pins that the panic of a handler that hijacked the connection ends with
 // the handler. fasthttpadaptor logs a panic it is handed through the RequestCtx once the hold has let go of it, when
 // the server may already have reset it and read the next request of another connection into it: that request then
@@ -115,7 +111,7 @@ func Test_NewFastHTTPHandler_HijackedHandlerPanics(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, client.Close()) })
 	var logged atomic.Int32
 	ctx := new(fasthttp.RequestCtx)
-	ctx.Init2(server, printfFunc(func(string, ...any) { logged.Add(1) }), false)
+	ctx.Init2(server, loggertest.PrintfFunc(func(string, ...any) { logged.Add(1) }), false)
 	ctx.Request.SetRequestURI("/ws")
 	ctx.Request.Header.SetHost("example.com")
 
