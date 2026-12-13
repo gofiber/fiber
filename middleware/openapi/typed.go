@@ -177,15 +177,11 @@ func Typed[Req, Res any](router fiber.Router, method, path string, handler func(
 	// first status, the one it always answers with, has none. A StatusCoder may pick any status, one with a body too.
 	canHaveBody := !empty && (reflect.PointerTo(reflect.TypeFor[Res]()).Implements(statusCoderType) || !bodylessStatus(cfg.statuses[0]))
 	negotiates := len(encoders) > 1 && canHaveBody
-	// Each encoder offers its media type and, when it differs, the Content-Type it sends: a range with a
-	// parameter, such as "application/json; charset=utf-8", only matches an offer that carries it.
-	offers := make([]string, 0, 2*len(encoders))
-	offerEncoder := make([]int, 0, 2*len(encoders))
+	// Each encoder offers the Content-Type it sends, parameters included: a plain range such as "application/json"
+	// still matches it, and a range that excludes it ("application/json;charset=utf-8;q=0") excludes it.
+	offers := make([]string, len(encoders))
 	for i := range encoders {
-		offers, offerEncoder = append(offers, encoders[i].offer), append(offerEncoder, i)
-		if encoders[i].contentType != encoders[i].offer {
-			offers, offerEncoder = append(offers, encoders[i].contentType), append(offerEncoder, i)
-		}
+		offers[i] = encoders[i].contentType
 	}
 	request := newTypedRequest[Req](method, path, &cfg)
 	transformResponse := typedResponseTransform[Res](cfg.responseTransform)
@@ -195,12 +191,11 @@ func Typed[Req, Res any](router fiber.Router, method, path string, handler func(
 		if negotiates {
 			// Before the request is bound and the handler runs: a request that cannot be answered changes nothing.
 			c.Vary(fiber.HeaderAccept)
-			offer := c.Accepts(offers...)
-			index := slices.Index(offers, offer)
+			index := slices.Index(offers, c.Accepts(offers...))
 			if index < 0 {
 				return fiber.ErrNotAcceptable
 			}
-			encoder = &encoders[offerEncoder[index]]
+			encoder = &encoders[index]
 		}
 		req, err := request.read(c)
 		if err != nil {
@@ -793,22 +788,32 @@ func newSourceView(t reflect.Type, descend, keep func(*reflect.StructField) bool
 		}
 		return candidates[i].depth == shallowest && (atDepth == 1 || (candidates[i].tagged && taggedAtDepth == 1))
 	}
-	view := &sourceView{}
-	var fields []reflect.StructField
-	goNames := map[string]bool{}
+	var kept []int
+	reserved := map[string]bool{}
 	for i := range candidates {
-		if !dominant(i) {
-			continue
+		if dominant(i) {
+			kept = append(kept, i)
+			reserved[candidates[i].field.Name] = true
 		}
+	}
+	view := &sourceView{}
+	fields := make([]reflect.StructField, 0, len(kept))
+	used := map[string]bool{}
+	for _, i := range kept {
 		field := candidates[i].field
 		viewField := reflect.StructField{Name: field.Name, Type: field.Type, Tag: field.Tag}
-		if goNames[field.Name] {
+		if used[field.Name] {
 			// Two kept fields share a Go name under different decoded names (Left.ID as "left", Right.ID as
-			// "right"): the struct takes a Go name of its own for this one, and its tags keep the decoded name.
-			viewField.Name = field.Name + "_" + strconv.Itoa(len(fields))
+			// "right"): this one takes a Go name no kept field has, and its tags keep the decoded name.
+			for n := 1; ; n++ {
+				if name := field.Name + "_" + strconv.Itoa(n); !reserved[name] && !used[name] {
+					viewField.Name = name
+					break
+				}
+			}
 			viewField.Tag = namedBodyTags(field.Tag, field.Name)
 		}
-		goNames[viewField.Name] = true
+		used[viewField.Name] = true
 		fields = append(fields, viewField)
 		view.paths = append(view.paths, candidates[i].path)
 	}

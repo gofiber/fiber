@@ -53,6 +53,10 @@ func Test_OpenAPI_TypedNegotiatesTheResponseMediaType(t *testing.T) {
 		{name: "json with charset", accept: fiber.MIMEApplicationJSONCharsetUTF8, contentType: fiber.MIMEApplicationJSONCharsetUTF8, body: `{"name":"rex","age":3}`},
 		{name: "xml with charset", accept: fiber.MIMEApplicationXMLCharsetUTF8, contentType: fiber.MIMEApplicationXMLCharsetUTF8, body: "<negotiatedPet><Name>rex</Name><Age>3</Age></negotiatedPet>"},
 		{name: "xml preferred", accept: "application/json;q=0.5, application/xml", contentType: fiber.MIMEApplicationXMLCharsetUTF8, body: "<negotiatedPet><Name>rex</Name><Age>3</Age></negotiatedPet>"},
+		{
+			name: "json with charset excluded", accept: "application/json;charset=utf-8;q=0, */*;q=1",
+			contentType: fiber.MIMEApplicationXMLCharsetUTF8, body: "<negotiatedPet><Name>rex</Name><Age>3</Age></negotiatedPet>",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -1292,4 +1296,22 @@ func Test_OpenAPI_TypedBodyViewKeepsDecoderNames(t *testing.T) {
 		}, options...)
 		require.JSONEq(t, `{"echo":"1 5"}`, apptest.Body(t, apptest.Expect(t, app, rfJSONPost(path, `{"other":1,"ID":5}`), fiber.StatusOK)), path)
 	}
+}
+
+// renamedCollides keeps a field whose Go name is the one a renamed copy of RightID.ID would otherwise take.
+type renamedCollides struct {
+	ID_1 int `json:"z"` //nolint:revive,staticcheck // the Go name a renamed view field would take
+	LeftID
+	RightID
+}
+
+func Test_OpenAPI_TypedBodyViewRenamesToAnUnusedName(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	require.NotPanics(t, func() {
+		Typed(app, fiber.MethodPost, "/", func(_ fiber.Ctx, req *renamedCollides) (*userResponse, error) {
+			return &userResponse{Echo: fmt.Sprint(req.ID_1, req.LeftID.ID, req.RightID.ID)}, nil
+		})
+	})
+	require.JSONEq(t, `{"echo":"9 1 2"}`, apptest.Body(t, apptest.Expect(t, app, rfJSONPost("/", `{"z":9,"left":1,"right":2}`), fiber.StatusOK)))
 }
