@@ -155,6 +155,33 @@ func (b *Bind) SkipValidation(skip bool) *Bind {
 	return b
 }
 
+// ValidationSkipped reports whether SkipValidation turned struct validation off for the binds of the request, so
+// code that changes the setting for its own binds can put back what it found.
+func (b *Bind) ValidationSkipped() bool {
+	return b.shouldSkipValidation
+}
+
+// DecoderMediaType returns the media type of the request body as Body reads it to pick a decoder: lower-cased,
+// without parameters, and with a structured syntax suffix read from its last "+", so "application/vnd.api+json"
+// and "application/did+ld+json" are "application/json". Ctx.MediaType returns the type as sent instead.
+func (b *Bind) DecoderMediaType() string {
+	return bindMediaType(&b.ctx.RequestCtx().Request.Header)
+}
+
+// BodyBytes returns the request body as the body binders read it: its content codings undone, and a streamed
+// body held to BodyLimit. It fails as they do, whatever the response already holds: a Content-Encoding the body
+// cannot be decoded from, one that is not implemented and a body past BodyLimit with ErrUnsupportedMediaType,
+// ErrNotImplemented and ErrRequestEntityTooLarge (the first two naming the accepted codings in
+// Accept-Encoding), and any other read failure as a bind error. Unlike Ctx.Body, it never returns the text of
+// an error in the body's place.
+func (b *Bind) BodyBytes() ([]byte, error) {
+	body, err := b.requestBody()
+	if err != nil {
+		return nil, b.returnBodyErr(err)
+	}
+	return body, nil
+}
+
 // Check WithAutoHandling/WithoutAutoHandling errors and return it by usage.
 func (b *Bind) returnErr(err error) error {
 	if nilerror.IsNil(err) {

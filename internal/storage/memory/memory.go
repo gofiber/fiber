@@ -17,12 +17,18 @@ import (
 // Storage is safe for concurrent use, except when callers keep using the live
 // map returned by Conn. Access to that map requires external synchronization.
 type Storage struct {
-	db         map[string]Entry
-	done       chan struct{}
-	gcExited   chan struct{}
+	db       map[string]Entry
+	done     chan struct{}
+	gcExited chan struct{}
+	// order holds the keys of db in the order they were set, oldest first from head on, when maxEntries
+	// bounds the storage. A slot whose key was set again, deleted or expired since is stale and skipped.
+	order      []orderedKey
 	gcInterval time.Duration
+	head       int
+	maxEntries int
 	mux        sync.RWMutex
 	closeOnce  sync.Once
+	seq        uint32 // the stamp of the last Set, when maxEntries bounds the storage
 }
 
 // Entry represents a value stored in memory along with its expiration.
@@ -30,6 +36,15 @@ type Entry struct {
 	data []byte
 	// max value is 4294967295 -> Sun Feb 07 2106 06:28:15 GMT+0000
 	expiry uint32
+	// seq stamps the Set that stored the entry when the storage bounds its entries, matching the entry's
+	// slot in Storage.order. It fills what would be padding, so an Entry takes no more room for it.
+	seq uint32
+}
+
+// orderedKey is a slot of Storage.order: a key and the stamp of the Set that stored it.
+type orderedKey struct {
+	key string
+	seq uint32
 }
 
 // New creates a new memory storage.
@@ -41,6 +56,7 @@ func New(config ...Config) *Storage {
 	store := &Storage{
 		db:         make(map[string]Entry),
 		gcInterval: cfg.GCInterval,
+		maxEntries: cfg.MaxEntries,
 		done:       make(chan struct{}),
 		gcExited:   make(chan struct{}),
 	}
@@ -98,9 +114,63 @@ func (s *Storage) Set(key string, val []byte, exp time.Duration) error {
 
 	e := Entry{data: valCopy, expiry: expire}
 	s.mux.Lock()
+	if s.maxEntries > 0 {
+		if s.seq == math.MaxUint32 {
+			s.restamp()
+		}
+		s.seq++
+		e.seq = s.seq
+		s.order = append(s.order, orderedKey{key: keyCopy, seq: e.seq})
+	}
 	s.db[keyCopy] = e
+	if s.maxEntries > 0 {
+		s.evict()
+	}
 	s.mux.Unlock()
 	return nil
+}
+
+// restamp numbers the live slots of order afresh from 1, in order, and drops the stale ones, so that the stamps
+// the next Sets take match no slot: called before the counter wraps, once in 2^32 Sets. Called with mux held.
+func (s *Storage) restamp() {
+	live := s.order[:0]
+	var n uint32
+	for _, slot := range s.order[s.head:] {
+		if e, ok := s.db[slot.key]; ok && e.seq == slot.seq {
+			n++
+			e.seq, slot.seq = n, n
+			s.db[slot.key] = e
+			live = append(live, slot)
+		}
+	}
+	clear(s.order[len(live):])
+	s.order, s.head, s.seq = live, 0, n
+}
+
+// evict drops the entries set longest ago until db holds at most maxEntries, skipping the stale slots of
+// order, and compacts order once more than half of it is popped or its stale slots outnumber the entries,
+// so it stays in proportion to db. Called with mux held.
+func (s *Storage) evict() {
+	for len(s.db) > s.maxEntries && s.head < len(s.order) {
+		slot := s.order[s.head]
+		s.order[s.head] = orderedKey{}
+		s.head++
+		if e, ok := s.db[slot.key]; ok && e.seq == slot.seq {
+			delete(s.db, slot.key)
+		}
+	}
+	if s.head <= len(s.order)/2 && len(s.order)-s.head <= 2*len(s.db)+64 {
+		return
+	}
+	// Written behind the read position, which the live slots never overtake.
+	live := s.order[:0]
+	for _, slot := range s.order[s.head:] {
+		if e, ok := s.db[slot.key]; ok && e.seq == slot.seq {
+			live = append(live, slot)
+		}
+	}
+	clear(s.order[len(live):])
+	s.order, s.head = live, 0
 }
 
 // SetWithContext sets the value for the given key while honoring context
@@ -138,6 +208,7 @@ func (s *Storage) Reset() error {
 	ndb := make(map[string]Entry)
 	s.mux.Lock()
 	s.db = ndb
+	s.order, s.head = nil, 0
 	s.mux.Unlock()
 	return nil
 }
