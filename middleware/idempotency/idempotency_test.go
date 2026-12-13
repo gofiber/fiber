@@ -1417,6 +1417,40 @@ func Test_New_Fingerprint_StoredEntries(t *testing.T) {
 	}
 }
 
+// Test_New_EntriesStoredByEarlierVersions pins which responses an earlier version stored are replayed after
+// the upgrade: one under the idempotency: prefix, which carries no digest, is; one stored without the prefix
+// is not, and neither is one stored for a quoted key, which earlier versions kept with its quotes while the
+// key is now read without them.
+func Test_New_EntriesStoredByEarlierVersions(t *testing.T) {
+	t.Parallel()
+	quoted := `"` + validKey + `"`
+	for _, tc := range []struct {
+		name, entry, header string // the key the entry is stored under and the value the request sends
+		replayed            bool
+	}{
+		{name: "prefixed", entry: storagePrefix + validKey, header: validKey, replayed: true},
+		{name: "without prefix", entry: validKey, header: validKey},
+		{name: "stored with its quotes", entry: storagePrefix + quoted, header: quoted},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			bs, err := (&response{Body: []byte("stored"), StatusCode: fiber.StatusCreated}).MarshalMsg(nil)
+			require.NoError(t, err)
+			store := &storagetest.Memory{Data: map[string][]byte{tc.entry: bs}}
+			app := fiber.New()
+			app.Use(New(Config{Storage: store, Lock: &stubLock{}}))
+			app.Post("/", func(c fiber.Ctx) error { return c.SendString("ran") })
+
+			req := apptest.Req(fiber.MethodPost, "/", apptest.WithHeader(legacyKeyHeader, tc.header))
+			if tc.replayed {
+				apptest.ExpectBody(t, app, req, fiber.StatusCreated, "stored")
+				return
+			}
+			apptest.ExpectBody(t, app, req, fiber.StatusOK, "ran")
+		})
+	}
+}
+
 // Test_New_Fingerprint_Waiter pins that a duplicate with another body that waited behind the first request,
 // as MemoryLock lets it, is refused with 422 once the first one is stored.
 func Test_New_Fingerprint_Waiter(t *testing.T) {
