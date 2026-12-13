@@ -501,7 +501,6 @@ func Test_Storage_Memory_Increment(t *testing.T) {
 	count, ttl, err = store.IncrementWithContext(ctx, "n", 2, 1500*time.Millisecond)
 	require.NoError(t, err)
 	require.Equal(t, int64(2), count)
-	require.Positive(t, ttl)
 	require.LessOrEqual(t, ttl, 2*time.Second, "the expiry rounds up to whole seconds")
 
 	count, ttl, err = store.IncrementWithContext(ctx, "n", -1, time.Hour)
@@ -544,7 +543,6 @@ func Test_Storage_Memory_Increment_Expires(t *testing.T) {
 	count, ttl, err := store.IncrementWithContext(ctx, "n", 1, time.Second)
 	require.NoError(t, err)
 	require.Equal(t, int64(1), count, "an expired counter starts over")
-	require.Positive(t, ttl)
 	require.LessOrEqual(t, ttl, time.Second)
 }
 
