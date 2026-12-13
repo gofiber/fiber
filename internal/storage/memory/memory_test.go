@@ -562,7 +562,9 @@ func Test_Storage_Memory_Increment_TTLNotOverstated(t *testing.T) {
 	for end := start.Add(ttl); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
 		count, _, err := store.IncrementWithContext(ctx, "n", 0, time.Second)
 		require.NoError(t, err)
-		require.Equal(t, int64(1), count, "the counter ended %v after start, within its ttl %v", time.Since(start), ttl)
+		if time.Now().Before(end) { // a pause past end may meet the expired counter
+			require.Equal(t, int64(1), count, "the counter ended %v after start, within its ttl %v", time.Since(start), ttl)
+		}
 	}
 }
 
