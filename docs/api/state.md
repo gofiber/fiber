@@ -6,7 +6,7 @@ sidebar_position: 8
 
 import MethodIndex from '@site/src/components/method-index';
 
-State management provides a global key–value store for application dependencies and runtime data. The store is shared across the entire application and persists between requests. It's commonly used to store [Services](../api/services), which you can retrieve with the `GetService` or `MustGetService` functions.
+State management provides a global key-value store for application dependencies and runtime data. The store is shared across the entire application and persists between requests. It's commonly used to store [Services](../api/services), which you can retrieve with the `GetService` or `MustGetService` functions.
 
 :::warning
 When prefork is enabled, each worker process has an independent state store, meaning state is not shared between them.
@@ -178,7 +178,7 @@ type Storage interface {
 
 ## State Type
 
-`State` is a key–value store built on top of `sync.Map` to ensure safe concurrent access. It allows storage and retrieval of dependencies and configurations in a Fiber application as well as thread–safe access to runtime data.
+`State` is a key-value store built on top of `sync.Map` to ensure safe concurrent access. It allows storage and retrieval of dependencies and configurations in a Fiber application as well as thread-safe access to runtime data.
 
 ### Definition
 
@@ -194,7 +194,7 @@ type State struct {
 
 ### Set
 
-Set adds or updates a key–value pair in the State.
+Set adds or updates a key-value pair in the State.
 
 ```go
 // Set adds or updates a key–value pair in the State.
@@ -257,7 +257,7 @@ if app.State().Has("appName") {
 
 ### Delete
 
-Delete removes a key–value pair from the State.
+Delete removes a key-value pair from the State.
 
 ```go title="Signature"
 func (s *State) Delete(key string)
@@ -741,7 +741,7 @@ func main() {
 }
 ```
 
-### Example: Environment–Specific Configuration
+### Example: Environment-Specific Configuration
 
 This example shows how to configure different settings based on the environment.
 

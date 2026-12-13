@@ -42,7 +42,7 @@ These methods are primarily for internal use and advanced middleware development
 
 ### App
 
-Returns the [\*App](app.md) reference so you can easily access all application settings.
+Returns the [\*App](app.md) reference, which gives access to all application settings.
 
 ```go title="Signature"
 func (c fiber.Ctx) App() *App
@@ -458,10 +458,10 @@ app.Use(func(c fiber.Ctx) error {
 
 ### IsFinal
 
-Returns `true` only for the last handler of a matched, non-middleware route, so nothing further on that route runs. It is `false` when no route matched at all — as [`IsMiddleware`](#ismiddleware) also is, so the two are not exact complements.
+Returns `true` only for the last handler of a matched, non-middleware route, so nothing further on that route runs. It is `false` when no route matched at all, as [`IsMiddleware`](#ismiddleware) also is, so the two are not exact complements.
 
 :::caution
-This describes the route, not the whole request. A route registered with `Use` is never final even when it is the last thing that runs, and another route can still match after a final handler calls [`Next`](#next) — a specific path followed by a catch-all is the ordinary case. Use it to tell an endpoint handler from a middleware one, not to decide that the response is finished.
+This describes the route, not the whole request. A route registered with `Use` is never final even when it is the last thing that runs, and another route can still match after a final handler calls [`Next`](#next): a specific path followed by a catch-all is the ordinary case. Use it to tell an endpoint handler from a middleware one, not to decide that the response is finished.
 :::
 
 ```go title="Signature"
@@ -519,7 +519,7 @@ app.Get("/", func(c fiber.Ctx) error {
 Stores variables scoped to the request, making them available only to matching routes. The variables are removed after the request completes. If a stored value implements `io.Closer`, Fiber calls its `Close` method before removal.
 
 :::tip
-This is useful if you want to pass some **specific** data to the next middleware. Remember to perform type assertions when retrieving the data to ensure it is of the expected type. You can also use a non-exported type as a key to avoid collisions.
+This is useful if you want to pass some specific data to the next middleware. When retrieving the data, use a type assertion to check that it has the expected type. You can also use a non-exported type as a key to avoid collisions.
 :::
 
 ```go title="Signature"
@@ -557,7 +557,7 @@ app.Get("/admin", func(c fiber.Ctx) error {
 })
 ```
 
-An alternative version of the `Locals` method that takes advantage of Go's generics feature is also available. This version allows for the manipulation and retrieval of local values within a request's context with a more specific data type.
+`Locals` also has a generic version, which uses Go's generics to set and retrieve the local values of a request's context as a specific data type.
 
 ```go title="Signature"
 func Locals[V any](c fiber.Ctx, key any, value ...V) V
@@ -578,8 +578,6 @@ app.Get("/test", func(c fiber.Ctx) error {
   return nil
 })
 ```
-
-Make sure to understand and correctly implement the `Locals` method in both its standard and generic form for better control over route-specific data within your application.
 
 ### Matched
 
@@ -605,11 +603,11 @@ Returns the prefix the sub-app owning the current route was mounted under, or an
 Fiber mounts by cloning a sub-app's routes into the app that serves them with the prefix already baked in, so [`Path`](#path) inside a mounted handler is the whole requested path, not one relative to the mount. `MountPath` is what tells such a handler which prefix it is living under, to build links back into its own app or to strip the prefix itself.
 
 :::note
-It answers from the route that is running, unlike [`App.MountPath`](./app.md#mountpath), which describes the app it is called on however that app is being served — a sub-app that is mounted *and* listened on directly reports its mount prefix there even for its own traffic, where this reports `""`.
+It answers from the route that is running, unlike [`App.MountPath`](./app.md#mountpath), which describes the app it is called on however that app is being served: a sub-app that is mounted *and* listened on directly reports its mount prefix there even for its own traffic, where this reports `""`.
 :::
 
 :::caution
-The prefix is the owning app's, so mounting one `*fiber.App` at two prefixes reports the one it was mounted at last — the same limitation `App.MountPath` has, since that is where the prefix is recorded. Mount separate instances when each needs to know its own prefix.
+The prefix is the owning app's, so mounting one `*fiber.App` at two prefixes reports the one it was mounted at last. `App.MountPath` has the same limitation, since that is where the prefix is recorded. Mount separate instances when each needs to know its own prefix.
 :::
 
 ```go title="Signature"
@@ -1010,10 +1008,10 @@ app.Get("/", func(c fiber.Ctx) error {
 
 ### Accepts
 
-Checks if the specified **extensions** or **content** **types** are acceptable.
+Checks if the specified extensions or content types are acceptable.
 
 :::info
-Based on the request’s [Accept](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Accept) HTTP header. Repeated field lines are combined into one list ([RFC 9110 Section 5.2](https://www.rfc-editor.org/rfc/rfc9110#section-5.2)), and the field name is matched case-insensitively. The other `Accepts*` methods do the same for their own headers.
+Based on the request's [Accept](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Accept) HTTP header. Repeated field lines are combined into one list ([RFC 9110 Section 5.2](https://www.rfc-editor.org/rfc/rfc9110#section-5.2)), and the field name is matched case-insensitively. The other `Accepts*` methods do the same for their own headers.
 :::
 
 ```go title="Signature"
@@ -1242,7 +1240,7 @@ app.Get("/", func(c fiber.Ctx) error {
 Splits the `Authorization` request header into its auth-scheme and the credentials that follow (RFC 9110, Section 11.6.2). Both are empty when the header is absent.
 
 :::caution
-The credentials are returned verbatim — `token68` or an `auth-param` list — and are neither decoded nor validated.
+The credentials, a `token68` or an `auth-param` list, are returned verbatim and are neither decoded nor validated.
 
 Returned values are only valid within the handler. Do not store any references: they view the request buffer, which the next request on the connection overwrites, so a credential cached past the handler silently becomes another request's. Make copies or use the [**`Immutable`**](./fiber.md#config) setting instead.
 :::
@@ -1265,7 +1263,7 @@ app.Get("/", func(c fiber.Ctx) error {
 
 ### BaseURL
 
-Returns the base URL (**protocol** + **host**) as a `string`.
+Returns the base URL (protocol + host) as a `string`.
 
 ```go title="Signature"
 func (c fiber.Ctx) BaseURL() string
@@ -1288,7 +1286,7 @@ Returns the credentials of a `Bearer` `Authorization` header (RFC 6750, Section 
 :::caution
 The token is returned verbatim: it is not validated, decoded, or verified, so it still has to be authenticated before it is trusted. Use the [keyauth](../middleware/keyauth.md) middleware when you want that done for you.
 
-Returned value is only valid within the handler. Do not store any references: it views the request buffer, which the next request on the connection overwrites, so a token cached past the handler — or used as a key in a shared map — silently becomes another request's.
+Returned value is only valid within the handler. Do not store any references: it views the request buffer, which the next request on the connection overwrites, so a token cached past the handler, or used as a key in a shared map, silently becomes another request's.
 :::
 
 ```go title="Signature"
@@ -1310,7 +1308,7 @@ app.Get("/", func(c fiber.Ctx) error {
 
 ### Body
 
-As per the header `Content-Encoding`, this method will try to perform a file decompression from the **body** bytes. It decodes `gzip`, `deflate`, `br` and `zstd`, and several codings are undone in reverse order, up to five: a longer list, `identity` members included, is answered `415 Unsupported Media Type` before anything is decoded. In case no `Content-Encoding` header is sent (or when it is set to `identity`), it will perform as [BodyRaw](#bodyraw). If an unknown or unsupported encoding is encountered, the response status will be `415 Unsupported Media Type` or `501 Not Implemented`, and the response carries `Accept-Encoding: gzip, deflate, br, zstd`, the codings that would have been accepted, so the client can tell that the coding was refused and not the media type ([RFC 9110 §12.5.3](https://www.rfc-editor.org/rfc/rfc9110#section-12.5.3)). Decompression is bounded by the app [BodyLimit](./fiber.md#bodylimit): a body that decompresses to more than that, or a streamed body larger than that under [`StreamRequestBody`](./fiber.md#streamrequestbody), sets `413 Request Entity Too Large`. These statuses are set only while the response has no body; a response already written, or streamed, is left as it is. Whenever reading or decoding fails, the returned slice holds the error message instead of request data.
+As per the header `Content-Encoding`, this method will try to decompress the body bytes. It decodes `gzip`, `deflate`, `br` and `zstd`, and several codings are undone in reverse order, up to five: a longer list, `identity` members included, is answered `415 Unsupported Media Type` before anything is decoded. In case no `Content-Encoding` header is sent (or when it is set to `identity`), it will perform as [BodyRaw](#bodyraw). If an unknown or unsupported encoding is encountered, the response status will be `415 Unsupported Media Type` or `501 Not Implemented`, and the response carries `Accept-Encoding: gzip, deflate, br, zstd`, the codings that would have been accepted, so the client can tell that the coding was refused and not the media type ([RFC 9110 §12.5.3](https://www.rfc-editor.org/rfc/rfc9110#section-12.5.3)). Decompression is bounded by the app [BodyLimit](./fiber.md#bodylimit): a body that decompresses to more than that, or a streamed body larger than that under [`StreamRequestBody`](./fiber.md#streamrequestbody), sets `413 Request Entity Too Large`. These statuses are set only while the response has no body; a response already written, or streamed, is left as it is. Whenever reading or decoding fails, the returned slice holds the error message instead of request data.
 
 ```go title="Signature"
 func (c fiber.Ctx) Body() []byte
@@ -1333,7 +1331,7 @@ Make copies or use the [**`Immutable`**](./fiber.md#immutable) setting instead. 
 
 ### BodyRaw
 
-Returns the raw request **body**. Under [`StreamRequestBody`](./fiber.md#streamrequestbody), a body larger than the app [BodyLimit](./fiber.md#bodylimit) sets `413 Request Entity Too Large` while no response body was written, and the returned slice holds the error message instead of request data. A streamed body whose read fails, also one with a declared length, returns the read error's message the same way, without the `413`, and the [body binders](./bind.md) fail with that error. A connection the client closes early ends the stream without an error, so the body is then shorter than declared.
+Returns the raw request body. Under [`StreamRequestBody`](./fiber.md#streamrequestbody), a body larger than the app [BodyLimit](./fiber.md#bodylimit) sets `413 Request Entity Too Large` while no response body was written, and the returned slice holds the error message instead of request data. A streamed body whose read fails, also one with a declared length, returns the read error's message the same way, without the `413`, and the [body binders](./bind.md) fail with that error. A connection the client closes early ends the stream without an error, so the body is then shorter than declared.
 
 ```go title="Signature"
 func (c fiber.Ctx) BodyRaw() []byte
@@ -1578,8 +1576,8 @@ A form is read only where the form parser reads the bytes [`Body`](#body) return
 :::caution
 
 On a form request this lowercases the case-insensitive parts of the request's
-own `Content-Type`, so a value obtained earlier from `Get(HeaderContentType)` —
-which aliases those bytes unless [Immutable](./fiber.md#immutable) is set — can
+own `Content-Type`, so a value obtained earlier from `Get(HeaderContentType)`,
+which aliases those bytes unless [Immutable](./fiber.md#immutable) is set, can
 change during the call. Copy it first if you need it to outlive one.
 
 :::
@@ -1772,7 +1770,7 @@ app.Get("/", func(c fiber.Ctx) error {
 
 Returns the host derived from the [Host](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Host) HTTP header. When the request comes from a trusted proxy (see [`TrustProxy`](fiber.md#trustproxy)), the first non-empty value of the `X-Forwarded-Host` header is used instead, reading repeated lines in the order received; when it has none, the `Host` header is used.
 
-In a network context, [`Host`](#host) refers to the combination of a hostname and potentially a port number used for connecting, while [`Hostname`](#hostname) refers specifically to the name assigned to a device on a network, excluding any port information.
+[`Host`](#host) is the hostname combined with the port number used for connecting, if there is one, while [`Hostname`](#hostname) is only the name assigned to a device on a network, without any port.
 
 ```go title="Signature"
 func (c fiber.Ctx) Host() string
@@ -1888,9 +1886,9 @@ app.Get("/", func(c fiber.Ctx) error {
 :::info
 By default, `c.IP()` returns the remote IP address from the TCP connection. When your Fiber app is behind a reverse proxy (like Nginx, Traefik, or a load balancer), you need to configure **both** [`TrustProxy`](fiber.md#trustproxy) and [`ProxyHeader`](fiber.md#proxyheader) to read the client IP from proxy headers like `X-Forwarded-For`.
 
-**Important:** You must enable `TrustProxy` and configure trusted proxy IPs to prevent header spoofing. Simply setting `ProxyHeader` alone will not work.
+You must enable `TrustProxy` and configure trusted proxy IPs to prevent header spoofing. Setting `ProxyHeader` alone will not work.
 
-**Note:** When using a proxy header such as `X-Forwarded-For`, `c.IP()` returns the raw header value unless [`EnableIPValidation`](fiber.md#enableipvalidation) is enabled. A header sent on several field lines is read as one comma-joined list in the order the lines were received ([RFC 9110 Section 5.2](https://www.rfc-editor.org/rfc/rfc9110#section-5.2)), so the raw value and the chain walk below see every proxy's entry whichever line carries it. Without validation, an absent or empty header gives an empty string rather than the TCP remote address. Enable it whenever `c.IP()` is used as a single client identifier, for example by the [limiter](../middleware/limiter.md) middleware or an IP allowlist, unless your proxy overwrites the header with a single address: otherwise the raw value can be a comma-separated chain whose leading entries are supplied by the client.
+When using a proxy header such as `X-Forwarded-For`, `c.IP()` returns the raw header value unless [`EnableIPValidation`](fiber.md#enableipvalidation) is enabled. A header sent on several field lines is read as one comma-joined list in the order the lines were received ([RFC 9110 Section 5.2](https://www.rfc-editor.org/rfc/rfc9110#section-5.2)), so the raw value and the chain walk below see every proxy's entry whichever line carries it. Without validation, an absent or empty header gives an empty string rather than the TCP remote address. Enable it whenever `c.IP()` is used as a single client identifier, for example by the [limiter](../middleware/limiter.md) middleware or an IP allowlist, unless your proxy overwrites the header with a single address: otherwise the raw value can be a comma-separated chain whose leading entries are supplied by the client.
 
 **Chain parsing with `EnableIPValidation`:** For `X-Forwarded-For`, the raw value is a comma-separated chain that grows from left to right as the request passes through each proxy. With validation enabled, `c.IP()` walks the chain from right to left, skipping every IP that matches the configured `TrustProxyConfig` (exact IPs, CIDR ranges, loopback, private or link-local) and returns the first non-trusted IP it finds. An entry that is not an IP address, such as `203.0.113.50:51234` or `unknown`, ends the walk like a non-trusted IP, because no trusted proxy wrote it and so nothing to its left can be trusted: `c.IP()` then returns the last trusted proxy it passed, or the TCP remote address. Configure a proxy that appends `IP:port` entries to send the bare address. This matches the behavior recommended by [MDN](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/X-Forwarded-For#selecting_an_ip_address) and the convention used by Nginx (`set_real_ip_from` + `real_ip_recursive`), Apache `mod_remoteip`, and Envoy (`xff_num_trusted_hops`).
 
@@ -1960,7 +1958,7 @@ Improper use of the X-Forwarded-For header can be a security risk. For details, 
 
 ### Is
 
-Returns the matching **content type**, if the incoming request’s [Content-Type](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Content-Type) HTTP header field matches the [MIME type](https://developer.mozilla.org/en-US/docs/Web/HTTP/Basics_of_HTTP/MIME_types) specified by the type parameter.
+Returns the matching content type, if the incoming request's [Content-Type](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Content-Type) HTTP header field matches the [MIME type](https://developer.mozilla.org/en-US/docs/Web/HTTP/Basics_of_HTTP/MIME_types) specified by the type parameter.
 
 :::info
 Only the media type of the `Content-Type` header is compared, ignoring its parameters and its case, whether or not the request has a body. A request without a `Content-Type` returns **false**.
@@ -2230,13 +2228,13 @@ app.Post("/override", func(c fiber.Ctx) error {
 
 ### MultipartForm
 
-To access multipart form entries, you can parse the binary with `MultipartForm()`. This returns a `*multipart.Form`, allowing you to access form values and files. Parsing is bounded by the app [BodyLimit](./fiber.md#bodylimit). A form under a `Content-Encoding` other than a single `gzip` is refused with `fiber.ErrUnsupportedMediaType`, see [FormValue](#formvalue). Under [`StreamRequestBody`](./fiber.md#streamrequestbody), a body that failed to parse, because it is malformed or larger than the limit, is not read again: `MultipartForm`, [`FormFile`](#formfile) and [`Bind().Form`](./bind.md#form) return the same error on every later call, [`FormValue`](#formvalue) finds no value in it, and [`Body`](#body) holds the error message.
+To access multipart form entries, you can parse the binary with `MultipartForm()`. This returns a `*multipart.Form`, which holds the form values and files. Parsing is bounded by the app [BodyLimit](./fiber.md#bodylimit). A form under a `Content-Encoding` other than a single `gzip` is refused with `fiber.ErrUnsupportedMediaType`, see [FormValue](#formvalue). Under [`StreamRequestBody`](./fiber.md#streamrequestbody), a body that failed to parse, because it is malformed or larger than the limit, is not read again: `MultipartForm`, [`FormFile`](#formfile) and [`Bind().Form`](./bind.md#form) return the same error on every later call, [`FormValue`](#formvalue) finds no value in it, and [`Body`](#body) holds the error message.
 
 :::caution
 
 On a form request this lowercases the case-insensitive parts of the request's
-own `Content-Type`, so a value obtained earlier from `Get(HeaderContentType)` —
-which aliases those bytes unless [Immutable](./fiber.md#immutable) is set — can
+own `Content-Type`, so a value obtained earlier from `Get(HeaderContentType)`,
+which aliases those bytes unless [Immutable](./fiber.md#immutable) is set, can
 change during the call. Copy it first if you need it to outlive one.
 
 :::
@@ -2354,7 +2352,7 @@ app.Get("/user/*", func(c fiber.Ctx) error {
 })
 ```
 
-Unnamed route parameters \(\*, +\) can be fetched by the **character** and the **counter** in the route.
+Unnamed route parameters \(\*, +\) can be fetched by the character and the counter in the route.
 
 ```go title="Example"
 // ROUTE: /v1/*/shop/*
@@ -2363,7 +2361,7 @@ c.Params("*1")  // "brand/4"
 c.Params("*2")  // "blue/xs"
 ```
 
-For reasons of **downward compatibility**, the first parameter segment for the parameter character can also be accessed without the counter.
+For backward compatibility, the first parameter segment for the parameter character can also be accessed without the counter.
 
 ```go title="Example"
 app.Get("/v1/*/shop/*", func(c fiber.Ctx) error {
@@ -2376,9 +2374,8 @@ The returned value is valid only within the handler. Do not store references.
 Make copies or use the [**`Immutable`**](./fiber.md#immutable) setting instead. [Read more...](../#zero-allocation)
 :::
 
-In certain scenarios, it can be useful to have an alternative approach to handle different types of parameters, not
-just strings. This can be achieved using a generic `Params` function known as `Params[V GenericType](c fiber.Ctx, key string, defaultValue ...V) V`.
-This function is capable of parsing a route parameter and returning a value of a type that is assumed and specified by `V GenericType`.
+To read a route parameter as a type other than a string, use the generic `Params` function, `Params[V GenericType](c fiber.Ctx, key string, defaultValue ...V) V`.
+It parses the route parameter and returns a value of the type specified by `V GenericType`.
 
 ```go title="Signature"
 func Params[V GenericType](c fiber.Ctx, key string, defaultValue ...V) V
@@ -2470,7 +2467,7 @@ app.Get("/", func(c fiber.Ctx) error {
 
 ### Queries
 
-`Queries` is a function that returns an object containing a property for each query string parameter in the route.
+`Queries` returns a map with an entry for each query string parameter in the route.
 
 ```go title="Signature"
 func (c fiber.Ctx) Queries() map[string]string
@@ -2563,11 +2560,8 @@ The returned value is valid only within the handler. Do not store references.
 Make copies or use the [**`Immutable`**](./fiber.md#immutable) setting instead. [Read more...](../#zero-allocation)
 :::
 
-In certain scenarios, it can be useful to have an alternative approach to handle different types of query parameters, not
-just strings. This can be achieved using a generic `Query` function known as `Query[V GenericType](c fiber.Ctx, key string, defaultValue ...V) V`.
-This function is capable of parsing a query string and returning a value of a type that is assumed and specified by `V GenericType`.
-
-Here is the signature for the generic `Query` function:
+To read a query parameter as a type other than a string, use the generic `Query` function, `Query[V GenericType](c fiber.Ctx, key string, defaultValue ...V) V`.
+It parses the query string and returns a value of the type specified by `V GenericType`.
 
 ```go title="Signature"
 func Query[V GenericType](c fiber.Ctx, key string, defaultValue ...V) V
@@ -2585,7 +2579,7 @@ app.Get("/", func(c fiber.Ctx) error {
 })
 ```
 
-In this case, `Query[V GenericType](c Ctx, key string, defaultValue ...V) V` can retrieve `page` as an integer, `brand` as a string, and `new` as a boolean. The function uses the appropriate parsing function for each specified type to ensure the correct type is returned. This simplifies the retrieval process of different types of query parameters, making your controller actions cleaner.
+In this example, `Query[V GenericType](c Ctx, key string, defaultValue ...V) V` retrieves `page` as an integer, `brand` as a string, and `new` as a boolean. Each value is parsed with the parsing function for its type.
 The generic `Query` function supports returning the following data types based on `V GenericType`:
 
 - Integer: `int`, `int8`, `int16`, `int32`, `int64`
@@ -2678,7 +2672,7 @@ app.Get("/", func(c fiber.Ctx) error {
 
 ### SaveFile
 
-Method is used to save **any** multipart file to disk.
+Saves any multipart file to disk.
 
 ```go title="Signature"
 func (c fiber.Ctx) SaveFile(fileheader *multipart.FileHeader, path string) error
@@ -2718,7 +2712,7 @@ app.Post("/", func(c fiber.Ctx) error {
 
 ### SaveFileToStorage
 
-Method is used to save **any** multipart file to an external storage system. The file is read into memory before it is stored, so a file larger than the app [BodyLimit](./fiber.md#bodylimit) is refused with an error that wraps `fasthttp.ErrBodyTooLarge`.
+Saves any multipart file to an external storage system. The file is read into memory before it is stored, so a file larger than the app [BodyLimit](./fiber.md#bodylimit) is refused with an error that wraps `fasthttp.ErrBodyTooLarge`.
 
 ```go title="Signature"
 func (c fiber.Ctx) SaveFileToStorage(fileheader *multipart.FileHeader, path string, storage Storage) error
@@ -2770,7 +2764,7 @@ Please use [`Config.TrustProxy`](fiber.md#trustproxy) to prevent header spoofing
 Only `http` and `https` are ever returned. When the proxy is trusted, the
 forwarding headers (`X-Forwarded-Proto`, `X-Forwarded-Protocol`,
 `X-Forwarded-Ssl`, `X-Url-Scheme`) are read, but a value naming anything else is
-ignored rather than passed through — the result is spliced into
+ignored rather than passed through: the result is spliced into
 [`BaseURL`](#baseurl) and compared for origin equality by CSRF and
 `Redirect().Back()`, so a header announcing, say, `javascript` must not become
 part of a URL. The headers are ranked in the order listed rather than read in
@@ -2800,7 +2794,7 @@ app.Get("/", func(c fiber.Ctx) error {
 
 ### Secure
 
-A boolean property that is `true` if a **TLS** connection is established, or if a trusted proxy reports `https` (see [`Scheme`](#scheme)).
+A boolean property that is `true` if a TLS connection is established, or if a trusted proxy reports `https` (see [`Scheme`](#scheme)).
 
 ```go title="Signature"
 func (c fiber.Ctx) Secure() bool
@@ -2827,7 +2821,7 @@ func (r fiber.Req) Stale() bool
 
 ### Subdomains
 
-Returns a slice with the host’s sub-domain labels. The dot-separated parts that precede the registrable domain (`example`) and the top-level domain (ex: `com`).
+Returns a slice with the host's sub-domain labels: the dot-separated parts that precede the registrable domain (`example`) and the top-level domain (ex: `com`).
 
 The `subdomain offset` (default `2`) tells Fiber how many labels, counting from the right-hand side, are always discarded.
 Passing an `offset` argument lets you override that value for a single call.
@@ -2903,7 +2897,7 @@ app.Get("/", func(c fiber.Ctx) error {
 
 ### XHR
 
-A boolean property that is `true` if the request’s [X-Requested-With](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers) header field is [XMLHttpRequest](https://developer.mozilla.org/en-US/docs/Web/API/XMLHttpRequest), indicating that the request was issued by a client library (such as [jQuery](https://api.jquery.com/jQuery.ajax/)).
+A boolean property that is `true` if the request's [X-Requested-With](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers) header field is [XMLHttpRequest](https://developer.mozilla.org/en-US/docs/Web/API/XMLHttpRequest), indicating that the request was issued by a client library (such as [jQuery](https://api.jquery.com/jQuery.ajax/)).
 
 ```go title="Signature"
 func (c fiber.Ctx) XHR() bool
@@ -2933,17 +2927,17 @@ Each entry lists both forms it can be called in. `DefaultCtx` embeds `DefaultRes
 `Res` also carries [`App`](#app), [`GetRouteURL`](#getrouteurl), [`OriginalURL`](#originalurl), [`Redirect`](#redirect), [`RequestCtx`](#requestctx), [`Response`](#response) and [`ViewBind`](#viewbind), which are documented under their `Ctx` signatures, and the header getters `Get` and `GetHeaders`, documented as [`GetRespHeader`](#getrespheader) and [`GetRespHeaders`](#getrespheaders).
 
 :::caution
-Five names mean different things on `Req` and `Res`: `Body`, `ContentLength`, `ContentType`, [`Get`](#get) and [`GetHeaders`](#getheaders). On `Ctx` the **request wins** for all five, so `c.Body()` reads the request body. The response counterparts of the last two are [`GetRespHeader`](#getrespheader) and [`GetRespHeaders`](#getrespheaders); the others are listed below as [`Body (Res)`](#body-res), [`ContentLength (Res)`](#contentlength-res) and [`ContentType (Res)`](#contenttype-res), and are reachable only through `c.Res()` — which is why they list a single `fiber.Res` signature. The response cookies are [`GetCookies`](#getcookies): named apart from `Req.Cookies` so that a `Ctx` still satisfies `fiber.Res`, which a same-name/different-signature pair would prevent.
+Five names mean different things on `Req` and `Res`: `Body`, `ContentLength`, `ContentType`, [`Get`](#get) and [`GetHeaders`](#getheaders). On `Ctx` the **request wins** for all five, so `c.Body()` reads the request body. The response counterparts of the last two are [`GetRespHeader`](#getrespheader) and [`GetRespHeaders`](#getrespheaders); the others are listed below as [`Body (Res)`](#body-res), [`ContentLength (Res)`](#contentlength-res) and [`ContentType (Res)`](#contenttype-res), and are reachable only through `c.Res()`, which is why they list a single `fiber.Res` signature. The response cookies are [`GetCookies`](#getcookies): named apart from `Req.Cookies` so that a `Ctx` still satisfies `fiber.Res`, which a same-name/different-signature pair would prevent.
 :::
 
 ### Add
 
 Appends the given value to the response header field as a **new field line**, leaving any existing lines untouched.
 
-This differs from [`Append`](#append), which folds values into a single comma-separated line: headers whose values may themselves contain commas — `WWW-Authenticate`, `Link` — have to be sent as separate lines to stay unambiguous (RFC 9110, Section 5.3).
+This differs from [`Append`](#append), which folds values into a single comma-separated line: headers whose values may themselves contain commas, such as `WWW-Authenticate` and `Link`, have to be sent as separate lines to stay unambiguous (RFC 9110, Section 5.3).
 
 :::caution
-`Add` does not append for most of the headers fasthttp stores in a slot of their own: `Content-Type`, `Content-Encoding`, `Content-Length`, `Connection` and `Server` are **replaced**, and `Transfer-Encoding` and `Date` are **ignored** because fasthttp writes them itself. Use [`Set`](#set) for those. `Set-Cookie` is slotted too but does repeat, so `Add` appends a line — prefer [`Cookie`](#cookie), which builds the field value for you. `Trailer` accumulates as well: each `Add` extends the set of announced trailer fields.
+`Add` does not append for most of the headers fasthttp stores in a slot of their own: `Content-Type`, `Content-Encoding`, `Content-Length`, `Connection` and `Server` are **replaced**, and `Transfer-Encoding` and `Date` are **ignored** because fasthttp writes them itself. Use [`Set`](#set) for those. `Set-Cookie` is slotted too but does repeat, so `Add` appends a line; prefer [`Cookie`](#cookie), which builds the field value for you. `Trailer` accumulates as well: each `Add` extends the set of announced trailer fields.
 :::
 
 ```go title="Signature"
@@ -2964,7 +2958,7 @@ app.Get("/", func(c fiber.Ctx) error {
 
 ### Append
 
-Appends the specified **value** to the HTTP response header field.
+Appends the specified value to the HTTP response header field.
 
 :::caution
 If the header is **not** already set, it creates the header with the specified value.
@@ -3093,7 +3087,7 @@ A streamed body returns `nil` rather than being drained. Reading it would pull t
 :::
 
 :::caution
-The returned slice is the response's live buffer, not a copy — writing through it writes to the response, as it does for the request-side [`Body`](#body). It is only valid within the handler and is invalidated by the next write to the response. Do not store any references; copy it instead.
+The returned slice is the response's live buffer, not a copy: writing through it writes to the response, as it does for the request-side [`Body`](#body). It is only valid within the handler and is invalidated by the next write to the response. Do not store any references; copy it instead.
 :::
 
 ```go title="Signature"
@@ -3115,7 +3109,7 @@ app.Use(func(c fiber.Ctx) error {
 
 CBOR converts any interface or string to CBOR encoded bytes.
 
-> **Note:** Before using any CBOR-related features, make sure to follow the [CBOR setup instructions](../guide/advance-format.md#cbor).
+> **Note:** Before using any CBOR-related features, follow the [CBOR setup instructions](../guide/advance-format.md#cbor).
 
 :::info
 CBOR also sets the content header to the `ctype` parameter. If no `ctype` is passed in, the header is set to `application/cbor`.
@@ -3239,7 +3233,7 @@ Returns the value of the `Content-Length` response header.
 Reached through `c.Res()`: `Req` and `Res` both carry a `ContentLength`, so `c.ContentLength()` is the **request** header.
 
 :::note
-It reports what the header **declares** — a length a handler, middleware or upstream response set, and `-1` once the body is a stream of unknown length. It is not a count of buffered bytes: fasthttp fills `Content-Length` in as it serializes the response, so this is `0` inside a handler unless something set it explicitly. Use `len(c.Res().Body())` for the bytes buffered so far.
+It reports what the header **declares**: a length a handler, middleware or upstream response set, and `-1` once the body is a stream of unknown length. It is not a count of buffered bytes: fasthttp fills `Content-Length` in as it serializes the response, so this is `0` inside a handler unless something set it explicitly. Use `len(c.Res().Body())` for the bytes buffered so far.
 :::
 
 ```go title="Signature"
@@ -3339,7 +3333,7 @@ Quoted spaces and commas are widely accepted but are not strictly what the gramm
 :::
 
 :::info
-When setting a cookie with `SameSite=None`, Fiber automatically sets `Secure=true` as required by RFC 6265bis and modern browsers. This ensures compliance with the "None" SameSite policy which mandates that cookies must be sent over secure connections.
+When setting a cookie with `SameSite=None`, Fiber automatically sets `Secure=true`, as RFC 6265bis and modern browsers require: the "None" SameSite policy mandates that cookies be sent over secure connections.
 
 For more information, see:
 
@@ -3349,7 +3343,7 @@ For more information, see:
 :::
 
 :::info
-Partitioned cookies allow partitioning the cookie jar by top-level site, enhancing user privacy by preventing cookies from being shared across different sites. This feature is particularly useful in scenarios where a user interacts with embedded third-party services that should not have access to the main site's cookies. You can check out [CHIPS](https://developers.google.com/privacy-sandbox/3pcd/chips) for more information.
+Partitioned cookies let the cookie jar be partitioned by top-level site, which keeps cookies from being shared across different sites and protects user privacy. They are useful when a user interacts with embedded third-party services that should not have access to the main site's cookies. See [CHIPS](https://developers.google.com/privacy-sandbox/3pcd/chips) for more information.
 :::
 
 ```go title="Example"
@@ -3432,8 +3426,8 @@ app.Get("/non-ascii", func(c fiber.Ctx) error {
 
 Terminates the client connection silently without sending any HTTP headers or response body.
 
-This can be used for scenarios where you want to block certain requests without notifying the client, such as mitigating
-DDoS attacks or protecting sensitive endpoints from unauthorized access.
+Use it to block certain requests without notifying the client, for example to mitigate
+DDoS attacks or to protect sensitive endpoints from unauthorized access.
 
 ```go title="Signature"
 func (c fiber.Ctx) Drop() error
@@ -3570,7 +3564,7 @@ The returned `Cookie` is a copy: changing it does not change the response. Pass 
 :::
 
 :::caution
-A `Set-Cookie` that carried no `Path` comes back with `Path` empty, and [`Cookie`](#cookie) writes an empty `Path` as `/`. Re-emitting such a cookie therefore widens it from the browser's RFC 6265 default-path — the directory of the request URI — to the whole origin. Set `Path` explicitly before writing one back. Cookies written through [`Cookie`](#cookie) always carry a `Path`, so this only arises for a `Set-Cookie` added with [`Add`](#add) or copied from an upstream response.
+A `Set-Cookie` that carried no `Path` comes back with `Path` empty, and [`Cookie`](#cookie) writes an empty `Path` as `/`. Re-emitting such a cookie therefore widens it from the browser's RFC 6265 default-path (the directory of the request URI) to the whole origin. Set `Path` explicitly before writing one back. Cookies written through [`Cookie`](#cookie) always carry a `Path`, so this only arises for a `Set-Cookie` added with [`Add`](#add) or copied from an upstream response.
 :::
 
 ```go title="Signature"
@@ -3623,7 +3617,7 @@ app.Use(func(c fiber.Ctx) error {
 
 ### JSON
 
-Converts any **interface** or **string** to JSON using the [encoding/json](https://pkg.go.dev/encoding/json) package.
+Converts any interface or string to JSON using the [encoding/json](https://pkg.go.dev/encoding/json) package.
 
 :::info
 JSON also sets the content header to the `ctype` parameter. If no `ctype` is passed in, the header is set to `application/json; charset=utf-8` by default.
@@ -3672,11 +3666,11 @@ app.Get("/json", func(c fiber.Ctx) error {
 
 ### JSONP
 
-Sends a JSON response with JSONP support. This method is identical to [JSON](ctx.md#json), except that it opts-in to JSONP callback support. By default, the callback name is simply `callback`.
+Sends a JSON response with JSONP support. This method is identical to [JSON](ctx.md#json), except that it opts in to JSONP callback support. By default, the callback name is `callback`.
 
-Override this by passing a **named string** in the method. Unlike `JSON`, the response is sent with `Content-Type: text/javascript; charset=utf-8` and `X-Content-Type-Options: nosniff`.
+Override this by passing a named string in the method. Unlike `JSON`, the response is sent with `Content-Type: text/javascript; charset=utf-8` and `X-Content-Type-Options: nosniff`.
 
-The callback name is reduced to a JavaScript member expression: every character outside `[A-Za-z0-9_$.[]]` is dropped, so names like `window.cb`, `ns.cb[0]`, and `$.jsonp_1` pass through unchanged. Because the name is written straight into a same-origin `text/javascript` body — and JSONP callers normally take it from the query string — leaving it unfiltered would let a request supply arbitrary script for your own origin. If what survives is not a valid member expression, the default `callback` is used: `cb[0]` is emitted, `cb[0x]` is not.
+The callback name is reduced to a JavaScript member expression: every character outside `[A-Za-z0-9_$.[]]` is dropped, so names like `window.cb`, `ns.cb[0]`, and `$.jsonp_1` pass through unchanged. Because the name is written straight into a same-origin `text/javascript` body, and JSONP callers normally take it from the query string, leaving it unfiltered would let a request supply arbitrary script for your own origin. If what survives is not a valid member expression, the default `callback` is used: `cb[0]` is emitted, `cb[0x]` is not.
 
 ```go title="Signature"
 func (c fiber.Ctx) JSONP(data any, callback ...string) error
@@ -3706,7 +3700,7 @@ app.Get("/", func(c fiber.Ctx) error {
 
 ### Links
 
-Joins the links followed by the property to populate the response’s [Link HTTP header](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Link) field.
+Joins the links followed by the property to populate the response's [Link HTTP header](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Link) field.
 Quotes and backslashes in the `rel` value are escaped so the emitted quoted-string stays grammar-valid per RFC 9110.
 A link target stands between `<` and `>` as a URI reference ([RFC 8288 §3](https://www.rfc-editor.org/rfc/rfc8288#section-3)), so the characters one cannot hold are percent-encoded as [`Location`](#location) encodes them: a `>` in a URL would end the target early.
 As in Express, the links are added to a `Link` header that is already set, such as the preload links `SendEarlyHints` writes, instead of replacing it.
@@ -3752,11 +3746,11 @@ app.Post("/", func(c fiber.Ctx) error {
 
 ### MsgPack
 
-> **Note:** Before using any MsgPack-related features, make sure to follow the [MsgPack setup instructions](../guide/advance-format.md#msgpack).
+> **Note:** Before using any MsgPack-related features, follow the [MsgPack setup instructions](../guide/advance-format.md#msgpack).
 
 A compact binary alternative to [JSON](#json) for efficient data transfer between micro-services or from server to client. MessagePack serializes faster and yields smaller payloads than plain JSON.
 
-Converts any **interface** or **string** to MsgPack with the encoder set in [`MsgPackEncoder`](./fiber.md#msgpackencoder). Fiber does not bundle one; [shamaton/msgpack](https://pkg.go.dev/github.com/shamaton/msgpack/v3) is a common choice.
+Converts any interface or string to MsgPack with the encoder set in [`MsgPackEncoder`](./fiber.md#msgpackencoder). Fiber does not bundle one; [shamaton/msgpack](https://pkg.go.dev/github.com/shamaton/msgpack/v3) is a common choice.
 
 :::info
 MsgPack also sets the content header to the `ctype` parameter. If no `ctype` is passed in, the header is set to `application/vnd.msgpack`.
@@ -3809,7 +3803,7 @@ app.Get("/msgpack", func(c fiber.Ctx) error {
 Replies `204 No Content`. [`SendStatus`](#sendstatus) already discards the body for every status that disallows one; this drops the `Content-Type` as well, since RFC 9110, Section 6.4.1 gives a `204` no content to describe.
 
 :::note
-`c.SendStatus(fiber.StatusNoContent)` leaves a `Content-Type` a handler had set, so the two are not interchangeable — this is the one that sends nothing about content.
+`c.SendStatus(fiber.StatusNoContent)` leaves a `Content-Type` a handler had set, so the two are not interchangeable: this is the one that sends nothing about content.
 :::
 
 ```go title="Signature"
@@ -3829,7 +3823,7 @@ app.Delete("/item/:id", func(c fiber.Ctx) error {
 
 ### Render
 
-Renders a view with data and sends a `text/html` response. By default, `Render` uses the default [**Go Template engine**](https://pkg.go.dev/html/template/). If you want to use another view engine, please take a look at our [**Template middleware**](https://docs.gofiber.io/template).
+Renders a view with data and sends a `text/html` response. By default, `Render` uses the default [Go Template engine](https://pkg.go.dev/html/template/). To use another view engine, see our [Template middleware](https://docs.gofiber.io/template).
 
 ```go title="Signature"
 func (c fiber.Ctx) Render(name string, bind any, layouts ...string) error
@@ -3840,7 +3834,7 @@ func (r fiber.Res) Render(name string, bind any, layouts ...string) error
 
 ### ResetBody
 
-Discards the response body, keeping the status and headers. Use it before replacing a partially written body — an error page over a half-rendered view, a cached body over a fresh one.
+Discards the response body, keeping the status and headers. Use it before replacing a partially written body, such as an error page over a half-rendered view or a cached body over a fresh one.
 
 ```go title="Signature"
 func (c fiber.Ctx) ResetBody()
@@ -3904,13 +3898,12 @@ before the final response. This allows the browser to start preloading
 resources while the server prepares the full response.
 
 :::caution
-Browsers use Early Hints most reliably over HTTP/2 or newer. Some legacy HTTP/1.1 clients may not support `SendEarlyHints`.
-Early Hints (`103` responses) are best supported in HTTP/2 and newer. Older HTTP/1.1 clients may ignore these interim responses or misbehave when receiving them.
+Browsers use Early Hints (`103` responses) most reliably over HTTP/2 or newer. Some legacy HTTP/1.1 clients may not support `SendEarlyHints`: they may ignore these interim responses or misbehave when receiving them.
 See [Enabling HTTP/2](../guide/reverse-proxy#enabling-http2) for instructions on how to use a reverse proxy (e.g. Nginx or Traefik) to enable HTTP/2 support.
 :::
 
 For requests that are not HTTP/1.1 (e.g. HTTP/1.0), no interim `103` response is
-sent — RFC 9110 forbids sending 1xx responses to HTTP/1.0 clients — but the
+sent (RFC 9110 forbids sending 1xx responses to HTTP/1.0 clients), but the
 `Link` headers are still included in the final response.
 
 :::caution
@@ -3937,7 +3930,7 @@ app.Get("/early", func(c fiber.Ctx) error {
 
 ### SendFile
 
-Transfers the file from the given path. Sets the [Content-Type](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Content-Type) response HTTP header field based on the **file** extension or format.
+Transfers the file from the given path. Sets the [Content-Type](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Content-Type) response HTTP header field based on the file extension or format.
 
 ```go title="Config" title="Config"
 // SendFile defines configuration options when to transfer file with SendFile.
@@ -4143,7 +4136,7 @@ When passing `fiber.Ctx` as a `context.Context` to libraries that spawn goroutin
 those goroutines may attempt to access the context after the handler returns. Since `fiber.Ctx` is recycled and
 released after the handler completes, this can cause issues.
 
-**Recommended approach**: Use `c.Context()` or `c.RequestCtx()` instead of passing `c` directly to such libraries.
+Use `c.Context()` or `c.RequestCtx()` instead of passing `c` directly to such libraries.
 See the [Context Guide](../guide/context.md) for more details.
 :::
 
@@ -4259,7 +4252,7 @@ app.Get("/", func(c fiber.Ctx) error {
 
 ### Set
 
-Sets the response’s HTTP header field to the specified `key`, `value`.
+Sets the response's HTTP header field to the specified `key`, `value`.
 
 :::caution
 A field name is a token ([RFC 9110 §5.1](https://www.rfc-editor.org/rfc/rfc9110#section-5.1)): letters, digits and ``!#$%&'*+-.^_`|~``. A `key` that is not one, such as an empty key or one with a space, a colon or a non-ASCII character, names no field, and a line written under it would make the response malformed. `Set` logs such a key and leaves the header unset, and so do [`Add`](#add) and [`Append`](#append).
@@ -4340,7 +4333,7 @@ app.Use(func(c fiber.Ctx) error {
 
 ### Type
 
-Sets the [Content-Type](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Content-Type) HTTP header to the MIME type listed [in the Nginx MIME types configuration](https://github.com/nginx/nginx/blob/master/conf/mime.types) specified by the file **extension**.
+Sets the [Content-Type](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Content-Type) HTTP header to the MIME type listed [in the Nginx MIME types configuration](https://github.com/nginx/nginx/blob/master/conf/mime.types) specified by the file extension.
 
 A text type gets `; charset=utf-8` unless you pass another `charset`: every `text/*` type, `application/json`, `application/javascript`, `application/xml` and any `+json` or `+xml` type. Other types, such as `image/png`, get none.
 
@@ -4485,7 +4478,7 @@ app.Use(func(c fiber.Ctx) error {
 
 ### XML
 
-Converts any **interface** or **string** to XML using the standard `encoding/xml` package.
+Converts any interface or string to XML using the standard `encoding/xml` package.
 
 :::info
 XML also sets the content header to `application/xml; charset=utf-8`.
