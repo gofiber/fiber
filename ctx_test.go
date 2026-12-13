@@ -6438,6 +6438,21 @@ func Test_Ctx_Download(t *testing.T) {
 	require.Contains(t, header, `filename*=UTF-8''%D1%84%D0%B0%D0%B9%D0%BB.txt`)
 }
 
+// Only a served file is an attachment, as with SendFile's Download setting: the
+// error page for a file Download cannot serve must not be saved under its name.
+func Test_Ctx_Download_ErrorIsNoAttachment(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	app := New()
+	app.Get("/missing", func(c Ctx) error { return c.Download(filepath.Join(dir, "missing.pdf"), "report.pdf") })
+	app.Get("/directory", func(c Ctx) error { return c.Download(dir) })
+
+	for _, path := range []string{"/missing", "/directory"} {
+		resp := apptest.Expect(t, app, path, StatusNotFound)
+		require.Empty(t, resp.Header.Get(HeaderContentDisposition), path)
+	}
+}
+
 func Test_Ctx_SendEarlyHints(t *testing.T) {
 	t.Parallel()
 	app := New()
