@@ -1531,10 +1531,10 @@ func bracketKey(key string) (string, bool) {
 	return string(out), open == 0
 }
 
-// requestBodyTag is the tag the binder read the body of c by, as its media type (Bind.MediaType) selects the
+// requestBodyTag is the tag the binder read the body of c by, as its media type (Bind.DecoderMediaType) selects the
 // decoder: form for a form, xml for XML, json for JSON, and fallback, the tag the route documents, for anything else.
 func requestBodyTag(c fiber.Ctx, fallback string) string {
-	switch c.Bind().MediaType() {
+	switch c.Bind().DecoderMediaType() {
 	case fiber.MIMEApplicationForm, fiber.MIMEMultipartForm:
 		return tagForm
 	case fiber.MIMEApplicationXML, fiber.MIMETextXML:
@@ -1587,12 +1587,12 @@ func (r *typedRequest[Req]) rejectUnknownQuery(c fiber.Ctx) error {
 var errTrailingJSON = fiber.NewError(fiber.StatusBadRequest, "Bad request: data after the JSON body")
 
 // readJSONBody returns the body of a JSON request as the binder reads it, through Bind.BodyBytes: 415 for another
-// media type (Bind.MediaType, so "application/vnd.api+json" is JSON), and the binder's own refusals of a body it
+// media type (Bind.DecoderMediaType, so "application/vnd.api+json" is JSON), and the binder's own refusals of a body it
 // cannot read or decode (415 or 501 for a coding, with the accepted codings, and 413 past BodyLimit), whatever
 // the response already holds.
 func readJSONBody(c fiber.Ctx) ([]byte, error) {
 	bind := c.Bind()
-	if bind.MediaType() != fiber.MIMEApplicationJSON {
+	if bind.DecoderMediaType() != fiber.MIMEApplicationJSON {
 		return nil, fiber.ErrUnsupportedMediaType
 	}
 	return bind.BodyBytes()

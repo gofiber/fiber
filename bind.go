@@ -161,10 +161,10 @@ func (b *Bind) ValidationSkipped() bool {
 	return b.shouldSkipValidation
 }
 
-// MediaType returns the media type of the request body as Body reads it to pick a decoder: lower-cased, without
-// parameters, and with a structured syntax suffix read from its last "+", so "application/vnd.api+json" and
-// "application/did+ld+json" are "application/json".
-func (b *Bind) MediaType() string {
+// DecoderMediaType returns the media type of the request body as Body reads it to pick a decoder: lower-cased,
+// without parameters, and with a structured syntax suffix read from its last "+", so "application/vnd.api+json"
+// and "application/did+ld+json" are "application/json". Ctx.MediaType returns the type as sent instead.
+func (b *Bind) DecoderMediaType() string {
 	return bindMediaType(&b.ctx.RequestCtx().Request.Header)
 }
 
@@ -217,10 +217,14 @@ func (b *Bind) returnBindErr(err error, source string) error {
 
 // requestBody returns the request body a body binder decodes, and the error that kept it from being read or
 // decoded. Ctx.Body answers such an error itself and returns its text in the body's place, which a decoder would
-// take for the payload. A custom context is asked through its own Body, which it may have replaced.
+// take for the payload. A custom context may have replaced Body, so its body is read through it, but only once the
+// read of the DefaultCtx it embeds found no such error: a context that merely embeds DefaultCtx keeps the refusal.
 func (b *Bind) requestBody() ([]byte, error) {
 	if c, ok := b.ctx.(*DefaultCtx); ok {
 		return c.bodyOrError()
+	}
+	if _, err := b.ctx.bodyOrError(); err != nil {
+		return nil, err
 	}
 	return b.ctx.Body(), nil
 }

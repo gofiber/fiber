@@ -1153,16 +1153,16 @@ To decode a body yourself, as a middleware may, read it the way the body binders
 func (b *Bind) BodyBytes() ([]byte, error)
 ```
 
-### MediaType
+### DecoderMediaType
 
-`MediaType` returns the media type [`Body`](#body) picks its decoder by: lower-cased, without parameters, and with a structured syntax suffix read from its last `+`, so `application/vnd.api+json` and `application/did+ld+json` are `application/json`.
+`DecoderMediaType` returns the media type [`Body`](#body) picks its decoder by: lower-cased, without parameters, and with a structured syntax suffix read from its last `+`, so `application/vnd.api+json` and `application/did+ld+json` are `application/json`. It is the binder's decoder key, not the type as sent: for those requests [`c.MediaType()`](./ctx.md#mediatype) returns `application/vnd.api+json` and `application/did+ld+json`.
 
 ```go title="Signature"
-func (b *Bind) MediaType() string
+func (b *Bind) DecoderMediaType() string
 ```
 
 ```go
-if c.Bind().MediaType() != fiber.MIMEApplicationJSON {
+if c.Bind().DecoderMediaType() != fiber.MIMEApplicationJSON {
     return fiber.ErrUnsupportedMediaType
 }
 body, err := c.Bind().BodyBytes()
