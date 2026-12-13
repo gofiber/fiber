@@ -316,6 +316,96 @@ func Test_Limiter_AtomicFixedWindow_StalledCredit(t *testing.T) {
 	}
 }
 
+// creditIntoNextWindow holds a credit until just after another hit opened the next window, unless its deadline comes first.
+type creditIntoNextWindow struct {
+	*storagetest.Counters
+	clock  *clocktest.Clock
+	opens  time.Time
+	window time.Duration
+}
+
+func (s creditIntoNextWindow) IncrementWithContext(ctx context.Context, key string, delta int64, exp time.Duration) (int64, time.Duration, error) {
+	if delta < 0 {
+		stall := s.opens.Add(time.Millisecond).Sub(s.clock.Now())
+		s.clock.Add(stall)
+		if _, _, err := s.Counters.IncrementWithContext(ctx, key, 1, s.window); err != nil {
+			return 0, 0, err
+		}
+		if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < stall {
+			<-ctx.Done()
+			return 0, 0, fmt.Errorf("credit stalled: %w", ctx.Err())
+		}
+	}
+	return s.Counters.IncrementWithContext(ctx, key, delta, exp)
+}
+
+// A credit for a hit at the start of its window that is held up past the window's end takes no hit from the next one.
+func Test_Limiter_AtomicFixedWindow_CreditHeldIntoNextWindow(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		path string
+		code int
+	}{
+		{name: "a skipped success", path: "/ok", code: fiber.StatusOK},
+		{name: "a refusal", path: "/refused", code: fiber.StatusTooManyRequests},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			clock := clocktest.NewClock(time.Unix(1_700_000_000, 0))
+			counters := storagetest.NewCounters(clock.Now)
+			storage := creditIntoNextWindow{Counters: counters, clock: clock, opens: clock.Now().Add(time.Second), window: time.Second}
+			app := fiber.New()
+			app.Use(New(Config{
+				Storage: storage, Max: 1, Expiration: time.Second, LimiterMiddleware: AtomicFixedWindow{},
+				SkipSuccessfulRequests: true, SkipFailedRequests: true, clock: clock.Now,
+			}))
+			app.Get("/:path", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
+			if tc.path == "/refused" {
+				_, _, err := counters.IncrementWithContext(context.Background(), counterPrefix+"0.0.0.0", 1, time.Second)
+				require.NoError(t, err)
+			}
+			apptest.Expect(t, app, tc.path, tc.code)
+			require.Equal(t, []byte("1"), counters.Data[counterPrefix+"0.0.0.0"], "the next window keeps its hit")
+		})
+	}
+}
+
+// lateReply answers the refused increment only after another hit opened the next window.
+type lateReply struct {
+	*storagetest.Counters
+	clock *clocktest.Clock
+}
+
+func (s lateReply) IncrementWithContext(ctx context.Context, key string, delta int64, exp time.Duration) (int64, time.Duration, error) {
+	count, ttl, err := s.Counters.IncrementWithContext(ctx, key, delta, exp)
+	if delta > 0 && count == 2 {
+		s.clock.Add(1200 * time.Millisecond)
+		if _, _, openErr := s.Counters.IncrementWithContext(ctx, key, 1, exp); openErr != nil {
+			return 0, 0, openErr
+		}
+	}
+	return count, ttl, err
+}
+
+// A refusal whose increment answered after its window ended is not given back: the credit could only reach the next window.
+func Test_Limiter_AtomicFixedWindow_LateIncrementReply(t *testing.T) {
+	t.Parallel()
+	clock := clocktest.NewClock(time.Unix(1_700_000_000, 0))
+	counters := storagetest.NewCounters(clock.Now)
+	app := fiber.New()
+	app.Use(New(Config{
+		Storage: lateReply{Counters: counters, clock: clock}, Max: 1, Expiration: time.Second,
+		LimiterMiddleware: AtomicFixedWindow{}, SkipFailedRequests: true, clock: clock.Now,
+	}))
+	app.Get("/", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
+	_, _, err := counters.IncrementWithContext(context.Background(), counterPrefix+"0.0.0.0", 1, time.Second)
+	require.NoError(t, err)
+	apptest.Expect(t, app, "/", fiber.StatusTooManyRequests)
+	require.Equal(t, []byte("1"), counters.Data[counterPrefix+"0.0.0.0"], "the next window keeps its hit")
+	require.Len(t, counters.Calls(storagetest.OpIncrement), 3, "no credit was sent")
+}
+
 // A credit sent before its window ended that reaches the Storage after the next window opened takes no hit from it.
 func Test_Limiter_AtomicFixedWindow_LateCredits(t *testing.T) {
 	t.Parallel()

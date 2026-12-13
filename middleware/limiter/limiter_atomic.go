@@ -51,14 +51,20 @@ func (AtomicFixedWindow) New(cfg *Config) fiber.Handler {
 		key := counterPrefix + boundKey(cfg.KeyGenerator(c))
 		ctx := c.Context()
 
+		skips := cfg.SkipFailedRequests || cfg.SkipSuccessfulRequests
+		var sent time.Time
+		if skips {
+			sent = cfg.now()
+		}
 		count, ttl, err := counters.IncrementWithContext(ctx, key, 1, window)
 		if err != nil {
 			return fmt.Errorf("limiter: failed to count key %q in storage: %w", redact.Value(key, shouldRedact), err)
 		}
 		var h hit
-		if cfg.SkipFailedRequests || cfg.SkipSuccessfulRequests {
+		if skips {
 			// Read after the increment, so counted+ttl is never earlier than the counter's expiry.
-			h = hit{counters: counters, key: key, counted: cfg.now(), ttl: ttl}
+			counted := cfg.now()
+			h = hit{counters: counters, key: key, counted: counted, ttl: ttl, window: window, rtt: counted.Sub(sent)}
 		}
 
 		resetInSec := max(ceilSeconds(ttl), 1)
@@ -111,26 +117,30 @@ func (AtomicFixedWindow) New(cfg *Config) fiber.Handler {
 // errCreditLate is a credit that its counter cannot outlive: it is not given back.
 var errCreditLate = errors.New("limiter: the window ended before its hit was given back")
 
-// hit is a counted hit that a Skip option may give back: its counter has at most ttl left at counted.
+// hit is a counted hit that a Skip option may give back: its counter has at most ttl left at
+// counted, and rtt is how long the increment took.
 type hit struct {
 	counted  time.Time
 	counters fiber.IncrementStorage
 	key      string
 	ttl      time.Duration
+	window   time.Duration
+	rtt      time.Duration
 }
 
-// giveBack takes the hit off its counter and returns how many hits the counter then holds,
-// saturated to an int. The credit is bounded by the time the counter can have left at now, so
-// the Storage keeps it off a later window's counter, which has more, and it is abandoned once
-// the counter must have expired, as one that took about a window to arrive could reach the next.
-// 10ms and one per mille of the hit's age, up to 250ms, absorb clock drift between instance and Storage.
+// giveBack takes the hit off its counter and returns how many hits the counter then holds, saturated
+// to an int. The credit's bound is the time the counter can have left, so a later window's counter has more.
 func (h *hit) giveBack(ctx context.Context, now time.Time) (int, error) {
-	bound := h.counted.Add(h.ttl).Sub(now) + 10*time.Millisecond + min(now.Sub(h.counted)/1000, 250*time.Millisecond)
-	if bound <= 0 {
+	// 10ms and one per mille of the hit's age, up to 250ms, absorb clock drift between instance and Storage.
+	slack := 10*time.Millisecond + min(now.Sub(h.counted)/1000, 250*time.Millisecond)
+	bound := h.counted.Add(h.ttl).Sub(now) + slack
+	// A credit arriving about window-slack-rtt from now could meet the next window's counter with at most bound left.
+	wait := min(bound, h.window-2*slack-h.rtt)
+	if wait <= 0 {
 		return 0, errCreditLate
 	}
-	// Detached from the request's cancellation, which no goroutine then has to watch: the deadline bounds it.
-	creditCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), bound)
+	// Detached from the request's cancellation, which no goroutine then has to watch; it stops only a credit not yet sent.
+	creditCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), wait)
 	defer cancel()
 	count, _, err := h.counters.IncrementWithContext(creditCtx, h.key, -1, bound)
 	if err != nil {
