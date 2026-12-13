@@ -52,8 +52,7 @@ type BenchmarkConfig struct {
 //	}
 //
 // The request is prepared as App.Test prepares it and sent over a kept-alive in-memory
-// connection the app serves with App.ServeConn, so every iteration takes the whole
-// server path: fasthttp parses the request, the app routes it and runs its handlers,
+// connection the app's server serves, so every iteration takes the whole server path: fasthttp parses the request, the app routes it and runs its handlers,
 // and the response is written and read back. With BenchmarkConfig.HandlerOnly a copy
 // of the parsed request goes
 // straight to the app's handler on a reused request context instead, which leaves
@@ -71,9 +70,8 @@ type BenchmarkConfig struct {
 //     This reports fiber.ErrHandlerExited.
 //
 // A response that closes the connection, as every response does with DisableKeepalive,
-// makes the next iteration dial a new one on the timer, which App.ServeConn prepares the
-// app for again. Go's -timeout does not apply to benchmarks, so a handler that never
-// answers blocks the benchmark.
+// makes the next iteration dial a new one on the timer. Go's -timeout does not apply to
+// benchmarks, so a handler that never answers blocks the benchmark.
 func Benchmark(b *testing.B, app *fiber.App, req *http.Request, config ...BenchmarkConfig) *http.Response {
 	b.Helper()
 	cfg := BenchmarkConfig{}
@@ -121,9 +119,9 @@ type benchClient interface {
 }
 
 // benchRun is what one Benchmark call measures against: the request, dumped once
-// the way App.Test sends it, and either the app serving the in-memory connections its
-// clients dial, each one with App.ServeConn, or, with HandlerOnly, the app's handler
-// and the request parsed once.
+// the way App.Test sends it, and either the app's server serving the in-memory
+// connections its clients dial or, with HandlerOnly, the app's handler and the request
+// parsed once.
 type benchRun struct {
 	app      *fiber.App
 	req      *http.Request
@@ -162,8 +160,8 @@ func newBenchRun(app *fiber.App, req *http.Request, cfg BenchmarkConfig) (*bench
 		r.handler = app.Handler() // prepares the app as a server start does
 		return r, nil
 	}
-	// Builds the routes now, off the timer. App.ServeConn prepares the app again for each
-	// connection, which costs little once they are built.
+	// Prepares the app once, off the timer, as a server start does. fasthttp itself closes
+	// the connection after a request with both Content-Length and Transfer-Encoding.
 	app.Handler()
 	return r, nil
 }
@@ -206,7 +204,7 @@ func (r *benchRun) parseRequest() error {
 }
 
 // serve serves conn, the server end of a client's connection, until it is closed, and
-// closes conn.served once App.ServeConn has returned. It reports false once stop has begun.
+// closes conn.served once the server has let go of it. It reports false once stop has begun.
 func (r *benchRun) serve(conn *benchServedConn) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -228,7 +226,7 @@ func (r *benchRun) serve(conn *benchServedConn) bool {
 			}
 			close(conn.served)
 		}()
-		r.app.ServeConn(served) //nolint:errcheck // the client reads the outcome off the connection
+		r.app.Server().ServeConn(served) //nolint:errcheck // the client reads the outcome off the connection
 		returned = true
 	})
 	return true
@@ -247,8 +245,8 @@ func (r *benchRun) client() benchClient {
 		// Dialed now, so the first iteration does not pay for it. A dial that fails can
 		// only follow stop; the first do dials again and reports it.
 		if cc.dial() == nil {
-			// The server has read, once App.ServeConn has prepared the app, or let go of the
-			// connection, which the first iteration then reports: setup ends here, off the timer.
+			// The server has read, or let go of the connection, which the first iteration then
+			// reports: setup ends here, off the timer.
 			select {
 			case <-cc.server.reading:
 			case <-cc.server.served:
@@ -659,8 +657,8 @@ func (c *connClient) dial() error {
 // and tells when the server first reads and when it has let go of the connection.
 type benchServedConn struct {
 	net.Conn
-	reading chan struct{} // closed at the server's first read, once App.ServeConn has prepared the app
-	served  chan struct{} // closed once App.ServeConn has returned
+	reading chan struct{} // closed at the server's first read
+	served  chan struct{} // closed once the server has let go of the connection
 	read    atomic.Int64
 	first   sync.Once
 }

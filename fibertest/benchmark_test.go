@@ -307,14 +307,14 @@ func Test_Benchmark_Connections(t *testing.T) {
 	}
 }
 
-// Setting up a run over connections waits until the server serves its first connection,
-// so App.ServeConn has prepared the app, and hooked its server, before the timer starts.
+// Setting up a run over connections prepares the app and waits until the server serves its
+// first connection, so the first iteration pays for neither.
 func Test_Benchmark_ServesFirstConnectionAtSetup(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
 	app.Get("/", func(c fiber.Ctx) error { return c.SendString("ok") })
 	benchRunFor(t, app, apptest.Req(fiber.MethodGet, "/"), BenchmarkConfig{})
-	require.NotNil(t, app.Server().HeaderReceived, "the server is not hooked yet")
+	require.NotNil(t, app.Server().ConnState, "the app is not prepared yet") // New leaves it nil
 }
 
 // An iteration that dials a new connection waits until the server has let go of the last
