@@ -1,0 +1,19 @@
+# Redocly CLI configuration for the OpenAPI workflow (.github/workflows/openapi.yml). It lints the documents
+# the OpenAPI middleware generates for correctness only: no style rules, as a generated document follows what
+# the app declares.
+telemetry: off
+extends: []
+rules:
+  struct: error
+  no-unresolved-refs: error
+  operation-operationId-unique: error
+  operation-parameters-unique: error
+  path-parameters-defined: error
+  path-declaration-must-exist: error
+  path-not-include-query: error
+  no-identical-paths: error
+  no-ambiguous-paths: error
+  operation-2xx-response: error
+  no-invalid-media-type-examples: error
+  no-invalid-parameter-examples: error
+  no-invalid-schema-examples: error
