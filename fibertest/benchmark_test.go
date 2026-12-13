@@ -198,6 +198,14 @@ func Test_Benchmark_ReadsResponseAsTest(t *testing.T) {
 		{name: "server header", method: fiber.MethodGet, config: fiber.Config{ServerHeader: "example"}, handler: func(c fiber.Ctx) error {
 			return c.SendString("server=" + string(c.Response().Header.Server()))
 		}},
+		{name: "server header removed", method: fiber.MethodGet, config: fiber.Config{ServerHeader: "example"}, handler: func(c fiber.Ctx) error {
+			c.Response().Header.Del(fiber.HeaderServer)
+			return c.SendString("ok")
+		}},
+		{name: "own server header", method: fiber.MethodGet, config: fiber.Config{ServerHeader: "example"}, handler: func(c fiber.Ctx) error {
+			c.Set(fiber.HeaderServer, "own")
+			return c.SendString("ok")
+		}},
 		{name: "head", method: fiber.MethodHead, handler: ok},
 		{name: "early hints", method: fiber.MethodGet, handler: func(c fiber.Ctx) error {
 			if err := c.SendEarlyHints([]string{"</style.css>; rel=preload; as=style"}); err != nil {

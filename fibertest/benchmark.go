@@ -380,6 +380,11 @@ func (r *benchRun) response(c benchClient) (*http.Response, error) {
 	// A response read off the connection keeps the Content-Type it came with; a handler-only
 	// one gets the default only when the server would give it one.
 	resp.Header.SetNoDefaultContentType(r.handler == nil || r.app.Server().NoDefaultContentType)
+	// The server names a response the handler left without a Server header as it writes it,
+	// which a handler-only iteration does not.
+	if name := serverName(r.app.Server()); r.handler != nil && name != "" && len(resp.Header.Server()) == 0 {
+		resp.Header.SetServer(name)
+	}
 	// WriteTo dates every response, as only fasthttp's server can tell it not to, so the Date
 	// the response came with, or its lack of one, is put back where the server would not date it.
 	keepDate := r.handler == nil || r.app.Server().NoDefaultDate
@@ -458,8 +463,9 @@ func (*benchCtxConn) SetReadDeadline(time.Time) error { return nil }
 // SetWriteDeadline does nothing: no write on the connection waits.
 func (*benchCtxConn) SetWriteDeadline(time.Time) error { return nil }
 
-// serverName returns the Server header s gives each response before the handler runs,
-// as fasthttp names it: s.Name, or fasthttp's own name unless NoDefaultServerHeader.
+// serverName returns the Server header s gives each response before the handler runs, and
+// again as it writes one the handler left without it, as fasthttp names it: s.Name, or
+// fasthttp's own name unless NoDefaultServerHeader.
 func serverName(s *fasthttp.Server) string {
 	if s.Name == "" && !s.NoDefaultServerHeader {
 		return "fasthttp"
