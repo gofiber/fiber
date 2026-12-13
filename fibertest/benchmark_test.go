@@ -321,8 +321,29 @@ func Test_Benchmark_ServesFirstConnectionAtSetup(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
 	app.Get("/", func(c fiber.Ctx) error { return c.SendString("ok") })
-	benchRunFor(t, app, apptest.Req(fiber.MethodGet, "/"), BenchmarkConfig{})
+	_, c := benchRunFor(t, app, apptest.Req(fiber.MethodGet, "/"), BenchmarkConfig{})
 	require.NotNil(t, app.Server().ConnState, "the app is not prepared yet") // New leaves it nil
+	cc, ok := c.(*connClient)
+	require.True(t, ok)
+	select {
+	case <-cc.server.reading:
+	default:
+		require.Fail(t, "setup ended before the server read the connection")
+	}
+}
+
+// Setting up a run over connections also ends when the server lets go of the first
+// connection without reading it, as it does with one over its Concurrency, and the
+// first iteration reports it.
+func Test_Benchmark_SetupEndsWhenTheServerTurnsAway(t *testing.T) {
+	t.Parallel()
+	app := fiber.New(fiber.Config{Concurrency: 1})
+	app.Get("/", func(c fiber.Ctx) error { return c.SendString("ok") })
+	// The first client's connection takes the server's one place.
+	r, _ := benchRunFor(t, app, apptest.Req(fiber.MethodGet, "/"), BenchmarkConfig{})
+	var c benchClient
+	apptest.Bounded(t, 5*time.Second, "setup", func() { c = r.client() })
+	require.ErrorIs(t, c.do(), errBenchWrite)
 }
 
 // An iteration that dials a new connection waits until the server has let go of the last

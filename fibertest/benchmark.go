@@ -52,10 +52,10 @@ type BenchmarkConfig struct {
 //	}
 //
 // The request is prepared as App.Test prepares it and sent over a kept-alive in-memory
-// connection the app's server serves, so every iteration takes the whole server path: fasthttp parses the request, the app routes it and runs its handlers,
-// and the response is written and read back. With BenchmarkConfig.HandlerOnly a copy
-// of the parsed request goes
-// straight to the app's handler on a reused request context instead, which leaves
+// connection the app's server serves, so every iteration takes the whole server path:
+// fasthttp parses the request, the app routes it and runs its handlers, and the response
+// is written and read back. With BenchmarkConfig.HandlerOnly a copy of the parsed request
+// goes straight to the app's handler on a reused request context instead, which leaves
 // parsing and writing out. BenchmarkConfig.Parallel runs the iterations with
 // b.RunParallel. Setup and teardown stay off the timer, except that goroutines past
 // GOMAXPROCS, as b.SetParallelism starts, set up their own connection or context on it.
