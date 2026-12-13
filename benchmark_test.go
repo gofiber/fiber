@@ -652,6 +652,36 @@ func Test_App_Benchmark_TimedOutHandler(t *testing.T) {
 	}
 }
 
+func Test_App_Benchmark_TimedOutHandlerKeepsBodyStream(t *testing.T) {
+	t.Parallel()
+	var (
+		calls atomic.Int64
+		late  sync.WaitGroup
+		rest  []byte
+	)
+	release := make(chan struct{})
+	app := New(Config{StreamRequestBody: true})
+	app.Post("/", func(c Ctx) error {
+		if calls.Add(1) == 1 {
+			stream := c.Request().BodyStream()
+			if _, err := io.ReadFull(stream, make([]byte, 3)); err != nil {
+				return fmt.Errorf("read body stream: %w", err)
+			}
+			late.Go(func() {
+				<-release
+				rest, _ = io.ReadAll(stream) //nolint:errcheck // a bytes.Reader does not fail
+			})
+		}
+		c.RequestCtx().TimeoutError("timed out")
+		return nil
+	})
+	r, c := benchRunFor(t, app, httptest.NewRequest(MethodPost, "/", strings.NewReader("payload")), BenchmarkConfig{HandlerOnly: true})
+	require.Equal(t, StatusRequestTimeout, benchResponse(t, r, c, 2).StatusCode)
+	close(release)
+	late.Wait()
+	require.Equal(t, "load", string(rest), "the next iteration rewound the stream of the handler given up on")
+}
+
 // Both modes run an app's custom context.
 func Test_App_Benchmark_CustomCtx(t *testing.T) {
 	t.Parallel()

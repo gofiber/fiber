@@ -431,6 +431,9 @@ func (c *ctxClient) do() error {
 		next := new(fasthttp.RequestCtx)
 		timedOut.CopyTo(&next.Response)
 		c.ctx = next
+		if c.stream != nil {
+			c.stream = new(bytes.Reader) // the handler given up on may still read the old one
+		}
 	}
 	c.done = true
 	return nil
