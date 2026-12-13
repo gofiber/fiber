@@ -9,7 +9,6 @@ package fiber
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"encoding/xml"
@@ -18,7 +17,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/http/httputil"
 	"os"
 	"reflect"
 	"strings"
@@ -32,6 +30,7 @@ import (
 
 	"github.com/gofiber/fiber/v3/binder"
 	"github.com/gofiber/fiber/v3/internal/errorreplay"
+	"github.com/gofiber/fiber/v3/internal/memconn"
 	"github.com/gofiber/fiber/v3/internal/nilerror"
 	"github.com/gofiber/fiber/v3/internal/requesthold"
 	"github.com/gofiber/fiber/v3/log"
@@ -1683,50 +1682,16 @@ func (app *App) Test(req *http.Request, config ...TestConfig) (*http.Response, e
 		cfg = config[0]
 	}
 
-	// Add Content-Length if not provided with body
-	if req.Body != http.NoBody && req.Header.Get(HeaderContentLength) == "" {
-		// net/http reports a body it cannot size as -1, or as 0 with a body
-		if req.Body != nil && req.ContentLength <= 0 {
-			body, err := io.ReadAll(req.Body)
-			if closeErr := req.Body.Close(); err == nil {
-				err = closeErr
-			}
-			if err != nil {
-				return nil, fmt.Errorf("failed to read request body: %w", err)
-			}
-			req.Body = io.NopCloser(bytes.NewReader(body))
-			req.ContentLength = int64(len(body))
-		}
-		req.Header.Add(HeaderContentLength, utils.FormatInt(req.ContentLength))
-	}
-
-	// Ensure Host header is present in the dump (required by fasthttp)
-	if req.Host == "" {
-		if req.URL != nil && req.URL.Host != "" {
-			req.Host = req.URL.Host
-		} else {
-			req.Host = "localhost"
-		}
-	}
-
-	// Clear RequestURI so DumpRequest writes origin-form request line with
-	// Host header instead of absolute-form URI without Host header.
-	req.RequestURI = ""
-
-	// Dump raw http request
-	dump, err := httputil.DumpRequest(req, true)
+	dump, err := memconn.Dump(req)
 	if err != nil {
-		return nil, fmt.Errorf("failed to dump request: %w", err)
+		return nil, err
 	}
 
 	// Create test connection
 	conn := new(testConn)
 	var served net.Conn = conn
-	if req.TLS != nil {
-		// httptest.NewRequest sets TLS for an https target; serve such a request over TLS.
-		state := *req.TLS
-		state.HandshakeComplete = true // a request arrives only after the handshake, whatever a hand-built state says
-		served = &testTLSConn{testConn: conn, state: state}
+	if state := memconn.TLSState(req); state != nil {
+		served = &memconn.TLSConn{Conn: conn, State: *state}
 	}
 
 	// Write raw http request

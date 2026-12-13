@@ -32,6 +32,7 @@ Here's a quick overview of the changes in Fiber `v3`:
 - [🧠 Context](#-context)
 - [📎 Binding](#-binding)
 - [🔬 Extractors Package](#-extractors-package)
+- [🧪 Fibertest package](#-fibertest-package)
 - [🔄️ Redirect](#-redirect)
 - [🌎 Client package](#-client-package)
 - [🧰 Generic functions](#-generic-functions)
@@ -1285,6 +1286,23 @@ Middleware packages in Fiber v3 now use the shared extractors package instead of
 - **Consistency**: Standardized extraction behavior across all middleware
 - **Maintainability**: Single source of truth for extraction logic
 - **Security**: Unified security considerations and warnings
+
+## 🧪 Fibertest package
+
+Fiber v3 adds a `fibertest` package that measures a request through an app in a Go benchmark, as `net/http/httptest` helps test a `net/http` handler. It is a package of its own, so an app built with Fiber does not link Go's `testing` package.
+
+`fibertest.Benchmark(b, app, req)` sends the request over a kept-alive in-memory connection, which the app's server serves, or, with `BenchmarkConfig.HandlerOnly`, straight through the app's handler, and `BenchmarkConfig.Parallel` spreads the iterations over `b.RunParallel`. Unlike `app.Test`, which sets everything up again for every request, it sets up once and reuses the connection, so the numbers measure the app. See [Fibertest](./api/fibertest.md).
+
+```go
+func BenchmarkHello(b *testing.B) {
+    app := fiber.New()
+    app.Get("/hello", func(c fiber.Ctx) error {
+        return c.SendString("Hello, World!")
+    })
+
+    fibertest.Benchmark(b, app, httptest.NewRequest(fiber.MethodGet, "/hello", nil))
+}
+```
 
 ## 🔄 Redirect
 

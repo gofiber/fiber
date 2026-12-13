@@ -4249,6 +4249,24 @@ func Test_App_Test_ClosesAfterContentLengthWithTransferEncoding(t *testing.T) {
 	require.True(t, resp.Close, "Connection: close expected")
 }
 
+// Test serves each request on a connection with an address of its own: a handler that
+// changes it changes no address another request sees.
+func Test_App_Test_ConnectionOwnsItsAddress(t *testing.T) {
+	t.Parallel()
+	app := New()
+	app.Get("/", func(c Ctx) error {
+		addr, ok := c.RequestCtx().RemoteAddr().(*net.TCPAddr)
+		if !ok {
+			return c.SendString("not a TCP address")
+		}
+		port := addr.Port
+		addr.Port = 1
+		return c.SendString(strconv.Itoa(port))
+	})
+	require.Equal(t, "0", apptest.Body(t, apptest.Do(t, app, "/")))
+	require.Equal(t, "0", apptest.Body(t, apptest.Do(t, app, "/")), "the first request changed the address of the second")
+}
+
 // A client older than HTTP/1.1 that leaves must free the writer. The response is
 // written as it is produced, so the writer's Flush fails once the client is gone;
 // buffering it instead would hold the handler, and its connection slot, until the

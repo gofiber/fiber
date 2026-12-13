@@ -35,6 +35,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/headerlist"
 	"github.com/gofiber/fiber/v3/internal/mediatype"
+	"github.com/gofiber/fiber/v3/internal/memconn"
 	"github.com/gofiber/fiber/v3/log"
 
 	"github.com/valyala/fasthttp"
@@ -1037,10 +1038,22 @@ func hasHeaderField(raw []byte, name string) bool {
 var errTestConnClosed = errors.New("testConn is closed")
 
 type testConn struct {
+	addr     *net.TCPAddr // made on first use, see address
 	r        bytes.Buffer
 	w        bytes.Buffer
 	isClosed bool
 	sync.Mutex
+}
+
+// address returns the address both ends of the connection report. It is the
+// connection's own, so a handler that changes it changes no other connection's.
+func (c *testConn) address() net.Addr {
+	c.Lock()
+	defer c.Unlock()
+	if c.addr == nil {
+		c.addr = memconn.NewAddr()
+	}
+	return c.addr
 }
 
 // Read implements net.Conn by reading from the buffered input.
@@ -1072,10 +1085,10 @@ func (c *testConn) Close() error {
 }
 
 // LocalAddr implements net.Conn and returns a placeholder address.
-func (*testConn) LocalAddr() net.Addr { return &net.TCPAddr{Port: 0, Zone: "", IP: net.IPv4zero} }
+func (c *testConn) LocalAddr() net.Addr { return c.address() }
 
 // RemoteAddr implements net.Conn and returns a placeholder address.
-func (*testConn) RemoteAddr() net.Addr { return &net.TCPAddr{Port: 0, Zone: "", IP: net.IPv4zero} }
+func (c *testConn) RemoteAddr() net.Addr { return c.address() }
 
 // SetDeadline implements net.Conn but is a no-op for the in-memory connection.
 func (*testConn) SetDeadline(_ time.Time) error { return nil }
@@ -1085,23 +1098,6 @@ func (*testConn) SetReadDeadline(_ time.Time) error { return nil }
 
 // SetWriteDeadline implements net.Conn but is a no-op for the in-memory connection.
 func (*testConn) SetWriteDeadline(_ time.Time) error { return nil }
-
-// testTLSConn is the testConn Test serves a request with a TLS state on;
-// fasthttp detects TLS by its Handshake and ConnectionState methods.
-type testTLSConn struct {
-	*testConn
-	state tls.ConnectionState
-}
-
-// errTestTLSHandshake keeps fasthttp from passing the connection to a NextProto handler.
-var errTestTLSHandshake = errors.New("testTLSConn has no TLS handshake")
-
-// ConnectionState returns the TLS state of the request being served.
-func (c *testTLSConn) ConnectionState() tls.ConnectionState { return c.state }
-
-// Handshake fails, so fasthttp serves the dumped request even when the state names a
-// negotiated protocol such as h2.
-func (*testTLSConn) Handshake() error { return errTestTLSHandshake }
 
 func toStringImmutable(b []byte) string {
 	return string(b)
