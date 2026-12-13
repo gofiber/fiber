@@ -6443,14 +6443,27 @@ func Test_Ctx_Download(t *testing.T) {
 func Test_Ctx_Download_ErrorIsNoAttachment(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
+	file := filepath.Join(dir, "report.pdf")
+	require.NoError(t, os.WriteFile(file, []byte("%PDF"), 0o600))
 	app := New()
 	app.Get("/missing", func(c Ctx) error { return c.Download(filepath.Join(dir, "missing.pdf"), "report.pdf") })
 	app.Get("/directory", func(c Ctx) error { return c.Download(dir) })
+	app.Get("/file", func(c Ctx) error { return c.Download(file) })
 
-	for _, path := range []string{"/missing", "/directory"} {
-		resp := apptest.Expect(t, app, path, StatusNotFound)
-		require.Empty(t, resp.Header.Get(HeaderContentDisposition), path)
+	for _, tc := range []struct {
+		req    *http.Request
+		status int
+	}{
+		{req: apptest.Req(MethodGet, "/missing"), status: StatusNotFound},
+		{req: apptest.Req(MethodGet, "/directory"), status: StatusNotFound},
+		// The file server answers a failed precondition itself, and SendFile returns no error.
+		{req: apptest.Req(MethodGet, "/file", apptest.WithHeader(HeaderIfMatch, `"other"`)), status: StatusPreconditionFailed},
+	} {
+		resp := apptest.Expect(t, app, tc.req, tc.status)
+		require.Empty(t, resp.Header.Get(HeaderContentDisposition), tc.req.URL.Path)
 	}
+	resp := apptest.Expect(t, app, "/file", StatusOK)
+	require.Equal(t, `attachment; filename="report.pdf"`, resp.Header.Get(HeaderContentDisposition))
 }
 
 func Test_Ctx_SendEarlyHints(t *testing.T) {
