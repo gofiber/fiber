@@ -2585,6 +2585,29 @@ func Test_CacheInvalidExpiresStoredAsStale(t *testing.T) {
 	}
 }
 
+// An ExpirationGenerator overrides an Expires the cache cannot read, as it overrides a date in the past: the entry
+// lives as long as the generator says, and a hit reports the time it spent in the cache as its Age.
+func Test_CacheExpirationGeneratorOverridesInvalidExpires(t *testing.T) {
+	t.Parallel()
+	for _, expires := range []string{"0", "-1", "invalid-date", "Thu, 01 Jan 1970 00:00:00 GMT"} {
+		t.Run(expires, func(t *testing.T) {
+			t.Parallel()
+			clock := cacheTestCClock()
+			app, _ := cacheTestAOrigin(New(Config{
+				ExpirationGenerator: func(fiber.Ctx, *Config) time.Duration { return time.Hour },
+				clock:               clock.Now,
+			}), "body", fiber.HeaderExpires, expires)
+
+			cacheTestAExpectBody(t, app, "/", cacheMiss, "body1")
+			resp := cacheTestAExpectBody(t, app, "/", cacheHit, "body1")
+			require.Equal(t, "0", resp.Header.Get(fiber.HeaderAge))
+			clock.Add(10 * time.Minute)
+			resp = cacheTestAExpectBody(t, app, "/", cacheHit, "body1")
+			require.Equal(t, "600", resp.Header.Get(fiber.HeaderAge))
+		})
+	}
+}
+
 func Test_CacheStoreDoesNotAgeItsOwnResponse(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
