@@ -1656,6 +1656,8 @@ func New(config ...Config) fiber.Handler {
 		if cfg.ExpirationGenerator != nil {
 			expiration = cfg.ExpirationGenerator(c, &cfg)
 			expirationSource = expirationSourceGenerator
+			// The generator's lifetime replaces the one an unreadable Expires gave as well.
+			expiresParseError = false
 		}
 		e.forceRevalidate = expiresParseError
 		e.revalidate = mustRevalidate
