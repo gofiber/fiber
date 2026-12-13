@@ -162,7 +162,10 @@ func newBenchRun(app *fiber.App, req *http.Request, cfg BenchmarkConfig) (*bench
 		r.handler = app.Handler() // prepares the app as a server start does
 		return r, nil
 	}
-	return r, nil // App.ServeConn prepares the app for each connection
+	// Builds the routes now, off the timer. App.ServeConn prepares the app again for each
+	// connection, which costs little once they are built.
+	app.Handler()
+	return r, nil
 }
 
 // parseRequest reads the dumped request into the template every handler-only

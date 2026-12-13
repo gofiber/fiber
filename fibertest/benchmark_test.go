@@ -139,6 +139,29 @@ func Test_Benchmark_SeesRequestAsTest(t *testing.T) {
 	}
 }
 
+// A run prepares the app while it sets up, off the timer, in either mode: once it is
+// set up, the app has the automatic HEAD route of its GET route.
+func Test_Benchmark_PreparesAppAtSetup(t *testing.T) {
+	t.Parallel()
+	for _, mode := range benchModes {
+		t.Run(mode.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Get("/", func(c fiber.Ctx) error { return c.SendString("ok") })
+			r, err := newBenchRun(app, apptest.Req(fiber.MethodGet, "/"), mode.config)
+			require.NoError(t, err)
+			t.Cleanup(r.stop)
+			var heads int
+			for _, route := range app.GetRoutes() {
+				if route.Method == fiber.MethodHead && route.Path == "/" {
+					heads++
+				}
+			}
+			require.Equal(t, 1, heads, "the app is not prepared")
+		})
+	}
+}
+
 // A request header the app's read buffer holds reaches the handler in either mode, as
 // through Test, also when it is larger than a default bufio.Reader.
 func Test_Benchmark_LargeRequestHeader(t *testing.T) {
