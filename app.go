@@ -1698,9 +1698,7 @@ func (app *App) Test(req *http.Request, config ...TestConfig) (*http.Response, e
 	if _, err = conn.r.Write(dump); err != nil {
 		return nil, fmt.Errorf("failed to write: %w", err)
 	}
-	// prepare the server for the start
-	app.startupProcess()
-	app.hookServer()
+	app.prepareServe()
 
 	// Serve conn to server
 	channel := make(chan error, 1)
@@ -1777,6 +1775,24 @@ func (app *App) Test(req *http.Request, config ...TestConfig) (*http.Response, e
 	}
 
 	return res, nil
+}
+
+// ServeConn serves the HTTP requests that arrive on conn as the app serves each
+// connection of a listener, and returns once the connection ends, with the error that
+// ended it, if any. It prepares the app as Test does, building its routes and hooking
+// its server, but runs neither the OnListen hooks nor the startup message, so a
+// connection from anywhere, such as one end of a net.Pipe, can be served without a
+// listener.
+func (app *App) ServeConn(conn net.Conn) error {
+	app.prepareServe()
+	return app.server.ServeConn(conn)
+}
+
+// prepareServe gets the app ready to serve a connection as a server start does: it
+// builds the routes and hooks the server. Test and ServeConn call it.
+func (app *App) prepareServe() {
+	app.startupProcess()
+	app.hookServer()
 }
 
 type disableLogger struct{}
