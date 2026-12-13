@@ -1635,11 +1635,12 @@ func (r *DefaultRes) SendFile(file string, config ...SendFile) error {
 		r.Attachment()
 	}
 
-	// A 412 or a 416 answers the If-Match, the If-Unmodified-Since or the Range of this request, which no cache keys
-	// on. Under the freshness set for the file, a shared cache would keep the refusal for every client that asks for
-	// the file: what was set before the call is withheld here, and what the handler sets once the call returned, which
-	// it does without an error, by the request handler.
-	if finalStatus == StatusPreconditionFailed || finalStatus == StatusRequestedRangeNotSatisfiable {
+	// A 412 or a 416 the file server answered refuses the If-Match, the If-Unmodified-Since or the Range of this
+	// request, which no cache keys on. Under the freshness set for the file, a shared cache would keep the refusal for
+	// every client that asks for the file: what was set before the call is withheld here, and what the handler sets
+	// once the call returned, which it does without an error, by the request handler. A 412 or 416 the handler set
+	// before the call, which the file server answered 200, is the handler's own answer and keeps its fields.
+	if fsStatus == StatusPreconditionFailed || fsStatus == StatusRequestedRangeNotSatisfiable {
 		freshness.Refuse(r.c.fasthttp)
 	}
 

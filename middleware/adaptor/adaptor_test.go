@@ -564,6 +564,39 @@ func Test_FiberHandler(t *testing.T) {
 // version reaches the fiber ctx, so protocol-dependent behavior (e.g. the
 // RFC 9110 rule against sending 1xx responses to HTTP/1.0 clients) sees the
 // real version instead of fasthttp's HTTP/1.1 default.
+// Test_FiberHandler_RefusalWithholdsFreshness pins that a 412 or a 416 SendFile answered behind FiberHandler goes out
+// without the freshness the handler set once SendFile returned, as on Fiber's own server, while the file keeps it.
+func Test_FiberHandler_RefusalWithholdsFreshness(t *testing.T) {
+	t.Parallel()
+	file := filepath.Join(t.TempDir(), "app.js")
+	require.NoError(t, os.WriteFile(file, []byte("console.log(1)"), 0o600))
+	handler := FiberHandlerFunc(func(c fiber.Ctx) error {
+		if err := c.SendFile(file, fiber.SendFile{ByteRange: true}); err != nil {
+			return err
+		}
+		c.Set(fiber.HeaderCacheControl, "public, max-age=60")
+		return nil
+	})
+
+	for _, tc := range []struct {
+		field, value, cacheControl string
+		status                     int
+	}{
+		{status: fiber.StatusOK, cacheControl: "public, max-age=60"},
+		{field: fiber.HeaderIfMatch, value: `"other"`, status: fiber.StatusPreconditionFailed},
+		{field: fiber.HeaderRange, value: "bytes=999-", status: fiber.StatusRequestedRangeNotSatisfiable},
+	} {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(fiber.MethodGet, "/app.js", http.NoBody)
+		if tc.field != "" {
+			r.Header.Set(tc.field, tc.value)
+		}
+		handler(w, r)
+		require.Equal(t, tc.status, w.Code, tc.field)
+		require.Equal(t, tc.cacheControl, w.Header().Get(fiber.HeaderCacheControl), tc.field)
+	}
+}
+
 func Test_FiberHandler_ProtocolPropagation(t *testing.T) {
 	t.Parallel()
 	handler := FiberHandlerFunc(func(c fiber.Ctx) error { return c.SendString(c.Protocol()) })

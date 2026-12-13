@@ -32,10 +32,12 @@ const (
 	accelOff = "0"
 )
 
-// verdict is what one field name on the response says, over all of its lines.
-type verdict struct {
-	name string
-	keep bool
+// field is what Withhold gathers of one field name on the response, over all of its lines.
+type field struct {
+	name       string // as first stored, copied: the names are read again once lines have been removed
+	joined     []byte // the lines of a field of directives, joined as RFC 9110 Section 5.3 joins them
+	directives bool   // a field of cache directives, judged once all of its lines are joined
+	keep       bool   // for any other field: every line so far keeps the response from caches
 }
 
 // refusedKey is the user value under which Refuse records that the response on a request was refused here.
@@ -67,20 +69,14 @@ func Finish(ctx *fasthttp.RequestCtx) {
 // its refusal.
 //
 // Each name is judged by itself, since a cache reads the field written for it in place of Cache-Control (RFC 9213
-// Section 2.2), and over all of its lines and spellings, which are one list (RFC 9110 Section 5.3).
+// Section 2.2), and over all of its lines and spellings, which are one list (RFC 9110 Section 5.3): a field of
+// directives is judged on its lines joined, so that a quoted string a line leaves open goes on into the next.
 func Withhold(h *fasthttp.ResponseHeader) {
-	var fields []verdict
+	var fields []field
 	for k, v := range h.All() {
 		name := utils.UnsafeString(k)
 		directives := isDirectives(name)
-		keep := false
-		switch {
-		case directives:
-			keep = restricts(v)
-		case utils.EqualFold(name, fasthttp.HeaderExpires):
-		case utils.EqualFold(name, accelExpires):
-			keep = string(headerlist.TrimOWS(v)) == accelOff
-		default:
+		if !directives && !utils.EqualFold(name, fasthttp.HeaderExpires) && !utils.EqualFold(name, accelExpires) {
 			continue
 		}
 
@@ -88,22 +84,30 @@ func Withhold(h *fasthttp.ResponseHeader) {
 		for i < len(fields) && !utils.EqualFold(fields[i].name, name) {
 			i++
 		}
+		if i == len(fields) {
+			fields = append(fields, field{name: string(k), directives: directives, keep: true})
+		}
+		f := &fields[i]
 		switch {
-		case i == len(fields):
-			// Copied: the names are read again once lines have been removed.
-			fields = append(fields, verdict{name: string(k), keep: keep})
 		case directives:
-			// One line that restricts does so for the whole list.
-			fields[i].keep = fields[i].keep || keep
-		default:
-			fields[i].keep = fields[i].keep && keep
+			// Every line comes after a comma, as a line after the first does when lines are joined; the empty
+			// element the first one leaves names no directive.
+			f.joined = append(append(f.joined, ','), v...)
+		case utils.EqualFold(name, accelExpires):
+			f.keep = f.keep && string(headerlist.TrimOWS(v)) == accelOff
+		default: // Expires
+			f.keep = false
 		}
 	}
 
 	var withheld []string
-	for _, field := range fields {
-		if !field.keep {
-			withheld = append(withheld, field.name)
+	for i := range fields {
+		f := &fields[i]
+		if f.directives {
+			f.keep = restricts(f.joined)
+		}
+		if !f.keep {
+			withheld = append(withheld, f.name)
 		}
 	}
 	if len(withheld) > 0 {
@@ -119,7 +123,7 @@ func isDirectives(name string) bool {
 		(len(name) > len(targetedSuffix) && utils.EqualFold(name[len(name)-len(targetedSuffix):], targetedSuffix))
 }
 
-// restricts reports whether directives, one line of such a field, holds a "no-store" or a "private" without an
+// restricts reports whether directives, the lines of such a field joined, holds a "no-store" or a "private" without an
 // argument. A "private" that names fields keeps only those out of a shared cache, which may store the rest of the
 // response (RFC 9111 Section 5.2.2.7).
 func restricts(directives []byte) bool {

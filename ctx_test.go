@@ -7484,6 +7484,29 @@ func Test_SendFile_RefusalWithholdsFreshness(t *testing.T) {
 	}
 }
 
+// Test_SendFile_StatusSetBeforeKeepsItsHeaders pins that a 412 or a 416 the handler set before SendFile, for a page
+// sent as the body of its own refusal, keeps the cache directives the handler gave it: the file server refused nothing.
+func Test_SendFile_StatusSetBeforeKeepsItsHeaders(t *testing.T) {
+	t.Parallel()
+	fixture := byteRangeFixture(t)
+	for _, status := range []int{StatusPreconditionFailed, StatusRequestedRangeNotSatisfiable} {
+		app := New()
+		app.Get("/", func(c Ctx) error {
+			c.Set(HeaderCacheControl, "public, max-age=60")
+			return c.Status(status).SendFile(fixture, SendFile{ByteRange: true})
+		})
+
+		for _, req := range []*http.Request{
+			apptest.Req(MethodGet, "/"),
+			apptest.Req(MethodGet, "/", apptest.WithHeader(HeaderIfMatch, `"other"`)),
+			apptest.Req(MethodGet, "/", apptest.WithHeader(HeaderRange, "bytes=999-")),
+		} {
+			resp := apptest.ExpectBody(t, app, req, status, byteRangeContent)
+			require.Equal(t, "public, max-age=60", resp.Header.Get(HeaderCacheControl), status)
+		}
+	}
+}
+
 // Test_App_RefusalOfAHandlerKeepsItsHeaders pins that a 412 or a 416 a handler answers itself goes out as the
 // handler wrote it: only the refusals of SendFile, the static middleware and the etag middleware lose their
 // freshness. The proxy middleware relays such a response, and a proxy passes the cache directives of an upstream on

@@ -42,6 +42,8 @@ func Test_Withhold(t *testing.T) {
 			kept: []string{"Cache-Control", "max-age=60", "Cache-Control", "private"},
 		},
 		{name: "two lines of freshness", fields: []string{"Cache-Control", "public", "Cache-Control", "max-age=60"}},
+		// The lines combine into `ext="a, private, b", max-age=60`, where private is inside the quoted string.
+		{name: "a quoted string across two lines", fields: []string{"Cache-Control", `ext="a`, "Cache-Control", `private, b", max-age=60`}},
 		{name: "a name as the handler spelled it", asSent: true, fields: []string{"cache-control", "public, max-age=60"}},
 		{
 			name: "private under two spellings", asSent: true,
