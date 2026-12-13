@@ -604,9 +604,12 @@ func (r *DefaultRes) Download(file string, filename ...string) error {
 	fname = sanitizeFilename(fname)
 	fname = fallbackFilenameIfInvalid(fname)
 	r.setCanonical(HeaderContentDisposition, contentDispositionAttachment(fname))
+	status := r.c.fasthttp.Response.StatusCode()
 	err := r.SendFile(file)
-	// Only a served file is an attachment, as with SendFile's Download setting: a 412 comes back without an error.
-	if status := r.c.fasthttp.Response.StatusCode(); err != nil || status < StatusOK || status >= StatusMultipleChoices {
+	// Only a served file is an attachment. A status set before the call goes out with the file,
+	// one the file server chose instead (304, 412) carries none and comes back without an error.
+	if final := r.c.fasthttp.Response.StatusCode(); err != nil ||
+		(final != status && (final < StatusOK || final >= StatusMultipleChoices)) {
 		r.Del(HeaderContentDisposition)
 	}
 	return err

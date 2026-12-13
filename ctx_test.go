@@ -6438,8 +6438,8 @@ func Test_Ctx_Download(t *testing.T) {
 	require.Contains(t, header, `filename*=UTF-8''%D1%84%D0%B0%D0%B9%D0%BB.txt`)
 }
 
-// Only a served file is an attachment, as with SendFile's Download setting: the
-// error page for a file Download cannot serve must not be saved under its name.
+// Only a served file is an attachment: the error page for a file Download
+// cannot serve must not be saved under its name.
 func Test_Ctx_Download_ErrorIsNoAttachment(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
@@ -6449,6 +6449,7 @@ func Test_Ctx_Download_ErrorIsNoAttachment(t *testing.T) {
 	app.Get("/missing", func(c Ctx) error { return c.Download(filepath.Join(dir, "missing.pdf"), "report.pdf") })
 	app.Get("/directory", func(c Ctx) error { return c.Download(dir) })
 	app.Get("/file", func(c Ctx) error { return c.Download(file) })
+	app.Get("/teapot", func(c Ctx) error { return c.Status(StatusTeapot).Download(file) })
 
 	for _, tc := range []struct {
 		req    *http.Request
@@ -6463,6 +6464,11 @@ func Test_Ctx_Download_ErrorIsNoAttachment(t *testing.T) {
 		require.Empty(t, resp.Header.Get(HeaderContentDisposition), tc.req.URL.Path)
 	}
 	resp := apptest.Expect(t, app, "/file", StatusOK)
+	require.Equal(t, `attachment; filename="report.pdf"`, resp.Header.Get(HeaderContentDisposition))
+
+	// A status the handler set goes out with the file, which stays an attachment.
+	resp = apptest.Expect(t, app, "/teapot", StatusTeapot)
+	require.Equal(t, "%PDF", apptest.Body(t, resp))
 	require.Equal(t, `attachment; filename="report.pdf"`, resp.Header.Get(HeaderContentDisposition))
 }
 
