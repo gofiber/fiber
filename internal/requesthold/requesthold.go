@@ -141,18 +141,32 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 }
 
 // watchedWriter is the writer a handler adapted by NewFastHTTPHandler is given: fasthttpadaptor's, which it records a
-// hijack of. It has the optional methods of fasthttpadaptor's writer, and no Unwrap, so that the handler takes the
-// connection over through its Hijack, whether it asserts http.Hijacker or asks http.ResponseController.
+// hijack and a flush of. It has the optional methods of fasthttpadaptor's writer, and no Unwrap, so that the handler
+// takes the connection over through its Hijack, whether it asserts http.Hijacker or asks http.ResponseController.
 type watchedWriter struct {
 	http.ResponseWriter
-	hijacked atomic.Bool // the handler took the connection over; read on its goroutine once it panicked
+	hijacked atomic.Bool // the handler took the connection over
+	streamed atomic.Bool // the handler flushed before it took the connection over, so its response is a stream
 }
 
-// Flush flushes as fasthttpadaptor's writer does.
+// tookOver reports whether the handler took the connection over before its response became a stream, which is when
+// fasthttpadaptor reads the RequestCtx for its panic with nothing to keep the server from having reused it. It is read
+// on the handler's goroutine.
+func (w *watchedWriter) tookOver() bool {
+	return w.hijacked.Load() && !w.streamed.Load()
+}
+
+// Flush flushes as fasthttpadaptor's writer does, which streams the response from the first flush on unless the
+// handler took the connection over.
 func (w *watchedWriter) Flush() {
-	if flusher, ok := w.ResponseWriter.(http.Flusher); ok {
-		flusher.Flush()
+	flusher, ok := w.ResponseWriter.(http.Flusher)
+	if !ok {
+		return
 	}
+	if !w.hijacked.Load() {
+		w.streamed.Store(true)
+	}
+	flusher.Flush()
 }
 
 // Hijack hands the connection over as fasthttpadaptor's writer does, and records that it did. A hijack that fails

@@ -1,6 +1,7 @@
 package requesthold
 
 import (
+	"io"
 	"net"
 	"net/http"
 	"sync/atomic"
@@ -132,4 +133,37 @@ func Test_NewFastHTTPHandler_HijackedHandlerPanics(t *testing.T) {
 	ctx.ResetUserValues()
 	require.Never(t, func() bool { return logged.Load() > 0 }, 100*time.Millisecond, time.Millisecond,
 		"fasthttpadaptor logged the panic through the RequestCtx the hold no longer kept")
+}
+
+// Test_NewFastHTTPHandler_FlushedThenHijackedHandlerPanics pins that a handler that flushed before it hijacked the
+// connection has its stream cut when it panics, as one that only flushed has. fasthttpadaptor streams its response from
+// the flush on, and reads the RequestCtx for the panic only while the server has not closed that stream.
+func Test_NewFastHTTPHandler_FlushedThenHijackedHandlerPanics(t *testing.T) {
+	t.Parallel()
+	server, client := net.Pipe()
+	t.Cleanup(func() { require.NoError(t, client.Close()) })
+	ctx := new(fasthttp.RequestCtx)
+	ctx.Init2(server, loggertest.PrintfFunc(func(string, ...any) {}), false)
+	ctx.Request.SetRequestURI("/")
+	ctx.Request.Header.SetHost("example.com")
+
+	hijacked := make(chan error, 1)
+	NewFastHTTPHandler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, err := w.Write([]byte("first"))
+		rc := http.NewResponseController(w)
+		if err == nil {
+			err = rc.Flush()
+		}
+		if err == nil {
+			_, _, err = rc.Hijack()
+		}
+		hijacked <- err
+		panic("after the flush and the hijack")
+	}))(ctx)
+	require.True(t, ctx.Response.IsBodyStream())
+	require.NoError(t, apptest.Recv(t, hijacked, 10*time.Second, "the handler did not flush and hijack"))
+
+	body, err := io.ReadAll(ctx.Response.BodyStream())
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF, "the stream ended as a whole response")
+	require.Equal(t, "first", string(body))
 }

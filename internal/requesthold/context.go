@@ -171,13 +171,13 @@ func (e *panicError) Stack() []byte {
 // recordPanic, given what recover returned on the handler's goroutine, logs the handler's panic with its stack, as
 // net/http's server does. A panic with http.ErrAbortHandler aborts the exchange, as under net/http, and is not logged.
 //
-// The panic of a handler that hijacked the connection ends here, as net/http's server ends it: the connection is the
-// handler's, and the goroutine that ran the adaptor has returned. fasthttpadaptor would log it through the RequestCtx
-// once the hold has let go of that, when the server may already have reset it and read the next request of another
-// connection into it, which then skipped parsing its target and was routed as "/".
+// The panic of a handler that hijacked the connection before it flushed ends here, as net/http's server ends it: the
+// connection is the handler's, and the goroutine that ran the adaptor has returned. fasthttpadaptor would log it through
+// the RequestCtx once the hold has let go of that, when the server may already have reset it and read the next request
+// of another connection into it, which then skipped parsing its target and was routed as "/".
 //
-// Any other panic is recorded and panicked again. fasthttpadaptor then cuts the stream of a handler that flushed, and
-// logs the panic only while the server has not closed that stream. It takes the panic of one that did not to the
+// Any other panic is recorded and panicked again. fasthttpadaptor then cuts the stream of a handler that flushed,
+// whether or not it hijacked after, and logs the panic only while the server has not closed that stream. It takes the panic of one that did not to the
 // goroutine that ran the adaptor, which still waits for the handler, where contain answers for it. Either way the
 // RequestCtx is still the request's when fasthttpadaptor reads it.
 func (c *Context) recordPanic(rec any) {
@@ -190,7 +190,7 @@ func (c *Context) recordPanic(rec any) {
 		stack = debug.Stack()
 		log.Errorw("panic recovered in net/http handler", "panic", rec, "stack", string(stack))
 	}
-	if c.writer.hijacked.Load() {
+	if c.writer.tookOver() {
 		return
 	}
 	if !abort {
