@@ -3,7 +3,6 @@ package memory
 import (
 	"context"
 	"math"
-	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -484,109 +483,4 @@ func Test_Storage_Memory_MaxExpirationDoesNotWrap(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []byte("v"), got)
 	require.Equal(t, uint32(math.MaxUint32), expiryOf(store, "max"))
-}
-
-func Test_Storage_Memory_Increment(t *testing.T) {
-	t.Parallel()
-	store := New()
-	t.Cleanup(func() { require.NoError(t, store.Close()) })
-	ctx := context.Background()
-
-	count, ttl, err := store.IncrementWithContext(ctx, "n", -1, time.Minute)
-	require.NoError(t, err)
-	require.Zero(t, count, "a negative delta starts no counter")
-	require.Zero(t, ttl)
-	requireKeys(t, store, 0)
-
-	count, ttl, err = store.IncrementWithContext(ctx, "n", 2, 1500*time.Millisecond)
-	require.NoError(t, err)
-	require.Equal(t, int64(2), count)
-	require.LessOrEqual(t, ttl, 2*time.Second, "the expiry rounds up to whole seconds")
-
-	count, ttl, err = store.IncrementWithContext(ctx, "n", -1, time.Hour)
-	require.NoError(t, err)
-	require.Equal(t, int64(1), count)
-	require.LessOrEqual(t, ttl, 2*time.Second, "a live counter keeps its expiry")
-	got, err := store.Get("n")
-	require.NoError(t, err)
-	require.Equal(t, []byte("1"), got)
-
-	require.NoError(t, store.Set("v", []byte("not a counter"), 0))
-	count, _, err = store.IncrementWithContext(ctx, "v", 1, time.Minute)
-	require.NoError(t, err)
-	require.Equal(t, int64(1), count, "a value without an expiry is no counter and is replaced")
-
-	_, _, err = store.IncrementWithContext(ctx, "max", math.MaxInt64, time.Minute)
-	require.NoError(t, err)
-	_, _, err = store.IncrementWithContext(ctx, "max", 1, time.Minute)
-	require.ErrorIs(t, err, errCounterOverflow)
-	got, err = store.Get("max")
-	require.NoError(t, err)
-	require.Equal(t, []byte(strconv.FormatInt(math.MaxInt64, 10)), got, "an overflow leaves the count")
-
-	canceled, cancel := context.WithCancel(ctx)
-	cancel()
-	_, _, err = store.IncrementWithContext(canceled, "n", 1, time.Minute)
-	require.ErrorIs(t, err, context.Canceled)
-}
-
-func Test_Storage_Memory_Increment_Expires(t *testing.T) {
-	t.Parallel()
-	store := New()
-	t.Cleanup(func() { require.NoError(t, store.Close()) })
-	ctx := context.Background()
-	for range 3 {
-		_, _, err := store.IncrementWithContext(ctx, "n", 1, time.Second)
-		require.NoError(t, err)
-	}
-	clocktest.SleepPast(t, time.Second)
-	count, ttl, err := store.IncrementWithContext(ctx, "n", 1, time.Second)
-	require.NoError(t, err)
-	require.Equal(t, int64(1), count, "an expired counter starts over")
-	require.LessOrEqual(t, ttl, time.Second)
-}
-
-// The ttl never outlives the counter: a limiter gives a hit back only within it.
-func Test_Storage_Memory_Increment_TTLNotOverstated(t *testing.T) {
-	t.Parallel()
-	store := New()
-	t.Cleanup(func() { require.NoError(t, store.Close()) })
-	ctx := context.Background()
-	for ts := utils.Timestamp(); utils.Timestamp() == ts; {
-		time.Sleep(time.Millisecond)
-	}
-	time.Sleep(600 * time.Millisecond) // a counter started late in a second lives less than its whole seconds
-	start := time.Now()
-	_, ttl, err := store.IncrementWithContext(ctx, "n", 1, time.Second)
-	require.NoError(t, err)
-	for end := start.Add(ttl); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
-		count, _, err := store.IncrementWithContext(ctx, "n", 0, time.Second)
-		require.NoError(t, err)
-		if time.Now().Before(end) { // a pause past end may meet the expired counter
-			require.Equal(t, int64(1), count, "the counter ended %v after start, within its ttl %v", time.Since(start), ttl)
-		}
-	}
-}
-
-func Test_Storage_Memory_Increment_Concurrent(t *testing.T) {
-	t.Parallel()
-	const workers, perWorker = 16, 100
-	store := New()
-	t.Cleanup(func() { require.NoError(t, store.Close()) })
-	var wg sync.WaitGroup
-	for range workers {
-		wg.Go(func() {
-			for range perWorker {
-				_, _, err := store.IncrementWithContext(context.Background(), "n", 1, time.Minute)
-				if err != nil {
-					t.Error(err)
-					return
-				}
-			}
-		})
-	}
-	wg.Wait()
-	got, err := store.Get("n")
-	require.NoError(t, err)
-	require.Equal(t, []byte("1600"), got)
 }

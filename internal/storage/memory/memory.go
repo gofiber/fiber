@@ -4,10 +4,8 @@ package memory
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"math"
-	"strconv"
 	"sync"
 	"time"
 
@@ -239,46 +237,6 @@ func (s *Storage) Keys() ([][]byte, error) {
 	}
 
 	return keys, nil
-}
-
-// errCounterOverflow leaves the count as it was, as Redis's INCRBY does.
-var errCounterOverflow = errors.New("memory storage: increment overflows the counter")
-
-// IncrementWithContext atomically adds delta to the counter under key, the
-// optional fiber.IncrementStorage capability: a key without a live counter
-// starts one at delta that expires after exp, unless delta is below 1, and the
-// expiry of a live counter never changes. Counters expire by whole seconds, as
-// every entry does.
-func (s *Storage) IncrementWithContext(ctx context.Context, key string, delta int64, exp time.Duration) (int64, time.Duration, error) {
-	if err := wrapContextError(ctx, "increment"); err != nil {
-		return 0, 0, err
-	}
-	s.mux.Lock()
-	defer s.mux.Unlock()
-	now := utils.Timestamp()
-	if v, ok := s.db[key]; ok && v.expiry > now {
-		if count, err := strconv.ParseInt(utils.UnsafeString(v.data), 10, 64); err == nil {
-			if (delta > 0 && count > math.MaxInt64-delta) || (delta < 0 && count < math.MinInt64-delta) {
-				return 0, 0, errCounterOverflow
-			}
-			count += delta
-			// A string key is stored anew on assignment, so it is copied as Set copies it.
-			s.db[utils.CopyString(key)] = Entry{data: strconv.AppendInt(nil, count, 10), expiry: v.expiry}
-			return count, timeLeft(v.expiry), nil
-		}
-	}
-	if delta < 1 {
-		return 0, 0, nil
-	}
-	expiry := absoluteExpiry(exp)
-	s.db[utils.CopyString(key)] = Entry{data: strconv.AppendInt(nil, delta, 10), expiry: expiry}
-	return delta, timeLeft(expiry), nil
-}
-
-// timeLeft is the wall-clock time until expiry. The cached timestamp an entry expires by lags the wall
-// clock, so the counter lives at least that long, as fiber.IncrementStorage requires of the ttl.
-func timeLeft(expiry uint32) time.Duration {
-	return max(time.Until(time.Unix(int64(expiry), 0)), 0)
 }
 
 func wrapContextError(ctx context.Context, op string) error {
