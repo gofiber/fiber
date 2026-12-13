@@ -205,6 +205,11 @@ func (m *Memory) Get(key string) ([]byte, error) { return m.GetWithContext(conte
 func (m *Memory) SetWithContext(ctx context.Context, key string, val []byte, exp time.Duration) error {
 	m.Mu.Lock()
 	defer m.Mu.Unlock()
+	return m.store(ctx, key, val, exp)
+}
+
+// store is SetWithContext with Mu held.
+func (m *Memory) store(ctx context.Context, key string, val []byte, exp time.Duration) error {
 	if err := m.begin(ctx, &Call{Op: OpSet, Key: key, Value: bytes.Clone(val), TTL: exp}); err != nil {
 		return err
 	}
@@ -274,12 +279,12 @@ func NewCounters(now func() time.Time) *Counters {
 
 // SetWithContext stores val as Memory does. The value is no counter, so the next increment replaces it.
 func (c *Counters) SetWithContext(ctx context.Context, key string, val []byte, exp time.Duration) error {
-	if err := c.Memory.SetWithContext(ctx, key, val, exp); err != nil {
+	c.Mu.Lock()
+	defer c.Mu.Unlock()
+	if err := c.store(ctx, key, val, exp); err != nil {
 		return err
 	}
-	c.Mu.Lock()
 	delete(c.expires, key)
-	c.Mu.Unlock()
 	return nil
 }
 
