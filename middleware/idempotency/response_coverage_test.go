@@ -33,9 +33,10 @@ func (w *errBudgetWriter) Write(p []byte) (int, error) {
 
 func populatedResponse() response {
 	return response{
-		Headers:    map[string][]string{"Content-Type": {"application/json"}, "X-Multi": {"a", "b", "c"}},
-		Body:       []byte("hello world"),
-		StatusCode: 200,
+		Headers:     map[string][]string{"Content-Type": {"application/json"}, "X-Multi": {"a", "b", "c"}},
+		Body:        []byte("hello world"),
+		Fingerprint: bytes.Repeat([]byte{0xab}, 32),
+		StatusCode:  200,
 	}
 }
 
@@ -56,6 +57,7 @@ func Test_response_MarshalUnmarshal_Populated(t *testing.T) {
 	require.Empty(t, left)
 	require.Equal(t, v.Headers, out.Headers)
 	require.Equal(t, v.Body, out.Body)
+	require.Equal(t, v.Fingerprint, out.Fingerprint)
 	require.Equal(t, v.StatusCode, out.StatusCode)
 }
 
@@ -75,6 +77,7 @@ func Test_response_EncodeDecode_Populated(t *testing.T) {
 
 	require.Equal(t, v.Headers, out.Headers)
 	require.Equal(t, v.Body, out.Body)
+	require.Equal(t, v.Fingerprint, out.Fingerprint)
 	require.Equal(t, v.StatusCode, out.StatusCode)
 }
 
@@ -172,5 +175,28 @@ func Test_response_EncodeMsg_WriterErrors(t *testing.T) {
 			encErr = w.Flush()
 		}
 		require.Error(t, encErr, "expected writer failure for budget %d", budget)
+	}
+}
+
+// Test_response_OmitsEmptyFingerprint pins that a response stored without a fingerprint is encoded as before the
+// field existed, with three fields and no fp, and one stored with it carries the field.
+func Test_response_OmitsEmptyFingerprint(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name        string
+		fingerprint []byte
+		fields      uint32
+	}{
+		{name: "without fingerprint", fields: 3},
+		{name: "with fingerprint", fingerprint: bytes.Repeat([]byte{0xab}, 32), fields: 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			bts, err := (&response{Body: []byte("ok"), StatusCode: 200, Fingerprint: tc.fingerprint}).MarshalMsg(nil)
+			require.NoError(t, err)
+			fields, _, err := msgp.ReadMapHeaderBytes(bts)
+			require.NoError(t, err)
+			require.Equal(t, tc.fields, fields)
+		})
 	}
 }

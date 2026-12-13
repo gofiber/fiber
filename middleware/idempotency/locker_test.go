@@ -12,6 +12,30 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// Test_ConflictLock pins that ConflictLock refuses a key another holder has, per key and at once, and takes
+// it again once it is unlocked.
+func Test_ConflictLock(t *testing.T) {
+	t.Parallel()
+	l := idempotency.NewConflictLock()
+	require.NoError(t, l.Lock("a"))
+	require.ErrorIs(t, l.Lock("a"), idempotency.ErrRequestInProgress)
+	require.NoError(t, l.Lock("b"), "the lock is per key")
+	require.NoError(t, l.Unlock("a"))
+	require.NoError(t, l.Lock("a"))
+	require.NoError(t, l.Unlock("a"))
+	require.NoError(t, l.Unlock("b"))
+	require.NoError(t, l.Unlock("missing"))
+
+	t.Run("zero value", func(t *testing.T) {
+		t.Parallel()
+		var l idempotency.ConflictLock
+		require.NoError(t, l.Lock("zero"))
+		require.ErrorIs(t, l.Lock("zero"), idempotency.ErrRequestInProgress)
+		require.NoError(t, l.Unlock("zero"))
+		require.NoError(t, l.Unlock("missing"))
+	})
+}
+
 func Test_MemoryLock(t *testing.T) {
 	t.Parallel()
 	l := idempotency.NewMemoryLock()
