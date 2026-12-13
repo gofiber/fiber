@@ -1388,6 +1388,73 @@ func Test_New_Fingerprint(t *testing.T) {
 	}
 }
 
+// Test_New_Fingerprint_StreamedBodyLimit pins that the body a Fingerprint reads is held to BodyLimit. With
+// StreamRequestBody the server passes on a body of any size, and fasthttp's Body, the function the docs give,
+// reads a stream to its end whatever its size: a request with a key took all it sent into memory.
+func Test_New_Fingerprint_StreamedBodyLimit(t *testing.T) {
+	t.Parallel()
+	const limit = 1024
+	for _, tc := range []struct {
+		name    string
+		size    int
+		status  int
+		calls   int
+		chunked bool
+	}{
+		{name: "at the limit", size: limit, status: fiber.StatusOK, calls: 1},
+		{name: "at the limit, chunked", size: limit, chunked: true, status: fiber.StatusOK, calls: 1},
+		{name: "past the limit", size: limit + 1, status: fiber.StatusRequestEntityTooLarge},
+		{name: "past the limit, chunked", size: limit + 1, chunked: true, status: fiber.StatusRequestEntityTooLarge},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New(fiber.Config{StreamRequestBody: true, BodyLimit: limit})
+			read := 0 // the bytes the Fingerprint was handed
+			app.Use(New(Config{Storage: &storagetest.Memory{}, Lock: &stubLock{}, Fingerprint: func(c fiber.Ctx) []byte {
+				body := fingerprintBody(c)
+				read = len(body)
+				return body
+			}}))
+			calls := 0
+			app.Post("/", func(c fiber.Ctx) error { calls++; return c.SendString(strconv.Itoa(len(c.Body()))) })
+
+			req := keyedRequest(fiber.MethodPost, "/", strings.Repeat("a", tc.size))
+			if tc.chunked {
+				req.TransferEncoding = []string{"chunked"}
+			}
+			resp := apptest.Expect(t, app, req, tc.status)
+			require.Equal(t, tc.calls, calls)
+			if tc.status != fiber.StatusOK {
+				require.Zero(t, read, "the Fingerprint runs only for a body within the limit")
+				return
+			}
+			// The handler finds the body the Fingerprint read.
+			require.Equal(t, strconv.Itoa(tc.size), apptest.Body(t, resp))
+			require.Equal(t, tc.size, read)
+		})
+	}
+}
+
+// Test_New_Fingerprint_StreamedBodyFails pins that a streamed body that fails to read is refused, instead of being
+// fingerprinted, and handed to the handler, as the text of the error fasthttp keeps in its place.
+func Test_New_Fingerprint_StreamedBodyFails(t *testing.T) {
+	t.Parallel()
+	app := fiber.New(fiber.Config{StreamRequestBody: true})
+	app.Use(New(Config{Storage: &storagetest.Memory{}, Lock: &stubLock{}, Fingerprint: fingerprintBody}))
+	calls := 0
+	app.Post("/", func(c fiber.Ctx) error { calls++; return c.Send(c.Body()) })
+
+	conn := apptest.Dial(t, apptest.Serve(t, app, fiber.ListenConfig{DisableStartupMessage: true}))
+	_, err := conn.Write([]byte("POST / HTTP/1.1\r\nHost: app.example\r\nIdempotency-Key: " + validKey + "\r\n" +
+		"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\nzz\r\n"))
+	require.NoError(t, err)
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	require.Equal(t, fiber.StatusBadRequest, resp.StatusCode)
+	require.Zero(t, calls)
+}
+
 // Test_New_Fingerprint_StoredEntries pins how a fingerprint meets an entry stored without one, by an earlier
 // version or an instance without Fingerprint, and a stored one meets a config without it: both replay.
 func Test_New_Fingerprint_StoredEntries(t *testing.T) {

@@ -67,6 +67,11 @@ type Config struct {
 	// with ErrReusedIdempotencyKey (422 Unprocessable Content) instead of getting the stored response.
 	// Only the digest is stored. A response stored without a digest is replayed.
 	//
+	// With StreamRequestBody, a body the server streams is read into memory before the function runs, within
+	// BodyLimit, since c.Request().Body() reads a stream to its end whatever its size: a body past the limit is
+	// refused with 413 and one that fails to read with 400, and the handler does not run. The handler finds the
+	// body read, with no stream left.
+	//
 	// Optional. Default: nil (a key reused with another payload gets the stored response)
 	Fingerprint func(c fiber.Ctx) []byte
 

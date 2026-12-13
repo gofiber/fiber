@@ -13,8 +13,10 @@ import (
 	"github.com/gofiber/fiber/v3/internal/redact"
 
 	"github.com/gofiber/utils/v2"
+	"github.com/valyala/fasthttp"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/bodystream"
 	"github.com/gofiber/fiber/v3/internal/ctxlocal"
 	"github.com/gofiber/fiber/v3/internal/errorreplay"
 	"github.com/gofiber/fiber/v3/internal/sizedstream"
@@ -73,6 +75,29 @@ func scopedKey(scope, key string) string {
 	copy(out[:], storagePrefix)
 	hex.Encode(out[len(storagePrefix):], sum[:])
 	return string(out[:])
+}
+
+// bufferBodyStream reads a streamed request body into memory within BodyLimit. With StreamRequestBody the server
+// passes on a body of any size, and c.Request().Body(), which a Fingerprint is given to read it with, takes all of
+// a stream and keeps a read error as the body. A body past the limit is refused with 413 and one that fails to
+// read with 400, before the handler runs.
+func bufferBodyStream(c fiber.Ctx) error {
+	req := c.Request()
+	if !req.IsBodyStream() {
+		return nil
+	}
+	// The server's limit is BodyLimit; Config() would copy the whole struct per request.
+	if err := bodystream.Buffer(req, c.App().Server().MaxRequestBodySize); err != nil {
+		if errors.Is(err, fasthttp.ErrBodyTooLarge) {
+			return fiber.ErrRequestEntityTooLarge
+		}
+		// A stream that fails with a status keeps it.
+		if fe, ok := errors.AsType[*fiber.Error](err); ok {
+			return fe
+		}
+		return fiber.ErrBadRequest
+	}
+	return nil
 }
 
 // IsFromCache reports whether the middleware served the response from the
@@ -234,6 +259,11 @@ func New(config ...Config) fiber.Handler {
 		// Taken before the handler runs, which may rewrite the request.
 		var digest []byte
 		if cfg.Fingerprint != nil {
+			// The function reads the body to tell payloads apart, and fasthttp reads a streamed one to its end
+			// whatever its size: it is held to BodyLimit first, as the body readers of Ctx hold it.
+			if err := bufferBodyStream(c); err != nil {
+				return err
+			}
 			sum := requestDigest(c, cfg.Fingerprint(c))
 			digest = sum[:]
 		}
