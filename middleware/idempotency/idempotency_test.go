@@ -1455,6 +1455,23 @@ func Test_New_Fingerprint_StreamedBodyFails(t *testing.T) {
 	require.Zero(t, calls)
 }
 
+// Test_New_Fingerprint_StreamFailsWithAStatus pins that a body stream that fails with a *fiber.Error, as one a
+// middleware in front sets may, is refused with that error's status rather than 400.
+func Test_New_Fingerprint_StreamFailsWithAStatus(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		c.Request().SetBodyStream(iotest.ErrReader(fiber.ErrRequestHeaderFieldsTooLarge), -1)
+		return c.Next()
+	})
+	app.Use(New(Config{Storage: &storagetest.Memory{}, Lock: &stubLock{}, Fingerprint: fingerprintBody}))
+	calls := 0
+	app.Post("/", func(c fiber.Ctx) error { calls++; return c.SendString("handler ran") })
+
+	apptest.Expect(t, app, keyedRequest(fiber.MethodPost, "/", "body"), fiber.StatusRequestHeaderFieldsTooLarge)
+	require.Zero(t, calls)
+}
+
 // Test_New_Fingerprint_StoredEntries pins how a fingerprint meets an entry stored without one, by an earlier
 // version or an instance without Fingerprint, and a stored one meets a config without it: both replay.
 func Test_New_Fingerprint_StoredEntries(t *testing.T) {

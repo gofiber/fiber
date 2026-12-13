@@ -1849,6 +1849,23 @@ func Test_Static_RefusalWithholdsFreshness(t *testing.T) {
 	}
 }
 
+// Test_Static_ModifyResponseError pins that an error ModifyResponse returns reaches the error handler, for a file and
+// for a refusal alike.
+func Test_Static_ModifyResponseError(t *testing.T) {
+	t.Parallel()
+	root := staticTestRoot(t, map[string]string{"app.js": "console.log(1)"})
+	app := fiber.New()
+	app.Use(New(root, Config{ByteRange: true, ModifyResponse: func(fiber.Ctx) error { return fiber.ErrTeapot }}))
+
+	for _, req := range []*http.Request{
+		apptest.Req(fiber.MethodGet, "/app.js"),
+		apptest.Req(fiber.MethodGet, "/app.js", apptest.WithHeader(fiber.HeaderIfMatch, `"other"`)),
+		apptest.Req(fiber.MethodGet, "/app.js", apptest.WithHeader(fiber.HeaderRange, "bytes=999-")),
+	} {
+		apptest.ExpectBody(t, app, req, fiber.StatusTeapot, "I'm a teapot")
+	}
+}
+
 // A guard's "private, no-store" must reach a shared cache as the guard wrote it, whatever case it spelled the name in.
 func Test_Static_MaxAge_KeepsCacheControl(t *testing.T) {
 	t.Parallel()
