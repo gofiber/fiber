@@ -174,8 +174,9 @@ func (r *benchRun) parseRequest() error {
 		// a length (-2 means it declares none), an empty one too. Reading the body sets a
 		// missing length to 0 for methods other than GET and HEAD, so this is decided first.
 		r.streams = r.app.server.StreamRequestBody && r.tmpl.Header.ContentLength() != -2
-		// The server reads the body, after it has sent 100 Continue when the request expects it.
-		err = r.tmpl.ContinueReadBody(br, 0)
+		// The server reads the body, after it has sent 100 Continue when the request expects it,
+		// and reads a multipart form up front unless DisablePreParseMultipartForm is set.
+		err = r.tmpl.ContinueReadBody(br, 0, !r.app.server.DisablePreParseMultipartForm)
 	}
 	if err != nil {
 		return fmt.Errorf("benchmark: parse request: %w", err)

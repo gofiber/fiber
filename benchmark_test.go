@@ -581,6 +581,48 @@ func Test_App_Benchmark_StreamRequestBody(t *testing.T) {
 	}
 }
 
+// A multipart body reaches the handler in either mode as Test's server hands it over:
+// written again from the form the server reads up front by default, and as it was sent
+// when DisablePreParseMultipartForm or StreamRequestBody turns that off. The part's own
+// Content-Type is what writing the form again drops.
+func Test_App_Benchmark_MultipartBody(t *testing.T) {
+	t.Parallel()
+	const form = "--XYZ\r\nContent-Disposition: form-data; name=\"a\"\r\nContent-Type: text/plain\r\n\r\none\r\n--XYZ--\r\n"
+	req := func() *http.Request {
+		req := httptest.NewRequest(MethodPost, "/", strings.NewReader(form))
+		req.Header.Set(HeaderContentType, "multipart/form-data; boundary=XYZ")
+		return req
+	}
+	for _, tc := range []struct {
+		config Config
+		name   string
+	}{
+		{name: "pre-parsed", config: Config{}},
+		{name: "not pre-parsed", config: Config{DisablePreParseMultipartForm: true}},
+		{name: "streamed", config: Config{StreamRequestBody: true}},
+	} {
+		for _, mode := range benchModes {
+			t.Run(tc.name+"/"+mode.name, func(t *testing.T) {
+				t.Parallel()
+				app := New(tc.config)
+				app.Post("/", func(c Ctx) error {
+					if !c.Request().IsBodyStream() {
+						return c.Send(c.Body())
+					}
+					body, err := io.ReadAll(c.Request().BodyStream())
+					if err != nil {
+						return fmt.Errorf("read body stream: %w", err)
+					}
+					return c.Send(body)
+				})
+				want := apptest.Body(t, apptest.Do(t, app, req()))
+				r, c := benchRunFor(t, app, req(), mode.config)
+				require.Equal(t, want, apptest.Body(t, benchResponse(t, r, c, 2)))
+			})
+		}
+	}
+}
+
 // A handler-only run drops what a handler writes to the connection itself, such as
 // early hints, instead of keeping it for the rest of the run.
 //
