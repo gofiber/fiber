@@ -10,6 +10,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/valyala/fasthttp/fasthttputil"
 	"github.com/valyala/fasthttp/prefork"
 
 	"github.com/gofiber/fiber/v3/internal/apptest"
@@ -590,4 +591,62 @@ func Test_Hooks_ShutdownSnapshot_WithoutApp(t *testing.T) {
 	h.executeOnPostShutdownHooks(nil)
 	require.Equal(t, 1, pre)
 	require.Equal(t, 1, post)
+}
+
+func Test_Hooks_MayCallLockingAppMethods(t *testing.T) {
+	t.Parallel()
+	app := New()
+
+	var onRouteSaw, onNameSaw int
+	app.Hooks().OnRoute(func(Route) error {
+		onRouteSaw = len(app.GetRoutes())
+		return nil
+	})
+	app.Hooks().OnName(func(Route) error {
+		onNameSaw = len(app.GetRoutes())
+		return nil
+	})
+
+	apptest.Bounded(t, boundedTimeout, "route registration with hooks that call GetRoutes", func() {
+		app.Get("/x", testHandlerOK).Name("x")
+	})
+	require.Equal(t, 1, onRouteSaw, "the hook saw the one registered route")
+	require.Equal(t, 1, onNameSaw)
+}
+
+func Test_Hooks_OutsideRouterLock(t *testing.T) {
+	t.Parallel()
+	t.Run("OnGroupName", func(t *testing.T) {
+		t.Parallel()
+		app := New()
+		app.Hooks().OnGroupName(func(Group) error { _ = app.GetRoutes(); return nil })
+		apptest.Bounded(t, boundedTimeout, "OnGroupName", func() { app.Group("/x").Name("grp") })
+	})
+
+	t.Run("OnMountThroughDomain", func(t *testing.T) {
+		t.Parallel()
+		app := New()
+		sub := New()
+		sub.Get("/a", testHandlerOK)
+		sub.Hooks().OnMount(func(*App) error { _ = sub.GetRoutes(); return nil })
+		apptest.Bounded(t, boundedTimeout, "OnMount", func() { app.Domain("api.example.com").Use("/s", sub) })
+	})
+
+	t.Run("OnPreShutdown", func(t *testing.T) {
+		t.Parallel()
+		app := New()
+		app.Get("/a", testHandlerOK)
+		app.Hooks().OnPreShutdown(func() error { _ = app.GetRoutes(); return nil })
+
+		listening := make(chan struct{})
+		app.Hooks().OnListen(func(ListenData) error { close(listening); return nil })
+		ln := fasthttputil.NewInmemoryListener()
+		go func() {
+			if err := app.Listener(ln, ListenConfig{DisableStartupMessage: true}); err != nil {
+				panic(err)
+			}
+		}()
+		<-listening
+		apptest.Bounded(t, boundedTimeout, "OnPreShutdown", func() { require.NoError(t, app.Shutdown()) })
+	})
 }

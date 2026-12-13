@@ -2444,6 +2444,21 @@ func Test_Route_URL(t *testing.T) {
 	})
 }
 
+func Test_App_NameOnUseDoesNotRenameConcreteRoutes(t *testing.T) {
+	t.Parallel()
+	app := New()
+	app.Get("/", testEmptyHandler).Name("home")
+	app.Use(func(c Ctx) error { return c.Next() }).Name("mymw")
+
+	for _, route := range app.stack[app.methodInt(MethodGet)] {
+		if !route.use {
+			require.Equal(t, "home", route.Name)
+		} else {
+			require.Equal(t, "mymw", route.Name)
+		}
+	}
+}
+
 // newSkipApp builds an app with SkipUnmatchedRoutes enabled plus a benign
 // middleware, so requests actually exercise the lookahead fast path (which is
 // gated on the presence of middleware).
@@ -5504,6 +5519,61 @@ func Test_App_AutoHead_PanickingHookLeavesScanIncomplete(t *testing.T) {
 	apptest.Expect(t, app, apptest.Req(MethodHead, "/ping"), StatusOK)
 }
 
+func Test_App_AutoHead_FailedHookOfAMountedAppIsRetried(t *testing.T) {
+	t.Parallel()
+	child := New()
+	var notified []string
+	failOnce := true
+	child.Hooks().OnRoute(func(r Route) error {
+		if r.Method != MethodHead {
+			return nil
+		}
+		if failOnce {
+			failOnce = false
+			return errors.New("boom")
+		}
+		notified = append(notified, r.Path)
+		return nil
+	})
+	child.Get("/a", testEmptyHandler)
+	parent := New()
+	parent.Use("/api", child)
+
+	require.Panics(t, func() { parent.startupProcess() })
+	require.Empty(t, notified)
+	parent.startupProcess() // the child creates no new HEAD route now, and still retries the pending one
+	require.Equal(t, []string{"/api/a"}, notified)
+	parent.startupProcess()
+	require.Equal(t, []string{"/api/a"}, notified, "nothing is notified twice")
+}
+
+func Test_App_AutoHead_FailedHookKeepsTheRestPending(t *testing.T) {
+	t.Parallel()
+	app := New()
+	var notified []string
+	failOnce := true
+	app.Hooks().OnRoute(func(r Route) error {
+		if r.Method != MethodHead {
+			return nil
+		}
+		if r.Path == "/a" && failOnce {
+			failOnce = false
+			return errors.New("boom")
+		}
+		notified = append(notified, r.Path)
+		return nil
+	})
+	app.Get("/a", testEmptyHandler)
+	app.Get("/b", testEmptyHandler)
+
+	require.Panics(t, func() { app.RebuildTree() })
+	require.Empty(t, notified)
+	app.RebuildTree()
+	require.Equal(t, []string{"/a", "/b"}, notified, "the failed and the undispatched HEAD routes are notified once")
+	app.RebuildTree()
+	require.Equal(t, []string{"/a", "/b"}, notified, "nothing is notified twice")
+}
+
 // Test_Route_Fingerprint_MatchesMatch is the safety contract of the static-path
 // filter in next() and nextCustom(): the filter is only ever allowed to reject
 // what Route.match would reject anyway. A route the filter speaks for (a
@@ -6262,4 +6332,216 @@ func Test_RouteParser_GreedyWildcardDoesNotYield(t *testing.T) {
 	app.Get("/*+:x?", func(c Ctx) error { return c.SendStatus(StatusOK) })
 
 	apptest.Expect(t, app, "/-", StatusNotFound)
+}
+
+func Test_RemoveRoute_HandlerCountPerDomain(t *testing.T) {
+	t.Parallel()
+	app := New()
+	app.Domain("a.example").Use("/x", func(c Ctx) error { return c.Next() })
+	app.Domain("b.example").Use("/x", func(c Ctx) error { return c.Next() })
+	require.Equal(t, uint32(2), app.HandlersCount())
+
+	app.RemoveRoute("/x")
+	require.Equal(t, uint32(0), app.HandlersCount())
+}
+
+func findRoute(t *testing.T, app *App, method, path string) Route {
+	t.Helper()
+	routes := app.GetRoutes()
+	for i := range routes {
+		if routes[i].Method == method && routes[i].Path == path {
+			return routes[i]
+		}
+	}
+	require.Failf(t, "route not found", "%s %s", method, path)
+	return Route{}
+}
+
+func Test_RemoveRouteFunc_MatchesAgainstSnapshot(t *testing.T) {
+	t.Parallel()
+	app := New()
+	annotate(t, app.Get("/a", testHandlerOK).Name("keep"), "original")
+
+	app.RemoveRouteFunc(func(r *Route) bool {
+		r.annotations = nil
+		r.Name = "renamed"
+		return false
+	})
+
+	route := findRoute(t, app, MethodGet, "/a")
+	require.Equal(t, "original", annotationOf(&route))
+	require.Equal(t, "keep", route.Name)
+}
+
+func Test_RemoveRouteFunc_MatcherCannotRewriteHandlers(t *testing.T) {
+	t.Parallel()
+	app := New()
+	app.Get("/a/:id", testHandlerOK)
+	app.RemoveRouteFunc(func(r *Route) bool {
+		r.Handlers[0] = func(c Ctx) error { return c.SendStatus(StatusTeapot) }
+		r.Params[0] = "other"
+		r.InnerHandlers()[0] = r.Handlers[0]
+		return false
+	})
+	app.RebuildTree()
+	apptest.Expect(t, app, "/a/7", StatusOK)
+	require.Equal(t, []string{"id"}, findRoute(t, app, MethodGet, "/a/:id").Params)
+}
+
+func Test_RemoveRouteFunc_NilMatcherPanics(t *testing.T) {
+	t.Parallel()
+	app := New()
+	app.Get("/a", testHandlerOK)
+	require.PanicsWithValue(t, "RemoveRouteFunc: matchFunc must not be nil", func() { app.RemoveRouteFunc(nil, MethodGet) })
+	require.Len(t, app.GetRoutes(true), 1, "GET /a remains")
+}
+
+func Test_AutoHeadPrune_IsDomainScoped(t *testing.T) {
+	t.Parallel()
+	app := New()
+	app.Domain("a.example").Get("/x", testHandlerOK)
+	app.Domain("b.example").Get("/x", testHandlerOK)
+	app.RebuildTree()
+
+	app.Domain("a.example").Head("/x", testHandlerOK)
+	app.RebuildTree()
+
+	twins := map[string]int{}
+	explicit := map[string]int{}
+	for _, route := range app.stack[app.methodInt(MethodHead)] {
+		if route.path != "/x" {
+			continue
+		}
+		if route.IsAutoHead() {
+			twins[firstOrEmpty(route.Domains())]++
+			continue
+		}
+		explicit[firstOrEmpty(route.Domains())]++
+	}
+	require.Equal(t, map[string]int{"b.example": 1}, twins)
+	require.Equal(t, map[string]int{"a.example": 1}, explicit)
+}
+
+func Test_LockIsFreeAfterStartupAndRebuild(t *testing.T) {
+	t.Parallel()
+	app := New()
+	sub := New()
+	sub.Get("/s", testHandlerOK)
+	app.Use("/m", sub)
+	app.Get("/x", testHandlerOK)
+
+	apptest.Do(t, app, "/m/s")
+	app.RebuildTree()
+
+	apptest.Bounded(t, boundedTimeout, "GetRoutes after startup and rebuild", func() { _ = app.GetRoutes() })
+}
+
+func Test_ExplicitHead_WinsOverTwinOfAnotherDomain(t *testing.T) {
+	t.Parallel()
+	head := func(t *testing.T, app *App, host string) string {
+		t.Helper()
+		resp := apptest.Do(t, app, apptest.Req(MethodHead, "/a", apptest.WithHost(host)))
+		return resp.Header.Get("X-Handler")
+	}
+	handler := func(name string) Handler {
+		return func(c Ctx) error {
+			c.Set("X-Handler", name)
+			return c.SendStatus(StatusOK)
+		}
+	}
+
+	t.Run("domain HEAD registered after a host-agnostic twin exists", func(t *testing.T) {
+		t.Parallel()
+		app := New()
+		app.Get("/a", handler("get"))
+		app.RebuildTree()
+		app.Domain("x.com").Head("/a", handler("explicit"))
+
+		require.Equal(t, "explicit", head(t, app, "x.com"))
+		require.Equal(t, "get", head(t, app, "other.com"), "other hosts keep the generated twin")
+	})
+
+	t.Run("host-agnostic HEAD registered after a domain twin exists", func(t *testing.T) {
+		t.Parallel()
+		app := New()
+		app.Domain("x.com").Get("/a", handler("get"))
+		app.RebuildTree()
+		app.Head("/a", handler("explicit"))
+
+		require.Equal(t, "explicit", head(t, app, "x.com"))
+		require.Equal(t, "explicit", head(t, app, "other.com"))
+	})
+
+	t.Run("middleware registered after the twin still runs before the explicit HEAD", func(t *testing.T) {
+		t.Parallel()
+		app := New()
+		app.Domain("x.com").Get("/a", handler("get"))
+		app.RebuildTree()
+		app.Use(func(c Ctx) error { return c.SendStatus(StatusUnauthorized) })
+		app.Head("/a", handler("explicit"))
+
+		resp := apptest.Do(t, app, apptest.Req(MethodHead, "/a", apptest.WithHost("other.com")))
+		require.Equal(t, StatusUnauthorized, resp.StatusCode)
+		// The twin was registered before the middleware and keeps answering its own host ahead of both.
+		require.Equal(t, "get", head(t, app, "x.com"))
+	})
+}
+
+func Test_AutoHead_TwinsOfRepeatedPath(t *testing.T) {
+	t.Parallel()
+	// Two GET routes share "/a" without merging, so each has an automatic HEAD route of its own.
+	newApp := func() *App {
+		app := New()
+		app.Get("/a", testHandlerOK).Name("first")
+		app.Get("/b", testHandlerOK)
+		app.Get("/a", testHandlerOK, testHandlerOK)
+		app.RebuildTree()
+		return app
+	}
+	headRoutes := func(app *App) []string {
+		var routes []string
+		for _, route := range app.stack[app.methodInt(MethodHead)] {
+			if route.Path == "/a" {
+				routes = append(routes, fmt.Sprintf("%s auto=%t handlers=%d", route.Name, route.autoHead, len(route.Handlers)))
+			}
+		}
+		return routes
+	}
+
+	t.Run("an explicit HEAD replaces every twin", func(t *testing.T) {
+		t.Parallel()
+		app := newApp()
+		app.Head("/a", testHandlerOK).Name("explicit")
+		app.RebuildTree()
+		require.Equal(t, []string{"explicit auto=false handlers=1"}, headRoutes(app))
+		require.Equal(t, uint32(6), app.HandlersCount())
+	})
+
+	t.Run("removing a GET leaves no twin of it behind", func(t *testing.T) {
+		t.Parallel()
+		app := newApp()
+		app.RemoveRouteFunc(func(r *Route) bool { return r.Path == "/a" && len(r.Handlers) == 2 }, MethodGet)
+		app.RebuildTree()
+		require.Equal(t, []string{"first auto=true handlers=1"}, headRoutes(app))
+		require.Equal(t, uint32(4), app.HandlersCount())
+	})
+
+	t.Run("naming a GET names its own twin", func(t *testing.T) {
+		t.Parallel()
+		app := newApp()
+		app.Name("second")
+		require.Equal(t, []string{"first auto=true handlers=1", "second auto=true handlers=2"}, headRoutes(app))
+	})
+}
+
+func Test_RemoveRoute_HandlerCountPerUseRegistration(t *testing.T) {
+	t.Parallel()
+	app := New()
+	app.Use("/x", testHandlerOK)
+	app.Post("/y", testHandlerOK)
+	app.Use("/x", testHandlerOK, testHandlerOK)
+	require.Equal(t, uint32(4), app.HandlersCount())
+
+	app.RemoveRoute("/x")
+	require.Equal(t, uint32(1), app.HandlersCount())
 }

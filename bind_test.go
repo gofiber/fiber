@@ -2856,3 +2856,88 @@ func Test_Bind_Body_UnreadableBody(t *testing.T) {
 		require.Equal(t, "override", out.Name)
 	})
 }
+
+func Test_Bind_ValidationSkipped(t *testing.T) {
+	t.Parallel()
+	c := apptest.Ctx(t, New())
+	require.False(t, c.Bind().ValidationSkipped(), "validation runs by default")
+	c.Bind().SkipValidation(true)
+	require.True(t, c.Bind().ValidationSkipped(), "the setting stays on the request's Bind")
+	c.Bind().SkipValidation(false)
+	require.False(t, c.Bind().ValidationSkipped())
+}
+
+func Test_Bind_DecoderMediaType(t *testing.T) {
+	t.Parallel()
+	for contentType, want := range map[string]string{
+		"application/json":                     MIMEApplicationJSON,
+		"Application/JSON; charset=utf-8":      MIMEApplicationJSON,
+		"application/vnd.api+json":             MIMEApplicationJSON,
+		"application/did+ld+json":              MIMEApplicationJSON,
+		"application/xml":                      MIMEApplicationXML,
+		"application/x-www-form-urlencoded":    MIMEApplicationForm,
+		"multipart/form-data; boundary=abc123": MIMEMultipartForm,
+		"text/plain":                           MIMETextPlain,
+	} {
+		t.Run(contentType, func(t *testing.T) {
+			t.Parallel()
+			c := apptest.Ctx(t, New())
+			c.Request().Header.SetContentType(contentType)
+			require.Equal(t, want, c.Bind().DecoderMediaType())
+		})
+	}
+}
+
+func Test_Bind_BodyBytes(t *testing.T) {
+	t.Parallel()
+	app := New(Config{BodyLimit: 16})
+	read := func(t *testing.T, encoding string, body []byte, written bool) (Ctx, []byte, error) {
+		t.Helper()
+		c := apptest.Ctx(t, app)
+		c.Request().SetBody(body)
+		if encoding != "" {
+			c.Request().Header.Set(HeaderContentEncoding, encoding)
+		}
+		if written {
+			c.Response().SetBodyString("partial")
+		}
+		got, err := c.Bind().BodyBytes()
+		return c, got, err
+	}
+
+	_, body, err := read(t, "", []byte(`{"a":1}`), false)
+	require.NoError(t, err)
+	require.Equal(t, `{"a":1}`, string(body))
+
+	_, body, err = read(t, "gzip", gzipLayers(t, []byte(`{"a":1}`), 1), false)
+	require.NoError(t, err)
+	require.Equal(t, `{"a":1}`, string(body), "content codings are undone")
+
+	// A refused coding fails as the body binders fail, even behind a response already written.
+	for _, written := range []bool{false, true} {
+		c, body, err := read(t, "snappy", []byte(`{"a":1}`), written)
+		require.ErrorIs(t, err, ErrUnsupportedMediaType, "written=%v", written)
+		require.Nil(t, body)
+		require.Equal(t, acceptedContentCodings, c.GetRespHeader(HeaderAcceptEncoding))
+
+		_, _, err = read(t, "compress", []byte(`{"a":1}`), written)
+		require.ErrorIs(t, err, ErrNotImplemented, "written=%v", written)
+	}
+}
+
+// A context that replaces Body is read through it, also for a coding the Body of DefaultCtx refuses.
+func Test_Bind_BodyBytes_CustomCtx(t *testing.T) {
+	t.Parallel()
+	overriding := NewWithCustomCtx(func(app *App) CustomCtx { return &bodyOverrideCtx{DefaultCtx: *NewDefaultCtx(app)} })
+	for _, coding := range []string{"", "snappy"} {
+		t.Run("coding "+coding, func(t *testing.T) {
+			t.Parallel()
+			c := apptest.Ctx(t, overriding)
+			c.Request().SetBody([]byte(`{"name":"sent"}`))
+			c.Request().Header.Set(HeaderContentEncoding, coding)
+			body, err := c.Bind().BodyBytes()
+			require.NoError(t, err)
+			require.JSONEq(t, `{"name":"override"}`, string(body))
+		})
+	}
+}
