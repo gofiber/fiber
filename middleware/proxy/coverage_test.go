@@ -121,14 +121,21 @@ func Test_Coverage_DialValidatedIPs(t *testing.T) {
 // Test_Coverage_DialChecked_PassesGuardThenDials covers the post-guard
 // dial dispatch (the final return inside dialGuard.dialChecked). TEST-NET-1
 // (192.0.2.0/24, RFC 5737) is reserved for documentation and not in the
-// blocked ranges, so it survives the SSRF check; the dial itself fails
-// fast because the kernel has no route. We only assert that an error
-// surfaced — the *type* of error depends on the host's networking stack.
+// blocked ranges, so it survives the SSRF check; the dial is stubbed, since
+// a real connect's outcome depends on the host's routes — a VPN that picks
+// up TEST-NET makes it succeed.
 func Test_Coverage_DialChecked_PassesGuardThenDials(t *testing.T) {
 	t.Parallel()
-	dial := newDialGuard(true).dialChecked // dualStack so the dial loop is reached
-	_, err := dial("192.0.2.1:1")
-	require.Error(t, err)
+	guard := newDialGuard(true) // dualStack so the dial loop is reached
+	var dialed string
+	guard.dial = func(_, addr string) (net.Conn, error) {
+		dialed = addr
+		return stubConn{addr: addr}, nil
+	}
+	conn, err := guard.dialChecked("192.0.2.1:1")
+	require.NoError(t, err)
+	require.NotNil(t, conn)
+	require.Equal(t, "192.0.2.1:1", dialed)
 }
 
 // Test_Coverage_ValidateHostForSSRF_PublicHostname drives the
