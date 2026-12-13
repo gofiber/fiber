@@ -115,7 +115,7 @@ A request over the limit gets status `429`, which a custom `LimitReached` may re
 
 `FixedWindow` and `SlidingWindow` serialize the requests for a key within one limiter only. Limiters on several instances that share a storage, such as Redis behind a load balancer, read and write the same entry without a shared lock, so their writes overwrite each other: under a burst for one key, N instances admit up to about N times `Max`.
 
-`AtomicFixedWindow` counts each hit with one atomic increment of a storage that implements the optional `fiber.IncrementStorage` interface, so all instances together count at most `Max` hits per window and key. A hit that `SkipSuccessfulRequests` or `SkipFailedRequests` gives back no longer counts, so more requests than `Max` can pass in that window:
+`AtomicFixedWindow` counts each hit with one atomic increment of a storage that implements the optional `fiber.IncrementStorage` interface, so all instances share one counter per window and key, and a request is refused when its increment takes the counter past `Max`. A hit that `SkipSuccessfulRequests` or `SkipFailedRequests` gives back no longer counts, so more requests than `Max` can pass in that window:
 
 ```go
 app.Use(limiter.New(limiter.Config{
@@ -128,7 +128,7 @@ app.Use(limiter.New(limiter.Config{
 
 The window opens with the first hit of its key and lasts `Expiration`, as in the fixed window. The storage keeps that time, so the clocks of the instances need not agree. The counters live under `limiter-count:<key>`, apart from the entries of the other strategies, so a window starts over when you switch, unless the namespace you switch to still holds a live entry for the key, as after switching back within one window.
 
-A request that passes costs one increment, and one more when `SkipSuccessfulRequests` or `SkipFailedRequests` gives its hit back. A hit is only given back while its window is still open by the instance's clock, so a window that has just ended keeps what it counted rather than taking a hit from the next one. A credit that reaches the storage within one round trip of the window's end can still take one hit off the next window. A refused request costs one increment, and one more when `SkipFailedRequests` gives it back.
+A request that passes costs one increment, and one more when `SkipSuccessfulRequests` or `SkipFailedRequests` gives its hit back. A hit is only given back while its window is still open by the instance's clock, so a window that has just ended keeps what it counted rather than taking a hit from the next one. A credit that is sent just before the window ends and reaches the storage after it takes one hit off the next window, and nothing bounds how many do: a burst of refusals at the end of a window, which `SkipFailedRequests` gives back, can let as many extra requests through in the next one. A refused request costs one increment, and one more when `SkipFailedRequests` gives it back.
 
 With a storage that lacks `IncrementWithContext`, the built-in store included, `AtomicFixedWindow` is `FixedWindow`. There is no atomic sliding window: its rotation moves the counts of two windows and the expiry together, which one increment cannot express.
 
