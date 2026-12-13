@@ -21,6 +21,7 @@ import (
 	internalcookie "github.com/gofiber/fiber/v3/internal/cookie"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/filestream"
+	"github.com/gofiber/fiber/v3/internal/freshness"
 	"github.com/gofiber/fiber/v3/internal/headerlist"
 	"github.com/gofiber/fiber/v3/internal/precondition"
 	"github.com/gofiber/fiber/v3/internal/quotedstring"
@@ -1634,6 +1635,14 @@ func (r *DefaultRes) SendFile(file string, config ...SendFile) error {
 		r.Attachment()
 	}
 
+	// A 412 or a 416 answers the If-Match, the If-Unmodified-Since or the Range of this request, which no cache keys
+	// on. Under the freshness set for the file, a shared cache would keep the refusal for every client that asks for
+	// the file: what was set before the call is withheld here, and what the handler sets once the call returned, which
+	// it does without an error, by the request handler.
+	if finalStatus == StatusPreconditionFailed || finalStatus == StatusRequestedRangeNotSatisfiable {
+		freshness.Refuse(r.c.fasthttp)
+	}
+
 	// Apply cache control header
 	if status != StatusNotFound && status != StatusForbidden {
 		// An error response such as 416 must not be cached under the file's MaxAge,
@@ -1897,10 +1906,9 @@ func (r *DefaultRes) End() error {
 	if r.c.sentHead || ctx.Request.Header.IsHead() {
 		ctx.Response.SkipBody = true
 	}
-	// The request handler drops the content of a 205 only after the handler returns as well.
-	if ctx.Response.StatusCode() == StatusResetContent {
-		dropResetContent(&ctx.Response)
-	}
+	// The request handler leaves a 205 without content, and a refusal without freshness, only after the handler
+	// returns as well.
+	finishResponse(ctx)
 	ctx.Response.SetConnectionClose()
 
 	// fasthttp arms the write deadline of a request only after its handler returns, so the one on

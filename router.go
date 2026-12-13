@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 
 	"github.com/gofiber/fiber/v3/internal/fieldname"
+	"github.com/gofiber/fiber/v3/internal/freshness"
 	"github.com/gofiber/fiber/v3/internal/urlnorm"
 	"github.com/gofiber/utils/v2"
 	utilsstrings "github.com/gofiber/utils/v2/strings"
@@ -997,8 +998,8 @@ func (app *App) defaultRequestHandler(rctx *fasthttp.RequestCtx) {
 		}
 	}
 	// A handler a timeout gave up on may still write the response, so it is only read when none did.
-	if !ctx.IsAbandoned() && rctx.Response.StatusCode() == StatusResetContent {
-		dropResetContent(&rctx.Response)
+	if !ctx.IsAbandoned() {
+		finishResponse(rctx)
 	}
 }
 
@@ -1049,8 +1050,21 @@ func (app *App) customRequestHandler(rctx *fasthttp.RequestCtx) {
 		}
 	}
 	// As in defaultRequestHandler.
-	if !ctx.IsAbandoned() && rctx.Response.StatusCode() == StatusResetContent {
+	if !ctx.IsAbandoned() {
+		finishResponse(rctx)
+	}
+}
+
+// finishResponse leaves the response on rctx as it is to go out, once nothing writes it anymore: a 205 without
+// content, and a 412 or a 416 that Ctx.SendFile, the static middleware or the etag middleware answered without the
+// freshness written to it since, see freshness.Finish.
+func finishResponse(rctx *fasthttp.RequestCtx) {
+	switch rctx.Response.StatusCode() {
+	case StatusResetContent:
 		dropResetContent(&rctx.Response)
+	case StatusPreconditionFailed, StatusRequestedRangeNotSatisfiable:
+		freshness.Finish(rctx)
+	default:
 	}
 }
 

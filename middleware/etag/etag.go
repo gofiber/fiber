@@ -7,6 +7,7 @@ import (
 	"github.com/gofiber/fiber/v3"
 	internaletag "github.com/gofiber/fiber/v3/internal/etag"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
+	"github.com/gofiber/fiber/v3/internal/freshness"
 	"github.com/gofiber/fiber/v3/internal/headerlist"
 	"github.com/gofiber/fiber/v3/internal/headerlookup"
 	"github.com/gofiber/fiber/v3/internal/mediatype"
@@ -172,12 +173,15 @@ func tagSource(c fiber.Ctx) []byte {
 
 // refuse answers 412 Precondition Failed in place of the response (RFC 9110 Section 13.1.1): without the
 // representation, and so without the fields that describe its content, since a coding left on an empty body fails
-// the client that undoes it.
+// the client that undoes it. The freshness the response was given, by a handler or by the cache middleware on a
+// hit, is withheld as well: no cache keys on If-Match, so a shared cache would keep the refusal for every client
+// that asks for the response, see freshness.Refuse.
 func refuse(c fiber.Ctx) {
 	c.Res().ResetBody()
 	respHeader := &c.Response().Header
 	respHeader.Del(fiber.HeaderContentType)
 	fieldname.Del(respHeader, fiber.HeaderContentEncoding, headerlookup.Canonical(c) && fieldname.Canonical(respHeader))
+	freshness.Refuse(c.RequestCtx())
 	c.Status(fiber.StatusPreconditionFailed)
 }
 
