@@ -1430,7 +1430,7 @@ on a prefix that covers its path, documents itself:
 | `requestid` | `MiddlewareRequestID` | the `X-Request-ID` response header |
 | `etag` | `MiddlewareETag` | an `ETag` header on the `200`, and a `304` on `GET` and `HEAD` |
 | `cache` | `MiddlewareCache` | the `X-Cache` response header |
-| `idempotency` | `MiddlewareIdempotency` | an optional `X-Idempotency-Key` header, on unsafe methods |
+| `idempotency` | `MiddlewareIdempotency` | an optional `Idempotency-Key` header, on unsafe methods |
 | `session` | `MiddlewareSession` | an optional `session_id` cookie and the `Set-Cookie` response header |
 | `responsetime` | `MiddlewareResponseTime` | the `X-Response-Time` response header |
 | `cors` | `MiddlewareCORS` | the `Access-Control-Allow-Origin` response header |
@@ -1617,7 +1617,7 @@ on a prefix that covers its path, documents itself:
 | RequestIDHeader | `string` | Header the `requestid` middleware sets. | `"X-Request-ID"` |
 | CacheHeader | `string` | Header the `cache` middleware sets. | `"X-Cache"` |
 | CSRFHeader | `string` | Header the `csrf` middleware reads its token from. | `"X-Csrf-Token"` |
-| IdempotencyKeyHeader | `string` | Header the `idempotency` middleware reads its key from. | `"X-Idempotency-Key"` |
+| IdempotencyKeyHeader | `string` | Header the `idempotency` middleware reads its key from. | `"Idempotency-Key"` |
 | SessionLookup | `*APIKeyLookup` | Where `session` keeps its ID: `In` is `cookie` or `header`. | `nil` (a `session_id` cookie) |
 | HealthcheckProduces | `string` | Media type of the `healthcheck` answer. | `"text/plain; charset=utf-8"` |
 | ResponseTimeHeader | `string` | Header the `responsetime` middleware sets. | `"X-Response-Time"` |
@@ -1673,7 +1673,7 @@ var ConfigDefault = Config{
     RequestIDHeader:      "X-Request-ID",
     CacheHeader:          "X-Cache",
     CSRFHeader:           "X-Csrf-Token",
-    IdempotencyKeyHeader: "X-Idempotency-Key",
+    IdempotencyKeyHeader: "Idempotency-Key",
     ResponseTimeHeader:   "X-Response-Time",
     HealthcheckProduces:  "text/plain; charset=utf-8",
     RateLimitHeaders: RateLimitHeaders{

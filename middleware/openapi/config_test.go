@@ -413,9 +413,9 @@ func Test_OpenAPI_RecognizesMoreMiddleware(t *testing.T) {
 
 	require.Contains(t, responses("/slow", "get"), "503")
 	idem := chainParams(t, modelOperation(t, spec, "/idem", "post"))
-	require.Contains(t, idem, "header:X-Idempotency-Key")
-	require.NotEqual(t, true, idem["header:X-Idempotency-Key"]["required"])
-	require.NotContains(t, chainParams(t, modelOperation(t, spec, "/idem", "get")), "header:X-Idempotency-Key", "a safe method is skipped by the middleware")
+	require.Contains(t, idem, "header:Idempotency-Key")
+	require.NotEqual(t, true, idem["header:Idempotency-Key"]["required"])
+	require.NotContains(t, chainParams(t, modelOperation(t, spec, "/idem", "get")), "header:Idempotency-Key", "a safe method is skipped by the middleware")
 	require.Contains(t, okHeaders("/timed"), "X-Response-Time")
 	require.Contains(t, okHeaders("/cors"), "Access-Control-Allow-Origin")
 	require.Contains(t, okHeaders("/zip"), "Content-Encoding")
@@ -451,17 +451,17 @@ func Test_OpenAPI_HealthcheckKeepsConfiguredResponses(t *testing.T) {
 func Test_OpenAPI_MiddlewareHeaderNamesAreConfigurable(t *testing.T) {
 	t.Parallel()
 	spec := rfSpec(t, func(app *fiber.App) {
-		app.Post("/a", idempotency.New(idempotency.Config{KeyHeader: "Idempotency-Key"}), listUsers)
+		app.Post("/a", idempotency.New(idempotency.Config{KeyHeader: "X-Idempotency-Key"}), listUsers)
 		app.Get("/b", responsetime.New(responsetime.Config{Header: "Server-Timing"}), listUsers)
 		app.Get("/s", session.New(), listUsers)
 		app.Get("/live", healthcheck.New())
 	}, Config{
-		IdempotencyKeyHeader: "Idempotency-Key",
+		IdempotencyKeyHeader: "X-Idempotency-Key",
 		ResponseTimeHeader:   "Server-Timing",
 		SessionLookup:        &APIKeyLookup{In: "header", Name: "X-Session"},
 		HealthcheckProduces:  fiber.MIMEApplicationJSON,
 	})
-	require.Contains(t, chainParams(t, modelOperation(t, spec, "/a", "post")), "header:Idempotency-Key")
+	require.Contains(t, chainParams(t, modelOperation(t, spec, "/a", "post")), "header:X-Idempotency-Key")
 	require.Contains(t, chainHeaders(t, rfResp(t, spec, "/b", "get", "200")), "Server-Timing")
 	require.Contains(t, chainParams(t, modelOperation(t, spec, "/s", "get")), "header:X-Session")
 	require.Contains(t, chainHeaders(t, rfResp(t, spec, "/s", "get", "200")), "X-Session")

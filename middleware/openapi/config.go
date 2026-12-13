@@ -297,7 +297,7 @@ type Config struct {
 	// CSRFHeader is the header the csrf middleware reads its token from, documented on unsafe operations it covers. Optional. Default: "X-Csrf-Token"
 	CSRFHeader string
 
-	// IdempotencyKeyHeader is the header the idempotency middleware reads its key from, documented on unsafe operations it covers. Optional. Default: "X-Idempotency-Key"
+	// IdempotencyKeyHeader is the header the idempotency middleware reads its key from, documented on unsafe operations it covers. Optional. Default: "Idempotency-Key"
 	IdempotencyKeyHeader string
 
 	// ResponseTimeHeader is the header the responsetime middleware sets, documented on routes it covers. Optional. Default: "X-Response-Time"
@@ -369,7 +369,7 @@ var ConfigDefault = Config{
 	RequestIDHeader:            fiber.HeaderXRequestID,
 	CacheHeader:                "X-Cache",
 	CSRFHeader:                 "X-Csrf-Token",
-	IdempotencyKeyHeader:       "X-Idempotency-Key",
+	IdempotencyKeyHeader:       fiber.HeaderIdempotencyKey,
 	HealthcheckProduces:        fiber.MIMETextPlainCharsetUTF8,
 	ResponseTimeHeader:         fiber.HeaderXResponseTime,
 	RateLimitHeaders: RateLimitHeaders{
