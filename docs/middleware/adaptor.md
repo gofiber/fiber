@@ -7,11 +7,11 @@ id: adaptor
 The `adaptor` package converts between Fiber and `net/http`, letting you reuse handlers, middleware, and requests across both frameworks.
 
 :::tip
-Fiber can register plain `net/http` handlers directly—just pass an `http.Handler`,
+Fiber can register plain `net/http` handlers directly: pass an `http.Handler`,
 `http.HandlerFunc`, or `func(http.ResponseWriter, *http.Request)` to any router
 method and it will be adapted automatically, with the same routed-path handling,
 path values and request context as `HTTPHandler` (see [notes and limitations](#notes-and-limitations)).
-The adaptor helpers remain valuable
+The adaptor helpers are still useful
 when you need to convert middleware, swap handler directions, or transform
 requests explicitly.
 :::
@@ -262,7 +262,7 @@ func handleRequest(c fiber.Ctx) error {
 
 ### 7. Passing Fiber user context into `net/http`
 
-An adapted `net/http` handler reads the values of `c.Context()` and `c.Locals` through `r.Context()`, and the params of its route through `r.PathValue`, whichever adaptor wraps it and when it is registered directly. This example shows a realistic flow: a Fiber middleware sets a request-scoped `context.Context` (with a `request_id`) on the Fiber context, then a `net/http` handler reads it from its request. `HTTPHandlerWithContext` additionally lets `LocalContextFromHTTPRequest` return `c.Context()` itself.
+An adapted `net/http` handler reads the values of `c.Context()` and `c.Locals` through `r.Context()`, and the params of its route through `r.PathValue`, whichever adaptor wraps it and when it is registered directly. In the example below, a Fiber middleware sets a request-scoped `context.Context` (with a `request_id`) on the Fiber context, and a `net/http` handler then reads it from its request. `HTTPHandlerWithContext` also lets `LocalContextFromHTTPRequest` return `c.Context()` itself.
 
 ```go
 package main
@@ -326,7 +326,7 @@ func handleWithContext(w http.ResponseWriter, r *http.Request) {
 
 `CopyContextToFiberContext` copies values stored in a `context.Context` onto a
 `fasthttp.RequestCtx`. The function is marked deprecated in code because it uses
-reflection and unsafe operations—prefer explicit parameter passing when possible.
+reflection and unsafe operations; prefer explicit parameter passing when possible.
 When you do need it, call it immediately after you add values to the `net/http`
 context so Fiber can read them via `c.Locals()`. Values are copied from the
 chain of derived contexts (`WithValue`, `WithCancel`, `WithTimeout`,
@@ -496,5 +496,3 @@ The `adaptor` package lets Fiber and `net/http` interoperate so you can:
 - Run Fiber apps inside `net/http`
 - Convert `fiber.Ctx` to `http.Request`
 - Propagate Fiber's user context into adapted `net/http` handlers
-
-This makes it straightforward to integrate Fiber with existing Go projects or migrate between frameworks.

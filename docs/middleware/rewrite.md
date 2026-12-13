@@ -4,7 +4,7 @@ id: rewrite
 
 # Rewrite
 
-The Rewrite middleware remaps the request path using custom rules, helping with backward compatibility and cleaner URLs. Rules are tried in the order you write them and the first match wins.
+The Rewrite middleware remaps the request path using custom rules, for example to keep old URLs working or to serve cleaner ones. Rules are tried in the order you write them and the first match wins.
 
 ## Signatures
 

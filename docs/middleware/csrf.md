@@ -57,15 +57,15 @@ app.Use(csrf.New(csrf.Config{
 
 :::
 
-1. **Always use HTTPS** in production
-2. **Use sessions** for authenticated applications
-3. **Set `CookieSecure: true`** and appropriate SameSite values
-4. **Implement XSS protection** alongside CSRF
-5. **Regenerate tokens** after auth changes. With `Session`, the token is session data and `Regenerate()` keeps it, so delete it at login too: `csrf.HandlerFromContext(c).DeleteToken(c)`
-6. **Use `__Host-` cookie prefix** when possible
+1. Always use HTTPS in production
+2. Use sessions for authenticated applications
+3. Set `CookieSecure: true` and appropriate SameSite values
+4. Implement XSS protection alongside CSRF
+5. Regenerate tokens after auth changes. With `Session`, the token is session data and `Regenerate()` keeps it, so delete it at login too: `csrf.HandlerFromContext(c).DeleteToken(c)`
+6. Use the `__Host-` cookie prefix when possible
 
 :::warning BREACH Protection
-To mitigate BREACH attacks, ensure your pages are served over HTTPS, disable HTTP compression, and implement rate limiting for requests. The CSRF token is sent as a header on every request, so if you include the token in a page that is vulnerable to BREACH, an attacker may be able to extract the token.
+To mitigate BREACH attacks, serve your pages over HTTPS, disable HTTP compression, and implement rate limiting for requests. The CSRF token is sent as a header on every request, so if you include the token in a page that is vulnerable to BREACH, an attacker may be able to extract the token.
 :::
 
 ## Configuration by Application Type
@@ -151,7 +151,7 @@ Shared with `net/http`, but different from `csrf.New`:
 
 ## Recipes for Common Use Cases
 
-- **With Sessions**: [CSRF with Session Recipe](https://github.com/gofiber/recipes/tree/master/csrf-with-session) - More secure Synchronizer Token pattern
+- With sessions: [CSRF with Session Recipe](https://github.com/gofiber/recipes/tree/master/csrf-with-session), which uses the more secure Synchronizer Token pattern
 
 ## Using CSRF Tokens
 
@@ -215,11 +215,11 @@ async function makeRequest(url, data) {
 
 ## Security Model
 
-The middleware employs a robust, defense-in-depth strategy to protect against CSRF attacks. The primary defense is token-based validation, which operates in one of two modes depending on your configuration. This is supplemented by a mandatory secondary check on the request's origin. This section describes `csrf.New`; `csrf.NewCrossOriginProtection` validates neither tokens nor the `Referer` header, see [Cross-Origin Protection Without Tokens](#cross-origin-protection-without-tokens).
+The middleware uses defense in depth against CSRF attacks. The primary defense is token-based validation, which operates in one of two modes depending on your configuration, and a mandatory secondary check on the request's origin supplements it. This section describes `csrf.New`; `csrf.NewCrossOriginProtection` validates neither tokens nor the `Referer` header, see [Cross-Origin Protection Without Tokens](#cross-origin-protection-without-tokens).
 
 ### Fetch Metadata Guardrails
 
-- **Sec-Fetch-Site**: For unsafe methods, the middleware inspects the [`Sec-Fetch-Site`](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Sec-Fetch-Site) header when present. If the header value (compared case-insensitively, ignoring surrounding spaces) is not one of "same-origin", "none", "same-site", or "cross-site", the request is rejected with `ErrFetchSiteInvalid`. If the header is valid or absent, the request proceeds to the standard origin and token validation checks. This provides an early check to block requests with invalid `Sec-Fetch-Site` values, while allowing legitimate same-site and cross-site requests to be validated by the existing mechanisms.
+- For unsafe methods, the middleware inspects the [`Sec-Fetch-Site`](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Sec-Fetch-Site) header when present. If the header value (compared case-insensitively, ignoring surrounding spaces) is not one of "same-origin", "none", "same-site", or "cross-site", the request is rejected with `ErrFetchSiteInvalid`. If the header is valid or absent, the request proceeds to the standard origin and token validation checks.
 
 ### 1. Token Validation Patterns
 
@@ -227,33 +227,33 @@ The middleware employs a robust, defense-in-depth strategy to protect against CS
 
 This is the default pattern, used when a `Session` store is **not** configured. It is a "semi-stateless" approach; while it doesn't tie tokens to a specific user session, the server still maintains a record of all validly issued tokens.
 
-- **How it Works:**
+- How it works:
   1. On a user's first visit (or a safe request like `GET`), the middleware generates a unique token.
   2. This token is sent to the client in a `Set-Cookie` header.
   3. The server also stores this token (in memory by default or in the configured `Storage`). It confirms the token is server-generated and still valid, but it is not tied to a specific user.
   4. For subsequent unsafe requests (e.g., `POST`, `PUT`), the client must read the token from the cookie and echo it in a different location, such as the `X-Csrf-Token` header.
 
-- **Validation:** The middleware validates three things: that the token from the header/form **exactly matches** the token from the cookie, that the token **exists** in the server-side storage, and that it **has not expired**.
-- **Why it is secure:** Attackers on a malicious domain cannot read the victim's cookie to forge a matching header. They also cannot invent a token because it wouldn't exist in the server's storage registry.
+- Validation: the middleware checks that the token from the header/form exactly matches the token from the cookie, that the token exists in the server-side storage, and that it has not expired.
+- Why it is secure: attackers on a malicious domain cannot read the victim's cookie to forge a matching header. They also cannot invent a token because it wouldn't exist in the server's storage registry.
 
 #### Synchronizer Token (Session-Based Mode)
 
-This is a more secure, stateful pattern that is **automatically enabled** when you provide a `Session` store in the configuration.
+This is a more secure, stateful pattern that is enabled automatically when you provide a `Session` store in the configuration.
 
-- **How it Works:**
+- How it works:
   1. A unique token is generated and stored directly within the user's session data on the server.
   2. The token is also sent to the client as a cookie.
   3. For unsafe requests, the client sends the token back in a header or form field.
 
-- **Validation:** The middleware performs a multi-step validation:
-  1. It first performs the standard **Double Submit Cookie check**: the token from the header/form must exactly match the token from the cookie. This is a fast and efficient first line of defense, and there is little benefit of skipping it.
-  2. It then validates that this token exists and is valid within the user's **server-side session**. This is the authoritative check that ties the token to the authenticated user.
+- Validation: the middleware validates in two steps:
+  1. It first performs the standard Double Submit Cookie check: the token from the header/form must exactly match the token from the cookie. This check is fast, and skipping it would gain little.
+  2. It then validates that this token exists and is valid within the user's server-side session. This is the authoritative check that ties the token to the authenticated user.
 
-- **Why it is more secure:** Tying the token to the server-side session provides the strongest CSRF protection, as the token is then guaranteed to have been generated for the specific user. While browsers automatically send the required cookie, custom API clients must remember to include the cookie with their requests for validation to succeed.
+- Why it is more secure: tying the token to the server-side session provides the strongest CSRF protection, as the token is then guaranteed to have been generated for the specific user. While browsers automatically send the required cookie, custom API clients must remember to include the cookie with their requests for validation to succeed.
 
-- **Several session middleware:** the token is kept in the session of the middleware of the store you give as `Session`, whichever other session middleware runs. When that store has no middleware in the request, the token goes to the innermost session middleware, the last to run, unless that one has a `Codec`, whose sessions cannot hold it (see below).
+- Several session middleware: the token is kept in the session of the middleware of the store you give as `Session`, whichever other session middleware runs. When that store has no middleware in the request, the token goes to the innermost session middleware, the last to run, unless that one has a `Codec`, whose sessions cannot hold it (see below).
 
-- **No session store with a codec:** the token is kept under a key that is not a string, which a store with a `Codec` does not hold, so `csrf.New` panics when `Session` is such a store. A session middleware with a `Codec` cannot hold it either: when the store you give as `Session` has no middleware in the request and the innermost one has a `Codec`, `csrf` keeps no token, refuses unsafe requests and logs a warning once. Give `Session` a store without a `Codec` and run its middleware in front of `csrf`, or use `Storage`.
+- No session store with a codec: the token is kept under a key that is not a string, which a store with a `Codec` does not hold, so `csrf.New` panics when `Session` is such a store. A session middleware with a `Codec` cannot hold it either: when the store you give as `Session` has no middleware in the request and the innermost one has a `Codec`, `csrf` keeps no token, refuses unsafe requests and logs a warning once. Give `Session` a store without a `Codec` and run its middleware in front of `csrf`, or use `Storage`.
 
 ```go
 // Enable the more secure Synchronizer Token pattern
@@ -264,7 +264,7 @@ app.Use(csrf.New(csrf.Config{
 
 ### 2. Origin & Referer Validation
 
-As a crucial second layer of defense, the middleware checks the origin of every unsafe request before it looks at the token.
+As a second layer of defense, the middleware checks the origin of every unsafe request before it looks at the token.
 
 - If the request has an `Origin` header other than `null`, its scheme and host **must** match the scheme and host of the request or be explicitly allowed in the `TrustedOrigins` list. Default ports are treated as equal only in the comparison with the request (`example.com` and `example.com:443` match on HTTPS). An IPv6 host matches in any spelling, in the comparison with the request and in `TrustedOrigins` alike: `http://[::1]:3000` matches `Host: [0:0:0:0:0:0:0:1]:3000` and the entry `http://[0:0:0:0:0:0:0:1]:3000`. A host outside ASCII in an entry is converted to the Punycode form browsers send, so `https://münchen.example` trusts `Origin: https://xn--mnchen-3ya.example`. Apart from that a `TrustedOrigins` entry is matched as written: `https://a.example` does not match `Origin: https://a.example:443`, and `https://a.example:443` does not match an `Origin` without the port. Browsers send `Origin` without a default port, so write entries without one. This applies to HTTP and HTTPS requests alike.
 - If `Origin` is absent or `null` and the connection is HTTPS, the `Referer` header takes its place: it **must** be present and match in the same way. Over plain HTTP, a request with no `Origin` (or `Origin: null`) has nothing to compare and goes on to token validation.
@@ -276,31 +276,28 @@ As a crucial second layer of defense, the middleware checks the origin of every 
 
 This middleware uses the shared `extractors` package for token extraction. For full details on extractor types, chaining, security, and advanced usage, see the [Extractors Guide](../guide/extractors).
 
-**Extractor Source Constants:**
 Extractor source constants (such as `SourceHeader`, `SourceForm`, etc.) are defined in the shared extractors package, not in the CSRF middleware itself. Refer to the Extractors Guide for their definitions and usage.
 
 ### CSRF-Specific Extractor Notes
 
 For CSRF protection, prefer secure extraction methods:
 
-- **Headers** (`extractors.FromHeader("X-Csrf-Token")`) – Most secure, not logged in URLs
-- **Form data** (`extractors.FromForm("_csrf")`) – Secure for form submissions. It also accepts a value in the query string (see [Extractor Behavior](../guide/extractors#extractor-behavior)), so submit the token in the form body
-- **Avoid URL parameters** – Query/param extractors expose tokens in logs and browser history
+- Headers (`extractors.FromHeader("X-Csrf-Token")`): most secure, not logged in URLs
+- Form data (`extractors.FromForm("_csrf")`): secure for form submissions. It also accepts a value in the query string (see [Extractor Behavior](../guide/extractors#extractor-behavior)), so submit the token in the form body
+- Avoid URL parameters: query/param extractors expose tokens in logs and browser history
 
 :::note What about cookies?
-**Cookies are generally not a secure source for CSRF tokens.** The middleware will panic if you configure an extractor that reads from cookies with the same name as your CSRF cookie. This is because reading the CSRF token from a cookie with the same name as the CSRF cookie defeats CSRF protection entirely, as the extracted token will always match the cookie value, allowing any CSRF attack to succeed.
+Cookies are generally not a secure source for CSRF tokens. The middleware panics if you configure an extractor that reads from a cookie with the same name as your CSRF cookie: the extracted token would always match the cookie value, which defeats CSRF protection entirely and lets any CSRF attack succeed.
 
-**Advanced usage:**
 In rare cases, you may securely extract a CSRF token from a cookie if:
 
 - You read from a different cookie (not the CSRF cookie itself)
 - You use multiple cookies for custom validation
 - You implement custom logic across different cookie sources
 
-If you do this, set the extractor’s `Source` to `SourceCookie` and use a cookie name that differs from your CSRF cookie. The middleware accepts a different cookie and panics only when an extractor with `Source` set to `SourceCookie` has a `Key` equal to the CSRF cookie name. A name that differs only in letter case is accepted too, with a logged warning.
+If you do this, set the extractor's `Source` to `SourceCookie` and use a cookie name that differs from your CSRF cookie. The middleware accepts a different cookie and panics only when an extractor with `Source` set to `SourceCookie` has a `Key` equal to the CSRF cookie name. A name that differs only in letter case is accepted too, with a logged warning.
 
-**Warning:**
-Cookie-based extraction is strongly discouraged, as it is easy to misconfigure and creates security risks. Prefer extracting tokens from headers or form fields for robust CSRF protection. See the [Extractors Guide](../guide/extractors#security-considerations) for more details.
+Cookie-based extraction is strongly discouraged: it is easy to misconfigure and creates security risks. Prefer extracting tokens from headers or form fields. See the [Extractors Guide](../guide/extractors#security-considerations) for more details.
 :::
 
 ### Route-Specific Configuration
@@ -326,7 +323,7 @@ forms.Use(csrf.New(csrf.Config{
 For specialized CSRF token extraction needs, you can create custom extractors. See the [Extractors Guide](../guide/extractors#custom-extraction-logic) for advanced patterns and security notes.
 
 :::danger Never Extract from Cookies
-**NEVER create custom extractors that read from cookies using the same `CookieName` as your CSRF configuration.** This completely defeats CSRF protection by making the extracted token always match the cookie value, allowing any CSRF attack to succeed.
+Never create custom extractors that read from cookies using the same `CookieName` as your CSRF configuration. The extracted token would then always match the cookie value, which defeats CSRF protection completely and lets any CSRF attack succeed.
 
 ```go
 // ❌ NEVER DO THIS - Completely defeats CSRF protection
@@ -345,7 +342,7 @@ app.Use(csrf.New(csrf.Config{
 }))
 ```
 
-The middleware uses the **Double Submit Cookie** pattern – it compares the extracted token against the cookie value. If you configure an extractor that reads from the same cookie, it will panic because they will always match and provide zero CSRF protection.
+The middleware uses the Double Submit Cookie pattern: it compares the extracted token against the cookie value. If you configure an extractor that reads from the same cookie, the middleware panics, because the two would always match and provide no CSRF protection.
 
 The panic is based on the extractor's declared `Source` and `Key`, so it only catches an extractor with `Source` set to `extractors.SourceCookie` and `Key` equal to the CSRF cookie name, such as `extractors.FromCookie("csrf_")`, also when it is nested in a `Chain`. The middleware cannot look inside a custom `Extract` function, so `badExtractor` above is accepted without a panic and offers no protection.
 :::

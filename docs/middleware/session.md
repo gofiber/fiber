@@ -114,12 +114,7 @@ app.Post("/login", func(c fiber.Ctx) error {
 })
 ```
 
-**Benefits:**
-
-- Automatic session saving
-- Automatic resource cleanup
-- No manual lifecycle management
-- Thread-safe operations
+The middleware saves the session and cleans up its resources for you, so there is no lifecycle to manage by hand. Its operations are thread-safe.
 
 ### Store Pattern (Advanced)
 
@@ -152,11 +147,7 @@ func backgroundTask(sessionID string) {
 }
 ```
 
-**Requirements:**
-
-- Must call `sess.Release()` when done
-- Must call `sess.Save()` to persist changes
-- Handle errors manually
+With the store pattern you must call `sess.Release()` when done and `sess.Save()` to persist changes, and handle errors yourself.
 
 ### Multiple Sessions per Request
 
@@ -217,7 +208,7 @@ app.Get("/auth/callback", func(c fiber.Ctx) error {
 
 ### Authentication Flow
 
-Understanding session lifecycle during authentication is crucial for security.
+Regenerate the session ID at login to prevent session fixation, and reset the session at logout, which clears its data and gives it a new ID.
 
 #### Basic Login/Logout
 
@@ -359,7 +350,7 @@ Registering the cache first relies on the cookie the session middleware writes. 
 
 ### Authentication Middleware
 
-This is a basic example of an authentication middleware that checks if a user is logged in before accessing protected routes.
+The middleware below checks whether a user is logged in before they reach a protected route.
 
 ```go
 // Authentication check middleware
@@ -393,7 +384,7 @@ app.Use(session.New(session.Config{
 }))
 ```
 
-**How it works:**
+How it works:
 
 - `IdleTimeout`: Storage automatically removes sessions after inactivity period
   - Any route that uses the middleware will reset the idle timer
@@ -404,7 +395,7 @@ app.Use(session.New(session.Config{
   - The cookie's `Max-Age` counts whole seconds and is rounded down, so the cookie can expire up to a second before the deadline. With an `AbsoluteTimeout` equal to the `IdleTimeout`, the first cookie of a session says one second less than the idle timeout
   - A session that was stored before the option was set has no deadline: it ends with the idle timeout alone, until it is reset
   - A session that was stored with a deadline keeps it after the option is turned off: once the deadline has passed, the session starts over, without one, and `store.GetByID` no longer finds it. Only a store with the option cuts the record and the cookie down to the time that is left: without it a save keeps them for the idle timeout, and the session ends at the first request after its deadline
-- No manual cleanup required - the storage layer handles this
+- No manual cleanup is required: the storage layer handles this
 
 ## Session ID Extractors
 
@@ -432,7 +423,7 @@ extractors.FromQuery("session_id")
 extractors.FromParam("id")
 ```
 
-**Session Response Behavior:**
+What the session writes to the response depends on the extractor:
 
 - Cookie extractors: set cookie in the response
 - Header extractors (non-Authorization): set header in the response
@@ -449,9 +440,7 @@ app.Use(session.New(session.Config{
 }))
 ```
 
-**Response Behavior with Chained Extractors:**
-
-Only cookie and non-Authorization header extractors contribute to response setting. Others are read-only.
+In a chain, only cookie and non-Authorization header extractors set values in the response. The others are read-only.
 
 - Cookie + Header (non-Auth) extractors: both cookie and header are set
 - Only Cookie extractors: only cookie is set
@@ -694,7 +683,7 @@ if ok {
 }
 ```
 
-**Important Notes:**
+Notes:
 
 - Custom types must be registered before using them in sessions
 - Registration must happen during application startup
@@ -761,29 +750,29 @@ The allocations are counted by `Benchmark_Codec_Request` and move by one or two 
 | `GetInto`, `GetAs`   | assign, or assert, the stored value             | decode only that value: `GetInto` into your variable, `GetAs` into a new value               |
 | A read               | of a struct, map or slice makes the save encode again | never changes the session                                                              |
 
-- **`GetInto` and `GetAs` have the same signatures in both modes**, so code that uses them compiles with either, but they do not always give the same result, and they check different things. Without a codec they check the Go type of what was stored. With one they decode what was stored into the type you ask for, which works for every type whose fields fit: a `User` stored and read as an `Admin` with the same fields decodes, an `int` reads as a `float64` or an `int64`, and an object none of whose fields fit decodes to a zero value without an error. Do not use the Go type of a stored value to tell kinds of values apart, in an authorization check for one: store a field that says what it is and check that. An interface type such as `fmt.Stringer` works as a target without a codec and fails with one. `GetInto(key, &target)` returns `ErrKeyNotFound` for a missing key and leaves the target alone when it fails; with a codec it replaces what the target held, it does not merge into it, and a target that is still empty is decoded into directly, which copies nothing. `GetAs[V]` reports `false` instead of an error. A stored `nil` (JSON `null`) reads as the zero value, and `GetAs` says `true` for it with a codec and `false` without. `GetAs` takes a `*session.Session` or a `*session.Middleware` and nothing else compiles: a type that embeds one passes the one it embeds.
-- **`Get` returns the generic form of the value**, and it differs between codecs: `JSONCodec` gives `float64` for every number, `string` for a `[]byte` or a `time.Time`, `[]any` and `map[string]any`; a msgpack library gives integers of other widths. A number above 2^53 does not survive as a `float64`, and a map you change after `Get` is not stored. Use `GetInto` or `GetAs` for anything but a string or a flag. A value that does not decode is returned as its encoded bytes, so that it is never taken for a missing key.
-- **A codec keeps what its format keeps.** `JSONCodec` replaces the bytes of a string that are not valid UTF-8 with the Unicode replacement character, cannot encode `NaN` or `±Inf` (the save fails), gives back a number held by an `any` field as a `float64`, and leaves out the fields that are not exported, as gob does. A round trip of a value through the codec in a test shows what it loses before you store it.
-- **A value that cannot be encoded**, or a key that is not a string, is remembered with its key, and `Save` fails with it while it is not made up for by another `Set` or a `Delete` of the key, as it does for gob until the value is replaced. The key keeps the value it had until then, which `Get` still returns. A new session whose `Set` failed is not "empty": `SkipEmptySessions` does not skip it.
-- **Every `Get`, `GetAs` and `GetInto` decodes again**; read a value once and keep it. A variable that you reuse for `GetInto` is safe: the old value is gone, not merged.
+- `GetInto` and `GetAs` have the same signatures in both modes, so code that uses them compiles with either, but they do not always give the same result, and they check different things. Without a codec they check the Go type of what was stored. With one they decode what was stored into the type you ask for, which works for every type whose fields fit: a `User` stored and read as an `Admin` with the same fields decodes, an `int` reads as a `float64` or an `int64`, and an object none of whose fields fit decodes to a zero value without an error. Do not use the Go type of a stored value to tell kinds of values apart, in an authorization check for one: store a field that says what it is and check that. An interface type such as `fmt.Stringer` works as a target without a codec and fails with one. `GetInto(key, &target)` returns `ErrKeyNotFound` for a missing key and leaves the target alone when it fails; with a codec it replaces what the target held, it does not merge into it, and a target that is still empty is decoded into directly, which copies nothing. `GetAs[V]` reports `false` instead of an error. A stored `nil` (JSON `null`) reads as the zero value, and `GetAs` says `true` for it with a codec and `false` without. `GetAs` takes a `*session.Session` or a `*session.Middleware` and nothing else compiles: a type that embeds one passes the one it embeds.
+- `Get` returns the generic form of the value, and it differs between codecs: `JSONCodec` gives `float64` for every number, `string` for a `[]byte` or a `time.Time`, `[]any` and `map[string]any`; a msgpack library gives integers of other widths. A number above 2^53 does not survive as a `float64`, and a map you change after `Get` is not stored. Use `GetInto` or `GetAs` for anything but a string or a flag. A value that does not decode is returned as its encoded bytes, so that it is never taken for a missing key.
+- A codec keeps what its format keeps. `JSONCodec` replaces the bytes of a string that are not valid UTF-8 with the Unicode replacement character, cannot encode `NaN` or `±Inf` (the save fails), gives back a number held by an `any` field as a `float64`, and leaves out the fields that are not exported, as gob does. A round trip of a value through the codec in a test shows what it loses before you store it.
+- A value that cannot be encoded, or a key that is not a string, is remembered with its key, and `Save` fails with it while it is not made up for by another `Set` or a `Delete` of the key, as it does for gob until the value is replaced. The key keeps the value it had until then, which `Get` still returns. A new session whose `Set` failed is not "empty": `SkipEmptySessions` does not skip it.
+- Every `Get`, `GetAs` and `GetInto` decodes again; read a value once and keep it. A variable that you reuse for `GetInto` is safe: the old value is gone, not merged.
 
 #### When gob is the better choice
 
 A codec decodes a value every time it is read and encodes it every time it is set, where gob decodes the whole session once per request and encodes it once per save. For a session of a few small values, of which a request reads or changes a few, that is much less work (the table above), and the record is about half the size of the gob stream. It is more work when a request:
 
-- **keeps nothing but plain values in the session:** strings, booleans, `[]byte`, numbers of the predeclared types and `time.Time`. Such a session is read and written without the set-up the table above counts, in about as many allocations as with a codec, and `Get` returns the type that was stored.
-- **reads the same value again and again.** A request that reads the same struct 20 times takes about 2.5 times as long as with gob, and one that reads it 100 times about 13 times. Read it once and keep it.
-- **sets the same key again and again.** A request that sets the same struct 1000 times takes about 10 times as long as with gob, which encodes the last value once.
-- **handles large strings, `[]byte` or arrays of numbers.** `JSONCodec` takes about 5 times as long to read a string or `[]byte` of 100 KiB, 16 times when the string is full of characters that JSON escapes, and about 3 times for 1000 floats, whose record is also about 1.8 times as large. Keep such data out of the session, or use a store without a codec for it.
+- keeps nothing but plain values in the session: strings, booleans, `[]byte`, numbers of the predeclared types and `time.Time`. Such a session is read and written without the set-up the table above counts, in about as many allocations as with a codec, and `Get` returns the type that was stored.
+- reads the same value again and again. A request that reads the same struct 20 times takes about 2.5 times as long as with gob, and one that reads it 100 times about 13 times. Read it once and keep it.
+- sets the same key again and again. A request that sets the same struct 1000 times takes about 10 times as long as with gob, which encodes the last value once.
+- handles large strings, `[]byte` or arrays of numbers. `JSONCodec` takes about 5 times as long to read a string or `[]byte` of 100 KiB, 16 times when the string is full of characters that JSON escapes, and about 3 times for 1000 floats, whose record is also about 1.8 times as large. Keep such data out of the session, or use a store without a codec for it.
 
 These are rough figures of `JSONCodec`, measured on one machine with benchmarks that are not part of the repository, and a codec of another library will differ. Measure with a session of the size of yours: `Benchmark_Codec_Request` in `codec_test.go` is a start.
 
 #### Turning it on, and off
 
-- **Sessions that exist stay as they are.** A session that was stored by a store without a codec is read as before, with typed values from `Get`, and is written as gob until it ends or is reset: `Reset` and `Destroy` start it over as a session of the store, and so does a visitor who comes without one. Nothing is converted, since a conversion cannot keep every value: a string with bytes that are not UTF-8, a field that JSON hides, a key that is not a string. A session that stays in use, or that is only rotated with `Regenerate`, stays gob until it ends, so read values with `GetAs` and `GetInto` meanwhile, which work for both, and keep `RegisterType` for your custom types until those sessions have expired: a session stored as gob is decoded and encoded with gob, so a value of a type that is not registered fails the load with a `500`, and a `Set` of one fails the save with a `500`, also of a type that you only started to store with the codec. The error says that the session stays gob.
-- **A store that cannot read a record treats it as a session that does not exist.** A store without a codec meets a record when the option was turned off again or has not reached every instance yet; a store meets a record of another codec after the codec was changed. The visitor gets a new session, which looks like a logout and is not an outage, and one warning is logged per store. The record is left alone for the instance that can read it, where it stays the session of whoever holds its ID until its time to live runs out. A request that ends its session ends the record it named with it: `Destroy` and `Reset` also delete the record that the new session took the place of, so a logout that reaches an instance which cannot read the record still holds on the ones that can. That reaches the record only in the request that named it: once an earlier request to such an instance has saved the new session, the visitor's cookie names that one, and no logout finds the old record again. `Regenerate` leaves the record alone. A record that the session middleware of another store has loaded in the same request is that store's session, and is left alone whatever the store that cannot read it does with its own. If the warning keeps coming, stores with different codecs share a storage and a session cookie, in two applications or in one: give stores that read the same cookie or header the same codec. A store that cannot read the session of the other starts a new session on every request, whose ID the cookie of the other replaces; and when both are used through `store.Get`, without session middleware, it cannot tell that the other has loaded the record, and ends the record with its own session.
-- **Roll out in two steps.** A release that does not have this feature cannot read a record, and answers every request that carries one with a `500`, without a new cookie, until the record's time to live has passed: a rolling deployment that still runs such instances, or a rollback of the release and not only of the option, locks those visitors out. Deploy a release that has the feature with the option off everywhere first, and turn the option on after that. Then turn it on for every instance at once, or give the new instances their own `StorageKeyPrefix` or cookie name: while instances with and without the option run together, a visitor whose request lands on one that cannot read the session is logged out, and a record that has been written is not damaged by it.
-- **`csrf` cannot use a session store with a codec**: it keeps its token under a key that is not a string. `csrf.New` panics when `csrf.Config.Session` is such a store. A session middleware with a codec in front of `csrf` cannot hold it either: when the store you give `csrf` has no middleware in the request, `csrf` does not use the middleware with the codec, keeps no token, refuses unsafe requests and logs a warning once. Keep the token in `csrf.Config.Storage`, or run the middleware of the store you give `csrf` in front of it, with no codec.
+- Sessions that exist stay as they are. A session that was stored by a store without a codec is read as before, with typed values from `Get`, and is written as gob until it ends or is reset: `Reset` and `Destroy` start it over as a session of the store, and so does a visitor who comes without one. Nothing is converted, since a conversion cannot keep every value: a string with bytes that are not UTF-8, a field that JSON hides, a key that is not a string. A session that stays in use, or that is only rotated with `Regenerate`, stays gob until it ends, so read values with `GetAs` and `GetInto` meanwhile, which work for both, and keep `RegisterType` for your custom types until those sessions have expired: a session stored as gob is decoded and encoded with gob, so a value of a type that is not registered fails the load with a `500`, and a `Set` of one fails the save with a `500`, also of a type that you only started to store with the codec. The error says that the session stays gob.
+- A store that cannot read a record treats it as a session that does not exist. A store without a codec meets a record when the option was turned off again or has not reached every instance yet; a store meets a record of another codec after the codec was changed. The visitor gets a new session, which looks like a logout and is not an outage, and one warning is logged per store. The record is left alone for the instance that can read it, where it stays the session of whoever holds its ID until its time to live runs out. A request that ends its session ends the record it named with it: `Destroy` and `Reset` also delete the record that the new session took the place of, so a logout that reaches an instance which cannot read the record still holds on the ones that can. That reaches the record only in the request that named it: once an earlier request to such an instance has saved the new session, the visitor's cookie names that one, and no logout finds the old record again. `Regenerate` leaves the record alone. A record that the session middleware of another store has loaded in the same request is that store's session, and is left alone whatever the store that cannot read it does with its own. If the warning keeps coming, stores with different codecs share a storage and a session cookie, in two applications or in one: give stores that read the same cookie or header the same codec. A store that cannot read the session of the other starts a new session on every request, whose ID the cookie of the other replaces; and when both are used through `store.Get`, without session middleware, it cannot tell that the other has loaded the record, and ends the record with its own session.
+- Roll out in two steps. A release that does not have this feature cannot read a record, and answers every request that carries one with a `500`, without a new cookie, until the record's time to live has passed: a rolling deployment that still runs such instances, or a rollback of the release and not only of the option, locks those visitors out. Deploy a release that has the feature with the option off everywhere first, and turn the option on after that. Then turn it on for every instance at once, or give the new instances their own `StorageKeyPrefix` or cookie name: while instances with and without the option run together, a visitor whose request lands on one that cannot read the session is logged out, and a record that has been written is not damaged by it.
+- `csrf` cannot use a session store with a codec: it keeps its token under a key that is not a string. `csrf.New` panics when `csrf.Config.Session` is such a store. A session middleware with a codec in front of `csrf` cannot hold it either: when the store you give `csrf` has no middleware in the request, `csrf` does not use the middleware with the codec, keeps no token, refuses unsafe requests and logs a warning once. Keep the token in `csrf.Config.Storage`, or run the middleware of the store you give `csrf` in front of it, with no codec.
 - A record that is damaged is an error for a store with a codec, with the cause in the message. A store without a codec cannot tell it from a record it cannot read, and treats it as a session that does not exist. `store.GetByID` returns `ErrSessionIDNotFoundInStore` for a record its store cannot read.
 
 #### The record
@@ -794,10 +783,10 @@ A record is `00 'F' 'S' 'R'`, a version, the name of the codec, the absolute dea
 
 ### v2 to v3 Breaking Changes
 
-1. **Function Signature**: `session.New()` now returns middleware handler, not store
-2. **Session ID Extraction**: `KeyLookup` replaced with `Extractor` functions
-3. **Lifecycle Management**: Manual `Release()` required for store pattern
-4. **Timeout Handling**: `Expiration` split into `IdleTimeout` and `AbsoluteTimeout`
+1. `session.New()` now returns a middleware handler, not a store
+2. `KeyLookup` is replaced with `Extractor` functions
+3. The store pattern requires a manual `Release()`
+4. `Expiration` is split into `IdleTimeout` and `AbsoluteTimeout`
 
 ### Migration Examples
 

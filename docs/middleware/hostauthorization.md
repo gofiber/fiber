@@ -4,7 +4,7 @@ id: hostauthorization
 
 # Host Authorization
 
-Host authorization middleware for [Fiber](https://github.com/gofiber/fiber) that validates the incoming `Host` header against a configurable allowlist. Protects against [DNS rebinding attacks](https://en.wikipedia.org/wiki/DNS_rebinding) where an attacker-controlled domain resolves to the application's internal IP, causing browsers to send requests with a malicious Host header.
+Host authorization middleware for [Fiber](https://github.com/gofiber/fiber) that validates the incoming `Host` header against a configurable allowlist. It protects against [DNS rebinding attacks](https://en.wikipedia.org/wiki/DNS_rebinding), in which an attacker-controlled domain resolves to the application's internal IP and browsers then send requests with a malicious Host header.
 
 ## Signatures
 
@@ -62,7 +62,7 @@ AllowedHosts: []string{"myapp.com", "*.myapp.com"},
 
 ### Internationalized Domain Names (IDN)
 
-Browsers always transmit the `Host` header in ASCII (Punycode) form, so IDN entries in `AllowedHosts` are converted to Punycode at startup. You can configure entries in either form — they are equivalent:
+Browsers always transmit the `Host` header in ASCII (Punycode) form, so IDN entries in `AllowedHosts` are converted to Punycode at startup. You can configure entries in either form; the two are equivalent:
 
 ```go
 AllowedHosts: []string{"münchen.example.com"}                 // Unicode
@@ -113,7 +113,7 @@ app.Use(hostauthorization.New(hostauthorization.Config{
 
 ### Custom Error Response
 
-The default response is **403 Forbidden**. **421 Misdirected Request** ([RFC 9110 §15.5.20](https://www.rfc-editor.org/rfc/rfc9110#section-15.5.20)) is a semantically closer choice for "wrong host for this server" — CDNs like Cloudflare and Fastly use it for this case. Either is reasonable; pick one via `ErrorHandler`:
+The default response is 403 Forbidden. 421 Misdirected Request ([RFC 9110 §15.5.20](https://www.rfc-editor.org/rfc/rfc9110#section-15.5.20)) is semantically closer for "wrong host for this server", and CDNs like Cloudflare and Fastly use it for this case. Either is reasonable; pick one via `ErrorHandler`:
 
 ```go
 // 403 with a JSON body
@@ -137,7 +137,7 @@ app.Use(hostauthorization.New(hostauthorization.Config{
 
 ### Combined with Domain() Router
 
-`hostauthorization` acts as a security gate; [`Domain()`](https://docs.gofiber.io/api/app#domain) handles routing:
+`hostauthorization` rejects requests for hosts that are not allowed, and [`Domain()`](https://docs.gofiber.io/api/app#domain) routes the allowed ones to their handlers:
 
 ```go
 // Security layer — reject anything not from our hosts
@@ -171,15 +171,15 @@ Either `AllowedHosts` or `AllowedHostsFunc` (or both) must be provided. The midd
 var ConfigDefault = Config{}
 ```
 
-There is no useful default — you must provide at least `AllowedHosts` or `AllowedHostsFunc`.
+There is no useful default: you must provide at least `AllowedHosts` or `AllowedHostsFunc`.
 
 ## Host Matching
 
 The middleware matches hosts in this order:
 
-1. **Exact match** — case-insensitive, port and trailing dot stripped, IDN labels in Punycode form
-2. **Subdomain wildcard** — `"*.myapp.com"` matches `api.myapp.com` but not `myapp.com`
-3. **AllowedHostsFunc** — called only if no static rule matched
+1. Exact match: case-insensitive, with the port and trailing dot stripped and IDN labels in Punycode form
+2. Subdomain wildcard: `"*.myapp.com"` matches `api.myapp.com` but not `myapp.com`
+3. `AllowedHostsFunc`: called only if no static rule matched
 
 The first match wins. If nothing matches, `ErrorHandler` is called.
 
@@ -213,18 +213,18 @@ This middleware filters by the `Host` *header*, not by the client's source IP. [
 
 The middleware reads the host with `c.Host()`, which uses the first non-empty value of `X-Forwarded-Host` when [`TrustProxy`](https://docs.gofiber.io/api/fiber#trustproxy) is enabled and the request comes from a proxy listed in `TrustProxyConfig`. When `TrustProxy` is disabled (the default), `X-Forwarded-Host` is ignored and the raw `Host` header is used. Either value goes through the same validation, so a malformed `X-Forwarded-Host` is rejected too.
 
-fasthttp itself is HTTP/1.x only. HTTP/2 support requires an external library (e.g. `fasthttp2`) plugged in via `Server.NextProto`. Those libraries are responsible for mapping the HTTP/2 `:authority` pseudo-header to a Host value before the request reaches Fiber handlers, so the middleware should work transparently once H2 is wired up — but this is the H2 library's responsibility, not fasthttp's or this middleware's.
+fasthttp itself is HTTP/1.x only. HTTP/2 support requires an external library (e.g. `fasthttp2`) plugged in via `Server.NextProto`. That library, not fasthttp or this middleware, is responsible for mapping the HTTP/2 `:authority` pseudo-header to a Host value before the request reaches Fiber handlers. Once it does, the middleware should work unchanged over HTTP/2.
 
 ## RFC Compliance
 
-- **RFC 9110 Section 7.2** — Host and port are separate components; port is stripped before matching
-- **RFC 9110 Section 17.1** — Origin servers should reject misdirected requests
-- **RFC 9112 Section 3.2** — An HTTP/1.1 request without a Host header is answered with `400 Bad Request`; fasthttp does this before the middleware's response is sent
-- **RFC 1035** — `AllowedHosts` entries are validated against the 253-char total / 63-char per-label limits
-- Returns **403 Forbidden** (not 400) for a host that is not allowed, because the request is syntactically valid but semantically unauthorized. The same `403` is the default for an HTTP/1.0 request without `Host` and for a malformed host that fasthttp accepts. An HTTP/1.1 request with a missing or empty `Host`, or with a `Host` fasthttp cannot parse, gets `400 Bad Request` from fasthttp before routing, which is what RFC 9112 Section 3.2 asks for (a `Host` it cannot parse is the exception for a `//` or absolute-form target, see above). The middleware's `ErrorHandler` runs for it, but the app's `ErrorHandler` decides the final response (see [Host Normalization](#host-normalization))
+- RFC 9110 Section 7.2: host and port are separate components, and the port is stripped before matching
+- RFC 9110 Section 17.1: origin servers should reject misdirected requests
+- RFC 9112 Section 3.2: an HTTP/1.1 request without a Host header is answered with `400 Bad Request`; fasthttp does this before the middleware's response is sent
+- RFC 1035: `AllowedHosts` entries are validated against the 253-char total / 63-char per-label limits
+- Returns 403 Forbidden (not 400) for a host that is not allowed, because the request is syntactically valid but semantically unauthorized. The same `403` is the default for an HTTP/1.0 request without `Host` and for a malformed host that fasthttp accepts. An HTTP/1.1 request with a missing or empty `Host`, or with a `Host` fasthttp cannot parse, gets `400 Bad Request` from fasthttp before routing, which is what RFC 9112 Section 3.2 asks for (a `Host` it cannot parse is the exception for a `//` or absolute-form target, see above). The middleware's `ErrorHandler` runs for it, but the app's `ErrorHandler` decides the final response (see [Host Normalization](#host-normalization))
 
 :::note
-**RFC 9110 §15.5.20** defines **421 Misdirected Request** as a semantically closer response for host mismatches ("the request was directed at a server unable or unwilling to produce an authoritative response for the target URI"). CDNs like Cloudflare and Fastly use 421 for this case. To use 421 instead of 403, set a custom `ErrorHandler`:
+RFC 9110 §15.5.20 defines 421 Misdirected Request as a semantically closer response for host mismatches ("the request was directed at a server unable or unwilling to produce an authoritative response for the target URI"). CDNs like Cloudflare and Fastly use 421 for this case. To use 421 instead of 403, set a custom `ErrorHandler`:
 
 ```go
 ErrorHandler: func(c fiber.Ctx, err error) error {
