@@ -172,9 +172,9 @@ func (e *panicError) Stack() []byte {
 // net/http's server does. A panic with http.ErrAbortHandler aborts the exchange, as under net/http, and is not logged.
 //
 // The panic of a handler that hijacked the connection ends here, as net/http's server ends it: the connection is the
-// handler's, and the goroutine that ran the adaptor has returned. fasthttpadaptor would log it through the RequestCtx,
-// which the server takes back once the handler closed the connection, and may already have reset and read the next
-// request of another connection into: that request then skipped parsing its target and was routed as "/".
+// handler's, and the goroutine that ran the adaptor has returned. fasthttpadaptor would log it through the RequestCtx
+// once the hold has let go of that, when the server may already have reset it and read the next request of another
+// connection into it, which then skipped parsing its target and was routed as "/".
 //
 // Any other panic is recorded and panicked again. fasthttpadaptor then cuts the stream of a handler that flushed, which
 // it does not let hijack the connection after, and logs the panic only while the server has not closed that stream. It
