@@ -66,9 +66,9 @@ func (SlidingWindow) New(cfg *Config) fiber.Handler {
 		// Calculate how many hits can be made based on the current rate
 		remaining := maxRequests - e.rate(resetInSec, windowSec)
 
-		// A refusal answers 429, a failed request: SkipFailedRequests does not count it,
+		// A refusal answers 429, which neither Skip option counts (see skipsRefusal),
 		// so a client that retries is not refused for longer than one that waits.
-		uncounted := remaining < 0 && cfg.SkipFailedRequests
+		uncounted := remaining < 0 && (cfg.SkipFailedRequests || cfg.SkipSuccessfulRequests)
 		if uncounted {
 			e.currHits--
 		}
@@ -102,13 +102,13 @@ func (SlidingWindow) New(cfg *Config) fiber.Handler {
 
 		// Check if hits exceed the allowed maximum for this request
 		if remaining < 0 {
-			// A custom LimitReached can replace the 429: if SkipFailedRequests does not skip its status, the hit counts.
+			// A custom LimitReached can replace the 429: if no Skip option skips its status, the hit counts.
 			recount := uncounted && cfg.customLimitReached
 			if recount && manager.copiesKeys() {
 				key = utils.CopyString(key)
 			}
 			err = cfg.reject(c, retryAfter)
-			if recount && !failedRefusal(c, err) {
+			if recount && !cfg.skipsRefusal(c, err) {
 				if countErr := countSliding(reqCtx, cfg, manager, mu, key, windowExpiresAt, windowSec); countErr != nil {
 					return countErr
 				}
@@ -161,7 +161,7 @@ func (SlidingWindow) New(cfg *Config) fiber.Handler {
 	}
 }
 
-// countSliding counts the hit of a refusal whose response SkipFailedRequests does not skip, in the window it was taken in.
+// countSliding counts the hit of a refusal whose response no Skip option skips, in the window it was taken in.
 func countSliding(ctx context.Context, cfg *Config, m *manager, mu *sync.Mutex, key string, windowExpiresAt, windowSec uint64) error {
 	mu.Lock()
 	defer mu.Unlock()
