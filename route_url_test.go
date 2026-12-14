@@ -15,7 +15,7 @@ func Test_Route_URL_ParameterRepresentability(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
 		name, pattern, key, value, want string
-		unescape, reject                bool
+		unescape, reject, caseSensitive bool
 	}{
 		{name: "plain dot", pattern: "/user/:value", key: "value", value: ".", reject: true},
 		{name: "plain parent", pattern: "/user/:value", key: "value", value: "..", reject: true},
@@ -55,11 +55,15 @@ func Test_Route_URL_ParameterRepresentability(t *testing.T) {
 		{name: "encoded constant without UnescapePath", pattern: "/p/:value/a%20b", key: "value", value: "v", want: "/p/v/a%20b"},
 		{name: "question mark in constant without UnescapePath", pattern: `/p/:value/a\?b`, key: "value", value: "v", reject: true},
 		{name: "hash in static route without UnescapePath", pattern: "/a#b", key: "value", reject: true},
+		{name: "unreserved escape in constant without UnescapePath", pattern: "/p/:value/a%7Eb", key: "value", value: "v", reject: true},
+		{name: "lowercase hex escape in constant", pattern: "/p/:value/a%2fb", key: "value", value: "v", want: "/p/v/a%2fb"},
+		{name: "lowercase hex escape in case-sensitive constant", pattern: "/p/:value/a%2fb", key: "value", value: "v", caseSensitive: true, reject: true},
+		{name: "uppercase hex escape in case-sensitive constant", pattern: "/p/:value/a%2Fb", key: "value", value: "v", caseSensitive: true, want: "/p/v/a%2Fb"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			app := New(Config{UnescapePath: tc.unescape})
+			app := New(Config{UnescapePath: tc.unescape, CaseSensitive: tc.caseSensitive})
 			app.Get(tc.pattern, func(c Ctx) error { return c.SendString(c.Params(tc.key)) }).Name("target")
 			ctx := apptest.Ctx(t, app)
 			params := Map{tc.key: tc.value, "tail": "b"}

@@ -354,7 +354,9 @@ func buildRouteURL(route *Route, params Map) (string, error) {
 				}
 				// The router keeps %3F and %23 encoded, so no request path holds
 				// the '?' or '#' of the constant, and a raw one would end the path.
-				if strings.ContainsAny(segment.Const, "?#") {
+				// It also rewrites other escapes before comparing, so a constant
+				// holding an escape it rewrites can't be matched either.
+				if strings.ContainsAny(segment.Const, "?#") || !route.constSurvivesNormalization(segment.Const) {
 					return "", ErrRouteNotRepresentable
 				}
 			}
@@ -445,6 +447,18 @@ func appendRouteConstEscape(dst []byte, c string) []byte {
 		}
 	}
 	return dst
+}
+
+// constSurvivesNormalization reports whether a request path can hold the
+// route constant c. Without UnescapePath the router decodes escapes of
+// unreserved bytes and uppercases the hex of the others (see unescapeSafePath)
+// before comparing.
+func (r *Route) constSurvivesNormalization(c string) bool {
+	n := utils.UnsafeString(unescapeSafePath([]byte(c)))
+	if r.caseSensitive {
+		return n == c
+	}
+	return utils.EqualFold(n, c)
 }
 
 // slashLeavesParam reports whether a decoded slash in value ends up outside the parameter.
