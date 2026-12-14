@@ -10,16 +10,23 @@ import (
 
 func Test_item_hitBucket(t *testing.T) {
 	t.Parallel()
-	e := &item{currHits: 3, prevHits: 7}
+	e := &item{currHits: 3, prevHits: 7, exp: 100}
 
 	// Current window.
 	require.Equal(t, &e.currHits, e.hitBucket(100, 50, 60))
 
-	// Previous window.
+	// Previous window, once rotation has moved the entry on a window.
+	e.exp = 160
 	require.Equal(t, &e.prevHits, e.hitBucket(100, 130, 60))
 
 	// Aged out.
 	require.Nil(t, e.hitBucket(100, 200, 60))
+
+	// A later window of the same key in the same bucket position is not this hit's bucket.
+	e.exp = 190
+	require.Nil(t, e.hitBucket(100, 130, 60))
+	e.exp = 130
+	require.Nil(t, e.hitBucket(100, 50, 60))
 }
 
 func Test_item_rotateSliding(t *testing.T) {
