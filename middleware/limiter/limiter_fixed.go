@@ -69,9 +69,9 @@ func (FixedWindow) New(cfg *Config) fiber.Handler {
 		// Set how many hits we have left
 		remaining := maxRequests - e.currHits
 
-		// A refusal answers 429, a failed request: SkipFailedRequests does not count it,
+		// A refusal answers 429, which neither Skip option counts (see skipsRefusal),
 		// so a client that retries is not refused for longer than one that waits.
-		uncounted := remaining < 0 && cfg.SkipFailedRequests
+		uncounted := remaining < 0 && (cfg.SkipFailedRequests || cfg.SkipSuccessfulRequests)
 		if uncounted {
 			e.currHits--
 		}
@@ -87,13 +87,13 @@ func (FixedWindow) New(cfg *Config) fiber.Handler {
 
 		// Check if hits exceed the max
 		if remaining < 0 {
-			// A custom LimitReached can replace the 429: if SkipFailedRequests does not skip its status, the hit counts.
+			// A custom LimitReached can replace the 429: if no Skip option skips its status, the hit counts.
 			recount := uncounted && cfg.customLimitReached
 			if recount && manager.copiesKeys() {
 				key = utils.CopyString(key)
 			}
 			err = cfg.reject(c, resetInSec)
-			if recount && !failedRefusal(c, err) {
+			if recount && !cfg.skipsRefusal(c, err) {
 				if countErr := countFixed(reqCtx, cfg, manager, mu, key, windowExpiresAt); countErr != nil {
 					return countErr
 				}
@@ -149,7 +149,7 @@ func (e *item) rotateFixed(ts, windowSec uint64) {
 	}
 }
 
-// countFixed counts the hit of a refusal whose response SkipFailedRequests does not skip, if its window is still open.
+// countFixed counts the hit of a refusal whose response no Skip option skips, if its window is still open.
 func countFixed(ctx context.Context, cfg *Config, m *manager, mu *sync.Mutex, key string, windowExpiresAt uint64) error {
 	mu.Lock()
 	defer mu.Unlock()
