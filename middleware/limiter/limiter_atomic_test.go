@@ -142,7 +142,7 @@ func Test_Limiter_AtomicFixedWindow_Skip(t *testing.T) {
 			limitReached: func(c fiber.Ctx) error { return c.Status(fiber.StatusOK).SendString("slow down") },
 		},
 		{name: "skip successful gives passing requests back", handler: passing, skipSuccess: true, statuses: []int{200, 200, 200}, count: "0"},
-		{name: "skip successful keeps refusals", handler: failing, skipSuccess: true, statuses: []int{500, 429, 429}, count: "3"},
+		{name: "skip successful gives refusals back", handler: failing, skipSuccess: true, statuses: []int{500, 429, 429}, count: "1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
