@@ -41,11 +41,11 @@ type Result struct {
 }
 ```
 
-A `Result` carries metadata only — nothing runnable — so a chain's defensive copy
+A `Result` carries metadata only, nothing runnable, so a chain's defensive copy
 of its children cannot be reached through it.
 
 `Resolved` is false when a chain's own `Extract` answered without any child being
-observed to win — a full replacement, or a decorator that does not delegate. `Key`
+observed to win: a full replacement, or a decorator that does not delegate. `Key`
 and `Source` are then the chain's declared metadata (its first child), which says
 nothing about where the value came from. **Anything deciding from provenance that a
 value may be written back to where it was read from must treat `Resolved: false` as
@@ -108,7 +108,7 @@ case extractors.SourceCustom:
 }
 ```
 
-`Resolve` always calls `Extract` when set (leaves and chains), so decorating `Extract` for validation or normalization is visible to source-aware callers. Built-in `Chain.Extract` records the winning child during that pass; `Resolve` consumes the capture (no second child walk). If `Extract` succeeds without a capture (custom full replacement, or leaf), the declared static metadata is returned — `Chain` children are not re-executed to guess provenance. There is no `Resolve` struct field.
+`Resolve` always calls `Extract` when set (leaves and chains), so decorating `Extract` for validation or normalization is visible to source-aware callers. Built-in `Chain.Extract` records the winning child during that pass; `Resolve` consumes the capture (no second child walk). If `Extract` succeeds without a capture (custom full replacement, or leaf), the declared static metadata is returned; `Chain` children are not re-executed to guess provenance. There is no `Resolve` struct field.
 
 Consumers that need the winning extractor must go through `Resolve` rather than walking the `Chain` field themselves: a hand-rolled walk calls the children directly and silently skips a chain-level `Extract`.
 
@@ -123,7 +123,7 @@ The `Chain` function implements fallback logic:
 - Preserves `Source` and `Key` from the first extractor for static introspection (not `AuthScheme`)
 - Exposes a **separate defensive copy** via the `Chain` field for introspection; mutating it does not change which children `Extract` runs
 - On success with `Resolved` true, `Resolve` reports the **winning child's** `Key` and `Source`
-- On failure, the returned source is fallback metadata only — do not treat it as the origin of an extracted value
+- On failure, the returned source is fallback metadata only: do not treat it as the origin of an extracted value
 
 ### Chain Introspection
 
@@ -146,17 +146,17 @@ hasCSRFCookie := chain.Contains(func(e Extractor) bool {
 
 As described in the [Source Inspection](#source-inspection) section, the `Source` field enables middleware to enforce security policies based on data source:
 
-- **CSRF Protection**: The double-submit-cookie pattern requires tokens to be submitted in both a cookie AND a form field/header. Source awareness allows CSRF middleware to verify that tokens come from both expected sources, and not for example only from cookies
-- **Authentication**: Security middleware can enforce source-specific policies (e.g., auth tokens from headers, not query parameters)
-- **Audit Trails**: Source information enables security analysis and compliance reporting
+- CSRF protection: the double-submit-cookie pattern requires tokens to be submitted in both a cookie and a form field or header. Source awareness lets CSRF middleware verify that tokens come from both expected sources, and not, for example, only from cookies
+- Authentication: security middleware can enforce source-specific policies (e.g., auth tokens from headers, not query parameters)
+- Audit trails: source information supports security analysis and compliance reporting
 
 However, when using `FromCustom`, middleware cannot determine the source of the extracted value, which can limit the ability of a middleware to provide warnings about potential security risks. Documentation and examples should clearly warn about these risks when using custom extractors.
 
 ### Walking a chain
 
 Never range over the `Chain` field to find the extractors inside a tree. That
-sees only direct children, and judges a nested chain by its declared metadata —
-its first child — so everything below it is invisible. Use `Walk`, which
+sees only direct children, and judges a nested chain by its declared metadata
+(its first child), so everything below it is invisible. Use `Walk`, which
 descends the whole tree in chain order and carries the cycle guard:
 
 ```go

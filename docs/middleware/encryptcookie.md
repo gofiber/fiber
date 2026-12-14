@@ -66,7 +66,7 @@ app.Post("/", func(c fiber.Ctx) error {
 ```
 
 :::note
-Use an encoded key of 16, 24, or 32 bytes to select AES‑128, AES‑192, or AES‑256‑GCM. Generate a stable key with `openssl rand -base64 32` or `encryptcookie.GenerateKey(32)` and store it securely. Generating a new key on each startup renders existing cookies unreadable.
+Use an encoded key of 16, 24, or 32 bytes to select AES-128, AES-192, or AES-256-GCM. Generate a stable key with `openssl rand -base64 32` or `encryptcookie.GenerateKey(32)` and store it securely. Generating a new key on each startup renders existing cookies unreadable.
 :::
 
 ## Config

@@ -283,7 +283,7 @@ The jar follows RFC 6265 for storage and retrieval:
 - Storage is bounded: at most 1024 storage keys, and at most 64 cookies per
   key. A host-only cookie and a `Domain=` cookie are stored under different
   keys, so a single host can occupy more than one. When a key is full the jar
-  drops expired entries first, then the least recently written — a session
+  drops expired entries first, then the least recently written, so a session
   cookie the server re-sends on each response is not evicted by a flood of
   one-off cookies. When the jar is out of keys it drops expired entries first,
   then the key least recently written, with all of its cookies. A plain-HTTP
@@ -296,13 +296,13 @@ The jar follows RFC 6265 for storage and retrieval:
   across the `Domain=` keys of its parent labels.
 - Cookies are attached once per request, before any redirect is followed, so a
   redirect chain carries the cookies selected for the original URL. A hop to an
-  unrelated host drops them, but a hop to a subdomain keeps them — matching
+  unrelated host drops them, but a hop to a subdomain keeps them. This matches
   `net/http`, which permits `Cookie` from `foo.com` to `sub.foo.com`. That is
   wider than the jar's own rule: a cookie set without a `Domain=` attribute is
   host-only and the jar would not send it to `sub.foo.com`, yet a redirect
   there carries it. This only arises once redirects are being followed, which
-  is not the default: leave `MaxRedirects` unset — or set `0`, via
-  `Request.SetMaxRedirects` or `Config{MaxRedirects: 0}` — and issue each hop
+  is not the default: leave `MaxRedirects` unset (or set it to `0`, via
+  `Request.SetMaxRedirects` or `Config{MaxRedirects: 0}`) and issue each hop
   yourself, so the jar decides for each one. A header of your own that must not
   follow a redirect to another host, such as `X-Api-Key`, can be named with
   [SetRedirectSensitiveHeaders](./rest.md#setredirectsensitiveheaders). A

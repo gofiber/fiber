@@ -259,10 +259,10 @@ Groups offer `Domain` too: `api.Domain("api.example.com")` keeps the group prefi
 
 Routes for one path registered through different `Domain` patterns stay separate routes, each with its own name and automatic `HEAD` route, even when they are registered one after another; [`c.Endpoint()`](./ctx.md#endpoint) reports a `Domain` route only for a hostname its pattern matches.
 
-Domain routing has **zero performance impact** on routes that don't use it — the hostname check is applied as a handler wrapper, not a change to the core router.
+Domain routing has zero performance impact on routes that don't use it: the hostname check is applied as a handler wrapper and does not change the core router.
 
 :::note
-Because domain filtering is applied at handler-execution time (not during route matching), Fiber's `405 Method Not Allowed` logic may advertise methods from domain-scoped routes even when the requesting host does not match the domain pattern. This is a known trade-off of the handler-wrapping approach — it avoids core router changes while keeping non-domain routes unaffected.
+Because domain filtering is applied at handler-execution time (not during route matching), Fiber's `405 Method Not Allowed` logic may advertise methods from domain-scoped routes even when the requesting host does not match the domain pattern. This is a known trade-off of the handler-wrapping approach, which avoids core router changes and keeps non-domain routes unaffected.
 :::
 
 :::note
@@ -695,7 +695,7 @@ func main() {
 
 ### Annotate
 
-`Annotate` lets a package keep its own metadata on a route, the way the [OpenAPI middleware](../middleware/openapi.md) stores what `openapi.Doc` documents. It replaces the value stored under `key` on the routes of the latest registration of the router it is called on — the `App`, a `Group`, a `RouteChain` or a `Domain` router — with `update(current)`, where `current` is the value stored before, or `nil`. Like `Name`, it does nothing before that router's first registration, and like the [route management](#route-management) methods it is meant for setup: once the app serves, it races with handlers that read `c.Route().Annotation`. `update` runs once per route of the registration (a `Use` or a multi-method `Add` has one per method) while the router lock is held, so it must not call methods of the app such as `GetRoute`, `GetRoutes` or `Name`, which would deadlock. `Route.Annotation` returns the value stored under a key, or `nil`.
+`Annotate` lets a package keep its own metadata on a route, the way the [OpenAPI middleware](../middleware/openapi.md) stores what `openapi.Doc` documents. It replaces the value stored under `key` on the routes of the latest registration of the router it is called on (the `App`, a `Group`, a `RouteChain` or a `Domain` router) with `update(current)`, where `current` is the value stored before, or `nil`. Like `Name`, it does nothing before that router's first registration, and like the [route management](#route-management) methods it is meant for setup: once the app serves, it races with handlers that read `c.Route().Annotation`. `update` runs once per route of the registration (a `Use` or a multi-method `Add` has one per method) while the router lock is held, so it must not call methods of the app such as `GetRoute`, `GetRoutes` or `Name`, which would deadlock. `Route.Annotation` returns the value stored under a key, or `nil`.
 
 ```go title="Signature"
 func (app *App) Annotate(key any, update func(current any) any)
@@ -706,7 +706,7 @@ func (r *Route) Annotation(key any) any
 
 The domain router returned by [`Domain`](#domain) has the same `Annotate` method. It is not part of the `Router` or `Register` interfaces, so call it on the concrete value a registration returns, or assert an interface that has it.
 
-A stored value is shared by every copy of the route — the ones `GetRoute` and `GetRoutes` return, the snapshots hooks receive and the copies of a mounted app's routes — so it must never be modified in place: `update` builds a new value from `current` and returns it. Use an unexported key type, so the keys of two packages cannot clash:
+A stored value is shared by every copy of the route (the ones `GetRoute` and `GetRoutes` return, the snapshots hooks receive and the copies of a mounted app's routes), so it must never be modified in place: `update` builds a new value from `current` and returns it. Use an unexported key type, so the keys of two packages cannot clash:
 
 ```go title="Example"
 type ownerKey struct{}
@@ -958,7 +958,7 @@ func main() {
 
 ## RegisterCustomConstraint
 
-`RegisterCustomConstraint` allows you to register custom constraints.
+`RegisterCustomConstraint` registers custom constraints.
 
 ```go title="Signature"
 func (app *App) RegisterCustomConstraint(constraint CustomConstraint)
@@ -1104,15 +1104,15 @@ Routes are normally defined before the app starts. You can also add or remove th
 
 ### RebuildTree
 
-The `RebuildTree` method is designed to rebuild the route tree and enable dynamic route registration. It returns a pointer to the `App` instance. GET routes registered since the last rebuild also receive their [automatic HEAD route](../guide/routing.md#automatic-head-routes) here.
+The `RebuildTree` method rebuilds the route tree and enables dynamic route registration. It returns a pointer to the `App` instance. GET routes registered since the last rebuild also receive their [automatic HEAD route](../guide/routing.md#automatic-head-routes) here.
 
 ```go title="Signature"
 func (app *App) RebuildTree() *App
 ```
 
-**Note:** Use this method with caution. It is **not** thread-safe and calling it can be very performance-intensive, so it should be used sparingly and only in development mode. Avoid using it concurrently.
+**Note:** This method is **not** thread-safe and calling it can be very performance-intensive. Use it sparingly and only in development mode, and avoid calling it concurrently.
 
-Here’s an example of how to define and register routes dynamically:
+Here's an example of how to define and register routes dynamically:
 
 ```go title="Example"
 package main
@@ -1147,8 +1147,6 @@ func main() {
     log.Fatal(app.Listen(":3000"))
 }
 ```
-
-In this example, a new route is defined and then `RebuildTree()` is called to ensure the new route is registered and available.
 
 ### RemoveRoute
 

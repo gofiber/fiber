@@ -175,7 +175,7 @@ The following tags are registered by Fiber middleware when the middleware is ini
 | `${session-id}` | `session.New()` or `session.NewWithStore()` | Redacted session ID stored by the session middleware. |
 
 :::note
-Auto-registered tags are access-log tags for `middleware/logger`. The same names are also registered for application logs in the `log` package via `logger.RegisterContextTag` — see [api/log#context-tags](../api/log.md#context-tags) for details on `log.WithContext` enrichment.
+Auto-registered tags are access-log tags for `middleware/logger`. The same names are also registered for application logs in the `log` package via `logger.RegisterContextTag`. See [api/log#context-tags](../api/log.md#context-tags) for details on `log.WithContext` enrichment.
 :::
 
 ### Register Tags from Custom Middleware
@@ -228,7 +228,7 @@ app.Use(logger.New(logger.Config{
 }))
 ```
 
-Use `Config.CustomTags` when one logger instance needs a local override without changing the global tag registration. These also bypass the built-in [control-character scrubbing](#control-character-sanitization) — wrap request-derived values in `logger.SanitizeValue`:
+Use `Config.CustomTags` when one logger instance needs a local override without changing the global tag registration. These also bypass the built-in [control-character scrubbing](#control-character-sanitization). Wrap request-derived values in `logger.SanitizeValue`:
 
 ```go
 app.Use(logger.New(logger.Config{
@@ -330,7 +330,7 @@ var ConfigDefault = Config{
 
 Logger provides predefined formats that you can use by name or directly by specifying the format string.
 
-| **Format Constant** | **Format String** | **Description** |
+| Format Constant | Format String | Description |
 |---------------------|--------------------------------------------------------------------------------------------------------------------|-----------------------------------------------------------------------------------------------------|
 | `DefaultFormat` | `"[${time}] ${ip} ${status} - ${latency} ${method} ${path} ${error}\n"` | Fiber's default logger format. |
 | `CommonFormat` | `"${ip} - - [${time}] "${method} ${url} ${protocol}" ${status} ${bytesSent}\n"` | Common Log Format (CLF) used in web server logs. |
@@ -343,7 +343,7 @@ Logger provides predefined formats that you can use by name or directly by speci
 :::
 
 :::tip
-`${resBody}` logs nothing for a streamed response (`SendStream`, `SendStreamWriter`, and `SendFile` for a large file). Reading such a body would pull the whole stream into memory and turn the response into a buffered one — an SSE route would deliver nothing until its writer finished — so logging leaves it alone.
+`${resBody}` logs nothing for a streamed response (`SendStream`, `SendStreamWriter`, and `SendFile` for a large file). Reading such a body would pull the whole stream into memory and turn the response into a buffered one (an SSE route would deliver nothing until its writer finished), so logging leaves it alone.
 :::
 
 :::tip
@@ -357,15 +357,15 @@ For a request the timeout middleware gave up on, `${status}`, `${bytesSent}`, `$
 ## The `${ips}` tag
 
 `${ips}` logs the chain the framework parsed, `Ctx.IPs()`, joined with `,`.
-Reading `X-Forwarded-For` here separately meant reading it a second way, and
-under [`DisableHeaderNormalizing`](../api/fiber.md#config) a lower-case
-`x-forwarded-for:` logged an empty chain while `Ctx.IPs()` went on returning it.
+Reading `X-Forwarded-For` here separately would read it a second way: under
+[`DisableHeaderNormalizing`](../api/fiber.md#config) a lower-case
+`x-forwarded-for:` would log an empty chain while `Ctx.IPs()` returns it.
 
 It is not the list any trust decision is made from. `Ctx.IPs()` parses
 `X-Forwarded-For` unconditionally, while `Ctx.IP()` consults
 [`TrustProxy`](../api/fiber.md#config) and reads
 [`ProxyHeader`](../api/fiber.md#config), which need not be `X-Forwarded-For` at
-all — so `${ips}` and the address Fiber acted on can name different hosts.
+all, so `${ips}` and the address Fiber acted on can name different hosts.
 
 Because the entries are split and trimmed rather than echoed as sent, repeated
 `X-Forwarded-For` header lines and a single comma-joined one log identically,
@@ -392,11 +392,11 @@ Scrubbing covers the default format as well as these tags:
 
 Scrubbing does not redact: `${reqHeaders}`, `${reqHeader:Authorization}`, `${cookie:}`, `${body}`, `${form:}` and `${query:}` write credentials, session IDs and passwords to the log as the client sent them. Keep such tags out of production formats, or log only names you know carry no secret.
 
-Tags whose values the framework controls — `${status}`, `${method}`, `${protocol}`, `${port}`, `${latency}`, `${pid}`, `${time}`, `${bytesSent}`, `${bytesReceived}` and the color tags — are written unchanged. `${method}` and `${protocol}` come from the request line, which fasthttp rejects outright if it holds a control byte.
+Tags whose values the framework controls (`${status}`, `${method}`, `${protocol}`, `${port}`, `${latency}`, `${pid}`, `${time}`, `${bytesSent}`, `${bytesReceived}` and the color tags) are written unchanged. `${method}` and `${protocol}` come from the request line, which fasthttp rejects outright if it holds a control byte.
 
 The scrubbed tags, except `${body}`, `${resBody}` and `${respHeader:}`, also escape `"` and `\` with a backslash, so a value cannot end a quoted field of the format, as in `CombinedFormat` or `JSONFormat`. The default format writes them unchanged.
 
-Only ASCII controls are replaced. Bytes at or above `0x80` pass through untouched, so C1 controls (U+0080–U+009F, including NEL U+0085, which some log pipelines treat as a line break) survive scrubbing. Handle those yourself if your values can carry them.
+Only ASCII controls are replaced. Bytes at or above `0x80` pass through untouched, so C1 controls (U+0080 to U+009F, including NEL U+0085, which some log pipelines treat as a line break) survive scrubbing. Handle those yourself if your values can carry them.
 
 :::caution
 Three paths bypass the built-in scrubbing, because each one replaces the renderer rather than wrapping it:
@@ -413,7 +413,7 @@ logger.MustRegisterTag("tenant", func(output logger.Buffer, c fiber.Ctx, _ *logg
 })
 ```
 
-`RegisterContextTag` is not on that list: it wraps your extractor rather than being one, so what the extractor returns is scrubbed on the way out — in both the access-log renderer and the `log` package one. Fiber's own context tags — `${username}`, `${api-key}`, `${csrf-token}`, `${requestid}`, `${session-id}` — are registered through it, and the middleware behind each one validates or redacts at the source as well.
+`RegisterContextTag` is not on that list: it wraps your extractor rather than being one, so what the extractor returns is scrubbed on the way out, in both the access-log renderer and the `log` package one. Fiber's own context tags (`${username}`, `${api-key}`, `${csrf-token}`, `${requestid}`, `${session-id}`) are registered through it, and the middleware behind each one validates or redacts at the source as well.
 :::
 
 ## Constants

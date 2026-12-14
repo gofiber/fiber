@@ -20,9 +20,9 @@ By default the probe returns `true`, so each endpoint responds with `200 OK`; re
 
 The default response format is plain text, but you can configure the middleware to return responses in JSON, XML, MessagePack, or CBOR formats.
 
-- **Liveness**: Checks if the server is running.
-- **Readiness**: Checks if the application is ready to handle requests.
-- **Startup**: Checks if the application has completed its startup sequence.
+- Liveness: checks if the server is running.
+- Readiness: checks if the application is ready to handle requests.
+- Startup: checks if the application has completed its startup sequence.
 
 ## Signatures
 
@@ -88,7 +88,7 @@ app.Get(healthcheck.ReadinessEndpoint, healthcheck.New(healthcheck.Config{
 
 When the probe returns `false`, the status code is `503` and the body says `Service Unavailable` instead of `OK` in the chosen format, for example `{"status":"Service Unavailable"}` for JSON or the plain text `Service Unavailable`.
 
-**Note:** MessagePack and CBOR formats require configuring the appropriate encoders in your Fiber app:
+MessagePack and CBOR formats require configuring the appropriate encoders in your Fiber app:
 
 ```go
 import (

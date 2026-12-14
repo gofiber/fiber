@@ -7,13 +7,11 @@ toc_max_heading_level: 4
 
 ## 🎉 Welcome
 
-We are excited to announce the release of Fiber v3! 🚀
-
-In this guide, we'll walk you through the most important changes in Fiber `v3` and show you how to migrate your existing Fiber `v2` applications to Fiber `v3`.
+This guide covers the most important changes in Fiber `v3` and how to migrate your existing Fiber `v2` applications to Fiber `v3`.
 
 ### 🛠️ Migration tool
 
-Fiber v3 introduces a CLI-powered migration helper. Install the CLI and let
+Fiber v3 introduces a migration helper in the Fiber CLI. Install the CLI and let
 it update your project automatically:
 
 ```bash
@@ -23,7 +21,7 @@ fiber migrate --to v3
 
 See the [migration guide](#-migration-guide) for more details and options.
 
-Here's a quick overview of the changes in Fiber `v3`:
+The changes in Fiber `v3` fall into these areas:
 
 - [🚀 App](#-app)
 - [🎣 Hooks](#-hooks)
@@ -56,7 +54,7 @@ Here's a quick overview of the changes in Fiber `v3`:
   - [KeyAuth](#keyauth)
   - [Logger](#logger)
   - [Monitor](#monitor)
-  - [OpenAPI](#openapi)
+  - [OpenAPI [Beta]](#openapi)
   - [Proxy](#proxy)
   - [Recover](#recover)
   - [Session](#session)
@@ -66,22 +64,22 @@ Here's a quick overview of the changes in Fiber `v3`:
 
 ## Dropping support for old Go versions
 
-Fiber `v3` requires Go `1.26` or later. Update your toolchain to `1.26+` before upgrading so the module `go` directive and standard library features align with the new minimum version.
+Fiber `v3` requires Go `1.26` or later. Update your toolchain to `1.26+` before upgrading, so that the module `go` directive and the standard library features match the new minimum version.
 
 ## 🚀 App
 
-We have made several changes to the Fiber app, including:
+Changes to the Fiber app include:
 
-- **Listen**: The `Listen` method has been unified with the configuration, allowing for more streamlined setup.
+- **Listen**: The `Listen` method has been unified with the configuration.
 - **Static**: The `Static` method has been removed and its functionality has been moved to the [static middleware](./middleware/static.md).
 - **app.Config properties**: Several properties have been moved to the listen configuration:
   - `DisableStartupMessage`
   - `EnablePrefork` (previously `Prefork`)
   - `EnablePrintRoutes`
   - `ListenerNetwork` (previously `Network`)
-- **Trusted Proxy Configuration**: The `EnabledTrustedProxyCheck` has been moved to `app.Config.TrustProxy`, and `TrustedProxies` has been moved to `TrustProxyConfig.Proxies`. Additionally, `ProxyHeader` must be set to read client IPs from proxy headers (e.g., `X-Forwarded-For`).
+- **Trusted Proxy Configuration**: The `EnabledTrustedProxyCheck` has been moved to `app.Config.TrustProxy`, and `TrustedProxies` has been moved to `TrustProxyConfig.Proxies`. `ProxyHeader` must also be set to read client IPs from proxy headers (e.g., `X-Forwarded-For`).
 - **XMLDecoder Config Property**: The `XMLDecoder` property has been added to allow usage of 3rd-party XML libraries in XML binder.
-- **SkipUnmatchedRoutes Config Property**: Opt-in flag that answers requests with no matching route with `404`/`405` before the middleware chain runs. Note that middleware (loggers, static or catch-all responders) does not run for these requests; CORS preflight requests are exempt so cors middleware keeps working. Customize the responses via `ErrorHandler`.
+- **SkipUnmatchedRoutes Config Property**: Opt-in flag that answers requests with no matching route with `404`/`405` before the middleware chain runs. Middleware (loggers, static or catch-all responders) does not run for these requests; CORS preflight requests are exempt so cors middleware keeps working. Customize the responses via `ErrorHandler`.
 - **StreamRequestBody**: A `multipart/form-data` body is no longer parsed by the server before the handlers run, as if
   `DisablePreParseMultipartForm` were set: the pre-parse ignored `BodyLimit` and stored an upload of any declared length
   before a middleware could refuse it. `FormFile`, `MultipartForm` and `Bind().Form()` parse it on demand within
@@ -158,11 +156,11 @@ app.Get("/login/:id<ulid>", func(c fiber.Ctx) error {
 
 ### Custom Ctx Interface in Fiber v3
 
-Fiber v3 introduces a customizable `Ctx` interface, allowing developers to extend and modify the context to fit their needs. This feature provides greater flexibility and control over request handling.
+Fiber v3 introduces a customizable `Ctx` interface, so developers can extend and modify the context to fit their needs.
 
 #### Idea Behind Custom Ctx Classes
 
-The idea behind custom `Ctx` classes is to give developers the ability to extend the default context with additional methods and properties tailored to the specific requirements of their application. This allows for better request handling and easier implementation of specific logic.
+A custom `Ctx` lets developers extend the default context with methods and properties for the specific requirements of their application, which makes application-specific logic easier to implement.
 
 #### NewWithCustomCtx
 
@@ -215,7 +213,7 @@ Routing does not go through an overridden `Path`: routes are matched, and the mo
 
 ### Configurable TLS Minimum Version
 
-We have added support for configuring the TLS minimum version. This field allows you to set the TLS minimum version for TLSAutoCert and the server listener.
+The minimum TLS version is now configurable, for TLSAutoCert and the server listener alike.
 
 ```go
 app.Listen(":444", fiber.ListenConfig{TLSMinVersion: tls.VersionTLS12})
@@ -223,7 +221,7 @@ app.Listen(":444", fiber.ListenConfig{TLSMinVersion: tls.VersionTLS12})
 
 #### TLS AutoCert support (ACME / Let's Encrypt)
 
-We have added native support for automatic certificates management from Let's Encrypt and any other ACME-based providers.
+Fiber now has built-in support for automatic certificate management with Let's Encrypt and any other ACME-based provider.
 
 ```go
 // Certificate manager
@@ -261,13 +259,13 @@ Requests that the server refuses before routing, because of how they are framed 
 
 ## 🎣 Hooks
 
-We have made several changes to the Fiber hooks, including:
+Changes to the Fiber hooks include:
 
 - Added new shutdown hooks to provide better control over the shutdown process:
-  - `OnPreShutdown` - Executes before the server starts shutting down
-  - `OnPostShutdown` - Executes after the server has shut down, receives any shutdown error
-  - `OnPreStartupMessage` - Executes before the startup message is printed, allowing customization of the banner and info entries
-  - `OnPostStartupMessage` - Executes after the startup message is printed or skipped, allowing post-startup logic
+  - `OnPreShutdown`: executes before the server starts shutting down
+  - `OnPostShutdown`: executes after the server has shut down and receives any shutdown error
+  - `OnPreStartupMessage`: executes before the startup message is printed, so the banner and info entries can be customized
+  - `OnPostStartupMessage`: executes after the startup message is printed or skipped, for post-startup logic
 - Replaced `OnShutdown` with the new pre/post shutdown hooks
 - Improved shutdown hook execution order and reliability
 - Added mutex protection for hook registration and execution
@@ -287,7 +285,7 @@ app.Shutdown()      // Never reached
 
 ## 🚀 Listen
 
-We have made several changes to the Fiber listen, including:
+Changes to Fiber's listen API include:
 
 - Removed `OnShutdownError` and `OnShutdownSuccess` from `ListenConfig` in favor of using the `OnPostShutdown` hook, which receives the shutdown error
 
@@ -315,8 +313,6 @@ app.Hooks().OnPostShutdown(func(err error) error {
 })
 go app.Listen(":3000")
 ```
-
-This change simplifies the shutdown handling by consolidating the shutdown callbacks into a single hook that receives the error status.
 
 - Added support for Unix domain sockets via `ListenerNetwork` and `UnixSocketFileMode`
 
@@ -476,7 +472,7 @@ A fasthttp handler that answered with a timeout response of its own, such as `fa
 
 ### Route chaining
 
-`RouteChain` is a new helper inspired by [`Express`](https://expressjs.com/en/api.html#app.route) that makes it easy to declare a stack of handlers on the same path, while the existing `Route` helper stays available for prefix encapsulation.
+`RouteChain` is a new helper inspired by [`Express`](https://expressjs.com/en/api.html#app.route) that declares a stack of handlers on the same path, while the existing `Route` helper stays available for prefix encapsulation.
 
 ```go
 RouteChain(path string) Register
@@ -519,7 +515,7 @@ The pattern can contain parameters prefixed with `:`, accessible via `fiber.Doma
 
 Routes for one path registered through different `Domain` patterns stay separate routes, each with its own name and automatic `HEAD` route, even when they are registered one after another; [`c.Endpoint()`](./api/ctx#endpoint) reports a `Domain` route only for a hostname its pattern matches.
 
-Domain routing has **zero performance impact** on routes that don't use it because the hostname check is applied as a handler wrapper, not a change to the core router.
+Domain routing has zero performance impact on routes that don't use it, because the hostname check is applied as a handler wrapper, not a change to the core router.
 
 > **Note:** Because domain filtering happens at handler-execution time, Fiber's `405 Method Not Allowed` responses may advertise methods from domain-scoped routes even when the requesting host does not match. This is a known trade-off of the handler-wrapping approach.
 >
@@ -571,7 +567,7 @@ app.Get("/", func(c fiber.Ctx) error {
 
 ### Automatic HEAD routes for GET
 
-Fiber now auto-registers a `HEAD` route whenever you add a `GET` route. The generated handler chain matches the `GET` chain so status codes and headers stay in sync while the response body remains empty, ensuring `HEAD` clients observe the same metadata as a `GET` consumer.
+Fiber now auto-registers a `HEAD` route whenever you add a `GET` route. The generated handler chain matches the `GET` chain, so `HEAD` clients get the same status codes and headers as a `GET` request, with an empty body.
 
 ```go title="GET now enables HEAD automatically"
 app := fiber.New()
@@ -592,7 +588,7 @@ app.Head("/health", func(c fiber.Ctx) error {
 })
 ```
 
-Prefer to manage `HEAD` routes yourself? Disable the feature through `fiber.Config.DisableHeadAutoRegister`:
+To manage `HEAD` routes yourself, disable the feature through `fiber.Config.DisableHeadAutoRegister`:
 
 ```go title="Disable automatic HEAD registration"
 handler := func(c fiber.Ctx) error {
@@ -607,7 +603,7 @@ app.Get("/health", handler) // HEAD /health now returns 405 unless you add it ma
 Auto-generated `HEAD` routes appear in tooling such as `app.Stack()` and cover the same routing scenarios as their `GET` counterparts, including groups, mounted apps, dynamic parameters, and static file handlers. They mirror the name of the `GET` route they were built from, but carry none of its [annotations](./api/app.md#annotate) (filter them via `Route.IsAutoHead()`).
 
 :::caution
-`Name()` (and `Annotate`) now target only the routes created by the most recent registration. Naming a `GET` route no longer also names an **explicitly registered** `HEAD` route on the same path — name that route in its own registration chain instead.
+`Name()` (and `Annotate`) now target only the routes created by the most recent registration. Naming a `GET` route no longer also names an **explicitly registered** `HEAD` route on the same path; name that route in its own registration chain instead.
 :::
 
 :::caution
@@ -642,7 +638,7 @@ app.Query("/search", func(c fiber.Ctx) error {
 
 We have aligned our method for middlewares closer to [`Express`](https://expressjs.com/en/api.html#app.use) and now also support the [`Use`](./api/app#use) of multiple prefixes.
 
-Prefix matching is now stricter: partial matches must end at a slash boundary (or be an exact match). This keeps `/api` middleware from running on `/apiv1` while still allowing `/api/:version` style patterns that leverage route parameters, optional segments, or wildcards.
+Prefix matching is now stricter: partial matches must end at a slash boundary (or be an exact match). This keeps `/api` middleware from running on `/apiv1` while still allowing `/api/:version` style patterns that use route parameters, optional segments, or wildcards.
 
 Registering a subapp is now also possible via the [`Use`](./api/app#use) method instead of the old `app.Mount` method.
 
@@ -676,7 +672,7 @@ To enable the routing changes above we had to slightly adjust the signature of t
 
 ### Test Config
 
-The `app.Test()` method now allows users to customize their test configurations:
+The `app.Test()` method now takes a custom test configuration:
 
 <details>
 <summary>Example</summary>
@@ -725,7 +721,7 @@ testConfig := fiber.TestConfig{
 }
 ```
 
-**Note:** Using this default is **NOT** the same as providing an empty `TestConfig` as an argument to `app.Test()`.
+**Note:** Using this default is **not** the same as providing an empty `TestConfig` as an argument to `app.Test()`.
 
 An empty `TestConfig` is the equivalent of:
 
@@ -755,11 +751,11 @@ type ConstraintAnalyzer interface {
 }
 ```
 
-Key improvements:
+Improvements:
 
-- **Zero per-request parsing**: `strconv.Atoi`, `time.Parse` layouts, and regex compilation happen once at registration via `Analyze()`, not on every request.
-- **Single dispatch**: The previous `TypeConstraint` bitmask switch has been replaced by a single `handler.Execute()` call.
-- **Backward compatible**: Existing `CustomConstraint` implementations continue to work unchanged. The `CustomConstraint` interface, `RegisterCustomConstraint()` API, and `CheckConstraint()` method are all preserved. `RegisterCustomConstraint()` still takes a `CustomConstraint`, which Fiber wraps in a `ConstraintHandler` itself; a `ConstraintHandler` cannot be registered directly.
+- Zero per-request parsing: `strconv.Atoi`, `time.Parse` layouts, and regex compilation happen once at registration via `Analyze()`, not on every request.
+- Single dispatch: the previous `TypeConstraint` bitmask switch has been replaced by a single `handler.Execute()` call.
+- Backward compatible: existing `CustomConstraint` implementations continue to work unchanged. The `CustomConstraint` interface, `RegisterCustomConstraint()` API, and `CheckConstraint()` method are all preserved. `RegisterCustomConstraint()` still takes a `CustomConstraint`, which Fiber wraps in a `ConstraintHandler` itself; a `ConstraintHandler` cannot be registered directly.
 
 The `TypeConstraint` type, `Constraint.ID`, and `Constraint.RegexCompiler` fields are retained but deprecated.
 
@@ -767,8 +763,8 @@ The `TypeConstraint` type, `Constraint.ID`, and `Constraint.RegexCompiler` field
 
 ### New Features
 
-- Cookie now allows Partitioned cookies for [CHIPS](https://developers.google.com/privacy-sandbox/3pcd/chips) support. CHIPS (Cookies Having Independent Partitioned State) is a feature that improves privacy by allowing cookies to be partitioned by top-level site, mitigating cross-site tracking.
-- Cookie automatic security enforcement: When setting a cookie with `SameSite=None`, Fiber automatically sets `Secure=true` as required by RFC 6265bis and modern browsers (Chrome, Firefox, Safari). This ensures compliance with the "None" SameSite policy. See [Mozilla docs](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Set-Cookie#none) and [Chrome docs](https://developers.google.com/search/blog/2020/01/get-ready-for-new-samesitenone-secure) for details.
+- Cookie now allows Partitioned cookies for [CHIPS](https://developers.google.com/privacy-sandbox/3pcd/chips) support. CHIPS (Cookies Having Independent Partitioned State) partitions cookies by top-level site, which limits cross-site tracking.
+- Cookie automatic security enforcement: When setting a cookie with `SameSite=None`, Fiber automatically sets `Secure=true` as required by RFC 6265bis and modern browsers (Chrome, Firefox, Safari). See [Mozilla docs](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Set-Cookie#none) and [Chrome docs](https://developers.google.com/search/blog/2020/01/get-ready-for-new-samesitenone-secure) for details.
 - `Ctx` now implements the [context.Context](https://pkg.go.dev/context#Context) interface, replacing the former `UserContext` helpers.
 
 ### New Methods
@@ -792,9 +788,9 @@ The `TypeConstraint` type, `Constraint.ID`, and `Constraint.RegexCompiler` field
 - **SetContext**: Sets the base `context.Context` returned by `Context()` for propagating deadlines or values.
 - **SetLocal**: Stores a request-scoped value like `Locals(key, value)`, without building the one-element slice the variadic call allocates through the `Ctx` interface.
 - **ViewBind**: Binds data to a view, replacing the old `Bind` method.
-- **CBOR**: Introducing [CBOR](https://cbor.io/) binary encoding format for both request & response body. CBOR is a binary data serialization format which is both compact and efficient, making it ideal for use in web applications.
-- **MsgPack**: Introducing [MsgPack](https://msgpack.org/) binary encoding format for both request & response body. MsgPack is a binary serialization format that is more efficient than JSON, making it ideal for high-performance applications.
-- **Drop**: Terminates the client connection silently without sending any HTTP headers or response body. This can be used for scenarios where you want to block certain requests without notifying the client, such as mitigating DDoS attacks or protecting sensitive endpoints from unauthorized access.
+- **CBOR**: Adds the [CBOR](https://cbor.io/) binary encoding format for both request & response body. CBOR is a compact and efficient binary data serialization format.
+- **MsgPack**: Adds the [MsgPack](https://msgpack.org/) binary encoding format for both request & response body. MsgPack is a binary serialization format that is more efficient than JSON.
+- **Drop**: Terminates the client connection silently without sending any HTTP headers or response body. Use it to block certain requests without notifying the client, for example to mitigate DDoS attacks or to protect sensitive endpoints from unauthorized access.
 - **End**: Similar to Express.js, immediately flushes the current response and closes the underlying connection.
 - **AcceptsLanguagesExtended**: Matches language ranges using RFC 4647 Extended Filtering with wildcard subtags.
 - **FullURL**: Returns the full request URL (scheme + host + original URL).
@@ -817,7 +813,7 @@ The `TypeConstraint` type, `Constraint.ID`, and `Constraint.RegexCompiler` field
 - **Matched**: Detects when the current request path matched a registered route.
 - **Endpoint**: Looks ahead to the route that will handle the request, without advancing the handler chain, so global middleware can read its `Path` or `Name` before calling `Next`. It returns `nil` when no route will run. A route registered through `Domain` is reported only for a hostname its pattern matches.
 - **IsMiddleware**: Indicates if the current handler was registered as middleware.
-- **HasBody**: Quickly checks whether the request includes a body.
+- **HasBody**: Checks whether the request includes a body.
 - **OverrideParam**: Overwrites the value of an existing route parameter, or does nothing if the parameter does not exist
 - **IsWebSocket**: Reports if the request attempts a WebSocket upgrade.
 - **IsPreflight**: Identifies CORS preflight requests before handlers run.
@@ -910,7 +906,7 @@ resolve to the **request**; use `c.Res().Get()`, `c.Res().GetHeaders()`, `c.Res(
   are read case-insensitively for the same reason, so `c.Fresh()` can now return `true` where it returned `false`
   under `DisableHeaderNormalizing`.
   That changes which requests are answered `304 Not Modified`.
-- **SendStatus()**: For a status that cannot carry a body — `1xx`, `204`, `205` and `304` — the response body and
+- **SendStatus()**: For a status that cannot carry a body (`1xx`, `204`, `205` and `304`), the response body and
   any `Content-Length` already set are now dropped.
   [RFC 9110, Section 8.6](https://www.rfc-editor.org/rfc/rfc9110#section-8.6) requires that for `1xx` and `204`;
   Fiber also does it for `205` and `304`. `c.Set(fiber.HeaderContentLength, "42")`
@@ -1059,7 +1055,7 @@ resolve to the **request**; use `c.Res().Get()`, `c.Res().GetHeaders()`, `c.Res(
 
 ### SendEarlyHints
 
-`SendEarlyHints` sends an informational [`103 Early Hints`](https://developer.chrome.com/docs/web-platform/early-hints) response with `Link` headers based on the provided `hints` argument. This allows a browser to start preloading assets while the server is still preparing the final response.
+`SendEarlyHints` sends an informational [`103 Early Hints`](https://developer.chrome.com/docs/web-platform/early-hints) response with `Link` headers based on the provided `hints` argument, so a browser can start preloading assets while the server is still preparing the final response.
 
 ```go
 hints := []string{"<https://cdn.com/app.js>; rel=preload; as=script"}
@@ -1075,7 +1071,7 @@ Older HTTP/1.1 clients may ignore these interim responses or handle them inconsi
 
 ### SendStreamWriter
 
-In v3, we introduced support for buffered streaming with the addition of the `SendStreamWriter` method:
+Fiber v3 adds buffered streaming with the `SendStreamWriter` method:
 
 ```go
 func (c Ctx) SendStreamWriter(streamWriter func(w *bufio.Writer)) error
@@ -1117,7 +1113,7 @@ You can find more details about this feature in [/docs/api/ctx.md](./api/ctx.md)
 
 ### Drop
 
-In v3, we introduced support to silently terminate requests through `Drop`.
+Fiber v3 adds `Drop`, which silently terminates requests.
 
 ```go
 func (c Ctx) Drop() error
@@ -1129,8 +1125,7 @@ With this method, you can:
 - Protect sensitive endpoints from unauthorized access without leaking errors.
 
 :::caution
-While this feature adds the ability to drop connections, it is still **highly recommended** to use additional
-measures (such as **firewalls**, **proxies**, etc.) to further protect your server endpoints by blocking
+Use additional measures as well, such as firewalls and proxies, to protect your server endpoints by blocking
 malicious connections before the server establishes a connection.
 :::
 
@@ -1148,7 +1143,7 @@ You can find more details about this feature in [/docs/api/ctx.md](./api/ctx.md)
 
 ### End
 
-In v3, we introduced a new method to match the Express.js API's `res.end()` method.
+This new method matches the Express.js API's `res.end()` method.
 
 ```go
 func (c Ctx) End() error
@@ -1185,7 +1180,7 @@ app.Get("/hello", func (c fiber.Ctx) error {
 
 ## 📎 Binding
 
-Fiber v3 introduces a new binding mechanism that simplifies the process of binding request data to structs. The new binding system supports binding from various sources such as URL parameters, query parameters, headers, and request bodies. This unified approach makes it easier to handle different types of request data in a consistent manner.
+Fiber v3 introduces a new binding mechanism that binds request data to structs from sources such as URL parameters, query parameters, headers, and request bodies, all through one API.
 
 ### New Features
 
@@ -1241,15 +1236,15 @@ In this example, the `Bind` method binds the request body and then the route par
 
 ## 🔬 Extractors Package
 
-Fiber v3 introduces a new shared `extractors` package that consolidates value extraction utilities previously duplicated across middleware packages. This package provides a unified API for extracting values from headers, cookies, query parameters, form data, and URL parameters with built-in chain/fallback logic and security considerations.
+Fiber v3 introduces a new shared `extractors` package that consolidates value extraction utilities previously duplicated across middleware packages. It has one API for extracting values from headers, cookies, query parameters, form data, and URL parameters, with built-in chain/fallback logic and security considerations.
 
 ### Key Features
 
-- **Unified API**: Single package for extracting values from headers, cookies, query parameters, form data, and URL parameters
-- **Chain Logic**: Built-in fallback mechanism to try multiple extraction sources in order
-- **Source Awareness**: Source inspection for security-sensitive operations: `Resolve` reports which source produced a value, and `Extractor.Walk` and `Extractor.Contains` inspect every extractor of a chain
-- **Type Safety**: Strongly typed extraction with proper error handling
-- **Performance**: Optimized extraction functions with minimal overhead
+- One package extracts values from headers, cookies, query parameters, form data, and URL parameters
+- A built-in fallback tries several extraction sources in order
+- Source inspection for security-sensitive operations: `Resolve` reports which source produced a value, and `Extractor.Walk` and `Extractor.Contains` inspect every extractor of a chain
+- Strongly typed extraction with proper error handling
+- Optimized extraction functions with minimal overhead
 
 ### Available Extractors
 
@@ -1287,12 +1282,7 @@ app.Use(func(c fiber.Ctx) error {
 
 ### Migration from Middleware-Specific Extractors
 
-Middleware packages in Fiber v3 now use the shared extractors package instead of maintaining their own extraction logic. This provides:
-
-- **Code Deduplication**: Eliminates ~500+ lines of duplicated extraction code
-- **Consistency**: Standardized extraction behavior across all middleware
-- **Maintainability**: Single source of truth for extraction logic
-- **Security**: Unified security considerations and warnings
+Middleware packages in Fiber v3 now use the shared extractors package instead of maintaining their own extraction logic. That removes about 500 lines of duplicated extraction code, makes extraction behave the same in every middleware, and keeps the extraction logic, its security considerations and its warnings in one place.
 
 ## 🧪 Fibertest package
 
@@ -1313,7 +1303,7 @@ func BenchmarkHello(b *testing.B) {
 
 ## 🔄 Redirect
 
-Fiber v3 enhances the redirect functionality by introducing new methods and improving existing ones. The new redirect methods provide more flexibility and control over the redirection process.
+Fiber v3 adds new redirect methods and improves existing ones.
 
 ### New Methods
 
@@ -1356,8 +1346,8 @@ The default redirect status code has been updated from `302 Found` to `303 See O
 
 ## 🌎 Client package
 
-The Gofiber client has been completely rebuilt. It includes numerous new features such as Cookiejar, request/response hooks, and more.
-You can take a look to [client docs](./client/rest.md) to see what's new with the client.
+The Gofiber client has been completely rebuilt, with new features such as Cookiejar and request/response hooks.
+See the [client docs](./client/rest.md) for what's new in the client.
 
 ### Configuration improvements
 
@@ -1435,7 +1425,7 @@ it used to carry an empty one.
 
 ## 🧰 Generic functions
 
-Fiber v3 introduces new generic functions that provide additional utility and flexibility for developers. These functions are designed to simplify common tasks and improve code readability.
+Fiber v3 introduces generic functions that simplify common tasks and make code easier to read.
 
 ### New Generic Functions
 
@@ -1634,7 +1624,7 @@ The `github.com/gofiber/utils` module also introduces new helpers like `ParseInt
 
 ## 🧩 Services
 
-Fiber v3 introduces a new feature called Services. This feature allows developers to quickly start services that the application depends on, removing the need to manually provision things like database servers, caches, or message brokers, to name a few.
+Fiber v3 introduces a new feature called Services. It lets developers quickly start the services an application depends on, such as database servers, caches or message brokers, instead of provisioning them by hand.
 
 ### Example
 
@@ -1731,7 +1721,7 @@ You can find more details about this feature in [/docs/api/log.md](./api/log.md#
 
 In a context format such as `log.KeyValueFormat`, a tag right behind a `=` is the value of a key/value field, and a value that holds a space, a tab, `=` or `"`, such as a request ID taken from `X-Request-ID`, is now written as a Go quoted string, so it cannot add fields of its own. See [Context Tags](./api/log.md#context-tags).
 
-`logger.Config` now supports a new field called `ForceColors`. This field allows you to force the logger to always use colors, even if the output is not a terminal. This is useful when you want to ensure that the logs are always colored, regardless of the output destination.
+`logger.Config` has a new field, `ForceColors`, that makes the logger always use colors, even if the output is not a terminal.
 
 ```go
 package main
@@ -1745,7 +1735,7 @@ app.Use(logger.New(logger.Config{
 
 ## 📦 Storage Interface
 
-The storage interface has been updated to include new subset of methods with `WithContext` suffix. These methods allow you to pass a context to the storage operations, enabling better control over timeouts and cancellation if needed. This is particularly useful when storage implementations used outside of the Fiber core, such as in background jobs or long-running tasks.
+The storage interface has new methods with a `WithContext` suffix. They take a context, so storage operations can have timeouts and be canceled. This matters most when a storage implementation is used outside of the Fiber core, such as in background jobs or long-running tasks.
 
 **New Methods Signatures:**
 
@@ -1771,7 +1761,7 @@ ResetWithContext(ctx context.Context) error
 
 ### Important Change for Accessing Middleware Data
 
-In Fiber v3, many middlewares that previously set values in `c.Locals()` using string keys (e.g., `c.Locals("requestid")`) have been updated. To align with Go's context best practices and prevent key collisions, these middlewares now store their specific data in the request's context using unexported keys of custom types.
+In Fiber v3, many middlewares that previously set values in `c.Locals()` using string keys (e.g., `c.Locals("requestid")`) have been updated. To follow Go's context best practices and prevent key collisions, these middlewares now store their specific data in the request's context using unexported keys of custom types.
 
 This means that directly accessing these values via `c.Locals("some_string_key")` will no longer work for such middleware-provided data.
 
@@ -1792,11 +1782,11 @@ When used with the Logger middleware, the recommended approach is to use the `Cu
 
 ### Adaptor
 
-The adaptor middleware has been significantly optimized for performance and efficiency. Key improvements include reduced response times, lower memory usage, and fewer memory allocations. These changes make the middleware more reliable and capable of handling higher loads effectively. Enhancements include the introduction of a `sync.Pool` for managing `fasthttp.RequestCtx` instances and better HTTP request and response handling between net/http and fasthttp contexts.
+The adaptor middleware has been optimized: it responds faster, uses less memory and makes fewer allocations. A `sync.Pool` now manages `fasthttp.RequestCtx` instances, and HTTP requests and responses are handled better between net/http and fasthttp contexts.
 
 Incoming body sizes now respect the Fiber app's configured `BodyLimit` (falling back to the default when unset) when running Fiber from `net/http` through the adaptor, returning `413 Request Entity Too Large` for oversized payloads. `FiberHandler` and `FiberHandlerFunc` run the handler on a fresh app, so they always apply the default limit; pass your own app to `FiberApp` to configure it.
 
-The adaptor also propagates the request's protocol version, normalized to Fiber's convention (`HTTP/2.0` → `HTTP/2`, `HTTP/3.0` → `HTTP/3`), so `c.Protocol()` reports the real version instead of always `HTTP/1.1`. Interim responses such as `SendEarlyHints`' `103` are silently skipped through the adaptor — there is no client connection to write them to — while the `Link` headers still reach the final response.
+The adaptor also propagates the request's protocol version, normalized to Fiber's convention (`HTTP/2.0` → `HTTP/2`, `HTTP/3.0` → `HTTP/3`), so `c.Protocol()` reports the real version instead of always `HTTP/1.1`. Interim responses such as `SendEarlyHints`' `103` are silently skipped through the adaptor (there is no client connection to write them to), while the `Link` headers still reach the final response.
 
 `FiberHandler`, `FiberHandlerFunc` and `FiberApp` keep the order `net/http` received a header's repeated lines in for `c.IP()`, `c.Scheme()` and the proxy middleware, even after a header line was removed: removing one could move a front proxy's `X-Forwarded-For` line in front of the client's. In the other direction, `HTTPHandler`, `HTTPHandlerFunc`, `HTTPHandlerWithContext`, `HTTPMiddleware`, `ConvertRequest` and a `net/http` handler registered as a route read the values of a repeated header in `r.Header` in received order.
 
@@ -1807,7 +1797,7 @@ Adapted `net/http` handlers behave more as they do under a `net/http` server, wh
 - `r.PathValue` reads the params of their route, decoded once as `net/http`'s `ServeMux` decodes them, and `r.Pattern` is the route's path, except for `HTTPMiddleware`.
 - `r.Context()` carries `c.Locals` as they were when the handler started, the values of `c.Context()` and `http.LocalAddrContextKey`, and ends when the server shuts down, not with `c.Context()`. It is no longer the `*fasthttp.RequestCtx`: code that asserted that has to take it from a Fiber middleware instead. A handler that flushed no longer races with a middleware that stores locals after `c.Next()`.
 - A `c.Context()` derived from `c` itself, such as `context.WithValue(c, key, value)`, hands none of its values on. Derive it from `c.Context()` instead.
-- A panic is recovered and logged with its stack, as `net/http`'s server does, and the error handler answers it: with `500 Internal Server Error` by default, or with the status of a `*fiber.Error` the handler panicked with. It used to take the process down unless the recover middleware caught it, and that middleware no longer sees it. `errors.Unwrap` returns what the handler panicked with (that error, or an error made of any other value), and the error has a `Stack() []byte` method. A handler that panics after it flushed still has its stream cut, and `http.ErrAbortHandler` still ends the exchange without a response. One that panics after it hijacked the connection, without having flushed first, has its panic logged and is left the connection, as under `net/http`: fasthttp's adaptor logged it through the request's `fasthttp.RequestCtx`, which the server could already have reused, and the next request read into it was then routed as `/`.
+- A panic is recovered and logged with its stack, as `net/http`'s server does, and the error handler answers it: with `500 Internal Server Error` by default, or with the status of a `*fiber.Error` the handler panicked with. It used to take the process down unless the recover middleware caught it, and that middleware no longer sees it. `errors.Unwrap` returns what the handler panicked with (that error, or an error made of any other value), and the error has a `Stack() []byte` method. A handler that panics after it flushed still has its stream cut, and `http.ErrAbortHandler` still ends the exchange without a response. One that panics after it hijacked the connection has its panic logged and is left the connection, as under `net/http`: fasthttp's adaptor logged it through the request's `fasthttp.RequestCtx`, which the server could already have reused, and the next request read into it was then routed as `/`.
 - The request `ConvertRequest` returns gets the same path values, pattern and context values, where its context was `context.Background()`. That context never ends, as before.
 
 Behind `FiberHandler`, `FiberHandlerFunc` and `FiberApp`:
@@ -1854,12 +1844,12 @@ A request the timeout middleware gave up on behind `FiberHandler`, `FiberHandler
 
 The BasicAuth middleware now validates the `Authorization` header more rigorously and sets security-focused response headers. Passwords must be provided in **hashed** form (e.g. SHA-256 or bcrypt) rather than plaintext. The default challenge includes the `charset="UTF-8"` parameter and disables caching. Responses also set a `Vary: Authorization` header to prevent caching based on credentials. Passwords are no longer stored in the request context. A `Charset` option controls the value used in the challenge header. A request that carries the `Authorization` field on more than one line is refused with `400 Bad Request`: the field is defined as a single value, and reading either line would let the other decide what the request means.
 A new `HeaderLimit` option restricts the maximum length of the `Authorization` header (default: `8192` bytes).
-The `Authorizer` function now receives the current `fiber.Ctx` as a third argument, allowing credential checks to incorporate request context.
+The `Authorizer` function now receives the current `fiber.Ctx` as a third argument, so credential checks can use the request context.
 Custom `Unauthorized` and `BadRequest` handlers run with the `401` or `400` status already set, and `Unauthorized` also with the challenge, `Cache-Control: no-store` and `Vary: Authorization`, so one that only writes a body, such as `c.SendFile`, no longer answers a refused request with `200`. A browser shows its login prompt for that challenge; a handler that answers script requests without it deletes it with `c.Response().Header.Del(fiber.HeaderWWWAuthenticate)`.
 
 ### Cache
 
-We are excited to introduce a new option in our caching middleware: Cache Invalidator. This feature provides greater control over cache management, allowing you to define custom conditions for invalidating cache entries.
+The caching middleware has a new Cache Invalidator option, which lets you define custom conditions for invalidating cache entries.
 
 `CacheInvalidator` is called before the cache takes its lock, so a slow one stalls no other request; it can therefore be running for several requests at once, and one that keeps state of its own has to guard it. It is not asked about an entry the request or the entry's own lifetime has already ruled out.
 
@@ -1881,8 +1871,8 @@ Credential headers named in `KeyHeaders` (`Cookie`, `Authorization`, `Proxy-Auth
 
 The default key holds the query string as sent, no longer parsed and sorted, since `Bind` and a proxied upstream read `?doc[]=a&doc=b`, `?doc=b&doc[]=a` and `?id=7&` as other requests than `?id=7`; `?a=1&b=2` and `?b=2&a=1` are now two entries. `KeyCookies` keys every occurrence of a cookie name in any letter case, as `Bind` reads them, not only the first exact one. A response keyed by the cookies (`KeyCookies`, `KeyHeaders` naming `Cookie`, or `Vary: Cookie`) is not stored for a request carrying a cookie value with a quote or a backslash, which fasthttp drops from the cookies it parses while the `Cookie` field still shows it. With an external `Storage`, the body of an entry starts with the entry's generation, so concurrent stores of one key can no longer leave the body of one response beside the headers of another, and a bodiless response that replaces a stored page is no longer served around the old body. With `StoreResponseHeaders`, a header that middleware registered before the cache wrote, such as the `requestid` ID, is no longer stored unless something behind the cache changed it, so a hit keeps the value written for its own request instead of the one of the request that filled the entry. A request that lists a header other than a hop-by-hop one in `Connection`, and a `GET` or `HEAD` that sends `Content-Encoding`, can still be served the entry their key selects, but what the handler answers them is neither stored nor allowed to replace or end an entry (`unreachable`). Nor is the response of a request whose handler closes the connection with `c.Drop()` or hijacks it: the empty `200` left on the context no longer replaces a stored page.
 
-Additionally, the caching middleware has been optimized to avoid caching non-cacheable status codes, as defined by the [HTTP standards](https://datatracker.ietf.org/doc/html/rfc7231#section-6.1). This improvement enhances cache accuracy and reduces unnecessary cache storage usage.
-Cached responses now include an RFC-compliant Age header, providing a standardized indication of how long a response has been stored in cache since it was originally generated. This enhancement improves HTTP compliance and facilitates better client-side caching strategies.
+The caching middleware no longer caches status codes that the [HTTP standards](https://datatracker.ietf.org/doc/html/rfc7231#section-6.1) define as non-cacheable.
+Cached responses now include an RFC-compliant Age header, which says how long the response has been stored in the cache since it was generated.
 
 The `Age` of a hit is the age the response arrived with plus the time it has spent in the cache ([RFC 9111, Section 4.2.3](https://www.rfc-editor.org/rfc/rfc9111#section-4.2.3)), now also on an entry whose lifetime comes from `Expires`. Such a hit used to report the larger of the two: a response stored with `Age: 120` still read `Age: 120` three seconds later, and one stored with `Age: 2` read `Age: 3`, where they now read `123` and `5`. A request's `max-age` is compared with that age, so it turns down such an entry sooner. The lifetime is unchanged: a date given by `Expires` is still not shortened by the `Age` the response arrives with.
 
@@ -1929,22 +1919,22 @@ reads header bytes as Latin-1 showed `4.959Âµs`. Every other duration is sent 
 
 ### CORS
 
-We've made some changes to the CORS middleware to improve its functionality and flexibility. Here's what's new:
+The CORS middleware has new and updated fields.
 
 #### New Struct Fields
 
-- `Config.AllowPrivateNetwork`: This new field is a boolean that allows you to control whether private networks are allowed. This is related to the [Private Network Access (PNA)](https://wicg.github.io/private-network-access/) specification from the [Web Incubator Community Group (WICG)](https://wicg.io/). When set to `true`, the CORS middleware will allow CORS preflight requests from private networks and respond with the `Access-Control-Allow-Private-Network: true` header. This could be useful in development environments or specific use cases, but should be done with caution due to potential security risks.
+- `Config.AllowPrivateNetwork`: A new boolean that controls whether private networks are allowed, from the [Private Network Access (PNA)](https://wicg.github.io/private-network-access/) specification of the [Web Incubator Community Group (WICG)](https://wicg.io/). When set to `true`, the CORS middleware allows CORS preflight requests from private networks and responds with the `Access-Control-Allow-Private-Network: true` header. This can help in development environments or specific use cases, but enable it with caution, since it can carry security risks.
 
 #### Updated Struct Fields
 
-We've updated several fields from a single string (containing comma-separated values) to slices, allowing for more explicit declaration of multiple values. Here are the updated fields:
+Several fields changed from a single string of comma-separated values to a slice, so each value is declared on its own:
 
 - `Config.AllowOrigins`: Now accepts a slice of strings, each representing an allowed origin.
 - `Config.AllowMethods`: Now accepts a slice of strings, each representing an allowed method.
 - `Config.AllowHeaders`: Now accepts a slice of strings, each representing an allowed header.
 - `Config.ExposeHeaders`: Now accepts a slice of strings, each representing an exposed header.
 
-Additionally, the panic for an invalid `AllowOrigins` entry redacts the origin by default, and a `DisableValueRedaction` flag (default `false`) lets you reveal it when necessary.
+The panic for an invalid `AllowOrigins` entry also redacts the origin by default, and a `DisableValueRedaction` flag (default `false`) lets you reveal it when necessary.
 
 When all origins are allowed (the default), `Access-Control-Allow-Origin: *` is also sent on responses to requests without `Origin`, `OPTIONS` excepted, so a cache in front of the middleware cannot hand a response without it to a cross-origin request.
 
@@ -1965,13 +1955,13 @@ A host outside ASCII in `AllowOrigins` is converted to the Punycode form that an
 
 ### CSRF
 
-The `Expiration` field in the CSRF middleware configuration has been renamed to `IdleTimeout` to better describe its functionality. Additionally, the default value has been reduced from 1 hour to 30 minutes.
+The `Expiration` field in the CSRF middleware configuration has been renamed to `IdleTimeout` to better describe its functionality, and its default value has been reduced from 1 hour to 30 minutes.
 
 CSRF now redacts tokens and storage keys by default and exposes a `DisableValueRedaction` toggle (default `false`) if you must surface those values in diagnostics.
 
 With a `Storage`, a token is stored under `csrf:<token>`, so a token sent by a client cannot read, extend or delete an entry another middleware keeps in the same storage. Tokens stored by an earlier version are not found after the upgrade: an unsafe request that still carries one is rejected, and the next safe request receives a new token.
 
-The CSRF middleware now validates the [`Sec-Fetch-Site`](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Sec-Fetch-Site) header for unsafe HTTP methods. When present, requests with invalid `Sec-Fetch-Site` values (not one of "same-origin", "none", "same-site", or "cross-site") are rejected with `ErrFetchSiteInvalid`. Valid or absent headers proceed to standard origin and token validation checks, providing an early gate to catch malformed requests while maintaining compatibility with legitimate cross-site traffic.
+The CSRF middleware now validates the [`Sec-Fetch-Site`](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Sec-Fetch-Site) header for unsafe HTTP methods. When present, requests with invalid `Sec-Fetch-Site` values (not one of "same-origin", "none", "same-site", or "cross-site") are rejected with `ErrFetchSiteInvalid`. Valid or absent headers proceed to the standard origin and token validation checks, so malformed requests are caught early while legitimate cross-site traffic still works.
 
 `csrf.NewCrossOriginProtection` adds a tokenless alternative that follows Go's [`net/http.CrossOriginProtection`](https://pkg.go.dev/net/http#CrossOriginProtection). It rejects unsafe cross-origin browser requests by their `Sec-Fetch-Site` and `Origin` headers and needs no cookie, token, or storage. See [Cross-Origin Protection Without Tokens](./middleware/csrf.md#cross-origin-protection-without-tokens) for the rules and the differences from `net/http`.
 
@@ -1985,7 +1975,7 @@ A request whose handler closes the connection with `c.Drop()`, or hijacks it, is
 
 Unchanged response header lines from middleware registered before idempotency are no longer stored. CORS and request ID middleware registered there produce fresh values on each request without cached copies being appended. Headers added or changed downstream still replay, including those from route-level CORS. Existing cache entries keep their previously stored headers until expiration; this change does not invalidate idempotency keys. See [Behavior](./middleware/idempotency.md#behavior) for middleware ordering.
 
-Idempotency middleware now redacts keys by default and offers a `DisableValueRedaction` configuration flag (default `false`) to expose them when debugging.
+Idempotency middleware now redacts keys by default and has a `DisableValueRedaction` configuration flag (default `false`) to expose them when debugging.
 
 A streamed response that declares no length (`SendStreamWriter`, or `SendStream` without a size) is sent as it is produced and no longer read to its end to store it, so a retry with its key runs the handler again. A stream of known length is stored only when it is no longer than 1 MiB and delivers that length without an error; a failed read used to be stored as its body. A request the server refused while reading it, such as one over `BodyLimit`, is not stored either, so the retry with its key reaches the handler instead of an empty `413`.
 
@@ -2067,7 +2057,7 @@ The static middleware now covers the functionality of both. Review the [static m
 
 ### Healthcheck
 
-The healthcheck middleware has been simplified into a single generic probe handler. No endpoints are registered automatically. Register the middleware on each route you need—using the conventional paths `healthcheck.LivenessEndpoint` (`/livez`), `healthcheck.ReadinessEndpoint` (`/readyz`), or `healthcheck.StartupEndpoint` (`/startupz`)—and optionally supply a `Probe` function to determine the service's health. This approach lets you expose any number of health check routes.
+The healthcheck middleware has been simplified into a single generic probe handler. No endpoints are registered automatically. Register the middleware on each route you need, and optionally supply a `Probe` function to determine the service's health. The conventional paths are `healthcheck.LivenessEndpoint` (`/livez`), `healthcheck.ReadinessEndpoint` (`/readyz`) and `healthcheck.StartupEndpoint` (`/startupz`). This approach lets you expose any number of health check routes.
 
 Refer to the [healthcheck middleware migration guide](./middleware/healthcheck.md) or the [general migration guide](#-migration-guide) to review the changes.
 
@@ -2087,7 +2077,7 @@ A custom `ErrorHandler` that answers the status RFC 6750 pairs with the configur
 
 ### Logger
 
-New helper function called `LoggerToWriter` has been added to the logger middleware. This function allows you to use 3rd party loggers such as `logrus` or `zap` with the Fiber logger middleware without an extra adapter. For example, you can use `zap` with Fiber logger middleware like this:
+The logger middleware has a new helper function, `LoggerToWriter`, that lets you use 3rd party loggers such as `logrus` or `zap` with the Fiber logger middleware without an extra adapter. For example, you can use `zap` with Fiber logger middleware like this:
 
 Logger configuration now uses `Stream` instead of `Output` for the destination writer, so update your logger middleware configuration when migrating to v3.
 
@@ -2144,13 +2134,13 @@ The deprecated `TagHeader` constant was removed. Use `TagReqHeader` when you nee
 
 #### Logging Middleware Values (e.g., Request ID)
 
-In Fiber v3, middleware (like `requestid`) now stores values in the request context using unexported keys of custom types. This aligns with Go's context best practices to prevent key collisions between packages.
+In Fiber v3, middleware (like `requestid`) now stores values in the request context using unexported keys of custom types. This follows Go's context best practices and prevents key collisions between packages.
 
 As a result, directly accessing these values using string keys with `c.Locals("your_key")` or in the logger format string with `${locals:your_key}` (e.g., `${locals:requestid}`) will no longer work for values set by such middleware.
 
 **Recommended Solution: `CustomTags`**
 
-The cleanest and most maintainable way to include these middleware-specific values in your logs is by using the `CustomTags` option in the logger middleware configuration. This allows you to define a custom function to retrieve the value correctly from the context.
+To include these middleware-specific values in your logs, use the `CustomTags` option in the logger middleware configuration. It takes a custom function that retrieves the value from the context.
 
 <details>
 <summary>Example: Logging Request ID with CustomTags</summary>
@@ -2213,8 +2203,6 @@ app.Use(logger.New(logger.Config{
 
 </details>
 
-Both approaches ensure your logger can access these values while respecting Go's context practices.
-
 The same template/tag mechanism is also available for application logs emitted through `log.WithContext`. This keeps request logging and handler logging consistent without hard-coding middleware-specific values into the `log` package:
 
 ```go
@@ -2240,13 +2228,13 @@ The signature of `log.WithContext`, `baseLogger.WithContext`, and `AllLogger[T].
 
 The `log` and `middleware/logger` packages now expose the following exported symbols:
 
-- `log.SetContextTemplate(ContextConfig) error` / `log.MustSetContextTemplate(ContextConfig)` — configure the active context template.
-- `log.RegisterContextTag(name string, fn ContextTagFunc) error` / `log.MustRegisterContextTag` — register a global context tag.
-- `log.ContextConfig`, `log.ContextData`, `log.ContextTagFunc`, `log.Buffer` — supporting types.
-- `log.DefaultFormat`, `log.RequestIDFormat`, `log.KeyValueFormat`, `log.TagContextValue` — built-in format and tag constants.
-- `logger.RegisterTag(name string, fn LogFunc) error` / `logger.MustRegisterTag` — register a global access-log tag (in addition to per-instance `Config.CustomTags`).
-- `logger.RegisterContextTag(name string, extract func(ctx any) string)` — convenience helper that registers a string-valued tag in **both** the access-log registry and the `log.RegisterContextTag` registry, so middleware authors do not have to maintain two parallel renderers.
-- `logger.ErrUnknownTag` (sentinel) and `logger.UnknownTagError` (typed) — replace the older `ErrTemplateParameterMissing` sentinel that was never exported in a stable release. `New(Config{})` panics with `*UnknownTagError` when the format references a tag that has no registered renderer; `errors.As` retrieves the offending tag name.
+- `log.SetContextTemplate(ContextConfig) error` / `log.MustSetContextTemplate(ContextConfig)`: configure the active context template.
+- `log.RegisterContextTag(name string, fn ContextTagFunc) error` / `log.MustRegisterContextTag`: register a global context tag.
+- `log.ContextConfig`, `log.ContextData`, `log.ContextTagFunc`, `log.Buffer`: supporting types.
+- `log.DefaultFormat`, `log.RequestIDFormat`, `log.KeyValueFormat`, `log.TagContextValue`: built-in format and tag constants.
+- `logger.RegisterTag(name string, fn LogFunc) error` / `logger.MustRegisterTag`: register a global access-log tag (in addition to per-instance `Config.CustomTags`).
+- `logger.RegisterContextTag(name string, extract func(ctx any) string)`: convenience helper that registers a string-valued tag in **both** the access-log registry and the `log.RegisterContextTag` registry, so middleware authors do not have to maintain two parallel renderers.
+- `logger.ErrUnknownTag` (sentinel) and `logger.UnknownTagError` (typed): replace the older `ErrTemplateParameterMissing` sentinel that was never exported in a stable release. `New(Config{})` panics with `*UnknownTagError` when the format references a tag that has no registered renderer; `errors.As` retrieves the offending tag name.
 
 The `requestid`, `basicauth`, `keyauth`, `csrf`, and `session` middlewares automatically register their respective context tags (`${requestid}`, `${request-id}`, `${username}`, `${api-key}`, `${csrf-token}`, `${session-id}`) on first `New(...)`. Empty stubs for the same names are pre-registered at package init, so a logger format that references one of them compiles even when the corresponding middleware has not been initialized. For `log.WithContext`, later registration rebuilds the active context template. For `middleware/logger` access logs, construct the producing middleware (or call `logger.RegisterTag`) before `logger.New(...)`; existing logger instances keep the function chain compiled at construction time and do not retroactively pick up later registrations.
 
@@ -2323,9 +2311,9 @@ Deprecated fields `Duration`, `Store`, and `Key` have been removed in v3. Use `E
 
 Monitor middleware is migrated to the [Contrib package](https://github.com/gofiber/contrib/tree/main/v3/monitor) with [PR #1172](https://github.com/gofiber/contrib/pull/1172).
 
-### OpenAPI
+### OpenAPI [Beta] {#openapi}
 
-Introduces an `openapi` middleware that inspects registered routes and serves a generated OpenAPI specification plus a Swagger UI page backed by that spec. The middleware supports **OpenAPI 3.0.x, 3.1.x (default 3.1.0) and 3.2.x**: `OpenAPIVersion` takes any such release, such as `"3.0.3"`, and writes it to the document as given, while `New` panics on any other value. Each operation includes a summary and a default response (`200`, or `204 No Content` for `DELETE`).
+Fiber v3 introduces an `openapi` middleware that inspects registered routes and serves a generated OpenAPI specification plus a Swagger UI page backed by that spec. The middleware supports **OpenAPI 3.0.x, 3.1.x (default 3.1.0) and 3.2.x**: `OpenAPIVersion` takes any such release, such as `"3.0.3"`, and writes it to the document as given, while `New` panics on any other value. Each operation includes a summary and a default response (`200`, or `204 No Content` for `DELETE`).
 
 - **Documenting a route**: wrap a registration in `openapi.Doc` and chain the helpers on the `*openapi.RouteDoc` it returns: `openapi.Doc(app.Get("/users/:id", getUser)).Summary("Get a user").Returns(fiber.StatusOK, User{})`. `Doc` takes the result of any registration (`app.Get`, `group.Post`, `app.Domain(...).Put`, `app.RouteChain(...).Get`) and panics on anything else. Since it returns its own builder, call `Name` before wrapping. The documentation types (`RouteParameter`, `RouteParameterModel`, `RouteMediaType`, `RouteResponse`, `RouteRequestBody`, `ParamLocation` and the `ParamIn*` constants) live in package `openapi`, and `openapi.OperationOf(route)` returns the `*openapi.Operation` a route was documented with.
 - **Inference**: what a route does not declare is inferred from what the router knows. The summary comes from the handler's function name (`listUsers` becomes `List users`), the tags from the enclosing group, and the response media type from `Config.DefaultProduces` (`application/json` by default); `Config.DefaultConsumes` does the same for a request body. Explicit metadata always wins, and each inference can be switched off. `Route.GroupPrefix()` and `Route.GroupName()` expose the group a route was registered through, which is what the tag inference reads.
@@ -2361,7 +2349,7 @@ A cursor link now uses the configured `CursorKey` and `LimitKey` and drops the c
 
 ### Proxy
 
-The proxy middleware has been updated to improve consistency with Go naming conventions. The `TlsConfig` field in the configuration struct has been renamed to `TLSConfig`. Additionally, the `WithTlsConfig` method has been removed; you should now configure TLS directly via the `TLSConfig` property within the `Config` struct.
+To follow Go naming conventions, the `TlsConfig` field in the proxy middleware's configuration struct has been renamed to `TLSConfig`. The `WithTlsConfig` method has also been removed; configure TLS directly via the `TLSConfig` property within the `Config` struct.
 
 The new `KeepConnectionHeader` option (default `false`) drops the `Connection` header unless explicitly enabled to retain it.
 
@@ -2403,11 +2391,11 @@ The Recover middleware allows customizing the error it returns. Set a `PanicHand
 
 ### Session
 
-The Session middleware has undergone key changes in v3 to improve functionality and flexibility. While v2 methods remain available for backward compatibility, we now recommend using the new middleware handler for session management.
+The Session middleware has changed in v3. The v2 methods remain available for backward compatibility, but we now recommend using the new middleware handler for session management.
 
 #### Key Updates
 
-The session middleware has undergone significant improvements in v3, focusing on type safety, flexibility, and better developer experience.
+The changes focus on type safety and flexibility.
 
 #### Key Changes
 
@@ -2512,13 +2500,13 @@ The timeout middleware is now configurable. A new `Config` struct allows customi
 
 ## 🔌 Addons
 
-In v3, Fiber introduced Addons. Addons are additional useful packages that can be used in Fiber.
+In v3, Fiber introduced Addons: additional packages that can be used in Fiber.
 
 ### Retry
 
-The Retry addon is a new addon that implements a retry mechanism for unsuccessful network operations. It uses an exponential backoff algorithm with jitter.
-It calls the function multiple times and tries to make it successful. If all calls are failed, then, it returns an error.
-It adds a jitter at each retry step because adding a jitter is a way to break synchronization across the client and avoid collision.
+The Retry addon is a new addon that retries unsuccessful network operations with an exponential backoff algorithm and jitter.
+It calls the function until a call succeeds, and returns an error if all calls fail.
+The jitter added at each retry step breaks synchronization across clients and avoids collisions.
 
 A field of `retry.ExponentialBackoff` left at zero takes its default, also on a struct literal, so even the zero value calls the function and waits between the attempts as the default config does. A literal that sets only `MaxRetryCount` used to retry at once; it now waits too.
 
@@ -2567,7 +2555,7 @@ func main() {
 
 ## 📋 Migration guide
 
-To streamline upgrades between Fiber versions, the Fiber CLI ships with a
+To help with upgrades between Fiber versions, the Fiber CLI ships with a
 `migrate` command:
 
 ```bash
@@ -2788,7 +2776,7 @@ app.Add([]string{fiber.MethodPost}, "/api", myHandler)
 
 #### Mounting
 
-In this release, the `Mount` method has been removed. Instead, you can use the `Use` method to achieve similar functionality.
+The `Mount` method has been removed. Use the `Use` method instead.
 
 ```go
 // Before
@@ -2835,7 +2823,7 @@ app.RouteChain("/api").RouteChain("/user/:id?").
 
 ### 🗺 RebuildTree
 
-We introduced a new method that enables rebuilding the route tree stack at runtime. This allows you to add routes dynamically while your application is running and update the route tree to make the new routes available for use.
+A new method rebuilds the route tree stack at runtime, so you can add routes while your application is running and make them available for use.
 
 For more details, refer to the [app documentation](./api/app.md#rebuildtree):
 
@@ -2857,9 +2845,7 @@ if os.Getenv("APP_ENV") == "development" {
 }
 ```
 
-In this example, a new route is defined, and `RebuildTree()` is called to ensure the new route is registered and available.
-
-Note: Use this method with caution. It is **not** thread-safe and can be very performance-intensive. Therefore, it should be used sparingly and primarily in development mode. It should not be invoke concurrently.
+Note: Use this method with caution. It is **not** thread-safe and can be very performance-intensive, so use it sparingly, primarily in development mode, and never call it concurrently.
 
 #### RemoveRoute
 
@@ -2873,7 +2859,7 @@ For more details, refer to the [app documentation](./api/app.md#removeroute):
 
 ### 🧠 Context
 
-Fiber v3 introduces several new features and changes to the Ctx interface, enhancing its functionality and flexibility.
+Fiber v3 introduces several new features and changes to the Ctx interface.
 
 - **ParamsInt**: Use `Params` with generic types.
 - **QueryBool**: Use `Query` with generic types.
@@ -2882,7 +2868,7 @@ Fiber v3 introduces several new features and changes to the Ctx interface, enhan
 - **Bind**: Now used for binding instead of view binding. Use `c.ViewBind()` for view binding.
 - **SendFile**: The file name is taken literally and is no longer percent-decoded. With `UnescapePath` off, which is the default, a route parameter keeps the escapes the router keeps, so a handler such as `c.SendFile(filepath.Join(dir, c.Params("name")))` that served `my file.txt` for `/files/my%20file.txt`, `über.txt` for `/files/%C3%BCber.txt` or `100%.txt` for `/files/100%25.txt` now looks for the escaped name and answers `404 Not Found`. Enable `UnescapePath`, or decode the parameter with `url.PathUnescape`, and either way serve it through the `FS` option from an `os.OpenRoot` root, which refuses a decoded name that leaves the directory: on Windows, a backslash in the parameter, sent raw or as `%5C`, is a separator to `filepath.Join` (see [`SendFile`](./api/ctx.md#sendfile)). The same holds for `Download`.
 
-In Fiber v3, the `Ctx` parameter in handlers is now an interface, which means the `*` symbol is no longer used. Here is an example demonstrating this change:
+In Fiber v3, the `Ctx` parameter in handlers is now an interface, which means the `*` symbol is no longer used. For example:
 
 <details>
 <summary>Example</summary>
@@ -2931,13 +2917,13 @@ func main() {
 
 **Explanation**:
 
-In this example, the `Ctx` parameter in the handler is used as an interface (`fiber.Ctx`) instead of a pointer (`*fiber.Ctx`). This change allows for more flexibility and customization in Fiber v3.
+In this example, the `Ctx` parameter in the handler is used as an interface (`fiber.Ctx`) instead of a pointer (`*fiber.Ctx`).
 
 </details>
 
 #### 📎 Parser
 
-The `Parser` section in Fiber v3 has undergone significant changes to improve functionality and flexibility.
+The `Parser` methods have changed significantly in Fiber v3.
 
 ##### Migration Instructions
 
@@ -2970,7 +2956,7 @@ The `Parser` section in Fiber v3 has undergone significant changes to improve fu
 
     </details>
 
-2. **ParamsParser**: Use `c.Bind().URI()` instead of `c.ParamsParser()`. Note that the struct tag has changed from `params` to `uri`.
+2. **ParamsParser**: Use `c.Bind().URI()` instead of `c.ParamsParser()`. The struct tag has also changed from `params` to `uri`.
 
     <details>
     <summary>Example</summary>
@@ -3067,7 +3053,7 @@ The `Parser` section in Fiber v3 has undergone significant changes to improve fu
 
 #### 🔄 Redirect
 
-Fiber v3 enhances the redirect functionality by introducing new methods and improving existing ones. The new redirect methods provide more flexibility and control over the redirection process.
+Fiber v3 adds new redirect methods and improves existing ones.
 
 ##### Migration Instructions
 
@@ -3140,7 +3126,7 @@ The `ConfigurableLogger` and `AllLogger` interfaces now use generics. You can sp
 
 ### 🌎 Client package
 
-Fiber v3 introduces a completely rebuilt client package with numerous new features such as Cookiejar, request/response hooks, and more. Here is a guide to help you migrate from Fiber v2 to Fiber v3.
+Fiber v3 introduces a completely rebuilt client package, with new features such as Cookiejar and request/response hooks.
 
 #### New Features
 
@@ -3665,7 +3651,7 @@ The `github.com/gofiber/utils/v2` module also introduces new helpers like `Parse
 
 #### Important Change for Accessing Middleware Data
 
-**Change:** In Fiber v2, some middlewares set data in `c.Locals()` using string keys (e.g., `c.Locals("requestid")`). In Fiber v3, to align with Go's context best practices and prevent key collisions, these middlewares now store their specific data in the request's context using unexported keys of custom types.
+**Change:** In Fiber v2, some middlewares set data in `c.Locals()` using string keys (e.g., `c.Locals("requestid")`). In Fiber v3, to follow Go's context best practices and prevent key collisions, these middlewares now store their specific data in the request's context using unexported keys of custom types.
 
 **Impact:** Directly accessing these middleware-provided values via `c.Locals("some_string_key")` will no longer work.
 
@@ -3765,7 +3751,7 @@ Additional v3 cache key options:
 
 #### CORS
 
-The CORS middleware has been updated to use slices instead of strings for the `AllowOrigins`, `AllowMethods`, `AllowHeaders`, and `ExposeHeaders` fields. Here's how you can update your code:
+The CORS middleware has been updated to use slices instead of strings for the `AllowOrigins`, `AllowMethods`, `AllowHeaders`, and `ExposeHeaders` fields. Update your code as follows:
 
 ```go
 // Before
@@ -3823,7 +3809,7 @@ Fiber now also warns at startup when a rule can never fire because an earlier on
 
 #### CSRF
 
-- **Field Renaming**: The `Expiration` field in the CSRF middleware configuration has been renamed to `IdleTimeout` to better describe its functionality. Additionally, the default value has been reduced from 1 hour to 30 minutes. Update your code as follows:
+- **Field Renaming**: The `Expiration` field in the CSRF middleware configuration has been renamed to `IdleTimeout` to better describe its functionality, and its default value has been reduced from 1 hour to 30 minutes. Update your code as follows:
 
 ```go
 // Before
@@ -3916,7 +3902,7 @@ app.Get("/", timeout.New(handler, timeout.Config{Timeout: 2 * time.Second}))
 
 #### Filesystem
 
-You need to move filesystem middleware to static middleware due to it has been removed from the core.
+The filesystem middleware has been removed from the core. Move to the static middleware instead.
 
 ```go
 // Before
@@ -3967,7 +3953,7 @@ app.Use(healthcheck.New(healthcheck.Config{
 }))
 ```
 
-With the new version, each health check endpoint is configured separately, allowing for more flexibility:
+In v3, each health check endpoint is configured separately:
 
 ```go
 // after
@@ -4083,7 +4069,7 @@ app.Use(rewrite.New(rewrite.Config{
 `session.New()` now returns a middleware handler. When using the store pattern,
 create a store with `session.NewStore()` or call `Store()` on the middleware.
 Sessions obtained from a store must be released manually via `sess.Release()`.
-Additionally, replace the deprecated `KeyLookup` option with extractor
+Also replace the deprecated `KeyLookup` option with extractor
 functions from the shared `extractors` package such as `extractors.FromCookie()`
 or `extractors.FromHeader()`. Multiple extractors can be combined with
 `extractors.Chain()`.

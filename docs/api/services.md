@@ -4,7 +4,7 @@ title: 🧩 Services
 sidebar_position: 9
 ---
 
-Services wrap external dependencies. List them in the application's configuration, and Fiber starts and stops them automatically—useful during development and testing.
+Services wrap external dependencies. List them in the application's configuration, and Fiber starts and stops them automatically, which is useful during development and testing.
 
 Fiber starts the configured services while `fiber.New` runs and stops them during shutdown. Retrieve a started service from state with `GetService` or `MustGetService`, using the name its `String` method returns (see [State Management](./state)).
 

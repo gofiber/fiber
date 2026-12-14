@@ -8,9 +8,9 @@ sidebar_position: 1
 import GetStartedWalkthrough from '@site/src/components/get-started-walkthrough';
 import WhatCanYouBuild from '@site/src/components/what-can-you-build';
 
-Welcome to Fiber's online API documentation, complete with examples to help you start building web applications right away!
+Welcome to Fiber's online API documentation. Its examples help you start building web applications.
 
-**Fiber** is an [Express](https://github.com/expressjs/express)-inspired **web framework** built on top of [Fasthttp](https://github.com/valyala/fasthttp), the **fastest** HTTP engine for [Go](https://go.dev/doc/). It is designed to facilitate rapid development with **zero memory allocations** and a strong focus on **performance**. Fiber also ships batteries included: built-in middleware, officially maintained integrations, storage drivers, and template engines cover most production needs (see [Explore the Ecosystem](#explore-the-ecosystem) below).
+Fiber is an [Express](https://github.com/expressjs/express)-inspired web framework built on top of [Fasthttp](https://github.com/valyala/fasthttp), the fastest HTTP engine for [Go](https://go.dev/doc/). It is designed for rapid development, with zero memory allocations and a focus on performance. Fiber also comes with built-in middleware, officially maintained integrations, storage drivers, and template engines, which cover most production needs (see [Explore the Ecosystem](#explore-the-ecosystem) below).
 
 These docs cover **Fiber v3**.
 
@@ -30,7 +30,7 @@ go get github.com/gofiber/fiber/v3
 
 ## Hello, World
 
-Create a file named `server.go` with the simplest **Fiber** application you can write:
+Create a file named `server.go` with the simplest Fiber application you can write:
 
 ```go
 package main
@@ -74,11 +74,11 @@ The walkthrough below grows the Hello, World program into a small app with route
 
 ## What Can You Build?
 
-Fiber covers the everyday shapes of web backends out of the box. Pick a use case and read the code; every tab is just complete enough to recognize your project in it:
+Fiber covers the common kinds of web backend out of the box. Pick a use case and read the code. Each tab is short, but complete enough for you to recognize your own project in it:
 
 <WhatCanYouBuild />
 
-Want complete, runnable projects instead? The [Recipes collection](https://docs.gofiber.io/recipes/) has working examples for Docker, GORM, JWT auth, clean architecture, and much more.
+For complete, runnable projects, see the [Recipes collection](https://docs.gofiber.io/recipes/), which has working examples for Docker, GORM, JWT auth, clean architecture, and more.
 
 ## Basic Routing
 
@@ -91,7 +91,7 @@ Route definitions follow the structure below:
 func (app *App) Get(path string, handler any, handlers ...any) Router
 ```
 
-- `app` is an instance of **Fiber**
+- `app` is an instance of Fiber
 - `Get` is an [HTTP request method](./api/app.md#route-handlers); `Post`, `Put`, `Delete`, and the other methods work the same way
 - `path` is a virtual path on the server
 - `handler` is a function executed when the route is matched; the canonical form is `func(fiber.Ctx) error`, and a route can register multiple handlers
@@ -121,7 +121,7 @@ See the [routing guide](./guide/routing.md) for optional parameters, wildcards, 
 
 ## Static Files
 
-To serve static files such as **images**, **CSS**, and **JavaScript** files, register the [static middleware](./middleware/static.md):
+To serve static files such as images, CSS, and JavaScript files, register the [static middleware](./middleware/static.md):
 
 ```go
 import "github.com/gofiber/fiber/v3/middleware/static"
@@ -141,15 +141,15 @@ import "github.com/gofiber/fiber/v3/middleware/logger"
 app.Use(logger.New())
 ```
 
-Middleware for logging, CORS, rate limiting, sessions, compression, panic [recovery](./middleware/recover.md), and much more ships with Fiber itself; the ecosystem section below shows where to find it all.
+Middleware for logging, CORS, rate limiting, sessions, compression, panic [recovery](./middleware/recover.md), and more ships with Fiber itself; the ecosystem section below shows where to find it all.
 
 ## Zero Allocation
 
 :::caution
-Fiber is optimized for **high performance**, so values returned from **fiber.Ctx** are **not** immutable by default and **will** be reused across requests. Use context values only within the handler, and do not keep any references after the handler returns.
+Fiber is optimized for performance, so values returned from `fiber.Ctx` are **not** immutable by default and **will** be reused across requests. Use context values only within the handler, and do not keep any references after the handler returns.
 :::
 
-If you need to persist a context value beyond the handler, make a copy of its **underlying buffer** using the [copy](https://pkg.go.dev/builtin/#copy) builtin:
+If you need to persist a context value beyond the handler, make a copy of its underlying buffer using the [copy](https://pkg.go.dev/builtin/#copy) builtin:
 
 ```go
 func handler(c fiber.Ctx) error {
@@ -166,7 +166,7 @@ func handler(c fiber.Ctx) error {
 }
 ```
 
-Alternatively, you can enable the `Immutable` setting. This makes all values returned from the context immutable, allowing you to persist them anywhere, at the cost of some performance. It does not cover the values [`c.Bind()`](./api/bind.md) writes into a struct or map, so copy those before you keep them:
+Alternatively, enable the `Immutable` setting. It makes all values returned from the context immutable, so you can keep them anywhere, at the cost of some performance. It does not cover the values [`c.Bind()`](./api/bind.md) writes into a struct or map, so copy those before you keep them:
 
 ```go
 app := fiber.New(fiber.Config{
@@ -178,14 +178,14 @@ For details, see [Immutable](./api/fiber.md#immutable) in the configuration refe
 
 ## Explore the Ecosystem
 
-Fiber is more than the core module. When your application grows, these officially maintained building blocks are one import away:
+When your application grows, these officially maintained building blocks are one import away:
 
-- **Built-in middleware**: 30+ middleware for logging, CORS, security headers, caching, rate limiting, and more live in the core module; browse the [middleware overview](https://docs.gofiber.io/category/-middleware).
-- **[Contrib packages](https://docs.gofiber.io/contrib/)**: officially maintained integrations with external dependencies, such as JWT, WebSocket, OpenTelemetry, Casbin, and structured logging adapters.
-- **[Storage drivers](https://docs.gofiber.io/storage/)**: a growing list of backends (Redis, Postgres, MongoDB, S3, and more) behind one interface, ready to plug into the session, limiter, cache, and idempotency middleware.
-- **[Template engines](https://docs.gofiber.io/template/)**: server-side rendering through the Views interface, with engines like html, django, handlebars, and pug.
-- **[HTTP client](./client/rest.md)**: a built-in client, also built on Fasthttp, for calling other services with the same performance philosophy.
-- **[Recipes](https://docs.gofiber.io/recipes/)**: runnable example projects (Docker, GORM, JWT auth, clean architecture, and more) to copy a working starting point from.
+- Built-in middleware: 30+ middleware for logging, CORS, security headers, caching, rate limiting, and more live in the core module; browse the [middleware overview](https://docs.gofiber.io/category/-middleware).
+- [Contrib packages](https://docs.gofiber.io/contrib/): officially maintained integrations with external dependencies, such as JWT, WebSocket, OpenTelemetry, Casbin, and structured logging adapters.
+- [Storage drivers](https://docs.gofiber.io/storage/): a growing list of backends (Redis, Postgres, MongoDB, S3, and more) behind one interface, ready to plug into the session, limiter, cache, and idempotency middleware.
+- [Template engines](https://docs.gofiber.io/template/): server-side rendering through the Views interface, with engines like html, django, handlebars, and pug.
+- [HTTP client](./client/rest.md): a built-in client, also built on Fasthttp, for calling other services with the same focus on performance.
+- [Recipes](https://docs.gofiber.io/recipes/): runnable example projects (Docker, GORM, JWT auth, clean architecture, and more) to copy a working starting point from.
 
 For a visual map of how these repositories plug into each other, see the [Ecosystem overview](./ecosystem.md).
 
@@ -199,7 +199,7 @@ Work through these in order and you will have touched everything a typical produ
 4. [Request binding](./api/bind.md) and [validation](./guide/validation.md): map request data onto structs safely
 5. [Minimal CRUD and health check](./guide/crud-and-health.md): a runnable starter with probes, for learning and CI smoke tests
 6. [Templates](./guide/templates.md): render views with your favorite template engine
-7. [HTTP client](./client/rest.md): call other services with the same performance philosophy
+7. [HTTP client](./client/rest.md): call other services with the same focus on performance
 8. [Performance](./guide/faster-fiber.md): custom JSON encoders and the tricks behind the benchmarks
 9. [Testing](./api/app.md#test): test handlers without a running server using `app.Test`
 

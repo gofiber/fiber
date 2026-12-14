@@ -88,7 +88,7 @@ After setting up your project, you can install Fiber with the `go get` command:
 go get -u github.com/gofiber/fiber/v3
 ```
 
-This command fetches the Fiber package and adds it to your project's dependencies, allowing you to start building your web applications with Fiber.
+This command fetches the Fiber package and adds it to your project's dependencies.
 
 ## 🚚 Migrate
 
@@ -103,7 +103,7 @@ Review the changes and run your tests afterwards. Run `fiber migrate --help` to 
 
 ## ⚡️ Quickstart
 
-Getting started with Fiber is easy. Here's a basic example to create a simple web server that responds with "Hello, World 👋!" on the root path. This example demonstrates initializing a new Fiber app, setting up a route, and starting the server.
+The following web server responds with "Hello, World 👋!" on the root path. It shows the core concepts of Fiber: initializing an app, defining a route, and starting the server.
 
 ```go title="Example"
 package main
@@ -129,7 +129,7 @@ func main() {
 }
 ```
 
-This simple server is easy to set up and run. It introduces the core concepts of Fiber: app initialization, route definition, and starting the server. Just run this Go program, and visit `http://localhost:3000` in your browser to see the message.
+Run this Go program and visit `http://localhost:3000` in your browser to see the message.
 
 ## Zero Allocation
 
@@ -844,18 +844,16 @@ If you want to say **Thank You** and/or support the active development of `Fiber
 
 ## 💻 Development
 
-To ensure your contributions are ready for a Pull Request, please use the following `Makefile` commands. These tools help maintain code quality and consistency.
+Before you open a pull request, check your changes with the following `Makefile` commands:
 
-- **make help**: Display available commands.
-- **make audit**: Conduct quality checks.
-- **make benchmark**: Benchmark code performance.
-- **make coverage**: Generate test coverage report.
-- **make format**: Automatically format code.
-- **make lint**: Run lint checks.
-- **make test**: Execute all tests.
-- **make tidy**: Tidy dependencies.
-
-Run these commands to ensure your code adheres to project standards and best practices.
+- `make help`: Display available commands.
+- `make audit`: Conduct quality checks.
+- `make benchmark`: Benchmark code performance.
+- `make coverage`: Generate test coverage report.
+- `make format`: Automatically format code.
+- `make lint`: Run lint checks.
+- `make test`: Execute all tests.
+- `make tidy`: Tidy dependencies.
 
 <!-- skip-docs -->
 ## ☕ Supporters

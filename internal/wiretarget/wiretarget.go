@@ -172,7 +172,7 @@ func Serve[App any](c Ctx[App], handler fasthttp.RequestHandler) Outcome {
 
 // ServeNative is Serve for a fasthttp handler registered as a route handler. The original line is put back
 // once it returned, unless the response is a body stream or hijacked, which can belong to a net/http handler
-// that fasthttpadaptor runs on a goroutine of its own and that goes on reading the line, or unless the handler
+// that fasthttpadaptor runs on a goroutine of its own, and whose panic it logs with the line, or unless the handler
 // timed out (fasthttp.TimeoutHandler, the timeout middleware), which leaves it running on the request. A "%" that
 // begins no escape is handed on, as "%25": fasthttp decodes "/100%" and "/100%25" into one path for the handler, as
 // it does without Fiber, so a second spelling is not what it gets (see HasStrayPercent).
@@ -219,9 +219,9 @@ func serveWith[App any](c Ctx[App], handler fasthttp.RequestHandler, putBack fun
 	// Buffered, the handler has returned, or panicked, in which case
 	// fasthttpadaptor re-panics here and the recover middleware or error
 	// handler that catches it still has to see the original line. Streaming
-	// or hijacked, the handler is still running with an http.Request whose
-	// URL aliases the request line's storage, so the line is left as the
-	// handler read it.
+	// or hijacked, the handler is still running on the request, and
+	// fasthttpadaptor reads the line when it logs the panic of one that
+	// streams, so the line is left as the handler read it.
 	defer putBack(original, saved)
 	handler(c.RequestCtx())
 	return Served

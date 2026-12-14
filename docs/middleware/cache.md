@@ -241,8 +241,8 @@ Response field names are matched case-insensitively, as
 requires, so a handler is free to write `cache-control` or `expires` in lower
 case under
 [`DisableHeaderNormalizing`](../api/fiber.md#config). Those values decide what
-they would decide either way, and the fields this middleware writes itself —
-`Cache-Control`, `Age`, `Date`, `ETag`, `Expires`, `Vary` — replace whatever
+they would decide either way, and the fields this middleware writes itself
+(`Cache-Control`, `Age`, `Date`, `ETag`, `Expires`, `Vary`) replace whatever
 spelling the response already carries rather than being added beside it. For
 `Date`, fasthttp writes one header line with the server's current date.
 
@@ -252,8 +252,8 @@ One entry is served to every client whose request matches its key, so a response
 that identifies a single client is not stored at all:
 
 - **A response that sets a cookie.** `Set-Cookie` means the response has been
-  personalized for the client that caused the miss, and the body — not just the
-  header — is what would be replayed to everyone else. The response still
+  personalized for the client that caused the miss, and the body, not just the
+  header, is what would be replayed to everyone else. The response still
   reaches that client normally; only the entry is skipped, and `X-Cache` reads
   `unreachable`. The same holds for a response whose [session](./session.md)
   save stored nothing and so sent no cookie, for example because another request
@@ -309,16 +309,16 @@ app.Use(cache.New(cache.Config{
 The separate storage rules for `Set-Cookie` and requests carrying `Authorization` still apply.
 
 A route that genuinely wants both a cookie and a shared entry can say so with
-`Cache-Control: public` or an `s-maxage` — directives only a shared cache acts
+`Cache-Control: public` or an `s-maxage`, directives only a shared cache acts
 on, so neither is written by accident. `must-revalidate` and `proxy-revalidate`
 do **not** lift the cookie restriction, even though RFC 9111 §3.5 accepts
 `must-revalidate` for the `Authorization` case: that allowance holds because a
 revalidating cache returns to the origin and the origin re-checks the
 credential, and this middleware does not check back with the origin while an
-entry is fresh — it serves the stored body until the entry expires.
+entry is fresh. It serves the stored body until the entry expires.
 
 Applications that refresh a session cookie on every response will find that most
-routes stop being cached — that is the point, since those responses are
+routes stop being cached. That is the point, since those responses are
 per-client. Set the cookie only where it changes, or mark the genuinely public
 routes `public`.
 
@@ -327,7 +327,7 @@ routes `public`.
 The check above reads the response as it stands when the cache decides to store
 it, which is the moment `c.Next()` returns to the cache middleware. A middleware
 registered **outside** the cache does its post-`c.Next()` work later, so a cookie
-it writes then is not there to be seen — the entry is stored and the next client
+it writes then is not there to be seen: the entry is stored and the next client
 reads the first one's body.
 
 Fiber's own [session](./session.md) middleware writes its cookie exactly that
@@ -456,7 +456,7 @@ Keep `Expiration` short on per-user routes.
 
 A request `Content-Type` naming a form is folded to lower case before it is used
 in the cache key, so the key is the same whether it is built before or after the
-handler runs — the form accessors fold that header in place, and without this
+handler runs. The form accessors fold that header in place, and without this
 the entry would be stored under a key no lookup produces.
 
 A handler on such a route therefore sees the folded media type even if it never
@@ -477,16 +477,16 @@ default key above.
 | AllowStaleCredentialResponses | `bool` | Lets `Cache-Control: max-stale` reach an expired entry that holds one client's response: one keyed or varied by a cookie or credential header, or looked up with `Authorization`. By default such an entry is never served stale, since the storage keeps it past its lifetime and the client could read what a credential the app has since ended once got. An invalidated entry is never served stale, whatever this says. | `false` |
 | CacheInvalidator     | `func(fiber.Ctx) bool`                         | CacheInvalidator defines a function that is executed before checking the cache entry. It can be used to invalidate the existing cache manually by returning true. | `nil`                                                            |
 | DisableValueRedaction | `bool`                                        | Turns off cache key redaction in logs and error messages when set to `true`. | `false`                                             |
-| KeyGenerator         | `func(fiber.Ctx) string`                       | KeyGenerator allows you to generate custom keys. The HTTP method, a key-format version and, when the request carries `Authorization`, a digest of that header are partitioned internally by the middleware. | structured key from scheme + host + path + query string as sent + selected headers/cookies |
+| KeyGenerator         | `func(fiber.Ctx) string`                       | KeyGenerator generates custom keys. The HTTP method, a key-format version and, when the request carries `Authorization`, a digest of that header are partitioned internally by the middleware. | structured key from scheme + host + path + query string as sent + selected headers/cookies |
 | DisableQueryKeys     | `bool`                                         | Leaves the query string out of keys. | `false` |
 | KeyHeaders           | `[]string`                                     | Header allow-list used for key partitioning. Names are normalized case-insensitively and sorted. Use `[]string{}` to disable header-based partitioning. | `[]string{"accept","accept-encoding","accept-language"}` |
 | KeyCookies           | `[]string`                                     | Optional cookie allow-list for key partitioning. Explicit opt-in only; every occurrence of a name, in any letter case, is keyed. A response built from a cookie that is not named here is served to every client whose request matches the key (see [Default cache key behavior](#default-cache-key-behavior)). Hits on entries keyed this way are sent with `Cache-Control: private`. The values in the key are hashed, so an external `Storage` does not show them; a cookie that is missing and one that is empty share a key. A response is not stored for a request whose cookie value holds a quote or a backslash, which fasthttp leaves out of the cookies it parses; the same holds for `KeyHeaders` naming `Cookie` and a response sent with `Vary: Cookie`. | `nil` |
 | KeyCredentialHeaders | `[]string`                                     | Request headers that carry a client's credential, such as a token in a header of your own. They partition entries like `KeyHeaders`; hits on entries keyed this way are sent with `Cache-Control: private` and are not served stale unless `AllowStaleCredentialResponses` is set, and a revalidation the origin refuses with `401`, `403` or `407` ends the entry and the credential's other variants of the URL. The values of the credential headers in the key are hashed, so an external `Storage` does not show them. Names are normalized case-insensitively and sorted. With a custom `KeyGenerator` they take no part in the key, but a hit for a request that sends one is still sent as `private` and not served stale, since the middleware cannot tell which entries hold it; name every credential header its key holds, as a refusal ends its entries only for a request that sends `Authorization` or one of them. | `nil` |
 | Methods              | `[]string`                                     | HTTP methods eligible for caching. Requests whose method is not in this list bypass the cache and are answered with `unreachable` in the cache header; one that is not safe ends the stored responses of its path once it succeeds, one that sends `only-if-cached` is answered `504` without reaching the handler, and a method named here ends nothing. Names are normalized to uppercase. `nil` selects the default, and an empty slice disables caching for every method and passes every request on, `only-if-cached` included. | `[]string{fiber.MethodGet, fiber.MethodHead}` |
 | DisableVaryHeaders   | `bool`                                         | Disables response `Vary` dimensions in cache lookup/storage partitioning. | `false` |
-| ExpirationGenerator  | `func(fiber.Ctx, *cache.Config) time.Duration` | ExpirationGenerator allows you to generate a custom expiration per request. It overrides `Expiration` and any lifetime the response sets with `Cache-Control` or `Expires`, Lifetimes are counted in whole seconds: a duration of zero or less leaves the response uncached, and one under a second never produces a hit.                                                                                                                                                                                                                        | `nil`                                                            |
+| ExpirationGenerator  | `func(fiber.Ctx, *cache.Config) time.Duration` | ExpirationGenerator generates a custom expiration per request. It overrides `Expiration` and any lifetime the response sets with `Cache-Control` or `Expires`. Lifetimes are counted in whole seconds: a duration of zero or less leaves the response uncached, and one under a second never produces a hit.                                                                                                                                                                                                                        | `nil`                                                            |
 | Storage              | `fiber.Storage`                                | Storage is used to store the state of the middleware. Entries are namespaced by a key-format version, so an external store that survives an upgrade starts cold rather than serving entries an older version partitioned by different rules. Every key starts with that version, so the storage can be shared with other middleware. An entry's body is kept under a key of its own and starts with the entry's generation, so a hit never pairs the body of one response with the headers of another stored at the same moment. A storage that returns an error does not fail the request, unless the request's context has ended: see [A Storage that fails](#a-storage-that-fails).                                                                                                                                                                                                                                                            | In-memory store                                                  |
-| StoreResponseHeaders | `bool`                                         | StoreResponseHeaders allows you to store additional headers generated by next middlewares & handler. The [headers that restrict the body](#headers-that-restrict-the-body) are stored without it. Connection-scoped headers, `Proxy-Connection` and the ones the response names in `Connection` among them, the `Proxy-Authenticate`, `Proxy-Authentication-Info` and `Proxy-Authorization` of a proxy, `Set-Cookie` and the header a [session](./session.md) writes its ID into are never stored, since a cache entry is replayed to every client that matches its key; nor is a header middleware before the cache wrote and nothing behind it changed, unless it restricts the body. `Vary` is kept with every entry and replayed on hits regardless of this setting. `Last-Modified` is stored only with it, so a hit answers `If-Modified-Since` only then (see [Conditional requests](#conditional-requests)). | `false`                                                          |
+| StoreResponseHeaders | `bool`                                         | Set StoreResponseHeaders to store additional headers generated by next middlewares & handler. The [headers that restrict the body](#headers-that-restrict-the-body) are stored without it. Connection-scoped headers, `Proxy-Connection` and the ones the response names in `Connection` among them, the `Proxy-Authenticate`, `Proxy-Authentication-Info` and `Proxy-Authorization` of a proxy, `Set-Cookie` and the header a [session](./session.md) writes its ID into are never stored, since a cache entry is replayed to every client that matches its key; nor is a header middleware before the cache wrote and nothing behind it changed, unless it restricts the body. `Vary` is kept with every entry and replayed on hits regardless of this setting. `Last-Modified` is stored only with it, so a hit answers `If-Modified-Since` only then (see [Conditional requests](#conditional-requests)). | `false`                                                          |
 | MaxBytes             | `uint`                                         | MaxBytes is the maximum number of bytes simultaneously stored in cache, counting each entry's body, its key and the headers it stores. When the limit is reached, the entries closest to expiring are evicted to make room, the one stored first going first among those that expire together, and a response larger than the limit is never stored. An entry's lifetime counts as no more than `Expiration` from when it was stored, so a response with a longer lifetime, such as an asset sent with a year-long `max-age`, does not outlast the entries stored after it: a client asking for that route under query strings of its own making cannot keep the other entries out of the cache for as long as they live, and only evicts, in the order they were stored, what it has stored itself and what came before it. Raise `Expiration` to rank long lifetimes higher. An entry that has expired, and is kept only for a request that sends `max-stale`, goes before any that is fresh, and an entry a write ended (see [Writes end stored responses](#writes-end-stored-responses)) goes before both, as no request can be served it. The number of entries is limited along with it, to `MaxBytes / 256` but no fewer than 1024, since an entry also takes memory for bookkeeping that is not counted, which outweighs a short or empty body such as that of a `204`. A streamed response is measured by its declared length, not read, and one that declares none, such as a file `compress` encodes, is not stored even with `DisableMaxBytes`. Responses that other requests are still storing count toward the limit, and one that does not fit beside them is served without being stored and reports `unreachable`. `0` means the default. | `1 * 1024 * 1024` (~1 MB) |
 | DisableMaxBytes      | `bool`                                         | Stores responses without the `MaxBytes` limit, however large and however many. Every distinct key a client asks for is then held until it expires, and a stream that declares its length is read into memory to be stored whatever that length is, so set it only where something else bounds what is cached. | `false` |
 

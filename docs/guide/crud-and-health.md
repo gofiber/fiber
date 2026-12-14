@@ -16,8 +16,8 @@ examples leave out:
 - A tiny in-memory CRUD for `Item` (`list`, `create`, `get`, `update`, `delete`)
 
 :::caution
-This example stores data in memory. It is intended for **learning, smoke
-tests, and CI checks**, not for production persistence. Restarting the app
+This example stores data in memory. It is intended for learning, smoke
+tests, and CI checks, not for production persistence. Restarting the app
 clears all data.
 :::
 

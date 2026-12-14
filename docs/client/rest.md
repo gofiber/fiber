@@ -17,10 +17,7 @@ Use the index to jump straight to any client method; filter by name or by catego
 
 ## Features
 
-- **Lightweight and fast**: built on FastHTTP for minimal overhead.
-- **Flexible configuration**: set global defaults like timeouts or headers and override them per request.
-- **Connection pooling**: reuses persistent connections instead of opening new ones.
-- **Timeouts and retries**: supports per-request deadlines and retry policies for transient errors.
+The client reuses persistent connections instead of opening new ones. You can set global defaults like timeouts or headers and override them per request, and it supports per-request deadlines and retry policies for transient errors.
 
 ## Usage
 
@@ -1209,7 +1206,7 @@ func Delete(url string, cfg ...Config) (*Response, error)
 
 ### Head
 
-Head sends a HEAD request using the `defaultClient`, a convenience method.
+Head is a convenience method that sends a HEAD request using the `defaultClient`.
 
 ```go title="Signature"
 func Head(url string, cfg ...Config) (*Response, error)

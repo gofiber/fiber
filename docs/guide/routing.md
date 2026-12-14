@@ -24,7 +24,7 @@ A route ties together an HTTP method, a path, and one or more handlers. Hover or
 
 `Get` is the [routing method](#route-handlers), `"/users/:id"` is the [route path](#paths) (the resource, in REST terms) with `:id` a [route parameter](#parameters), and `func(c fiber.Ctx) error` is the [handler](#handler-types) (or [middleware](#middleware)) run when the route matches.
 
-Want to see matching happen? Fire requests at your own route table in the interactive [Route Matcher](../extra/route-matcher.md).
+To see matching happen, fire requests at your own route table in the interactive [Route Matcher](../extra/route-matcher.md).
 
 ## Route Handlers
 
@@ -54,7 +54,7 @@ Beyond the native `func(fiber.Ctx)` forms, Fiber also adapts Express-style, `net
 
 ## Get vs Use vs All
 
-`Get` (and the other method helpers like `Post` and `Put`) match a **single HTTP method** at an **exact path**. `All` matches an **exact path** across **every** HTTP method. `Use` registers **middleware** that matches by **prefix** and runs in **declaration order**, calling [`c.Next()`](../api/ctx.md#next) to continue the chain.
+`Get` (and the other method helpers like `Post` and `Put`) match a single HTTP method at an exact path. `All` matches an exact path across every HTTP method. `Use` registers middleware that matches by prefix and runs in declaration order, calling [`c.Next()`](../api/ctx.md#next) to continue the chain.
 
 <Tabs>
 <TabItem value="get" label="Get (one method)">
@@ -170,11 +170,11 @@ app.Get("/users/:id",
 | `All`          | every method    | exact                                      | one path, any verb            |
 | `Use`          | every method    | prefix (slash boundary); all paths if none given | middleware, mounting sub-apps |
 
-A path that exists only for a different method returns **405 Method Not Allowed** with an `Allow` header that lists the methods it does answer; a path that matches no route at all (including one rejected by a [constraint](#constraints)) returns **404 Not Found**. Middleware registered with `Use` runs for these requests too, unless [`SkipUnmatchedRoutes`](../api/fiber.md#skipunmatchedroutes) is enabled, which answers them before the middleware chain runs, except for CORS preflight requests, which still go through it.
+A path that exists only for a different method returns 405 Method Not Allowed with an `Allow` header that lists the methods it does answer; a path that matches no route at all (including one rejected by a [constraint](#constraints)) returns 404 Not Found. Middleware registered with `Use` runs for these requests too, unless [`SkipUnmatchedRoutes`](../api/fiber.md#skipunmatchedroutes) is enabled, which answers them before the middleware chain runs, except for CORS preflight requests, which still go through it.
 
 ## Paths
 
-A route path paired with an HTTP method defines an endpoint. It can be a plain **string** or a **pattern**.
+A route path paired with an HTTP method defines an endpoint. It can be a plain string or a pattern.
 
 ```go
 // This route path will match requests to the root route, "/":
@@ -340,7 +340,7 @@ Fiber's routing is inspired by Express but intentionally omits regex route patte
 Route constraints execute when a match has occurred to the incoming URL and the URL path is tokenized into route values by parameters. The feature was introduced in `v2.37.0` and inspired by [.NET Core](https://docs.microsoft.com/en-us/aspnet/core/fundamentals/routing?view=aspnetcore-6.0#route-constraints).
 
 :::caution
-Constraints are matching rules, not input validation: if a value fails a constraint, the route simply does not match and Fiber returns **404 Not Found**.
+Constraints are matching rules, not input validation: if a value fails a constraint, the route does not match and Fiber returns 404 Not Found.
 :::
 
 | Constraint        | Example                          | Example matches                                                                             |
@@ -365,7 +365,7 @@ The length constraints (`minLen`, `maxLen`, `len` and `betweenLen`) count bytes,
 Constraint names and arguments are always taken from the pattern as written, even with the default case-insensitive routing: `:code<regex(^[A-Z]{2}$)>` keeps matching uppercase codes only, a `datetime` layout keeps its `T` and `Z`, and a custom constraint registered under a mixed-case name is found. A built-in name matches in any letter case (`minLen(4)` and `MinLen(4)` are the same constraint), while a custom constraint name must match exactly.
 
 :::note
-A constraint with a missing or malformed argument (`:id<min>` or `:id<min(abc)>`) never matches, so the route answers **404** for every request. A name that is neither built in nor a registered [custom constraint](#custom-constraint) is ignored and leaves the parameter unconstrained, so a misspelled constraint does not reject anything. Only `regex(...)` expressions are checked when the route is registered: an invalid one panics.
+A constraint with a missing or malformed argument (`:id<min>` or `:id<min(abc)>`) never matches, so the route answers 404 for every request. A name that is neither built in nor a registered [custom constraint](#custom-constraint) is ignored and leaves the parameter unconstrained, so a misspelled constraint does not reject anything. Only `regex(...)` expressions are checked when the route is registered: an invalid one panics.
 :::
 
 #### Examples
@@ -458,7 +458,7 @@ app.Get("/:test<int>?", func(c fiber.Ctx) error {
 Custom constraints can be added to Fiber using the `app.RegisterCustomConstraint` method. Your constraints have to be compatible with the `CustomConstraint` interface.
 
 :::caution
-Attention, custom constraints can now override built-in constraints. If a custom constraint has the same name as a built-in constraint, the custom constraint will be used instead. This allows for more flexibility in defining route parameter constraints. The built-in names are available as constants, for example `fiber.ConstraintInt`, `fiber.ConstraintMinLen` and `fiber.ConstraintRegex`.
+Custom constraints can override built-in constraints: if a custom constraint has the same name as a built-in constraint, the custom constraint is used instead. The built-in names are available as constants, for example `fiber.ConstraintInt`, `fiber.ConstraintMinLen` and `fiber.ConstraintRegex`.
 :::
 
 Add external constraints when you need stricter rules, such as verifying that a parameter is a valid ULID.
@@ -602,7 +602,7 @@ func main() {
 }
 ```
 
-More information about this in our [Grouping Guide](./grouping.md).
+See the [Grouping Guide](./grouping.md) for more.
 
 ### Route
 
@@ -617,7 +617,7 @@ app.Route("/api/v1", func(r fiber.Router) {
 
 ### RouteChain
 
-When several HTTP methods share the **same path**, [`RouteChain`](../api/app.md#routechain) lets you declare the path once and chain the verb handlers. Handlers run in the order you declare them, so an `All` declared before the verb handlers runs ahead of them on that path, acting as route-specific middleware.
+When several HTTP methods share the same path, [`RouteChain`](../api/app.md#routechain) lets you declare the path once and chain the verb handlers. Handlers run in the order you declare them, so an `All` declared before the verb handlers runs ahead of them on that path as route-specific middleware.
 
 ```go
 app.RouteChain("/events").
@@ -669,7 +669,7 @@ app := fiber.New(fiber.Config{DisableHeadAutoRegister: true})
 app.Get("/users/:id", handler) // HEAD /users/:id now returns 405 unless you add it manually.
 ```
 
-Each app decides for its own routes. A mounted sub-app that sets `DisableHeadAutoRegister`, or that leaves `HEAD` out of its `RequestMethods`, gets no automatic `HEAD` routes when it is mounted, so a `HEAD` request for its routes answers **405** even though the app it is mounted in registers them for its own routes. A sub-app that does not serve `HEAD` registers its middleware only for the methods it serves, so a synthesized `HEAD` route would run its handlers without that middleware. A sub-app mounted on a [`Domain`](../api/app.md#domain) follows the same rule. The app mounted on decides as well: one that sets `DisableHeadAutoRegister` takes no automatic `HEAD` routes from the apps mounted into it, whether or not they would register their own, since a guard it registered with `Get`, such as `app.Get("/admin/*", auth)`, has no `HEAD` companion to run in front of them. Register such a guard with `Use`, or add the `HEAD` routes yourself.
+Each app decides for its own routes. A mounted sub-app that sets `DisableHeadAutoRegister`, or that leaves `HEAD` out of its `RequestMethods`, gets no automatic `HEAD` routes when it is mounted, so a `HEAD` request for its routes answers 405 even though the app it is mounted in registers them for its own routes. A sub-app that does not serve `HEAD` registers its middleware only for the methods it serves, so a synthesized `HEAD` route would run its handlers without that middleware. A sub-app mounted on a [`Domain`](../api/app.md#domain) follows the same rule. The app mounted on decides as well: one that sets `DisableHeadAutoRegister` takes no automatic `HEAD` routes from the apps mounted into it, whether or not they would register their own, since a guard it registered with `Get`, such as `app.Get("/admin/*", auth)`, has no `HEAD` companion to run in front of them. Register such a guard with `Use`, or add the `HEAD` routes yourself.
 
 Auto-generated `HEAD` routes participate in every router scope, including `Group` hierarchies, mounted sub-apps, parameterized and wildcard paths, and static file helpers. They also appear in route listings such as `app.Stack()` so tooling sees both the `GET` and `HEAD` entries.
 

@@ -111,4 +111,4 @@ At least one field other than `Next` is required. The links are appended to a `L
 var ConfigDefault = Config{}
 ```
 
-There is no useful default — you must provide at least `Deprecation`, `Sunset`, `Link` or `SunsetLink`.
+There is no useful default: you must provide at least `Deprecation`, `Sunset`, `Link` or `SunsetLink`.

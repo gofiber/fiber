@@ -52,7 +52,7 @@ func main() {
 }
 ```
 
-A recovered panic reaches the error handler as an ordinary error, so the default handler answers **500** with the panic message as the response body, unless the panic value is itself a `*fiber.Error`, which keeps its status. Set the middleware's `PanicHandler` to return a generic error such as `fiber.ErrInternalServerError` instead; see [Recover](../middleware/recover.md).
+A recovered panic reaches the error handler as an ordinary error, so the default handler answers 500 with the panic message as the response body, unless the panic value is itself a `*fiber.Error`, which keeps its status. Set the middleware's `PanicHandler` to return a generic error such as `fiber.ErrInternalServerError` instead; see [Recover](../middleware/recover.md).
 
 Use `fiber.NewError()` to create an error with a status code. If you omit the message, Fiber uses the standard status text (for example, `404` becomes `Not Found`). [`fiber.NewErrorf()`](../api/fiber.md#newerrorf) formats the message for you.
 
@@ -67,12 +67,12 @@ app.Get("/", func(c fiber.Ctx) error {
 ```
 
 :::note
-The status code has to fit a three-digit status line. When Fiber writes a response with a code outside 100-999, it logs an error and sends **500** instead.
+The status code has to fit a three-digit status line. When Fiber writes a response with a code outside 100-999, it logs an error and sends 500 instead.
 :::
 
 ## Default Error Handler
 
-Fiber ships with a default error handler that sends **500 Internal Server Error** for generic errors. If the error is a [fiber.Error](https://pkg.go.dev/github.com/gofiber/fiber/v3#Error), the response uses the embedded status code and message.
+Fiber ships with a default error handler that sends 500 Internal Server Error for generic errors. If the error is a [fiber.Error](https://pkg.go.dev/github.com/gofiber/fiber/v3#Error), the response uses the embedded status code and message.
 
 ```go title="Example"
 // Default error handler (fiber.DefaultErrorHandler); utils is github.com/gofiber/utils/v2
@@ -101,7 +101,7 @@ func DefaultErrorHandler(c fiber.Ctx, err error) error {
 
 Set a custom error handler in [`fiber.Config`](../api/fiber.md#errorhandler) when creating a new app.
 
-The default handler covers most cases, but a custom handler lets you react to specific error types—for example, by logging to a service or sending a tailored JSON or HTML response.
+The default handler covers most cases, but a custom handler lets you react to specific error types, for example by logging to a service or sending a tailored JSON or HTML response.
 
 The following example shows how to display error pages for different types of errors.
 
@@ -136,11 +136,11 @@ app := fiber.New(fiber.Config{
 
 Call `fiber.DefaultErrorHandler(c, err)` from your handler to fall back to the default response for the errors you do not handle yourself.
 
-A sub-app mounted with `app.Use` can set its own `ErrorHandler`. It answers every error raised under the mount path, including the **404** for a path that matches none of the sub-app's routes. An app mounted inside it without a handler of its own uses it too, and any other request falls back to the parent's handler. This needs a literal mount path, taken from the top-level app down: the lookup compares the request path with the mount path as text, so under a parameter, as in `app.Use("/t/:tenant", tenantApp)`, the sub-app's routes still match and run but its handler is not found, and neither is the handler of an app mounted inside it. The handler of the nearest enclosing mount with a literal path answers instead, or the top-level app's handler when there is none. A sub-app mounted through [`Domain`](../api/app.md#domain) matches a parameterized mount path as a pattern and keeps its own handler.
+A sub-app mounted with `app.Use` can set its own `ErrorHandler`. It answers every error raised under the mount path, including the 404 for a path that matches none of the sub-app's routes. An app mounted inside it without a handler of its own uses it too, and any other request falls back to the parent's handler. This needs a literal mount path, taken from the top-level app down: the lookup compares the request path with the mount path as text, so under a parameter, as in `app.Use("/t/:tenant", tenantApp)`, the sub-app's routes still match and run but its handler is not found, and neither is the handler of an app mounted inside it. The handler of the nearest enclosing mount with a literal path answers instead, or the top-level app's handler when there is none. A sub-app mounted through [`Domain`](../api/app.md#domain) matches a parameterized mount path as a pattern and keeps its own handler.
 
 ## Errors Before a Handler Runs
 
-The error handler also answers requests that never reach a route handler. A request that matches no route reaches it as `fiber.ErrNotFound` (**404**), or as `fiber.ErrMethodNotAllowed` (**405**, with an `Allow` header) when the path exists for other methods.
+The error handler also answers requests that never reach a route handler. A request that matches no route reaches it as `fiber.ErrNotFound` (404), or as `fiber.ErrMethodNotAllowed` (405, with an `Allow` header) when the path exists for other methods.
 
 The HTTP server rejects some requests while it reads them. Fiber maps those errors to a `*fiber.Error` before it calls the error handler:
 
