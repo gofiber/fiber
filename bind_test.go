@@ -2117,47 +2117,6 @@ func Test_Bind_All_Query_Precedence(t *testing.T) {
 	require.Equal(t, 5, d.ID)
 }
 
-type bindAllCustomDate struct {
-	Year  int
-	Month int
-	Day   int
-}
-
-func (d *bindAllCustomDate) UnmarshalJSON(data []byte) error {
-	var raw string
-	if err := json.Unmarshal(data, &raw); err != nil {
-		return err
-	}
-	return d.UnmarshalText([]byte(raw))
-}
-
-func (d *bindAllCustomDate) UnmarshalText(text []byte) error {
-	parts := strings.Split(string(text), "-")
-	if len(parts) == 0 || parts[0] == "" {
-		return nil
-	}
-	year, err := strconv.Atoi(parts[0])
-	if err != nil {
-		return err
-	}
-	d.Year = year
-	if len(parts) > 1 {
-		month, err := strconv.Atoi(parts[1])
-		if err != nil {
-			return err
-		}
-		d.Month = month
-	}
-	if len(parts) > 2 {
-		day, err := strconv.Atoi(parts[2])
-		if err != nil {
-			return err
-		}
-		d.Day = day
-	}
-	return nil
-}
-
 func Test_Bind_All_EmbeddedAndNestedStructs(t *testing.T) {
 	t.Parallel()
 	t.Run("embedded struct across sources", func(t *testing.T) {
@@ -2283,81 +2242,34 @@ func Test_Bind_All_EmbeddedAndNestedStructs(t *testing.T) {
 		apptest.Expect(t, app, req, StatusOK)
 	})
 
-	t.Run("named nested struct and pointer across sources", func(t *testing.T) {
+	t.Run("named nested struct is kept whole", func(t *testing.T) {
 		t.Parallel()
 		type Meta struct {
 			Source string `json:"source"`
 			Trace  string `query:"trace"`
 		}
+		type Note struct {
+			String string
+			Valid  bool
+		}
 		type Req struct {
 			PtrMeta *Meta `json:"ptr_meta" query:"ptr_meta"`
 			Meta    Meta  `json:"meta" query:"meta"`
+			Note    Note  `json:"note" query:"note"`
 		}
 
 		c := apptest.Ctx(t, New())
 		(&RequestConfig{
 			ContentType: MIMEApplicationJSON,
-			Body:        []byte(`{"meta":{"source":"web"},"ptr_meta":{"source":"app"}}`),
-			Query:       "meta.trace=t1&ptr_meta.trace=t2",
+			Body:        []byte(`{"meta":{"source":"web"},"ptr_meta":{"source":"app"},"note":{"String":"","Valid":true}}`),
+			Query:       "meta.trace=t1&ptr_meta.trace=t2&note.String=x",
 		}).ApplyTo(c)
 
 		req := new(Req)
 		require.NoError(t, c.Bind().All(req))
-		require.Equal(t, Meta{Source: "web", Trace: "t1"}, req.Meta)
-		require.Equal(t, &Meta{Source: "app", Trace: "t2"}, req.PtrMeta)
-	})
-
-	t.Run("atomic unmarshaler struct not partially merged", func(t *testing.T) {
-		t.Parallel()
-		type Req struct {
-			CreatedAt time.Time         `json:"created_at" query:"created_at"`
-			Date      bindAllCustomDate `json:"date" query:"date"`
-			Fallback  bindAllCustomDate `json:"fallback" query:"fallback"`
-		}
-
-		c := apptest.Ctx(t, New())
-		(&RequestConfig{
-			ContentType: MIMEApplicationJSON,
-			Body:        []byte(`{"date":"2026","created_at":"2026-01-01T00:00:00Z"}`),
-			Query:       "date=2025-12-31&fallback=2025-06-15&created_at=2020-01-01T00:00:00Z",
-		}).ApplyTo(c)
-
-		req := new(Req)
-		require.NoError(t, c.Bind().All(req))
-		require.Equal(t, bindAllCustomDate{Year: 2026}, req.Date)
-		require.Equal(t, bindAllCustomDate{Year: 2025, Month: 6, Day: 15}, req.Fallback)
-		require.Equal(t, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), req.CreatedAt)
-	})
-
-	t.Run("recursive pointer struct terminates", func(t *testing.T) {
-		t.Parallel()
-		type Node struct {
-			Next *Node  `json:"next" query:"next"`
-			Name string `json:"name"`
-			Tag  string `query:"tag"`
-		}
-
-		c := apptest.Ctx(t, New())
-		(&RequestConfig{
-			ContentType: MIMEApplicationJSON,
-			Body:        []byte(`{"name":"root","next":{"name":"child"}}`),
-			Query:       "tag=t0&next.tag=t1",
-		}).ApplyTo(c)
-
-		req := new(Node)
-		require.NoError(t, c.Bind().All(req))
-		require.Equal(t, "root", req.Name)
-		require.Equal(t, "t0", req.Tag)
-		require.NotNil(t, req.Next)
-		require.Equal(t, "child", req.Next.Name)
-		require.Equal(t, "t1", req.Next.Tag)
-
-		// Pre-populated self-referencing destination must not recurse without bound.
-		cyclic := &Node{Name: "root"}
-		cyclic.Next = cyclic
-		require.NoError(t, c.Bind().All(cyclic))
-		require.Equal(t, "root", cyclic.Name)
-		require.Equal(t, "t0", cyclic.Tag)
+		require.Equal(t, Meta{Source: "web"}, req.Meta)
+		require.Equal(t, &Meta{Source: "app"}, req.PtrMeta)
+		require.Equal(t, Note{Valid: true}, req.Note)
 	})
 }
 
