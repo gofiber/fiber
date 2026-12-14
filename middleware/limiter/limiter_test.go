@@ -1145,6 +1145,83 @@ func Test_Limiter_SkipFailedRequests_CustomRefusalStatus(t *testing.T) {
 	}
 }
 
+// A refusal is a 429 the limiter itself sends, so SkipSuccessfulRequests does not count it either:
+// a client refused while its successful requests were still running is not locked for the window.
+func Test_Limiter_SkipSuccessfulRequests_RefusalsDoNotCount(t *testing.T) {
+	t.Parallel()
+	for _, strategy := range windowStrategies {
+		t.Run(strategy.name, func(t *testing.T) {
+			t.Parallel()
+			var maxRequests atomic.Int32
+			maxRequests.Store(2)
+			app := fiber.New()
+			app.Use(New(Config{
+				MaxFunc:                func(fiber.Ctx) int { return int(maxRequests.Load()) },
+				Expiration:             time.Minute,
+				SkipSuccessfulRequests: true,
+				LimiterMiddleware:      strategy.handler,
+			}))
+			// Failed requests count under SkipSuccessfulRequests and fill the limit.
+			app.Get("/", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusInternalServerError) })
+			apptest.Expect(t, app, "/", fiber.StatusInternalServerError)
+			apptest.Expect(t, app, "/", fiber.StatusInternalServerError)
+			for range 5 {
+				apptest.Expect(t, app, "/", fiber.StatusTooManyRequests)
+			}
+			// With a higher limit, only the 2 counted failures decide, so this passes.
+			maxRequests.Store(4)
+			apptest.Expect(t, app, "/", fiber.StatusInternalServerError)
+		})
+	}
+}
+
+// A custom LimitReached can answer a refusal with another status: under SkipSuccessfulRequests a
+// success and a 429 do not count, another failure does. A plain error is judged as a 500, so it counts.
+func Test_Limiter_SkipSuccessfulRequests_CustomRefusalStatus(t *testing.T) {
+	t.Parallel()
+	refusals := []struct {
+		limitReached fiber.Handler
+		name         string
+		status       int
+		counted      bool
+	}{
+		{name: "200", limitReached: func(c fiber.Ctx) error { return c.Status(fiber.StatusOK).SendString("refused") }, status: fiber.StatusOK},
+		{name: "429", limitReached: func(c fiber.Ctx) error { return c.Status(fiber.StatusTooManyRequests).SendString("refused") }, status: fiber.StatusTooManyRequests},
+		{name: "403", limitReached: func(c fiber.Ctx) error { return c.Status(fiber.StatusForbidden).SendString("refused") }, status: fiber.StatusForbidden, counted: true},
+		{name: "200+error", limitReached: func(c fiber.Ctx) error { c.Status(fiber.StatusOK); return errors.New("refused") }, status: fiber.StatusInternalServerError, counted: true},
+	}
+	for _, strategy := range windowStrategies {
+		for _, refusal := range refusals {
+			t.Run(strategy.name+"/"+refusal.name, func(t *testing.T) {
+				t.Parallel()
+				var maxRequests atomic.Int32
+				maxRequests.Store(2)
+				app := fiber.New()
+				app.Use(New(Config{
+					MaxFunc:                func(fiber.Ctx) int { return int(maxRequests.Load()) },
+					Expiration:             time.Minute,
+					SkipSuccessfulRequests: true,
+					LimiterMiddleware:      strategy.handler,
+					LimitReached:           refusal.limitReached,
+				}))
+				app.Get("/", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusInternalServerError) })
+				apptest.Expect(t, app, "/", fiber.StatusInternalServerError)
+				apptest.Expect(t, app, "/", fiber.StatusInternalServerError)
+				for range 5 {
+					apptest.ExpectBody(t, app, "/", refusal.status, "refused")
+				}
+				// With a higher limit, counted refusals (7 hits) still refuse; uncounted ones (2 hits) let it pass.
+				maxRequests.Store(4)
+				if refusal.counted {
+					apptest.ExpectBody(t, app, "/", refusal.status, "refused")
+				} else {
+					apptest.Expect(t, app, "/", fiber.StatusInternalServerError)
+				}
+			})
+		}
+	}
+}
+
 // An app may replace ConfigDefault.LimitReached: the limiter compares with its built-in handler, not with that default.
 //
 // Intentionally not parallel: it changes ConfigDefault, which every other test reads.
@@ -1462,7 +1539,8 @@ func Test_Limiter_RawConfigIsNotModified(t *testing.T) {
 	}
 }
 
-// Remaining reads 0 although rejected requests keep their hit.
+// Remaining is never negative: the refusals do not count under SkipSuccessfulRequests, and the
+// slow request gives its hit back when it succeeds, so the whole limit is left.
 func Test_Limiter_RemainingHeaderIsNeverNegative(t *testing.T) {
 	t.Parallel()
 	for _, strategy := range windowStrategies {
@@ -1501,7 +1579,7 @@ func Test_Limiter_RemainingHeaderIsNeverNegative(t *testing.T) {
 			resp := waitForSlow()
 			require.Equal(t, fiber.StatusOK, resp.StatusCode)
 			require.Equal(t, "1", resp.Header.Get(xRateLimitLimit))
-			require.Equal(t, "0", resp.Header.Get(xRateLimitRemaining))
+			require.Equal(t, "1", resp.Header.Get(xRateLimitRemaining))
 		})
 	}
 }
