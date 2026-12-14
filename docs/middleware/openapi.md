@@ -2,7 +2,7 @@
 id: openapi
 ---
 
-# OpenAPI
+# OpenAPI [Beta]
 
 OpenAPI middleware for [Fiber](https://github.com/gofiber/fiber) that generates an OpenAPI specification based on the routes registered in your application.
 
