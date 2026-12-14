@@ -7,6 +7,7 @@ import (
 	"math"
 	"mime/multipart"
 	"net"
+	"net/netip"
 	"slices"
 	"strings"
 	"time"
@@ -1019,13 +1020,13 @@ func isValidProxyIP(ipStr string) bool {
 
 // hasTrustedProxyConfig returns true if any trusted proxy configuration is set.
 func (r *DefaultReq) hasTrustedProxyConfig() bool {
-	cfg := r.c.app.config.TrustProxyConfig
-	return len(cfg.ips) > 0 || len(cfg.ranges) > 0 || cfg.Loopback || cfg.Private || cfg.LinkLocal
+	cfg := &r.c.app.config.TrustProxyConfig
+	return !cfg.trusted.Empty() || cfg.Loopback || cfg.Private || cfg.LinkLocal
 }
 
 // isTrustedProxyIP checks whether the given IP string matches any configured trusted proxy.
 func (r *DefaultReq) isTrustedProxyIP(ipStr string) bool {
-	cfg := r.c.app.config.TrustProxyConfig
+	cfg := &r.c.app.config.TrustProxyConfig
 
 	// utils.ParseIPv4/ParseIPv6 together accept exactly the strings
 	// netip.ParseAddr does, without allocating an error for invalid input.
@@ -1047,32 +1048,7 @@ func (r *DefaultReq) isTrustedProxyIP(ipStr string) bool {
 	if cfg.LinkLocal && ip.IsLinkLocalUnicast() {
 		return true
 	}
-
-	var canonicalIP [net.IPv6len * 3]byte
-	if _, trusted := cfg.ips[utils.UnsafeString(ip.AppendTo(canonicalIP[:0]))]; trusted {
-		return true
-	}
-	if len(cfg.ranges) == 0 {
-		return false
-	}
-
-	if ip.Is4() {
-		ipv4 := ip.As4()
-		for _, ipNet := range cfg.ranges {
-			if ipNet.Contains(ipv4[:]) {
-				return true
-			}
-		}
-		return false
-	}
-
-	ipv6 := ip.As16()
-	for _, ipNet := range cfg.ranges {
-		if ipNet.Contains(ipv6[:]) {
-			return true
-		}
-	}
-	return false
+	return cfg.trusted.Contains(ip)
 }
 
 // IPs returns a string slice of IP addresses specified in the X-Forwarded-For request header.
@@ -1904,21 +1880,13 @@ func (r *DefaultReq) IsProxyTrusted() bool {
 		return true
 	}
 
-	// Only stringify the IP when there is an exact-match map to look it up in;
-	// ip.String() heap-allocates and is wasted work for CIDR-only configs.
-	if len(config.TrustProxyConfig.ips) > 0 {
-		if _, trusted := config.TrustProxyConfig.ips[ip.String()]; trusted {
-			return true
-		}
+	proxies := &config.TrustProxyConfig.trusted
+	if proxies.Empty() {
+		return false
 	}
-
-	for _, ipNet := range config.TrustProxyConfig.ranges {
-		if ipNet.Contains(ip) {
-			return true
-		}
-	}
-
-	return false
+	// The 16-byte form of an IPv4 peer is matched as IPv4: Contains unmaps it.
+	addr, ok := netip.AddrFromSlice(ip)
+	return ok && proxies.Contains(addr)
 }
 
 // IsFromLocal will return true if request came from a loopback IP.

@@ -3134,6 +3134,71 @@ func Test_Ctx_IsProxyTrusted(t *testing.T) {
 	}
 }
 
+// Test_Ctx_TrustProxy_EntrySpellings pins how a Proxies entry is read, for the
+// connecting peer (in its 16-byte and, for IPv4, its 4-byte form) and for an
+// X-Forwarded-For entry: host bits are masked, a prefix length may have a
+// leading zero, an IPv4-mapped prefix of /96 or longer covers IPv4 addresses,
+// and an entry that does not parse is dropped.
+func Test_Ctx_TrustProxy_EntrySpellings(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		addr    string // the peer, and the X-Forwarded-For entry nearest the server
+		client  string // the entry left of addr, never trusted by proxies
+		proxies []string
+		want    bool
+	}{
+		{name: "host bits masked", proxies: []string{"10.0.0.5/8"}, addr: "10.200.0.1", client: "203.0.113.9", want: true},
+		{name: "prefix length with a leading zero", proxies: []string{"10.0.0.0/08"}, addr: "10.200.0.1", client: "203.0.113.9", want: true},
+		{name: "IPv4-mapped prefix covers IPv4", proxies: []string{"::ffff:10.0.0.0/104"}, addr: "10.200.0.1", client: "203.0.113.9", want: true},
+		{name: "IPv4-mapped prefix outside", proxies: []string{"::ffff:10.0.0.0/104"}, addr: "11.0.0.1", client: "203.0.113.9", want: false},
+		{name: "short IPv4-mapped prefix", proxies: []string{"::ffff:0:0/80"}, addr: "10.200.0.1", client: "203.0.113.9", want: false},
+		{name: "IPv6 everything, IPv4 address", proxies: []string{"::/0"}, addr: "10.200.0.1", client: "203.0.113.9", want: false},
+		{name: "IPv6 everything, IPv6 address", proxies: []string{"::/0"}, addr: "2001:db8::5", client: "203.0.113.9", want: true},
+		{name: "IPv4 everything, IPv4 address", proxies: []string{"0.0.0.0/0"}, addr: "10.200.0.1", client: "2001:db8::99", want: true},
+		{name: "IPv4 everything, IPv6 address", proxies: []string{"0.0.0.0/0"}, addr: "2001:db8::5", client: "2001:db8::99", want: false},
+		{name: "IPv4-mapped exact entry", proxies: []string{"::ffff:10.0.0.5"}, addr: "10.0.0.5", client: "203.0.113.9", want: true},
+		{name: "IPv4 entry, IPv4-mapped address", proxies: []string{"10.0.0.5"}, addr: "::ffff:10.0.0.5", client: "203.0.113.9", want: true},
+		{name: "upper-case IPv6 entry", proxies: []string{"2001:DB8::1"}, addr: "2001:db8::1", client: "203.0.113.9", want: true},
+		{name: "IPv6 prefix inside", proxies: []string{"2001:db8::/32"}, addr: "2001:db8:1::1", client: "203.0.113.9", want: true},
+		{name: "IPv6 prefix outside", proxies: []string{"2001:db8::/32"}, addr: "2001:db9::1", client: "203.0.113.9", want: false},
+		{name: "zoned entry dropped", proxies: []string{"fe80::1%eth0"}, addr: "fe80::1", client: "203.0.113.9", want: false},
+		{name: "malformed entry dropped, next kept", proxies: []string{"not-an-ip", "10.0.0.5"}, addr: "10.0.0.5", client: "203.0.113.9", want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ip := net.ParseIP(tc.addr)
+			require.NotNil(t, ip)
+			peers := []net.IP{ip.To16()}
+			if ip4 := ip.To4(); ip4 != nil {
+				peers = append(peers, ip4)
+			}
+			app := New(Config{TrustProxy: true, TrustProxyConfig: TrustProxyConfig{Proxies: tc.proxies}})
+			for _, peer := range peers {
+				c := apptest.Ctx(t, app)
+				c.RequestCtx().SetRemoteAddr(&net.TCPAddr{IP: peer, Port: 1234})
+				require.Equal(t, tc.want, c.IsProxyTrusted(), "peer %d bytes", len(peer))
+			}
+
+			// The X-Forwarded-For walk skips addr when it is trusted and returns client.
+			want := tc.addr
+			if tc.want {
+				want = tc.client
+			}
+			app = New(Config{
+				TrustProxy:         true,
+				ProxyHeader:        HeaderXForwardedFor,
+				EnableIPValidation: true,
+				TrustProxyConfig:   TrustProxyConfig{Proxies: append([]string{"192.0.2.1"}, tc.proxies...)},
+			})
+			c := apptest.Ctx(t, app)
+			c.RequestCtx().SetRemoteAddr(&net.TCPAddr{IP: net.ParseIP("192.0.2.1"), Port: 1234})
+			c.Request().Header.Set(HeaderXForwardedFor, tc.client+", "+tc.addr)
+			require.Equal(t, want, c.IP())
+		})
+	}
+}
+
 func Test_Ctx_Hostname(t *testing.T) {
 	t.Parallel()
 	c := apptest.Ctx(t, New())
