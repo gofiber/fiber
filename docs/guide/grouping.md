@@ -5,7 +5,7 @@ sidebar_position: 2
 ---
 
 :::info
-Grouping works like Express.js. Groups are virtual; routes are flattened with the group's prefix and executed in declaration order, mirroring Express.js.
+Grouping works as in Express.js: groups are virtual, and routes are flattened with the group's prefix and executed in declaration order.
 :::
 
 ## Paths
@@ -95,7 +95,7 @@ app.Route("/api/v1", func(r fiber.Router) {
 
 ## RouteChain
 
-When several HTTP methods share the **same path**, [`RouteChain`](../api/app.md#routechain) lets you declare the path once and chain the verb handlers. Handlers run in the order you declare them, so an `All` declared before the verb handlers runs ahead of them on that path, acting as route-specific middleware.
+When several HTTP methods share the same path, [`RouteChain`](../api/app.md#routechain) lets you declare the path once and chain the verb handlers. Handlers run in the order you declare them, so an `All` declared before the verb handlers runs ahead of them on that path as route-specific middleware.
 
 ```go
 app.RouteChain("/events").

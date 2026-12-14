@@ -1,9 +1,9 @@
 # Retry Addon
 
-Retry addon for [Fiber](https://github.com/gofiber/fiber) designed to apply retry mechanism for unsuccessful network
-operations. This addon uses an exponential backoff algorithm with jitter. It calls the function multiple times and tries
-to make it successful. If all calls are failed, then, it returns an error. It adds a jitter at each retry step because adding
-a jitter is a way to break synchronization across the client and avoid collision.
+The Retry addon for [Fiber](https://github.com/gofiber/fiber) retries failed network operations using exponential
+backoff with jitter. It repeatedly invokes a function until it succeeds or the maximum number of attempts is
+exhausted. Jitter at each step breaks client synchronization and helps avoid collisions. If all attempts fail, the
+addon returns an error.
 
 ## Table of Contents
 

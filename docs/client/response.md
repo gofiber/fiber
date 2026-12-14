@@ -10,12 +10,10 @@ import MethodIndex from '@site/src/components/method-index';
 
 The `Response` struct in Fiber's HTTP client represents the server's reply and exposes:
 
-- **Status Code**: The HTTP status code returned by the server (e.g., `200 OK`, `404 Not Found`).
-- **Headers**: All HTTP headers returned by the server, providing additional response-related information.
-- **Body**: The response body content, which can be JSON, XML, plain text, or other formats.
-- **Cookies**: Any cookies the server sent along with the response.
-
-It makes it easy to inspect and handle data returned by the server.
+- Status code: the HTTP status code returned by the server (e.g., `200 OK`, `404 Not Found`).
+- Headers: all HTTP headers returned by the server.
+- Body: the response body content, which can be JSON, XML, plain text, or other formats.
+- Cookies: any cookies the server sent along with the response.
 
 ```go
 type Response struct {
@@ -164,7 +162,7 @@ Access-Control-Allow-Credentials => true
 
 ## Cookies
 
-**Cookies** returns a slice of all cookies set by the server in this response. The slice is only valid until the response is released, which sets its elements to nil. An attribute the parser cannot read — a `Max-Age` that is not an integer, an `Expires` in an unrecognized format — is ignored on its own (RFC 6265 §5.2); the cookie keeps its name, its value and every other attribute rather than being dropped. A value sent in double quotes is returned without them, as `fasthttp` parses it; the [cookie jar](./rest.md#setcookiejar) keeps the quotes, which the server expects back.
+**Cookies** returns a slice of all cookies set by the server in this response. The slice is only valid until the response is released, which sets its elements to nil. An attribute the parser cannot read, such as a `Max-Age` that is not an integer or an `Expires` in an unrecognized format, is ignored on its own (RFC 6265 §5.2); the cookie keeps its name, its value and every other attribute rather than being dropped. A value sent in double quotes is returned without them, as `fasthttp` parses it; the [cookie jar](./rest.md#setcookiejar) keeps the quotes, which the server expects back.
 
 ```go title="Signature"
 func (r *Response) Cookies() []*fasthttp.Cookie
@@ -287,7 +285,7 @@ func (r *Response) String() string
 
 ## JSON
 
-**JSON** unmarshal the response body into the provided variable `v` using JSON. `v` should be a pointer to a struct or a type compatible with JSON unmarshal. It uses the client's JSON unmarshaler, `encoding/json` unless replaced with [SetJSONUnmarshal](./rest.md#setjsonunmarshal), and returns `ErrClientNil` for a response that has no client, such as one from `AcquireResponse`. `XML` and `CBOR` behave the same way.
+**JSON** unmarshals the response body into the provided variable `v` using JSON. `v` should be a pointer to a struct or a type compatible with JSON unmarshal. It uses the client's JSON unmarshaler, `encoding/json` unless replaced with [SetJSONUnmarshal](./rest.md#setjsonunmarshal), and returns `ErrClientNil` for a response that has no client, such as one from `AcquireResponse`. `XML` and `CBOR` behave the same way.
 
 ```go title="Signature"
 func (r *Response) JSON(v any) error
@@ -328,7 +326,7 @@ fmt.Printf("%+v\n", out)
 
 ## XML
 
-**XML** unmarshal the response body into the provided variable `v` using XML decoding, with the client's XML unmarshaler ([SetXMLUnmarshal](./rest.md#setxmlunmarshal)).
+**XML** unmarshals the response body into the provided variable `v` using XML decoding, with the client's XML unmarshaler ([SetXMLUnmarshal](./rest.md#setxmlunmarshal)).
 
 ```go title="Signature"
 func (r *Response) XML(v any) error
@@ -336,7 +334,7 @@ func (r *Response) XML(v any) error
 
 ## CBOR
 
-**CBOR** unmarshal the response body into `v` using CBOR decoding, with the client's CBOR unmarshaler ([SetCBORUnmarshal](./rest.md#setcborunmarshal)).
+**CBOR** unmarshals the response body into `v` using CBOR decoding, with the client's CBOR unmarshaler ([SetCBORUnmarshal](./rest.md#setcborunmarshal)).
 
 ```go title="Signature"
 func (r *Response) CBOR(v any) error

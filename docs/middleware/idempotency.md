@@ -4,14 +4,14 @@ id: idempotency
 
 # Idempotency
 
-The Idempotency middleware helps build fault-tolerant APIs. Duplicate requests—such as retries after network issues—won't trigger the same action twice on the server.
+The Idempotency middleware helps build fault-tolerant APIs. Duplicate requests, such as retries after network issues, won't trigger the same action twice on the server.
 
 It follows the [Idempotency-Key HTTP header field draft](https://datatracker.ietf.org/doc/html/draft-ietf-httpapi-idempotency-key-header-09) (draft-ietf-httpapi-idempotency-key-header-09); [Differences from the Draft](#differences-from-the-draft) lists where it departs from it. Refer to [RFC 9110 §9.2.1](https://www.rfc-editor.org/rfc/rfc9110#section-9.2.1) and [§9.2.2](https://www.rfc-editor.org/rfc/rfc9110#section-9.2.2) for definitions of safe and idempotent HTTP methods.
 
 ## HTTP Method Categories
 
-* **Safe Methods** (do not modify server state): `GET`, `HEAD`, `OPTIONS`, `TRACE`, `QUERY`
-* **Idempotent Methods** (identical requests have the same effect as a single one): all safe methods **plus** `PUT` and `DELETE`
+* Safe methods (do not modify server state): `GET`, `HEAD`, `OPTIONS`, `TRACE`, `QUERY`
+* Idempotent methods (identical requests have the same effect as a single one): all safe methods plus `PUT` and `DELETE`
 
 > According to the RFC, safe methods never change server state, while idempotent methods may change state but remain safe to repeat.
 

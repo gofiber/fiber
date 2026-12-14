@@ -1,6 +1,6 @@
 # Fiber Binders
 
-**Binder** is a new request/response binding feature for Fiber introduced in Fiber v3. It replaces the old Fiber parsers and offers enhanced capabilities such as custom binder registration, struct validation, support for `map[string]string`, `map[string][]string`, and more. Binder replaces the following components:
+Binder is the request/response binding feature introduced in Fiber v3. It replaces the old Fiber parsers and adds custom binder registration, struct validation, support for `map[string]string`, `map[string][]string`, and more. Binder replaces the following components:
 
 - `BodyParser`
 - `ParamsParser`
@@ -130,7 +130,7 @@ curl "http://localhost:3000/?email=john@doe.com"
 
 ### Defining a Custom Binder
 
-Fiber maintains a minimal codebase by not including every possible binder. If you need to use a custom binder, you can easily register and utilize it. Here's an example of creating a `toml` binder.
+Fiber keeps its codebase small by not including every possible binder. If you need another one, you can register a custom binder. Here's an example of creating a `toml` binder.
 
 ```go
 type Person struct {

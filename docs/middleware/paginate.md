@@ -4,7 +4,7 @@ id: paginate
 
 # Paginate
 
-Pagination middleware for [Fiber](https://github.com/gofiber/fiber) that extracts pagination parameters from query strings and stores them in the request context. Supports page-based, offset-based, and cursor-based pagination with multi-field sorting.
+Pagination middleware for [Fiber](https://github.com/gofiber/fiber) that extracts pagination parameters from query strings and stores them in the request context. It supports page-based, offset-based, and cursor-based pagination with multi-field sorting.
 
 ## Signatures
 

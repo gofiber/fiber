@@ -114,12 +114,7 @@ app.Post("/login", func(c fiber.Ctx) error {
 })
 ```
 
-**Benefits:**
-
-- Automatic session saving
-- Automatic resource cleanup
-- No manual lifecycle management
-- Thread-safe operations
+The middleware saves the session and cleans up its resources for you, so there is no lifecycle to manage by hand. Its operations are thread-safe.
 
 ### Store Pattern (Advanced)
 
@@ -152,11 +147,7 @@ func backgroundTask(sessionID string) {
 }
 ```
 
-**Requirements:**
-
-- Must call `sess.Release()` when done
-- Must call `sess.Save()` to persist changes
-- Handle errors manually
+With the store pattern you must call `sess.Release()` when done and `sess.Save()` to persist changes, and handle errors yourself.
 
 ### Multiple Sessions per Request
 
@@ -217,7 +208,7 @@ app.Get("/auth/callback", func(c fiber.Ctx) error {
 
 ### Authentication Flow
 
-Understanding session lifecycle during authentication is crucial for security.
+Regenerate the session ID at login to prevent session fixation, and reset the session at logout, which clears its data and gives it a new ID.
 
 #### Basic Login/Logout
 
@@ -359,7 +350,7 @@ Registering the cache first relies on the cookie the session middleware writes. 
 
 ### Authentication Middleware
 
-This is a basic example of an authentication middleware that checks if a user is logged in before accessing protected routes.
+The middleware below checks whether a user is logged in before they reach a protected route.
 
 ```go
 // Authentication check middleware
@@ -393,7 +384,7 @@ app.Use(session.New(session.Config{
 }))
 ```
 
-**How it works:**
+How it works:
 
 - `IdleTimeout`: Storage automatically removes sessions after inactivity period
   - Any route that uses the middleware will reset the idle timer
@@ -404,7 +395,7 @@ app.Use(session.New(session.Config{
   - The cookie's `Max-Age` counts whole seconds and is rounded down, so the cookie can expire up to a second before the deadline. With an `AbsoluteTimeout` equal to the `IdleTimeout`, the first cookie of a session says one second less than the idle timeout
   - A session that was stored before the option was set has no deadline: it ends with the idle timeout alone, until it is reset
   - A session that was stored with a deadline keeps it after the option is turned off: once the deadline has passed, the session starts over, without one, and `store.GetByID` no longer finds it. Only a store with the option cuts the record and the cookie down to the time that is left: without it a save keeps them for the idle timeout, and the session ends at the first request after its deadline
-- No manual cleanup required - the storage layer handles this
+- No manual cleanup is required: the storage layer handles this
 
 ## Session ID Extractors
 
@@ -432,7 +423,7 @@ extractors.FromQuery("session_id")
 extractors.FromParam("id")
 ```
 
-**Session Response Behavior:**
+What the session writes to the response depends on the extractor:
 
 - Cookie extractors: set cookie in the response
 - Header extractors (non-Authorization): set header in the response
@@ -449,9 +440,7 @@ app.Use(session.New(session.Config{
 }))
 ```
 
-**Response Behavior with Chained Extractors:**
-
-Only cookie and non-Authorization header extractors contribute to response setting. Others are read-only.
+In a chain, only cookie and non-Authorization header extractors set values in the response. The others are read-only.
 
 - Cookie + Header (non-Auth) extractors: both cookie and header are set
 - Only Cookie extractors: only cookie is set
@@ -694,7 +683,7 @@ if ok {
 }
 ```
 
-**Important Notes:**
+Notes:
 
 - Custom types must be registered before using them in sessions
 - Registration must happen during application startup
@@ -794,10 +783,10 @@ A record is `00 'F' 'S' 'R'`, a version, the name of the codec, the absolute dea
 
 ### v2 to v3 Breaking Changes
 
-1. **Function Signature**: `session.New()` now returns middleware handler, not store
-2. **Session ID Extraction**: `KeyLookup` replaced with `Extractor` functions
-3. **Lifecycle Management**: Manual `Release()` required for store pattern
-4. **Timeout Handling**: `Expiration` split into `IdleTimeout` and `AbsoluteTimeout`
+1. `session.New()` now returns a middleware handler, not a store
+2. `KeyLookup` is replaced with `Extractor` functions
+3. The store pattern requires a manual `Release()`
+4. `Expiration` is split into `IdleTimeout` and `AbsoluteTimeout`
 
 ### Migration Examples
 

@@ -5,8 +5,6 @@ description: Fiber's built-in log package
 sidebar_position: 6
 ---
 
-Logs help you observe program behavior, diagnose issues, and trigger alerts. Structured logs improve searchability and speed up troubleshooting.
-
 Fiber logs to standard error by default and exposes global helpers such as `log.Info`, `log.Errorf`, and `log.Warnw`.
 
 ## Log Levels
@@ -184,8 +182,6 @@ import "github.com/gofiber/fiber/v3/log"
 log.SetLevel(log.LevelInfo)
 ```
 
-Setting the log level allows you to control the verbosity of the logs, filtering out messages below the specified level.
-
 ## Set Output
 
 `log.SetOutput` sets where logs are written. By default, they go to standard error.
@@ -268,14 +264,14 @@ The `requestid`, `basicauth`, `keyauth`, `csrf` and `session` middleware registe
 Use `log.WithContext(c)` inside handlers when you want tags to read values stored by Fiber middleware. Passing `c.Context()` only exposes values propagated into the standard request context, which `StoreInContext` does only when `Config.PassLocalsToContext` is enabled.
 
 :::tip
-Cross-reference: the access-log integration uses the same tag names — see [middleware/logger](../middleware/logger.md#config) for the request-time format.
+The access-log integration uses the same tag names; see [middleware/logger](../middleware/logger.md#config) for the request-time format.
 :::
 
 ### Glossary
 
-- **Format** — the string with `${...}` placeholders, e.g. `"[${requestid}] "`.
-- **Template** — the compiled, reusable form of a format produced by `SetContextTemplate`.
-- **Tag** — a single `${name}` (bare) or `${name:param}` (parametric) placeholder inside a format.
+- **Format**: the string with `${...}` placeholders, e.g. `"[${requestid}] "`.
+- **Template**: the compiled, reusable form of a format produced by `SetContextTemplate`.
+- **Tag**: a single `${name}` (bare) or `${name:param}` (parametric) placeholder inside a format.
 
 ### Signatures
 
@@ -350,7 +346,7 @@ var (
 | :-- | :-- | :-- |
 | `${requestid}` | `TagRequestID` | `requestid` middleware |
 | `${request-id}` | `TagRequestIDDashed` | `requestid` middleware |
-| `${username}` | `TagUsername` | `basicauth` middleware — written **in clear text** for audit-log use cases. Avoid this tag if your usernames are PII. |
+| `${username}` | `TagUsername` | `basicauth` middleware, written **in clear text** for audit-log use cases. Avoid this tag if your usernames are PII. |
 | `${api-key}` | `TagAPIKey` | `keyauth` middleware, redacted |
 | `${csrf-token}` | `TagCSRFToken` | `csrf` middleware, redacted |
 | `${session-id}` | `TagSessionID` | `session` middleware, redacted |
@@ -361,7 +357,7 @@ Redacted values keep their first 4 bytes followed by `****`; a non-empty value s
 A tag placed right behind a `=`, as in `KeyValueFormat`, is the value of a key/value field. Such a value may come from the client, as the request ID from `X-Request-ID` does, so when it holds a space, a tab, `=` or `"` it is written as a Go quoted string and stays one field: the request ID `6f1c2a username=admin` is logged as `request-id="6f1c2a username=admin"`. Any other value is written as is, and a tag elsewhere, such as the one in `RequestIDFormat`, is never quoted.
 
 :::caution
-`${value:KEY}` looks up arbitrary context values. CR, LF, NUL, and other ASCII control bytes (except tab) are replaced with spaces before they reach the log line, so attacker-controlled values cannot forge log lines via header smuggling. The lookup still writes the value verbatim apart from that scrub — strip or hash sensitive fields before storing them on the context if you do not want them in operator logs.
+`${value:KEY}` looks up arbitrary context values. CR, LF, NUL, and other ASCII control bytes (except tab) are replaced with spaces before they reach the log line, so attacker-controlled values cannot forge log lines via header smuggling. The lookup still writes the value verbatim apart from that scrub. Strip or hash sensitive fields before storing them on the context if you do not want them in operator logs.
 :::
 
 ### Custom Context Tags

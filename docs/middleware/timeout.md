@@ -10,8 +10,8 @@ returns `503 Service Unavailable` when the deadline is exceeded.
 
 ## How It Works
 
-When a timeout occurs, the middleware **returns immediately** without waiting for the
-handler to finish. This is achieved through Fiber's **Abandon mechanism**:
+When a timeout occurs, the middleware returns immediately without waiting for the
+handler to finish. It does this through Fiber's Abandon mechanism:
 
 1. The handler runs in a goroutine with a timeout context
 2. On timeout, the middleware marks the context as "abandoned" and returns `503` immediately

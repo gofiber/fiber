@@ -43,7 +43,7 @@ Upstream addresses that resolve to loopback, RFC 1918 private, link-local (inclu
 
 An IPv6 literal cannot carry a blocked IPv4 address past the list. The IPv4 address embedded in an IPv4-mapped (`::ffff:a.b.c.d`), IPv4-compatible, IPv4-translated (`::ffff:0:a.b.c.d`), NAT64 well-known (`64:ff9b::/96`) or intra-site tunnel (RFC 5214) address is checked against the same ranges. The 6to4 (`2002::/16`), Teredo (`2001::/32`) and NAT64 local-use (`64:ff9b:1::/48`) ranges are rejected as a whole, because unwrapping one position would leave a bypass: Teredo can hide an IPv4 address in either of two fields, the NAT64 local-use prefix lets the operator choose where it sits, and 6to4 is deprecated ([RFC 7526](https://www.rfc-editor.org/rfc/rfc7526)).
 
-For `Balancer`, the resolved IP is re-validated at **dial time** (via a guarded `Dial` and `DialTimeout` on each upstream `fasthttp.HostClient`), which both defeats DNS-rebinding and avoids resolving hostnames at startup — a transient DNS failure won't panic your application. DNS lookups are bounded by a 5-second timeout, or by the time the request has left when that is shorter: a dial that a `DoTimeout`, a `DoDeadline`, `Config.Timeout` or the default client's own 30-second bound covers gives its lookup and its connects that time between them, and a connect that nothing bounds, through a client of your own without timeouts, has five seconds.
+For `Balancer`, the resolved IP is re-validated at **dial time** (via a guarded `Dial` and `DialTimeout` on each upstream `fasthttp.HostClient`), which both defeats DNS-rebinding and avoids resolving hostnames at startup: a transient DNS failure won't panic your application. DNS lookups are bounded by a 5-second timeout, or by the time the request has left when that is shorter: a dial that a `DoTimeout`, a `DoDeadline`, `Config.Timeout` or the default client's own 30-second bound covers gives its lookup and its connects that time between them, and a connect that nothing bounds, through a client of your own without timeouts, has five seconds.
 
 A host that passes the blocklist and has only IPv6 addresses is dialed when `DialDualStack` is set. Otherwise the request fails with an error that says so; it matches neither `ErrUpstreamHostBlocked` nor `ErrUpstreamHostUnresolvable`, because the lookup succeeded and no address was refused.
 
@@ -55,7 +55,7 @@ Dial-time re-validation applies to the connections the proxy makes itself. `Bala
 
 `Do`, `DoRedirects`, `DoTimeout`, `DoDeadline` and `Forward` return a rejected upstream as an error. `Balancer`, `DomainForward` and `BalancerForward` check their upstreams when the handler is built and panic with that error instead, so a bad entry stops the application at startup. `DomainForward` and `BalancerForward` also resolve each hostname for that check unless `AllowPrivateIPs` is set, so an unresolvable name panics too, and so does a loopback or private upstream: call `proxy.WithSecurityPolicy` before building them when the upstream is internal. `Balancer` leaves hostname resolution to dial time and rejects only an IP literal in a blocked range at startup.
 
-Set `SecurityPolicy.AllowPrivateIPs = true` to opt out — required when proxying to internal services on the same network.
+Set `SecurityPolicy.AllowPrivateIPs = true` to opt out, as you must when proxying to internal services on the same network.
 
 ### When the policy is read
 
@@ -217,7 +217,7 @@ app.Use(proxy.Balancer(proxy.Config{
 
 They also drop the headers named `X-Real-IP` with `_` in place of a `-`, in any case, such as `X_Real_IP`: an upstream served through CGI, WSGI, Rack or FastCGI reads them as the same `HTTP_X_REAL_IP` ([RFC 3875 §4.1.18](https://www.rfc-editor.org/rfc/rfc3875#section-4.1.18)). A request with more than 32 of them is answered with `431 Request Header Fields Too Large`. Every helper answers `400 Bad Request` to a field name that is not a token ([RFC 9110 §5.1](https://www.rfc-editor.org/rfc/rfc9110#section-5.1)), such as `X Y`, which an upstream may take for the end of the header section. A `TRACE` or `OPTIONS` request is forwarded with its `Max-Forwards` counted down, and one with `Max-Forwards: 0` is not forwarded ([RFC 9110 §7.6.2](https://www.rfc-editor.org/rfc/rfc9110#section-7.6.2)): the proxy answers it as the final recipient. A `TRACE` is answered with `501 Not Implemented`, since the proxy reflects no request, and an `OPTIONS` with `200 OK`, `Content-Length: 0` ([RFC 9110 §9.3.7](https://www.rfc-editor.org/rfc/rfc9110#section-9.3.7)) and an `Allow` header that lists the app's [`RequestMethods`](../api/fiber.md#requestmethods), whatever routes are registered. That answer is the app's own: headers set before the proxy ran stay on it, and `ModifyResponse` does not run. A `Max-Forwards` that is not a number is forwarded as received, and so is the field on any other method. Once the exchange is over the request carries `Max-Forwards` as it was received again, as it does its `Host` and URI, so a handler that calls `Do` again after an error, against another upstream, forwards the value counted down once, not twice.
 
-When using `Do`, `DoRedirects`, `DoDeadline`, or `DoTimeout` directly, the `X-Real-IP` header is not set automatically — set it manually if needed:
+When using `Do`, `DoRedirects`, `DoDeadline`, or `DoTimeout` directly, the `X-Real-IP` header is not set automatically; set it manually if needed:
 
 ```go
 ip := c.IP()
@@ -227,8 +227,8 @@ c.Request().Header.Add("X-Real-IP", ip)
 
 `Set` alone is not enough here. It replaces the first field line with that name
 and leaves any others in place, so a client that sends `X-Real-IP` twice keeps
-one of its own values on the wire, and the upstream — which may read the last
-line, or join the pair per RFC 9110 §5.2 — attributes the request to an address
+one of its own values on the wire, and the upstream, which may read the last
+line or join the pair per RFC 9110 §5.2, attributes the request to an address
 the client chose. Delete first so exactly one line survives. Resolve `c.IP()`
 before the delete as well: with `Config.ProxyHeader` set to `X-Real-IP`, `c.IP()`
 reads the very header being replaced. The line you write survives a client
@@ -238,8 +238,8 @@ that listing.
 :::caution With `DisableHeaderNormalizing`, delete every spelling
 
 `Del` matches the stored key byte for byte. That finds every line while Fiber
-canonicalizes header names, which is the default — but under
-[`DisableHeaderNormalizing`](../api/fiber.md#config) the store keeps the
+canonicalizes header names, which is the default. Under
+[`DisableHeaderNormalizing`](../api/fiber.md#config), though, the store keeps the
 spelling the client sent, and lower case is what HTTP/2 and HTTP/3 put on the
 wire. `Del("X-Real-IP")` then leaves a client-sent `x-real-ip` untouched and the
 `Add` lands beside it, which is the pair the delete exists to prevent.

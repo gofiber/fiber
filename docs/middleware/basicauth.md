@@ -88,7 +88,7 @@ NFC before it compares them, so hash a password that contains non-ASCII
 characters in its NFC form. Credentials that are not valid UTF-8, or that
 contain control characters, are answered with `400 Bad Request`.
 
-The decoded digest must be exactly the size of the named algorithm — 32 bytes
+The decoded digest must be exactly the size of the named algorithm: 32 bytes
 for SHA-256, 64 bytes for SHA-512. A digest of any other length could never
 match a password, so it is rejected at startup: `New()` panics with
 `ErrInvalidSHA256PasswordLength` or `ErrInvalidSHA512PasswordLength` rather than

@@ -128,8 +128,8 @@ If unspecified, status defaults to **303 See Other**.
 
 The referer is only used when it is same-origin with the current request, and
 the value sent in `Location` is a normalized form of it, not the raw header.
-The check reads the referer the way a browser does — folding backslashes,
-dropping ASCII tab, CR and LF, and collapsing a leading run of slashes — so a
+The check reads the referer the way a browser does (folding backslashes,
+dropping ASCII tab, CR and LF, and collapsing a leading run of slashes), so a
 value like `/\evil.com`, which a browser resolves to `//evil.com`, is not
 mistaken for a local path. A referer that is missing, cross-origin, or
 unparsable falls back to the provided URL, and so does one that names a user or
@@ -169,7 +169,7 @@ app.Get("/back", func(c fiber.Ctx) error {
 ## Controls
 
 :::info
-Methods are **chainable**.
+Methods are chainable.
 :::
 
 ### Status
@@ -177,7 +177,7 @@ Methods are **chainable**.
 Sets the HTTP status code for the redirect.
 
 :::info
-It is used in conjunction with [**To**](#to), [**Route**](#route), and [**Back**](#back) methods.
+It is used with the [To](#to), [Route](#route), and [Back](#back) methods.
 :::
 
 ```go title="Signature"
@@ -196,7 +196,7 @@ app.Get("/coffee", func(c fiber.Ctx) error {
 Sets the configuration for the redirect.
 
 :::info
-It is used in conjunction with the [**Route**](#route) method.
+It is used with the [Route](#route) method.
 :::
 
 ```go title="Definition"
@@ -321,14 +321,14 @@ It captures form, multipart, or query data depending on the request content type
 
 :::caution
 
-`WithInput` copies the whole submitted body into the `fiber_flash` cookie — a
+`WithInput` copies the whole submitted body into the `fiber_flash` cookie: a
 rejected login carries the password the user just typed. The payload is
 hex-encoded, not encrypted or signed, so anything sensitive in the request goes
 back to the browser as a cookie value. Prefer `With` for the specific fields you
 need to carry across the redirect.
 
 The cookie is `HttpOnly`, and `Secure` when the request that produced it arrived
-over TLS — so script cannot read it and it is not replayed in the clear. Neither
+over TLS, so script cannot read it and it is not replayed in the clear. Neither
 attribute protects the payload from whoever is at the browser.
 
 Browsers typically drop a cookie larger than about 4 KB, and Fiber sets no flash
