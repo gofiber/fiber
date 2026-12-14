@@ -134,6 +134,55 @@ func Test_NewFastHTTPHandler_HijackedHandlerPanics(t *testing.T) {
 		"fasthttpadaptor logged the panic through the RequestCtx the hold no longer kept")
 }
 
+// closeSignal is a body stream or a user value that closes its channel when it is closed.
+type closeSignal chan struct{}
+
+func (closeSignal) Read([]byte) (int, error) { return 0, io.EOF }
+
+func (s closeSignal) Close() error {
+	close(s)
+	return nil
+}
+
+// Test_NewFastHTTPHandler_HijackedHandlerLeavesTheResponse pins that the hold of a handler that hijacked the connection
+// leaves the response of the RequestCtx alone. fasthttpadaptor takes the io.Closer values off the RequestCtx on a
+// hijack, the hold among them, and closes them once the handler returns, when the server may already serve the next
+// request of another connection on the RequestCtx: the hold ended the body stream of that request's response.
+func Test_NewFastHTTPHandler_HijackedHandlerLeavesTheResponse(t *testing.T) {
+	t.Parallel()
+	server, client := net.Pipe()
+	t.Cleanup(func() { require.NoError(t, client.Close()) })
+	ctx := new(fasthttp.RequestCtx)
+	ctx.Init2(server, loggertest.PrintfFunc(func(string, ...any) {}), false)
+	ctx.Request.SetRequestURI("/ws")
+	ctx.Request.Header.SetHost("example.com")
+	// Stored before the hold, so closed after it (see first).
+	valuesClosed := make(closeSignal)
+	ctx.SetUserValue(ctxKey("closer"), valuesClosed)
+
+	hijacked, release := make(chan error, 1), make(chan struct{})
+	NewFastHTTPHandler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		conn, _, err := http.NewResponseController(w).Hijack()
+		if err == nil {
+			err = conn.Close()
+		}
+		hijacked <- err
+		<-release
+	}))(ctx)
+	require.NoError(t, apptest.Recv(t, hijacked, 10*time.Second, "the handler did not hijack"))
+
+	// The handler closed the connection, so the server may serve the next request on the RequestCtx meanwhile.
+	next := make(closeSignal)
+	ctx.Response.SetBodyStream(next, -1)
+	close(release)
+	apptest.Recv(t, valuesClosed, 10*time.Second, "the values of the hijacked request were not closed")
+	select {
+	case <-next:
+		t.Fatal("the hold of the hijacked handler ended the stream of the next request's response")
+	default:
+	}
+}
+
 // Test_NewFastHTTPHandler_FlushedHandlerCannotHijack pins that a handler that flushed is refused the connection, with
 // http.ErrNotSupported, as fasthttpadaptor's writer refuses it once the server took the response stream over, and has
 // its stream cut when it panics after, as one that only flushed has: fasthttpadaptor reads the RequestCtx for the panic

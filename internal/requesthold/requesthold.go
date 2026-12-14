@@ -69,6 +69,15 @@ func (h *hold) Close() error {
 	return nil
 }
 
+// hijacked lets go of the response once the handler took the connection over. fasthttpadaptor then takes the
+// io.Closer values off the RequestCtx, the hold among them, and closes them once the handler returns, when the
+// server may already serve the next request of another connection on the RequestCtx: Close would end the body
+// stream of that request's response. A hijacked response has no stream of its own to end. It runs on the handler's
+// goroutine before the handler is given the connection, so before the server can take the RequestCtx back.
+func (h *hold) hijacked() {
+	h.resp = nil
+}
+
 // first stores hd on ctx as its first user value. fasthttp closes and clears the user values of a request in
 // order when it resets it, so a value stored ahead of the hold would be closed while the handler still holds
 // it (its request context holds the same values, see Context), and only those after it are kept until it
@@ -103,7 +112,8 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 			h.ServeHTTP(w, r)
 			return
 		}
-		if hd, ok := ctx.UserValue(holdKey{}).(*hold); ok {
+		hd, held := ctx.UserValue(holdKey{}).(*hold)
+		if held {
 			hd.wg.Add(1)
 			hd.running.Add(1)
 			defer func() {
@@ -115,6 +125,7 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 		fieldname.OrderValues(fieldname.Received(&ctx.Request), r.Header)
 		hc := handOver(ctx, r)
 		hc.writer.ResponseWriter = w
+		hc.writer.hold = hd
 		defer func() { hc.recordPanic(recover()) }()
 		h.ServeHTTP(&hc.writer, r)
 	}))
@@ -150,6 +161,7 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 // connection over through its Hijack, whether it asserts http.Hijacker or asks http.ResponseController.
 type watchedWriter struct {
 	http.ResponseWriter
+	hold     *hold       // the hold of the request, nil when there is none
 	hijacked atomic.Bool // the handler took the connection over
 }
 
@@ -177,6 +189,9 @@ func (w *watchedWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	conn, rw, err := hijacker.Hijack()
 	if err == nil {
 		w.hijacked.Store(true)
+		if w.hold != nil {
+			w.hold.hijacked()
+		}
 	}
 	return conn, rw, err //nolint:wrapcheck // the adaptor's own, which a handler compares with http.ErrHijacked
 }
