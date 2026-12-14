@@ -1033,6 +1033,53 @@ func Test_Limiter_Sliding_RetryAfter(t *testing.T) {
 	}
 }
 
+// A custom LimitReached is judged by the status it answers, so the sliding window cannot know
+// before it runs whether the refusal hit will be given back. The Retry-After it is told must
+// still be the wait of the state the refusal leaves: without the hit when a Skip option skips
+// its status, as the built-in handler tells, and with it when the status counts. A header the
+// handler set itself is left alone.
+func Test_Limiter_Sliding_CustomRefusalRetryAfter(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		limitReached fiber.Handler
+		name         string
+		fillStatus   int
+		status       int
+		want         time.Duration
+		skipFailed   bool
+	}{
+		{name: "SkipFailedRequests, 429 skipped", skipFailed: true, fillStatus: fiber.StatusOK, status: fiber.StatusTooManyRequests, want: 15 * time.Second,
+			limitReached: func(c fiber.Ctx) error { return c.Status(fiber.StatusTooManyRequests).SendString("refused") }},
+		{name: "SkipFailedRequests, 200 counted", skipFailed: true, fillStatus: fiber.StatusOK, status: fiber.StatusOK, want: 17 * time.Second,
+			limitReached: func(c fiber.Ctx) error { return c.Status(fiber.StatusOK).SendString("refused") }},
+		{name: "SkipSuccessfulRequests, 200 skipped", fillStatus: fiber.StatusInternalServerError, status: fiber.StatusOK, want: 15 * time.Second,
+			limitReached: func(c fiber.Ctx) error { return c.Status(fiber.StatusOK).SendString("refused") }},
+		{name: "SkipSuccessfulRequests, 403 counted", fillStatus: fiber.StatusInternalServerError, status: fiber.StatusForbidden, want: 17 * time.Second,
+			limitReached: func(c fiber.Ctx) error { return c.Status(fiber.StatusForbidden).SendString("refused") }},
+		{name: "SkipFailedRequests, handler header kept", skipFailed: true, fillStatus: fiber.StatusOK, status: fiber.StatusTooManyRequests, want: 99 * time.Second,
+			limitReached: func(c fiber.Ctx) error {
+				c.Set(fiber.HeaderRetryAfter, "99")
+				return c.Status(fiber.StatusTooManyRequests).SendString("refused")
+			}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			clock := clocktest.NewClock(time.Unix(1_700_000_000, 0))
+			app := fiber.New()
+			app.Use(New(Config{
+				Max: 2, Expiration: 10 * time.Second, LimiterMiddleware: SlidingWindow{}, clock: clock.Now,
+				SkipFailedRequests: tc.skipFailed, SkipSuccessfulRequests: !tc.skipFailed,
+				LimitReached: tc.limitReached,
+			}))
+			app.Get("/", func(c fiber.Ctx) error { return c.SendStatus(tc.fillStatus) })
+			apptest.Expect(t, app, "/", tc.fillStatus)
+			apptest.Expect(t, app, "/", tc.fillStatus)
+			resp := apptest.Expect(t, app, "/", tc.status)
+			require.Equal(t, tc.want, limiterTestRetryAfter(t, resp))
+		})
+	}
+}
+
 func Test_Limiter_Sliding_Window_SkipFailedRequests_DecrementsPreviousWindow(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
