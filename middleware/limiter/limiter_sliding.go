@@ -71,8 +71,7 @@ func (SlidingWindow) New(cfg *Config) fiber.Handler {
 		// Credit it back up front only for the built-in handler: a custom
 		// LimitReached may answer a counted status, and giving the slot up
 		// while it runs would admit a concurrent request and end the window
-		// above Max when the hit is counted again. Retry-After then already
-		// includes the hit.
+		// above Max when the hit is counted again.
 		skipping := remaining < 0 && (cfg.SkipFailedRequests || cfg.SkipSuccessfulRequests)
 		uncounted := skipping && !cfg.customLimitReached
 		if uncounted {
@@ -84,6 +83,18 @@ func (SlidingWindow) New(cfg *Config) fiber.Handler {
 		retryAfter := resetInSec
 		if remaining < 0 && !cfg.DisableHeaders {
 			retryAfter = e.retryAfter(ts, windowSec, maxRequests)
+		}
+		// A custom LimitReached is judged by the status it answers, which is
+		// only known after it runs, so the header above is read off the entry
+		// with the hit counted. If the refusal turns out skipped, the hit is
+		// given back and the wait is the one the built-in handler would have
+		// told: read it off the entry without the hit now, while it is here,
+		// and correct the header then.
+		skippedRetryAfter := retryAfter
+		if skipping && cfg.customLimitReached && !cfg.DisableHeaders {
+			e.currHits--
+			skippedRetryAfter = e.retryAfter(ts, windowSec, maxRequests)
+			e.currHits++
 		}
 
 		// Update storage. Garbage collect when the next window ends.
@@ -116,6 +127,11 @@ func (SlidingWindow) New(cfg *Config) fiber.Handler {
 			}
 			err = cfg.reject(c, retryAfter)
 			if giveBack && cfg.skipsRefusal(c, err) {
+				// The hit is given back below, so the wait told is the skipped
+				// one, unless LimitReached replaced the header itself.
+				if skippedRetryAfter != retryAfter && c.GetRespHeader(fiber.HeaderRetryAfter) == utils.FormatUint(retryAfter) {
+					cfg.setRetryAfter(c, skippedRetryAfter)
+				}
 				if countErr := countSliding(reqCtx, cfg, manager, mu, key, windowExpiresAt, windowSec, -1); countErr != nil {
 					return countErr
 				}
