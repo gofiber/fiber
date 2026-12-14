@@ -1272,7 +1272,7 @@ func handlerFunc(app *fiber.App, h ...fiber.Handler) http.HandlerFunc {
 				// A net/http handler flushed and outlived its response, as it does once the client has left. The reset
 				// waits for it, which Fiber's server does on the goroutine of the connection; net/http's server ends
 				// the exchange when this returns, so the reset is left to a goroutine. The ctx is not reused after it:
-				// what the handler left running still reads the strings of its request, which are views of this ctx.
+				// what the handler left running may still read the body of its request, which is a view of this ctx.
 				go pctx.resetAfterHandler()
 			default:
 				pctx.reset()
