@@ -76,21 +76,21 @@ func (AtomicFixedWindow) New(cfg *Config) fiber.Handler {
 		}
 
 		if remaining < 0 {
-			// As in FixedWindow, either Skip option takes a refusal back before LimitReached runs,
-			// and counts it again if a custom LimitReached answers it with a status no option skips.
-			var uncounted bool
-			if cfg.SkipFailedRequests || cfg.SkipSuccessfulRequests {
+			// As in FixedWindow, either Skip option takes a refusal back before the
+			// built-in LimitReached runs. With a custom one the hit stays counted
+			// while it runs and is given back afterwards if a Skip option skips
+			// its status, so the window cannot end above Max.
+			skipping := cfg.SkipFailedRequests || cfg.SkipSuccessfulRequests
+			if skipping && !cfg.customLimitReached {
 				_, err = h.giveBack(ctx, cfg.now())
 				if err != nil && !errors.Is(err, errCreditLate) {
 					return err
 				}
-				uncounted = err == nil
 			}
 			err = cfg.reject(c, resetInSec)
-			// A recount that lands after the window ended counts on the next one, which refuses rather than admits.
-			if uncounted && cfg.customLimitReached && !cfg.skipsRefusal(c, err) {
-				if _, _, countErr := counters.IncrementWithContext(ctx, key, 1, window); countErr != nil {
-					return errPersist(countErr)
+			if skipping && cfg.customLimitReached && cfg.skipsRefusal(c, err) {
+				if _, creditErr := h.giveBack(ctx, cfg.now()); creditErr != nil && !errors.Is(creditErr, errCreditLate) {
+					return creditErr
 				}
 			}
 			return err
