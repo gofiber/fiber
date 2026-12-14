@@ -2271,6 +2271,97 @@ func Test_Bind_All_EmbeddedAndNestedStructs(t *testing.T) {
 		require.Equal(t, &Meta{Source: "app"}, req.PtrMeta)
 		require.Equal(t, Note{Valid: true}, req.Note)
 	})
+
+	t.Run("embedded struct named by a tag is kept whole", func(t *testing.T) {
+		t.Parallel()
+		type Meta struct {
+			Source string `json:"source"`
+			Trace  string `query:"trace"`
+		}
+		type Note struct {
+			String string
+			Valid  bool
+		}
+		type Req struct {
+			Meta `json:"meta" query:"meta"`
+			Note `json:"note" query:"note"`
+		}
+
+		c := apptest.Ctx(t, New())
+		(&RequestConfig{
+			ContentType: MIMEApplicationJSON,
+			Body:        []byte(`{"meta":{"source":"web"},"note":{"String":"","Valid":true}}`),
+			Query:       "meta.trace=t1&note.String=x",
+		}).ApplyTo(c)
+
+		req := new(Req)
+		require.NoError(t, c.Bind().All(req))
+		require.Equal(t, Meta{Source: "web"}, req.Meta)
+		require.Equal(t, Note{Valid: true}, req.Note)
+	})
+
+	t.Run("embedded struct set before the call", func(t *testing.T) {
+		t.Parallel()
+		type Base struct {
+			Token string `header:"X-Token"`
+			Name  string `json:"name"`
+		}
+		type Common struct {
+			Lang string `json:"lang"`
+			Page int    `query:"page"`
+		}
+		type Req struct {
+			*Common
+			Base
+		}
+
+		c := apptest.Ctx(t, New())
+		(&RequestConfig{
+			ContentType: MIMEApplicationJSON,
+			Body:        []byte(`{"name":"body","lang":"de"}`),
+			Query:       "page=2",
+			Headers:     map[string]string{"X-Token": "tok"},
+		}).ApplyTo(c)
+
+		common := &Common{Page: 1}
+		req := &Req{Common: common, Base: Base{Name: "preset"}}
+		require.NoError(t, c.Bind().All(req))
+		require.Equal(t, Base{Token: "tok", Name: "preset"}, req.Base)
+		require.Same(t, common, req.Common)
+		require.Equal(t, Common{Lang: "de", Page: 1}, *common)
+	})
+}
+
+func Test_isPromoted(t *testing.T) {
+	t.Parallel()
+	type Embedded struct{ Name string }
+	embed := func(tag string) reflect.Type {
+		return reflect.StructOf([]reflect.StructField{
+			{Name: "Embedded", Type: reflect.TypeFor[Embedded](), Tag: reflect.StructTag(tag), Anonymous: true},
+		})
+	}
+
+	for tag, want := range map[string]bool{
+		``:                    true,
+		`json:",omitempty"`:   true,
+		`json:"-"`:            true,
+		`validate:"required"`: true,
+		`json:"-,"`:           false,
+		`uri:"e"`:             false,
+		`json:"e"`:            false,
+		`xml:"e"`:             false,
+		`cbor:"e"`:            false,
+		`msgpack:"e"`:         false,
+		`form:"e"`:            false,
+		`query:"e"`:           false,
+		`header:"e"`:          false,
+		`cookie:"e"`:          false,
+	} {
+		require.Equal(t, want, isPromoted(embed(tag), 0), tag)
+	}
+
+	named := reflect.StructOf([]reflect.StructField{{Name: "Meta", Type: reflect.TypeFor[Embedded]()}})
+	require.False(t, isPromoted(named, 0))
 }
 
 func Test_Bind_All_StructValidator(t *testing.T) {
