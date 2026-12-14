@@ -71,7 +71,12 @@ func (FixedWindow) New(cfg *Config) fiber.Handler {
 
 		// A refusal answers 429, which neither Skip option counts (see skipsRefusal),
 		// so a client that retries is not refused for longer than one that waits.
-		uncounted := remaining < 0 && (cfg.SkipFailedRequests || cfg.SkipSuccessfulRequests)
+		// Credit it back up front only for the built-in handler: a custom
+		// LimitReached may answer a counted status, and giving the slot up
+		// while it runs would admit a concurrent request and end the window
+		// above Max when the hit is counted again.
+		skipping := remaining < 0 && (cfg.SkipFailedRequests || cfg.SkipSuccessfulRequests)
+		uncounted := skipping && !cfg.customLimitReached
 		if uncounted {
 			e.currHits--
 		}
@@ -87,14 +92,15 @@ func (FixedWindow) New(cfg *Config) fiber.Handler {
 
 		// Check if hits exceed the max
 		if remaining < 0 {
-			// A custom LimitReached can replace the 429: if no Skip option skips its status, the hit counts.
-			recount := uncounted && cfg.customLimitReached
-			if recount && manager.copiesKeys() {
+			// A custom LimitReached can replace the 429: its hit stayed counted
+			// while it ran, and is given back now if a Skip option skips its status.
+			giveBack := skipping && cfg.customLimitReached
+			if giveBack && manager.copiesKeys() {
 				key = utils.CopyString(key)
 			}
 			err = cfg.reject(c, resetInSec)
-			if recount && !cfg.skipsRefusal(c, err) {
-				if countErr := countFixed(reqCtx, cfg, manager, mu, key, windowExpiresAt); countErr != nil {
+			if giveBack && cfg.skipsRefusal(c, err) {
+				if countErr := countFixed(reqCtx, cfg, manager, mu, key, windowExpiresAt, -1); countErr != nil {
 					return countErr
 				}
 			}
@@ -149,16 +155,16 @@ func (e *item) rotateFixed(ts, windowSec uint64) {
 	}
 }
 
-// countFixed counts the hit of a refusal whose response no Skip option skips, if its window is still open.
-func countFixed(ctx context.Context, cfg *Config, m *manager, mu *sync.Mutex, key string, windowExpiresAt uint64) error {
+// countFixed adjusts by delta the hits of the window ending at windowExpiresAt, if it is still open.
+func countFixed(ctx context.Context, cfg *Config, m *manager, mu *sync.Mutex, key string, windowExpiresAt uint64, delta int) error {
 	mu.Lock()
 	defer mu.Unlock()
 	e, err := m.get(ctx, key)
 	if err != nil {
 		return err
 	}
-	if e.exp == windowExpiresAt {
-		e.currHits++
+	if e.exp == windowExpiresAt && e.currHits+delta >= 0 {
+		e.currHits += delta
 	}
 	if err := m.set(ctx, key, e, e.ttl(cfg.currentSecond())); err != nil {
 		return errPersist(err)
