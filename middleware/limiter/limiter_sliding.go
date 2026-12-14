@@ -125,16 +125,34 @@ func (SlidingWindow) New(cfg *Config) fiber.Handler {
 			if giveBack && manager.copiesKeys() {
 				key = utils.CopyString(key)
 			}
-			err = cfg.reject(c, retryAfter)
+			// The header correction below must not overwrite a Retry-After
+			// LimitReached wrote itself, not even one equal to the wait it was
+			// told, which a value comparison cannot tell from our own write.
+			// So when a correction may follow, our write carries a leading
+			// zero: the same delay-seconds, in a form only we produce. It is
+			// normalized back below when the refusal counts after all.
+			correctable := giveBack && !cfg.DisableHeaders && skippedRetryAfter != retryAfter
+			marked := ""
+			if correctable {
+				marked = "0" + utils.FormatUint(retryAfter)
+				err = cfg.rejectValue(c, marked)
+			} else {
+				err = cfg.reject(c, retryAfter)
+			}
+			// A timed-out request is answered by the timeout response, not by
+			// this one, so its header is left alone (see setRateLimitHeaders).
+			untouched := correctable && timeoutResponse(c) == nil &&
+				c.GetRespHeader(fiber.HeaderRetryAfter) == marked
 			if giveBack && cfg.skipsRefusal(c, err) {
-				// The hit is given back below, so the wait told is the skipped
-				// one, unless LimitReached replaced the header itself.
-				if skippedRetryAfter != retryAfter && c.GetRespHeader(fiber.HeaderRetryAfter) == utils.FormatUint(retryAfter) {
+				// The hit is given back below, so the wait told is the skipped one.
+				if untouched {
 					cfg.setRetryAfter(c, skippedRetryAfter)
 				}
 				if countErr := countSliding(reqCtx, cfg, manager, mu, key, windowExpiresAt, windowSec, -1); countErr != nil {
 					return countErr
 				}
+			} else if untouched {
+				cfg.setRetryAfter(c, retryAfter)
 			}
 			return err
 		}
@@ -291,13 +309,16 @@ func longestReset(hits, allowed int, limit, windowSec uint64) uint64 {
 	return left
 }
 
-// hitBucket returns the counter holding a hit from the window ending at hitWindowEnd, or nil if aged out.
+// hitBucket returns the counter holding a hit from the window ending at hitWindowEnd, or nil if
+// it aged out or the stored entry is no longer that window's: a later window of the same key may
+// sit in the same bucket position, and its hits are not the ones to give back. The entry is as
+// rotateSliding left it, so the open window ends at e.exp and the previous one a window earlier.
 func (e *item) hitBucket(hitWindowEnd, ts, windowSec uint64) *int {
-	if ts < hitWindowEnd {
+	if ts < hitWindowEnd && e.exp == hitWindowEnd {
 		return &e.currHits
 	}
 
-	if ts-hitWindowEnd < windowSec {
+	if ts >= hitWindowEnd && ts-hitWindowEnd < windowSec && e.exp == hitWindowEnd+windowSec {
 		return &e.prevHits
 	}
 
