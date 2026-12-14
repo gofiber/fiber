@@ -463,7 +463,8 @@ func Test_Limiter_AtomicFixedWindow_LateCredits(t *testing.T) {
 	})
 }
 
-// As in FixedWindow, a refusal is not counted while LimitReached runs, so a concurrent request is not refused for it.
+// As in FixedWindow, a refusal's hit stays counted while a custom LimitReached runs, so a concurrent
+// request cannot take its slot; it is given back afterwards when a Skip option skips the status.
 func Test_Limiter_AtomicFixedWindow_RefusalUncounted(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -488,7 +489,7 @@ func Test_Limiter_AtomicFixedWindow_RefusalUncounted(t *testing.T) {
 			})
 			apptest.Expect(t, app, "/", fiber.StatusOK)
 			apptest.Expect(t, app, "/", tc.status)
-			require.Equal(t, []byte("1"), during)
+			require.Equal(t, []byte("2"), during)
 			require.Equal(t, []byte(tc.count), storage.Data[key])
 		})
 	}
@@ -523,13 +524,13 @@ func Test_Limiter_AtomicFixedWindow_StorageErrors(t *testing.T) {
 		redacted bool
 		skip     bool
 		refusal  bool // SkipFailedRequests gives a refusal back, after one request that passes
-		recount  bool // a custom LimitReached answers the refusal 200, so it counts again
+		custom   bool // a custom LimitReached answers the refusal 429, so it is given back after it runs
 	}{
 		{name: "counting fails, key redacted", failOn: 1, redacted: true, want: "limiter: failed to count key"},
 		{name: "counting fails, key shown", failOn: 1, want: `limiter: failed to count key "` + counterPrefix + "0.0.0.0"},
 		{name: "giving back fails", failOn: -1, skip: true, redacted: true, want: "limiter: failed to persist state"},
 		{name: "giving a refusal back fails", failOn: -1, refusal: true, redacted: true, want: "limiter: failed to persist state"},
-		{name: "counting a refusal again fails", failOn: 1, passes: 2, refusal: true, recount: true, redacted: true, want: "limiter: failed to persist state"},
+		{name: "giving a custom refusal back fails", failOn: -1, refusal: true, custom: true, redacted: true, want: "limiter: failed to persist state"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -539,8 +540,8 @@ func Test_Limiter_AtomicFixedWindow_StorageErrors(t *testing.T) {
 				Storage: storage, Max: 1, LimiterMiddleware: AtomicFixedWindow{}, DisableValueRedaction: !tc.redacted,
 				SkipSuccessfulRequests: tc.skip, SkipFailedRequests: tc.refusal,
 			}
-			if tc.recount {
-				cfg.LimitReached = func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) }
+			if tc.custom {
+				cfg.LimitReached = func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusTooManyRequests) }
 			}
 			app := limiterTestApp(cfg, captured.config())
 			if tc.refusal {
