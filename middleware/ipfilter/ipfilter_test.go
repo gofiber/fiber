@@ -1,0 +1,312 @@
+package ipfilter
+
+import (
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/netip"
+	"strings"
+	"testing"
+
+	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/gofiber/fiber/v3/internal/loggertest"
+	"github.com/stretchr/testify/require"
+	"github.com/valyala/fasthttp"
+)
+
+// behindProxy is the config of an app that takes the client from X-Forwarded-For, sent by the
+// in-memory peer (0.0.0.0) it trusts, and validates the chain so that c.IP() is one address.
+var behindProxy = fiber.Config{
+	TrustProxy:         true,
+	ProxyHeader:        fiber.HeaderXForwardedFor,
+	EnableIPValidation: true,
+	TrustProxyConfig:   fiber.TrustProxyConfig{Proxies: []string{"0.0.0.0"}},
+}
+
+// rawChain is behindProxy without validation: c.IP() is X-Forwarded-For as sent, chain and all.
+var rawChain = fiber.Config{
+	TrustProxy:       true,
+	ProxyHeader:      fiber.HeaderXForwardedFor,
+	TrustProxyConfig: fiber.TrustProxyConfig{Proxies: []string{"0.0.0.0"}},
+}
+
+// newApp returns an app built from appConfig that answers GET / with 200 behind filter.
+func newApp(filter fiber.Handler, appConfig ...fiber.Config) *fiber.App {
+	app := fiber.New(appConfig...)
+	app.Use(filter)
+	app.Get("/", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
+	return app
+}
+
+// fromClient returns a GET / whose X-Forwarded-For names client.
+func fromClient(client string) *http.Request {
+	return apptest.Req(fiber.MethodGet, "/", apptest.WithHeader(fiber.HeaderXForwardedFor, client))
+}
+
+// serve sends GET / to app from the peer remote, with the header name and value pairs given,
+// and returns the status of the response.
+func serve(tb testing.TB, app *fiber.App, remote net.Addr, header ...string) int {
+	tb.Helper()
+	var req fasthttp.Request
+	req.SetRequestURI("http://example.com/")
+	for name, value := range apptest.Pairs(header) {
+		req.Header.Set(name, value)
+	}
+	fctx := &fasthttp.RequestCtx{}
+	fctx.Init(&req, remote, nil)
+	app.Handler()(fctx)
+	return fctx.Response.StatusCode()
+}
+
+func Test_IPFilter_ConfigPanics(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		msg    string
+		config Config
+	}{
+		{name: "no rules", config: Config{}, msg: "AllowedIPs, DeniedIPs or AllowedIPsFunc is required"},
+		{name: "unparsable allowed entry", config: Config{AllowedIPs: []string{"not-an-ip"}}, msg: `AllowedIPs: "not-an-ip"`},
+		{name: "unparsable denied entry", config: Config{DeniedIPs: []string{"10.0.0.0/33"}}, msg: `DeniedIPs: "10.0.0.0/33"`},
+		{name: "host bits set", config: Config{AllowedIPs: []string{"192.168.1.10/24"}}, msg: "192.168.1.0/24"},
+		{name: "zoned entry", config: Config{DeniedIPs: []string{"fe80::1%eth0"}}, msg: "zone"},
+		{name: "short IPv4-mapped prefix", config: Config{AllowedIPs: []string{"::ffff:0:0/80"}}, msg: "/96"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var recovered any
+			func() {
+				defer func() { recovered = recover() }()
+				New(tc.config)
+			}()
+			require.NotNil(t, recovered, "New must panic")
+			require.Contains(t, fmt.Sprint(recovered), tc.msg)
+		})
+	}
+}
+
+func Test_IPFilter_Decisions(t *testing.T) {
+	t.Parallel()
+	admitOnly := func(want string) func(netip.Addr) bool {
+		return func(ip netip.Addr) bool { return ip == netip.MustParseAddr(want) }
+	}
+	never := func(netip.Addr) bool { return false }
+	always := func(netip.Addr) bool { return true }
+	for _, tc := range []struct {
+		name   string
+		client string
+		config Config
+		want   int
+	}{
+		{name: "allowed range", config: Config{AllowedIPs: []string{"10.0.0.0/8"}}, client: "10.1.2.3", want: fiber.StatusOK},
+		{name: "outside the allowed range", config: Config{AllowedIPs: []string{"10.0.0.0/8"}}, client: "11.0.0.1", want: fiber.StatusForbidden},
+		{name: "IPv4-mapped client in the allowed range", config: Config{AllowedIPs: []string{"10.0.0.0/8"}}, client: "::ffff:10.1.2.3", want: fiber.StatusOK},
+		{name: "allowed IPv6 range", config: Config{AllowedIPs: []string{"2001:db8::/32"}}, client: "2001:db8::1", want: fiber.StatusOK},
+		{name: "outside the allowed IPv6 range", config: Config{AllowedIPs: []string{"2001:db8::/32"}}, client: "2001:db9::1", want: fiber.StatusForbidden},
+		{name: "denied range", config: Config{DeniedIPs: []string{"10.0.0.0/8"}}, client: "10.1.2.3", want: fiber.StatusForbidden},
+		{name: "outside the denied range", config: Config{DeniedIPs: []string{"10.0.0.0/8"}}, client: "11.0.0.1", want: fiber.StatusOK},
+		{name: "denied beats allowed", config: Config{DeniedIPs: []string{"10.0.0.5"}, AllowedIPs: []string{"10.0.0.0/8"}}, client: "10.0.0.5", want: fiber.StatusForbidden},
+		{name: "allowed beside a denied address", config: Config{DeniedIPs: []string{"10.0.0.5"}, AllowedIPs: []string{"10.0.0.0/8"}}, client: "10.0.0.6", want: fiber.StatusOK},
+		{name: "matching neither list, with an allow list", config: Config{DeniedIPs: []string{"10.0.0.5"}, AllowedIPs: []string{"10.0.0.0/8"}}, client: "11.0.0.1", want: fiber.StatusForbidden},
+		{name: "func admits", config: Config{AllowedIPsFunc: admitOnly("203.0.113.7")}, client: "203.0.113.7", want: fiber.StatusOK},
+		{name: "func refuses", config: Config{AllowedIPsFunc: admitOnly("203.0.113.7")}, client: "203.0.113.8", want: fiber.StatusForbidden},
+		{name: "func gets the unmapped address", config: Config{AllowedIPsFunc: admitOnly("203.0.113.7")}, client: "::ffff:203.0.113.7", want: fiber.StatusOK},
+		{name: "allowed entry before the func", config: Config{AllowedIPs: []string{"10.0.0.0/8"}, AllowedIPsFunc: never}, client: "10.1.2.3", want: fiber.StatusOK},
+		{name: "func when no allowed entry matches", config: Config{AllowedIPs: []string{"10.0.0.0/8"}, AllowedIPsFunc: always}, client: "11.0.0.1", want: fiber.StatusOK},
+		{name: "denied entry before the func", config: Config{DeniedIPs: []string{"10.0.0.5"}, AllowedIPsFunc: always}, client: "10.0.0.5", want: fiber.StatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			apptest.Expect(t, newApp(New(tc.config), behindProxy), fromClient(tc.client), tc.want)
+		})
+	}
+}
+
+func Test_IPFilter_UnusableClientIP(t *testing.T) {
+	t.Parallel()
+	realIP := fiber.Config{TrustProxy: true, ProxyHeader: "X-Real-IP", TrustProxyConfig: fiber.TrustProxyConfig{Proxies: []string{"0.0.0.0"}}}
+	// The deny list admits every address it can judge, so a refusal comes from the address itself.
+	config := Config{DeniedIPs: []string{"192.0.2.0/24"}}
+	for _, tc := range []struct {
+		appConfig fiber.Config
+		name      string
+		header    []string
+		want      int
+	}{
+		{name: "one address without validation", appConfig: rawChain, header: []string{fiber.HeaderXForwardedFor, "10.1.2.3"}, want: fiber.StatusOK},
+		{name: "raw chain without validation", appConfig: rawChain, header: []string{fiber.HeaderXForwardedFor, "10.1.2.3, 11.0.0.1"}, want: fiber.StatusForbidden},
+		{name: "proxy header missing", appConfig: rawChain, want: fiber.StatusForbidden},
+		{name: "zoned address", appConfig: realIP, header: []string{"X-Real-IP", "fe80::1%eth0"}, want: fiber.StatusForbidden},
+		{name: "not an address", appConfig: realIP, header: []string{"X-Real-IP", "unknown"}, want: fiber.StatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			opts := make([]apptest.Option, 0, 1)
+			for name, value := range apptest.Pairs(tc.header) {
+				opts = append(opts, apptest.WithHeader(name, value))
+			}
+			apptest.Expect(t, newApp(New(config), tc.appConfig), apptest.Req(fiber.MethodGet, "/", opts...), tc.want)
+		})
+	}
+}
+
+// Test_IPFilter_InMemoryPeer pins that the TCP peer app.Test reports, 0.0.0.0, is judged like any
+// address, so an app's own tests reach its routes unless its lists say otherwise.
+func Test_IPFilter_InMemoryPeer(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		config Config
+		want   int
+	}{
+		{name: "deny list without it", config: Config{DeniedIPs: []string{"192.0.2.0/24"}}, want: fiber.StatusOK},
+		{name: "allow list without it", config: Config{AllowedIPs: []string{"10.0.0.0/8"}}, want: fiber.StatusForbidden},
+		{name: "allow list naming it", config: Config{AllowedIPs: []string{"0.0.0.0"}}, want: fiber.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			apptest.Expect(t, newApp(New(tc.config)), "/", tc.want)
+		})
+	}
+}
+
+func Test_IPFilter_UseRemoteIP(t *testing.T) {
+	t.Parallel()
+	// The app trusts every IPv4 peer to name the client, but the filter judges the peer itself.
+	appConfig := behindProxy
+	appConfig.TrustProxyConfig = fiber.TrustProxyConfig{Proxies: []string{"0.0.0.0/0"}}
+	app := newApp(New(Config{UseRemoteIP: true, AllowedIPs: []string{"198.51.100.0/24"}}), appConfig)
+	peer := net.ParseIP("198.51.100.1")
+	require.Equal(t, fiber.StatusOK, serve(t, app, &net.TCPAddr{IP: peer.To4(), Port: 1234}, fiber.HeaderXForwardedFor, "11.0.0.1"))
+	require.Equal(t, fiber.StatusOK, serve(t, app, &net.TCPAddr{IP: peer.To16(), Port: 1234}, fiber.HeaderXForwardedFor, "11.0.0.1"))
+	other := &net.TCPAddr{IP: net.ParseIP("203.0.113.1"), Port: 1234}
+	require.Equal(t, fiber.StatusForbidden, serve(t, app, other, fiber.HeaderXForwardedFor, "198.51.100.7"))
+
+	// AllowedIPsFunc gets the 16-byte form of an IPv4 peer as IPv4.
+	want := netip.MustParseAddr("198.51.100.1")
+	app = newApp(New(Config{UseRemoteIP: true, AllowedIPsFunc: func(ip netip.Addr) bool { return ip == want }}), appConfig)
+	require.Equal(t, fiber.StatusOK, serve(t, app, &net.TCPAddr{IP: peer.To16(), Port: 1234}))
+}
+
+func Test_IPFilter_UnixSocket(t *testing.T) {
+	t.Parallel()
+	socket := &net.UnixAddr{Name: "/run/app.sock", Net: "unix"}
+	trustSocket := fiber.Config{TrustProxy: true, ProxyHeader: "X-Real-IP", TrustProxyConfig: fiber.TrustProxyConfig{UnixSocket: true}}
+	deny := []string{"192.0.2.0/24"}
+	allow := []string{"10.0.0.0/8"}
+	for _, tc := range []struct {
+		appConfig fiber.Config
+		name      string
+		header    []string
+		config    Config
+		want      int
+	}{
+		{name: "no client address", config: Config{DeniedIPs: deny}, want: fiber.StatusForbidden},
+		{name: "no client address, admitted", config: Config{DeniedIPs: deny, AllowUnixSocket: true}, want: fiber.StatusOK},
+		{name: "allow list, admitted all the same", config: Config{AllowedIPs: allow, AllowUnixSocket: true}, want: fiber.StatusOK},
+		{name: "remote IP", config: Config{UseRemoteIP: true, DeniedIPs: deny}, want: fiber.StatusForbidden},
+		{name: "remote IP, admitted", config: Config{UseRemoteIP: true, DeniedIPs: deny, AllowUnixSocket: true}, want: fiber.StatusOK},
+		{name: "trusted socket names an allowed client", appConfig: trustSocket, config: Config{AllowedIPs: allow}, header: []string{"X-Real-IP", "10.1.2.3"}, want: fiber.StatusOK},
+		{name: "trusted socket names another client", appConfig: trustSocket, config: Config{AllowedIPs: allow, AllowUnixSocket: true}, header: []string{"X-Real-IP", "11.0.0.1"}, want: fiber.StatusForbidden},
+		{name: "trusted socket names no client", appConfig: trustSocket, config: Config{AllowedIPs: allow, AllowUnixSocket: true}, want: fiber.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, tc.want, serve(t, newApp(New(tc.config), tc.appConfig), socket, tc.header...))
+		})
+	}
+}
+
+func Test_IPFilter_Next(t *testing.T) {
+	t.Parallel()
+	app := newApp(New(Config{
+		AllowedIPs: []string{"10.0.0.0/8"},
+		Next:       func(c fiber.Ctx) bool { return c.Get("X-Skip") == "yes" },
+	}), behindProxy)
+	apptest.Expect(t, app, fromClient("11.0.0.1"), fiber.StatusForbidden)
+	skipped := apptest.Req(fiber.MethodGet, "/", apptest.WithHeader(fiber.HeaderXForwardedFor, "11.0.0.1"), apptest.WithHeader("X-Skip", "yes"))
+	apptest.Expect(t, app, skipped, fiber.StatusOK)
+}
+
+func Test_IPFilter_ErrorHandler(t *testing.T) {
+	t.Parallel()
+	t.Run("default answers through the app's ErrorHandler", func(t *testing.T) {
+		t.Parallel()
+		appConfig := behindProxy
+		appConfig.ErrorHandler = func(c fiber.Ctx, err error) error {
+			if fe, ok := errors.AsType[*fiber.Error](err); ok {
+				return c.Status(fe.Code).SendString("app: " + fe.Message)
+			}
+			return c.Status(fiber.StatusInternalServerError).SendString("unexpected error")
+		}
+		app := newApp(New(Config{AllowedIPs: []string{"10.0.0.0/8"}}), appConfig)
+		apptest.ExpectBody(t, app, fromClient("11.0.0.1"), fiber.StatusForbidden, "app: Forbidden")
+	})
+	t.Run("a custom ErrorHandler is told why", func(t *testing.T) {
+		t.Parallel()
+		why := func(c fiber.Ctx, err error) error {
+			switch {
+			case errors.Is(err, ErrForbiddenIP):
+				return c.Status(fiber.StatusForbidden).SendString("forbidden ip")
+			case errors.Is(err, ErrNoClientIP):
+				return c.Status(fiber.StatusForbidden).SendString("no client ip")
+			default:
+				return c.Status(fiber.StatusInternalServerError).SendString("unexpected error")
+			}
+		}
+		config := Config{DeniedIPs: []string{"10.0.0.0/8"}, ErrorHandler: why}
+		apptest.ExpectBody(t, newApp(New(config), behindProxy), fromClient("10.1.2.3"), fiber.StatusForbidden, "forbidden ip")
+		apptest.ExpectBody(t, newApp(New(config), rawChain), fromClient("10.1.2.3, 11.0.0.1"), fiber.StatusForbidden, "no client ip")
+	})
+}
+
+// Test_IPFilter_WarnsOnce runs serially because it captures the package-global logger.
+// conventions:ignore parallel: replaces the package-global logger output and context format
+func Test_IPFilter_WarnsOnce(t *testing.T) {
+	logged := loggertest.CaptureContextLog(t, "")
+	chained := newApp(New(Config{DeniedIPs: []string{"192.0.2.0/24"}}), rawChain)
+	for range 3 {
+		apptest.Expect(t, chained, fromClient("10.1.2.3, 11.0.0.1"), fiber.StatusForbidden)
+	}
+	require.Equal(t, 1, strings.Count(logged.String(), "ipfilter:"))
+	require.Contains(t, logged.String(), "EnableIPValidation")
+	require.NotContains(t, logged.String(), "10.1.2.3", "the client's header is not logged")
+
+	socket := newApp(New(Config{DeniedIPs: []string{"192.0.2.0/24"}}))
+	for range 2 {
+		require.Equal(t, fiber.StatusForbidden, serve(t, socket, &net.UnixAddr{Name: "/run/app.sock", Net: "unix"}))
+	}
+	require.Equal(t, 2, strings.Count(logged.String(), "ipfilter:"), "each middleware warns once")
+	require.Contains(t, logged.String(), "AllowUnixSocket")
+}
+
+func Benchmark_IPFilter(b *testing.B) {
+	prefixes := make([]string, 0, 64)
+	for i := range 64 {
+		prefixes = append(prefixes, fmt.Sprintf("10.%d.0.0/16", i))
+	}
+	for _, bc := range []struct {
+		name   string
+		client string
+		config Config
+	}{
+		{name: "allowed address", config: Config{AllowedIPs: []string{"10.1.2.3"}}, client: "10.1.2.3"},
+		{name: "allowed range", config: Config{AllowedIPs: []string{"10.0.0.0/8"}}, client: "10.1.2.3"},
+		{name: "denied range", config: Config{DeniedIPs: []string{"10.0.0.0/8"}}, client: "10.1.2.3"},
+		{name: "last of 64 ranges", config: Config{AllowedIPs: prefixes}, client: "10.63.2.3"},
+		{name: "IPv6 range", config: Config{AllowedIPs: []string{"2001:db8::/32"}}, client: "2001:db8::1"},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			handler := newApp(New(bc.config), behindProxy).Handler()
+			fctx := &fasthttp.RequestCtx{}
+			fctx.Request.SetRequestURI("/")
+			fctx.Request.Header.Set(fiber.HeaderXForwardedFor, bc.client)
+			b.ReportAllocs()
+			for b.Loop() {
+				handler(fctx)
+			}
+		})
+	}
+}

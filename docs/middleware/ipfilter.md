@@ -1,0 +1,194 @@
+---
+id: ipfilter
+---
+
+# IP Filter
+
+IP filter middleware for [Fiber](https://github.com/gofiber/fiber) that admits or refuses a request by its client IP address, against lists of IP addresses and CIDR prefixes. Use it to keep an admin or metrics route to an office network or a VPN, or to refuse address ranges that abuse an API.
+
+## Signatures
+
+```go
+func New(config ...Config) fiber.Handler
+```
+
+## Examples
+
+Import the middleware package:
+
+```go
+import (
+    "github.com/gofiber/fiber/v3"
+    "github.com/gofiber/fiber/v3/middleware/ipfilter"
+)
+```
+
+Once your Fiber app is initialized, choose one of the following approaches:
+
+### Allow List
+
+```go
+app.Use("/admin", ipfilter.New(ipfilter.Config{
+    AllowedIPs: []string{"10.0.0.0/8", "192.0.2.7", "2001:db8::/32"},
+}))
+
+// 10.1.2.3    → next handler
+// 203.0.113.9 → 403 Forbidden
+```
+
+### Deny List
+
+```go
+app.Use(ipfilter.New(ipfilter.Config{
+    DeniedIPs: []string{"198.51.100.0/24"},
+}))
+
+// 198.51.100.4 → 403 Forbidden
+// 203.0.113.9  → next handler
+```
+
+### Both Lists
+
+A denied address is refused even when an allowed entry covers it too:
+
+```go
+app.Use(ipfilter.New(ipfilter.Config{
+    AllowedIPs: []string{"10.0.0.0/8"},
+    DeniedIPs:  []string{"10.0.13.0/24"},
+}))
+
+// 10.0.1.2  → next handler
+// 10.0.13.2 → 403 Forbidden, denied
+// 11.0.0.1  → 403 Forbidden, not allowed
+```
+
+### Dynamic Decisions
+
+`AllowedIPsFunc` decides for an address that no `AllowedIPs` or `DeniedIPs` entry matches, so the static lists stay first:
+
+```go
+app.Use(ipfilter.New(ipfilter.Config{
+    AllowedIPs: []string{"10.0.0.0/8"},
+    AllowedIPsFunc: func(ip netip.Addr) bool {
+        return isCustomerNetwork(ip) // look the address up in your own data
+    },
+}))
+```
+
+The function receives the client address as a `netip.Addr`, with an IPv4-mapped IPv6 address read as IPv4. Many requests call it at once, so it must be safe for concurrent use.
+
+### Behind a Reverse Proxy
+
+The middleware judges `c.IP()`, so it follows the app's proxy settings. Behind a proxy that appends the client to `X-Forwarded-For`, trust the proxy and enable `EnableIPValidation`, so that `c.IP()` is the client rather than the whole chain:
+
+```go
+app := fiber.New(fiber.Config{
+    TrustProxy:         true,
+    TrustProxyConfig:   fiber.TrustProxyConfig{Proxies: []string{"10.0.0.1"}},
+    ProxyHeader:        fiber.HeaderXForwardedFor,
+    EnableIPValidation: true,
+})
+
+app.Use(ipfilter.New(ipfilter.Config{
+    AllowedIPs: []string{"203.0.113.0/24"},
+}))
+```
+
+See [Client Address](#client-address) for the setups in which a client can still choose the address it is judged by.
+
+### Judging the Connecting Peer
+
+`UseRemoteIP` judges the address of the peer that opened the connection and ignores `ProxyHeader`. Behind a proxy that peer is the proxy, which suits a route that only your own load balancer or another service may call:
+
+```go
+app.Use("/internal", ipfilter.New(ipfilter.Config{
+    UseRemoteIP: true,
+    AllowedIPs:  []string{"10.20.0.0/16"},
+}))
+```
+
+### Skipping Routes
+
+Use `Next` to bypass the filter for some requests:
+
+```go
+app.Use(ipfilter.New(ipfilter.Config{
+    AllowedIPs: []string{"10.0.0.0/8"},
+    Next: func(c fiber.Ctx) bool {
+        return c.Path() == "/healthz"
+    },
+}))
+```
+
+### Custom Error Response
+
+By default a refused request is answered with `fiber.ErrForbidden`, which the app's `ErrorHandler` writes, so an app that answers errors as JSON or problem details answers this one the same way. Set `ErrorHandler` to answer it yourself. It receives `ErrForbiddenIP` for an address that is denied or not allowed, and `ErrNoClientIP` for a request that names no single client address:
+
+```go
+app.Use(ipfilter.New(ipfilter.Config{
+    AllowedIPs: []string{"10.0.0.0/8"},
+    ErrorHandler: func(c fiber.Ctx, err error) error {
+        if errors.Is(err, ipfilter.ErrNoClientIP) {
+            return c.Status(fiber.StatusForbidden).SendString("Your address could not be determined")
+        }
+        return c.Status(fiber.StatusForbidden).SendString("Access from your address is not allowed")
+    },
+}))
+```
+
+## Config
+
+| Property        | Type                      | Description                                                                                                                              | Default                  |
+|:----------------|:--------------------------|:-----------------------------------------------------------------------------------------------------------------------------------------|:-------------------------|
+| Next            | `func(fiber.Ctx) bool`    | Defines a function to skip this middleware when returned true.                                                                           | `nil`                    |
+| AllowedIPs      | `[]string`                | IP addresses and CIDR prefixes that are admitted. When not empty, an address that matches no entry and that `AllowedIPsFunc` does not admit is refused. | `nil`                    |
+| DeniedIPs       | `[]string`                | IP addresses and CIDR prefixes that are refused, even when `AllowedIPs` or `AllowedIPsFunc` would admit them.                             | `nil`                    |
+| AllowedIPsFunc  | `func(netip.Addr) bool`   | Decides for an address that no `AllowedIPs` or `DeniedIPs` entry matches: `true` admits the request.                                     | `nil`                    |
+| ErrorHandler    | `fiber.ErrorHandler`      | Answers a refused request. Receives `ErrForbiddenIP` or `ErrNoClientIP`.                                                                 | returns `fiber.ErrForbidden` |
+| UseRemoteIP     | `bool`                    | Judges the address of the peer that opened the connection instead of `c.IP()`.                                                          | `false`                  |
+| AllowUnixSocket | `bool`                    | Admits a request that arrived over a Unix domain socket and names no client address.                                                    | `false`                  |
+
+At least one of `AllowedIPs`, `DeniedIPs` and `AllowedIPsFunc` must be set: `New` panics otherwise.
+
+## Default Config
+
+```go
+var ConfigDefault = Config{}
+```
+
+There is no useful default: set at least `AllowedIPs`, `DeniedIPs` or `AllowedIPsFunc`.
+
+## Matching Order
+
+1. An address that a `DeniedIPs` entry covers is refused.
+2. An address that an `AllowedIPs` entry covers is admitted.
+3. `AllowedIPsFunc`, when set, decides.
+4. Any other address is refused when `AllowedIPs` is not empty, and admitted when only `DeniedIPs` is set.
+
+## Entries
+
+An entry is an IPv4 or IPv6 address (`192.0.2.7`, `2001:db8::1`) or a CIDR prefix (`10.0.0.0/8`, `2001:db8::/32`). An IPv4-mapped entry is read as the IPv4 address or prefix it carries: `::ffff:10.0.0.5` is `10.0.0.5` and `::ffff:10.0.0.0/104` is `10.0.0.0/8`. Entries are read once, by `New`, which panics on an entry that would match addresses other than the ones written:
+
+- an entry that does not parse, such as `10.0.0.0/33`, `localhost` or one with spaces around it;
+- a prefix with host bits set: `192.168.1.10/24` panics with a message naming `192.168.1.0/24` for the network and `192.168.1.10` for the one address;
+- an address with an IPv6 zone, such as `fe80::1%eth0`;
+- an IPv4-mapped prefix shorter than `/96`, which covers more than IPv4 addresses.
+
+## Client Address
+
+By default the middleware judges `c.IP()`, which follows `TrustProxy`, `TrustProxyConfig`, `ProxyHeader` and `EnableIPValidation` (see [Reverse Proxy](../guide/reverse-proxy.md)). An IPv4-mapped IPv6 client address is judged as the IPv4 address it carries.
+
+A request whose client address cannot be judged is refused with `ErrNoClientIP`, whatever the lists say, and the first such refusal of each middleware logs a warning that names the setting to fix. That covers:
+
+- a `c.IP()` that is not one IP address, such as the whole `X-Forwarded-For` chain that `c.IP()` returns while `EnableIPValidation` is off;
+- an empty `c.IP()`, from a trusted proxy that sent no `ProxyHeader`;
+- an IPv6 address with a zone;
+- a request that arrived over a Unix domain socket and names no client address, which fasthttp reports as `0.0.0.0`. Trust the socket with `TrustProxyConfig.UnixSocket` and set `ProxyHeader` to judge the client a proxy on the socket names, or set `AllowUnixSocket` to admit such requests.
+
+The middleware can only judge the address the app trusts. With only `UnixSocket` trusted, `c.IP()` is the leftmost `X-Forwarded-For` entry, which the client writes unless the proxy overwrites the header, and with `Private`, `Loopback` or `LinkLocal` trusted, a client in those ranges can supply its own entry. List your proxies in `TrustProxyConfig.Proxies` and have the proxy set or overwrite the header.
+
+In tests, [`app.Test`](../api/app.md#test) connects from `0.0.0.0` over TCP, which is judged like any address: a route behind an allow list answers `403 Forbidden` there unless the list names `0.0.0.0`, or the app trusts the in-memory peer (`TrustProxyConfig{Proxies: []string{"0.0.0.0"}}`) and the test sends the client in `X-Forwarded-For`.
+
+## OpenAPI
+
+The [OpenAPI](./openapi.md) middleware recognizes this middleware among a route's handlers and documents a `403 Forbidden` response for the route.

@@ -51,6 +51,7 @@ The changes in Fiber `v3` fall into these areas:
   - [Favicon](#favicon)
   - [Filesystem](#filesystem)
   - [Healthcheck](#healthcheck)
+  - [IPFilter](#ipfilter)
   - [KeyAuth](#keyauth)
   - [Logger](#logger)
   - [Monitor](#monitor)
@@ -2067,6 +2068,18 @@ IPv6 hosts are compared in their RFC 5952 Section 4 form, in requests and in `Al
 
 An `AllowedHosts` entry no request could match now panics in `New()` instead of loading as a rule that never matches: a URL (`http://localhost:3000`), a `%` such as a zoned `[fe80::1%25eth0]`, a port that is not numeric, brackets around anything but an IPv6 address, another colon that is not part of an IPv6 address, and a `*.` entry holding an IP address (`*.127.0.0.1`). Write an entry as `host`, `host:port` or `[IPv6]:port`. See [Host Normalization](./middleware/hostauthorization.md#host-normalization).
 
+### IPFilter
+
+The new IPFilter middleware admits or refuses a request by its client IP address, against lists of IP addresses and CIDR prefixes. A `DeniedIPs` entry refuses the request, then an `AllowedIPs` entry admits it, then `AllowedIPsFunc` decides, and a non-empty `AllowedIPs` refuses any other address. It judges `c.IP()`, so it follows the app's proxy settings, or the connecting peer with `UseRemoteIP`. A request whose client address cannot be judged is refused, such as one whose `c.IP()` is the whole `X-Forwarded-For` chain because `EnableIPValidation` is off.
+
+```go
+app.Use("/admin", ipfilter.New(ipfilter.Config{
+    AllowedIPs: []string{"10.0.0.0/8", "2001:db8::/32"},
+}))
+```
+
+See [IP Filter](./middleware/ipfilter.md).
+
 ### KeyAuth
 
 The keyauth middleware was updated to introduce a configurable `Realm` field for the `WWW-Authenticate` header.
@@ -2330,7 +2343,7 @@ Fiber v3 introduces an `openapi` middleware that inspects registered routes and 
 - **Operations**: `OperationID`, `Callback` and `OperationServer` set an operation's id, callbacks and servers directly.
 - **Documentation pages**: `DisableUI` serves only the document, and `OAuth2RedirectPath` serves the redirect page Swagger UI needs for the OAuth2 authorization code flow.
 - **OpenAPI 3.2**: routes of custom HTTP methods (and `CONNECT`) are written as `additionalOperations`, `RouteMediaType.ItemSchema` documents the items of a stream as `itemSchema`, and `Tag` has `Summary`, `Parent` and `Kind`.
-- **Middleware**: `timeout`, `idempotency`, `responsetime`, `cors`, `compress`, `recover`, `session`, `healthcheck` and `earlydata` are recognized next to the authentication, CSRF, request ID, limiter, ETag and cache middleware; `Config.Middleware` describes your own, `InferMiddleware` opts a route out and `KeyAuthLookup` documents a `keyauth` that reads its key from a header, a query parameter or a cookie. The conditional `required_*` validate rules become `if`/`then` schemas in 3.1+ documents.
+- **Middleware**: `timeout`, `idempotency`, `responsetime`, `cors`, `compress`, `recover`, `session`, `healthcheck`, `earlydata` and `ipfilter` are recognized next to the authentication, CSRF, request ID, limiter, ETag and cache middleware; `Config.Middleware` describes your own, `InferMiddleware` opts a route out and `KeyAuthLookup` documents a `keyauth` that reads its key from a header, a query parameter or a cookie. The conditional `required_*` validate rules become `if`/`then` schemas in 3.1+ documents.
 - **Security**: `Security()` with no argument documents a route that needs no authentication (`security: []`) and, like any explicit `Security(...)`, stops authentication being inferred for it.
 - **Media types**: a route's `Consumes` now decides the media type of a body declared without one, and `Config.DisableDefaultMediaTypes` turns off the default media types.
 - **Route metadata**: through `openapi.Doc`, routes may attach descriptions, parameters, request bodies, and custom responses, alongside request/response media types. New helpers allow parameters, request bodies, and responses to include schema references and examples (including `$ref` targets under `components/schemas`). Path parameters are typed from the route pattern's constraints (`:id<int>` becomes `{"type": "integer"}`), and a parameter may be described by media type through `RouteParameter.Content` instead of by schema.
