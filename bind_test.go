@@ -2117,6 +2117,253 @@ func Test_Bind_All_Query_Precedence(t *testing.T) {
 	require.Equal(t, 5, d.ID)
 }
 
+func Test_Bind_All_EmbeddedAndNestedStructs(t *testing.T) {
+	t.Parallel()
+	t.Run("embedded struct across sources", func(t *testing.T) {
+		t.Parallel()
+		type Auth struct {
+			Token string `header:"X-Token"`
+			ID    int    `uri:"id"`
+		}
+		type Req struct {
+			Name string `json:"name"`
+			Auth
+			Page int `query:"page"`
+		}
+
+		app := New()
+		app.Post("/users/:id", func(c Ctx) error {
+			req := new(Req)
+			require.NoError(t, c.Bind().All(req))
+			require.Equal(t, 42, req.ID)
+			require.Equal(t, "secret", req.Token)
+			require.Equal(t, "alice", req.Name)
+			require.Equal(t, 3, req.Page)
+			return nil
+		})
+
+		req := httptest.NewRequest(MethodPost, "/users/42?page=3", strings.NewReader(`{"name":"alice"}`))
+		req.Header.Set(HeaderContentType, MIMEApplicationJSON)
+		req.Header.Set("X-Token", "secret")
+		apptest.Expect(t, app, req, StatusOK)
+	})
+
+	t.Run("embedded struct precedence", func(t *testing.T) {
+		t.Parallel()
+		type Base struct {
+			Name string `json:"name" query:"name"`
+			ID   int    `uri:"id" json:"id" query:"id"`
+		}
+		type Req struct {
+			Base
+		}
+
+		app := New()
+		app.Post("/users/:id", func(c Ctx) error {
+			req := new(Req)
+			require.NoError(t, c.Bind().All(req))
+			require.Equal(t, 111, req.ID)
+			require.Equal(t, "from_json", req.Name)
+			return nil
+		})
+
+		req := httptest.NewRequest(MethodPost, "/users/111?id=888&name=from_query", strings.NewReader(`{"id":999,"name":"from_json"}`))
+		req.Header.Set(HeaderContentType, MIMEApplicationJSON)
+		apptest.Expect(t, app, req, StatusOK)
+	})
+
+	t.Run("embedded pointer struct across sources", func(t *testing.T) {
+		t.Parallel()
+		type Common struct {
+			Token string `header:"X-Token"`
+			Name  string `json:"name"`
+			Page  int    `query:"page"`
+			ID    int    `uri:"id"`
+		}
+		type Req struct {
+			*Common
+		}
+
+		app := New()
+		app.Post("/users/:id", func(c Ctx) error {
+			req := new(Req)
+			require.NoError(t, c.Bind().All(req))
+			require.NotNil(t, req.Common)
+			require.Equal(t, 42, req.ID)
+			require.Equal(t, "bob", req.Name)
+			require.Equal(t, 2, req.Page)
+			require.Equal(t, "tok", req.Token)
+			return nil
+		})
+		app.Post("/users", func(c Ctx) error {
+			req := new(Req)
+			require.NoError(t, c.Bind().All(req))
+			require.NotNil(t, req.Common)
+			require.Zero(t, req.ID)
+			require.Equal(t, "bob", req.Name)
+			require.Equal(t, 2, req.Page)
+			return nil
+		})
+
+		req1 := httptest.NewRequest(MethodPost, "/users/42?page=2", strings.NewReader(`{"name":"bob"}`))
+		req1.Header.Set(HeaderContentType, MIMEApplicationJSON)
+		req1.Header.Set("X-Token", "tok")
+		apptest.Expect(t, app, req1, StatusOK)
+
+		req2 := httptest.NewRequest(MethodPost, "/users?page=2", strings.NewReader(`{"name":"bob"}`))
+		req2.Header.Set(HeaderContentType, MIMEApplicationJSON)
+		apptest.Expect(t, app, req2, StatusOK)
+	})
+
+	t.Run("unexported embedded struct across sources", func(t *testing.T) {
+		t.Parallel()
+		type hidden struct {
+			Token string `header:"X-Token"`
+			ID    int    `uri:"id"`
+		}
+		type Req struct {
+			Name string `json:"name"`
+			hidden
+		}
+
+		app := New()
+		app.Post("/users/:id", func(c Ctx) error {
+			req := new(Req)
+			require.NoError(t, c.Bind().All(req))
+			require.Equal(t, 7, req.ID)
+			require.Equal(t, "tok", req.Token)
+			require.Equal(t, "carol", req.Name)
+			return nil
+		})
+
+		req := httptest.NewRequest(MethodPost, "/users/7", strings.NewReader(`{"name":"carol"}`))
+		req.Header.Set(HeaderContentType, MIMEApplicationJSON)
+		req.Header.Set("X-Token", "tok")
+		apptest.Expect(t, app, req, StatusOK)
+	})
+
+	t.Run("named nested struct is kept whole", func(t *testing.T) {
+		t.Parallel()
+		type Meta struct {
+			Source string `json:"source"`
+			Trace  string `query:"trace"`
+		}
+		type Note struct {
+			String string
+			Valid  bool
+		}
+		type Req struct {
+			PtrMeta *Meta `json:"ptr_meta" query:"ptr_meta"`
+			Meta    Meta  `json:"meta" query:"meta"`
+			Note    Note  `json:"note" query:"note"`
+		}
+
+		c := apptest.Ctx(t, New())
+		(&RequestConfig{
+			ContentType: MIMEApplicationJSON,
+			Body:        []byte(`{"meta":{"source":"web"},"ptr_meta":{"source":"app"},"note":{"String":"","Valid":true}}`),
+			Query:       "meta.trace=t1&ptr_meta.trace=t2&note.String=x",
+		}).ApplyTo(c)
+
+		req := new(Req)
+		require.NoError(t, c.Bind().All(req))
+		require.Equal(t, Meta{Source: "web"}, req.Meta)
+		require.Equal(t, &Meta{Source: "app"}, req.PtrMeta)
+		require.Equal(t, Note{Valid: true}, req.Note)
+	})
+
+	t.Run("embedded struct named by a tag is kept whole", func(t *testing.T) {
+		t.Parallel()
+		type Meta struct {
+			Source string `json:"source"`
+			Trace  string `query:"trace"`
+		}
+		type Note struct {
+			String string
+			Valid  bool
+		}
+		type Req struct {
+			Meta `json:"meta" query:"meta"`
+			Note `json:"note" query:"note"`
+		}
+
+		c := apptest.Ctx(t, New())
+		(&RequestConfig{
+			ContentType: MIMEApplicationJSON,
+			Body:        []byte(`{"meta":{"source":"web"},"note":{"String":"","Valid":true}}`),
+			Query:       "meta.trace=t1&note.String=x",
+		}).ApplyTo(c)
+
+		req := new(Req)
+		require.NoError(t, c.Bind().All(req))
+		require.Equal(t, Meta{Source: "web"}, req.Meta)
+		require.Equal(t, Note{Valid: true}, req.Note)
+	})
+
+	t.Run("embedded struct set before the call", func(t *testing.T) {
+		t.Parallel()
+		type Base struct {
+			Token string `header:"X-Token"`
+			Name  string `json:"name"`
+		}
+		type Common struct {
+			Lang string `json:"lang"`
+			Page int    `query:"page"`
+		}
+		type Req struct {
+			*Common
+			Base
+		}
+
+		c := apptest.Ctx(t, New())
+		(&RequestConfig{
+			ContentType: MIMEApplicationJSON,
+			Body:        []byte(`{"name":"body","lang":"de"}`),
+			Query:       "page=2",
+			Headers:     map[string]string{"X-Token": "tok"},
+		}).ApplyTo(c)
+
+		common := &Common{Page: 1}
+		req := &Req{Common: common, Base: Base{Name: "preset"}}
+		require.NoError(t, c.Bind().All(req))
+		require.Equal(t, Base{Token: "tok", Name: "preset"}, req.Base)
+		require.Same(t, common, req.Common)
+		require.Equal(t, Common{Lang: "de", Page: 1}, *common)
+	})
+}
+
+func Test_isPromoted(t *testing.T) {
+	t.Parallel()
+	type Embedded struct{ Name string }
+	embed := func(tag string) reflect.Type {
+		return reflect.StructOf([]reflect.StructField{
+			{Name: "Embedded", Type: reflect.TypeFor[Embedded](), Tag: reflect.StructTag(tag), Anonymous: true},
+		})
+	}
+
+	for tag, want := range map[string]bool{
+		``:                    true,
+		`json:",omitempty"`:   true,
+		`json:"-"`:            true,
+		`validate:"required"`: true,
+		`json:"-,"`:           false,
+		`uri:"e"`:             false,
+		`json:"e"`:            false,
+		`xml:"e"`:             false,
+		`cbor:"e"`:            false,
+		`msgpack:"e"`:         false,
+		`form:"e"`:            false,
+		`query:"e"`:           false,
+		`header:"e"`:          false,
+		`cookie:"e"`:          false,
+	} {
+		require.Equal(t, want, isPromoted(embed(tag), 0), tag)
+	}
+
+	named := reflect.StructOf([]reflect.StructField{{Name: "Meta", Type: reflect.TypeFor[Embedded]()}})
+	require.False(t, isPromoted(named, 0))
+}
+
 func Test_Bind_All_StructValidator(t *testing.T) {
 	t.Parallel()
 	app := New(Config{StructValidator: &structValidator{}})

@@ -702,7 +702,45 @@ func mergeStruct(dst, src reflect.Value) {
 		if dstField.IsZero() {
 			if dstField.CanSet() && srcField.IsValid() {
 				dstField.Set(srcField)
+				continue
+			}
+		}
+
+		// Promoted fields merge one by one, like the struct's own fields.
+		switch dstField.Kind() {
+		case reflect.Struct:
+			if !srcField.IsZero() && isPromoted(dst.Type(), i) {
+				mergeStruct(dstField, srcField)
+			}
+		case reflect.Pointer:
+			if !dstField.IsNil() && !srcField.IsNil() && dstField.Elem().Kind() == reflect.Struct && isPromoted(dst.Type(), i) {
+				mergeStruct(dstField.Elem(), srcField.Elem())
+			}
+		default:
+		}
+	}
+}
+
+// bindNameTags are the tags in which a source can give an embedded struct a name of its own.
+var bindNameTags = [...]string{"uri", "json", "xml", "cbor", "msgpack", "form", "query", "header", "cookie"}
+
+// isPromoted reports whether the sources promote the fields of field i of t: a name in a bind tag, such as
+// `json:"meta"`, makes an embedded struct a nested one for the decoders.
+func isPromoted(t reflect.Type, i int) bool {
+	sf := t.Field(i)
+	if !sf.Anonymous {
+		return false
+	}
+	if sf.Tag == "" {
+		return true
+	}
+	for _, key := range bindNameTags {
+		// A bare "-" drops the field, but "-," names it "-".
+		if value := sf.Tag.Get(key); value != "-" {
+			if name, _, _ := strings.Cut(value, ","); name != "" {
+				return false
 			}
 		}
 	}
+	return true
 }
