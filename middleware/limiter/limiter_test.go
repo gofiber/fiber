@@ -1061,6 +1061,13 @@ func Test_Limiter_Sliding_CustomRefusalRetryAfter(t *testing.T) {
 				c.Set(fiber.HeaderRetryAfter, "99")
 				return c.Status(fiber.StatusTooManyRequests).SendString("refused")
 			}},
+		// A header the handler wrote itself is kept even when it equals the wait
+		// it was told, which the correction would otherwise shorten to 15.
+		{name: "SkipFailedRequests, handler header equal to told wait kept", skipFailed: true, fillStatus: fiber.StatusOK, status: fiber.StatusTooManyRequests, want: 17 * time.Second,
+			limitReached: func(c fiber.Ctx) error {
+				c.Set(fiber.HeaderRetryAfter, "17")
+				return c.Status(fiber.StatusTooManyRequests).SendString("refused")
+			}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -1078,6 +1085,32 @@ func Test_Limiter_Sliding_CustomRefusalRetryAfter(t *testing.T) {
 			require.Equal(t, tc.want, limiterTestRetryAfter(t, resp))
 		})
 	}
+}
+
+// A refusal timeout.New gave up on is answered by the timeout response, so the sliding
+// window's Retry-After correction must not write to the abandoned handler's response.
+func Test_Limiter_Sliding_CustomRefusalRetryAfter_TimedOut(t *testing.T) {
+	t.Parallel()
+	clock := clocktest.NewClock(time.Unix(1_700_000_000, 0))
+	app := fiber.New()
+	app.Use(New(Config{
+		Max: 2, Expiration: 10 * time.Second, LimiterMiddleware: SlidingWindow{}, clock: clock.Now,
+		SkipFailedRequests: true,
+		LimitReached: func(c fiber.Ctx) error {
+			c.RequestCtx().TimeoutErrorWithCode("upstream too slow", fiber.StatusServiceUnavailable)
+			c.Abandon()
+			return c.SendStatus(fiber.StatusTooManyRequests)
+		},
+	}))
+	app.Get("/", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
+	apptest.Expect(t, app, "/", fiber.StatusOK)
+	apptest.Expect(t, app, "/", fiber.StatusOK)
+	fctx := limiterTestRequestCtx()
+	app.Handler()(fctx)
+	require.NotNil(t, fctx.LastTimeoutErrorResponse())
+	// The wait told was 17 and a skipped refusal would correct it to 15; neither
+	// correction nor normalization touches the abandoned response.
+	require.Equal(t, "017", string(fctx.Response.Header.Peek(fiber.HeaderRetryAfter)))
 }
 
 func Test_Limiter_Sliding_Window_SkipFailedRequests_DecrementsPreviousWindow(t *testing.T) {
@@ -1461,9 +1494,9 @@ func Test_Limiter_SkipSuccessfulRequests_CustomRefusalKeepsSlot(t *testing.T) {
 			})
 			app.Get("/bad", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusBadRequest) })
 			waitA := limiterTestAsync(t, app, apptest.Req(fiber.MethodGet, "/slow"))
-			<-slowIn
+			apptest.Recv(t, slowIn, 5*time.Second, "the slow request never started")
 			waitB := limiterTestAsync(t, app, apptest.Req(fiber.MethodGet, "/x"))
-			<-inLR
+			apptest.Recv(t, inLR, 5*time.Second, "the refused request never reached LimitReached")
 			close(releaseSlow)
 			require.Equal(t, fiber.StatusOK, waitA().StatusCode)
 			apptest.Expect(t, app, "/bad", fiber.StatusForbidden)
