@@ -4,8 +4,10 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gofiber/fiber/v3/internal/apptest"
@@ -135,10 +137,11 @@ func Test_NewFastHTTPHandler_HijackedHandlerPanics(t *testing.T) {
 		"fasthttpadaptor logged the panic through the RequestCtx the hold no longer kept")
 }
 
-// Test_NewFastHTTPHandler_FlushedThenHijackedHandlerPanics pins that a handler that flushed before it hijacked the
-// connection has its stream cut when it panics, as one that only flushed has. fasthttpadaptor streams its response from
-// the flush on, and reads the RequestCtx for the panic only while the server has not closed that stream.
-func Test_NewFastHTTPHandler_FlushedThenHijackedHandlerPanics(t *testing.T) {
+// Test_NewFastHTTPHandler_FlushedHandlerCannotHijack pins that a handler that flushed is refused the connection, with
+// http.ErrNotSupported, as fasthttpadaptor's writer refuses it once the server took the response stream over, and has
+// its stream cut when it panics after, as one that only flushed has: fasthttpadaptor reads the RequestCtx for the panic
+// only while the server has not closed that stream.
+func Test_NewFastHTTPHandler_FlushedHandlerCannotHijack(t *testing.T) {
 	t.Parallel()
 	server, client := net.Pipe()
 	t.Cleanup(func() { require.NoError(t, client.Close()) })
@@ -147,7 +150,7 @@ func Test_NewFastHTTPHandler_FlushedThenHijackedHandlerPanics(t *testing.T) {
 	ctx.Request.SetRequestURI("/")
 	ctx.Request.Header.SetHost("example.com")
 
-	hijacked := make(chan error, 1)
+	hijack := make(chan error, 1)
 	NewFastHTTPHandler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, err := w.Write([]byte("first"))
 		rc := http.NewResponseController(w)
@@ -157,13 +160,164 @@ func Test_NewFastHTTPHandler_FlushedThenHijackedHandlerPanics(t *testing.T) {
 		if err == nil {
 			_, _, err = rc.Hijack()
 		}
-		hijacked <- err
-		panic("after the flush and the hijack")
+		hijack <- err
+		panic("after the flush and the refused hijack")
 	}))(ctx)
 	require.True(t, ctx.Response.IsBodyStream())
-	require.NoError(t, apptest.Recv(t, hijacked, 10*time.Second, "the handler did not flush and hijack"))
+	require.ErrorIs(t, apptest.Recv(t, hijack, 10*time.Second, "the handler did not flush"), http.ErrNotSupported)
+	require.False(t, ctx.Hijacked())
 
 	body, err := io.ReadAll(ctx.Response.BodyStream())
 	require.ErrorIs(t, err, io.ErrUnexpectedEOF, "the stream ended as a whole response")
 	require.Equal(t, "first", string(body))
+}
+
+// Test_NewFastHTTPHandler_HoldsAcrossHijack pins that the reset of a request whose handler hijacked the connection
+// still waits for every handler of the request, although fasthttpadaptor takes the hold off the RequestCtx with the
+// connection, and that the hold, which fasthttpadaptor closes once the handler returned, leaves the next response
+// alone.
+func Test_NewFastHTTPHandler_HoldsAcrossHijack(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name           string
+		previousStream bool
+	}{
+		{"plain", false},
+		{"after another handler flushed", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				ctx := newCtx()
+				server, client := net.Pipe()
+				defer client.Close() //nolint:errcheck // the handler closes the other end
+				ctx.Init2(server, nil, false)
+				release := make(chan struct{})
+				if tc.previousStream {
+					started := make(chan struct{}, 1)
+					NewFastHTTPHandler(streaming(started, release))(ctx)
+					<-started
+				}
+				NewFastHTTPHandler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					conn, _, err := http.NewResponseController(w).Hijack()
+					if err == nil {
+						err = conn.Close()
+					}
+					if err != nil {
+						t.Error(err)
+					}
+					<-release
+				}))(ctx)
+				synctest.Wait()
+				require.True(t, ctx.Hijacked())
+				require.True(t, Pending(ctx), "the hijack let go of the hold")
+				require.False(t, ctx.Response.IsBodyStream())
+
+				ctx.Response.SetBodyStream(strings.NewReader("second"), 6)
+				requireResetWaits(t, ctx, release)
+				synctest.Wait()
+				require.False(t, Pending(ctx))
+				require.True(t, ctx.Response.IsBodyStream())
+			})
+		})
+	}
+}
+
+// Test_NewFastHTTPHandler_JoinsHoldAfterHijack pins that a handler adapted after another one hijacked joins the hold
+// the reset waits for, while fasthttpadaptor still waits on that hold on the hijacking handler's goroutine (run with
+// -race: a WaitGroup there was reused while its Wait had not returned).
+func Test_NewFastHTTPHandler_JoinsHoldAfterHijack(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		ctx := newCtx()
+		server, client := net.Pipe()
+		defer client.Close() //nolint:errcheck // the handler closes the other end
+		ctx.Init2(server, nil, false)
+		started, releaseFirst := make(chan struct{}, 1), make(chan struct{})
+		NewFastHTTPHandler(streaming(started, releaseFirst))(ctx)
+		<-started
+		NewFastHTTPHandler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			conn, _, err := http.NewResponseController(w).Hijack()
+			if err == nil {
+				err = conn.Close()
+			}
+			if err != nil {
+				t.Error(err)
+			}
+		}))(ctx)
+		synctest.Wait() // the hijacking handler's goroutine now waits on the hold for the first one
+		close(releaseFirst)
+
+		releaseLast := make(chan struct{})
+		NewFastHTTPHandler(streaming(started, releaseLast))(ctx)
+		<-started
+		require.True(t, Pending(ctx))
+		requireResetWaits(t, ctx, releaseLast)
+		synctest.Wait()
+		require.False(t, Pending(ctx))
+	})
+}
+
+// Test_NewFastHTTPHandler_HijackThenReturn pins that a handler that returns right after it hijacked leaves the
+// response alone: the adaptor closes the hold on its goroutine once the handler returned, when the reset of the
+// RequestCtx and the stream of the next request may be under way (run with -race).
+func Test_NewFastHTTPHandler_HijackThenReturn(t *testing.T) {
+	t.Parallel()
+	h := NewFastHTTPHandler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		conn, _, err := http.NewResponseController(w).Hijack()
+		if err == nil {
+			err = conn.Close()
+		}
+		if err != nil {
+			t.Error(err)
+		}
+	}))
+	for range 500 {
+		ctx := newCtx()
+		server, client := net.Pipe()
+		ctx.Init2(server, nil, false)
+		h(ctx)
+		ctx.ResetUserValues()
+		ctx.Response.SetBodyStream(strings.NewReader("second"), 6)
+		require.NoError(t, client.Close())
+	}
+}
+
+// Test_NewFastHTTPHandler_HoldsAcrossHijackAfterFlush pins that a hijack fasthttpadaptor refuses after a flush leaves
+// the hold of the handler that streams on the request, whether it is tried at once or once the adaptor returned.
+func Test_NewFastHTTPHandler_HoldsAcrossHijackAfterFlush(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		wait bool
+	}{
+		{"immediately", false},
+		{"after the adaptor returned", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := newCtx()
+			hijack, release := make(chan struct{}), make(chan struct{})
+			result := make(chan error, 1)
+			NewFastHTTPHandler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				rc := http.NewResponseController(w)
+				if err := rc.Flush(); err != nil {
+					result <- err
+					return
+				}
+				if tc.wait {
+					<-hijack
+				}
+				_, _, err := rc.Hijack()
+				result <- err
+				<-release
+			}))(ctx)
+			close(hijack)
+			require.ErrorIs(t, apptest.Recv(t, result, 10*time.Second, "handler did not hijack"), http.ErrNotSupported)
+			require.False(t, ctx.Hijacked())
+			require.True(t, Pending(ctx))
+			requireResetWaits(t, ctx, release)
+			require.False(t, Pending(ctx))
+		})
+	}
 }
