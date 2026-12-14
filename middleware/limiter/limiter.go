@@ -120,17 +120,22 @@ func (cfg *Config) reject(c fiber.Ctx, retryAfter uint64) error {
 	// A LimitReached that only writes a body, as c.SendFile does, would otherwise answer 200.
 	c.Status(fiber.StatusTooManyRequests)
 	if !cfg.DisableHeaders {
-		if _, ok := c.(*fiber.DefaultCtx); ok {
-			// Retry-After is already canonical, so SetCanonical stores the line
-			// c.Set would, copying the value out of the stack buffer.
-			var buf [20]byte
-			c.Response().Header.SetCanonical(utils.UnsafeBytes(fiber.HeaderRetryAfter), utils.AppendUint(buf[:0], retryAfter))
-		} else {
-			// Custom Set implementations may rewrite, suppress or retain the value.
-			c.Set(fiber.HeaderRetryAfter, utils.FormatUint(retryAfter))
-		}
+		cfg.setRetryAfter(c, retryAfter)
 	}
 	return cfg.LimitReached(c)
+}
+
+// setRetryAfter writes the Retry-After header, replacing any value already there.
+func (cfg *Config) setRetryAfter(c fiber.Ctx, retryAfter uint64) {
+	if _, ok := c.(*fiber.DefaultCtx); ok {
+		// Retry-After is already canonical, so SetCanonical stores the line
+		// c.Set would, copying the value out of the stack buffer.
+		var buf [20]byte
+		c.Response().Header.SetCanonical(utils.UnsafeBytes(fiber.HeaderRetryAfter), utils.AppendUint(buf[:0], retryAfter))
+	} else {
+		// Custom Set implementations may rewrite, suppress or retain the value.
+		c.Set(fiber.HeaderRetryAfter, utils.FormatUint(retryAfter))
+	}
 }
 
 // setRateLimitHeaders clamps remaining: blocked requests keep their hit, so it can go negative.
