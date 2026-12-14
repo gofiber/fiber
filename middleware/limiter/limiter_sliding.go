@@ -126,23 +126,21 @@ func (SlidingWindow) New(cfg *Config) fiber.Handler {
 				key = utils.CopyString(key)
 			}
 			// The header correction below must not overwrite a Retry-After
-			// LimitReached wrote itself, not even one equal to the wait it was
-			// told, which a value comparison cannot tell from our own write.
-			// So when a correction may follow, our write carries a leading
-			// zero: the same delay-seconds, in a form only we produce. It is
-			// normalized back below when the refusal counts after all.
+			// LimitReached wrote itself, not even one equal to the wait it
+			// would have been told, which no value comparison can tell from
+			// our own write. So when a correction may follow, the header is
+			// left absent while LimitReached runs and written afterwards:
+			// present then means the handler wrote it, absent means ours
+			// to write, with the wait of the state the refusal leaves.
 			correctable := giveBack && !cfg.DisableHeaders && skippedRetryAfter != retryAfter
-			marked := ""
 			if correctable {
-				marked = "0" + utils.FormatUint(retryAfter)
-				err = cfg.rejectValue(c, marked)
+				err = cfg.rejectWithoutRetryAfter(c)
 			} else {
 				err = cfg.reject(c, retryAfter)
 			}
 			// A timed-out request is answered by the timeout response, not by
 			// this one, so its header is left alone (see setRateLimitHeaders).
-			untouched := correctable && timeoutResponse(c) == nil &&
-				c.GetRespHeader(fiber.HeaderRetryAfter) == marked
+			untouched := correctable && timeoutResponse(c) == nil && !retryAfterPresent(c)
 			if giveBack && cfg.skipsRefusal(c, err) {
 				// The hit is given back below, so the wait told is the skipped one.
 				if untouched {
