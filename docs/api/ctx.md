@@ -390,6 +390,11 @@ Dot-containing values are also rejected when the composed path has a `.` or
 `..` segment that would be removed during normalization. Surrounding route
 constants are considered: `:name.txt` with `name="."` remains representable.
 Pass a different value or use a route that can represent it; do not pre-encode it.
+The route's own text is written as the router matches it. With `UnescapePath`
+enabled, a `%`, `?` or `#` in the route path, such as the escaped `\?` in
+`/a\?b`, is percent-encoded, so the route composes `/a%3Fb`. With it off, the
+router keeps `%3F` and `%23` encoded, so no request reaches a route whose path
+holds a `?` or `#`, and such a route returns `ErrRouteNotRepresentable`.
 :::
 
 ### Hijack

@@ -35,6 +35,7 @@ type routeParser struct { // betteralign:ignore - see above
 	maxBounded    bool            // false when a parameter can swallow '/', making the maximum unknowable; false also disables the max check
 	constParam    bool            // route is exactly one const segment + one plain trailing param; see matchConstParam
 	yields        bool            // an optional parameter sits directly before another parameter; see matchBacktrack
+	constEscapes  bool            // a constant segment holds a '%', '?' or '#'; see buildRouteURL
 	probe         constProbe      // first constant after a parameter, checked before getMatch; see computeProbe
 	segs          []*routeSegment // the parsed segments of the route
 	params        []string        // that parameter names the parsed route
@@ -776,6 +777,7 @@ func (parser *routeParser) reset() {
 	parser.maxSlashes = 0
 	parser.maxBounded = false
 	parser.constParam = false
+	parser.constEscapes = false
 	parser.probe = constProbe{}
 }
 
@@ -803,6 +805,7 @@ func (parser *routeParser) parseRoute(pattern string, regexHandler any, customCo
 	parser.segs = addParameterMetaInfo(parser.segs)
 	for _, s := range parser.segs {
 		parser.yields = parser.yields || s.CanYield
+		parser.constEscapes = parser.constEscapes || (!s.IsParam && strings.ContainsAny(s.Const, "%?#"))
 	}
 	parser.markParamTails()
 	parser.constParam = isConstParamShape(parser.segs)

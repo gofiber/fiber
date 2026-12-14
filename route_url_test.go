@@ -48,6 +48,13 @@ func Test_Route_URL_ParameterRepresentability(t *testing.T) {
 		{name: "decoded slash splits constant dot after", pattern: "/p/:value.", key: "value", value: "a/", unescape: true, reject: true},
 		{name: "literal percent encoded dot", pattern: "/user/:value", key: "value", value: "%2e", unescape: true, want: "/user/%252e"},
 		{name: "literal percent before real dot", pattern: "/files/*", key: "*", value: "%2e/name.txt", unescape: true, want: "/files/%252e/name.txt"},
+		{name: "escaped question mark in constant", pattern: `/p/:value/a\?b`, key: "value", value: "v", unescape: true, want: "/p/v/a%3Fb"},
+		{name: "hash in constant", pattern: "/p/:value/a#b", key: "value", value: "v", unescape: true, want: "/p/v/a%23b"},
+		{name: "hash in static route", pattern: "/a#b", key: "value", unescape: true, want: "/a%23b"},
+		{name: "percent in constant", pattern: "/p/:value/a%20b", key: "value", value: "v", unescape: true, want: "/p/v/a%2520b"},
+		{name: "encoded constant without UnescapePath", pattern: "/p/:value/a%20b", key: "value", value: "v", want: "/p/v/a%20b"},
+		{name: "question mark in constant without UnescapePath", pattern: `/p/:value/a\?b`, key: "value", value: "v", reject: true},
+		{name: "hash in static route without UnescapePath", pattern: "/a#b", key: "value", reject: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
