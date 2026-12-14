@@ -125,14 +125,37 @@ func (cfg *Config) reject(c fiber.Ctx, retryAfter uint64) error {
 	return cfg.LimitReached(c)
 }
 
-// rejectValue is reject with the Retry-After header written as value, for a caller that
-// marks its own write so it can tell it from one LimitReached makes (see SlidingWindow).
-func (cfg *Config) rejectValue(c fiber.Ctx, value string) error {
+// rejectWithoutRetryAfter is reject with the Retry-After header left absent, for a caller
+// that writes it after LimitReached runs (see SlidingWindow): any value already there is
+// removed, so a header present afterwards is one LimitReached wrote itself, whatever it
+// holds, and an absent one is the caller's to write.
+func (cfg *Config) rejectWithoutRetryAfter(c fiber.Ctx) error {
 	c.Status(fiber.StatusTooManyRequests)
-	if !cfg.DisableHeaders {
-		cfg.setRetryAfterValue(c, value)
-	}
+	deleteRetryAfter(c)
 	return cfg.LimitReached(c)
+}
+
+// deleteRetryAfter removes every Retry-After line, under any casing: with header
+// normalization disabled a line set as retry-after is a different key to fasthttp,
+// and it would survive beside the value written later.
+func deleteRetryAfter(c fiber.Ctx) {
+	h := &c.Response().Header
+	for _, key := range h.PeekKeys() {
+		if utils.EqualFold(utils.UnsafeString(key), fiber.HeaderRetryAfter) {
+			h.Del(utils.UnsafeString(key))
+		}
+	}
+}
+
+// retryAfterPresent reports whether a Retry-After line is there, under any casing and
+// even with an empty value, which a handler may have set on purpose.
+func retryAfterPresent(c fiber.Ctx) bool {
+	for _, key := range c.Response().Header.PeekKeys() {
+		if utils.EqualFold(utils.UnsafeString(key), fiber.HeaderRetryAfter) {
+			return true
+		}
+	}
+	return false
 }
 
 // setRetryAfter writes the Retry-After header, replacing any value already there.
@@ -145,15 +168,6 @@ func (cfg *Config) setRetryAfter(c fiber.Ctx, retryAfter uint64) {
 	} else {
 		// Custom Set implementations may rewrite, suppress or retain the value.
 		c.Set(fiber.HeaderRetryAfter, utils.FormatUint(retryAfter))
-	}
-}
-
-// setRetryAfterValue writes value as the Retry-After header, replacing any value already there.
-func (cfg *Config) setRetryAfterValue(c fiber.Ctx, value string) {
-	if _, ok := c.(*fiber.DefaultCtx); ok {
-		c.Response().Header.SetCanonical(utils.UnsafeBytes(fiber.HeaderRetryAfter), utils.UnsafeBytes(value))
-	} else {
-		c.Set(fiber.HeaderRetryAfter, value)
 	}
 }
 
