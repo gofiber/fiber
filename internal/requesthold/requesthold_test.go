@@ -223,6 +223,41 @@ func Test_NewFastHTTPHandler_HoldsAcrossHijack(t *testing.T) {
 	}
 }
 
+// Test_NewFastHTTPHandler_JoinsHoldAfterHijack pins that a handler adapted after another one hijacked joins the hold
+// the reset waits for, while fasthttpadaptor still waits on that hold on the hijacking handler's goroutine (run with
+// -race: a WaitGroup there was reused while its Wait had not returned).
+func Test_NewFastHTTPHandler_JoinsHoldAfterHijack(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		ctx := newCtx()
+		server, client := net.Pipe()
+		defer client.Close() //nolint:errcheck // the handler closes the other end
+		ctx.Init2(server, nil, false)
+		started, releaseFirst := make(chan struct{}, 1), make(chan struct{})
+		NewFastHTTPHandler(streaming(started, releaseFirst))(ctx)
+		<-started
+		NewFastHTTPHandler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			conn, _, err := http.NewResponseController(w).Hijack()
+			if err == nil {
+				err = conn.Close()
+			}
+			if err != nil {
+				t.Error(err)
+			}
+		}))(ctx)
+		synctest.Wait() // the hijacking handler's goroutine now waits on the hold for the first one
+		close(releaseFirst)
+
+		releaseLast := make(chan struct{})
+		NewFastHTTPHandler(streaming(started, releaseLast))(ctx)
+		<-started
+		require.True(t, Pending(ctx))
+		requireResetWaits(t, ctx, releaseLast)
+		synctest.Wait()
+		require.False(t, Pending(ctx))
+	})
+}
+
 // Test_NewFastHTTPHandler_HijackThenReturn pins that a handler that returns right after it hijacked leaves the
 // response alone: the adaptor closes the hold on its goroutine once the handler returned, when the reset of the
 // RequestCtx and the stream of the next request may be under way (run with -race).

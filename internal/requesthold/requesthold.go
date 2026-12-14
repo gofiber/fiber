@@ -46,8 +46,11 @@ type holdKey struct{}
 type hold struct {
 	// resp is the response whose stream Close ends: nil once the handler hijacked the connection, and while the hold
 	// is pooled. fasthttpadaptor closes a hijacked handler's hold on that handler's goroutine.
-	resp    atomic.Pointer[fasthttp.Response]
-	wg      sync.WaitGroup
+	resp atomic.Pointer[fasthttp.Response]
+	// idle is broadcast under mu when running drops to 0. Not a WaitGroup: after a hijack a later handler of the
+	// request joins while fasthttpadaptor's Close may still be waiting.
+	idle    sync.Cond
+	mu      sync.Mutex
 	running atomic.Int32
 }
 
@@ -55,10 +58,21 @@ func acquire() *hold {
 	if hd, ok := holds.Get().(*hold); ok {
 		return hd
 	}
-	return new(hold)
+	hd := new(hold)
+	hd.idle.L = &hd.mu
+	return hd
 }
 
 var holds sync.Pool
+
+// leave counts a handler out and wakes the Close calls that wait once none runs.
+func (h *hold) leave() {
+	if h.running.Add(-1) == 0 {
+		h.mu.Lock()
+		h.idle.Broadcast()
+		h.mu.Unlock()
+	}
+}
 
 // Close ends the response stream, so that a handler blocked on a write returns, and waits for the handler.
 // fasthttp calls it when it resets the request, after it wrote the response, and fasthttpadaptor once the handler of
@@ -67,7 +81,11 @@ func (h *hold) Close() error {
 	if resp := h.resp.Load(); resp != nil {
 		_ = resp.CloseBodyStream() //nolint:errcheck // nothing to do with it: the response is done
 	}
-	h.wg.Wait()
+	h.mu.Lock()
+	for h.running.Load() > 0 {
+		h.idle.Wait()
+	}
+	h.mu.Unlock()
 	return nil
 }
 
@@ -117,12 +135,8 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 		}
 		hd, held := ctx.UserValue(holdKey{}).(*hold)
 		if held {
-			hd.wg.Add(1)
 			hd.running.Add(1)
-			defer func() {
-				hd.running.Add(-1)
-				hd.wg.Done()
-			}()
+			defer hd.leave()
 		}
 		// r.Header was filled from the store, where a removed line leaves the last one in its slot.
 		fieldname.OrderValues(fieldname.Received(&ctx.Request), r.Header)
@@ -144,8 +158,8 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 			if ctx.Hijacked() && ctx.HijackNoResponse() {
 				// fasthttpadaptor took the hold off the RequestCtx with the connection, or ended the exchange without a
 				// response. Put it back before the server can reset the request, so that the reset waits for the
-				// handler. A stream here is an earlier handler's, as one that flushed cannot hijack, and is never sent:
-				// end it, so that a handler blocked on a write to it returns.
+				// handler. A stream here, of a handler adapted before the hijack or after it, is never sent: end it,
+				// so that a handler blocked on a write to it returns.
 				hd.resp.Store(nil)
 				ctx.SetUserValue(holdKey{}, hd)
 				_ = ctx.Response.CloseBodyStream() //nolint:errcheck // the connection is the handler's
