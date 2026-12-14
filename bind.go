@@ -1,9 +1,12 @@
 package fiber
 
 import (
+	"encoding"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"fmt"
+	"mime/multipart"
 	"reflect"
 	"slices"
 	"strings"
@@ -690,17 +693,109 @@ func (b *Bind) All(out any) error {
 	return b.returnErr(b.validateStruct(out))
 }
 
+const maxMergeDepth = 64
+
+var (
+	bindJSONUnmarshalerType     = reflect.TypeFor[json.Unmarshaler]()
+	bindTextUnmarshalerType     = reflect.TypeFor[encoding.TextUnmarshaler]()
+	bindXMLUnmarshalerType      = reflect.TypeFor[xml.Unmarshaler]()
+	bindBinaryUnmarshalerType   = reflect.TypeFor[encoding.BinaryUnmarshaler]()
+	bindMultipartFileHeaderType = reflect.TypeFor[multipart.FileHeader]()
+)
+
+// isAtomicStruct reports whether struct type t is decoded as a single value
+// rather than as independent fields that should be merged across sources.
+func isAtomicStruct(t reflect.Type) bool {
+	if t == bindMultipartFileHeaderType {
+		return true
+	}
+	pt := reflect.PointerTo(t)
+	return pt.Implements(bindTextUnmarshalerType) ||
+		pt.Implements(bindJSONUnmarshalerType) ||
+		pt.Implements(bindXMLUnmarshalerType) ||
+		pt.Implements(bindBinaryUnmarshalerType)
+}
+
 func mergeStruct(dst, src reflect.Value) {
+	mergeStructDepth(dst, src, 0, nil)
+}
+
+func mergeStructDepth(dst, src reflect.Value, depth int, active map[uintptr]struct{}) {
+	if depth >= maxMergeDepth {
+		return
+	}
+	dstType := dst.Type()
 	dstFields := dst.NumField()
 	for i := range dstFields {
 		dstField := dst.Field(i)
 		srcField := src.Field(i)
+		if !srcField.IsValid() {
+			continue
+		}
 
-		// Skip if the destination field is already set.
-		// Use reflect.Value.IsZero() directly to avoid Interface() boxing
-		// and reflect.ValueOf() overhead — saves ~12 allocs/op on Bind.All().
-		if dstField.IsZero() {
-			if dstField.CanSet() && srcField.IsValid() {
+		switch dstField.Kind() {
+		case reflect.Struct:
+			sf := dstType.Field(i)
+			if !sf.IsExported() && !sf.Anonymous {
+				continue
+			}
+			if srcField.IsZero() {
+				continue
+			}
+			if isAtomicStruct(sf.Type) {
+				if dstField.IsZero() && dstField.CanSet() {
+					dstField.Set(srcField)
+				}
+				continue
+			}
+			if dstField.CanSet() && dstField.IsZero() {
+				dstField.Set(srcField)
+				continue
+			}
+			mergeStructDepth(dstField, srcField, depth+1, active)
+		case reflect.Pointer:
+			if srcField.IsNil() {
+				continue
+			}
+			if dstField.Type().Elem().Kind() == reflect.Struct {
+				sf := dstType.Field(i)
+				if !sf.IsExported() && !sf.Anonymous {
+					continue
+				}
+				if dstField.IsNil() {
+					if dstField.CanSet() {
+						dstField.Set(srcField)
+					}
+					continue
+				}
+				if isAtomicStruct(sf.Type.Elem()) || dstField.Pointer() == srcField.Pointer() {
+					continue
+				}
+				if !srcField.Elem().IsZero() {
+					if active == nil {
+						active = make(map[uintptr]struct{})
+						if dst.CanAddr() {
+							active[dst.UnsafeAddr()] = struct{}{}
+						}
+					}
+					targetAddr := dstField.Pointer()
+					if _, seen := active[targetAddr]; seen {
+						continue
+					}
+					active[targetAddr] = struct{}{}
+					mergeStructDepth(dstField.Elem(), srcField.Elem(), depth+1, active)
+					delete(active, targetAddr)
+				}
+				continue
+			}
+			if dstField.IsZero() && dstField.CanSet() {
+				dstField.Set(srcField)
+			}
+		default:
+			// Skip if the destination field is already set.
+			// Use reflect.Value.IsZero() directly to avoid Interface() boxing
+			// and reflect.ValueOf() overhead — saves ~12 allocs/op on Bind.All().
+			if dstField.IsZero() && dstField.CanSet() {
 				dstField.Set(srcField)
 			}
 		}

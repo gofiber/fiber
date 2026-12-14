@@ -2117,6 +2117,250 @@ func Test_Bind_All_Query_Precedence(t *testing.T) {
 	require.Equal(t, 5, d.ID)
 }
 
+type bindAllCustomDate struct {
+	Year  int
+	Month int
+	Day   int
+}
+
+func (d *bindAllCustomDate) UnmarshalJSON(data []byte) error {
+	var raw string
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	return d.UnmarshalText([]byte(raw))
+}
+
+func (d *bindAllCustomDate) UnmarshalText(text []byte) error {
+	parts := strings.Split(string(text), "-")
+	if len(parts) == 0 || parts[0] == "" {
+		return nil
+	}
+	year, err := strconv.Atoi(parts[0])
+	if err != nil {
+		return err
+	}
+	d.Year = year
+	if len(parts) > 1 {
+		month, err := strconv.Atoi(parts[1])
+		if err != nil {
+			return err
+		}
+		d.Month = month
+	}
+	if len(parts) > 2 {
+		day, err := strconv.Atoi(parts[2])
+		if err != nil {
+			return err
+		}
+		d.Day = day
+	}
+	return nil
+}
+
+func Test_Bind_All_EmbeddedAndNestedStructs(t *testing.T) {
+	t.Parallel()
+	t.Run("embedded struct across sources", func(t *testing.T) {
+		t.Parallel()
+		type Auth struct {
+			Token string `header:"X-Token"`
+			ID    int    `uri:"id"`
+		}
+		type Req struct {
+			Name string `json:"name"`
+			Auth
+			Page int `query:"page"`
+		}
+
+		app := New()
+		app.Post("/users/:id", func(c Ctx) error {
+			req := new(Req)
+			require.NoError(t, c.Bind().All(req))
+			require.Equal(t, 42, req.ID)
+			require.Equal(t, "secret", req.Token)
+			require.Equal(t, "alice", req.Name)
+			require.Equal(t, 3, req.Page)
+			return nil
+		})
+
+		req := httptest.NewRequest(MethodPost, "/users/42?page=3", strings.NewReader(`{"name":"alice"}`))
+		req.Header.Set(HeaderContentType, MIMEApplicationJSON)
+		req.Header.Set("X-Token", "secret")
+		apptest.Expect(t, app, req, StatusOK)
+	})
+
+	t.Run("embedded struct precedence", func(t *testing.T) {
+		t.Parallel()
+		type Base struct {
+			Name string `json:"name" query:"name"`
+			ID   int    `uri:"id" json:"id" query:"id"`
+		}
+		type Req struct {
+			Base
+		}
+
+		app := New()
+		app.Post("/users/:id", func(c Ctx) error {
+			req := new(Req)
+			require.NoError(t, c.Bind().All(req))
+			require.Equal(t, 111, req.ID)
+			require.Equal(t, "from_json", req.Name)
+			return nil
+		})
+
+		req := httptest.NewRequest(MethodPost, "/users/111?id=888&name=from_query", strings.NewReader(`{"id":999,"name":"from_json"}`))
+		req.Header.Set(HeaderContentType, MIMEApplicationJSON)
+		apptest.Expect(t, app, req, StatusOK)
+	})
+
+	t.Run("embedded pointer struct across sources", func(t *testing.T) {
+		t.Parallel()
+		type Common struct {
+			Token string `header:"X-Token"`
+			Name  string `json:"name"`
+			Page  int    `query:"page"`
+			ID    int    `uri:"id"`
+		}
+		type Req struct {
+			*Common
+		}
+
+		app := New()
+		app.Post("/users/:id", func(c Ctx) error {
+			req := new(Req)
+			require.NoError(t, c.Bind().All(req))
+			require.NotNil(t, req.Common)
+			require.Equal(t, 42, req.ID)
+			require.Equal(t, "bob", req.Name)
+			require.Equal(t, 2, req.Page)
+			require.Equal(t, "tok", req.Token)
+			return nil
+		})
+		app.Post("/users", func(c Ctx) error {
+			req := new(Req)
+			require.NoError(t, c.Bind().All(req))
+			require.NotNil(t, req.Common)
+			require.Zero(t, req.ID)
+			require.Equal(t, "bob", req.Name)
+			require.Equal(t, 2, req.Page)
+			return nil
+		})
+
+		req1 := httptest.NewRequest(MethodPost, "/users/42?page=2", strings.NewReader(`{"name":"bob"}`))
+		req1.Header.Set(HeaderContentType, MIMEApplicationJSON)
+		req1.Header.Set("X-Token", "tok")
+		apptest.Expect(t, app, req1, StatusOK)
+
+		req2 := httptest.NewRequest(MethodPost, "/users?page=2", strings.NewReader(`{"name":"bob"}`))
+		req2.Header.Set(HeaderContentType, MIMEApplicationJSON)
+		apptest.Expect(t, app, req2, StatusOK)
+	})
+
+	t.Run("unexported embedded struct across sources", func(t *testing.T) {
+		t.Parallel()
+		type hidden struct {
+			Token string `header:"X-Token"`
+			ID    int    `uri:"id"`
+		}
+		type Req struct {
+			Name string `json:"name"`
+			hidden
+		}
+
+		app := New()
+		app.Post("/users/:id", func(c Ctx) error {
+			req := new(Req)
+			require.NoError(t, c.Bind().All(req))
+			require.Equal(t, 7, req.ID)
+			require.Equal(t, "tok", req.Token)
+			require.Equal(t, "carol", req.Name)
+			return nil
+		})
+
+		req := httptest.NewRequest(MethodPost, "/users/7", strings.NewReader(`{"name":"carol"}`))
+		req.Header.Set(HeaderContentType, MIMEApplicationJSON)
+		req.Header.Set("X-Token", "tok")
+		apptest.Expect(t, app, req, StatusOK)
+	})
+
+	t.Run("named nested struct and pointer across sources", func(t *testing.T) {
+		t.Parallel()
+		type Meta struct {
+			Source string `json:"source"`
+			Trace  string `query:"trace"`
+		}
+		type Req struct {
+			PtrMeta *Meta `json:"ptr_meta" query:"ptr_meta"`
+			Meta    Meta  `json:"meta" query:"meta"`
+		}
+
+		c := apptest.Ctx(t, New())
+		(&RequestConfig{
+			ContentType: MIMEApplicationJSON,
+			Body:        []byte(`{"meta":{"source":"web"},"ptr_meta":{"source":"app"}}`),
+			Query:       "meta.trace=t1&ptr_meta.trace=t2",
+		}).ApplyTo(c)
+
+		req := new(Req)
+		require.NoError(t, c.Bind().All(req))
+		require.Equal(t, Meta{Source: "web", Trace: "t1"}, req.Meta)
+		require.Equal(t, &Meta{Source: "app", Trace: "t2"}, req.PtrMeta)
+	})
+
+	t.Run("atomic unmarshaler struct not partially merged", func(t *testing.T) {
+		t.Parallel()
+		type Req struct {
+			CreatedAt time.Time         `json:"created_at" query:"created_at"`
+			Date      bindAllCustomDate `json:"date" query:"date"`
+			Fallback  bindAllCustomDate `json:"fallback" query:"fallback"`
+		}
+
+		c := apptest.Ctx(t, New())
+		(&RequestConfig{
+			ContentType: MIMEApplicationJSON,
+			Body:        []byte(`{"date":"2026","created_at":"2026-01-01T00:00:00Z"}`),
+			Query:       "date=2025-12-31&fallback=2025-06-15&created_at=2020-01-01T00:00:00Z",
+		}).ApplyTo(c)
+
+		req := new(Req)
+		require.NoError(t, c.Bind().All(req))
+		require.Equal(t, bindAllCustomDate{Year: 2026}, req.Date)
+		require.Equal(t, bindAllCustomDate{Year: 2025, Month: 6, Day: 15}, req.Fallback)
+		require.Equal(t, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), req.CreatedAt)
+	})
+
+	t.Run("recursive pointer struct terminates", func(t *testing.T) {
+		t.Parallel()
+		type Node struct {
+			Next *Node  `json:"next" query:"next"`
+			Name string `json:"name"`
+			Tag  string `query:"tag"`
+		}
+
+		c := apptest.Ctx(t, New())
+		(&RequestConfig{
+			ContentType: MIMEApplicationJSON,
+			Body:        []byte(`{"name":"root","next":{"name":"child"}}`),
+			Query:       "tag=t0&next.tag=t1",
+		}).ApplyTo(c)
+
+		req := new(Node)
+		require.NoError(t, c.Bind().All(req))
+		require.Equal(t, "root", req.Name)
+		require.Equal(t, "t0", req.Tag)
+		require.NotNil(t, req.Next)
+		require.Equal(t, "child", req.Next.Name)
+		require.Equal(t, "t1", req.Next.Tag)
+
+		// Pre-populated self-referencing destination must not recurse without bound.
+		cyclic := &Node{Name: "root"}
+		cyclic.Next = cyclic
+		require.NoError(t, c.Bind().All(cyclic))
+		require.Equal(t, "root", cyclic.Name)
+		require.Equal(t, "t0", cyclic.Tag)
+	})
+}
+
 func Test_Bind_All_StructValidator(t *testing.T) {
 	t.Parallel()
 	app := New(Config{StructValidator: &structValidator{}})
