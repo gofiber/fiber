@@ -1047,6 +1047,7 @@ func Test_Limiter_Sliding_CustomRefusalRetryAfter(t *testing.T) {
 		status       int
 		want         time.Duration
 		skipFailed   bool
+		preset       bool
 	}{
 		{name: "SkipFailedRequests, 429 skipped", skipFailed: true, fillStatus: fiber.StatusOK, status: fiber.StatusTooManyRequests, want: 15 * time.Second,
 			limitReached: func(c fiber.Ctx) error { return c.Status(fiber.StatusTooManyRequests).SendString("refused") }},
@@ -1062,10 +1063,31 @@ func Test_Limiter_Sliding_CustomRefusalRetryAfter(t *testing.T) {
 				return c.Status(fiber.StatusTooManyRequests).SendString("refused")
 			}},
 		// A header the handler wrote itself is kept even when it equals the wait
-		// it was told, which the correction would otherwise shorten to 15.
+		// it would have been told, which the correction would otherwise shorten to 15,
+		// and even in a form the limiter itself might have produced, such as 017.
 		{name: "SkipFailedRequests, handler header equal to told wait kept", skipFailed: true, fillStatus: fiber.StatusOK, status: fiber.StatusTooManyRequests, want: 17 * time.Second,
 			limitReached: func(c fiber.Ctx) error {
 				c.Set(fiber.HeaderRetryAfter, "17")
+				return c.Status(fiber.StatusTooManyRequests).SendString("refused")
+			}},
+		{name: "SkipFailedRequests, handler header 017 kept", skipFailed: true, fillStatus: fiber.StatusOK, status: fiber.StatusTooManyRequests, want: 17 * time.Second,
+			limitReached: func(c fiber.Ctx) error {
+				c.Set(fiber.HeaderRetryAfter, "017")
+				return c.Status(fiber.StatusTooManyRequests).SendString("refused")
+			}},
+		{name: "SkipFailedRequests, counted handler header 017 kept", skipFailed: true, fillStatus: fiber.StatusOK, status: fiber.StatusOK, want: 17 * time.Second,
+			limitReached: func(c fiber.Ctx) error {
+				c.Set(fiber.HeaderRetryAfter, "017")
+				return c.Status(fiber.StatusOK).SendString("refused")
+			}},
+		// A header an earlier handler set is the limiter's to replace, not the
+		// custom handler's write: untouched, the correction still applies.
+		{name: "SkipFailedRequests, preset header corrected", skipFailed: true, preset: true, fillStatus: fiber.StatusOK, status: fiber.StatusTooManyRequests, want: 15 * time.Second,
+			limitReached: func(c fiber.Ctx) error { return c.Status(fiber.StatusTooManyRequests).SendString("refused") }},
+		// An empty header the handler set on purpose is its write too, kept as is.
+		{name: "SkipFailedRequests, handler empty header kept", skipFailed: true, fillStatus: fiber.StatusOK, status: fiber.StatusTooManyRequests, want: 0,
+			limitReached: func(c fiber.Ctx) error {
+				c.Set(fiber.HeaderRetryAfter, "")
 				return c.Status(fiber.StatusTooManyRequests).SendString("refused")
 			}},
 	} {
@@ -1073,6 +1095,12 @@ func Test_Limiter_Sliding_CustomRefusalRetryAfter(t *testing.T) {
 			t.Parallel()
 			clock := clocktest.NewClock(time.Unix(1_700_000_000, 0))
 			app := fiber.New()
+			if tc.preset {
+				app.Use(func(c fiber.Ctx) error {
+					c.Set(fiber.HeaderRetryAfter, "42")
+					return c.Next()
+				})
+			}
 			app.Use(New(Config{
 				Max: 2, Expiration: 10 * time.Second, LimiterMiddleware: SlidingWindow{}, clock: clock.Now,
 				SkipFailedRequests: tc.skipFailed, SkipSuccessfulRequests: !tc.skipFailed,
@@ -1082,7 +1110,11 @@ func Test_Limiter_Sliding_CustomRefusalRetryAfter(t *testing.T) {
 			apptest.Expect(t, app, "/", tc.fillStatus)
 			apptest.Expect(t, app, "/", tc.fillStatus)
 			resp := apptest.Expect(t, app, "/", tc.status)
-			require.Equal(t, tc.want, limiterTestRetryAfter(t, resp))
+			if tc.want == 0 {
+				require.Equal(t, []string{""}, resp.Header.Values(fiber.HeaderRetryAfter))
+			} else {
+				require.Equal(t, tc.want, limiterTestRetryAfter(t, resp))
+			}
 		})
 	}
 }
@@ -1108,9 +1140,9 @@ func Test_Limiter_Sliding_CustomRefusalRetryAfter_TimedOut(t *testing.T) {
 	fctx := limiterTestRequestCtx()
 	app.Handler()(fctx)
 	require.NotNil(t, fctx.LastTimeoutErrorResponse())
-	// The wait told was 17 and a skipped refusal would correct it to 15; neither
-	// correction nor normalization touches the abandoned response.
-	require.Equal(t, "017", string(fctx.Response.Header.Peek(fiber.HeaderRetryAfter)))
+	// The wait told would have been 17 and a skipped refusal corrects it to 15;
+	// neither is written to the abandoned response, which carries no Retry-After.
+	require.Empty(t, fctx.Response.Header.Peek(fiber.HeaderRetryAfter))
 }
 
 func Test_Limiter_Sliding_Window_SkipFailedRequests_DecrementsPreviousWindow(t *testing.T) {
