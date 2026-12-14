@@ -46,7 +46,10 @@ func New(config ...Config) fiber.Handler {
 
 		addr, err := clientAddr(c)
 		if err != nil {
-			if cfg.AllowUnixSocket && c.IsFromUnixSocket() {
+			// AllowUnixSocket admits a request on a Unix socket that names no client
+			// address. One that names something other than one address, a value that
+			// may come from the client, is refused like any other.
+			if cfg.AllowUnixSocket && namesNoClient(c, err) {
 				return c.Next()
 			}
 			if warned.CompareAndSwap(false, true) {
@@ -85,6 +88,12 @@ func parseEntries(field string, entries []string) iprange.Set {
 		set.Add(prefix)
 	}
 	return set
+}
+
+// namesNoClient reports whether a request on a Unix socket names no client address:
+// the socket peer has none, or a trusted proxy on the socket sent no ProxyHeader.
+func namesNoClient(c fiber.Ctx, err error) bool {
+	return errors.Is(err, errUnixSocket) || (errors.Is(err, errEmptyIP) && c.IsFromUnixSocket())
 }
 
 // remoteAddr returns the address of the peer that opened the connection, read as

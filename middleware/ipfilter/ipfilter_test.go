@@ -194,6 +194,7 @@ func Test_IPFilter_UnixSocket(t *testing.T) {
 	t.Parallel()
 	socket := &net.UnixAddr{Name: "/run/app.sock", Net: "unix"}
 	trustSocket := fiber.Config{TrustProxy: true, ProxyHeader: "X-Real-IP", TrustProxyConfig: fiber.TrustProxyConfig{UnixSocket: true}}
+	trustSocketChain := fiber.Config{TrustProxy: true, ProxyHeader: fiber.HeaderXForwardedFor, TrustProxyConfig: fiber.TrustProxyConfig{UnixSocket: true}}
 	deny := []string{"192.0.2.0/24"}
 	allow := []string{"10.0.0.0/8"}
 	for _, tc := range []struct {
@@ -211,6 +212,10 @@ func Test_IPFilter_UnixSocket(t *testing.T) {
 		{name: "trusted socket names an allowed client", appConfig: trustSocket, config: Config{AllowedIPs: allow}, header: []string{"X-Real-IP", "10.1.2.3"}, want: fiber.StatusOK},
 		{name: "trusted socket names another client", appConfig: trustSocket, config: Config{AllowedIPs: allow, AllowUnixSocket: true}, header: []string{"X-Real-IP", "11.0.0.1"}, want: fiber.StatusForbidden},
 		{name: "trusted socket names no client", appConfig: trustSocket, config: Config{AllowedIPs: allow, AllowUnixSocket: true}, want: fiber.StatusOK},
+		// What a trusted socket names that is not one address may come from the client: AllowUnixSocket does not admit it.
+		{name: "trusted socket names no address", appConfig: trustSocket, config: Config{AllowedIPs: allow, AllowUnixSocket: true}, header: []string{"X-Real-IP", "junk"}, want: fiber.StatusForbidden},
+		{name: "trusted socket names a zoned address", appConfig: trustSocket, config: Config{AllowedIPs: allow, AllowUnixSocket: true}, header: []string{"X-Real-IP", "fe80::1%eth0"}, want: fiber.StatusForbidden},
+		{name: "trusted socket passes a chain", appConfig: trustSocketChain, config: Config{AllowedIPs: allow, AllowUnixSocket: true}, header: []string{fiber.HeaderXForwardedFor, "10.1.2.3, 11.0.0.1"}, want: fiber.StatusForbidden},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
