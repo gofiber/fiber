@@ -169,7 +169,7 @@ func (SlidingWindow) New(cfg *Config) fiber.Handler {
 	}
 }
 
-// countSliding adjusts by delta the hits of the window ending at windowExpiresAt, in the bucket it now sits in.
+// countSliding adjusts by delta the hits of the window ending at windowExpiresAt while that window is open.
 func countSliding(ctx context.Context, cfg *Config, m *manager, mu *sync.Mutex, key string, windowExpiresAt, windowSec uint64, delta int) error {
 	mu.Lock()
 	defer mu.Unlock()
@@ -180,8 +180,10 @@ func countSliding(ctx context.Context, cfg *Config, m *manager, mu *sync.Mutex, 
 	// Read the time under the lock: another request may have rotated the entry since the refusal.
 	ts := cfg.currentSecond()
 	resetInSec := e.rotateSliding(ts, windowSec)
-	if counter := e.refusalBucket(windowExpiresAt, ts, windowSec); counter != nil && *counter+delta >= 0 {
-		*counter += delta
+	// After a rotation the hit's bucket is unknown: with ExpirationFunc durations that differ,
+	// the one the time check picks may hold a later window.
+	if e.exp == windowExpiresAt && e.currHits+delta >= 0 {
+		e.currHits += delta
 	}
 	if err := m.set(ctx, key, e, ttlDuration(resetInSec, windowSec)); err != nil {
 		return errPersist(err)
@@ -283,24 +285,6 @@ func (e *item) hitBucket(hitWindowEnd, ts, windowSec uint64) *int {
 	}
 
 	if ts-hitWindowEnd < windowSec {
-		return &e.prevHits
-	}
-
-	return nil
-}
-
-// refusalBucket is hitBucket for a refusal's give-back, which also needs the entry to still hold the
-// refusal's window: with ExpirationFunc durations that differ, another window may sit in that bucket,
-// and taking its hit would let the key run above Max.
-func (e *item) refusalBucket(hitWindowEnd, ts, windowSec uint64) *int {
-	if ts < hitWindowEnd {
-		if e.exp == hitWindowEnd {
-			return &e.currHits
-		}
-		return nil
-	}
-
-	if ts-hitWindowEnd < windowSec && e.exp == hitWindowEnd+windowSec {
 		return &e.prevHits
 	}
 

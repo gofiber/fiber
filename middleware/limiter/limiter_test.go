@@ -1191,9 +1191,20 @@ func Test_Limiter_Sliding_SkipFailedRequests_MixedExpirationCredit(t *testing.T)
 }
 
 // A refusal's give-back must not take the hit of a later window that shorter expirations rotated
-// into its bucket while LimitReached ran: the key would run above Max.
+// into its bucket while LimitReached ran: the key would run above Max. With a 2s refusal window,
+// two 1s rotations leave the entry exactly one refusal window on, as if it had rotated once.
 func Test_Limiter_Sliding_RefusalGiveBackKeepsOtherWindow(t *testing.T) {
 	t.Parallel()
+	for _, long := range []time.Duration{10 * time.Second, 2 * time.Second} {
+		t.Run(long.String(), func(t *testing.T) {
+			t.Parallel()
+			testRefusalGiveBackKeepsOtherWindow(t, long)
+		})
+	}
+}
+
+func testRefusalGiveBackKeepsOtherWindow(t *testing.T, long time.Duration) {
+	t.Helper()
 	clock := clocktest.NewClock(time.Unix(1_700_000_000, 0))
 	inLR, releaseLR := make(chan struct{}), make(chan struct{})
 	app := fiber.New()
@@ -1201,7 +1212,7 @@ func Test_Limiter_Sliding_RefusalGiveBackKeepsOtherWindow(t *testing.T) {
 		Max: 2, LimiterMiddleware: SlidingWindow{}, clock: clock.Now, SkipSuccessfulRequests: true,
 		ExpirationFunc: func(c fiber.Ctx) time.Duration {
 			if c.Path() == "/long" {
-				return 10 * time.Second
+				return long
 			}
 			return time.Second
 		},
@@ -1217,7 +1228,7 @@ func Test_Limiter_Sliding_RefusalGiveBackKeepsOtherWindow(t *testing.T) {
 	app.Get("/*", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusInternalServerError) })
 	apptest.Expect(t, app, "/long", fiber.StatusInternalServerError)
 	apptest.Expect(t, app, "/long", fiber.StatusInternalServerError)
-	clock.Add(9 * time.Second)
+	clock.Add(long - time.Second)
 	waitRefusal := limiterTestAsync(t, app, apptest.Req(fiber.MethodGet, "/long"))
 	apptest.Recv(t, inLR, 5*time.Second, "the refused request never reached LimitReached")
 	clock.Add(time.Second)
