@@ -1026,8 +1026,6 @@ func (r *DefaultReq) hasTrustedProxyConfig() bool {
 
 // isTrustedProxyIP checks whether the given IP string matches any configured trusted proxy.
 func (r *DefaultReq) isTrustedProxyIP(ipStr string) bool {
-	cfg := &r.c.app.config.TrustProxyConfig
-
 	// utils.ParseIPv4/ParseIPv6 together accept exactly the strings
 	// netip.ParseAddr does, without allocating an error for invalid input.
 	ip, ok := utils.ParseIPv4(ipStr)
@@ -1038,17 +1036,24 @@ func (r *DefaultReq) isTrustedProxyIP(ipStr string) bool {
 		// An IPv4-mapped address names an IPv4 proxy: look it up as that, as net.IP does for the peer.
 		ip = ip.Unmap()
 	}
+	return r.c.app.config.TrustProxyConfig.trusts(ip)
+}
 
-	if cfg.Loopback && ip.IsLoopback() {
+// trusts reports whether ip, which must not be IPv4-mapped, is a trusted proxy's:
+// in a range that Loopback, Private or LinkLocal turns on, or among Proxies. The
+// X-Forwarded-For walk asks it about each entry, and the proxytrust reader about the
+// address a middleware is to judge, so the two cannot disagree.
+func (c *TrustProxyConfig) trusts(ip netip.Addr) bool {
+	if c.Loopback && ip.IsLoopback() {
 		return true
 	}
-	if cfg.Private && ip.IsPrivate() {
+	if c.Private && ip.IsPrivate() {
 		return true
 	}
-	if cfg.LinkLocal && ip.IsLinkLocalUnicast() {
+	if c.LinkLocal && ip.IsLinkLocalUnicast() {
 		return true
 	}
-	return cfg.trusted.Contains(ip)
+	return c.trusted.Contains(ip)
 }
 
 // IPs returns a string slice of IP addresses specified in the X-Forwarded-For request header.
