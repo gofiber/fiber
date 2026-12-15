@@ -372,21 +372,21 @@ func Test_IPFilter_WhyNoClient(t *testing.T) {
 	for _, tc := range []struct {
 		appConfig fiber.Config
 		peer      net.Addr
-		want      error
 		name      string
 		header    []string
+		want      cause
 		remote    bool
 	}{
-		{name: "Unix socket", peer: socket, want: errUnixSocket},
-		{name: "Unix socket, UseRemoteIP", peer: socket, remote: true, want: errUnixSocketPeer},
-		{name: "pipe peer", peer: pipeAddr{}, want: errNotOnTCP},
-		{name: "UDP peer", peer: &net.UDPAddr{IP: net.ParseIP("198.51.100.1")}, want: errNotOnTCP},
-		{name: "pipe peer, UseRemoteIP", peer: pipeAddr{}, remote: true, want: errNoPeerIP},
-		{name: "TCP peer without an IP", peer: &net.TCPAddr{}, want: errNoPeerIP},
-		{name: "TCP peer without an IP, UseRemoteIP", peer: &net.TCPAddr{}, remote: true, want: errNoPeerIP},
-		{name: "trusted proxy sent no header", peer: &net.TCPAddr{IP: net.IPv4zero}, appConfig: rawChain, want: errEmptyIP},
-		{name: "trusted proxy sent IP:port", peer: &net.TCPAddr{IP: net.IPv4zero}, appConfig: behindProxy, header: []string{fiber.HeaderXForwardedFor, "203.0.113.9:51234"}, want: errFellBack},
-		{name: "IP:port left of a second trusted proxy", peer: &net.TCPAddr{IP: net.IPv4zero}, appConfig: twoHops, header: []string{fiber.HeaderXForwardedFor, "203.0.113.9:51234, 10.0.0.2"}, want: errFellBack},
+		{name: "Unix socket", peer: socket, want: causeUnixSocket},
+		{name: "Unix socket, UseRemoteIP", peer: socket, remote: true, want: causeUnixSocketPeer},
+		{name: "pipe peer", peer: pipeAddr{}, want: causeNotOnTCP},
+		{name: "UDP peer", peer: &net.UDPAddr{IP: net.ParseIP("198.51.100.1")}, want: causeNotOnTCP},
+		{name: "pipe peer, UseRemoteIP", peer: pipeAddr{}, remote: true, want: causeNoPeerIP},
+		{name: "TCP peer without an IP", peer: &net.TCPAddr{}, want: causeNoPeerIP},
+		{name: "TCP peer without an IP, UseRemoteIP", peer: &net.TCPAddr{}, remote: true, want: causeNoPeerIP},
+		{name: "trusted proxy sent no header", peer: &net.TCPAddr{IP: net.IPv4zero}, appConfig: rawChain, want: causeEmptyIP},
+		{name: "trusted proxy sent IP:port", peer: &net.TCPAddr{IP: net.IPv4zero}, appConfig: behindProxy, header: []string{fiber.HeaderXForwardedFor, "203.0.113.9:51234"}, want: causeFellBack},
+		{name: "IP:port left of a second trusted proxy", peer: &net.TCPAddr{IP: net.IPv4zero}, appConfig: twoHops, header: []string{fiber.HeaderXForwardedFor, "203.0.113.9:51234, 10.0.0.2"}, want: causeFellBack},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -400,8 +400,8 @@ func Test_IPFilter_WhyNoClient(t *testing.T) {
 			if tc.remote {
 				find = remoteAddr
 			}
-			_, err := find(c)
-			require.ErrorIs(t, err, tc.want)
+			_, why := find(c)
+			require.Equal(t, tc.want, why)
 		})
 	}
 }
