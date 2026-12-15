@@ -274,13 +274,13 @@ host in its `servers`.
 
 ### Document a route
 
-Wrap a route's registration in `openapi.Doc` and chain the documentation helpers
-on the `*openapi.RouteDoc` it returns. `Doc` takes the result of any
-registration (`app.Get(...)`, `group.Post(...)`, `app.Domain(...).Put(...)` or
-`app.RouteChain(...).Get(...)`) and panics on any other value. Passed a `Group`
-itself, it documents that group's latest registration; passed the `App`, the
-app's latest registration through any router, a group's included. Every
-helper returns the same `*RouteDoc`, so they chain:
+Wrap a route's registration in `openapi.Doc` and chain the helpers on the
+`*openapi.RouteDoc` it returns. `Doc` takes the result of any registration
+(`app.Get(...)`, `group.Post(...)`, `app.Domain(...).Put(...)` or
+`app.RouteChain(...).Get(...)`) and panics on any other value. Given a `Group`,
+it documents the group's latest registration; given the `App`, the app's latest
+registration through any router, groups included. Each helper returns the same
+`*RouteDoc`:
 
 ```go
 openapi.Doc(app.Get("/users/:id", getUser)).
@@ -288,16 +288,16 @@ openapi.Doc(app.Get("/users/:id", getUser)).
     Returns(fiber.StatusOK, User{})
 ```
 
-Since `Doc` returns its own builder, the chain cannot go on with `Name` or
-another registration after a helper. Name the route before wrapping it:
+`Doc` returns its own builder, so `Name` or another registration cannot follow a
+helper. Name the route before wrapping it:
 
 ```go
 openapi.Doc(app.Get("/users/:id", getUser).Name("getUser")).Summary("Get a user")
 ```
 
-The shortest way to document a route is to hand it the Go types it already
-binds. `Accepts` documents the request body, `Returns` a response and `Params`
-the parameters of one location, each from a struct:
+The shortest way is to hand the route the Go types it binds: `Accepts` documents
+the request body, `Returns` a response and `Params` the parameters of one
+location, each from a struct:
 
 ```go
 type CreateUser struct {
@@ -325,48 +325,47 @@ openapi.Doc(app.Get("/users", listUsers)).
     Returns(fiber.StatusOK, []User{})
 ```
 
-What the model gives you:
+The model provides:
 
-- Components: a named struct is emitted once under `components.schemas` and
-  referenced with `$ref`, nested structs included. An anonymous struct is
+- Components: a named struct, nested ones included, is emitted once under
+  `components.schemas` and referenced with `$ref`; an anonymous struct is
   inlined. Of two types sharing a name, the second is package-qualified
   (`billing.User`).
 - Constraints: `validate` tags become schema constraints; see
   [Validate rules](#validate-rules).
-- Parameters: `Params` reads the same `query`, `header`, `cookie` and `uri`
-  tags that `Bind` does, and skips fields tagged for another location. An
-  untagged field is documented under its Go name, as `Bind` matches it by that
-  name; `Typed` documents tagged fields only (see
-  [Typed routes](#typed-routes)). A field is required when a `validate` rule or
-  the `required` option of its tag (`query:"page,required"`) makes `Bind` reject
-  a request without it. An explicit `Parameter` of the same name overrides the
-  model. `Params` panics on a model that is not a struct, and on the
-  `querystring` location.
-- Media types: `DefaultConsumes` and `DefaultProduces` unless passed
-  explicitly. Form media types read `form` tags and XML ones `xml` tags; a
-  struct used for several gets one component each (`_form`, `_xml`).
+- Parameters: `Params` reads the `query`, `header`, `cookie` and `uri` tags
+  `Bind` reads, skipping fields tagged for another location. An untagged field
+  is documented under its Go name, which `Bind` matches; `Typed` documents
+  tagged fields only (see [Typed routes](#typed-routes)). A field is required
+  when a `validate` rule or its tag's `required` option (`query:"page,required"`)
+  makes `Bind` reject a request without it. A `Parameter` of the same name
+  overrides the model. `Params` panics on a model that is not a struct and on
+  the `querystring` location.
+- Media types: `DefaultConsumes` and `DefaultProduces` unless given. Form media
+  types read `form` tags and XML ones `xml` tags; a struct used for several gets
+  a component for each (`_form`, `_xml`).
 - Nullability: pointer fields are nullable, spelled for the document's
   version. Slice and map fields are not, though a nil one marshals as `null`;
   see [Supported types](#supported-types).
 
 :::caution Maps are raw schemas
-A `map[string]any` passed where a schema is expected is used as the schema
-itself, not reflected: `Returns(201, map[string]any{"id": 1})` publishes
-`{"id": 1}`, which is not a valid schema. Pass a struct or a real schema map.
+A `map[string]any` where a schema is expected is the schema itself, not
+reflected: `Returns(201, map[string]any{"id": 1})` publishes `{"id": 1}`, an
+invalid schema. Pass a struct or a real schema map.
 :::
 
-Any helper that takes a schema accepts a Go value in its place, so
+Any helper that takes a schema accepts a Go value instead, so
 `Parameter("filter", openapi.ParamInQuery, false, ListFilter{}, "")` works too.
 The location argument of `Parameter`, `ParameterWithExample` and `Params` is an
 `openapi.ParamLocation`: `ParamInPath`, `ParamInQuery`, `ParamInHeader`,
-`ParamInCookie` or, for `Parameter`, `ParameterWithExample` and `AddParameter`
-only, `ParamInQuerystring` (3.2); `Params` panics on it. A constant such as
-`"query"` converts on its own, but a plain `string` variable needs
-`openapi.ParamLocation(s)`; `ParamLocation.Normalize` returns the lowercase,
-trimmed form the helpers compare. For full
-control, `Summary`, `Description`, `RequestBody`, `Parameter`, `Response`,
-`Tags`, `Deprecated`, `Produces` and `Consumes` remain, and the `*WithExample`
-helpers attach schemas and examples (including `$ref`) explicitly:
+`ParamInCookie`, or `ParamInQuerystring` (3.2), which only `Parameter`,
+`ParameterWithExample` and `AddParameter` take (`Params` panics on it). A
+constant such as `"query"` converts implicitly; a `string` variable needs
+`openapi.ParamLocation(s)`, and `ParamLocation.Normalize` returns the
+lowercase, trimmed form the helpers compare. For full control, `Summary`,
+`Description`, `RequestBody`, `Parameter`, `Response`, `Tags`, `Deprecated`,
+`Produces` and `Consumes` remain, and the `*WithExample` helpers set schemas and
+examples (including `$ref`) explicitly:
 
 ```go
 openapi.Doc(app.Post("/users", createUser)).
@@ -394,35 +393,33 @@ openapi.Doc(app.Post("/users", createUser)).
     Produces(fiber.MIMEApplicationJSON)
 ```
 
-Every entry of an `examples` map must be an Example Object in the document. An
-entry that already is one (`summary`, `description`, `value`, `externalValue` or a
-`$ref`) is used as it is; any other value, such as `{"name": "bob"}` above, is
-wrapped as the `value` of one. A helper given both an `example` and an
-`examples` map writes only `examples`, as OpenAPI allows one of the two.
+In the document, each entry of an `examples` map is an Example Object: an entry
+that already is one (`summary`, `description`, `value`, `externalValue` or a
+`$ref`) is used as is, and any other value, such as `{"name": "bob"}` above,
+becomes the `value` of one. Given both an `example` and an `examples` map, a
+helper writes only `examples`, as OpenAPI allows one of the two.
 
-Expanding a similar operation in the UI, one that also documents a `Location`
-header with [`ResponseHeader`](#response-headers), shows where each helper
-lands:
+A similar operation, expanded in the UI with a `Location` header from
+[`ResponseHeader`](#response-headers), shows where each helper lands:
 
 ![An expanded operation in Swagger UI showing the request body example, the response schema and the documented Location response header](./img/openapi-operation-detail.png)
 
 ### Per-operation security
 
-Attach security requirements to a single operation. Multiple requirements are
-combined with OR, and a route that sets its own requirements is not given any
-inferred from the middleware on its path:
+Attach security requirements to one operation. Several requirements combine
+with OR, and a route with its own requirements gets none inferred from the
+middleware on its path:
 
 ```go
 openapi.Doc(app.Get("/users", listUsers)).
     Security(map[string][]string{"bearerAuth": {}})
 ```
 
-Two spellings document a route that is open to everyone, and they differ.
-`Security()` with no argument writes `security: []`: the route needs no
-authentication, whatever the document-level default or the middleware chain
-suggests. An empty requirement, `Security(map[string][]string{})`, writes
-`security: [{}]`, which makes authentication optional: a caller may or may not
-present credentials.
+Two spellings document an open route, with different meanings. `Security()`
+with no argument writes `security: []`: the route needs no authentication,
+whatever the document-level default or the middleware chain suggests. An empty
+requirement, `Security(map[string][]string{})`, writes `security: [{}]`:
+authentication is optional, so a caller may or may not present credentials.
 
 ```go
 // Behind a keyauth middleware that skips this route, and public.
@@ -431,9 +428,9 @@ openapi.Doc(app.Get("/health", health)).Security()
 
 ### Advanced parameters
 
-`AddParameter` takes a full `openapi.RouteParameter`, exposing the serialization
-fields (`Deprecated`, `Style`, `Explode`, `AllowEmptyValue`, `AllowReserved`) that
-the simpler `Parameter`/`ParameterWithExample` helpers do not:
+`AddParameter` takes a full `openapi.RouteParameter`, with the serialization
+fields (`Deprecated`, `Style`, `Explode`, `AllowEmptyValue`, `AllowReserved`)
+that `Parameter` and `ParameterWithExample` lack:
 
 ```go
 explode := false
@@ -449,18 +446,18 @@ openapi.Doc(app.Get("/items", listItems)).
 
 `Style` must be one OpenAPI allows for the location: `matrix`, `label` or `simple`
 for `path`; `form`, `spaceDelimited`, `pipeDelimited` or `deepObject` for
-`query`; `simple` for `header`; `form` or `cookie` for `cookie`; and none for
-`querystring`, which its `Content` describes. Another one panics, in
+`query`; `simple` for `header`; `form` or `cookie` for `cookie`; none for
+`querystring`, which its `Content` describes. Any other panics, in
 `AddParameter` and in the parameters of `Defaults`, `PathItems` and
-`Middleware`. The `cookie` style is new in OpenAPI 3.2: an older document
-leaves it out, so the parameter has `form`, the default there, which explodes
-by default as `cookie` does.
+`Middleware`. The `cookie` style is new in OpenAPI 3.2, so older documents
+leave it out and the parameter gets their default, `form`, which explodes by
+default like `cookie`.
 
 ### Path parameter constraints
 
-Path parameters are derived from the route pattern, and a
-[route constraint](../guide/routing.md#constraints) narrows the generated schema
-automatically, without an `AddParameter` call:
+Path parameters come from the route pattern, and a
+[route constraint](../guide/routing.md#constraints) narrows their schema without
+an `AddParameter` call:
 
 ```go
 app.Get("/users/:id<int>", getUser)                  // {"type": "integer"}
@@ -476,7 +473,7 @@ app.Get("/pages/:n<range(1,10)>", getPage)           // {"type": "integer", "min
 | `alpha` | `{"type": "string"}` |
 | `guid` | `{"type": "string", "format": "uuid"}` |
 | `datetime(layout)` | `{"type": "string"}`, plus `format` for the `date`, `time` and `date-time` layouts |
-| `regex(p)` | `{"type": "string", "pattern": "p"}`, published as written and checked by clients against one path segment; a pattern containing `/` is left out, as no segment can match it, and so is one using Go-only syntax with no ECMA-262 equivalent (inline flags such as `(?i)`, `(?P<name>…)`, `\A`, `\z`, `\Q…\E`, `\pL`, script names such as `\p{Greek}`, POSIX classes) |
+| `regex(p)` | `{"type": "string", "pattern": "p"}`, published as written; clients check it against one path segment. A pattern containing `/` is left out, as no segment can match it, and so is one with Go-only syntax that has no ECMA-262 equivalent (inline flags such as `(?i)`, `(?P<name>…)`, `\A`, `\z`, `\Q…\E`, `\pL`, script names such as `\p{Greek}`, POSIX classes) |
 | `minLen(n)` / `maxLen(n)` / `len(n)` / `betweenLen(a,b)` | `{"type": "string"}` with `minLength` / `maxLength`; a negative lower bound restricts nothing and is left out, and a negative upper bound, which no value meets, becomes `"not": {}` |
 | `min(n)` / `max(n)` / `range(a,b)` | `{"type": "integer"}` with `minimum` / `maximum` |
 
@@ -486,10 +483,10 @@ The UI renders the derived schema:
 
 Chained constraints (`:id<int;min(5)>`) are merged, and a custom constraint
 leaves `{"type": "string"}`. The router enforces every bound of a chain, so the
-strongest one is documented whatever the order: the largest lower bound and the
-smallest upper bound (`min(1);min(9)` documents `"minimum": 9`). An explicit
-`AddParameter` schema for the same name wins, even a plain `{"type": "string"}`;
-leaving `Schema` out keeps the derived one.
+tightest is documented whatever the order: the largest lower bound and the smallest
+upper bound (`min(1);min(9)` documents `"minimum": 9`). An `AddParameter` schema
+for the same name wins, even a plain `{"type": "string"}`; leaving `Schema` out
+keeps the derived one.
 
 The length constraints count bytes at runtime, while `minLength`/`maxLength`
 count characters, so the bound is approximate for non-ASCII values.
@@ -497,7 +494,7 @@ count characters, so the bound is approximate for non-ASCII values.
 ### Response headers
 
 `ResponseHeader(status, name, description, schema)` documents a response header
-for a given status code, creating the response entry if it does not exist yet:
+for a status, creating the response if needed:
 
 ```go
 openapi.Doc(app.Post("/users", createUser)).
@@ -507,11 +504,11 @@ openapi.Doc(app.Post("/users", createUser)).
 
 ### Error responses
 
-`Errors` documents the error responses of a route by status, and `ErrorsFrom` the
-ones it answers with when it returns the given errors. Both use the error media
-type and schema of the config (`ErrorProduces` and `ErrorSchema`, or the
-`Problem` of [`ProblemDetails`](#problem-details-rfc-9457)), so they match what
-the app's error handler writes:
+`Errors` documents a route's error responses by status, and `ErrorsFrom` those
+it answers with when it returns the given errors. Both use the config's error
+media type and schema (`ErrorProduces` and `ErrorSchema`, or the `Problem` of
+[`ProblemDetails`](#problem-details-rfc-9457)) to match what the app's error
+handler writes:
 
 ```go
 var ErrUserNotFound = fiber.NewError(fiber.StatusNotFound, "No user has this ID")
@@ -524,24 +521,23 @@ openapi.Doc(app.Get("/users/:id", getUser)).
 
 What an error documents:
 
-- an `openapi.ErrorDocProvider` (`ErrorDocs() []openapi.ErrorDoc`), the statuses
-  and descriptions it lists, for a domain error that stands for several
-  statuses or one the error handler answers with a status it does not carry;
-- an `*openapi.ProblemError`, its status and title;
-- a `*fiber.Error`, its code and its message (none when the message is the
-  status text);
+- an `openapi.ErrorDocProvider` (`ErrorDocs() []openapi.ErrorDoc`): the
+  statuses and descriptions it lists, for a domain error that stands for several
+  statuses or that the error handler answers with a status it does not carry;
+- an `*openapi.ProblemError`: its status and title;
+- a `*fiber.Error`: its code, and its message unless that is the status text;
 - a validator's error (`validator.ValidationErrors`, as a `StructValidator`
-  returns it), the validation failure: a `400` with `ProblemDetails`, whose
-  `ProblemErrorHandler` answers it so, and a `500` without, as the default error
-  handler answers it;
-- any other error, a `500`, which is how an error handler answers it; its
-  message is internal and is not written.
+  returns it): the validation failure, a `400` with `ProblemDetails` (as
+  `ProblemErrorHandler` answers it) or a `500` without (as the default error
+  handler does);
+- any other error: a `500`, as an error handler answers it, without its message,
+  which is internal.
 
-Several descriptions of one status are joined with semicolons. A response the route
-documents itself for a status wins, and recognized middleware still adds its
-headers, such as `WWW-Authenticate` on a `401`. Unlike `Response`, they keep the
-default `200` of a route that declares no other response. Both panic on a status
-outside 400 to 599, and `ErrorsFrom` on a nil error.
+Descriptions of one status are joined with semicolons. The route's own response
+for a status wins, though recognized middleware still adds its headers, such as
+`WWW-Authenticate` on a `401`. Unlike `Response`, `Errors` and `ErrorsFrom` keep
+the default `200` of a route that declares no other response. Both panic on a
+status outside 400 to 599, and `ErrorsFrom` on a nil error.
 
 ### Response links
 
@@ -558,9 +554,9 @@ openapi.Doc(app.Post("/users", createUser)).
 
 ### The `default` response
 
-A status of `0` addresses the OpenAPI `default` response, the one that applies
-to any status code not listed explicitly. The response helpers accept it; the
-error helpers (`Errors`, `WithErrors`) take a status from 400 to 599 only:
+Status `0` addresses the OpenAPI `default` response, which covers every status
+code not listed. The response helpers accept it; the error helpers (`Errors`,
+`WithErrors`) take only 400 to 599:
 
 ```go
 openapi.Doc(app.Get("/users", listUsers)).
@@ -573,16 +569,16 @@ openapi.Doc(app.Get("/users", listUsers)).
     ResponseHeader(0, "X-Request-Id", "Correlation id", map[string]any{"type": "string"})
 ```
 
-An empty description keeps the one an earlier call set, or else uses the status
-text (`"OK"`, `"Not Found"`, or `"Default response"` for `0`). A later call for
-the same status keeps its headers and links, and replaces its body only when it
+An empty description keeps an earlier call's or falls back to the status text
+(`"OK"`, `"Not Found"`, or `"Default response"` for `0`). A later call for the
+same status keeps its headers and links, replacing its body only when it
 documents a new schema or example.
 
 ### Per-media-type content
 
-`RequestBodyContent` and `ResponseContent` accept a map of media type to
-`openapi.RouteMediaType`, so each content type can carry a different schema, example
-and `encoding`:
+`RequestBodyContent` and `ResponseContent` take a map of media type to
+`openapi.RouteMediaType`, so each media type can have its own schema, example and
+`encoding`:
 
 ```go
 openapi.Doc(app.Post("/users", createUser)).
@@ -601,15 +597,15 @@ The UI offers one entry per media type:
 
 :::note XML examples
 Give an XML schema an [XML Object](https://spec.openapis.org/oas/v3.1.0#xml-object)
-(`"xml": map[string]any{"name": "invoice"}`) naming the root element. Without it
-Swagger UI has no element name to build from and renders a placeholder comment
-instead of an example.
+(`"xml": map[string]any{"name": "invoice"}`) naming the root element; without
+one, Swagger UI has no element name and renders a placeholder comment instead of
+an example.
 :::
 
 `RouteParameter.Content` does the same for a parameter whose value is not a plain
-scalar, for example a JSON-encoded query parameter. A Parameter Object carries
-either `schema` or `content` and never both, so setting `Content` discards any
-`Schema`/`SchemaRef` on the same parameter:
+scalar, such as a JSON-encoded query parameter. A Parameter Object has either
+`schema` or `content`, never both, so setting `Content` discards the parameter's
+`Schema`/`SchemaRef`:
 
 ```go
 openapi.Doc(app.Get("/users", listUsers)).
@@ -625,11 +621,10 @@ openapi.Doc(app.Get("/users", listUsers)).
 ### Operation external docs & extensions
 
 `OperationExternalDocs` sets the operation's `externalDocs` and panics on an
-empty URL, which the External Documentation Object requires, and
-`OperationExtension` shallow-merges any other operation-object fields (usually
-`x-*` extensions) without clobbering generated keys: a key the generator already
-wrote, such as the `servers` of a `Domain` route, wins. Use `OperationServer`
-and `Callback` (below) for servers and callbacks:
+empty URL, which the External Documentation Object requires. `OperationExtension`
+shallow-merges other operation fields (usually `x-*` extensions), but a key the
+generator already wrote, such as the `servers` of a `Domain` route, wins. Use
+`OperationServer` and `Callback` (below) for servers and callbacks:
 
 ```go
 openapi.Doc(app.Get("/users", listUsers)).
