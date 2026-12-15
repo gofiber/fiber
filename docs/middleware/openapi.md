@@ -196,8 +196,8 @@ the assets and point the config at your copies.
 
    ```bash
    mkdir -p public/swagger-ui
-   npm pack swagger-ui-dist@5.32.6
-   tar -xzf swagger-ui-dist-5.32.6.tgz
+   npm pack swagger-ui-dist@5.36.0
+   tar -xzf swagger-ui-dist-5.36.0.tgz
    cp package/swagger-ui.css \
       package/swagger-ui-bundle.js \
       package/swagger-ui-standalone-preset.js \
@@ -1588,9 +1588,9 @@ on a prefix that covers its path, documents itself:
 | ServerURL | `string` | Server URL; `Servers` takes precedence. | `""` |
 | Path | `string` | Route of the document. | `"/openapi.json"` |
 | UIPath | `string` | Route of the documentation page. | `"/swagger"` |
-| SwaggerStylesURL | `string` | Swagger UI stylesheet URL. | `"https://unpkg.com/swagger-ui-dist@5.32.6/swagger-ui.css"` |
-| SwaggerBundleURL | `string` | Swagger UI script URL. | `"https://unpkg.com/swagger-ui-dist@5.32.6/swagger-ui-bundle.js"` |
-| SwaggerPresetURL | `string` | Swagger UI standalone preset URL; always loaded. | `"https://unpkg.com/swagger-ui-dist@5.32.6/swagger-ui-standalone-preset.js"` |
+| SwaggerStylesURL | `string` | Swagger UI stylesheet URL. | `"https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui.css"` |
+| SwaggerBundleURL | `string` | Swagger UI script URL. | `"https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui-bundle.js"` |
+| SwaggerPresetURL | `string` | Swagger UI standalone preset URL; always loaded. | `"https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui-standalone-preset.js"` |
 | SwaggerOptions | `map[string]any` | Options merged into the `SwaggerUIBundle` call. | `nil` |
 | OpenAPIVersion | `string` | Any 3.0.x, 3.1.x or 3.2.x release; `New` panics on anything else. | `"3.1.0"` |
 | Components | `map[string]any` | Reusable definitions emitted under `components`. | `nil` |
@@ -1664,9 +1664,9 @@ var ConfigDefault = Config{
     Path:                 "/openapi.json",
     UIPath:               "/swagger",
     OpenAPIVersion:       "3.1.0",
-    SwaggerStylesURL:     "https://unpkg.com/swagger-ui-dist@5.32.6/swagger-ui.css",
-    SwaggerBundleURL:     "https://unpkg.com/swagger-ui-dist@5.32.6/swagger-ui-bundle.js",
-    SwaggerPresetURL:     "https://unpkg.com/swagger-ui-dist@5.32.6/swagger-ui-standalone-preset.js",
+    SwaggerStylesURL:     "https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui.css",
+    SwaggerBundleURL:     "https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui-bundle.js",
+    SwaggerPresetURL:     "https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui-standalone-preset.js",
     DefaultProduces:      "application/json",
     DefaultConsumes:      "application/json",
     ErrorProduces:        "text/plain; charset=utf-8",

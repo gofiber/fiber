@@ -245,7 +245,7 @@ type Config struct {
 	// OpenAPIVersion selects any 3.0.x, 3.1.x or 3.2.x release, written as given; New panics on anything else. Optional. Default: "3.1.0"
 	OpenAPIVersion string
 
-	// SwaggerPresetURL is the preset script URL; empty selects the default, never omits it. Optional. Default: "https://unpkg.com/swagger-ui-dist@5.32.6/swagger-ui-standalone-preset.js"
+	// SwaggerPresetURL is the preset script URL; empty selects the default, never omits it. Optional. Default: "https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui-standalone-preset.js"
 	SwaggerPresetURL string
 
 	// Title is the title for the generated OpenAPI specification. Optional. Default: "Fiber API"
@@ -257,7 +257,7 @@ type Config struct {
 	// Description is the description for the generated OpenAPI specification. Optional. Default: ""
 	Description string
 
-	// SwaggerBundleURL is the script URL used by the generated Swagger UI page. Optional. Default: "https://unpkg.com/swagger-ui-dist@5.32.6/swagger-ui-bundle.js"
+	// SwaggerBundleURL is the script URL used by the generated Swagger UI page. Optional. Default: "https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui-bundle.js"
 	SwaggerBundleURL string
 
 	// Path is the route where the specification will be served. Optional. Default: "/openapi.json"
@@ -266,7 +266,7 @@ type Config struct {
 	// UIPath is the route where the Swagger UI page will be served. Optional. Default: "/swagger"
 	UIPath string
 
-	// SwaggerStylesURL is the stylesheet URL used by the generated Swagger UI page. Optional. Default: "https://unpkg.com/swagger-ui-dist@5.32.6/swagger-ui.css"
+	// SwaggerStylesURL is the stylesheet URL used by the generated Swagger UI page. Optional. Default: "https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui.css"
 	SwaggerStylesURL string
 
 	// TypeSchemas gives a Go type the schema you choose, written inline wherever the type is used: a generic
@@ -352,9 +352,9 @@ var ConfigDefault = Config{
 	ServerURL:        "",
 	Path:             "/openapi.json",
 	UIPath:           "/swagger",
-	SwaggerStylesURL: "https://unpkg.com/swagger-ui-dist@5.32.6/swagger-ui.css",
-	SwaggerBundleURL: "https://unpkg.com/swagger-ui-dist@5.32.6/swagger-ui-bundle.js",
-	SwaggerPresetURL: "https://unpkg.com/swagger-ui-dist@5.32.6/swagger-ui-standalone-preset.js",
+	SwaggerStylesURL: "https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui.css",
+	SwaggerBundleURL: "https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui-bundle.js",
+	SwaggerPresetURL: "https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui-standalone-preset.js",
 
 	SwaggerOptions:             nil,
 	OpenAPIVersion:             versionOpenAPI31,
@@ -382,9 +382,9 @@ var ConfigDefault = Config{
 
 // defaultAssetIntegrity holds the SRI hash of each default UI asset; an asset from any other URL loads without one.
 var defaultAssetIntegrity = map[string]string{
-	"https://unpkg.com/swagger-ui-dist@5.32.6/swagger-ui.css":                  "sha384-9Q2fpS+xeS4ffJy6CagnwoUl+4ldAYhOs9pgZuEKxypVModhmZFzeMlvVsAjf7uT",
-	"https://unpkg.com/swagger-ui-dist@5.32.6/swagger-ui-bundle.js":            "sha384-EYdOaiRwn44zNjrw+Tfs06qYz9BGQVo2f4/pLY5i7VorbjnZNhdplAbTBk8FXHUJ",
-	"https://unpkg.com/swagger-ui-dist@5.32.6/swagger-ui-standalone-preset.js": "sha384-49fpFaVrAWI/qdgl9Vv5E/4NXxRUiJX5vGuLws1NUpTWGtEqzWEx8gHTw2UTehFK",
+	"https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui.css":                  "sha384-z/AtSaOHGn5MJ5auAHXUypohywlIWLBZo1jeGmhdpVIbCnFhxAH92cwdV41oyINc",
+	"https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui-bundle.js":            "sha384-fUpRgC19yPykTqzdrUbdAg8NTiu16NEKf9U12J+IJWCg8/1mEI8f2+PEIz60Wyd+",
+	"https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui-standalone-preset.js": "sha384-My2aDM4r2Mbm3ybHcubKm9O9U8FEjvF/O5nGvE9YK5dzqOTbWEKa79RPJ1krdMaF",
 }
 
 func defaultAsset(url *string, defaultURL string) {

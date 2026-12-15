@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"math/rand"
 	"net/http"
+	"os"
 	"reflect"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -479,9 +481,9 @@ func Test_OpenAPI_SwaggerUI(t *testing.T) {
 		t.Parallel()
 		body := omPage(t, "/swagger")
 		require.Contains(t, body, "<title>Fiber API - Swagger UI</title>")
-		require.Contains(t, body, `href="https://unpkg.com/swagger-ui-dist@5.32.6/swagger-ui.css"`)
-		require.Contains(t, body, `src="https://unpkg.com/swagger-ui-dist@5.32.6/swagger-ui-bundle.js"`)
-		require.Contains(t, body, `src="https://unpkg.com/swagger-ui-dist@5.32.6/swagger-ui-standalone-preset.js"`)
+		require.Contains(t, body, `href="https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui.css"`)
+		require.Contains(t, body, `src="https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui-bundle.js"`)
+		require.Contains(t, body, `src="https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui-standalone-preset.js"`)
 		require.Contains(t, body, "StandaloneLayout")
 		require.Contains(t, body, `data-url="/openapi.json"`)
 		require.Contains(t, body, `data-swagger-options='{&#34;validatorUrl&#34;:null}'`,
@@ -2051,6 +2053,22 @@ func Test_OpenAPI_SwaggerUI_Assets(t *testing.T) {
 			versions[version] = struct{}{}
 		}
 		require.Len(t, versions, 1)
+	})
+
+	t.Run("the docs name the pinned release", func(t *testing.T) {
+		t.Parallel()
+		// The air-gap steps download the release the defaults load, so the page must name no other one.
+		_, rest, ok := strings.Cut(ConfigDefault.SwaggerBundleURL, "swagger-ui-dist@")
+		require.True(t, ok)
+		pinned, _, ok := strings.Cut(rest, "/")
+		require.True(t, ok)
+		doc, err := os.ReadFile("../../docs/middleware/openapi.md")
+		require.NoError(t, err)
+		matches := regexp.MustCompile(`swagger-ui-dist[@-](\d+\.\d+\.\d+)`).FindAllStringSubmatch(string(doc), -1)
+		require.NotEmpty(t, matches)
+		for _, m := range matches {
+			require.Equal(t, pinned, m[1], "docs/middleware/openapi.md names swagger-ui-dist %s; the middleware pins %s", m[1], pinned)
+		}
 	})
 
 	t.Run("inline script is constant and hashed", func(t *testing.T) {
