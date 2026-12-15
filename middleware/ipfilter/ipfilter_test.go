@@ -406,6 +406,43 @@ func Test_IPFilter_WhyNoClient(t *testing.T) {
 	}
 }
 
+// fixedIPCtx is a context whose IP() returns ip, whatever the request says.
+type fixedIPCtx struct {
+	ip string
+	fiber.DefaultCtx
+}
+
+func (c *fixedIPCtx) IP() string { return c.ip }
+
+// Test_IPFilter_CustomIP pins that a context which overrides IP() is judged by what
+// its IP() returns, not by the address fiber's own walk chooses.
+func Test_IPFilter_CustomIP(t *testing.T) {
+	t.Parallel()
+	peer := &net.TCPAddr{IP: net.ParseIP("198.51.100.1"), Port: 1234}
+	for _, tc := range []struct {
+		name   string
+		ip     string
+		config Config
+		want   int
+	}{
+		{name: "a denied override", ip: "203.0.113.9", config: Config{DeniedIPs: []string{"203.0.113.9"}}, want: fiber.StatusForbidden},
+		{name: "an allowed override", ip: "203.0.113.9", config: Config{AllowedIPs: []string{"203.0.113.9"}}, want: fiber.StatusOK},
+		{name: "not the peer", ip: "203.0.113.9", config: Config{AllowedIPs: []string{"198.51.100.1"}}, want: fiber.StatusForbidden},
+		{name: "an override that is no address", ip: "unknown", config: Config{DeniedIPs: []string{"192.0.2.0/24"}}, want: fiber.StatusForbidden},
+		{name: "an override that returns the peer", ip: "198.51.100.1", config: Config{AllowedIPs: []string{"198.51.100.1"}}, want: fiber.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.NewWithCustomCtx(func(app *fiber.App) fiber.CustomCtx {
+				return &fixedIPCtx{DefaultCtx: *fiber.NewDefaultCtx(app), ip: tc.ip}
+			})
+			app.Use(New(tc.config))
+			app.Get("/", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
+			require.Equal(t, tc.want, serve(t, app, peer))
+		})
+	}
+}
+
 func Test_IPFilter_UnixSocket(t *testing.T) {
 	t.Parallel()
 	socket := &net.UnixAddr{Name: "/run/app.sock", Net: "unix"}

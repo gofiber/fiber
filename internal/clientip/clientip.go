@@ -29,6 +29,9 @@ const (
 	// FellBack is the last trusted proxy the walk passed, or the peer: the walk
 	// ended on an entry that is not an IP address, and nothing left of it is read.
 	FellBack
+	// Custom is what a context that overrides IP() returns, when that differs from
+	// what the walk chose.
+	Custom
 )
 
 var (

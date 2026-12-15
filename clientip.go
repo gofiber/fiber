@@ -13,13 +13,23 @@ import (
 // From init rather than New, so no request can reach it before it is set.
 func init() {
 	clientip.SetReader(func(c any) (string, clientip.Source) {
-		// Every Ctx embeds DefaultCtx, whose DefaultReq has this unexported method.
+		if d, ok := c.(*DefaultCtx); ok {
+			return d.clientIP()
+		}
+		// Every other Ctx embeds DefaultCtx, whose DefaultReq has clientIP, and can
+		// override IP(). What its IP() returns is the client address the app uses,
+		// so it is the one judged when it differs from the walk's.
 		r, ok := c.(interface {
+			IP() string
 			clientIP() (string, clientip.Source)
 		})
 		if !ok {
 			return "", clientip.Peer
 		}
-		return r.clientIP()
+		ip, source := r.clientIP()
+		if own := r.IP(); own != ip {
+			return own, clientip.Custom
+		}
+		return ip, source
 	})
 }

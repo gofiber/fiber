@@ -43,6 +43,7 @@ func Test_ClientIPReader(t *testing.T) {
 		{name: "a raw chain", config: raw, peer: proxy, header: "203.0.113.9, 10.0.0.2", want: "203.0.113.9, 10.0.0.2", source: clientip.Entry},
 		{name: "no raw header", config: raw, peer: proxy, want: "", source: clientip.NoEntry},
 		{name: "a socket's rightmost entry", config: socket, peer: unix, header: "198.51.100.7, 203.0.113.66", want: "203.0.113.66", source: clientip.Entry},
+		{name: "a peer without an address", config: validated, peer: &net.TCPAddr{}, want: "", source: clientip.Peer},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -75,4 +76,38 @@ func Test_ClientIPReader_NotACtx(t *testing.T) {
 	clientip.SetReader(nil)
 	ip, _ := clientip.Of(apptest.Ctx(t, New()))
 	require.Equal(t, "0.0.0.0", ip)
+}
+
+// overrideIPCtx is a context whose IP() returns ip, whatever the request says.
+type overrideIPCtx struct {
+	ip string
+	DefaultCtx
+}
+
+func (c *overrideIPCtx) IP() string { return c.ip }
+
+// Test_ClientIPReader_CustomCtx checks that a context which overrides IP() is read by
+// what its IP() returns when that differs from the walk, and by the walk otherwise.
+func Test_ClientIPReader_CustomCtx(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		ip     string
+		source clientip.Source
+	}{
+		{name: "an override", ip: "203.0.113.9", source: clientip.Custom},
+		{name: "the walk's own address", ip: "198.51.100.1", source: clientip.Peer},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := NewWithCustomCtx(func(app *App) CustomCtx {
+				return &overrideIPCtx{DefaultCtx: *NewDefaultCtx(app), ip: tc.ip}
+			})
+			fctx := &fasthttp.RequestCtx{}
+			fctx.SetRemoteAddr(&net.TCPAddr{IP: net.ParseIP("198.51.100.1"), Port: 1234})
+			ip, source := clientip.Of(apptest.CtxFor(t, app, fctx))
+			require.Equal(t, tc.ip, ip)
+			require.Equal(t, tc.source, source)
+		})
+	}
 }

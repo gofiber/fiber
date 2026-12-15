@@ -29,6 +29,7 @@ const (
 	causeZonedIP
 	causeNotOnTCP
 	causeNoPeerIP
+	causeCustomIP
 )
 
 // causeText says what each cause is. Some messages also say what to change.
@@ -47,6 +48,7 @@ var causeText = map[cause]string{
 	causeNotOnTCP: "the peer is not on TCP, so c.IP() is the 0.0.0.0 fasthttp reports for it; " +
 		"with UseRemoteIP, a UDP peer's own address is judged",
 	causeNoPeerIP: "the peer has no IP address: it is on no IP transport, or its address is empty",
+	causeCustomIP: "c.IP(), which the context overrides, is not one IP address",
 }
 
 // String returns what the cause is, for its warning.
@@ -155,6 +157,8 @@ func clientIPAddr(c fiber.Ctx) (netip.Addr, cause) {
 	if !ok {
 		if addr, ok = utils.ParseIPv6(ip); !ok {
 			switch {
+			case source == clientip.Custom:
+				return netip.Addr{}, causeCustomIP
 			case ip != "":
 				return netip.Addr{}, causeNotOneIP
 			case source == clientip.NoEntry:
@@ -168,6 +172,10 @@ func clientIPAddr(c fiber.Ctx) (netip.Addr, cause) {
 			return netip.Addr{}, causeZonedIP
 		}
 		addr = addr.Unmap()
+	}
+	if source == clientip.Custom {
+		// The context's own IP() chose this address, so it is judged as given.
+		return addr, 0
 	}
 	// fasthttp reports a peer that is not on TCP, such as a Unix socket, as 0.0.0.0.
 	_, onTCP := c.RequestCtx().RemoteAddr().(*net.TCPAddr)
