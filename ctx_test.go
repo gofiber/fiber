@@ -3134,30 +3134,6 @@ func Test_Ctx_IsProxyTrusted(t *testing.T) {
 	}
 }
 
-// Test_Ctx_IsProxyTrusted_UDPPeer pins that a UDP peer is judged by the 0.0.0.0
-// fasthttp's RemoteIP reports for it, which c.IP() and IsFromLocal read too, and
-// not by its own address.
-func Test_Ctx_IsProxyTrusted_UDPPeer(t *testing.T) {
-	t.Parallel()
-	peer := &net.UDPAddr{IP: net.ParseIP("203.0.113.9"), Port: 1234}
-	for _, tc := range []struct {
-		name    string
-		proxies []string
-		want    bool
-	}{
-		{name: "its address", proxies: []string{"203.0.113.9"}, want: false},
-		{name: "0.0.0.0", proxies: []string{"0.0.0.0"}, want: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			fctx := &fasthttp.RequestCtx{}
-			fctx.SetRemoteAddr(peer)
-			c := apptest.CtxFor(t, New(Config{TrustProxy: true, TrustProxyConfig: TrustProxyConfig{Proxies: tc.proxies}}), fctx)
-			require.Equal(t, tc.want, c.IsProxyTrusted())
-		})
-	}
-}
-
 // Test_Ctx_TrustProxy_EntrySpellings pins how a Proxies entry is read, for the
 // connecting peer (in its 16-byte and, for IPv4, its 4-byte form) and for an
 // X-Forwarded-For entry: host bits are masked, a prefix length may have a
@@ -3280,6 +3256,43 @@ func Test_Ctx_PortInHandler(t *testing.T) {
 	app.Get("/port", func(c Ctx) error { return c.SendString(c.Port()) })
 
 	apptest.ExpectBody(t, app, "/port", StatusOK, "0")
+}
+
+// Test_Ctx_UDPPeer pins that a UDP peer is read by its own address in c.IP(), in the
+// fallback of its X-Forwarded-For walk, in IsFromLocal and in IsProxyTrusted, and not
+// by the 0.0.0.0 fasthttp's RemoteIP reports for every peer that is not on TCP.
+func Test_Ctx_UDPPeer(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name        string
+		peer        string
+		header      string
+		wantIP      string
+		proxies     []string
+		wantTrusted bool
+		wantLocal   bool
+	}{
+		{name: "an untrusted peer", peer: "203.0.113.9", header: "198.51.100.7", wantIP: "203.0.113.9"},
+		{name: "a loopback peer", peer: "127.0.0.1", wantIP: "127.0.0.1", wantLocal: true},
+		{name: "trusted by its address", proxies: []string{"203.0.113.9"}, peer: "203.0.113.9", header: "198.51.100.7", wantIP: "198.51.100.7", wantTrusted: true},
+		{name: "trusted by its range", proxies: []string{"203.0.113.0/24"}, peer: "203.0.113.9", header: "198.51.100.7", wantIP: "198.51.100.7", wantTrusted: true},
+		{name: "not trusted through 0.0.0.0", proxies: []string{"0.0.0.0"}, peer: "203.0.113.66", header: "198.51.100.7", wantIP: "203.0.113.66"},
+		{name: "a header that ends the walk", proxies: []string{"203.0.113.9"}, peer: "203.0.113.9", header: "unknown", wantIP: "203.0.113.9", wantTrusted: true},
+		{name: "a trusted peer without the header", proxies: []string{"203.0.113.9"}, peer: "203.0.113.9", wantIP: "203.0.113.9", wantTrusted: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fctx := &fasthttp.RequestCtx{}
+			fctx.SetRemoteAddr(&net.UDPAddr{IP: net.ParseIP(tc.peer), Port: 1234})
+			if tc.header != "" {
+				fctx.Request.Header.Set(HeaderXForwardedFor, tc.header)
+			}
+			c := apptest.CtxFor(t, New(forwardedForProxies(tc.proxies...)), fctx)
+			require.Equal(t, tc.wantTrusted, c.IsProxyTrusted())
+			require.Equal(t, tc.wantIP, c.IP())
+			require.Equal(t, tc.wantLocal, c.IsFromLocal())
+		})
+	}
 }
 
 func Test_Ctx_IP(t *testing.T) {

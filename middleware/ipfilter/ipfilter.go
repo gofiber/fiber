@@ -27,7 +27,7 @@ const (
 	causeHeaderNoIP
 	causeFellBack
 	causeZonedIP
-	causeNotOnTCP
+	causeNotOnTCPOrUDP
 	causeNoPeerIP
 	causeCustomIP
 )
@@ -41,14 +41,13 @@ var causeText = map[cause]string{
 	causeNotOneIP: "c.IP() is not one IP address; " +
 		"when ProxyHeader is a chain such as X-Forwarded-For, set EnableIPValidation so that c.IP() is the client",
 	causeEmptyIP:    "c.IP() is empty: the trusted proxy sent no ProxyHeader",
-	causeHeaderNoIP: "the ProxyHeader holds 0.0.0.0 or no valid IP address, and the peer, which is not on TCP, has none",
+	causeHeaderNoIP: "the ProxyHeader holds 0.0.0.0 or no valid IP address, and the peer, which is on neither TCP nor UDP, has none",
 	causeFellBack: "the ProxyHeader holds an entry that is not an IP address, such as IP:port or unknown, " +
 		"so c.IP() fell back to a trusted proxy's own address; have every proxy send the bare client address",
-	causeZonedIP: "c.IP() carries an IPv6 zone, which names no client",
-	causeNotOnTCP: "the peer is not on TCP, so c.IP() is the 0.0.0.0 fasthttp reports for it; " +
-		"with UseRemoteIP, a UDP peer's own address is judged",
-	causeNoPeerIP: "the peer has no IP address: it is on no IP transport, or its address is empty",
-	causeCustomIP: "c.IP(), which the context overrides, is not one IP address",
+	causeZonedIP:       "c.IP() carries an IPv6 zone, which names no client",
+	causeNotOnTCPOrUDP: "the peer is on neither TCP nor UDP, so c.IP() is the 0.0.0.0 that stands for its missing address",
+	causeNoPeerIP:      "the peer has no IP address: it is on no IP transport, or its address is empty",
+	causeCustomIP:      "c.IP(), which the context overrides, is not one IP address",
 }
 
 // String returns what the cause is, for its warning.
@@ -177,9 +176,14 @@ func clientIPAddr(c fiber.Ctx) (netip.Addr, cause) {
 		// The context's own IP() chose this address, so it is judged as given.
 		return addr, 0
 	}
-	// fasthttp reports a peer that is not on TCP, such as a Unix socket, as 0.0.0.0.
-	_, onTCP := c.RequestCtx().RemoteAddr().(*net.TCPAddr)
-	placeholder := !onTCP && addr.IsUnspecified()
+	// c.IP() reads the address of a peer on TCP or UDP, and 0.0.0.0 stands for the
+	// missing address of a peer on any other transport, such as a Unix socket.
+	var hasAddr bool
+	switch c.RequestCtx().RemoteAddr().(type) {
+	case *net.TCPAddr, *net.UDPAddr:
+		hasAddr = true
+	}
+	placeholder := !hasAddr && addr.IsUnspecified()
 	switch {
 	case placeholder && (source == clientip.Entry || source == clientip.FellBack):
 		// The ProxyHeader names 0.0.0.0 or no IP address. The client may have written
@@ -192,7 +196,7 @@ func clientIPAddr(c fiber.Ctx) (netip.Addr, cause) {
 	case placeholder && c.IsFromUnixSocket():
 		return netip.Addr{}, causeUnixSocket
 	case placeholder:
-		return netip.Addr{}, causeNotOnTCP
+		return netip.Addr{}, causeNotOnTCPOrUDP
 	default:
 		return addr, 0
 	}

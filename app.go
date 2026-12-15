@@ -394,7 +394,7 @@ type Config struct { //nolint:govet // Aligning the struct fields is not necessa
 	CompressedFileSuffixes map[string]string `json:"compressed_file_suffixes"`
 
 	// ProxyHeader will enable c.IP() to return the value of the given header key
-	// By default c.IP() will return the Remote IP from the TCP connection
+	// By default c.IP() will return the peer's address
 	// This property can be useful if you are behind a load balancer: X-Forwarded-*
 	// NOTE: headers are easily spoofed and the detected IP addresses are unreliable.
 	//
@@ -557,7 +557,7 @@ type Config struct { //nolint:govet // Aligning the struct fields is not necessa
 	// But if the request IP is NOT in the TrustProxyConfig.Proxies allowlist, then:
 	//   1. c.Scheme() WON'T get value from X-Forwarded-Proto, X-Forwarded-Protocol, X-Forwarded-Ssl or X-Url-Scheme header,
 	//    will return https when a TLS connection is handled by the app, or http otherwise.
-	//   2. c.IP() WON'T get value from ProxyHeader header, will return RemoteIP() from fasthttp context
+	//   2. c.IP() WON'T get value from ProxyHeader header, will return the peer's address
 	//   3. c.Host() and c.Hostname() WON'T get value from X-Forwarded-Host header, fasthttp.Request.URI().Host()
 	//    will be used to get the hostname.
 	//

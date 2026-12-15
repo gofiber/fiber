@@ -336,8 +336,8 @@ type pipeAddr struct{}
 func (pipeAddr) Network() string { return "pipe" }
 func (pipeAddr) String() string  { return "pipe" }
 
-// Test_IPFilter_PeerNotOnTCP pins that the 0.0.0.0 fasthttp reports for a peer that is not on TCP names no
-// client address, and that UseRemoteIP reads a UDP peer's own address.
+// Test_IPFilter_PeerNotOnTCP pins that a UDP peer is judged by its own address, as c.IP() and UseRemoteIP
+// read it, and that the 0.0.0.0 standing for a peer on any other transport names no client address.
 func Test_IPFilter_PeerNotOnTCP(t *testing.T) {
 	t.Parallel()
 	udp := &net.UDPAddr{IP: net.ParseIP("198.51.100.1"), Port: 1234}
@@ -348,9 +348,12 @@ func Test_IPFilter_PeerNotOnTCP(t *testing.T) {
 		config Config
 		want   int
 	}{
-		{name: "UDP peer", peer: udp, config: Config{DeniedIPs: deny}, want: fiber.StatusForbidden},
+		{name: "UDP peer denied", peer: udp, config: Config{DeniedIPs: []string{"198.51.100.0/24"}}, want: fiber.StatusForbidden},
+		{name: "UDP peer allowed", peer: udp, config: Config{AllowedIPs: []string{"198.51.100.0/24"}}, want: fiber.StatusOK},
+		{name: "UDP peer outside the deny list", peer: udp, config: Config{DeniedIPs: deny}, want: fiber.StatusOK},
 		{name: "pipe peer", peer: pipeAddr{}, config: Config{DeniedIPs: deny}, want: fiber.StatusForbidden},
 		{name: "pipe peer, allow list naming 0.0.0.0", peer: pipeAddr{}, config: Config{AllowedIPs: []string{"0.0.0.0"}}, want: fiber.StatusForbidden},
+		{name: "UDP peer at 0.0.0.0, allow list naming it", peer: &net.UDPAddr{IP: net.IPv4zero, Port: 1234}, config: Config{AllowedIPs: []string{"0.0.0.0"}}, want: fiber.StatusOK},
 		{name: "pipe peer, AllowUnixSocket", peer: pipeAddr{}, config: Config{DeniedIPs: deny, AllowUnixSocket: true}, want: fiber.StatusForbidden},
 		{name: "remote pipe peer", peer: pipeAddr{}, config: Config{UseRemoteIP: true, DeniedIPs: deny}, want: fiber.StatusForbidden},
 		{name: "remote UDP peer denied", peer: udp, config: Config{UseRemoteIP: true, DeniedIPs: []string{"198.51.100.0/24"}}, want: fiber.StatusForbidden},
@@ -379,8 +382,7 @@ func Test_IPFilter_WhyNoClient(t *testing.T) {
 	}{
 		{name: "Unix socket", peer: socket, want: causeUnixSocket},
 		{name: "Unix socket, UseRemoteIP", peer: socket, remote: true, want: causeUnixSocketPeer},
-		{name: "pipe peer", peer: pipeAddr{}, want: causeNotOnTCP},
-		{name: "UDP peer", peer: &net.UDPAddr{IP: net.ParseIP("198.51.100.1")}, want: causeNotOnTCP},
+		{name: "pipe peer", peer: pipeAddr{}, want: causeNotOnTCPOrUDP},
 		{name: "pipe peer, UseRemoteIP", peer: pipeAddr{}, remote: true, want: causeNoPeerIP},
 		{name: "TCP peer without an IP", peer: &net.TCPAddr{}, want: causeNoPeerIP},
 		{name: "TCP peer without an IP, UseRemoteIP", peer: &net.TCPAddr{}, remote: true, want: causeNoPeerIP},
