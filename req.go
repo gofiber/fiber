@@ -890,10 +890,10 @@ func (r *DefaultReq) Port() string {
 
 // IP returns the client's IP address. When the request comes from a trusted proxy (see
 // [TrustProxyConfig]) and Config.ProxyHeader is set, the value is taken from that header.
-// With Config.EnableIPValidation enabled and proxy IPs or ranges configured (Proxies,
-// Loopback, Private or LinkLocal), the X-Forwarded-For chain is walked right-to-left, every
-// trusted proxy IP is skipped and the first non-trusted IP is returned; with validation
-// enabled but only UnixSocket trusted, the first valid IP from the left is returned. With
+// With Config.EnableIPValidation enabled, the X-Forwarded-For chain is walked right-to-left,
+// every trusted proxy IP (Proxies, Loopback, Private or LinkLocal) is skipped and the first
+// non-trusted IP is returned; with only UnixSocket trusted there is nothing to skip, so it is
+// the rightmost entry, the one the proxy on the socket appended. With
 // validation disabled (the default), the raw header value is returned as-is, which for
 // X-Forwarded-For may be the whole comma-separated chain. Enable validation whenever the
 // result is used as a single client identifier and the header can carry a chain, for example
@@ -959,18 +959,11 @@ func (r *DefaultReq) extractIPFromHeader(header string) string {
 	}
 
 	headerValue := proxyHeaderValue(r, header)
-	hasTrustedProxyConfig := r.hasTrustedProxyConfig()
-	if !hasTrustedProxyConfig {
-		for start := 0; start <= len(headerValue); {
-			var ipStr string
-			ipStr, start = headerlist.Next(headerValue, start)
-			ipStr = headerlist.TrimOWS(ipStr)
-			if isValidProxyIP(ipStr) {
-				return ipStr
-			}
-		}
-	}
 
+	// The chain is walked from the right, past the trusted proxies. With only
+	// UnixSocket trusted there is no proxy address to skip, so the client is the
+	// rightmost entry, the one the proxy on the socket appended: the leftmost valid
+	// one could have been written by the client.
 	var leftmostIP string
 
 	for end := len(headerValue); end > 0; {
@@ -1016,12 +1009,6 @@ func isValidProxyIP(ipStr string) bool {
 		return utils.IsIPv6(ipStr)
 	}
 	return strings.IndexByte(ipStr, '.') >= 0 && utils.IsIPv4(ipStr)
-}
-
-// hasTrustedProxyConfig returns true if any trusted proxy configuration is set.
-func (r *DefaultReq) hasTrustedProxyConfig() bool {
-	cfg := &r.c.app.config.TrustProxyConfig
-	return !cfg.trusted.Empty() || cfg.Loopback || cfg.Private || cfg.LinkLocal
 }
 
 // isTrustedProxyIP checks whether the given IP string matches any configured trusted proxy.

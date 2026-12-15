@@ -3481,16 +3481,50 @@ func Test_Ctx_IP_StripTrustedProxies(t *testing.T) {
 	}
 }
 
+// Test_Ctx_IP_UnixSocketChain pins the X-Forwarded-For entry c.IP() returns, with
+// EnableIPValidation, for a peer on a Unix socket trusted only through UnixSocket:
+// there is no proxy address to skip, so it is the rightmost entry, the one the proxy
+// on the socket appended, and one there that is not an IP address ends the walk.
+func Test_Ctx_IP_UnixSocketChain(t *testing.T) {
+	t.Parallel()
+	app := New(Config{TrustProxy: true, ProxyHeader: HeaderXForwardedFor, EnableIPValidation: true, TrustProxyConfig: TrustProxyConfig{UnixSocket: true}})
+	for _, tc := range []struct{ name, header, want string }{
+		{name: "the entry the proxy appended", header: "198.51.100.7, 203.0.113.66", want: "203.0.113.66"},
+		{name: "a single entry", header: "203.0.113.66", want: "203.0.113.66"},
+		{name: "empty elements around it", header: " , 203.0.113.66, ", want: "203.0.113.66"},
+		{name: "an entry that is not an IP address", header: "198.51.100.7, unknown", want: "0.0.0.0"},
+		{name: "an entry with a port", header: "198.51.100.7, 203.0.113.66:51234", want: "0.0.0.0"},
+		{name: "no header", want: "0.0.0.0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fctx := &fasthttp.RequestCtx{}
+			fctx.SetRemoteAddr(&net.UnixAddr{Name: "/run/app.sock", Net: "unix"})
+			if tc.header != "" {
+				fctx.Request.Header.Set(HeaderXForwardedFor, tc.header)
+			}
+			c := apptest.CtxFor(t, app, fctx)
+			require.True(t, c.IsProxyTrusted())
+			require.Equal(t, tc.want, c.IP())
+		})
+	}
+}
+
 func Test_Ctx_IP_ProxyHeader_NoTrustedProxies(t *testing.T) {
 	t.Parallel()
 	c := apptest.Ctx(t, New(Config{ProxyHeader: HeaderXForwardedFor, EnableIPValidation: true}))
 
+	// With no proxy address to skip, the walk returns the rightmost entry.
 	c.Request().Header.Set(HeaderXForwardedFor, "invalid, 203.0.113.50, 10.0.0.1")
-	require.Equal(t, "203.0.113.50", c.extractIPFromHeader(HeaderXForwardedFor))
+	require.Equal(t, "10.0.0.1", c.extractIPFromHeader(HeaderXForwardedFor))
 
-	// The left-to-right walk trims HTAB as OWS too (RFC 9110 Section 5.6.3)
-	c.Request().Header.Set(HeaderXForwardedFor, "invalid,\t203.0.113.50\t,\t10.0.0.1")
-	require.Equal(t, "203.0.113.50", c.extractIPFromHeader(HeaderXForwardedFor))
+	// It trims HTAB as OWS too (RFC 9110 Section 5.6.3)
+	c.Request().Header.Set(HeaderXForwardedFor, "invalid,\t203.0.113.50\t,\t10.0.0.1\t")
+	require.Equal(t, "10.0.0.1", c.extractIPFromHeader(HeaderXForwardedFor))
+
+	// An entry there that is not an IP address ends the walk, so nothing left of it is read.
+	c.Request().Header.Set(HeaderXForwardedFor, "203.0.113.50, invalid")
+	require.Equal(t, "0.0.0.0", c.extractIPFromHeader(HeaderXForwardedFor))
 }
 
 // wireRequestCtx returns a fasthttp context for the request raw, read off the wire as a server does, so that its raw
@@ -3780,68 +3814,68 @@ func Test_Ctx_ForwardedIPScanning(t *testing.T) {
 	for _, tc := range []struct {
 		name             string
 		header           string
-		firstValidIP     string
+		rightmostIP      string
 		firstUntrustedIP string
 		ips              []string
 		validatedIPs     []string
 	}{
 		{
 			name: "empty header", header: "", ips: []string{}, validatedIPs: []string{},
-			firstValidIP: remoteIP, firstUntrustedIP: remoteIP,
+			rightmostIP: remoteIP, firstUntrustedIP: remoteIP,
 		},
 		{
 			name: "only commas", header: ",,,", ips: []string{}, validatedIPs: []string{},
-			firstValidIP: remoteIP, firstUntrustedIP: remoteIP,
+			rightmostIP: remoteIP, firstUntrustedIP: remoteIP,
 		},
 		{
 			name: "only optional whitespace", header: " \t,\t , ", ips: []string{}, validatedIPs: []string{},
-			firstValidIP: remoteIP, firstUntrustedIP: remoteIP,
+			rightmostIP: remoteIP, firstUntrustedIP: remoteIP,
 		},
 		{
 			name: "unvalidated tokens with two commas", header: "a,,b",
 			ips: []string{"a", "b"}, validatedIPs: []string{},
-			firstValidIP: remoteIP, firstUntrustedIP: remoteIP,
+			rightmostIP: remoteIP, firstUntrustedIP: remoteIP,
 		},
 		{
 			name: "unvalidated tokens with three commas", header: "a,,,b",
 			ips: []string{"a", "b"}, validatedIPs: []string{},
-			firstValidIP: remoteIP, firstUntrustedIP: remoteIP,
+			rightmostIP: remoteIP, firstUntrustedIP: remoteIP,
 		},
 		{
 			name: "leading and trailing commas", header: ",203.0.113.50,",
 			ips: []string{"203.0.113.50"}, validatedIPs: []string{"203.0.113.50"},
-			firstValidIP: "203.0.113.50", firstUntrustedIP: "203.0.113.50",
+			rightmostIP: "203.0.113.50", firstUntrustedIP: "203.0.113.50",
 		},
 		{
 			name: "two adjacent commas", header: "203.0.113.50,,10.0.0.1",
 			ips: []string{"203.0.113.50", "10.0.0.1"}, validatedIPs: []string{"203.0.113.50", "10.0.0.1"},
-			firstValidIP: "203.0.113.50", firstUntrustedIP: "203.0.113.50",
+			rightmostIP: "10.0.0.1", firstUntrustedIP: "203.0.113.50",
 		},
 		{
 			name: "three adjacent commas", header: "203.0.113.50,,,10.0.0.1",
 			ips: []string{"203.0.113.50", "10.0.0.1"}, validatedIPs: []string{"203.0.113.50", "10.0.0.1"},
-			firstValidIP: "203.0.113.50", firstUntrustedIP: "203.0.113.50",
+			rightmostIP: "10.0.0.1", firstUntrustedIP: "203.0.113.50",
 		},
 		{
 			name: "whitespace-only elements", header: " \t,\t203.0.113.50\t, \t",
 			ips: []string{"203.0.113.50"}, validatedIPs: []string{"203.0.113.50"},
-			firstValidIP: "203.0.113.50", firstUntrustedIP: "203.0.113.50",
+			rightmostIP: "203.0.113.50", firstUntrustedIP: "203.0.113.50",
 		},
 		{
 			name: "non-OWS stays invalid", header: "\v203.0.113.50, ::ffff:192.0.2.1",
 			ips: []string{"\v203.0.113.50", "::ffff:192.0.2.1"}, validatedIPs: []string{"::ffff:192.0.2.1"},
-			firstValidIP: "::ffff:192.0.2.1", firstUntrustedIP: "::ffff:192.0.2.1",
+			rightmostIP: "::ffff:192.0.2.1", firstUntrustedIP: "::ffff:192.0.2.1",
 		},
 		{
 			name: "selection direction", header: "198.51.100.9,,203.0.113.50,10.0.0.1,10.0.0.2,",
 			ips:          []string{"198.51.100.9", "203.0.113.50", "10.0.0.1", "10.0.0.2"},
 			validatedIPs: []string{"198.51.100.9", "203.0.113.50", "10.0.0.1", "10.0.0.2"},
-			firstValidIP: "198.51.100.9", firstUntrustedIP: "203.0.113.50",
+			rightmostIP:  "10.0.0.2", firstUntrustedIP: "203.0.113.50",
 		},
 		{
 			name: "only trusted valid IPs", header: "invalid,,10.0.0.1,10.0.0.2",
 			ips: []string{"invalid", "10.0.0.1", "10.0.0.2"}, validatedIPs: []string{"10.0.0.1", "10.0.0.2"},
-			firstValidIP: "10.0.0.1", firstUntrustedIP: "10.0.0.1",
+			rightmostIP: "10.0.0.2", firstUntrustedIP: "10.0.0.1",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -3856,7 +3890,7 @@ func Test_Ctx_ForwardedIPScanning(t *testing.T) {
 					c := ctxFromIP(t, New(config), remoteIP)
 					c.Request().Header.Set(HeaderXForwardedFor, tc.header)
 
-					wantIPs, wantIP := tc.validatedIPs, tc.firstValidIP
+					wantIPs, wantIP := tc.validatedIPs, tc.rightmostIP
 					switch mode {
 					case "raw":
 						wantIPs, wantIP = tc.ips, tc.header
