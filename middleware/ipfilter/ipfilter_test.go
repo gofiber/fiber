@@ -194,6 +194,8 @@ func Test_IPFilter_UnixSocket(t *testing.T) {
 	t.Parallel()
 	socket := &net.UnixAddr{Name: "/run/app.sock", Net: "unix"}
 	trustSocket := fiber.Config{TrustProxy: true, ProxyHeader: "X-Real-IP", TrustProxyConfig: fiber.TrustProxyConfig{UnixSocket: true}}
+	validatedSocket := trustSocket
+	validatedSocket.EnableIPValidation = true
 	trustSocketChain := fiber.Config{TrustProxy: true, ProxyHeader: fiber.HeaderXForwardedFor, TrustProxyConfig: fiber.TrustProxyConfig{UnixSocket: true}}
 	deny := []string{"192.0.2.0/24"}
 	allow := []string{"10.0.0.0/8"}
@@ -216,6 +218,12 @@ func Test_IPFilter_UnixSocket(t *testing.T) {
 		{name: "trusted socket names no address", appConfig: trustSocket, config: Config{AllowedIPs: allow, AllowUnixSocket: true}, header: []string{"X-Real-IP", "junk"}, want: fiber.StatusForbidden},
 		{name: "trusted socket names a zoned address", appConfig: trustSocket, config: Config{AllowedIPs: allow, AllowUnixSocket: true}, header: []string{"X-Real-IP", "fe80::1%eth0"}, want: fiber.StatusForbidden},
 		{name: "trusted socket passes a chain", appConfig: trustSocketChain, config: Config{AllowedIPs: allow, AllowUnixSocket: true}, header: []string{fiber.HeaderXForwardedFor, "10.1.2.3, 11.0.0.1"}, want: fiber.StatusForbidden},
+		{name: "trusted socket names 0.0.0.0", appConfig: trustSocket, config: Config{AllowedIPs: allow, AllowUnixSocket: true}, header: []string{"X-Real-IP", "0.0.0.0"}, want: fiber.StatusForbidden},
+		// With validation, a header holding no valid address makes c.IP() the socket's 0.0.0.0.
+		{name: "validated socket header names no address", appConfig: validatedSocket, config: Config{AllowedIPs: allow, AllowUnixSocket: true}, header: []string{"X-Real-IP", "junk"}, want: fiber.StatusForbidden},
+		{name: "validated socket header names 0.0.0.0", appConfig: validatedSocket, config: Config{AllowedIPs: allow, AllowUnixSocket: true}, header: []string{"X-Real-IP", "0.0.0.0"}, want: fiber.StatusForbidden},
+		{name: "validated socket names no client", appConfig: validatedSocket, config: Config{AllowedIPs: allow, AllowUnixSocket: true}, want: fiber.StatusOK},
+		{name: "validated socket header blank", appConfig: validatedSocket, config: Config{AllowedIPs: allow, AllowUnixSocket: true}, header: []string{"X-Real-IP", " , "}, want: fiber.StatusOK},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

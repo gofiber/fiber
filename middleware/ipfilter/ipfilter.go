@@ -9,6 +9,7 @@ import (
 	"github.com/gofiber/utils/v2"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/headerlist"
 	"github.com/gofiber/fiber/v3/internal/iprange"
 	"github.com/gofiber/fiber/v3/log"
 )
@@ -19,9 +20,10 @@ var (
 		"set ProxyHeader and trust the socket with TrustProxyConfig.UnixSocket, or admit such requests with AllowUnixSocket")
 	errNotOneIP = errors.New("c.IP() is not one IP address; " +
 		"when ProxyHeader is a chain such as X-Forwarded-For, set EnableIPValidation so that c.IP() is the client")
-	errEmptyIP  = errors.New("c.IP() is empty: the trusted proxy sent no ProxyHeader")
-	errZonedIP  = errors.New("c.IP() carries an IPv6 zone, which names no client")
-	errNoPeerIP = errors.New("the peer has no IP address")
+	errEmptyIP    = errors.New("c.IP() is empty: the trusted proxy sent no ProxyHeader")
+	errHeaderNoIP = errors.New("the ProxyHeader on a Unix socket holds 0.0.0.0 or no valid IP address")
+	errZonedIP    = errors.New("c.IP() carries an IPv6 zone, which names no client")
+	errNoPeerIP   = errors.New("the peer has no IP address")
 )
 
 // New creates a middleware that admits or refuses a request by its client address:
@@ -126,9 +128,29 @@ func clientIPAddr(c fiber.Ctx) (netip.Addr, error) {
 		}
 		addr = addr.Unmap()
 	}
-	// fasthttp reports a peer that is not on TCP, a Unix socket, as 0.0.0.0.
+	// fasthttp reports a peer that is not on TCP, a Unix socket, as 0.0.0.0. An
+	// unspecified c.IP() on a socket whose trusted proxy sent a ProxyHeader came from
+	// that header, written as 0.0.0.0 or holding no valid address (EnableIPValidation
+	// then falls back to the peer): the client may have written it, so it names no
+	// address rather than no client.
 	if addr.IsUnspecified() && c.IsFromUnixSocket() {
+		if proxyHeaderSent(c) {
+			return netip.Addr{}, errHeaderNoIP
+		}
 		return netip.Addr{}, errUnixSocket
 	}
 	return addr, nil
+}
+
+// proxyHeaderSent reports whether c.IP() read the app's ProxyHeader and the request
+// carries an element of it.
+func proxyHeaderSent(c fiber.Ctx) bool {
+	header := c.App().Config().ProxyHeader
+	if header == "" || !c.IsProxyTrusted() {
+		return false
+	}
+	for range headerlist.AllLines(c.Request().Header.PeekAll(header)) {
+		return true
+	}
+	return false
 }

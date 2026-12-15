@@ -185,7 +185,7 @@ A request whose client address cannot be judged is refused with `ErrNoClientIP`,
 - an IPv6 address with a zone;
 - a request that arrived over a Unix domain socket and names no client address, which fasthttp reports as `0.0.0.0`. Trust the socket with `TrustProxyConfig.UnixSocket` and set `ProxyHeader` to judge the client a proxy on the socket names, or set `AllowUnixSocket` to admit such requests.
 
-`AllowUnixSocket` admits a request on a Unix socket only when it names no client address: the peer on the socket has none, or a trusted proxy on the socket sent no `ProxyHeader`. A `ProxyHeader` value that is not one address, such as a chain or a zoned address, is refused all the same, since the client may have written it.
+`AllowUnixSocket` admits a request on a Unix socket only when it names no client address: the peer on the socket has none, or a trusted proxy on the socket sent no `ProxyHeader`. A `ProxyHeader` value that is not one address, such as a chain or a zoned address, is refused all the same, since the client may have written it, and so is one that names `0.0.0.0` or, with `EnableIPValidation`, holds no valid address.
 
 The middleware can only judge the address the app trusts. With only `UnixSocket` trusted, `c.IP()` is the leftmost `X-Forwarded-For` entry, which the client writes unless the proxy overwrites the header, and with `Private`, `Loopback` or `LinkLocal` trusted, a client in those ranges can supply its own entry. List your proxies in `TrustProxyConfig.Proxies` and have the proxy set or overwrite the header.
 

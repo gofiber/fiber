@@ -47,6 +47,10 @@ func (s *Set) Empty() bool {
 // Contains reports whether addr is in the set. An IPv4-mapped IPv6 address is read as
 // the IPv4 address it carries, and a zoned address matches no entry.
 func (s *Set) Contains(addr netip.Addr) bool {
+	// Unmap drops the zone of an IPv4-mapped address, so refuse a zone first.
+	if addr.Zone() != "" {
+		return false
+	}
 	addr = addr.Unmap()
 	if len(s.addrs) > 0 {
 		if _, ok := s.addrs[addr]; ok {

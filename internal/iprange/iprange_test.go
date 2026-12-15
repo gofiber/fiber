@@ -114,6 +114,8 @@ func Test_Set_Contains(t *testing.T) {
 		{addr: "2001:db8:2::1", want: false},
 		{addr: "fe80::1", want: true},
 		{addr: "fe80::1%eth0", want: false}, // a zoned address never matches a prefix
+		{addr: "::ffff:10.0.0.5%eth0", want: false},
+		{addr: "::ffff:192.168.10.20%eth0", want: false},
 	} {
 		t.Run(tc.addr, func(t *testing.T) {
 			t.Parallel()
