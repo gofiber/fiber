@@ -125,32 +125,29 @@ func (SlidingWindow) New(cfg *Config) fiber.Handler {
 			if giveBack && manager.copiesKeys() {
 				key = utils.CopyString(key)
 			}
-			// The header correction below must not overwrite a Retry-After
-			// LimitReached wrote itself, not even one equal to the wait it
-			// would have been told, which no value comparison can tell from
-			// our own write. So when a correction may follow, the header is
-			// left absent while LimitReached runs and written afterwards:
-			// present then means the handler wrote it, absent means ours
-			// to write, with the wait of the state the refusal leaves.
+			// LimitReached is told the counted wait, as reject tells it in
+			// every window, and the header is corrected afterwards to the
+			// wait of the state the refusal leaves, but only while it still
+			// holds exactly the bytes reject wrote: a Retry-After the
+			// handler wrote itself is left alone.
 			correctable := giveBack && !cfg.DisableHeaders && skippedRetryAfter != retryAfter
-			if correctable {
-				err = cfg.rejectWithoutRetryAfter(c)
-			} else {
-				err = cfg.reject(c, retryAfter)
-			}
+			err = cfg.reject(c, retryAfter)
 			// A timed-out request is answered by the timeout response, not by
 			// this one, so its header is left alone (see setRateLimitHeaders).
-			untouched := correctable && timeoutResponse(c) == nil && !retryAfterPresent(c)
+			untouched := correctable && timeoutResponse(c) == nil && retryAfterUntouched(c, retryAfter)
 			if giveBack && cfg.skipsRefusal(c, err) {
 				// The hit is given back below, so the wait told is the skipped one.
 				if untouched {
-					cfg.setRetryAfter(c, skippedRetryAfter)
+					// The untouched line may sit under another casing, which
+					// SetCanonical would leave beside the corrected value.
+					deleteRetryAfter(c)
+					setRetryAfter(c, skippedRetryAfter)
 				}
 				if countErr := countSliding(reqCtx, cfg, manager, mu, key, windowExpiresAt, windowSec, -1); countErr != nil {
 					return countErr
 				}
 			} else if untouched {
-				cfg.setRetryAfter(c, retryAfter)
+				setRetryAfter(c, retryAfter)
 			}
 			return err
 		}
