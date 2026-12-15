@@ -120,18 +120,8 @@ func (cfg *Config) reject(c fiber.Ctx, retryAfter uint64) error {
 	// A LimitReached that only writes a body, as c.SendFile does, would otherwise answer 200.
 	c.Status(fiber.StatusTooManyRequests)
 	if !cfg.DisableHeaders {
-		cfg.setRetryAfter(c, retryAfter)
+		setRetryAfter(c, retryAfter)
 	}
-	return cfg.LimitReached(c)
-}
-
-// rejectWithoutRetryAfter is reject with the Retry-After header left absent, for a caller
-// that writes it after LimitReached runs (see SlidingWindow): any value already there is
-// removed, so a header present afterwards is one LimitReached wrote itself, whatever it
-// holds, and an absent one is the caller's to write.
-func (cfg *Config) rejectWithoutRetryAfter(c fiber.Ctx) error {
-	c.Status(fiber.StatusTooManyRequests)
-	deleteRetryAfter(c)
 	return cfg.LimitReached(c)
 }
 
@@ -147,19 +137,27 @@ func deleteRetryAfter(c fiber.Ctx) {
 	}
 }
 
-// retryAfterPresent reports whether a Retry-After line is there, under any casing and
-// even with an empty value, which a handler may have set on purpose.
-func retryAfterPresent(c fiber.Ctx) bool {
-	for _, key := range c.Response().Header.PeekKeys() {
+// retryAfterUntouched reports whether the only Retry-After line, under any casing, still
+// holds exactly the bytes setRetryAfter wrote for retryAfter. A handler that wrote anything
+// else, or another line beside it, owns the header; one that set the same value again gets
+// the correction, as the bytes cannot tell its write from the limiter's.
+func retryAfterUntouched(c fiber.Ctx, retryAfter uint64) bool {
+	h := &c.Response().Header
+	want := utils.FormatUint(retryAfter)
+	found := false
+	for _, key := range h.PeekKeys() {
 		if utils.EqualFold(utils.UnsafeString(key), fiber.HeaderRetryAfter) {
-			return true
+			if found || utils.UnsafeString(h.Peek(utils.UnsafeString(key))) != want {
+				return false
+			}
+			found = true
 		}
 	}
-	return false
+	return found
 }
 
 // setRetryAfter writes the Retry-After header, replacing any value already there.
-func (cfg *Config) setRetryAfter(c fiber.Ctx, retryAfter uint64) {
+func setRetryAfter(c fiber.Ctx, retryAfter uint64) {
 	if _, ok := c.(*fiber.DefaultCtx); ok {
 		// Retry-After is already canonical, so SetCanonical stores the line
 		// c.Set would, copying the value out of the stack buffer.
