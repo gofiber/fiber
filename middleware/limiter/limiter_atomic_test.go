@@ -365,7 +365,9 @@ func Test_Limiter_AtomicFixedWindow_CreditHeldIntoNextWindow(t *testing.T) {
 				_, _, err := counters.IncrementWithContext(context.Background(), counterPrefix+"0.0.0.0", 1, time.Second)
 				require.NoError(t, err)
 			}
-			apptest.Expect(t, app, tc.path, tc.code)
+			// The credit waits out its 980ms deadline in real time, too close to app.Test's default of one second.
+			resp := apptest.Do(t, app, tc.path, fiber.TestConfig{Timeout: 10 * time.Second, FailOnTimeout: true})
+			require.Equal(t, tc.code, resp.StatusCode)
 			require.Equal(t, []byte("1"), counters.Data[counterPrefix+"0.0.0.0"], "the next window keeps its hit")
 		})
 	}
