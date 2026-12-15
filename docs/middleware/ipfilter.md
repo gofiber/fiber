@@ -205,6 +205,7 @@ A request whose client address cannot be judged is refused with `ErrNoClientIP`,
 - with `EnableIPValidation`, a `ProxyHeader` entry that is not an IP address, such as `unknown` or the `IP:port` some load balancers write, with nothing but trusted proxies to its right. `c.IP()` stops reading the chain at that entry and falls back to the last trusted proxy it passed, or to the peer, so the address it returns is a proxy's and not the client's. Such an entry left of the client's own address changes nothing: `unknown, 203.0.113.9` is judged as `203.0.113.9`;
 - an IPv6 address with a zone;
 - a request whose peer is on neither TCP nor UDP and that names no client address, since `c.IP()` reads such a peer as `0.0.0.0`: one over a Unix domain socket, an in-memory pipe or another custom listener. On a Unix socket, trust the socket with `TrustProxyConfig.UnixSocket` and set `ProxyHeader` to judge the client that a proxy on the socket names, or set `AllowUnixSocket` to admit such requests.
+- a `c.IP()` that a custom context overrides to return `0.0.0.0` or `::`, such as an override that returns fasthttp's `RemoteIP`, which reports every peer that is not on TCP, a UDP one included, as `0.0.0.0`.
 
 The first time a middleware refuses a request for one of these causes, it logs a warning that names the cause and, for some of them, what to change. Each cause is logged once, so a harmless first refusal, such as a health check from the proxy, does not hide another cause.
 

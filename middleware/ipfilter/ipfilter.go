@@ -47,7 +47,8 @@ var causeText = map[cause]string{
 	causeZonedIP:       "c.IP() carries an IPv6 zone, which names no client",
 	causeNotOnTCPOrUDP: "the peer is on neither TCP nor UDP, so c.IP() is the 0.0.0.0 that stands for its missing address",
 	causeNoPeerIP:      "the peer has no IP address: it is on no IP transport, or its address is empty",
-	causeCustomIP:      "c.IP(), which the context overrides, is not one IP address",
+	causeCustomIP: "c.IP(), which the context overrides, is not one IP address, or is 0.0.0.0 or ::, " +
+		"such as the 0.0.0.0 fasthttp's RemoteIP reports for any peer not on TCP",
 }
 
 // String returns what the cause is, for its warning.
@@ -173,7 +174,11 @@ func clientIPAddr(c fiber.Ctx) (netip.Addr, cause) {
 		addr = addr.Unmap()
 	}
 	if source == clientip.Custom {
-		// The context's own IP() chose this address, so it is judged as given.
+		// The context's own IP() chose this address, so it is judged as given, unless it is
+		// 0.0.0.0 or ::, as an override that returns fasthttp's RemoteIP gives for a UDP peer.
+		if addr.IsUnspecified() {
+			return netip.Addr{}, causeCustomIP
+		}
 		return addr, 0
 	}
 	// c.IP() reads the address of a peer on TCP or UDP, and 0.0.0.0 stands for the
