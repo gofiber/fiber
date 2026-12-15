@@ -84,18 +84,6 @@ func (SlidingWindow) New(cfg *Config) fiber.Handler {
 		if remaining < 0 && !cfg.DisableHeaders {
 			retryAfter = e.retryAfter(ts, windowSec, maxRequests)
 		}
-		// A custom LimitReached is judged by the status it answers, which is
-		// only known after it runs, so the header above is read off the entry
-		// with the hit counted. If the refusal turns out skipped, the hit is
-		// given back and the wait is the one the built-in handler would have
-		// told: read it off the entry without the hit now, while it is here,
-		// and correct the header then.
-		skippedRetryAfter := retryAfter
-		if skipping && cfg.customLimitReached && !cfg.DisableHeaders {
-			e.currHits--
-			skippedRetryAfter = e.retryAfter(ts, windowSec, maxRequests)
-			e.currHits++
-		}
 
 		// Update storage. Garbage collect when the next window ends.
 		// |--------------------------|--------------------------|
@@ -125,29 +113,13 @@ func (SlidingWindow) New(cfg *Config) fiber.Handler {
 			if giveBack && manager.copiesKeys() {
 				key = utils.CopyString(key)
 			}
-			// LimitReached is told the counted wait, as reject tells it in
-			// every window, and the header is corrected afterwards to the
-			// wait of the state the refusal leaves, but only while it still
-			// holds exactly the bytes reject wrote: a Retry-After the
-			// handler wrote itself is left alone.
-			correctable := giveBack && !cfg.DisableHeaders && skippedRetryAfter != retryAfter
+			// Retry-After stays the counted wait LimitReached saw: a little longer than
+			// needed when the hit is given back below, never shorter.
 			err = cfg.reject(c, retryAfter)
-			// A timed-out request is answered by the timeout response, not by
-			// this one, so its header is left alone (see setRateLimitHeaders).
-			untouched := correctable && timeoutResponse(c) == nil && retryAfterUntouched(c, retryAfter)
 			if giveBack && cfg.skipsRefusal(c, err) {
-				// The hit is given back below, so the wait told is the skipped one.
-				if untouched {
-					// The untouched line may sit under another casing, which
-					// SetCanonical would leave beside the corrected value.
-					deleteRetryAfter(c)
-					setRetryAfter(c, skippedRetryAfter)
-				}
 				if countErr := countSliding(reqCtx, cfg, manager, mu, key, windowExpiresAt, windowSec, -1); countErr != nil {
 					return countErr
 				}
-			} else if untouched {
-				setRetryAfter(c, retryAfter)
 			}
 			return err
 		}

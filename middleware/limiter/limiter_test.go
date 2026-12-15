@@ -1034,10 +1034,9 @@ func Test_Limiter_Sliding_RetryAfter(t *testing.T) {
 }
 
 // A custom LimitReached is judged by the status it answers, so the sliding window cannot know
-// before it runs whether the refusal hit will be given back. The Retry-After it is told must
-// still be the wait of the state the refusal leaves: without the hit when a Skip option skips
-// its status, as the built-in handler tells, and with it when the status counts. A header the
-// handler set itself is left alone.
+// before it runs whether the refusal hit will be given back. The Retry-After it is told is the
+// wait with the hit counted, and that is the header sent: a little longer than needed when a Skip
+// option gives the hit back, never shorter. A header the handler set itself is left alone.
 func Test_Limiter_Sliding_CustomRefusalRetryAfter(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -1050,7 +1049,7 @@ func Test_Limiter_Sliding_CustomRefusalRetryAfter(t *testing.T) {
 		preset       bool
 	}{
 		{
-			name: "SkipFailedRequests, 429 skipped", skipFailed: true, fillStatus: fiber.StatusOK, status: fiber.StatusTooManyRequests, want: 15 * time.Second,
+			name: "SkipFailedRequests, 429 skipped", skipFailed: true, fillStatus: fiber.StatusOK, status: fiber.StatusTooManyRequests, want: 17 * time.Second,
 			limitReached: func(c fiber.Ctx) error { return c.Status(fiber.StatusTooManyRequests).SendString("refused") },
 		},
 		{
@@ -1058,7 +1057,7 @@ func Test_Limiter_Sliding_CustomRefusalRetryAfter(t *testing.T) {
 			limitReached: func(c fiber.Ctx) error { return c.Status(fiber.StatusOK).SendString("refused") },
 		},
 		{
-			name: "SkipSuccessfulRequests, 200 skipped", fillStatus: fiber.StatusInternalServerError, status: fiber.StatusOK, want: 15 * time.Second,
+			name: "SkipSuccessfulRequests, 200 skipped", fillStatus: fiber.StatusInternalServerError, status: fiber.StatusOK, want: 17 * time.Second,
 			limitReached: func(c fiber.Ctx) error { return c.Status(fiber.StatusOK).SendString("refused") },
 		},
 		{
@@ -1073,16 +1072,7 @@ func Test_Limiter_Sliding_CustomRefusalRetryAfter(t *testing.T) {
 			},
 		},
 		// A header the handler wrote itself is kept, even in a form the limiter
-		// itself might have produced, such as 017. One equal to the wait it was
-		// told cannot be told from the limiter's own write, so the correction
-		// shortens it to 15 like an untouched header.
-		{
-			name: "SkipFailedRequests, handler header equal to told wait corrected", skipFailed: true, fillStatus: fiber.StatusOK, status: fiber.StatusTooManyRequests, want: 15 * time.Second,
-			limitReached: func(c fiber.Ctx) error {
-				c.Set(fiber.HeaderRetryAfter, "17")
-				return c.Status(fiber.StatusTooManyRequests).SendString("refused")
-			},
-		},
+		// itself might have produced, such as 017.
 		{
 			name: "SkipFailedRequests, handler header 017 kept", skipFailed: true, fillStatus: fiber.StatusOK, status: fiber.StatusTooManyRequests, want: 17 * time.Second,
 			limitReached: func(c fiber.Ctx) error {
@@ -1097,10 +1087,9 @@ func Test_Limiter_Sliding_CustomRefusalRetryAfter(t *testing.T) {
 				return c.Status(fiber.StatusOK).SendString("refused")
 			},
 		},
-		// A header an earlier handler set is the limiter's to replace, not the
-		// custom handler's write: untouched, the correction still applies.
+		// A header an earlier handler set is the limiter's to replace, not the custom handler's write.
 		{
-			name: "SkipFailedRequests, preset header corrected", skipFailed: true, preset: true, fillStatus: fiber.StatusOK, status: fiber.StatusTooManyRequests, want: 15 * time.Second,
+			name: "SkipFailedRequests, preset header replaced", skipFailed: true, preset: true, fillStatus: fiber.StatusOK, status: fiber.StatusTooManyRequests, want: 17 * time.Second,
 			limitReached: func(c fiber.Ctx) error { return c.Status(fiber.StatusTooManyRequests).SendString("refused") },
 		},
 		// An empty header the handler set on purpose is its write too, kept as is.
@@ -1141,20 +1130,19 @@ func Test_Limiter_Sliding_CustomRefusalRetryAfter(t *testing.T) {
 }
 
 // The custom LimitReached of a sliding-window refusal sees the Retry-After reject
-// wrote, as in the fixed and atomic windows, even when a Skip option may give the
-// hit back and the header is corrected to the skipped wait afterwards.
+// wrote, as in the fixed and atomic windows, and that is the header sent, also when
+// a Skip option gives the hit back afterwards.
 func Test_Limiter_Sliding_CustomRefusalSeesRetryAfter(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		name       string
-		want       string
 		fill       int
 		status     int
 		skipFailed bool
 	}{
-		{"SkipFailedRequests/429", "15", fiber.StatusOK, fiber.StatusTooManyRequests, true},
-		{"SkipSuccessfulRequests/200", "15", fiber.StatusInternalServerError, fiber.StatusOK, false},
-		{"SkipSuccessfulRequests/403", "17", fiber.StatusInternalServerError, fiber.StatusForbidden, false},
+		{"SkipFailedRequests/429", fiber.StatusOK, fiber.StatusTooManyRequests, true},
+		{"SkipSuccessfulRequests/200", fiber.StatusInternalServerError, fiber.StatusOK, false},
+		{"SkipSuccessfulRequests/403", fiber.StatusInternalServerError, fiber.StatusForbidden, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -1171,38 +1159,10 @@ func Test_Limiter_Sliding_CustomRefusalSeesRetryAfter(t *testing.T) {
 			apptest.Expect(t, app, "/", tc.fill)
 			apptest.Expect(t, app, "/", tc.fill)
 			resp := apptest.Expect(t, app, "/", tc.status)
-			// The handler is told the counted wait; the header is then corrected
-			// to the wait of the state the refusal leaves.
 			require.Equal(t, "retry in 17", apptest.Body(t, resp))
-			require.Equal(t, tc.want, resp.Header.Get(fiber.HeaderRetryAfter))
+			require.Equal(t, "17", resp.Header.Get(fiber.HeaderRetryAfter))
 		})
 	}
-}
-
-// A refusal timeout.New gave up on is answered by the timeout response, so the sliding
-// window's Retry-After correction must not write to the abandoned handler's response.
-func Test_Limiter_Sliding_CustomRefusalRetryAfter_TimedOut(t *testing.T) {
-	t.Parallel()
-	clock := clocktest.NewClock(time.Unix(1_700_000_000, 0))
-	app := fiber.New()
-	app.Use(New(Config{
-		Max: 2, Expiration: 10 * time.Second, LimiterMiddleware: SlidingWindow{}, clock: clock.Now,
-		SkipFailedRequests: true,
-		LimitReached: func(c fiber.Ctx) error {
-			c.RequestCtx().TimeoutErrorWithCode("upstream too slow", fiber.StatusServiceUnavailable)
-			c.Abandon()
-			return c.SendStatus(fiber.StatusTooManyRequests)
-		},
-	}))
-	app.Get("/", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
-	apptest.Expect(t, app, "/", fiber.StatusOK)
-	apptest.Expect(t, app, "/", fiber.StatusOK)
-	fctx := limiterTestRequestCtx()
-	app.Handler()(fctx)
-	require.NotNil(t, fctx.LastTimeoutErrorResponse())
-	// The abandoned response carries the counted wait reject told the handler,
-	// 17, and the correction to the skipped wait, 15, is not written to it.
-	require.Equal(t, "17", string(fctx.Response.Header.Peek(fiber.HeaderRetryAfter)))
 }
 
 // A failed request is credited back by time even when a request with another expiration rotated

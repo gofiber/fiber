@@ -126,53 +126,17 @@ func (cfg *Config) reject(c fiber.Ctx, retryAfter uint64) error {
 	// A LimitReached that only writes a body, as c.SendFile does, would otherwise answer 200.
 	c.Status(fiber.StatusTooManyRequests)
 	if !cfg.DisableHeaders {
-		setRetryAfter(c, retryAfter)
+		if _, ok := c.(*fiber.DefaultCtx); ok {
+			// Retry-After is already canonical, so SetCanonical stores the line
+			// c.Set would, copying the value out of the stack buffer.
+			var buf [20]byte
+			c.Response().Header.SetCanonical(utils.UnsafeBytes(fiber.HeaderRetryAfter), utils.AppendUint(buf[:0], retryAfter))
+		} else {
+			// Custom Set implementations may rewrite, suppress or retain the value.
+			c.Set(fiber.HeaderRetryAfter, utils.FormatUint(retryAfter))
+		}
 	}
 	return cfg.LimitReached(c)
-}
-
-// deleteRetryAfter removes every Retry-After line, under any casing: with header
-// normalization disabled a line set as retry-after is a different key to fasthttp,
-// and it would survive beside the value written later.
-func deleteRetryAfter(c fiber.Ctx) {
-	h := &c.Response().Header
-	for _, key := range h.PeekKeys() {
-		if utils.EqualFold(utils.UnsafeString(key), fiber.HeaderRetryAfter) {
-			h.Del(utils.UnsafeString(key))
-		}
-	}
-}
-
-// retryAfterUntouched reports whether the only Retry-After line, under any casing, still
-// holds exactly the bytes setRetryAfter wrote for retryAfter. A handler that wrote anything
-// else, or another line beside it, owns the header; one that set the same value again gets
-// the correction, as the bytes cannot tell its write from the limiter's.
-func retryAfterUntouched(c fiber.Ctx, retryAfter uint64) bool {
-	h := &c.Response().Header
-	want := utils.FormatUint(retryAfter)
-	found := false
-	for _, key := range h.PeekKeys() {
-		if utils.EqualFold(utils.UnsafeString(key), fiber.HeaderRetryAfter) {
-			if found || utils.UnsafeString(h.Peek(utils.UnsafeString(key))) != want {
-				return false
-			}
-			found = true
-		}
-	}
-	return found
-}
-
-// setRetryAfter writes the Retry-After header, replacing any value already there.
-func setRetryAfter(c fiber.Ctx, retryAfter uint64) {
-	if _, ok := c.(*fiber.DefaultCtx); ok {
-		// Retry-After is already canonical, so SetCanonical stores the line
-		// c.Set would, copying the value out of the stack buffer.
-		var buf [20]byte
-		c.Response().Header.SetCanonical(utils.UnsafeBytes(fiber.HeaderRetryAfter), utils.AppendUint(buf[:0], retryAfter))
-	} else {
-		// Custom Set implementations may rewrite, suppress or retain the value.
-		c.Set(fiber.HeaderRetryAfter, utils.FormatUint(retryAfter))
-	}
 }
 
 // setRateLimitHeaders clamps remaining: blocked requests keep their hit, so it can go negative.
