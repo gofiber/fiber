@@ -2649,7 +2649,7 @@ An empty root on disk is refused: `New` panics instead of serving the filesystem
 
 We've renamed `EnableTrustedProxyCheck` to `TrustProxy` and moved `TrustedProxies` to `TrustProxyConfig`.
 
-**Important:** To use proxy headers like `X-Forwarded-For` with `c.IP()`, you must configure **all** of `TrustProxy`, `ProxyHeader`, and a trusted proxy via `TrustProxyConfig`. If the proxy is not trusted (for example, if you set only `ProxyHeader` or only `TrustProxy` without configuring `TrustProxyConfig`), proxy headers are ignored and `c.IP()` will return the remote TCP IP instead. For a header that holds a chain your proxy appends to, such as `X-Forwarded-For`, also enable `EnableIPValidation`: without it, `c.IP()` returns the whole chain, whose leading entries the client wrote, so a limiter or allowlist keyed on it sees a new client whenever the client changes them.
+**Important:** To use proxy headers like `X-Forwarded-For` with `c.IP()`, you must configure **all** of `TrustProxy`, `ProxyHeader`, and a trusted proxy via `TrustProxyConfig`. If the proxy is not trusted (for example, if you set only `ProxyHeader` or only `TrustProxy` without configuring `TrustProxyConfig`), proxy headers are ignored and `c.IP()` will return the peer's address instead. For a header that holds a chain your proxy appends to, such as `X-Forwarded-For`, also enable `EnableIPValidation`: without it, `c.IP()` returns the whole chain, whose leading entries the client wrote, so a limiter or allowlist keyed on it sees a new client whenever the client changes them.
 
 ```go
 // Before
