@@ -20,6 +20,7 @@ import (
 	"github.com/gofiber/fiber/v3/middleware/earlydata"
 	"github.com/gofiber/fiber/v3/middleware/healthcheck"
 	"github.com/gofiber/fiber/v3/middleware/idempotency"
+	"github.com/gofiber/fiber/v3/middleware/ipfilter"
 	"github.com/gofiber/fiber/v3/middleware/limiter"
 	recoverer "github.com/gofiber/fiber/v3/middleware/recover"
 	"github.com/gofiber/fiber/v3/middleware/responsetime"
@@ -426,6 +427,20 @@ func Test_OpenAPI_RecognizesMoreMiddleware(t *testing.T) {
 	require.Subset(t, rfKeys(responses("/live", "get")), []string{"200", "503"})
 	require.Contains(t, responses("/early", "post"), "425")
 	require.NotContains(t, responses("/early", "get"), "425")
+}
+
+func Test_OpenAPI_RecognizesIPFilter(t *testing.T) {
+	t.Parallel()
+	register := func(app *fiber.App) {
+		app.Get("/office", ipfilter.New(ipfilter.Config{AllowedIPs: []string{"10.0.0.0/8"}}), listUsers)
+		app.Get("/open", listUsers)
+	}
+	spec := rfSpec(t, register)
+	require.Equal(t, "Forbidden", rfResp(t, spec, "/office", "get", "403")["description"])
+	require.NotContains(t, chainResponses(t, modelOperation(t, spec, "/open", "get")), "403")
+
+	skip := Config{InferMiddleware: func(_ *fiber.Route, name string) bool { return name != MiddlewareIPFilter }}
+	require.NotContains(t, chainResponses(t, modelOperation(t, rfSpec(t, register, skip), "/office", "get")), "403", "skipped by name")
 }
 
 func Test_OpenAPI_HealthcheckKeepsConfiguredResponses(t *testing.T) {

@@ -1414,6 +1414,7 @@ on a prefix that covers its path, documents itself:
 | `timeout` | `MiddlewareTimeout` | a `503` |
 | `recover` | `MiddlewareRecover` | a `500` |
 | `earlydata` | `MiddlewareEarlyData` | a `425 Too Early`, on unsafe methods |
+| `ipfilter` | `MiddlewareIPFilter` | a `403` |
 | `healthcheck` | `MiddlewareHealthcheck` | its `200` and `503` answers, as the handler of a route |
 
 - Custom names: a middleware's configuration cannot be read from its handler,
@@ -1469,8 +1470,8 @@ on a prefix that covers its path, documents itself:
   }}}))
   ```
 
-  A `MiddlewareDoc` can also add `Parameters`. `Middleware` holds at most 47
-  entries (64 minus the 17 middleware recognized by default), and `New` panics
+  A `MiddlewareDoc` can also add `Parameters`. `Middleware` holds at most 46
+  entries (64 minus the 18 middleware recognized by default), and `New` panics
   on more, on an entry without a `Handler`, or on two entries whose handlers the
   same constructor built, since only one could ever be recognized.
 
@@ -1541,7 +1542,7 @@ on a prefix that covers its path, documents itself:
   - a `Tag.Parent` that names no other tag of `Tags`, or parents that lead back
     to the tag;
   - a nil key in `TypeSchemas`;
-  - more than 47 `Middleware` entries, or one without a `Handler`;
+  - more than 46 `Middleware` entries, or one without a `Handler`;
   - a `KeyAuthLookup` whose `In` is not `header`, `query` or `cookie`, or a
     `SessionLookup` whose `In` is not `cookie` or `header`, or either with an
     empty `Name`;

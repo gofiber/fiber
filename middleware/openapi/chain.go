@@ -38,6 +38,7 @@ const (
 	kindSession
 	kindHealthcheck
 	kindEarlyData
+	kindIPFilter
 	// kindCustom is the kind of the first Config.Middleware entry, the next one of the second, and so on.
 	kindCustom
 )
@@ -64,6 +65,7 @@ var middlewareNames = [...]string{
 	kindSession:      MiddlewareSession,
 	kindHealthcheck:  MiddlewareHealthcheck,
 	kindEarlyData:    MiddlewareEarlyData,
+	kindIPFilter:     MiddlewareIPFilter,
 }
 
 const authMiddleware middlewareSet = 1<<kindKeyAuth | 1<<kindBasicAuth | 1<<kindJWT
@@ -88,6 +90,7 @@ var fiberMiddlewareDirs = [...]struct {
 	{"session", kindSession},
 	{"healthcheck", kindHealthcheck},
 	{"earlydata", kindEarlyData},
+	{"ipfilter", kindIPFilter},
 }
 
 // contribMiddleware matches gofiber/contrib middleware by source path fragment (contrib/v3/jwt; the unversioned jwt is v2).
@@ -580,6 +583,9 @@ func applyMiddlewareResponses(responses map[string]response, method string, set,
 		responses["401"] = resp
 	}
 	if set.has(kindCSRF) && !isSafeMethod(method) {
+		addError("403", "Forbidden")
+	}
+	if set.has(kindIPFilter) {
 		addError("403", "Forbidden")
 	}
 	if set.has(kindLimiter) {

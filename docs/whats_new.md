@@ -51,6 +51,7 @@ The changes in Fiber `v3` fall into these areas:
   - [Favicon](#favicon)
   - [Filesystem](#filesystem)
   - [Healthcheck](#healthcheck)
+  - [IPFilter](#ipfilter)
   - [KeyAuth](#keyauth)
   - [Logger](#logger)
   - [Monitor](#monitor)
@@ -1048,7 +1049,7 @@ resolve to the **request**; use `c.Res().Get()`, `c.Res().GetHeaders()`, `c.Res(
   the output no longer depends on `Config.Immutable`.
 - **Context()**: Renamed to `RequestCtx()` to access the underlying `fasthttp.RequestCtx`.
 - **Host()**: Behind a trusted proxy, empty `X-Forwarded-Host` elements are skipped and repeated field lines are read in the order they were received, so `,example.com` answers `example.com`, and a value with no host left falls back to the `Host` header instead of an empty string. See [`Ctx.Host`](./api/ctx.md#host).
-- **IP()**: When `EnableIPValidation` is `true` and `TrustProxyConfig` is set, `c.IP()` now walks the `X-Forwarded-For` chain from right to left and returns the first non-trusted IP, instead of the leftmost syntactically valid IP. This closes an IP-spoofing vector where an attacker could prepend a fake address and have it returned by `c.IP()`. An entry that is not an IP address, such as `203.0.113.50:51234` or `unknown`, ends the walk, and `c.IP()` returns the last trusted proxy passed or the peer's address instead of an entry further left; a proxy that appends `IP:port` entries has to send the bare address. Repeated field lines of the proxy header are joined in the order they were received. Apps with `EnableIPValidation = false` (the default) are unaffected. See [`Ctx.IP`](./api/ctx.md#ip) and the [reverse proxy guide](./guide/reverse-proxy.md#getting-the-real-client-ip-address) for details.
+- **IP()**: When `EnableIPValidation` is `true` and `TrustProxyConfig` is set, `c.IP()` now walks the `X-Forwarded-For` chain from right to left and returns the first non-trusted IP, instead of the leftmost syntactically valid IP. This closes an IP-spoofing vector where an attacker could prepend a fake address and have it returned by `c.IP()`. The same holds with only `UnixSocket` trusted: there is no proxy to skip, so `c.IP()` returns the rightmost entry, the one the proxy on the socket appended. An entry that is not an IP address, such as `203.0.113.50:51234` or `unknown`, ends the walk, and `c.IP()` returns the last trusted proxy passed or the peer's address instead of an entry further left; a proxy that appends `IP:port` entries has to send the bare address. Repeated field lines of the proxy header are joined in the order they were received. Apps with `EnableIPValidation = false` (the default) are unaffected. See [`Ctx.IP`](./api/ctx.md#ip) and the [reverse proxy guide](./guide/reverse-proxy.md#getting-the-real-client-ip-address) for details.
 - **IPs()**: Empty `X-Forwarded-For` elements are now ignored after trimming spaces and tabs, even when `EnableIPValidation` is disabled. Repeated commas and whitespace-only elements no longer produce empty strings in the returned slice. See [`Ctx.IPs`](./api/ctx.md#ips).
 - **UDP peers**: `c.IP()`, `IsFromLocal()` and `IsProxyTrusted()` read a UDP peer's own address. They read fasthttp's `RemoteIP`, which reports every peer that is not on TCP as `0.0.0.0`, so `c.IP()` was `0.0.0.0` for a UDP peer, `IsFromLocal()` never held for one, and a UDP peer was trusted whenever `0.0.0.0` was. A UDP peer is now trusted by its own address or range, so one trusted only through `0.0.0.0` is no longer trusted, and the forwarded headers of a trusted one are read as a TCP proxy's are.
 - **Links()**: A link target is percent-encoded where it holds what a URI reference cannot: control characters, spaces, non-ASCII characters and `"<>`. The target stands between `<` and `>` ([RFC 8288, Section 3](https://www.rfc-editor.org/rfc/rfc8288#section-3)), so `c.Links("/a>b", "next")` used to end it at the `>` and leave `b>; rel="next"` to be read as its parameters; it sends `</a%3Eb>; rel="next"` now. Escapes the target already has are kept.
@@ -2070,6 +2071,18 @@ IPv6 hosts are compared in their RFC 5952 Section 4 form, in requests and in `Al
 
 An `AllowedHosts` entry no request could match now panics in `New()` instead of loading as a rule that never matches: a URL (`http://localhost:3000`), a `%` such as a zoned `[fe80::1%25eth0]`, a port that is not numeric, brackets around anything but an IPv6 address, another colon that is not part of an IPv6 address, and a `*.` entry holding an IP address (`*.127.0.0.1`). Write an entry as `host`, `host:port` or `[IPv6]:port`. See [Host Normalization](./middleware/hostauthorization.md#host-normalization).
 
+### IPFilter
+
+The new IPFilter middleware admits or refuses a request by its client IP address, against lists of IP addresses and CIDR prefixes. A `DeniedIPs` entry refuses the request, then an `AllowedIPs` entry admits it, then `AllowedIPsFunc` decides, and a non-empty `AllowedIPs` refuses any other address. It judges `c.IP()`, so it follows the app's proxy settings. With `UseRemoteIP` it judges the connecting peer instead. A request whose client address cannot be judged is refused, such as one whose `c.IP()` is the whole `X-Forwarded-For` chain because `EnableIPValidation` is off.
+
+```go
+app.Use("/admin", ipfilter.New(ipfilter.Config{
+    AllowedIPs: []string{"10.0.0.0/8", "2001:db8::/32"},
+}))
+```
+
+See [IP Filter](./middleware/ipfilter.md).
+
 ### KeyAuth
 
 The keyauth middleware was updated to introduce a configurable `Realm` field for the `WWW-Authenticate` header.
@@ -2333,7 +2346,7 @@ Fiber v3 introduces an `openapi` middleware that generates an OpenAPI specificat
 - **Operations**: `OperationID`, `Callback` and `OperationServer` set an operation's id, callbacks and servers directly.
 - **Documentation pages**: `DisableUI` serves only the document, and `OAuth2RedirectPath` serves the redirect page Swagger UI needs for the OAuth2 authorization code flow.
 - **OpenAPI 3.2**: routes of custom HTTP methods (and `CONNECT`) are written as `additionalOperations`, `RouteMediaType.ItemSchema` documents the items of a stream as `itemSchema`, and `Tag` has `Summary`, `Parent` and `Kind`.
-- **Middleware**: `timeout`, `idempotency`, `responsetime`, `cors`, `compress`, `recover`, `session`, `healthcheck` and `earlydata` are recognized next to the authentication, CSRF, request ID, limiter, ETag and cache middleware; `Config.Middleware` describes your own, `InferMiddleware` opts a route out and `KeyAuthLookup` documents a `keyauth` that reads its key from a header, a query parameter or a cookie. The conditional `required_*` validate rules become `if`/`then` schemas in 3.1+ documents.
+- **Middleware**: `timeout`, `idempotency`, `responsetime`, `cors`, `compress`, `recover`, `session`, `healthcheck`, `earlydata` and `ipfilter` are recognized next to the authentication, CSRF, request ID, limiter, ETag and cache middleware; `Config.Middleware` describes your own, up to 46 entries, one fewer since `ipfilter` takes one of the 64 slots, `InferMiddleware` opts a route out and `KeyAuthLookup` documents a `keyauth` that reads its key from a header, a query parameter or a cookie. The conditional `required_*` validate rules become `if`/`then` schemas in 3.1+ documents.
 - **Security**: `Security()` with no argument documents a route that needs no authentication (`security: []`) and, like any explicit `Security(...)`, stops authentication being inferred for it.
 - **Media types**: a route's `Consumes` now decides the media type of a body declared without one, and `Config.DisableDefaultMediaTypes` turns off the default media types.
 - **Route metadata**: through `openapi.Doc`, routes can attach descriptions, parameters, request bodies, custom responses and request and response media types, and new helpers let parameters, request bodies and responses carry schema references and examples (including `$ref` targets under `components/schemas`). Path parameters are typed from the route pattern's constraints (`:id<int>` becomes `{"type": "integer"}`), and `RouteParameter.Content` describes a parameter by media type instead of by schema.

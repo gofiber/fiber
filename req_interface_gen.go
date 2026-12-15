@@ -7,6 +7,7 @@ import (
 	"mime/multipart"
 	"time"
 
+	"github.com/gofiber/fiber/v3/internal/clientip"
 	"github.com/valyala/fasthttp"
 )
 
@@ -228,10 +229,10 @@ type Req interface {
 	Port() string
 	// IP returns the client's IP address. When the request comes from a trusted proxy (see
 	// [TrustProxyConfig]) and Config.ProxyHeader is set, the value is taken from that header.
-	// With Config.EnableIPValidation enabled and proxy IPs or ranges configured (Proxies,
-	// Loopback, Private or LinkLocal), the X-Forwarded-For chain is walked right-to-left, every
-	// trusted proxy IP is skipped and the first non-trusted IP is returned; with validation
-	// enabled but only UnixSocket trusted, the first valid IP from the left is returned. With
+	// With Config.EnableIPValidation enabled, the X-Forwarded-For chain is walked right-to-left,
+	// every trusted proxy IP (Proxies, Loopback, Private or LinkLocal) is skipped and the first
+	// non-trusted IP is returned; with only UnixSocket trusted there is nothing to skip, so it is
+	// the rightmost entry, the one the proxy on the socket appended. With
 	// validation disabled (the default), the raw header value is returned as-is, which for
 	// X-Forwarded-For may be the whole comma-separated chain. Enable validation whenever the
 	// result is used as a single client identifier and the header can carry a chain, for example
@@ -243,14 +244,17 @@ type Req interface {
 	// Empty elements are ignored after trimming optional whitespace.
 	// When IP validation is enabled, any invalid IPs will be omitted.
 	extractIPsFromHeader(header string) []string
-	// extractIPFromHeader returns the client IP from the given proxy header by walking the
-	// X-Forwarded-For chain from right to left and stripping trusted proxy IPs. When trusted
-	// proxies are configured, the rightmost non-trusted IP is returned, and an entry that is not
-	// an IP ends the walk; otherwise the first valid IP (left-to-right) is returned. When IP
-	// validation is disabled, the raw header value is returned as-is.
+	// clientIP is IP, and where the address came from. The clientip reader answers with
+	// it, so a middleware learns how the walk ended without repeating it.
+	clientIP() (string, clientip.Source)
+	// extractIPFromHeader returns the client IP from the given proxy header; see ipFromHeader.
 	extractIPFromHeader(header string) string
-	// hasTrustedProxyConfig returns true if any trusted proxy configuration is set.
-	hasTrustedProxyConfig() bool
+	// ipFromHeader returns the client IP from the given proxy header, and where it came
+	// from. With IP validation, it walks the X-Forwarded-For chain from right to left past
+	// the trusted proxy IPs and returns the first other entry; an entry that is not an IP
+	// ends the walk, which falls back to the last trusted proxy it passed, or the peer.
+	// When IP validation is disabled, the raw header value is returned as-is.
+	ipFromHeader(header string) (string, clientip.Source)
 	// isTrustedProxyIP checks whether the given IP string matches any configured trusted proxy.
 	isTrustedProxyIP(ipStr string) bool
 	// IPs returns a string slice of IP addresses specified in the X-Forwarded-For request header.
