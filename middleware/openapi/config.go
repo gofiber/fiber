@@ -148,6 +148,7 @@ const (
 	MiddlewareSession      = "session"
 	MiddlewareHealthcheck  = "healthcheck"
 	MiddlewareEarlyData    = "earlydata"
+	MiddlewareIPFilter     = "ipfilter"
 )
 
 // Config defines the config for middleware.

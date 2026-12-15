@@ -7,6 +7,7 @@ import (
 	"math"
 	"mime/multipart"
 	"net"
+	"net/netip"
 	"slices"
 	"strings"
 	"time"
@@ -18,6 +19,7 @@ import (
 	"github.com/valyala/fasthttp"
 
 	"github.com/gofiber/fiber/v3/internal/bodystream"
+	"github.com/gofiber/fiber/v3/internal/clientip"
 	etagpkg "github.com/gofiber/fiber/v3/internal/etag"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/headerlist"
@@ -889,10 +891,10 @@ func (r *DefaultReq) Port() string {
 
 // IP returns the client's IP address. When the request comes from a trusted proxy (see
 // [TrustProxyConfig]) and Config.ProxyHeader is set, the value is taken from that header.
-// With Config.EnableIPValidation enabled and proxy IPs or ranges configured (Proxies,
-// Loopback, Private or LinkLocal), the X-Forwarded-For chain is walked right-to-left, every
-// trusted proxy IP is skipped and the first non-trusted IP is returned; with validation
-// enabled but only UnixSocket trusted, the first valid IP from the left is returned. With
+// With Config.EnableIPValidation enabled, the X-Forwarded-For chain is walked right-to-left,
+// every trusted proxy IP (Proxies, Loopback, Private or LinkLocal) is skipped and the first
+// non-trusted IP is returned; with only UnixSocket trusted there is nothing to skip, so it is
+// the rightmost entry, the one the proxy on the socket appended. With
 // validation disabled (the default), the raw header value is returned as-is, which for
 // X-Forwarded-For may be the whole comma-separated chain. Enable validation whenever the
 // result is used as a single client identifier and the header can carry a chain, for example
@@ -945,31 +947,49 @@ func (r *DefaultReq) extractIPsFromHeader(header string) []string {
 	return ipsFound
 }
 
-// extractIPFromHeader returns the client IP from the given proxy header by walking the
-// X-Forwarded-For chain from right to left and stripping trusted proxy IPs. When trusted
-// proxies are configured, the rightmost non-trusted IP is returned, and an entry that is not
-// an IP ends the walk; otherwise the first valid IP (left-to-right) is returned. When IP
-// validation is disabled, the raw header value is returned as-is.
-func (r *DefaultReq) extractIPFromHeader(header string) string {
+// clientIP is IP, and where the address came from. The clientip reader answers with
+// it, so a middleware learns how the walk ended without repeating it.
+func (r *DefaultReq) clientIP() (string, clientip.Source) {
 	app := r.c.app
-
-	if !app.config.EnableIPValidation {
-		return proxyHeaderValue(r, header)
+	if r.IsProxyTrusted() && app.config.ProxyHeader != "" {
+		return r.ipFromHeader(app.config.ProxyHeader)
 	}
+	return remoteIPString(r.c.fasthttp), clientip.Peer
+}
 
+// remoteIPString returns the peer's address as fasthttp reports it, which is 0.0.0.0
+// for a peer that is not on TCP.
+func remoteIPString(fctx *fasthttp.RequestCtx) string {
+	if ip := fctx.RemoteIP(); ip != nil {
+		return ip.String()
+	}
+	return ""
+}
+
+// extractIPFromHeader returns the client IP from the given proxy header; see ipFromHeader.
+func (r *DefaultReq) extractIPFromHeader(header string) string {
+	ip, _ := r.ipFromHeader(header)
+	return ip
+}
+
+// ipFromHeader returns the client IP from the given proxy header, and where it came
+// from. With IP validation, it walks the X-Forwarded-For chain from right to left past
+// the trusted proxy IPs and returns the first other entry; an entry that is not an IP
+// ends the walk, which falls back to the last trusted proxy it passed, or the peer.
+// When IP validation is disabled, the raw header value is returned as-is.
+func (r *DefaultReq) ipFromHeader(header string) (string, clientip.Source) {
 	headerValue := proxyHeaderValue(r, header)
-	hasTrustedProxyConfig := r.hasTrustedProxyConfig()
-	if !hasTrustedProxyConfig {
-		for start := 0; start <= len(headerValue); {
-			var ipStr string
-			ipStr, start = headerlist.Next(headerValue, start)
-			ipStr = headerlist.TrimOWS(ipStr)
-			if isValidProxyIP(ipStr) {
-				return ipStr
-			}
+	if !r.c.app.config.EnableIPValidation {
+		if headerValue == "" {
+			return "", clientip.NoEntry
 		}
+		return headerValue, clientip.Entry
 	}
 
+	// The chain is walked from the right, past the trusted proxies. With only
+	// UnixSocket trusted there is no proxy address to skip, so the client is the
+	// rightmost entry, the one the proxy on the socket appended: the leftmost valid
+	// one could have been written by the client.
 	var leftmostIP string
 
 	for end := len(headerValue); end > 0; {
@@ -978,12 +998,16 @@ func (r *DefaultReq) extractIPFromHeader(header string) string {
 		// An empty list element is no element (RFC 9110 Section 5.6.1).
 		if ipStr = headerlist.TrimOWS(ipStr); ipStr != "" {
 			if !isValidProxyIP(ipStr) {
-				// "IP:port", "unknown" and the like name no trusted proxy, so nothing left of them can be trusted.
-				break
+				// "IP:port", "unknown" and the like name no trusted proxy, so nothing left of
+				// them can be trusted: the walk falls back to the last trusted proxy it passed.
+				if leftmostIP == "" {
+					return remoteIPString(r.c.fasthttp), clientip.FellBack
+				}
+				return leftmostIP, clientip.FellBack
 			}
 			leftmostIP = ipStr
 			if !r.isTrustedProxyIP(ipStr) {
-				return ipStr
+				return ipStr, clientip.Entry
 			}
 		}
 		if prev < 0 {
@@ -993,12 +1017,9 @@ func (r *DefaultReq) extractIPFromHeader(header string) string {
 	}
 
 	if leftmostIP != "" {
-		return leftmostIP
+		return leftmostIP, clientip.Entry
 	}
-	if ip := r.c.fasthttp.RemoteIP(); ip != nil {
-		return ip.String()
-	}
-	return ""
+	return remoteIPString(r.c.fasthttp), clientip.NoEntry
 }
 
 // proxyHeaderValue combines repeated proxy header field lines as required by
@@ -1017,16 +1038,8 @@ func isValidProxyIP(ipStr string) bool {
 	return strings.IndexByte(ipStr, '.') >= 0 && utils.IsIPv4(ipStr)
 }
 
-// hasTrustedProxyConfig returns true if any trusted proxy configuration is set.
-func (r *DefaultReq) hasTrustedProxyConfig() bool {
-	cfg := r.c.app.config.TrustProxyConfig
-	return len(cfg.ips) > 0 || len(cfg.ranges) > 0 || cfg.Loopback || cfg.Private || cfg.LinkLocal
-}
-
 // isTrustedProxyIP checks whether the given IP string matches any configured trusted proxy.
 func (r *DefaultReq) isTrustedProxyIP(ipStr string) bool {
-	cfg := r.c.app.config.TrustProxyConfig
-
 	// utils.ParseIPv4/ParseIPv6 together accept exactly the strings
 	// netip.ParseAddr does, without allocating an error for invalid input.
 	ip, ok := utils.ParseIPv4(ipStr)
@@ -1037,42 +1050,23 @@ func (r *DefaultReq) isTrustedProxyIP(ipStr string) bool {
 		// An IPv4-mapped address names an IPv4 proxy: look it up as that, as net.IP does for the peer.
 		ip = ip.Unmap()
 	}
+	return r.c.app.config.TrustProxyConfig.trusts(ip)
+}
 
-	if cfg.Loopback && ip.IsLoopback() {
+// trusts reports whether ip is a trusted proxy's: in a range that Loopback, Private
+// or LinkLocal turns on, or among Proxies. An IPv4-mapped address is read as the IPv4
+// address it carries, by netip's range checks and by the set alike.
+func (c *TrustProxyConfig) trusts(ip netip.Addr) bool {
+	if c.Loopback && ip.IsLoopback() {
 		return true
 	}
-	if cfg.Private && ip.IsPrivate() {
+	if c.Private && ip.IsPrivate() {
 		return true
 	}
-	if cfg.LinkLocal && ip.IsLinkLocalUnicast() {
+	if c.LinkLocal && ip.IsLinkLocalUnicast() {
 		return true
 	}
-
-	var canonicalIP [net.IPv6len * 3]byte
-	if _, trusted := cfg.ips[utils.UnsafeString(ip.AppendTo(canonicalIP[:0]))]; trusted {
-		return true
-	}
-	if len(cfg.ranges) == 0 {
-		return false
-	}
-
-	if ip.Is4() {
-		ipv4 := ip.As4()
-		for _, ipNet := range cfg.ranges {
-			if ipNet.Contains(ipv4[:]) {
-				return true
-			}
-		}
-		return false
-	}
-
-	ipv6 := ip.As16()
-	for _, ipNet := range cfg.ranges {
-		if ipNet.Contains(ipv6[:]) {
-			return true
-		}
-	}
-	return false
+	return c.trusted.Contains(ip)
 }
 
 // IPs returns a string slice of IP addresses specified in the X-Forwarded-For request header.
@@ -1882,18 +1876,20 @@ func (r *DefaultReq) IsProxyTrusted() bool {
 		return false
 	}
 
-	remoteAddr := r.c.fasthttp.RemoteAddr()
-	switch remoteAddr.(type) {
+	var ip net.IP
+	switch peer := r.c.fasthttp.RemoteAddr().(type) {
 	case *net.UnixAddr:
 		return config.TrustProxyConfig.UnixSocket
-	case *net.TCPAddr, *net.UDPAddr:
-		// Keep existing RemoteIP/IP-map/CIDR checks for TCP/UDP paths as-is.
+	case *net.TCPAddr:
+		ip = peer.IP
+	case *net.UDPAddr:
+		// RemoteIP, which c.IP() and IsFromLocal read, reports every peer that is not
+		// on TCP as 0.0.0.0, so a UDP peer is judged by that address too.
+		ip = net.IPv4zero
 	default:
 		// Unknown address type: do not trust by default.
 		return false
 	}
-
-	ip := r.c.fasthttp.RemoteIP()
 	if ip == nil {
 		return false
 	}
@@ -1904,21 +1900,13 @@ func (r *DefaultReq) IsProxyTrusted() bool {
 		return true
 	}
 
-	// Only stringify the IP when there is an exact-match map to look it up in;
-	// ip.String() heap-allocates and is wasted work for CIDR-only configs.
-	if len(config.TrustProxyConfig.ips) > 0 {
-		if _, trusted := config.TrustProxyConfig.ips[ip.String()]; trusted {
-			return true
-		}
+	proxies := &config.TrustProxyConfig.trusted
+	if proxies.Empty() {
+		return false
 	}
-
-	for _, ipNet := range config.TrustProxyConfig.ranges {
-		if ipNet.Contains(ip) {
-			return true
-		}
-	}
-
-	return false
+	// The 16-byte form of an IPv4 peer is matched as IPv4: Contains unmaps it.
+	addr, ok := netip.AddrFromSlice(ip)
+	return ok && proxies.Contains(addr)
 }
 
 // IsFromLocal will return true if request came from a loopback IP.
