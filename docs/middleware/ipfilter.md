@@ -122,6 +122,8 @@ app.Use(ipfilter.New(ipfilter.Config{
 }))
 ```
 
+Use `Next` only to let through requests you know to be public, as above. To filter some routes and not others, mount the filter on their prefix (`app.Use("/admin", ...)`) or on the routes themselves, and do not pick them by path in `Next`. The router matches the normalized path and, by default, ignores letter case and a trailing slash, while [`c.Path()`](../api/ctx.md#path) keeps what the client sent: a `Next` that skips every path not starting with `/admin` lets `/ADMIN/secret` through to the handler of `/admin/secret`.
+
 ### Custom Error Response
 
 By default a refused request is answered with `fiber.ErrForbidden`, which the app's `ErrorHandler` writes, so an app that answers errors as JSON or problem details answers this one the same way. Set `ErrorHandler` to answer it yourself. It receives `ErrForbiddenIP` for an address that is denied or not allowed, and `ErrNoClientIP` for a request that names no single client address:
@@ -141,6 +143,12 @@ app.Use(ipfilter.New(ipfilter.Config{
 :::caution With the cache middleware
 
 Register IPFilter before the [Cache](./cache.md) middleware. A hit is answered without running the middleware registered after the cache, so if IPFilter is registered after it, a page stored for an admitted client is served to clients the filter refuses. A cache in front of the app can do the same, so send `Cache-Control: private` or `no-store` from the routes you filter.
+
+:::
+
+:::caution With middleware that changes the path
+
+Register IPFilter after any middleware that changes the request path, such as [Rewrite](./rewrite.md) or a handler that calls `c.Path(...)`. Routing goes on with the handlers registered after the one that changed the path, so a filter mounted on `/admin` and registered before it does not run for a request rewritten from `/pub` to `/admin/secret`. A filter mounted on every path (`app.Use(ipfilter.New(...))`) or on the route itself runs either way.
 
 :::
 
