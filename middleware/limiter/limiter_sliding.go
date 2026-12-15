@@ -66,9 +66,14 @@ func (SlidingWindow) New(cfg *Config) fiber.Handler {
 		// Calculate how many hits can be made based on the current rate
 		remaining := maxRequests - e.rate(resetInSec, windowSec)
 
-		// A refusal answers 429, a failed request: SkipFailedRequests does not count it,
+		// A refusal answers 429, which neither Skip option counts (see skipsRefusal),
 		// so a client that retries is not refused for longer than one that waits.
-		uncounted := remaining < 0 && cfg.SkipFailedRequests
+		// Credit it back up front only for the built-in handler: a custom
+		// LimitReached may answer a counted status, and giving the slot up
+		// while it runs would admit a concurrent request and end the window
+		// above Max when the hit is counted again.
+		skipping := remaining < 0 && (cfg.SkipFailedRequests || cfg.SkipSuccessfulRequests)
+		uncounted := skipping && !cfg.customLimitReached
 		if uncounted {
 			e.currHits--
 		}
@@ -102,14 +107,18 @@ func (SlidingWindow) New(cfg *Config) fiber.Handler {
 
 		// Check if hits exceed the allowed maximum for this request
 		if remaining < 0 {
-			// A custom LimitReached can replace the 429: if SkipFailedRequests does not skip its status, the hit counts.
-			recount := uncounted && cfg.customLimitReached
-			if recount && manager.copiesKeys() {
+			// A custom LimitReached can replace the 429: its hit stayed counted
+			// while it ran, and is given back now if a Skip option skips its status.
+			giveBack := skipping && cfg.customLimitReached
+			if giveBack && manager.copiesKeys() {
 				key = utils.CopyString(key)
 			}
+			// The wait told is read off the entry with the hit counted, even
+			// when the refusal is then given back: a wait that can run up to a window
+			// over the real one, and safe, and the header the handler saw is the one sent.
 			err = cfg.reject(c, retryAfter)
-			if recount && !failedRefusal(c, err) {
-				if countErr := countSliding(reqCtx, cfg, manager, mu, key, windowExpiresAt, windowSec); countErr != nil {
+			if giveBack && cfg.skipsRefusal(c, err) {
+				if countErr := countSliding(reqCtx, cfg, manager, mu, key, windowExpiresAt, windowSec, -1); countErr != nil {
 					return countErr
 				}
 			}
@@ -161,8 +170,8 @@ func (SlidingWindow) New(cfg *Config) fiber.Handler {
 	}
 }
 
-// countSliding counts the hit of a refusal whose response SkipFailedRequests does not skip, in the window it was taken in.
-func countSliding(ctx context.Context, cfg *Config, m *manager, mu *sync.Mutex, key string, windowExpiresAt, windowSec uint64) error {
+// countSliding adjusts by delta the hits of the window ending at windowExpiresAt while that window is open.
+func countSliding(ctx context.Context, cfg *Config, m *manager, mu *sync.Mutex, key string, windowExpiresAt, windowSec uint64, delta int) error {
 	mu.Lock()
 	defer mu.Unlock()
 	e, err := m.get(ctx, key)
@@ -172,8 +181,8 @@ func countSliding(ctx context.Context, cfg *Config, m *manager, mu *sync.Mutex, 
 	// Read the time under the lock: another request may have rotated the entry since the refusal.
 	ts := cfg.currentSecond()
 	resetInSec := e.rotateSliding(ts, windowSec)
-	if counter := e.hitBucket(windowExpiresAt, ts, windowSec); counter != nil {
-		*counter++
+	if e.exp == windowExpiresAt && e.currHits+delta >= 0 {
+		e.currHits += delta
 	}
 	if err := m.set(ctx, key, e, ttlDuration(resetInSec, windowSec)); err != nil {
 		return errPersist(err)
@@ -223,7 +232,7 @@ func weigh(hits int, resetInSec, windowSec uint64) int {
 // says how long to wait before a follow-up request (RFC 9110 Section 10.2.3),
 // and the time left in the window is not it: when the window ends it becomes the
 // previous one and counts in full, the refused requests in it included unless
-// SkipFailedRequests left them out, so a client that waited that long was
+// a Skip option left them out, so a client that waited that long was
 // refused again, and with a limit of one every time. Nor is that time the least
 // wait when the previous window is what put the client over the limit, since
 // that one fades while the open one runs.
@@ -273,10 +282,8 @@ func (e *item) hitBucket(hitWindowEnd, ts, windowSec uint64) *int {
 	if ts < hitWindowEnd {
 		return &e.currHits
 	}
-
 	if ts-hitWindowEnd < windowSec {
 		return &e.prevHits
 	}
-
 	return nil
 }
