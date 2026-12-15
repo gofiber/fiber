@@ -95,22 +95,25 @@ func (cfg *Config) skipsHit(c fiber.Ctx, err error) bool {
 		(cfg.SkipFailedRequests && statusCode >= fiber.StatusBadRequest)
 }
 
-// skipsRefusal reports whether a refusal is not counted under the Skip options, which callers
-// check are set. The limiter's own 429 never counts: it is a failed request, which
-// SkipFailedRequests skips, and under SkipSuccessfulRequests it was only refused because hits that
-// may still succeed counted until they ended. A custom LimitReached answering another status
-// counts by that status, as a handler response does.
+// skipsRefusal reports whether a refusal is not counted under the Skip options. The limiter's own
+// 429 never counts when either option is set: it is a failed request, which SkipFailedRequests
+// skips, and under SkipSuccessfulRequests it was only refused because hits that may still succeed
+// counted until they ended. A custom LimitReached answering another status counts by that status,
+// as a handler response does.
 func (cfg *Config) skipsRefusal(c fiber.Ctx, err error) bool {
+	if !cfg.SkipSuccessfulRequests && !cfg.SkipFailedRequests {
+		return false
+	}
 	statusCode := getEffectiveStatusCode(c, err)
+	// A plain error replaces the provisional 429 reject set with a 500 for the
+	// client, so it is judged as a 500, not as the limiter's own refusal.
+	var fiberErr *fiber.Error
+	if !nilerror.IsNil(err) && !errors.As(err, &fiberErr) && timeoutResponse(c) == nil {
+		statusCode = fiber.StatusInternalServerError
+	}
 	// A timed-out request is judged by the timeout response alone: its abandoned handler may still write c.
 	if timeoutResponse(c) == nil && unsent.NoFinal(c.RequestCtx(), statusCode) {
 		return false
-	}
-	// The 429 left by a plain error is reject's, and the app answers that error with a 500.
-	var fiberErr *fiber.Error
-	if statusCode == fiber.StatusTooManyRequests && timeoutResponse(c) == nil && !nilerror.IsNil(err) &&
-		(!errors.As(err, &fiberErr) || fiberErr == nil) {
-		statusCode = fiber.StatusInternalServerError
 	}
 	return statusCode == fiber.StatusTooManyRequests ||
 		(cfg.SkipSuccessfulRequests && statusCode < fiber.StatusBadRequest) ||
@@ -123,17 +126,22 @@ func (cfg *Config) reject(c fiber.Ctx, retryAfter uint64) error {
 	// A LimitReached that only writes a body, as c.SendFile does, would otherwise answer 200.
 	c.Status(fiber.StatusTooManyRequests)
 	if !cfg.DisableHeaders {
-		if _, ok := c.(*fiber.DefaultCtx); ok {
-			// Retry-After is already canonical, so SetCanonical stores the line
-			// c.Set would, copying the value out of the stack buffer.
-			var buf [20]byte
-			c.Response().Header.SetCanonical(utils.UnsafeBytes(fiber.HeaderRetryAfter), utils.AppendUint(buf[:0], retryAfter))
-		} else {
-			// Custom Set implementations may rewrite, suppress or retain the value.
-			c.Set(fiber.HeaderRetryAfter, utils.FormatUint(retryAfter))
-		}
+		setRetryAfter(c, retryAfter)
 	}
 	return cfg.LimitReached(c)
+}
+
+// setRetryAfter writes the Retry-After header, replacing any value already there.
+func setRetryAfter(c fiber.Ctx, retryAfter uint64) {
+	if _, ok := c.(*fiber.DefaultCtx); ok {
+		// Retry-After is already canonical, so SetCanonical stores the line
+		// c.Set would, copying the value out of the stack buffer.
+		var buf [20]byte
+		c.Response().Header.SetCanonical(utils.UnsafeBytes(fiber.HeaderRetryAfter), utils.AppendUint(buf[:0], retryAfter))
+	} else {
+		// Custom Set implementations may rewrite, suppress or retain the value.
+		c.Set(fiber.HeaderRetryAfter, utils.FormatUint(retryAfter))
+	}
 }
 
 // setRateLimitHeaders clamps remaining: blocked requests keep their hit, so it can go negative.
