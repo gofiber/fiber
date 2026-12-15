@@ -905,10 +905,25 @@ func (r *DefaultReq) IP() string {
 		return r.extractIPFromHeader(app.config.ProxyHeader)
 	}
 
-	if ip := r.c.fasthttp.RemoteIP(); ip != nil {
+	if ip := peerIP(r.c.fasthttp); ip != nil {
 		return ip.String()
 	}
 	return ""
+}
+
+// peerIP returns the address of the peer the request came from. fasthttp's RemoteIP
+// reads it from a TCP peer only and reports every other peer as 0.0.0.0, so a UDP
+// peer's own address is read here too. A peer on any other transport, such as a Unix
+// socket, still has the 0.0.0.0 fasthttp reports for it.
+func peerIP(fctx *fasthttp.RequestCtx) net.IP {
+	switch peer := fctx.RemoteAddr().(type) {
+	case *net.TCPAddr:
+		return peer.IP
+	case *net.UDPAddr:
+		return peer.IP
+	default:
+		return net.IPv4zero
+	}
 }
 
 // extractIPsFromHeader will return a slice of IPs it found given a header name in the order they appear.
@@ -995,7 +1010,7 @@ func (r *DefaultReq) extractIPFromHeader(header string) string {
 	if leftmostIP != "" {
 		return leftmostIP
 	}
-	if ip := r.c.fasthttp.RemoteIP(); ip != nil {
+	if ip := peerIP(r.c.fasthttp); ip != nil {
 		return ip.String()
 	}
 	return ""
@@ -1882,18 +1897,20 @@ func (r *DefaultReq) IsProxyTrusted() bool {
 		return false
 	}
 
-	remoteAddr := r.c.fasthttp.RemoteAddr()
-	switch remoteAddr.(type) {
+	var ip net.IP
+	switch peer := r.c.fasthttp.RemoteAddr().(type) {
 	case *net.UnixAddr:
 		return config.TrustProxyConfig.UnixSocket
-	case *net.TCPAddr, *net.UDPAddr:
-		// Keep existing RemoteIP/IP-map/CIDR checks for TCP/UDP paths as-is.
+	case *net.TCPAddr:
+		ip = peer.IP
+	case *net.UDPAddr:
+		// Trusted by its own address, as c.IP() and IsFromLocal read it, and not by
+		// the 0.0.0.0 fasthttp's RemoteIP reports for every peer that is not on TCP.
+		ip = peer.IP
 	default:
 		// Unknown address type: do not trust by default.
 		return false
 	}
-
-	ip := r.c.fasthttp.RemoteIP()
 	if ip == nil {
 		return false
 	}
@@ -1923,7 +1940,7 @@ func (r *DefaultReq) IsProxyTrusted() bool {
 
 // IsFromLocal will return true if request came from a loopback IP.
 func (r *DefaultReq) IsFromLocal() bool {
-	if ip := r.c.fasthttp.RemoteIP(); ip != nil {
+	if ip := peerIP(r.c.fasthttp); ip != nil {
 		return ip.IsLoopback()
 	}
 	return false
