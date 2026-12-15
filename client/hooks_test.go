@@ -350,6 +350,15 @@ func Test_Parser_Request_URL_BaseURLComponents(t *testing.T) {
 			require.Equal(t, tc.wantHash, string(uri.Hash()))
 		})
 	}
+
+	t.Run("no host before the query", func(t *testing.T) {
+		t.Parallel()
+		c := New().SetBaseURL("https://?x=1")
+		req := AcquireRequest().SetURL("/users")
+		t.Cleanup(func() { ReleaseRequest(req) })
+
+		require.ErrorIs(t, parserRequestURL(c, req), ErrURLFormat)
+	})
 }
 
 func Test_Parser_Request_Header(t *testing.T) {
