@@ -2,10 +2,10 @@
 // trusted proxies, which only package fiber can answer.
 //
 // Behind trusted proxies c.IP() can be a proxy's own address, standing in for a
-// client the ProxyHeader names by no IP address. A middleware that decides by
-// c.IP(), as ipfilter does, has to tell that address from a client's. The trusted
-// proxies sit in fiber's unexported config, and importing fiber here would be a
-// cycle, so package fiber installs a reader, as it does for appconfig.
+// client whose entry in the ProxyHeader is not an IP address. A middleware that
+// decides by c.IP(), as ipfilter does, has to tell that address from a client's.
+// The trusted proxies sit in fiber's unexported config, and importing fiber here
+// would be a cycle, so package fiber installs a reader, as it does for appconfig.
 package proxytrust
 
 import (
@@ -37,8 +37,8 @@ func SetReader(fn func(app any, addr netip.Addr) bool) {
 // Trusts reports whether app, which must be a *fiber.App, counts addr among its
 // trusted proxies: TrustProxy is on, and addr is one of TrustProxyConfig's Proxies
 // or lies in a range its Loopback, Private or LinkLocal turns on. An IPv4-mapped
-// IPv6 address is read as the IPv4 address it carries, and a zoned address is no
-// proxy's.
+// IPv6 address is read as the IPv4 address it carries, and a zoned address is
+// never a trusted proxy's.
 func Trusts(app any, addr netip.Addr) bool {
 	return read(app, addr)
 }

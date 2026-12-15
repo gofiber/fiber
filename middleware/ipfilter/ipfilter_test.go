@@ -132,7 +132,7 @@ func Test_IPFilter_Decisions(t *testing.T) {
 func Test_IPFilter_UnusableClientIP(t *testing.T) {
 	t.Parallel()
 	realIP := fiber.Config{TrustProxy: true, ProxyHeader: "X-Real-IP", TrustProxyConfig: fiber.TrustProxyConfig{Proxies: []string{"0.0.0.0"}}}
-	// The deny list admits every address it can judge, so a refusal comes from the address itself.
+	// The deny list admits every address it can judge, so a refusal means the address could not be judged.
 	config := Config{DeniedIPs: []string{"192.0.2.0/24"}}
 	for _, tc := range []struct {
 		appConfig fiber.Config
@@ -217,10 +217,10 @@ const walkChains = 400_000
 
 // Test_IPFilter_RefusesWhereTheWalkStops ties the filter to c.IP()'s walk of X-Forwarded-For. It sends random
 // chains of trusted proxies, clients, entries that are not IP addresses and empty ones, on up to three field
-// lines, and walks each as the reverse proxy guide describes: from the right, over the trusted proxies, to the
-// first other address. The filter must refuse a chain exactly when that walk stops at an entry that is not an
-// IP address, where c.IP() has only a trusted proxy's address to return. The chains are seeded, so a failure
-// names a chain that fails again.
+// lines, and walks each one itself, as the reverse proxy guide describes: from the right, over the trusted
+// proxies, to the first other address. The filter must refuse a chain exactly when that walk stops at an entry
+// that is not an IP address, where c.IP() has only a trusted proxy's address to return. The chains are seeded,
+// so a failure names a chain that fails again.
 func Test_IPFilter_RefusesWhereTheWalkStops(t *testing.T) {
 	t.Parallel()
 	entries := []string{
@@ -424,7 +424,8 @@ func Test_IPFilter_UnixSocket(t *testing.T) {
 		{name: "trusted socket names an allowed client", appConfig: trustSocket, config: Config{AllowedIPs: allow}, header: []string{"X-Real-IP", "10.1.2.3"}, want: fiber.StatusOK},
 		{name: "trusted socket names another client", appConfig: trustSocket, config: Config{AllowedIPs: allow, AllowUnixSocket: true}, header: []string{"X-Real-IP", "11.0.0.1"}, want: fiber.StatusForbidden},
 		{name: "trusted socket names no client", appConfig: trustSocket, config: Config{AllowedIPs: allow, AllowUnixSocket: true}, want: fiber.StatusOK},
-		// What a trusted socket names that is not one address may come from the client: AllowUnixSocket does not admit it.
+		// A value from a trusted socket that is not one address may come from the client, so AllowUnixSocket does
+		// not admit it.
 		{name: "trusted socket names no address", appConfig: trustSocket, config: Config{AllowedIPs: allow, AllowUnixSocket: true}, header: []string{"X-Real-IP", "junk"}, want: fiber.StatusForbidden},
 		{name: "trusted socket names a zoned address", appConfig: trustSocket, config: Config{AllowedIPs: allow, AllowUnixSocket: true}, header: []string{"X-Real-IP", "fe80::1%eth0"}, want: fiber.StatusForbidden},
 		{name: "trusted socket passes a chain", appConfig: trustSocketChain, config: Config{AllowedIPs: allow, AllowUnixSocket: true}, header: []string{fiber.HeaderXForwardedFor, "10.1.2.3, 11.0.0.1"}, want: fiber.StatusForbidden},

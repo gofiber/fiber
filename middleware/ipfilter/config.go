@@ -63,7 +63,7 @@ type Config struct {
 	// AllowUnixSocket admits a request that arrived over a Unix domain socket and
 	// names no client address. fasthttp reports such a peer as 0.0.0.0, which is
 	// refused otherwise; trust the socket with TrustProxyConfig.UnixSocket and set
-	// ProxyHeader to judge the client a proxy on the socket names.
+	// ProxyHeader to judge the client that a proxy on the socket names.
 	//
 	// Optional. Default: false
 	AllowUnixSocket bool

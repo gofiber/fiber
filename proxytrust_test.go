@@ -8,9 +8,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Test_ProxyTrustReader_AnswersAsTheForwardedForWalk pins the reader that tells a
-// middleware whether an address is a trusted proxy's to what c.IP() does with that
-// address in X-Forwarded-For: it skips a trusted proxy's and returns any other.
+// Test_ProxyTrustReader_AnswersAsTheForwardedForWalk checks that the reader, which
+// tells a middleware whether an address is a trusted proxy's, agrees with what c.IP()
+// does with that address in X-Forwarded-For: c.IP() skips a trusted proxy's address
+// and returns any other.
 func Test_ProxyTrustReader_AnswersAsTheForwardedForWalk(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -55,8 +56,8 @@ func Test_ProxyTrustReader_AnswersAsTheForwardedForWalk(t *testing.T) {
 }
 
 // Test_ProxyTrustReader covers what the reader answers apart from the walk: nothing
-// while TrustProxy is off, nothing for a zoned address or for what is not an app,
-// and no way to replace it.
+// while TrustProxy is off, and nothing for a zoned address or for what is not an app.
+// It also checks that the reader cannot be replaced.
 func Test_ProxyTrustReader(t *testing.T) {
 	t.Parallel()
 	addr := netip.MustParseAddr("10.0.0.5")

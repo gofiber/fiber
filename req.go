@@ -1871,8 +1871,8 @@ func (r *DefaultReq) IsProxyTrusted() bool {
 	case *net.TCPAddr:
 		ip = peer.IP
 	case *net.UDPAddr:
-		// Not RemoteIP: it reads a TCP peer only and reports this one as 0.0.0.0,
-		// which would stand in for every UDP peer.
+		// RemoteIP is not used here: it reads the address of a TCP peer only, and
+		// would report every UDP peer as 0.0.0.0.
 		ip = peer.IP
 	default:
 		// Unknown address type: do not trust by default.

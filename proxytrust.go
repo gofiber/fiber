@@ -8,9 +8,9 @@ import (
 
 // A middleware that decides by c.IP(), as ipfilter does, has to know whether
 // that address is a trusted proxy's: behind trusted proxies it can be one,
-// standing in for a client the ProxyHeader names by no IP address. It cannot
-// ask the config directly: config is unexported, and importing the package it
-// asks through here would be a cycle.
+// standing in for a client whose entry in the ProxyHeader is not an IP
+// address. It cannot ask the config directly: config is unexported, and
+// importing the middleware here would be a cycle.
 //
 // From init rather than New, so no request can reach it before it is set.
 func init() {

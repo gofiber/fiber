@@ -1,8 +1,8 @@
 // Package iprange holds the IP addresses and CIDR prefixes a request's address is
 // checked against, for trusted proxies and for the ipfilter middleware. Entries are
-// read leniently for trusted proxies, as net.ParseIP and net.ParseCIDR always read
-// them, and strictly for ipfilter, which refuses an entry that would match addresses
-// other than the ones written.
+// read leniently for trusted proxies, as net.ParseIP and net.ParseCIDR read them,
+// and strictly for ipfilter, which refuses an entry that would match addresses other
+// than the ones written.
 package iprange
 
 import (
@@ -99,9 +99,9 @@ func ParseLenient(entry string) (netip.Prefix, error) {
 
 // ParseStrict reads an access-list entry, which must match exactly the addresses it
 // names: an address or a CIDR prefix as net/netip parses them, an IPv4-mapped one read
-// as the IPv4 address or prefix it carries. It refuses a prefix with host bits set,
-// naming the network and the address it may have meant, a zoned address, and an
-// IPv4-mapped prefix shorter than /96, which reaches past the IPv4 addresses.
+// as the IPv4 address or prefix it carries. It refuses a zoned address, an IPv4-mapped
+// prefix shorter than /96, which reaches past the IPv4 addresses, and a prefix with
+// host bits set, whose error names the network and the one address it may have meant.
 func ParseStrict(entry string) (netip.Prefix, error) {
 	if strings.IndexByte(entry, '/') < 0 {
 		addr, err := netip.ParseAddr(entry)

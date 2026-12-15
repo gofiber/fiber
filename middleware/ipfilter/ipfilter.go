@@ -16,7 +16,8 @@ import (
 	"github.com/gofiber/fiber/v3/log"
 )
 
-// Why a request has no client address to judge, and the setting that gives it one.
+// Why a request has no client address to judge, and the setting that gives it one
+// when a setting can.
 var (
 	errUnixSocket = errors.New("the request came over a Unix socket and names no client address; " +
 		"set ProxyHeader and trust the socket with TrustProxyConfig.UnixSocket, or admit such requests with AllowUnixSocket")
@@ -46,7 +47,7 @@ var causes = [...]error{
 // AllowedIPsFunc decides, and a request that none of them admits is refused when
 // AllowedIPs is not empty. A request that names no single client address is
 // refused, and the first such refusal for each cause logs a warning that names the
-// setting to fix.
+// cause and, where a setting is the fix, that setting.
 func New(config ...Config) fiber.Handler {
 	cfg := configDefault(config...)
 	allowed := parseEntries("AllowedIPs", cfg.AllowedIPs)
@@ -176,8 +177,9 @@ func clientIPAddr(c fiber.Ctx) (netip.Addr, error) {
 		// fasthttp reports a peer that is not on TCP, such as a Unix socket, as
 		// 0.0.0.0. An unspecified c.IP() came from that placeholder, or from a trusted
 		// proxy's ProxyHeader, written as 0.0.0.0 or holding no valid address
-		// (EnableIPValidation then falls back to the peer): the client may have written
-		// such a header, so it names no address rather than no client.
+		// (EnableIPValidation then falls back to the peer). The client may have written
+		// such a header, so a request that carries one is refused whatever
+		// AllowUnixSocket says: only a request without one names no client.
 		if proxyHeaderHas(c, anyEntry) {
 			return netip.Addr{}, errHeaderNoIP
 		}
@@ -189,10 +191,11 @@ func clientIPAddr(c fiber.Ctx) (netip.Addr, error) {
 	// With EnableIPValidation, c.IP() walks the ProxyHeader from the right and skips the
 	// trusted proxies. An entry that is not an IP address ends the walk, and c.IP() is
 	// then the last trusted proxy it passed, or the peer: an address the app trusts,
-	// standing in for a client the header names in a way it cannot read. Wherever c.IP()
-	// is a trusted proxy's address and the header holds such an entry, the walk ended on
-	// it, since it stops earlier only at an address that is not a trusted proxy's. A proxy
-	// whose header holds addresses alone, or none, is judged, as for a request of its own.
+	// standing in for a client the header names in a way it cannot read. The walk stops
+	// earlier only at an address that is not a trusted proxy's, so when c.IP() is a
+	// trusted proxy's address and the header holds such an entry, the walk ended on that
+	// entry. When the header holds only addresses, or none, a trusted proxy's address is
+	// judged, as for a request the proxy makes itself.
 	if proxytrust.Trusts(c.App(), addr) && proxyHeaderHas(c, notAnIP) {
 		return netip.Addr{}, errFellBack
 	}
