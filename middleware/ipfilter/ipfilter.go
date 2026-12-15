@@ -12,6 +12,7 @@ import (
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/headerlist"
 	"github.com/gofiber/fiber/v3/internal/iprange"
+	"github.com/gofiber/fiber/v3/internal/proxytrust"
 	"github.com/gofiber/fiber/v3/log"
 )
 
@@ -25,8 +26,8 @@ var (
 		"when ProxyHeader is a chain such as X-Forwarded-For, set EnableIPValidation so that c.IP() is the client")
 	errEmptyIP    = errors.New("c.IP() is empty: the trusted proxy sent no ProxyHeader")
 	errHeaderNoIP = errors.New("the ProxyHeader holds 0.0.0.0 or no valid IP address, and the peer, which is not on TCP, has none")
-	errFellBack   = errors.New("the trusted proxy's ProxyHeader ends in an entry that is not an IP address, such as IP:port, " +
-		"so c.IP() fell back to the proxy itself; have the proxy send the bare client address")
+	errFellBack   = errors.New("the ProxyHeader holds an entry that is not an IP address, such as IP:port or unknown, " +
+		"so c.IP() fell back to a trusted proxy's own address; have every proxy send the bare client address")
 	errZonedIP  = errors.New("c.IP() carries an IPv6 zone, which names no client")
 	errNotOnTCP = errors.New("the peer is not on TCP, so c.IP() is the 0.0.0.0 fasthttp reports for it; " +
 		"with UseRemoteIP, a UDP peer's own address is judged")
@@ -171,16 +172,13 @@ func clientIPAddr(c fiber.Ctx) (netip.Addr, error) {
 		}
 		addr = addr.Unmap()
 	}
-	if _, onTCP := c.RequestCtx().RemoteAddr().(*net.TCPAddr); !onTCP {
+	if _, onTCP := c.RequestCtx().RemoteAddr().(*net.TCPAddr); !onTCP && addr.IsUnspecified() {
 		// fasthttp reports a peer that is not on TCP, such as a Unix socket, as
 		// 0.0.0.0. An unspecified c.IP() came from that placeholder, or from a trusted
 		// proxy's ProxyHeader, written as 0.0.0.0 or holding no valid address
 		// (EnableIPValidation then falls back to the peer): the client may have written
 		// such a header, so it names no address rather than no client.
-		if !addr.IsUnspecified() {
-			return addr, nil
-		}
-		if _, sent := lastProxyHeaderElement(c); sent {
+		if proxyHeaderHas(c, anyEntry) {
 			return netip.Addr{}, errHeaderNoIP
 		}
 		if c.IsFromUnixSocket() {
@@ -188,14 +186,15 @@ func clientIPAddr(c fiber.Ctx) (netip.Addr, error) {
 		}
 		return netip.Addr{}, errNotOnTCP
 	}
-	// With EnableIPValidation, an entry that is not an IP address ends the walk of the
-	// ProxyHeader, and c.IP() falls back to the peer, the trusted proxy itself, when the
-	// last entry is one: the header names no client, and the client may have written
-	// it. A proxy that sent no ProxyHeader is judged, as for a request it makes itself.
-	if peer, ok := netip.AddrFromSlice(c.RequestCtx().RemoteIP()); ok && peer.Unmap() == addr {
-		if last, sent := lastProxyHeaderElement(c); sent && !utils.IsIPv4(last) && !utils.IsIPv6(last) {
-			return netip.Addr{}, errFellBack
-		}
+	// With EnableIPValidation, c.IP() walks the ProxyHeader from the right and skips the
+	// trusted proxies. An entry that is not an IP address ends the walk, and c.IP() is
+	// then the last trusted proxy it passed, or the peer: an address the app trusts,
+	// standing in for a client the header names in a way it cannot read. Wherever c.IP()
+	// is a trusted proxy's address and the header holds such an entry, the walk ended on
+	// it, since it stops earlier only at an address that is not a trusted proxy's. A proxy
+	// whose header holds addresses alone, or none, is judged, as for a request of its own.
+	if proxytrust.Trusts(c.App(), addr) && proxyHeaderHas(c, notAnIP) {
+		return netip.Addr{}, errFellBack
 	}
 	return addr, nil
 }
@@ -210,23 +209,32 @@ func proxyHeader(c fiber.Ctx) string {
 	return c.App().Config().ProxyHeader
 }
 
-// lastProxyHeaderElement returns the last element of the ProxyHeader c.IP() read, and
-// whether the request carries one. A line is matched by its name case-insensitively,
-// as c.IP() matches it: under DisableHeaderNormalizing a name keeps the case it was
-// sent in, which PeekAll, comparing names byte for byte there, would miss.
-func lastProxyHeaderElement(c fiber.Ctx) (string, bool) {
+// proxyHeaderHas reports whether the ProxyHeader c.IP() read carries an entry that
+// match accepts. A line is matched by its name case-insensitively, as c.IP() matches
+// it: under DisableHeaderNormalizing a name keeps the case it was sent in, which
+// PeekAll, comparing names byte for byte there, would miss. Every line counts,
+// whatever order the store keeps them in.
+func proxyHeaderHas(c fiber.Ctx, match func(entry string) bool) bool {
 	header := proxyHeader(c)
 	if header == "" {
-		return "", false
+		return false
 	}
-	last, sent := "", false
 	for name, value := range c.Request().Header.All() {
 		if !utils.EqualFold(utils.UnsafeString(name), header) {
 			continue
 		}
-		for element := range headerlist.All(utils.UnsafeString(value)) {
-			last, sent = element, true
+		for entry := range headerlist.All(utils.UnsafeString(value)) {
+			if match(entry) {
+				return true
+			}
 		}
 	}
-	return last, sent
+	return false
 }
+
+// anyEntry accepts every entry of the ProxyHeader: an empty one is no entry.
+func anyEntry(string) bool { return true }
+
+// notAnIP accepts an entry c.IP() does not read as an IP address, which ends its
+// walk of the ProxyHeader: an address with a port or a zone, or a word such as unknown.
+func notAnIP(entry string) bool { return !utils.IsIPv4(entry) && !utils.IsIPv6(entry) }

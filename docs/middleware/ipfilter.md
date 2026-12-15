@@ -182,6 +182,8 @@ An entry is an IPv4 or IPv6 address (`192.0.2.7`, `2001:db8::1`) or a CIDR prefi
 - an address with an IPv6 zone, such as `fe80::1%eth0`;
 - an IPv4-mapped prefix shorter than `/96`, which covers more than IPv4 addresses.
 
+IPv4 and IPv6 addresses are matched apart: `0.0.0.0/0` covers every IPv4 address and `::/0` every IPv6 address, so a list meant for every client names both.
+
 An address entry is looked up directly, but every request checks the prefixes one by one, so a list of many thousands of prefixes, such as a provider's or a country's ranges, adds a noticeable cost to each request.
 
 ## Client Address
@@ -192,13 +194,13 @@ A request whose client address cannot be judged is refused with `ErrNoClientIP`,
 
 - a `c.IP()` that is not one IP address, such as the whole `X-Forwarded-For` chain that `c.IP()` returns while `EnableIPValidation` is off;
 - an empty `c.IP()`, from a trusted proxy that sent no `ProxyHeader` while `EnableIPValidation` is off. With it on, `c.IP()` is then the proxy's own address, which is judged as for a request the proxy makes itself;
-- with `EnableIPValidation`, a `ProxyHeader` from a trusted proxy whose last entry is not an IP address, such as `unknown` or the `IP:port` some load balancers write: `c.IP()` then falls back to the proxy itself, which is not the client;
+- with `EnableIPValidation`, a `ProxyHeader` in which an entry that is not an IP address, such as `unknown` or the `IP:port` some load balancers write, stands where the client's address belongs, with nothing but trusted proxies to its right: `c.IP()` stops reading the chain there and falls back to the last trusted proxy it passed, or to the peer, which is a proxy's address and not the client's. Such an entry left of the client's own address changes nothing: `unknown, 203.0.113.9` is judged as `203.0.113.9`;
 - an IPv6 address with a zone;
 - a request whose peer is not on TCP and that names no client address, since fasthttp reports such a peer as `0.0.0.0`: one over a Unix domain socket, an in-memory pipe or another custom listener. On a Unix socket, trust the socket with `TrustProxyConfig.UnixSocket` and set `ProxyHeader` to judge the client a proxy on the socket names, or set `AllowUnixSocket` to admit such requests.
 
 `AllowUnixSocket` admits a request on a Unix socket only when it names no client address: the peer on the socket has none, or a trusted proxy on the socket sent no `ProxyHeader`. A `ProxyHeader` value that is not one address, such as a chain or a zoned address, is refused all the same, since the client may have written it, and so is one that names `0.0.0.0` or, with `EnableIPValidation`, holds no valid address.
 
-The middleware can only judge the address the app trusts. With only `UnixSocket` trusted, `c.IP()` is the leftmost `X-Forwarded-For` entry, which the client writes unless the proxy overwrites the header, and with `Private`, `Loopback` or `LinkLocal` trusted, a client in those ranges can supply its own entry. List your proxies in `TrustProxyConfig.Proxies` and have the proxy set or overwrite the header. With `EnableIPValidation`, an `X-Forwarded-For` entry that is not an IP address also ends the walk of the chain, and when trusted proxies stand to its right, `c.IP()` is the nearest of them, which is judged in place of the client: have every proxy send the bare client address.
+The middleware can only judge the address the app trusts. With only `UnixSocket` trusted, `c.IP()` is the leftmost `X-Forwarded-For` entry, which the client writes unless the proxy overwrites the header, and with `Private`, `Loopback` or `LinkLocal` trusted, a client in those ranges can supply its own entry. List your proxies in `TrustProxyConfig.Proxies` and have the proxy set or overwrite the header. A trusted proxy that adds no entry for the client it forwards cannot be told from one making a request of its own, so its own address is judged: make sure every proxy in front of the app adds the client's address.
 
 In tests, [`app.Test`](../api/app.md#test) connects from `0.0.0.0` over TCP, which is judged like any address: a route behind an allow list answers `403 Forbidden` there unless the list names `0.0.0.0`, or the app takes the client from the `X-Forwarded-For` the in-memory peer sends (`fiber.Config{TrustProxy: true, ProxyHeader: fiber.HeaderXForwardedFor, EnableIPValidation: true, TrustProxyConfig: fiber.TrustProxyConfig{Proxies: []string{"0.0.0.0"}}}`) and the test sends the client in that header.
 

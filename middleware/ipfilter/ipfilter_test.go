@@ -161,6 +161,54 @@ func Test_IPFilter_UnusableClientIP(t *testing.T) {
 	}
 }
 
+// Test_IPFilter_TrustedProxyInPlaceOfClient covers a chain behind several trusted proxies. An entry that is
+// not an IP address ends c.IP()'s walk of the chain, which then returns the last trusted proxy it passed: that
+// address stands in for a client the chain does not name, so it is refused, whatever list covers the proxy.
+func Test_IPFilter_TrustedProxyInPlaceOfClient(t *testing.T) {
+	t.Parallel()
+	// The peer, 0.0.0.0, is the inner proxy and 10.0.0.2 the outer one.
+	hops, private, socket := behindProxy, behindProxy, behindProxy
+	hops.TrustProxyConfig = fiber.TrustProxyConfig{Proxies: []string{"0.0.0.0", "10.0.0.2"}}
+	private.TrustProxyConfig = fiber.TrustProxyConfig{Proxies: []string{"0.0.0.0"}, Private: true}
+	socket.TrustProxyConfig = fiber.TrustProxyConfig{Proxies: []string{"10.0.0.2"}, UnixSocket: true}
+	proxies := Config{AllowedIPs: []string{"10.0.0.0/8"}}     // an allow list that covers the proxies
+	clients := Config{AllowedIPs: []string{"203.0.113.0/24"}} // one that covers the client
+	onSocket := Config{AllowedIPs: []string{"10.0.0.0/8"}, AllowUnixSocket: true}
+	tcp := &net.TCPAddr{IP: net.IPv4zero, Port: 1234}
+	for _, tc := range []struct {
+		appConfig fiber.Config
+		peer      net.Addr
+		name      string
+		chain     string
+		config    Config
+		want      int
+	}{
+		{name: "IP:port left of a trusted proxy", appConfig: hops, config: proxies, chain: "203.0.113.9:51234, 10.0.0.2", want: fiber.StatusForbidden},
+		{name: "unknown left of a trusted proxy", appConfig: hops, config: proxies, chain: "unknown, 10.0.0.2", want: fiber.StatusForbidden},
+		{name: "IP:port of a denied client", appConfig: hops, config: Config{DeniedIPs: []string{"203.0.113.0/24"}}, chain: "203.0.113.9:51234, 10.0.0.2", want: fiber.StatusForbidden},
+		{name: "unknown left of the peer's own address", appConfig: hops, config: Config{AllowedIPs: []string{"0.0.0.0"}}, chain: "unknown, 0.0.0.0", want: fiber.StatusForbidden},
+		{name: "unknown left of the client is no matter", appConfig: hops, config: clients, chain: "unknown, 203.0.113.9, 10.0.0.2", want: fiber.StatusOK},
+		{name: "and the client is the one judged", appConfig: hops, config: proxies, chain: "unknown, 203.0.113.9, 10.0.0.2", want: fiber.StatusForbidden},
+		{name: "client and trusted proxy", appConfig: hops, config: clients, chain: "203.0.113.9, 10.0.0.2", want: fiber.StatusOK},
+		{name: "a trusted proxy's own request", appConfig: hops, config: proxies, chain: "10.0.0.2", want: fiber.StatusOK},
+		{name: "private ranges trusted, unknown left of a proxy", appConfig: private, config: proxies, chain: "unknown, 10.0.0.2", want: fiber.StatusForbidden},
+		{name: "private ranges trusted, junk left of two proxies", appConfig: private, config: proxies, chain: "junk, 10.9.9.9, 10.0.0.2", want: fiber.StatusForbidden},
+		{name: "private ranges trusted, unknown left of the client", appConfig: private, config: clients, chain: "unknown, 203.0.113.9, 10.0.0.2", want: fiber.StatusOK},
+		{name: "private ranges trusted, a proxy's own request", appConfig: private, config: proxies, chain: "10.0.0.2", want: fiber.StatusOK},
+		{name: "Unix socket, unknown left of a trusted proxy", appConfig: socket, config: onSocket, peer: &net.UnixAddr{Name: "/run/app.sock", Net: "unix"}, chain: "unknown, 10.0.0.2", want: fiber.StatusForbidden},
+		{name: "Unix socket, client and trusted proxy", appConfig: socket, config: Config{AllowedIPs: []string{"203.0.113.0/24"}}, peer: &net.UnixAddr{Name: "/run/app.sock", Net: "unix"}, chain: "203.0.113.9, 10.0.0.2", want: fiber.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			peer := tc.peer
+			if peer == nil {
+				peer = tcp
+			}
+			require.Equal(t, tc.want, serve(t, newApp(New(tc.config), tc.appConfig), peer, fiber.HeaderXForwardedFor, tc.chain))
+		})
+	}
+}
+
 // Test_IPFilter_InMemoryPeer pins that the TCP peer app.Test reports, 0.0.0.0, is judged like any
 // address, so an app's own tests reach its routes unless its lists say otherwise.
 func Test_IPFilter_InMemoryPeer(t *testing.T) {
@@ -236,6 +284,8 @@ func Test_IPFilter_PeerNotOnTCP(t *testing.T) {
 func Test_IPFilter_WhyNoClient(t *testing.T) {
 	t.Parallel()
 	socket := &net.UnixAddr{Name: "/run/app.sock", Net: "unix"}
+	twoHops := behindProxy
+	twoHops.TrustProxyConfig = fiber.TrustProxyConfig{Proxies: []string{"0.0.0.0", "10.0.0.2"}}
 	for _, tc := range []struct {
 		appConfig fiber.Config
 		peer      net.Addr
@@ -253,6 +303,7 @@ func Test_IPFilter_WhyNoClient(t *testing.T) {
 		{name: "TCP peer without an IP, UseRemoteIP", peer: &net.TCPAddr{}, remote: true, want: errNoPeerIP},
 		{name: "trusted proxy sent no header", peer: &net.TCPAddr{IP: net.IPv4zero}, appConfig: rawChain, want: errEmptyIP},
 		{name: "trusted proxy sent IP:port", peer: &net.TCPAddr{IP: net.IPv4zero}, appConfig: behindProxy, header: []string{fiber.HeaderXForwardedFor, "203.0.113.9:51234"}, want: errFellBack},
+		{name: "IP:port left of a second trusted proxy", peer: &net.TCPAddr{IP: net.IPv4zero}, appConfig: twoHops, header: []string{fiber.HeaderXForwardedFor, "203.0.113.9:51234, 10.0.0.2"}, want: errFellBack},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
