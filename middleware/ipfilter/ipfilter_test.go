@@ -410,6 +410,8 @@ func Test_IPFilter_UnixSocket(t *testing.T) {
 	validatedSocket := trustSocket
 	validatedSocket.EnableIPValidation = true
 	trustSocketChain := fiber.Config{TrustProxy: true, ProxyHeader: fiber.HeaderXForwardedFor, TrustProxyConfig: fiber.TrustProxyConfig{UnixSocket: true}}
+	validatedSocketChain := trustSocketChain
+	validatedSocketChain.EnableIPValidation = true
 	asSent, validatedAsSent := trustSocket, validatedSocket
 	asSent.DisableHeaderNormalizing, validatedAsSent.DisableHeaderNormalizing = true, true
 	deny := []string{"192.0.2.0/24"}
@@ -441,6 +443,10 @@ func Test_IPFilter_UnixSocket(t *testing.T) {
 		{name: "validated socket header names 0.0.0.0", appConfig: validatedSocket, config: Config{AllowedIPs: allow, AllowUnixSocket: true}, header: []string{"X-Real-IP", "0.0.0.0"}, want: fiber.StatusForbidden},
 		{name: "validated socket names no client", appConfig: validatedSocket, config: Config{AllowedIPs: allow, AllowUnixSocket: true}, want: fiber.StatusOK},
 		{name: "validated socket header blank", appConfig: validatedSocket, config: Config{AllowedIPs: allow, AllowUnixSocket: true}, header: []string{"X-Real-IP", " , "}, want: fiber.StatusOK},
+		// With only UnixSocket trusted, c.IP() takes the leftmost valid entry of a validated chain, which the client
+		// writes unless the proxy overwrites the header.
+		{name: "validated socket chain, the leftmost entry", appConfig: validatedSocketChain, config: Config{AllowedIPs: allow, AllowUnixSocket: true}, header: []string{fiber.HeaderXForwardedFor, "10.1.2.3, 11.0.0.1"}, want: fiber.StatusOK},
+		{name: "validated socket chain, not the entry right of it", appConfig: validatedSocketChain, config: Config{AllowedIPs: allow, AllowUnixSocket: true}, header: []string{fiber.HeaderXForwardedFor, "11.0.0.1, 10.1.2.3"}, want: fiber.StatusForbidden},
 		// c.IP() reads the ProxyHeader whatever the case of its name, which DisableHeaderNormalizing keeps as sent.
 		{name: "lower-case header names an allowed client", appConfig: asSent, config: Config{AllowedIPs: allow, AllowUnixSocket: true}, header: []string{"x-real-ip", "10.1.2.3"}, want: fiber.StatusOK},
 		{name: "lower-case header names 0.0.0.0", appConfig: asSent, config: Config{AllowedIPs: allow, AllowUnixSocket: true}, header: []string{"x-real-ip", "0.0.0.0"}, want: fiber.StatusForbidden},
