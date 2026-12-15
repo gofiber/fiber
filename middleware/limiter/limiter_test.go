@@ -1265,6 +1265,45 @@ func Test_Limiter_Sliding_RefusalGiveBackKeepsOtherWindow(t *testing.T) {
 	apptest.Expect(t, app, "/short", fiber.StatusForbidden)
 }
 
+// With a two-second long window, the refusal give-back must not take a counted
+// hit from a later rotation of the same key.
+func Test_Limiter_Sliding_RefusalGiveBackKeepsLaterRotation(t *testing.T) {
+	t.Parallel()
+	clock := clocktest.NewClock(time.Unix(1_700_000_000, 0))
+	inLR, releaseLR := make(chan struct{}), make(chan struct{})
+	app := fiber.New()
+	app.Use(New(Config{
+		Max: 2, LimiterMiddleware: SlidingWindow{}, clock: clock.Now, SkipSuccessfulRequests: true,
+		ExpirationFunc: func(c fiber.Ctx) time.Duration {
+			if c.Path() == "/long" {
+				return 2 * time.Second
+			}
+			return time.Second
+		},
+		LimitReached: func(c fiber.Ctx) error {
+			if c.Path() == "/long" {
+				close(inLR)
+				<-releaseLR
+				return c.SendStatus(fiber.StatusTooManyRequests)
+			}
+			return c.SendStatus(fiber.StatusForbidden)
+		},
+	}))
+	app.Get("/*", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusInternalServerError) })
+	apptest.Expect(t, app, "/long", fiber.StatusInternalServerError)
+	apptest.Expect(t, app, "/long", fiber.StatusInternalServerError)
+	clock.Add(time.Second)
+	waitRefusal := limiterTestAsync(t, app, apptest.Req(fiber.MethodGet, "/long"))
+	apptest.Recv(t, inLR, 5*time.Second, "the refused request never reached LimitReached")
+	clock.Add(time.Second)
+	apptest.Expect(t, app, "/short", fiber.StatusForbidden)
+	clock.Add(time.Second)
+	apptest.Expect(t, app, "/short", fiber.StatusInternalServerError)
+	close(releaseLR)
+	require.Equal(t, fiber.StatusTooManyRequests, waitRefusal().StatusCode)
+	apptest.Expect(t, app, "/short", fiber.StatusForbidden)
+}
+
 func Test_Limiter_Sliding_Window_SkipFailedRequests_DecrementsPreviousWindow(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
