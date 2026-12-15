@@ -62,7 +62,7 @@ Register the middleware after your routes. By default it serves the document at
 app.Use(openapi.New())
 ```
 
-`/swagger` renders it:
+`/swagger` renders the document:
 
 ![Swagger UI page served by the OpenAPI middleware, listing the documented operations grouped by tag](./img/openapi-swagger-ui.png)
 
@@ -393,14 +393,15 @@ openapi.Doc(app.Post("/users", createUser)).
     Produces(fiber.MIMEApplicationJSON)
 ```
 
-In the document, each entry of an `examples` map is an Example Object: an entry
-that already is one (`summary`, `description`, `value`, `externalValue` or a
+OpenAPI requires each entry of an `examples` map to be an Example Object: an
+entry that already is one (`summary`, `description`, `value`, `externalValue` or a
 `$ref`) is used as is, and any other value, such as `{"name": "bob"}` above,
 becomes the `value` of one. Given both an `example` and an `examples` map, a
 helper writes only `examples`, as OpenAPI allows one of the two.
 
-A similar operation, expanded in the UI with a `Location` header from
-[`ResponseHeader`](#response-headers), shows where each helper lands:
+A similar operation that also documents a `Location` header with
+[`ResponseHeader`](#response-headers), expanded in the UI, shows where each
+helper lands:
 
 ![An expanded operation in Swagger UI showing the request body example, the response schema and the documented Location response header](./img/openapi-operation-detail.png)
 
@@ -656,9 +657,9 @@ openapi.Typed(app, fiber.MethodPut, "/users/:id", func(c fiber.Ctx, req *UpdateU
 Fields tagged `uri`, `query`, `header` and `cookie` become parameters, the
 others the request body, and `*User` the success response. A `GET`, `HEAD`,
 `TRACE`, `OPTIONS` or `CONNECT` route never binds or documents a body, whatever
-`DocumentGetBodies` says. The body is JSON, or a form or XML body when only
-`form` or `xml` tags bind it (a field tagged `json:"-" form:"name"` is a form
-field).
+`DocumentGetBodies` says. The body is documented as JSON, or as a form or XML
+body when only `form` or `xml` tags bind it (a field tagged
+`json:"-" form:"name"` is a form field).
 
 - Binding: each field is filled only from the source it is tagged for. Unlike
   `c.Bind().All`, no field is matched by its Go name in another source, so a
@@ -1114,7 +1115,7 @@ The `openapi.Doc` helpers store what they record on the route as an
 `openapi.ErrorDoc` entries `Errors` and `ErrorsFrom` add).
 `openapi.OperationOf(route)` returns it, or `nil` for a route never documented.
 Every copy of the route shares the `Operation`, so read it but do not modify it.
-A `Filter` can use it to build a document from a route's tags:
+A `Filter` can use it to build a document from the tags a route was given:
 
 ```go
 partners := openapi.New(openapi.Config{
@@ -1365,8 +1366,8 @@ Anything a route sets explicitly wins over these defaults.
 - Summary: the first sentence of the handler's doc comment, with the
   [`openapidoc` generator](#doc-comments), or else derived from the handler's
   function name: `listUsers` becomes `List users` and `(*Server).GetUserByID`
-  `Get user by ID`. A typed route uses the handler passed to `Typed`, and a
-  closure falls back to `"METHOD /path"`. This puts Go function names in a
+  becomes `Get user by ID`. A typed route uses the handler passed to `Typed`,
+  and a closure falls back to `"METHOD /path"`. This puts Go function names in a
   public document; set `DisableHandlerSummaries` if they are internal.
 - Tags: from the enclosing group, the last segment of its name
   (`Name("users.")` tags `users`), or else the last static segment of its
@@ -1436,7 +1437,7 @@ on a prefix that covers its path, documents itself:
 
 - Precedence: an explicit `Security(...)` replaces every inferred
   authentication detail, the `401` included. For a `Middleware` entry that sets
-  `Security`, that is its requirement, its `SecuritySchemes` and its `401` and
+  `Security`, that means its requirement, its `SecuritySchemes` and its `401` and
   `403`; its other parameters, headers and responses stay. A route's own headers
   and responses are kept. For a status, the route's own response wins, then a
   `Middleware` entry's, then the built-in one, so a `MiddlewareDoc` with a `429`
@@ -1449,7 +1450,7 @@ on a prefix that covers its path, documents itself:
   `/files/public`), and a parameter after the wildcard is never claimed. A
   segment mixing literal text with a wildcard or parameter (`/files/prefix*`,
   `/files/:name.json`) covers only the identical route segment, and a final `+`
-  only a route whose rest cannot be empty, so `/+` does not cover `/`. A
+  covers only a route whose rest cannot be empty, so `/+` does not cover `/`. A
   declared response header keeps its own spelling and schema over an inferred
   one of any casing. Middleware on a `Domain` router covers that host's routes.
 - Your own middleware: only the `fiber` module's middleware is recognized by
