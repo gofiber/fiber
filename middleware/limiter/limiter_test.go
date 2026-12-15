@@ -1572,7 +1572,7 @@ func Test_Limiter_SkipFailedRequests_CustomRefusalAcrossWindows(t *testing.T) {
 
 // A custom LimitReached answering a counted status must not give up the refusal's slot while it
 // runs: a concurrent request admitted in between would end the window above Max.
-func Test_Limiter_SkipSuccessfulRequests_CustomRefusalKeepsSlot(t *testing.T) {
+func Test_Limiter_CustomRefusalKeepsSlot(t *testing.T) {
 	t.Parallel()
 	strategies := append([]struct {
 		handler Handler
@@ -1582,44 +1582,66 @@ func Test_Limiter_SkipSuccessfulRequests_CustomRefusalKeepsSlot(t *testing.T) {
 		handler Handler
 		name    string
 	}{name: "atomic", handler: AtomicFixedWindow{}})
-	for _, strategy := range strategies {
-		t.Run(strategy.name, func(t *testing.T) {
-			t.Parallel()
-			inLR, releaseLR := make(chan struct{}), make(chan struct{})
-			slowIn, releaseSlow := make(chan struct{}), make(chan struct{})
-			var calls atomic.Int32
-			cfg := Config{
-				Max: 1, Expiration: time.Minute, SkipSuccessfulRequests: true,
-				LimiterMiddleware: strategy.handler,
-				LimitReached: func(fiber.Ctx) error {
-					if calls.Add(1) == 1 {
-						close(inLR)
-						<-releaseLR
-					}
-					return fiber.ErrForbidden
-				},
-			}
-			if strategy.name == "atomic" {
-				cfg.Storage = storagetest.NewCounters(nil)
-			}
-			app := fiber.New()
-			app.Use(New(cfg))
-			app.Get("/slow", func(c fiber.Ctx) error {
-				close(slowIn)
-				<-releaseSlow
-				return c.SendString("ok")
+	for _, mode := range []struct {
+		refusal     fiber.Handler
+		name        string
+		probe       string
+		probeBody   string
+		slowStatus  int
+		probeStatus int
+		skipFailed  bool
+	}{
+		{
+			name: "SkipSuccessfulRequests", refusal: func(fiber.Ctx) error { return fiber.ErrForbidden },
+			slowStatus: fiber.StatusOK, probe: "/bad", probeStatus: fiber.StatusForbidden, probeBody: "Forbidden",
+		},
+		{
+			name: "SkipFailedRequests", skipFailed: true, refusal: func(c fiber.Ctx) error { return c.Status(fiber.StatusOK).SendString("refused") },
+			slowStatus: fiber.StatusInternalServerError, probe: "/ok", probeStatus: fiber.StatusOK, probeBody: "refused",
+		},
+	} {
+		for _, strategy := range strategies {
+			t.Run(mode.name+"/"+strategy.name, func(t *testing.T) {
+				t.Parallel()
+				inLR, releaseLR := make(chan struct{}), make(chan struct{})
+				slowIn, releaseSlow := make(chan struct{}), make(chan struct{})
+				var calls atomic.Int32
+				cfg := Config{
+					Max: 1, Expiration: time.Minute,
+					SkipSuccessfulRequests: !mode.skipFailed, SkipFailedRequests: mode.skipFailed,
+					LimiterMiddleware: strategy.handler,
+					LimitReached: func(c fiber.Ctx) error {
+						if calls.Add(1) == 1 {
+							close(inLR)
+							<-releaseLR
+						}
+						return mode.refusal(c)
+					},
+				}
+				if strategy.name == "atomic" {
+					cfg.Storage = storagetest.NewCounters(nil)
+				}
+				app := fiber.New()
+				app.Use(New(cfg))
+				app.Get("/slow", func(c fiber.Ctx) error {
+					close(slowIn)
+					<-releaseSlow
+					return c.SendStatus(mode.slowStatus)
+				})
+				app.Get("/bad", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusBadRequest) })
+				app.Get("/ok", func(c fiber.Ctx) error { return c.SendString("ok") })
+				waitA := limiterTestAsync(t, app, apptest.Req(fiber.MethodGet, "/slow"))
+				apptest.Recv(t, slowIn, 5*time.Second, "the slow request never started")
+				waitB := limiterTestAsync(t, app, apptest.Req(fiber.MethodGet, "/x"))
+				apptest.Recv(t, inLR, 5*time.Second, "the refused request never reached LimitReached")
+				close(releaseSlow)
+				require.Equal(t, mode.slowStatus, waitA().StatusCode)
+				// The slow request's hit is given back, but the refused one still holds the slot.
+				apptest.ExpectBody(t, app, mode.probe, mode.probeStatus, mode.probeBody)
+				close(releaseLR)
+				require.Equal(t, mode.probeStatus, waitB().StatusCode)
 			})
-			app.Get("/bad", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusBadRequest) })
-			waitA := limiterTestAsync(t, app, apptest.Req(fiber.MethodGet, "/slow"))
-			apptest.Recv(t, slowIn, 5*time.Second, "the slow request never started")
-			waitB := limiterTestAsync(t, app, apptest.Req(fiber.MethodGet, "/x"))
-			apptest.Recv(t, inLR, 5*time.Second, "the refused request never reached LimitReached")
-			close(releaseSlow)
-			require.Equal(t, fiber.StatusOK, waitA().StatusCode)
-			apptest.Expect(t, app, "/bad", fiber.StatusForbidden)
-			close(releaseLR)
-			require.Equal(t, fiber.StatusForbidden, waitB().StatusCode)
-		})
+		}
 	}
 }
 
