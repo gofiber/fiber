@@ -1067,13 +1067,13 @@ name. `openapi.HandlerDocOf(name)` returns what is registered for a runtime name
 
 ### Operation id, callbacks and servers
 
-`OperationID` sets the `operationId` of a route, which otherwise comes from its
-`Name` or its method and path; an id another operation already uses gets a numeric
-suffix. `Callback` documents a callback by name with a Callback Object, and
-`OperationServer` adds a Server Object (a map with a `url`) to the operation,
-replacing the servers the document or a [`Domain` router](#domain-routers) would
-give it; a route with servers of its own is not widened by another host that
-shares its path. Its `name` is written for 3.2 only, as for `Servers`.
+`OperationID` sets a route's `operationId`, which otherwise comes from its `Name`
+or its method and path; an id already in use gets a numeric suffix. `Callback`
+documents a named callback with a Callback Object, and `OperationServer` adds a
+Server Object (a map with a `url`) to the operation, replacing the servers the
+document or a [`Domain` router](#domain-routers) would give it; a route with its
+own servers is not widened by another host sharing its path. The server's `name`
+is written for 3.2 only, as for `Servers`.
 
 ```go
 openapi.Doc(app.Post("/files", upload)).
@@ -1088,11 +1088,10 @@ openapi.Doc(app.Post("/files", upload)).
 
 ### Several documents from one app
 
-`Filter` keeps a route in the document when it returns `true`, so one app can
-serve a public and an internal document, or one per version. It receives a copy of
-each route and runs for the routes the middleware documents, not for `Use`
-routes, so a kept route keeps the security its middleware implies. A route the
-filter drops leaves no schema or security scheme behind.
+`Filter` keeps a route when it returns `true`, so one app can serve a public and
+an internal document, or one per version. It receives a copy of each route the
+middleware documents, not of `Use` routes, so a kept route keeps the security its
+middleware implies. A dropped route leaves no schema or security scheme behind.
 
 ```go
 public := openapi.New(openapi.Config{
@@ -1105,18 +1104,17 @@ app.Group("/internal-docs", auth).Use(openapi.New(openapi.Config{Title: "Interna
 
 ### Read a route's documentation
 
-What the helpers of `openapi.Doc` record is stored on the route as an
-`openapi.Operation` (with the fields `Summary`, `Description`, `Consumes`,
-`Produces`, `Responses`, `RequestBody`, `Parameters`, `ParameterModels`, `Errors`, `Tags`,
+The `openapi.Doc` helpers store what they record on the route as an
+`openapi.Operation` (fields `Summary`, `Description`, `Consumes`, `Produces`,
+`Responses`, `RequestBody`, `Parameters`, `ParameterModels`, `Errors`, `Tags`,
 `Security`, `ExternalDocs`, `OperationExtensions`, `Callbacks`, `Servers`,
 `OperationID`, `Deprecated` and `Hidden`; `RequestBody` is a
-`*openapi.RouteRequestBody` and `ParameterModels` holds the
+`*openapi.RouteRequestBody`, `ParameterModels` holds the
 `openapi.RouteParameterModel` entries `Params` adds, and `Errors` the
 `openapi.ErrorDoc` entries `Errors` and `ErrorsFrom` add).
-`openapi.OperationOf(route)` returns it, or `nil` for a route that was never
-documented. The `Operation` is shared with every copy of the route, so read it
-but do not modify it. A `Filter` can
-use it to build a document from the tags a route was given:
+`openapi.OperationOf(route)` returns it, or `nil` for a route never documented.
+Every copy of the route shares the `Operation`, so read it but do not modify it.
+A `Filter` can use it to build a document from a route's tags:
 
 ```go
 partners := openapi.New(openapi.Config{
@@ -1133,11 +1131,11 @@ partners := openapi.New(openapi.Config{
 
 ### Generate the document without serving it
 
-`Generate` returns the document of an app, encoded with the app's JSON encoder,
+`Generate` returns an app's document, encoded with the app's JSON encoder,
 without starting a server: write it to a file in CI, diff it against the last
-release or feed a client generator. It prepares the app the way serving does, so
-mounted apps are included, and builds the document byte for byte as `New` serves
-it for the same config.
+release or feed a client generator. It prepares the app as serving does, so
+mounted apps are included, and its bytes match what `New` serves for the same
+config.
 
 ```go
 data, err := openapi.Generate(app, openapi.Config{Title: "Pets", Version: "2.1.0"})
@@ -1147,17 +1145,17 @@ if err != nil {
 _ = os.WriteFile("openapi.json", data, 0o644)
 ```
 
-YAML is not generated; convert the JSON with a tool of your choice.
+YAML is not generated; convert the JSON with any tool.
 
 ### Edit the finished document
 
 `Extensions` adds `x-` fields to the document root and `InfoExtensions` to the
-`info` object (`New` panics on a key that does not start with `x-`). For anything
-else, `Transform` receives the finished document as a generic map before it is
-encoded; change it in place, or return an error to fail the request. It runs on
-a fresh copy for every build and numbers arrive as `json.Number`. A failed build
-is cached like a successful one: every request fails with the same error, and
-`Transform` does not run again, until the route table changes.
+`info` object (`New` panics on a key not starting with `x-`). For anything else,
+`Transform` receives the finished document as a generic map before encoding;
+change it in place, or return an error to fail the request. It runs on a fresh
+copy for every build, with numbers as `json.Number`. A failed build is cached
+like a successful one: until the route table changes, every request fails with
+the same error and `Transform` does not run again.
 
 ```go
 app.Use(openapi.New(openapi.Config{
@@ -1172,9 +1170,8 @@ app.Use(openapi.New(openapi.Config{
 
 ### Defaults for a group of routes
 
-`openapi.Doc(group)` documents that group's latest registration, not every
-route of the group, so something common to every route under a prefix goes in
-`Defaults`:
+`openapi.Doc(group)` documents only the group's latest registration, so what
+every route under a prefix shares goes in `Defaults`:
 
 ```go
 app.Use(openapi.New(openapi.Config{
@@ -1192,10 +1189,10 @@ app.Use(openapi.New(openapi.Config{
 }))
 ```
 
-An entry applies to the routes under `PathPrefix`, at a segment boundary. What
-a route declares itself wins, and with several entries the first one that sets
-something wins: a parameter counts as set by its name and location, so a later
-entry's `X-Tenant` header does not replace an earlier one's. `Security` applies
+An entry applies to the routes under `PathPrefix`, at a segment boundary. A
+route's own declarations win, and among entries the first to set something wins;
+a parameter counts as set by its name and location, so a later entry's
+`X-Tenant` header does not replace an earlier one's. `Security` applies
 only to a route that sets none and that no recognized authentication middleware
 covers. `ErrorSchema` also fills a declared `4xx` or `5xx` response that
 documents no body.
@@ -1216,13 +1213,12 @@ A path the document does not contain is ignored.
 ### Request bodies on GET and HEAD
 
 A `GET` or `HEAD` route documents no request body, as RFC 9110 gives it no
-meaning (and `TRACE` never has one). `DocumentGetBodies` documents the body of a
-`GET` or `HEAD` route anyway, for an API that reads one.
+meaning (and `TRACE` never has one). `DocumentGetBodies` documents a `GET` or
+`HEAD` body anyway, for an API that reads one.
 
 ### Hide a route
 
-`Hidden()` excludes a route from the generated specification entirely. Use it for
-internal or admin endpoints:
+`Hidden()` excludes a route from the document, for internal or admin endpoints:
 
 ```go
 openapi.Doc(app.Get("/internal/metrics", metricsHandler)).Hidden()
@@ -1231,8 +1227,8 @@ openapi.Doc(app.Get("/internal/metrics", metricsHandler)).Hidden()
 ### QUERY routes (OpenAPI 3.2)
 
 The HTTP `QUERY` method maps to the OpenAPI `query` operation, which exists only
-in OpenAPI 3.2. Register the route with `app.Query(...)` and select 3.2; it
-documents like any other operation (and, unlike `GET`, may carry a request body):
+in 3.2. Register the route with `app.Query(...)` and select 3.2; it is documented
+like any other operation and, unlike `GET`, may carry a request body:
 
 ```go
 app.Use(openapi.New(openapi.Config{OpenAPIVersion: "3.2.0"}))
@@ -1243,14 +1239,14 @@ openapi.Doc(app.Query("/search", searchHandler)).
 ```
 
 When `OpenAPIVersion` is a `3.0.x` or `3.1.x` release, `QUERY` routes are
-omitted from the spec because those versions cannot represent the operation.
+omitted, as those versions cannot represent the operation.
 
 ### Custom HTTP methods (OpenAPI 3.2)
 
-A route for a method that has no Path Item field (`PURGE`, `LINK`, `CONNECT`, or
-any entry of the app's `RequestMethods`) is written under the path's
+A route for a method with no Path Item field (`PURGE`, `LINK`, `CONNECT`, or any
+entry of the app's `RequestMethods`) is written under the path's
 `additionalOperations`, keyed by the method as registered. That exists only in
-3.2; with `3.0.x` and `3.1.x` these routes are omitted from the document.
+3.2; `3.0.x` and `3.1.x` documents omit these routes.
 
 ```go
 app := fiber.New(fiber.Config{RequestMethods: append(fiber.DefaultMethods[:len(fiber.DefaultMethods):len(fiber.DefaultMethods)], "PURGE")})
@@ -1261,7 +1257,7 @@ app.Use(openapi.New(openapi.Config{OpenAPIVersion: "3.2.0"}))
 ### Streaming responses (OpenAPI 3.2)
 
 A sequential media type (`text/event-stream`, `application/jsonl`,
-`application/x-ndjson`) is read item by item. `ItemSchema` of a media type entry
+`application/x-ndjson`) is read item by item. A media type entry's `ItemSchema`
 describes each item; 3.2 writes it as `itemSchema`, and earlier versions get the
 equivalent array schema (`type: array`, `items`) unless `Schema` is set:
 
@@ -1279,8 +1275,8 @@ to the tag (`a` → `b` → `a`); `New` panics otherwise.
 
 ### OpenAPI 3.2 document fields
 
-3.2 adds a few typed fields the middleware emits when `OpenAPIVersion` is a
-`3.2.x` release (and `License.Identifier` for 3.1+):
+The middleware emits a few typed 3.2 fields when `OpenAPIVersion` is a `3.2.x`
+release (and `License.Identifier` for 3.1+):
 
 ```go
 app.Use(openapi.New(openapi.Config{
@@ -1294,10 +1290,10 @@ app.Use(openapi.New(openapi.Config{
 ```
 
 A parameter may also use the 3.2 `querystring` location, which describes the whole
-query string as a single value. That location is only valid with `content`, so the
-middleware wraps whatever `Schema` you supply (defaulting to `{"type": "string"}`)
-into an `application/x-www-form-urlencoded` entry. Set `Content` explicitly to pick
-a different media type:
+query string as one value. It is only valid with `content`, so the middleware
+wraps the `Schema` you supply (default `{"type": "string"}`) in an
+`application/x-www-form-urlencoded` entry; set `Content` to pick another media
+type:
 
 ```go
 openapi.Doc(app.Get("/search", searchHandler)).
@@ -1313,9 +1309,9 @@ openapi.Doc(app.Get("/report", reportHandler)).
     })
 ```
 
-`querystring` parameters are dropped from the document when `OpenAPIVersion` is
-a `3.0.x` or `3.1.x` release, where the location does not exist. In 3.2 an
-operation keeps a single `querystring` parameter and no `query` ones; see
+`querystring` parameters are dropped from `3.0.x` and `3.1.x` documents, where
+the location does not exist. In 3.2 an operation keeps one `querystring`
+parameter and no `query` ones; see
 [Paths and parameters](#paths-and-parameters).
 
 Other 3.2 additions, such as the device-authorization flow and
@@ -1325,8 +1321,8 @@ or `SecuritySchemes`.
 ### Validation
 
 The documentation helpers reject arguments that could only produce an invalid
-document, and they do it at registration time, so a mistake is a panic during
-startup rather than a malformed spec served in production:
+document, at registration time, so a mistake panics at startup instead of
+yielding a malformed spec in production:
 
 | Helper | Panics when |
 |:-------|:------------|
@@ -1360,7 +1356,7 @@ An empty `In` is allowed there and documents a query parameter.
 
 ### Behavior and defaults
 
-Anything a route sets explicitly wins over what is described here.
+Anything a route sets explicitly wins over these defaults.
 
 #### What is filled in for you
 
@@ -1368,17 +1364,16 @@ Anything a route sets explicitly wins over what is described here.
   for `DELETE`. Declaring any response turns this off.
 - Summary: the first sentence of the handler's doc comment, with the
   [`openapidoc` generator](#doc-comments), or else derived from the handler's
-  function name, so `listUsers` becomes `List users` and
-  `(*Server).GetUserByID` becomes `Get user by ID`. A typed route uses the
-  handler passed to `Typed`. A closure
-  falls back to `"METHOD /path"`. This puts Go function names in a public
-  document; set `DisableHandlerSummaries` if they are internal.
-- Tags: taken from the enclosing group: the last segment of its name
+  function name: `listUsers` becomes `List users` and `(*Server).GetUserByID`
+  `Get user by ID`. A typed route uses the handler passed to `Typed`, and a
+  closure falls back to `"METHOD /path"`. This puts Go function names in a
+  public document; set `DisableHandlerSummaries` if they are internal.
+- Tags: from the enclosing group, the last segment of its name
   (`Name("users.")` tags `users`), or else the last static segment of its
   prefix, skipping parameters and version markers (`/api/v1/users` tags
   `users`). The innermost group wins, and a route on the app itself gets no
-  tag. `DisableGroupTags` turns this off. Tags that operations use are declared
-  at the top level automatically.
+  tag. `DisableGroupTags` turns this off. Tags in use are declared at the top
+  level automatically.
 - Media types: a response without one documents `DefaultProduces`, and a
   request body the route's `Consumes`, then `DefaultConsumes`. A status without
   a body (`1xx`, `204`, `205`, `304`) gets no content, and a request body is
@@ -1420,8 +1415,8 @@ on a prefix that covers its path, documents itself:
 | `earlydata` | `MiddlewareEarlyData` | a `425 Too Early`, on unsafe methods |
 | `healthcheck` | `MiddlewareHealthcheck` | its `200` and `503` answers, as the handler of a route |
 
-- Custom names: a middleware's configuration cannot be read from its
-  handler. If yours differs from the defaults above, repeat it in the config:
+- Custom names: a middleware's configuration cannot be read from its handler,
+  so if yours differs from the defaults above, repeat it in the config:
   `KeyAuthLookup` (a key read from a header, a query parameter or a cookie
   becomes an `apiKeyAuth` scheme), `CSRFHeader`, `RateLimitHeaders` or
   `DisableRateLimitHeaders`, `RequestIDHeader`, `CacheHeader`,
@@ -1441,27 +1436,26 @@ on a prefix that covers its path, documents itself:
 
 - Precedence: an explicit `Security(...)` replaces every inferred
   authentication detail, the `401` included. For a `Middleware` entry that sets
-  `Security`, that means its requirement, its `SecuritySchemes` and its `401`
-  and `403`; its other parameters, headers and responses stay. Headers and
-  responses a route documents itself are kept. For a status, the route's own response wins, then
-  one a `Middleware` entry declares, then the built-in one: a `MiddlewareDoc`
-  with a `429` replaces the limiter's generic answer. The headers a middleware
-  writes, such as `Retry-After`, are added to whichever response is chosen.
+  `Security`, that is its requirement, its `SecuritySchemes` and its `401` and
+  `403`; its other parameters, headers and responses stay. A route's own headers
+  and responses are kept. For a status, the route's own response wins, then a
+  `Middleware` entry's, then the built-in one, so a `MiddlewareDoc` with a `429`
+  replaces the limiter's generic answer. Headers a middleware writes, such as
+  `Retry-After`, are added to whichever response is chosen.
 - Coverage: a `Use` prefix covers a route only when every request the route
-  answers passes it, so `/admin` covers `/admin/x` but not `/administrators`.
-  A wildcard followed by literal segments covers only the routes whose later
-  segments match the rest: `/files/+/private` covers `/files/x/private` but not
-  `/files/public`, and a parameter after the wildcard is never claimed. A
+  answers passes it, so `/admin` covers `/admin/x` but not `/administrators`. A
+  wildcard followed by literal segments covers only routes whose later segments
+  match the rest (`/files/+/private` covers `/files/x/private`, not
+  `/files/public`), and a parameter after the wildcard is never claimed. A
   segment mixing literal text with a wildcard or parameter (`/files/prefix*`,
   `/files/:name.json`) covers only the identical route segment, and a final `+`
-  covers only a route whose rest cannot be empty, so `/+` does not cover `/`.
-  A declared response header keeps its own spelling and schema over an inferred
-  one of any casing.
-  Middleware on a `Domain` router covers the routes of that host.
-- Your own middleware: only the middleware of the `fiber` module is
-  recognized by default, not a fork or a package of yours. Describe yours in
-  `Middleware` with one instance of its handler, and every handler that
-  constructor builds is recognized:
+  only a route whose rest cannot be empty, so `/+` does not cover `/`. A
+  declared response header keeps its own spelling and schema over an inferred
+  one of any casing. Middleware on a `Domain` router covers that host's routes.
+- Your own middleware: only the `fiber` module's middleware is recognized by
+  default, not a fork or a package of yours. Describe yours in `Middleware` with
+  one instance of its handler, and every handler its constructor builds is
+  recognized:
 
   ```go
   app.Use(openapi.New(openapi.Config{Middleware: []openapi.MiddlewareDoc{{
@@ -1477,7 +1471,7 @@ on a prefix that covers its path, documents itself:
   A `MiddlewareDoc` can also add `Parameters`. `Middleware` holds at most 47
   entries (64 minus the 17 middleware recognized by default), and `New` panics
   on more, on an entry without a `Handler`, or on two entries whose handlers the
-  same constructor built, since only one of them could ever be recognized.
+  same constructor built, since only one could ever be recognized.
 
 `DisableMiddlewareInference` turns all of this off.
 
@@ -1494,15 +1488,14 @@ on a prefix that covers its path, documents itself:
 - A literal `{` or `}` in a route is published percent-encoded.
 - A header parameter named `Accept`, `Content-Type` or `Authorization` is left
   out, as OpenAPI ignores those; media types and security schemes describe them.
-- A `querystring` parameter (3.2) must be the only `querystring` parameter of
-  its operation, and `query` parameters cannot share an operation with it; path,
-  header and cookie parameters can. In 3.2 the last
-  `querystring` parameter declared is kept, as a later declaration overrides an
-  earlier one, and the other `querystring` and `query` ones are dropped without
-  a warning; before 3.2 every `querystring` one is. A parameter without `In` is
-  a `query` one.
-- The parameters of `PathItems` belong to every operation of the path and come
-  before the operation's own, so the same rule applies to them. A shared
+- A `querystring` parameter (3.2) must be its operation's only `querystring`
+  parameter, and no `query` parameter can share the operation; path, header and
+  cookie parameters can. In 3.2 the last `querystring` parameter declared is
+  kept, as a later declaration overrides an earlier one, and the other
+  `querystring` and `query` ones are dropped silently; before 3.2 every
+  `querystring` one is. A parameter without `In` is a `query` one.
+- `PathItems` parameters belong to every operation of the path and come before
+  the operation's own, so the same rule applies to them. A shared
   parameter the rule drops for one operation, such as a `query` parameter beside
   that operation's `querystring` one, moves from the path item into the other
   operations.
@@ -1521,11 +1514,10 @@ on a prefix that covers its path, documents itself:
 - `openapi.Doc` on a `Group`, `RouteChain` or `Domain` router documents that
   router's latest registration, and its helpers do nothing before its first one.
 - A sub-app's routes are copied into the parent when the app starts (or when
-  `Domain(...).Use` is called), so document them in the sub-app, before that:
-  what the copies carry is fixed then, and a later `openapi.Doc` on the sub-app's
-  route changes neither the parent's document nor `Generate(parent)`.
-  The mount (`app.Use("/api", subApp)`) is not a route of its own, so there is
-  nothing on it to document.
+  `Domain(...).Use` is called), so document them in the sub-app before then:
+  the copies are fixed at that point, and a later `openapi.Doc` on the sub-app's
+  route changes neither the parent's document nor `Generate(parent)`. The mount
+  (`app.Use("/api", subApp)`) is not a route, so it has nothing to document.
 - The document describes the whole application, wherever the middleware is
   registered. Use `Filter` to narrow it.
 - Registering the same method and path twice in a row merges the handlers into
@@ -1553,7 +1545,7 @@ on a prefix that covers its path, documents itself:
     `SessionLookup` whose `In` is not `cookie` or `header`, or either with an
     empty `Name`;
   - an invalid status or parameter in `Defaults`, `PathItems` or `Middleware`
-    (see [Validation](#validation)).
+    (see [Validation](#validation-1)).
 - OpenAPI 3.0 allows no keys beside a `$ref`, so a described reference is
   written as `{"allOf": [{"$ref": …}], "description": …}` there.
 
