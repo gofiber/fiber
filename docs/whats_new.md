@@ -2070,7 +2070,7 @@ An `AllowedHosts` entry no request could match now panics in `New()` instead of 
 
 ### IPFilter
 
-The new IPFilter middleware admits or refuses a request by its client IP address, against lists of IP addresses and CIDR prefixes. A `DeniedIPs` entry refuses the request, then an `AllowedIPs` entry admits it, then `AllowedIPsFunc` decides, and a non-empty `AllowedIPs` refuses any other address. It judges `c.IP()`, so it follows the app's proxy settings, or the connecting peer with `UseRemoteIP`. A request whose client address cannot be judged is refused, such as one whose `c.IP()` is the whole `X-Forwarded-For` chain because `EnableIPValidation` is off.
+The new IPFilter middleware admits or refuses a request by its client IP address, against lists of IP addresses and CIDR prefixes. A `DeniedIPs` entry refuses the request, then an `AllowedIPs` entry admits it, then `AllowedIPsFunc` decides, and a non-empty `AllowedIPs` refuses any other address. It judges `c.IP()`, so it follows the app's proxy settings. With `UseRemoteIP` it judges the connecting peer instead. A request whose client address cannot be judged is refused, such as one whose `c.IP()` is the whole `X-Forwarded-For` chain because `EnableIPValidation` is off.
 
 ```go
 app.Use("/admin", ipfilter.New(ipfilter.Config{
