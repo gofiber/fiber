@@ -181,7 +181,7 @@ func countSliding(ctx context.Context, cfg *Config, m *manager, mu *sync.Mutex, 
 	// Read the time under the lock: another request may have rotated the entry since the refusal.
 	ts := cfg.currentSecond()
 	resetInSec := e.rotateSliding(ts, windowSec)
-	if counter := e.hitBucket(windowExpiresAt, ts, windowSec); counter != nil && *counter+delta >= 0 {
+	if counter := e.refusalBucket(windowExpiresAt, ts, windowSec); counter != nil && *counter+delta >= 0 {
 		*counter += delta
 	}
 	if err := m.set(ctx, key, e, ttlDuration(resetInSec, windowSec)); err != nil {
@@ -277,27 +277,29 @@ func longestReset(hits, allowed int, limit, windowSec uint64) uint64 {
 	return left
 }
 
-// hitBucket returns the counter holding a hit from the window ending at hitWindowEnd, or nil if
-// it aged out or the stored entry is no longer that window's: a later window of the same key may
-// sit in the same bucket position, and its hits are not the ones to give back. The entry is as
-// rotateSliding left it, so the open window ends at e.exp and the previous one a window earlier.
+// hitBucket returns the counter holding a hit from the window ending at hitWindowEnd, or nil if aged out.
 func (e *item) hitBucket(hitWindowEnd, ts, windowSec uint64) *int {
-	// Requests on one key may have different expirations (ExpirationFunc):
-	// a request joining the window can leave the entry ending later than
-	// this hit's window, so the bucket is decided by time, not exact exp.
 	if ts < hitWindowEnd {
-		if e.exp >= hitWindowEnd {
+		return &e.currHits
+	}
+	if ts-hitWindowEnd < windowSec {
+		return &e.prevHits
+	}
+	return nil
+}
+
+// refusalBucket is hitBucket for a refusal's give-back, which also needs the entry to still hold the
+// refusal's window: with ExpirationFunc durations that differ, another window may sit in that bucket,
+// and taking its hit would let the key run above Max.
+func (e *item) refusalBucket(hitWindowEnd, ts, windowSec uint64) *int {
+	if ts < hitWindowEnd {
+		if e.exp == hitWindowEnd {
 			return &e.currHits
 		}
 		return nil
 	}
-	if ts-hitWindowEnd < windowSec {
-		if e.exp > hitWindowEnd {
-			return &e.prevHits
-		}
-		if e.exp == hitWindowEnd {
-			return &e.currHits
-		}
+	if ts-hitWindowEnd < windowSec && e.exp == hitWindowEnd+windowSec {
+		return &e.prevHits
 	}
 	return nil
 }
