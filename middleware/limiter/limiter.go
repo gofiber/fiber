@@ -95,15 +95,12 @@ func (cfg *Config) skipsHit(c fiber.Ctx, err error) bool {
 		(cfg.SkipFailedRequests && statusCode >= fiber.StatusBadRequest)
 }
 
-// skipsRefusal reports whether a refusal is not counted under the Skip options. The limiter's own
-// 429 never counts when either option is set: it is a failed request, which SkipFailedRequests
-// skips, and under SkipSuccessfulRequests it was only refused because hits that may still succeed
-// counted until they ended. A custom LimitReached answering another status counts by that status,
-// as a handler response does.
+// skipsRefusal reports whether a refusal is not counted under the Skip options, which callers
+// check are set. The limiter's own 429 never counts: it is a failed request, which
+// SkipFailedRequests skips, and under SkipSuccessfulRequests it was only refused because hits that
+// may still succeed counted until they ended. A custom LimitReached answering another status
+// counts by that status, as a handler response does.
 func (cfg *Config) skipsRefusal(c fiber.Ctx, err error) bool {
-	if !cfg.SkipSuccessfulRequests && !cfg.SkipFailedRequests {
-		return false
-	}
 	statusCode := getEffectiveStatusCode(c, err)
 	// A timed-out request is judged by the timeout response alone: its abandoned handler may still write c.
 	if timeoutResponse(c) == nil && unsent.NoFinal(c.RequestCtx(), statusCode) {
