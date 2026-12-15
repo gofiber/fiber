@@ -206,7 +206,7 @@ A request whose client address cannot be judged is refused with `ErrNoClientIP`,
 - an IPv6 address with a zone;
 - a request whose peer is not on TCP and that names no client address, since fasthttp reports such a peer as `0.0.0.0`: one over a Unix domain socket, an in-memory pipe or another custom listener. On a Unix socket, trust the socket with `TrustProxyConfig.UnixSocket` and set `ProxyHeader` to judge the client that a proxy on the socket names, or set `AllowUnixSocket` to admit such requests.
 
-The first time a middleware refuses a request for one of these causes, it logs a warning that names the cause and, where a setting is the fix, that setting. Each cause is logged once, so a harmless first refusal, such as a health check from the proxy, does not hide another cause.
+The first time a middleware refuses a request for one of these causes, it logs a warning that names the cause and, for some of them, what to change. Each cause is logged once, so a harmless first refusal, such as a health check from the proxy, does not hide another cause.
 
 `AllowUnixSocket` admits a request on a Unix socket only when it names no client address: the peer on the socket has none, or a trusted proxy on the socket sent no `ProxyHeader`. A `ProxyHeader` value that is not one address, such as a chain or a zoned address, is refused all the same, since the client may have written it, and so is one that names `0.0.0.0` or, with `EnableIPValidation`, holds no valid address.
 

@@ -16,8 +16,7 @@ import (
 	"github.com/gofiber/fiber/v3/log"
 )
 
-// Why a request has no client address to judge, and the setting that gives it one
-// when a setting can.
+// Why a request has no client address to judge. Some messages also say what to change.
 var (
 	errUnixSocket = errors.New("the request came over a Unix socket and names no client address; " +
 		"set ProxyHeader and trust the socket with TrustProxyConfig.UnixSocket, or admit such requests with AllowUnixSocket")
@@ -47,7 +46,7 @@ var causes = [...]error{
 // AllowedIPsFunc decides, and a request that none of them admits is refused when
 // AllowedIPs is not empty. A request that names no single client address is
 // refused, and the first such refusal for each cause logs a warning that names the
-// cause and, where a setting is the fix, that setting.
+// cause and, for some causes, what to change.
 func New(config ...Config) fiber.Handler {
 	cfg := configDefault(config...)
 	allowed := parseEntries("AllowedIPs", cfg.AllowedIPs)
