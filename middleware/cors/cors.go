@@ -181,19 +181,15 @@ func New(config ...Config) fiber.Handler {
 			return c.Next()
 		}
 
-		// If it's a preflight request and doesn't have Access-Control-Request-Method header, it's outside the scope of CORS.
-		// The header is read only for OPTIONS, so plain cross-origin requests skip the lookup.
-		requestMethod := ""
-		if c.Method() == fiber.MethodOptions {
-			requestMethod, _ = headerlookup.Value(c, fiber.HeaderAccessControlRequestMethod)
-		}
-		if c.Method() == fiber.MethodOptions && requestMethod == "" {
-			// Response to OPTIONS request should not be cached but,
-			// some caching can be configured to cache such responses.
-			// To Avoid poisoning the cache, we include the Vary header
-			// for non-CORS OPTIONS requests:
-			vary(c, varyOrigin)
-			return c.Next()
+		// Only an OPTIONS request with Access-Control-Request-Method is a preflight.
+		// An OPTIONS request without it is an actual CORS request, handled like a
+		// simple one below. The header is read only for OPTIONS, so plain
+		// cross-origin requests skip the lookup.
+		isOptions := c.Method() == fiber.MethodOptions
+		isPreflight := false
+		if isOptions {
+			requestMethod, _ := headerlookup.Value(c, fiber.HeaderAccessControlRequestMethod)
+			isPreflight = requestMethod != ""
 		}
 
 		// Set default allowOrigin to empty string
@@ -219,9 +215,11 @@ func New(config ...Config) fiber.Handler {
 
 		// Simple request
 		// Omit allowMethods and allowHeaders, only used for pre-flight requests
-		if c.Method() != fiber.MethodOptions {
-			if !allowAllOrigins {
-				// See https://fetch.spec.whatwg.org/#cors-protocol-and-http-caches
+		if !isPreflight {
+			// See https://fetch.spec.whatwg.org/#cors-protocol-and-http-caches
+			// An OPTIONS without Origin gets no wildcard, so its response
+			// differs even when all origins are allowed.
+			if !allowAllOrigins || isOptions {
 				vary(c, varyOrigin)
 			}
 			setSimpleHeaders(c, allowOrigin, &cfg, &lists)
