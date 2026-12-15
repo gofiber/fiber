@@ -1035,8 +1035,8 @@ func Test_Limiter_Sliding_RetryAfter(t *testing.T) {
 
 // A custom LimitReached is judged by the status it answers, so the sliding window cannot know
 // before it runs whether the refusal hit will be given back. The Retry-After it is told is the
-// wait with the hit counted, and that is the header sent: a little longer than needed when a Skip
-// option gives the hit back, never shorter. A header the handler set itself is left alone.
+// wait with the hit counted, and that is the header sent: when a Skip option gives the hit back
+// it can be up to a window longer than needed, never shorter. A header the handler set itself is left alone.
 func Test_Limiter_Sliding_CustomRefusalRetryAfter(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {

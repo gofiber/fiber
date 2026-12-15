@@ -113,8 +113,8 @@ func (SlidingWindow) New(cfg *Config) fiber.Handler {
 			if giveBack && manager.copiesKeys() {
 				key = utils.CopyString(key)
 			}
-			// Retry-After stays the counted wait LimitReached saw: a little longer than
-			// needed when the hit is given back below, never shorter.
+			// Retry-After stays the counted wait LimitReached saw: when the hit is given back
+			// below it can be up to a window longer than needed, never shorter.
 			err = cfg.reject(c, retryAfter)
 			if giveBack && cfg.skipsRefusal(c, err) {
 				if countErr := countSliding(reqCtx, cfg, manager, mu, key, windowExpiresAt, windowSec, -1); countErr != nil {
