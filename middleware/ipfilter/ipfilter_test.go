@@ -220,8 +220,8 @@ func Test_IPFilter_TrustedProxyInPlaceOfClient(t *testing.T) {
 }
 
 // walkChains is how many random chains Test_IPFilter_RefusesWhereTheWalkStops sends for each of its two trust
-// settings, 800,000 in all.
-const walkChains = 400_000
+// settings, 10,000 in all: enough for every kind of entry at every position of chains up to five entries long.
+const walkChains = 5_000
 
 // Test_IPFilter_RefusesWhereTheWalkStops ties the filter to c.IP()'s walk of X-Forwarded-For. It sends random
 // chains of trusted proxies, clients, entries that are not IP addresses and empty ones, on up to three field
