@@ -4,10 +4,10 @@ id: openapi
 
 # OpenAPI [Beta]
 
-OpenAPI middleware for [Fiber](https://github.com/gofiber/fiber) that generates an OpenAPI specification based on the routes registered in your application.
+OpenAPI middleware for [Fiber](https://github.com/gofiber/fiber) that generates an OpenAPI specification from the routes registered in your application.
 
-It supports OpenAPI 3.0.x, 3.1.x and 3.2.x. Set `OpenAPIVersion` to a release
-such as `"3.0.3"`, `"3.1.0"` (the default) or `"3.2.0"`; `New` panics on any
+It supports OpenAPI 3.0.x, 3.1.x and 3.2.x: set `OpenAPIVersion` to a release
+such as `"3.0.3"`, `"3.1.0"` (the default) or `"3.2.0"`. `New` panics on any
 other value.
 
 ## Signatures
@@ -55,30 +55,28 @@ import (
 
 ### Quick start
 
-Register the middleware after your routes. With the default config it serves the
-generated specification at `GET /openapi.json` and a Swagger UI page at
-`GET /swagger`:
+Register the middleware after your routes. By default it serves the document at
+`GET /openapi.json` and a Swagger UI page at `GET /swagger`:
 
 ```go
 app.Use(openapi.New())
 ```
 
-Visiting `/swagger` renders the generated document:
+`/swagger` renders it:
 
 ![Swagger UI page served by the OpenAPI middleware, listing the documented operations grouped by tag](./img/openapi-swagger-ui.png)
 
-Most of the document exists before a single route is documented: summaries come
-from handler names, tags from groups, and responses default to
-`application/json`. The helpers below refine those defaults; see
-[Behavior and defaults](#behavior-and-defaults) for the rules.
+Undocumented routes still get a summary from the handler name, a tag from the
+group and `application/json` responses. The helpers below refine these defaults;
+see [Behavior and defaults](#behavior-and-defaults).
 
-The document is built on the first request and cached. It is rebuilt whenever
-the route table changes, so no restart is needed.
+The document is built on the first request, cached, and rebuilt without a
+restart when the route table changes.
 
 ### Document metadata
 
-Set top-level information about the API (title, version, contact, license,
-servers, tags, external docs and reusable components):
+Set the API's title, version, contact, license, servers, tags, external docs and
+reusable components:
 
 ```go
 app.Use(openapi.New(openapi.Config{
@@ -114,8 +112,8 @@ app.Use(openapi.New(openapi.Config{
 
 ### Authentication (security schemes)
 
-`SecuritySchemes` are emitted under `components.securitySchemes`; `Security` sets
-the document-level (default) requirement applied to every operation:
+`SecuritySchemes` go under `components.securitySchemes`, and `Security` sets the
+document-level requirement that every operation inherits:
 
 ```go
 app.Use(openapi.New(openapi.Config{
@@ -137,14 +135,14 @@ app.Use(openapi.New(openapi.Config{
 }))
 ```
 
-Each scheme becomes an entry in the UI's **Authorize** dialog:
+Each scheme appears in the UI's **Authorize** dialog:
 
 ![The Swagger UI Authorize dialog listing an apiKey scheme with its header name and a bearerAuth HTTP scheme](./img/openapi-authorize.png)
 
 ### Customize the Swagger UI
 
-Change the spec/UI paths and the CDN asset URLs, and pass extra options to the
-`SwaggerUIBundle` call:
+Change the document and UI paths, the CDN asset URLs and the options passed to
+`SwaggerUIBundle`:
 
 ```go
 app.Use(openapi.New(openapi.Config{
@@ -160,37 +158,36 @@ app.Use(openapi.New(openapi.Config{
 }))
 ```
 
-`SwaggerOptions` is merged into the `SwaggerUIBundle` call, so anything Swagger
-UI supports works here. With `"filter": true` and `"docExpansion": "full"`, for
-example, the page gains a tag filter box and opens every operation on load:
+`SwaggerOptions` is merged into the `SwaggerUIBundle` call, so any Swagger UI
+option works. `"filter": true` and `"docExpansion": "full"`, for example, add a
+tag filter box and expand every operation on load:
 
 ![Swagger UI with a filter box narrowing the page to the catalog tag, with its operations expanded on load](./img/openapi-swagger-options.png)
 
-The middleware sets `validatorUrl` to `null` unless you set it, because Swagger
-UI's validator badge would otherwise send the document's URL to
-`validator.swagger.io`. To serve the assets yourself, see
-[Offline and air-gapped deployments](#offline-and-air-gapped-deployments).
+`validatorUrl` defaults to `null`, since Swagger UI's validator badge would
+otherwise send the document's URL to `validator.swagger.io`. To serve the assets
+yourself, see [Offline and air-gapped deployments](#offline-and-air-gapped-deployments).
 
-`DisableUI` serves only the document, without the Swagger UI page.
+`DisableUI` serves the document without the Swagger UI page.
 
 #### OAuth2 redirect page
 
 Swagger UI's authorization code flow opens a popup that must land on a page of
-your origin. Set `OAuth2RedirectPath` and the middleware serves that page and
-points Swagger UI at it; register the same path as the redirect URI at your
-identity provider. The page has one inline script, which a strict policy can
-allow with `openapi.OAuth2RedirectScriptCSPSource`. `OAuth2RedirectPath` is
-ignored with `DisableUI`.
+your origin. `OAuth2RedirectPath` serves that page and points Swagger UI at it;
+register the same path as your identity provider's redirect URI. A strict
+policy can allow the page's one inline script with
+`openapi.OAuth2RedirectScriptCSPSource`. `OAuth2RedirectPath` is ignored with
+`DisableUI`.
 
 ### Offline and air-gapped deployments
 
-The document is served by the middleware itself, but the UI page loads its
-assets from a CDN by default, each checked against its
-[Subresource Integrity](https://www.w3.org/TR/SRI/) hash, so a changed file on
-the CDN does not run on your origin. An asset from any other URL loads without
-a hash. In an air-gapped network, or under a strict
-`Content-Security-Policy`, those requests fail and the page stays blank. Vendor
-the assets and point the config at your copies.
+The middleware serves the document itself, but the UI page loads its assets
+from a CDN by default, each checked against its
+[Subresource Integrity](https://www.w3.org/TR/SRI/) hash so that a changed file
+on the CDN does not run on your origin. An asset from any other URL loads
+without a hash. In an air-gapped network or under a strict
+`Content-Security-Policy` those requests fail and the page stays blank, so
+vendor the assets and point the config at your copies.
 
 1. Download the pinned version:
 
@@ -234,8 +231,8 @@ the assets and point the config at your copies.
    ```
 
 :::caution Override all three
-An empty URL means "use the default", not "disable". Any of the three fields you
-leave unset still points at the CDN.
+An empty URL means "use the default", not "disable": each of the three fields
+you leave unset still points at the CDN.
 :::
 
 #### Content-Security-Policy
@@ -250,9 +247,8 @@ c.Set(fiber.HeaderContentSecurityPolicy,
 
 ### Domain routers
 
-The middleware works with [`Domain`](../api/app.md#domain) routers. Register it on a
-host and the document and the Swagger UI page answer only for that host, and for
-any port on it:
+Registered on a [`Domain`](../api/app.md#domain) router, the middleware serves
+the document and the Swagger UI page only for that host, on any port:
 
 ```go
 api := app.Domain("api.example.com")
@@ -266,13 +262,13 @@ api.RouteChain("/openapi.json").Get(openapi.New())
 A host pattern with parameters, such as `:tenant.example.com`, works the same
 way, and each registration has its own `Config`.
 
-Every document describes the whole application, whatever host it is fetched
-from; use `Filter` to narrow it. Routes of a domain router carry an
-operation-level `servers` entry naming their host, so **Try it out** requests go
-to the right place. The documentation helpers, recognized middleware and
-`Hidden` work on domain routers as they do on the app.
+Every document describes the whole application, whatever host serves it; use
+`Filter` to narrow it. A domain router's routes carry an operation-level
+`servers` entry naming their host, so **Try it out** requests reach it. The
+documentation helpers, recognized middleware and `Hidden` work on domain routers
+as on the app.
 
-OpenAPI allows one operation per path and method. When several hosts register
+OpenAPI allows one operation per path and method: when several hosts register
 the same one, the document describes the first registration and lists every
 host in its `servers`.
 
