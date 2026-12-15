@@ -319,6 +319,48 @@ func Test_Parser_Request_URL_Fragment(t *testing.T) {
 	}
 }
 
+func Test_Parser_Request_URL_BaseURLComponents(t *testing.T) {
+	t.Parallel()
+	const origin = "https://example.com:8443"
+	for _, tc := range []struct {
+		name, base, target, wantURI, wantHash string
+	}{
+		{"base query", "/v1?version=1", "/users", "/v1/users", ""},
+		{"empty query", "/v1?", "/users", "/v1/users", ""},
+		{"base fragment", "/v1#part?ignored", "/users?page=2#top", "/v1/users?page=2", "top"},
+		{"both components", "/v1?x=1#base", "/users?k=a&k=b", "/v1/users?k=a&k=b", ""},
+		{"empty request", "/v1?x=1", "", "/v1", ""},
+		{"query only", "/v1?x=1", "?page=2", "/v1?page=2", ""},
+		{"no leading slash", "?x=1", "users", "/users", ""},
+		{"port suffix", "#part", "2/items", "/2/items", ""},
+		{"at sign", "?x=1", "@other.example/x", "/@other.example/x", ""},
+		{"text join", "/v1?x=1", "users", "/v1users", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c := New().SetBaseURL(origin + tc.base)
+			req := AcquireRequest().SetURL(tc.target)
+			t.Cleanup(func() { ReleaseRequest(req) })
+
+			require.NoError(t, parserRequestURL(c, req))
+			uri := req.RawRequest.URI()
+			require.Equal(t, "https", string(uri.Scheme()))
+			require.Equal(t, "example.com:8443", string(uri.Host()))
+			require.Equal(t, tc.wantURI, string(uri.RequestURI()))
+			require.Equal(t, tc.wantHash, string(uri.Hash()))
+		})
+	}
+
+	t.Run("no host before the query", func(t *testing.T) {
+		t.Parallel()
+		c := New().SetBaseURL("https://?x=1")
+		req := AcquireRequest().SetURL("/users")
+		t.Cleanup(func() { ReleaseRequest(req) })
+
+		require.ErrorIs(t, parserRequestURL(c, req), ErrURLFormat)
+	})
+}
+
 func Test_Parser_Request_Header(t *testing.T) {
 	t.Parallel()
 	type cookies struct {

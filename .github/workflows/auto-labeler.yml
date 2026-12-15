@@ -2,7 +2,7 @@ name: auto-labeler
 
 on:
   issues:
-    types: [opened, edited, milestoned]
+    types: [opened, edited]
   pull_request_target:
     types: [opened, edited, reopened, synchronize]
   workflow_dispatch:

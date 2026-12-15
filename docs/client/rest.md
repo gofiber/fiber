@@ -591,7 +591,9 @@ func (c *Client) BaseURL() string
 
 ### SetBaseURL
 
-Sets a base URL prefix for all requests made by the client. A request URL that already carries an `http://` or `https://` scheme, in any letter case, is used as-is; any other URL is appended to the base URL. If the result still has no `http://` or `https://` scheme, the request fails with `ErrURLFormat`. The two are joined as text, so the base URL does not confine a request URL taken from untrusted input: an absolute URL replaces it, and after a base without a trailing `/`, such as `https://api.example.com`, a URL like `@other.example/x` sends the request to `other.example`.
+Sets a base URL prefix for requests. An absolute HTTP or HTTPS request URL (in any letter case) replaces the base URL. For other requests, the client discards any query and fragment from the base URL before appending the request URL. For example, with `https://api.example.com/v1?version=1`, requesting `/users?page=2` sends `/v1/users?page=2`. Use [SetParam](#setparam) for a shared query parameter.
+
+If removing a query or fragment leaves only the scheme and authority, the client separates a nonempty relative path from the authority with `/`. Otherwise, the two URLs are joined as text. A result without an HTTP or HTTPS scheme fails with `ErrURLFormat`. The base URL does not confine a request URL taken from untrusted input: an absolute URL replaces it, and after a base without a trailing `/`, such as `https://api.example.com`, a URL like `@other.example/x` sends the request to `other.example`.
 
 ```go title="Signature"
 func (c *Client) SetBaseURL(url string) *Client

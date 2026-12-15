@@ -12,6 +12,7 @@ import (
 	"github.com/gofiber/fiber/v3/middleware/cache"
 	"github.com/gofiber/fiber/v3/middleware/csrf"
 	"github.com/gofiber/fiber/v3/middleware/etag"
+	"github.com/gofiber/fiber/v3/middleware/ipfilter"
 	"github.com/gofiber/fiber/v3/middleware/keyauth"
 	"github.com/gofiber/fiber/v3/middleware/limiter"
 	"github.com/gofiber/fiber/v3/middleware/requestid"
@@ -419,6 +420,7 @@ func Test_handlerMiddleware(t *testing.T) {
 		kindLimiter:   limiter.New(),
 		kindETag:      etag.New(),
 		kindCache:     cache.New(),
+		kindIPFilter:  ipfilter.New(ipfilter.Config{AllowedIPs: []string{"10.0.0.0/8"}}),
 	} {
 		set := handlerMiddleware([]fiber.Handler{handler}, nil)
 		require.True(t, set.has(kind), kind)

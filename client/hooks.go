@@ -79,7 +79,20 @@ func parserRequestURL(c *Client, req *Request) error {
 
 	// If the URL doesn't start with http/https, prepend the baseURL.
 	if !protocolCheck.MatchString(uri) {
-		uri = c.baseURL + uri
+		base := c.baseURL
+		if i := strings.IndexAny(base, "?#"); i >= 0 {
+			// Only the request supplies the URL query and fragment.
+			base = base[:i]
+			start, end := authorityBounds(base)
+			if start == end {
+				return ErrURLFormat
+			}
+			// Removing the delimiter must not let a relative path extend the host or port.
+			if end == len(base) && uri != "" && uri[0] != '/' {
+				base += "/"
+			}
+		}
+		uri = base + uri
 		if !protocolCheck.MatchString(uri) {
 			return ErrURLFormat
 		}

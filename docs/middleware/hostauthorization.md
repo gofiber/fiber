@@ -207,7 +207,7 @@ fasthttp removes userinfo from the `Host` header itself, everything up to the la
 
 ## Filtering by Client IP
 
-This middleware filters by the `Host` *header*, not by the client's source IP. [`TrustProxy` / `TrustProxyConfig`](https://docs.gofiber.io/whats_new#trusted-proxies) do not filter clients either: they only decide which peers may supply forwarded headers such as `X-Forwarded-For` and `X-Forwarded-Host`. To restrict access by client IP, check `c.IP()` in your own middleware or filter in the proxy or firewall.
+This middleware filters by the `Host` *header*, not by the client's source IP. [`TrustProxy` / `TrustProxyConfig`](https://docs.gofiber.io/whats_new#trusted-proxies) do not filter clients either: they only decide which peers may supply forwarded headers such as `X-Forwarded-For` and `X-Forwarded-Host`. To restrict access by client IP, use the [IP filter](./ipfilter.md) middleware, or filter in the proxy or firewall.
 
 ## Proxy Support
 

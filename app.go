@@ -30,6 +30,7 @@ import (
 
 	"github.com/gofiber/fiber/v3/binder"
 	"github.com/gofiber/fiber/v3/internal/errorreplay"
+	"github.com/gofiber/fiber/v3/internal/iprange"
 	"github.com/gofiber/fiber/v3/internal/memconn"
 	"github.com/gofiber/fiber/v3/internal/nilerror"
 	"github.com/gofiber/fiber/v3/internal/requesthold"
@@ -37,7 +38,7 @@ import (
 )
 
 // Version of current fiber package
-const Version = "3.7.0"
+const Version = "3.8.0"
 
 // Handler defines a function to serve HTTP requests.
 type Handler = func(Ctx) error
@@ -574,10 +575,10 @@ type Config struct { //nolint:govet // Aligning the struct fields is not necessa
 
 	// If set to true, c.IP() and c.IPs() will validate IP addresses before returning them.
 	// Also, c.IP() will return a single validated IP rather than just the raw header value,
-	// which for X-Forwarded-For may be a comma-separated chain: when TrustProxyConfig names
-	// proxy IPs or ranges (Proxies, Loopback, Private or LinkLocal) the chain is walked
-	// right-to-left and those proxies are skipped; otherwise, including when only UnixSocket
-	// is trusted, the first valid IP from the left is returned. Enable it whenever c.IP() is
+	// which for X-Forwarded-For may be a comma-separated chain: the chain is walked
+	// right-to-left past the proxy IPs or ranges TrustProxyConfig names (Proxies, Loopback,
+	// Private or LinkLocal); when it names none, as when only UnixSocket is trusted, the
+	// rightmost entry is returned. Enable it whenever c.IP() is
 	// used as a single client identifier and the header can carry a chain; a proxy that
 	// overwrites the header with one address, or a single-IP header, does not need it.
 	// WARNING: this has a performance cost associated with it.
@@ -655,14 +656,13 @@ var DefaultTrustProxyConfig = TrustProxyConfig{}
 
 // TrustProxyConfig is a struct for configuring trusted proxies if Config.TrustProxy is true.
 type TrustProxyConfig struct {
-	ips map[string]struct{}
+	// trusted holds the Proxies entries that parsed, which New loads.
+	trusted iprange.Set
 
 	// Proxies is a list of trusted proxy IP addresses or CIDR ranges.
 	//
 	// Default: []string
 	Proxies []string `json:"proxies"`
-
-	ranges []*net.IPNet
 
 	// LinkLocal enables trusting all link-local IP ranges (e.g., 169.254.0.0/16, fe80::/10).
 	//
@@ -918,7 +918,8 @@ func New(config ...Config) *App {
 		app.config.RequestMethods = DefaultMethods
 	}
 
-	app.config.TrustProxyConfig.ips = make(map[string]struct{}, len(app.config.TrustProxyConfig.Proxies))
+	// A Config copied from another app carries that app's loaded set: start from an empty one.
+	app.config.TrustProxyConfig.trusted = iprange.Set{}
 	for _, ipAddress := range app.config.TrustProxyConfig.Proxies {
 		app.handleTrustedProxy(ipAddress)
 	}
@@ -975,28 +976,20 @@ func (app *App) GetBytes(b []byte) []byte {
 	return utils.CopyBytes(b) // detach when backed by request/response memory
 }
 
-// Adds an ip address to TrustProxyConfig.ranges or TrustProxyConfig.ips based on whether it is an IP range or not
+// handleTrustedProxy adds a Proxies entry, an IP address or a CIDR range, to the
+// trusted set. An entry that does not parse is logged and dropped, so the proxy it
+// names is not trusted.
 func (app *App) handleTrustedProxy(ipAddress string) {
-	if strings.IndexByte(ipAddress, '/') >= 0 {
-		_, ipNet, err := net.ParseCIDR(ipAddress)
-		if err != nil {
+	prefix, err := iprange.ParseLenient(ipAddress)
+	if err != nil {
+		if strings.IndexByte(ipAddress, '/') >= 0 {
 			log.Warnf("IP range %q could not be parsed: %v", ipAddress, err)
 		} else {
-			app.config.TrustProxyConfig.ranges = append(app.config.TrustProxyConfig.ranges, ipNet)
-		}
-	} else {
-		ip := net.ParseIP(ipAddress)
-		if ip == nil {
 			log.Warnf("IP address %q could not be parsed", ipAddress)
-		} else {
-			// Store the canonical spelling, which lookups compare against.
-			app.config.TrustProxyConfig.ips[ip.String()] = struct{}{}
-			if ip4 := ip.To4(); ip4 != nil {
-				// netip keeps the IPv4-mapped spelling apart from the dotted one.
-				app.config.TrustProxyConfig.ips["::ffff:"+ip4.String()] = struct{}{}
-			}
 		}
+		return
 	}
+	app.config.TrustProxyConfig.trusted.Add(prefix)
 }
 
 // setCtxFunc applies the given context factory to the app.
