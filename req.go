@@ -1039,8 +1039,9 @@ func (r *DefaultReq) isTrustedProxyIP(ipStr string) bool {
 	return r.c.app.config.TrustProxyConfig.trusts(ip)
 }
 
-// trusts reports whether ip, which must not be IPv4-mapped, is a trusted proxy's:
-// in a range that Loopback, Private or LinkLocal turns on, or among Proxies. The
+// trusts reports whether ip is a trusted proxy's: in a range that Loopback, Private
+// or LinkLocal turns on, or among Proxies. An IPv4-mapped address is read as the IPv4
+// address it carries, by netip's range checks and by the set alike. The
 // X-Forwarded-For walk asks it about each entry, and the proxytrust reader about the
 // address a middleware is to judge, so the two cannot disagree.
 func (c *TrustProxyConfig) trusts(ip netip.Addr) bool {

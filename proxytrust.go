@@ -21,6 +21,6 @@ func init() {
 		}
 		// A nil app faults here, as reading Config() off one would. No proxy is
 		// listed with a zone, which is local to the host that wrote it.
-		return app.config.TrustProxy && addr.Zone() == "" && app.config.TrustProxyConfig.trusts(addr.Unmap())
+		return app.config.TrustProxy && addr.Zone() == "" && app.config.TrustProxyConfig.trusts(addr)
 	})
 }
