@@ -3,9 +3,11 @@ package ipfilter
 import (
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 
@@ -205,6 +207,79 @@ func Test_IPFilter_TrustedProxyInPlaceOfClient(t *testing.T) {
 				peer = tcp
 			}
 			require.Equal(t, tc.want, serve(t, newApp(New(tc.config), tc.appConfig), peer, fiber.HeaderXForwardedFor, tc.chain))
+		})
+	}
+}
+
+// walkChains is how many random chains Test_IPFilter_RefusesWhereTheWalkStops sends for each of its two trust
+// settings, 800,000 in all.
+const walkChains = 400_000
+
+// Test_IPFilter_RefusesWhereTheWalkStops ties the filter to c.IP()'s walk of X-Forwarded-For. It sends random
+// chains of trusted proxies, clients, entries that are not IP addresses and empty ones, on up to three field
+// lines, and walks each as the reverse proxy guide describes: from the right, over the trusted proxies, to the
+// first other address. The filter must refuse a chain exactly when that walk stops at an entry that is not an
+// IP address, where c.IP() has only a trusted proxy's address to return. The chains are seeded, so a failure
+// names a chain that fails again.
+func Test_IPFilter_RefusesWhereTheWalkStops(t *testing.T) {
+	t.Parallel()
+	entries := []string{
+		"10.0.0.2", "10.0.0.3", "::ffff:10.0.0.2", "0.0.0.0", "2001:db8:ffff::1", "10.9.9.9", "192.168.1.1", "127.0.0.1", "fd00::1",
+		"203.0.113.9", "198.51.100.7", "2001:db8::9", "::ffff:203.0.113.9", "8.8.8.8",
+		"unknown", "203.0.113.9:51234", "[2001:db8::1]:443", "fe80::1%eth0", "_hidden", "1.2.3", "10.0.0.2:80",
+		"", " ", "\t",
+	}
+	listed := netip.MustParsePrefix("2001:db8:ffff::/48")
+	for _, tc := range []struct {
+		trusted func(ip netip.Addr) bool
+		name    string
+		trust   fiber.TrustProxyConfig
+	}{
+		{name: "listed proxies", trust: fiber.TrustProxyConfig{Proxies: []string{"0.0.0.0", "10.0.0.2", "10.0.0.3", "2001:db8:ffff::/48"}}, trusted: func(ip netip.Addr) bool {
+			return ip.IsUnspecified() && ip.Is4() || ip == netip.MustParseAddr("10.0.0.2") || ip == netip.MustParseAddr("10.0.0.3") || listed.Contains(ip)
+		}},
+		{name: "private and loopback ranges", trust: fiber.TrustProxyConfig{Proxies: []string{"0.0.0.0"}, Private: true, Loopback: true}, trusted: func(ip netip.Addr) bool {
+			return ip.IsUnspecified() && ip.Is4() || ip.IsPrivate() || ip.IsLoopback()
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			appConfig := behindProxy
+			appConfig.TrustProxyConfig = tc.trust
+			// The deny list admits every address it can judge, so a refusal says the chain names no client.
+			handler := newApp(New(Config{DeniedIPs: []string{"192.0.2.0/24"}}), appConfig).Handler()
+			rng := rand.New(rand.NewPCG(20261215, 1))
+			for range walkChains {
+				chain := make([]string, rng.IntN(6))
+				for i := range chain {
+					chain[i] = entries[rng.IntN(len(entries))]
+				}
+				stopped := false
+				for _, raw := range slices.Backward(chain) {
+					entry := strings.Trim(raw, " \t")
+					if entry == "" {
+						continue
+					}
+					ip, err := netip.ParseAddr(entry)
+					if stopped = err != nil || ip.Zone() != ""; stopped || !tc.trusted(ip.Unmap()) {
+						break
+					}
+				}
+
+				var fctx fasthttp.RequestCtx
+				fctx.Init(&fasthttp.Request{}, &net.TCPAddr{IP: net.IPv4zero, Port: 1234}, nil)
+				fctx.Request.SetRequestURI("/")
+				first, second := rng.IntN(len(chain)+1), rng.IntN(len(chain)+1)
+				for _, line := range [][]string{chain[:min(first, second)], chain[min(first, second):max(first, second)], chain[max(first, second):]} {
+					if len(line) > 0 {
+						fctx.Request.Header.Add(fiber.HeaderXForwardedFor, strings.Join(line, ","))
+					}
+				}
+				handler(&fctx)
+				if refused := fctx.Response.StatusCode() == fiber.StatusForbidden; refused != stopped {
+					t.Fatalf("chain %q: refused is %v, but the walk stopping at an entry that is not an IP address is %v", chain, refused, stopped)
+				}
+			}
 		})
 	}
 }
