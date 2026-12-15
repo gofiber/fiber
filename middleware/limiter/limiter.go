@@ -109,6 +109,12 @@ func (cfg *Config) skipsRefusal(c fiber.Ctx, err error) bool {
 	if timeoutResponse(c) == nil && unsent.NoFinal(c.RequestCtx(), statusCode) {
 		return false
 	}
+	// The 429 left by a plain error is reject's, and the app answers that error with a 500.
+	var fiberErr *fiber.Error
+	if statusCode == fiber.StatusTooManyRequests && timeoutResponse(c) == nil && !nilerror.IsNil(err) &&
+		(!errors.As(err, &fiberErr) || fiberErr == nil) {
+		statusCode = fiber.StatusInternalServerError
+	}
 	return statusCode == fiber.StatusTooManyRequests ||
 		(cfg.SkipSuccessfulRequests && statusCode < fiber.StatusBadRequest) ||
 		(cfg.SkipFailedRequests && statusCode >= fiber.StatusBadRequest)

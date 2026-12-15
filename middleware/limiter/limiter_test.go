@@ -1425,6 +1425,7 @@ func Test_Limiter_SkipSuccessfulRequests_CustomRefusalStatus(t *testing.T) {
 		{name: "429", limitReached: func(c fiber.Ctx) error { return c.Status(fiber.StatusTooManyRequests).SendString("refused") }, status: fiber.StatusTooManyRequests},
 		{name: "403", limitReached: func(c fiber.Ctx) error { return c.Status(fiber.StatusForbidden).SendString("refused") }, status: fiber.StatusForbidden, counted: true},
 		{name: "200+error", limitReached: func(c fiber.Ctx) error { c.Status(fiber.StatusOK); return errors.New("refused") }, status: fiber.StatusInternalServerError, counted: true},
+		{name: "error", limitReached: func(fiber.Ctx) error { return errors.New("refused") }, status: fiber.StatusInternalServerError, counted: true},
 	}
 	for _, strategy := range windowStrategies {
 		for _, refusal := range refusals {
