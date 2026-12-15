@@ -3419,6 +3419,18 @@ func Test_Ctx_IP_StripTrustedProxies(t *testing.T) {
 			remoteIP: "169.254.0.1", header: "203.0.113.50, 169.254.0.1", expected: "203.0.113.50",
 		},
 		{
+			name: "IPv6 loopback stripping", config: forwardedForConfig(TrustProxyConfig{Loopback: true}),
+			remoteIP: "::1", header: "203.0.113.50, ::1", expected: "203.0.113.50",
+		},
+		{
+			name: "IPv6 unique local stripping", config: forwardedForConfig(TrustProxyConfig{Private: true}),
+			remoteIP: "fd00::1", header: "203.0.113.50, fd00::2", expected: "203.0.113.50",
+		},
+		{
+			name: "IPv6 link-local stripping", config: forwardedForConfig(TrustProxyConfig{LinkLocal: true}),
+			remoteIP: "fe80::1", header: "203.0.113.50, fe80::2", expected: "203.0.113.50",
+		},
+		{
 			name: "all IPs trusted returns leftmost", config: forwardedForProxies("10.0.0.1", "10.0.0.2", "10.0.0.3"),
 			remoteIP: "10.0.0.3", header: "10.0.0.1, 10.0.0.2, 10.0.0.3", expected: "10.0.0.1",
 		},
