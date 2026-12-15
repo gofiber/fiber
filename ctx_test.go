@@ -3134,6 +3134,30 @@ func Test_Ctx_IsProxyTrusted(t *testing.T) {
 	}
 }
 
+// Test_Ctx_IsProxyTrusted_UDPPeer pins that a UDP peer is judged by the 0.0.0.0
+// fasthttp's RemoteIP reports for it, which c.IP() and IsFromLocal read too, and
+// not by its own address.
+func Test_Ctx_IsProxyTrusted_UDPPeer(t *testing.T) {
+	t.Parallel()
+	peer := &net.UDPAddr{IP: net.ParseIP("203.0.113.9"), Port: 1234}
+	for _, tc := range []struct {
+		name    string
+		proxies []string
+		want    bool
+	}{
+		{name: "its address", proxies: []string{"203.0.113.9"}, want: false},
+		{name: "0.0.0.0", proxies: []string{"0.0.0.0"}, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fctx := &fasthttp.RequestCtx{}
+			fctx.SetRemoteAddr(peer)
+			c := apptest.CtxFor(t, New(Config{TrustProxy: true, TrustProxyConfig: TrustProxyConfig{Proxies: tc.proxies}}), fctx)
+			require.Equal(t, tc.want, c.IsProxyTrusted())
+		})
+	}
+}
+
 // Test_Ctx_TrustProxy_EntrySpellings pins how a Proxies entry is read, for the
 // connecting peer (in its 16-byte and, for IPv4, its 4-byte form) and for an
 // X-Forwarded-For entry: host bits are masked, a prefix length may have a

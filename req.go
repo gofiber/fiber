@@ -1876,18 +1876,20 @@ func (r *DefaultReq) IsProxyTrusted() bool {
 		return false
 	}
 
-	remoteAddr := r.c.fasthttp.RemoteAddr()
-	switch remoteAddr.(type) {
+	var ip net.IP
+	switch peer := r.c.fasthttp.RemoteAddr().(type) {
 	case *net.UnixAddr:
 		return config.TrustProxyConfig.UnixSocket
-	case *net.TCPAddr, *net.UDPAddr:
-		// Keep existing RemoteIP/IP-map/CIDR checks for TCP/UDP paths as-is.
+	case *net.TCPAddr:
+		ip = peer.IP
+	case *net.UDPAddr:
+		// RemoteIP, which c.IP() and IsFromLocal read, reports every peer that is not
+		// on TCP as 0.0.0.0, so a UDP peer is judged by that address too.
+		ip = net.IPv4zero
 	default:
 		// Unknown address type: do not trust by default.
 		return false
 	}
-
-	ip := r.c.fasthttp.RemoteIP()
 	if ip == nil {
 		return false
 	}
