@@ -170,7 +170,7 @@ func (SlidingWindow) New(cfg *Config) fiber.Handler {
 	}
 }
 
-// countSliding adjusts by delta the hits of the window ending at windowExpiresAt, in the bucket it now sits in.
+// countSliding adjusts by delta the hits of the window ending at windowExpiresAt while that window is open.
 func countSliding(ctx context.Context, cfg *Config, m *manager, mu *sync.Mutex, key string, windowExpiresAt, windowSec uint64, delta int) error {
 	mu.Lock()
 	defer mu.Unlock()
