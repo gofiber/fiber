@@ -490,9 +490,11 @@ func Test_CORS_ActualOptionsRequest(t *testing.T) {
 			require.Equal(t, "options", string(ctx.Response.Body()))
 			require.Equal(t, tc.wantOrigin, corsTestAllowOrigin(ctx))
 			require.Equal(t, tc.wantCredentials, corsTestHeader(ctx, fiber.HeaderAccessControlAllowCredentials))
+			wantExpose := ""
 			if tc.wantOrigin != "" {
-				require.Equal(t, "X-Request-ID", corsTestHeader(ctx, fiber.HeaderAccessControlExposeHeaders))
+				wantExpose = "X-Request-ID"
 			}
+			require.Equal(t, wantExpose, corsTestHeader(ctx, fiber.HeaderAccessControlExposeHeaders))
 			require.Empty(t, corsTestHeader(ctx, fiber.HeaderAccessControlAllowMethods))
 			require.Empty(t, corsTestHeader(ctx, fiber.HeaderAccessControlMaxAge))
 			// An OPTIONS without Origin gets no CORS headers, so caches must key on Origin.

@@ -222,7 +222,11 @@ func New(config ...Config) fiber.Handler {
 			if !allowAllOrigins || isOptions {
 				vary(c, varyOrigin)
 			}
-			setSimpleHeaders(c, allowOrigin, &cfg, &lists)
+			// An OPTIONS request from a disallowed origin keeps getting no
+			// CORS headers at all, as before it was recognized as a CORS request.
+			if !isOptions || allowOrigin != "" {
+				setSimpleHeaders(c, allowOrigin, &cfg, &lists)
+			}
 			return c.Next()
 		}
 
