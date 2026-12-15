@@ -78,6 +78,7 @@ func Test_Path_parseRoute(t *testing.T) {
 			params:        []string{"param", "*1"},
 			wildCardCount: 1,
 			minSlashes:    5,
+			constEscapes:  true,
 		}},
 		{pattern: "/api/*/:param/:param2", want: routeParser{
 			segs: []*routeSegment{

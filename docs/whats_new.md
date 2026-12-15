@@ -442,6 +442,8 @@ Because the value is data, one that already carries escapes is encoded again. Wi
 
 A value the router could not match back returns `ErrRouteNotRepresentable` instead of a URL: one that forms a `.` or `..` segment, which clients and the router remove (`/user/:name` with `..`), and, with `UnescapePath` on, a `/` in an ordinary single-segment parameter, which the router decodes before matching. Greedy parameters keep accepting slashes.
 
+The route's own text is composed as the router matches it as well. With `UnescapePath` on, a `%`, `?` or `#` in the route path is percent-encoded: `/a\?b` used to compose `/a?b`, which requests `/a`, and `/a%20b` composed `/a%20b`, which the router decodes to `/a b`. Both now name the route, as `/a%3Fb` and `/a%2520b`. With `UnescapePath` off, the router keeps `%3F` and `%23` encoded, so a route whose path holds a `?` or `#` is reached by no request, and it returns `ErrRouteNotRepresentable`.
+
 ### Handler compatibility
 
 Fiber now ships with a routing adapter (see `adapter.go`) that understands native Fiber handlers alongside `net/http` and `fasthttp` handlers. Route registration helpers accept a required `handler` argument plus optional additional `handlers`, all typed as `any`, and the adapter transparently converts supported handler styles so you can keep using the ecosystem functions you're familiar with.

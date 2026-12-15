@@ -286,6 +286,9 @@ func (t *routeTree) lookup(hash int) (routes []*Route, filter *bucketFilter) {
 // Parameter values are percent-encoded using URL path-segment rules.
 // Dot-containing values that form a dot-only path segment, and slashes that
 // UnescapePath would decode outside a parameter's match, return ErrRouteNotRepresentable.
+// With UnescapePath, a '%', '?' or '#' in the route path is percent-encoded; without
+// it, no request reaches a route path holding a '?' or '#', so it returns
+// ErrRouteNotRepresentable.
 //
 // Example:
 //
@@ -340,6 +343,23 @@ func buildRouteURL(route *Route, params Map) (string, error) {
 
 	for _, segment := range route.routeParser.segs {
 		if !segment.IsParam {
+			// constEscapes keeps the scan off the path of routes whose constants
+			// hold none of these bytes.
+			if route.routeParser.constEscapes && strings.ContainsAny(segment.Const, "%?#") {
+				if route.unescapePath {
+					// The router decodes the path before comparing it with the
+					// constant, so the constant is written as its escape.
+					buf.B = appendRouteConstEscape(buf.B, segment.Const)
+					continue
+				}
+				// The router keeps %3F and %23 encoded, so no request path holds
+				// the '?' or '#' of the constant, and a raw one would end the path.
+				// It also rewrites other escapes before comparing, so a constant
+				// holding an escape it rewrites can't be matched either.
+				if strings.ContainsAny(segment.Const, "?#") || !route.constSurvivesNormalization(segment.Const) {
+					return "", ErrRouteNotRepresentable
+				}
+			}
 			_, err := buf.WriteString(segment.Const)
 			if err != nil {
 				return "", fmt.Errorf("failed to write string: %w", err)
@@ -408,6 +428,37 @@ func buildRouteURL(route *Route, params Map) (string, error) {
 		return "", ErrRouteNotRepresentable
 	}
 	return urlnorm.RootedPath(buf.String()), nil
+}
+
+// appendRouteConstEscape appends the route constant c, writing '%', '?' and '#' as
+// their escapes: a raw '%' would start an escape that UnescapePath decodes, and a
+// raw '?' or '#' would end the path. The router decodes all three back to c.
+func appendRouteConstEscape(dst []byte, c string) []byte {
+	for i := range len(c) {
+		switch c[i] {
+		case '%':
+			dst = append(dst, "%25"...)
+		case '?':
+			dst = append(dst, "%3F"...)
+		case '#':
+			dst = append(dst, "%23"...)
+		default:
+			dst = append(dst, c[i])
+		}
+	}
+	return dst
+}
+
+// constSurvivesNormalization reports whether a request path can hold the
+// route constant c. Without UnescapePath the router decodes escapes of
+// unreserved bytes and uppercases the hex of the others (see unescapeSafePath)
+// before comparing.
+func (r *Route) constSurvivesNormalization(c string) bool {
+	n := utils.UnsafeString(unescapeSafePath([]byte(c)))
+	if r.caseSensitive {
+		return n == c
+	}
+	return utils.EqualFold(n, c)
 }
 
 // slashLeavesParam reports whether a decoded slash in value ends up outside the parameter.
