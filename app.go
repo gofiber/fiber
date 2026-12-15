@@ -394,7 +394,7 @@ type Config struct { //nolint:govet // Aligning the struct fields is not necessa
 	CompressedFileSuffixes map[string]string `json:"compressed_file_suffixes"`
 
 	// ProxyHeader will enable c.IP() to return the value of the given header key
-	// By default c.IP() will return the Remote IP from the TCP connection
+	// By default c.IP() will return the peer's address
 	// This property can be useful if you are behind a load balancer: X-Forwarded-*
 	// NOTE: headers are easily spoofed and the detected IP addresses are unreliable.
 	//
