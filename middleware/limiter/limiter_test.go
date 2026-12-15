@@ -1147,14 +1147,14 @@ func Test_Limiter_Sliding_CustomRefusalSeesRetryAfter(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		name       string
+		want       string
 		fill       int
 		status     int
 		skipFailed bool
-		want       string
 	}{
-		{"SkipFailedRequests/429", fiber.StatusOK, fiber.StatusTooManyRequests, true, "15"},
-		{"SkipSuccessfulRequests/200", fiber.StatusInternalServerError, fiber.StatusOK, false, "15"},
-		{"SkipSuccessfulRequests/403", fiber.StatusInternalServerError, fiber.StatusForbidden, false, "17"},
+		{"SkipFailedRequests/429", "15", fiber.StatusOK, fiber.StatusTooManyRequests, true},
+		{"SkipSuccessfulRequests/200", "15", fiber.StatusInternalServerError, fiber.StatusOK, false},
+		{"SkipSuccessfulRequests/403", "17", fiber.StatusInternalServerError, fiber.StatusForbidden, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
