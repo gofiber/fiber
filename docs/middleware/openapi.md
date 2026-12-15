@@ -636,10 +636,9 @@ openapi.Doc(app.Get("/users", listUsers)).
 
 ### Typed routes
 
-Handlers are plain functions, so the middleware cannot read the types a handler
-works with. `openapi.Typed` registers a route from them instead: the handler
-takes its request as a struct, returns its response as a struct, and the route is
-documented from the two types.
+A plain handler hides the types it works with, so `openapi.Typed` registers a
+route from a handler that takes its request as a struct and returns its response
+as one, and documents the route from both types.
 
 ```go
 type UpdateUser struct {
@@ -654,31 +653,29 @@ openapi.Typed(app, fiber.MethodPut, "/users/:id", func(c fiber.Ctx, req *UpdateU
 }).Summary("Update a user")
 ```
 
-The route documents the fields tagged `uri`, `query`, `header` and `cookie` as
-parameters, the others as the request body, and `*User` as the success
-response. A `GET`, `HEAD`, `TRACE`, `OPTIONS` or `CONNECT` route never binds or
-documents a body, whatever `DocumentGetBodies` says. The body is
-documented as JSON, or as a form or XML body when only `form` or `xml` tags
-bind it (a field tagged `json:"-" form:"name"` is a form field).
+Fields tagged `uri`, `query`, `header` and `cookie` become parameters, the
+others the request body, and `*User` the success response. A `GET`, `HEAD`,
+`TRACE`, `OPTIONS` or `CONNECT` route never binds or documents a body, whatever
+`DocumentGetBodies` says. The body is JSON, or a form or XML body when only
+`form` or `xml` tags bind it (a field tagged `json:"-" form:"name"` is a form
+field).
 
-- Binding: each field is filled only from the source it is tagged for.
-  Unlike `c.Bind().All`, a field is never matched by its Go name in another
-  source, so a client cannot set a body field such as `IsAdmin` with a header,
-  a cookie or a query parameter. Each source is decoded with only its own
-  fields, so a key named after a field of another source, such as `ID` in the
-  JSON body for a `uri:"id"` field, is ignored rather than rejected. That holds
-  inside nested values too: a parameter-only field of a nested struct is left
-  out of the type the body decodes into, and where the type is kept (one with
-  its own `UnmarshalJSON`, one a recursive type reaches again, or one that
-  embeds an unexported struct) the field is cleared after decoding, including a
-  field such an embedded struct promotes. A request
-  that does not bind or validate gets a `400`, except where the binder returns a
-  `*fiber.Error` of its own, such as the `422` for a body whose `Content-Type`
-  it cannot decode.
-- Response: written as JSON with the status from `WithStatus` (`200` by
-  default, or one the response picks, see [Statuses](#statuses)), or as a media
-  type `WithProduces` negotiates (see below). `Empty` as
-  the response type answers with no body (`204` by default).
+- Binding: each field is filled only from the source it is tagged for. Unlike
+  `c.Bind().All`, no field is matched by its Go name in another source, so a
+  header, cookie or query parameter cannot set a body field such as `IsAdmin`.
+  Each source decodes only its own fields, so a key named after another
+  source's field, such as `ID` in the JSON body for a `uri:"id"` field, is
+  ignored, not rejected. This holds in nested values too: a nested struct's
+  parameter-only fields are left out of the type the body decodes into, or,
+  where that type is kept (one with its own `UnmarshalJSON`, one a recursive
+  type reaches again, or one embedding an unexported struct), cleared after
+  decoding, promoted fields included. A request that does not bind or validate
+  gets a `400`, unless the binder returns its own `*fiber.Error`, such as the
+  `422` for a body whose `Content-Type` it cannot decode.
+- Response: JSON with the status from `WithStatus` (`200` by default, or one the
+  response picks; see [Statuses](#statuses)), or a media type `WithProduces`
+  negotiates (see below). An `Empty` response type answers with no body (`204`
+  by default).
 - Options: `WithMiddleware` runs handlers before the typed one. `Typed`
   returns the route's `*RouteDoc`, so `Summary`, `Tags` and the other helpers
   chain on it.
@@ -686,8 +683,8 @@ bind it (a field tagged `json:"-" form:"name"` is a form field).
 #### Statuses
 
 `WithStatus` lists the statuses a typed route answers with, each documented with
-the response type; the first is the default. A response type that implements
-`openapi.StatusCoder` picks one per request, returning `0` for the default:
+the response type; the first is the default. A response type implementing
+`openapi.StatusCoder` picks one per request, `0` meaning the default:
 
 ```go
 type UserResult struct {
@@ -706,29 +703,29 @@ openapi.Typed(app, fiber.MethodPut, "/users/:id", upsertUser,
     openapi.WithStatus(fiber.StatusOK, fiber.StatusCreated))
 ```
 
-A status without a body (`1xx`, `204`, `205`, `304`) is answered without one. A
-status `WithStatus` does not list is sent all the same but is not documented, and
-one outside 100 to 599 makes the route answer `500`. Several `WithStatus` options
-add up, the first status of the first one being the default. `Typed` panics on a
-listed status outside 100 to 599, or on `WithStatus()` with none.
+A status without a body (`1xx`, `204`, `205`, `304`) is answered without one.
+An unlisted status is still sent but not documented, and one outside 100 to 599
+makes the route answer `500`. Several `WithStatus` options add up; the first
+status of the first one is the default. `Typed` panics on a listed status
+outside 100 to 599 and on `WithStatus()` with none.
 
 #### Response media types
 
-`WithProduces` lists the media types a typed route answers with, in order of
-preference, and documents the response under each (an XML one from the `xml`
-tags, as a `_xml` component):
+`WithProduces` lists a typed route's media types in order of preference and
+documents the response under each (XML from the `xml` tags, as a `_xml`
+component):
 
 ```go
 openapi.Typed(app, fiber.MethodGet, "/users/:id", getUser,
     openapi.WithProduces(fiber.MIMEApplicationJSON, fiber.MIMEApplicationXML))
 ```
 
-With more than one, the route picks the first the `Accept` header accepts (the
-first listed when there is none) and sets `Vary: Accept`. When `Accept` accepts
-none, it answers `406 Not Acceptable` before the request is bound or the handler
-runs, so an unacceptable `POST` changes nothing; the `406` is documented with the
-error media type and schema. A route with one media type ignores `Accept`, as
-before, and an `Empty` response negotiates nothing.
+With more than one, the route picks the first that `Accept` accepts (the first
+listed when there is no `Accept`) and sets `Vary: Accept`. If `Accept` accepts
+none, it answers `406 Not Acceptable` before binding or running the handler, so
+an unacceptable `POST` changes nothing; the `406` is documented with the error
+media type and schema. A route with one media type ignores `Accept`, and an
+`Empty` response negotiates nothing.
 
 | Format | Media types | Encoder |
 |:-------|:------------|:--------|
@@ -740,39 +737,37 @@ before, and an `Empty` response negotiates nothing.
 The `Content-Type` is the media type as listed, except that plain
 `application/json` and `application/xml` get `; charset=utf-8`. `Typed` panics
 on any other media type, on one listed twice, and on XML for a response that is
-not a struct, since a slice or a map has no root element. That check looks at
-the response type alone: a struct with a field `encoding/xml` cannot write, such
-as a map, passes it, and its XML answer fails when it is encoded, after the
-handler ran, as a `500`.
+not a struct, as a slice or map has no root element. That check sees only the
+response type: a struct with a field `encoding/xml` cannot write, such as a map,
+passes it and fails with a `500` when its XML is encoded, after the handler ran.
 
 #### Strict bodies
 
-`WithStrictBody` makes a typed route reject a JSON body that has a field its
-request type does not have, nested structs included, or data after the JSON
-value. It answers `400` (with the field under `errors`, see
-[Validation errors](#validation-errors)), and documents its body schemas with
-`additionalProperties: false`, so clients and the server agree:
+`WithStrictBody` makes a typed route reject a JSON body with a field its request
+type lacks, nested structs included, or with data after the JSON value. It
+answers `400` (with the field under `errors`; see
+[Validation errors](#validation-errors)) and documents its body schemas with
+`additionalProperties: false`, so clients and server agree:
 
 ```go
 openapi.Typed(app, fiber.MethodPost, "/users", createUser, openapi.WithStrictBody())
 ```
 
 - The body is decoded with `encoding/json` and `DisallowUnknownFields`, not the
-  app's `JSONDecoder`. A body that is not JSON (a `+json` type counts) is
-  answered with `415`, so a client cannot skip the check by sending a form.
-- A key named after a parameter field, such as `ID` for a `uri:"id"` field, is an
-  unknown field: a lenient typed route ignores it, a strict one rejects it.
-  One exception: a nested type that is decoded as it is, rather than rebuilt
-  without its parameter fields, accepts such a key, and its value is cleared
-  after decoding instead of rejected. That is a type with its own
-  `UnmarshalJSON`, one a recursive type reaches again, or one that embeds an
-  unexported struct; the route still never sees the value.
+  app's `JSONDecoder`. A body that is not JSON (a `+json` type counts) gets
+  `415`, so a client cannot skip the check by sending a form.
+- A key named after a parameter field, such as `ID` for a `uri:"id"` field, is
+  unknown: a lenient typed route ignores it, a strict one rejects it. The
+  exception is a nested type decoded as is rather than rebuilt without its
+  parameter fields (one with its own `UnmarshalJSON`, one a recursive type
+  reaches again, or one embedding an unexported struct): it accepts such a key
+  and clears its value after decoding, so the route still never sees it.
 - The schemas get their own components (`User_strict`, or
-  `CreateUser_request_strict` for a body that leaves out parameter fields), so
-  the same types elsewhere are documented as before. A type with its own
-  `UnmarshalJSON` decodes its own fields and a type with a schema of its own
-  (`SchemaProvider`, `TypeSchemas`) describes itself, so neither is marked, nor
-  are the models a custom schema names, where `allOf` would make a strict schema
+  `CreateUser_request_strict` for a body without its parameter fields), so the
+  same types elsewhere are documented as before. Three kinds of type stay
+  unmarked: one with its own `UnmarshalJSON`, which decodes its own fields; one
+  with its own schema (`SchemaProvider`, `TypeSchemas`), which describes itself;
+  and the models a custom schema names, where `allOf` would make a strict schema
   reject the fields of its other parts.
 - The route documents a `400` and a `415`, with or without a `StructValidator`.
 
@@ -780,36 +775,33 @@ openapi.Typed(app, fiber.MethodPost, "/users", createUser, openapi.WithStrictBod
 `OPTIONS` or `CONNECT` route, a request type without body fields, or one bound
 from a form or XML.
 
-`WithStrict` goes further: it also rejects a query parameter the request type
-declares no field for, answering `400` with each one under `errors`, and makes
-the body strict as `WithStrictBody` does when the route has a JSON body. It needs
-no body, so it suits a `GET` route:
+`WithStrict` also rejects a query parameter the request type has no field for,
+answering `400` with each under `errors`, and makes a JSON body strict as
+`WithStrictBody` does. It needs no body, so it suits a `GET` route:
 
 ```go
 openapi.Typed(app, fiber.MethodGet, "/users", listUsers, openapi.WithStrict())
 // GET /users?page=2&admin=1 → 400: "admin" is not a parameter of the route
 ```
 
-Query names match as the binder matches them: case-insensitively, and by the
-name before a `[` or a `.`, so `ids[]=1` and `filter[name]=x` reach the fields
-`ids` and `filter`. Keys are read with the binder's bracket rules, so an empty
-`[]` is dropped (`limit[]=2` and `li[]mit=2` are `limit=2`), a key whose
-brackets do not match (`limit[=2`) is rejected as unknown, and what follows the
-name must suit
-its field: a nested key (`filter[name]`, `filter.name`, `items[0]`) only a map,
-a struct or a list of them; `q.typo` for a plain string is rejected, as the
-binder would ignore it.
-The route documents the `400`. Only the request type's
-fields count: a query parameter the route's documentation gets elsewhere
-(`AddParameter`, `Defaults`, `PathItems`, or a `keyauth` key read from the query)
-is rejected all the same.
+Query names match as the binder matches them: case-insensitively, by the name
+before a `[` or `.`, so `ids[]=1` and `filter[name]=x` reach the fields `ids`
+and `filter`. The binder's bracket rules apply: an empty `[]` is dropped
+(`limit[]=2` and `li[]mit=2` are `limit=2`), a key with unmatched brackets
+(`limit[=2`) is rejected as unknown, and what follows the name must suit its
+field, so a nested key (`filter[name]`, `filter.name`, `items[0]`) needs a map,
+a struct or a list of them, and `q.typo` for a plain string is rejected, as the
+binder would ignore it. The route documents the `400`. Only the request type's
+fields count: a query parameter documented elsewhere (`AddParameter`,
+`Defaults`, `PathItems`, or a `keyauth` key read from the query) is still
+rejected.
 
 #### Validation
 
-A typed route validates its request with the app's `StructValidator`, after
-binding and the request transform, as `c.Bind()` does. The `validate` tags it
-enforces also build the documented schema (see [Validate rules](#validate-rules)),
-so one set of tags drives both the document and the checks:
+A typed route validates its request with the app's `StructValidator` after
+binding and the request transform, as `c.Bind()` does. The same `validate` tags
+build the documented schema (see [Validate rules](#validate-rules)), so one set
+of tags drives both the document and the checks:
 
 ```go
 type structValidator struct{ validate *validator.Validate }
@@ -822,15 +814,15 @@ app := fiber.New(fiber.Config{
 })
 ```
 
-A failure is answered with a `400` whose `errors` name each field as the client
-sent it (see [Validation errors](#validation-errors)). A rule written only in the
-schema, such as an `openapi` tag's `enum:` or `pattern:` or a `SchemaProvider`,
-is documented but not enforced: state it as a `validate` rule too, or check it in
-a [request transform](#transforms).
+A failure gets a `400` whose `errors` name each field as the client sent it (see
+[Validation errors](#validation-errors)). A rule only in the schema, such as an
+`openapi` tag's `enum:` or `pattern:` or a `SchemaProvider`, is documented but
+not enforced: repeat it as a `validate` rule, or check it in a
+[request transform](#transforms).
 
 #### Error responses of a typed route
 
-`WithErrors` and `WithErrorsFrom` document error responses of a typed route, as
+`WithErrors` and `WithErrorsFrom` document a typed route's error responses as
 [`Errors` and `ErrorsFrom`](#error-responses) do:
 
 ```go
@@ -841,9 +833,9 @@ openapi.Typed(app, fiber.MethodGet, "/users/:id", getUser,
 
 #### Transforms
 
-A request type that implements `openapi.RequestTransformer` is changed once it is
-bound and before it is validated, and a response type that implements
-`openapi.ResponseTransformer` before it is encoded:
+A request type implementing `openapi.RequestTransformer` is changed after binding
+and before validation, and a response type implementing
+`openapi.ResponseTransformer` before encoding:
 
 ```go
 func (u *CreateUser) TransformRequest(c fiber.Ctx) error {
@@ -870,25 +862,25 @@ openapi.Typed(app, fiber.MethodPost, "/users", createUser,
 
 The order is: bind, the type's `TransformRequest`, the route's request transform,
 validation, the handler, the type's `TransformResponse`, the route's response
-transform, encoding. A response the handler returns as `nil` is not transformed.
-A transform's error is returned as it is, so return a `*fiber.Error` or an
-`*openapi.ProblemError` to choose the status; any other error reaches the app's
-error handler as a `500`. `Typed` panics when an option's transform is for
-another type than the route's.
+transform, encoding. A `nil` response from the handler is not transformed. A
+transform's error is returned as is: a `*fiber.Error` or an
+`*openapi.ProblemError` chooses the status, and any other error reaches the
+app's error handler as a `500`. `Typed` panics when an option's transform is for
+a different type than the route's.
 
 A struct used as a request body leaves out its parameter-only fields. If that
 makes it differ from the same type used as a response, the body gets its own
-component with a `_request` suffix, and so does every struct that holds it,
-since its reference changes too. Which fields count as parameter-only depends on
-the body's media type: a field tagged `json:"value" query:"v"` is part of a JSON
-body but a parameter for a form or XML body.
+component with a `_request` suffix, as does every struct holding it, since its
+reference changes too. Which fields are parameter-only depends on the body's
+media type: a field tagged `json:"value" query:"v"` is in a JSON body but a
+parameter for a form or XML body.
 
 ### Typed event streams
 
 `openapi.TypedSSE` registers a `GET` route that streams Server-Sent Events with
-the [`sse` middleware](./sse.md), and documents its events. `events` maps each
-event name to a value of the type of its data, and the handler sends values
-through an `*openapi.SSESender`, which names each event by the type of its data:
+the [`sse` middleware](./sse.md) and documents its events. `events` maps each
+event name to a value of its data's type, and the handler sends values through
+an `*openapi.SSESender`, which names each event by its data's type:
 
 ```go
 openapi.TypedSSE(app, "/orders/:id/events", map[string]any{
@@ -903,44 +895,43 @@ openapi.TypedSSE(app, "/orders/:id/events", map[string]any{
 ```
 
 - The request (`*OrderRef`) is bound, transformed and validated before the stream
-  starts, as on a [typed route](#typed-routes), so a bad request is answered with
-  a `400` rather than a stream; `WithStrict` rejects undeclared query parameters.
-- `Send` writes strings, byte slices and `json.RawMessage` as they are and other
-  values as JSON, so a `[]byte` event is documented as a string and a
-  `json.RawMessage` one with an empty schema. A pointer to one of those, at any
-  depth, is sent as the value it points to; other data is encoded as given, so a
-  `MarshalJSON` on a pointer receiver applies. A nil pointer returns
-  `openapi.ErrNilEventData`, and an event type that is a pointer to itself panics. It
-  returns `openapi.ErrUnknownEvent` for data of a type no event has, and the
-  stream's error once the stream has ended, such as when the client went away.
+  starts, as on a [typed route](#typed-routes), so a bad request gets a `400`,
+  not a stream; `WithStrict` rejects undeclared query parameters.
+- `Send` writes strings, byte slices and `json.RawMessage` as is and other values
+  as JSON, so a `[]byte` event is documented as a string and a `json.RawMessage`
+  one with an empty schema. A pointer to one of those, at any depth, is sent as
+  the value it points to; other data is encoded as given, so a `MarshalJSON` on a
+  pointer receiver applies. A nil pointer returns `openapi.ErrNilEventData`, and
+  an event type that is a pointer to itself panics. `Send` returns
+  `openapi.ErrUnknownEvent` for data of a type no event has, and the stream's
+  error once the stream has ended, such as when the client left.
 - The status and headers are sent when the stream opens, before the handler
-  runs, so an error the handler returns cannot become an HTTP error: the
-  stream's `OnClose` receives it. `WithErrors` document the answers given
-  before the stream opens.
+  runs, so a handler's error cannot become an HTTP error; the stream's `OnClose`
+  receives it. `WithErrors` documents the answers given before the stream opens.
   `Stream()` returns the `*sse.Stream`, for comments, the retry delay,
   `LastEventID` and the stream's context.
 - `WithSSEConfig(sse.Config{...})` sets the stream's retry delay, heartbeat,
   write timeout, `OnClose` and the rest; `TypedSSE` sets its `Handler`.
 - The `200` is documented as `text/event-stream` whose items are one of the
-  events: an object with the event name (`event`, an `enum` of one), the schema
-  of its data (`data`, a component for a struct), `id` and `retry`. OpenAPI 3.2
+  events: an object with the event name (`event`, an `enum` of one), its data's
+  schema (`data`, a component for a struct), `id` and `retry`. OpenAPI 3.2
   writes it as `itemSchema`, earlier versions as an array of those items, as for
-  any [streaming response](#streaming-responses-openapi-32). One event needs no
-  `oneOf`.
+  any [streaming response](#streaming-responses-openapi-32). A single event needs
+  no `oneOf`.
 
 `TypedSSE` takes `WithMiddleware`, `WithStrict`, `WithRequestTransform`,
 `WithErrors` and `WithErrorsFrom`. It panics on `WithStatus`, `WithProduces`,
-`WithResponseTransform` or `WithStrictBody`, which shape a response or a body,
-on no events, on an empty event name, one with a line break or one with
-surrounding spaces (which the stream would trim), on a nil value,
-and on two events of the same type, as a sent value could not name its event.
+`WithResponseTransform` or `WithStrictBody`, which shape a response or a body;
+on no events; on an event name that is empty, has a line break or has
+surrounding spaces (which the stream would trim); on a nil value; and on two
+events of the same type, as a sent value could not name its event.
 
 ### Problem details (RFC 9457)
 
-`openapi.ProblemErrorHandler` is an error handler that answers every error with
-an [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) problem details document
-(`application/problem+json`), and `ProblemDetails` documents the error responses
-with its schema. Set both, as the document cannot see which handler the app uses:
+`openapi.ProblemErrorHandler` answers every error with an
+[RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) problem details document
+(`application/problem+json`), and `ProblemDetails` documents error responses with
+its schema. Set both, since the document cannot see which handler the app uses:
 
 ```go
 app := fiber.New(fiber.Config{ErrorHandler: openapi.ProblemErrorHandler})
@@ -964,8 +955,8 @@ The handler writes:
   internal details.
 
 A status outside 100 to 599 is answered as `500`, and the `status` member always
-equals the status sent. A handler sets the problem type, the detail or extension
-members by returning a `ProblemError`:
+equals the status sent. To set the problem type, detail or extension members, a
+handler returns a `ProblemError`:
 
 ```go
 return &openapi.ProblemError{Problem: openapi.Problem{
@@ -983,11 +974,11 @@ written as JSON only.
 #### Validation errors
 
 When the `StructValidator` rejects the request of a [typed route](#typed-routes),
-the route returns an `*openapi.ValidationError`, and the handler lists the
-fields that failed. Each field is named as the client sends it: its path in the
-body, by its `json` tags (or `form` or `xml` ones for such a body), or the name
-of the parameter, with `in` saying where it is read from. A field several
-sources bind is named after the one that supplied its value, so a field tagged
+the route returns an `*openapi.ValidationError` and the handler lists the failed
+fields, each named as the client sends it: its body path by its `json` tags (or
+`form` or `xml` ones for such a body), or the parameter's name, with `in` saying
+where it is read from. A field several sources bind is named after the one that
+supplied its value, so a field tagged
 `json:"email" query:"e" header:"X-Email"` that only the header set is reported
 as `X-Email` in `header`; a field no source set is named by its first parameter
 tag:
@@ -1005,29 +996,28 @@ tag:
 }
 ```
 
-The fields are read from an error in the shape of go-playground/validator's
+The fields come from an error shaped like go-playground/validator's
 `ValidationErrors`: a slice of values with `Tag`, `Param`, `Field` and
 `StructNamespace` methods. Fiber does not depend on that package, so any
-validator returning that shape works. The values of the fields are never
-written, and a validator error of another shape stays a plain `400` with its
-message as the `detail`.
+validator returning that shape works. Field values are never written, and a
+validator error of another shape stays a plain `400` with its message as the
+`detail`.
 
-`ValidationError` wraps the `400` `*fiber.Error` the route answered with before,
-so fiber's default error handler still writes `Bad request: …` as text, and it
-wraps the validator's error, for `errors.As`. Its `Fields` hold the
-`openapi.FieldError` entries (`Field`, `In`, `Rule`, `Param`, `Detail`).
+`ValidationError` wraps both the `400` `*fiber.Error` the route answered with
+before, so fiber's default error handler still writes `Bad request: …` as text,
+and the validator's error, for `errors.As`. Its `Fields` hold the `openapi.FieldError`
+entries (`Field`, `In`, `Rule`, `Param`, `Detail`).
 
-A plain handler that returns what `c.Bind()` returned gets the same `400`, with
-the fields named by the validator's `Field` (its struct field name, or the name
-a tag name function gives it) and no `in`. The `Problem` schema documents
-`errors`.
+A plain handler returning what `c.Bind()` returned gets the same `400`, with
+fields named by the validator's `Field` (the struct field name, or what a tag
+name function gives) and no `in`. The `Problem` schema documents `errors`.
 
 ### Doc comments
 
 The `openapidoc` generator reads the doc comments of a package's handlers at
 build time and writes a file that registers them, so routes are documented from
-the comments you already write, and nothing reads source files at runtime (a
-binary in a distroless image works the same):
+your existing comments and nothing reads source files at runtime (a binary in a
+distroless image works the same):
 
 ```go
 //go:generate go run github.com/gofiber/fiber/v3/middleware/openapi/cmd/openapidoc
@@ -1047,13 +1037,12 @@ func ListPets(c fiber.Ctx) error { … }
 func GetPet(c fiber.Ctx) error { … }
 ```
 
-`go generate` writes `openapi_docs_gen.go` beside them, whose `init` calls
-`openapi.RegisterHandlerDocs`. Commit it, and run `openapidoc -check` in CI to
-fail when it is out of date (`-o` names another file). The generator reads the
-files the build compiles, as `go list` selects them: build tags from `GOFLAGS`,
-`GOOS`, `GOARCH` and cgo files are honored, so run it with the same settings as
-the build. It ignores its own earlier output, so a package rename regenerates
-cleanly.
+`go generate` writes `openapi_docs_gen.go` beside them; its `init` calls
+`openapi.RegisterHandlerDocs`. Commit it and run `openapidoc -check` in CI to
+fail when it is stale (`-o` names another file). The generator reads the files
+the build compiles, as `go list` selects them (build tags from `GOFLAGS`, `GOOS`,
+`GOARCH` and cgo files are honored), so run it with the build's settings. It
+ignores its own earlier output, so a package rename regenerates cleanly.
 
 From each documented function shaped like a handler, `func(fiber.Ctx) error` or a
 [typed](#typed-routes) `func(fiber.Ctx, *Req) (*Res, error)`, methods included:
@@ -1064,15 +1053,15 @@ From each documented function shaped like a handler, `func(fiber.Ctx) error` or 
 - a `Deprecated:` paragraph, Go's own convention, marks the operation deprecated;
 - an `//openapi:id` directive sets the `operationId`, and `//openapi:tags` the
   tags (comma-separated). Go leaves directive lines out of the doc text, and the
-  generator fails on an `//openapi:` directive it does not know.
+  generator fails on an unknown `//openapi:` directive.
 
 A route takes from its handler's documentation what it does not set itself: the
-summary and description (before a summary derived from the handler's name), the
-`operationId` (before the route's `Name`), the tags (before group tags and
-`Defaults`) and the deprecated flag. A typed route is documented from the handler
-passed to `Typed`, other routes from their last handler. The documentation is
-found by the handler's runtime name, so a method value (`server.GetPet`) and an
-instantiated generic function work too; a closure has no doc comment.
+summary and description (ahead of a summary derived from the handler's name),
+the `operationId` (ahead of the route's `Name`), the tags (ahead of group tags
+and `Defaults`) and the deprecated flag. A typed route uses the handler passed
+to `Typed`, other routes their last handler. Lookup is by the handler's runtime
+name, so a method value (`server.GetPet`) and an instantiated generic function
+work too; a closure has no doc comment.
 `DisableHandlerSummaries` does not turn this off, as a doc comment is not a Go
 name. `openapi.HandlerDocOf(name)` returns what is registered for a runtime name.
 
