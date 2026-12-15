@@ -1205,6 +1205,70 @@ func Test_Limiter_Sliding_CustomRefusalRetryAfter_TimedOut(t *testing.T) {
 	require.Equal(t, "17", string(fctx.Response.Header.Peek(fiber.HeaderRetryAfter)))
 }
 
+// A failed request is credited back by time even when a request with another expiration rotated
+// the key's entry while it ran, a setup ExpirationFunc allows.
+func Test_Limiter_Sliding_SkipFailedRequests_MixedExpirationCredit(t *testing.T) {
+	t.Parallel()
+	clock := clocktest.NewClock(time.Unix(1_700_000_000, 0))
+	app := fiber.New()
+	app.Use(New(Config{
+		Max: 2, LimiterMiddleware: SlidingWindow{}, clock: clock.Now, SkipFailedRequests: true,
+		ExpirationFunc: func(c fiber.Ctx) time.Duration {
+			if c.Path() == "/b" {
+				return 20 * time.Second
+			}
+			return 10 * time.Second
+		},
+	}))
+	app.Get("/a", func(c fiber.Ctx) error {
+		clock.Add(12 * time.Second)
+		apptest.Expect(t, app, "/b", fiber.StatusOK)
+		return c.SendStatus(fiber.StatusInternalServerError)
+	})
+	app.Get("/b", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
+	apptest.Expect(t, app, "/a", fiber.StatusInternalServerError)
+	apptest.Expect(t, app, "/b", fiber.StatusOK)
+}
+
+// A refusal's give-back must not take the hit of a later window that shorter expirations rotated
+// into its bucket while LimitReached ran: the key would run above Max.
+func Test_Limiter_Sliding_RefusalGiveBackKeepsOtherWindow(t *testing.T) {
+	t.Parallel()
+	clock := clocktest.NewClock(time.Unix(1_700_000_000, 0))
+	inLR, releaseLR := make(chan struct{}), make(chan struct{})
+	app := fiber.New()
+	app.Use(New(Config{
+		Max: 2, LimiterMiddleware: SlidingWindow{}, clock: clock.Now, SkipSuccessfulRequests: true,
+		ExpirationFunc: func(c fiber.Ctx) time.Duration {
+			if c.Path() == "/long" {
+				return 10 * time.Second
+			}
+			return time.Second
+		},
+		LimitReached: func(c fiber.Ctx) error {
+			if c.Path() == "/long" {
+				close(inLR)
+				<-releaseLR
+				return c.SendStatus(fiber.StatusTooManyRequests)
+			}
+			return c.SendStatus(fiber.StatusForbidden)
+		},
+	}))
+	app.Get("/*", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusInternalServerError) })
+	apptest.Expect(t, app, "/long", fiber.StatusInternalServerError)
+	apptest.Expect(t, app, "/long", fiber.StatusInternalServerError)
+	clock.Add(9 * time.Second)
+	waitRefusal := limiterTestAsync(t, app, apptest.Req(fiber.MethodGet, "/long"))
+	apptest.Recv(t, inLR, 5*time.Second, "the refused request never reached LimitReached")
+	clock.Add(time.Second)
+	apptest.Expect(t, app, "/short", fiber.StatusForbidden)
+	clock.Add(time.Second)
+	apptest.Expect(t, app, "/short", fiber.StatusInternalServerError)
+	close(releaseLR)
+	require.Equal(t, fiber.StatusTooManyRequests, waitRefusal().StatusCode)
+	apptest.Expect(t, app, "/short", fiber.StatusForbidden)
+}
+
 func Test_Limiter_Sliding_Window_SkipFailedRequests_DecrementsPreviousWindow(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
