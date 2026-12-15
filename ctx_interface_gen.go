@@ -11,6 +11,7 @@ import (
 	"net"
 	"time"
 
+	"github.com/gofiber/fiber/v3/internal/clientip"
 	"github.com/valyala/fasthttp"
 )
 
@@ -490,12 +491,17 @@ type Ctx interface {
 	// Empty elements are ignored after trimming optional whitespace.
 	// When IP validation is enabled, any invalid IPs will be omitted.
 	extractIPsFromHeader(header string) []string
-	// extractIPFromHeader returns the client IP from the given proxy header by walking the
-	// X-Forwarded-For chain from right to left and stripping trusted proxy IPs. When trusted
-	// proxies are configured, the rightmost non-trusted IP is returned, and an entry that is not
-	// an IP ends the walk; otherwise the first valid IP (left-to-right) is returned. When IP
-	// validation is disabled, the raw header value is returned as-is.
+	// clientIP is IP, and where the address came from. The clientip reader answers with
+	// it, so a middleware learns how the walk ended without repeating it.
+	clientIP() (string, clientip.Source)
+	// extractIPFromHeader returns the client IP from the given proxy header; see ipFromHeader.
 	extractIPFromHeader(header string) string
+	// ipFromHeader returns the client IP from the given proxy header, and where it came
+	// from. With IP validation, it walks the X-Forwarded-For chain from right to left past
+	// the trusted proxy IPs and returns the first other entry; an entry that is not an IP
+	// ends the walk, which falls back to the last trusted proxy it passed, or the peer.
+	// When IP validation is disabled, the raw header value is returned as-is.
+	ipFromHeader(header string) (string, clientip.Source)
 	// isTrustedProxyIP checks whether the given IP string matches any configured trusted proxy.
 	isTrustedProxyIP(ipStr string) bool
 	// IPs returns a string slice of IP addresses specified in the X-Forwarded-For request header.

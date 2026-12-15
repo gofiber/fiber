@@ -189,6 +189,9 @@ func Test_IPFilter_TrustedProxyInPlaceOfClient(t *testing.T) {
 		{name: "unknown left of a trusted proxy", appConfig: hops, config: proxies, chain: "unknown, 10.0.0.2", want: fiber.StatusForbidden},
 		{name: "IP:port of a denied client", appConfig: hops, config: Config{DeniedIPs: []string{"203.0.113.0/24"}}, chain: "203.0.113.9:51234, 10.0.0.2", want: fiber.StatusForbidden},
 		{name: "unknown left of the peer's own address", appConfig: hops, config: Config{AllowedIPs: []string{"0.0.0.0"}}, chain: "unknown, 0.0.0.0", want: fiber.StatusForbidden},
+		// The HTTP parser refuses a vertical tab, but an adaptor or a middleware can set one. The walk then reads no
+		// IP address in that entry, and the filter has to agree with it.
+		{name: "vertical tab after the client, set in code", appConfig: hops, config: proxies, chain: "203.0.113.66\v, 10.0.0.2", want: fiber.StatusForbidden},
 		{name: "unknown left of the client is no matter", appConfig: hops, config: clients, chain: "unknown, 203.0.113.9, 10.0.0.2", want: fiber.StatusOK},
 		{name: "and the client is the one judged", appConfig: hops, config: proxies, chain: "unknown, 203.0.113.9, 10.0.0.2", want: fiber.StatusForbidden},
 		{name: "client and trusted proxy", appConfig: hops, config: clients, chain: "203.0.113.9, 10.0.0.2", want: fiber.StatusOK},
