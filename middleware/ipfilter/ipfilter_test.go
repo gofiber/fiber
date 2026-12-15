@@ -197,8 +197,13 @@ func Test_IPFilter_TrustedProxyInPlaceOfClient(t *testing.T) {
 		{name: "private ranges trusted, junk left of two proxies", appConfig: private, config: proxies, chain: "junk, 10.9.9.9, 10.0.0.2", want: fiber.StatusForbidden},
 		{name: "private ranges trusted, unknown left of the client", appConfig: private, config: clients, chain: "unknown, 203.0.113.9, 10.0.0.2", want: fiber.StatusOK},
 		{name: "private ranges trusted, a proxy's own request", appConfig: private, config: proxies, chain: "10.0.0.2", want: fiber.StatusOK},
+		// A chain of trusted proxies alone is judged by its leftmost entry, which a client can write when a proxy
+		// passes the header on unchanged.
+		{name: "private ranges trusted, the leftmost of two proxies", appConfig: private, config: Config{AllowedIPs: []string{"10.9.9.9"}}, chain: "10.9.9.9, 10.0.0.2", want: fiber.StatusOK},
+		{name: "private ranges trusted, not the proxy right of it", appConfig: private, config: Config{AllowedIPs: []string{"10.0.0.2"}}, chain: "10.9.9.9, 10.0.0.2", want: fiber.StatusForbidden},
 		{name: "Unix socket, unknown left of a trusted proxy", appConfig: socket, config: onSocket, peer: &net.UnixAddr{Name: "/run/app.sock", Net: "unix"}, chain: "unknown, 10.0.0.2", want: fiber.StatusForbidden},
 		{name: "Unix socket, client and trusted proxy", appConfig: socket, config: Config{AllowedIPs: []string{"203.0.113.0/24"}}, peer: &net.UnixAddr{Name: "/run/app.sock", Net: "unix"}, chain: "203.0.113.9, 10.0.0.2", want: fiber.StatusOK},
+		{name: "Unix socket, client not allowed", appConfig: socket, config: onSocket, peer: &net.UnixAddr{Name: "/run/app.sock", Net: "unix"}, chain: "203.0.113.9, 10.0.0.2", want: fiber.StatusForbidden},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -430,6 +435,7 @@ func Test_IPFilter_UnixSocket(t *testing.T) {
 		{name: "trusted socket names a zoned address", appConfig: trustSocket, config: Config{AllowedIPs: allow, AllowUnixSocket: true}, header: []string{"X-Real-IP", "fe80::1%eth0"}, want: fiber.StatusForbidden},
 		{name: "trusted socket passes a chain", appConfig: trustSocketChain, config: Config{AllowedIPs: allow, AllowUnixSocket: true}, header: []string{fiber.HeaderXForwardedFor, "10.1.2.3, 11.0.0.1"}, want: fiber.StatusForbidden},
 		{name: "trusted socket names 0.0.0.0", appConfig: trustSocket, config: Config{AllowedIPs: allow, AllowUnixSocket: true}, header: []string{"X-Real-IP", "0.0.0.0"}, want: fiber.StatusForbidden},
+		{name: "trusted socket header blank", appConfig: trustSocket, config: Config{AllowedIPs: allow, AllowUnixSocket: true}, header: []string{"X-Real-IP", " , "}, want: fiber.StatusForbidden},
 		// With validation, a header holding no valid address makes c.IP() the socket's 0.0.0.0.
 		{name: "validated socket header names no address", appConfig: validatedSocket, config: Config{AllowedIPs: allow, AllowUnixSocket: true}, header: []string{"X-Real-IP", "junk"}, want: fiber.StatusForbidden},
 		{name: "validated socket header names 0.0.0.0", appConfig: validatedSocket, config: Config{AllowedIPs: allow, AllowUnixSocket: true}, header: []string{"X-Real-IP", "0.0.0.0"}, want: fiber.StatusForbidden},
