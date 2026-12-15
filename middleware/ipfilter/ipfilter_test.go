@@ -365,15 +365,21 @@ func Test_IPFilter_ErrorHandler(t *testing.T) {
 	})
 }
 
-// Test_IPFilter_WarnsOnce runs serially because it captures the package-global logger.
+// Test_IPFilter_WarnsOncePerCause runs serially because it captures the package-global logger.
 // conventions:ignore parallel: replaces the package-global logger output and context format
-func Test_IPFilter_WarnsOnce(t *testing.T) {
+func Test_IPFilter_WarnsOncePerCause(t *testing.T) {
 	logged := loggertest.CaptureContextLog(t, "")
 	chained := newApp(New(Config{DeniedIPs: []string{"192.0.2.0/24"}}), rawChain)
+	// A request from the trusted proxy without the header, such as a health check, warns once...
+	for range 2 {
+		apptest.Expect(t, chained, "/", fiber.StatusForbidden)
+	}
+	require.Equal(t, 1, strings.Count(logged.String(), "ipfilter:"))
+	// ...and does not hide another cause, which warns once too.
 	for range 3 {
 		apptest.Expect(t, chained, fromClient("10.1.2.3, 11.0.0.1"), fiber.StatusForbidden)
 	}
-	require.Equal(t, 1, strings.Count(logged.String(), "ipfilter:"))
+	require.Equal(t, 2, strings.Count(logged.String(), "ipfilter:"), "one warning per cause")
 	require.Contains(t, logged.String(), "EnableIPValidation")
 	require.NotContains(t, logged.String(), "10.1.2.3", "the client's header is not logged")
 
@@ -381,7 +387,7 @@ func Test_IPFilter_WarnsOnce(t *testing.T) {
 	for range 2 {
 		require.Equal(t, fiber.StatusForbidden, serve(t, socket, &net.UnixAddr{Name: "/run/app.sock", Net: "unix"}))
 	}
-	require.Equal(t, 2, strings.Count(logged.String(), "ipfilter:"), "each middleware warns once")
+	require.Equal(t, 3, strings.Count(logged.String(), "ipfilter:"), "each middleware warns for itself")
 	require.Contains(t, logged.String(), "AllowUnixSocket")
 }
 

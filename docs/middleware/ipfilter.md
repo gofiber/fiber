@@ -188,7 +188,7 @@ An address entry is looked up directly, but every request checks the prefixes on
 
 By default the middleware judges `c.IP()`, which follows `TrustProxy`, `TrustProxyConfig`, `ProxyHeader` and `EnableIPValidation` (see [Reverse Proxy](../guide/reverse-proxy.md)). An IPv4-mapped IPv6 client address is judged as the IPv4 address it carries.
 
-A request whose client address cannot be judged is refused with `ErrNoClientIP`, whatever the lists say, and the first such refusal of each middleware logs a warning that names the setting to fix. That covers:
+A request whose client address cannot be judged is refused with `ErrNoClientIP`, whatever the lists say. Each middleware logs a warning that names the setting to fix the first time it refuses a request for each of these causes, so a harmless first refusal, such as a health check from the proxy, does not hide a later one. That covers:
 
 - a `c.IP()` that is not one IP address, such as the whole `X-Forwarded-For` chain that `c.IP()` returns while `EnableIPValidation` is off;
 - an empty `c.IP()`, from a trusted proxy that sent no `ProxyHeader` while `EnableIPValidation` is off. With it on, `c.IP()` is then the proxy's own address, which is judged as for a request the proxy makes itself;

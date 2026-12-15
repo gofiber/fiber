@@ -33,11 +33,19 @@ var (
 	errNoPeerIP = errors.New("the peer has no IP address: it is on no IP transport, or its address is empty")
 )
 
+// causes are the reasons a request has no client address to judge. Each one logs
+// its warning once per middleware, so a harmless first refusal hides no other cause.
+var causes = [...]error{
+	errUnixSocket, errUnixSocketPeer, errNotOneIP, errEmptyIP, errHeaderNoIP,
+	errFellBack, errZonedIP, errNotOnTCP, errNoPeerIP,
+}
+
 // New creates a middleware that admits or refuses a request by its client address:
 // a DeniedIPs entry refuses it, then an AllowedIPs entry admits it, then
 // AllowedIPsFunc decides, and a request that none of them admits is refused when
 // AllowedIPs is not empty. A request that names no single client address is
-// refused, and the first such refusal logs a warning that names the setting to fix.
+// refused, and the first such refusal for each cause logs a warning that names the
+// setting to fix.
 func New(config ...Config) fiber.Handler {
 	cfg := configDefault(config...)
 	allowed := parseEntries("AllowedIPs", cfg.AllowedIPs)
@@ -46,7 +54,7 @@ func New(config ...Config) fiber.Handler {
 	if cfg.UseRemoteIP {
 		clientAddr = remoteAddr
 	}
-	var warned atomic.Bool
+	var warned atomic.Uint32 // a bit per cause that has logged its warning
 
 	return func(c fiber.Ctx) error {
 		if cfg.Next != nil && cfg.Next(c) {
@@ -61,7 +69,7 @@ func New(config ...Config) fiber.Handler {
 			if cfg.AllowUnixSocket && namesNoClient(c, err) {
 				return c.Next()
 			}
-			if warned.CompareAndSwap(false, true) {
+			if firstOfCause(&warned, err) {
 				log.Warnf("ipfilter: refusing requests whose client address cannot be judged: %v", err)
 			}
 			return cfg.ErrorHandler(c, ErrNoClientIP)
@@ -83,6 +91,19 @@ func New(config ...Config) fiber.Handler {
 			return c.Next()
 		}
 	}
+}
+
+// firstOfCause records the cause of err in warned and reports whether it is the first
+// refusal for that cause. An error outside causes shares one more bit.
+func firstOfCause(warned *atomic.Uint32, err error) bool {
+	bit := uint32(1) << len(causes)
+	for i, cause := range causes {
+		if errors.Is(err, cause) {
+			bit = 1 << i
+			break
+		}
+	}
+	return warned.Or(bit)&bit == 0
 }
 
 // parseEntries reads the entries of the config field named field, panicking on one
