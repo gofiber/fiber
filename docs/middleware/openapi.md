@@ -1569,7 +1569,7 @@ on a prefix that covers its path, documents itself:
   - a `Tag.Parent` that names no other tag of `Tags`, or parents that lead back
     to the tag;
   - a nil key in `TypeSchemas`;
-  - more than 47 `Middleware` entries, or one without a `Handler`;
+  - more than 46 `Middleware` entries, or one without a `Handler`;
   - a `KeyAuthLookup` whose `In` is not `header`, `query` or `cookie`, or a
     `SessionLookup` whose `In` is not `cookie` or `header`, or either with an
     empty `Name`;

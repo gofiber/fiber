@@ -50,6 +50,9 @@ func fromClient(client string) *http.Request {
 func serve(tb testing.TB, app *fiber.App, remote net.Addr, header ...string) int {
 	tb.Helper()
 	var req fasthttp.Request
+	if app.Config().DisableHeaderNormalizing {
+		req.Header.DisableNormalizing() // as the server does: names stay as sent
+	}
 	req.SetRequestURI("http://example.com/")
 	for name, value := range apptest.Pairs(header) {
 		req.Header.Set(name, value)
@@ -140,6 +143,12 @@ func Test_IPFilter_UnusableClientIP(t *testing.T) {
 		{name: "proxy header missing", appConfig: rawChain, want: fiber.StatusForbidden},
 		{name: "zoned address", appConfig: realIP, header: []string{"X-Real-IP", "fe80::1%eth0"}, want: fiber.StatusForbidden},
 		{name: "not an address", appConfig: realIP, header: []string{"X-Real-IP", "unknown"}, want: fiber.StatusForbidden},
+		// With validation, a chain whose last entry is not an IP address makes c.IP() the trusted proxy itself.
+		{name: "IP:port entry with validation", appConfig: behindProxy, header: []string{fiber.HeaderXForwardedFor, "203.0.113.9:51234"}, want: fiber.StatusForbidden},
+		{name: "unknown entry with validation", appConfig: behindProxy, header: []string{fiber.HeaderXForwardedFor, "unknown"}, want: fiber.StatusForbidden},
+		{name: "client left of an IP:port entry", appConfig: behindProxy, header: []string{fiber.HeaderXForwardedFor, "10.1.2.3, 203.0.113.9:51234"}, want: fiber.StatusForbidden},
+		{name: "proxy header missing with validation", appConfig: behindProxy, want: fiber.StatusOK},
+		{name: "proxy names itself with validation", appConfig: behindProxy, header: []string{fiber.HeaderXForwardedFor, "0.0.0.0"}, want: fiber.StatusOK},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -190,6 +199,79 @@ func Test_IPFilter_UseRemoteIP(t *testing.T) {
 	require.Equal(t, fiber.StatusOK, serve(t, app, &net.TCPAddr{IP: peer.To16(), Port: 1234}))
 }
 
+// pipeAddr is the address of a peer that is not on TCP, UDP or a Unix socket, such as an in-memory pipe.
+type pipeAddr struct{}
+
+func (pipeAddr) Network() string { return "pipe" }
+func (pipeAddr) String() string  { return "pipe" }
+
+// Test_IPFilter_PeerNotOnTCP pins that the 0.0.0.0 fasthttp reports for a peer that is not on TCP names no
+// client address, and that UseRemoteIP reads a UDP peer's own address.
+func Test_IPFilter_PeerNotOnTCP(t *testing.T) {
+	t.Parallel()
+	udp := &net.UDPAddr{IP: net.ParseIP("198.51.100.1"), Port: 1234}
+	deny := []string{"192.0.2.0/24"}
+	for _, tc := range []struct {
+		peer   net.Addr
+		name   string
+		config Config
+		want   int
+	}{
+		{name: "UDP peer", peer: udp, config: Config{DeniedIPs: deny}, want: fiber.StatusForbidden},
+		{name: "pipe peer", peer: pipeAddr{}, config: Config{DeniedIPs: deny}, want: fiber.StatusForbidden},
+		{name: "pipe peer, allow list naming 0.0.0.0", peer: pipeAddr{}, config: Config{AllowedIPs: []string{"0.0.0.0"}}, want: fiber.StatusForbidden},
+		{name: "pipe peer, AllowUnixSocket", peer: pipeAddr{}, config: Config{DeniedIPs: deny, AllowUnixSocket: true}, want: fiber.StatusForbidden},
+		{name: "remote pipe peer", peer: pipeAddr{}, config: Config{UseRemoteIP: true, DeniedIPs: deny}, want: fiber.StatusForbidden},
+		{name: "remote UDP peer denied", peer: udp, config: Config{UseRemoteIP: true, DeniedIPs: []string{"198.51.100.0/24"}}, want: fiber.StatusForbidden},
+		{name: "remote UDP peer allowed", peer: udp, config: Config{UseRemoteIP: true, AllowedIPs: []string{"198.51.100.0/24"}}, want: fiber.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, tc.want, serve(t, newApp(New(tc.config)), tc.peer))
+		})
+	}
+}
+
+// Test_IPFilter_WhyNoClient pins the cause the warning names for a request without a client address.
+func Test_IPFilter_WhyNoClient(t *testing.T) {
+	t.Parallel()
+	socket := &net.UnixAddr{Name: "/run/app.sock", Net: "unix"}
+	for _, tc := range []struct {
+		appConfig fiber.Config
+		peer      net.Addr
+		want      error
+		name      string
+		header    []string
+		remote    bool
+	}{
+		{name: "Unix socket", peer: socket, want: errUnixSocket},
+		{name: "Unix socket, UseRemoteIP", peer: socket, remote: true, want: errUnixSocketPeer},
+		{name: "pipe peer", peer: pipeAddr{}, want: errNotOnTCP},
+		{name: "UDP peer", peer: &net.UDPAddr{IP: net.ParseIP("198.51.100.1")}, want: errNotOnTCP},
+		{name: "pipe peer, UseRemoteIP", peer: pipeAddr{}, remote: true, want: errNoPeerIP},
+		{name: "TCP peer without an IP", peer: &net.TCPAddr{}, want: errNoPeerIP},
+		{name: "TCP peer without an IP, UseRemoteIP", peer: &net.TCPAddr{}, remote: true, want: errNoPeerIP},
+		{name: "trusted proxy sent no header", peer: &net.TCPAddr{IP: net.IPv4zero}, appConfig: rawChain, want: errEmptyIP},
+		{name: "trusted proxy sent IP:port", peer: &net.TCPAddr{IP: net.IPv4zero}, appConfig: behindProxy, header: []string{fiber.HeaderXForwardedFor, "203.0.113.9:51234"}, want: errFellBack},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fctx := &fasthttp.RequestCtx{}
+			fctx.Init(&fasthttp.Request{}, tc.peer, nil)
+			for name, value := range apptest.Pairs(tc.header) {
+				fctx.Request.Header.Set(name, value)
+			}
+			c := apptest.CtxFor(t, fiber.New(tc.appConfig), fctx)
+			find := clientIPAddr
+			if tc.remote {
+				find = remoteAddr
+			}
+			_, err := find(c)
+			require.ErrorIs(t, err, tc.want)
+		})
+	}
+}
+
 func Test_IPFilter_UnixSocket(t *testing.T) {
 	t.Parallel()
 	socket := &net.UnixAddr{Name: "/run/app.sock", Net: "unix"}
@@ -197,6 +279,8 @@ func Test_IPFilter_UnixSocket(t *testing.T) {
 	validatedSocket := trustSocket
 	validatedSocket.EnableIPValidation = true
 	trustSocketChain := fiber.Config{TrustProxy: true, ProxyHeader: fiber.HeaderXForwardedFor, TrustProxyConfig: fiber.TrustProxyConfig{UnixSocket: true}}
+	asSent, validatedAsSent := trustSocket, validatedSocket
+	asSent.DisableHeaderNormalizing, validatedAsSent.DisableHeaderNormalizing = true, true
 	deny := []string{"192.0.2.0/24"}
 	allow := []string{"10.0.0.0/8"}
 	for _, tc := range []struct {
@@ -224,6 +308,12 @@ func Test_IPFilter_UnixSocket(t *testing.T) {
 		{name: "validated socket header names 0.0.0.0", appConfig: validatedSocket, config: Config{AllowedIPs: allow, AllowUnixSocket: true}, header: []string{"X-Real-IP", "0.0.0.0"}, want: fiber.StatusForbidden},
 		{name: "validated socket names no client", appConfig: validatedSocket, config: Config{AllowedIPs: allow, AllowUnixSocket: true}, want: fiber.StatusOK},
 		{name: "validated socket header blank", appConfig: validatedSocket, config: Config{AllowedIPs: allow, AllowUnixSocket: true}, header: []string{"X-Real-IP", " , "}, want: fiber.StatusOK},
+		// c.IP() reads the ProxyHeader whatever the case of its name, which DisableHeaderNormalizing keeps as sent.
+		{name: "lower-case header names an allowed client", appConfig: asSent, config: Config{AllowedIPs: allow, AllowUnixSocket: true}, header: []string{"x-real-ip", "10.1.2.3"}, want: fiber.StatusOK},
+		{name: "lower-case header names 0.0.0.0", appConfig: asSent, config: Config{AllowedIPs: allow, AllowUnixSocket: true}, header: []string{"x-real-ip", "0.0.0.0"}, want: fiber.StatusForbidden},
+		{name: "lower-case validated header names no address", appConfig: validatedAsSent, config: Config{AllowedIPs: allow, AllowUnixSocket: true}, header: []string{"x-real-ip", "junk"}, want: fiber.StatusForbidden},
+		{name: "lower-case validated header names 0.0.0.0", appConfig: validatedAsSent, config: Config{AllowedIPs: allow, AllowUnixSocket: true}, header: []string{"x-real-ip", "0.0.0.0"}, want: fiber.StatusForbidden},
+		{name: "names kept as sent, no header", appConfig: validatedAsSent, config: Config{AllowedIPs: allow, AllowUnixSocket: true}, want: fiber.StatusOK},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

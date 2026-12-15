@@ -3,6 +3,7 @@ package ipfilter
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"sync/atomic"
 
@@ -18,12 +19,18 @@ import (
 var (
 	errUnixSocket = errors.New("the request came over a Unix socket and names no client address; " +
 		"set ProxyHeader and trust the socket with TrustProxyConfig.UnixSocket, or admit such requests with AllowUnixSocket")
+	errUnixSocketPeer = errors.New("UseRemoteIP judges the peer, and a peer on a Unix socket has no address; " +
+		"admit such requests with AllowUnixSocket")
 	errNotOneIP = errors.New("c.IP() is not one IP address; " +
 		"when ProxyHeader is a chain such as X-Forwarded-For, set EnableIPValidation so that c.IP() is the client")
 	errEmptyIP    = errors.New("c.IP() is empty: the trusted proxy sent no ProxyHeader")
-	errHeaderNoIP = errors.New("the ProxyHeader on a Unix socket holds 0.0.0.0 or no valid IP address")
-	errZonedIP    = errors.New("c.IP() carries an IPv6 zone, which names no client")
-	errNoPeerIP   = errors.New("the peer has no IP address")
+	errHeaderNoIP = errors.New("the ProxyHeader holds 0.0.0.0 or no valid IP address, and the peer, which is not on TCP, has none")
+	errFellBack   = errors.New("the trusted proxy's ProxyHeader ends in an entry that is not an IP address, such as IP:port, " +
+		"so c.IP() fell back to the proxy itself; have the proxy send the bare client address")
+	errZonedIP  = errors.New("c.IP() carries an IPv6 zone, which names no client")
+	errNotOnTCP = errors.New("the peer is not on TCP, so c.IP() is the 0.0.0.0 fasthttp reports for it; " +
+		"with UseRemoteIP, a UDP peer's own address is judged")
+	errNoPeerIP = errors.New("the peer has no IP address: it is on no IP transport, or its address is empty")
 )
 
 // New creates a middleware that admits or refuses a request by its client address:
@@ -95,16 +102,26 @@ func parseEntries(field string, entries []string) iprange.Set {
 // namesNoClient reports whether a request on a Unix socket names no client address:
 // the socket peer has none, or a trusted proxy on the socket sent no ProxyHeader.
 func namesNoClient(c fiber.Ctx, err error) bool {
-	return errors.Is(err, errUnixSocket) || (errors.Is(err, errEmptyIP) && c.IsFromUnixSocket())
+	return errors.Is(err, errUnixSocket) || errors.Is(err, errUnixSocketPeer) ||
+		(errors.Is(err, errEmptyIP) && c.IsFromUnixSocket())
 }
 
 // remoteAddr returns the address of the peer that opened the connection, read as
-// IPv4 when it is IPv4-mapped, or why the request has none.
+// IPv4 when it is IPv4-mapped, or why the request has none. It reads the address
+// from the peer itself: fasthttp's RemoteIP reports any peer not on TCP as 0.0.0.0.
 func remoteAddr(c fiber.Ctx) (netip.Addr, error) {
-	if c.IsFromUnixSocket() {
-		return netip.Addr{}, errUnixSocket
+	var ip net.IP
+	switch peer := c.RequestCtx().RemoteAddr().(type) {
+	case *net.TCPAddr:
+		ip = peer.IP
+	case *net.UDPAddr:
+		ip = peer.IP
+	case *net.UnixAddr:
+		return netip.Addr{}, errUnixSocketPeer
+	default:
+		return netip.Addr{}, errNoPeerIP
 	}
-	addr, ok := netip.AddrFromSlice(c.RequestCtx().RemoteIP())
+	addr, ok := netip.AddrFromSlice(ip)
 	if !ok {
 		return netip.Addr{}, errNoPeerIP
 	}
@@ -118,39 +135,77 @@ func clientIPAddr(c fiber.Ctx) (netip.Addr, error) {
 	addr, ok := utils.ParseIPv4(ip)
 	if !ok {
 		if addr, ok = utils.ParseIPv6(ip); !ok {
-			if ip == "" {
+			switch {
+			case ip != "":
+				return netip.Addr{}, errNotOneIP
+			case proxyHeader(c) != "":
 				return netip.Addr{}, errEmptyIP
+			default:
+				// c.IP() is the peer's, and its address is empty.
+				return netip.Addr{}, errNoPeerIP
 			}
-			return netip.Addr{}, errNotOneIP
 		}
 		if addr.Zone() != "" {
 			return netip.Addr{}, errZonedIP
 		}
 		addr = addr.Unmap()
 	}
-	// fasthttp reports a peer that is not on TCP, a Unix socket, as 0.0.0.0. An
-	// unspecified c.IP() on a socket whose trusted proxy sent a ProxyHeader came from
-	// that header, written as 0.0.0.0 or holding no valid address (EnableIPValidation
-	// then falls back to the peer): the client may have written it, so it names no
-	// address rather than no client.
-	if addr.IsUnspecified() && c.IsFromUnixSocket() {
-		if proxyHeaderSent(c) {
+	if _, onTCP := c.RequestCtx().RemoteAddr().(*net.TCPAddr); !onTCP {
+		// fasthttp reports a peer that is not on TCP, such as a Unix socket, as
+		// 0.0.0.0. An unspecified c.IP() came from that placeholder, or from a trusted
+		// proxy's ProxyHeader, written as 0.0.0.0 or holding no valid address
+		// (EnableIPValidation then falls back to the peer): the client may have written
+		// such a header, so it names no address rather than no client.
+		if !addr.IsUnspecified() {
+			return addr, nil
+		}
+		if _, sent := lastProxyHeaderElement(c); sent {
 			return netip.Addr{}, errHeaderNoIP
 		}
-		return netip.Addr{}, errUnixSocket
+		if c.IsFromUnixSocket() {
+			return netip.Addr{}, errUnixSocket
+		}
+		return netip.Addr{}, errNotOnTCP
+	}
+	// With EnableIPValidation, an entry that is not an IP address ends the walk of the
+	// ProxyHeader, and c.IP() falls back to the peer, the trusted proxy itself, when the
+	// last entry is one: the header names no client, and the client may have written
+	// it. A proxy that sent no ProxyHeader is judged, as for a request it makes itself.
+	if peer, ok := netip.AddrFromSlice(c.RequestCtx().RemoteIP()); ok && peer.Unmap() == addr {
+		if last, sent := lastProxyHeaderElement(c); sent && !utils.IsIPv4(last) && !utils.IsIPv6(last) {
+			return netip.Addr{}, errFellBack
+		}
 	}
 	return addr, nil
 }
 
-// proxyHeaderSent reports whether c.IP() read the app's ProxyHeader and the request
-// carries an element of it.
-func proxyHeaderSent(c fiber.Ctx) bool {
-	header := c.App().Config().ProxyHeader
-	if header == "" || !c.IsProxyTrusted() {
-		return false
+// proxyHeader returns the name of the header c.IP() reads the client from, or "" when
+// it reads the peer: c.IP() reads the app's ProxyHeader for a request from a trusted
+// proxy only.
+func proxyHeader(c fiber.Ctx) string {
+	if !c.IsProxyTrusted() {
+		return ""
 	}
-	for range headerlist.AllLines(c.Request().Header.PeekAll(header)) {
-		return true
+	return c.App().Config().ProxyHeader
+}
+
+// lastProxyHeaderElement returns the last element of the ProxyHeader c.IP() read, and
+// whether the request carries one. A line is matched by its name case-insensitively,
+// as c.IP() matches it: under DisableHeaderNormalizing a name keeps the case it was
+// sent in, which PeekAll, comparing names byte for byte there, would miss.
+func lastProxyHeaderElement(c fiber.Ctx) (string, bool) {
+	header := proxyHeader(c)
+	if header == "" {
+		return "", false
 	}
-	return false
+	last, sent := "", false
+	for name, value := range c.Request().Header.All() {
+		if !utils.EqualFold(utils.UnsafeString(name), header) {
+			continue
+		}
+		for element := range headerlist.All(utils.UnsafeString(value)) {
+			last, sent = element, true
+		}
+	}
+	return last, sent
 }

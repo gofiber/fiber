@@ -54,6 +54,8 @@ type Config struct {
 
 	// UseRemoteIP judges the address of the peer that opened the connection instead
 	// of c.IP(), so the ProxyHeader is ignored. Behind a proxy that peer is the proxy.
+	// A peer on a Unix socket has no address, so only AllowUnixSocket admits it, and
+	// a peer on any other transport but TCP or UDP is refused.
 	//
 	// Optional. Default: false
 	UseRemoteIP bool
