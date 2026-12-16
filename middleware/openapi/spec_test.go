@@ -1510,10 +1510,12 @@ func Test_OpenAPI_FirstDefaultParameterWins(t *testing.T) {
 	}, Config{Defaults: []Defaults{
 		{PathPrefix: "/api", Parameters: []RouteParameter{tenant(true, "first")}},
 		{PathPrefix: "/", Parameters: []RouteParameter{tenant(false, "second"), {Name: "X-Extra", In: ParamInHeader}}},
+		{PathPrefix: "/", Parameters: []RouteParameter{{Name: "x-tenant", In: ParamInHeader, Description: "third"}}},
 	}})
 	params := chainParams(t, modelOperation(t, spec, "/api/x", "get"))
 	require.Equal(t, "first", params["header:X-Tenant"]["description"])
 	require.Equal(t, true, params["header:X-Tenant"]["required"])
+	require.NotContains(t, params, "header:x-tenant", "a header counts as set in any case")
 	require.Contains(t, params, "header:X-Extra")
 	require.Equal(t, "own", chainParams(t, modelOperation(t, spec, "/api/own", "get"))["header:X-Tenant"]["description"])
 }
@@ -1638,4 +1640,34 @@ func Test_OpenAPI_ConfiguredSuccessResponseReplacesTheSyntheticOne(t *testing.T)
 	require.Equal(t, "The pets", ok["description"])
 	require.Equal(t, componentRef("negotiatedPet"), contentSchema(t, ok))
 	require.Equal(t, "OK", rfResp(t, spec, "/e", "get", "200")["description"], "configuration with only other statuses keeps it")
+}
+
+func Test_OpenAPI_DefaultsBadRequest(t *testing.T) {
+	t.Parallel()
+	handler := func(_ fiber.Ctx, _ *userRequest) (*Empty, error) { return &Empty{}, nil }
+	typed := func(opts ...TypedOption) func(app *fiber.App) {
+		return func(app *fiber.App) { Typed(app, fiber.MethodPost, "/api/o/:id", handler, opts...) }
+	}
+	cfg := Config{Defaults: []Defaults{{
+		PathPrefix: "/api", Responses: map[int]RouteResponse{fiber.StatusBadRequest: {Description: "Invalid input"}},
+	}}}
+	for _, tc := range []struct {
+		validator fiber.StructValidator
+		register  func(app *fiber.App)
+		name      string
+		want      string
+	}{
+		{name: "wins over a typed route's", register: typed(), want: "Invalid input"},
+		// The 400 of a validator and of a strict route won before a typed route documented that of a failed bind,
+		// and still do.
+		{name: "loses to a validator's", register: typed(), validator: stubValidator{}, want: "Bad Request"},
+		{name: "loses to a strict route's", register: typed(WithStrictBody()), want: "Bad Request"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New(fiber.Config{StructValidator: tc.validator})
+			tc.register(app)
+			require.Equal(t, tc.want, rfResp(t, modelSpec(t, app, cfg), "/api/o/{id}", "post", "400")["description"])
+		})
+	}
 }

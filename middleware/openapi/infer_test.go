@@ -63,6 +63,7 @@ func Test_OpenAPI_HandlerSummaries(t *testing.T) {
 		{name: "named function", register: func(app *fiber.App) { app.Get("/users", listUsers) }, path: "/users", want: "List users"},
 		{name: "method value", register: func(app *fiber.App) { app.Get("/users/:id", (&userService{}).GetUserByID) }, path: "/users/{id}", want: "Get user by ID"},
 		{name: "last handler names the operation", register: func(app *fiber.App) { app.Get("/users", passThrough, listUsers) }, path: "/users", want: "List users"},
+		{name: "the handler Typed was given", register: func(app *fiber.App) { Typed(app, fiber.MethodGet, "/echo", echoStrict) }, path: "/echo", want: "Echo strict"},
 		{name: "closure falls back to method and path", path: "/users", want: "GET /users", register: func(app *fiber.App) {
 			app.Get("/users", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
 		}},

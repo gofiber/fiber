@@ -1,6 +1,7 @@
 package openapi
 
 import (
+	"cmp"
 	"encoding/json"
 	"encoding/xml"
 	"mime/multipart"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/stretchr/testify/require"
 )
 
@@ -1367,4 +1369,175 @@ func Test_DefaultType_ListThatMarshalsItself(t *testing.T) {
 	typ, ok := defaultSchemaType(map[string]any{"enum": []int{1, 2}}, "string")
 	require.True(t, ok)
 	require.Equal(t, "integer", typ)
+}
+
+type hiddenTenant struct {
+	Tenant string `json:"tenant" header:"X-Tenant" validate:"required" openapi:"-"`
+	Name   string `json:"name" validate:"required"`
+}
+
+func Test_OpenAPI_HiddenFieldLeavesEveryDocument(t *testing.T) {
+	t.Parallel()
+	spec := rfSpec(t, func(app *fiber.App) {
+		Doc(app.Post("/accepts", listUsers)).Accepts(hiddenTenant{}).Returns(fiber.StatusOK, hiddenTenant{})
+		Doc(app.Get("/params", listUsers)).Params(ParamInHeader, hiddenTenant{})
+	})
+	schema := requireMap(t, modelSchemas(t, spec)["hiddenTenant"])
+	require.NotContains(t, requireMap(t, schema["properties"]), "tenant")
+	require.Equal(t, []any{"name"}, schema["required"])
+	require.NotContains(t, chainParams(t, modelOperation(t, spec, "/params", "get")), "header:X-Tenant")
+}
+
+type shadowedRole struct {
+	Role int `json:"role" query:"role"`
+}
+
+type hiddenSecret struct {
+	Value string `json:"value"`
+}
+
+// hiddenRole hides a role that shadows the one of the struct it embeds: encoding/json and the query binder fill
+// the hidden field alone, so no document names role, typed after the shadowed field.
+type hiddenRole struct {
+	Role   string       `json:"role" query:"role" openapi:"-"`
+	Secret hiddenSecret `json:"secret" openapi:"-"`
+	Name   string       `json:"name" query:"name"`
+	shadowedRole
+}
+
+type secretToken struct {
+	Token string `json:"token" query:"token"`
+}
+
+type deepToken struct {
+	Token int `json:"token" query:"token"`
+}
+
+type tokenWrap struct {
+	deepToken
+}
+
+// hiddenTokenEmbed hides an embedded struct whose token shadows the token embedded a level deeper.
+type hiddenTokenEmbed struct {
+	secretToken `openapi:"-"`
+	Name        string `json:"name" query:"name"`
+	tokenWrap
+}
+
+func Test_OpenAPI_HiddenFieldShadowsDeeperFieldsOfItsName(t *testing.T) {
+	t.Parallel()
+	spec := rfSpec(t, func(app *fiber.App) {
+		Doc(app.Post("/role", listUsers)).Accepts(hiddenRole{}).Returns(fiber.StatusOK, hiddenRole{})
+		Doc(app.Post("/token", listUsers)).Accepts(hiddenTokenEmbed{})
+		Doc(app.Get("/role", listUsers)).Params(ParamInQuery, hiddenRole{})
+		Doc(app.Get("/token", listUsers)).Params(ParamInQuery, hiddenTokenEmbed{})
+	})
+	schemas := modelSchemas(t, spec)
+	require.NotContains(t, schemas, "hiddenSecret", "the type of a hidden field gets no component")
+	for model, name := range map[string]string{"hiddenRole": "role", "hiddenTokenEmbed": "token"} {
+		schema := requireMap(t, schemas[model])
+		require.NotContains(t, requireMap(t, schema["properties"]), name, model)
+		require.Equal(t, []any{"name"}, schema["required"], model)
+	}
+	for path, name := range map[string]string{"/role": "query:role", "/token": "query:token"} {
+		params := chainParams(t, modelOperation(t, spec, path, "get"))
+		require.NotContains(t, params, name, path)
+		require.Contains(t, params, "query:name", path)
+	}
+}
+
+// hiddenRoleUnbound and the three types after it hide a field ahead of the role of shadowedRole. For a key, the query
+// binder fills the shallowest field the key names, by its tag name, else its Go name, in any case, and it sees no
+// field tagged "-".
+type hiddenRoleUnbound struct {
+	Role string `query:"-" openapi:"-"`
+	shadowedRole
+}
+
+type hiddenRoleRenamed struct {
+	Role string `query:"r" openapi:"-"`
+	shadowedRole
+}
+
+type hiddenRoleKey struct {
+	X string `query:"role" openapi:"-"`
+	shadowedRole
+}
+
+type hiddenRoleUntagged struct {
+	Role string `openapi:"-"`
+	shadowedRole
+}
+
+// roleThenHidden and hiddenThenRole have two fields of the key role, of which the binder fills the first.
+type roleThenHidden struct {
+	Role int `query:"role"`
+	X    int `query:"role" openapi:"-"`
+}
+
+type hiddenThenRole struct {
+	X    int `query:"role" openapi:"-"`
+	Role int `query:"role"`
+}
+
+// hiddenSliceArrayRole and hiddenStringMapRole hide a field of the key role ahead of shadowedRole: a slice of arrays
+// and a map with string keys, which the binder keeps, so the field takes the key.
+type hiddenSliceArrayRole struct {
+	X [][2]int `query:"role" openapi:"-"`
+	shadowedRole
+}
+
+type hiddenStringMapRole struct {
+	X map[string]int `query:"role" openapi:"-"`
+	shadowedRole
+}
+
+// cookieRoles hides the cookie Role, which the cookie binder tells apart from role: it matches a tagged name as written.
+type cookieRoles struct {
+	Upper int `cookie:"Role" openapi:"-"`
+	Lower int `cookie:"role"`
+}
+
+func Test_OpenAPI_HiddenParameterShadowsTheKeyTheBinderFills(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		model      any
+		name       string
+		in         ParamLocation // ParamInQuery when empty
+		role       []int         // the index of the role that is not hidden
+		documented bool
+		bindFails  bool
+	}{
+		{name: "a field the binder does not see", model: hiddenRoleUnbound{}, role: []int{1, 0}, documented: true},
+		{name: "a field of another name", model: hiddenRoleRenamed{}, role: []int{1, 0}, documented: true},
+		{name: "a field the key names by its tag", model: hiddenRoleKey{}, role: []int{1, 0}},
+		{name: "a field the key names by its Go name", model: hiddenRoleUntagged{}, role: []int{1, 0}},
+		{name: "a later field of the key in one struct", model: roleThenHidden{}, role: []int{0}, documented: true},
+		{name: "an earlier field of the key in one struct", model: hiddenThenRole{}, role: []int{1}},
+		{name: "a cookie of another case", model: cookieRoles{}, in: ParamInCookie, role: []int{1}, documented: true},
+		// The binder keeps the field, fails to convert its elements and fills no role.
+		{name: "a slice of arrays", model: hiddenSliceArrayRole{}, role: []int{1, 0}, bindFails: true},
+		{name: "a map with string keys", model: hiddenStringMapRole{}, role: []int{1, 0}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			in := cmp.Or(tc.in, ParamInQuery)
+			app := fiber.New()
+			Doc(app.Get("/x", listUsers)).Params(in, tc.model)
+			_, documented := chainParams(t, modelOperation(t, modelSpec(t, app), "/x", "get"))[string(in)+":role"]
+			require.Equal(t, tc.documented, documented, "role documented")
+			v := reflect.New(reflect.TypeOf(tc.model))
+			c := apptest.Ctx(t, app)
+			var err error
+			if in == ParamInCookie {
+				c.Request().Header.SetCookie("role", "7")
+				err = c.Bind().Cookie(v.Interface())
+			} else {
+				c.Request().URI().SetQueryString("role=7")
+				err = c.Bind().Query(v.Interface())
+			}
+			require.Equal(t, tc.bindFails, err != nil, "bind error: %v", err)
+			require.Equal(t, tc.documented, v.Elem().FieldByIndex(tc.role).Int() == 7, "filled by the binder")
+		})
+	}
 }

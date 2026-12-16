@@ -839,7 +839,7 @@ func Test_OpenAPI_TypedWithErrors(t *testing.T) {
 	Typed(app, fiber.MethodGet, "/users/:id", func(_ fiber.Ctx, _ *searchRequest) (*userResponse, error) { return nil, errUserNotFound },
 		WithErrors(fiber.StatusForbidden), WithErrorsFrom(errUserNotFound, stockError{}))
 	responses := chainResponses(t, modelOperation(t, modelSpec(t, app), "/users/{id}", "get"))
-	require.ElementsMatch(t, []string{"200", "403", "404", "409", "410"}, rfKeys(responses))
+	require.ElementsMatch(t, []string{"200", "400", "403", "404", "409", "410"}, rfKeys(responses), "400: the query it binds")
 	require.Equal(t, "No user has this ID", requireMap(t, responses["404"])["description"])
 	for _, route := range app.GetRoutes() {
 		if route.Method == fiber.MethodGet && route.Path == "/users/:id" {

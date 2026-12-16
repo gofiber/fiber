@@ -518,6 +518,85 @@ func Test_OpenAPI_TypedStrictDocumentsTheBadRequest(t *testing.T) {
 	require.Equal(t, componentRef("userRequest_request_strict"), contentSchema(t, requireMap(t, post["requestBody"])))
 }
 
+// requiredTenant is bound from a header the binder requires, and from nothing else.
+type requiredTenant struct {
+	Tenant string `header:"X-Tenant,required"`
+}
+
+// optionalTenant is bound from a header that may be absent, and from nothing else.
+type optionalTenant struct {
+	Tenant string `header:"X-Tenant"`
+}
+
+// Test_OpenAPI_TypedDocumentsTheBadRequestOfItsBinding checks that a typed route documents the 400 it answers to a
+// request that does not bind, without a StructValidator, and only when it binds something.
+func Test_OpenAPI_TypedDocumentsTheBadRequestOfItsBinding(t *testing.T) {
+	t.Parallel()
+	register := func(app *fiber.App) {
+		tenant := func(_ fiber.Ctx, _ *requiredTenant) (*Empty, error) { return &Empty{}, nil }
+		Typed(app, fiber.MethodPost, "/tenants", tenant)
+		Typed(app, fiber.MethodPost, "/declared", tenant).Response(fiber.StatusBadRequest, "Unknown tenant")
+		Typed(app, fiber.MethodGet, "/optional", func(_ fiber.Ctx, _ *optionalTenant) (*Empty, error) { return &Empty{}, nil })
+		Typed(app, fiber.MethodGet, "/search", func(_ fiber.Ctx, _ *searchRequest) (*Empty, error) { return &Empty{}, nil })
+		address := func(_ fiber.Ctx, _ *modelAddress) (*Empty, error) { return &Empty{}, nil }
+		Typed(app, fiber.MethodPost, "/addresses", address)
+		Typed(app, fiber.MethodGet, "/addresses", address)
+		Typed(app, fiber.MethodPost, "/ping", func(_ fiber.Ctx, _ *Empty) (*Empty, error) { return &Empty{}, nil })
+		events := map[string]any{"status": orderStatus{}}
+		TypedSSE(app, "/orders/:id/events", events, func(_ fiber.Ctx, _ *orderRef, _ *SSESender) error { return nil })
+	}
+	for _, tc := range []struct {
+		req                      *http.Request // a request the route answers with 400, or nil
+		name, path, method, want string        // want is the description of the documented 400, "" for none
+		cfg                      Config
+	}{
+		{
+			name: "a header the binder requires", path: "/tenants", method: "post", want: "Bad Request",
+			req: apptest.Req(fiber.MethodPost, "/tenants"),
+		},
+		{
+			// A plain string header still binds through the decoder, which refuses a key too deep to decode.
+			name: "an optional header", path: "/optional", method: "get", want: "Bad Request",
+			req: apptest.Req(fiber.MethodGet, "/optional", apptest.WithHeader(strings.Repeat("a.", 64)+"a", "x")),
+		},
+		{
+			name: "a query parameter", path: "/search", method: "get", want: "Bad Request",
+			req: apptest.Req(fiber.MethodGet, "/search?q[=1"),
+		},
+		{
+			name: "a JSON body", path: "/addresses", method: "post", want: "Bad Request",
+			req: rfJSONPost("/addresses", `{"city":`),
+		},
+		{
+			name: "the parameters of an event stream", path: "/orders/{id}/events", method: "get", want: "Bad Request",
+			req: apptest.Req(fiber.MethodGet, "/orders/x/events"),
+		},
+		{
+			name: "validation responses disabled", path: "/tenants", method: "post", want: "Bad Request",
+			cfg: Config{DisableValidationResponses: true},
+		},
+		{name: "a 400 the route declares", path: "/declared", method: "post", want: "Unknown tenant"},
+		{name: "nothing to bind", path: "/ping", method: "post"},
+		{name: "a body a GET does not bind", path: "/addresses", method: "get"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			register(app)
+			responses := chainResponses(t, modelOperation(t, modelSpec(t, app, tc.cfg), tc.path, tc.method))
+			if tc.want == "" {
+				require.NotContains(t, responses, "400")
+				return
+			}
+			require.Contains(t, responses, "400")
+			require.Equal(t, tc.want, requireMap(t, responses["400"])["description"])
+			if tc.req != nil {
+				apptest.Expect(t, app, tc.req, fiber.StatusBadRequest)
+			}
+		})
+	}
+}
+
 // upserted picks 201 for a created user and the default status for an existing one.
 type upserted struct {
 	Name    string `json:"name"`
@@ -1347,4 +1426,43 @@ func Test_OpenAPI_TypedReadsTheBodyAsTheBinder(t *testing.T) {
 		return &userResponse{Echo: strconv.FormatBool(c.Bind().ValidationSkipped())}, nil
 	})
 	require.JSONEq(t, `{"echo":"true"}`, apptest.Body(t, apptest.Expect(t, app, rfJSONPost("/skipping/", `{"name":"a"}`), fiber.StatusOK)))
+}
+
+func Test_OpenAPI_TypedHiddenFieldIsStillBound(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	Typed(app, fiber.MethodPost, "/t", func(_ fiber.Ctx, req *hiddenTenant) (*hiddenTenant, error) { return req, nil })
+	require.NotContains(t, chainParams(t, modelOperation(t, modelSpec(t, app), "/t", "post")), "header:X-Tenant")
+	req := rfJSONPost("/t", `{"name":"a"}`)
+	req.Header.Set("X-Tenant", "acme")
+	require.JSONEq(t, `{"tenant":"acme","name":"a"}`, apptest.Body(t, apptest.Expect(t, app, req, fiber.StatusOK)))
+}
+
+// HiddenScope is embedded under openapi:"-" by hiddenScopeRequest: the binders fill its field, and no document
+// names it.
+type HiddenScope struct {
+	Secret string `query:"secret_inner_q" validate:"required"`
+}
+
+type hiddenScopeRequest struct {
+	HiddenScope `openapi:"-"`
+	Name        string `query:"name"`
+}
+
+func Test_OpenAPI_HiddenEmbedLeavesEveryParameterList(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	Doc(app.Get("/params", listUsers)).Params(ParamInQuery, hiddenScopeRequest{})
+	Typed(app, fiber.MethodGet, "/typed", func(_ fiber.Ctx, req *hiddenScopeRequest) (*userResponse, error) {
+		return &userResponse{Echo: req.Secret + "," + req.Name}, nil
+	}, WithStrict())
+	app.Use(New())
+	// Still bound, and accepted by a strict route, which takes the query names it allows from what it binds.
+	apptest.ExpectBody(t, app, "/typed?secret_inner_q=s&name=n", fiber.StatusOK, `{"echo":"s,n"}`)
+	spec := mountedSpec(t, app)
+	for _, path := range []string{"/params", "/typed"} {
+		params := chainParams(t, modelOperation(t, spec, path, "get"))
+		require.NotContains(t, params, "query:secret_inner_q", path)
+		require.Contains(t, params, "query:name", path)
+	}
 }

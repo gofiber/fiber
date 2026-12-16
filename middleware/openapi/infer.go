@@ -1,6 +1,8 @@
 package openapi
 
 import (
+	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"unicode"
@@ -69,6 +71,28 @@ func lastHandlerName(handlers []fiber.Handler) string {
 		return ""
 	}
 	return funcName(handlers[len(handlers)-1])
+}
+
+// funcName is the runtime name of a function value, or "" for nil.
+func funcName(fn any) string {
+	v := reflect.ValueOf(fn)
+	if !v.IsValid() || v.Kind() != reflect.Func || v.IsNil() {
+		return ""
+	}
+	f := runtime.FuncForPC(v.Pointer())
+	if f == nil {
+		return ""
+	}
+	return f.Name()
+}
+
+// routeHandlerName is the runtime name of the handler a route is documented from: the one Typed was given, or the
+// route's last handler.
+func routeHandlerName(r *fiber.Route, doc *Operation) string {
+	if doc.handlerName != "" {
+		return doc.handlerName
+	}
+	return lastHandlerName(r.InnerHandlers())
 }
 
 // stripTypeArguments removes bracketed type-argument lists from a runtime function name.
@@ -287,7 +311,6 @@ func resolveRoute(r *fiber.Route, covering []coveringMiddleware, policy *routePo
 	// A private copy: what the generator derives from it must not reach the Operation every route copy shares.
 	doc := cloneOperation(r.Annotation(operationAnnotation{}))
 	handler := routeHandlerName(r, doc)
-	applyHandlerDoc(doc, handler)
 	facts := routeFacts{
 		doc:         doc,
 		summary:     doc.Summary,
@@ -367,13 +390,14 @@ func applyDefaults(facts *routeFacts, r *fiber.Route, policy *routePolicy) {
 	}
 }
 
-// appendDefaultParams appends the parameters of a Defaults entry to params, except one whose location and name a
-// previous entry, params[:earlier], already sets. Within one entry a later parameter still replaces an earlier one.
+// appendDefaultParams appends the parameters of a Defaults entry to params, except one whose location and name, by
+// parameterIdentity, a previous entry, params[:earlier], already sets. Within one entry a later parameter still
+// replaces an earlier one.
 func appendDefaultParams(params, entry []RouteParameter, earlier int) []RouteParameter {
 	for i := range entry {
-		key := parameterKey{effectiveLocation(entry[i].In), entry[i].Name}
+		key := parameterIdentity(effectiveLocation(entry[i].In), entry[i].Name)
 		if !slices.ContainsFunc(params[:earlier], func(p RouteParameter) bool {
-			return parameterKey{effectiveLocation(p.In), p.Name} == key
+			return parameterIdentity(effectiveLocation(p.In), p.Name) == key
 		}) {
 			params = append(params, entry[i])
 		}
