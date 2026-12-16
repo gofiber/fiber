@@ -128,25 +128,18 @@ func namesNoClient(c fiber.Ctx, why cause) bool {
 }
 
 // remoteAddr returns the address of the peer that opened the connection, read as
-// IPv4 when it is IPv4-mapped, or why the request has none. It reads the address
-// from the peer itself: fasthttp's RemoteIP reports any peer not on TCP as 0.0.0.0.
+// IPv4 when it is IPv4-mapped, or why the request has none. It reads the peer as
+// core does: fasthttp's RemoteIP reports any peer not on TCP as 0.0.0.0.
 func remoteAddr(c fiber.Ctx) (netip.Addr, cause) {
-	var ip net.IP
-	switch peer := c.RequestCtx().RemoteAddr().(type) {
-	case *net.TCPAddr:
-		ip = peer.IP
-	case *net.UDPAddr:
-		ip = peer.IP
-	case *net.UnixAddr:
+	peer := clientip.ReadPeer(c.RequestCtx().RemoteAddr())
+	switch {
+	case peer.Addr.IsValid():
+		return peer.Addr, 0
+	case peer.Transport == clientip.OnUnixSocket:
 		return netip.Addr{}, causeUnixSocketPeer
 	default:
 		return netip.Addr{}, causeNoPeerIP
 	}
-	addr, ok := netip.AddrFromSlice(ip)
-	if !ok {
-		return netip.Addr{}, causeNoPeerIP
-	}
-	return addr.Unmap(), 0
 }
 
 // clientIPAddr returns c.IP() as an address, read as IPv4 when it is IPv4-mapped,

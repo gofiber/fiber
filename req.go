@@ -907,24 +907,22 @@ func (r *DefaultReq) IP() string {
 		return r.extractIPFromHeader(app.config.ProxyHeader)
 	}
 
-	if ip := peerIP(r.c.fasthttp); ip != nil {
-		return ip.String()
-	}
-	return ""
+	// Written out rather than through remoteIPString, which cannot inline: this is the path of every request that
+	// trusts no proxy.
+	return peerString(clientip.PeerIP(r.c.fasthttp.RemoteAddr()))
 }
 
-// peerIP returns the address of the peer the request came from. fasthttp's RemoteIP
-// reads it from a TCP peer only and reports every other peer as 0.0.0.0, so a UDP
-// peer's own address is read here too. A peer on any other transport, such as a Unix
-// socket, still has the 0.0.0.0 fasthttp reports for it.
-func peerIP(fctx *fasthttp.RequestCtx) net.IP {
-	switch peer := fctx.RemoteAddr().(type) {
-	case *net.TCPAddr:
-		return peer.IP
-	case *net.UDPAddr:
-		return peer.IP
+// peerString returns the address of the peer the request came from, as clientip.PeerIP reads it, the way c.IP()
+// answers with it: "" for a peer on TCP or UDP whose address is missing, and the 0.0.0.0 that stands for the address
+// that a peer on any other transport, such as a Unix socket, does not have. It is small enough to inline.
+func peerString(ip net.IP, transport clientip.Transport) string {
+	switch {
+	case transport != clientip.OnIP:
+		return "0.0.0.0"
+	case ip == nil:
+		return ""
 	default:
-		return net.IPv4zero
+		return ip.String()
 	}
 }
 
@@ -972,13 +970,9 @@ func (r *DefaultReq) clientIP() (string, clientip.Source) {
 	return remoteIPString(r.c.fasthttp), clientip.Peer
 }
 
-// remoteIPString returns the peer's address as peerIP reads it, or "" for a peer
-// that has none.
+// remoteIPString returns the peer's address as c.IP() answers with it; see peerString.
 func remoteIPString(fctx *fasthttp.RequestCtx) string {
-	if ip := peerIP(fctx); ip != nil {
-		return ip.String()
-	}
-	return ""
+	return peerString(clientip.PeerIP(fctx.RemoteAddr()))
 }
 
 // extractIPFromHeader returns the client IP from the given proxy header; see ipFromHeader.
@@ -1065,23 +1059,13 @@ func (r *DefaultReq) isTrustedProxyIP(ipStr string) bool {
 		// An IPv4-mapped address names an IPv4 proxy: look it up as that, as net.IP does for the peer.
 		ip = ip.Unmap()
 	}
-	return r.c.app.config.TrustProxyConfig.trusts(ip)
+	trust := r.c.app.config.TrustProxyConfig.trust()
+	return trust.TrustsAddr(ip)
 }
 
-// trusts reports whether ip is a trusted proxy's: in a range that Loopback, Private
-// or LinkLocal turns on, or among Proxies. An IPv4-mapped address is read as the IPv4
-// address it carries, by netip's range checks and by the set alike.
-func (c *TrustProxyConfig) trusts(ip netip.Addr) bool {
-	if c.Loopback && ip.IsLoopback() {
-		return true
-	}
-	if c.Private && ip.IsPrivate() {
-		return true
-	}
-	if c.LinkLocal && ip.IsLinkLocalUnicast() {
-		return true
-	}
-	return c.trusted.Contains(ip)
+// trust returns the settings as client-address resolution judges the entries of the ProxyHeader by them.
+func (c *TrustProxyConfig) trust() clientip.Trust {
+	return clientip.Trust{Proxies: &c.trusted, Loopback: c.Loopback, Private: c.Private, LinkLocal: c.LinkLocal}
 }
 
 // IPs returns a string slice of IP addresses specified in the X-Forwarded-For request header.
@@ -1891,16 +1875,13 @@ func (r *DefaultReq) IsProxyTrusted() bool {
 		return false
 	}
 
-	var ip net.IP
-	switch peer := r.c.fasthttp.RemoteAddr().(type) {
-	case *net.UnixAddr:
-		return config.TrustProxyConfig.UnixSocket
-	case *net.TCPAddr:
-		ip = peer.IP
-	case *net.UDPAddr:
-		// Trusted by its own address, as c.IP() and IsFromLocal read it, and not by
+	ip, transport := clientip.PeerIP(r.c.fasthttp.RemoteAddr())
+	switch transport {
+	case clientip.OnIP:
+		// A UDP peer is trusted by its own address, as c.IP() and IsFromLocal read it, and not by
 		// the 0.0.0.0 fasthttp's RemoteIP reports for every peer that is not on TCP.
-		ip = peer.IP
+	case clientip.OnUnixSocket:
+		return config.TrustProxyConfig.UnixSocket
 	default:
 		// Unknown address type: do not trust by default.
 		return false
@@ -1909,6 +1890,9 @@ func (r *DefaultReq) IsProxyTrusted() bool {
 		return false
 	}
 
+	// The settings clientip.Trust judges the entries of the ProxyHeader by, checked here inline: a call into it would
+	// cost this check more than the rest of it on the hot path. Test_Ctx_IsProxyTrusted and clientip's Test_Trust
+	// hold both to the same answers.
 	if (config.TrustProxyConfig.Loopback && ip.IsLoopback()) ||
 		(config.TrustProxyConfig.Private && ip.IsPrivate()) ||
 		(config.TrustProxyConfig.LinkLocal && ip.IsLinkLocalUnicast()) {
@@ -1926,7 +1910,8 @@ func (r *DefaultReq) IsProxyTrusted() bool {
 
 // IsFromLocal will return true if request came from a loopback IP.
 func (r *DefaultReq) IsFromLocal() bool {
-	if ip := peerIP(r.c.fasthttp); ip != nil {
+	// A peer without an address, on TCP or UDP or on any other transport, is not local.
+	if ip, _ := clientip.PeerIP(r.c.fasthttp.RemoteAddr()); ip != nil {
 		return ip.IsLoopback()
 	}
 	return false
@@ -1934,8 +1919,8 @@ func (r *DefaultReq) IsFromLocal() bool {
 
 // IsFromUnixSocket returns true if the request arrived over a Unix domain socket.
 func (r *DefaultReq) IsFromUnixSocket() bool {
-	_, ok := r.c.fasthttp.RemoteAddr().(*net.UnixAddr)
-	return ok
+	_, transport := clientip.PeerIP(r.c.fasthttp.RemoteAddr())
+	return transport == clientip.OnUnixSocket
 }
 
 // rawBody is getBody for a caller that takes the error of a streamed body, one past BodyLimit or one whose read
