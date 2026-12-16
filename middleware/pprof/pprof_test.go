@@ -176,6 +176,26 @@ func Test_Pprof_TrailingSlash_RedirectsWithinPrefix(t *testing.T) {
 	}
 }
 
+// Test_Pprof_Redirect_KeepsQuery keeps the profile options on the redirect to
+// the canonical path: /debug/pprof/heap/?debug=1 used to land on the heap
+// profile without the debug format the client asked for.
+func Test_Pprof_Redirect_KeepsQuery(t *testing.T) {
+	t.Parallel()
+	for _, m := range pprofTestMounts {
+		for _, tc := range []struct{ target, location string }{
+			{"/debug/pprof?debug=1", "/debug/pprof/?debug=1"},
+			{"/debug/pprof/heap/?debug=1", "/debug/pprof/heap?debug=1"},
+			{"/debug/pprof/goroutine/?debug=2&x=%2F", "/debug/pprof/goroutine?debug=2&x=%2F"},
+		} {
+			t.Run(m.name+tc.target, func(t *testing.T) {
+				t.Parallel()
+				resp := apptest.Expect(t, m.app(Config{}), m.prefix+tc.target, fiber.StatusSeeOther)
+				require.Equal(t, m.prefix+tc.location, resp.Header.Get(fiber.HeaderLocation))
+			})
+		}
+	}
+}
+
 func Test_Pprof_Next(t *testing.T) {
 	t.Parallel()
 	for _, m := range pprofTestMounts {

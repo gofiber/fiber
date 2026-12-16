@@ -15,6 +15,7 @@ import (
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/appconfig"
 	"github.com/gofiber/fiber/v3/internal/bodystream"
+	"github.com/gofiber/fiber/v3/internal/wiretarget"
 )
 
 // profileNameKey carries the name of a registered profile to pprofCustom.
@@ -113,6 +114,12 @@ func New(config ...Config) fiber.Handler {
 				path = prefix + utils.TrimRight(path, '/')
 			} else {
 				path = prefix + "/"
+			}
+
+			// The query carries the profile options (debug, seconds), so it
+			// goes on as it was received, as the redirect middleware does.
+			if query := wiretarget.QueryOf(c.Request()); len(query) > 0 {
+				path += "?" + utils.UnsafeString(query)
 			}
 
 			return c.Redirect().To(path)

@@ -50,6 +50,22 @@ func Test_Expvar_Other_Path(t *testing.T) {
 	apptest.Expect(t, expvarTestApp(), "/debug/vars/303", fiber.StatusSeeOther)
 }
 
+// Test_Expvar_Redirect_KeepsQuery keeps the r filter on the redirect to
+// /debug/vars: /debug/vars/?r=cmd used to land on the unfiltered index.
+func Test_Expvar_Redirect_KeepsQuery(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ target, location string }{
+		{"/debug/vars/?r=cmd", "/debug/vars?r=cmd"},
+		{"/debug/vars/foo?r=mem&x=%2F", "/debug/vars?r=mem&x=%2F"},
+	} {
+		t.Run(tc.target, func(t *testing.T) {
+			t.Parallel()
+			resp := apptest.Expect(t, expvarTestApp(), tc.target, fiber.StatusSeeOther)
+			require.Equal(t, tc.location, resp.Header.Get(fiber.HeaderLocation))
+		})
+	}
+}
+
 func Test_Expvar_Next(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
