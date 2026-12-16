@@ -320,7 +320,10 @@ func Test_HTTPMiddleware_KeepsCaseAndTrailingSlash(t *testing.T) {
 		"/USERS/John":  "/USERS/John|/USERS/John|John",
 		"/Users/John/": "/Users/John/|/Users/John/|John",
 	} {
-		adaptorTestRequireRawOK(t, app, target, want)
+		t.Run(target, func(t *testing.T) {
+			t.Parallel()
+			adaptorTestRequireRawOK(t, app, target, want)
+		})
 	}
 }
 
@@ -336,7 +339,10 @@ func Test_HTTPMiddleware_OnPrefixCoversCaseAndTrailingSlash(t *testing.T) {
 	app.Get("/admin/settings", func(c fiber.Ctx) error { return c.SendString("settings") })
 
 	for _, target := range []string{"/admin/settings", "/admin/settings/", "/ADMIN/settings", "/Admin/Settings/"} {
-		adaptorTestRequireRawStatus(t, app, target, fiber.StatusForbidden)
+		t.Run(target, func(t *testing.T) {
+			t.Parallel()
+			adaptorTestRequireRawStatus(t, app, target, fiber.StatusForbidden)
+		})
 	}
 }
 
@@ -373,7 +379,10 @@ func Test_ConvertRequest_KeepsCaseAndTrailingSlash(t *testing.T) {
 		"/USERS/John":  "/USERS/John|/USERS/John|John",
 		"/Users/John/": "/Users/John/|/Users/John/|John",
 	} {
-		adaptorTestRequireRawOK(t, app, target, want)
+		t.Run(target, func(t *testing.T) {
+			t.Parallel()
+			adaptorTestRequireRawOK(t, app, target, want)
+		})
 	}
 }
 
