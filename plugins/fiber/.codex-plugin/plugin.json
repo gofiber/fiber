@@ -1,0 +1,45 @@
+{
+  "name": "fiber",
+  "version": "1.0.0",
+  "description": "Build web services with Fiber v3, the Express inspired Go web framework: apps and routing, middleware, the request context and binding, and migrating from v2.",
+  "author": {
+    "name": "Fiber contributors",
+    "url": "https://github.com/gofiber"
+  },
+  "homepage": "https://gofiber.io",
+  "repository": "https://github.com/gofiber/fiber",
+  "license": "MIT",
+  "keywords": [
+    "fiber",
+    "gofiber",
+    "go",
+    "golang",
+    "web-framework",
+    "http",
+    "rest-api",
+    "middleware",
+    "routing",
+    "agent-skills"
+  ],
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Fiber",
+    "shortDescription": "Express inspired web framework for Go",
+    "longDescription": "Fiber is an Express inspired web framework for Go built on fasthttp. This plugin gives coding agents accurate guidance for Fiber v3: creating apps, routing with parameters, constraints, groups and mounted sub-apps, using the built-in middleware, reading and writing requests through fiber.Ctx and c.Bind(), and migrating applications from Fiber v2. The skills are written against the source and documentation in this repository.",
+    "developerName": "gofiber",
+    "category": "Coding",
+    "capabilities": [
+      "Read",
+      "Write"
+    ],
+    "websiteURL": "https://gofiber.io",
+    "supportURL": "https://github.com/gofiber/fiber/issues",
+    "logo": "./.claude-plugin/icon.png",
+    "defaultPrompt": [
+      "Create a Fiber v3 app with an /api/v1 route group and a users endpoint.",
+      "Add the logger, recover and CORS middleware to my Fiber app.",
+      "Bind a JSON request body into a struct and validate it in Fiber.",
+      "Migrate this Fiber v2 handler to Fiber v3."
+    ]
+  }
+}
