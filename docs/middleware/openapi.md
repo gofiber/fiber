@@ -334,11 +334,13 @@ The model provides:
 - Parameters: `Params` reads the `query`, `header`, `cookie` and `uri` tags
   `Bind` reads, skipping fields tagged for another location. An untagged field
   is documented under its Go name, which `Bind` matches; `Typed` documents
-  tagged fields only (see [Typed routes](#typed-routes)). A field is required
-  when a `validate` rule or its tag's `required` option (`query:"page,required"`)
-  makes `Bind` reject a request without it. A `Parameter` of the same name
-  overrides the model. `Params` panics on a model that is not a struct and on
-  the `querystring` location.
+  tagged fields only (see [Typed routes](#typed-routes)). Of the fields `Bind`
+  finds under one name, a header's in any case, only the one it fills is
+  documented: the shallowest, and of those of one struct the first. A field is
+  required when a `validate` rule or its tag's `required` option
+  (`query:"page,required"`) makes `Bind` reject a request without it. A
+  `Parameter` of the same name overrides the model. `Params` panics on a model
+  that is not a struct and on the `querystring` location.
 - Media types: `DefaultConsumes` and `DefaultProduces` unless given. Form media
   types read `form` tags and XML ones `xml` tags; a struct used for several gets
   a component for each (`_form`, `_xml`).

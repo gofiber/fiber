@@ -7,6 +7,7 @@ import (
 	"mime/multipart"
 	"reflect"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -1540,4 +1541,76 @@ func Test_OpenAPI_HiddenParameterShadowsTheKeyTheBinderFills(t *testing.T) {
 			require.Equal(t, tc.documented, v.Elem().FieldByIndex(tc.role).Int() == 7, "filled by the binder")
 		})
 	}
+}
+
+// TenantBase is embedded by the tenant models below, whose own field takes the header in another case: the header
+// binders match a name in any case and fill the shallower field.
+type TenantBase struct {
+	TenantID int `header:"x-tenant"` //nolint:tagliatelle // lower case on purpose: the binders match X-Tenant to it too
+}
+
+type tenantOverride struct {
+	Tenant string `header:"X-Tenant"`
+	TenantBase
+}
+
+type hiddenTenantOverride struct {
+	Tenant string `header:"X-Tenant" openapi:"-"`
+	TenantBase
+}
+
+// tenantTwice reaches TenantBase twice: through tenantWrap, then directly, which is the shallower.
+type tenantWrap struct{ TenantBase }
+
+type tenantTwice struct {
+	tenantWrap
+	TenantBase
+}
+
+func Test_OpenAPI_HeaderInAnyCaseDocumentsTheFieldTheBinderFills(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	echo := func(req *tenantOverride) (*userResponse, error) {
+		return &userResponse{Echo: req.Tenant + "," + strconv.Itoa(req.TenantID)}, nil
+	}
+	Doc(app.Get("/params", listUsers)).Params(ParamInHeader, tenantOverride{})
+	Doc(app.Get("/params/hidden", listUsers)).Params(ParamInHeader, hiddenTenantOverride{})
+	Doc(app.Get("/params/twice", listUsers)).Params(ParamInHeader, tenantTwice{})
+	Typed(app, fiber.MethodGet, "/typed", func(_ fiber.Ctx, req *tenantOverride) (*userResponse, error) { return echo(req) })
+	Typed(app, fiber.MethodGet, "/typed/hidden", func(_ fiber.Ctx, req *hiddenTenantOverride) (*userResponse, error) {
+		return echo((*tenantOverride)(req))
+	})
+	spec := modelSpec(t, app)
+	for _, tc := range []struct {
+		path, key, typ string // the tenant header documented and its type; key "" for none
+	}{
+		{path: "/params", key: "header:X-Tenant", typ: "string"},
+		{path: "/params/hidden"},
+		{path: "/params/twice", key: "header:x-tenant", typ: "integer"},
+		{path: "/typed", key: "header:X-Tenant", typ: "string"},
+		{path: "/typed/hidden"},
+	} {
+		params := chainParams(t, modelOperation(t, spec, tc.path, "get"))
+		var tenants []string
+		for key := range params {
+			if strings.EqualFold(key, "header:x-tenant") {
+				tenants = append(tenants, key)
+			}
+		}
+		if tc.key == "" {
+			require.Empty(t, tenants, tc.path)
+			continue
+		}
+		require.Equal(t, []string{tc.key}, tenants, tc.path)
+		require.Equal(t, tc.typ, requireMap(t, params[tc.key]["schema"])["type"], tc.path)
+	}
+	// What the binders fill: Tenant, also where it is hidden, and never TenantID.
+	for _, path := range []string{"/typed", "/typed/hidden"} {
+		apptest.ExpectBody(t, app, apptest.Req(fiber.MethodGet, path, apptest.WithHeader("x-tenant", "acme")), fiber.StatusOK, `{"echo":"acme,0"}`)
+	}
+	var bound tenantOverride
+	c := apptest.Ctx(t, app)
+	c.Request().Header.Set("x-tenant", "acme")
+	require.NoError(t, c.Bind().Header(&bound))
+	require.Equal(t, tenantOverride{Tenant: "acme"}, bound)
 }

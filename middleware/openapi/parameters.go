@@ -1,6 +1,7 @@
 package openapi
 
 import (
+	"maps"
 	"reflect"
 	"slices"
 	"strings"
@@ -356,20 +357,12 @@ func expandParameterModels(models []RouteParameterModel, reg *schemaRegistry) []
 			// A typed route documents what its binder binds: the fields of the location's view, which leaves out
 			// a field two embeds promote at one depth, and of those the ones no openapi:"-" hides.
 			if view := newLocationView(t, model.In); view != nil {
-				for _, path := range view.paths {
-					if hiddenPath(t, path) {
-						continue
-					}
-					field := t.FieldByIndex(path)
-					if param, ok := modelParameter(&field, model.In, modelTagByLocation[model.In], true, reg); ok {
-						params = append(params, param)
-					}
-				}
+				params = appendViewFields(params, t, view, model.In, reg)
 			}
 			continue
 		}
 		tagKey := modelTagByLocation[model.In]
-		params = appendModelFields(params, t, model.In, tagKey, model.taggedOnly, reg, map[reflect.Type]bool{t: true}, hiddenNames(t, tagKey))
+		params = appendModelFields(params, t, model.In, tagKey, model.taggedOnly, reg, map[reflect.Type]bool{t: true}, boundFields(t, tagKey))
 	}
 	return params
 }
@@ -385,6 +378,29 @@ func hiddenPath(t reflect.Type, path []int) bool {
 		t = field.Type
 	}
 	return false
+}
+
+// appendViewFields appends the parameters of the view a typed route binds location in of struct t with. The view
+// is one flat struct whose decoder fills, of its fields with one key by bindKey, the first, the shallowest of them in
+// t: a later field of that key is filled by none, so none documents it, and nothing does when the first is hidden.
+func appendViewFields(params []RouteParameter, t reflect.Type, view *sourceView, in ParamLocation, reg *schemaRegistry) []RouteParameter {
+	tagKey := modelTagByLocation[in]
+	keys := make(map[string]bool, len(view.paths))
+	for _, path := range view.paths {
+		field := t.FieldByIndex(path)
+		key := bindKey(&field, tagKey)
+		if keys[key] {
+			continue
+		}
+		keys[key] = true
+		if hiddenPath(t, path) {
+			continue
+		}
+		if param, ok := modelParameter(&field, in, tagKey, true, reg); ok {
+			params = append(params, param)
+		}
+	}
+	return params
 }
 
 func taggedForAnotherLocation(field *reflect.StructField, tagKey string) bool {
@@ -449,8 +465,9 @@ func locationOnlyIn(t reflect.Type, tagKey string, reg *schemaRegistry, seen map
 
 // appendModelFields appends the parameters of struct t for location in. A field whose tag has options only
 // (`query:",required"`) is one under its Go name, and so is an untagged field, unless it is tagged for another
-// location or taggedOnly is set. A field whose key, by bindKey, is in hidden is left out: a hidden field shadows it.
-func appendModelFields(params []RouteParameter, t reflect.Type, in ParamLocation, tagKey string, taggedOnly bool, reg *schemaRegistry, expanded map[reflect.Type]bool, hidden map[string]bool) []RouteParameter { //nolint:revive // flag-parameter: taggedOnly is a property of the model, not control flow
+// location or taggedOnly is set. Only the fields bound lists under their key, by bindKey, are documented: another
+// field of the key is one the binder does not fill.
+func appendModelFields(params []RouteParameter, t reflect.Type, in ParamLocation, tagKey string, taggedOnly bool, reg *schemaRegistry, expanded map[reflect.Type]bool, bound map[string][]fieldID) []RouteParameter { //nolint:revive // flag-parameter: taggedOnly is a property of the model, not control flow
 	for i := range t.NumField() {
 		field := t.Field(i)
 		name, _, _ := utils.CutByte(field.Tag.Get(tagKey), ',')
@@ -462,12 +479,12 @@ func appendModelFields(params []RouteParameter, t reflect.Type, in ParamLocation
 		if field.Anonymous && fieldType.Kind() == reflect.Struct && fieldType != timeType && name == "" {
 			if !expanded[fieldType] {
 				expanded[fieldType] = true
-				params = appendModelFields(params, fieldType, in, tagKey, taggedOnly, reg, expanded, hidden)
+				params = appendModelFields(params, fieldType, in, tagKey, taggedOnly, reg, expanded, bound)
 			}
 			continue
 		}
-		if hidden[bindKey(&field, tagKey)] {
-			continue
+		if !slices.Contains(bound[bindKey(&field, tagKey)], fieldID{t: t, index: i}) {
+			continue // the binder fills another field of the key: a shallower one, or an earlier one of t
 		}
 		if param, ok := modelParameter(&field, in, tagKey, taggedOnly, reg); ok {
 			params = append(params, param)
@@ -492,60 +509,51 @@ func bindKey(field *reflect.StructField, tagKey string) string {
 	return utilsstrings.ToLower(name)
 }
 
-// hiddenNames are the keys that the parameter binder of tagKey resolves, in struct t, to a field openapi:"-" hides,
-// itself or through an embedded struct. The binder fills, for a key, the shallowest field with that key, and of the
-// fields of one struct with that key the first, so the other fields of a hidden field's key are filled by none and
-// documented by none. The fields are read depth by depth as appendModelFields reads them, going into the embedded
+// fieldID names a struct field by the struct type that declares it and its index there. A walk of a model expands
+// each embedded type once, so the id is the same whichever path the walk reaches the field by.
+type fieldID struct {
+	t     reflect.Type
+	index int
+}
+
+// boundFields are, for each key the parameter binder of tagKey finds in struct t, the fields it fills under that
+// key: the shallowest fields with the key, and of the fields of one struct with that key the first, which can be
+// hidden by openapi:"-". The fields are read depth by depth as appendModelFields reads them, going into the embedded
 // structs the tag gives no name; a field tagged "-", which the binder does not see, and an unexported field that
 // embeds nothing, which no parameter documents, are skipped. This is an approximation: a field of a type the binder
 // leaves out, such as a func, still takes its key here.
-func hiddenNames(t reflect.Type, tagKey string) map[string]bool {
-	type embedded struct {
-		t      reflect.Type
-		hidden bool // the struct, or one it is embedded in, is hidden
-	}
-	var names map[string]bool
-	claimed := map[string]bool{}
+func boundFields(t reflect.Type, tagKey string) map[string][]fieldID {
+	bound := map[string][]fieldID{}
 	expanded := map[reflect.Type]bool{t: true}
-	for level := []embedded{{t: t}}; len(level) > 0; {
-		var next []embedded
-		var keys []string // the keys the fields of this depth claim
+	for level := []reflect.Type{t}; len(level) > 0; {
+		var next []reflect.Type
+		claims := map[string][]fieldID{} // the fields of this depth that take a key no shallower field has
 		for _, s := range level {
-			first := len(keys) // keys[first:] are the keys the fields of this struct claim
-			for i := range s.t.NumField() {
-				field := s.t.Field(i)
+			for i := range s.NumField() {
+				field := s.Field(i)
 				name, _, _ := utils.CutByte(field.Tag.Get(tagKey), ',')
 				if name == "-" || (!field.IsExported() && !field.Anonymous) {
 					continue
 				}
-				hidden := s.hidden || hiddenField(&field)
 				fieldType := derefType(field.Type)
 				if field.Anonymous && fieldType.Kind() == reflect.Struct && fieldType != timeType && name == "" {
 					if !expanded[fieldType] {
 						expanded[fieldType] = true
-						next = append(next, embedded{t: fieldType, hidden: hidden})
+						next = append(next, fieldType)
 					}
 					continue
 				}
 				key := bindKey(&field, tagKey)
-				if claimed[key] || slices.Contains(keys[first:], key) {
+				if _, shallower := bound[key]; shallower || slices.ContainsFunc(claims[key], func(id fieldID) bool { return id.t == s }) {
 					continue // a shallower field has the key, or an earlier field of this struct
 				}
-				keys = append(keys, key)
-				if hidden {
-					if names == nil {
-						names = make(map[string]bool)
-					}
-					names[key] = true
-				}
+				claims[key] = append(claims[key], fieldID{t: s, index: i})
 			}
 		}
-		for _, key := range keys {
-			claimed[key] = true
-		}
+		maps.Copy(bound, claims)
 		level = next
 	}
-	return names
+	return bound
 }
 
 // modelParameter documents a field of a parameter model as a parameter; false for a field that is none.
