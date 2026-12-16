@@ -79,11 +79,7 @@ func funcName(fn any) string {
 	if !v.IsValid() || v.Kind() != reflect.Func || v.IsNil() {
 		return ""
 	}
-	f := runtime.FuncForPC(v.Pointer())
-	if f == nil {
-		return ""
-	}
-	return f.Name()
+	return runtime.FuncForPC(v.Pointer()).Name() // "" for a nil *Func
 }
 
 // routeHandlerName is the runtime name of the handler a route is documented from: the one Typed was given, or the
