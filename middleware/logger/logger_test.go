@@ -12,6 +12,7 @@ import (
 	"log"
 	"math"
 	"math/rand/v2"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1978,6 +1979,54 @@ func Test_Logger_LoggerToWriter_MessageOutlivesBuffer(t *testing.T) {
 
 			copy(line, "GET /other 404\n")
 			require.Equal(t, []any{"GET /first 200\n"}, kept.messages)
+		})
+	}
+}
+
+func Test_Logger_UnsentResponseLogs444(t *testing.T) {
+	t.Parallel()
+	colors := fiber.DefaultColors
+	column := func(color, text string) string { return "|" + color + text + colors.Reset + "|" }
+	for endName, end := range map[string]fiber.Handler{
+		"drop": func(c fiber.Ctx) error { return c.Drop() },
+		"hijack": func(c fiber.Ctx) error {
+			c.RequestCtx().HijackSetNoResponse(true)
+			c.Hijack(func(net.Conn) {})
+			return nil
+		},
+	} {
+		for name, tc := range map[string]struct {
+			want string
+			cfg  Config
+		}{
+			"tag":             {cfg: Config{Format: "${status}"}, want: "444"},
+			"default":         {cfg: Config{Format: DefaultFormat}, want: "| 444 |"},
+			"default colored": {cfg: Config{Format: DefaultFormat, ForceColors: true}, want: column(colors.Yellow, " 444 ")},
+		} {
+			t.Run(endName+"/"+name, func(t *testing.T) {
+				t.Parallel()
+				app, logged := loggerTestApp(t, &tc.cfg)
+				app.Get("/", end)
+				_, err := app.Test(apptest.Req(fiber.MethodGet, "/"))
+				require.ErrorIs(t, err, fiber.ErrTestGotEmptyResponse)
+				require.Contains(t, logged.String(), tc.want)
+			})
+		}
+	}
+}
+
+func Test_Logger_HijackAfterResponseKeepsStatus(t *testing.T) {
+	t.Parallel()
+	for _, status := range []int{fiber.StatusSwitchingProtocols, fiber.StatusCreated} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			t.Parallel()
+			app, logged := loggerTestApp(t, &Config{Format: DefaultFormat})
+			app.Get("/", func(c fiber.Ctx) error {
+				c.Hijack(func(net.Conn) {})
+				return c.SendStatus(status)
+			})
+			apptest.Expect(t, app, "/", status)
+			require.Contains(t, logged.String(), fmt.Sprintf("| %d |", status))
 		})
 	}
 }

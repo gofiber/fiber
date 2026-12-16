@@ -12,6 +12,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/hostname"
 	"github.com/gofiber/fiber/v3/internal/mediatype"
+	"github.com/gofiber/fiber/v3/internal/unsent"
 	"github.com/gofiber/utils/v2"
 )
 
@@ -56,6 +57,9 @@ const (
 	TagWhite             = "white"
 	TagReset             = "reset"
 )
+
+// statusUnsent is the non-standard nginx status used in access logs when no response is sent.
+const statusUnsent = 444
 
 // ErrTagInvalid is returned by RegisterTag and panicked from MustRegisterTag
 // when the supplied tag name or renderer is empty.
@@ -331,7 +335,7 @@ func createTagMap(cfg *Config) map[string]LogFunc {
 			}
 		},
 		TagStatus: func(output Buffer, c fiber.Ctx, data *Data, _ string) (int, error) {
-			status := response(c, data).StatusCode()
+			status := statusCode(c, data)
 			if cfg.areColorsEnabled {
 				// Written in place rather than with fmt: "%s%3d%s" reflects
 				// over three arguments and boxes the status, which measured
@@ -387,6 +391,15 @@ func response(c fiber.Ctx, data *Data) *fasthttp.Response {
 		return data.timeoutResp
 	}
 	return c.Response()
+}
+
+// statusCode returns the response status for logging, or 444 when no response is sent.
+func statusCode(c fiber.Ctx, data *Data) int {
+	status := response(c, data).StatusCode()
+	if data.timeoutResp == nil && unsent.None(c.RequestCtx()) {
+		return statusUnsent
+	}
+	return status
 }
 
 // requestMethod is c.Method, or what it was before the handler of a timed-out request could override it.
