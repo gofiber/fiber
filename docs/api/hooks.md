@@ -20,6 +20,7 @@ Fiber lets you run custom callbacks at specific points in the routing lifecycle.
 - [OnPreShutdown](#onpreshutdown)
 - [OnPostShutdown](#onpostshutdown)
 - [OnMount](#onmount)
+- [OnBind](#onbind)
 
 Hooks of one kind run in the order you registered them. At startup, `OnListen` runs first, then `OnPreStartupMessage`, the banner and `OnPostStartupMessage`. At shutdown, `OnPreShutdown` runs before the server drains its connections and `OnPostShutdown` after. A `GracefulContext` that is done while the app is still starting up starts the shutdown as soon as the app has its listener, and a `Shutdown` call made then starts it at once, so the two sequences can overlap: the shutdown hooks can run while the startup hooks are still running, also for a context that was already done, or a `Shutdown` call made, before `Listen` was called (see [Server Shutdown](./fiber.md#server-shutdown)). What a returned error does depends on the hook; see [Errors returned by hooks](#errors-returned-by-hooks).
 
@@ -38,6 +39,7 @@ type OnPostStartupMessageHandler = func(*PostStartupMessageData) error
 type OnPreShutdownHandler  = func() error
 type OnPostShutdownHandler = func(error) error
 type OnMountHandler = func(*App) error
+type OnBindHandler = func(c Ctx, data BindData)
 ```
 
 ## OnRoute
@@ -351,12 +353,79 @@ func testSimpleHandler(c fiber.Ctx) error {
 OnName, OnRoute, OnGroup, and OnGroupName are mount-sensitive. When you mount a sub-app that registers these hooks, the route and group paths it reports include the mount prefix, but only for routes and groups registered after the mount. The parent app's hooks do not run for the routes of its sub-apps.
 :::
 
+## OnBind
+
+Runs for each call of a [`Bind`](./bind.md) method in a request the app serves: `Header`, `Cookie`, `Query`, `URI`, `Body`, `JSON`, `XML`, `Form`, `CBOR`, `MsgPack` and `All`. `Custom` and `RespHeader` do not run it. It runs once per call, before the method decodes anything, so a bind that fails is reported too. `Body` and `All` report only their own call, not the format or the sources they go on to decode, and `Body` not the binds that a [custom binder](./bind.md#mimetypes-and-body) it runs makes with the context. `Custom` reports nothing itself, so the binds of a custom binder it runs are reported. The binds a handler makes with the context it receives are not reported, so a handler may bind without running itself again. The callback receives the request's context and a `BindData`.
+
+```go title="Signature"
+func (h *Hooks) OnBind(handler ...OnBindHandler)
+```
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `Out` | `any` | The value passed to the method. |
+| `Source` | `string` | `fiber.BindSourceURI`, `BindSourceQuery`, `BindSourceHeader`, `BindSourceCookie` or `BindSourceBody`, and `BindSourceAll` for `All`. |
+| `MediaType` | `string` | The media type that `JSON`, `XML`, `Form`, `CBOR` and `MsgPack` decode: `fiber.MIMEApplicationJSON`, `MIMEApplicationXML`, `MIMEApplicationForm`, `MIMEApplicationCBOR` and `MIMEApplicationMsgPack`. Empty for `Body`, which picks a decoder by the request's `Content-Type`, and for the other methods. |
+| `AutoHandling` | `bool` | The bind answers its own `400`: [`WithAutoHandling`](./bind.md#withautohandling) is in effect when the method is called. |
+
+:::caution
+The handlers run for every bind of every request, on the request's goroutine and so concurrently with other requests: keep them cheap and safe for concurrent use, and do not keep `Out` or the context after they return. Register them during setup. With none registered, a bind pays one atomic load. A handler registered while the app is serving runs for the binds that start after it.
+:::
+
+Register the hook on the app that serves the requests: the handlers of a mounted sub-app run with the context of the app it is mounted on, so their binds reach that app's `OnBind` handlers, not the sub-app's.
+
+Fiber's own binds reach the handlers too: `Redirect().WithInput()` binds the form or the query into a map, the logger's `${reqHeaders}` tag binds the headers into a map, and [`openapi.Typed`](../middleware/openapi.md#typed-routes) binds its request through views, structs it builds for each source it reads, so `Out` is not always a type your code declares.
+
+A handler's own binds run with the settings of the request's binder, the [`Bind`](./bind.md) that `c.Bind()` returns: with auto handling on, one that fails sets the response status to `400`, and the struct validator runs unless validation is skipped. Once switched, a setting stays for the rest of the request, so a handler should not switch one: the bind it was called for, and every later bind of the request, would run with its choice.
+
+<Tabs>
+<TabItem value="onbind-example" label="OnBind Example">
+
+```go
+package main
+
+import (
+    "fmt"
+
+    "github.com/gofiber/fiber/v3"
+)
+
+type Order struct {
+    ID int `json:"id"`
+}
+
+func main() {
+    app := fiber.New()
+
+    app.Hooks().OnBind(func(c fiber.Ctx, data fiber.BindData) {
+        fmt.Printf("%s binds %T from %s\n", c.Route().Path, data.Out, data.Source)
+    })
+
+    app.Post("/orders", func(c fiber.Ctx) error {
+        order := new(Order)
+        if err := c.Bind().Body(order); err != nil {
+            return err
+        }
+        return c.JSON(order)
+    })
+
+    app.Listen(":3000")
+}
+
+// Result for POST /orders:
+// /orders binds *main.Order from body
+```
+
+</TabItem>
+</Tabs>
+
 ## Errors returned by hooks
 
-Every hook handler returns an `error`. What Fiber does with it depends on the hook:
+Every hook handler but `OnBind`'s returns an `error`. What Fiber does with it depends on the hook:
 
 | Hooks | When a handler returns an error |
 | --- | --- |
 | `OnRoute`, `OnName`, `OnGroup`, `OnGroupName`, `OnMount`, `OnListen` | Fiber panics with the error, so the route registration, the mount or the start fails loudly. |
 | `OnPreStartupMessage`, `OnPostStartupMessage` | Fiber logs the error and skips the remaining hooks of that kind. The app keeps starting. |
 | `OnPreShutdown`, `OnPostShutdown`, `OnFork` | Fiber logs the error and still runs the remaining hooks. |
+| `OnBind` | Does not apply: an `OnBindHandler` returns nothing, and the bind goes on after it. |

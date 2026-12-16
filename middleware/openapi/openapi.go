@@ -32,11 +32,17 @@ type appCache struct {
 	uiPages  map[string]cachedBody
 	specErr  error
 	specBody cachedBody
-	specRev  uint64
+	specRev  documentRevision
 	// specMu and uiMu serialize the builds of one app, so a slow spec build holds up neither another app's
 	// requests nor the same app's UI page.
 	specMu sync.Mutex
 	uiMu   sync.Mutex
+}
+
+// documentRevision is what a cached document was built from: the app's routes and the binds learned for them.
+type documentRevision struct {
+	routes  uint64
+	learned uint64
 }
 
 type cachedBody struct {
@@ -103,10 +109,11 @@ func New(config ...Config) fiber.Handler {
 		cache.specMu.Lock()
 		defer cache.specMu.Unlock()
 
-		rev := app.RoutesRevision()
+		// Read before the build: a route or a bind that arrives during it builds the document again next time.
+		rev := documentRevision{routes: app.RoutesRevision(), learned: learnedRevision(app)}
 		if (cache.specBody.data == nil && cache.specErr == nil) || cache.specRev != rev {
 			// Failures are cached too, so a broken spec is not rebuilt on every request.
-			data, err := buildDocument(app, &cfg)
+			data, err := buildDocument(app, &cfg, learnedSnapshot(app))
 			cache.specBody, cache.specErr, cache.specRev = cachedBody{}, err, rev
 			if err == nil {
 				cache.specBody = newCachedBody(data)
@@ -388,11 +395,12 @@ func routePrefix(pattern, requestPath string) string {
 	return requestPath
 }
 
-// buildDocument generates the document of app under cfg and encodes it with the app's JSON encoder, the way
-// the middleware serves it: Transform runs on a decoded copy before the final encoding.
-func buildDocument(app *fiber.App, cfg *Config) ([]byte, error) {
+// buildDocument generates the document of app under cfg, with the binds learned for its routes, and encodes it with
+// the app's JSON encoder, the way the middleware serves it: Transform runs on a decoded copy before the final encoding.
+func buildDocument(app *fiber.App, cfg *Config, learned map[learnedKey][]bindDoc) ([]byte, error) {
 	appCfg := app.Config()
-	spec := generateSpec(app.GetRoutes(false), cfg, specEnv{validator: appCfg.StructValidator, equal: segmentEqualFor(&appCfg), strict: appCfg.StrictRouting})
+	env := specEnv{validator: appCfg.StructValidator, equal: segmentEqualFor(&appCfg), strict: appCfg.StrictRouting, learned: learned}
+	spec := generateSpec(app.GetRoutes(false), cfg, env)
 	data, err := appCfg.JSONEncoder(spec)
 	if err != nil {
 		return nil, fmt.Errorf("openapi: marshal spec: %w", err)
@@ -419,14 +427,15 @@ func buildDocument(app *fiber.App, cfg *Config) ([]byte, error) {
 // Generate returns the OpenAPI document of app, encoded with the app's JSON encoder, without serving it: for
 // writing the document to a file, diffing it in CI or feeding a client generator. It prepares the app the way
 // serving does, so mounted apps are included, and builds the document byte for byte as New serves it for
-// the same config. Only the config's document fields matter; the UI settings are ignored.
+// the same config, apart from the binds [LearnBindings] learned, which it leaves out: what it returns does not
+// depend on the requests the app served. Only the config's document fields matter; the UI settings are ignored.
 func Generate(app *fiber.App, config ...Config) ([]byte, error) {
 	if app == nil {
 		return nil, errors.New("openapi: Generate needs an app")
 	}
 	cfg := configDefault(config...)
 	app.Handler() // expands the mounted apps and derives the automatic HEAD routes, as serving would
-	return buildDocument(app, &cfg)
+	return buildDocument(app, &cfg, nil)
 }
 
 // swaggerInitScript is constant for every page, so a strict CSP can allow it by hash.

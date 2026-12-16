@@ -424,6 +424,7 @@ func undeclaredTags(paths map[string]map[string]operation, extras map[string]pat
 type specEnv struct {
 	validator fiber.StructValidator
 	equal     segmentEqual
+	learned   map[learnedKey][]bindDoc // the binds LearnBindings learned for the app's routes; nil for Generate
 	strict    bool
 }
 
@@ -474,10 +475,12 @@ func (b *specBuilder) addRoutes(routes []fiber.Route) {
 			covering = covering[:0]
 		}
 		if r.IsMiddleware() {
+			var set middlewareSet
 			if b.policy.middlewareInference {
-				if set := handlerMiddleware(r.InnerHandlers(), b.policy.custom); set != 0 {
-					covering = append(covering, coveringMiddleware{prefix: r.Path, domain: host, set: set})
-				}
+				set = handlerMiddleware(r.InnerHandlers(), b.policy.custom)
+			}
+			if learned := learnedBinds(b.policy.learned, r); set != 0 || len(learned) > 0 {
+				covering = append(covering, coveringMiddleware{prefix: r.Path, domain: host, set: set, learned: learned})
 			}
 			continue
 		}
@@ -525,13 +528,15 @@ func (b *specBuilder) inferRoute(r *fiber.Route, covering []coveringMiddleware) 
 	return facts
 }
 
-// declareParameters adds the parameters the route's models and middleware declare, once an operation of the route is kept.
+// declareParameters adds the parameters the route's handlers bind, its middleware and its models declare, once an
+// operation of the route is kept. A later parameter replaces an earlier one of the same name and location, so what
+// the route declares wins over its middleware, and both over what its handlers bind.
 func (b *specBuilder) declareParameters(r *fiber.Route, facts *routeFacts) {
 	if facts.parametersDeclared {
 		return
 	}
 	facts.parametersDeclared = true
-	facts.declared = expandParameterModels(facts.doc.ParameterModels, b.reg)
+	bound := expandParameterModels(facts.bound, b.reg)
 	var inferred []RouteParameter
 	if facts.chain.has(kindCSRF) && !isSafeMethod(r.Method) {
 		inferred = append(inferred, csrfParameter(b.cfg.CSRFHeader))
@@ -547,7 +552,7 @@ func (b *specBuilder) declareParameters(r *fiber.Route, facts *routeFacts) {
 			inferred = append(inferred, b.cfg.Middleware[i].Parameters...)
 		}
 	}
-	facts.declared = append(inferred, facts.declared...)
+	facts.declared = slices.Concat(bound, inferred, expandParameterModels(facts.doc.ParameterModels, b.reg))
 }
 
 func (b *specBuilder) addVariant(r *fiber.Route, facts *routeFacts, variant *pathVariant) {
@@ -683,11 +688,11 @@ func (b *specBuilder) buildOperation(r *fiber.Route, facts *routeFacts, variant 
 		}
 	}
 	// A typed route rejects a request it cannot bind, and a strict one what it does not declare, with or without a
-	// validator; a strict body also a body that is not JSON. A 400 that Config.Defaults documents replaces that of a
-	// failed bind, but not a strict route's.
+	// validator; a strict body also a body that is not JSON. A handler that binds with auto handling answers its
+	// own 400 too. A 400 that Config.Defaults documents replaces that of a failed bind, but not a strict route's.
 	typedErrors := map[string]string{}
 	_, defaultBadRequest := facts.defaultResponses["400"]
-	if doc.strictBody || doc.strictQuery || (doc.bindsRequest && !defaultBadRequest) {
+	if doc.strictBody || doc.strictQuery || ((doc.bindsRequest || facts.boundBadRequest) && !defaultBadRequest) {
 		typedErrors["400"] = "Bad Request"
 	}
 	if doc.strictBody {

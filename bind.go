@@ -43,6 +43,10 @@ type Bind struct {
 	ctx                   Ctx
 	shouldSkipErrHandling bool
 	shouldSkipValidation  bool
+	// shouldSkipReport is set while All binds with the other methods, which then leave the report to All, while Body
+	// runs a custom binder, whose binds are part of the call Body reported, and while the OnBind handlers run, whose
+	// own binds are not reported.
+	shouldSkipReport bool
 }
 
 // BindError source constants for BindError.Source.
@@ -54,6 +58,22 @@ const (
 	BindSourceBody       = "body"
 	BindSourceRespHeader = "respHeader"
 )
+
+// BindSourceAll is BindData.Source for a call of All, which binds every source. It is never a BindError.Source:
+// a source that fails within All is named by its own constant.
+const BindSourceAll = "all"
+
+// BindData is what OnBind handlers receive for each call of a Bind method, before it decodes anything.
+type BindData struct {
+	// Out is the value passed to the method.
+	Out any
+	// Source is BindSourceURI, BindSourceQuery, BindSourceHeader, BindSourceCookie, BindSourceBody or BindSourceAll.
+	Source string
+	// MediaType is the media type that JSON, XML, Form, CBOR and MsgPack decode; "" for Body and the other methods.
+	MediaType string
+	// AutoHandling is set when the bind answers its own 400 (WithAutoHandling).
+	AutoHandling bool
+}
 
 // BindError wraps a binding failure with the source and field that failed.
 // Use errors.As(err, &be) to extract it when you need to branch on source
@@ -127,6 +147,36 @@ func (b *Bind) release() {
 	b.ctx = nil
 	b.shouldSkipErrHandling = true
 	b.shouldSkipValidation = false
+	b.shouldSkipReport = false
+}
+
+// report passes the call of a bind method to the OnBind handlers of the app, before the method decodes anything.
+// With none registered it costs one atomic load.
+func (b *Bind) report(source, mediaType string, out any) {
+	if b.shouldSkipReport {
+		return
+	}
+	if handlers := b.ctx.App().hooks.onBind.Load(); handlers != nil {
+		b.runOnBind(*handlers, source, mediaType, out)
+	}
+}
+
+// runOnBind runs the OnBind handlers for one bind. The binds a handler makes on the context it receives are not
+// reported, so a handler that binds does not run itself again. The reports resume when the handlers return, or when
+// one panics, whose panic goes on to the bind's caller.
+func (b *Bind) runOnBind(handlers []OnBindHandler, source, mediaType string, out any) {
+	data := BindData{Out: out, Source: source, MediaType: mediaType, AutoHandling: !b.shouldSkipErrHandling}
+	defer b.resumeReports(b.shouldSkipReport)
+	b.shouldSkipReport = true
+	for _, handler := range handlers {
+		handler(b.ctx, data)
+	}
+}
+
+// resumeReports puts back the setting runOnBind, All or parseCustom found. They defer this method instead of a
+// closure because that is cheaper on their path.
+func (b *Bind) resumeReports(skip bool) {
+	b.shouldSkipReport = skip
 }
 
 // WithoutAutoHandling If you want to handle binder errors manually, you can use `WithoutAutoHandling`.
@@ -301,6 +351,7 @@ func (b *Bind) Custom(name string, dest any) error {
 // Header binds the request header strings into the struct, map[string]string and map[string][]string.
 // Returns *BindError on parse failure (manual mode) or *Error with status 400 (auto-handling mode).
 func (b *Bind) Header(out any) error {
+	b.report(BindSourceHeader, "", out)
 	bind := binder.GetFromThePool[*binder.HeaderBinding](&binder.HeaderBinderPool)
 	bind.EnableSplitting = b.ctx.App().config.EnableSplittingOnParsers
 
@@ -332,6 +383,7 @@ func (b *Bind) RespHeader(out any) error {
 // Returns *BindError on parse failure (manual mode) or *Error with status 400 (auto-handling mode).
 // NOTE: If your cookie is like key=val1,val2; they'll be bound as a slice if your map is map[string][]string. Else, it'll use last element of cookie.
 func (b *Bind) Cookie(out any) error {
+	b.report(BindSourceCookie, "", out)
 	bind := binder.GetFromThePool[*binder.CookieBinding](&binder.CookieBinderPool)
 	bind.EnableSplitting = b.ctx.App().config.EnableSplittingOnParsers
 
@@ -347,6 +399,7 @@ func (b *Bind) Cookie(out any) error {
 // Query binds the query string into the struct, map[string]string and map[string][]string.
 // Returns *BindError on parse failure (manual mode) or *Error with status 400 (auto-handling mode).
 func (b *Bind) Query(out any) error {
+	b.report(BindSourceQuery, "", out)
 	bind := binder.GetFromThePool[*binder.QueryBinding](&binder.QueryBinderPool)
 	bind.EnableSplitting = b.ctx.App().config.EnableSplittingOnParsers
 
@@ -362,6 +415,12 @@ func (b *Bind) Query(out any) error {
 // JSON binds the body string into the struct.
 // Returns *BindError on parse failure (manual mode) or *Error with status 400 (auto-handling mode).
 func (b *Bind) JSON(out any) error {
+	b.report(BindSourceBody, MIMEApplicationJSON, out)
+	return b.json(out)
+}
+
+// json is JSON without the report to the OnBind handlers, for Body, which reports itself.
+func (b *Bind) json(out any) error { //nolint:revive // confusing-naming: the twin of JSON that Body calls
 	bind := binder.GetFromThePool[*binder.JSONBinding](&binder.JSONBinderPool)
 	bind.JSONDecoder = b.ctx.App().Config().JSONDecoder
 
@@ -381,6 +440,12 @@ func (b *Bind) JSON(out any) error {
 // CBOR binds the body string into the struct.
 // Returns *BindError on parse failure (manual mode) or *Error with status 400 (auto-handling mode).
 func (b *Bind) CBOR(out any) error {
+	b.report(BindSourceBody, MIMEApplicationCBOR, out)
+	return b.cbor(out)
+}
+
+// cbor is CBOR without the report to the OnBind handlers, for Body, which reports itself.
+func (b *Bind) cbor(out any) error { //nolint:revive // confusing-naming: the twin of CBOR that Body calls
 	bind := binder.GetFromThePool[*binder.CBORBinding](&binder.CBORBinderPool)
 	bind.CBORDecoder = b.ctx.App().Config().CBORDecoder
 
@@ -399,6 +464,12 @@ func (b *Bind) CBOR(out any) error {
 // XML binds the body string into the struct.
 // Returns *BindError on parse failure (manual mode) or *Error with status 400 (auto-handling mode).
 func (b *Bind) XML(out any) error {
+	b.report(BindSourceBody, MIMEApplicationXML, out)
+	return b.xml(out)
+}
+
+// xml is XML without the report to the OnBind handlers, for Body, which reports itself.
+func (b *Bind) xml(out any) error { //nolint:revive // confusing-naming: the twin of XML that Body calls
 	bind := binder.GetFromThePool[*binder.XMLBinding](&binder.XMLBinderPool)
 	bind.XMLDecoder = b.ctx.App().config.XMLDecoder
 
@@ -420,6 +491,12 @@ func (b *Bind) XML(out any) error {
 // If Content-Type is "application/x-www-form-urlencoded" or "multipart/form-data", it will bind the form values.
 // Multipart file fields are supported using *multipart.FileHeader, []*multipart.FileHeader, or *[]*multipart.FileHeader.
 func (b *Bind) Form(out any) error {
+	b.report(BindSourceBody, MIMEApplicationForm, out)
+	return b.form(out)
+}
+
+// form is Form without the report to the OnBind handlers, for Body, which reports itself.
+func (b *Bind) form(out any) error { //nolint:revive // confusing-naming: the twin of Form that Body calls
 	// The Content-Type is deliberately not normalized here: FormBinding.Bind opens
 	// by doing it itself, so a fold here would be a second pass over the same
 	// header. Body still folds, because it must read the media type to dispatch.
@@ -439,6 +516,7 @@ func (b *Bind) Form(out any) error {
 // URI binds the route parameters into the struct, map[string]string and map[string][]string.
 // Returns *BindError on parse failure (manual mode) or *Error with status 400 (auto-handling mode).
 func (b *Bind) URI(out any) error {
+	b.report(BindSourceURI, "", out)
 	bind := binder.GetFromThePool[*binder.URIBinding](&binder.URIBinderPool)
 
 	defer releasePooledBinder(&binder.URIBinderPool, bind)
@@ -453,6 +531,12 @@ func (b *Bind) URI(out any) error {
 // MsgPack binds the body string into the struct.
 // Returns *BindError on parse failure (manual mode) or *Error with status 400 (auto-handling mode).
 func (b *Bind) MsgPack(out any) error {
+	b.report(BindSourceBody, MIMEApplicationMsgPack, out)
+	return b.msgPack(out)
+}
+
+// msgPack is MsgPack without the report to the OnBind handlers, for Body, which reports itself.
+func (b *Bind) msgPack(out any) error { //nolint:revive // confusing-naming: the twin of MsgPack that Body calls
 	bind := binder.GetFromThePool[*binder.MsgPackBinding](&binder.MsgPackBinderPool)
 	bind.MsgPackDecoder = b.ctx.App().Config().MsgPackDecoder
 
@@ -478,13 +562,14 @@ func (b *Bind) MsgPack(out any) error {
 // request's content type runs instead of the built-in decoder for that type.
 // If neither matches the content type, it will return an ErrUnprocessableEntity error.
 func (b *Bind) Body(out any) error {
+	b.report(BindSourceBody, "", out)
 	ctype := bindMediaType(&b.ctx.RequestCtx().Request.Header)
 
 	// Check custom binders
 	binders := b.ctx.App().customBinders
 	for _, customBinder := range binders {
 		if slices.Contains(customBinder.MIMETypes(), ctype) {
-			if err := b.returnBindErr(customBinder.Parse(b.ctx, out), BindSourceBody); err != nil {
+			if err := b.returnBindErr(b.parseCustom(customBinder, out), BindSourceBody); err != nil {
 				return err
 			}
 			return b.validateStruct(out)
@@ -494,19 +579,27 @@ func (b *Bind) Body(out any) error {
 	// Parse body accordingly
 	switch ctype {
 	case MIMEApplicationJSON:
-		return b.JSON(out)
+		return b.json(out)
 	case MIMEApplicationMsgPack:
-		return b.MsgPack(out)
+		return b.msgPack(out)
 	case MIMETextXML, MIMEApplicationXML:
-		return b.XML(out)
+		return b.xml(out)
 	case MIMEApplicationCBOR:
-		return b.CBOR(out)
+		return b.cbor(out)
 	case MIMEApplicationForm, MIMEMultipartForm:
-		return b.Form(out)
+		return b.form(out)
 	}
 
 	// No suitable content type found
 	return ErrUnprocessableEntity
+}
+
+// parseCustom runs a custom binder for Body, which has reported the call: the binds the binder makes with the context
+// are not reported again. The reports resume however it ends, also when it panics.
+func (b *Bind) parseCustom(customBinder CustomBinder, out any) error {
+	defer b.resumeReports(b.shouldSkipReport)
+	b.shouldSkipReport = true
+	return customBinder.Parse(b.ctx, out)
 }
 
 type bindSource int
@@ -619,6 +712,7 @@ func (b *Bind) decodesRequestBody(ctype string) bool {
 // A streamed body that cannot be read fails it before Body runs, for a custom context as well: one past BodyLimit
 // with ErrRequestEntityTooLarge in both modes where Body would decode it as JSON, XML, MsgPack or CBOR.
 func (b *Bind) All(out any) error {
+	b.report(BindSourceAll, "", out)
 	outVal := reflect.ValueOf(out)
 	if outVal.Kind() != reflect.Pointer || outVal.Elem().Kind() != reflect.Struct {
 		return ErrUnprocessableEntity
@@ -672,6 +766,10 @@ func (b *Bind) All(out any) error {
 
 	prevSkip := b.shouldSkipValidation
 	b.shouldSkipValidation = true
+	// All has reported the call; the methods it binds with do not report it again. The reports resume however All
+	// ends, also when a source panics and the caller recovers.
+	defer b.resumeReports(b.shouldSkipReport)
+	b.shouldSkipReport = true
 
 	// TODO: Create WithOverrideEmptyValues
 	// Bind from each source, but only update unset fields

@@ -1452,15 +1452,18 @@ type hiddenScopeRequest struct {
 func Test_OpenAPI_HiddenEmbedLeavesEveryParameterList(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
+	LearnBindings(app)
 	Doc(app.Get("/params", listUsers)).Params(ParamInQuery, hiddenScopeRequest{})
 	Typed(app, fiber.MethodGet, "/typed", func(_ fiber.Ctx, req *hiddenScopeRequest) (*userResponse, error) {
 		return &userResponse{Echo: req.Secret + "," + req.Name}, nil
 	}, WithStrict())
+	app.Get("/learned", func(c fiber.Ctx) error { var req hiddenScopeRequest; return c.Bind().All(&req) })
 	app.Use(New())
 	// Still bound, and accepted by a strict route, which takes the query names it allows from what it binds.
 	apptest.ExpectBody(t, app, "/typed?secret_inner_q=s&name=n", fiber.StatusOK, `{"echo":"s,n"}`)
+	apptest.Expect(t, app, "/learned?secret_inner_q=s&name=n", fiber.StatusOK)
 	spec := mountedSpec(t, app)
-	for _, path := range []string{"/params", "/typed"} {
+	for _, path := range []string{"/params", "/typed", "/learned"} {
 		params := chainParams(t, modelOperation(t, spec, path, "get"))
 		require.NotContains(t, params, "query:secret_inner_q", path)
 		require.Contains(t, params, "query:name", path)

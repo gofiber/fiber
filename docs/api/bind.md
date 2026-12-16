@@ -31,6 +31,10 @@ The examples print bound strings with `%q`: a value from the request can carry l
 - [RespHeader](#respheader)
 - [URI](#uri)
 
+:::note
+Each of these binders but `RespHeader` reports its call to the app's [`OnBind`](./hooks.md#onbind) hooks before it decodes anything, so a bind that fails is reported too. `Body` and `All` report once, and not again for the binders they use, nor `Body` for the binds a [custom binder](#mimetypes-and-body) it runs makes with the context. [`Custom`](#custom) does not report, so the binds of the binder it runs are reported.
+:::
+
 ### All
 
 The `All` function binds data from URL parameters, the request body, query parameters, headers, and cookies into `out`. Sources are applied in the following order using struct field tags.

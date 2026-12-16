@@ -25,6 +25,7 @@ func WithProduces(mediaTypes ...string) TypedOption
 func WithRequestTransform[Req any](transform func(c fiber.Ctx, req *Req) error) TypedOption
 func WithResponseTransform[Res any](transform func(c fiber.Ctx, res *Res) error) TypedOption
 func ProblemErrorHandler(c fiber.Ctx, err error) error
+func LearnBindings(app *fiber.App)
 func WithErrors(statuses ...int) TypedOption
 func WithStrictBody() TypedOption
 func WithStrict() TypedOption
@@ -1019,6 +1020,151 @@ A plain handler returning what `c.Bind()` returned gets the same `400`, with
 fields named by the validator's `Field` (the struct field name, or what a tag
 name function gives) and no `in`. The `Problem` schema documents `errors`.
 
+### Documented from what handlers bind
+
+A handler that reads its input with the binder, such as `c.Bind().Header(&h)`,
+documents that input once [`openapi.LearnBindings`](#learned-at-run-time) has
+seen the bind. Call it during setup, on the root app:
+
+```go
+type OrderHeaders struct {
+    TenantID string `header:"X-Tenant-Id,required"`
+    Region   string `header:"X-Region"`
+}
+
+func CreateOrder(c fiber.Ctx) error {
+    var h OrderHeaders
+    if err := c.Bind().WithAutoHandling().Header(&h); err != nil {
+        return err
+    }
+    …
+}
+
+app := fiber.New()
+openapi.LearnBindings(app)
+app.Post("/orders", CreateOrder)
+app.Use(openapi.New())
+```
+
+Once a request has reached the bind, `POST /orders` documents `X-Tenant-Id` as
+a required header, `X-Region` as an optional one, and a `400`. Every handler
+the route is registered with counts, in the order they run. A bind is
+documented as the matching helper documents its struct:
+
+| Bind | Documented as |
+|:-----|:--------------|
+| `Header`, `Cookie`, `Query`, `URI` | `Params` with the header, cookie, query or path location |
+| `JSON`, `XML`, `CBOR`, `MsgPack` | `Accepts` under the media type it decodes |
+| `Form` | `Accepts` under `application/x-www-form-urlencoded` and `multipart/form-data` |
+| `Body` | `Accepts` with no media type: the route's `Consumes`, else `DefaultConsumes` |
+| `All` | split by tags as a [typed route](#typed-routes) splits its request: tagged fields as parameters, the rest as the body |
+
+:::caution Binds publish what they read
+Learning publishes every struct that the app's handlers and `Use` middleware
+bind, once a request has reached the bind: the headers, cookies, query
+parameters and body fields they read, internal ones included, such as a header
+only a gateway sets, also in middleware you did not write. Tag a field
+`openapi:"-"` to keep it out of every document; it is still bound and
+validated. `LearnBindings` has no setting that leaves out one type or one
+route. The only way is `openapi:"-"` on the struct's fields, which needs a
+struct whose source you can change.
+:::
+
+A bound body is not documented on a `GET` or `HEAD` route unless
+`DocumentGetBodies` is set, and `All` documents no body for a method that takes
+none, as a typed route does. For a struct with a
+[`binding_source`](../api/bind.md#custom-precedence) tag, `All` documents only
+the sources the tag lists, which are all it binds, and nothing for a tag it
+rejects, as it then fails every request.
+
+What the route declares and what its handlers bind add up, location by
+location: a bound header does not hide a header the route declares. When both
+document a parameter of the same name and location, the route's own declaration
+(`Parameter`, `AddParameter`, `Params` or a typed route's request) wins, then
+the parameters of [recognized middleware](#recognized-middleware), then the
+binds, and `Defaults` last. Among the binds, a later one replaces an earlier
+one, so a later handler's bind wins. A header's name matches in any case, as
+HTTP compares header names, so a bound `X-Tenant` and a declared `x-tenant` are
+one parameter, under the winner's spelling; the names of the other locations
+match as written. The request body is one schema: the route's own body wins,
+else the first body its handlers bind, those of the `Use` handlers in front of
+it first.
+
+The binds of a `Use` handler apply to every route its prefix covers, at a
+segment boundary: `app.Use("/api", mw)` documents the binds of `mw` on
+`/api/orders` but not on `/apiary`, and `DisableMiddlewareInference` does not
+stop them. They come before the binds of the route's own handlers, so the
+handler closest to the route wins a clash. A prefix with an optional segment
+covers no route: `app.Use("/api/:version?", mw)` runs `mw` before
+`/api/v1/orders`, but documents its binds on no route, so declare them on the
+routes.
+
+The `400` of a failed bind is documented when the route answers it:
+
+- A bind with auto handling (`WithAutoHandling`) answers a request that does
+  not bind with a `400` itself, so the route documents a `400` (`Bad Request`,
+  with `ErrorSchema`) unless it, or a `Defaults` entry, declares one.
+  `DisableValidationResponses` does not remove it.
+- With a `StructValidator`, bound input counts as input: the route gets the
+  validator's `400`, as a route that declares a body or parameters does.
+- Otherwise no `400` is documented: a bind without auto handling returns its
+  error to the handler, which the default error handler answers with a `500`.
+
+#### Learned at run time
+
+`openapi.LearnBindings(app)` registers an [`OnBind`](../api/hooks.md#onbind)
+hook on the app; a second call does nothing. The first time a route binds a
+struct from a source, with a media type and an auto handling setting, the bind
+is stored for the route. Binds are stored by route (method, path pattern and
+host patterns), never by the request's URL, and a route removed or registered
+again while the app runs keeps its entries. The store therefore grows with every
+route ever registered and the structs those routes bind, never with traffic.
+The served document is built again on its next request, and
+`App.RoutesRevision()` does not change. As learning starts at setup, no bind is
+lost before the document is first fetched. A mounted app's routes are learned
+under their full paths: its handlers run with the root app's context, which is
+why `LearnBindings` goes on the root app and not on the mounted one.
+
+A route is learned per method, as each method of a route is a route of its own.
+The binds of a `Use` handler cover the routes its prefix covers only for the
+methods it has run for: a middleware that has seen only `POST` requests
+documents its binds on the `POST` routes it covers, and on the `GET` routes once
+a `GET` request has passed through it.
+
+A bind is stored for the route the router matched last, the one `c.Route()`
+returns, which is not always the route of the handler that binds. A `Use`
+handler that binds after `c.Next()` returns stores its bind under the route
+`c.Next()` reached. An error handler that binds for a request no endpoint
+matched stores its bind under the last `Use` route the request passed, whose
+binds then cover every route under its prefix, for as long as the process runs.
+This is a known limitation: a single unmatched request through such an error
+handler, a `404` say, is enough to document its struct on all those routes.
+Register `openapi.New()` after the routes, as above, so that such binds land on
+its own route, which covers nothing, or keep binds out of the error handler.
+Only a bind on a context with no route at all is skipped: that of a request that
+matched no route, not even a `Use` route, or that failed before it was routed.
+
+Not learned:
+
+- the binds of a typed route's own handlers, those given with `WithMiddleware`
+  included, as the route documents its request type already (the binds of a
+  `Use` handler in front of one are learned);
+- the binds of the automatic `HEAD` route of a `GET` route, which is not
+  documented;
+- binds into maps and other values that are not structs, such as those of the
+  logger's `${reqHeaders}` tag and of `Redirect().WithInput()`;
+- `Custom` and `RespHeader`, which `OnBind` does not report, and the binds a
+  custom binder makes with the context while `Body` runs it: the `Body` bind is
+  learned instead;
+- binds on a context with no route, as above.
+
+The document fills in only as requests arrive, can differ between instances,
+and starts empty again when the process restarts. Each bind costs a lookup of a
+few tens of nanoseconds that allocates nothing. For input that must be
+documented from startup, declare it on the route with `Params` and `Accepts`,
+or use a [typed route](#typed-routes). `openapi.Generate` leaves learned binds
+out, so what it returns does not depend on the requests the app served.
+
 ### Operation id, callbacks and servers
 
 `OperationID` sets a route's `operationId`, which otherwise comes from its `Name`
@@ -1089,7 +1235,8 @@ partners := openapi.New(openapi.Config{
 without starting a server: write it to a file in CI, diff it against the last
 release or feed a client generator. It prepares the app as serving does, so
 mounted apps are included, and its bytes match what `New` serves for the same
-config.
+config, apart from the binds [`LearnBindings`](#learned-at-run-time) learned,
+which it leaves out.
 
 ```go
 data, err := openapi.Generate(app, openapi.Config{Title: "Pets", Version: "2.1.0"})
@@ -1337,12 +1484,14 @@ Anything a route sets explicitly wins over these defaults.
   and a leading digit gets an `op_` prefix), else the method and path
   (`GET /users/{id}` → `getUsersId`). A duplicate gets a numeric suffix.
 - Validation errors: with a `StructValidator` configured, a route that
-  declares a body or parameters gets a `400`. `DisableValidationResponses`
-  turns this off. A [typed route](#typed-routes) that binds a body or
-  parameters gets one without a validator too, since it answers `400` to a
-  request that does not bind, and `DisableValidationResponses` leaves that one
-  in. A `400` that a `Defaults` entry documents replaces that one, but not a
-  validator's or a strict route's.
+  declares a body or parameters, or whose handlers
+  [bind them](#documented-from-what-handlers-bind), gets a `400`.
+  `DisableValidationResponses` turns this off. A [typed route](#typed-routes)
+  that binds a body or parameters, and a route whose handler binds with auto
+  handling, as [learned](#learned-at-run-time), get one without a validator
+  too, since they answer `400` to a request that does not bind, and
+  `DisableValidationResponses` leaves that one in. A `400` that a `Defaults`
+  entry documents replaces that one, but not a validator's or a strict route's.
 - Error bodies: inferred error responses use `ErrorProduces` and
   `ErrorSchema`, which should match your app's error handler
   (`ProblemDetails` matches `ProblemErrorHandler`).
@@ -1548,7 +1697,7 @@ on a prefix that covers its path, documents itself:
 | ProblemDetails | `bool` | Documents error responses as RFC 9457 problem details: an unset `ErrorSchema` becomes `Problem{}` and an unset `ErrorProduces` `application/problem+json`. Pair it with `ProblemErrorHandler`. | `false` |
 | DisableDefaultMediaTypes | `bool` | Keeps an empty `DefaultProduces`, `DefaultConsumes` or `ErrorProduces` empty, so a response or body without a media type has no content. Set `ErrorProduces` yourself for `ErrorSchema` to apply. | `false` |
 | DisableMiddlewareInference | `bool` | Stops documenting recognized middleware. | `false` |
-| DisableValidationResponses | `bool` | Stops documenting the `400` of a `StructValidator`; a typed route still documents the `400` of a request that does not bind. | `false` |
+| DisableValidationResponses | `bool` | Stops documenting the `400` of a `StructValidator`; a typed route, and a route whose handlers bind with auto handling, still document the `400` of a request that does not bind. | `false` |
 | RequestIDHeader | `string` | Header the `requestid` middleware sets. | `"X-Request-ID"` |
 | CacheHeader | `string` | Header the `cache` middleware sets. | `"X-Cache"` |
 | CSRFHeader | `string` | Header the `csrf` middleware reads its token from. | `"X-Csrf-Token"` |

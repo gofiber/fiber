@@ -2,6 +2,7 @@ package fiber
 
 import (
 	"slices"
+	"sync/atomic"
 
 	"github.com/gofiber/fiber/v3/log"
 )
@@ -29,12 +30,18 @@ type (
 	OnForkHandler = func(int) error
 	// OnMountHandler runs after a sub-application mounts to a parent and receives the parent app reference.
 	OnMountHandler = func(*App) error
+	// OnBindHandler runs for each call of a Bind method, before the method decodes anything, and receives the
+	// request's context and what the method was asked to bind.
+	OnBindHandler = func(c Ctx, data BindData)
 )
 
 // Hooks is a struct to use it with App.
 type Hooks struct {
 	// Embed app
 	app *App
+
+	// onBind is read on every bind, without a lock, and replaced as a whole when a handler is added.
+	onBind atomic.Pointer[[]OnBindHandler]
 
 	// Hooks
 	onRoute        []OnRouteHandler
@@ -322,6 +329,33 @@ func (h *Hooks) OnMount(handler ...OnMountHandler) {
 	h.app.mutex.Lock()
 	h.onMount = append(h.onMount, handler...)
 	h.app.mutex.Unlock()
+}
+
+// OnBind is a hook to execute user functions on each call of a Bind method of a request the app serves: Header,
+// Cookie, Query, URI, Body, JSON, XML, Form, CBOR, MsgPack and All, but not Custom and RespHeader. It runs before
+// the method decodes anything, so a bind that fails is reported too, and once per call: Body and All do not report
+// again for the methods they bind with, and Body not for the binds of a custom binder it runs, which are reported
+// when Custom runs the binder. The binds a handler makes with the context it receives are not reported. It runs on
+// the request's goroutine, for every request, so keep it cheap. Register it during setup; a nil handler is ignored.
+func (h *Hooks) OnBind(handler ...OnBindHandler) {
+	h.app.mutex.Lock()
+	defer h.app.mutex.Unlock()
+
+	var current []OnBindHandler
+	if registered := h.onBind.Load(); registered != nil {
+		current = *registered
+	}
+	// The slice the binder reads is never written to again: a new one replaces it.
+	next := make([]OnBindHandler, 0, len(current)+len(handler))
+	next = append(next, current...)
+	for _, fn := range handler {
+		if fn != nil {
+			next = append(next, fn)
+		}
+	}
+	if len(next) > len(current) {
+		h.onBind.Store(&next)
+	}
 }
 
 func (h *Hooks) executeOnRouteHooks(route *Route) error {

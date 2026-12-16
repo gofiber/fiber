@@ -193,9 +193,27 @@ func siteOf(handler fiber.Handler) codeSite {
 }
 
 type coveringMiddleware struct {
-	prefix string
-	domain string
-	set    middlewareSet
+	prefix  string
+	domain  string
+	learned []bindDoc // the binds LearnBindings learned for the Use route
+	set     middlewareSet
+}
+
+// covers reports whether the Use route this entry stands for sits in front of the route on the given host.
+func (cover *coveringMiddleware) covers(route *fiber.Route, host string, equal segmentEqual) bool {
+	return hostCovers(cover.domain, host) && coversRoute(cover.prefix, route.Path, equal)
+}
+
+// coveringBinds returns the binds learned for the Use routes that cover the route, in registration order.
+func coveringBinds(covering []coveringMiddleware, route *fiber.Route, equal segmentEqual) []bindDoc {
+	host, _ := effectiveHost(route.Domains())
+	var learned []bindDoc
+	for i := range covering {
+		if cover := &covering[i]; len(cover.learned) > 0 && cover.covers(route, host, equal) {
+			learned = append(learned, cover.learned...)
+		}
+	}
+	return learned
 }
 
 // coversRoute reports whether every request the route can answer passes through a Use route with the given prefix.
@@ -364,10 +382,7 @@ func middlewareOn(covering []coveringMiddleware, route *fiber.Route, policy *rou
 	host, _ := effectiveHost(route.Domains())
 	for i := range covering {
 		cover := &covering[i]
-		if !hostCovers(cover.domain, host) {
-			continue
-		}
-		if coversRoute(cover.prefix, route.Path, policy.equal) {
+		if cover.covers(route, host, policy.equal) {
 			set |= cover.set
 		}
 	}
