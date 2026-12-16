@@ -298,6 +298,48 @@ func Test_HTTPMiddleware_SeesRoutedPath(t *testing.T) {
 	}
 }
 
+// Test_HTTPMiddleware_KeepsCaseAndTrailingSlash pins that the middleware is handed the letter case and the trailing
+// slash the client sent, which the router ignores by default when it matches a route: it reads the c.Path() the
+// handlers behind it read. Folded the way the router folds a path for matching, a name in it such as "John" would
+// reach the middleware as "john".
+func Test_HTTPMiddleware_KeepsCaseAndTrailingSlash(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(HTTPMiddleware(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			r.Header.Set("X-Seen-Path", r.URL.Path)
+			next.ServeHTTP(w, r)
+		})
+	}))
+	app.Get("/users/:name", func(c fiber.Ctx) error {
+		return c.SendString(c.Get("X-Seen-Path") + "|" + c.Path() + "|" + c.Params("name"))
+	})
+
+	for target, want := range map[string]string{
+		"/users/John":  "/users/John|/users/John|John",
+		"/USERS/John":  "/USERS/John|/USERS/John|John",
+		"/Users/John/": "/Users/John/|/Users/John/|John",
+	} {
+		adaptorTestRequireRawOK(t, app, target, want)
+	}
+}
+
+// Test_HTTPMiddleware_OnPrefixCoversCaseAndTrailingSlash pins what the docs recommend over a guard that compares
+// r.URL.Path with the path it protects: mounted on a prefix, the middleware runs whatever the letter case and the
+// trailing slash of the request, since the router that picks the route picks the middleware.
+func Test_HTTPMiddleware_OnPrefixCoversCaseAndTrailingSlash(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use("/admin", HTTPMiddleware(func(http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusForbidden) })
+	}))
+	app.Get("/admin/settings", func(c fiber.Ctx) error { return c.SendString("settings") })
+
+	for _, target := range []string{"/admin/settings", "/admin/settings/", "/ADMIN/settings", "/Admin/Settings/"} {
+		adaptorTestRequireRawStatus(t, app, target, fiber.StatusForbidden)
+	}
+}
+
 func Test_ConvertRequest_RoutedPath(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
@@ -311,6 +353,28 @@ func Test_ConvertRequest_RoutedPath(t *testing.T) {
 
 	adaptorTestRequireRawOK(t, app, "/a/../public/%41%2Fb?x=1",
 		"/public/A/b|/public/A%2Fb|/public/A%2Fb?x=1|/public/A%2Fb?x=1")
+}
+
+// Test_ConvertRequest_KeepsCaseAndTrailingSlash pins that the request ConvertRequest builds keeps the letter case and
+// the trailing slash the client sent, as the request of an adapted middleware does.
+func Test_ConvertRequest_KeepsCaseAndTrailingSlash(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Get("/users/:name", func(c fiber.Ctx) error {
+		r, err := ConvertRequest(c, true)
+		if err != nil {
+			return err
+		}
+		return c.SendString(r.URL.Path + "|" + c.Path() + "|" + c.Params("name"))
+	})
+
+	for target, want := range map[string]string{
+		"/users/John":  "/users/John|/users/John|John",
+		"/USERS/John":  "/USERS/John|/USERS/John|John",
+		"/Users/John/": "/Users/John/|/Users/John/|John",
+	} {
+		adaptorTestRequireRawOK(t, app, target, want)
+	}
 }
 
 // Test_FiberHandler_RoutesTheURL pins that a Fiber handler served from
