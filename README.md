@@ -834,6 +834,21 @@ List of externally hosted middleware modules and maintained by the [Fiber team](
 
 For more articles, middlewares, examples, or tools, check our [awesome list](https://github.com/gofiber/awesome-fiber).
 
+## 🧩 Agent Skills
+
+This repository includes an agent-agnostic skills marketplace at [`.agents/plugins/marketplace.json`](.agents/plugins/marketplace.json). The `fiber` plugin in [`plugins/fiber/`](plugins/fiber/) bundles four skills that help coding agents write Fiber v3 code: `fiber-app-routing`, `fiber-middleware`, `fiber-context` and `fiber-v2-migration`.
+
+```bash
+# Add this repository as a marketplace, then install the plugin
+codex plugin marketplace add gofiber/fiber
+codex plugin add fiber@fiber
+
+claude plugin marketplace add gofiber/fiber
+claude plugin install fiber@fiber
+```
+
+Other agents can read the skill files directly from [`plugins/fiber/skills/`](plugins/fiber/skills/).
+
 ## 👍 Contribute
 
 If you want to say **Thank You** and/or support the active development of `Fiber`:
