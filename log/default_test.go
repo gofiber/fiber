@@ -292,6 +292,16 @@ func Test_LogfKeyAndValues(t *testing.T) {
 	}
 }
 
+func Test_LogwUnpairedKeepsCallerSlice(t *testing.T) {
+	t.Parallel()
+	var buf bytes.Buffer
+	l := &defaultLogger{stdlog: log.New(&buf, "", 0), level: LevelInfo, depth: 4}
+	fields := []any{"error", "not found", "id", 123}
+	l.Infow("test", fields[:3]...)
+	require.Equal(t, "[Info] test error=not found id=KEYVALS UNPAIRED\n", buf.String())
+	require.Equal(t, []any{"error", "not found", "id", 123}, fields)
+}
+
 func Test_SetLevel(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
