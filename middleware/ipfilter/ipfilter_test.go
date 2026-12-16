@@ -431,6 +431,8 @@ func Test_IPFilter_CustomIP(t *testing.T) {
 		{name: "an allowed override", ip: "203.0.113.9", config: Config{AllowedIPs: []string{"203.0.113.9"}}, want: fiber.StatusOK},
 		{name: "not the peer", ip: "203.0.113.9", config: Config{AllowedIPs: []string{"198.51.100.1"}}, want: fiber.StatusForbidden},
 		{name: "an override that is no address", ip: "unknown", config: Config{DeniedIPs: []string{"192.0.2.0/24"}}, want: fiber.StatusForbidden},
+		{name: "an override of 0.0.0.0", ip: "0.0.0.0", config: Config{DeniedIPs: []string{"192.0.2.0/24"}}, want: fiber.StatusForbidden},
+		{name: "an override of ::", ip: "::", config: Config{DeniedIPs: []string{"192.0.2.0/24"}}, want: fiber.StatusForbidden},
 		{name: "an override that returns the peer", ip: "198.51.100.1", config: Config{AllowedIPs: []string{"198.51.100.1"}}, want: fiber.StatusOK},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
