@@ -1114,6 +1114,9 @@ The `400` of a failed bind is documented when the route answers it:
 - Otherwise no `400` is documented: a bind without auto handling returns its
   error to the handler, which the default error handler answers with a `500`.
 
+Either way, `Body` fails a body whose media type no binder reads with
+`ErrUnprocessableEntity`, which the default error handler answers with a `422`.
+
 #### Learned at run time
 
 `openapi.LearnBindings(app)` registers an [`OnBind`](../api/hooks.md#onbind)
@@ -1121,7 +1124,9 @@ hook on the app; a second call does nothing. The first time a route binds a
 struct from a source, with a media type and an auto handling setting, the bind
 is stored for the route. Binds are stored by route (method, path pattern and
 host patterns), never by the request's URL, and a route removed or registered
-again while the app runs keeps its entries. The store therefore grows with every
+again while the app runs leaves its entries in the store. A route registered
+again documents nothing it learned before until a request reaches its binds
+again. The store therefore grows with every
 route ever registered and the structs those routes bind, never with traffic.
 The served document is built again on its next request, and
 `App.RoutesRevision()` does not change. As learning starts at setup, no bind is
