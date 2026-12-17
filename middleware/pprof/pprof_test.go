@@ -186,6 +186,7 @@ func Test_Pprof_Redirect_KeepsQuery(t *testing.T) {
 			{"/debug/pprof?debug=1", "/debug/pprof/?debug=1"},
 			{"/debug/pprof/heap/?debug=1", "/debug/pprof/heap?debug=1"},
 			{"/debug/pprof/goroutine/?debug=2&x=%2F", "/debug/pprof/goroutine?debug=2&x=%2F"},
+			{`/debug/pprof/heap/?a=\|{}&b=100%`, "/debug/pprof/heap?a=%5C%7C%7B%7D&b=100%25"},
 		} {
 			t.Run(m.name+tc.target, func(t *testing.T) {
 				t.Parallel()

@@ -57,6 +57,7 @@ func Test_Expvar_Redirect_KeepsQuery(t *testing.T) {
 	for _, tc := range []struct{ target, location string }{
 		{"/debug/vars/?r=cmd", "/debug/vars?r=cmd"},
 		{"/debug/vars/foo?r=mem&x=%2F", "/debug/vars?r=mem&x=%2F"},
+		{`/debug/vars/?a=\|{}&b=100%`, "/debug/vars?a=%5C%7C%7B%7D&b=100%25"},
 	} {
 		t.Run(tc.target, func(t *testing.T) {
 			t.Parallel()

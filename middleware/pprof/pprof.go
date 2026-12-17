@@ -117,10 +117,10 @@ func New(config ...Config) fiber.Handler {
 			}
 
 			// The query carries the profile options (debug, seconds), so it
-			// goes on as it was received, as the redirect middleware does.
-			if query := wiretarget.QueryOf(c.Request()); len(query) > 0 {
-				path += "?" + utils.UnsafeString(query)
-			}
+			// goes on as the redirect middleware carries it: as received,
+			// with the bytes no query of a URI holds percent-encoded, so
+			// the Location stays a URI reference.
+			path = wiretarget.WithRequestQuery(path, utils.UnsafeString(wiretarget.QueryOf(c.Request())))
 
 			return c.Redirect().To(path)
 		}

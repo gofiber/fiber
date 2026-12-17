@@ -36,12 +36,10 @@ func New(config ...Config) fiber.Handler {
 			return c.Next()
 		}
 
-		// The query carries the r filter, so it goes on as it was received,
-		// as the redirect middleware does.
-		location := prefix
-		if query := wiretarget.QueryOf(c.Request()); len(query) > 0 {
-			location += "?" + utils.UnsafeString(query)
-		}
+		// The query carries the r filter, so it goes on as the redirect
+		// middleware carries it: as received, with the bytes no query of a
+		// URI holds percent-encoded, so the Location stays a URI reference.
+		location := wiretarget.WithRequestQuery(prefix, utils.UnsafeString(wiretarget.QueryOf(c.Request())))
 
 		return c.Redirect().To(location)
 	}
