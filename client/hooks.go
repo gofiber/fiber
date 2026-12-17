@@ -89,10 +89,11 @@ func parserRequestURL(c *Client, req *Request) error {
 			return ErrURLFormat
 		}
 		// A relative request path must not extend the base URL's host, port, or userinfo.
+		sep := ""
 		if end == len(base) && uri != "" && uri[0] != '/' {
-			base += "/"
+			sep = "/"
 		}
-		uri = base + uri
+		uri = base + sep + uri
 		if !protocolCheck.MatchString(uri) {
 			return ErrURLFormat
 		}

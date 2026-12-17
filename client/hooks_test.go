@@ -321,37 +321,42 @@ func Test_Parser_Request_URL_Fragment(t *testing.T) {
 
 func Test_Parser_Request_URL_BaseURLComponents(t *testing.T) {
 	t.Parallel()
-	const origin = "https://example.com:8443"
+	const (
+		origin   = "https://example.com:8443"
+		wantHost = "example.com:8443"
+	)
 	for _, tc := range []struct {
-		name, base, target, wantURI, wantHash string
+		name, base, target, wantHost, wantURI, wantHash string
 	}{
-		{"base query", "/v1?version=1", "/users", "/v1/users", ""},
-		{"empty query", "/v1?", "/users", "/v1/users", ""},
-		{"base fragment", "/v1#part?ignored", "/users?page=2#top", "/v1/users?page=2", "top"},
-		{"both components", "/v1?x=1#base", "/users?k=a&k=b", "/v1/users?k=a&k=b", ""},
-		{"empty request", "/v1?x=1", "", "/v1", ""},
-		{"query only", "/v1?x=1", "?page=2", "/v1?page=2", ""},
-		{"no leading slash", "?x=1", "users", "/users", ""},
-		{"port suffix", "#part", "2/items", "/2/items", ""},
-		{"at sign", "?x=1", "@other.example/x", "/@other.example/x", ""},
-		{"text join", "/v1?x=1", "users", "/v1users", ""},
-		{"origin only no leading slash", "", "users", "/users", ""},
-		{"origin only port suffix", "", "2/items", "/2/items", ""},
-		{"origin only at sign", "", "@other.example/x", "/@other.example/x", ""},
-		{"origin only subdomain suffix", "", ".other.example/x", "/.other.example/x", ""},
-		{"origin only query only", "", "?page=2", "/?page=2", ""},
-		{"origin only text join after path", "/v1", "users", "/v1users", ""},
+		{"base query", origin + "/v1?version=1", "/users", wantHost, "/v1/users", ""},
+		{"empty query", origin + "/v1?", "/users", wantHost, "/v1/users", ""},
+		{"base fragment", origin + "/v1#part?ignored", "/users?page=2#top", wantHost, "/v1/users?page=2", "top"},
+		{"both components", origin + "/v1?x=1#base", "/users?k=a&k=b", wantHost, "/v1/users?k=a&k=b", ""},
+		{"empty request", origin + "/v1?x=1", "", wantHost, "/v1", ""},
+		{"query only", origin + "/v1?x=1", "?page=2", wantHost, "/v1?page=2", ""},
+		{"no leading slash", origin + "?x=1", "users", wantHost, "/users", ""},
+		{"port suffix", origin + "#part", "2/items", wantHost, "/2/items", ""},
+		{"at sign", origin + "?x=1", "@other.example/x", wantHost, "/@other.example/x", ""},
+		{"text join", origin + "/v1?x=1", "users", wantHost, "/v1users", ""},
+		{"origin only no leading slash", origin, "users", wantHost, "/users", ""},
+		{"origin only port suffix", origin, "2/items", wantHost, "/2/items", ""},
+		{"origin only at sign", origin, "@other.example/x", wantHost, "/@other.example/x", ""},
+		{"origin only subdomain suffix", origin, ".other.example/x", wantHost, "/.other.example/x", ""},
+		{"origin only query only", origin, "?page=2", wantHost, "/?page=2", ""},
+		{"text join without query", origin + "/v1", "users", wantHost, "/v1users", ""},
+		{"port override", "https://example.com", ":9000/x", "example.com", "/:9000/x", ""},
+		{"ipv6 literal", "https://[::1]:8443", "@other.example/x", "[::1]:8443", "/@other.example/x", ""},
+		{"bare host with relative path", "https://example.com", "users?page=2", "example.com", "/users?page=2", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			c := New().SetBaseURL(origin + tc.base)
-			req := AcquireRequest().SetURL(tc.target)
-			t.Cleanup(func() { ReleaseRequest(req) })
+			c := New().SetBaseURL(tc.base)
+			req := clientTestBRequest(t).SetURL(tc.target)
 
 			require.NoError(t, parserRequestURL(c, req))
 			uri := req.RawRequest.URI()
 			require.Equal(t, "https", string(uri.Scheme()))
-			require.Equal(t, "example.com:8443", string(uri.Host()))
+			require.Equal(t, tc.wantHost, string(uri.Host()))
 			require.Equal(t, tc.wantURI, string(uri.RequestURI()))
 			require.Equal(t, tc.wantHash, string(uri.Hash()))
 		})
@@ -367,36 +372,11 @@ func Test_Parser_Request_URL_BaseURLComponents(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			c := New().SetBaseURL(tc.base)
-			req := AcquireRequest().SetURL(tc.target)
-			t.Cleanup(func() { ReleaseRequest(req) })
+			req := clientTestBRequest(t).SetURL(tc.target)
 
 			require.ErrorIs(t, parserRequestURL(c, req), ErrURLFormat)
 		})
 	}
-
-	t.Run("origin without port cannot have port or host extended", func(t *testing.T) {
-		t.Parallel()
-		for _, tc := range []struct {
-			name, base, target, wantHost, wantURI string
-		}{
-			{"port override", "https://example.com", ":9000/x", "example.com", "/:9000/x"},
-			{"ipv6 literal", "https://[::1]:8443", "@other.example/x", "[::1]:8443", "/@other.example/x"},
-			{"bare host with relative path", "https://example.com", "users?page=2", "example.com", "/users?page=2"},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				t.Parallel()
-				c := New().SetBaseURL(tc.base)
-				req := AcquireRequest().SetURL(tc.target)
-				t.Cleanup(func() { ReleaseRequest(req) })
-
-				require.NoError(t, parserRequestURL(c, req))
-				uri := req.RawRequest.URI()
-				require.Equal(t, "https", string(uri.Scheme()))
-				require.Equal(t, tc.wantHost, string(uri.Host()))
-				require.Equal(t, tc.wantURI, string(uri.RequestURI()))
-			})
-		}
-	})
 }
 
 func Test_Parser_Request_Header(t *testing.T) {
