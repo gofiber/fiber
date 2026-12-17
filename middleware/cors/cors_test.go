@@ -497,10 +497,27 @@ func Test_CORS_ActualOptionsRequest(t *testing.T) {
 			require.Equal(t, wantExpose, corsTestHeader(ctx, fiber.HeaderAccessControlExposeHeaders))
 			require.Empty(t, corsTestHeader(ctx, fiber.HeaderAccessControlAllowMethods))
 			require.Empty(t, corsTestHeader(ctx, fiber.HeaderAccessControlMaxAge))
-			// An OPTIONS without Origin gets no CORS headers, so caches must key on Origin.
-			require.Equal(t, fiber.HeaderOrigin, corsTestHeader(ctx, fiber.HeaderVary))
+			// An OPTIONS without Origin gets no CORS headers and one with Access-Control-Request-Method
+			// gets the preflight answer, so caches must key on both.
+			require.Equal(t, "Origin, Access-Control-Request-Method", corsTestHeader(ctx, fiber.HeaderVary))
 		})
 	}
+}
+
+// Access-Control-Request-Method sent twice makes the OPTIONS request malformed:
+// it is neither a preflight nor a request whose response is shared.
+func Test_CORS_OptionsWithRepeatedRequestMethod(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(New(Config{AllowMethods: []string{fiber.MethodGet, fiber.MethodOptions}}))
+	app.Options("/", func(c fiber.Ctx) error { return c.SendString("options") })
+
+	ctx := corsTestRaw(t, app, "OPTIONS / HTTP/1.1\r\nHost: example.com\r\nOrigin: https://example.com\r\n"+
+		"Access-Control-Request-Method: GET\r\nAccess-Control-Request-Method: GET\r\n\r\n")
+
+	require.Equal(t, "options", string(ctx.Response.Body()))
+	require.Empty(t, corsTestAllowOrigin(ctx))
+	require.Equal(t, fiber.HeaderOrigin, corsTestHeader(ctx, fiber.HeaderVary))
 }
 
 func Test_CORS_AllowOriginsFunc(t *testing.T) {

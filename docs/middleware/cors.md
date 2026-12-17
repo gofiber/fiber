@@ -264,7 +264,7 @@ For CORS preflight requests to work correctly, these headers **must not be strip
 The middleware matches these header names case-insensitively, so lowercase names such as the ones HTTP/2 clients send also work when `DisableHeaderNormalizing` is set.
 
 :::warning Critical Preflight Requirement
-If an OPTIONS request lacks the `Access-Control-Request-Method` header, Fiber does not recognize it as a CORS preflight request. It is passed to your routes like any other request, which typically returns `405 Method Not Allowed` since most applications don't define explicit OPTIONS handlers. When such a request carries an `Origin` header, it is an actual cross-origin `OPTIONS` request (for example `fetch(url, { method: "OPTIONS" })`), and it gets the same CORS headers as other non-preflight requests.
+If an OPTIONS request lacks the `Access-Control-Request-Method` header, Fiber does not recognize it as a CORS preflight request. It is passed to your routes like any other request, which typically returns `405 Method Not Allowed` since most applications don't define explicit OPTIONS handlers. When such a request carries an `Origin` header, the middleware handles it as a non-preflight CORS request: an allowed origin gets `Access-Control-Allow-Origin` (plus `Access-Control-Allow-Credentials` and `Access-Control-Expose-Headers` when configured), and any other origin gets no CORS headers. Cross-origin, a browser sends it (for example for `fetch(url, { method: "OPTIONS" })`) only after a preflight that allowed `OPTIONS`, so list `OPTIONS` in `AllowMethods` if clients need it.
 :::
 
 ### CORS Response Headers (Set by Fiber)
@@ -356,7 +356,7 @@ The middleware sets these `Vary` headers:
 - Non-wildcard origins: `Vary: Origin` is set to cache responses per origin
 - Wildcard origins: no `Vary: Origin`; `Access-Control-Allow-Origin: *` is sent whether or not the request carries an `Origin` header, so every stored response serves a cross-origin request
 - Preflight requests: `Vary: Access-Control-Request-Method, Access-Control-Request-Headers, Origin`
-- OPTIONS without preflight headers: `Vary: Origin` to avoid cache poisoning
+- OPTIONS without preflight headers: `Vary: Origin`, and `Vary: Origin, Access-Control-Request-Method` when it carries an `Origin`, to avoid cache poisoning
 
 Ensure your infrastructure respects these `Vary` headers for correct caching behavior.
 

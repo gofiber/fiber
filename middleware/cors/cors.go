@@ -49,6 +49,7 @@ type headerLists struct {
 // that might write to them.
 var (
 	varyOrigin           = []string{fiber.HeaderOrigin}
+	varyOptions          = []string{fiber.HeaderOrigin, fiber.HeaderAccessControlRequestMethod}
 	varyPreflight        = []string{fiber.HeaderAccessControlRequestMethod, fiber.HeaderAccessControlRequestHeaders, fiber.HeaderOrigin}
 	varyPreflightPrivate = []string{
 		fiber.HeaderAccessControlRequestMethod,
@@ -188,7 +189,13 @@ func New(config ...Config) fiber.Handler {
 		isOptions := c.Method() == fiber.MethodOptions
 		isPreflight := false
 		if isOptions {
-			requestMethod, _ := headerlookup.Value(c, fiber.HeaderAccessControlRequestMethod)
+			requestMethod, ok := headerlookup.Value(c, fiber.HeaderAccessControlRequestMethod)
+			if !ok {
+				// Sent more than once, so the request is malformed: neither a
+				// preflight nor a request whose response is shared.
+				vary(c, varyOrigin)
+				return c.Next()
+			}
 			isPreflight = requestMethod != ""
 		}
 
@@ -217,9 +224,11 @@ func New(config ...Config) fiber.Handler {
 		// Omit allowMethods and allowHeaders, only used for pre-flight requests
 		if !isPreflight {
 			// See https://fetch.spec.whatwg.org/#cors-protocol-and-http-caches
-			// An OPTIONS without Origin gets no wildcard, so its response
-			// differs even when all origins are allowed.
-			if !allowAllOrigins || isOptions {
+			// An OPTIONS without Origin gets no wildcard, and one with
+			// Access-Control-Request-Method gets the preflight answer.
+			if isOptions {
+				vary(c, varyOptions)
+			} else if !allowAllOrigins {
 				vary(c, varyOrigin)
 			}
 			// An OPTIONS request from a disallowed origin keeps getting no
