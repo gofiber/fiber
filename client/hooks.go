@@ -83,16 +83,17 @@ func parserRequestURL(c *Client, req *Request) error {
 		if i := strings.IndexAny(base, "?#"); i >= 0 {
 			// Only the request supplies the URL query and fragment.
 			base = base[:i]
-			start, end := authorityBounds(base)
-			if start == end {
-				return ErrURLFormat
-			}
-			// Removing the delimiter must not let a relative path extend the host or port.
-			if end == len(base) && uri != "" && uri[0] != '/' {
-				base += "/"
-			}
 		}
-		uri = base + uri
+		start, end := authorityBounds(base)
+		if start == end {
+			return ErrURLFormat
+		}
+		// A relative request path must not extend the base URL's host, port, or userinfo.
+		sep := ""
+		if end == len(base) && uri != "" && uri[0] != '/' {
+			sep = "/"
+		}
+		uri = base + sep + uri
 		if !protocolCheck.MatchString(uri) {
 			return ErrURLFormat
 		}
