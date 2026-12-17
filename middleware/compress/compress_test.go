@@ -327,6 +327,28 @@ func Test_Compress_ETag(t *testing.T) {
 	}
 }
 
+// Under DisableHeaderNormalizing, a strong ETag set in another case than the
+// canonical one is still recalculated for the compressed body, and the
+// response carries the one recalculated line.
+func Test_Compress_ETagAsSpelled(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"etag", "Etag"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New(fiber.Config{DisableHeaderNormalizing: true})
+			app.Use(New())
+			app.Get("/", func(c fiber.Ctx) error {
+				c.Set(name, "\"orig\"")
+				return compressTestSendReadme(c)
+			})
+			resp := compressTestGet(t, app, "gzip")
+			body := apptest.BodyBytes(t, resp)
+			require.Equal(t, "gzip", resp.Header.Get(fiber.HeaderContentEncoding))
+			require.Equal(t, []string{string(etag.Generate(body))}, resp.Header.Values(fiber.HeaderETag))
+		})
+	}
+}
+
 func Test_Compress_Skip_Head(t *testing.T) {
 	t.Parallel()
 	handler := func(c fiber.Ctx) error {

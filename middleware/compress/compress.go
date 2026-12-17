@@ -141,14 +141,25 @@ func New(config ...Config) fiber.Handler {
 
 		compressWith(c, compressor, encoding)
 
-		if tag := c.GetRespHeader(fiber.HeaderETag); tag != "" && !strings.HasPrefix(tag, "W/") {
+		// Whatever case the handler spelled the name in under
+		// DisableHeaderNormalizing: field names are case-insensitive
+		// (RFC 9110 §5.1), and a strong tag left as it was would name the
+		// uncompressed representation.
+		respHeader := &c.Response().Header
+		canonical := headerlookup.Canonical(c) && fieldname.Canonical(respHeader)
+		if tag := fieldname.First(respHeader, fiber.HeaderETag, canonical); len(tag) > 0 && !strings.HasPrefix(string(tag), "W/") {
 			if c.GetRespHeader(fiber.HeaderContentEncoding) != "" {
+				var recalculated string
 				if c.Response().IsBodyStream() {
 					// The encoded bytes are not in memory to hash; a weak validator still names the representation.
-					c.Set(fiber.HeaderETag, "W/"+tag)
+					recalculated = "W/" + string(tag)
 				} else {
-					c.Set(fiber.HeaderETag, string(etag.Generate(c.Response().Body())))
+					recalculated = string(etag.Generate(c.Response().Body()))
 				}
+				// One line, under the canonical name: Set alone would leave a
+				// differently spelled line beside it naming the old bytes.
+				fieldname.Del(respHeader, fiber.HeaderETag, canonical)
+				c.Set(fiber.HeaderETag, recalculated)
 			}
 		}
 

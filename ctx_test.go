@@ -2482,6 +2482,21 @@ func Test_Ctx_Fresh_LastModifiedAsSpelled(t *testing.T) {
 	require.True(t, c.Fresh())
 }
 
+// Under DisableHeaderNormalizing, an ETag set in another case than the canonical one is read.
+func Test_Ctx_Fresh_ETagAsSpelled(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"etag", "Etag", "ETAG"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			c := apptest.Ctx(t, New(Config{DisableHeaderNormalizing: true}))
+			c.Request().Header.Set(HeaderIfNoneMatch, `"v"`)
+			c.Response().Header.DisableNormalizing()
+			c.Response().Header.Set(name, `"v"`)
+			require.True(t, c.Fresh())
+		})
+	}
+}
+
 // Test_Ctx_Fresh_MethodGuard verifies that freshness only applies to GET and
 // HEAD requests. RFC 9110 §13.1.3 requires If-Modified-Since to be ignored for
 // other methods, and a 304 Not Modified response is only defined for GET/HEAD.
