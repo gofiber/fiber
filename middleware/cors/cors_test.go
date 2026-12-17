@@ -517,7 +517,7 @@ func Test_CORS_OptionsWithRepeatedRequestMethod(t *testing.T) {
 
 	require.Equal(t, "options", string(ctx.Response.Body()))
 	require.Empty(t, corsTestAllowOrigin(ctx))
-	require.Equal(t, fiber.HeaderOrigin, corsTestHeader(ctx, fiber.HeaderVary))
+	require.Equal(t, "Origin, Access-Control-Request-Method", corsTestHeader(ctx, fiber.HeaderVary))
 }
 
 func Test_CORS_AllowOriginsFunc(t *testing.T) {

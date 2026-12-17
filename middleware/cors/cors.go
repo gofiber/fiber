@@ -193,7 +193,7 @@ func New(config ...Config) fiber.Handler {
 			if !ok {
 				// Sent more than once, so the request is malformed: neither a
 				// preflight nor a request whose response is shared.
-				vary(c, varyOrigin)
+				vary(c, varyOptions)
 				return c.Next()
 			}
 			isPreflight = requestMethod != ""
