@@ -49,6 +49,7 @@ type headerLists struct {
 // that might write to them.
 var (
 	varyOrigin           = []string{fiber.HeaderOrigin}
+	varyOptions          = []string{fiber.HeaderOrigin, fiber.HeaderAccessControlRequestMethod}
 	varyPreflight        = []string{fiber.HeaderAccessControlRequestMethod, fiber.HeaderAccessControlRequestHeaders, fiber.HeaderOrigin}
 	varyPreflightPrivate = []string{
 		fiber.HeaderAccessControlRequestMethod,
@@ -181,19 +182,21 @@ func New(config ...Config) fiber.Handler {
 			return c.Next()
 		}
 
-		// If it's a preflight request and doesn't have Access-Control-Request-Method header, it's outside the scope of CORS.
-		// The header is read only for OPTIONS, so plain cross-origin requests skip the lookup.
-		requestMethod := ""
-		if c.Method() == fiber.MethodOptions {
-			requestMethod, _ = headerlookup.Value(c, fiber.HeaderAccessControlRequestMethod)
-		}
-		if c.Method() == fiber.MethodOptions && requestMethod == "" {
-			// Response to OPTIONS request should not be cached but,
-			// some caching can be configured to cache such responses.
-			// To Avoid poisoning the cache, we include the Vary header
-			// for non-CORS OPTIONS requests:
-			vary(c, varyOrigin)
-			return c.Next()
+		// Only an OPTIONS request with Access-Control-Request-Method is a preflight.
+		// An OPTIONS request without it is an actual CORS request, handled like a
+		// simple one below. The header is read only for OPTIONS, so plain
+		// cross-origin requests skip the lookup.
+		isOptions := c.Method() == fiber.MethodOptions
+		isPreflight := false
+		if isOptions {
+			requestMethod, ok := headerlookup.Value(c, fiber.HeaderAccessControlRequestMethod)
+			if !ok {
+				// Sent more than once, so the request is malformed: neither a
+				// preflight nor a request whose response is shared.
+				vary(c, varyOptions)
+				return c.Next()
+			}
+			isPreflight = requestMethod != ""
 		}
 
 		// Set default allowOrigin to empty string
@@ -219,12 +222,20 @@ func New(config ...Config) fiber.Handler {
 
 		// Simple request
 		// Omit allowMethods and allowHeaders, only used for pre-flight requests
-		if c.Method() != fiber.MethodOptions {
-			if !allowAllOrigins {
-				// See https://fetch.spec.whatwg.org/#cors-protocol-and-http-caches
+		if !isPreflight {
+			// See https://fetch.spec.whatwg.org/#cors-protocol-and-http-caches
+			// An OPTIONS without Origin gets no wildcard, and one with
+			// Access-Control-Request-Method gets the preflight answer.
+			if isOptions {
+				vary(c, varyOptions)
+			} else if !allowAllOrigins {
 				vary(c, varyOrigin)
 			}
-			setSimpleHeaders(c, allowOrigin, &cfg, &lists)
+			// An OPTIONS request from a disallowed origin keeps getting no
+			// CORS headers at all, as before it was recognized as a CORS request.
+			if !isOptions || allowOrigin != "" {
+				setSimpleHeaders(c, allowOrigin, &cfg, &lists)
+			}
 			return c.Next()
 		}
 
