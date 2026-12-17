@@ -5,6 +5,8 @@ import (
 	"errors"
 	"os"
 	"runtime"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -438,6 +440,227 @@ func Test_Hook_OnMount(t *testing.T) {
 	})
 
 	app.Use("/sub", subApp)
+}
+
+func Test_Hook_OnBindReportsEachBind(t *testing.T) {
+	t.Parallel()
+	app := New()
+	var reports []BindData
+	app.Hooks().OnBind(func(_ Ctx, data BindData) { reports = append(reports, data) })
+	c := apptest.Ctx(t, app)
+	c.Request().Header.Set(HeaderContentType, MIMEApplicationJSON)
+	c.Request().SetBody([]byte(`{}`))
+	var h struct {
+		A string `header:"A"`
+	}
+	require.NoError(t, c.Bind().WithAutoHandling().Header(&h))
+	// Auto handling stays on for the later binds of the request until it is turned off; a report has it as it is then.
+	require.NoError(t, c.Bind().WithoutAutoHandling().Body(&h)) // Body reports once, not again through JSON
+	require.Error(t, c.Bind().Custom("missing", &h))
+	require.Equal(t, []BindData{
+		{Out: &h, Source: BindSourceHeader, AutoHandling: true},
+		{Out: &h, Source: BindSourceBody},
+	}, reports)
+}
+
+// Test_Hook_OnBindSources binds, with each Bind method, a request that fills every source with a JSON body. A bind
+// is reported before it decodes anything, so the body formats that fail on that body are reported all the same.
+func Test_Hook_OnBindSources(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		bind      func(b *Bind, out any) error
+		name      string
+		source    string // "" for a method that reports nothing
+		mediaType string
+	}{
+		{name: "Header", bind: (*Bind).Header, source: BindSourceHeader},
+		{name: "Cookie", bind: (*Bind).Cookie, source: BindSourceCookie},
+		{name: "Query", bind: (*Bind).Query, source: BindSourceQuery},
+		{name: "URI", bind: (*Bind).URI, source: BindSourceURI},
+		{name: "Body", bind: (*Bind).Body, source: BindSourceBody},
+		{name: "JSON", bind: (*Bind).JSON, source: BindSourceBody, mediaType: MIMEApplicationJSON},
+		{name: "XML", bind: (*Bind).XML, source: BindSourceBody, mediaType: MIMEApplicationXML},
+		{name: "Form", bind: (*Bind).Form, source: BindSourceBody, mediaType: MIMEApplicationForm},
+		{name: "CBOR", bind: (*Bind).CBOR, source: BindSourceBody, mediaType: MIMEApplicationCBOR},
+		{name: "MsgPack", bind: (*Bind).MsgPack, source: BindSourceBody, mediaType: MIMEApplicationMsgPack},
+		{name: "All once, not again for each source it binds", bind: (*Bind).All, source: BindSourceAll},
+		{name: "RespHeader not", bind: (*Bind).RespHeader},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := New()
+			var reports []BindData
+			app.Hooks().OnBind(func(_ Ctx, data BindData) { reports = append(reports, data) })
+			c := apptest.Ctx(t, app)
+			bindTestAllRequest().ApplyTo(c)
+			var out struct {
+				Name string `json:"name" query:"name"`
+			}
+			err := tc.bind(c.Bind(), &out)
+			var want []BindData
+			if tc.source != "" {
+				want = []BindData{{Out: &out, Source: tc.source, MediaType: tc.mediaType}}
+			}
+			require.Equal(t, want, reports, "the bind returned %v", err)
+		})
+	}
+}
+
+// Test_Hook_OnBindHandlers pins that the handlers run in the order they were registered, over several OnBind calls,
+// and that a nil handler is dropped rather than called: with nil ones only, nothing is stored for the binder to run.
+func Test_Hook_OnBindHandlers(t *testing.T) {
+	t.Parallel()
+	app := New()
+	app.Hooks().OnBind(nil)
+	require.Nil(t, app.hooks.onBind.Load())
+	var order []int
+	app.Hooks().OnBind(func(Ctx, BindData) { order = append(order, 1) })
+	app.Hooks().OnBind(nil,
+		func(Ctx, BindData) { order = append(order, 2) },
+		func(Ctx, BindData) { order = append(order, 3) })
+	c := apptest.Ctx(t, app)
+	require.NoError(t, c.Bind().Query(&struct{}{}))
+	require.Equal(t, []int{1, 2, 3}, order)
+}
+
+// Test_Hook_OnBindWhileBinding registers handlers while other goroutines bind, for the race detector: the binder
+// reads the handlers without a lock.
+func Test_Hook_OnBindWhileBinding(t *testing.T) {
+	t.Parallel()
+	app := New()
+	var reported atomic.Int64
+	var wg sync.WaitGroup
+	for range 4 {
+		c := apptest.Ctx(t, app)
+		wg.Go(func() {
+			for range 100 {
+				if err := c.Bind().Query(&struct{}{}); err != nil {
+					t.Error(err)
+				}
+			}
+		})
+	}
+	for range 10 {
+		app.Hooks().OnBind(func(Ctx, BindData) { reported.Add(1) })
+	}
+	wg.Wait()
+	reported.Store(0)
+	require.NoError(t, apptest.Ctx(t, app).Bind().Query(&struct{}{}))
+	require.Equal(t, int64(10), reported.Load(), "a bind after the registrations runs every handler")
+}
+
+// Test_Hook_OnBindHandlerBinds pins that the binds an OnBind handler makes on the context it receives are not
+// reported, so a handler that binds does not run again for its own bind: a request that binds once is one report.
+func Test_Hook_OnBindHandlerBinds(t *testing.T) {
+	t.Parallel()
+	app := New()
+	var reports []BindData
+	var hookErr error
+	sawTenant := false
+	app.Hooks().OnBind(func(c Ctx, data BindData) {
+		reports = append(reports, data)
+		if len(reports) > 3 {
+			return // bounds the recursion this test guards against, should it come back
+		}
+		var x struct {
+			Tenant string `header:"X-Tenant"`
+		}
+		hookErr = c.Bind().Header(&x)
+		sawTenant = x.Tenant == "acme"
+	})
+	app.Get("/", func(c Ctx) error {
+		var q struct {
+			ID string `query:"id"`
+		}
+		return c.Bind().Query(&q)
+	})
+	apptest.Expect(t, app, apptest.Req(MethodGet, "/?id=1", apptest.WithHeader("X-Tenant", "acme")), StatusOK)
+	require.NoError(t, hookErr)
+	require.True(t, sawTenant, "the handler's own bind fills its struct")
+	require.Len(t, reports, 1)
+	require.Equal(t, BindSourceQuery, reports[0].Source)
+}
+
+// contextBinder is a custom binder for text/json that binds the body as JSON with the context it receives, and
+// panics instead when panics is set.
+type contextBinder struct{ panics bool }
+
+func (*contextBinder) Name() string        { return "context" }
+func (*contextBinder) MIMETypes() []string { return []string{"text/json"} }
+
+func (b *contextBinder) Parse(c Ctx, out any) error {
+	if b.panics {
+		panic("parse")
+	}
+	return c.Bind().JSON(out)
+}
+
+// Test_Hook_OnBindCustomBinderBinds pins that Body reports its call once when it runs a custom binder, and not the
+// binds the binder makes with the context, also after a binder that panics, while Custom, which does not report,
+// leaves them reported.
+func Test_Hook_OnBindCustomBinderBinds(t *testing.T) {
+	t.Parallel()
+	app := New()
+	binder := &contextBinder{}
+	app.RegisterCustomBinder(binder)
+	var reports []BindData
+	app.Hooks().OnBind(func(_ Ctx, data BindData) { reports = append(reports, data) })
+	c := apptest.Ctx(t, app)
+	c.Request().Header.SetContentType("text/json")
+	c.Request().SetBody([]byte(`{"id":1}`))
+	var out struct {
+		ID int `json:"id"`
+	}
+	require.NoError(t, c.Bind().Body(&out))
+	require.Equal(t, 1, out.ID, "the binder's own bind fills the struct")
+	require.Equal(t, []BindData{{Out: &out, Source: BindSourceBody}}, reports, "Body reports once")
+	reports = nil
+	require.NoError(t, c.Bind().Custom("context", &out))
+	require.Equal(t, []BindData{{Out: &out, Source: BindSourceBody, MediaType: MIMEApplicationJSON}}, reports,
+		"Custom does not report, so the binder's own bind is reported")
+	binder.panics = true
+	require.PanicsWithValue(t, "parse", func() { require.NoError(t, c.Bind().Body(&out)) })
+	reports = nil
+	require.NoError(t, c.Bind().Query(&out))
+	require.Len(t, reports, 1, "the reports resume after a binder that panics")
+}
+
+// Test_Hook_OnBindHandlerPanics pins that a handler that panics leaves the later binds of the request reported.
+func Test_Hook_OnBindHandlerPanics(t *testing.T) {
+	t.Parallel()
+	app := New()
+	var reports int
+	app.Hooks().OnBind(func(Ctx, BindData) {
+		reports++
+		if reports == 1 {
+			panic("first bind")
+		}
+	})
+	c := apptest.Ctx(t, app)
+	var q struct{}
+	require.PanicsWithValue(t, "first bind", func() { require.NoError(t, c.Bind().Query(&q)) })
+	require.NoError(t, c.Bind().Query(&q))
+	require.Equal(t, 2, reports)
+}
+
+// Test_Hook_OnBindMountedApp pins that the binds of a mounted app's handlers reach the OnBind handlers of the app
+// that serves the request, whose context they run with, and not those of the mounted app.
+func Test_Hook_OnBindMountedApp(t *testing.T) {
+	t.Parallel()
+	app, sub := New(), New()
+	var served, mounted []string
+	app.Hooks().OnBind(func(_ Ctx, data BindData) { served = append(served, data.Source) })
+	sub.Hooks().OnBind(func(_ Ctx, data BindData) { mounted = append(mounted, data.Source) })
+	sub.Get("/q", func(c Ctx) error {
+		var q struct {
+			A string `query:"a"`
+		}
+		return c.Bind().Query(&q)
+	})
+	app.Use("/sub", sub)
+	apptest.Expect(t, app, "/sub/q?a=1", StatusOK)
+	require.Equal(t, []string{BindSourceQuery}, served)
+	require.Empty(t, mounted)
 }
 
 // Test_executeOnRouteHooks_ErrorWithMount pins that the route and name hooks of

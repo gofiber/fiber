@@ -221,6 +221,7 @@ func statusHasNoBody(code string) bool {
 type routePolicy struct {
 	equal               segmentEqual
 	custom              map[codeSite]middlewareKind // by where the constructor of each Config.Middleware handler was written
+	learned             map[learnedKey][]bindDoc    // the binds LearnBindings learned for the routes; nil for Generate
 	infer               func(route *fiber.Route, name string) bool
 	defaultProduces     string
 	defaultConsumes     string
@@ -268,6 +269,7 @@ func newRoutePolicy(cfg *Config, env specEnv) routePolicy {
 	return routePolicy{
 		customAuth:          customAuth,
 		custom:              customKinds(cfg.Middleware),
+		learned:             env.learned,
 		infer:               cfg.InferMiddleware,
 		names:               names,
 		equal:               env.equal,
@@ -295,27 +297,38 @@ type routeFacts struct {
 	bodyType           string
 	tags               []string
 	declared           []RouteParameter
+	bound              []RouteParameterModel // what the route's handlers bind, as LearnBindings learned it
 	chain              middlewareSet
 	authReplaced       middlewareSet // custom authentication middleware whose scheme and 401/403 an explicit Security replaces
 	documentsInput     bool
 	parametersDeclared bool
 	badRequest         bool
+	boundBadRequest    bool // a handler binds with auto handling, which answers 400 to a request that does not bind
 }
 
-// resolveRoute fills unset route metadata from handler names, groups, app-wide media types and recognized middleware.
+// resolveRoute fills unset route metadata from handler names, the binds learned for the route's handlers, groups,
+// app-wide media types and recognized middleware.
 func resolveRoute(r *fiber.Route, covering []coveringMiddleware, policy *routePolicy) routeFacts {
 	// A private copy: what the generator derives from it must not reach the Operation every route copy shares.
 	doc := cloneOperation(r.Annotation(operationAnnotation{}))
 	handler := routeHandlerName(r, doc)
+	// The binds of the Use routes in front of the route come before those of its own handlers, so on a name clash the
+	// handler closest to the route wins, as a later parameter replaces an earlier one.
+	bound, body, boundBadRequest := bindParts(r.Method, append(coveringBinds(covering, r, policy.equal), learnedBinds(policy.learned, r)...))
+	if doc.RequestBody == nil {
+		doc.RequestBody = body // the body the route declares wins
+	}
 	facts := routeFacts{
-		doc:         doc,
-		summary:     doc.Summary,
-		tags:        doc.Tags,
-		respType:    doc.Produces,
-		ownConsumes: doc.Consumes,
-		bodyType:    doc.Consumes,
+		doc:             doc,
+		summary:         doc.Summary,
+		tags:            doc.Tags,
+		respType:        doc.Produces,
+		ownConsumes:     doc.Consumes,
+		bodyType:        doc.Consumes,
+		bound:           bound,
+		boundBadRequest: boundBadRequest,
 		documentsInput: doc.RequestBody != nil || len(doc.ParameterModels) > 0 ||
-			len(doc.Parameters) > 0,
+			len(doc.Parameters) > 0 || len(bound) > 0,
 	}
 	if facts.summary == "" && policy.handlerSummaries {
 		facts.summary = summaryFromFuncName(handler)

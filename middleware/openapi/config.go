@@ -324,8 +324,9 @@ type Config struct {
 	// DisableMiddlewareInference stops documenting what recognized middleware on a route's path adds. Optional. Default: false
 	DisableMiddlewareInference bool
 
-	// DisableValidationResponses stops documenting the 400 a configured StructValidator makes possible; a typed route
-	// still documents the 400 it answers to a request that does not bind. Optional. Default: false
+	// DisableValidationResponses stops documenting the 400 a configured StructValidator makes possible; a typed route,
+	// and a route whose handlers bind with auto handling, still document the 400 they answer to a request that does
+	// not bind. Optional. Default: false
 	DisableValidationResponses bool
 
 	// DisableRateLimitHeaders stops documenting the limiter headers on 2xx responses and Retry-After on the 429 (the 429 stays). Optional. Default: false

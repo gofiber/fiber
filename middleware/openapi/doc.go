@@ -207,10 +207,16 @@ func docSetDescription(desc string) func(op *Operation) {
 }
 
 func validateMediaType(typ string) string {
-	if _, _, err := mime.ParseMediaType(typ); err != nil || !strings.Contains(typ, "/") {
+	if !isMediaType(typ) {
 		panic("invalid media type: " + typ)
 	}
 	return typ
+}
+
+// isMediaType reports whether typ is a parseable type/subtype.
+func isMediaType(typ string) bool {
+	_, _, err := mime.ParseMediaType(typ)
+	return err == nil && strings.Contains(typ, "/")
 }
 
 func optionalMediaType(typ string) string {

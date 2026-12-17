@@ -1648,6 +1648,11 @@ func Test_OpenAPI_DefaultsBadRequest(t *testing.T) {
 	typed := func(opts ...TypedOption) func(app *fiber.App) {
 		return func(app *fiber.App) { Typed(app, fiber.MethodPost, "/api/o/:id", handler, opts...) }
 	}
+	autoTenant := func(c fiber.Ctx) error { var h tenantOnly; return c.Bind().WithAutoHandling().Header(&h) }
+	learned := func(app *fiber.App) {
+		LearnBindings(app)
+		app.Post("/api/o/:id", autoTenant)
+	}
 	cfg := Config{Defaults: []Defaults{{
 		PathPrefix: "/api", Responses: map[int]RouteResponse{fiber.StatusBadRequest: {Description: "Invalid input"}},
 	}}}
@@ -1658,6 +1663,7 @@ func Test_OpenAPI_DefaultsBadRequest(t *testing.T) {
 		want      string
 	}{
 		{name: "wins over a typed route's", register: typed(), want: "Invalid input"},
+		{name: "wins over a bind's with auto handling", register: learned, want: "Invalid input"},
 		// The 400 of a validator and of a strict route won before a typed route documented that of a failed bind,
 		// and still do.
 		{name: "loses to a validator's", register: typed(), validator: stubValidator{}, want: "Bad Request"},
@@ -1667,6 +1673,8 @@ func Test_OpenAPI_DefaultsBadRequest(t *testing.T) {
 			t.Parallel()
 			app := fiber.New(fiber.Config{StructValidator: tc.validator})
 			tc.register(app)
+			// A learned bind needs a request that reaches it.
+			apptest.Do(t, app, apptest.Req(fiber.MethodPost, "/api/o/1"))
 			require.Equal(t, tc.want, rfResp(t, modelSpec(t, app, cfg), "/api/o/{id}", "post", "400")["description"])
 		})
 	}

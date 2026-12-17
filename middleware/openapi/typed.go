@@ -412,26 +412,41 @@ func documentTyped(route *RouteDoc, method string, req, res reflect.Type, status
 	}
 }
 
-// documentTypedRequest documents the parameters and the body of a typed route's request type.
+// documentTypedRequest documents the parameters and the body of a typed route's request type; consumes, when set,
+// replace the media types its tags pick for the body.
 func documentTypedRequest(route *RouteDoc, method string, req reflect.Type, consumes []string) {
-	if reqType := derefType(req); reqType.Kind() == reflect.Struct {
-		model := reflect.New(reqType).Interface()
-		for _, location := range [...]ParamLocation{ParamInPath, ParamInQuery, ParamInHeader, ParamInCookie} {
-			if hasTaggedField(reqType, modelTagByLocation[location]) {
-				// Only the fields tagged for the location: Typed binds nothing else from it, unlike Params,
-				// which also documents an untagged field under its Go name.
-				route.apply(func(op *Operation) {
-					op.ParameterModels = append(op.ParameterModels, RouteParameterModel{In: location, Model: model, taggedOnly: true})
-				})
-			}
+	models, body, media := typedRequestParts(method, req)
+	if len(models) > 0 {
+		route.apply(func(op *Operation) { op.ParameterModels = append(op.ParameterModels, models...) })
+	}
+	if body != nil {
+		if consumes == nil {
+			consumes = media
 		}
-		if hasBodyFields(reqType) && !isBodylessMethod(method) {
-			if consumes == nil {
-				consumes = bodyMediaTypes(reqType)
-			}
-			route.Accepts(model, consumes...)
+		route.Accepts(body, consumes...)
+	}
+}
+
+// typedRequestParts splits a request type as a typed route binds it: a parameter model for each location it has
+// tagged fields for, and the body, with the media types its tags bind it from (none for JSON), unless method takes
+// no body. A type that is not a struct has no parts.
+func typedRequestParts(method string, req reflect.Type) (models []RouteParameterModel, body any, media []string) { //nolint:nonamedreturns // three results read better named
+	reqType := derefType(req)
+	if reqType.Kind() != reflect.Struct {
+		return nil, nil, nil
+	}
+	model := reflect.New(reqType).Interface()
+	for _, location := range [...]ParamLocation{ParamInPath, ParamInQuery, ParamInHeader, ParamInCookie} {
+		if hasTaggedField(reqType, modelTagByLocation[location]) {
+			// Only the fields tagged for the location: Typed binds nothing else from it, unlike Params,
+			// which also documents an untagged field under its Go name.
+			models = append(models, RouteParameterModel{In: location, Model: model, taggedOnly: true})
 		}
 	}
+	if hasBodyFields(reqType) && !isBodylessMethod(method) {
+		body, media = model, bodyMediaTypes(reqType)
+	}
+	return models, body, media
 }
 
 // bodyMediaTypes picks the media types a typed request body is documented under: the default (JSON) while a field
