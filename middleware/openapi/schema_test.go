@@ -918,11 +918,13 @@ type validated struct {
 	Labels   []string `json:"labels" validate:"unique,eq=2"`
 	People   []string `json:"people" validate:"unique=Name"`
 	Raw      []byte   `json:"raw" validate:"eq=3"`
+	RawNE    []byte   `json:"raw_ne" validate:"ne=3"`
 	Level    int      `json:"level" validate:"eq=3"`
 	NotZero  int      `json:"not_zero" validate:"ne=0"`
 	Port     int      `json:"port" validate:"port"`
 	OptPort  int      `json:"opt_port,omitempty" validate:"omitempty,port"`
 	Quoted   int      `json:"quoted,string" validate:"eq=4"`
+	QuotedNE int      `json:"quoted_ne,string" validate:"ne=4"`
 	Flag     bool     `json:"flag" validate:"eq=true"`
 }
 
@@ -952,8 +954,10 @@ func Test_OpenAPI_MoreValidateRules(t *testing.T) {
 		"opt_port":  rfM{"type": "integer"},
 		"opt_ascii": pattern("^[\\x00-\\x7F]*$"),
 		// A quoted number is compared as a number.
-		"quoted": str,
-		"raw":    rfM{"type": "string", "format": "byte"},
+		"quoted":    str,
+		"quoted_ne": str,
+		"raw":       rfM{"type": "string", "format": "byte"},
+		"raw_ne":    rfM{"type": "string", "format": "byte"},
 	}, requireProps(t, SchemaOf(validated{})))
 }
 

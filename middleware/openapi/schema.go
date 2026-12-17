@@ -841,13 +841,14 @@ func (t *validateTarget) pattern(expression string) {
 	}
 }
 
-// single is the one-value enum a scalar must equal, or nil for a schema that is not a scalar.
+// single is the one-value enum a scalar must equal, or nil for a schema that is not a scalar
+// or whose JSON string form is not compared as a string ([]byte length or json:",string" values).
 func (t *validateTarget) single(value string) []any {
+	if t.bytes || t.numeric {
+		return nil
+	}
 	switch t.schema[schemaKeyType] {
 	case schemaTypeString, schemaTypeInteger, schemaTypeNumber, schemaTypeBoolean:
-		if (t.bytes || t.numeric) && t.schema[schemaKeyType] != schemaTypeString {
-			return nil
-		}
 		return []any{inferExampleValue(value, t.schema)}
 	default:
 		return nil
@@ -861,9 +862,6 @@ func (t *validateTarget) equal(value string) {
 		t.bound(value, lowerBound)
 		t.bound(value, upperBound)
 	default:
-		if t.bytes || t.numeric {
-			return
-		}
 		if enum := t.single(value); enum != nil {
 			t.schema[schemaKeyEnum] = enum
 		}
