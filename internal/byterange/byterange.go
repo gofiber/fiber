@@ -204,7 +204,11 @@ func ifRangeMatches(ifRange []byte, resp *fasthttp.Response, now time.Time) bool
 		return ifRange[0] == '"' && len(etag) > 0 && etag[0] == '"' && bytes.Equal(etag, ifRange)
 	}
 
-	lastModified := fieldname.First(&resp.Header, fasthttp.HeaderLastModified, false)
+	// The file server's own line comes first; another spelling counts only when it wrote none.
+	lastModified := resp.Header.Peek(fasthttp.HeaderLastModified)
+	if len(lastModified) == 0 {
+		lastModified = fieldname.First(&resp.Header, fasthttp.HeaderLastModified, false)
+	}
 	if !bytes.Equal(lastModified, ifRange) {
 		return false
 	}
