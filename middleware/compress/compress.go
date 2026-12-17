@@ -147,7 +147,7 @@ func New(config ...Config) fiber.Handler {
 		// uncompressed representation.
 		respHeader := &c.Response().Header
 		canonical := headerlookup.Canonical(c) && fieldname.Canonical(respHeader)
-		if tag := fieldname.First(respHeader, fiber.HeaderETag, canonical); len(tag) > 0 && !strings.HasPrefix(utils.UnsafeString(tag), "W/") {
+		if tag := strongTag(respHeader, canonical); len(tag) > 0 {
 			if c.GetRespHeader(fiber.HeaderContentEncoding) != "" {
 				var recalculated string
 				if c.Response().IsBodyStream() {
@@ -167,6 +167,17 @@ func New(config ...Config) fiber.Handler {
 
 		return nil
 	}
+}
+
+// strongTag returns the first strong tag among the ETag lines, so a weak line
+// before it does not leave the strong one naming the uncompressed bytes.
+func strongTag(h *fasthttp.ResponseHeader, canonical bool) []byte { //nolint:revive // flag-parameter: canonical is a property of the header store
+	for _, tag := range fieldname.Lines(h, fiber.HeaderETag, canonical) {
+		if len(tag) > 0 && !strings.HasPrefix(utils.UnsafeString(tag), "W/") {
+			return tag
+		}
+	}
+	return nil
 }
 
 // supportedEncodings lists the content codings the middleware can produce, in preference order.

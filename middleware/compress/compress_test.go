@@ -349,6 +349,39 @@ func Test_Compress_ETagAsSpelled(t *testing.T) {
 	}
 }
 
+// The compressed response carries one tag of its own bytes when etag.New(), which writes the name as Etag under
+// DisableHeaderNormalizing, runs behind it, and when a weak line comes before the strong one.
+func Test_Compress_ETagRecalculatedOnce(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		setup func(app *fiber.App)
+		name  string
+	}{
+		{name: "etag middleware behind", setup: func(app *fiber.App) {
+			app.Use(etag.New())
+			app.Get("/", compressTestSendReadme)
+		}},
+		{name: "weak line before a strong one", setup: func(app *fiber.App) {
+			app.Get("/", func(c fiber.Ctx) error {
+				c.Response().Header.Add("etag", `W/"old"`)
+				c.Response().Header.Add(fiber.HeaderETag, `"old"`)
+				return compressTestSendReadme(c)
+			})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New(fiber.Config{DisableHeaderNormalizing: true})
+			app.Use(New())
+			tc.setup(app)
+			resp := compressTestGet(t, app, "gzip")
+			body := apptest.BodyBytes(t, resp)
+			require.Equal(t, "gzip", resp.Header.Get(fiber.HeaderContentEncoding))
+			require.Equal(t, []string{string(etag.Generate(body))}, resp.Header.Values(fiber.HeaderETag))
+		})
+	}
+}
+
 func Test_Compress_Skip_Head(t *testing.T) {
 	t.Parallel()
 	handler := func(c fiber.Ctx) error {
