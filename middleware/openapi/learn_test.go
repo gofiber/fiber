@@ -193,6 +193,52 @@ func Test_OpenAPI_LearnBindingsPerMethod(t *testing.T) {
 	require.NotContains(t, post, "header:X-Tenant", "a Use handler's bind covers only the methods it ran for")
 }
 
+// Test_OpenAPI_LearnBindingsKeepTheOrderFirstLearned pins the order a route keeps its learned binds in, which
+// decides a parameter clash: the order they were first made, a struct bound twice the same way in its first place.
+func Test_OpenAPI_LearnBindingsKeepTheOrderFirstLearned(t *testing.T) {
+	t.Parallel()
+	ordersOnDemand := func(c fiber.Ctx) error {
+		if fiber.Query[string](c, "orders") != "" {
+			return headersThenNext[orderHeaders](c)
+		}
+		return c.Next()
+	}
+	for _, tc := range []struct {
+		register func(app *fiber.App)
+		name     string
+		targets  []string // the requests made, in order
+	}{
+		{
+			// tenantHeader's second bind is its first: orderHeaders, bound in between, comes after it.
+			name: "a struct bound twice",
+			register: func(app *fiber.App) {
+				app.Get("/x", headersThenNext[tenantHeader], headersThenNext[orderHeaders], bindHeaders[tenantHeader])
+			},
+			targets: []string{"/x"},
+		},
+		{
+			// orderHeaders' handler runs first, but its bind is learned after tenantHeader's.
+			name:     "a bind a later request makes",
+			register: func(app *fiber.App) { app.Get("/x", ordersOnDemand, bindHeaders[tenantHeader]) },
+			targets:  []string{"/x", "/x?orders=1"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			LearnBindings(app)
+			tc.register(app)
+			app.Use(New())
+			for _, target := range tc.targets {
+				apptest.Expect(t, app, apptest.Req(fiber.MethodGet, target, apptest.WithHeader("X-Tenant", "acme")), fiber.StatusOK)
+			}
+			tenant := chainParams(t, modelOperation(t, mountedSpec(t, app), "/x", "get"))["header:X-Tenant"]
+			require.Equal(t, true, tenant["required"], "orderHeaders' X-Tenant, learned last, wins the clash")
+			require.NotContains(t, tenant, "description", "not tenantHeader's")
+		})
+	}
+}
+
 func Test_OpenAPI_LearnBindingsUnderTheRouteMatchedLast(t *testing.T) {
 	t.Parallel()
 	bindAfterNext := func(c fiber.Ctx) error { err := c.Next(); var h orderHeaders; _ = c.Bind().Header(&h); return err } //nolint:errcheck // learned, not checked

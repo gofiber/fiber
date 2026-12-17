@@ -1083,10 +1083,13 @@ document a parameter of the same name and location, the route's own declaration
 (`Parameter`, `AddParameter`, `Params` or a typed route's request) wins, then
 the parameters of [recognized middleware](#recognized-middleware), then the
 binds, and `Defaults` last. Among the binds, a later one replaces an earlier
-one, so a later handler's bind wins. A header's name matches in any case, as
-HTTP compares header names, so a bound `X-Tenant` and a declared `x-tenant` are
-one parameter, under the winner's spelling; the names of the other locations
-match as written. The request body is one schema: the route's own body wins,
+one. A route keeps its binds in the order they were first learned, which is the
+order of its handlers when one request reaches them all, and a struct it binds
+twice the same way is kept once, where it was first learned: with handlers that
+bind `A`, `B` and then `A` again, `B` wins a clash. A header's name matches in
+any case, as HTTP compares header names, so a bound `X-Tenant` and a declared
+`x-tenant` are one parameter, under the winner's spelling; the names of the
+other locations match as written. The request body is one schema: the route's own body wins,
 else the first body its handlers bind, those of the `Use` handlers in front of
 it first.
 
