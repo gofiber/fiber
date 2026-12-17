@@ -335,7 +335,7 @@ The model provides:
   `Bind` reads, skipping fields tagged for another location. An untagged field
   is documented under its Go name, which `Bind` matches; `Typed` documents
   tagged fields only (see [Typed routes](#typed-routes)). Of the fields `Bind`
-  finds under one name, a header's in any case, only the one it fills is
+  finds under one name, any but a cookie's in any case, only the one it fills is
   documented: a struct's own field, the first of them, before one an embedded
   struct promotes, and none when two of its embedded structs promote the name,
   at any depth. A field is required when a `validate` rule or its tag's
