@@ -71,14 +71,18 @@ func Test_classify(t *testing.T) {
 func Test_ifRangeMatches(t *testing.T) {
 	t.Parallel()
 	const modified = "Thu, 02 Jan 2020 03:04:05 GMT"
+	const other = "Tue, 01 Jan 2019 00:00:00 GMT"
 	modifiedAt := time.Date(2020, time.January, 2, 3, 4, 5, 0, time.UTC)
 
 	tests := []struct {
-		name         string
-		ifRange      string
-		lastModified string
-		etag         string
-		want         bool
+		name                string
+		ifRange             string
+		lastModified        string
+		lastModifiedName    string
+		handlerLastModified string
+		etag                string
+		etagName            string
+		want                bool
 	}{
 		{name: "exact date", ifRange: modified, lastModified: modified, want: true},
 		{name: "exact date with spaces around", ifRange: "  " + modified + " ", lastModified: modified, want: true},
@@ -94,6 +98,11 @@ func Test_ifRangeMatches(t *testing.T) {
 		{name: "weak tag is never strong", ifRange: `W/"v1"`, etag: `W/"v1"`, want: false},
 		{name: "weak tag against a strong ETag", ifRange: `W/"v1"`, etag: `"v1"`, want: false},
 		{name: "tag is not compared with the date", ifRange: `"v1"`, lastModified: modified, want: false},
+		{name: "strong tag, ETag spelled etag", ifRange: `"v1"`, etag: `"v1"`, etagName: "etag", want: true},
+		{name: "strong tag, ETag spelled Etag", ifRange: `"v1"`, etag: `"v1"`, etagName: "Etag", want: true},
+		{name: "exact date, Last-Modified spelled last-modified", ifRange: modified, lastModified: modified, lastModifiedName: "last-modified", want: true},
+		{name: "file server's date beside a handler's last-modified", ifRange: modified, lastModified: modified, handlerLastModified: other, want: true},
+		{name: "handler's last-modified beside the file server's date", ifRange: other, lastModified: modified, handlerLastModified: other, want: false},
 		{name: "date is not compared with the ETag", ifRange: modified, etag: modified, want: false},
 	}
 
@@ -101,11 +110,25 @@ func Test_ifRangeMatches(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			var resp fasthttp.Response
+			if tc.lastModifiedName != "" || tc.etagName != "" || tc.handlerLastModified != "" {
+				resp.Header.DisableNormalizing()
+			}
+			if tc.handlerLastModified != "" {
+				resp.Header.Set("last-modified", tc.handlerLastModified)
+			}
 			if tc.lastModified != "" {
-				resp.Header.Set(fasthttp.HeaderLastModified, tc.lastModified)
+				name := tc.lastModifiedName
+				if name == "" {
+					name = fasthttp.HeaderLastModified
+				}
+				resp.Header.Set(name, tc.lastModified)
 			}
 			if tc.etag != "" {
-				resp.Header.Set(fasthttp.HeaderETag, tc.etag)
+				name := tc.etagName
+				if name == "" {
+					name = fasthttp.HeaderETag
+				}
+				resp.Header.Set(name, tc.etag)
 			}
 			require.Equal(t, tc.want, ifRangeMatches([]byte(tc.ifRange), &resp, modifiedAt.Add(time.Hour)))
 		})

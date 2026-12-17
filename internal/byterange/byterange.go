@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/utils/v2"
 	"github.com/valyala/fasthttp"
 )
@@ -198,11 +199,16 @@ func ifRangeMatches(ifRange []byte, resp *fasthttp.Response, now time.Time) bool
 	}
 
 	if ifRange[0] == '"' || strings.HasPrefix(utils.UnsafeString(ifRange), weakPrefix) {
-		etag := resp.Header.Peek(fasthttp.HeaderETag)
+		// Whatever case the caller spelled the name in: field names are case-insensitive (RFC 9110 §5.1).
+		etag := fieldname.First(&resp.Header, fasthttp.HeaderETag, false)
 		return ifRange[0] == '"' && len(etag) > 0 && etag[0] == '"' && bytes.Equal(etag, ifRange)
 	}
 
+	// The file server's own line comes first; another spelling counts only when it wrote none.
 	lastModified := resp.Header.Peek(fasthttp.HeaderLastModified)
+	if len(lastModified) == 0 {
+		lastModified = fieldname.First(&resp.Header, fasthttp.HeaderLastModified, false)
+	}
 	if !bytes.Equal(lastModified, ifRange) {
 		return false
 	}

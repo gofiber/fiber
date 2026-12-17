@@ -651,7 +651,8 @@ func (r *DefaultReq) Fresh() bool {
 		}
 		app := r.c.app
 		response := &r.c.fasthttp.Response
-		etag := app.toString(response.Header.Peek(HeaderETag))
+		// Read whatever case the name was set in under DisableHeaderNormalizing, as Last-Modified below.
+		etag := app.toString(fieldname.First(&response.Header, HeaderETag, !app.config.DisableHeaderNormalizing))
 		if etag == "" {
 			return false
 		}
