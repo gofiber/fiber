@@ -240,11 +240,15 @@ func structSchema(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRegi
 		hasExample bool
 		required   bool
 		tagged     bool
+		// hidden marks a field openapi:"-" hides: never documented itself, it keeps the deeper fields of its name
+		// out of the schema.
+		hidden bool
 	}
 	type embedRef struct {
 		t        reflect.Type
 		count    int // the paths that reach t at this depth, up to 2: a field reached twice is ambiguous
 		optional bool
+		hidden   bool // reached through an embedded struct openapi:"-" hides
 	}
 
 	// A non-omitempty JSON or XML field is always written, so required; a form field needs a validate rule.
@@ -268,13 +272,18 @@ func structSchema(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRegi
 		for _, ref := range level {
 			for i := range ref.t.NumField() {
 				field := ref.t.Field(i)
+				// A hidden field is left out of the schema, but encoding/json still fills it under its name, so it
+				// still shadows the deeper fields of that name: it stays a candidate that is never documented.
+				hidden := ref.hidden || hiddenField(&field)
 
 				if ref.t == t && field.Name == "_" {
-					applyOpenAPITag(&field, objectMeta)
+					if !hidden {
+						applyOpenAPITag(&field, objectMeta)
+					}
 					continue
 				}
 				if ref.t == t && field.Type == xmlNameType && reg.tagKey() == tagXML {
-					if name, _, _ := utils.CutByte(field.Tag.Get(tagXML), ','); name != "" && name != "-" {
+					if name, _, _ := utils.CutByte(field.Tag.Get(tagXML), ','); name != "" && name != "-" && !hidden {
 						objectMeta["xml"] = map[string]any{keyNameField: name}
 					}
 					continue
@@ -311,12 +320,23 @@ func structSchema(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRegi
 						continue
 					}
 					queued[embeddedType] = len(nextLevel)
-					nextLevel = append(nextLevel, embedRef{t: embeddedType, count: ref.count, optional: optional})
+					nextLevel = append(nextLevel, embedRef{t: embeddedType, count: ref.count, optional: optional, hidden: hidden})
 					continue
 				}
 
 				if name == "" {
 					name = field.Name
+				}
+
+				if hidden {
+					// No schema is built for it, so its type adds no component either.
+					if _, ok := candidates[name]; !ok {
+						order = append(order, name)
+					}
+					for range ref.count {
+						candidates[name] = append(candidates[name], fieldCandidate{tagged: tagInfo.name != "", hidden: true})
+					}
+					continue
 				}
 
 				fieldSchema := typeSchema(field.Type, visited, reg)
@@ -383,6 +403,10 @@ func structSchema(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRegi
 					continue
 				}
 				chosen = taggedIdx
+			}
+			if cands[chosen].hidden {
+				dropped[name] = true // the hidden field takes the name: no deeper field is documented under it
+				continue
 			}
 			properties[name] = cands[chosen].schema
 			goTypes[name] = cands[chosen].goType
@@ -560,6 +584,12 @@ func effectiveJSONTagName(name string) string {
 		return key
 	}
 	return ""
+}
+
+// hiddenField reports whether a field is tagged `openapi:"-"`: documentation walks leave it out, while binding and
+// validation treat it as any other field.
+func hiddenField(field *reflect.StructField) bool {
+	return field.Tag.Get("openapi") == "-"
 }
 
 // applyOpenAPITag applies the openapi tag of field to its schema, and reports whether it asked for null.

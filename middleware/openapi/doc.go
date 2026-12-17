@@ -767,6 +767,9 @@ type Operation struct {
 	Deprecated bool
 	// Hidden excludes the route from the generated specification.
 	Hidden bool
+	// bindsRequest is set by Typed and TypedSSE on a route that binds a body or parameters, which answers 400 to a
+	// request that does not bind, with or without a StructValidator.
+	bindsRequest bool
 	// negotiates is set by Typed on a route that picks its response media type from Accept and answers 406
 	// when none is acceptable.
 	negotiates bool

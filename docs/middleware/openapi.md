@@ -25,8 +25,6 @@ func WithProduces(mediaTypes ...string) TypedOption
 func WithRequestTransform[Req any](transform func(c fiber.Ctx, req *Req) error) TypedOption
 func WithResponseTransform[Res any](transform func(c fiber.Ctx, res *Res) error) TypedOption
 func ProblemErrorHandler(c fiber.Ctx, err error) error
-func RegisterHandlerDocs(docs map[string]HandlerDoc)
-func HandlerDocOf(name string) (HandlerDoc, bool)
 func WithErrors(statuses ...int) TypedOption
 func WithStrictBody() TypedOption
 func WithStrict() TypedOption
@@ -336,11 +334,14 @@ The model provides:
 - Parameters: `Params` reads the `query`, `header`, `cookie` and `uri` tags
   `Bind` reads, skipping fields tagged for another location. An untagged field
   is documented under its Go name, which `Bind` matches; `Typed` documents
-  tagged fields only (see [Typed routes](#typed-routes)). A field is required
-  when a `validate` rule or its tag's `required` option (`query:"page,required"`)
-  makes `Bind` reject a request without it. A `Parameter` of the same name
-  overrides the model. `Params` panics on a model that is not a struct and on
-  the `querystring` location.
+  tagged fields only (see [Typed routes](#typed-routes)). Of the fields `Bind`
+  finds under one name, any but a cookie's in any case, only the one it fills is
+  documented: a struct's own field, the first of them, before one an embedded
+  struct promotes, and none when two of its embedded structs promote the name,
+  at any depth. A field is required when a `validate` rule or its tag's
+  `required` option (`query:"page,required"`) makes `Bind` reject a request
+  without it. A `Parameter` of the same name overrides the model. `Params`
+  panics on a model that is not a struct and on the `querystring` location.
 - Media types: `DefaultConsumes` and `DefaultProduces` unless given. Form media
   types read `form` tags and XML ones `xml` tags; a struct used for several gets
   a component for each (`_form`, `_xml`).
@@ -672,7 +673,12 @@ body when only `form` or `xml` tags bind it (a field tagged
   type reaches again, or one embedding an unexported struct), cleared after
   decoding, promoted fields included. A request that does not bind or validate
   gets a `400`, unless the binder returns its own `*fiber.Error`, such as the
-  `422` for a body whose `Content-Type` it cannot decode.
+  `422` for a body whose `Content-Type` it cannot decode. A route that binds a
+  body or parameters documents that `400` with or without a `StructValidator`,
+  since binding alone fails on a missing `required` field, a value that does
+  not parse, or a malformed body or key. That includes a route that binds only
+  plain strings from the path, which answers the `400` only when
+  `binder.SetParserDecoder` makes the decoder stricter.
 - Response: JSON with the status from `WithStatus` (`200` by default, or one the
   response picks; see [Statuses](#statuses)), or a media type `WithProduces`
   negotiates (see below). An `Empty` response type answers with no body (`204`
@@ -1013,59 +1019,6 @@ A plain handler returning what `c.Bind()` returned gets the same `400`, with
 fields named by the validator's `Field` (the struct field name, or what a tag
 name function gives) and no `in`. The `Problem` schema documents `errors`.
 
-### Doc comments
-
-The `openapidoc` generator reads the doc comments of a package's handlers at
-build time and writes a file that registers them, so routes are documented from
-your existing comments and nothing reads source files at runtime (a binary in a
-distroless image works the same):
-
-```go
-//go:generate go run github.com/gofiber/fiber/v3/middleware/openapi/cmd/openapidoc
-
-// ListPets returns every pet in the shop.
-//
-// The list is sorted by name.
-//
-//openapi:tags pets
-func ListPets(c fiber.Ctx) error { … }
-
-// GetPet returns one pet.
-//
-// Deprecated: list the pets with ListPets instead.
-//
-//openapi:id fetchPet
-func GetPet(c fiber.Ctx) error { … }
-```
-
-`go generate` writes `openapi_docs_gen.go` beside them; its `init` calls
-`openapi.RegisterHandlerDocs`. Commit it and run `openapidoc -check` in CI to
-fail when it is stale (`-o` names another file). The generator reads the files
-the build compiles, as `go list` selects them (build tags from `GOFLAGS`, `GOOS`,
-`GOARCH` and cgo files are honored), so run it with the build's settings. It
-ignores its own earlier output, so a package rename regenerates cleanly.
-
-From each documented function shaped like a handler, `func(fiber.Ctx) error` or a
-[typed](#typed-routes) `func(fiber.Ctx, *Req) (*Res, error)`, methods included:
-
-- the first sentence, without the function's leading name and final period, is
-  the summary (`Returns every pet in the shop`);
-- the rest of the comment, as Markdown, is the description;
-- a `Deprecated:` paragraph, Go's own convention, marks the operation deprecated;
-- an `//openapi:id` directive sets the `operationId`, and `//openapi:tags` the
-  tags (comma-separated). Go leaves directive lines out of the doc text, and the
-  generator fails on an unknown `//openapi:` directive.
-
-A route takes from its handler's documentation what it does not set itself: the
-summary and description (ahead of a summary derived from the handler's name),
-the `operationId` (ahead of the route's `Name`), the tags (ahead of group tags
-and `Defaults`) and the deprecated flag. A typed route uses the handler passed
-to `Typed`, other routes their last handler. Lookup is by the handler's runtime
-name, so a method value (`server.GetPet`) and an instantiated generic function
-work too; a closure has no doc comment.
-`DisableHandlerSummaries` does not turn this off, as a doc comment is not a Go
-name. `openapi.HandlerDocOf(name)` returns what is registered for a runtime name.
-
 ### Operation id, callbacks and servers
 
 `OperationID` sets a route's `operationId`, which otherwise comes from its `Name`
@@ -1192,8 +1145,9 @@ app.Use(openapi.New(openapi.Config{
 
 An entry applies to the routes under `PathPrefix`, at a segment boundary. A
 route's own declarations win, and among entries the first to set something wins;
-a parameter counts as set by its name and location, so a later entry's
-`X-Tenant` header does not replace an earlier one's. `Security` applies
+a parameter counts as set by its name and location, a header's name in any
+case, so a later entry's `X-Tenant` or `x-tenant` header does not replace an
+earlier one's. `Security` applies
 only to a route that sets none and that no recognized authentication middleware
 covers. `ErrorSchema` also fills a declared `4xx` or `5xx` response that
 documents no body.
@@ -1363,12 +1317,11 @@ Anything a route sets explicitly wins over these defaults.
 
 - Responses: a route that declares none gets `200 OK`, or `204 No Content`
   for `DELETE`. Declaring any response turns this off.
-- Summary: the first sentence of the handler's doc comment, with the
-  [`openapidoc` generator](#doc-comments), or else derived from the handler's
-  function name: `listUsers` becomes `List users` and `(*Server).GetUserByID`
-  becomes `Get user by ID`. A typed route uses the handler passed to `Typed`,
-  and a closure falls back to `"METHOD /path"`. This puts Go function names in a
-  public document; set `DisableHandlerSummaries` if they are internal.
+- Summary: derived from the handler's function name: `listUsers` becomes
+  `List users` and `(*Server).GetUserByID` becomes `Get user by ID`. A typed
+  route uses the handler passed to `Typed`, and a closure falls back to
+  `"METHOD /path"`. This puts Go function names in a public document; set
+  `DisableHandlerSummaries` if they are internal.
 - Tags: from the enclosing group, the last segment of its name
   (`Name("users.")` tags `users`), or else the last static segment of its
   prefix, skipping parameters and version markers (`/api/v1/users` tags
@@ -1385,7 +1338,11 @@ Anything a route sets explicitly wins over these defaults.
   (`GET /users/{id}` → `getUsersId`). A duplicate gets a numeric suffix.
 - Validation errors: with a `StructValidator` configured, a route that
   declares a body or parameters gets a `400`. `DisableValidationResponses`
-  turns this off.
+  turns this off. A [typed route](#typed-routes) that binds a body or
+  parameters gets one without a validator too, since it answers `400` to a
+  request that does not bind, and `DisableValidationResponses` leaves that one
+  in. A `400` that a `Defaults` entry documents replaces that one, but not a
+  validator's or a strict route's.
 - Error bodies: inferred error responses use `ErrorProduces` and
   `ErrorSchema`, which should match your app's error handler
   (`ProblemDetails` matches `ProblemErrorHandler`).
@@ -1490,6 +1447,10 @@ on a prefix that covers its path, documents itself:
 - A literal `{` or `}` in a route is published percent-encoded.
 - A header parameter named `Accept`, `Content-Type` or `Authorization` is left
   out, as OpenAPI ignores those; media types and security schemes describe them.
+- A header parameter's name matches in any case, as HTTP compares header names:
+  `X-Tenant` and `x-tenant` are one parameter of an operation, under the
+  spelling of the declaration that wins, also among `Defaults` entries. Query,
+  path and cookie parameter names match as written.
 - A `querystring` parameter (3.2) must be its operation's only `querystring`
   parameter, and no `query` parameter can share the operation; path, header and
   cookie parameters can. In 3.2 the last `querystring` parameter declared is
@@ -1587,7 +1548,7 @@ on a prefix that covers its path, documents itself:
 | ProblemDetails | `bool` | Documents error responses as RFC 9457 problem details: an unset `ErrorSchema` becomes `Problem{}` and an unset `ErrorProduces` `application/problem+json`. Pair it with `ProblemErrorHandler`. | `false` |
 | DisableDefaultMediaTypes | `bool` | Keeps an empty `DefaultProduces`, `DefaultConsumes` or `ErrorProduces` empty, so a response or body without a media type has no content. Set `ErrorProduces` yourself for `ErrorSchema` to apply. | `false` |
 | DisableMiddlewareInference | `bool` | Stops documenting recognized middleware. | `false` |
-| DisableValidationResponses | `bool` | Stops documenting the `400` of a `StructValidator`. | `false` |
+| DisableValidationResponses | `bool` | Stops documenting the `400` of a `StructValidator`; a typed route still documents the `400` of a request that does not bind. | `false` |
 | RequestIDHeader | `string` | Header the `requestid` middleware sets. | `"X-Request-ID"` |
 | CacheHeader | `string` | Header the `cache` middleware sets. | `"X-Cache"` |
 | CSRFHeader | `string` | Header the `csrf` middleware reads its token from. | `"X-Csrf-Token"` |
@@ -1756,6 +1717,16 @@ a pointer field for a value meant to be `null`.
   (`5`, `true`, `[1,2]`, `{"a":1}`) is kept as such and anything else as text
 - `openapi:"readOnly"`, `openapi:"writeOnly"` and `openapi:"deprecated"` set the
   flag of the same name
+- `openapi:"-"` leaves the field out of every schema and parameter list, responses
+  included, and on an embedded struct every field the struct promotes; binding
+  and validation still treat them as normal fields. A hidden field still shadows
+  the deeper fields of its name (the name its tag gives it in a body, and for the
+  parameter binders the parameter's name, its tag name, else its Go name, in any
+  case, but a cookie's tag name as written), which the decoders and binders then
+  never fill, so none of them is documented in its place; a field tagged `-` for
+  a binder shadows nothing there, as the binder does not see it, and a field of
+  a type the binders do not decode, such as a `func`, is still taken to shadow
+  the deeper fields of its name
 - `validate:"..."` turns the rules a `StructValidator` enforces into
   constraints; see [Validate rules](#validate-rules)
 

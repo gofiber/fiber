@@ -1,17 +1,28 @@
 package openapi
 
 import (
+	"maps"
 	"reflect"
 	"slices"
 	"strings"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/utils/v2"
+	utilsstrings "github.com/gofiber/utils/v2/strings"
 )
 
 type parameterKey struct {
 	in   ParamLocation
 	name string
+}
+
+// parameterIdentity is the key that tells parameters apart: their location and their name, a header's name in any
+// case, as HTTP compares field names without regard to case (RFC 9110, Section 5.1).
+func parameterIdentity(in ParamLocation, name string) parameterKey {
+	if in == ParamInHeader {
+		name = utilsstrings.ToLower(name)
+	}
+	return parameterKey{in, name}
 }
 
 // effectiveLocation is where a parameter is documented: an omitted location is a query parameter.
@@ -234,7 +245,7 @@ func appendOrReplaceParameter(params []parameter, index map[parameterKey]int, p 
 	if p == nil || p.Name == "" || p.In == "" {
 		return params
 	}
-	key := parameterKey{p.In, p.Name}
+	key := parameterIdentity(p.In, p.Name)
 	if idx, ok := index[key]; ok {
 		params[idx] = *p
 		return params
@@ -344,18 +355,50 @@ func expandParameterModels(models []RouteParameterModel, reg *schemaRegistry) []
 		}
 		if model.taggedOnly {
 			// A typed route documents what its binder binds: the fields of the location's view, which leaves out
-			// a field two embeds promote at one depth.
+			// a field two embeds promote at one depth, and of those the ones no openapi:"-" hides.
 			if view := newLocationView(t, model.In); view != nil {
-				for _, path := range view.paths {
-					field := t.FieldByIndex(path)
-					if param, ok := modelParameter(&field, model.In, modelTagByLocation[model.In], true, reg); ok {
-						params = append(params, param)
-					}
-				}
+				params = appendViewFields(params, t, view, model.In, reg)
 			}
 			continue
 		}
-		params = appendModelFields(params, t, model.In, modelTagByLocation[model.In], model.taggedOnly, reg, map[reflect.Type]bool{t: true})
+		tagKey := modelTagByLocation[model.In]
+		params = appendModelFields(params, t, model.In, tagKey, model.taggedOnly, reg, map[reflect.Type]bool{t: true}, boundFields(t, tagKey))
+	}
+	return params
+}
+
+// hiddenPath reports whether the field at path in struct t, or an embedded struct on the way to it, is tagged
+// openapi:"-". The view a typed route binds with keeps such a field, as a hidden field is still bound.
+func hiddenPath(t reflect.Type, path []int) bool {
+	for _, index := range path {
+		field := derefType(t).Field(index)
+		if hiddenField(&field) {
+			return true
+		}
+		t = field.Type
+	}
+	return false
+}
+
+// appendViewFields appends the parameters of the view a typed route binds location in of struct t with. The view
+// is one flat struct whose decoder fills, of its fields with one key by bindKey, the first, the shallowest of them in
+// t: a later field of that key is filled by none, so none documents it, and nothing does when the first is hidden.
+func appendViewFields(params []RouteParameter, t reflect.Type, view *sourceView, in ParamLocation, reg *schemaRegistry) []RouteParameter {
+	tagKey := modelTagByLocation[in]
+	keys := make(map[string]bool, len(view.paths))
+	for _, path := range view.paths {
+		field := t.FieldByIndex(path)
+		key := bindKey(&field, tagKey)
+		if keys[key] {
+			continue
+		}
+		keys[key] = true
+		if hiddenPath(t, path) {
+			continue
+		}
+		if param, ok := modelParameter(&field, in, tagKey, true, reg); ok {
+			params = append(params, param)
+		}
 	}
 	return params
 }
@@ -422,12 +465,13 @@ func locationOnlyIn(t reflect.Type, tagKey string, reg *schemaRegistry, seen map
 
 // appendModelFields appends the parameters of struct t for location in. A field whose tag has options only
 // (`query:",required"`) is one under its Go name, and so is an untagged field, unless it is tagged for another
-// location or taggedOnly is set.
-func appendModelFields(params []RouteParameter, t reflect.Type, in ParamLocation, tagKey string, taggedOnly bool, reg *schemaRegistry, expanded map[reflect.Type]bool) []RouteParameter { //nolint:revive // flag-parameter: taggedOnly is a property of the model, not control flow
+// location or taggedOnly is set. Only the field bound maps its key to, by bindKey, is documented: another field of
+// the key is one the binder does not fill.
+func appendModelFields(params []RouteParameter, t reflect.Type, in ParamLocation, tagKey string, taggedOnly bool, reg *schemaRegistry, expanded map[reflect.Type]bool, bound map[string]fieldID) []RouteParameter { //nolint:revive // flag-parameter: taggedOnly is a property of the model, not control flow
 	for i := range t.NumField() {
 		field := t.Field(i)
 		name, _, _ := utils.CutByte(field.Tag.Get(tagKey), ',')
-		if name == "-" {
+		if name == "-" || hiddenField(&field) {
 			continue
 		}
 
@@ -435,9 +479,12 @@ func appendModelFields(params []RouteParameter, t reflect.Type, in ParamLocation
 		if field.Anonymous && fieldType.Kind() == reflect.Struct && fieldType != timeType && name == "" {
 			if !expanded[fieldType] {
 				expanded[fieldType] = true
-				params = appendModelFields(params, fieldType, in, tagKey, taggedOnly, reg, expanded)
+				params = appendModelFields(params, fieldType, in, tagKey, taggedOnly, reg, expanded, bound)
 			}
 			continue
+		}
+		if bound[bindKey(&field, tagKey)] != (fieldID{t: t, index: i}) {
+			continue // the binder fills another field of the key, or none
 		}
 		if param, ok := modelParameter(&field, in, tagKey, taggedOnly, reg); ok {
 			params = append(params, param)
@@ -446,9 +493,90 @@ func appendModelFields(params []RouteParameter, t reflect.Type, in ParamLocation
 	return params
 }
 
+// bindKey is the key the parameter binder of tagKey finds a field by: its tag name, else its Go name, in lower case,
+// as the binder matches a key in any case, except a cookie's tag name, which the cookie binder matches as written;
+// "" for a field tagged "-", which the binder does not see.
+func bindKey(field *reflect.StructField, tagKey string) string {
+	name, _, _ := utils.CutByte(field.Tag.Get(tagKey), ',')
+	switch {
+	case name == "-":
+		return ""
+	case name == "":
+		name = field.Name
+	case tagKey == fiber.BindSourceCookie:
+		return name
+	}
+	return utilsstrings.ToLower(name)
+}
+
+// fieldID names a struct field by the struct type that declares it and its index there. Of the fields of one key,
+// boundFields keeps one only when a single path reaches it, so the id is the same whichever path the walk of
+// appendModelFields reaches the field by.
+type fieldID struct {
+	t     reflect.Type
+	index int
+}
+
+// boundFields are, for each key the parameter binder of tagKey finds in struct t, the field it fills under that key,
+// as the binders' decoder resolves keys: a struct's own field takes its key, the first of its own fields with the key;
+// a key no own field has goes to the one embedded struct that promotes it, and to none when two of its embedded
+// structs promote it, at any depth, so a struct embedded twice promotes nothing. The field it maps a key to can be
+// hidden by openapi:"-". Only the embedded structs the tag gives no name are walked; a field tagged "-", which the
+// binder does not see, and an unexported field that embeds nothing, which no parameter documents, are skipped. This
+// is an approximation: a field of a type the binder leaves out, such as a func, still takes its key here.
+func boundFields(t reflect.Type, tagKey string) map[string]fieldID {
+	return structBoundFields(t, tagKey, map[reflect.Type]bool{t: true})
+}
+
+// structBoundFields is boundFields for struct t, reached by a path through the types in path, which an embedded
+// struct leading back to one of them is not walked again for.
+func structBoundFields(t reflect.Type, tagKey string, path map[reflect.Type]bool) map[string]fieldID {
+	own := map[string]fieldID{}
+	var promoted []map[string]fieldID // the keys each embedded struct promotes, and their fields
+	for i := range t.NumField() {
+		field := t.Field(i)
+		name, _, _ := utils.CutByte(field.Tag.Get(tagKey), ',')
+		if name == "-" || (!field.IsExported() && !field.Anonymous) {
+			continue
+		}
+		fieldType := derefType(field.Type)
+		if field.Anonymous && fieldType.Kind() == reflect.Struct && fieldType != timeType && name == "" {
+			if !path[fieldType] {
+				path[fieldType] = true
+				promoted = append(promoted, structBoundFields(fieldType, tagKey, path))
+				delete(path, fieldType)
+			}
+			continue
+		}
+		if key := bindKey(&field, tagKey); own[key] == (fieldID{}) {
+			own[key] = fieldID{t: t, index: i}
+		}
+	}
+	bound := maps.Clone(own)
+	for i, fields := range promoted {
+		for key, id := range fields {
+			if _, taken := own[key]; taken || promotedByAnother(promoted, i, key) {
+				continue // the struct's own field takes the key, or two embedded structs promote it and none is filled
+			}
+			bound[key] = id
+		}
+	}
+	return bound
+}
+
+// promotedByAnother reports whether an embedded struct other than promoted[i] promotes key.
+func promotedByAnother(promoted []map[string]fieldID, i int, key string) bool {
+	for j, fields := range promoted {
+		if _, ok := fields[key]; ok && j != i {
+			return true
+		}
+	}
+	return false
+}
+
 // modelParameter documents a field of a parameter model as a parameter; false for a field that is none.
 func modelParameter(field *reflect.StructField, in ParamLocation, tagKey string, taggedOnly bool, reg *schemaRegistry) (RouteParameter, bool) { //nolint:revive // flag-parameter: taggedOnly is a property of the model
-	if !field.IsExported() {
+	if !field.IsExported() || hiddenField(field) {
 		return RouteParameter{}, false
 	}
 	name, _, _ := utils.CutByte(field.Tag.Get(tagKey), ',')

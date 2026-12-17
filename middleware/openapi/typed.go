@@ -135,7 +135,8 @@ func WithResponseTransform[Res any](transform func(c fiber.Ctx, res *Res) error)
 // a field tagged only for a parameter is neither part of the body schema nor filled from the body. That is
 // stricter than c.Bind().All, which also matches a field by its Go name in every source. Each source is decoded
 // with only its own fields, so a key named after a field of another source is ignored, not rejected. A request
-// that does not bind or validate is answered with 400.
+// that does not bind or validate is answered with 400, which a route that binds a body or parameters documents with
+// or without a StructValidator.
 //
 // A request is bound, transformed ([RequestTransformer], then [WithRequestTransform]) and validated with the
 // app's StructValidator; the handler's response is transformed ([ResponseTransformer], then
@@ -235,7 +236,7 @@ func Typed[Req, Res any](router fiber.Router, method, path string, handler func(
 	documentTyped(doc, method, reflect.TypeFor[Req](), reflect.TypeFor[Res](), cfg.statuses, cfg.produces, consumes)
 	handlerName := funcName(handler)
 	doc.apply(func(op *Operation) {
-		op.negotiates, op.handlerName = negotiates, handlerName
+		op.negotiates, op.handlerName, op.bindsRequest = negotiates, handlerName, request.binding.binds()
 		op.strictBody, op.strictQuery = request.binding.strict, request.strictQuery != nil
 	})
 	doc.apply(addErrors)
@@ -588,6 +589,14 @@ func newTypedBinding(t reflect.Type, method string) *typedBinding {
 		}
 	}
 	return binding
+}
+
+// binds reports whether the route binds anything from the request, and so documents the 400 it answers to a request
+// that does not bind. Even a field that is a plain string can fail: the decoder refuses a malformed query key and a
+// header or cookie name too deep to decode, whichever field it names, and a path parameter under the settings of
+// binder.SetParserDecoder, which can change after the route is registered.
+func (b *typedBinding) binds() bool {
+	return b.body != nil || len(b.locations) > 0
 }
 
 var typedLocations = [...]ParamLocation{ParamInPath, ParamInQuery, ParamInHeader, ParamInCookie}
@@ -1706,7 +1715,8 @@ type sseRequestKey struct{}
 //	})
 //
 // The request is read before the stream starts, so a request that does not bind or validate is answered with 400
-// as on a typed route; then handler writes the events through send, which names each by the type of its data.
+// and documented as on a typed route; then handler writes the events through send, which names each by the type of
+// its data.
 // The stream is the one of the sse middleware: [WithSSEConfig] sets its retry delay, heartbeat and the rest.
 //
 // The response's status and headers are sent when the stream opens, before handler runs, so an error handler returns
@@ -1758,7 +1768,7 @@ func TypedSSE[Req any](router fiber.Router, path string, events map[string]any, 
 	})
 	handlerName := funcName(handler)
 	doc.apply(func(op *Operation) {
-		op.handlerName, op.strictQuery = handlerName, request.strictQuery != nil
+		op.handlerName, op.bindsRequest, op.strictQuery = handlerName, request.binding.binds(), request.strictQuery != nil
 	})
 	doc.apply(addErrors)
 	return doc
