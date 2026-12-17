@@ -30,6 +30,7 @@ import (
 
 	"github.com/gofiber/fiber/v3/binder"
 	"github.com/gofiber/fiber/v3/internal/errorreplay"
+	"github.com/gofiber/fiber/v3/internal/finish"
 	"github.com/gofiber/fiber/v3/internal/iprange"
 	"github.com/gofiber/fiber/v3/internal/memconn"
 	"github.com/gofiber/fiber/v3/internal/nilerror"
@@ -2109,6 +2110,10 @@ func (app *App) answerRefusedRequest(fctx *fasthttp.RequestCtx, err error) {
 		log.Errorf("serverErrorHandler: failed to call ErrorHandler: %v", catch)
 		_ = c.SendStatus(StatusInternalServerError) //nolint:errcheck // It is fine to ignore the error here
 		return
+	}
+	// As after the handlers: an ErrorHandler that answers with a 205 sends no content.
+	if !c.IsAbandoned() && finish.Needed(fctx.Response.StatusCode()) {
+		finish.Response(fctx)
 	}
 }
 

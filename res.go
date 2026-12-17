@@ -21,6 +21,7 @@ import (
 	internalcookie "github.com/gofiber/fiber/v3/internal/cookie"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/filestream"
+	"github.com/gofiber/fiber/v3/internal/finish"
 	"github.com/gofiber/fiber/v3/internal/freshness"
 	"github.com/gofiber/fiber/v3/internal/headerlist"
 	"github.com/gofiber/fiber/v3/internal/precondition"
@@ -1910,8 +1911,8 @@ func (r *DefaultRes) End() error {
 	}
 	// The request handler leaves a 205 without content, and a refusal without freshness, only after the handler
 	// returns as well.
-	if finishes(ctx.Response.StatusCode()) {
-		finishResponse(ctx)
+	if finish.Needed(ctx.Response.StatusCode()) {
+		finish.Response(ctx)
 	}
 	ctx.Response.SetConnectionClose()
 

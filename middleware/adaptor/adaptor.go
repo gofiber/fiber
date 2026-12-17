@@ -24,7 +24,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/appconfig"
 	"github.com/gofiber/fiber/v3/internal/bodystream"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
-	"github.com/gofiber/fiber/v3/internal/freshness"
+	"github.com/gofiber/fiber/v3/internal/finish"
 	"github.com/gofiber/fiber/v3/internal/headerlist"
 	"github.com/gofiber/fiber/v3/internal/requesthold"
 	"github.com/gofiber/fiber/v3/internal/unsent"
@@ -1472,15 +1472,12 @@ func handlerFunc(app *fiber.App, h ...fiber.Handler) http.HandlerFunc {
 			if err != nil {
 				_ = app.ErrorHandler(ctx, err) //nolint:errcheck // not needed
 			}
-			// As the request handler does once the handlers returned: a 412 or 416 that SendFile, the static or the
-			// etag middleware answered goes out without the freshness written to it since, such as a Cache-Control the
-			// handler set once SendFile returned. A handler a timeout gave up on may still write the response, which
-			// is not read then, not even its status.
-			if !ctx.IsAbandoned() {
-				if status := fctx.Response.StatusCode(); status == fiber.StatusPreconditionFailed ||
-					status == fiber.StatusRequestedRangeNotSatisfiable {
-					freshness.Finish(fctx)
-				}
+			// As the request handler does once the handlers returned: a 205 goes out without content, and a 412 or 416
+			// that SendFile, the static or the etag middleware answered goes out without the freshness written to it
+			// since, such as a Cache-Control the handler set once SendFile returned. A handler a timeout gave up on may
+			// still write the response, which is not read then, not even its status.
+			if !ctx.IsAbandoned() && finish.Needed(fctx.Response.StatusCode()) {
+				finish.Response(fctx)
 			}
 		default:
 			// Execute fasthttp Ctx though app.Handler

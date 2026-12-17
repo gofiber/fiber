@@ -3106,11 +3106,14 @@ func Benchmark_Ctx_Host_TrustedProxy(b *testing.B) {
 
 func Test_Ctx_IsProxyTrusted(t *testing.T) {
 	t.Parallel()
-	// The requests come from 0.0.0.0.
+	// The requests come from 0.0.0.0 unless the row names a peer.
 	trust := func(config TrustProxyConfig) Config { return Config{TrustProxy: true, TrustProxyConfig: config} }
+	everything := TrustProxyConfig{Proxies: []string{"0.0.0.0/0", "::/0"}, Loopback: true, Private: true, LinkLocal: true}
+	unixPeer := &net.UnixAddr{Name: "/run/app.sock", Net: "unix"}
 
 	for _, tc := range []struct {
 		config Config
+		peer   net.Addr
 		name   string
 		want   bool
 	}{
@@ -3125,10 +3128,31 @@ func Test_Ctx_IsProxyTrusted(t *testing.T) {
 		{name: "private networks", config: trust(TrustProxyConfig{Private: true}), want: false},
 		{name: "loopback", config: trust(TrustProxyConfig{Loopback: true}), want: false},
 		{name: "link-local", config: trust(TrustProxyConfig{LinkLocal: true}), want: false},
+		// A peer without an address is trusted only on a Unix socket, and there only by UnixSocket: never through the
+		// 0.0.0.0 that c.IP() answers for it, whatever range covers that.
+		{name: "unix peer, UnixSocket off", config: trust(everything), peer: unixPeer, want: false},
+		{name: "unix peer, UnixSocket on", config: trust(TrustProxyConfig{UnixSocket: true}), peer: unixPeer, want: true},
+		{name: "peer on another transport", config: trust(TrustProxyConfig{Proxies: []string{"0.0.0.0/0"}, UnixSocket: true}), peer: testNetAddr{network: "tcp", address: "192.0.2.1:443"}, want: false},
+		{name: "TCP peer without an address", config: trust(everything), peer: &net.TCPAddr{}, want: false},
+		// The range flags read an IPv4 peer alike in its 4-byte and its 16-byte form.
+		{name: "loopback peer, 4 bytes", config: trust(TrustProxyConfig{Loopback: true}), peer: &net.TCPAddr{IP: net.IP{127, 0, 0, 1}}, want: true},
+		{name: "loopback peer, 16 bytes", config: trust(TrustProxyConfig{Loopback: true}), peer: &net.TCPAddr{IP: net.ParseIP("127.0.0.1")}, want: true},
+		{name: "IPv6 loopback peer", config: trust(TrustProxyConfig{Loopback: true}), peer: &net.TCPAddr{IP: net.ParseIP("::1")}, want: true},
+		{name: "private peer, 4 bytes", config: trust(TrustProxyConfig{Private: true}), peer: &net.TCPAddr{IP: net.IP{10, 1, 2, 3}}, want: true},
+		{name: "private peer, 16 bytes", config: trust(TrustProxyConfig{Private: true}), peer: &net.TCPAddr{IP: net.ParseIP("10.1.2.3")}, want: true},
+		{name: "unique local peer", config: trust(TrustProxyConfig{Private: true}), peer: &net.TCPAddr{IP: net.ParseIP("fd00::1")}, want: true},
+		{name: "link-local peer, 4 bytes", config: trust(TrustProxyConfig{LinkLocal: true}), peer: &net.TCPAddr{IP: net.IP{169, 254, 1, 1}}, want: true},
+		{name: "link-local peer, 16 bytes", config: trust(TrustProxyConfig{LinkLocal: true}), peer: &net.TCPAddr{IP: net.ParseIP("169.254.1.1")}, want: true},
+		{name: "IPv6 link-local peer", config: trust(TrustProxyConfig{LinkLocal: true}), peer: &net.TCPAddr{IP: net.ParseIP("fe80::1"), Zone: "eth0"}, want: true},
+		{name: "UDP peer in a range", config: trust(TrustProxyConfig{Private: true}), peer: &net.UDPAddr{IP: net.IP{10, 1, 2, 3}}, want: true},
+		{name: "public peer, every flag", config: trust(TrustProxyConfig{Loopback: true, Private: true, LinkLocal: true}), peer: &net.TCPAddr{IP: net.IP{203, 0, 113, 9}}, want: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			c := apptest.Ctx(t, New(tc.config))
+			if tc.peer != nil {
+				c.RequestCtx().SetRemoteAddr(tc.peer)
+			}
 			require.Equal(t, tc.want, c.IsProxyTrusted())
 		})
 	}
@@ -10273,6 +10297,10 @@ func Test_Ctx_RemoteAddr(t *testing.T) {
 		},
 		// IsFromLocal only treats loopback IPs as local.
 		{name: "Unix socket", addr: &net.UnixAddr{Name: "/tmp/fiber.sock", Net: "unix"}, wantIP: "0.0.0.0", wantSocket: true},
+		{name: "127.0.0.1 in 4 bytes", addr: &net.TCPAddr{IP: net.IP{127, 0, 0, 1}}, wantIP: "127.0.0.1", wantLocal: true},
+		{name: "zoned IPv6 peer", addr: &net.TCPAddr{IP: net.ParseIP("fe80::1"), Zone: "eth0"}, wantIP: "fe80::1"},
+		{name: "TCP peer without an address", addr: &net.TCPAddr{}, wantIP: ""},
+		{name: "peer on another transport", addr: testNetAddr{network: "tcp", address: "192.0.2.1:443"}, wantIP: "0.0.0.0"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

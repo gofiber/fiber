@@ -1,5 +1,7 @@
-// Package clientip tells a middleware the address c.IP() returns for a request and
-// where that address came from, which only package fiber can answer.
+// Package clientip resolves the client address of a request: it reads the peer the
+// request came from (PeerIP, ReadPeer), judges whether a ProxyHeader entry is a
+// trusted proxy's (Trust), and tells a middleware the address c.IP() returns and
+// where that address came from (Of), which only package fiber can answer.
 //
 // Behind trusted proxies c.IP() can be a proxy's own address, standing in for a
 // client whose entry in the ProxyHeader is not an IP address. A middleware that

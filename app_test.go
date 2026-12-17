@@ -807,6 +807,30 @@ func Test_App_RefusedRequest_ChainBodyIsNotSent(t *testing.T) {
 	require.Equal(t, "Request Entity Too Large", resp.body)
 }
 
+func Test_App_RefusedRequest_ResetContent(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		chain bool
+	}{{name: "without chain"}, {name: "with a Use handler", chain: true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := New(Config{BodyLimit: 4, ErrorHandler: func(c Ctx, _ error) error {
+				return c.Status(StatusResetContent).SendString("reset body")
+			}})
+			if tc.chain {
+				app.Use(func(c Ctx) error { return c.Next() })
+			}
+			app.Post("/", func(c Ctx) error { return c.SendString("ok") })
+
+			const raw = "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 20\r\n\r\n01234567890123456789"
+			resp := rawExpectStatus(t, startRawServer(t, app), raw, StatusResetContent)
+			require.Empty(t, resp.body)
+			require.Equal(t, int64(0), resp.contentLength)
+		})
+	}
+}
+
 // fasthttp panics when it releases a refused request's RequestCtx that holds a timeout response, so the chain and
 // the ErrorHandler get one of their own, and a timeout there is answered with its timeout response.
 func Test_App_RefusedRequest_ChainTimesOut(t *testing.T) {

@@ -597,6 +597,29 @@ func Test_FiberHandler_RefusalWithholdsFreshness(t *testing.T) {
 	}
 }
 
+// Test_FiberHandler_ResetContent pins that a 205 goes out behind FiberHandler without the content its handler wrote,
+// as behind FiberApp and on Fiber's own server (RFC 9110 Section 15.3.6), and with the Content-Length: 0 that
+// net/http's server then writes for it.
+func Test_FiberHandler_ResetContent(t *testing.T) {
+	t.Parallel()
+	handler := func(c fiber.Ctx) error { return c.Status(fiber.StatusResetContent).SendString("should be dropped") }
+	app := fiber.New()
+	app.Get("/", handler)
+
+	for name, h := range map[string]http.Handler{"FiberHandler": FiberHandler(handler), "FiberApp": FiberApp(app)} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			srv := httptest.NewServer(h)
+			t.Cleanup(srv.Close)
+			resp, err := srv.Client().Get(srv.URL)
+			require.NoError(t, err)
+			require.Equal(t, fiber.StatusResetContent, resp.StatusCode)
+			require.Empty(t, apptest.Body(t, resp))
+			require.Equal(t, []string{"0"}, resp.Header.Values(fiber.HeaderContentLength))
+		})
+	}
+}
+
 func Test_FiberHandler_ProtocolPropagation(t *testing.T) {
 	t.Parallel()
 	handler := FiberHandlerFunc(func(c fiber.Ctx) error { return c.SendString(c.Protocol()) })

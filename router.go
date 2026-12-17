@@ -17,7 +17,7 @@ import (
 	"sync/atomic"
 
 	"github.com/gofiber/fiber/v3/internal/fieldname"
-	"github.com/gofiber/fiber/v3/internal/freshness"
+	"github.com/gofiber/fiber/v3/internal/finish"
 	"github.com/gofiber/fiber/v3/internal/urlnorm"
 	"github.com/gofiber/utils/v2"
 	utilsstrings "github.com/gofiber/utils/v2/strings"
@@ -1049,8 +1049,8 @@ func (app *App) defaultRequestHandler(rctx *fasthttp.RequestCtx) {
 		}
 	}
 	// A handler a timeout gave up on may still write the response, so it is only read when none did.
-	if !ctx.IsAbandoned() && finishes(rctx.Response.StatusCode()) {
-		finishResponse(rctx)
+	if !ctx.IsAbandoned() && finish.Needed(rctx.Response.StatusCode()) {
+		finish.Response(rctx)
 	}
 }
 
@@ -1101,40 +1101,9 @@ func (app *App) customRequestHandler(rctx *fasthttp.RequestCtx) {
 		}
 	}
 	// As in defaultRequestHandler.
-	if !ctx.IsAbandoned() && finishes(rctx.Response.StatusCode()) {
-		finishResponse(rctx)
+	if !ctx.IsAbandoned() && finish.Needed(rctx.Response.StatusCode()) {
+		finish.Response(rctx)
 	}
-}
-
-// finishes reports whether finishResponse has anything to do for a response of status. It is small enough to inline,
-// so that a request whose response has none of these statuses, nearly every one, makes no call.
-func finishes(status int) bool {
-	return status == StatusResetContent || status == StatusPreconditionFailed ||
-		status == StatusRequestedRangeNotSatisfiable
-}
-
-// finishResponse leaves the response on rctx as it is to go out, once nothing writes it anymore: a 205 without
-// content, and a 412 or a 416 that Ctx.SendFile, the static middleware or the etag middleware answered without the
-// freshness written to it since, see freshness.Finish.
-func finishResponse(rctx *fasthttp.RequestCtx) {
-	switch rctx.Response.StatusCode() {
-	case StatusResetContent:
-		dropResetContent(&rctx.Response)
-	case StatusPreconditionFailed, StatusRequestedRangeNotSatisfiable:
-		freshness.Finish(rctx)
-	default:
-	}
-}
-
-// dropResetContent leaves a 205 without content, which a server MUST NOT generate for it (RFC 9110 Section 15.3.6).
-// fasthttp leaves the content off a 1xx, 204 or 304 as it writes them, and writes that of a 205. The Content-Length
-// or chunked framing of the content dropped goes with it, as SendStatus drops it: the response then goes out with
-// Content-Length: 0, the framing that a 205, unlike those, still needs (RFC 9112 Section 6.3), and the answer to HEAD
-// announces no length the GET would not send (RFC 9110 Section 8.6). A stream is closed unread.
-func dropResetContent(resp *fasthttp.Response) {
-	resp.ResetBody()
-	resp.Header.Del(HeaderContentLength)
-	resp.Header.Del(HeaderTransferEncoding)
 }
 
 // dropTrailers drops the trailer section a request carries into the handlers, since fasthttp files a later Set or

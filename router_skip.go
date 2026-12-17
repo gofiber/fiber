@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/gofiber/fiber/v3/internal/finish"
 	"github.com/gofiber/fiber/v3/internal/headerlist"
 	"github.com/gofiber/utils/v2"
 )
@@ -268,8 +269,8 @@ func (app *App) emitSkip(c *DefaultCtx, allowMask uint64, err error) {
 	}
 	// As after the handlers: an error handler that answers with a 205 sends no content, and the response of a
 	// request a timeout gave up on, which its handler may still write, is not read.
-	if !c.IsAbandoned() && finishes(c.fasthttp.Response.StatusCode()) {
-		finishResponse(c.fasthttp)
+	if !c.IsAbandoned() && finish.Needed(c.fasthttp.Response.StatusCode()) {
+		finish.Response(c.fasthttp)
 	}
 }
 
@@ -286,8 +287,8 @@ func (app *App) emitSkipCustom(c CustomCtx, allowMask uint64, err error) {
 	if catch := app.ErrorHandler(c, err); catch != nil {
 		_ = c.SendStatus(StatusInternalServerError) //nolint:errcheck // Always return nil
 	}
-	if !c.IsAbandoned() && finishes(c.RequestCtx().Response.StatusCode()) {
-		finishResponse(c.RequestCtx())
+	if !c.IsAbandoned() && finish.Needed(c.RequestCtx().Response.StatusCode()) {
+		finish.Response(c.RequestCtx())
 	}
 }
 
