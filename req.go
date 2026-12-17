@@ -1891,8 +1891,7 @@ func (r *DefaultReq) IsProxyTrusted() bool {
 	}
 
 	// The settings clientip.Trust judges the entries of the ProxyHeader by, checked here inline: a call into it would
-	// cost this check more than the rest of it on the hot path. Test_Ctx_IsProxyTrusted and clientip's Test_Trust
-	// hold both to the same answers.
+	// cost this check more than the rest of it on the hot path. Their tests are separate, so change both together.
 	if (config.TrustProxyConfig.Loopback && ip.IsLoopback()) ||
 		(config.TrustProxyConfig.Private && ip.IsPrivate()) ||
 		(config.TrustProxyConfig.LinkLocal && ip.IsLinkLocalUnicast()) {

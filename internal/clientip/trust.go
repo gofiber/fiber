@@ -19,7 +19,7 @@ type Trust struct {
 // among Proxies. An IPv4-mapped address is read as the IPv4 address it carries, by the range checks and the set alike.
 //
 // It judges the entries of the ProxyHeader. IsProxyTrusted judges the peer by the same settings with checks of its
-// own, inline on its hot path, and the tests of both hold them to the same answers.
+// own, inline on its hot path; their tests are separate, so change both together.
 func (t *Trust) TrustsAddr(addr netip.Addr) bool {
 	if t.Loopback && addr.IsLoopback() {
 		return true
