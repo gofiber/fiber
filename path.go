@@ -785,8 +785,8 @@ func (parser *routeParser) reset() {
 
 // parseRoute analyzes the route and divides it into segments for constant areas and parameters,
 // this information is needed later when assigning the requests to the declared routes
-func (parser *routeParser) parseRoute(pattern string, regexHandler any, customConstraints ...CustomConstraint) {
-	parser.parseRoutePattern(pattern, true, regexHandler, customConstraints...)
+func (parser *routeParser) parseRoute(pattern string, regexHandler any) {
+	parser.parseRoutePattern(pattern, true, regexHandler)
 }
 
 // parseRouteLayout parses route segments and parameter names without resolving
@@ -1166,7 +1166,7 @@ func (*routeParser) analyseConstantPart(pattern string, nextParamPosition int) (
 }
 
 // analyseParameterPart find the parameter end and create the route segment
-func (parser *routeParser) analyseParameterPart(pattern string, parseConstraints bool, regexHandler any, customConstraints ...CustomConstraint) (int, *routeSegment) {
+func (parser *routeParser) analyseParameterPart(pattern string, parseConstraints bool, regexHandler any, customConstraints ...CustomConstraint) (int, *routeSegment) { //nolint:revive // flag-parameter: parseRouteLayout skips the constraints adoptConstraints supplies
 	isWildCard := pattern[0] == wildcardParam
 	isPlusParam := pattern[0] == plusParam
 
