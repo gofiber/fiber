@@ -4,6 +4,8 @@ import (
 	"strings"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/wiretarget"
+	"github.com/gofiber/utils/v2"
 	"github.com/valyala/fasthttp/expvarhandler"
 )
 
@@ -34,6 +36,11 @@ func New(config ...Config) fiber.Handler {
 			return c.Next()
 		}
 
-		return c.Redirect().To(prefix)
+		// The query carries the r filter, so it goes on as the redirect
+		// middleware carries it: as received, with the bytes no query of a
+		// URI holds percent-encoded, so the Location stays a URI reference.
+		location := wiretarget.WithRequestQuery(prefix, utils.UnsafeString(wiretarget.QueryOf(c.Request())))
+
+		return c.Redirect().To(location)
 	}
 }

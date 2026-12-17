@@ -295,7 +295,7 @@ func New(config ...Config) fiber.Handler {
 			// "a=1;b=2" left as "a=1%3Bb%3D2" and "%20" as "+", and a reserved
 			// character and its escape do not stand for the same thing (RFC 3986
 			// Section 2.2).
-			location = withRequestQuery(location, utils.UnsafeString(wiretarget.QueryOf(c.Request())))
+			location = wiretarget.WithRequestQuery(location, utils.UnsafeString(wiretarget.QueryOf(c.Request())))
 			return c.Redirect().Status(statusCode).To(location)
 		}
 		return c.Next()
@@ -354,87 +354,6 @@ func (q *tokenQuery) replace(captures *rulematch.Captures) string {
 	}
 	location = append(location, captures.Replace(q.tail)...)
 	return utils.UnsafeString(location)
-}
-
-// withRequestQuery carries the request's query onto the composed location.
-// Appending "?" gave a target with its own query a second one, folding the
-// request's into the last value; with a fragment it landed after the "#".
-func withRequestQuery(location, query string) string {
-	if query == "" {
-		return location
-	}
-	query = escapeQuery(query)
-
-	fragment := ""
-	if i := strings.IndexByte(location, '#'); i >= 0 {
-		location, fragment = location[:i], location[i:]
-	}
-
-	separator := "?"
-	if strings.IndexByte(location, '?') >= 0 {
-		separator = "&"
-	}
-	return location + separator + query + fragment
-}
-
-// queryChars marks the bytes a query holds as they are (RFC 3986 Section 3.4): the unreserved ones, the
-// sub-delimiters, ":", "@", "/" and "?". A "%" is one only where it starts an escape, see escapeQuery.
-var queryChars = func() [256]bool {
-	var t [256]bool
-	for _, c := range []byte("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~!$&'()*+,;=:@/?") {
-		t[c] = true
-	}
-	return t
-}()
-
-// escapeQuery percent-encodes the bytes of a query, as the request sent it, that no query of a URI holds,
-// so that the Location stays a URI reference (RFC 9110 Section 10.2.2): a "%" that starts no escape, as in
-// "100%" or "%zz", and every byte queryChars leaves out, such as "|", "\", "{" or "[". Every other byte
-// stays as received, an escape and a delimiter such as ";" or "=" included, so a valid query goes on byte for
-// byte; an escape added decodes to the byte it stands for. It returns query itself when nothing needs
-// encoding.
-func escapeQuery(query string) string {
-	i := queryEscapeIndex(query, 0)
-	if i < 0 {
-		return query
-	}
-
-	const upperHex = "0123456789ABCDEF"
-	// Room for a few escapes; a query that needs more grows once.
-	escaped := make([]byte, 0, len(query)+16)
-	start := 0
-	for i >= 0 {
-		c := query[i]
-		escaped = append(escaped, query[start:i]...)
-		escaped = append(escaped, '%', upperHex[c>>4], upperHex[c&0x0F])
-		start = i + 1
-		i = queryEscapeIndex(query, start)
-	}
-	escaped = append(escaped, query[start:]...)
-	return utils.UnsafeString(escaped)
-}
-
-// queryEscapeIndex returns the index of the first byte of query, from i on, that escapeQuery encodes, or -1.
-func queryEscapeIndex(query string, i int) int {
-	for ; i < len(query); i++ {
-		c := query[i]
-		if c == '%' {
-			if i+2 < len(query) && isHexDigit(query[i+1]) && isHexDigit(query[i+2]) {
-				i += 2
-				continue
-			}
-			return i
-		}
-		if !queryChars[c] {
-			return i
-		}
-	}
-	return -1
-}
-
-// isHexDigit reports whether c is a hexadecimal digit, in either case.
-func isHexDigit(c byte) bool {
-	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
 }
 
 // schemeEnd returns the index of the ':' that ends an RFC 3986 scheme at the
