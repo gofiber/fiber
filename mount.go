@@ -121,7 +121,7 @@ func (app *App) newDomainMount(mounted *App, path string, matchers []domainMatch
 	// define a name, as they do when a mount's routes are re-parsed.
 	constraints := mergeCustomConstraints(slices.Clone(declared), app.customConstraints)
 
-	if parser := parseRoute(pretty, regexHandler, constraints...); len(parser.params) > 0 {
+	if parser := parseRouteLayout(pretty); len(parser.params) > 0 {
 		// As in register: the constraints come from the pattern as written.
 		rawParser := parseRoute(raw, regexHandler, constraints...)
 		parser.adoptConstraints(&rawParser)
