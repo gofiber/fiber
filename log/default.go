@@ -6,6 +6,7 @@ import (
 	"log"
 	"os"
 	"reflect"
+	"slices"
 
 	"github.com/gofiber/utils/v2"
 	"github.com/valyala/bytebufferpool"
@@ -148,7 +149,7 @@ func (l *defaultLogger) privateLogw(lv Level, format string, keysAndValues []any
 	if len(keysAndValues) > 0 {
 		if (len(keysAndValues) & 1) == 1 {
 			// Capped, so the caller's array is not written past its length.
-			keysAndValues = append(keysAndValues[:len(keysAndValues):len(keysAndValues)], "KEYVALS UNPAIRED")
+			keysAndValues = append(slices.Clip(keysAndValues), "KEYVALS UNPAIRED")
 		}
 
 		for i := 0; i < len(keysAndValues); i += 2 {
