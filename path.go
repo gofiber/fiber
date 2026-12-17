@@ -241,13 +241,15 @@ func RoutePatternMatch(path, pattern string, cfg ...Config) bool {
 
 	parser, _ := routerParserPool.Get().(*routeParser) //nolint:errcheck // only contains routeParser
 	parser.reset()
-	parser.parseRoute(patternPretty, config.RegexHandler)
 	defer routerParserPool.Put(parser)
-	if !config.CaseSensitive && strings.IndexByte(pattern, paramConstraintStart) >= 0 {
+	if !config.CaseSensitive && patternPretty != pattern && strings.IndexByte(pattern, paramConstraintStart) >= 0 {
 		// The constraints come from the pattern as written; see adoptConstraints.
+		parser.parseRouteLayout(patternPretty)
 		var raw routeParser
 		raw.parseRoute(pattern, config.RegexHandler)
 		parser.adoptConstraints(&raw)
+	} else {
+		parser.parseRoute(patternPretty, config.RegexHandler)
 	}
 	if config.StrictRouting {
 		parser.applyStrictRouting()
@@ -783,14 +785,25 @@ func (parser *routeParser) reset() {
 
 // parseRoute analyzes the route and divides it into segments for constant areas and parameters,
 // this information is needed later when assigning the requests to the declared routes
-func (parser *routeParser) parseRoute(pattern string, regexHandler any, customConstraints ...CustomConstraint) {
+func (parser *routeParser) parseRoute(pattern string, regexHandler any) {
+	parser.parseRoutePattern(pattern, true, regexHandler)
+}
+
+// parseRouteLayout parses route segments and parameter names without resolving
+// or compiling parameter constraints. Callers that pair it with adoptConstraints
+// avoid compiling constraints from a lowercased pattern.
+func (parser *routeParser) parseRouteLayout(pattern string) {
+	parser.parseRoutePattern(pattern, false, nil)
+}
+
+func (parser *routeParser) parseRoutePattern(pattern string, parseConstraints bool, regexHandler any, customConstraints ...CustomConstraint) {
 	var n int
 	var seg *routeSegment
 	for pattern != "" {
 		nextParamPosition := findNextParamPosition(pattern)
 		// handle the parameter part
 		if nextParamPosition == 0 {
-			n, seg = parser.analyseParameterPart(pattern, regexHandler, customConstraints...)
+			n, seg = parser.analyseParameterPart(pattern, parseConstraints, regexHandler, customConstraints...)
 			parser.params, parser.segs = append(parser.params, seg.ParamName), append(parser.segs, seg)
 		} else {
 			n, seg = parser.analyseConstantPart(pattern, nextParamPosition)
@@ -1044,8 +1057,16 @@ func wordAt(s string, i int) uint64 {
 // parseRoute analyzes the route and divides it into segments for constant areas and parameters,
 // this information is needed later when assigning the requests to the declared routes
 func parseRoute(pattern string, regexHandler any, customConstraints ...CustomConstraint) routeParser {
+	return parseRouteWithConstraints(pattern, true, regexHandler, customConstraints...)
+}
+
+func parseRouteLayout(pattern string) routeParser {
+	return parseRouteWithConstraints(pattern, false, nil)
+}
+
+func parseRouteWithConstraints(pattern string, parseConstraints bool, regexHandler any, customConstraints ...CustomConstraint) routeParser {
 	parser := routeParser{}
-	parser.parseRoute(pattern, regexHandler, customConstraints...)
+	parser.parseRoutePattern(pattern, parseConstraints, regexHandler, customConstraints...)
 	// The slash bounds and the probe only speed up the router's scan, so they
 	// are computed here rather than on RoutePatternMatch's per-call path.
 	parser.computeSlashBounds()
@@ -1145,7 +1166,7 @@ func (*routeParser) analyseConstantPart(pattern string, nextParamPosition int) (
 }
 
 // analyseParameterPart find the parameter end and create the route segment
-func (parser *routeParser) analyseParameterPart(pattern string, regexHandler any, customConstraints ...CustomConstraint) (int, *routeSegment) {
+func (parser *routeParser) analyseParameterPart(pattern string, parseConstraints bool, regexHandler any, customConstraints ...CustomConstraint) (int, *routeSegment) { //nolint:revive // flag-parameter: parseRouteLayout skips the constraints adoptConstraints supplies
 	isWildCard := pattern[0] == wildcardParam
 	isPlusParam := pattern[0] == plusParam
 
@@ -1194,38 +1215,40 @@ func (parser *routeParser) analyseParameterPart(pattern string, regexHandler any
 	var constraints []*Constraint
 
 	if hasConstraint := paramConstraintStartPosition != -1 && paramConstraintEndPosition != -1; hasConstraint {
-		constraintString := pattern[paramConstraintStartPosition+1 : paramConstraintEndPosition]
-		userConstraints := splitNonEscaped(constraintString, paramConstraintSeparator)
-		constraints = make([]*Constraint, 0, len(userConstraints))
+		if parseConstraints {
+			constraintString := pattern[paramConstraintStartPosition+1 : paramConstraintEndPosition]
+			userConstraints := splitNonEscaped(constraintString, paramConstraintSeparator)
+			constraints = make([]*Constraint, 0, len(userConstraints))
 
-		for _, c := range userConstraints {
-			start := findNextNonEscapedCharPosition(c, paramConstraintDataStart)
-			end := strings.LastIndexByte(c, paramConstraintDataEnd)
+			for _, c := range userConstraints {
+				start := findNextNonEscapedCharPosition(c, paramConstraintDataStart)
+				end := strings.LastIndexByte(c, paramConstraintDataEnd)
 
-			var rawName string
-			var data []string
+				var rawName string
+				var data []string
 
-			if start != -1 && end != -1 {
-				rawName = c[:start]
-				data = []string{c[start+1 : end]}
-			} else {
-				rawName = c
-				data = []string{}
+				if start != -1 && end != -1 {
+					rawName = c[:start]
+					data = []string{c[start+1 : end]}
+				} else {
+					rawName = c
+					data = []string{}
+				}
+				// A name that keeps its padding resolves to no handler, and a
+				// constraint without one is dropped: `<int; min(5)>` would lose min.
+				rawName = utils.TrimSpace(rawName)
+
+				handler := findConstraintHandler(rawName, regexHandler, customConstraints)
+				if handler == nil {
+					handler = findConstraintHandler(resolveConstraintName(rawName), regexHandler, customConstraints)
+				}
+				if handler == nil {
+					continue
+				}
+
+				constraint := newConstraint(handler, rawName, data)
+				constraints = append(constraints, constraint)
 			}
-			// A name that keeps its padding resolves to no handler, and a
-			// constraint without one is dropped: `<int; min(5)>` would lose min.
-			rawName = utils.TrimSpace(rawName)
-
-			handler := findConstraintHandler(rawName, regexHandler, customConstraints)
-			if handler == nil {
-				handler = findConstraintHandler(resolveConstraintName(rawName), regexHandler, customConstraints)
-			}
-			if handler == nil {
-				continue
-			}
-
-			constraint := newConstraint(handler, rawName, data)
-			constraints = append(constraints, constraint)
 		}
 
 		paramName = RemoveEscapeChar(GetTrimmedParam(pattern[0:paramConstraintStartPosition]))
@@ -1681,7 +1704,7 @@ func (parser *routeParser) markTail() {
 // greedy parameter that is not last ends where findGreedyParamLen guesses, which the '/' steers.
 func keepsSlash(pattern string) bool {
 	var parser routeParser
-	parser.parseRoute(utils.TrimRight(pattern, '/'), nil)
+	parser.parseRouteLayout(utils.TrimRight(pattern, '/'))
 	tail := parser.greedyTail()
 	for _, seg := range parser.segs {
 		if seg.IsGreedy && !seg.IsLast && seg != tail {

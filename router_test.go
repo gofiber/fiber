@@ -951,6 +951,49 @@ func Test_Route_Match_Guard_ParamBeforeConstAndParam(t *testing.T) {
 	})
 }
 
+func Test_Route_CaseInsensitive_CaseSensitiveRegexConstraint(t *testing.T) {
+	t.Parallel()
+	t.Run("register unicode class and ascii range", func(t *testing.T) {
+		t.Parallel()
+		app := New()
+		require.NotPanics(t, func() {
+			app.Get(`/Users/:Code<regex(\p{Lu}+)>`, func(c Ctx) error {
+				return c.SendString(c.Params("Code"))
+			})
+			app.Get(`/Range/:Code<regex([A-_]+)>`, func(c Ctx) error {
+				return c.SendString(c.Params("Code"))
+			})
+		})
+
+		routerTestExpectPath(t, app, "/users/ABC", StatusOK, "ABC")
+		routerTestExpectPath(t, app, "/users/abc", StatusNotFound, "")
+		routerTestExpectPath(t, app, "/range/AZ_", StatusOK, "AZ_")
+		routerTestExpectPath(t, app, "/range/abc", StatusNotFound, "")
+	})
+
+	t.Run("mount with case-sensitive regex constraint", func(t *testing.T) {
+		t.Parallel()
+		parent := New()
+		child := New()
+		child.Get("/Ping", func(c Ctx) error {
+			return c.SendString(c.Params("Code"))
+		})
+		require.NotPanics(t, func() {
+			parent.Use(`/Tenants/:Code<regex([A-_]+)>`, child)
+			routerTestExpectPath(t, parent, "/tenants/AZ_/ping", StatusOK, "AZ_")
+			routerTestExpectPath(t, parent, "/tenants/abc/ping", StatusNotFound, "")
+		})
+	})
+
+	t.Run("RoutePatternMatch", func(t *testing.T) {
+		t.Parallel()
+		require.NotPanics(t, func() {
+			require.True(t, RoutePatternMatch("/range/AZ_", `/Range/:Code<regex([A-_]+)>`))
+			require.False(t, RoutePatternMatch("/range/abc", `/Range/:Code<regex([A-_]+)>`))
+		})
+	})
+}
+
 // Test_Route_Match_Middleware_Prefix pins which paths a Use prefix covers:
 // everything below it, but not a sibling that only starts with the same characters.
 func Test_Route_Match_Middleware_Prefix(t *testing.T) {

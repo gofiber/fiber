@@ -1153,18 +1153,6 @@ func (app *App) addPrefixToRoute(prefix string, route *Route, regexHandler any, 
 
 	route.Path = prefixedPath
 	route.path = cleanPath
-	route.routeParser = parseRoute(prettyPath, regexHandler, customConstraints...)
-	// As in register: the constraints come from the pattern as written.
-	rawParser := parseRoute(prefixedPath, regexHandler, customConstraints...)
-	route.routeParser.adoptConstraints(&rawParser)
-	// One merged list can resolve a name to another app's constraint; keep each parameter's, as middleware on the prefix does.
-	route.routeParser.keepConstraints(resolved, regexHandler)
-	if app.config.StrictRouting {
-		route.routeParser.applyStrictRouting()
-	}
-	if route.use {
-		route.routeParser.markTail()
-	}
 	// A prefix can introduce parameters of its own — a sub-app mounted at
 	// "/v1/:version" is prefixing every one of its routes with one. Params
 	// decides whether the router matches a route by pattern or by string
@@ -1172,9 +1160,22 @@ func (app *App) addPrefixToRoute(prefix string, route *Route, regexHandler any, 
 	// stops matching entirely. Read from the unprettified path, as register
 	// does, so parameter names keep the case they were registered with.
 	if prettyPath == prefixedPath {
+		route.routeParser = parseRoute(prefixedPath, regexHandler, customConstraints...)
 		route.Params = route.routeParser.params
 	} else {
-		route.Params = parseRoute(prefixedPath, regexHandler, customConstraints...).params
+		route.routeParser = parseRouteLayout(prettyPath)
+		// As in register: the constraints come from the pattern as written.
+		rawParser := parseRoute(prefixedPath, regexHandler, customConstraints...)
+		route.routeParser.adoptConstraints(&rawParser)
+		route.Params = rawParser.params
+	}
+	// One merged list can resolve a name to another app's constraint; keep each parameter's, as middleware on the prefix does.
+	route.routeParser.keepConstraints(resolved, regexHandler)
+	if app.config.StrictRouting {
+		route.routeParser.applyStrictRouting()
+	}
+	if route.use {
+		route.routeParser.markTail()
 	}
 	route.root = false
 	route.star = false
@@ -1450,10 +1451,13 @@ func (app *App) registerChain(methods []string, pathRaw string, group *Group, ho
 	app.mutex.Unlock()
 
 	parsedRaw := parseRoute(pathRaw, app.config.RegexHandler, constraints...)
-	parsedPretty := parseRoute(pathPretty, app.config.RegexHandler, constraints...)
-	// The pretty pattern is matched against, but its constraints must come
-	// from the raw one (see routeParser.adoptConstraints).
-	parsedPretty.adoptConstraints(&parsedRaw)
+	parsedPretty := parsedRaw
+	if pathPretty != pathRaw {
+		parsedPretty = parseRouteLayout(pathPretty)
+		// The pretty pattern is matched against, but its constraints must come
+		// from the raw one (see routeParser.adoptConstraints).
+		parsedPretty.adoptConstraints(&parsedRaw)
+	}
 	if app.config.StrictRouting {
 		parsedPretty.applyStrictRouting()
 	}
