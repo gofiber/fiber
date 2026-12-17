@@ -355,7 +355,7 @@ For a request the timeout middleware gave up on, `${status}`, `${bytesSent}`, `$
 :::
 
 :::note
-A connection closed without any response logs the non-standard NGINX `444` status in `${status}` and in the default status column. This covers `c.Drop()`, a hijack with `HijackSetNoResponse(true)`, and an abort behind the [adaptor](./adaptor.md). A WebSocket upgrade that sends `101` before the hijack logs `101`. Timeout responses keep their timeout status.
+A request closed with `c.Drop()` or a net/http handler behind the [adaptor](./adaptor.md) that aborts with `http.ErrAbortHandler` logs the non-standard NGINX `444` status in `${status}` and in the default status column, since the client gets no response at all. A hijacked connection logs the status set on the response, because its handler usually writes the answer itself, as a WebSocket upgrade does. `Skip`, `CustomTags` and a custom `LoggerFunc` read `c.Response().StatusCode()`, which for a dropped request is still the status the handler set, `200` by default. Timeout responses keep their timeout status.
 :::
 
 ## The `${ips}` tag

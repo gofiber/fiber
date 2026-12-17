@@ -32,6 +32,7 @@ import (
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	fiberlog "github.com/gofiber/fiber/v3/log"
+	"github.com/gofiber/fiber/v3/middleware/adaptor"
 	"github.com/gofiber/fiber/v3/middleware/cache"
 	"github.com/gofiber/fiber/v3/middleware/compress"
 	"github.com/gofiber/fiber/v3/middleware/idempotency"
@@ -1988,12 +1989,8 @@ func Test_Logger_UnsentResponseLogs444(t *testing.T) {
 	colors := fiber.DefaultColors
 	column := func(color, text string) string { return "|" + color + text + colors.Reset + "|" }
 	for endName, end := range map[string]fiber.Handler{
-		"drop": func(c fiber.Ctx) error { return c.Drop() },
-		"hijack": func(c fiber.Ctx) error {
-			c.RequestCtx().HijackSetNoResponse(true)
-			c.Hijack(func(net.Conn) {})
-			return nil
-		},
+		"drop":          func(c fiber.Ctx) error { return c.Drop() },
+		"adaptor abort": adaptor.HTTPHandlerFunc(func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) }),
 	} {
 		for name, tc := range map[string]struct {
 			want string
@@ -2028,5 +2025,52 @@ func Test_Logger_HijackAfterResponseKeepsStatus(t *testing.T) {
 			apptest.Expect(t, app, "/", status)
 			require.Contains(t, logged.String(), fmt.Sprintf("| %d |", status))
 		})
+	}
+}
+
+func Test_Logger_HijackWithoutResponseKeepsStatus(t *testing.T) {
+	t.Parallel()
+	app, logged := loggerTestApp(t, &Config{Format: DefaultFormat})
+	app.Get("/", func(c fiber.Ctx) error {
+		c.Status(fiber.StatusSwitchingProtocols)
+		c.RequestCtx().HijackSetNoResponse(true)
+		c.Hijack(func(net.Conn) {})
+		return nil
+	})
+	_, err := app.Test(apptest.Req(fiber.MethodGet, "/"))
+	require.ErrorIs(t, err, fiber.ErrTestGotEmptyResponse)
+	require.Contains(t, logged.String(), "| 101 |")
+}
+
+func Test_Logger_AdaptorHijackKeepsStatus(t *testing.T) {
+	t.Parallel()
+	logged := make(chan string, 1)
+	app := fiber.New()
+	app.Use(New(Config{Format: "${status}", Stream: io.Discard, Done: func(_ fiber.Ctx, logString []byte) {
+		logged <- string(logString)
+	}}))
+	app.Get("/ws", adaptor.HTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		conn, rw, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			return
+		}
+		//nolint:errcheck // the client reads what arrived
+		rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+		rw.Flush()   //nolint:errcheck // the client reads what arrived
+		conn.Close() //nolint:errcheck // the client reads what arrived
+	}))
+	ln := apptest.Serve(t, app, fiber.ListenConfig{DisableStartupMessage: true})
+
+	conn := apptest.Dial(t, ln)
+	_, err := conn.Write([]byte("GET /ws HTTP/1.1\r\nHost: app.example\r\n\r\n"))
+	require.NoError(t, err)
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	require.NoError(t, err)
+	require.Equal(t, fiber.StatusSwitchingProtocols, resp.StatusCode)
+	select {
+	case status := <-logged:
+		require.Equal(t, "200", status, "the status set on the response")
+	case <-time.After(5 * time.Second):
+		t.Fatal("the request was not logged")
 	}
 }

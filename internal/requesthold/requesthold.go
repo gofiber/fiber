@@ -36,6 +36,7 @@ import (
 	"time"
 
 	"github.com/gofiber/fiber/v3/internal/fieldname"
+	"github.com/gofiber/fiber/v3/internal/unsent"
 	"github.com/valyala/fasthttp"
 	"github.com/valyala/fasthttp/fasthttpadaptor"
 )
@@ -160,6 +161,9 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 				// response. Put it back before the server can reset the request, so that the reset waits for the
 				// handler. A stream here, of a handler adapted before the hijack or after it, is never sent: end it,
 				// so that a handler blocked on a write to it returns.
+				if offered && !hc.writer.tookOver() {
+					unsent.Mark(ctx) // aborted: the client gets nothing, as after Drop
+				}
 				hd.resp.Store(nil)
 				ctx.SetUserValue(holdKey{}, hd)
 				_ = ctx.Response.CloseBodyStream() //nolint:errcheck // the connection is the handler's

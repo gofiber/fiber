@@ -393,10 +393,11 @@ func response(c fiber.Ctx, data *Data) *fasthttp.Response {
 	return c.Response()
 }
 
-// statusCode returns the response status for logging, or 444 when no response is sent.
+// statusCode returns the response status for logging, or 444 for a request Drop closed without any response. A hijack
+// keeps its status: its handler usually writes the answer itself, as a WebSocket upgrade does.
 func statusCode(c fiber.Ctx, data *Data) int {
 	status := response(c, data).StatusCode()
-	if data.timeoutResp == nil && unsent.None(c.RequestCtx()) {
+	if data.timeoutResp == nil && unsent.Marked(c.RequestCtx()) {
 		return statusUnsent
 	}
 	return status
