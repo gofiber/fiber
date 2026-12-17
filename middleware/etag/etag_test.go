@@ -716,6 +716,22 @@ func Test_ETag_HandlerETagWithoutNormalizing(t *testing.T) {
 	}
 }
 
+// A response whose store stopped normalizing, as a proxy client with
+// DisableHeaderNamesNormalizing reads one, keeps its tag under the name Etag.
+func Test_ETag_HandlerETagInNonNormalizingStore(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(New())
+	app.Get("/", func(c fiber.Ctx) error {
+		c.Response().Header.DisableNormalizing()
+		c.Response().Header.Set("Etag", `"upstream"`)
+		return c.SendString("Hello, World!")
+	})
+
+	resp := apptest.Expect(t, app, "/", fiber.StatusOK)
+	require.Equal(t, []string{`"upstream"`}, resp.Header.Values(fiber.HeaderETag))
+}
+
 func Test_Generate_MatchesCRC(t *testing.T) {
 	t.Parallel()
 	tab := crc32.MakeTable(0xD5828281)

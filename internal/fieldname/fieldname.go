@@ -32,6 +32,7 @@ const MaxOrderedLines = 64
 type Peeker interface {
 	Peek(key string) []byte
 	PeekAll(key string) [][]byte
+	NormalizingDisabled() bool
 	PeekTrailerKeys() [][]byte
 	All() iter.Seq2[[]byte, []byte]
 	// VisitAll is deprecated in fasthttp in favor of All, but All builds an
@@ -44,6 +45,7 @@ type Peeker interface {
 type Deleter interface {
 	Del(key string)
 	PeekAll(key string) [][]byte
+	NormalizingDisabled() bool
 	PeekTrailerKeys() [][]byte
 	All() iter.Seq2[[]byte, []byte]
 }
@@ -589,7 +591,7 @@ func Retain(k, v []byte) []byte {
 //
 //nolint:revive // flag-parameter: canonical is a property of the header store, not a mode of operation
 func Lines(h Peeker, name string, canonical bool) [][]byte {
-	if canonical && !HasTrailers(h) {
+	if canonical && !HasTrailers(h) && keyMatches(h.NormalizingDisabled(), name) {
 		// PeekAll hands back the header's own slice without allocating.
 		return h.PeekAll(name)
 	}
@@ -643,7 +645,7 @@ func Has(h *fasthttp.ResponseHeader, name string) bool {
 //
 //nolint:revive // flag-parameter: canonical is a property of the header store
 func First(h Peeker, name string, canonical bool) []byte {
-	if canonical && !HasTrailers(h) {
+	if canonical && !HasTrailers(h) && keyMatches(h.NormalizingDisabled(), name) {
 		// PeekAll alone: fasthttp stores an empty value as nil in a slot that never held one, so a nil Peek
 		// cannot rule the name out and a miss would scan twice. It costs no allocation and resolves the slotted names.
 		for _, v := range h.PeekAll(name) {
@@ -717,6 +719,12 @@ func isCanonicalName(name []byte) bool {
 	return true
 }
 
+// keyMatches reports whether a byte-exact lookup of name meets the canonical names a caller vouches for:
+// a store that stopped normalizing looks the key up as spelled, so ETag misses the Etag it holds.
+func keyMatches(normalizingDisabled bool, name string) bool {
+	return !normalizingDisabled || IsCanonical(name)
+}
+
 // Del removes every field line named name, whatever case it is stored under.
 //
 //nolint:revive // flag-parameter: canonical is a property of the header store
@@ -732,7 +740,7 @@ func Del(h Deleter, name string, canonical bool) {
 //nolint:revive // flag-parameter: canonical is a property of the header store
 func DelWithin(h Deleter, name string, canonical bool, budget int) int {
 	h.Del(name)
-	if canonical {
+	if canonical && keyMatches(h.NormalizingDisabled(), name) {
 		// The scan below would only confirm Del found everything, at the cost
 		// of an iterator allocation per name on an otherwise alloc-free path.
 		return budget

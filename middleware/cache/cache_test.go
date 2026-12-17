@@ -978,6 +978,21 @@ func Test_Cache_HitWithETagOnEitherSide(t *testing.T) {
 	}
 }
 
+// Under DisableHeaderNormalizing etag.New() writes the name as Etag, and the hit carries the tag stored with it.
+func Test_Cache_HitKeepsETagUnderDisableHeaderNormalizing(t *testing.T) {
+	t.Parallel()
+	app := fiber.New(fiber.Config{DisableHeaderNormalizing: true})
+	app.Use(New())
+	app.Use(etag.New())
+	app.Get("/", func(c fiber.Ctx) error {
+		return c.SendString("hello")
+	})
+
+	tag := cacheTestAExpectStatus(t, app, "/", cacheMiss, fiber.StatusOK).Header.Get(fiber.HeaderETag)
+	require.NotEmpty(t, tag)
+	require.Equal(t, tag, cacheTestAExpectStatus(t, app, "/", cacheHit, fiber.StatusOK).Header.Get(fiber.HeaderETag))
+}
+
 // The validators are found under the names a client spells in lower case, as HTTP/2 has it, when the app keeps
 // the names as they were sent.
 func Test_Cache_HitAnswersValidatorsUnderAnySpelling(t *testing.T) {
