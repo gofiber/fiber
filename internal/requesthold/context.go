@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"runtime/debug"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/gofiber/fiber/v3/log"
@@ -53,6 +54,7 @@ type Context struct {
 	names       []string             // the names of the route's params, for http.Request.PathValue
 	values      []string             // their values, copied out of the Fiber context
 	inlineB     [32]byte             // backs the copy of the values when they are short
+	aborted     atomic.Bool          // the handler panicked with http.ErrAbortHandler before any hijack, so nothing is sent
 	unescape    bool                 // the router decoded the values already (UnescapePath)
 	readsLocals bool                 // user ends in the user values of the request, which Value reads the copy of instead
 }
@@ -193,7 +195,9 @@ func (c *Context) recordPanic(rec any) {
 	if c.writer.tookOver() {
 		return
 	}
-	if !abort {
+	if abort {
+		c.aborted.Store(true)
+	} else {
 		cause, ok := rec.(error)
 		if !ok {
 			cause = fmt.Errorf("%v", rec)

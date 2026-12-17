@@ -2030,16 +2030,31 @@ func Test_Logger_HijackAfterResponseKeepsStatus(t *testing.T) {
 
 func Test_Logger_HijackWithoutResponseKeepsStatus(t *testing.T) {
 	t.Parallel()
-	app, logged := loggerTestApp(t, &Config{Format: DefaultFormat})
-	app.Get("/", func(c fiber.Ctx) error {
-		c.Status(fiber.StatusSwitchingProtocols)
-		c.RequestCtx().HijackSetNoResponse(true)
-		c.Hijack(func(net.Conn) {})
-		return nil
-	})
-	_, err := app.Test(apptest.Req(fiber.MethodGet, "/"))
-	require.ErrorIs(t, err, fiber.ErrTestGotEmptyResponse)
-	require.Contains(t, logged.String(), "| 101 |")
+	for name, tc := range map[string]struct {
+		next fiber.Handler
+		want string
+	}{
+		"native": {want: "| 101 |", next: func(c fiber.Ctx) error {
+			c.Status(fiber.StatusSwitchingProtocols)
+			return nil
+		}},
+		"before an adaptor handler": {want: "| 201 |", next: adaptor.HTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusCreated)
+		})},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app, logged := loggerTestApp(t, &Config{Format: DefaultFormat})
+			app.Get("/", func(c fiber.Ctx) error {
+				c.RequestCtx().HijackSetNoResponse(true)
+				c.Hijack(func(net.Conn) {})
+				return c.Next()
+			}, tc.next)
+			_, err := app.Test(apptest.Req(fiber.MethodGet, "/"))
+			require.ErrorIs(t, err, fiber.ErrTestGotEmptyResponse)
+			require.Contains(t, logged.String(), tc.want)
+		})
+	}
 }
 
 func Test_Logger_AdaptorHijackKeepsStatus(t *testing.T) {
@@ -2067,10 +2082,5 @@ func Test_Logger_AdaptorHijackKeepsStatus(t *testing.T) {
 	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
 	require.NoError(t, err)
 	require.Equal(t, fiber.StatusSwitchingProtocols, resp.StatusCode)
-	select {
-	case status := <-logged:
-		require.Equal(t, "200", status, "the status set on the response")
-	case <-time.After(5 * time.Second):
-		t.Fatal("the request was not logged")
-	}
+	require.Equal(t, "200", apptest.Recv(t, logged, 5*time.Second, "the request was not logged"))
 }

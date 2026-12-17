@@ -161,8 +161,8 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 				// response. Put it back before the server can reset the request, so that the reset waits for the
 				// handler. A stream here, of a handler adapted before the hijack or after it, is never sent: end it,
 				// so that a handler blocked on a write to it returns.
-				if offered && !hc.writer.tookOver() {
-					unsent.Mark(ctx) // aborted: the client gets nothing, as after Drop
+				if offered && hc.aborted.Load() {
+					unsent.Mark(ctx) // the client gets nothing, as after Drop
 				}
 				hd.resp.Store(nil)
 				ctx.SetUserValue(holdKey{}, hd)
