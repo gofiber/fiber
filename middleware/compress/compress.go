@@ -147,7 +147,7 @@ func New(config ...Config) fiber.Handler {
 		// uncompressed representation.
 		respHeader := &c.Response().Header
 		canonical := headerlookup.Canonical(c) && fieldname.Canonical(respHeader)
-		if tag := fieldname.First(respHeader, fiber.HeaderETag, canonical); len(tag) > 0 && !strings.HasPrefix(string(tag), "W/") {
+		if tag := fieldname.First(respHeader, fiber.HeaderETag, canonical); len(tag) > 0 && !strings.HasPrefix(utils.UnsafeString(tag), "W/") {
 			if c.GetRespHeader(fiber.HeaderContentEncoding) != "" {
 				var recalculated string
 				if c.Response().IsBodyStream() {
