@@ -465,9 +465,9 @@ func locationOnlyIn(t reflect.Type, tagKey string, reg *schemaRegistry, seen map
 
 // appendModelFields appends the parameters of struct t for location in. A field whose tag has options only
 // (`query:",required"`) is one under its Go name, and so is an untagged field, unless it is tagged for another
-// location or taggedOnly is set. Only the fields bound lists under their key, by bindKey, are documented: another
-// field of the key is one the binder does not fill.
-func appendModelFields(params []RouteParameter, t reflect.Type, in ParamLocation, tagKey string, taggedOnly bool, reg *schemaRegistry, expanded map[reflect.Type]bool, bound map[string][]fieldID) []RouteParameter { //nolint:revive // flag-parameter: taggedOnly is a property of the model, not control flow
+// location or taggedOnly is set. Only the field bound maps its key to, by bindKey, is documented: another field of
+// the key is one the binder does not fill.
+func appendModelFields(params []RouteParameter, t reflect.Type, in ParamLocation, tagKey string, taggedOnly bool, reg *schemaRegistry, expanded map[reflect.Type]bool, bound map[string]fieldID) []RouteParameter { //nolint:revive // flag-parameter: taggedOnly is a property of the model, not control flow
 	for i := range t.NumField() {
 		field := t.Field(i)
 		name, _, _ := utils.CutByte(field.Tag.Get(tagKey), ',')
@@ -483,8 +483,8 @@ func appendModelFields(params []RouteParameter, t reflect.Type, in ParamLocation
 			}
 			continue
 		}
-		if !slices.Contains(bound[bindKey(&field, tagKey)], fieldID{t: t, index: i}) {
-			continue // the binder fills another field of the key: a shallower one, or an earlier one of t
+		if bound[bindKey(&field, tagKey)] != (fieldID{t: t, index: i}) {
+			continue // the binder fills another field of the key, or none
 		}
 		if param, ok := modelParameter(&field, in, tagKey, taggedOnly, reg); ok {
 			params = append(params, param)
@@ -509,51 +509,69 @@ func bindKey(field *reflect.StructField, tagKey string) string {
 	return utilsstrings.ToLower(name)
 }
 
-// fieldID names a struct field by the struct type that declares it and its index there. A walk of a model expands
-// each embedded type once, so the id is the same whichever path the walk reaches the field by.
+// fieldID names a struct field by the struct type that declares it and its index there. Of the fields of one key,
+// boundFields keeps one only when a single path reaches it, so the id is the same whichever path the walk of
+// appendModelFields reaches the field by.
 type fieldID struct {
 	t     reflect.Type
 	index int
 }
 
-// boundFields are, for each key the parameter binder of tagKey finds in struct t, the fields it fills under that
-// key: the shallowest fields with the key, and of the fields of one struct with that key the first, which can be
-// hidden by openapi:"-". The fields are read depth by depth as appendModelFields reads them, going into the embedded
-// structs the tag gives no name; a field tagged "-", which the binder does not see, and an unexported field that
-// embeds nothing, which no parameter documents, are skipped. This is an approximation: a field of a type the binder
-// leaves out, such as a func, still takes its key here.
-func boundFields(t reflect.Type, tagKey string) map[string][]fieldID {
-	bound := map[string][]fieldID{}
-	expanded := map[reflect.Type]bool{t: true}
-	for level := []reflect.Type{t}; len(level) > 0; {
-		var next []reflect.Type
-		claims := map[string][]fieldID{} // the fields of this depth that take a key no shallower field has
-		for _, s := range level {
-			for i := range s.NumField() {
-				field := s.Field(i)
-				name, _, _ := utils.CutByte(field.Tag.Get(tagKey), ',')
-				if name == "-" || (!field.IsExported() && !field.Anonymous) {
-					continue
-				}
-				fieldType := derefType(field.Type)
-				if field.Anonymous && fieldType.Kind() == reflect.Struct && fieldType != timeType && name == "" {
-					if !expanded[fieldType] {
-						expanded[fieldType] = true
-						next = append(next, fieldType)
-					}
-					continue
-				}
-				key := bindKey(&field, tagKey)
-				if _, shallower := bound[key]; shallower || slices.ContainsFunc(claims[key], func(id fieldID) bool { return id.t == s }) {
-					continue // a shallower field has the key, or an earlier field of this struct
-				}
-				claims[key] = append(claims[key], fieldID{t: s, index: i})
-			}
+// boundFields are, for each key the parameter binder of tagKey finds in struct t, the field it fills under that key,
+// as the binders' decoder resolves keys: a struct's own field takes its key, the first of its own fields with the key;
+// a key no own field has goes to the one embedded struct that promotes it, and to none when two of its embedded
+// structs promote it, at any depth, so a struct embedded twice promotes nothing. The field it maps a key to can be
+// hidden by openapi:"-". Only the embedded structs the tag gives no name are walked; a field tagged "-", which the
+// binder does not see, and an unexported field that embeds nothing, which no parameter documents, are skipped. This
+// is an approximation: a field of a type the binder leaves out, such as a func, still takes its key here.
+func boundFields(t reflect.Type, tagKey string) map[string]fieldID {
+	return structBoundFields(t, tagKey, map[reflect.Type]bool{t: true})
+}
+
+// structBoundFields is boundFields for struct t, reached by a path through the types in path, which an embedded
+// struct leading back to one of them is not walked again for.
+func structBoundFields(t reflect.Type, tagKey string, path map[reflect.Type]bool) map[string]fieldID {
+	own := map[string]fieldID{}
+	var promoted []map[string]fieldID // the keys each embedded struct promotes, and their fields
+	for i := range t.NumField() {
+		field := t.Field(i)
+		name, _, _ := utils.CutByte(field.Tag.Get(tagKey), ',')
+		if name == "-" || (!field.IsExported() && !field.Anonymous) {
+			continue
 		}
-		maps.Copy(bound, claims)
-		level = next
+		fieldType := derefType(field.Type)
+		if field.Anonymous && fieldType.Kind() == reflect.Struct && fieldType != timeType && name == "" {
+			if !path[fieldType] {
+				path[fieldType] = true
+				promoted = append(promoted, structBoundFields(fieldType, tagKey, path))
+				delete(path, fieldType)
+			}
+			continue
+		}
+		if key := bindKey(&field, tagKey); own[key] == (fieldID{}) {
+			own[key] = fieldID{t: t, index: i}
+		}
+	}
+	bound := maps.Clone(own)
+	for i, fields := range promoted {
+		for key, id := range fields {
+			if _, taken := own[key]; taken || promotedByAnother(promoted, i, key) {
+				continue // the struct's own field takes the key, or two embedded structs promote it and none is filled
+			}
+			bound[key] = id
+		}
 	}
 	return bound
+}
+
+// promotedByAnother reports whether an embedded struct other than promoted[i] promotes key.
+func promotedByAnother(promoted []map[string]fieldID, i int, key string) bool {
+	for j, fields := range promoted {
+		if _, ok := fields[key]; ok && j != i {
+			return true
+		}
+	}
+	return false
 }
 
 // modelParameter documents a field of a parameter model as a parameter; false for a field that is none.

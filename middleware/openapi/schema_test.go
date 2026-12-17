@@ -1559,12 +1559,18 @@ type hiddenTenantOverride struct {
 	TenantBase
 }
 
-// tenantTwice reaches TenantBase twice: through tenantWrap, then directly, which is the shallower.
+// tenantTwice reaches TenantBase twice, through tenantWrap and directly: two of its embedded structs promote x-tenant,
+// so the binders fill neither TenantID, however deep each is. hiddenTenantTwice hides the shallower one.
 type tenantWrap struct{ TenantBase }
 
 type tenantTwice struct {
 	tenantWrap
 	TenantBase
+}
+
+type hiddenTenantTwice struct {
+	tenantWrap
+	TenantBase `openapi:"-"`
 }
 
 // skippedHeaders holds what the callers of bindKey and modelParameter skip before calling them: a field the binder
@@ -1592,6 +1598,7 @@ func Test_OpenAPI_HeaderInAnyCaseDocumentsTheFieldTheBinderFills(t *testing.T) {
 	Doc(app.Get("/params", listUsers)).Params(ParamInHeader, tenantOverride{})
 	Doc(app.Get("/params/hidden", listUsers)).Params(ParamInHeader, hiddenTenantOverride{})
 	Doc(app.Get("/params/twice", listUsers)).Params(ParamInHeader, tenantTwice{})
+	Doc(app.Get("/params/twice/hidden", listUsers)).Params(ParamInHeader, hiddenTenantTwice{})
 	Typed(app, fiber.MethodGet, "/typed", func(_ fiber.Ctx, req *tenantOverride) (*userResponse, error) { return echo(req) })
 	Typed(app, fiber.MethodGet, "/typed/hidden", func(_ fiber.Ctx, req *hiddenTenantOverride) (*userResponse, error) {
 		return echo((*tenantOverride)(req))
@@ -1602,7 +1609,8 @@ func Test_OpenAPI_HeaderInAnyCaseDocumentsTheFieldTheBinderFills(t *testing.T) {
 	}{
 		{path: "/params", key: "header:X-Tenant", typ: "string"},
 		{path: "/params/hidden"},
-		{path: "/params/twice", key: "header:x-tenant", typ: "integer"},
+		{path: "/params/twice"},
+		{path: "/params/twice/hidden"},
 		{path: "/typed", key: "header:X-Tenant", typ: "string"},
 		{path: "/typed/hidden"},
 	} {
@@ -1629,4 +1637,8 @@ func Test_OpenAPI_HeaderInAnyCaseDocumentsTheFieldTheBinderFills(t *testing.T) {
 	c.Request().Header.Set("x-tenant", "acme")
 	require.NoError(t, c.Bind().Header(&bound))
 	require.Equal(t, tenantOverride{Tenant: "acme"}, bound)
+	var twice tenantTwice
+	c.Request().Header.Set("x-tenant", "7")
+	require.NoError(t, c.Bind().Header(&twice))
+	require.Equal(t, tenantTwice{}, twice, "two embedded structs promote x-tenant: the binder fills neither")
 }
