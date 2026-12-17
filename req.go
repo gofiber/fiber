@@ -27,9 +27,6 @@ import (
 	"github.com/gofiber/fiber/v3/internal/mediatype"
 )
 
-// Pre-allocated for the charset parameter comparison to avoid allocations
-var charsetBytes = []byte("charset")
-
 // maxContentCodings is the longest Content-Encoding list Body undoes, the one the form binders agree with.
 const maxContentCodings = mediatype.MaxContentCodings
 
@@ -410,32 +407,38 @@ func (r *DefaultReq) MediaType() string {
 }
 
 // Charset returns the charset parameter from the Content-Type header.
+//
+// The parameter splitting is folded into fasthttp.VisitHeaderParams, which walks
+// comma-separated parameters and stops at the first malformed one. Fiber's own
+// unescaping of quoted-pairs (RFC 9110 §5.6.4) survives the fold because
+// VisitHeaderParams strips only surrounding quotes; we therefore run
+// mediatype.Unescape on the value returned by VisitHeaderParams before validating
+// that it is a token (RFC 9110 §8.3.2). The first charset parameter decides,
+// matching the previous behavior where a malformed earlier parameter was not
+// skipped.
 func (r *DefaultReq) Charset() string {
-	for name, v := range mediatype.Params(r.c.fasthttp.Request.Header.ContentType()) {
-		if !utils.EqualFold(name, charsetBytes) {
-			continue
+	contentType := r.c.fasthttp.Request.Header.ContentType()
+	charset := ""
+	fasthttp.VisitHeaderParams(contentType, func(key, value []byte) bool {
+		lowerKey := utils.UnsafeString(utilsbytes.UnsafeToLower(key))
+		if lowerKey != "charset" {
+			return true
 		}
-		if len(v) > 0 && v[0] == '"' {
-			// A quoted value must be a complete quoted-string, and its
-			// quoted-pairs must be replaced with the escaped octet
-			// (RFC 9110 Section 5.6.4).
-			if len(v) < 2 || v[len(v)-1] != '"' {
-				return ""
-			}
-			unescaped, ok := mediatype.Unescape(v[1 : len(v)-1])
-			if !ok {
-				return ""
-			}
-			v = unescaped
+		// VisitHeaderParams strips surrounding quotes but does not remove quoted-pair
+		// backslash escapes (contrary to its doc comment); fiber's unescapeHeaderValue
+		// / mediatype.Unescape handles them after the fold.
+		unescaped, ok := mediatype.Unescape(value)
+		if !ok {
+			return false
 		}
-		// A charset is a token, quoted or not (RFC 9110 Section 8.3.2). The first
-		// charset parameter decides, so a malformed one is not skipped.
-		if !mediatype.IsToken(v) {
-			return ""
+		// A charset is a token (RFC 9110 §8.3.2): one or more tchar.
+		if !mediatype.IsToken(unescaped) {
+			return false
 		}
-		return r.c.app.toString(v)
-	}
-	return ""
+		charset = r.c.app.toString(unescaped)
+		return false // stop at the first charset parameter
+	})
+	return charset
 }
 
 // IsJSON reports whether the Content-Type header is JSON.
