@@ -65,7 +65,7 @@ func defaultLoggerInstance(c fiber.Ctx, data *Data, cfg *Config) error {
 			// the uncolored branch has always counted bytes, and the
 			// concatenated format string's error padding is parsed the same
 			// way the uncolored branch parses it.
-			status := response(c, data).StatusCode()
+			status := statusCode(c, data)
 			method := requestMethod(c, data)
 			errPadding, _ := strconv.Atoi(data.ErrPaddingStr) //nolint:errcheck // It is fine to ignore the error
 
@@ -117,7 +117,7 @@ func defaultLoggerInstance(c fiber.Ctx, data *Data, cfg *Config) error {
 
 			// Status Code with 3 fixed width, right aligned; appended digit-wise
 			// to avoid the per-request Itoa string.
-			appendIntPadded(buf, response(c, data).StatusCode(), 3)
+			appendIntPadded(buf, statusCode(c, data), 3)
 			buf.WriteString(" | ")
 
 			// Duration with 13 fixed width, right aligned; rendered straight
