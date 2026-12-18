@@ -86,7 +86,7 @@ Notes on common packages:
 - `recover`: Fiber does not recover panics by default. Register `recover.New()` first so it wraps every later handler. `recover.Config{PanicHandler: ...}` chooses the error passed to the error handler.
 - `logger`: only routes registered after it are logged. `requestid.New()` registers the `${requestid}` tag.
 - `cors`: in v3 `AllowOrigins`, `AllowMethods`, `AllowHeaders` and `ExposeHeaders` are `[]string`, not comma separated strings.
-- `limiter`: defaults to 5 requests per minute per `c.IP()`. `limiter.Config{Max: 20, Expiration: time.Minute}` changes that. Behind a proxy, configure trusted proxies so `c.IP()` returns the client address.
+- `limiter`: defaults to 5 requests per minute per `c.IP()`. `limiter.Config{Max: 20, Expiration: time.Minute}` changes that. Behind a proxy, use the validated [proxy configuration](#proxy-and-client-ips) below before using `c.IP()` as a limiter key.
 - `static`: `static.New(root string, cfg ...static.Config)`, mounted as `app.Get("/*", static.New("./public"))`. It replaced `app.Static` from v2.
 - `session`: `session.New()` or `session.NewWithStore()`; the session is read with `session.FromContext(c)`. Set `CookieHTTPOnly: true` and `CookieSecure: true` for production.
 - `basicauth`: passwords in `Users` must be pre-hashed, for example with a `{SHA256}` prefix. `Authorizer` receives `fiber.Ctx` as its third argument.
@@ -123,4 +123,4 @@ The `skip` package wraps any handler: `skip.New(handler, exclude)` skips `handle
 
 ## Proxy and client IPs
 
-To read the client IP from a proxy header, set all of `TrustProxy`, `ProxyHeader` and the trusted proxies in `TrustProxyConfig`. Otherwise proxy headers are ignored and `c.IP()` returns the peer address.
+Set `TrustProxy: true`, configure `ProxyHeader`, and list only your actual trusted proxy addresses in `TrustProxyConfig`. For `X-Forwarded-For`, also set `EnableIPValidation: true` so `c.IP()` resolves one client address instead of returning the raw header. If the immediate peer is not trusted, Fiber ignores the proxy header and returns the peer address.
