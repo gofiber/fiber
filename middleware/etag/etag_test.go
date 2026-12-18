@@ -720,9 +720,7 @@ func Test_ETag_HandlerETagWithoutNormalizing(t *testing.T) {
 // DisableHeaderNamesNormalizing reads one, keeps its tag under the name Etag.
 func Test_ETag_HandlerETagInNonNormalizingStore(t *testing.T) {
 	t.Parallel()
-	app := fiber.New()
-	app.Use(New())
-	app.Get("/", func(c fiber.Ctx) error {
+	app := etagTestApp(func(c fiber.Ctx) error {
 		c.Response().Header.DisableNormalizing()
 		c.Response().Header.Set("Etag", `"upstream"`)
 		return c.SendString("Hello, World!")

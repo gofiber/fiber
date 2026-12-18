@@ -591,7 +591,7 @@ func Retain(k, v []byte) []byte {
 //
 //nolint:revive // flag-parameter: canonical is a property of the header store, not a mode of operation
 func Lines(h Peeker, name string, canonical bool) [][]byte {
-	if canonical && !HasTrailers(h) && keyMatches(h.NormalizingDisabled(), name) {
+	if canonical && !HasTrailers(h) && exactLookupFinds(h.NormalizingDisabled(), name) {
 		// PeekAll hands back the header's own slice without allocating.
 		return h.PeekAll(name)
 	}
@@ -645,7 +645,7 @@ func Has(h *fasthttp.ResponseHeader, name string) bool {
 //
 //nolint:revive // flag-parameter: canonical is a property of the header store
 func First(h Peeker, name string, canonical bool) []byte {
-	if canonical && !HasTrailers(h) && keyMatches(h.NormalizingDisabled(), name) {
+	if canonical && !HasTrailers(h) && exactLookupFinds(h.NormalizingDisabled(), name) {
 		// PeekAll alone: fasthttp stores an empty value as nil in a slot that never held one, so a nil Peek
 		// cannot rule the name out and a miss would scan twice. It costs no allocation and resolves the slotted names.
 		for _, v := range h.PeekAll(name) {
@@ -681,7 +681,8 @@ func firstFold(h Peeker, name string) []byte {
 }
 
 // Canonical reports whether every field name in h is spelled the way fasthttp
-// normalizes it, so the byte-exact Peek and Del find them all.
+// normalizes it, so a byte-exact Peek or Del finds them all under a canonical
+// key, or under any key while h still normalizes.
 //
 // Ask this of a response rather than reading the app config: a proxied response
 // is parsed by an outbound fasthttp.Client carrying its own normalizing setting,
@@ -719,9 +720,9 @@ func isCanonicalName(name []byte) bool {
 	return true
 }
 
-// keyMatches reports whether a byte-exact lookup of name meets the canonical names a caller vouches for:
+// exactLookupFinds reports whether a byte-exact lookup of name finds the canonical names a caller vouches for:
 // a store that stopped normalizing looks the key up as spelled, so ETag misses the Etag it holds.
-func keyMatches(normalizingDisabled bool, name string) bool {
+func exactLookupFinds(normalizingDisabled bool, name string) bool {
 	return !normalizingDisabled || IsCanonical(name)
 }
 
@@ -740,7 +741,7 @@ func Del(h Deleter, name string, canonical bool) {
 //nolint:revive // flag-parameter: canonical is a property of the header store
 func DelWithin(h Deleter, name string, canonical bool, budget int) int {
 	h.Del(name)
-	if canonical && keyMatches(h.NormalizingDisabled(), name) {
+	if canonical && exactLookupFinds(h.NormalizingDisabled(), name) {
 		// The scan below would only confirm Del found everything, at the cost
 		// of an iterator allocation per name on an otherwise alloc-free path.
 		return budget

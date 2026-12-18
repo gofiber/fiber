@@ -945,52 +945,41 @@ func Test_Cache_HitLeavesIfMatchToETag(t *testing.T) {
 func Test_Cache_HitWithETagOnEitherSide(t *testing.T) {
 	t.Parallel()
 	for _, chain := range []string{"etag, cache", "cache, etag"} {
-		t.Run(chain, func(t *testing.T) {
-			t.Parallel()
-			var calls atomic.Int32
-			app := fiber.New()
-			for mw := range strings.SplitSeq(chain, ", ") {
-				if mw == "etag" {
-					app.Use(etag.New())
-				} else {
-					app.Use(New())
+		// Under DisableHeaderNormalizing etag.New() writes the name as Etag.
+		for _, disable := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, DisableHeaderNormalizing %v", chain, disable), func(t *testing.T) {
+				t.Parallel()
+				var calls atomic.Int32
+				app := fiber.New(fiber.Config{DisableHeaderNormalizing: disable})
+				for mw := range strings.SplitSeq(chain, ", ") {
+					if mw == "etag" {
+						app.Use(etag.New())
+					} else {
+						app.Use(New())
+					}
 				}
-			}
-			app.Get("/", func(c fiber.Ctx) error {
-				calls.Add(1)
-				return c.SendString("hello")
-			})
+				app.Get("/", func(c fiber.Ctx) error {
+					calls.Add(1)
+					return c.SendString("hello")
+				})
 
-			holding := func(tag string) *http.Request {
-				return apptest.Req(fiber.MethodGet, "/", apptest.WithHeader(fiber.HeaderIfNoneMatch, tag))
-			}
-			tag := cacheTestAExpectStatus(t, app, "/", cacheMiss, fiber.StatusOK).Header.Get(fiber.HeaderETag)
-			require.NotEmpty(t, tag)
-			for _, noneMatch := range []string{tag, "W/" + tag} {
-				resp := cacheTestAExpectStatus(t, app, holding(noneMatch), cacheHit, fiber.StatusNotModified)
+				holding := func(tag string) *http.Request {
+					return apptest.Req(fiber.MethodGet, "/", apptest.WithHeader(fiber.HeaderIfNoneMatch, tag))
+				}
+				tag := cacheTestAExpectStatus(t, app, "/", cacheMiss, fiber.StatusOK).Header.Get(fiber.HeaderETag)
+				require.NotEmpty(t, tag)
+				for _, noneMatch := range []string{tag, "W/" + tag} {
+					resp := cacheTestAExpectStatus(t, app, holding(noneMatch), cacheHit, fiber.StatusNotModified)
+					require.Equal(t, tag, resp.Header.Get(fiber.HeaderETag))
+					require.Empty(t, resp.Header.Values(fiber.HeaderContentLength))
+					require.Empty(t, apptest.Body(t, resp))
+				}
+				resp := cacheTestAExpectBody(t, app, holding(`"other"`), cacheHit, "hello")
 				require.Equal(t, tag, resp.Header.Get(fiber.HeaderETag))
-				require.Empty(t, resp.Header.Values(fiber.HeaderContentLength))
-				require.Empty(t, apptest.Body(t, resp))
-			}
-			cacheTestAExpectBody(t, app, holding(`"other"`), cacheHit, "hello")
-			require.Equal(t, int32(1), calls.Load())
-		})
+				require.Equal(t, int32(1), calls.Load())
+			})
+		}
 	}
-}
-
-// Under DisableHeaderNormalizing etag.New() writes the name as Etag, and the hit carries the tag stored with it.
-func Test_Cache_HitKeepsETagUnderDisableHeaderNormalizing(t *testing.T) {
-	t.Parallel()
-	app := fiber.New(fiber.Config{DisableHeaderNormalizing: true})
-	app.Use(New())
-	app.Use(etag.New())
-	app.Get("/", func(c fiber.Ctx) error {
-		return c.SendString("hello")
-	})
-
-	tag := cacheTestAExpectStatus(t, app, "/", cacheMiss, fiber.StatusOK).Header.Get(fiber.HeaderETag)
-	require.NotEmpty(t, tag)
-	require.Equal(t, tag, cacheTestAExpectStatus(t, app, "/", cacheHit, fiber.StatusOK).Header.Get(fiber.HeaderETag))
 }
 
 // The validators are found under the names a client spells in lower case, as HTTP/2 has it, when the app keeps
