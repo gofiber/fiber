@@ -89,7 +89,9 @@ func (a *atomicCounter) count(
 	// A negative limit refuses every request, whatever a Storage did to the count.
 	counted := tally{remaining: -1, resetInSec: resetInSec, retryAfter: resetInSec}
 	if limit > 0 && count <= int64(limit) {
-		counted.remaining = limit - int(count)
+		// A count below 0 holds no hits. Taken from the limit in 64 bits, what is left lies between 0 and the
+		// limit, so it fits an int on every architecture.
+		counted.remaining = int(int64(limit) - max(count, 0))
 	}
 
 	// As in FixedWindow, a refusal that either Skip option drops is taken back before the built-in
