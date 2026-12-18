@@ -82,6 +82,15 @@ Predefined errors include `fiber.ErrBadRequest`, `fiber.ErrUnauthorized`, `fiber
 | `All` | URI, body, query, headers, cookies | all of the above |
 
 ```go
+// Import "errors" alongside Fiber.
+func bindError(err error) error {
+    var status *fiber.Error
+    if errors.As(err, &status) {
+        return err
+    }
+    return fiber.ErrBadRequest
+}
+
 type CreateUser struct {
     Name  string `json:"name" validate:"required"`
     Email string `json:"email" validate:"required,email"`
@@ -91,10 +100,10 @@ type CreateUser struct {
 app.Post("/users", func(c fiber.Ctx) error {
     req := new(CreateUser)
     if err := c.Bind().Body(req); err != nil {
-        return fiber.NewError(fiber.StatusBadRequest, err.Error())
+        return bindError(err)
     }
     if err := c.Bind().Query(req); err != nil {
-        return fiber.NewError(fiber.StatusBadRequest, err.Error())
+        return bindError(err)
     }
     return c.Status(fiber.StatusCreated).JSON(req)
 })
@@ -105,7 +114,7 @@ Binding rules to keep in mind:
 - `Body` picks the decoder from `Content-Type`. If no decoder matches, or the header is empty, it returns `fiber.ErrUnprocessableEntity` (422).
 - `All` applies sources in the order URI, body, query, headers, cookies. Each source only fills top-level fields still at their zero value. A source with no tag for a field still fills it from a key matching the Go field name, so read values the client must not choose, such as a role from a trusted header, from that one source instead.
 - `All` needs a non-nil pointer to a struct.
-- In the default manual mode a parse failure is returned as a `*fiber.BindError`, which the default error handler answers with 500. Return a 400 yourself, as above, or call `c.Bind().WithAutoHandling()` to turn parse failures into a `*fiber.Error` with status 400. `WithAutoHandling` does not panic; still return on error.
+- In the default manual mode a parse failure is returned as a `*fiber.BindError`, which the default error handler answers with 500. Preserve existing `*fiber.Error` statuses and map other bind errors to 400, as above. Alternatively, call `c.Bind().WithAutoHandling()` to turn parse failures into a `*fiber.Error` with status 400. `WithAutoHandling` does not panic; still return on error.
 - `c.Bind()` returns the same `*Bind` for the whole request, so settings such as `WithAutoHandling` stay in effect for later binds in that request.
 
 ## Validation
