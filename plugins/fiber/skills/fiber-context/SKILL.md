@@ -11,7 +11,7 @@ Docs in this repository: `docs/api/ctx.md`, `docs/api/bind.md`, `docs/guide/cont
 
 ## Zero allocation: don't keep context values
 
-Fiber reuses request buffers and the context between requests. Strings returned from the context, such as `c.Params`, `c.Query`, `c.Body` or `c.Get`, and bound string values are only valid inside the handler. Copy anything you keep (`strings.Clone`), or enable `fiber.Config{Immutable: true}`. `Immutable` does not apply to values written by `c.Bind()`. Never store `c` or use it in a goroutine that outlives the handler.
+Fiber reuses request buffers and the context between requests. By default, request values are only valid inside the handler. Use `strings.Clone` for strings such as `c.Params`, `c.Query`, and `c.Get`, and `bytes.Clone` for the byte slice from `c.Body()`. Alternatively, enable `fiber.Config{Immutable: true}` for context accessor values. `Immutable` does not apply to values written by `c.Bind()`. Never store `c` or use it in a goroutine that outlives the handler.
 
 ## Reading the request
 
@@ -112,7 +112,7 @@ app.Post("/users", func(c fiber.Ctx) error {
 Binding rules to keep in mind:
 
 - `Body` picks the decoder from `Content-Type`. If no decoder matches, or the header is empty, it returns `fiber.ErrUnprocessableEntity` (422).
-- `All` applies sources in the order URI, body, query, headers, cookies. Each source only fills top-level fields still at their zero value. A source with no tag for a field still fills it from a key matching the Go field name, so read values the client must not choose, such as a role from a trusted header, from that one source instead.
+- `All` defaults to URI, body, query, headers, then cookies. A top-level `binding_source` tag can reorder or omit sources. Each source only fills top-level fields still at their zero value. A source with no tag for a field still fills it from a key matching the Go field name, so read values the client must not choose, such as a role from a trusted header, from that one source instead.
 - `All` needs a non-nil pointer to a struct.
 - In the default manual mode a parse failure is returned as a `*fiber.BindError`, which the default error handler answers with 500. Preserve existing `*fiber.Error` statuses and map other bind errors to 400, as above. Alternatively, call `c.Bind().WithAutoHandling()` to turn parse failures into a `*fiber.Error` with status 400. `WithAutoHandling` does not panic; still return on error.
 - `c.Bind()` returns the same `*Bind` for the whole request, so settings such as `WithAutoHandling` stay in effect for later binds in that request.
