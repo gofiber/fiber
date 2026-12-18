@@ -27,7 +27,9 @@ app.Get("/users/:id", func(c fiber.Ctx) error {
 })
 ```
 
-Other useful readers: `c.Method()`, `c.Path()`, `c.OriginalURL()`, `c.IP()`, `c.Hostname()`, `c.Queries()` (all query values as a map), `c.FormValue(key)`, `c.FormFile(key)`, `c.IsJSON()`, `c.Accepts("json")`.
+Other useful readers: `c.Method()`, `c.Path()`, `c.OriginalURL()`, `c.IP()`, `c.Hostname()`, `c.Queries()` (last value for each query key), `c.FormValue(key)`, `c.FormFile(key)`, `c.IsJSON()`, `c.Accepts("json")`.
+
+For repeated keys, `c.Queries()` keeps only the last value: `?tag=a&tag=b` yields `tag: "b"`. Use `c.RequestCtx().QueryArgs().PeekMulti("tag")` to read both values as byte slices within the handler.
 
 ## Writing the response
 
