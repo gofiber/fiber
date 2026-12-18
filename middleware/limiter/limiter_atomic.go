@@ -36,113 +36,114 @@ func (AtomicFixedWindow) New(cfg *Config) fiber.Handler {
 	if !ok {
 		return FixedWindow{}.New(cfg)
 	}
-	shouldRedact := !cfg.DisableValueRedaction
 
-	return func(c fiber.Ctx) error {
-		maxRequests, ok := cfg.limit(c)
-		if !ok {
-			return c.Next()
+	ctr := &atomicCounter{cfg: cfg, counters: counters, shouldRedact: !cfg.DisableValueRedaction}
+
+	return lifecycle[atomicHit]{cfg: cfg, ctr: ctr}.New()
+}
+
+// atomicCounter counts AtomicFixedWindow's hits with increments of a counter per client that the Storage keeps.
+type atomicCounter struct {
+	cfg          *Config
+	counters     fiber.IncrementStorage
+	shouldRedact bool
+}
+
+// atomicHit is a hit AtomicFixedWindow counted, which a Skip option may give back: its counter has at most ttl left
+// at counted, and reach is the window less how long the increment took. ctx is the request's context, which the
+// credit takes too. A hit that no Skip option can give back carries none of it.
+type atomicHit struct {
+	counted time.Time
+	ctx     context.Context //nolint:containedctx // a hit lives as long as its request, and gives itself back with the request's context
+	key     string
+	ttl     time.Duration
+	reach   time.Duration
+}
+
+func (a *atomicCounter) count(
+	c fiber.Ctx, client string, limit int, windowSec uint64, refusal refusalRule,
+) (atomicHit, tally, error) {
+	window, _ := secondsToDuration(windowSec) // saturates at the longest Duration
+
+	// The concatenation copies the key, which may point into request memory, for a Storage that keeps it.
+	key := counterPrefix + boundKey(client)
+	ctx := c.Context()
+
+	skips := refusal != countRefusal
+	var sent time.Time
+	if skips {
+		sent = a.cfg.now()
+	}
+	count, ttl, err := a.counters.IncrementWithContext(ctx, key, 1, window)
+	if err != nil {
+		err = fmt.Errorf("limiter: failed to count key %q in storage: %w", redact.Value(key, a.shouldRedact), err)
+		return atomicHit{}, tally{}, err
+	}
+	var hit atomicHit
+	if skips {
+		// Read after the increment, so counted+ttl is never earlier than the counter's expiry.
+		countedAt := a.cfg.now()
+		hit = atomicHit{ctx: ctx, key: key, counted: countedAt, ttl: ttl, reach: window - countedAt.Sub(sent)}
+	}
+
+	resetInSec := max(ceilSeconds(ttl), 1)
+
+	// A negative limit refuses every request, whatever a Storage did to the count.
+	counted := tally{remaining: -1, resetInSec: resetInSec, retryAfter: resetInSec}
+	if limit > 0 && count <= int64(limit) {
+		// A count below 0 holds no hits. Taken from the limit in 64 bits, what is left lies between 0 and the
+		// limit, so it fits an int on every architecture.
+		counted.remaining = int(int64(limit) - max(count, 0))
+	}
+
+	// As in FixedWindow, a refusal that either Skip option drops is taken back before the built-in
+	// LimitReached runs, here with a second increment.
+	if counted.remaining < 0 && refusal == dropRefusal {
+		if _, err := a.takeBack(hit); err != nil && !errors.Is(err, errCreditLate) {
+			return atomicHit{}, tally{}, err
 		}
+	}
+	return hit, counted, nil
+}
 
-		windowSec := windowSeconds(cfg.ExpirationFunc(c), cfg.Expiration)
-		window, _ := secondsToDuration(windowSec) // saturates at the longest Duration
-
-		// The concatenation copies the key, which may point into request memory, for a Storage that keeps it.
-		key := counterPrefix + boundKey(cfg.KeyGenerator(c))
-		ctx := c.Context()
-
-		skips := cfg.SkipFailedRequests || cfg.SkipSuccessfulRequests
-		var sent time.Time
-		if skips {
-			sent = cfg.now()
-		}
-		count, ttl, err := counters.IncrementWithContext(ctx, key, 1, window)
-		if err != nil {
-			return fmt.Errorf("limiter: failed to count key %q in storage: %w", redact.Value(key, shouldRedact), err)
-		}
-		var h hit
-		if skips {
-			// Read after the increment, so counted+ttl is never earlier than the counter's expiry.
-			counted := cfg.now()
-			h = hit{counters: counters, key: key, counted: counted, ttl: ttl, window: window, rtt: counted.Sub(sent)}
-		}
-
-		resetInSec := max(ceilSeconds(ttl), 1)
-
-		// A negative limit refuses every request, whatever a Storage did to the count.
-		remaining := -1
-		if maxRequests > 0 && count <= int64(maxRequests) {
-			remaining = maxRequests - int(count)
-		}
-
-		if remaining < 0 {
-			// As in FixedWindow, either Skip option takes a refusal back before the
-			// built-in LimitReached runs. With a custom one the hit stays counted
-			// while it runs and is given back afterwards if a Skip option skips
-			// its status, so the window cannot end above Max.
-			skipping := cfg.SkipFailedRequests || cfg.SkipSuccessfulRequests
-			if skipping && !cfg.customLimitReached {
-				_, err = h.giveBack(ctx, cfg.now())
-				if err != nil && !errors.Is(err, errCreditLate) {
-					return err
-				}
-			}
-			err = cfg.reject(c, resetInSec)
-			if skipping && cfg.customLimitReached && cfg.skipsRefusal(c, err) {
-				if _, creditErr := h.giveBack(ctx, cfg.now()); creditErr != nil && !errors.Is(creditErr, errCreditLate) {
-					return creditErr
-				}
-			}
-			return err
-		}
-
-		err = c.Next()
-
-		if cfg.skipsHit(c, err) {
-			left, creditErr := h.giveBack(ctx, cfg.now())
-			switch {
-			case creditErr == nil:
-				remaining = maxRequests - left
-			case !errors.Is(creditErr, errCreditLate):
-				return creditErr
-			}
-		}
-
-		cfg.setRateLimitHeaders(c, maxRequests, remaining, resetInSec)
-
+func (a *atomicCounter) giveBackRefusal(hit atomicHit) error {
+	if _, err := a.takeBack(hit); err != nil && !errors.Is(err, errCreditLate) {
 		return err
 	}
+	return nil
+}
+
+func (a *atomicCounter) giveBack(hit atomicHit, counted tally, limit int) (tally, error) {
+	left, err := a.takeBack(hit)
+	switch {
+	case err == nil:
+		counted.remaining = limit - left
+	case !errors.Is(err, errCreditLate):
+		return tally{}, err
+	}
+	return counted, nil
 }
 
 // errCreditLate is a credit that its counter cannot outlive: it is not given back.
 var errCreditLate = errors.New("limiter: the window ended before its hit was given back")
 
-// hit is a counted hit that a Skip option may give back: its counter has at most ttl left at
-// counted, and rtt is how long the increment took.
-type hit struct {
-	counted  time.Time
-	counters fiber.IncrementStorage
-	key      string
-	ttl      time.Duration
-	window   time.Duration
-	rtt      time.Duration
-}
-
-// giveBack takes the hit off its counter and returns how many hits the counter then holds, saturated
-// to an int. The credit's bound is the time the counter can have left, so a later window's counter has more.
-func (h *hit) giveBack(ctx context.Context, now time.Time) (int, error) {
+// takeBack takes hit off its counter and returns how many hits the counter then holds, saturated to an int. The
+// credit's bound is the time the counter can have left, so a later window's counter has more.
+func (a *atomicCounter) takeBack(hit atomicHit) (int, error) {
+	now := a.cfg.now()
 	// 10ms and one per mille of the hit's age, up to 250ms, absorb clock drift between instance and Storage.
-	slack := 10*time.Millisecond + min(now.Sub(h.counted)/1000, 250*time.Millisecond)
-	bound := h.counted.Add(h.ttl).Sub(now) + slack
+	slack := 10*time.Millisecond + min(now.Sub(hit.counted)/1000, 250*time.Millisecond)
+	bound := hit.counted.Add(hit.ttl).Sub(now) + slack
 	// A credit arriving about window-slack-rtt from now could meet the next window's counter with at most bound left.
-	wait := min(bound, h.window-2*slack-h.rtt)
+	// (Integer arithmetic wraps, so reach-2*slack is window-2*slack-rtt to the bit.)
+	wait := min(bound, hit.reach-2*slack)
 	if wait <= 0 {
 		return 0, errCreditLate
 	}
 	// Detached from the request's cancellation, which no goroutine then has to watch; it stops only a credit not yet sent.
-	creditCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), wait)
+	creditCtx, cancel := context.WithTimeout(context.WithoutCancel(hit.ctx), wait)
 	defer cancel()
-	count, _, err := h.counters.IncrementWithContext(creditCtx, h.key, -1, bound)
+	count, _, err := a.counters.IncrementWithContext(creditCtx, hit.key, -1, bound)
 	if err != nil {
 		if creditCtx.Err() != nil {
 			return 0, errCreditLate

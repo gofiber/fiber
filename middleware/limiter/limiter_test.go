@@ -42,10 +42,39 @@ var windowStrategies = []struct {
 	{name: "sliding", handler: SlidingWindow{}},
 }
 
+// lifecycleStrategies are all three strategies, for the tests of what each decides alike: when a hit counts,
+// is refused or given back, and what the client is told. A test sets each one up with limiterTestStrategy.
+var lifecycleStrategies = []struct {
+	handler Handler
+	name    string
+}{
+	{name: "fixed", handler: FixedWindow{}},
+	{name: "sliding", handler: SlidingWindow{}},
+	{name: "atomic", handler: AtomicFixedWindow{}},
+}
+
+// limiterTestStrategy returns a copy of cfg limited by handler. AtomicFixedWindow is FixedWindow without a Storage
+// that counts, so it gets a storagetest.Counters on cfg's clock in place of cfg's Storage, and the test fails if no
+// hit was counted there.
+func limiterTestStrategy(t *testing.T, handler Handler, cfg *Config) Config {
+	t.Helper()
+
+	limited := *cfg
+	limited.LimiterMiddleware = handler
+	if _, ok := handler.(AtomicFixedWindow); ok {
+		counters := storagetest.NewCounters(cfg.clock)
+		limited.Storage = counters
+		t.Cleanup(func() {
+			require.NotEmpty(t, counters.Calls(storagetest.OpIncrement), "AtomicFixedWindow counted no hit")
+		})
+	}
+	return limited
+}
+
 // limiterTestThirdWait is the Retry-After of the last of three requests sent a second apart to a limiter of two
-// requests in ten seconds, by strategy. The fixed window ends 8 seconds on. The sliding one counts its three hits into
-// the window after it, where they weigh one request less than the limit once 3 of its 10 seconds are left.
-var limiterTestThirdWait = map[string]string{"fixed": "8", "sliding": "15"}
+// requests in ten seconds, by strategy. The fixed windows end 8 seconds on. The sliding one counts its three hits
+// into the window after it, where they weigh one request less than the limit once 3 of its 10 seconds are left.
+var limiterTestThirdWait = map[string]string{"fixed": "8", "sliding": "15", "atomic": "8"}
 
 // limiterTestMemoryStores are the limiter's own store and an explicit in-memory Storage.
 var limiterTestMemoryStores = []struct {
@@ -252,13 +281,13 @@ func Test_getEffectiveStatusCode_TimedOut(t *testing.T) {
 // handler timeout.New gave up on alone; fasthttp sends the timeout response.
 func Test_Limiter_TimedOutRequest(t *testing.T) {
 	t.Parallel()
-	for _, strategy := range windowStrategies {
+	for _, strategy := range lifecycleStrategies {
 		t.Run(strategy.name, func(t *testing.T) {
 			t.Parallel()
 			release := make(chan struct{})
 			finished := make(chan struct{})
 			app := fiber.New()
-			app.Use(New(Config{Max: 10, LimiterMiddleware: strategy.handler}))
+			app.Use(New(limiterTestStrategy(t, strategy.handler, &Config{Max: 10})))
 			app.Get("/", timeout.New(func(c fiber.Ctx) error {
 				defer close(finished)
 				c.Set("X-Handler", "1")
@@ -285,29 +314,36 @@ func Test_Limiter_TimedOutRequest(t *testing.T) {
 // on the context, which fasthttp never runs.
 func Test_Limiter_TimedOutHijack(t *testing.T) {
 	t.Parallel()
-	release := make(chan struct{})
-	t.Cleanup(func() { close(release) })
-	app := fiber.New()
-	app.Use(New(Config{Max: 1, Expiration: time.Minute, SkipFailedRequests: true}))
-	app.Get("/", timeout.New(func(c fiber.Ctx) error {
-		c.RequestCtx().HijackSetNoResponse(true)
-		c.Hijack(func(net.Conn) {})
-		<-release
-		return nil
-	}, timeout.Config{Timeout: 10 * time.Millisecond}))
+	for _, strategy := range lifecycleStrategies {
+		t.Run(strategy.name, func(t *testing.T) {
+			t.Parallel()
+			release := make(chan struct{})
+			t.Cleanup(func() { close(release) })
+			app := fiber.New()
+			app.Use(New(limiterTestStrategy(t, strategy.handler, &Config{
+				Max: 1, Expiration: time.Minute, SkipFailedRequests: true,
+			})))
+			app.Get("/", timeout.New(func(c fiber.Ctx) error {
+				c.RequestCtx().HijackSetNoResponse(true)
+				c.Hijack(func(net.Conn) {})
+				<-release
+				return nil
+			}, timeout.Config{Timeout: 10 * time.Millisecond}))
 
-	for range 2 {
-		fctx := limiterTestRequestCtx()
-		app.Handler()(fctx)
-		resp := fctx.LastTimeoutErrorResponse()
-		require.NotNil(t, resp, "the timed-out request kept its hit")
-		require.Equal(t, fiber.StatusServiceUnavailable, resp.StatusCode())
+			for range 2 {
+				fctx := limiterTestRequestCtx()
+				app.Handler()(fctx)
+				resp := fctx.LastTimeoutErrorResponse()
+				require.NotNil(t, resp, "the timed-out request kept its hit")
+				require.Equal(t, fiber.StatusServiceUnavailable, resp.StatusCode())
+			}
+		})
 	}
 }
 
 func Test_Limiter_CustomLimitReachedStatus(t *testing.T) {
 	t.Parallel()
-	for _, strategy := range windowStrategies {
+	for _, strategy := range lifecycleStrategies {
 		for _, tc := range []struct {
 			handler fiber.Handler
 			name    string
@@ -319,7 +355,7 @@ func Test_Limiter_CustomLimitReachedStatus(t *testing.T) {
 			t.Run(strategy.name+"/"+tc.name, func(t *testing.T) {
 				t.Parallel()
 				app := fiber.New()
-				app.Use(New(Config{Max: 1, LimiterMiddleware: strategy.handler, LimitReached: tc.handler}))
+				app.Use(New(limiterTestStrategy(t, strategy.handler, &Config{Max: 1, LimitReached: tc.handler})))
 				app.Get("/", func(c fiber.Ctx) error { return c.SendString("ok") })
 				apptest.Expect(t, app, "/", fiber.StatusOK)
 				apptest.Expect(t, app, "/", tc.want)
@@ -1339,19 +1375,18 @@ func Test_Limiter_Sliding_Window_SkipFailedRequests_DecrementsPreviousWindow(t *
 // A refusal is a 429, so SkipFailedRequests does not count it, as express-rate-limit does; without the option it counts.
 func Test_Limiter_SkipFailedRequests_RefusalsDoNotCount(t *testing.T) {
 	t.Parallel()
-	for _, strategy := range windowStrategies {
+	for _, strategy := range lifecycleStrategies {
 		for _, skip := range []bool{true, false} {
 			t.Run(fmt.Sprintf("%s/skip=%t", strategy.name, skip), func(t *testing.T) {
 				t.Parallel()
 				var maxRequests atomic.Int32
 				maxRequests.Store(2)
 				app := fiber.New()
-				app.Use(New(Config{
+				app.Use(New(limiterTestStrategy(t, strategy.handler, &Config{
 					MaxFunc:            func(fiber.Ctx) int { return int(maxRequests.Load()) },
 					Expiration:         time.Minute,
 					SkipFailedRequests: skip,
-					LimiterMiddleware:  strategy.handler,
-				}))
+				})))
 				app.Get("/", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
 				apptest.Expect(t, app, "/", fiber.StatusOK)
 				apptest.Expect(t, app, "/", fiber.StatusOK)
@@ -1384,20 +1419,19 @@ func Test_Limiter_SkipFailedRequests_CustomRefusalStatus(t *testing.T) {
 		{name: "503", limitReached: func(c fiber.Ctx) error { return c.Status(fiber.StatusServiceUnavailable).SendString("refused") }, status: fiber.StatusServiceUnavailable},
 		{name: "200+error", limitReached: func(c fiber.Ctx) error { c.Status(fiber.StatusOK); return errors.New("refused") }, status: fiber.StatusInternalServerError},
 	}
-	for _, strategy := range windowStrategies {
+	for _, strategy := range lifecycleStrategies {
 		for _, refusal := range refusals {
 			t.Run(strategy.name+"/"+refusal.name, func(t *testing.T) {
 				t.Parallel()
 				var maxRequests atomic.Int32
 				maxRequests.Store(2)
 				app := fiber.New()
-				app.Use(New(Config{
+				app.Use(New(limiterTestStrategy(t, strategy.handler, &Config{
 					MaxFunc:            func(fiber.Ctx) int { return int(maxRequests.Load()) },
 					Expiration:         time.Minute,
 					SkipFailedRequests: true,
-					LimiterMiddleware:  strategy.handler,
 					LimitReached:       refusal.limitReached,
-				}))
+				})))
 				app.Get("/", func(c fiber.Ctx) error { return c.SendString("ok") })
 				apptest.ExpectBody(t, app, "/", fiber.StatusOK, "ok")
 				apptest.ExpectBody(t, app, "/", fiber.StatusOK, "ok")
@@ -1420,18 +1454,17 @@ func Test_Limiter_SkipFailedRequests_CustomRefusalStatus(t *testing.T) {
 // a client refused while its successful requests were still running is not locked for the window.
 func Test_Limiter_SkipSuccessfulRequests_RefusalsDoNotCount(t *testing.T) {
 	t.Parallel()
-	for _, strategy := range windowStrategies {
+	for _, strategy := range lifecycleStrategies {
 		t.Run(strategy.name, func(t *testing.T) {
 			t.Parallel()
 			var maxRequests atomic.Int32
 			maxRequests.Store(2)
 			app := fiber.New()
-			app.Use(New(Config{
+			app.Use(New(limiterTestStrategy(t, strategy.handler, &Config{
 				MaxFunc:                func(fiber.Ctx) int { return int(maxRequests.Load()) },
 				Expiration:             time.Minute,
 				SkipSuccessfulRequests: true,
-				LimiterMiddleware:      strategy.handler,
-			}))
+			})))
 			// Failed requests count under SkipSuccessfulRequests and fill the limit.
 			app.Get("/", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusInternalServerError) })
 			apptest.Expect(t, app, "/", fiber.StatusInternalServerError)
@@ -1461,20 +1494,19 @@ func Test_Limiter_SkipSuccessfulRequests_CustomRefusalStatus(t *testing.T) {
 		{name: "403", limitReached: func(c fiber.Ctx) error { return c.Status(fiber.StatusForbidden).SendString("refused") }, status: fiber.StatusForbidden, counted: true},
 		{name: "200+error", limitReached: func(c fiber.Ctx) error { c.Status(fiber.StatusOK); return errors.New("refused") }, status: fiber.StatusInternalServerError, counted: true},
 	}
-	for _, strategy := range windowStrategies {
+	for _, strategy := range lifecycleStrategies {
 		for _, refusal := range refusals {
 			t.Run(strategy.name+"/"+refusal.name, func(t *testing.T) {
 				t.Parallel()
 				var maxRequests atomic.Int32
 				maxRequests.Store(2)
 				app := fiber.New()
-				app.Use(New(Config{
+				app.Use(New(limiterTestStrategy(t, strategy.handler, &Config{
 					MaxFunc:                func(fiber.Ctx) int { return int(maxRequests.Load()) },
 					Expiration:             time.Minute,
 					SkipSuccessfulRequests: true,
-					LimiterMiddleware:      strategy.handler,
 					LimitReached:           refusal.limitReached,
-				}))
+				})))
 				app.Get("/", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusInternalServerError) })
 				apptest.Expect(t, app, "/", fiber.StatusInternalServerError)
 				apptest.Expect(t, app, "/", fiber.StatusInternalServerError)
@@ -1521,19 +1553,18 @@ func Test_Limiter_SkipFailedRequests_ReplacedDefaultLimitReached(t *testing.T) {
 // A refusal a custom LimitReached sends no response to is neither a success nor a failure: it counts.
 func Test_Limiter_SkipFailedRequests_UnsentRefusalCounts(t *testing.T) {
 	t.Parallel()
-	for _, strategy := range windowStrategies {
+	for _, strategy := range lifecycleStrategies {
 		t.Run(strategy.name, func(t *testing.T) {
 			t.Parallel()
 			var maxRequests atomic.Int32
 			maxRequests.Store(1)
 			app := fiber.New()
-			app.Use(New(Config{
+			app.Use(New(limiterTestStrategy(t, strategy.handler, &Config{
 				MaxFunc:            func(fiber.Ctx) int { return int(maxRequests.Load()) },
 				Expiration:         time.Minute,
 				SkipFailedRequests: true,
-				LimiterMiddleware:  strategy.handler,
 				LimitReached:       func(c fiber.Ctx) error { return c.Drop() },
-			}))
+			})))
 			app.Get("/", func(c fiber.Ctx) error { return c.SendString("ok") })
 			apptest.ExpectBody(t, app, "/", fiber.StatusOK, "ok")
 			_, err := app.Test(httptest.NewRequest(fiber.MethodGet, "/", http.NoBody))
@@ -1648,23 +1679,15 @@ func Test_Limiter_SkipFailedRequests_CustomRefusalAcrossWindows(t *testing.T) {
 // runs: a concurrent request admitted in between would end the window above Max.
 func Test_Limiter_SkipSuccessfulRequests_CustomRefusalKeepsSlot(t *testing.T) {
 	t.Parallel()
-	strategies := append([]struct {
-		handler Handler
-		name    string
-	}{}, windowStrategies...)
-	strategies = append(strategies, struct {
-		handler Handler
-		name    string
-	}{name: "atomic", handler: AtomicFixedWindow{}})
-	for _, strategy := range strategies {
+	for _, strategy := range lifecycleStrategies {
 		t.Run(strategy.name, func(t *testing.T) {
 			t.Parallel()
 			inLR, releaseLR := make(chan struct{}), make(chan struct{})
 			slowIn, releaseSlow := make(chan struct{}), make(chan struct{})
 			var calls atomic.Int32
-			cfg := Config{
+			app := fiber.New()
+			app.Use(New(limiterTestStrategy(t, strategy.handler, &Config{
 				Max: 1, Expiration: time.Minute, SkipSuccessfulRequests: true,
-				LimiterMiddleware: strategy.handler,
 				LimitReached: func(fiber.Ctx) error {
 					if calls.Add(1) == 1 {
 						close(inLR)
@@ -1672,12 +1695,7 @@ func Test_Limiter_SkipSuccessfulRequests_CustomRefusalKeepsSlot(t *testing.T) {
 					}
 					return fiber.ErrForbidden
 				},
-			}
-			if strategy.name == "atomic" {
-				cfg.Storage = storagetest.NewCounters(nil)
-			}
-			app := fiber.New()
-			app.Use(New(cfg))
+			})))
 			app.Get("/slow", func(c fiber.Ctx) error {
 				close(slowIn)
 				<-releaseSlow
@@ -1701,19 +1719,18 @@ func Test_Limiter_SkipSuccessfulRequests_CustomRefusalKeepsSlot(t *testing.T) {
 // provisional 429, so under SkipSuccessfulRequests it counts.
 func Test_Limiter_SkipSuccessfulRequests_PlainErrorRefusalCounts(t *testing.T) {
 	t.Parallel()
-	for _, strategy := range windowStrategies {
+	for _, strategy := range lifecycleStrategies {
 		t.Run(strategy.name, func(t *testing.T) {
 			t.Parallel()
 			var maxRequests atomic.Int32
 			maxRequests.Store(2)
 			app := fiber.New()
-			app.Use(New(Config{
+			app.Use(New(limiterTestStrategy(t, strategy.handler, &Config{
 				MaxFunc:                func(fiber.Ctx) int { return int(maxRequests.Load()) },
 				Expiration:             time.Minute,
 				SkipSuccessfulRequests: true,
-				LimiterMiddleware:      strategy.handler,
 				LimitReached:           func(fiber.Ctx) error { return errors.New("refused") },
-			}))
+			})))
 			app.Get("/", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusInternalServerError) })
 			apptest.Expect(t, app, "/", fiber.StatusInternalServerError)
 			apptest.Expect(t, app, "/", fiber.StatusInternalServerError)
@@ -1731,16 +1748,15 @@ func Test_Limiter_SkipSuccessfulRequests_PlainErrorRefusalCounts(t *testing.T) {
 // slot while LimitReached runs, so a concurrent request is refused too.
 func Test_Limiter_SkipFailedRequests_CustomRefusalKeepsSlot(t *testing.T) {
 	t.Parallel()
-	for _, strategy := range windowStrategies {
+	for _, strategy := range lifecycleStrategies {
 		t.Run(strategy.name, func(t *testing.T) {
 			t.Parallel()
 			inLR, releaseLR := make(chan struct{}), make(chan struct{})
 			slowIn, releaseSlow := make(chan struct{}), make(chan struct{})
 			var calls atomic.Int32
 			app := fiber.New()
-			app.Use(New(Config{
+			app.Use(New(limiterTestStrategy(t, strategy.handler, &Config{
 				Max: 1, Expiration: time.Minute, SkipFailedRequests: true,
-				LimiterMiddleware: strategy.handler,
 				LimitReached: func(c fiber.Ctx) error {
 					if calls.Add(1) == 1 {
 						close(inLR)
@@ -1748,7 +1764,7 @@ func Test_Limiter_SkipFailedRequests_CustomRefusalKeepsSlot(t *testing.T) {
 					}
 					return c.Status(fiber.StatusOK).SendString("refused")
 				},
-			}))
+			})))
 			app.Get("/slow", func(c fiber.Ctx) error {
 				close(slowIn)
 				<-releaseSlow
@@ -1939,20 +1955,19 @@ func Test_Limiter_RawConfigIsNotModified(t *testing.T) {
 // slow request gives its hit back when it succeeds, so the whole limit is left.
 func Test_Limiter_RemainingHeaderIsNeverNegative(t *testing.T) {
 	t.Parallel()
-	for _, strategy := range windowStrategies {
+	for _, strategy := range lifecycleStrategies {
 		t.Run(strategy.name, func(t *testing.T) {
 			t.Parallel()
 			clock := clocktest.NewClock(time.Now().Truncate(time.Second))
 			app := fiber.New()
 
-			app.Use(New(Config{
+			app.Use(New(limiterTestStrategy(t, strategy.handler, &Config{
 				Max:                    1,
 				Expiration:             time.Minute,
 				SkipSuccessfulRequests: true,
-				LimiterMiddleware:      strategy.handler,
 				clock:                  clock.Now,
 				Storage:                storagetest.New(),
-			}))
+			})))
 
 			started := make(chan struct{})
 			release := make(chan struct{})
@@ -1996,7 +2011,7 @@ func Test_Limiter_ErrorCountsAsFailed(t *testing.T) {
 		{name: "fiber_error_skip_successful", err: typed, cfg: skipSuccessful, want: []int{500, 429}},
 	}
 
-	for _, strategy := range windowStrategies {
+	for _, strategy := range lifecycleStrategies {
 		for _, tc := range tests {
 			t.Run(strategy.name+"/"+tc.name, func(t *testing.T) {
 				t.Parallel()
@@ -2004,10 +2019,9 @@ func Test_Limiter_ErrorCountsAsFailed(t *testing.T) {
 				cfg.Max = 1
 				cfg.Expiration = time.Minute
 				cfg.DisableHeaders = true
-				cfg.LimiterMiddleware = strategy.handler
 
 				app := fiber.New()
-				app.Use(New(cfg))
+				app.Use(New(limiterTestStrategy(t, strategy.handler, &cfg)))
 				app.Get("/", func(fiber.Ctx) error { return tc.err })
 
 				got := make([]int, 0, len(tc.want))
@@ -2031,19 +2045,18 @@ func Test_Limiter_ConfigDefaultCopyKeepsMax(t *testing.T) {
 
 func Test_Limiter_Next_BeforeMaxFunc(t *testing.T) {
 	t.Parallel()
-	for _, strategy := range windowStrategies {
+	for _, strategy := range lifecycleStrategies {
 		t.Run(strategy.name, func(t *testing.T) {
 			t.Parallel()
 			var maxFuncCalls atomic.Int32
 			app := fiber.New()
-			app.Use(New(Config{
+			app.Use(New(limiterTestStrategy(t, strategy.handler, &Config{
 				Next: func(c fiber.Ctx) bool { return c.Path() == "/skipped" },
 				MaxFunc: func(fiber.Ctx) int {
 					maxFuncCalls.Add(1)
 					return 5
 				},
-				LimiterMiddleware: strategy.handler,
-			}))
+			})))
 			app.Get("/*", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
 
 			for range 3 {
@@ -2059,16 +2072,13 @@ func Test_Limiter_Next_BeforeMaxFunc(t *testing.T) {
 
 func Test_Limiter_NegativeMaxFuncRejectsEveryRequest(t *testing.T) {
 	t.Parallel()
-	for _, strategy := range windowStrategies {
+	for _, strategy := range lifecycleStrategies {
 		for _, limit := range []int{-1, math.MinInt} {
 			t.Run(fmt.Sprintf("%s/%d", strategy.name, limit), func(t *testing.T) {
 				t.Parallel()
-				app := limiterTestApp(&Config{
-					MaxFunc:           func(fiber.Ctx) int { return limit },
-					LimiterMiddleware: strategy.handler,
-				})
+				cfg := limiterTestStrategy(t, strategy.handler, &Config{MaxFunc: func(fiber.Ctx) int { return limit }})
 
-				apptest.Expect(t, app, "/", fiber.StatusTooManyRequests)
+				apptest.Expect(t, limiterTestApp(&cfg), "/", fiber.StatusTooManyRequests)
 			})
 		}
 	}
@@ -2806,7 +2816,7 @@ func Test_Limiter_HeadersExactWireFormat(t *testing.T) {
 		headers string
 		status  int
 	}
-	for _, ws := range windowStrategies {
+	for _, ws := range lifecycleStrategies {
 		for _, mode := range []struct {
 			name            string
 			prefix          string
@@ -2842,13 +2852,12 @@ func Test_Limiter_HeadersExactWireFormat(t *testing.T) {
 							return c.Next()
 						})
 					}
-					app.Use(New(Config{
-						Max:               2,
-						Expiration:        10 * time.Second,
-						LimiterMiddleware: ws.handler,
-						DisableHeaders:    disableHeaders,
-						clock:             clock.Now,
-					}))
+					app.Use(New(limiterTestStrategy(t, ws.handler, &Config{
+						Max:            2,
+						Expiration:     10 * time.Second,
+						DisableHeaders: disableHeaders,
+						clock:          clock.Now,
+					})))
 					app.Get("/", func(c fiber.Ctx) error { return c.SendString("ok") })
 					handler := app.Handler()
 
@@ -2903,9 +2912,54 @@ func (c *limiterHeaderCtx) Set(key, value string) {
 	c.DefaultCtx.Set(key, value)
 }
 
+// limiterRewritingCtx is a custom Ctx whose Context has a side effect: it rewrites the X-Client request header in
+// place, as a Context that normalizes request headers would.
+type limiterRewritingCtx struct {
+	fiber.DefaultCtx
+}
+
+func (c *limiterRewritingCtx) Context() context.Context {
+	copy(c.Request().Header.Peek("X-Client"), "bbbb")
+	return c.DefaultCtx.Context()
+}
+
+// Every strategy copies the key KeyGenerator returned before it asks for the request's context, so the client is
+// charged under the key it had even when a custom Context rewrites the header the key was read from.
+func Test_Limiter_KeyCopiedBeforeContext(t *testing.T) {
+	t.Parallel()
+	for _, strategy := range lifecycleStrategies {
+		t.Run(strategy.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.NewWithCustomCtx(func(app *fiber.App) fiber.CustomCtx {
+				return &limiterRewritingCtx{DefaultCtx: *fiber.NewDefaultCtx(app)}
+			})
+			cfg := limiterTestStrategy(t, strategy.handler, &Config{
+				Storage: storagetest.New(), Max: 5, Expiration: time.Minute,
+				KeyGenerator: func(c fiber.Ctx) string { return c.Get("X-Client") },
+			})
+			app.Use(New(cfg))
+			app.Get("/", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
+
+			req := apptest.Req(fiber.MethodGet, "/", apptest.WithHeader("X-Client", "aaaa"))
+			apptest.Expect(t, app, req, fiber.StatusOK)
+
+			store, ok := cfg.Storage.(interface{ CallKeys(op string) []string })
+			require.True(t, ok)
+			var keys []string
+			for _, op := range []string{storagetest.OpGet, storagetest.OpSet, storagetest.OpIncrement} {
+				keys = append(keys, store.CallKeys(op)...)
+			}
+			require.NotEmpty(t, keys)
+			for _, key := range keys {
+				require.True(t, strings.HasSuffix(key, ":aaaa"), "the storage was handed %q", key)
+			}
+		})
+	}
+}
+
 func Test_Limiter_HeadersCustomCtx(t *testing.T) {
 	t.Parallel()
-	for _, ws := range windowStrategies {
+	for _, ws := range lifecycleStrategies {
 		for _, disableHeaders := range []bool{false, true} {
 			t.Run(ws.name+"/disabled="+strconv.FormatBool(disableHeaders), func(t *testing.T) {
 				t.Parallel()
@@ -2915,13 +2969,12 @@ func Test_Limiter_HeadersCustomCtx(t *testing.T) {
 					return &limiterHeaderCtx{DefaultCtx: *fiber.NewDefaultCtx(app), writes: &writes}
 				})
 				clock := clocktest.NewClock(time.Unix(1_700_000_000, 0))
-				app.Use(New(Config{
-					Max:               2,
-					Expiration:        10 * time.Second,
-					LimiterMiddleware: ws.handler,
-					DisableHeaders:    disableHeaders,
-					clock:             clock.Now,
-				}))
+				app.Use(New(limiterTestStrategy(t, ws.handler, &Config{
+					Max:            2,
+					Expiration:     10 * time.Second,
+					DisableHeaders: disableHeaders,
+					clock:          clock.Now,
+				})))
 				app.Get("/", func(c fiber.Ctx) error { return c.SendString("ok") })
 				handler := app.Handler()
 				for i := range 3 {
@@ -3032,16 +3085,16 @@ func Test_Limiter_UnsentRequestIsCounted(t *testing.T) {
 		"drop":  func(c fiber.Ctx) error { return c.Drop() },
 		"abort": adaptor.HTTPHandlerFunc(func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) }),
 	}
-	for _, strategy := range windowStrategies {
+	for _, strategy := range lifecycleStrategies {
 		for endName, end := range ends {
 			for _, skipFailed := range []bool{false, true} {
 				t.Run(fmt.Sprintf("%s/%s/skipFailed=%t", strategy.name, endName, skipFailed), func(t *testing.T) {
 					t.Parallel()
 					app := fiber.New()
-					app.Use(New(Config{
-						Max: 1, Expiration: time.Minute, LimiterMiddleware: strategy.handler,
+					app.Use(New(limiterTestStrategy(t, strategy.handler, &Config{
+						Max: 1, Expiration: time.Minute,
 						SkipSuccessfulRequests: !skipFailed, SkipFailedRequests: skipFailed,
-					}))
+					})))
 					app.Get("/", end)
 
 					_, err := app.Test(httptest.NewRequest(fiber.MethodGet, "/", http.NoBody))
@@ -3069,18 +3122,22 @@ func Test_Limiter_HijackedRequest(t *testing.T) {
 			sent: fiber.StatusInternalServerError, second: fiber.StatusInternalServerError,
 		},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			app := fiber.New()
-			app.Use(New(Config{Max: 1, Expiration: time.Minute, SkipSuccessfulRequests: true, SkipFailedRequests: true}))
-			app.Get("/", func(c fiber.Ctx) error {
-				c.Hijack(func(net.Conn) {})
-				c.Status(tc.status)
-				return tc.err
-			})
+		for _, strategy := range lifecycleStrategies {
+			t.Run(strategy.name+"/"+tc.name, func(t *testing.T) {
+				t.Parallel()
+				app := fiber.New()
+				app.Use(New(limiterTestStrategy(t, strategy.handler, &Config{
+					Max: 1, Expiration: time.Minute, SkipSuccessfulRequests: true, SkipFailedRequests: true,
+				})))
+				app.Get("/", func(c fiber.Ctx) error {
+					c.Hijack(func(net.Conn) {})
+					c.Status(tc.status)
+					return tc.err
+				})
 
-			apptest.Expect(t, app, "/", cmp.Or(tc.sent, tc.status))
-			apptest.Expect(t, app, "/", tc.second)
-		})
+				apptest.Expect(t, app, "/", cmp.Or(tc.sent, tc.status))
+				apptest.Expect(t, app, "/", tc.second)
+			})
+		}
 	}
 }
