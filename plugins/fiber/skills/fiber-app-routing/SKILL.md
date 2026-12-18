@@ -109,7 +109,7 @@ app.Get("/files/:name<minLen(3);maxLen(64)>", getFile)
 app.Get(`/days/:date<regex(^\d{4}-\d{2}-\d{2}$)>`, getDay)
 ```
 
-Built-in constraints: `int`, `bool`, `guid`, `float`, `alpha`, `minLen`, `maxLen`, `len`, `betweenLen`, `min`, `max`, `range`, `datetime(layout)` and `regex(expression)`. Combine them with `;`. A `regex` is matched anywhere in the value unless anchored with `^` and `$`. A misspelled constraint name is ignored; a malformed argument never matches. Register your own with `app.RegisterCustomConstraint`, before the routes that use it; it implements `fiber.CustomConstraint` (`Name() string` and `Execute(param string, args ...string) bool`).
+Built-in constraints: `int`, `bool`, `guid`, `float`, `alpha`, `minLen`, `maxLen`, `len`, `betweenLen`, `min`, `max`, `range`, `datetime(layout)` and `regex(expression)`. Combine them with `;`. A `regex` is matched anywhere in the value unless anchored with `^` and `$`. A misspelled constraint name is ignored. Invalid regular expression syntax panics at route registration with the default regex compiler. Register your own with `app.RegisterCustomConstraint`, before the routes that use it; it implements `fiber.CustomConstraint` (`Name() string` and `Execute(param string, args ...string) bool`).
 
 ## Static files
 
