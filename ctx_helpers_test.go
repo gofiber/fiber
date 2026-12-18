@@ -1197,6 +1197,18 @@ func Test_Res_DelKeyCaseWithoutNormalizing(t *testing.T) {
 	require.Empty(t, string(c.Response().Header.Peek("X-Token")))
 }
 
+// A default app's response whose store stopped normalizing, as a proxied one's
+// does, holds ETag as Etag, which Del still finds under the canonical key.
+func Test_Res_DelInNonNormalizingStore(t *testing.T) {
+	t.Parallel()
+	c := apptest.Ctx(t, New())
+	c.Response().Header.DisableNormalizing()
+	c.Response().Header.Set("Etag", `"v"`)
+
+	c.Res().Del(HeaderETag)
+	require.Empty(t, c.Response().Header.Peek("Etag"))
+}
+
 func Test_Req_Res_AccessorsImmutable(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
