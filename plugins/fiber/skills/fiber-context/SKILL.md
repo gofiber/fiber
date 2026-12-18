@@ -94,25 +94,33 @@ func bindError(err error) error {
 type CreateUser struct {
     Name  string `json:"name" validate:"required"`
     Email string `json:"email" validate:"required,email"`
-    Org   int    `query:"org"`
+}
+
+type CreateUserQuery struct {
+    Org int `query:"org"`
 }
 
 app.Post("/users", func(c fiber.Ctx) error {
-    req := new(CreateUser)
-    if err := c.Bind().Body(req); err != nil {
+    var body CreateUser
+    if err := c.Bind().Body(&body); err != nil {
         return bindError(err)
     }
-    if err := c.Bind().Query(req); err != nil {
+    var query CreateUserQuery
+    if err := c.Bind().Query(&query); err != nil {
         return bindError(err)
     }
-    return c.Status(fiber.StatusCreated).JSON(req)
+    return c.Status(fiber.StatusCreated).JSON(fiber.Map{
+        "name": body.Name, "email": body.Email, "org": query.Org,
+    })
 })
 ```
+
+Bind into separate structs when fields must come from a specific source. In this example, `name` and `email` come from the body, and `org` comes only from the query string.
 
 Binding rules to keep in mind:
 
 - `Body` picks the decoder from `Content-Type`. If no decoder matches, or the header is empty, it returns `fiber.ErrUnprocessableEntity` (422).
-- `All` defaults to URI, body, query, headers, then cookies. A top-level `binding_source` tag can reorder or omit sources. Each source only fills top-level fields still at their zero value. A source with no tag for a field still fills it from a key matching the Go field name, so read values the client must not choose, such as a role from a trusted header, from that one source instead.
+- `All` defaults to URI, body, query, headers, then cookies. A top-level `binding_source` tag can reorder or omit sources. Each source fills only fields still at their zero value. Top-level fields and promoted fields from embedded structs (including pointers to exported structs) merge individually; named nested values are kept as a whole. A source with no tag for a field still fills it from a key matching the Go field name, so read values the client must not choose, such as a role from a trusted header, from that one source instead.
 - `All` needs a non-nil pointer to a struct.
 - In the default manual mode a parse failure is returned as a `*fiber.BindError`, which the default error handler answers with 500. Preserve existing `*fiber.Error` statuses and map other bind errors to 400, as above. Alternatively, call `c.Bind().WithAutoHandling()` to turn parse failures into a `*fiber.Error` with status 400. `WithAutoHandling` does not panic; still return on error.
 - `c.Bind()` returns the same `*Bind` for the whole request, so settings such as `WithAutoHandling` stay in effect for later binds in that request.
