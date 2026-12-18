@@ -1,0 +1,43 @@
+name: Validate skills
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - ".agents/plugins/marketplace.json"
+      - ".claude-plugin/marketplace.json"
+      - "plugins/fiber/**"
+      - ".github/scripts/validate-skills.py"
+      - ".github/workflows/skills.yml"
+  pull_request:
+    paths:
+      - ".agents/plugins/marketplace.json"
+      - ".claude-plugin/marketplace.json"
+      - "plugins/fiber/**"
+      - ".github/scripts/validate-skills.py"
+      - ".github/workflows/skills.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  skills:
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 5
+    steps:
+      - name: Fetch repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Validate Fiber skills and marketplace paths
+        run: |
+          python3 -m venv "$RUNNER_TEMP/fiber-skills"
+          "$RUNNER_TEMP/fiber-skills/bin/python" -m pip install --disable-pip-version-check --only-binary=:all: PyYAML==6.0.3
+          "$RUNNER_TEMP/fiber-skills/bin/python" .github/scripts/validate-skills.py
