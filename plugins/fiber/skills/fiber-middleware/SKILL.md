@@ -12,7 +12,7 @@ Built-in middleware lives under `github.com/gofiber/fiber/v3/middleware/<name>`,
 - Middleware is a handler, usually `func(c fiber.Ctx) error`. It calls `return c.Next()` to run the rest of the chain and returns the error `c.Next()` gives back. If it returns without calling `c.Next()`, the remaining handlers are skipped.
 - Handlers run in registration order. Register global middleware before the routes it should cover.
 - `app.Use(mw)` runs for every request. `app.Use("/api", mw)` runs for `/api` and paths below `/api/`. `app.Use([]string{"/api", "/admin"}, mw)` takes several prefixes.
-- Middleware can also be attached to a group (`app.Group("/admin", auth)`) or listed before the final handler of a route (`app.Get("/me", auth, me)`).
+- Middleware can also be attached to a group (`app.Group("/admin", mw)`) or listed before the final handler of a route (`app.Get("/me", mw, me)`).
 - A sub-app is mounted on its own: passing handlers and a sub-app in one `Use` call panics. Register the middleware with a separate `Use` first.
 
 ## Custom middleware
@@ -28,16 +28,6 @@ app.Use(func(c fiber.Ctx) error {
     log.Printf("%s %s took %s", c.Method(), c.Path(), time.Since(start))
     return err
 })
-
-// Stop the chain with a response instead of calling c.Next().
-auth := func(c fiber.Ctx) error {
-    if c.Get(fiber.HeaderAuthorization) == "" {
-        return fiber.ErrUnauthorized
-    }
-    return c.Next()
-}
-
-app.Get("/me", auth, me)
 ```
 
 Pass data to later handlers with `c.Locals(key, value)` (or `c.SetLocal(key, value)`, which avoids one allocation) and read it with a type assertion. A non-exported key type avoids collisions.
@@ -123,4 +113,4 @@ The `skip` package wraps any handler: `skip.New(handler, exclude)` skips `handle
 
 ## Proxy and client IPs
 
-Set `TrustProxy: true`, configure `ProxyHeader`, and list only your actual trusted proxy addresses in `TrustProxyConfig`. For `X-Forwarded-For`, also set `EnableIPValidation: true` so `c.IP()` resolves one client address instead of returning the raw header. If the immediate peer is not trusted, Fiber ignores the proxy header and returns the peer address.
+Set `TrustProxy: true`, configure `ProxyHeader`, and list only your actual trusted proxy addresses in `TrustProxyConfig`. For `X-Forwarded-For`, also set `EnableIPValidation: true` so `c.IP()` resolves one client address instead of returning the raw header. If the immediate peer is not trusted, Fiber ignores the proxy header and returns the peer address. Configure your proxies to append the actual peer IP or overwrite the forwarding header, never pass it through unchanged. See the [reverse proxy guide](https://docs.gofiber.io/guide/reverse-proxy/).
