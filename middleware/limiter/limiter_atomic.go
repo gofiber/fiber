@@ -39,7 +39,7 @@ func (AtomicFixedWindow) New(cfg *Config) fiber.Handler {
 
 	ctr := &atomicCounter{cfg: cfg, counters: counters, shouldRedact: !cfg.DisableValueRedaction}
 
-	return lifecycle[atomicHit](cfg, ctr)
+	return lifecycle[atomicHit]{cfg: cfg, ctr: ctr}.New()
 }
 
 // atomicCounter counts AtomicFixedWindow's hits with increments of a counter per client that the Storage keeps.

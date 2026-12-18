@@ -64,11 +64,19 @@ type refresher[H any] interface {
 	refresh(ctx context.Context, hit H, limit int) (tally, error)
 }
 
-// lifecycle returns the handler of a limiter whose hits ctr counts. It leaves alone the requests that Next or a
+// lifecycle is the life of the hits of a limiter whose hits ctr counts. It leaves alone the requests that Next or a
 // zero MaxFunc skip, counts every other request's hit, refuses the request past the limit or runs the handler,
 // gives the hit back when a Skip option skips the response, and tells the client what is left. FixedWindow,
 // SlidingWindow and AtomicFixedWindow differ only in their counter.
-func lifecycle[H any](cfg *Config, ctr counter[H]) fiber.Handler {
+type lifecycle[H any] struct {
+	cfg *Config
+	ctr counter[H]
+}
+
+// New returns the limiter's handler. Like the handler of every Fiber middleware it is a closure of a function named
+// New, whether or not the compiler inlines this one, which the openapi middleware relies on to recognize it.
+func (l lifecycle[H]) New() fiber.Handler {
+	cfg, ctr := l.cfg, l.ctr
 	refusal := countRefusal
 	if cfg.SkipFailedRequests || cfg.SkipSuccessfulRequests {
 		refusal = dropRefusal

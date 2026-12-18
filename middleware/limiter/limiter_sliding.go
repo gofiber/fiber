@@ -22,7 +22,7 @@ func (SlidingWindow) New(cfg *Config) fiber.Handler {
 	// Update timestamp every second
 	utils.StartTimeStampUpdater()
 
-	return lifecycle[slidingHit](cfg, ctr)
+	return lifecycle[slidingHit]{cfg: cfg, ctr: ctr}.New()
 }
 
 // slidingCounter counts SlidingWindow's hits in an entry per client that holds the hits of its open window and of

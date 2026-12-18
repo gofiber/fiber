@@ -22,7 +22,7 @@ func (FixedWindow) New(cfg *Config) fiber.Handler {
 	// Update timestamp every second
 	utils.StartTimeStampUpdater()
 
-	return lifecycle[fixedHit](cfg, ctr)
+	return lifecycle[fixedHit]{cfg: cfg, ctr: ctr}.New()
 }
 
 // fixedCounter counts FixedWindow's hits in an entry per client that holds the hits of its open window. It reads
