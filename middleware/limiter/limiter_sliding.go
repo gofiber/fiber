@@ -35,6 +35,8 @@ type slidingCounter struct {
 
 // slidingHit is a hit SlidingWindow counted.
 type slidingHit struct {
+	// ctx is the request's context, which the storage calls that give the hit back or refresh its tally take too.
+	ctx context.Context //nolint:containedctx // a hit lives as long as its request, and gives itself back with the request's context
 	// shard is the lock of the entry's key.
 	shard *sync.Mutex
 	// key is the entry's key. The client's key may point into request memory the handler can rewrite, so key is a
@@ -47,7 +49,7 @@ type slidingHit struct {
 }
 
 func (s *slidingCounter) count(
-	ctx context.Context, client string, limit int, windowSec uint64, refusal refusalRule,
+	c fiber.Ctx, client string, limit int, windowSec uint64, refusal refusalRule,
 ) (slidingHit, tally, error) {
 	// The key may point into request memory the handler can rewrite: entryKey copies it for a Storage
 	// that may keep it. The built-in store copies the keys it keeps, so only the re-read needs one.
@@ -55,6 +57,8 @@ func (s *slidingCounter) count(
 
 	// Lock entry
 	mu := s.locks.lock(key)
+
+	ctx := c.Context()
 
 	// Get entry from pool and release when finished
 	e, err := s.manager.get(ctx, key)
@@ -68,7 +72,7 @@ func (s *slidingCounter) count(
 
 	// Rotate window
 	resetInSec := e.rotateSliding(ts, windowSec)
-	hit := slidingHit{key: key, shard: mu, windowEnd: e.exp, windowSec: windowSec}
+	hit := slidingHit{ctx: ctx, key: key, shard: mu, windowEnd: e.exp, windowSec: windowSec}
 
 	// Increment hits
 	e.currHits++
@@ -116,10 +120,10 @@ func (s *slidingCounter) count(
 
 // giveBackRefusal takes the refusal back only while its window is open. Without a window start in the stored item,
 // the window that a rotated count holds is unknown: two rotations by a shorter ExpirationFunc end where one would.
-func (s *slidingCounter) giveBackRefusal(ctx context.Context, hit slidingHit) error {
+func (s *slidingCounter) giveBackRefusal(hit slidingHit) error {
 	hit.shard.Lock()
 	defer hit.shard.Unlock()
-	e, err := s.manager.get(ctx, hit.key)
+	e, err := s.manager.get(hit.ctx, hit.key)
 	if err != nil {
 		return err
 	}
@@ -129,27 +133,27 @@ func (s *slidingCounter) giveBackRefusal(ctx context.Context, hit slidingHit) er
 	if e.exp == hit.windowEnd && e.currHits > 0 {
 		e.currHits--
 	}
-	if err := s.manager.set(ctx, hit.key, e, ttlDuration(resetInSec, hit.windowSec)); err != nil {
+	if err := s.manager.set(hit.ctx, hit.key, e, ttlDuration(resetInSec, hit.windowSec)); err != nil {
 		return errPersist(err)
 	}
 	return nil
 }
 
-func (s *slidingCounter) giveBack(ctx context.Context, hit slidingHit, _ tally, limit int) (tally, error) {
-	return s.recount(ctx, hit, limit, true)
+func (s *slidingCounter) giveBack(hit slidingHit, _ tally, limit int) (tally, error) {
+	return s.recount(hit, limit, true)
 }
 
 // refresh reads the entry again: the hits of the previous window weigh less while the open one runs.
-func (s *slidingCounter) refresh(ctx context.Context, hit slidingHit, limit int) (tally, error) {
-	return s.recount(ctx, hit, limit, false)
+func (s *slidingCounter) refresh(hit slidingHit, limit int) (tally, error) {
+	return s.recount(hit, limit, false)
 }
 
 // recount tallies the entry of hit as it is now, once it has taken hit off if giveBack is set. A hit is taken off
 // the count holding its window: the open one, or after a rotation the previous one.
-func (s *slidingCounter) recount(ctx context.Context, hit slidingHit, limit int, giveBack bool) (tally, error) { //nolint:revive // flag-parameter: giving a hit back and refreshing the headers share one read and write of the entry
+func (s *slidingCounter) recount(hit slidingHit, limit int, giveBack bool) (tally, error) { //nolint:revive // flag-parameter: giving a hit back and refreshing the headers share one read and write of the entry
 	// Lock entry
 	hit.shard.Lock()
-	e, err := s.manager.get(ctx, hit.key)
+	e, err := s.manager.get(hit.ctx, hit.key)
 	if err != nil {
 		hit.shard.Unlock()
 		return tally{}, err
@@ -165,7 +169,7 @@ func (s *slidingCounter) recount(ctx context.Context, hit slidingHit, limit int,
 	}
 
 	now := tally{remaining: limit - e.rate(resetInSec, hit.windowSec), resetInSec: resetInSec}
-	if err := s.manager.set(ctx, hit.key, e, ttlDuration(resetInSec, hit.windowSec)); err != nil {
+	if err := s.manager.set(hit.ctx, hit.key, e, ttlDuration(resetInSec, hit.windowSec)); err != nil {
 		hit.shard.Unlock()
 		return tally{}, errPersist(err)
 	}

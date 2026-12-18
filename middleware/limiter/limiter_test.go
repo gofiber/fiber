@@ -2912,6 +2912,51 @@ func (c *limiterHeaderCtx) Set(key, value string) {
 	c.DefaultCtx.Set(key, value)
 }
 
+// limiterRewritingCtx is a custom Ctx whose Context has a side effect: it rewrites the X-Client request header in
+// place, as a Context that normalizes request headers would.
+type limiterRewritingCtx struct {
+	fiber.DefaultCtx
+}
+
+func (c *limiterRewritingCtx) Context() context.Context {
+	copy(c.Request().Header.Peek("X-Client"), "bbbb")
+	return c.DefaultCtx.Context()
+}
+
+// Every strategy copies the key KeyGenerator returned before it asks for the request's context, so the client is
+// charged under the key it had even when a custom Context rewrites the header the key was read from.
+func Test_Limiter_KeyCopiedBeforeContext(t *testing.T) {
+	t.Parallel()
+	for _, strategy := range lifecycleStrategies {
+		t.Run(strategy.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.NewWithCustomCtx(func(app *fiber.App) fiber.CustomCtx {
+				return &limiterRewritingCtx{DefaultCtx: *fiber.NewDefaultCtx(app)}
+			})
+			cfg := limiterTestStrategy(t, strategy.handler, &Config{
+				Storage: storagetest.New(), Max: 5, Expiration: time.Minute,
+				KeyGenerator: func(c fiber.Ctx) string { return c.Get("X-Client") },
+			})
+			app.Use(New(cfg))
+			app.Get("/", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
+
+			req := apptest.Req(fiber.MethodGet, "/", apptest.WithHeader("X-Client", "aaaa"))
+			apptest.Expect(t, app, req, fiber.StatusOK)
+
+			store, ok := cfg.Storage.(interface{ CallKeys(op string) []string })
+			require.True(t, ok)
+			var keys []string
+			for _, op := range []string{storagetest.OpGet, storagetest.OpSet, storagetest.OpIncrement} {
+				keys = append(keys, store.CallKeys(op)...)
+			}
+			require.NotEmpty(t, keys)
+			for _, key := range keys {
+				require.True(t, strings.HasSuffix(key, ":aaaa"), "the storage was handed %q", key)
+			}
+		})
+	}
+}
+
 func Test_Limiter_HeadersCustomCtx(t *testing.T) {
 	t.Parallel()
 	for _, ws := range lifecycleStrategies {

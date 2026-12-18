@@ -1,8 +1,6 @@
 package limiter
 
 import (
-	"context"
-
 	"github.com/gofiber/fiber/v3"
 )
 
@@ -47,13 +45,16 @@ type tally struct {
 // client's window and takes it off again.
 type counter[H any] interface {
 	// count adds a hit to the client's window, opening one of windowSec seconds if none is open, and tallies the
-	// window against limit. A refused hit then counts, is dropped or is held, as refusal says.
-	count(ctx context.Context, client string, limit int, windowSec uint64, refusal refusalRule) (H, tally, error)
+	// window against limit. A refused hit then counts, is dropped or is held, as refusal says. count asks c for the
+	// request's context once it holds its own copy of the key, and the lock of the key where it takes one, so a
+	// Context with side effects can neither rewrite the key nor spend a deadline waiting for the lock. The hit keeps
+	// that context for giving the hit back.
+	count(c fiber.Ctx, client string, limit int, windowSec uint64, refusal refusalRule) (H, tally, error)
 	// giveBackRefusal takes back a held refusal whose status a Skip option skips.
-	giveBackRefusal(ctx context.Context, hit H) error
+	giveBackRefusal(hit H) error
 	// giveBack takes back an admitted hit whose response a Skip option skips, and tallies the window then. counted
 	// is the tally count returned for the hit.
-	giveBack(ctx context.Context, hit H, counted tally, limit int) (tally, error)
+	giveBack(hit H, counted tally, limit int) (tally, error)
 }
 
 // refresher is a counter whose tally changes as time passes, as SlidingWindow's does while the hits of the previous
@@ -61,7 +62,7 @@ type counter[H any] interface {
 // tell any other counter's as count returned it.
 type refresher[H any] interface {
 	// refresh tallies the window of a hit that stays counted once the handler has run.
-	refresh(ctx context.Context, hit H, limit int) (tally, error)
+	refresh(hit H, limit int) (tally, error)
 }
 
 // lifecycle is the life of the hits of a limiter whose hits ctr counts. It leaves alone the requests that Next or a
@@ -98,10 +99,7 @@ func (l lifecycle[H]) New() fiber.Handler {
 		// Generate expiration from generator
 		windowSec := windowSeconds(cfg.ExpirationFunc(c), cfg.Expiration)
 
-		client := cfg.KeyGenerator(c)
-		ctx := c.Context()
-
-		hit, counted, err := ctr.count(ctx, client, maxRequests, windowSec, refusal)
+		hit, counted, err := ctr.count(c, cfg.KeyGenerator(c), maxRequests, windowSec, refusal)
 		if err != nil {
 			return err
 		}
@@ -112,7 +110,7 @@ func (l lifecycle[H]) New() fiber.Handler {
 			// A custom LimitReached can replace the 429: its hit stayed counted
 			// while it ran, and is given back now if a Skip option skips its status.
 			if refusal == holdRefusal && cfg.skipsRefusal(c, err) {
-				if giveErr := ctr.giveBackRefusal(ctx, hit); giveErr != nil {
+				if giveErr := ctr.giveBackRefusal(hit); giveErr != nil {
 					return giveErr
 				}
 			}
@@ -126,9 +124,9 @@ func (l lifecycle[H]) New() fiber.Handler {
 		after := counted
 		var countErr error
 		if cfg.skipsHit(c, err) {
-			after, countErr = ctr.giveBack(ctx, hit, counted, maxRequests)
+			after, countErr = ctr.giveBack(hit, counted, maxRequests)
 		} else if refreshes {
-			after, countErr = fresh.refresh(ctx, hit, maxRequests)
+			after, countErr = fresh.refresh(hit, maxRequests)
 		}
 		if countErr != nil {
 			return countErr

@@ -50,22 +50,24 @@ type atomicCounter struct {
 }
 
 // atomicHit is a hit AtomicFixedWindow counted, which a Skip option may give back: its counter has at most ttl left
-// at counted, and rtt is how long the increment took. A hit that no Skip option can give back carries none of it.
+// at counted, and reach is the window less how long the increment took. ctx is the request's context, which the
+// credit takes too. A hit that no Skip option can give back carries none of it.
 type atomicHit struct {
 	counted time.Time
+	ctx     context.Context //nolint:containedctx // a hit lives as long as its request, and gives itself back with the request's context
 	key     string
 	ttl     time.Duration
-	window  time.Duration
-	rtt     time.Duration
+	reach   time.Duration
 }
 
 func (a *atomicCounter) count(
-	ctx context.Context, client string, limit int, windowSec uint64, refusal refusalRule,
+	c fiber.Ctx, client string, limit int, windowSec uint64, refusal refusalRule,
 ) (atomicHit, tally, error) {
 	window, _ := secondsToDuration(windowSec) // saturates at the longest Duration
 
 	// The concatenation copies the key, which may point into request memory, for a Storage that keeps it.
 	key := counterPrefix + boundKey(client)
+	ctx := c.Context()
 
 	skips := refusal != countRefusal
 	var sent time.Time
@@ -81,7 +83,7 @@ func (a *atomicCounter) count(
 	if skips {
 		// Read after the increment, so counted+ttl is never earlier than the counter's expiry.
 		countedAt := a.cfg.now()
-		hit = atomicHit{key: key, counted: countedAt, ttl: ttl, window: window, rtt: countedAt.Sub(sent)}
+		hit = atomicHit{ctx: ctx, key: key, counted: countedAt, ttl: ttl, reach: window - countedAt.Sub(sent)}
 	}
 
 	resetInSec := max(ceilSeconds(ttl), 1)
@@ -97,22 +99,22 @@ func (a *atomicCounter) count(
 	// As in FixedWindow, a refusal that either Skip option drops is taken back before the built-in
 	// LimitReached runs, here with a second increment.
 	if counted.remaining < 0 && refusal == dropRefusal {
-		if _, err := a.takeBack(ctx, hit); err != nil && !errors.Is(err, errCreditLate) {
+		if _, err := a.takeBack(hit); err != nil && !errors.Is(err, errCreditLate) {
 			return atomicHit{}, tally{}, err
 		}
 	}
 	return hit, counted, nil
 }
 
-func (a *atomicCounter) giveBackRefusal(ctx context.Context, hit atomicHit) error {
-	if _, err := a.takeBack(ctx, hit); err != nil && !errors.Is(err, errCreditLate) {
+func (a *atomicCounter) giveBackRefusal(hit atomicHit) error {
+	if _, err := a.takeBack(hit); err != nil && !errors.Is(err, errCreditLate) {
 		return err
 	}
 	return nil
 }
 
-func (a *atomicCounter) giveBack(ctx context.Context, hit atomicHit, counted tally, limit int) (tally, error) {
-	left, err := a.takeBack(ctx, hit)
+func (a *atomicCounter) giveBack(hit atomicHit, counted tally, limit int) (tally, error) {
+	left, err := a.takeBack(hit)
 	switch {
 	case err == nil:
 		counted.remaining = limit - left
@@ -127,18 +129,19 @@ var errCreditLate = errors.New("limiter: the window ended before its hit was giv
 
 // takeBack takes hit off its counter and returns how many hits the counter then holds, saturated to an int. The
 // credit's bound is the time the counter can have left, so a later window's counter has more.
-func (a *atomicCounter) takeBack(ctx context.Context, hit atomicHit) (int, error) {
+func (a *atomicCounter) takeBack(hit atomicHit) (int, error) {
 	now := a.cfg.now()
 	// 10ms and one per mille of the hit's age, up to 250ms, absorb clock drift between instance and Storage.
 	slack := 10*time.Millisecond + min(now.Sub(hit.counted)/1000, 250*time.Millisecond)
 	bound := hit.counted.Add(hit.ttl).Sub(now) + slack
 	// A credit arriving about window-slack-rtt from now could meet the next window's counter with at most bound left.
-	wait := min(bound, hit.window-2*slack-hit.rtt)
+	// (Integer arithmetic wraps, so reach-2*slack is window-2*slack-rtt to the bit.)
+	wait := min(bound, hit.reach-2*slack)
 	if wait <= 0 {
 		return 0, errCreditLate
 	}
 	// Detached from the request's cancellation, which no goroutine then has to watch; it stops only a credit not yet sent.
-	creditCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), wait)
+	creditCtx, cancel := context.WithTimeout(context.WithoutCancel(hit.ctx), wait)
 	defer cancel()
 	count, _, err := a.counters.IncrementWithContext(creditCtx, hit.key, -1, bound)
 	if err != nil {

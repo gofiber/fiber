@@ -35,6 +35,8 @@ type fixedCounter struct {
 
 // fixedHit is a hit FixedWindow counted.
 type fixedHit struct {
+	// ctx is the request's context, which the storage calls that give the hit back take too.
+	ctx context.Context //nolint:containedctx // a hit lives as long as its request, and gives itself back with the request's context
 	// shard is the lock of the entry's key.
 	shard *sync.Mutex
 	// key is the entry's key. The client's key may point into request memory the handler can rewrite, so key is a
@@ -45,7 +47,7 @@ type fixedHit struct {
 }
 
 func (f *fixedCounter) count(
-	ctx context.Context, client string, limit int, windowSec uint64, refusal refusalRule,
+	c fiber.Ctx, client string, limit int, windowSec uint64, refusal refusalRule,
 ) (fixedHit, tally, error) {
 	// The key may point into request memory the handler can rewrite: entryKey copies it for a Storage
 	// that may keep it. The built-in store copies the keys it keeps, so only the re-read needs one.
@@ -53,6 +55,8 @@ func (f *fixedCounter) count(
 
 	// Lock entry
 	mu := f.locks.lock(key)
+
+	ctx := c.Context()
 
 	// Get entry from pool and release when finished
 	e, err := f.manager.get(ctx, key)
@@ -72,7 +76,7 @@ func (f *fixedCounter) count(
 
 	// Calculate when it resets in seconds, and how many hits are left
 	resetInSec := e.exp - ts
-	hit := fixedHit{key: key, shard: mu, windowEnd: e.exp}
+	hit := fixedHit{ctx: ctx, key: key, shard: mu, windowEnd: e.exp}
 	counted := tally{remaining: limit - e.currHits, resetInSec: resetInSec, retryAfter: resetInSec}
 
 	if counted.remaining < 0 && refusal == dropRefusal {
@@ -94,13 +98,13 @@ func (f *fixedCounter) count(
 	return hit, counted, nil
 }
 
-func (f *fixedCounter) giveBackRefusal(ctx context.Context, hit fixedHit) error {
-	_, err := f.takeBack(ctx, hit)
+func (f *fixedCounter) giveBackRefusal(hit fixedHit) error {
+	_, err := f.takeBack(hit)
 	return err
 }
 
-func (f *fixedCounter) giveBack(ctx context.Context, hit fixedHit, counted tally, limit int) (tally, error) {
-	hits, err := f.takeBack(ctx, hit)
+func (f *fixedCounter) giveBack(hit fixedHit, counted tally, limit int) (tally, error) {
+	hits, err := f.takeBack(hit)
 	if err != nil {
 		return tally{}, err
 	}
@@ -110,10 +114,10 @@ func (f *fixedCounter) giveBack(ctx context.Context, hit fixedHit, counted tally
 
 // takeBack takes hit off its window and returns how many hits the entry holds then. A hit whose window has ended
 // is left alone: the entry no longer counts it.
-func (f *fixedCounter) takeBack(ctx context.Context, hit fixedHit) (int, error) {
+func (f *fixedCounter) takeBack(hit fixedHit) (int, error) {
 	hit.shard.Lock()
 	defer hit.shard.Unlock()
-	e, err := f.manager.get(ctx, hit.key)
+	e, err := f.manager.get(hit.ctx, hit.key)
 	if err != nil {
 		return 0, err
 	}
@@ -124,7 +128,7 @@ func (f *fixedCounter) takeBack(ctx context.Context, hit fixedHit) (int, error) 
 	}
 	// set hands e back to the pool, so read it first.
 	hits := e.currHits
-	if err := f.manager.set(ctx, hit.key, e, e.ttl(f.cfg.currentSecond())); err != nil {
+	if err := f.manager.set(hit.ctx, hit.key, e, e.ttl(f.cfg.currentSecond())); err != nil {
 		return 0, errPersist(err)
 	}
 	return hits, nil
