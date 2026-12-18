@@ -161,6 +161,57 @@ func Test_Limiter_AtomicFixedWindow_Skip(t *testing.T) {
 	}
 }
 
+// AtomicFixedWindow's storage round trips: an increment for each request and one of -1 for each hit given back,
+// as Test_Limiter_StorageRoundTrips pins the reads and writes of the other strategies.
+func Test_Limiter_AtomicFixedWindow_Increments(t *testing.T) {
+	t.Parallel()
+	refuseWith := func(status int) fiber.Handler { return func(c fiber.Ctx) error { return c.SendStatus(status) } }
+	for _, tc := range []struct {
+		limitReached fiber.Handler
+		name         string
+		first        []string // the increments of the first request, which is admitted
+		second       []string // those of the second request, which is answered status
+		status       int
+		skipFailed   bool
+		skipSuccess  bool
+	}{
+		{name: "counted", first: []string{"1"}, second: []string{"1"}, status: 429},
+		{name: "skipped hit", skipSuccess: true, first: []string{"1", "-1"}, second: []string{"1", "-1"}, status: 200},
+		{name: "dropped refusal", skipFailed: true, first: []string{"1"}, second: []string{"1", "-1"}, status: 429},
+		{
+			name: "held refusal given back", skipFailed: true, limitReached: refuseWith(503),
+			first: []string{"1"}, second: []string{"1", "-1"}, status: 503,
+		},
+		{
+			name: "held refusal kept", skipFailed: true, limitReached: refuseWith(200),
+			first: []string{"1"}, second: []string{"1"}, status: 200,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			storage := storagetest.NewCounters(nil)
+			app := limiterTestApp(&Config{
+				Storage: storage, Max: 1, Expiration: time.Minute, LimiterMiddleware: AtomicFixedWindow{},
+				SkipFailedRequests: tc.skipFailed, SkipSuccessfulRequests: tc.skipSuccess,
+				LimitReached: tc.limitReached,
+			})
+			// deltas returns the increments sent since it was last called.
+			deltas := func() []string {
+				var sent []string
+				for _, call := range storage.Calls(storagetest.OpIncrement) {
+					sent = append(sent, string(call.Value))
+				}
+				storage.ClearCalls()
+				return sent
+			}
+			apptest.Expect(t, app, "/", fiber.StatusOK)
+			require.Equal(t, tc.first, deltas(), "first request")
+			apptest.Expect(t, app, "/", tc.status)
+			require.Equal(t, tc.second, deltas(), "second request")
+		})
+	}
+}
+
 // A hit is not given back once its counter must have expired: a credit then could only reach the next window's.
 func Test_Limiter_AtomicFixedWindow_NoCreditAfterWindow(t *testing.T) {
 	t.Parallel()
