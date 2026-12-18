@@ -9,14 +9,14 @@ The full change list is in `docs/whats_new.md` in this repository ([docs.gofiber
 
 ## Automatic migration
 
-The Fiber CLI rewrites most v2 code:
+Run the official Fiber migration CLI from your app directory before making manual edits:
 
 ```bash
 go install github.com/gofiber/cli/fiber@latest
 fiber migrate --to v3
 ```
 
-Review the diff and run the tests afterwards. `fiber migrate --help` lists options such as `--force` and `--skip_go_mod`.
+Review the generated diff, use the sections below for anything the CLI did not migrate, then run your app's tests. `fiber migrate --help` lists options such as `--force` and `--skip_go_mod`.
 
 ## Module path and handler signature
 
@@ -43,7 +43,7 @@ app.Get("/", func(c fiber.Ctx) error {
 | `app.Mount("/api", apiApp)` | `app.Use("/api", apiApp)` |
 | `app.ListenTLS(":3000", cert, key)` | `app.Listen(":3000", fiber.ListenConfig{CertFile: cert, CertKeyFile: key})` |
 | `app.Add(fiber.MethodPost, "/api", h)` | `app.Add([]string{fiber.MethodPost}, "/api", h)` |
-| `app.Test(req, timeout)` | `app.Test(req, fiber.TestConfig{Timeout: timeout})`; `Timeout: 0` means no timeout |
+| `app.Test(req, timeout)` | `app.Test(req, fiber.TestConfig{Timeout: timeout, FailOnTimeout: true})`; `Timeout: 0` means no timeout |
 | `Config.DisableStartupMessage`, `Prefork`, `EnablePrintRoutes`, `Network` | moved to `fiber.ListenConfig` (`EnablePrefork`, `ListenerNetwork`) |
 | `app.OnShutdown(fn)` | `app.Hooks().OnPreShutdown(func() error {...})` and `app.Hooks().OnPostShutdown(func(err error) error {...})` |
 
@@ -54,6 +54,8 @@ app.Listen(":443", fiber.ListenConfig{
     CertKeyFile: "./key.pem",
 })
 ```
+
+Passing a `fiber.TestConfig` replaces the defaults rather than merging them. Set `FailOnTimeout: true` explicitly to preserve v2's timeout error.
 
 Route methods also accept `net/http` handlers directly in v3, so `app.Get("/", httpHandler)` works without the adaptor.
 
@@ -98,11 +100,15 @@ If the proxy is not trusted, proxy headers are ignored and `c.IP()` returns the 
 | `c.UserContext()`, `c.SetUserContext(ctx)` | `c` itself is a `context.Context`; `c.Context()` and `c.SetContext(ctx)` for a context that outlives the handler |
 
 ```go
-// v3 binding
+// v3 binding (import "errors" alongside Fiber)
 app.Post("/user", func(c fiber.Ctx) error {
     var user User
     if err := c.Bind().Body(&user); err != nil {
-        return fiber.NewError(fiber.StatusBadRequest, err.Error())
+        var status *fiber.Error
+        if errors.As(err, &status) {
+            return err
+        }
+        return fiber.ErrBadRequest
     }
     return c.JSON(user)
 })
@@ -120,5 +126,5 @@ Other behavior changes:
 - `cors`: `AllowOrigins`, `AllowMethods`, `AllowHeaders` and `ExposeHeaders` take `[]string`.
 - `keyauth`: `KeyLookup` became `Extractor` (for example `extractors.FromAuthHeader("Bearer")`), and `AuthScheme` was removed.
 - `basicauth`: `Authorizer` takes `fiber.Ctx` as a third argument, and configured passwords must be pre-hashed.
-- `cache`: `Store` and `Key` were removed; use `Storage` and `KeyGenerator`. The default expiration is 5 minutes and cached payloads are capped at 1 MB by default.
+- `cache`: `Store` and `Key` were removed; use `Storage` and `KeyGenerator`. The default expiration is 5 minutes and `MaxBytes` defaults to 1 MiB for the entire cache, including bodies, keys, and stored headers. `DisableMaxBytes` removes that limit.
 - `redirect` middleware: prefer `RuleList []Rule` over the deprecated `Rules map[string]string`, because a list keeps rule order.
