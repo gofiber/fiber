@@ -17,6 +17,9 @@ def validate():
     claude = read_json(".claude-plugin/marketplace.json")
     codex = read_json(root / ".codex-plugin/plugin.json")
     claude_plugin = read_json(root / ".claude-plugin/plugin.json")
+    version = codex.get("version")
+    if not isinstance(version, str) or not version.strip() or claude_plugin.get("version") != version:
+        raise ValueError("Codex and Claude Fiber plugin versions must be nonempty and match")
     for manifest in (agents, claude, codex, claude_plugin):
         if manifest["name"] != "fiber":
             raise ValueError("manifest name must be fiber")
