@@ -16,11 +16,13 @@ import (
 	"net/http"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	gomcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/middleware/adaptor"
-	gomcp "github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 // ErrNoContext is returned by a tool whose call carries no Fiber context: the
@@ -28,19 +30,38 @@ import (
 // tool that went on running with jsonrpc2.Async.
 var ErrNoContext = errors.New("mcp: the tool was not called for a request of a Fiber app")
 
-// ctxKey is the key under which the handler leaves the request's fiber.Ctx for the
+// ctxKey is the key under which the handler leaves the request's heldRequest for the
 // SDK's handler: the request it receives answers with the Locals the Fiber context
 // had when the handler started (see requesthold.Context).
 type ctxKey struct{}
 
-// ToolHandler is a tool: it is called with the request's Fiber context and the
-// arguments the client sent, decoded into In, and returns its result as Out.
+// heldRequest is a request's Fiber context, with whether the SDK's handler is done with it. The
+// adaptor returns from a response the SDK flushed, such as a stream, while the SDK's handler goes
+// on writing it, so the Fiber handler cannot tell from its own return whether the context is still
+// in use.
+type heldRequest struct {
+	ctx      fiber.Ctx
+	done     chan struct{}
+	started  atomic.Bool
+	finished atomic.Bool
+}
+
+// finish reports that the SDK's handler returned, which releases a context its handler abandoned.
+func (h *heldRequest) finish() {
+	h.finished.Store(true)
+	close(h.done)
+}
+
+// ToolHandler is a tool: it is called with the context of the call, the request's
+// Fiber context and the arguments the client sent, decoded into In, and returns
+// its result as Out.
 //
-// The context is the one of the request that called the tool, so it reads the
-// Locals and the headers an earlier middleware set. It is valid only while that
-// request is answered: do not keep it. An error is returned to the client as a
-// failed tool result; the status of the response stays 200.
-type ToolHandler[In, Out any] func(c fiber.Ctx, in In) (Out, error)
+// ctx is canceled when the client cancels the call, so a long tool returns from
+// it. c is the one of the request that carried the call, so it reads the Locals
+// and the headers an earlier middleware set. It is valid only while the SDK's
+// handler answers that request: do not keep it. An error is returned to the
+// client as a failed tool result; the status of the response stays 200.
+type ToolHandler[In, Out any] func(ctx context.Context, c fiber.Ctx, in In) (Out, error)
 
 // Server is an MCP server whose tools are registered with Tool and whose
 // Handler serves it. Register the tools before the app starts.
@@ -66,12 +87,8 @@ type requestEntry struct {
 	calls sync.WaitGroup
 }
 
-// begin indexes the request's Fiber context, when the request carries one, and returns its entry.
-func (i *requestIndex) begin(ctx context.Context, h http.Header) *requestEntry {
-	c, ok := ctx.Value(ctxKey{}).(fiber.Ctx)
-	if !ok {
-		return nil
-	}
+// begin indexes c under the header of the request that carries it and returns its entry.
+func (i *requestIndex) begin(c fiber.Ctx, h http.Header) *requestEntry {
 	e := &requestEntry{ctx: c}
 	i.mu.Lock()
 	i.m[reflect.ValueOf(h).Pointer()] = e
@@ -121,7 +138,10 @@ func New(config ...Config) *Server {
 		},
 	)
 	adapted := adaptor.HTTPHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if e := s.requests.begin(r.Context(), r.Header); e != nil {
+		if h, ok := r.Context().Value(ctxKey{}).(*heldRequest); ok {
+			h.started.Store(true)
+			defer h.finish()
+			e := s.requests.begin(h.ctx, r.Header)
 			defer s.requests.end(r.Header, e)
 		}
 		ctx := r.Context()
@@ -134,8 +154,13 @@ func New(config ...Config) *Server {
 		}))
 	}))
 	s.handler = func(c fiber.Ctx) error {
-		c.Locals(ctxKey{}, c)
-		return adapted(c)
+		h := &heldRequest{ctx: c, done: make(chan struct{})}
+		c.Locals(ctxKey{}, h)
+		err := adapted(c)
+		if h.started.Load() && !h.finished.Load() {
+			c.ScheduleReclaim(h.done, nil)
+		}
+		return err
 	}
 	return s
 }
@@ -175,14 +200,14 @@ func Tool[In, Out any](s *Server, name, description string, h ToolHandler[In, Ou
 	gomcp.AddTool(s.server, &gomcp.Tool{
 		Name:        name,
 		Description: description,
-	}, func(_ context.Context, req *gomcp.CallToolRequest, in In) (*gomcp.CallToolResult, Out, error) {
+	}, func(ctx context.Context, req *gomcp.CallToolRequest, in In) (*gomcp.CallToolResult, Out, error) {
 		e, ok := s.requests.take(req.GetExtra().Header)
 		if !ok {
 			var zero Out
 			return nil, zero, ErrNoContext
 		}
 		defer e.calls.Done()
-		out, err := h(e.ctx, in)
+		out, err := h(ctx, e.ctx, in)
 		if err != nil {
 			var zero Out
 			return nil, zero, err
