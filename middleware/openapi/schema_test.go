@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"mime/multipart"
+	"net"
 	"reflect"
 	"strconv"
 	"strings"
@@ -354,6 +355,9 @@ type validateStructure struct {
 	Needed  []string          `json:"needed,omitempty" validate:"dive,required"`
 	Hash    []byte            `json:"hash" validate:"required,len=32"`
 	Blob    []byte            `json:"blob" validate:"min=1,max=16"`
+	Blobs   [][]byte          `json:"blobs" validate:"dive,min=1,max=16"`
+	BlobMap map[string][]byte `json:"blob_map" validate:"dive,eq=3"`
+	Nicks   []*string         `json:"nicks" validate:"dive,omitempty,min=3"`
 	Age     int               `json:"age,string" validate:"gte=18,lte=120"`
 	Price   float64           `json:"price" openapi:"example:19.99,enum:0.3|1.1" validate:"min=0.7"`
 }
@@ -375,14 +379,18 @@ func Test_SchemaOf_ValidateStructure(t *testing.T) {
 		"nick":    rfM{"type": "string", "maxLength": int64(9)},
 		"pointer": rfM{"type": "string", "minLength": int64(3)},
 		// A quoted number is compared as a number, not a length; 32 bytes are 44 base64 characters.
-		"age":    str,
-		"hash":   rfM{"type": "string", "format": "byte", "minLength": int64(44), "maxLength": int64(44)},
-		"blob":   rfM{"type": "string", "format": "byte", "minLength": int64(4), "maxLength": int64(24)},
-		"status": rfM{"type": "string", "enum": []any{"in progress", "done"}},
-		"price":  rfM{"type": "number", "minimum": 0.7, "example": 19.99, "enum": []any{0.3, 1.1}},
+		"age":  str,
+		"hash": rfM{"type": "string", "format": "byte", "minLength": int64(44), "maxLength": int64(44)},
+		"blob": rfM{"type": "string", "format": "byte", "minLength": int64(4), "maxLength": int64(24)},
+		// Rules after dive treat a []byte or pointer element as the same rules treat such a field.
+		"blobs":    rfM{"type": "array", "items": rfM{"type": "string", "format": "byte", "minLength": int64(4), "maxLength": int64(24)}},
+		"blob_map": rfM{"type": "object", "additionalProperties": rfM{"type": "string", "format": "byte"}},
+		"nicks":    rfM{"type": "array", "items": rfM{"type": "string", "minLength": int64(3)}},
+		"status":   rfM{"type": "string", "enum": []any{"in progress", "done"}},
+		"price":    rfM{"type": "number", "minimum": 0.7, "example": 19.99, "enum": []any{0.3, 1.1}},
 	}, requireProps(t, schema))
 	// Required after dive is about the elements, so needed stays optional.
-	require.Equal(t, []string{"scores", "extra", "status", "tags", "levels", "roles", "hash", "blob", "age", "price"}, requireRequired(t, schema))
+	require.Equal(t, []string{"scores", "extra", "status", "tags", "levels", "roles", "hash", "blob", "blobs", "blob_map", "nicks", "age", "price"}, requireRequired(t, schema))
 }
 
 func Test_splitRuleParams(t *testing.T) {
@@ -919,12 +927,14 @@ type validated struct {
 	People   []string `json:"people" validate:"unique=Name"`
 	Raw      []byte   `json:"raw" validate:"eq=3"`
 	RawNE    []byte   `json:"raw_ne" validate:"ne=3"`
+	RawOneOf []byte   `json:"raw_oneof" validate:"oneof=foo bar"`
 	Level    int      `json:"level" validate:"eq=3"`
 	NotZero  int      `json:"not_zero" validate:"ne=0"`
 	Port     int      `json:"port" validate:"port"`
 	OptPort  int      `json:"opt_port,omitempty" validate:"omitempty,port"`
 	Quoted   int      `json:"quoted,string" validate:"eq=4"`
 	QuotedNE int      `json:"quoted_ne,string" validate:"ne=4"`
+	QuotedIn int      `json:"quoted_in,string" validate:"oneof=1 2"`
 	Flag     bool     `json:"flag" validate:"eq=true"`
 }
 
@@ -956,8 +966,10 @@ func Test_OpenAPI_MoreValidateRules(t *testing.T) {
 		// A quoted number is compared as a number.
 		"quoted":    str,
 		"quoted_ne": str,
+		"quoted_in": str,
 		"raw":       rfM{"type": "string", "format": "byte"},
 		"raw_ne":    rfM{"type": "string", "format": "byte"},
+		"raw_oneof": rfM{"type": "string", "format": "byte"},
 	}, requireProps(t, SchemaOf(validated{})))
 }
 
@@ -1071,20 +1083,50 @@ func Test_OpenAPI_TagValueCommaLimitation(t *testing.T) {
 	require.Equal(t, true, prop("flagged")["deprecated"])
 }
 
+// validateText is a byte slice that encoding/json writes through MarshalText as its plain text.
+type validateText []byte
+
+func (v validateText) MarshalText() ([]byte, error) { return v, nil }
+
+type validateTextModel struct {
+	Text  validateText   `json:"text" validate:"min=3"`
+	Texts []validateText `json:"texts" validate:"dive,min=3"`
+	IP    net.IP         `json:"ip" validate:"max=16"`
+	Eq    validateText   `json:"eq" validate:"eq=3"`
+	Ne    validateText   `json:"ne" validate:"ne=3"`
+	EqIn  []validateText `json:"eq_in" validate:"dive,eq=3,startswith=a"`
+}
+
+func Test_OpenAPI_ValidateRulesOnByteSlicesWrittenAsText(t *testing.T) {
+	t.Parallel()
+	// A byte slice with a text form is a plain string, so its bounds are not base64 lengths.
+	require.Equal(t, map[string]any{
+		"text":  rfM{"type": "string", "minLength": int64(3)},
+		"texts": rfM{"type": "array", "items": rfM{"type": "string", "minLength": int64(3)}},
+		"ip":    rfM{"type": "string", "maxLength": int64(16)},
+		// The validator compares a byte slice's length for eq and ne, so its text gets no enum or pattern.
+		"eq":    rfM{"type": "string"},
+		"ne":    rfM{"type": "string"},
+		"eq_in": rfM{"type": "array", "items": rfM{"type": "string"}},
+	}, requireProps(t, SchemaOf(validateTextModel{})))
+}
+
 type validateEdgeModel struct {
-	Any   any      `json:"any" validate:"min=1"`
-	Data  []byte   `json:"data" validate:"gt=3,lt=10"`
-	Text  string   `json:"text,string" validate:"max=5"`
-	Tags  []string `json:"tags" validate:"eq=1"`
-	Ratio float64  `json:"ratio" validate:"gt=1,min=abc,max=NaN"`
-	Count int      `json:"count" validate:"gt=abc,alpha"`
-	Flag  bool     `json:"flag" validate:"min=1"`
+	Any     any      `json:"any" validate:"min=1"`
+	AnyDive any      `json:"any_dive" validate:"dive,min=1"`
+	Data    []byte   `json:"data" validate:"gt=3,lt=10"`
+	Text    string   `json:"text,string" validate:"max=5"`
+	Tags    []string `json:"tags" validate:"eq=1"`
+	Ratio   float64  `json:"ratio" validate:"gt=1,min=abc,max=NaN"`
+	Count   int      `json:"count" validate:"gt=abc,alpha"`
+	Flag    bool     `json:"flag" validate:"min=1"`
 }
 
 func Test_OpenAPI_ValidateRulesSkipWhatDoesNotApply(t *testing.T) {
 	t.Parallel()
 	props := requireProps(t, SchemaOf(validateEdgeModel{}))
 	require.NotContains(t, props["any"], "minLength", "a value without a type takes no bound")
+	require.Equal(t, rfM{}, props["any_dive"], "dive into a value without a type constrains nothing")
 	data := requireMap(t, props["data"])
 	require.EqualValues(t, 8, data["minLength"], "gt=3 bytes is at least 4 bytes, 8 base64 characters")
 	require.EqualValues(t, 12, data["maxLength"], "lt=10 bytes is at most 9 bytes, 12 base64 characters")

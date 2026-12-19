@@ -698,13 +698,10 @@ func applyValidateTag(field *reflect.StructField, schema map[string]any) bool {
 		return false
 	}
 
-	rules := validateTarget{
-		schema:  schema,
-		top:     true,
-		bytes:   isByteSlice(field.Type),
-		numeric: quotedNumber(field),
-		pointer: field.Type.Kind() == reflect.Pointer,
-	}
+	rules := newValidateTarget(schema, field.Type)
+	rules.top = true
+	// Only a JSON body quotes the number; a parameter schema keeps its numeric type.
+	rules.numeric = quotedNumber(field) && schema[schemaKeyType] == schemaTypeString
 	required := false
 	inKeys := false
 	for rule := range utils.SplitTrimSeq(tag, ',') {
@@ -739,14 +736,36 @@ func applyValidateTag(field *reflect.StructField, schema map[string]any) bool {
 // validateTarget is the schema a run of validate rules constrains.
 type validateTarget struct {
 	schema map[string]any
-	// bytes: []byte field; numeric: quoted number; pointer: pointer field.
-	bytes, numeric, pointer bool
-	omitted                 bool
-	top                     bool
+	// typ is the Go type of the value the schema describes.
+	typ reflect.Type
+	// bytes: byte slice value; base64: one written as base64; numeric: quoted number; pointer: pointer value.
+	bytes, base64, numeric, pointer bool
+	omitted                         bool
+	top                             bool
 }
 
+// newValidateTarget is the target for a value of type typ described by schema.
+func newValidateTarget(schema map[string]any, typ reflect.Type) validateTarget {
+	return validateTarget{
+		schema:  schema,
+		typ:     typ,
+		bytes:   isByteSlice(typ),
+		base64:  isByteSlice(typ) && !marshalsItself(derefType(typ)),
+		pointer: typ.Kind() == reflect.Pointer,
+	}
+}
+
+// dive is the target for the elements of a list or the values of a map, which the rules after
+// "dive" constrain as they would a field of the element type.
 func (t validateTarget) dive() validateTarget {
 	next := validateTarget{}
+	if t.typ != nil {
+		switch typ := derefType(t.typ); typ.Kind() {
+		case reflect.Slice, reflect.Array, reflect.Map:
+			next = newValidateTarget(nil, typ.Elem())
+		default:
+		}
+	}
 	for _, keyword := range [...]string{"items", schemaKeyAdditional} {
 		child, ok := t.schema[keyword].(map[string]any)
 		if !ok {
@@ -789,6 +808,9 @@ func (t *validateTarget) apply(key, value string) {
 		t.bound(value, lowerBound)
 		t.bound(value, upperBound)
 	case ruleOneOf:
+		if !t.comparedAsJSON() {
+			return
+		}
 		values := splitRuleParams(value)
 		enum := make([]any, len(values))
 		for i, v := range values {
@@ -831,9 +853,15 @@ func (t *validateTarget) apply(key, value string) {
 	}
 }
 
+// comparedAsJSON reports whether the validator compares the value the schema describes: it compares a byte slice by
+// its length, whatever text it is written as, and a json:",string" number as a number, not the quoted text.
+func (t *validateTarget) comparedAsJSON() bool {
+	return !t.bytes && !t.numeric
+}
+
 // pattern adds a regular expression to a string, unless it has one: a schema holds a single pattern.
 func (t *validateTarget) pattern(expression string) {
-	if t.schema[schemaKeyType] != schemaTypeString || t.bytes || t.numeric {
+	if t.schema[schemaKeyType] != schemaTypeString || !t.comparedAsJSON() {
 		return
 	}
 	if _, has := t.schema["pattern"]; !has {
@@ -844,7 +872,7 @@ func (t *validateTarget) pattern(expression string) {
 // single is the one-value enum a scalar must equal, or nil for a schema that is not a scalar
 // or whose JSON string form is not compared as a string ([]byte length or json:",string" values).
 func (t *validateTarget) single(value string) []any {
-	if t.bytes || t.numeric {
+	if !t.comparedAsJSON() {
 		return nil
 	}
 	switch t.schema[schemaKeyType] {
@@ -871,7 +899,7 @@ func (t *validateTarget) equal(value string) {
 func (t *validateTarget) bound(value string, side boundSide) {
 	switch {
 	case t.numeric:
-	case t.bytes:
+	case t.base64:
 		if n, ok := byteCount(value, 0); ok {
 			setBound(t.schema, strconv.FormatInt(encodedLength(n), 10), side)
 		}
@@ -883,7 +911,7 @@ func (t *validateTarget) bound(value string, side boundSide) {
 func (t *validateTarget) exclusiveBound(value string, side boundSide) {
 	switch {
 	case t.numeric:
-	case t.bytes:
+	case t.base64:
 		step := int64(-1)
 		if side == lowerBound {
 			step = 1
