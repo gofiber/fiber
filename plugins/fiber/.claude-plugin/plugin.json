@@ -1,6 +1,6 @@
 {
   "name": "fiber",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Build web services with Fiber v3, the Express inspired Go web framework: apps and routing, middleware, the request context and binding, and migrating from v2.",
   "author": {
     "name": "Fiber contributors",
