@@ -7,7 +7,7 @@ description: Create and structure a Fiber v3 app and its routes. Use when writin
 
 Fiber v3 is imported as `github.com/gofiber/fiber/v3` and requires Go 1.26 or later. Handlers take `fiber.Ctx`, an interface, not `*fiber.Ctx` as in v2.
 
-Docs in this repository: `docs/api/app.md`, `docs/api/fiber.md`, `docs/guide/routing.md`, `docs/guide/grouping.md`. Online: [docs.gofiber.io](https://docs.gofiber.io/).
+Fiber v3 docs: [App API](https://docs.gofiber.io/api/app/), [Fiber API](https://docs.gofiber.io/api/fiber/), [Routing](https://docs.gofiber.io/guide/routing/), and [Grouping](https://docs.gofiber.io/guide/grouping/).
 
 ## Minimal app
 
