@@ -7,7 +7,7 @@ description: Read requests and write responses with the Fiber v3 context, and bi
 
 `fiber.Ctx` is an interface in v3. Request helpers are defined on `fiber.Req` and response helpers on `fiber.Res`, and both are reachable on `c`. Where `Req` and `Res` both define a method, such as `Get`, `Body`, `ContentType` or `ContentLength`, `c` resolves to the request side; use `c.Res().Get(...)` and similar for the response.
 
-Docs in this repository: `docs/api/ctx.md`, `docs/api/bind.md`, `docs/guide/context.md`, `docs/guide/validation.md`, `docs/api/redirect.md`.
+Fiber v3 docs: [Context API](https://docs.gofiber.io/api/ctx/), [Binding](https://docs.gofiber.io/api/bind/), [Context guide](https://docs.gofiber.io/guide/go-context/), [Validation](https://docs.gofiber.io/guide/validation/), and [Redirects](https://docs.gofiber.io/api/redirect/).
 
 ## Zero allocation: don't keep context values
 
