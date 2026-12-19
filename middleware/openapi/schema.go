@@ -698,13 +698,9 @@ func applyValidateTag(field *reflect.StructField, schema map[string]any) bool {
 		return false
 	}
 
-	rules := validateTarget{
-		schema:  schema,
-		top:     true,
-		bytes:   isByteSlice(field.Type),
-		numeric: quotedNumber(field),
-		pointer: field.Type.Kind() == reflect.Pointer,
-	}
+	rules := newValidateTarget(schema, field.Type)
+	rules.top = true
+	rules.numeric = quotedNumber(field)
 	required := false
 	inKeys := false
 	for rule := range utils.SplitTrimSeq(tag, ',') {
@@ -739,14 +735,35 @@ func applyValidateTag(field *reflect.StructField, schema map[string]any) bool {
 // validateTarget is the schema a run of validate rules constrains.
 type validateTarget struct {
 	schema map[string]any
-	// bytes: []byte field; numeric: quoted number; pointer: pointer field.
+	// typ is the Go type of the value the schema describes.
+	typ reflect.Type
+	// bytes: []byte value; numeric: quoted number; pointer: pointer value.
 	bytes, numeric, pointer bool
 	omitted                 bool
 	top                     bool
 }
 
+// newValidateTarget is the target for a value of type typ described by schema.
+func newValidateTarget(schema map[string]any, typ reflect.Type) validateTarget {
+	return validateTarget{
+		schema:  schema,
+		typ:     typ,
+		bytes:   isByteSlice(typ),
+		pointer: typ.Kind() == reflect.Pointer,
+	}
+}
+
+// dive is the target for the elements of a list or the values of a map, which the rules after
+// "dive" constrain as they would a field of the element type.
 func (t validateTarget) dive() validateTarget {
 	next := validateTarget{}
+	if t.typ != nil {
+		switch typ := derefType(t.typ); typ.Kind() {
+		case reflect.Slice, reflect.Array, reflect.Map:
+			next = newValidateTarget(nil, typ.Elem())
+		default:
+		}
+	}
 	for _, keyword := range [...]string{"items", schemaKeyAdditional} {
 		child, ok := t.schema[keyword].(map[string]any)
 		if !ok {
@@ -789,6 +806,10 @@ func (t *validateTarget) apply(key, value string) {
 		t.bound(value, lowerBound)
 		t.bound(value, upperBound)
 	case ruleOneOf:
+		// A []byte or json:",string" value is not compared by its JSON string.
+		if t.bytes || t.numeric {
+			return
+		}
 		values := splitRuleParams(value)
 		enum := make([]any, len(values))
 		for i, v := range values {
