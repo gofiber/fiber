@@ -238,6 +238,9 @@ func (app *App) mount(prefix string, subApp *App) Router {
 // It's very useful to split up a large API as many independent routers and
 // compose them as a single service using Mount.
 func (grp *Group) mount(prefix string, subApp *App) Router {
+	if subApp == grp.app {
+		panic("fiber: an app cannot be mounted onto itself")
+	}
 	groupPath := getGroupPath(grp.Prefix, prefix)
 	groupPath = utils.TrimRight(groupPath, '/')
 	if groupPath == "" {

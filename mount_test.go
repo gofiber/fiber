@@ -1673,3 +1673,11 @@ func Test_Mount_ConcurrentFirstStartsSettleTheConstraints(t *testing.T) {
 	}
 	apptest.Expect(t, parent, "/api/7", StatusOK)
 }
+
+func Test_Group_Mount_SelfPanics(t *testing.T) {
+	t.Parallel()
+	app := New()
+	require.PanicsWithValue(t, "fiber: an app cannot be mounted onto itself", func() {
+		app.Group("/api").Use("/sub", app)
+	})
+}
