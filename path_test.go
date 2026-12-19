@@ -1650,3 +1650,32 @@ func Test_RouteParser_TrailingBackslash(t *testing.T) {
 	t.Parallel()
 	require.NotPanics(t, func() { parseRoute(`/:id\`, nil) })
 }
+
+func Test_RoutePatternMatch_Bugfixes(t *testing.T) {
+	t.Parallel()
+	t.Run("literal pattern with failing constraint returns false", func(t *testing.T) {
+		t.Parallel()
+		require.False(t, RoutePatternMatch("/users/:id<int>", "/users/:id<int>"))
+		require.False(t, RoutePatternMatch("/users/:id<minLen(50)>", "/users/:id<minLen(50)>"))
+		require.False(t, RoutePatternMatch("/users/:id<int>", "/users/:ID<INT>"))
+	})
+
+	t.Run("reversed constraint parens do not panic", func(t *testing.T) {
+		t.Parallel()
+		require.NotPanics(t, func() {
+			RoutePatternMatch("/123", "/:id<foo)(>")
+			app := New()
+			app.Get("/:id<)(>", func(c Ctx) error { return c.SendStatus(StatusOK) })
+		})
+	})
+
+	t.Run("exceeding maxParams panics with parameter limit message", func(t *testing.T) {
+		t.Parallel()
+		pat := strings.Repeat("/:a", maxParams+1)
+		p := strings.Repeat("/1", maxParams+1)
+		require.PanicsWithValue(t,
+			fmt.Sprintf("Route '%s' has %d parameters, which exceeds the maximum of %d", pat, maxParams+1, maxParams),
+			func() { RoutePatternMatch(p, pat) },
+		)
+	})
+}

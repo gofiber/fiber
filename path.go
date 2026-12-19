@@ -255,6 +255,11 @@ func RoutePatternMatch(path, pattern string, cfg ...Config) bool {
 		parser.applyStrictRouting()
 	}
 
+	if len(parser.params) > maxParams {
+		panic(fmt.Sprintf("Route '%s' has %d parameters, which exceeds the maximum of %d",
+			pattern, len(parser.params), maxParams))
+	}
+
 	// '*' wildcard matches any path; the star flag keeps an escaped "/\*" literal.
 	if (patternClean == "/" && detectionPath == "/") || patternPretty == "/*" {
 		return true
@@ -262,9 +267,7 @@ func RoutePatternMatch(path, pattern string, cfg ...Config) bool {
 
 	// Does this route have parameters
 	if len(parser.params) > 0 {
-		if match := parser.getMatch(detectionPath, path, &ctxParams, false); match {
-			return true
-		}
+		return parser.getMatch(detectionPath, path, &ctxParams, false)
 	}
 	// Check for a simple match
 	return patternClean == detectionPath
@@ -1227,7 +1230,7 @@ func (parser *routeParser) analyseParameterPart(pattern string, parseConstraints
 				var rawName string
 				var data []string
 
-				if start != -1 && end != -1 {
+				if start != -1 && end > start {
 					rawName = c[:start]
 					data = []string{c[start+1 : end]}
 				} else {
