@@ -42,14 +42,14 @@ func serveTools(t *testing.T, stateless bool) *mcp.ClientSession {
 		return c.Next()
 	})
 	srv := New(Config{Name: "greet-server", Version: "1.2.3", Stateless: stateless})
-	Tool(srv, "greet", "Greets someone", func(c fiber.Ctx, in greetIn) (greetOut, error) {
+	Tool(srv, "greet", "Greets someone", func(_ context.Context, c fiber.Ctx, in greetIn) (greetOut, error) {
 		user, ok := c.Locals("user").(string)
 		if !ok {
 			return greetOut{}, errors.New("no user in the request")
 		}
 		return greetOut{Greeting: "hi " + in.Name + " from " + user}, nil
 	})
-	Tool(srv, "fail", "Always fails", func(fiber.Ctx, struct{}) (struct{}, error) {
+	Tool(srv, "fail", "Always fails", func(context.Context, fiber.Ctx, struct{}) (struct{}, error) {
 		return struct{}{}, errors.New("boom")
 	})
 	app.Use(srv.Handler())
@@ -101,26 +101,40 @@ func Test_Server_Tools(t *testing.T) {
 	}
 }
 
-func Test_New_Defaults(t *testing.T) {
+func Test_New_Identity(t *testing.T) {
 	t.Parallel()
-	server := New()
-	Tool(server, "ping", "", func(fiber.Ctx, struct{}) (struct{}, error) { return struct{}{}, nil })
-	app := fiber.New()
-	app.Use(server.Handler())
-	ts := httptest.NewServer(adaptor.FiberApp(app))
-	t.Cleanup(ts.Close)
-	client := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1.0.0"}, nil)
-	session, err := client.Connect(context.Background(), &mcp.StreamableClientTransport{Endpoint: ts.URL}, nil)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, session.Close()) })
-	require.Equal(t, ConfigDefault.Name, session.InitializeResult().ServerInfo.Name)
-	require.Equal(t, fiber.Version, session.InitializeResult().ServerInfo.Version)
+	for _, tc := range []struct {
+		name     string
+		wantName string
+		wantVer  string
+		config   Config
+	}{
+		{name: "default config", wantName: ConfigDefault.Name, wantVer: ConfigDefault.Version},
+		{name: "empty identity", config: Config{Stateless: true}, wantName: ConfigDefault.Name, wantVer: ConfigDefault.Version},
+		{name: "explicit identity", wantName: "named", wantVer: "1.2.3", config: Config{Name: "named", Version: "1.2.3"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			server := New(tc.config)
+			Tool(server, "ping", "", func(context.Context, fiber.Ctx, struct{}) (struct{}, error) { return struct{}{}, nil })
+			app := fiber.New()
+			app.Use(server.Handler())
+			ts := httptest.NewServer(adaptor.FiberApp(app))
+			t.Cleanup(ts.Close)
+			client := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1.0.0"}, nil)
+			session, err := client.Connect(context.Background(), &mcp.StreamableClientTransport{Endpoint: ts.URL}, nil)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, session.Close()) })
+			require.Equal(t, tc.wantName, session.InitializeResult().ServerInfo.Name)
+			require.Equal(t, tc.wantVer, session.InitializeResult().ServerInfo.Version)
+		})
+	}
 }
 
 func Test_New_JSONResponse(t *testing.T) {
 	t.Parallel()
 	server := New(Config{Stateless: true, JSONResponse: true})
-	Tool(server, "ping", "", func(fiber.Ctx, struct{}) (struct{}, error) { return struct{}{}, nil })
+	Tool(server, "ping", "", func(context.Context, fiber.Ctx, struct{}) (struct{}, error) { return struct{}{}, nil })
 	app := fiber.New()
 	app.Use(server.Handler())
 	req := httptest.NewRequest(fiber.MethodPost, "/", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
@@ -137,11 +151,8 @@ func Test_RequestIndex_WaitsForCalls(t *testing.T) {
 	app := fiber.New()
 	c := app.AcquireCtx(&fasthttp.RequestCtx{})
 	defer app.ReleaseCtx(c)
-	ctx := context.WithValue(context.Background(), ctxKey{}, c)
 	header := http.Header{}
-
-	require.Nil(t, index.begin(context.Background(), header), "begin indexed a request without a Fiber context")
-	entry := index.begin(ctx, header)
+	entry := index.begin(c, header)
 	_, ok := index.take(nil)
 	require.False(t, ok, "take answered a nil header")
 
@@ -202,8 +213,70 @@ func callTool(b *testing.B, app *fiber.App) {
 // toolCallApp serves one tool on a stateless server that answers with JSON.
 func toolCallApp() *fiber.App {
 	server := New(Config{Stateless: true, JSONResponse: true})
-	Tool(server, "ping", "", func(fiber.Ctx, struct{}) (struct{}, error) { return struct{}{}, nil })
+	Tool(server, "ping", "", func(context.Context, fiber.Ctx, struct{}) (struct{}, error) { return struct{}{}, nil })
 	app := fiber.New()
 	app.Use(server.Handler())
 	return app
+}
+
+// Test_Tool_Cancel checks that the SDK cancels the context of a tool when the client cancels the call.
+func Test_Tool_Cancel(t *testing.T) {
+	t.Parallel()
+	started := make(chan struct{})
+	seen := make(chan error, 1)
+	server := New()
+	Tool(server, "wait", "Waits until canceled", func(ctx context.Context, _ fiber.Ctx, _ struct{}) (struct{}, error) {
+		close(started)
+		<-ctx.Done()
+		seen <- ctx.Err()
+		return struct{}{}, ctx.Err()
+	})
+	app := fiber.New()
+	app.Use(server.Handler())
+	ts := httptest.NewServer(adaptor.FiberApp(app))
+	t.Cleanup(ts.Close)
+	client := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1.0.0"}, nil)
+	session, err := client.Connect(context.Background(), &mcp.StreamableClientTransport{Endpoint: ts.URL}, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, session.Close()) })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		<-started
+		cancel()
+	}()
+	_, err = session.CallTool(ctx, &mcp.CallToolParams{Name: "wait"})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, context.Canceled, apptest.Recv(t, seen, time.Second, "the SDK did not cancel the tool's context"))
+}
+
+// Test_Handler_Streams keeps the context of a request whose stream the SDK goes on writing out
+// of the pool until the stream ends, and returns it to the pool then. A client's session opens
+// such a stream with a GET.
+func Test_Handler_Streams(t *testing.T) {
+	t.Parallel()
+	streamCtx := make(chan fiber.Ctx, 1)
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		if c.Method() == fiber.MethodGet {
+			select {
+			case streamCtx <- c:
+			default:
+			}
+		}
+		return c.Next()
+	})
+	server := New()
+	app.Use(server.Handler())
+	ts := httptest.NewServer(adaptor.FiberApp(app))
+	t.Cleanup(ts.Close)
+	client := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1.0.0"}, nil)
+	session, err := client.Connect(context.Background(), &mcp.StreamableClientTransport{Endpoint: ts.URL}, nil)
+	require.NoError(t, err)
+
+	c := apptest.Recv(t, streamCtx, time.Second, "the session opened no stream")
+	require.Eventually(t, c.IsAbandoned, time.Second, 5*time.Millisecond, "a context the SDK still streams was not kept from the pool")
+	require.NoError(t, session.Close())
+	require.Eventually(t, func() bool { return !c.IsAbandoned() }, time.Second, 5*time.Millisecond, "the context was not returned once the stream ended")
 }

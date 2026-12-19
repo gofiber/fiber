@@ -2335,7 +2335,7 @@ handler:
 ```go
 srv := mcp.New(mcp.Config{Name: "hello-server", Version: "1.0.0"})
 
-mcp.Tool(srv, "hello", "Greets someone", func(c fiber.Ctx, in helloIn) (helloOut, error) {
+mcp.Tool(srv, "hello", "Greets someone", func(_ context.Context, c fiber.Ctx, in helloIn) (helloOut, error) {
     return helloOut{Greeting: "Hello, " + in.Name + "!"}, nil
 })
 

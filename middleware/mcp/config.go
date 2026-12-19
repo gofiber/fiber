@@ -45,5 +45,12 @@ func configDefault(config ...Config) Config {
 	if len(config) < 1 {
 		return ConfigDefault
 	}
-	return config[0]
+	cfg := config[0]
+	if cfg.Name == "" {
+		cfg.Name = ConfigDefault.Name
+	}
+	if cfg.Version == "" {
+		cfg.Version = ConfigDefault.Version
+	}
+	return cfg
 }

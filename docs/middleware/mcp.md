@@ -17,11 +17,11 @@ func New(config ...Config) *Server
 
 func Tool[In, Out any](s *Server, name, description string, h ToolHandler[In, Out])
 
-type ToolHandler[In, Out any] func(c fiber.Ctx, in In) (Out, error)
+type ToolHandler[In, Out any] func(ctx context.Context, c fiber.Ctx, in In) (Out, error)
 
 func (s *Server) Handler() fiber.Handler
 
-func (s *Server) MCP() *mcp.Server
+func (s *Server) MCP() *gomcp.Server
 ```
 
 `Tool` is a package-level function rather than a method because Go 1.26 cannot declare type parameters on a method.
@@ -50,7 +50,7 @@ type helloOut struct {
 
 srv := mcp.New(mcp.Config{Name: "hello-server", Version: "1.0.0"})
 
-mcp.Tool(srv, "hello", "Greets someone", func(c fiber.Ctx, in helloIn) (helloOut, error) {
+mcp.Tool(srv, "hello", "Greets someone", func(_ context.Context, c fiber.Ctx, in helloIn) (helloOut, error) {
     return helloOut{Greeting: "Hello, " + in.Name + "!"}, nil
 })
 
@@ -70,12 +70,25 @@ app.Use(func(c fiber.Ctx) error {
     return c.Next()
 })
 
-mcp.Tool(srv, "whoami", "Names the caller", func(c fiber.Ctx, in struct{}) (helloOut, error) {
+mcp.Tool(srv, "whoami", "Names the caller", func(_ context.Context, c fiber.Ctx, in struct{}) (helloOut, error) {
     return helloOut{Greeting: c.Locals("user").(string)}, nil
 })
 ```
 
 The context is valid only while that request is answered: do not keep it past the return of the tool.
+
+The first parameter of a tool is the context of the call. The SDK cancels it when the client cancels the call, so a long tool returns from it rather than running on:
+
+```go
+mcp.Tool(srv, "slow", "Does slow work", func(ctx context.Context, c fiber.Ctx, in struct{}) (helloOut, error) {
+    select {
+    case <-ctx.Done():
+        return helloOut{}, ctx.Err()
+    case <-time.After(10 * time.Second):
+        return helloOut{Greeting: "done"}, nil
+    }
+})
+```
 
 ### Stateless server
 
@@ -89,8 +102,12 @@ A stateless server keeps no session, so each request stands on its own and any i
 
 `MCP` returns the SDK's server, for registering what `Tool` does not wrap: a resource, a prompt, a notification handler or a hook.
 
+The SDK's types are not re-exported, so import the SDK's package for them; `mcp` is this middleware's package:
+
 ```go
-srv.MCP().AddResource(&mcp.Resource{URI: "file://hello", Name: "hello"}, handler)
+import gomcp "github.com/modelcontextprotocol/go-sdk/mcp"
+
+srv.MCP().AddResource(&gomcp.Resource{URI: "file://hello", Name: "hello"}, handler)
 ```
 
 See the SDK's documentation for those.
