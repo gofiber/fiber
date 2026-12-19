@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"mime/multipart"
+	"net"
 	"reflect"
 	"strconv"
 	"strings"
@@ -1082,20 +1083,43 @@ func Test_OpenAPI_TagValueCommaLimitation(t *testing.T) {
 	require.Equal(t, true, prop("flagged")["deprecated"])
 }
 
+// validateText is a byte slice that encoding/json writes through MarshalText as its plain text.
+type validateText []byte
+
+func (v validateText) MarshalText() ([]byte, error) { return v, nil }
+
+type validateTextModel struct {
+	Text  validateText   `json:"text" validate:"min=3"`
+	Texts []validateText `json:"texts" validate:"dive,min=3"`
+	IP    net.IP         `json:"ip" validate:"max=16"`
+}
+
+func Test_OpenAPI_ValidateRulesOnByteSlicesWrittenAsText(t *testing.T) {
+	t.Parallel()
+	// A byte slice with a text form is a plain string, so its bounds are not base64 lengths.
+	require.Equal(t, map[string]any{
+		"text":  rfM{"type": "string", "minLength": int64(3)},
+		"texts": rfM{"type": "array", "items": rfM{"type": "string", "minLength": int64(3)}},
+		"ip":    rfM{"type": "string", "maxLength": int64(16)},
+	}, requireProps(t, SchemaOf(validateTextModel{})))
+}
+
 type validateEdgeModel struct {
-	Any   any      `json:"any" validate:"min=1"`
-	Data  []byte   `json:"data" validate:"gt=3,lt=10"`
-	Text  string   `json:"text,string" validate:"max=5"`
-	Tags  []string `json:"tags" validate:"eq=1"`
-	Ratio float64  `json:"ratio" validate:"gt=1,min=abc,max=NaN"`
-	Count int      `json:"count" validate:"gt=abc,alpha"`
-	Flag  bool     `json:"flag" validate:"min=1"`
+	Any     any      `json:"any" validate:"min=1"`
+	AnyDive any      `json:"any_dive" validate:"dive,min=1"`
+	Data    []byte   `json:"data" validate:"gt=3,lt=10"`
+	Text    string   `json:"text,string" validate:"max=5"`
+	Tags    []string `json:"tags" validate:"eq=1"`
+	Ratio   float64  `json:"ratio" validate:"gt=1,min=abc,max=NaN"`
+	Count   int      `json:"count" validate:"gt=abc,alpha"`
+	Flag    bool     `json:"flag" validate:"min=1"`
 }
 
 func Test_OpenAPI_ValidateRulesSkipWhatDoesNotApply(t *testing.T) {
 	t.Parallel()
 	props := requireProps(t, SchemaOf(validateEdgeModel{}))
 	require.NotContains(t, props["any"], "minLength", "a value without a type takes no bound")
+	require.Equal(t, rfM{}, props["any_dive"], "dive into a value without a type constrains nothing")
 	data := requireMap(t, props["data"])
 	require.EqualValues(t, 8, data["minLength"], "gt=3 bytes is at least 4 bytes, 8 base64 characters")
 	require.EqualValues(t, 12, data["maxLength"], "lt=10 bytes is at most 9 bytes, 12 base64 characters")

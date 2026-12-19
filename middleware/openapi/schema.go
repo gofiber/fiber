@@ -700,7 +700,8 @@ func applyValidateTag(field *reflect.StructField, schema map[string]any) bool {
 
 	rules := newValidateTarget(schema, field.Type)
 	rules.top = true
-	rules.numeric = quotedNumber(field)
+	// Only a JSON body quotes the number; a parameter schema keeps its numeric type.
+	rules.numeric = quotedNumber(field) && schema[schemaKeyType] == schemaTypeString
 	required := false
 	inKeys := false
 	for rule := range utils.SplitTrimSeq(tag, ',') {
@@ -806,8 +807,7 @@ func (t *validateTarget) apply(key, value string) {
 		t.bound(value, lowerBound)
 		t.bound(value, upperBound)
 	case ruleOneOf:
-		// A []byte or json:",string" value is not compared by its JSON string.
-		if t.bytes || t.numeric {
+		if !t.comparedAsJSON() {
 			return
 		}
 		values := splitRuleParams(value)
@@ -852,9 +852,15 @@ func (t *validateTarget) apply(key, value string) {
 	}
 }
 
+// comparedAsJSON reports whether the validator compares the value the schema describes: it compares a []byte by its
+// length in bytes, not its base64 text, and a json:",string" number as a number, not the quoted text.
+func (t *validateTarget) comparedAsJSON() bool {
+	return !t.bytes && !t.numeric
+}
+
 // pattern adds a regular expression to a string, unless it has one: a schema holds a single pattern.
 func (t *validateTarget) pattern(expression string) {
-	if t.schema[schemaKeyType] != schemaTypeString || t.bytes || t.numeric {
+	if t.schema[schemaKeyType] != schemaTypeString || !t.comparedAsJSON() {
 		return
 	}
 	if _, has := t.schema["pattern"]; !has {
@@ -865,7 +871,7 @@ func (t *validateTarget) pattern(expression string) {
 // single is the one-value enum a scalar must equal, or nil for a schema that is not a scalar
 // or whose JSON string form is not compared as a string ([]byte length or json:",string" values).
 func (t *validateTarget) single(value string) []any {
-	if t.bytes || t.numeric {
+	if !t.comparedAsJSON() {
 		return nil
 	}
 	switch t.schema[schemaKeyType] {
@@ -961,9 +967,10 @@ func holdsFileHeaders(t reflect.Type) bool {
 	return t == fileHeaderType
 }
 
+// isByteSlice reports whether t is written as base64: a byte slice that does not marshal itself, as net.IP does.
 func isByteSlice(t reflect.Type) bool {
 	t = derefType(t)
-	return t.Kind() == reflect.Slice && t.Elem().Kind() == reflect.Uint8
+	return t.Kind() == reflect.Slice && t.Elem().Kind() == reflect.Uint8 && !marshalsItself(t)
 }
 
 func quotedNumber(field *reflect.StructField) bool {
