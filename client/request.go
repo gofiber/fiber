@@ -1185,11 +1185,17 @@ func ReleaseFile(f *File) {
 // complex128 or bool. Arrays or slices are inserted sequentially with the
 // same key. Other types are ignored, and so is a field tagged "-".
 func SetValWithStruct(p WithStruct, tagName string, v any) {
+	if v == nil {
+		return
+	}
 	valueOfV := reflect.ValueOf(v)
-	typeOfV := reflect.TypeOf(v)
+	typeOfV := valueOfV.Type()
 
 	// The value should be a struct or a pointer to a struct.
 	if typeOfV.Kind() == reflect.Pointer && typeOfV.Elem().Kind() == reflect.Struct {
+		if valueOfV.IsNil() {
+			return
+		}
 		valueOfV = valueOfV.Elem()
 		typeOfV = typeOfV.Elem()
 	} else if typeOfV.Kind() != reflect.Struct {
