@@ -327,3 +327,11 @@ func (c *Context) handTo(ctx *fasthttp.RequestCtx, r *http.Request) {
 func setContext(ctx context.Context, r *http.Request) {
 	*r = *r.WithContext(ctx)
 }
+
+// VisitLocals calls visit with each user value of the request as the handler found it (see Context), the values
+// its request context answers with first, for code that hands them on to work the handler does past its return.
+func (c *Context) VisitLocals(visit func(key, value any)) {
+	for i := range c.locals {
+		visit(c.locals[i].key, c.locals[i].value)
+	}
+}

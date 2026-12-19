@@ -2342,11 +2342,14 @@ mcp.Tool(srv, "hello", "Greets someone", func(_ context.Context, c fiber.Ctx, in
 app.All("/mcp", srv.Handler())
 ```
 
-The JSON field tags of `In` are the tool's input schema and those of `Out` its output schema. `Tool` is a package-level
-function rather than a method because Go 1.26 cannot declare type parameters on a method. `Server.MCP` returns the
-SDK's server for registering a resource, a prompt, a notification handler or a hook. The handler does not authenticate
-requests: register it behind the middleware that does, as `basicauth` or `keyauth`. A stateless server
-(`Stateless: true`) keeps no session, so any instance of the app can answer any request.
+The JSON field tags of `In` are the tool's input schema and those of `Out` its output schema. A tool gets a `fiber.Ctx`
+of its call's own, which holds the method, path, headers, IP and Locals of the request that carried the call, and a
+tool that panics is answered with a failed tool result. `Tool` is a package-level function rather than a method because
+Go 1.26 cannot declare type parameters on a method. `Server.MCP` returns the SDK's server for registering a resource, a
+prompt, a notification handler or a hook. The handler does not authenticate requests: register the middleware that does,
+as `basicauth` or `keyauth`, before the MCP route. A server with sessions closes one that received no request for
+`SessionTimeout`, five minutes unless set. A stateless server (`Stateless: true`) keeps no session, so any instance of
+the app can answer any request.
 
 ### Monitor
 
