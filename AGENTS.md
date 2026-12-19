@@ -15,7 +15,7 @@
 - Keep all protocol behavior RFC-compliant (e.g., HTTP/1.1 requirements) and document any intentional deviations.
 - Protect hot paths from regressions: profile changes.
 - Apply secure-by-default choices (validation, timeouts, sanitization) and ensure new code hardens attack surfaces.
-- When a public API, middleware behavior, or migration step changes, update the affected skills under `plugins/fiber/skills/` in the same change and run `python3 .github/scripts/validate-skills.py` (requires PyYAML).
+- When a public API, middleware behavior, or migration step changes, update the affected skills under `plugins/fiber/skills/` in the same change. When shipping skill or plugin updates, bump `version` in both `plugins/fiber/.claude-plugin/plugin.json` and `plugins/fiber/.codex-plugin/plugin.json` to the same value, then run `python3 .github/scripts/validate-skills.py` (requires PyYAML).
 
 ### Linter pitfalls (run `make lint` before every push)
 
