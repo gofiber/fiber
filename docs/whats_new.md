@@ -54,6 +54,7 @@ The changes in Fiber `v3` fall into these areas:
   - [IPFilter](#ipfilter)
   - [KeyAuth](#keyauth)
   - [Logger](#logger)
+  - [MCP](#mcp)
   - [Monitor](#monitor)
   - [OpenAPI [Beta]](#openapi)
   - [Proxy](#proxy)
@@ -2323,6 +2324,29 @@ With `limiter.SlidingWindow`, `Retry-After` now says when the refused client's n
 :::note
 Deprecated fields `Duration`, `Store`, and `Key` have been removed in v3. Use `Expiration`, `Storage`, and `KeyGenerator` instead.
 :::
+
+### MCP
+
+Fiber now includes an [MCP middleware](./middleware/mcp.md) that exposes a Fiber app's tools to a Model Context
+Protocol (MCP) client, such as an AI assistant, over the Streamable HTTP transport. The protocol and the transport are
+the official Go SDK's; the middleware mounts the SDK's HTTP handler in the app and gives a tool the shape of a Fiber
+handler:
+
+```go
+srv := mcp.New(mcp.Config{Name: "hello-server", Version: "1.0.0"})
+
+mcp.Tool(srv, "hello", "Greets someone", func(_ context.Context, c fiber.Ctx, in helloIn) (helloOut, error) {
+    return helloOut{Greeting: "Hello, " + in.Name + "!"}, nil
+})
+
+app.All("/mcp", srv.Handler())
+```
+
+The JSON field tags of `In` are the tool's input schema and those of `Out` its output schema. `Tool` is a package-level
+function rather than a method because Go 1.26 cannot declare type parameters on a method. `Server.MCP` returns the
+SDK's server for registering a resource, a prompt, a notification handler or a hook. The handler does not authenticate
+requests: register it behind the middleware that does, as `basicauth` or `keyauth`. A stateless server
+(`Stateless: true`) keeps no session, so any instance of the app can answer any request.
 
 ### Monitor
 
