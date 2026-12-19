@@ -715,26 +715,27 @@ func buildFieldInfo(t reflect.Type, aliasTag string) fieldInfo {
 
 	for i := 0; i < t.NumField(); i++ {
 		f := t.Field(i)
-		if !isExported(&f) {
-			continue
-		}
 		fieldType := unwrapType(f.Type)
-		name := fieldName(&f, aliasTag)
-
 		if f.Anonymous && fieldType.Kind() == reflect.Struct {
+			name := fieldName(&f, aliasTag)
 			info.embedded[name] = fieldType
 			info.collectPromoted(fieldType, aliasTag, 1, map[reflect.Type]struct{}{t: {}})
 			continue
 		}
+		if !isExported(&f) {
+			continue
+		}
+		name := fieldName(&f, aliasTag)
 
 		info.fields[name] = fieldType
 		if fieldType.Kind() == reflect.Struct {
 			for j := 0; j < fieldType.NumField(); j++ {
 				sf := fieldType.Field(j)
-				if !isExported(&sf) {
+				sfType := unwrapType(sf.Type)
+				if !isExported(&sf) && (!sf.Anonymous || sfType.Kind() != reflect.Struct) {
 					continue
 				}
-				info.nestedKinds[unwrapType(sf.Type).Kind()] = struct{}{}
+				info.nestedKinds[sfType.Kind()] = struct{}{}
 			}
 		}
 	}
@@ -789,16 +790,15 @@ func (info *fieldInfo) collectPromoted(t reflect.Type, aliasTag string, depth in
 
 	for i := 0; i < t.NumField(); i++ {
 		f := t.Field(i)
-		if !isExported(&f) {
-			continue
-		}
 		fieldType := unwrapType(f.Type)
-		name := fieldName(&f, aliasTag)
-
 		if f.Anonymous && fieldType.Kind() == reflect.Struct {
 			info.collectPromoted(fieldType, aliasTag, depth+1, visited)
 			continue
 		}
+		if !isExported(&f) {
+			continue
+		}
+		name := fieldName(&f, aliasTag)
 
 		switch existing, ok := info.promoted[name]; {
 		case !ok || existing.depth > depth:

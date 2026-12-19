@@ -25,9 +25,26 @@ type benchUser struct {
 
 // Test_PairSources_Bind pins that every binder that reads name/value pairs
 // fills a struct from them, and splits a comma separated value into a slice
-// when splitting is on.
+// when splitting is on, including fields promoted through unexported embedded
+// structs.
 func Test_PairSources_Bind(t *testing.T) {
 	t.Parallel()
+	type promotedFilter struct {
+		Note string   `cookie:"note" form:"note" header:"Note" query:"note" respHeader:"note"`
+		Tags []string `cookie:"tags" form:"tags" header:"Tags" query:"tags" respHeader:"tags"`
+		IDs  []int    `cookie:"ids" form:"ids" header:"Ids" query:"ids" respHeader:"ids"`
+	}
+	type nestedSlices struct {
+		Items []string `cookie:"items" form:"items" header:"Items" query:"items" respHeader:"items"`
+	}
+	type promotedRequest struct {
+		promotedFilter
+	}
+	type promotedWithNestedSlices struct {
+		promotedFilter
+		Nested nestedSlices `cookie:"nested" form:"nested" header:"Nested" query:"nested" respHeader:"nested"`
+	}
+
 	for _, src := range pairSources {
 		t.Run(src.name, func(t *testing.T) {
 			t.Parallel()
@@ -35,6 +52,15 @@ func Test_PairSources_Bind(t *testing.T) {
 			require.NoError(t, src.bind(t, "name=john&names=john,doe&age=42&posts=post1,post2,post3", true, &user))
 			posts := []string{"post1", "post2", "post3"}
 			require.Equal(t, pairUser{Name: "john", Names: []string{"john", "doe"}, Posts: posts, Age: 42}, user)
+
+			wantFilter := promotedFilter{Note: "a,b", Tags: []string{"go", "fiber"}, IDs: []int{1, 2}}
+			var promoted promotedRequest
+			require.NoError(t, src.bind(t, "note=a,b&tags=go,fiber&ids=1,2", true, &promoted))
+			require.Equal(t, wantFilter, promoted.promotedFilter)
+
+			var withNested promotedWithNestedSlices
+			require.NoError(t, src.bind(t, "note=a,b&tags=go,fiber&ids=1,2", true, &withNested))
+			require.Equal(t, wantFilter, withNested.promotedFilter)
 		})
 	}
 }
