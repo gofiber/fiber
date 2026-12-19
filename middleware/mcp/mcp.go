@@ -55,32 +55,52 @@ type Server struct {
 // the request that opened the session rather than of the request carrying the call, so the
 // context cannot carry it; the SDK hands the tool that request's header, which is this key.
 type requestIndex struct {
-	m  map[uintptr]fiber.Ctx
+	m  map[uintptr]*requestEntry
 	mu sync.Mutex
 }
 
-func (i *requestIndex) put(h http.Header, c fiber.Ctx) {
-	id := reflect.ValueOf(h).Pointer()
-	i.mu.Lock()
-	i.m[id] = c
-	i.mu.Unlock()
+// requestEntry is a request's Fiber context and the number of tool calls the SDK is running on it.
+// A requestEntry is never copied after its first use.
+type requestEntry struct {
+	ctx   fiber.Ctx
+	calls sync.WaitGroup
 }
 
-func (i *requestIndex) get(h http.Header) (fiber.Ctx, bool) {
+// begin indexes the request's Fiber context, when the request carries one, and returns its entry.
+func (i *requestIndex) begin(ctx context.Context, h http.Header) *requestEntry {
+	c, ok := ctx.Value(ctxKey{}).(fiber.Ctx)
+	if !ok {
+		return nil
+	}
+	e := &requestEntry{ctx: c}
+	i.mu.Lock()
+	i.m[reflect.ValueOf(h).Pointer()] = e
+	i.mu.Unlock()
+	return e
+}
+
+// take returns the entry of the request whose header is h and counts a call on it.
+func (i *requestIndex) take(h http.Header) (*requestEntry, bool) {
 	if h == nil {
 		return nil, false
 	}
 	i.mu.Lock()
-	c, ok := i.m[reflect.ValueOf(h).Pointer()]
+	e, ok := i.m[reflect.ValueOf(h).Pointer()]
+	if ok {
+		e.calls.Add(1)
+	}
 	i.mu.Unlock()
-	return c, ok
+	return e, ok
 }
 
-func (i *requestIndex) remove(h http.Header) {
-	id := reflect.ValueOf(h).Pointer()
+// end stops answering h and waits for the calls taken on its entry. fasthttp reuses a request once
+// its handler returns, and a tool the SDK goes on calling, after the request's context is canceled,
+// must not read it past that, as it would read another request's.
+func (i *requestIndex) end(h http.Header, e *requestEntry) {
 	i.mu.Lock()
-	delete(i.m, id)
+	delete(i.m, reflect.ValueOf(h).Pointer())
 	i.mu.Unlock()
+	e.calls.Wait()
 }
 
 // New creates a new MCP server.
@@ -91,7 +111,7 @@ func New(config ...Config) *Server {
 			Name:    cfg.Name,
 			Version: cfg.Version,
 		}, nil),
-		requests: requestIndex{m: map[uintptr]fiber.Ctx{}},
+		requests: requestIndex{m: map[uintptr]*requestEntry{}},
 	}
 	transport := gomcp.NewStreamableHTTPHandler(
 		func(*http.Request) *gomcp.Server { return s.server },
@@ -101,10 +121,8 @@ func New(config ...Config) *Server {
 		},
 	)
 	adapted := adaptor.HTTPHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		c, ok := r.Context().Value(ctxKey{}).(fiber.Ctx)
-		if ok {
-			s.requests.put(r.Header, c)
-			defer s.requests.remove(r.Header)
+		if e := s.requests.begin(r.Context(), r.Header); e != nil {
+			defer s.requests.end(r.Header, e)
 		}
 		ctx := r.Context()
 		deadline, hasDeadline := ctx.Deadline()
@@ -158,12 +176,13 @@ func Tool[In, Out any](s *Server, name, description string, h ToolHandler[In, Ou
 		Name:        name,
 		Description: description,
 	}, func(_ context.Context, req *gomcp.CallToolRequest, in In) (*gomcp.CallToolResult, Out, error) {
-		c, ok := s.requests.get(req.GetExtra().Header)
+		e, ok := s.requests.take(req.GetExtra().Header)
 		if !ok {
 			var zero Out
 			return nil, zero, ErrNoContext
 		}
-		out, err := h(c, in)
+		defer e.calls.Done()
+		out, err := h(e.ctx, in)
 		if err != nil {
 			var zero Out
 			return nil, zero, err

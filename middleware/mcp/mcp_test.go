@@ -4,16 +4,19 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/gofiber/fiber/v3/middleware/adaptor"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/require"
+	"github.com/valyala/fasthttp"
 )
 
 type greetIn struct {
@@ -126,4 +129,81 @@ func Test_New_JSONResponse(t *testing.T) {
 	resp := apptest.Expect(t, app, req, fiber.StatusOK)
 	require.Equal(t, fiber.MIMEApplicationJSON, resp.Header.Get(fiber.HeaderContentType))
 	require.Contains(t, apptest.Body(t, resp), "ping")
+}
+
+func Test_RequestIndex_WaitsForCalls(t *testing.T) {
+	t.Parallel()
+	index := requestIndex{m: map[uintptr]*requestEntry{}}
+	app := fiber.New()
+	c := app.AcquireCtx(&fasthttp.RequestCtx{})
+	defer app.ReleaseCtx(c)
+	ctx := context.WithValue(context.Background(), ctxKey{}, c)
+	header := http.Header{}
+
+	require.Nil(t, index.begin(context.Background(), header), "begin indexed a request without a Fiber context")
+	entry := index.begin(ctx, header)
+	_, ok := index.take(nil)
+	require.False(t, ok, "take answered a nil header")
+
+	first, ok := index.take(header)
+	require.True(t, ok)
+	second, ok := index.take(header)
+	require.True(t, ok)
+	first.calls.Done()
+
+	ended := make(chan struct{})
+	go func() {
+		index.end(header, entry)
+		close(ended)
+	}()
+	select {
+	case <-ended:
+		t.Fatal("end returned while a call taken on the entry is still running")
+	case <-time.After(50 * time.Millisecond):
+	}
+	second.calls.Done()
+	apptest.Recv(t, ended, time.Second, "end did not return once every call taken on the entry returned")
+
+	_, ok = index.take(header)
+	require.False(t, ok, "take answered a header whose request ended")
+}
+
+func Benchmark_MCP_ToolCall(b *testing.B) {
+	app := toolCallApp()
+	b.ReportAllocs()
+	for b.Loop() {
+		callTool(b, app)
+	}
+}
+
+func Benchmark_MCP_ToolCall_Parallel(b *testing.B) {
+	app := toolCallApp()
+	b.ReportAllocs()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			callTool(b, app)
+		}
+	})
+}
+
+// callTool sends through app a request that calls its tool and reads the answer. The request is
+// built per call, since its body can be read once.
+func callTool(b *testing.B, app *fiber.App) {
+	b.Helper()
+	req := httptest.NewRequest(fiber.MethodPost, "/", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ping","arguments":{}}}`))
+	req.Header.Set(fiber.HeaderContentType, fiber.MIMEApplicationJSON)
+	req.Header.Set(fiber.HeaderAccept, fiber.MIMEApplicationJSON+", "+fiber.MIMETextEventStream)
+	resp, err := app.Test(req)
+	require.NoError(b, err)
+	require.Equal(b, fiber.StatusOK, resp.StatusCode)
+	require.Contains(b, apptest.Body(b, resp), `"result"`)
+}
+
+// toolCallApp serves one tool on a stateless server that answers with JSON.
+func toolCallApp() *fiber.App {
+	server := New(Config{Stateless: true, JSONResponse: true})
+	Tool(server, "ping", "", func(fiber.Ctx, struct{}) (struct{}, error) { return struct{}{}, nil })
+	app := fiber.New()
+	app.Use(server.Handler())
+	return app
 }

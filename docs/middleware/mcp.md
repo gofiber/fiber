@@ -122,7 +122,9 @@ Any middleware that authenticates a request works, as `keyauth` or a session mid
 
 ```go
 var ConfigDefault = Config{
-    Name:    "fiber-mcp",
-    Version: fiber.Version,
+    Name:         "fiber-mcp",
+    Version:      fiber.Version,
+    Stateless:    false,
+    JSONResponse: false,
 }
 ```
