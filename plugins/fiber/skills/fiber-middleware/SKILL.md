@@ -5,7 +5,7 @@ description: Add and write middleware for Fiber v3. Use when registering middlew
 
 # Fiber middleware
 
-Built-in middleware lives under `github.com/gofiber/fiber/v3/middleware/<name>`, for example `github.com/gofiber/fiber/v3/middleware/logger`. Each package documents its options in `docs/middleware/<name>.md` in this repository and on [docs.gofiber.io](https://docs.gofiber.io/).
+Built-in middleware lives under `github.com/gofiber/fiber/v3/middleware/<name>`, for example `github.com/gofiber/fiber/v3/middleware/logger`. Find each package's options in the [Fiber v3 middleware docs](https://docs.gofiber.io/middleware/), for example [Logger](https://docs.gofiber.io/middleware/logger/).
 
 ## How middleware runs
 
