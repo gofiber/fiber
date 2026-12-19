@@ -1928,10 +1928,11 @@ skips only a nil pointer. A `[]byte` gets base64 character counts, a number
 quoted with `json:",string"` gets no bounds, and a rule the schema cannot
 express is ignored. Neither of those two gets an `enum` from `oneof`, `eq` or
 `ne`, since the validator compares the bytes or the number and not its JSON
-text; a byte slice that marshals itself, such as `net.IP`, counts as a string,
-and in a parameter `json:",string"` changes nothing. Rules after `dive` treat an
-element as they would a field of its type, so a `[]byte` element gets base64
-counts and `omitempty` keeps every rule on a pointer element.
+text. A byte slice that marshals itself, such as `net.IP`, gets plain string
+counts and no `enum` either, and in a parameter `json:",string"` changes
+nothing. Rules after `dive` treat an element as they would a field of its type,
+so a `[]byte` element gets base64 counts and `omitempty` keeps every rule on a
+pointer element.
 
 ### Describing the struct itself
 

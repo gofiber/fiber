@@ -738,10 +738,10 @@ type validateTarget struct {
 	schema map[string]any
 	// typ is the Go type of the value the schema describes.
 	typ reflect.Type
-	// bytes: []byte value; numeric: quoted number; pointer: pointer value.
-	bytes, numeric, pointer bool
-	omitted                 bool
-	top                     bool
+	// bytes: byte slice value; base64: one written as base64; numeric: quoted number; pointer: pointer value.
+	bytes, base64, numeric, pointer bool
+	omitted                         bool
+	top                             bool
 }
 
 // newValidateTarget is the target for a value of type typ described by schema.
@@ -750,6 +750,7 @@ func newValidateTarget(schema map[string]any, typ reflect.Type) validateTarget {
 		schema:  schema,
 		typ:     typ,
 		bytes:   isByteSlice(typ),
+		base64:  isByteSlice(typ) && !marshalsItself(derefType(typ)),
 		pointer: typ.Kind() == reflect.Pointer,
 	}
 }
@@ -852,8 +853,8 @@ func (t *validateTarget) apply(key, value string) {
 	}
 }
 
-// comparedAsJSON reports whether the validator compares the value the schema describes: it compares a []byte by its
-// length in bytes, not its base64 text, and a json:",string" number as a number, not the quoted text.
+// comparedAsJSON reports whether the validator compares the value the schema describes: it compares a byte slice by
+// its length, whatever text it is written as, and a json:",string" number as a number, not the quoted text.
 func (t *validateTarget) comparedAsJSON() bool {
 	return !t.bytes && !t.numeric
 }
@@ -898,7 +899,7 @@ func (t *validateTarget) equal(value string) {
 func (t *validateTarget) bound(value string, side boundSide) {
 	switch {
 	case t.numeric:
-	case t.bytes:
+	case t.base64:
 		if n, ok := byteCount(value, 0); ok {
 			setBound(t.schema, strconv.FormatInt(encodedLength(n), 10), side)
 		}
@@ -910,7 +911,7 @@ func (t *validateTarget) bound(value string, side boundSide) {
 func (t *validateTarget) exclusiveBound(value string, side boundSide) {
 	switch {
 	case t.numeric:
-	case t.bytes:
+	case t.base64:
 		step := int64(-1)
 		if side == lowerBound {
 			step = 1
@@ -967,10 +968,9 @@ func holdsFileHeaders(t reflect.Type) bool {
 	return t == fileHeaderType
 }
 
-// isByteSlice reports whether t is written as base64: a byte slice that does not marshal itself, as net.IP does.
 func isByteSlice(t reflect.Type) bool {
 	t = derefType(t)
-	return t.Kind() == reflect.Slice && t.Elem().Kind() == reflect.Uint8 && !marshalsItself(t)
+	return t.Kind() == reflect.Slice && t.Elem().Kind() == reflect.Uint8
 }
 
 func quotedNumber(field *reflect.StructField) bool {
