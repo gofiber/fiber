@@ -3907,6 +3907,12 @@ func Test_App_serverErrorHandler_RawRequestStatus(t *testing.T) {
 			name: "Transfer-Encoding on HTTP/1.0", raw: "POST / HTTP/1.0\r\nX-Internal: secret\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
 			status: StatusBadRequest, body: utils.StatusMessage(StatusBadRequest),
 		},
+		// An ErrorHandler that answers with the error's text has none of it to send either.
+		{
+			name:   "header line without a colon, custom error handler",
+			config: Config{ErrorHandler: func(c Ctx, err error) error { return c.SendString(err.Error()) }},
+			raw:    post + "X-Internal: secret\r\nbroken\r\n\r\n", status: StatusBadRequest, body: utils.StatusMessage(StatusBadRequest),
+		},
 
 		// With SecureErrorLogMessage fasthttp reports every transfer-encoding fault with the same error, which hides
 		// the coding: those requests stay 400.
