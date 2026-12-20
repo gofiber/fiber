@@ -2353,8 +2353,9 @@ One mount serves a client of protocol revision `2026-07-28` or later, which keep
 revision, which opens one; `Transport.Stateless` turns the sessions off. A session that received no request for
 `Transport.SessionTimeout`, five minutes unless set, is closed. The handler does not authenticate requests: register the
 middleware that does, as `basicauth` or `keyauth`, before the MCP route, and name who a request is from with
-`Config.SessionOwner` to keep a session to the one who opened it. A request a browser sent for a page of another
-origin is refused unless the origin is one of `Config.AllowedOrigins`.
+`Config.SessionOwner` to keep a session to the one who opened it. A request a browser sent for a page is served when
+the page is of the host the request was sent to, under whatever scheme, or of one of `Config.AllowedOrigins`, and
+refused otherwise.
 
 ### Monitor
 

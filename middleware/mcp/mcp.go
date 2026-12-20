@@ -36,6 +36,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"github.com/gofiber/utils/v2"
 	gomcp "github.com/modelcontextprotocol/go-sdk/mcp"
@@ -870,11 +871,23 @@ func (e *requestEntry) release(c fiber.CustomCtx, cc *callCtx) {
 // tell: a value that holds a NaN does not equal itself, and two maps or two values that hold a slice cannot be
 // compared at all.
 func isLent(current, lent any) bool {
-	return identical(reflect.ValueOf(current), reflect.ValueOf(lent))
+	return identical(placed(current), placed(lent))
+}
+
+// placed returns a copy of v at an address of its own, so that a function it is or holds, in a field or an
+// element, has an address to be read at (see closure).
+func placed(v any) reflect.Value {
+	value := reflect.ValueOf(v)
+	if !value.IsValid() {
+		return value
+	}
+	at := reflect.New(value.Type()).Elem()
+	at.Set(value)
+	return at
 }
 
 // identical reports whether a and b are one value or copies of one: of one type, and referring to the same pointer,
-// map, channel, function or slice, or holding identical fields or elements, where a NaN is identical to a NaN.
+// map, channel, closure or slice, or holding identical fields or elements, where a NaN is identical to a NaN.
 func identical(a, b reflect.Value) bool {
 	if !a.IsValid() || !b.IsValid() {
 		return a.IsValid() == b.IsValid() // a nil interface value, which is identical to another
@@ -883,12 +896,14 @@ func identical(a, b reflect.Value) bool {
 		return false
 	}
 	switch a.Kind() {
-	case reflect.Pointer, reflect.Map, reflect.Chan, reflect.Func, reflect.UnsafePointer:
+	case reflect.Pointer, reflect.Map, reflect.Chan, reflect.UnsafePointer:
 		return a.UnsafePointer() == b.UnsafePointer()
+	case reflect.Func:
+		return closure(a) == closure(b)
 	case reflect.Slice:
 		return a.UnsafePointer() == b.UnsafePointer() && a.Len() == b.Len() && a.Cap() == b.Cap()
 	case reflect.Interface:
-		return identical(a.Elem(), b.Elem())
+		return identical(held(a), held(b))
 	case reflect.Struct:
 		for i := range a.NumField() {
 			if !identical(a.Field(i), b.Field(i)) {
@@ -912,6 +927,28 @@ func identical(a, b reflect.Value) bool {
 		// A bool, an integer or a string, which reflect compares without their unexported fields being read out.
 		return a.Equal(b)
 	}
+}
+
+// closure returns what tells the function v from another: the closure it refers to, which is the word a function
+// value is, read at the address of v. reflect only tells the code of a function, which the closures of one function
+// share, so two of them that close over different values would count as one. A function with no address, which is
+// one in a value that an interface value in the Local holds, is told by its code.
+func closure(v reflect.Value) unsafe.Pointer {
+	if !v.CanAddr() {
+		return v.UnsafePointer()
+	}
+	return *(*unsafe.Pointer)(v.Addr().UnsafePointer()) // the word of a function value
+}
+
+// held returns the value the interface value v holds. A function it holds is returned at an address, for closure:
+// that of the second word of v, which is the function, as an interface value holds a function in it.
+func held(v reflect.Value) reflect.Value {
+	e := v.Elem()
+	if !e.IsValid() || e.Kind() != reflect.Func || !v.CanAddr() {
+		return e
+	}
+	words := (*[2]unsafe.Pointer)(v.Addr().UnsafePointer())          // the type and the data of an interface value
+	return reflect.NewAt(e.Type(), unsafe.Pointer(&words[1])).Elem() //nolint:gosec // the function the interface value holds
 }
 
 // sameFloat reports whether x and y are equal or both NaN.

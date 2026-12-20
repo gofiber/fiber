@@ -280,10 +280,14 @@ func Test_New_SessionTimeout(t *testing.T) {
 	app := fiber.New()
 	app.Use(srv.Handler())
 	_, client := serve(t, app)
+	// A client of the old protocol, which opens a session: one of the newest has none to close, and no ping.
 	transport := &mcp.StreamableClientTransport{Endpoint: endpoint, HTTPClient: client, DisableStandaloneSSE: true}
-	session, err := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1.0.0"}, nil).Connect(context.Background(), transport, nil)
+	options := &mcp.ClientSessionOptions{ProtocolVersion: oldProtocol}
+	session, err := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1.0.0"}, nil).Connect(context.Background(), transport, options)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = session.Close() }) //nolint:errcheck // the server closed the session, which the DELETE then finds gone
+	require.NotEmpty(t, session.ID())
+	require.NoError(t, session.Ping(context.Background(), nil), "the session does not answer a ping while it is open")
 	// Each ping is a request, which restarts the timeout: they come further apart than it.
 	require.Eventually(t, func() bool { return session.Ping(context.Background(), nil) != nil }, 5*time.Second, 100*time.Millisecond,
 		"an idle session was not closed")
@@ -1413,12 +1417,33 @@ type mixed struct {
 	set   bool
 }
 
+// closerFunc is a Local that closes, held as a function.
+type closerFunc func() error
+
+func (f closerFunc) Close() error { return f() }
+
+// closerOf returns a closerFunc that closes c. It is not inlined, so that what it returns for two closers are two
+// closures of one function, which share its code.
+//
+//go:noinline
+func closerOf(c *localCloser) closerFunc { return func() error { return c.Close() } }
+
+// funcHolder is a Local that closes, held by value, with a function in a field and one in an interface value.
+type funcHolder struct {
+	held   any
+	closer closerFunc
+}
+
+func (h funcHolder) Close() error { return h.closer() }
+
 // Test_IsLent tells the value a request lent a call, or a copy of it, from another value, whatever its type: by what
 // it refers to, where it refers to something, and by what it holds otherwise, a NaN being the NaN it was.
 func Test_IsLent(t *testing.T) {
 	t.Parallel()
 	one, other := new(localCloser), new(localCloser)
 	fn, ch, list := func() {}, make(chan int), []int{1, 2, 3}
+	closeOne := closerOf(one)
+	nested := funcHolder{held: closeOne, closer: closeOne} // whose functions have no address once an interface value holds it
 	nan := math.NaN()
 	held := mixed{value: one, text: "a", list: [2]float32{1, float32(nan)}, pair: complex(nan, 1), count: 1, set: true}
 	for _, tc := range []struct {
@@ -1434,6 +1459,13 @@ func Test_IsLent(t *testing.T) {
 		{name: "no value for none", current: nil, lent: nil, want: true},
 		{name: "the same function", current: fn, lent: fn, want: true},
 		{name: "another function", current: func() {}, lent: fn},
+		{name: "the same closure", current: closeOne, lent: closeOne, want: true},
+		{name: "another closure of the same function", current: closerOf(other), lent: closeOne},
+		{name: "a struct of the same closure", current: funcHolder{closer: closeOne}, lent: funcHolder{closer: closeOne}, want: true},
+		{name: "a struct of another closure of the same function", current: funcHolder{closer: closerOf(other)}, lent: funcHolder{closer: closeOne}},
+		{name: "a struct of an interface value of the same closure", current: funcHolder{held: closeOne}, lent: funcHolder{held: closeOne}, want: true},
+		{name: "a struct of an interface value of another closure", current: funcHolder{held: closerOf(other)}, lent: funcHolder{held: closeOne}},
+		{name: "a struct of a struct of the same closures", current: funcHolder{held: nested}, lent: funcHolder{held: nested}, want: true},
 		{name: "the same channel", current: ch, lent: ch, want: true},
 		{name: "another channel", current: make(chan int), lent: ch},
 		{name: "the same slice", current: list, lent: list, want: true},

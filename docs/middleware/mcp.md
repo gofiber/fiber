@@ -223,7 +223,7 @@ srv := mcp.New(mcp.Config{
 })
 ```
 
-The SDK's own bearer authentication, mounted with the [adaptor](./adaptor.md) middleware, ties a session to its user as well, and answers a request without a token as OAuth has a resource server do. Its `auth.ProtectedResourceMetadataHandler` serves the metadata a client finds the authorization server with, through `adaptor.HTTPHandler`:
+The SDK's own bearer authentication, mounted with the [adaptor](./adaptor.md) middleware, ties a session to its user as well, and answers a request without a token as OAuth has a resource server do. Its verifier is yours: it must refuse every token it does not know, with an error that is `auth.ErrInvalidToken`, or anyone with any token is let in. `auth.ProtectedResourceMetadataHandler` serves the metadata a client finds the authorization server with, which the answer to a request without a token points to. Register it before the authentication, as a client reads it without a token:
 
 ```go
 import (
@@ -231,14 +231,26 @@ import (
 
     "github.com/gofiber/fiber/v3/middleware/adaptor"
     "github.com/modelcontextprotocol/go-sdk/auth"
+    "github.com/modelcontextprotocol/go-sdk/oauthex"
 )
 
 verify := func(ctx context.Context, token string, r *http.Request) (*auth.TokenInfo, error) {
-    // Look the token up; UserID names the user a session is tied to.
-    return &auth.TokenInfo{UserID: "alice", Expiration: time.Now().Add(time.Hour)}, nil
+    // lookupToken is yours: it returns the user and the expiry of a token you issued.
+    user, expires, ok := lookupToken(ctx, token)
+    if !ok {
+        return nil, auth.ErrInvalidToken // any other token is refused with 401
+    }
+    return &auth.TokenInfo{UserID: user, Expiration: expires}, nil // UserID names the user a session is tied to
 }
 
-app.Use(adaptor.HTTPMiddleware(auth.RequireBearerToken(verify, nil)))
+const metadataURL = "https://api.example.com/.well-known/oauth-protected-resource"
+metadata := &oauthex.ProtectedResourceMetadata{
+    Resource:             "https://api.example.com/mcp",
+    AuthorizationServers: []string{"https://auth.example.com"},
+}
+app.All("/.well-known/oauth-protected-resource", adaptor.HTTPHandler(auth.ProtectedResourceMetadataHandler(metadata)))
+
+app.Use(adaptor.HTTPMiddleware(auth.RequireBearerToken(verify, &auth.RequireBearerTokenOptions{ResourceMetadataURL: metadataURL})))
 app.All("/mcp", srv.Handler())
 ```
 
@@ -246,7 +258,7 @@ Each session holds memory until it is deleted or times out, so on an endpoint op
 
 ### Requests from a browser
 
-A browser names the page a request is sent for in the `Origin` header. A page a user visits must not be able to drive a server the user's browser reaches, such as one on the user's machine or network, so the handler refuses with 403 a request whose `Origin` is not the host the request was sent to. A request without an `Origin`, as a client that is no browser sends it, is served. To serve the pages of another origin, list it:
+A browser names the page a request is sent for in the `Origin` header. A page a user visits must not be able to drive a server the user's browser reaches, such as one on the user's machine or network, so the handler refuses with 403 a request whose `Origin` is not the host the request was sent to. Only the host and the port are compared, not the scheme: a page loaded over HTTPS from that host may send a request the app receives over HTTP, as behind a proxy that ends the TLS. A request without an `Origin`, as a client that is no browser sends it, is served. To serve the pages of another origin, list it:
 
 ```go
 srv := mcp.New(mcp.Config{AllowedOrigins: []string{"https://app.example.com"}})
