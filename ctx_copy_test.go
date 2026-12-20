@@ -1,0 +1,272 @@
+package fiber
+
+import (
+	"context"
+	"crypto/tls"
+	"math"
+	"net"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	"github.com/valyala/fasthttp"
+
+	"github.com/gofiber/fiber/v3/internal/apptest"
+)
+
+// copyCloser is a Local that counts the times it was closed.
+type copyCloser struct{ closed atomic.Int32 }
+
+func (c *copyCloser) Close() error {
+	c.closed.Add(1)
+	return nil
+}
+
+// copyOf serves a request with a method, a target, a header and Locals to a handler that copies its context, and
+// returns the copy once the request was answered and another was served, which reuses the request's context.
+func copyOf(t *testing.T, app *App, during func(c Ctx)) *ContextCopy {
+	t.Helper()
+	copies := make(chan *ContextCopy, 1)
+	app.Use(func(c Ctx) error {
+		c.Locals("user", "alice")
+		c.SetContext(context.WithValue(c.Context(), copyKey{}, "trace"))
+		return c.Next()
+	})
+	app.Post("/items/:id", func(c Ctx) error {
+		if during != nil {
+			during(c)
+		}
+		copies <- CopyContext(c)
+		c.Locals("user", "changed since the copy")
+		return c.SendStatus(StatusAccepted)
+	})
+	app.Get("/other", func(c Ctx) error { return c.SendString("other") })
+	req := httptest.NewRequest(MethodPost, "/items/7?page=2", strings.NewReader("body"))
+	req.Header.Set("X-Custom", "value")
+	apptest.Expect(t, app, req, StatusAccepted)
+	apptest.Expect(t, app, "/other", StatusOK)
+	k := apptest.Recv(t, copies, time.Second, "the handler made no copy")
+	t.Cleanup(k.Release)
+	return k
+}
+
+// copyKey is the key of a value of the request's context.
+type copyKey struct{}
+
+// Test_CopyContext gives a context built of a copy what the request held when it was copied, once the request was
+// answered and its own context serves another: the method, the target, the headers, the Locals and the values of
+// its context. The body, the response and the params of the route are not copied.
+func Test_CopyContext(t *testing.T) {
+	t.Parallel()
+	app := New()
+	k := copyOf(t, app, nil)
+	c, done := k.Ctx()
+	defer done()
+
+	require.Same(t, app, c.App())
+	require.Equal(t, MethodPost, c.Method())
+	require.Equal(t, "/items/7", c.Path())
+	require.Equal(t, "/items/7?page=2", c.OriginalURL())
+	require.Equal(t, "2", c.Query("page"))
+	require.Equal(t, "value", c.Get("X-Custom"))
+	require.Equal(t, "example.com", c.Host())
+	require.Equal(t, "http", c.Scheme())
+	require.Equal(t, "alice", c.Locals("user"))
+	require.Equal(t, "trace", c.Context().Value(copyKey{}))
+	require.Empty(t, c.Body())
+	require.Empty(t, c.Params("id"))
+	require.Equal(t, StatusOK, c.Response().StatusCode())
+}
+
+// Test_CopyContext_Independent builds contexts that share nothing a handler writes: a Local, a context or a response
+// one of them sets is not another's, nor a later one's.
+func Test_CopyContext_Independent(t *testing.T) {
+	t.Parallel()
+	k := copyOf(t, New(), nil)
+	first, doneFirst := k.Ctx()
+	second, doneSecond := k.Ctx()
+	require.NotSame(t, first, second)
+
+	first.Locals("user", "bob")
+	first.Locals("own", 1)
+	first.SetContext(context.Background())
+	require.NoError(t, first.Status(StatusTeapot).SendString("written"))
+	require.Equal(t, "alice", second.Locals("user"))
+	require.Nil(t, second.Locals("own"))
+	require.Equal(t, "trace", second.Context().Value(copyKey{}))
+	require.Equal(t, StatusOK, second.Response().StatusCode())
+	doneFirst()
+	doneSecond()
+
+	for range 4 { // which are built on what the two gave back
+		c, done := k.Ctx()
+		require.Equal(t, "alice", c.Locals("user"))
+		require.Nil(t, c.Locals("own"))
+		require.Equal(t, "trace", c.Context().Value(copyKey{}))
+		require.Equal(t, StatusOK, c.Response().StatusCode())
+		require.Empty(t, c.Response().Body())
+		done()
+	}
+}
+
+// Test_CopyContext_Concurrent builds and gives back contexts of one copy on many goroutines at once.
+func Test_CopyContext_Concurrent(t *testing.T) {
+	t.Parallel()
+	k := copyOf(t, New(), nil)
+	var wg sync.WaitGroup
+	for i := range 32 {
+		wg.Go(func() {
+			c, done := k.Ctx()
+			defer done()
+			c.Locals("own", i)
+			if c.Locals("user") != "alice" || c.Locals("own") != i || c.Get("X-Custom") != "value" {
+				t.Errorf("context %d does not hold the copy and its own Local", i)
+			}
+		})
+	}
+	wg.Wait()
+}
+
+// Test_CopyContext_ClosesNothing closes neither a Local of the request nor one a handler stored on a context built
+// of the copy: the request closes its own as it ends, once, and what a handler stores is the handler's to close.
+func Test_CopyContext_ClosesNothing(t *testing.T) {
+	t.Parallel()
+	lent, stored := new(copyCloser), new(copyCloser)
+	k := copyOf(t, New(), func(c Ctx) { c.Locals("lent", lent) })
+	require.Equal(t, int32(1), lent.closed.Load(), "the request closes its Local as it ends")
+
+	c, done := k.Ctx()
+	require.Same(t, lent, c.Locals("lent"))
+	c.Locals("stored", stored)
+	c.Locals("lent", stored)
+	done()
+	require.Equal(t, int32(1), lent.closed.Load())
+	require.Zero(t, stored.closed.Load())
+
+	c, done = k.Ctx()
+	defer done()
+	require.Same(t, lent, c.Locals("lent"))
+	require.Nil(t, c.Locals("stored"))
+}
+
+// Test_CopyContext_ClosesNothing_OddKeys closes nothing either when a handler stored a Local under a key that cannot
+// be taken off again, one that does not equal itself or cannot be compared: what the context was built on is then
+// left to the garbage collector, which closes nothing, rather than reset.
+func Test_CopyContext_ClosesNothing_OddKeys(t *testing.T) {
+	t.Parallel()
+	for name, key := range map[string]any{"a key that does not equal itself": math.NaN(), "a key that cannot be compared": []int{1}} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			k := copyOf(t, New(), nil)
+			stored := new(copyCloser)
+			c, done := k.Ctx()
+			c.Locals(key, stored)
+			c.Locals("plain", stored)
+			require.NotPanics(t, done)
+			require.Zero(t, stored.closed.Load())
+
+			c, done = k.Ctx()
+			defer done()
+			require.Nil(t, c.Locals("plain"))
+		})
+	}
+}
+
+// copyTestConn is a connection with addresses and, as fasthttp tells a TLS connection, a TLS state.
+type copyTestConn struct {
+	net.Conn
+	state tls.ConnectionState
+}
+
+func (*copyTestConn) RemoteAddr() net.Addr {
+	return &net.TCPAddr{IP: net.IPv4(192, 0, 2, 7), Port: 4711}
+}
+
+func (*copyTestConn) LocalAddr() net.Addr { return &net.TCPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 443} }
+func (*copyTestConn) Handshake() error    { return nil }
+
+func (c *copyTestConn) ConnectionState() tls.ConnectionState { return c.state }
+
+// Test_CopyContext_Connection gives a context built of a copy the addresses and the TLS state of the request's
+// connection, and a connection that carries no bytes: what a handler reads of it is the end, and what it writes to
+// it is lost, where the request's would break the response.
+func Test_CopyContext_Connection(t *testing.T) {
+	t.Parallel()
+	app := New()
+	fctx := new(fasthttp.RequestCtx)
+	fctx.Init2(&copyTestConn{state: tls.ConnectionState{Version: tls.VersionTLS13, ServerName: "example.com"}}, nil, true)
+	fctx.Request.Header.SetMethod(MethodGet)
+	fctx.Request.SetRequestURI("/")
+	request := app.AcquireCtx(fctx)
+	k := CopyContext(request)
+	defer k.Release()
+	app.ReleaseCtx(request)
+
+	c, done := k.Ctx()
+	defer done()
+	require.Equal(t, "https", c.Scheme())
+	require.True(t, c.Secure())
+	require.Equal(t, "192.0.2.7", c.IP())
+	require.Equal(t, "192.0.2.7:4711", c.RequestCtx().RemoteAddr().String())
+	require.Equal(t, "192.0.2.1:443", c.RequestCtx().LocalAddr().String())
+	state := c.RequestCtx().TLSConnectionState()
+	require.NotNil(t, state)
+	require.Equal(t, uint16(tls.VersionTLS13), state.Version)
+	require.Equal(t, "example.com", state.ServerName)
+
+	conn := c.RequestCtx().Conn()
+	n, err := conn.Write([]byte("lost"))
+	require.NoError(t, err)
+	require.Equal(t, 4, n)
+	_, err = conn.Read(make([]byte, 1))
+	require.Error(t, err)
+	require.NoError(t, conn.SetDeadline(time.Time{}))
+	require.NoError(t, conn.SetReadDeadline(time.Time{}))
+	require.NoError(t, conn.SetWriteDeadline(time.Time{}))
+	handshaker, ok := conn.(interface{ Handshake() error })
+	require.True(t, ok)
+	require.NoError(t, handshaker.Handshake())
+	require.NoError(t, conn.Close())
+}
+
+// Test_CopyContext_Hijack does not build a later context on what one a handler hijacked was built on: a hijack
+// stays on a RequestCtx through its reset.
+func Test_CopyContext_Hijack(t *testing.T) {
+	t.Parallel()
+	k := copyOf(t, New(), nil)
+	for i := range 20 {
+		c, done := k.Ctx()
+		require.False(t, c.RequestCtx().Hijacked(), "context %d was built on a hijacked one", i)
+		c.RequestCtx().Hijack(func(net.Conn) {})
+		done()
+	}
+}
+
+func Benchmark_CopyContext(b *testing.B) {
+	app := New()
+	fctx := new(fasthttp.RequestCtx)
+	fctx.Request.Header.SetMethod(MethodPost)
+	fctx.Request.SetRequestURI("/items/7?page=2")
+	for i := range 8 {
+		fctx.Request.Header.Set("X-Header-"+strconv.Itoa(i), "value")
+	}
+	c := app.AcquireCtx(fctx)
+	defer app.ReleaseCtx(c)
+	c.Locals("user", "alice")
+
+	b.ReportAllocs()
+	for b.Loop() {
+		k := CopyContext(c)
+		cc, done := k.Ctx()
+		if cc.Locals("user") != "alice" {
+			b.Fatal("the context does not hold the copy")
+		}
+		done()
+		k.Release()
+	}
+}

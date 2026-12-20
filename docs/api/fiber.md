@@ -491,6 +491,34 @@ app.Get("/", func(c fiber.Ctx) error {
 })
 ```
 
+### CopyContext
+
+CopyContext copies what a request holds, for work that reads it once the request's handler returned or on another goroutine. A request's own `Ctx` is not to be read then: Fiber reuses it for the next request.
+
+The copy holds the method, the target, the headers, the addresses and the TLS state of the connection, the Locals and the context of `c.Context()`, as they were when it was made. `Ctx` builds a `fiber.Ctx` of its own of the copy and returns the function that gives it back; any number may be built of one copy, at once and on any goroutine. `Release` gives the copy back once every `Ctx` built of it was.
+
+```go title="Signature"
+func CopyContext(c Ctx) *ContextCopy
+
+func (k *ContextCopy) Ctx() (c Ctx, done func())
+func (k *ContextCopy) Release()
+```
+
+```go title="Example"
+app.Post("/report", func(c fiber.Ctx) error {
+    cp := fiber.CopyContext(c)
+    go func() {
+        defer cp.Release()
+        cc, done := cp.Ctx()
+        defer done()
+        log.Infof("building the report %s asked for from %s", cc.Locals("user"), cc.IP())
+    }()
+    return c.SendStatus(fiber.StatusAccepted)
+})
+```
+
+The body, the response and the params of the route are not copied, and a `Ctx` built of a copy is in no chain of handlers: `c.Next` is not for it. What a handler writes to it reaches no client: its response is its own, and its connection carries no bytes. The Locals are the values the request held, not copies of them, so one a middleware changes or releases as the request ends is seen changed. So is a string that was read of the request, as `c.Get` returns one, and stored in a Local without being copied, unless the app sets `Immutable`: copy it, as with `utils.CopyString`, before storing it. A value stored in a Local of such a `Ctx` is not closed when the `Ctx` is given back, as one of a request is when the request ends: close what you store.
+
 ### IsChild
 
 IsChild determines if the current process is a result of Prefork.
