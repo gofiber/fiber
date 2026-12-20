@@ -1092,6 +1092,7 @@ type validateTextModel struct {
 	Text  validateText   `json:"text" validate:"min=3"`
 	Texts []validateText `json:"texts" validate:"dive,min=3"`
 	IP    net.IP         `json:"ip" validate:"max=16"`
+	Gt    validateText   `json:"gt" validate:"gt=3"`
 	Eq    validateText   `json:"eq" validate:"eq=3"`
 	Ne    validateText   `json:"ne" validate:"ne=3"`
 	EqIn  []validateText `json:"eq_in" validate:"dive,eq=3,startswith=a"`
@@ -1099,11 +1100,12 @@ type validateTextModel struct {
 
 func Test_OpenAPI_ValidateRulesOnByteSlicesWrittenAsText(t *testing.T) {
 	t.Parallel()
-	// A byte slice with a text form is a plain string, so its bounds are not base64 lengths.
+	// The validator counts the bytes of a byte slice with a text form, so its text gets no length bounds.
 	require.Equal(t, map[string]any{
-		"text":  rfM{"type": "string", "minLength": int64(3)},
-		"texts": rfM{"type": "array", "items": rfM{"type": "string", "minLength": int64(3)}},
-		"ip":    rfM{"type": "string", "maxLength": int64(16)},
+		"text":  rfM{"type": "string"},
+		"texts": rfM{"type": "array", "items": rfM{"type": "string"}},
+		"ip":    rfM{"type": "string"},
+		"gt":    rfM{"type": "string"},
 		// The validator compares a byte slice's length for eq and ne, so its text gets no enum or pattern.
 		"eq":    rfM{"type": "string"},
 		"ne":    rfM{"type": "string"},

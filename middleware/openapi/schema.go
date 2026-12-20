@@ -903,6 +903,8 @@ func (t *validateTarget) bound(value string, side boundSide) {
 		if n, ok := byteCount(value, 0); ok {
 			setBound(t.schema, strconv.FormatInt(encodedLength(n), 10), side)
 		}
+	case t.bytes:
+		// The validator counts the bytes of a slice that marshals itself, its text can be any length.
 	default:
 		setBound(t.schema, value, side)
 	}
@@ -919,6 +921,7 @@ func (t *validateTarget) exclusiveBound(value string, side boundSide) {
 		if n, ok := byteCount(value, step); ok {
 			setBound(t.schema, strconv.FormatInt(encodedLength(n), 10), side)
 		}
+	case t.bytes:
 	default:
 		setExclusiveBound(t.schema, value, side)
 	}
