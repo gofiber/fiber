@@ -1129,9 +1129,10 @@ func promotedEmbed(field *reflect.StructField) bool {
 	return !field.IsExported() && field.Anonymous && field.Type.Kind() == reflect.Struct && field.Tag.Get(tagJSON) != "-"
 }
 
-// isParamOnlyField reports whether a struct field is bound only from a parameter, never from the body.
+// isParamOnlyField reports whether a struct field is never bound from the body: either bound only from a parameter,
+// or hidden with json:"-" and no other body tag.
 func isParamOnlyField(field *reflect.StructField) bool {
-	return field.Tag.Get(tagJSON) != "-" && !isBodyField(field)
+	return !isBodyField(field)
 }
 
 // paramOnlyTypes are the types whose decoded values have their parameter-only fields cleared, and, for each type

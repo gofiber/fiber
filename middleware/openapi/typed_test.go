@@ -1469,3 +1469,55 @@ func Test_OpenAPI_HiddenEmbedLeavesEveryParameterList(t *testing.T) {
 		require.Contains(t, params, "query:name", path)
 	}
 }
+
+type nestedHiddenAccount struct {
+	Name    string `json:"name" form:"name" xml:"Name"`
+	Alias   string `json:"-" form:"alias"`
+	IsAdmin bool   `json:"-"`
+}
+
+type nestedHiddenRequest struct {
+	Account nestedHiddenAccount `json:"account" form:"account" xml:"Account"`
+	IsAdmin bool                `json:"-"`
+}
+
+type recursiveHiddenNode struct {
+	Name    string               `json:"name" form:"name" xml:"Name"`
+	Next    *recursiveHiddenNode `json:"next" form:"next" xml:"Next"`
+	IsAdmin bool                 `json:"-"`
+}
+
+func Test_OpenAPI_NestedJSONDashFieldNotSetByBody(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	Typed(app, fiber.MethodPost, "/account", func(_ fiber.Ctx, req *nestedHiddenRequest) (*userResponse, error) {
+		return &userResponse{
+			Echo: fmt.Sprintf("%s|%s|%t|%t", req.Account.Name, req.Account.Alias, req.IsAdmin, req.Account.IsAdmin),
+		}, nil
+	})
+	Typed(app, fiber.MethodPost, "/recursive", func(_ fiber.Ctx, req *recursiveHiddenNode) (*userResponse, error) {
+		childAdmin := req.Next != nil && req.Next.IsAdmin
+		return &userResponse{Echo: fmt.Sprintf("%s|%t|%t", req.Name, req.IsAdmin, childAdmin)}, nil
+	})
+
+	cases := []struct {
+		name        string
+		path        string
+		contentType string
+		body        string
+		want        string
+	}{
+		{"json", "/account", fiber.MIMEApplicationJSON, `{"IsAdmin":true,"account":{"name":"alice","Alias":"a","IsAdmin":true}}`, `{"echo":"alice||false|false"}`},
+		{"form", "/account", fiber.MIMEApplicationForm, "IsAdmin=true&account.name=alice&account.alias=a&account.IsAdmin=true", `{"echo":"alice|a|false|false"}`},
+		{"xml", "/account", fiber.MIMEApplicationXML, `<nestedHiddenRequest><IsAdmin>true</IsAdmin><Account><Name>alice</Name><IsAdmin>true</IsAdmin></Account></nestedHiddenRequest>`, `{"echo":"alice||false|false"}`},
+		{"recursive-form", "/recursive", fiber.MIMEApplicationForm, "name=root&IsAdmin=true&next.name=child&next.IsAdmin=true", `{"echo":"root|false|false"}`},
+		{"recursive-xml", "/recursive", fiber.MIMEApplicationXML, `<recursiveHiddenNode><Name>root</Name><IsAdmin>true</IsAdmin><Next><Name>child</Name><IsAdmin>true</IsAdmin></Next></recursiveHiddenNode>`, `{"echo":"root|false|false"}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			res := apptest.Expect(t, app, strictPost(tc.path, tc.contentType, tc.body), fiber.StatusOK)
+			require.JSONEq(t, tc.want, apptest.Body(t, res))
+		})
+	}
+}
