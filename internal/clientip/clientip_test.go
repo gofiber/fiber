@@ -6,11 +6,11 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// uninstalled is what Of answers before anything installs a reader. Captured here
-// rather than inside the test because package initialization runs once however
-// many times the tests are run, and the first installation below is permanent.
-// Package fiber is not linked into this binary, so this is the only place that
-// answer is observable at all.
+// uninstalled is what Of answers before anything installs a reader. It is captured
+// at package level, not inside the test, because package initialization runs once
+// however many times the tests run, and the first installation below is permanent.
+// Package fiber is not linked into this binary, so this is the only place where
+// that answer can be observed.
 var uninstalled = Of("no reader installed yet")
 
 // Test_Reader covers the reader's contract in the order it depends on: what Of

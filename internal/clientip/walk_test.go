@@ -13,8 +13,8 @@ import (
 	"github.com/gofiber/fiber/v3/internal/iprange"
 )
 
-// Test_Walk pins the client address c.IP() reads in a trusted proxy's ProxyHeader, and where it came from: each
-// documented rule of the walk, with EnableIPValidation and without, and the peer it falls back to.
+// Test_Walk pins the client address c.IP() reads from a trusted proxy's ProxyHeader and the Source it reports, for each
+// documented rule of the walk, with and without EnableIPValidation, and for each kind of peer the walk falls back to.
 func Test_Walk(t *testing.T) {
 	t.Parallel()
 	var proxies iprange.Set
@@ -57,7 +57,7 @@ func Test_Walk(t *testing.T) {
 		{name: "a carriage return after the client's entry", trust: listed, peer: tcp, header: "203.0.113.9\r", want: "10.0.0.1", source: FellBack},
 		{name: "a zoned entry", trust: listed, peer: tcp, header: "fe80::1%eth0, 10.0.0.2", want: "10.0.0.2", source: FellBack},
 		{name: "an entry that is not an IP address is no trusted proxy's", trust: everyRange, peer: tcp, header: "10.9.9.9, unknown", want: "10.0.0.1", source: FellBack},
-		// The peer the walk falls back to answers as c.IP() reads it.
+		// A fallback to the peer gives its address as c.IP() reads it.
 		{name: "the socket's rightmost entry", transport: OnUnixSocket, header: "198.51.100.7, 203.0.113.66", want: "203.0.113.66", source: ClientEntry},
 		{name: "no entry from a Unix socket", transport: OnUnixSocket, header: " , ", want: "0.0.0.0", source: NoEntry},
 		{name: "falling back to a Unix socket", transport: OnUnixSocket, header: "unknown", want: "0.0.0.0", source: FellBack},
@@ -78,8 +78,8 @@ func Test_Walk(t *testing.T) {
 	}
 }
 
-// Test_FromPeer pins the client address of a request whose ProxyHeader is not read: the peer's own, as c.IP()
-// answers with it, for each way a peer can be connected.
+// Test_FromPeer pins the client address of a request whose ProxyHeader is not read, which is the peer's own address in
+// the form c.IP() returns, for each way a peer can be connected.
 func Test_FromPeer(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -104,15 +104,15 @@ func Test_FromPeer(t *testing.T) {
 	}
 }
 
-// walkChains is how many random chains Test_Walk_RandomChains walks for each of its trust settings: enough for every
-// kind of entry and separator at every position of chains up to five entries long.
+// walkChains is how many random chains Test_Walk_RandomChains walks for each of its trust settings: enough to put every
+// kind of entry and separator at every position of a chain of up to five entries.
 const walkChains = 20_000
 
-// Test_Walk_RandomChains holds Walk to the walk the reverse proxy guide describes, written here a second time with
-// netip and strings: from the right, over the trusted proxies, to the first other address, stopping at an entry that
-// is not an IP address. Its random chains mix trusted proxies, clients, entries that are not IP addresses and ones
-// that carry whitespace other than OWS (VT, FF, CR, LF), joined by commas with OWS and empty elements around them,
-// from a TCP peer or a Unix socket. The chains are seeded, so a failure names a chain that fails again.
+// Test_Walk_RandomChains checks Walk against guideWalk, a second implementation of the walk the reverse proxy guide
+// describes, written with netip and strings. The random chains mix trusted proxies, clients, entries that are not IP
+// addresses, and entries carrying whitespace that is not OWS (VT, FF, CR, LF). Entries are joined by commas with OWS
+// and empty elements around them, and the peer is a TCP address or a Unix socket. The generator is seeded, so a
+// failing chain fails again on the next run.
 func Test_Walk_RandomChains(t *testing.T) {
 	t.Parallel()
 	entries := []string{
@@ -171,9 +171,10 @@ func Test_Walk_RandomChains(t *testing.T) {
 	}
 }
 
-// guideWalk is the walk of chain from the right as the reverse proxy guide describes it, for a peer whose address c.IP()
-// reads as peerIP: past every entry trusted reports true for, to the first other IP address. An entry that is not an IP
-// address, a zoned one included, stops it at the last trusted proxy passed, or the peer.
+// guideWalk walks chain from the right as the reverse proxy guide describes, for a peer whose address c.IP() reads as
+// peerIP. It skips every entry that trusted reports true for and returns the first other IP address. An entry that is
+// not an IP address, including a zoned one, stops the walk at the last trusted proxy it passed, or at the peer if it
+// passed none.
 func guideWalk(chain string, trusted func(ip netip.Addr) bool, peerIP string) (string, Source) {
 	passed := ""
 	for _, element := range slices.Backward(strings.Split(chain, ",")) {

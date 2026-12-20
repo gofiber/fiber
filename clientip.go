@@ -5,21 +5,22 @@ import (
 )
 
 // A middleware that decides by c.IP(), as ipfilter does, has to know where that
-// address came from: behind trusted proxies it can be a proxy's own address,
-// standing in for a client whose entry in the ProxyHeader is not an IP address,
-// or the 0.0.0.0 that stands for the address a peer on a Unix socket does not
-// have. Client-address resolution knows, and the middleware cannot ask it for a
-// context directly: importing the middleware here would be a cycle.
+// address came from. Behind trusted proxies, c.IP() can be a proxy's own address,
+// standing in for a client whose ProxyHeader entry is not an IP address, or the
+// 0.0.0.0 that stands in for the missing address of a peer on a Unix socket. Only
+// package fiber can read that for a context, and internal/clientip cannot import
+// fiber without a cycle, so fiber installs the reader there.
 //
-// From init rather than New, so no request can reach it before it is set.
+// It is installed from init rather than New, so no request can reach the reader
+// before it is set.
 func init() {
 	clientip.SetReader(func(c any) clientip.Address {
 		if d, ok := c.(*DefaultCtx); ok {
 			return d.clientAddress()
 		}
-		// Every other Ctx embeds DefaultCtx, whose DefaultReq has clientAddress, and
-		// can override IP() and IsFromUnixSocket(). What they return is what the app
-		// uses, so they are what is judged.
+		// Every other Ctx embeds DefaultCtx, so its DefaultReq has clientAddress, but
+		// it can override IP() and IsFromUnixSocket(). The app uses what those return,
+		// so the reader answers with them.
 		r, ok := c.(interface {
 			IP() string
 			IsFromUnixSocket() bool

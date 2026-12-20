@@ -906,8 +906,8 @@ func (r *DefaultReq) IP() string {
 	app := r.c.app
 	if r.IsProxyTrusted() && app.config.ProxyHeader != "" {
 		if !app.config.EnableIPValidation {
-			// The header as sent, as clientip.Raw answers, read without the peer that only the walk falls back to:
-			// this is the path of every request from a trusted proxy by default.
+			// Without validation c.IP() is the header as sent, which is what clientip.Raw answers. Reading it here
+			// skips the peer, which only the walk needs; it is the default path for a request from a trusted proxy.
 			return proxyHeaderValue(r, app.config.ProxyHeader)
 		}
 		return r.headerAddress(app.config.ProxyHeader).IP
@@ -952,8 +952,8 @@ func (r *DefaultReq) extractIPsFromHeader(header string) []string {
 	return ipsFound
 }
 
-// clientAddress is IP, with where the address came from and how the peer is connected. The clientip reader answers
-// with it, so a middleware learns how the walk ended without repeating it.
+// clientAddress is IP together with where the address came from and how the peer is connected. The clientip reader
+// answers with it, so a middleware learns how the walk ended without walking the header again.
 func (r *DefaultReq) clientAddress() clientip.Address {
 	if r.IsProxyTrusted() && r.c.app.config.ProxyHeader != "" {
 		return r.headerAddress(r.c.app.config.ProxyHeader)
@@ -961,9 +961,9 @@ func (r *DefaultReq) clientAddress() clientip.Address {
 	return clientip.FromPeer(clientip.PeerIP(r.c.fasthttp.RemoteAddr()))
 }
 
-// headerAddress is clientAddress for a request whose peer is a trusted proxy: the client address that header, the
-// ProxyHeader, names. Its field lines are joined in the order received, and read as sent or, with
-// EnableIPValidation, by the walk.
+// headerAddress is clientAddress for a request whose peer is a trusted proxy: the client address named by header, the
+// ProxyHeader. It joins the header's field lines in the order received and reads them as sent or, with
+// EnableIPValidation, walks them.
 func (r *DefaultReq) headerAddress(header string) clientip.Address {
 	config := &r.c.app.config
 	value := proxyHeaderValue(r, header)

@@ -121,9 +121,10 @@ func parseEntries(field string, entries []string) iprange.Set {
 }
 
 // remoteAddr returns the address of the peer that opened the connection, read as
-// IPv4 when it is IPv4-mapped, or why the request has none, and whether that is
-// because the peer is on a Unix socket. It reads the peer as core does: fasthttp's
-// RemoteIP reports any peer not on TCP as 0.0.0.0.
+// IPv4 when it is IPv4-mapped. When the peer has no address, it returns why instead,
+// and reports whether the peer is on a Unix socket, which AllowUnixSocket admits.
+// It reads the peer as core does, not through fasthttp's RemoteIP, which reports
+// every peer that is not on TCP as 0.0.0.0.
 func remoteAddr(c fiber.Ctx) (netip.Addr, cause, bool) {
 	peer := clientip.ReadPeer(c.RequestCtx().RemoteAddr())
 	switch {
@@ -136,10 +137,11 @@ func remoteAddr(c fiber.Ctx) (netip.Addr, cause, bool) {
 	}
 }
 
-// clientIPAddr returns c.IP() as an address, read as IPv4 when it is IPv4-mapped,
-// or why it names no client to judge, and whether that is because the request came
-// over a Unix socket and names no client address at all: the peer on the socket has
-// none, or a trusted proxy on the socket sent no ProxyHeader.
+// clientIPAddr returns c.IP() as an address, read as IPv4 when it is IPv4-mapped.
+// When c.IP() names no client to judge, it returns why instead, and reports whether
+// the request came over a Unix socket without naming any client address, which
+// AllowUnixSocket admits: the peer on the socket has no address, or a trusted proxy
+// on the socket sent no ProxyHeader.
 func clientIPAddr(c fiber.Ctx) (netip.Addr, cause, bool) {
 	client := clientip.Of(c)
 	addr, ok := utils.ParseIPv4(client.IP)
@@ -173,8 +175,8 @@ func clientIPAddr(c fiber.Ctx) (netip.Addr, cause, bool) {
 	// c.IP() reads the address of a peer on TCP or UDP, and 0.0.0.0 stands for the
 	// missing address of a peer on any other transport, such as a Unix socket.
 	placeholder := client.Peer != clientip.OnIP && addr.IsUnspecified()
-	// c.IP() is an entry of the ProxyHeader, its value as sent, or where the walk fell
-	// back from an entry that is not an IP address.
+	// c.IP() came from the ProxyHeader: one of its entries, its whole value, or the
+	// fallback from an entry that is not an IP address.
 	fromHeader := client.Source == clientip.ClientEntry || client.Source == clientip.LeftmostProxy ||
 		client.Source == clientip.RawValue || client.Source == clientip.FellBack
 	switch {

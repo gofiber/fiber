@@ -11,10 +11,11 @@ import (
 	"github.com/gofiber/fiber/v3/internal/clientip"
 )
 
-// Test_ClientIPReader checks that the reader a middleware asks reads a request as c.IP()
-// does: it hands client-address resolution the peer, the trust settings, the ProxyHeader
-// and EnableIPValidation, and answers with what c.IP() returns, where that came from and
-// how the peer is connected. The rules of the walk itself are clientip's to test.
+// Test_ClientIPReader checks that the reader installed for middleware reads a request the
+// way c.IP() does. It passes client-address resolution the peer, the trust settings, the
+// ProxyHeader and EnableIPValidation, and answers with what c.IP() returns, where that
+// came from and how the peer is connected. The rules of the walk are tested in
+// internal/clientip.
 func Test_ClientIPReader(t *testing.T) {
 	t.Parallel()
 	proxies := TrustProxyConfig{Proxies: []string{"10.0.0.1", "10.0.0.2"}}
@@ -89,8 +90,9 @@ func (c *overrideCtx) IP() string { return c.ip }
 func (c *overrideCtx) IsFromUnixSocket() bool { return c.socket }
 
 // Test_ClientIPReader_CustomCtx checks that a context which overrides IP() is read by
-// what its IP() returns when that differs from the walk, and by the walk otherwise, and
-// that its IsFromUnixSocket() says whether the request came over a Unix socket.
+// what its IP() returns when that differs from the walk, and by the walk otherwise. It
+// also checks that the context's IsFromUnixSocket() decides whether the request came
+// over a Unix socket.
 func Test_ClientIPReader_CustomCtx(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {

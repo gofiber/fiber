@@ -9,10 +9,10 @@ import (
 	"github.com/gofiber/fiber/v3/internal/headerlist"
 )
 
-// Raw returns the client address that the ProxyHeader of a request names, as c.IP() reads it without
-// EnableIPValidation when the peer, on transport, is a trusted proxy: header, the ProxyHeader's value with its field
-// lines joined in the order received, as sent (RawValue), which for X-Forwarded-For may be the whole chain, or "" when
-// there is none (NoEntry).
+// Raw returns the client address that c.IP() reads from a trusted proxy's ProxyHeader without EnableIPValidation.
+// header is the ProxyHeader's value, its field lines joined in the order received, and transport is how the peer is
+// connected. The address is header as sent (RawValue), which for X-Forwarded-For may be the whole chain, or "" when
+// header is empty (NoEntry).
 func Raw(header string, transport Transport) Address {
 	client := Address{IP: header, Source: RawValue, Peer: transport, UnixSocket: transport == OnUnixSocket}
 	if header == "" {
@@ -21,16 +21,17 @@ func Raw(header string, transport Transport) Address {
 	return client
 }
 
-// Walk returns the client address that the ProxyHeader of a request names, as c.IP() reads it with
-// EnableIPValidation when the peer, at ip on transport, is a trusted proxy. header is the ProxyHeader's value, its
-// field lines joined in the order received, and trust says which entries are a trusted proxy's.
+// Walk returns the client address that c.IP() reads from a trusted proxy's ProxyHeader with EnableIPValidation.
+// header is the ProxyHeader's value, its field lines joined in the order received; trust says which entries belong to
+// trusted proxies; ip and transport are the peer as PeerIP read it.
 //
-// The chain is walked from the right, past the trusted proxies, to the first other entry (ClientEntry). With only the
-// Unix socket trusted there is no proxy address to skip, so the client is the rightmost entry, the one the proxy on the
-// socket appended: the leftmost valid one could have been written by the client. An entry that is not an IP address,
-// such as IP:port or unknown, names no trusted proxy, so nothing left of it can be trusted: the walk ends there and
-// falls back to the last trusted proxy it passed, or to the peer (FellBack). A chain of trusted proxies alone is
-// answered by its leftmost entry (LeftmostProxy), and one with no entry by the peer (NoEntry).
+// Walk reads the chain from the right, skips the trusted proxies, and returns the first other entry (ClientEntry).
+// When only the Unix socket is trusted there is no proxy address to skip, so the client is the rightmost entry, the
+// one the proxy on the socket appended; an entry further left could have been written by the client. An entry that is
+// not an IP address, such as IP:port or unknown, names no trusted proxy, so nothing to its left can be trusted. The
+// walk stops there and returns the last trusted proxy it passed, or the peer if it passed none (FellBack). A chain made
+// only of trusted proxies returns its leftmost entry (LeftmostProxy), and a header with no entry returns the peer
+// (NoEntry).
 func Walk(header string, trust *Trust, ip net.IP, transport Transport) Address {
 	client := Address{Peer: transport, UnixSocket: transport == OnUnixSocket}
 	var leftmost string

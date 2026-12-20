@@ -21,8 +21,8 @@ const (
 // may be missing, and how it is connected. fasthttp's RemoteIP reads the address of a peer on TCP only and reports
 // every other peer as 0.0.0.0, so a peer on UDP is read by its own address here as well.
 //
-// Core and ipfilter tell the transports apart here alone. It is small enough to inline, so the hot paths of
-// IsProxyTrusted, IsFromLocal and c.IP() read the peer through it without a call.
+// This is the only place where core and ipfilter tell transports apart. It is small enough to inline, so the hot paths
+// of IsProxyTrusted, IsFromLocal and c.IP() read the peer through it without a call.
 func PeerIP(addr net.Addr) (net.IP, Transport) {
 	// TCP, the common case, goes first by a single comparison: a type switch tries its cases in the order of their
 	// type hashes, which puts the Unix-socket case before it.
@@ -39,9 +39,9 @@ func PeerIP(addr net.Addr) (net.IP, Transport) {
 	}
 }
 
-// PeerString returns the address of a peer that PeerIP read as ip on transport, the way c.IP() answers with it: "" for
-// a peer on TCP or UDP whose address is missing, and the 0.0.0.0 that stands for the address that a peer on any other
-// transport, such as a Unix socket, does not have. It is small enough to inline.
+// PeerString returns the address of a peer, which PeerIP read as ip on transport, in the form c.IP() answers with: ""
+// for a peer on TCP or UDP whose address is missing, and 0.0.0.0 for a peer on any other transport, such as a Unix
+// socket, which has no address. It is small enough to inline.
 func PeerString(ip net.IP, transport Transport) string {
 	switch {
 	case transport != OnIP:
@@ -53,7 +53,7 @@ func PeerString(ip net.IP, transport Transport) string {
 	}
 }
 
-// FromPeer is the client address of a request whose ProxyHeader is not read: the address of its peer, which PeerIP
+// FromPeer returns the client address of a request whose ProxyHeader is not read: its peer's address, which PeerIP
 // read as ip on transport.
 func FromPeer(ip net.IP, transport Transport) Address {
 	return Address{IP: PeerString(ip, transport), Source: Peer, Peer: transport, UnixSocket: transport == OnUnixSocket}

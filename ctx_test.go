@@ -3733,8 +3733,8 @@ func Test_Ctx_IP_ProxyHeader_InvalidIPs(t *testing.T) {
 	require.Equal(t, "0.0.0.0", c.headerAddress(HeaderXForwardedFor).IP)
 }
 
-// Test_Ctx_IP_TrustedProxyIPv6Range pins that an IPv6 range in Proxies makes the entries in it trusted proxies', which
-// the walk passes, and no others.
+// Test_Ctx_IP_TrustedProxyIPv6Range pins that the walk skips the ProxyHeader entries inside an IPv6 range listed in
+// Proxies, and only those.
 func Test_Ctx_IP_TrustedProxyIPv6Range(t *testing.T) {
 	t.Parallel()
 	c := apptest.Ctx(t, New(Config{EnableIPValidation: true, TrustProxyConfig: TrustProxyConfig{Proxies: []string{"2001:db8::/32"}}}))

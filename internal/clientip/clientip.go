@@ -1,17 +1,17 @@
-// Package clientip is client-address resolution: it turns the peer a request came
-// from, the trust settings and the ProxyHeader into the client address c.IP()
-// returns, and says where that address came from.
+// Package clientip resolves the client address of a request: from the peer the
+// request came from, the trust settings and the ProxyHeader, it works out the
+// address c.IP() returns and where that address came from.
 //
-// It reads the peer (PeerIP, ReadPeer, FromPeer), judges whether an address is a
-// trusted proxy's (Trust), and reads a trusted proxy's ProxyHeader as sent (Raw) or
-// walks it (Walk). Package fiber gathers those inputs from a request and its config.
+// PeerIP, ReadPeer and FromPeer read the peer, and Trust says whether an address
+// is a trusted proxy's. Raw reads a trusted proxy's ProxyHeader as sent, and Walk
+// walks it. Package fiber gathers these inputs from a request and its config.
 //
-// Behind trusted proxies c.IP() can be a proxy's own address, standing in for a
-// client whose entry in the ProxyHeader is not an IP address, or the 0.0.0.0 that
-// stands for the address a peer on a Unix socket does not have. A middleware that
-// decides by c.IP(), as ipfilter does, has to tell those from a client's address,
-// and Of tells it, with the Address that c.IP() was read from. Only package fiber
-// can answer for a context, and importing fiber here would be a cycle, so fiber
+// Behind trusted proxies, c.IP() can be a proxy's own address, standing in for a
+// client whose ProxyHeader entry is not an IP address, or the 0.0.0.0 that stands
+// in for the missing address of a peer on a Unix socket. A middleware that decides
+// by c.IP(), as ipfilter does, has to tell those apart from a client's address,
+// and Of gives it the Address that c.IP() was read from. Only package fiber can
+// read that for a context, and importing fiber here would create a cycle, so fiber
 // installs the reader, as it does for appconfig.
 package clientip
 
@@ -29,8 +29,8 @@ const (
 	// ClientEntry is the first entry of the ProxyHeader, from the right, that is
 	// not a trusted proxy's, read with EnableIPValidation.
 	ClientEntry
-	// LeftmostProxy is the leftmost entry of a ProxyHeader whose entries are all
-	// trusted proxies', read with EnableIPValidation.
+	// LeftmostProxy is the leftmost entry of a ProxyHeader in which every entry is
+	// a trusted proxy, read with EnableIPValidation.
 	LeftmostProxy
 	// FellBack is the last trusted proxy the walk passed, or the peer: the walk
 	// ended on an entry that is not an IP address, and nothing left of it is read.
@@ -53,12 +53,12 @@ type Address struct {
 	IP string
 	// Source says where IP came from.
 	Source Source
-	// Peer is how the peer of the request is connected. A peer on neither TCP nor
-	// UDP has no address, so where IP is the peer's, it is the 0.0.0.0 that stands
-	// for the address it does not have.
+	// Peer is how the request's peer is connected. A peer on neither TCP nor UDP
+	// has no address, so when IP is that peer's, it is 0.0.0.0.
 	Peer Transport
-	// UnixSocket is whether the request came over a Unix socket, as
-	// c.IsFromUnixSocket() answers: by Peer, unless the context overrides it.
+	// UnixSocket reports whether the request came over a Unix socket, as
+	// c.IsFromUnixSocket() answers. It follows Peer unless the context overrides
+	// IsFromUnixSocket().
 	UnixSocket bool
 }
 

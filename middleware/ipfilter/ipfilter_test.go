@@ -292,8 +292,8 @@ func Test_IPFilter_PeerNotOnTCP(t *testing.T) {
 	}
 }
 
-// Test_IPFilter_ClientAddress pins what the filter judges for each way c.IP() comes about: the client
-// address, or, for a request that names none, the cause its warning names.
+// Test_IPFilter_ClientAddress pins what the filter judges for each way c.IP() can come about: the client
+// address, or, when the request names none, the cause its warning gives.
 func Test_IPFilter_ClientAddress(t *testing.T) {
 	t.Parallel()
 	tcp := &net.TCPAddr{IP: net.ParseIP("198.51.100.1"), Port: 1234}
@@ -400,8 +400,8 @@ func Test_IPFilter_ClientAddress(t *testing.T) {
 	}
 }
 
-// Test_IPFilter_ContextSaysUnixSocket pins that AllowUnixSocket admits by what a context that overrides
-// IsFromUnixSocket() says, for a peer without an address and for a trusted proxy that sent no ProxyHeader.
+// Test_IPFilter_ContextSaysUnixSocket pins that AllowUnixSocket follows a context that overrides
+// IsFromUnixSocket(), both for a peer without an address and for a trusted proxy that sent no ProxyHeader.
 func Test_IPFilter_ContextSaysUnixSocket(t *testing.T) {
 	t.Parallel()
 	socket := &net.UnixAddr{Name: "/run/app.sock", Net: "unix"}

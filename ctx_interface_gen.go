@@ -491,12 +491,12 @@ type Ctx interface {
 	// Empty elements are ignored after trimming optional whitespace.
 	// When IP validation is enabled, any invalid IPs will be omitted.
 	extractIPsFromHeader(header string) []string
-	// clientAddress is IP, with where the address came from and how the peer is connected. The clientip reader answers
-	// with it, so a middleware learns how the walk ended without repeating it.
+	// clientAddress is IP together with where the address came from and how the peer is connected. The clientip reader
+	// answers with it, so a middleware learns how the walk ended without walking the header again.
 	clientAddress() clientip.Address
-	// headerAddress is clientAddress for a request whose peer is a trusted proxy: the client address that header, the
-	// ProxyHeader, names. Its field lines are joined in the order received, and read as sent or, with
-	// EnableIPValidation, by the walk.
+	// headerAddress is clientAddress for a request whose peer is a trusted proxy: the client address named by header, the
+	// ProxyHeader. It joins the header's field lines in the order received and reads them as sent or, with
+	// EnableIPValidation, walks them.
 	headerAddress(header string) clientip.Address
 	// IPs returns a string slice of IP addresses specified in the X-Forwarded-For request header.
 	// When IP validation is enabled, only valid IPs are returned.

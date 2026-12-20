@@ -45,8 +45,8 @@ func Test_Trust(t *testing.T) {
 	}
 }
 
-// Test_Trust_Entry pins that a ProxyHeader entry is judged by the address it names, an IPv4-mapped one as the IPv4
-// address it carries, and that one which names no address is never a trusted proxy's, whatever the settings.
+// Test_Trust_Entry pins that a ProxyHeader entry is judged by the address it names, with an IPv4-mapped entry judged as
+// the IPv4 address it carries, and that an entry naming no address is never trusted, whatever the settings.
 func Test_Trust_Entry(t *testing.T) {
 	t.Parallel()
 	var proxies iprange.Set
