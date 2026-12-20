@@ -88,6 +88,11 @@ func (l lifecycle[H]) New() fiber.Handler {
 	// Without the headers nothing tells the client a refreshed tally.
 	fresh, refreshes := ctr.(refresher[H])
 	refreshes = refreshes && !cfg.DisableHeaders
+	// Only the built-in key, c.IP(), is expected to be one IP address.
+	var check *keyCheck
+	if cfg.defaultKey {
+		check = &keyCheck{}
+	}
 
 	return func(c fiber.Ctx) error {
 		// Don't execute middleware if Next returns true or if the max is 0
@@ -99,7 +104,15 @@ func (l lifecycle[H]) New() fiber.Handler {
 		// Generate expiration from generator
 		windowSec := windowSeconds(cfg.ExpirationFunc(c), cfg.Expiration)
 
-		hit, counted, err := ctr.count(c, cfg.KeyGenerator(c), maxRequests, windowSec, refusal)
+		key := cfg.KeyGenerator(c)
+		if check != nil && !check.oneIP(c, key) {
+			check.warn()
+			if cfg.RequireClientIP {
+				return ErrNoClientIP
+			}
+		}
+
+		hit, counted, err := ctr.count(c, key, maxRequests, windowSec, refusal)
 		if err != nil {
 			return err
 		}

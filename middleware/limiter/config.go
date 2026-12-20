@@ -78,6 +78,15 @@ type Config struct {
 	// Default: 1 * time.Minute
 	Expiration time.Duration
 
+	// RequireClientIP refuses a request whose default key, c.IP(), is not one IP address, with
+	// ErrNoClientIP (403 Forbidden) and before it is counted. That key is the raw ProxyHeader when
+	// TrustProxy and ProxyHeader are set without EnableIPValidation: a chain such as X-Forwarded-For,
+	// which a client can vary to get a new bucket with every request, or nothing at all when the
+	// trusted proxy sent no header. A key from a KeyGenerator of your own is never checked.
+	//
+	// Default: false
+	RequireClientIP bool
+
 	// When set to true, requests with StatusCode >= 400 won't be counted.
 	// A handler error that is not a *fiber.Error counts as a 500 unless it set an error status.
 	// A refusal counts by the status LimitReached answers with, except that a 429 never counts
@@ -107,11 +116,19 @@ type Config struct {
 
 	// customLimitReached is true when LimitReached is not the built-in one, so the refusal may not answer 429.
 	customLimitReached bool
+
+	// defaultKey is true when KeyGenerator is the built-in one, so the key is c.IP().
+	defaultKey bool
 }
 
 // defaultLimitReached is the built-in LimitReached: it answers 429.
 func defaultLimitReached(c fiber.Ctx) error {
 	return c.SendStatus(fiber.StatusTooManyRequests)
+}
+
+// defaultKeyGenerator is the built-in KeyGenerator: it keys a request by c.IP().
+func defaultKeyGenerator(c fiber.Ctx) string {
+	return c.IP()
 }
 
 // ConfigDefault is the default config
@@ -120,14 +137,13 @@ var ConfigDefault = Config{
 	Expiration: 1 * time.Minute,
 	// Note: MaxFunc and ExpirationFunc are intentionally nil here so that configDefault()
 	// can create closures over the configured Max and Expiration values.
-	KeyGenerator: func(c fiber.Ctx) string {
-		return c.IP()
-	},
+	KeyGenerator:           defaultKeyGenerator,
 	LimitReached:           defaultLimitReached,
 	SkipFailedRequests:     false,
 	SkipSuccessfulRequests: false,
 	DisableHeaders:         false,
 	DisableValueRedaction:  false,
+	RequireClientIP:        false,
 	LimiterMiddleware:      FixedWindow{},
 }
 
@@ -154,6 +170,7 @@ func configDefault(config ...Config) Config {
 	if cfg.KeyGenerator == nil {
 		cfg.KeyGenerator = ConfigDefault.KeyGenerator
 	}
+	cfg.defaultKey = reflect.ValueOf(cfg.KeyGenerator).Pointer() == reflect.ValueOf(defaultKeyGenerator).Pointer()
 	if cfg.LimitReached == nil {
 		cfg.LimitReached = ConfigDefault.LimitReached
 	}

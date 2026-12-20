@@ -1,0 +1,229 @@
+package limiter
+
+import (
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+	"github.com/valyala/fasthttp"
+
+	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/gofiber/fiber/v3/internal/loggertest"
+	"github.com/gofiber/fiber/v3/internal/storagetest"
+)
+
+// rawProxied is the config of an app that takes c.IP() from X-Forwarded-For as its trusted proxy, the in-memory
+// peer (0.0.0.0), sent it: without EnableIPValidation the limiter's default key is that header, chain and all.
+var rawProxied = fiber.Config{
+	TrustProxy:       true,
+	ProxyHeader:      fiber.HeaderXForwardedFor,
+	TrustProxyConfig: fiber.TrustProxyConfig{Proxies: []string{"0.0.0.0"}},
+}
+
+// keyCheckApp returns an app built from a copy of config that answers GET / with 200 behind limiter, and a refusal
+// for ErrNoClientIP with 403 and "no client ip".
+func keyCheckApp(config *fiber.Config, limiter fiber.Handler) *fiber.App {
+	appConfig := *config
+	appConfig.ErrorHandler = func(c fiber.Ctx, err error) error {
+		if errors.Is(err, ErrNoClientIP) {
+			return c.Status(fiber.StatusForbidden).SendString("no client ip")
+		}
+		return fiber.DefaultErrorHandler(c, err)
+	}
+	app := fiber.New(appConfig)
+	app.Use(limiter)
+	app.Get("/", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
+	return app
+}
+
+// forwardedFor returns a GET / whose X-Forwarded-For is value, or that has none when value is empty.
+func forwardedFor(value string) *http.Request {
+	return apptest.Req(fiber.MethodGet, "/", apptest.WithHeaderIf(fiber.HeaderXForwardedFor, value))
+}
+
+// Test_Limiter_RequireClientIP pins that RequireClientIP refuses a request whose default key is not one IP address
+// before it is counted, and limits a request whose key is one address as before.
+func Test_Limiter_RequireClientIP(t *testing.T) {
+	t.Parallel()
+	for _, strategy := range lifecycleStrategies {
+		t.Run(strategy.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := limiterTestStrategy(t, strategy.handler, &Config{Max: 1, Storage: storagetest.New(), RequireClientIP: true})
+			storage, ok := cfg.Storage.(interface {
+				Calls(op string) []storagetest.Call
+			})
+			require.True(t, ok)
+			calls := func() int {
+				n := 0
+				for _, op := range []string{storagetest.OpGet, storagetest.OpSet, storagetest.OpDelete, storagetest.OpIncrement} {
+					n += len(storage.Calls(op))
+				}
+				return n
+			}
+			app := keyCheckApp(&rawProxied, New(cfg))
+
+			// A header that names one address is the client's key, limited as ever.
+			apptest.Expect(t, app, forwardedFor("203.0.113.7"), fiber.StatusOK)
+			apptest.Expect(t, app, forwardedFor("203.0.113.7"), fiber.StatusTooManyRequests)
+
+			counted := calls()
+			for _, value := range []string{"junk, 203.0.113.7", "203.0.113.7, 198.51.100.1", "unknown", "203.0.113.7:51234", "fe80::1%eth0", ""} {
+				resp := apptest.ExpectBody(t, app, forwardedFor(value), fiber.StatusForbidden, "no client ip")
+				require.Empty(t, resp.Header.Get("X-RateLimit-Limit"), "%q: a refused request was not counted", value)
+				require.Empty(t, resp.Header.Get(fiber.HeaderRetryAfter), "%q: waiting does not help", value)
+			}
+			require.Equal(t, counted, calls(), "a refused request reaches no storage")
+
+			for _, value := range []string{"2001:db8::1", "::ffff:203.0.113.9"} {
+				apptest.Expect(t, app, forwardedFor(value), fiber.StatusOK)
+			}
+		})
+	}
+}
+
+// Test_Limiter_RequireClientIP_Rules pins when the check applies: with the option, for the default KeyGenerator,
+// after Next and MaxFunc have had their say, and by what the app's own settings make of c.IP().
+func Test_Limiter_RequireClientIP_Rules(t *testing.T) {
+	t.Parallel()
+	validated := rawProxied
+	validated.EnableIPValidation = true
+	defaults := ConfigDefault
+	defaults.RequireClientIP = true
+	const (
+		ok      = fiber.StatusOK
+		limited = fiber.StatusTooManyRequests
+		refused = fiber.StatusForbidden
+	)
+	for _, tc := range []struct {
+		appConfig fiber.Config
+		name      string
+		want      []int
+		config    Config
+	}{
+		// Without the option nothing is refused: every value the client sends opens a bucket of its own.
+		{name: "option off", appConfig: rawProxied, config: Config{Max: 2}, want: []int{ok, ok, ok, ok, ok, ok}},
+		{name: "option on", appConfig: rawProxied, config: Config{Max: 2, RequireClientIP: true}, want: []int{refused, refused, refused}},
+		{name: "ConfigDefault with the option", appConfig: rawProxied, config: defaults, want: []int{refused}},
+		// With EnableIPValidation c.IP() is the client the chain names, which is limited.
+		{name: "validated chain", appConfig: validated, config: Config{Max: 2, RequireClientIP: true}, want: []int{ok, ok, limited, limited}},
+		{name: "no ProxyHeader", config: Config{Max: 2, RequireClientIP: true}, want: []int{ok, ok, limited}},
+		// A key the app generates is the app's own.
+		{name: "custom KeyGenerator", appConfig: rawProxied, config: Config{Max: 100, RequireClientIP: true, KeyGenerator: func(c fiber.Ctx) string { return c.IP() }}, want: []int{ok, ok}},
+		{name: "Next skips the limiter", appConfig: rawProxied, config: Config{RequireClientIP: true, Next: func(fiber.Ctx) bool { return true }}, want: []int{ok}},
+		{name: "a zero MaxFunc skips the limiter", appConfig: rawProxied, config: Config{RequireClientIP: true, MaxFunc: func(fiber.Ctx) int { return 0 }}, want: []int{ok}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := keyCheckApp(&tc.appConfig, New(tc.config))
+			got := make([]int, 0, len(tc.want))
+			for i := range tc.want {
+				got = append(got, apptest.Do(t, app, forwardedFor(fmt.Sprintf("junk%d, 203.0.113.7", i))).StatusCode)
+			}
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+// Test_Limiter_RequireClientIP_StrategyNew pins that a config handed straight to a strategy's New is checked too.
+func Test_Limiter_RequireClientIP_StrategyNew(t *testing.T) {
+	t.Parallel()
+	for _, strategy := range lifecycleStrategies {
+		t.Run(strategy.name, func(t *testing.T) {
+			t.Parallel()
+			app := keyCheckApp(&rawProxied, strategy.handler.New(&Config{RequireClientIP: true}))
+			apptest.Expect(t, app, forwardedFor("junk, 203.0.113.7"), fiber.StatusForbidden)
+			apptest.Expect(t, app, forwardedFor("203.0.113.7"), fiber.StatusOK)
+		})
+	}
+}
+
+// Test_Limiter_RequireClientIP_TwoApps pins that a limiter used by two apps judges each request by the settings of
+// the app that serves it.
+func Test_Limiter_RequireClientIP_TwoApps(t *testing.T) {
+	t.Parallel()
+	validated := rawProxied
+	validated.EnableIPValidation = true
+	limiter := New(Config{Max: 100, RequireClientIP: true})
+	raw, walked := keyCheckApp(&rawProxied, limiter), keyCheckApp(&validated, limiter)
+	for range 2 {
+		apptest.Expect(t, walked, forwardedFor("junk, 203.0.113.7"), fiber.StatusOK)
+		apptest.Expect(t, raw, forwardedFor("junk, 203.0.113.7"), fiber.StatusForbidden)
+	}
+}
+
+// Test_Limiter_ErrNoClientIP pins that a refusal is 403 Forbidden by the app's default ErrorHandler.
+func Test_Limiter_ErrNoClientIP(t *testing.T) {
+	t.Parallel()
+	app := fiber.New(rawProxied)
+	app.Use(New(Config{RequireClientIP: true}))
+	app.Get("/", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
+	apptest.Expect(t, app, forwardedFor("junk, 203.0.113.7"), fiber.StatusForbidden)
+}
+
+// Test_Limiter_WarnsOnceWhenKeyIsNotOneIP pins that a limiter logs one warning the first time its default key is
+// not one IP address, and none for a key that is one or a key the app generates. It runs serially because it
+// captures the package-global logger.
+// conventions:ignore parallel: replaces the package-global logger output and context format
+func Test_Limiter_WarnsOnceWhenKeyIsNotOneIP(t *testing.T) {
+	logged := loggertest.CaptureContextLog(t, "")
+	warnings := func() int { return strings.Count(logged.String(), "limiter:") }
+	validated := rawProxied
+	validated.EnableIPValidation = true
+
+	for _, quiet := range []struct {
+		appConfig fiber.Config
+		name      string
+		header    string
+		config    Config
+	}{
+		{name: "a header that names one address", appConfig: rawProxied, config: Config{Max: 100}, header: "203.0.113.7"},
+		{name: "a validated chain", appConfig: validated, config: Config{Max: 100}, header: "junk, 203.0.113.7"},
+		{name: "no ProxyHeader", config: Config{Max: 100}, header: "junk, 203.0.113.7"},
+		{name: "a custom KeyGenerator", appConfig: rawProxied, config: Config{Max: 100, KeyGenerator: func(c fiber.Ctx) string { return c.IP() }}, header: "junk, 203.0.113.7"},
+		{name: "Next skips the limiter", appConfig: rawProxied, config: Config{Next: func(fiber.Ctx) bool { return true }}, header: "junk, 203.0.113.7"},
+	} {
+		app := keyCheckApp(&quiet.appConfig, New(quiet.config))
+		for range 2 {
+			apptest.Expect(t, app, forwardedFor(quiet.header), fiber.StatusOK)
+		}
+		require.Zero(t, warnings(), quiet.name)
+	}
+
+	app := keyCheckApp(&rawProxied, New(Config{Max: 100}))
+	for range 3 {
+		apptest.Expect(t, app, forwardedFor("junk7, 203.0.113.7"), fiber.StatusOK)
+	}
+	require.Equal(t, 1, warnings(), "one warning, however many requests")
+	require.Contains(t, logged.String(), "EnableIPValidation")
+	require.Contains(t, logged.String(), "RequireClientIP")
+	require.NotContains(t, logged.String(), "junk7", "the client's header is not logged")
+	require.NotContains(t, logged.String(), "203.0.113.7", "the client's header is not logged")
+
+	refusing := keyCheckApp(&rawProxied, New(Config{RequireClientIP: true}))
+	for range 2 {
+		apptest.Expect(t, refusing, forwardedFor("junk, 203.0.113.7"), fiber.StatusForbidden)
+	}
+	require.Equal(t, 2, warnings(), "each limiter warns for itself, also when it refuses")
+
+	// Requests that arrive together warn once between them.
+	handler := keyCheckApp(&rawProxied, New(Config{Max: 1000})).Handler()
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Go(func() {
+			var req fasthttp.Request
+			req.SetRequestURI("http://example.com/")
+			req.Header.Set(fiber.HeaderXForwardedFor, "junk, 203.0.113.7")
+			fctx := &fasthttp.RequestCtx{}
+			fctx.Init(&req, &net.TCPAddr{IP: net.IPv4zero, Port: 1234}, nil)
+			handler(fctx)
+		})
+	}
+	wg.Wait()
+	require.Equal(t, 3, warnings())
+}
