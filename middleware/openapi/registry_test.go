@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -457,6 +458,84 @@ func Test_OpenAPI_PointerFieldsAreNullable(t *testing.T) {
 		require.Equal(t, "integer", prop("plain")["type"], version, "a non-pointer is never null")
 		require.Equal(t, []any{"string", "null"}, prop("quoted")["type"], version, "a quoted number is written as a string, null when nil")
 		require.Equal(t, "array", prop("items")["type"], version, "a slice is not made nullable")
+	}
+}
+
+type nullableElementsModel struct {
+	ByKey  map[string]*int  `json:"by_key"`
+	Names  []*string        `json:"names"`
+	Inners []*nullableInner `json:"inners"`
+	Nested [][]*int         `json:"nested"`
+	Nicks  []*string        `json:"nicks" validate:"dive,omitempty,min=3"`
+	Kinds  []*string        `json:"kinds" validate:"dive,oneof=a b"`
+	Plain  []string         `json:"plain"`
+}
+
+type nullableElementsForm struct {
+	Files []*multipart.FileHeader `form:"files"`
+}
+
+type nullableElementsQuery struct {
+	IDs []*int `query:"ids"`
+}
+
+func Test_OpenAPI_PointerElementsAreNullable(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		null    func(typ string, extra map[string]any) map[string]any
+		inner   map[string]any
+		version string
+	}{
+		{
+			version: "3.1.0",
+			null: func(typ string, extra map[string]any) map[string]any {
+				schema := map[string]any{"type": []any{typ, "null"}}
+				maps.Copy(schema, extra)
+				return schema
+			},
+			inner: map[string]any{"anyOf": []any{componentRef("nullableInner"), map[string]any{"type": "null"}}},
+		},
+		{
+			version: "3.0.3",
+			null: func(typ string, extra map[string]any) map[string]any {
+				schema := map[string]any{"type": typ, "nullable": true}
+				maps.Copy(schema, extra)
+				return schema
+			},
+			inner: map[string]any{"anyOf": []any{componentRef("nullableInner"), map[string]any{"type": "object", "nullable": true, "enum": []any{nil}}}},
+		},
+	} {
+		spec := rfSpec(t, func(app *fiber.App) {
+			Doc(app.Post("/x", listUsers)).Accepts(nullableElementsModel{})
+			Doc(app.Post("/list", listUsers)).Accepts([]*nullableInner{})
+			Doc(app.Post("/form", listUsers)).Accepts(nullableElementsForm{}, fiber.MIMEMultipartForm)
+			Doc(app.Get("/q", listUsers)).Params(ParamInQuery, nullableElementsQuery{})
+		}, Config{OpenAPIVersion: tc.version})
+		schemas := modelSchemas(t, spec)
+		prop := func(name string) map[string]any {
+			return requireMap(t, requireMap(t, requireMap(t, schemas["nullableElementsModel"])["properties"])[name])
+		}
+
+		require.Equal(t, tc.null("string", nil), prop("names")["items"], tc.version)
+		require.Equal(t, tc.inner, prop("inners")["items"], tc.version)
+		require.Equal(t, tc.null("integer", nil), prop("by_key")["additionalProperties"], tc.version)
+		require.Equal(t, map[string]any{"type": "array", "items": tc.null("integer", nil)}, prop("nested")["items"], tc.version)
+		// The rules after dive are read before null is let in, and oneof gains it like a pointer field's does.
+		require.Equal(t, tc.null("string", map[string]any{"minLength": 3.0}), prop("nicks")["items"], tc.version)
+		require.Equal(t, tc.null("string", map[string]any{"enum": []any{"a", "b", nil}}), prop("kinds")["items"], tc.version)
+		require.Equal(t, map[string]any{"type": "string"}, prop("plain")["items"], tc.version)
+
+		body := contentSchema(t, requireMap(t, modelOperation(t, spec, "/list", "post")["requestBody"]))
+		require.Equal(t, map[string]any{"type": "array", "items": tc.inner}, body, tc.version)
+
+		// An uploaded file part is never null, and a parameter carries no null at all.
+		formContent := requireMap(t, requireMap(t, modelOperation(t, spec, "/form", "post")["requestBody"])["content"])
+		formRef := requireMap(t, requireMap(t, formContent[fiber.MIMEMultipartForm])["schema"])["$ref"]
+		require.Equal(t, componentRef("nullableElementsForm_form")["$ref"], formRef, tc.version)
+		form := requireMap(t, requireMap(t, schemas["nullableElementsForm_form"])["properties"])
+		require.Equal(t, map[string]any{"type": "string", "format": "binary"}, requireMap(t, form["files"])["items"], tc.version)
+		params := chainParams(t, modelOperation(t, spec, "/q", "get"))
+		require.Equal(t, map[string]any{"type": "integer"}, requireMap(t, params["query:ids"]["schema"])["items"], tc.version)
 	}
 }
 

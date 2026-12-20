@@ -89,7 +89,10 @@ func (reg *schemaRegistry) resolve(schema any) map[string]any {
 		}
 		return maps.Clone(value)
 	}
-	return typeSchema(reflect.TypeOf(schema), nil, reg)
+	t := reflect.TypeOf(schema)
+	resolved := typeSchema(t, nil, reg)
+	reg.nullableElements(t, resolved)
+	return resolved
 }
 
 // modelSchema is a schema built by the middleware whose schema positions may hold Go models (values or
@@ -388,6 +391,28 @@ func (reg *schemaRegistry) nullable(schema map[string]any) map[string]any {
 		return schema
 	}
 	return reg.dialect.nullable(schema)
+}
+
+// nullableElements lets the pointer elements of a list or map, at any depth, accept the null a nil one is written
+// as. It runs once the validate rules are in: they read an element schema the way it was before it was wrapped.
+func (reg *schemaRegistry) nullableElements(t reflect.Type, schema map[string]any) {
+	t = derefType(t)
+	keyword := schemaKeyItems
+	switch t.Kind() {
+	case reflect.Slice, reflect.Array:
+	case reflect.Map:
+		keyword = schemaKeyAdditional
+	default:
+		return
+	}
+	element, ok := schema[keyword].(map[string]any)
+	if reg == nil || !ok || hasCustomSchema(t, reg) {
+		return
+	}
+	reg.nullableElements(t.Elem(), element)
+	if t.Elem().Kind() == reflect.Pointer && !holdsFileHeaders(t.Elem()) {
+		schema[keyword] = reg.nullable(element)
+	}
 }
 
 // SchemaProvider is implemented by a type that describes its own schema, for what reflection cannot know: a

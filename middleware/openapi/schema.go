@@ -356,6 +356,7 @@ func structSchema(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRegi
 				mustValidate := applyValidateTag(&field, fieldSchema)
 				applyXMLTag(fieldSchema, &tagInfo, reg)
 				fieldExample, hasExample := propertyExample(fieldSchema, reg)
+				reg.nullableElements(field.Type, fieldSchema)
 				// A nil pointer is written as null; an uploaded file part is never null.
 				if nullable || (field.Type.Kind() == reflect.Pointer && !holdsFileHeaders(field.Type)) {
 					fieldSchema = reg.nullable(fieldSchema)
