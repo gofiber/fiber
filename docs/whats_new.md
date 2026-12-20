@@ -54,7 +54,7 @@ The changes in Fiber `v3` fall into these areas:
   - [IPFilter](#ipfilter)
   - [KeyAuth](#keyauth)
   - [Logger](#logger)
-  - [MCP](#mcp)
+  - [MCP [Beta]](#mcp)
   - [Monitor](#monitor)
   - [OpenAPI [Beta]](#openapi)
   - [Proxy](#proxy)
@@ -2325,7 +2325,7 @@ With `limiter.SlidingWindow`, `Retry-After` now says when the refused client's n
 Deprecated fields `Duration`, `Store`, and `Key` have been removed in v3. Use `Expiration`, `Storage`, and `KeyGenerator` instead.
 :::
 
-### MCP
+### MCP [Beta] {#mcp}
 
 Fiber now includes an [MCP middleware](./middleware/mcp.md) that exposes a Fiber app's tools to a Model Context
 Protocol (MCP) client, such as an AI assistant, over the Streamable HTTP transport. The protocol and the transport are

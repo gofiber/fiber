@@ -2,7 +2,7 @@
 id: mcp
 ---
 
-# MCP
+# MCP [Beta]
 
 The MCP middleware exposes the tools of a [Fiber](https://github.com/gofiber/fiber) app over the [Model Context Protocol](https://modelcontextprotocol.io)'s Streamable HTTP transport, so that an MCP client, such as an AI assistant, can list and call them.
 
