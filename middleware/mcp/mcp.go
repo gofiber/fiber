@@ -340,13 +340,13 @@ func Tool[In, Out any](s *Server, name, description string, h ToolHandler[In, Ou
 }
 
 // runTool runs h for a call the SDK runs on e's request, with a Fiber context of the call's own (see
-// requestEntry.acquire). A panic of h is answered with an error, as the recover middleware answers that of a
-// handler: the SDK runs h on a goroutine of its own, which the panic would take the process down with.
+// requestEntry.acquire). A panic of h, or of a Local it stored as the context closes it, is answered with an error,
+// as the recover middleware answers that of a handler: the SDK runs h on a goroutine of its own, which the panic
+// would take the process down with.
 //
 //nolint:nonamedreturns // the recover sets them
 func runTool[In, Out any](ctx context.Context, e *requestEntry, name string, h ToolHandler[In, Out], in In) (out Out, err error) {
 	c, cc := e.acquire()
-	defer e.release(c, cc)
 	defer func() {
 		if rec := recover(); rec != nil {
 			log.Errorw("panic recovered in MCP tool", "tool", name, "panic", rec, "stack", string(debug.Stack()))
@@ -354,6 +354,8 @@ func runTool[In, Out any](ctx context.Context, e *requestEntry, name string, h T
 			out, err = zero, errToolPanicked
 		}
 	}()
+	// After the recover, so that it runs first: the release closes the Locals the tool stored, and one may panic.
+	defer e.release(c, cc)
 	return h(ctx, c, in)
 }
 

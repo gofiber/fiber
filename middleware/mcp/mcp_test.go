@@ -705,6 +705,7 @@ func Test_KeepAliveWriter_CountsFromLastWrite(t *testing.T) {
 		return len(writes) > 0
 	}, 5*time.Second, time.Millisecond, "an idle stream got no comment")
 	// Right after a comment, so that the next one is due before the stream was idle again for the interval.
+	wrote := time.Now() // before the writer counts from the write, so no later than it counts from
 	_, err := w.Write([]byte("event"))
 	require.NoError(t, err)
 	require.Eventually(t, func() bool {
@@ -716,7 +717,7 @@ func Test_KeepAliveWriter_CountsFromLastWrite(t *testing.T) {
 	event := slices.Index(writes, "event")
 	require.Equal(t, ":\n\n", writes[event+1])
 	require.GreaterOrEqual(t, times[0].Sub(started), interval, "the first comment came before the stream was idle for the interval")
-	require.GreaterOrEqual(t, times[event+1].Sub(times[event]), interval, "the SDK's write did not put the next comment off")
+	require.GreaterOrEqual(t, times[event+1].Sub(wrote), interval, "the SDK's write did not put the next comment off")
 }
 
 // localCloser is a Local that records that it was closed.
@@ -771,4 +772,28 @@ func Test_Tool_CallCtx_LocalsClose(t *testing.T) {
 		"lent kept": false, "lent set": false, "lent replaced": false,
 		"owned replaced": true, "owned plain": true, "owned new": true,
 	}, apptest.Recv(t, closed, time.Second, "the middleware did not report"))
+}
+
+// panicCloser is a Local whose Close panics.
+type panicCloser struct{}
+
+func (panicCloser) Close() error { panic("close failed") }
+
+// Test_Tool_Panic_LocalClose answers a call with a failed tool result when a Local the tool stored panics as the
+// call's context closes it, once the tool returned, as it answers a tool that panics, and goes on serving.
+func Test_Tool_Panic_LocalClose(t *testing.T) {
+	t.Parallel()
+	srv := New(Config{Stateless: true, JSONResponse: true})
+	Tool(srv, "store", "", func(_ context.Context, c fiber.Ctx, _ struct{}) (struct{}, error) {
+		c.Locals("boom", panicCloser{})
+		return struct{}{}, nil
+	})
+	Tool(srv, "ping", "", func(context.Context, fiber.Ctx, struct{}) (struct{}, error) { return struct{}{}, nil })
+	app := fiber.New()
+	app.Use(srv.Handler())
+	body := apptest.Body(t, apptest.Expect(t, app, callRequest("/", "store"), fiber.StatusOK))
+	require.Contains(t, body, `"isError":true`)
+	require.Contains(t, body, errToolPanicked.Error())
+	require.NotContains(t, body, "close failed")
+	require.NotContains(t, apptest.Body(t, apptest.Expect(t, app, callRequest("/", "ping"), fiber.StatusOK)), `"isError":true`)
 }
