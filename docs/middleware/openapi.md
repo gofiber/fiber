@@ -347,8 +347,9 @@ The model provides:
   types read `form` tags and XML ones `xml` tags; a struct used for several gets
   a component for each (`_form`, `_xml`).
 - Nullability: pointer fields are nullable, spelled for the document's
-  version. Slice and map fields are not, though a nil one marshals as `null`;
-  see [Supported types](#supported-types).
+  version, and so are the pointer elements of a list or map, such as the items
+  of a `[]*string`. Slice and map fields are not, though a nil one marshals as
+  `null`; see [Supported types](#supported-types).
 
 :::caution Maps are raw schemas
 A `map[string]any` where a schema is expected is the schema itself, not
@@ -1789,7 +1790,8 @@ only one.
 A Go value passed to `Accepts`, `Returns`, `Params` or any helper that takes a
 schema is reflected into a JSON Schema. `SchemaOf` does the same, except that it
 inlines nested structs instead of referencing components and leaves pointer
-fields and fields tagged `openapi:"nullable"` non-nullable. Given a struct:
+fields, pointer elements and fields tagged `openapi:"nullable"` non-nullable.
+Given a struct:
 
 ```go
 type User struct {

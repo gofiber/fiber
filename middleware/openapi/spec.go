@@ -1047,10 +1047,10 @@ func contentEntry(mt *RouteMediaType, reg *schemaRegistry) map[string]any {
 	entry := map[string]any{}
 	if mt.SchemaRef != "" {
 		entry["schema"] = map[string]any{schemaKeyRef: mt.SchemaRef}
-	} else if resolved := reg.resolve(mt.Schema); len(resolved) > 0 {
+	} else if resolved := reg.resolveContent(mt.Schema); len(resolved) > 0 {
 		entry["schema"] = resolved
 	}
-	if item := reg.resolve(mt.ItemSchema); len(item) > 0 {
+	if item := reg.resolveContent(mt.ItemSchema); len(item) > 0 {
 		if reg.itemSchemas() {
 			entry["itemSchema"] = item
 		} else if _, hasSchema := entry["schema"]; !hasSchema {

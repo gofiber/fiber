@@ -1830,7 +1830,7 @@ func sseEvents(events map[string]any) (map[reflect.Type]string, modelSchema) {
 		case reflect.TypeFor[json.RawMessage]():
 			return map[string]any{}
 		default:
-			return typeModel{t: t}
+			return typeModel{t: t, content: true}
 		}
 	}
 	variant := func(name string) map[string]any {

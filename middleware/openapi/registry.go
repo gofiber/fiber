@@ -92,6 +92,16 @@ func (reg *schemaRegistry) resolve(schema any) map[string]any {
 	return typeSchema(reflect.TypeOf(schema), nil, reg)
 }
 
+// resolveContent resolves the schema of a media type, whose JSON holds the null a nil element of a list or map is
+// written as. A parameter or header value never does, so those resolve without it.
+func (reg *schemaRegistry) resolveContent(schema any) map[string]any {
+	resolved := reg.resolve(schema)
+	if _, isSchema := asMap(schema); !isSchema && len(resolved) > 0 {
+		reg.nullableElements(reflect.TypeOf(schema), resolved)
+	}
+	return resolved
+}
+
 // modelSchema is a schema built by the middleware whose schema positions may hold Go models (values or
 // reflect.Types), which are replaced by their types' schemas when the document is built, as in the schema of a
 // SchemaProvider.
@@ -99,7 +109,11 @@ type modelSchema map[string]any
 
 // typeModel stands for a Go type in a modelSchema. Unlike a reflect.Type, which the deep copy of a documented
 // schema would rebuild field by field, a struct with an unexported field is copied as it is.
-type typeModel struct{ t reflect.Type }
+type typeModel struct {
+	t reflect.Type
+	// content marks a value written as JSON, such as an SSE event's data, where a nil element is null.
+	content bool
+}
 
 // itemSchemas reports whether the document may carry itemSchema in a media type.
 func (reg *schemaRegistry) itemSchemas() bool {
@@ -390,6 +404,28 @@ func (reg *schemaRegistry) nullable(schema map[string]any) map[string]any {
 	return reg.dialect.nullable(schema)
 }
 
+// nullableElements lets the pointer elements of a list or map, at any depth, accept the null a nil one is written
+// as. It runs once the validate rules are in: they read an element schema the way it was before it was wrapped.
+func (reg *schemaRegistry) nullableElements(t reflect.Type, schema map[string]any) {
+	t = derefType(t)
+	keyword := schemaKeyItems
+	switch t.Kind() {
+	case reflect.Slice, reflect.Array:
+	case reflect.Map:
+		keyword = schemaKeyAdditional
+	default:
+		return
+	}
+	element, ok := schema[keyword].(map[string]any)
+	if reg == nil || !ok || hasCustomSchema(t, reg) {
+		return
+	}
+	reg.nullableElements(t.Elem(), element)
+	if t.Elem().Kind() == reflect.Pointer && !holdsFileHeaders(t.Elem()) {
+		schema[keyword] = reg.nullable(element)
+	}
+}
+
 // SchemaProvider is implemented by a type that describes its own schema, for what reflection cannot know: a
 // decimal written as a string, an ID with a pattern, an enum of constants, or a value that is one of several
 // types (see [OneOf]). The method may have a value or a pointer receiver and is called on a zero value, so it
@@ -641,7 +677,11 @@ func schemaValue(v any, visited map[reflect.Type]bool, reg *schemaRegistry) any 
 	case reflect.Type:
 		return typeSchemaOrAny(value, visited, reg)
 	case typeModel:
-		return typeSchemaOrAny(value.t, visited, reg)
+		schema := typeSchemaOrAny(value.t, visited, reg)
+		if value.content {
+			reg.nullableElements(value.t, schema)
+		}
+		return schema
 	}
 	if object, ok := asMap(v); ok {
 		return resolveSchemaModels(object, visited, reg)
