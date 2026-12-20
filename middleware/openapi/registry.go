@@ -671,14 +671,21 @@ func schemaValue(v any, visited map[reflect.Type]bool, reg *schemaRegistry) any 
 	case nil, bool, string:
 		return value
 	case reflect.Type:
-		return typeSchemaOrAny(value, visited, reg)
+		return reg.modelValue(value, visited)
 	case typeModel:
-		return typeSchemaOrAny(value.t, visited, reg)
+		return reg.modelValue(value.t, visited)
 	}
 	if object, ok := asMap(v); ok {
 		return resolveSchemaModels(object, visited, reg)
 	}
-	return typeSchemaOrAny(reflect.TypeOf(v), visited, reg)
+	return reg.modelValue(reflect.TypeOf(v), visited)
+}
+
+// modelValue reflects a Go model in a schema position, whose pointer elements accept null as a struct field's do.
+func (reg *schemaRegistry) modelValue(t reflect.Type, visited map[reflect.Type]bool) map[string]any {
+	schema := typeSchemaOrAny(t, visited, reg)
+	reg.nullableElements(t, schema)
+	return schema
 }
 
 func typeSchemaOrAny(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRegistry) map[string]any {

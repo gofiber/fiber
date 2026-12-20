@@ -508,6 +508,7 @@ func Test_OpenAPI_PointerElementsAreNullable(t *testing.T) {
 		spec := rfSpec(t, func(app *fiber.App) {
 			Doc(app.Post("/x", listUsers)).Accepts(nullableElementsModel{})
 			Doc(app.Post("/list", listUsers)).Accepts([]*nullableInner{})
+			TypedSSE(app, "/sse", map[string]any{"ids": []*int{}}, func(_ fiber.Ctx, _ *Empty, _ *SSESender) error { return nil })
 			Doc(app.Post("/form", listUsers)).Accepts(nullableElementsForm{}, fiber.MIMEMultipartForm)
 			Doc(app.Get("/q", listUsers)).Params(ParamInQuery, nullableElementsQuery{}).
 				Parameter("tags", ParamInQuery, false, []*string{}, "").
@@ -529,6 +530,9 @@ func Test_OpenAPI_PointerElementsAreNullable(t *testing.T) {
 
 		body := contentSchema(t, requireMap(t, modelOperation(t, spec, "/list", "post")["requestBody"]))
 		require.Equal(t, map[string]any{"type": "array", "items": tc.inner}, body, tc.version)
+		stream := requireMap(t, requireMap(t, requireMap(t, requireMap(t, modelOperation(t, spec, "/sse", "get")["responses"])["200"])["content"])["text/event-stream"])
+		event := requireMap(t, requireMap(t, stream["schema"])["items"])
+		require.Equal(t, map[string]any{"type": "array", "items": tc.null("integer", nil)}, requireMap(t, event["properties"])["data"], tc.version)
 
 		// An uploaded file part is never null, and neither a parameter nor a header carries one.
 		formContent := requireMap(t, requireMap(t, modelOperation(t, spec, "/form", "post")["requestBody"])["content"])
