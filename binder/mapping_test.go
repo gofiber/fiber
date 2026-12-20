@@ -511,6 +511,34 @@ func Test_EqualFieldType_EmbeddedStruct(t *testing.T) {
 	require.True(t, equalFieldType(&req, reflect.String, "title", "query"))
 }
 
+func Test_EqualFieldType_DashTaggedEmbedding(t *testing.T) {
+	t.Parallel()
+	type hiddenTags struct {
+		Tags string `query:"tags"`
+	}
+	type HiddenTags struct {
+		Tags string `query:"tags"`
+	}
+	type PublicTags struct {
+		Tags []string `query:"tags"`
+	}
+	type unexportedDash struct {
+		hiddenTags `query:"-"`
+		PublicTags
+	}
+	type exportedDash struct {
+		HiddenTags `query:"-"`
+		PublicTags
+	}
+	var nested struct{ unexportedDash }
+
+	// The decoder skips an embedding tagged "-", so its fields cannot make "tags" ambiguous.
+	for _, out := range []any{&unexportedDash{}, &exportedDash{}, &nested} {
+		require.True(t, equalFieldType(out, reflect.Slice, "tags", "query"))
+		require.False(t, equalFieldType(out, reflect.String, "tags", "query"))
+	}
+}
+
 func Test_EqualFieldType_RecursiveType(t *testing.T) {
 	t.Parallel()
 	type Node struct {
