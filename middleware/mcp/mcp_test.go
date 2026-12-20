@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -27,6 +26,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/loggertest"
 	"github.com/gofiber/fiber/v3/internal/tlstest"
 	"github.com/gofiber/fiber/v3/middleware/adaptor"
+	"github.com/gofiber/utils/v2"
 	"github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/require"
@@ -404,17 +404,28 @@ func Test_Handler_Stateless(t *testing.T) {
 
 // Test_Tool_RequestName does not let a client name the request of a call: the name is the middleware's, so a call
 // still finds its own request when the client sends one, which without a session means the name was dropped and in
-// a session that it was replaced, and a tool does not see the header on either path.
+// a session that it was replaced, and a tool does not see the header. That holds in an app that does not normalize
+// the names of headers, to which one in another case is another header, and to net/http the same one.
 func Test_Tool_RequestName(t *testing.T) {
 	t.Parallel()
-	for _, stateless := range []bool{false, true} {
-		t.Run(strconv.FormatBool(stateless), func(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		header    string
+		stateless bool
+		asSent    bool
+	}{
+		{name: "in a session", header: requestHeader},
+		{name: "without a session", header: requestHeader, stateless: true},
+		{name: "in a session, in another case", header: "x-fiber-mcp-request", asSent: true},
+		{name: "without a session, in another case", header: "X-FIBER-MCP-REQUEST", stateless: true, asSent: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			srv := New(Config{Transport: mcp.StreamableHTTPOptions{Stateless: stateless, JSONResponse: true}})
+			srv := New(Config{Transport: mcp.StreamableHTTPOptions{Stateless: tc.stateless, JSONResponse: true}})
 			Tool(srv, "name", "", func(_ context.Context, c fiber.Ctx, _ struct{}) (greetOut, error) {
 				return greetOut{Greeting: "name=" + c.Get(requestHeader)}, nil
 			})
-			app := fiber.New()
+			app := fiber.New(fiber.Config{DisableHeaderNormalizing: tc.asSent})
 			app.Use(srv.Handler())
 			_, client := serve(t, app)
 			session := connect(t, client, false)
@@ -424,7 +435,7 @@ func Test_Tool_RequestName(t *testing.T) {
 			req.Header.Set(fiber.HeaderContentType, fiber.MIMEApplicationJSON)
 			req.Header.Set(fiber.HeaderAccept, fiber.MIMEApplicationJSON+", "+fiber.MIMETextEventStream)
 			req.Header.Set(protocolHeader, oldProtocol)
-			req.Header.Set(requestHeader, "1")
+			req.Header[tc.header] = []string{"1"} // as written, which Set would not send
 			if id := session.ID(); id != "" {
 				req.Header.Set(sessionHeader, id)
 			}
@@ -801,8 +812,8 @@ func Test_FromContext_NoRequest(t *testing.T) {
 	require.ErrorContains(t, err, ErrNoContext.Error())
 }
 
-// Test_FromContext_Release gives back the Fiber context of a call once its handler returned: a Local the handler
-// stored is closed by then, and the context a handler kept answers no more.
+// Test_FromContext_Release gives back the Fiber context of a call once its handler returned: the context a handler
+// kept answers no more. A Local the handler stored is the handler's to close, and is left open.
 func Test_FromContext_Release(t *testing.T) {
 	t.Parallel()
 	closer := new(localCloser)
@@ -824,7 +835,7 @@ func Test_FromContext_Release(t *testing.T) {
 	app := fiber.New()
 	app.Use(srv.Handler())
 	require.Contains(t, apptest.Body(t, apptest.Expect(t, app, callRequest("/", "store"), fiber.StatusOK)), `"result"`)
-	require.True(t, closer.closed.Load(), "the Local the handler stored was not closed")
+	require.False(t, closer.closed.Load(), "the call closed the Local the handler stored")
 	_, ok := FromContext(kept)
 	require.False(t, ok, "the context of a call that returned still answers")
 }
@@ -980,8 +991,17 @@ func Test_New_AllowedOrigins_Invalid(t *testing.T) {
 // the session, and the owner's is served.
 func Test_Handler_SessionOwner(t *testing.T) {
 	t.Parallel()
-	srv := New(Config{SessionOwner: func(c fiber.Ctx) string { return c.Get(fiber.HeaderAuthorization) }})
-	Tool(srv, "ping", "", func(context.Context, fiber.Ctx, struct{}) (struct{}, error) { return struct{}{}, nil })
+	srv := New(Config{SessionOwner: func(c fiber.Ctx) string {
+		owner := utils.CopyString(c.Get(fiber.HeaderAuthorization))
+		c.Locals("owner", owner) // which a call is given, as any Local the request has when it reaches the SDK
+		return owner
+	}})
+	Tool(srv, "ping", "", func(_ context.Context, c fiber.Ctx, _ struct{}) (struct{}, error) {
+		if fiber.Locals[string](c, "owner") == "" {
+			return struct{}{}, errors.New("the call was not given the Local SessionOwner stored")
+		}
+		return struct{}{}, nil
+	})
 	app := fiber.New()
 	app.Use(srv.Handler())
 	_, client := serve(t, app)
@@ -992,8 +1012,9 @@ func Test_Handler_SessionOwner(t *testing.T) {
 	session, err := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1.0.0"}, nil).Connect(context.Background(), transport, options)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = session.Close() }) //nolint:errcheck // the test ended the session, which the DELETE then finds gone
-	_, err = session.CallTool(context.Background(), &mcp.CallToolParams{Name: "ping"})
+	result, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: "ping"})
 	require.NoError(t, err)
+	require.False(t, result.IsError, "the tool failed")
 
 	send := func(client *http.Client, method string) int {
 		req, reqErr := http.NewRequestWithContext(context.Background(), method, endpoint, strings.NewReader(`{"jsonrpc":"2.0","id":9,"method":"ping"}`))
@@ -1180,16 +1201,12 @@ func Test_Tool_CallCtx_Connection(t *testing.T) {
 }
 
 // Test_Tool_CallCtx_Hijack does not hand a later call what a call's context was built on once a tool hijacked it: a
-// hijack stays on a RequestCtx through its reset. The Locals the tool stored on it are closed all the same.
+// hijack stays on a RequestCtx through its reset.
 func Test_Tool_CallCtx_Hijack(t *testing.T) {
 	t.Parallel()
 	srv := New(Config{Transport: mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true}})
-	stored := make(chan *localCloser, 20)
 	Tool(srv, "hijack", "", func(_ context.Context, c fiber.Ctx, _ struct{}) (struct{}, error) {
 		c.RequestCtx().Hijack(func(net.Conn) {})
-		closer := new(localCloser)
-		c.Locals("closer", closer)
-		stored <- closer
 		return struct{}{}, nil
 	})
 	Tool(srv, "probe", "", func(_ context.Context, c fiber.Ctx, _ struct{}) (greetOut, error) {
@@ -1199,7 +1216,6 @@ func Test_Tool_CallCtx_Hijack(t *testing.T) {
 	app.Use(srv.Handler())
 	for range 20 {
 		apptest.Expect(t, app, callRequest("/", "hijack"), fiber.StatusOK)
-		require.True(t, apptest.Recv(t, stored, time.Second).closed.Load(), "a Local the tool stored on a context it hijacked was not closed")
 		require.Contains(t, apptest.Body(t, apptest.Expect(t, app, callRequest("/", "probe"), fiber.StatusOK)), "hijacked=false")
 	}
 }
@@ -1306,187 +1322,34 @@ func (c *localCloser) Close() error {
 	return nil
 }
 
-// closerSet is a Local that closes, of a type whose values cannot be compared.
-type closerSet map[string]*localCloser
-
-func (s closerSet) Close() error { return s["closed"].Close() }
-
-// valueCloser is a Local that closes, held by value: two of them with one closer are equal.
-type valueCloser struct{ closer *localCloser }
-
-func (v valueCloser) Close() error { return v.closer.Close() }
-
-// listCloser is a Local that closes, held by value, of a type whose values cannot be compared.
-type listCloser struct{ closers []*localCloser }
-
-func (l listCloser) Close() error { return l.closers[0].Close() }
-
-// nanCloser is a Local that closes whose value does not equal itself.
-type nanCloser struct {
-	closer *localCloser
-	nan    float64
-}
-
-func (n nanCloser) Close() error { return n.closer.Close() }
-
-// Test_Tool_CallCtx_LocalsClose closes, when a call returns, the Locals the tool stored on its context, as fasthttp
-// closes those of a request: one under a key of its own and one in place of a Local the request lent the call. The
-// Locals the request lent are the request's to close, so a call leaves those it did not replace open, whatever their
-// type: one that cannot be compared, one that does not equal itself, and one the tool stored again as it found it.
-func Test_Tool_CallCtx_LocalsClose(t *testing.T) {
+// Test_Tool_CallCtx_Locals closes nothing as a call returns: a Local the request lent the call is the request's to
+// close, which it does as it ends, and one the tool stored on its context, in place of one it was lent or under a
+// key of its own, is the tool's.
+func Test_Tool_CallCtx_Locals(t *testing.T) {
 	t.Parallel()
-	names := []string{"pointer", "map", "nan", "stored again", "list stored again", "replaced pointer", "replaced map"}
-	lent, owned := map[string]*localCloser{}, map[string]*localCloser{}
-	for _, name := range names {
-		lent[name] = new(localCloser)
-	}
-	for _, name := range []string{"replaced pointer", "replaced map", "plain", "new"} {
-		owned[name] = new(localCloser)
-	}
-	closed := make(chan map[string]bool, 1)
+	lent, replaced, stored := new(localCloser), new(localCloser), new(localCloser)
+	closed := make(chan [3]bool, 1)
 	app := fiber.New()
 	app.Use(func(c fiber.Ctx) error {
-		c.Locals("pointer", lent["pointer"])
-		c.Locals("map", closerSet{"closed": lent["map"]})
-		c.Locals("nan", nanCloser{closer: lent["nan"], nan: math.NaN()})
-		c.Locals("stored again", valueCloser{closer: lent["stored again"]})
-		c.Locals("list stored again", listCloser{closers: []*localCloser{lent["list stored again"]}})
-		c.Locals("replaced pointer", lent["replaced pointer"])
-		c.Locals("replaced map", closerSet{"closed": lent["replaced map"]})
-		c.Locals("plain", "text")
+		c.Locals("lent", lent)
 		err := c.Next()
-		// The call returned and the request has not ended yet, which closes what it lent.
-		state := map[string]bool{}
-		for name, closer := range lent {
-			state["lent "+name] = closer.closed.Load()
-		}
-		for name, closer := range owned {
-			state["owned "+name] = closer.closed.Load()
-		}
-		closed <- state
+		// The call returned and the request has not ended yet.
+		closed <- [3]bool{lent.closed.Load(), replaced.closed.Load(), stored.closed.Load()}
 		return err
 	})
 	srv := New(Config{Transport: mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true}})
 	Tool(srv, "store", "", func(_ context.Context, c fiber.Ctx, _ struct{}) (struct{}, error) {
-		c.Locals("stored again", valueCloser{closer: lent["stored again"]})
-		if list, ok := c.Locals("list stored again").(listCloser); ok {
-			c.Locals("list stored again", list) // a copy of the value it read
+		if c.Locals("lent") != lent {
+			return struct{}{}, errors.New("the call was not lent the Local of the request")
 		}
-		c.Locals("replaced pointer", owned["replaced pointer"])
-		c.Locals("replaced map", closerSet{"closed": owned["replaced map"]})
-		c.Locals("plain", owned["plain"])
-		c.Locals("new", owned["new"])
+		c.Locals("lent", replaced)
+		c.Locals("stored", stored)
 		return struct{}{}, nil
 	})
 	app.Use(srv.Handler())
-	apptest.Expect(t, app, callRequest("/", "store"), fiber.StatusOK)
-	require.Equal(t, map[string]bool{
-		"lent pointer": false, "lent map": false, "lent nan": false, "lent stored again": false, "lent list stored again": false,
-		"lent replaced pointer": false, "lent replaced map": false,
-		"owned replaced pointer": true, "owned replaced map": true, "owned plain": true, "owned new": true,
-	}, apptest.Recv(t, closed, time.Second, "the middleware did not report"))
-}
-
-// panicCloser is a Local whose Close panics.
-type panicCloser struct{}
-
-func (panicCloser) Close() error { panic("close failed") }
-
-// Test_Tool_Panic_LocalClose answers a call with a failed tool result when a Local the tool stored panics as the
-// call's context closes it, once the tool returned, as it answers a tool that panics, and goes on serving.
-func Test_Tool_Panic_LocalClose(t *testing.T) {
-	t.Parallel()
-	srv := New(Config{Transport: mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true}})
-	Tool(srv, "store", "", func(_ context.Context, c fiber.Ctx, _ struct{}) (struct{}, error) {
-		c.Locals("boom", panicCloser{})
-		return struct{}{}, nil
-	})
-	Tool(srv, "ping", "", func(context.Context, fiber.Ctx, struct{}) (struct{}, error) { return struct{}{}, nil })
-	app := fiber.New()
-	app.Use(srv.Handler())
-	body := apptest.Body(t, apptest.Expect(t, app, callRequest("/", "store"), fiber.StatusOK))
-	require.Contains(t, body, `"isError":true`)
-	require.Contains(t, body, errToolPanicked.Error())
-	require.NotContains(t, body, "close failed")
-	require.NotContains(t, apptest.Body(t, apptest.Expect(t, app, callRequest("/", "ping"), fiber.StatusOK)), `"isError":true`)
-}
-
-// mixed holds a field of each kind isLent tells apart by what it holds rather than by what it refers to.
-type mixed struct {
-	value any
-	text  string
-	list  [2]float32
-	pair  complex128
-	count int
-	set   bool
-}
-
-// closerFunc is a Local that closes, held as a function.
-type closerFunc func() error
-
-func (f closerFunc) Close() error { return f() }
-
-// closerOf returns a closerFunc that closes c. It is not inlined, so that what it returns for two closers are two
-// closures of one function, which share its code.
-//
-//go:noinline
-func closerOf(c *localCloser) closerFunc { return func() error { return c.Close() } }
-
-// funcHolder is a Local that closes, held by value, with a function in a field and one in an interface value.
-type funcHolder struct {
-	held   any
-	closer closerFunc
-}
-
-func (h funcHolder) Close() error { return h.closer() }
-
-// Test_IsLent tells the value a request lent a call, or a copy of it, from another value, whatever its type: by what
-// it refers to, where it refers to something, and by what it holds otherwise, a NaN being the NaN it was.
-func Test_IsLent(t *testing.T) {
-	t.Parallel()
-	one, other := new(localCloser), new(localCloser)
-	fn, ch, list := func() {}, make(chan int), []int{1, 2, 3}
-	closeOne := closerOf(one)
-	nested := funcHolder{held: closeOne, closer: closeOne} // whose functions have no address once an interface value holds it
-	nan := math.NaN()
-	held := mixed{value: one, text: "a", list: [2]float32{1, float32(nan)}, pair: complex(nan, 1), count: 1, set: true}
-	for _, tc := range []struct {
-		current any
-		lent    any
-		name    string
-		want    bool
-	}{
-		{name: "the same pointer", current: one, lent: one, want: true},
-		{name: "another pointer", current: other, lent: one},
-		{name: "a value of another type", current: valueCloser{closer: one}, lent: one},
-		{name: "no value", current: nil, lent: one},
-		{name: "no value for none", current: nil, lent: nil, want: true},
-		{name: "the same function", current: fn, lent: fn, want: true},
-		{name: "another function", current: func() {}, lent: fn},
-		{name: "the same closure", current: closeOne, lent: closeOne, want: true},
-		{name: "another closure of the same function", current: closerOf(other), lent: closeOne},
-		{name: "a struct of the same closure", current: funcHolder{closer: closeOne}, lent: funcHolder{closer: closeOne}, want: true},
-		{name: "a struct of another closure of the same function", current: funcHolder{closer: closerOf(other)}, lent: funcHolder{closer: closeOne}},
-		{name: "a struct of an interface value of the same closure", current: funcHolder{held: closeOne}, lent: funcHolder{held: closeOne}, want: true},
-		{name: "a struct of an interface value of another closure", current: funcHolder{held: closerOf(other)}, lent: funcHolder{held: closeOne}},
-		{name: "a struct of a struct of the same closures", current: funcHolder{held: nested}, lent: funcHolder{held: nested}, want: true},
-		{name: "the same channel", current: ch, lent: ch, want: true},
-		{name: "another channel", current: make(chan int), lent: ch},
-		{name: "the same slice", current: list, lent: list, want: true},
-		{name: "less of the same slice", current: list[:2], lent: list},
-		{name: "another slice of the same elements", current: []int{1, 2, 3}, lent: list},
-		{name: "a copy of a struct", current: held, lent: held, want: true},
-		{name: "a struct of another pointer", current: mixed{value: other, text: "a", list: held.list, pair: held.pair, count: 1, set: true}, lent: held},
-		{name: "a struct of another string", current: mixed{value: one, text: "b", list: held.list, pair: held.pair, count: 1, set: true}, lent: held},
-		{name: "a struct of another array", current: mixed{value: one, text: "a", list: [2]float32{2, float32(nan)}, pair: held.pair, count: 1, set: true}, lent: held},
-		{name: "a struct of another complex", current: mixed{value: one, text: "a", list: held.list, pair: complex(nan, 2), count: 1, set: true}, lent: held},
-		{name: "a struct of another integer", current: mixed{value: one, text: "a", list: held.list, pair: held.pair, count: 2, set: true}, lent: held},
-		{name: "a struct of another bool", current: mixed{value: one, text: "a", list: held.list, pair: held.pair, count: 1}, lent: held},
-		{name: "a struct without its interface value", current: mixed{text: "a", list: held.list, pair: held.pair, count: 1, set: true}, lent: held},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			require.Equal(t, tc.want, isLent(tc.current, tc.lent))
-		})
-	}
+	require.Contains(t, apptest.Body(t, apptest.Expect(t, app, callRequest("/", "store"), fiber.StatusOK)), `"result"`)
+	require.Equal(t, [3]bool{}, apptest.Recv(t, closed, time.Second, "the middleware did not report"))
+	require.Eventually(t, lent.closed.Load, time.Second, time.Millisecond, "the request did not close its Local as it ended")
+	require.False(t, replaced.closed.Load(), "the call closed what the tool stored in place of a Local it was lent")
+	require.False(t, stored.closed.Load(), "the call closed what the tool stored")
 }

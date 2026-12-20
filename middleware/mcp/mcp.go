@@ -19,30 +19,22 @@ package mcp
 
 import (
 	"context"
-	"crypto/tls"
 	"errors"
 	"io"
-	"math"
-	"net"
 	"net/http"
-	"net/netip"
 	"net/url"
-	"reflect"
 	"runtime/debug"
 	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
-	"unsafe"
 
 	"github.com/gofiber/utils/v2"
 	utilsstrings "github.com/gofiber/utils/v2/strings"
 	gomcp "github.com/modelcontextprotocol/go-sdk/mcp"
-	"github.com/valyala/fasthttp"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/origin"
-	"github.com/gofiber/fiber/v3/internal/requesthold"
 	"github.com/gofiber/fiber/v3/internal/schemehost"
 	"github.com/gofiber/fiber/v3/log"
 	"github.com/gofiber/fiber/v3/middleware/adaptor"
@@ -61,7 +53,7 @@ var ErrOriginNotAllowed = fiber.NewError(fiber.StatusForbidden, "mcp: the origin
 // names another owner for than for the request that opened the session.
 var ErrSessionOwner = fiber.NewError(fiber.StatusForbidden, "mcp: the session is another's")
 
-// errToolPanicked answers a call whose tool panicked, or a Local it stored as the call's context closed it. The panic itself is logged with its stack and not sent to the
+// errToolPanicked answers a call whose tool panicked. The panic itself is logged with its stack and not sent to the
 // client, as the response to a request whose net/http handler panicked tells no more than that.
 var errToolPanicked = errors.New("mcp: the tool panicked")
 
@@ -104,8 +96,8 @@ type sessionRequest struct {
 	refused   bool   // the session is another's: the request was not served
 }
 
-// ctxKey is the key under which the handler leaves the request's app for the SDK's handler, which builds the Fiber
-// context of each tool call of the request in it (see requestEntry.acquire).
+// ctxKey is the key under which the handler leaves the SDK's handler the copy of a request that carries calls, of
+// which the Fiber context of each call is built (see call).
 type ctxKey struct{}
 
 // ToolHandler is a tool: it is called with the context of the call, a Fiber
@@ -118,16 +110,17 @@ type ctxKey struct{}
 // StreamKeepAlive on a streamed response and not at all on one sent in one piece
 // (see Config.Transport).
 //
-// c is a context of the call's own, which holds what the request that carried
-// the call held when it reached the handler: its method, path, headers, IP and
-// Locals, and c.Context() answers with the values of that request's context. It
-// reads the Locals and the headers an earlier middleware set, but it is not the
-// request's: what a tool writes to it reaches no response, the route's params are
-// not set, and a value a Local holds is the request's own, which the middleware
-// that stored it may change or release once the response streams. A value a tool
-// stores in a Local is closed when the tool returns if it is an io.Closer, as one
-// of a request is when the request ends. c is valid only until the tool returns:
-// do not keep it.
+// c is a context of the call's own, built of a copy of the request that carried
+// the call (see fiber.CopyContext), which holds what the request held when it
+// reached the handler: its method, path, headers, IP and Locals, and c.Context()
+// answers with the values of that request's context. It reads the Locals and the
+// headers an earlier middleware set, but it is not the request's: what a tool
+// writes to it reaches no response, the route's params are not set, and a value
+// a Local holds is the request's own, which the middleware that stored it may
+// change or release once the response streams. A value a tool stores in a Local
+// is not closed when the tool returns, as one of a request is when the request
+// ends: close what you store. c is valid only until the tool returns: do not
+// keep it.
 //
 // An error is returned to the client as a failed tool result, as is a panic, which
 // is logged with its stack; the status of the response stays 200.
@@ -261,13 +254,11 @@ var lastRequest atomic.Uint64
 // requestEntry is what the tool calls of a request read of it, taken as the SDK's handler started on it, and the
 // number of those calls the SDK is running. A requestEntry is never copied after its first use.
 type requestEntry struct {
-	ctx    context.Context      //nolint:containedctx // the context the SDK's handler was given, for c.Context() of a call
-	req    *http.Request        // the request: its method, target, header, host and remote address
-	locals *requesthold.Context // the Locals the request had when it reached the handler, and the address it arrived at
-	app    *fiber.App           // the app the request ran on, whose context a call is given
-	index  *requestIndex        // the index of the server that answers the request, which counts the calls
-	calls  sync.WaitGroup
-	ended  bool // the request was answered: no call is counted on it anymore
+	ctx   context.Context    //nolint:containedctx // the context the SDK's handler was given, for c.Context() of a call
+	from  *fiber.ContextCopy // what the request held when it reached the handler, of which a call's context is built
+	index *requestIndex      // the index of the server that answers the request, which counts the calls
+	calls sync.WaitGroup
+	ended bool // the request was answered: no call is counted on it anymore
 }
 
 // begin indexes e and returns the name it is indexed under.
@@ -302,8 +293,8 @@ func (i *requestIndex) hold(e *requestEntry) bool {
 }
 
 // end stops answering for e, indexed under name unless that is empty, and waits for the calls counted on it.
-// fasthttp reuses a request once its handler returns, and the context of a call the SDK goes on running after the
-// request's context is canceled is built of the request's header, which must not be read past that.
+// The copy of the request, of which the context of a call is built, is given back once it returns: a call the SDK
+// goes on running after the request's context is canceled must have returned by then.
 func (i *requestIndex) end(name string, e *requestEntry) {
 	i.mu.Lock()
 	e.ended = true
@@ -326,14 +317,16 @@ func (s *Server) entryOf(ctx context.Context, req gomcp.Request) (*requestEntry,
 	return e, ok && e.index.hold(e)
 }
 
-// call is the Fiber context of a message the SDK handles for a request, which is built when a handler first asks
-// for it and given back once the message is handled (see requestEntry.acquire).
+// call is the Fiber context of a message the SDK handles for a request, which is built of the copy of the request
+// when a handler first asks for it and given back once the message is handled. It is a context of the call's own:
+// once the SDK streams the response, the handler returns while the call goes on, and the handlers in front of it go
+// on with the request's context, which then goes back to the pool.
 type call struct {
-	entry *requestEntry
-	c     fiber.CustomCtx
-	cc    *callCtx
-	mu    sync.Mutex
-	done  bool // the message was handled: the context is no handler's anymore
+	entry    *requestEntry
+	c        fiber.Ctx
+	giveBack func()
+	mu       sync.Mutex
+	done     bool // the message was handled: the context is no handler's anymore
 }
 
 // ctx returns the Fiber context of the call, unless its message was handled.
@@ -344,27 +337,27 @@ func (k *call) ctx() (fiber.Ctx, bool) {
 		return nil, false
 	}
 	if k.c == nil {
-		k.c, k.cc = k.entry.acquire()
+		k.c, k.giveBack = k.entry.from.Ctx()
+		k.c.SetContext(k.entry.ctx)
 	}
 	return k.c, true
 }
 
-// release gives back the Fiber context of the call, if a handler asked for it. It closes the Locals the handler
-// stored, and one may panic.
+// release gives back the Fiber context of the call, if a handler asked for it.
 func (k *call) release() {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	k.done = true
-	if c, cc := k.c, k.cc; c != nil {
-		k.c, k.cc = nil, nil
-		k.entry.release(c, cc)
+	if k.c != nil {
+		k.giveBack()
+		k.c, k.giveBack = nil, nil
 	}
 }
 
 // receive is the middleware the server runs every request it receives through: it gives the context of a request
 // that came with a request of a Fiber app its call, for FromContext, and gives the call's Fiber context back once
-// the request is handled, by the handler and by the middleware an app added around it. A panic of those, or of a
-// Local the handler stored as the context closes it, is answered with an error, as the recover middleware answers
+// the request is handled, by the handler and by the middleware an app added around it. A panic of those is answered
+// with an error, as the recover middleware answers
 // that of a Fiber handler: the SDK runs a handler on a goroutine of its own, which the panic would take the process
 // down with. The call of a tool is answered with a failed tool result, as an error of the tool is.
 func (s *Server) receive(next gomcp.MethodHandler) gomcp.MethodHandler {
@@ -385,7 +378,7 @@ func (s *Server) receive(next gomcp.MethodHandler) gomcp.MethodHandler {
 				result, err = panicked(method, req)
 			}
 		}()
-		// After the recover, so that it runs first: it closes the Locals the handler stored, and one may panic.
+		// After the recover, so that it runs first, and a panic of it is answered too.
 		defer k.release()
 		return next(context.WithValue(ctx, callKey{}, k), method, req)
 	}
@@ -429,6 +422,30 @@ func callOf(ctx context.Context) (*call, fiber.Ctx, bool) {
 	return k, c, ok
 }
 
+// dropRequestName takes off the request of c the header a client named the request in. The name of a request is
+// the middleware's to give (see requestHeader), and a tool is not to see one a client sent. An app that does not
+// normalize the names of headers takes the header in another case for another one, so it is looked for in any.
+func dropRequestName(c fiber.Ctx) {
+	header := &c.Request().Header
+	header.Del(requestHeader)
+	if !c.App().Config().DisableHeaderNormalizing {
+		return
+	}
+	var name []byte
+	for found := true; found; {
+		found = false
+		for key := range header.All() {
+			if utils.EqualFold(utils.UnsafeString(key), requestHeader) {
+				name, found = append(name[:0], key...), true
+				break
+			}
+		}
+		if found {
+			header.DelBytes(name)
+		}
+	}
+}
+
 // isStateless reports whether a request that says it is of the protocol version is served without a session: one
 // of a revision that has none, whatever its method, as a client of it has no stream to open and no session to end.
 // A version is the date of its revision, and what is none is left to the handler with sessions, which refuses a
@@ -465,7 +482,15 @@ func New(config ...Config) *Server {
 	keepAlive := cfg.Transport.StreamKeepAlive
 	adapted := adaptor.HTTPHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var ctx context.Context = newSteadyContext(r.Context())
-		r.Header.Del(requestHeader) // the name of a request is the middleware's to give
+		// The name of a request is the middleware's to give (see requestHeader). The handler below dropped one the
+		// client sent from the request as the app reads it; this drops it as net/http reads it, which is how a call
+		// reads the name, whatever the app made of the header.
+		r.Header.Del(requestHeader)
+		// The handler below leaves the copy of a request that carries calls, which is given back once they returned.
+		requestCopy, copied := r.Context().Value(ctxKey{}).(*fiber.ContextCopy)
+		if copied {
+			defer requestCopy.Release()
+		}
 		transport, inSession := stateless, false
 		if sessions != nil && !isStateless(r.Header.Get(protocolHeader)) {
 			transport, inSession = sessions, true
@@ -486,11 +511,8 @@ func New(config ...Config) *Server {
 				defer cancel()
 				w, ctx = &cancelWriter{ResponseWriter: w, cancel: cancel}, streamCtx
 			}
-			// The handler below leaves the app, and the adaptor hands the request over with the Locals.
-			app, hasApp := r.Context().Value(ctxKey{}).(*fiber.App)
-			locals, hasLocals := r.Context().(*requesthold.Context)
-			if hasApp && hasLocals {
-				e := &requestEntry{req: r, locals: locals, app: app, index: &s.requests}
+			if copied {
+				e := &requestEntry{from: requestCopy, index: &s.requests}
 				name := ""
 				if inSession {
 					e.ctx = ctx
@@ -519,14 +541,21 @@ func New(config ...Config) *Server {
 		// With the first request rather than in New, so that it runs before the middleware an app added to the
 		// SDK's server since, which then finds the call in its context: the SDK runs the last one added first.
 		s.hook.Do(func() { s.server.AddReceivingMiddleware(s.receive) })
-		c.Locals(ctxKey{}, c.App())
-		if s.owners == nil {
-			return adapted(c)
-		}
+		dropRequestName(c)
 		// A request in a session is its owner's only; one in no session opens one, which the SDK names in the
 		// response, or is refused by the SDK. Which it is, the SDK's handler tells (see sessionRequest). The owner
 		// is copied, as the name of the session is below: either may be read of the request, which fasthttp reuses.
-		sr := &sessionRequest{owner: utils.CopyString(cfg.SessionOwner(c))}
+		var sr *sessionRequest
+		if s.owners != nil {
+			sr = &sessionRequest{owner: utils.CopyString(cfg.SessionOwner(c))}
+		}
+		// Copied last, with every Local the request has, one SessionOwner stored among them.
+		if c.Method() == fiber.MethodPost { // the only requests that carry calls
+			c.Locals(ctxKey{}, fiber.CopyContext(c))
+		}
+		if sr == nil {
+			return adapted(c)
+		}
 		c.Locals(ownerKey{}, sr)
 		err := adapted(c)
 		switch {
@@ -762,209 +791,6 @@ func Prompt(s *Server, p *gomcp.Prompt, h PromptHandler) {
 		return h(ctx, c, req)
 	})
 }
-
-// callCtx is what the Fiber context of a tool call is built on: a RequestCtx of its own, which holds a copy of what
-// the request that carried the call held when it reached the handler, and the connection it reports, which has the
-// addresses and the TLS state of the request's.
-type callCtx struct {
-	tls  tlsCallConn
-	conn callConn
-	fctx fasthttp.RequestCtx
-}
-
-// callCtxPool holds the callCtx of calls that returned. It has no New: acquire makes one when it is empty.
-var callCtxPool sync.Pool
-
-// acquire returns the Fiber context of a call the SDK runs on e's request, which release gives back. It is a context
-// of the call's own, built on a copy of the method, the target, the header, the addresses and the Locals the request
-// had when it reached the handler, as the SDK's handler is given them: once the SDK streams the response, the handler
-// returns while the call goes on, and the handlers in front of it go on with the request's context, which then goes
-// back to the pool.
-func (e *requestEntry) acquire() (fiber.CustomCtx, *callCtx) {
-	cc, ok := callCtxPool.Get().(*callCtx)
-	if !ok {
-		cc = new(callCtx)
-	}
-	r := e.req
-	cc.conn.remote, cc.conn.local = addrOf(r.RemoteAddr), e.locals.LocalAddr()
-	var conn net.Conn = &cc.conn
-	if r.TLS != nil {
-		cc.tls.callConn, cc.tls.state = cc.conn, r.TLS
-		conn = &cc.tls
-	}
-	fctx := &cc.fctx
-	// What a tool logs through the context goes where the request's does: to the logger of the app's server.
-	fctx.Init2(conn, e.app.Server().Logger, true)
-	req := &fctx.Request
-	req.Header.SetMethod(r.Method)
-	req.SetRequestURI(r.RequestURI)
-	req.Header.SetHost(r.Host)
-	req.Header.SetProtocol(r.Proto)
-	for key, values := range r.Header {
-		if key == requestHeader {
-			continue // the middleware's, for the call to find the request by
-		}
-		for _, value := range values {
-			req.Header.Add(key, value)
-		}
-	}
-	e.locals.VisitLocals(func(key, value any) {
-		switch key.(type) {
-		case ctxKey, ownerKey, requesthold.UserContextKey: // what the SDK's handler is left, and c.Context(), set below
-		default:
-			fctx.SetUserValue(key, value)
-		}
-	})
-	c := e.app.AcquireCtx(fctx)
-	c.SetContext(e.ctx)
-	return c, cc
-}
-
-// release gives back the Fiber context of a call and what acquire built it on.
-func (e *requestEntry) release(c fiber.CustomCtx, cc *callCtx) {
-	e.app.ReleaseCtx(c)
-	// The reset closes the values that close, as fasthttp's server does as a request ends. Those the request lent the
-	// call are the request's to close, so they are taken off first; one the tool stored in their place is the call's.
-	e.locals.VisitLocals(func(key, value any) {
-		if _, closes := value.(io.Closer); closes && isLent(cc.fctx.UserValue(key), value) {
-			cc.fctx.RemoveUserValue(key)
-		}
-	})
-	cc.fctx.Request.Reset()
-	cc.fctx.Response.Reset()
-	cc.conn = callConn{}
-	cc.tls = tlsCallConn{}
-	if cc.fctx.Hijacked() {
-		return // a hijack stays on a RequestCtx through its reset, so it is not handed to a later call
-	}
-	callCtxPool.Put(cc)
-}
-
-// isLent reports whether current, the value of a Local as a call left it, is still lent, the value the request lent
-// the call: that very value, or a copy of it, as a tool leaves that stores again what it read. Equality would not
-// tell: a value that holds a NaN does not equal itself, and two maps or two values that hold a slice cannot be
-// compared at all.
-func isLent(current, lent any) bool {
-	return identical(placed(current), placed(lent))
-}
-
-// placed returns a copy of v at an address of its own, so that a function it is or holds, in a field or an
-// element, has an address to be read at (see closure).
-func placed(v any) reflect.Value {
-	value := reflect.ValueOf(v)
-	if !value.IsValid() {
-		return value
-	}
-	at := reflect.New(value.Type()).Elem()
-	at.Set(value)
-	return at
-}
-
-// identical reports whether a and b are one value or copies of one: of one type, and referring to the same pointer,
-// map, channel, closure or slice, or holding identical fields or elements, where a NaN is identical to a NaN.
-func identical(a, b reflect.Value) bool {
-	if !a.IsValid() || !b.IsValid() {
-		return a.IsValid() == b.IsValid() // a nil interface value, which is identical to another
-	}
-	if a.Type() != b.Type() {
-		return false
-	}
-	switch a.Kind() {
-	case reflect.Pointer, reflect.Map, reflect.Chan, reflect.UnsafePointer:
-		return a.UnsafePointer() == b.UnsafePointer()
-	case reflect.Func:
-		return closure(a) == closure(b)
-	case reflect.Slice:
-		return a.UnsafePointer() == b.UnsafePointer() && a.Len() == b.Len() && a.Cap() == b.Cap()
-	case reflect.Interface:
-		return identical(held(a), held(b))
-	case reflect.Struct:
-		for i := range a.NumField() {
-			if !identical(a.Field(i), b.Field(i)) {
-				return false
-			}
-		}
-		return true
-	case reflect.Array:
-		for i := range a.Len() {
-			if !identical(a.Index(i), b.Index(i)) {
-				return false
-			}
-		}
-		return true
-	case reflect.Float32, reflect.Float64:
-		return sameFloat(a.Float(), b.Float())
-	case reflect.Complex64, reflect.Complex128:
-		x, y := a.Complex(), b.Complex()
-		return sameFloat(real(x), real(y)) && sameFloat(imag(x), imag(y))
-	default:
-		// A bool, an integer or a string, which reflect compares without their unexported fields being read out.
-		return a.Equal(b)
-	}
-}
-
-// closure returns what tells the function v from another: the closure it refers to, which is the word a function
-// value is, read at the address of v. reflect only tells the code of a function, which the closures of one function
-// share, so two of them that close over different values would count as one. A function with no address, which is
-// one in a value that an interface value in the Local holds, is told by its code.
-func closure(v reflect.Value) unsafe.Pointer {
-	if !v.CanAddr() {
-		return v.UnsafePointer()
-	}
-	return *(*unsafe.Pointer)(v.Addr().UnsafePointer()) // the word of a function value
-}
-
-// held returns the value the interface value v holds. A function it holds is returned at an address, for closure:
-// that of the second word of v, which is the function, as an interface value holds a function in it.
-func held(v reflect.Value) reflect.Value {
-	e := v.Elem()
-	if !e.IsValid() || e.Kind() != reflect.Func || !v.CanAddr() {
-		return e
-	}
-	words := (*[2]unsafe.Pointer)(v.Addr().UnsafePointer())          // the type and the data of an interface value
-	return reflect.NewAt(e.Type(), unsafe.Pointer(&words[1])).Elem() //nolint:gosec // the function the interface value holds
-}
-
-// sameFloat reports whether x and y are equal or both NaN.
-func sameFloat(x, y float64) bool {
-	return x == y || (math.IsNaN(x) && math.IsNaN(y))
-}
-
-// addrOf returns the address s names, as a request's RemoteAddr does: an IP and a port. Any other, such as that of a
-// Unix socket, is nil, which fasthttp reports as 0.0.0.0.
-func addrOf(s string) net.Addr {
-	ap, err := netip.ParseAddrPort(s)
-	if err != nil {
-		return nil
-	}
-	return net.TCPAddrFromAddrPort(ap)
-}
-
-// callConn is the connection a call's RequestCtx reports: the addresses of the request's. It carries no bytes.
-type callConn struct {
-	remote, local net.Addr // a nil remote is one addrOf could not read, which fasthttp reports as 0.0.0.0
-}
-
-func (*callConn) Read([]byte) (int, error)         { return 0, io.EOF }
-func (*callConn) Write(p []byte) (int, error)      { return len(p), nil }
-func (*callConn) Close() error                     { return nil }
-func (c *callConn) LocalAddr() net.Addr            { return c.local }
-func (c *callConn) RemoteAddr() net.Addr           { return c.remote }
-func (*callConn) SetDeadline(time.Time) error      { return nil }
-func (*callConn) SetReadDeadline(time.Time) error  { return nil }
-func (*callConn) SetWriteDeadline(time.Time) error { return nil }
-
-// tlsCallConn is the callConn of a request that came over TLS, which fasthttp tells by its ConnectionState method,
-// so that c.Secure and c.Scheme of a call answer as for the request.
-type tlsCallConn struct {
-	state *tls.ConnectionState
-	callConn
-}
-
-func (c *tlsCallConn) ConnectionState() tls.ConnectionState { return *c.state }
-
-// Handshake does nothing: the connection of the request made it.
-func (*tlsCallConn) Handshake() error { return nil }
 
 // Handler serves the server's Streamable HTTP endpoint on every request that
 // reaches it. Register it on the routes of the endpoint, with Use for all paths.

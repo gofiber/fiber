@@ -65,31 +65,6 @@ func Test_Context_Value(t *testing.T) {
 	require.Nil(t, ctx.UserValue(handoffKey{}), "the handler takes the offer")
 }
 
-// Test_Context_VisitLocals visits the user values of the request as the handler found them, which its request context
-// answers with first: not the hold, nor a value stored once the handler started. LocalAddr is the address it answers
-// http.LocalAddrContextKey with.
-func Test_Context_VisitLocals(t *testing.T) {
-	t.Parallel()
-	ctx := newCtx()
-	ctx.SetUserValue(ctxKey("local"), "from-locals")
-	ctx.SetUserValue("name", "string key")
-	Offer(&offerCtx{rctx: ctx}, "", nil, false)
-
-	var hc *Context
-	serve(ctx, func(_ http.ResponseWriter, r *http.Request) {
-		if c, ok := r.Context().(*Context); ok {
-			hc = c
-		}
-		ctx.SetUserValue(ctxKey("late"), "after the start")
-	})
-	require.NotNil(t, hc, "the handler's request context is not a Context")
-	require.Equal(t, hc.Value(http.LocalAddrContextKey), hc.LocalAddr())
-	require.Equal(t, net.Addr(&net.TCPAddr{IP: net.IPv4zero}), hc.LocalAddr())
-	got := map[any]any{}
-	hc.VisitLocals(func(key, value any) { got[key] = value })
-	require.Equal(t, map[any]any{ctxKey("local"): "from-locals", "name": "string key"}, got)
-}
-
 // Test_Offer_ContextThatReadsTheLocals pins that a c.Context() that ends in the user values of the request, as one
 // derived from c or from its RequestCtx does, answers with none of its values: the locals are read as copied.
 func Test_Offer_ContextThatReadsTheLocals(t *testing.T) {
