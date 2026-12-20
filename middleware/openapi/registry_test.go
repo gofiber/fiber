@@ -559,6 +559,22 @@ func Test_OpenAPI_EmptyResponseDescriptionFallsBack(t *testing.T) {
 	}
 }
 
+type quotedJSONParams struct {
+	Level int `query:"lvl" json:"lvl,string" validate:"oneof=1 2"`
+	Page  int `query:"page" json:"page,string" validate:"gte=1"`
+	Mode  int `query:"mode" json:"mode,string" validate:"eq=3"`
+}
+
+func Test_OpenAPI_ParamsKeepRulesOfQuotedJSONFields(t *testing.T) {
+	t.Parallel()
+	spec := rfSpec(t, func(app *fiber.App) { Doc(app.Get("/p", listUsers)).Params(ParamInQuery, quotedJSONParams{}) })
+	params := chainParams(t, modelOperation(t, spec, "/p", "get"))
+	// The json ,string option quotes the number only in a JSON body, so a query integer keeps its rules.
+	require.Equal(t, map[string]any{"type": "integer", "enum": []any{1.0, 2.0}}, params["query:lvl"]["schema"])
+	require.Equal(t, map[string]any{"type": "integer", "minimum": 1.0}, params["query:page"]["schema"])
+	require.Equal(t, map[string]any{"type": "integer", "enum": []any{3.0}}, params["query:mode"]["schema"])
+}
+
 func Test_OpenAPI_ParameterSchemaKeepsItsOwnType(t *testing.T) {
 	t.Parallel()
 	spec := rfSpec(t, func(app *fiber.App) {

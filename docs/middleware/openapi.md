@@ -1926,7 +1926,13 @@ empty value would break are left out: `min`, `gte`, `gt`, `len`, `oneof`, `eq`,
 `ascii`. On a pointer field `omitempty` leaves every rule in, as the validator
 skips only a nil pointer. A `[]byte` gets base64 character counts, a number
 quoted with `json:",string"` gets no bounds, and a rule the schema cannot
-express is ignored.
+express is ignored. Neither of those two gets an `enum` from `oneof`, `eq` or
+`ne`, since the validator compares the bytes or the number and not its JSON
+text. A byte slice that marshals itself, such as `net.IP`, gets no bounds and
+no `enum` either, as its text can be of any length, and in a parameter
+`json:",string"` changes nothing. Rules after `dive` treat an element as they would a field of its type,
+so a `[]byte` element gets base64 counts and `omitempty` keeps every rule on a
+pointer element.
 
 ### Describing the struct itself
 
