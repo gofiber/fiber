@@ -106,7 +106,7 @@ func (l lifecycle[H]) New() fiber.Handler {
 
 		key := cfg.KeyGenerator(c)
 		if check != nil && !check.oneIP(c, key) {
-			check.warn()
+			check.warn(key)
 			if cfg.RequireClientIP {
 				return ErrNoClientIP
 			}

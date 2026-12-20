@@ -168,8 +168,8 @@ func Test_Limiter_ErrNoClientIP(t *testing.T) {
 }
 
 // Test_Limiter_WarnsOnceWhenKeyIsNotOneIP pins that a limiter logs one warning the first time its default key is
-// not one IP address, and none for a key that is one or a key the app generates. It runs serially because it
-// captures the package-global logger.
+// not one IP address, another the first time it is empty, and none for a key that is one address or a key the app
+// generates. It runs serially because it captures the package-global logger.
 // conventions:ignore parallel: replaces the package-global logger output and context format
 func Test_Limiter_WarnsOnceWhenKeyIsNotOneIP(t *testing.T) {
 	logged := loggertest.CaptureContextLog(t, "")
@@ -196,21 +196,32 @@ func Test_Limiter_WarnsOnceWhenKeyIsNotOneIP(t *testing.T) {
 		require.Zero(t, warnings(), quiet.name)
 	}
 
+	// A trusted proxy that sends no ProxyHeader, as for a health check of its own, leaves c.IP() empty. That is no
+	// client varying a chain, so it has a warning of its own.
 	app := keyCheckApp(&rawProxied, New(Config{Max: 100}))
+	for range 2 {
+		apptest.Expect(t, app, forwardedFor(""), fiber.StatusOK)
+	}
+	require.Equal(t, 1, warnings(), "one warning for an empty key")
+	require.Contains(t, logged.String(), "is empty")
+	require.Contains(t, logged.String(), "RequireClientIP")
+	require.NotContains(t, logged.String(), "EnableIPValidation", "an empty key is no chain")
+
+	// ...and does not hide a chain, which warns once too.
 	for range 3 {
 		apptest.Expect(t, app, forwardedFor("junk7, 203.0.113.7"), fiber.StatusOK)
 	}
-	require.Equal(t, 1, warnings(), "one warning, however many requests")
+	require.Equal(t, 2, warnings(), "one warning per cause, however many requests")
 	require.Contains(t, logged.String(), "EnableIPValidation")
-	require.Contains(t, logged.String(), "RequireClientIP")
 	require.NotContains(t, logged.String(), "junk7", "the client's header is not logged")
 	require.NotContains(t, logged.String(), "203.0.113.7", "the client's header is not logged")
 
 	refusing := keyCheckApp(&rawProxied, New(Config{RequireClientIP: true}))
 	for range 2 {
 		apptest.Expect(t, refusing, forwardedFor("junk, 203.0.113.7"), fiber.StatusForbidden)
+		apptest.Expect(t, refusing, forwardedFor(""), fiber.StatusForbidden)
 	}
-	require.Equal(t, 2, warnings(), "each limiter warns for itself, also when it refuses")
+	require.Equal(t, 4, warnings(), "each limiter warns for itself, also when it refuses")
 
 	// Requests that arrive together warn once between them.
 	handler := keyCheckApp(&rawProxied, New(Config{Max: 1000})).Handler()
@@ -226,5 +237,5 @@ func Test_Limiter_WarnsOnceWhenKeyIsNotOneIP(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	require.Equal(t, 3, warnings())
+	require.Equal(t, 5, warnings())
 }

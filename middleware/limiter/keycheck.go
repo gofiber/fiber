@@ -18,8 +18,9 @@ var ErrNoClientIP = fiber.NewError(fiber.StatusForbidden)
 // reads it from a trusted proxy's ProxyHeader without EnableIPValidation, so keyCheck tests the key for such an app
 // alone and remembers what the settings of the app it last served say.
 type keyCheck struct {
-	mode   atomic.Pointer[appMode]
-	warned atomic.Bool // whether warn has logged its warning
+	mode        atomic.Pointer[appMode]
+	warnedChain atomic.Bool // whether warn has logged that a key was not one IP address
+	warnedEmpty atomic.Bool // whether warn has logged that a key was empty
 }
 
 // appMode is whether app's settings can make c.IP() the raw ProxyHeader.
@@ -40,14 +41,21 @@ func (k *keyCheck) oneIP(c fiber.Ctx, key string) bool {
 	return !mode.raw || utils.IsIPv4(key) || utils.IsIPv6(key)
 }
 
-// warn logs, once for the limiter, that a default key was not one IP address. It leaves the key out: the client
-// wrote it.
-func (k *keyCheck) warn() {
-	if k.warned.Load() || !k.warned.CompareAndSwap(false, true) {
+// warn logs that key, a default key, is not one IP address. Each of its two causes is logged once for the limiter,
+// so a harmless first one, such as a health check the proxy sends without a ProxyHeader, hides no chain. The key is
+// left out: the client wrote it.
+func (k *keyCheck) warn(key string) {
+	if key == "" {
+		if !k.warnedEmpty.Load() && k.warnedEmpty.CompareAndSwap(false, true) {
+			log.Warn("limiter: c.IP(), the default key, is empty: the trusted proxy sent no ProxyHeader, so such " +
+				"requests share one bucket; RequireClientIP refuses them")
+		}
 		return
 	}
-	log.Warn("limiter: c.IP(), the default key, is not one IP address: the app reads it from ProxyHeader without " +
-		"EnableIPValidation, so a client gets a new bucket with every value it sends; set EnableIPValidation when " +
-		"ProxyHeader is a chain such as X-Forwarded-For, or set a KeyGenerator, and set RequireClientIP to refuse " +
-		"such requests")
+	if !k.warnedChain.Load() && k.warnedChain.CompareAndSwap(false, true) {
+		log.Warn("limiter: c.IP(), the default key, is not one IP address: the app reads it from ProxyHeader without " +
+			"EnableIPValidation, so a client gets a new bucket with every value it sends; set EnableIPValidation when " +
+			"ProxyHeader is a chain such as X-Forwarded-For, or set a KeyGenerator, and set RequireClientIP to refuse " +
+			"such requests")
+	}
 }
