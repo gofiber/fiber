@@ -3,6 +3,7 @@ package openapi
 import (
 	"bytes"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -38,6 +39,7 @@ type ResponseTransformer interface {
 var (
 	requestTransformerType  = reflect.TypeFor[RequestTransformer]()
 	responseTransformerType = reflect.TypeFor[ResponseTransformer]()
+	xmlUnmarshalerType      = reflect.TypeFor[xml.Unmarshaler]()
 )
 
 // TypedOption configures [Typed].
@@ -970,9 +972,12 @@ func newBodyTypes() *bodyTypes {
 	}
 }
 
-// decodesItself reports whether a type decodes its own JSON or text, so its form is its own business.
+// decodesItself reports whether a type decodes its own JSON, XML or text, so its form is its own business.
 func decodesItself(t reflect.Type) bool {
-	return t == timeType || implementsMarshaler(t, jsonUnmarshalerType) || implementsMarshaler(t, textUnmarshalerType)
+	return t == timeType ||
+		implementsMarshaler(t, jsonUnmarshalerType) ||
+		implementsMarshaler(t, xmlUnmarshalerType) ||
+		implementsMarshaler(t, textUnmarshalerType)
 }
 
 // bodyTypeChildren are the types a value of t holds that a rebuild descends into.
@@ -1110,6 +1115,12 @@ func (b *bodyTypes) rebuildStruct(t reflect.Type) (reflect.Type, bool) {
 			changed = true
 			continue
 		}
+		if field.Anonymous && hasMethods(field.Type) {
+			// reflect.StructOf panics on embedded types with methods when there is more than one field, so keep the
+			// struct intact and clear excluded fields after decoding.
+			b.paramOnly.mark(t)
+			return t, false
+		}
 		if rebuilt, fieldChanged := b.rebuild(field.Type); fieldChanged {
 			field.Type = rebuilt
 			changed = true
@@ -1120,6 +1131,10 @@ func (b *bodyTypes) rebuildStruct(t reflect.Type) (reflect.Type, bool) {
 		return t, false
 	}
 	return reflect.StructOf(fields), true
+}
+
+func hasMethods(t reflect.Type) bool {
+	return t.NumMethod() > 0 || (t.Kind() != reflect.Pointer && reflect.PointerTo(t).NumMethod() > 0)
 }
 
 // promotedEmbed reports whether field is an unexported embedded struct whose exported fields encoding/json decodes:

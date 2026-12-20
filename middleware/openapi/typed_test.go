@@ -1487,6 +1487,44 @@ type recursiveHiddenNode struct {
 	IsAdmin bool                 `json:"-"`
 }
 
+type methodBearingEmbed struct {
+	Label string `json:"label" form:"label" xml:"Label"`
+}
+
+func (*methodBearingEmbed) Marker() {}
+
+type nestedMethodEmbed struct {
+	*methodBearingEmbed
+	Name    string `json:"name" form:"name" xml:"Name"`
+	IsAdmin bool   `json:"-"`
+}
+
+type nestedMethodEmbedRequest struct {
+	Account nestedMethodEmbed `json:"account" form:"account" xml:"Account"`
+}
+
+type customXMLAccount struct {
+	Name    string `json:"name" xml:"Name"`
+	IsAdmin bool   `json:"-"`
+}
+
+func (a *customXMLAccount) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
+	var raw struct {
+		Legacy  string `xml:"Legacy"`
+		IsAdmin bool   `xml:"IsAdmin"`
+	}
+	if err := d.DecodeElement(&raw, &start); err != nil {
+		return err
+	}
+	a.Name = raw.Legacy
+	a.IsAdmin = raw.IsAdmin
+	return nil
+}
+
+type nestedCustomXMLRequest struct {
+	Account customXMLAccount `json:"account" xml:"Account"`
+}
+
 func Test_OpenAPI_NestedJSONDashFieldNotSetByBody(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
@@ -1498,6 +1536,12 @@ func Test_OpenAPI_NestedJSONDashFieldNotSetByBody(t *testing.T) {
 	Typed(app, fiber.MethodPost, "/recursive", func(_ fiber.Ctx, req *recursiveHiddenNode) (*userResponse, error) {
 		childAdmin := req.Next != nil && req.Next.IsAdmin
 		return &userResponse{Echo: fmt.Sprintf("%s|%t|%t", req.Name, req.IsAdmin, childAdmin)}, nil
+	})
+	Typed(app, fiber.MethodPost, "/method-embed", func(_ fiber.Ctx, req *nestedMethodEmbedRequest) (*userResponse, error) {
+		return &userResponse{Echo: fmt.Sprintf("%s|%t", req.Account.Name, req.Account.IsAdmin)}, nil
+	})
+	Typed(app, fiber.MethodPost, "/custom-xml", func(_ fiber.Ctx, req *nestedCustomXMLRequest) (*userResponse, error) {
+		return &userResponse{Echo: fmt.Sprintf("%s|%t", req.Account.Name, req.Account.IsAdmin)}, nil
 	})
 
 	cases := []struct {
@@ -1512,6 +1556,8 @@ func Test_OpenAPI_NestedJSONDashFieldNotSetByBody(t *testing.T) {
 		{"xml", "/account", fiber.MIMEApplicationXML, `<nestedHiddenRequest><IsAdmin>true</IsAdmin><Account><Name>alice</Name><IsAdmin>true</IsAdmin></Account></nestedHiddenRequest>`, `{"echo":"alice||false|false"}`},
 		{"recursive-form", "/recursive", fiber.MIMEApplicationForm, "name=root&IsAdmin=true&next.name=child&next.IsAdmin=true", `{"echo":"root|false|false"}`},
 		{"recursive-xml", "/recursive", fiber.MIMEApplicationXML, `<recursiveHiddenNode><Name>root</Name><IsAdmin>true</IsAdmin><Next><Name>child</Name><IsAdmin>true</IsAdmin></Next></recursiveHiddenNode>`, `{"echo":"root|false|false"}`},
+		{"method-embed-form", "/method-embed", fiber.MIMEApplicationForm, "account.name=alice&account.IsAdmin=true", `{"echo":"alice|false"}`},
+		{"custom-xml", "/custom-xml", fiber.MIMEApplicationXML, `<nestedCustomXMLRequest><Account><Legacy>alice</Legacy><IsAdmin>true</IsAdmin></Account></nestedCustomXMLRequest>`, `{"echo":"alice|false"}`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
