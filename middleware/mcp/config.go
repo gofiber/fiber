@@ -32,13 +32,21 @@ type Config struct {
 	// Transport holds the SDK's options of the Streamable HTTP transport, which
 	// are passed on as they are but for these:
 	//
-	// Stateless makes the server keep no session: it reads and sets no
-	// Mcp-Session-Id header and answers GET and DELETE with 405. Each request
-	// stands on its own, so any instance of the app can answer any request. A
-	// stateless server answers each request in a session of its own, so the
-	// cancellation a client sends for a call, which comes in another request,
-	// does not reach the call: the ctx of a tool is not canceled, and the tool
-	// runs until it returns.
+	// Stateless turns sessions off. A request of a protocol revision that has no
+	// sessions, 2026-07-28 or later, is served without one either way, and a
+	// client of an older revision gets a session unless this is set: the server
+	// then reads and sets no Mcp-Session-Id header and answers GET and DELETE
+	// with 405, so that each request stands on its own and any instance of the
+	// app can answer any request. The cancellation a client of an older revision
+	// sends for a call comes in another request, so without a session it does
+	// not reach the call: the ctx of its tool is not canceled.
+	//
+	// PropagateRequestCancellation is always on for a request served without a
+	// session: its client gives a call up by closing the request, which cancels
+	// the ctx of the tool once a write to the client fails. The SDK writes a
+	// comment to a stream that carried nothing for StreamKeepAlive, so that is
+	// within a few of those; a JSONResponse is written in one piece, and its
+	// client is not missed before the tool returns.
 	//
 	// SessionTimeout is how long a session may receive no request before the
 	// server closes it, which also ends its standalone stream. Zero is five

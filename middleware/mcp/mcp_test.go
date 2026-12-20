@@ -3,6 +3,7 @@ package mcp
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -55,13 +56,29 @@ func serve(t *testing.T, app *fiber.App) (*fasthttputil.InmemoryListener, *http.
 	return ln, client
 }
 
-// connect opens a session of an MCP client on the server client reaches, closed when the test ends, before the
-// server shuts down, whatever assertion failed. A client with standalone also opens the standalone stream of its
-// session, which a server with sessions holds open.
+// oldProtocol is the last revision of the protocol with sessions, which a client of it opens.
+const oldProtocol = "2025-11-25"
+
+// connect opens a session of an MCP client of the old protocol on the server client reaches, closed when the test
+// ends, before the server shuts down, whatever assertion failed. A client with standalone also opens the standalone
+// stream of its session, which a server with sessions holds open.
 func connect(t *testing.T, client *http.Client, standalone bool) *mcp.ClientSession {
 	t.Helper()
+	return connectAs(t, client, oldProtocol, standalone)
+}
+
+// connectNew is connect for a client of the newest protocol, which has no sessions.
+func connectNew(t *testing.T, client *http.Client) *mcp.ClientSession {
+	t.Helper()
+	return connectAs(t, client, "", false)
+}
+
+// connectAs is connect for a client that asks for the protocol version, the newest if it is empty.
+func connectAs(t *testing.T, client *http.Client, version string, standalone bool) *mcp.ClientSession {
+	t.Helper()
 	transport := &mcp.StreamableClientTransport{Endpoint: endpoint, HTTPClient: client, DisableStandaloneSSE: !standalone}
-	session, err := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1.0.0"}, nil).Connect(context.Background(), transport, nil)
+	options := &mcp.ClientSessionOptions{ProtocolVersion: version}
+	session, err := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1.0.0"}, nil).Connect(context.Background(), transport, options)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, session.Close()) })
 	return session
@@ -78,8 +95,9 @@ func resultText(t *testing.T, result *mcp.CallToolResult) string {
 
 // serveTools serves, behind a middleware that stores in the request's Locals which request it is,
 // the one that opens the session or one that calls a tool, a server with a tool that reads that
-// and one that fails, and returns a client's session on it.
-func serveTools(t *testing.T, stateless bool) *mcp.ClientSession {
+// and one that fails, and returns the session on it of a client that asks for the protocol version, the newest if
+// it is empty.
+func serveTools(t *testing.T, stateless bool, version string) *mcp.ClientSession {
 	t.Helper()
 	app := fiber.New()
 	app.Use(func(c fiber.Ctx) error {
@@ -103,16 +121,27 @@ func serveTools(t *testing.T, stateless bool) *mcp.ClientSession {
 	})
 	app.Use(srv.Handler())
 	_, client := serve(t, app)
-	return connect(t, client, true)
+	return connectAs(t, client, version, version != "")
 }
 
 func Test_Server_Tools(t *testing.T) {
 	t.Parallel()
-	for _, stateless := range []bool{false, true} {
-		t.Run(strconv.FormatBool(stateless), func(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		version   string
+		stateless bool
+	}{
+		{name: "old client in a session", version: oldProtocol},
+		{name: "new client"},
+		{name: "old client on a stateless server", version: oldProtocol, stateless: true},
+		{name: "new client on a stateless server", stateless: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			ctx := context.Background()
-			session := serveTools(t, stateless)
+			session := serveTools(t, tc.stateless, tc.version)
+			require.Equal(t, cmp.Or(tc.version, statelessProtocol), session.InitializeResult().ProtocolVersion)
+			require.Equal(t, !tc.stateless && tc.version != "", session.ID() != "", "only an old client of a server with sessions has one")
 			require.Equal(t, "greet-server", session.InitializeResult().ServerInfo.Name)
 			require.Equal(t, "1.2.3", session.InitializeResult().ServerInfo.Version)
 
@@ -262,22 +291,24 @@ func Test_New_SessionTimeout(t *testing.T) {
 
 func Test_RequestIndex_WaitsForCalls(t *testing.T) {
 	t.Parallel()
-	index := requestIndex{m: map[uintptr]*requestEntry{}}
-	header := http.Header{}
+	index := requestIndex{m: map[string]*requestEntry{}}
 	entry := &requestEntry{}
-	index.begin(header, entry)
-	_, ok := index.take(nil)
-	require.False(t, ok, "take answered a nil header")
+	id := index.begin(entry)
+	require.NotEmpty(t, id)
+	_, ok := index.take("")
+	require.False(t, ok, "take answered a request with no name")
+	other := index.begin(&requestEntry{})
+	require.NotEqual(t, id, other)
 
-	first, ok := index.take(header)
+	first, ok := index.take(id)
 	require.True(t, ok)
-	second, ok := index.take(header)
-	require.True(t, ok)
+	require.Same(t, entry, first)
+	require.True(t, index.hold(entry))
 	first.calls.Done()
 
 	ended := make(chan struct{})
 	go func() {
-		index.end(header, entry)
+		index.end(id, entry)
 		close(ended)
 	}()
 	select {
@@ -285,11 +316,148 @@ func Test_RequestIndex_WaitsForCalls(t *testing.T) {
 		t.Fatal("end returned while a call taken on the entry is still running")
 	case <-time.After(50 * time.Millisecond):
 	}
-	second.calls.Done()
+	entry.calls.Done()
 	apptest.Recv(t, ended, time.Second, "end did not return once every call taken on the entry returned")
 
-	_, ok = index.take(header)
-	require.False(t, ok, "take answered a header whose request ended")
+	_, ok = index.take(id)
+	require.False(t, ok, "take answered a request that ended")
+	require.False(t, index.hold(entry), "hold counted a call on a request that ended")
+}
+
+func Test_IsStateless(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		method, version string
+		want            bool
+	}{
+		{method: fiber.MethodPost, version: statelessProtocol, want: true},
+		{method: fiber.MethodPost, version: "2027-01-15", want: true},
+		{method: fiber.MethodPost, version: oldProtocol},
+		{method: fiber.MethodPost},
+		{method: fiber.MethodPost, version: "latest"},
+		{method: fiber.MethodPost, version: "unreleased"},
+		{method: fiber.MethodPost, version: statelessProtocol + "-draft"},
+		{method: fiber.MethodGet, version: statelessProtocol},
+		{method: fiber.MethodDelete, version: statelessProtocol},
+	} {
+		t.Run(tc.method+" "+tc.version, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, tc.want, isStateless(tc.method, tc.version))
+		})
+	}
+}
+
+// Test_Handler_BothProtocols serves on one mount a client of the newest protocol, which has no session, and a client
+// of the old one, which gets one, and gives a tool of either the request that carried its call.
+func Test_Handler_BothProtocols(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		c.Locals("version", c.Get(protocolHeader))
+		return c.Next()
+	})
+	srv := New()
+	Tool(srv, "request", "", func(_ context.Context, c fiber.Ctx, _ struct{}) (greetOut, error) {
+		return greetOut{Greeting: fmt.Sprint("version=", c.Locals("version"), " session=", c.Get(sessionHeader), " name=", c.Get(requestHeader))}, nil
+	})
+	app.Use(srv.Handler())
+	_, client := serve(t, app)
+
+	newest := connectNew(t, client)
+	require.Equal(t, statelessProtocol, newest.InitializeResult().ProtocolVersion)
+	require.Empty(t, newest.ID())
+	result, err := newest.CallTool(context.Background(), &mcp.CallToolParams{Name: "request"})
+	require.NoError(t, err)
+	require.Equal(t, map[string]any{"greeting": "version=" + statelessProtocol + " session= name="}, result.StructuredContent)
+
+	older := connect(t, client, true)
+	require.Equal(t, oldProtocol, older.InitializeResult().ProtocolVersion)
+	require.NotEmpty(t, older.ID())
+	result, err = older.CallTool(context.Background(), &mcp.CallToolParams{Name: "request"})
+	require.NoError(t, err)
+	require.Equal(t, map[string]any{"greeting": "version=" + oldProtocol + " session=" + older.ID() + " name="}, result.StructuredContent)
+}
+
+// Test_Handler_Stateless keeps no session on a stateless server: a client of the old protocol gets none, and the
+// methods of a session are refused.
+func Test_Handler_Stateless(t *testing.T) {
+	t.Parallel()
+	srv := New(Config{Transport: mcp.StreamableHTTPOptions{Stateless: true}})
+	Tool(srv, "ping", "", func(context.Context, fiber.Ctx, struct{}) (struct{}, error) { return struct{}{}, nil })
+	app := fiber.New()
+	app.Use(srv.Handler())
+	apptest.Expect(t, app, "/", fiber.StatusMethodNotAllowed)
+	apptest.Expect(t, app, httptest.NewRequest(fiber.MethodDelete, "/", http.NoBody), fiber.StatusMethodNotAllowed)
+	_, client := serve(t, app)
+	session := connect(t, client, false)
+	require.Empty(t, session.ID())
+	result, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: "ping"})
+	require.NoError(t, err)
+	require.False(t, result.IsError)
+}
+
+// Test_Tool_RequestName does not let a client name the request of a call: the name a request of a session is given
+// is the middleware's, so one a client sends is dropped on either path, and a tool does not see it.
+func Test_Tool_RequestName(t *testing.T) {
+	t.Parallel()
+	for _, stateless := range []bool{false, true} {
+		t.Run(strconv.FormatBool(stateless), func(t *testing.T) {
+			t.Parallel()
+			srv := New(Config{Transport: mcp.StreamableHTTPOptions{Stateless: stateless, JSONResponse: true}})
+			Tool(srv, "name", "", func(_ context.Context, c fiber.Ctx, _ struct{}) (greetOut, error) {
+				return greetOut{Greeting: "name=" + c.Get(requestHeader)}, nil
+			})
+			app := fiber.New()
+			app.Use(srv.Handler())
+			_, client := serve(t, app)
+			session := connect(t, client, false)
+
+			req, err := http.NewRequestWithContext(context.Background(), fiber.MethodPost, endpoint, callRequest("/", "name").Body)
+			require.NoError(t, err)
+			req.Header.Set(fiber.HeaderContentType, fiber.MIMEApplicationJSON)
+			req.Header.Set(fiber.HeaderAccept, fiber.MIMEApplicationJSON+", "+fiber.MIMETextEventStream)
+			req.Header.Set(protocolHeader, oldProtocol)
+			req.Header.Set(requestHeader, "1")
+			if id := session.ID(); id != "" {
+				req.Header.Set(sessionHeader, id)
+			}
+			resp, err := client.Do(req)
+			require.NoError(t, err)
+			require.Equal(t, fiber.StatusOK, resp.StatusCode)
+			require.Contains(t, apptest.Body(t, resp), `{"greeting":"name="}`)
+		})
+	}
+}
+
+// Test_Tool_ClientGone cancels the ctx of a tool whose client, of the newest protocol, gave the call up: it closes
+// the request, which fasthttp notices when a write to it fails, as that of the comment that keeps the stream alive.
+func Test_Tool_ClientGone(t *testing.T) {
+	t.Parallel()
+	started, ended := make(chan struct{}), make(chan error, 1)
+	srv := New(durations(0, 20*time.Millisecond))
+	Tool(srv, "wait", "", func(ctx context.Context, c fiber.Ctx, _ struct{}) (struct{}, error) {
+		close(started)
+		select {
+		case <-ctx.Done():
+			ended <- c.Context().Err()
+		case <-time.After(10 * time.Second):
+			ended <- errors.New("the call was not canceled")
+		}
+		return struct{}{}, ctx.Err()
+	})
+	app := fiber.New()
+	app.Use(srv.Handler())
+	_, client := serve(t, app)
+	session := connectNew(t, client)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		<-started
+		cancel()
+	}()
+	_, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "wait"})
+	require.ErrorIs(t, err, context.Canceled)
+	require.ErrorIs(t, apptest.Recv(t, ended, 5*time.Second, "the tool did not return"), context.Canceled)
 }
 
 func Benchmark_MCP_ToolCall(b *testing.B) {

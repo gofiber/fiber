@@ -26,6 +26,7 @@ import (
 	"net/netip"
 	"reflect"
 	"runtime/debug"
+	"strconv"
 	"sync"
 	"time"
 
@@ -47,6 +48,23 @@ var ErrNoContext = errors.New("mcp: the tool was not called for a request of a F
 // client, as the response to a request whose net/http handler panicked tells no more than that.
 var errToolPanicked = errors.New("mcp: the tool panicked")
 
+const (
+	// statelessProtocol is the first revision of the protocol that has no sessions: each request of it stands on its
+	// own and says in protocolHeader which revision it is of, which the revisions before it only say once a session
+	// is open.
+	statelessProtocol = "2026-07-28"
+	protocolHeader    = "Mcp-Protocol-Version"
+	sessionHeader     = "Mcp-Session-Id"
+	// requestHeader is the header the middleware names a request of a session in, for the calls the request
+	// carries to find it by (see requestIndex). It is the middleware's own: one a client sends is dropped, and a
+	// tool does not see it.
+	requestHeader = "X-Fiber-Mcp-Request"
+)
+
+// entryKey is the key under which the context of a request served without a session holds its requestEntry, which
+// the calls it carries find in their own context: the SDK runs them on it.
+type entryKey struct{}
+
 // ctxKey is the key under which the handler leaves the request's app for the SDK's handler, which builds the Fiber
 // context of each tool call of the request in it (see requestEntry.acquire).
 type ctxKey struct{}
@@ -55,9 +73,10 @@ type ctxKey struct{}
 // context and the arguments the client sent, decoded into In, and returns its
 // result as Out.
 //
-// ctx is canceled when the client of a server with sessions cancels the call, so
-// a long tool returns from it. A stateless server does not cancel it (see
-// Config.Stateless).
+// ctx is canceled when the client gives the call up, so a long tool returns from
+// it. A client in a session cancels a call with a message; one served without a
+// session closes the request, which is noticed within a few StreamKeepAlive on a
+// streamed response and not at all on one sent in one piece (see Config.Transport).
 //
 // c is a context of the call's own, which holds what the request that carried
 // the call held when it reached the handler: its method, path, headers, IP and
@@ -82,13 +101,14 @@ type Server struct {
 	requests requestIndex
 }
 
-// requestIndex maps, for as long as a request is answered, the header of the request the SDK's
-// handler received to what the calls it carries read of it. A session's tools are called on the
-// context of the request that opened the session rather than of the request carrying the call, so
-// the context cannot carry it; the SDK hands the tool that request's header, which is this key.
+// requestIndex maps, for as long as a request of a session is answered, the name the middleware gave the request
+// to what the calls it carries read of it. A session's tools are called on the context of the request that opened
+// the session rather than of the request carrying the call, so the context cannot carry it; the SDK hands the tool
+// that request's header, in which the name is (see requestHeader).
 type requestIndex struct {
-	m  map[uintptr]*requestEntry
-	mu sync.Mutex
+	m    map[string]*requestEntry
+	mu   sync.Mutex
+	last uint64 // the number the last name was made of
 }
 
 // requestEntry is what the tool calls of a request read of it, taken as the SDK's handler started on it, and the
@@ -99,22 +119,23 @@ type requestEntry struct {
 	locals *requesthold.Context // the Locals the request had when it reached the handler, and the address it arrived at
 	app    *fiber.App           // the app the request ran on, whose context a call is given
 	calls  sync.WaitGroup
+	ended  bool // the request was answered: no call is counted on it anymore
 }
 
-// begin indexes e under the header of the request it was taken of.
-func (i *requestIndex) begin(h http.Header, e *requestEntry) {
+// begin indexes e and returns the name it is indexed under.
+func (i *requestIndex) begin(e *requestEntry) string {
 	i.mu.Lock()
-	i.m[reflect.ValueOf(h).Pointer()] = e
+	i.last++
+	name := strconv.FormatUint(i.last, 36)
+	i.m[name] = e
 	i.mu.Unlock()
+	return name
 }
 
-// take returns the entry of the request whose header is h and counts a call on it.
-func (i *requestIndex) take(h http.Header) (*requestEntry, bool) {
-	if h == nil {
-		return nil, false
-	}
+// take returns the entry indexed under name and counts a call on it.
+func (i *requestIndex) take(name string) (*requestEntry, bool) {
 	i.mu.Lock()
-	e, ok := i.m[reflect.ValueOf(h).Pointer()]
+	e, ok := i.m[name]
 	if ok {
 		e.calls.Add(1)
 	}
@@ -122,14 +143,47 @@ func (i *requestIndex) take(h http.Header) (*requestEntry, bool) {
 	return e, ok
 }
 
-// end stops answering h and waits for the calls taken on its entry. fasthttp reuses a request once
-// its handler returns, and the context of a call the SDK goes on running after the request's
-// context is canceled is built of the request's header, which must not be read past that.
-func (i *requestIndex) end(h http.Header, e *requestEntry) {
+// hold counts a call on e, the entry a call found in its own context, unless the request was answered.
+func (i *requestIndex) hold(e *requestEntry) bool {
 	i.mu.Lock()
-	delete(i.m, reflect.ValueOf(h).Pointer())
+	ok := !e.ended
+	if ok {
+		e.calls.Add(1)
+	}
+	i.mu.Unlock()
+	return ok
+}
+
+// end stops answering for e, indexed under name unless that is empty, and waits for the calls counted on it.
+// fasthttp reuses a request once its handler returns, and the context of a call the SDK goes on running after the
+// request's context is canceled is built of the request's header, which must not be read past that.
+func (i *requestIndex) end(name string, e *requestEntry) {
+	i.mu.Lock()
+	e.ended = true
+	delete(i.m, name)
 	i.mu.Unlock()
 	e.calls.Wait()
+}
+
+// entryOf returns the entry of the request that carried req, a message the SDK handles on ctx, and counts a call on
+// it. The request of a session is found by the name the middleware gave it, and one served without a session in
+// ctx, which is then the request's own.
+func (s *Server) entryOf(ctx context.Context, req gomcp.Request) (*requestEntry, bool) {
+	// A message over another transport connected through MCP comes with no request.
+	if extra := req.GetExtra(); extra != nil {
+		if name := extra.Header.Get(requestHeader); name != "" {
+			return s.requests.take(name)
+		}
+	}
+	e, ok := ctx.Value(entryKey{}).(*requestEntry)
+	return e, ok && s.requests.hold(e)
+}
+
+// isStateless reports whether a request with the method that says it is of the protocol version is served without
+// a session: one that carries a message of a revision that has none. A version is the date of its revision, and
+// what is none is left to the handler with sessions, which refuses a version it does not know.
+func isStateless(method, version string) bool {
+	return method == http.MethodPost && len(version) == len(statelessProtocol) && version >= statelessProtocol && version[0] <= '9'
 }
 
 // New creates a new MCP server.
@@ -139,35 +193,59 @@ func New(config ...Config) *Server {
 	if server == nil {
 		server = gomcp.NewServer(&gomcp.Implementation{Name: cfg.Name, Version: cfg.Version}, nil)
 	}
-	s := &Server{server: server, requests: requestIndex{m: map[uintptr]*requestEntry{}}}
+	s := &Server{server: server, requests: requestIndex{m: map[string]*requestEntry{}}}
+	getServer := func(*http.Request) *gomcp.Server { return s.server }
+	// A request of a revision without sessions is served by a stateless handler of the SDK, which is the only one
+	// that takes it, and any other by one with sessions, unless the server has none.
 	opts := cfg.Transport
-	opts.SessionTimeout = max(opts.SessionTimeout, 0) // the SDK keeps an idle session for 0
-	transport := gomcp.NewStreamableHTTPHandler(func(*http.Request) *gomcp.Server { return s.server }, &opts)
-	// The SDK keeps the stream of a POST alive itself, not the standalone one, which only a server with sessions opens.
-	keepAlive := opts.StreamKeepAlive
-	if opts.Stateless {
-		keepAlive = 0
+	opts.Stateless, opts.PropagateRequestCancellation = true, true
+	stateless := gomcp.NewStreamableHTTPHandler(getServer, &opts)
+	var sessions *gomcp.StreamableHTTPHandler
+	if !cfg.Transport.Stateless {
+		opts = cfg.Transport
+		opts.SessionTimeout = max(opts.SessionTimeout, 0) // the SDK keeps an idle session for 0
+		sessions = gomcp.NewStreamableHTTPHandler(getServer, &opts)
 	}
+	// The SDK keeps the stream of a POST alive itself, not the standalone one, which only a session has.
+	keepAlive := cfg.Transport.StreamKeepAlive
 	adapted := adaptor.HTTPHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var ctx context.Context = newSteadyContext(r.Context())
-		switch r.Method {
-		case http.MethodPost: // the only requests that carry tool calls
+		r.Header.Del(requestHeader) // the name of a request is the middleware's to give
+		transport, inSession := stateless, false
+		if sessions != nil && !isStateless(r.Method, r.Header.Get(protocolHeader)) {
+			transport, inSession = sessions, true
+		}
+		switch {
+		case r.Method == http.MethodPost: // the only requests that carry tool calls
+			if !inSession {
+				// The client of a request without a session gives a call up by closing the request, which the
+				// write that then fails tells of: it cancels the context, and the SDK the calls of the request.
+				streamCtx, cancel := context.WithCancel(ctx)
+				defer cancel()
+				w, ctx = &cancelWriter{ResponseWriter: w, cancel: cancel}, streamCtx
+			}
 			// The handler below leaves the app, and the adaptor hands the request over with the Locals.
 			app, hasApp := r.Context().Value(ctxKey{}).(*fiber.App)
 			locals, hasLocals := r.Context().(*requesthold.Context)
 			if hasApp && hasLocals {
-				e := &requestEntry{ctx: ctx, req: r, locals: locals, app: app}
-				s.requests.begin(r.Header, e)
-				defer s.requests.end(r.Header, e)
+				e := &requestEntry{req: r, locals: locals, app: app}
+				name := ""
+				if inSession {
+					e.ctx = ctx
+					name = s.requests.begin(e)
+					r.Header.Set(requestHeader, name)
+				} else {
+					ctx = context.WithValue(ctx, entryKey{}, e)
+					e.ctx = ctx
+				}
+				defer s.requests.end(name, e)
 			}
-		case http.MethodGet:
-			if keepAlive > 0 {
-				streamCtx, cancel := context.WithCancel(ctx)
-				defer cancel()
-				kw := newKeepAliveWriter(w, keepAlive, cancel)
-				defer kw.finish()
-				w, ctx = kw, streamCtx
-			}
+		case r.Method == http.MethodGet && inSession && keepAlive > 0:
+			streamCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			kw := newKeepAliveWriter(w, keepAlive, cancel)
+			defer kw.finish()
+			w, ctx = kw, streamCtx
 		default:
 		}
 		transport.ServeHTTP(w, r.WithContext(ctx)) //nolint:contextcheck // the request's own context, made stable
@@ -208,6 +286,31 @@ func (c steadyContext) Err() error {
 		return context.Canceled
 	default:
 		return nil
+	}
+}
+
+// cancelWriter is the writer of the response to a request served without a session, whose client gives a call up
+// by closing the request. fasthttp notices a client that left only on a write, where net/http's server notices it
+// reading the connection and cancels the request's context: the write that fails cancels it here. The SDK writes a
+// comment to a stream that carried nothing for StreamKeepAlive, so the client of a stream is missed within a few
+// of those, and that of a response the SDK writes in one piece, as with JSONResponse, is not.
+type cancelWriter struct {
+	http.ResponseWriter
+	cancel context.CancelFunc
+}
+
+func (w *cancelWriter) Write(p []byte) (int, error) {
+	n, err := w.ResponseWriter.Write(p)
+	if err != nil {
+		w.cancel()
+	}
+	return n, err //nolint:wrapcheck // the writer's own, as the SDK reads it
+}
+
+// Flush flushes the response, which the SDK asks of the writer it was given.
+func (w *cancelWriter) Flush() {
+	if flusher, ok := w.ResponseWriter.(http.Flusher); ok {
+		flusher.Flush()
 	}
 }
 
@@ -312,12 +415,7 @@ func Tool[In, Out any](s *Server, name, description string, h ToolHandler[In, Ou
 		Name:        name,
 		Description: description,
 	}, func(ctx context.Context, req *gomcp.CallToolRequest, in In) (*gomcp.CallToolResult, Out, error) {
-		var header http.Header
-		// A call over another transport connected through MCP comes with no request.
-		if extra := req.GetExtra(); extra != nil {
-			header = extra.Header
-		}
-		e, ok := s.requests.take(header)
+		e, ok := s.entryOf(ctx, req)
 		if !ok {
 			var zero Out
 			return nil, zero, ErrNoContext
@@ -390,6 +488,9 @@ func (e *requestEntry) acquire() (fiber.CustomCtx, *callCtx) {
 	req.Header.SetHost(r.Host)
 	req.Header.SetProtocol(r.Proto)
 	for key, values := range r.Header {
+		if key == requestHeader {
+			continue // the middleware's, for the call to find the request by
+		}
 		for _, value := range values {
 			req.Header.Add(key, value)
 		}
