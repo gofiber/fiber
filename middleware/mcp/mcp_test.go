@@ -629,6 +629,146 @@ func Test_Tool_NoRequest(t *testing.T) {
 	require.Equal(t, ErrNoContext.Error(), resultText(t, result))
 }
 
+// serveHandlers serves, behind a middleware that stores in the request's Locals which request it is, the one that
+// opens a session or one that carries a call, a server with a handler of each kind that answers with that, and
+// returns the server and an HTTP client that reaches it.
+func serveHandlers(t *testing.T) (*Server, *http.Client) {
+	t.Helper()
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		user := "caller"
+		if bytes.Contains(c.Body(), []byte(`"initialize"`)) {
+			user = "opener"
+		}
+		c.Locals("user", user)
+		return c.Next()
+	})
+	user := func(c fiber.Ctx) string { return fmt.Sprint(c.Locals("user"), " ", c.Method(), " ", c.Path()) }
+	srv := New()
+	mcp.AddTool(srv.MCP(), &mcp.Tool{Name: "raw", Title: "Raw"}, func(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, greetOut, error) {
+		c, ok := FromContext(ctx)
+		if !ok {
+			return nil, greetOut{}, ErrNoContext
+		}
+		return nil, greetOut{Greeting: user(c)}, nil
+	})
+	read := func(_ context.Context, c fiber.Ctx, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+		return &mcp.ReadResourceResult{Contents: []*mcp.ResourceContents{{URI: req.Params.URI, Text: user(c)}}}, nil
+	}
+	Resource(srv, &mcp.Resource{URI: "fiber://user", Name: "user"}, read)
+	ResourceTemplate(srv, &mcp.ResourceTemplate{URITemplate: "fiber://users/{name}", Name: "users"}, read)
+	Prompt(srv, &mcp.Prompt{Name: "user"}, func(_ context.Context, c fiber.Ctx, _ *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+		return &mcp.GetPromptResult{Messages: []*mcp.PromptMessage{{Role: "user", Content: &mcp.TextContent{Text: user(c)}}}}, nil
+	})
+	Resource(srv, &mcp.Resource{URI: "fiber://panic", Name: "panic"}, func(context.Context, fiber.Ctx, *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+		panic("secret detail")
+	})
+	app.Use(srv.Handler())
+	_, client := serve(t, app)
+	return srv, client
+}
+
+// Test_FromContext gives a handler of any kind the Fiber context of its call, which holds what the request that
+// carried the call held, in a session and without one: a tool registered on the SDK's server, a resource, one of a
+// template, a prompt, and a hook an app added to the SDK's server.
+func Test_FromContext(t *testing.T) {
+	t.Parallel()
+	for _, version := range []string{oldProtocol, ""} {
+		t.Run("protocol "+cmp.Or(version, statelessProtocol), func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			srv, client := serveHandlers(t)
+			hooked := make(chan string, 1)
+			srv.MCP().AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+				return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+					if c, ok := FromContext(ctx); ok && method == "prompts/get" {
+						hooked <- fmt.Sprint(c.Locals("user"))
+					}
+					return next(ctx, method, req)
+				}
+			})
+			session := connectAs(t, client, version, false)
+			const want = "caller POST /"
+
+			result, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "raw"})
+			require.NoError(t, err)
+			require.Equal(t, map[string]any{"greeting": want}, result.StructuredContent)
+
+			for _, uri := range []string{"fiber://user", "fiber://users/alice"} {
+				read, readErr := session.ReadResource(ctx, &mcp.ReadResourceParams{URI: uri})
+				require.NoError(t, readErr)
+				require.Len(t, read.Contents, 1)
+				require.Equal(t, want, read.Contents[0].Text)
+			}
+
+			prompt, err := session.GetPrompt(ctx, &mcp.GetPromptParams{Name: "user"})
+			require.NoError(t, err)
+			require.Len(t, prompt.Messages, 1)
+			text, ok := prompt.Messages[0].Content.(*mcp.TextContent)
+			require.True(t, ok)
+			require.Equal(t, want, text.Text)
+			require.Equal(t, "caller", apptest.Recv(t, hooked, time.Second, "the hook was given no Fiber context"))
+
+			// A handler that panics is answered with an error that tells no more than that, and the server goes on.
+			_, err = session.ReadResource(ctx, &mcp.ReadResourceParams{URI: "fiber://panic"})
+			require.ErrorContains(t, err, errHandlerPanicked.Error())
+			require.NotContains(t, err.Error(), "secret detail")
+			_, err = session.ReadResource(ctx, &mcp.ReadResourceParams{URI: "fiber://user"})
+			require.NoError(t, err)
+		})
+	}
+}
+
+// Test_FromContext_NoRequest has no Fiber context for a context that is not a call's, and answers with ErrNoContext
+// a resource and a prompt read over another transport connected through Server.MCP, which hands them no request.
+func Test_FromContext_NoRequest(t *testing.T) {
+	t.Parallel()
+	_, ok := FromContext(context.Background())
+	require.False(t, ok)
+
+	srv, _ := serveHandlers(t)
+	serverTransport, clientTransport := mcp.NewInMemoryTransports()
+	serverSession, err := srv.MCP().Connect(context.Background(), serverTransport, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, serverSession.Close()) })
+	session, err := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1.0.0"}, nil).Connect(context.Background(), clientTransport, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, session.Close()) })
+
+	_, err = session.ReadResource(context.Background(), &mcp.ReadResourceParams{URI: "fiber://user"})
+	require.ErrorContains(t, err, ErrNoContext.Error())
+	_, err = session.GetPrompt(context.Background(), &mcp.GetPromptParams{Name: "user"})
+	require.ErrorContains(t, err, ErrNoContext.Error())
+}
+
+// Test_FromContext_Release gives back the Fiber context of a call once its handler returned: a Local the handler
+// stored is closed by then, and the context a handler kept answers no more.
+func Test_FromContext_Release(t *testing.T) {
+	t.Parallel()
+	closer := new(localCloser)
+	var kept context.Context
+	srv := New(Config{Transport: mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true}})
+	mcp.AddTool(srv.MCP(), &mcp.Tool{Name: "store"}, func(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, struct{}, error) {
+		c, ok := FromContext(ctx)
+		if !ok {
+			return nil, struct{}{}, ErrNoContext
+		}
+		again, ok := FromContext(ctx)
+		if !ok || again != c {
+			return nil, struct{}{}, errors.New("a second lookup returned another context")
+		}
+		c.Locals("closer", closer)
+		kept = ctx
+		return nil, struct{}{}, nil
+	})
+	app := fiber.New()
+	app.Use(srv.Handler())
+	require.Contains(t, apptest.Body(t, apptest.Expect(t, app, callRequest("/", "store"), fiber.StatusOK)), `"result"`)
+	require.True(t, closer.closed.Load(), "the Local the handler stored was not closed")
+	_, ok := FromContext(kept)
+	require.False(t, ok, "the context of a call that returned still answers")
+}
+
 // Test_Handler_ClientGone ends the standalone stream of a client that left without a DELETE, so that its session can
 // open another. fasthttp notices a client only on a write, which the comment an idle stream carries makes, where
 // net/http's server notices it reading the connection; until then the stream would hold a goroutine, the request and
