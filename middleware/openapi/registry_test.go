@@ -475,8 +475,15 @@ type nullableElementsForm struct {
 	Files []*multipart.FileHeader `form:"files"`
 }
 
+type nullableElementsEither string
+
+func (nullableElementsEither) OpenAPISchema() map[string]any {
+	return AnyOf([]*int{}, map[string]any{"type": "string"})
+}
+
 type nullableElementsQuery struct {
-	IDs []*int `query:"ids"`
+	Either nullableElementsEither `query:"either"`
+	IDs    []*int                 `query:"ids"`
 }
 
 func Test_OpenAPI_PointerElementsAreNullable(t *testing.T) {
@@ -512,7 +519,8 @@ func Test_OpenAPI_PointerElementsAreNullable(t *testing.T) {
 			Doc(app.Post("/form", listUsers)).Accepts(nullableElementsForm{}, fiber.MIMEMultipartForm)
 			Doc(app.Get("/q", listUsers)).Params(ParamInQuery, nullableElementsQuery{}).
 				Parameter("tags", ParamInQuery, false, []*string{}, "").
-				ResponseHeader(fiber.StatusOK, "X-Tags", "", []*string{})
+				ResponseHeader(fiber.StatusOK, "X-Tags", "", []*string{}).
+				ResponseHeader(fiber.StatusOK, "X-Either", "", nullableElementsEither(""))
 		}, Config{OpenAPIVersion: tc.version})
 		schemas := modelSchemas(t, spec)
 		prop := func(name string) map[string]any {
@@ -545,6 +553,9 @@ func Test_OpenAPI_PointerElementsAreNullable(t *testing.T) {
 		require.Equal(t, map[string]any{"type": "string"}, requireMap(t, params["query:tags"]["schema"])["items"], tc.version)
 		headers := requireMap(t, requireMap(t, requireMap(t, modelOperation(t, spec, "/q", "get")["responses"])["200"])["headers"])
 		require.Equal(t, map[string]any{"type": "string"}, requireMap(t, requireMap(t, headers["X-Tags"])["schema"])["items"], tc.version)
+		either := map[string]any{"anyOf": []any{map[string]any{"type": "array", "items": map[string]any{"type": "integer"}}, map[string]any{"type": "string"}}}
+		require.Equal(t, either, params["query:either"]["schema"], tc.version)
+		require.Equal(t, either, requireMap(t, headers["X-Either"])["schema"], tc.version)
 	}
 }
 

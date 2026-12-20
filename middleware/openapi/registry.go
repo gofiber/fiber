@@ -109,7 +109,11 @@ type modelSchema map[string]any
 
 // typeModel stands for a Go type in a modelSchema. Unlike a reflect.Type, which the deep copy of a documented
 // schema would rebuild field by field, a struct with an unexported field is copied as it is.
-type typeModel struct{ t reflect.Type }
+type typeModel struct {
+	t reflect.Type
+	// content marks a value written as JSON, such as an SSE event's data, where a nil element is null.
+	content bool
+}
 
 // itemSchemas reports whether the document may carry itemSchema in a media type.
 func (reg *schemaRegistry) itemSchemas() bool {
@@ -671,21 +675,18 @@ func schemaValue(v any, visited map[reflect.Type]bool, reg *schemaRegistry) any 
 	case nil, bool, string:
 		return value
 	case reflect.Type:
-		return reg.modelValue(value, visited)
+		return typeSchemaOrAny(value, visited, reg)
 	case typeModel:
-		return reg.modelValue(value.t, visited)
+		schema := typeSchemaOrAny(value.t, visited, reg)
+		if value.content {
+			reg.nullableElements(value.t, schema)
+		}
+		return schema
 	}
 	if object, ok := asMap(v); ok {
 		return resolveSchemaModels(object, visited, reg)
 	}
-	return reg.modelValue(reflect.TypeOf(v), visited)
-}
-
-// modelValue reflects a Go model in a schema position, whose pointer elements accept null as a struct field's do.
-func (reg *schemaRegistry) modelValue(t reflect.Type, visited map[reflect.Type]bool) map[string]any {
-	schema := typeSchemaOrAny(t, visited, reg)
-	reg.nullableElements(t, schema)
-	return schema
+	return typeSchemaOrAny(reflect.TypeOf(v), visited, reg)
 }
 
 func typeSchemaOrAny(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRegistry) map[string]any {
