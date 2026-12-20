@@ -483,6 +483,7 @@ func Test_App_serverErrorHandler(t *testing.T) {
 			name: "internal error", err: errors.New("test err"), wantBody: utils.StatusMessage(StatusBadRequest),
 			wantStatus: StatusBadRequest,
 		},
+		{name: "no error", wantBody: utils.StatusMessage(StatusBadRequest), wantStatus: StatusBadRequest},
 		{
 			name: "typed nil op error", err: (*net.OpError)(nil), wantBody: utils.StatusMessage(StatusBadGateway),
 			wantStatus: StatusBadGateway,
