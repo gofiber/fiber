@@ -539,6 +539,42 @@ func Test_EqualFieldType_DashTaggedEmbedding(t *testing.T) {
 	}
 }
 
+type wholeNote struct {
+	Note string   `query:"note"`
+	Tags []string `query:"tags"`
+}
+
+func (*wholeNote) UnmarshalText([]byte) error { return nil }
+
+type WholeNote struct {
+	Note string   `query:"note"`
+	Tags []string `query:"tags"`
+}
+
+func (*WholeNote) UnmarshalText([]byte) error { return nil }
+
+type PublicNote struct {
+	Note string `query:"note"`
+}
+
+func Test_EqualFieldType_WholeDecodedEmbedding(t *testing.T) {
+	t.Parallel()
+	type unexportedWhole struct {
+		PublicNote
+		wholeNote
+	}
+	type exportedWhole struct {
+		PublicNote
+		WholeNote
+	}
+
+	// The decoder fills a TextUnmarshaler embedding from its own key, so its fields are not promoted.
+	for _, out := range []any{&unexportedWhole{}, &exportedWhole{}} {
+		require.True(t, equalFieldType(out, reflect.String, "note", "query"))
+		require.False(t, equalFieldType(out, reflect.Slice, "note", "query"))
+	}
+}
+
 func Test_EqualFieldType_RecursiveType(t *testing.T) {
 	t.Parallel()
 	type Node struct {

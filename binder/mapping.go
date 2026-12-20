@@ -1,6 +1,7 @@
 package binder
 
 import (
+	"encoding"
 	"fmt"
 	"iter"
 	"maps"
@@ -620,6 +621,13 @@ func isExported(f *reflect.StructField) bool {
 	return f.PkgPath == ""
 }
 
+var textUnmarshalerType = reflect.TypeFor[encoding.TextUnmarshaler]()
+
+// decodesWhole reports whether schema decodes a struct from its own key, so none of its fields is promoted.
+func decodesWhole(t reflect.Type) bool {
+	return t.Implements(textUnmarshalerType) || reflect.PointerTo(t).Implements(textUnmarshalerType)
+}
+
 // fieldName returns the lowercased name a field is matched by: the alias from
 // its tag, or the Go field name when the tag carries none.
 func fieldName(f *reflect.StructField, aliasTag string) string {
@@ -722,7 +730,9 @@ func buildFieldInfo(t reflect.Type, aliasTag string) fieldInfo {
 		fieldType := unwrapType(f.Type)
 		if f.Anonymous && fieldType.Kind() == reflect.Struct {
 			info.embedded[name] = fieldType
-			info.collectPromoted(fieldType, aliasTag, 1, map[reflect.Type]struct{}{t: {}})
+			if !decodesWhole(fieldType) {
+				info.collectPromoted(fieldType, aliasTag, 1, map[reflect.Type]struct{}{t: {}})
+			}
 			continue
 		}
 		if !isExported(&f) {
@@ -798,7 +808,9 @@ func (info *fieldInfo) collectPromoted(t reflect.Type, aliasTag string, depth in
 		}
 		fieldType := unwrapType(f.Type)
 		if f.Anonymous && fieldType.Kind() == reflect.Struct {
-			info.collectPromoted(fieldType, aliasTag, depth+1, visited)
+			if !decodesWhole(fieldType) {
+				info.collectPromoted(fieldType, aliasTag, depth+1, visited)
+			}
 			continue
 		}
 		if !isExported(&f) {
