@@ -926,22 +926,26 @@ func Test_Handler_Origin(t *testing.T) {
 		{name: "no origin", status: fiber.StatusOK},
 		{name: "same origin", origin: "http://example.com", status: fiber.StatusOK},
 		{name: "same host in another case", origin: "http://EXAMPLE.com", status: fiber.StatusOK},
-		{name: "same host over TLS a proxy ended", origin: "https://example.com", status: fiber.StatusOK},
-		{name: "same host with its default port", origin: "https://example.com:443", status: fiber.StatusOK},
+		{name: "same host with the port of its scheme", origin: "http://example.com:80", status: fiber.StatusOK},
 		{name: "same host and port", origin: "http://example.com:8080", host: "example.com:8080", status: fiber.StatusOK},
-		{name: "same host under a scheme with no usual port", origin: "ws://example.com", status: fiber.StatusOK},
+		{name: "same host under another scheme", origin: "https://example.com", status: fiber.StatusForbidden},
+		{name: "same host under a scheme no page is loaded over", origin: "ws://example.com", status: fiber.StatusForbidden},
 		{name: "another port", origin: "http://example.com:8080", status: fiber.StatusForbidden},
 		{name: "another site", origin: "https://evil.test", status: fiber.StatusForbidden},
 		{name: "a site that ends like the host", origin: "https://notexample.com", status: fiber.StatusForbidden},
 		{name: "an opaque origin", origin: "null", status: fiber.StatusForbidden},
 		{name: "no origin at all", origin: "example.com", status: fiber.StatusForbidden},
+		{name: "not a URL", origin: "http://[::1", status: fiber.StatusForbidden},
 		{name: "allowed", origin: "https://app.test", allowed: []string{"https://other.test", "https://app.test"}, status: fiber.StatusOK},
-		{name: "allowed with the port of its scheme", origin: "https://app.test", allowed: []string{"https://app.test:443"}, status: fiber.StatusOK},
-		{name: "allowed, sent with the port of its scheme", origin: "http://app.test:80", allowed: []string{"http://app.test"}, status: fiber.StatusOK},
+		{name: "allowed with space around it", origin: "https://app.test", allowed: []string{" https://app.test "}, status: fiber.StatusOK},
+		{name: "allowed under the scheme of an app", origin: "tauri://localhost", allowed: []string{"tauri://localhost"}, status: fiber.StatusOK},
+		{name: "allowed as a subdomain", origin: "https://api.app.test", allowed: []string{"https://*.app.test"}, status: fiber.StatusOK},
+		{name: "not a subdomain of the allowed", origin: "https://app.test.evil.test", allowed: []string{"https://*.app.test"}, status: fiber.StatusForbidden},
+		{name: "listed with the port of its scheme, which a browser leaves out", origin: "https://app.test", allowed: []string{"https://app.test:443"}, status: fiber.StatusForbidden},
 		{name: "allowed in another case", origin: "HTTPS://APP.test", allowed: []string{"https://app.test/"}, status: fiber.StatusOK},
 		{name: "allowed under another scheme", origin: "http://app.test", allowed: []string{"https://app.test"}, status: fiber.StatusForbidden},
 		{name: "not the allowed one", origin: "https://evil.test", allowed: []string{"https://app.test"}, status: fiber.StatusForbidden},
-		{name: "any allowed", origin: "https://evil.test", allowed: []string{"*"}, status: fiber.StatusOK},
+		{name: "any allowed", origin: "https://evil.test", allowed: []string{"https://app.test", " * "}, status: fiber.StatusOK},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -963,7 +967,7 @@ func Test_Handler_Origin(t *testing.T) {
 
 func Test_New_AllowedOrigins_Invalid(t *testing.T) {
 	t.Parallel()
-	for _, origin := range []string{"", "app.test", "https://", "https://app.test/path", "https://app.test?q=1", "//app.test"} {
+	for _, origin := range []string{"", "app.test", "https://", "https://app.test/path", "https://app.test?q=1", "https://user@app.test", "https://*"} {
 		t.Run(origin, func(t *testing.T) {
 			t.Parallel()
 			require.Panics(t, func() { New(Config{AllowedOrigins: []string{origin}}) })

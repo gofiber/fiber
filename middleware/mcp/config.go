@@ -78,13 +78,16 @@ type Config struct {
 	// AllowedOrigins are the origins, such as "https://app.example.com", whose
 	// pages may send requests to the server from a browser. A browser names the
 	// origin of the page a request is sent for in the Origin header: a request
-	// whose Origin is neither the host the request was sent to nor one of
-	// these is refused with ErrOriginNotAllowed, so that a page a user visits
-	// cannot drive a server the user's browser reaches. A request without an
-	// Origin, as a client that is no browser sends it, is served. "*" allows
-	// every origin. New panics on an origin that is not a scheme and a host.
+	// whose Origin is neither the scheme, host and port the request was sent to
+	// nor one of these is refused with ErrOriginNotAllowed, so that a page a
+	// user visits cannot drive a server the user's browser reaches. A request
+	// without an Origin, as a client that is no browser sends it, is served.
+	// The origins are read as the CORS middleware reads its AllowOrigins: an
+	// entry may name the subdomains of a host, as "https://*.example.com", or
+	// the origin of an app's own pages, as "tauri://localhost", and "*" allows
+	// every origin. New panics on an entry that is no origin.
 	//
-	// Optional. Default: none, which allows the host the request was sent to
+	// Optional. Default: none, which allows the origin the request was sent to
 	AllowedOrigins []string
 }
 

@@ -2354,8 +2354,8 @@ revision, which opens one; `Transport.Stateless` turns the sessions off. A sessi
 `Transport.SessionTimeout`, five minutes unless set, is closed. The handler does not authenticate requests: register the
 middleware that does, as `basicauth` or `keyauth`, before the MCP route, and name who a request is from with
 `Config.SessionOwner` to keep a session to the one who opened it. A request a browser sent for a page is served when
-the page is of the host the request was sent to, under whatever scheme, or of one of `Config.AllowedOrigins`, and
-refused otherwise.
+the page is of the origin the request was sent to or of one of `Config.AllowedOrigins`, as the CSRF middleware tells
+them, and refused otherwise.
 
 ### Monitor
 

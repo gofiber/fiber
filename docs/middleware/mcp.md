@@ -258,13 +258,13 @@ Each session holds memory until it is deleted or times out, so on an endpoint op
 
 ### Requests from a browser
 
-A browser names the page a request is sent for in the `Origin` header. A page a user visits must not be able to drive a server the user's browser reaches, such as one on the user's machine or network, so the handler refuses with 403 a request whose `Origin` is not the host the request was sent to. Only the host and the port are compared, not the scheme: a page loaded over HTTPS from that host may send a request the app receives over HTTP, as behind a proxy that ends the TLS. A request without an `Origin`, as a client that is no browser sends it, is served. To serve the pages of another origin, list it:
+A browser names the page a request is sent for in the `Origin` header. A page a user visits must not be able to drive a server the user's browser reaches, such as one on the user's machine or network, so the handler refuses with 403 a request whose `Origin` is not the scheme, host and port the request was sent to, as the [csrf](./csrf.md) middleware tells them. A request without an `Origin`, as a client that is no browser sends it, is served. Behind a proxy that ends the TLS, the app receives over HTTP a request a page loaded over HTTPS sent: have the app trust the proxy, with `TrustProxy`, so that it knows the scheme, or list the origin. To serve the pages of another origin, list it:
 
 ```go
 srv := mcp.New(mcp.Config{AllowedOrigins: []string{"https://app.example.com"}})
 ```
 
-`"*"` allows every origin. Before its own request, a browser asks with an OPTIONS request whether the page may send it, which this handler does not answer: register the [cors](./cors.md) middleware before the MCP route for a page of another origin, with the same origins. The SDK also refuses a request that arrived at a loopback address with a `Host` that names another machine; to list the hosts a server answers to, register the [hostauthorization](./hostauthorization.md) middleware before the MCP route.
+The origins are read as the [cors](./cors.md) middleware reads its `AllowOrigins`: an entry is the origin as a browser sends it, without the port of its scheme; it may name the subdomains of a host, as `"https://*.example.com"`, or the origin of an app's own pages, as `"tauri://localhost"`; and `"*"` allows every origin. Before its own request, a browser asks with an OPTIONS request whether the page may send it, which this handler does not answer: register the [cors](./cors.md) middleware before the MCP route for a page of another origin, with the same origins. The SDK also refuses a request that arrived at a loopback address with a `Host` that names another machine; to list the hosts a server answers to, register the [hostauthorization](./hostauthorization.md) middleware before the MCP route.
 
 ## Config
 
@@ -274,7 +274,7 @@ srv := mcp.New(mcp.Config{AllowedOrigins: []string{"https://app.example.com"}})
 | Name | `string` | The server's name, as an MCP client shows it. Not used with a `Server`. | `"fiber-mcp"` |
 | Version | `string` | The server's version. Not used with a `Server`. | `fiber.Version` |
 | Transport | `gomcp.StreamableHTTPOptions` | The SDK's options of the transport. `Stateless` turns sessions off. A `SessionTimeout` of zero is five minutes and a negative one keeps an idle session; a `StreamKeepAlive` of zero is 30 seconds and a negative one writes no comment. `PropagateRequestCancellation` is always on for a request without a session. | See below |
-| AllowedOrigins | `[]string` | The origins, beside the host a request was sent to, that a request may name in its `Origin` header. `"*"` allows every origin. | `nil` |
+| AllowedOrigins | `[]string` | The origins, beside the one a request was sent to, that a request may name in its `Origin` header. An entry may name the subdomains of a host, as `"https://*.example.com"`, and `"*"` allows every origin. | `nil` |
 | SessionOwner | `func(fiber.Ctx) string` | Names who a request is from. A session then belongs to the one named for the request that opened it, and anyone else's request in it is refused with 403. | `nil` |
 
 ## Default Config

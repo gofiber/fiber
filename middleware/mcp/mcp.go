@@ -18,7 +18,6 @@
 package mcp
 
 import (
-	"cmp"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -30,20 +29,21 @@ import (
 	"net/url"
 	"reflect"
 	"runtime/debug"
-	"slices"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 	"unsafe"
 
 	"github.com/gofiber/utils/v2"
+	utilsstrings "github.com/gofiber/utils/v2/strings"
 	gomcp "github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/valyala/fasthttp"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/origin"
 	"github.com/gofiber/fiber/v3/internal/requesthold"
+	"github.com/gofiber/fiber/v3/internal/schemehost"
 	"github.com/gofiber/fiber/v3/log"
 	"github.com/gofiber/fiber/v3/middleware/adaptor"
 )
@@ -143,73 +143,47 @@ type Server struct {
 	hook     sync.Once // adds receive to the SDK's server
 }
 
-// origins are the origins a request may name in its Origin header beside the host it was sent to.
+// origins are the origins a request may name in its Origin header beside its own.
 type origins struct {
-	allowed []string // each a scheme and a host, in lower case
+	allowed origin.AllowList
 	all     bool
 }
 
-// newOrigins reads the origins of Config.AllowedOrigins, and panics on one that is no origin: a mistake in it
-// would refuse the pages it was meant to allow, or allow others.
+// newOrigins reads the origins of Config.AllowedOrigins as the CORS middleware reads its AllowOrigins, and panics on
+// one that is no origin: a mistake in it would refuse the pages it was meant to allow, or allow others.
 func newOrigins(list []string) origins {
 	var o origins
-	for _, origin := range list {
-		if origin == "*" {
+	entries := make([]string, 0, len(list))
+	for _, entry := range list {
+		if utils.TrimSpace(entry) == "*" {
 			o.all = true
 			continue
 		}
-		u, err := url.Parse(origin)
-		if err != nil || u.Scheme == "" || u.Host == "" || u.Opaque != "" || u.User != nil ||
-			(u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
-			panic("mcp: AllowedOrigins holds " + strconv.Quote(origin) + `, which is no origin such as "https://app.example.com"`)
-		}
-		o.allowed = append(o.allowed, originOf(u))
+		entries = append(entries, entry)
 	}
+	// Any scheme, as CORS takes: the origin of an app's own pages, as "tauri://localhost", is one an entry may allow.
+	allowed, invalid, ok := origin.ParseAllowList(entries, origin.AnyScheme)
+	if !ok {
+		panic("mcp: AllowedOrigins holds " + strconv.Quote(invalid) + `, which is no origin such as "https://app.example.com"`)
+	}
+	o.allowed = allowed
 	return o
 }
 
-// originOf returns the origin u names as every origin is compared: its scheme, which is parsed to lower case, and
-// its host in lower case, without the port when it is the scheme's own, which a browser leaves out.
-func originOf(u *url.URL) string {
-	host := strings.ToLower(u.Host)
-	if port := usualPort(u.Scheme); port != "" {
-		host = strings.TrimSuffix(host, ":"+port)
-	}
-	return u.Scheme + "://" + host
-}
-
-// usualPort returns the port of a scheme, for those a page is loaded over.
-func usualPort(scheme string) string {
-	switch scheme {
-	case "http":
-		return "80"
-	case "https":
-		return "443"
-	default:
-		return ""
-	}
-}
-
-// allows reports whether the request on c may be served as far as its Origin goes: it has none, as a request no
-// browser sent, or it names the host the request was sent to, under whatever scheme, as a proxy in front may have
-// ended the TLS of a page the browser loaded over it, or it names one of the allowed origins.
+// allows reports whether the request on c may be served as far as its Origin goes, as the CSRF middleware tells:
+// it has none, as a request no browser sent, or it names the scheme, host and port the request was sent to, or
+// one of the allowed origins.
 func (o origins) allows(c fiber.Ctx) bool {
-	origin := c.Get(fiber.HeaderOrigin)
-	if origin == "" || o.all {
+	header := c.Get(fiber.HeaderOrigin)
+	if header == "" || o.all {
 		return true
 	}
-	u, err := url.Parse(origin)
-	if err != nil || u.Scheme == "" || u.Host == "" {
-		return false // "null", the origin of a page that has none to name, among them
+	u, err := url.Parse(header)
+	if err != nil {
+		return false
 	}
-	return sameHost(u, c.Host()) || slices.Contains(o.allowed, originOf(u))
-}
-
-// sameHost reports whether origin names host, the host and port a request was sent to. A port left out on either
-// side is the one of the origin's scheme.
-func sameHost(origin *url.URL, host string) bool {
-	sent, usual := url.URL{Host: host}, usualPort(origin.Scheme)
-	return utils.EqualFold(origin.Hostname(), sent.Hostname()) && cmp.Or(origin.Port(), usual) == cmp.Or(sent.Port(), usual)
+	// "null", the origin of a page that has none to name, has no scheme and is on no list.
+	return schemehost.Match(u.Scheme, u.Host, c.Scheme(), c.Host()) || o.allowed.Contains(utilsstrings.ToLower(header))
 }
 
 // ownersSweepAt is the number of sessions sessionOwners records before it first looks for those that are gone.
