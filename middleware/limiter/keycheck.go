@@ -10,8 +10,9 @@ import (
 )
 
 // ErrNoClientIP is returned for a request that RequireClientIP refuses: its default key, c.IP(), is not one IP
-// address. The app's ErrorHandler answers it, by default with 403 Forbidden.
-var ErrNoClientIP = fiber.NewError(fiber.StatusForbidden, "limiter: no usable client ip")
+// address. The app's ErrorHandler answers it, by default with a plain 403 Forbidden, as it answers a request that
+// ipfilter refuses. An ErrorHandler of your own can tell it apart with errors.Is.
+var ErrNoClientIP = fiber.NewError(fiber.StatusForbidden)
 
 // keyCheck tells whether the default key of a request is one IP address. c.IP() is anything else only when the app
 // reads it from a trusted proxy's ProxyHeader without EnableIPValidation, so keyCheck tests the key for such an app

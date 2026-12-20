@@ -157,13 +157,14 @@ func Test_Limiter_RequireClientIP_TwoApps(t *testing.T) {
 	}
 }
 
-// Test_Limiter_ErrNoClientIP pins that a refusal is 403 Forbidden by the app's default ErrorHandler.
+// Test_Limiter_ErrNoClientIP pins that the app's default ErrorHandler answers a refusal as it answers ipfilter's, with
+// a plain 403 Forbidden.
 func Test_Limiter_ErrNoClientIP(t *testing.T) {
 	t.Parallel()
 	app := fiber.New(rawProxied)
 	app.Use(New(Config{RequireClientIP: true}))
 	app.Get("/", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
-	apptest.Expect(t, app, forwardedFor("junk, 203.0.113.7"), fiber.StatusForbidden)
+	apptest.ExpectBody(t, app, forwardedFor("junk, 203.0.113.7"), fiber.StatusForbidden, "Forbidden")
 }
 
 // Test_Limiter_WarnsOnceWhenKeyIsNotOneIP pins that a limiter logs one warning the first time its default key is
