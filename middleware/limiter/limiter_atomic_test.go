@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -161,6 +163,57 @@ func Test_Limiter_AtomicFixedWindow_Skip(t *testing.T) {
 	}
 }
 
+// AtomicFixedWindow's storage round trips: an increment for each request and one of -1 for each hit given back,
+// as Test_Limiter_StorageRoundTrips pins the reads and writes of the other strategies.
+func Test_Limiter_AtomicFixedWindow_Increments(t *testing.T) {
+	t.Parallel()
+	refuseWith := func(status int) fiber.Handler { return func(c fiber.Ctx) error { return c.SendStatus(status) } }
+	for _, tc := range []struct {
+		limitReached fiber.Handler
+		name         string
+		first        []string // the increments of the first request, which is admitted
+		second       []string // those of the second request, which is answered status
+		status       int
+		skipFailed   bool
+		skipSuccess  bool
+	}{
+		{name: "counted", first: []string{"1"}, second: []string{"1"}, status: 429},
+		{name: "skipped hit", skipSuccess: true, first: []string{"1", "-1"}, second: []string{"1", "-1"}, status: 200},
+		{name: "dropped refusal", skipFailed: true, first: []string{"1"}, second: []string{"1", "-1"}, status: 429},
+		{
+			name: "held refusal given back", skipFailed: true, limitReached: refuseWith(503),
+			first: []string{"1"}, second: []string{"1", "-1"}, status: 503,
+		},
+		{
+			name: "held refusal kept", skipFailed: true, limitReached: refuseWith(200),
+			first: []string{"1"}, second: []string{"1"}, status: 200,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			storage := storagetest.NewCounters(nil)
+			app := limiterTestApp(&Config{
+				Storage: storage, Max: 1, Expiration: time.Minute, LimiterMiddleware: AtomicFixedWindow{},
+				SkipFailedRequests: tc.skipFailed, SkipSuccessfulRequests: tc.skipSuccess,
+				LimitReached: tc.limitReached,
+			})
+			// deltas returns the increments sent since it was last called.
+			deltas := func() []string {
+				var sent []string
+				for _, call := range storage.Calls(storagetest.OpIncrement) {
+					sent = append(sent, string(call.Value))
+				}
+				storage.ClearCalls()
+				return sent
+			}
+			apptest.Expect(t, app, "/", fiber.StatusOK)
+			require.Equal(t, tc.first, deltas(), "first request")
+			apptest.Expect(t, app, "/", tc.status)
+			require.Equal(t, tc.second, deltas(), "second request")
+		})
+	}
+}
+
 // A hit is not given back once its counter must have expired: a credit then could only reach the next window's.
 func Test_Limiter_AtomicFixedWindow_NoCreditAfterWindow(t *testing.T) {
 	t.Parallel()
@@ -237,19 +290,38 @@ func Test_Limiter_AtomicFixedWindow_CreditInLastSecond(t *testing.T) {
 	}
 }
 
-// belowZero answers every increment with a negative count, as a Storage that lets credits take a counter below 0 would.
-type belowZero struct{ *storagetest.Counters }
+// belowZero answers every increment with count, a negative one, as a Storage that lets credits take a counter below 0
+// would.
+type belowZero struct {
+	*storagetest.Counters
+	count int64
+}
 
-func (belowZero) IncrementWithContext(context.Context, string, int64, time.Duration) (int64, time.Duration, error) {
-	return -4, time.Minute, nil
+func (s belowZero) IncrementWithContext(context.Context, string, int64, time.Duration) (int64, time.Duration, error) {
+	return s.count, time.Minute, nil
 }
 
 // A negative limit refuses every request, whatever the Storage counts.
 func Test_Limiter_AtomicFixedWindow_NegativeLimit(t *testing.T) {
 	t.Parallel()
-	storage := belowZero{storagetest.NewCounters(nil)}
+	storage := belowZero{Counters: storagetest.NewCounters(nil), count: -4}
 	app := limiterTestApp(&Config{Storage: storage, MaxFunc: func(fiber.Ctx) int { return -1 }, LimiterMiddleware: AtomicFixedWindow{}})
 	apptest.Expect(t, app, "/", fiber.StatusTooManyRequests)
+}
+
+// A count below 0 holds no hits: the request is admitted with the whole limit left, never more, and however far below
+// 0 the Storage went, it does not wrap around into a refusal.
+func Test_Limiter_AtomicFixedWindow_CountBelowZero(t *testing.T) {
+	t.Parallel()
+	for _, count := range []int64{-4, math.MinInt64} {
+		t.Run(strconv.FormatInt(count, 10), func(t *testing.T) {
+			t.Parallel()
+			storage := belowZero{Counters: storagetest.NewCounters(nil), count: count}
+			app := limiterTestApp(&Config{Storage: storage, Max: 3, LimiterMiddleware: AtomicFixedWindow{}})
+			resp := apptest.Expect(t, app, "/", fiber.StatusOK)
+			require.Equal(t, "3", resp.Header.Get(xRateLimitRemaining))
+		})
+	}
 }
 
 // gatedCredits holds every credit back while gate is set, until release is closed, as a slow network does.

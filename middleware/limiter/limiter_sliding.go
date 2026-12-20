@@ -16,178 +16,166 @@ type SlidingWindow struct{}
 func (SlidingWindow) New(cfg *Config) fiber.Handler {
 	cfg = withDefaults(cfg)
 
-	// Limiter variables
-	locks := new(keyedMutex)
-
 	// Create manager to simplify storage operations ( see manager.go )
-	manager := newManager(cfg.Storage, !cfg.DisableValueRedaction)
+	ctr := &slidingCounter{cfg: cfg, manager: newManager(cfg.Storage, !cfg.DisableValueRedaction)}
 
 	// Update timestamp every second
 	utils.StartTimeStampUpdater()
 
-	// Return new handler
-	return func(c fiber.Ctx) error {
-		// Don't execute middleware if Next returns true or if the max is 0
-		maxRequests, ok := cfg.limit(c)
-		if !ok {
-			return c.Next()
-		}
-
-		// Generate expiration from generator
-		windowSec := windowSeconds(cfg.ExpirationFunc(c), cfg.Expiration)
-
-		// The key may point into request memory the handler can rewrite: entryKey copies it for a Storage
-		// that may keep it. The built-in store copies the keys it keeps, so only the re-read needs one.
-		key := manager.entryKey(cfg.KeyGenerator(c))
-		rereads := cfg.SkipSuccessfulRequests || cfg.SkipFailedRequests || !cfg.DisableHeaders
-
-		// Lock entry
-		mu := locks.lock(key)
-
-		reqCtx := c.Context()
-
-		// Get entry from pool and release when finished
-		e, err := manager.get(reqCtx, key)
-		if err != nil {
-			mu.Unlock()
-			return err
-		}
-
-		// Get timestamp
-		ts := cfg.currentSecond()
-
-		// Rotate window
-		resetInSec := e.rotateSliding(ts, windowSec)
-		windowExpiresAt := e.exp
-
-		// Increment hits
-		e.currHits++
-
-		// Calculate how many hits can be made based on the current rate
-		remaining := maxRequests - e.rate(resetInSec, windowSec)
-
-		// A refusal answers 429, which neither Skip option counts (see skipsRefusal),
-		// so a client that retries is not refused for longer than one that waits.
-		// Credit it back up front only for the built-in handler: a custom
-		// LimitReached may answer a counted status, and giving the slot up
-		// while it runs would admit a concurrent request and end the window
-		// above Max when the hit is counted again.
-		skipping := remaining < 0 && (cfg.SkipFailedRequests || cfg.SkipSuccessfulRequests)
-		uncounted := skipping && !cfg.customLimitReached
-		if uncounted {
-			e.currHits--
-		}
-
-		// What a refused client is told to wait is read off the entry as this
-		// request leaves it, and here: set hands the entry on to the storage.
-		retryAfter := resetInSec
-		if remaining < 0 && !cfg.DisableHeaders {
-			retryAfter = e.retryAfter(ts, windowSec, maxRequests)
-		}
-
-		// Update storage. Garbage collect when the next window ends.
-		// |--------------------------|--------------------------|
-		//               ^            ^               ^          ^
-		//              ts         e.exp   End sample window   End next window
-		//               <------------>
-		// 				   Reset In Sec
-		// resetInSec = e.exp - ts - time until end of current window.
-		// duration + expiration = end of next window.
-		// Because we don't want to garbage collect in the middle of a window
-		// we add the expiration to the duration.
-		// Otherwise, after the end of "sample window", attackers could launch
-		// a new request with the full window length.
-		if setErr := manager.set(reqCtx, key, e, ttlDuration(resetInSec, windowSec)); setErr != nil {
-			mu.Unlock()
-			return errPersist(setErr)
-		}
-
-		// Unlock entry
-		mu.Unlock()
-
-		// Check if hits exceed the allowed maximum for this request
-		if remaining < 0 {
-			// A custom LimitReached can replace the 429: its hit stayed counted
-			// while it ran, and is given back now if a Skip option skips its status.
-			giveBack := skipping && cfg.customLimitReached
-			if giveBack && manager.copiesKeys() {
-				key = utils.CopyString(key)
-			}
-			// The wait told is read off the entry with the hit counted, even
-			// when the refusal is then given back: a wait that can run up to a window
-			// over the real one, and safe, and the header the handler saw is the one sent.
-			err = cfg.reject(c, retryAfter)
-			if giveBack && cfg.skipsRefusal(c, err) {
-				if countErr := countSliding(reqCtx, cfg, manager, mu, key, windowExpiresAt, windowSec, -1); countErr != nil {
-					return countErr
-				}
-			}
-			return err
-		}
-
-		if rereads && manager.copiesKeys() {
-			key = utils.CopyString(key)
-		}
-
-		// Continue stack for reaching c.Res().StatusCode()
-		// Store err for returning
-		err = c.Next()
-
-		skipHit := cfg.skipsHit(c, err)
-
-		if skipHit || !cfg.DisableHeaders {
-			// Lock entry
-			mu.Lock()
-			entry, getErr := manager.get(reqCtx, key)
-			if getErr != nil {
-				mu.Unlock()
-				return getErr
-			}
-			e = entry
-
-			ts = cfg.currentSecond()
-			resetInSec = e.rotateSliding(ts, windowSec)
-
-			if skipHit {
-				if counter := e.hitBucket(windowExpiresAt, ts, windowSec); counter != nil && *counter > 0 {
-					*counter--
-				}
-			}
-
-			remaining = maxRequests - e.rate(resetInSec, windowSec)
-			if setErr := manager.set(reqCtx, key, e, ttlDuration(resetInSec, windowSec)); setErr != nil {
-				mu.Unlock()
-				return errPersist(setErr)
-			}
-			// Unlock entry
-			mu.Unlock()
-
-			// We can continue, update RateLimit headers
-			cfg.setRateLimitHeaders(c, maxRequests, remaining, resetInSec)
-		}
-
-		return err
-	}
+	return lifecycle[slidingHit]{cfg: cfg, ctr: ctr}.New()
 }
 
-// countSliding adjusts by delta the hits of the window ending at windowExpiresAt while that window is open.
-func countSliding(ctx context.Context, cfg *Config, m *manager, mu *sync.Mutex, key string, windowExpiresAt, windowSec uint64, delta int) error {
-	mu.Lock()
-	defer mu.Unlock()
-	e, err := m.get(ctx, key)
+// slidingCounter counts SlidingWindow's hits in an entry per client that holds the hits of its open window and of
+// the window before it. It reads and writes the entry under the lock of the key's shard.
+type slidingCounter struct {
+	cfg     *Config
+	manager *manager
+	locks   keyedMutex
+}
+
+// slidingHit is a hit SlidingWindow counted.
+type slidingHit struct {
+	// ctx is the request's context, which the storage calls that give the hit back or refresh its tally take too.
+	ctx context.Context //nolint:containedctx // a hit lives as long as its request, and gives itself back with the request's context
+	// shard is the lock of the entry's key.
+	shard *sync.Mutex
+	// key is the entry's key. The client's key may point into request memory the handler can rewrite, so key is a
+	// copy when the entry is read again.
+	key string
+	// windowEnd is when the hit's window ends, which tells it from the windows after it.
+	windowEnd uint64
+	// windowSec is the length of the window the request asked for.
+	windowSec uint64
+}
+
+func (s *slidingCounter) count(
+	c fiber.Ctx, client string, limit int, windowSec uint64, refusal refusalRule,
+) (slidingHit, tally, error) {
+	// The key may point into request memory the handler can rewrite: entryKey copies it for a Storage
+	// that may keep it. The built-in store copies the keys it keeps, so only the re-read needs one.
+	key := s.manager.entryKey(client)
+
+	// Lock entry
+	mu := s.locks.lock(key)
+
+	ctx := c.Context()
+
+	// Get entry from pool and release when finished
+	e, err := s.manager.get(ctx, key)
+	if err != nil {
+		mu.Unlock()
+		return slidingHit{}, tally{}, err
+	}
+
+	// Get timestamp
+	ts := s.cfg.currentSecond()
+
+	// Rotate window
+	resetInSec := e.rotateSliding(ts, windowSec)
+	hit := slidingHit{ctx: ctx, key: key, shard: mu, windowEnd: e.exp, windowSec: windowSec}
+
+	// Increment hits
+	e.currHits++
+
+	// Calculate how many hits can be made based on the current rate
+	counted := tally{remaining: limit - e.rate(resetInSec, windowSec), resetInSec: resetInSec, retryAfter: resetInSec}
+
+	if counted.remaining < 0 && refusal == dropRefusal {
+		e.currHits--
+	}
+
+	// What a refused client is told to wait is read off the entry as this
+	// request leaves it, and here: set hands the entry on to the storage.
+	if counted.remaining < 0 && !s.cfg.DisableHeaders {
+		counted.retryAfter = e.retryAfter(ts, windowSec, limit)
+	}
+
+	// Update storage. Garbage collect when the next window ends.
+	// |--------------------------|--------------------------|
+	//               ^            ^               ^          ^
+	//              ts         e.exp   End sample window   End next window
+	//               <------------>
+	// 				   Reset In Sec
+	// resetInSec = e.exp - ts - time until end of current window.
+	// duration + expiration = end of next window.
+	// Because we don't want to garbage collect in the middle of a window
+	// we add the expiration to the duration.
+	// Otherwise, after the end of "sample window", attackers could launch
+	// a new request with the full window length.
+	if setErr := s.manager.set(ctx, key, e, ttlDuration(resetInSec, windowSec)); setErr != nil {
+		mu.Unlock()
+		return slidingHit{}, tally{}, errPersist(setErr)
+	}
+
+	// Unlock entry
+	mu.Unlock()
+
+	// With the headers on, the lifecycle refreshes the tally of an admitted hit, which reads the entry again too.
+	rereads := refusal.rereads(counted) || counted.remaining >= 0 && !s.cfg.DisableHeaders
+	if rereads && s.manager.copiesKeys() {
+		hit.key = utils.CopyString(key)
+	}
+	return hit, counted, nil
+}
+
+// giveBackRefusal takes the refusal back only while its window is open. Without a window start in the stored item,
+// the window that a rotated count holds is unknown: two rotations by a shorter ExpirationFunc end where one would.
+func (s *slidingCounter) giveBackRefusal(hit slidingHit) error {
+	hit.shard.Lock()
+	defer hit.shard.Unlock()
+	e, err := s.manager.get(hit.ctx, hit.key)
 	if err != nil {
 		return err
 	}
 	// Read the time under the lock: another request may have rotated the entry since the refusal.
-	ts := cfg.currentSecond()
-	resetInSec := e.rotateSliding(ts, windowSec)
-	if e.exp == windowExpiresAt && e.currHits+delta >= 0 {
-		e.currHits += delta
+	ts := s.cfg.currentSecond()
+	resetInSec := e.rotateSliding(ts, hit.windowSec)
+	if e.exp == hit.windowEnd && e.currHits > 0 {
+		e.currHits--
 	}
-	if err := m.set(ctx, key, e, ttlDuration(resetInSec, windowSec)); err != nil {
+	if err := s.manager.set(hit.ctx, hit.key, e, ttlDuration(resetInSec, hit.windowSec)); err != nil {
 		return errPersist(err)
 	}
 	return nil
+}
+
+func (s *slidingCounter) giveBack(hit slidingHit, _ tally, limit int) (tally, error) {
+	return s.recount(hit, limit, true)
+}
+
+// refresh reads the entry again: the hits of the previous window weigh less while the open one runs.
+func (s *slidingCounter) refresh(hit slidingHit, limit int) (tally, error) {
+	return s.recount(hit, limit, false)
+}
+
+// recount tallies the entry of hit as it is now, once it has taken hit off if giveBack is set. A hit is taken off
+// the count holding its window: the open one, or after a rotation the previous one.
+func (s *slidingCounter) recount(hit slidingHit, limit int, giveBack bool) (tally, error) { //nolint:revive // flag-parameter: giving a hit back and refreshing the headers share one read and write of the entry
+	// Lock entry
+	hit.shard.Lock()
+	e, err := s.manager.get(hit.ctx, hit.key)
+	if err != nil {
+		hit.shard.Unlock()
+		return tally{}, err
+	}
+
+	ts := s.cfg.currentSecond()
+	resetInSec := e.rotateSliding(ts, hit.windowSec)
+
+	if giveBack {
+		if counter := e.hitBucket(hit.windowEnd, ts, hit.windowSec); counter != nil && *counter > 0 {
+			*counter--
+		}
+	}
+
+	now := tally{remaining: limit - e.rate(resetInSec, hit.windowSec), resetInSec: resetInSec}
+	if err := s.manager.set(hit.ctx, hit.key, e, ttlDuration(resetInSec, hit.windowSec)); err != nil {
+		hit.shard.Unlock()
+		return tally{}, errPersist(err)
+	}
+	// Unlock entry
+	hit.shard.Unlock()
+	return now, nil
 }
 
 func (e *item) rotateSliding(ts, windowSec uint64) uint64 {
