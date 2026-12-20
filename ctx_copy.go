@@ -1,0 +1,187 @@
+package fiber
+
+import (
+	"crypto/tls"
+	"io"
+	"net"
+	"reflect"
+	"sync"
+	"time"
+
+	"github.com/valyala/fasthttp"
+)
+
+// ContextCopy is what a request held when CopyContext copied its Ctx: the
+// method, the target, the headers, the addresses and the TLS state of its
+// connection, the Locals and the context of Ctx.Context. Ctx builds a Ctx of
+// it, for work that reads the request once its handler returned, or on another
+// goroutine, when the request's own Ctx is no longer to be read: Fiber reuses
+// that one for the next request.
+//
+// The body, the response and the params of the route are not copied, and a
+// Ctx built of a copy is in no chain of handlers: Ctx.Next is not for it. The
+// Locals are the values the request held, not copies of them, so one a
+// middleware changes or releases as the request ends is seen changed, as is a
+// string that was read of the request, as Ctx.Get returns one, and stored
+// without being copied in an app that does not set Config.Immutable.
+type ContextCopy struct {
+	app    *App
+	remote net.Addr
+	local  net.Addr
+	tls    *tls.ConnectionState // nil for a request that did not come over TLS
+	locals []copiedLocal
+	header fasthttp.RequestHeader
+	uri    fasthttp.URI
+}
+
+// copiedLocal is a Local of a request, as a ContextCopy keeps it.
+type copiedLocal struct {
+	key   any
+	value any
+}
+
+// contextCopyPool holds the copies that were released. It has no New: CopyContext makes one when it is empty.
+var contextCopyPool sync.Pool
+
+// CopyContext copies what the request of c holds at this point, for a Ctx that
+// outlives the request's handler or is read on another goroutine (see
+// ContextCopy). Call it while c is the handler's to read, and Release on the
+// copy once every Ctx built of it was given back.
+func CopyContext(c Ctx) *ContextCopy {
+	k, ok := contextCopyPool.Get().(*ContextCopy)
+	if !ok {
+		k = new(ContextCopy)
+	}
+	fctx := c.RequestCtx()
+	k.app = c.App()
+	k.remote, k.local, k.tls = fctx.RemoteAddr(), fctx.LocalAddr(), fctx.TLSConnectionState()
+	fctx.Request.Header.CopyTo(&k.header)
+	fctx.Request.URI().CopyTo(&k.uri)
+	fctx.VisitUserValuesAll(func(key, value any) {
+		k.locals = append(k.locals, copiedLocal{key: key, value: value})
+	})
+	return k
+}
+
+// Ctx returns a Ctx of its own that holds what k copied, and the function that
+// gives it back, after which it must not be used. Any number may be built of
+// one copy, at once and on any goroutine; each is one goroutine's, as a
+// request's Ctx is.
+//
+// What a handler writes to the Ctx reaches no client: its response is its own,
+// and its connection carries no bytes. A value it stores in a Local is not
+// closed when the Ctx is given back, as one of a request is when the request
+// ends, nor is one the request held, which is the request's to close: close
+// what you store.
+func (k *ContextCopy) Ctx() (c Ctx, done func()) { //nolint:nonamedreturns // the names tell the Ctx from what gives it back
+	cc, ok := copiedCtxPool.Get().(*copiedCtx)
+	if !ok {
+		cc = new(copiedCtx)
+	}
+	cc.conn.remote, cc.conn.local = k.remote, k.local
+	var conn net.Conn = &cc.conn
+	if k.tls != nil {
+		cc.tls.copyConn, cc.tls.state = cc.conn, k.tls
+		conn = &cc.tls
+	}
+	app, fctx := k.app, &cc.fctx
+	// What a handler logs through the Ctx goes where the request's does: to the logger of the app's server.
+	fctx.Init2(conn, app.Server().Logger, true)
+	k.header.CopyTo(&fctx.Request.Header)
+	k.uri.CopyTo(fctx.Request.URI())
+	for i := range k.locals {
+		fctx.SetUserValue(k.locals[i].key, k.locals[i].value)
+	}
+	acquired := app.AcquireCtx(fctx)
+	return acquired, func() { cc.release(app, acquired) }
+}
+
+// Release gives k back, once. Neither k nor a Ctx built of it may be used
+// after it.
+func (k *ContextCopy) Release() {
+	k.app, k.remote, k.local, k.tls = nil, nil, nil, nil
+	clear(k.locals)
+	k.locals = k.locals[:0]
+	k.header.Reset()
+	k.uri.Reset()
+	contextCopyPool.Put(k)
+}
+
+// copiedCtx is what a Ctx of a ContextCopy is built on: a RequestCtx of its own and the connection it reports, which
+// has the addresses and the TLS state of the request's.
+type copiedCtx struct {
+	tls  tlsCopyConn
+	conn copyConn
+	keys []any // scratch of release
+	fctx fasthttp.RequestCtx
+}
+
+// copiedCtxPool holds the copiedCtx of the Ctxs that were given back. It has no New: Ctx makes one when it is empty.
+var copiedCtxPool sync.Pool
+
+// release gives back c, the Ctx built on cc, and cc.
+func (cc *copiedCtx) release(app *App, c CustomCtx) {
+	app.ReleaseCtx(c)
+	fctx := &cc.fctx
+	// The reset closes the values that close, as fasthttp's server does as a request ends. None is this Ctx's to
+	// close: those copied are the request's, and one a handler stored is the handler's. They are taken off first.
+	removable := true
+	fctx.VisitUserValuesAll(func(key, _ any) {
+		if removable = removable && isKey(key); removable {
+			cc.keys = append(cc.keys, key)
+		}
+	})
+	if !removable {
+		// A value under a key that cannot be found again cannot be taken off, and the reset would close it: what
+		// the Ctx was built on is left to the garbage collector, which closes nothing.
+		clear(cc.keys)
+		cc.keys = cc.keys[:0]
+		return
+	}
+	for _, key := range cc.keys {
+		fctx.RemoveUserValue(key)
+	}
+	clear(cc.keys)
+	cc.keys = cc.keys[:0]
+	fctx.Request.Reset()
+	fctx.Response.Reset()
+	cc.conn = copyConn{}
+	cc.tls = tlsCopyConn{}
+	if fctx.Hijacked() {
+		return // a hijack stays on a RequestCtx through its reset, so it is not built on again
+	}
+	copiedCtxPool.Put(cc)
+}
+
+// isKey reports whether a user value stored under key is found under it again: key can be compared, and equals
+// itself, which a NaN does not.
+func isKey(key any) bool {
+	return reflect.ValueOf(key).Comparable() && key == key //nolint:gocritic,revive // a NaN does not equal itself
+}
+
+// copyConn is the connection the RequestCtx of a copied Ctx reports: the addresses of the request's. It carries no
+// bytes, so a handler cannot write into the response of the request it was copied of.
+type copyConn struct {
+	remote, local net.Addr // a nil one is reported as 0.0.0.0 by fasthttp
+}
+
+func (*copyConn) Read([]byte) (int, error)         { return 0, io.EOF }
+func (*copyConn) Write(p []byte) (int, error)      { return len(p), nil }
+func (*copyConn) Close() error                     { return nil }
+func (c *copyConn) LocalAddr() net.Addr            { return c.local }
+func (c *copyConn) RemoteAddr() net.Addr           { return c.remote }
+func (*copyConn) SetDeadline(time.Time) error      { return nil }
+func (*copyConn) SetReadDeadline(time.Time) error  { return nil }
+func (*copyConn) SetWriteDeadline(time.Time) error { return nil }
+
+// tlsCopyConn is the copyConn of a request that came over TLS, which fasthttp tells by its ConnectionState method,
+// so that c.Secure and c.Scheme of a copied Ctx answer as for the request.
+type tlsCopyConn struct {
+	state *tls.ConnectionState
+	copyConn
+}
+
+func (c *tlsCopyConn) ConnectionState() tls.ConnectionState { return *c.state }
+
+// Handshake does nothing: the connection of the request made it.
+func (*tlsCopyConn) Handshake() error { return nil }
