@@ -1630,3 +1630,21 @@ func Test_Request_Reset_PreservesFilesCapacityAndClearsPointers(t *testing.T) {
 		require.Nil(t, f, "backing array slot %d should be cleared after Reset", i)
 	}
 }
+
+func Test_Request_SetParamsWithStruct_NilAndTypedNil(t *testing.T) {
+	t.Parallel()
+	type Q struct {
+		Page int `param:"page"`
+	}
+	req := AcquireRequest()
+	defer ReleaseRequest(req)
+
+	require.NotPanics(t, func() {
+		req.SetParamsWithStruct(nil)
+		var q *Q
+		req.SetParamsWithStruct(q)
+	})
+	for k := range req.Params() {
+		t.Fatalf("expected no params, got %q", k)
+	}
+}
