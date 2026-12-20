@@ -60,7 +60,7 @@ func main() {
 Unlike Express, Fiber does not strip the mount prefix. Inside the mounted app, `c.Path()` still returns the full request path (`/john/doe`, not `/doe`). The counterpart of `req.baseUrl` is [`c.MountPath()`](./ctx.md#mountpath), which returns the prefix the running route's sub-app was mounted under (`/john`).
 :::
 
-Passing a slice of prefixes mounts the sub-app under each of them (`app.Use([]string{"/john", "/jane"}, micro)`). Mounting an app onto itself panics.
+Passing a slice of prefixes mounts the sub-app under each of them (`app.Use([]string{"/john", "/jane"}, micro)`). Mounting an app onto itself panics, and so does starting an app whose mounts lead back to an app they are mounted in, such as `a.Use("/b", b)` with `b.Use("/a", a)`.
 
 An app takes in the apps mounted on it when it starts, which [`Listen`](./fiber.md#listen), [`Handler`](#handler) and [`Test`](#test) do: it copies their routes into its own router, in the place of the mount. So mount sub-apps, and register their routes, before the app that serves them starts. An app mounted on one that has already started is taken in the next time that app starts, which [`RebuildTree`](#rebuildtree) does not do; routes and apps added to a sub-app after the app above it took it in do not reach that app.
 

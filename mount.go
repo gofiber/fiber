@@ -765,7 +765,7 @@ func (app *App) mountStartupProcess() {
 	if app.hasMountedApps() {
 		app.collectSubApps()
 		// adds the routes of the sub-apps to the current application.
-		app.expandMounts()
+		app.expandMounts([]*App{app})
 	}
 }
 
@@ -777,7 +777,7 @@ func (app *App) mountStartupProcess() {
 // were never served, and the next app to mount this one copied the mount without the app
 // it stands for (copyRoute leaves the group behind) and failed on it with a nil pointer
 // dereference when it started.
-func (app *App) expandMounts() {
+func (app *App) expandMounts(chain []*App) {
 	fields := app.mountFields
 	fields.expanding.Lock()
 	defer fields.expanding.Unlock()
@@ -785,7 +785,7 @@ func (app *App) expandMounts() {
 	// Noted once the routes are in: a start that failed halfway is finished by the next
 	// one, and a mount registered meanwhile is one for the next one too.
 	if registered := fields.mounts.Load(); registered != fields.expanded {
-		app.processSubAppsRoutes()
+		app.processSubAppsRoutes(chain)
 		fields.expanded = registered
 	}
 }
@@ -803,7 +803,7 @@ func (app *App) collectSubApps() {
 		return
 	}
 
-	app.appendSubAppLists(app.mountFields.appList)
+	app.appendSubAppLists(app.mountFields.appList, "", []*App{app})
 	// The keys are generated here from now on, not by the first Render, which only
 	// generates them for an app nothing was mounted on.
 	app.mountFields.appListKeysOnce.Do(func() {})
@@ -822,18 +822,18 @@ func (app *App) generateAppListKeys() {
 	app.mountFields.appListKeys = keys
 }
 
-// appendSubAppLists supports nested for sub apps
-func (app *App) appendSubAppLists(appList map[string]*App, parent ...string) {
-	// Optimize: Cache parent prefix
-	parentPrefix := ""
-	if len(parent) > 0 {
-		parentPrefix = parent[0]
-	}
+const mountCyclePanic = "fiber: an app cannot be mounted inside an app it mounts"
 
+// appendSubAppLists supports nested for sub apps. chain holds the apps whose lists led
+// here: one listed again is mounted inside itself, and its routes could never be expanded.
+func (app *App) appendSubAppLists(appList map[string]*App, parentPrefix string, chain []*App) {
 	for prefix, subApp := range appList {
 		// skip real app
 		if prefix == "" {
 			continue
+		}
+		if slices.Contains(chain, subApp) {
+			panic(mountCyclePanic)
 		}
 
 		if parentPrefix != "" {
@@ -851,7 +851,7 @@ func (app *App) appendSubAppLists(appList map[string]*App, parent ...string) {
 
 		// The first element of appList is always the app itself. If there are no other sub apps, we should skip appending nested apps.
 		if subApp.hasMountedApps() {
-			app.appendSubAppLists(subApp.mountFields.appList, prefix)
+			app.appendSubAppLists(subApp.mountFields.appList, prefix, append(slices.Clip(chain), subApp))
 		}
 	}
 }
@@ -860,10 +860,10 @@ func (app *App) appendSubAppLists(appList map[string]*App, parent ...string) {
 // did, under its lock, taken before expandMounts' as in the app's own startup, so a parent expanding it
 // cannot deadlock against it starting by itself. It returns the automatic HEAD routes the expansion
 // created, whose hooks the caller fires unlocked.
-func (app *App) expandMountsOfMounted() ([]subAppTwins, []*deferredConstraint) {
+func (app *App) expandMountsOfMounted(chain []*App) ([]subAppTwins, []*deferredConstraint) {
 	app.mutex.Lock()
 	defer app.mutex.Unlock()
-	app.expandMounts()
+	app.expandMounts(chain)
 	return app.takeCreatedTwinsLocked(), app.takeDeferredConstraintsLocked()
 }
 
@@ -918,8 +918,9 @@ func (app *App) mountedRoutesOf(subApp *App, method string) []mountedRoute {
 	return sources
 }
 
-// processSubAppsRoutes adds routes of sub-apps recursively when the server is started
-func (app *App) processSubAppsRoutes() {
+// processSubAppsRoutes adds routes of sub-apps recursively when the server is started. chain holds the
+// apps being expanded, whose locks are held.
+func (app *App) processSubAppsRoutes(chain []*App) {
 	var handlersCount uint32
 	// The routes go into a copy of the stack, which replaces the stack once every mount is
 	// in: a start that fails on the way, as a hook can make it, leaves the stack as it was
@@ -944,12 +945,16 @@ func (app *App) processSubAppsRoutes() {
 			// Prepared here, not from appList, which keeps one app per prefix; its own HEAD
 			// routes come first, so a flattened child's HEAD route cannot stand in for them.
 			subApp := route.group.app
+			// appList keeps one app per prefix, so a cycle through a mount replaced there shows only here.
+			if slices.Contains(chain, subApp) {
+				panic(mountCyclePanic)
+			}
 			if created := subApp.ensureAutoHeadRoutes(); len(created) > 0 {
 				app.mountFields.createdTwins = append(app.mountFields.createdTwins, subAppTwins{app: subApp, twins: created})
 			}
 			// Every mount of the app, also one registered since it was last started: its
 			// routes are copied below without the apps their mounts stand for.
-			nestedTwins, nestedRegexes := subApp.expandMountsOfMounted()
+			nestedTwins, nestedRegexes := subApp.expandMountsOfMounted(append(slices.Clip(chain), subApp))
 			app.mountFields.createdTwins = append(app.mountFields.createdTwins, nestedTwins...)
 			app.mountFields.deferredConstraints = append(app.mountFields.deferredConstraints, nestedRegexes...)
 
