@@ -89,9 +89,16 @@ func (reg *schemaRegistry) resolve(schema any) map[string]any {
 		}
 		return maps.Clone(value)
 	}
-	t := reflect.TypeOf(schema)
-	resolved := typeSchema(t, nil, reg)
-	reg.nullableElements(t, resolved)
+	return typeSchema(reflect.TypeOf(schema), nil, reg)
+}
+
+// resolveContent resolves the schema of a media type, whose JSON holds the null a nil element of a list or map is
+// written as. A parameter or header value never does, so those resolve without it.
+func (reg *schemaRegistry) resolveContent(schema any) map[string]any {
+	resolved := reg.resolve(schema)
+	if _, isSchema := asMap(schema); !isSchema && len(resolved) > 0 {
+		reg.nullableElements(reflect.TypeOf(schema), resolved)
+	}
 	return resolved
 }
 

@@ -509,7 +509,9 @@ func Test_OpenAPI_PointerElementsAreNullable(t *testing.T) {
 			Doc(app.Post("/x", listUsers)).Accepts(nullableElementsModel{})
 			Doc(app.Post("/list", listUsers)).Accepts([]*nullableInner{})
 			Doc(app.Post("/form", listUsers)).Accepts(nullableElementsForm{}, fiber.MIMEMultipartForm)
-			Doc(app.Get("/q", listUsers)).Params(ParamInQuery, nullableElementsQuery{})
+			Doc(app.Get("/q", listUsers)).Params(ParamInQuery, nullableElementsQuery{}).
+				Parameter("tags", ParamInQuery, false, []*string{}, "").
+				ResponseHeader(fiber.StatusOK, "X-Tags", "", []*string{})
 		}, Config{OpenAPIVersion: tc.version})
 		schemas := modelSchemas(t, spec)
 		prop := func(name string) map[string]any {
@@ -528,7 +530,7 @@ func Test_OpenAPI_PointerElementsAreNullable(t *testing.T) {
 		body := contentSchema(t, requireMap(t, modelOperation(t, spec, "/list", "post")["requestBody"]))
 		require.Equal(t, map[string]any{"type": "array", "items": tc.inner}, body, tc.version)
 
-		// An uploaded file part is never null, and a parameter carries no null at all.
+		// An uploaded file part is never null, and neither a parameter nor a header carries one.
 		formContent := requireMap(t, requireMap(t, modelOperation(t, spec, "/form", "post")["requestBody"])["content"])
 		formRef := requireMap(t, requireMap(t, formContent[fiber.MIMEMultipartForm])["schema"])["$ref"]
 		require.Equal(t, componentRef("nullableElementsForm_form")["$ref"], formRef, tc.version)
@@ -536,6 +538,9 @@ func Test_OpenAPI_PointerElementsAreNullable(t *testing.T) {
 		require.Equal(t, map[string]any{"type": "string", "format": "binary"}, requireMap(t, form["files"])["items"], tc.version)
 		params := chainParams(t, modelOperation(t, spec, "/q", "get"))
 		require.Equal(t, map[string]any{"type": "integer"}, requireMap(t, params["query:ids"]["schema"])["items"], tc.version)
+		require.Equal(t, map[string]any{"type": "string"}, requireMap(t, params["query:tags"]["schema"])["items"], tc.version)
+		headers := requireMap(t, requireMap(t, requireMap(t, modelOperation(t, spec, "/q", "get")["responses"])["200"])["headers"])
+		require.Equal(t, map[string]any{"type": "string"}, requireMap(t, requireMap(t, headers["X-Tags"])["schema"])["items"], tc.version)
 	}
 }
 
