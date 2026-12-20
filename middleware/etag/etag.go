@@ -83,9 +83,9 @@ func New(config ...Config) fiber.Handler {
 		// validator (RFC 9110 Section 8.8.3). Checked before a stream is read,
 		// which it then need not be.
 		//
-		// Both halves of the guard are needed: fasthttp canonicalizes ETag to
-		// "Etag", so a store of canonical names still holds a spelling the
-		// byte-exact PeekAll(fiber.HeaderETag) misses while normalizing is off.
+		// fasthttp canonicalizes ETag to "Etag", which a byte-exact read of
+		// fiber.HeaderETag misses where the store does not normalize: Lines
+		// checks that, and the app's setting only saves the walk over the names.
 		respHeader := &c.Response().Header
 		if len(fieldname.Lines(respHeader, fiber.HeaderETag, headerlookup.Canonical(c) && fieldname.Canonical(respHeader))) > 0 {
 			return nil

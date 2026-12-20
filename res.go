@@ -774,7 +774,7 @@ func (r *DefaultRes) Del(key string) {
 	header := &r.c.fasthttp.Response.Header
 	// The byte-exact fast path needs both sides canonical: the stored names (a
 	// proxied response can hold lower-case ones) and the caller's key, which
-	// fasthttp only normalizes while DisableHeaderNormalizing is off.
+	// fasthttp normalizes only while the store does; fieldname.Del checks that.
 	canonical := !r.c.app.config.DisableHeaderNormalizing && fieldname.Canonical(header)
 	fieldname.Del(header, key, canonical)
 }

@@ -849,6 +849,21 @@ func Test_Del_RemovesEverySpelling(t *testing.T) {
 	require.Equal(t, "k", string(First(h, "X-Keep", false)))
 }
 
+// A store that stopped normalizing looks the key up as spelled, so ETag missed the Etag it holds.
+func Test_First_Lines_Del_KeySpelledOtherwiseInNonNormalizingStore(t *testing.T) {
+	t.Parallel()
+	h := &fasthttp.ResponseHeader{}
+	h.SetNoDefaultContentType(true)
+	h.DisableNormalizing()
+	h.SetCanonical([]byte("Etag"), []byte(`"v"`))
+	require.True(t, Canonical(h))
+
+	require.Equal(t, `"v"`, string(First(h, fasthttp.HeaderETag, true)))
+	require.Equal(t, [][]byte{[]byte(`"v"`)}, Lines(h, fasthttp.HeaderETag, true))
+	Del(h, fasthttp.HeaderETag, true)
+	require.False(t, Has(h, fasthttp.HeaderETag))
+}
+
 // countingDeleter counts the Del calls, each of which scans every line.
 type countingDeleter struct {
 	*fasthttp.ResponseHeader
