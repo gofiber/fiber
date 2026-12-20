@@ -20,6 +20,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/netip"
@@ -27,7 +28,6 @@ import (
 	"runtime/debug"
 	"sync"
 	"time"
-	"unsafe"
 
 	gomcp "github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/valyala/fasthttp"
@@ -435,28 +435,57 @@ func (e *requestEntry) release(c fiber.CustomCtx, cc *callCtx) {
 }
 
 // isLent reports whether current, the value of a Local as a call left it, is still lent, the value the request lent
-// the call. It is when it is that very value, whatever its type, or one equal to it, as a tool leaves that stores
-// again what it read. Equality alone would not tell: a value that holds a NaN does not equal itself, and two maps
-// cannot be compared.
+// the call: that very value, or a copy of it, as a tool leaves that stores again what it read. Equality would not
+// tell: a value that holds a NaN does not equal itself, and two maps or two values that hold a slice cannot be
+// compared at all.
 func isLent(current, lent any) bool {
-	return sameValue(current, lent) || equalValues(current, lent)
+	return identical(reflect.ValueOf(current), reflect.ValueOf(lent))
 }
 
-// sameValue reports whether a and b are one value: of one type, and holding the same pointer, map, channel or
-// function, or the same copy of any other value, as an interface value keeps when it is stored and read back.
-func sameValue(a, b any) bool {
-	type words [2]unsafe.Pointer                                          // the type and the data of an interface value
-	return *(*words)(unsafe.Pointer(&a)) == *(*words)(unsafe.Pointer(&b)) //nolint:gosec // reads the two words of each interface value
-}
-
-// equalValues reports whether a equals b. Two values of one type that cannot be compared, which == panics on, do not.
-func equalValues(a, b any) (equal bool) { //nolint:nonamedreturns // the recover sets it
-	defer func() {
-		if recover() != nil {
-			equal = false
+// identical reports whether a and b are one value or copies of one: of one type, and referring to the same pointer,
+// map, channel, function or slice, or holding identical fields or elements, where a NaN is identical to a NaN.
+func identical(a, b reflect.Value) bool {
+	if !a.IsValid() || !b.IsValid() {
+		return a.IsValid() == b.IsValid() // a nil interface value, which is identical to another
+	}
+	if a.Type() != b.Type() {
+		return false
+	}
+	switch a.Kind() {
+	case reflect.Pointer, reflect.Map, reflect.Chan, reflect.Func, reflect.UnsafePointer:
+		return a.UnsafePointer() == b.UnsafePointer()
+	case reflect.Slice:
+		return a.UnsafePointer() == b.UnsafePointer() && a.Len() == b.Len() && a.Cap() == b.Cap()
+	case reflect.Interface:
+		return identical(a.Elem(), b.Elem())
+	case reflect.Struct:
+		for i := range a.NumField() {
+			if !identical(a.Field(i), b.Field(i)) {
+				return false
+			}
 		}
-	}()
-	return a == b
+		return true
+	case reflect.Array:
+		for i := range a.Len() {
+			if !identical(a.Index(i), b.Index(i)) {
+				return false
+			}
+		}
+		return true
+	case reflect.Float32, reflect.Float64:
+		return sameFloat(a.Float(), b.Float())
+	case reflect.Complex64, reflect.Complex128:
+		x, y := a.Complex(), b.Complex()
+		return sameFloat(real(x), real(y)) && sameFloat(imag(x), imag(y))
+	default:
+		// A bool, an integer or a string, which reflect compares without their unexported fields being read out.
+		return a.Equal(b)
+	}
+}
+
+// sameFloat reports whether x and y are equal or both NaN.
+func sameFloat(x, y float64) bool {
+	return x == y || (math.IsNaN(x) && math.IsNaN(y))
 }
 
 // addrOf returns the address s names, as a request's RemoteAddr does: an IP and a port. Any other, such as that of a

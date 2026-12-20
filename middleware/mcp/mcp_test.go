@@ -744,6 +744,11 @@ type valueCloser struct{ closer *localCloser }
 
 func (v valueCloser) Close() error { return v.closer.Close() }
 
+// listCloser is a Local that closes, held by value, of a type whose values cannot be compared.
+type listCloser struct{ closers []*localCloser }
+
+func (l listCloser) Close() error { return l.closers[0].Close() }
+
 // nanCloser is a Local that closes whose value does not equal itself.
 type nanCloser struct {
 	closer *localCloser
@@ -758,7 +763,7 @@ func (n nanCloser) Close() error { return n.closer.Close() }
 // type: one that cannot be compared, one that does not equal itself, and one the tool stored again as it found it.
 func Test_Tool_CallCtx_LocalsClose(t *testing.T) {
 	t.Parallel()
-	names := []string{"pointer", "map", "nan", "stored again", "replaced pointer", "replaced map"}
+	names := []string{"pointer", "map", "nan", "stored again", "list stored again", "replaced pointer", "replaced map"}
 	lent, owned := map[string]*localCloser{}, map[string]*localCloser{}
 	for _, name := range names {
 		lent[name] = new(localCloser)
@@ -773,6 +778,7 @@ func Test_Tool_CallCtx_LocalsClose(t *testing.T) {
 		c.Locals("map", closerSet{"closed": lent["map"]})
 		c.Locals("nan", nanCloser{closer: lent["nan"], nan: math.NaN()})
 		c.Locals("stored again", valueCloser{closer: lent["stored again"]})
+		c.Locals("list stored again", listCloser{closers: []*localCloser{lent["list stored again"]}})
 		c.Locals("replaced pointer", lent["replaced pointer"])
 		c.Locals("replaced map", closerSet{"closed": lent["replaced map"]})
 		c.Locals("plain", "text")
@@ -791,6 +797,9 @@ func Test_Tool_CallCtx_LocalsClose(t *testing.T) {
 	srv := New(Config{Stateless: true, JSONResponse: true})
 	Tool(srv, "store", "", func(_ context.Context, c fiber.Ctx, _ struct{}) (struct{}, error) {
 		c.Locals("stored again", valueCloser{closer: lent["stored again"]})
+		if list, ok := c.Locals("list stored again").(listCloser); ok {
+			c.Locals("list stored again", list) // a copy of the value it read
+		}
 		c.Locals("replaced pointer", owned["replaced pointer"])
 		c.Locals("replaced map", closerSet{"closed": owned["replaced map"]})
 		c.Locals("plain", owned["plain"])
@@ -800,7 +809,7 @@ func Test_Tool_CallCtx_LocalsClose(t *testing.T) {
 	app.Use(srv.Handler())
 	apptest.Expect(t, app, callRequest("/", "store"), fiber.StatusOK)
 	require.Equal(t, map[string]bool{
-		"lent pointer": false, "lent map": false, "lent nan": false, "lent stored again": false,
+		"lent pointer": false, "lent map": false, "lent nan": false, "lent stored again": false, "lent list stored again": false,
 		"lent replaced pointer": false, "lent replaced map": false,
 		"owned replaced pointer": true, "owned replaced map": true, "owned plain": true, "owned new": true,
 	}, apptest.Recv(t, closed, time.Second, "the middleware did not report"))
@@ -828,4 +837,56 @@ func Test_Tool_Panic_LocalClose(t *testing.T) {
 	require.Contains(t, body, errToolPanicked.Error())
 	require.NotContains(t, body, "close failed")
 	require.NotContains(t, apptest.Body(t, apptest.Expect(t, app, callRequest("/", "ping"), fiber.StatusOK)), `"isError":true`)
+}
+
+// mixed holds a field of each kind isLent tells apart by what it holds rather than by what it refers to.
+type mixed struct {
+	value any
+	text  string
+	list  [2]float32
+	pair  complex128
+	count int
+	set   bool
+}
+
+// Test_IsLent tells the value a request lent a call, or a copy of it, from another value, whatever its type: by what
+// it refers to, where it refers to something, and by what it holds otherwise, a NaN being the NaN it was.
+func Test_IsLent(t *testing.T) {
+	t.Parallel()
+	one, other := new(localCloser), new(localCloser)
+	fn, ch, list := func() {}, make(chan int), []int{1, 2, 3}
+	nan := math.NaN()
+	held := mixed{value: one, text: "a", list: [2]float32{1, float32(nan)}, pair: complex(nan, 1), count: 1, set: true}
+	for _, tc := range []struct {
+		current any
+		lent    any
+		name    string
+		want    bool
+	}{
+		{name: "the same pointer", current: one, lent: one, want: true},
+		{name: "another pointer", current: other, lent: one},
+		{name: "a value of another type", current: valueCloser{closer: one}, lent: one},
+		{name: "no value", current: nil, lent: one},
+		{name: "no value for none", current: nil, lent: nil, want: true},
+		{name: "the same function", current: fn, lent: fn, want: true},
+		{name: "another function", current: func() {}, lent: fn},
+		{name: "the same channel", current: ch, lent: ch, want: true},
+		{name: "another channel", current: make(chan int), lent: ch},
+		{name: "the same slice", current: list, lent: list, want: true},
+		{name: "less of the same slice", current: list[:2], lent: list},
+		{name: "another slice of the same elements", current: []int{1, 2, 3}, lent: list},
+		{name: "a copy of a struct", current: held, lent: held, want: true},
+		{name: "a struct of another pointer", current: mixed{value: other, text: "a", list: held.list, pair: held.pair, count: 1, set: true}, lent: held},
+		{name: "a struct of another string", current: mixed{value: one, text: "b", list: held.list, pair: held.pair, count: 1, set: true}, lent: held},
+		{name: "a struct of another array", current: mixed{value: one, text: "a", list: [2]float32{2, float32(nan)}, pair: held.pair, count: 1, set: true}, lent: held},
+		{name: "a struct of another complex", current: mixed{value: one, text: "a", list: held.list, pair: complex(nan, 2), count: 1, set: true}, lent: held},
+		{name: "a struct of another integer", current: mixed{value: one, text: "a", list: held.list, pair: held.pair, count: 2, set: true}, lent: held},
+		{name: "a struct of another bool", current: mixed{value: one, text: "a", list: held.list, pair: held.pair, count: 1}, lent: held},
+		{name: "a struct without its interface value", current: mixed{text: "a", list: held.list, pair: held.pair, count: 1, set: true}, lent: held},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, tc.want, isLent(tc.current, tc.lent))
+		})
+	}
 }
