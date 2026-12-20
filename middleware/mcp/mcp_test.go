@@ -41,12 +41,12 @@ type greetOut struct {
 	Greeting string `json:"greeting"`
 }
 
-// endpoint is the URL a test's client reaches its server at, whatever the server's listener.
+// endpoint is the URL that test clients use to reach the server, whatever listener the server has.
 const endpoint = "http://mcp.test/"
 
-// serve serves app on fasthttp's server, over an in-memory listener, until the test ends, and returns the listener
-// and an HTTP client whose every request reaches it. The client's idle connections are closed before the server
-// shuts down, which would otherwise wait for a connection it accepted less than five seconds before.
+// serve runs app on fasthttp's server over an in-memory listener until the test ends. It returns the listener and an
+// HTTP client whose requests all go to that server. The client's idle connections are closed before the server shuts
+// down, because shutdown would otherwise wait for any connection accepted less than five seconds earlier.
 func serve(t *testing.T, app *fiber.App) (*fasthttputil.InmemoryListener, *http.Client) {
 	t.Helper()
 	ln := apptest.Serve(t, app, fiber.ListenConfig{DisableStartupMessage: true})
@@ -56,24 +56,24 @@ func serve(t *testing.T, app *fiber.App) (*fasthttputil.InmemoryListener, *http.
 	return ln, client
 }
 
-// oldProtocol is the last revision of the protocol with sessions, which a client of it opens.
+// oldProtocol is the last protocol revision with sessions. A client on it opens one.
 const oldProtocol = "2025-11-25"
 
-// connect opens a session of an MCP client of the old protocol on the server client reaches, closed when the test
-// ends, before the server shuts down, whatever assertion failed. A client with standalone also opens the standalone
-// stream of its session, which a server with sessions holds open.
+// connect opens an MCP client session, on the old protocol, against the server that client reaches. The session is
+// closed when the test ends, before the server shuts down, even if an assertion failed. If standalone is true, the
+// client also opens its session's standalone stream, which a server with sessions holds open.
 func connect(t *testing.T, client *http.Client, standalone bool) *mcp.ClientSession {
 	t.Helper()
 	return connectAs(t, client, oldProtocol, standalone)
 }
 
-// connectNew is connect for a client of the newest protocol, which has no sessions.
+// connectNew is connect for a client on the newest protocol, which has no sessions.
 func connectNew(t *testing.T, client *http.Client) *mcp.ClientSession {
 	t.Helper()
 	return connectAs(t, client, "", false)
 }
 
-// connectAs is connect for a client that asks for the protocol version, the newest if it is empty.
+// connectAs is connect for a client that asks for the given protocol version, or for the newest if it is empty.
 func connectAs(t *testing.T, client *http.Client, version string, standalone bool) *mcp.ClientSession {
 	t.Helper()
 	transport := &mcp.StreamableClientTransport{Endpoint: endpoint, HTTPClient: client, DisableStandaloneSSE: !standalone}
@@ -84,7 +84,7 @@ func connectAs(t *testing.T, client *http.Client, version string, standalone boo
 	return session
 }
 
-// resultText returns the text a failed tool result carries.
+// resultText returns the text of a failed tool result.
 func resultText(t *testing.T, result *mcp.CallToolResult) string {
 	t.Helper()
 	require.Len(t, result.Content, 1)
@@ -93,10 +93,9 @@ func resultText(t *testing.T, result *mcp.CallToolResult) string {
 	return text.Text
 }
 
-// serveTools serves, behind a middleware that stores in the request's Locals which request it is,
-// the one that opens the session or one that calls a tool, a server with a tool that reads that
-// and one that fails, and returns the session on it of a client that asks for the protocol version, the newest if
-// it is empty.
+// serveTools serves a server with two tools: one reads a Local and one always fails. A middleware in front stores in
+// the request's Locals whether the request opens the session or calls a tool. serveTools returns the session of a
+// client that asks for the given protocol version, or for the newest if it is empty.
 func serveTools(t *testing.T, stateless bool, version string) *mcp.ClientSession {
 	t.Helper()
 	app := fiber.New()
@@ -223,13 +222,13 @@ func Test_ConfigDefault_Durations(t *testing.T) {
 	require.Equal(t, 30*time.Second, ConfigDefault.Transport.StreamKeepAlive)
 }
 
-// durations returns a Config with the two durations of the transport's options.
+// durations returns a Config whose transport options have the two durations.
 func durations(session, stream time.Duration) Config {
 	return Config{Transport: mcp.StreamableHTTPOptions{SessionTimeout: session, StreamKeepAlive: stream}}
 }
 
-// Test_New_Server serves the SDK's server the app built, with the options only the SDK takes, and registers the
-// tools on it.
+// Test_New_Server checks that the middleware serves an SDK server the app built, with options only the SDK takes,
+// and registers tools on it.
 func Test_New_Server(t *testing.T) {
 	t.Parallel()
 	own := mcp.NewServer(&mcp.Implementation{Name: "own", Version: "9.9.9"}, &mcp.ServerOptions{Instructions: "be kind"})
@@ -248,7 +247,7 @@ func Test_New_Server(t *testing.T) {
 	require.Equal(t, "ping", tools.Tools[0].Name)
 }
 
-// Test_New_Transport hands the SDK the options of its transport: a body over MaxRequestBodyBytes is refused.
+// Test_New_Transport checks that the SDK gets the transport options: a body over MaxRequestBodyBytes is refused.
 func Test_New_Transport(t *testing.T) {
 	t.Parallel()
 	srv := New(Config{Transport: mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true, MaxRequestBodyBytes: 16}})
@@ -272,15 +271,15 @@ func Test_New_JSONResponse(t *testing.T) {
 	require.Contains(t, apptest.Body(t, resp), "ping")
 }
 
-// Test_New_SessionTimeout closes a session that receives no request for SessionTimeout, whose client is then
-// answered with 404: a client that never deletes its session leaves nothing behind for long.
+// Test_New_SessionTimeout checks that a session with no request for SessionTimeout is closed and that its client
+// then gets a 404, so a client that never deletes its session does not leave it behind for long.
 func Test_New_SessionTimeout(t *testing.T) {
 	t.Parallel()
 	srv := New(durations(50*time.Millisecond, 0))
 	app := fiber.New()
 	app.Use(srv.Handler())
 	_, client := serve(t, app)
-	// A client of the old protocol, which opens a session: one of the newest has none to close, and no ping.
+	// The client must be on the old protocol to open a session. One on the newest has no session to close and no ping.
 	transport := &mcp.StreamableClientTransport{Endpoint: endpoint, HTTPClient: client, DisableStandaloneSSE: true}
 	options := &mcp.ClientSessionOptions{ProtocolVersion: oldProtocol}
 	session, err := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1.0.0"}, nil).Connect(context.Background(), transport, options)
@@ -288,7 +287,7 @@ func Test_New_SessionTimeout(t *testing.T) {
 	t.Cleanup(func() { _ = session.Close() }) //nolint:errcheck // the server closed the session, which the DELETE then finds gone
 	require.NotEmpty(t, session.ID())
 	require.NoError(t, session.Ping(context.Background(), nil), "the session does not answer a ping while it is open")
-	// Each ping is a request, which restarts the timeout: they come further apart than it.
+	// Each ping is a request and restarts the timeout, so the pings are spaced further apart than the timeout.
 	require.Eventually(t, func() bool { return session.Ping(context.Background(), nil) != nil }, 5*time.Second, 100*time.Millisecond,
 		"an idle session was not closed")
 }
@@ -346,8 +345,8 @@ func Test_IsStateless(t *testing.T) {
 	}
 }
 
-// Test_Handler_BothProtocols serves on one mount a client of the newest protocol, which has no session, and a client
-// of the old one, which gets one, and gives a tool of either the request that carried its call.
+// Test_Handler_BothProtocols checks that one mount serves a client on the newest protocol without a session and a
+// client on the old one in a session, and that a tool gets the request that carried its call either way.
 func Test_Handler_BothProtocols(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
@@ -369,7 +368,7 @@ func Test_Handler_BothProtocols(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, map[string]any{"greeting": "version=" + statelessProtocol + " session= name="}, result.StructuredContent)
 
-	// A client of the newest protocol has no stream to open and no session to end.
+	// A client on the newest protocol has no stream to open and no session to end.
 	for _, method := range []string{fiber.MethodGet, fiber.MethodDelete} {
 		req := httptest.NewRequest(method, "/", http.NoBody)
 		req.Header.Set(protocolHeader, statelessProtocol)
@@ -384,8 +383,8 @@ func Test_Handler_BothProtocols(t *testing.T) {
 	require.Equal(t, map[string]any{"greeting": "version=" + oldProtocol + " session=" + older.ID() + " name="}, result.StructuredContent)
 }
 
-// Test_Handler_Stateless keeps no session on a stateless server: a client of the old protocol gets none, and the
-// methods of a session are refused.
+// Test_Handler_Stateless checks that a stateless server keeps no session: a client on the old protocol gets none,
+// and the methods that act on a session are refused.
 func Test_Handler_Stateless(t *testing.T) {
 	t.Parallel()
 	srv := New(Config{Transport: mcp.StreamableHTTPOptions{Stateless: true}})
@@ -402,10 +401,11 @@ func Test_Handler_Stateless(t *testing.T) {
 	require.False(t, result.IsError)
 }
 
-// Test_Tool_RequestName does not let a client name the request of a call: the name is the middleware's, so a call
-// still finds its own request when the client sends one, which without a session means the name was dropped and in
-// a session that it was replaced, and a tool does not see the header. That holds in an app that does not normalize
-// the names of headers, to which one in another case is another header, and to net/http the same one.
+// Test_Tool_RequestName checks that a client cannot name the request of a call. Only the middleware names requests,
+// so a call still finds its own request when the client sends a name. Without a session the name is dropped, and in a
+// session it is replaced. A tool does not see the header either way. The same holds in an app that does not normalize
+// header names: such an app treats the header in another case as a different header, but net/http treats it as the
+// same one.
 func Test_Tool_RequestName(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -435,7 +435,7 @@ func Test_Tool_RequestName(t *testing.T) {
 			req.Header.Set(fiber.HeaderContentType, fiber.MIMEApplicationJSON)
 			req.Header.Set(fiber.HeaderAccept, fiber.MIMEApplicationJSON+", "+fiber.MIMETextEventStream)
 			req.Header.Set(protocolHeader, oldProtocol)
-			req.Header[tc.header] = []string{"1"} // as written, which Set would not send
+			req.Header[tc.header] = []string{"1"} // set directly, because Set would change the name's case
 			if id := session.ID(); id != "" {
 				req.Header.Set(sessionHeader, id)
 			}
@@ -447,8 +447,9 @@ func Test_Tool_RequestName(t *testing.T) {
 	}
 }
 
-// Test_Tool_ClientGone cancels the ctx of a tool whose client, of the newest protocol, gave the call up: it closes
-// the request, which fasthttp notices when a write to it fails, as that of the comment that keeps the stream alive.
+// Test_Tool_ClientGone checks that a tool's ctx is canceled when its client, on the newest protocol, abandons the call
+// by closing the request. fasthttp notices that when a write fails, and the comment that keeps the stream alive is
+// such a write.
 func Test_Tool_ClientGone(t *testing.T) {
 	t.Parallel()
 	started, ended := make(chan struct{}), make(chan error, 1)
@@ -496,8 +497,8 @@ func Benchmark_MCP_ToolCall_Parallel(b *testing.B) {
 	})
 }
 
-// callTool sends through app a request that calls its tool and reads the answer. The request is
-// built per call, since its body can be read once.
+// callTool sends a request through app that calls its tool, and reads the answer. The request is built for each call
+// because its body can be read only once.
 func callTool(b *testing.B, app *fiber.App) {
 	b.Helper()
 	req := httptest.NewRequest(fiber.MethodPost, "/", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ping","arguments":{}}}`))
@@ -509,8 +510,8 @@ func callTool(b *testing.B, app *fiber.App) {
 	require.Contains(b, apptest.Body(b, resp), `"result"`)
 }
 
-// callRequest returns a request to target that calls the tool name without arguments. The benchmarks build their
-// own, without the allocation of this body.
+// callRequest returns a request to target that calls the tool called name with no arguments. The benchmarks build
+// their own request to avoid allocating this body.
 func callRequest(target, name string) *http.Request {
 	body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"` + name + `","arguments":{}}}`
 	req := httptest.NewRequest(fiber.MethodPost, target, strings.NewReader(body))
@@ -556,11 +557,12 @@ func Test_Tool_Cancel(t *testing.T) {
 	require.Equal(t, context.Canceled, apptest.Recv(t, seen, time.Second, "the SDK did not cancel the tool's context"))
 }
 
-// Test_Tool_CallCtx runs a call once the handlers in front of the MCP handler have returned from the request that
-// carried it: the request is a batch, which a request without Mcp-Protocol-Version, of the 2025-03-26 protocol, may
-// carry, and its other call is answered first, which starts the response stream and lets the handler return while
-// the SDK goes on with the call. The call's Fiber context is its own, so it holds what the request held when it
-// reached the handler, whatever the handlers in front then do with the request's; -race reports a read of that one.
+// Test_Tool_CallCtx checks a call that runs after the handlers in front of the MCP handler have returned from the
+// request that carried it. The request is a batch, which is allowed for a request without Mcp-Protocol-Version (the
+// 2025-03-26 protocol). Its other call is answered first, which starts the response stream and lets the handler return
+// while the SDK continues with the first call. The call has its own Fiber context, so it still has what the request
+// had when it reached the handler, whatever the handlers in front then do with the request's context. If the call read
+// the request's context instead, -race would report it.
 func Test_Tool_CallCtx(t *testing.T) {
 	t.Parallel()
 	type traceKey struct{}
@@ -570,7 +572,7 @@ func Test_Tool_CallCtx(t *testing.T) {
 		c.Locals("user", "alice")
 		c.SetContext(context.WithValue(c.Context(), traceKey{}, "trace-1"))
 		err := c.Next()
-		c.Locals("user", nil) // as a middleware that takes back what it lent the handler
+		c.Locals("user", nil) // like a middleware that takes back what it lent the handler
 		if c.Get("X-Batch") != "" {
 			close(returned)
 		}
@@ -604,9 +606,9 @@ func Test_Tool_CallCtx(t *testing.T) {
 	require.Contains(t, apptest.Body(t, resp), "alice 1 trace-1 POST")
 }
 
-// Test_Tool_Panic answers the call of a tool that panics with a failed tool result, which tells no more than that, as
-// the response to a request whose handler panicked does, rather than let the panic end the process from the SDK's
-// goroutine, and goes on serving.
+// Test_Tool_Panic checks that a call to a tool that panics gets a failed tool result that says only that the tool
+// panicked, much like the response to a request whose handler panicked, and that the server keeps serving. Without the
+// recover, the panic would end the process from the SDK's goroutine.
 func Test_Tool_Panic(t *testing.T) {
 	t.Parallel()
 	srv := New()
@@ -620,7 +622,7 @@ func Test_Tool_Panic(t *testing.T) {
 	_, client := serve(t, app)
 	session := connect(t, client, false)
 
-	for _, name := range []string{"boom", "sdkboom"} { // the second is registered on the SDK's server
+	for _, name := range []string{"boom", "sdkboom"} { // the second tool is registered on the SDK's server
 		result, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: name})
 		require.NoError(t, err, name)
 		require.True(t, result.IsError, name)
@@ -632,16 +634,16 @@ func Test_Tool_Panic(t *testing.T) {
 	require.False(t, result.IsError)
 }
 
-// Test_Panicked answers a notification whose handler panicked with nothing, as a notification has no answer.
+// Test_Panicked checks that a notification whose handler panicked is answered with nothing, since it has no answer.
 func Test_Panicked(t *testing.T) {
 	t.Parallel()
-	result, err := panicked("notifications/initialized", &mcp.InitializedRequest{}) // which has no id
+	result, err := panicked("notifications/initialized", &mcp.InitializedRequest{}) // a notification has no id
 	require.NoError(t, err)
 	require.Nil(t, result)
 }
 
-// Test_Tool_NoRequest answers with ErrNoContext a call over another transport connected through Server.MCP, which
-// hands a tool no request.
+// Test_Tool_NoRequest checks that a call over another transport connected through Server.MCP, which gives a tool no
+// request, is answered with ErrNoContext.
 func Test_Tool_NoRequest(t *testing.T) {
 	t.Parallel()
 	srv := New()
@@ -660,9 +662,9 @@ func Test_Tool_NoRequest(t *testing.T) {
 	require.Equal(t, ErrNoContext.Error(), resultText(t, result))
 }
 
-// serveHandlers serves, behind a middleware that stores in the request's Locals which request it is, the one that
-// opens a session or one that carries a call, a server with a handler of each kind that answers with that, and
-// returns the server and an HTTP client that reaches it.
+// serveHandlers serves a server with one handler of each kind. Each answers with a Local that a middleware in front
+// stored, which says whether the request opens a session or carries a call. serveHandlers returns the server and an
+// HTTP client that reaches it.
 func serveHandlers(t *testing.T) (*Server, *http.Client) {
 	t.Helper()
 	app := fiber.New()
@@ -702,9 +704,9 @@ func serveHandlers(t *testing.T) (*Server, *http.Client) {
 	return srv, client
 }
 
-// Test_FromContext gives a handler of any kind the Fiber context of its call, which holds what the request that
-// carried the call held, in a session and without one: a tool registered on the SDK's server, a resource, one of a
-// template, a prompt, and a hook an app added to the SDK's server.
+// Test_FromContext checks that a handler of any kind gets its call's Fiber context, with what the request that
+// carried the call held, both in a session and without one. The kinds are a tool registered on the SDK's server, a
+// resource, a resource of a template, a prompt, and a middleware the app added to the SDK's server.
 func Test_FromContext(t *testing.T) {
 	t.Parallel()
 	for _, version := range []string{oldProtocol, ""} {
@@ -717,7 +719,7 @@ func Test_FromContext(t *testing.T) {
 				return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
 					c, ok := FromContext(ctx)
 					result, err := next(ctx, method, req)
-					// Once the handler returned: the context is the middleware's until it returns too.
+					// This runs after the handler has returned. The context stays usable until the middleware returns.
 					if ok && (method == "prompts/get" || method == "tools/call") {
 						hooked <- fmt.Sprint(method, " ", c.Locals("user"), " ", c.Method())
 					}
@@ -749,7 +751,7 @@ func Test_FromContext(t *testing.T) {
 			require.Equal(t, want, text.Text)
 			require.Equal(t, "prompts/get caller POST", apptest.Recv(t, hooked, time.Second, "the hook was given no Fiber context"))
 
-			// A handler that panics is answered with an error that tells no more than that, and the server goes on.
+			// A handler that panics is answered with an error that says only that it panicked, and serving goes on.
 			_, err = session.ReadResource(ctx, &mcp.ReadResourceParams{URI: "fiber://panic"})
 			require.ErrorContains(t, err, errHandlerPanicked.Error())
 			require.NotContains(t, err.Error(), "secret detail")
@@ -759,8 +761,8 @@ func Test_FromContext(t *testing.T) {
 	}
 }
 
-// Test_New_SharedServer serves one SDK server on two mounts, each with a server of its own, and gives a handler
-// the request of the mount its call came to, in a session and without one.
+// Test_New_SharedServer checks one SDK server served on two mounts, each through its own Server: a handler gets the
+// request of the mount its call came to, both in a session and without one.
 func Test_New_SharedServer(t *testing.T) {
 	t.Parallel()
 	shared := mcp.NewServer(&mcp.Implementation{Name: "shared", Version: "1.0.0"}, nil)
@@ -790,8 +792,9 @@ func Test_New_SharedServer(t *testing.T) {
 	}
 }
 
-// Test_FromContext_NoRequest has no Fiber context for a context that is not a call's, and answers with ErrNoContext
-// a resource and a prompt read over another transport connected through Server.MCP, which hands them no request.
+// Test_FromContext_NoRequest checks that FromContext has nothing for a context that is not a call's, and that a
+// resource and a prompt read over another transport connected through Server.MCP, which gives them no request, are
+// answered with ErrNoContext.
 func Test_FromContext_NoRequest(t *testing.T) {
 	t.Parallel()
 	_, ok := FromContext(context.Background())
@@ -812,8 +815,9 @@ func Test_FromContext_NoRequest(t *testing.T) {
 	require.ErrorContains(t, err, ErrNoContext.Error())
 }
 
-// Test_FromContext_Release gives back the Fiber context of a call once its handler returned: the context a handler
-// kept answers no more. A Local the handler stored is the handler's to close, and is left open.
+// Test_FromContext_Release checks that a call's Fiber context is released once its handler has returned: a context
+// the handler kept no longer yields it. A Local the handler stored is left open, because closing it is up to the
+// handler.
 func Test_FromContext_Release(t *testing.T) {
 	t.Parallel()
 	closer := new(localCloser)
@@ -840,10 +844,10 @@ func Test_FromContext_Release(t *testing.T) {
 	require.False(t, ok, "the context of a call that returned still answers")
 }
 
-// Test_Handler_ClientGone ends the standalone stream of a client that left without a DELETE, so that its session can
-// open another. fasthttp notices a client only on a write, which the comment an idle stream carries makes, where
-// net/http's server notices it reading the connection; until then the stream would hold a goroutine, the request and
-// its connection, and the session, which has one standalone stream, could open none.
+// Test_Handler_ClientGone checks that the standalone stream of a client that left without a DELETE ends, so that its
+// session can open another. net/http's server notices such a client while reading the connection. fasthttp notices
+// only on a write, and the comment an idle stream carries is that write. Until then the stream would hold a goroutine,
+// the request and its connection, and the session, which has only one standalone stream, could not open another.
 func Test_Handler_ClientGone(t *testing.T) {
 	t.Parallel()
 	srv := New(durations(0, 10*time.Millisecond))
@@ -860,13 +864,13 @@ func Test_Handler_ClientGone(t *testing.T) {
 	status, err := stream.ReadString('\n')
 	require.NoError(t, err)
 	require.Equal(t, "HTTP/1.1 200 OK\r\n", status)
-	for line := ""; line != ":\n"; { // the comment of an idle stream, which a client ignores
+	for line := ""; line != ":\n"; { // wait for the comment of an idle stream, which a client ignores
 		line, err = stream.ReadString('\n')
 		require.NoError(t, err)
 	}
 	require.NoError(t, conn.Close()) // the client leaves without a DELETE
 
-	// Until the stream ends, the session's next one is refused with 409.
+	// Until the stream ends, the session's next stream is refused with 409.
 	opens := func() bool {
 		next, dialErr := ln.Dial()
 		if dialErr != nil {
@@ -894,8 +898,9 @@ func (b *bearer) RoundTrip(r *http.Request) (*http.Response, error) {
 	return b.base.RoundTrip(r) //nolint:wrapcheck // the transport's own
 }
 
-// Test_Handler_SessionUser ties a session to the user who opened it when the SDK's own bearer authentication, mounted
-// with adaptor.HTTPMiddleware, authenticates the requests, as the docs say: another user's request on it is refused.
+// Test_Handler_SessionUser checks that a session is tied to the user who opened it when the SDK's own bearer
+// authentication, mounted with adaptor.HTTPMiddleware, authenticates the requests, as the docs say. Another user's
+// request in the session is refused.
 func Test_Handler_SessionUser(t *testing.T) {
 	t.Parallel()
 	verify := func(_ context.Context, token string, _ *http.Request) (*auth.TokenInfo, error) {
@@ -922,9 +927,10 @@ func Test_Handler_SessionUser(t *testing.T) {
 	require.NoError(t, resp.Body.Close())
 }
 
-// Test_Handler_Origin refuses a request a browser sent for a page of another site, which names the site in its
-// Origin, unless the site is one of AllowedOrigins: a page a user of a browser visits must not drive a server the
-// browser reaches. A request with no Origin, as a client that is no browser sends it, is served.
+// Test_Handler_Origin checks that a request from a browser page of another site, which the request names in its
+// Origin header, is refused unless AllowedOrigins lists that site. A page a user visits must not be able to drive a
+// server the browser can reach. A request without an Origin, which is how clients other than browsers send theirs, is
+// served.
 func Test_Handler_Origin(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -986,14 +992,14 @@ func Test_New_AllowedOrigins_Invalid(t *testing.T) {
 	}
 }
 
-// Test_Handler_SessionOwner ties a session to the one SessionOwner names for the request that opened it, whatever
-// authenticates the requests: another's request in the session is refused, be it a call, the stream or the end of
-// the session, and the owner's is served.
+// Test_Handler_SessionOwner checks that a session belongs to whoever SessionOwner returns for the request that
+// opened it, whatever authenticates the requests. A request in the session from anyone else is refused, whether it is
+// a call, the stream or the end of the session, and the owner's requests are served.
 func Test_Handler_SessionOwner(t *testing.T) {
 	t.Parallel()
 	srv := New(Config{SessionOwner: func(c fiber.Ctx) string {
 		owner := utils.CopyString(c.Get(fiber.HeaderAuthorization))
-		c.Locals("owner", owner) // which a call is given, as any Local the request has when it reaches the SDK
+		c.Locals("owner", owner) // a call gets this Local, like any Local the request has when it reaches the SDK
 		return owner
 	}})
 	Tool(srv, "ping", "", func(_ context.Context, c fiber.Ctx, _ struct{}) (struct{}, error) {
@@ -1033,20 +1039,20 @@ func Test_Handler_SessionOwner(t *testing.T) {
 	}
 	require.Equal(t, fiber.StatusOK, send(alice, fiber.MethodPost))
 
-	// A client of the newest protocol has no session, and so none to own.
+	// A client on the newest protocol has no session, so there is nothing to own.
 	_, err = connectNew(t, mallory).CallTool(context.Background(), &mcp.CallToolParams{Name: "ping"})
 	require.NoError(t, err)
 
-	// A session that ended is no one's: the owner's DELETE takes it off the server's record.
+	// A session that has ended belongs to no one. The owner's DELETE removes it from the server's record.
 	require.Equal(t, fiber.StatusNoContent, send(alice, fiber.MethodDelete))
 	require.Empty(t, srv.owners.owner)
 	require.Equal(t, fiber.StatusNotFound, send(mallory, fiber.MethodPost))
 }
 
-// Test_Handler_SessionOwner_RepeatedHeader asks for the owner of the session a request is served in, as the SDK
-// reads the request: one that names its protocol version twice, first with nothing, is served in the session it
-// names, whatever its second version says, so it is the owner's only. The body is a batch, which the SDK does not
-// refuse for a header that repeats.
+// Test_Handler_SessionOwner_RepeatedHeader checks that the owner is checked for the session the request is actually
+// served in, as the SDK reads the request. A request that names its protocol version twice, the first time with an
+// empty value, is served in the session it names whatever its second version says, so only the owner may send it. The
+// body is a batch, because the SDK does not refuse a batch for a repeated header.
 func Test_Handler_SessionOwner_RepeatedHeader(t *testing.T) {
 	t.Parallel()
 	var ran atomic.Int32
@@ -1073,7 +1079,8 @@ func Test_Handler_SessionOwner_RepeatedHeader(t *testing.T) {
 	require.Zero(t, ran.Load(), "the tool ran for a request of another than the session's owner")
 }
 
-// Test_Server_LiveSessions tells the sessions the SDK's server has from those it has no more.
+// Test_Server_LiveSessions checks that liveSessions tells the sessions the SDK's server has from those it no longer
+// has.
 func Test_Server_LiveSessions(t *testing.T) {
 	t.Parallel()
 	srv := New()
@@ -1086,8 +1093,8 @@ func Test_Server_LiveSessions(t *testing.T) {
 	require.False(t, live("gone"))
 }
 
-// Test_SessionOwners_Sweep forgets the sessions the SDK's server no longer has once the record grew, so that those
-// that timed out or were closed by the server do not stay in it.
+// Test_SessionOwners_Sweep checks that, once the record has grown, sessions the SDK's server no longer has are
+// forgotten, so that sessions that timed out or that the server closed do not stay in it.
 func Test_SessionOwners_Sweep(t *testing.T) {
 	t.Parallel()
 	owners := &sessionOwners{owner: map[string]string{}}
@@ -1101,7 +1108,7 @@ func Test_SessionOwners_Sweep(t *testing.T) {
 	require.True(t, owners.owns("unknown", "anyone"), "a session the record does not have is the SDK's to refuse")
 }
 
-// connOut is what a tool read of the connection of its call's context.
+// connOut is what a tool read from the connection of its call's context.
 type connOut struct {
 	Remote string `json:"remote"`
 	Local  string `json:"local"`
@@ -1110,11 +1117,12 @@ type connOut struct {
 	TLS    uint16 `json:"tls"`
 }
 
-// Test_Tool_CallCtx_Connection gives the context of a call the connection of the request that carried it, as far as a
-// tool can tell: the client's address, the address the request arrived at and the state of its TLS connection. The
-// connection itself carries no bytes, so what a tool reads of it is the end and what it writes to it is lost, where
-// the request's would break the response, and what a tool logs through the context goes to the logger of the app's
-// server, as for the request. The request comes over TLS on a TCP listener, which has such addresses.
+// Test_Tool_CallCtx_Connection checks that a call's context reports the connection of the request that carried it, as
+// far as a tool can tell: the client's address, the address the request arrived at, and the TLS state. The connection
+// itself carries no bytes. A read from it returns end of file and a write to it is discarded, where a write to the
+// request's connection would corrupt the response. What a tool logs through the context goes to the logger of the
+// app's server, as it does for the request. The request comes over TLS on a TCP listener, because that kind of
+// listener has such addresses.
 func Test_Tool_CallCtx_Connection(t *testing.T) {
 	t.Parallel()
 	srv := New(Config{Transport: mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true}})
@@ -1200,8 +1208,8 @@ func Test_Tool_CallCtx_Connection(t *testing.T) {
 	}, answer.Result.StructuredContent)
 }
 
-// Test_Tool_CallCtx_Hijack does not hand a later call what a call's context was built on once a tool hijacked it: a
-// hijack stays on a RequestCtx through its reset.
+// Test_Tool_CallCtx_Hijack checks that after a tool hijacks its call's context, a later call is not built on the same
+// RequestCtx: a hijack stays on a RequestCtx through its reset.
 func Test_Tool_CallCtx_Hijack(t *testing.T) {
 	t.Parallel()
 	srv := New(Config{Transport: mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true}})
@@ -1220,8 +1228,8 @@ func Test_Tool_CallCtx_Hijack(t *testing.T) {
 	}
 }
 
-// Test_SteadyContext keeps answering with the deadline and the Done of the context it was made of, read once, and
-// reports its end as a cancellation.
+// Test_SteadyContext checks that a steadyContext keeps answering with the deadline and the Done channel of the
+// context it was made from, which it read once, and that it reports that context's end as a cancellation.
 func Test_SteadyContext(t *testing.T) {
 	t.Parallel()
 	deadline := time.Now().Add(time.Hour)
@@ -1242,7 +1250,8 @@ func Test_SteadyContext(t *testing.T) {
 	require.False(t, ok)
 }
 
-// streamWriter is the writer of a stream: it records each write with its time, and fails every write once failing.
+// streamWriter is a stream's writer for tests. It records each write and its time, and fails every write once failing
+// is set.
 type streamWriter struct {
 	header  http.Header
 	writes  []string
@@ -1272,7 +1281,8 @@ func (w *streamWriter) written() ([]string, []time.Time) {
 	return append([]string(nil), w.writes...), append([]time.Time(nil), w.times...)
 }
 
-// Test_KeepAliveWriter_WriteFails cancels the stream's context when a write of the SDK's fails, as the client is gone.
+// Test_KeepAliveWriter_WriteFails checks that the stream's context is canceled when one of the SDK's writes fails,
+// which means the client is gone.
 func Test_KeepAliveWriter_WriteFails(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1284,8 +1294,9 @@ func Test_KeepAliveWriter_WriteFails(t *testing.T) {
 	require.ErrorIs(t, ctx.Err(), context.Canceled)
 }
 
-// Test_KeepAliveWriter_CountsFromLastWrite writes its comment once the stream carried nothing for the interval,
-// counted from the last write, the SDK's or its own: a write of the SDK's puts the next comment off.
+// Test_KeepAliveWriter_CountsFromLastWrite checks that the comment is written once the stream has carried nothing
+// for the interval, counted from the last write, whether the SDK's or the writer's own. A write by the SDK therefore
+// postpones the next comment.
 func Test_KeepAliveWriter_CountsFromLastWrite(t *testing.T) {
 	t.Parallel()
 	const interval = 100 * time.Millisecond
@@ -1298,8 +1309,8 @@ func Test_KeepAliveWriter_CountsFromLastWrite(t *testing.T) {
 		writes, _ := stream.written()
 		return len(writes) > 0
 	}, 5*time.Second, time.Millisecond, "an idle stream got no comment")
-	// Right after a comment, so that the next one is due before the stream was idle again for the interval.
-	wrote := time.Now() // before the writer counts from the write, so no later than it counts from
+	// The write comes right after a comment, when the next comment is already due sooner than a full idle interval.
+	wrote := time.Now() // taken before the write, so it is no later than the time the writer counts from
 	_, err := w.Write([]byte("event"))
 	require.NoError(t, err)
 	require.Eventually(t, func() bool {
@@ -1322,9 +1333,9 @@ func (c *localCloser) Close() error {
 	return nil
 }
 
-// Test_Tool_CallCtx_Locals closes nothing as a call returns: a Local the request lent the call is the request's to
-// close, which it does as it ends, and one the tool stored on its context, in place of one it was lent or under a
-// key of its own, is the tool's.
+// Test_Tool_CallCtx_Locals checks that nothing is closed when a call returns. A Local the request lent the call is
+// closed by the request when it ends. A Local the tool stored on its context, whether in place of one it was lent or
+// under a new key, is left for the tool to close.
 func Test_Tool_CallCtx_Locals(t *testing.T) {
 	t.Parallel()
 	lent, replaced, stored := new(localCloser), new(localCloser), new(localCloser)
@@ -1333,7 +1344,7 @@ func Test_Tool_CallCtx_Locals(t *testing.T) {
 	app.Use(func(c fiber.Ctx) error {
 		c.Locals("lent", lent)
 		err := c.Next()
-		// The call returned and the request has not ended yet.
+		// The call has returned and the request has not ended yet.
 		closed <- [3]bool{lent.closed.Load(), replaced.closed.Load(), stored.closed.Load()}
 		return err
 	})

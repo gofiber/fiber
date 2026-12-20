@@ -2328,10 +2328,10 @@ Deprecated fields `Duration`, `Store`, and `Key` have been removed in v3. Use `E
 
 ### MCP [Beta] {#mcp}
 
-Fiber now includes an [MCP middleware](./middleware/mcp.md) that exposes a Fiber app's tools to a Model Context
-Protocol (MCP) client, such as an AI assistant, over the Streamable HTTP transport. The protocol and the transport are
-the official Go SDK's; the middleware mounts the SDK's HTTP handler in the app and gives a tool the shape of a Fiber
-handler:
+Fiber now includes an [MCP middleware](./middleware/mcp.md). It lets Model Context Protocol (MCP) clients, such as AI
+assistants, list and call a Fiber app's tools over the Streamable HTTP transport. The protocol and the transport come
+from the official Go SDK. The middleware mounts the SDK's HTTP handler in the app and lets you write a tool as a
+Fiber-style handler:
 
 ```go
 srv := mcp.New(mcp.Config{Name: "hello-server", Version: "1.0.0"})
@@ -2343,20 +2343,26 @@ mcp.Tool(srv, "hello", "Greets someone", func(_ context.Context, c fiber.Ctx, in
 app.All("/mcp", srv.Handler())
 ```
 
-The JSON field tags of `In` are the tool's input schema and those of `Out` its output schema. A tool gets a `fiber.Ctx`
-of its call's own, which holds the method, path, headers, IP and Locals of the request that carried the call, and a
-tool that panics is answered with a failed tool result. `Tool` is a package-level function rather than a method because
-Go 1.26 cannot declare type parameters on a method. `Resource`, `ResourceTemplate` and `Prompt` register a resource and
-a prompt the same way, and `FromContext` gives the `fiber.Ctx` of a call to any other handler of the SDK's server,
-which `Server.MCP` returns. `Config.Server` and `Config.Transport` take the SDK's own server and transport options.
+The JSON field tags of `In` define the tool's input schema, and those of `Out` its output schema. A tool gets a
+`fiber.Ctx` that belongs to its call, with the method, path, headers, IP and Locals of the request that carried the
+call. If a tool panics, the client gets a failed tool result. `Tool` is a package-level function because Go 1.26 does
+not allow type parameters on methods.
 
-One mount serves a client of protocol revision `2026-07-28` or later, which keeps no session, and a client of an older
-revision, which opens one; `Transport.Stateless` turns the sessions off. A session that received no request for
-`Transport.SessionTimeout`, five minutes unless set, is closed. The handler does not authenticate requests: register the
-middleware that does, as `basicauth` or `keyauth`, before the MCP route, and name who a request is from with
-`Config.SessionOwner` to keep a session to the one who opened it. A request a browser sent for a page is served when
-the page is of the origin the request was sent to or of one of `Config.AllowedOrigins`, as the CSRF middleware tells
-them, and refused otherwise.
+- `Resource`, `ResourceTemplate` and `Prompt` register resources and prompts the same way.
+- `Server.MCP` returns the SDK's server, and `FromContext` gives any other handler registered on it the `fiber.Ctx` of
+  its call.
+- `Config.Server` and `Config.Transport` take the SDK's own server and transport options.
+
+One mount serves clients on protocol revision `2026-07-28` or later, which have no session, and clients on older
+revisions, which open one. `Transport.Stateless` turns sessions off. The server closes a session that has received no
+request for `Transport.SessionTimeout` (five minutes by default).
+
+The handler does not authenticate requests. Register a middleware that does, such as `basicauth` or `keyauth`, before
+the MCP route. To keep a session to whoever opened it, set `Config.SessionOwner` to a function that returns who a
+request is from.
+
+A request from a browser page is served when the page's origin is the one the request was sent to, compared the way
+the CSRF middleware does, or one of `Config.AllowedOrigins`. Otherwise it is refused.
 
 ### Monitor
 
