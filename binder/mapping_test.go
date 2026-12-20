@@ -452,18 +452,55 @@ func Test_EqualFieldType_EmbeddedStruct(t *testing.T) {
 		Title string   `query:"title"`
 		Other []string `query:"other"`
 	}
+	type unexported struct {
+		Scalar string `query:"scalar"`
+		secret []string
+		Hidden []string `query:"hidden"`
+	}
+	type unexportedPtr struct {
+		PtrTags []string `query:"ptr_tags"`
+	}
+	_ = unexported{secret: nil}
 	type Request struct {
 		Embedded
 		*Other
+		unexported
+		*unexportedPtr
 		Name []string `query:"name"`
 	}
 	var req Request
 
-	// Promoted fields resolve at the top level and under the embedded alias.
+	// Promoted fields resolve at the top level and under the embedded alias,
+	// including when the embedded struct's own type is unexported.
 	require.True(t, equalFieldType(&req, reflect.Slice, "names", "query"))
 	require.True(t, equalFieldType(&req, reflect.Slice, "embedded.names", "query"))
 	require.True(t, equalFieldType(&req, reflect.Slice, "other.other", "query"))
 	require.True(t, equalFieldType(&req, reflect.Slice, "other", "query"))
+	require.True(t, equalFieldType(&req, reflect.Slice, "hidden", "query"))
+	require.True(t, equalFieldType(&req, reflect.Slice, "unexported.hidden", "query"))
+	require.True(t, equalFieldType(&req, reflect.Slice, "ptr_tags", "query"))
+	require.True(t, equalFieldType(&req, reflect.Slice, "unexportedptr.ptr_tags", "query"))
+	require.False(t, equalFieldType(&req, reflect.Slice, "scalar", "query"))
+	require.True(t, equalFieldType(&req, reflect.String, "scalar", "query"))
+	require.False(t, equalFieldType(&req, reflect.Slice, "unexported", "query"))
+
+	// Unexported fields and unexported embedded non-struct types are not settable.
+	type hiddenPrivate struct{ secret []string }
+	_ = hiddenPrivate{secret: nil}
+	var privateEmbed struct{ hiddenPrivate }
+	require.False(t, equalFieldType(&privateEmbed, reflect.Slice, "secret", "query"))
+	type unexportedSlice []string
+	var embeddedSlice struct{ unexportedSlice }
+	_ = embeddedSlice.unexportedSlice
+	require.False(t, equalFieldType(&embeddedSlice, reflect.Slice, "unexportedslice", "query"))
+
+	// A named struct field holding an unexported embedded struct still records reflect.Struct in nestedKinds.
+	type nestedEmbed struct{ unexported }
+	var nestedReq struct {
+		Sub nestedEmbed `query:"sub"`
+	}
+	require.True(t, equalFieldType(&nestedReq, reflect.Slice, "sub.hidden", "query"))
+	require.True(t, equalFieldType(&nestedReq, reflect.Struct, "unknown", "query"))
 
 	// The type's own field wins over a promoted one of the same alias.
 	require.True(t, equalFieldType(&req, reflect.Slice, "name", "query"))
@@ -472,6 +509,70 @@ func Test_EqualFieldType_EmbeddedStruct(t *testing.T) {
 	// An alias declared by two embedded structs is ambiguous and dropped.
 	require.True(t, equalFieldType(&req, reflect.Slice, "title", "query"))
 	require.True(t, equalFieldType(&req, reflect.String, "title", "query"))
+}
+
+func Test_EqualFieldType_DashTaggedEmbedding(t *testing.T) {
+	t.Parallel()
+	type hiddenTags struct {
+		Tags string `query:"tags"`
+	}
+	type HiddenTags struct {
+		Tags string `query:"tags"`
+	}
+	type PublicTags struct {
+		Tags []string `query:"tags"`
+	}
+	type unexportedDash struct {
+		hiddenTags `query:"-"`
+		PublicTags
+	}
+	type exportedDash struct {
+		HiddenTags `query:"-"`
+		PublicTags
+	}
+	var nested struct{ unexportedDash }
+
+	// The decoder skips an embedding tagged "-", so its fields cannot make "tags" ambiguous.
+	for _, out := range []any{&unexportedDash{}, &exportedDash{}, &nested} {
+		require.True(t, equalFieldType(out, reflect.Slice, "tags", "query"))
+		require.False(t, equalFieldType(out, reflect.String, "tags", "query"))
+	}
+}
+
+type wholeNote struct {
+	Note string   `query:"note"`
+	Tags []string `query:"tags"`
+}
+
+func (*wholeNote) UnmarshalText([]byte) error { return nil }
+
+type WholeNote struct {
+	Note string   `query:"note"`
+	Tags []string `query:"tags"`
+}
+
+func (*WholeNote) UnmarshalText([]byte) error { return nil }
+
+type PublicNote struct {
+	Note string `query:"note"`
+}
+
+func Test_EqualFieldType_WholeDecodedEmbedding(t *testing.T) {
+	t.Parallel()
+	type unexportedWhole struct {
+		PublicNote
+		wholeNote
+	}
+	type exportedWhole struct {
+		PublicNote
+		WholeNote
+	}
+
+	// The decoder fills a TextUnmarshaler embedding from its own key, so its fields are not promoted.
+	for _, out := range []any{&unexportedWhole{}, &exportedWhole{}} {
+		require.True(t, equalFieldType(out, reflect.String, "note", "query"))
+		require.False(t, equalFieldType(out, reflect.Slice, "note", "query"))
+	}
 }
 
 func Test_EqualFieldType_RecursiveType(t *testing.T) {
@@ -491,7 +592,6 @@ type diamondCommon struct {
 	Tags []string `query:"tags"`
 }
 
-// DiamondLeft and DiamondRight must be exported for their fields to promote.
 type DiamondLeft struct{ diamondCommon }
 
 type DiamondRight struct{ diamondCommon }
@@ -662,6 +762,7 @@ func Test_FieldInfo_ResolveKindsAgreesWithResolve(t *testing.T) {
 	for name := range info.promoted {
 		require.Contains(t, info.kinds, name)
 	}
+	require.Contains(t, info.kinds, "tags")
 	require.Equal(t, reflect.Invalid, info.kinds["tags"], "an ambiguous alias stays unresolvable")
 	require.Equal(t, reflect.Slice, info.kinds["labels"])
 	require.Equal(t, reflect.Struct, info.kinds["inner"])
@@ -741,8 +842,8 @@ func Test_StructKeyKind_NestedCacheTypeMismatch(t *testing.T) {
 	require.False(t, equalFieldType(&out, reflect.Slice, "inner.tags", "query"))
 }
 
-// MutualOuter and MutualInner embed each other, so the promotion walk has to
-// stop itself; both must be exported for their fields to promote at all.
+// MutualOuter and MutualInner (and their unexported counterparts below) embed
+// each other, so the promotion walk has to stop itself.
 type MutualOuter struct {
 	MutualInner
 }
@@ -752,11 +853,24 @@ type MutualInner struct {
 	Names []string `query:"names"`
 }
 
+type mutualOuter struct {
+	mutualInner
+}
+
+type mutualInner struct {
+	*mutualOuter
+	Names []string `query:"names"`
+}
+
 func Test_CollectPromoted_MutualEmbedding(t *testing.T) {
 	t.Parallel()
 	var out MutualOuter
 	require.True(t, equalFieldType(&out, reflect.Slice, "names", "query"))
 	require.False(t, equalFieldType(&out, reflect.Bool, "names", "query"))
+
+	unexportedOut := mutualOuter{mutualInner: mutualInner{mutualOuter: nil}}
+	require.True(t, equalFieldType(&unexportedOut, reflect.Slice, "names", "query"))
+	require.False(t, equalFieldType(&unexportedOut, reflect.Bool, "names", "query"))
 }
 
 // Test_BindData_AlternatingKeys pins that keys whose values alternate cost
