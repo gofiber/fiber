@@ -90,7 +90,7 @@ func serveTools(t *testing.T, stateless bool) *mcp.ClientSession {
 		c.Locals("user", user)
 		return c.Next()
 	})
-	srv := New(Config{Name: "greet-server", Version: "1.2.3", Stateless: stateless})
+	srv := New(Config{Name: "greet-server", Version: "1.2.3", Transport: mcp.StreamableHTTPOptions{Stateless: stateless}})
 	Tool(srv, "greet", "Greets someone", func(_ context.Context, c fiber.Ctx, in greetIn) (greetOut, error) {
 		user, ok := c.Locals("user").(string)
 		if !ok {
@@ -154,7 +154,7 @@ func Test_New_Identity(t *testing.T) {
 		config   Config
 	}{
 		{name: "default config", wantName: ConfigDefault.Name, wantVer: ConfigDefault.Version},
-		{name: "empty identity", config: Config{Stateless: true}, wantName: ConfigDefault.Name, wantVer: ConfigDefault.Version},
+		{name: "empty identity", config: Config{Transport: mcp.StreamableHTTPOptions{Stateless: true}}, wantName: ConfigDefault.Name, wantVer: ConfigDefault.Version},
 		{name: "explicit identity", wantName: "named", wantVer: "1.2.3", config: Config{Name: "named", Version: "1.2.3"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -179,24 +179,59 @@ func Test_ConfigDefault_Durations(t *testing.T) {
 		wantSession time.Duration
 		wantStream  time.Duration
 	}{
-		{name: "zero", wantSession: ConfigDefault.SessionTimeout, wantStream: ConfigDefault.StreamKeepAlive},
-		{name: "explicit", config: Config{SessionTimeout: time.Hour, StreamKeepAlive: time.Second}, wantSession: time.Hour, wantStream: time.Second},
-		{name: "negative", config: Config{SessionTimeout: -1, StreamKeepAlive: -1}, wantSession: -1, wantStream: -1},
+		{name: "zero", wantSession: 5 * time.Minute, wantStream: 30 * time.Second},
+		{name: "explicit", config: durations(time.Hour, time.Second), wantSession: time.Hour, wantStream: time.Second},
+		{name: "negative", config: durations(-1, -1), wantSession: -1, wantStream: -1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			cfg := configDefault(tc.config)
-			require.Equal(t, tc.wantSession, cfg.SessionTimeout)
-			require.Equal(t, tc.wantStream, cfg.StreamKeepAlive)
+			require.Equal(t, tc.wantSession, cfg.Transport.SessionTimeout)
+			require.Equal(t, tc.wantStream, cfg.Transport.StreamKeepAlive)
 		})
 	}
-	require.Equal(t, 5*time.Minute, ConfigDefault.SessionTimeout)
-	require.Equal(t, 30*time.Second, ConfigDefault.StreamKeepAlive)
+	require.Equal(t, 5*time.Minute, ConfigDefault.Transport.SessionTimeout)
+	require.Equal(t, 30*time.Second, ConfigDefault.Transport.StreamKeepAlive)
+}
+
+// durations returns a Config with the two durations of the transport's options.
+func durations(session, stream time.Duration) Config {
+	return Config{Transport: mcp.StreamableHTTPOptions{SessionTimeout: session, StreamKeepAlive: stream}}
+}
+
+// Test_New_Server serves the SDK's server the app built, with the options only the SDK takes, and registers the
+// tools on it.
+func Test_New_Server(t *testing.T) {
+	t.Parallel()
+	own := mcp.NewServer(&mcp.Implementation{Name: "own", Version: "9.9.9"}, &mcp.ServerOptions{Instructions: "be kind"})
+	srv := New(Config{Server: own, Name: "not used"})
+	require.Same(t, own, srv.MCP())
+	Tool(srv, "ping", "", func(context.Context, fiber.Ctx, struct{}) (struct{}, error) { return struct{}{}, nil })
+	app := fiber.New()
+	app.Use(srv.Handler())
+	_, client := serve(t, app)
+	session := connect(t, client, false)
+	require.Equal(t, "own", session.InitializeResult().ServerInfo.Name)
+	require.Equal(t, "be kind", session.InitializeResult().Instructions)
+	tools, err := session.ListTools(context.Background(), nil)
+	require.NoError(t, err)
+	require.Len(t, tools.Tools, 1)
+	require.Equal(t, "ping", tools.Tools[0].Name)
+}
+
+// Test_New_Transport hands the SDK the options of its transport: a body over MaxRequestBodyBytes is refused.
+func Test_New_Transport(t *testing.T) {
+	t.Parallel()
+	srv := New(Config{Transport: mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true, MaxRequestBodyBytes: 16}})
+	Tool(srv, "ping", "", func(context.Context, fiber.Ctx, struct{}) (struct{}, error) { return struct{}{}, nil })
+	app := fiber.New()
+	app.Use(srv.Handler())
+	apptest.Expect(t, app, callRequest("/", "ping"), fiber.StatusRequestEntityTooLarge)
 }
 
 func Test_New_JSONResponse(t *testing.T) {
 	t.Parallel()
-	server := New(Config{Stateless: true, JSONResponse: true})
+	server := New(Config{Transport: mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true}})
 	Tool(server, "ping", "", func(context.Context, fiber.Ctx, struct{}) (struct{}, error) { return struct{}{}, nil })
 	app := fiber.New()
 	app.Use(server.Handler())
@@ -212,7 +247,7 @@ func Test_New_JSONResponse(t *testing.T) {
 // answered with 404: a client that never deletes its session leaves nothing behind for long.
 func Test_New_SessionTimeout(t *testing.T) {
 	t.Parallel()
-	srv := New(Config{SessionTimeout: 50 * time.Millisecond})
+	srv := New(durations(50*time.Millisecond, 0))
 	app := fiber.New()
 	app.Use(srv.Handler())
 	_, client := serve(t, app)
@@ -300,7 +335,7 @@ func callRequest(target, name string) *http.Request {
 
 // toolCallApp serves one tool on a stateless server that answers with JSON.
 func toolCallApp() *fiber.App {
-	server := New(Config{Stateless: true, JSONResponse: true})
+	server := New(Config{Transport: mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true}})
 	Tool(server, "ping", "", func(context.Context, fiber.Ctx, struct{}) (struct{}, error) { return struct{}{}, nil })
 	app := fiber.New()
 	app.Use(server.Handler())
@@ -432,7 +467,7 @@ func Test_Tool_NoRequest(t *testing.T) {
 // its connection, and the session, which has one standalone stream, could open none.
 func Test_Handler_ClientGone(t *testing.T) {
 	t.Parallel()
-	srv := New(Config{StreamKeepAlive: 10 * time.Millisecond})
+	srv := New(durations(0, 10*time.Millisecond))
 	app := fiber.New()
 	app.Use(srv.Handler())
 	ln, client := serve(t, app)
@@ -524,7 +559,7 @@ type connOut struct {
 // server, as for the request. The request comes over TLS on a TCP listener, which has such addresses.
 func Test_Tool_CallCtx_Connection(t *testing.T) {
 	t.Parallel()
-	srv := New(Config{Stateless: true, JSONResponse: true})
+	srv := New(Config{Transport: mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true}})
 	Tool(srv, "conn", "", func(_ context.Context, c fiber.Ctx, _ struct{}) (connOut, error) {
 		fctx := c.RequestCtx()
 		out := connOut{Remote: net.JoinHostPort(c.IP(), c.Port()), Local: fctx.LocalAddr().String(), Scheme: c.Scheme()}
@@ -611,7 +646,7 @@ func Test_Tool_CallCtx_Connection(t *testing.T) {
 // hijack stays on a RequestCtx through its reset. The Locals the tool stored on it are closed all the same.
 func Test_Tool_CallCtx_Hijack(t *testing.T) {
 	t.Parallel()
-	srv := New(Config{Stateless: true, JSONResponse: true})
+	srv := New(Config{Transport: mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true}})
 	stored := make(chan *localCloser, 20)
 	Tool(srv, "hijack", "", func(_ context.Context, c fiber.Ctx, _ struct{}) (struct{}, error) {
 		c.RequestCtx().Hijack(func(net.Conn) {})
@@ -794,7 +829,7 @@ func Test_Tool_CallCtx_LocalsClose(t *testing.T) {
 		closed <- state
 		return err
 	})
-	srv := New(Config{Stateless: true, JSONResponse: true})
+	srv := New(Config{Transport: mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true}})
 	Tool(srv, "store", "", func(_ context.Context, c fiber.Ctx, _ struct{}) (struct{}, error) {
 		c.Locals("stored again", valueCloser{closer: lent["stored again"]})
 		if list, ok := c.Locals("list stored again").(listCloser); ok {
@@ -824,7 +859,7 @@ func (panicCloser) Close() error { panic("close failed") }
 // call's context closes it, once the tool returned, as it answers a tool that panics, and goes on serving.
 func Test_Tool_Panic_LocalClose(t *testing.T) {
 	t.Parallel()
-	srv := New(Config{Stateless: true, JSONResponse: true})
+	srv := New(Config{Transport: mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true}})
 	Tool(srv, "store", "", func(_ context.Context, c fiber.Ctx, _ struct{}) (struct{}, error) {
 		c.Locals("boom", panicCloser{})
 		return struct{}{}, nil

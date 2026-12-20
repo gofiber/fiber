@@ -135,25 +135,17 @@ func (i *requestIndex) end(h http.Header, e *requestEntry) {
 // New creates a new MCP server.
 func New(config ...Config) *Server {
 	cfg := configDefault(config...)
-	s := &Server{
-		server: gomcp.NewServer(&gomcp.Implementation{
-			Name:    cfg.Name,
-			Version: cfg.Version,
-		}, nil),
-		requests: requestIndex{m: map[uintptr]*requestEntry{}},
+	server := cfg.Server
+	if server == nil {
+		server = gomcp.NewServer(&gomcp.Implementation{Name: cfg.Name, Version: cfg.Version}, nil)
 	}
-	transport := gomcp.NewStreamableHTTPHandler(
-		func(*http.Request) *gomcp.Server { return s.server },
-		&gomcp.StreamableHTTPOptions{
-			Stateless:       cfg.Stateless,
-			JSONResponse:    cfg.JSONResponse,
-			SessionTimeout:  max(cfg.SessionTimeout, 0), // the SDK keeps an idle session for 0
-			StreamKeepAlive: cfg.StreamKeepAlive,
-		},
-	)
+	s := &Server{server: server, requests: requestIndex{m: map[uintptr]*requestEntry{}}}
+	opts := cfg.Transport
+	opts.SessionTimeout = max(opts.SessionTimeout, 0) // the SDK keeps an idle session for 0
+	transport := gomcp.NewStreamableHTTPHandler(func(*http.Request) *gomcp.Server { return s.server }, &opts)
 	// The SDK keeps the stream of a POST alive itself, not the standalone one, which only a server with sessions opens.
-	keepAlive := cfg.StreamKeepAlive
-	if cfg.Stateless {
+	keepAlive := opts.StreamKeepAlive
+	if opts.Stateless {
 		keepAlive = 0
 	}
 	adapted := adaptor.HTTPHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
