@@ -27,6 +27,7 @@ import (
 	"runtime/debug"
 	"sync"
 	"time"
+	"unsafe"
 
 	gomcp "github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/valyala/fasthttp"
@@ -416,9 +417,6 @@ func (e *requestEntry) acquire() (fiber.CustomCtx, *callCtx) {
 // release gives back the Fiber context of a call and what acquire built it on.
 func (e *requestEntry) release(c fiber.CustomCtx, cc *callCtx) {
 	e.app.ReleaseCtx(c)
-	if cc.fctx.Hijacked() {
-		return // the connection is no one's to hand on
-	}
 	// The reset closes the values that close, as fasthttp's server does as a request ends. Those the request lent the
 	// call are the request's to close, so they are taken off first; one the tool stored in their place is the call's.
 	e.locals.VisitLocals(func(key, value any) {
@@ -430,19 +428,35 @@ func (e *requestEntry) release(c fiber.CustomCtx, cc *callCtx) {
 	cc.fctx.Response.Reset()
 	cc.conn = callConn{}
 	cc.tls = tlsCallConn{}
+	if cc.fctx.Hijacked() {
+		return // a hijack stays on a RequestCtx through its reset, so it is not handed to a later call
+	}
 	callCtxPool.Put(cc)
 }
 
-// isLent reports whether current, the value of a Local as a call left it, is still lent, the one the request lent the
-// call. Comparing two values panics only when both are of one type that cannot be compared, such as a map: such a
-// value counts as the one lent, which the call must not close.
-func isLent(current, lent any) (same bool) { //nolint:nonamedreturns // the recover sets it
+// isLent reports whether current, the value of a Local as a call left it, is still lent, the value the request lent
+// the call. It is when it is that very value, whatever its type, or one equal to it, as a tool leaves that stores
+// again what it read. Equality alone would not tell: a value that holds a NaN does not equal itself, and two maps
+// cannot be compared.
+func isLent(current, lent any) bool {
+	return sameValue(current, lent) || equalValues(current, lent)
+}
+
+// sameValue reports whether a and b are one value: of one type, and holding the same pointer, map, channel or
+// function, or the same copy of any other value, as an interface value keeps when it is stored and read back.
+func sameValue(a, b any) bool {
+	type words [2]unsafe.Pointer                                          // the type and the data of an interface value
+	return *(*words)(unsafe.Pointer(&a)) == *(*words)(unsafe.Pointer(&b)) //nolint:gosec // reads the two words of each interface value
+}
+
+// equalValues reports whether a equals b. Two values of one type that cannot be compared, which == panics on, do not.
+func equalValues(a, b any) (equal bool) { //nolint:nonamedreturns // the recover sets it
 	defer func() {
 		if recover() != nil {
-			same = true
+			equal = false
 		}
 	}()
-	return current == lent
+	return a == b
 }
 
 // addrOf returns the address s names, as a request's RemoteAddr does: an IP and a port. Any other, such as that of a

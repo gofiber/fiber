@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -607,12 +608,16 @@ func Test_Tool_CallCtx_Connection(t *testing.T) {
 }
 
 // Test_Tool_CallCtx_Hijack does not hand a later call what a call's context was built on once a tool hijacked it: a
-// hijack stays on a RequestCtx through its reset.
+// hijack stays on a RequestCtx through its reset. The Locals the tool stored on it are closed all the same.
 func Test_Tool_CallCtx_Hijack(t *testing.T) {
 	t.Parallel()
 	srv := New(Config{Stateless: true, JSONResponse: true})
+	stored := make(chan *localCloser, 20)
 	Tool(srv, "hijack", "", func(_ context.Context, c fiber.Ctx, _ struct{}) (struct{}, error) {
 		c.RequestCtx().Hijack(func(net.Conn) {})
+		closer := new(localCloser)
+		c.Locals("closer", closer)
+		stored <- closer
 		return struct{}{}, nil
 	})
 	Tool(srv, "probe", "", func(_ context.Context, c fiber.Ctx, _ struct{}) (greetOut, error) {
@@ -622,6 +627,7 @@ func Test_Tool_CallCtx_Hijack(t *testing.T) {
 	app.Use(srv.Handler())
 	for range 20 {
 		apptest.Expect(t, app, callRequest("/", "hijack"), fiber.StatusOK)
+		require.True(t, apptest.Recv(t, stored, time.Second).closed.Load(), "a Local the tool stored on a context it hijacked was not closed")
 		require.Contains(t, apptest.Body(t, apptest.Expect(t, app, callRequest("/", "probe"), fiber.StatusOK)), "hijacked=false")
 	}
 }
@@ -733,19 +739,42 @@ type closerSet map[string]*localCloser
 
 func (s closerSet) Close() error { return s["closed"].Close() }
 
+// valueCloser is a Local that closes, held by value: two of them with one closer are equal.
+type valueCloser struct{ closer *localCloser }
+
+func (v valueCloser) Close() error { return v.closer.Close() }
+
+// nanCloser is a Local that closes whose value does not equal itself.
+type nanCloser struct {
+	closer *localCloser
+	nan    float64
+}
+
+func (n nanCloser) Close() error { return n.closer.Close() }
+
 // Test_Tool_CallCtx_LocalsClose closes, when a call returns, the Locals the tool stored on its context, as fasthttp
 // closes those of a request: one under a key of its own and one in place of a Local the request lent the call. The
-// Locals the request lent are the request's to close, so a call leaves those it did not replace open.
+// Locals the request lent are the request's to close, so a call leaves those it did not replace open, whatever their
+// type: one that cannot be compared, one that does not equal itself, and one the tool stored again as it found it.
 func Test_Tool_CallCtx_LocalsClose(t *testing.T) {
 	t.Parallel()
-	lent := map[string]*localCloser{"kept": {}, "set": {}, "replaced": {}}
-	owned := map[string]*localCloser{"replaced": {}, "plain": {}, "new": {}}
+	names := []string{"pointer", "map", "nan", "stored again", "replaced pointer", "replaced map"}
+	lent, owned := map[string]*localCloser{}, map[string]*localCloser{}
+	for _, name := range names {
+		lent[name] = new(localCloser)
+	}
+	for _, name := range []string{"replaced pointer", "replaced map", "plain", "new"} {
+		owned[name] = new(localCloser)
+	}
 	closed := make(chan map[string]bool, 1)
 	app := fiber.New()
 	app.Use(func(c fiber.Ctx) error {
-		c.Locals("kept", lent["kept"])
-		c.Locals("set", closerSet{"closed": lent["set"]})
-		c.Locals("replaced", lent["replaced"])
+		c.Locals("pointer", lent["pointer"])
+		c.Locals("map", closerSet{"closed": lent["map"]})
+		c.Locals("nan", nanCloser{closer: lent["nan"], nan: math.NaN()})
+		c.Locals("stored again", valueCloser{closer: lent["stored again"]})
+		c.Locals("replaced pointer", lent["replaced pointer"])
+		c.Locals("replaced map", closerSet{"closed": lent["replaced map"]})
 		c.Locals("plain", "text")
 		err := c.Next()
 		// The call returned and the request has not ended yet, which closes what it lent.
@@ -761,16 +790,19 @@ func Test_Tool_CallCtx_LocalsClose(t *testing.T) {
 	})
 	srv := New(Config{Stateless: true, JSONResponse: true})
 	Tool(srv, "store", "", func(_ context.Context, c fiber.Ctx, _ struct{}) (struct{}, error) {
-		for name, closer := range owned {
-			c.Locals(name, closer)
-		}
+		c.Locals("stored again", valueCloser{closer: lent["stored again"]})
+		c.Locals("replaced pointer", owned["replaced pointer"])
+		c.Locals("replaced map", closerSet{"closed": owned["replaced map"]})
+		c.Locals("plain", owned["plain"])
+		c.Locals("new", owned["new"])
 		return struct{}{}, nil
 	})
 	app.Use(srv.Handler())
 	apptest.Expect(t, app, callRequest("/", "store"), fiber.StatusOK)
 	require.Equal(t, map[string]bool{
-		"lent kept": false, "lent set": false, "lent replaced": false,
-		"owned replaced": true, "owned plain": true, "owned new": true,
+		"lent pointer": false, "lent map": false, "lent nan": false, "lent stored again": false,
+		"lent replaced pointer": false, "lent replaced map": false,
+		"owned replaced pointer": true, "owned replaced map": true, "owned plain": true, "owned new": true,
 	}, apptest.Recv(t, closed, time.Second, "the middleware did not report"))
 }
 
