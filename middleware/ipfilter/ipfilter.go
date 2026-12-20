@@ -2,7 +2,6 @@ package ipfilter
 
 import (
 	"fmt"
-	"net"
 	"net/netip"
 	"sync/atomic"
 
@@ -75,12 +74,12 @@ func New(config ...Config) fiber.Handler {
 			return c.Next()
 		}
 
-		addr, why := clientAddr(c)
+		addr, why, socket := clientAddr(c)
 		if why != 0 {
 			// AllowUnixSocket admits a request on a Unix socket that names no client
 			// address. One that names something other than one address, a value that
 			// may come from the client, is refused like any other.
-			if cfg.AllowUnixSocket && namesNoClient(c, why) {
+			if cfg.AllowUnixSocket && socket {
 				return c.Next()
 			}
 			if warned.Or(uint32(why))&uint32(why) == 0 {
@@ -121,81 +120,77 @@ func parseEntries(field string, entries []string) iprange.Set {
 	return set
 }
 
-// namesNoClient reports whether a request on a Unix socket names no client address:
-// the socket peer has none, or a trusted proxy on the socket sent no ProxyHeader.
-func namesNoClient(c fiber.Ctx, why cause) bool {
-	return why == causeUnixSocket || why == causeUnixSocketPeer || (why == causeEmptyIP && c.IsFromUnixSocket())
-}
-
 // remoteAddr returns the address of the peer that opened the connection, read as
-// IPv4 when it is IPv4-mapped, or why the request has none. It reads the peer as
-// core does: fasthttp's RemoteIP reports any peer not on TCP as 0.0.0.0.
-func remoteAddr(c fiber.Ctx) (netip.Addr, cause) {
+// IPv4 when it is IPv4-mapped, or why the request has none, and whether that is
+// because the peer is on a Unix socket. It reads the peer as core does: fasthttp's
+// RemoteIP reports any peer not on TCP as 0.0.0.0.
+func remoteAddr(c fiber.Ctx) (netip.Addr, cause, bool) {
 	peer := clientip.ReadPeer(c.RequestCtx().RemoteAddr())
 	switch {
 	case peer.Addr.IsValid():
-		return peer.Addr, 0
+		return peer.Addr, 0, false
 	case peer.Transport == clientip.OnUnixSocket:
-		return netip.Addr{}, causeUnixSocketPeer
+		return netip.Addr{}, causeUnixSocketPeer, true
 	default:
-		return netip.Addr{}, causeNoPeerIP
+		return netip.Addr{}, causeNoPeerIP, false
 	}
 }
 
 // clientIPAddr returns c.IP() as an address, read as IPv4 when it is IPv4-mapped,
-// or why it names no client to judge.
-func clientIPAddr(c fiber.Ctx) (netip.Addr, cause) {
-	ip, source := clientip.Of(c)
-	addr, ok := utils.ParseIPv4(ip)
+// or why it names no client to judge, and whether that is because the request came
+// over a Unix socket and names no client address at all: the peer on the socket has
+// none, or a trusted proxy on the socket sent no ProxyHeader.
+func clientIPAddr(c fiber.Ctx) (netip.Addr, cause, bool) {
+	client := clientip.Of(c)
+	addr, ok := utils.ParseIPv4(client.IP)
 	if !ok {
-		if addr, ok = utils.ParseIPv6(ip); !ok {
+		if addr, ok = utils.ParseIPv6(client.IP); !ok {
 			switch {
-			case source == clientip.Custom:
-				return netip.Addr{}, causeCustomIP
-			case ip != "":
-				return netip.Addr{}, causeNotOneIP
-			case source == clientip.NoEntry:
-				return netip.Addr{}, causeEmptyIP
+			case client.Source == clientip.Custom:
+				return netip.Addr{}, causeCustomIP, false
+			case client.IP != "":
+				return netip.Addr{}, causeNotOneIP, false
+			case client.Source == clientip.NoEntry:
+				return netip.Addr{}, causeEmptyIP, client.UnixSocket
 			default:
 				// c.IP() is the peer's, and its address is empty.
-				return netip.Addr{}, causeNoPeerIP
+				return netip.Addr{}, causeNoPeerIP, false
 			}
 		}
 		if addr.Zone() != "" {
-			return netip.Addr{}, causeZonedIP
+			return netip.Addr{}, causeZonedIP, false
 		}
 		addr = addr.Unmap()
 	}
-	if source == clientip.Custom {
+	if client.Source == clientip.Custom {
 		// The context's own IP() chose this address, so it is judged as given, unless it is
 		// 0.0.0.0 or ::, as an override that returns fasthttp's RemoteIP gives for a UDP peer.
 		if addr.IsUnspecified() {
-			return netip.Addr{}, causeCustomIP
+			return netip.Addr{}, causeCustomIP, false
 		}
-		return addr, 0
+		return addr, 0, false
 	}
 	// c.IP() reads the address of a peer on TCP or UDP, and 0.0.0.0 stands for the
 	// missing address of a peer on any other transport, such as a Unix socket.
-	var hasAddr bool
-	switch c.RequestCtx().RemoteAddr().(type) {
-	case *net.TCPAddr, *net.UDPAddr:
-		hasAddr = true
-	}
-	placeholder := !hasAddr && addr.IsUnspecified()
+	placeholder := client.Peer != clientip.OnIP && addr.IsUnspecified()
+	// c.IP() is an entry of the ProxyHeader, its value as sent, or where the walk fell
+	// back from an entry that is not an IP address.
+	fromHeader := client.Source == clientip.ClientEntry || client.Source == clientip.LeftmostProxy ||
+		client.Source == clientip.RawValue || client.Source == clientip.FellBack
 	switch {
-	case placeholder && (source == clientip.Entry || source == clientip.FellBack):
+	case placeholder && fromHeader:
 		// The ProxyHeader names 0.0.0.0 or no IP address. The client may have written
 		// it, so AllowUnixSocket does not admit the request.
-		return netip.Addr{}, causeHeaderNoIP
-	case source == clientip.FellBack:
+		return netip.Addr{}, causeHeaderNoIP, false
+	case client.Source == clientip.FellBack:
 		// c.IP() is a trusted proxy's own address, standing in for a client the
 		// header names in a way it cannot read.
-		return netip.Addr{}, causeFellBack
-	case placeholder && c.IsFromUnixSocket():
-		return netip.Addr{}, causeUnixSocket
+		return netip.Addr{}, causeFellBack, false
+	case placeholder && client.UnixSocket:
+		return netip.Addr{}, causeUnixSocket, true
 	case placeholder:
-		return netip.Addr{}, causeNotOnTCPOrUDP
+		return netip.Addr{}, causeNotOnTCPOrUDP, false
 	default:
-		return addr, 0
+		return addr, 0, false
 	}
 }

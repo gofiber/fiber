@@ -11,8 +11,10 @@ import (
 	"github.com/gofiber/fiber/v3/internal/clientip"
 )
 
-// Test_ClientIPReader checks that the reader a middleware asks returns what c.IP()
-// returns for the same request, and says where that address came from.
+// Test_ClientIPReader checks that the reader a middleware asks reads a request as c.IP()
+// does: it hands client-address resolution the peer, the trust settings, the ProxyHeader
+// and EnableIPValidation, and answers with what c.IP() returns, where that came from and
+// how the peer is connected. The rules of the walk itself are clientip's to test.
 func Test_ClientIPReader(t *testing.T) {
 	t.Parallel()
 	proxies := TrustProxyConfig{Proxies: []string{"10.0.0.1", "10.0.0.2"}}
@@ -23,27 +25,27 @@ func Test_ClientIPReader(t *testing.T) {
 	proxy := &net.TCPAddr{IP: net.ParseIP("10.0.0.1"), Port: 1234}
 	untrusted := &net.TCPAddr{IP: net.ParseIP("198.51.100.1"), Port: 1234}
 	unix := &net.UnixAddr{Name: "/run/app.sock", Net: "unix"}
+	onSocket := func(ip string, source clientip.Source) clientip.Address {
+		return clientip.Address{IP: ip, Source: source, Peer: clientip.OnUnixSocket, UnixSocket: true}
+	}
 	for _, tc := range []struct {
 		config Config
 		peer   net.Addr
 		name   string
 		header string
-		want   string
-		source clientip.Source
+		want   clientip.Address
 	}{
-		{name: "a peer that is no trusted proxy", config: validated, peer: untrusted, header: "203.0.113.9", want: "198.51.100.1", source: clientip.Peer},
-		{name: "no ProxyHeader set", config: Config{TrustProxy: true, TrustProxyConfig: proxies}, peer: proxy, header: "203.0.113.9", want: "10.0.0.1", source: clientip.Peer},
-		{name: "the client's entry", config: validated, peer: proxy, header: "203.0.113.9, 10.0.0.2", want: "203.0.113.9", source: clientip.Entry},
-		{name: "trusted proxies alone", config: validated, peer: proxy, header: "10.0.0.2", want: "10.0.0.2", source: clientip.Entry},
-		{name: "no header", config: validated, peer: proxy, want: "10.0.0.1", source: clientip.NoEntry},
-		{name: "empty elements alone", config: validated, peer: proxy, header: " , ", want: "10.0.0.1", source: clientip.NoEntry},
-		{name: "an entry that is not an IP address", config: validated, peer: proxy, header: "unknown, 10.0.0.2", want: "10.0.0.2", source: clientip.FellBack},
-		{name: "a vertical tab after the client's entry", config: validated, peer: proxy, header: "203.0.113.9\v, 10.0.0.2", want: "10.0.0.2", source: clientip.FellBack},
-		{name: "no entry is an IP address", config: validated, peer: proxy, header: "junk", want: "10.0.0.1", source: clientip.FellBack},
-		{name: "a raw chain", config: raw, peer: proxy, header: "203.0.113.9, 10.0.0.2", want: "203.0.113.9, 10.0.0.2", source: clientip.Entry},
-		{name: "no raw header", config: raw, peer: proxy, want: "", source: clientip.NoEntry},
-		{name: "a socket's rightmost entry", config: socket, peer: unix, header: "198.51.100.7, 203.0.113.66", want: "203.0.113.66", source: clientip.Entry},
-		{name: "a peer without an address", config: validated, peer: &net.TCPAddr{}, want: "", source: clientip.Peer},
+		{name: "a peer that is no trusted proxy", config: validated, peer: untrusted, header: "203.0.113.9", want: clientip.Address{IP: "198.51.100.1"}},
+		{name: "no ProxyHeader set", config: Config{TrustProxy: true, TrustProxyConfig: proxies}, peer: proxy, header: "203.0.113.9", want: clientip.Address{IP: "10.0.0.1"}},
+		{name: "the client's entry", config: validated, peer: proxy, header: "203.0.113.9, 10.0.0.2", want: clientip.Address{IP: "203.0.113.9", Source: clientip.ClientEntry}},
+		{name: "trusted proxies alone", config: validated, peer: proxy, header: "10.0.0.2", want: clientip.Address{IP: "10.0.0.2", Source: clientip.LeftmostProxy}},
+		{name: "no header", config: validated, peer: proxy, want: clientip.Address{IP: "10.0.0.1", Source: clientip.NoEntry}},
+		{name: "an entry that is not an IP address", config: validated, peer: proxy, header: "unknown, 10.0.0.2", want: clientip.Address{IP: "10.0.0.2", Source: clientip.FellBack}},
+		{name: "a raw chain", config: raw, peer: proxy, header: "203.0.113.9, 10.0.0.2", want: clientip.Address{IP: "203.0.113.9, 10.0.0.2", Source: clientip.RawValue}},
+		{name: "no raw header", config: raw, peer: proxy, want: clientip.Address{Source: clientip.NoEntry}},
+		{name: "a socket's rightmost entry", config: socket, peer: unix, header: "198.51.100.7, 203.0.113.66", want: onSocket("203.0.113.66", clientip.ClientEntry)},
+		{name: "a socket that is no trusted proxy", config: validated, peer: unix, header: "203.0.113.9", want: onSocket("0.0.0.0", clientip.Peer)},
+		{name: "a peer without an address", config: validated, peer: &net.TCPAddr{}, want: clientip.Address{}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -54,10 +56,9 @@ func Test_ClientIPReader(t *testing.T) {
 				fctx.Request.Header.Set(HeaderXForwardedFor, tc.header)
 			}
 			c := apptest.CtxFor(t, app, fctx)
-			ip, source := clientip.Of(c)
-			require.Equal(t, tc.want, ip)
-			require.Equal(t, tc.source, source)
-			require.Equal(t, c.IP(), ip, "the reader answers as c.IP() does")
+			client := clientip.Of(c)
+			require.Equal(t, tc.want, client)
+			require.Equal(t, c.IP(), client.IP, "the reader answers as c.IP() does")
 		})
 	}
 }
@@ -67,47 +68,49 @@ func Test_ClientIPReader(t *testing.T) {
 func Test_ClientIPReader_NotACtx(t *testing.T) {
 	t.Parallel()
 	for _, arg := range []any{nil, "ctx", 0, New(), DefaultReq{}} {
-		ip, source := clientip.Of(arg)
-		require.Empty(t, ip, "%T must not answer", arg)
-		require.Equal(t, clientip.Peer, source)
+		require.Equal(t, clientip.Address{}, clientip.Of(arg), "%T must not answer", arg)
 	}
 	// init installed the reader, so no later caller can change what a context reads.
-	clientip.SetReader(func(any) (string, clientip.Source) { return "203.0.113.9", clientip.Entry })
+	clientip.SetReader(func(any) clientip.Address { return clientip.Address{IP: "203.0.113.9", Source: clientip.ClientEntry} })
 	clientip.SetReader(nil)
-	ip, _ := clientip.Of(apptest.Ctx(t, New()))
-	require.Equal(t, "0.0.0.0", ip)
+	require.Equal(t, "0.0.0.0", clientip.Of(apptest.Ctx(t, New())).IP)
 }
 
-// overrideIPCtx is a context whose IP() returns ip, whatever the request says.
-type overrideIPCtx struct {
+// overrideCtx is a context whose IP() returns ip and whose IsFromUnixSocket() returns
+// socket, whatever the request says.
+type overrideCtx struct {
 	ip string
 	DefaultCtx
+	socket bool
 }
 
-func (c *overrideIPCtx) IP() string { return c.ip }
+func (c *overrideCtx) IP() string { return c.ip }
+
+func (c *overrideCtx) IsFromUnixSocket() bool { return c.socket }
 
 // Test_ClientIPReader_CustomCtx checks that a context which overrides IP() is read by
-// what its IP() returns when that differs from the walk, and by the walk otherwise.
+// what its IP() returns when that differs from the walk, and by the walk otherwise, and
+// that its IsFromUnixSocket() says whether the request came over a Unix socket.
 func Test_ClientIPReader_CustomCtx(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		name   string
 		ip     string
-		source clientip.Source
+		want   clientip.Address
+		socket bool
 	}{
-		{name: "an override", ip: "203.0.113.9", source: clientip.Custom},
-		{name: "the walk's own address", ip: "198.51.100.1", source: clientip.Peer},
+		{name: "an override", ip: "203.0.113.9", want: clientip.Address{IP: "203.0.113.9", Source: clientip.Custom}},
+		{name: "the walk's own address", ip: "198.51.100.1", want: clientip.Address{IP: "198.51.100.1", Source: clientip.Peer}},
+		{name: "a TCP peer it calls a Unix socket", ip: "198.51.100.1", socket: true, want: clientip.Address{IP: "198.51.100.1", UnixSocket: true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			app := NewWithCustomCtx(func(app *App) CustomCtx {
-				return &overrideIPCtx{DefaultCtx: *NewDefaultCtx(app), ip: tc.ip}
+				return &overrideCtx{DefaultCtx: *NewDefaultCtx(app), ip: tc.ip, socket: tc.socket}
 			})
 			fctx := &fasthttp.RequestCtx{}
 			fctx.SetRemoteAddr(&net.TCPAddr{IP: net.ParseIP("198.51.100.1"), Port: 1234})
-			ip, source := clientip.Of(apptest.CtxFor(t, app, fctx))
-			require.Equal(t, tc.ip, ip)
-			require.Equal(t, tc.source, source)
+			require.Equal(t, tc.want, clientip.Of(apptest.CtxFor(t, app, fctx)))
 		})
 	}
 }

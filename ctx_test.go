@@ -3604,15 +3604,15 @@ func Test_Ctx_IP_ProxyHeader_NoTrustedProxies(t *testing.T) {
 
 	// With no proxy address to skip, the walk returns the rightmost entry.
 	c.Request().Header.Set(HeaderXForwardedFor, "invalid, 203.0.113.50, 10.0.0.1")
-	require.Equal(t, "10.0.0.1", c.extractIPFromHeader(HeaderXForwardedFor))
+	require.Equal(t, "10.0.0.1", c.headerAddress(HeaderXForwardedFor).IP)
 
 	// It trims HTAB as OWS too (RFC 9110 Section 5.6.3)
 	c.Request().Header.Set(HeaderXForwardedFor, "invalid,\t203.0.113.50\t,\t10.0.0.1\t")
-	require.Equal(t, "10.0.0.1", c.extractIPFromHeader(HeaderXForwardedFor))
+	require.Equal(t, "10.0.0.1", c.headerAddress(HeaderXForwardedFor).IP)
 
 	// An entry there that is not an IP address ends the walk, so nothing left of it is read.
 	c.Request().Header.Set(HeaderXForwardedFor, "203.0.113.50, invalid")
-	require.Equal(t, "0.0.0.0", c.extractIPFromHeader(HeaderXForwardedFor))
+	require.Equal(t, "0.0.0.0", c.headerAddress(HeaderXForwardedFor).IP)
 }
 
 // wireRequestCtx returns a fasthttp context for the request raw, read off the wire as a server does, so that its raw
@@ -3730,16 +3730,18 @@ func Test_Ctx_IP_ProxyHeader_InvalidIPs(t *testing.T) {
 	c := apptest.CtxFor(t, app, fastCtx)
 
 	c.Request().Header.Set(HeaderXForwardedFor, "invalid")
-	require.Equal(t, "0.0.0.0", c.extractIPFromHeader(HeaderXForwardedFor))
-	require.False(t, c.isTrustedProxyIP("invalid"))
+	require.Equal(t, "0.0.0.0", c.headerAddress(HeaderXForwardedFor).IP)
 }
 
+// Test_Ctx_IP_TrustedProxyIPv6Range pins that an IPv6 range in Proxies makes the entries in it trusted proxies', which
+// the walk passes, and no others.
 func Test_Ctx_IP_TrustedProxyIPv6Range(t *testing.T) {
 	t.Parallel()
-	c := apptest.Ctx(t, New(Config{TrustProxyConfig: TrustProxyConfig{Proxies: []string{"2001:db8::/32"}}}))
-
-	require.True(t, c.isTrustedProxyIP("2001:db8::1"))
-	require.False(t, c.isTrustedProxyIP("2001:db9::1"))
+	c := apptest.Ctx(t, New(Config{EnableIPValidation: true, TrustProxyConfig: TrustProxyConfig{Proxies: []string{"2001:db8::/32"}}}))
+	c.Request().Header.Set(HeaderXForwardedFor, "203.0.113.9, 2001:db8::1")
+	require.Equal(t, "203.0.113.9", c.headerAddress(HeaderXForwardedFor).IP)
+	c.Request().Header.Set(HeaderXForwardedFor, "203.0.113.9, 2001:db9::1")
+	require.Equal(t, "2001:db9::1", c.headerAddress(HeaderXForwardedFor).IP)
 }
 
 func Test_Ctx_ProxyTrust_UnixRemoteAddr(t *testing.T) {
@@ -3986,7 +3988,7 @@ func Test_Ctx_ForwardedIPScanning(t *testing.T) {
 						wantIP = tc.firstUntrustedIP
 					}
 					require.Equal(t, wantIPs, c.IPs())
-					require.Equal(t, wantIP, c.extractIPFromHeader(HeaderXForwardedFor))
+					require.Equal(t, wantIP, c.headerAddress(HeaderXForwardedFor).IP)
 				})
 			}
 		})
