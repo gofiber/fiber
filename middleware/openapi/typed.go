@@ -2,6 +2,7 @@ package openapi
 
 import (
 	"bytes"
+	"encoding"
 	"encoding/json"
 	"encoding/xml"
 	"errors"
@@ -40,6 +41,10 @@ var (
 	requestTransformerType  = reflect.TypeFor[RequestTransformer]()
 	responseTransformerType = reflect.TypeFor[ResponseTransformer]()
 	xmlUnmarshalerType      = reflect.TypeFor[xml.Unmarshaler]()
+	cborUnmarshalerType     = reflect.TypeFor[interface{ UnmarshalCBOR([]byte) error }]()
+	msgpackUnmarshalerType  = reflect.TypeFor[interface{ UnmarshalMsgpack([]byte) error }]()
+	msgpUnmarshalerType     = reflect.TypeFor[interface{ UnmarshalMsg([]byte) ([]byte, error) }]()
+	binaryUnmarshalerType   = reflect.TypeFor[encoding.BinaryUnmarshaler]()
 )
 
 // TypedOption configures [Typed].
@@ -972,12 +977,16 @@ func newBodyTypes() *bodyTypes {
 	}
 }
 
-// decodesItself reports whether a type decodes its own JSON, XML or text, so its form is its own business.
+// decodesItself reports whether a type decodes its own body format, so its form is its own business.
 func decodesItself(t reflect.Type) bool {
 	return t == timeType ||
 		implementsMarshaler(t, jsonUnmarshalerType) ||
 		implementsMarshaler(t, xmlUnmarshalerType) ||
-		implementsMarshaler(t, textUnmarshalerType)
+		implementsMarshaler(t, cborUnmarshalerType) ||
+		implementsMarshaler(t, msgpackUnmarshalerType) ||
+		implementsMarshaler(t, msgpUnmarshalerType) ||
+		implementsMarshaler(t, textUnmarshalerType) ||
+		implementsMarshaler(t, binaryUnmarshalerType)
 }
 
 // bodyTypeChildren are the types a value of t holds that a rebuild descends into.

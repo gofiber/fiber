@@ -1525,9 +1525,52 @@ type nestedCustomXMLRequest struct {
 	Account customXMLAccount `json:"account" xml:"Account"`
 }
 
+type customCBORAccount struct {
+	Name    string `json:"name" cbor:"name"`
+	IsAdmin bool   `json:"-"`
+}
+
+func (a *customCBORAccount) UnmarshalCBOR(data []byte) error {
+	var raw struct {
+		Legacy  string `json:"legacy"`
+		IsAdmin bool   `json:"is_admin"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	a.Name = raw.Legacy
+	a.IsAdmin = raw.IsAdmin
+	return nil
+}
+
+type nestedCustomCBORRequest struct {
+	Account customCBORAccount `json:"account" cbor:"account"`
+}
+
+func testCBORDecode(data []byte, out any) error {
+	var envelope map[string]json.RawMessage
+	if err := json.Unmarshal(data, &envelope); err != nil {
+		return err
+	}
+	v := reflect.ValueOf(out).Elem()
+	for i := range v.NumField() {
+		field := v.Type().Field(i)
+		raw, ok := envelope[strings.ToLower(field.Name)]
+		if !ok {
+			continue
+		}
+		if u, ok := v.Field(i).Addr().Interface().(interface{ UnmarshalCBOR([]byte) error }); ok {
+			if err := u.UnmarshalCBOR(raw); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func Test_OpenAPI_NestedJSONDashFieldNotSetByBody(t *testing.T) {
 	t.Parallel()
-	app := fiber.New()
+	app := fiber.New(fiber.Config{CBORDecoder: testCBORDecode})
 	Typed(app, fiber.MethodPost, "/account", func(_ fiber.Ctx, req *nestedHiddenRequest) (*userResponse, error) {
 		return &userResponse{
 			Echo: fmt.Sprintf("%s|%s|%t|%t", req.Account.Name, req.Account.Alias, req.IsAdmin, req.Account.IsAdmin),
@@ -1541,6 +1584,9 @@ func Test_OpenAPI_NestedJSONDashFieldNotSetByBody(t *testing.T) {
 		return &userResponse{Echo: fmt.Sprintf("%s|%t", req.Account.Name, req.Account.IsAdmin)}, nil
 	})
 	Typed(app, fiber.MethodPost, "/custom-xml", func(_ fiber.Ctx, req *nestedCustomXMLRequest) (*userResponse, error) {
+		return &userResponse{Echo: fmt.Sprintf("%s|%t", req.Account.Name, req.Account.IsAdmin)}, nil
+	})
+	Typed(app, fiber.MethodPost, "/custom-cbor", func(_ fiber.Ctx, req *nestedCustomCBORRequest) (*userResponse, error) {
 		return &userResponse{Echo: fmt.Sprintf("%s|%t", req.Account.Name, req.Account.IsAdmin)}, nil
 	})
 
@@ -1558,6 +1604,7 @@ func Test_OpenAPI_NestedJSONDashFieldNotSetByBody(t *testing.T) {
 		{"recursive-xml", "/recursive", fiber.MIMEApplicationXML, `<recursiveHiddenNode><Name>root</Name><IsAdmin>true</IsAdmin><Next><Name>child</Name><IsAdmin>true</IsAdmin></Next></recursiveHiddenNode>`, `{"echo":"root|false|false"}`},
 		{"method-embed-form", "/method-embed", fiber.MIMEApplicationForm, "account.name=alice&account.IsAdmin=true", `{"echo":"alice|false"}`},
 		{"custom-xml", "/custom-xml", fiber.MIMEApplicationXML, `<nestedCustomXMLRequest><Account><Legacy>alice</Legacy><IsAdmin>true</IsAdmin></Account></nestedCustomXMLRequest>`, `{"echo":"alice|false"}`},
+		{"custom-cbor", "/custom-cbor", fiber.MIMEApplicationCBOR, `{"account":{"legacy":"alice","is_admin":true}}`, `{"echo":"alice|false"}`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
