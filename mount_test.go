@@ -1681,3 +1681,60 @@ func Test_Group_Mount_SelfPanics(t *testing.T) {
 		app.Group("/api").Use("/sub", app)
 	})
 }
+
+func Test_Mount_CyclePanicsAtStart(t *testing.T) {
+	t.Parallel()
+	const msg = "fiber: an app cannot be mounted inside an app it mounts"
+
+	t.Run("two apps", func(t *testing.T) {
+		t.Parallel()
+		a, b := New(), New()
+		a.Use("/b", b)
+		b.Use("/a", a)
+		require.PanicsWithValue(t, msg, a.startupProcess)
+	})
+
+	t.Run("through groups", func(t *testing.T) {
+		t.Parallel()
+		a, b := New(), New()
+		a.Group("/x").Use("/b", b)
+		b.Group("/y").Use("/a", a)
+		require.PanicsWithValue(t, msg, a.startupProcess)
+	})
+
+	t.Run("closed by a mount the lists do not show yet", func(t *testing.T) {
+		t.Parallel()
+		a, b, c := New(), New(), New()
+		b.Use("/c", c)
+		c.Use("/a", a)
+		a.Use("/b", b)
+		require.PanicsWithValue(t, msg, a.startupProcess)
+	})
+
+	t.Run("below the app that starts", func(t *testing.T) {
+		t.Parallel()
+		root, a, b := New(), New(), New()
+		a.Use("/b", b)
+		b.Use("/a", a)
+		root.Use("/a", a)
+		require.PanicsWithValue(t, msg, root.startupProcess)
+	})
+}
+
+func Test_Mount_SharedAppStarts(t *testing.T) {
+	t.Parallel()
+	shared := New()
+	shared.Get("/ping", testEmptyHandler)
+	left, right := New(), New()
+	left.Use("/shared", shared)
+	right.Use("/shared", shared)
+
+	app := New()
+	app.Use("/left", left)
+	app.Use("/right", right)
+	app.Use("/again", left)
+
+	for _, path := range []string{"/left/shared/ping", "/right/shared/ping", "/again/shared/ping"} {
+		apptest.Expect(t, app, path, StatusOK)
+	}
+}

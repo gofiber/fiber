@@ -2195,7 +2195,7 @@ func Test_Domain_UseMountViewsRankedAgainstPlain(t *testing.T) {
 // Test_Domain_UseMountNestedCycle verifies that cloning a sub-app whose mount
 // graph contains a cycle terminates, and stops at the point the cycle closes.
 // It drives the clone directly: such an app cannot be served, because the
-// parent's startup loops in appendSubAppLists, independently of domain routing.
+// parent's startup panics on the cycle, independently of domain routing.
 func Test_Domain_UseMountNestedCycle(t *testing.T) {
 	t.Parallel()
 	first := New()

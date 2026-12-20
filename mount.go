@@ -803,7 +803,7 @@ func (app *App) collectSubApps() {
 		return
 	}
 
-	app.appendSubAppLists(app.mountFields.appList)
+	app.appendSubAppLists(app.mountFields.appList, "", []*App{app})
 	// The keys are generated here from now on, not by the first Render, which only
 	// generates them for an app nothing was mounted on.
 	app.mountFields.appListKeysOnce.Do(func() {})
@@ -822,18 +822,16 @@ func (app *App) generateAppListKeys() {
 	app.mountFields.appListKeys = keys
 }
 
-// appendSubAppLists supports nested for sub apps
-func (app *App) appendSubAppLists(appList map[string]*App, parent ...string) {
-	// Optimize: Cache parent prefix
-	parentPrefix := ""
-	if len(parent) > 0 {
-		parentPrefix = parent[0]
-	}
-
+// appendSubAppLists supports nested for sub apps. chain holds the apps whose lists led
+// here: one listed again is mounted inside itself, and its routes could never be expanded.
+func (app *App) appendSubAppLists(appList map[string]*App, parentPrefix string, chain []*App) {
 	for prefix, subApp := range appList {
 		// skip real app
 		if prefix == "" {
 			continue
+		}
+		if slices.Contains(chain, subApp) {
+			panic("fiber: an app cannot be mounted inside an app it mounts")
 		}
 
 		if parentPrefix != "" {
@@ -851,7 +849,7 @@ func (app *App) appendSubAppLists(appList map[string]*App, parent ...string) {
 
 		// The first element of appList is always the app itself. If there are no other sub apps, we should skip appending nested apps.
 		if subApp.hasMountedApps() {
-			app.appendSubAppLists(subApp.mountFields.appList, prefix)
+			app.appendSubAppLists(subApp.mountFields.appList, prefix, append(slices.Clip(chain), subApp))
 		}
 	}
 }
