@@ -2308,6 +2308,8 @@ Custom limiter algorithms should now implement the updated `limiter.Handler` int
 
 `limiter.AtomicFixedWindow` counts exactly across instances that share a storage. It counts each hit with one atomic increment of a storage that implements the new optional `fiber.IncrementStorage` interface, and is `FixedWindow` otherwise. The other strategies serialize a key within one limiter only, so several instances sharing a storage can admit up to about `Max` each.
 
+Limiter logs a warning, once per limiter, the first time its default key is not one IP address. That happens when `c.IP()` is the raw `ProxyHeader`: with `TrustProxy` and `ProxyHeader` set and `EnableIPValidation` off, behind a proxy that appends to `X-Forwarded-For`, a client gets a new bucket with every value it sends. The new `RequireClientIP` option (default `false`) refuses such a request with `limiter.ErrNoClientIP`, `403 Forbidden` by the default `ErrorHandler`, and does not count it. See the limiter's [reverse proxy note](./middleware/limiter.md#examples).
+
 Limiter now redacts request keys in error paths by default. A new `DisableValueRedaction` boolean (default `false`) lets you reveal the limiter key, as the storage sees it, if diagnostics require it.
 
 A custom `Storage` keeps an entry under `limiter:` followed by the key the `KeyGenerator` returned, so a key a client controls cannot reach an entry another middleware keeps in the same storage. Building that key copies it, one allocation per request: the key can point into request memory that fasthttp reuses, and the storage may keep it. The built-in store copies the keys it keeps, so nothing changes there. Counters stored by an earlier version are not read after the upgrade, so every window starts over once.

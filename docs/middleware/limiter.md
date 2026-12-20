@@ -83,6 +83,8 @@ app.Use(limiter.New(limiter.Config{
 :::caution
 The default `KeyGenerator` keys requests by `c.IP()`. Behind a reverse proxy, `c.IP()` only identifies a client if you configure `TrustProxy`, `TrustProxyConfig` and `ProxyHeader`, plus `EnableIPValidation` when the header is a chain your proxy appends to, such as `X-Forwarded-For`. Without them it is either the proxy's address, so every client shares one bucket, or the raw forwarded header, which a client can vary on every request to get a fresh bucket unless your proxy overwrites it with a single address. See the [reverse proxy guide](../guide/reverse-proxy.md#getting-the-real-client-ip-address).
 
+The first time the default key is not one IP address, the limiter logs a warning that says so, once per limiter and without the key. Set `RequireClientIP` to refuse such requests: each one gets `limiter.ErrNoClientIP`, which the app's `ErrorHandler` answers with `403 Forbidden` by default, and is not counted. That also refuses a request from a trusted proxy that sent no `ProxyHeader` while `EnableIPValidation` is off, since its `c.IP()` is empty. A header your proxy overwrites with a single address passes. A key from your own `KeyGenerator` is never checked.
+
 Limiter bounds its keys itself (see `KeyGenerator` below). For keys you build from client values for another store, see [Storage keys derived from client values](../guide/reverse-proxy.md#storage-keys-derived-from-client-values).
 :::
 
@@ -212,6 +214,7 @@ A request that is sent no final response, because the handler ends it with `c.Dr
 | Max                    | `int`                     | Maximum number of recent connections within `Expiration` seconds before sending a 429 response. A value of `0` or less selects the default. | 5                                        |
 | MaxFunc                | `func(fiber.Ctx) int`     | Function that calculates the maximum number of recent connections within `Expiration` seconds before sending a 429 response. Returning `0` skips the limiter for that request; a negative value rejects every request. | A function that returns `cfg.Max`    |
 | KeyGenerator           | `func(fiber.Ctx) string` | Function to generate custom keys; uses `c.IP()` by default. A key longer than 192 bytes, or starting with `sha256:`, is replaced by its SHA-256 digest (`sha256:<hex>`) before it reaches the storage, so oversized keys are still limited per client. | A function using `c.IP()` as the default   |
+| RequireClientIP        | `bool`                    | Refuses a request whose default key, `c.IP()`, is not one IP address, such as a raw `X-Forwarded-For` chain, with `limiter.ErrNoClientIP` (`403 Forbidden` by default) and without counting it. A key from a custom `KeyGenerator` is not checked. | false                                    |
 | Expiration             | `time.Duration`           | Duration to keep request records in memory, which is also the length of the window. It is counted in whole seconds: a positive value below one second is floored to one second, and zero or a negative value selects the default. | 1 * time.Minute                          |
 | ExpirationFunc         | `func(fiber.Ctx) time.Duration` | Function that calculates the expiration duration dynamically. Positive values below one second are floored to one second; non-positive values fall back to `Expiration`. Requests that share a key share a window, which keeps the length given by the request that opened it. | A function that returns `cfg.Expiration` |
 | LimitReached           | `fiber.Handler`           | Called when a request exceeds the limit, with the response status already set to `429`. A handler that only writes a body, such as `c.SendFile`, keeps it; one that sets a status or returns a `*fiber.Error` replaces it. | A function sending a 429 response          |
@@ -244,6 +247,7 @@ var ConfigDefault = Config{
     SkipSuccessfulRequests: false,
     DisableHeaders:        false,
     DisableValueRedaction: false,
+    RequireClientIP:       false,
     LimiterMiddleware: FixedWindow{},
 }
 ```
