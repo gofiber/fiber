@@ -90,7 +90,7 @@ app.All("/mcp", srv.Handler()) // after the middleware, which runs first
 
 The `fiber.Ctx` a tool receives is a context of the call's own. It holds what the request that carried the call held when it reached the MCP handler: its method, path, headers, IP and Locals, and `c.Context()` answers with the values of that request's context. It is a copy because the SDK may stream its response while a call still runs, such as when a long call gets the keep-alive comments of its stream: the handler then returns, and the middleware in front of it go on with the request's own context while the tool reads its copy.
 
-What a tool writes to `c` reaches no response, the route's params are not set, and a value a Local holds is the request's own, which the middleware that stored it may change or release once the response streams. `c` is valid only until the tool returns: do not keep it.
+What a tool writes to `c` reaches no response, the route's params are not set, and a value a Local holds is the request's own, which the middleware that stored it may change or release once the response streams. A value a tool stores in a Local is closed when the tool returns if it is an `io.Closer`, as one of a request is when the request ends. `c` is valid only until the tool returns: do not keep it.
 
 The first parameter of a tool is the context of the call. On a server with sessions, the SDK cancels it when the client cancels the call, so a long tool returns from it rather than running on:
 

@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -716,4 +717,58 @@ func Test_KeepAliveWriter_CountsFromLastWrite(t *testing.T) {
 	require.Equal(t, ":\n\n", writes[event+1])
 	require.GreaterOrEqual(t, times[0].Sub(started), interval, "the first comment came before the stream was idle for the interval")
 	require.GreaterOrEqual(t, times[event+1].Sub(times[event]), interval, "the SDK's write did not put the next comment off")
+}
+
+// localCloser is a Local that records that it was closed.
+type localCloser struct{ closed atomic.Bool }
+
+func (c *localCloser) Close() error {
+	c.closed.Store(true)
+	return nil
+}
+
+// closerSet is a Local that closes, of a type whose values cannot be compared.
+type closerSet map[string]*localCloser
+
+func (s closerSet) Close() error { return s["closed"].Close() }
+
+// Test_Tool_CallCtx_LocalsClose closes, when a call returns, the Locals the tool stored on its context, as fasthttp
+// closes those of a request: one under a key of its own and one in place of a Local the request lent the call. The
+// Locals the request lent are the request's to close, so a call leaves those it did not replace open.
+func Test_Tool_CallCtx_LocalsClose(t *testing.T) {
+	t.Parallel()
+	lent := map[string]*localCloser{"kept": {}, "set": {}, "replaced": {}}
+	owned := map[string]*localCloser{"replaced": {}, "plain": {}, "new": {}}
+	closed := make(chan map[string]bool, 1)
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		c.Locals("kept", lent["kept"])
+		c.Locals("set", closerSet{"closed": lent["set"]})
+		c.Locals("replaced", lent["replaced"])
+		c.Locals("plain", "text")
+		err := c.Next()
+		// The call returned and the request has not ended yet, which closes what it lent.
+		state := map[string]bool{}
+		for name, closer := range lent {
+			state["lent "+name] = closer.closed.Load()
+		}
+		for name, closer := range owned {
+			state["owned "+name] = closer.closed.Load()
+		}
+		closed <- state
+		return err
+	})
+	srv := New(Config{Stateless: true, JSONResponse: true})
+	Tool(srv, "store", "", func(_ context.Context, c fiber.Ctx, _ struct{}) (struct{}, error) {
+		for name, closer := range owned {
+			c.Locals(name, closer)
+		}
+		return struct{}{}, nil
+	})
+	app.Use(srv.Handler())
+	apptest.Expect(t, app, callRequest("/", "store"), fiber.StatusOK)
+	require.Equal(t, map[string]bool{
+		"lent kept": false, "lent set": false, "lent replaced": false,
+		"owned replaced": true, "owned plain": true, "owned new": true,
+	}, apptest.Recv(t, closed, time.Second, "the middleware did not report"))
 }

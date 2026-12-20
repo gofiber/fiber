@@ -64,8 +64,10 @@ type ctxKey struct{}
 // reads the Locals and the headers an earlier middleware set, but it is not the
 // request's: what a tool writes to it reaches no response, the route's params are
 // not set, and a value a Local holds is the request's own, which the middleware
-// that stored it may change or release once the response streams. c is valid
-// only until the tool returns: do not keep it.
+// that stored it may change or release once the response streams. A value a tool
+// stores in a Local is closed when the tool returns if it is an io.Closer, as one
+// of a request is when the request ends. c is valid only until the tool returns:
+// do not keep it.
 //
 // An error is returned to the client as a failed tool result, as is a panic, which
 // is logged with its stack; the status of the response stays 200.
@@ -415,13 +417,30 @@ func (e *requestEntry) release(c fiber.CustomCtx, cc *callCtx) {
 	if cc.fctx.Hijacked() {
 		return // the connection is no one's to hand on
 	}
-	// The values copied are the request's, which it closes as it ends: the reset closes those the call stored.
-	e.locals.VisitLocals(func(key, _ any) { cc.fctx.RemoveUserValue(key) })
+	// The reset closes the values that close, as fasthttp's server does as a request ends. Those the request lent the
+	// call are the request's to close, so they are taken off first; one the tool stored in their place is the call's.
+	e.locals.VisitLocals(func(key, value any) {
+		if _, closes := value.(io.Closer); closes && isLent(cc.fctx.UserValue(key), value) {
+			cc.fctx.RemoveUserValue(key)
+		}
+	})
 	cc.fctx.Request.Reset()
 	cc.fctx.Response.Reset()
 	cc.conn = callConn{}
 	cc.tls = tlsCallConn{}
 	callCtxPool.Put(cc)
+}
+
+// isLent reports whether current, the value of a Local as a call left it, is still lent, the one the request lent the
+// call. Comparing two values panics only when both are of one type that cannot be compared, such as a map: such a
+// value counts as the one lent, which the call must not close.
+func isLent(current, lent any) (same bool) { //nolint:nonamedreturns // the recover sets it
+	defer func() {
+		if recover() != nil {
+			same = true
+		}
+	}()
+	return current == lent
 }
 
 // addrOf returns the address s names, as a request's RemoteAddr does: an IP and a port. Any other, such as that of a
