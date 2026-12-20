@@ -335,3 +335,8 @@ func (c *Context) VisitLocals(visit func(key, value any)) {
 		visit(c.locals[i].key, c.locals[i].value)
 	}
 }
+
+// LocalAddr returns the address the request arrived at, which Value answers http.LocalAddrContextKey with.
+func (c *Context) LocalAddr() net.Addr {
+	return c.local
+}

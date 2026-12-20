@@ -4,19 +4,25 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/gofiber/fiber/v3/internal/loggertest"
+	"github.com/gofiber/fiber/v3/internal/tlstest"
 	"github.com/gofiber/fiber/v3/middleware/adaptor"
 	"github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -280,6 +286,16 @@ func callTool(b *testing.B, app *fiber.App) {
 	require.Contains(b, apptest.Body(b, resp), `"result"`)
 }
 
+// callRequest returns a request to target that calls the tool name without arguments. The benchmarks build their
+// own, without the allocation of this body.
+func callRequest(target, name string) *http.Request {
+	body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"` + name + `","arguments":{}}}`
+	req := httptest.NewRequest(fiber.MethodPost, target, strings.NewReader(body))
+	req.Header.Set(fiber.HeaderContentType, fiber.MIMEApplicationJSON)
+	req.Header.Set(fiber.HeaderAccept, fiber.MIMEApplicationJSON+", "+fiber.MIMETextEventStream)
+	return req
+}
+
 // toolCallApp serves one tool on a stateless server that answers with JSON.
 func toolCallApp() *fiber.App {
 	server := New(Config{Stateless: true, JSONResponse: true})
@@ -488,4 +504,216 @@ func Test_Handler_SessionUser(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, fiber.StatusForbidden, resp.StatusCode)
 	require.NoError(t, resp.Body.Close())
+}
+
+// connOut is what a tool read of the connection of its call's context.
+type connOut struct {
+	Remote string `json:"remote"`
+	Local  string `json:"local"`
+	Scheme string `json:"scheme"`
+	Conn   string `json:"conn"`
+	TLS    uint16 `json:"tls"`
+}
+
+// Test_Tool_CallCtx_Connection gives the context of a call the connection of the request that carried it, as far as a
+// tool can tell: the client's address, the address the request arrived at and the state of its TLS connection. The
+// connection itself carries no bytes, so what a tool reads of it is the end and what it writes to it is lost, where
+// the request's would break the response, and what a tool logs through the context goes to the logger of the app's
+// server, as for the request. The request comes over TLS on a TCP listener, which has such addresses.
+func Test_Tool_CallCtx_Connection(t *testing.T) {
+	t.Parallel()
+	srv := New(Config{Stateless: true, JSONResponse: true})
+	Tool(srv, "conn", "", func(_ context.Context, c fiber.Ctx, _ struct{}) (connOut, error) {
+		fctx := c.RequestCtx()
+		out := connOut{Remote: net.JoinHostPort(c.IP(), c.Port()), Local: fctx.LocalAddr().String(), Scheme: c.Scheme()}
+		if state := fctx.TLSConnectionState(); state != nil {
+			out.TLS = state.Version
+		}
+		conn := fctx.Conn()
+		read, readErr := conn.Read(make([]byte, 1))
+		written, writeErr := conn.Write([]byte("lost"))
+		var handshakeErr error
+		if tc, ok := conn.(interface{ Handshake() error }); ok {
+			handshakeErr = tc.Handshake()
+		}
+		fctx.Logger().Printf("discarded: %d", read)
+		out.Conn = fmt.Sprint(read, readErr, written, writeErr, handshakeErr,
+			conn.SetDeadline(time.Now()), conn.SetReadDeadline(time.Now()), conn.SetWriteDeadline(time.Now()), c.Drop())
+		return out, nil
+	})
+	var (
+		mu     sync.Mutex
+		dialed []string // the local addresses of the client's connections
+		logged []string // what the server's logger was given
+	)
+	app := fiber.New()
+	app.Use(srv.Handler())
+	app.Server().Logger = loggertest.PrintfFunc(func(format string, args ...any) {
+		mu.Lock()
+		defer mu.Unlock()
+		logged = append(logged, fmt.Sprintf(format, args...))
+	})
+
+	serverTLS, clientTLS, err := tlstest.GetTLSConfigs()
+	require.NoError(t, err)
+	ln, err := net.Listen(fiber.NetworkTCP4, "127.0.0.1:0")
+	require.NoError(t, err)
+	served := make(chan error, 1)
+	go func() {
+		served <- app.Listener(tls.NewListener(ln, serverTLS), fiber.ListenConfig{DisableStartupMessage: true})
+	}()
+	client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{
+		TLSClientConfig: clientTLS,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			conn, dialErr := (&net.Dialer{}).DialContext(ctx, network, addr)
+			if dialErr == nil {
+				mu.Lock()
+				dialed = append(dialed, conn.LocalAddr().String())
+				mu.Unlock()
+			}
+			return conn, dialErr //nolint:wrapcheck // the dialer's own
+		},
+	}}
+	t.Cleanup(func() {
+		client.CloseIdleConnections()
+		require.NoError(t, app.Shutdown())
+		require.NoError(t, apptest.Recv(t, served, 5*time.Second, "the server did not stop"))
+	})
+
+	req := callRequest("https://"+ln.Addr().String()+"/", "conn")
+	req.RequestURI = "" // a client's request has none
+	resp, err := client.Do(req)
+	require.NoError(t, err)
+	require.Equal(t, fiber.StatusOK, resp.StatusCode)
+	require.NotNil(t, resp.TLS)
+	var answer struct {
+		Result struct {
+			StructuredContent connOut `json:"structuredContent"` //nolint:tagliatelle // the protocol's name
+		} `json:"result"`
+	}
+	require.NoError(t, json.Unmarshal(apptest.BodyBytes(t, resp), &answer))
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, dialed, 1)
+	require.Contains(t, strings.Join(logged, "\n"), "discarded: 0")
+	require.Equal(t, connOut{
+		Remote: dialed[0],
+		Local:  ln.Addr().String(),
+		Scheme: "https",
+		Conn:   "0 EOF 4 <nil> <nil> <nil> <nil> <nil> <nil>",
+		TLS:    resp.TLS.Version,
+	}, answer.Result.StructuredContent)
+}
+
+// Test_Tool_CallCtx_Hijack does not hand a later call what a call's context was built on once a tool hijacked it: a
+// hijack stays on a RequestCtx through its reset.
+func Test_Tool_CallCtx_Hijack(t *testing.T) {
+	t.Parallel()
+	srv := New(Config{Stateless: true, JSONResponse: true})
+	Tool(srv, "hijack", "", func(_ context.Context, c fiber.Ctx, _ struct{}) (struct{}, error) {
+		c.RequestCtx().Hijack(func(net.Conn) {})
+		return struct{}{}, nil
+	})
+	Tool(srv, "probe", "", func(_ context.Context, c fiber.Ctx, _ struct{}) (greetOut, error) {
+		return greetOut{Greeting: "hijacked=" + strconv.FormatBool(c.RequestCtx().Hijacked())}, nil
+	})
+	app := fiber.New()
+	app.Use(srv.Handler())
+	for range 20 {
+		apptest.Expect(t, app, callRequest("/", "hijack"), fiber.StatusOK)
+		require.Contains(t, apptest.Body(t, apptest.Expect(t, app, callRequest("/", "probe"), fiber.StatusOK)), "hijacked=false")
+	}
+}
+
+// Test_SteadyContext keeps answering with the deadline and the Done of the context it was made of, read once, and
+// reports its end as a cancellation.
+func Test_SteadyContext(t *testing.T) {
+	t.Parallel()
+	deadline := time.Now().Add(time.Hour)
+	type key struct{}
+	parent, cancel := context.WithDeadline(context.WithValue(context.Background(), key{}, "value"), deadline)
+	defer cancel()
+	ctx := newSteadyContext(parent)
+	got, ok := ctx.Deadline()
+	require.True(t, ok)
+	require.Equal(t, deadline, got)
+	require.Equal(t, "value", ctx.Value(key{}))
+	require.NoError(t, ctx.Err())
+	cancel()
+	apptest.Recv(t, ctx.Done(), time.Second, "Done did not close with the context it was made of")
+	require.Equal(t, context.Canceled, ctx.Err())
+
+	_, ok = newSteadyContext(context.Background()).Deadline()
+	require.False(t, ok)
+}
+
+// streamWriter is the writer of a stream: it records each write with its time, and fails every write once failing.
+type streamWriter struct {
+	header  http.Header
+	writes  []string
+	times   []time.Time
+	mu      sync.Mutex
+	failing bool
+}
+
+func (w *streamWriter) Header() http.Header { return w.header }
+func (*streamWriter) WriteHeader(int)       {}
+func (*streamWriter) Flush()                {}
+
+func (w *streamWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.failing {
+		return 0, io.ErrClosedPipe
+	}
+	w.writes, w.times = append(w.writes, string(p)), append(w.times, time.Now())
+	return len(p), nil
+}
+
+// written returns the writes so far and their times.
+func (w *streamWriter) written() ([]string, []time.Time) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return append([]string(nil), w.writes...), append([]time.Time(nil), w.times...)
+}
+
+// Test_KeepAliveWriter_WriteFails cancels the stream's context when a write of the SDK's fails, as the client is gone.
+func Test_KeepAliveWriter_WriteFails(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	w := newKeepAliveWriter(&streamWriter{failing: true}, time.Hour, cancel)
+	defer w.finish()
+	_, err := w.Write([]byte("event"))
+	require.ErrorIs(t, err, io.ErrClosedPipe)
+	require.ErrorIs(t, ctx.Err(), context.Canceled)
+}
+
+// Test_KeepAliveWriter_CountsFromLastWrite writes its comment once the stream carried nothing for the interval,
+// counted from the last write, the SDK's or its own: a write of the SDK's puts the next comment off.
+func Test_KeepAliveWriter_CountsFromLastWrite(t *testing.T) {
+	t.Parallel()
+	const interval = 100 * time.Millisecond
+	stream := &streamWriter{}
+	w := newKeepAliveWriter(stream, interval, func() {})
+	defer w.finish()
+	started := time.Now()
+	w.Flush() // starts the comments
+	require.Eventually(t, func() bool {
+		writes, _ := stream.written()
+		return len(writes) > 0
+	}, 5*time.Second, time.Millisecond, "an idle stream got no comment")
+	// Right after a comment, so that the next one is due before the stream was idle again for the interval.
+	_, err := w.Write([]byte("event"))
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		writes, _ := stream.written()
+		return writes[len(writes)-1] != "event"
+	}, 5*time.Second, time.Millisecond, "the stream got no comment after the SDK's write")
+
+	writes, times := stream.written()
+	event := slices.Index(writes, "event")
+	require.Equal(t, ":\n\n", writes[event+1])
+	require.GreaterOrEqual(t, times[0].Sub(started), interval, "the first comment came before the stream was idle for the interval")
+	require.GreaterOrEqual(t, times[event+1].Sub(times[event]), interval, "the SDK's write did not put the next comment off")
 }

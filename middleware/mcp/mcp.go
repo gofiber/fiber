@@ -92,8 +92,8 @@ type requestIndex struct {
 // number of those calls the SDK is running. A requestEntry is never copied after its first use.
 type requestEntry struct {
 	ctx    context.Context      //nolint:containedctx // the context the SDK's handler was given, for c.Context() of a call
-	req    *http.Request        // the request: its method, target, header, host and addresses
-	locals *requesthold.Context // the Locals the request had when it reached the handler; nil when none were handed over
+	req    *http.Request        // the request: its method, target, header, host and remote address
+	locals *requesthold.Context // the Locals the request had when it reached the handler, and the address it arrived at
 	app    *fiber.App           // the app the request ran on, whose context a call is given
 	calls  sync.WaitGroup
 }
@@ -157,11 +157,10 @@ func New(config ...Config) *Server {
 		var ctx context.Context = newSteadyContext(r.Context())
 		switch r.Method {
 		case http.MethodPost: // the only requests that carry tool calls
-			if app, ok := r.Context().Value(ctxKey{}).(*fiber.App); ok {
-				locals, isHeld := r.Context().(*requesthold.Context)
-				if !isHeld {
-					locals = nil
-				}
+			// The handler below leaves the app, and the adaptor hands the request over with the Locals.
+			app, hasApp := r.Context().Value(ctxKey{}).(*fiber.App)
+			locals, hasLocals := r.Context().(*requesthold.Context)
+			if hasApp && hasLocals {
 				e := &requestEntry{ctx: ctx, req: r, locals: locals, app: app}
 				s.requests.begin(r.Header, e)
 				defer s.requests.end(r.Header, e)
@@ -277,24 +276,22 @@ func (w *keepAliveWriter) keepAlive() {
 		case <-timer.C:
 		}
 		w.mu.Lock()
-		if wait := w.interval - time.Since(w.last); wait > 0 {
-			w.mu.Unlock()
-			timer.Reset(wait)
-			continue
-		}
-		_, err := io.WriteString(w.ResponseWriter, ":\n\n")
-		if err == nil {
+		wait := w.interval - time.Since(w.last)
+		if wait <= 0 {
+			if _, err := io.WriteString(w.ResponseWriter, ":\n\n"); err != nil {
+				w.mu.Unlock()
+				w.cancel()
+				return
+			}
 			if flusher, ok := w.ResponseWriter.(http.Flusher); ok {
 				flusher.Flush()
 			}
 			w.last = time.Now()
+			wait = w.interval
 		}
+		// Before a later write can move last, so that the timer never runs past the interval after one.
+		timer.Reset(wait)
 		w.mu.Unlock()
-		if err != nil {
-			w.cancel()
-			return
-		}
-		timer.Reset(w.interval)
 	}
 }
 
@@ -367,7 +364,8 @@ type callCtx struct {
 	fctx fasthttp.RequestCtx
 }
 
-var callCtxPool = sync.Pool{New: func() any { return new(callCtx) }}
+// callCtxPool holds the callCtx of calls that returned. It has no New: acquire makes one when it is empty.
+var callCtxPool sync.Pool
 
 // acquire returns the Fiber context of a call the SDK runs on e's request, which release gives back. It is a context
 // of the call's own, built on a copy of the method, the target, the header, the addresses and the Locals the request
@@ -380,14 +378,15 @@ func (e *requestEntry) acquire() (fiber.CustomCtx, *callCtx) {
 		cc = new(callCtx)
 	}
 	r := e.req
-	cc.conn.remote, cc.conn.local = addrOf(r.RemoteAddr), localAddrOf(e.ctx)
+	cc.conn.remote, cc.conn.local = addrOf(r.RemoteAddr), e.locals.LocalAddr()
 	var conn net.Conn = &cc.conn
 	if r.TLS != nil {
 		cc.tls.callConn, cc.tls.state = cc.conn, r.TLS
 		conn = &cc.tls
 	}
 	fctx := &cc.fctx
-	fctx.Init2(conn, discardLogger{}, true)
+	// What a tool logs through the context goes where the request's does: to the logger of the app's server.
+	fctx.Init2(conn, e.app.Server().Logger, true)
 	req := &fctx.Request
 	req.Header.SetMethod(r.Method)
 	req.SetRequestURI(r.RequestURI)
@@ -398,15 +397,13 @@ func (e *requestEntry) acquire() (fiber.CustomCtx, *callCtx) {
 			req.Header.Add(key, value)
 		}
 	}
-	if e.locals != nil {
-		e.locals.VisitLocals(func(key, value any) {
-			switch key.(type) {
-			case ctxKey, requesthold.UserContextKey: // the app, for the SDK's handler, and c.Context(), set below
-			default:
-				fctx.SetUserValue(key, value)
-			}
-		})
-	}
+	e.locals.VisitLocals(func(key, value any) {
+		switch key.(type) {
+		case ctxKey, requesthold.UserContextKey: // the app, for the SDK's handler, and c.Context(), set below
+		default:
+			fctx.SetUserValue(key, value)
+		}
+	})
 	c := e.app.AcquireCtx(fctx)
 	c.SetContext(e.ctx)
 	return c, cc
@@ -419,9 +416,7 @@ func (e *requestEntry) release(c fiber.CustomCtx, cc *callCtx) {
 		return // the connection is no one's to hand on
 	}
 	// The values copied are the request's, which it closes as it ends: the reset closes those the call stored.
-	if e.locals != nil {
-		e.locals.VisitLocals(func(key, _ any) { cc.fctx.RemoveUserValue(key) })
-	}
+	e.locals.VisitLocals(func(key, _ any) { cc.fctx.RemoveUserValue(key) })
 	cc.fctx.Request.Reset()
 	cc.fctx.Response.Reset()
 	cc.conn = callConn{}
@@ -439,17 +434,9 @@ func addrOf(s string) net.Addr {
 	return net.TCPAddrFromAddrPort(ap)
 }
 
-// localAddrOf returns the address the request of ctx arrived at, which the adaptor's request context answers with.
-func localAddrOf(ctx context.Context) net.Addr {
-	if addr, ok := ctx.Value(http.LocalAddrContextKey).(net.Addr); ok {
-		return addr
-	}
-	return nil
-}
-
 // callConn is the connection a call's RequestCtx reports: the addresses of the request's. It carries no bytes.
 type callConn struct {
-	remote, local net.Addr // nil when unknown, which fasthttp reports as 0.0.0.0
+	remote, local net.Addr // a nil remote is one addrOf could not read, which fasthttp reports as 0.0.0.0
 }
 
 func (*callConn) Read([]byte) (int, error)         { return 0, io.EOF }
@@ -472,11 +459,6 @@ func (c *tlsCallConn) ConnectionState() tls.ConnectionState { return *c.state }
 
 // Handshake does nothing: the connection of the request made it.
 func (*tlsCallConn) Handshake() error { return nil }
-
-// discardLogger is the logger of a call's RequestCtx, which serves no connection to log the errors of.
-type discardLogger struct{}
-
-func (discardLogger) Printf(string, ...any) {}
 
 // Handler serves the server's Streamable HTTP endpoint on every request that
 // reaches it. Register it on the routes of the endpoint, with Use for all paths.
