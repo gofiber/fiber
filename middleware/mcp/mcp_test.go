@@ -719,6 +719,37 @@ func Test_FromContext(t *testing.T) {
 	}
 }
 
+// Test_New_SharedServer serves one SDK server on two mounts, each with a server of its own, and gives a handler
+// the request of the mount its call came to, in a session and without one.
+func Test_New_SharedServer(t *testing.T) {
+	t.Parallel()
+	shared := mcp.NewServer(&mcp.Implementation{Name: "shared", Version: "1.0.0"}, nil)
+	mcp.AddTool(shared, &mcp.Tool{Name: "path"}, func(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, greetOut, error) {
+		c, ok := FromContext(ctx)
+		if !ok {
+			return nil, greetOut{}, ErrNoContext
+		}
+		return nil, greetOut{Greeting: c.Path()}, nil
+	})
+	app := fiber.New()
+	for _, path := range []string{"/one", "/two"} {
+		app.All(path, New(Config{Server: shared, Transport: mcp.StreamableHTTPOptions{JSONResponse: true}}).Handler())
+	}
+	_, client := serve(t, app)
+	for _, path := range []string{"/one", "/two", "/one"} {
+		for _, version := range []string{oldProtocol, ""} {
+			transport := &mcp.StreamableClientTransport{Endpoint: "http://mcp.test" + path, HTTPClient: client, DisableStandaloneSSE: true}
+			options := &mcp.ClientSessionOptions{ProtocolVersion: version}
+			session, err := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1.0.0"}, nil).Connect(context.Background(), transport, options)
+			require.NoError(t, err)
+			result, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: "path"})
+			require.NoError(t, err)
+			require.Equal(t, map[string]any{"greeting": path}, result.StructuredContent, "protocol %q", version)
+			require.NoError(t, session.Close())
+		}
+	}
+}
+
 // Test_FromContext_NoRequest has no Fiber context for a context that is not a call's, and answers with ErrNoContext
 // a resource and a prompt read over another transport connected through Server.MCP, which hands them no request.
 func Test_FromContext_NoRequest(t *testing.T) {
@@ -849,6 +880,135 @@ func Test_Handler_SessionUser(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, fiber.StatusForbidden, resp.StatusCode)
 	require.NoError(t, resp.Body.Close())
+}
+
+// Test_Handler_Origin refuses a request a browser sent for a page of another site, which names the site in its
+// Origin, unless the site is one of AllowedOrigins: a page a user of a browser visits must not drive a server the
+// browser reaches. A request with no Origin, as a client that is no browser sends it, is served.
+func Test_Handler_Origin(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		origin  string
+		host    string
+		allowed []string
+		status  int
+	}{
+		{name: "no origin", status: fiber.StatusOK},
+		{name: "same origin", origin: "http://example.com", status: fiber.StatusOK},
+		{name: "same host in another case", origin: "http://EXAMPLE.com", status: fiber.StatusOK},
+		{name: "same host over TLS a proxy ended", origin: "https://example.com", status: fiber.StatusOK},
+		{name: "same host with its default port", origin: "https://example.com:443", status: fiber.StatusOK},
+		{name: "same host and port", origin: "http://example.com:8080", host: "example.com:8080", status: fiber.StatusOK},
+		{name: "same host under a scheme with no usual port", origin: "ws://example.com", status: fiber.StatusOK},
+		{name: "another port", origin: "http://example.com:8080", status: fiber.StatusForbidden},
+		{name: "another site", origin: "https://evil.test", status: fiber.StatusForbidden},
+		{name: "a site that ends like the host", origin: "https://notexample.com", status: fiber.StatusForbidden},
+		{name: "an opaque origin", origin: "null", status: fiber.StatusForbidden},
+		{name: "no origin at all", origin: "example.com", status: fiber.StatusForbidden},
+		{name: "allowed", origin: "https://app.test", allowed: []string{"https://other.test", "https://app.test"}, status: fiber.StatusOK},
+		{name: "allowed in another case", origin: "HTTPS://APP.test", allowed: []string{"https://app.test/"}, status: fiber.StatusOK},
+		{name: "allowed under another scheme", origin: "http://app.test", allowed: []string{"https://app.test"}, status: fiber.StatusForbidden},
+		{name: "not the allowed one", origin: "https://evil.test", allowed: []string{"https://app.test"}, status: fiber.StatusForbidden},
+		{name: "any allowed", origin: "https://evil.test", allowed: []string{"*"}, status: fiber.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			srv := New(Config{AllowedOrigins: tc.allowed, Transport: mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true}})
+			Tool(srv, "ping", "", func(context.Context, fiber.Ctx, struct{}) (struct{}, error) { return struct{}{}, nil })
+			app := fiber.New()
+			app.Use(srv.Handler())
+			req := callRequest("/", "ping")
+			if tc.origin != "" {
+				req.Header.Set(fiber.HeaderOrigin, tc.origin)
+			}
+			if tc.host != "" {
+				req.Host = tc.host
+			}
+			apptest.Expect(t, app, req, tc.status)
+		})
+	}
+}
+
+func Test_New_AllowedOrigins_Invalid(t *testing.T) {
+	t.Parallel()
+	for _, origin := range []string{"", "app.test", "https://", "https://app.test/path", "https://app.test?q=1", "//app.test"} {
+		t.Run(origin, func(t *testing.T) {
+			t.Parallel()
+			require.Panics(t, func() { New(Config{AllowedOrigins: []string{origin}}) })
+		})
+	}
+}
+
+// Test_Handler_SessionOwner ties a session to the one SessionOwner names for the request that opened it, whatever
+// authenticates the requests: another's request in the session is refused, be it a call, the stream or the end of
+// the session, and the owner's is served.
+func Test_Handler_SessionOwner(t *testing.T) {
+	t.Parallel()
+	srv := New(Config{SessionOwner: func(c fiber.Ctx) string { return c.Get(fiber.HeaderAuthorization) }})
+	Tool(srv, "ping", "", func(context.Context, fiber.Ctx, struct{}) (struct{}, error) { return struct{}{}, nil })
+	app := fiber.New()
+	app.Use(srv.Handler())
+	_, client := serve(t, app)
+	alice := &http.Client{Transport: &bearer{base: client.Transport, token: "alice"}}
+	mallory := &http.Client{Transport: &bearer{base: client.Transport, token: "mallory"}}
+	transport := &mcp.StreamableClientTransport{Endpoint: endpoint, HTTPClient: alice, DisableStandaloneSSE: true}
+	options := &mcp.ClientSessionOptions{ProtocolVersion: oldProtocol}
+	session, err := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1.0.0"}, nil).Connect(context.Background(), transport, options)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = session.Close() }) //nolint:errcheck // the test ended the session, which the DELETE then finds gone
+	_, err = session.CallTool(context.Background(), &mcp.CallToolParams{Name: "ping"})
+	require.NoError(t, err)
+
+	send := func(client *http.Client, method string) int {
+		req, err := http.NewRequestWithContext(context.Background(), method, endpoint, strings.NewReader(`{"jsonrpc":"2.0","id":9,"method":"ping"}`))
+		require.NoError(t, err)
+		req.Header.Set(fiber.HeaderContentType, fiber.MIMEApplicationJSON)
+		req.Header.Set(fiber.HeaderAccept, fiber.MIMEApplicationJSON+", "+fiber.MIMETextEventStream)
+		req.Header.Set(sessionHeader, session.ID())
+		req.Header.Set(protocolHeader, oldProtocol)
+		resp, err := client.Do(req)
+		require.NoError(t, err)
+		require.NoError(t, resp.Body.Close())
+		return resp.StatusCode
+	}
+	for _, method := range []string{fiber.MethodPost, fiber.MethodGet, fiber.MethodDelete} {
+		require.Equal(t, fiber.StatusForbidden, send(mallory, method), method)
+	}
+	require.Equal(t, fiber.StatusOK, send(alice, fiber.MethodPost))
+
+	// A session that ended is no one's: the owner's DELETE takes it off the server's record.
+	require.Equal(t, fiber.StatusNoContent, send(alice, fiber.MethodDelete))
+	require.Empty(t, srv.owners.owner)
+	require.Equal(t, fiber.StatusNotFound, send(mallory, fiber.MethodPost))
+}
+
+// Test_Server_LiveSessions tells the sessions the SDK's server has from those it has no more.
+func Test_Server_LiveSessions(t *testing.T) {
+	t.Parallel()
+	srv := New()
+	app := fiber.New()
+	app.Use(srv.Handler())
+	_, client := serve(t, app)
+	session := connect(t, client, false)
+	live := srv.liveSessions()
+	require.True(t, live(session.ID()))
+	require.False(t, live("gone"))
+}
+
+// Test_SessionOwners_Sweep forgets the sessions the SDK's server no longer has once the record grew, so that those
+// that timed out or were closed by the server do not stay in it.
+func Test_SessionOwners_Sweep(t *testing.T) {
+	t.Parallel()
+	owners := &sessionOwners{owner: map[string]string{}}
+	for i := range ownersSweepAt + 1 {
+		owners.bind("gone-"+strconv.Itoa(i), "alice", func(string) bool { return false })
+	}
+	require.Len(t, owners.owner, 1, "the record kept sessions the server no longer has")
+	owners.bind("live", "bob", func(id string) bool { return id == "live" })
+	require.True(t, owners.owns("live", "bob"))
+	require.False(t, owners.owns("live", "alice"))
+	require.True(t, owners.owns("unknown", "anyone"), "a session the record does not have is the SDK's to refuse")
 }
 
 // connOut is what a tool read of the connection of its call's context.

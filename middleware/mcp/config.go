@@ -18,16 +18,14 @@ type Config struct {
 	// Optional. Default: a server named Name at Version, with no options
 	Server *gomcp.Server
 
-	// Name is the server's name, as an MCP client shows it. It is not used with
-	// a Server, which has a name of its own.
+	// SessionOwner names who a request is from, such as the user the middleware
+	// in front authenticated. A session then belongs to the one named for the
+	// request that opened it, and a request in the session from anyone else is
+	// refused with ErrSessionOwner. Without it, anyone who passes the
+	// authentication and holds the Mcp-Session-Id of a session can use it.
 	//
-	// Optional. Default: "fiber-mcp"
-	Name string
-
-	// Version is the server's version. It is not used with a Server.
-	//
-	// Optional. Default: fiber.Version
-	Version string
+	// Optional. Default: nil
+	SessionOwner func(c fiber.Ctx) string
 
 	// Transport holds the SDK's options of the Streamable HTTP transport, which
 	// are passed on as they are but for these:
@@ -65,6 +63,29 @@ type Config struct {
 	//
 	// Optional. Default: the SDK's defaults, but for SessionTimeout
 	Transport gomcp.StreamableHTTPOptions
+
+	// Name is the server's name, as an MCP client shows it. It is not used with
+	// a Server, which has a name of its own.
+	//
+	// Optional. Default: "fiber-mcp"
+	Name string
+
+	// Version is the server's version. It is not used with a Server.
+	//
+	// Optional. Default: fiber.Version
+	Version string
+
+	// AllowedOrigins are the origins, such as "https://app.example.com", whose
+	// pages may send requests to the server from a browser. A browser names the
+	// origin of the page a request is sent for in the Origin header: a request
+	// whose Origin is neither the host the request was sent to nor one of
+	// these is refused with ErrOriginNotAllowed, so that a page a user visits
+	// cannot drive a server the user's browser reaches. A request without an
+	// Origin, as a client that is no browser sends it, is served. "*" allows
+	// every origin. New panics on an origin that is not a scheme and a host.
+	//
+	// Optional. Default: none, which allows the host the request was sent to
+	AllowedOrigins []string
 }
 
 // ConfigDefault is the default Config.

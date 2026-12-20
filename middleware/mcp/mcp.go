@@ -17,6 +17,7 @@
 package mcp
 
 import (
+	"cmp"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -25,13 +26,17 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"reflect"
 	"runtime/debug"
+	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/gofiber/utils/v2"
 	gomcp "github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/valyala/fasthttp"
 
@@ -45,6 +50,14 @@ import (
 // no request of a Fiber app: over another transport connected through Server.MCP,
 // or after the request that carried the call was answered.
 var ErrNoContext = errors.New("mcp: the handler was not called for a request of a Fiber app")
+
+// ErrOriginNotAllowed is returned for a request whose Origin is not the host
+// the request was sent to and none of Config.AllowedOrigins.
+var ErrOriginNotAllowed = fiber.NewError(fiber.StatusForbidden, "mcp: the origin of the request is not allowed")
+
+// ErrSessionOwner is returned for a request in a session that Config.SessionOwner
+// names another owner for than for the request that opened the session.
+var ErrSessionOwner = fiber.NewError(fiber.StatusForbidden, "mcp: the session is another's")
 
 // errToolPanicked answers a call whose tool panicked. The panic itself is logged with its stack and not sent to the
 // client, as the response to a request whose net/http handler panicked tells no more than that.
@@ -107,8 +120,123 @@ type ToolHandler[In, Out any] func(ctx context.Context, c fiber.Ctx, in In) (Out
 type Server struct {
 	server   *gomcp.Server
 	handler  fiber.Handler
+	owners   *sessionOwners // nil without Config.SessionOwner
 	requests requestIndex
 	hook     sync.Once // adds receive to the SDK's server
+}
+
+// origins are the origins a request may name in its Origin header beside the host it was sent to.
+type origins struct {
+	allowed []string // each a scheme and a host, in lower case
+	all     bool
+}
+
+// newOrigins reads the origins of Config.AllowedOrigins, and panics on one that is no origin: a mistake in it
+// would refuse the pages it was meant to allow, or allow others.
+func newOrigins(list []string) origins {
+	var o origins
+	for _, origin := range list {
+		if origin == "*" {
+			o.all = true
+			continue
+		}
+		u, err := url.Parse(origin)
+		if err != nil || u.Scheme == "" || u.Host == "" || u.Opaque != "" || u.User != nil ||
+			(u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+			panic("mcp: AllowedOrigins holds " + strconv.Quote(origin) + `, which is no origin such as "https://app.example.com"`)
+		}
+		o.allowed = append(o.allowed, strings.ToLower(u.Scheme+"://"+u.Host))
+	}
+	return o
+}
+
+// allows reports whether the request on c may be served as far as its Origin goes: it has none, as a request no
+// browser sent, or it names the host the request was sent to, under whatever scheme, as a proxy in front may have
+// ended the TLS of a page the browser loaded over it, or it names one of the allowed origins.
+func (o origins) allows(c fiber.Ctx) bool {
+	origin := c.Get(fiber.HeaderOrigin)
+	if origin == "" || o.all {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return false // "null", the origin of a page that has none to name, among them
+	}
+	return sameHost(u, c.Host()) || slices.Contains(o.allowed, strings.ToLower(u.Scheme+"://"+u.Host))
+}
+
+// sameHost reports whether origin names host, the host and port a request was sent to. A port left out on either
+// side is the one of the origin's scheme.
+func sameHost(origin *url.URL, host string) bool {
+	sent := url.URL{Host: host}
+	usual := ""
+	switch strings.ToLower(origin.Scheme) {
+	case "http":
+		usual = "80"
+	case "https":
+		usual = "443"
+	default:
+	}
+	return utils.EqualFold(origin.Hostname(), sent.Hostname()) && cmp.Or(origin.Port(), usual) == cmp.Or(sent.Port(), usual)
+}
+
+// ownersSweepAt is the number of sessions sessionOwners records before it first looks for those that are gone.
+const ownersSweepAt = 64
+
+// sessionOwners records, for a server with Config.SessionOwner, who opened each session. A session the client
+// deleted is taken off as it is; one the server closed, as it does an idle one, is found gone when the record has
+// grown to twice what it held the last time it was looked through.
+type sessionOwners struct {
+	owner   map[string]string // by session ID
+	mu      sync.Mutex
+	sweepAt int
+}
+
+// bind records that the session id is owner's. live reports whether the server still has a session.
+func (o *sessionOwners) bind(id, owner string, live func(id string) bool) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if len(o.owner) >= max(o.sweepAt, ownersSweepAt) {
+		for known := range o.owner {
+			if !live(known) {
+				delete(o.owner, known)
+			}
+		}
+		o.sweepAt = 2 * len(o.owner)
+	}
+	o.owner[id] = owner
+}
+
+// owns reports whether owner may use the session id: it opened it, or the record has no such session, which is
+// then the SDK's to refuse.
+func (o *sessionOwners) owns(id, owner string) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	known, ok := o.owner[id]
+	return !ok || known == owner
+}
+
+// forget takes the session id, which ended, off the record.
+func (o *sessionOwners) forget(id string) {
+	o.mu.Lock()
+	delete(o.owner, id)
+	o.mu.Unlock()
+}
+
+// liveSessions returns a function that reports whether the SDK's server has a session, read of the server the
+// first time it is asked.
+func (s *Server) liveSessions() func(id string) bool {
+	var ids map[string]struct{}
+	return func(id string) bool {
+		if ids == nil {
+			ids = map[string]struct{}{}
+			for session := range s.server.Sessions() {
+				ids[session.ID()] = struct{}{}
+			}
+		}
+		_, ok := ids[id]
+		return ok
+	}
 }
 
 // requestIndex maps, for as long as a request of a session is answered, the name the middleware gave the request
@@ -268,11 +396,19 @@ func (s *Server) receive(next gomcp.MethodHandler) gomcp.MethodHandler {
 // is none for a context that is not a handler's, or of a message that came with no request of a Fiber app, as over
 // another transport connected through Server.MCP.
 func FromContext(ctx context.Context) (fiber.Ctx, bool) {
+	_, c, ok := callOf(ctx)
+	return c, ok
+}
+
+// callOf returns the call ctx holds and its Fiber context, if ctx is that of a message that came with a request of a
+// Fiber app and is being handled.
+func callOf(ctx context.Context) (*call, fiber.Ctx, bool) {
 	k, ok := ctx.Value(callKey{}).(*call)
 	if !ok {
-		return nil, false
+		return nil, nil, false
 	}
-	return k.ctx()
+	c, ok := k.ctx()
+	return k, c, ok
 }
 
 // isStateless reports whether a request with the method that says it is of the protocol version is served without
@@ -290,6 +426,10 @@ func New(config ...Config) *Server {
 		server = gomcp.NewServer(&gomcp.Implementation{Name: cfg.Name, Version: cfg.Version}, nil)
 	}
 	s := &Server{server: server, requests: requestIndex{m: map[string]*requestEntry{}}}
+	allowed := newOrigins(cfg.AllowedOrigins)
+	if cfg.SessionOwner != nil && !cfg.Transport.Stateless {
+		s.owners = &sessionOwners{owner: map[string]string{}}
+	}
 	getServer := func(*http.Request) *gomcp.Server { return s.server }
 	// A request of a revision without sessions is served by a stateless handler of the SDK, which is the only one
 	// that takes it, and any other by one with sessions, unless the server has none.
@@ -347,11 +487,33 @@ func New(config ...Config) *Server {
 		transport.ServeHTTP(w, r.WithContext(ctx)) //nolint:contextcheck // the request's own context, made stable
 	}))
 	s.handler = func(c fiber.Ctx) error {
+		if !allowed.allows(c) {
+			return ErrOriginNotAllowed
+		}
 		// With the first request rather than in New, so that it runs before the middleware an app added to the
 		// SDK's server since, which then finds the call in its context: the SDK runs the last one added first.
 		s.hook.Do(func() { s.server.AddReceivingMiddleware(s.receive) })
 		c.Locals(ctxKey{}, c.App())
-		return adapted(c)
+		if s.owners == nil || isStateless(c.Method(), c.Get(protocolHeader)) {
+			return adapted(c)
+		}
+		// A request in a session is its owner's only; one in no session opens one, which the SDK names in the
+		// response, or is refused by the SDK.
+		owner, id := cfg.SessionOwner(c), utils.CopyString(c.Get(sessionHeader))
+		if !s.owners.owns(id, owner) {
+			return ErrSessionOwner
+		}
+		ended := id != "" && c.Method() == fiber.MethodDelete
+		err := adapted(c)
+		switch opened := c.GetRespHeader(sessionHeader); {
+		case id == "" && opened != "":
+			// Copied, as the name of the session is: either may be read of the request, which fasthttp reuses.
+			s.owners.bind(utils.CopyString(opened), utils.CopyString(owner), s.liveSessions())
+		case ended && c.Response().StatusCode() < fiber.StatusMultipleChoices:
+			s.owners.forget(id)
+		default:
+		}
+		return err
 	}
 	return s
 }
@@ -529,7 +691,7 @@ func Tool[In, Out any](s *Server, name, description string, h ToolHandler[In, Ou
 //
 //nolint:nonamedreturns // the recover sets them
 func runTool[In, Out any](ctx context.Context, name string, h ToolHandler[In, Out], in In) (out Out, err error) {
-	k, ok := ctx.Value(callKey{}).(*call)
+	k, c, ok := callOf(ctx)
 	if !ok {
 		return out, ErrNoContext
 	}
@@ -542,10 +704,6 @@ func runTool[In, Out any](ctx context.Context, name string, h ToolHandler[In, Ou
 	}()
 	// After the recover, so that it runs first: the release closes the Locals the tool stored, and one may panic.
 	defer k.release()
-	c, ok := k.ctx()
-	if !ok {
-		return out, ErrNoContext
-	}
 	return h(ctx, c, in)
 }
 
