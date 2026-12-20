@@ -9,11 +9,12 @@
 //
 // The handler answers every request that reaches it, so it does not authenticate
 // them: register it behind the middleware that does, such as keyauth or basicauth.
-// That middleware does not tell the SDK who the user is, so a session is not tied
-// to the user who opened it: anyone who passes the authentication and holds the
-// session's Mcp-Session-Id can use the session. The SDK ties a session to its user
-// when its own auth.RequireBearerToken authenticates the requests, mounted with
-// adaptor.HTTPMiddleware.
+// That middleware does not say whose a session is: anyone who passes it and holds
+// the Mcp-Session-Id of a session can use the session, unless Config.SessionOwner
+// names who a request is from, or the SDK's own auth.RequireBearerToken, mounted
+// with adaptor.HTTPMiddleware, authenticates the requests. A request a browser
+// sent for a page of another origin is refused unless Config.AllowedOrigins has
+// the origin.
 package mcp
 
 import (
@@ -59,7 +60,7 @@ var ErrOriginNotAllowed = fiber.NewError(fiber.StatusForbidden, "mcp: the origin
 // names another owner for than for the request that opened the session.
 var ErrSessionOwner = fiber.NewError(fiber.StatusForbidden, "mcp: the session is another's")
 
-// errToolPanicked answers a call whose tool panicked. The panic itself is logged with its stack and not sent to the
+// errToolPanicked answers a call whose tool panicked, or a Local it stored as the call's context closed it. The panic itself is logged with its stack and not sent to the
 // client, as the response to a request whose net/http handler panicked tells no more than that.
 var errToolPanicked = errors.New("mcp: the tool panicked")
 
@@ -80,12 +81,27 @@ const (
 // the calls it carries find in their own context: the SDK runs them on it.
 type entryKey struct{}
 
-// errHandlerPanicked answers a call whose handler, one that is no tool registered with Tool, panicked: the panic is
-// logged with its stack and not sent to the client either.
+// errHandlerPanicked answers a request other than the call of a tool whose handler panicked: the panic is logged
+// with its stack and not sent to the client either.
 var errHandlerPanicked = errors.New("mcp: the handler panicked")
 
 // callKey is the key under which the context of a message the SDK handles holds its call (see Server.receive).
 type callKey struct{}
+
+// ownerKey is the key under which the handler leaves the SDK's handler who a request is from, for a server with
+// Config.SessionOwner (see sessionRequest).
+type ownerKey struct{}
+
+// sessionRequest is what the handler and the SDK's handler tell each other of a request, for a server with
+// Config.SessionOwner. The handler has the Fiber context to ask who the request is from, and the SDK's handler the
+// request as the SDK reads it, which is where the session of the request is to be read: the two do not read a
+// header that repeats alike, and a request must not be asked for its owner in one session and served in another.
+type sessionRequest struct {
+	owner     string // who the request is from
+	session   string // the session the request names, if it is served in one
+	inSession bool   // the request is served by the handler with sessions
+	refused   bool   // the session is another's: the request was not served
+}
 
 // ctxKey is the key under which the handler leaves the request's app for the SDK's handler, which builds the Fiber
 // context of each tool call of the request in it (see requestEntry.acquire).
@@ -96,9 +112,10 @@ type ctxKey struct{}
 // result as Out.
 //
 // ctx is canceled when the client gives the call up, so a long tool returns from
-// it. A client in a session cancels a call with a message; one served without a
-// session closes the request, which is noticed within a few StreamKeepAlive on a
-// streamed response and not at all on one sent in one piece (see Config.Transport).
+// it. A client in a session cancels a call with a message; a client of a protocol
+// revision without sessions closes the request, which is noticed within a few
+// StreamKeepAlive on a streamed response and not at all on one sent in one piece
+// (see Config.Transport).
 //
 // c is a context of the call's own, which holds what the request that carried
 // the call held when it reached the handler: its method, path, headers, IP and
@@ -145,9 +162,31 @@ func newOrigins(list []string) origins {
 			(u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
 			panic("mcp: AllowedOrigins holds " + strconv.Quote(origin) + `, which is no origin such as "https://app.example.com"`)
 		}
-		o.allowed = append(o.allowed, strings.ToLower(u.Scheme+"://"+u.Host))
+		o.allowed = append(o.allowed, originOf(u))
 	}
 	return o
+}
+
+// originOf returns the origin u names as every origin is compared: its scheme, which is parsed to lower case, and
+// its host in lower case, without the port when it is the scheme's own, which a browser leaves out.
+func originOf(u *url.URL) string {
+	host := strings.ToLower(u.Host)
+	if port := usualPort(u.Scheme); port != "" {
+		host = strings.TrimSuffix(host, ":"+port)
+	}
+	return u.Scheme + "://" + host
+}
+
+// usualPort returns the port of a scheme, for those a page is loaded over.
+func usualPort(scheme string) string {
+	switch scheme {
+	case "http":
+		return "80"
+	case "https":
+		return "443"
+	default:
+		return ""
+	}
 }
 
 // allows reports whether the request on c may be served as far as its Origin goes: it has none, as a request no
@@ -162,21 +201,13 @@ func (o origins) allows(c fiber.Ctx) bool {
 	if err != nil || u.Scheme == "" || u.Host == "" {
 		return false // "null", the origin of a page that has none to name, among them
 	}
-	return sameHost(u, c.Host()) || slices.Contains(o.allowed, strings.ToLower(u.Scheme+"://"+u.Host))
+	return sameHost(u, c.Host()) || slices.Contains(o.allowed, originOf(u))
 }
 
 // sameHost reports whether origin names host, the host and port a request was sent to. A port left out on either
 // side is the one of the origin's scheme.
 func sameHost(origin *url.URL, host string) bool {
-	sent := url.URL{Host: host}
-	usual := ""
-	switch strings.ToLower(origin.Scheme) {
-	case "http":
-		usual = "80"
-	case "https":
-		usual = "443"
-	default:
-	}
+	sent, usual := url.URL{Host: host}, usualPort(origin.Scheme)
 	return utils.EqualFold(origin.Hostname(), sent.Hostname()) && cmp.Or(origin.Port(), usual) == cmp.Or(sent.Port(), usual)
 }
 
@@ -343,14 +374,11 @@ func (k *call) ctx() (fiber.Ctx, bool) {
 	return k.c, true
 }
 
-// release gives back the Fiber context of the call, if a handler asked for it, once. It closes the Locals the
-// handler stored, and one may panic.
+// release gives back the Fiber context of the call, if a handler asked for it. It closes the Locals the handler
+// stored, and one may panic.
 func (k *call) release() {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	if k.done {
-		return
-	}
 	k.done = true
 	if c, cc := k.c, k.cc; c != nil {
 		k.c, k.cc = nil, nil
@@ -358,11 +386,12 @@ func (k *call) release() {
 	}
 }
 
-// receive is the middleware the server runs every message it receives through: it gives the context of a message
+// receive is the middleware the server runs every request it receives through: it gives the context of a request
 // that came with a request of a Fiber app its call, for FromContext, and gives the call's Fiber context back once
-// the message is handled. A panic of the handler, or of a Local it stored as the context closes it, is answered
-// with an error, as the recover middleware answers that of a Fiber handler: the SDK runs a handler on a goroutine
-// of its own, which the panic would take the process down with.
+// the request is handled, by the handler and by the middleware an app added around it. A panic of those, or of a
+// Local the handler stored as the context closes it, is answered with an error, as the recover middleware answers
+// that of a Fiber handler: the SDK runs a handler on a goroutine of its own, which the panic would take the process
+// down with. The call of a tool is answered with a failed tool result, as an error of the tool is.
 func (s *Server) receive(next gomcp.MethodHandler) gomcp.MethodHandler {
 	//nolint:nonamedreturns // the recover sets them
 	return func(ctx context.Context, method string, req gomcp.Request) (result gomcp.Result, err error) {
@@ -378,23 +407,37 @@ func (s *Server) receive(next gomcp.MethodHandler) gomcp.MethodHandler {
 		defer func() {
 			if rec := recover(); rec != nil {
 				log.Errorw("panic recovered in MCP handler", "method", method, "panic", rec, "stack", string(debug.Stack()))
-				result, err = nil, nil
-				if req.GetID().IsValid() { // a notification is answered with nothing
-					err = errHandlerPanicked
-				}
+				result, err = panicked(method, req)
 			}
 		}()
-		// After the recover, so that it runs first.
+		// After the recover, so that it runs first: it closes the Locals the handler stored, and one may panic.
 		defer k.release()
 		return next(context.WithValue(ctx, callKey{}, k), method, req)
 	}
 }
 
+// panicked returns what answers req, a message of the method whose handler panicked: nothing for a notification,
+// which has no answer, a failed tool result for the call of a tool, and an error for any other request. None tells
+// the client more than that the handler panicked.
+func panicked(method string, req gomcp.Request) (gomcp.Result, error) {
+	switch {
+	case !req.GetID().IsValid():
+		return nil, nil //nolint:nilnil // a notification is answered with neither
+	case method == "tools/call":
+		result := new(gomcp.CallToolResult)
+		result.SetError(errToolPanicked)
+		return result, nil
+	default:
+		return nil, errHandlerPanicked
+	}
+}
+
 // FromContext returns the Fiber context of the call a handler of the SDK's server runs for: a tool, a resource or a
-// prompt registered on Server.MCP, or a middleware added to it before the app starts. ctx is the context the handler
-// was given. The Fiber context is the one ToolHandler describes, and is valid only until the handler returns. There
-// is none for a context that is not a handler's, or of a message that came with no request of a Fiber app, as over
-// another transport connected through Server.MCP.
+// prompt registered on Server.MCP, or a middleware added to it before the app starts, for the requests it is run
+// for. ctx is the context the handler was given. The Fiber context is the one ToolHandler describes, and is valid
+// until the handler returns, or the middleware. There is none for a context that is not a handler's, for a message
+// that came with no request of a Fiber app, as over another transport connected through Server.MCP, nor for a
+// notification, which the SDK handles once the request that carried it was answered.
 func FromContext(ctx context.Context) (fiber.Ctx, bool) {
 	_, c, ok := callOf(ctx)
 	return c, ok
@@ -411,11 +454,12 @@ func callOf(ctx context.Context) (*call, fiber.Ctx, bool) {
 	return k, c, ok
 }
 
-// isStateless reports whether a request with the method that says it is of the protocol version is served without
-// a session: one that carries a message of a revision that has none. A version is the date of its revision, and
-// what is none is left to the handler with sessions, which refuses a version it does not know.
-func isStateless(method, version string) bool {
-	return method == http.MethodPost && len(version) == len(statelessProtocol) && version >= statelessProtocol && version[0] <= '9'
+// isStateless reports whether a request that says it is of the protocol version is served without a session: one
+// of a revision that has none, whatever its method, as a client of it has no stream to open and no session to end.
+// A version is the date of its revision, and what is none is left to the handler with sessions, which refuses a
+// version it does not know.
+func isStateless(version string) bool {
+	return len(version) == len(statelessProtocol) && version >= statelessProtocol && version[0] <= '9'
 }
 
 // New creates a new MCP server.
@@ -448,8 +492,15 @@ func New(config ...Config) *Server {
 		var ctx context.Context = newSteadyContext(r.Context())
 		r.Header.Del(requestHeader) // the name of a request is the middleware's to give
 		transport, inSession := stateless, false
-		if sessions != nil && !isStateless(r.Method, r.Header.Get(protocolHeader)) {
+		if sessions != nil && !isStateless(r.Header.Get(protocolHeader)) {
 			transport, inSession = sessions, true
+		}
+		if sr, owned := r.Context().Value(ownerKey{}).(*sessionRequest); owned && inSession {
+			sr.inSession, sr.session = true, r.Header.Get(sessionHeader)
+			if !s.owners.owns(sr.session, sr.owner) {
+				sr.refused = true
+				return // the handler answers it
+			}
 		}
 		switch {
 		case r.Method == http.MethodPost: // the only requests that carry tool calls
@@ -494,23 +545,25 @@ func New(config ...Config) *Server {
 		// SDK's server since, which then finds the call in its context: the SDK runs the last one added first.
 		s.hook.Do(func() { s.server.AddReceivingMiddleware(s.receive) })
 		c.Locals(ctxKey{}, c.App())
-		if s.owners == nil || isStateless(c.Method(), c.Get(protocolHeader)) {
+		if s.owners == nil {
 			return adapted(c)
 		}
 		// A request in a session is its owner's only; one in no session opens one, which the SDK names in the
-		// response, or is refused by the SDK.
-		owner, id := cfg.SessionOwner(c), utils.CopyString(c.Get(sessionHeader))
-		if !s.owners.owns(id, owner) {
-			return ErrSessionOwner
-		}
-		ended := id != "" && c.Method() == fiber.MethodDelete
+		// response, or is refused by the SDK. Which it is, the SDK's handler tells (see sessionRequest). The owner
+		// is copied, as the name of the session is below: either may be read of the request, which fasthttp reuses.
+		sr := &sessionRequest{owner: utils.CopyString(cfg.SessionOwner(c))}
+		c.Locals(ownerKey{}, sr)
 		err := adapted(c)
-		switch opened := c.GetRespHeader(sessionHeader); {
-		case id == "" && opened != "":
-			// Copied, as the name of the session is: either may be read of the request, which fasthttp reuses.
-			s.owners.bind(utils.CopyString(opened), utils.CopyString(owner), s.liveSessions())
-		case ended && c.Response().StatusCode() < fiber.StatusMultipleChoices:
-			s.owners.forget(id)
+		switch {
+		case sr.refused:
+			return ErrSessionOwner
+		case !sr.inSession:
+		case sr.session == "":
+			if opened := c.GetRespHeader(sessionHeader); opened != "" {
+				s.owners.bind(utils.CopyString(opened), sr.owner, s.liveSessions())
+			}
+		case c.Method() == fiber.MethodDelete && c.Response().StatusCode() < fiber.StatusMultipleChoices:
+			s.owners.forget(sr.session)
 		default:
 		}
 		return err
@@ -676,35 +729,19 @@ func Tool[In, Out any](s *Server, name, description string, h ToolHandler[In, Ou
 		Name:        name,
 		Description: description,
 	}, func(ctx context.Context, _ *gomcp.CallToolRequest, in In) (*gomcp.CallToolResult, Out, error) {
-		out, err := runTool(ctx, name, h, in)
+		// A panic of h is answered by the server's middleware, which also gives the context back (see receive).
+		c, ok := FromContext(ctx)
+		if !ok {
+			var zero Out
+			return nil, zero, ErrNoContext
+		}
+		out, err := h(ctx, c, in)
 		if err != nil {
 			var zero Out
 			return nil, zero, err
 		}
 		return nil, out, nil
 	})
-}
-
-// runTool runs h for a call the SDK runs on ctx, with the Fiber context of the call (see Server.receive). A panic
-// of h, or of a Local it stored as the context closes it, is answered with an error, which the SDK sends as a
-// failed tool result, rather than with the error receive answers the panic of another handler with.
-//
-//nolint:nonamedreturns // the recover sets them
-func runTool[In, Out any](ctx context.Context, name string, h ToolHandler[In, Out], in In) (out Out, err error) {
-	k, c, ok := callOf(ctx)
-	if !ok {
-		return out, ErrNoContext
-	}
-	defer func() {
-		if rec := recover(); rec != nil {
-			log.Errorw("panic recovered in MCP tool", "tool", name, "panic", rec, "stack", string(debug.Stack()))
-			var zero Out
-			out, err = zero, errToolPanicked
-		}
-	}()
-	// After the recover, so that it runs first: the release closes the Locals the tool stored, and one may panic.
-	defer k.release()
-	return h(ctx, c, in)
 }
 
 // ResourceHandler is a resource, or the resources of a template: it is called with the context of the call, a Fiber
@@ -798,7 +835,7 @@ func (e *requestEntry) acquire() (fiber.CustomCtx, *callCtx) {
 	}
 	e.locals.VisitLocals(func(key, value any) {
 		switch key.(type) {
-		case ctxKey, requesthold.UserContextKey: // the app, for the SDK's handler, and c.Context(), set below
+		case ctxKey, ownerKey, requesthold.UserContextKey: // what the SDK's handler is left, and c.Context(), set below
 		default:
 			fctx.SetUserValue(key, value)
 		}
@@ -926,8 +963,8 @@ func (s *Server) Handler() fiber.Handler {
 
 // MCP returns the SDK's server the handler serves, for registering what this
 // package does not wrap: a tool with the SDK's own definition and result, a
-// notification handler or a middleware. A handler registered on it gets the Fiber
-// context of its call from FromContext.
+// handler of another request or a middleware. A handler registered on it gets
+// the Fiber context of its call from FromContext.
 func (s *Server) MCP() *gomcp.Server {
 	return s.server
 }

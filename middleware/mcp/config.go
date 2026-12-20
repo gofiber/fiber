@@ -39,12 +39,12 @@ type Config struct {
 	// sends for a call comes in another request, so without a session it does
 	// not reach the call: the ctx of its tool is not canceled.
 	//
-	// PropagateRequestCancellation is always on for a request served without a
-	// session: its client gives a call up by closing the request, which cancels
-	// the ctx of the tool once a write to the client fails. The SDK writes a
-	// comment to a stream that carried nothing for StreamKeepAlive, so that is
-	// within a few of those; a JSONResponse is written in one piece, and its
-	// client is not missed before the tool returns.
+	// PropagateRequestCancellation is always on for a request of a revision
+	// without sessions: its client gives a call up by closing the request, which
+	// cancels the ctx of the tool once a write to the client fails. The SDK
+	// writes a comment to a stream that carried nothing for StreamKeepAlive, so
+	// that is within a few of those; a JSONResponse is written in one piece, and
+	// its client is not missed before the tool returns.
 	//
 	// SessionTimeout is how long a session may receive no request before the
 	// server closes it, which also ends its standalone stream. Zero is five

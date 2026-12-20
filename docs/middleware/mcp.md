@@ -158,7 +158,7 @@ A session is closed when it received no request for `Transport.SessionTimeout`, 
 srv := mcp.New(mcp.Config{Transport: gomcp.StreamableHTTPOptions{SessionTimeout: time.Hour}})
 ```
 
-A stream that carries nothing for `Transport.StreamKeepAlive`, 30 seconds unless set, gets a comment, which a client ignores, so that a proxy does not close it. The comment also tells when a client is gone: fasthttp notices a client that left only when a write to it fails. That ends the stream of a session whose client left without deleting it, and cancels the context of the tools a client without a session was waiting for, within a few of those intervals. A response sent in one piece, as with `Transport.JSONResponse`, has no such write, so its client is not missed before the tool returns: bound the work of a long tool yourself, such as with `context.WithTimeout`.
+A stream that carries nothing for `Transport.StreamKeepAlive`, 30 seconds unless set, gets a comment, which a client ignores, so that a proxy does not close it. The comment also tells when a client is gone: fasthttp notices a client that left only when a write to it fails. That ends the stream of a session whose client left without deleting it, and cancels the context of the tools a client of a revision without sessions was waiting for, within a few of those intervals. A response sent in one piece, as with `Transport.JSONResponse`, has no such write, so its client is not missed before the tool returns: bound the work of a long tool yourself, such as with `context.WithTimeout`.
 
 Sessions live in the memory of one instance. Behind a load balancer that does not send a client's requests to the instance that holds its session, turn them off:
 
@@ -182,7 +182,7 @@ srv := mcp.New(mcp.Config{
 })
 ```
 
-`MCP` returns the SDK's server, for registering what this package does not wrap: a tool with the SDK's own definition and result, a notification handler or a middleware. A handler registered on it gets the `fiber.Ctx` of its call from `FromContext`, with the context it was given:
+`MCP` returns the SDK's server, for registering what this package does not wrap: a tool with the SDK's own definition and result, a handler of another request or a middleware. A handler registered on it gets the `fiber.Ctx` of its call from `FromContext`, with the context it was given:
 
 ```go
 gomcp.AddTool(srv.MCP(), &gomcp.Tool{Name: "whoami", Title: "Who am I", Annotations: &gomcp.ToolAnnotations{ReadOnlyHint: true}},
@@ -195,7 +195,7 @@ gomcp.AddTool(srv.MCP(), &gomcp.Tool{Name: "whoami", Title: "Who am I", Annotati
     })
 ```
 
-`FromContext` has no context for a call that came with no request of a Fiber app, as over another transport connected through `MCP`; the helpers answer such a call with `ErrNoContext`. A middleware added to the SDK's server finds the context too when it was added before the app starts. See the SDK's documentation for the rest.
+A middleware added to the SDK's server before the app starts finds the context too, for the requests it is run for, and may read it until it returns. `FromContext` has no context for a call that came with no request of a Fiber app, as over another transport connected through `MCP`, which the helpers answer with `ErrNoContext`, nor for a notification, which the SDK handles once the request that carried it was answered. A tool registered on the SDK's server that panics is answered as one registered with `Tool` is. See the SDK's documentation for the rest.
 
 ### Authentication
 
@@ -252,7 +252,7 @@ A browser names the page a request is sent for in the `Origin` header. A page a 
 srv := mcp.New(mcp.Config{AllowedOrigins: []string{"https://app.example.com"}})
 ```
 
-`"*"` allows every origin. The SDK also refuses a request that arrived at a loopback address with a `Host` that names another machine; to list the hosts a server answers to, register the [hostauthorization](./hostauthorization.md) middleware before the MCP route.
+`"*"` allows every origin. Before its own request, a browser asks with an OPTIONS request whether the page may send it, which this handler does not answer: register the [cors](./cors.md) middleware before the MCP route for a page of another origin, with the same origins. The SDK also refuses a request that arrived at a loopback address with a `Host` that names another machine; to list the hosts a server answers to, register the [hostauthorization](./hostauthorization.md) middleware before the MCP route.
 
 ## Config
 

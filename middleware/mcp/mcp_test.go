@@ -326,23 +326,18 @@ func Test_RequestIndex_WaitsForCalls(t *testing.T) {
 
 func Test_IsStateless(t *testing.T) {
 	t.Parallel()
-	for _, tc := range []struct {
-		method, version string
-		want            bool
-	}{
-		{method: fiber.MethodPost, version: statelessProtocol, want: true},
-		{method: fiber.MethodPost, version: "2027-01-15", want: true},
-		{method: fiber.MethodPost, version: oldProtocol},
-		{method: fiber.MethodPost},
-		{method: fiber.MethodPost, version: "latest"},
-		{method: fiber.MethodPost, version: "unreleased"},
-		{method: fiber.MethodPost, version: statelessProtocol + "-draft"},
-		{method: fiber.MethodGet, version: statelessProtocol},
-		{method: fiber.MethodDelete, version: statelessProtocol},
+	for version, want := range map[string]bool{
+		statelessProtocol:            true,
+		"2027-01-15":                 true,
+		oldProtocol:                  false,
+		"":                           false,
+		"latest":                     false,
+		"unreleased":                 false,
+		statelessProtocol + "-draft": false,
 	} {
-		t.Run(tc.method+" "+tc.version, func(t *testing.T) {
+		t.Run(version, func(t *testing.T) {
 			t.Parallel()
-			require.Equal(t, tc.want, isStateless(tc.method, tc.version))
+			require.Equal(t, want, isStateless(version))
 		})
 	}
 }
@@ -370,6 +365,13 @@ func Test_Handler_BothProtocols(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, map[string]any{"greeting": "version=" + statelessProtocol + " session= name="}, result.StructuredContent)
 
+	// A client of the newest protocol has no stream to open and no session to end.
+	for _, method := range []string{fiber.MethodGet, fiber.MethodDelete} {
+		req := httptest.NewRequest(method, "/", http.NoBody)
+		req.Header.Set(protocolHeader, statelessProtocol)
+		require.Equal(t, fiber.MethodPost, apptest.Expect(t, app, req, fiber.StatusMethodNotAllowed).Header.Get(fiber.HeaderAllow))
+	}
+
 	older := connect(t, client, true)
 	require.Equal(t, oldProtocol, older.InitializeResult().ProtocolVersion)
 	require.NotEmpty(t, older.ID())
@@ -396,8 +398,9 @@ func Test_Handler_Stateless(t *testing.T) {
 	require.False(t, result.IsError)
 }
 
-// Test_Tool_RequestName does not let a client name the request of a call: the name a request of a session is given
-// is the middleware's, so one a client sends is dropped on either path, and a tool does not see it.
+// Test_Tool_RequestName does not let a client name the request of a call: the name is the middleware's, so a call
+// still finds its own request when the client sends one, which without a session means the name was dropped and in
+// a session that it was replaced, and a tool does not see the header on either path.
 func Test_Tool_RequestName(t *testing.T) {
 	t.Parallel()
 	for _, stateless := range []bool{false, true} {
@@ -593,20 +596,33 @@ func Test_Tool_Panic(t *testing.T) {
 	t.Parallel()
 	srv := New()
 	Tool(srv, "boom", "", func(context.Context, fiber.Ctx, struct{}) (struct{}, error) { panic("secret detail") })
+	mcp.AddTool(srv.MCP(), &mcp.Tool{Name: "sdkboom"}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, struct{}, error) {
+		panic("secret detail")
+	})
 	Tool(srv, "ping", "", func(context.Context, fiber.Ctx, struct{}) (struct{}, error) { return struct{}{}, nil })
 	app := fiber.New()
 	app.Use(srv.Handler())
 	_, client := serve(t, app)
 	session := connect(t, client, false)
 
-	result, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: "boom"})
-	require.NoError(t, err)
-	require.True(t, result.IsError)
-	require.Equal(t, errToolPanicked.Error(), resultText(t, result))
+	for _, name := range []string{"boom", "sdkboom"} { // the second is registered on the SDK's server
+		result, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: name})
+		require.NoError(t, err, name)
+		require.True(t, result.IsError, name)
+		require.Equal(t, errToolPanicked.Error(), resultText(t, result), name)
+	}
 
-	result, err = session.CallTool(context.Background(), &mcp.CallToolParams{Name: "ping"})
+	result, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: "ping"})
 	require.NoError(t, err)
 	require.False(t, result.IsError)
+}
+
+// Test_Panicked answers a notification whose handler panicked with nothing, as a notification has no answer.
+func Test_Panicked(t *testing.T) {
+	t.Parallel()
+	result, err := panicked("notifications/initialized", &mcp.InitializedRequest{}) // which has no id
+	require.NoError(t, err)
+	require.Nil(t, result)
 }
 
 // Test_Tool_NoRequest answers with ErrNoContext a call over another transport connected through Server.MCP, which
@@ -652,6 +668,9 @@ func serveHandlers(t *testing.T) (*Server, *http.Client) {
 		}
 		return nil, greetOut{Greeting: user(c)}, nil
 	})
+	Tool(srv, "typed", "", func(_ context.Context, c fiber.Ctx, _ struct{}) (greetOut, error) {
+		return greetOut{Greeting: user(c)}, nil
+	})
 	read := func(_ context.Context, c fiber.Ctx, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
 		return &mcp.ReadResourceResult{Contents: []*mcp.ResourceContents{{URI: req.Params.URI, Text: user(c)}}}, nil
 	}
@@ -681,18 +700,24 @@ func Test_FromContext(t *testing.T) {
 			hooked := make(chan string, 1)
 			srv.MCP().AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
 				return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
-					if c, ok := FromContext(ctx); ok && method == "prompts/get" {
-						hooked <- fmt.Sprint(c.Locals("user"))
+					c, ok := FromContext(ctx)
+					result, err := next(ctx, method, req)
+					// Once the handler returned: the context is the middleware's until it returns too.
+					if ok && (method == "prompts/get" || method == "tools/call") {
+						hooked <- fmt.Sprint(method, " ", c.Locals("user"), " ", c.Method())
 					}
-					return next(ctx, method, req)
+					return result, err
 				}
 			})
 			session := connectAs(t, client, version, false)
 			const want = "caller POST /"
 
-			result, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "raw"})
-			require.NoError(t, err)
-			require.Equal(t, map[string]any{"greeting": want}, result.StructuredContent)
+			for _, name := range []string{"raw", "typed"} {
+				result, err := session.CallTool(ctx, &mcp.CallToolParams{Name: name})
+				require.NoError(t, err)
+				require.Equal(t, map[string]any{"greeting": want}, result.StructuredContent, name)
+				require.Equal(t, "tools/call caller POST", apptest.Recv(t, hooked, time.Second, "the hook of %s was given no Fiber context", name))
+			}
 
 			for _, uri := range []string{"fiber://user", "fiber://users/alice"} {
 				read, readErr := session.ReadResource(ctx, &mcp.ReadResourceParams{URI: uri})
@@ -707,7 +732,7 @@ func Test_FromContext(t *testing.T) {
 			text, ok := prompt.Messages[0].Content.(*mcp.TextContent)
 			require.True(t, ok)
 			require.Equal(t, want, text.Text)
-			require.Equal(t, "caller", apptest.Recv(t, hooked, time.Second, "the hook was given no Fiber context"))
+			require.Equal(t, "prompts/get caller POST", apptest.Recv(t, hooked, time.Second, "the hook was given no Fiber context"))
 
 			// A handler that panics is answered with an error that tells no more than that, and the server goes on.
 			_, err = session.ReadResource(ctx, &mcp.ReadResourceParams{URI: "fiber://panic"})
@@ -907,6 +932,8 @@ func Test_Handler_Origin(t *testing.T) {
 		{name: "an opaque origin", origin: "null", status: fiber.StatusForbidden},
 		{name: "no origin at all", origin: "example.com", status: fiber.StatusForbidden},
 		{name: "allowed", origin: "https://app.test", allowed: []string{"https://other.test", "https://app.test"}, status: fiber.StatusOK},
+		{name: "allowed with the port of its scheme", origin: "https://app.test", allowed: []string{"https://app.test:443"}, status: fiber.StatusOK},
+		{name: "allowed, sent with the port of its scheme", origin: "http://app.test:80", allowed: []string{"http://app.test"}, status: fiber.StatusOK},
 		{name: "allowed in another case", origin: "HTTPS://APP.test", allowed: []string{"https://app.test/"}, status: fiber.StatusOK},
 		{name: "allowed under another scheme", origin: "http://app.test", allowed: []string{"https://app.test"}, status: fiber.StatusForbidden},
 		{name: "not the allowed one", origin: "https://evil.test", allowed: []string{"https://app.test"}, status: fiber.StatusForbidden},
@@ -961,14 +988,14 @@ func Test_Handler_SessionOwner(t *testing.T) {
 	require.NoError(t, err)
 
 	send := func(client *http.Client, method string) int {
-		req, err := http.NewRequestWithContext(context.Background(), method, endpoint, strings.NewReader(`{"jsonrpc":"2.0","id":9,"method":"ping"}`))
-		require.NoError(t, err)
+		req, reqErr := http.NewRequestWithContext(context.Background(), method, endpoint, strings.NewReader(`{"jsonrpc":"2.0","id":9,"method":"ping"}`))
+		require.NoError(t, reqErr)
 		req.Header.Set(fiber.HeaderContentType, fiber.MIMEApplicationJSON)
 		req.Header.Set(fiber.HeaderAccept, fiber.MIMEApplicationJSON+", "+fiber.MIMETextEventStream)
 		req.Header.Set(sessionHeader, session.ID())
 		req.Header.Set(protocolHeader, oldProtocol)
-		resp, err := client.Do(req)
-		require.NoError(t, err)
+		resp, doErr := client.Do(req)
+		require.NoError(t, doErr)
 		require.NoError(t, resp.Body.Close())
 		return resp.StatusCode
 	}
@@ -977,10 +1004,44 @@ func Test_Handler_SessionOwner(t *testing.T) {
 	}
 	require.Equal(t, fiber.StatusOK, send(alice, fiber.MethodPost))
 
+	// A client of the newest protocol has no session, and so none to own.
+	_, err = connectNew(t, mallory).CallTool(context.Background(), &mcp.CallToolParams{Name: "ping"})
+	require.NoError(t, err)
+
 	// A session that ended is no one's: the owner's DELETE takes it off the server's record.
 	require.Equal(t, fiber.StatusNoContent, send(alice, fiber.MethodDelete))
 	require.Empty(t, srv.owners.owner)
 	require.Equal(t, fiber.StatusNotFound, send(mallory, fiber.MethodPost))
+}
+
+// Test_Handler_SessionOwner_RepeatedHeader asks for the owner of the session a request is served in, as the SDK
+// reads the request: one that names its protocol version twice, first with nothing, is served in the session it
+// names, whatever its second version says, so it is the owner's only. The body is a batch, which the SDK does not
+// refuse for a header that repeats.
+func Test_Handler_SessionOwner_RepeatedHeader(t *testing.T) {
+	t.Parallel()
+	var ran atomic.Int32
+	srv := New(Config{SessionOwner: func(c fiber.Ctx) string { return c.Get(fiber.HeaderAuthorization) }})
+	Tool(srv, "ping", "", func(context.Context, fiber.Ctx, struct{}) (struct{}, error) {
+		ran.Add(1)
+		return struct{}{}, nil
+	})
+	app := fiber.New()
+	app.Use(srv.Handler())
+	ln, client := serve(t, app)
+	session := connect(t, &http.Client{Transport: &bearer{base: client.Transport, token: "alice"}}, false)
+
+	body := `[{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ping","arguments":{}}}]`
+	conn := apptest.Dial(t, ln)
+	_, err := io.WriteString(conn, "POST / HTTP/1.1\r\nHost: mcp.test\r\nAuthorization: Bearer mallory\r\n"+
+		"Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\n"+
+		"Mcp-Protocol-Version:\r\nMcp-Protocol-Version: "+statelessProtocol+"\r\nMcp-Session-Id: "+session.ID()+"\r\n"+
+		"Content-Length: "+strconv.Itoa(len(body))+"\r\n\r\n"+body)
+	require.NoError(t, err)
+	status, err := bufio.NewReader(conn).ReadString('\n')
+	require.NoError(t, err)
+	require.Equal(t, "HTTP/1.1 403 Forbidden\r\n", status)
+	require.Zero(t, ran.Load(), "the tool ran for a request of another than the session's owner")
 }
 
 // Test_Server_LiveSessions tells the sessions the SDK's server has from those it has no more.
