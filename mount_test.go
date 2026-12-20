@@ -1719,6 +1719,21 @@ func Test_Mount_CyclePanicsAtStart(t *testing.T) {
 		root.Use("/a", a)
 		require.PanicsWithValue(t, msg, root.startupProcess)
 	})
+
+	t.Run("through a prefix mounted over", func(t *testing.T) {
+		t.Parallel()
+		a, b, c := New(), New(), New()
+		a.Use("/b", b)
+		b.Use("/a", a)
+		a.Use("/b", c)
+		require.PanicsWithValue(t, msg, a.startupProcess)
+		// The locks the panic unwound through were released.
+		require.PanicsWithValue(t, msg, a.startupProcess)
+
+		root := New()
+		root.Use("/a", a)
+		require.PanicsWithValue(t, msg, root.startupProcess)
+	})
 }
 
 func Test_Mount_SharedAppStarts(t *testing.T) {
