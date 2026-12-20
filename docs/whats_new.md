@@ -2345,11 +2345,16 @@ app.All("/mcp", srv.Handler())
 The JSON field tags of `In` are the tool's input schema and those of `Out` its output schema. A tool gets a `fiber.Ctx`
 of its call's own, which holds the method, path, headers, IP and Locals of the request that carried the call, and a
 tool that panics is answered with a failed tool result. `Tool` is a package-level function rather than a method because
-Go 1.26 cannot declare type parameters on a method. `Server.MCP` returns the SDK's server for registering a resource, a
-prompt, a notification handler or a hook. The handler does not authenticate requests: register the middleware that does,
-as `basicauth` or `keyauth`, before the MCP route. A server with sessions closes one that received no request for
-`SessionTimeout`, five minutes unless set. A stateless server (`Stateless: true`) keeps no session, so any instance of
-the app can answer any request.
+Go 1.26 cannot declare type parameters on a method. `Resource`, `ResourceTemplate` and `Prompt` register a resource and
+a prompt the same way, and `FromContext` gives the `fiber.Ctx` of a call to any other handler of the SDK's server,
+which `Server.MCP` returns. `Config.Server` and `Config.Transport` take the SDK's own server and transport options.
+
+One mount serves a client of protocol revision `2026-07-28` or later, which keeps no session, and a client of an older
+revision, which opens one; `Transport.Stateless` turns the sessions off. A session that received no request for
+`Transport.SessionTimeout`, five minutes unless set, is closed. The handler does not authenticate requests: register the
+middleware that does, as `basicauth` or `keyauth`, before the MCP route, and name who a request is from with
+`Config.SessionOwner` to keep a session to the one who opened it. A request a browser sent for a page of another
+origin is refused unless the origin is one of `Config.AllowedOrigins`.
 
 ### Monitor
 
