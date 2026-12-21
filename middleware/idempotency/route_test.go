@@ -1,0 +1,140 @@
+package idempotency
+
+import (
+	"net/http"
+	"strconv"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/gofiber/fiber/v3/internal/storagetest"
+)
+
+// reusedKeyBody is what the default ErrorHandler answers a request with whose key is stored for another one.
+const reusedKeyBody = "idempotency key reused with a different request"
+
+// Test_New_KeyBelongsToMethodAndPath pins that a key is replayed only to the method and path it was stored for:
+// sent to another route or with another method, it gets 422 without the handler running, and the stored response
+// is not sent. The query and the body are not compared without Fingerprint.
+func Test_New_KeyBelongsToMethodAndPath(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, method, target, body string
+		status                     int
+	}{
+		{name: "same request", method: fiber.MethodPost, target: "/payments", body: "a", status: fiber.StatusOK},
+		{name: "other path", method: fiber.MethodPost, target: "/refunds", body: "a", status: fiber.StatusUnprocessableEntity},
+		{name: "other method", method: fiber.MethodDelete, target: "/payments", body: "a", status: fiber.StatusUnprocessableEntity},
+		// The path is compared as the client spelled it, which the router is more lenient about by default.
+		{name: "trailing slash", method: fiber.MethodPost, target: "/payments/", body: "a", status: fiber.StatusUnprocessableEntity},
+		{name: "other letter case", method: fiber.MethodPost, target: "/Payments", body: "a", status: fiber.StatusUnprocessableEntity},
+		// Telling payloads apart is Fingerprint's part.
+		{name: "other query", method: fiber.MethodPost, target: "/payments?x=1", body: "a", status: fiber.StatusOK},
+		{name: "other body", method: fiber.MethodPost, target: "/payments", body: "b", status: fiber.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			var fromCache []bool
+			app.Use(func(c fiber.Ctx) error {
+				err := c.Next()
+				fromCache = append(fromCache, IsFromCache(c))
+				return err
+			})
+			app.Use(New(Config{Storage: &storagetest.Memory{}, Lock: &stubLock{}}))
+			calls := 0
+			handler := func(c fiber.Ctx) error {
+				calls++
+				return c.SendString(c.Method() + " " + c.Path() + ":" + strconv.Itoa(calls))
+			}
+			app.Post("/payments", handler)
+			app.Post("/refunds", handler)
+			app.Delete("/payments", handler)
+
+			apptest.ExpectBody(t, app, keyedRequest(fiber.MethodPost, "/payments", "a"), fiber.StatusOK, "POST /payments:1")
+			want := "POST /payments:1"
+			if tc.status != fiber.StatusOK {
+				want = reusedKeyBody
+			}
+			apptest.ExpectBody(t, app, keyedRequest(tc.method, tc.target, tc.body), tc.status, want)
+			require.Equal(t, 1, calls, "the handler runs once for the key")
+			require.Equal(t, []bool{false, tc.status == fiber.StatusOK}, fromCache)
+		})
+	}
+}
+
+// Test_New_KeyBelongsToMethodAndPath_KeyScope pins that the method and path are compared within a scope: a key
+// reused on another route by the same user is refused, and another user's request with that key runs on its own.
+func Test_New_KeyBelongsToMethodAndPath_KeyScope(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(New(Config{Storage: &storagetest.Memory{}, Lock: &stubLock{}, KeyScope: func(c fiber.Ctx) string { return c.Get("X-User") }}))
+	handler := func(c fiber.Ctx) error { return c.SendString(c.Get("X-User") + " " + c.Path()) }
+	app.Post("/payments", handler)
+	app.Post("/refunds", handler)
+	as := func(user, target string) *http.Request {
+		req := keyedRequest(fiber.MethodPost, target, "")
+		req.Header.Set("X-User", user)
+		return req
+	}
+
+	apptest.ExpectBody(t, app, as("alice", "/payments"), fiber.StatusOK, "alice /payments")
+	apptest.ExpectBody(t, app, as("alice", "/refunds"), fiber.StatusUnprocessableEntity, reusedKeyBody)
+	apptest.ExpectBody(t, app, as("bob", "/refunds"), fiber.StatusOK, "bob /refunds")
+	apptest.ExpectBody(t, app, as("alice", "/payments"), fiber.StatusOK, "alice /payments")
+}
+
+// Test_New_KeyBelongsToMethodAndPath_EarlierEntry pins that a response an earlier version stored, which names no
+// method or path, is still replayed to whoever sends its key, so an upgrade invalidates nothing.
+func Test_New_KeyBelongsToMethodAndPath_EarlierEntry(t *testing.T) {
+	t.Parallel()
+	earlier, err := (&response{StatusCode: fiber.StatusCreated, Body: []byte("stored before")}).MarshalMsg(nil)
+	require.NoError(t, err)
+	app := fiber.New()
+	app.Use(New(Config{Storage: &storagetest.Memory{Data: map[string][]byte{storagePrefix + validKey: earlier}}, Lock: &stubLock{}}))
+	app.Post("/refunds", func(c fiber.Ctx) error { return c.SendString("ran") })
+	apptest.ExpectBody(t, app, keyedRequest(fiber.MethodPost, "/refunds", ""), fiber.StatusCreated, "stored before")
+}
+
+// Test_New_KeyBelongsToMethodAndPath_InFlight pins that a key sent to another route while its first request is
+// still running gets what any duplicate gets from the Lock, 409 by default: there is nothing stored to compare yet.
+func Test_New_KeyBelongsToMethodAndPath_InFlight(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(New())
+	var during int
+	app.Post("/payments", func(fiber.Ctx) error {
+		resp, err := app.Test(keyedRequest(fiber.MethodPost, "/refunds", ""), fiber.TestConfig{Timeout: 5 * time.Second})
+		if err != nil {
+			return err
+		}
+		during = resp.StatusCode
+		return resp.Body.Close()
+	})
+	app.Post("/refunds", func(c fiber.Ctx) error { return c.SendString("ran") })
+
+	apptest.Expect(t, app, keyedRequest(fiber.MethodPost, "/payments", ""), fiber.StatusOK)
+	require.Equal(t, fiber.StatusConflict, during)
+	apptest.ExpectBody(t, app, keyedRequest(fiber.MethodPost, "/refunds", ""), fiber.StatusUnprocessableEntity, reusedKeyBody)
+}
+
+// Test_New_KeyBelongsToMethodAndPath_HandlerRewritesPath pins that the method and path are the ones the middleware
+// was reached with: a handler that rewrites the path does not change what its response is stored for.
+func Test_New_KeyBelongsToMethodAndPath_HandlerRewritesPath(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(New(Config{Storage: &storagetest.Memory{}, Lock: &stubLock{}}))
+	calls := 0
+	app.Post("/payments", func(c fiber.Ctx) error {
+		calls++
+		c.Path("/rewritten")
+		return c.SendString("paid")
+	})
+	for range 2 {
+		apptest.ExpectBody(t, app, keyedRequest(fiber.MethodPost, "/payments", ""), fiber.StatusOK, "paid")
+	}
+	require.Equal(t, 1, calls)
+}

@@ -28,6 +28,22 @@ func (d *digester) part(b []byte) {
 	_, _ = d.h.Write(b)                                                  //nolint:errcheck // hash.Hash.Write for std hashes never errors
 }
 
+// routeDigest returns the SHA-256 digest of the method of c and the path it is routed by, which a stored response
+// is replayed for. The path is c.Path() as requestDigest reads it, so /a%2Fb stays apart from /a/b, and a
+// trailing slash or another letter case, which the router may ignore, makes another path.
+func routeDigest(c fiber.Ctx) [sha256.Size]byte {
+	d, ok := digesterPool.Get().(*digester)
+	if !ok {
+		d = &digester{h: sha256.New()}
+	}
+	d.h.Reset()
+	d.part(utils.UnsafeBytes(c.Method()))
+	d.part(utils.UnsafeBytes(c.Path()))
+	sum := [sha256.Size]byte(d.h.Sum(d.sum[:0]))
+	digesterPool.Put(d)
+	return sum
+}
+
 // requestDigest returns the SHA-256 digest of the request c makes, as the handler sees it: its method, the
 // path it is routed by, its query, and payload, the bytes Config.Fingerprint returned for it. The method and
 // the target are covered so that a key reused on another route or with another query is told apart from a
