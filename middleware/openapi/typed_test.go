@@ -1550,7 +1550,21 @@ func (s *customJSONShape) UnmarshalJSON(data []byte) error {
 }
 
 type nestedCustomJSONRequest struct {
-	Shape customJSONShape `json:"shape"`
+	Shape customJSONShape `json:"shape" xml:"Shape"`
+}
+
+type rootCustomJSONRequest struct {
+	Account nestedHiddenAccount `json:"account" xml:"Account"`
+}
+
+func (r *rootCustomJSONRequest) UnmarshalJSON(data []byte) error {
+	type alias rootCustomJSONRequest
+	var raw alias
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	*r = rootCustomJSONRequest(raw)
+	return nil
 }
 
 type customXMLAccount struct {
@@ -1621,6 +1635,9 @@ func Test_OpenAPI_NestedJSONDashFieldNotSetByBody(t *testing.T) {
 	Typed(app, fiber.MethodPost, "/custom-json", func(_ fiber.Ctx, req *nestedCustomJSONRequest) (*userResponse, error) {
 		return &userResponse{Echo: fmt.Sprintf("%s|%.1f", req.Shape.Kind, req.Shape.Radius)}, nil
 	})
+	Typed(app, fiber.MethodPost, "/root-custom-json", func(_ fiber.Ctx, req *rootCustomJSONRequest) (*userResponse, error) {
+		return &userResponse{Echo: fmt.Sprintf("%s|%t", req.Account.Name, req.Account.IsAdmin)}, nil
+	})
 	Typed(app, fiber.MethodPost, "/custom-xml", func(_ fiber.Ctx, req *nestedCustomXMLRequest) (*userResponse, error) {
 		return &userResponse{Echo: fmt.Sprintf("%s|%t", req.Account.Name, req.Account.IsAdmin)}, nil
 	})
@@ -1648,6 +1665,8 @@ func Test_OpenAPI_NestedJSONDashFieldNotSetByBody(t *testing.T) {
 		{"unexported-embed-form", "/unexported-embed", fiber.MIMEApplicationForm, "account.name=alice&account.IsAdmin=true&account.Role=root", `{"echo":"alice||false"}`},
 		{"unexported-embed-xml", "/unexported-embed", fiber.MIMEApplicationXML, `<nestedUnexportedHiddenRequest><Account><Name>alice</Name><IsAdmin>true</IsAdmin><Role>root</Role></Account></nestedUnexportedHiddenRequest>`, `{"echo":"alice||false"}`},
 		{"custom-json-preserves-derived", "/custom-json", fiber.MIMEApplicationJSON, `{"shape":{"kind":"circle","r":2.5}}`, `{"echo":"circle|2.5"}`},
+		{"custom-json-xml-clears-hidden", "/custom-json", fiber.MIMEApplicationXML, `<nestedCustomJSONRequest><Shape><Kind>circle</Kind><Radius>9.5</Radius></Shape></nestedCustomJSONRequest>`, `{"echo":"circle|0.0"}`},
+		{"root-unmarshaler-xml-clears-hidden", "/root-custom-json", fiber.MIMEApplicationXML, `<rootCustomJSONRequest><Account><Name>alice</Name><IsAdmin>true</IsAdmin></Account></rootCustomJSONRequest>`, `{"echo":"alice|false"}`},
 		{"custom-xml", "/custom-xml", fiber.MIMEApplicationXML, `<nestedCustomXMLRequest><Account><Legacy>alice</Legacy></Account></nestedCustomXMLRequest>`, `{"echo":"alice|false"}`},
 	}
 	for _, tc := range cases {

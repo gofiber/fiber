@@ -606,6 +606,7 @@ func newTypedBinding(t reflect.Type, method string) *typedBinding {
 				binding.paramOnly = newParamOnlyTypes()
 				binding.paramOnly.mark(t)
 				binding.paramOnly.prepare(t)
+				binding.hiddenJSON = newHiddenJSONTypes(t)
 			} else {
 				binding.paramOnly = binding.body.isolateNested()
 				binding.hiddenJSON = newHiddenJSONTypes(binding.body.typ)
@@ -688,6 +689,7 @@ func (b *typedBinding) bind(c fiber.Ctx, req any) (fieldSources, error) {
 	}
 	if hasBody && b.root != nil {
 		decoded := reflect.New(b.root)
+		mediaType := fiber.MIMEApplicationJSON
 		if b.strict {
 			body, err := readJSONBody(c)
 			if err != nil {
@@ -696,23 +698,31 @@ func (b *typedBinding) bind(c fiber.Ctx, req any) (fieldSources, error) {
 			if err := decodeOneJSON(json.NewDecoder(bytes.NewReader(body)), decoded.Interface()); err != nil {
 				return nil, typedBadRequest(err)
 			}
-		} else if err := bind.Body(decoded.Interface()); err != nil {
-			return nil, typedBadRequest(err)
+		} else {
+			if err := bind.Body(decoded.Interface()); err != nil {
+				return nil, typedBadRequest(err)
+			}
+			mediaType = bind.DecoderMediaType()
 		}
 		b.paramOnly.clearIn(decoded.Elem())
+		b.hiddenJSON.clearIn(decoded.Elem(), mediaType)
 		// Only the body's fields: a parameter field its UnmarshalJSON set is left to the parameter's source.
 		b.body.copyFieldsInto(dst, decoded.Elem(), sources)
 	} else if hasBody {
 		view := reflect.New(b.body.typ)
+		mediaType := fiber.MIMEApplicationJSON
 		if b.strict {
 			if err := decodeStrictJSON(c, view.Interface()); err != nil {
 				return nil, err
 			}
-		} else if err := bind.Body(view.Interface()); err != nil {
-			return nil, typedBadRequest(err)
+		} else {
+			if err := bind.Body(view.Interface()); err != nil {
+				return nil, typedBadRequest(err)
+			}
+			mediaType = bind.DecoderMediaType()
 		}
 		b.paramOnly.clearIn(view.Elem())
-		b.hiddenJSON.clearIn(view.Elem())
+		b.hiddenJSON.clearIn(view.Elem(), mediaType)
 		b.body.copyInto(dst, view.Elem(), sources, locationBody)
 	}
 	for _, source := range b.locations {
@@ -985,14 +995,25 @@ func decodesItself(t reflect.Type) bool {
 	return t == timeType || implementsMarshaler(t, jsonUnmarshalerType) || implementsMarshaler(t, textUnmarshalerType)
 }
 
-// hasCustomBodyDecoder reports whether a type implements its own decoder for any supported body format.
-func hasCustomBodyDecoder(t reflect.Type) bool {
-	return decodesItself(t) ||
-		implementsMarshaler(t, xmlUnmarshalerType) ||
-		implementsMarshaler(t, cborUnmarshalerType) ||
-		implementsMarshaler(t, msgpackUnmarshalerType) ||
-		implementsMarshaler(t, msgpUnmarshalerType) ||
-		implementsMarshaler(t, binaryUnmarshalerType)
+// decodesFormat reports whether t implements its own decoder for the request's decoded body mediaType.
+func decodesFormat(t reflect.Type, mediaType string) bool {
+	if t == timeType {
+		return true
+	}
+	switch mediaType {
+	case fiber.MIMEApplicationJSON:
+		return implementsMarshaler(t, jsonUnmarshalerType) || implementsMarshaler(t, textUnmarshalerType)
+	case fiber.MIMEApplicationXML, fiber.MIMETextXML:
+		return implementsMarshaler(t, xmlUnmarshalerType) || implementsMarshaler(t, textUnmarshalerType)
+	case fiber.MIMEApplicationCBOR:
+		return implementsMarshaler(t, cborUnmarshalerType) || implementsMarshaler(t, binaryUnmarshalerType) || implementsMarshaler(t, textUnmarshalerType)
+	case fiber.MIMEApplicationMsgPack:
+		return implementsMarshaler(t, msgpackUnmarshalerType) || implementsMarshaler(t, msgpUnmarshalerType) || implementsMarshaler(t, binaryUnmarshalerType) || implementsMarshaler(t, textUnmarshalerType)
+	case fiber.MIMEApplicationForm, fiber.MIMEMultipartForm:
+		return implementsMarshaler(t, textUnmarshalerType)
+	default:
+		return false
+	}
 }
 
 // bodyTypeChildren are the types a value of t holds that a rebuild descends into.
@@ -1195,7 +1216,7 @@ func (h hiddenJSONTypes) reach(t reflect.Type) bool {
 	visited := map[reflect.Type]bool{}
 	var walk func(t reflect.Type)
 	walk = func(t reflect.Type) {
-		if found || visited[t] || hasCustomBodyDecoder(t) {
+		if found || visited[t] || t == timeType {
 			return
 		}
 		visited[t] = true
@@ -1231,16 +1252,16 @@ func (h hiddenJSONTypes) reach(t reflect.Type) bool {
 	return found
 }
 
-func (h hiddenJSONTypes) clearIn(v reflect.Value) {
+func (h hiddenJSONTypes) clearIn(v reflect.Value, mediaType string) {
 	if len(h.reaches) == 0 {
 		return
 	}
-	h.clearValue(v, map[uintptr]bool{})
+	h.clearValue(v, mediaType, map[uintptr]bool{})
 }
 
-func (h hiddenJSONTypes) clearValue(v reflect.Value, visited map[uintptr]bool) {
+func (h hiddenJSONTypes) clearValue(v reflect.Value, mediaType string, visited map[uintptr]bool) {
 	t := v.Type()
-	if !h.reaches[t] {
+	if !h.reaches[t] || decodesFormat(t, mediaType) {
 		return
 	}
 	switch v.Kind() {
@@ -1249,17 +1270,17 @@ func (h hiddenJSONTypes) clearValue(v reflect.Value, visited map[uintptr]bool) {
 			return
 		}
 		visited[v.Pointer()] = true
-		h.clearValue(v.Elem(), visited)
+		h.clearValue(v.Elem(), mediaType, visited)
 	case reflect.Slice, reflect.Array:
 		for i := range v.Len() {
-			h.clearValue(v.Index(i), visited)
+			h.clearValue(v.Index(i), mediaType, visited)
 		}
 	case reflect.Map:
 		iter := v.MapRange()
 		for iter.Next() {
 			elem := reflect.New(t.Elem()).Elem()
 			elem.Set(iter.Value())
-			h.clearValue(elem, visited)
+			h.clearValue(elem, mediaType, visited)
 			v.SetMapIndex(iter.Key(), elem)
 		}
 	case reflect.Struct:
@@ -1270,7 +1291,7 @@ func (h hiddenJSONTypes) clearValue(v reflect.Value, visited map[uintptr]bool) {
 					if isHiddenBodyField(&field) {
 						zeroExportedFields(v.Field(i))
 					} else if promotedEmbed(&field) {
-						h.clearValue(v.Field(i), visited)
+						h.clearValue(v.Field(i), mediaType, visited)
 					}
 				}
 				continue
@@ -1282,7 +1303,7 @@ func (h hiddenJSONTypes) clearValue(v reflect.Value, visited map[uintptr]bool) {
 				continue
 			}
 			if fv := v.Field(i); fv.CanSet() {
-				h.clearValue(fv, visited)
+				h.clearValue(fv, mediaType, visited)
 			}
 		}
 	default:
