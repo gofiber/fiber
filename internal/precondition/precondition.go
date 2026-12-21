@@ -71,6 +71,20 @@ func Left(ctx *fasthttp.RequestCtx) bool {
 	return ctx.UserValue(leftKey{}) != nil
 }
 
+// headKey is the user value under which SendForHead asks the file server for the file of a HEAD.
+type headKey struct{}
+
+// SendForHead tells the file server that runs for ctx to answer a HEAD with the file it sends a GET, as the
+// stream it sends it as. The file server reads no file for a HEAD, and answers with the length of the file alone,
+// so a caller that gives the response of a GET other fields than the file server writes, as a compression
+// middleware gives it a coding, has nothing to give them to: the HEAD would go out as another response than its
+// GET (RFC 9110 §9.3.2). The request is served as it came but for its method, so a Range or a condition selects
+// what it does for the GET, and the server sends no content in answer to a HEAD, whatever the response holds: the
+// file is opened, and read only by a caller that reads the stream.
+func SendForHead(ctx *fasthttp.RequestCtx) {
+	ctx.SetUserValue(headKey{}, struct{}{})
+}
+
 // Wrap returns handler, a fasthttp file server, run under the preconditions of
 // the request that the file server does not evaluate itself. canonical says
 // whether the request header stores its names in fasthttp's canonical form,
@@ -95,9 +109,19 @@ func Left(ctx *fasthttp.RequestCtx) bool {
 //nolint:revive // flag-parameter: canonical is a property of the header store
 func Wrap(handler fasthttp.RequestHandler, canonical bool) fasthttp.RequestHandler {
 	return func(ctx *fasthttp.RequestCtx) {
-		serve(ctx, handler, canonical)
+		serveHead(ctx, handler, canonical)
 		capLastModified(&ctx.Response)
 	}
+}
+
+// serveHead runs serve, for a HEAD the caller asked the file of as the GET it stands for, see SendForHead. The
+// method is put back for the rest of the chain, also when the handler panics.
+func serveHead(ctx *fasthttp.RequestCtx, handler fasthttp.RequestHandler, canonical bool) { //nolint:revive // flag-parameter: see Wrap
+	if ctx.IsHead() && ctx.UserValue(headKey{}) != nil {
+		ctx.Request.Header.SetMethod(fasthttp.MethodGet)
+		defer ctx.Request.Header.SetMethod(fasthttp.MethodHead)
+	}
+	serve(ctx, handler, canonical)
 }
 
 // The names the wrapper reads on every request, spelled as fasthttp files them, so that a read skips normalizing
