@@ -3,6 +3,7 @@ package fiber
 import (
 	"context"
 	"crypto/tls"
+	"io"
 	"math"
 	"net"
 	"net/http/httptest"
@@ -268,5 +269,104 @@ func Benchmark_CopyContext(b *testing.B) {
 		}
 		done()
 		k.Release()
+	}
+}
+
+// fieldCtx is a custom Ctx that keeps the context of Context in a field of its own rather than in the Locals.
+type fieldCtx struct {
+	ctx context.Context //nolint:containedctx // what the test is about
+	DefaultCtx
+}
+
+func (c *fieldCtx) Context() context.Context {
+	if c.ctx == nil {
+		return context.Background()
+	}
+	return c.ctx
+}
+
+func (c *fieldCtx) SetContext(ctx context.Context) { c.ctx = ctx }
+
+func (c *fieldCtx) Reset(fctx *fasthttp.RequestCtx) {
+	c.ctx = nil
+	c.DefaultCtx.Reset(fctx)
+}
+
+// Test_CopyContext_CustomCtx gives a context built of a copy the context of Context of the request whatever the
+// app's own Ctx keeps it in: one that holds it in a field of its own does not find it among the Locals.
+func Test_CopyContext_CustomCtx(t *testing.T) {
+	t.Parallel()
+	app := NewWithCustomCtx(func(app *App) CustomCtx { return &fieldCtx{DefaultCtx: *NewDefaultCtx(app)} })
+	k := copyOf(t, app, nil)
+	c, done := k.Ctx()
+	defer done()
+	require.Equal(t, "trace", c.Context().Value(copyKey{}))
+	require.Equal(t, "alice", c.Locals("user"))
+}
+
+// Test_CopyContext_Abandoned leaves what a context was built on alone once a handler abandoned the context, as the
+// sse middleware does to go on with it: the handler still reads it, so it is neither reset nor built on again.
+func Test_CopyContext_Abandoned(t *testing.T) {
+	t.Parallel()
+	k := copyOf(t, New(), nil)
+	kept, done := k.Ctx()
+	kept.Abandon()
+	kept.Locals("kept", "by the handler")
+	done()
+	for range 20 {
+		c, giveBack := k.Ctx()
+		require.NotSame(t, kept.RequestCtx(), c.RequestCtx(), "a context was built on what an abandoned one still holds")
+		giveBack()
+	}
+	require.Equal(t, "by the handler", kept.Locals("kept"))
+	require.Equal(t, "alice", kept.Locals("user"))
+	require.Equal(t, MethodPost, kept.Method())
+}
+
+// closeStream is a response body whose Close runs a function, as the body of an sse stream that never started
+// runs its OnDiscard.
+type closeStream struct {
+	onClose func()
+}
+
+func (*closeStream) Read([]byte) (int, error) { return 0, io.EOF }
+
+func (s *closeStream) Close() error {
+	s.onClose()
+	return nil
+}
+
+// Test_CopyContext_ResponseStream keeps a later context clear of a Local that the body stream of an earlier one
+// stored as it was closed, which happens as the context is given back, and lets that Close still read the Locals.
+func Test_CopyContext_ResponseStream(t *testing.T) {
+	t.Parallel()
+	k := copyOf(t, New(), nil)
+	late := new(copyCloser)
+	seen := make([]any, 0, 20)
+	for i := range 20 {
+		c, done := k.Ctx()
+		require.Nil(t, c.Locals("late"), "context %d holds a Local an earlier one stored", i)
+		fctx := c.RequestCtx()
+		fctx.Response.SetBodyStream(&closeStream{onClose: func() {
+			seen = append(seen, fctx.UserValue("user"))
+			fctx.SetUserValue("late", late)
+		}}, -1)
+		done()
+	}
+	require.Len(t, seen, 20)
+	require.NotContains(t, seen, nil, "the Locals were gone when the body stream was closed")
+	require.Zero(t, late.closed.Load())
+}
+
+// Test_CopyContext_Timeout does not build a later context on what one was built on whose handler set a timeout
+// response: that stays on a RequestCtx through its reset, as a hijack does.
+func Test_CopyContext_Timeout(t *testing.T) {
+	t.Parallel()
+	k := copyOf(t, New(), nil)
+	for i := range 20 {
+		c, done := k.Ctx()
+		require.Nil(t, c.RequestCtx().LastTimeoutErrorResponse(), "context %d was built on a timed-out one", i)
+		c.RequestCtx().TimeoutErrorWithResponse(&fasthttp.Response{})
+		done()
 	}
 }

@@ -1,6 +1,7 @@
 package fiber
 
 import (
+	"context"
 	"crypto/tls"
 	"io"
 	"net"
@@ -26,6 +27,7 @@ import (
 // without being copied in an app that does not set Config.Immutable.
 type ContextCopy struct {
 	app    *App
+	ctx    context.Context //nolint:containedctx // c.Context() of a custom Ctx, which may keep it outside the Locals; nil for the default Ctx
 	remote net.Addr
 	local  net.Addr
 	tls    *tls.ConnectionState // nil for a request that did not come over TLS
@@ -60,6 +62,11 @@ func CopyContext(c Ctx) *ContextCopy {
 	fctx.VisitUserValuesAll(func(key, value any) {
 		k.locals = append(k.locals, copiedLocal{key: key, value: value})
 	})
+	// The default Ctx keeps the context of c.Context() among the Locals, which were just copied. A custom Ctx may
+	// keep it elsewhere, such as in a field of its own.
+	if _, isDefault := c.(*DefaultCtx); !isDefault {
+		k.ctx = c.Context()
+	}
 	return k
 }
 
@@ -93,13 +100,16 @@ func (k *ContextCopy) Ctx() (c Ctx, done func()) { //nolint:nonamedreturns // th
 		fctx.SetUserValue(k.locals[i].key, k.locals[i].value)
 	}
 	acquired := app.AcquireCtx(fctx)
+	if k.ctx != nil {
+		acquired.SetContext(k.ctx)
+	}
 	return acquired, func() { cc.release(app, acquired) }
 }
 
 // Release gives k back, once. Neither k nor a Ctx built of it may be used
 // after it.
 func (k *ContextCopy) Release() {
-	k.app, k.remote, k.local, k.tls = nil, nil, nil, nil
+	k.app, k.ctx, k.remote, k.local, k.tls = nil, nil, nil, nil, nil
 	clear(k.locals)
 	k.locals = k.locals[:0]
 	k.header.Reset()
@@ -121,8 +131,17 @@ var copiedCtxPool sync.Pool
 
 // release gives back c, the Ctx built on cc, and cc.
 func (cc *copiedCtx) release(app *App, c CustomCtx) {
+	// A handler that abandoned the Ctx goes on with it, as the handler of an sse stream does, and so with what the
+	// Ctx was built on: that is neither reset nor built on again, and is left to the garbage collector.
+	abandoned := c.IsAbandoned()
 	app.ReleaseCtx(c)
+	if abandoned {
+		return
+	}
 	fctx := &cc.fctx
+	// The response first: closing its body stream may still read the Locals, and store one, which is then taken
+	// off with the others.
+	fctx.Response.Reset()
 	// The reset closes the values that close, as fasthttp's server does as a request ends. None is this Ctx's to
 	// close: those copied are the request's, and one a handler stored is the handler's. They are taken off first.
 	removable := true
@@ -144,11 +163,10 @@ func (cc *copiedCtx) release(app *App, c CustomCtx) {
 	clear(cc.keys)
 	cc.keys = cc.keys[:0]
 	fctx.Request.Reset()
-	fctx.Response.Reset()
 	cc.conn = copyConn{}
 	cc.tls = tlsCopyConn{}
-	if fctx.Hijacked() {
-		return // a hijack stays on a RequestCtx through its reset, so it is not built on again
+	if fctx.Hijacked() || fctx.LastTimeoutErrorResponse() != nil {
+		return // a hijack and a timeout response stay on a RequestCtx through its reset, so it is not built on again
 	}
 	copiedCtxPool.Put(cc)
 }

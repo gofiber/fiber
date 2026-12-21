@@ -94,7 +94,10 @@ func Test_NewOriginList_Empty(t *testing.T) {
 
 func Test_NewOriginList_Invalid(t *testing.T) {
 	t.Parallel()
-	for _, entry := range []string{"app.example.com", "https://app.example.com/path", "https://user@app.example.com", "https://*", "https://app.example.com?x=1", ""} {
+	for _, entry := range []string{
+		"app.example.com", "//app.example.com", "://app.example.com", "//*.example.com", "https://app.example.com/path",
+		"https://user@app.example.com", "https://*", "https://app.example.com?x=1", "",
+	} {
 		t.Run(entry, func(t *testing.T) {
 			t.Parallel()
 			_, err := NewOriginList("https://ok.example", entry)

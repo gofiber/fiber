@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"strings"
 
 	originpkg "github.com/gofiber/fiber/v3/internal/origin"
 	"github.com/gofiber/fiber/v3/internal/schemehost"
@@ -54,18 +55,28 @@ func NewOriginList(entries ...string) (OriginList, error) {
 	var list OriginList
 	origins := make([]string, 0, len(entries))
 	for _, entry := range entries {
-		if utils.TrimSpace(entry) == "*" {
+		trimmed := utils.TrimSpace(entry)
+		if trimmed == "*" {
 			list.all = true
 			continue
+		}
+		// An entry without a scheme, as "//app.example.com", would be listed as an origin no browser sends.
+		if scheme, _, found := strings.Cut(trimmed, "://"); !found || scheme == "" {
+			return OriginList{}, invalidOrigin(entry)
 		}
 		origins = append(origins, entry)
 	}
 	allowed, invalid, ok := originpkg.ParseAllowList(origins, originpkg.AnyScheme)
 	if !ok {
-		return OriginList{}, fmt.Errorf("%w: %q is no origin such as \"https://app.example.com\"", ErrInvalidOrigin, invalid)
+		return OriginList{}, invalidOrigin(invalid)
 	}
 	list.allowed = allowed
 	return list, nil
+}
+
+// invalidOrigin returns the error for entry, an entry of a list that is no origin.
+func invalidOrigin(entry string) error {
+	return fmt.Errorf("%w: %q is no origin such as \"https://app.example.com\"", ErrInvalidOrigin, entry)
 }
 
 // Allows reports whether origin, the value of an Origin header, is on the list:
