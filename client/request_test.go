@@ -226,6 +226,18 @@ func (e clientTestBMultiValue[T]) runIter(t *testing.T, all func(r T) iter.Seq2[
 
 		require.Len(t, got, 2)
 	})
+
+	t.Run("append to one key's values", func(t *testing.T) {
+		t.Parallel()
+		r := e.fresh(t)
+		e.addMany(r, clientAMultiEntries)
+		got := maps.Collect(all(r))
+		foo := append([]string(nil), got["foo"]...)
+
+		got["bar"] = append(got["bar"], "extra")
+
+		require.Equal(t, foo, got["foo"])
+	})
 }
 
 // clientTestBSingleValue is [clientTestBMultiValue] for the kinds of single-valued
