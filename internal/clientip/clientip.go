@@ -1,14 +1,18 @@
-// Package clientip resolves the client address of a request: it reads the peer the
-// request came from (PeerIP, ReadPeer), judges whether a ProxyHeader entry is a
-// trusted proxy's (Trust), and tells a middleware the address c.IP() returns and
-// where that address came from (Of), which only package fiber can answer.
+// Package clientip resolves the client address of a request: from the peer the
+// request came from, the trust settings and the ProxyHeader, it works out the
+// address c.IP() returns and where that address came from.
 //
-// Behind trusted proxies c.IP() can be a proxy's own address, standing in for a
-// client whose entry in the ProxyHeader is not an IP address. A middleware that
-// decides by c.IP(), as ipfilter does, has to tell that address from a client's,
-// and only the walk that chose it knows which it is. The walk is unexported, and
-// importing fiber here would be a cycle, so package fiber installs a reader, as it
-// does for appconfig.
+// PeerIP, ReadPeer and FromPeer read the peer, and Trust says whether an address
+// is a trusted proxy's. Raw reads a trusted proxy's ProxyHeader as sent, and Walk
+// walks it. Package fiber gathers these inputs from a request and its config.
+//
+// Behind trusted proxies, c.IP() can be a proxy's own address, standing in for a
+// client whose ProxyHeader entry is not an IP address, or the 0.0.0.0 that stands
+// in for the missing address of a peer on a Unix socket. A middleware that decides
+// by c.IP(), as ipfilter does, has to tell those apart from a client's address,
+// and Of gives it the Address that c.IP() was read from. Only package fiber can
+// read that for a context, and importing fiber here would create a cycle, so fiber
+// installs the reader, as it does for appconfig.
 package clientip
 
 import (
@@ -19,27 +23,49 @@ import (
 type Source uint8
 
 const (
-	// Peer is the peer's address: no ProxyHeader is read for the request, because
-	// the peer is not a trusted proxy or no ProxyHeader is set.
+	// Peer is the peer's own address: no ProxyHeader is read, because the peer is
+	// not a trusted proxy or no ProxyHeader is set.
 	Peer Source = iota
-	// Entry is an entry of the ProxyHeader, or its whole value without
-	// EnableIPValidation.
-	Entry
-	// NoEntry is what c.IP() returns when the ProxyHeader holds no entry: the
-	// peer's address with EnableIPValidation, and "" without it.
-	NoEntry
+	// ClientEntry is the first entry of the ProxyHeader, from the right, that is
+	// not a trusted proxy's, read with EnableIPValidation.
+	ClientEntry
+	// LeftmostProxy is the leftmost entry of a ProxyHeader in which every entry is
+	// a trusted proxy, read with EnableIPValidation.
+	LeftmostProxy
 	// FellBack is the last trusted proxy the walk passed, or the peer: the walk
 	// ended on an entry that is not an IP address, and nothing left of it is read.
 	FellBack
+	// NoEntry is what c.IP() returns when the ProxyHeader holds no entry: the
+	// peer's address with EnableIPValidation, and "" without it.
+	NoEntry
+	// RawValue is the whole value of the ProxyHeader, as sent, read without
+	// EnableIPValidation.
+	RawValue
 	// Custom is what a context that overrides IP() returns, when that differs from
 	// what the walk chose.
 	Custom
 )
 
+// Address is the client address of a request, as client-address resolution found
+// it.
+type Address struct {
+	// IP is what c.IP() returns.
+	IP string
+	// Source says where IP came from.
+	Source Source
+	// Peer is how the request's peer is connected. A peer on neither TCP nor UDP
+	// has no address, so when IP is that peer's, it is 0.0.0.0.
+	Peer Transport
+	// UnixSocket reports whether the request came over a Unix socket, as
+	// c.IsFromUnixSocket() answers. It follows Peer unless the context overrides
+	// IsFromUnixSocket().
+	UnixSocket bool
+}
+
 var (
 	// read answers Of. Every caller holds a fiber.Ctx and so has imported
 	// fiber, whose init is ordered before them, and none can see this one.
-	read = func(any) (string, Source) { return "", Peer }
+	read = func(any) Address { return Address{} }
 	// readOnce makes "installed once, before main" true of the code rather
 	// than of a comment: without it any package could change the address every
 	// app reads, and could do it while requests are being served.
@@ -50,15 +76,15 @@ var (
 // calls and a nil reader are ignored.
 //
 // Package fiber calls this from its init. Nothing else should call it.
-func SetReader(fn func(c any) (string, Source)) {
+func SetReader(fn func(c any) Address) {
 	if fn == nil {
 		return
 	}
 	readOnce.Do(func() { read = fn })
 }
 
-// Of returns what c.IP() returns for c, which must be a fiber.Ctx, and where that
-// address came from.
-func Of(c any) (string, Source) {
+// Of returns the client address of c, which must be a fiber.Ctx: what c.IP()
+// returns, where that came from and how the peer is connected.
+func Of(c any) Address {
 	return read(c)
 }
