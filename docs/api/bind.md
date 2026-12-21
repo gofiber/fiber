@@ -53,7 +53,7 @@ The binding sources have the following precedence:
 The request body is only included as a binding source when the request has both a non-empty body **and** a non-empty `Content-Type` header. Without a `Content-Type` the body is not read, so a streamed body stays available to [`BodyStream`](./ctx.md#bodystream).
 :::
 
-Each source fills only the top-level fields of `out` that are still at their zero value, so the first source in the order that provides a non-zero value for a field wins. A non-zero value you set on `out` before the call is never overwritten. A zero one counts as unset, so a source can fill it, and a zero value from an earlier source (`0`, `""`, `false`) does not stop a later source from filling the field. A nested struct, slice or map that an earlier source set, even partly, is kept as a whole, so a later source cannot fill its remaining zero fields. Fields promoted from an embedded struct, or from an embedded pointer to an exported struct type, merge one by one like the fields of `out` itself, also into the struct such a pointer points to when you set it before the call, so don't point it at a value shared between requests. An embedded struct that a built-in bind tag names, such as `json:"meta"`, counts as a nested struct. A configured [`StructValidator`](#validation) runs once, on the merged struct.
+Each source fills only the top-level fields of `out` that are still at their zero value, so the first source in the order that provides a non-zero value for a field wins. A non-zero value you set on `out` before the call is never overwritten. A zero one counts as unset, so a source can fill it, and a zero value from an earlier source (`0`, `""`, `false`) does not stop a later source from filling the field. A nested struct, slice or map that an earlier source set, even partly, is kept as a whole, so a later source cannot fill its remaining zero fields; [`MergeNested`](#mergenested) makes nested structs merge field by field instead. Fields promoted from an embedded struct, or from an embedded pointer to an exported struct type, merge one by one like the fields of `out` itself, also into the struct such a pointer points to when you set it before the call, so don't point it at a value shared between requests. An embedded struct that a built-in bind tag names, such as `json:"meta"`, counts as a nested struct. A configured [`StructValidator`](#validation) runs once, on the merged struct.
 
 `out` must be a non-nil pointer to a struct. Anything else, such as a map, returns `fiber.ErrUnprocessableEntity`. If a source fails to bind, `All` stops and returns that error without trying the remaining sources.
 
@@ -1143,6 +1143,58 @@ func (b *Bind) ValidationSkipped() bool
 skipped := c.Bind().ValidationSkipped()
 c.Bind().SkipValidation(true)
 defer c.Bind().SkipValidation(skipped)
+```
+
+### MergeNested
+
+By default, [`All`](#all) keeps a nested struct that an earlier source set, even partly, as a whole. `MergeNested(true)` makes it merge nested structs field by field, like the fields of `out` itself: the first source that provides a non-zero value for a nested field wins, and a later source fills the nested fields that are still zero.
+Like the other options, the setting applies to every later `All` of the request until you call `MergeNested` again. It changes nothing for the other bind methods.
+
+```go title="Signature"
+func (b *Bind) MergeNested(merge bool) *Bind
+```
+
+```go title="Example"
+type Address struct {
+    City string `json:"city" query:"city"`
+    Zip  string `json:"zip" query:"zip"`
+}
+
+type User struct {
+    Name    string  `json:"name"`
+    Address Address `json:"address" query:"address"`
+}
+
+app.Post("/users", func(c fiber.Ctx) error {
+    user := new(User)
+    if err := c.Bind().MergeNested(true).All(user); err != nil {
+        return err
+    }
+    return c.JSON(user)
+})
+```
+
+```bash
+curl -X POST "http://localhost:3000/users?address.zip=10001&address.city=Boston" \
+  -H "Content-Type: application/json" -d '{"name":"Alice","address":{"city":"New York"}}'
+# {"name":"Alice","address":{"city":"New York","zip":"10001"}}
+# Without MergeNested: {"name":"Alice","address":{"city":"New York","zip":""}}
+```
+
+The merge follows struct fields and pointers to structs, at any depth, including an embedded struct that a bind tag names. A slice, a map and an array are still kept as a whole, elements that are structs included, and so are a type with only unexported fields, such as `time.Time`, and a type that implements `encoding.TextUnmarshaler`, which the sources decode from one value: a body `"start":"09:00:00"` is not filled up from a query `?start=10:30:15`.
+
+:::caution
+Every other nested struct with exported fields is merged, also one whose fields only make sense together. With a field of type `sql.NullString`, a body `{"note":{"String":"","Valid":true}}` and a query `?note.String=x` give `{String: "x", Valid: true}`, a value neither source sent. Leave `MergeNested` off for such a struct, or bind it on its own.
+
+A pointer to a struct that is already set is filled in place, whether you set it on `out` before the call or an earlier source did. Don't point it at a value shared between requests, and don't let a custom binder, a converter or an `UnmarshalJSON` method do so, for example at an entry of a cache: a later source would write its values into that entry. A pointer back to a struct that is being merged, such as one to `out`, is not followed.
+:::
+
+### MergesNested
+
+`MergesNested` reports the setting `MergeNested` made, so code that changes it for its own binds, such as a middleware, can put back what it found.
+
+```go title="Signature"
+func (b *Bind) MergesNested() bool
 ```
 
 ## Reading the body yourself
