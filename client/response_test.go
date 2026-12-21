@@ -171,6 +171,16 @@ func Test_Response_Header(t *testing.T) {
 	require.Equal(t, "bar", resp.Header("foo"))
 }
 
+func Test_Response_Header_SetCookie(t *testing.T) {
+	t.Parallel()
+	const raw = "HTTP/1.1 200 OK\r\nSet-Cookie: a=1; Path=/\r\nSet-Cookie: b=2; Path=/; HttpOnly\r\nContent-Length: 0\r\n\r\n"
+	resp := clientTestBResponse(t)
+	require.NoError(t, resp.RawResponse.Read(bufio.NewReader(strings.NewReader(raw))))
+
+	require.Equal(t, "a=1; Path=/", resp.Header("Set-Cookie"))
+	require.Equal(t, "a=1; Path=/", resp.Header("set-cookie"))
+}
+
 // A field of the trailer section is not a header (RFC 9110 Section 6.5.1):
 // fasthttp's Peek and PeekAll fall through to that section, Header and Headers do not.
 func Test_Response_Header_TrailerSection(t *testing.T) {
