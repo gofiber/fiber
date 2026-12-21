@@ -1340,36 +1340,45 @@ func Test_Limiter_Sliding_RefusalGiveBackKeepsLaterRotation(t *testing.T) {
 	apptest.Expect(t, app, "/short", fiber.StatusForbidden)
 }
 
+// A request that fails after its window has ended gives its hit back to the previous window. The clock is the
+// test's: on the cached second clock the window ended only when a second happened to change mid-test, and a late
+// timestamp updater could move it two seconds at once, past both windows.
 func Test_Limiter_Sliding_Window_SkipFailedRequests_DecrementsPreviousWindow(t *testing.T) {
 	t.Parallel()
+	clock := clocktest.NewClock(time.Unix(1_700_000_000, 0))
+	inFail, releaseFail := make(chan struct{}), make(chan struct{})
 	app := fiber.New()
-
 	app.Use(New(Config{
-		Max:                2,
-		Expiration:         200 * time.Millisecond,
-		SkipFailedRequests: true,
-		LimiterMiddleware:  SlidingWindow{},
+		Max: 2, Expiration: time.Second, SkipFailedRequests: true, LimiterMiddleware: SlidingWindow{}, clock: clock.Now,
 	}))
-
 	app.Get("/:mode", func(c fiber.Ctx) error {
 		if c.Params("mode") == "fail" {
-			time.Sleep(300 * time.Millisecond)
+			close(inFail)
+			<-releaseFail
 			return c.SendStatus(fiber.StatusInternalServerError)
 		}
 		return c.SendStatus(fiber.StatusOK)
 	})
 
 	waitForFail := limiterTestAsync(t, app, apptest.Req(fiber.MethodGet, "/fail"))
+	apptest.Recv(t, inFail, 5*time.Second, "the failing request never reached its handler")
 
-	time.Sleep(220 * time.Millisecond)
+	// The window of the failing request ends while it is in flight, so its hit is in the previous window now.
+	clock.Add(time.Second)
+	resp := apptest.Expect(t, app, "/ok", fiber.StatusOK)
+	require.Equal(t, "0", resp.Header.Get(xRateLimitRemaining))
+	close(releaseFail)
 
-	apptest.Expect(t, app, "/ok", fiber.StatusOK)
-
-	resp := waitForFail()
+	resp = waitForFail()
 	require.Equal(t, fiber.StatusInternalServerError, resp.StatusCode)
 	require.Equal(t, "2", resp.Header.Get(xRateLimitLimit))
 	require.Equal(t, "1", resp.Header.Get(xRateLimitRemaining))
 	assert.NotEmpty(t, resp.Header.Get(xRateLimitReset))
+
+	// The hit of the request that succeeded is still in its window, the previous one once that has ended too.
+	clock.Add(time.Second)
+	resp = apptest.Expect(t, app, "/ok", fiber.StatusOK)
+	require.Equal(t, "0", resp.Header.Get(xRateLimitRemaining))
 }
 
 // A refusal is a 429, so SkipFailedRequests does not count it, as express-rate-limit does; without the option it counts.
