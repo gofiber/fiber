@@ -47,6 +47,20 @@ func forwardedFor(value string) *http.Request {
 	return apptest.Req(fiber.MethodGet, "/", apptest.WithHeaderIf(fiber.HeaderXForwardedFor, value))
 }
 
+// servePeer serves a GET / from peer to handler, with X-Forwarded-For set to header unless that is empty, and
+// returns the status of the answer. It is for a peer app.Test cannot be: one with an address of its own.
+func servePeer(handler fasthttp.RequestHandler, peer net.Addr, header string) int {
+	var req fasthttp.Request
+	req.SetRequestURI("http://example.com/")
+	if header != "" {
+		req.Header.Set(fiber.HeaderXForwardedFor, header)
+	}
+	fctx := &fasthttp.RequestCtx{}
+	fctx.Init(&req, peer, nil)
+	handler(fctx)
+	return fctx.Response.StatusCode()
+}
+
 // Test_Limiter_RequireClientIP pins that RequireClientIP refuses a request whose default key is not one IP address
 // before it is counted, and limits a request whose key is one address as before.
 func Test_Limiter_RequireClientIP(t *testing.T) {
@@ -176,12 +190,7 @@ func Test_Limiter_RequireClientIP_NoPeerAddress(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			var req fasthttp.Request
-			req.SetRequestURI("http://example.com/")
-			fctx := &fasthttp.RequestCtx{}
-			fctx.Init(&req, tc.peer, nil)
-			handler(fctx)
-			require.Equal(t, tc.want, fctx.Response.StatusCode())
+			require.Equal(t, tc.want, servePeer(handler, tc.peer, ""))
 		})
 	}
 }
@@ -326,15 +335,55 @@ func Test_Limiter_WarnsOnceWhenKeyIsNotOneIP(t *testing.T) {
 	handler := keyCheckApp(&rawProxied, New(Config{Max: 1000})).Handler()
 	var wg sync.WaitGroup
 	for range 16 {
-		wg.Go(func() {
-			var req fasthttp.Request
-			req.SetRequestURI("http://example.com/")
-			req.Header.Set(fiber.HeaderXForwardedFor, "junk, 203.0.113.7")
-			fctx := &fasthttp.RequestCtx{}
-			fctx.Init(&req, &net.TCPAddr{IP: net.IPv4zero, Port: 1234}, nil)
-			handler(fctx)
-		})
+		wg.Go(func() { servePeer(handler, &net.TCPAddr{IP: net.IPv4zero, Port: 1234}, "junk, 203.0.113.7") })
 	}
 	wg.Wait()
 	require.Equal(t, 6, warnings())
+}
+
+// Test_Limiter_WarningTellsAClientsValueFromThePeers pins which of the two warnings a key that names no address gets.
+// A ProxyHeader a client wrote, or what a custom IP() returns, can start like the ? and < that c.IP() writes for a
+// malformed peer address, and the client gets a new bucket with each such value, so that is warned about as a chain
+// is. It runs serially because it captures the package-global logger.
+// conventions:ignore parallel: replaces the package-global logger output and context format
+func Test_Limiter_WarningTellsAClientsValueFromThePeers(t *testing.T) {
+	logged := loggertest.CaptureContextLog(t, "")
+	const (
+		chain = "a client can get a new bucket"
+		empty = "share a bucket"
+	)
+	proxy := &net.TCPAddr{IP: net.IPv4zero, Port: 1234}
+	trusting := rawProxied
+	trusting.TrustProxyConfig = fiber.TrustProxyConfig{Loopback: true, Private: true, LinkLocal: true, UnixSocket: true}
+	socketProxied := rawProxied
+	socketProxied.TrustProxyConfig = fiber.TrustProxyConfig{UnixSocket: true}
+	for _, tc := range []struct {
+		peer   net.Addr
+		app    *fiber.App
+		name   string
+		header string
+		want   string
+	}{
+		{name: "a header that starts with <", app: keyCheckApp(&rawProxied, New(Config{Max: 100})), peer: proxy, header: "<a, 203.0.113.7", want: chain},
+		{name: "a header that starts with ?", app: keyCheckApp(&rawProxied, New(Config{Max: 100})), peer: proxy, header: "?b", want: chain},
+		{name: "a header that reads <nil>", app: keyCheckApp(&rawProxied, New(Config{Max: 100})), peer: proxy, header: "<nil>", want: chain},
+		{name: "a custom IP() that starts with <", app: customCtxApp(withIP("<a>"), New(Config{Max: 100})), peer: proxy, want: chain},
+		{name: "a malformed peer address", app: keyCheckApp(&fiber.Config{}, New(Config{Max: 100})), peer: &net.TCPAddr{IP: net.IP{1, 2, 3}}, want: empty},
+		{name: "a peer address of no bytes", app: keyCheckApp(&fiber.Config{}, New(Config{Max: 100})), peer: &net.TCPAddr{IP: net.IP{}}, want: empty},
+		{name: "a malformed peer address, raw ProxyHeader", app: keyCheckApp(&rawProxied, New(Config{Max: 100})), peer: &net.TCPAddr{IP: net.IP{1, 2, 3}}, header: "203.0.113.7", want: empty},
+		{name: "a malformed peer address, every kind of proxy trusted", app: keyCheckApp(&trusting, New(Config{Max: 100})), peer: &net.TCPAddr{IP: net.IP{127, 0, 0}}, header: "203.0.113.7", want: empty},
+		{name: "a custom IP() that starts with <, malformed peer address", app: customCtxApp(withIP("<a>"), New(Config{Max: 100})), peer: &net.TCPAddr{IP: net.IP{1, 2, 3}}, want: chain},
+		{name: "a malformed peer address on UDP", app: keyCheckApp(&fiber.Config{}, New(Config{Max: 100})), peer: &net.UDPAddr{IP: net.IP{1, 2, 3}}, want: empty},
+		{name: "a header that reads <nil> from a Unix socket", app: keyCheckApp(&socketProxied, New(Config{Max: 100})), peer: &net.UnixAddr{Name: "/run/app.sock", Net: "unix"}, header: "<nil>", want: chain},
+		{name: "no ProxyHeader from the proxy", app: keyCheckApp(&rawProxied, New(Config{Max: 100})), peer: proxy, want: empty},
+	} {
+		before := logged.Len()
+		handler := tc.app.Handler()
+		for range 2 {
+			require.Equal(t, fiber.StatusOK, servePeer(handler, tc.peer, tc.header), tc.name)
+		}
+		got := logged.String()[before:]
+		require.Equal(t, 1, strings.Count(got, "limiter:"), "%s: one warning, got %q", tc.name, got)
+		require.Contains(t, got, tc.want, tc.name)
+	}
 }

@@ -1,11 +1,13 @@
 package limiter
 
 import (
+	"net"
 	"sync/atomic"
 
 	"github.com/gofiber/utils/v2"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/clientip"
 	"github.com/gofiber/fiber/v3/log"
 )
 
@@ -57,11 +59,11 @@ func noAddress(key string) bool {
 	return key == "" || key[0] == '?' || key[0] == '<'
 }
 
-// warn logs that key, a default key, is not one IP address. Each of its two causes is logged once for the limiter,
-// so a harmless first one, such as a health check the proxy sends without a ProxyHeader, hides no chain. The key is
-// left out: the client wrote it.
-func (k *keyCheck) warn(key string) {
-	if noAddress(key) {
+// warn logs that key, the default key of c, is not one IP address. Each of its two causes is logged once for the
+// limiter, so a harmless first one, such as a health check the proxy sends without a ProxyHeader, hides no chain. The
+// key is left out: the client wrote it.
+func (k *keyCheck) warn(c fiber.Ctx, key string) {
+	if fromPeer(c, key) {
 		if !k.warnedEmpty.Load() && k.warnedEmpty.CompareAndSwap(false, true) {
 			log.Warn("limiter: c.IP(), the default key, is empty or names no address: the trusted proxy sent no " +
 				"ProxyHeader, the peer has no address or a malformed one, or the app's context overrides IP(), so " +
@@ -75,4 +77,22 @@ func (k *keyCheck) warn(key string) {
 			"sends; set EnableIPValidation when ProxyHeader is a chain such as X-Forwarded-For, or set a " +
 			"KeyGenerator, and set RequireClientIP to refuse such requests")
 	}
+}
+
+// fromPeer reports whether key, a c.IP() of c that is not one IP address, is one no client chose: it is empty, or it
+// is what c.IP() writes for the peer of c, whose address is malformed. A ProxyHeader a client wrote, or the IP() of a
+// custom context, can start with the same ? or <, and a client can vary that. A peer whose address is malformed is
+// no trusted proxy, so its ProxyHeader is not read. The peer's address is written out only when it is malformed.
+func fromPeer(c fiber.Ctx, key string) bool {
+	if key == "" {
+		return true
+	}
+	if !noAddress(key) {
+		return false
+	}
+	peer, transport := clientip.PeerIP(c.RequestCtx().RemoteAddr())
+	if transport != clientip.OnIP || len(peer) == net.IPv4len || len(peer) == net.IPv6len {
+		return false
+	}
+	return key == peer.String()
 }
