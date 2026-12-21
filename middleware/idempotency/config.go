@@ -15,7 +15,7 @@ import (
 var ErrInvalidIdempotencyKey error = fiber.NewError(fiber.StatusBadRequest, "invalid idempotency key")
 
 // ErrReusedIdempotencyKey is returned for a request whose key was stored for another request: one with another
-// method or path, or one whose Config.Fingerprint digest differs. It answers 422 Unprocessable Content, as
+// method, host or path, or one whose Config.Fingerprint digest differs. It answers 422 Unprocessable Content, as
 // draft-ietf-httpapi-idempotency-key-header-09 Section 2.7 asks; the stored response is not sent.
 var ErrReusedIdempotencyKey = fiber.NewError(fiber.StatusUnprocessableEntity, "idempotency key reused with a different request")
 
@@ -73,7 +73,7 @@ type Config struct {
 	// refused with 413 and one that fails to read with 400, and the handler does not run. The handler finds the
 	// body read, with no stream left.
 	//
-	// Optional. Default: nil (a key reused on the same method and path with another payload gets the stored
+	// Optional. Default: nil (a key reused on the same method, host and path with another payload gets the stored
 	// response)
 	Fingerprint func(c fiber.Ctx) []byte
 

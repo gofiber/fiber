@@ -74,6 +74,76 @@ func Test_New_KeyBelongsToMethodAndPath(t *testing.T) {
 	}
 }
 
+// Test_New_KeyBelongsToHost pins that a key is replayed only to the host it was stored for, since a host picks the
+// route as a path does: under app.Domain two hosts have handlers of their own for one path. The host is
+// c.Hostname() as a Domain route compares it, so its letter case, a trailing dot and the port make no other host.
+func Test_New_KeyBelongsToHost(t *testing.T) {
+	t.Parallel()
+	const replayed, refused = fiber.StatusOK, fiber.StatusUnprocessableEntity
+	for _, tc := range []struct {
+		name, host string
+		status     int
+	}{
+		{name: "same host", host: "a.example.com", status: replayed},
+		{name: "other letter case", host: "A.Example.COM", status: replayed},
+		{name: "trailing dot", host: "a.example.com.", status: replayed},
+		{name: "with a port", host: "a.example.com:8080", status: replayed},
+		{name: "other host", host: "b.example.com", status: refused},
+		{name: "subdomain of the host", host: "x.a.example.com", status: refused},
+		{name: "no host", host: "", status: refused},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Use(New(Config{Storage: &storagetest.Memory{}, Lock: &stubLock{}}))
+			calls := 0
+			tenant := func(name string) fiber.Handler {
+				return func(c fiber.Ctx) error {
+					calls++
+					return c.SendString(name)
+				}
+			}
+			app.Domain("a.example.com").Post("/payments", tenant("tenant a"))
+			app.Domain("b.example.com").Post("/payments", tenant("tenant b"))
+			app.Post("/payments", tenant("any host"))
+			on := func(host string) *http.Request {
+				req := keyedRequest(fiber.MethodPost, "/payments", "")
+				req.Host = host
+				return req
+			}
+
+			apptest.ExpectBody(t, app, on("a.example.com"), fiber.StatusOK, "tenant a")
+			want := "tenant a"
+			if tc.status == refused {
+				want = reusedKeyBody
+			}
+			apptest.ExpectBody(t, app, on(tc.host), tc.status, want)
+			require.Equal(t, 1, calls, "the handler runs once for the key")
+		})
+	}
+}
+
+// Test_New_KeyBelongsToHost_ForwardedHost pins that the host is the one the app routes by: behind a trusted proxy
+// that is X-Forwarded-Host, and the Host the proxy itself sent is not compared.
+func Test_New_KeyBelongsToHost_ForwardedHost(t *testing.T) {
+	t.Parallel()
+	app := fiber.New(fiber.Config{TrustProxy: true, TrustProxyConfig: fiber.TrustProxyConfig{Proxies: []string{"0.0.0.0"}}})
+	app.Use(New(Config{Storage: &storagetest.Memory{}, Lock: &stubLock{}}))
+	app.Post("/payments", func(c fiber.Ctx) error { return c.SendString(c.Hostname()) })
+	via := func(proxyHost, forwarded string) *http.Request {
+		req := keyedRequest(fiber.MethodPost, "/payments", "")
+		req.Host = proxyHost
+		req.Header.Set(fiber.HeaderXForwardedHost, forwarded)
+		return req
+	}
+
+	apptest.ExpectBody(t, app, via("app-1.internal", "a.example.com"), fiber.StatusOK, "a.example.com")
+	apptest.ExpectBody(t, app, via("app-2.internal", "a.example.com"), fiber.StatusOK, "a.example.com")
+	// fasthttp writes the Host of a request in lower case; a forwarded host arrives as the proxy spelled it.
+	apptest.ExpectBody(t, app, via("app-1.internal", "A.Example.com."), fiber.StatusOK, "a.example.com")
+	apptest.ExpectBody(t, app, via("app-1.internal", "b.example.com"), fiber.StatusUnprocessableEntity, reusedKeyBody)
+}
+
 // Test_New_KeyBelongsToMethodAndPath_KeyScope pins that the method and path are compared within a scope: a key
 // reused on another route by the same user is refused, and another user's request with that key runs on its own.
 func Test_New_KeyBelongsToMethodAndPath_KeyScope(t *testing.T) {
@@ -157,9 +227,10 @@ func Test_acquireDigester_PoolHoldsSomethingElse(t *testing.T) {
 	fctx := &fasthttp.RequestCtx{}
 	fctx.Request.Header.SetMethod(fiber.MethodPost)
 	fctx.Request.SetRequestURI("/payments")
+	fctx.Request.Header.SetHost("Pay.Example.com.:8443")
 	c := apptest.CtxFor(t, fiber.New(), fctx)
-	// The digest, taken without the pool: each part after its length.
-	want := sha256.Sum256([]byte("\x04POST\x09/payments"))
+	// The digest, taken without the pool: each part after its length, the host as a Domain route compares it.
+	want := sha256.Sum256([]byte("\x04POST\x0fpay.example.com\x09/payments"))
 
 	// One P, so the digest is taken on the P the pool was emptied on: emptying it does not reach a hasher that
 	// another P keeps to itself, which this goroutine would find if it moved there.

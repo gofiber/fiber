@@ -156,7 +156,7 @@ func New(config ...Config) fiber.Handler {
 			if _, err := res.UnmarshalMsg(val); err != nil {
 				return false, fmt.Errorf("failed to unmarshal response: %w", err)
 			}
-			// A response an earlier version stored names no method or path, and is replayed as it was then.
+			// A response an earlier version stored names no method, host or path, and is replayed as it was then.
 			if len(res.Route) != 0 && subtle.ConstantTimeCompare(res.Route, route[:]) != 1 {
 				return true, ErrReusedIdempotencyKey
 			}
@@ -259,7 +259,7 @@ func New(config ...Config) fiber.Handler {
 			return c.Next()
 		}
 
-		// The method and path a stored response must have been stored for. Taken before the handler runs,
+		// The method, host and path a stored response must have been stored for. Taken before the handler runs,
 		// which may rewrite the request.
 		// It is handed on by value, so that it stays off the heap.
 		route := routeDigest(c)
