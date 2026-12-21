@@ -3,6 +3,7 @@ package idempotency
 import (
 	"crypto/sha256"
 	"net/http"
+	"runtime"
 	"strconv"
 	"testing"
 	"time"
@@ -150,8 +151,8 @@ func Test_New_KeyBelongsToMethodAndPath_HandlerRewritesPath(t *testing.T) {
 // is no hasher. sync.Pool is typed as any, so a hasher is built rather than trusted. The test empties the pool and
 // has it hand out sentinels, so the digest that follows is taken with a hasher built for it.
 //
-// Not parallel: it changes what the shared pool hands out, and puts that back.
-// conventions:ignore parallel: empties the shared digesterPool and replaces its New for the length of the test
+// Not parallel: it changes what the shared pool hands out and runs on one P, and puts both back.
+// conventions:ignore parallel: empties the shared digesterPool, replaces its New and sets GOMAXPROCS for the length of the test
 func Test_acquireDigester_PoolHoldsSomethingElse(t *testing.T) {
 	fctx := &fasthttp.RequestCtx{}
 	fctx.Request.Header.SetMethod(fiber.MethodPost)
@@ -159,6 +160,11 @@ func Test_acquireDigester_PoolHoldsSomethingElse(t *testing.T) {
 	c := apptest.CtxFor(t, fiber.New(), fctx)
 	// The digest, taken without the pool: each part after its length.
 	want := sha256.Sum256([]byte("\x04POST\x09/payments"))
+
+	// One P, so the digest is taken on the P the pool was emptied on: emptying it does not reach a hasher that
+	// another P keeps to itself, which this goroutine would find if it moved there.
+	procs := runtime.GOMAXPROCS(1)
+	t.Cleanup(func() { runtime.GOMAXPROCS(procs) })
 
 	newDigester := digesterPool.New
 	t.Cleanup(func() { digesterPool.New = newDigester })
