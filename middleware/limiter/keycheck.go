@@ -49,11 +49,12 @@ func (k *keyCheck) oneIP(c fiber.Ctx, key string) bool {
 	return !mode.raw || utils.IsIPv4(key) || utils.IsIPv6(key)
 }
 
-// noAddress reports whether key, a c.IP(), names no address at all, which it can under any settings: it is empty for
-// a peer whose address is missing, and ? followed by the bytes, as net.IP writes them, for one whose address has
-// neither 4 nor 16 of them. No IP address starts with ?, so the test costs one comparison.
+// noAddress reports whether key, a c.IP(), names no address at all, which it can under any settings. It is empty for
+// a peer whose address is missing. For one whose address has neither 4 nor 16 bytes it is what net.IP writes: <nil>
+// for no bytes, and ? followed by the bytes otherwise. No IP address starts with ? or <, so the test costs two
+// comparisons, and these are all that Fiber's own c.IP() answers with for a peer besides an address.
 func noAddress(key string) bool {
-	return key == "" || key[0] == '?'
+	return key == "" || key[0] == '?' || key[0] == '<'
 }
 
 // warn logs that key, a default key, is not one IP address. Each of its two causes is logged once for the limiter,

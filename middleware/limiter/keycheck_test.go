@@ -158,8 +158,8 @@ func Test_Limiter_RequireClientIP_TwoApps(t *testing.T) {
 }
 
 // Test_Limiter_RequireClientIP_NoPeerAddress pins that a request whose peer has no address, so that c.IP() is
-// empty, or a malformed one, which c.IP() writes as ? and its bytes, is refused under any settings of the app, and
-// not only when the app reads c.IP() from a ProxyHeader.
+// empty, or a malformed one, which c.IP() writes as ? and its bytes or, when it has no bytes, as <nil>, is refused
+// under any settings of the app, and not only when the app reads c.IP() from a ProxyHeader.
 func Test_Limiter_RequireClientIP_NoPeerAddress(t *testing.T) {
 	t.Parallel()
 	handler := keyCheckApp(&fiber.Config{}, New(Config{Max: 100, RequireClientIP: true})).Handler()
@@ -170,6 +170,8 @@ func Test_Limiter_RequireClientIP_NoPeerAddress(t *testing.T) {
 	}{
 		{name: "a peer with no address", peer: &net.TCPAddr{}, want: fiber.StatusForbidden},
 		{name: "a peer with a malformed address", peer: &net.TCPAddr{IP: net.IP{1, 2, 3}}, want: fiber.StatusForbidden},
+		{name: "a peer with an address of no bytes", peer: &net.TCPAddr{IP: net.IP{}}, want: fiber.StatusForbidden},
+		{name: "a peer with an IPv6 address", peer: &net.TCPAddr{IP: net.ParseIP("2001:db8::1")}, want: fiber.StatusOK},
 		{name: "a peer with an address", peer: &net.TCPAddr{IP: net.IPv4(203, 0, 113, 7)}, want: fiber.StatusOK},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
