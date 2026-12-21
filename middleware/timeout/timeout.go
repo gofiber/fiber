@@ -385,6 +385,8 @@ func invokeOnTimeout(ctx fiber.Ctx, cfg Config, snap *snapshot) error {
 		// handler wrote before it gave up is never sent as the timeout response.
 		resp := ctx.Response()
 		resp.ResetBody()
+		resp.SkipBody = false
+		resp.ImmediateHeaderFlush = false
 		if snap != nil {
 			snap.resp.CopyTo(&resp.Header)
 		}

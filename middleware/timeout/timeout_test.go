@@ -856,6 +856,25 @@ func Test_Timeout_OnTimeoutDropsHandlerHeadersOnError(t *testing.T) {
 	}
 }
 
+// SkipBody and ImmediateHeaderFlush set by the handler do not reach the OnTimeout response.
+func Test_Timeout_OnTimeoutDropsHandlerResponseFlagsOnError(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Get("/", New(func(c fiber.Ctx) error {
+		c.Response().SkipBody = true
+		c.Response().ImmediateHeaderFlush = true
+		return context.DeadlineExceeded
+	}, Config{
+		Timeout: time.Second,
+		OnTimeout: func(c fiber.Ctx) error {
+			require.False(t, c.Response().ImmediateHeaderFlush)
+			return c.Status(fiber.StatusGatewayTimeout).SendString("timed out")
+		},
+	}))
+
+	apptest.ExpectBody(t, app, "/", fiber.StatusGatewayTimeout, "timed out")
+}
+
 // After the deadline OnTimeout sees the request, locals and response headers as the handler got them.
 func Test_Timeout_OnTimeoutSeesCtxAsHandlerGotIt(t *testing.T) {
 	t.Parallel()
