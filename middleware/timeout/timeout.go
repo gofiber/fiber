@@ -81,7 +81,7 @@ func New(h fiber.Handler, config ...Config) fiber.Handler {
 				// The enclosing timeout.New answers this request.
 				return err
 			}
-			return handleResult(err, ctx, cfg)
+			return handleResult(err, ctx, cfg, nil)
 		}
 		if !nested {
 			req = new(request)
@@ -141,7 +141,7 @@ func New(h fiber.Handler, config ...Config) fiber.Handler {
 				return err
 			}
 			ctx.SetContext(parent)
-			return handleResult(err, ctx, cfg)
+			return handleResult(err, ctx, cfg, snap)
 
 		case <-tCtx.Done():
 			// Timeout occurred - abandon context and return immediately.
@@ -179,9 +179,9 @@ func runInline(h fiber.Handler, ctx fiber.Ctx) (err error) { //nolint:nonamedret
 }
 
 // handleResult processes the handler's return value
-func handleResult(err error, ctx fiber.Ctx, cfg Config) error {
+func handleResult(err error, ctx fiber.Ctx, cfg Config, snap *snapshot) error {
 	if err != nil && isTimeoutError(err, cfg.Errors) {
-		return invokeOnTimeout(ctx, cfg)
+		return invokeOnTimeout(ctx, cfg, snap)
 	}
 	return err
 }
@@ -377,13 +377,17 @@ func (s *snapshot) release() {
 	snapshotPool.Put(s)
 }
 
-// invokeOnTimeout calls the OnTimeout handler if configured
-func invokeOnTimeout(ctx fiber.Ctx, cfg Config) error {
+// invokeOnTimeout calls the OnTimeout handler if configured.
+// snap holds the response headers the handler started with, or is nil to keep the current ones.
+func invokeOnTimeout(ctx fiber.Ctx, cfg Config, snap *snapshot) error {
 	if cfg.OnTimeout != nil {
 		// OnTimeout starts from an empty response, as after the deadline, so what the
 		// handler wrote before it gave up is never sent as the timeout response.
 		resp := ctx.Response()
 		resp.ResetBody()
+		if snap != nil {
+			snap.resp.CopyTo(&resp.Header)
+		}
 		resp.SetStatusCode(fiber.StatusOK)
 		err := cfg.OnTimeout(ctx)
 		// Left as it is, the response would go out as an empty 200. A stream is a

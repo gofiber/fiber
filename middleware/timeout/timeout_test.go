@@ -827,6 +827,35 @@ func Test_Timeout_OnTimeoutLeavesHandlerResponseAlone(t *testing.T) {
 	}
 }
 
+// A timeout error the handler returns gets the OnTimeout response the deadline would: the headers the handler set are dropped.
+func Test_Timeout_OnTimeoutDropsHandlerHeadersOnError(t *testing.T) {
+	t.Parallel()
+	for name, handlerErr := range map[string]error{"deadline exceeded": context.DeadlineExceeded, "custom error": errCustomTimeout} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Use(func(c fiber.Ctx) error { c.Set("X-Early", "1"); return c.Next() })
+			app.Get("/", New(func(c fiber.Ctx) error {
+				c.Set("X-Late", "1")
+				c.Cookie(&fiber.Cookie{Name: "cursor", Value: "7"})
+				c.Attachment("report.json")
+				return handlerErr
+			}, Config{
+				Timeout:   time.Second,
+				Errors:    []error{errCustomTimeout},
+				OnTimeout: func(c fiber.Ctx) error { return c.Status(fiber.StatusGatewayTimeout).SendString("timed out") },
+			}))
+
+			resp := apptest.ExpectBody(t, app, "/", fiber.StatusGatewayTimeout, "timed out")
+			require.Equal(t, "1", resp.Header.Get("X-Early"))
+			require.Empty(t, resp.Header.Get("X-Late"))
+			require.Empty(t, resp.Header.Get(fiber.HeaderSetCookie))
+			require.Empty(t, resp.Header.Get(fiber.HeaderContentDisposition))
+			require.NotContains(t, resp.Header.Get(fiber.HeaderContentType), "json")
+		})
+	}
+}
+
 // After the deadline OnTimeout sees the request, locals and response headers as the handler got them.
 func Test_Timeout_OnTimeoutSeesCtxAsHandlerGotIt(t *testing.T) {
 	t.Parallel()
