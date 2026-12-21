@@ -2360,6 +2360,27 @@ func Test_Bind_All_EmbeddedAndNestedStructs(t *testing.T) {
 		require.Same(t, common, req.Common)
 		require.Equal(t, Common{Lang: "de", Page: 1}, *common)
 	})
+
+	t.Run("embedded pointer to the first field of out", func(t *testing.T) {
+		t.Parallel()
+		type Fields struct{ X, Y string }
+		type Req struct { //nolint:govet // fieldalignment: Storage must come first to share the address of Req; betteralign:ignore
+			Storage Fields `json:"-" query:"-"`
+			*Fields
+		}
+
+		for _, nested := range []bool{false, true} {
+			c := apptest.Ctx(t, New())
+			(&RequestConfig{ContentType: MIMEApplicationJSON, Body: []byte(`{"Y":"fill"}`)}).ApplyTo(c)
+
+			// The first field of a struct has the address of the struct, without being a pointer back to it.
+			req := &Req{Storage: Fields{X: "preset"}}
+			req.Fields = &req.Storage
+			require.Equal(t, reflect.ValueOf(req).Pointer(), reflect.ValueOf(req.Fields).Pointer(), "same address")
+			require.NoError(t, c.Bind().MergeNested(nested).All(req))
+			require.Equal(t, Fields{X: "preset", Y: "fill"}, req.Storage, "MergeNested(%t)", nested)
+		}
+	})
 }
 
 func Test_isPromoted(t *testing.T) {

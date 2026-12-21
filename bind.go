@@ -808,8 +808,8 @@ func (b *Bind) All(out any) error {
 
 	// The pointers mergeStruct follows on its way into out, which it does not follow twice. The stack holds the
 	// first of them, so the merge allocates nothing for it.
-	path := make([]uintptr, 1, 8)
-	path[0] = outVal.Pointer()
+	path := make([]mergedPointer, 1, 8)
+	path[0] = mergedPointer{typ: outVal.Type(), addr: outVal.Pointer()}
 
 	// TODO: Create WithOverrideEmptyValues
 	// Bind from each source, but only update unset fields
@@ -827,13 +827,20 @@ func (b *Bind) All(out any) error {
 	return b.returnErr(b.validateStruct(out))
 }
 
+// mergedPointer is a pointer mergeStruct followed. The type is part of it because an address alone does not name a
+// struct: the first field of a struct has the address of the struct.
+type mergedPointer struct {
+	typ  reflect.Type
+	addr uintptr
+}
+
 // mergeStruct fills the fields of dst that are still at their zero value from src, a decoded value of the same
 // type. A struct field, or a pointer to a struct, that is already set merges field by field where merges reports
 // so for it, isPromoted or with MergeNested isReachable, and is kept whole otherwise. path holds the pointers
 // followed to dst, the one to out first: a pointer back to a struct that is being merged is not followed again,
 // so the recursion ends for values that form a cycle too, as those a custom decoder builds or the caller set on
 // out can.
-func mergeStruct(dst, src reflect.Value, merges func(t reflect.Type, i int) bool, path []uintptr) {
+func mergeStruct(dst, src reflect.Value, merges func(t reflect.Type, i int) bool, path []mergedPointer) {
 	dstFields := dst.NumField()
 	for i := range dstFields {
 		dstField := dst.Field(i)
@@ -857,7 +864,7 @@ func mergeStruct(dst, src reflect.Value, merges func(t reflect.Type, i int) bool
 			}
 		case reflect.Pointer:
 			if !dstField.IsNil() && !srcField.IsNil() && dstField.Elem().Kind() == reflect.Struct && merges(dst.Type(), i) {
-				if ptr := dstField.Pointer(); !slices.Contains(path, ptr) {
+				if ptr := (mergedPointer{typ: dstField.Type(), addr: dstField.Pointer()}); !slices.Contains(path, ptr) {
 					mergeStruct(dstField.Elem(), srcField.Elem(), merges, append(path, ptr))
 				}
 			}
