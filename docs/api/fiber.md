@@ -519,6 +519,52 @@ app.Post("/report", func(c fiber.Ctx) error {
 
 The body, the response and the params of the route are not copied, and a `Ctx` built of a copy is in no chain of handlers: `c.Next` is not for it. What a handler writes to it reaches no client: its response is its own, and its connection carries no bytes. The Locals are the values the request held, not copies of them, so one a middleware changes or releases as the request ends is seen changed. So is a string that was read of the request, as `c.Get` returns one, and stored in a Local without being copied, unless the app sets `Immutable`: copy it, as with `utils.CopyString`, before storing it. A value stored in a Local of such a `Ctx` is not closed when the `Ctx` is given back, as one of a request is when the request ends: close what you store.
 
+### IsSameOrigin
+
+IsSameOrigin reports whether the value of an `Origin` header names the origin a request was sent to: its scheme, its host and its port, where a port left out is the scheme's own. It is how the [CSRF](../middleware/csrf.md) middleware tells a request a page of the app itself sent from one a page of another site sent. No origin, `null` and a value that is no URL are not the same origin.
+
+```go title="Signature"
+func IsSameOrigin(c Ctx, origin string) bool
+```
+
+```go title="Example"
+app.Use(func(c fiber.Ctx) error {
+    if origin := c.Get(fiber.HeaderOrigin); origin != "" && !fiber.IsSameOrigin(c, origin) {
+        return fiber.ErrForbidden // a page of another site sent the request
+    }
+    return c.Next()
+})
+```
+
+The scheme and the host are those `c.Scheme()` and `c.Host()` report. Behind a proxy that ends TLS, the app has to trust the proxy, with [`TrustProxy`](#trustproxy), for them to be the ones the browser used.
+
+### NewOriginList
+
+NewOriginList reads a list of origins as the [CORS](../middleware/cors.md) middleware reads its `AllowOrigins`, and `Allows` reports whether the value of an `Origin` header is on it. An entry is an origin as a browser sends it, a scheme and a host without the port of the scheme, such as `"https://app.example.com"`. It may name the subdomains of a host, as `"https://*.example.com"`, and `"*"` names every origin. The scheme may be any, so the origin of an app's own pages, as `"tauri://localhost"`, can be listed. An entry that is none of these is refused with an error that is `ErrInvalidOrigin`.
+
+```go title="Signature"
+func NewOriginList(entries ...string) (OriginList, error)
+
+func (l OriginList) Allows(origin string) bool
+```
+
+```go title="Example"
+allowed, err := fiber.NewOriginList("https://app.example.com", "https://*.example.org")
+if err != nil {
+    log.Fatal(err)
+}
+
+app.Use(func(c fiber.Ctx) error {
+    origin := c.Get(fiber.HeaderOrigin)
+    if origin != "" && !fiber.IsSameOrigin(c, origin) && !allowed.Allows(origin) {
+        return fiber.ErrForbidden
+    }
+    return c.Next()
+})
+```
+
+`Allows` compares the origin in whatever letter case it is written. No origin is on no list, and the zero `OriginList` is an empty one.
+
 ### IsChild
 
 IsChild determines if the current process is a result of Prefork.

@@ -771,6 +771,7 @@ The `TypeConstraint` type, `Constraint.ID`, and `Constraint.RegexCompiler` field
 - Cookie automatic security enforcement: When setting a cookie with `SameSite=None`, Fiber automatically sets `Secure=true` as required by RFC 6265bis and modern browsers (Chrome, Firefox, Safari). See [Mozilla docs](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Set-Cookie#none) and [Chrome docs](https://developers.google.com/search/blog/2020/01/get-ready-for-new-samesitenone-secure) for details.
 - `Ctx` now implements the [context.Context](https://pkg.go.dev/context#Context) interface, replacing the former `UserContext` helpers.
 - `fiber.CopyContext` copies what a request holds, for work that reads it once the request's handler returned or on another goroutine: the copy builds a `Ctx` of its own with the request's method, target, headers, addresses, TLS state and Locals. See [CopyContext](./api/fiber.md#copycontext).
+- `fiber.IsSameOrigin` reports whether an `Origin` header names the origin a request was sent to, as the CSRF middleware compares them, and `fiber.NewOriginList` reads a list of allowed origins as the CORS middleware reads its `AllowOrigins`, for a handler or middleware that checks the `Origin` of its requests. See [IsSameOrigin](./api/fiber.md#issameorigin) and [NewOriginList](./api/fiber.md#neworiginlist).
 
 ### New Methods
 
