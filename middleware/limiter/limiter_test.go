@@ -1342,14 +1342,18 @@ func Test_Limiter_Sliding_RefusalGiveBackKeepsLaterRotation(t *testing.T) {
 
 // A request that fails after its window has ended gives its hit back to the previous window. The clock is the
 // test's: on the cached second clock the window ended only when a second happened to change mid-test, and a late
-// timestamp updater could move it two seconds at once, past both windows.
+// timestamp updater could move it two seconds at once, past both windows. The storage is one that keeps its
+// entries, since the built-in store drops them by that same cached clock.
 func Test_Limiter_Sliding_Window_SkipFailedRequests_DecrementsPreviousWindow(t *testing.T) {
 	t.Parallel()
 	clock := clocktest.NewClock(time.Unix(1_700_000_000, 0))
 	inFail, releaseFail := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(releaseFail) })
+	t.Cleanup(release) // a failed assertion must not leave the handler waiting
 	app := fiber.New()
 	app.Use(New(Config{
 		Max: 2, Expiration: time.Second, SkipFailedRequests: true, LimiterMiddleware: SlidingWindow{}, clock: clock.Now,
+		Storage: storagetest.New(),
 	}))
 	app.Get("/:mode", func(c fiber.Ctx) error {
 		if c.Params("mode") == "fail" {
@@ -1360,14 +1364,15 @@ func Test_Limiter_Sliding_Window_SkipFailedRequests_DecrementsPreviousWindow(t *
 		return c.SendStatus(fiber.StatusOK)
 	})
 
-	waitForFail := limiterTestAsync(t, app, apptest.Req(fiber.MethodGet, "/fail"))
+	// No timeout: the request waits for release, however long the test takes to get there.
+	waitForFail := limiterTestAsync(t, app, apptest.Req(fiber.MethodGet, "/fail"), fiber.TestConfig{})
 	apptest.Recv(t, inFail, 5*time.Second, "the failing request never reached its handler")
 
 	// The window of the failing request ends while it is in flight, so its hit is in the previous window now.
 	clock.Add(time.Second)
 	resp := apptest.Expect(t, app, "/ok", fiber.StatusOK)
 	require.Equal(t, "0", resp.Header.Get(xRateLimitRemaining))
-	close(releaseFail)
+	release()
 
 	resp = waitForFail()
 	require.Equal(t, fiber.StatusInternalServerError, resp.StatusCode)
