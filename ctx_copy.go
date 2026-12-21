@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"reflect"
+	"strings"
 	"sync"
 	"time"
 
@@ -22,9 +23,9 @@ import (
 // The body, the response and the params of the route are not copied, and a
 // Ctx built of a copy is in no chain of handlers: Ctx.Next is not for it. The
 // Locals are the values the request held, not copies of them, so one a
-// middleware changes or releases as the request ends is seen changed, as is a
-// string that was read of the request, as Ctx.Get returns one, and stored
-// without being copied in an app that does not set Config.Immutable.
+// middleware changes or releases as the request ends is seen changed. A string
+// Local is copied, since one read of the request, as Ctx.Get returns it, points
+// into memory the next request reuses; a string inside another value is not.
 type CtxCopy struct {
 	app    *App
 	ctx    context.Context //nolint:containedctx // c.Context() of a custom Ctx, which may keep it outside the Locals; nil for the default Ctx
@@ -60,6 +61,10 @@ func CopyCtx(c Ctx) *CtxCopy {
 	fctx.Request.Header.CopyTo(&k.header)
 	fctx.Request.URI().CopyTo(&k.uri)
 	fctx.VisitUserValuesAll(func(key, value any) {
+		// A string read of the request, as c.Get returns one, points into memory the next request reuses.
+		if s, ok := value.(string); ok {
+			value = strings.Clone(s)
+		}
 		k.locals = append(k.locals, copiedLocal{key: key, value: value})
 	})
 	// The default Ctx keeps the context of c.Context() among the Locals, which were just copied. A custom Ctx may

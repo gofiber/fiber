@@ -517,7 +517,7 @@ app.Post("/report", func(c fiber.Ctx) error {
 })
 ```
 
-The body, the response and the params of the route are not copied, and a `Ctx` built of a copy is in no chain of handlers: `c.Next` is not for it. What a handler writes to it reaches no client: its response is its own, and its connection carries no bytes. The Locals are the values the request held, not copies of them, so one a middleware changes or releases as the request ends is seen changed. So is a string that was read of the request, as `c.Get` returns one, and stored in a Local without being copied, unless the app sets `Immutable`: copy it, as with `utils.CopyString`, before storing it. A value stored in a Local of such a `Ctx` is not closed when the `Ctx` is given back, as one of a request is when the request ends: close what you store.
+The body, the response and the params of the route are not copied, and a `Ctx` built of a copy is in no chain of handlers: `c.Next` is not for it. What a handler writes to it reaches no client: its response is its own, and its connection carries no bytes. The Locals are the values the request held, not copies of them, so one a middleware changes or releases as the request ends is seen changed. A string Local is copied, since one read of the request, as `c.Get` returns it, points into memory the next request reuses, unless the app sets `Immutable`; a string inside another value, such as a field of a struct, is not: copy it, as with `utils.CopyString`, before storing it. A value stored in a Local of such a `Ctx` is not closed when the `Ctx` is given back, as one of a request is when the request ends: close what you store.
 
 ### IsSameOrigin
 

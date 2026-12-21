@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gofiber/utils/v2"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 
@@ -455,4 +456,18 @@ func Test_CopyCtx_Upload(t *testing.T) {
 			require.Eventually(t, func() bool { return !onDisk() }, time.Second, 5*time.Millisecond, "the upload's temp file was left on disk")
 		})
 	}
+}
+
+// Test_CopyCtx_StringLocals pins that a string Local is copied: one read of the request points into memory that the
+// next request on the connection overwrites, as the request ID and the key auth token do.
+func Test_CopyCtx_StringLocals(t *testing.T) {
+	t.Parallel()
+	buf := []byte("request-a")
+	k := copyOf(t, New(), func(c Ctx) {
+		c.Locals("id", utils.UnsafeString(buf))
+	})
+	copy(buf, "request-b")
+	c, done := k.Ctx()
+	defer done()
+	require.Equal(t, "request-a", c.Locals("id"))
 }
