@@ -109,6 +109,10 @@ func Test_NewOriginList_Invalid(t *testing.T) {
 		"https://user@app.example.com", "https://*", "https://app.example.com?x=1", "",
 		// With the port of the scheme, which a browser leaves out: the entry would match no request.
 		"https://app.example.com:443", "http://app.example.com:80", "https://*.example.com:443", "HTTPS://app.example.com:443",
+		// With a port a browser writes otherwise: without leading zeros, and not at all when it is empty.
+		"https://app.example.com:0443", "http://app.example.com:080", "https://app.example.com:08443", "https://app.example.com:00",
+		"https://*.example.com:0443", "https://[::1]:0443", "tauri://localhost:080", "https://app.example.com:",
+		"https://app.example.com:65536", "https://app.example.com:abc",
 	} {
 		t.Run(entry, func(t *testing.T) {
 			t.Parallel()

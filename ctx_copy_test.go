@@ -1,10 +1,12 @@
 package fiber
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"io"
 	"math"
+	"mime/multipart"
 	"net"
 	"net/http/httptest"
 	"strconv"
@@ -404,4 +406,53 @@ func Test_CopyContext_Reclaim(t *testing.T) {
 	require.Eventually(t, func() bool { return !c.IsAbandoned() }, time.Second, time.Millisecond, "the context was not reclaimed")
 	require.Never(t, func() bool { return lent.closed.Load() != 1 || stored.closed.Load() != 0 }, 100*time.Millisecond, 5*time.Millisecond,
 		"the reclaim of a context built of a copy closed a Local")
+}
+
+// Test_CopyContext_Upload checks that the temp file of an upload a handler read on a context built of a copy is
+// removed when the context is given back, also when what it was built on is not reset: with a Local under a key that
+// cannot be found again, and when the context is reclaimed after a timeout response.
+func Test_CopyContext_Upload(t *testing.T) {
+	t.Parallel()
+	for name, finish := range map[string]func(t *testing.T, c Ctx, done func()){
+		"given back": func(_ *testing.T, _ Ctx, done func()) { done() },
+		"a Local that cannot be taken off": func(_ *testing.T, c Ctx, done func()) {
+			c.RequestCtx().SetUserValue([]int{1}, "odd")
+			done()
+		},
+		"reclaimed": func(t *testing.T, c Ctx, done func()) {
+			t.Helper()
+			c.RequestCtx().TimeoutErrorWithResponse(&fasthttp.Response{})
+			handlerDone := make(chan struct{})
+			c.ScheduleReclaim(handlerDone, nil)
+			done()
+			close(handlerDone)
+			require.Eventually(t, func() bool { return !c.IsAbandoned() }, time.Second, time.Millisecond, "the context was not reclaimed")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			c, done := copyOf(t, New(), nil).Ctx()
+			var body bytes.Buffer
+			w := multipart.NewWriter(&body)
+			part, err := w.CreateFormFile("file", "upload.bin")
+			require.NoError(t, err)
+			_, err = part.Write(make([]byte, 64<<10))
+			require.NoError(t, err)
+			require.NoError(t, w.Close())
+			c.Request().Header.SetContentType(w.FormDataContentType())
+			c.Request().SetBodyStream(&body, body.Len()) // a streamed upload is kept in a temp file
+			form, err := c.MultipartForm()
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, form.RemoveAll()) })
+			upload := form.File["file"][0]
+			onDisk := func() bool {
+				f, err := upload.Open()
+				return err == nil && f.Close() == nil
+			}
+			require.True(t, onDisk())
+
+			finish(t, c, done)
+			require.Eventually(t, func() bool { return !onDisk() }, time.Second, 5*time.Millisecond, "the upload's temp file was left on disk")
+		})
+	}
 }

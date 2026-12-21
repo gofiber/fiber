@@ -147,7 +147,9 @@ func (cc *copiedCtx) release(app *App, c CustomCtx) {
 	}
 	if !dropLocals(fctx, &cc.keys) {
 		// A value under a key that cannot be found again cannot be taken off, and the reset would close it: what
-		// the Ctx was built on is left to the garbage collector, which closes nothing.
+		// the Ctx was built on is left to the garbage collector, which closes nothing. The temp files of an upload
+		// a handler read on the Ctx are removed, as the reset would remove them.
+		fctx.Request.RemoveMultipartFormFiles()
 		return
 	}
 	fctx.Request.Reset()
