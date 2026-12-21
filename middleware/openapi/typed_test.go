@@ -1487,20 +1487,70 @@ type recursiveHiddenNode struct {
 	IsAdmin bool                 `json:"-"`
 }
 
-type methodBearingEmbed struct {
+type sealedEmbed struct {
 	Label string `json:"label" form:"label" xml:"Label"`
 }
 
-func (*methodBearingEmbed) Marker() {}
+func (sealedEmbed) sealed() {}
 
-type nestedMethodEmbed struct {
-	*methodBearingEmbed
-	Name    string `json:"name" form:"name" xml:"Name"`
+type nestedSealedEmbed struct {
+	Name string `json:"name" form:"name" xml:"Name"`
+	sealedEmbed
+	IsAdmin bool `json:"-"`
+}
+
+type nestedSealedEmbedRequest struct {
+	Account nestedSealedEmbed `json:"account" form:"account" xml:"Account"`
+}
+
+type pointerShapedMeta struct {
+	Meta map[string]string `json:"meta"`
+}
+
+type nestedPointerShaped struct {
+	pointerShapedMeta
+	Name    string `json:"name" form:"name"`
 	IsAdmin bool   `json:"-"`
 }
 
-type nestedMethodEmbedRequest struct {
-	Account nestedMethodEmbed `json:"account" form:"account" xml:"Account"`
+type nestedPointerShapedRequest struct {
+	Account nestedPointerShaped `json:"account" form:"account"`
+}
+
+type unexportedHiddenEmbed struct {
+	Role    string
+	IsAdmin bool `json:"-"`
+}
+
+type nestedUnexportedHidden struct {
+	unexportedHiddenEmbed `json:"-"`
+	Name                  string `json:"name" form:"name" xml:"Name"`
+}
+
+type nestedUnexportedHiddenRequest struct {
+	Account nestedUnexportedHidden `json:"account" form:"account" xml:"Account"`
+}
+
+type customJSONShape struct {
+	Kind   string  `json:"kind"`
+	Radius float64 `json:"-"`
+}
+
+func (s *customJSONShape) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Kind string  `json:"kind"`
+		R    float64 `json:"r"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	s.Kind = raw.Kind
+	s.Radius = raw.R
+	return nil
+}
+
+type nestedCustomJSONRequest struct {
+	Shape customJSONShape `json:"shape"`
 }
 
 type customXMLAccount struct {
@@ -1510,14 +1560,12 @@ type customXMLAccount struct {
 
 func (a *customXMLAccount) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
 	var raw struct {
-		Legacy  string `xml:"Legacy"`
-		IsAdmin bool   `xml:"IsAdmin"`
+		Legacy string `xml:"Legacy"`
 	}
 	if err := d.DecodeElement(&raw, &start); err != nil {
 		return err
 	}
 	a.Name = raw.Legacy
-	a.IsAdmin = raw.IsAdmin
 	return nil
 }
 
@@ -1525,52 +1573,33 @@ type nestedCustomXMLRequest struct {
 	Account customXMLAccount `json:"account" xml:"Account"`
 }
 
-type customCBORAccount struct {
-	Name    string `json:"name" cbor:"name"`
+type xmlHiddenLeaf struct {
+	Name    string `xml:"Name" form:"name"`
 	IsAdmin bool   `json:"-"`
 }
 
-func (a *customCBORAccount) UnmarshalCBOR(data []byte) error {
-	var raw struct {
-		Legacy  string `json:"legacy"`
-		IsAdmin bool   `json:"is_admin"`
-	}
-	if err := json.Unmarshal(data, &raw); err != nil {
-		return err
-	}
-	a.Name = raw.Legacy
-	a.IsAdmin = raw.IsAdmin
-	return nil
+type xmlHiddenSchemaRequest struct {
+	Account xmlHiddenLeaf `json:"-" xml:"Account"`
 }
 
-type nestedCustomCBORRequest struct {
-	Account customCBORAccount `json:"account" cbor:"account"`
+type formHiddenSchemaRequest struct {
+	Account xmlHiddenLeaf `json:"-" form:"account"`
 }
 
-func testCBORDecode(data []byte, out any) error {
-	var envelope map[string]json.RawMessage
-	if err := json.Unmarshal(data, &envelope); err != nil {
-		return err
-	}
-	v := reflect.ValueOf(out).Elem()
-	for i := range v.NumField() {
-		field := v.Type().Field(i)
-		raw, ok := envelope[strings.ToLower(field.Name)]
-		if !ok {
-			continue
-		}
-		if u, ok := v.Field(i).Addr().Interface().(interface{ UnmarshalCBOR([]byte) error }); ok {
-			if err := u.UnmarshalCBOR(raw); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
+type pointWithHiddenCache struct {
+	Cache string `json:"-"`
+	X     int
+	Y     int
+}
+
+type nestedPointRequest struct {
+	Name  string               `json:"name" form:"name"`
+	Point pointWithHiddenCache `json:"point" form:"point"`
 }
 
 func Test_OpenAPI_NestedJSONDashFieldNotSetByBody(t *testing.T) {
 	t.Parallel()
-	app := fiber.New(fiber.Config{CBORDecoder: testCBORDecode})
+	app := fiber.New()
 	Typed(app, fiber.MethodPost, "/account", func(_ fiber.Ctx, req *nestedHiddenRequest) (*userResponse, error) {
 		return &userResponse{
 			Echo: fmt.Sprintf("%s|%s|%t|%t", req.Account.Name, req.Account.Alias, req.IsAdmin, req.Account.IsAdmin),
@@ -1580,14 +1609,26 @@ func Test_OpenAPI_NestedJSONDashFieldNotSetByBody(t *testing.T) {
 		childAdmin := req.Next != nil && req.Next.IsAdmin
 		return &userResponse{Echo: fmt.Sprintf("%s|%t|%t", req.Name, req.IsAdmin, childAdmin)}, nil
 	})
-	Typed(app, fiber.MethodPost, "/method-embed", func(_ fiber.Ctx, req *nestedMethodEmbedRequest) (*userResponse, error) {
+	Typed(app, fiber.MethodPost, "/sealed", func(_ fiber.Ctx, req *nestedSealedEmbedRequest) (*userResponse, error) {
 		return &userResponse{Echo: fmt.Sprintf("%s|%t", req.Account.Name, req.Account.IsAdmin)}, nil
+	})
+	Typed(app, fiber.MethodPost, "/ptr-shaped", func(_ fiber.Ctx, req *nestedPointerShapedRequest) (*userResponse, error) {
+		return &userResponse{Echo: fmt.Sprintf("%s|%t", req.Account.Name, req.Account.IsAdmin)}, nil
+	})
+	Typed(app, fiber.MethodPost, "/unexported-embed", func(_ fiber.Ctx, req *nestedUnexportedHiddenRequest) (*userResponse, error) {
+		return &userResponse{Echo: fmt.Sprintf("%s|%s|%t", req.Account.Name, req.Account.Role, req.Account.IsAdmin)}, nil
+	})
+	Typed(app, fiber.MethodPost, "/custom-json", func(_ fiber.Ctx, req *nestedCustomJSONRequest) (*userResponse, error) {
+		return &userResponse{Echo: fmt.Sprintf("%s|%.1f", req.Shape.Kind, req.Shape.Radius)}, nil
 	})
 	Typed(app, fiber.MethodPost, "/custom-xml", func(_ fiber.Ctx, req *nestedCustomXMLRequest) (*userResponse, error) {
 		return &userResponse{Echo: fmt.Sprintf("%s|%t", req.Account.Name, req.Account.IsAdmin)}, nil
 	})
-	Typed(app, fiber.MethodPost, "/custom-cbor", func(_ fiber.Ctx, req *nestedCustomCBORRequest) (*userResponse, error) {
-		return &userResponse{Echo: fmt.Sprintf("%s|%t", req.Account.Name, req.Account.IsAdmin)}, nil
+	Typed(app, fiber.MethodPost, "/xml-schema", func(_ fiber.Ctx, _ *xmlHiddenSchemaRequest) (*Empty, error) {
+		return &Empty{}, nil
+	})
+	Typed(app, fiber.MethodPost, "/form-schema", func(_ fiber.Ctx, _ *formHiddenSchemaRequest) (*Empty, error) {
+		return &Empty{}, nil
 	})
 
 	cases := []struct {
@@ -1602,9 +1643,12 @@ func Test_OpenAPI_NestedJSONDashFieldNotSetByBody(t *testing.T) {
 		{"xml", "/account", fiber.MIMEApplicationXML, `<nestedHiddenRequest><IsAdmin>true</IsAdmin><Account><Name>alice</Name><IsAdmin>true</IsAdmin></Account></nestedHiddenRequest>`, `{"echo":"alice||false|false"}`},
 		{"recursive-form", "/recursive", fiber.MIMEApplicationForm, "name=root&IsAdmin=true&next.name=child&next.IsAdmin=true", `{"echo":"root|false|false"}`},
 		{"recursive-xml", "/recursive", fiber.MIMEApplicationXML, `<recursiveHiddenNode><Name>root</Name><IsAdmin>true</IsAdmin><Next><Name>child</Name><IsAdmin>true</IsAdmin></Next></recursiveHiddenNode>`, `{"echo":"root|false|false"}`},
-		{"method-embed-form", "/method-embed", fiber.MIMEApplicationForm, "account.name=alice&account.IsAdmin=true", `{"echo":"alice|false"}`},
-		{"custom-xml", "/custom-xml", fiber.MIMEApplicationXML, `<nestedCustomXMLRequest><Account><Legacy>alice</Legacy><IsAdmin>true</IsAdmin></Account></nestedCustomXMLRequest>`, `{"echo":"alice|false"}`},
-		{"custom-cbor", "/custom-cbor", fiber.MIMEApplicationCBOR, `{"account":{"legacy":"alice","is_admin":true}}`, `{"echo":"alice|false"}`},
+		{"sealed-form", "/sealed", fiber.MIMEApplicationForm, "account.name=alice&account.IsAdmin=true", `{"echo":"alice|false"}`},
+		{"ptr-shaped-form", "/ptr-shaped", fiber.MIMEApplicationForm, "account.name=alice&account.IsAdmin=true", `{"echo":"alice|false"}`},
+		{"unexported-embed-form", "/unexported-embed", fiber.MIMEApplicationForm, "account.name=alice&account.IsAdmin=true&account.Role=root", `{"echo":"alice||false"}`},
+		{"unexported-embed-xml", "/unexported-embed", fiber.MIMEApplicationXML, `<nestedUnexportedHiddenRequest><Account><Name>alice</Name><IsAdmin>true</IsAdmin><Role>root</Role></Account></nestedUnexportedHiddenRequest>`, `{"echo":"alice||false"}`},
+		{"custom-json-preserves-derived", "/custom-json", fiber.MIMEApplicationJSON, `{"shape":{"kind":"circle","r":2.5}}`, `{"echo":"circle|2.5"}`},
+		{"custom-xml", "/custom-xml", fiber.MIMEApplicationXML, `<nestedCustomXMLRequest><Account><Legacy>alice</Legacy></Account></nestedCustomXMLRequest>`, `{"echo":"alice|false"}`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1612,5 +1656,18 @@ func Test_OpenAPI_NestedJSONDashFieldNotSetByBody(t *testing.T) {
 			res := apptest.Expect(t, app, strictPost(tc.path, tc.contentType, tc.body), fiber.StatusOK)
 			require.JSONEq(t, tc.want, apptest.Body(t, res))
 		})
+	}
+
+	// A nested type with only json:"-" fields keeps its named Go type so type-keyed binder converters keep matching.
+	binding := newTypedBinding(reflect.TypeFor[nestedPointRequest](), fiber.MethodPost)
+	pointField, ok := binding.body.typ.FieldByName("Point")
+	require.True(t, ok)
+	require.Equal(t, reflect.TypeFor[pointWithHiddenCache](), pointField.Type)
+
+	// Form and XML request schemas omit nested json:"-" fields without a tag for that format.
+	schemas := modelSchemas(t, modelSpec(t, app))
+	for _, suffix := range []string{"_xml", "_form"} {
+		props := requireMap(t, requireMap(t, schemas["xmlHiddenLeaf"+suffix])["properties"])
+		require.NotContains(t, props, "IsAdmin", suffix)
 	}
 }

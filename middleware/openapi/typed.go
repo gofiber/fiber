@@ -574,10 +574,11 @@ type typedBinding struct {
 	body *sourceView
 	// paramOnly lists the types whose values the body decodes with their parameter-only fields still settable: a
 	// type that decodes itself, or one a cycle kept from being rebuilt. Those fields are cleared after decoding.
-	paramOnly paramOnlyTypes
-	root      reflect.Type // the request type, when it decodes its own JSON (json.Unmarshaler); nil otherwise
-	locations []locationView
-	strict    bool // the JSON body rejects unknown fields
+	paramOnly  paramOnlyTypes
+	hiddenJSON hiddenJSONTypes
+	root       reflect.Type // the request type, when it decodes its own JSON (json.Unmarshaler); nil otherwise
+	locations  []locationView
+	strict     bool // the JSON body rejects unknown fields
 }
 
 type locationView struct {
@@ -607,6 +608,7 @@ func newTypedBinding(t reflect.Type, method string) *typedBinding {
 				binding.paramOnly.prepare(t)
 			} else {
 				binding.paramOnly = binding.body.isolateNested()
+				binding.hiddenJSON = newHiddenJSONTypes(binding.body.typ)
 			}
 		}
 	}
@@ -710,6 +712,7 @@ func (b *typedBinding) bind(c fiber.Ctx, req any) (fieldSources, error) {
 			return nil, typedBadRequest(err)
 		}
 		b.paramOnly.clearIn(view.Elem())
+		b.hiddenJSON.clearIn(view.Elem())
 		b.body.copyInto(dst, view.Elem(), sources, locationBody)
 	}
 	for _, source := range b.locations {
@@ -977,15 +980,18 @@ func newBodyTypes() *bodyTypes {
 	}
 }
 
-// decodesItself reports whether a type decodes its own body format, so its form is its own business.
+// decodesItself reports whether a type decodes its own JSON or text, so its form is its own business.
 func decodesItself(t reflect.Type) bool {
-	return t == timeType ||
-		implementsMarshaler(t, jsonUnmarshalerType) ||
+	return t == timeType || implementsMarshaler(t, jsonUnmarshalerType) || implementsMarshaler(t, textUnmarshalerType)
+}
+
+// hasCustomBodyDecoder reports whether a type implements its own decoder for any supported body format.
+func hasCustomBodyDecoder(t reflect.Type) bool {
+	return decodesItself(t) ||
 		implementsMarshaler(t, xmlUnmarshalerType) ||
 		implementsMarshaler(t, cborUnmarshalerType) ||
 		implementsMarshaler(t, msgpackUnmarshalerType) ||
 		implementsMarshaler(t, msgpUnmarshalerType) ||
-		implementsMarshaler(t, textUnmarshalerType) ||
 		implementsMarshaler(t, binaryUnmarshalerType)
 }
 
@@ -1124,12 +1130,6 @@ func (b *bodyTypes) rebuildStruct(t reflect.Type) (reflect.Type, bool) {
 			changed = true
 			continue
 		}
-		if field.Anonymous && hasMethods(field.Type) {
-			// reflect.StructOf panics on embedded types with methods when there is more than one field, so keep the
-			// struct intact and clear excluded fields after decoding.
-			b.paramOnly.mark(t)
-			return t, false
-		}
 		if rebuilt, fieldChanged := b.rebuild(field.Type); fieldChanged {
 			field.Type = rebuilt
 			changed = true
@@ -1142,10 +1142,6 @@ func (b *bodyTypes) rebuildStruct(t reflect.Type) (reflect.Type, bool) {
 	return reflect.StructOf(fields), true
 }
 
-func hasMethods(t reflect.Type) bool {
-	return t.NumMethod() > 0 || (t.Kind() != reflect.Pointer && reflect.PointerTo(t).NumMethod() > 0)
-}
-
 // promotedEmbed reports whether field is an unexported embedded struct whose exported fields encoding/json decodes:
 // as the outer struct's own without a name in its json tag, and as a nested object under one. A pointer to an
 // unexported struct is not, since the decoder cannot allocate one.
@@ -1153,10 +1149,161 @@ func promotedEmbed(field *reflect.StructField) bool {
 	return !field.IsExported() && field.Anonymous && field.Type.Kind() == reflect.Struct && field.Tag.Get(tagJSON) != "-"
 }
 
-// isParamOnlyField reports whether a struct field is never bound from the body: either bound only from a parameter,
-// or hidden with json:"-" and no other body tag.
+// isParamOnlyField reports whether a struct field is bound only from a parameter, never from the body.
 func isParamOnlyField(field *reflect.StructField) bool {
-	return !isBodyField(field)
+	return field.Tag.Get(tagJSON) != "-" && !isBodyField(field)
+}
+
+// isHiddenBodyField reports whether a struct field is hidden from every body: tagged json:"-" with no other body tag.
+func isHiddenBodyField(field *reflect.StructField) bool {
+	return field.Tag.Get(tagJSON) == "-" && !isBodyField(field)
+}
+
+// hiddenJSONTypes clears nested json:"-" fields (and unexported embeds tagged json:"-") after body decoding,
+// without rebuilding structs with reflect.StructOf. Types with their own custom body decoder are skipped so
+// derived fields they set themselves stay intact.
+type hiddenJSONTypes struct {
+	reaches map[reflect.Type]bool
+}
+
+func newHiddenJSONTypes(root reflect.Type) hiddenJSONTypes {
+	h := hiddenJSONTypes{reaches: map[reflect.Type]bool{}}
+	seen := map[reflect.Type]bool{}
+	var prepare func(t reflect.Type)
+	prepare = func(t reflect.Type) {
+		if seen[t] {
+			return
+		}
+		seen[t] = true
+		h.reach(t)
+		for _, child := range bodyTypeChildren(t) {
+			prepare(child)
+		}
+	}
+	prepare(root)
+	if !h.reaches[root] {
+		return hiddenJSONTypes{}
+	}
+	return h
+}
+
+func (h hiddenJSONTypes) reach(t reflect.Type) bool {
+	if known, ok := h.reaches[t]; ok {
+		return known
+	}
+	found := false
+	visited := map[reflect.Type]bool{}
+	var walk func(t reflect.Type)
+	walk = func(t reflect.Type) {
+		if found || visited[t] || hasCustomBodyDecoder(t) {
+			return
+		}
+		visited[t] = true
+		switch t.Kind() {
+		case reflect.Pointer, reflect.Slice, reflect.Array, reflect.Map:
+			walk(t.Elem())
+		case reflect.Struct:
+			for i := range t.NumField() {
+				field := t.Field(i)
+				if !field.IsExported() {
+					if field.Anonymous && field.Type.Kind() == reflect.Struct {
+						if isHiddenBodyField(&field) {
+							found = true
+							return
+						}
+						if promotedEmbed(&field) {
+							walk(field.Type)
+						}
+					}
+					continue
+				}
+				if isHiddenBodyField(&field) {
+					found = true
+					return
+				}
+				walk(field.Type)
+			}
+		default:
+		}
+	}
+	walk(t)
+	h.reaches[t] = found
+	return found
+}
+
+func (h hiddenJSONTypes) clearIn(v reflect.Value) {
+	if len(h.reaches) == 0 {
+		return
+	}
+	h.clearValue(v, map[uintptr]bool{})
+}
+
+func (h hiddenJSONTypes) clearValue(v reflect.Value, visited map[uintptr]bool) {
+	t := v.Type()
+	if !h.reaches[t] {
+		return
+	}
+	switch v.Kind() {
+	case reflect.Pointer:
+		if v.IsNil() || visited[v.Pointer()] {
+			return
+		}
+		visited[v.Pointer()] = true
+		h.clearValue(v.Elem(), visited)
+	case reflect.Slice, reflect.Array:
+		for i := range v.Len() {
+			h.clearValue(v.Index(i), visited)
+		}
+	case reflect.Map:
+		iter := v.MapRange()
+		for iter.Next() {
+			elem := reflect.New(t.Elem()).Elem()
+			elem.Set(iter.Value())
+			h.clearValue(elem, visited)
+			v.SetMapIndex(iter.Key(), elem)
+		}
+	case reflect.Struct:
+		for i := range t.NumField() {
+			field := t.Field(i)
+			if !field.IsExported() {
+				if field.Anonymous && field.Type.Kind() == reflect.Struct {
+					if isHiddenBodyField(&field) {
+						zeroExportedFields(v.Field(i))
+					} else if promotedEmbed(&field) {
+						h.clearValue(v.Field(i), visited)
+					}
+				}
+				continue
+			}
+			if isHiddenBodyField(&field) {
+				if fv := v.Field(i); fv.CanSet() {
+					fv.SetZero()
+				}
+				continue
+			}
+			if fv := v.Field(i); fv.CanSet() {
+				h.clearValue(fv, visited)
+			}
+		}
+	default:
+	}
+}
+
+func zeroExportedFields(v reflect.Value) {
+	t := v.Type()
+	for i := range t.NumField() {
+		field := t.Field(i)
+		fv := v.Field(i)
+		if field.IsExported() {
+			if fv.CanSet() {
+				fv.SetZero()
+			}
+			continue
+		}
+		if field.Anonymous && field.Type.Kind() == reflect.Struct {
+			zeroExportedFields(fv)
+		}
+	}
 }
 
 // paramOnlyTypes are the types whose decoded values have their parameter-only fields cleared, and, for each type
