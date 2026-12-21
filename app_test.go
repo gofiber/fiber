@@ -479,7 +479,11 @@ func Test_App_serverErrorHandler(t *testing.T) {
 		wantBody   string
 		wantStatus int
 	}{
-		{name: "internal error", err: errors.New("test err"), wantBody: "test err", wantStatus: StatusBadRequest},
+		{
+			name: "internal error", err: errors.New("test err"), wantBody: utils.StatusMessage(StatusBadRequest),
+			wantStatus: StatusBadRequest,
+		},
+		{name: "no error", wantBody: utils.StatusMessage(StatusBadRequest), wantStatus: StatusBadRequest},
 		{
 			name: "typed nil op error", err: (*net.OpError)(nil), wantBody: utils.StatusMessage(StatusBadGateway),
 			wantStatus: StatusBadGateway,
@@ -3885,6 +3889,31 @@ func Test_App_serverErrorHandler_RawRequestStatus(t *testing.T) {
 			status: StatusNotImplemented,
 		},
 		{name: "trailer quoting a timeout", raw: chunked + "Content-Length: timeout\r\n\r\n", status: StatusBadRequest},
+
+		// The parser's message quotes the read buffer, which behind a proxy holds the header fields the proxy added:
+		// the answer to a malformed request carries none of it.
+		{
+			name: "forbidden trailer", raw: post + "X-Internal: secret\r\nTrailer: Host\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+			status: StatusBadRequest, body: utils.StatusMessage(StatusBadRequest),
+		},
+		{
+			name: "header line without a colon", raw: post + "X-Internal: secret\r\nbroken\r\n\r\n",
+			status: StatusBadRequest, body: utils.StatusMessage(StatusBadRequest),
+		},
+		{
+			name: "repeated Content-Length", raw: post + "X-Internal: secret\r\nContent-Length: 6\r\nContent-Length: 7\r\n\r\nsecret",
+			status: StatusBadRequest, body: utils.StatusMessage(StatusBadRequest),
+		},
+		{
+			name: "Transfer-Encoding on HTTP/1.0", raw: "POST / HTTP/1.0\r\nX-Internal: secret\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+			status: StatusBadRequest, body: utils.StatusMessage(StatusBadRequest),
+		},
+		// An ErrorHandler that answers with the error's text has none of it to send either.
+		{
+			name:   "header line without a colon, custom error handler",
+			config: Config{ErrorHandler: func(c Ctx, err error) error { return c.SendString(err.Error()) }},
+			raw:    post + "X-Internal: secret\r\nbroken\r\n\r\n", status: StatusBadRequest, body: utils.StatusMessage(StatusBadRequest),
+		},
 
 		// With SecureErrorLogMessage fasthttp reports every transfer-encoding fault with the same error, which hides
 		// the coding: those requests stay 400.
