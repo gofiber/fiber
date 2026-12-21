@@ -375,6 +375,38 @@ func Test_Wrap_IfMatchAndIfUnmodifiedSince(t *testing.T) {
 	}
 }
 
+// A HEAD the caller asked the file of, see SendForHead, reaches the file server as a GET, with whatever else the
+// request selects, and is a HEAD again once it returned. Any other request reaches it as it came.
+func Test_Wrap_SendForHead(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, method, want string
+		asked              bool
+	}{
+		{name: "HEAD asked for", method: fasthttp.MethodHead, asked: true, want: fasthttp.MethodGet},
+		{name: "HEAD", method: fasthttp.MethodHead, want: fasthttp.MethodHead},
+		{name: "POST asked for", method: fasthttp.MethodPost, asked: true, want: fasthttp.MethodPost},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := &fasthttp.RequestCtx{}
+			ctx.Request.Header.SetMethod(tc.method)
+			ctx.Request.Header.Set(fasthttp.HeaderRange, "bytes=0-1")
+			if tc.asked {
+				SendForHead(ctx)
+			}
+			var seen, seenRange string
+			Wrap(func(ctx *fasthttp.RequestCtx) {
+				seen = string(ctx.Method())
+				seenRange = string(ctx.Request.Header.Peek(fasthttp.HeaderRange))
+			}, true)(ctx)
+			require.Equal(t, tc.want, seen)
+			require.Equal(t, "bytes=0-1", seenRange)
+			require.Equal(t, tc.method, string(ctx.Method()))
+		})
+	}
+}
+
 func Test_Wrap_RestoresMethodAfterPanic(t *testing.T) {
 	t.Parallel()
 	ctx := addLines(&fasthttp.RequestCtx{}, fasthttp.HeaderIfMatch, `"a"`)

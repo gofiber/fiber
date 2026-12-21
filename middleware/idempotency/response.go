@@ -13,5 +13,8 @@ type response struct {
 	// Fingerprint is the SHA-256 digest of the request the response answers, when Config.Fingerprint is
 	// set, and empty otherwise.
 	Fingerprint []byte `msg:"fp,omitempty,zerocopy"` // Left out when empty; compared within the request only, so it may share the stored bytes.
-	StatusCode  int    `msg:"sc"`
+	// Route is the SHA-256 digest of the method, the host and the path of the request the response answers. It is empty in
+	// a response an earlier version stored.
+	Route      []byte `msg:"rt,omitempty,zerocopy"` // Left out when empty; compared within the request only, so it may share the stored bytes.
+	StatusCode int    `msg:"sc"`
 }

@@ -2033,16 +2033,12 @@ func (app *App) answerRefusedRequest(fctx *fasthttp.RequestCtx, err error) {
 		brokenChunk fasthttp.ErrBrokenChunk
 	)
 
-	errMessage := utils.StatusMessage(StatusBadRequest)
 	matchedNetOP := errors.As(err, &errNetOP)
-	if err != nil && (!matchedNetOP || errNetOP != nil) {
-		errMessage = err.Error()
-	}
 	matchedNetErr := errors.As(err, &netErr)
 
 	switch {
 	case err == nil:
-		err = NewError(StatusBadRequest, errMessage)
+		err = ErrBadRequest
 	case matchedNetOP && errNetOP == nil:
 		err = ErrBadGateway
 	case errors.As(err, new(*fasthttp.ErrSmallBuffer)):
@@ -2059,7 +2055,6 @@ func (app *App) answerRefusedRequest(fctx *fasthttp.RequestCtx, err error) {
 		c.Set(HeaderAllow, getOnlyAllow)
 	case errors.Is(err, fasthttp.ErrUnsupportedRequestMethod):
 		// A method that is not a token makes the request line malformed (RFC 9112 §3).
-		// The parser's message quotes the request, so the answer leaves it out.
 		err = ErrBadRequest
 	case hasMessagePrefix(err, unsupportedTransferCodingMarker):
 		// An unknown transfer coding is a 501, not a 400 (RFC 9112 §6.1).
@@ -2070,7 +2065,9 @@ func (app *App) answerRefusedRequest(fctx *fasthttp.RequestCtx, err error) {
 		// ErrBrokenChunk does not unwrap to the read error it ends with.
 		err = ErrRequestTimeout
 	default:
-		err = NewError(StatusBadRequest, errMessage)
+		// Any other malformed request. The parser's message quotes the read buffer: the request line, the header
+		// fields, those a proxy in front added among them, and the start of the body. The answer leaves it out.
+		err = ErrBadRequest
 	}
 
 	// Seed the mapped status so middleware observes it instead of the default 200.

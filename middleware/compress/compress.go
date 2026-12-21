@@ -8,16 +8,15 @@ import (
 	"github.com/gofiber/fiber/v3/internal/headerlist"
 	"github.com/gofiber/fiber/v3/internal/headerlookup"
 	"github.com/gofiber/fiber/v3/internal/mediatype"
-	"github.com/gofiber/fiber/v3/middleware/etag"
+	"github.com/gofiber/fiber/v3/internal/precondition"
 	"github.com/gofiber/utils/v2"
 	"github.com/valyala/fasthttp"
 )
 
 func shouldSkip(c fiber.Ctx) bool {
-	if c.Method() == fiber.MethodHead {
-		return true
-	}
-
+	// A HEAD is not among these: it carries the coding, the length and the tag of the GET (RFC 9110 Section 9.3.2),
+	// which only encoding the content it does not send gives it. The file server is asked for the file of a HEAD
+	// for that, see precondition.SendForHead.
 	status := c.Res().StatusCode()
 	if status < 200 ||
 		status == fiber.StatusNoContent ||
@@ -120,12 +119,26 @@ func New(config ...Config) fiber.Handler {
 			return c.Next()
 		}
 
+		// The file server reads no file for a HEAD, which would leave nothing here to give the coding of the GET,
+		// so it is asked for the file it sends that GET. Only where the request allows the coding: the file is
+		// opened for it, and read by middleware behind this one that reads the stream of a GET.
+		if c.Method() == fiber.MethodHead && wouldEncodeRequest(c) {
+			precondition.SendForHead(c.RequestCtx())
+		}
+
 		// Continue stack
 		if err := c.Next(); err != nil {
 			return err
 		}
 
 		if shouldSkip(c) {
+			// The 304 names the response the 200 would have been (RFC 9110 Section 15.4.5), whose tag is made weak
+			// below when it is encoded: a strong one here would replace it in the client's cache and name the
+			// unencoded bytes there. Whether the content is large enough to be encoded is not known without it, and
+			// a weak tag holds for either; what the fields of the 304 tell is asked.
+			if c.Res().StatusCode() == fiber.StatusNotModified && wouldEncode(c) {
+				weakenTag(c)
+			}
 			appendVaryAcceptEncoding(c)
 			return nil
 		}
@@ -141,26 +154,8 @@ func New(config ...Config) fiber.Handler {
 
 		compressWith(c, compressor, encoding)
 
-		// Whatever case the handler spelled the name in under
-		// DisableHeaderNormalizing: field names are case-insensitive
-		// (RFC 9110 §5.1), and a strong tag left as it was would name the
-		// uncompressed representation.
-		respHeader := &c.Response().Header
-		canonical := headerlookup.Canonical(c) && fieldname.Canonical(respHeader)
-		if tag := strongTag(respHeader, canonical); len(tag) > 0 {
-			if c.GetRespHeader(fiber.HeaderContentEncoding) != "" {
-				var recalculated string
-				if c.Response().IsBodyStream() {
-					// The encoded bytes are not in memory to hash; a weak validator still names the representation.
-					recalculated = "W/" + string(tag)
-				} else {
-					recalculated = string(etag.Generate(c.Response().Body()))
-				}
-				// One line, under the canonical name: Set alone would leave a
-				// differently spelled line beside it naming the old bytes.
-				fieldname.Del(respHeader, fiber.HeaderETag, canonical)
-				c.Set(fiber.HeaderETag, recalculated)
-			}
+		if c.GetRespHeader(fiber.HeaderContentEncoding) != "" {
+			weakenTag(c)
 		}
 
 		appendVaryAcceptEncoding(c)
@@ -169,8 +164,47 @@ func New(config ...Config) fiber.Handler {
 	}
 }
 
+// wouldEncode reports whether a 304 stands for a 200 the middleware encodes, as far as the request and the fields
+// of the 304 tell: shouldSkip leaves a response that is encoded already, that forbids the transformation or that
+// is an event stream as it is. What only the content tells, its size and whether fasthttp compresses its type, is
+// not asked, and the tag of such a 304 goes out weak.
+func wouldEncode(c fiber.Ctx) bool {
+	respHeader := &c.Response().Header
+	return len(respHeader.ContentEncoding()) == 0 && !hasResponseNoTransform(c) &&
+		!mediatype.IsEventStream(respHeader.ContentType()) && wouldEncodeRequest(c)
+}
+
+// wouldEncodeRequest reports whether the request is one the middleware encodes the 200 of: shouldSkip leaves the
+// response to a range request, or to one that forbids the transformation, as it is, and so does a request that
+// accepts no coding the middleware has.
+func wouldEncodeRequest(c fiber.Ctx) bool {
+	return c.Get(fiber.HeaderRange) == "" &&
+		!c.HasHeaderValue(fiber.HeaderCacheControl, "no-transform") &&
+		negotiateEncoding(c.AcceptEncoding()) != ""
+}
+
+// weakenTag makes a strong ETag of the response weak. The tag names the unencoded bytes, so it is no strong
+// validator of the encoded ones (RFC 9110 Section 8.8.1), and whoever made it, a handler or the etag middleware
+// behind this one, judged the request's conditions against it: a tag made anew of the encoded bytes would be one
+// that the conditions of the next request are never compared with. Weak, it still matches there under the weak
+// comparison of If-None-Match (Section 13.1.2), as nginx leaves it when it compresses.
+func weakenTag(c fiber.Ctx) {
+	// Whatever case the handler spelled the name in under DisableHeaderNormalizing: field names are
+	// case-insensitive (RFC 9110 Section 5.1).
+	respHeader := &c.Response().Header
+	canonical := headerlookup.Canonical(c) && fieldname.Canonical(respHeader)
+	tag := strongTag(respHeader, canonical)
+	if len(tag) == 0 {
+		return
+	}
+	weak := "W/" + string(tag)
+	// One line, under the canonical name: Set alone would leave a differently spelled line beside it.
+	fieldname.Del(respHeader, fiber.HeaderETag, canonical)
+	c.Set(fiber.HeaderETag, weak)
+}
+
 // strongTag returns the first strong tag among the ETag lines, so a weak line
-// before it does not leave the strong one naming the uncompressed bytes.
+// before it does not leave the strong one on the compressed response.
 func strongTag(h *fasthttp.ResponseHeader, canonical bool) []byte { //nolint:revive // flag-parameter: canonical is a property of the header store
 	for _, tag := range fieldname.Lines(h, fiber.HeaderETag, canonical) {
 		if len(tag) > 0 && !strings.HasPrefix(utils.UnsafeString(tag), "W/") {

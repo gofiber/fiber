@@ -133,7 +133,8 @@ func normalizeName(host string) string {
 }
 
 // canonicalIPv6 writes an IPv6 address in the form browsers send (see ipv6host),
-// and an IPv4-mapped one as the IPv4 host, as in isTrustedProxyIP.
+// and an IPv4-mapped one as the IPv4 host, the same way c.IP()'s walk reads a
+// trusted proxy's address.
 func canonicalIPv6(host string) (string, bool) {
 	addr, ok := ipv6host.Parse(host)
 	if !ok {

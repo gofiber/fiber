@@ -152,7 +152,9 @@ The HTTP server rejects some requests while it reads them. Fiber maps those erro
 | A method that is not a token, such as `GE(T`                             | `400 Bad Request`                                    |
 | A `Transfer-Encoding` naming a coding the server cannot decode           | `501 Not Implemented`                                |
 | A timeout while reading the request, or another network error            | `408 Request Timeout`, or `502 Bad Gateway`          |
-| Any other malformed request                                              | `400 Bad Request`, with the parser's message         |
+| Any other malformed request                                              | `400 Bad Request`                                    |
+
+The error handler receives the mapped error only, such as `fiber.ErrBadRequest`, never the parser's message: that message quotes the bytes the server had read, which behind a reverse proxy include the header fields the proxy added.
 
 When the request method is a known one, and not one that `GETOnly` rejects, middleware registered with `Use` runs first and already sees the mapped status on the response, while route handlers are skipped, a guard registered as a route among them. The body the chain produced, such as the answer of a catch-all `Use` handler, is dropped before the error handler writes the response, and the headers the chain set, such as the ones `cors` adds, are kept. The request's trailer section is dropped first, as for a request that is served; for one that names more than 16 trailer fields no middleware runs. The cache and idempotency middleware neither serve nor store such a request, the proxy forwarders do not send it upstream, and `static` serves no file for it. A guard that has to hold for your own `Use` handlers as well belongs in `Use`. Route handlers do not run for any refused request, one `GETOnly` rejects included, also not when the error handler calls `c.RestartRouting()`.
 

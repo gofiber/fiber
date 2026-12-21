@@ -85,6 +85,12 @@ func (z *response) DecodeMsg(dc *msgp.Reader) (err error) {
 				err = msgp.WrapError(err, "Fingerprint")
 				return
 			}
+		case "rt":
+			z.Route, err = dc.ReadBytes(z.Route)
+			if err != nil {
+				err = msgp.WrapError(err, "Route")
+				return
+			}
 		case "sc":
 			z.StatusCode, err = dc.ReadInt()
 			if err != nil {
@@ -105,12 +111,16 @@ func (z *response) DecodeMsg(dc *msgp.Reader) (err error) {
 // EncodeMsg implements msgp.Encodable
 func (z *response) EncodeMsg(en *msgp.Writer) (err error) {
 	// check for omitted fields
-	zb0001Len := uint32(4)
-	var zb0001Mask uint8 /* 4 bits */
+	zb0001Len := uint32(5)
+	var zb0001Mask uint8 /* 5 bits */
 	_ = zb0001Mask
 	if z.Fingerprint == nil {
 		zb0001Len--
 		zb0001Mask |= 0x4
+	}
+	if z.Route == nil {
+		zb0001Len--
+		zb0001Mask |= 0x8
 	}
 	// variable map header, size zb0001Len
 	err = en.Append(0x80 | uint8(zb0001Len))
@@ -171,6 +181,18 @@ func (z *response) EncodeMsg(en *msgp.Writer) (err error) {
 				return
 			}
 		}
+		if (zb0001Mask & 0x8) == 0 { // if not omitted
+			// write "rt"
+			err = en.Append(0xa2, 0x72, 0x74)
+			if err != nil {
+				return
+			}
+			err = en.WriteBytes(z.Route)
+			if err != nil {
+				err = msgp.WrapError(err, "Route")
+				return
+			}
+		}
 		// write "sc"
 		err = en.Append(0xa2, 0x73, 0x63)
 		if err != nil {
@@ -189,12 +211,16 @@ func (z *response) EncodeMsg(en *msgp.Writer) (err error) {
 func (z *response) MarshalMsg(b []byte) (o []byte, err error) {
 	o = msgp.Require(b, z.Msgsize())
 	// check for omitted fields
-	zb0001Len := uint32(4)
-	var zb0001Mask uint8 /* 4 bits */
+	zb0001Len := uint32(5)
+	var zb0001Mask uint8 /* 5 bits */
 	_ = zb0001Mask
 	if z.Fingerprint == nil {
 		zb0001Len--
 		zb0001Mask |= 0x4
+	}
+	if z.Route == nil {
+		zb0001Len--
+		zb0001Mask |= 0x8
 	}
 	// variable map header, size zb0001Len
 	o = append(o, 0x80|uint8(zb0001Len))
@@ -218,6 +244,11 @@ func (z *response) MarshalMsg(b []byte) (o []byte, err error) {
 			// string "fp"
 			o = append(o, 0xa2, 0x66, 0x70)
 			o = msgp.AppendBytes(o, z.Fingerprint)
+		}
+		if (zb0001Mask & 0x8) == 0 { // if not omitted
+			// string "rt"
+			o = append(o, 0xa2, 0x72, 0x74)
+			o = msgp.AppendBytes(o, z.Route)
 		}
 		// string "sc"
 		o = append(o, 0xa2, 0x73, 0x63)
@@ -305,6 +336,12 @@ func (z *response) UnmarshalMsg(bts []byte) (o []byte, err error) {
 				err = msgp.WrapError(err, "Fingerprint")
 				return
 			}
+		case "rt":
+			z.Route, bts, err = msgp.ReadBytesZC(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "Route")
+				return
+			}
 		case "sc":
 			z.StatusCode, bts, err = msgp.ReadIntBytes(bts)
 			if err != nil {
@@ -335,6 +372,6 @@ func (z *response) Msgsize() (s int) {
 			}
 		}
 	}
-	s += 2 + msgp.BytesPrefixSize + len(z.Body) + 3 + msgp.BytesPrefixSize + len(z.Fingerprint) + 3 + msgp.IntSize
+	s += 2 + msgp.BytesPrefixSize + len(z.Body) + 3 + msgp.BytesPrefixSize + len(z.Fingerprint) + 3 + msgp.BytesPrefixSize + len(z.Route) + 3 + msgp.IntSize
 	return
 }

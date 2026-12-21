@@ -21,9 +21,8 @@ const (
 // may be missing, and how it is connected. fasthttp's RemoteIP reads the address of a peer on TCP only and reports
 // every other peer as 0.0.0.0, so a peer on UDP is read by its own address here as well.
 //
-// Core and ipfilter's UseRemoteIP tell the transports apart here alone; ipfilter's reading of c.IP() still checks the
-// transport itself, until client-address resolution reports where that address came from. It is small enough to
-// inline, so the hot paths of IsProxyTrusted, IsFromLocal and c.IP() read the peer through it without a call.
+// This is the only place where core and ipfilter tell transports apart. It is small enough to inline, so the hot paths
+// of IsProxyTrusted, IsFromLocal and c.IP() read the peer through it without a call.
 func PeerIP(addr net.Addr) (net.IP, Transport) {
 	// TCP, the common case, goes first by a single comparison: a type switch tries its cases in the order of their
 	// type hashes, which puts the Unix-socket case before it.
@@ -38,6 +37,26 @@ func PeerIP(addr net.Addr) (net.IP, Transport) {
 	default:
 		return nil, OnOther
 	}
+}
+
+// PeerString returns the address of a peer, which PeerIP read as ip on transport, in the form c.IP() answers with: ""
+// for a peer on TCP or UDP whose address is missing, and 0.0.0.0 for a peer on any other transport, such as a Unix
+// socket, which has no address. It is small enough to inline.
+func PeerString(ip net.IP, transport Transport) string {
+	switch {
+	case transport != OnIP:
+		return "0.0.0.0"
+	case ip == nil:
+		return ""
+	default:
+		return ip.String()
+	}
+}
+
+// FromPeer returns the client address of a request whose ProxyHeader is not read: its peer's address, which PeerIP
+// read as ip on transport.
+func FromPeer(ip net.IP, transport Transport) Address {
+	return Address{IP: PeerString(ip, transport), Source: Peer, Peer: transport, UnixSocket: transport == OnUnixSocket}
 }
 
 // PeerAddr is the peer of a request as a netip address. Addr is read as IPv4 when it is IPv4-mapped and without a

@@ -3,11 +3,9 @@ package ipfilter
 import (
 	"errors"
 	"fmt"
-	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/netip"
-	"slices"
 	"strings"
 	"testing"
 
@@ -145,6 +143,7 @@ func Test_IPFilter_UnusableClientIP(t *testing.T) {
 		{name: "proxy header missing", appConfig: rawChain, want: fiber.StatusForbidden},
 		{name: "zoned address", appConfig: realIP, header: []string{"X-Real-IP", "fe80::1%eth0"}, want: fiber.StatusForbidden},
 		{name: "not an address", appConfig: realIP, header: []string{"X-Real-IP", "unknown"}, want: fiber.StatusForbidden},
+		{name: "0.0.0.0 without validation", appConfig: realIP, header: []string{"X-Real-IP", "0.0.0.0"}, want: fiber.StatusOK},
 		// With validation, a chain whose last entry is not an IP address makes c.IP() the trusted proxy itself.
 		{name: "IP:port entry with validation", appConfig: behindProxy, header: []string{fiber.HeaderXForwardedFor, "203.0.113.9:51234"}, want: fiber.StatusForbidden},
 		{name: "unknown entry with validation", appConfig: behindProxy, header: []string{fiber.HeaderXForwardedFor, "unknown"}, want: fiber.StatusForbidden},
@@ -215,79 +214,6 @@ func Test_IPFilter_TrustedProxyInPlaceOfClient(t *testing.T) {
 				peer = tcp
 			}
 			require.Equal(t, tc.want, serve(t, newApp(New(tc.config), tc.appConfig), peer, fiber.HeaderXForwardedFor, tc.chain))
-		})
-	}
-}
-
-// walkChains is how many random chains Test_IPFilter_RefusesWhereTheWalkStops sends for each of its two trust
-// settings, 10,000 in all: enough for every kind of entry at every position of chains up to five entries long.
-const walkChains = 5_000
-
-// Test_IPFilter_RefusesWhereTheWalkStops ties the filter to c.IP()'s walk of X-Forwarded-For. It sends random
-// chains of trusted proxies, clients, entries that are not IP addresses and empty ones, on up to three field
-// lines, and walks each one itself, as the reverse proxy guide describes: from the right, over the trusted
-// proxies, to the first other address. The filter must refuse a chain exactly when that walk stops at an entry
-// that is not an IP address, where c.IP() has only a trusted proxy's address to return. The chains are seeded,
-// so a failure names a chain that fails again.
-func Test_IPFilter_RefusesWhereTheWalkStops(t *testing.T) {
-	t.Parallel()
-	entries := []string{
-		"10.0.0.2", "10.0.0.3", "::ffff:10.0.0.2", "0.0.0.0", "2001:db8:ffff::1", "10.9.9.9", "192.168.1.1", "127.0.0.1", "fd00::1",
-		"203.0.113.9", "198.51.100.7", "2001:db8::9", "::ffff:203.0.113.9", "8.8.8.8",
-		"unknown", "203.0.113.9:51234", "[2001:db8::1]:443", "fe80::1%eth0", "_hidden", "1.2.3", "10.0.0.2:80",
-		"", " ", "\t",
-	}
-	listed := netip.MustParsePrefix("2001:db8:ffff::/48")
-	for _, tc := range []struct {
-		trusted func(ip netip.Addr) bool
-		name    string
-		trust   fiber.TrustProxyConfig
-	}{
-		{name: "listed proxies", trust: fiber.TrustProxyConfig{Proxies: []string{"0.0.0.0", "10.0.0.2", "10.0.0.3", "2001:db8:ffff::/48"}}, trusted: func(ip netip.Addr) bool {
-			return ip.IsUnspecified() && ip.Is4() || ip == netip.MustParseAddr("10.0.0.2") || ip == netip.MustParseAddr("10.0.0.3") || listed.Contains(ip)
-		}},
-		{name: "private and loopback ranges", trust: fiber.TrustProxyConfig{Proxies: []string{"0.0.0.0"}, Private: true, Loopback: true}, trusted: func(ip netip.Addr) bool {
-			return ip.IsUnspecified() && ip.Is4() || ip.IsPrivate() || ip.IsLoopback()
-		}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			appConfig := behindProxy
-			appConfig.TrustProxyConfig = tc.trust
-			// The deny list admits every address it can judge, so a refusal says the chain names no client.
-			handler := newApp(New(Config{DeniedIPs: []string{"192.0.2.0/24"}}), appConfig).Handler()
-			rng := rand.New(rand.NewPCG(20261215, 1))
-			for range walkChains {
-				chain := make([]string, rng.IntN(6))
-				for i := range chain {
-					chain[i] = entries[rng.IntN(len(entries))]
-				}
-				stopped := false
-				for _, raw := range slices.Backward(chain) {
-					entry := strings.Trim(raw, " \t")
-					if entry == "" {
-						continue
-					}
-					ip, err := netip.ParseAddr(entry)
-					if stopped = err != nil || ip.Zone() != ""; stopped || !tc.trusted(ip.Unmap()) {
-						break
-					}
-				}
-
-				var fctx fasthttp.RequestCtx
-				fctx.Init(&fasthttp.Request{}, &net.TCPAddr{IP: net.IPv4zero, Port: 1234}, nil)
-				fctx.Request.SetRequestURI("/")
-				first, second := rng.IntN(len(chain)+1), rng.IntN(len(chain)+1)
-				for _, line := range [][]string{chain[:min(first, second)], chain[min(first, second):max(first, second)], chain[max(first, second):]} {
-					if len(line) > 0 {
-						fctx.Request.Header.Add(fiber.HeaderXForwardedFor, strings.Join(line, ","))
-					}
-				}
-				handler(&fctx)
-				if refused := fctx.Response.StatusCode() == fiber.StatusForbidden; refused != stopped {
-					t.Fatalf("chain %q: refused is %v, but the walk stopping at an entry that is not an IP address is %v", chain, refused, stopped)
-				}
-			}
 		})
 	}
 }
@@ -366,29 +292,86 @@ func Test_IPFilter_PeerNotOnTCP(t *testing.T) {
 	}
 }
 
-// Test_IPFilter_WhyNoClient pins the cause the warning names for a request without a client address.
-func Test_IPFilter_WhyNoClient(t *testing.T) {
+// Test_IPFilter_ClientAddress pins what the filter judges for each way c.IP() can come about: the client
+// address, or, when the request names none, the cause its warning gives.
+func Test_IPFilter_ClientAddress(t *testing.T) {
 	t.Parallel()
+	tcp := &net.TCPAddr{IP: net.ParseIP("198.51.100.1"), Port: 1234}
+	inMemory := &net.TCPAddr{IP: net.IPv4zero, Port: 1234}
 	socket := &net.UnixAddr{Name: "/run/app.sock", Net: "unix"}
-	twoHops := behindProxy
+	// realIP and twoHops trust the in-memory peer; fromPeer trusts tcp alone, so an entry of 0.0.0.0 is a client's.
+	realIP := fiber.Config{TrustProxy: true, ProxyHeader: "X-Real-IP", TrustProxyConfig: fiber.TrustProxyConfig{Proxies: []string{"0.0.0.0"}}}
+	twoHops, fromPeer := behindProxy, behindProxy
 	twoHops.TrustProxyConfig = fiber.TrustProxyConfig{Proxies: []string{"0.0.0.0", "10.0.0.2"}}
+	fromPeer.TrustProxyConfig = fiber.TrustProxyConfig{Proxies: []string{"198.51.100.1"}}
+	// rawSocket and onSocket trust the socket alone; hopsOnSocket trusts 0.0.0.0 and 10.0.0.2 behind it as well.
+	rawSocket := fiber.Config{TrustProxy: true, ProxyHeader: "X-Real-IP", TrustProxyConfig: fiber.TrustProxyConfig{UnixSocket: true}}
+	onSocket := fiber.Config{TrustProxy: true, ProxyHeader: fiber.HeaderXForwardedFor, EnableIPValidation: true, TrustProxyConfig: fiber.TrustProxyConfig{UnixSocket: true}}
+	hopsOnSocket := onSocket
+	hopsOnSocket.TrustProxyConfig.Proxies = []string{"0.0.0.0", "10.0.0.2"}
+	xff := func(chain string) []string { return []string{fiber.HeaderXForwardedFor, chain} }
+	xRealIP := func(value string) []string { return []string{"X-Real-IP", value} }
 	for _, tc := range []struct {
 		appConfig fiber.Config
 		peer      net.Addr
+		ctx       func(app *fiber.App) fiber.CustomCtx
 		name      string
+		addr      string // the address judged, for a request that names one
 		header    []string
 		want      cause
 		remote    bool
 	}{
-		{name: "Unix socket", peer: socket, want: causeUnixSocket},
-		{name: "Unix socket, UseRemoteIP", peer: socket, remote: true, want: causeUnixSocketPeer},
-		{name: "pipe peer", peer: pipeAddr{}, want: causeNotOnTCPOrUDP},
-		{name: "pipe peer, UseRemoteIP", peer: pipeAddr{}, remote: true, want: causeNoPeerIP},
+		// No ProxyHeader is read: c.IP() is the peer's.
+		{name: "TCP peer", peer: tcp, addr: "198.51.100.1"},
+		{name: "UDP peer", peer: &net.UDPAddr{IP: net.ParseIP("198.51.100.1"), Port: 1234}, addr: "198.51.100.1"},
+		{name: "in-memory TCP peer at 0.0.0.0", peer: inMemory, addr: "0.0.0.0"},
 		{name: "TCP peer without an IP", peer: &net.TCPAddr{}, want: causeNoPeerIP},
+		{name: "Unix socket", peer: socket, want: causeUnixSocket},
+		{name: "pipe peer", peer: pipeAddr{}, want: causeNotOnTCPOrUDP},
+		{name: "a pipe peer's header is not read", appConfig: rawSocket, peer: pipeAddr{}, header: xRealIP("203.0.113.9"), want: causeNotOnTCPOrUDP},
+		{name: "TCP peer, UseRemoteIP", peer: tcp, remote: true, addr: "198.51.100.1"},
+		{name: "Unix socket, UseRemoteIP", peer: socket, remote: true, want: causeUnixSocketPeer},
+		{name: "pipe peer, UseRemoteIP", peer: pipeAddr{}, remote: true, want: causeNoPeerIP},
 		{name: "TCP peer without an IP, UseRemoteIP", peer: &net.TCPAddr{}, remote: true, want: causeNoPeerIP},
-		{name: "trusted proxy sent no header", peer: &net.TCPAddr{IP: net.IPv4zero}, appConfig: rawChain, want: causeEmptyIP},
-		{name: "trusted proxy sent IP:port", peer: &net.TCPAddr{IP: net.IPv4zero}, appConfig: behindProxy, header: []string{fiber.HeaderXForwardedFor, "203.0.113.9:51234"}, want: causeFellBack},
-		{name: "IP:port left of a second trusted proxy", peer: &net.TCPAddr{IP: net.IPv4zero}, appConfig: twoHops, header: []string{fiber.HeaderXForwardedFor, "203.0.113.9:51234, 10.0.0.2"}, want: causeFellBack},
+		// Without validation c.IP() is the ProxyHeader as sent.
+		{name: "one raw address", appConfig: realIP, peer: inMemory, header: xRealIP("203.0.113.9"), addr: "203.0.113.9"},
+		{name: "a raw IPv4-mapped address", appConfig: realIP, peer: inMemory, header: xRealIP("::ffff:203.0.113.9"), addr: "203.0.113.9"},
+		{name: "a raw chain", appConfig: rawChain, peer: inMemory, header: xff("203.0.113.9, 10.0.0.2"), want: causeNotOneIP},
+		{name: "a raw value that is no address", appConfig: realIP, peer: inMemory, header: xRealIP("unknown"), want: causeNotOneIP},
+		{name: "a raw zoned address", appConfig: realIP, peer: inMemory, header: xRealIP("fe80::1%eth0"), want: causeZonedIP},
+		{name: "trusted proxy sent no header", appConfig: rawChain, peer: inMemory, want: causeEmptyIP},
+		{name: "a raw 0.0.0.0 over TCP", appConfig: realIP, peer: inMemory, header: xRealIP("0.0.0.0"), addr: "0.0.0.0"},
+		{name: "a raw address over a Unix socket", appConfig: rawSocket, peer: socket, header: xRealIP("203.0.113.9"), addr: "203.0.113.9"},
+		{name: "a raw 0.0.0.0 over a Unix socket", appConfig: rawSocket, peer: socket, header: xRealIP("0.0.0.0"), want: causeHeaderNoIP},
+		{name: "a raw :: over a Unix socket", appConfig: rawSocket, peer: socket, header: xRealIP("::"), want: causeHeaderNoIP},
+		{name: "a trusted socket sent no header", appConfig: rawSocket, peer: socket, want: causeEmptyIP},
+		// With validation c.IP() is where the walk of the chain from the right stops.
+		{name: "the client's entry", appConfig: twoHops, peer: inMemory, header: xff("203.0.113.9, 10.0.0.2"), addr: "203.0.113.9"},
+		{name: "trusted proxies alone, the leftmost", appConfig: twoHops, peer: inMemory, header: xff("10.0.0.2, 0.0.0.0"), addr: "10.0.0.2"},
+		{name: "a client's 0.0.0.0 over TCP", appConfig: fromPeer, peer: tcp, header: xff("0.0.0.0"), addr: "0.0.0.0"},
+		{name: "no entry, the proxy's own address", appConfig: behindProxy, peer: inMemory, addr: "0.0.0.0"},
+		{name: "empty elements alone, the proxy's own address", appConfig: behindProxy, peer: inMemory, header: xff(" , "), addr: "0.0.0.0"},
+		{name: "trusted proxy sent IP:port", appConfig: behindProxy, peer: inMemory, header: xff("203.0.113.9:51234"), want: causeFellBack},
+		{name: "IP:port left of a second trusted proxy", appConfig: twoHops, peer: inMemory, header: xff("203.0.113.9:51234, 10.0.0.2"), want: causeFellBack},
+		{name: "the client's entry over a Unix socket", appConfig: hopsOnSocket, peer: socket, header: xff("203.0.113.9, 10.0.0.2"), addr: "203.0.113.9"},
+		{name: "a client's 0.0.0.0 over a Unix socket", appConfig: onSocket, peer: socket, header: xff("0.0.0.0"), want: causeHeaderNoIP},
+		{name: "a client's :: over a Unix socket", appConfig: onSocket, peer: socket, header: xff("::"), want: causeHeaderNoIP},
+		{name: "trusted proxies alone over a Unix socket, the leftmost 0.0.0.0", appConfig: hopsOnSocket, peer: socket, header: xff("0.0.0.0, 10.0.0.2"), want: causeHeaderNoIP},
+		{name: "fell back to the Unix socket", appConfig: onSocket, peer: socket, header: xff("unknown"), want: causeHeaderNoIP},
+		{name: "fell back to a trusted proxy over a Unix socket", appConfig: hopsOnSocket, peer: socket, header: xff("unknown, 10.0.0.2"), want: causeFellBack},
+		{name: "no entry over a Unix socket", appConfig: onSocket, peer: socket, want: causeUnixSocket},
+		{name: "empty elements alone over a Unix socket", appConfig: onSocket, peer: socket, header: xff(" , "), want: causeUnixSocket},
+		// A context that overrides IP() is judged by what its IP() returns.
+		{name: "an override", peer: tcp, ctx: withIP("203.0.113.9"), addr: "203.0.113.9"},
+		{name: "an override that returns the walk's address", peer: tcp, ctx: withIP("198.51.100.1"), addr: "198.51.100.1"},
+		{name: "an override that is no address", peer: tcp, ctx: withIP("unknown"), want: causeCustomIP},
+		{name: "an empty override", peer: tcp, ctx: withIP(""), want: causeCustomIP},
+		{name: "an override of 0.0.0.0", peer: tcp, ctx: withIP("0.0.0.0"), want: causeCustomIP},
+		{name: "an override of a zoned address", peer: tcp, ctx: withIP("fe80::1%eth0"), want: causeZonedIP},
+		// A context that overrides IsFromUnixSocket() decides whether a peer without an address is on a socket.
+		{name: "a pipe the context calls a Unix socket", peer: pipeAddr{}, ctx: socketSays(true), want: causeUnixSocket},
+		{name: "a Unix socket the context says is not one", peer: socket, ctx: socketSays(false), want: causeNotOnTCPOrUDP},
+		{name: "a TCP peer at 0.0.0.0 the context calls a Unix socket", peer: inMemory, ctx: socketSays(true), addr: "0.0.0.0"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -397,13 +380,50 @@ func Test_IPFilter_WhyNoClient(t *testing.T) {
 			for name, value := range apptest.Pairs(tc.header) {
 				fctx.Request.Header.Set(name, value)
 			}
-			c := apptest.CtxFor(t, fiber.New(tc.appConfig), fctx)
+			app := fiber.New(tc.appConfig)
+			if tc.ctx != nil {
+				app = fiber.NewWithCustomCtx(tc.ctx, tc.appConfig)
+			}
 			find := clientIPAddr
 			if tc.remote {
 				find = remoteAddr
 			}
-			_, why := find(c)
-			require.Equal(t, tc.want, why)
+			addr, why, _ := find(apptest.CtxFor(t, app, fctx))
+			if tc.addr == "" {
+				require.Equal(t, tc.want, why)
+				require.Equal(t, netip.Addr{}, addr)
+				return
+			}
+			require.Zero(t, why, "the request names its client")
+			require.Equal(t, netip.MustParseAddr(tc.addr), addr)
+		})
+	}
+}
+
+// Test_IPFilter_ContextSaysUnixSocket pins that AllowUnixSocket follows a context that overrides
+// IsFromUnixSocket(), both for a peer without an address and for a trusted proxy that sent no ProxyHeader.
+func Test_IPFilter_ContextSaysUnixSocket(t *testing.T) {
+	t.Parallel()
+	socket := &net.UnixAddr{Name: "/run/app.sock", Net: "unix"}
+	rawSocket := fiber.Config{TrustProxy: true, ProxyHeader: "X-Real-IP", TrustProxyConfig: fiber.TrustProxyConfig{UnixSocket: true}}
+	for _, tc := range []struct {
+		appConfig fiber.Config
+		peer      net.Addr
+		name      string
+		want      int
+		socket    bool
+	}{
+		{name: "a pipe it calls a socket", peer: pipeAddr{}, socket: true, want: fiber.StatusOK},
+		{name: "a socket it says is not one", peer: socket, want: fiber.StatusForbidden},
+		{name: "a trusted TCP proxy it calls a socket sent no header", appConfig: rawChain, peer: &net.TCPAddr{IP: net.IPv4zero}, socket: true, want: fiber.StatusOK},
+		{name: "a trusted socket it says is not one sent no header", appConfig: rawSocket, peer: socket, want: fiber.StatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.NewWithCustomCtx(socketSays(tc.socket), tc.appConfig)
+			app.Use(New(Config{DeniedIPs: []string{"192.0.2.0/24"}, AllowUnixSocket: true}))
+			app.Get("/", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
+			require.Equal(t, tc.want, serve(t, app, tc.peer))
 		})
 	}
 }
@@ -415,6 +435,28 @@ type fixedIPCtx struct {
 }
 
 func (c *fixedIPCtx) IP() string { return c.ip }
+
+// withIP returns the constructor of a fixedIPCtx whose IP() returns ip.
+func withIP(ip string) func(app *fiber.App) fiber.CustomCtx {
+	return func(app *fiber.App) fiber.CustomCtx {
+		return &fixedIPCtx{DefaultCtx: *fiber.NewDefaultCtx(app), ip: ip}
+	}
+}
+
+// socketCtx is a context whose IsFromUnixSocket() returns socket, whatever the peer is.
+type socketCtx struct {
+	fiber.DefaultCtx
+	socket bool
+}
+
+func (c *socketCtx) IsFromUnixSocket() bool { return c.socket }
+
+// socketSays returns the constructor of a socketCtx whose IsFromUnixSocket() returns socket.
+func socketSays(socket bool) func(app *fiber.App) fiber.CustomCtx {
+	return func(app *fiber.App) fiber.CustomCtx {
+		return &socketCtx{DefaultCtx: *fiber.NewDefaultCtx(app), socket: socket}
+	}
+}
 
 // Test_IPFilter_CustomIP pins that a context which overrides IP() is judged by what
 // its IP() returns, not by the address fiber's own walk chooses.
@@ -481,10 +523,12 @@ func Test_IPFilter_UnixSocket(t *testing.T) {
 		{name: "trusted socket names a zoned address", appConfig: trustSocket, config: Config{AllowedIPs: allow, AllowUnixSocket: true}, header: []string{"X-Real-IP", "fe80::1%eth0"}, want: fiber.StatusForbidden},
 		{name: "trusted socket passes a chain", appConfig: trustSocketChain, config: Config{AllowedIPs: allow, AllowUnixSocket: true}, header: []string{fiber.HeaderXForwardedFor, "10.1.2.3, 11.0.0.1"}, want: fiber.StatusForbidden},
 		{name: "trusted socket names 0.0.0.0", appConfig: trustSocket, config: Config{AllowedIPs: allow, AllowUnixSocket: true}, header: []string{"X-Real-IP", "0.0.0.0"}, want: fiber.StatusForbidden},
+		{name: "trusted socket names 0.0.0.0, an allow list naming it", appConfig: trustSocket, config: Config{AllowedIPs: []string{"0.0.0.0"}}, header: []string{"X-Real-IP", "0.0.0.0"}, want: fiber.StatusForbidden},
 		{name: "trusted socket header blank", appConfig: trustSocket, config: Config{AllowedIPs: allow, AllowUnixSocket: true}, header: []string{"X-Real-IP", " , "}, want: fiber.StatusForbidden},
 		// With validation, a header holding no valid address makes c.IP() the socket's 0.0.0.0.
 		{name: "validated socket header names no address", appConfig: validatedSocket, config: Config{AllowedIPs: allow, AllowUnixSocket: true}, header: []string{"X-Real-IP", "junk"}, want: fiber.StatusForbidden},
 		{name: "validated socket header names 0.0.0.0", appConfig: validatedSocket, config: Config{AllowedIPs: allow, AllowUnixSocket: true}, header: []string{"X-Real-IP", "0.0.0.0"}, want: fiber.StatusForbidden},
+		{name: "validated socket header names 0.0.0.0, an allow list naming it", appConfig: validatedSocket, config: Config{AllowedIPs: []string{"0.0.0.0"}}, header: []string{"X-Real-IP", "0.0.0.0"}, want: fiber.StatusForbidden},
 		{name: "validated socket names no client", appConfig: validatedSocket, config: Config{AllowedIPs: allow, AllowUnixSocket: true}, want: fiber.StatusOK},
 		{name: "validated socket header blank", appConfig: validatedSocket, config: Config{AllowedIPs: allow, AllowUnixSocket: true}, header: []string{"X-Real-IP", " , "}, want: fiber.StatusOK},
 		// With only UnixSocket trusted, c.IP() takes the rightmost entry of a validated chain, the one the proxy on

@@ -1405,6 +1405,11 @@ func Test_Client_SetProxyURL(t *testing.T) {
 
 	proxyAddr := clientAServeTCP(t, func(proxy *fiber.App) {
 		proxy.Use("*", func(c fiber.Ctx) error {
+			// The tunnel ends here; a 2xx answer to CONNECT has no content, whatever follows it is tunnel data.
+			if c.Method() == fiber.MethodConnect {
+				return nil
+			}
+
 			req := fasthttp.AcquireRequest()
 			resp := fasthttp.AcquireResponse()
 

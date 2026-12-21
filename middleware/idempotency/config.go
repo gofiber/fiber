@@ -14,8 +14,8 @@ import (
 // it, another by returning a *fiber.Error; a plain error it returns is answered with 500.
 var ErrInvalidIdempotencyKey error = fiber.NewError(fiber.StatusBadRequest, "invalid idempotency key")
 
-// ErrReusedIdempotencyKey is returned for a request whose key was stored for another request, one whose
-// Config.Fingerprint digest differs. It answers 422 Unprocessable Content, as
+// ErrReusedIdempotencyKey is returned for a request whose key was stored for another request: one with another
+// method, host or path, or one whose Config.Fingerprint digest differs. It answers 422 Unprocessable Content, as
 // draft-ietf-httpapi-idempotency-key-header-09 Section 2.7 asks; the stored response is not sent.
 var ErrReusedIdempotencyKey = fiber.NewError(fiber.StatusUnprocessableEntity, "idempotency key reused with a different request")
 
@@ -57,7 +57,7 @@ type Config struct {
 	// another user sent or guessed returns nothing stored for you. Requests for which it
 	// returns the same string share a scope, the empty string included.
 	//
-	// Optional. Default: nil (the key alone identifies a request)
+	// Optional. Default: nil (the key identifies a request, whoever sends it)
 	KeyScope func(c fiber.Ctx) string
 
 	// Fingerprint returns the bytes that identify the payload of a request, such as its body as received,
@@ -65,14 +65,16 @@ type Config struct {
 	// middleware stores a SHA-256 digest of them, together with the method, the path and the query of the
 	// request as the handler sees them, with the response, and a later request with the same key whose digest differs is refused
 	// with ErrReusedIdempotencyKey (422 Unprocessable Content) instead of getting the stored response.
-	// Only the digest is stored. A response stored without a digest is replayed.
+	// Only the digest is stored. A response stored without a digest is replayed. Without the function, the
+	// method, the host and the path are still compared, and a key sent with another of any is refused in the same way.
 	//
 	// With StreamRequestBody, a body the server streams is read into memory before the function runs, within
 	// BodyLimit, since c.Request().Body() reads a stream to its end whatever its size: a body past the limit is
 	// refused with 413 and one that fails to read with 400, and the handler does not run. The handler finds the
 	// body read, with no stream left.
 	//
-	// Optional. Default: nil (a key reused with another payload gets the stored response)
+	// Optional. Default: nil (a key reused on the same method, host and path with another payload gets the stored
+	// response)
 	Fingerprint func(c fiber.Ctx) []byte
 
 	// KeyHeader is the name of the header that carries the idempotency key. With Idempotency-Key, the
