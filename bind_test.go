@@ -2394,6 +2394,162 @@ func Test_isPromoted(t *testing.T) {
 	require.False(t, isPromoted(named, 0))
 }
 
+func Test_Bind_All_MergeNested(t *testing.T) {
+	t.Parallel()
+	type Address struct {
+		City string `json:"city" query:"city"`
+		Zip  string `json:"zip" query:"zip"`
+	}
+	jsonAndQuery := func(t *testing.T, body, query string) Ctx {
+		t.Helper()
+		c := apptest.Ctx(t, New())
+		(&RequestConfig{ContentType: MIMEApplicationJSON, Body: []byte(body), Query: query}).ApplyTo(c)
+		return c
+	}
+
+	t.Run("named nested struct across sources", func(t *testing.T) {
+		t.Parallel()
+		type User struct {
+			Name    string  `json:"name"`
+			Address Address `json:"address" query:"address"`
+		}
+		c := jsonAndQuery(t, `{"name":"Alice","address":{"city":"New York"}}`, "address.zip=10001")
+
+		kept := new(User)
+		require.NoError(t, c.Bind().All(kept))
+		require.Equal(t, User{Name: "Alice", Address: Address{City: "New York"}}, *kept, "off by default")
+
+		merged := new(User)
+		require.NoError(t, c.Bind().MergeNested(true).All(merged))
+		require.Equal(t, User{Name: "Alice", Address: Address{City: "New York", Zip: "10001"}}, *merged)
+
+		off := new(User)
+		require.NoError(t, c.Bind().MergeNested(false).All(off))
+		require.Equal(t, *kept, *off, "turned off again")
+	})
+
+	t.Run("earlier source wins each nested field", func(t *testing.T) {
+		t.Parallel()
+		type User struct {
+			Address Address `json:"address" query:"address"`
+		}
+		c := jsonAndQuery(t, `{"address":{"city":"New York"}}`, "address.city=Boston&address.zip=02101")
+
+		user := new(User)
+		require.NoError(t, c.Bind().MergeNested(true).All(user))
+		require.Equal(t, Address{City: "New York", Zip: "02101"}, user.Address)
+	})
+
+	t.Run("pointers, nested levels and tag-named embedded structs", func(t *testing.T) {
+		t.Parallel()
+		type Geo struct {
+			Lat string `json:"lat" query:"lat"`
+			Lon string `json:"lon" query:"lon"`
+		}
+		type Place struct {
+			Geo  *Geo   `json:"geo" query:"geo"`
+			Name string `json:"name" query:"name"`
+		}
+		type Req struct {
+			Home    *Place `json:"home" query:"home"`
+			Address `json:"address" query:"address"`
+			Work    Place `json:"work" query:"work"`
+		}
+		c := jsonAndQuery(t,
+			`{"home":{"geo":{"lat":"1"}},"address":{"city":"Rome"},"work":{"name":"office","geo":{"lon":"4"}}}`,
+			"home.geo.lon=2&home.name=flat&address.zip=00100&work.geo.lat=3&work.name=ignored")
+
+		req := new(Req)
+		require.NoError(t, c.Bind().MergeNested(true).All(req))
+		require.Equal(t, &Place{Geo: &Geo{Lat: "1", Lon: "2"}, Name: "flat"}, req.Home)
+		require.Equal(t, Address{City: "Rome", Zip: "00100"}, req.Address)
+		require.Equal(t, Place{Geo: &Geo{Lat: "3", Lon: "4"}, Name: "office"}, req.Work)
+	})
+
+	t.Run("pointer set before the call is filled in place", func(t *testing.T) {
+		t.Parallel()
+		type User struct {
+			Address *Address `json:"address" query:"address"`
+		}
+		c := jsonAndQuery(t, `{"address":{"city":"ignored","zip":"10001"}}`, "")
+
+		address := &Address{City: "preset"}
+		user := &User{Address: address}
+		require.NoError(t, c.Bind().MergeNested(true).All(user))
+		require.Same(t, address, user.Address)
+		require.Equal(t, Address{City: "preset", Zip: "10001"}, *address)
+	})
+
+	t.Run("values that are not structs of exported fields stay whole", func(t *testing.T) {
+		t.Parallel()
+		type hidden struct {
+			City string
+			Zip  string
+		}
+		type Req struct {
+			At      time.Time         `json:"at" query:"at"`
+			Labels  map[string]string `json:"labels" query:"labels"`
+			private hidden
+			Tags    []string  `json:"tags" query:"tags"`
+			Items   []Address `json:"items" query:"items"`
+		}
+		c := jsonAndQuery(t,
+			`{"at":"2026-01-02T03:04:05Z","labels":{"a":"1"},"tags":["x"],"items":[{"city":"Rome"}]}`,
+			"at=2030-06-07T08:09:10.5Z&labels.b=2&tags=y&items.0.zip=00100")
+
+		fromQuery := new(Req)
+		require.NoError(t, c.Bind().Query(fromQuery))
+		require.Equal(t, 2030, fromQuery.At.Year(), "the query decodes each of these fields")
+		require.Equal(t, map[string]string{"b": "2"}, fromQuery.Labels)
+		require.Equal(t, []string{"y"}, fromQuery.Tags)
+		require.Equal(t, []Address{{Zip: "00100"}}, fromQuery.Items)
+
+		req := &Req{private: hidden{City: "preset"}}
+		require.NoError(t, c.Bind().MergeNested(true).All(req))
+		require.True(t, req.At.Equal(time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)), req.At)
+		require.Equal(t, map[string]string{"a": "1"}, req.Labels)
+		require.Equal(t, []string{"x"}, req.Tags)
+		require.Equal(t, []Address{{City: "Rome"}}, req.Items)
+		require.Equal(t, hidden{City: "preset"}, req.private)
+	})
+}
+
+func Test_isReachable(t *testing.T) {
+	t.Parallel()
+	type Embedded struct{ Name string }
+	type hidden struct{ Name string }
+	type Req struct {
+		Pointer  *Embedded
+		Named    Embedded
+		Embedded `json:"embedded"`
+		hidden
+		private Embedded
+	}
+
+	typ := reflect.TypeOf(Req{private: Embedded{Name: "set by the caller only"}})
+	for name, want := range map[string]bool{"Named": true, "Pointer": true, "Embedded": true, "hidden": true, "private": false} {
+		sf, ok := typ.FieldByName(name)
+		require.True(t, ok, name)
+		require.Equal(t, want, isReachable(typ, sf.Index[0]), name)
+	}
+}
+
+func Test_Bind_MergesNested(t *testing.T) {
+	t.Parallel()
+	app := New()
+	c := apptest.Ctx(t, app)
+	require.False(t, c.Bind().MergesNested(), "nested structs stay whole by default")
+	c.Bind().MergeNested(true)
+	require.True(t, c.Bind().MergesNested(), "the setting stays on the request's Bind")
+	c.Bind().MergeNested(false)
+	require.False(t, c.Bind().MergesNested())
+
+	bind := AcquireBind()
+	bind.MergeNested(true)
+	ReleaseBind(bind)
+	require.False(t, bind.MergesNested(), "the setting ends with the request")
+}
+
 func Test_Bind_All_StructValidator(t *testing.T) {
 	t.Parallel()
 	app := New(Config{StructValidator: &structValidator{}})

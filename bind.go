@@ -47,6 +47,8 @@ type Bind struct {
 	// runs a custom binder, whose binds are part of the call Body reported, and while the OnBind handlers run, whose
 	// own binds are not reported.
 	shouldSkipReport bool
+	// shouldMergeNested makes All merge nested structs field by field, see MergeNested.
+	shouldMergeNested bool
 }
 
 // BindError source constants for BindError.Source.
@@ -148,6 +150,7 @@ func (b *Bind) release() {
 	b.shouldSkipErrHandling = true
 	b.shouldSkipValidation = false
 	b.shouldSkipReport = false
+	b.shouldMergeNested = false
 }
 
 // report passes the call of a bind method to the OnBind handlers of the app, before the method decodes anything.
@@ -209,6 +212,23 @@ func (b *Bind) SkipValidation(skip bool) *Bind {
 // code that changes the setting for its own binds can put back what it found.
 func (b *Bind) ValidationSkipped() bool {
 	return b.shouldSkipValidation
+}
+
+// MergeNested makes All merge nested structs field by field, as it merges the fields of the struct it binds:
+// a field of a nested struct that an earlier source left at its zero value is filled by a later one. It is off by
+// default, which keeps a nested struct that an earlier source set, even partly, as a whole. The setting stays on
+// the Bind that c.Bind() returns, so it applies to every later All of the request until MergeNested is called
+// again, and ends with the request.
+func (b *Bind) MergeNested(merge bool) *Bind {
+	b.shouldMergeNested = merge
+
+	return b
+}
+
+// MergesNested reports whether MergeNested made All merge nested structs field by field, so code that changes the
+// setting for its own binds can put back what it found.
+func (b *Bind) MergesNested() bool {
+	return b.shouldMergeNested
 }
 
 // DecoderMediaType returns the media type of the request body as Body reads it to pick a decoder: lower-cased,
@@ -771,6 +791,12 @@ func (b *Bind) All(out any) error {
 	defer b.resumeReports(b.shouldSkipReport)
 	b.shouldSkipReport = true
 
+	// Promoted fields merge one by one, and with MergeNested so do the fields of every struct the sources reach.
+	merges := isPromoted
+	if b.shouldMergeNested {
+		merges = isReachable
+	}
+
 	// TODO: Create WithOverrideEmptyValues
 	// Bind from each source, but only update unset fields
 	for _, bindFunc := range sources {
@@ -781,14 +807,18 @@ func (b *Bind) All(out any) error {
 		}
 
 		tempStructVal := reflect.ValueOf(tempStruct).Elem()
-		mergeStruct(outElem, tempStructVal)
+		mergeStruct(outElem, tempStructVal, merges)
 	}
 
 	b.shouldSkipValidation = prevSkip
 	return b.returnErr(b.validateStruct(out))
 }
 
-func mergeStruct(dst, src reflect.Value) {
+// mergeStruct fills the fields of dst that are still at their zero value from src, a freshly decoded value of the
+// same type. A struct field, or a pointer to a struct, that is already set merges field by field where merges
+// reports so for it, isPromoted or with MergeNested isReachable, and is kept whole otherwise. The recursion ends
+// where src does, a finite tree.
+func mergeStruct(dst, src reflect.Value, merges func(t reflect.Type, i int) bool) {
 	dstFields := dst.NumField()
 	for i := range dstFields {
 		dstField := dst.Field(i)
@@ -804,19 +834,27 @@ func mergeStruct(dst, src reflect.Value) {
 			}
 		}
 
-		// Promoted fields merge one by one, like the struct's own fields.
+		// A struct that is already set merges field by field where merges says so, like the struct's own fields.
 		switch dstField.Kind() {
 		case reflect.Struct:
-			if !srcField.IsZero() && isPromoted(dst.Type(), i) {
-				mergeStruct(dstField, srcField)
+			if !srcField.IsZero() && merges(dst.Type(), i) {
+				mergeStruct(dstField, srcField, merges)
 			}
 		case reflect.Pointer:
-			if !dstField.IsNil() && !srcField.IsNil() && dstField.Elem().Kind() == reflect.Struct && isPromoted(dst.Type(), i) {
-				mergeStruct(dstField.Elem(), srcField.Elem())
+			if !dstField.IsNil() && !srcField.IsNil() && dstField.Elem().Kind() == reflect.Struct && merges(dst.Type(), i) {
+				mergeStruct(dstField.Elem(), srcField.Elem(), merges)
 			}
 		default:
 		}
 	}
+}
+
+// isReachable reports whether a source can set anything in field i of t, a struct or a pointer to one: every such
+// field but an unexported one that is not embedded. A type of unexported fields only, such as time.Time, has
+// nothing to merge either, since mergeStruct stops at each of them.
+func isReachable(t reflect.Type, i int) bool {
+	sf := t.Field(i)
+	return sf.IsExported() || sf.Anonymous
 }
 
 // bindNameTags are the tags in which a source can give an embedded struct a name of its own.
