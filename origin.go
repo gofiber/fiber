@@ -49,8 +49,10 @@ type OriginList struct {
 // names every origin. The scheme may be any, so that the origin of an app's
 // own pages, as "tauri://localhost", can be listed. The space around an entry
 // is ignored. An entry that is none of these is refused with an error that is
-// ErrInvalidOrigin: a mistake in a list would refuse the pages it was meant to
-// allow, or allow others.
+// ErrInvalidOrigin, and so is one without a scheme or with the port of its
+// scheme, as "https://app.example.com:443", which no request would match: a
+// mistake in a list would refuse the pages it was meant to allow, or allow
+// others.
 func NewOriginList(entries ...string) (OriginList, error) {
 	var list OriginList
 	origins := make([]string, 0, len(entries))
@@ -61,7 +63,12 @@ func NewOriginList(entries ...string) (OriginList, error) {
 			continue
 		}
 		// An entry without a scheme, as "//app.example.com", would be listed as an origin no browser sends.
-		if scheme, _, found := strings.Cut(trimmed, "://"); !found || scheme == "" {
+		scheme, _, found := strings.Cut(trimmed, "://")
+		if !found || scheme == "" {
+			return OriginList{}, invalidOrigin(entry)
+		}
+		// So would one with the port of its scheme, as "https://app.example.com:443": a browser leaves that port out.
+		if u, err := url.Parse(trimmed); err == nil && u.Port() != "" && u.Port() == schemehost.DefaultPort(scheme) {
 			return OriginList{}, invalidOrigin(entry)
 		}
 		origins = append(origins, entry)

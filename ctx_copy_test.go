@@ -370,3 +370,38 @@ func Test_CopyContext_Timeout(t *testing.T) {
 		done()
 	}
 }
+
+// Test_CopyContext_ResponseStream_ReadsCtx lets the body stream of a context built of a copy still read that
+// context as it is closed, which happens as the context is given back: the sse middleware's OnDiscard is given it.
+func Test_CopyContext_ResponseStream_ReadsCtx(t *testing.T) {
+	t.Parallel()
+	k := copyOf(t, New(), nil)
+	c, done := k.Ctx()
+	var user any
+	var method string
+	c.RequestCtx().Response.SetBodyStream(&closeStream{onClose: func() { user, method = c.Locals("user"), c.Method() }}, -1)
+	require.NotPanics(t, done)
+	require.Equal(t, "alice", user)
+	require.Equal(t, MethodPost, method)
+}
+
+// Test_CopyContext_Reclaim closes no Local either when a handler abandoned a context built of a copy, set a timeout
+// response and scheduled its reclaim, as the timeout middleware does for a request: the reclaim of a request closes
+// its Locals, and those of a copy are not the copy's to close.
+func Test_CopyContext_Reclaim(t *testing.T) {
+	t.Parallel()
+	lent, stored := new(copyCloser), new(copyCloser)
+	k := copyOf(t, New(), func(c Ctx) { c.Locals("lent", lent) })
+	require.Equal(t, int32(1), lent.closed.Load(), "the request closes its Local as it ends")
+
+	c, done := k.Ctx()
+	c.Locals("stored", stored)
+	c.RequestCtx().TimeoutErrorWithResponse(&fasthttp.Response{})
+	handlerDone := make(chan struct{})
+	c.ScheduleReclaim(handlerDone, nil)
+	done()
+	close(handlerDone)
+	require.Eventually(t, func() bool { return !c.IsAbandoned() }, time.Second, time.Millisecond, "the context was not reclaimed")
+	require.Never(t, func() bool { return lent.closed.Load() != 1 || stored.closed.Load() != 0 }, 100*time.Millisecond, 5*time.Millisecond,
+		"the reclaim of a context built of a copy closed a Local")
+}

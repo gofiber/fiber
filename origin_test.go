@@ -75,6 +75,16 @@ func Test_NewOriginList(t *testing.T) {
 	}
 }
 
+func Test_NewOriginList_Ports(t *testing.T) {
+	t.Parallel()
+	list, err := NewOriginList("https://app.example.com:8443", "http://app.example.com:443", "tauri://localhost:80")
+	require.NoError(t, err, "a port that is not the scheme's own is part of the origin")
+	require.True(t, list.Allows("https://app.example.com:8443"))
+	require.True(t, list.Allows("http://app.example.com:443"))
+	require.True(t, list.Allows("tauri://localhost:80"))
+	require.False(t, list.Allows("https://app.example.com"))
+}
+
 func Test_NewOriginList_All(t *testing.T) {
 	t.Parallel()
 	list, err := NewOriginList("https://app.example.com", " * ")
@@ -97,6 +107,8 @@ func Test_NewOriginList_Invalid(t *testing.T) {
 	for _, entry := range []string{
 		"app.example.com", "//app.example.com", "://app.example.com", "//*.example.com", "https://app.example.com/path",
 		"https://user@app.example.com", "https://*", "https://app.example.com?x=1", "",
+		// With the port of the scheme, which a browser leaves out: the entry would match no request.
+		"https://app.example.com:443", "http://app.example.com:80", "https://*.example.com:443", "HTTPS://app.example.com:443",
 	} {
 		t.Run(entry, func(t *testing.T) {
 			t.Parallel()

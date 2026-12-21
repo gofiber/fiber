@@ -131,37 +131,25 @@ var copiedCtxPool sync.Pool
 
 // release gives back c, the Ctx built on cc, and cc.
 func (cc *copiedCtx) release(app *App, c CustomCtx) {
+	fctx := &cc.fctx
+	if !c.IsAbandoned() {
+		// The response first, while the Ctx is still the handler's: closing its body stream may read the Ctx and its
+		// Locals, as the OnDiscard of an sse stream does, and store a Local, which is then taken off with the others.
+		fctx.Response.Reset()
+	}
 	// A handler that abandoned the Ctx goes on with it, as the handler of an sse stream does, and so with what the
-	// Ctx was built on: that is neither reset nor built on again, and is left to the garbage collector.
+	// Ctx was built on: that is neither reset nor built on again, and is left to the garbage collector, or to the
+	// reclaim the handler scheduled (see closeTimedOutRequest). Asked only now: closing the body stream may abandon it.
 	abandoned := c.IsAbandoned()
 	app.ReleaseCtx(c)
 	if abandoned {
 		return
 	}
-	fctx := &cc.fctx
-	// The response first: closing its body stream may still read the Locals, and store one, which is then taken
-	// off with the others.
-	fctx.Response.Reset()
-	// The reset closes the values that close, as fasthttp's server does as a request ends. None is this Ctx's to
-	// close: those copied are the request's, and one a handler stored is the handler's. They are taken off first.
-	removable := true
-	fctx.VisitUserValuesAll(func(key, _ any) {
-		if removable = removable && isKey(key); removable {
-			cc.keys = append(cc.keys, key)
-		}
-	})
-	if !removable {
+	if !dropLocals(fctx, &cc.keys) {
 		// A value under a key that cannot be found again cannot be taken off, and the reset would close it: what
 		// the Ctx was built on is left to the garbage collector, which closes nothing.
-		clear(cc.keys)
-		cc.keys = cc.keys[:0]
 		return
 	}
-	for _, key := range cc.keys {
-		fctx.RemoveUserValue(key)
-	}
-	clear(cc.keys)
-	cc.keys = cc.keys[:0]
 	fctx.Request.Reset()
 	cc.conn = copyConn{}
 	cc.tls = tlsCopyConn{}
@@ -169,6 +157,37 @@ func (cc *copiedCtx) release(app *App, c CustomCtx) {
 		return // a hijack and a timeout response stay on a RequestCtx through its reset, so it is not built on again
 	}
 	copiedCtxPool.Put(cc)
+}
+
+// dropLocals takes the user values off fctx, what a Ctx of a copy was built on, without closing them, as its reset
+// would close those that close: none is the Ctx's to close, since those copied are the request's and one a handler
+// stored is the handler's. keys is scratch. It reports whether every value could be taken off, which one under a key
+// that cannot be found again cannot; none is taken off then.
+func dropLocals(fctx *fasthttp.RequestCtx, keys *[]any) bool {
+	removable := true
+	fctx.VisitUserValuesAll(func(key, _ any) {
+		if removable = removable && isKey(key); removable {
+			*keys = append(*keys, key)
+		}
+	})
+	if removable {
+		for _, key := range *keys {
+			fctx.RemoveUserValue(key)
+		}
+	}
+	clear(*keys)
+	*keys = (*keys)[:0]
+	return removable
+}
+
+// isCopied reports whether fctx is what a Ctx of a copy was built on, which its connection tells.
+func isCopied(fctx *fasthttp.RequestCtx) bool {
+	switch fctx.Conn().(type) {
+	case *copyConn, *tlsCopyConn:
+		return true
+	default:
+		return false
+	}
 }
 
 // isKey reports whether a user value stored under key is found under it again: key can be compared, and equals

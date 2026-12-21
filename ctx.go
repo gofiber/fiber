@@ -1109,6 +1109,12 @@ func closeTimedOutRequest(fctx *fasthttp.RequestCtx) {
 	if fctx == nil || fctx.LastTimeoutErrorResponse() == nil {
 		return
 	}
+	if isCopied(fctx) {
+		// A Ctx built of a copy closes none of its Locals (see ContextCopy.Ctx): they are taken off instead.
+		var keys []any
+		dropLocals(fctx, &keys)
+		return
+	}
 	// Cleared too: a Close may pool its value for another request.
 	fctx.ResetUserValues()
 	fctx.Request.RemoveMultipartFormFiles()

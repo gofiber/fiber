@@ -540,7 +540,7 @@ The scheme and the host are those `c.Scheme()` and `c.Host()` report. Behind a p
 
 ### NewOriginList
 
-NewOriginList reads a list of origins as the [CORS](../middleware/cors.md) middleware reads its `AllowOrigins`, and `Allows` reports whether the value of an `Origin` header is on it. An entry is an origin as a browser sends it, a scheme and a host without the port of the scheme, such as `"https://app.example.com"`. It may name the subdomains of a host, as `"https://*.example.com"`, and `"*"` names every origin. The scheme may be any, so the origin of an app's own pages, as `"tauri://localhost"`, can be listed. An entry that is none of these is refused with an error that is `ErrInvalidOrigin`.
+NewOriginList reads a list of origins as the [CORS](../middleware/cors.md) middleware reads its `AllowOrigins`, and `Allows` reports whether the value of an `Origin` header is on it. An entry is an origin as a browser sends it, a scheme and a host without the port of the scheme, such as `"https://app.example.com"`. It may name the subdomains of a host, as `"https://*.example.com"`, and `"*"` names every origin. The scheme may be any, so the origin of an app's own pages, as `"tauri://localhost"`, can be listed. An entry that is none of these is refused with an error that is `ErrInvalidOrigin`, and so is one without a scheme or with the port of its scheme, as `"https://app.example.com:443"`, which no request would match.
 
 ```go title="Signature"
 func NewOriginList(entries ...string) (OriginList, error)
