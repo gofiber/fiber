@@ -14,9 +14,10 @@ import (
 // ipfilter refuses. An ErrorHandler of your own can tell it apart with errors.Is.
 var ErrNoClientIP = fiber.NewError(fiber.StatusForbidden)
 
-// keyCheck tells whether the default key of a request is one IP address. c.IP() is anything else only when the app
-// reads it from a trusted proxy's ProxyHeader without EnableIPValidation, so keyCheck tests the key for such an app
-// alone and remembers what the settings of the app it last served say.
+// keyCheck tells whether the default key of a request is one IP address. Fiber's own c.IP() is anything else only
+// when the app reads it from a trusted proxy's ProxyHeader without EnableIPValidation, so keyCheck tests the key of
+// Fiber's own context for such an app alone, and remembers what the settings of the app it last served say. A custom
+// context can override IP() to return anything, so its key is always tested.
 type keyCheck struct {
 	mode        atomic.Pointer[appMode]
 	warnedChain atomic.Bool // whether warn has logged that a key was not one IP address
@@ -31,6 +32,9 @@ type appMode struct {
 
 // oneIP reports whether key, the c.IP() of c, is one IP address.
 func (k *keyCheck) oneIP(c fiber.Ctx, key string) bool {
+	if _, own := c.(*fiber.DefaultCtx); !own {
+		return utils.IsIPv4(key) || utils.IsIPv6(key)
+	}
 	app := c.App()
 	mode := k.mode.Load()
 	if mode == nil || mode.app != app {
@@ -47,15 +51,15 @@ func (k *keyCheck) oneIP(c fiber.Ctx, key string) bool {
 func (k *keyCheck) warn(key string) {
 	if key == "" {
 		if !k.warnedEmpty.Load() && k.warnedEmpty.CompareAndSwap(false, true) {
-			log.Warn("limiter: c.IP(), the default key, is empty: the trusted proxy sent no ProxyHeader, so such " +
-				"requests share one bucket; RequireClientIP refuses them")
+			log.Warn("limiter: c.IP(), the default key, is empty: the trusted proxy sent no ProxyHeader, or the " +
+				"app's context overrides IP(), so such requests share one bucket; RequireClientIP refuses them")
 		}
 		return
 	}
 	if !k.warnedChain.Load() && k.warnedChain.CompareAndSwap(false, true) {
 		log.Warn("limiter: c.IP(), the default key, is not one IP address: the app reads it from ProxyHeader without " +
-			"EnableIPValidation, so a client gets a new bucket with every value it sends; set EnableIPValidation when " +
-			"ProxyHeader is a chain such as X-Forwarded-For, or set a KeyGenerator, and set RequireClientIP to refuse " +
-			"such requests")
+			"EnableIPValidation, or its context overrides IP(), so a client can get a new bucket with every value it " +
+			"sends; set EnableIPValidation when ProxyHeader is a chain such as X-Forwarded-For, or set a " +
+			"KeyGenerator, and set RequireClientIP to refuse such requests")
 	}
 }

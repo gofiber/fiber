@@ -82,7 +82,8 @@ type Config struct {
 	// ErrNoClientIP (403 Forbidden) and before it is counted. That key is the raw ProxyHeader when
 	// TrustProxy and ProxyHeader are set without EnableIPValidation: a chain such as X-Forwarded-For,
 	// which a client can vary to get a new bucket with every request, or nothing at all when the
-	// trusted proxy sent no header. A key from a KeyGenerator of your own is never checked.
+	// trusted proxy sent no header. What a custom context's IP() returns is checked as well. A key
+	// from a KeyGenerator of your own is never checked.
 	//
 	// Default: false
 	RequireClientIP bool

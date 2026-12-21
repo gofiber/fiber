@@ -157,6 +157,68 @@ func Test_Limiter_RequireClientIP_TwoApps(t *testing.T) {
 	}
 }
 
+// fixedIPCtx is a context whose IP() returns ip, whatever the request says.
+type fixedIPCtx struct {
+	ip string
+	fiber.DefaultCtx
+}
+
+func (c *fixedIPCtx) IP() string { return c.ip }
+
+// embeddingCtx is a custom context that overrides nothing.
+type embeddingCtx struct {
+	fiber.DefaultCtx
+}
+
+// customCtxApp returns an app of newCtx's contexts, with settings that make c.IP() the peer's address, that answers
+// GET / with 200 behind limiter.
+func customCtxApp(newCtx func(app *fiber.App) fiber.CustomCtx, limiter fiber.Handler) *fiber.App {
+	app := fiber.NewWithCustomCtx(newCtx)
+	app.Use(limiter)
+	app.Get("/", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
+	return app
+}
+
+// withIP returns the constructor of a fixedIPCtx whose IP() returns ip.
+func withIP(ip string) func(app *fiber.App) fiber.CustomCtx {
+	return func(app *fiber.App) fiber.CustomCtx {
+		return &fixedIPCtx{DefaultCtx: *fiber.NewDefaultCtx(app), ip: ip}
+	}
+}
+
+// Test_Limiter_RequireClientIP_CustomCtx pins that the default key of a custom context, whose IP() can return
+// anything, is checked whatever the app's settings are.
+func Test_Limiter_RequireClientIP_CustomCtx(t *testing.T) {
+	t.Parallel()
+	const (
+		ok      = fiber.StatusOK
+		limited = fiber.StatusTooManyRequests
+		refused = fiber.StatusForbidden
+	)
+	for _, tc := range []struct {
+		newCtx func(app *fiber.App) fiber.CustomCtx
+		name   string
+		want   []int
+	}{
+		{name: "an IP() that returns a chain", newCtx: withIP("junk, 203.0.113.7"), want: []int{refused, refused}},
+		{name: "an IP() that returns nothing", newCtx: withIP(""), want: []int{refused}},
+		{name: "an IP() that returns one address", newCtx: withIP("2001:db8::1"), want: []int{ok, limited}},
+		{name: "a context that overrides nothing", want: []int{ok, limited}, newCtx: func(app *fiber.App) fiber.CustomCtx {
+			return &embeddingCtx{DefaultCtx: *fiber.NewDefaultCtx(app)}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := customCtxApp(tc.newCtx, New(Config{Max: 1, RequireClientIP: true}))
+			got := make([]int, 0, len(tc.want))
+			for range tc.want {
+				got = append(got, apptest.Do(t, app, "/").StatusCode)
+			}
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
 // Test_Limiter_ErrNoClientIP pins that the app's default ErrorHandler answers a refusal as it answers ipfilter's, with
 // a plain 403 Forbidden.
 func Test_Limiter_ErrNoClientIP(t *testing.T) {
@@ -223,6 +285,14 @@ func Test_Limiter_WarnsOnceWhenKeyIsNotOneIP(t *testing.T) {
 	}
 	require.Equal(t, 4, warnings(), "each limiter warns for itself, also when it refuses")
 
+	// A custom context's IP() is warned about under any settings.
+	custom := customCtxApp(withIP("junk, 203.0.113.7"), New(Config{Max: 100}))
+	for range 2 {
+		apptest.Expect(t, custom, "/", fiber.StatusOK)
+	}
+	require.Equal(t, 5, warnings())
+	require.Contains(t, logged.String(), "overrides IP()")
+
 	// Requests that arrive together warn once between them.
 	handler := keyCheckApp(&rawProxied, New(Config{Max: 1000})).Handler()
 	var wg sync.WaitGroup
@@ -237,5 +307,5 @@ func Test_Limiter_WarnsOnceWhenKeyIsNotOneIP(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	require.Equal(t, 5, warnings())
+	require.Equal(t, 6, warnings())
 }
