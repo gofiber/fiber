@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/valyala/fasthttp"
+
+	"github.com/gofiber/fiber/v3/internal/ctxcopy"
 )
 
 // CtxCopy is what a request held when CopyCtx copied its Ctx: the
@@ -108,12 +110,21 @@ func (k *CtxCopy) Ctx() (c Ctx, done func()) { //nolint:nonamedreturns // the na
 	if k.ctx != nil {
 		acquired.SetContext(k.ctx)
 	}
-	return acquired, func() { cc.release(app, acquired) }
+	given := false // a second call must not give back what a later Ctx call took from the pool
+	return acquired, func() {
+		if !given {
+			given = true
+			cc.release(app, acquired)
+		}
+	}
 }
 
 // Release gives k back, once. Neither k nor a Ctx built of it may be used
 // after it.
 func (k *CtxCopy) Release() {
+	if k.app == nil {
+		return // released already: putting it back twice would hand it out twice
+	}
 	k.app, k.ctx, k.remote, k.local, k.tls = nil, nil, nil, nil, nil
 	clear(k.locals)
 	k.locals = k.locals[:0]
@@ -189,12 +200,7 @@ func dropLocals(fctx *fasthttp.RequestCtx, keys *[]any) bool {
 
 // isCopied reports whether fctx is what a Ctx of a copy was built on, which its connection tells.
 func isCopied(fctx *fasthttp.RequestCtx) bool {
-	switch fctx.Conn().(type) {
-	case *copyConn, *tlsCopyConn:
-		return true
-	default:
-		return false
-	}
+	return ctxcopy.Is(fctx)
 }
 
 // isKey reports whether a user value stored under key is found under it again: key can be compared, and equals
@@ -208,6 +214,9 @@ func isKey(key any) bool {
 type copyConn struct {
 	remote, local net.Addr // a nil one is reported as 0.0.0.0 by fasthttp
 }
+
+// CtxCopyConn marks the connection for ctxcopy.Is.
+func (*copyConn) CtxCopyConn() {}
 
 func (*copyConn) Read([]byte) (int, error)         { return 0, io.EOF }
 func (*copyConn) Write(p []byte) (int, error)      { return len(p), nil }

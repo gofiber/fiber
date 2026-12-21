@@ -23,7 +23,8 @@ var ErrInvalidOrigin = errors.New("fiber: invalid origin")
 // The scheme and the host are those c.Scheme and c.Host report, so behind a
 // proxy the app has to trust it (Config.TrustProxy) for them to be the ones the
 // browser used. No origin, "null" and a value that is no URL are not the same
-// origin.
+// origin. It is no defense against DNS rebinding, where the attacker's host
+// name is in both headers: check the host as well, as hostauthorization does.
 func IsSameOrigin(c Ctx, origin string) bool {
 	if origin == "" {
 		return false

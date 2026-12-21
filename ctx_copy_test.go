@@ -471,3 +471,18 @@ func Test_CopyCtx_StringLocals(t *testing.T) {
 	defer done()
 	require.Equal(t, "request-a", c.Locals("id"))
 }
+
+// Test_CopyCtx_DoneTwice pins that a second call of the function Ctx returns gives nothing back: by then the pool
+// may have handed its Ctx to a later call.
+func Test_CopyCtx_DoneTwice(t *testing.T) {
+	t.Parallel()
+	k := copyOf(t, New(), nil)
+	_, done := k.Ctx()
+	done()
+	done()
+	first, doneFirst := k.Ctx()
+	defer doneFirst()
+	second, doneSecond := k.Ctx()
+	defer doneSecond()
+	require.NotSame(t, first.RequestCtx(), second.RequestCtx())
+}

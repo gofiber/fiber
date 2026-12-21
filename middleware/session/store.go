@@ -890,6 +890,9 @@ func (head *cachedID) of(s *Store) *cachedID {
 // requestIDs returns the head of the IDs that Store.Get cached on the request, newest
 // first, nil if it cached none.
 func requestIDs(c fiber.Ctx) *cachedID {
+	if fromCopy(c) {
+		return nil
+	}
 	head, ok := c.Locals(cachedIDsContextKey).(*cachedID)
 	if !ok {
 		return nil
