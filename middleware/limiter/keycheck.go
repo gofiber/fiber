@@ -15,9 +15,10 @@ import (
 var ErrNoClientIP = fiber.NewError(fiber.StatusForbidden)
 
 // keyCheck tells whether the default key of a request is one IP address. Fiber's own c.IP() is anything else only
-// when the app reads it from a trusted proxy's ProxyHeader without EnableIPValidation, so keyCheck tests the key of
-// Fiber's own context for such an app alone, and remembers what the settings of the app it last served say. A custom
-// context can override IP() to return anything, so its key is always tested.
+// when the app reads it from a trusted proxy's ProxyHeader without EnableIPValidation, or when it is empty because
+// the peer has no address. So keyCheck refuses an empty key outright, tests the rest of the key of Fiber's own
+// context for such an app alone, and remembers what the settings of the app it last served say. A custom context
+// can override IP() to return anything, so its key is always tested.
 type keyCheck struct {
 	mode        atomic.Pointer[appMode]
 	warnedChain atomic.Bool // whether warn has logged that a key was not one IP address
@@ -32,6 +33,10 @@ type appMode struct {
 
 // oneIP reports whether key, the c.IP() of c, is one IP address.
 func (k *keyCheck) oneIP(c fiber.Ctx, key string) bool {
+	// Under any settings: c.IP() is empty for a peer whose address is missing.
+	if key == "" {
+		return false
+	}
 	if _, own := c.(*fiber.DefaultCtx); !own {
 		return utils.IsIPv4(key) || utils.IsIPv6(key)
 	}
@@ -51,8 +56,9 @@ func (k *keyCheck) oneIP(c fiber.Ctx, key string) bool {
 func (k *keyCheck) warn(key string) {
 	if key == "" {
 		if !k.warnedEmpty.Load() && k.warnedEmpty.CompareAndSwap(false, true) {
-			log.Warn("limiter: c.IP(), the default key, is empty: the trusted proxy sent no ProxyHeader, or the " +
-				"app's context overrides IP(), so such requests share one bucket; RequireClientIP refuses them")
+			log.Warn("limiter: c.IP(), the default key, is empty: the trusted proxy sent no ProxyHeader, the peer " +
+				"has no address, or the app's context overrides IP(), so such requests share one bucket; " +
+				"RequireClientIP refuses them")
 		}
 		return
 	}

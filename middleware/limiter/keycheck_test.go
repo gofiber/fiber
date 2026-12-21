@@ -157,6 +157,31 @@ func Test_Limiter_RequireClientIP_TwoApps(t *testing.T) {
 	}
 }
 
+// Test_Limiter_RequireClientIP_NoPeerAddress pins that a request whose peer has no address, so that c.IP() is
+// empty, is refused under any settings of the app, and not only when the app reads c.IP() from a ProxyHeader.
+func Test_Limiter_RequireClientIP_NoPeerAddress(t *testing.T) {
+	t.Parallel()
+	handler := keyCheckApp(&fiber.Config{}, New(Config{Max: 100, RequireClientIP: true})).Handler()
+	for _, tc := range []struct {
+		peer net.Addr
+		name string
+		want int
+	}{
+		{name: "a peer with no address", peer: &net.TCPAddr{}, want: fiber.StatusForbidden},
+		{name: "a peer with an address", peer: &net.TCPAddr{IP: net.IPv4(203, 0, 113, 7)}, want: fiber.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var req fasthttp.Request
+			req.SetRequestURI("http://example.com/")
+			fctx := &fasthttp.RequestCtx{}
+			fctx.Init(&req, tc.peer, nil)
+			handler(fctx)
+			require.Equal(t, tc.want, fctx.Response.StatusCode())
+		})
+	}
+}
+
 // fixedIPCtx is a context whose IP() returns ip, whatever the request says.
 type fixedIPCtx struct {
 	ip string
