@@ -39,8 +39,9 @@ func (d *digester) part(b []byte) {
 }
 
 // routeDigest returns the SHA-256 digest of the method of c and the path it is routed by, which a stored response
-// is replayed for. The path is c.Path() as requestDigest reads it, so /a%2Fb stays apart from /a/b, and a
-// trailing slash or another letter case, which the router may ignore, makes another path.
+// is replayed for. The path is c.Path() as requestDigest reads it, the one the request is routed by: an escaped
+// letter or a dot segment is resolved, and /a%2Fb stays apart from /a/b unless UnescapePath decodes it. A trailing
+// slash or another letter case, which the router may ignore, makes another path.
 func routeDigest(c fiber.Ctx) [sha256.Size]byte {
 	d := acquireDigester()
 	d.part(utils.UnsafeBytes(c.Method()))

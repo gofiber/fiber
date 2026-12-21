@@ -30,9 +30,14 @@ func Test_New_KeyBelongsToMethodAndPath(t *testing.T) {
 		{name: "same request", method: fiber.MethodPost, target: "/payments", body: "a", status: fiber.StatusOK},
 		{name: "other path", method: fiber.MethodPost, target: "/refunds", body: "a", status: fiber.StatusUnprocessableEntity},
 		{name: "other method", method: fiber.MethodDelete, target: "/payments", body: "a", status: fiber.StatusUnprocessableEntity},
-		// The path is compared as the client spelled it, which the router is more lenient about by default.
+		// The path is the one the request is routed by, c.Path(). It keeps a trailing slash and the letter case,
+		// which the router is more lenient about by default...
 		{name: "trailing slash", method: fiber.MethodPost, target: "/payments/", body: "a", status: fiber.StatusUnprocessableEntity},
 		{name: "other letter case", method: fiber.MethodPost, target: "/Payments", body: "a", status: fiber.StatusUnprocessableEntity},
+		{name: "doubled slash", method: fiber.MethodPost, target: "//payments", body: "a", status: fiber.StatusUnprocessableEntity},
+		// ...and has an escaped letter and a dot segment resolved, so these are the same request.
+		{name: "escaped letter", method: fiber.MethodPost, target: "/pay%6dents", body: "a", status: fiber.StatusOK},
+		{name: "dot segment", method: fiber.MethodPost, target: "/x/../payments", body: "a", status: fiber.StatusOK},
 		// Telling payloads apart is Fingerprint's part.
 		{name: "other query", method: fiber.MethodPost, target: "/payments?x=1", body: "a", status: fiber.StatusOK},
 		{name: "other body", method: fiber.MethodPost, target: "/payments", body: "b", status: fiber.StatusOK},
