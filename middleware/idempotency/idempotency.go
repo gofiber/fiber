@@ -145,8 +145,8 @@ func New(config ...Config) fiber.Handler {
 		})
 	}
 
-	// maybeWriteCachedResponse writes the response stored under key, if there is one. One stored for a method
-	// and path other than route's, or with a fingerprint other than digest, answers another request: nothing
+	// maybeWriteCachedResponse writes the response stored under key, if there is one. One stored for a method,
+	// host or path other than route's, or with a fingerprint other than digest, answers another request: nothing
 	// of it is written, and the request ends with ErrReusedIdempotencyKey.
 	maybeWriteCachedResponse := func(c fiber.Ctx, key string, route [sha256.Size]byte, digest []byte) (bool, error) {
 		if val, err := cfg.Storage.GetWithContext(c, key); err != nil {

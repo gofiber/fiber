@@ -66,7 +66,7 @@ type Config struct {
 	// request as the handler sees them, with the response, and a later request with the same key whose digest differs is refused
 	// with ErrReusedIdempotencyKey (422 Unprocessable Content) instead of getting the stored response.
 	// Only the digest is stored. A response stored without a digest is replayed. Without the function, the
-	// method and the path are still compared, and a key sent with another of either is refused in the same way.
+	// method, the host and the path are still compared, and a key sent with another of any is refused in the same way.
 	//
 	// With StreamRequestBody, a body the server streams is read into memory before the function runs, within
 	// BodyLimit, since c.Request().Body() reads a stream to its end whatever its size: a body past the limit is
