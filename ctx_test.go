@@ -867,6 +867,8 @@ func Test_Ctx_Attachment_SanitizesFilenameControls(t *testing.T) {
 		{"empty after sanitize", "\r\n\t\x00", `attachment; filename="download"`},
 		{"controls stripped in middle", "file\rname\n\t\x00.bin", `attachment; filename="filename.bin"`},
 		{"dot fallback", ".", `attachment; filename="download"`},
+		{"root fallback", "/", `attachment; filename="download"`},
+		{"slashes fallback", "//", `attachment; filename="download"`},
 	}
 
 	// Download writes the header through the same sanitizer.
