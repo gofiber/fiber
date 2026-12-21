@@ -77,14 +77,9 @@ func resetUpstreamResponse(res *fasthttp.Response) {
 
 // moveBody gives res the buffered body of upstream without copying it: res takes upstream's buffer and
 // upstream the one res had, to be released with it. A raw body, which a client of the caller's may have set
-// in place of the buffer, res refers to as upstream did.
+// in place of the buffer, SwapBody copies into the buffer first.
 func moveBody(res, upstream *fasthttp.Response) {
-	body := upstream.Body()
-	buffer := upstream.SwapBody(nil) // drops a raw body, which Body returned above
-	if len(buffer) != len(body) {
-		res.SetBodyRaw(body)
-		return
-	}
+	buffer := upstream.SwapBody(nil)
 	res.ResetBody()
 	upstream.SwapBody(res.SwapBody(buffer))
 }
