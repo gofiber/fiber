@@ -1181,12 +1181,12 @@ curl -X POST "http://localhost:3000/users?address.zip=10001&address.city=Boston"
 # Without MergeNested: {"name":"Alice","address":{"city":"New York","zip":""}}
 ```
 
-The merge follows struct fields and pointers to structs, at any depth, including an embedded struct that a bind tag names. A slice, a map and an array are still kept as a whole, elements that are structs included, and so is a type with only unexported fields, such as `time.Time`.
+The merge follows struct fields and pointers to structs, at any depth, including an embedded struct that a bind tag names. A slice, a map and an array are still kept as a whole, elements that are structs included, and so are a type with only unexported fields, such as `time.Time`, and a type that implements `encoding.TextUnmarshaler`, which the sources decode from one value: a body `"start":"09:00:00"` is not filled up from a query `?start=10:30:15`.
 
 :::caution
-Every nested struct with exported fields is merged, also one whose fields only make sense together. With a field of type `sql.NullString`, a body `{"note":{"String":"","Valid":true}}` and a query `?note.String=x` give `{String: "x", Valid: true}`, a value neither source sent. Leave `MergeNested` off for such a struct, or bind it on its own.
+Every other nested struct with exported fields is merged, also one whose fields only make sense together. With a field of type `sql.NullString`, a body `{"note":{"String":"","Valid":true}}` and a query `?note.String=x` give `{String: "x", Valid: true}`, a value neither source sent. Leave `MergeNested` off for such a struct, or bind it on its own.
 
-A pointer to a struct that you set on `out` before the call is filled in place, so don't point it at a value shared between requests, or at a struct that contains `out`.
+A pointer to a struct that is already set is filled in place, whether you set it on `out` before the call or an earlier source did. Don't point it at a value shared between requests, and don't let a custom binder, a converter or an `UnmarshalJSON` method do so, for example at an entry of a cache: a later source would write its values into that entry. A pointer back to a struct that is being merged, such as one to `out`, is not followed.
 :::
 
 ### MergesNested

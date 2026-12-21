@@ -2394,6 +2394,37 @@ func Test_isPromoted(t *testing.T) {
 	require.False(t, isPromoted(named, 0))
 }
 
+// mergeClock is a value that every source decodes from one text, such as "09:30:00".
+type mergeClock struct{ Hour, Minute, Second int }
+
+func (c *mergeClock) UnmarshalText(text []byte) error {
+	_, err := fmt.Sscanf(string(text), "%d:%d:%d", &c.Hour, &c.Minute, &c.Second)
+	return err
+}
+
+// mergeOrder decodes from JSON into a cycle: its customer points back to it.
+type mergeOrder struct {
+	Customer *mergeCustomer `json:"customer" query:"customer"`
+	ID       string         `json:"id" query:"id"`
+}
+
+type mergeCustomer struct {
+	Order *mergeOrder `json:"-" query:"-"`
+	Name  string      `json:"name" query:"name"`
+	Note  string      `json:"note" query:"note"`
+}
+
+func (o *mergeOrder) UnmarshalJSON(data []byte) error {
+	type plain mergeOrder
+	if err := json.Unmarshal(data, (*plain)(o)); err != nil {
+		return err
+	}
+	if o.Customer != nil {
+		o.Customer.Order = o
+	}
+	return nil
+}
+
 func Test_Bind_All_MergeNested(t *testing.T) {
 	t.Parallel()
 	type Address struct {
@@ -2512,6 +2543,43 @@ func Test_Bind_All_MergeNested(t *testing.T) {
 		require.Equal(t, []Address{{City: "Rome"}}, req.Items)
 		require.Equal(t, hidden{City: "preset"}, req.private)
 	})
+
+	t.Run("a type that decodes from one text stays whole", func(t *testing.T) {
+		t.Parallel()
+		type Req struct {
+			End   *mergeClock `json:"end" query:"end"`
+			Start mergeClock  `json:"start" query:"start"`
+		}
+		c := jsonAndQuery(t, `{"start":"09:00:00","end":"17:00:00"}`, "start=10:30:15&end=18:45:30")
+
+		fromQuery := new(Req)
+		require.NoError(t, c.Bind().Query(fromQuery))
+		require.Equal(t, mergeClock{Hour: 10, Minute: 30, Second: 15}, fromQuery.Start, "the query decodes both fields")
+		require.Equal(t, &mergeClock{Hour: 18, Minute: 45, Second: 30}, fromQuery.End)
+
+		req := new(Req)
+		require.NoError(t, c.Bind().MergeNested(true).All(req))
+		require.Equal(t, Req{Start: mergeClock{Hour: 9}, End: &mergeClock{Hour: 17}}, *req, "no source sent 09:30:15")
+	})
+
+	t.Run("pointers that form a cycle are followed once", func(t *testing.T) {
+		t.Parallel()
+		c := jsonAndQuery(t, `{"id":"1","customer":{"name":"Alice"}}`, "customer.note=vip")
+
+		order := new(mergeOrder)
+		require.NoError(t, c.Bind().MergeNested(true).All(order))
+		require.Same(t, order.Customer, order.Customer.Order.Customer, "the decoder built a cycle")
+		require.NoError(t, c.Bind().All(order), "merging into the cycle again ends")
+		require.Equal(t, "1", order.ID)
+		require.Equal(t, "Alice", order.Customer.Name)
+		require.Equal(t, "vip", order.Customer.Note)
+
+		self := &mergeCustomer{Order: &mergeOrder{}}
+		self.Order.Customer = self
+		back := &mergeOrder{Customer: self}
+		require.NoError(t, c.Bind().All(back), "so does merging into a cycle set before the call")
+		require.Equal(t, "Alice", self.Name)
+	})
 }
 
 func Test_isReachable(t *testing.T) {
@@ -2520,14 +2588,19 @@ func Test_isReachable(t *testing.T) {
 	type hidden struct{ Name string }
 	type Req struct {
 		Pointer  *Embedded
+		TextPtr  *mergeClock
 		Named    Embedded
 		Embedded `json:"embedded"`
 		hidden
 		private Embedded
+		Text    mergeClock
 	}
 
 	typ := reflect.TypeOf(Req{private: Embedded{Name: "set by the caller only"}})
-	for name, want := range map[string]bool{"Named": true, "Pointer": true, "Embedded": true, "hidden": true, "private": false} {
+	for name, want := range map[string]bool{
+		"Named": true, "Pointer": true, "Embedded": true, "hidden": true,
+		"private": false, "Text": false, "TextPtr": false,
+	} {
 		sf, ok := typ.FieldByName(name)
 		require.True(t, ok, name)
 		require.Equal(t, want, isReachable(typ, sf.Index[0]), name)
@@ -2544,9 +2617,10 @@ func Test_Bind_MergesNested(t *testing.T) {
 	c.Bind().MergeNested(false)
 	require.False(t, c.Bind().MergesNested())
 
-	bind := AcquireBind()
+	// Not a Bind of the pool: once released, that one may already be the Bind of another test.
+	bind := &Bind{}
 	bind.MergeNested(true)
-	ReleaseBind(bind)
+	bind.release()
 	require.False(t, bind.MergesNested(), "the setting ends with the request")
 }
 
@@ -2571,7 +2645,7 @@ func Test_Bind_All_StructValidator(t *testing.T) {
 }
 
 // Test_Bind_All_SourcePanicLeavesBindsReported pins that a source that panics inside All, whose panic the caller
-// recovers, leaves the later binds of the request reported to the OnBind handlers.
+// recovers, leaves the later binds of the request reported to the OnBind handlers, and validated.
 func Test_Bind_All_SourcePanicLeavesBindsReported(t *testing.T) {
 	t.Parallel()
 	app := New(Config{JSONDecoder: func([]byte, any) error { panic("decoder") }})
@@ -2582,6 +2656,7 @@ func Test_Bind_All_SourcePanicLeavesBindsReported(t *testing.T) {
 	c.Request().SetBody([]byte(`{}`))
 	out := new(simpleQuery)
 	require.PanicsWithValue(t, "decoder", func() { _ = c.Bind().All(out) }) //nolint:errcheck // it panics
+	require.False(t, c.Bind().ValidationSkipped(), "All turned validation off for its sources only")
 	require.NoError(t, c.Bind().Query(out))
 	require.Equal(t, []string{BindSourceAll, BindSourceQuery}, sources)
 }

@@ -1,6 +1,7 @@
 package fiber
 
 import (
+	"encoding"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -180,6 +181,11 @@ func (b *Bind) runOnBind(handlers []OnBindHandler, source, mediaType string, out
 // closure because that is cheaper on their path.
 func (b *Bind) resumeReports(skip bool) {
 	b.shouldSkipReport = skip
+}
+
+// resumeValidation puts back the setting All found, which it defers like resumeReports.
+func (b *Bind) resumeValidation(skip bool) {
+	b.shouldSkipValidation = skip
 }
 
 // WithoutAutoHandling If you want to handle binder errors manually, you can use `WithoutAutoHandling`.
@@ -784,7 +790,10 @@ func (b *Bind) All(out any) error {
 		sources = append(sources, b.Query, b.Header, b.Cookie)
 	}
 
+	// The sources bind without validating; All validates the merged struct. The setting comes back however All
+	// ends, also when a source panics and the caller recovers.
 	prevSkip := b.shouldSkipValidation
+	defer b.resumeValidation(prevSkip)
 	b.shouldSkipValidation = true
 	// All has reported the call; the methods it binds with do not report it again. The reports resume however All
 	// ends, also when a source panics and the caller recovers.
@@ -797,28 +806,34 @@ func (b *Bind) All(out any) error {
 		merges = isReachable
 	}
 
+	// The pointers mergeStruct follows on its way into out, which it does not follow twice. The stack holds the
+	// first of them, so the merge allocates nothing for it.
+	path := make([]uintptr, 1, 8)
+	path[0] = outVal.Pointer()
+
 	// TODO: Create WithOverrideEmptyValues
 	// Bind from each source, but only update unset fields
 	for _, bindFunc := range sources {
 		tempStruct := reflect.New(outElem.Type()).Interface()
 		if err := bindFunc(tempStruct); err != nil {
-			b.shouldSkipValidation = prevSkip
 			return err
 		}
 
 		tempStructVal := reflect.ValueOf(tempStruct).Elem()
-		mergeStruct(outElem, tempStructVal, merges)
+		mergeStruct(outElem, tempStructVal, merges, path)
 	}
 
 	b.shouldSkipValidation = prevSkip
 	return b.returnErr(b.validateStruct(out))
 }
 
-// mergeStruct fills the fields of dst that are still at their zero value from src, a freshly decoded value of the
-// same type. A struct field, or a pointer to a struct, that is already set merges field by field where merges
-// reports so for it, isPromoted or with MergeNested isReachable, and is kept whole otherwise. The recursion ends
-// where src does, a finite tree.
-func mergeStruct(dst, src reflect.Value, merges func(t reflect.Type, i int) bool) {
+// mergeStruct fills the fields of dst that are still at their zero value from src, a decoded value of the same
+// type. A struct field, or a pointer to a struct, that is already set merges field by field where merges reports
+// so for it, isPromoted or with MergeNested isReachable, and is kept whole otherwise. path holds the pointers
+// followed to dst, the one to out first: a pointer back to a struct that is being merged is not followed again,
+// so the recursion ends for values that form a cycle too, as those a custom decoder builds or the caller set on
+// out can.
+func mergeStruct(dst, src reflect.Value, merges func(t reflect.Type, i int) bool, path []uintptr) {
 	dstFields := dst.NumField()
 	for i := range dstFields {
 		dstField := dst.Field(i)
@@ -838,23 +853,37 @@ func mergeStruct(dst, src reflect.Value, merges func(t reflect.Type, i int) bool
 		switch dstField.Kind() {
 		case reflect.Struct:
 			if !srcField.IsZero() && merges(dst.Type(), i) {
-				mergeStruct(dstField, srcField, merges)
+				mergeStruct(dstField, srcField, merges, path)
 			}
 		case reflect.Pointer:
 			if !dstField.IsNil() && !srcField.IsNil() && dstField.Elem().Kind() == reflect.Struct && merges(dst.Type(), i) {
-				mergeStruct(dstField.Elem(), srcField.Elem(), merges)
+				if ptr := dstField.Pointer(); !slices.Contains(path, ptr) {
+					mergeStruct(dstField.Elem(), srcField.Elem(), merges, append(path, ptr))
+				}
 			}
 		default:
 		}
 	}
 }
 
-// isReachable reports whether a source can set anything in field i of t, a struct or a pointer to one: every such
-// field but an unexported one that is not embedded. A type of unexported fields only, such as time.Time, has
-// nothing to merge either, since mergeStruct stops at each of them.
+// textUnmarshalerType is the interface of the types that decode themselves from one text value.
+var textUnmarshalerType = reflect.TypeFor[encoding.TextUnmarshaler]()
+
+// isReachable reports whether a source can set the fields of field i of t, a struct or a pointer to one, each on
+// its own. None can in an unexported field that is not embedded, nor in one whose type is an
+// encoding.TextUnmarshaler: the query, header, cookie and URI binders decode such a type from one value, as JSON
+// and XML do, so merging its fields would mix two values into one that no source sent. A type of unexported fields
+// only, such as time.Time, has nothing to merge either, since mergeStruct stops at each of them.
 func isReachable(t reflect.Type, i int) bool {
 	sf := t.Field(i)
-	return sf.IsExported() || sf.Anonymous
+	if !sf.IsExported() && !sf.Anonymous {
+		return false
+	}
+	typ := sf.Type
+	if typ.Kind() != reflect.Pointer {
+		typ = reflect.PointerTo(typ)
+	}
+	return !typ.Implements(textUnmarshalerType)
 }
 
 // bindNameTags are the tags in which a source can give an embedded struct a name of its own.
