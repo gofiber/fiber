@@ -138,3 +138,25 @@ func Test_New_KeyBelongsToMethodAndPath_HandlerRewritesPath(t *testing.T) {
 	}
 	require.Equal(t, 1, calls)
 }
+
+// Test_acquireDigester_PoolHoldsSomethingElse pins that a digest is the same whatever the pool hands back.
+// sync.Pool is typed as any, so a hasher is built rather than trusted; this drives that branch by putting
+// sentinels in front of it.
+//
+// Not parallel: it borrows the shared pool, and it takes back out everything it puts in.
+// conventions:ignore parallel: fills the shared digesterPool and expects to take back out everything it put in
+func Test_acquireDigester_PoolHoldsSomethingElse(t *testing.T) {
+	c := apptest.Ctx(t, fiber.New())
+	c.Request().Header.SetMethod(fiber.MethodPost)
+	c.Request().SetRequestURI("/payments")
+	want := routeDigest(c)
+
+	const sentinels = 8
+	for range sentinels {
+		// Pointer-like, so parking it in the pool does not allocate.
+		digesterPool.Put(new(struct{}))
+	}
+	for range sentinels {
+		require.Equal(t, want, routeDigest(c), "the same digest whatever the pool held")
+	}
+}
