@@ -187,6 +187,12 @@ func Test_Limiter_RequireClientIP_NoPeerAddress(t *testing.T) {
 		TrustProxy: true, ProxyHeader: fiber.HeaderXForwardedFor, EnableIPValidation: true,
 		TrustProxyConfig: fiber.TrustProxyConfig{UnixSocket: true},
 	}
+	proxy := &net.TCPAddr{IP: net.IPv4(10, 0, 0, 1)}
+	// behindProxy trusts the proxy at 10.0.0.1 and reads the client from its X-Forwarded-For.
+	behindProxy := fiber.Config{
+		TrustProxy: true, ProxyHeader: fiber.HeaderXForwardedFor, EnableIPValidation: true,
+		TrustProxyConfig: fiber.TrustProxyConfig{Proxies: []string{"10.0.0.1"}},
+	}
 	for _, tc := range []struct {
 		config fiber.Config
 		peer   net.Addr
@@ -202,6 +208,10 @@ func Test_Limiter_RequireClientIP_NoPeerAddress(t *testing.T) {
 		{name: "a trusted Unix socket that sent no header", config: behindSocket, peer: socket, want: refused},
 		{name: "a trusted Unix socket that names no client", config: behindSocket, peer: socket, header: "junk", want: refused},
 		{name: "a trusted Unix socket that names the client", config: behindSocket, peer: socket, header: "203.0.113.7", want: ok},
+		{name: "a trusted proxy that names the client with a port", config: behindProxy, peer: proxy, header: "203.0.113.7:51234", want: refused},
+		{name: "a trusted proxy that names no client", config: behindProxy, peer: proxy, header: "unknown", want: refused},
+		{name: "a trusted proxy that names the client", config: behindProxy, peer: proxy, header: "203.0.113.7", want: ok},
+		{name: "a trusted proxy that sent no header", config: behindProxy, peer: proxy, want: ok},
 		{name: "a peer whose address is 0.0.0.0", peer: &net.TCPAddr{IP: net.IPv4zero}, want: ok},
 		{name: "a peer on UDP whose address is 0.0.0.0", peer: &net.UDPAddr{IP: net.IPv4zero}, want: ok},
 		{name: "a peer with an IPv6 address", peer: &net.TCPAddr{IP: net.ParseIP("2001:db8::1")}, want: ok},
@@ -369,10 +379,15 @@ func Test_Limiter_WarnsOnceWhenKeyIsNotOneIP(t *testing.T) {
 func Test_Limiter_WarningTellsAClientsValueFromThePeers(t *testing.T) {
 	logged := loggertest.CaptureContextLog(t, "")
 	const (
-		chain = "a client can get a new bucket"
-		empty = "share a bucket"
+		chain    = "a client can get a new bucket"
+		empty    = "share a bucket"
+		fellBack = "falls back to the proxy"
 	)
 	proxy := &net.TCPAddr{IP: net.IPv4zero, Port: 1234}
+	validated := fiber.Config{
+		TrustProxy: true, ProxyHeader: fiber.HeaderXForwardedFor, EnableIPValidation: true,
+		TrustProxyConfig: fiber.TrustProxyConfig{Proxies: []string{"10.0.0.1"}, UnixSocket: true},
+	}
 	trusting := rawProxied
 	trusting.TrustProxyConfig = fiber.TrustProxyConfig{Loopback: true, Private: true, LinkLocal: true, UnixSocket: true}
 	socketProxied := rawProxied
@@ -398,6 +413,8 @@ func Test_Limiter_WarningTellsAClientsValueFromThePeers(t *testing.T) {
 		{name: "a peer on a Unix socket", app: keyCheckApp(&fiber.Config{}, New(Config{Max: 100})), peer: &net.UnixAddr{Name: "/run/app.sock", Net: "unix"}, want: empty},
 		{name: "a custom IP() that returns 0.0.0.0 on a Unix socket", app: customCtxApp(withIP("0.0.0.0"), New(Config{Max: 100})), peer: &net.UnixAddr{Name: "/run/app.sock", Net: "unix"}, want: empty},
 		{name: "no ProxyHeader from the proxy", app: keyCheckApp(&rawProxied, New(Config{Max: 100})), peer: proxy, want: empty},
+		{name: "a client with a port from a trusted proxy", app: keyCheckApp(&validated, New(Config{Max: 100})), peer: &net.TCPAddr{IP: net.IPv4(10, 0, 0, 1)}, header: "203.0.113.7:51234", want: fellBack},
+		{name: "a client with a port from a trusted Unix socket", app: keyCheckApp(&validated, New(Config{Max: 100})), peer: &net.UnixAddr{Name: "/run/app.sock", Net: "unix"}, header: "203.0.113.7:51234", want: fellBack},
 	} {
 		before := logged.Len()
 		handler := tc.app.Handler()

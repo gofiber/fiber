@@ -2,6 +2,7 @@ package limiter
 
 import (
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/clientip"
 )
 
 // refusalRule says what becomes of the hit of a refused request. The Skip options and LimitReached settle it once
@@ -104,12 +105,19 @@ func (l lifecycle[H]) New() fiber.Handler {
 		// Generate expiration from generator
 		windowSec := windowSeconds(cfg.ExpirationFunc(c), cfg.Expiration)
 
-		key := cfg.KeyGenerator(c)
-		if check != nil && !check.oneIP(c, key) {
-			check.warn(c, key)
-			if cfg.RequireClientIP {
-				return ErrNoClientIP
+		var key string
+		if check != nil {
+			// The built-in key, c.IP(), with where the walk found it, which costs no second walk.
+			client := clientip.Of(c)
+			key = client.IP
+			if !check.oneIP(c, key, client.Source) {
+				check.warn(c, key, client.Source)
+				if cfg.RequireClientIP {
+					return ErrNoClientIP
+				}
 			}
+		} else {
+			key = cfg.KeyGenerator(c)
 		}
 
 		hit, counted, err := ctr.count(c, key, maxRequests, windowSec, refusal)

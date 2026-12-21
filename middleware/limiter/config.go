@@ -84,7 +84,9 @@ type Config struct {
 	// which a client can vary to get a new bucket with every request, or nothing at all when the
 	// trusted proxy sent no header. A c.IP() that names no address is refused under any settings,
 	// as for a peer that has no address or a malformed one, or a peer on a Unix socket, for which
-	// c.IP() is 0.0.0.0 unless a trusted proxy names the client. What a custom context's IP() returns
+	// c.IP() is 0.0.0.0 unless a trusted proxy names the client, and a c.IP() that falls back to a trusted proxy
+	// because the ProxyHeader names the client in a way that is not an IP address, such as with a port, as
+	// ipfilter refuses it. What a custom context's IP() returns
 	// is checked as well. A key from a KeyGenerator of your own is never checked.
 	//
 	// Default: false

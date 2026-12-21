@@ -25,6 +25,7 @@ type keyCheck struct {
 	mode        atomic.Pointer[appMode]
 	warnedChain atomic.Bool // whether warn has logged that a key was not one IP address
 	warnedEmpty atomic.Bool // whether warn has logged that a key named no address
+	warnedProxy atomic.Bool // whether warn has logged that a key fell back to a trusted proxy
 }
 
 // appMode is whether app's settings can make c.IP() the raw ProxyHeader.
@@ -33,9 +34,9 @@ type appMode struct {
 	raw bool
 }
 
-// oneIP reports whether key, the c.IP() of c, is one IP address.
-func (k *keyCheck) oneIP(c fiber.Ctx, key string) bool {
-	if noAddress(key) || (key == noPeerIP && peerless(c)) {
+// oneIP reports whether key, the c.IP() of c found from source, is one IP address and not a trusted proxy's fallback.
+func (k *keyCheck) oneIP(c fiber.Ctx, key string, source clientip.Source) bool {
+	if source == clientip.FellBack || noAddress(key) || (key == noPeerIP && peerless(c)) {
 		return false
 	}
 	if _, own := c.(*fiber.DefaultCtx); !own {
@@ -70,10 +71,18 @@ func peerless(c fiber.Ctx) bool {
 	return transport != clientip.OnIP
 }
 
-// warn logs that key, the default key of c, is not one IP address. Each of its two causes is logged once for the
+// warn logs that key, the default key of c, is not one IP address. Each of its three causes is logged once for the
 // limiter, so a harmless first one, such as a health check the proxy sends without a ProxyHeader, hides no chain. The
 // key is left out: the client wrote it.
-func (k *keyCheck) warn(c fiber.Ctx, key string) {
+func (k *keyCheck) warn(c fiber.Ctx, key string, source clientip.Source) {
+	if source == clientip.FellBack {
+		if !k.warnedProxy.Load() && k.warnedProxy.CompareAndSwap(false, true) {
+			log.Warn("limiter: a trusted proxy names the client in the ProxyHeader in a way that is not an IP " +
+				"address, such as with a port or as unknown, so c.IP(), the default key, falls back to the proxy " +
+				"and such requests share a bucket; RequireClientIP refuses them")
+		}
+		return
+	}
 	if fromPeer(c, key) {
 		if !k.warnedEmpty.Load() && k.warnedEmpty.CompareAndSwap(false, true) {
 			log.Warn("limiter: c.IP(), the default key, is empty or names no address: the trusted proxy sent no " +
