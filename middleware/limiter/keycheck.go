@@ -18,9 +18,9 @@ var ErrNoClientIP = fiber.NewError(fiber.StatusForbidden)
 
 // keyCheck tells whether the default key of a request is one IP address. Fiber's own c.IP() is anything else only
 // when the app reads it from a trusted proxy's ProxyHeader without EnableIPValidation, or when the peer has no
-// address or a malformed one. So keyCheck refuses a key that names no address outright, tests the rest of the key
-// of Fiber's own context for such an app alone, and remembers what the settings of the app it last served say. A
-// custom context can override IP() to return anything, so its key is always tested.
+// address, as on a Unix socket, or a malformed one. So keyCheck refuses a key that names no address outright, tests
+// the rest of the key of Fiber's own context for such an app alone, and remembers what the settings of the app it
+// last served say. A custom context can override IP() to return anything, so its key is always tested.
 type keyCheck struct {
 	mode        atomic.Pointer[appMode]
 	warnedChain atomic.Bool // whether warn has logged that a key was not one IP address
@@ -35,7 +35,7 @@ type appMode struct {
 
 // oneIP reports whether key, the c.IP() of c, is one IP address.
 func (k *keyCheck) oneIP(c fiber.Ctx, key string) bool {
-	if noAddress(key) {
+	if noAddress(key) || (key == noPeerIP && peerless(c)) {
 		return false
 	}
 	if _, own := c.(*fiber.DefaultCtx); !own {
@@ -54,9 +54,20 @@ func (k *keyCheck) oneIP(c fiber.Ctx, key string) bool {
 // noAddress reports whether key, a c.IP(), names no address at all, which it can under any settings. It is empty for
 // a peer whose address is missing. For one whose address has neither 4 nor 16 bytes it is what net.IP writes: <nil>
 // for no bytes, and ? followed by the bytes otherwise. No IP address starts with ? or <, so the test costs two
-// comparisons, and these are all that Fiber's own c.IP() answers with for a peer besides an address.
+// comparisons. Besides an address, Fiber's own c.IP() answers for a peer with these and with noPeerIP.
 func noAddress(key string) bool {
 	return key == "" || key[0] == '?' || key[0] == '<'
+}
+
+// noPeerIP is what c.IP() writes for a peer that is on neither TCP nor UDP, as one on a Unix socket is, and so has
+// no IP address. Every such peer would share the bucket of 0.0.0.0.
+const noPeerIP = "0.0.0.0"
+
+// peerless reports whether the peer of c is such a peer, for a key that is noPeerIP. A peer on TCP or UDP whose
+// address is 0.0.0.0 has that address. Only a request with that key asks, so any other costs one comparison.
+func peerless(c fiber.Ctx) bool {
+	_, transport := clientip.PeerIP(c.RequestCtx().RemoteAddr())
+	return transport != clientip.OnIP
 }
 
 // warn logs that key, the default key of c, is not one IP address. Each of its two causes is logged once for the
@@ -66,8 +77,8 @@ func (k *keyCheck) warn(c fiber.Ctx, key string) {
 	if fromPeer(c, key) {
 		if !k.warnedEmpty.Load() && k.warnedEmpty.CompareAndSwap(false, true) {
 			log.Warn("limiter: c.IP(), the default key, is empty or names no address: the trusted proxy sent no " +
-				"ProxyHeader, the peer has no address or a malformed one, or the app's context overrides IP(), so " +
-				"such requests share a bucket; RequireClientIP refuses them")
+				"ProxyHeader, the peer has no IP address (as on a Unix socket) or a malformed one, or the app's " +
+				"context overrides IP(), so such requests share a bucket; RequireClientIP refuses them")
 		}
 		return
 	}
@@ -80,11 +91,12 @@ func (k *keyCheck) warn(c fiber.Ctx, key string) {
 }
 
 // fromPeer reports whether key, a c.IP() of c that is not one IP address, is one no client chose: it is empty, or it
-// is what c.IP() writes for the peer of c, whose address is malformed. A ProxyHeader a client wrote, or the IP() of a
-// custom context, can start with the same ? or <, and a client can vary that. A peer whose address is malformed is
-// no trusted proxy, so its ProxyHeader is not read. The peer's address is written out only when it is malformed.
+// is what c.IP() writes for the peer of c, which has no IP address or a malformed one. A ProxyHeader a client wrote,
+// or the IP() of a custom context, can start with the same ? or <, and a client can vary that. A peer whose address
+// is malformed is no trusted proxy, so its ProxyHeader is not read. The peer's address is written out only when it
+// is malformed.
 func fromPeer(c fiber.Ctx, key string) bool {
-	if key == "" {
+	if key == "" || (key == noPeerIP && peerless(c)) {
 		return true
 	}
 	if !noAddress(key) {

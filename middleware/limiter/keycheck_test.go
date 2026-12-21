@@ -171,26 +171,46 @@ func Test_Limiter_RequireClientIP_TwoApps(t *testing.T) {
 	}
 }
 
-// Test_Limiter_RequireClientIP_NoPeerAddress pins that a request whose peer has no address, so that c.IP() is
-// empty, or a malformed one, which c.IP() writes as ? and its bytes or, when it has no bytes, as <nil>, is refused
-// under any settings of the app, and not only when the app reads c.IP() from a ProxyHeader.
+// Test_Limiter_RequireClientIP_NoPeerAddress pins that a request whose c.IP() is no address of its peer is refused
+// under any settings of the app, and not only when the app reads c.IP() from a ProxyHeader. That is a peer with no
+// address, for which c.IP() is empty, one with a malformed address, which c.IP() writes as ? and its bytes or, when
+// it has no bytes, as <nil>, and one on neither TCP nor UDP, such as a Unix socket, for which c.IP() is 0.0.0.0.
 func Test_Limiter_RequireClientIP_NoPeerAddress(t *testing.T) {
 	t.Parallel()
-	handler := keyCheckApp(&fiber.Config{}, New(Config{Max: 100, RequireClientIP: true})).Handler()
+	const (
+		ok      = fiber.StatusOK
+		refused = fiber.StatusForbidden
+	)
+	socket := &net.UnixAddr{Name: "/run/app.sock", Net: "unix"}
+	// behindSocket trusts the proxy on the Unix socket and reads the client from its X-Forwarded-For.
+	behindSocket := fiber.Config{
+		TrustProxy: true, ProxyHeader: fiber.HeaderXForwardedFor, EnableIPValidation: true,
+		TrustProxyConfig: fiber.TrustProxyConfig{UnixSocket: true},
+	}
 	for _, tc := range []struct {
-		peer net.Addr
-		name string
-		want int
+		config fiber.Config
+		peer   net.Addr
+		name   string
+		header string
+		want   int
 	}{
-		{name: "a peer with no address", peer: &net.TCPAddr{}, want: fiber.StatusForbidden},
-		{name: "a peer with a malformed address", peer: &net.TCPAddr{IP: net.IP{1, 2, 3}}, want: fiber.StatusForbidden},
-		{name: "a peer with an address of no bytes", peer: &net.TCPAddr{IP: net.IP{}}, want: fiber.StatusForbidden},
-		{name: "a peer with an IPv6 address", peer: &net.TCPAddr{IP: net.ParseIP("2001:db8::1")}, want: fiber.StatusOK},
-		{name: "a peer with an address", peer: &net.TCPAddr{IP: net.IPv4(203, 0, 113, 7)}, want: fiber.StatusOK},
+		{name: "a peer with no address", peer: &net.TCPAddr{}, want: refused},
+		{name: "a peer with a malformed address", peer: &net.TCPAddr{IP: net.IP{1, 2, 3}}, want: refused},
+		{name: "a peer with an address of no bytes", peer: &net.TCPAddr{IP: net.IP{}}, want: refused},
+		{name: "a peer on a Unix socket", peer: socket, want: refused},
+		{name: "a peer of no known transport", peer: &net.IPAddr{IP: net.IPv4(203, 0, 113, 7)}, want: refused},
+		{name: "a trusted Unix socket that sent no header", config: behindSocket, peer: socket, want: refused},
+		{name: "a trusted Unix socket that names no client", config: behindSocket, peer: socket, header: "junk", want: refused},
+		{name: "a trusted Unix socket that names the client", config: behindSocket, peer: socket, header: "203.0.113.7", want: ok},
+		{name: "a peer whose address is 0.0.0.0", peer: &net.TCPAddr{IP: net.IPv4zero}, want: ok},
+		{name: "a peer on UDP whose address is 0.0.0.0", peer: &net.UDPAddr{IP: net.IPv4zero}, want: ok},
+		{name: "a peer with an IPv6 address", peer: &net.TCPAddr{IP: net.ParseIP("2001:db8::1")}, want: ok},
+		{name: "a peer with an address", peer: &net.TCPAddr{IP: net.IPv4(203, 0, 113, 7)}, want: ok},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			require.Equal(t, tc.want, servePeer(handler, tc.peer, ""))
+			handler := keyCheckApp(&tc.config, New(Config{Max: 100, RequireClientIP: true})).Handler()
+			require.Equal(t, tc.want, servePeer(handler, tc.peer, tc.header))
 		})
 	}
 }
@@ -375,6 +395,8 @@ func Test_Limiter_WarningTellsAClientsValueFromThePeers(t *testing.T) {
 		{name: "a custom IP() that starts with <, malformed peer address", app: customCtxApp(withIP("<a>"), New(Config{Max: 100})), peer: &net.TCPAddr{IP: net.IP{1, 2, 3}}, want: chain},
 		{name: "a malformed peer address on UDP", app: keyCheckApp(&fiber.Config{}, New(Config{Max: 100})), peer: &net.UDPAddr{IP: net.IP{1, 2, 3}}, want: empty},
 		{name: "a header that reads <nil> from a Unix socket", app: keyCheckApp(&socketProxied, New(Config{Max: 100})), peer: &net.UnixAddr{Name: "/run/app.sock", Net: "unix"}, header: "<nil>", want: chain},
+		{name: "a peer on a Unix socket", app: keyCheckApp(&fiber.Config{}, New(Config{Max: 100})), peer: &net.UnixAddr{Name: "/run/app.sock", Net: "unix"}, want: empty},
+		{name: "a custom IP() that returns 0.0.0.0 on a Unix socket", app: customCtxApp(withIP("0.0.0.0"), New(Config{Max: 100})), peer: &net.UnixAddr{Name: "/run/app.sock", Net: "unix"}, want: empty},
 		{name: "no ProxyHeader from the proxy", app: keyCheckApp(&rawProxied, New(Config{Max: 100})), peer: proxy, want: empty},
 	} {
 		before := logged.Len()

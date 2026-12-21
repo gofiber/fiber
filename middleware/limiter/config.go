@@ -83,8 +83,9 @@ type Config struct {
 	// TrustProxy and ProxyHeader are set without EnableIPValidation: a chain such as X-Forwarded-For,
 	// which a client can vary to get a new bucket with every request, or nothing at all when the
 	// trusted proxy sent no header. A c.IP() that names no address is refused under any settings,
-	// as for a peer that has no address or a malformed one. What a custom context's IP() returns is
-	// checked as well. A key from a KeyGenerator of your own is never checked.
+	// as for a peer that has no address or a malformed one, or a peer on a Unix socket, for which
+	// c.IP() is 0.0.0.0 unless a trusted proxy names the client. What a custom context's IP() returns
+	// is checked as well. A key from a KeyGenerator of your own is never checked.
 	//
 	// Default: false
 	RequireClientIP bool
