@@ -12,7 +12,7 @@ import (
 	"github.com/valyala/fasthttp"
 )
 
-// ContextCopy is what a request held when CopyContext copied its Ctx: the
+// CtxCopy is what a request held when CopyCtx copied its Ctx: the
 // method, the target, the headers, the addresses and the TLS state of its
 // connection, the Locals and the context of Ctx.Context. Ctx builds a Ctx of
 // it, for work that reads the request once its handler returned, or on another
@@ -25,7 +25,7 @@ import (
 // middleware changes or releases as the request ends is seen changed, as is a
 // string that was read of the request, as Ctx.Get returns one, and stored
 // without being copied in an app that does not set Config.Immutable.
-type ContextCopy struct {
+type CtxCopy struct {
 	app    *App
 	ctx    context.Context //nolint:containedctx // c.Context() of a custom Ctx, which may keep it outside the Locals; nil for the default Ctx
 	remote net.Addr
@@ -36,23 +36,23 @@ type ContextCopy struct {
 	uri    fasthttp.URI
 }
 
-// copiedLocal is a Local of a request, as a ContextCopy keeps it.
+// copiedLocal is a Local of a request, as a CtxCopy keeps it.
 type copiedLocal struct {
 	key   any
 	value any
 }
 
-// contextCopyPool holds the copies that were released. It has no New: CopyContext makes one when it is empty.
-var contextCopyPool sync.Pool
+// ctxCopyPool holds the copies that were released. It has no New: CopyCtx makes one when it is empty.
+var ctxCopyPool sync.Pool
 
-// CopyContext copies what the request of c holds at this point, for a Ctx that
+// CopyCtx copies what the request of c holds at this point, for a Ctx that
 // outlives the request's handler or is read on another goroutine (see
-// ContextCopy). Call it while c is the handler's to read, and Release on the
+// CtxCopy). Call it while c is the handler's to read, and Release on the
 // copy once every Ctx built of it was given back.
-func CopyContext(c Ctx) *ContextCopy {
-	k, ok := contextCopyPool.Get().(*ContextCopy)
+func CopyCtx(c Ctx) *CtxCopy {
+	k, ok := ctxCopyPool.Get().(*CtxCopy)
 	if !ok {
-		k = new(ContextCopy)
+		k = new(CtxCopy)
 	}
 	fctx := c.RequestCtx()
 	k.app = c.App()
@@ -80,7 +80,7 @@ func CopyContext(c Ctx) *ContextCopy {
 // closed when the Ctx is given back, as one of a request is when the request
 // ends, nor is one the request held, which is the request's to close: close
 // what you store.
-func (k *ContextCopy) Ctx() (c Ctx, done func()) { //nolint:nonamedreturns // the names tell the Ctx from what gives it back
+func (k *CtxCopy) Ctx() (c Ctx, done func()) { //nolint:nonamedreturns // the names tell the Ctx from what gives it back
 	cc, ok := copiedCtxPool.Get().(*copiedCtx)
 	if !ok {
 		cc = new(copiedCtx)
@@ -108,16 +108,16 @@ func (k *ContextCopy) Ctx() (c Ctx, done func()) { //nolint:nonamedreturns // th
 
 // Release gives k back, once. Neither k nor a Ctx built of it may be used
 // after it.
-func (k *ContextCopy) Release() {
+func (k *CtxCopy) Release() {
 	k.app, k.ctx, k.remote, k.local, k.tls = nil, nil, nil, nil, nil
 	clear(k.locals)
 	k.locals = k.locals[:0]
 	k.header.Reset()
 	k.uri.Reset()
-	contextCopyPool.Put(k)
+	ctxCopyPool.Put(k)
 }
 
-// copiedCtx is what a Ctx of a ContextCopy is built on: a RequestCtx of its own and the connection it reports, which
+// copiedCtx is what a Ctx of a CtxCopy is built on: a RequestCtx of its own and the connection it reports, which
 // has the addresses and the TLS state of the request's.
 type copiedCtx struct {
 	tls  tlsCopyConn

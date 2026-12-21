@@ -491,22 +491,22 @@ app.Get("/", func(c fiber.Ctx) error {
 })
 ```
 
-### CopyContext
+### CopyCtx
 
-CopyContext copies what a request holds, for work that reads it once the request's handler returned or on another goroutine. A request's own `Ctx` is not to be read then: Fiber reuses it for the next request.
+CopyCtx copies what a request holds, for work that reads it once the request's handler returned or on another goroutine. A request's own `Ctx` is not to be read then: Fiber reuses it for the next request.
 
 The copy holds the method, the target, the headers, the addresses and the TLS state of the connection, the Locals and the context of `c.Context()`, as they were when it was made. `Ctx` builds a `fiber.Ctx` of its own of the copy and returns the function that gives it back; any number may be built of one copy, at once and on any goroutine. `Release` gives the copy back once every `Ctx` built of it was.
 
 ```go title="Signature"
-func CopyContext(c Ctx) *ContextCopy
+func CopyCtx(c Ctx) *CtxCopy
 
-func (k *ContextCopy) Ctx() (c Ctx, done func())
-func (k *ContextCopy) Release()
+func (k *CtxCopy) Ctx() (c Ctx, done func())
+func (k *CtxCopy) Release()
 ```
 
 ```go title="Example"
 app.Post("/report", func(c fiber.Ctx) error {
-    cp := fiber.CopyContext(c)
+    cp := fiber.CopyCtx(c)
     go func() {
         defer cp.Release()
         cc, done := cp.Ctx()

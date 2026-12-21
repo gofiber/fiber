@@ -1110,7 +1110,7 @@ func closeTimedOutRequest(fctx *fasthttp.RequestCtx) {
 		return
 	}
 	if isCopied(fctx) {
-		// A Ctx built of a copy closes none of its Locals (see ContextCopy.Ctx): they are taken off instead.
+		// A Ctx built of a copy closes none of its Locals (see CtxCopy.Ctx): they are taken off instead.
 		var keys []any
 		dropLocals(fctx, &keys)
 	} else {

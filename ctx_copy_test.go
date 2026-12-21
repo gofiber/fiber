@@ -32,9 +32,9 @@ func (c *copyCloser) Close() error {
 
 // copyOf serves a request with a method, a target, a header and Locals to a handler that copies its context, and
 // returns the copy once the request was answered and another was served, which reuses the request's context.
-func copyOf(t *testing.T, app *App, during func(c Ctx)) *ContextCopy {
+func copyOf(t *testing.T, app *App, during func(c Ctx)) *CtxCopy {
 	t.Helper()
-	copies := make(chan *ContextCopy, 1)
+	copies := make(chan *CtxCopy, 1)
 	app.Use(func(c Ctx) error {
 		c.Locals("user", "alice")
 		c.SetContext(context.WithValue(c.Context(), copyKey{}, "trace"))
@@ -44,7 +44,7 @@ func copyOf(t *testing.T, app *App, during func(c Ctx)) *ContextCopy {
 		if during != nil {
 			during(c)
 		}
-		copies <- CopyContext(c)
+		copies <- CopyCtx(c)
 		c.Locals("user", "changed since the copy")
 		return c.SendStatus(StatusAccepted)
 	})
@@ -61,10 +61,10 @@ func copyOf(t *testing.T, app *App, during func(c Ctx)) *ContextCopy {
 // copyKey is the key of a value of the request's context.
 type copyKey struct{}
 
-// Test_CopyContext gives a context built of a copy what the request held when it was copied, once the request was
+// Test_CopyCtx gives a context built of a copy what the request held when it was copied, once the request was
 // answered and its own context serves another: the method, the target, the headers, the Locals and the values of
 // its context. The body, the response and the params of the route are not copied.
-func Test_CopyContext(t *testing.T) {
+func Test_CopyCtx(t *testing.T) {
 	t.Parallel()
 	app := New()
 	k := copyOf(t, app, nil)
@@ -86,9 +86,9 @@ func Test_CopyContext(t *testing.T) {
 	require.Equal(t, StatusOK, c.Response().StatusCode())
 }
 
-// Test_CopyContext_Independent builds contexts that share nothing a handler writes: a Local, a context or a response
+// Test_CopyCtx_Independent builds contexts that share nothing a handler writes: a Local, a context or a response
 // one of them sets is not another's, nor a later one's.
-func Test_CopyContext_Independent(t *testing.T) {
+func Test_CopyCtx_Independent(t *testing.T) {
 	t.Parallel()
 	k := copyOf(t, New(), nil)
 	first, doneFirst := k.Ctx()
@@ -117,8 +117,8 @@ func Test_CopyContext_Independent(t *testing.T) {
 	}
 }
 
-// Test_CopyContext_Concurrent builds and gives back contexts of one copy on many goroutines at once.
-func Test_CopyContext_Concurrent(t *testing.T) {
+// Test_CopyCtx_Concurrent builds and gives back contexts of one copy on many goroutines at once.
+func Test_CopyCtx_Concurrent(t *testing.T) {
 	t.Parallel()
 	k := copyOf(t, New(), nil)
 	var wg sync.WaitGroup
@@ -135,9 +135,9 @@ func Test_CopyContext_Concurrent(t *testing.T) {
 	wg.Wait()
 }
 
-// Test_CopyContext_ClosesNothing closes neither a Local of the request nor one a handler stored on a context built
+// Test_CopyCtx_ClosesNothing closes neither a Local of the request nor one a handler stored on a context built
 // of the copy: the request closes its own as it ends, once, and what a handler stores is the handler's to close.
-func Test_CopyContext_ClosesNothing(t *testing.T) {
+func Test_CopyCtx_ClosesNothing(t *testing.T) {
 	t.Parallel()
 	lent, stored := new(copyCloser), new(copyCloser)
 	k := copyOf(t, New(), func(c Ctx) { c.Locals("lent", lent) })
@@ -157,10 +157,10 @@ func Test_CopyContext_ClosesNothing(t *testing.T) {
 	require.Nil(t, c.Locals("stored"))
 }
 
-// Test_CopyContext_ClosesNothing_OddKeys closes nothing either when a handler stored a Local under a key that cannot
+// Test_CopyCtx_ClosesNothing_OddKeys closes nothing either when a handler stored a Local under a key that cannot
 // be taken off again, one that does not equal itself or cannot be compared: what the context was built on is then
 // left to the garbage collector, which closes nothing, rather than reset.
-func Test_CopyContext_ClosesNothing_OddKeys(t *testing.T) {
+func Test_CopyCtx_ClosesNothing_OddKeys(t *testing.T) {
 	t.Parallel()
 	for name, key := range map[string]any{"a key that does not equal itself": math.NaN(), "a key that cannot be compared": []int{1}} {
 		t.Run(name, func(t *testing.T) {
@@ -195,10 +195,10 @@ func (*copyTestConn) Handshake() error    { return nil }
 
 func (c *copyTestConn) ConnectionState() tls.ConnectionState { return c.state }
 
-// Test_CopyContext_Connection gives a context built of a copy the addresses and the TLS state of the request's
+// Test_CopyCtx_Connection gives a context built of a copy the addresses and the TLS state of the request's
 // connection, and a connection that carries no bytes: what a handler reads of it is the end, and what it writes to
 // it is lost, where the request's would break the response.
-func Test_CopyContext_Connection(t *testing.T) {
+func Test_CopyCtx_Connection(t *testing.T) {
 	t.Parallel()
 	app := New()
 	fctx := new(fasthttp.RequestCtx)
@@ -206,7 +206,7 @@ func Test_CopyContext_Connection(t *testing.T) {
 	fctx.Request.Header.SetMethod(MethodGet)
 	fctx.Request.SetRequestURI("/")
 	request := app.AcquireCtx(fctx)
-	k := CopyContext(request)
+	k := CopyCtx(request)
 	defer k.Release()
 	app.ReleaseCtx(request)
 
@@ -237,9 +237,9 @@ func Test_CopyContext_Connection(t *testing.T) {
 	require.NoError(t, conn.Close())
 }
 
-// Test_CopyContext_Hijack does not build a later context on what one a handler hijacked was built on: a hijack
+// Test_CopyCtx_Hijack does not build a later context on what one a handler hijacked was built on: a hijack
 // stays on a RequestCtx through its reset.
-func Test_CopyContext_Hijack(t *testing.T) {
+func Test_CopyCtx_Hijack(t *testing.T) {
 	t.Parallel()
 	k := copyOf(t, New(), nil)
 	for i := range 20 {
@@ -250,7 +250,7 @@ func Test_CopyContext_Hijack(t *testing.T) {
 	}
 }
 
-func Benchmark_CopyContext(b *testing.B) {
+func Benchmark_CopyCtx(b *testing.B) {
 	app := New()
 	fctx := new(fasthttp.RequestCtx)
 	fctx.Request.Header.SetMethod(MethodPost)
@@ -264,7 +264,7 @@ func Benchmark_CopyContext(b *testing.B) {
 
 	b.ReportAllocs()
 	for b.Loop() {
-		k := CopyContext(c)
+		k := CopyCtx(c)
 		cc, done := k.Ctx()
 		if cc.Locals("user") != "alice" {
 			b.Fatal("the context does not hold the copy")
@@ -294,9 +294,9 @@ func (c *fieldCtx) Reset(fctx *fasthttp.RequestCtx) {
 	c.DefaultCtx.Reset(fctx)
 }
 
-// Test_CopyContext_CustomCtx gives a context built of a copy the context of Context of the request whatever the
+// Test_CopyCtx_CustomCtx gives a context built of a copy the context of Context of the request whatever the
 // app's own Ctx keeps it in: one that holds it in a field of its own does not find it among the Locals.
-func Test_CopyContext_CustomCtx(t *testing.T) {
+func Test_CopyCtx_CustomCtx(t *testing.T) {
 	t.Parallel()
 	app := NewWithCustomCtx(func(app *App) CustomCtx { return &fieldCtx{DefaultCtx: *NewDefaultCtx(app)} })
 	k := copyOf(t, app, nil)
@@ -306,9 +306,9 @@ func Test_CopyContext_CustomCtx(t *testing.T) {
 	require.Equal(t, "alice", c.Locals("user"))
 }
 
-// Test_CopyContext_Abandoned leaves what a context was built on alone once a handler abandoned the context, as the
+// Test_CopyCtx_Abandoned leaves what a context was built on alone once a handler abandoned the context, as the
 // sse middleware does to go on with it: the handler still reads it, so it is neither reset nor built on again.
-func Test_CopyContext_Abandoned(t *testing.T) {
+func Test_CopyCtx_Abandoned(t *testing.T) {
 	t.Parallel()
 	k := copyOf(t, New(), nil)
 	kept, done := k.Ctx()
@@ -338,9 +338,9 @@ func (s *closeStream) Close() error {
 	return nil
 }
 
-// Test_CopyContext_ResponseStream keeps a later context clear of a Local that the body stream of an earlier one
+// Test_CopyCtx_ResponseStream keeps a later context clear of a Local that the body stream of an earlier one
 // stored as it was closed, which happens as the context is given back, and lets that Close still read the Locals.
-func Test_CopyContext_ResponseStream(t *testing.T) {
+func Test_CopyCtx_ResponseStream(t *testing.T) {
 	t.Parallel()
 	k := copyOf(t, New(), nil)
 	late := new(copyCloser)
@@ -360,9 +360,9 @@ func Test_CopyContext_ResponseStream(t *testing.T) {
 	require.Zero(t, late.closed.Load())
 }
 
-// Test_CopyContext_Timeout does not build a later context on what one was built on whose handler set a timeout
+// Test_CopyCtx_Timeout does not build a later context on what one was built on whose handler set a timeout
 // response: that stays on a RequestCtx through its reset, as a hijack does.
-func Test_CopyContext_Timeout(t *testing.T) {
+func Test_CopyCtx_Timeout(t *testing.T) {
 	t.Parallel()
 	k := copyOf(t, New(), nil)
 	for i := range 20 {
@@ -373,9 +373,9 @@ func Test_CopyContext_Timeout(t *testing.T) {
 	}
 }
 
-// Test_CopyContext_ResponseStream_ReadsCtx lets the body stream of a context built of a copy still read that
+// Test_CopyCtx_ResponseStream_ReadsCtx lets the body stream of a context built of a copy still read that
 // context as it is closed, which happens as the context is given back: the sse middleware's OnDiscard is given it.
-func Test_CopyContext_ResponseStream_ReadsCtx(t *testing.T) {
+func Test_CopyCtx_ResponseStream_ReadsCtx(t *testing.T) {
 	t.Parallel()
 	k := copyOf(t, New(), nil)
 	c, done := k.Ctx()
@@ -387,10 +387,10 @@ func Test_CopyContext_ResponseStream_ReadsCtx(t *testing.T) {
 	require.Equal(t, MethodPost, method)
 }
 
-// Test_CopyContext_Reclaim closes no Local either when a handler abandoned a context built of a copy, set a timeout
+// Test_CopyCtx_Reclaim closes no Local either when a handler abandoned a context built of a copy, set a timeout
 // response and scheduled its reclaim, as the timeout middleware does for a request: the reclaim of a request closes
 // its Locals, and those of a copy are not the copy's to close.
-func Test_CopyContext_Reclaim(t *testing.T) {
+func Test_CopyCtx_Reclaim(t *testing.T) {
 	t.Parallel()
 	lent, stored := new(copyCloser), new(copyCloser)
 	k := copyOf(t, New(), func(c Ctx) { c.Locals("lent", lent) })
@@ -408,10 +408,10 @@ func Test_CopyContext_Reclaim(t *testing.T) {
 		"the reclaim of a context built of a copy closed a Local")
 }
 
-// Test_CopyContext_Upload checks that the temp file of an upload a handler read on a context built of a copy is
+// Test_CopyCtx_Upload checks that the temp file of an upload a handler read on a context built of a copy is
 // removed when the context is given back, also when what it was built on is not reset: with a Local under a key that
 // cannot be found again, and when the context is reclaimed after a timeout response.
-func Test_CopyContext_Upload(t *testing.T) {
+func Test_CopyCtx_Upload(t *testing.T) {
 	t.Parallel()
 	for name, finish := range map[string]func(t *testing.T, c Ctx, done func()){
 		"given back": func(_ *testing.T, _ Ctx, done func()) { done() },
