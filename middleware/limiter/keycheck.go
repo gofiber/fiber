@@ -15,14 +15,14 @@ import (
 var ErrNoClientIP = fiber.NewError(fiber.StatusForbidden)
 
 // keyCheck tells whether the default key of a request is one IP address. Fiber's own c.IP() is anything else only
-// when the app reads it from a trusted proxy's ProxyHeader without EnableIPValidation, or when it is empty because
-// the peer has no address. So keyCheck refuses an empty key outright, tests the rest of the key of Fiber's own
-// context for such an app alone, and remembers what the settings of the app it last served say. A custom context
-// can override IP() to return anything, so its key is always tested.
+// when the app reads it from a trusted proxy's ProxyHeader without EnableIPValidation, or when the peer has no
+// address or a malformed one. So keyCheck refuses a key that names no address outright, tests the rest of the key
+// of Fiber's own context for such an app alone, and remembers what the settings of the app it last served say. A
+// custom context can override IP() to return anything, so its key is always tested.
 type keyCheck struct {
 	mode        atomic.Pointer[appMode]
 	warnedChain atomic.Bool // whether warn has logged that a key was not one IP address
-	warnedEmpty atomic.Bool // whether warn has logged that a key was empty
+	warnedEmpty atomic.Bool // whether warn has logged that a key named no address
 }
 
 // appMode is whether app's settings can make c.IP() the raw ProxyHeader.
@@ -33,8 +33,7 @@ type appMode struct {
 
 // oneIP reports whether key, the c.IP() of c, is one IP address.
 func (k *keyCheck) oneIP(c fiber.Ctx, key string) bool {
-	// Under any settings: c.IP() is empty for a peer whose address is missing.
-	if key == "" {
+	if noAddress(key) {
 		return false
 	}
 	if _, own := c.(*fiber.DefaultCtx); !own {
@@ -50,15 +49,22 @@ func (k *keyCheck) oneIP(c fiber.Ctx, key string) bool {
 	return !mode.raw || utils.IsIPv4(key) || utils.IsIPv6(key)
 }
 
+// noAddress reports whether key, a c.IP(), names no address at all, which it can under any settings: it is empty for
+// a peer whose address is missing, and ? followed by the bytes, as net.IP writes them, for one whose address has
+// neither 4 nor 16 of them. No IP address starts with ?, so the test costs one comparison.
+func noAddress(key string) bool {
+	return key == "" || key[0] == '?'
+}
+
 // warn logs that key, a default key, is not one IP address. Each of its two causes is logged once for the limiter,
 // so a harmless first one, such as a health check the proxy sends without a ProxyHeader, hides no chain. The key is
 // left out: the client wrote it.
 func (k *keyCheck) warn(key string) {
-	if key == "" {
+	if noAddress(key) {
 		if !k.warnedEmpty.Load() && k.warnedEmpty.CompareAndSwap(false, true) {
-			log.Warn("limiter: c.IP(), the default key, is empty: the trusted proxy sent no ProxyHeader, the peer " +
-				"has no address, or the app's context overrides IP(), so such requests share one bucket; " +
-				"RequireClientIP refuses them")
+			log.Warn("limiter: c.IP(), the default key, is empty or names no address: the trusted proxy sent no " +
+				"ProxyHeader, the peer has no address or a malformed one, or the app's context overrides IP(), so " +
+				"such requests share a bucket; RequireClientIP refuses them")
 		}
 		return
 	}
