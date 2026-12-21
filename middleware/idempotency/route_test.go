@@ -1,12 +1,14 @@
 package idempotency
 
 import (
+	"crypto/sha256"
 	"net/http"
 	"strconv"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"github.com/valyala/fasthttp"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/apptest"
@@ -139,24 +141,34 @@ func Test_New_KeyBelongsToMethodAndPath_HandlerRewritesPath(t *testing.T) {
 	require.Equal(t, 1, calls)
 }
 
-// Test_acquireDigester_PoolHoldsSomethingElse pins that a digest is the same whatever the pool hands back.
-// sync.Pool is typed as any, so a hasher is built rather than trusted; this drives that branch by putting
-// sentinels in front of it.
+// Test_acquireDigester_PoolHoldsSomethingElse pins that a digest is right when the pool hands back something that
+// is no hasher. sync.Pool is typed as any, so a hasher is built rather than trusted. The test empties the pool and
+// has it hand out sentinels, so the digest that follows is taken with a hasher built for it.
 //
-// Not parallel: it borrows the shared pool, and it takes back out everything it puts in.
-// conventions:ignore parallel: fills the shared digesterPool and expects to take back out everything it put in
+// Not parallel: it changes what the shared pool hands out, and puts that back.
+// conventions:ignore parallel: empties the shared digesterPool and replaces its New for the length of the test
 func Test_acquireDigester_PoolHoldsSomethingElse(t *testing.T) {
-	c := apptest.Ctx(t, fiber.New())
-	c.Request().Header.SetMethod(fiber.MethodPost)
-	c.Request().SetRequestURI("/payments")
-	want := routeDigest(c)
+	fctx := &fasthttp.RequestCtx{}
+	fctx.Request.Header.SetMethod(fiber.MethodPost)
+	fctx.Request.SetRequestURI("/payments")
+	c := apptest.CtxFor(t, fiber.New(), fctx)
+	// The digest, taken without the pool: each part after its length.
+	want := sha256.Sum256([]byte("\x04POST\x09/payments"))
 
-	const sentinels = 8
-	for range sentinels {
-		// Pointer-like, so parking it in the pool does not allocate.
-		digesterPool.Put(new(struct{}))
+	newDigester := digesterPool.New
+	t.Cleanup(func() { digesterPool.New = newDigester })
+	sentinels := 0
+	digesterPool.New = func() any {
+		sentinels++
+		// Pointer-like, so handing it out does not allocate.
+		return new(struct{})
 	}
-	for range sentinels {
-		require.Equal(t, want, routeDigest(c), "the same digest whatever the pool held")
+	// Whatever the pool still holds comes out before it asks New.
+	for sentinels == 0 {
+		digesterPool.Get()
 	}
+
+	handed := sentinels
+	require.Equal(t, want, routeDigest(c), "the digest of a hasher built for it")
+	require.Greater(t, sentinels, handed, "the pool handed out a sentinel, which the digest was taken past")
 }
