@@ -158,7 +158,7 @@ func typeSchema(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRegist
 
 	switch {
 	case reg.bindersDecode():
-		// The binders look for an UnmarshalText, not for how a value writes itself.
+		// The binders look only for an UnmarshalText.
 		if readsText(t) {
 			return map[string]any{schemaKeyType: schemaTypeString}
 		}
@@ -232,8 +232,8 @@ func structSchema(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRegi
 	return structSchemaOf(t, visited, reg, fields)
 }
 
-// structSchemaOf is the schema of struct t. Its properties are the given fields, those a binder fills, or, when fields
-// is nil, the ones an encoder of the format writes, whose names resolve as in encoding/json.
+// structSchemaOf is the schema of struct t. Its properties are the given fields, which a binder fills. When fields is
+// nil they are the ones an encoder of the format writes, with names resolved as in encoding/json.
 func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRegistry, fields *binderFields) map[string]any {
 	if visited[t] {
 		return map[string]any{schemaKeyType: schemaTypeObject}
@@ -273,8 +273,8 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 	goTypes := make(map[string]reflect.Type) // by property, for the validator's notion of an empty value
 	var conditions []fieldConditions
 
-	// describe is the candidate a field is; false for a field no schema describes. optional marks one of an embedded
-	// struct that is written only when it is set.
+	// describe returns the candidate for a field, and false when no schema describes the field. optional marks a field
+	// of an embedded struct that is written only when it is set.
 	describe := func(field *reflect.StructField, tagInfo *jsonTagInfo, optional bool) (fieldCandidate, bool) { //nolint:revive // flag-parameter: optional is a property of the field
 		fieldSchema := typeSchema(field.Type, visited, reg)
 		if fieldSchema == nil {
@@ -320,7 +320,7 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 		}
 		return candidate, true
 	}
-	// document adds the field that has a name to the schema.
+	// document adds a field to the schema under name.
 	document := func(name string, field *fieldCandidate) {
 		properties[name] = field.schema
 		goTypes[name] = field.goType
@@ -402,7 +402,7 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 				}
 
 				if isEmbeddedStruct {
-					// github.com/shamaton/msgpack leaves out an unexported embedded struct whole.
+					// github.com/shamaton/msgpack skips an unexported embedded struct with all its fields.
 					if expanded[embeddedType] || (reg.tagKey() == tagMsgPack && !field.IsExported()) {
 						continue
 					}
@@ -558,8 +558,8 @@ type jsonTagInfo struct {
 	attr     bool // an xml attribute
 }
 
-// taggedForBody reports whether a tag of a field says a body read by key holds it: the tag of the key, or the json tag
-// for CBOR and MsgPack, which tag few fields themselves.
+// taggedForBody reports whether a tag puts a field in a body read by key: the tag of key itself, or for CBOR and
+// MsgPack also the json tag, as few fields have a tag for those.
 func taggedForBody(field *reflect.StructField, key string) bool {
 	if field.Tag.Get(key) != "" {
 		return true

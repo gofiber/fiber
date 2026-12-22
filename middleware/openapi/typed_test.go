@@ -1476,7 +1476,7 @@ type pathAndBody struct {
 	ID   int    `uri:"id" json:"id" form:"id" xml:"id"`
 }
 
-// decodedPathAndBody is pathAndBody with a JSON decoder of its own, which the body is decoded into as it is.
+// decodedPathAndBody is pathAndBody with a JSON decoder of its own, so the body is decoded straight into it.
 type decodedPathAndBody struct{ pathAndBody }
 
 func (r *decodedPathAndBody) UnmarshalJSON(data []byte) error {
@@ -1621,7 +1621,7 @@ type namedBys struct {
 	Name string `json:"name" form:"name" xml:"name"`
 }
 
-// DashLeft and DashRight hide By from JSON, and give it a name only for a form: XML has one name for both.
+// DashLeft and DashRight hide By from JSON and name it only for a form, so XML has one name for both.
 type DashLeft struct {
 	By string `json:"-" form:"left"`
 }
@@ -1722,7 +1722,7 @@ type takenXMLName struct {
 	DeepX
 }
 
-// LeftRoot and RightRoot each name the element they are read from, so neither names the one of a struct with both.
+// LeftRoot and RightRoot each name the element they are read from. A struct that embeds both takes neither name.
 type LeftRoot struct {
 	XMLName xml.Name `json:"-" xml:"left_root"`
 	Left    string   `json:"left" xml:"left"`
@@ -1751,7 +1751,7 @@ func Test_OpenAPI_TypedXMLBodyNames(t *testing.T) {
 	Typed(app, fiber.MethodPost, "/roots", func(_ fiber.Ctx, req *twoRoots) (*userResponse, error) { return echo(req.Left, req.Right) })
 
 	tests := []struct{ name, target, body, want string }{
-		// A name in the tag of the text or of an item whose type names it would fail every XML body.
+		// Any name in the tag of the text, or of an item whose type names it, would fail every XML body.
 		{name: "fields that name themselves", target: "/self-named", body: "<r>free<left>a</left><text>b</text><item>c</item></r>", want: "a|b|c|free"},
 		{name: "name a shallower field takes", target: "/taken", body: "<r><x>a</x></r>", want: "a|"},
 		{name: "two embedded element names", target: "/roots", body: "<r><left>a</left><right>b</right></r>", want: "a|b"},

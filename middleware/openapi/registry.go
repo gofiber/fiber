@@ -24,7 +24,7 @@ type schemaKey struct {
 	request bool
 	// strict is set for a struct of the JSON body of a strict typed route, which rejects unknown fields.
 	strict bool
-	// typed is set for the form body of a typed route that binds other fields than the binder does.
+	// typed is set for the form body of a typed route whose fields differ from those the binder fills.
 	typed bool
 }
 
@@ -50,8 +50,8 @@ type schemaRegistry struct {
 	// customRequest remembers what customRequestIn found for the types hasLocationOnlyFields answers false for.
 	customRequest map[locationOnlyKey]bool
 	naming        func(reflect.Type) string
-	// tag is the struct tag that names the fields of what is described: a parameter of a location, or a body of a
-	// format, JSON when it is empty.
+	// tag is the struct tag that names the fields being described, of a parameter location or a body format. It is
+	// empty for JSON.
 	tag     string
 	dialect dialect
 	// request is set while a request body is converted: its structs leave out the fields bound from the query,
@@ -144,7 +144,7 @@ func (reg *schemaRegistry) ref(t reflect.Type) map[string]any {
 	})
 }
 
-// component returns a reference to the component of key, whose schema describe gives when it is first referenced.
+// component returns a reference to the component of key. The first reference calls describe for the schema.
 func (reg *schemaRegistry) component(key *schemaKey, describe func() map[string]any) map[string]any {
 	name, ok := reg.names[*key]
 	if !ok {
@@ -398,7 +398,7 @@ func isXMLMediaType(mediaType string) bool {
 		(len(base) > len("+xml") && utils.EqualFold(base[len(base)-len("+xml"):], "+xml"))
 }
 
-// contentEntryFor is the media type entry of a body, whose fields have the names the decoder of the media type reads.
+// contentEntryFor returns the media type entry of a body, with the field names the decoder of the media type reads.
 func contentEntryFor(mediaType string, mt *RouteMediaType, reg *schemaRegistry) map[string]any {
 	if reg == nil {
 		return contentEntry(mt, reg)
@@ -412,7 +412,7 @@ func contentEntryFor(mediaType string, mt *RouteMediaType, reg *schemaRegistry) 
 	case isXMLMediaType(mediaType):
 		tag = tagXML
 	case encoding == encodeCBOR && (reg.reachesTag(mt.Schema, tagCBOR) || reg.reachesTag(mt.ItemSchema, tagCBOR)):
-		tag = tagCBOR // without a cbor tag the names are those of JSON, and so are the components
+		tag = tagCBOR // without a cbor tag the names are those of JSON, so the JSON component is used
 	case encoding == encodeMsgPack:
 		tag = tagMsgPack
 	default:
@@ -427,7 +427,7 @@ func contentEntryFor(mediaType string, mt *RouteMediaType, reg *schemaRegistry) 
 	return entry
 }
 
-// reachesTag reports whether a schema or a Go model in it has a field with the tag, at any depth.
+// reachesTag reports whether a Go model in schema has a field with the tag, at any depth.
 func (reg *schemaRegistry) reachesTag(schema any, tag string) bool {
 	seen := map[reflect.Type]bool{}
 	var reaches func(t reflect.Type) bool
@@ -454,7 +454,7 @@ func (reg *schemaRegistry) reachesTag(schema any, tag string) bool {
 		return false
 	}
 	if containsCycle(schema) {
-		return false // it fails the document when it is encoded
+		return false // encoding the document reports the cycle
 	}
 	return slices.ContainsFunc(appendSchemaModels(nil, schema), reaches)
 }

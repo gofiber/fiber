@@ -477,12 +477,12 @@ type validatedSearch struct {
 	ValidatedPage `query:"page"`
 }
 
-// ValidatedPage is embedded under a name of its own, which the binder reads its fields below.
+// ValidatedPage is embedded with a tag, and the binder reads its fields below that name.
 type ValidatedPage struct {
 	Size int `query:"size"`
 }
 
-// A nested parameter has no JSON name: it is named by the tags of its location, in the form the binder reads.
+// A nested parameter is named by the tags of its location, in the form the binder reads.
 func Test_OpenAPI_ValidationErrorsNameNestedParameters(t *testing.T) {
 	t.Parallel()
 	fields := []struct{ namespace, in, name string }{
@@ -525,7 +525,7 @@ func Test_OpenAPI_ValidationErrorsNameNestedParameters(t *testing.T) {
 	apptest.Expect(t, app, "/search/1", fiber.StatusBadRequest)
 	require.Equal(t, want, got)
 
-	// The names of the document are the ones the binder reads.
+	// The binder reads these names.
 	bound, err := bindFrom[validatedSearch](t, "query", "filter[limit][max]", "1", "filter[from]", "2", "items[1][min_price]", "3")
 	require.NoError(t, err)
 	require.Equal(t, 1, bound.Query.Limit.Max)

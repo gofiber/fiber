@@ -377,7 +377,7 @@ func clientFieldPath(namespace string, req reflect.Type, bodyTag string, sources
 	segments = segments[1:]
 	t := derefType(req)
 	names := make([]pathSegment, 0, len(segments))
-	tag := bodyTag // the tag that names the fields: the one of the body, or of the location once it is known
+	tag := bodyTag // the tag that names the fields: the body's, then the location's once it is known
 	top := true    // no segment named yet, so a field here is promoted to the request struct itself
 	var at []int   // the index path from the request struct, while the path is still at its top
 	for _, segment := range segments {
@@ -424,15 +424,15 @@ func clientFieldPath(namespace string, req reflect.Type, bodyTag string, sources
 	return joinFieldPath(names, in), in
 }
 
-// pathSegment is a field on the path to one that failed validation, with the index into it the validator reports.
+// pathSegment is one field on the path to the field that failed validation, with the index into it the validator
+// reports.
 type pathSegment struct {
 	name, index string
 	keyed       bool // the index is the key of a map
 }
 
-// joinFieldPath writes the path to a field as the client sends it: in the brackets of a nested query parameter, as
-// filter[min_price] and items[0][name], with the dots of a nested header or cookie, as filter.min_price and
-// items.0.name, and as address.street and items[0].name in a body.
+// joinFieldPath writes the path to a field as the client sends it: filter[min_price] and items[0][name] in the query,
+// filter.min_price and items.0.name in a header or a cookie, address.street and items[0].name in a body.
 func joinFieldPath(segments []pathSegment, in string) string {
 	var path strings.Builder
 	for i, segment := range segments {
@@ -443,7 +443,8 @@ func joinFieldPath(segments []pathSegment, in string) string {
 				name = "[" + name + "]"
 			}
 		case ParamInHeader, ParamInCookie:
-			// The index of a value in a list is no part of a name: each value is sent under the name of the list.
+			// The last index into a list keeps its brackets: it is no part of the name, as each value is sent under the
+			// name of the list.
 			if first, rest, found := strings.Cut(strings.TrimPrefix(index, "["), "]"); found && (segment.keyed || i < len(segments)-1) {
 				index = "." + first + rest
 			}
@@ -458,8 +459,8 @@ func joinFieldPath(segments []pathSegment, in string) string {
 	return path.String()
 }
 
-// namePathParameters gives the path parameters among fields the names the route has them under, params: the binder
-// matches the uri tag of a field in any case.
+// namePathParameters renames the path parameters among fields to the names the route has them under, params. They can
+// differ in case, which the binder ignores in a uri tag.
 func namePathParameters(fields []FieldError, params []string) {
 	for i := range fields {
 		if fields[i].In != string(ParamInPath) || slices.Contains(params, fields[i].Field) {

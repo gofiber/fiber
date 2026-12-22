@@ -20,7 +20,7 @@ import (
 	"github.com/valyala/fasthttp"
 )
 
-// point is read by the binder as a text, "1:2", whatever fields it has: it has an UnmarshalText.
+// point has an UnmarshalText, so the binder reads it from a text, "1:2", and ignores its fields.
 type point struct{ X, Y int }
 
 func (p *point) UnmarshalText(text []byte) error {
@@ -28,7 +28,7 @@ func (p *point) UnmarshalText(text []byte) error {
 	return err //nolint:wrapcheck // the decoder reports the error as its own
 }
 
-// Marker is embedded below and read as a text of its own, so the binder promotes none of its fields.
+// Marker is read from a text too. It is embedded below, and the binder promotes none of its fields.
 type Marker struct{ Lat, Lon int }
 
 func (m *Marker) UnmarshalText(text []byte) error {
@@ -49,7 +49,7 @@ type priceRange struct {
 	From int `query:"from" form:"from" header:"From" cookie:"from"`
 }
 
-// spanParams nests one type twice, and requires a value below a pointer.
+// spanParams nests one type twice and has a required value below a pointer.
 type spanParams struct {
 	Span *spanFilter `header:"Span"`
 }
@@ -208,8 +208,8 @@ func Test_OpenAPI_NestedQueryParameters(t *testing.T) {
 	require.ErrorContains(t, err, "filter.brand is empty")
 }
 
-// A header or a cookie has no style that serializes an object the way the binder reads one, so each field below it is
-// a parameter of its own, under the dotted name the binder reads.
+// No style writes an object in a header or a cookie the way the binder reads one, so each nested field is a parameter
+// under its dotted name.
 func Test_OpenAPI_NestedHeaderAndCookieParameters(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -253,7 +253,7 @@ func Test_OpenAPI_NestedHeaderAndCookieParameters(t *testing.T) {
 	}
 }
 
-// treeFilter leads back to itself, so its fields have no last level.
+// treeFilter contains itself, so its fields have no last level.
 type treeFilter struct {
 	Child *treeFilter `query:"child" header:"Child"`
 	Name  string      `query:"name" header:"Name"`
@@ -298,7 +298,7 @@ func Test_OpenAPI_NestedFormFields(t *testing.T) {
 	_, schema = formOf(t, titledForm{})
 	require.Equal(t, map[string]any{"type": "object", "title": "A form", "properties": map[string]any{"name": stringSchema}}, schema)
 
-	// What the route sets itself wins, and a response has no encoding of a form.
+	// The encoding a route sets itself wins, and a response has none.
 	app := fiber.New()
 	custom := map[string]any{"filter": map[string]any{"contentType": "application/json"}}
 	Doc(app.Post("/x", listUsers)).Returns(fiber.StatusOK, nestedFilter{}, fiber.MIMEApplicationForm).apply(func(op *Operation) {
@@ -313,7 +313,7 @@ func Test_OpenAPI_NestedFormFields(t *testing.T) {
 	require.NotContains(t, requireMap(t, requireMap(t, response["content"])[fiber.MIMEApplicationForm]), "encoding")
 }
 
-// titledForm has a field of the query only, which a form leaves out.
+// titledForm has a field for the query only, which a form leaves out.
 type titledForm struct {
 	_     struct{} `openapi:"title:A form"` //nolint:revive // the middleware reads it
 	Name  string   `form:"name"`
@@ -335,7 +335,7 @@ type binderOptions struct {
 	Flag     bool      `form:"flag,default:on" query:"flag,default:on"`
 }
 
-// hue reads its texts itself, which a default bypasses, so a default is no example of a text to send.
+// hue changes a text when it reads one. A default skips that, so it is no example of a text to send.
 type hue string
 
 func (h *hue) UnmarshalText(text []byte) error {
@@ -398,7 +398,7 @@ type ruledTags struct {
 	Tags []string `query:"tags" validate:"dive,required"`
 }
 
-// ruledFilters hold structs with rules of their own, which the validator reaches unless a tag keeps it out.
+// ruledFilters hold structs with validate rules, which the validator reaches unless a tag keeps it out.
 type ruledFilters struct {
 	Pointer *ruledLimit `query:"pointer"`
 	Dived   ruledTags   `query:"dived"`
@@ -422,11 +422,11 @@ type binderValues struct {
 	Ats    []point            `query:"ats" header:"Ats" cookie:"ats" uri:"ats" form:"ats"`
 	Raw    []byte             `query:"raw" header:"Raw" cookie:"raw" uri:"raw" form:"raw" validate:"max=2"`
 	At     point              `query:"at" header:"At" cookie:"at" uri:"at" form:"at"`
-	Marker                    // read whole from its type's name
+	Marker                    // read from one text, under its type's name
 	Level  marshaledLevel     `query:"level" header:"Level" cookie:"level" uri:"level" form:"level"`
 }
 
-// marshaledLevel writes itself as a text, which the binder, looking only for an UnmarshalText, does not read.
+// marshaledLevel writes itself as a text. The binder looks only for an UnmarshalText, so it reads the number.
 type marshaledLevel int
 
 func (marshaledLevel) MarshalText() ([]byte, error) { return []byte("high"), nil }
@@ -440,8 +440,8 @@ func Test_OpenAPI_BinderValueTypes(t *testing.T) {
 		"level":  integerSchema,
 		"Marker": stringSchema,
 	}
-	// The binder reads a list of structs by indexes, also of those that are texts, so a header or a cookie has no
-	// parameter for it.
+	// The binder reads a list of structs by index, even when each is a text, so a header or a cookie has no parameter
+	// for it.
 	withMap := func(m map[string]any) map[string]any {
 		out := map[string]any{
 			"raws": map[string]any{"type": "object", "additionalProperties": integers},
@@ -502,8 +502,7 @@ func Test_OpenAPI_BinderValueTypes(t *testing.T) {
 	})
 }
 
-// TextBody is a form body that embeds a type read as a text, and so has its UnmarshalText too: the binder still
-// decodes the body field by field.
+// TextBody embeds a type with an UnmarshalText, so it has one too. The binder still decodes the body field by field.
 type TextBody struct {
 	Name string `form:"name"`
 	Marker
@@ -518,7 +517,7 @@ func Test_OpenAPI_FormBodyWithAnUnmarshalText(t *testing.T) {
 	require.Equal(t, TextBody{Name: "n", Marker: Marker{Lat: 1, Lon: 2}}, bound)
 }
 
-// neverBound are fields the binder leaves out, or refuses whatever is sent for them.
+// neverBound are fields the binder skips, or refuses whatever is sent for them.
 type neverBound struct {
 	Any      any                 `query:"any" form:"any" header:"Any"`
 	AnyMap   map[string]any      `query:"any_map" form:"any_map" header:"Any-Map"`
@@ -538,19 +537,19 @@ type neverBound struct {
 
 type point2 struct{ X, Y int }
 
-// anyShadow declares a field the binder leaves out, which takes no name from the embedded struct.
+// anyShadow declares a field the binder skips, so the embedded struct keeps the name.
 type anyShadow struct {
 	Hidden any `query:"name" form:"name"`
 	filterItem
 }
 
-// unexportedShadow declares one that takes the name, though the binder cannot fill it.
+// unexportedShadow declares an unexported field, which takes the name although the binder cannot fill it.
 type unexportedShadow struct {
 	name string `query:"name" form:"name"` //nolint:unused,revive // it only takes the name
 	filterItem
 }
 
-// cookieShadow declares a cookie called as another field is in Go, which the binder fills instead of that one.
+// cookieShadow tags one field with the Go name of another. The cookie of that name fills the tagged one.
 type cookieShadow struct { //nolint:govet // fieldalignment: the tagged field must come first to exercise shadowing; betteralign:ignore
 	Second int `cookie:"First"`
 	First  string
@@ -611,7 +610,7 @@ func Test_OpenAPI_NeverBoundFieldsAreLeftOut(t *testing.T) {
 	require.Equal(t, []string{"query:name"}, slices.Collect(maps.Keys(chainParams(t, modelOperation(t, spec, "/files", "get")))))
 	apptest.ExpectBody(t, app, "/shadow?name=n", fiber.StatusOK, `{"echo":"n"}`)
 
-	// A schema the configuration gives a type says a converter reads it.
+	// A configured schema says that a converter reads the type.
 	params, _ = paramsOf(t, ParamInQuery, "/x", neverBound{}, Config{TypeSchemas: map[reflect.Type]any{
 		reflect.TypeFor[[2]int](): map[string]any{"type": "string"},
 		reflect.TypeFor[point2](): map[string]any{"type": "string"},
@@ -632,7 +631,7 @@ type convertedStruct struct {
 	Like point2 `query:"like" header:"Like" form:"like"`
 }
 
-// A struct whose own schema is no object is one a converter reads from a single value, and stays one parameter.
+// A converter reads a struct from one value when its schema is no object, so the struct stays one parameter.
 func Test_OpenAPI_NestedParameterWithItsOwnSchema(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -657,8 +656,8 @@ type timesQuery struct {
 	Marker Marker                 `query:"marker"`
 }
 
-// The binder reads a list of texts whose type is a struct, such as time.Time, by indexes only, and a strict route
-// has to let them through.
+// The binder reads a list of structs that are texts, such as time.Time, only by index, so a strict route has to accept
+// the indexes.
 func Test_OpenAPI_StrictQueryAcceptsTheIndexesOfAListOfTexts(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
@@ -722,8 +721,8 @@ type filterSize struct {
 	Skip int `query:"skip" form:"skip" cookie:"skip"`
 }
 
-// The binder also reads an embedded struct under its type's name, which hides a field of that name in it. A cookie's
-// binder does not.
+// The binder also reads an embedded struct under its type's name, which hides a field of that name inside it. The
+// cookie binder does not.
 func Test_OpenAPI_EmbeddedStructNamedLikeItsField(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -771,7 +770,7 @@ func Test_OpenAPI_EmbeddedStructNamedLikeItsField(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 1, bound.Page.Page)
 
-	// The cookie binder reads no struct it promotes the fields of under a name.
+	// The cookie binder reads the fields of an embedded struct, but not the struct under a name.
 	params, _ = paramsOf(t, ParamInCookie, "/x", tagsPage{})
 	require.NotContains(t, params, "cookie:p.page")
 	require.Contains(t, params, "cookie:page")
@@ -802,7 +801,7 @@ type formLeft2 struct {
 	Right string `form:"right"`
 }
 
-// formShadow embeds two structs that promote name, at two depths: the binder fills neither, where encoding/json
+// formShadow embeds two structs that promote name at different depths. The binder fills neither, while encoding/json
 // fills the shallower one.
 type formShadow struct {
 	formLeft
@@ -867,7 +866,7 @@ func Test_OpenAPI_PathParameterInAnotherCase(t *testing.T) {
 	Typed(app, fiber.MethodGet, "/typed/:id", func(_ fiber.Ctx, req *pathIDs) (*userResponse, error) {
 		return &userResponse{Echo: strconv.Itoa(req.ID)}, nil
 	})
-	// The parameter whose case matches wins, and one the route declares itself matches as written.
+	// The parameter whose case matches wins. One the route declares itself matches as written.
 	Doc(app.Get("/both/:id/:ID", listUsers)).Params(ParamInPath, pathIDs{})
 	Doc(app.Get("/lower/:id/:ID", listUsers)).Params(ParamInPath, lowerID{})
 	Doc(app.Get("/declared/:id", listUsers)).Parameter("ID", ParamInPath, true, map[string]any{"type": "integer"}, "")
@@ -933,7 +932,7 @@ func Test_OpenAPI_CBORAndMsgPackNames(t *testing.T) {
 			response := requireMap(t, rfResp(t, spec, "/x", "post", "200")["content"])
 			require.Equal(t, componentRef(tc.component), requireMap(t, requireMap(t, response[tc.mediaType])["schema"])["items"])
 
-			// The names of the document are the ones the format's encoder writes.
+			// The document has the names the encoder of the format writes.
 			data, err := tc.encode(wireNames{Num: 1, JSONTag: "a"})
 			require.NoError(t, err)
 			var written map[string]any
@@ -994,7 +993,7 @@ func Test_OpenAPI_CBORNamesOfSchemasAndItems(t *testing.T) {
 	require.Error(t, err)
 }
 
-// sourcedBody has a parameter-only field, which no body holds, and one of both.
+// sourcedBody has fields that are only parameters, which no body holds, and one that is both.
 type sourcedBody struct {
 	Trace string `header:"X-Trace"`
 	Query string `json:"-" query:"q"`

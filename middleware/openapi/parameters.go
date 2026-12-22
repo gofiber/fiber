@@ -312,8 +312,8 @@ func adoptCanonicalParamNames(variant *pathVariant, canonical []string) {
 }
 
 // remapRouteParameters gives the path parameters of extras the names the path is published with, and leaves out those
-// the path does not have. A name a route declares matches as written; one of a model matches in any case when none does
-// as written, as the binder finds the field of a path parameter.
+// the path does not have. A name the route declares matches as written. One from a model that has no such match matches
+// in any case, as it does for the binder.
 func remapRouteParameters(extras []RouteParameter, aliases map[string]string, pathParams []string) []RouteParameter {
 	if len(extras) == 0 {
 		return nil
@@ -339,7 +339,7 @@ func remapRouteParameters(extras []RouteParameter, aliases map[string]string, pa
 	return out
 }
 
-// publishedInAnyCase is the name a path publishes the parameter with that a route calls name, in any case.
+// publishedInAnyCase returns the published name of the path parameter called name in any case.
 func publishedInAnyCase(name string, aliases map[string]string, pathParams []string) (string, bool) {
 	for _, raw := range slices.Sorted(maps.Keys(aliases)) {
 		if utils.EqualFold(raw, name) && slices.Contains(pathParams, aliases[raw]) {
@@ -375,7 +375,7 @@ func expandParameterModels(models []RouteParameterModel, reg *schemaRegistry) []
 			}
 			continue
 		}
-		// Only the field the binder fills under a name is documented: another field of the name is one it does not fill.
+		// Only the field the binder fills under a name is documented.
 		tagKey := modelTagByLocation[model.In]
 		for _, field := range reg.binderFieldsOf(t, tagKey).list(t) {
 			if name, ok := parameterName(&field, tagKey, false); ok {
@@ -482,9 +482,9 @@ func locationOnlyIn(t reflect.Type, tagKey string, reg *schemaRegistry, seen map
 	return false
 }
 
-// parameterName is the name the binder of tagKey reads a parameter field under; false for a field that is none: an
-// unexported or a hidden one, one tagged "-", or an untagged one that taggedOnly or a tag for another location leaves
-// out. A tag with options only, such as `query:",required"`, binds the field under its Go name.
+// parameterName returns the name the binder of tagKey reads a field under. It returns false for a field that is no
+// parameter: one that is unexported, hidden or tagged "-", or an untagged one when taggedOnly is set or it has the tag
+// of another location. A tag with options only, such as `query:",required"`, binds the field under its Go name.
 func parameterName(field *reflect.StructField, tagKey string, taggedOnly bool) (string, bool) { //nolint:revive // flag-parameter: taggedOnly is a property of the model
 	if !field.IsExported() || hiddenField(field) {
 		return "", false
@@ -497,18 +497,19 @@ func parameterName(field *reflect.StructField, tagKey string, taggedOnly bool) (
 	return cmp.Or(name, field.Name), true
 }
 
-// nesting is where a field described as a parameter of its own is nested: the names before its own, the struct types on
-// the way to it, and whether the binder can leave it out with one of them.
+// nesting is the place of a nested field that is a parameter of its own: the names before its own, the struct types on
+// the way to it, and whether the binder can leave one of them out.
 type nesting struct {
 	path     map[reflect.Type]bool
 	prefix   string
 	optional bool
 }
 
-// appendParameter appends the parameters of the field called name of a parameter model: one, but for a struct in a
-// header or a cookie. Those have no style that serializes an object the way the binder reads one, so each field of the
-// struct is a parameter of its own under the dotted name the binder reads (filter.min). None describes a map or a list
-// of structs there, whose names depend on the value. The path is treated alike, and has no parameter with a dot.
+// appendParameter appends the parameters of one field of a parameter model, which is called name. That is one
+// parameter, except for a struct in a header or a cookie. No style there writes an object the way the binder reads it,
+// so each field of the struct is a parameter under its dotted name (filter.min). A map or a list of structs is left out
+// there, as its names depend on the value. The path follows the same rules, but has no parameter with a dot, so a
+// struct documents none.
 func appendParameter(params []RouteParameter, field *reflect.StructField, name string, in ParamLocation, at nesting, reg *schemaRegistry) []RouteParameter {
 	tagKey := modelTagByLocation[in]
 	kind := reg.bindKindOf(field.Type)
@@ -516,7 +517,7 @@ func appendParameter(params []RouteParameter, field *reflect.StructField, name s
 	nested := (kind == bindObject || kind == bindList) && in != ParamInQuery
 	if nested && kind == bindObject && !hasCustomSchema(t, reg) && t.Kind() == reflect.Struct {
 		if at.path[t] {
-			return params // it leads back to itself, so its fields have no last level
+			return params // a recursive struct has no last level
 		}
 		path := maps.Clone(at.path)
 		if path == nil {
