@@ -419,6 +419,15 @@ func Test_OpenAPI_ValidationErrorsReportTheSuppliedSourceAndMapKeys(t *testing.T
 	require.Equal(t, FieldError{Field: "e", In: "query", Rule: "email", Detail: "must be a valid email"}, problem.Errors[0],
 		"no source supplied it: the first parameter tag names it")
 	require.Equal(t, []string{"A", "B[x.y]", "C"}, namespaceSegments("A.B[x.y].C"))
+
+	app = fiber.New(fiber.Config{ErrorHandler: ProblemErrorHandler, StructValidator: fixedValidator{err: fakeValidationErrors{
+		fakeFieldError{namespace: "sharedRequest.ID", field: "ID", tag: "gte", param: "1"},
+	}}})
+	Typed(app, fiber.MethodPost, "/users/:id", func(_ fiber.Ctx, _ *sharedRequest) (*Empty, error) { return &Empty{}, nil })
+	body = apptest.Body(t, apptest.Expect(t, app, rfJSONPost("/users/0", `{"id":2}`), fiber.StatusBadRequest))
+	require.NoError(t, json.Unmarshal([]byte(body), &problem))
+	require.Equal(t, []FieldError{{Field: "id", In: "path", Rule: "gte", Param: "1", Detail: "must be at least 1"}}, problem.Errors,
+		"the path supplied the zero, whatever the body says")
 }
 
 // SourcedInner is embedded in sourcedOuter, whose own Email shares its Go name.

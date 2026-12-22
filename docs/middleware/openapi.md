@@ -681,6 +681,13 @@ body when only `form` or `xml` tags bind it (a field tagged
   not parse, or a malformed body or key. That includes a route that binds only
   plain strings from the path, which answers the `400` only when
   `binder.SetParserDecoder` makes the decoder stricter.
+- A field tagged for several sources, such as `uri:"id" json:"id"` in a struct
+  that several routes share, takes the path's value on a route that has the
+  parameter, whatever the value: a `0` too, and the empty value of an optional
+  parameter the request leaves out. The body, the query, a header or a cookie
+  cannot replace it, so the handler gets the value a middleware checked with
+  `c.Params`. On a route without the parameter, the first of the body, the query,
+  the headers and the cookies that gives a value other than zero fills the field.
 - Response: JSON with the status from `WithStatus` (`200` by default, or one the
   response picks; see [Statuses](#statuses)), or a media type `WithProduces`
   negotiates (see below). An `Empty` response type answers with no body (`204`

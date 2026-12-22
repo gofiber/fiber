@@ -1262,6 +1262,78 @@ func Test_OpenAPI_TypedIgnoresKeysNamedAfterAnotherSourcesField(t *testing.T) {
 	apptest.Expect(t, app, rfJSONPost("/users/7", `{"name":1}`), fiber.StatusBadRequest)
 }
 
+// sharedRequest is one struct for several routes of a resource, those with the ID in the path and those without.
+type sharedRequest struct {
+	Name string `json:"name"`
+	ID   int    `uri:"id" json:"id" query:"id" header:"X-Id" cookie:"id"`
+}
+
+type selfDecodedSharedRequest struct {
+	sharedRequest
+}
+
+func (r *selfDecodedSharedRequest) UnmarshalJSON(data []byte) error {
+	return json.Unmarshal(data, &r.sharedRequest) //nolint:wrapcheck // not needed in a test
+}
+
+// goNameRequest names its path parameter by its Go name: the tag has options only.
+type goNameRequest struct {
+	ID *int `uri:",required" json:"id"`
+}
+
+// A handler that runs before a typed route checks the parameter with c.Params, so the request must hold the same value.
+func Test_OpenAPI_TypedTakesAPathParameterFromThePathOnly(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	echo := func(_ fiber.Ctx, req *sharedRequest) (*strictEcho, error) {
+		return &strictEcho{Name: req.Name, ID: req.ID}, nil
+	}
+	Typed(app, fiber.MethodPost, "/users", echo)
+	Typed(app, fiber.MethodPost, "/users/:id", echo)
+	Typed(app, fiber.MethodPost, "/strict/:id", echo, WithStrictBody())
+	Typed(app, fiber.MethodPost, "/upper/:ID", echo)
+	Typed(app, fiber.MethodPost, "/optional/:id?", echo)
+	Typed(app, fiber.MethodPost, "/other/:name", echo)
+	Typed(app.Group("/group/:id"), fiber.MethodPost, "/users", echo)
+	Typed(app, fiber.MethodPost, "/own/:id", func(_ fiber.Ctx, req *selfDecodedSharedRequest) (*strictEcho, error) {
+		return &strictEcho{Name: req.Name, ID: req.ID}, nil
+	})
+	Typed(app, fiber.MethodPost, "/go/:id", func(_ fiber.Ctx, req *goNameRequest) (*strictEcho, error) {
+		return &strictEcho{ID: *req.ID}, nil
+	})
+
+	for _, tc := range []struct {
+		name, target, body, header, cookie string
+		want                               strictEcho
+	}{
+		{name: "a value in the body", target: "/users/1", body: `{"id":2,"name":"ann"}`, want: strictEcho{Name: "ann", ID: 1}},
+		{name: "a zero in the path", target: "/users/0", body: `{"id":2,"name":"ann"}`, want: strictEcho{Name: "ann"}},
+		{name: "a value in the query", target: "/users/0?id=2", body: `{}`},
+		{name: "a value in a header", target: "/users/0", body: `{}`, header: "2"},
+		{name: "a value in a cookie", target: "/users/0", body: `{}`, cookie: "id=2"},
+		{name: "a strict body", target: "/strict/1", body: `{"id":2}`, want: strictEcho{ID: 1}},
+		{name: "a body that decodes itself", target: "/own/1", body: `{"id":2,"name":"ann"}`, want: strictEcho{Name: "ann", ID: 1}},
+		{name: "a parameter in another case", target: "/upper/1", body: `{"id":2}`, want: strictEcho{ID: 1}},
+		{name: "a parameter of the group", target: "/group/1/users", body: `{"id":2}`, want: strictEcho{ID: 1}},
+		{name: "a parameter named by the field", target: "/go/0", body: `{"id":2}`},
+		{name: "an optional parameter left out", target: "/optional", body: `{"id":2}`},
+		// A route without the parameter still takes the field from the other sources, the body first.
+		{name: "no parameter", target: "/users?id=3", body: `{"id":2}`, want: strictEcho{ID: 2}},
+		{name: "no parameter and no value in the body", target: "/users?id=3", body: `{}`, want: strictEcho{ID: 3}},
+		{name: "another parameter", target: "/other/x", body: `{"id":2}`, want: strictEcho{ID: 2}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			req := rfJSONPost(tc.target, tc.body)
+			apptest.WithHeaderIf("X-Id", tc.header)(req)
+			apptest.WithHeaderIf(fiber.HeaderCookie, tc.cookie)(req)
+			var got strictEcho
+			require.NoError(t, json.Unmarshal(apptest.BodyBytes(t, apptest.Expect(t, app, req, fiber.StatusOK)), &got))
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
 type selfEmbedded struct {
 	*selfEmbedded        //nolint:unused // only its type matters: the view walk must not loop on it
 	Q             string `query:"q"`

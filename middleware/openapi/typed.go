@@ -134,9 +134,10 @@ func WithResponseTransform[Res any](transform func(c fiber.Ctx, res *Res) error)
 // documented: a field is filled from the query, the path, a header or a cookie only when it carries that tag, and
 // a field tagged only for a parameter is neither part of the body schema nor filled from the body. That is
 // stricter than c.Bind().All, which also matches a field by its Go name in every source. Each source is decoded
-// with only its own fields, so a key named after a field of another source is ignored, not rejected. A request
-// that does not bind or validate is answered with 400, which a route that binds a body or parameters documents with
-// or without a StructValidator.
+// with only its own fields, so a key named after a field of another source is ignored, not rejected. A field tagged
+// for the path and for another source has the path's value on a route with that parameter, so the handler gets the
+// value a middleware checked with c.Params. A request that does not bind or validate is answered with 400, which a
+// route that binds a body or parameters documents with or without a StructValidator.
 //
 // A request is bound, transformed ([RequestTransformer], then [WithRequestTransform]) and validated with the
 // app's StructValidator; the handler's response is transformed ([ResponseTransformer], then
@@ -576,6 +577,7 @@ type typedBinding struct {
 type locationView struct {
 	view     *sourceView
 	location ParamLocation
+	params   []string // of a path view: the name of the route parameter of each field
 }
 
 func newTypedBinding(t reflect.Type, method string) *typedBinding {
@@ -586,7 +588,14 @@ func newTypedBinding(t reflect.Type, method string) *typedBinding {
 	}
 	for _, location := range typedLocations {
 		if view := newLocationView(t, location); view != nil {
-			binding.locations = append(binding.locations, locationView{location: location, view: view})
+			source := locationView{location: location, view: view}
+			if location == ParamInPath {
+				for i := range view.typ.NumField() {
+					field := view.typ.Field(i)
+					source.params = append(source.params, tagName(&field, modelTagByLocation[ParamInPath]))
+				}
+			}
+			binding.locations = append(binding.locations, source)
 		}
 	}
 	if !isBodylessMethod(method) {
@@ -655,8 +664,10 @@ var bodyTags = [...]string{tagJSON, tagForm, tagXML, "cbor", "msgpack"}
 // bind fills req from the request. Fiber's binders match an untagged field by its Go name, in every source, so each
 // source is decoded into a view that holds only the fields bound from it, and the view is copied into req: a
 // client cannot set a body field from a header, a cookie or the query, nor a parameter from the body, and a key
-// named after a field of another source is ignored instead of failing the request. It returns where the value of
-// each field it set came from.
+// named after a field of another source is ignored instead of failing the request. A field tagged for several
+// sources has the value of the path on a route with that parameter, and otherwise the first one that is not zero of
+// the body, the path (a default of its tag), the query, a header and a cookie. It returns where the value of each
+// field it set came from.
 func (b *typedBinding) bind(c fiber.Ctx, req any) (fieldSources, error) {
 	sources := fieldSources{}
 	dst := reflect.ValueOf(req).Elem()
@@ -705,7 +716,8 @@ func (b *typedBinding) bind(c fiber.Ctx, req any) (fieldSources, error) {
 		b.paramOnly.clearIn(view.Elem())
 		b.body.copyInto(dst, view.Elem(), sources, locationBody)
 	}
-	for _, source := range b.locations {
+	for i := range b.locations {
+		source := &b.locations[i]
 		view := reflect.New(source.view.typ)
 		var err error
 		switch source.location {
@@ -722,9 +734,29 @@ func (b *typedBinding) bind(c fiber.Ctx, req any) (fieldSources, error) {
 		if err != nil {
 			return nil, typedBadRequest(err)
 		}
+		if source.location == ParamInPath {
+			source.copyParams(dst, view.Elem(), sources, c.Route().Params)
+		}
 		source.view.copyInto(dst, view.Elem(), sources, string(source.location))
 	}
 	return sources, nil
+}
+
+// copyParams copies the fields of a path view whose parameter is one of params, those of the route, into dst, over
+// what the body set: a handler before the typed one may have checked the parameter with c.Params, and the request
+// must hold the value it checked. That goes for a zero value too, and recording its source keeps the later sources
+// from filling it.
+func (l *locationView) copyParams(dst, view reflect.Value, sources fieldSources, params []string) {
+	for i, path := range l.view.paths {
+		// The decoder matches the name of a parameter in any letter case.
+		if !slices.ContainsFunc(params, func(param string) bool { return utils.EqualFold(param, l.params[i]) }) {
+			continue
+		}
+		if target, ok := settableField(dst, path); ok {
+			target.Set(view.Field(i))
+			sources[fieldPathKey(path)] = string(ParamInPath)
+		}
+	}
 }
 
 // sourceView is a struct type that holds only the fields one source binds, with the fields of embedded structs
@@ -1339,8 +1371,8 @@ func fieldPathKey(path []int) string {
 }
 
 // copyInto copies the fields source set in view into dst. A value already set, by the body or an earlier source,
-// is kept; an embedded struct held by a nil pointer is allocated when one of its fields is set. The fields it sets
-// are recorded under source.
+// is kept, and so is a zero one that the path set; an embedded struct held by a nil pointer is allocated when one of
+// its fields is set. The fields it sets are recorded under source.
 func (v *sourceView) copyInto(dst, view reflect.Value, sources fieldSources, source string) {
 	for i, path := range v.paths {
 		value := view.Field(i)
@@ -1348,10 +1380,15 @@ func (v *sourceView) copyInto(dst, view reflect.Value, sources fieldSources, sou
 			continue
 		}
 		target, ok := settableField(dst, path)
-		if ok && target.IsZero() {
-			convertInto(target, value)
-			sources[fieldPathKey(path)] = source
+		if !ok || !target.IsZero() {
+			continue
 		}
+		key := fieldPathKey(path)
+		if _, set := sources[key]; set {
+			continue
+		}
+		convertInto(target, value)
+		sources[key] = source
 	}
 }
 
