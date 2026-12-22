@@ -187,6 +187,42 @@ func Test_New_ReplayUpstreamAndHandlerCookies(t *testing.T) {
 	require.Equal(t, 1, calls)
 }
 
+// Test_New_ReplayManyHeaders pins that a retry gets the stored response however many headers it has. The decoder took no
+// more than 1024 names, or lines of one header, so a response with more was stored and then failed every retry.
+func Test_New_ReplayManyHeaders(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		header func(i int) string
+		name   string
+	}{
+		{name: "names", header: func(i int) string { return "X-" + strconv.Itoa(i) }},
+		{name: "lines of one header", header: func(int) string { return "X-Tag" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			calls := 0
+			app := fiber.New()
+			app.Use(New())
+			app.Post("/", func(c fiber.Ctx) error {
+				calls++
+				for i := range 1025 {
+					c.Response().Header.Add(tc.header(i), strconv.Itoa(i))
+				}
+				return c.SendString("ok")
+			})
+			send := func() http.Header {
+				req := apptest.Req(fiber.MethodPost, "/", apptest.WithHeader(ConfigDefault.KeyHeader, validKey))
+				header := apptest.ExpectBody(t, app, req, fiber.StatusOK, "ok").Header
+				header.Del(fiber.HeaderDate)
+				return header
+			}
+			first := send()
+			require.Equal(t, first, send())
+			require.Equal(t, 1, calls)
+		})
+	}
+}
+
 func Benchmark_Idempotency_UpstreamHeaders(b *testing.B) {
 	for _, count := range []int{0, 4, 16} {
 		b.Run(fmt.Sprintf("headers=%d", count), func(b *testing.B) {

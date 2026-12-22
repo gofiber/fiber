@@ -1,13 +1,18 @@
 package idempotency
 
+import (
+	"github.com/tinylib/msgp/msgp"
+)
+
 // response is a struct that represents the response of a request.
 // generation tool `go install github.com/tinylib/msgp@latest`
 //
-// Idempotency payloads are stored in backing storage, so keep headers/bodies bounded.
+// No field has a msgp limit: only the decoder enforces one, so a response past it would be stored and then fail every
+// retry. decode is what keeps a corrupt entry from allocating for more headers than it holds.
 //
 //go:generate msgp -o=response_msgp.go -tests=true -unexported
 type response struct {
-	Headers map[string][]string `msg:"hs,limit=1024"` // HTTP header count norms are well below this.
+	Headers map[string][]string `msg:"hs"`
 
 	Body []byte `msg:"b"` // Idempotency bodies are bounded by storage policy, not msgp limits.
 	// Fingerprint is the SHA-256 digest of the request the response answers, when Config.Fingerprint is
@@ -17,4 +22,14 @@ type response struct {
 	// a response an earlier version stored.
 	Route      []byte `msg:"rt,omitempty,zerocopy"` // Left out when empty; compared within the request only, so it may share the stored bytes.
 	StatusCode int    `msg:"sc"`
+}
+
+// decode reads a stored entry. UnmarshalMsg allocates for as many headers as the entry says it has before it reads
+// them, so msgp.Skip walks the entry first: it allocates nothing and fails if the entry ends before the last of them.
+func (r *response) decode(entry []byte) error {
+	if _, err := msgp.Skip(entry); err != nil {
+		return err //nolint:wrapcheck // the caller wraps it, as it does the error of UnmarshalMsg
+	}
+	_, err := r.UnmarshalMsg(entry)
+	return err
 }

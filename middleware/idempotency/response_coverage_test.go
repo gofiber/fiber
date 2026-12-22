@@ -128,31 +128,20 @@ func Test_response_Decode_Truncated(t *testing.T) {
 	}
 }
 
-// Test_response_Decode_LimitExceeded covers the ErrLimitExceeded branches for
-// both the outer headers map and the per-header value array.
-func Test_response_Decode_LimitExceeded(t *testing.T) {
-	t.Parallel()
-	// Outer headers map header exceeds the 1024 limit.
-	var bigMap []byte
-	bigMap = msgp.AppendMapHeader(bigMap, 1)
-	bigMap = msgp.AppendString(bigMap, "hs")
-	bigMap = msgp.AppendMapHeader(bigMap, 1025)
-
-	// Per-header value array header exceeds the 1024 limit.
-	var bigArr []byte
-	bigArr = msgp.AppendMapHeader(bigArr, 1)
-	bigArr = msgp.AppendString(bigArr, "hs")
-	bigArr = msgp.AppendMapHeader(bigArr, 1)
-	bigArr = msgp.AppendString(bigArr, "key")
-	bigArr = msgp.AppendArrayHeader(bigArr, 1025)
-
-	for name, raw := range map[string][]byte{"headers map": bigMap, "value array": bigArr} {
+// Test_response_decode_FalseCounts pins that an entry cannot make the decoder allocate for elements it does not hold.
+// Sequential: testing.AllocsPerRun panics in a parallel test.
+func Test_response_decode_FalseCounts(t *testing.T) {
+	const claimed = 1 << 20
+	headers := func() []byte { return msgp.AppendString(msgp.AppendMapHeader(nil, 1), "hs") }
+	oneHeader := msgp.AppendString(msgp.AppendMapHeader(headers(), 1), "X-Tag")
+	for name, entry := range map[string][]byte{
+		"names":               msgp.AppendMapHeader(headers(), claimed),
+		"lines of one header": msgp.AppendArrayHeader(oneHeader, claimed),
+	} {
 		var out response
-		_, err := out.UnmarshalMsg(raw)
-		require.ErrorIs(t, err, msgp.ErrLimitExceeded, name)
-
-		var dec response
-		require.ErrorIs(t, dec.DecodeMsg(msgp.NewReader(bytes.NewReader(raw))), msgp.ErrLimitExceeded, name)
+		var err error
+		require.Zero(t, testing.AllocsPerRun(10, func() { err = out.decode(entry) }), name)
+		require.ErrorIs(t, err, msgp.ErrShortBytes, name)
 	}
 }
 
