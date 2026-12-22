@@ -364,11 +364,13 @@ func Test_Handler_ChangedFile(t *testing.T) {
 
 // The file server keeps a file open for a while. For one more request at the same time it opens the name again, though,
 // and sends as much of what it finds as the first file held. A copy is of one file as a whole, or a deployment that
-// replaces a file would leave a part of the new one behind.
+// replaces a file would leave a part of the new one behind. It goes out with the date of that file, which a client asks
+// with the next time.
 func Test_Handler_ReplacedFile(t *testing.T) {
 	t.Parallel()
-	replaced := testPage + strings.Repeat("<p>one more line</p>\n", 100)
+	replaced, date := testPage+strings.Repeat("<p>one more line</p>\n", 100), time.Now().Add(-time.Minute)
 	root := testRoot(t, map[string]string{"page.html": testPage, "new.html": replaced})
+	require.NoError(t, os.Chtimes(filepath.Join(root, "new.html"), date, date))
 	files := testFS(t, root)
 	files.SkipCache = false
 	handler := newHandler(files, newCopies(maxKept))
@@ -378,8 +380,33 @@ func Test_Handler_ReplacedFile(t *testing.T) {
 	if err := os.Rename(filepath.Join(root, "new.html"), filepath.Join(root, "page.html")); err != nil {
 		t.Skipf("an open file cannot be replaced here: %v", err)
 	}
+	lastModified := string(fasthttp.AppendHTTPDate(nil, date))
 	for _, encoding := range []string{"gzip", "br", "gzip"} {
-		require.Equal(t, replaced, decoded(t, serve(handler, fasthttp.MethodGet, "/page.html", testEncoding, encoding)))
+		resp := serve(handler, fasthttp.MethodGet, "/page.html", testEncoding, encoding)
+		require.Equal(t, replaced, decoded(t, resp))
+		require.Equal(t, lastModified, string(resp.Header.Peek(fasthttp.HeaderLastModified)))
+	}
+	resp := serve(handler, fasthttp.MethodHead, "/page.html", testEncoding, "gzip")
+	require.Equal(t, lastModified, string(resp.Header.Peek(fasthttp.HeaderLastModified)))
+}
+
+// The Unix epoch, which some builds give every file, says nothing of when a file changed. Such a file goes out without
+// a date, or with the one that the app set.
+func Test_Handler_NoDate(t *testing.T) {
+	t.Parallel()
+	root := testRoot(t, map[string]string{"page.html": testPage})
+	require.NoError(t, os.Chtimes(filepath.Join(root, "page.html"), time.Unix(0, 0), time.Unix(0, 0)))
+	handler := newHandler(testFS(t, root), newCopies(maxKept))
+
+	for _, date := range []string{"", "Thu, 02 Jan 2020 03:04:05 GMT"} {
+		resp := serve(func(ctx *fasthttp.RequestCtx) {
+			if date != "" {
+				ctx.Response.Header.Set(fasthttp.HeaderLastModified, date)
+			}
+			handler(ctx)
+		}, fasthttp.MethodGet, "/page.html", testEncoding, "gzip")
+		require.Equal(t, testPage, decoded(t, resp))
+		require.Equal(t, date, string(resp.Header.Peek(fasthttp.HeaderLastModified)))
 	}
 }
 

@@ -188,19 +188,25 @@ func (s *server) serve(ctx *fasthttp.RequestCtx) {
 	case v == nil && s.siblings != nil:
 		s.serveSibling(ctx) // a listing
 	case v != nil && v.body != nil:
-		send(ctx, v.body, encodings[to].name)
+		send(ctx, v, encodings[to].name)
 	}
 }
 
-// send replaces the body of the response with the compressed copy of it. The copy is read, not handed over: it is
-// sent again.
-func send(ctx *fasthttp.RequestCtx, body []byte, name string) {
-	ctx.Response.Header.SetContentEncoding(name)
+// send replaces the body of the response with the compressed copy in v, and the date with the one of the file that the
+// copy is of: the file server may still have the file open that this one replaced. The copy is read, not handed over:
+// it is sent again.
+func send(ctx *fasthttp.RequestCtx, v *version, name string) {
+	header := &ctx.Response.Header
+	header.SetContentEncoding(name)
+	// The zero time and the Unix epoch stand for a date that is not known, for which the file server sends none.
+	if date := v.info.ModTime(); !date.IsZero() && !date.Equal(time.Unix(0, 0)) {
+		header.SetLastModified(date)
+	}
 	if ctx.IsHead() {
-		ctx.Response.Header.SetContentLength(len(body))
+		header.SetContentLength(len(v.body))
 		return
 	}
-	ctx.Response.SetBodyStream(bytes.NewReader(body), len(body))
+	ctx.Response.SetBodyStream(bytes.NewReader(v.body), len(v.body))
 }
 
 // serveSibling answers with the copy of the file that the app made, or with the listing compressed. It reports false,
