@@ -294,18 +294,16 @@ type shapeTagged struct {
 	Data any `json:"j" cbor:"c" msgpack:"m"`
 }
 
-// shapeShadowed hides the Items of shapePage, and Data is ambiguous between its other two embedded structs.
+// shapeShadowed hides the Items of shapePage, and OK is ambiguous between its other two embedded structs.
 type shapeShadowed struct {
 	shapeEnvelope
 	shapePage
-	shapeLeft        //nolint:govet // structtag: the clash of names is what the test is about
-	Extra     any    `json:"extra"`
-	Items     string `json:"items"`
+	shapeLeft
+	Extra any    `json:"extra"`
+	Items string `json:"items"`
 }
 
-type shapeLeft struct {
-	Data any `json:"data"`
-}
+type shapeLeft struct{ OK any }
 
 func Test_shapeSchema(t *testing.T) {
 	t.Parallel()
@@ -357,9 +355,9 @@ func Test_shapeSchema(t *testing.T) {
 		{
 			name: "only the fields an encoder writes under their name",
 			values: []any{shapeShadowed{
-				shapePage: shapePage{Items: 1}, shapeEnvelope: shapeEnvelope{Data: 1, Meta: true}, shapeLeft: shapeLeft{Data: 1}, Extra: 1,
+				shapePage: shapePage{Items: 1}, shapeEnvelope: shapeEnvelope{Data: 1, Meta: true}, shapeLeft: shapeLeft{OK: 1}, Extra: 1,
 			}},
-			want: narrowed("shapeShadowed", map[string]any{"meta": typ("boolean"), "extra": typ("integer")}),
+			want: narrowed("shapeShadowed", map[string]any{"data": typ("integer"), "meta": typ("boolean"), "extra": typ("integer")}),
 		},
 		{name: "CBOR names", media: fiber.MIMEApplicationCBOR, values: []any{shapeTagged{Data: 1}}, want: narrowed("shapeTagged_cbor", map[string]any{"c": typ("integer")})},
 		{name: "CBOR names of a struct in a map", media: fiber.MIMEApplicationCBOR, values: []any{fiber.Map{"a": shapeTagged{}}}, want: object(map[string]any{"a": componentRef("shapeTagged_cbor")}, "a")},
