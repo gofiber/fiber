@@ -491,6 +491,82 @@ app.Get("/", func(c fiber.Ctx) error {
 })
 ```
 
+### CopyCtx
+
+CopyCtx copies what a request holds, for work that reads it once the request's handler returned or on another goroutine. A request's own `Ctx` is not to be read then: Fiber reuses it for the next request.
+
+The copy holds the method, the target, the headers, the addresses and the TLS state of the connection, the Locals and the context of `c.Context()`, as they were when it was made. `Ctx` builds a `fiber.Ctx` of its own of the copy and returns the function that gives it back; any number may be built of one copy, at once and on any goroutine. `Release` gives the copy back once every `Ctx` built of it was.
+
+```go title="Signature"
+func CopyCtx(c Ctx) *CtxCopy
+
+func (k *CtxCopy) Ctx() (c Ctx, done func())
+func (k *CtxCopy) Release()
+```
+
+```go title="Example"
+app.Post("/report", func(c fiber.Ctx) error {
+    cp := fiber.CopyCtx(c)
+    go func() {
+        defer cp.Release()
+        cc, done := cp.Ctx()
+        defer done()
+        log.Infof("building the report %s asked for from %s", cc.Locals("user"), cc.IP())
+    }()
+    return c.SendStatus(fiber.StatusAccepted)
+})
+```
+
+The body, the response and the params of the route are not copied, and a `Ctx` built of a copy is in no chain of handlers: `c.Next` is not for it. What a handler writes to it reaches no client: its response is its own, and its connection carries no bytes. The Locals are the values the request held, not copies of them, so one a middleware changes or releases as the request ends is seen changed. A string Local is copied, and so are a string key and the params `fiber.DomainParam` returns, since one read of the request, as `c.Get` returns it, points into memory the next request reuses, unless the app sets `Immutable`; a string inside another value, such as a field of a struct, a string of a type of its own and a `[]byte` are not: copy them, as with `utils.CopyString`, before storing them. The [session](../middleware/session.md) middleware gives such a `Ctx` no session: `session.FromContext` returns `nil` for it, since the middleware it would return goes back to a pool when the request ends, and `Store.Get` loads the session the copied request names. A `*session.Session` you stored in a Local is left out for the same reason, so that Local is `nil`. A value stored in a Local of such a `Ctx` is not closed when the `Ctx` is given back, as one of a request is when the request ends: close what you store.
+
+The context of `c.Context()` is the request's too, so it is canceled when that is, as the [timeout](../middleware/timeout.md) middleware does once its handler returned: give work that goes on `context.WithoutCancel(cc.Context())`. A context derived from the `Ctx` itself, as `context.WithValue(c, key, value)` is, still reads the Locals of that `Ctx`, by then those of another request. Derive it from `c.Context()` before you pass it to `c.SetContext`.
+
+### IsSameOrigin
+
+IsSameOrigin reports whether the value of an `Origin` header names the origin a request was sent to: its scheme, its host and its port, where a port left out is the scheme's own. It is how the [CSRF](../middleware/csrf.md) middleware tells a request a page of the app itself sent from one a page of another site sent. No origin, `null` and a value that is no URL are not the same origin. It compares with the request's own host, so it does not stop DNS rebinding, where a page reaches the app under the attacker's host name and both headers name it: check the host as well, as the [hostauthorization](../middleware/hostauthorization.md) middleware does.
+
+```go title="Signature"
+func IsSameOrigin(c Ctx, origin string) bool
+```
+
+```go title="Example"
+app.Use(func(c fiber.Ctx) error {
+    if origin := c.Get(fiber.HeaderOrigin); origin != "" && !fiber.IsSameOrigin(c, origin) {
+        return fiber.ErrForbidden // a page of another site sent the request
+    }
+    return c.Next()
+})
+```
+
+The scheme and the host are those `c.Scheme()` and `c.Host()` report. Behind a proxy that ends TLS, the app has to trust the proxy, with [`TrustProxy`](#trustproxy), for them to be the ones the browser used.
+
+### NewOriginList
+
+NewOriginList reads a list of origins as the [CORS](../middleware/cors.md) middleware reads its `AllowOrigins`, and `Allows` reports whether the value of an `Origin` header is on it. An entry is an origin as a browser sends it, a scheme and a host without the port of the scheme, such as `"https://app.example.com"`. It may name the subdomains of a host, as `"https://*.example.com"`, and `"*"` names every origin. The scheme may be any, so the origin of an app's own pages, as `"tauri://localhost"`, can be listed. An entry that is none of these is refused with an error that is `ErrInvalidOrigin`, and so is one without a scheme, one whose host is empty or has an empty label, as `"https://.example.com"`, and one with a port that a browser leaves out or writes otherwise, as `"https://app.example.com:443"` or `"https://app.example.com:08443"`, which no request would match.
+
+```go title="Signature"
+func NewOriginList(entries ...string) (OriginList, error)
+
+func (l OriginList) Allows(origin string) bool
+```
+
+```go title="Example"
+allowed, err := fiber.NewOriginList("https://app.example.com", "https://*.example.org")
+if err != nil {
+    log.Fatal(err)
+}
+
+app.Use(func(c fiber.Ctx) error {
+    origin := c.Get(fiber.HeaderOrigin)
+    if origin != "" && !fiber.IsSameOrigin(c, origin) && !allowed.Allows(origin) {
+        return fiber.ErrForbidden
+    }
+    return c.Next()
+})
+```
+
+`Allows` compares the origin in whatever letter case it is written. No origin is on no list, and the zero `OriginList` is an empty one.
+
 ### IsChild
 
 IsChild determines if the current process is a result of Prefork.

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/gofiber/fiber/v3/internal/ctxcopy"
 	"github.com/gofiber/fiber/v3/internal/loggertest"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -320,4 +321,11 @@ func Test_NewFastHTTPHandler_HoldsAcrossHijackAfterFlush(t *testing.T) {
 			require.False(t, Pending(ctx))
 		})
 	}
+}
+
+// A handler adapted for a copy of a request (see fiber.CopyCtx) is not one the request waits for as it ends, so the
+// copy does not get the hold.
+func Test_Hold_LeftOutOfCopy(t *testing.T) {
+	t.Parallel()
+	require.True(t, ctxcopy.Omits(new(hold)))
 }

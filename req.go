@@ -232,6 +232,10 @@ func (r *DefaultReq) Body() []byte {
 func (r *DefaultReq) decodeBody() ([]byte, error) {
 	encodingOrder := []string{"", "", ""}
 	request := &r.c.fasthttp.Request
+	// A copy keeps the Content-Encoding of its request but not the body, so there is nothing to decode.
+	if isCopied(r.c.fasthttp) && !request.IsBodyStream() && len(request.Body()) == 0 {
+		return nil, nil
+	}
 
 	// Multiple field lines form one list (RFC 9110 §5.2), so join before splitting.
 	// The result aliases the header storage, so fold into a new string; ToLower

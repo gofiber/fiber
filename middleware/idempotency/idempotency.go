@@ -42,6 +42,10 @@ const (
 // such a key, by RestartRouting or a second registration, would otherwise wait on its own lock.
 type heldKeys struct{ keys []string }
 
+// CtxCopyOmits leaves the keys out of a copy of the request (see fiber.CopyCtx): the locks are the request's, and the
+// list goes back to the pool as it ends.
+func (*heldKeys) CtxCopyOmits() bool { return true }
+
 var heldKeysPool = sync.Pool{New: func() any { return new(heldKeys) }}
 
 // maxStoredStream is the longest stream of known length read into memory to store it.
