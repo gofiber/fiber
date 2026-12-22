@@ -987,6 +987,7 @@ type validateSyntax struct {
 	Pipe   string   `json:"pipe" validate:"contains=0x7C"`
 	List   []string `json:"list" validate:"dive,oneof=a0x7Cb 'c0x2C d'"`
 	Size   int      `json:"size" validate:"eq=0|min=5"`
+	Padded int      `json:"padded" validate:"oneof=01 +3 -0 4"`
 }
 
 func Test_SchemaOf_ValidateSyntax(t *testing.T) {
@@ -1003,6 +1004,8 @@ func Test_SchemaOf_ValidateSyntax(t *testing.T) {
 		"comma":  rfM{"type": "string", "enum": []any{"a,b"}},
 		"pipe":   rfM{"type": "string", "pattern": `\|`},
 		"list":   rfM{"type": "array", "items": rfM{"type": "string", "enum": []any{"a|b", "c, d"}}},
+		// The validator compares an integer as text, so only 4 passes.
+		"padded": rfM{"type": "integer", "enum": []any{"01", "+3", "-0", int64(4)}},
 	}, requireProps(t, SchemaOf(validateSyntax{})))
 }
 
@@ -1227,6 +1230,51 @@ func Test_OpenAPI_ConditionalRulesEdgeCases(t *testing.T) {
 		_, ok := constantFor(map[string]any{"type": "number"}, text)
 		require.False(t, ok, text)
 	}
+}
+
+type zeroConditionModel struct {
+	Limit    *int    `json:"limit,omitempty"`
+	Name     string  `json:"name,omitempty"`
+	NoName   string  `json:"no_name,omitempty" validate:"required_if=Name ''"`
+	NoCount  string  `json:"no_count,omitempty" validate:"required_if=Count 0"`
+	NoPrice  string  `json:"no_price,omitempty" validate:"required_if=Price 0.0"`
+	Inactive string  `json:"inactive,omitempty" validate:"required_if=Active false"`
+	Active2  string  `json:"active2,omitempty" validate:"required_unless=Active false"`
+	NoLimit  string  `json:"no_limit,omitempty" validate:"required_if=Limit 0"`
+	Price    float64 `json:"price,omitempty"`
+	Count    int     `json:"count,omitempty"`
+	Active   bool    `json:"active,omitempty"`
+}
+
+// Test_OpenAPI_ConditionalRulesOnZeroValues pins that a rule comparing a field with "", 0 or false also holds when the
+// property was not sent, as in the validator, which finds that value in the field then. A pointer is nil instead.
+func Test_OpenAPI_ConditionalRulesOnZeroValues(t *testing.T) {
+	t.Parallel()
+	spec := rfSpec(t, func(app *fiber.App) { Doc(app.Post("/c", listUsers)).Accepts(zeroConditionModel{}) })
+	rules := requireSlice(t, requireMap(t, modelSchemas(t, spec)["zeroConditionModel"])["allOf"])
+	holds := func(name string, value map[string]any) map[string]any {
+		return map[string]any{"required": []any{name}, "properties": map[string]any{name: value}}
+	}
+	notZero := map[string]any{"not": map[string]any{"const": float64(0)}}
+	for _, tc := range []struct {
+		condition map[string]any
+		property  string
+	}{
+		{property: "no_name", condition: map[string]any{"not": holds("name", map[string]any{"minLength": float64(1)})}},
+		{property: "no_count", condition: map[string]any{"not": holds("count", notZero)}},
+		{property: "no_price", condition: map[string]any{"not": holds("price", notZero)}},
+		{property: "inactive", condition: map[string]any{"not": holds("active", map[string]any{"const": true})}},
+		{property: "no_limit", condition: holds("limit", map[string]any{"const": float64(0)})},
+	} {
+		require.Contains(t, rules, map[string]any{
+			"if":   map[string]any{"allOf": []any{tc.condition}},
+			"then": holds(tc.property, map[string]any{"minLength": float64(1)}),
+		}, tc.property)
+	}
+	require.Contains(t, rules, map[string]any{
+		"if":   map[string]any{"not": map[string]any{"not": holds("active", map[string]any{"const": true})}},
+		"then": holds("active2", map[string]any{"minLength": float64(1)}),
+	})
 }
 
 type nullableCountModel struct {

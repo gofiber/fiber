@@ -896,6 +896,11 @@ func (t *validateTarget) apply(key, value string) {
 		enum := make([]any, len(values))
 		for i, v := range values {
 			enum[i] = inferExampleValue(v, t.schema)
+			// The validator compares an integer as text, and none is written 01, +1 or -0. Left as text, they match no
+			// integer here either.
+			if n, ok := enum[i].(int64); ok && strconv.FormatInt(n, 10) != v {
+				enum[i] = v
+			}
 		}
 		if len(enum) > 0 {
 			t.schema[schemaKeyEnum] = enum
@@ -1250,6 +1255,9 @@ func conditionalSchema(property string, rule conditionalRule, goNames map[string
 		return list
 	}
 	equals := func(i int) any {
+		if isZeroValue(goTypes[names[i]], values[i]) {
+			return absent(names[i])
+		}
 		return map[string]any{
 			schemaKeyRequired:   []any{names[i]},
 			schemaKeyProperties: map[string]any{names[i]: map[string]any{schemaKeyConst: values[i]}},
@@ -1303,6 +1311,17 @@ func nonEmptyValue(t reflect.Type) map[string]any {
 		return map[string]any{schemaKeyNot: map[string]any{schemaKeyConst: 0}}
 	default:
 		return nil
+	}
+}
+
+// isZeroValue reports whether value, the constant of a rule, is what the validator finds in a field of Go type t whose
+// property was not sent. A pointer, interface, slice or map is nil then, which equals no constant.
+func isZeroValue(t reflect.Type, value any) bool {
+	switch t.Kind() {
+	case reflect.Pointer, reflect.Interface, reflect.Slice, reflect.Map, reflect.Array, reflect.Struct:
+		return false
+	default:
+		return slices.Contains([]any{"", false, int64(0), float64(0)}, value)
 	}
 }
 
