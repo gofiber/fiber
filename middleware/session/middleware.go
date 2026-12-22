@@ -191,7 +191,7 @@ func NewWithStore(config ...Config) (fiber.Handler, *Store) {
 		return m.serve(c, &cfg)
 	}
 
-	return handlerinfo.Describe(handler, &handlerinfo.Info{Extractor: cfg.Store.Extractor}), cfg.Store
+	return handlerinfo.Describe(handler, &handlerinfo.Info{Sources: handlerinfo.SourcesOf(cfg.Store.Extractor)}), cfg.Store
 }
 
 // serve runs the rest of the stack, then saves the session and releases the

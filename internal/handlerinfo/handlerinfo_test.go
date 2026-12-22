@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/extractors"
 	"github.com/stretchr/testify/require"
 )
 
@@ -61,6 +62,13 @@ func Test_Describe_ForgetsCollectedHandlers(t *testing.T) {
 	kept := newHandler(marker)
 	for range 100 {
 		newHandler(marker)
+		// An extractor that leads back to its handler, as the method of a server that holds the app does.
+		var server struct{ handler fiber.Handler }
+		extractor := extractors.FromCustom("key", func(fiber.Ctx) (string, error) { return "", server.handler(nil) })
+		server.handler = Describe(func(c fiber.Ctx) error {
+			_, err := extractor.Extract(c)
+			return err
+		}, &Info{Header: marker, Sources: SourcesOf(extractor)})
 	}
 	require.Eventually(t, func() bool { runtime.GC(); return count() == 1 }, 10*time.Second, 10*time.Millisecond)
 	require.Equal(t, marker, Of(kept).Header)
@@ -78,4 +86,15 @@ func Test_Describe_AddressTakenAgain(t *testing.T) {
 	require.Same(t, second, Of(handler))
 	forget(addressOf(handler), second)
 	require.Nil(t, Of(handler))
+}
+
+func Test_SourcesOf(t *testing.T) {
+	t.Parallel()
+	require.Equal(t, []Source{{Kind: extractors.SourceHeader, Key: "X-Key"}}, SourcesOf(extractors.FromHeader("X-Key")))
+	nested := extractors.Chain(extractors.FromAuthHeader("Bearer"), extractors.Chain(extractors.FromQuery("q"), extractors.FromCustom("own", nil)))
+	require.Equal(t, []Source{
+		{Kind: extractors.SourceAuthHeader, Key: fiber.HeaderAuthorization, AuthScheme: "Bearer"},
+		{Kind: extractors.SourceQuery, Key: "q"},
+		{Kind: extractors.SourceCustom, Key: "own"},
+	}, SourcesOf(nested))
 }

@@ -1,7 +1,8 @@
 // Package handlerinfo lets the constructor of a middleware record how it configured the handler it returns.
 //
 // The OpenAPI middleware documents a route by the handlers it finds on it. A handler is a function, which tells nothing
-// of the settings it captured, so the constructor says what a client sees of them.
+// of the settings it captured, so the constructor says what a client sees of them. What it says is plain data: a record
+// that led back to the handler, as a function of the application that holds the app does, would keep both forever.
 package handlerinfo
 
 import (
@@ -29,8 +30,8 @@ type Info struct {
 	MediaType string
 	// Parameters are the query parameters that paginate reads.
 	Parameters []Parameter
-	// Extractor is where keyauth, csrf and session read their key, token or session ID from.
-	Extractor extractors.Extractor
+	// Sources are where keyauth, csrf and session read their key, token or session ID from, any of which can hold it.
+	Sources []Source
 	// NoToken is set for the csrf middleware that checks where a request comes from instead of a token.
 	NoToken bool
 	// NoHeaders is set for a limiter that does not report its window.
@@ -39,6 +40,27 @@ type Info struct {
 	RequireKey bool
 	// Links is set for a deprecation or paginate middleware that adds links to the Link header.
 	Links bool
+}
+
+// Source is a place an extractor reads a value from.
+type Source struct {
+	// Key is the name of the header, parameter, cookie or field.
+	Key string
+	// AuthScheme is the scheme of the Authorization header, such as "Bearer".
+	AuthScheme string
+	Kind       extractors.Source
+}
+
+// SourcesOf lists the places an extractor reads, those of the extractors a chain nests included.
+func SourcesOf(extractor extractors.Extractor) []Source {
+	var sources []Source
+	extractor.Walk(func(source extractors.Extractor) bool {
+		if len(source.Chain) == 0 {
+			sources = append(sources, Source{Kind: source.Source, Key: source.Key, AuthScheme: source.AuthScheme})
+		}
+		return true
+	})
+	return sources
 }
 
 // Parameter is a query parameter a middleware reads.
@@ -57,7 +79,8 @@ var infos = struct {
 }{byClosure: make(map[uintptr]*Info)}
 
 // Describe records info for handler, a closure its caller just made, and returns handler. Every copy of the handler,
-// such as those the routes hold, finds it.
+// such as those the routes hold, finds it. The closure must have captured something: a function that did not is one
+// value for the whole program, which nothing tells apart and which panics here.
 func Describe(handler fiber.Handler, info *Info) fiber.Handler {
 	address := addressOf(handler)
 	infos.mu.Lock()

@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gofiber/fiber/v3"
 	utilsstrings "github.com/gofiber/utils/v2/strings"
@@ -67,6 +68,7 @@ var openAPIOperationMethods = map[string]struct{}{
 
 type openAPISpec struct {
 	Paths             map[string]map[string]operation `json:"paths"`
+	changesAt         time.Time                       // when the next route becomes deprecated, which changes the document; zero for never
 	pathExtras        map[string]pathExtra            // Path Item fields beside the operations, merged at marshal time
 	extensions        map[string]any                  // Arbitrary document-object fields, merged at marshal time
 	Components        map[string]any                  `json:"components,omitempty"`
@@ -428,6 +430,7 @@ func undeclaredTags(paths map[string]map[string]operation, extras map[string]pat
 }
 
 type specEnv struct {
+	now       time.Time // when the document is built
 	validator fiber.StructValidator
 	equal     segmentEqual
 	learned   map[learnedKey]learnedDocs // what Learn learned for the app's routes; nil for Generate
@@ -442,6 +445,7 @@ type specBuilder struct {
 	usedOperationIDs map[string]struct{}
 	nextIDSuffix     map[string]int
 	hierarchyPaths   map[string]canonicalPathItem
+	changesAt        time.Time // see openAPISpec
 	env              specEnv
 	policy           routePolicy
 	dialect          dialect
@@ -466,22 +470,31 @@ func generateSpec(routes []fiber.Route, cfg *Config, env specEnv) openAPISpec {
 }
 
 // countTags counts the operations each tag is on, or would be by the path of its route. documented tells which routes are
-// operations of the document.
+// operations of the document: one for each path a route has, and one for the routes that differ in their host only.
 func (b *specBuilder) countTags(routes []fiber.Route, documented []bool) map[string]int {
 	uses := make(map[string]int)
 	for i := range b.cfg.Tags {
 		uses[b.cfg.Tags[i].Name]++
 	}
+	counted := make(map[string]struct{})
 	for i := range routes {
 		if !documented[i] {
 			continue
 		}
-		tags := []string{cmp.Or(groupTag(&routes[i]), pathTag(routes[i].Path))}
-		if op := OperationOf(&routes[i]); op != nil && len(op.Tags) > 0 {
+		r := &routes[i]
+		tags := []string{cmp.Or(groupTag(r), pathTag(r.Path))}
+		if op := OperationOf(r); op != nil && len(op.Tags) > 0 {
 			tags = op.Tags
 		}
-		for _, tag := range tags {
-			uses[tag]++
+		for _, variant := range buildOpenAPIPathVariants(r.Path, r.Params, b.env.strict) {
+			operation := r.Method + " " + variant.Path
+			if _, ok := counted[operation]; ok {
+				continue
+			}
+			counted[operation] = struct{}{}
+			for _, tag := range tags {
+				uses[tag]++
+			}
 		}
 	}
 	return uses
@@ -493,11 +506,17 @@ func (b *specBuilder) addRoutes(routes []fiber.Route) {
 		covering      []coveringMiddleware
 	)
 	documented := make([]bool, len(routes))
+	var links []chainLink
 	for i := range routes {
-		_, reachable := effectiveHost(routes[i].Domains())
-		documented[i] = reachable && !routes[i].IsMiddleware() && b.documents(&routes[i])
+		r := &routes[i]
+		_, reachable := effectiveHost(r.Domains())
+		documented[i] = reachable && !r.IsMiddleware() && b.documents(r)
+		if b.policy.middlewareInference && (documented[i] || (reachable && r.IsMiddleware())) {
+			links = append(links, handlerMiddleware(r.InnerHandlers(), b.policy.custom)...)
+		}
 	}
 	b.policy.tagUses = b.countTags(routes, documented)
+	b.schemes.nameKeys(links)
 	for i := range routes {
 		r := &routes[i]
 		host, reachable := effectiveHost(r.Domains())
@@ -523,6 +542,13 @@ func (b *specBuilder) addRoutes(routes []fiber.Route) {
 		}
 		facts := b.inferRoute(r, covering)
 		facts.host = host
+		if since := facts.retirement().Deprecation; since.After(b.env.now) {
+			if b.changesAt.IsZero() || since.Before(b.changesAt) {
+				b.changesAt = since
+			}
+		} else {
+			facts.deprecated = !since.IsZero()
+		}
 		for _, variant := range buildOpenAPIPathVariants(r.Path, r.Params, b.env.strict) {
 			b.addVariant(r, &facts, &variant)
 		}
@@ -571,6 +597,10 @@ func (b *specBuilder) declareParameters(r *fiber.Route, facts *routeFacts) {
 	facts.parametersDeclared = true
 	bound := expandParameterModels(facts.bound, b.reg)
 	inferred := middlewareParameters(r.Method, facts, b.cfg)
+	if facts.doc.strictQuery {
+		// The route refuses a query parameter that its request type does not declare, whoever reads it.
+		inferred = slices.DeleteFunc(inferred, func(p RouteParameter) bool { return p.In == ParamInQuery })
+	}
 	for i := range b.cfg.Middleware {
 		if facts.chain.has(kindCustom + middlewareKind(i)) {
 			inferred = append(inferred, b.cfg.Middleware[i].Parameters...)
@@ -685,7 +715,8 @@ func (b *specBuilder) buildOperation(r *fiber.Route, facts *routeFacts, variant 
 		// Each built-in response only where no configuration documents that status, as for the synthetic one, and
 		// the route was not seen to answer it.
 		responses = map[string]response{}
-		mediaType := setting(cfg.HealthcheckProduces, ConfigDefault.HealthcheckProduces, facts.info(kindHealthcheck).MediaType)
+		settings := facts.settings(kindHealthcheck)
+		mediaType := cmp.Or(cfg.HealthcheckProduces, settings[len(settings)-1].MediaType, fiber.MIMETextPlainCharsetUTF8)
 		for status, resp := range healthResponses(mediaType) {
 			if _, seen := facts.answered[status]; !seen && !configuredStatus(facts, cfg, status) {
 				responses[status] = resp
@@ -700,7 +731,7 @@ func (b *specBuilder) buildOperation(r *fiber.Route, facts *routeFacts, variant 
 	}
 	for key, description := range errorDescriptions(doc.Errors, validationStatus) {
 		if _, ok := responses[key]; !ok {
-			responses[key] = errorResponse(description, cfg, b.reg)
+			responses[key] = response{Description: description, Content: facts.errorContent(key, true, cfg, b.reg)}
 		}
 	}
 	// What the route was seen to answer comes next, for what neither it nor the config documents.
@@ -749,7 +780,7 @@ func (b *specBuilder) buildOperation(r *fiber.Route, facts *routeFacts, variant 
 	if added && facts.chain != 0 {
 		applyMiddlewareResponses(responses, r.Method, facts, cfg, b.reg)
 	}
-	applyErrorSchema(responses, doc.Responses, facts.answered, cfg, b.reg)
+	applyErrorSchema(responses, doc.Responses, facts, cfg, b.reg)
 
 	servers := domainServers(facts.host)
 	if len(doc.Servers) > 0 {
@@ -772,7 +803,7 @@ func (b *specBuilder) buildOperation(r *fiber.Route, facts *routeFacts, variant 
 		Summary:      summary,
 		Description:  doc.Description,
 		Tags:         facts.tags,
-		Deprecated:   doc.Deprecated || facts.deprecated(),
+		Deprecated:   doc.Deprecated || facts.deprecated,
 		Parameters:   params,
 		RequestBody:  reqBody,
 		Responses:    responses,
@@ -939,6 +970,7 @@ func (b *specBuilder) document() openAPISpec {
 		},
 		Paths:      paths,
 		extensions: cfg.Extensions,
+		changesAt:  b.changesAt,
 	}
 	spec.Info.extensions = cfg.InfoExtensions
 

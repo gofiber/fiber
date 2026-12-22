@@ -44,11 +44,12 @@ func groupTag(route *fiber.Route) string {
 	return ""
 }
 
-// pathTag is the tag the path of a route suggests: its first segment that names something, which a parameter, a version
-// and "api" do not.
+// pathTag is the tag the path of a route suggests: its first segment that names something, which a parameter, "api", a
+// version such as v1beta1 and a date do not.
 func pathTag(path string) string {
+	digit := func(c byte) bool { return c >= '0' && c <= '9' }
 	for segment := range strings.SplitSeq(path, "/") {
-		if segment == "" || isVersionSegment(segment) || utils.EqualFold(segment, "api") {
+		if segment == "" || digit(segment[0]) || (segment[0]|0x20 == 'v' && len(segment) > 1 && digit(segment[1])) || utils.EqualFold(segment, "api") {
 			continue
 		}
 		if kind, _ := classifySegment(segment); kind == segmentLiteral {
@@ -333,6 +334,7 @@ type routeFacts struct {
 	parametersDeclared bool
 	badRequest         bool
 	boundBadRequest    bool // a handler binds with auto handling, which answers 400 to a request that does not bind
+	deprecated         bool // a deprecation middleware in front of the route says that it is, by now
 }
 
 // resolveRoute fills unset route metadata from handler names, the binds learned for the route's handlers, groups,

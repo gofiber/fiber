@@ -103,7 +103,7 @@ func New(config ...Config) fiber.Handler {
 		}
 
 		return handlerErr
-	}, &handlerinfo.Info{Extractor: cfg.Extractor, MediaType: refusal})
+	}, &handlerinfo.Info{Sources: handlerinfo.SourcesOf(cfg.Extractor), MediaType: refusal})
 }
 
 // omitsBearerErrors reports whether a refused request made no Bearer attempt: it sent

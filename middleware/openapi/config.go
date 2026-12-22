@@ -16,8 +16,9 @@ import (
 const (
 	// versionOpenAPI31 is the OpenAPIVersion used when Config leaves it empty.
 	versionOpenAPI31 = "3.1.0"
-	// defaultTitle and defaultErrorProduces are what ConfigDefault holds, unless the application changed it.
-	defaultTitle         = "Fiber API"
+	// defaultTitle is the title of a document that neither the config nor the app names.
+	defaultTitle = "Fiber API"
+	// defaultErrorProduces is what ConfigDefault holds, unless the application changed it.
 	defaultErrorProduces = fiber.MIMETextPlainCharsetUTF8
 )
 
@@ -350,9 +351,7 @@ type Config struct {
 	// DisableUI serves no documentation page, only the document. Optional. Default: false
 	DisableUI bool
 
-	// titleOfApp and errorsOfApp are set when the config leaves the title, and the format of errors, to the app that
-	// serves the document: see forApp.
-	titleOfApp  bool
+	// errorsOfApp is set when the config leaves the format of errors to the app that serves the document: see forApp.
 	errorsOfApp bool
 
 	// DocumentGetBodies documents the request body of a GET or HEAD route, which has no defined meaning
@@ -363,7 +362,6 @@ type Config struct {
 // ConfigDefault is the default config.
 var ConfigDefault = Config{
 	Next:             nil,
-	Title:            defaultTitle,
 	Version:          "1.0.0",
 	Description:      "",
 	ServerURL:        "",
@@ -383,12 +381,6 @@ var ConfigDefault = Config{
 	DisableDefaultMediaTypes:   false,
 	DisableMiddlewareInference: false,
 	DisableValidationResponses: false,
-	RequestIDHeader:            fiber.HeaderXRequestID,
-	CacheHeader:                "X-Cache",
-	CSRFHeader:                 "X-Csrf-Token",
-	IdempotencyKeyHeader:       fiber.HeaderIdempotencyKey,
-	HealthcheckProduces:        fiber.MIMETextPlainCharsetUTF8,
-	ResponseTimeHeader:         fiber.HeaderXResponseTime,
 	RateLimitHeaders: RateLimitHeaders{
 		Limit:     "X-RateLimit-Limit",
 		Remaining: "X-RateLimit-Remaining",
@@ -410,10 +402,10 @@ func defaultAsset(url *string, defaultURL string) {
 	}
 }
 
-// leaveToApp notes what given, a config without its defaults, leaves to the app. A changed ConfigDefault leaves nothing.
-func (cfg *Config) leaveToApp(given *Config) {
-	cfg.titleOfApp = given.Title == "" && ConfigDefault.Title == defaultTitle
-	cfg.errorsOfApp = !given.ProblemDetails && given.ErrorSchema == nil && given.ErrorProduces == "" && ConfigDefault.ErrorProduces == defaultErrorProduces
+// leavesErrors reports whether a config, before its defaults, leaves the format of errors to the app. A changed
+// ConfigDefault does not.
+func (cfg *Config) leavesErrors() bool {
+	return !cfg.ProblemDetails && cfg.ErrorSchema == nil && cfg.ErrorProduces == "" && ConfigDefault.ErrorProduces == defaultErrorProduces
 }
 
 // forApp returns the config with what it leaves to app filled in: the name of app as the title, and problem details as
@@ -421,9 +413,7 @@ func (cfg *Config) leaveToApp(given *Config) {
 func (cfg *Config) forApp(app *fiber.App) *Config {
 	appCfg := app.Config()
 	own := *cfg
-	if own.titleOfApp {
-		own.Title = cmp.Or(appCfg.AppName, own.Title)
-	}
+	own.Title = cmp.Or(own.Title, appCfg.AppName, defaultTitle)
 	own.errorsOfApp = own.errorsOfApp && funcName(appCfg.ErrorHandler) == funcName(ProblemErrorHandler)
 	if own.errorsOfApp {
 		own.ProblemDetails, own.ErrorSchema, own.ErrorProduces = true, Problem{}, MIMEApplicationProblemJSON
@@ -434,12 +424,12 @@ func (cfg *Config) forApp(app *fiber.App) *Config {
 func configDefault(config ...Config) Config {
 	if len(config) < 1 {
 		cfg := ConfigDefault
-		cfg.leaveToApp(&Config{})
+		cfg.errorsOfApp = (&Config{}).leavesErrors()
 		return cfg
 	}
 
 	cfg := config[0]
-	cfg.leaveToApp(&config[0])
+	cfg.errorsOfApp = cfg.leavesErrors()
 
 	if cfg.Next == nil {
 		cfg.Next = ConfigDefault.Next

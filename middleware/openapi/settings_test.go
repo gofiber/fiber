@@ -1,8 +1,13 @@
 package openapi
 
 import (
+	"cmp"
+	"context"
+	"encoding/json"
 	"html"
 	"maps"
+	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -40,6 +45,7 @@ func Test_OpenAPI_KeyAuthSettings(t *testing.T) {
 	bearer := map[string]any{"type": "http", "scheme": "bearer"}
 	basic := map[string]any{"type": "http", "scheme": "basic"}
 	header := extractors.FromHeader("X-API-Key")
+	tenant := func(c fiber.Ctx) error { return c.Next() }
 	needs := func(schemes ...string) map[string]any {
 		requirement := map[string]any{}
 		for _, scheme := range schemes {
@@ -71,8 +77,35 @@ func Test_OpenAPI_KeyAuthSettings(t *testing.T) {
 		},
 		{
 			name: "two keys on one route", handlers: []any{keyAuthFrom(header), keyAuthFrom(extractors.FromHeader("X-Admin-Key"))},
-			security: []any{needs("apiKeyAuth", "apiKeyAuth_X-Admin-Key")},
-			schemes:  map[string]any{"apiKeyAuth": apiKey("header", "X-API-Key"), "apiKeyAuth_X-Admin-Key": apiKey("header", "X-Admin-Key")},
+			security: []any{needs("apiKeyAuth_X-API-Key", "apiKeyAuth_X-Admin-Key")},
+			schemes:  map[string]any{"apiKeyAuth_X-API-Key": apiKey("header", "X-API-Key"), "apiKeyAuth_X-Admin-Key": apiKey("header", "X-Admin-Key")},
+		},
+		{
+			name: "a header in two spellings", handlers: []any{keyAuthFrom(header), keyAuthFrom(extractors.FromHeader("x-api-key"))},
+			security: []any{needs("apiKeyAuth")}, schemes: map[string]any{"apiKeyAuth": apiKey("header", "X-API-Key")},
+		},
+		{
+			name: "two keys of one name", handlers: []any{keyAuthFrom(extractors.FromQuery("key")), keyAuthFrom(extractors.FromCookie("key"))},
+			security: []any{needs("apiKeyAuth_key", "apiKeyAuth_key_2")},
+			schemes:  map[string]any{"apiKeyAuth_key": apiKey("cookie", "key"), "apiKeyAuth_key_2": apiKey("query", "key")},
+		},
+		{
+			name: "a scheme declared for the key", handlers: []any{keyAuthFrom(header)}, security: []any{needs("shopKey")},
+			cfg:     Config{SecuritySchemes: map[string]any{"shopKey": fiber.Map{"type": "apiKey", "in": "header", "name": "x-api-key", "description": "Ask us"}}},
+			schemes: map[string]any{"shopKey": map[string]any{"type": "apiKey", "in": "header", "name": "x-api-key", "description": "Ask us"}},
+		},
+		{
+			name: "a scheme declared with the name for another key", handlers: []any{keyAuthFrom(header)}, security: []any{needs("apiKeyAuth_X-API-Key")},
+			cfg:     Config{Components: map[string]any{"securitySchemes": map[string]any{"apiKeyAuth": apiKey("header", "X-Tenant")}}},
+			schemes: map[string]any{"apiKeyAuth": apiKey("header", "X-Tenant"), "apiKeyAuth_X-API-Key": apiKey("header", "X-API-Key")},
+		},
+		{
+			name: "a scheme of Config.Middleware with the name", handlers: []any{tenant, keyAuthFrom(header)}, security: []any{needs("apiKeyAuth", "apiKeyAuth_X-API-Key")},
+			cfg: Config{Middleware: []MiddlewareDoc{{
+				Name: "tenant", Handler: tenant, Security: map[string][]string{"apiKeyAuth": {}}, SecuritySchemes: map[string]any{"apiKeyAuth": apiKey("header", "X-Tenant")},
+				Responses: map[int]RouteResponse{fiber.StatusUnauthorized: {Description: "Unauthorized"}},
+			}}},
+			schemes: map[string]any{"apiKeyAuth": apiKey("header", "X-Tenant"), "apiKeyAuth_X-API-Key": apiKey("header", "X-API-Key")},
 		},
 		{name: "a source OpenAPI has no scheme for", handlers: []any{keyAuthFrom(extractors.FromForm("key"))}},
 		{
@@ -98,8 +131,8 @@ func Test_OpenAPI_KeyAuthSettings(t *testing.T) {
 	}
 }
 
-// Test_OpenAPI_SettingsPerRoute pins that each route shows the instance it is behind, on the route, a group, a mounted
-// app or a domain, and that the closest one wins where two of a kind are.
+// Test_OpenAPI_SettingsPerRoute pins that each route shows the instances it is behind, on the route, a group, a mounted
+// app or a domain, as its answers do, and that the name of a key does not depend on the order of the routes.
 func Test_OpenAPI_SettingsPerRoute(t *testing.T) {
 	t.Parallel()
 	id := func(header string) fiber.Handler { return requestid.New(requestid.Config{Header: header}) }
@@ -116,11 +149,18 @@ func Test_OpenAPI_SettingsPerRoute(t *testing.T) {
 	app.Get("/two", keyAuthFrom(extractors.FromHeader("X-Two")), listUsers)
 	app.Get("/one-again", keyAuthFrom(extractors.FromHeader("X-One")), listUsers)
 	spec := modelSpec(t, app)
-	for path, header := range map[string]string{"/app": "X-App", "/route": "X-Route", "/group/x": "X-Group", "/sub/x": "X-Sub", "/domain": "X-Domain"} {
-		headers := chainHeaders(t, rfResp(t, spec, path, "get", "200"))
-		require.ElementsMatch(t, []string{header}, rfKeys(headers), path)
+	for path, header := range map[string]string{"/app": "", "/route": "X-Route", "/group/x": "X-Group", "/sub/x": "X-Sub", "/domain": "X-Domain"} {
+		want := []string{"X-App"}
+		if header != "" {
+			want = append(want, header)
+		}
+		require.ElementsMatch(t, want, rfKeys(chainHeaders(t, rfResp(t, spec, path, "get", "200"))), path)
+		resp := apptest.Do(t, app, apptest.Req(fiber.MethodGet, path, apptest.WithHost("api.example.com")))
+		for _, name := range want {
+			require.NotEmpty(t, resp.Header.Get(name), path)
+		}
 	}
-	for path, scheme := range map[string]string{"/one": "apiKeyAuth", "/two": "apiKeyAuth_X-Two", "/one-again": "apiKeyAuth"} {
+	for path, scheme := range map[string]string{"/one": "apiKeyAuth_X-One", "/two": "apiKeyAuth_X-Two", "/one-again": "apiKeyAuth_X-One"} {
 		require.Equal(t, []any{map[string]any{scheme: []any{}}}, modelOperation(t, spec, path, "get")["security"], path)
 	}
 }
@@ -130,6 +170,7 @@ func Test_OpenAPI_SettingsPerRoute(t *testing.T) {
 func Test_OpenAPI_MiddlewareSettings(t *testing.T) {
 	t.Parallel()
 	limited := limiter.New(limiter.Config{DisableHeaders: true})
+	byDefault := []any{requestid.New(), cache.New(), responsetime.New(), idempotency.New(), limiter.New(), csrf.New(), session.New(), listUsers}
 	for _, tc := range []struct {
 		handler  fiber.Handler
 		name     string
@@ -140,6 +181,11 @@ func Test_OpenAPI_MiddlewareSettings(t *testing.T) {
 	}{
 		{name: "requestid", handler: requestid.New(requestid.Config{Header: "X-Correlation-Id"}), headers: []string{"X-Correlation-Id"}},
 		{name: "requestid, configured", handler: requestid.New(requestid.Config{Header: "X-Correlation-Id"}), cfg: Config{RequestIDHeader: "X-Edge-Id"}, headers: []string{"X-Edge-Id"}},
+		{name: "requestid, configured with the default", handler: requestid.New(requestid.Config{Header: "X-Correlation-Id"}), cfg: Config{RequestIDHeader: "X-Request-ID"}, headers: []string{"X-Request-ID"}},
+		{name: "cache, configured with the default", handler: cache.New(cache.Config{CacheHeader: "X-Saved"}), cfg: Config{CacheHeader: "X-Cache"}, headers: []string{"X-Cache"}},
+		{name: "responsetime, configured with the default", handler: responsetime.New(responsetime.Config{Header: "X-Took"}), cfg: Config{ResponseTimeHeader: "X-Response-Time"}, headers: []string{"X-Response-Time"}},
+		{name: "idempotency, configured with the default", handler: idempotency.New(idempotency.Config{KeyHeader: "X-Once"}), cfg: Config{IdempotencyKeyHeader: "Idempotency-Key"}, params: map[string]bool{"header:Idempotency-Key": false}},
+		{name: "csrf, configured with the default", handler: csrf.New(csrf.Config{Extractor: extractors.FromQuery("t")}), cfg: Config{CSRFHeader: "X-Csrf-Token"}, params: map[string]bool{"header:X-Csrf-Token": true}, statuses: []string{"200", "403"}},
 		{name: "cache", handler: cache.New(cache.Config{CacheHeader: "X-Saved"}), headers: []string{"X-Saved"}},
 		{name: "responsetime", handler: responsetime.New(responsetime.Config{Header: "X-Took"}), headers: []string{"X-Took"}},
 		{name: "idempotency", handler: idempotency.New(idempotency.Config{KeyHeader: "X-Once"}), params: map[string]bool{"header:X-Once": false}},
@@ -175,8 +221,16 @@ func Test_OpenAPI_MiddlewareSettings(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			app := fiber.New()
+			app.Post("/default", byDefault[0], byDefault[1:]...)
 			app.Post("/x", tc.handler, listUsers)
-			op := modelOperation(t, modelSpec(t, app, tc.cfg), "/x", "post")
+			spec := modelSpec(t, app, tc.cfg)
+			if beside := modelOperation(t, spec, "/default", "post"); reflect.DeepEqual(tc.cfg, Config{}) {
+				require.ElementsMatch(t, []string{"header:X-Csrf-Token", "header:Idempotency-Key", "cookie:session_id"}, rfKeys(chainParams(t, beside)))
+				require.ElementsMatch(t, []string{
+					"X-Request-ID", "X-Cache", "X-Response-Time", "X-RateLimit-Limit", "X-RateLimit-Remaining", "X-RateLimit-Reset", "Set-Cookie",
+				}, rfKeys(chainHeaders(t, chainResponses(t, beside)["200"])))
+			}
+			op := modelOperation(t, spec, "/x", "post")
 			params := map[string]bool{}
 			for key, param := range chainParams(t, op) {
 				required, ok := param["required"].(bool)
@@ -219,8 +273,121 @@ func Test_OpenAPI_HealthcheckSettings(t *testing.T) {
 	}
 	app = fiber.New()
 	app.Get("/json", healthcheck.New(healthcheck.Config{ResponseFormat: healthcheck.FormatJSON}))
-	spec = modelSpec(t, app, Config{HealthcheckProduces: fiber.MIMEApplicationXML})
-	require.Equal(t, []string{fiber.MIMEApplicationXML}, mediaTypes(spec, "/json", "200"), "the config wins")
+	for _, produces := range []string{fiber.MIMEApplicationXML, fiber.MIMETextPlainCharsetUTF8} {
+		data, err := Generate(app, Config{HealthcheckProduces: produces})
+		require.NoError(t, err)
+		var configured map[string]any
+		require.NoError(t, json.Unmarshal(data, &configured))
+		require.Equal(t, []string{produces}, mediaTypes(configured, "/json", "200"), "the config wins, also with the default")
+	}
+}
+
+// Test_OpenAPI_SettingsAddUp pins that a route behind two instances of one middleware documents what both do, as its
+// answers show.
+func Test_OpenAPI_SettingsAddUp(t *testing.T) {
+	t.Parallel()
+	past, future := time.Now().Add(-time.Hour), time.Now().Add(time.Hour)
+	retired := deprecation.New(deprecation.Config{Deprecation: past})
+	for _, tc := range []struct {
+		check   func(t *testing.T, op map[string]any)
+		name    string
+		params  map[string]bool // by location and name, whether each is required
+		headers []string        // documented and sent
+		outer   []any
+		inner   []any
+		status  int // of a request without anything, 200 when 0
+	}{
+		{name: "a deprecated group and the end of a route", outer: []any{retired}, inner: []any{deprecation.New(deprecation.Config{Sunset: future})}, headers: []string{"Deprecation", "Sunset"}, check: func(t *testing.T, op map[string]any) {
+			t.Helper()
+			require.Equal(t, true, op["deprecated"])
+		}},
+		{name: "a policy and a deprecated route", outer: []any{deprecation.New(deprecation.Config{Link: "/policy"})}, inner: []any{retired}, headers: []string{"Deprecation", "Link"}},
+		{name: "a deprecated group and a route that is not yet", outer: []any{retired}, inner: []any{deprecation.New(deprecation.Config{Deprecation: future})}, headers: []string{"Deprecation"}, check: func(t *testing.T, op map[string]any) {
+			t.Helper()
+			require.NotContains(t, op, "deprecated", "the closest date is the one sent")
+		}},
+		{name: "a token and the origin", outer: []any{csrf.New()}, inner: []any{csrf.NewCrossOriginProtection()}, params: map[string]bool{"header:X-Csrf-Token": true}, status: fiber.StatusForbidden},
+		{name: "two tokens", outer: []any{csrf.New()}, inner: []any{csrf.New(csrf.Config{Extractor: extractors.FromHeader("X-Token")})}, params: map[string]bool{"header:X-Csrf-Token": true, "header:X-Token": true}, status: fiber.StatusForbidden},
+		{name: "a limit and a silent one", outer: []any{limiter.New()}, inner: []any{limiter.New(limiter.Config{DisableHeaders: true})}, headers: []string{"X-RateLimit-Limit", "X-RateLimit-Remaining", "X-RateLimit-Reset"}, check: func(t *testing.T, op map[string]any) {
+			t.Helper()
+			require.Contains(t, chainHeaders(t, chainResponses(t, op)["429"]), fiber.HeaderRetryAfter)
+		}},
+		{name: "two IDs and two times", outer: []any{requestid.New(), responsetime.New()}, inner: []any{requestid.New(requestid.Config{Header: "X-Job"}), responsetime.New(responsetime.Config{Header: "X-Took"})}, headers: []string{"X-Request-ID", "X-Job", "X-Response-Time", "X-Took"}},
+		{name: "a key that is required and one that is not", outer: []any{idempotency.New(idempotency.Config{RequireKey: true})}, inner: []any{idempotency.New()}, params: map[string]bool{"header:Idempotency-Key": true}, status: fiber.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Use(tc.outer...)
+			app.Post("/x", tc.inner[0], append(tc.inner[1:len(tc.inner):len(tc.inner)], listUsers)...)
+			op := modelOperation(t, modelSpec(t, app), "/x", "post")
+			params := map[string]bool{}
+			for key, param := range chainParams(t, op) {
+				required, ok := param["required"].(bool)
+				params[key] = ok && required
+			}
+			if tc.params == nil {
+				tc.params = map[string]bool{}
+			}
+			require.Equal(t, tc.params, params)
+			require.ElementsMatch(t, tc.headers, rfKeys(chainHeaders(t, chainResponses(t, op)["200"])))
+			if tc.check != nil {
+				tc.check(t, op)
+			}
+			status := cmp.Or(tc.status, fiber.StatusOK)
+			require.Contains(t, chainResponses(t, op), strconv.Itoa(status))
+			resp := apptest.Expect(t, app, apptest.Req(fiber.MethodPost, "/x"), status)
+			for _, name := range tc.headers {
+				require.NotEmpty(t, resp.Header.Get(name), name)
+			}
+		})
+	}
+}
+
+// Test_OpenAPI_DeprecationDatePasses pins that the document a running app serves says that a route is deprecated once
+// its date has passed, though nothing else about the app changed.
+func Test_OpenAPI_DeprecationDatePasses(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Get("/later", deprecation.New(deprecation.Config{Deprecation: time.Now().Add(time.Hour)}), listUsers)
+	app.Get("/soon", deprecation.New(deprecation.Config{Deprecation: time.Now().Add(time.Second)}), listUsers)
+	app.Use(New())
+	deprecated := func(path string) bool {
+		return modelOperation(t, mountedSpec(t, app), path, "get")["deprecated"] != nil
+	}
+	require.False(t, deprecated("/soon"))
+	require.Eventually(t, func() bool { return deprecated("/soon") }, 10*time.Second, 50*time.Millisecond)
+	require.False(t, deprecated("/later"))
+}
+
+// Test_OpenAPI_StrictRouteLeavesOutMiddlewareQueries pins that a strict typed route, which refuses a query parameter
+// its request does not declare, does not document those of the middleware in front of it.
+func Test_OpenAPI_StrictRouteLeavesOutMiddlewareQueries(t *testing.T) {
+	t.Parallel()
+	type filter struct {
+		Page int `query:"page"`
+	}
+	list := func(_ fiber.Ctx, in *filter) (*filter, error) { return in, nil }
+	app := fiber.New()
+	Typed(app, fiber.MethodGet, "/strict", list, WithMiddleware(paginate.New()), WithStrict())
+	Typed(app, fiber.MethodGet, "/typed", list, WithMiddleware(paginate.New()))
+	spec := modelSpec(t, app)
+	require.ElementsMatch(t, []string{"query:page"}, rfKeys(chainParams(t, modelOperation(t, spec, "/strict", "get"))))
+	require.ElementsMatch(t, []string{"query:page", "query:limit", "query:offset", "query:cursor"}, rfKeys(chainParams(t, modelOperation(t, spec, "/typed", "get"))))
+	apptest.Expect(t, app, "/strict?page=2", fiber.StatusOK)
+	apptest.Expect(t, app, "/strict?limit=5", fiber.StatusBadRequest)
+}
+
+// Test_OpenAPI_CrossOriginProtectionOfQuery pins that the origin check, unlike a token, also refuses a QUERY.
+func Test_OpenAPI_CrossOriginProtectionOfQuery(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Query("/origin", csrf.NewCrossOriginProtection(), listUsers)
+	app.Query("/token", csrf.New(), listUsers)
+	spec := modelSpec(t, app, Config{OpenAPIVersion: "3.2.0"})
+	require.ElementsMatch(t, []string{"200", "403"}, rfKeys(chainResponses(t, modelOperation(t, spec, "/origin", "query"))))
+	require.ElementsMatch(t, []string{"200"}, rfKeys(chainResponses(t, modelOperation(t, spec, "/token", "query"))))
+	apptest.Expect(t, app, apptest.Req(fiber.MethodQuery, "/origin", apptest.WithHeader("Sec-Fetch-Site", "cross-site")), fiber.StatusForbidden)
 }
 
 // Test_OpenAPI_DeprecationSettings pins that a route behind the deprecation middleware is deprecated once its date has
@@ -371,6 +538,15 @@ func Test_OpenAPI_TagsFromPaths(t *testing.T) {
 			Doc(app.Get("/basket", listUsers)).Tags("carts")
 		}, want: map[string][]any{"/users": {"users"}, "/users/{id}": {"users"}, "/carts": {"carts"}, "/basket": {"carts"}}},
 		{name: "described in the config", cfg: Config{Tags: []Tag{{Name: "login", Description: "Sign in"}}}, register: func(app *fiber.App) { app.Get("/login", listUsers) }, want: map[string][]any{"/login": {"login"}}},
+		{name: "shared by the two paths of one route", register: func(app *fiber.App) { app.Get("/users/:id?", listUsers) }, want: map[string][]any{"/users": {"users"}, "/users/{id}": {"users"}}},
+		{name: "not by a route of two hosts, which is one operation", register: func(app *fiber.App) {
+			app.Domain("a.example.com").Get("/login", listUsers)
+			app.Domain("b.example.com").Get("/login", listUsers)
+		}, want: map[string][]any{"/login": nil}},
+		{name: "behind other versions", register: func(app *fiber.App) {
+			app.Get("/v1beta1/users", listUsers)
+			app.Get("/2024-06-01/users", listUsers)
+		}, want: map[string][]any{"/v1beta1/users": {"users"}, "/2024-06-01/users": {"users"}}},
 		{name: "not by a route that is hidden", register: func(app *fiber.App) {
 			app.Get("/users", listUsers)
 			Doc(app.Get("/users/:id", listUsers)).Hidden()
@@ -446,9 +622,11 @@ func Test_OpenAPI_ProblemDetailsAndRefusals(t *testing.T) {
 	text, problem := fiber.MIMETextPlainCharsetUTF8, MIMEApplicationProblemJSON
 	for _, tc := range []struct {
 		handler fiber.Handler
+		behind  fiber.Handler // one behind it, passThrough when nil
 		name    string
-		want    string
-		before  int // how many requests are let through before one is refused
+		want    string // what the request below is answered with
+		also    string // what another one can be answered with
+		before  int    // how many requests are let through before one is refused
 		status  int
 	}{
 		{name: "keyauth", handler: chainKeyAuth(), status: fiber.StatusUnauthorized, want: text},
@@ -459,10 +637,14 @@ func Test_OpenAPI_ProblemDetailsAndRefusals(t *testing.T) {
 		{name: "basicauth, by the app", handler: basicauth.New(basicauth.Config{Unauthorized: returns(fiber.ErrUnauthorized)}), status: fiber.StatusUnauthorized, want: problem},
 		{name: "limiter", handler: limiter.New(limiter.Config{Max: 1}), before: 1, status: fiber.StatusTooManyRequests, want: text},
 		{name: "limiter, by the app", handler: limiter.New(limiter.Config{Max: 1, LimitReached: returns(fiber.ErrTooManyRequests)}), before: 1, status: fiber.StatusTooManyRequests, want: problem},
-		{name: "timeout", handler: timeout.New(late, timeout.Config{Timeout: time.Millisecond}), status: fiber.StatusServiceUnavailable, want: text},
-		{name: "timeout, which sends the error of OnTimeout itself", status: fiber.StatusServiceUnavailable, want: text, handler: timeout.New(late, timeout.Config{
+		{name: "two keys, one by the app", behind: chainKeyAuth(), status: fiber.StatusUnauthorized, want: problem, also: text, handler: keyauth.New(keyauth.Config{
+			Validator: valid, ErrorHandler: func(fiber.Ctx, error) error { return fiber.ErrUnauthorized },
+		})},
+		{name: "timeout", handler: timeout.New(late, timeout.Config{Timeout: time.Millisecond}), status: fiber.StatusServiceUnavailable, want: text, also: problem},
+		{name: "timeout, which sends the error of OnTimeout itself", status: fiber.StatusServiceUnavailable, want: text, also: problem, handler: timeout.New(late, timeout.Config{
 			Timeout: time.Millisecond, OnTimeout: returns(fiber.ErrServiceUnavailable),
 		})},
+		{name: "timeout of what the handler calls", status: fiber.StatusServiceUnavailable, want: problem, also: text, handler: timeout.New(returns(context.DeadlineExceeded), timeout.Config{Timeout: time.Minute})},
 		{name: "csrf, which leaves it to the app", handler: csrf.New(), status: fiber.StatusForbidden, want: problem},
 		{name: "paginate, which leaves it to the app", handler: paginate.New(), status: fiber.StatusBadRequest, want: problem},
 	} {
@@ -470,15 +652,31 @@ func Test_OpenAPI_ProblemDetailsAndRefusals(t *testing.T) {
 			t.Parallel()
 			newApp := func() *fiber.App {
 				app := fiber.New(fiber.Config{ErrorHandler: ProblemErrorHandler})
-				app.Post("/x", tc.handler, passThrough, func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
+				handlers := []any{passThrough, func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) }}
+				if tc.behind != nil {
+					handlers[0] = tc.behind
+				}
+				app.Post("/x", tc.handler, handlers...)
+				Doc(app.Post("/declared", tc.handler, handlers...)).Errors(tc.status)
+				Doc(app.Post("/described", tc.handler, handlers...)).Response(tc.status, "Refused")
 				return app
 			}
-			mediaTypes := func(cfg Config) []string {
-				responses := chainResponses(t, modelOperation(t, modelSpec(t, newApp(), cfg), "/x", "post"))
+			mediaTypes := func(cfg Config, path string) []string {
+				responses := chainResponses(t, modelOperation(t, modelSpec(t, newApp(), cfg), path, "post"))
 				return rfKeys(requireMap(t, requireMap(t, responses[strconv.Itoa(tc.status)])["content"]))
 			}
-			require.Equal(t, []string{tc.want}, mediaTypes(Config{}))
-			require.Equal(t, []string{problem}, mediaTypes(Config{ProblemDetails: true}), "the config says so")
+			want := []string{tc.want}
+			if tc.also != "" {
+				want = append(want, tc.also)
+			}
+			require.ElementsMatch(t, want, mediaTypes(Config{}, "/x"))
+			if !slices.Contains(want, problem) {
+				want = append(want, problem) // the route declares that it answers with the status as well
+			}
+			for _, path := range []string{"/declared", "/described"} {
+				require.ElementsMatch(t, want, mediaTypes(Config{}, path), path)
+				require.Equal(t, []string{problem}, mediaTypes(Config{ProblemDetails: true}, path), "the config says so")
+			}
 
 			// What the document says is what is sent.
 			app := newApp()
@@ -489,6 +687,8 @@ func Test_OpenAPI_ProblemDetailsAndRefusals(t *testing.T) {
 			require.Equal(t, tc.want, resp.Header.Get(fiber.HeaderContentType))
 		})
 	}
-	jwt := routeFacts{links: []chainLink{{kind: kindJWT}}}
-	require.Equal(t, text, jwt.refusal(kindJWT), "contrib/jwt answers with text, and cannot say when it does not")
+	jwt := routeFacts{links: []chainLink{{kind: kindJWT}}, chain: 1 << kindJWT}
+	own, byApp := jwt.refusals("401")
+	require.Equal(t, []string{text}, own, "contrib/jwt answers with text, and cannot say when it does not")
+	require.False(t, byApp)
 }

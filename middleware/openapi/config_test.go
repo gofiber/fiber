@@ -721,6 +721,7 @@ func Test_securitySchemes_KeyAuthAPIKeyKeepsTheJWTBearerFormat(t *testing.T) {
 	t.Parallel()
 	both := []chainLink{{kind: kindJWT}, {kind: kindKeyAuth}}
 	schemes := newSecuritySchemes(&Config{KeyAuthLookup: &APIKeyLookup{In: "header", Name: "X-API-Key"}})
+	schemes.nameKeys(both)
 	schemes.use(setOf(both), both)
 	declared := schemes.declarations()
 	require.Equal(t, "JWT", requireMap(t, declared[securitySchemeBearer])["bearerFormat"], "keyauth reads an API key, not the bearer token")

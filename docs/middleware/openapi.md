@@ -66,11 +66,12 @@ app.Use(openapi.New())
 ![Swagger UI page served by the OpenAPI middleware, listing the documented operations grouped by tag](./img/openapi-swagger-ui.png)
 
 Undocumented routes still get a summary from the handler name, a tag from the
-group and `application/json` responses. The helpers below refine these defaults;
-see [Behavior and defaults](#behavior-and-defaults).
+group or the path and `application/json` responses. The helpers below refine
+these defaults; see [Behavior and defaults](#behavior-and-defaults).
 
 The document is built on the first request, cached, and rebuilt without a
-restart when the route table changes.
+restart when the route table changes, or when the date passes on which a
+[`deprecation`](./deprecation.md) middleware says that a route is deprecated.
 
 To document what your handlers read and answer without describing it, call
 `openapi.Learn(app)` before you register routes. Each route then documents the
@@ -998,11 +999,13 @@ app := fiber.New(fiber.Config{ErrorHandler: openapi.ProblemErrorHandler})
 app.Use(openapi.New())
 ```
 
-What a middleware answers itself never reaches that handler. The `401` of
-`keyauth`, `basicauth` and `contrib/jwt`, the `429` of `limiter` and the `503` of
-`timeout` are documented as the text they are, but for a `keyauth`, `basicauth`
-or `limiter` with a handler of your own (`ErrorHandler`, `Unauthorized` or
-`LimitReached`), which can return an error for the app to answer.
+What a middleware answers itself never reaches that handler, so the `401` of
+`keyauth`, `basicauth` and `contrib/jwt` and the `429` of `limiter` are documented
+as the text they are. With a handler of your own (`ErrorHandler`, `Unauthorized`
+or `LimitReached`), which can return an error for the app to answer, they are
+problem details. The `503` of `timeout` is documented as both: text when it gives
+up on the handler, and problem details when the handler returns in time with an
+error that is a timeout.
 
 Set `ProblemDetails` when the document cannot see that the app writes problem
 details, such as with an error handler of your own that calls
@@ -1720,19 +1723,22 @@ on a prefix that covers its path, documents itself:
 | `earlydata` | `MiddlewareEarlyData` | a `425 Too Early`, on unsafe methods |
 | `ipfilter` | `MiddlewareIPFilter` | a `403` |
 | `healthcheck` | `MiddlewareHealthcheck` | its `200` and `503` answers in its `ResponseFormat`, as the handler of a route |
-| `deprecation` | `MiddlewareDeprecation` | `deprecated`, once the `Deprecation` date has passed when the document is built, and the `Deprecation`, `Sunset` and `Link` headers it is configured to send |
+| `deprecation` | `MiddlewareDeprecation` | `deprecated`, once the `Deprecation` date has passed, and the `Deprecation`, `Sunset` and `Link` headers it is configured to send |
 | `paginate` | `MiddlewarePaginate` | the query parameters it reads, with their names, defaults and, with `Strict`, bounds, a `400`, and the `Link` header of `LinkHeader` |
 
 - Settings: each middleware tells the document how it was configured, so routes
-  behind differently configured instances show their own. A `keyauth` that reads
-  `extractors.FromHeader("X-API-Key")` becomes an `apiKeyAuth` scheme in that
-  header, and one with a chain of a bearer token and that header gives two
-  requirements, either of which is enough. A second API key of the document is
-  named after its header, parameter or cookie, such as `apiKeyAuth_X-Admin-Key`.
-  OpenAPI has no scheme for a key read from a form, a path parameter or a custom
-  extractor: such a route documents only the `401`, so give it a `Security`.
-- Other names: when a proxy in front renames a header, or a middleware of your
-  own does the work, set the name in the config, which wins on every route:
+  behind differently configured instances show their own, and a route behind two
+  instances what both do.
+- API keys: a `keyauth` that reads `extractors.FromHeader("X-API-Key")` becomes an
+  `apiKeyAuth` scheme in that header, and one with a chain of a bearer token and
+  that header gives two requirements, either of which is enough. When the app
+  reads more than one API key, each scheme is named after its header, parameter
+  or cookie, such as `apiKeyAuth_X-Admin-Key`. To choose the name, declare a
+  scheme for the same key in `SecuritySchemes`, which is then used. OpenAPI has
+  no scheme for a key read from a form, a path parameter or a custom extractor:
+  such a route documents only the `401`, so give it a `Security`.
+- Other names: when a proxy in front renames a header, set the name in the
+  config, which wins on every route the middleware is on:
   `KeyAuthLookup`, `CSRFHeader`, `RateLimitHeaders` or `DisableRateLimitHeaders`,
   `RequestIDHeader`, `CacheHeader`, `IdempotencyKeyHeader`, `SessionLookup`,
   `ResponseTimeHeader` and `HealthcheckProduces`.
@@ -1950,23 +1956,16 @@ middleware serves only the document, so the UI page needs its own registration.
 
 ```go
 var ConfigDefault = Config{
-    Title:                "Fiber API",
-    Version:              "1.0.0",
-    Path:                 "/openapi.json",
-    UIPath:               "/swagger",
-    OpenAPIVersion:       "3.1.0",
-    SwaggerStylesURL:     "https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui.css",
-    SwaggerBundleURL:     "https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui-bundle.js",
-    SwaggerPresetURL:     "https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui-standalone-preset.js",
-    DefaultProduces:      "application/json",
-    DefaultConsumes:      "application/json",
-    ErrorProduces:        "text/plain; charset=utf-8",
-    RequestIDHeader:      "X-Request-ID",
-    CacheHeader:          "X-Cache",
-    CSRFHeader:           "X-Csrf-Token",
-    IdempotencyKeyHeader: "Idempotency-Key",
-    ResponseTimeHeader:   "X-Response-Time",
-    HealthcheckProduces:  "text/plain; charset=utf-8",
+    Version:          "1.0.0",
+    Path:             "/openapi.json",
+    UIPath:           "/swagger",
+    OpenAPIVersion:   "3.1.0",
+    SwaggerStylesURL: "https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui.css",
+    SwaggerBundleURL: "https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui-bundle.js",
+    SwaggerPresetURL: "https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui-standalone-preset.js",
+    DefaultProduces:  "application/json",
+    DefaultConsumes:  "application/json",
+    ErrorProduces:    "text/plain; charset=utf-8",
     RateLimitHeaders: RateLimitHeaders{
         Limit:     "X-RateLimit-Limit",
         Remaining: "X-RateLimit-Remaining",
@@ -1974,6 +1973,9 @@ var ConfigDefault = Config{
     },
 }
 ```
+
+`Title` and the names that recognized middleware is documented with are left
+empty: the document takes them from the app and from the middleware.
 
 A field left at its zero value falls back to its default, so an empty string
 never means "disable", except that `DisableDefaultMediaTypes` keeps an empty

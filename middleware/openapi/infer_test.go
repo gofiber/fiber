@@ -198,8 +198,6 @@ const (
 	headerRateLimitLimit  = "X-RateLimit-Limit"
 	headerRateLimitRemain = "X-RateLimit-Remaining"
 	headerRateLimitReset  = "X-RateLimit-Reset"
-	headerCSRFToken       = "X-Csrf-Token"
-	headerCacheStatus     = "X-Cache"
 )
 
 func chainKeyAuth() fiber.Handler {

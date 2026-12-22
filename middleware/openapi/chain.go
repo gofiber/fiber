@@ -452,10 +452,29 @@ func errorResponse(description string, cfg *Config, reg *schemaRegistry) respons
 	return resp
 }
 
+// errorContent is the content of an error response of the route: what the config says that errors look like. When the
+// config only took that from the app's error handler, it adds what the middleware in front of the route refuses a
+// request with itself, which that handler never sees, and leaves the app's format out of a status that nothing else
+// answers. declared is set for a status the route declares, which its handlers may answer too.
+func (f *routeFacts) errorContent(status string, declared bool, cfg *Config, reg *schemaRegistry) map[string]map[string]any { //nolint:revive // flag-parameter: declared is a property of the response
+	content := errorResponse("", cfg, reg).Content
+	if !cfg.errorsOfApp {
+		return content
+	}
+	own, byApp := f.refusals(status)
+	if len(own) > 0 && !byApp && !declared {
+		content = make(map[string]map[string]any, len(own))
+	}
+	for _, mediaType := range own {
+		content[mediaType] = map[string]any{}
+	}
+	return content
+}
+
 // applyErrorSchema gives a declared error response that documents no body the error media type and schema
 // of the config, as the responses the app's error handler writes have. When the config only took them from that handler,
 // an answer the route was seen to give is left as it was sent.
-func applyErrorSchema(responses map[string]response, declared map[string]RouteResponse, answered map[string][]learnedResponse, cfg *Config, reg *schemaRegistry) {
+func applyErrorSchema(responses map[string]response, declared map[string]RouteResponse, facts *routeFacts, cfg *Config, reg *schemaRegistry) {
 	if cfg.ErrorSchema == nil || cfg.ErrorProduces == "" {
 		return
 	}
@@ -465,11 +484,11 @@ func applyErrorSchema(responses map[string]response, declared map[string]RouteRe
 			continue
 		}
 		resp := declared[code]
-		if describesBody(&resp, "") || len(resp.Content) > 0 || len(resp.MediaTypes) > 0 || (cfg.errorsOfApp && answered[code] != nil) {
+		if describesBody(&resp, "") || len(resp.Content) > 0 || len(resp.MediaTypes) > 0 || (cfg.errorsOfApp && facts.answered[code] != nil) {
 			continue
 		}
 		merged := responses[code]
-		merged.Content = errorResponse("", cfg, reg).Content
+		merged.Content = facts.errorContent(code, true, cfg, reg)
 		responses[code] = merged
 	}
 }
@@ -479,21 +498,13 @@ func applyErrorSchema(responses map[string]response, declared map[string]RouteRe
 // The Config.Middleware entries in authReplaced leave out their 401 and 403, which the route's explicit security replaced.
 func applyMiddlewareResponses(responses map[string]response, method string, facts *routeFacts, cfg *Config, reg *schemaRegistry) {
 	set, authReplaced := facts.chain, facts.authReplaced
-	reportsWindow := !cfg.DisableRateLimitHeaders && !facts.info(kindLimiter).NoHeaders
+	reportsWindow := !cfg.DisableRateLimitHeaders && facts.anySetting(kindLimiter, func(info *handlerinfo.Info) bool { return !info.NoHeaders })
 	readsOnly := method == fiber.MethodGet || method == fiber.MethodHead
-	// refuse adds a status that a middleware refuses a request with. It is an error of the app like any other, but for the
-	// middleware of kinds, which answer it themselves: in an app with ProblemErrorHandler, theirs is not a problem.
-	refuse := func(status, description string, kinds ...middlewareKind) {
-		if _, ok := responses[status]; ok {
-			return
+	// refuse adds a status that a middleware refuses a request with.
+	refuse := func(status, description string) {
+		if _, ok := responses[status]; !ok {
+			responses[status] = response{Description: description, Content: facts.errorContent(status, false, cfg, reg)}
 		}
-		resp := errorResponse(description, cfg, reg)
-		for _, kind := range kinds {
-			if mediaType := facts.refusal(kind); cfg.errorsOfApp && set.has(kind) && mediaType != "" {
-				resp.Content = map[string]map[string]any{mediaType: {}}
-			}
-		}
-		responses[status] = resp
 	}
 	// Config.Middleware responses come before the built-in ones, so a status both document is the custom one.
 	for i := range cfg.Middleware {
@@ -519,19 +530,21 @@ func applyMiddlewareResponses(responses map[string]response, method string, fact
 		}
 	}
 	if set.has(kindKeyAuth) || set.has(kindBasicAuth) || set.has(kindJWT) {
-		refuse("401", "Unauthorized", kindKeyAuth, kindBasicAuth, kindJWT)
+		refuse("401", "Unauthorized")
 		resp := responses["401"]
 		addHeader(&resp, fiber.HeaderWWWAuthenticate, headerObject("The authentication challenge", schemaTypeString))
 		responses["401"] = resp
 	}
-	if set.has(kindCSRF) && !isSafeMethod(method) {
+	// A csrf middleware that checks the origin instead of a token lets fewer methods through, not a QUERY among them.
+	checksOrigin := !readsOnly && method != fiber.MethodOptions
+	if facts.anySetting(kindCSRF, func(info *handlerinfo.Info) bool { return !isSafeMethod(method) || (info.NoToken && checksOrigin) }) {
 		refuse("403", "Forbidden")
 	}
 	if set.has(kindIPFilter) {
 		refuse("403", "Forbidden")
 	}
 	if set.has(kindLimiter) {
-		refuse("429", "Too Many Requests", kindLimiter)
+		refuse("429", "Too Many Requests")
 		if reportsWindow {
 			resp := responses["429"]
 			addHeader(&resp, fiber.HeaderRetryAfter, headerObject("Seconds until the limit resets", schemaTypeInteger))
@@ -544,30 +557,30 @@ func applyMiddlewareResponses(responses map[string]response, method string, fact
 		}
 	}
 	if set.has(kindTimeout) {
-		refuse("503", "Service Unavailable", kindTimeout)
+		refuse("503", "Service Unavailable")
 	}
 	if set.has(kindRecover) {
 		refuse("500", "Internal Server Error")
 	}
-	idempotent := facts.info(kindIdempotency)
-	replays := set.has(kindIdempotency) && !isSafeMethod(method)
-	// A cursor that is none is refused whatever the settings of paginate.
-	if (replays && idempotent.RequireKey) || set.has(kindPaginate) {
+	replays := !isSafeMethod(method)
+	needsKey := replays && facts.anySetting(kindIdempotency, func(info *handlerinfo.Info) bool { return info.RequireKey })
+	if needsKey || set.has(kindPaginate) { // which refuses a cursor that is none whatever its settings
 		refuse("400", "Bad Request")
 	}
-	outdated := facts.info(kindDeprecation)
+	retired := facts.retirement()
+	pageLinks := facts.anySetting(kindPaginate, func(info *handlerinfo.Info) bool { return info.Links })
 	// An early-data request is let through only for a safe method, and answered with 425 Too Early otherwise.
 	if set.has(kindEarlyData) && !isSafeMethod(method) {
 		refuse("425", "Too Early")
 	}
 
 	for status, resp := range responses {
-		if set.has(kindRequestID) {
-			addHeader(&resp, setting(cfg.RequestIDHeader, ConfigDefault.RequestIDHeader, facts.info(kindRequestID).Header), headerObject("The request identifier", schemaTypeString))
+		for _, name := range facts.headerNames(kindRequestID, cfg.RequestIDHeader, fiber.HeaderXRequestID) {
+			addHeader(&resp, name, headerObject("The request identifier", schemaTypeString))
 		}
 		success := len(status) == 3 && status[0] == '2'
 		// The limiter reports its window only on the responses it lets through.
-		if set.has(kindLimiter) && reportsWindow && success {
+		if reportsWindow && success {
 			addHeader(&resp, cfg.RateLimitHeaders.Limit, headerObject("Requests allowed per window", schemaTypeInteger))
 			addHeader(&resp, cfg.RateLimitHeaders.Remaining, headerObject("Requests left in the window", schemaTypeInteger))
 			addHeader(&resp, cfg.RateLimitHeaders.Reset, headerObject("Seconds until the window resets", schemaTypeInteger))
@@ -575,30 +588,28 @@ func applyMiddlewareResponses(responses map[string]response, method string, fact
 		if set.has(kindETag) && (status == "200" || (status == "304" && readsOnly)) {
 			addHeader(&resp, fiber.HeaderETag, headerObject("The entity tag of the response", schemaTypeString))
 		}
-		if set.has(kindSession) {
-			for _, header := range sessionHeaders(cfg, facts.info(kindSession)) {
-				addHeader(&resp, header, headerObject("The session ID, set when the session is created or changed", schemaTypeString))
+		for _, name := range sessionHeaders(cfg, facts) {
+			addHeader(&resp, name, headerObject("The session ID, set when the session is created or changed", schemaTypeString))
+		}
+		for _, info := range facts.settings(kindIdempotency) {
+			if info.ReplayHeader != "" && replays && success {
+				addHeader(&resp, info.ReplayHeader, headerObject("Set to true when the response is replayed for a key sent before", schemaTypeString))
 			}
 		}
-		if replays && idempotent.ReplayHeader != "" && success {
-			addHeader(&resp, idempotent.ReplayHeader, headerObject("Set to true when the response is replayed for a key sent before", schemaTypeString))
+		if !retired.Deprecation.IsZero() {
+			addHeader(&resp, fiber.HeaderDeprecation, headerObject("When the operation was or will be deprecated (RFC 9745)", schemaTypeString))
 		}
-		if set.has(kindDeprecation) {
-			if !outdated.Deprecation.IsZero() {
-				addHeader(&resp, fiber.HeaderDeprecation, headerObject("When the operation was or will be deprecated (RFC 9745)", schemaTypeString))
-			}
-			if !outdated.Sunset.IsZero() {
-				addHeader(&resp, fiber.HeaderSunset, headerObject("When the operation is expected to stop answering (RFC 8594)", schemaTypeString))
-			}
-			if outdated.Links {
-				addHeader(&resp, fiber.HeaderLink, headerObject("Links to the policy the operation is retired by", schemaTypeString))
-			}
+		if !retired.Sunset.IsZero() {
+			addHeader(&resp, fiber.HeaderSunset, headerObject("When the operation is expected to stop answering (RFC 8594)", schemaTypeString))
 		}
-		if set.has(kindPaginate) && facts.info(kindPaginate).Links && success {
+		if retired.Links {
+			addHeader(&resp, fiber.HeaderLink, headerObject("Links to the policy the operation is retired by", schemaTypeString))
+		}
+		if pageLinks && success {
 			addHeader(&resp, fiber.HeaderLink, headerObject("Links to the other pages (RFC 8288)", schemaTypeString))
 		}
-		if set.has(kindResponseTime) {
-			addHeader(&resp, setting(cfg.ResponseTimeHeader, ConfigDefault.ResponseTimeHeader, facts.info(kindResponseTime).Header), headerObject("How long the request took to handle", schemaTypeString))
+		for _, name := range facts.headerNames(kindResponseTime, cfg.ResponseTimeHeader, fiber.HeaderXResponseTime) {
+			addHeader(&resp, name, headerObject("How long the request took to handle", schemaTypeString))
 		}
 		if set.has(kindCORS) {
 			addHeader(&resp, fiber.HeaderAccessControlAllowOrigin, headerObject("The origin the CORS policy allows, set when the request names one", schemaTypeString))
@@ -614,8 +625,10 @@ func applyMiddlewareResponses(responses map[string]response, method string, fact
 			}
 		}
 		// The cache reports its status on every response the handler produced, but not on earlier middleware's.
-		if set.has(kindCache) && status != "401" && status != "403" && status != "429" {
-			addHeader(&resp, setting(cfg.CacheHeader, ConfigDefault.CacheHeader, facts.info(kindCache).Header), headerObject("Whether the response was served from cache", schemaTypeString))
+		if status != "401" && status != "403" && status != "429" {
+			for _, name := range facts.headerNames(kindCache, cfg.CacheHeader, headerCacheStatus) {
+				addHeader(&resp, name, headerObject("Whether the response was served from cache", schemaTypeString))
+			}
 		}
 		responses[status] = resp
 	}
