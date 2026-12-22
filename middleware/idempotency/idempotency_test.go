@@ -156,6 +156,80 @@ func Test_New_ReplayDownstreamHeaders(t *testing.T) {
 	}
 }
 
+// Test_New_ReplayAtCodecLimits pins that a retry is answered however many header lines the response has. The decoder
+// alone enforces the limits, so an entry that holds every line of a replaced header has to stay within them.
+func Test_New_ReplayAtCodecLimits(t *testing.T) {
+	t.Parallel()
+	add := func(c fiber.Ctx, name, value string, n int) {
+		for range n {
+			c.Response().Header.Add(name, value)
+		}
+	}
+	for _, tc := range []struct {
+		upstream   func(c fiber.Ctx, n int)
+		downstream func(c fiber.Ctx, n int)
+		name       string
+		header     string
+	}{
+		{
+			name: "replaced names", header: "X-0",
+			upstream: func(c fiber.Ctx, n int) {
+				for i := range n {
+					add(c, "X-"+strconv.Itoa(i), "old", 1)
+				}
+			},
+			downstream: func(c fiber.Ctx, n int) {
+				for i := range n {
+					c.Response().Header.Del("X-" + strconv.Itoa(i))
+				}
+			},
+		},
+		{
+			name: "lines of one header", header: "X-Tag",
+			upstream:   func(c fiber.Ctx, n int) { add(c, "X-Tag", "old", 1); add(c, "X-Tag", "kept", n) },
+			downstream: func(c fiber.Ctx, n int) { c.Response().Header.Del("X-Tag"); add(c, "X-Tag", "kept", n) },
+		},
+		{
+			name: "header names", header: "X-Tag",
+			upstream: func(c fiber.Ctx, _ int) { add(c, "X-Tag", "old", 1); add(c, "X-Tag", "kept", 1) },
+			downstream: func(c fiber.Ctx, n int) {
+				c.Set("X-Tag", "kept")
+				for i := range n - 1 {
+					add(c, "X-"+strconv.Itoa(i), "new", 1)
+				}
+			},
+		},
+	} {
+		for _, n := range []int{maxStoredHeaders, maxStoredHeaders + 1} {
+			t.Run(fmt.Sprintf("%s/%d", tc.name, n), func(t *testing.T) {
+				t.Parallel()
+				calls := 0
+				app := fiber.New()
+				app.Use(func(c fiber.Ctx) error { tc.upstream(c, n); return c.Next() })
+				app.Use(New())
+				app.Post("/", func(c fiber.Ctx) error {
+					calls++
+					// Without a Content-Type, the lines set here are all the response has.
+					c.Response().Header.SetNoDefaultContentType(true)
+					tc.downstream(c, n)
+					return c.SendString("ok")
+				})
+				send := func() []string {
+					req := apptest.Req(http.MethodPost, "/", apptest.WithHeader(ConfigDefault.KeyHeader, validKey))
+					return apptest.ExpectBody(t, app, req, fiber.StatusOK, "ok").Header.Values(tc.header)
+				}
+				want := send()
+				if n > maxStoredHeaders {
+					// The new and changed lines alone are stored, so the line the handler replaced is back.
+					want = append([]string{"old"}, want...)
+				}
+				require.Equal(t, want, send())
+				require.Equal(t, 1, calls)
+			})
+		}
+	}
+}
+
 // Test_New_ReplayStoredReplacedHeaders pins what a replay makes of the headers a stored entry names as replaced: it
 // drops the line earlier middleware set for one the config keeps, and an entry of an earlier version, which names none,
 // is added to that line as before.

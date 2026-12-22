@@ -12,7 +12,7 @@ type response struct {
 	Body []byte `msg:"b"` // Idempotency bodies are bounded by storage policy, not msgp limits.
 	// Replaced names the headers of which the handler replaced or deleted a line earlier middleware had set. Headers
 	// holds every line such a header was sent with, and a replay sends those alone. It is empty in a response an earlier
-	// version stored.
+	// version stored, and in one with more lines or names than maxStoredHeaders.
 	Replaced []string `msg:"rp,omitempty,limit=1024"` // Left out when empty.
 	// Fingerprint is the SHA-256 digest of the request the response answers, when Config.Fingerprint is
 	// set, and empty otherwise.
@@ -22,3 +22,7 @@ type response struct {
 	Route      []byte `msg:"rt,omitempty,zerocopy"` // Left out when empty; compared within the request only, so it may share the stored bytes.
 	StatusCode int    `msg:"sc"`
 }
+
+// maxStoredHeaders is the limit in the tags of response, which only the decoder enforces: on the header names, on the
+// lines of one header and on the replaced names.
+const maxStoredHeaders = 1024

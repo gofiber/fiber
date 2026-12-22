@@ -135,25 +135,25 @@ func Test_response_Decode_Truncated(t *testing.T) {
 // the outer headers map, the per-header value array and the replaced names.
 func Test_response_Decode_LimitExceeded(t *testing.T) {
 	t.Parallel()
-	// Outer headers map header exceeds the 1024 limit.
+	// Outer headers map header exceeds maxStoredHeaders.
 	var bigMap []byte
 	bigMap = msgp.AppendMapHeader(bigMap, 1)
 	bigMap = msgp.AppendString(bigMap, "hs")
-	bigMap = msgp.AppendMapHeader(bigMap, 1025)
+	bigMap = msgp.AppendMapHeader(bigMap, maxStoredHeaders+1)
 
-	// Per-header value array header exceeds the 1024 limit.
+	// Per-header value array header exceeds maxStoredHeaders.
 	var bigArr []byte
 	bigArr = msgp.AppendMapHeader(bigArr, 1)
 	bigArr = msgp.AppendString(bigArr, "hs")
 	bigArr = msgp.AppendMapHeader(bigArr, 1)
 	bigArr = msgp.AppendString(bigArr, "key")
-	bigArr = msgp.AppendArrayHeader(bigArr, 1025)
+	bigArr = msgp.AppendArrayHeader(bigArr, maxStoredHeaders+1)
 
-	// Replaced headers array exceeds the 1024 limit.
+	// Replaced headers array exceeds maxStoredHeaders.
 	var bigNames []byte
 	bigNames = msgp.AppendMapHeader(bigNames, 1)
 	bigNames = msgp.AppendString(bigNames, "rp")
-	bigNames = msgp.AppendArrayHeader(bigNames, 1025)
+	bigNames = msgp.AppendArrayHeader(bigNames, maxStoredHeaders+1)
 
 	for name, raw := range map[string][]byte{"headers map": bigMap, "value array": bigArr, "replaced names": bigNames} {
 		var out response
