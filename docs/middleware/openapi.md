@@ -2000,7 +2000,7 @@ rather than its shape.
 | `port` | an integer from 1 to 65535 |
 | `email`, `uuid`, `url`, `uri`, `ipv4`, `ipv6`, `hostname`, `base64`, RFC 3339 `datetime` | `format`, unless the `openapi` tag set one |
 | `startswith`, `endswith`, `contains`, `alpha`, `alphanum`, `numeric`, `number`, `hexadecimal`, `hexcolor`, `e164`, `ascii`, `jwt` | `pattern`; a schema holds one, so the first rule wins |
-| `required_with`, `required_with_all`, `required_without`, `required_without_all`, `required_if`, `required_unless` | `if`/`then` entries under `allOf`, in 3.1+ documents only. As in the validator, a field counts as present when it holds a value: a non-empty string, a non-zero number, `true`, or a non-null pointer, slice or map. A rule that compares a field with `''`, `0` or `false`, such as `required_if=Active false`, also holds when the property is missing, unless the field is a pointer |
+| `required_with`, `required_with_all`, `required_without`, `required_without_all`, `required_if`, `required_unless` | `if`/`then` entries under `allOf`, in 3.1+ documents only. As in the validator, a field counts as present when it holds a value: a non-empty string, a non-zero number, `true`, or a non-null pointer, slice or map. A missing property counts as what its field is left with: the binder's default or else the zero value, so `required_if=Active false` also holds without `active`. A pointer without a default is left `nil`, which equals neither `0` nor `false` |
 
 The tag's structure is followed: rules after `dive` apply to the elements, rules
 between `keys` and `endkeys` are skipped, and after `omitempty` the rules an

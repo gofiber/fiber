@@ -253,6 +253,7 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 		example    any
 		schema     map[string]any
 		goType     reflect.Type
+		fallback   any // the default of the binder, nil for none
 		goName     string
 		conditions []conditionalRule
 		hasExample bool
@@ -278,7 +279,7 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 	}
 
 	goNames := make(map[string]string)
-	goTypes := make(map[string]reflect.Type) // by property, for the validator's notion of an empty value
+	ruleFields := make(map[string]conditionalField) // by property
 	var conditions []fieldConditions
 
 	// describe returns the candidate for a field, and false when no schema describes the field. optional marks a field
@@ -321,6 +322,9 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 		}
 		if decoded {
 			candidate.required = reg.binderRequires(field, tagKey)
+			if value, ok := binderDefault(field, tagKey); ok {
+				candidate.fallback = value
+			}
 		} else {
 			// An encoder always writes a field that is not omitempty, so it is required.
 			candidate.required = validateRequires(field) || (!tagInfo.omit && field.Type.Kind() != reflect.Pointer && !optional)
@@ -330,7 +334,7 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 	// document adds a field to the schema under name.
 	document := func(name string, field *fieldCandidate) {
 		properties[name] = field.schema
-		goTypes[name] = field.goType
+		ruleFields[name] = conditionalField{schema: field.schema, goType: field.goType, fallback: field.fallback}
 		if _, taken := goNames[field.goName]; !taken {
 			goNames[field.goName] = name
 		}
@@ -490,7 +494,7 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 		schema[schemaKeyRequired] = required
 	}
 	if reg != nil && reg.dialect.hasJSONSchemaDialect() {
-		if entries := conditionalSchemas(conditions, goNames, goTypes, properties); len(entries) > 0 {
+		if entries := conditionalSchemas(conditions, goNames, ruleFields); len(entries) > 0 {
 			schema[schemaKeyAllOf] = entries
 		}
 	}
@@ -1165,6 +1169,14 @@ type fieldConditions struct {
 	rules    []conditionalRule
 }
 
+// conditionalField is a property as the conditional rules see it. Its Go type decides what the validator counts as a
+// value and how it compares the field with one.
+type conditionalField struct {
+	schema   map[string]any
+	goType   reflect.Type
+	fallback any // what the binder gives the field when the property is missing, nil for its zero value
+}
+
 // conditionalRules reads the required_with, required_with_all, required_without, required_without_all, required_if
 // and required_unless rules of a field's validate tag; the rules after "dive" belong to its elements.
 func conditionalRules(field *reflect.StructField) []conditionalRule {
@@ -1187,13 +1199,12 @@ func conditionalRules(field *reflect.StructField) []conditionalRule {
 }
 
 // conditionalSchemas turns the conditional rules into allOf entries (JSON Schema 2020-12, so 3.1+): a rule whose
-// fields are not properties of the object is left out. goTypes holds the Go type of each property, which decides
-// what the validator counts as an empty value.
-func conditionalSchemas(conditions []fieldConditions, goNames map[string]string, goTypes map[string]reflect.Type, properties map[string]any) []any {
+// fields are not properties of the object is left out.
+func conditionalSchemas(conditions []fieldConditions, goNames map[string]string, fields map[string]conditionalField) []any {
 	var out []any
 	for i := range conditions {
 		for _, rule := range conditions[i].rules {
-			if entry := conditionalSchema(conditions[i].property, rule, goNames, goTypes, properties); entry != nil {
+			if entry := conditionalSchema(conditions[i].property, rule, goNames, fields); entry != nil {
 				out = append(out, entry)
 			}
 		}
@@ -1201,10 +1212,10 @@ func conditionalSchemas(conditions []fieldConditions, goNames map[string]string,
 	return out
 }
 
-func conditionalSchema(property string, rule conditionalRule, goNames map[string]string, goTypes map[string]reflect.Type, properties map[string]any) map[string]any {
-	// The validator's rules test whether a field holds a value, not whether its property was sent: "" or 0 is
-	// as absent as a missing property.
-	present := func(name string) map[string]any { return filled(name, goTypes[name]) }
+func conditionalSchema(property string, rule conditionalRule, goNames map[string]string, fields map[string]conditionalField) map[string]any {
+	// The validator's rules test what a field holds, not whether its property was sent: "" or 0 is as absent as a
+	// missing property, and a default of the binder as present as a value that was sent.
+	present := func(name string) map[string]any { return filled(name, fields[name]) }
 	absent := func(name string) map[string]any { return map[string]any{schemaKeyNot: present(name)} }
 	then := present(property)
 	when := func(condition map[string]any) map[string]any {
@@ -1225,7 +1236,7 @@ func conditionalSchema(property string, rule conditionalRule, goNames map[string
 				return nil
 			}
 			i++
-			value, representable := constantFor(properties[name], rule.args[i])
+			value, representable := constantFor(fields[name].schema, rule.args[i])
 			if !representable {
 				return nil // NaN or an infinity, which JSON cannot hold
 			}
@@ -1255,13 +1266,13 @@ func conditionalSchema(property string, rule conditionalRule, goNames map[string
 		return list
 	}
 	equals := func(i int) any {
-		if isZeroValue(goTypes[names[i]], values[i]) {
-			return absent(names[i])
-		}
-		return map[string]any{
-			schemaKeyRequired:   []any{names[i]},
+		condition := map[string]any{
 			schemaKeyProperties: map[string]any{names[i]: map[string]any{schemaKeyConst: values[i]}},
 		}
+		if !missingEquals(fields[names[i]], rule.args[2*i+1]) {
+			condition[schemaKeyRequired] = []any{names[i]}
+		}
+		return condition
 	}
 
 	switch rule.name {
@@ -1282,46 +1293,57 @@ func conditionalSchema(property string, rule conditionalRule, goNames map[string
 	}
 }
 
-// filled is the condition that property name holds what the validator counts as a value for a field of Go type
-// t: a non-zero number, a non-empty string or true, and for a pointer, interface, slice or map anything but null,
-// since the validator only checks those for nil (an empty JSON array or object decodes to a non-nil one). A
-// struct, an array or an unknown type is only required to be present.
-func filled(name string, t reflect.Type) map[string]any {
-	condition := map[string]any{schemaKeyRequired: []any{name}}
-	if value := nonEmptyValue(t); value != nil {
+// filled is the condition that property name holds what the validator counts as a value for its field: a non-zero
+// number, a non-empty string or true, and for a pointer, interface, slice or map anything but null, since the
+// validator only checks those for nil (an empty JSON array or object decodes to a non-nil one). A struct, an array
+// or an unknown type is only required to be present. A property with a default that is such a value can be missing.
+func filled(name string, field conditionalField) map[string]any {
+	condition := map[string]any{}
+	if value := nonEmptyValue(field); value != nil {
 		condition[schemaKeyProperties] = map[string]any{name: value}
+	}
+	if !defaultMeetsRequired(field.goType, field.fallback) {
+		condition[schemaKeyRequired] = []any{name}
 	}
 	return condition
 }
 
-func nonEmptyValue(t reflect.Type) map[string]any {
-	if t == nil {
+func nonEmptyValue(field conditionalField) map[string]any {
+	if field.goType == nil {
 		return nil
 	}
-	switch t.Kind() {
+	var zero, yes any = 0, true
+	if scalarType(field.schema[schemaKeyType]) == schemaTypeString {
+		zero, yes = "0", "true" // json:",string"
+	}
+	switch field.goType.Kind() {
 	case reflect.Pointer, reflect.Interface, reflect.Slice, reflect.Map:
 		return map[string]any{schemaKeyNot: map[string]any{schemaKeyType: schemaTypeNull}}
 	case reflect.String:
 		return map[string]any{"minLength": 1}
 	case reflect.Bool:
-		return map[string]any{schemaKeyConst: true}
+		return map[string]any{schemaKeyConst: yes}
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
 		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
 		reflect.Float32, reflect.Float64:
-		return map[string]any{schemaKeyNot: map[string]any{schemaKeyConst: 0}}
+		return map[string]any{schemaKeyNot: map[string]any{schemaKeyConst: zero}}
 	default:
 		return nil
 	}
 }
 
-// isZeroValue reports whether value, the constant of a rule, is what the validator finds in a field of Go type t whose
-// property was not sent. A pointer, interface, slice or map is nil then, which equals no constant.
-func isZeroValue(t reflect.Type, value any) bool {
-	switch t.Kind() {
-	case reflect.Pointer, reflect.Interface, reflect.Slice, reflect.Map, reflect.Array, reflect.Struct:
+// missingEquals reports whether a field whose property is missing equals text, a value of required_if or
+// required_unless. The validator reads text by the kind of the field, whatever the schema says: "0" is no zero value
+// for a json.Number. A pointer without a default is nil then, and equals neither 0 nor "".
+func missingEquals(field conditionalField, text string) bool {
+	value, ok := scalarDefault(text, indirectType(field.goType))
+	switch {
+	case !ok:
 		return false
+	case field.fallback != nil:
+		return value == field.fallback
 	default:
-		return slices.Contains([]any{"", false, int64(0), float64(0)}, value)
+		return field.goType.Kind() != reflect.Pointer && reflect.ValueOf(value).IsZero()
 	}
 }
 
