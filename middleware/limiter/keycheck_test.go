@@ -250,6 +250,7 @@ func Test_Limiter_DefaultKey_Network(t *testing.T) {
 		{name: "another IPv6 /64", first: "2001:db8:1:2::1", second: "2001:db8:1:3::1", want: other},
 		{name: "an IPv4-mapped spelling", first: "203.0.113.7", second: "::ffff:203.0.113.7", want: same},
 		{name: "another IPv4-mapped address", first: "::ffff:203.0.113.7", second: "::ffff:203.0.113.8", want: other},
+		{name: "an IPv4 address behind NAT64", first: "64:ff9b::203.0.113.7", second: "203.0.113.7", want: same},
 		{name: "another IPv4 address behind NAT64", first: "64:ff9b::203.0.113.7", second: "64:ff9b::203.0.113.8", want: other},
 		{name: "a chain", raw: true, first: "2001:db8:1:2::1, 192.0.2.1", second: "2001:db8:1:2::1, 192.0.2.1", want: same},
 		{name: "another chain", raw: true, first: "2001:db8:1:2::1, 192.0.2.1", second: "2001:db8:1:2::2, 192.0.2.1", want: other},
@@ -286,7 +287,7 @@ func Test_Limiter_DefaultKey_NetworkOfPeer(t *testing.T) {
 	for _, strategy := range lifecycleStrategies {
 		t.Run(strategy.name, func(t *testing.T) {
 			t.Parallel()
-			require.Equal(t, limit, admitted(New(Config{Max: limit, LimiterMiddleware: strategy.handler})))
+			require.Equal(t, limit, admitted(New(limiterTestStrategy(t, strategy.handler, &Config{Max: limit}))))
 		})
 	}
 	t.Run("an app that builds on the default key", func(t *testing.T) {
