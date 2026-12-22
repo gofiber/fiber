@@ -10,8 +10,11 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/binder"
 	"github.com/gofiber/fiber/v3/internal/bodystream"
 	"github.com/gofiber/fiber/v3/middleware/sse"
 	"github.com/gofiber/utils/v2"
@@ -570,15 +573,30 @@ type typedBinding struct {
 	// type that decodes itself, or one a cycle kept from being rebuilt. Those fields are cleared after decoding.
 	paramOnly paramOnlyTypes
 	root      reflect.Type // the request type, when it decodes its own JSON (json.Unmarshaler); nil otherwise
-	locations []locationView
+	locations []*locationView
 	strict    bool // the JSON body rejects unknown fields
 }
 
 type locationView struct {
 	view     *sourceView
-	params   map[string]fieldID // of a path view: the field the binder fills from each parameter, see boundFields
+	marks    func() reflect.Type       // of a path view: its markedView, made for the first request, once converters are set
+	filled   atomic.Pointer[pathFills] // of a path view: what pathFields found last, nearly always for the one route
 	location ParamLocation
 }
+
+// pathFills are the fields of a path view, by index, that the binder fills on a route with params.
+type pathFills struct {
+	params []string
+	fields []int
+}
+
+// pathMark is the type of the fields of a markedView, and what the binder writes to those it fills. It is a type of its
+// own so that no converter for strings (see binder.SetParserDecoder) applies.
+type pathMark string
+
+const pathFilled pathMark = "path"
+
+var pathMarkType = reflect.TypeFor[pathMark]()
 
 func newTypedBinding(t reflect.Type, method string) *typedBinding {
 	binding := &typedBinding{}
@@ -588,9 +606,9 @@ func newTypedBinding(t reflect.Type, method string) *typedBinding {
 	}
 	for _, location := range typedLocations {
 		if view := newLocationView(t, location); view != nil {
-			source := locationView{location: location, view: view}
+			source := &locationView{location: location, view: view}
 			if location == ParamInPath {
-				source.params = boundFields(view.typ, modelTagByLocation[ParamInPath])
+				source.marks = sync.OnceValue(func() reflect.Type { return markedView(view.typ) })
 			}
 			binding.locations = append(binding.locations, source)
 		}
@@ -632,12 +650,11 @@ func newLocationView(t reflect.Type, location ParamLocation) *sourceView {
 		name, _, _ := utils.CutByte(value, ',')
 		return value != "" && name != "-"
 	}
-	return newSourceView(t, descend, taggedFor, goFieldName)
-}
-
-// goFieldName names a field by its Go name, as the parameter binders match it.
-func goFieldName(field *reflect.StructField) (name string, tagged bool) { //nolint:nonamedreturns // the name and whether a tag gave it read better named
-	return field.Name, false
+	// The binder tells fields apart by their keys, so two of one Go name are both kept. Two of one key are as well,
+	// unless they share the Go name too: the binder fills the first.
+	return newSourceView(t, descend, taggedFor, func(field *reflect.StructField) (string, bool) {
+		return bindKey(field, tag) + "\x00" + field.Name, false
+	})
 }
 
 // jsonFieldName names a field as encoding/json does: by the name of its json tag, else by its Go name. A field
@@ -713,8 +730,7 @@ func (b *typedBinding) bind(c fiber.Ctx, req any) (fieldSources, error) {
 		b.paramOnly.clearIn(view.Elem())
 		b.body.copyInto(dst, view.Elem(), sources, locationBody)
 	}
-	for i := range b.locations {
-		source := &b.locations[i]
+	for _, source := range b.locations {
 		view := reflect.New(source.view.typ)
 		var err error
 		switch source.location {
@@ -732,7 +748,9 @@ func (b *typedBinding) bind(c fiber.Ctx, req any) (fieldSources, error) {
 			return nil, typedBadRequest(err)
 		}
 		if source.location == ParamInPath {
-			source.copyParams(dst, view.Elem(), sources, c.Route().Params)
+			if err := source.copyParams(dst, view.Elem(), sources, c.Route().Params); err != nil {
+				return nil, err
+			}
 		}
 		source.view.copyInto(dst, view.Elem(), sources, string(source.location))
 	}
@@ -742,18 +760,54 @@ func (b *typedBinding) bind(c fiber.Ctx, req any) (fieldSources, error) {
 // copyParams copies the fields that the binder filled from params, the parameters of the route, into dst, over what the
 // body set: a handler before the typed one may have checked the parameter with c.Params, and the request must hold the
 // value it checked. That goes for a zero value too, and recording its source keeps the later sources from filling it.
-func (l *locationView) copyParams(dst, view reflect.Value, sources fieldSources, params []string) {
-	for _, param := range params {
-		field, ok := l.params[utilsstrings.ToLower(param)]
-		if !ok {
-			continue
-		}
-		path := l.view.paths[field.index]
+func (l *locationView) copyParams(dst, view reflect.Value, sources fieldSources, params []string) error {
+	fields, err := l.pathFields(params)
+	if err != nil {
+		return err
+	}
+	for _, i := range fields {
+		path := l.view.paths[i]
 		if target, ok := settableField(dst, path); ok {
-			target.Set(view.Field(field.index))
+			target.Set(view.Field(i))
 			sources[fieldPathKey(path)] = string(ParamInPath)
 		}
 	}
+	return nil
+}
+
+// pathFields returns the fields that the binder fills from params. It has the binder say so, which alone knows the
+// field of a parameter that several fields name, or that names a field of a type it does not decode.
+func (l *locationView) pathFields(params []string) ([]int, error) {
+	if last := l.filled.Load(); last != nil && slices.Equal(last.params, params) {
+		return last.fields, nil
+	}
+	marks := reflect.New(l.marks())
+	filled := func(string, ...string) string { return string(pathFilled) }
+	if err := new(binder.URIBinding).Bind(params, filled, marks.Interface()); err != nil {
+		return nil, fmt.Errorf("openapi: find the fields of the path parameters: %w", err)
+	}
+	var fields []int
+	for i := range l.view.paths {
+		if mark, ok := reflect.TypeAssert[pathMark](marks.Elem().Field(i)); ok && mark == pathFilled {
+			fields = append(fields, i)
+		}
+	}
+	l.filled.Store(&pathFills{params: params, fields: fields})
+	return fields, nil
+}
+
+// markedView returns view, the type of a path view, with a pathMark in place of each field that the binder can fill. It
+// can when it reports a required field of that type as missing, as it does not know of any other.
+func markedView(view reflect.Type) reflect.Type {
+	fields := make([]reflect.StructField, view.NumField())
+	for i := range fields {
+		fields[i] = view.Field(i)
+		probe := reflect.StructOf([]reflect.StructField{{Name: "F", Type: fields[i].Type, Tag: `uri:"f,required"`}})
+		if new(binder.URIBinding).Bind(nil, nil, reflect.New(probe).Interface()) != nil {
+			fields[i].Type = pathMarkType
+		}
+	}
+	return reflect.StructOf(fields)
 }
 
 // sourceView is a struct type that holds only the fields one source binds, with the fields of embedded structs
@@ -866,7 +920,7 @@ func newSourceView(t reflect.Type, descend, keep func(*reflect.StructField) bool
 					break
 				}
 			}
-			viewField.Tag = namedBodyTags(field.Tag, field.Name)
+			viewField.Tag = namedTags(field.Tag, field.Name)
 		}
 		used[viewField.Name] = true
 		fields = append(fields, viewField)
@@ -879,10 +933,10 @@ func newSourceView(t reflect.Type, descend, keep func(*reflect.StructField) bool
 	return view
 }
 
-// namedBodyTags returns tag with name written into its json, form and xml keys where they give none, so a field
-// renamed in a view is still decoded by the name it had. The tag is parsed into its entries, as reflect reads it,
+// namedTags returns tag with name written into its keys for the decoders where they give none, so a field renamed in a
+// view is still decoded by the name it had. The tag is parsed into its entries, as reflect reads it,
 // and written back, so an entry spelled with escapes ("\x2comitempty") is found by its value.
-func namedBodyTags(tag reflect.StructTag, name string) reflect.StructTag {
+func namedTags(tag reflect.StructTag, name string) reflect.StructTag {
 	type entry struct{ key, value string }
 	var entries []entry
 	for rest := string(tag); ; {
@@ -902,7 +956,11 @@ func namedBodyTags(tag reflect.StructTag, name string) reflect.StructTag {
 		entries = append(entries, entry{key: rest[:colon], value: value})
 		rest = rest[colon+1+len(quoted):]
 	}
-	for _, key := range [...]string{tagJSON, tagForm, tagXML} {
+	keys := []string{tagJSON, tagForm, tagXML}
+	for _, location := range typedLocations {
+		keys = append(keys, modelTagByLocation[location])
+	}
+	for _, key := range keys {
 		i := slices.IndexFunc(entries, func(e entry) bool { return e.key == key })
 		if i < 0 {
 			entries = append(entries, entry{key: key, value: name})
