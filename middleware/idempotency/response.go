@@ -1,8 +1,12 @@
 package idempotency
 
 import (
+	"errors"
+
 	"github.com/tinylib/msgp/msgp"
 )
+
+var errTrailingBytes = errors.New("bytes after the end of the response")
 
 // response is a struct that represents the response of a request.
 // generation tool `go install github.com/tinylib/msgp@latest`
@@ -26,10 +30,15 @@ type response struct {
 
 // decode reads a stored entry. UnmarshalMsg allocates for as many headers as the entry says it has before it reads
 // them, so msgp.Skip walks the entry first: it allocates nothing and fails if the entry ends before the last of them.
+// On a 32-bit build, the count of a map can wrap around in msgp.Skip, which then stops early and leaves bytes behind.
 func (r *response) decode(entry []byte) error {
-	if _, err := msgp.Skip(entry); err != nil {
+	rest, err := msgp.Skip(entry)
+	if err != nil {
 		return err //nolint:wrapcheck // the caller wraps it, as it does the error of UnmarshalMsg
 	}
-	_, err := r.UnmarshalMsg(entry)
+	if len(rest) != 0 {
+		return errTrailingBytes
+	}
+	_, err = r.UnmarshalMsg(entry)
 	return err
 }

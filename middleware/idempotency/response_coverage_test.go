@@ -3,6 +3,7 @@ package idempotency
 import (
 	"bytes"
 	"errors"
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -143,6 +144,25 @@ func Test_response_decode_FalseCounts(t *testing.T) {
 		require.Zero(t, testing.AllocsPerRun(10, func() { err = out.decode(entry) }), name)
 		require.ErrorIs(t, err, msgp.ErrShortBytes, name)
 	}
+}
+
+// Test_response_decode_WrappedCount pins that a header count of 1<<31 or more is refused on a 32-bit build too, where
+// msgp.Skip wraps twice that count around and takes the entry to end early, before the false count of "Y".
+func Test_response_decode_WrappedCount(t *testing.T) {
+	t.Parallel()
+	entry := msgp.AppendMapHeader(msgp.AppendString(msgp.AppendMapHeader(nil, 1), "hs"), 1<<31+1)
+	entry = msgp.AppendArrayHeader(msgp.AppendString(entry, "X"), 0)
+	entry = msgp.AppendArrayHeader(msgp.AppendString(entry, "Y"), math.MaxUint32)
+	require.Error(t, new(response).decode(entry))
+}
+
+func Test_response_decode_TrailingBytes(t *testing.T) {
+	t.Parallel()
+	v := populatedResponse()
+	entry, err := v.MarshalMsg(nil)
+	require.NoError(t, err)
+	require.NoError(t, new(response).decode(entry))
+	require.ErrorIs(t, new(response).decode(append(entry, 0)), errTrailingBytes)
 }
 
 // Test_response_EncodeMsg_WriterErrors drives the error-return branches of
