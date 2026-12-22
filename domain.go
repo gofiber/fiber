@@ -47,7 +47,7 @@ type domainCheckResult struct {
 }
 
 // CtxCopyOmits leaves the result out of a copy of the request, for its params point into the request's memory.
-func (*domainCheckResult) CtxCopyOmits() {}
+func (*domainCheckResult) CtxCopyOmits() bool { return true }
 
 // domainMatcher holds the parsed domain pattern for matching against request hostnames.
 type domainMatcher struct {

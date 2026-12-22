@@ -583,7 +583,7 @@ func Test_CopyCtx_RewrittenTarget(t *testing.T) {
 // requestLocal is a Local that is of use to its request alone.
 type requestLocal struct{}
 
-func (requestLocal) CtxCopyOmits() {}
+func (requestLocal) CtxCopyOmits() bool { return true }
 
 // Test_CopyCtx_RequestLocal leaves a Local that is its request's alone out of a copy, and keeps the others.
 func Test_CopyCtx_RequestLocal(t *testing.T) {
@@ -603,4 +603,21 @@ func Test_CtxCopy_ReleaseTwice(t *testing.T) {
 	k.header.SetMethod(MethodPost)
 	k.Release()
 	require.Equal(t, MethodPost, string(k.header.Method()), "the copy was given back")
+}
+
+// Test_CopyCtx_Domain_NoParams copies a request a domain without params served, whose Local of them is a nil pointer.
+func Test_CopyCtx_Domain_NoParams(t *testing.T) {
+	t.Parallel()
+	app := New()
+	copies := make(chan *CtxCopy, 1)
+	app.Domain("api.example.com").Get("/", func(c Ctx) error {
+		copies <- CopyCtx(c)
+		return c.SendStatus(StatusOK)
+	})
+	apptest.Expect(t, app, apptest.Req(MethodGet, "/", apptest.WithHost("api.example.com")), StatusOK)
+	k := apptest.Recv(t, copies, time.Second, "the handler made no copy")
+	defer k.Release()
+	c, done := k.Ctx()
+	defer done()
+	require.Empty(t, DomainParam(c, "tenant"))
 }

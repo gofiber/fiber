@@ -11,16 +11,16 @@ type Conn interface {
 	CtxCopyConn()
 }
 
-// RequestLocal is implemented by a Local that is of use to its request alone, such as one its Close returns to a pool:
-// a copy of the request leaves it out.
+// RequestLocal is implemented by a Local that may be of use to its request alone, as one its Close returns to a pool is.
 type RequestLocal interface {
-	CtxCopyOmits()
+	// CtxCopyOmits reports whether a copy of the request leaves the Local out.
+	CtxCopyOmits() bool
 }
 
 // Omits reports whether a copy of a request leaves out value, one of its Locals.
 func Omits(value any) bool {
-	_, ok := value.(RequestLocal)
-	return ok
+	local, ok := value.(RequestLocal)
+	return ok && local.CtxCopyOmits()
 }
 
 // Is reports whether fctx belongs to a Ctx built of a fiber.CtxCopy.
