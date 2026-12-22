@@ -69,6 +69,18 @@ func Test_Copies_Size(t *testing.T) {
 	require.Equal(t, empty, kept.size)
 }
 
+// While a file is compressed, every other entry may be asked for. The copy is then the one to go if there is no room.
+func Test_Copies_LimitForOldestEntry(t *testing.T) {
+	t.Parallel()
+	const size = 1000
+	kept := newCopies(2*entryCost + size)
+	oldest := kept.entry(key{path: "/a"})
+	kept.entry(key{path: "/b"})
+	kept.keep(oldest, &version{content: content{body: make([]byte, size)}})
+	require.LessOrEqual(t, kept.size, kept.limit)
+	require.Len(t, oldest.version.Load().body, size, "for the requests that wait for it")
+}
+
 // The key holds a copy of the path it is given, which lies in a buffer that the next request writes to.
 func Test_Copies_KeyOwnsPath(t *testing.T) {
 	t.Parallel()

@@ -124,14 +124,15 @@ func (c *copies) keep(e *entry, v *version) {
 	}
 }
 
-// count accounts for e with a copy of the given length and drops what no longer fits beside it.
+// count accounts for e with a copy of the given length and drops entries until the rest fits. One of them can be e, if
+// all others were asked for while its file was read.
 func (c *copies) count(e *entry, length int) {
 	cost := entryCost + len(e.key.path) + length
 	c.size += cost - e.cost
 	e.cost = cost
 	for c.size > c.limit {
 		last, ok := c.order.Back().Value.(*entry)
-		if !ok || last == e {
+		if !ok {
 			return
 		}
 		c.order.Remove(last.element)
