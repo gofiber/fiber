@@ -806,8 +806,12 @@ func (c *Client) SetStreamResponseBody(enable bool) *Client {
 
 // SetStreamResponseBodyIf limits SetStreamResponseBody(true) to the responses fn
 // returns true for, such as event streams or large files. The others are read
-// into memory, within MaxResponseBodySize, as if streaming were disabled. A nil fn
-// removes the limit, and fn is not called while streaming is disabled.
+// into memory, within MaxResponseBodySize. A nil fn removes the limit, and fn is
+// not called while streaming is disabled.
+//
+// A canceled context ends the call but does not close the connection of a client
+// that streams, not even for a response fn has buffered. Use a timeout or deadline
+// to bound such requests.
 //
 // fn is called with the header of each response that can have a body, a redirect the
 // request follows included, before that body is read. ContentLength is -1 for a

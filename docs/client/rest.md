@@ -553,7 +553,7 @@ func (c *Client) MaxResponseBodySize() int
 
 ### SetStreamResponseBodyIf
 
-Limits `SetStreamResponseBody(true)` to the responses `fn` returns `true` for. The others are read into memory within [MaxResponseBodySize](#setmaxresponsebodysize), as if streaming were disabled. A `nil` function removes the limit, and `fn` is not called while streaming is disabled.
+Limits `SetStreamResponseBody(true)` to the responses `fn` returns `true` for. The others are read into memory within [MaxResponseBodySize](#setmaxresponsebodysize). A `nil` function removes the limit, and `fn` is not called while streaming is disabled.
 
 `fn` is called with the header of each response that can have a body, a redirect the request follows included, before that body is read. `ContentLength()` is `-1` for a chunked body and `-2` for one that ends with the connection. The header is only valid until `fn` returns, and `fn` must be safe for concurrent use. It decides for requests sent through `Request` and the client's `Get`, `Post` and similar methods; `Do`, `DoTimeout`, `DoDeadline` and `DoRedirects` go by the `StreamBodyIf` of the `fasthttp.Response` you pass them.
 
