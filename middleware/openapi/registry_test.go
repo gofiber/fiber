@@ -1317,6 +1317,12 @@ type refsRequest struct {
 	pageRef
 }
 
+// hiddenFieldRequest promotes a field behind one of its own with the same names, but of a type that the binder skips.
+type hiddenFieldRequest struct {
+	ID func() `uri:"org" json:"-"`
+	orgRef
+}
+
 // A handler that runs before a typed route checks the parameter with c.Params, so the request must hold the same value.
 func Test_OpenAPI_TypedTakesAPathParameterFromThePathOnly(t *testing.T) {
 	t.Parallel()
@@ -1354,6 +1360,9 @@ func Test_OpenAPI_TypedTakesAPathParameterFromThePathOnly(t *testing.T) {
 	Typed(app, fiber.MethodPost, "/orgs/:org/:page", func(_ fiber.Ctx, req *refsRequest) (*strictEcho, error) {
 		return &strictEcho{ID: req.orgRef.ID, Page: req.pageRef.ID}, nil
 	})
+	Typed(app, fiber.MethodPost, "/hidden/:org", func(_ fiber.Ctx, req *hiddenFieldRequest) (*strictEcho, error) {
+		return &strictEcho{ID: req.orgRef.ID}, nil
+	})
 
 	for _, tc := range []struct {
 		name, target, body, header, cookie string
@@ -1376,6 +1385,7 @@ func Test_OpenAPI_TypedTakesAPathParameterFromThePathOnly(t *testing.T) {
 		{name: "only a field the binder skips", target: "/untyped/1", body: `{"id":2}`, want: strictEcho{ID: 2}},
 		{name: "a default for the path", target: "/default/1", body: `{"name":"ann"}`, want: strictEcho{Name: "ann"}},
 		{name: "two fields of one Go name", target: "/orgs/1/0", body: `{"org":8,"page":9}`, want: strictEcho{ID: 1}},
+		{name: "behind a field the binder skips", target: "/hidden/1", body: `{"org":8}`, want: strictEcho{ID: 1}},
 		// A route without the parameter still takes the field from the other sources, the body first.
 		{name: "no parameter", target: "/users?id=3", body: `{"id":2}`, want: strictEcho{ID: 2}},
 		{name: "no parameter and no value in the body", target: "/users?id=3", body: `{}`, want: strictEcho{ID: 3}},

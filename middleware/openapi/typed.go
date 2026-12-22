@@ -651,9 +651,9 @@ func newLocationView(t reflect.Type, location ParamLocation) *sourceView {
 		return value != "" && name != "-"
 	}
 	// The binder tells fields apart by their keys, so two of one Go name are both kept. Two of one key are as well,
-	// unless they share the Go name too: the binder fills the first.
+	// unless they share the Go name and the type too: the binder fills the first of a type that it decodes.
 	return newSourceView(t, descend, taggedFor, func(field *reflect.StructField) (string, bool) {
-		return bindKey(field, tag) + "\x00" + field.Name, false
+		return bindKey(field, tag) + "\x00" + field.Name + "\x00" + field.Type.String(), false
 	})
 }
 
