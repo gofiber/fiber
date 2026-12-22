@@ -300,3 +300,30 @@ func Test_Aliased_CoversEveryASCIICaseMapping(t *testing.T) {
 		}
 	}
 }
+
+func Test_CompressedCopy(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{
+		"/a.css.fiber.gz", "/a.css.fiber.br", "/a.css.fiber.zst", "/a.css.fasthttp.gz", "/a.css.fasthttp.br", "/a.css.fasthttp.zst",
+		// the names a file system may open the same file for: another case, and on Windows a trailing dot or space
+		"/A.CSS.FIBER.GZ", "/a.css.Fiber.Zst", "/a.css.fiber.gz.", "/a.css.fiber.gz ", "/a.css.fiber.gz. .",
+		// a slash after it, and nothing but the suffix
+		"/dir/a.css.fiber.gz/", "a.css.fiber.br", ".fiber.gz", "/.fiber.gz",
+	} {
+		require.True(t, CompressedCopy([]byte(name)), "name=%q", name)
+	}
+	for _, name := range []string{
+		"", "/", "/ ", "...", "/a.css", "/a.css.gz", "/a.css.br", "/a.css.zst", "/fiber.gz", "/a.css.fiber", "/a.css.fiber.gz.txt",
+		"/a.css.fiber.gz/b.css", "/a.fiberXgz", "/a.css.fiber.z", "/a.css.FIBER.GZX",
+	} {
+		require.False(t, CompressedCopy([]byte(name)), "name=%q", name)
+	}
+}
+
+func Test_CompressedCopy_CoversEverySuffix(t *testing.T) {
+	t.Parallel()
+	require.Len(t, CopySuffixes, 6)
+	for _, suffix := range CopySuffixes {
+		require.True(t, CompressedCopy([]byte("/a.css"+suffix)), suffix)
+	}
+}

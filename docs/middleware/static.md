@@ -141,11 +141,23 @@ app.Get("/assets*", static.New("./dist", static.Config{
 }))
 ```
 
-With `Compress`, a file that has a compressed copy next to it under the suffix of the requested encoding, such as `app.js.gz` for `app.js`, is served from that copy instead of being compressed again. Only a missing copy is compressed and written next to the file. Every `200`, `206` and `304` for a file then carries `Vary: Accept-Encoding`, whether this client got the file compressed, as stored, or a part of it, which `ByteRange` cuts from the stored file ([RFC 9110 §15.3.7](https://www.rfc-editor.org/rfc/rfc9110#section-15.3.7)), so a cache keeps the answers apart.
+With `Compress`, a file that has a compressed copy next to it under the suffix of the requested encoding, such as `app.js.gz` for `app.js`, is served from that copy. Any other file is compressed when a client first asks for it, and the result is kept in memory: the server writes nothing next to your files. Every `200`, `206` and `304` for a file then carries `Vary: Accept-Encoding`, whether this client got the file compressed, as stored, or a part of it, which `ByteRange` cuts from the stored file ([RFC 9110 §15.3.7](https://www.rfc-editor.org/rfc/rfc9110#section-15.3.7)), so a cache keeps the answers apart.
 
-- The suffixes are set on the app with `CompressedFileSuffixes`, not on the middleware. Only the `gzip`, `br` and `zstd` keys are allowed; entries you leave out or set to `""` fall back to Fiber's defaults (`.fiber.gz`, `.fiber.br`, `.fiber.zst`). Any other key, a suffix that is only whitespace or contains a path separator or `..`, or two suffixes that are equal case-insensitively make `fiber.New` panic.
-- A copy whose original was modified a second or more after it counts as stale and is overwritten with a new one, so compress the files after the build writes them.
+- The suffixes are set on the app with `CompressedFileSuffixes`, not on the middleware. Only the `gzip`, `br` and `zstd` keys are allowed; entries you leave out or set to `""` get Fiber's defaults (`.fiber.gz`, `.fiber.br`, `.fiber.zst`), under which no copy is looked for. Any other key, a suffix that is only whitespace or contains a path separator or `..`, or two suffixes that are equal case-insensitively make `fiber.New` panic.
+- A copy whose original was modified a second or more after it counts as stale and is not used, so compress the files after the build writes them.
+- What is kept in memory takes at most 64 MiB for the whole process, `SendFile` included. Past that, the copy that was not asked for the longest makes room, and its file is compressed again for the next client that asks. A file larger than 8 MiB, or one that compression hardly makes smaller, such as an image, goes out as it is stored; a copy next to it is sent whatever its size.
 - Without `Compress`, the original is served and the copies are not used.
+
+:::caution Delete the copies that earlier versions wrote
+Earlier versions wrote the compressed copy of a file next to it. It stayed there when the file was deleted, under a name that a route guarding the file does not cover. A name that ends in `.fiber.gz`, `.fiber.br`, `.fiber.zst`, `.fasthttp.gz`, `.fasthttp.br` or `.fasthttp.zst` is now handled like a missing file, but another server for the same directory would still send it, so delete those files:
+
+```sh
+find ./public -type f \( -name '*.fiber.gz' -o -name '*.fiber.br' -o -name '*.fiber.zst' \
+  -o -name '*.fasthttp.gz' -o -name '*.fasthttp.br' -o -name '*.fasthttp.zst' \) -delete
+```
+
+With suffixes of your own in `CompressedFileSuffixes`, the copies were written under those, where nothing tells them from the ones your build made. Delete them all and run the build again.
+:::
 
 <details>
 <summary>Test</summary>
@@ -233,7 +245,7 @@ The file server opens the name the router matched, so it is only as strict as th
 |:-----------|:------------------------|:---------------------------------------------------------------------------------------------------------------------------|:-----------------------|
 | Next       | `func(fiber.Ctx) bool` | Next defines a function to skip this middleware when it returns true.                                                                              | `nil`                  |
 | FS       | `fs.FS` | FS is the file system to serve the static files from.<br /><br />You can use interfaces compatible with fs.FS like embed.FS, os.DirFS etc. With `FS` set, the `root` argument of `New` names a directory inside it, and `""` serves its root.                                                 | `nil`                  |
-| Compress       | `bool` | When set to true, the server tries minimizing CPU usage by caching compressed files. The middleware will compress the response using `gzip`, `brotli`, or `zstd` compression depending on the [Accept-Encoding](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Accept-Encoding) header. <br /><br />This works differently than the github.com/gofiber/fiber/v3/middleware/compress middleware.                                                                              | `false`                  |
+| Compress       | `bool` | When set to true, the server tries minimizing CPU usage by caching compressed files in memory. The middleware will compress the response using `gzip`, `brotli`, or `zstd` compression depending on the [Accept-Encoding](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Accept-Encoding) header. <br /><br />This works differently than the github.com/gofiber/fiber/v3/middleware/compress middleware.                                                                              | `false`                  |
 | ByteRange       | `bool` | When set to true, enables byte range requests. A request for several ranges, or whose `If-Range` does not match, gets the whole file. | `false`                  |
 | Browse       | `bool` | When set to true, enables directory browsing.                                                                             | `false`                  |
 | Download       | `bool` | When set to true, enables direct download.                                                                             | `false`                  |
@@ -250,7 +262,7 @@ When `Download` is enabled, the response of a served file includes a `Content-Di
 
 A directory without an index file is a miss like a missing file: the next handler runs with the response headers that earlier middleware set.
 
-A root on disk must be named: `New` panics on an empty root, which would be the filesystem root, so an unset variable cannot expose every file the process can read; use `"."` for the working directory. With `FS`, an empty root is the root of that file system. A root on disk is confined: a relative symbolic link that stays inside it is followed, while one that leaves it, and an absolute link even when it points inside, is handled like a missing file. Set `AllowSymlinksOutsideRoot` when such links are intended, for example a shared asset directory or a build tool that writes absolute links. With `Compress`, the compressed copy of a file reached through a linked directory is written into that directory. A file root, and a root given through `FS`, are not confined this way.
+A root on disk must be named: `New` panics on an empty root, which would be the filesystem root, so an unset variable cannot expose every file the process can read; use `"."` for the working directory. With `FS`, an empty root is the root of that file system. A root on disk is confined: a relative symbolic link that stays inside it is followed, while one that leaves it, and an absolute link even when it points inside, is handled like a missing file. Set `AllowSymlinksOutsideRoot` when such links are intended, for example a shared asset directory or a build tool that writes absolute links. A file root, and a root given through `FS`, are not confined this way.
 
 :::info
 You can set `CacheDuration` config property to `-1` to disable caching.
