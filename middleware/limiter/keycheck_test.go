@@ -226,8 +226,9 @@ func Test_Limiter_RequireClientIP_NoPeerAddress(t *testing.T) {
 }
 
 // Test_Limiter_DefaultKey_Network pins whom the default key takes for one client: an IPv4 address however it is
-// written, and the /64 of an IPv6 address, all of which is one customer's to send from. The second request is limited
-// if it counts for the client of the first.
+// written, and the /64 of an IPv6 address, all of which is one customer's to send from. What is not an address, as the
+// chain an app without EnableIPValidation takes for one, is the key as it is. The second request is limited if it
+// counts for the client of the first.
 func Test_Limiter_DefaultKey_Network(t *testing.T) {
 	t.Parallel()
 	validated := rawProxied
@@ -240,6 +241,7 @@ func Test_Limiter_DefaultKey_Network(t *testing.T) {
 		name          string
 		first, second string
 		want          int
+		raw           bool
 	}{
 		{name: "an IPv4 address", first: "203.0.113.7", second: "203.0.113.7", want: same},
 		{name: "another IPv4 address", first: "203.0.113.7", second: "203.0.113.8", want: other},
@@ -249,10 +251,16 @@ func Test_Limiter_DefaultKey_Network(t *testing.T) {
 		{name: "an IPv4-mapped spelling", first: "203.0.113.7", second: "::ffff:203.0.113.7", want: same},
 		{name: "another IPv4-mapped address", first: "::ffff:203.0.113.7", second: "::ffff:203.0.113.8", want: other},
 		{name: "another IPv4 address behind NAT64", first: "64:ff9b::203.0.113.7", second: "64:ff9b::203.0.113.8", want: other},
+		{name: "a chain", raw: true, first: "2001:db8:1:2::1, 192.0.2.1", second: "2001:db8:1:2::1, 192.0.2.1", want: same},
+		{name: "another chain", raw: true, first: "2001:db8:1:2::1, 192.0.2.1", second: "2001:db8:1:2::2, 192.0.2.1", want: other},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			app := keyCheckApp(&validated, New(Config{Max: 1, RequireClientIP: true}))
+			appConfig := &validated
+			if tc.raw {
+				appConfig = &rawProxied
+			}
+			app := keyCheckApp(appConfig, New(Config{Max: 1, RequireClientIP: !tc.raw}))
 			apptest.Expect(t, app, forwardedFor(tc.first), fiber.StatusOK)
 			apptest.Expect(t, app, forwardedFor(tc.second), tc.want)
 		})
