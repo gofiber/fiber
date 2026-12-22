@@ -44,7 +44,7 @@ type heldKeys struct{ keys []string }
 
 // CtxCopyOmits leaves the keys out of a copy of the request (see fiber.CopyCtx): the locks are the request's, and the
 // list goes back to the pool as it ends.
-func (*heldKeys) CtxCopyOmits() {}
+func (*heldKeys) CtxCopyOmits() bool { return true }
 
 var heldKeysPool = sync.Pool{New: func() any { return new(heldKeys) }}
 

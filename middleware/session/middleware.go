@@ -117,7 +117,7 @@ var (
 
 // CtxCopyOmits leaves the middleware out of a copy of the request (see fiber.CopyCtx): it serves its request alone, and
 // goes back to the pool as that ends.
-func (*Middleware) CtxCopyOmits() {}
+func (*Middleware) CtxCopyOmits() bool { return true }
 
 // New initializes session middleware with optional configuration.
 //

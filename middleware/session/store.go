@@ -865,7 +865,7 @@ func (head *cachedID) Close() error {
 }
 
 // CtxCopyOmits leaves the IDs out of a copy of the request (see fiber.CopyCtx): they go back to the pool as it ends.
-func (*cachedID) CtxCopyOmits() {}
+func (*cachedID) CtxCopyOmits() bool { return true }
 
 // refusedBy returns the storage key of the record the request named and a store could not
 // read, as the newest entry says that is of s or names id, the session s has found: s

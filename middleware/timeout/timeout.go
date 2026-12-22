@@ -34,7 +34,7 @@ type request struct {
 
 // CtxCopyOmits leaves it out of a copy of the request (see fiber.CopyCtx): a timeout.New that runs on the copy answers
 // for the copy alone.
-func (*request) CtxCopyOmits() {}
+func (*request) CtxCopyOmits() bool { return true }
 
 // snapshot is what OnTimeout sees after the deadline, taken before the handler starts:
 // from then on the handler owns ctx and may still write any of it.
