@@ -10,8 +10,11 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/binder"
 	"github.com/gofiber/fiber/v3/internal/bodystream"
 	"github.com/gofiber/fiber/v3/middleware/sse"
 	"github.com/gofiber/utils/v2"
@@ -135,10 +138,9 @@ func WithResponseTransform[Res any](transform func(c fiber.Ctx, res *Res) error)
 // a field tagged only for a parameter is neither part of the body schema nor filled from the body. That is
 // stricter than c.Bind().All, which also matches a field by its Go name in every source. Each source is decoded
 // with only its own fields, so a key named after a field of another source is ignored, not rejected. A field tagged
-// for several sources takes the first that sets it, in the order of All: the path, the body, the query, a header, a
-// cookie. A path parameter the request carries always wins, even with a zero value, so a body cannot replace the ID
-// of the URL. A request that does not bind or validate is answered with 400, which a route that binds a body or
-// parameters documents with or without a StructValidator.
+// for the path and for another source has the path's value on a route with that parameter, so the handler gets the
+// value a middleware checked with c.Params. A request that does not bind or validate is answered with 400, which a
+// route that binds a body or parameters documents with or without a StructValidator.
 //
 // A request is bound, transformed ([RequestTransformer], then [WithRequestTransform]) and validated with the
 // app's StructValidator; the handler's response is transformed ([ResponseTransformer], then
@@ -586,14 +588,30 @@ type typedBinding struct {
 	// type that decodes itself, or one a cycle kept from being rebuilt. Those fields are cleared after decoding.
 	paramOnly paramOnlyTypes
 	root      reflect.Type // the request type, when it decodes its own JSON (json.Unmarshaler); nil otherwise
-	locations []locationView
+	locations []*locationView
 	strict    bool // the JSON body rejects unknown fields
 }
 
 type locationView struct {
 	view     *sourceView
+	marks    func() reflect.Type       // of a path view: its markedView, made for the first request, once converters are set
+	filled   atomic.Pointer[pathFills] // of a path view: what pathFields found last, nearly always for the one route
 	location ParamLocation
 }
+
+// pathFills are the fields of a path view, by index, that the binder fills on a route with params.
+type pathFills struct {
+	params []string
+	fields []int
+}
+
+// pathMark is the type of the fields of a markedView, and what the binder writes to those it fills. It is a type of its
+// own so that no converter for strings (see binder.SetParserDecoder) applies.
+type pathMark string
+
+const pathFilled pathMark = "\x00path" // which no default in a tag equals
+
+var pathMarkType = reflect.TypeFor[pathMark]()
 
 func newTypedBinding(t reflect.Type, method string) *typedBinding {
 	binding := &typedBinding{}
@@ -602,16 +620,12 @@ func newTypedBinding(t reflect.Type, method string) *typedBinding {
 		return binding
 	}
 	for _, location := range typedLocations {
-		view := newLocationView(t, location)
-		if view == nil {
-			continue
-		}
-		views := []*sourceView{view}
-		if location == ParamInPath {
-			views = view.splitSharedParams()
-		}
-		for _, view := range views {
-			binding.locations = append(binding.locations, locationView{location: location, view: view})
+		if view := newLocationView(t, location); view != nil {
+			source := &locationView{location: location, view: view}
+			if location == ParamInPath {
+				source.marks = sync.OnceValue(func() reflect.Type { return markedView(view.typ) })
+			}
+			binding.locations = append(binding.locations, source)
 		}
 	}
 	if isBodylessMethod(method) || !hasBodyFields(t) {
@@ -651,17 +665,15 @@ func newLocationView(t reflect.Type, location ParamLocation) *sourceView {
 	tag := modelTagByLocation[location]
 	descend := func(field *reflect.StructField) bool { return embedsParamStruct(field, tag) }
 	keep := func(field *reflect.StructField) bool { return taggedFor(field, tag) }
-	view := newSourceView(t, descend, keep, []viewDecoder{{tag: tag, name: func(field *reflect.StructField) viewName {
-		return viewName{name: field.Name + "\x00" + bindKey(field, tag)}
-	}}})
-	if view != nil && location == ParamInPath {
-		view.params = make([]string, len(view.paths))
-		for i := range view.params {
-			field := view.typ.Field(i)
-			view.params[i] = bindKey(&field, tag)
+	// The binder tells fields apart by their keys, so two of one Go name are both kept. Two of one key are as well,
+	// unless they share the Go name and the type too: the binder fills the first of a type that it decodes.
+	types := map[reflect.Type]int{} // a number for each, as two types can print the same name
+	return newSourceView(t, descend, keep, []viewDecoder{{tag: tag, name: func(field *reflect.StructField) viewName {
+		if _, ok := types[field.Type]; !ok {
+			types[field.Type] = len(types)
 		}
-	}
-	return view
+		return viewName{name: bindKey(field, tag) + "\x00" + field.Name + "\x00" + strconv.Itoa(types[field.Type])}
+	}}})
 }
 
 // newBodyView is the view of the fields a typed route binds from the body; nil when there are none.
@@ -780,9 +792,10 @@ var bodyTags = [...]string{tagJSON, tagForm, tagXML, tagCBOR, tagMsgPack}
 // bind fills req from the request. Fiber's binders match an untagged field by its Go name, in every source, so each
 // source is decoded into a view that holds only the fields bound from it, and the view is copied into req: a
 // client cannot set a body field from a header, a cookie or the query, nor a parameter from the body, and a key
-// named after a field of another source is ignored instead of failing the request. A field of several sources takes
-// the first that sets it, in the order of c.Bind().All: the path, the body, the query, a header, a cookie. It
-// returns where the value of each field it set came from.
+// named after a field of another source is ignored instead of failing the request. A field tagged for several
+// sources has the value of the path on a route with that parameter, and otherwise the first one that is not zero of
+// the body, the path (a default of its tag), the query, a header and a cookie. It returns where the value of each
+// field it set came from.
 func (b *typedBinding) bind(c fiber.Ctx, req any) (fieldSources, error) {
 	sources := fieldSources{}
 	dst := reflect.ValueOf(req).Elem()
@@ -849,21 +862,71 @@ func (b *typedBinding) bind(c fiber.Ctx, req any) (fieldSources, error) {
 			return nil, typedBadRequest(err)
 		}
 		if source.location == ParamInPath {
-			source.view.copyPathInto(c, dst, view.Elem(), sources)
-			continue
+			if err := source.copyParams(dst, view.Elem(), sources, c.Route().Params); err != nil {
+				return nil, err
+			}
 		}
 		source.view.copyInto(dst, view.Elem(), sources, string(source.location))
 	}
 	return sources, nil
 }
 
+// copyParams copies the fields that the binder filled from params, the parameters of the route, into dst, over what the
+// body set: a handler before the typed one may have checked the parameter with c.Params, and the request must hold the
+// value it checked. That goes for a zero value too, and recording its source keeps the later sources from filling it.
+func (l *locationView) copyParams(dst, view reflect.Value, sources fieldSources, params []string) error {
+	fields, err := l.pathFields(params)
+	if err != nil {
+		return err
+	}
+	for _, i := range fields {
+		path := l.view.paths[i]
+		allocatedField(dst, path).Set(view.Field(i))
+		sources[fieldPathKey(path)] = string(ParamInPath)
+	}
+	return nil
+}
+
+// pathFields returns the fields that the binder fills from params. It has the binder say so, which alone knows the
+// field of a parameter that several fields name, or that names a field of a type it does not decode.
+func (l *locationView) pathFields(params []string) ([]int, error) {
+	if last := l.filled.Load(); last != nil && slices.Equal(last.params, params) {
+		return last.fields, nil
+	}
+	marks := reflect.New(l.marks())
+	filled := func(string, ...string) string { return string(pathFilled) }
+	if err := new(binder.URIBinding).Bind(params, filled, marks.Interface()); err != nil {
+		return nil, fmt.Errorf("openapi: find the fields of the path parameters: %w", err)
+	}
+	var fields []int
+	for i := range l.view.paths {
+		if mark, ok := reflect.TypeAssert[pathMark](marks.Elem().Field(i)); ok && mark == pathFilled {
+			fields = append(fields, i)
+		}
+	}
+	l.filled.Store(&pathFills{params: params, fields: fields})
+	return fields, nil
+}
+
+// markedView returns view, the type of a path view, with a pathMark in place of each field that the binder can fill. It
+// can when it reports a required field of that type as missing, as it does not know of any other.
+func markedView(view reflect.Type) reflect.Type {
+	fields := make([]reflect.StructField, view.NumField())
+	for i := range fields {
+		fields[i] = view.Field(i)
+		probe := reflect.StructOf([]reflect.StructField{{Name: "F", Type: fields[i].Type, Tag: `uri:"f,required"`}})
+		if new(binder.URIBinding).Bind(nil, nil, reflect.New(probe).Interface()) != nil {
+			fields[i].Type = pathMarkType
+		}
+	}
+	return reflect.StructOf(fields)
+}
+
 // sourceView is a struct type that holds only the fields one source binds, with the fields of embedded structs
-// promoted to the top as the decoders promote them, and the index path of each field in the request struct. The view of
-// the path also has the name of each field's parameter.
+// promoted to the top as the decoders promote them, and the index path of each field in the request struct.
 type sourceView struct {
-	typ    reflect.Type
-	paths  [][]int
-	params []string
+	typ   reflect.Type
+	paths [][]int
 }
 
 // newSourceView builds the view of the fields of t that keep accepts, searching the embedded structs descend accepts;
@@ -1607,9 +1670,9 @@ func fieldPathKey(path []int) string {
 	return string(key)
 }
 
-// copyInto copies the fields source set in view into dst. A value already set, by the body or an earlier source, is
-// kept, and so is a zero value from the path. An embedded struct held by a nil pointer is allocated when one of its
-// fields is set. The fields it sets are recorded under source.
+// copyInto copies the fields source set in view into dst. A value already set, by the body or an earlier source,
+// is kept, and so is a zero one that the path set; an embedded struct held by a nil pointer is allocated when one of
+// its fields is set. The fields it sets are recorded under source.
 func (v *sourceView) copyInto(dst, view reflect.Value, sources fieldSources, source string) {
 	for i, path := range v.paths {
 		value := view.Field(i)
@@ -1622,61 +1685,11 @@ func (v *sourceView) copyInto(dst, view reflect.Value, sources fieldSources, sou
 		}
 		key := fieldPathKey(path)
 		if _, set := sources[key]; set {
-			continue // the path set the zero value
+			continue
 		}
 		convertInto(target, value)
 		sources[key] = source
 	}
-}
-
-// splitSharedParams splits a view of the path into views whose fields each have a parameter of their own. The binder
-// fills only the first field of a parameter, and the body would keep the others.
-func (v *sourceView) splitSharedParams() []*sourceView {
-	var views []*sourceView
-	var fields [][]reflect.StructField // of each view
-	for i, param := range v.params {
-		at := slices.IndexFunc(views, func(view *sourceView) bool { return !slices.Contains(view.params, param) })
-		if at < 0 {
-			at = len(views)
-			views, fields = append(views, &sourceView{}), append(fields, nil)
-		}
-		views[at].params = append(views[at].params, param)
-		views[at].paths = append(views[at].paths, v.paths[i])
-		fields[at] = append(fields[at], v.typ.Field(i))
-	}
-	for i, view := range views {
-		view.typ = reflect.StructOf(fields[i])
-	}
-	return views
-}
-
-// copyPathInto copies the path parameters the request carries from view into dst, over what the body set. The path
-// names what the request is for, which a middleware may have authorized, so the body cannot name something else. A zero
-// value in the path (/users/0) counts too. A parameter the path lacks, such as an optional one, leaves the field to the
-// other sources, and the default in its tag fills only a field the body did not set.
-func (v *sourceView) copyPathInto(c fiber.Ctx, dst, view reflect.Value, sources fieldSources) {
-	for i, path := range v.paths {
-		value := view.Field(i)
-		if value.IsZero() && !v.pathCarries(c, i) {
-			continue
-		}
-		target := allocatedField(dst, path)
-		if !target.IsZero() && !v.pathCarries(c, i) {
-			continue
-		}
-		target.Set(value)
-		sources[fieldPathKey(path)] = string(ParamInPath)
-	}
-}
-
-// pathCarries reports whether the path of the request has a value for field i of the view.
-func (v *sourceView) pathCarries(c fiber.Ctx, i int) bool {
-	for _, param := range c.Route().Params {
-		if utils.EqualFold(param, v.params[i]) && c.Params(param) != "" {
-			return true
-		}
-	}
-	return false
 }
 
 // allocatedField returns the field at path in v, allocating the embedded structs held by nil pointers on the way. The

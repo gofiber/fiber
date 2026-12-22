@@ -47,7 +47,7 @@ type Config struct {
 	// Optional. Default: 0.
 	MaxAge int `json:"max_age"`
 
-	// When set to true, the server tries minimizing CPU usage by caching compressed files.
+	// When set to true, the server tries minimizing CPU usage by caching compressed files in memory.
 	// This works differently than the github.com/gofiber/fiber/v3/middleware/compress middleware.
 	//
 	// Optional. Default: false

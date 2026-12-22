@@ -246,16 +246,17 @@ func New(config ...Config) fiber.Handler {
 		// To avoid poisoning the cache, we include the Vary header
 		// of preflight responses, set in a single variadic Vary call
 		// per branch since every Vary call scans all response headers.
-		privateNetworkRequested := false
 		if cfg.AllowPrivateNetwork {
+			// Include Access-Control-Request-Private-Network in Vary whenever the
+			// feature is on, since a cached preflight without the allow header must
+			// not be reused for a private-network request (RFC 9110 Section 12.5.5).
+			vary(c, varyPreflightPrivate)
 			// Read only when the feature is on: with the default config the
 			// header's value is discarded, so the lookup would be pure cost.
 			privateNetwork, _ := headerlookup.Value(c, fiber.HeaderAccessControlRequestPrivateNetwork)
-			privateNetworkRequested = privateNetwork == "true"
-		}
-		if privateNetworkRequested {
-			vary(c, varyPreflightPrivate)
-			c.Set(fiber.HeaderAccessControlAllowPrivateNetwork, "true")
+			if privateNetwork == "true" {
+				c.Set(fiber.HeaderAccessControlAllowPrivateNetwork, "true")
+			}
 		} else {
 			vary(c, varyPreflight)
 		}

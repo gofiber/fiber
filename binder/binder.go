@@ -2,6 +2,7 @@ package binder
 
 import (
 	"errors"
+	"fmt"
 	"sync"
 )
 
@@ -102,4 +103,17 @@ func GetFromThePool[T any](pool *sync.Pool) T {
 // PutToThePool returns the binder to the provided sync.Pool.
 func PutToThePool[T any](pool *sync.Pool, binder T) {
 	pool.Put(binder)
+}
+
+// decodeBody runs a decoder on the body of a request, and makes an error of its panic. The client picks the decoder with
+// the Content-Type, for every route that binds a body, and Fiber does not recover from a panic by itself: a body that a
+// decoder panics on would end the server. The JSON decoder does without it. Encoding/json returns an error for any body,
+// so a panic is one of the app's own methods, and belongs in the recover middleware.
+func decodeBody(decode func(body []byte, out any) error, body []byte, out any) (err error) { //nolint:nonamedreturns // the deferred call turns a panic into the error
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = fmt.Errorf("binder: the decoder panicked: %v", recovered)
+		}
+	}()
+	return decode(body, out)
 }

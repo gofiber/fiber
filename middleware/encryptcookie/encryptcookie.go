@@ -18,6 +18,7 @@ func New(config ...Config) fiber.Handler {
 	cfg := configDefault(config...)
 
 	encrypt := func(header *fasthttp.ResponseHeader) error { return encryptResponseCookies(header, &cfg) }
+	first := &wiretarget.TimeoutHeaderPass{Run: encrypt}
 
 	// Return new handler
 	return func(c fiber.Ctx) (err error) { //nolint:nonamedreturns // the deferred pass joins its error
@@ -29,14 +30,12 @@ func New(config ...Config) fiber.Handler {
 		// Decrypt request cookies
 		decryptRequestCookies(c, &cfg)
 
-		// For the response OnTimeout writes; an inner instance encrypts first, as on the way back.
-		if outer, ok := c.Locals(wiretarget.TimeoutHeaderKey).(func(*fasthttp.ResponseHeader) error); ok {
-			ctxlocal.Set(c, wiretarget.TimeoutHeaderKey, func(header *fasthttp.ResponseHeader) error {
-				return errors.Join(encrypt(header), outer(header))
-			})
-		} else {
-			ctxlocal.Set(c, wiretarget.TimeoutHeaderKey, encrypt)
+		// For a response header timeout.New writes; an inner instance encrypts first, as on the way back.
+		pass := first
+		if outer, ok := c.Locals(wiretarget.TimeoutHeaderKey).(*wiretarget.TimeoutHeaderPass); ok {
+			pass = &wiretarget.TimeoutHeaderPass{Run: encrypt, Outer: outer}
 		}
+		ctxlocal.Set(c, wiretarget.TimeoutHeaderKey, pass)
 
 		// Deferred, so the response a recover in front sends after a panic is encrypted too.
 		defer func() {

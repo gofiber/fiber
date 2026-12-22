@@ -139,6 +139,8 @@ The decoder is chosen from the `Content-Type` header. The media type is matched 
 
 The JSON, XML, MsgPack and CBOR decoders are given what [`c.Body()`](./ctx.md#body) returns, with the request's `Content-Encoding` undone. A body that cannot be read that way fails the bind with the status `c.Body()` answers it with, whichever method decodes it (`Body`, `JSON`, `XML`, `MsgPack`, `CBOR` or `All`): `fiber.ErrUnsupportedMediaType` (415) for a coding other than `gzip` (or `x-gzip`), `deflate`, `br` (or `brotli`), `zstd` and `identity`, or for more than five codings, `fiber.ErrNotImplemented` (501) for `compress` or `x-compress`, both with an `Accept-Encoding` response header that names the codings accepted ([RFC 9110 §12.5.3](https://www.rfc-editor.org/rfc/rfc9110#section-12.5.3)), and `fiber.ErrRequestEntityTooLarge` (413) for a body that is larger than [`BodyLimit`](./fiber.md#bodylimit), streamed or once decompressed. These are returned as they are in both error-handling modes, and [`WithAutoHandling`](#withautohandling) sets their status instead of `400`. A body that is not in the coding it names is a parse failure like any other. A [custom context](./app.md#newwithcustomctx) is read through its own `Body` method, which it may replace, and the decoder is given whatever that method returns, so these errors are not returned for it, except by `All` as said below. One that keeps the `Body` of `DefaultCtx` gets the text of the error in the body's place, which the decoder reads as the payload, and that method sets the status on the response, with `Accept-Encoding` for `415` and `501`; `WithAutoHandling` replaces that status with `400` when the decoder fails. `All` reads a streamed body itself before it calls `Body`, so for a custom context too it fails with `fiber.ErrRequestEntityTooLarge` (413), in both error-handling modes, when a streamed body past `BodyLimit` is one the JSON, XML, MsgPack or CBOR decoder would read.
 
+An XML, MsgPack or CBOR decoder that panics on a body fails the bind, as one that returns an error does. The client picks the decoder with its `Content-Type`, so a decoder's bug would otherwise be open to it on every route that binds a body. A panic while decoding JSON is not recovered: `encoding/json` returns an error for a body it cannot decode, so the panic comes from a method of your own, such as an `UnmarshalJSON`, and goes on to the [Recover](../middleware/recover.md) middleware if you use it.
+
 ```go title="Signature"
 func (b *Bind) Body(out any) error
 ```
@@ -440,6 +442,8 @@ Binds the request MsgPack body to a struct.
 Use the struct tag that matches the content type. For example, to parse a MsgPack body with an `Email` field, declare `msgpack:"email"`.
 
 > Fiber does not bundle a MsgPack implementation. Set `MsgPackDecoder` in the app config to the `Unmarshal` function of the library you picked; until then, binding fails with `binder.ErrMsgPackNotConfigured`. Libraries such as [shamaton-msgpack](https://github.com/shamaton/msgpack) read `msgpack` struct tags. If you use another library, you may need to update the struct tags accordingly.
+
+A body that is cut short, declares more data than it holds, or nests its arrays and maps more than 10,000 deep fails the bind before the decoder gets it. See the [MsgPack guide](../guide/advance-format.md#msgpack).
 
 ```go title="Signature"
 func (b *Bind) MsgPack(out any) error

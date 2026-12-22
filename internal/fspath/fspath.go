@@ -13,6 +13,7 @@
 //	drive letter or volume       404       -         (7) OS root only
 //	fs.ValidPath                 404       -         (8) fs.FS root only
 //	ASCII case alias, "~" digit  404       -         (9) Aliased
+//	name of a compressed copy    404       404       (10) CompressedCopy
 //
 // The reasons, by number:
 //
@@ -38,6 +39,10 @@
 //     "ﬁsh", drops a soft hyphen or zero-width space, and an 8.3 short name
 //     such as "PRIVAT~1" opens a long one. Another normalization or case of a
 //     non-ASCII name still opens the same file.
+//  10. Former versions wrote the compressed copy of a file next to it, under a
+//     name that a guard on the file does not cover, and left it there when the
+//     file was deleted. The copies are kept in memory now, see filecompress, but
+//     a directory served before may still hold some.
 //
 // Stray "%" policy: a "%" is a name byte wherever nothing decodes the name
 // after it, that is under UnescapePath, where the router already decoded every
@@ -266,6 +271,30 @@ var aliasRunes = &unicode.RangeTable{
 func hasShortNameTail(p []byte) bool {
 	for i := 0; i+1 < len(p); i++ {
 		if p[i] == '~' && p[i+1] >= '0' && p[i+1] <= '9' {
+			return true
+		}
+	}
+	return false
+}
+
+// CopySuffixes are what former versions added to the name of a file for its compressed copy: the defaults of
+// CompressedFileSuffixes, and those of fasthttp, which it used for what a configuration left out.
+var CopySuffixes = [...]string{
+	".fiber.gz", ".fiber.br", ".fiber.zst", ".fasthttp.gz", ".fasthttp.br", ".fasthttp.zst",
+}
+
+// CompressedCopy reports whether p names a compressed copy that a former version wrote next to a file. A file system
+// may open the copy for another case of its name as well and, on Windows, for the name with dots or spaces after it.
+func CompressedCopy(p []byte) bool {
+	for len(p) > 0 && (p[len(p)-1] == '/' || p[len(p)-1] == '.' || p[len(p)-1] == ' ') {
+		p = p[:len(p)-1]
+	}
+	// The last letter tells nearly every other name: this runs for each request a file server gets.
+	if len(p) == 0 || strings.IndexByte("zrt", p[len(p)-1]|0x20) < 0 {
+		return false
+	}
+	for _, suffix := range CopySuffixes {
+		if start := len(p) - len(suffix); start >= 0 && utils.EqualFold(utils.UnsafeString(p[start:]), suffix) {
 			return true
 		}
 	}

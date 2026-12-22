@@ -20,9 +20,11 @@ import (
 	"github.com/gofiber/fiber/v3/internal/byterange"
 	internalcookie "github.com/gofiber/fiber/v3/internal/cookie"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
+	"github.com/gofiber/fiber/v3/internal/filecompress"
 	"github.com/gofiber/fiber/v3/internal/filestream"
 	"github.com/gofiber/fiber/v3/internal/finish"
 	"github.com/gofiber/fiber/v3/internal/freshness"
+	"github.com/gofiber/fiber/v3/internal/fspath"
 	"github.com/gofiber/fiber/v3/internal/headerlist"
 	"github.com/gofiber/fiber/v3/internal/precondition"
 	"github.com/gofiber/fiber/v3/internal/quotedstring"
@@ -42,7 +44,7 @@ type SendFile struct {
 	// Optional. Default: nil
 	FS fs.FS
 
-	// When set to true, the server tries minimizing CPU usage by caching compressed files.
+	// When set to true, the server tries minimizing CPU usage by caching compressed files in memory.
 	// This works differently than the github.com/gofiber/fiber/v3/middleware/compress middleware.
 	// The client must send an Accept-Encoding request header to receive a compressed file.
 	// Available compression methods are gzip, br, and zstd.
@@ -262,7 +264,8 @@ func sanitizeFilename(filename string) string {
 }
 
 func fallbackFilenameIfInvalid(filename string) string {
-	if filename == "" || filename == "." {
+	// filepath.Base returns a lone separator for a path of separators only, such as "/".
+	if filename == "" || filename == "." || filename == string(filepath.Separator) {
 		return "download"
 	}
 
@@ -335,7 +338,10 @@ func (r *DefaultRes) Attachment(filename ...string) {
 		fname := filepath.Base(filename[0])
 		fname = sanitizeFilename(fname)
 		fname = fallbackFilenameIfInvalid(fname)
-		r.Type(filepath.Ext(fname))
+		// A name without an extension names no type; Type("") would clear the one already set.
+		if ext := filepath.Ext(fname); ext != "" {
+			r.Type(ext)
+		}
 		r.setCanonical(HeaderContentDisposition, contentDispositionAttachment(fname))
 		return
 	}
@@ -1456,8 +1462,6 @@ func (r *DefaultRes) SendFile(file string, config ...SendFile) error {
 			GenerateIndexPages:     false,
 			AcceptByteRange:        cfg.ByteRange,
 			Compress:               cfg.Compress,
-			CompressBrotli:         cfg.Compress,
-			CompressZstd:           cfg.Compress,
 			CompressedFileSuffixes: app.config.CompressedFileSuffixes,
 			CacheDuration:          cfg.CacheDuration,
 			SkipCache:              cfg.CacheDuration < 0 || !cacheHandler,
@@ -1471,7 +1475,7 @@ func (r *DefaultRes) SendFile(file string, config ...SendFile) error {
 			fasthttpFS.PathRewrite = sendFileDrivePath
 		}
 
-		handler := fasthttpFS.NewRequestHandler()
+		handler := filecompress.Handler(fasthttpFS)
 		if cfg.ByteRange {
 			handler = byterange.Wrap(handler)
 		}
@@ -1544,6 +1548,12 @@ func (r *DefaultRes) SendFile(file string, config ...SendFile) error {
 	uriBuf.B = utils.AppendPathSegmentsEscape(uriBuf.B[:0], file)
 	request.URI().SetPathBytes(uriBuf.B)
 	bytebufferpool.Put(uriBuf)
+
+	// The path is the name that is opened, with its dot segments resolved. A copy left by a former version would give
+	// away a file that a check on its name in the handler refuses.
+	if fspath.CompressedCopy(request.URI().Path()) {
+		return ErrNotFound
+	}
 
 	// Save status code
 	response := &r.c.fasthttp.Response

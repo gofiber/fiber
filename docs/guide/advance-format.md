@@ -12,10 +12,11 @@ Fiber lets you use MessagePack for efficient binary serialization. Use one of th
 
 - Fiber recognizes the `application/vnd.msgpack` content type when binding, but it bundles no MsgPack implementation. Until you set `MsgPackEncoder` and `MsgPackDecoder`, `Bind().MsgPack()`, `Ctx.MsgPack()` and `Ctx.AutoFormat()` for a MsgPack `Accept` header return an error. See the [Binding documentation](../api/bind.md#msgpack) for details.
 - Use `Bind().MsgPack()` to bind data to structs, similar to JSON. `Ctx.AutoFormat()` responds with MsgPack when the `Accept` header is `application/vnd.msgpack`. See the [AutoFormat documentation](../api/ctx.md#autoformat) for more.
+- Your `MsgPackDecoder` gets a request body only once Fiber has checked it: the body has to start with a complete MessagePack value whose arrays and maps nest at most 10,000 deep, and any other fails the bind. A decoder trusts what the body says about its lengths, and may allocate the memory or recurse for it before it finds the data missing. An empty body is left to the decoder. To read a body that wraps the value in something else, such as encryption, use a [custom binder](../api/bind.md#custom).
 
 ### Recommended Libraries
 
-- [github.com/vmihailenco/msgpack](https://pkg.go.dev/github.com/vmihailenco/msgpack): a widely used, feature-rich MsgPack library.
+- [github.com/vmihailenco/msgpack/v5](https://pkg.go.dev/github.com/vmihailenco/msgpack/v5): a widely used, feature-rich MsgPack library.
 - [github.com/shamaton/msgpack/v3](https://pkg.go.dev/github.com/shamaton/msgpack/v3): a high-performance MsgPack library.
 
 ### Installation
@@ -23,7 +24,7 @@ Fiber lets you use MessagePack for efficient binary serialization. Use one of th
 Install either library using:
 
 ```bash
-go get github.com/vmihailenco/msgpack
+go get github.com/vmihailenco/msgpack/v5
 # or
 go get github.com/shamaton/msgpack/v3
 ```

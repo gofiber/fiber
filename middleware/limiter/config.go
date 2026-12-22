@@ -2,7 +2,9 @@ package limiter
 
 import (
 	"math"
+	"net/netip"
 	"reflect"
+	"strings"
 	"time"
 
 	"github.com/gofiber/fiber/v3"
@@ -10,6 +12,13 @@ import (
 )
 
 const defaultLimiterMax = 5
+
+// clientNetworkBits is the length of the IPv6 network that the default key takes for one client.
+const clientNetworkBits = 64
+
+// nat64Prefix is the well-known prefix a translator puts before an IPv4 address to write it as an IPv6 one (RFC 6052
+// §2.1).
+var nat64Prefix = netip.MustParsePrefix("64:ff9b::/96")
 
 // Config defines the config for middleware.
 type Config struct {
@@ -50,15 +59,18 @@ type Config struct {
 	// utils.Timestamp() is used on the hot path.
 	clock func() time.Time
 
-	// KeyGenerator allows you to generate custom keys, by default c.IP() is used.
+	// KeyGenerator allows you to generate custom keys, by default c.IP() is used, and the
+	// /64 network of an IPv6 address: one customer can send from every address of it, so
+	// a key per address would not limit them. An IPv4-mapped address, or one behind the
+	// NAT64 prefix 64:ff9b::/96, is keyed by the IPv4 address it holds. Return c.IP() from
+	// a KeyGenerator of your own to limit every IPv6 address by itself.
+	//
 	// Behind a reverse proxy, c.IP() only identifies a client when TrustProxy,
 	// TrustProxyConfig and ProxyHeader are configured, plus EnableIPValidation when
 	// the header is a chain the proxy appends to (X-Forwarded-For); otherwise it is
 	// the proxy's address or the raw, client-influenced forwarded header.
 	//
-	// Default: func(c fiber.Ctx) string {
-	//   return c.IP()
-	// }
+	// Default: the network of c.IP(), as above
 	KeyGenerator func(fiber.Ctx) string
 
 	// LimitReached is called when a request hits the limit, with the status already set to 429
@@ -122,7 +134,7 @@ type Config struct {
 	// customLimitReached is true when LimitReached is not the built-in one, so the refusal may not answer 429.
 	customLimitReached bool
 
-	// defaultKey is true when KeyGenerator is the built-in one, so the key is c.IP().
+	// defaultKey is true when KeyGenerator is the built-in one, so the key is the networkKey of c.IP().
 	defaultKey bool
 }
 
@@ -131,9 +143,29 @@ func defaultLimitReached(c fiber.Ctx) error {
 	return c.SendStatus(fiber.StatusTooManyRequests)
 }
 
-// defaultKeyGenerator is the built-in KeyGenerator: it keys a request by c.IP().
+// defaultKeyGenerator is the built-in KeyGenerator: it keys a request by the network of c.IP().
 func defaultKeyGenerator(c fiber.Ctx) string {
-	return c.IP()
+	return networkKey(c.IP())
+}
+
+// networkKey returns the key of the client that ip, a c.IP(), names: the /64 of an IPv6 address, and any other ip as
+// it is. A /64 is the least an IPv6 customer is given, and they send from any address of it, so a key per address
+// would hand them a new bucket whenever they ask for one. An address that stands for an IPv4 client is keyed as that
+// client: the /64 of the IPv4-mapped addresses, as that of the NAT64 prefix, holds all of IPv4, so every client would
+// share its bucket.
+func networkKey(ip string) string {
+	if strings.IndexByte(ip, ':') < 0 {
+		return ip
+	}
+	addr, ok := utils.ParseIPv6(ip)
+	if !ok {
+		return ip
+	}
+	if addr.Is4In6() || nat64Prefix.Contains(addr) {
+		octets := addr.As16()
+		return netip.AddrFrom4([4]byte(octets[12:])).String()
+	}
+	return netip.PrefixFrom(addr, clientNetworkBits).Masked().String()
 }
 
 // ConfigDefault is the default config

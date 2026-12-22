@@ -212,10 +212,19 @@ func InTrailer(h *fasthttp.RequestHeader, name string) bool {
 	return false
 }
 
+// Block is the field lines SetReceived recorded.
+type Block []byte
+
+// Clone returns a copy of b, which can be of use to one request alone, as the net/http adaptor's is.
+func (b *Block) Clone() *Block {
+	block := slices.Clone(*b)
+	return &block
+}
+
 // SetReceived records block, field lines in the order they were received, for a request built in code from one
 // received elsewhere, such as the net/http adaptor's: fasthttp keeps no received block for it.
 func SetReceived(req *fasthttp.Request, block *[]byte) {
-	req.SetUserValue(receivedKey{}, block)
+	req.SetUserValue(receivedKey{}, (*Block)(block))
 }
 
 // Received returns the field lines req was received with: those fasthttp read off the wire, or SetReceived's.
@@ -223,7 +232,7 @@ func Received(req *fasthttp.Request) []byte {
 	if raw := req.Header.RawHeaders(); len(raw) > 0 {
 		return raw
 	}
-	if block, ok := req.UserValue(receivedKey{}).(*[]byte); ok {
+	if block, ok := req.UserValue(receivedKey{}).(*Block); ok {
 		return *block
 	}
 	return nil

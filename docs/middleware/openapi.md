@@ -692,16 +692,15 @@ body when only `form` or `xml` tags bind it (a field tagged
   not parse, or a malformed body or key. That includes a route that binds only
   plain strings from the path, which answers the `400` only when
   `binder.SetParserDecoder` makes the decoder stricter.
-- Several sources: a field tagged for more than one, such as
-  `uri:"id" json:"id"`, takes the first that sets it, in the order of
-  `c.Bind().All`: the path, the body, the query, a header, a cookie. A path
-  parameter the request carries always wins, so a body cannot replace the ID in
-  the URL. That holds for a zero value such as `0` too, where `All` would take
-  the body's, and for fields of different Go names tagged with one parameter,
-  where `c.Bind` fills only the first. It does not reach an embedded field that a
-  field of the same Go name hides, so the body can still set that one: read the
-  outer field. A `default:` in the `uri` tag fills the field only when neither the
-  path nor the body does.
+- A field tagged for several sources, such as `uri:"id" json:"id"` in a struct
+  that several routes share, takes the path's value on a route that has the
+  parameter, whatever the value: a `0` too, and the empty value of an optional
+  parameter the request leaves out. The body, the query, a header or a cookie
+  cannot replace it, so the handler gets the value a middleware checked with
+  `c.Params`. On a route without the parameter, the first of the body, the query,
+  the headers and the cookies that gives a value other than zero fills the field.
+  When two fields name one parameter, the path fills the first, as `c.Bind` does,
+  and the other one is a field of the body.
 - Shared Go names: two embedded structs can each declare a field of the same Go
   name under different tags, such as `query:"page_by"` and `query:"sort_by"`.
   Both are filled.

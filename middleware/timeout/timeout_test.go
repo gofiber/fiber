@@ -827,6 +827,99 @@ func Test_Timeout_OnTimeoutLeavesHandlerResponseAlone(t *testing.T) {
 	}
 }
 
+// A timeout error the handler returns gets the OnTimeout response the deadline would: the headers the handler set are dropped.
+func Test_Timeout_OnTimeoutDropsHandlerHeadersOnError(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		handlerErr error
+		enclosed   bool
+	}{
+		"deadline exceeded": {handlerErr: context.DeadlineExceeded},
+		"custom error":      {handlerErr: errCustomTimeout},
+		"enclosed":          {handlerErr: context.DeadlineExceeded, enclosed: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			if tc.enclosed {
+				app.Use(New(func(c fiber.Ctx) error { return c.Next() }, Config{Timeout: 10 * time.Second}))
+			}
+			app.Use(func(c fiber.Ctx) error { c.Set("X-Early", "1"); return c.Next() })
+			app.Get("/", New(func(c fiber.Ctx) error {
+				c.Set("X-Late", "1")
+				c.Cookie(&fiber.Cookie{Name: "cursor", Value: "7"})
+				c.Attachment("report.json")
+				return tc.handlerErr
+			}, Config{
+				Timeout:   20 * time.Second,
+				Errors:    []error{errCustomTimeout},
+				OnTimeout: func(c fiber.Ctx) error { return c.Status(fiber.StatusGatewayTimeout).SendString("timed out") },
+			}))
+
+			resp := apptest.ExpectBody(t, app, "/", fiber.StatusGatewayTimeout, "timed out")
+			require.Equal(t, "1", resp.Header.Get("X-Early"))
+			require.Empty(t, resp.Header.Get("X-Late"))
+			require.Empty(t, resp.Header.Get(fiber.HeaderSetCookie))
+			require.Empty(t, resp.Header.Get(fiber.HeaderContentDisposition))
+			require.NotContains(t, resp.Header.Get(fiber.HeaderContentType), "json")
+		})
+	}
+}
+
+// SkipBody and ImmediateHeaderFlush set by the handler do not reach the OnTimeout response.
+func Test_Timeout_OnTimeoutDropsHandlerResponseFlagsOnError(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	var flushed atomic.Bool
+	app.Get("/", New(func(c fiber.Ctx) error {
+		c.Response().SkipBody = true
+		c.Response().ImmediateHeaderFlush = true
+		return context.DeadlineExceeded
+	}, Config{
+		Timeout: time.Second,
+		OnTimeout: func(c fiber.Ctx) error {
+			flushed.Store(c.Response().ImmediateHeaderFlush)
+			return c.Status(fiber.StatusGatewayTimeout).SendString("timed out")
+		},
+	}))
+
+	apptest.ExpectBody(t, app, "/", fiber.StatusGatewayTimeout, "timed out")
+	require.False(t, flushed.Load())
+}
+
+// A close the handler, or the middleware in front, asked for is about the connection, so the OnTimeout response keeps it.
+func Test_Timeout_OnTimeoutKeepsConnectionCloseOnError(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct{ before, handler bool }{
+		"handler":  {handler: true},
+		"in front": {before: true},
+		"neither":  {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Use(func(c fiber.Ctx) error {
+				if tc.before {
+					c.Response().SetConnectionClose()
+				}
+				return c.Next()
+			})
+			app.Get("/", New(func(c fiber.Ctx) error {
+				if tc.handler {
+					c.Response().SetConnectionClose()
+				}
+				return context.DeadlineExceeded
+			}, Config{
+				Timeout:   10 * time.Second,
+				OnTimeout: func(c fiber.Ctx) error { return c.Status(fiber.StatusGatewayTimeout).SendString("timed out") },
+			}))
+
+			resp := apptest.ExpectBody(t, app, "/", fiber.StatusGatewayTimeout, "timed out")
+			require.Equal(t, tc.before || tc.handler, resp.Close)
+		})
+	}
+}
+
 // After the deadline OnTimeout sees the request, locals and response headers as the handler got them.
 func Test_Timeout_OnTimeoutSeesCtxAsHandlerGotIt(t *testing.T) {
 	t.Parallel()
@@ -1389,4 +1482,33 @@ func Test_Timeout_RefusedRequest(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, string(answer), "503 Service Unavailable")
 	require.ErrorIs(t, apptest.Recv(t, timedOut, time.Second, "the handler did not time out"), context.DeadlineExceeded)
+}
+
+// A timeout of a copy of the request must not count as the request's own: fasthttp would reuse the RequestCtx that the
+// handler still runs on.
+func Test_Timeout_CopyCtx(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	release := make(chan struct{})
+	defer close(release)
+	copied := make(chan error, 1)
+	onCopy := New(func(c fiber.Ctx) error {
+		<-c.Context().Done()
+		return nil
+	}, Config{Timeout: time.Millisecond})
+	app.Get("/", New(func(c fiber.Ctx) error {
+		k := fiber.CopyCtx(c)
+		cc, done := k.Ctx()
+		copied <- onCopy(cc)
+		done()
+		k.Release()
+		<-release
+		return nil
+	}, Config{Timeout: 100 * time.Millisecond}))
+
+	fctx := new(fasthttp.RequestCtx)
+	fctx.Request.SetRequestURI("/")
+	app.Handler()(fctx)
+	require.ErrorIs(t, apptest.Recv(t, copied, time.Second, "the copy did not time out"), fiber.ErrServiceUnavailable)
+	require.NotNil(t, fctx.LastTimeoutErrorResponse())
 }

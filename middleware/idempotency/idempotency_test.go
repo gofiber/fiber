@@ -2025,3 +2025,21 @@ func Test_Idempotency_HijackAfterResponseIsNotStored(t *testing.T) {
 	require.Empty(t, s.Calls(storagetest.OpSet))
 	require.Equal(t, int32(2), calls.Load())
 }
+
+// The locks are the request's: the middleware on a copy of it must not take them, or what a later request writes to
+// the pooled list, for its own.
+func Test_Idempotency_CopyCtx(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(New())
+	app.Post("/", func(c fiber.Ctx) error {
+		require.NotNil(t, c.RequestCtx().UserValue(localsKeyHeld))
+		k := fiber.CopyCtx(c)
+		defer k.Release()
+		cc, done := k.Ctx()
+		defer done()
+		require.Nil(t, cc.RequestCtx().UserValue(localsKeyHeld))
+		return nil
+	})
+	apptest.Expect(t, app, apptest.Req(fiber.MethodPost, "/", apptest.WithHeader(ConfigDefault.KeyHeader, validKey)), fiber.StatusOK)
+}

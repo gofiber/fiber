@@ -3013,6 +3013,7 @@ app.Get("/", func(c fiber.Ctx) error {
 ```
 
 With a filename, the `Content-Type` is set from its extension the way [`Type`](#type) does it, charset included.
+A filename without an extension leaves the `Content-Type` as it is.
 
 The `filename` parameter is emitted as an RFC 9110 quoted-string: spaces and
 punctuation stay literal, and quotes/backslashes are escaped with a backslash
@@ -3946,7 +3947,7 @@ type SendFile struct {
   // Optional. Default: nil
   FS fs.FS
 
-  // When set to true, the server tries minimizing CPU usage by caching compressed files.
+  // When set to true, the server tries minimizing CPU usage by caching compressed files in memory.
   // This works differently than the github.com/gofiber/fiber/v3/middleware/compress middleware.
   // The client must send an Accept-Encoding request header to receive a compressed file.
   // Available compression methods are gzip, br, and zstd.
@@ -3990,9 +3991,9 @@ func (r fiber.Res) SendFile(file string, config ...SendFile) error
 app.Get("/not-found", func(c fiber.Ctx) error {
   return c.SendFile("./public/404.html")
 
-  // Serve pre-compressed copies, caching them to save CPU. This is the file
-  // server's own compression, not the compress middleware, which keeps
-  // compressing the response either way.
+  // Compress the file once and keep the result in memory, to save CPU. This is
+  // the file server's own compression, not the compress middleware, which
+  // keeps compressing the response either way.
   return c.SendFile("./static/index.html", fiber.SendFile{
     Compress: true,
   })
@@ -4000,7 +4001,7 @@ app.Get("/not-found", func(c fiber.Ctx) error {
 ```
 
 :::info
-The name is taken as it is, the way `os.Open` takes it: a `%`, `?` or `#` in it is part of the name, so `c.SendFile("hash_sign_#.txt")` serves that file and nothing needs escaping. The exceptions are a name holding an ASCII control byte, which is not found, and a directory named without a trailing slash, which is not found either; with the slash, its `index.html` is served. A name built from request input is served from wherever it points, so confine it yourself. Lexical cleaning such as `filepath.Join(root, filepath.Clean("/"+name))` keeps the name under `root` but does not stop a symbolic link inside `root` from pointing outside it, and neither does `os.DirFS`. To confine the file itself, open the directory with `os.OpenRoot` and serve through the `FS` option with `root.FS()`, which refuses any link that escapes the root. An encoded separator that a route parameter still holds, as in `..%2Fsecret.txt`, stays one name and is not found rather than decoded into a step out of the directory. A name that is not found returns `fiber.ErrNotFound`, without the name: the default error handler sends the message to the client.
+The name is taken as it is, the way `os.Open` takes it: a `%`, `?` or `#` in it is part of the name, so `c.SendFile("hash_sign_#.txt")` serves that file and nothing needs escaping. The exceptions are not found: a name holding an ASCII control byte, a directory named without a trailing slash (with the slash, its `index.html` is served), and a name that ends in `.fiber.gz`, `.fiber.br`, `.fiber.zst`, `.fasthttp.gz`, `.fasthttp.br` or `.fasthttp.zst`, under which [earlier versions](../middleware/static.md#serving-pre-compressed-files) wrote compressed copies of your files. A name built from request input is served from wherever it points, so confine it yourself. Lexical cleaning such as `filepath.Join(root, filepath.Clean("/"+name))` keeps the name under `root` but does not stop a symbolic link inside `root` from pointing outside it, and neither does `os.DirFS`. To confine the file itself, open the directory with `os.OpenRoot` and serve through the `FS` option with `root.FS()`, which refuses any link that escapes the root. An encoded separator that a route parameter still holds, as in `..%2Fsecret.txt`, stays one name and is not found rather than decoded into a step out of the directory. A name that is not found returns `fiber.ErrNotFound`, without the name: the default error handler sends the message to the client.
 :::
 
 :::caution Route parameters keep their escapes

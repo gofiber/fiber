@@ -1878,3 +1878,19 @@ func Test_Extractor_Walk(t *testing.T) {
 		require.NotPanics(t, func() { Chain(FromHeader("a")).Walk(nil) })
 	})
 }
+
+// Test_Chain_CopyCtx leaves the chain state of a request out of a copy of it: the request returns the state to the
+// pool as it ends, and the contexts of a copy, which may run at once, would share it.
+func Test_Chain_CopyCtx(t *testing.T) {
+	t.Parallel()
+	c := apptest.Ctx(t, fiber.New())
+	st := chainStateFor(c)
+	k := fiber.CopyCtx(c)
+	defer k.Release()
+	first, doneFirst := k.Ctx()
+	defer doneFirst()
+	second, doneSecond := k.Ctx()
+	defer doneSecond()
+	require.NotSame(t, st, chainStateFor(first))
+	require.NotSame(t, chainStateFor(first), chainStateFor(second))
+}

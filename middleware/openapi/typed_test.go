@@ -1521,11 +1521,11 @@ func Test_OpenAPI_TypedPathParameterWinsOverTheBody(t *testing.T) {
 		{name: "parameter in another case", target: "/cased/1", contentType: fiber.MIMEApplicationJSON, body: jsonBody, want: "1 ann"},
 		{name: "zero value in the path", target: "/users/0", contentType: fiber.MIMEApplicationJSON, body: jsonBody, want: "0 ann"},
 		{name: "zero value in the path and a query", target: "/users/0?id=3", contentType: fiber.MIMEApplicationJSON, body: jsonBody, want: "0 ann"},
-		{name: "query without the parameter", target: "/optional?id=3", contentType: fiber.MIMEApplicationJSON, body: `{"name":"ann"}`, want: "3 ann"},
+		{name: "query without the parameter", target: "/none?id=3", contentType: fiber.MIMEApplicationJSON, body: `{"name":"ann"}`, want: "3 ann"},
 		{name: "path over a default", target: "/defaulted/1", contentType: fiber.MIMEApplicationJSON, body: jsonBody, want: "1 ann"},
 		{name: "body over a default", target: "/defaulted", contentType: fiber.MIMEApplicationJSON, body: jsonBody, want: "2 ann"},
 		{name: "default of a field nothing sets", target: "/defaulted", contentType: fiber.MIMEApplicationJSON, body: `{"name":"ann"}`, want: "9 ann"},
-		{name: "optional parameter left out", target: "/optional", contentType: fiber.MIMEApplicationJSON, body: jsonBody, want: "2 ann"},
+		{name: "optional parameter left out", target: "/optional", contentType: fiber.MIMEApplicationJSON, body: jsonBody, want: "0 ann"},
 		{name: "route without the parameter", target: "/none", contentType: fiber.MIMEApplicationJSON, body: jsonBody, want: "2 ann"},
 	}
 	for _, tt := range tests {
@@ -1538,31 +1538,6 @@ func Test_OpenAPI_TypedPathParameterWinsOverTheBody(t *testing.T) {
 	req.Header.Set("X-Id", "4")
 	req.Header.Set(fiber.HeaderCookie, "id=5")
 	apptest.ExpectBody(t, app, req, fiber.StatusOK, `{"echo":"0 "}`)
-}
-
-type (
-	RefOwner struct {
-		OwnerID string `uri:"id"`
-	}
-	RefPayload struct {
-		ID int `uri:"id" json:"id"`
-	}
-	sharedPathKey struct {
-		RefOwner
-		RefPayload
-	}
-)
-
-// The binder gives a path parameter only to the first field with its key, which would leave the other to the body.
-func Test_OpenAPI_TypedPathParameterFillsEachField(t *testing.T) {
-	t.Parallel()
-	app := fiber.New()
-	Typed(app, fiber.MethodPost, "/users/:id?", func(_ fiber.Ctx, req *sharedPathKey) (*userResponse, error) {
-		return &userResponse{Echo: fmt.Sprintf("%s %d", req.OwnerID, req.ID)}, nil
-	})
-	apptest.ExpectBody(t, app, rfJSONPost("/users/1", `{"id":2}`), fiber.StatusOK, `{"echo":"1 1"}`)
-	apptest.ExpectBody(t, app, rfJSONPost("/users/0", `{"id":2}`), fiber.StatusOK, `{"echo":"0 0"}`)
-	apptest.ExpectBody(t, app, rfJSONPost("/users", `{"id":2}`), fiber.StatusOK, `{"echo":" 2"}`)
 }
 
 func Test_OpenAPI_TypedValidationErrorNamesThePathThatWon(t *testing.T) {

@@ -259,3 +259,13 @@ func FuzzNormalizeSchemeHost(f *testing.F) {
 		}
 	})
 }
+
+func Test_DefaultPort(t *testing.T) {
+	t.Parallel()
+	for scheme, want := range map[string]string{"http": "80", "HTTP": "80", "https": "443", "Https": "443", "ws": "", "tauri": "", "": ""} {
+		t.Run(scheme, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, want, DefaultPort(scheme))
+		})
+	}
+}

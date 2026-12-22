@@ -40,6 +40,14 @@ func foldSchemePort(scheme string) (canonical, port string, known bool) { //noli
 	return "", "", false
 }
 
+// DefaultPort returns the port a URL of scheme uses when it names none, for the
+// schemes whose default port is normalized away (http and https), compared ASCII
+// case-insensitively, and "" for any other scheme.
+func DefaultPort(scheme string) string {
+	_, port, _ := foldSchemePort(scheme)
+	return port
+}
+
 // Match reports whether (schemeA, hostA) and (schemeB, hostB) denote the same
 // origin. Scheme comparison is case-insensitive and default ports (http:80,
 // https:443) are normalized so "example.com" and "example.com:443" match.

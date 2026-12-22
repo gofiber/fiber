@@ -132,7 +132,8 @@ func Marked(ctx *fasthttp.RequestCtx) bool {
 	if stream == nil {
 		return false
 	}
-	// Only fasthttp's file readers are recorded, all pointers, so this compares without a panic.
+	// Only fasthttp's file readers and those of compressed copies are recorded, all pointers, so this compares
+	// without a panic.
 	s, ok := ctx.UserValue(key{}).(served)
 	return ok && s.stream == stream
 }

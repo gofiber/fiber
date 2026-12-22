@@ -749,6 +749,14 @@ func Test_CORS_AllowPrivateNetwork(t *testing.T) {
 			ctx := corsTestRequest(app.Handler(), tc.method, "https://example.com", kv...)
 
 			require.Equal(t, tc.want, corsTestHeader(ctx, "Access-Control-Allow-Private-Network"))
+			if tc.preflight {
+				vary := corsTestHeader(ctx, fiber.HeaderVary)
+				if tc.config.AllowPrivateNetwork {
+					require.Contains(t, vary, fiber.HeaderAccessControlRequestPrivateNetwork)
+				} else {
+					require.NotContains(t, vary, fiber.HeaderAccessControlRequestPrivateNetwork)
+				}
+			}
 		})
 	}
 }
@@ -1142,6 +1150,12 @@ func Test_CORS_VaryDoesNotShareFieldsWithCustomCtx(t *testing.T) {
 	})
 	app.Use(New(Config{AllowPrivateNetwork: true}))
 	handler := app.Handler()
+
+	defaultApp := fiber.NewWithCustomCtx(func(app *fiber.App) fiber.CustomCtx {
+		return &varyMutatingCtx{DefaultCtx: *fiber.NewDefaultCtx(app)}
+	})
+	defaultApp.Use(New())
+	corsTestPreflight(defaultApp.Handler(), "http://localhost")
 
 	// One request down each branch that emits a Vary header.
 	corsTestRequest(handler, fiber.MethodGet, "http://localhost")
