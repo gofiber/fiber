@@ -749,42 +749,50 @@ func Test_Handler_SiblingNotModified(t *testing.T) {
 	require.Equal(t, fasthttp.StatusNotModified, resp.StatusCode())
 }
 
-// The file goes out although the look for a copy the app made took the answer away. If it is deleted by then, the answer
-// says nothing of it.
+// The file goes out although the look for a copy the app made took the answer away. The answer says nothing of a file
+// that was replaced or deleted by then.
 func Test_Handler_SiblingRefused(t *testing.T) {
 	t.Parallel()
-	const date = "Thu, 02 Jan 2020 03:04:05 GMT"
-	for name, status := range map[string]int{"still there": fasthttp.StatusOK, "deleted": fasthttp.StatusNotFound} {
+	const date, set = "Thu, 02 Jan 2020 03:04:05 GMT", "Wed, 01 Jan 2020 00:00:00 GMT" // of the file, and by the app
+	for name, tc := range map[string]struct {
+		date, want string // of the file after the look, and the one that is sent
+		status     int    // after the look
+	}{
+		"still there":                    {status: fasthttp.StatusOK, date: date, want: date},
+		"replaced by one without a date": {status: fasthttp.StatusOK, want: set},
+		"deleted":                        {status: fasthttp.StatusNotFound},
+	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			first := true
 			s := &server{copies: newCopies(maxKept), path: (*fasthttp.RequestCtx).Path, disk: newDisk(&fasthttp.FS{Root: t.TempDir()})}
 			s.lifetime, s.suffixes[len(encodings)-1] = time.Hour, ".gz"
+			status, modified := fasthttp.StatusOK, date
 			s.stored = func(ctx *fasthttp.RequestCtx) {
-				if !first && status != fasthttp.StatusOK {
-					ctx.Response.SetStatusCode(status)
-					return
+				ctx.Response.SetStatusCode(status)
+				if modified != "" {
+					ctx.Response.Header.Set(fasthttp.HeaderLastModified, modified)
 				}
-				first = false
-				ctx.Response.SetStatusCode(fasthttp.StatusOK)
-				ctx.Response.Header.Set(fasthttp.HeaderLastModified, date)
-				ctx.Response.SetBodyStream(strings.NewReader(testPage), len(testPage))
+				if status == fasthttp.StatusOK {
+					ctx.Response.SetBodyStream(strings.NewReader(testPage), len(testPage))
+				}
+				status, modified = tc.status, tc.date
 			}
 			s.siblings = func(ctx *fasthttp.RequestCtx) { ctx.Error("Directory index is forbidden", fasthttp.StatusForbidden) }
 
 			resp := serve(func(ctx *fasthttp.RequestCtx) {
 				ctx.Response.Header.Set("X-Request", "kept")
+				ctx.Response.Header.Set(fasthttp.HeaderLastModified, set)
 				s.serve(ctx)
 			}, fasthttp.MethodGet, "/", testEncoding, "gzip")
-			require.Equal(t, status, resp.StatusCode())
+			require.Equal(t, tc.status, resp.StatusCode())
 			require.Equal(t, "kept", string(resp.Header.Peek("X-Request")))
-			if status == fasthttp.StatusOK {
-				require.Equal(t, date, string(resp.Header.Peek(fasthttp.HeaderLastModified)))
+			require.Equal(t, tc.want, string(resp.Header.Peek(fasthttp.HeaderLastModified)))
+			if tc.status == fasthttp.StatusOK {
 				require.Equal(t, testPage, string(resp.Body()))
 				return
 			}
 			require.Empty(t, resp.Body())
-			for _, field := range []string{fasthttp.HeaderLastModified, fasthttp.HeaderContentLength, fasthttp.HeaderContentEncoding} {
+			for _, field := range []string{fasthttp.HeaderContentLength, fasthttp.HeaderContentEncoding} {
 				require.Empty(t, resp.Header.Peek(field), field)
 			}
 		})

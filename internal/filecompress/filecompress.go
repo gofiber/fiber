@@ -221,13 +221,13 @@ func resetDate(header *fasthttp.ResponseHeader, appDate string) {
 }
 
 // serveSibling answers with the copy of the file that the app made, or with the listing compressed. It reports false,
-// with the answer as it was, if there is neither, or only a copy that is older than the file.
+// with the file as it is stored, if there is neither, or only a copy that is older than the file.
 func (s *server) serveSibling(ctx *fasthttp.RequestCtx, appDate string) bool {
 	resp := &ctx.Response
+	resetDate(&resp.Header, appDate) // before the header is kept: a file asked for again has its own date, or none
 	before := fasthttp.AcquireResponse()
 	defer fasthttp.ReleaseResponse(before)
 	resp.Header.CopyTo(&before.Header)
-	resetDate(&resp.Header, appDate)
 	s.siblings(ctx)
 	if status := resp.StatusCode(); status == fasthttp.StatusOK || status == fasthttp.StatusNotModified {
 		return true
