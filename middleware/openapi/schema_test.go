@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"encoding/json"
 	"encoding/xml"
+	"fmt"
 	"mime/multipart"
 	"net"
 	"reflect"
@@ -1233,114 +1234,122 @@ func Test_OpenAPI_ConditionalRulesEdgeCases(t *testing.T) {
 	}
 }
 
-type zeroConditionModel struct {
-	Any        any         `json:"any,omitempty"`
-	Limit      *int        `json:"limit,omitempty"`
-	Name       string      `json:"name,omitempty"`
-	Amount     json.Number `json:"amount,omitempty"`
-	NoName     string      `json:"no_name,omitempty" validate:"required_if=Name ''"`
-	NoCount    string      `json:"no_count,omitempty" validate:"required_if=Count 0"`
-	NoPrice    string      `json:"no_price,omitempty" validate:"required_if=Price 0.0"`
-	Inactive   string      `json:"inactive,omitempty" validate:"required_if=Active false"`
-	Active2    string      `json:"active2,omitempty" validate:"required_unless=Active false"`
-	NoLimit    string      `json:"no_limit,omitempty" validate:"required_if=Limit 0"`
-	AnyX       string      `json:"any_x,omitempty" validate:"required_if=Any x"`
-	NoAmount   string      `json:"no_amount,omitempty" validate:"required_if=Amount 0"`
-	Amount2    string      `json:"amount2,omitempty" validate:"required_unless=Amount 0"`
-	NoQuoted   string      `json:"no_quoted,omitempty" validate:"required_if=Quoted 0"`
-	Quoted2    string      `json:"quoted2,omitempty" validate:"required_unless=Quoted 0"`
-	WithQuoted string      `json:"with_quoted,omitempty" validate:"required_with=Quoted"`
-	WithFlag   string      `json:"with_flag,omitempty" validate:"required_with=Flag"`
-	Price      float64     `json:"price,omitempty"`
-	Count      int         `json:"count,omitempty"`
-	Quoted     int         `json:"quoted,omitempty,string"`
-	Active     bool        `json:"active,omitempty"`
-	Flag       bool        `json:"flag,omitempty,string"`
-}
-
-type defaultConditionModel struct {
-	Limit       *int     `form:"limit,default:0"`
-	NotCount0   string   `form:"not_count0" validate:"required_if=Count 0"`
-	UnlessNot0  string   `form:"unless_not0" validate:"required_unless=Count 0"`
-	Count1      string   `form:"count1" validate:"required_if=Count 1"`
-	Unless1     string   `form:"unless1" validate:"required_unless=Count 1"`
-	WithCount   string   `form:"with_count" validate:"required_with=Count"`
-	NoCount     string   `form:"no_count" validate:"required_without=Count"`
-	Zero0       string   `form:"zero0" validate:"required_if=Zero 0"`
-	WithZero    string   `form:"with_zero" validate:"required_with=Zero"`
-	Limit0      string   `form:"limit0" validate:"required_if=Limit 0"`
-	WithLimit   string   `form:"with_limit" validate:"required_with=Limit"`
-	WithTags    string   `form:"with_tags" validate:"required_with=Tags"`
-	HasFallback string   `form:"has_fallback,default:x" validate:"required_if=Count 2"`
-	Tags        []string `form:"tags,default:a|b"`
-	Count       int      `form:"count,default:1"`
-	Zero        int      `form:"zero,default:0"`
-}
-
-// Test_OpenAPI_ConditionalRulesOnMissingProperties pins that a conditional rule takes a missing property for the value
-// its field is left with, as the validator does: the default of the binder, or the zero value of its Go type.
-func Test_OpenAPI_ConditionalRulesOnMissingProperties(t *testing.T) {
+// Test_OpenAPI_ConditionalRulesCompareAsTheValidator pins that a conditional rule reads its value by the Go type of the
+// field, and takes a missing property for what the field is left with: the default of the binder, or its zero value.
+func Test_OpenAPI_ConditionalRulesCompareAsTheValidator(t *testing.T) {
 	t.Parallel()
 	is := func(value any) map[string]any { return map[string]any{"const": value} }
 	not := func(schema map[string]any) map[string]any { return map[string]any{"not": schema} }
+	length := func(typ, unit string, n float64) map[string]any {
+		return map[string]any{"type": typ, "min" + unit: n, "max" + unit: n}
+	}
 	// A condition without "required" also holds when the property is missing.
-	orMissing := func(name string, value map[string]any) map[string]any {
-		return map[string]any{"properties": map[string]any{name: value}}
+	orMissing := func(value map[string]any) map[string]any {
+		return map[string]any{"properties": map[string]any{"b": value}}
 	}
-	sent := func(name string, value map[string]any) map[string]any {
-		condition := orMissing(name, value)
-		condition["required"] = []any{name}
-		return condition
+	sent := func(value map[string]any) map[string]any {
+		return map[string]any{"properties": map[string]any{"b": value}, "required": []any{"b"}}
 	}
-	ifAll := func(condition map[string]any) map[string]any { return map[string]any{"allOf": []any{condition}} }
-	set, zero, notNull := map[string]any{"minLength": float64(1)}, is(float64(0)), not(map[string]any{"type": "null"})
-	_, form := formOf(t, defaultConditionModel{})
-	spec := rfSpec(t, func(app *fiber.App) { Doc(app.Post("/c", listUsers)).Accepts(zeroConditionModel{}) })
-	body := requireMap(t, modelSchemas(t, spec)["zeroConditionModel"])
-	for name, tc := range map[string]struct {
-		conditions map[string]map[string]any // by the property that holds the rule
-		schema     map[string]any
+	filledText := func(name string) map[string]any {
+		return map[string]any{"properties": map[string]any{name: map[string]any{"minLength": float64(1)}}, "required": []any{name}}
+	}
+	zero, notNull := is(float64(0)), not(map[string]any{"type": "null"})
+	for _, tc := range []struct {
+		field any // a pointer to the type of the field
+		want  map[string]any
+		tag   reflect.StructTag
+		value string // of required_if and required_unless, or "" for required_with and required_without
 	}{
-		"json": {schema: body, conditions: map[string]map[string]any{
-			"no_name":     ifAll(orMissing("name", is(""))),
-			"no_count":    ifAll(orMissing("count", zero)),
-			"no_price":    ifAll(orMissing("price", zero)),
-			"inactive":    ifAll(orMissing("active", is(false))),
-			"active2":     not(orMissing("active", is(false))),
-			"no_limit":    ifAll(sent("limit", zero)),
-			"any_x":       ifAll(sent("any", is("x"))),
-			"no_amount":   ifAll(sent("amount", zero)),
-			"amount2":     not(sent("amount", zero)),
-			"no_quoted":   ifAll(orMissing("quoted", is("0"))),
-			"quoted2":     not(orMissing("quoted", is("0"))),
-			"with_quoted": sent("quoted", not(is("0"))),
-			"with_flag":   sent("flag", is("true")),
-		}},
-		"form": {schema: form, conditions: map[string]map[string]any{
-			"not_count0":  ifAll(sent("count", zero)),
-			"unless_not0": not(sent("count", zero)),
-			"count1":      ifAll(orMissing("count", is(float64(1)))),
-			"unless1":     not(orMissing("count", is(float64(1)))),
-			"with_count":  orMissing("count", not(zero)),
-			"no_count":    not(orMissing("count", not(zero))),
-			"zero0":       ifAll(orMissing("zero", zero)),
-			"with_zero":   sent("zero", not(zero)),
-			"limit0":      ifAll(orMissing("limit", zero)),
-			"with_limit":  orMissing("limit", notNull),
-			"with_tags":   orMissing("tags", notNull),
-		}},
+		{new(string), orMissing(is("")), `json:"b"`, "''"},
+		{new(int), orMissing(zero), `json:"b"`, "0"},
+		{new(int), sent(is(float64(16))), `json:"b"`, "0x10"},
+		{new(uint8), orMissing(zero), `json:"b"`, "0"},
+		{new(float64), orMissing(zero), `json:"b"`, "0.0"},
+		{new(float32), sent(is(0.1)), `json:"b"`, "0.1"},
+		{new(bool), orMissing(is(false)), `json:"b"`, "false"},
+		{new(bool), orMissing(is(false)), `json:"b"`, "1"}, // only "true" is true
+		{new(bool), sent(is(true)), `json:"b"`, "true"},
+		{new(json.Number), sent(zero), `json:"b"`, "0"},
+		{new(any), sent(is("x")), `json:"b"`, "x"},
+		{new(int), orMissing(is("0")), `json:"b,string"`, "0"},
+		{new(int), sent(not(is("0"))), `json:"b,string"`, ""},
+		{new(bool), sent(is("true")), `json:"b,string"`, ""},
+		{new(float64), sent(is("1.5")), `json:"b,string"`, "1.50"},
+		{new(*int), sent(zero), `json:"b"`, "0"},
+		{new(*int), orMissing(is(nil)), `json:"b"`, "nil"},
+		{new(*struct{}), orMissing(is(nil)), `json:"b"`, "nil"},
+		{new(*bool), orMissing(map[string]any{"enum": []any{false, nil}}), `json:"b"`, "nil"}, // "nil" also reads as false
+		{new([]string), orMissing(length("array", "Items", 0)), `json:"b"`, "0"},
+		{new([]string), sent(length("array", "Items", 2)), `json:"b"`, "2"},
+		{new([]string), orMissing(is(nil)), `json:"b"`, "nil"},
+		{new(map[string]string), orMissing(length("object", "Properties", 0)), `json:"b"`, "0"},
+		{new([]byte), orMissing(is("")), `json:"b"`, "0"},
+
+		{new(int), sent(zero), `form:"b,default:1"`, "0"},
+		{new(int), orMissing(is(float64(1))), `form:"b,default:1"`, "1"},
+		{new(int), orMissing(not(zero)), `form:"b,default:1"`, ""},
+		{new(int), orMissing(zero), `form:"b,default:0"`, "0"},
+		{new(int), sent(not(zero)), `form:"b,default:0"`, ""},
+		{new(*int), orMissing(zero), `form:"b,default:0"`, "0"},
+		{new(*int), orMissing(notNull), `form:"b,default:0"`, ""},
+		{new(bool), sent(is(false)), `form:"b,default:true"`, "1"},
+		{new(float32), orMissing(is(0.1)), `form:"b,default:0.1"`, "0.1"},
+		{new(float32), sent(not(zero)), `form:"b,default:1e-50"`, ""}, // too small for a float32, so 0
+		{new([]string), orMissing(length("array", "Items", 2)), `form:"b,default:x|y"`, "2"},
+		{new([]string), sent(is(nil)), `form:"b,default:x|y"`, "nil"},
+		{new([]string), orMissing(notNull), `form:"b,default:x|y"`, ""},
+		{new(textLevel), sent(not(zero)), `form:"b"`, ""}, // any text can be any number
+
+		// Rules no schema can express are left out.
+		{new(int), nil, `json:"b"`, "x"},
+		{new(float64), nil, `json:"b"`, "NaN"},
+		{new([]string), nil, `json:"b"`, "-1"},
+		{new([]byte), nil, `json:"b"`, "2"},
 	} {
-		t.Run(name, func(t *testing.T) {
+		t.Run(fmt.Sprintf("%T %s %s", tc.field, tc.tag, tc.value), func(t *testing.T) {
 			t.Parallel()
-			rules := requireSlice(t, tc.schema["allOf"])
-			for property, condition := range tc.conditions {
-				require.Contains(t, rules, map[string]any{"if": condition, "then": sent(property, set)}, property)
+			rule, opposite, condition := "required_with=B", "required_without=B", tc.want
+			if tc.value != "" {
+				rule, opposite = "required_if=B "+tc.value, "required_unless=B "+tc.value
+				condition = map[string]any{"allOf": []any{tc.want}}
 			}
+			dependent := func(name, rule string) reflect.StructField {
+				tag := fmt.Sprintf(`json:%[1]q form:%[1]q validate:%q`, strings.ToLower(name), rule)
+				return reflect.StructField{Name: name, Type: reflect.TypeFor[string](), Tag: reflect.StructTag(tag)}
+			}
+			field := reflect.StructField{Name: "B", Type: reflect.TypeOf(tc.field).Elem(), Tag: tc.tag}
+			model := reflect.StructOf([]reflect.StructField{field, dependent("C", rule), dependent("D", opposite)})
+			media := fiber.MIMEApplicationJSON
+			if _, isForm := tc.tag.Lookup("form"); isForm {
+				media = fiber.MIMEApplicationForm
+			}
+			spec := rfSpec(t, func(app *fiber.App) {
+				Doc(app.Post("/x", listUsers)).Accepts(reflect.New(model).Elem().Interface(), media)
+			})
+			_, schema := formEntry(t, spec, "/x", media)
+			if tc.want == nil {
+				require.NotContains(t, schema, "allOf")
+				return
+			}
+			require.Equal(t, []any{
+				map[string]any{"if": condition, "then": filledText("c")},
+				map[string]any{"if": not(tc.want), "then": filledText("d")},
+			}, schema["allOf"])
 		})
 	}
-	require.Contains(t, form["allOf"], map[string]any{
-		"if": ifAll(sent("count", is(float64(2)))), "then": orMissing("has_fallback", set),
-	}, "the default of a field meets the rule on it")
+	_, form := formOf(t, struct {
+		A string  `form:"a,default:x" validate:"required_with=B"`
+		B string  `form:"b"`
+		C float32 `form:"c,default:1e-50" validate:"required_with=B"`
+	}{})
+	require.Equal(t, []any{
+		map[string]any{"if": filledText("b"), "then": map[string]any{
+			"properties": map[string]any{"a": map[string]any{"minLength": float64(1)}},
+		}},
+		map[string]any{"if": filledText("b"), "then": map[string]any{
+			"properties": map[string]any{"c": not(zero)}, "required": []any{"c"},
+		}},
+	}, form["allOf"], "a default meets the rule on its field unless it leaves a zero value")
 }
 
 type nullableCountModel struct {

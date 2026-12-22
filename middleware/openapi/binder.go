@@ -447,8 +447,10 @@ func scalarDefault(text string, t reflect.Type) (any, bool) {
 		value, err = strconv.ParseInt(text, 10, t.Bits())
 	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
 		value, err = strconv.ParseUint(text, 10, t.Bits())
-	case reflect.Float32, reflect.Float64:
-		value, err = parseFloat(text)
+	case reflect.Float32:
+		value, err = utils.ParseFloat32(text)
+	case reflect.Float64:
+		value, err = utils.ParseFloat64(text)
 	default:
 		return nil, false
 	}
