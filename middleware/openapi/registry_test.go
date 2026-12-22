@@ -1281,6 +1281,13 @@ type goNameRequest struct {
 	ID *int `uri:",required" json:"id"`
 }
 
+// twiceNamedRequest names one path parameter for two fields. The binder fills the first one, so the document has the
+// second one in the body only.
+type twiceNamedRequest struct {
+	ID   int `uri:"id" json:"id"`
+	Page int `uri:"ID" json:"page"`
+}
+
 // A handler that runs before a typed route checks the parameter with c.Params, so the request must hold the same value.
 func Test_OpenAPI_TypedTakesAPathParameterFromThePathOnly(t *testing.T) {
 	t.Parallel()
@@ -1301,6 +1308,9 @@ func Test_OpenAPI_TypedTakesAPathParameterFromThePathOnly(t *testing.T) {
 	Typed(app, fiber.MethodPost, "/go/:id", func(_ fiber.Ctx, req *goNameRequest) (*strictEcho, error) {
 		return &strictEcho{ID: *req.ID}, nil
 	})
+	Typed(app, fiber.MethodPost, "/twice/:id", func(_ fiber.Ctx, req *twiceNamedRequest) (*strictEcho, error) {
+		return &strictEcho{Page: req.Page, ID: req.ID}, nil
+	})
 
 	for _, tc := range []struct {
 		name, target, body, header, cookie string
@@ -1317,6 +1327,7 @@ func Test_OpenAPI_TypedTakesAPathParameterFromThePathOnly(t *testing.T) {
 		{name: "a parameter of the group", target: "/group/1/users", body: `{"id":2}`, want: strictEcho{ID: 1}},
 		{name: "a parameter named by the field", target: "/go/0", body: `{"id":2}`},
 		{name: "an optional parameter left out", target: "/optional", body: `{"id":2}`},
+		{name: "a parameter of two fields", target: "/twice/0", body: `{"id":2,"page":3}`, want: strictEcho{Page: 3}},
 		// A route without the parameter still takes the field from the other sources, the body first.
 		{name: "no parameter", target: "/users?id=3", body: `{"id":2}`, want: strictEcho{ID: 2}},
 		{name: "no parameter and no value in the body", target: "/users?id=3", body: `{}`, want: strictEcho{ID: 3}},

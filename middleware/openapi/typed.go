@@ -576,8 +576,8 @@ type typedBinding struct {
 
 type locationView struct {
 	view     *sourceView
+	params   map[string]fieldID // of a path view: the field the binder fills from each parameter, see boundFields
 	location ParamLocation
-	params   []string // of a path view: the name of the route parameter of each field
 }
 
 func newTypedBinding(t reflect.Type, method string) *typedBinding {
@@ -590,10 +590,7 @@ func newTypedBinding(t reflect.Type, method string) *typedBinding {
 		if view := newLocationView(t, location); view != nil {
 			source := locationView{location: location, view: view}
 			if location == ParamInPath {
-				for i := range view.typ.NumField() {
-					field := view.typ.Field(i)
-					source.params = append(source.params, tagName(&field, modelTagByLocation[ParamInPath]))
-				}
+				source.params = boundFields(view.typ, modelTagByLocation[ParamInPath])
 			}
 			binding.locations = append(binding.locations, source)
 		}
@@ -742,18 +739,18 @@ func (b *typedBinding) bind(c fiber.Ctx, req any) (fieldSources, error) {
 	return sources, nil
 }
 
-// copyParams copies the fields of a path view whose parameter is one of params, those of the route, into dst, over
-// what the body set: a handler before the typed one may have checked the parameter with c.Params, and the request
-// must hold the value it checked. That goes for a zero value too, and recording its source keeps the later sources
-// from filling it.
+// copyParams copies the fields that the binder filled from params, the parameters of the route, into dst, over what the
+// body set: a handler before the typed one may have checked the parameter with c.Params, and the request must hold the
+// value it checked. That goes for a zero value too, and recording its source keeps the later sources from filling it.
 func (l *locationView) copyParams(dst, view reflect.Value, sources fieldSources, params []string) {
-	for i, path := range l.view.paths {
-		// The decoder matches the name of a parameter in any letter case.
-		if !slices.ContainsFunc(params, func(param string) bool { return utils.EqualFold(param, l.params[i]) }) {
+	for _, param := range params {
+		field, ok := l.params[utilsstrings.ToLower(param)]
+		if !ok {
 			continue
 		}
+		path := l.view.paths[field.index]
 		if target, ok := settableField(dst, path); ok {
-			target.Set(view.Field(i))
+			target.Set(view.Field(field.index))
 			sources[fieldPathKey(path)] = string(ParamInPath)
 		}
 	}
