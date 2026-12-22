@@ -447,9 +447,6 @@ func (reg *schemaRegistry) reachesTag(schema any, tag string) bool {
 	seen := map[reflect.Type]bool{}
 	var reaches func(t reflect.Type) bool
 	reaches = func(t reflect.Type) bool {
-		if t == nil {
-			return false
-		}
 		t = derefElem(t)
 		if seen[t] {
 			return false

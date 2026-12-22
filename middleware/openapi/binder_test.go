@@ -293,6 +293,12 @@ func Test_OpenAPI_NestedFormFields(t *testing.T) {
 	entry, _ = formOf(t, filterItem{})
 	require.NotContains(t, entry, "encoding")
 
+	entry, schema = formOf(t, struct {
+		Item filterItem `form:"item"`
+	}{})
+	require.Equal(t, map[string]any{"item": deepObject}, entry["encoding"])
+	require.Contains(t, schema["properties"], "item")
+
 	_, schema = formOf(t, titledForm{})
 	require.Equal(t, map[string]any{"type": "object", "title": "A form", "properties": map[string]any{"name": stringSchema}}, schema)
 
@@ -329,6 +335,7 @@ type binderOptions struct {
 	Hues     []hue     `form:"hues,default:red|blue" query:"hues,default:red|blue"`
 	Page     int       `form:"page,default:3" query:"page,default:3" validate:"required,min=1"`
 	Bad      int       `form:"bad,default:x" query:"bad,default:x"`
+	Count    uint8     `form:"count,default:7" query:"count,default:7"`
 	Exact    bool      `form:"exact,default:true" query:"exact,default:true"`
 	Flag     bool      `form:"flag,default:on" query:"flag,default:on"`
 }
@@ -349,6 +356,7 @@ func Test_OpenAPI_BinderTagOptions(t *testing.T) {
 		"exact": map[string]any{"type": "boolean", "default": true},
 		"order": map[string]any{"type": "string", "default": "desc"},
 		"bad":   integerSchema,
+		"count": map[string]any{"type": "integer", "default": float64(7)},
 		"flag":  map[string]any{"type": "boolean", "default": true},
 		"hue":   stringSchema,
 		"hues":  map[string]any{"type": "array", "items": stringSchema},
@@ -371,6 +379,7 @@ func Test_OpenAPI_BinderTagOptions(t *testing.T) {
 		bound, err := bindFrom[binderOptions](t, in, "name", "n")
 		require.NoError(t, err)
 		require.Equal(t, 3, bound.Page)
+		require.Equal(t, uint8(7), bound.Count)
 		require.Equal(t, []string{"a", "b"}, bound.Tags)
 		require.True(t, bound.Exact)
 		require.True(t, bound.Flag)
@@ -379,6 +388,14 @@ func Test_OpenAPI_BinderTagOptions(t *testing.T) {
 		_, err = bindFrom[binderOptions](t, in, "page", "1")
 		require.ErrorContains(t, err, "name is empty")
 	}
+	// Text that is no value of the type is no default.
+	type badDefaults struct {
+		Sizes []int      `query:"sizes,default:1|x"`
+		Limit ruledLimit `query:"limit,default:x"`
+	}
+	params, _ = paramsOf(t, ParamInQuery, "/x", badDefaults{})
+	require.NotContains(t, params["query:limit"]["schema"], "default")
+	require.Equal(t, map[string]any{"type": "array", "items": integerSchema}, params["query:sizes"]["schema"])
 	// A JSON body reads no such option.
 	app := fiber.New()
 	type jsonOptions struct {
@@ -518,10 +535,12 @@ func Test_OpenAPI_FormBodyWithAnUnmarshalText(t *testing.T) {
 // neverBound are fields the binder skips, or refuses whatever is sent for them.
 type neverBound struct {
 	Any      any                 `query:"any" form:"any" header:"Any"`
+	Anys     [2]any              `query:"anys" form:"anys" header:"Anys"`
 	AnyMap   map[string]any      `query:"any_map" form:"any_map" header:"Any-Map"`
 	IntMap   map[int]string      `query:"int_map" form:"int_map" header:"Int-Map"`
 	Structs  map[string]point2   `query:"structs" form:"structs" header:"Structs"`
 	ListsBy  map[string][]point2 `query:"lists_by" form:"lists_by" header:"Lists-By"`
+	ArraysBy map[string][2]int   `query:"arrays_by" form:"arrays_by" header:"Arrays-By"`
 	MapTo    *map[string]string  `query:"map_to" form:"map_to" header:"Map-To"`
 	Pointers **int               `query:"pointers" form:"pointers" header:"Pointers"`
 	Dotted   string              `query:"dotted.name" form:"dotted.name" header:"Dotted-Name.X"` //nolint:tagliatelle // the dot is what no key can spell
@@ -565,7 +584,7 @@ func Test_OpenAPI_NeverBoundFieldsAreLeftOut(t *testing.T) {
 	require.Equal(t, map[string]any{"kept": stringSchema}, schema["properties"])
 
 	for _, key := range []string{
-		"any", "any_map[a]", "int_map[1]", "structs[a][X]", "lists_by[a]", "lists_by[a][0][X]", "map_to[a]", "lists", "lists[0]", "pointer", "pointers", "array", "array[0]",
+		"any", "any_map[a]", "int_map[1]", "structs[a][X]", "lists_by[a]", "lists_by[a][0][X]", "map_to[a]", "lists", "lists[0]", "arrays_by[a]", "anys", "anys[0]", "pointer", "pointers", "array", "array[0]",
 		"arrays", "dotted.name", "dotted[name]", "brackets[]", "brackets",
 	} {
 		for _, in := range []string{"query", "form"} {
@@ -616,7 +635,7 @@ func Test_OpenAPI_NeverBoundFieldsAreLeftOut(t *testing.T) {
 	require.Equal(t, stringSchema, params["query:array"]["schema"])
 	require.Equal(t, map[string]any{"type": "array", "items": stringSchema}, params["query:arrays"]["schema"])
 	require.Equal(t, map[string]any{"type": "object", "additionalProperties": stringSchema}, params["query:structs"]["schema"])
-	require.Len(t, params, 5)
+	require.Len(t, params, 6)
 	require.Contains(t, params, "query:lists_by")
 	params, _ = paramsOf(t, ParamInQuery, "/x", neverBound{}, Config{TypeSchemas: map[reflect.Type]any{
 		reflect.TypeFor[[2]int](): map[string]any{"enum": []any{"1,2"}},
