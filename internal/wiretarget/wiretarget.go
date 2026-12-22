@@ -5,6 +5,7 @@ package wiretarget
 
 import (
 	"bytes"
+	"errors"
 	"strings"
 	"sync"
 
@@ -35,10 +36,24 @@ var TimeoutAnswerKey any = timeoutAnswerKey{}
 
 type timeoutHeaderKey struct{}
 
-// TimeoutHeaderKey is the request local under which a middleware in front of timeout.New leaves a
-// func(*fasthttp.ResponseHeader) error that timeout.New runs on the response OnTimeout writes, which does not
-// come back through that middleware.
+// TimeoutHeaderKey is the request local under which a middleware leaves a *TimeoutHeaderPass that timeout.New
+// runs on a response header that does not come back through that middleware.
 var TimeoutHeaderKey any = timeoutHeaderKey{}
+
+// TimeoutHeaderPass is what one middleware does to the response header on the way back.
+type TimeoutHeaderPass struct {
+	Run   func(*fasthttp.ResponseHeader) error
+	Outer *TimeoutHeaderPass // the pass of the middleware in front, nil for the first
+}
+
+// RunUntil runs p and the passes in front of it, innermost first, and stops before end.
+func (p *TimeoutHeaderPass) RunUntil(end *TimeoutHeaderPass, header *fasthttp.ResponseHeader) error {
+	var err error
+	for ; p != nil && p != end; p = p.Outer {
+		err = errors.Join(err, p.Run(header))
+	}
+	return err
+}
 
 // Outcome is what Serve did with a request, and so the answer its caller gives when the handler did not run.
 type Outcome uint8

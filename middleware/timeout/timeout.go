@@ -76,12 +76,18 @@ func New(h fiber.Handler, config ...Config) fiber.Handler {
 		// An enclosing timeout.New whose deadline fires first, or one that already answered,
 		// leaves nothing to guard: a goroutine of our own would time the ctx out a second time.
 		if nested && (req.answered.Load() || enclosingFiresFirst(parent, ctx, deadline)) {
+			var snap *snapshot
+			// Once answered, an abandoned handler may still write to ctx, and OnTimeout will not run.
+			if cfg.OnTimeout != nil && !req.answered.Load() {
+				snap = takeSnapshot(ctx.RequestCtx())
+				defer snap.release()
+			}
 			err := runInline(h, ctx)
 			if parent.Err() != nil || req.answered.Load() {
 				// The enclosing timeout.New answers this request.
 				return err
 			}
-			return handleResult(err, ctx, cfg)
+			return handleResult(err, ctx, cfg, snap)
 		}
 		if !nested {
 			req = new(request)
@@ -141,7 +147,7 @@ func New(h fiber.Handler, config ...Config) fiber.Handler {
 				return err
 			}
 			ctx.SetContext(parent)
-			return handleResult(err, ctx, cfg)
+			return handleResult(err, ctx, cfg, snap)
 
 		case <-tCtx.Done():
 			// Timeout occurred - abandon context and return immediately.
@@ -179,9 +185,9 @@ func runInline(h fiber.Handler, ctx fiber.Ctx) (err error) { //nolint:nonamedret
 }
 
 // handleResult processes the handler's return value
-func handleResult(err error, ctx fiber.Ctx, cfg Config) error {
+func handleResult(err error, ctx fiber.Ctx, cfg Config, snap *snapshot) error {
 	if err != nil && isTimeoutError(err, cfg.Errors) {
-		return invokeOnTimeout(ctx, cfg)
+		return invokeOnTimeout(ctx, cfg, snap)
 	}
 	return err
 }
@@ -316,14 +322,14 @@ func (s *snapshot) runOnTimeout(ctx fiber.Ctx, cfg Config) (resp *fasthttp.Respo
 	orig := ctx.RequestCtx()
 	fctx := new(fasthttp.RequestCtx)
 	resp = &fctx.Response
-	var headerPass func(*fasthttp.ResponseHeader) error
+	var headerPass *wiretarget.TimeoutHeaderPass
 	defer func() {
 		if p := recover(); p != nil {
 			answerPanic(resp, "OnTimeout", p)
 			err = fiber.ErrInternalServerError
 		}
 		if headerPass != nil {
-			if passErr := runHeaderPass(headerPass, resp); passErr != nil {
+			if passErr := runHeaderPass(headerPass, nil, resp); passErr != nil {
 				err = errors.Join(err, passErr)
 			}
 		}
@@ -338,9 +344,7 @@ func (s *snapshot) runOnTimeout(ctx fiber.Ctx, cfg Config) (resp *fasthttp.Respo
 		fctx.SetUserValue(l.key, l.value)
 	}
 	// The response goes out past the middleware in front, which left this pass for it (encryptcookie).
-	if pass, ok := fctx.UserValue(wiretarget.TimeoutHeaderKey).(func(*fasthttp.ResponseHeader) error); ok {
-		headerPass = pass
-	}
+	headerPass = s.headerPass()
 
 	app := ctx.App()
 	c := app.AcquireCtx(fctx)
@@ -348,8 +352,37 @@ func (s *snapshot) runOnTimeout(ctx fiber.Ctx, cfg Config) (resp *fasthttp.Respo
 	return resp, cfg.OnTimeout(c)
 }
 
-// runHeaderPass runs pass on the header of resp. A panic there answers 500 without the cookies it left unfinished.
-func runHeaderPass(pass func(*fasthttp.ResponseHeader) error, resp *fasthttp.Response) (err error) { //nolint:nonamedreturns // Uses recover() to overwrite the error
+// headerPass returns the innermost response pass registered before the snapshot, or nil.
+func (s *snapshot) headerPass() *wiretarget.TimeoutHeaderPass {
+	for _, l := range s.locals {
+		if pass, ok := l.value.(*wiretarget.TimeoutHeaderPass); ok && l.key == wiretarget.TimeoutHeaderKey {
+			return pass
+		}
+	}
+	return nil
+}
+
+// restoreHeader gives resp the header the handler started with, after a handler that returned.
+func (s *snapshot) restoreHeader(ctx fiber.Ctx, resp *fasthttp.Response) {
+	// The close flag is about the connection, not the response the handler gave up on.
+	closeConn := resp.ConnectionClose()
+	s.resp.CopyTo(&resp.Header)
+	if closeConn {
+		resp.SetConnectionClose()
+	}
+	// The middleware behind the snapshot are done with the header they saw, so run their passes on this one
+	// (encryptcookie). Those in front of it still run on the way back.
+	if pass, ok := ctx.Locals(wiretarget.TimeoutHeaderKey).(*wiretarget.TimeoutHeaderPass); ok {
+		if err := runHeaderPass(pass, s.headerPass(), resp); err != nil {
+			// The pass took out what it could not finish, so OnTimeout can still answer.
+			log.Errorw("response pass failed in timeout handler", "error", err)
+		}
+	}
+}
+
+// runHeaderPass runs pass and those in front of it, up to end, on the header of resp.
+// A panic there answers 500 without the cookies it left unfinished.
+func runHeaderPass(pass, end *wiretarget.TimeoutHeaderPass, resp *fasthttp.Response) (err error) { //nolint:nonamedreturns // Uses recover() to overwrite the error
 	defer func() {
 		if p := recover(); p != nil {
 			resp.Header.DelAllCookies()
@@ -357,7 +390,7 @@ func runHeaderPass(pass func(*fasthttp.ResponseHeader) error, resp *fasthttp.Res
 			err = fiber.ErrInternalServerError
 		}
 	}()
-	return pass(&resp.Header)
+	return pass.RunUntil(end, &resp.Header)
 }
 
 // answerPanic logs a panic recovered in what of the timeout response and makes resp the 500 response.
@@ -377,13 +410,17 @@ func (s *snapshot) release() {
 	snapshotPool.Put(s)
 }
 
-// invokeOnTimeout calls the OnTimeout handler if configured
-func invokeOnTimeout(ctx fiber.Ctx, cfg Config) error {
+// invokeOnTimeout calls the OnTimeout handler if configured.
+// snap holds the response headers the handler started with.
+func invokeOnTimeout(ctx fiber.Ctx, cfg Config, snap *snapshot) error {
 	if cfg.OnTimeout != nil {
 		// OnTimeout starts from an empty response, as after the deadline, so what the
 		// handler wrote before it gave up is never sent as the timeout response.
 		resp := ctx.Response()
+		snap.restoreHeader(ctx, resp)
 		resp.ResetBody()
+		resp.SkipBody = false
+		resp.ImmediateHeaderFlush = false
 		resp.SetStatusCode(fiber.StatusOK)
 		err := cfg.OnTimeout(ctx)
 		// Left as it is, the response would go out as an empty 200. A stream is a
