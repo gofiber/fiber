@@ -1926,17 +1926,19 @@ func Test_OpenAPI_TypedBodySharedNames(t *testing.T) {
 	}
 }
 
-func Test_cborFieldName(t *testing.T) {
+func Test_BinaryFieldNames(t *testing.T) {
 	t.Parallel()
-	for tag, want := range map[reflect.StructTag]viewName{
-		"":                            {name: "ID"},
-		`json:"id"`:                   {name: "id", tagged: true},
-		`json:"id" cbor:"1,keyasint"`: {name: "1", tagged: true},
-		`json:"id" cbor:",omitempty"`: {name: "ID", tagged: true},
-		`json:"-"`:                    {},
-		`json:"id" cbor:"-"`:          {},
+	for tag, want := range map[reflect.StructTag]struct{ cbor, msgpack viewName }{
+		"":                               {cbor: viewName{name: "ID"}, msgpack: viewName{name: "ID"}},
+		`json:"id"`:                      {cbor: viewName{name: "id", tagged: true}, msgpack: viewName{name: "ID"}},
+		`json:"-"`:                       {msgpack: viewName{name: "ID"}},
+		`cbor:"1,keyasint" msgpack:"n"`:  {cbor: viewName{name: "1", tagged: true}, msgpack: viewName{name: "n", tagged: true}},
+		`cbor:",omitempty" msgpack:","`:  {cbor: viewName{name: "ID", tagged: true}, msgpack: viewName{name: "ID"}},
+		`json:"id" cbor:"-" msgpack:"-"`: {},
 	} {
-		require.Equal(t, want, cborFieldName(&reflect.StructField{Name: "ID", Tag: tag}), tag)
+		field := reflect.StructField{Name: "ID", Tag: tag}
+		require.Equal(t, want.cbor, cborFieldName(&field), tag)
+		require.Equal(t, want.msgpack, msgpackFieldName(&field), tag)
 	}
 }
 

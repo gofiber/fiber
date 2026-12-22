@@ -1382,6 +1382,12 @@ func Test_OpenAPI_TextDoesNotLeadBack(t *testing.T) {
 		Size int `query:"size,default:1"`
 	}](t, 1)
 	expectNext[struct{ *FilledPart }](t, 1)
+	// The binder does not see a field tagged "-", nor the default in it.
+	expectNext[struct {
+		Skipped struct {
+			Size int `query:"size,default:1"`
+		} `query:"-"`
+	}](t, 0)
 }
 
 // expectNext binds next=1 to a textCycle and checks the value of NextPart and that next is documented when it is set.
