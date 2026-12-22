@@ -1881,6 +1881,20 @@ type OtherName struct {
 	Name string `json:"other"`
 }
 
+// binaryNames has two CBOR keys written 1, a text and an integer, and two fields that share the Go name of a third in
+// MessagePack.
+type binaryNames struct {
+	IntegerKey
+	Text   string `json:"text" cbor:"1"` //nolint:revive // a text key of digits, beside the integer key
+	Name   string `json:"name"`
+	First  string `json:"first" msgpack:"Name"`
+	Second string `json:"second" msgpack:"Name"`
+}
+
+type IntegerKey struct {
+	Integer string `json:"integer" cbor:"1,keyasint"`
+}
+
 func Test_OpenAPI_TypedBodySharedNames(t *testing.T) {
 	t.Parallel()
 	app := fiber.New(fiber.Config{
@@ -1895,6 +1909,9 @@ func Test_OpenAPI_TypedBodySharedNames(t *testing.T) {
 	})
 	Typed(app, fiber.MethodPost, "/two", func(_ fiber.Ctx, req *twoGoNames) (*userResponse, error) {
 		return echo(req.RightName.Name, req.OtherName.Name, req.First, req.Second)
+	})
+	Typed(app, fiber.MethodPost, "/binary", func(_ fiber.Ctx, req *binaryNames) (*userResponse, error) {
+		return echo(req.Integer, req.Text, req.Name, req.First, req.Second)
 	})
 
 	// The form binder reads the first of several fields with a name, whether a tag names it or not, in any case.
@@ -1915,12 +1932,16 @@ func Test_OpenAPI_TypedBodySharedNames(t *testing.T) {
 	require.NoError(t, err)
 	binary, err := cbor.Marshal(names)
 	require.NoError(t, err)
+	keys, err := cbor.Marshal(map[any]string{1: "a", "1": "b", "name": "c"})
+	require.NoError(t, err)
 	for _, tc := range []struct{ path, mediaType, body, want string }{
 		{path: "/shared", mediaType: fiber.MIMEApplicationMsgPack, body: string(packed), want: "|||c|a|d"},
 		{path: "/shared", mediaType: fiber.MIMEApplicationCBOR, body: string(binary), want: "|||c|a|d"},
 		{path: "/shared", mediaType: fiber.MIMEApplicationForm, body: "left=a&width=b&other=c&name=d&size=e", want: "a|b||c|d|e"},
 		{path: "/two", mediaType: fiber.MIMEApplicationMsgPack, body: string(packed), want: "a|||"},
 		{path: "/two", mediaType: fiber.MIMEApplicationCBOR, body: string(binary), want: "a|f||"},
+		{path: "/binary", mediaType: fiber.MIMEApplicationCBOR, body: string(keys), want: "a|b|c||"},
+		{path: "/binary", mediaType: fiber.MIMEApplicationMsgPack, body: string(packed), want: "||||"},
 	} {
 		apptest.ExpectBody(t, app, strictPost(tc.path, tc.mediaType, tc.body), fiber.StatusOK, `{"echo":"`+tc.want+`"}`)
 	}
@@ -1932,13 +1953,41 @@ func Test_BinaryFieldNames(t *testing.T) {
 		"":                               {cbor: viewName{name: "ID"}, msgpack: viewName{name: "ID"}},
 		`json:"id"`:                      {cbor: viewName{name: "id", tagged: true}, msgpack: viewName{name: "ID"}},
 		`json:"-"`:                       {msgpack: viewName{name: "ID"}},
-		`cbor:"1,keyasint" msgpack:"n"`:  {cbor: viewName{name: "1", tagged: true}, msgpack: viewName{name: "n", tagged: true}},
+		`cbor:"1" msgpack:"n"`:           {cbor: viewName{name: "1", tagged: true}, msgpack: viewName{name: "n", tagged: true}},
+		`cbor:"1,keyasint"`:              {cbor: viewName{name: "\x001", tagged: true}, msgpack: viewName{name: "ID"}},
+		`json:"+01,omitempty,keyasint"`:  {cbor: viewName{name: "\x001", tagged: true}, msgpack: viewName{name: "ID"}},
 		`cbor:",omitempty" msgpack:","`:  {cbor: viewName{name: "ID", tagged: true}, msgpack: viewName{name: "ID"}},
 		`json:"id" cbor:"-" msgpack:"-"`: {},
 	} {
 		field := reflect.StructField{Name: "ID", Tag: tag}
 		require.Equal(t, want.cbor, cborFieldName(&field), tag)
 		require.Equal(t, want.msgpack, msgpackFieldName(&field), tag)
+	}
+}
+
+// queryAndDecoder decodes its own JSON, but has no field for a body.
+type queryAndDecoder struct {
+	Page int `query:"page"`
+}
+
+func (*queryAndDecoder) UnmarshalJSON([]byte) error { return errors.New("not a body") }
+
+func Test_OpenAPI_TypedRunsUnmarshalJSONForFieldsBehindAnUnexportedPointer(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	Typed(app, fiber.MethodPost, "/query", func(_ fiber.Ctx, _ *queryAndDecoder) (*Empty, error) { return &Empty{}, nil })
+	apptest.Expect(t, app, rfJSONPost("/query?page=1", `{}`), fiber.StatusNoContent)
+	handler := func(_ fiber.Ctx, _ *fillsItself) (*Empty, error) { return &Empty{}, nil }
+	Typed(app, fiber.MethodPost, "/any", handler)
+	Typed(app, fiber.MethodPost, "/strict", handler, WithStrictBody())
+	for _, path := range []string{"/any", "/strict"} {
+		apptest.Expect(t, app, rfJSONPost(path, `{"deep":3}`), fiber.StatusNoContent)
+		for _, body := range []string{`{"deep":`, `{"deep":"three"}`} {
+			apptest.Expect(t, app, rfJSONPost(path, body), fiber.StatusBadRequest)
+		}
+		operation := modelOperation(t, modelSpec(t, app), path, "post")
+		content := requireMap(t, requireMap(t, operation["requestBody"])["content"])
+		require.Equal(t, []string{fiber.MIMEApplicationJSON}, rfKeys(content))
 	}
 }
 

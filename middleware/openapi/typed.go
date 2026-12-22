@@ -473,11 +473,11 @@ func bodyMediaTypes(t reflect.Type) []string {
 		}
 	}
 	switch {
-	case anyField(t, map[reflect.Type]bool{}, embedsBodyStruct, jsonField):
+	case anyBodyField(t, jsonField):
 		return nil
-	case anyField(t, map[reflect.Type]bool{}, embedsBodyStruct, tagged(tagForm)):
+	case anyBodyField(t, tagged(tagForm)):
 		return []string{fiber.MIMEApplicationForm, fiber.MIMEMultipartForm}
-	case anyField(t, map[reflect.Type]bool{}, embedsBodyStruct, tagged(tagXML)):
+	case anyBodyField(t, tagged(tagXML)):
 		return []string{fiber.MIMEApplicationXML}
 	default:
 		return nil
@@ -507,8 +507,16 @@ func hasTaggedField(t reflect.Type, tag string) bool {
 
 // hasBodyFields reports whether a struct has a field bound from the body: one with a body tag, or one with no
 // tag for another location.
-func hasBodyFields(t reflect.Type) bool {
-	return anyField(t, map[reflect.Type]bool{}, embedsBodyStruct, isBodyField)
+func hasBodyFields(t reflect.Type) bool { return anyBodyField(t, isBodyField) }
+
+// anyBodyField reports whether a body can fill a field of t that matches. Only the UnmarshalJSON of t itself can fill
+// one behind an unfillable embedded pointer.
+func anyBodyField(t reflect.Type, match func(*reflect.StructField) bool) bool {
+	decodesItself := reflect.PointerTo(t).Implements(jsonUnmarshalerType)
+	descend := func(field *reflect.StructField) bool {
+		return embedsBodyStruct(field) && (decodesItself || !unfillableEmbed(field))
+	}
+	return anyField(t, map[reflect.Type]bool{}, descend, match)
 }
 
 // isBodyField reports whether a field is bound from the body: it has a body tag other than "-", or no tag at all
@@ -549,8 +557,7 @@ func embedsBodyStruct(field *reflect.StructField) bool {
 	return embedsStruct(field) && name == ""
 }
 
-// anyField reports whether a struct has an exported field that matches and that a request can fill, searching the
-// embedded structs descend accepts.
+// anyField reports whether a struct has an exported field that matches, searching the embedded structs descend accepts.
 func anyField(t reflect.Type, seen map[reflect.Type]bool, descend, match func(*reflect.StructField) bool) bool {
 	if t.Kind() != reflect.Struct || seen[t] {
 		return false
@@ -558,9 +565,6 @@ func anyField(t reflect.Type, seen map[reflect.Type]bool, descend, match func(*r
 	seen[t] = true
 	for i := range t.NumField() {
 		field := t.Field(i)
-		if unfillableEmbed(&field) {
-			continue
-		}
 		if descend(&field) {
 			if anyField(derefType(field.Type), seen, descend, match) {
 				return true
@@ -602,19 +606,23 @@ func newTypedBinding(t reflect.Type, method string) *typedBinding {
 			binding.locations = append(binding.locations, locationView{location: location, view: view})
 		}
 	}
-	if !isBodylessMethod(method) {
-		binding.body = newBodyView(t)
-		if binding.body != nil {
-			if reflect.PointerTo(t).Implements(jsonUnmarshalerType) {
-				// Its own UnmarshalJSON decides which keys mean what, so the body is decoded into the type itself.
-				binding.root = t
-				binding.paramOnly = newParamOnlyTypes()
-				binding.paramOnly.mark(t)
-				binding.paramOnly.prepare(t)
-			} else {
-				binding.paramOnly = binding.body.isolateNested()
-			}
+	if isBodylessMethod(method) || !hasBodyFields(t) {
+		return binding
+	}
+	binding.body = newBodyView(t)
+	switch {
+	case reflect.PointerTo(t).Implements(jsonUnmarshalerType):
+		// Its own UnmarshalJSON decides which keys mean what, so the body is decoded into the type itself.
+		binding.root = t
+		binding.paramOnly = newParamOnlyTypes()
+		binding.paramOnly.mark(t)
+		binding.paramOnly.prepare(t)
+		if binding.body == nil {
+			binding.body = &sourceView{} // each field is behind an unfillable embedded pointer, so none is copied
 		}
+	case binding.body != nil:
+		binding.paramOnly = binding.body.isolateNested()
+	default:
 	}
 	return binding
 }
@@ -681,15 +689,22 @@ var bodyDecoders = [...]viewDecoder{
 }
 
 // cborFieldName names a field as github.com/fxamacker/cbor does: by its cbor tag, else by its json tag, else by its Go
-// name. A tag that has only options counts as well when two fields share a name.
+// name. A tag that has only options counts as well when two fields share a name. An integer key (keyasint) is not the
+// text key of the same digits, and has one name however it is written.
 func cborFieldName(field *reflect.StructField) viewName {
 	tag := fieldTag(field, tagCBOR)
 	if tag == "-" {
 		return viewName{}
 	}
-	name, _, _ := strings.Cut(tag, ",")
+	name, options, _ := strings.Cut(tag, ",")
 	if name == "" {
 		name = field.Name
+	}
+	if slices.Contains(strings.Split(options, ","), "keyasint") {
+		if key, err := strconv.Atoi(name); err == nil {
+			name = strconv.Itoa(key)
+		}
+		name = "\x00" + name
 	}
 	return viewName{name: name, tagged: tag != ""}
 }
@@ -1027,10 +1042,14 @@ func declaredBeside(a, b []int) bool {
 func keepGoNames(candidates []viewCandidate, dominant map[string]int, readByJSON func(i int) bool) {
 	tagged := map[string]bool{}
 	for i := range candidates {
-		name := msgpackFieldName(&candidates[i].field)
-		tagged[name.name] = tagged[name.name] || name.tagged
-		if winner, ok := dominant[name.name]; ok && winner == noField && !tagged[name.name] && readByJSON(i) {
-			dominant[name.name] = i
+		if name := msgpackFieldName(&candidates[i].field); name.tagged {
+			tagged[name.name] = true
+		}
+	}
+	for i := range candidates {
+		name := msgpackFieldName(&candidates[i].field).name
+		if winner, ok := dominant[name]; ok && winner == noField && !tagged[name] && readByJSON(i) {
+			dominant[name] = i
 		}
 	}
 }
