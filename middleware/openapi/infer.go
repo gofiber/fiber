@@ -287,8 +287,8 @@ func newRoutePolicy(cfg *Config, env specEnv) routePolicy {
 type routeFacts struct {
 	doc                *Operation // the route's own copy of its documentation, never nil
 	security           *[]map[string][]string
-	defaultResponses   map[string]RouteResponse // from Config.Defaults, for the statuses the route does not declare
-	answered           map[string]RouteResponse // what the route answered, as Learn learned it, by status
+	defaultResponses   map[string]RouteResponse     // from Config.Defaults, for the statuses the route does not declare
+	answered           map[string][]learnedResponse // what the route answered, as Learn learned it, by status
 	defaultParams      []RouteParameter
 	defaultSecurity    *[]map[string][]string // from Config.Defaults, for a route that sets none and has no authentication inferred
 	host               string                 // the effective host pattern of a domain route, or "" for any host
@@ -329,7 +329,7 @@ func resolveRoute(r *fiber.Route, covering []coveringMiddleware, policy *routePo
 		bodyType:        doc.Consumes,
 		bound:           bound,
 		boundBadRequest: boundBadRequest,
-		answered:        learnedResponses(learned.responses),
+		answered:        byStatus(learned.responses),
 		documentsInput: doc.RequestBody != nil || len(doc.ParameterModels) > 0 ||
 			len(doc.Parameters) > 0 || len(bound) > 0,
 	}

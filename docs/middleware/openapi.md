@@ -74,7 +74,7 @@ restart when the route table changes.
 
 To document what your handlers read and answer without describing it, call
 `openapi.Learn(app)` before you register routes. Each route then documents the
-structs it [binds](#documented-from-what-handlers-bind) and the values it
+structs it [binds](#documented-from-what-handlers-bind) and every response it
 [answers](#documented-from-what-handlers-answer) with, once requests have
 reached it:
 
@@ -758,8 +758,9 @@ openapi.Typed(app, fiber.MethodPut, "/users/:id", upsertUser,
 ```
 
 A status without a body (`1xx`, `204`, `205`, `304`) is answered without one.
-An unlisted status is still sent but not documented, and one outside 100 to 599
-makes the route answer `500`. Several `WithStatus` options add up; the first
+An unlisted status is still sent, but documented only once
+[`openapi.Learn`](#documented-from-what-handlers-answer) has seen it, and one
+outside 100 to 599 makes the route answer `500`. Several `WithStatus` options add up; the first
 status of the first one is the default. `Typed` panics on a listed status
 outside 100 to 599 and on `WithStatus()` with none.
 
@@ -1171,9 +1172,8 @@ Either way, `Body` fails a body whose media type no binder reads with
 
 ### Documented from what handlers answer
 
-A value that `c.JSON`, `c.XML`, `c.CBOR` or `c.MsgPack` sends documents a
-response once [`openapi.Learn`](#learned-at-run-time) has seen it, with the
-status and the media type it was sent with:
+Every response documents itself once [`openapi.Learn`](#learned-at-run-time) has
+seen it, with the status and the media type it was sent with:
 
 ```go
 type User struct {
@@ -1202,6 +1202,9 @@ After one request of each kind, `POST /users` documents a `201` with the `User`
 component, and a `409` with an object whose `error` is a string. No route
 declares anything.
 
+A value that `c.JSON`, `c.XML`, `c.CBOR` or `c.MsgPack` sends is described by
+what it holds:
+
 | Value sent | Documented as |
 |:-----------|:--------------|
 | a struct, a list or a map of a Go type | what `Returns` documents for it |
@@ -1211,12 +1214,34 @@ declares anything.
 | `[]any` | a list of the types its elements had |
 | several types for one status | `anyOf` |
 
-What the route declares wins: a response from `Returns`, `Response` or
-`ErrorsFrom` is not learned over, and a status it does not declare is added.
-A learned response comes before those of [recognized
-middleware](#recognized-middleware), which still add their headers, those of
-`Defaults` and the `400` of a failed bind. The default `200` (or `204` for
-`DELETE`) goes once the route has answered with a status below 400.
+Every other answer is described by its status, its media type and its headers:
+
+| Answer | Documented as |
+|:-------|:--------------|
+| `SendStatus`, `SendString`, `Render`, the default error handler | text: a string under the media type sent |
+| `NoContent`, a status without a body | the status, without content |
+| `Redirect`, or a `201` or `202` with a `Location` | the status, with the `Location` header |
+| `SendFile`, `Download`, bytes | a binary string under the media type sent, or `*/*` for a route that sent more than 8 |
+| JSON, XML, CBOR or MessagePack that Fiber did not encode, such as `c.Send` of a stored document | the media type, without a schema |
+| a WebSocket upgrade | a `101` |
+
+A response is documented as it was sent, once it is complete, so a status set
+after the value, an error returned after it and a `Use` handler that wraps it
+all count. It belongs to the route the request was for, whoever answered. When a middleware of your
+own refuses a request with a `401`, the route it was for documents the `401`,
+and the others do not until they are refused too; a route the middleware lets
+through, such as `/login`, never does. Use `Defaults` or `Config.Middleware` to
+document a refusal on every route from startup.
+
+What the route declares wins, and what it leaves open is filled in:
+`Response(201, "Created")` keeps its description and gets the learned body, and
+so do the errors of `Errors` and `ErrorsFrom`, unless `ErrorSchema` describes
+them. A status the route does not declare is added, on a [typed
+route](#typed-routes) too, whose errors are learned this way. A learned response
+comes before those of [recognized middleware](#recognized-middleware), which
+still add their headers, those of `Defaults` and the `400` of a failed bind. The
+default `200` (or `204` for `DELETE`) goes once the route has answered with a
+status below 400.
 
 :::caution Key names are published
 Learning publishes the Go types a route sends and the key names of a `fiber.Map`
@@ -1240,28 +1265,21 @@ properties, or any value) for as long as the process runs.
 
 Not learned:
 
-- what is sent while a `Use` handler is the last one matched, such as the
-  refusal of a middleware or the JSON of a `404` for a path no route has:
-  it does not belong to one route. Document it with `Defaults` or
-  `Config.Middleware`;
-- the answers of typed routes, which document their response type already, their
-  errors included ([`WithErrorsFrom`](#error-responses-of-a-typed-route)
-  documents those), and the answers of automatic `HEAD` routes;
-- `SendString`, `SendStatus`, `NoContent`, `SendFile`, streams, `Render` and
-  `JSONP`, which send no value to describe. The default error handler sends
-  text, so the errors it answers are not learned either;
-- a status set after the value is encoded: `c.JSON(v)` followed by
-  `c.Status(201)` is learned as a `200`.
+- the answer to a request no route was for, such as the `404` of an unmatched
+  path, or a middleware's refusal of one;
+- the answers of automatic `HEAD` routes;
+- what a handler sends after the [`timeout`](./timeout.md) middleware gave up on
+  it, on a connection it dropped or took over, or as events of a stream, whose
+  `200` is documented as text. [`TypedSSE`](#typed-event-streams) describes
+  events.
 
-Every value a request encodes is learned, also one that is replaced before it is
-sent: a handler that sends JSON and then fails documents both answers, and a
-`Use` handler that wraps the answer after `c.Next()` documents the wrapper beside
-what it wraps. Declare the response with `Returns` where that is wrong.
+A `500` is learned like any other status, also when it comes from a bug.
 
 ### Learned at run time
 
-`openapi.Learn(app)` registers an [`OnBind`](../api/hooks.md#onbind) and an
-[`OnEncode`](../api/hooks.md#onencode) hook on the app; a second call does
+`openapi.Learn(app)` registers an [`OnBind`](../api/hooks.md#onbind), an
+[`OnEncode`](../api/hooks.md#onencode) and an
+[`OnResponse`](../api/hooks.md#onresponse) hook on the app; a second call does
 nothing. The first time a route binds a struct from a source, with a media type
 and an auto handling setting, the bind is stored for the route, and so is each
 answer that shows something its earlier ones did not. Both are stored by route
@@ -1311,9 +1329,9 @@ Of the binds, these are not learned:
 
 The document fills in only as requests arrive, can differ between instances,
 and starts empty again when the process restarts. A bind costs a lookup of a few
-tens of nanoseconds, and so does an answer of a Go type; one that holds untyped
-data is compared key by key, a few hundred nanoseconds for a small `fiber.Map`.
-Neither a Go type nor a `fiber.Map` allocates once the route has learned it.
+tens of nanoseconds, and an answer about 200, or 500 with a small `fiber.Map`,
+which is compared key by key. Neither a Go type nor a `fiber.Map` allocates once
+the route has learned it.
 What must be documented from startup, declare on the route with `Params`,
 `Accepts` and `Returns`, or use a [typed route](#typed-routes).
 `openapi.Generate` leaves out what was learned, so what it returns does not

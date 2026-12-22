@@ -111,6 +111,21 @@ func sketch(shape *valueShape) string {
 	return strings.Join(forms, " | ")
 }
 
+// requireCombines asserts that the shapes of single values combine into the shape of all of them, which has the sketch
+// want, and that a shape that shows nothing new leaves it as it is.
+func requireCombines(t *testing.T, want string, values []any) {
+	t.Helper()
+	var shape *valueShape
+	for _, value := range values {
+		shape = shape.combine(shapeOf(value))
+	}
+	require.Equal(t, want, sketch(shape), "combined")
+	require.Same(t, shape, shape.combine(shapeOf(values[len(values)-1])), "a shape that shows nothing new")
+	require.Same(t, shape, shape.combine(shape))
+	require.Same(t, shape, shape.combine(nil))
+	require.LessOrEqual(t, shape.size(), maxShapeParts)
+}
+
 func Test_observe(t *testing.T) {
 	t.Parallel()
 	var nilUser *shapeUser
@@ -159,6 +174,7 @@ func Test_observe(t *testing.T) {
 			for _, value := range tc.values[len(tc.values)-1:] {
 				require.Same(t, shape, observe(shape, value, tagJSON), "a value that shows nothing new keeps the shape")
 			}
+			requireCombines(t, tc.want, tc.values)
 		})
 	}
 }
@@ -188,15 +204,26 @@ func Test_observe_FieldsOfTheFormat(t *testing.T) {
 	}
 }
 
+// numberedMap has n keys that look like field names.
+func numberedMap(n int) fiber.Map {
+	m := fiber.Map{}
+	for i := range n {
+		m["k"+strconv.Itoa(i)] = i
+	}
+	return m
+}
+
+// wideMap has more parts than a response keeps: 64 keys of 64 keys each.
+func wideMap() fiber.Map {
+	wide := fiber.Map{}
+	for key := range numberedMap(maxShapeKeys) {
+		wide[key] = numberedMap(maxShapeKeys)
+	}
+	return wide
+}
+
 func Test_observe_Bounds(t *testing.T) {
 	t.Parallel()
-	numbered := func(n int) fiber.Map {
-		m := fiber.Map{}
-		for i := range n {
-			m["k"+strconv.Itoa(i)] = i
-		}
-		return m
-	}
 	nested := func(depth int) any {
 		var v any = 1
 		for range depth {
@@ -204,10 +231,7 @@ func Test_observe_Bounds(t *testing.T) {
 		}
 		return v
 	}
-	wide := fiber.Map{} // 64 keys of 64 keys each
-	for key := range numbered(maxShapeKeys) {
-		wide[key] = numbered(maxShapeKeys)
-	}
+	wide := wideMap()
 	type (
 		a struct{ A int }
 		b struct{ A int }
@@ -218,8 +242,8 @@ func Test_observe_Bounds(t *testing.T) {
 		want   string
 		values []any
 	}{
-		{name: "more keys than an object keeps", values: []any{numbered(maxShapeKeys + 1)}, want: "object"},
-		{name: "keys added until there are more", values: []any{numbered(maxShapeKeys), fiber.Map{"other": 1}}, want: "object"},
+		{name: "more keys than an object keeps", values: []any{numberedMap(maxShapeKeys + 1)}, want: "object"},
+		{name: "keys added until there are more", values: []any{numberedMap(maxShapeKeys), fiber.Map{"other": 1}}, want: "object"},
 		{name: "more types than a position keeps", values: manyTypes, want: "any"},
 		{name: "as many types as a position keeps", values: manyTypes[:8], want: "a | b | int | string | bool | float64 | int8 | uint"},
 		{name: "deeper than a shape goes", values: []any{nested(9)}, want: "[[[[[[[[any]]]]]]]]"},
@@ -236,6 +260,7 @@ func Test_observe_Bounds(t *testing.T) {
 			for _, value := range tc.values {
 				require.Same(t, shape, observe(shape, value, tagJSON), "a bound that was reached holds for good")
 			}
+			requireCombines(t, tc.want, tc.values)
 		})
 	}
 }
@@ -449,5 +474,35 @@ func Test_formatTag(t *testing.T) {
 		"application/vnd.a+cbor": tagCBOR, "application/x-msgpack": tagMsgPack, "application/x-custom": "", "": "",
 	} {
 		require.Equal(t, want, formatTag(media), media)
+	}
+}
+
+// Test_valueShape_combine covers what the rows of Test_observe do not, whose shapes are each of one value: shapes that
+// saw several values, with keys and fields of their own in both, and the forms that replace one another.
+func Test_valueShape_combine(t *testing.T) {
+	t.Parallel()
+	plain := fiber.Map{"a@b.c": 1}
+	for _, tc := range []struct {
+		name        string
+		want        string
+		left, right []any
+	}{
+		{name: "keys both saw every time stay required", left: []any{fiber.Map{"a": 1, "b": 1}, fiber.Map{"a": 1}}, right: []any{fiber.Map{"a": "x", "c": 1}}, want: "{a: int | string, b?: int, c?: int}"},
+		{name: "a key that is optional in either is", left: []any{fiber.Map{"a": 1}}, right: []any{fiber.Map{"a": 1}, fiber.Map{}}, want: "{a?: int}"},
+		{name: "a plain object replaces the keys", left: []any{fiber.Map{"a": 1}, 1}, right: []any{plain}, want: "object | int"},
+		{name: "a plain object stays one", left: []any{plain}, right: []any{fiber.Map{"a": 1}}, want: "object"},
+		{name: "untyped fields", left: []any{shapeEnvelope{Data: 1}}, right: []any{shapeEnvelope{Meta: "x"}}, want: "shapeEnvelope(Data: int | null, Meta: string | null)"},
+		{name: "a position of any value", left: []any{1}, right: []any{1, "a", true, 1.5, int8(1), uint(1), int16(1), int32(1), int64(1)}, want: "any"},
+		{name: "a response that reached its bound", left: []any{shapeUser{}}, right: []any{shapeEnvelope{Data: wideMap()}}, want: "shapeUser | shapeEnvelope"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			left, right := shapeOf(tc.left...), shapeOf(tc.right...)
+			before := sketch(left)
+			combined := left.combine(right)
+			require.Equal(t, tc.want, sketch(combined))
+			require.Equal(t, before, sketch(left), "a shape is never changed")
+			require.Same(t, combined, combined.combine(right))
+		})
 	}
 }

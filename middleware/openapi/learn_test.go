@@ -16,11 +16,21 @@ import (
 	"github.com/gofiber/fiber/v3/middleware/keyauth"
 	"github.com/gofiber/utils/v2"
 	"github.com/stretchr/testify/require"
+	"github.com/valyala/fasthttp"
 )
 
 // tagFilter has a slice field, so two values of it cannot be compared with ==.
 type tagFilter struct {
 	Tags []string `query:"tags"`
+}
+
+// learnedBindCount counts the binds learned for the routes of app.
+func learnedBindCount(app *fiber.App) int {
+	count := 0
+	for _, docs := range learnedSnapshot(app) {
+		count += len(docs.binds)
+	}
+	return count
 }
 
 func Test_OpenAPI_LearnBindingsDocumentsWhatRan(t *testing.T) {
@@ -61,7 +71,7 @@ func Test_OpenAPI_LearnBindingsSkipsTypedRoutes(t *testing.T) {
 	apptest.Expect(t, app, "/g?q=x", fiber.StatusNoContent)
 	// The automatic HEAD route of /g carries no documentation, so only its being automatic keeps it out.
 	apptest.Expect(t, app, apptest.Req(fiber.MethodHead, "/g?q=x"), fiber.StatusNoContent)
-	require.Equal(t, uint64(0), learnedRevision(app), "neither Typed's own binds nor its middleware's are stored")
+	require.Zero(t, learnedBindCount(app), "neither Typed's own binds nor its middleware's are stored")
 }
 
 func Test_OpenAPI_LearnBindingsCoverTypedRoutes(t *testing.T) {
@@ -72,7 +82,7 @@ func Test_OpenAPI_LearnBindingsCoverTypedRoutes(t *testing.T) {
 	Typed(app, fiber.MethodPost, "/t/:id", func(_ fiber.Ctx, _ *userRequest) (*Empty, error) { return &Empty{}, nil })
 	app.Use(New())
 	apptest.Expect(t, app, rfJSONPost("/t/1?q=x", `{"name":"a"}`), fiber.StatusNoContent)
-	require.Equal(t, uint64(1), learnedRevision(app), "the Use bind, and none of the typed route's own")
+	require.Equal(t, 1, learnedBindCount(app), "the Use bind, and none of the typed route's own")
 	require.Contains(t, chainParams(t, modelOperation(t, mountedSpec(t, app), "/t/{id}", "post")), "header:X-Tenant")
 }
 
@@ -133,7 +143,8 @@ func Test_OpenAPI_LearnBindingsStoresATripleOnce(t *testing.T) {
 	for _, err := range errs {
 		require.NoError(t, err)
 	}
-	require.Equal(t, uint64(1), learnedRevision(app), "one new triple, one bump")
+	require.Equal(t, 1, learnedBindCount(app), "one new triple, stored once")
+	require.Equal(t, uint64(2), learnedRevision(app), "one bump for the bind and one for the answer")
 	require.Contains(t, chainParams(t, modelOperation(t, mountedSpec(t, app), "/x", "get")), "header:X-Region")
 }
 
@@ -297,7 +308,7 @@ func Test_OpenAPI_LearnBindingsUnderTheRouteMatchedLast(t *testing.T) {
 			Learn(app)
 			tc.register(app)
 			apptest.Expect(t, app, tc.target, tc.status)
-			require.Equal(t, uint64(1), learnedRevision(app), "stored in every case; only the route differs")
+			require.Equal(t, 1, learnedBindCount(app), "stored in every case; only the route differs")
 			spec := mountedSpec(t, app)
 			for path, documents := range tc.want {
 				require.Equal(t, documents, chainParams(t, modelOperation(t, spec, path, "get"))["header:X-Region"] != nil, path)
@@ -314,7 +325,7 @@ func Test_OpenAPI_LearnBindingsOncePerApp(t *testing.T) {
 	app.Get("/x", bindHeaders[tenantOnly])
 	apptest.Expect(t, app, "/x", fiber.StatusOK)
 	Learn(app)
-	require.Equal(t, uint64(1), learnedRevision(app), "the second call keeps what the first one learned")
+	require.Equal(t, 1, learnedBindCount(app), "the second call keeps what the first one learned")
 }
 
 func Test_OpenAPI_LearnBindingsNeedsAMatchedRoute(t *testing.T) {
@@ -562,81 +573,34 @@ func Test_OpenAPI_LearnedResponsePrecedence(t *testing.T) {
 	}
 }
 
-func Test_OpenAPI_LearnSkipsResponses(t *testing.T) {
+// Test_OpenAPI_LearnTheAnswerSent pins what several answers of one route add up to: each media type of a status has its
+// own schema, and of an answer that a Use handler wraps after the route ran, only the wrapper is documented.
+func Test_OpenAPI_LearnTheAnswerSent(t *testing.T) {
 	t.Parallel()
-	refuse := func(c fiber.Ctx) error { return c.Status(fiber.StatusForbidden).JSON(learnUser{}) }
-	for _, tc := range []struct {
-		register func(app *fiber.App)
-		name     string
-		method   string // GET when empty
-		target   string
-		status   int
-	}{
-		{name: "of a Use handler, whose refusals say nothing about one route", target: "/api/x", status: fiber.StatusForbidden, register: func(app *fiber.App) {
-			app.Use("/api", refuse)
-			app.Get("/api/x", listUsers)
-		}},
-		{name: "to a request no route matched", target: "/api/nope", status: fiber.StatusNotFound, register: func(app *fiber.App) {
-			app.Use("/api", passThrough)
-			app.Get("/api/x", listUsers)
-		}},
-		{name: "to a request no route matched, not even a Use route", target: "/nope", status: fiber.StatusNotFound, register: func(app *fiber.App) { app.Get("/x", listUsers) }},
-		{name: "of a typed route", target: "/x", status: fiber.StatusOK, register: func(app *fiber.App) {
-			Typed(app, fiber.MethodGet, "/x", func(fiber.Ctx, *Empty) (*learnUser, error) { return &learnUser{}, nil })
-		}},
-		{name: "of an automatic HEAD route", method: fiber.MethodHead, target: "/x", status: fiber.StatusOK, register: func(app *fiber.App) {
-			app.Get("/x", func(c fiber.Ctx) error { return c.JSON(learnUser{}) })
-		}},
-		{name: "with a content type that is none", target: "/x", status: fiber.StatusOK, register: func(app *fiber.App) {
-			app.Get("/x", func(c fiber.Ctx) error { return c.JSON(learnUser{}, "json") })
-		}},
-		{name: "that encode nothing", target: "/x", status: fiber.StatusOK, register: func(app *fiber.App) { app.Get("/x", func(c fiber.Ctx) error { return c.SendString("x") }) }},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			app := fiber.New(fiber.Config{ErrorHandler: learnErrorHandler})
-			Learn(app)
-			tc.register(app)
-			apptest.Expect(t, app, apptest.Req(cmp.Or(tc.method, fiber.MethodGet), tc.target), tc.status)
-			require.Zero(t, learnedRevision(app))
-		})
-	}
-}
-
-// Test_OpenAPI_LearnEveryAnswer pins what several answers of one route add up to: each media type of a status has its
-// own schema, a handler that encodes before it fails documents both answers, and the wrapper a Use handler encodes
-// after the route ran counts for the route.
-func Test_OpenAPI_LearnEveryAnswer(t *testing.T) {
-	t.Parallel()
-	app := fiber.New(fiber.Config{ErrorHandler: learnErrorHandler})
+	app := fiber.New()
 	Learn(app)
 	app.Get("/formats", func(c fiber.Ctx) error { return c.AutoFormat(learnUser{}) })
-	app.Get("/fails", func(c fiber.Ctx) error {
-		if err := c.JSON(learnUser{}); err != nil {
-			return err
-		}
-		return fiber.ErrTeapot
-	})
 	app.Use("/wrapped", func(c fiber.Ctx) error {
 		if err := c.Next(); err != nil {
 			return err
 		}
 		return c.JSON(fiber.Map{"data": json.RawMessage(c.Response().Body())})
 	})
-	app.Get("/wrapped/x", func(c fiber.Ctx) error { return c.SendString("1") })
+	app.Get("/wrapped/x", func(c fiber.Ctx) error { return c.JSON(learnUser{}) })
 	app.Use(New())
 	for _, accept := range []string{fiber.MIMEApplicationJSON, fiber.MIMEApplicationXML} {
 		apptest.Expect(t, app, apptest.Req(fiber.MethodGet, "/formats", apptest.WithHeader(fiber.HeaderAccept, accept)), fiber.StatusOK)
 	}
-	apptest.Expect(t, app, "/fails", fiber.StatusTeapot)
-	apptest.Expect(t, app, "/wrapped/x", fiber.StatusOK)
+	for range 2 {
+		apptest.Expect(t, app, "/wrapped/x", fiber.StatusOK)
+	}
+	require.Equal(t, uint64(3), learnedRevision(app), "two formats and a wrapper")
 	spec := mountedSpec(t, app)
 	formats := requireMap(t, rfResp(t, spec, "/formats", "get", "200")["content"])
 	require.Equal(t, map[string]any{"schema": componentRef("learnUser")}, formats[fiber.MIMEApplicationJSON])
 	require.Equal(t, map[string]any{"schema": componentRef("learnUser_xml")}, formats[fiber.MIMEApplicationXML])
-	require.Equal(t, learnedError(), contentSchema(t, rfResp(t, spec, "/fails", "get", "418")))
-	require.Equal(t, componentRef("learnUser"), contentSchema(t, rfResp(t, spec, "/fails", "get", "200")))
-	require.Contains(t, contentSchema(t, rfResp(t, spec, "/wrapped/x", "get", "200"))["properties"], "data")
+	require.Equal(t, map[string]any{"type": "object", "properties": map[string]any{"data": map[string]any{}}, "required": []any{"data"}},
+		contentSchema(t, rfResp(t, spec, "/wrapped/x", "get", "200")))
 }
 
 func Test_OpenAPI_LearnResponsesOfMountedAndDomainRoutes(t *testing.T) {
@@ -732,14 +696,10 @@ func Test_learnedStore_KeepsABoundedNumberOfResponses(t *testing.T) {
 	var store learnedStore
 	route := &fiber.Route{Method: fiber.MethodGet, Path: "/", Handlers: []fiber.Handler{listUsers}}
 	for i := range maxLearnedResponses + 1 {
-		store.learnResponse(route, fiber.EncodeData{Value: 1, MediaType: fmt.Sprintf("application/a%d+json", i), Status: fiber.StatusOK})
+		store.learnResponse(store.route(route), learnedResponse{mediaType: fmt.Sprintf("image/a%d", i), status: fiber.StatusOK})
 	}
 	require.Len(t, store.snapshot()[learnedKeyOf(route)].responses, maxLearnedResponses)
 	require.Equal(t, uint64(maxLearnedResponses), store.revision.Load())
-	for _, status := range []int{0, 99, 600} {
-		store.learnResponse(route, fiber.EncodeData{Value: 1, MediaType: fiber.MIMEApplicationJSON, Status: status})
-	}
-	require.Equal(t, uint64(maxLearnedResponses), store.revision.Load(), "no status of a response")
 }
 
 // Test_learnedStore_ClonesTheMediaType pins that a content type is copied: a handler can pass one that points into
@@ -748,40 +708,60 @@ func Test_learnedStore_ClonesTheMediaType(t *testing.T) {
 	t.Parallel()
 	var store learnedStore
 	route := &fiber.Route{Method: fiber.MethodGet, Path: "/", Handlers: []fiber.Handler{listUsers}}
-	buffer := []byte("application/a+json; charset=utf-8")
-	store.learnResponse(route, fiber.EncodeData{Value: 1, MediaType: utils.UnsafeString(buffer), Status: fiber.StatusOK})
+	buffer := []byte("application/a+json")
+	store.learnResponse(store.route(route), learnedResponse{mediaType: utils.UnsafeString(buffer), status: fiber.StatusOK})
 	copy(buffer, "XXXXXXXXXXXXXXXXXX")
 	require.Equal(t, "application/a+json", store.snapshot()[learnedKeyOf(route)].responses[0].mediaType)
-	store.learnResponse(route, fiber.EncodeData{Value: 1, MediaType: "Application/A+JSON", Status: fiber.StatusOK})
+	store.learnResponse(store.route(route), learnedResponse{mediaType: "Application/A+JSON", status: fiber.StatusOK})
 	require.Equal(t, uint64(1), store.revision.Load(), "a media type in another case is the same")
 }
 
-// Test_learnedStore_KnownResponseAllocatesNothing stays sequential: testing.AllocsPerRun panics in a parallel test.
-func Test_learnedStore_KnownResponseAllocatesNothing(t *testing.T) {
-	var store learnedStore
-	route := &fiber.Route{Method: fiber.MethodGet, Path: "/", Handlers: []fiber.Handler{listUsers}}
-	data := fiber.EncodeData{Value: &learnUser{}, MediaType: fiber.MIMEApplicationJSONCharsetUTF8, Status: fiber.StatusCreated}
-	store.learnResponse(route, data)
-	require.Zero(t, apptest.FewestAllocs(3, 100, func() { store.learnResponse(route, data) }))
-	require.Equal(t, uint64(1), store.revision.Load())
+// Test_OpenAPI_LearnKnownAnswerAllocatesNothing compares a request with and without Learn. It stays sequential:
+// testing.AllocsPerRun panics in a parallel test.
+func Test_OpenAPI_LearnKnownAnswerAllocatesNothing(t *testing.T) {
+	for _, tc := range []struct {
+		value any
+		name  string
+	}{{name: "a struct", value: &learnUser{}}, {name: "a map", value: fiber.Map{"data": &learnUser{}, "n": 1}}} {
+		allocs := func(app *fiber.App) float64 {
+			app.Get("/x", func(c fiber.Ctx) error { return c.Status(fiber.StatusCreated).JSON(tc.value) })
+			handler, fctx := app.Handler(), &fasthttp.RequestCtx{}
+			fctx.Request.SetRequestURI("/x")
+			serve := func() { handler(fctx); fctx.ResetUserValues() }
+			serve()
+			return apptest.FewestAllocs(3, 100, serve)
+		}
+		plain, learning := fiber.New(), fiber.New()
+		Learn(learning)
+		require.InDelta(t, allocs(plain), allocs(learning), 0.5, tc.name)
+		require.Equal(t, uint64(1), learnedRevision(learning))
+	}
 }
 
+// Benchmark_OpenAPI_LearnResponses serves a request whose answer is known, with and without Learn.
 func Benchmark_OpenAPI_LearnResponses(b *testing.B) {
-	route := &fiber.Route{Method: fiber.MethodGet, Path: "/", Handlers: []fiber.Handler{listUsers}}
 	for _, bc := range []struct {
 		value any
 		name  string
+		learn bool
 	}{
-		{name: "struct", value: &learnUser{}},
-		{name: "map", value: fiber.Map{"data": &learnUser{}, "count": 1, "next": nil}},
+		{name: "struct/off", value: &learnUser{}},
+		{name: "struct/on", value: &learnUser{}, learn: true},
+		{name: "map/off", value: fiber.Map{"data": &learnUser{}, "count": 1, "next": nil}},
+		{name: "map/on", value: fiber.Map{"data": &learnUser{}, "count": 1, "next": nil}, learn: true},
 	} {
 		b.Run(bc.name, func(b *testing.B) {
-			var store learnedStore
-			data := fiber.EncodeData{Value: bc.value, MediaType: fiber.MIMEApplicationJSONCharsetUTF8, Status: fiber.StatusOK}
-			store.learnResponse(route, data)
+			app := fiber.New()
+			if bc.learn {
+				Learn(app)
+			}
+			app.Get("/x", func(c fiber.Ctx) error { return c.JSON(bc.value) })
+			handler, fctx := app.Handler(), &fasthttp.RequestCtx{}
+			fctx.Request.SetRequestURI("/x")
 			b.ReportAllocs()
 			for b.Loop() {
-				store.learnResponse(route, data)
+				handler(fctx)
+				fctx.ResetUserValues()
 			}
 		})
 	}

@@ -179,7 +179,7 @@ func observeMap(shape *valueShape, v reflect.Value, tag string, depth int) *valu
 	}
 	at, form := shape.formOf(formObject, typ)
 	merge := mapMerge{tag: tag, depth: depth, known: form.keys, later: at >= 0}
-	if v.Len() > maxShapeKeys || !merge.addAll(v) || len(merge.keys) > maxShapeKeys {
+	if v.Len() > maxShapeKeys || !merge.addAll(v) {
 		return shape.with(at, &shapeForm{kind: formPlainObject, typ: typ})
 	}
 	if merge.required < form.required {
@@ -188,13 +188,7 @@ func observeMap(shape *valueShape, v reflect.Value, tag string, depth int) *valu
 	if at >= 0 && merge.keys == nil {
 		return shape
 	}
-	form.keys, form.required = merge.keys, 0
-	for _, key := range form.keys {
-		if !key.optional {
-			form.required++
-		}
-	}
-	return shape.with(at, &form)
+	return shape.withKeys(at, &form, merge.keys)
 }
 
 // mapMerge adds the entries of a map to the keys kept of the maps seen before it.
@@ -324,6 +318,106 @@ func (s *valueShape) withElem(at int, form *shapeForm, elem *valueShape) *valueS
 	}
 	form.elem = elem
 	return s.with(at, form)
+}
+
+// withKeys returns the shape with keys as the keys of form, which is the object form at index at, or a new one for -1.
+// Too many make it a plain object.
+func (s *valueShape) withKeys(at int, form *shapeForm, keys map[string]shapeKey) *valueShape {
+	if len(keys) > maxShapeKeys {
+		return s.with(at, &shapeForm{kind: formPlainObject, typ: form.typ})
+	}
+	form.keys, form.required = keys, 0
+	for _, key := range keys {
+		if !key.optional {
+			form.required++
+		}
+	}
+	return s.with(at, form)
+}
+
+// combine adds what other shows to s, as observe adds what a value shows: the shapes of single values combine into the
+// shape of all of them. It returns s itself when other shows nothing new, and changes neither.
+func (s *valueShape) combine(other *valueShape) *valueShape {
+	if s != nil && s.closed {
+		return s
+	}
+	next := s.join(other)
+	if next != s && next != other && (other.closed || next.size() > maxShapeParts) {
+		return next.outline()
+	}
+	return next
+}
+
+// join is combine for one position, whatever it adds up to.
+func (s *valueShape) join(other *valueShape) *valueShape {
+	switch {
+	case other == nil || s == other || (s != nil && s.unknown):
+		return s
+	case s == nil || other.unknown:
+		return other
+	}
+	next := s
+	if other.null {
+		next = next.withNull()
+	}
+	for i := range other.forms {
+		if next = next.joinForm(&other.forms[i]); next.unknown {
+			break // more forms than a position keeps
+		}
+	}
+	return next
+}
+
+func (s *valueShape) joinForm(form *shapeForm) *valueShape {
+	at, own := s.formOf(form.kind, form.typ)
+	switch {
+	case form.kind == formObject && s.find(formPlainObject, form.typ) >= 0:
+		return s
+	case form.kind == formPlainObject && at < 0:
+		return s.with(s.find(formObject, form.typ), form) // in place of the keys kept so far
+	case at < 0:
+		return s.with(-1, form)
+	}
+	switch form.kind {
+	case formList, formDictionary:
+		return s.withElem(at, &own, own.elem.join(form.elem))
+	case formStruct:
+		changed := false
+		for i := range form.fields { // of one type and format, so the same fields
+			seen := own.fields[i].shape.join(form.fields[i].shape)
+			if seen == own.fields[i].shape {
+				continue
+			}
+			if !changed {
+				own.fields, changed = slices.Clone(own.fields), true
+			}
+			own.fields[i].shape = seen
+		}
+		if !changed {
+			return s
+		}
+		return s.with(at, &own)
+	case formObject:
+		merge := mapMerge{known: own.keys}
+		for name, key := range form.keys {
+			known, ok := own.keys[name]
+			joined := shapeKey{shape: known.shape.join(key.shape), optional: !ok || known.optional || key.optional}
+			if !ok || joined != known {
+				merge.set(name, joined)
+			}
+		}
+		for name, key := range own.keys {
+			if _, ok := form.keys[name]; !ok && !key.optional {
+				merge.set(name, shapeKey{shape: key.shape, optional: true})
+			}
+		}
+		if merge.keys == nil {
+			return s
+		}
+		return s.withKeys(at, &own, merge.keys)
+	default:
+		return s // a type or a plain object, which says all it can
+	}
 }
 
 // find returns the index of the form of a kind and type, or -1.
