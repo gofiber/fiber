@@ -272,7 +272,7 @@ Changes to the Fiber hooks include:
 - Improved shutdown hook execution order and reliability
 - Added mutex protection for hook registration and execution
 - Added `OnBind`, which runs for each call of a `Bind` method, such as `Header`, `Query`, `Body` or `All`, before the method decodes anything. It receives the request's context and a `BindData`: the value to bind, its source (`fiber.BindSourceAll` for `All`), the media type of `JSON`, `XML`, `Form`, `CBOR` and `MsgPack`, and whether the bind answers its own `400`. With no handler registered, a bind pays one atomic load. See [OnBind](./api/hooks.md#onbind).
-- The `OnRoute`, `OnName`, `OnGroup` and `OnGroupName` hooks of a mounted app receive its routes and groups as the router serves them, with the mount path in `Params` and `URL` too. A route served at `/api/Users/:ID` used to be reported as `/api/users/:id`. See [OnRoute](./api/hooks.md#onroute).
+- The `OnRoute`, `OnName`, `OnGroup` and `OnGroupName` hooks of a mounted app receive its routes and groups as the top-level app serves them, with the mount path in `Params` and `URL` too. A route served at `/api/Users/:ID` used to be reported as `/api/users/:id`. See [OnRoute](./api/hooks.md#onroute).
 
 Important: When using shutdown hooks, ensure app.Listen() is called in a separate goroutine:
 

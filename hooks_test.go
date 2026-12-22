@@ -3,8 +3,10 @@ package fiber
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -119,52 +121,112 @@ func Test_Hook_OnGroup_Mount(t *testing.T) {
 }
 
 // Test_Hook_MountReportsServedPaths pins that the hooks of a mounted app are handed its routes and groups as the router
-// serves them: the hooks used to put the mount path in front of the folded path the router compares with, which renamed
-// the parameters and doubled or dropped slashes, and left Params and URL without the mount path.
+// serves them: under the mounts of every app above it, and with the routing settings of the outermost one.
 func Test_Hook_MountReportsServedPaths(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		mount  string
+		config Config // of the outermost app
+		mounts string // the path of each mount from the outermost app inwards, separated by a space
 		prefix string
 		url    string
 	}{
-		{mount: "/api", prefix: "/api/Admin", url: "/api/admin/users/5"},
-		{mount: "/Api/", prefix: "/Api/Admin", url: "/api/admin/users/5"},
-		{mount: "api", prefix: "/api/Admin", url: "/api/admin/users/5"},
-		{mount: "/", prefix: "/Admin", url: "/admin/users/5"},
-		{mount: "", prefix: "/Admin", url: "/admin/users/5"},
-		{mount: "/v1/:Tenant", prefix: "/v1/:Tenant/Admin", url: "/v1/acme/admin/users/5"},
+		{mounts: "/api", prefix: "/api/Admin", url: "/api/admin/users/5"},
+		{mounts: "/Api/", prefix: "/Api/Admin", url: "/api/admin/users/5"},
+		{mounts: "api", prefix: "/api/Admin", url: "/api/admin/users/5"},
+		{mounts: "/", prefix: "/Admin", url: "/admin/users/5"},
+		{mounts: "", prefix: "/Admin", url: "/admin/users/5"},
+		{mounts: "/v1/:Tenant", prefix: "/v1/:Tenant/Admin", url: "/v1/acme/admin/users/5"},
+		{mounts: "/Api", config: Config{StrictRouting: true}, prefix: "/Api/Admin", url: "/api/admin/users/5/"},
+		{mounts: "/Api", config: Config{CaseSensitive: true}, prefix: "/Api/Admin", url: "/Api/Admin/Users/5"},
+		{mounts: "/50%", config: Config{UnescapePath: true}, prefix: "/50%/Admin", url: "/50%25/admin/users/5"},
+		{mounts: "Api / /:Tenant/", prefix: "/Api/:Tenant/Admin", url: "/api/acme/admin/users/5"},
+		{mounts: "/A /B", config: Config{CaseSensitive: true}, prefix: "/A/B/Admin", url: "/A/B/Admin/Users/5"},
 	} {
-		t.Run("mount "+tc.mount, func(t *testing.T) {
-			t.Parallel()
-			app, sub := New(), New()
-			app.Use(tc.mount, sub)
+		for _, by := range []struct {
+			own        Config // of the mounted apps
+			name       string
+			innerFirst bool
+			onGroup    bool
+		}{
+			{name: "outer mount first"},
+			{name: "inner mount first", innerFirst: true},
+			{name: "on groups", onGroup: true},
+			{name: "other settings", own: Config{CaseSensitive: true, StrictRouting: true, UnescapePath: true}},
+		} {
+			t.Run(fmt.Sprintf("%q as %s, %s", tc.mounts, tc.url, by.name), func(t *testing.T) {
+				t.Parallel()
+				mounts := strings.Split(tc.mounts, " ")
+				apps := []*App{New(tc.config)}
+				for range mounts {
+					apps = append(apps, New(by.own))
+				}
+				app, sub := apps[0], apps[len(mounts)]
+				for i := range mounts {
+					at := i
+					if by.innerFirst {
+						at = len(mounts) - 1 - i
+					}
+					if by.onGroup {
+						apps[at].Group(mounts[at]).Use("/", apps[at+1])
+					} else {
+						apps[at].Use(mounts[at], apps[at+1])
+					}
+				}
 
-			var routes []Route
-			onRoute := func(r Route) error { routes = append(routes, r); return nil }
-			sub.Hooks().OnRoute(onRoute)
-			sub.Hooks().OnName(onRoute)
-			var prefixes []string
-			onGroup := func(g Group) error { prefixes = append(prefixes, g.Prefix); return nil }
-			sub.Hooks().OnGroup(onGroup)
-			sub.Hooks().OnGroupName(onGroup)
+				var routes []Route
+				onRoute := func(r Route) error { routes = append(routes, r); return nil }
+				sub.Hooks().OnRoute(onRoute)
+				sub.Hooks().OnName(onRoute)
+				var prefixes []string
+				onGroup := func(g Group) error { prefixes = append(prefixes, g.Prefix); return nil }
+				sub.Hooks().OnGroup(onGroup)
+				sub.Hooks().OnGroupName(onGroup)
 
-			sub.Group("Admin").Name("admin.").Get("/Users/:ID/", testSimpleHandler).Name("user")
-			app.startupProcess()
-			served := app.GetRoute("admin.user")
-			require.Equal(t, tc.prefix+"/Users/:ID/", served.Path)
+				sub.Group("Admin").Name("admin.").Get("/Users/:ID/", testSimpleHandler).Name("user")
+				apptest.Expect(t, app, tc.url, StatusOK)
+				served := app.GetRoute("admin.user")
+				require.Equal(t, tc.prefix+"/Users/:ID/", served.Path)
 
-			require.Equal(t, []string{tc.prefix, tc.prefix}, prefixes)
-			require.Len(t, routes, 3, "the GET route, its name and its automatic HEAD route")
-			for _, r := range append(routes, served) {
-				require.Equal(t, served.Path, r.Path)
-				require.Equal(t, served.Params, r.Params)
-				url, err := r.URL(Map{"Tenant": "acme", "ID": 5})
-				require.NoError(t, err)
-				require.Equal(t, tc.url, url)
-			}
-		})
+				require.Equal(t, []string{tc.prefix, tc.prefix}, prefixes)
+				require.Len(t, routes, 3, "the GET route, its name and its automatic HEAD route")
+				for _, r := range append(routes, served) {
+					require.Equal(t, served.Path, r.Path)
+					require.Equal(t, served.Params, r.Params)
+					url, err := r.URL(Map{"Tenant": "acme", "ID": 5})
+					require.NoError(t, err)
+					require.Equal(t, tc.url, url)
+				}
+			})
+		}
 	}
+}
+
+// Test_Hook_DomainMountReportsSettingsAbove is the counterpart of Test_Hook_MountReportsServedPaths for a mount on a
+// domain router, which takes the routes of the app when it is mounted and serves none registered later.
+func Test_Hook_DomainMountReportsSettingsAbove(t *testing.T) {
+	t.Parallel()
+	app, sub := New(Config{CaseSensitive: true, StrictRouting: true}), New()
+	app.Domain("api.example.com").Use("/Api", sub)
+
+	var reported Route
+	sub.Hooks().OnRoute(func(r Route) error { reported = r; return nil })
+	sub.Get("/Users/:ID/", testSimpleHandler)
+	url, err := reported.URL(Map{"ID": 5})
+	require.NoError(t, err)
+	require.Equal(t, "/Api/Users/5/", url)
+}
+
+// Test_Hook_MountCycle pins that registering a route in a mount cycle, which panics once an app of it starts, returns.
+func Test_Hook_MountCycle(t *testing.T) {
+	t.Parallel()
+	one, two := New(), New()
+	one.Use("/two", two)
+	two.Use("/one", one)
+
+	var reported int
+	one.Hooks().OnRoute(func(Route) error { reported++; return nil })
+	apptest.Bounded(t, boundedTimeout, "a route in a mount cycle", func() { one.Get("/x", testSimpleHandler) })
+	require.Equal(t, 1, reported)
 }
 
 func Test_Hook_OnGroupName(t *testing.T) {
