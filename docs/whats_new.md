@@ -80,6 +80,7 @@ Changes to the Fiber app include:
   - `ListenerNetwork` (previously `Network`)
 - **Trusted Proxy Configuration**: The `EnabledTrustedProxyCheck` has been moved to `app.Config.TrustProxy`, and `TrustedProxies` has been moved to `TrustProxyConfig.Proxies`. `ProxyHeader` must also be set to read client IPs from proxy headers (e.g., `X-Forwarded-For`).
 - **XMLDecoder Config Property**: The `XMLDecoder` property has been added to allow usage of 3rd-party XML libraries in XML binder.
+- **InlineCompression Config Property**: Opt-in flag that compresses the `gzip`, `deflate` and `br` responses of the [compress middleware](./middleware/compress.md) on the goroutine serving the request instead of a worker goroutine. It is faster on a server with idle CPUs and costs stack memory per connection. See [`InlineCompression`](./api/fiber.md#inlinecompression).
 - **SkipUnmatchedRoutes Config Property**: Opt-in flag that answers requests with no matching route with `404`/`405` before the middleware chain runs. Middleware (loggers, static or catch-all responders) does not run for these requests; CORS preflight requests are exempt so cors middleware keeps working. Customize the responses via `ErrorHandler`.
 - **StreamRequestBody**: A `multipart/form-data` body is no longer parsed by the server before the handlers run, as if
   `DisablePreParseMultipartForm` were set: the pre-parse ignored `BodyLimit` and stored an upload of any declared length

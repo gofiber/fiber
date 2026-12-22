@@ -111,6 +111,33 @@ func Test_Compress_Algorithms(t *testing.T) {
 	}
 }
 
+// Test_Compress_InlineCompression checks that a response is the same whichever goroutine compresses it. app.Test
+// serves the request through the app's server, which is where fasthttp reads the option.
+func Test_Compress_InlineCompression(t *testing.T) {
+	t.Parallel()
+	for _, encoding := range []string{"gzip", "deflate", "br", "zstd"} {
+		t.Run(encoding, func(t *testing.T) {
+			t.Parallel()
+			get := func(inline bool) (http.Header, []byte) { //nolint:revive // flag-parameter: the option under test
+				app := fiber.New(fiber.Config{InlineCompression: inline, DisableDefaultDate: true})
+				app.Use(New())
+				app.Get("/", compressTestSendReadme)
+				resp := compressTestGet(t, app, encoding)
+				require.Equal(t, fiber.StatusOK, resp.StatusCode)
+				return resp.Header, apptest.BodyBytes(t, resp)
+			}
+
+			wantHeader, wantBody := get(false)
+			require.Equal(t, encoding, wantHeader.Get(fiber.HeaderContentEncoding))
+			require.Less(t, len(wantBody), len(filedata))
+
+			header, body := get(true)
+			require.Equal(t, wantHeader, header)
+			require.Equal(t, wantBody, body)
+		})
+	}
+}
+
 func Test_Compress_Different_Level(t *testing.T) {
 	t.Parallel()
 	levels := []Level{LevelDefault, LevelBestSpeed, LevelBestCompression}

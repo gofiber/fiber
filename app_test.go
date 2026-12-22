@@ -2920,6 +2920,12 @@ func Test_App_ReadBodyStream_BodyLimit(t *testing.T) {
 	}
 }
 
+func Test_App_InlineCompression(t *testing.T) {
+	t.Parallel()
+	require.False(t, New().Server().InlineCompression, "opt-in, as in fasthttp")
+	require.True(t, New(Config{InlineCompression: true}).Server().InlineCompression)
+}
+
 func Test_App_DisablePreParseMultipartForm(t *testing.T) {
 	t.Parallel()
 	// Must be used with both otherwise there is no point.
