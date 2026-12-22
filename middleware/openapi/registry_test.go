@@ -1337,6 +1337,9 @@ func Test_OpenAPI_TypedTakesAPathParameterFromThePathOnly(t *testing.T) {
 	Typed(app, fiber.MethodPost, "/optional/:id?", echo)
 	Typed(app, fiber.MethodPost, "/other/:name", echo)
 	Typed(app.Group("/group/:id"), fiber.MethodPost, "/users", echo)
+	mounted := fiber.New() // twice, so that one handler serves routes with other parameters
+	Typed(mounted, fiber.MethodPost, "/users", echo)
+	app.Use("/by-id/:id", mounted).Use("/by-name/:name", mounted)
 	Typed(app, fiber.MethodPost, "/own/:id", func(_ fiber.Ctx, req *selfDecodedSharedRequest) (*strictEcho, error) {
 		return &strictEcho{Name: req.Name, ID: req.ID}, nil
 	})
@@ -1377,6 +1380,7 @@ func Test_OpenAPI_TypedTakesAPathParameterFromThePathOnly(t *testing.T) {
 		{name: "a body that decodes itself", target: "/own/1", body: `{"id":2,"name":"ann"}`, want: strictEcho{Name: "ann", ID: 1}},
 		{name: "a parameter in another case", target: "/upper/1", body: `{"id":2}`, want: strictEcho{ID: 1}},
 		{name: "a parameter of the group", target: "/group/1/users", body: `{"id":2}`, want: strictEcho{ID: 1}},
+		{name: "a parameter of the mount", target: "/by-id/1/users", body: `{"id":2}`, want: strictEcho{ID: 1}},
 		{name: "a parameter named by the field", target: "/go/0", body: `{"id":2}`},
 		{name: "an optional parameter left out", target: "/optional", body: `{"id":2}`},
 		{name: "a parameter of two fields", target: "/twice/0", body: `{"id":2,"page":3}`, want: strictEcho{Page: 3}},
@@ -1390,6 +1394,7 @@ func Test_OpenAPI_TypedTakesAPathParameterFromThePathOnly(t *testing.T) {
 		{name: "no parameter", target: "/users?id=3", body: `{"id":2}`, want: strictEcho{ID: 2}},
 		{name: "no parameter and no value in the body", target: "/users?id=3", body: `{}`, want: strictEcho{ID: 3}},
 		{name: "another parameter", target: "/other/x", body: `{"id":2}`, want: strictEcho{ID: 2}},
+		{name: "another parameter of the mount", target: "/by-name/x/users", body: `{"id":2}`, want: strictEcho{ID: 2}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -1401,6 +1406,26 @@ func Test_OpenAPI_TypedTakesAPathParameterFromThePathOnly(t *testing.T) {
 			require.Equal(t, tc.want, got)
 		})
 	}
+}
+
+// If the binder cannot tell which fields it fills, one of them could hold the value of the body, so the request fails.
+func Test_OpenAPI_TypedPathFieldsNotFound(t *testing.T) {
+	t.Parallel()
+	binding := newTypedBinding(reflect.TypeFor[sharedRequest](), fiber.MethodPost)
+	require.Equal(t, ParamInPath, binding.locations[0].location)
+	binding.locations[0].marks = func() reflect.Type {
+		return reflect.TypeFor[struct {
+			ID string `uri:"other,required"`
+		}]()
+	}
+	var err error
+	app := fiber.New()
+	app.Post("/users/:id", func(c fiber.Ctx) error {
+		_, err = binding.bind(c, &sharedRequest{})
+		return err
+	})
+	apptest.Expect(t, app, rfJSONPost("/users/1", `{"id":2}`), fiber.StatusInternalServerError)
+	require.ErrorContains(t, err, "openapi: find the fields of the path parameters")
 }
 
 type selfEmbedded struct {
