@@ -70,3 +70,34 @@ func Test_parseResponseCacheControl_SmallestLifetimeCounts(t *testing.T) {
 		})
 	}
 }
+
+func Test_parseRequestCacheControl_MaxStale(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		input       string
+		maxStale    uint64
+		maxStaleSet bool
+		maxStaleAny bool
+	}{
+		{input: "max-stale", maxStaleSet: true, maxStaleAny: true},
+		{input: "max-stale=0", maxStaleSet: true},
+		{input: "max-stale=10", maxStale: 10, maxStaleSet: true},
+		{input: "max-stale="},
+		{input: `max-stale=""`},
+		{input: "max-stale= "},
+		{input: "max-stale=abc"},
+		{input: "max-stale=-1"},
+		{input: "max-stale=10, max-stale=abc", maxStale: 10, maxStaleSet: true},
+		{input: "max-stale, max-stale=abc", maxStaleSet: true, maxStaleAny: true},
+		{input: "max-stale, max-stale=10", maxStale: 10, maxStaleSet: true},
+		{input: "max-stale=10, max-stale", maxStale: 10, maxStaleSet: true, maxStaleAny: true},
+	} {
+		t.Run(tc.input, func(t *testing.T) {
+			t.Parallel()
+			got := parseRequestCacheControl([]byte(tc.input))
+			require.Equal(t, tc.maxStaleSet, got.maxStaleSet)
+			require.Equal(t, tc.maxStaleAny, got.maxStaleAny)
+			require.Equal(t, tc.maxStale, got.maxStale)
+		})
+	}
+}
