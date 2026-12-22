@@ -36,6 +36,11 @@ func New(config ...Config) fiber.Handler {
 	// Init config
 	cfg := configDefault(config...)
 
+	refusal := "" // of a handler of the application, which answers as it likes
+	if len(config) == 0 || config[0].ErrorHandler == nil {
+		refusal = fiber.MIMETextPlainCharsetUTF8
+	}
+
 	// Determine the auth schemes from the extractor chain.
 	authSchemes := getAuthSchemes(cfg.Extractor)
 
@@ -98,7 +103,7 @@ func New(config ...Config) fiber.Handler {
 		}
 
 		return handlerErr
-	}, &handlerinfo.Info{Extractor: cfg.Extractor})
+	}, &handlerinfo.Info{Extractor: cfg.Extractor, MediaType: refusal})
 }
 
 // omitsBearerErrors reports whether a refused request made no Bearer attempt: it sent

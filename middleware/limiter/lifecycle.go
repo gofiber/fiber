@@ -96,6 +96,11 @@ func (l lifecycle[H]) New() fiber.Handler {
 		check = &keyCheck{}
 	}
 
+	mediaType := fiber.MIMETextPlainCharsetUTF8
+	if cfg.customLimitReached {
+		mediaType = ""
+	}
+
 	return handlerinfo.Describe(func(c fiber.Ctx) error {
 		// Don't execute middleware if Next returns true or if the max is 0
 		maxRequests, ok := cfg.limit(c)
@@ -160,5 +165,5 @@ func (l lifecycle[H]) New() fiber.Handler {
 		}
 
 		return err
-	}, &handlerinfo.Info{NoHeaders: cfg.DisableHeaders})
+	}, &handlerinfo.Info{NoHeaders: cfg.DisableHeaders, MediaType: mediaType})
 }

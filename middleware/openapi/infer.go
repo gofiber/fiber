@@ -44,6 +44,32 @@ func groupTag(route *fiber.Route) string {
 	return ""
 }
 
+// pathTag is the tag the path of a route suggests: its first segment that names something, which a parameter, a version
+// and "api" do not.
+func pathTag(path string) string {
+	for segment := range strings.SplitSeq(path, "/") {
+		if segment == "" || isVersionSegment(segment) || utils.EqualFold(segment, "api") {
+			continue
+		}
+		if kind, _ := classifySegment(segment); kind == segmentLiteral {
+			return fiber.RemoveEscapeChar(segment)
+		}
+	}
+	return ""
+}
+
+// inferredTag is the tag of a route that declares none: that of its group, else the one its path suggests, when
+// another operation shares it or Config.Tags describes it. A section of one route for each path would say nothing.
+func inferredTag(route *fiber.Route, policy *routePolicy) string {
+	if tag := groupTag(route); tag != "" {
+		return tag
+	}
+	if tag := pathTag(route.Path); policy.tagUses[tag] > 1 {
+		return tag
+	}
+	return ""
+}
+
 func isParamSegment(segment string) bool {
 	switch segment[0] {
 	case ':', '*', '+':
@@ -223,6 +249,7 @@ type routePolicy struct {
 	custom              map[codeSite]middlewareKind // by where the constructor of each Config.Middleware handler was written
 	learned             map[learnedKey]learnedDocs  // what Learn learned for the routes; nil for Generate
 	infer               func(route *fiber.Route, name string) bool
+	tagUses             map[string]int // how many operations have, or suggest by their path, each tag, and Config.Tags
 	defaultProduces     string
 	defaultConsumes     string
 	names               []string // the names of the Config.Middleware entries, by kind from kindCustom
@@ -338,7 +365,7 @@ func resolveRoute(r *fiber.Route, covering []coveringMiddleware, policy *routePo
 		facts.summary = summaryFromFuncName(handler)
 	}
 	if len(facts.tags) == 0 && policy.groupTags {
-		if tag := groupTag(r); tag != "" {
+		if tag := inferredTag(r, policy); tag != "" {
 			facts.tags = []string{tag}
 		}
 	}

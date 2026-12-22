@@ -12,6 +12,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/ctxlocal"
+	"github.com/gofiber/fiber/v3/internal/handlerinfo"
 	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/gofiber/fiber/v3/log"
 )
@@ -63,7 +64,7 @@ var snapshotPool = sync.Pool{New: func() any { return new(snapshot) }}
 func New(h fiber.Handler, config ...Config) fiber.Handler {
 	cfg := configDefault(config...)
 
-	return func(ctx fiber.Ctx) error {
+	return handlerinfo.Describe(func(ctx fiber.Ctx) error {
 		if cfg.Next != nil && cfg.Next(ctx) {
 			return h(ctx)
 		}
@@ -159,7 +160,7 @@ func New(h fiber.Handler, config ...Config) fiber.Handler {
 			// the pool once the handler goroutine finishes, instead of leaking.
 			return handleTimeout(ctx, cancel, handlerDone, req, snap, cfg, isHead)
 		}
-	}
+	}, &handlerinfo.Info{MediaType: fiber.MIMETextPlainCharsetUTF8}) // an error that OnTimeout returns is sent as text too
 }
 
 // enclosingFiresFirst reports whether parent's deadline is that of an enclosing timeout.New

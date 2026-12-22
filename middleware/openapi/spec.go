@@ -1,6 +1,7 @@
 package openapi
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -459,11 +460,39 @@ func generateSpec(routes []fiber.Route, cfg *Config, env specEnv) openAPISpec {
 	return b.document()
 }
 
+// countTags counts the operations each tag is on, or would be by the path of its route. documented tells which routes are
+// operations of the document.
+func (b *specBuilder) countTags(routes []fiber.Route, documented []bool) map[string]int {
+	uses := make(map[string]int)
+	for i := range b.cfg.Tags {
+		uses[b.cfg.Tags[i].Name]++
+	}
+	for i := range routes {
+		if !documented[i] {
+			continue
+		}
+		tags := []string{cmp.Or(groupTag(&routes[i]), pathTag(routes[i].Path))}
+		if op := OperationOf(&routes[i]); op != nil && len(op.Tags) > 0 {
+			tags = op.Tags
+		}
+		for _, tag := range tags {
+			uses[tag]++
+		}
+	}
+	return uses
+}
+
 func (b *specBuilder) addRoutes(routes []fiber.Route) {
 	var (
 		coveredMethod string
 		covering      []coveringMiddleware
 	)
+	documented := make([]bool, len(routes))
+	for i := range routes {
+		_, reachable := effectiveHost(routes[i].Domains())
+		documented[i] = reachable && !routes[i].IsMiddleware() && b.documents(&routes[i])
+	}
+	b.policy.tagUses = b.countTags(routes, documented)
 	for i := range routes {
 		r := &routes[i]
 		host, reachable := effectiveHost(r.Domains())
@@ -484,7 +513,7 @@ func (b *specBuilder) addRoutes(routes []fiber.Route) {
 			}
 			continue
 		}
-		if !b.documents(r) {
+		if !documented[i] {
 			continue
 		}
 		facts := b.inferRoute(r, covering)

@@ -1,6 +1,7 @@
 package openapi
 
 import (
+	"cmp"
 	"maps"
 	"reflect"
 	"slices"
@@ -12,8 +13,13 @@ import (
 	"github.com/gofiber/utils/v2"
 )
 
-// versionOpenAPI31 is the OpenAPIVersion used when Config leaves it empty.
-const versionOpenAPI31 = "3.1.0"
+const (
+	// versionOpenAPI31 is the OpenAPIVersion used when Config leaves it empty.
+	versionOpenAPI31 = "3.1.0"
+	// defaultTitle and defaultErrorProduces are what ConfigDefault holds, unless the application changed it.
+	defaultTitle         = "Fiber API"
+	defaultErrorProduces = fiber.MIMETextPlainCharsetUTF8
+)
 
 // Contact holds contact information for the exposed API.
 type Contact struct {
@@ -251,7 +257,7 @@ type Config struct {
 	// SwaggerPresetURL is the preset script URL; empty selects the default, never omits it. Optional. Default: "https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui-standalone-preset.js"
 	SwaggerPresetURL string
 
-	// Title is the title for the generated OpenAPI specification. Optional. Default: "Fiber API"
+	// Title is the title for the generated OpenAPI specification. Optional. Default: the AppName of the app, else "Fiber API"
 	Title string
 
 	// Version is the version for the generated OpenAPI specification. Optional. Default: "1.0.0"
@@ -316,8 +322,8 @@ type Config struct {
 	Servers []Server
 
 	// ProblemDetails documents error responses as RFC 9457 problem details: an unset ErrorSchema becomes Problem{}
-	// and an unset ErrorProduces "application/problem+json". It documents what ProblemErrorHandler writes, so
-	// install that as the app's ErrorHandler too. Optional. Default: false
+	// and an unset ErrorProduces "application/problem+json". It documents what ProblemErrorHandler writes, and is on by
+	// itself in an app whose ErrorHandler that is, unless ErrorSchema or ErrorProduces is set. Optional. Default: false
 	ProblemDetails bool
 
 	// DisableDefaultMediaTypes stops filling in unset DefaultProduces, DefaultConsumes and ErrorProduces. Optional. Default: false
@@ -334,7 +340,8 @@ type Config struct {
 	// DisableRateLimitHeaders stops documenting the limiter headers on 2xx responses and Retry-After on the 429 (the 429 stays), as the DisableHeaders of a limiter does for its routes. Optional. Default: false
 	DisableRateLimitHeaders bool
 
-	// DisableGroupTags stops tagging untagged routes with their group's name. Optional. Default: false
+	// DisableGroupTags stops tagging untagged routes with their group's name, or with the segment of their path that
+	// they share with another operation. Optional. Default: false
 	DisableGroupTags bool
 
 	// DisableHandlerSummaries stops deriving a missing summary from the handler name. Optional. Default: false
@@ -342,6 +349,11 @@ type Config struct {
 
 	// DisableUI serves no documentation page, only the document. Optional. Default: false
 	DisableUI bool
+
+	// titleOfApp and errorsOfApp are set when the config leaves the title, and the format of errors, to the app that
+	// serves the document: see forApp.
+	titleOfApp  bool
+	errorsOfApp bool
 
 	// DocumentGetBodies documents the request body of a GET or HEAD route, which has no defined meaning
 	// (RFC 9110) and is left out by default. TRACE never has one. Optional. Default: false
@@ -351,7 +363,7 @@ type Config struct {
 // ConfigDefault is the default config.
 var ConfigDefault = Config{
 	Next:             nil,
-	Title:            "Fiber API",
+	Title:            defaultTitle,
 	Version:          "1.0.0",
 	Description:      "",
 	ServerURL:        "",
@@ -365,7 +377,7 @@ var ConfigDefault = Config{
 	OpenAPIVersion:             versionOpenAPI31,
 	DefaultProduces:            fiber.MIMEApplicationJSON,
 	DefaultConsumes:            fiber.MIMEApplicationJSON,
-	ErrorProduces:              fiber.MIMETextPlainCharsetUTF8,
+	ErrorProduces:              defaultErrorProduces,
 	DisableGroupTags:           false,
 	DisableHandlerSummaries:    false,
 	DisableDefaultMediaTypes:   false,
@@ -398,12 +410,36 @@ func defaultAsset(url *string, defaultURL string) {
 	}
 }
 
+// leaveToApp notes what given, a config without its defaults, leaves to the app. A changed ConfigDefault leaves nothing.
+func (cfg *Config) leaveToApp(given *Config) {
+	cfg.titleOfApp = given.Title == "" && ConfigDefault.Title == defaultTitle
+	cfg.errorsOfApp = !given.ProblemDetails && given.ErrorSchema == nil && given.ErrorProduces == "" && ConfigDefault.ErrorProduces == defaultErrorProduces
+}
+
+// forApp returns the config with what it leaves to app filled in: the name of app as the title, and problem details as
+// the format of its errors when it answers them with ProblemErrorHandler.
+func (cfg *Config) forApp(app *fiber.App) *Config {
+	appCfg := app.Config()
+	own := *cfg
+	if own.titleOfApp {
+		own.Title = cmp.Or(appCfg.AppName, own.Title)
+	}
+	own.errorsOfApp = own.errorsOfApp && funcName(appCfg.ErrorHandler) == funcName(ProblemErrorHandler)
+	if own.errorsOfApp {
+		own.ProblemDetails, own.ErrorSchema, own.ErrorProduces = true, Problem{}, MIMEApplicationProblemJSON
+	}
+	return &own
+}
+
 func configDefault(config ...Config) Config {
 	if len(config) < 1 {
-		return ConfigDefault
+		cfg := ConfigDefault
+		cfg.leaveToApp(&Config{})
+		return cfg
 	}
 
 	cfg := config[0]
+	cfg.leaveToApp(&config[0])
 
 	if cfg.Next == nil {
 		cfg.Next = ConfigDefault.Next

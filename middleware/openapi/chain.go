@@ -481,10 +481,19 @@ func applyMiddlewareResponses(responses map[string]response, method string, fact
 	set, authReplaced := facts.chain, facts.authReplaced
 	reportsWindow := !cfg.DisableRateLimitHeaders && !facts.info(kindLimiter).NoHeaders
 	readsOnly := method == fiber.MethodGet || method == fiber.MethodHead
-	addError := func(status, description string) {
-		if _, ok := responses[status]; !ok {
-			responses[status] = errorResponse(description, cfg, reg)
+	// refuse adds a status that a middleware refuses a request with. It is an error of the app like any other, but for the
+	// middleware of kinds, which answer it themselves: in an app with ProblemErrorHandler, theirs is not a problem.
+	refuse := func(status, description string, kinds ...middlewareKind) {
+		if _, ok := responses[status]; ok {
+			return
 		}
+		resp := errorResponse(description, cfg, reg)
+		for _, kind := range kinds {
+			if mediaType := facts.refusal(kind); cfg.errorsOfApp && set.has(kind) && mediaType != "" {
+				resp.Content = map[string]map[string]any{mediaType: {}}
+			}
+		}
+		responses[status] = resp
 	}
 	// Config.Middleware responses come before the built-in ones, so a status both document is the custom one.
 	for i := range cfg.Middleware {
@@ -510,19 +519,19 @@ func applyMiddlewareResponses(responses map[string]response, method string, fact
 		}
 	}
 	if set.has(kindKeyAuth) || set.has(kindBasicAuth) || set.has(kindJWT) {
-		addError("401", "Unauthorized")
+		refuse("401", "Unauthorized", kindKeyAuth, kindBasicAuth, kindJWT)
 		resp := responses["401"]
 		addHeader(&resp, fiber.HeaderWWWAuthenticate, headerObject("The authentication challenge", schemaTypeString))
 		responses["401"] = resp
 	}
 	if set.has(kindCSRF) && !isSafeMethod(method) {
-		addError("403", "Forbidden")
+		refuse("403", "Forbidden")
 	}
 	if set.has(kindIPFilter) {
-		addError("403", "Forbidden")
+		refuse("403", "Forbidden")
 	}
 	if set.has(kindLimiter) {
-		addError("429", "Too Many Requests")
+		refuse("429", "Too Many Requests", kindLimiter)
 		if reportsWindow {
 			resp := responses["429"]
 			addHeader(&resp, fiber.HeaderRetryAfter, headerObject("Seconds until the limit resets", schemaTypeInteger))
@@ -535,21 +544,21 @@ func applyMiddlewareResponses(responses map[string]response, method string, fact
 		}
 	}
 	if set.has(kindTimeout) {
-		addError("503", "Service Unavailable")
+		refuse("503", "Service Unavailable", kindTimeout)
 	}
 	if set.has(kindRecover) {
-		addError("500", "Internal Server Error")
+		refuse("500", "Internal Server Error")
 	}
 	idempotent := facts.info(kindIdempotency)
 	replays := set.has(kindIdempotency) && !isSafeMethod(method)
 	// A cursor that is none is refused whatever the settings of paginate.
 	if (replays && idempotent.RequireKey) || set.has(kindPaginate) {
-		addError("400", "Bad Request")
+		refuse("400", "Bad Request")
 	}
 	outdated := facts.info(kindDeprecation)
 	// An early-data request is let through only for a safe method, and answered with 425 Too Early otherwise.
 	if set.has(kindEarlyData) && !isSafeMethod(method) {
-		addError("425", "Too Early")
+		refuse("425", "Too Early")
 	}
 
 	for status, resp := range responses {

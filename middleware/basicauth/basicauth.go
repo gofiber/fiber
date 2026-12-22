@@ -10,6 +10,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/bytepolicy"
+	"github.com/gofiber/fiber/v3/internal/handlerinfo"
 	"github.com/gofiber/fiber/v3/internal/headerlookup"
 	"github.com/gofiber/fiber/v3/middleware/logger"
 	"github.com/gofiber/utils/v2"
@@ -37,8 +38,17 @@ func New(config ...Config) fiber.Handler {
 	// Set default config
 	cfg := configDefault(config...)
 
+	unauthorized := ConfigDefault.Unauthorized
+	if len(config) > 0 {
+		unauthorized = config[0].Unauthorized
+	}
+	refusal := "" // of a handler of the application, which answers as it likes
+	if unauthorized == nil {
+		refusal = fiber.MIMETextPlainCharsetUTF8
+	}
+
 	// Return new handler
-	return func(c fiber.Ctx) error {
+	return handlerinfo.Describe(func(c fiber.Ctx) error {
 		// Don't execute middleware if Next returns true
 		if cfg.Next != nil && cfg.Next(c) {
 			return c.Next()
@@ -125,7 +135,7 @@ func New(config ...Config) fiber.Handler {
 
 		// Authentication failed
 		return cfg.Unauthorized(c)
-	}
+	}, &handlerinfo.Info{MediaType: refusal})
 }
 
 // registerLogContextTags exposes the authenticated username under the

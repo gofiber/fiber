@@ -131,7 +131,7 @@ func New(config ...Config) fiber.Handler {
 		if body, ok := cache.uiPages[key]; ok {
 			return body, nil
 		}
-		data, err := buildSwaggerUIPage(targetPath, redirectPath, &cfg, app.Config().JSONEncoder)
+		data, err := buildSwaggerUIPage(targetPath, redirectPath, cfg.forApp(app), app.Config().JSONEncoder)
 		if err != nil {
 			return cachedBody{}, fmt.Errorf("openapi: build swagger ui page: %w", err)
 		}
@@ -399,6 +399,7 @@ func routePrefix(pattern, requestPath string) string {
 // the app's JSON encoder, the way the middleware serves it: Transform runs on a decoded copy before the final encoding.
 func buildDocument(app *fiber.App, cfg *Config, learned map[learnedKey]learnedDocs) ([]byte, error) {
 	appCfg := app.Config()
+	cfg = cfg.forApp(app)
 	env := specEnv{validator: appCfg.StructValidator, equal: segmentEqualFor(&appCfg), strict: appCfg.StrictRouting, learned: learned}
 	spec := generateSpec(app.GetRoutes(false), cfg, env)
 	data, err := appCfg.JSONEncoder(spec)

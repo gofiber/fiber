@@ -1,13 +1,17 @@
 package openapi
 
 import (
+	"html"
 	"maps"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/extractors"
+	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/gofiber/fiber/v3/middleware/basicauth"
 	"github.com/gofiber/fiber/v3/middleware/cache"
 	"github.com/gofiber/fiber/v3/middleware/csrf"
 	"github.com/gofiber/fiber/v3/middleware/deprecation"
@@ -19,6 +23,7 @@ import (
 	"github.com/gofiber/fiber/v3/middleware/requestid"
 	"github.com/gofiber/fiber/v3/middleware/responsetime"
 	"github.com/gofiber/fiber/v3/middleware/session"
+	"github.com/gofiber/fiber/v3/middleware/timeout"
 	"github.com/stretchr/testify/require"
 )
 
@@ -303,4 +308,187 @@ func Test_OpenAPI_PaginateSettings(t *testing.T) {
 			require.Empty(t, chainParams(t, modelOperation(t, spec, "/left-out", "get")))
 		})
 	}
+}
+
+// Test_OpenAPI_TitleFromAppName pins that the document and the UI page are titled after the app, unless Config.Title
+// titles them, and that two apps that share a handler keep their own.
+func Test_OpenAPI_TitleFromAppName(t *testing.T) {
+	t.Parallel()
+	shared := New()
+	for _, tc := range []struct {
+		handler fiber.Handler
+		name    string
+		app     string
+		want    string
+	}{
+		{name: "an app with a name", handler: shared, app: "Shop <v2>", want: "Shop <v2>"},
+		{name: "another app with the same handler", handler: shared, app: "Bank", want: "Bank"},
+		{name: "an app without a name", handler: shared, want: "Fiber API"},
+		{name: "Config.Title", handler: New(Config{Title: "Public API"}), app: "Shop", want: "Public API"},
+		{name: "Config.Title that is the default", handler: New(Config{Title: "Fiber API"}), app: "Shop", want: "Fiber API"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New(fiber.Config{AppName: tc.app})
+			app.Get("/x", listUsers)
+			app.Use(tc.handler)
+			require.Equal(t, tc.want, requireMap(t, mountedSpec(t, app)["info"])["title"])
+			page := apptest.Body(t, apptest.Expect(t, app, "/swagger", fiber.StatusOK))
+			require.Contains(t, page, "<title>"+html.EscapeString(tc.want)+" - Swagger UI</title>")
+		})
+	}
+	named := fiber.New(fiber.Config{AppName: "Shop"})
+	data, err := Generate(named)
+	require.NoError(t, err)
+	require.Contains(t, string(data), `"title":"Shop"`)
+}
+
+// Test_OpenAPI_TagsFromPaths pins the tags of routes that no group tags: the first segment of the path that names
+// something, once at least two operations share it.
+func Test_OpenAPI_TagsFromPaths(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		register func(app *fiber.App)
+		want     map[string][]any // by path of a GET operation, the tags; none for an untagged one
+		name     string
+		cfg      Config
+	}{
+		{name: "shared by two paths", register: func(app *fiber.App) {
+			app.Get("/api/v1/users", listUsers)
+			app.Get("/api/v1/users/:id", listUsers)
+			app.Get("/login", listUsers)
+			app.Get("/:tenant/orders", listUsers)
+			app.Get("/orders/:id", listUsers)
+			app.Get("/", listUsers)
+		}, want: map[string][]any{
+			"/api/v1/users": {"users"}, "/api/v1/users/{id}": {"users"}, "/login": nil, "/{tenant}/orders": {"orders"}, "/orders/{id}": {"orders"}, "/": nil,
+		}},
+		{name: "shared by two methods", register: func(app *fiber.App) { app.Get("/login", listUsers); app.Post("/login", listUsers) }, want: map[string][]any{"/login": {"login"}}},
+		{name: "shared with a group or a declared tag", register: func(app *fiber.App) {
+			app.Get("/users", listUsers)
+			app.Group("/users").Get("/:id", listUsers)
+			app.Get("/carts", listUsers)
+			Doc(app.Get("/basket", listUsers)).Tags("carts")
+		}, want: map[string][]any{"/users": {"users"}, "/users/{id}": {"users"}, "/carts": {"carts"}, "/basket": {"carts"}}},
+		{name: "described in the config", cfg: Config{Tags: []Tag{{Name: "login", Description: "Sign in"}}}, register: func(app *fiber.App) { app.Get("/login", listUsers) }, want: map[string][]any{"/login": {"login"}}},
+		{name: "not by a route that is hidden", register: func(app *fiber.App) {
+			app.Get("/users", listUsers)
+			Doc(app.Get("/users/:id", listUsers)).Hidden()
+		}, want: map[string][]any{"/users": nil}},
+		{name: "Defaults win", cfg: Config{Defaults: []Defaults{{PathPrefix: "/", Tags: []string{"all"}}}}, register: func(app *fiber.App) {
+			app.Get("/users", listUsers)
+			app.Get("/users/:id", listUsers)
+		}, want: map[string][]any{"/users": {"all"}, "/users/{id}": {"all"}}},
+		{name: "disabled", cfg: Config{DisableGroupTags: true}, register: func(app *fiber.App) {
+			app.Get("/users", listUsers)
+			app.Get("/users/:id", listUsers)
+		}, want: map[string][]any{"/users": nil, "/users/{id}": nil}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			tc.register(app)
+			spec := modelSpec(t, app, tc.cfg)
+			got := map[string][]any{}
+			for path := range tc.want {
+				tags, ok := modelOperation(t, spec, path, "get")["tags"].([]any)
+				if got[path] = nil; ok {
+					got[path] = tags
+				}
+			}
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+// Test_OpenAPI_ProblemDetailsFromTheApp pins that errors are documented as problem details when the app answers them
+// with ProblemErrorHandler, unless the config describes them.
+func Test_OpenAPI_ProblemDetailsFromTheApp(t *testing.T) {
+	t.Parallel()
+	wrapped := func(c fiber.Ctx, err error) error { c.Set("X-Failed", "1"); return ProblemErrorHandler(c, err) }
+	for _, tc := range []struct {
+		handler fiber.ErrorHandler
+		name    string
+		want    string // the media type of a failed bind
+		cfg     Config
+	}{
+		{name: "ProblemErrorHandler", handler: ProblemErrorHandler, want: MIMEApplicationProblemJSON},
+		{name: "without default media types", handler: ProblemErrorHandler, cfg: Config{DisableDefaultMediaTypes: true}, want: MIMEApplicationProblemJSON},
+		{name: "a handler that calls it cannot be seen", handler: wrapped, want: fiber.MIMETextPlainCharsetUTF8},
+		{name: "the default handler", want: fiber.MIMETextPlainCharsetUTF8},
+		{name: "a schema in the config", handler: ProblemErrorHandler, cfg: Config{ErrorSchema: learnOther{}}, want: fiber.MIMEApplicationJSON},
+		{name: "a media type in the config", handler: ProblemErrorHandler, cfg: Config{ErrorProduces: fiber.MIMETextHTML}, want: fiber.MIMETextHTML},
+		{name: "the default media type in the config", handler: ProblemErrorHandler, cfg: Config{ErrorProduces: fiber.MIMETextPlainCharsetUTF8}, want: fiber.MIMETextPlainCharsetUTF8},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New(fiber.Config{ErrorHandler: tc.handler})
+			Typed(app, fiber.MethodPost, "/x", func(fiber.Ctx, *learnUser) (*learnUser, error) { return &learnUser{}, nil })
+			spec := modelSpec(t, app, tc.cfg)
+			content := requireMap(t, rfResp(t, spec, "/x", "post", "400")["content"])
+			require.Equal(t, []string{tc.want}, rfKeys(content))
+			if tc.want == MIMEApplicationProblemJSON {
+				require.Equal(t, componentRef("Problem"), requireMap(t, content[tc.want])["schema"])
+			}
+		})
+	}
+}
+
+// Test_OpenAPI_ProblemDetailsAndRefusals pins that what a middleware answers itself, as text, is not documented as the
+// problem details the app's error handler writes, unless the config says that every error is one.
+func Test_OpenAPI_ProblemDetailsAndRefusals(t *testing.T) {
+	t.Parallel()
+	valid := func(fiber.Ctx, string) (bool, error) { return true, nil }
+	hangs := make(chan struct{})
+	t.Cleanup(func() { close(hangs) })
+	late := func(fiber.Ctx) error { <-hangs; return nil }
+	returns := func(err error) fiber.Handler { return func(fiber.Ctx) error { return err } }
+	text, problem := fiber.MIMETextPlainCharsetUTF8, MIMEApplicationProblemJSON
+	for _, tc := range []struct {
+		handler fiber.Handler
+		name    string
+		want    string
+		before  int // how many requests are let through before one is refused
+		status  int
+	}{
+		{name: "keyauth", handler: chainKeyAuth(), status: fiber.StatusUnauthorized, want: text},
+		{name: "keyauth, by the app", status: fiber.StatusUnauthorized, want: problem, handler: keyauth.New(keyauth.Config{
+			Validator: valid, ErrorHandler: func(fiber.Ctx, error) error { return fiber.ErrUnauthorized },
+		})},
+		{name: "basicauth", handler: chainBasicAuth(), status: fiber.StatusUnauthorized, want: text},
+		{name: "basicauth, by the app", handler: basicauth.New(basicauth.Config{Unauthorized: returns(fiber.ErrUnauthorized)}), status: fiber.StatusUnauthorized, want: problem},
+		{name: "limiter", handler: limiter.New(limiter.Config{Max: 1}), before: 1, status: fiber.StatusTooManyRequests, want: text},
+		{name: "limiter, by the app", handler: limiter.New(limiter.Config{Max: 1, LimitReached: returns(fiber.ErrTooManyRequests)}), before: 1, status: fiber.StatusTooManyRequests, want: problem},
+		{name: "timeout", handler: timeout.New(late, timeout.Config{Timeout: time.Millisecond}), status: fiber.StatusServiceUnavailable, want: text},
+		{name: "timeout, which sends the error of OnTimeout itself", status: fiber.StatusServiceUnavailable, want: text, handler: timeout.New(late, timeout.Config{
+			Timeout: time.Millisecond, OnTimeout: returns(fiber.ErrServiceUnavailable),
+		})},
+		{name: "csrf, which leaves it to the app", handler: csrf.New(), status: fiber.StatusForbidden, want: problem},
+		{name: "paginate, which leaves it to the app", handler: paginate.New(), status: fiber.StatusBadRequest, want: problem},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			newApp := func() *fiber.App {
+				app := fiber.New(fiber.Config{ErrorHandler: ProblemErrorHandler})
+				app.Post("/x", tc.handler, passThrough, func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
+				return app
+			}
+			mediaTypes := func(cfg Config) []string {
+				responses := chainResponses(t, modelOperation(t, modelSpec(t, newApp(), cfg), "/x", "post"))
+				return rfKeys(requireMap(t, requireMap(t, responses[strconv.Itoa(tc.status)])["content"]))
+			}
+			require.Equal(t, []string{tc.want}, mediaTypes(Config{}))
+			require.Equal(t, []string{problem}, mediaTypes(Config{ProblemDetails: true}), "the config says so")
+
+			// What the document says is what is sent.
+			app := newApp()
+			for range tc.before {
+				apptest.Expect(t, app, apptest.Req(fiber.MethodPost, "/x"), fiber.StatusOK)
+			}
+			resp := apptest.Expect(t, app, apptest.Req(fiber.MethodPost, "/x?cursor=@@"), tc.status)
+			require.Equal(t, tc.want, resp.Header.Get(fiber.HeaderContentType))
+		})
+	}
+	jwt := routeFacts{links: []chainLink{{kind: kindJWT}}}
+	require.Equal(t, text, jwt.refusal(kindJWT), "contrib/jwt answers with text, and cannot say when it does not")
 }

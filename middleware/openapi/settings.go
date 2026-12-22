@@ -39,6 +39,15 @@ func (f *routeFacts) info(kind middlewareKind) *handlerinfo.Info {
 	return &handlerinfo.Info{}
 }
 
+// refusal returns the media type that the middleware of a kind refuses a request with itself, or "" when a handler of the
+// application refuses it. The JWT middleware of gofiber/contrib records nothing, so its default is taken: text.
+func (f *routeFacts) refusal(kind middlewareKind) string {
+	if kind == kindJWT {
+		return fiber.MIMETextPlainCharsetUTF8
+	}
+	return f.info(kind).MediaType
+}
+
 // setting picks a name to document a middleware with: the one Config sets, unless it is the default it is filled in
 // with, else the middleware's own, else the default.
 func setting(configured, fallback, own string) string {

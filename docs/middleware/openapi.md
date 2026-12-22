@@ -990,13 +990,25 @@ events of the same type, as a sent value could not name its event.
 
 `openapi.ProblemErrorHandler` answers every error with an
 [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) problem details document
-(`application/problem+json`), and `ProblemDetails` documents error responses with
-its schema. Set both, since the document cannot see which handler the app uses:
+(`application/problem+json`), and the document describes error responses with its
+schema:
 
 ```go
 app := fiber.New(fiber.Config{ErrorHandler: openapi.ProblemErrorHandler})
-app.Use(openapi.New(openapi.Config{ProblemDetails: true}))
+app.Use(openapi.New())
 ```
+
+What a middleware answers itself never reaches that handler. The `401` of
+`keyauth`, `basicauth` and `contrib/jwt`, the `429` of `limiter` and the `503` of
+`timeout` are documented as the text they are, but for a `keyauth`, `basicauth`
+or `limiter` with a handler of your own (`ErrorHandler`, `Unauthorized` or
+`LimitReached`), which can return an error for the app to answer.
+
+Set `ProblemDetails` when the document cannot see that the app writes problem
+details, such as with an error handler of your own that calls
+`ProblemErrorHandler`. It then describes every error response with the schema.
+An app you mount with an error handler of its own is not looked at: declare the
+errors of its routes, or give them to `Defaults`.
 
 `ProblemDetails` makes an unset `ErrorSchema` `openapi.Problem{}` (the `Problem`
 component) and an unset `ErrorProduces` `application/problem+json`, even with
@@ -1645,9 +1657,11 @@ Anything a route sets explicitly wins over these defaults.
 - Tags: from the enclosing group, the last segment of its name
   (`Name("users.")` tags `users`), or else the last static segment of its
   prefix, skipping parameters and version markers (`/api/v1/users` tags
-  `users`). The innermost group wins, and a route on the app itself gets no
-  tag. `DisableGroupTags` turns this off. Tags in use are declared at the top
-  level automatically.
+  `users`). The innermost group wins. A route that no group tags, such as one on
+  the app itself, gets the first static segment of its path that is not `api` or
+  a version (`/users/:id` tags `users`), when another operation shares it or
+  `Tags` describes it. `DisableGroupTags` turns both off. Tags in use are
+  declared at the top level automatically.
 - Media types: a response without one documents `DefaultProduces`, and a
   request body the route's `Consumes`, then `DefaultConsumes`. A status without
   a body (`1xx`, `204`, `205`, `304`) gets no content, and a request body is
@@ -1666,8 +1680,9 @@ Anything a route sets explicitly wins over these defaults.
   `DisableValidationResponses` leaves that one in. A `400` that a `Defaults`
   entry documents replaces that one, but not a validator's or a strict route's.
 - Error bodies: inferred error responses use `ErrorProduces` and
-  `ErrorSchema`, which should match your app's error handler
-  (`ProblemDetails` matches `ProblemErrorHandler`).
+  `ErrorSchema`, which should match your app's error handler. An app whose
+  handler is `ProblemErrorHandler` documents problem details by itself.
+- Title: the app's `AppName`, or `Fiber API` for an app without one.
 - Not Acceptable: a typed route with several `WithProduces` media types gets
   a `406`.
 
@@ -1850,7 +1865,7 @@ on a prefix that covers its path, documents itself:
 | Property | Type | Description | Default |
 |:---|:---|:---|:---|
 | Next | `func(fiber.Ctx) bool` | Skips the middleware when it returns `true`. | `nil` |
-| Title | `string` | Document title. | `"Fiber API"` |
+| Title | `string` | Document title. | the app's `AppName`, else `"Fiber API"` |
 | Version | `string` | API version. | `"1.0.0"` |
 | Description | `string` | API description. | `""` |
 | ServerURL | `string` | Server URL; `Servers` takes precedence. | `""` |
@@ -1878,7 +1893,7 @@ on a prefix that covers its path, documents itself:
 | DefaultConsumes | `string` | Media type of a request body that declares none. | `"application/json"` |
 | ErrorProduces | `string` | Media type of inferred error responses. | `"text/plain; charset=utf-8"`, or `"application/json"` when `ErrorSchema` is set, or `"application/problem+json"` with `ProblemDetails` |
 | ErrorSchema | `any` | Schema, or Go value, of those error responses. | `nil` |
-| ProblemDetails | `bool` | Documents error responses as RFC 9457 problem details: an unset `ErrorSchema` becomes `Problem{}` and an unset `ErrorProduces` `application/problem+json`. Pair it with `ProblemErrorHandler`. | `false` |
+| ProblemDetails | `bool` | Documents error responses as RFC 9457 problem details: an unset `ErrorSchema` becomes `Problem{}` and an unset `ErrorProduces` `application/problem+json`. Pair it with an error handler that calls `ProblemErrorHandler`. | `false`, but on for an app whose `ErrorHandler` is `ProblemErrorHandler` |
 | DisableDefaultMediaTypes | `bool` | Keeps an empty `DefaultProduces`, `DefaultConsumes` or `ErrorProduces` empty, so a response or body without a media type has no content. Set `ErrorProduces` yourself for `ErrorSchema` to apply. | `false` |
 | DisableMiddlewareInference | `bool` | Stops documenting recognized middleware. | `false` |
 | DisableValidationResponses | `bool` | Stops documenting the `400` of a `StructValidator`; a typed route, and a route whose handlers bind with auto handling, still document the `400` of a request that does not bind. | `false` |
@@ -1905,7 +1920,7 @@ on a prefix that covers its path, documents itself:
 | DocumentGetBodies | `bool` | Documents `GET` and `HEAD` request bodies. | `false` |
 | RateLimitHeaders | `RateLimitHeaders` | Headers the `limiter` middleware sets. | `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Reset` |
 | DisableRateLimitHeaders | `bool` | Stops documenting the limiter headers; the `429` stays. | `false` (as the middleware's `DisableHeaders` says) |
-| DisableGroupTags | `bool` | Stops tagging routes from their group. | `false` |
+| DisableGroupTags | `bool` | Stops tagging routes from their group and their path. | `false` |
 | DisableHandlerSummaries | `bool` | Stops deriving summaries from handler names. | `false` |
 
 Fields marked 3.1+ or 3.2 are left out of older documents, as are `Server.Name`
