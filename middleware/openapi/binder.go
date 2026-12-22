@@ -148,10 +148,14 @@ func (reg *schemaRegistry) promotesFields(t reflect.Type, field *reflect.StructF
 // leadsBack reports whether a field embedded in struct t is a pointer to a struct that holds a t itself, by value or
 // behind other embedded pointers. The decoder promotes nothing through such a pointer. It reads the pointer as a field
 // called like its type, so the walk over promoted fields always ends.
+//
+// A struct the decoder reads from a text is on the way back only when the decoder has defaults to set in t, and not
+// through a field that has a default itself.
 func leadsBack(t reflect.Type, field *reflect.StructField, tagKey string) bool {
 	if field.Type.Kind() != reflect.Pointer {
 		return false
 	}
+	defaults := setsDefaults(t, tagKey, map[reflect.Type]bool{})
 	seen := map[reflect.Type]bool{}
 	var holds func(from reflect.Type) bool
 	holds = func(from reflect.Type) bool {
@@ -168,13 +172,43 @@ func leadsBack(t reflect.Type, field *reflect.StructField, tagKey string) bool {
 			if inner.Anonymous {
 				held = indirectType(held)
 			}
-			if bindKey(&inner, tagKey) != "" && holds(held) {
+			if bindKey(&inner, tagKey) == "" {
+				continue
+			}
+			value, _ := binderOption(&inner, tagKey, keyDefault)
+			if readsText(held) && (!defaults || (value != "" && !inner.Anonymous)) {
+				continue
+			}
+			if holds(held) {
 				return true
 			}
 		}
 		return false
 	}
 	return holds(field.Type.Elem())
+}
+
+// setsDefaults reports whether the decoder has something to set in a struct t before it reads a request: a default, or
+// an embedded pointer it allocates.
+func setsDefaults(t reflect.Type, tagKey string, seen map[reflect.Type]bool) bool {
+	t = indirectType(t)
+	if t.Kind() != reflect.Struct || seen[t] {
+		return false
+	}
+	seen[t] = true
+	for i := range t.NumField() {
+		field := t.Field(i)
+		if field.Anonymous && field.IsExported() && field.Type.Kind() == reflect.Pointer {
+			return true
+		}
+		if bindKey(&field, tagKey) == "" {
+			continue
+		}
+		if value, _ := binderOption(&field, tagKey, keyDefault); value != "" || setsDefaults(field.Type, tagKey, seen) {
+			return true
+		}
+	}
+	return false
 }
 
 // reachableName reports whether a key can name a field called name. Keys are split at dots, and in the query and in

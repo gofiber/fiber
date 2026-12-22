@@ -17,11 +17,13 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/fxamacker/cbor/v2"
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/binder"
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/gofiber/fiber/v3/middleware/sse"
 
+	"github.com/shamaton/msgpack/v3"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 )
@@ -1839,6 +1841,103 @@ func Test_OpenAPI_TypedXMLBodyNames(t *testing.T) {
 	const overlapping = "<r><part><item>i</item></part></r>"
 	apptest.Expect(t, app, strictPost("/overlapping", fiber.MIMEApplicationXML, overlapping), fiber.StatusBadRequest)
 	require.Error(t, xml.Unmarshal([]byte(overlapping), &overlappingParts{}))
+}
+
+// sameNames declares three fields side by side that a form reads under one name, in any case, and an XML body two.
+type sameNames struct {
+	Name  string `json:"name"`
+	Exact string `json:"exact" form:"Name" xml:"Name"`
+	Lower string `json:"lower" form:"name"`
+}
+
+// sharedGoName embeds two fields called Name. JSON reads only the one of RightName, as Clash takes the JSON name of the
+// other, which a form reads. Size takes the names both have in CBOR and MessagePack.
+type sharedGoName struct {
+	LeftName
+	RightName
+	Clash string `json:"clash" form:"other"`
+	Size  string `json:"size" cbor:"width" msgpack:"width"`
+}
+
+type LeftName struct {
+	Name  string `json:"clash" form:"left"`
+	Width string `json:"size" form:"width" cbor:"width" msgpack:"width"`
+	Late  string `json:"late" form:"left"`
+}
+
+type RightName struct {
+	Name string `json:"right"`
+}
+
+// twoGoNames embeds two fields called Name that JSON reads. MessagePack cannot tell which of the others takes a tag.
+type twoGoNames struct {
+	RightName
+	OtherName
+	First  string `json:"first" msgpack:"tag"`
+	Second string `json:"second" msgpack:"tag"`
+}
+
+type OtherName struct {
+	Name string `json:"other"`
+}
+
+func Test_OpenAPI_TypedBodySharedNames(t *testing.T) {
+	t.Parallel()
+	app := fiber.New(fiber.Config{
+		CBOREncoder: cbor.Marshal, CBORDecoder: cbor.Unmarshal, MsgPackEncoder: msgpack.Marshal, MsgPackDecoder: msgpack.Unmarshal,
+	})
+	echo := func(parts ...string) (*userResponse, error) {
+		return &userResponse{Echo: strings.Join(parts, "|")}, nil
+	}
+	Typed(app, fiber.MethodPost, "/same", func(_ fiber.Ctx, req *sameNames) (*sameNames, error) { return req, nil })
+	Typed(app, fiber.MethodPost, "/shared", func(_ fiber.Ctx, req *sharedGoName) (*userResponse, error) {
+		return echo(req.LeftName.Name, req.Width, req.Late, req.Clash, req.RightName.Name, req.Size)
+	})
+	Typed(app, fiber.MethodPost, "/two", func(_ fiber.Ctx, req *twoGoNames) (*userResponse, error) {
+		return echo(req.RightName.Name, req.OtherName.Name, req.First, req.Second)
+	})
+
+	// The form binder reads the first of several fields with a name, whether a tag names it or not, in any case.
+	first := `{"name":"a","exact":"","lower":""}`
+	apptest.ExpectBody(t, app, strictPost("/same", fiber.MIMEApplicationForm, "Name=a"), fiber.StatusOK, first)
+	bound, err := bindFrom[sameNames](t, "form", "Name", "a")
+	require.NoError(t, err)
+	require.Equal(t, sameNames{Name: "a"}, bound)
+	// encoding/xml refuses them.
+	const element = "<r><Name>a</Name></r>"
+	apptest.Expect(t, app, strictPost("/same", fiber.MIMEApplicationXML, element), fiber.StatusBadRequest)
+	var target any = &sameNames{}
+	require.Error(t, xml.Unmarshal([]byte(element), target))
+
+	// A field that only a form reads takes no name from the others.
+	names := map[string]string{"Name": "a", "Name_1": "b", "Clash": "c", "clash": "c", "right": "a", "width": "d", "tag": "e", "other": "f"}
+	packed, err := msgpack.Marshal(names)
+	require.NoError(t, err)
+	binary, err := cbor.Marshal(names)
+	require.NoError(t, err)
+	for _, tc := range []struct{ path, mediaType, body, want string }{
+		{path: "/shared", mediaType: fiber.MIMEApplicationMsgPack, body: string(packed), want: "|||c|a|d"},
+		{path: "/shared", mediaType: fiber.MIMEApplicationCBOR, body: string(binary), want: "|||c|a|d"},
+		{path: "/shared", mediaType: fiber.MIMEApplicationForm, body: "left=a&width=b&other=c&name=d&size=e", want: "a|b||c|d|e"},
+		{path: "/two", mediaType: fiber.MIMEApplicationMsgPack, body: string(packed), want: "a|||"},
+		{path: "/two", mediaType: fiber.MIMEApplicationCBOR, body: string(binary), want: "a|f||"},
+	} {
+		apptest.ExpectBody(t, app, strictPost(tc.path, tc.mediaType, tc.body), fiber.StatusOK, `{"echo":"`+tc.want+`"}`)
+	}
+}
+
+func Test_cborFieldName(t *testing.T) {
+	t.Parallel()
+	for tag, want := range map[reflect.StructTag]viewName{
+		"":                            {name: "ID"},
+		`json:"id"`:                   {name: "id", tagged: true},
+		`json:"id" cbor:"1,keyasint"`: {name: "1", tagged: true},
+		`json:"id" cbor:",omitempty"`: {name: "ID", tagged: true},
+		`json:"-"`:                    {},
+		`json:"id" cbor:"-"`:          {},
+	} {
+		require.Equal(t, want, cborFieldName(&reflect.StructField{Name: "ID", Tag: tag}), tag)
+	}
 }
 
 func Test_OpenAPI_TypedLeavesOutAnUnexportedPointer(t *testing.T) {

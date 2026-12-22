@@ -1304,6 +1304,100 @@ func Test_OpenAPI_BinderCannotFillAnUnexportedPointer(t *testing.T) {
 	require.Equal(t, []string{"found"}, rfKeys(requireMap(t, form["properties"])))
 }
 
+// TextRoot holds itself only through a struct the binder reads from a text. The default of that field keeps the binder
+// from looking into it, so TextEdge does not lead back and its fields are promoted.
+type TextRoot struct {
+	*TextEdge
+	Size int `query:"size"`
+}
+
+type TextEdge struct {
+	Next rootText `query:"next,default:x"`
+}
+
+type rootText struct {
+	text string
+	TextRoot
+}
+
+func (r *rootText) UnmarshalText(text []byte) error {
+	r.text = string(text)
+	return nil
+}
+
+// textCycle does too. Unless its Part has something to set before a request is read, the binder does not look into the
+// text: textEdge then promotes next as NextPart does, and neither takes it. Otherwise textEdge leads back, and NextPart
+// takes it.
+type textCycle[P any] struct {
+	*textEdge[P]
+	Part P `query:"part"`
+	NextPart
+}
+
+type textEdge[P any] struct {
+	Next cycleText[P] `query:"next"`
+}
+
+type cycleText[P any] struct{ textCycle[P] }
+
+func (*cycleText[P]) UnmarshalText([]byte) error { return nil }
+
+// BackRoot holds itself through an embedded struct, which the binder looks into even with a default.
+type BackRoot struct {
+	*BackEdge
+	Size int `query:"size"`
+}
+
+type BackEdge struct {
+	BackText `query:"back,default:x"`
+	// UnmarshalText hides the method BackText would promote, so only BackText is read from a text.
+	UnmarshalText int `query:"-"`
+}
+
+type BackText struct{ BackRoot }
+
+func (*BackText) UnmarshalText([]byte) error { return nil }
+
+type NextPart struct {
+	Next int `query:"next"`
+}
+
+func Test_OpenAPI_TextDoesNotLeadBack(t *testing.T) {
+	t.Parallel()
+	params, _ := paramsOf(t, ParamInQuery, "/x", TextRoot{})
+	require.ElementsMatch(t, []string{"query:size", "query:next"}, rfKeys(params))
+	bound, err := bindFrom[TextRoot](t, "query", "next", "a")
+	require.NoError(t, err)
+	require.NotNil(t, bound.TextEdge)
+	require.Equal(t, "a", bound.Next.text)
+
+	params, _ = paramsOf(t, ParamInQuery, "/x", BackRoot{})
+	require.NotContains(t, rfKeys(params), "query:back")
+	back, err := bindFrom[BackRoot](t, "query", "size", "1")
+	require.NoError(t, err)
+	require.Equal(t, BackRoot{Size: 1}, back)
+
+	expectNext[struct{}](t, 0)
+	expectNext[struct {
+		Size int `query:"size,default:1"`
+	}](t, 1)
+	expectNext[struct{ *FilledPart }](t, 1)
+}
+
+// expectNext binds next=1 to a textCycle and checks the value of NextPart and that next is documented when it is set.
+func expectNext[P any](t *testing.T, want int) {
+	t.Helper()
+	params, _ := paramsOf(t, ParamInQuery, "/x", textCycle[P]{})
+	bound, err := bindFrom[textCycle[P]](t, "query", "next", "1")
+	require.NoError(t, err)
+	require.Equal(t, want, bound.NextPart.Next)
+	if want == 0 {
+		require.NotContains(t, rfKeys(params), "query:next")
+	} else {
+		require.Contains(t, rfKeys(params), "query:next")
+	}
+}
+
 type partlyFilledHolder struct {
 	Items []partlyFilled `json:"items"`
 }
@@ -1381,10 +1475,14 @@ func Test_dominantFields(t *testing.T) {
 	field := func(tag reflect.StructTag, depth int) viewCandidate {
 		return viewCandidate{field: reflect.StructField{Name: "ID", Tag: tag}, depth: depth}
 	}
+	at := func(path ...int) viewCandidate {
+		return viewCandidate{field: reflect.StructField{Name: "id"}, path: path, depth: len(path) - 1}
+	}
 	const tagged = `json:"ID"`
 	for _, tc := range []struct {
 		name       string
 		candidates []viewCandidate
+		decoder    int
 		want       int
 	}{
 		{name: "the shallower one", candidates: []viewCandidate{field("", 0), field(tagged, 1)}, want: 0},
@@ -1392,10 +1490,14 @@ func Test_dominantFields(t *testing.T) {
 		{name: "a tagged one last", candidates: []viewCandidate{field("", 1), field("", 1), field(tagged, 1)}, want: 2},
 		{name: "none of two", candidates: []viewCandidate{field("", 1), field("", 1), field(tagged, 2)}, want: noField},
 		{name: "none of two tagged ones", candidates: []viewCandidate{field(tagged, 1), field(tagged, 1), field("", 1)}, want: noField},
+		{name: "the first of one struct in a form", decoder: 1, candidates: []viewCandidate{at(0, 0), at(0, 1), at(1, 0, 0)}, want: 0},
+		{name: "none of two structs in a form", decoder: 1, candidates: []viewCandidate{at(0, 0), at(1, 1)}, want: noField},
+		{name: "none of a struct embedded twice in a form", decoder: 1, candidates: []viewCandidate{at(0, 0), at(0, 0), at(0, 1)}, want: noField},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			require.Equal(t, map[string]int{"ID": tc.want}, dominantFields(tc.candidates, jsonFieldName))
+			decoder := &bodyDecoders[tc.decoder]
+			require.Equal(t, map[string]int{decoder.name(&tc.candidates[0].field).name: tc.want}, dominantFields(tc.candidates, decoder))
 		})
 	}
 }

@@ -702,6 +702,9 @@ body when only `form` or `xml` tags bind it (a field tagged
 - Shared Go names: two embedded structs can each declare a field of the same Go
   name under different tags, such as `query:"page_by"` and `query:"sort_by"`.
   Both are filled.
+- Shared body names: fields of one struct that share a name in a format follow
+  that format's decoder. A form fills the first of them, JSON the only one named
+  by a tag or else none, and XML refuses the body.
 - Response: JSON with the status from `WithStatus` (`200` by default, or one the
   response picks; see [Statuses](#statuses)), or a media type `WithProduces`
   negotiates (see below). An `Empty` response type answers with no body (`204`

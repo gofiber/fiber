@@ -676,6 +676,34 @@ var bodyDecoders = [...]viewDecoder{
 	{tag: tagJSON, name: jsonFieldName},
 	{tag: tagForm, name: formFieldName},
 	{tag: tagXML, name: xmlFieldName},
+	{tag: tagCBOR, name: cborFieldName},
+	{tag: tagMsgPack, name: msgpackFieldName},
+}
+
+// cborFieldName names a field as github.com/fxamacker/cbor does: by its cbor tag, else by its json tag, else by its Go
+// name. A tag that has only options counts as well when two fields share a name.
+func cborFieldName(field *reflect.StructField) viewName {
+	tag := fieldTag(field, tagCBOR)
+	if tag == "-" {
+		return viewName{}
+	}
+	name, _, _ := strings.Cut(tag, ",")
+	if name == "" {
+		name = field.Name
+	}
+	return viewName{name: name, tagged: tag != ""}
+}
+
+// msgpackFieldName names a field as github.com/shamaton/msgpack does: by its msgpack tag, else by its Go name.
+func msgpackFieldName(field *reflect.StructField) viewName {
+	switch name, _, _ := strings.Cut(field.Tag.Get(tagMsgPack), ","); name {
+	case "-":
+		return viewName{}
+	case "":
+		return viewName{name: field.Name}
+	default:
+		return viewName{name: name, tagged: true}
+	}
 }
 
 // jsonFieldName names a field as encoding/json does: by the name of its json tag, else by its Go name. A field
@@ -693,22 +721,15 @@ func jsonFieldName(field *reflect.StructField) viewName {
 	}
 }
 
-// formFieldName names a field of a form as its schema does: by its tag, else by its Go name.
+// formFieldName names a field as the form binder does: by the key it reads the field under, which has no case.
 func formFieldName(field *reflect.StructField) viewName {
-	info := parseJSONTag(field, tagForm)
-	switch {
-	case info.skip:
-		return viewName{}
-	case info.name == "":
-		return viewName{name: field.Name}
-	default:
-		return viewName{name: info.name, tagged: true}
-	}
+	return viewName{name: bindKey(field, tagForm)}
 }
 
 // xmlFieldName names a field as encoding/xml tells fields apart. An attribute, the text and an element can share a
 // name, so the kind of the field comes first, before a comma. The name of a wrapped element is its whole path, as in
-// "list>item". It leaves out the XMLName that names the element itself.
+// "list>item". No tag settles which of two fields takes a name, as encoding/xml refuses both. It leaves out the XMLName
+// that names the element itself.
 func xmlFieldName(field *reflect.StructField) viewName {
 	if parseJSONTag(field, tagXML).skip || field.Type == xmlNameType {
 		return viewName{}
@@ -725,10 +746,10 @@ func xmlFieldName(field *reflect.StructField) viewName {
 	if strings.HasPrefix(name, ">") {
 		name = field.Name + name // the wrapper is called like the field
 	}
-	if name != "" {
-		return viewName{name: kind + "," + name, tagged: true}
+	if name == "" {
+		name = untaggedName(field, tagXML)
 	}
-	if name = untaggedName(field, tagXML); name == "" {
+	if name == "" {
 		name = field.Name
 	}
 	return viewName{name: kind + "," + name}
@@ -877,20 +898,25 @@ func newSourceView(t reflect.Type, descend, keep func(*reflect.StructField) bool
 	}
 
 	dominant := make([]map[string]int, len(decoders))
-	for d := range decoders {
-		dominant[d] = dominantFields(candidates, decoders[d].name)
-		if decoders[d].tag == tagXML {
-			hideOverlappingElements(candidates, dominant[d])
-		}
-	}
 	// reads reports whether decoder d reads candidate i: no other candidate takes its name.
 	reads := func(d, i int) bool {
 		winner, ok := dominant[d][decoders[d].name(&candidates[i].field).name]
 		return ok && winner == i
 	}
+	for d := range decoders {
+		dominant[d] = dominantFields(candidates, &decoders[d])
+		switch decoders[d].tag {
+		case tagXML:
+			hideOverlappingElements(candidates, dominant[d])
+		case tagMsgPack:
+			keepGoNames(candidates, dominant[d], func(i int) bool { return reads(0, i) })
+		default:
+		}
+	}
 	// hides reports whether decoder d is kept from candidate i, because another candidate takes its name or because the
 	// field is in the view only for another decoder. When fields the first decoder reads share a name of decoder d and
-	// none of them takes it, d is left to pick, as it does in a struct that declares them side by side.
+	// none of them takes it, d is left to pick, as it does in a struct that declares them side by side: the form binder
+	// reads the first, and encoding/xml refuses them.
 	hides := func(d, i int) bool {
 		if reads(d, i) {
 			return false
@@ -960,30 +986,53 @@ const noField = -1
 
 // dominantFields maps each name a decoder reads to the index of the candidate it reads under it. As in encoding/json, a
 // shallower field hides a deeper one of the same name. Of several at one depth, the only one named by a tag wins;
-// otherwise they hide each other and the name maps to noField. The candidates are in the order of their depth.
-func dominantFields(candidates []viewCandidate, nameOf func(*reflect.StructField) viewName) map[string]int {
+// otherwise they hide each other and the name maps to noField. The form binder reads the first of those that one struct
+// declares, so the others do not count. The candidates are in the order of their depth.
+func dominantFields(candidates []viewCandidate, decoder *viewDecoder) map[string]int {
 	type rank struct {
-		depth  int
+		index  int
 		tagged bool
 	}
 	leaders := make(map[string]rank, len(candidates))
 	dominant := make(map[string]int, len(candidates))
 	for i := range candidates {
-		name, depth := nameOf(&candidates[i].field), candidates[i].depth
+		name := decoder.name(&candidates[i].field)
 		if name.name == "" {
 			continue
 		}
 		leader, seen := leaders[name.name]
+		sameDepth := candidates[i].depth == candidates[leader.index].depth
 		switch {
-		case !seen || (depth == leader.depth && name.tagged && !leader.tagged):
-			leaders[name.name] = rank{depth: depth, tagged: name.tagged}
+		case !seen || (sameDepth && name.tagged && !leader.tagged):
+			leaders[name.name] = rank{index: i, tagged: name.tagged}
 			dominant[name.name] = i
-		case depth == leader.depth && name.tagged == leader.tagged:
-			dominant[name.name] = noField
+		case !sameDepth || name.tagged != leader.tagged:
+		case decoder.tag == tagForm && declaredBeside(candidates[leader.index].path, candidates[i].path):
 		default:
+			dominant[name.name] = noField
 		}
 	}
 	return dominant
+}
+
+// declaredBeside reports whether two index paths lead to two fields of the same struct.
+func declaredBeside(a, b []int) bool {
+	last := len(a) - 1
+	return len(a) == len(b) && slices.Equal(a[:last], b[:last]) && a[last] != b[last]
+}
+
+// keepGoNames gives a name that several fields share, and none takes, to the first of them that the JSON decoder reads.
+// It is for MessagePack, which reads an untagged field under its Go name. Only one field of the view can keep that name,
+// so MessagePack would tell the fields apart where it cannot in t. Fields that share the name of a tag stay ambiguous.
+func keepGoNames(candidates []viewCandidate, dominant map[string]int, readByJSON func(i int) bool) {
+	tagged := map[string]bool{}
+	for i := range candidates {
+		name := msgpackFieldName(&candidates[i].field)
+		tagged[name.name] = tagged[name.name] || name.tagged
+		if winner, ok := dominant[name.name]; ok && winner == noField && !tagged[name.name] && readByJSON(i) {
+			dominant[name.name] = i
+		}
+	}
 }
 
 // hideOverlappingElements hides from XML each field whose element holds the one of a shallower field, or is held by it.
@@ -1070,7 +1119,7 @@ func viewTag(field *reflect.StructField, decoders []viewDecoder, hidden []string
 		i := slices.IndexFunc(entries, func(e entry) bool { return e.key == key })
 		if i < 0 {
 			i = len(entries)
-			entries = append(entries, entry{key: key})
+			entries = append(entries, entry{key: key, value: fieldTag(field, key)})
 		}
 		name, options, hasOptions := strings.Cut(entries[i].value, ",")
 		switch {
