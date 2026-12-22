@@ -89,7 +89,7 @@ func (l lifecycle[H]) New() fiber.Handler {
 	// Without the headers nothing tells the client a refreshed tally.
 	fresh, refreshes := ctr.(refresher[H])
 	refreshes = refreshes && !cfg.DisableHeaders
-	// Only the built-in key, c.IP(), is expected to be one IP address.
+	// Only the built-in key is made from c.IP(), which is expected to be one IP address.
 	var check *keyCheck
 	if cfg.defaultKey {
 		check = &keyCheck{}
@@ -107,15 +107,15 @@ func (l lifecycle[H]) New() fiber.Handler {
 
 		var key string
 		if check != nil {
-			// The built-in key, c.IP(), with where the walk found it, which costs no second walk.
+			// The built-in key, made from c.IP(), with where the walk found it, which costs no second walk.
 			client := clientip.Of(c)
-			key = client.IP
-			if !check.oneIP(c, key, client.Source) {
-				check.warn(c, key, client.Source)
+			if !check.oneIP(c, client.IP, client.Source) {
+				check.warn(c, client.IP, client.Source)
 				if cfg.RequireClientIP {
 					return ErrNoClientIP
 				}
 			}
+			key = networkKey(client.IP)
 		} else {
 			key = cfg.KeyGenerator(c)
 		}

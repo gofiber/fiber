@@ -69,9 +69,9 @@ app.Use(limiter.New(limiter.Config{
       return 30 * time.Second
     },
     KeyGenerator:          func(c fiber.Ctx) string {
-        // Key by client IP, as the default does. Never key by a header the client
+        // Key by client, as the default does. Never key by a header the client
         // sends, such as X-Forwarded-For: a new value gets a new bucket
-        return c.IP()
+        return limiter.ConfigDefault.KeyGenerator(c)
     },
     LimitReached: func(c fiber.Ctx) error {
         return c.SendFile("./toofast.html")
@@ -81,7 +81,9 @@ app.Use(limiter.New(limiter.Config{
 ```
 
 :::caution
-The default `KeyGenerator` keys requests by `c.IP()`. Behind a reverse proxy, `c.IP()` only identifies a client if you configure `TrustProxy`, `TrustProxyConfig` and `ProxyHeader`, plus `EnableIPValidation` when the header is a chain your proxy appends to, such as `X-Forwarded-For`. Without them it is either the proxy's address, so every client shares one bucket, or the raw forwarded header, which a client can vary on every request to get a fresh bucket unless your proxy overwrites it with a single address. See the [reverse proxy guide](../guide/reverse-proxy.md#getting-the-real-client-ip-address).
+The default `KeyGenerator` keys requests by `c.IP()`, and an IPv6 address by the `/64` network it is in, such as `2001:db8:1:2::/64`. An IPv6 customer is given a `/64` at least and can send from any address of it, so a key per address would let them pass the limit at will. Clients in one `/64` share a bucket for that reason, as IPv4 clients behind one NAT do. An IPv4-mapped address (`::ffff:203.0.113.7`), or one behind the NAT64 prefix `64:ff9b::/96`, is keyed by the IPv4 address it holds. To limit every IPv6 address by itself, as on a private network whose clients you trust to keep theirs, return `c.IP()` from a `KeyGenerator` of your own; one that adds to the key of the client, such as a path, should build on `limiter.ConfigDefault.KeyGenerator(c)`.
+
+Behind a reverse proxy, `c.IP()` only identifies a client if you configure `TrustProxy`, `TrustProxyConfig` and `ProxyHeader`, plus `EnableIPValidation` when the header is a chain your proxy appends to, such as `X-Forwarded-For`. Without them it is either the proxy's address, so every client shares one bucket, or the raw forwarded header, which a client can vary on every request to get a fresh bucket unless your proxy overwrites it with a single address. See the [reverse proxy guide](../guide/reverse-proxy.md#getting-the-real-client-ip-address).
 
 The first time the default key is not one IP address, the limiter logs a warning that says so, once per limiter and without the key. An empty key, from a trusted proxy that sent no `ProxyHeader`, has a warning of its own, so a proxy's health check does not hide a chain. Set `RequireClientIP` to refuse such requests: each one gets `limiter.ErrNoClientIP`, which the app's `ErrorHandler` answers with `403 Forbidden` by default, and is not counted. That also refuses a request whose `c.IP()` names no address: one from a trusted proxy that sent no `ProxyHeader` while `EnableIPValidation` is off, or one whose peer has no address or a malformed one. A peer on a Unix socket has no IP address either: `c.IP()` is `0.0.0.0` for it unless a trusted proxy names the client, so those requests share one bucket, and `RequireClientIP` refuses them as [ipfilter](./ipfilter.md) does. So does a trusted proxy whose `ProxyHeader` names the client in a way that is not an IP address, such as `203.0.113.7:51234` or `unknown`: with `EnableIPValidation`, `c.IP()` falls back to the proxy, every such request shares its bucket, and the limiter logs a third warning for it. A header your proxy overwrites with a single address passes. What a custom context's `IP()` returns is checked the same way. A key from your own `KeyGenerator` is never checked.
 
@@ -158,7 +160,7 @@ You can also calculate the expiration dynamically using the `ExpirationFunc` par
 
 Window accounting is whole-second, so a positive duration below one second is treated as a one-second window. A zero or negative duration falls back to the configured `Expiration`, which is one minute unless you set another.
 
-Requests that share a key share one window, and a window keeps the length given by the request that opened it. With the default `KeyGenerator`, which keys by client IP, a request that arrives while a window opened by another route is running joins that window: its `X-RateLimit-Reset` is what remains of it, whatever `ExpirationFunc` returns for the request. A route that needs a window of its own needs a key of its own.
+Requests that share a key share one window, and a window keeps the length given by the request that opened it. With the default `KeyGenerator`, which keys by client, a request that arrives while a window opened by another route is running joins that window: its `X-RateLimit-Reset` is what remains of it, whatever `ExpirationFunc` returns for the request. A route that needs a window of its own needs a key of its own.
 
 The sliding window weighs the previous window's hits by the time left in the open window divided by the length the current request asks for, capped at 1. That is exact only while every request for a key asks for the same length: a longer one counts fewer of the previous hits.
 
@@ -172,7 +174,7 @@ app.Use(limiter.New(limiter.Config{
     },
     // One window per client and path
     KeyGenerator: func(c fiber.Ctx) string {
-      return c.IP() + routePath(c)
+      return limiter.ConfigDefault.KeyGenerator(c) + routePath(c)
     },
 }))
 
@@ -213,7 +215,7 @@ A request that is sent no final response, because the handler ends it with `c.Dr
 | Next                   | `func(fiber.Ctx) bool`   | Next defines a function to skip this middleware when it returns true. It runs before `MaxFunc`. | `nil`                                    |
 | Max                    | `int`                     | Maximum number of recent connections within `Expiration` seconds before sending a 429 response. A value of `0` or less selects the default. | 5                                        |
 | MaxFunc                | `func(fiber.Ctx) int`     | Function that calculates the maximum number of recent connections within `Expiration` seconds before sending a 429 response. Returning `0` skips the limiter for that request; a negative value rejects every request. | A function that returns `cfg.Max`    |
-| KeyGenerator           | `func(fiber.Ctx) string` | Function to generate custom keys; uses `c.IP()` by default. A key longer than 192 bytes, or starting with `sha256:`, is replaced by its SHA-256 digest (`sha256:<hex>`) before it reaches the storage, so oversized keys are still limited per client. | A function using `c.IP()` as the default   |
+| KeyGenerator           | `func(fiber.Ctx) string` | Function to generate custom keys; uses `c.IP()` by default, and the `/64` network of an IPv6 address. A key longer than 192 bytes, or starting with `sha256:`, is replaced by its SHA-256 digest (`sha256:<hex>`) before it reaches the storage, so oversized keys are still limited per client. | A function using the network of `c.IP()`   |
 | RequireClientIP        | `bool`                    | Refuses a request whose default key, `c.IP()`, is not one IP address, such as a raw `X-Forwarded-For` chain, with `limiter.ErrNoClientIP` (`403 Forbidden` by default) and without counting it. A key from a custom `KeyGenerator` is not checked. | false                                    |
 | Expiration             | `time.Duration`           | Duration to keep request records in memory, which is also the length of the window. It is counted in whole seconds: a positive value below one second is floored to one second, and zero or a negative value selects the default. | 1 * time.Minute                          |
 | ExpirationFunc         | `func(fiber.Ctx) time.Duration` | Function that calculates the expiration duration dynamically. Positive values below one second are floored to one second; non-positive values fall back to `Expiration`. Requests that share a key share a window, which keeps the length given by the request that opened it. | A function that returns `cfg.Expiration` |
@@ -237,9 +239,8 @@ var ConfigDefault = Config{
     // MaxFunc defaults to nil and is set dynamically to return cfg.Max
     Expiration: 1 * time.Minute,
     // ExpirationFunc defaults to nil and is set dynamically to return cfg.Expiration
-    KeyGenerator: func(c fiber.Ctx) string {
-        return c.IP()
-    },
+    // Keys by c.IP(), and an IPv6 address by its /64 network
+    KeyGenerator: defaultKeyGenerator,
     LimitReached: func(c fiber.Ctx) error {
         return c.SendStatus(fiber.StatusTooManyRequests)
     },
