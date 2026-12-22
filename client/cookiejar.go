@@ -344,6 +344,10 @@ type matchedCookie struct {
 // that URI: cookies set against "/a/b" are scoped to "/a", not to the whole
 // host. Set an explicit Path on the cookie to widen it.
 //
+// A Max-Age on the cookie counts from this call and wins over Expires, and a
+// negative one deletes the stored cookie (RFC 6265 Section 5.3). The jar keeps the
+// date it stands for, so the cookies Get returns carry Expires and no Max-Age.
+//
 // CookieJar stores copies of the provided cookies, so they may be safely released after use.
 func (cj *CookieJar) Set(uri *fasthttp.URI, cookies ...*fasthttp.Cookie) {
 	if uri == nil {
@@ -445,7 +449,11 @@ func (cj *CookieJar) setByHostAndPath(host, requestPath []byte, cookies ...*fast
 		setDefaultCookiePath(scratch, rawPath)
 		lookupPath := scratch.Path()
 
-		if !cookie.Expire().Equal(fasthttp.CookieExpireUnlimited) && !cookie.Expire().After(now) {
+		expire := cookie.Expire()
+		if maxAge := cookie.MaxAge(); maxAge != 0 {
+			expire = maxAgeExpiry(now, int64(maxAge))
+		}
+		if !expire.Equal(fasthttp.CookieExpireUnlimited) && !expire.After(now) {
 			cj.dropCookieLocked(key, name, lookupPath)
 			continue
 		}
@@ -469,6 +477,9 @@ func (cj *CookieJar) setByHostAndPath(host, requestPath []byte, cookies ...*fast
 		}
 		existing.CopyTo(cookie)
 		cj.hadSecure = cj.hadSecure || cookie.Secure()
+		// The date alone: a Max-Age kept beside it would start the lifetime over when Get's cookie is stored again.
+		existing.SetExpire(expire)
+		existing.SetMaxAge(0)
 		existing.SetKeyBytes(name)
 		// Store through the same setter the lookup path came out of, so the
 		// entry carries exactly the bytes the next lookup will search for.
@@ -1379,17 +1390,22 @@ func lastMaxAge(value []byte) (int64, bool) {
 	return seconds, ok
 }
 
-// applyMaxAge turns Max-Age into the absolute expiry the jar keeps. It takes
-// precedence over Expires, and zero or less expires the cookie at once (RFC 6265 §5.2.2).
+// applyMaxAge turns the Max-Age of a Set-Cookie value into the absolute expiry
+// the jar keeps in its place. It takes precedence over Expires (RFC 6265 §5.3).
 func applyMaxAge(c *fasthttp.Cookie, now time.Time, value []byte) {
-	seconds, ok := lastMaxAge(value)
-	switch {
-	case !ok:
-	case seconds <= 0:
-		c.SetExpire(now.Add(-time.Second))
-	default:
-		c.SetExpire(now.Add(maxAgeDuration(seconds)))
+	if seconds, ok := lastMaxAge(value); ok {
+		c.SetExpire(maxAgeExpiry(now, seconds))
 	}
+	c.SetMaxAge(0)
+}
+
+// maxAgeExpiry returns when a cookie stored at now with a Max-Age of seconds
+// expires: at once for zero or less (RFC 6265 §5.2.2).
+func maxAgeExpiry(now time.Time, seconds int64) time.Time {
+	if seconds <= 0 {
+		return now.Add(-time.Second)
+	}
+	return now.Add(maxAgeDuration(seconds))
 }
 
 // maxAgeDuration converts Max-Age seconds to a duration, saturating at the
