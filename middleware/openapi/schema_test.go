@@ -1621,7 +1621,7 @@ type hiddenTenantTwice struct {
 	TenantBase `openapi:"-"`
 }
 
-// skippedHeaders holds what the callers of bindKey and modelParameter skip before calling them: a field the binder
+// skippedHeaders holds what the callers of bindKey and parameterName skip before calling them: a field the binder
 // does not see and a hidden one.
 type skippedHeaders struct {
 	Skipped string `header:"-"`
@@ -1633,8 +1633,10 @@ func Test_OpenAPI_ParameterHelpersLeaveOutSkippedFields(t *testing.T) {
 	typ := reflect.TypeFor[skippedHeaders]()
 	skipped, hidden := typ.Field(0), typ.Field(1)
 	require.Empty(t, bindKey(&skipped, fiber.BindSourceHeader), "a field the binder does not see has no key")
-	_, ok := modelParameter(&hidden, ParamInHeader, fiber.BindSourceHeader, false, newSchemaRegistry(&Config{}, dialect{}))
-	require.False(t, ok, "a hidden field documents no parameter")
+	for _, field := range []reflect.StructField{skipped, hidden} {
+		_, ok := parameterName(&field, fiber.BindSourceHeader, false)
+		require.False(t, ok, "%s is no parameter", field.Name)
+	}
 }
 
 func Test_OpenAPI_HeaderInAnyCaseDocumentsTheFieldTheBinderFills(t *testing.T) {

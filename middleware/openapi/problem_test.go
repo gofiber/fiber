@@ -4,14 +4,18 @@ package openapi
 // validation, named as the client sends them.
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"github.com/fxamacker/cbor/v2"
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/shamaton/msgpack/v3"
 
 	"github.com/stretchr/testify/require"
 )
@@ -443,4 +447,131 @@ func Test_OpenAPI_ValidationErrorsTellApartFieldsOfOneName(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(apptest.Body(t, apptest.Expect(t, app, req, fiber.StatusBadRequest))), &problem))
 	require.Equal(t, FieldError{Field: "e", In: "query", Rule: "email", Detail: "must be a valid email"}, problem.Errors[0],
 		"the embedded field was set from the query; the header set the outer field of the same name")
+}
+
+type validatedFilter struct {
+	Limit    *validatedLimit   `query:"limit" header:"Limit" cookie:"limit"`
+	Labels   map[string]string `query:"labels" header:"Labels" cookie:"labels"`
+	Tags     []string          `query:"tags" header:"Tags" cookie:"tags"`
+	MinPrice int               `json:"price" query:"min_price" header:"Min-Price" cookie:"min_price"`
+	Untagged int               `json:"untagged"`
+	ValidatedRange
+	ValidatedPage `query:"page"`
+}
+
+type ValidatedRange struct {
+	From int `json:"from_json" query:"from" header:"From" cookie:"from"`
+}
+
+type validatedLimit struct {
+	Max int `query:"max" header:"Max" cookie:"max"`
+}
+
+type validatedSearch struct {
+	Items         []validatedFilter `query:"items"`
+	Listed        []validatedFilter `header:"X-Listed"`
+	Query         validatedFilter   `query:"filter"`
+	Header        validatedFilter   `header:"X-Filter"`
+	Cookie        validatedFilter   `cookie:"filter"`
+	ID            int               `uri:"ID"`
+	ValidatedPage `query:"page"`
+}
+
+// ValidatedPage is embedded under a name of its own, which the binder reads its fields below.
+type ValidatedPage struct {
+	Size int `query:"size"`
+}
+
+// A nested parameter has no JSON name: it is named by the tags of its location, in the form the binder reads.
+func Test_OpenAPI_ValidationErrorsNameNestedParameters(t *testing.T) {
+	t.Parallel()
+	fields := []struct{ namespace, in, name string }{
+		{"Query.MinPrice", "query", "filter[min_price]"},
+		{"Query.Untagged", "query", "filter[Untagged]"},
+		{"Query.Limit.Max", "query", "filter[limit][max]"},
+		{"Query.Labels[a.b]", "query", "filter[labels][a.b]"},
+		{"Query.Tags[1]", "query", "filter[tags][1]"},
+		{"Query.ValidatedRange.From", "query", "filter[from]"},
+		{"Query.Gone", "query", "filter[Gone]"},
+		{"Query", "query", "filter"},
+		{"Items[2].MinPrice", "query", "items[2][min_price]"},
+		{"Items[2]", "query", "items[2]"},
+		{"Header.MinPrice", "header", "X-Filter.Min-Price"},
+		{"Header.Limit.Max", "header", "X-Filter.Limit.Max"},
+		{"Header.Labels[a]", "header", "X-Filter.Labels.a"},
+		{"Header.Tags[1]", "header", "X-Filter.Tags[1]"},
+		{"Listed[0].ValidatedRange.From", "header", "X-Listed.0.From"},
+		{"Cookie.MinPrice", "cookie", "filter.min_price"},
+		{"Cookie.Limit.Max", "cookie", "filter.limit.max"},
+		{"ValidatedPage.Size", "query", "page[size]"},
+		{"Query.ValidatedPage.Size", "query", "filter[page][size]"},
+		{"ID", "path", "id"},
+	}
+	errs := make(fakeValidationErrors, 0, len(fields))
+	want := make([]FieldError, 0, len(fields))
+	for _, field := range fields {
+		errs = append(errs, fakeFieldError{namespace: "validatedSearch." + field.namespace, field: "x", tag: "required"})
+		want = append(want, FieldError{Field: field.name, In: field.in, Rule: "required", Detail: "is required"})
+	}
+	var got []FieldError
+	app := fiber.New(fiber.Config{StructValidator: fixedValidator{err: errs}, ErrorHandler: func(c fiber.Ctx, err error) error {
+		ve, ok := errors.AsType[*ValidationError](err)
+		if ok {
+			got = ve.Fields
+		}
+		return c.SendStatus(fiber.StatusBadRequest)
+	}})
+	Typed(app, fiber.MethodGet, "/search/:id", func(_ fiber.Ctx, _ *validatedSearch) (*Empty, error) { return &Empty{}, nil })
+	apptest.Expect(t, app, "/search/1", fiber.StatusBadRequest)
+	require.Equal(t, want, got)
+
+	// The names of the document are the ones the binder reads.
+	bound, err := bindFrom[validatedSearch](t, "query", "filter[limit][max]", "1", "filter[from]", "2", "items[1][min_price]", "3")
+	require.NoError(t, err)
+	require.Equal(t, 1, bound.Query.Limit.Max)
+	require.Equal(t, 2, bound.Query.From)
+	require.Equal(t, 3, bound.Items[1].MinPrice)
+	bound, err = bindFrom[validatedSearch](t, "header", "X-Filter.Limit.Max", "1", "X-Listed.0.From", "2")
+	require.NoError(t, err)
+	require.Equal(t, 1, bound.Header.Limit.Max)
+	require.Equal(t, 2, bound.Listed[0].From)
+}
+
+type wireNamed struct {
+	Name string `json:"name" cbor:"n" msgpack:"m"`
+	Kind string `json:"kind"`
+}
+
+func Test_OpenAPI_ValidationErrorsNameCBORAndMsgPackFields(t *testing.T) {
+	t.Parallel()
+	errs := fakeValidationErrors{
+		fakeFieldError{namespace: "wireNamed.Name", field: "Name", tag: "required"},
+		fakeFieldError{namespace: "wireNamed.Kind", field: "Kind", tag: "required"},
+	}
+	for _, tc := range []struct {
+		encode     func(any) ([]byte, error)
+		mediaType  string
+		name, kind string
+	}{
+		{mediaType: fiber.MIMEApplicationJSON, encode: json.Marshal, name: "name", kind: "kind"},
+		{mediaType: fiber.MIMEApplicationCBOR, encode: cbor.Marshal, name: "n", kind: "kind"},
+		{mediaType: fiber.MIMEApplicationMsgPack, encode: msgpack.Marshal, name: "m", kind: "Kind"},
+	} {
+		t.Run(tc.mediaType, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New(fiber.Config{
+				StructValidator: fixedValidator{err: errs}, ErrorHandler: ProblemErrorHandler, CBORDecoder: cbor.Unmarshal, MsgPackDecoder: msgpack.Unmarshal,
+			})
+			Typed(app, fiber.MethodPost, "/x", func(_ fiber.Ctx, _ *wireNamed) (*Empty, error) { return &Empty{}, nil })
+			data, err := tc.encode(wireNamed{Name: "a"})
+			require.NoError(t, err)
+			req := httptest.NewRequest(fiber.MethodPost, "/x", bytes.NewReader(data))
+			req.Header.Set(fiber.HeaderContentType, tc.mediaType)
+			var problem struct {
+				Errors []FieldError `json:"errors"`
+			}
+			require.NoError(t, json.Unmarshal([]byte(apptest.Body(t, apptest.Expect(t, app, req, fiber.StatusBadRequest))), &problem))
+			require.Equal(t, []string{tc.name, tc.kind}, []string{problem.Errors[0].Field, problem.Errors[1].Field})
+		})
+	}
 }

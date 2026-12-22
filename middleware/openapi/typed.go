@@ -305,7 +305,11 @@ func validateTyped(c fiber.Ctx, req any, reqType reflect.Type, bodyTag string, s
 	}
 	if validator := c.App().Config().StructValidator; validator != nil {
 		if err := validator.Validate(req); err != nil {
-			return validationFailed(err, reqType, bodyTag, sources)
+			failed := validationFailed(err, reqType, bodyTag, sources)
+			if ve, ok := errors.AsType[*ValidationError](failed); ok {
+				namePathParameters(ve.Fields, c.Route().Params)
+			}
+			return failed
 		}
 	}
 	return nil
@@ -426,6 +430,7 @@ func documentTypedRequest(route *RouteDoc, method string, req reflect.Type, cons
 			consumes = media
 		}
 		route.Accepts(body, consumes...)
+		route.apply(func(op *Operation) { op.typedBody = derefType(req) })
 	}
 }
 
@@ -684,7 +689,7 @@ func bodyFieldName(field *reflect.StructField, tag string) viewName {
 }
 
 // bodyTags are the tags of the body decoders.
-var bodyTags = [...]string{tagJSON, tagForm, tagXML, "cbor", "msgpack"}
+var bodyTags = [...]string{tagJSON, tagForm, tagXML, tagCBOR, tagMsgPack}
 
 // bind fills req from the request. Fiber's binders match an untagged field by its Go name, in every source, so each
 // source is decoded into a view that holds only the fields bound from it, and the view is copied into req: a
@@ -1664,6 +1669,9 @@ func querySuffixesOf(t reflect.Type) querySuffixes {
 			return querySuffixNested
 		case reflect.Slice, reflect.Array:
 			t = t.Elem()
+			if derefType(t).Kind() == reflect.Struct {
+				return querySuffixNested // by its indexes, also a list of texts such as time.Time
+			}
 		default:
 			return querySuffixNone
 		}
@@ -1703,7 +1711,7 @@ func bracketKey(key string) (string, bool) {
 }
 
 // requestBodyTag is the tag the binder read the body of c by, as its media type (Bind.DecoderMediaType) selects the
-// decoder: form for a form, xml for XML, json for JSON, and fallback, the tag the route documents, for anything else.
+// decoder: form for a form, xml for XML, and so on, and fallback, the tag the route documents, for one it does not know.
 func requestBodyTag(c fiber.Ctx, fallback string) string {
 	switch c.Bind().DecoderMediaType() {
 	case fiber.MIMEApplicationForm, fiber.MIMEMultipartForm:
@@ -1712,6 +1720,10 @@ func requestBodyTag(c fiber.Ctx, fallback string) string {
 		return tagXML
 	case fiber.MIMEApplicationJSON:
 		return tagJSON
+	case fiber.MIMEApplicationCBOR:
+		return tagCBOR
+	case fiber.MIMEApplicationMsgPack:
+		return tagMsgPack
 	default:
 		return fallback
 	}
