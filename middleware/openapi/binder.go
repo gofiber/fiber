@@ -89,6 +89,17 @@ func (reg *schemaRegistry) bindKindOf(t reflect.Type) bindKind {
 	return kind
 }
 
+// readsNestedKeys reports whether a field of type t is documented as an object, read from filter[min]. A type with a
+// schema of its own is only when that schema is an object's: any other can stand for a converter.
+func (reg *schemaRegistry) readsNestedKeys(t reflect.Type) bool {
+	if reg.bindKindOf(t) != bindObject {
+		return false
+	}
+	raw, custom := customSchemaValue(indirectType(t), reg)
+	schema, _ := asMap(raw)
+	return !custom || schema[schemaKeyType] == schemaTypeObject || schema[schemaKeyProperties] != nil
+}
+
 func (reg *schemaRegistry) decoderKind(t reflect.Type) bindKind {
 	isMap := t.Kind() == reflect.Map // the decoder follows no pointer to a map
 	t = indirectType(t)
@@ -540,7 +551,7 @@ func (reg *schemaRegistry) formEncoding(schema any) map[string]any {
 	encoding := map[string]any{}
 	fields, _ := reg.formFieldsOf(t)
 	for _, field := range fields {
-		if reg.bindKindOf(field.Type) == bindObject {
+		if reg.readsNestedKeys(field.Type) {
 			encoding[tagName(&field, tagForm)] = map[string]any{"style": styleDeepObject, "explode": true}
 		}
 	}

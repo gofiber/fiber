@@ -479,7 +479,11 @@ func appendParameter(params []RouteParameter, field *reflect.StructField, in Par
 		if t.Kind() != reflect.Struct || slices.Contains(at.path, t) {
 			return params // a recursive struct has no last level
 		}
-		below := nesting{prefix: name + ".", path: append(slices.Clip(at.path), t), optional: at.optional || field.Type.Kind() == reflect.Pointer}
+		if at.prefix == "" && !namedFor(field, tagKey) {
+			return params // part of the body: every field of its tree would be a parameter
+		}
+		optional := at.optional || (field.Type.Kind() == reflect.Pointer && !reg.binderRequires(field, tagKey))
+		below := nesting{prefix: name + ".", path: append(slices.Clip(at.path), t), optional: optional}
 		for _, inner := range reg.binderFieldsOf(t, tagKey) {
 			params = appendParameter(params, &inner, in, below, reg)
 		}
@@ -500,7 +504,7 @@ func appendParameter(params []RouteParameter, field *reflect.StructField, in Par
 		Required:  in == ParamInPath || (!at.optional && reg.binderRequires(field, tagKey)),
 		fromModel: true,
 	}
-	if in == ParamInQuery && kind == bindObject {
+	if in == ParamInQuery && reg.readsNestedKeys(field.Type) {
 		explode := true
 		param.Style, param.Explode = styleDeepObject, &explode
 	}
@@ -514,6 +518,15 @@ func appendParameter(params []RouteParameter, field *reflect.StructField, in Par
 	}
 	param.Schema = reg.withRefSiblings(schema)
 	return append(params, param)
+}
+
+// namedFor reports whether a field, or one in the structs below it, has a tag for the location of tagKey.
+func namedFor(field *reflect.StructField, tagKey string) bool {
+	tagged := func(field *reflect.StructField) bool { return field.Tag.Get(tagKey) != "" }
+	below := func(field *reflect.StructField) bool {
+		return !tagged(field) && indirectType(field.Type).Kind() == reflect.Struct
+	}
+	return tagged(field) || anyField(indirectType(field.Type), map[reflect.Type]bool{}, below, tagged)
 }
 
 // derefElem strips pointers, slices, arrays and maps from a type, down to what a field holds.

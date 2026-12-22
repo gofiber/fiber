@@ -149,6 +149,9 @@ func (reg *schemaRegistry) itemSchemas() bool {
 // self-referencing types do not recurse; the component is built independent of registration order.
 func (reg *schemaRegistry) ref(t reflect.Type) map[string]any {
 	key := schemaKey{t: t, tag: reg.tagKey(), request: reg.request && reg.requestSpecific(t), strict: reg.strictFor(t)}
+	if hasCustomSchema(t, reg) && len(customSchemaModels(t, reg)) == 0 {
+		key.tag = tagJSON // the same schema under every tag
+	}
 	return reg.component(&key, func() map[string]any {
 		if hasCustomSchema(t, reg) {
 			return reg.customSchemaNotStrict(t, nil)

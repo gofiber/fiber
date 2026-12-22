@@ -1920,7 +1920,8 @@ How a nested struct or a map is documented depends on where it is sent:
   same style. An `Encoding` the route sets for the property wins.
 - In a header or a cookie each field of the struct is a parameter with a dotted
   name (`X-Filter.Min`), since no OpenAPI style describes such an object. A map or
-  a list of structs has no fixed names there and is left out.
+  a list of structs has no fixed names there and is left out, and so is a struct
+  when neither it nor a field in it has a `header` or `cookie` tag.
 
 A list of structs is documented as an array. The binder reads it by index
 (`items[0][name]=a`), which no OpenAPI style can express. The same goes for a

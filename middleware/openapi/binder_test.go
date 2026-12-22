@@ -6,6 +6,7 @@ import (
 	"maps"
 	"mime/multipart"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -278,6 +279,11 @@ func Test_OpenAPI_RecursiveNestedParameters(t *testing.T) {
 	}
 	_, err := bindFrom[spanParams](t, "header")
 	require.NoError(t, err)
+
+	params, _ = paramsOf(t, ParamInHeader, "/x", struct {
+		Span *spanFilter `header:"Span" validate:"required"`
+	}{})
+	require.Equal(t, true, params["header:Span.Low.At"]["required"], "the pointer itself is required")
 }
 
 func Test_OpenAPI_NestedFormFields(t *testing.T) {
@@ -700,19 +706,58 @@ type convertedStruct struct {
 func Test_OpenAPI_NestedParameterWithItsOwnSchema(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		schema map[string]any
+		schema any
+		want   map[string]any
 		style  any
 	}{
-		{schema: map[string]any{"type": "string", "pattern": "^a$"}},
-		{schema: map[string]any{"type": "object", "title": "At"}, style: "deepObject"},
+		{schema: map[string]any{"type": "string", "pattern": "^a$"}, want: map[string]any{"type": "string", "pattern": "^a$"}},
+		{schema: map[string]any{"enum": []any{"a"}}, want: map[string]any{"type": "string", "enum": []any{"a"}}},
+		{schema: time.Time{}, want: map[string]any{"type": "string", "format": "date-time"}},
+		{schema: map[string]any{"type": "object", "title": "At"}, want: map[string]any{"type": "object", "title": "At"}, style: "deepObject"},
 	} {
 		cfg := Config{TypeSchemas: map[reflect.Type]any{reflect.TypeFor[point2](): tc.schema}}
 		params, _ := paramsOf(t, ParamInQuery, "/x", convertedStruct{}, cfg)
-		require.Equal(t, tc.schema, params["query:at"]["schema"])
+		require.Equal(t, tc.want, params["query:at"]["schema"])
 		require.Equal(t, tc.style, params["query:at"]["style"])
 		params, _ = paramsOf(t, ParamInHeader, "/x", convertedStruct{}, cfg)
-		require.Equal(t, tc.schema, params["header:At"]["schema"])
+		require.Equal(t, tc.want, params["header:At"]["schema"])
 	}
+}
+
+type fixedSchema struct{ Amount int }
+
+func (fixedSchema) OpenAPISchema() map[string]any { return map[string]any{"type": "string"} }
+
+func Test_OpenAPI_SchemaWithoutModelsIsOneComponent(t *testing.T) {
+	t.Parallel()
+	params, schemas := paramsOf(t, ParamInQuery, "/x", struct {
+		Price fixedSchema `query:"price"`
+	}{})
+	require.Equal(t, componentRef("fixedSchema"), params["query:price"]["schema"])
+	require.Len(t, schemas, 1)
+}
+
+type (
+	bodyOwner struct {
+		Name string `json:"name"`
+	}
+	bodyUser struct {
+		Owner bodyOwner `json:"owner"`
+	}
+	traceInfo struct {
+		ID string `header:"Trace-Id"`
+	}
+)
+
+// Only a struct that is named for the header, itself or in one of its fields, becomes parameters.
+func Test_OpenAPI_HeaderLeavesOutStructsOfTheBody(t *testing.T) {
+	t.Parallel()
+	params, _ := paramsOf(t, ParamInHeader, "/x", struct {
+		Tenant string `header:"X-Tenant"`
+		Trace  traceInfo
+		User   bodyUser `json:"user"`
+	}{})
+	require.ElementsMatch(t, []string{"header:X-Tenant", "header:Trace.Trace-Id"}, slices.Collect(maps.Keys(params)))
 }
 
 type timesQuery struct {
