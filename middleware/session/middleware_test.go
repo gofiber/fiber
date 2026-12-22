@@ -3592,6 +3592,7 @@ func Test_Store_Get_CopyCtx(t *testing.T) {
 		if err := sess.Save(); err != nil {
 			return err
 		}
+		c.Locals("session", sess)
 		if c.Params("user") == "alice" {
 			copies <- fiber.CopyCtx(c)
 		}
@@ -3604,6 +3605,7 @@ func Test_Store_Get_CopyCtx(t *testing.T) {
 
 	cc, done := k.Ctx()
 	defer done()
+	require.Nil(t, cc.Locals("session"), "released by now, and maybe the session of bob")
 	sess, err := store.Get(cc)
 	require.NoError(t, err)
 	defer sess.Release()

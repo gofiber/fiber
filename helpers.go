@@ -82,6 +82,10 @@ func StoreInContext(c Ctx, key, value any) {
 	setLocal(c, key, value)
 
 	if c.App().config.PassLocalsToContext {
+		// The context can outlive the request, whose memory a string read of it points into.
+		if s, ok := value.(string); ok {
+			value = strings.Clone(s)
+		}
 		c.SetContext(context.WithValue(c.Context(), key, value))
 	}
 }

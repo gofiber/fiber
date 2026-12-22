@@ -21,6 +21,7 @@ import (
 	"github.com/valyala/fasthttp"
 
 	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/gofiber/fiber/v3/internal/fieldname"
 )
 
 // copyCloser is a Local that counts the times it was closed.
@@ -474,6 +475,36 @@ func Test_CopyCtx_StringLocals(t *testing.T) {
 	require.Equal(t, "under a key of the request", c.Locals("request-a"))
 }
 
+// Test_CopyCtx_StoreInContext pins that the context keeps a string as it was stored, too.
+func Test_CopyCtx_StoreInContext(t *testing.T) {
+	t.Parallel()
+	buf := []byte("request-a")
+	k := copyOf(t, New(Config{PassLocalsToContext: true}), func(c Ctx) {
+		StoreInContext(c, "id", utils.UnsafeString(buf))
+	})
+	copy(buf, "request-b")
+	c, done := k.Ctx()
+	defer done()
+	require.Equal(t, "request-a", c.Context().Value("id"))
+}
+
+// Test_CopyCtx_ReceivedBlock pins that the copy has field lines of its own: the net/http adaptor writes those of the
+// next request over the request's.
+func Test_CopyCtx_ReceivedBlock(t *testing.T) {
+	t.Parallel()
+	block := []byte("X-Forwarded-For: 10.0.0.1\r\n")
+	app := New()
+	of := app.AcquireCtx(new(fasthttp.RequestCtx))
+	defer app.ReleaseCtx(of)
+	fieldname.SetReceived(of.Request(), &block)
+	k := CopyCtx(of)
+	defer k.Release()
+	copy(block, "X-Forwarded-For: 10.0.0.2\r\n")
+	c, done := k.Ctx()
+	defer done()
+	require.Equal(t, "X-Forwarded-For: 10.0.0.1\r\n", string(fieldname.Received(c.Request())))
+}
+
 // Test_CopyCtx_DomainParam keeps the domain params of the request after the next one wrote over the memory of its Host
 // header, and checks the host again where the app serves the copy.
 func Test_CopyCtx_DomainParam(t *testing.T) {
@@ -503,6 +534,20 @@ func Test_CopyCtx_DomainParam(t *testing.T) {
 	c.Request().URI().SetHost("carol.example.com")
 	app.Handler()(c.RequestCtx())
 	require.Equal(t, "carol", string(c.Response().Body()))
+}
+
+// Test_CopyCtx_DomainWithoutParams copies a request to a domain that has no params.
+func Test_CopyCtx_DomainWithoutParams(t *testing.T) {
+	t.Parallel()
+	app := New()
+	app.Domain("example.com").Get("/", func(c Ctx) error {
+		k := CopyCtx(c)
+		defer k.Release()
+		cc, done := k.Ctx()
+		defer done()
+		return c.SendString(DomainParam(cc, "tenant", "none"))
+	})
+	apptest.ExpectBody(t, app, apptest.Req(MethodGet, "/", apptest.WithHost("example.com")), StatusOK, "none")
 }
 
 // Test_CopyCtx_DoneTwice pins that a second call of the function Ctx returns gives nothing back: by then the pool

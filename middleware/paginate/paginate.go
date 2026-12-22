@@ -45,7 +45,7 @@ func New(config ...Config) fiber.Handler {
 		// Without a SortKey the query is not consulted: c.Query("") would read a nameless parameter.
 		sortQuery := ""
 		if cfg.SortKey != "" {
-			sortQuery = c.Query(cfg.SortKey)
+			sortQuery = strings.Clone(c.Query(cfg.SortKey))
 		}
 		sorts, ok := parseSortQuery(sortQuery, cfg.AllowedSorts, cfg.DefaultSort)
 		if cfg.Strict && !ok {
@@ -80,7 +80,7 @@ func New(config ...Config) fiber.Handler {
 			pageInfo := &PageInfo{
 				Limit:         limit,
 				Sort:          sorts,
-				Cursor:        cursorRaw,
+				Cursor:        strings.Clone(cursorRaw),
 				Backward:      direction == cursorPrevious,
 				cursorData:    obj,
 				config:        &cfg,

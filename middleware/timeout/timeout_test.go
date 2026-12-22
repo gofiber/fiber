@@ -1390,3 +1390,32 @@ func Test_Timeout_RefusedRequest(t *testing.T) {
 	require.Contains(t, string(answer), "503 Service Unavailable")
 	require.ErrorIs(t, apptest.Recv(t, timedOut, time.Second, "the handler did not time out"), context.DeadlineExceeded)
 }
+
+// A timeout of a copy of the request must not count as the request's own: fasthttp would reuse the RequestCtx that the
+// handler still runs on.
+func Test_Timeout_CopyCtx(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	release := make(chan struct{})
+	defer close(release)
+	copied := make(chan error, 1)
+	onCopy := New(func(c fiber.Ctx) error {
+		<-c.Context().Done()
+		return nil
+	}, Config{Timeout: time.Millisecond})
+	app.Get("/", New(func(c fiber.Ctx) error {
+		k := fiber.CopyCtx(c)
+		cc, done := k.Ctx()
+		copied <- onCopy(cc)
+		done()
+		k.Release()
+		<-release
+		return nil
+	}, Config{Timeout: 100 * time.Millisecond}))
+
+	fctx := new(fasthttp.RequestCtx)
+	fctx.Request.SetRequestURI("/")
+	app.Handler()(fctx)
+	require.ErrorIs(t, apptest.Recv(t, copied, time.Second, "the copy did not time out"), fiber.ErrServiceUnavailable)
+	require.NotNil(t, fctx.LastTimeoutErrorResponse())
+}

@@ -16,6 +16,7 @@ import (
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/stretchr/testify/require"
+	"github.com/valyala/fasthttp"
 )
 
 // --- Config tests ---
@@ -1122,4 +1123,27 @@ func Benchmark_PaginateCursorMiddleware(b *testing.B) {
 		}
 		resp.Body.Close() //nolint:errcheck // close error not relevant in tests
 	}
+}
+
+// Test_PageInfo_KeptPastTheRequest reads a PageInfo after the next request wrote over the memory of its query.
+func Test_PageInfo_KeptPastTheRequest(t *testing.T) {
+	t.Parallel()
+	var pages []*PageInfo
+	app := fiber.New()
+	app.Get("/", New(Config{SortKey: "sort", AllowedSorts: []string{"name", "date"}}), func(c fiber.Ctx) error {
+		page, _ := FromContext(c)
+		pages = append(pages, page)
+		return nil
+	})
+	cursors := []string{base64.RawURLEncoding.EncodeToString([]byte(`{"id":1}`)), base64.RawURLEncoding.EncodeToString([]byte(`{"id":2}`))}
+	fctx := new(fasthttp.RequestCtx)
+	for i, sort := range []string{"name", "date"} {
+		fctx.ResetUserValues()
+		fctx.Request.Reset()
+		fctx.Request.SetRequestURI("/?sort=" + sort + "&cursor=" + cursors[i])
+		app.Handler()(fctx)
+	}
+	require.Len(t, pages, 2)
+	require.Equal(t, cursors[0], pages[0].Cursor)
+	require.Equal(t, []SortField{{Field: "name", Order: ASC}}, pages[0].Sort)
 }

@@ -13,6 +13,7 @@ import (
 	"github.com/valyala/fasthttp"
 
 	"github.com/gofiber/fiber/v3/internal/ctxcopy"
+	"github.com/gofiber/fiber/v3/internal/fieldname"
 )
 
 // CtxCopy is what a request held when CopyCtx copied its Ctx: the
@@ -28,7 +29,9 @@ import (
 // middleware changes or releases as the request ends is seen changed. A string
 // Local is copied, and so are a string key and the params DomainParam returns,
 // since one read of the request, as Ctx.Get returns it, points into memory the
-// next request reuses; a string inside another value is not.
+// next request reuses; a string inside another value or of a type of its own,
+// or a []byte, is not. A *session.Session in a Local is left out, as is what a
+// middleware pools with the request.
 //
 // The context of Ctx.Context is the request's too, so it is canceled when that
 // is, as timeout.New does once its handler returned: give work that goes on
@@ -82,6 +85,8 @@ func CopyCtx(c Ctx) *CtxCopy {
 			value = strings.Clone(v)
 		case *domainParams:
 			value = v.clone()
+		case *fieldname.Block:
+			value = v.Clone()
 		}
 		k.locals = append(k.locals, copiedLocal{key: key, value: value})
 	})
@@ -223,7 +228,12 @@ func dropLocals(fctx *fasthttp.RequestCtx, keys *[]any) bool {
 
 // isCopied reports whether fctx is what a Ctx of a copy was built on, which its connection tells.
 func isCopied(fctx *fasthttp.RequestCtx) bool {
-	return ctxcopy.Is(fctx)
+	switch fctx.Conn().(type) {
+	case *copyConn, *tlsCopyConn:
+		return true
+	default:
+		return false
+	}
 }
 
 // isKey reports whether a user value stored under key is found under it again: key can be compared, and equals
@@ -237,9 +247,6 @@ func isKey(key any) bool {
 type copyConn struct {
 	remote, local net.Addr // a nil one is reported as 0.0.0.0 by fasthttp
 }
-
-// CtxCopyConn marks the connection for ctxcopy.Is.
-func (*copyConn) CtxCopyConn() {}
 
 func (*copyConn) Read([]byte) (int, error)         { return 0, io.EOF }
 func (*copyConn) Write(p []byte) (int, error)      { return len(p), nil }
