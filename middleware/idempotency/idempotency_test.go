@@ -825,9 +825,10 @@ func Test_New_StoreRetrieve_HeadersWithCommas(t *testing.T) {
 }
 
 // Test_New_DoesNotReplayCookies pins that a cookie is neither stored nor
-// replayed by default: the key alone identifies a request, so a replayed
-// Set-Cookie hands the session of whoever sent the key first to whoever sends
-// it next, on any route.
+// replayed by default: the key identifies a request whoever sends it, so a
+// replayed Set-Cookie hands the session of whoever sent the key first to
+// whoever sends it next. On another route the key is refused, with no cookie
+// either.
 func Test_New_DoesNotReplayCookies(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
@@ -854,14 +855,20 @@ func Test_New_DoesNotReplayCookies(t *testing.T) {
 	require.Equal(t, []string{"sid=ALICE-SESSION; Version=1"}, resp.Header.Values(fiber.HeaderSetCookie2))
 
 	// whoever sends the key next gets the rest of the response, and the
-	// handler is not run for them, on the route that stored it or another
-	for _, route := range []string{"/login", "/other"} {
-		resp, body = idempotencyTestPost(t, app, route, validKey)
-		require.Equal(t, "welcome alice", body, route)
-		require.Equal(t, "alice", resp.Header.Get("X-Request"), route)
-		require.Empty(t, resp.Header.Values(fiber.HeaderSetCookie), route)
-		require.Empty(t, resp.Header.Values(fiber.HeaderSetCookie2), route)
-	}
+	// handler is not run for them
+	resp, body = idempotencyTestPost(t, app, "/login", validKey)
+	require.Equal(t, "welcome alice", body)
+	require.Equal(t, "alice", resp.Header.Get("X-Request"))
+	require.Empty(t, resp.Header.Values(fiber.HeaderSetCookie))
+	require.Empty(t, resp.Header.Values(fiber.HeaderSetCookie2))
+
+	// on another route the key is refused, and nothing of the response is sent
+	resp, body = idempotencyTestPost(t, app, "/other", validKey)
+	require.Equal(t, fiber.StatusUnprocessableEntity, resp.StatusCode)
+	require.Equal(t, reusedKeyBody, body)
+	require.Empty(t, resp.Header.Get("X-Request"))
+	require.Empty(t, resp.Header.Values(fiber.HeaderSetCookie))
+	require.Empty(t, resp.Header.Values(fiber.HeaderSetCookie2))
 	require.Equal(t, 1, count)
 
 	// and nothing in the storage holds them
@@ -2017,4 +2024,22 @@ func Test_Idempotency_HijackAfterResponseIsNotStored(t *testing.T) {
 	}
 	require.Empty(t, s.Calls(storagetest.OpSet))
 	require.Equal(t, int32(2), calls.Load())
+}
+
+// The locks are the request's: the middleware on a copy of it must not take them, or what a later request writes to
+// the pooled list, for its own.
+func Test_Idempotency_CopyCtx(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(New())
+	app.Post("/", func(c fiber.Ctx) error {
+		require.NotNil(t, c.RequestCtx().UserValue(localsKeyHeld))
+		k := fiber.CopyCtx(c)
+		defer k.Release()
+		cc, done := k.Ctx()
+		defer done()
+		require.Nil(t, cc.RequestCtx().UserValue(localsKeyHeld))
+		return nil
+	})
+	apptest.Expect(t, app, apptest.Req(fiber.MethodPost, "/", apptest.WithHeader(ConfigDefault.KeyHeader, validKey)), fiber.StatusOK)
 }

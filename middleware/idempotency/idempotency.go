@@ -42,6 +42,10 @@ const (
 // such a key, by RestartRouting or a second registration, would otherwise wait on its own lock.
 type heldKeys struct{ keys []string }
 
+// CtxCopyOmits leaves the keys out of a copy of the request (see fiber.CopyCtx): the locks are the request's, and the
+// list goes back to the pool as it ends.
+func (*heldKeys) CtxCopyOmits() bool { return true }
+
 var heldKeysPool = sync.Pool{New: func() any { return new(heldKeys) }}
 
 // maxStoredStream is the longest stream of known length read into memory to store it.
@@ -145,16 +149,20 @@ func New(config ...Config) fiber.Handler {
 		})
 	}
 
-	// maybeWriteCachedResponse writes the response stored under key, if there is one. One stored with a
-	// fingerprint other than digest answers another request: nothing of it is written, and the request
-	// ends with ErrReusedIdempotencyKey.
-	maybeWriteCachedResponse := func(c fiber.Ctx, key string, digest []byte) (bool, error) {
+	// maybeWriteCachedResponse writes the response stored under key, if there is one. One stored for a method,
+	// host or path other than route's, or with a fingerprint other than digest, answers another request: nothing
+	// of it is written, and the request ends with ErrReusedIdempotencyKey.
+	maybeWriteCachedResponse := func(c fiber.Ctx, key string, route [sha256.Size]byte, digest []byte) (bool, error) {
 		if val, err := cfg.Storage.GetWithContext(c, key); err != nil {
 			return false, fmt.Errorf("failed to read response: %w", err)
 		} else if val != nil {
 			var res response
 			if _, err := res.UnmarshalMsg(val); err != nil {
 				return false, fmt.Errorf("failed to unmarshal response: %w", err)
+			}
+			// A response an earlier version stored names no method, host or path, and is replayed as it was then.
+			if len(res.Route) != 0 && subtle.ConstantTimeCompare(res.Route, route[:]) != 1 {
+				return true, ErrReusedIdempotencyKey
 			}
 			if digest != nil && len(res.Fingerprint) != 0 && subtle.ConstantTimeCompare(res.Fingerprint, digest) != 1 {
 				return true, ErrReusedIdempotencyKey
@@ -255,6 +263,11 @@ func New(config ...Config) fiber.Handler {
 			return c.Next()
 		}
 
+		// The method, host and path a stored response must have been stored for. Taken before the handler runs,
+		// which may rewrite the request.
+		// It is handed on by value, so that it stays off the heap.
+		route := routeDigest(c)
+
 		// The digest a stored response must have been stored with, when the config fingerprints requests.
 		// Taken before the handler runs, which may rewrite the request.
 		var digest []byte
@@ -269,7 +282,7 @@ func New(config ...Config) fiber.Handler {
 		}
 
 		// First-pass: if the idempotency key is in the storage, get and return the response
-		if ok, err := maybeWriteCachedResponse(c, entryKey, digest); err != nil {
+		if ok, err := maybeWriteCachedResponse(c, entryKey, route, digest); err != nil {
 			if errors.Is(err, ErrReusedIdempotencyKey) {
 				return err
 			}
@@ -304,7 +317,7 @@ func New(config ...Config) fiber.Handler {
 		}()
 
 		// Lock acquired. If the idempotency key now is in the storage, get and return the response
-		if ok, err := maybeWriteCachedResponse(c, entryKey, digest); err != nil {
+		if ok, err := maybeWriteCachedResponse(c, entryKey, route, digest); err != nil {
 			if errors.Is(err, ErrReusedIdempotencyKey) {
 				return err
 			}
@@ -348,6 +361,7 @@ func New(config ...Config) fiber.Handler {
 			StatusCode:  c.Res().StatusCode(),
 			Body:        c.Response().Body(),
 			Fingerprint: digest,
+			Route:       route[:],
 		}
 		{
 			// Read the header lines as the handler wrote them. The response

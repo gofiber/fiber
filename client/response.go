@@ -108,7 +108,8 @@ func (r *Response) Protocol() string {
 // and is left to RawResponse.Header.PeekTrailer.
 func (r *Response) Header(key string) string {
 	h := &r.RawResponse.Header
-	if !fieldname.HasTrailers(h) {
+	// Peek joins every Set-Cookie line into one value, so that field is read line by line.
+	if !fieldname.HasTrailers(h) && !utils.EqualFold(key, fasthttp.HeaderSetCookie) {
 		return string(h.Peek(key))
 	}
 	if lines := r.headerLines(key); len(lines) > 0 {

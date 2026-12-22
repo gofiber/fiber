@@ -115,6 +115,10 @@ var (
 	}
 )
 
+// CtxCopyOmits leaves the middleware out of a copy of the request (see fiber.CopyCtx): it serves its request alone, and
+// goes back to the pool as that ends.
+func (*Middleware) CtxCopyOmits() bool { return true }
+
 // New initializes session middleware with optional configuration.
 //
 // Parameters:
@@ -463,7 +467,7 @@ func outlivesHandlers(c fiber.Ctx) bool {
 //
 // A context kept from c.Context() (with PassLocalsToContext enabled) stops
 // resolving when the request ends: FromContext returns nil for it afterwards,
-// never another request's session.
+// never another request's session. A Ctx built of a fiber.CtxCopy gets nil too.
 //
 // When several session middleware are registered, FromContext returns the
 // innermost one, the last to run. Use Store.FromContext to reach the middleware

@@ -1,12 +1,14 @@
 package encryptcookie
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1087,4 +1089,88 @@ func Test_Middleware_EncryptorPanicOnTimeoutResponse(t *testing.T) {
 	resp := apptest.Expect(t, app, "/", fiber.StatusInternalServerError)
 	require.True(t, resp.Close, "not answered as a timeout response")
 	require.Empty(t, resp.Cookies())
+}
+
+// A timeout error the handler returns restores the header from before timeout.New: the instances behind it encrypt
+// the restored cookies again, and those in front encrypt them once, on the way back.
+func Test_Middleware_EncryptsRestoredCookiesOnTimeoutError(t *testing.T) {
+	t.Parallel()
+	setCookie := func(name string) fiber.Handler {
+		return func(c fiber.Ctx) error {
+			c.Cookie(&fiber.Cookie{Name: name, Value: "plain"})
+			return c.Next()
+		}
+	}
+	for name, tc := range map[string]struct{ front, behind int }{
+		"behind":              {behind: 1},
+		"two behind":          {behind: 2},
+		"in front":            {front: 1},
+		"in front and behind": {front: 1, behind: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			key := GenerateKey(32)
+			app := fiber.New()
+			for range tc.front {
+				app.Use(New(Config{Key: key}))
+			}
+			app.Use(setCookie("sid"))
+			app.Use(timeout.New(func(c fiber.Ctx) error { return c.Next() }, timeout.Config{
+				Timeout:   10 * time.Second,
+				OnTimeout: func(c fiber.Ctx) error { return c.Status(fiber.StatusGatewayTimeout).SendString("timed out") },
+			}))
+			for range tc.behind {
+				app.Use(New(Config{Key: key}))
+			}
+			app.Use(setCookie("late"))
+			app.Get("/", func(fiber.Ctx) error { return context.DeadlineExceeded })
+
+			resp := apptest.ExpectBody(t, app, "/", fiber.StatusGatewayTimeout, "timed out")
+			cookies := resp.Cookies()
+			require.Len(t, cookies, 1)
+			require.Equal(t, "sid", cookies[0].Name)
+			value := cookies[0].Value
+			for range tc.front + tc.behind {
+				var err error
+				value, err = DecryptCookie("sid", value, key)
+				require.NoError(t, err)
+			}
+			require.Equal(t, "plain", value)
+		})
+	}
+}
+
+// An Encryptor that fails or panics on a restored cookie drops the cookie, and OnTimeout still answers.
+func Test_Middleware_EncryptorFailureOnRestoredCookie(t *testing.T) {
+	t.Parallel()
+	for name, fail := range map[string]func() error{
+		"error": func() error { return errors.New("boom") },
+		"panic": func() error { panic("boom") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var calls atomic.Int32
+			app := fiber.New()
+			app.Use(func(c fiber.Ctx) error {
+				c.Cookie(&fiber.Cookie{Name: "sid", Value: "plain"})
+				return c.Next()
+			})
+			app.Use(timeout.New(func(c fiber.Ctx) error { return c.Next() }, timeout.Config{
+				Timeout:   10 * time.Second,
+				OnTimeout: func(c fiber.Ctx) error { return c.Status(fiber.StatusGatewayTimeout).SendString("timed out") },
+			}))
+			// The first call is the pass on the way back from the handler, the second the one on the restored header.
+			app.Use(New(Config{Key: GenerateKey(32), Encryptor: func(name, value, key string) (string, error) {
+				if calls.Add(1) > 1 {
+					return "", fail()
+				}
+				return EncryptCookie(name, value, key)
+			}}))
+			app.Get("/", func(fiber.Ctx) error { return context.DeadlineExceeded })
+
+			resp := apptest.ExpectBody(t, app, "/", fiber.StatusGatewayTimeout, "timed out")
+			require.Empty(t, resp.Cookies())
+			require.EqualValues(t, 2, calls.Load())
+		})
+	}
 }

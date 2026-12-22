@@ -924,7 +924,8 @@ func (c *DefaultCtx) Reset(fctx *fasthttp.RequestCtx) {
 	c.firstMatchIndex = -1
 	c.route = nil
 	// Set paths
-	if target := fctx.Request.Header.RequestURI(); len(target) > 1 && target[0] == '/' && target[1] == '/' {
+	if target := fctx.Request.Header.RequestURI(); len(target) > 1 && target[0] == '/' && target[1] == '/' && !isCopied(fctx) {
+		// The URI of a copy was read so by the request's own Reset, and holds what its handlers changed since.
 		wiretarget.ReadAsOriginForm(fctx, target)
 	}
 	uri := fctx.URI()
@@ -1109,8 +1110,14 @@ func closeTimedOutRequest(fctx *fasthttp.RequestCtx) {
 	if fctx == nil || fctx.LastTimeoutErrorResponse() == nil {
 		return
 	}
-	// Cleared too: a Close may pool its value for another request.
-	fctx.ResetUserValues()
+	if isCopied(fctx) {
+		// A Ctx built of a copy closes none of its Locals (see CtxCopy.Ctx): they are taken off instead.
+		var keys []any
+		dropLocals(fctx, &keys)
+	} else {
+		// Cleared too: a Close may pool its value for another request.
+		fctx.ResetUserValues()
+	}
 	fctx.Request.RemoveMultipartFormFiles()
 }
 

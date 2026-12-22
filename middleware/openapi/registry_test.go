@@ -312,7 +312,7 @@ func Test_schemaRegistry_NilResolvesInline(t *testing.T) {
 func Test_expandParameterModels_SkipsWhatIsNotAStruct(t *testing.T) {
 	t.Parallel()
 	require.Empty(t, expandParameterModels([]RouteParameterModel{{In: "query", Model: nil}, {In: "query", Model: 42}, {In: "query", Model: "text"}}, nil))
-	require.Len(t, expandParameterModels([]RouteParameterModel{{In: "query", Model: &modelPaging{}}}, nil), 2)
+	require.Len(t, expandParameterModels([]RouteParameterModel{{In: "query", Model: &modelPaging{}}}, newSchemaRegistry(&Config{}, dialect{})), 2)
 }
 
 func Test_resolveHeaderSchemas(t *testing.T) {
@@ -1262,6 +1262,179 @@ func Test_OpenAPI_TypedIgnoresKeysNamedAfterAnotherSourcesField(t *testing.T) {
 	apptest.Expect(t, app, rfJSONPost("/users/7", `{"name":1}`), fiber.StatusBadRequest)
 }
 
+// sharedRequest is one struct for several routes of a resource, those with the ID in the path and those without.
+type sharedRequest struct {
+	Name string `json:"name"`
+	ID   int    `uri:"id" json:"id" query:"id" header:"X-Id" cookie:"id"`
+}
+
+type selfDecodedSharedRequest struct {
+	sharedRequest
+}
+
+func (r *selfDecodedSharedRequest) UnmarshalJSON(data []byte) error {
+	return json.Unmarshal(data, &r.sharedRequest) //nolint:wrapcheck // not needed in a test
+}
+
+// goNameRequest names its path parameter by its Go name: the tag has options only.
+type goNameRequest struct {
+	ID *int `uri:",required" json:"id"`
+}
+
+// twiceNamedRequest names one path parameter for two fields. The binder fills the first one, so the document has the
+// second one in the body only.
+type twiceNamedRequest struct {
+	ID   int `uri:"id" json:"id"`
+	Page int `uri:"ID" json:"page"`
+}
+
+// skippedFieldRequest names a parameter for a field of a type that the binder does not know, and so fills the next one.
+type skippedFieldRequest struct {
+	Skipped func() `uri:"id" json:"-"`
+	ID      int    `uri:"id" json:"id"`
+}
+
+type untypedRequest struct {
+	ID any `uri:"id" json:"id"`
+}
+
+// defaultRequest has a default for the path that equals the text of pathFilled but for its first byte.
+type defaultRequest struct {
+	Name string `uri:"name,default:path" json:"name"`
+}
+
+type orgRef struct {
+	ID int `uri:"org" json:"org"`
+}
+
+type pageRef struct {
+	ID int `uri:"page" json:"page"`
+}
+
+// refsRequest promotes two fields of one Go name, which the binder tells apart by their tags.
+type refsRequest struct {
+	orgRef
+	pageRef
+}
+
+// A handler that runs before a typed route checks the parameter with c.Params, so the request must hold the same value.
+func Test_OpenAPI_TypedTakesAPathParameterFromThePathOnly(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	echo := func(_ fiber.Ctx, req *sharedRequest) (*strictEcho, error) {
+		return &strictEcho{Name: req.Name, ID: req.ID}, nil
+	}
+	Typed(app, fiber.MethodPost, "/users", echo)
+	Typed(app, fiber.MethodPost, "/users/:id", echo)
+	Typed(app, fiber.MethodPost, "/strict/:id", echo, WithStrictBody())
+	Typed(app, fiber.MethodPost, "/upper/:ID", echo)
+	Typed(app, fiber.MethodPost, "/optional/:id?", echo)
+	Typed(app, fiber.MethodPost, "/other/:name", echo)
+	Typed(app.Group("/group/:id"), fiber.MethodPost, "/users", echo)
+	mounted := fiber.New() // twice, so that one handler serves routes with other parameters
+	Typed(mounted, fiber.MethodPost, "/users", echo)
+	app.Use("/by-id/:id", mounted).Use("/by-name/:name", mounted)
+	Typed(app, fiber.MethodPost, "/own/:id", func(_ fiber.Ctx, req *selfDecodedSharedRequest) (*strictEcho, error) {
+		return &strictEcho{Name: req.Name, ID: req.ID}, nil
+	})
+	Typed(app, fiber.MethodPost, "/go/:id", func(_ fiber.Ctx, req *goNameRequest) (*strictEcho, error) {
+		return &strictEcho{ID: *req.ID}, nil
+	})
+	Typed(app, fiber.MethodPost, "/twice/:id", func(_ fiber.Ctx, req *twiceNamedRequest) (*strictEcho, error) {
+		return &strictEcho{Page: req.Page, ID: req.ID}, nil
+	})
+	Typed(app, fiber.MethodPost, "/skipped/:id", func(_ fiber.Ctx, req *skippedFieldRequest) (*strictEcho, error) {
+		return &strictEcho{ID: req.ID}, nil
+	})
+	Typed(app, fiber.MethodPost, "/untyped/:id", func(_ fiber.Ctx, req *untypedRequest) (*strictEcho, error) {
+		id, ok := req.ID.(float64)
+		require.True(t, ok)
+		return &strictEcho{ID: int(id)}, nil
+	})
+	Typed(app, fiber.MethodPost, "/default/:id", func(_ fiber.Ctx, req *defaultRequest) (*strictEcho, error) {
+		return &strictEcho{Name: req.Name}, nil
+	})
+	Typed(app, fiber.MethodPost, "/orgs/:org/:page", func(_ fiber.Ctx, req *refsRequest) (*strictEcho, error) {
+		return &strictEcho{ID: req.orgRef.ID, Page: req.pageRef.ID}, nil
+	})
+	// A field of a type that the binder skips, before a promoted one with the same names. Even the types print the same
+	// name, openapi.ID.
+	type ID int
+	type idRef struct {
+		ID ID `uri:"org" json:"org"`
+	}
+	{
+		type ID func()
+		type hiddenFieldRequest struct {
+			ID ID `uri:"org" json:"-"`
+			idRef
+		}
+		Typed(app, fiber.MethodPost, "/hidden/:org", func(_ fiber.Ctx, req *hiddenFieldRequest) (*strictEcho, error) {
+			return &strictEcho{ID: int(req.idRef.ID)}, nil
+		})
+	}
+
+	for _, tc := range []struct {
+		name, target, body, header, cookie string
+		want                               strictEcho
+	}{
+		{name: "a value in the body", target: "/users/1", body: `{"id":2,"name":"ann"}`, want: strictEcho{Name: "ann", ID: 1}},
+		{name: "a zero in the path", target: "/users/0", body: `{"id":2,"name":"ann"}`, want: strictEcho{Name: "ann"}},
+		{name: "a value in the query", target: "/users/0?id=2", body: `{}`},
+		{name: "a value in a header", target: "/users/0", body: `{}`, header: "2"},
+		{name: "a value in a cookie", target: "/users/0", body: `{}`, cookie: "id=2"},
+		{name: "a strict body", target: "/strict/1", body: `{"id":2}`, want: strictEcho{ID: 1}},
+		{name: "a body that decodes itself", target: "/own/1", body: `{"id":2,"name":"ann"}`, want: strictEcho{Name: "ann", ID: 1}},
+		{name: "a parameter in another case", target: "/upper/1", body: `{"id":2}`, want: strictEcho{ID: 1}},
+		{name: "a parameter of the group", target: "/group/1/users", body: `{"id":2}`, want: strictEcho{ID: 1}},
+		{name: "a parameter of the mount", target: "/by-id/1/users", body: `{"id":2}`, want: strictEcho{ID: 1}},
+		{name: "a parameter named by the field", target: "/go/0", body: `{"id":2}`},
+		{name: "an optional parameter left out", target: "/optional", body: `{"id":2}`},
+		{name: "a parameter of two fields", target: "/twice/0", body: `{"id":2,"page":3}`, want: strictEcho{Page: 3}},
+		{name: "a parameter after a field the binder skips", target: "/skipped/1", body: `{"id":2}`, want: strictEcho{ID: 1}},
+		{name: "a zero after a field the binder skips", target: "/skipped/0", body: `{"id":2}`},
+		{name: "only a field the binder skips", target: "/untyped/1", body: `{"id":2}`, want: strictEcho{ID: 2}},
+		{name: "a default for the path", target: "/default/1", body: `{"name":"ann"}`, want: strictEcho{Name: "ann"}},
+		{name: "two fields of one Go name", target: "/orgs/1/0", body: `{"org":8,"page":9}`, want: strictEcho{ID: 1}},
+		{name: "behind a field the binder skips", target: "/hidden/1", body: `{"org":8}`, want: strictEcho{ID: 1}},
+		// A route without the parameter still takes the field from the other sources, the body first.
+		{name: "no parameter", target: "/users?id=3", body: `{"id":2}`, want: strictEcho{ID: 2}},
+		{name: "no parameter and no value in the body", target: "/users?id=3", body: `{}`, want: strictEcho{ID: 3}},
+		{name: "another parameter", target: "/other/x", body: `{"id":2}`, want: strictEcho{ID: 2}},
+		{name: "another parameter of the mount", target: "/by-name/x/users", body: `{"id":2}`, want: strictEcho{ID: 2}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			req := rfJSONPost(tc.target, tc.body)
+			apptest.WithHeaderIf("X-Id", tc.header)(req)
+			apptest.WithHeaderIf(fiber.HeaderCookie, tc.cookie)(req)
+			var got strictEcho
+			require.NoError(t, json.Unmarshal(apptest.BodyBytes(t, apptest.Expect(t, app, req, fiber.StatusOK)), &got))
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+// If the binder cannot tell which fields it fills, one of them could hold the value of the body, so the request fails.
+func Test_OpenAPI_TypedPathFieldsNotFound(t *testing.T) {
+	t.Parallel()
+	binding := newTypedBinding(reflect.TypeFor[sharedRequest](), fiber.MethodPost)
+	require.Equal(t, ParamInPath, binding.locations[0].location)
+	binding.locations[0].marks = func() reflect.Type {
+		return reflect.TypeFor[struct {
+			ID string `uri:"other,required"`
+		}]()
+	}
+	var err error
+	app := fiber.New()
+	app.Post("/users/:id", func(c fiber.Ctx) error {
+		_, err = binding.bind(c, &sharedRequest{})
+		return err
+	})
+	apptest.Expect(t, app, rfJSONPost("/users/1", `{"id":2}`), fiber.StatusInternalServerError)
+	require.ErrorContains(t, err, "openapi: find the fields of the path parameters")
+}
+
 type selfEmbedded struct {
 	*selfEmbedded        //nolint:unused // only its type matters: the view walk must not loop on it
 	Q             string `query:"q"`
@@ -1278,11 +1451,8 @@ type hiddenAuthRequest struct {
 
 func Test_OpenAPI_TypedSourceViewEdgeCases(t *testing.T) {
 	t.Parallel()
-	query := func(field *reflect.StructField) bool { return field.Tag.Get("query") != "" }
-	embedded := func(field *reflect.StructField) bool { return embedsParamStruct(field, "query") }
-
-	require.Nil(t, newSourceView(reflect.TypeFor[typedDiamond](), embedded, query, goFieldName), "a name at the same depth twice hides both")
-	view := newSourceView(reflect.TypeFor[selfEmbedded](), embedded, query, goFieldName)
+	require.Nil(t, newLocationView(reflect.TypeFor[typedDiamond](), ParamInQuery), "a name at the same depth twice hides both")
+	view := newLocationView(reflect.TypeFor[selfEmbedded](), ParamInQuery)
 	require.NotNil(t, view, "a struct that embeds itself is walked once")
 	require.Equal(t, 1, view.typ.NumField())
 

@@ -19,6 +19,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/byterange"
 	"github.com/gofiber/fiber/v3/internal/errorreplay"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
+	"github.com/gofiber/fiber/v3/internal/filecompress"
 	"github.com/gofiber/fiber/v3/internal/filestream"
 	"github.com/gofiber/fiber/v3/internal/freshness"
 	"github.com/gofiber/fiber/v3/internal/fspath"
@@ -176,7 +177,7 @@ func (s *fileServer) requestPath(dst []byte, p string, end int) ([]byte, bool) {
 	// PathRewrite skips fasthttp's Path() normalization; fspath lists what
 	// each check covers instead.
 	if !fspath.Valid(dst[start:], s.fsys, s.decodeEscapes) ||
-		(!s.rootIsFile && fspath.Aliased(dst[start:])) {
+		(!s.rootIsFile && (fspath.Aliased(dst[start:]) || fspath.CompressedCopy(dst[start:]))) {
 		return dst[:0], false
 	}
 	// fasthttp answers name/ only with a directory, while the router matches file/ as file without StrictRouting;
@@ -309,14 +310,11 @@ func New(root string, cfg ...Config) fiber.Handler {
 			Root: fsRoot,
 			FS:   config.FS,
 			// An io/fs root is served at "" (see fsRoot above); a root on disk is never empty.
-			AllowEmptyRoot: config.FS != nil,
-			// A file root serves only itself, and its compressed copy lies beside it, outside the root.
-			AllowSymlinksOutsideRoot: config.AllowSymlinksOutsideRoot || (rootIsFile && config.FS == nil),
+			AllowEmptyRoot:           config.FS != nil,
+			AllowSymlinksOutsideRoot: config.AllowSymlinksOutsideRoot,
 			GenerateIndexPages:       config.Browse,
 			AcceptByteRange:          config.ByteRange,
 			Compress:                 config.Compress,
-			CompressBrotli:           config.Compress, // Brotli compression won't work without this
-			CompressZstd:             config.Compress, // Zstd compression won't work without this
 			CompressedFileSuffixes:   cfg.CompressedFileSuffixes,
 			CacheDuration:            config.CacheDuration,
 			SkipCache:                skipCache,
@@ -336,7 +334,7 @@ func New(root string, cfg ...Config) fiber.Handler {
 			return []byte(invalidPathSentinel)
 		}
 
-		handler := files.NewRequestHandler()
+		handler := filecompress.Handler(files)
 		if config.ByteRange {
 			handler = byterange.Wrap(handler)
 		}

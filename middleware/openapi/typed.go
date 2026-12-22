@@ -12,8 +12,11 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/binder"
 	"github.com/gofiber/fiber/v3/internal/bodystream"
 	"github.com/gofiber/fiber/v3/middleware/sse"
 	"github.com/gofiber/utils/v2"
@@ -141,9 +144,10 @@ func WithResponseTransform[Res any](transform func(c fiber.Ctx, res *Res) error)
 // documented: a field is filled from the query, the path, a header or a cookie only when it carries that tag, and
 // a field tagged only for a parameter is neither part of the body schema nor filled from the body. That is
 // stricter than c.Bind().All, which also matches a field by its Go name in every source. Each source is decoded
-// with only its own fields, so a key named after a field of another source is ignored, not rejected. A request
-// that does not bind or validate is answered with 400, which a route that binds a body or parameters documents with
-// or without a StructValidator.
+// with only its own fields, so a key named after a field of another source is ignored, not rejected. A field tagged
+// for the path and for another source has the path's value on a route with that parameter, so the handler gets the
+// value a middleware checked with c.Params. A request that does not bind or validate is answered with 400, which a
+// route that binds a body or parameters documents with or without a StructValidator.
 //
 // A request is bound, transformed ([RequestTransformer], then [WithRequestTransform]) and validated with the
 // app's StructValidator; the handler's response is transformed ([ResponseTransformer], then
@@ -310,7 +314,7 @@ func validateTyped(c fiber.Ctx, req any, reqType reflect.Type, bodyTag string, s
 	}
 	if validator := c.App().Config().StructValidator; validator != nil {
 		if err := validator.Validate(req); err != nil {
-			return validationFailed(err, reqType, bodyTag, sources)
+			return validationFailed(err, reqType, bodyTag, sources, c.Route().Params)
 		}
 	}
 	return nil
@@ -431,6 +435,7 @@ func documentTypedRequest(route *RouteDoc, method string, req reflect.Type, cons
 			consumes = media
 		}
 		route.Accepts(body, consumes...)
+		route.apply(func(op *Operation) { op.typedBody = derefType(req) })
 	}
 }
 
@@ -477,11 +482,11 @@ func bodyMediaTypes(t reflect.Type) []string {
 		}
 	}
 	switch {
-	case anyField(t, map[reflect.Type]bool{}, embedsBodyStruct, jsonField):
+	case anyBodyField(t, jsonField):
 		return nil
-	case anyField(t, map[reflect.Type]bool{}, embedsBodyStruct, tagged(tagForm)):
+	case anyBodyField(t, tagged(tagForm)):
 		return []string{fiber.MIMEApplicationForm, fiber.MIMEMultipartForm}
-	case anyField(t, map[reflect.Type]bool{}, embedsBodyStruct, tagged(tagXML)):
+	case anyBodyField(t, tagged(tagXML)):
 		return []string{fiber.MIMEApplicationXML}
 	default:
 		return nil
@@ -511,8 +516,16 @@ func hasTaggedField(t reflect.Type, tag string) bool {
 
 // hasBodyFields reports whether a struct has a field bound from the body: one with a body tag, or one with no
 // tag for another location.
-func hasBodyFields(t reflect.Type) bool {
-	return anyField(t, map[reflect.Type]bool{}, embedsBodyStruct, isBodyField)
+func hasBodyFields(t reflect.Type) bool { return anyBodyField(t, isBodyField) }
+
+// anyBodyField reports whether a body can fill a field of t that matches. Only the UnmarshalJSON of t itself can fill
+// one behind an unfillable embedded pointer.
+func anyBodyField(t reflect.Type, match func(*reflect.StructField) bool) bool {
+	decodesItself := reflect.PointerTo(t).Implements(jsonUnmarshalerType)
+	descend := func(field *reflect.StructField) bool {
+		return embedsBodyStruct(field) && (decodesItself || !unfillableEmbed(field))
+	}
+	return anyField(t, map[reflect.Type]bool{}, descend, match)
 }
 
 // isBodyField reports whether a field is bound from the body: it has a body tag other than "-", or no tag at all
@@ -532,8 +545,15 @@ func embedsStruct(field *reflect.StructField) bool {
 	return field.Anonymous && derefType(field.Type).Kind() == reflect.Struct
 }
 
+// unfillableEmbed reports whether a field embeds a pointer to an unexported struct. Encoders write the fields it
+// promotes, but no decoder can allocate the struct, so a request cannot fill them: the binder ignores them, and
+// encoding/json refuses them. They take their names from other fields all the same.
+func unfillableEmbed(field *reflect.StructField) bool {
+	return embedsStruct(field) && !field.IsExported() && field.Type.Kind() == reflect.Pointer
+}
+
 // embedsParamStruct reports whether a field embeds a struct whose fields are promoted to the binder of the tag:
-// an embed tagged for it is a parameter of its own, as appendModelFields documents it.
+// an embed tagged for it is a parameter of its own, as the document has it.
 func embedsParamStruct(field *reflect.StructField, tag string) bool {
 	return embedsStruct(field) && field.Tag.Get(tag) == ""
 }
@@ -546,8 +566,7 @@ func embedsBodyStruct(field *reflect.StructField) bool {
 	return embedsStruct(field) && name == ""
 }
 
-// anyField reports whether a struct has an exported field that matches, searching the embedded structs descend
-// accepts.
+// anyField reports whether a struct has an exported field that matches, searching the embedded structs descend accepts.
 func anyField(t reflect.Type, seen map[reflect.Type]bool, descend, match func(*reflect.StructField) bool) bool {
 	if t.Kind() != reflect.Struct || seen[t] {
 		return false
@@ -577,14 +596,30 @@ type typedBinding struct {
 	paramOnly  paramOnlyTypes
 	hiddenJSON hiddenJSONTypes
 	root       reflect.Type // the request type, when it decodes its own JSON (json.Unmarshaler); nil otherwise
-	locations  []locationView
+	locations  []*locationView
 	strict     bool // the JSON body rejects unknown fields
 }
 
 type locationView struct {
 	view     *sourceView
+	marks    func() reflect.Type       // of a path view: its markedView, made for the first request, once converters are set
+	filled   atomic.Pointer[pathFills] // of a path view: what pathFields found last, nearly always for the one route
 	location ParamLocation
 }
+
+// pathFills are the fields of a path view, by index, that the binder fills on a route with params.
+type pathFills struct {
+	params []string
+	fields []int
+}
+
+// pathMark is the type of the fields of a markedView, and what the binder writes to those it fills. It is a type of its
+// own so that no converter for strings (see binder.SetParserDecoder) applies.
+type pathMark string
+
+const pathFilled pathMark = "\x00path" // which no default in a tag equals
+
+var pathMarkType = reflect.TypeFor[pathMark]()
 
 func newTypedBinding(t reflect.Type, method string) *typedBinding {
 	binding := &typedBinding{}
@@ -594,24 +629,32 @@ func newTypedBinding(t reflect.Type, method string) *typedBinding {
 	}
 	for _, location := range typedLocations {
 		if view := newLocationView(t, location); view != nil {
-			binding.locations = append(binding.locations, locationView{location: location, view: view})
+			source := &locationView{location: location, view: view}
+			if location == ParamInPath {
+				source.marks = sync.OnceValue(func() reflect.Type { return markedView(view.typ) })
+			}
+			binding.locations = append(binding.locations, source)
 		}
 	}
-	if !isBodylessMethod(method) {
-		binding.body = newSourceView(t, embedsBodyStruct, isBodyField, jsonFieldName)
-		if binding.body != nil {
-			if reflect.PointerTo(t).Implements(jsonUnmarshalerType) {
-				// Its own UnmarshalJSON decides which keys mean what, so the body is decoded into the type itself.
-				binding.root = t
-				binding.paramOnly = newParamOnlyTypes()
-				binding.paramOnly.mark(t)
-				binding.paramOnly.prepare(t)
-				binding.hiddenJSON = newHiddenJSONTypes(t)
-			} else {
-				binding.paramOnly = binding.body.isolateNested()
-				binding.hiddenJSON = newHiddenJSONTypes(binding.body.typ)
-			}
+	if isBodylessMethod(method) || !hasBodyFields(t) {
+		return binding
+	}
+	binding.body = newBodyView(t)
+	switch {
+	case reflect.PointerTo(t).Implements(jsonUnmarshalerType):
+		// Its own UnmarshalJSON decides which keys mean what, so the body is decoded into the type itself.
+		binding.root = t
+		binding.paramOnly = newParamOnlyTypes()
+		binding.paramOnly.mark(t)
+		binding.paramOnly.prepare(t)
+		binding.hiddenJSON = newHiddenJSONTypes(t)
+		if binding.body == nil {
+			binding.body = &sourceView{} // each field is behind an unfillable embedded pointer, so none is copied
 		}
+	case binding.body != nil:
+		binding.paramOnly = binding.body.isolateNested()
+		binding.hiddenJSON = newHiddenJSONTypes(binding.body.typ)
+	default:
 	}
 	return binding
 }
@@ -631,42 +674,138 @@ var typedLocations = [...]ParamLocation{ParamInPath, ParamInQuery, ParamInHeader
 func newLocationView(t reflect.Type, location ParamLocation) *sourceView {
 	tag := modelTagByLocation[location]
 	descend := func(field *reflect.StructField) bool { return embedsParamStruct(field, tag) }
-	taggedFor := func(field *reflect.StructField) bool {
-		value := field.Tag.Get(tag)
-		name, _, _ := utils.CutByte(value, ',')
-		return value != "" && name != "-"
-	}
-	return newSourceView(t, descend, taggedFor, goFieldName)
+	keep := func(field *reflect.StructField) bool { return taggedFor(field, tag) }
+	// The binder tells fields apart by their keys, so two of one Go name are both kept. Two of one key are as well,
+	// unless they share the Go name and the type too: the binder fills the first of a type that it decodes.
+	types := map[reflect.Type]int{} // a number for each, as two types can print the same name
+	return newSourceView(t, descend, keep, []viewDecoder{{tag: tag, name: func(field *reflect.StructField) viewName {
+		if _, ok := types[field.Type]; !ok {
+			types[field.Type] = len(types)
+		}
+		return viewName{name: bindKey(field, tag) + "\x00" + field.Name + "\x00" + strconv.Itoa(types[field.Type])}
+	}}})
 }
 
-// goFieldName names a field by its Go name, as the parameter binders match it.
-func goFieldName(field *reflect.StructField) (name string, tagged bool) { //nolint:nonamedreturns // the name and whether a tag gave it read better named
-	return field.Name, false
+// newBodyView is the view of the fields a typed route binds from the body; nil when there are none.
+func newBodyView(t reflect.Type) *sourceView {
+	return newSourceView(t, embedsBodyStruct, isBodyField, bodyDecoders[:])
+}
+
+// viewDecoder is a decoder that fills a view, with the tag it names fields by and the name it reads each one under.
+type viewDecoder struct {
+	name func(*reflect.StructField) viewName
+	tag  string
+}
+
+// viewName is the name a decoder reads a field under, and whether a tag gave it. The name is "" for a field the decoder
+// leaves out.
+type viewName struct {
+	name   string
+	tagged bool
+}
+
+// bodyDecoders are the decoders that fill the view of the body, whose fields have a name for each of them. The first is
+// JSON's.
+var bodyDecoders = [...]viewDecoder{
+	{tag: tagJSON, name: jsonFieldName},
+	{tag: tagForm, name: formFieldName},
+	{tag: tagXML, name: xmlFieldName},
+	{tag: tagCBOR, name: cborFieldName},
+	{tag: tagMsgPack, name: msgpackFieldName},
+}
+
+// cborFieldName names a field as github.com/fxamacker/cbor does: by its cbor tag, else by its json tag, else by its Go
+// name. A tag that has only options counts as well when two fields share a name. An integer key (keyasint) is not the
+// text key of the same digits, and has one name however it is written.
+func cborFieldName(field *reflect.StructField) viewName {
+	tag := fieldTag(field, tagCBOR)
+	if tag == "-" {
+		return viewName{}
+	}
+	name, options, _ := strings.Cut(tag, ",")
+	if name == "" {
+		name = field.Name
+	}
+	if slices.Contains(strings.Split(options, ","), "keyasint") {
+		if key, err := strconv.Atoi(name); err == nil {
+			name = strconv.Itoa(key)
+		}
+		name += ",keyasint" // no text key has a comma
+	}
+	return viewName{name: name, tagged: tag != ""}
+}
+
+// msgpackFieldName names a field as github.com/shamaton/msgpack does: by its msgpack tag, else by its Go name.
+func msgpackFieldName(field *reflect.StructField) viewName {
+	switch name, _, _ := strings.Cut(field.Tag.Get(tagMsgPack), ","); name {
+	case "-":
+		return viewName{}
+	case "":
+		return viewName{name: field.Name}
+	default:
+		return viewName{name: name, tagged: true}
+	}
 }
 
 // jsonFieldName names a field as encoding/json does: by the name of its json tag, else by its Go name. A field
 // json:"-" hides from JSON, read only from another body such as a form, so no JSON name can collide with it: it
 // is told apart by its Go name, in a space of names of its own.
-func jsonFieldName(field *reflect.StructField) (name string, tagged bool) { //nolint:nonamedreturns // the name and whether a tag gave it read better named
+func jsonFieldName(field *reflect.StructField) viewName {
 	tagName, _, _ := strings.Cut(field.Tag.Get(tagJSON), ",")
 	switch tagName {
 	case "-":
-		return "\x00" + field.Name, false
+		return viewName{name: "\x00" + field.Name}
 	case "":
-		return field.Name, false
+		return viewName{name: field.Name}
 	default:
-		return tagName, true
+		return viewName{name: tagName, tagged: true}
 	}
 }
 
+// formFieldName names a field as the form binder does: by the key it reads the field under, which has no case.
+func formFieldName(field *reflect.StructField) viewName {
+	return viewName{name: bindKey(field, tagForm)}
+}
+
+// xmlFieldName names a field as encoding/xml tells fields apart. An attribute, the text and an element can share a
+// name, so the kind of the field comes first, before a comma. The name of a wrapped element is its whole path, as in
+// "list>item". No tag settles which of two fields takes a name, as encoding/xml refuses both. It leaves out the XMLName
+// that names the element itself.
+func xmlFieldName(field *reflect.StructField) viewName {
+	if parseJSONTag(field, tagXML).skip || field.Type == xmlNameType {
+		return viewName{}
+	}
+	name, options, _ := strings.Cut(field.Tag.Get(tagXML), ",")
+	kind := ""
+	for option := range strings.SplitSeq(options, ",") {
+		switch option {
+		case "attr", "chardata", "cdata":
+			kind = option
+		default:
+		}
+	}
+	if strings.HasPrefix(name, ">") {
+		name = field.Name + name // the wrapper is called like the field
+	}
+	if name == "" {
+		name = untaggedName(field, tagXML)
+	}
+	if name == "" {
+		name = field.Name
+	}
+	return viewName{name: kind + "," + name}
+}
+
 // bodyTags are the tags of the body decoders.
-var bodyTags = [...]string{tagJSON, tagForm, tagXML, "cbor", "msgpack"}
+var bodyTags = [...]string{tagJSON, tagForm, tagXML, tagCBOR, tagMsgPack}
 
 // bind fills req from the request. Fiber's binders match an untagged field by its Go name, in every source, so each
 // source is decoded into a view that holds only the fields bound from it, and the view is copied into req: a
 // client cannot set a body field from a header, a cookie or the query, nor a parameter from the body, and a key
-// named after a field of another source is ignored instead of failing the request. It returns where the value of
-// each field it set came from.
+// named after a field of another source is ignored instead of failing the request. A field tagged for several
+// sources has the value of the path on a route with that parameter, and otherwise the first one that is not zero of
+// the body, the path (a default of its tag), the query, a header and a cookie. It returns where the value of each
+// field it set came from.
 func (b *typedBinding) bind(c fiber.Ctx, req any) (fieldSources, error) {
 	sources := fieldSources{}
 	dst := reflect.ValueOf(req).Elem()
@@ -742,9 +881,65 @@ func (b *typedBinding) bind(c fiber.Ctx, req any) (fieldSources, error) {
 		if err != nil {
 			return nil, typedBadRequest(err)
 		}
+		if source.location == ParamInPath {
+			if err := source.copyParams(dst, view.Elem(), sources, c.Route().Params); err != nil {
+				return nil, err
+			}
+		}
 		source.view.copyInto(dst, view.Elem(), sources, string(source.location))
 	}
 	return sources, nil
+}
+
+// copyParams copies the fields that the binder filled from params, the parameters of the route, into dst, over what the
+// body set: a handler before the typed one may have checked the parameter with c.Params, and the request must hold the
+// value it checked. That goes for a zero value too, and recording its source keeps the later sources from filling it.
+func (l *locationView) copyParams(dst, view reflect.Value, sources fieldSources, params []string) error {
+	fields, err := l.pathFields(params)
+	if err != nil {
+		return err
+	}
+	for _, i := range fields {
+		path := l.view.paths[i]
+		allocatedField(dst, path).Set(view.Field(i))
+		sources[fieldPathKey(path)] = string(ParamInPath)
+	}
+	return nil
+}
+
+// pathFields returns the fields that the binder fills from params. It has the binder say so, which alone knows the
+// field of a parameter that several fields name, or that names a field of a type it does not decode.
+func (l *locationView) pathFields(params []string) ([]int, error) {
+	if last := l.filled.Load(); last != nil && slices.Equal(last.params, params) {
+		return last.fields, nil
+	}
+	marks := reflect.New(l.marks())
+	filled := func(string, ...string) string { return string(pathFilled) }
+	if err := new(binder.URIBinding).Bind(params, filled, marks.Interface()); err != nil {
+		return nil, fmt.Errorf("openapi: find the fields of the path parameters: %w", err)
+	}
+	var fields []int
+	for i := range l.view.paths {
+		if mark, ok := reflect.TypeAssert[pathMark](marks.Elem().Field(i)); ok && mark == pathFilled {
+			fields = append(fields, i)
+		}
+	}
+	l.filled.Store(&pathFills{params: params, fields: fields})
+	return fields, nil
+}
+
+// markedView returns view, the type of a path view, with a pathMark in place of each field that the binder can fill. It
+// can when it reports a required field of that type as missing, as it does not know of any other.
+func markedView(view reflect.Type) reflect.Type {
+	fields := make([]reflect.StructField, view.NumField())
+	for i := range fields {
+		fields[i] = view.Field(i)
+		probe := reflect.StructOf([]reflect.StructField{{Name: "F", Type: fields[i].Type, Tag: `uri:"f,required"`}})
+		if new(binder.URIBinding).Bind(nil, nil, reflect.New(probe).Interface()) != nil {
+			fields[i].Type = pathMarkType
+		}
+	}
+	return reflect.StructOf(fields)
 }
 
 // sourceView is a struct type that holds only the fields one source binds, with the fields of embedded structs
@@ -754,21 +949,13 @@ type sourceView struct {
 	paths [][]int
 }
 
-// newSourceView builds the view of the fields of t that keep accepts, searching the embedded structs descend
-// accepts; nil when no field is kept. Fields are told apart by the name nameOf gives them, the name their decoder
-// matches, and as in encoding/json a shallower field hides a deeper one of the same name, and of two at the same
-// depth the only one whose name a tag gives wins; otherwise they hide each other.
-func newSourceView(t reflect.Type, descend, keep func(*reflect.StructField) bool,
-	nameOf func(*reflect.StructField) (string, bool),
-) *sourceView {
-	type candidate struct {
-		path   []int
-		name   string
-		field  reflect.StructField
-		depth  int
-		tagged bool
-	}
-	var candidates []candidate
+// newSourceView builds the view of the fields of t that keep accepts, searching the embedded structs descend accepts;
+// nil when no field is kept. Each decoder tells the fields apart by the name it reads them under (dominantFields), and
+// a field is in the view when at least one decoder reads it. A "-" in its tag keeps the other decoders from it. For
+// example, a form fills two fields that share a JSON name but have different form names, and JSON fills neither. A field
+// behind an unfillable embedded pointer is not in the view, but keeps the decoders from the fields it hides.
+func newSourceView(t reflect.Type, descend, keep func(*reflect.StructField) bool, decoders []viewDecoder) *sourceView {
+	var candidates []viewCandidate
 	// Breadth first, a level per depth. A type two embeds reach at one depth is walked once and counted twice, so
 	// each of its fields is a candidate twice and ambiguous, as for encoding/json, and a chain of diamonds stays
 	// linear; a type reached at a shallower depth already is not walked again, as its fields there hide these.
@@ -800,9 +987,8 @@ func newSourceView(t reflect.Type, descend, keep func(*reflect.StructField) bool
 					continue
 				}
 				if field.IsExported() && keep(&field) {
-					name, tagged := nameOf(&field)
 					for range n.count {
-						candidates = append(candidates, candidate{field: field, path: path, depth: depth, name: name, tagged: tagged})
+						candidates = append(candidates, viewCandidate{field: field, path: path, depth: depth})
 					}
 				}
 			}
@@ -813,33 +999,45 @@ func newSourceView(t reflect.Type, descend, keep func(*reflect.StructField) bool
 		level = next
 	}
 
-	byName := make(map[string][]int, len(candidates))
-	for i := range candidates {
-		byName[candidates[i].name] = append(byName[candidates[i].name], i)
+	dominant := make([]map[string]int, len(decoders))
+	// reads reports whether decoder d reads candidate i: no other candidate takes its name.
+	reads := func(d, i int) bool {
+		winner, ok := dominant[d][decoders[d].name(&candidates[i].field).name]
+		return ok && winner == i
 	}
-	// dominant reports whether candidate i is the one encoding/json keeps of those that share its name: the
-	// shallowest, and of several at that depth the only one whose name a tag gives; otherwise none is kept.
-	dominant := func(i int) bool {
-		shallowest, atDepth, taggedAtDepth := candidates[i].depth, 0, 0
-		for _, j := range byName[candidates[i].name] {
-			shallowest = min(shallowest, candidates[j].depth)
+	for d := range decoders {
+		dominant[d] = dominantFields(candidates, &decoders[d])
+		switch decoders[d].tag {
+		case tagXML:
+			hideOverlappingElements(candidates, dominant[d])
+		case tagMsgPack:
+			keepGoNames(candidates, dominant[d], func(i int) bool { return reads(0, i) })
+		default:
 		}
-		for _, j := range byName[candidates[i].name] {
-			if candidates[j].depth == shallowest {
-				atDepth++
-				if candidates[j].tagged {
-					taggedAtDepth++
-				}
-			}
+	}
+	// hides reports whether decoder d is kept from candidate i, because another candidate takes its name or because the
+	// field is in the view only for another decoder. When fields the first decoder reads share a name of decoder d and
+	// none of them takes it, d is left to pick, as it does in a struct that declares them side by side: the form binder
+	// reads the first, and encoding/xml refuses them.
+	hides := func(d, i int) bool {
+		if reads(d, i) {
+			return false
 		}
-		return candidates[i].depth == shallowest && (atDepth == 1 || (candidates[i].tagged && taggedAtDepth == 1))
+		winner, ok := dominant[d][decoders[d].name(&candidates[i].field).name]
+		return !reads(0, i) || (ok && winner != noField)
 	}
 	var kept []int
 	reserved := map[string]bool{}
 	for i := range candidates {
-		if dominant(i) {
-			kept = append(kept, i)
-			reserved[candidates[i].field.Name] = true
+		if pathHas(t, candidates[i].path, unfillableEmbed) {
+			continue
+		}
+		for d := range decoders {
+			if reads(d, i) {
+				kept = append(kept, i)
+				reserved[candidates[i].field.Name] = true
+				break
+			}
 		}
 	}
 	view := &sourceView{}
@@ -848,6 +1046,12 @@ func newSourceView(t reflect.Type, descend, keep func(*reflect.StructField) bool
 	for _, i := range kept {
 		field := candidates[i].field
 		viewField := reflect.StructField{Name: field.Name, Type: field.Type, Tag: field.Tag}
+		var hidden []string
+		for d := range decoders {
+			if hides(d, i) {
+				hidden = append(hidden, decoders[d].tag)
+			}
+		}
 		if used[field.Name] {
 			// Two kept fields share a Go name under different decoded names (Left.ID as "left", Right.ID as
 			// "right"): this one takes a Go name no kept field has, and its tags keep the decoded name.
@@ -857,7 +1061,9 @@ func newSourceView(t reflect.Type, descend, keep func(*reflect.StructField) bool
 					break
 				}
 			}
-			viewField.Tag = namedBodyTags(field.Tag, field.Name)
+		}
+		if len(hidden) > 0 || viewField.Name != field.Name {
+			viewField.Tag = viewTag(&field, decoders, hidden)
 		}
 		used[viewField.Name] = true
 		fields = append(fields, viewField)
@@ -870,13 +1076,134 @@ func newSourceView(t reflect.Type, descend, keep func(*reflect.StructField) bool
 	return view
 }
 
-// namedBodyTags returns tag with name written into its json, form and xml keys where they give none, so a field
-// renamed in a view is still decoded by the name it had. The tag is parsed into its entries, as reflect reads it,
-// and written back, so an entry spelled with escapes ("\x2comitempty") is found by its value.
-func namedBodyTags(tag reflect.StructTag, name string) reflect.StructTag {
+// viewCandidate is a field a view may keep: its index path in the request struct, and how deep it is embedded.
+type viewCandidate struct {
+	path  []int
+	field reflect.StructField
+	depth int
+}
+
+// noField marks a name that no field takes.
+const noField = -1
+
+// dominantFields maps each name a decoder reads to the index of the candidate it reads under it. As in encoding/json, a
+// shallower field hides a deeper one of the same name. Of several at one depth, the only one named by a tag wins;
+// otherwise they hide each other and the name maps to noField. The form binder reads the first of those that one struct
+// declares, so the others do not count. The candidates are in the order of their depth.
+func dominantFields(candidates []viewCandidate, decoder *viewDecoder) map[string]int {
+	type rank struct {
+		index  int
+		tagged bool
+	}
+	leaders := make(map[string]rank, len(candidates))
+	dominant := make(map[string]int, len(candidates))
+	for i := range candidates {
+		name := decoder.name(&candidates[i].field)
+		if name.name == "" {
+			continue
+		}
+		leader, seen := leaders[name.name]
+		sameDepth := candidates[i].depth == candidates[leader.index].depth
+		switch {
+		case !seen || (sameDepth && name.tagged && !leader.tagged):
+			leaders[name.name] = rank{index: i, tagged: name.tagged}
+			dominant[name.name] = i
+		case !sameDepth || name.tagged != leader.tagged:
+		case decoder.tag == tagForm && declaredBeside(candidates[leader.index].path, candidates[i].path):
+		default:
+			dominant[name.name] = noField
+		}
+	}
+	return dominant
+}
+
+// declaredBeside reports whether two index paths lead to two fields of the same struct.
+func declaredBeside(a, b []int) bool {
+	last := len(a) - 1
+	return len(a) == len(b) && slices.Equal(a[:last], b[:last]) && a[last] != b[last]
+}
+
+// keepGoNames gives a name that several fields share, and none takes, to the first of them that the JSON decoder reads.
+// It is for MessagePack, which reads an untagged field under its Go name. Only one field of the view can keep that name,
+// so MessagePack would tell the fields apart where it cannot in t. Fields that share the name of a tag stay ambiguous.
+func keepGoNames(candidates []viewCandidate, dominant map[string]int, readByJSON func(i int) bool) {
+	tagged := map[string]bool{}
+	for i := range candidates {
+		if name := msgpackFieldName(&candidates[i].field); name.tagged {
+			tagged[name.name] = true
+		}
+	}
+	for i := range candidates {
+		name := msgpackFieldName(&candidates[i].field).name
+		if winner, ok := dominant[name]; ok && winner == noField && !tagged[name] && readByJSON(i) {
+			dominant[name] = i
+		}
+	}
+}
+
+// hideOverlappingElements hides from XML each field whose element holds the one of a shallower field, or is held by it.
+// For example, "list" and "list>item" both read the element list, which encoding/xml refuses in one struct. dominant
+// maps the names of the fields, by xmlFieldName, and gets the shallower field for a hidden one.
+func hideOverlappingElements(candidates []viewCandidate, dominant map[string]int) {
+	type element struct {
+		path  string
+		index int
+	}
+	var read []element
+	for i := range candidates {
+		path := xmlFieldName(&candidates[i].field).name
+		winner, ok := dominant[path]
+		if !ok || (winner != i && winner != noField) {
+			continue
+		}
+		over := slices.IndexFunc(read, func(other element) bool {
+			return candidates[other.index].depth < candidates[i].depth &&
+				(strings.HasPrefix(path, other.path+">") || strings.HasPrefix(other.path, path+">"))
+		})
+		switch {
+		case over >= 0:
+			dominant[path] = read[over].index
+		case winner == i:
+			read = append(read, element{path: path, index: i})
+		default:
+		}
+	}
+}
+
+// untaggedName is the name the decoder of tag reads a field under when its tag gives none. That is its Go name, except
+// that encoding/xml takes the name from the XMLName of the field's type. It is "" for an XML field without a name,
+// which holds the text of the element or what no other field takes. Any other name in the xml tag of these fields fails
+// every XML body.
+func untaggedName(field *reflect.StructField, tag string) string {
+	if tag != tagXML {
+		return field.Name
+	}
+	_, options, _ := strings.Cut(field.Tag.Get(tagXML), ",")
+	for option := range strings.SplitSeq(options, ",") {
+		switch option {
+		case "chardata", "cdata", "innerxml", "comment", "any":
+			return ""
+		default:
+		}
+	}
+	if t := derefType(field.Type); t.Kind() == reflect.Struct {
+		if xmlName, ok := t.FieldByName("XMLName"); ok && len(xmlName.Index) == 1 {
+			if name, _, _ := strings.Cut(xmlName.Tag.Get(tagXML), ","); name != "" {
+				return name
+			}
+		}
+	}
+	return field.Name
+}
+
+// viewTag returns the tag of a field in a view that renames it or keeps a decoder from it. It is "-" for the decoders
+// whose tags hidden lists. The others get the untaggedName where the tag has no name, so each still reads the field by
+// the name it had. The tag is parsed into its entries, as reflect reads it, and written back, so an entry spelled with
+// escapes ("\x2comitempty") is found by its value.
+func viewTag(field *reflect.StructField, decoders []viewDecoder, hidden []string) reflect.StructTag {
 	type entry struct{ key, value string }
 	var entries []entry
-	for rest := string(tag); ; {
+	for rest := string(field.Tag); ; {
 		rest = strings.TrimLeft(rest, " ")
 		colon := strings.IndexByte(rest, ':')
 		if colon <= 0 || colon+1 >= len(rest) || rest[colon+1] != '"' {
@@ -893,17 +1220,23 @@ func namedBodyTags(tag reflect.StructTag, name string) reflect.StructTag {
 		entries = append(entries, entry{key: rest[:colon], value: value})
 		rest = rest[colon+1+len(quoted):]
 	}
-	for _, key := range [...]string{tagJSON, tagForm, tagXML} {
+	for d := range decoders {
+		key := decoders[d].tag
 		i := slices.IndexFunc(entries, func(e entry) bool { return e.key == key })
 		if i < 0 {
-			entries = append(entries, entry{key: key, value: name})
-			continue
+			i = len(entries)
+			entries = append(entries, entry{key: key, value: fieldTag(field, key)})
 		}
-		if tagName, options, hasOptions := strings.Cut(entries[i].value, ","); tagName == "" {
-			entries[i].value = name
+		name, options, hasOptions := strings.Cut(entries[i].value, ",")
+		switch {
+		case slices.Contains(hidden, key):
+			entries[i].value = "-"
+		case name == "":
+			entries[i].value = untaggedName(field, key)
 			if hasOptions {
 				entries[i].value += "," + options
 			}
+		default:
 		}
 	}
 	parts := make([]string, len(entries))
@@ -921,8 +1254,7 @@ func (v *sourceView) copyFieldsInto(dst, src reflect.Value, sources fieldSources
 		if !ok || value.IsZero() {
 			continue
 		}
-		target, settable := settableField(dst, path)
-		if settable && target.IsZero() {
+		if target := allocatedField(dst, path); target.IsZero() {
 			target.Set(value)
 			sources[fieldPathKey(path)] = locationBody
 		}
@@ -1180,15 +1512,25 @@ func isHiddenBodyField(field *reflect.StructField) bool {
 	return field.Tag.Get(tagJSON) == "-" && !isBodyField(field)
 }
 
-// hiddenJSONTypes clears nested json:"-" fields (and unexported embeds tagged json:"-") after body decoding,
-// without rebuilding structs with reflect.StructOf. Types with their own custom body decoder are skipped so
-// derived fields they set themselves stay intact.
+type hiddenStructPlan struct {
+	hiddenFields []int // exported json:"-" fields to zero directly
+	hiddenEmbeds []int // unexported anonymous struct embeds tagged json:"-"
+	walkFields   []int // exported fields and promoted embeds to recurse into
+}
+
+// hiddenJSONTypes clears nested json:"-" fields (and unexported embeds tagged json:"-") after non-JSON body
+// decoding, without rebuilding structs with reflect.StructOf. Types with their own custom body decoder for the
+// decoded media type are skipped so derived fields they set themselves stay intact.
 type hiddenJSONTypes struct {
 	reaches map[reflect.Type]bool
+	plans   map[reflect.Type]hiddenStructPlan
 }
 
 func newHiddenJSONTypes(root reflect.Type) hiddenJSONTypes {
-	h := hiddenJSONTypes{reaches: map[reflect.Type]bool{}}
+	h := hiddenJSONTypes{
+		reaches: map[reflect.Type]bool{},
+		plans:   map[reflect.Type]hiddenStructPlan{},
+	}
 	seen := map[reflect.Type]bool{}
 	var prepare func(t reflect.Type)
 	prepare = func(t reflect.Type) {
@@ -1196,7 +1538,30 @@ func newHiddenJSONTypes(root reflect.Type) hiddenJSONTypes {
 			return
 		}
 		seen[t] = true
-		h.reach(t)
+		if h.reach(t) && t.Kind() == reflect.Struct {
+			var plan hiddenStructPlan
+			for i := range t.NumField() {
+				field := t.Field(i)
+				if !field.IsExported() {
+					if field.Anonymous && field.Type.Kind() == reflect.Struct {
+						if isHiddenBodyField(&field) {
+							plan.hiddenEmbeds = append(plan.hiddenEmbeds, i)
+						} else if promotedEmbed(&field) && h.reach(field.Type) {
+							plan.walkFields = append(plan.walkFields, i)
+						}
+					}
+					continue
+				}
+				if isHiddenBodyField(&field) {
+					plan.hiddenFields = append(plan.hiddenFields, i)
+					continue
+				}
+				if h.reach(field.Type) {
+					plan.walkFields = append(plan.walkFields, i)
+				}
+			}
+			h.plans[t] = plan
+		}
 		for _, child := range bodyTypeChildren(t) {
 			prepare(child)
 		}
@@ -1253,7 +1618,7 @@ func (h hiddenJSONTypes) reach(t reflect.Type) bool {
 }
 
 func (h hiddenJSONTypes) clearIn(v reflect.Value, mediaType string) {
-	if len(h.reaches) == 0 {
+	if len(h.reaches) == 0 || mediaType == fiber.MIMEApplicationJSON {
 		return
 	}
 	h.clearValue(v, mediaType, map[uintptr]bool{})
@@ -1284,27 +1649,17 @@ func (h hiddenJSONTypes) clearValue(v reflect.Value, mediaType string, visited m
 			v.SetMapIndex(iter.Key(), elem)
 		}
 	case reflect.Struct:
-		for i := range t.NumField() {
-			field := t.Field(i)
-			if !field.IsExported() {
-				if field.Anonymous && field.Type.Kind() == reflect.Struct {
-					if isHiddenBodyField(&field) {
-						zeroExportedFields(v.Field(i))
-					} else if promotedEmbed(&field) {
-						h.clearValue(v.Field(i), mediaType, visited)
-					}
-				}
-				continue
-			}
-			if isHiddenBodyField(&field) {
-				if fv := v.Field(i); fv.CanSet() {
-					fv.SetZero()
-				}
-				continue
-			}
+		plan := h.plans[t]
+		for _, i := range plan.hiddenFields {
 			if fv := v.Field(i); fv.CanSet() {
-				h.clearValue(fv, mediaType, visited)
+				fv.SetZero()
 			}
+		}
+		for _, i := range plan.hiddenEmbeds {
+			zeroExportedFields(v.Field(i))
+		}
+		for _, i := range plan.walkFields {
+			h.clearValue(v.Field(i), mediaType, visited)
 		}
 	default:
 	}
@@ -1532,38 +1887,40 @@ func fieldPathKey(path []int) string {
 }
 
 // copyInto copies the fields source set in view into dst. A value already set, by the body or an earlier source,
-// is kept; an embedded struct held by a nil pointer is allocated when one of its fields is set. The fields it sets
-// are recorded under source.
+// is kept, and so is a zero one that the path set; an embedded struct held by a nil pointer is allocated when one of
+// its fields is set. The fields it sets are recorded under source.
 func (v *sourceView) copyInto(dst, view reflect.Value, sources fieldSources, source string) {
 	for i, path := range v.paths {
 		value := view.Field(i)
 		if value.IsZero() {
 			continue
 		}
-		target, ok := settableField(dst, path)
-		if ok && target.IsZero() {
-			convertInto(target, value)
-			sources[fieldPathKey(path)] = source
+		target := allocatedField(dst, path)
+		if !target.IsZero() {
+			continue
 		}
+		key := fieldPathKey(path)
+		if _, set := sources[key]; set {
+			continue
+		}
+		convertInto(target, value)
+		sources[key] = source
 	}
 }
 
-// settableField returns the field at path in v, allocating the embedded structs held by nil pointers on the way;
-// false when it cannot be set, as through a nil pointer to an unexported struct.
-func settableField(v reflect.Value, path []int) (reflect.Value, bool) {
+// allocatedField returns the field at path in v, allocating the embedded structs held by nil pointers on the way. The
+// path is one of a view, which has none through a pointer to an unexported struct.
+func allocatedField(v reflect.Value, path []int) reflect.Value {
 	for depth, index := range path {
 		if depth > 0 && v.Kind() == reflect.Pointer {
 			if v.IsNil() {
-				if !v.CanSet() {
-					return reflect.Value{}, false
-				}
 				v.Set(reflect.New(v.Type().Elem()))
 			}
 			v = v.Elem()
 		}
 		v = v.Field(index)
 	}
-	return v, v.CanSet()
+	return v
 }
 
 // decodeStrictJSON decodes the JSON body of a strict typed route into out, rejecting a field out does not have and
@@ -1710,6 +2067,9 @@ func querySuffixesOf(t reflect.Type) querySuffixes {
 			return querySuffixNested
 		case reflect.Slice, reflect.Array:
 			t = t.Elem()
+			if derefType(t).Kind() == reflect.Struct {
+				return querySuffixNested // by index, also when the structs are texts such as time.Time
+			}
 		default:
 			return querySuffixNone
 		}
@@ -1748,8 +2108,8 @@ func bracketKey(key string) (string, bool) {
 	return string(out), open == 0
 }
 
-// requestBodyTag is the tag the binder read the body of c by, as its media type (Bind.DecoderMediaType) selects the
-// decoder: form for a form, xml for XML, json for JSON, and fallback, the tag the route documents, for anything else.
+// requestBodyTag is the tag the binder read the body of c by. The media type (Bind.DecoderMediaType) selects it: form
+// for a form, xml for XML, and so on. An unknown one gives fallback, the tag the route documents.
 func requestBodyTag(c fiber.Ctx, fallback string) string {
 	switch c.Bind().DecoderMediaType() {
 	case fiber.MIMEApplicationForm, fiber.MIMEMultipartForm:
@@ -1758,6 +2118,10 @@ func requestBodyTag(c fiber.Ctx, fallback string) string {
 		return tagXML
 	case fiber.MIMEApplicationJSON:
 		return tagJSON
+	case fiber.MIMEApplicationCBOR:
+		return tagCBOR
+	case fiber.MIMEApplicationMsgPack:
+		return tagMsgPack
 	default:
 		return fallback
 	}

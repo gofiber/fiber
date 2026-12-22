@@ -741,6 +741,8 @@ func (l ParamLocation) Normalize() ParamLocation {
 // Operation is what a route is documented with: the helpers of [Doc] build it and the middleware reads it
 // when it generates the specification. [OperationOf] returns the one a route carries.
 type Operation struct {
+	// typedBody is the request type of a typed route that binds a body.
+	typedBody reflect.Type
 	// Responses, RequestBody, Parameters and ParameterModels can hold the Go models a route is documented
 	// from, which need not be marshalable.
 	Responses   map[string]RouteResponse
@@ -842,6 +844,8 @@ type RouteParameter struct {
 	// schemaDefaulted marks a Schema AddParameter filled in because the caller gave none, so a schema
 	// derived from the route constraint keeps precedence over it while an explicit one replaces it.
 	schemaDefaulted bool
+	// fromModel marks a parameter a field of a parameter model declares, whose name a binder matches in any case.
+	fromModel bool
 }
 
 // RouteParameterModel declares parameters through a Go struct, expanded by the OpenAPI middleware.

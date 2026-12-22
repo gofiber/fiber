@@ -18,7 +18,7 @@ func (*XMLBinding) Name() string {
 
 // Bind parses the request body as XML and returns the result.
 func (b *XMLBinding) Bind(body []byte, out any) error {
-	if err := b.XMLDecoder(body, out); err != nil {
+	if err := decodeBody(b.XMLDecoder, body, out); err != nil {
 		return fmt.Errorf("failed to unmarshal xml: %w", err)
 	}
 

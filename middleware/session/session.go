@@ -49,6 +49,10 @@ type Session struct {
 	requestOver bool                    // the request is over for the session, which touches none any more; under reqMu
 }
 
+// CtxCopyOmits leaves a session stored as a Local out of a copy of the request (see fiber.CopyCtx): it goes back to
+// the pool as the request ends, and then holds the data of another client.
+func (*Session) CtxCopyOmits() bool { return true }
+
 type absExpirationKeyType int
 
 const (

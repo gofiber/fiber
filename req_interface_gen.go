@@ -244,19 +244,13 @@ type Req interface {
 	// Empty elements are ignored after trimming optional whitespace.
 	// When IP validation is enabled, any invalid IPs will be omitted.
 	extractIPsFromHeader(header string) []string
-	// clientIP is IP, and where the address came from. The clientip reader answers with
-	// it, so a middleware learns how the walk ended without repeating it.
-	clientIP() (string, clientip.Source)
-	// extractIPFromHeader returns the client IP from the given proxy header; see ipFromHeader.
-	extractIPFromHeader(header string) string
-	// ipFromHeader returns the client IP from the given proxy header, and where it came
-	// from. With IP validation, it walks the X-Forwarded-For chain from right to left past
-	// the trusted proxy IPs and returns the first other entry; an entry that is not an IP
-	// ends the walk, which falls back to the last trusted proxy it passed, or the peer.
-	// When IP validation is disabled, the raw header value is returned as-is.
-	ipFromHeader(header string) (string, clientip.Source)
-	// isTrustedProxyIP checks whether the given IP string matches any configured trusted proxy.
-	isTrustedProxyIP(ipStr string) bool
+	// clientAddress is IP together with where the address came from and how the peer is connected. The clientip reader
+	// answers with it, so a middleware learns how the walk ended without walking the header again.
+	clientAddress() clientip.Address
+	// headerAddress is clientAddress for a request whose peer is a trusted proxy: the client address named by header, the
+	// ProxyHeader. It joins the header's field lines in the order received and reads them as sent or, with
+	// EnableIPValidation, walks them.
+	headerAddress(header string) clientip.Address
 	// IPs returns a string slice of IP addresses specified in the X-Forwarded-For request header.
 	// When IP validation is enabled, only valid IPs are returned.
 	IPs() []string

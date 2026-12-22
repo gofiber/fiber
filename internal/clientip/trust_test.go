@@ -44,3 +44,29 @@ func Test_Trust(t *testing.T) {
 		})
 	}
 }
+
+// Test_Trust_Entry pins that a ProxyHeader entry is judged by the address it names, with an IPv4-mapped entry judged as
+// the IPv4 address it carries, and that an entry naming no address is never trusted, whatever the settings.
+func Test_Trust_Entry(t *testing.T) {
+	t.Parallel()
+	var proxies iprange.Set
+	proxies.Add(netip.MustParsePrefix("192.0.2.0/24"))
+	every := Trust{Proxies: &proxies, Loopback: true, Private: true, LinkLocal: true}
+	for _, tc := range []struct {
+		entry string
+		want  bool
+	}{
+		{entry: "192.0.2.9", want: true},
+		{entry: "::ffff:192.0.2.9", want: true},
+		{entry: "10.1.2.3", want: true},
+		{entry: "203.0.113.9", want: false},
+		{entry: "unknown", want: false},
+		{entry: "192.0.2.9:80", want: false},
+		{entry: "", want: false},
+	} {
+		t.Run(tc.entry, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, tc.want, every.trustsEntry(tc.entry))
+		})
+	}
+}

@@ -3531,3 +3531,89 @@ func Test_Session_Middleware_ReleasePanicLeavesTheLockFree(t *testing.T) {
 	got := apptest.Recv(t, keys, 2*time.Second, "the recovering middleware could not read the session: the lock of the middleware is held")
 	require.Equal(t, []any{"k"}, got, "the recovering middleware could not read the session: the release left the lock held")
 }
+
+// Test_Session_Middleware_CopyCtx pins that a Ctx built of a fiber.CtxCopy gets no session middleware: the one
+// of its request goes back to a pool when the request ends, and the next request's would be reached through it.
+func Test_Session_Middleware_CopyCtx(t *testing.T) {
+	t.Parallel()
+	handler, store := NewWithStore()
+	app := fiber.New()
+	app.Use(handler)
+	copies := make(chan *fiber.CtxCopy, 1)
+	type seen struct{ fromCtx, fromRequestCtx, fromStore bool }
+	during := make(chan seen, 1)
+	app.Get("/copy", func(c fiber.Ctx) error {
+		FromContext(c).Set("user", "alice")
+		k := fiber.CopyCtx(c)
+		cc, done := k.Ctx()
+		during <- seen{FromContext(cc) != nil, FromContext(cc.RequestCtx()) != nil, store.FromContext(cc) != nil}
+		done()
+		copies <- k
+		return c.SendStatus(fiber.StatusOK)
+	})
+	app.Get("/other", func(c fiber.Ctx) error {
+		FromContext(c).Set("user", "bob")
+		return c.SendStatus(fiber.StatusOK)
+	})
+	apptest.Expect(t, app, "/copy", fiber.StatusOK)
+	require.Equal(t, seen{}, <-during, "while the request runs")
+	k := apptest.Recv(t, copies, time.Second, "the handler made no copy")
+	t.Cleanup(k.Release)
+	apptest.Expect(t, app, "/other", fiber.StatusOK)
+
+	cc, done := k.Ctx()
+	defer done()
+	require.Nil(t, FromContext(cc))
+	require.Nil(t, FromContext(cc.RequestCtx()))
+	require.Nil(t, store.FromContext(cc))
+	derived, cancel := context.WithCancel(cc)
+	defer cancel()
+	require.Nil(t, FromContext(derived))
+	// The store loads the session the copy's request names, as for a request the middleware did not serve.
+	sess, err := store.Get(cc)
+	require.NoError(t, err)
+	sess.Release()
+}
+
+// Test_Store_Get_CopyCtx pins that Store.Get on a Ctx built of a fiber.CtxCopy does not read the IDs its request
+// cached: they go back to a pool when the request ends, and would name the next request's session.
+func Test_Store_Get_CopyCtx(t *testing.T) {
+	t.Parallel()
+	store := NewStore()
+	app := fiber.New()
+	copies := make(chan *fiber.CtxCopy, 1)
+	app.Get("/:user", func(c fiber.Ctx) error {
+		sess, err := store.Get(c)
+		if err != nil {
+			return err
+		}
+		defer sess.Release()
+		sess.Set("user", c.Params("user"))
+		if err := sess.Save(); err != nil {
+			return err
+		}
+		c.Locals("session", sess)
+		if c.Params("user") == "alice" {
+			copies <- fiber.CopyCtx(c)
+		}
+		return c.SendStatus(fiber.StatusOK)
+	})
+	apptest.Expect(t, app, "/alice", fiber.StatusOK)
+	k := apptest.Recv(t, copies, time.Second, "the handler made no copy")
+	t.Cleanup(k.Release)
+	apptest.Expect(t, app, "/bob", fiber.StatusOK)
+
+	cc, done := k.Ctx()
+	defer done()
+	require.Nil(t, cc.Locals("session"), "released by now, and maybe the session of bob")
+	sess, err := store.Get(cc)
+	require.NoError(t, err)
+	defer sess.Release()
+	require.Nil(t, sess.Get("user"), "the copy names no session, so it gets a new one")
+	sess.Set("user", "carol")
+	require.NoError(t, sess.Save())
+	again, err := store.Get(cc)
+	require.NoError(t, err)
+	defer again.Release()
+	require.Equal(t, "carol", again.Get("user"), "the copy finds the session it saved")
+}

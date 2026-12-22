@@ -339,13 +339,24 @@ The model provides:
   finds under one name, any but a cookie's in any case, only the one it fills is
   documented: a struct's own field, the first of them, before one an embedded
   struct promotes, and none when two of its embedded structs promote the name,
-  at any depth. A field is required when a `validate` rule or its tag's
+  at any depth. Except for cookies, `Bind` also reads an embedded struct under
+  its type's name or the name in its tag, so `struct{ Page }` hides a `page`
+  field inside `Page`. An embedded pointer that leads back to its own struct is
+  read only under that name. The fields of an embedded pointer to an unexported
+  struct (`struct{ *page }`) are left out, since `Bind` cannot allocate that
+  struct and ignores them. A field is required when a `validate` rule or its tag's
   `required` option (`query:"page,required"`) makes `Bind` reject a request
   without it. A `Parameter` of the same name overrides the model. `Params`
-  panics on a model that is not a struct and on the `querystring` location.
-- Media types: `DefaultConsumes` and `DefaultProduces` unless given. Form media
-  types read `form` tags and XML ones `xml` tags; a struct used for several gets
-  a component for each (`_form`, `_xml`).
+  panics on a model that is not a struct and on the `querystring` location. See
+  [Parameters and forms](#parameters-and-forms) for nested fields and the types a
+  parameter can hold.
+- Media types: `DefaultConsumes` and `DefaultProduces` unless given. Fields have
+  the names the format's decoder reads. Forms use `form` tags, XML uses `xml`
+  tags, and CBOR uses `cbor` tags, then `json` ones. MessagePack reads only
+  `msgpack` tags, so a field without one keeps its Go name. A struct used for
+  several formats gets a component for each, with the suffix `_form`, `_xml`,
+  `_cbor` or `_msgpack`; one a parameter refers to gets `_query`, `_header`,
+  `_cookie` or `_uri`. A CBOR body without `cbor` tags shares the JSON component.
 - Nullability: pointer fields are nullable, spelled for the document's
   version, and so are the pointer elements of a list or map, such as the items
   of a `[]*string`. Slice and map fields are not, though a nil one marshals as
@@ -681,6 +692,21 @@ body when only `form` or `xml` tags bind it (a field tagged
   not parse, or a malformed body or key. That includes a route that binds only
   plain strings from the path, which answers the `400` only when
   `binder.SetParserDecoder` makes the decoder stricter.
+- A field tagged for several sources, such as `uri:"id" json:"id"` in a struct
+  that several routes share, takes the path's value on a route that has the
+  parameter, whatever the value: a `0` too, and the empty value of an optional
+  parameter the request leaves out. The body, the query, a header or a cookie
+  cannot replace it, so the handler gets the value a middleware checked with
+  `c.Params`. On a route without the parameter, the first of the body, the query,
+  the headers and the cookies that gives a value other than zero fills the field.
+  When two fields name one parameter, the path fills the first, as `c.Bind` does,
+  and the other one is a field of the body.
+- Shared Go names: two embedded structs can each declare a field of the same Go
+  name under different tags, such as `query:"page_by"` and `query:"sort_by"`.
+  Both are filled.
+- Shared body names: fields of one struct that share a name in a format follow
+  that format's decoder. A form fills the first of them, JSON the only one named
+  by a tag or else none, and XML refuses the body when JSON reads the fields.
 - Response: JSON with the status from `WithStatus` (`200` by default, or one the
   response picks; see [Statuses](#statuses)), or a media type `WithProduces`
   negotiates (see below). An `Empty` response type answers with no body (`204`
@@ -884,6 +910,11 @@ reference changes too. Which fields are parameter-only depends on the body's
 media type: a field tagged `json:"value" query:"v"` is in a JSON body but a
 parameter for a form or XML body.
 
+A request body also leaves out the fields of an embedded pointer to an unexported
+struct. No decoder can allocate that struct, so a typed route never fills them
+either. A response still has them. To bind them, embed the struct by value or
+export its type.
+
 ### Typed event streams
 
 `openapi.TypedSSE` registers a `GET` route that streams Server-Sent Events with
@@ -985,12 +1016,13 @@ written as JSON only.
 When the `StructValidator` rejects the request of a [typed route](#typed-routes),
 the route returns an `*openapi.ValidationError` and the handler lists the failed
 fields, each named as the client sends it: its body path by its `json` tags (or
-`form` or `xml` ones for such a body), or the parameter's name, with `in` saying
-where it is read from. A field several sources bind is named after the one that
-supplied its value, so a field tagged
-`json:"email" query:"e" header:"X-Email"` that only the header set is reported
-as `X-Email` in `header`; a field no source set is named by its first parameter
-tag:
+the tags of the body's format), or the parameter's name, with `in` saying where
+it is read from. A field nested in a parameter is named as the binder reads it:
+`filter[min_price]` in the query, `filter.min_price` in a header or a cookie. A
+field several sources bind is named after the one that supplied its value, so a
+field tagged `json:"email" query:"e" header:"X-Email"` that only the header set
+is reported as `X-Email` in `header`; a field no source set is named by its first
+parameter tag:
 
 ```json
 {
@@ -1609,7 +1641,9 @@ on a prefix that covers its path, documents itself:
 - A header parameter's name matches in any case, as HTTP compares header names:
   `X-Tenant` and `x-tenant` are one parameter of an operation, under the
   spelling of the declaration that wins, also among `Defaults` entries. Query,
-  path and cookie parameter names match as written.
+  path and cookie parameter names match as written. The binder matches a path
+  parameter in any case, so one from a model or a typed route does too:
+  `uri:"ID"` describes the `id` of `/users/:id`.
 - A `querystring` parameter (3.2) must be its operation's only `querystring`
   parameter, and no `query` parameter can share the operation; path, header and
   cookie parameters can. In 3.2 the last `querystring` parameter declared is
@@ -1859,6 +1893,54 @@ A slice or map field is documented as non-null, but `encoding/json` writes a nil
 one as `null`: tag it `omitempty` or keep it non-nil (`Items: []Item{}`), and use
 a pointer field for a value meant to be `null`.
 
+#### Parameters and forms
+
+Fiber's binder reads parameters and form bodies, and it treats some types
+differently from `encoding/json`:
+
+| Go type | OpenAPI type |
+|:--------|:-------------|
+| implements `encoding.TextUnmarshaler`, also with a pointer receiver | `string` |
+| implements only `json.Marshaler` or `encoding.TextMarshaler` | the schema of its kind, as the binder calls neither |
+| `[]byte` | `array` of `integer`, one number per byte |
+| `any`, `func`, `chan`, `uintptr`, complex numbers, `**T`, arrays, lists of lists, maps with a non-string key, and maps whose values do not fit one parameter, such as structs | left out, as the binder never fills them |
+
+A type from the last row is documented when it has a
+[schema of its own](#types-that-describe-themselves), since a converter set with
+`binder.SetParserDecoder` may read it.
+
+No request can name a field whose tag holds a `.`, or in the query and in forms a
+`[` or `]`, so such a field is left out. A `*multipart.FileHeader` is documented
+only in a form.
+
+How a nested struct or a map is documented depends on where it is sent:
+
+- In the query it is one parameter with `style: deepObject`. A `Filter` field
+  tagged `query:"filter"` documents `filter[min]=1&filter[max]=2`. The names
+  inside come from the `query` tags, in a component such as `Filter_query`.
+- In a form body it is one property, and the media type's `encoding` gives it the
+  same style. An `Encoding` the route sets for the property wins.
+- In a header or a cookie each field of the struct is a parameter with a dotted
+  name (`X-Filter.Min`), since no OpenAPI style describes such an object. A map or
+  a list of structs has no fixed names there and is left out, and so is a struct
+  when neither it nor a field in it has a tag for that location.
+
+A list of structs is documented as an array. The binder reads it by index
+(`items[0][name]=a`), which no OpenAPI style can express. The same goes for a
+`[]time.Time`, whose first item is `times[0]`.
+
+The document also shows two options of a binder tag. `required`, as in
+`form:"name,required"`, makes the field required. `default:`, as in
+`query:"page,default:1"` or `default:a|b` for a list, sets the schema's `default`
+and satisfies a `validate:"required"`, unless it is a zero value such as `0` or
+`false`, which the validator refuses. An `openapi:"default:value"` directive
+replaces the documented default.
+
+A typed route binds each field on its own, so it fills some fields that `Bind`
+does not, such as the `page` of an embedded `Page`. When its form body differs
+from the struct's own component for that reason, it gets a component with a
+`_typed` suffix.
+
 ### Struct field tags
 
 - `json:"name"` sets the property name; `json:"-"` skips the field
@@ -1883,10 +1965,9 @@ a pointer field for a value meant to be `null`.
   the deeper fields of its name (the name its tag gives it in a body, and for the
   parameter binders the parameter's name, its tag name, else its Go name, in any
   case, but a cookie's tag name as written), which the decoders and binders then
-  never fill, so none of them is documented in its place; a field tagged `-` for
-  a binder shadows nothing there, as the binder does not see it, and a field of
-  a type the binders do not decode, such as a `func`, is still taken to shadow
-  the deeper fields of its name
+  never fill, so none of them is documented in its place. A binder does not see a
+  field tagged `-` for it, or one of a type it does not decode, such as a `func`,
+  so there such a field shadows nothing
 - `validate:"..."` turns the rules a `StructValidator` enforces into
   constraints; see [Validate rules](#validate-rules)
 
@@ -1926,7 +2007,8 @@ between `keys` and `endkeys` are skipped, and after `omitempty` the rules an
 empty value would break are left out: `min`, `gte`, `gt`, `len`, `oneof`, `eq`,
 `port`, `startswith`, `endswith`, `contains` and every `pattern` rule but
 `ascii`. On a pointer field `omitempty` leaves every rule in, as the validator
-skips only a nil pointer. A `[]byte` gets base64 character counts, a number
+skips only a nil pointer. A `[]byte` gets base64 character counts (item counts in
+a parameter or a form, where it is a list of numbers), a number
 quoted with `json:",string"` gets no bounds, and a rule the schema cannot
 express is ignored. Neither of those two gets an `enum` from `oneof`, `eq` or
 `ne`, since the validator compares the bytes or the number and not its JSON

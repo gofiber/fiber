@@ -867,6 +867,8 @@ func Test_Ctx_Attachment_SanitizesFilenameControls(t *testing.T) {
 		{"empty after sanitize", "\r\n\t\x00", `attachment; filename="download"`},
 		{"controls stripped in middle", "file\rname\n\t\x00.bin", `attachment; filename="filename.bin"`},
 		{"dot fallback", ".", `attachment; filename="download"`},
+		{"root fallback", "/", `attachment; filename="download"`},
+		{"slashes fallback", "//", `attachment; filename="download"`},
 	}
 
 	// Download writes the header through the same sanitizer.
@@ -3604,15 +3606,15 @@ func Test_Ctx_IP_ProxyHeader_NoTrustedProxies(t *testing.T) {
 
 	// With no proxy address to skip, the walk returns the rightmost entry.
 	c.Request().Header.Set(HeaderXForwardedFor, "invalid, 203.0.113.50, 10.0.0.1")
-	require.Equal(t, "10.0.0.1", c.extractIPFromHeader(HeaderXForwardedFor))
+	require.Equal(t, "10.0.0.1", c.headerAddress(HeaderXForwardedFor).IP)
 
 	// It trims HTAB as OWS too (RFC 9110 Section 5.6.3)
 	c.Request().Header.Set(HeaderXForwardedFor, "invalid,\t203.0.113.50\t,\t10.0.0.1\t")
-	require.Equal(t, "10.0.0.1", c.extractIPFromHeader(HeaderXForwardedFor))
+	require.Equal(t, "10.0.0.1", c.headerAddress(HeaderXForwardedFor).IP)
 
 	// An entry there that is not an IP address ends the walk, so nothing left of it is read.
 	c.Request().Header.Set(HeaderXForwardedFor, "203.0.113.50, invalid")
-	require.Equal(t, "0.0.0.0", c.extractIPFromHeader(HeaderXForwardedFor))
+	require.Equal(t, "0.0.0.0", c.headerAddress(HeaderXForwardedFor).IP)
 }
 
 // wireRequestCtx returns a fasthttp context for the request raw, read off the wire as a server does, so that its raw
@@ -3730,16 +3732,18 @@ func Test_Ctx_IP_ProxyHeader_InvalidIPs(t *testing.T) {
 	c := apptest.CtxFor(t, app, fastCtx)
 
 	c.Request().Header.Set(HeaderXForwardedFor, "invalid")
-	require.Equal(t, "0.0.0.0", c.extractIPFromHeader(HeaderXForwardedFor))
-	require.False(t, c.isTrustedProxyIP("invalid"))
+	require.Equal(t, "0.0.0.0", c.headerAddress(HeaderXForwardedFor).IP)
 }
 
+// Test_Ctx_IP_TrustedProxyIPv6Range pins that the walk skips the ProxyHeader entries inside an IPv6 range listed in
+// Proxies, and only those.
 func Test_Ctx_IP_TrustedProxyIPv6Range(t *testing.T) {
 	t.Parallel()
-	c := apptest.Ctx(t, New(Config{TrustProxyConfig: TrustProxyConfig{Proxies: []string{"2001:db8::/32"}}}))
-
-	require.True(t, c.isTrustedProxyIP("2001:db8::1"))
-	require.False(t, c.isTrustedProxyIP("2001:db9::1"))
+	c := apptest.Ctx(t, New(Config{EnableIPValidation: true, TrustProxyConfig: TrustProxyConfig{Proxies: []string{"2001:db8::/32"}}}))
+	c.Request().Header.Set(HeaderXForwardedFor, "203.0.113.9, 2001:db8::1")
+	require.Equal(t, "203.0.113.9", c.headerAddress(HeaderXForwardedFor).IP)
+	c.Request().Header.Set(HeaderXForwardedFor, "203.0.113.9, 2001:db9::1")
+	require.Equal(t, "2001:db9::1", c.headerAddress(HeaderXForwardedFor).IP)
 }
 
 func Test_Ctx_ProxyTrust_UnixRemoteAddr(t *testing.T) {
@@ -3986,7 +3990,7 @@ func Test_Ctx_ForwardedIPScanning(t *testing.T) {
 						wantIP = tc.firstUntrustedIP
 					}
 					require.Equal(t, wantIPs, c.IPs())
-					require.Equal(t, wantIP, c.extractIPFromHeader(HeaderXForwardedFor))
+					require.Equal(t, wantIP, c.headerAddress(HeaderXForwardedFor).IP)
 				})
 			}
 		})
@@ -7826,6 +7830,151 @@ func Test_SendFile_CompressVaries(t *testing.T) {
 	}
 }
 
+// sendFileTestDecoded returns what app sends for target to a client that accepts encoding, and requires it to be encoded.
+func sendFileTestDecoded(t *testing.T, app *App, target, encoding string) string {
+	t.Helper()
+
+	req := apptest.Req(MethodGet, target, apptest.WithHeader(HeaderAcceptEncoding, encoding))
+	resp := apptest.Do(t, app, req, TestConfig{Timeout: 10 * time.Second, FailOnTimeout: true})
+	require.Equal(t, StatusOK, resp.StatusCode)
+	require.Equal(t, encoding, resp.Header.Get(HeaderContentEncoding))
+	decode := map[string]func(dst, src []byte) ([]byte, error){
+		"br": fasthttp.AppendUnbrotliBytes, "gzip": fasthttp.AppendGunzipBytes, "zstd": fasthttp.AppendUnzstdBytes,
+	}
+	body, err := decode[encoding](nil, apptest.BodyBytes(t, resp))
+	require.NoError(t, err)
+	return string(body)
+}
+
+// sendFileTestNames returns the names of the files in dir.
+func sendFileTestNames(t *testing.T, dir string) []string {
+	t.Helper()
+
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		names = append(names, entry.Name())
+	}
+	return names
+}
+
+// Test_SendFile_CompressLeavesDirectoryAlone sends a file in each encoding, again once the file server opens it anew,
+// and once more after it changed. The compressed copy is no file next to it: there a handler that sends a file by its
+// name, or a file server for the directory, would send the copy to a client that may not have the file.
+func Test_SendFile_CompressLeavesDirectoryAlone(t *testing.T) {
+	t.Parallel()
+	first, second := strings.Repeat("first  version\n", 1000), strings.Repeat("second version\n", 1000)
+
+	for _, tc := range []struct {
+		suffixes map[string]string
+		name     string
+	}{
+		{name: "default suffixes"},
+		{name: "suffixes of the app", suffixes: map[string]string{"gzip": ".gz", "br": ".br", "zstd": ".zst"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			file := filepath.Join(dir, "report.csv")
+			app := New(Config{CompressedFileSuffixes: tc.suffixes})
+			app.Get("/", func(c Ctx) error { return c.SendFile(file, SendFile{Compress: true, CacheDuration: -1}) })
+
+			for _, content := range []string{first, second} {
+				require.NoError(t, os.WriteFile(file, []byte(content), 0o600))
+				for _, encoding := range []string{"zstd", "gzip", "br", "zstd", "gzip", "br"} {
+					require.Equal(t, content, sendFileTestDecoded(t, app, "/", encoding), encoding)
+				}
+			}
+			require.Equal(t, []string{"report.csv"}, sendFileTestNames(t, dir))
+		})
+	}
+}
+
+// Test_SendFile_CompressedCopyInDirectory covers a file under a name that former versions gave to a compressed copy. It
+// is not sent for the file it is named after, and a name that a client can choose does not reach it.
+func Test_SendFile_CompressedCopyInDirectory(t *testing.T) {
+	t.Parallel()
+	page := strings.Repeat("<p>compressible</p>\n", 1000)
+	dir := t.TempDir()
+	older := time.Now().Add(-time.Hour) // a copy older than its original counted as stale
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "page.html"), []byte(page), 0o600))
+	require.NoError(t, os.Chtimes(filepath.Join(dir, "page.html"), older, older))
+	copies := map[string][]byte{
+		".gz": fasthttp.AppendGzipBytes(nil, []byte("planted")), ".br": fasthttp.AppendBrotliBytes(nil, []byte("planted")),
+		".zst": fasthttp.AppendZstdBytes(nil, []byte("planted")),
+	}
+	for extension, content := range copies {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "page.html.fiber"+extension), content, 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "page.html.fasthttp"+extension), content, 0o600))
+	}
+
+	for _, compressed := range []bool{true, false} {
+		for name, config := range map[string]SendFile{"disk": {}, "fs.FS": {FS: os.DirFS(dir)}} {
+			t.Run(fmt.Sprintf("%s compressed=%t", name, compressed), func(t *testing.T) {
+				t.Parallel()
+				config.Compress, config.CacheDuration = compressed, -1
+				app := New()
+				app.Get("/*", func(c Ctx) error {
+					if config.FS != nil {
+						return c.SendFile(c.Params("*"), config)
+					}
+					return c.SendFile(dir+"/"+c.Params("*"), config)
+				})
+
+				if compressed {
+					for _, encoding := range []string{"gzip", "br", "zstd"} {
+						require.Equal(t, page, sendFileTestDecoded(t, app, "/page.html", encoding), encoding)
+					}
+				}
+				for extension := range copies {
+					apptest.Expect(t, app, "/page.html.fiber"+extension, StatusNotFound)
+					apptest.Expect(t, app, "/page.html.fasthttp"+extension, StatusNotFound)
+					apptest.Expect(t, app, "/page.html.fiber"+extension+"/", StatusNotFound)
+				}
+				apptest.Expect(t, app, "/page.html", StatusOK)
+			})
+		}
+	}
+}
+
+// Test_SendFile_Precompressed pins that a copy the app made itself, under a suffix it configured, is sent in place of
+// the file, for a HEAD as for a GET, and that one older than the file is neither sent nor replaced.
+func Test_SendFile_Precompressed(t *testing.T) {
+	t.Parallel()
+	page := strings.Repeat("<p>compressible</p>\n", 1000)
+	ready := fasthttp.AppendGzipBytes(nil, []byte("ready"))
+	dir, now := t.TempDir(), time.Now()
+	require.NoError(t, os.Mkdir(filepath.Join(dir, "docs"), 0o750))
+	for name, age := range map[string]time.Duration{"fresh.js": 0, "stale.js": time.Hour, "docs/index.html": 0} {
+		file := filepath.Join(dir, filepath.FromSlash(name))
+		require.NoError(t, os.WriteFile(file, []byte(page), 0o600))
+		require.NoError(t, os.Chtimes(file, now.Add(-time.Minute), now.Add(-time.Minute)))
+		require.NoError(t, os.WriteFile(file+".gz", ready, 0o600))
+		require.NoError(t, os.Chtimes(file+".gz", now.Add(-age), now.Add(-age)))
+	}
+	app := New(Config{CompressedFileSuffixes: map[string]string{"gzip": ".gz"}})
+	app.Get("/*", func(c Ctx) error {
+		return c.SendFile(dir+"/"+c.Params("*"), SendFile{Compress: true, CacheDuration: -1})
+	})
+
+	for target, want := range map[string]string{"/fresh.js": "ready", "/docs/": "ready", "/stale.js": page} {
+		require.Equal(t, want, sendFileTestDecoded(t, app, target, "gzip"), target)
+		var lengths []string
+		for _, method := range []string{MethodGet, MethodHead} {
+			req := apptest.Req(method, target, apptest.WithHeader(HeaderAcceptEncoding, "gzip"))
+			resp := apptest.Expect(t, app, req, StatusOK)
+			require.Equal(t, "gzip", resp.Header.Get(HeaderContentEncoding), target)
+			lengths = append(lengths, resp.Header.Get(HeaderContentLength))
+		}
+		require.Equal(t, lengths[0], lengths[1], target)
+	}
+	require.ElementsMatch(t, []string{"docs", "fresh.js", "fresh.js.gz", "stale.js", "stale.js.gz"}, sendFileTestNames(t, dir))
+	stale, err := os.ReadFile(filepath.Join(dir, "stale.js.gz"))
+	require.NoError(t, err)
+	require.Equal(t, ready, stale)
+}
+
 func Test_SendFile_NotModifiedKeepsHeaders(t *testing.T) {
 	t.Parallel()
 	const private = "private, no-store"
@@ -9644,6 +9793,17 @@ func Test_Ctx_Attachment_Charset(t *testing.T) {
 
 	c.Attachment("image.png")
 	require.Equal(t, "image/png", string(c.Response().Header.Peek(HeaderContentType)))
+}
+
+// A filename without an extension names no type, so the one set before is kept.
+func Test_Ctx_Attachment_NoExtensionKeepsType(t *testing.T) {
+	t.Parallel()
+	c := apptest.Ctx(t, New())
+
+	c.Type("pdf")
+	c.Attachment("report")
+	require.Equal(t, "application/pdf", string(c.Response().Header.Peek(HeaderContentType)))
+	require.Equal(t, `attachment; filename="report"`, string(c.Response().Header.Peek(HeaderContentDisposition)))
 }
 
 // Is and Accepts compare the type itself, so they match an extension only while

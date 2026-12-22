@@ -108,8 +108,9 @@ func Test_ConstraintExecute(t *testing.T) {
 			name:    "float",
 			handler: floatConstraintType{},
 			// Values within the float64 range but outside float32 must be accepted.
-			valid:   []string{"3.14", "1e308", "3.5e38", "-1.7976931348623157e308"},
-			invalid: []string{"abc"},
+			valid: []string{"3.14", "1e308", "3.5e38", "-1.7976931348623157e308", "-1001.01e8", ".5", "5."},
+			// strconv.ParseFloat also reads nan, inf, hex floats and underscores, which are not decimal numbers.
+			invalid: []string{"abc", "NaN", "nan", "Inf", "+inf", "-Infinity", "0x1p3", "1_000", ""},
 		},
 		{
 			name:    "alpha",

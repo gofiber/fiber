@@ -53,7 +53,7 @@ The binding sources have the following precedence:
 The request body is only included as a binding source when the request has both a non-empty body **and** a non-empty `Content-Type` header. Without a `Content-Type` the body is not read, so a streamed body stays available to [`BodyStream`](./ctx.md#bodystream).
 :::
 
-Each source fills only the top-level fields of `out` that are still at their zero value, so the first source in the order that provides a non-zero value for a field wins. A non-zero value you set on `out` before the call is never overwritten. A zero one counts as unset, so a source can fill it, and a zero value from an earlier source (`0`, `""`, `false`) does not stop a later source from filling the field. A nested struct, slice or map that an earlier source set, even partly, is kept as a whole, so a later source cannot fill its remaining zero fields. Fields promoted from an embedded struct, or from an embedded pointer to an exported struct type, merge one by one like the fields of `out` itself, also into the struct such a pointer points to when you set it before the call, so don't point it at a value shared between requests. An embedded struct that a built-in bind tag names, such as `json:"meta"`, counts as a nested struct. A configured [`StructValidator`](#validation) runs once, on the merged struct.
+Each source fills only the top-level fields of `out` that are still at their zero value, so the first source in the order that provides a non-zero value for a field wins. A non-zero value you set on `out` before the call is never overwritten. A zero one counts as unset, so a source can fill it, and a zero value from an earlier source (`0`, `""`, `false`) does not stop a later source from filling the field. A nested struct, slice or map that an earlier source set, even partly, is kept as a whole, so a later source cannot fill its remaining zero fields; [`MergeNested`](#mergenested) makes nested structs merge field by field instead. Fields promoted from an embedded struct, or from an embedded pointer to an exported struct type, merge one by one like the fields of `out` itself, also into the struct such a pointer points to when you set it before the call, so don't point it at a value shared between requests. An embedded struct that a built-in bind tag names, such as `json:"meta"`, counts as a nested struct. A configured [`StructValidator`](#validation) runs once, on the merged struct.
 
 `out` must be a non-nil pointer to a struct. Anything else, such as a map, returns `fiber.ErrUnprocessableEntity`. If a source fails to bind, `All` stops and returns that error without trying the remaining sources.
 
@@ -138,6 +138,8 @@ Use tags that match the content type. For example, to parse a JSON body with an 
 The decoder is chosen from the `Content-Type` header. The media type is matched case-insensitively and its parameters, such as `charset`, are ignored. A structured syntax suffix selects the matching format, so `application/vnd.api+json` binds as JSON, `application/problem+xml` as XML and `application/foo+cbor` as CBOR. Where a subtype has several, the one after the last `+` counts ([RFC 6838, Section 4.2](https://www.rfc-editor.org/rfc/rfc6838#section-4.2)): `application/did+ld+json` binds as JSON. MsgPack matches only `application/vnd.msgpack`, not a `+msgpack` suffix. [Custom binders](#mimetypes-and-body) are consulted first. If no decoder matches, or the header is empty, `Body` returns `fiber.ErrUnprocessableEntity` (422). MsgPack and CBOR bodies also need a decoder in the app config, see [MsgPack](#msgpack) and [CBOR](#cbor).
 
 The JSON, XML, MsgPack and CBOR decoders are given what [`c.Body()`](./ctx.md#body) returns, with the request's `Content-Encoding` undone. A body that cannot be read that way fails the bind with the status `c.Body()` answers it with, whichever method decodes it (`Body`, `JSON`, `XML`, `MsgPack`, `CBOR` or `All`): `fiber.ErrUnsupportedMediaType` (415) for a coding other than `gzip` (or `x-gzip`), `deflate`, `br` (or `brotli`), `zstd` and `identity`, or for more than five codings, `fiber.ErrNotImplemented` (501) for `compress` or `x-compress`, both with an `Accept-Encoding` response header that names the codings accepted ([RFC 9110 §12.5.3](https://www.rfc-editor.org/rfc/rfc9110#section-12.5.3)), and `fiber.ErrRequestEntityTooLarge` (413) for a body that is larger than [`BodyLimit`](./fiber.md#bodylimit), streamed or once decompressed. These are returned as they are in both error-handling modes, and [`WithAutoHandling`](#withautohandling) sets their status instead of `400`. A body that is not in the coding it names is a parse failure like any other. A [custom context](./app.md#newwithcustomctx) is read through its own `Body` method, which it may replace, and the decoder is given whatever that method returns, so these errors are not returned for it, except by `All` as said below. One that keeps the `Body` of `DefaultCtx` gets the text of the error in the body's place, which the decoder reads as the payload, and that method sets the status on the response, with `Accept-Encoding` for `415` and `501`; `WithAutoHandling` replaces that status with `400` when the decoder fails. `All` reads a streamed body itself before it calls `Body`, so for a custom context too it fails with `fiber.ErrRequestEntityTooLarge` (413), in both error-handling modes, when a streamed body past `BodyLimit` is one the JSON, XML, MsgPack or CBOR decoder would read.
+
+An XML, MsgPack or CBOR decoder that panics on a body fails the bind, as one that returns an error does. The client picks the decoder with its `Content-Type`, so a decoder's bug would otherwise be open to it on every route that binds a body. A panic while decoding JSON is not recovered: `encoding/json` returns an error for a body it cannot decode, so the panic comes from a method of your own, such as an `UnmarshalJSON`, and goes on to the [Recover](../middleware/recover.md) middleware if you use it.
 
 ```go title="Signature"
 func (b *Bind) Body(out any) error
@@ -440,6 +442,8 @@ Binds the request MsgPack body to a struct.
 Use the struct tag that matches the content type. For example, to parse a MsgPack body with an `Email` field, declare `msgpack:"email"`.
 
 > Fiber does not bundle a MsgPack implementation. Set `MsgPackDecoder` in the app config to the `Unmarshal` function of the library you picked; until then, binding fails with `binder.ErrMsgPackNotConfigured`. Libraries such as [shamaton-msgpack](https://github.com/shamaton/msgpack) read `msgpack` struct tags. If you use another library, you may need to update the struct tags accordingly.
+
+A body that is cut short, declares more data than it holds, or nests its arrays and maps more than 10,000 deep fails the bind before the decoder gets it. See the [MsgPack guide](../guide/advance-format.md#msgpack).
 
 ```go title="Signature"
 func (b *Bind) MsgPack(out any) error
@@ -1143,6 +1147,58 @@ func (b *Bind) ValidationSkipped() bool
 skipped := c.Bind().ValidationSkipped()
 c.Bind().SkipValidation(true)
 defer c.Bind().SkipValidation(skipped)
+```
+
+### MergeNested
+
+By default, [`All`](#all) keeps a nested struct that an earlier source set, even partly, as a whole. `MergeNested(true)` makes it merge nested structs field by field, like the fields of `out` itself: the first source that provides a non-zero value for a nested field wins, and a later source fills the nested fields that are still zero.
+Like the other options, the setting applies to every later `All` of the request until you call `MergeNested` again. It changes nothing for the other bind methods.
+
+```go title="Signature"
+func (b *Bind) MergeNested(merge bool) *Bind
+```
+
+```go title="Example"
+type Address struct {
+    City string `json:"city" query:"city"`
+    Zip  string `json:"zip" query:"zip"`
+}
+
+type User struct {
+    Name    string  `json:"name"`
+    Address Address `json:"address" query:"address"`
+}
+
+app.Post("/users", func(c fiber.Ctx) error {
+    user := new(User)
+    if err := c.Bind().MergeNested(true).All(user); err != nil {
+        return err
+    }
+    return c.JSON(user)
+})
+```
+
+```bash
+curl -X POST "http://localhost:3000/users?address.zip=10001&address.city=Boston" \
+  -H "Content-Type: application/json" -d '{"name":"Alice","address":{"city":"New York"}}'
+# {"name":"Alice","address":{"city":"New York","zip":"10001"}}
+# Without MergeNested: {"name":"Alice","address":{"city":"New York","zip":""}}
+```
+
+The merge follows struct fields and pointers to structs, at any depth, including an embedded struct that a bind tag names. A slice, a map and an array are still kept as a whole, elements that are structs included, and so are a type with only unexported fields, such as `time.Time`, and a type that implements `encoding.TextUnmarshaler`, which the sources decode from one value: a body `"start":"09:00:00"` is not filled up from a query `?start=10:30:15`.
+
+:::caution
+Every other nested struct with exported fields is merged, also one whose fields only make sense together. With a field of type `sql.NullString`, a body `{"note":{"String":"","Valid":true}}` and a query `?note.String=x` give `{String: "x", Valid: true}`, a value neither source sent. Leave `MergeNested` off for such a struct, or bind it on its own.
+
+A pointer to a struct that is already set is filled in place, whether you set it on `out` before the call or an earlier source did. Don't point it at a value shared between requests, and don't let a custom binder, a converter or an `UnmarshalJSON` method do so, for example at an entry of a cache: a later source would write its values into that entry. A pointer back to a struct that is being merged, such as one to `out`, is not followed.
+:::
+
+### MergesNested
+
+`MergesNested` reports the setting `MergeNested` made, so code that changes it for its own binds, such as a middleware, can put back what it found.
+
+```go title="Signature"
+func (b *Bind) MergesNested() bool
 ```
 
 ## Reading the body yourself

@@ -2360,6 +2360,27 @@ func Test_Bind_All_EmbeddedAndNestedStructs(t *testing.T) {
 		require.Same(t, common, req.Common)
 		require.Equal(t, Common{Lang: "de", Page: 1}, *common)
 	})
+
+	t.Run("embedded pointer to the first field of out", func(t *testing.T) {
+		t.Parallel()
+		type Fields struct{ X, Y string }
+		type Req struct { //nolint:govet // fieldalignment: Storage must come first to share the address of Req; betteralign:ignore
+			Storage Fields `json:"-" query:"-"`
+			*Fields
+		}
+
+		for _, nested := range []bool{false, true} {
+			c := apptest.Ctx(t, New())
+			(&RequestConfig{ContentType: MIMEApplicationJSON, Body: []byte(`{"Y":"fill"}`)}).ApplyTo(c)
+
+			// The first field of a struct has the address of the struct, without being a pointer back to it.
+			req := &Req{Storage: Fields{X: "preset"}}
+			req.Fields = &req.Storage
+			require.Equal(t, reflect.ValueOf(req).Pointer(), reflect.ValueOf(req.Fields).Pointer(), "same address")
+			require.NoError(t, c.Bind().MergeNested(nested).All(req))
+			require.Equal(t, Fields{X: "preset", Y: "fill"}, req.Storage, "MergeNested(%t)", nested)
+		}
+	})
 }
 
 func Test_isPromoted(t *testing.T) {
@@ -2394,6 +2415,236 @@ func Test_isPromoted(t *testing.T) {
 	require.False(t, isPromoted(named, 0))
 }
 
+// mergeClock is a value that every source decodes from one text, such as "09:30:00".
+type mergeClock struct{ Hour, Minute, Second int }
+
+func (c *mergeClock) UnmarshalText(text []byte) error {
+	_, err := fmt.Sscanf(string(text), "%d:%d:%d", &c.Hour, &c.Minute, &c.Second)
+	return err
+}
+
+// mergeOrder decodes from JSON into a cycle: its customer points back to it.
+type mergeOrder struct {
+	Customer *mergeCustomer `json:"customer" query:"customer"`
+	ID       string         `json:"id" query:"id"`
+}
+
+type mergeCustomer struct {
+	Order *mergeOrder `json:"-" query:"-"`
+	Name  string      `json:"name" query:"name"`
+	Note  string      `json:"note" query:"note"`
+}
+
+func (o *mergeOrder) UnmarshalJSON(data []byte) error {
+	type plain mergeOrder
+	if err := json.Unmarshal(data, (*plain)(o)); err != nil {
+		return err
+	}
+	if o.Customer != nil {
+		o.Customer.Order = o
+	}
+	return nil
+}
+
+func Test_Bind_All_MergeNested(t *testing.T) {
+	t.Parallel()
+	type Address struct {
+		City string `json:"city" query:"city"`
+		Zip  string `json:"zip" query:"zip"`
+	}
+	jsonAndQuery := func(t *testing.T, body, query string) Ctx {
+		t.Helper()
+		c := apptest.Ctx(t, New())
+		(&RequestConfig{ContentType: MIMEApplicationJSON, Body: []byte(body), Query: query}).ApplyTo(c)
+		return c
+	}
+
+	t.Run("named nested struct across sources", func(t *testing.T) {
+		t.Parallel()
+		type User struct {
+			Name    string  `json:"name"`
+			Address Address `json:"address" query:"address"`
+		}
+		c := jsonAndQuery(t, `{"name":"Alice","address":{"city":"New York"}}`, "address.zip=10001")
+
+		kept := new(User)
+		require.NoError(t, c.Bind().All(kept))
+		require.Equal(t, User{Name: "Alice", Address: Address{City: "New York"}}, *kept, "off by default")
+
+		merged := new(User)
+		require.NoError(t, c.Bind().MergeNested(true).All(merged))
+		require.Equal(t, User{Name: "Alice", Address: Address{City: "New York", Zip: "10001"}}, *merged)
+
+		off := new(User)
+		require.NoError(t, c.Bind().MergeNested(false).All(off))
+		require.Equal(t, *kept, *off, "turned off again")
+	})
+
+	t.Run("earlier source wins each nested field", func(t *testing.T) {
+		t.Parallel()
+		type User struct {
+			Address Address `json:"address" query:"address"`
+		}
+		c := jsonAndQuery(t, `{"address":{"city":"New York"}}`, "address.city=Boston&address.zip=02101")
+
+		user := new(User)
+		require.NoError(t, c.Bind().MergeNested(true).All(user))
+		require.Equal(t, Address{City: "New York", Zip: "02101"}, user.Address)
+	})
+
+	t.Run("pointers, nested levels and tag-named embedded structs", func(t *testing.T) {
+		t.Parallel()
+		type Geo struct {
+			Lat string `json:"lat" query:"lat"`
+			Lon string `json:"lon" query:"lon"`
+		}
+		type Place struct {
+			Geo  *Geo   `json:"geo" query:"geo"`
+			Name string `json:"name" query:"name"`
+		}
+		type Req struct {
+			Home    *Place `json:"home" query:"home"`
+			Address `json:"address" query:"address"`
+			Work    Place `json:"work" query:"work"`
+		}
+		c := jsonAndQuery(t,
+			`{"home":{"geo":{"lat":"1"}},"address":{"city":"Rome"},"work":{"name":"office","geo":{"lon":"4"}}}`,
+			"home.geo.lon=2&home.name=flat&address.zip=00100&work.geo.lat=3&work.name=ignored")
+
+		req := new(Req)
+		require.NoError(t, c.Bind().MergeNested(true).All(req))
+		require.Equal(t, &Place{Geo: &Geo{Lat: "1", Lon: "2"}, Name: "flat"}, req.Home)
+		require.Equal(t, Address{City: "Rome", Zip: "00100"}, req.Address)
+		require.Equal(t, Place{Geo: &Geo{Lat: "3", Lon: "4"}, Name: "office"}, req.Work)
+	})
+
+	t.Run("pointer set before the call is filled in place", func(t *testing.T) {
+		t.Parallel()
+		type User struct {
+			Address *Address `json:"address" query:"address"`
+		}
+		c := jsonAndQuery(t, `{"address":{"city":"ignored","zip":"10001"}}`, "")
+
+		address := &Address{City: "preset"}
+		user := &User{Address: address}
+		require.NoError(t, c.Bind().MergeNested(true).All(user))
+		require.Same(t, address, user.Address)
+		require.Equal(t, Address{City: "preset", Zip: "10001"}, *address)
+	})
+
+	t.Run("values that are not structs of exported fields stay whole", func(t *testing.T) {
+		t.Parallel()
+		type hidden struct {
+			City string
+			Zip  string
+		}
+		type Req struct {
+			At      time.Time         `json:"at" query:"at"`
+			Labels  map[string]string `json:"labels" query:"labels"`
+			private hidden
+			Tags    []string  `json:"tags" query:"tags"`
+			Items   []Address `json:"items" query:"items"`
+		}
+		c := jsonAndQuery(t,
+			`{"at":"2026-01-02T03:04:05Z","labels":{"a":"1"},"tags":["x"],"items":[{"city":"Rome"}]}`,
+			"at=2030-06-07T08:09:10.5Z&labels.b=2&tags=y&items.0.zip=00100")
+
+		fromQuery := new(Req)
+		require.NoError(t, c.Bind().Query(fromQuery))
+		require.Equal(t, 2030, fromQuery.At.Year(), "the query decodes each of these fields")
+		require.Equal(t, map[string]string{"b": "2"}, fromQuery.Labels)
+		require.Equal(t, []string{"y"}, fromQuery.Tags)
+		require.Equal(t, []Address{{Zip: "00100"}}, fromQuery.Items)
+
+		req := &Req{private: hidden{City: "preset"}}
+		require.NoError(t, c.Bind().MergeNested(true).All(req))
+		require.True(t, req.At.Equal(time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)), req.At)
+		require.Equal(t, map[string]string{"a": "1"}, req.Labels)
+		require.Equal(t, []string{"x"}, req.Tags)
+		require.Equal(t, []Address{{City: "Rome"}}, req.Items)
+		require.Equal(t, hidden{City: "preset"}, req.private)
+	})
+
+	t.Run("a type that decodes from one text stays whole", func(t *testing.T) {
+		t.Parallel()
+		type Req struct {
+			End   *mergeClock `json:"end" query:"end"`
+			Start mergeClock  `json:"start" query:"start"`
+		}
+		c := jsonAndQuery(t, `{"start":"09:00:00","end":"17:00:00"}`, "start=10:30:15&end=18:45:30")
+
+		fromQuery := new(Req)
+		require.NoError(t, c.Bind().Query(fromQuery))
+		require.Equal(t, mergeClock{Hour: 10, Minute: 30, Second: 15}, fromQuery.Start, "the query decodes both fields")
+		require.Equal(t, &mergeClock{Hour: 18, Minute: 45, Second: 30}, fromQuery.End)
+
+		req := new(Req)
+		require.NoError(t, c.Bind().MergeNested(true).All(req))
+		require.Equal(t, Req{Start: mergeClock{Hour: 9}, End: &mergeClock{Hour: 17}}, *req, "no source sent 09:30:15")
+	})
+
+	t.Run("pointers that form a cycle are followed once", func(t *testing.T) {
+		t.Parallel()
+		c := jsonAndQuery(t, `{"id":"1","customer":{"name":"Alice"}}`, "customer.note=vip")
+
+		order := new(mergeOrder)
+		require.NoError(t, c.Bind().MergeNested(true).All(order))
+		require.Same(t, order.Customer, order.Customer.Order.Customer, "the decoder built a cycle")
+		require.NoError(t, c.Bind().All(order), "merging into the cycle again ends")
+		require.Equal(t, "1", order.ID)
+		require.Equal(t, "Alice", order.Customer.Name)
+		require.Equal(t, "vip", order.Customer.Note)
+
+		self := &mergeCustomer{Order: &mergeOrder{}}
+		self.Order.Customer = self
+		back := &mergeOrder{Customer: self}
+		require.NoError(t, c.Bind().All(back), "so does merging into a cycle set before the call")
+		require.Equal(t, "Alice", self.Name)
+	})
+}
+
+func Test_isReachable(t *testing.T) {
+	t.Parallel()
+	type Embedded struct{ Name string }
+	type hidden struct{ Name string }
+	type Req struct {
+		Pointer  *Embedded
+		TextPtr  *mergeClock
+		Named    Embedded
+		Embedded `json:"embedded"`
+		hidden
+		private Embedded
+		Text    mergeClock
+	}
+
+	typ := reflect.TypeOf(Req{private: Embedded{Name: "set by the caller only"}})
+	for name, want := range map[string]bool{
+		"Named": true, "Pointer": true, "Embedded": true, "hidden": true,
+		"private": false, "Text": false, "TextPtr": false,
+	} {
+		sf, ok := typ.FieldByName(name)
+		require.True(t, ok, name)
+		require.Equal(t, want, isReachable(typ, sf.Index[0]), name)
+	}
+}
+
+func Test_Bind_MergesNested(t *testing.T) {
+	t.Parallel()
+	app := New()
+	c := apptest.Ctx(t, app)
+	require.False(t, c.Bind().MergesNested(), "nested structs stay whole by default")
+	c.Bind().MergeNested(true)
+	require.True(t, c.Bind().MergesNested(), "the setting stays on the request's Bind")
+	c.Bind().MergeNested(false)
+	require.False(t, c.Bind().MergesNested())
+
+	// Not a Bind of the pool: once released, that one may already be the Bind of another test.
+	bind := &Bind{}
+	bind.MergeNested(true)
+	bind.release()
+	require.False(t, bind.MergesNested(), "the setting ends with the request")
+}
+
 func Test_Bind_All_StructValidator(t *testing.T) {
 	t.Parallel()
 	app := New(Config{StructValidator: &structValidator{}})
@@ -2415,7 +2666,7 @@ func Test_Bind_All_StructValidator(t *testing.T) {
 }
 
 // Test_Bind_All_SourcePanicLeavesBindsReported pins that a source that panics inside All, whose panic the caller
-// recovers, leaves the later binds of the request reported to the OnBind handlers.
+// recovers, leaves the later binds of the request reported to the OnBind handlers, and validated.
 func Test_Bind_All_SourcePanicLeavesBindsReported(t *testing.T) {
 	t.Parallel()
 	app := New(Config{JSONDecoder: func([]byte, any) error { panic("decoder") }})
@@ -2426,6 +2677,7 @@ func Test_Bind_All_SourcePanicLeavesBindsReported(t *testing.T) {
 	c.Request().SetBody([]byte(`{}`))
 	out := new(simpleQuery)
 	require.PanicsWithValue(t, "decoder", func() { _ = c.Bind().All(out) }) //nolint:errcheck // it panics
+	require.False(t, c.Bind().ValidationSkipped(), "All turned validation off for its sources only")
 	require.NoError(t, c.Bind().Query(out))
 	require.Equal(t, []string{BindSourceAll, BindSourceQuery}, sources)
 }
@@ -2943,6 +3195,50 @@ type bodyOverrideCtx struct {
 }
 
 func (*bodyOverrideCtx) Body() []byte { return []byte(`{"name":"override"}`) }
+
+type bindHiddenMeta struct{ By string }
+
+// bindEmbeddedMeta embeds a pointer to an unexported struct, which encoding/xml panics on when a body names a field of it.
+type bindEmbeddedMeta struct {
+	*bindHiddenMeta
+	Item string
+}
+
+// A body that makes its decoder panic is answered 400, like any other body the decoder cannot read. The client picks the
+// decoder with the Content-Type, so that holds for every route that binds a body.
+func Test_Bind_Body_DecoderPanic(t *testing.T) {
+	t.Parallel()
+	type list struct {
+		Tags []string `msgpack:"tags"`
+	}
+	app := New(Config{MsgPackDecoder: msgpack.Unmarshal})
+	for _, tc := range []struct {
+		bind        func(b *Bind, out any) error
+		out         any
+		name        string
+		contentType string
+		body        string
+	}{
+		{name: "MsgPack", contentType: MIMEApplicationMsgPack, body: "\x81\xa4tags\xa0", bind: (*Bind).MsgPack, out: new(list)},
+		{name: "Body MsgPack", contentType: MIMEApplicationMsgPack, body: "\x81\xa4tags\xa0", bind: (*Bind).Body, out: new(list)},
+		{name: "All MsgPack", contentType: MIMEApplicationMsgPack, body: "\x81\xa4tags\xa0", bind: (*Bind).All, out: new(list)},
+		{name: "XML", contentType: MIMEApplicationXML, body: "<o><By>x</By></o>", bind: (*Bind).XML, out: new(bindEmbeddedMeta)},
+		{name: "Body XML", contentType: MIMETextXML, body: "<o><By>x</By></o>", bind: (*Bind).Body, out: new(bindEmbeddedMeta)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c := apptest.Ctx(t, app)
+			(&RequestConfig{ContentType: tc.contentType, Body: []byte(tc.body)}).ApplyTo(c)
+			var err error
+			require.NotPanics(t, func() { err = tc.bind(c.Bind().WithAutoHandling(), tc.out) })
+			fiberErr, ok := errors.AsType[*Error](err)
+			require.True(t, ok, "%v", err)
+			require.Equal(t, StatusBadRequest, fiberErr.Code)
+			require.ErrorContains(t, err, "the decoder panicked")
+			require.Equal(t, StatusBadRequest, c.Response().StatusCode())
+		})
+	}
+}
 
 // A body that Body cannot read or decode fails the bind with the error and its status. Body answers such a request
 // 415, 501 or 413 and returns the text of the error in the body's place, which the decoders took for the payload.

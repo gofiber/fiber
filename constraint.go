@@ -412,6 +412,15 @@ type floatConstraintType struct{}
 
 func (floatConstraintType) Name() string { return ConstraintFloat }
 func (floatConstraintType) Execute(param string, _ []any) bool {
+	// strconv.ParseFloat also accepts nan, inf, hex floats and underscores. A float route
+	// parameter is a decimal number, so only the characters of one are let through.
+	for i := range len(param) {
+		switch c := param[i]; {
+		case c >= '0' && c <= '9', c == '.', c == '+', c == '-', c == 'e', c == 'E':
+		default:
+			return false
+		}
+	}
 	_, err := strconv.ParseFloat(param, 64)
 	return err == nil
 }
