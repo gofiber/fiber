@@ -651,7 +651,8 @@ func doRedirectsWithClient(req *fasthttp.Request, resp *fasthttp.Response, opts 
 	currentURL := req.URI().String()
 	// Read before the loop: every SetRequestURI parses the URI anew, which resets the flag.
 	asBuilt := req.URI().DisablePathNormalizing
-	initialHostname := hostnameWithoutPort(string(req.URI().Host()))
+	initialHost := string(req.URI().Host())
+	initialHostname := hostnameWithoutPort(initialHost)
 	// Asked before the first hop: sending the request reads its body stream, and fasthttp drops it then.
 	streamed := req.IsBodyStream()
 	redirects := 0
@@ -757,6 +758,11 @@ func doRedirectsWithClient(req *fasthttp.Request, resp *fasthttp.Response, opts 
 		// In place, so dropped headers stay gone if a later hop returns to the initial host.
 		if !trustedRedirectTarget(nextHost, initialHostname) {
 			crosshost.Strip(&req.Header, opts.sensitiveHeaders)
+		}
+		// A Host header of the caller's belongs to the initial URL: a hop whose URL names another
+		// host or port takes its own, subdomains included.
+		if !utils.EqualFold(nextHost, initialHost) {
+			req.UseHostHeader = false
 		}
 	}
 }

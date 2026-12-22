@@ -466,6 +466,14 @@ func parserRequestHeader(c *Client, req *Request) error {
 		req.RawRequest.Header.AddBytesKV(key, value)
 	}
 
+	// fasthttp writes the URL's host over a Host header unless UseHostHeader is set. RawRequest
+	// outlives a send, so clear the flag once the header that set it is gone.
+	hostHeader := len(c.header.Host()) > 0 || len(req.header.Host()) > 0
+	if hostHeader || req.hostHeaderSent {
+		req.RawRequest.UseHostHeader = hostHeader
+	}
+	req.hostHeaderSent = hostHeader
+
 	// Track generated headers so they can be cleared before the next send.
 	var contentType string
 	switch req.bodyType {

@@ -590,12 +590,23 @@ func Test_Parser_Request_Header(t *testing.T) {
 		require.NoError(t, parserRequestHeader(client, req))
 		require.Equal(t, "Bearer token", string(req.RawRequest.Header.Peek("Authorization")))
 		require.Equal(t, "internal.example", string(req.RawRequest.Header.Host()))
+		require.True(t, req.RawRequest.UseHostHeader)
 
 		client.Reset()
 		req.dropSentHeaders()
 		require.NoError(t, parserRequestHeader(client, req))
 		require.Empty(t, req.RawRequest.Header.Peek("Authorization"))
 		require.Empty(t, req.RawRequest.Header.Host())
+		require.False(t, req.RawRequest.UseHostHeader)
+	})
+
+	t.Run("a UseHostHeader the caller set on the raw request is kept", func(t *testing.T) {
+		t.Parallel()
+		req := clientTestBRequest(t)
+		req.RawRequest.UseHostHeader = true
+
+		require.NoError(t, parserRequestHeader(New(), req))
+		require.True(t, req.RawRequest.UseHostHeader)
 	})
 
 	t.Run("a reset request forgets the headers of its last client", func(t *testing.T) {

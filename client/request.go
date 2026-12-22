@@ -76,6 +76,7 @@ type Request struct {
 
 	isPathNormalizingDisabled bool
 	clientOwned               bool
+	hostHeaderSent            bool // the last send took its Host header from the request or client
 }
 
 // Method returns the HTTP method set in the Request.
@@ -745,6 +746,7 @@ func (r *Request) Reset() {
 	r.isPathNormalizingDisabled = false
 	r.clientHeaderKeys = r.clientHeaderKeys[:0]
 	r.generatedContentType = ""
+	r.hostHeaderSent = false
 
 	files := r.files
 	r.files = r.files[:0]
