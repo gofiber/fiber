@@ -76,8 +76,9 @@ type BindData struct {
 	MediaType string
 	// AutoHandling is set when the bind answers its own 400 (WithAutoHandling).
 	AutoHandling bool
-	// AfterNext is set for a bind after c.Next() returned, and for one of the app's ErrorHandler. c.Route() is then the
-	// route matched last, and not the one of the handler that binds.
+	// AfterNext is set for a bind after c.Next() returned, for one of the app's ErrorHandler or of a handler of another
+	// hook, and for one after a timeout answered the request. c.Route() is then the route matched last, and not the one of
+	// the handler that binds.
 	AfterNext bool
 }
 
@@ -175,6 +176,7 @@ func (b *Bind) runOnBind(handlers []OnBindHandler, source, mediaType string, out
 	data := BindData{Out: out, Source: source, MediaType: mediaType, AutoHandling: !b.shouldSkipErrHandling, AfterNext: b.ctx.isAfterNext()}
 	defer b.resumeReports(b.shouldSkipReport)
 	b.shouldSkipReport = true
+	defer b.ctx.returnToRoute(b.ctx.leaveRoute())
 	for _, handler := range handlers {
 		handler(b.ctx, data)
 	}
@@ -550,6 +552,10 @@ func (b *Bind) URI(out any) error {
 
 	defer releasePooledBinder(&binder.URIBinderPool, bind)
 
+	// The bind reads each parameter with Params, which a custom context may override.
+	if b.ctx.App().tellsReader.Load() && b.ctx.silenceReads() {
+		defer b.ctx.resumeReads()
+	}
 	if err := b.returnBindErr(bind.Bind(b.ctx.Route().Params, b.ctx.Params, out), BindSourceURI); err != nil {
 		return err
 	}

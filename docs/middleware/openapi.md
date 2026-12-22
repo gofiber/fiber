@@ -1151,7 +1151,8 @@ location: a bound header does not hide a header the route declares. When both
 document a parameter of the same name and location, the route's own declaration
 (`Parameter`, `AddParameter`, `Params` or a typed route's request) wins, then
 the parameters of [recognized middleware](#recognized-middleware), then the
-binds, and `Defaults` last. Among the binds, a later one replaces an earlier
+binds, and `Defaults` last. A parameter that `PathItems` declares for the path
+replaces a bind and what a recognized middleware reads. Among the binds, a later one replaces an earlier
 one. A route keeps its binds in the order they were first learned, which can
 differ from the order of its handlers: a bind a later request reaches first
 comes after the binds learned before it, even when its handler runs first. A
@@ -1224,14 +1225,21 @@ optional boolean `full` in the query and an optional `X-Tenant` header, and
 A value read as text and parsed by hand is a string, so prefer
 `fiber.Query[int](c, "page")` to `strconv.Atoi(c.Query("page"))`. A default you
 pass is not published. A form value or a file joins the form that the same route
-binds.
+binds, and other media types the bind takes, such as the JSON of `Bind().Body`,
+stay beside it.
 
 What a handler reads never replaces what is documented already: the parameters
-of the route, its binds, `Defaults` and [recognized
+of the route, its binds, `Defaults`, `PathItems` and [recognized
 middleware](#recognized-middleware), and the header, parameter or cookie of a
-security scheme. A route with a declared body keeps it, and a strict typed route
-leaves out the query parameters its request type does not have, as it refuses
-them.
+security scheme that the route asks for. A route with a declared body keeps it,
+and a strict typed route leaves out the query parameters its request type does
+not have, as it refuses them.
+
+What a `Use` handler reads is documented on every route its prefix covers, like
+its [binds](#documented-from-what-handlers-bind). The type it gives a path
+parameter counts for a route that has the parameter at the same place:
+`app.Use("/users/:id", mw)` types the `id` of `/users/:id/posts`, not that of
+`/users/:user/posts/:id`.
 
 Not learned:
 
@@ -1405,6 +1413,10 @@ served document is built again on its next request, and
 lost before the document is first fetched. A mounted app's routes are learned
 under their full paths: its handlers run with the root app's context, which is
 why `Learn` goes on the root app and not on the mounted one.
+
+Do not read from the context in a goroutine while the handler that started it
+calls `c.Next()`: with `Learn` on, that is a data race. Read the values first and
+pass them to the goroutine.
 
 A route is learned per method, as each method of a route is a route of its own.
 The binds and reads of a `Use` handler cover the routes its prefix covers only for

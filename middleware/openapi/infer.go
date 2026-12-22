@@ -325,7 +325,8 @@ type routeFacts struct {
 	ownConsumes        string
 	bodyType           string
 	tags               []string
-	declared           []RouteParameter
+	inferred           []RouteParameter      // what the route's handlers bind, and what recognized middleware reads
+	declared           []RouteParameter      // what Config.Middleware and the route's models declare
 	bound              []RouteParameterModel // what the route's handlers bind, as Learn learned it
 	reads              []learnedRead         // what its handlers, and those in front of it, read by name, likewise
 	links              []chainLink           // the recognized middleware in front of the route, outermost first

@@ -1,6 +1,7 @@
 package openapi
 
 import (
+	"maps"
 	"reflect"
 	"slices"
 	"strings"
@@ -47,6 +48,14 @@ func (s *learnedStore) learnRead(c fiber.Ctx, data fiber.ReadData) {
 		return
 	}
 	read := learnedRead{typ: data.Type, name: data.Key, source: data.Source}
+	if read.source == fiber.BindSourceURI {
+		if read.name == "*" || read.name == "+" {
+			read.name += "1" // the first wildcard of the pattern
+		}
+		if !slices.ContainsFunc(route.Params, func(name string) bool { return utils.EqualFold(name, read.name) }) {
+			return
+		}
+	}
 	if _, changed := withRead(loaded(&entry.reads), &read); !changed {
 		return
 	}
@@ -159,9 +168,9 @@ func settledHandlers(route *fiber.Route) []bool {
 	settled := make([]bool, len(handlers))
 	for i, handler := range handlers {
 		file := siteOf(handler).file
-		if dir, ok := strings.CutPrefix(file, fiberRoot()+"/middleware/"); ok {
-			dir, _, _ = strings.Cut(dir, "/")
-			settled[i] = !slices.Contains(hostingDirs[:], dir)
+		if path, ok := strings.CutPrefix(file, fiberRoot()+"/middleware/"); ok {
+			dir, _, _ := strings.Cut(path, "/")
+			settled[i] = !slices.Contains(hostingDirs[:], dir) || path == "openapi/openapi.go" // where New makes its handler
 			continue
 		}
 		_, settled[i] = middlewareInFile(file) // of gofiber/contrib
@@ -170,7 +179,8 @@ func settledHandlers(route *fiber.Route) []bool {
 }
 
 // coveringReads returns what the Use handlers in front of a route were seen to read, but for the values of a form: one
-// that looks for a method override in every request does not give each route behind it a form.
+// that looks for a method override in every request does not give each route behind it a form. A path parameter is that
+// of the route only when both patterns have it at the same place.
 func coveringReads(covering []coveringMiddleware, route *fiber.Route, equal segmentEqual) []learnedRead {
 	host, _ := effectiveHost(route.Domains())
 	var reads []learnedRead
@@ -180,12 +190,50 @@ func coveringReads(covering []coveringMiddleware, route *fiber.Route, equal segm
 			continue
 		}
 		for _, read := range cover.reads {
-			if read.source != fiber.ReadSourceForm && read.source != fiber.ReadSourceFile {
+			switch read.source {
+			case fiber.ReadSourceForm, fiber.ReadSourceFile:
+			case fiber.BindSourceURI:
+				if sameParam(cover.prefix, route.Path, read.name) {
+					reads = append(reads, read)
+				}
+			default:
 				reads = append(reads, read)
 			}
 		}
 	}
 	return reads
+}
+
+// sameParam reports whether two patterns, that of a Use route and that of a route behind it, have a path parameter in
+// the same segment. Behind a wildcard or an optional segment a parameter has no fixed place, so it is not the same.
+func sameParam(prefix, path, name string) bool {
+	at := paramSegment(prefix, name)
+	return at >= 0 && at == paramSegment(path, name)
+}
+
+// paramSegment returns the index of the segment of a pattern that holds a path parameter, or -1.
+func paramSegment(pattern, name string) int {
+	at := 0
+	for segment := range strings.SplitSeq(utils.Trim(pattern, '/'), "/") {
+		kind, tokens := classifySegment(segment)
+		for rest, found := tokens, true; found; {
+			if _, rest, found = strings.Cut(rest, ":"); !found {
+				break
+			}
+			end := 0
+			for end < len(rest) && !parameterEnd[rest[end]] {
+				end++
+			}
+			if utils.EqualFold(rest[:end], name) {
+				return at
+			}
+		}
+		if kind == segmentGreedy || kind == segmentOptional {
+			return -1
+		}
+		at++
+	}
+	return -1
 }
 
 // addedReads adds up what is read in front of a route and by its own handlers: each value once, with the type of the
@@ -225,18 +273,35 @@ func (b *specBuilder) readParameters(r *fiber.Route, facts *routeFacts, known []
 		if in == "" || in == ParamInPath || (in == ParamInQuery && facts.doc.strictQuery) {
 			continue
 		}
-		documented := func(p RouteParameter) bool {
-			return parameterIdentity(effectiveLocation(p.In), p.Name) == parameterIdentity(in, read.name)
-		}
-		if slices.ContainsFunc(known, documented) || slices.ContainsFunc(parameters, documented) || !b.infersParameter(r, in, read.name) {
+		object := in == ParamInQuery // "filter[status]" is a key of the object "filter", and "ids[]" is the list "ids"
+		if documents(known, in, read.name, object) || documents(parameters, in, read.name, object) || !b.infersParameter(r, in, read.name) {
 			continue
 		}
-		if b.schemes.describes(credential{in: string(in), name: read.name}) {
-			continue
+		if b.schemes.presents(credential{in: string(in), name: read.name}, b.requirementsOf(facts)) {
+			continue // the scheme documents it
 		}
 		parameters = append(parameters, RouteParameter{Name: read.name, In: in, Schema: readSchema(read.typ)})
 	}
 	return parameters
+}
+
+// documents reports whether one of parameters is the one of a location and name, or with object the one that a name with
+// a key in brackets belongs to.
+func documents(parameters []RouteParameter, in ParamLocation, name string, object bool) bool { //nolint:revive // flag-parameter: object is a property of the location
+	identity := parameterIdentity(in, name)
+	base, _, nested := strings.Cut(name, "[")
+	return slices.ContainsFunc(parameters, func(p RouteParameter) bool {
+		known := parameterIdentity(effectiveLocation(p.In), p.Name)
+		return known == identity || (object && nested && known == parameterIdentity(in, base))
+	})
+}
+
+// requirementsOf returns the security requirements of a route, those of the document when it has none of its own.
+func (b *specBuilder) requirementsOf(facts *routeFacts) []map[string][]string {
+	if facts.security != nil {
+		return *facts.security
+	}
+	return b.cfg.Security
 }
 
 func (b *specBuilder) infersParameter(r *fiber.Route, in ParamLocation, name string) bool {
@@ -254,56 +319,83 @@ func (b *specBuilder) readPathSchema(facts *routeFacts, name, raw string) map[st
 }
 
 // readBody joins what the handlers of a route read from a form to the body their binds document, a struct, if there is
-// one. A body that the route declares, or that is no form, is left as it is.
+// one. A media type of that body that is no form stays beside the form. A body that the route declares, or that has no
+// form, is left as it is.
 func (b *specBuilder) readBody(r *fiber.Route, facts *routeFacts) *RouteRequestBody {
 	body := facts.doc.RequestBody
 	if !facts.bodyOpen || isBodylessMethod(r.Method) || (facts.ownConsumes != "" && !isFormMediaType(facts.ownConsumes)) {
 		return body
 	}
-	if body != nil && len(body.MediaTypes) > 0 && !slices.ContainsFunc(body.MediaTypes, isFormMediaType) {
-		return body
-	}
-	fields, upload := map[string]any{}, false
-	for _, read := range facts.reads {
-		isFile := read.source == fiber.ReadSourceFile
-		if (!isFile && read.source != fiber.ReadSourceForm) || !b.infersParameter(r, formLocation, read.name) {
-			continue
-		}
-		schema := map[string]any{schemaKeyType: schemaTypeString}
-		if isFile {
-			schema[schemaKeyFormat], upload = schemaFormatBinary, true
-		}
-		fields[read.name] = schema
-	}
+	fields, upload := b.formFields(r, facts)
 	if len(fields) == 0 {
 		return body
 	}
-	mediaTypes := []string{fiber.MIMEApplicationForm, fiber.MIMEMultipartForm}
+	forms := []string{fiber.MIMEApplicationForm, fiber.MIMEMultipartForm}
 	switch {
 	case facts.ownConsumes != "":
-		mediaTypes = []string{facts.ownConsumes}
+		forms = []string{facts.ownConsumes}
 	case upload:
-		mediaTypes = mediaTypes[1:]
+		forms = forms[1:]
 	default:
 	}
 	if body == nil {
-		return &RouteRequestBody{MediaTypes: mediaTypes, Schema: map[string]any{schemaKeyType: schemaTypeObject, schemaKeyProperties: fields}}
+		return &RouteRequestBody{MediaTypes: forms, Schema: map[string]any{schemaKeyType: schemaTypeObject, schemaKeyProperties: fields}}
 	}
-	for name := range b.reg.boundFields(derefType(reflect.TypeOf(body.Schema)), tagForm) {
-		delete(fields, name)
+	others := body.MediaTypes
+	if len(others) == 0 && facts.bodyType != "" { // Bind().Body takes any media type a binder reads
+		others = []string{facts.bodyType}
+	} else if !slices.ContainsFunc(others, isFormMediaType) {
+		return body
 	}
-	if len(fields) == 0 {
-		return &RouteRequestBody{MediaTypes: mediaTypes, Schema: body.Schema, Required: body.Required}
+	joined := &RouteRequestBody{Required: body.Required, Content: make(map[string]RouteMediaType, len(others)+len(forms))}
+	for _, mediaType := range others {
+		if !isFormMediaType(mediaType) {
+			joined.Content[mediaType] = RouteMediaType{Schema: body.Schema}
+		}
 	}
-	var media RouteMediaType
-	b.reg.withTag(tagForm, func() {
-		bound := b.reg.resolveContent(body.Schema)
-		media.Schema = AllOf(bound, map[string]any{schemaKeyType: schemaTypeObject, schemaKeyProperties: fields})
-		media.Encoding = b.reg.formEncoding(body.Schema)
-	})
-	joined := &RouteRequestBody{Required: body.Required, Content: make(map[string]RouteMediaType, len(mediaTypes))}
-	for _, mediaType := range mediaTypes {
-		joined.Content[mediaType] = media
+	form := b.joinedForm(body.Schema, fields)
+	for _, mediaType := range forms {
+		joined.Content[mediaType] = form
 	}
 	return joined
+}
+
+// formFields are the fields that the handlers of a route read from a form, by name, with their schemas, and whether one
+// is a file. A name that is read both ways is a file.
+func (b *specBuilder) formFields(r *fiber.Route, facts *routeFacts) (fields map[string]any, upload bool) { //nolint:nonamedreturns // two results read better named
+	fields = map[string]any{}
+	for _, read := range facts.reads {
+		if read.source != fiber.ReadSourceForm && read.source != fiber.ReadSourceFile {
+			continue
+		}
+		if !b.infersParameter(r, formLocation, read.name) {
+			continue
+		}
+		if read.source == fiber.ReadSourceFile {
+			fields[read.name], upload = map[string]any{schemaKeyType: schemaTypeString, schemaKeyFormat: schemaFormatBinary}, true
+		} else if _, known := fields[read.name]; !known {
+			fields[read.name] = map[string]any{schemaKeyType: schemaTypeString}
+		}
+	}
+	return fields, upload
+}
+
+// joinedForm describes a form that a handler binds into a struct and reads fields of besides: those the struct has not.
+func (b *specBuilder) joinedForm(model any, fields map[string]any) RouteMediaType {
+	bound := b.reg.boundFields(derefType(reflect.TypeOf(model)), tagForm)
+	maps.DeleteFunc(fields, func(name string, _ any) bool {
+		base, _, _ := strings.Cut(name, "[") // "price[min]" is a key of the object "price"
+		_, whole := bound[name]
+		_, key := bound[base]
+		return whole || key
+	})
+	if len(fields) == 0 {
+		return RouteMediaType{Schema: model}
+	}
+	var form RouteMediaType
+	b.reg.withTag(tagForm, func() {
+		form.Schema = AllOf(b.reg.resolveContent(model), map[string]any{schemaKeyType: schemaTypeObject, schemaKeyProperties: fields})
+		form.Encoding = b.reg.formEncoding(model)
+	})
+	return form
 }

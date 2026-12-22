@@ -395,10 +395,25 @@ func (s *securitySchemes) givenScheme(c credential) securityScheme {
 	return securityScheme{}
 }
 
-// describes reports whether a scheme of the document is that of a key, which then needs no parameter.
-func (s *securitySchemes) describes(c credential) bool {
-	_, ok := s.keys[c.id()]
-	return ok || s.givenScheme(c).name != ""
+// presents reports whether a request that meets one of the requirements of a route presents a key: one of the schemes
+// they name is that of the key.
+func (s *securitySchemes) presents(c credential, requirements []map[string][]string) bool {
+	if known, ok := s.keys[c.id()]; ok && requires(requirements, known.name) {
+		return true
+	}
+	for name := range s.given {
+		if object, ok := asMap(s.given[name]); ok && c.describedBy(object) && requires(requirements, name) {
+			return true
+		}
+	}
+	return false
+}
+
+func requires(requirements []map[string][]string, scheme string) bool {
+	return slices.ContainsFunc(requirements, func(requirement map[string][]string) bool {
+		_, ok := requirement[scheme]
+		return ok
+	})
 }
 
 // taken reports whether a scheme of the config or of another key has the name.

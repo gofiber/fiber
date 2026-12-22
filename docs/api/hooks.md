@@ -373,7 +373,7 @@ func (h *Hooks) OnBind(handler ...OnBindHandler)
 | `Source` | `string` | `fiber.BindSourceURI`, `BindSourceQuery`, `BindSourceHeader`, `BindSourceCookie` or `BindSourceBody`, and `BindSourceAll` for `All`. |
 | `MediaType` | `string` | The media type that `JSON`, `XML`, `Form`, `CBOR` and `MsgPack` decode: `fiber.MIMEApplicationJSON`, `MIMEApplicationXML`, `MIMEApplicationForm`, `MIMEApplicationCBOR` and `MIMEApplicationMsgPack`. Empty for `Body`, which picks a decoder by the request's `Content-Type`, and for the other methods. |
 | `AutoHandling` | `bool` | The bind answers its own `400`: [`WithAutoHandling`](./bind.md#withautohandling) is in effect when the method is called. |
-| `AfterNext` | `bool` | Set for a bind after [`c.Next()`](./ctx.md#next) returned, and for one of the [`ErrorHandler`](../guide/error-handling.md). `c.Route()` is then the route matched last, and not the one of the handler that binds. |
+| `AfterNext` | `bool` | Set for a bind after [`c.Next()`](./ctx.md#next) returned, for one of the [`ErrorHandler`](../guide/error-handling.md) or of a handler of another hook, and for one after a [timeout](../middleware/timeout.md) answered the request. `c.Route()` is then the route matched last, and not the one of the handler that binds. |
 
 :::caution
 The handlers run for every bind of every request, on the request's goroutine and so concurrently with other requests: keep them cheap and safe for concurrent use, and do not keep `Out` or the context after they return. Register them during setup. With none registered, a bind pays one atomic load. A handler registered while the app is serving runs for the binds that start after it.
@@ -548,7 +548,7 @@ func (h *Hooks) OnRead(handler ...OnReadHandler)
 | `Key` | `string` | The name, as the reader gave it. Copy it to keep it: it can point into the buffer of the request. |
 | `Source` | `string` | `fiber.BindSourceURI`, `BindSourceQuery`, `BindSourceHeader` or `BindSourceCookie`, `ReadSourceForm` for `FormValue`, which looks in the query string first and then in the form, or `ReadSourceFile` for `FormFile`. |
 | `Handler` | `int` | The index of the reader among the `Handlers` of [`c.Route()`](./ctx.md#route). |
-| `AfterNext` | `bool` | Set for a read after [`c.Next()`](./ctx.md#next) returned, as in a logger, and for one of the [`ErrorHandler`](../guide/error-handling.md). `c.Route()` and `Handler` then tell which handler was started last, and not the one that reads. |
+| `AfterNext` | `bool` | Set for a read after [`c.Next()`](./ctx.md#next) returned, as in a logger, and for one of the [`ErrorHandler`](../guide/error-handling.md) or of a handler of another hook. `c.Route()` and `Handler` then tell which handler was started last, and not the one that reads. |
 
 Not reported are:
 
@@ -559,7 +559,9 @@ Not reported are:
 - what is read after a [timeout](../middleware/timeout.md) answered the request.
 
 :::caution
-The handlers run for every read, on the goroutine of the reader and so concurrently with other requests: keep them cheap and safe for concurrent use, and do not keep the context after they return. When a goroutine that a handler started reads at the same time as another handler of the request, one of the two reads may not be reported. Register them during setup. With none registered, a read pays for one check.
+The handlers run for every read, on the goroutine of the reader and so concurrently with other requests: keep them cheap and safe for concurrent use, and do not keep the context after they return. Register them during setup. With none registered, a read pays for one check.
+
+With a handler registered, no goroutine may read from the context while the handler that started it calls `c.Next()`: the hook would tell the wrong route, in a data race with the router. Read the values first and pass them to the goroutine. A goroutine that writes a stream may read, but of two reads at the same time one may not be reported.
 :::
 
 Register the hook on the app that serves the requests, as for [`OnBind`](#onbind).
@@ -603,7 +605,7 @@ func main() {
 
 ## Errors returned by hooks
 
-Every hook handler but those of `OnBind`, `OnEncode` and `OnResponse` returns an `error`. What Fiber does with it depends on the hook:
+Every hook handler but those of `OnBind`, `OnEncode`, `OnResponse` and `OnRead` returns an `error`. What Fiber does with it depends on the hook:
 
 | Hooks | When a handler returns an error |
 | --- | --- |

@@ -55,6 +55,7 @@ func Test_OpenAPI_LearnReads(t *testing.T) {
 		name       string
 		path       string // the route, /x when empty
 		target     string // /x when empty
+		published  string // the path in the document
 		cfg        Config
 	}{
 		{name: "a query parameter", read: func(c fiber.Ctx) { c.Query("page") }, want: only("query:page", stringSchema)},
@@ -107,12 +108,33 @@ func Test_OpenAPI_LearnReads(t *testing.T) {
 			_ = c.Bind().Query(&filter) //nolint:errcheck // learned, not checked
 			c.Query("page")
 		}, want: only("query:page", typed("integer"))},
+		{name: "not what a path item has", cfg: Config{PathItems: map[string]PathItem{"/x": {Parameters: []RouteParameter{
+			{Name: "page", In: ParamInQuery, Required: true, Description: "The page", Schema: typed("integer")}, {Name: "X-Tenant", In: ParamInHeader},
+		}}}}, read: func(c fiber.Ctx) {
+			var h tenantOnly
+			_ = c.Bind().Header(&h) //nolint:errcheck // learned, not checked
+			c.Query("page")
+		}},
+		{name: "not a key of an object, or of a list, that is known", declare: func(doc *RouteDoc) {
+			doc.Parameter("filter", ParamInQuery, false, typed("object"), "").Parameter("ids", ParamInQuery, false, typed("array"), "")
+		}, read: func(c fiber.Ctx) { c.Query("filter[status]"); c.Query("ids[]") }, want: map[string]map[string]any{"query:filter": typed("object"), "query:ids": typed("array")}},
+		{name: "a wildcard", path: "/x/*", target: "/x/7", published: "/x/{wildcard1}", read: func(c fiber.Ctx) { fiber.Params[int](c, "*") }, want: only("path:wildcard1", typed("integer"))},
+		{name: "names of parameters that are data", path: "/x/:id", target: "/x/7", read: func(c fiber.Ctx) {
+			for i := range 2 * maxLearnedReads {
+				fiber.Params[int](c, "n"+string(rune('a'+i/26))+string(rune('a'+i%26)))
+			}
+			fiber.Params[int](c, "id")
+		}, want: only("path:id", typed("integer"))},
 		{name: "not what InferParameter leaves out", cfg: Config{InferParameter: func(route *fiber.Route, in ParamLocation, name string) bool {
 			return route.Path != "/x" || in != ParamInHeader || name != "X-Debug"
 		}}, read: func(c fiber.Ctx) { c.Get("X-Debug"); c.Query("page") }, want: only("query:page", stringSchema)},
 		{
-			name: "not the key of a scheme the config declares", cfg: Config{SecuritySchemes: map[string]any{"key": map[string]any{"type": "apiKey", "in": "header", "name": "X-API-Key"}}},
-			read: func(c fiber.Ctx) { c.Get("X-Api-Key"); c.Query("page") }, want: only("query:page", stringSchema),
+			name: "not the key of a scheme the route asks for", read: func(c fiber.Ctx) { c.Get("X-Api-Key"); c.Query("page") }, want: only("query:page", stringSchema),
+			cfg: Config{SecuritySchemes: map[string]any{"key": map[string]any{"type": "apiKey", "in": "header", "name": "X-API-Key"}}, Security: []map[string][]string{{"key": {}}}},
+		},
+		{
+			name: "the key of a scheme that the route does not ask for", read: func(c fiber.Ctx) { c.Get("X-Api-Key") }, want: only("header:X-Api-Key", stringSchema),
+			cfg: Config{SecuritySchemes: map[string]any{"key": map[string]any{"type": "apiKey", "in": "header", "name": "X-API-Key"}}},
 		},
 		{
 			name: "not the key that keyauth reads", middleware: keyAuthFrom(extractors.FromCustom("X-Key", func(fiber.Ctx) (string, error) { return "k", nil })),
@@ -143,11 +165,13 @@ func Test_OpenAPI_LearnReads(t *testing.T) {
 			if tc.want == nil {
 				tc.want = map[string]map[string]any{}
 			}
-			published := "/x"
-			if tc.path != "" {
-				published = "/x/{id}"
+			if tc.published == "" {
+				tc.published = "/x"
+				if tc.path != "" {
+					tc.published = "/x/{id}"
+				}
 			}
-			op := modelOperation(t, mountedSpec(t, app), published, "get")
+			op := modelOperation(t, mountedSpec(t, app), tc.published, "get")
 			require.Equal(t, tc.want, paramSchemas(t, op))
 			require.NotContains(t, op, "requestBody")
 		})
@@ -236,6 +260,43 @@ func Test_OpenAPI_LearnReadsOfWhom(t *testing.T) {
 			app.Get("/api/y", page)
 			app.Get("/other", page)
 		}, want: map[string][]string{"/api/x": {"header:X-Tenant", "query:page"}, "/api/y": {"header:X-Tenant"}, "/other": {}}},
+		{name: "a Use handler, on the routes whose parameter is the one it reads", register: func(app *fiber.App) {
+			app.Use("/:scope", func(c fiber.Ctx) error {
+				var p struct {
+					Scope int `uri:"scope"`
+				}
+				_ = c.Bind().URI(&p) //nolint:errcheck // learned, not checked
+				fiber.Params[int](c, "scope")
+				return c.Next()
+			})
+			app.Get("/api/x", page)
+			app.Get("/:scope/y", page)
+			app.Get("/:org/z/:scope", page)
+		}, want: map[string][]string{"/api/x": {"query:page"}, "/{scope}/y": {"path:scope=integer"}, "/{org}/z/{scope}": {"path:org=string", "path:scope=string"}}},
+		{name: "a hook that reads and binds once the request is answered", register: func(app *fiber.App) {
+			app.Hooks().OnResponse(func(c fiber.Ctx) {
+				var h orderHeaders
+				_ = c.Bind().Header(&h) //nolint:errcheck // learned, not checked
+				c.Get("X-Client-Version")
+			})
+			app.Get("/api/x", page)
+		}, want: map[string][]string{"/api/x": {"query:page"}}},
+		{name: "a middleware that recovers", register: func(app *fiber.App) {
+			app.Use(func(c fiber.Ctx) (err error) { //nolint:nonamedreturns // set once a handler panicked
+				defer func() {
+					if recover() != nil {
+						c.Get("X-Trace")
+						err = c.SendStatus(fiber.StatusOK)
+					}
+				}()
+				return c.Next()
+			})
+			app.Get("/api/x", func(c fiber.Ctx) error { c.Query("page"); panic("x") })
+		}, want: map[string][]string{"/api/x": {"query:page"}}},
+		{name: "the Next function of openapi.New", register: func(app *fiber.App) {
+			app.Use(New(Config{Next: func(c fiber.Ctx) bool { return c.Get("X-Docs") == "off" }}))
+			app.Get("/api/x", page)
+		}, want: map[string][]string{"/api/x": {"query:page"}}},
 		{name: "a handler after c.Next()", register: func(app *fiber.App) {
 			app.Use(func(c fiber.Ctx) error { err := c.Next(); c.Get("X-After"); return err })
 			app.Get("/api/x", page)
@@ -273,7 +334,14 @@ func Test_OpenAPI_LearnReadsOfWhom(t *testing.T) {
 				apptest.Expect(t, app, "/api/x", fiber.StatusOK)
 				spec := mountedSpec(t, app)
 				for path, want := range tc.want {
-					require.ElementsMatch(t, want, rfKeys(chainParams(t, modelOperation(t, spec, path, "get"))), path)
+					var got []string
+					for key, schema := range paramSchemas(t, modelOperation(t, spec, path, "get")) {
+						if strings.HasPrefix(key, "path:") {
+							key += "=" + requireString(t, schema["type"])
+						}
+						got = append(got, key)
+					}
+					require.ElementsMatch(t, want, got, path)
 				}
 			})
 		}
@@ -335,9 +403,11 @@ func Test_OpenAPI_LearnReadForms(t *testing.T) {
 	bindForm := func(c fiber.Ctx) { var p profile; _ = c.Bind().Form(&p) }             //nolint:errcheck // learned, not checked
 	bindBody := func(c fiber.Ctx) { var p profile; _ = c.Bind().Body(&p) }             //nolint:errcheck // learned, not checked
 	bindFilter := func(c fiber.Ctx) { var s search; _ = c.Bind().Form(&s) }            //nolint:errcheck // learned, not checked
+	bindAll := func(c fiber.Ctx) { var p profile; _ = c.Bind().All(&p) }               //nolint:errcheck // learned, not checked
 	bindJSON := func(c fiber.Ctx) { var p profile; _ = c.Bind().JSON(&p) }             //nolint:errcheck // learned, not checked
 	readName := func(c fiber.Ctx) { c.FormValue("name"); c.FormValue("me@home.test") } // one the struct has, and one that is data
 	inForm := componentRef("profile_form")
+	priceEncoding := map[string]any{"price": map[string]any{"style": "deepObject", "explode": true}}
 	for _, tc := range []struct {
 		declare func(doc *RouteDoc)
 		want    map[string]any // the content of the body
@@ -349,10 +419,26 @@ func Test_OpenAPI_LearnReadForms(t *testing.T) {
 		{name: "a value and a file", reads: []func(fiber.Ctx){readTitle, readAvatar}, want: uploads(object(both))},
 		{name: "a file beside a bound form", reads: []func(fiber.Ctx){bindForm, readName, readAvatar}, want: uploads(map[string]any{"allOf": []any{inForm, object(avatar)}})},
 		{name: "a value beside a bound form", reads: []func(fiber.Ctx){readTitle, bindForm}, want: forms(map[string]any{"allOf": []any{inForm, object(title)}})},
-		{name: "a file beside a bound body", reads: []func(fiber.Ctx){bindBody, readAvatar}, want: uploads(map[string]any{"allOf": []any{inForm, object(avatar)}})},
+		{name: "a file beside a bound body, which can be JSON as well", reads: []func(fiber.Ctx){bindBody, readAvatar}, want: map[string]any{
+			fiber.MIMEApplicationJSON: map[string]any{"schema": componentRef("profile")},
+			fiber.MIMEMultipartForm:   map[string]any{"schema": map[string]any{"allOf": []any{inForm, object(avatar)}}},
+		}},
+		{name: "a value beside a bound body that has it", reads: []func(fiber.Ctx){bindBody, readName}, want: map[string]any{
+			fiber.MIMEApplicationJSON: map[string]any{"schema": componentRef("profile")},
+			fiber.MIMEApplicationForm: map[string]any{"schema": inForm}, fiber.MIMEMultipartForm: map[string]any{"schema": inForm},
+		}},
+		{name: "a file beside all that is bound", reads: []func(fiber.Ctx){bindAll, readAvatar}, want: map[string]any{
+			fiber.MIMEApplicationJSON: map[string]any{"schema": componentRef("profile")},
+			fiber.MIMEMultipartForm:   map[string]any{"schema": map[string]any{"allOf": []any{inForm, object(avatar)}}},
+		}},
+		{name: "a file that is also read as a value", reads: []func(fiber.Ctx){readAvatar, func(c fiber.Ctx) { c.FormValue("avatar") }}, want: uploads(object(avatar))},
+		{name: "a value that is also read as a file", reads: []func(fiber.Ctx){func(c fiber.Ctx) { c.FormValue("avatar") }, readAvatar}, want: uploads(object(avatar))},
+		{name: "a key of a bound object", reads: []func(fiber.Ctx){bindFilter, func(c fiber.Ctx) { c.FormValue("price[min]") }}, want: map[string]any{
+			fiber.MIMEApplicationForm: map[string]any{"schema": componentRef("search_form"), "encoding": priceEncoding}, fiber.MIMEMultipartForm: map[string]any{"schema": componentRef("search_form"), "encoding": priceEncoding},
+		}},
 		{name: "a file beside a bound form with a nested struct, which keeps its encoding", reads: []func(fiber.Ctx){bindFilter, readAvatar}, want: map[string]any{
 			fiber.MIMEMultipartForm: map[string]any{
-				"schema": map[string]any{"allOf": []any{componentRef("search_form"), object(avatar)}}, "encoding": map[string]any{"price": map[string]any{"style": "deepObject", "explode": true}},
+				"schema": map[string]any{"allOf": []any{componentRef("search_form"), object(avatar)}}, "encoding": priceEncoding,
 			},
 		}},
 		{name: "a value beside a bound form that has it", reads: []func(fiber.Ctx){bindForm, readName}, want: forms(inForm)},

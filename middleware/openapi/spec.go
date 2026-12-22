@@ -596,18 +596,17 @@ func (b *specBuilder) declareParameters(r *fiber.Route, facts *routeFacts) {
 		return
 	}
 	facts.parametersDeclared = true
-	bound := expandParameterModels(facts.bound, b.reg)
-	inferred := middlewareParameters(r.Method, facts, b.cfg)
+	facts.inferred = append(expandParameterModels(facts.bound, b.reg), middlewareParameters(r.Method, facts, b.cfg)...)
 	if facts.doc.strictQuery {
 		// The route refuses a query parameter that its request type does not declare, whoever reads it.
-		inferred = slices.DeleteFunc(inferred, func(p RouteParameter) bool { return p.In == ParamInQuery })
+		facts.inferred = slices.DeleteFunc(facts.inferred, func(p RouteParameter) bool { return effectiveLocation(p.In) == ParamInQuery })
 	}
 	for i := range b.cfg.Middleware {
 		if facts.chain.has(kindCustom + middlewareKind(i)) {
-			inferred = append(inferred, b.cfg.Middleware[i].Parameters...)
+			facts.declared = append(facts.declared, b.cfg.Middleware[i].Parameters...)
 		}
 	}
-	facts.declared = slices.Concat(bound, inferred, expandParameterModels(facts.doc.ParameterModels, b.reg))
+	facts.declared = append(facts.declared, expandParameterModels(facts.doc.ParameterModels, b.reg)...)
 }
 
 func (b *specBuilder) addVariant(r *fiber.Route, facts *routeFacts, variant *pathVariant) {
@@ -693,10 +692,15 @@ func (b *specBuilder) buildOperation(r *fiber.Route, facts *routeFacts, variant 
 		params = append(params, param)
 		paramIndex[parameterKey{param.In, param.Name}] = len(params) - 1
 	}
-	// What Config.Defaults supplies comes first, so a declared parameter of the same name and location replaces it.
-	declared := append(slices.Clone(facts.defaultParams), facts.declared...)
-	declared = append(declared, doc.Parameters...)
-	declared = append(declared, b.readParameters(r, facts, declared)...)
+	// What Config.Defaults supplies comes first, so a declared parameter of the same name and location replaces it. A
+	// parameter of the operation would also replace one that Config.PathItems declares for the path, so what is only
+	// inferred of it is left out.
+	shared := cfg.PathItems[variant.Path].Parameters
+	inferred := slices.DeleteFunc(slices.Clone(facts.inferred), func(p RouteParameter) bool {
+		return documents(shared, effectiveLocation(p.In), p.Name, false)
+	})
+	declared := slices.Concat(facts.defaultParams, inferred, facts.declared, doc.Parameters)
+	declared = append(declared, b.readParameters(r, facts, append(slices.Clone(shared), declared...))...)
 	extras := remapRouteParameters(declared, variant.PathParamAliases, variant.ParamNames)
 	extras = settleCookieStyle(extras, b.dialect)
 	if b.dialect.hasQuerystringLocation() {

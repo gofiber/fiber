@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"html"
 	"maps"
 	"reflect"
@@ -369,11 +370,20 @@ func Test_OpenAPI_StrictRouteLeavesOutMiddlewareQueries(t *testing.T) {
 	}
 	list := func(_ fiber.Ctx, in *filter) (*filter, error) { return in, nil }
 	app := fiber.New()
+	Learn(app)
+	app.Use(func(c fiber.Ctx) error {
+		var in struct {
+			Debug string `query:"debug"`
+		}
+		return errors.Join(c.Bind().Query(&in), c.Next())
+	})
 	Typed(app, fiber.MethodGet, "/strict", list, WithMiddleware(paginate.New()), WithStrict())
 	Typed(app, fiber.MethodGet, "/typed", list, WithMiddleware(paginate.New()))
-	spec := modelSpec(t, app)
+	app.Use(New())
+	apptest.Expect(t, app, "/strict?debug=1", fiber.StatusBadRequest)
+	spec := mountedSpec(t, app)
 	require.ElementsMatch(t, []string{"query:page"}, rfKeys(chainParams(t, modelOperation(t, spec, "/strict", "get"))))
-	require.ElementsMatch(t, []string{"query:page", "query:limit", "query:offset", "query:cursor"}, rfKeys(chainParams(t, modelOperation(t, spec, "/typed", "get"))))
+	require.ElementsMatch(t, []string{"query:page", "query:limit", "query:offset", "query:cursor", "query:debug"}, rfKeys(chainParams(t, modelOperation(t, spec, "/typed", "get"))))
 	apptest.Expect(t, app, "/strict?page=2", fiber.StatusOK)
 	apptest.Expect(t, app, "/strict?limit=5", fiber.StatusBadRequest)
 }

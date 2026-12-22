@@ -366,8 +366,8 @@ type ReadData struct {
 	Source string
 	// Handler is the index, among the handlers of c.Route(), of the one that reads.
 	Handler int
-	// AfterNext is set for a read after c.Next() returned, and for one of the app's ErrorHandler. c.Route() and Handler
-	// then tell which handler was started last, and not the one that reads.
+	// AfterNext is set for a read after c.Next() returned, and for one of the app's ErrorHandler or of a handler of
+	// another hook. c.Route() and Handler then tell which handler was started last, and not the one that reads.
 	AfterNext bool
 }
 
@@ -378,16 +378,14 @@ type ReadData struct {
 func (r *DefaultReq) reportRead(key, source string, typ reflect.Type) {
 	c := r.c
 	handlers := c.app.hooks.onRead.Load()
-	if handlers == nil || c.timedOut() {
+	if handlers == nil || c.timedOut() || !c.silenceReads() {
 		return
 	}
-	state := c.reader.Or(readerReported)
-	if state&readerReported != 0 {
-		return
-	}
-	defer c.reader.And(^readerReported) // also when a handler panics
+	defer c.resumeReads() // also when a handler panics
+	was := c.leaveRoute() // what a handler of the hook binds is not of the route
+	defer c.returnToRoute(was)
 	ctx := c.ctxForHandlers()
-	data := ReadData{Type: typ, Key: key, Source: source, Handler: c.indexHandler, AfterNext: state&readerAfterNext != 0}
+	data := ReadData{Type: typ, Key: key, Source: source, Handler: c.indexHandler, AfterNext: was&readerAfterNext != 0}
 	for _, handler := range *handlers {
 		handler(ctx, data)
 	}
@@ -412,9 +410,12 @@ func (r *DefaultReq) headerAs(key string, typ reflect.Type) string {
 // paramAs returns a route parameter for the function Params, which parses it into typ. It reads with the Params method
 // of ctx, which a custom context may override, and which does not report the read again.
 func (r *DefaultReq) paramAs(ctx Ctx, key string, typ reflect.Type) string {
+	if !r.c.app.tellsReader.Load() {
+		return ctx.Params(key)
+	}
 	r.reportRead(key, BindSourceURI, typ)
-	if r.c.reader.Or(readerReported)&readerReported == 0 {
-		defer r.c.reader.And(^readerReported)
+	if r.c.silenceReads() {
+		defer r.c.resumeReads()
 	}
 	return ctx.Params(key)
 }

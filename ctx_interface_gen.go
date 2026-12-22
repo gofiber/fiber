@@ -105,8 +105,16 @@ type Ctx interface {
 	timedOut() bool
 	// isAfterNext reports whether the running handler need not be the one at indexHandler of route.
 	isAfterNext() bool
-	// runErrorHandler runs an error handler, whose binds and reads are those of no handler of the route.
-	runErrorHandler(handler ErrorHandler, ctx Ctx, err error) error
+	// leaveRoute notes that what runs next is no handler of the route, but the ErrorHandler or a handler of a hook. It
+	// returns what returnToRoute needs to put back.
+	leaveRoute() (was uint32)
+	// returnToRoute undoes leaveRoute.
+	returnToRoute(was uint32)
+	// silenceReads stops the reports of reads, for a bind and a read that report themselves, and reports whether it did:
+	// resumeReads then has to be called.
+	silenceReads() bool
+	// resumeReads undoes silenceReads.
+	resumeReads()
 	// RestartRouting instead of going to the next handler. This may be useful after
 	// changing the request path. Note that handlers might be executed again.
 	RestartRouting() error

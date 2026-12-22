@@ -1924,7 +1924,7 @@ func (app *App) ErrorHandler(ctx Ctx, err error) error {
 // runErrorHandler runs an error handler, whose reads and binds are reported as those of no handler of the route.
 func (app *App) runErrorHandler(handler ErrorHandler, ctx Ctx, err error) error {
 	if app.tellsReader.Load() {
-		return ctx.runErrorHandler(handler, ctx, err)
+		defer ctx.returnToRoute(ctx.leaveRoute())
 	}
 	return handler(ctx, err)
 }

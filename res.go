@@ -201,6 +201,9 @@ func runOnEncode(c *DefaultCtx, handlers []OnEncodeHandler, value any, mediaType
 	}
 	c.isReportingEncode = true
 	defer func() { c.isReportingEncode = false }() // also when a handler panics
+	if c.app.tellsReader.Load() {
+		defer c.returnToRoute(c.leaveRoute())
+	}
 	ctx := c.ctxForHandlers()
 	data := EncodeData{Value: value, MediaType: mediaType, Status: c.fasthttp.Response.StatusCode()}
 	for _, handler := range handlers {

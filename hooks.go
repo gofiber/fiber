@@ -385,6 +385,9 @@ func runOnResponse(c Ctx, handlers []OnResponseHandler) {
 	if c.RequestCtx().LastTimeoutErrorResponse() != nil {
 		return
 	}
+	if c.App().tellsReader.Load() {
+		c.leaveRoute()
+	}
 	for _, handler := range handlers {
 		handler(c)
 	}
@@ -396,7 +399,8 @@ func runOnResponse(c Ctx, handlers []OnResponseHandler) {
 // methods that return every value, such as Queries, those for one header, such as UserAgent, and c.Bind() are not
 // reported, nor is what Fiber reads itself outside its middleware, what a handler of the hook reads with the context it
 // receives, or what is read after a timeout answered the request. It runs on the goroutine of the reader, for every
-// request, so keep it cheap. Two goroutines of one request that read at the same time may be reported as one. Register
+// request, so keep it cheap. With a handler registered, no goroutine may read from the context while the handler that
+// started it calls Next, which is a data race then, and of two reads at the same time one may not be reported. Register
 // it during setup; a nil handler is ignored.
 func (h *Hooks) OnRead(handler ...OnReadHandler) {
 	addRequestHandlers(h.app, &h.onRead, handler)

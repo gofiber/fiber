@@ -1222,6 +1222,14 @@ func Test_Hook_OnReadTellsTheReader(t *testing.T) {
 		}
 	}
 	onNext := func(c Ctx) error { return c.Next() }
+	recovering := func(c Ctx) (err error) { //nolint:nonamedreturns // set once a handler panicked
+		defer func() {
+			if recover() != nil {
+				err = read("recover", func(c Ctx) error { return c.SendStatus(StatusTeapot) })(c)
+			}
+		}()
+		return c.Next()
+	}
 	restart := func(c Ctx) error {
 		if c.Query("again") != "" {
 			return c.Next()
@@ -1261,6 +1269,20 @@ func Test_Hook_OnReadTellsTheReader(t *testing.T) {
 			app.Get("/fails", func(Ctx) error { return ErrTeapot })
 		}, want: []seen{{"error-before", "/fails", 0, true}, {"error-after", "/fails", 0, true}}},
 		{name: "an error handler for a path no route has", target: "/nope", want: []seen{{"error-before", "/nope", 0, true}, {"error-after", "/nope", 0, true}}},
+		{name: "a middleware that recovers once a handler panicked", target: "/p", register: func(app *App) {
+			app.Use(recovering)
+			app.Get("/p", read("one", func(Ctx) error { panic("p") }))
+		}, want: []seen{{"one-before", "/p", 0, false}, {"recover-before", "/p", 0, true}, {"recover-after", "/p", 0, true}}},
+		{name: "a middleware that recovers once a handler panicked behind restarted routing", target: "/r", register: func(app *App) {
+			app.Use(recovering, restart)
+			app.Get("/r", func(c Ctx) error {
+				if c.Locals("ran") == nil {
+					c.Locals("ran", true)
+					return nil
+				}
+				panic("r")
+			})
+		}, want: []seen{{"recover-before", "/r", 0, true}, {"recover-after", "/r", 0, true}}},
 		{name: "a handler that calls the error handler", target: "/x", register: func(app *App) {
 			app.Get("/x", read("one", func(c Ctx) error { return c.App().ErrorHandler(c, ErrTeapot) }))
 		}, want: []seen{
@@ -1316,6 +1338,80 @@ func Test_Hook_OnReadOfAStream(t *testing.T) {
 			require.True(t, got["X-Log"].AfterNext, "the middleware in front")
 			require.Equal(t, ReadData{Type: reflect.TypeFor[string](), Key: "topic", Source: BindSourceQuery, Handler: 1}, got["topic"])
 			require.Equal(t, "/events", route)
+		})
+	}
+}
+
+// Test_Hook_OnReadOfHooks pins that what the handlers of the other hooks read and bind is not taken for that of the
+// handler they interrupt, or that answered.
+func Test_Hook_OnReadOfHooks(t *testing.T) {
+	t.Parallel()
+	for kind, newApp := range onReadApps() {
+		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
+			app := newApp()
+			got := map[string]bool{} // whether each read, and the bind behind it, is AfterNext
+			look := func(c Ctx, key string) {
+				c.Get(key)
+				var h struct {
+					A string `header:"A"`
+				}
+				require.NoError(t, c.Bind().Header(&h))
+			}
+			app.Hooks().OnRead(func(_ Ctx, data ReadData) { got[data.Key] = data.AfterNext })
+			var binds []bool
+			app.Hooks().OnBind(func(c Ctx, data BindData) {
+				binds = append(binds, data.AfterNext)
+				c.Get("X-OnBind")
+			})
+			app.Hooks().OnEncode(func(c Ctx, _ EncodeData) { look(c, "X-OnEncode") })
+			app.Hooks().OnResponse(func(c Ctx) { look(c, "X-OnResponse") })
+			app.Get("/", func(c Ctx) error {
+				look(c, "X-First")
+				err := c.JSON(1)
+				look(c, "X-Last")
+				return err
+			})
+			apptest.Expect(t, app, "/", StatusOK)
+			require.Equal(t, map[string]bool{"X-First": false, "X-OnBind": true, "X-OnEncode": true, "X-Last": false, "X-OnResponse": true}, got)
+			require.Equal(t, []bool{false, true, false, true}, binds, "of the handler, OnEncode, the handler and OnResponse")
+		})
+	}
+}
+
+// Test_Hook_OnReadLeavesOutBinds pins that a bind is not reported as reads: OnBind reports it, also when it reads the
+// route parameters with the Params method of a custom context.
+func Test_Hook_OnReadLeavesOutBinds(t *testing.T) {
+	t.Parallel()
+	for kind, newApp := range onReadApps() {
+		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
+			app := newApp()
+			var keys []string
+			app.Hooks().OnRead(func(_ Ctx, data ReadData) {
+				keys = append(keys, data.Key)
+				require.False(t, data.AfterNext)
+			})
+			var sources []string
+			app.Hooks().OnBind(func(_ Ctx, data BindData) {
+				sources = append(sources, data.Source)
+				require.False(t, data.AfterNext, "the bind before leaves nothing behind")
+			})
+			app.Get("/orders/:id/:item", func(c Ctx) error {
+				var in struct {
+					ID int `uri:"id"`
+				}
+				require.NoError(t, c.Bind().URI(&in))
+				require.Equal(t, 7, in.ID)
+				in.ID = 0
+				require.NoError(t, c.Bind().All(&in))
+				require.Equal(t, 7, in.ID)
+				c.Params("item")
+				return nil
+			})
+			apptest.Expect(t, app, "/orders/7/x", StatusOK)
+			require.Equal(t, []string{"item"}, keys)
+			require.Equal(t, []string{BindSourceURI, BindSourceAll}, sources)
 		})
 	}
 }

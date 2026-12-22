@@ -393,8 +393,9 @@ func (c *DefaultCtx) Next() error {
 // The bits of DefaultCtx.reader. A goroutine that a handler started may read beside the handlers in front of it, so
 // they are atomic, and they share one field, as the context fills its cache lines to the last byte.
 const (
-	// readerAfterNext is set when Next has returned to the running handler, or the ErrorHandler runs: the handler at
-	// indexHandler of route is not the running one then. It is kept only for an app with a hook that is told it.
+	// readerAfterNext is set when Next has returned to the running handler, and while the ErrorHandler or a handler of a
+	// hook runs: the handler at indexHandler of route is not the running one then. It is kept only for an app with a hook
+	// that is told it.
 	readerAfterNext uint32 = 1 << iota
 	// readerReported is set while the OnRead handlers run, whose own reads are not reported.
 	readerReported
@@ -403,16 +404,15 @@ const (
 // nextTellingReader is Next, once it has moved on, for an app whose hooks are told which handler binds or reads.
 func (c *DefaultCtx) nextTellingReader() error {
 	c.reader.And(^readerAfterNext)
-	var err error
-	switch {
-	case c.indexHandler < len(c.route.Handlers):
-		err = c.route.Handlers[c.indexHandler](c.ctxForHandlers())
-	case c.handlerCtx != nil:
-		_, err = c.app.nextCustom(c.handlerCtx)
-	default:
-		_, err = c.app.next(c)
+	defer c.reader.Or(readerAfterNext) // also when a handler panics: a middleware in front may recover, and read
+	if c.indexHandler < len(c.route.Handlers) {
+		return c.route.Handlers[c.indexHandler](c.ctxForHandlers())
 	}
-	c.reader.Or(readerAfterNext)
+	if c.handlerCtx != nil {
+		_, err := c.app.nextCustom(c.handlerCtx)
+		return err
+	}
+	_, err := c.app.next(c)
 	return err
 }
 
@@ -427,14 +427,28 @@ func (c *DefaultCtx) isAfterNext() bool {
 	return c.timedOut() || c.reader.Load()&readerAfterNext != 0
 }
 
-// runErrorHandler runs an error handler, whose binds and reads are those of no handler of the route.
-func (c *DefaultCtx) runErrorHandler(handler ErrorHandler, ctx Ctx, err error) error {
-	was := c.reader.Or(readerAfterNext)
-	err = handler(ctx, err)
+// leaveRoute notes that what runs next is no handler of the route, but the ErrorHandler or a handler of a hook. It
+// returns what returnToRoute needs to put back.
+func (c *DefaultCtx) leaveRoute() (was uint32) { //nolint:nonamedreturns // it reads better named
+	return c.reader.Or(readerAfterNext)
+}
+
+// returnToRoute undoes leaveRoute.
+func (c *DefaultCtx) returnToRoute(was uint32) {
 	if was&readerAfterNext == 0 {
 		c.reader.And(^readerAfterNext)
 	}
-	return err
+}
+
+// silenceReads stops the reports of reads, for a bind and a read that report themselves, and reports whether it did:
+// resumeReads then has to be called.
+func (c *DefaultCtx) silenceReads() bool {
+	return c.reader.Or(readerReported)&readerReported == 0
+}
+
+// resumeReads undoes silenceReads.
+func (c *DefaultCtx) resumeReads() {
+	c.reader.And(^readerReported)
 }
 
 // RestartRouting instead of going to the next handler. This may be useful after
@@ -447,14 +461,15 @@ func (c *DefaultCtx) RestartRouting() error {
 	c.indexRoute = -1
 	// Path may have changed; invalidate the lookahead index
 	c.firstMatchIndex = -1
-	c.reader.And(^readerAfterNext)
-	var err error
-	if c.handlerCtx != nil {
-		_, err = c.app.nextCustom(c.handlerCtx)
-	} else {
-		_, err = c.app.next(c)
+	if c.app.tellsReader.Load() {
+		c.reader.And(^readerAfterNext)
+		defer c.reader.Or(readerAfterNext) // as in nextTellingReader
 	}
-	c.reader.Or(readerAfterNext)
+	if c.handlerCtx != nil {
+		_, err := c.app.nextCustom(c.handlerCtx)
+		return err
+	}
+	_, err := c.app.next(c)
 	return err
 }
 

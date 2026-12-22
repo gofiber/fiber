@@ -215,13 +215,23 @@ func (cover *coveringMiddleware) covers(route *fiber.Route, host string, equal s
 	return hostCovers(cover.domain, host) && coversRoute(cover.prefix, route.Path, equal)
 }
 
-// coveringBinds returns the binds learned for the Use routes that cover the route, in registration order.
+// coveringBinds returns the binds learned for the Use routes that cover the route, in registration order. One of the path
+// parameters is that of the route only when the patterns have those they share at the same place.
 func coveringBinds(covering []coveringMiddleware, route *fiber.Route, equal segmentEqual) []bindDoc {
 	host, _ := effectiveHost(route.Domains())
 	var learned []bindDoc
 	for i := range covering {
-		if cover := &covering[i]; len(cover.learned) > 0 && cover.covers(route, host, equal) {
-			learned = append(learned, cover.learned...)
+		cover := &covering[i]
+		if len(cover.learned) == 0 || !cover.covers(route, host, equal) {
+			continue
+		}
+		moved := slices.ContainsFunc(route.Params, func(name string) bool {
+			return paramSegment(cover.prefix, name) >= 0 && !sameParam(cover.prefix, route.Path, name)
+		})
+		for _, bind := range cover.learned {
+			if bind.source != fiber.BindSourceURI || !moved {
+				learned = append(learned, bind)
+			}
 		}
 	}
 	return learned

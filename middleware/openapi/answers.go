@@ -281,7 +281,10 @@ func (b *specBuilder) addAnswered(responses map[string]response, doc *Operation,
 			configured, mediaType, ok := configuredResponse(facts, b.cfg, status)
 			switch {
 			case ok:
-				declared, isDeclared, produces = configured, true, ""
+				declared, isDeclared = configured, true
+				if status[0] != '2' || mediaType != produces {
+					produces = "" // the route's media type is that of its success
+				}
 				resp = convertRouteResponses(map[string]RouteResponse{status: configured}, mediaType, b.reg)[status]
 			case produces != "" && status[0] == '2' && sentBody(answers):
 				isDeclared = true

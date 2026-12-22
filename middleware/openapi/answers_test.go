@@ -267,6 +267,9 @@ func Test_OpenAPI_LearnFillsIn(t *testing.T) {
 		{name: "not the media type of Produces, without a response", declare: func(doc *RouteDoc) { doc.Produces("application/vnd.api+json") }, want: answeredWith("Created", "application/vnd.api+json", nil)},
 		{name: "the body of the media type of Produces", declare: func(doc *RouteDoc) { doc.Produces(fiber.MIMEApplicationJSON) }, want: answeredWith("Created", fiber.MIMEApplicationJSON, user)},
 		{name: "a description of Defaults", cfg: Config{Defaults: []Defaults{{PathPrefix: "/", Responses: map[int]RouteResponse{fiber.StatusCreated: {Description: "Made"}}}}}, want: answeredWith("Made", fiber.MIMEApplicationJSON, user)},
+		{name: "not the media type of Produces under Defaults", declare: func(doc *RouteDoc) { doc.Produces("application/vnd.api+json") }, cfg: Config{
+			Defaults: []Defaults{{PathPrefix: "/", Responses: map[int]RouteResponse{fiber.StatusCreated: {Description: "Made"}}}},
+		}, want: answeredWith("Made", "application/vnd.api+json", nil)},
 		{name: "a description of Config.Middleware", cfg: Config{Middleware: []MiddlewareDoc{{
 			Name: "marker", Handler: marker, Responses: map[int]RouteResponse{fiber.StatusCreated: {Description: "Made"}},
 		}}}, want: answeredWith("Made", fiber.MIMEApplicationJSON, user)},
