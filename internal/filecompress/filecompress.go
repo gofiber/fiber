@@ -240,7 +240,7 @@ func (s *server) refresh(header *fasthttp.ResponseHeader, e *entry, since time.T
 		return nil
 	}
 	defer file.Close() //nolint:errcheck // it was only read
-	if v := e.version.Load(); v != nil && v.unchanged(info) {
+	if v := e.version.Load(); v != nil && v.unchanged(info, time.Now()) {
 		return v
 	}
 	return s.update(file, info, header, e, since)

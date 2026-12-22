@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-	"testing/fstest"
 	"time"
 
 	"github.com/gofiber/utils/v2"
@@ -125,37 +124,36 @@ func Test_Version_Current(t *testing.T) {
 // A file is only taken for the one that was read without reading it again if nothing about it can have changed since.
 func Test_Content_Unchanged(t *testing.T) {
 	t.Parallel()
-	written := time.Now().Add(-time.Hour)
-	file := func(date time.Time) fs.FileInfo {
-		name := filepath.Join(t.TempDir(), "page.html")
-		require.NoError(t, os.WriteFile(name, nil, 0o600))
-		require.NoError(t, os.Chtimes(name, date, date))
-		info, err := os.Stat(name)
+	root, read := testRoot(t, map[string]string{"page.html": "", "other.html": ""}), time.Now()
+	dated := func(name string, date time.Time) fs.FileInfo {
+		file := filepath.Join(root, name)
+		require.NoError(t, os.Chtimes(file, date, date))
+		info, err := os.Stat(file)
 		require.NoError(t, err)
 		return info
 	}
-	page, now := file(written), time.Now()
-	rewritten := fstest.MapFS{"page.html": {ModTime: written.Add(1)}}
-	newer, err := rewritten.Stat("page.html")
-	require.NoError(t, err)
-	settling := file(now)
+	written := read.Add(-time.Hour)
+	page, other, newer := dated("page.html", written), dated("other.html", written), dated("page.html", written.Add(time.Second))
+	settling, later := dated("page.html", read.Add(-settled/2)), dated("page.html", read.Add(time.Hour))
 
 	for _, tc := range []struct {
-		name string
-		info fs.FileInfo
-		read content
-		want bool
+		was, info fs.FileInfo
+		name      string
+		since     time.Duration // the file was read
+		want      bool
 	}{
-		{name: "as it was read", read: content{info: page, read: now}, info: page, want: true},
-		{name: "read a while ago", read: content{info: page, read: now.Add(-trusted)}, info: page},
-		{name: "another file of that date", read: content{info: page, read: now}, info: file(written)},
-		{name: "another date", read: content{info: page, read: now}, info: newer},
-		{name: "written just before", read: content{info: settling, read: now.Add(settled / 2)}, info: settling},
-		{name: "written after", read: content{info: settling, read: now.Add(-1)}, info: settling},
+		{name: "as it was read", was: page, info: page, want: true},
+		{name: "read just now", was: page, info: page, since: trusted - 1, want: true},
+		{name: "read a while ago", was: page, info: page, since: trusted},
+		{name: "another file of that date", was: page, info: other},
+		{name: "another date", was: page, info: newer},
+		{name: "written just before", was: settling, info: settling},
+		{name: "written after", was: later, info: later},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			require.Equal(t, tc.want, tc.read.unchanged(tc.info))
+			c := &content{info: tc.was, read: read}
+			require.Equal(t, tc.want, c.unchanged(tc.info, read.Add(tc.since)))
 		})
 	}
 }

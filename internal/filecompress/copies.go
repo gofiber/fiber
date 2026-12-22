@@ -77,9 +77,9 @@ func (v *version) current(h *fasthttp.ResponseHeader, since time.Time) bool {
 // unchanged reports whether info describes the file that c was read from as it was then. That is not certain, as a file
 // can be written without a sign of it, so this holds for a short time only, and not for a file that was written just
 // before it was read: the date of the next change may be the same.
-func (c *content) unchanged(info fs.FileInfo) bool {
+func (c *content) unchanged(info fs.FileInfo, now time.Time) bool {
 	date := info.ModTime()
-	return time.Since(c.read) < trusted && c.read.Sub(date) > settled && date.Equal(c.info.ModTime()) && os.SameFile(info, c.info)
+	return now.Sub(c.read) < trusted && c.read.Sub(date) > settled && date.Equal(c.info.ModTime()) && os.SameFile(info, c.info)
 }
 
 // copies keeps entries within a limit on the memory they take: past it, the one that was asked for the longest time
