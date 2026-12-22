@@ -654,7 +654,10 @@ func newLocationView(t reflect.Type, location ParamLocation) *sourceView {
 		view.params = make([]string, len(view.paths))
 		for i := range view.params {
 			field := view.typ.Field(i)
-			view.params[i] = bindKey(&field, tag)
+			// The binder fills only the first field with a key.
+			if key := bindKey(&field, tag); !slices.Contains(view.params[:i], key) {
+				view.params[i] = key
+			}
 		}
 	}
 	return view
