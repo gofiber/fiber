@@ -289,6 +289,9 @@ func parseHashedPassword(h string) (passwordVerifier, error) {
 	switch {
 	case strings.HasPrefix(h, "$2"):
 		hash := []byte(h)
+		if _, err := bcrypt.Cost(hash); err != nil {
+			return nil, fmt.Errorf("decode bcrypt password: %w", err)
+		}
 		return func(p string) bool {
 			return bcrypt.CompareHashAndPassword(hash, []byte(p)) == nil
 		}, nil

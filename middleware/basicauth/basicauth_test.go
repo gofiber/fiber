@@ -833,6 +833,34 @@ func Test_BasicAuth_RejectsWrongDigestLength(t *testing.T) {
 	require.False(t, verifiers["john"]("nope"))
 }
 
+func Test_BasicAuth_RejectsMalformedHash(t *testing.T) {
+	t.Parallel()
+	valid, err := bcrypt.GenerateFromPassword([]byte("doe"), bcrypt.MinCost)
+	require.NoError(t, err)
+	tests := []struct {
+		name    string
+		hash    string
+		wantErr string
+	}{
+		{"bcrypt truncated", string(valid[:40]), "decode bcrypt password"},
+		{"bcrypt prefix only", "$2", "decode bcrypt password"},
+		{"bcrypt invalid cost", "$2a$99" + string(valid[6:]), "decode bcrypt password"},
+		{"sha512 not base64", "{SHA512}!", "decode SHA512 password"},
+		{"sha256 not base64", "{SHA256}!", "decode SHA256 password"},
+		{"no prefix not hex or base64", "!", "decode SHA256 password"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			users := map[string]string{"john": tt.hash}
+			_, _, err := buildVerifiers(users)
+			require.ErrorContains(t, err, tt.wantErr)
+			require.Panics(t, func() { New(Config{Users: users}) })
+		})
+	}
+}
+
 func sha256Sum(s string) []byte {
 	sum := sha256.Sum256([]byte(s))
 	return sum[:]

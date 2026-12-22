@@ -94,6 +94,8 @@ match a password, so it is rejected at startup: `New()` panics with
 `ErrInvalidSHA256PasswordLength` or `ErrInvalidSHA512PasswordLength` rather than
 starting with an account that can never authenticate. The most common cause is
 a truncated copy/paste, or a SHA-256 digest stored under the `{SHA512}` prefix.
+`New()` also panics on a bcrypt string that is too short or has an invalid
+version or cost.
 
 Every attempt runs one check per configured hash tier, meaning each algorithm
 and each bcrypt cost in `Users`, whether the user exists or not, so response
