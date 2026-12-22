@@ -875,6 +875,39 @@ func Test_Timeout_OnTimeoutDropsHandlerResponseFlagsOnError(t *testing.T) {
 	apptest.ExpectBody(t, app, "/", fiber.StatusGatewayTimeout, "timed out")
 }
 
+// A close the handler, or the middleware in front, asked for is about the connection, so the OnTimeout response keeps it.
+func Test_Timeout_OnTimeoutKeepsConnectionCloseOnError(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct{ before, handler bool }{
+		"handler":  {handler: true},
+		"in front": {before: true},
+		"neither":  {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Use(func(c fiber.Ctx) error {
+				if tc.before {
+					c.Response().SetConnectionClose()
+				}
+				return c.Next()
+			})
+			app.Get("/", New(func(c fiber.Ctx) error {
+				if tc.handler {
+					c.Response().SetConnectionClose()
+				}
+				return context.DeadlineExceeded
+			}, Config{
+				Timeout:   10 * time.Second,
+				OnTimeout: func(c fiber.Ctx) error { return c.Status(fiber.StatusGatewayTimeout).SendString("timed out") },
+			}))
+
+			resp := apptest.ExpectBody(t, app, "/", fiber.StatusGatewayTimeout, "timed out")
+			require.Equal(t, tc.before || tc.handler, resp.Close)
+		})
+	}
+}
+
 // After the deadline OnTimeout sees the request, locals and response headers as the handler got them.
 func Test_Timeout_OnTimeoutSeesCtxAsHandlerGotIt(t *testing.T) {
 	t.Parallel()
