@@ -284,7 +284,7 @@ For preflight responses only:
 - `Access-Control-Allow-Headers`: lists allowed request headers (or echoes the request)
 - `Access-Control-Max-Age`: cache duration for preflight results (if `MaxAge > 0`, or `0` if `MaxAge < 0`)
 - `Access-Control-Allow-Private-Network`: set to "true" when `AllowPrivateNetwork` is enabled and the preflight carries `Access-Control-Request-Private-Network: true`
-- `Vary`: set to "Access-Control-Request-Method, Access-Control-Request-Headers, Origin"
+- `Vary`: set to "Access-Control-Request-Method, Access-Control-Request-Headers, Origin" (includes `Access-Control-Request-Private-Network` when `AllowPrivateNetwork` is enabled)
 
 ### Common Infrastructure Issues
 
@@ -355,7 +355,7 @@ The middleware sets these `Vary` headers:
 
 - Non-wildcard origins: `Vary: Origin` is set to cache responses per origin
 - Wildcard origins: no `Vary: Origin`; `Access-Control-Allow-Origin: *` is sent whether or not the request carries an `Origin` header, so every stored response serves a cross-origin request
-- Preflight requests: `Vary: Access-Control-Request-Method, Access-Control-Request-Headers, Origin`
+- Preflight requests: `Vary: Access-Control-Request-Method, Access-Control-Request-Headers, Origin` (includes `Access-Control-Request-Private-Network` when `AllowPrivateNetwork` is enabled)
 - OPTIONS without preflight headers: `Vary: Origin`, and `Vary: Origin, Access-Control-Request-Method` when it carries an `Origin`, to avoid cache poisoning
 
 Ensure your infrastructure respects these `Vary` headers for correct caching behavior.
