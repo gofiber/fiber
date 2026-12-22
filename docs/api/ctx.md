@@ -1057,7 +1057,7 @@ app.Get("/", func(c fiber.Ctx) error {
 })
 ```
 
-The weight of an offer is the one of the most specific range matching it (RFC 9110 §12.5.1), so a broad range with a higher weight never overrides a more specific range that lowers or rejects that offer:
+A weight above `1`, the highest there is (RFC 9110 §12.4.2), counts as `1`. The weight of an offer is the one of the most specific range matching it (RFC 9110 §12.5.1), so a broad range with a higher weight never overrides a more specific range that lowers or rejects that offer:
 
 ```go title="Example 3"
 // Accept: text/*;q=1, text/html;q=0.5

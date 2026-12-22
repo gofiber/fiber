@@ -1024,6 +1024,12 @@ func Test_Compress_AcceptEncoding_Negotiation(t *testing.T) {
 		{accept: "gzip;foo=bar;q=0.4, br;q=0.2", encoding: "gzip"},
 		{accept: "gzip;foo=bar", encoding: "gzip"},
 		{accept: "gzip;q=bogus", encoding: "gzip"},
+		// A weight is at most 1, so none outranks a coding the client accepts in full.
+		{accept: "gzip;q=5, br;q=1", encoding: "br"},
+		{accept: "gzip;q=5, br;q=0.9", encoding: "gzip"},
+		// More digits than the grammar allows still say what they say.
+		{accept: "gzip;q=0.0000", encoding: ""},
+		{accept: "gzip;q=0.5, br;q=0.4999", encoding: "gzip"},
 		{accept: "*;foo=bar", encoding: "br"},
 		{accept: "identity", encoding: ""},
 		{accept: "", encoding: ""},

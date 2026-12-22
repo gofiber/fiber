@@ -928,6 +928,9 @@ resolve to the **request**; use `c.Res().Get()`, `c.Res().GetHeaders()`, `c.Res(
 - **Body()**: A `Content-Encoding` that cannot be undone sets `415`, `501` or `413` only while the response has no
   body yet. A middleware that reads `c.Body()` after `c.Next()`, such as the logger's `${body}` tag, no longer
   replaces the status the handler sent.
+- **Accepts(), AcceptsCharsets(), AcceptsEncodings() and AcceptsLanguages()**: A weight above `1`, the highest that
+  [RFC 9110, Section 12.4.2](https://www.rfc-editor.org/rfc/rfc9110#section-12.4.2) allows, counts as `1`.
+  `text/html, application/json;q=5` used to rank JSON first. The compress middleware reads `Accept-Encoding` the same way.
 - **AcceptsEncodings()**: Follows [RFC 9110, Section 12.5.3](https://www.rfc-editor.org/rfc/rfc9110#section-12.5.3).
   `identity`, the absence of a coding, is now acceptable when the `Accept-Encoding` header does not list it, unless
   the header excludes it with `identity;q=0` or `*;q=0`: `c.AcceptsEncodings("br", "identity")` answers `"identity"`

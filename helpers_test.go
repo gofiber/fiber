@@ -477,10 +477,35 @@ func Test_Utils_GetOffer_QualityZeroRejection(t *testing.T) {
 	// The same whitespace must not distort ordering between positive weights.
 	require.Equal(t, "application/json", getOffer([]byte("text/plain;q=0.1 , application/json;q=0.9"), acceptsOfferType, "text/plain", "application/json"))
 
+	// More digits than a qvalue may have (RFC 9110 §12.4.2) still make a refusal.
+	require.Empty(t, getOffer([]byte("text/html;q=0.0000"), acceptsOfferType, "text/html"))
+	require.Empty(t, getOffer([]byte("text/html;level=1;q=0.0000"), acceptsOfferType, "text/html;level=1"))
+
 	// An empty offer is skipped on the resolve-by-specificity path too: the first
 	// match (text/plain, demoted to 0.3 by its own range) loses to text/html.
 	require.Equal(t, "text/html", getOffer([]byte("text/*;q=0.8, text/plain;q=0.3"), acceptsOfferType, "", "text/plain", "text/html"))
 	require.Equal(t, "text/plain", getOffer([]byte("text/*;q=0.8, text/plain;q=0.3"), acceptsOfferType, "", "text/plain"))
+}
+
+// Test_Utils_GetOffer_WeightAboveOne checks that a weight past the 1 that RFC 9110 §12.4.2 allows counts as 1 in
+// both places that read one, so the range does not outrank those the client accepts in full.
+func Test_Utils_GetOffer_WeightAboveOne(t *testing.T) {
+	t.Parallel()
+	for _, header := range []string{
+		"text/html, application/json;q=5",
+		"text/html;q=1, application/json;q=1.5",
+		"text/html;level=1;q=1, application/json;level=1;q=5",
+	} {
+		t.Run(header, func(t *testing.T) {
+			t.Parallel()
+			offers := []string{"text/html", "application/json"}
+			if strings.Contains(header, "level") {
+				offers = []string{"text/html;level=1", "application/json;level=1"}
+			}
+			require.Equal(t, offers[0], getOffer([]byte(header), acceptsOfferType, offers...))
+		})
+	}
+	require.Equal(t, "application/json", getOffer([]byte("text/html;q=0.9, application/json;q=5"), acceptsOfferType, "text/html", "application/json"))
 }
 
 func Benchmark_Utils_GetOffer(b *testing.B) {
