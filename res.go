@@ -335,7 +335,10 @@ func (r *DefaultRes) Attachment(filename ...string) {
 		fname := filepath.Base(filename[0])
 		fname = sanitizeFilename(fname)
 		fname = fallbackFilenameIfInvalid(fname)
-		r.Type(filepath.Ext(fname))
+		// A name without an extension names no type; Type("") would clear the one already set.
+		if ext := filepath.Ext(fname); ext != "" {
+			r.Type(ext)
+		}
 		r.setCanonical(HeaderContentDisposition, contentDispositionAttachment(fname))
 		return
 	}

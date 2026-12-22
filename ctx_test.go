@@ -9648,6 +9648,17 @@ func Test_Ctx_Attachment_Charset(t *testing.T) {
 	require.Equal(t, "image/png", string(c.Response().Header.Peek(HeaderContentType)))
 }
 
+// A filename without an extension names no type, so the one set before is kept.
+func Test_Ctx_Attachment_NoExtensionKeepsType(t *testing.T) {
+	t.Parallel()
+	c := apptest.Ctx(t, New())
+
+	c.Type("pdf")
+	c.Attachment("report")
+	require.Equal(t, "application/pdf", string(c.Response().Header.Peek(HeaderContentType)))
+	require.Equal(t, `attachment; filename="report"`, string(c.Response().Header.Peek(HeaderContentDisposition)))
+}
+
 // Is and Accepts compare the type itself, so they match an extension only while
 // utils.GetMIME answers it without parameters: "text/x-fibercsv; charset=utf-8"
 // is not the "text/x-fibercsv" a request names.
