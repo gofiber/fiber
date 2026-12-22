@@ -272,6 +272,7 @@ Changes to the Fiber hooks include:
 - Improved shutdown hook execution order and reliability
 - Added mutex protection for hook registration and execution
 - Added `OnBind`, which runs for each call of a `Bind` method, such as `Header`, `Query`, `Body` or `All`, before the method decodes anything. It receives the request's context and a `BindData`: the value to bind, its source (`fiber.BindSourceAll` for `All`), the media type of `JSON`, `XML`, `Form`, `CBOR` and `MsgPack`, and whether the bind answers its own `400`. With no handler registered, a bind pays one atomic load. See [OnBind](./api/hooks.md#onbind).
+- Added `OnEncode`, which runs each time `JSON`, `XML`, `CBOR` or `MsgPack` writes a value to the response, also from an error handler. It receives the request's context and an `EncodeData`: the value, the `Content-Type` written with it and the status of the response. With no handler registered, an encode pays one atomic load. See [OnEncode](./api/hooks.md#onencode).
 
 Important: When using shutdown hooks, ensure app.Listen() is called in a separate goroutine:
 

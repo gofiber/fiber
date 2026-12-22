@@ -183,6 +183,31 @@ type ResFmt struct {
 	MediaType string
 }
 
+// EncodeData is what OnEncode handlers receive once JSON, XML, CBOR or MsgPack has written a value to the response.
+type EncodeData struct {
+	// Value is the value that was encoded.
+	Value any
+	// MediaType is the Content-Type written with it, parameters included.
+	MediaType string
+	// Status is the status of the response at that moment; a handler can still change it.
+	Status int
+}
+
+// runOnEncode runs the OnEncode handlers for a value written to the response. What a handler encodes with the context
+// it receives is not reported, so a handler that answers does not run itself again.
+func runOnEncode(c *DefaultCtx, handlers []OnEncodeHandler, value any, mediaType string) {
+	if c.isReportingEncode {
+		return
+	}
+	c.isReportingEncode = true
+	defer func() { c.isReportingEncode = false }() // also when a handler panics
+	ctx := c.ctxForHandlers()
+	data := EncodeData{Value: value, MediaType: mediaType, Status: c.fasthttp.Response.StatusCode()}
+	for _, handler := range handlers {
+		handler(ctx, data)
+	}
+}
+
 // DefaultRes is the default implementation of Res used by DefaultCtx.
 //
 //go:generate ifacemaker --file res.go --struct DefaultRes --iface Res --pkg fiber --output res_interface_gen.go --not-exported true --iface-comment "Res is an interface for response-related Ctx methods."
@@ -823,10 +848,13 @@ func (r *DefaultRes) JSON(data any, ctype ...string) error {
 
 	response := &r.c.fasthttp.Response
 	response.SetBodyRaw(raw)
+	mediaType := MIMEApplicationJSONCharsetUTF8
 	if len(ctype) > 0 {
-		response.Header.SetContentType(ctype[0])
-	} else {
-		response.Header.SetContentType(MIMEApplicationJSONCharsetUTF8)
+		mediaType = ctype[0]
+	}
+	response.Header.SetContentType(mediaType)
+	if handlers := r.c.app.hooks.onEncode.Load(); handlers != nil {
+		runOnEncode(r.c, *handlers, data, mediaType)
 	}
 	return nil
 }
@@ -843,10 +871,13 @@ func (r *DefaultRes) MsgPack(data any, ctype ...string) error {
 
 	response := &r.c.fasthttp.Response
 	response.SetBodyRaw(raw)
+	mediaType := MIMEApplicationMsgPack
 	if len(ctype) > 0 {
-		response.Header.SetContentType(ctype[0])
-	} else {
-		response.Header.SetContentType(MIMEApplicationMsgPack)
+		mediaType = ctype[0]
+	}
+	response.Header.SetContentType(mediaType)
+	if handlers := r.c.app.hooks.onEncode.Load(); handlers != nil {
+		runOnEncode(r.c, *handlers, data, mediaType)
 	}
 	return nil
 }
@@ -863,10 +894,13 @@ func (r *DefaultRes) CBOR(data any, ctype ...string) error {
 
 	response := &r.c.fasthttp.Response
 	response.SetBodyRaw(raw)
+	mediaType := MIMEApplicationCBOR
 	if len(ctype) > 0 {
-		response.Header.SetContentType(ctype[0])
-	} else {
-		response.Header.SetContentType(MIMEApplicationCBOR)
+		mediaType = ctype[0]
+	}
+	response.Header.SetContentType(mediaType)
+	if handlers := r.c.app.hooks.onEncode.Load(); handlers != nil {
+		runOnEncode(r.c, *handlers, data, mediaType)
 	}
 	return nil
 }
@@ -1060,6 +1094,9 @@ func (r *DefaultRes) XML(data any) error {
 	response := &r.c.fasthttp.Response
 	response.SetBodyRaw(raw)
 	response.Header.SetContentType(MIMEApplicationXMLCharsetUTF8)
+	if handlers := r.c.app.hooks.onEncode.Load(); handlers != nil {
+		runOnEncode(r.c, *handlers, data, MIMEApplicationXMLCharsetUTF8)
+	}
 	return nil
 }
 

@@ -21,6 +21,7 @@ Fiber lets you run custom callbacks at specific points in the routing lifecycle.
 - [OnPostShutdown](#onpostshutdown)
 - [OnMount](#onmount)
 - [OnBind](#onbind)
+- [OnEncode](#onencode)
 
 Hooks of one kind run in the order you registered them. At startup, `OnListen` runs first, then `OnPreStartupMessage`, the banner and `OnPostStartupMessage`. At shutdown, `OnPreShutdown` runs before the server drains its connections and `OnPostShutdown` after. A `GracefulContext` that is done while the app is still starting up starts the shutdown as soon as the app has its listener, and a `Shutdown` call made then starts it at once, so the two sequences can overlap: the shutdown hooks can run while the startup hooks are still running, also for a context that was already done, or a `Shutdown` call made, before `Listen` was called (see [Server Shutdown](./fiber.md#server-shutdown)). What a returned error does depends on the hook; see [Errors returned by hooks](#errors-returned-by-hooks).
 
@@ -40,6 +41,7 @@ type OnPreShutdownHandler  = func() error
 type OnPostShutdownHandler = func(error) error
 type OnMountHandler = func(*App) error
 type OnBindHandler = func(c Ctx, data BindData)
+type OnEncodeHandler = func(c Ctx, data EncodeData)
 ```
 
 ## OnRoute
@@ -419,13 +421,70 @@ func main() {
 </TabItem>
 </Tabs>
 
+## OnEncode
+
+Runs each time [`JSON`](./ctx.md#json), [`XML`](./ctx.md#xml), [`CBOR`](./ctx.md#cbor) or [`MsgPack`](./ctx.md#msgpack) writes a value to the response of a request the app serves, also from an error handler. It runs once per call, after the value is encoded and the body and `Content-Type` are written, so an encode that fails is not reported. `JSONP`, whose body is a script, and the methods that send text, bytes, files or streams do not run it. What a handler encodes with the context it receives is not reported, so a handler may answer without running itself again. The callback receives the request's context and an `EncodeData`.
+
+```go title="Signature"
+func (h *Hooks) OnEncode(handler ...OnEncodeHandler)
+```
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `Value` | `any` | The value that was encoded, as passed to the method. |
+| `MediaType` | `string` | The `Content-Type` written with it, parameters included. |
+| `Status` | `int` | The status of the response at that moment. A handler that sets the status after it encodes, or an error handler that answers later, can still change it. |
+
+:::caution
+The handlers run for every encoded response, on the request's goroutine and so concurrently with other requests: keep them cheap and safe for concurrent use, and do not change `Value`, or keep it, `MediaType` or the context after they return. Register them during setup. With none registered, an encode pays one atomic load. A handler registered while the app is serving runs for the encodes that end after it.
+:::
+
+Register the hook on the app that serves the requests, as for [`OnBind`](#onbind): the handlers of a mounted sub-app run with the context of the app it is mounted on.
+
+<Tabs>
+<TabItem value="onencode-example" label="OnEncode Example">
+
+```go
+package main
+
+import (
+    "fmt"
+
+    "github.com/gofiber/fiber/v3"
+)
+
+type Order struct {
+    ID int `json:"id"`
+}
+
+func main() {
+    app := fiber.New()
+
+    app.Hooks().OnEncode(func(c fiber.Ctx, data fiber.EncodeData) {
+        fmt.Printf("%s answers %d with %T\n", c.Route().Path, data.Status, data.Value)
+    })
+
+    app.Post("/orders", func(c fiber.Ctx) error {
+        return c.Status(fiber.StatusCreated).JSON(Order{ID: 1})
+    })
+
+    app.Listen(":3000")
+}
+
+// Result for POST /orders:
+// /orders answers 201 with main.Order
+```
+
+</TabItem>
+</Tabs>
+
 ## Errors returned by hooks
 
-Every hook handler but `OnBind`'s returns an `error`. What Fiber does with it depends on the hook:
+Every hook handler but those of `OnBind` and `OnEncode` returns an `error`. What Fiber does with it depends on the hook:
 
 | Hooks | When a handler returns an error |
 | --- | --- |
 | `OnRoute`, `OnName`, `OnGroup`, `OnGroupName`, `OnMount`, `OnListen` | Fiber panics with the error, so the route registration, the mount or the start fails loudly. |
 | `OnPreStartupMessage`, `OnPostStartupMessage` | Fiber logs the error and skips the remaining hooks of that kind. The app keeps starting. |
 | `OnPreShutdown`, `OnPostShutdown`, `OnFork` | Fiber logs the error and still runs the remaining hooks. |
-| `OnBind` | Does not apply: an `OnBindHandler` returns nothing, and the bind goes on after it. |
+| `OnBind`, `OnEncode` | Does not apply: their handlers return nothing, and the bind or the response goes on after them. |

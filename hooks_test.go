@@ -5,11 +5,14 @@ import (
 	"errors"
 	"os"
 	"runtime"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/fxamacker/cbor/v2"
+	"github.com/shamaton/msgpack/v3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp/fasthttputil"
@@ -872,4 +875,136 @@ func Test_Hooks_OutsideRouterLock(t *testing.T) {
 		<-listening
 		apptest.Bounded(t, boundedTimeout, "OnPreShutdown", func() { require.NoError(t, app.Shutdown()) })
 	})
+}
+
+func Test_Hook_OnEncodeReportsEachEncode(t *testing.T) {
+	t.Parallel()
+	type order struct {
+		ID int `json:"id" xml:"id"`
+	}
+	for _, tc := range []struct {
+		send      func(c Ctx, v any) error
+		name      string
+		mediaType string // "" for a method that reports nothing
+	}{
+		{name: "JSON", send: func(c Ctx, v any) error { return c.JSON(v) }, mediaType: MIMEApplicationJSONCharsetUTF8},
+		{name: "JSON with a content type", send: func(c Ctx, v any) error { return c.JSON(v, "application/problem+json") }, mediaType: "application/problem+json"},
+		{name: "XML", send: Ctx.XML, mediaType: MIMEApplicationXMLCharsetUTF8},
+		{name: "CBOR", send: func(c Ctx, v any) error { return c.CBOR(v) }, mediaType: MIMEApplicationCBOR},
+		{name: "CBOR with a content type", send: func(c Ctx, v any) error { return c.CBOR(v, "application/vnd.a+cbor") }, mediaType: "application/vnd.a+cbor"},
+		{name: "MsgPack", send: func(c Ctx, v any) error { return c.MsgPack(v) }, mediaType: MIMEApplicationMsgPack},
+		{name: "MsgPack with a content type", send: func(c Ctx, v any) error { return c.MsgPack(v, "application/x-msgpack") }, mediaType: "application/x-msgpack"},
+		{name: "JSONP not, whose body is a script", send: func(c Ctx, v any) error { return c.JSONP(v) }},
+		{name: "SendString not", send: func(c Ctx, _ any) error { return c.SendString("{}") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := New(Config{MsgPackEncoder: msgpack.Marshal, CBOREncoder: cbor.Marshal})
+			var reports []EncodeData
+			var written string
+			app.Hooks().OnEncode(func(c Ctx, data EncodeData) {
+				reports = append(reports, data)
+				written = c.Res().Get(HeaderContentType) + " " + strconv.Itoa(len(c.Res().Body()))
+			})
+			c := apptest.Ctx(t, app)
+			v := &order{ID: 7}
+			require.NoError(t, tc.send(c.Status(StatusCreated), v))
+			if tc.mediaType == "" {
+				require.Empty(t, reports)
+				return
+			}
+			require.Equal(t, []EncodeData{{Value: v, MediaType: tc.mediaType, Status: StatusCreated}}, reports)
+			require.Equal(t, tc.mediaType+" "+strconv.Itoa(len(c.Response().Body())), written, "it runs once the response is written")
+		})
+	}
+}
+
+func Test_Hook_OnEncodeSkipsAFailedEncode(t *testing.T) {
+	t.Parallel()
+	app := New()
+	app.Hooks().OnEncode(func(_ Ctx, data EncodeData) { t.Errorf("reported %v", data) })
+	c := apptest.Ctx(t, app)
+	require.Error(t, c.JSON(make(chan int)))
+	require.Error(t, c.XML(map[string]any{"a": 1}))
+}
+
+// Test_Hook_OnEncodeHandlers pins that the handlers run in the order they were registered, over several OnEncode
+// calls, and that a nil handler is dropped rather than called: with nil ones only, nothing is stored to run.
+func Test_Hook_OnEncodeHandlers(t *testing.T) {
+	t.Parallel()
+	app := New()
+	app.Hooks().OnEncode(nil)
+	require.Nil(t, app.hooks.onEncode.Load())
+	var order []int
+	app.Hooks().OnEncode(func(Ctx, EncodeData) { order = append(order, 1) })
+	app.Hooks().OnEncode(nil,
+		func(Ctx, EncodeData) { order = append(order, 2) },
+		func(Ctx, EncodeData) { order = append(order, 3) })
+	require.NoError(t, apptest.Ctx(t, app).JSON(1))
+	require.Equal(t, []int{1, 2, 3}, order)
+}
+
+// Test_Hook_OnEncodeHandlerEncodes pins that what a handler encodes with the context it receives is not reported, so
+// a handler that answers does not run again for its own answer, and that the reports resume after a handler panics.
+func Test_Hook_OnEncodeHandlerEncodes(t *testing.T) {
+	t.Parallel()
+	app := New()
+	var reports []any
+	panics := false
+	app.Hooks().OnEncode(func(c Ctx, data EncodeData) {
+		reports = append(reports, data.Value)
+		if len(reports) > 5 {
+			return // bounds the recursion this test guards against, should it come back
+		}
+		if panics {
+			panic("encode")
+		}
+		if err := c.JSON("replaced"); err != nil {
+			t.Error(err)
+		}
+	})
+	c := apptest.Ctx(t, app)
+	require.NoError(t, c.JSON("first"))
+	require.Equal(t, `"replaced"`, string(c.Response().Body()))
+	panics = true
+	require.PanicsWithValue(t, "encode", func() { require.NoError(t, c.JSON("second")) })
+	panics = false
+	require.NoError(t, c.JSON("third"))
+	require.Equal(t, []any{"first", "second", "third"}, reports)
+}
+
+func Test_Hook_OnEncodeCustomCtx(t *testing.T) {
+	t.Parallel()
+	app := ctxTestACustomApp()
+	var got Ctx
+	app.Hooks().OnEncode(func(c Ctx, _ EncodeData) { got = c })
+	app.Get("/", func(c Ctx) error { return c.JSON(1) })
+	apptest.Expect(t, app, "/", StatusOK)
+	require.IsType(t, &customCtx{}, got, "the context the app's handlers receive")
+}
+
+// Test_Hook_OnEncodeWhileEncoding registers handlers while other goroutines encode, for the race detector: the
+// methods read the handlers without a lock.
+func Test_Hook_OnEncodeWhileEncoding(t *testing.T) {
+	t.Parallel()
+	app := New()
+	var reported atomic.Int64
+	var wg sync.WaitGroup
+	for range 4 {
+		c := apptest.Ctx(t, app)
+		wg.Go(func() {
+			for range 100 {
+				if err := c.JSON(1); err != nil {
+					t.Error(err)
+				}
+			}
+		})
+	}
+	for range 10 {
+		app.Hooks().OnEncode(func(Ctx, EncodeData) { reported.Add(1) })
+	}
+	wg.Wait()
+	reported.Store(0)
+	require.NoError(t, apptest.Ctx(t, app).JSON(1))
+	require.Equal(t, int64(10), reported.Load(), "an encode after the registrations runs every handler")
 }

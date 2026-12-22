@@ -33,6 +33,9 @@ type (
 	// OnBindHandler runs for each call of a Bind method, before the method decodes anything, and receives the
 	// request's context and what the method was asked to bind.
 	OnBindHandler = func(c Ctx, data BindData)
+	// OnEncodeHandler runs after JSON, XML, CBOR or MsgPack wrote a value to the response, and receives the request's
+	// context and what was encoded.
+	OnEncodeHandler = func(c Ctx, data EncodeData)
 )
 
 // Hooks is a struct to use it with App.
@@ -42,6 +45,8 @@ type Hooks struct {
 
 	// onBind is read on every bind, without a lock, and replaced as a whole when a handler is added.
 	onBind atomic.Pointer[[]OnBindHandler]
+	// onEncode is read on every encode, in the same way.
+	onEncode atomic.Pointer[[]OnEncodeHandler]
 
 	// Hooks
 	onRoute        []OnRouteHandler
@@ -338,23 +343,38 @@ func (h *Hooks) OnMount(handler ...OnMountHandler) {
 // when Custom runs the binder. The binds a handler makes with the context it receives are not reported. It runs on
 // the request's goroutine, for every request, so keep it cheap. Register it during setup; a nil handler is ignored.
 func (h *Hooks) OnBind(handler ...OnBindHandler) {
-	h.app.mutex.Lock()
-	defer h.app.mutex.Unlock()
+	addRequestHandlers(h.app, &h.onBind, handler)
+}
 
-	var current []OnBindHandler
-	if registered := h.onBind.Load(); registered != nil {
-		current = *registered
+// OnEncode is a hook to execute user functions each time JSON, XML, CBOR or MsgPack writes a value to the response of
+// a request the app serves. It runs after the value is encoded and the body and Content-Type are written, so an encode
+// that fails is not reported, and once per call. JSONP, whose body is a script, and the methods that send text, bytes,
+// files or streams do not run it. What a handler encodes with the context it receives is not reported. It runs on the
+// request's goroutine, for every request, so keep it cheap. Register it during setup; a nil handler is ignored.
+func (h *Hooks) OnEncode(handler ...OnEncodeHandler) {
+	addRequestHandlers(h.app, &h.onEncode, handler)
+}
+
+// addRequestHandlers registers the handlers of a hook that runs while requests are served, which reads them without a
+// lock, leaving out nil ones.
+func addRequestHandlers[D any](app *App, registered *atomic.Pointer[[]func(Ctx, D)], added []func(Ctx, D)) {
+	app.mutex.Lock()
+	defer app.mutex.Unlock()
+
+	var current []func(Ctx, D)
+	if handlers := registered.Load(); handlers != nil {
+		current = *handlers
 	}
-	// The slice the binder reads is never written to again: a new one replaces it.
-	next := make([]OnBindHandler, 0, len(current)+len(handler))
+	// The slice the requests read is never written to again: a new one replaces it.
+	next := make([]func(Ctx, D), 0, len(current)+len(added))
 	next = append(next, current...)
-	for _, fn := range handler {
+	for _, fn := range added {
 		if fn != nil {
 			next = append(next, fn)
 		}
 	}
 	if len(next) > len(current) {
-		h.onBind.Store(&next)
+		registered.Store(&next)
 	}
 }
 

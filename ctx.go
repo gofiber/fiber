@@ -83,6 +83,7 @@ type DefaultCtx struct {
 	pathNeedsNorm          bool                         // pathOriginal holds an escape or a dot segment; set wherever pathOriginal is
 	sentHead               bool                         // The client sent HEAD and a Method override took it off the request
 	pathSwapped            bool                         // A Path override took pathSpare in this request
+	isReportingEncode      bool                         // The OnEncode handlers are running, whose own encodes are not reported
 }
 
 // TLSHandler hosts the callback hooks Fiber invokes while negotiating TLS
