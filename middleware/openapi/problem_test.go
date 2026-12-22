@@ -4,11 +4,9 @@ package openapi
 // validation, named as the client sends them.
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -537,7 +535,13 @@ func Test_OpenAPI_ValidationErrorsNameNestedParameters(t *testing.T) {
 	require.Equal(t, 2, bound.Listed[0].From)
 }
 
+type WireAddress struct {
+	Street string `json:"street" msgpack:"st"`
+}
+
 type wireNamed struct {
+	WireAddress `json:"address"`
+
 	Name string `json:"name" cbor:"n" msgpack:"m"`
 	Kind string `json:"kind"`
 }
@@ -547,15 +551,16 @@ func Test_OpenAPI_ValidationErrorsNameCBORAndMsgPackFields(t *testing.T) {
 	errs := fakeValidationErrors{
 		fakeFieldError{namespace: "wireNamed.Name", field: "Name", tag: "required"},
 		fakeFieldError{namespace: "wireNamed.Kind", field: "Kind", tag: "required"},
+		fakeFieldError{namespace: "wireNamed.WireAddress.Street", field: "Street", tag: "required"},
 	}
 	for _, tc := range []struct {
-		encode     func(any) ([]byte, error)
-		mediaType  string
-		name, kind string
+		encode    func(any) ([]byte, error)
+		mediaType string
+		names     []string
 	}{
-		{mediaType: fiber.MIMEApplicationJSON, encode: json.Marshal, name: "name", kind: "kind"},
-		{mediaType: fiber.MIMEApplicationCBOR, encode: cbor.Marshal, name: "n", kind: "kind"},
-		{mediaType: fiber.MIMEApplicationMsgPack, encode: msgpack.Marshal, name: "m", kind: "Kind"},
+		{mediaType: fiber.MIMEApplicationJSON, encode: json.Marshal, names: []string{"name", "kind", "address.street"}},
+		{mediaType: fiber.MIMEApplicationCBOR, encode: cbor.Marshal, names: []string{"n", "kind", "address.street"}},
+		{mediaType: fiber.MIMEApplicationMsgPack, encode: msgpack.Marshal, names: []string{"m", "Kind", "st"}},
 	} {
 		t.Run(tc.mediaType, func(t *testing.T) {
 			t.Parallel()
@@ -565,13 +570,16 @@ func Test_OpenAPI_ValidationErrorsNameCBORAndMsgPackFields(t *testing.T) {
 			Typed(app, fiber.MethodPost, "/x", func(_ fiber.Ctx, _ *wireNamed) (*Empty, error) { return &Empty{}, nil })
 			data, err := tc.encode(wireNamed{Name: "a"})
 			require.NoError(t, err)
-			req := httptest.NewRequest(fiber.MethodPost, "/x", bytes.NewReader(data))
-			req.Header.Set(fiber.HeaderContentType, tc.mediaType)
+			req := strictPost("/x", tc.mediaType, string(data))
 			var problem struct {
 				Errors []FieldError `json:"errors"`
 			}
 			require.NoError(t, json.Unmarshal([]byte(apptest.Body(t, apptest.Expect(t, app, req, fiber.StatusBadRequest))), &problem))
-			require.Equal(t, []string{tc.name, tc.kind}, []string{problem.Errors[0].Field, problem.Errors[1].Field})
+			names := make([]string, 0, len(problem.Errors))
+			for i := range problem.Errors {
+				names = append(names, problem.Errors[i].Field)
+			}
+			require.Equal(t, tc.names, names)
 		})
 	}
 }

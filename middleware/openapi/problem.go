@@ -412,7 +412,7 @@ func clientFieldPath(namespace string, req reflect.Type, bodyTag string, sources
 				continue
 			}
 		}
-		if embedsStruct(&field) && field.Tag.Get(tag) == "" && index == "" {
+		if embedsStruct(&field) && fieldTag(&field, tag) == "" && index == "" {
 			continue // its fields are promoted, so it is no segment of the path
 		}
 		if top {
@@ -545,10 +545,7 @@ func parameterNameIn(field *reflect.StructField, loc ParamLocation) (string, boo
 
 // tagName is the name a field has under tag: the tag's name, or the Go name when the tag names none.
 func tagName(field *reflect.StructField, tag string) string {
-	if tag == tagCBOR && field.Tag.Get(tag) == "" {
-		tag = tagJSON
-	}
-	name, _, _ := utils.CutByte(field.Tag.Get(tag), ',')
+	name, _, _ := utils.CutByte(fieldTag(field, tag), ',')
 	if tag == tagXML {
 		if _, last, found := utils.LastCutByte(name, '>'); found {
 			name = last
@@ -562,15 +559,17 @@ func tagName(field *reflect.StructField, tag string) string {
 
 // validationFailed is the error a typed route returns when the validator rejects req: a ValidationError when the
 // validator reports its fields in go-playground/validator's shape, else the plain 400.
-func validationFailed(err error, req reflect.Type, bodyTag string, sources fieldSources) error {
+func validationFailed(err error, req reflect.Type, bodyTag string, sources fieldSources, params []string) error {
 	badRequest := typedBadRequest(err)
 	fe, ok := errors.AsType[*fiber.Error](badRequest)
 	if !ok || fe.Code != fiber.StatusBadRequest {
 		return badRequest
 	}
-	fields := validatorFieldErrors(err)
-	if fields == nil {
+	reported := validatorFieldErrors(err)
+	if reported == nil {
 		return badRequest
 	}
-	return &ValidationError{cause: err, badRequest: fe, Fields: fieldErrorsFor(fields, req, bodyTag, sources)}
+	fields := fieldErrorsFor(reported, req, bodyTag, sources)
+	namePathParameters(fields, params)
+	return &ValidationError{cause: err, badRequest: fe, Fields: fields}
 }

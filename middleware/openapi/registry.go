@@ -49,7 +49,9 @@ type schemaRegistry struct {
 	locationOnly map[locationOnlyKey]bool
 	// customRequest remembers what customRequestIn found for the types hasLocationOnlyFields answers false for.
 	customRequest map[locationOnlyKey]bool
-	naming        func(reflect.Type) string
+	// bound remembers the fields a binder fills, per type and tag, and those of the form body of a typed route.
+	bound  map[schemaKey][]reflect.StructField
+	naming func(reflect.Type) string
 	// tag is the struct tag that names the fields being described, of a parameter location or a body format. It is
 	// empty for JSON.
 	tag     string
@@ -74,6 +76,7 @@ func newSchemaRegistry(cfg *Config, d dialect) *schemaRegistry {
 		schemas: make(map[string]map[string]any),
 		names:   make(map[schemaKey]string),
 		taken:   make(map[string]reflect.Type),
+		bound:   make(map[schemaKey][]reflect.StructField),
 		dialect: d,
 
 		typeSchemas: cfg.TypeSchemas,
@@ -83,6 +86,16 @@ func newSchemaRegistry(cfg *Config, d dialect) *schemaRegistry {
 		reg.taken[name] = nil
 	}
 	return reg
+}
+
+// remember returns the value known has for key, and finds it on the first call.
+func remember[K comparable, V any](known map[K]V, key K, find func() V) V {
+	value, ok := known[key]
+	if !ok {
+		value = find()
+		known[key] = value
+	}
+	return value
 }
 
 func (reg *schemaRegistry) resolve(schema any) map[string]any {
@@ -418,12 +431,14 @@ func contentEntryFor(mediaType string, mt *RouteMediaType, reg *schemaRegistry) 
 	default:
 	}
 	var entry map[string]any
-	reg.withTag(tag, func() { entry = contentEntry(mt, reg) })
-	if reg.request && tag == tagForm {
-		if encoding := reg.formEncoding(mt.Schema); len(encoding) > 0 {
-			entry["encoding"] = encoding
+	reg.withTag(tag, func() {
+		entry = contentEntry(mt, reg)
+		if reg.request {
+			if encoding := reg.formEncoding(mt.Schema); len(encoding) > 0 {
+				entry["encoding"] = encoding
+			}
 		}
-	}
+	})
 	return entry
 }
 

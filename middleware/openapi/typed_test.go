@@ -1513,8 +1513,7 @@ func Test_OpenAPI_TypedPathParameterWinsOverTheBody(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			resp := apptest.Expect(t, app, strictPost(tt.target, tt.contentType, tt.body), fiber.StatusOK)
-			require.JSONEq(t, `{"echo":"`+tt.want+`"}`, apptest.Body(t, resp))
+			apptest.ExpectBody(t, app, strictPost(tt.target, tt.contentType, tt.body), fiber.StatusOK, `{"echo":"`+tt.want+`"}`)
 		})
 	}
 }
@@ -1580,11 +1579,12 @@ func Test_OpenAPI_TypedBindsParametersThatShareAGoName(t *testing.T) {
 
 	tests := []struct {
 		name, target, route string
-		headers, documented []string
+		headers             []apptest.Option
+		documented          []string
 	}{
 		{name: "query", target: "/by?page_by=a&sort_by=b", route: "/by", documented: []string{"query:page_by", "query:sort_by"}},
-		{name: "header", target: "/by", headers: []string{"X-Page-By", "a", "X-Sort-By", "b"}, route: "/by", documented: []string{"header:X-Page-By", "header:X-Sort-By"}},
-		{name: "cookie", target: "/by", headers: []string{fiber.HeaderCookie, "page_by=a; sort_by=b"}, route: "/by", documented: []string{"cookie:page_by", "cookie:sort_by"}},
+		{name: "header", target: "/by", headers: []apptest.Option{apptest.WithHeader("X-Page-By", "a"), apptest.WithHeader("X-Sort-By", "b")}, route: "/by", documented: []string{"header:X-Page-By", "header:X-Sort-By"}},
+		{name: "cookie", target: "/by", headers: []apptest.Option{apptest.WithHeader(fiber.HeaderCookie, "page_by=a; sort_by=b")}, route: "/by", documented: []string{"cookie:page_by", "cookie:sort_by"}},
 		{name: "path", target: "/by/a/b", route: "/by/{page_by}/{sort_by}", documented: []string{"path:page_by", "path:sort_by"}},
 		{name: "strict query", target: "/strict?page_by=a&sort_by=b", route: "/strict", documented: []string{"query:page_by", "query:sort_by"}},
 		{name: "embedded under an outer field", target: "/outer?id=a&ref_id=b", route: "/outer", documented: []string{"query:id", "query:ref_id"}},
@@ -1593,11 +1593,7 @@ func Test_OpenAPI_TypedBindsParametersThatShareAGoName(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			req := httptest.NewRequest(fiber.MethodGet, tt.target, http.NoBody)
-			for name, value := range apptest.Pairs(tt.headers) {
-				req.Header.Set(name, value)
-			}
-			require.JSONEq(t, `{"echo":"a|b"}`, apptest.Body(t, apptest.Expect(t, app, req, fiber.StatusOK)))
+			apptest.ExpectBody(t, app, apptest.Req(fiber.MethodGet, tt.target, tt.headers...), fiber.StatusOK, `{"echo":"a|b"}`)
 			params := chainParams(t, modelOperation(t, spec, tt.route, "get"))
 			for _, name := range tt.documented {
 				require.Contains(t, params, name)
@@ -1684,8 +1680,7 @@ func Test_OpenAPI_TypedBodyBindsFieldsThatShareAJSONName(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			resp := apptest.Expect(t, app, strictPost(tt.target, tt.contentType, tt.body), fiber.StatusOK)
-			require.JSONEq(t, `{"echo":"`+tt.want+`"}`, apptest.Body(t, resp))
+			apptest.ExpectBody(t, app, strictPost(tt.target, tt.contentType, tt.body), fiber.StatusOK, `{"echo":"`+tt.want+`"}`)
 		})
 	}
 }
@@ -1759,8 +1754,7 @@ func Test_OpenAPI_TypedXMLBodyNames(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			resp := apptest.Expect(t, app, strictPost(tt.target, fiber.MIMEApplicationXML, tt.body), fiber.StatusOK)
-			require.JSONEq(t, `{"echo":"`+tt.want+`"}`, apptest.Body(t, resp))
+			apptest.ExpectBody(t, app, strictPost(tt.target, fiber.MIMEApplicationXML, tt.body), fiber.StatusOK, `{"echo":"`+tt.want+`"}`)
 		})
 	}
 }

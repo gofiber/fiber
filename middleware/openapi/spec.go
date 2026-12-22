@@ -1127,13 +1127,10 @@ func routeMediaTypeContent(content map[string]RouteMediaType, reg *schemaRegistr
 		}
 		mt := content[mediaType]
 		entry := contentEntryFor(mediaType, &mt, reg)
-		if len(mt.Encoding) > 0 {
-			encoding := maps.Clone(mt.Encoding)
-			if own, ok := entry["encoding"].(map[string]any); ok {
-				maps.Copy(own, mt.Encoding) // what the route says about a field wins
-				encoding = own
-			}
-			entry["encoding"] = encoding
+		if own, ok := entry["encoding"].(map[string]any); ok {
+			maps.Copy(own, mt.Encoding) // what the route says about a field wins
+		} else if len(mt.Encoding) > 0 {
+			entry["encoding"] = mt.Encoding
 		}
 		out[mediaType] = entry
 	}

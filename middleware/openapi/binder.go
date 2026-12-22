@@ -1,7 +1,6 @@
 package openapi
 
 import (
-	"maps"
 	"reflect"
 	"slices"
 	"strconv"
@@ -64,13 +63,10 @@ func isBindScalar(kind reflect.Kind) bool {
 // converted reports whether t has a schema of its own that says a converter (binder.SetParserDecoder) reads it from one
 // value: a schema with a type other than object.
 func (reg *schemaRegistry) converted(t reflect.Type) bool {
-	if !hasCustomSchema(t, reg) {
-		return false
-	}
 	raw, _ := customSchemaValue(t, reg)
 	schema, isMap := asMap(raw)
 	if !isMap {
-		return false // the schema of another Go type
+		return false // no schema, or the schema of another Go type
 	}
 	typ, isName := schema[schemaKeyType].(string)
 	return isName && typ != schemaTypeObject
@@ -174,14 +170,8 @@ func bindKey(field *reflect.StructField, tagKey string) string {
 	return utilsstrings.ToLower(name)
 }
 
-// fieldID identifies a struct field by the struct type that declares it and its index there. boundFields keeps a field
-// only when a single path leads to it, so the id does not depend on how a walk of the struct got there.
-type fieldID struct {
-	t     reflect.Type
-	index int
-}
-
-// boundFields maps each key the binder of tagKey finds in struct t to the field that takes it, by the decoder's rules:
+// boundFields maps each key the binder of tagKey finds in struct t to the path of the field that takes it, by the
+// decoder's rules:
 //   - A field of the struct itself comes first, and of several with one key the first declared.
 //   - Otherwise the key goes to the field an embedded struct promotes. When two embedded structs promote it, at any
 //     depth, no field takes it, so a struct embedded twice promotes nothing.
@@ -190,15 +180,15 @@ type fieldID struct {
 //
 // The field that takes a key is not always one the binder fills: it can be unexported, of a type the binder does not
 // read, or hidden by openapi:"-".
-func (reg *schemaRegistry) boundFields(t reflect.Type, tagKey string) map[string]fieldID {
+func (reg *schemaRegistry) boundFields(t reflect.Type, tagKey string) map[string][]int {
 	return reg.structBoundFields(t, tagKey, map[reflect.Type]bool{t: true})
 }
 
-// structBoundFields is boundFields for struct t, reached through the types in path. An embedded struct that leads back
-// to one of them is not walked again.
-func (reg *schemaRegistry) structBoundFields(t reflect.Type, tagKey string, path map[reflect.Type]bool) map[string]fieldID {
-	own := map[string]fieldID{}
-	var promoted []map[string]fieldID // the keys and fields each embedded struct promotes
+// structBoundFields is boundFields for struct t, reached through the types in within. An embedded struct that leads
+// back to one of them is not walked again.
+func (reg *schemaRegistry) structBoundFields(t reflect.Type, tagKey string, within map[reflect.Type]bool) map[string][]int {
+	bound := map[string][]int{}
+	promoted := map[string][][]int{} // the fields the embedded structs promote, by key
 	for i := range t.NumField() {
 		field := t.Field(i)
 		key := bindKey(&field, tagKey)
@@ -207,160 +197,104 @@ func (reg *schemaRegistry) structBoundFields(t reflect.Type, tagKey string, path
 		}
 		if reg.promotesFields(&field) {
 			embedded := indirectType(field.Type)
-			if !path[embedded] {
-				path[embedded] = true
-				promoted = append(promoted, reg.structBoundFields(embedded, tagKey, path))
-				delete(path, embedded)
+			if !within[embedded] {
+				within[embedded] = true
+				for key, path := range reg.structBoundFields(embedded, tagKey, within) {
+					promoted[key] = append(promoted[key], append([]int{i}, path...))
+				}
+				delete(within, embedded)
 				if tagKey == fiber.BindSourceCookie {
 					continue
 				}
 			}
 		}
-		if _, taken := own[key]; !taken {
-			own[key] = fieldID{t: t, index: i}
+		if _, taken := bound[key]; !taken {
+			bound[key] = []int{i}
 		}
 	}
-	bound := maps.Clone(own)
-	for i, fields := range promoted {
-		for key, id := range fields {
-			if _, taken := own[key]; taken || promotedByAnother(promoted, i, key) {
-				continue // the struct's own field has the key, or two embedded structs promote it
-			}
-			bound[key] = id
+	for key, paths := range promoted {
+		if _, taken := bound[key]; !taken && len(paths) == 1 {
+			bound[key] = paths[0]
 		}
 	}
 	return bound
 }
 
-// promotedByAnother reports whether an embedded struct other than promoted[i] promotes key.
-func promotedByAnother(promoted []map[string]fieldID, i int, key string) bool {
-	for j, fields := range promoted {
-		if _, ok := fields[key]; ok && j != i {
-			return true
-		}
-	}
-	return false
+// binderFieldsOf returns the fields of struct t to document that the binder of tagKey fills. The fields of an embedded
+// struct are among them, unless its tag names it: it is then documented under that name, which the binder reads too.
+// When no key can spell the name, or the binder is the one of cookies, which does not read it, its fields are. The
+// fields are remembered, so a caller must not change them.
+func (reg *schemaRegistry) binderFieldsOf(t reflect.Type, tagKey string) []reflect.StructField {
+	return remember(reg.bound, schemaKey{t: t, tag: tagKey}, func() []reflect.StructField { return reg.findBinderFields(t, tagKey) })
 }
 
-// binderFields are the fields of a struct that a binder fills, for its schema or its parameters to document.
-type binderFields struct {
-	reg *schemaRegistry
-	// bound maps each key to the field that takes it.
-	bound map[string]fieldID
-	// expands reports whether the fields of an embedded field are documented as the struct's own.
-	expands func(*reflect.StructField) bool
-	tagKey  string
-}
-
-// binderFieldsOf returns the fields of struct t that the binder of tagKey fills.
-func (reg *schemaRegistry) binderFieldsOf(t reflect.Type, tagKey string) *binderFields {
-	return &binderFields{reg: reg, tagKey: tagKey, bound: reg.boundFields(t, tagKey), expands: func(field *reflect.StructField) bool {
-		if !reg.promotesFields(field) {
-			return false
-		}
-		// An embedded struct with a name in its tag is documented under that name, which the binder reads too. Its
-		// fields are documented instead when no key can spell the name, and for cookies, whose binder does not read it.
+func (reg *schemaRegistry) findBinderFields(t reflect.Type, tagKey string) []reflect.StructField {
+	expands := func(field *reflect.StructField) bool {
 		name, _, _ := utils.CutByte(field.Tag.Get(tagKey), ',')
-		return name == "" || !reachableName(name, tagKey) || (tagKey == fiber.BindSourceCookie && name != "-")
-	}}
+		return reg.promotesFields(field) &&
+			(name == "" || !reachableName(name, tagKey) || (tagKey == fiber.BindSourceCookie && name != "-"))
+	}
+	return slices.DeleteFunc(reg.filledFields(t, tagKey, reg.boundFields(t, tagKey)), func(field reflect.StructField) bool {
+		for depth := range field.Index[1:] {
+			if embedded := t.FieldByIndex(field.Index[:depth+1]); !expands(&embedded) {
+				return true
+			}
+		}
+		return expands(&field)
+	})
 }
 
-// typedFormFieldsOf returns the fields of struct t that a typed route binds from a form. The route decodes the body
-// into a view of t that declares each field directly, so names resolve among the fields of the view.
-func (reg *schemaRegistry) typedFormFieldsOf(t reflect.Type) *binderFields {
-	fields := &binderFields{reg: reg, tagKey: tagForm, bound: map[string]fieldID{}, expands: embedsBodyStruct}
-	view := newSourceView(t, embedsBodyStruct, isBodyField, bodyDecoders[:])
+// viewFieldsOf returns the fields of struct t to document that a typed route binds through view with the binder of
+// tagKey. The view declares each field directly, so names resolve among its fields: the first one with a key takes it.
+func (reg *schemaRegistry) viewFieldsOf(t reflect.Type, view *sourceView, tagKey string) []reflect.StructField {
 	if view == nil {
-		return fields
+		return nil
 	}
+	bound := map[string][]int{}
 	for i, path := range view.paths {
 		field := view.typ.Field(i)
-		key := bindKey(&field, tagForm)
-		if _, taken := fields.bound[key]; taken || key == "" || reg.bindKindOf(field.Type) == bindNever {
+		key := bindKey(&field, tagKey)
+		if _, taken := bound[key]; !taken && key != "" && reg.bindKindOf(field.Type) != bindNever {
+			bound[key] = path
+		}
+	}
+	return reg.filledFields(t, tagKey, bound)
+}
+
+// filledFields returns the fields of struct t the binder of tagKey fills from a request, in the order t declares them
+// and with the path to each as its Index. bound maps each key to the path of the field that takes it. Fields that
+// openapi:"-" hides and those tagged only for another location are left out.
+func (reg *schemaRegistry) filledFields(t reflect.Type, tagKey string, bound map[string][]int) []reflect.StructField {
+	var fields []reflect.StructField
+	for _, path := range bound {
+		field := t.FieldByIndex(path)
+		field.Index = path
+		tag := field.Tag.Get(tagKey)
+		name, _, _ := utils.CutByte(tag, ',')
+		if !field.IsExported() || hiddenPath(t, path) || !reachableName(name, tagKey) || (tag == "" && taggedForAnotherLocation(&field, tagKey)) {
 			continue
 		}
-		owner := t
-		for _, index := range path[:len(path)-1] {
-			owner = derefType(owner.Field(index).Type)
-		}
-		fields.bound[key] = fieldID{t: owner, index: path[len(path)-1]}
-	}
-	return fields
-}
-
-// fills reports whether the binder fills the field with index i of struct t from the request. t is the documented
-// struct, or one it embeds.
-func (f *binderFields) fills(t reflect.Type, i int, field *reflect.StructField) bool {
-	key := bindKey(field, f.tagKey)
-	if key == "" || !field.IsExported() || f.bound[key] != (fieldID{t: t, index: i}) {
-		return false
-	}
-	name, _, _ := utils.CutByte(field.Tag.Get(f.tagKey), ',')
-	if !reachableName(name, f.tagKey) {
-		return false
-	}
-	if name == "" && f.tagKey == fiber.BindSourceCookie {
-		if _, taken := f.bound[field.Name]; taken {
-			return false // a cookie of this name fills the field tagged with it
-		}
-	}
-	switch f.reg.bindKindOf(field.Type) {
-	case bindNever, bindFails:
-		return false
-	case bindFile:
-		return f.tagKey == tagForm // only a form carries files
-	default:
-		return true
-	}
-}
-
-// list returns the documented fields in the order struct t declares them, with the fields of an embedded struct in its
-// place. It leaves out those openapi:"-" hides and those tagged only for another location.
-func (f *binderFields) list(t reflect.Type) []reflect.StructField {
-	return f.appendList(nil, t, map[reflect.Type]bool{t: true})
-}
-
-func (f *binderFields) appendList(out []reflect.StructField, t reflect.Type, expanded map[reflect.Type]bool) []reflect.StructField {
-	for i := range t.NumField() {
-		field := t.Field(i)
-		if hiddenField(&field) {
-			continue
-		}
-		if f.expands(&field) {
-			if embedded := derefType(field.Type); !expanded[embedded] {
-				expanded[embedded] = true
-				out = f.appendList(out, embedded, expanded)
+		if name == "" && tagKey == fiber.BindSourceCookie {
+			if named, taken := bound[field.Name]; taken && !slices.Equal(named, path) {
+				continue // a cookie of this name fills the field tagged with it
 			}
-			continue
 		}
-		if f.fills(t, i, &field) && (field.Tag.Get(f.tagKey) != "" || !taggedForAnotherLocation(&field, f.tagKey)) {
-			out = append(out, field)
+		if kind := reg.bindKindOf(field.Type); kind == bindFails || (kind == bindFile && tagKey != tagForm) {
+			continue // only a form carries files
 		}
+		fields = append(fields, field)
 	}
-	return out
-}
-
-// isParameterTag reports whether tag is the tag of a parameter location.
-func isParameterTag(tag string) bool {
-	switch tag {
-	case fiber.BindSourceQuery, fiber.BindSourceHeader, fiber.BindSourceCookie, fiber.BindSourceURI:
-		return true
-	default:
-		return false
-	}
+	slices.SortFunc(fields, func(a, b reflect.StructField) int { return slices.Compare(a.Index, b.Index) })
+	return fields
 }
 
 // bindersDecode reports whether the binders' decoder reads the values being described, as it does parameters and forms.
 func (reg *schemaRegistry) bindersDecode() bool {
-	return reg.tagKey() == tagForm || isParameterTag(reg.tagKey())
+	return reg.tagKey() == tagForm || bindLocations[reg.tagKey()] != ""
 }
 
 // withTag calls describe while tag names the fields of what is described.
 func (reg *schemaRegistry) withTag(tag string, describe func()) {
-	if reg == nil {
-		describe()
-		return
-	}
 	previous := reg.tag
 	reg.tag = tag
 	defer func() { reg.tag = previous }()
@@ -409,13 +343,11 @@ func binderDefault(field *reflect.StructField, tagKey string) (any, bool) {
 	return list, true
 }
 
-// applyBinderDefault adds the default the binder gives a field to its schema, and reports whether there is one.
-func applyBinderDefault(field *reflect.StructField, tagKey string, schema map[string]any) bool {
-	value, ok := binderDefault(field, tagKey)
-	if ok && value != nil {
+// applyBinderDefault adds the default the binder gives a field to its schema.
+func applyBinderDefault(field *reflect.StructField, tagKey string, schema map[string]any) {
+	if value, ok := binderDefault(field, tagKey); ok && value != nil {
 		schema[keyDefault] = value
 	}
-	return ok
 }
 
 // scalarDefault reads text as a value of type t, as the decoder does. It returns false when text is no such value.
@@ -442,26 +374,36 @@ func scalarDefault(text string, t reflect.Type) (any, bool) {
 	return value, err == nil
 }
 
-// binderRequires reports whether a request that carries nothing for a field is refused. The binder refuses it when the
-// tag has the required option. The validator does when its rules require the field (validated) and no default fills it.
-// A struct held by value is required when one of its fields is; below a nil pointer the binder requires nothing.
-func (reg *schemaRegistry) binderRequires(field *reflect.StructField, tagKey string, validated, defaulted bool) bool { //nolint:revive // flag-parameter: both are properties of the field
-	if _, required := binderOption(field, tagKey, schemaKeyRequired); required || (validated && !defaulted) {
-		return true
-	}
-	return field.Type.Kind() == reflect.Struct && reg.bindKindOf(field.Type) == bindObject &&
-		reg.requiresInput(field.Type, tagKey, field.Tag.Get("validate") == "")
+// requiredStruct is a struct binderRequires has looked into, and whether the validator looks into it too.
+type requiredStruct struct {
+	t         reflect.Type
+	validated bool
 }
 
-// requiresInput reports whether a request with nothing for struct t is refused, by the binder of tagKey or, when
-// validates is set, by the validator. A validate tag on the field that holds the struct can keep the validator out of
-// it.
-func (reg *schemaRegistry) requiresInput(t reflect.Type, tagKey string, validates bool) bool { //nolint:revive // flag-parameter: validates is a property of the field
-	fields := reg.binderFieldsOf(t, tagKey).list(t)
-	return slices.ContainsFunc(fields, func(field reflect.StructField) bool {
-		_, defaulted := binderDefault(&field, tagKey)
-		return reg.binderRequires(&field, tagKey, validates && validateRequires(&field), defaulted)
-	})
+// binderRequires reports whether a request that carries nothing for a field is refused. The binder refuses it when the
+// tag has the required option. The validator does when its rules require the field and no default fills it. A struct
+// held by value is required when one of its fields is; below a nil pointer the binder requires nothing.
+func (reg *schemaRegistry) binderRequires(field *reflect.StructField, tagKey string) bool {
+	seen := map[requiredStruct]bool{} // the structs that require nothing, or lead back here
+	var requires func(field *reflect.StructField, validated bool) bool
+	requires = func(field *reflect.StructField, validated bool) bool {
+		if _, required := binderOption(field, tagKey, schemaKeyRequired); required {
+			return true
+		}
+		if _, defaulted := binderDefault(field, tagKey); validated && !defaulted && validateRequires(field) {
+			return true
+		}
+		// A validate tag on a field that holds a struct can keep the validator out of the struct.
+		inside := requiredStruct{t: field.Type, validated: field.Tag.Get("validate") == ""}
+		if field.Type.Kind() != reflect.Struct || seen[inside] || reg.bindKindOf(field.Type) != bindObject {
+			return false
+		}
+		seen[inside] = true
+		return slices.ContainsFunc(reg.binderFieldsOf(field.Type, tagKey), func(inner reflect.StructField) bool {
+			return requires(&inner, inside.validated)
+		})
+	}
+	return requires(field, true)
 }
 
 // ruleDive is the validate rule that starts the rules for the elements of a list or a map.
@@ -471,7 +413,7 @@ const ruleDive = "dive"
 // for its elements.
 func validateRequires(field *reflect.StructField) bool {
 	for rule := range utils.SplitTrimSeq(field.Tag.Get("validate"), ',') {
-		switch rule {
+		switch key, _, _ := utils.CutByte(rule, '='); key {
 		case ruleDive:
 			return false
 		case schemaKeyRequired:
@@ -497,13 +439,15 @@ func (reg *schemaRegistry) formModel(schema any) (reflect.Type, bool) {
 
 // formFieldsOf returns the fields the current route binds from a form into struct t. It also reports whether they
 // differ from those the binder fills in t elsewhere, as they can on a typed route.
-func (reg *schemaRegistry) formFieldsOf(t reflect.Type) (*binderFields, bool) {
+func (reg *schemaRegistry) formFieldsOf(t reflect.Type) ([]reflect.StructField, bool) {
 	plain := reg.binderFieldsOf(t, tagForm)
-	if !reg.request || reg.typedBody != t {
+	if reg.typedBody != t {
 		return plain, false
 	}
-	typed := reg.typedFormFieldsOf(t)
-	return typed, !slices.EqualFunc(plain.list(t), typed.list(t), func(a, b reflect.StructField) bool {
+	typed := remember(reg.bound, schemaKey{t: t, tag: tagForm, typed: true}, func() []reflect.StructField {
+		return reg.viewFieldsOf(t, newBodyView(t), tagForm)
+	})
+	return typed, !slices.EqualFunc(plain, typed, func(a, b reflect.StructField) bool {
 		return a.Name == b.Name && a.Type == b.Type && a.Tag == b.Tag
 	})
 }
@@ -525,18 +469,16 @@ func (reg *schemaRegistry) formSchema(t reflect.Type) map[string]any {
 // formEncoding returns the encoding of the form fields that are objects. Without it a client sends them as JSON, while
 // the binder reads them from nested keys.
 func (reg *schemaRegistry) formEncoding(schema any) map[string]any {
+	t, ok := reg.formModel(schema)
+	if !ok {
+		return nil
+	}
 	encoding := map[string]any{}
-	reg.withTag(tagForm, func() {
-		t, ok := reg.formModel(schema)
-		if !ok {
-			return
+	fields, _ := reg.formFieldsOf(t)
+	for _, field := range fields {
+		if reg.bindKindOf(field.Type) == bindObject {
+			encoding[tagName(&field, tagForm)] = map[string]any{"style": styleDeepObject, "explode": true}
 		}
-		fields, _ := reg.formFieldsOf(t)
-		for _, field := range fields.list(t) {
-			if reg.bindKindOf(field.Type) == bindObject {
-				encoding[tagName(&field, tagForm)] = map[string]any{"style": styleDeepObject, "explode": true}
-			}
-		}
-	})
+	}
 	return encoding
 }

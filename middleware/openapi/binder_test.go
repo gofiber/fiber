@@ -4,9 +4,7 @@ import (
 	"fmt"
 	"maps"
 	"mime/multipart"
-	"net/http/httptest"
 	"reflect"
-	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -605,9 +603,9 @@ func Test_OpenAPI_NeverBoundFieldsAreLeftOut(t *testing.T) {
 	Typed(app, fiber.MethodGet, "/shadow", func(_ fiber.Ctx, req *anyShadow) (*userResponse, error) { return &userResponse{Echo: req.Name}, nil })
 	Typed(app, fiber.MethodGet, "/files", func(_ fiber.Ctx, _ *fileQuery) (*Empty, error) { return &Empty{}, nil })
 	spec := modelSpec(t, app)
-	require.ElementsMatch(t, []string{"query:kept", "header:Kept"}, slices.Collect(maps.Keys(chainParams(t, modelOperation(t, spec, "/never", "get")))))
+	require.ElementsMatch(t, []string{"query:kept", "header:Kept"}, paramKeys(t, modelOperation(t, spec, "/never", "get")))
 	require.Contains(t, chainParams(t, modelOperation(t, spec, "/shadow", "get")), "query:name")
-	require.Equal(t, []string{"query:name"}, slices.Collect(maps.Keys(chainParams(t, modelOperation(t, spec, "/files", "get")))))
+	require.Equal(t, []string{"query:name"}, paramKeys(t, modelOperation(t, spec, "/files", "get")))
 	apptest.ExpectBody(t, app, "/shadow?name=n", fiber.StatusOK, `{"echo":"n"}`)
 
 	// A configured schema says that a converter reads the type.
@@ -728,28 +726,22 @@ func Test_OpenAPI_EmbeddedStructNamedLikeItsField(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		model any
-		query []string
-		form  []string
+		names []string
 	}{
-		{name: "embedded", model: embedsPage{}, query: []string{"size", "sort"}, form: []string{"size", "sort"}},
-		{name: "embedded twice", model: embedsPageTwice{}, query: []string{"size", "sort"}, form: []string{"size", "sort"}},
-		{name: "tagged with a dot", model: hidesPage{}, query: []string{"page", "size"}, form: []string{"page", "size"}},
-		{name: "tagged", model: tagsPage{}, query: []string{"p", "skip"}, form: []string{"p", "skip"}},
+		{name: "embedded", model: embedsPage{}, names: []string{"size", "sort"}},
+		{name: "embedded twice", model: embedsPageTwice{}, names: []string{"size", "sort"}},
+		{name: "tagged with a dot", model: hidesPage{}, names: []string{"page", "size"}},
+		{name: "tagged", model: tagsPage{}, names: []string{"p", "skip"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			params, _ := paramsOf(t, ParamInQuery, "/x", tc.model)
-			var names []string
-			for name := range params {
-				names = append(names, strings.TrimPrefix(name, "query:"))
+			require.Len(t, params, len(tc.names))
+			for _, name := range tc.names {
+				require.Contains(t, params, "query:"+name)
 			}
-			require.ElementsMatch(t, tc.query, names)
 			_, schema := formOf(t, tc.model)
-			names = nil
-			for name := range requireMap(t, schema["properties"]) {
-				names = append(names, name)
-			}
-			require.ElementsMatch(t, tc.form, names)
+			require.ElementsMatch(t, tc.names, rfKeys(requireMap(t, schema["properties"])))
 		})
 	}
 	_, err := bindFrom[embedsPage](t, "query", "page", "1")
@@ -829,9 +821,7 @@ func Test_OpenAPI_FormFieldsTheBinderFillsWithNone(t *testing.T) {
 	require.Contains(t, schema["properties"], "name")
 	_, schema = formEntry(t, spec, "/plain", fiber.MIMEApplicationForm)
 	require.NotContains(t, schema["properties"], "name")
-	req := httptest.NewRequest(fiber.MethodPost, "/typed", strings.NewReader("name=n"))
-	req.Header.Set(fiber.HeaderContentType, fiber.MIMEApplicationForm)
-	apptest.ExpectBody(t, app, req, fiber.StatusOK, `{"echo":"n"}`)
+	apptest.ExpectBody(t, app, strictPost("/typed", fiber.MIMEApplicationForm, "name=n"), fiber.StatusOK, `{"echo":"n"}`)
 }
 
 type typedLeft struct {
@@ -938,13 +928,13 @@ func Test_OpenAPI_CBORAndMsgPackNames(t *testing.T) {
 			var written map[string]any
 			require.NoError(t, tc.decode(data, &written))
 			properties := requireMap(t, schema["properties"])
-			require.ElementsMatch(t, slices.Collect(maps.Keys(written)), slices.Collect(maps.Keys(properties)))
+			require.ElementsMatch(t, rfKeys(written), rfKeys(properties))
 
 			data, err = tc.encode(wireNames{})
 			require.NoError(t, err)
 			clear(written)
 			require.NoError(t, tc.decode(data, &written))
-			require.ElementsMatch(t, slices.Collect(maps.Keys(written)), schema["required"])
+			require.ElementsMatch(t, rfKeys(written), schema["required"])
 			for name, property := range properties {
 				if strings.EqualFold(name, "quoted") {
 					require.Equal(t, integerSchema, property, "only JSON quotes a number")
@@ -977,9 +967,7 @@ func Test_OpenAPI_CBORNamesOfSchemasAndItems(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
 	Doc(app.Post("/provided", listUsers)).Accepts(providedNames{}, fiber.MIMEApplicationCBOR)
-	Doc(app.Post("/items", listUsers)).ResponseContent(fiber.StatusOK, "items", map[string]RouteMediaType{fiber.MIMEApplicationCBOR: {ItemSchema: wireChild{}}})
 	schemas := componentsOf(t, modelSpec(t, app, Config{OpenAPIVersion: "3.2.0"}))
-	require.Contains(t, schemas, "wireChild_cbor")
 	require.Equal(t, []any{componentRef("wireChild_cbor")}, schemas["providedNames_cbor"]["oneOf"])
 	app = fiber.New()
 	Doc(app.Post("/items", listUsers)).ResponseContent(fiber.StatusOK, "items", map[string]RouteMediaType{fiber.MIMEApplicationCBOR: {ItemSchema: wireChild{}}})
@@ -1009,4 +997,163 @@ func Test_OpenAPI_MsgPackBodyLeavesOutParameters(t *testing.T) {
 	require.Equal(t, map[string]any{"ID": integerSchema}, schema["properties"])
 	_, schema = formEntry(t, spec, "/x", fiber.MIMEApplicationCBOR)
 	require.Equal(t, map[string]any{"id": integerSchema}, schema["properties"])
+}
+
+// typedCookieShadow is cookieShadow for a typed route, which binds only tagged fields.
+type typedCookieShadow struct { //nolint:govet // fieldalignment: the tagged field must come first to exercise shadowing; betteralign:ignore
+	Second int    `cookie:"First"`
+	First  string `cookie:",omitempty"`
+}
+
+type CookieLeft struct {
+	By string `cookie:"left"`
+}
+
+type CookieRight struct {
+	By string `cookie:",omitempty"`
+}
+
+// cookieTwins embeds two fields called By, one of them with no name in its tag.
+type cookieTwins struct {
+	CookieLeft
+	CookieRight
+}
+
+type HiddenPart struct {
+	Secret string `form:"secret"`
+}
+
+type NestedPart struct {
+	HiddenPart
+	Shown string `form:"shown"`
+}
+
+// hidesPart embeds a struct twice. The form fills the hidden copy, which is less deep, and never the other one.
+type hidesPart struct {
+	HiddenPart `openapi:"-"`
+	NestedPart
+}
+
+func Test_OpenAPI_TypedRoutesDocumentTheFieldTheyFill(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	Typed(app, fiber.MethodGet, "/cookie", func(_ fiber.Ctx, req *typedCookieShadow) (*userResponse, error) {
+		return &userResponse{Echo: fmt.Sprintf("%d|%s", req.Second, req.First)}, nil
+	})
+	Typed(app, fiber.MethodGet, "/twins", func(_ fiber.Ctx, req *cookieTwins) (*userResponse, error) {
+		return &userResponse{Echo: req.CookieLeft.By + "|" + req.CookieRight.By}, nil
+	})
+	Typed(app, fiber.MethodPost, "/form", func(_ fiber.Ctx, req *hidesPart) (*userResponse, error) {
+		return &userResponse{Echo: req.Secret + "|" + req.NestedPart.Secret + "|" + req.Shown}, nil
+	})
+	spec := modelSpec(t, app)
+
+	apptest.ExpectBody(t, app, apptest.Req(fiber.MethodGet, "/cookie", apptest.WithHeader(fiber.HeaderCookie, "First=7")), fiber.StatusOK, `{"echo":"7|"}`)
+	params := chainParams(t, modelOperation(t, spec, "/cookie", "get"))
+	require.Len(t, params, 1)
+	require.Equal(t, integerSchema, params["cookie:First"]["schema"])
+
+	apptest.ExpectBody(t, app, apptest.Req(fiber.MethodGet, "/twins", apptest.WithHeader(fiber.HeaderCookie, "left=a; By=b")), fiber.StatusOK, `{"echo":"a|b"}`)
+	require.ElementsMatch(t, []string{"cookie:left", "cookie:By"}, paramKeys(t, modelOperation(t, spec, "/twins", "get")))
+
+	apptest.ExpectBody(t, app, strictPost("/form", fiber.MIMEApplicationForm, "secret=a&shown=b"), fiber.StatusOK, `{"echo":"a||b"}`)
+	_, schema := formEntry(t, spec, "/form", fiber.MIMEApplicationForm)
+	require.Equal(t, []string{"shown"}, rfKeys(requireMap(t, schema["properties"])))
+}
+
+// CycleNode and CycleEdge lead back to each other: a node holds an edge by an embedded pointer, and an edge a node by
+// value.
+type CycleNode struct {
+	*CycleEdge
+	Size int `form:"size" query:"size" header:"Size"`
+}
+
+type CycleEdge struct {
+	Next CycleNode `form:"next" query:"next" header:"Next"`
+}
+
+func Test_OpenAPI_RecursiveStructRequiresNothing(t *testing.T) {
+	t.Parallel()
+	_, schema := formOf(t, CycleNode{})
+	require.Contains(t, schema["properties"], "size")
+	require.NotContains(t, schema, "required")
+	for _, in := range []ParamLocation{ParamInQuery, ParamInHeader} {
+		params, _ := paramsOf(t, in, "/x", CycleNode{})
+		require.NotEmpty(t, params)
+		for name, param := range params {
+			require.NotEqual(t, true, param["required"], name)
+		}
+	}
+}
+
+type OrderedPart struct {
+	Third string `query:"third" json:"id" form:"form_name"`
+	First string `query:"first" json:"other"`
+}
+
+type orderedModel struct {
+	OrderedPart
+	Second string `query:"second" form:"form_name"`
+	Fourth string `query:"fourth"`
+}
+
+func Test_OpenAPI_BoundFieldOrder(t *testing.T) {
+	t.Parallel()
+	names := func(typed bool) []string { //nolint:revive // flag-parameter: typed is a property of the model
+		var out []string
+		reg := newSchemaRegistry(&Config{}, dialect{})
+		for _, param := range expandParameterModels([]RouteParameterModel{{In: ParamInQuery, Model: orderedModel{}, taggedOnly: typed}}, reg) {
+			out = append(out, param.Name)
+		}
+		return out
+	}
+	require.Equal(t, []string{"third", "first", "second", "fourth"}, names(false), "as the struct declares them")
+	require.Equal(t, []string{"second", "fourth", "third", "first"}, names(true), "as the view of a typed route declares them")
+}
+
+func Test_OpenAPI_FormFieldsThatShareAName(t *testing.T) {
+	t.Parallel()
+	// JSON fills both fields, and the form the one that is less deep.
+	type sharesFormName struct {
+		OrderedPart
+		Own string `json:"own" form:"form_name"`
+	}
+	typ := reflect.TypeFor[sharesFormName]()
+	var names []string
+	for _, field := range newSchemaRegistry(&Config{}, dialect{}).viewFieldsOf(typ, newBodyView(typ), tagForm) {
+		names = append(names, field.Name)
+	}
+	require.Contains(t, names, "Own")
+	require.NotContains(t, names, "Third")
+}
+
+func Test_dominantFields(t *testing.T) {
+	t.Parallel()
+	field := func(tag reflect.StructTag, depth int) viewCandidate {
+		return viewCandidate{field: reflect.StructField{Name: "ID", Tag: tag}, depth: depth}
+	}
+	const tagged = `json:"ID"`
+	for _, tc := range []struct {
+		name       string
+		candidates []viewCandidate
+		want       int
+	}{
+		{name: "the shallower one", candidates: []viewCandidate{field("", 0), field(tagged, 1)}, want: 0},
+		{name: "a tagged one first", candidates: []viewCandidate{field(tagged, 1), field("", 1)}, want: 0},
+		{name: "a tagged one last", candidates: []viewCandidate{field("", 1), field("", 1), field(tagged, 1)}, want: 2},
+		{name: "none of two", candidates: []viewCandidate{field("", 1), field("", 1), field(tagged, 2)}, want: noField},
+		{name: "none of two tagged ones", candidates: []viewCandidate{field(tagged, 1), field(tagged, 1), field("", 1)}, want: noField},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, map[string]int{"ID": tc.want}, dominantFields(tc.candidates, jsonFieldName))
+		})
+	}
+}
+
+func Test_validateRequires(t *testing.T) {
+	t.Parallel()
+	for rules, want := range map[string]bool{"required": true, "omitempty, required=true": true, "min=1": false, "min=1,dive,required": false, "": false} {
+		require.Equal(t, want, validateRequires(&reflect.StructField{Tag: reflect.StructTag(`validate:"` + rules + `"`)}), rules)
+	}
 }

@@ -305,11 +305,7 @@ func validateTyped(c fiber.Ctx, req any, reqType reflect.Type, bodyTag string, s
 	}
 	if validator := c.App().Config().StructValidator; validator != nil {
 		if err := validator.Validate(req); err != nil {
-			failed := validationFailed(err, reqType, bodyTag, sources)
-			if ve, ok := errors.AsType[*ValidationError](failed); ok {
-				namePathParameters(ve.Fields, c.Route().Params)
-			}
-			return failed
+			return validationFailed(err, reqType, bodyTag, sources, c.Route().Params)
 		}
 	}
 	return nil
@@ -533,7 +529,7 @@ func embedsStruct(field *reflect.StructField) bool {
 }
 
 // embedsParamStruct reports whether a field embeds a struct whose fields are promoted to the binder of the tag:
-// an embed tagged for it is a parameter of its own, as appendModelFields documents it.
+// an embed tagged for it is a parameter of its own, as the document has it.
 func embedsParamStruct(field *reflect.StructField, tag string) bool {
 	return embedsStruct(field) && field.Tag.Get(tag) == ""
 }
@@ -597,7 +593,7 @@ func newTypedBinding(t reflect.Type, method string) *typedBinding {
 		}
 	}
 	if !isBodylessMethod(method) {
-		binding.body = newSourceView(t, embedsBodyStruct, isBodyField, bodyDecoders[:])
+		binding.body = newBodyView(t)
 		if binding.body != nil {
 			if reflect.PointerTo(t).Implements(jsonUnmarshalerType) {
 				// Its own UnmarshalJSON decides which keys mean what, so the body is decoded into the type itself.
@@ -634,8 +630,13 @@ func newLocationView(t reflect.Type, location ParamLocation) *sourceView {
 		return value != "" && name != "-"
 	}
 	return newSourceView(t, descend, taggedFor, []viewDecoder{{tag: tag, name: func(field *reflect.StructField) viewName {
-		return viewName{name: field.Name + "\x00" + bindKey(field, tag), read: true}
+		return viewName{name: field.Name + "\x00" + bindKey(field, tag)}
 	}}})
+}
+
+// newBodyView is the view of the fields a typed route binds from the body; nil when there are none.
+func newBodyView(t reflect.Type) *sourceView {
+	return newSourceView(t, embedsBodyStruct, isBodyField, bodyDecoders[:])
 }
 
 // viewDecoder is a decoder that fills a view, with the tag it names fields by and the name it reads each one under.
@@ -644,12 +645,11 @@ type viewDecoder struct {
 	tag  string
 }
 
-// viewName is the name a decoder reads a field under, and whether a tag gave it; read is false for a field the
-// decoder leaves out.
+// viewName is the name a decoder reads a field under, and whether a tag gave it. The name is "" for a field the decoder
+// leaves out.
 type viewName struct {
 	name   string
 	tagged bool
-	read   bool
 }
 
 // bodyDecoders are the decoders that fill the view of the body, whose fields have a name for each of them. The first is
@@ -667,11 +667,11 @@ func jsonFieldName(field *reflect.StructField) viewName {
 	tagName, _, _ := strings.Cut(field.Tag.Get(tagJSON), ",")
 	switch tagName {
 	case "-":
-		return viewName{name: "\x00" + field.Name, read: true}
+		return viewName{name: "\x00" + field.Name}
 	case "":
-		return viewName{name: field.Name, read: true}
+		return viewName{name: field.Name}
 	default:
-		return viewName{name: tagName, tagged: true, read: true}
+		return viewName{name: tagName, tagged: true}
 	}
 }
 
@@ -683,9 +683,9 @@ func bodyFieldName(field *reflect.StructField, tag string) viewName {
 		return viewName{}
 	}
 	if info.name == "" {
-		return viewName{name: field.Name, read: true}
+		return viewName{name: field.Name}
 	}
-	return viewName{name: info.name, tagged: true, read: true}
+	return viewName{name: info.name, tagged: true}
 }
 
 // bodyTags are the tags of the body decoders.
@@ -833,9 +833,8 @@ func newSourceView(t reflect.Type, descend, keep func(*reflect.StructField) bool
 	}
 	// reads reports whether decoder d reads candidate i: no other candidate takes its name.
 	reads := func(d, i int) bool {
-		name := decoders[d].name(&candidates[i].field)
-		winner, ok := dominant[d][name.name]
-		return name.read && ok && winner == i
+		winner, ok := dominant[d][decoders[d].name(&candidates[i].field).name]
+		return ok && winner == i
 	}
 	// hides reports whether decoder d is kept from candidate i, because another candidate takes its name or because the
 	// field is in the view only for another decoder. When fields the first decoder reads share a name of decoder d and
@@ -908,32 +907,25 @@ const noField = -1
 // shallower field hides a deeper one of the same name. Of several at one depth, the only one named by a tag wins;
 // otherwise they hide each other and the name maps to noField. The candidates are in the order of their depth.
 func dominantFields(candidates []viewCandidate, nameOf func(*reflect.StructField) viewName) map[string]int {
-	type contest struct{ depth, fields, taggedFields, tagged int }
-	contests := make(map[string]contest, len(candidates))
+	type rank struct {
+		depth  int
+		tagged bool
+	}
+	leaders := make(map[string]rank, len(candidates))
 	dominant := make(map[string]int, len(candidates))
 	for i := range candidates {
-		name := nameOf(&candidates[i].field)
-		if !name.read {
+		name, depth := nameOf(&candidates[i].field), candidates[i].depth
+		if name.name == "" {
 			continue
 		}
-		c, seen := contests[name.name]
-		if seen && candidates[i].depth > c.depth {
-			continue
-		}
-		c.depth = candidates[i].depth
-		c.fields++
-		if name.tagged {
-			c.taggedFields++
-			c.tagged = i
-		}
-		contests[name.name] = c
+		leader, seen := leaders[name.name]
 		switch {
-		case c.fields == 1:
+		case !seen || (depth == leader.depth && name.tagged && !leader.tagged):
+			leaders[name.name] = rank{depth: depth, tagged: name.tagged}
 			dominant[name.name] = i
-		case c.taggedFields == 1:
-			dominant[name.name] = c.tagged
-		default:
+		case depth == leader.depth && name.tagged == leader.tagged:
 			dominant[name.name] = noField
+		default:
 		}
 	}
 	return dominant

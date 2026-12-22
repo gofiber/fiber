@@ -312,7 +312,7 @@ func Test_schemaRegistry_NilResolvesInline(t *testing.T) {
 func Test_expandParameterModels_SkipsWhatIsNotAStruct(t *testing.T) {
 	t.Parallel()
 	require.Empty(t, expandParameterModels([]RouteParameterModel{{In: "query", Model: nil}, {In: "query", Model: 42}, {In: "query", Model: "text"}}, nil))
-	require.Len(t, expandParameterModels([]RouteParameterModel{{In: "query", Model: &modelPaging{}}}, nil), 2)
+	require.Len(t, expandParameterModels([]RouteParameterModel{{In: "query", Model: &modelPaging{}}}, newSchemaRegistry(&Config{}, dialect{})), 2)
 }
 
 func Test_resolveHeaderSchemas(t *testing.T) {
