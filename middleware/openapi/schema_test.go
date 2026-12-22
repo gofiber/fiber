@@ -1275,6 +1275,7 @@ func Test_OpenAPI_ConditionalRulesCompareAsTheValidator(t *testing.T) {
 		{new(int), sent(not(is("0"))), `json:"b,string"`, ""},
 		{new(bool), sent(is("true")), `json:"b,string"`, ""},
 		{new(float64), sent(is("1.5")), `json:"b,string"`, "1.50"},
+		{new(float64), sent(is("1e-7")), `json:"b,string"`, "0.0000001"}, // as encoding/json writes it
 		{new(*int), sent(zero), `json:"b"`, "0"},
 		{new(*int), orMissing(is(nil)), `json:"b"`, "nil"},
 		{new(*struct{}), orMissing(is(nil)), `json:"b"`, "nil"},
@@ -1303,6 +1304,7 @@ func Test_OpenAPI_ConditionalRulesCompareAsTheValidator(t *testing.T) {
 		// Rules no schema can express are left out.
 		{new(int), nil, `json:"b"`, "x"},
 		{new(float64), nil, `json:"b"`, "NaN"},
+		{new(json.Number), nil, `json:"b"`, "NaN"},
 		{new([]string), nil, `json:"b"`, "-1"},
 		{new([]byte), nil, `json:"b"`, "2"},
 	} {
