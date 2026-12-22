@@ -390,6 +390,43 @@ func Test_Handler_ReplacedFile(t *testing.T) {
 	require.Equal(t, lastModified, string(resp.Header.Peek(fasthttp.HeaderLastModified)))
 }
 
+// What replaces a file that the file server still has open does not go out with the date of that one if its own is not
+// known, but without any, or with the one that the app set.
+func Test_Handler_ReplacedFileWithoutDate(t *testing.T) {
+	t.Parallel()
+	replaced, epoch := testPage+strings.Repeat("<p>one more line</p>\n", 100), time.Unix(0, 0)
+	for name, suffixes := range map[string]map[string]string{"compressed here": nil, "compressed by the app": {"gzip": ".gz"}} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			root := testRoot(t, map[string]string{
+				"page.html": testPage, "new.html": replaced, "page.html.gz": string(fasthttp.AppendGzipBytes(nil, []byte(replaced))),
+			})
+			for _, file := range []string{"new.html", "page.html.gz"} {
+				require.NoError(t, os.Chtimes(filepath.Join(root, file), epoch, epoch))
+			}
+			files := testFS(t, root)
+			files.SkipCache, files.CompressedFileSuffixes = false, suffixes
+			handler := newHandler(files, newCopies(maxKept))
+
+			open := serve(handler, fasthttp.MethodGet, "/page.html")
+			t.Cleanup(func() { require.NoError(t, open.CloseBodyStream()) })
+			if err := os.Rename(filepath.Join(root, "new.html"), filepath.Join(root, "page.html")); err != nil {
+				t.Skipf("an open file cannot be replaced here: %v", err)
+			}
+			for _, date := range []string{"", "Thu, 02 Jan 2020 03:04:05 GMT"} {
+				resp := serve(func(ctx *fasthttp.RequestCtx) {
+					if date != "" {
+						ctx.Response.Header.Set(fasthttp.HeaderLastModified, date)
+					}
+					handler(ctx)
+				}, fasthttp.MethodGet, "/page.html", testEncoding, "gzip")
+				require.Equal(t, replaced, decoded(t, resp))
+				require.Equal(t, date, string(resp.Header.Peek(fasthttp.HeaderLastModified)))
+			}
+		})
+	}
+}
+
 // The Unix epoch, which some builds give every file, says nothing of when a file changed. Such a file goes out without
 // a date, or with the one that the app set.
 func Test_Handler_NoDate(t *testing.T) {

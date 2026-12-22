@@ -167,8 +167,9 @@ func accepted(ctx *fasthttp.RequestCtx) int {
 // serve is the handler of the file server. The file as it is stored is asked for first, which says whether there is
 // one for this request. That answer goes out if there is no compressed copy to replace its body with.
 func (s *server) serve(ctx *fasthttp.RequestCtx) {
-	s.stored(ctx)
 	header := &ctx.Response.Header
+	date := string(header.PeekCanonical(lastModifiedKey)) // set by the app, before the file server writes its own
+	s.stored(ctx)
 	if ctx.Response.StatusCode() != fasthttp.StatusOK || header.ContentLength() <= 0 {
 		return
 	}
@@ -179,25 +180,26 @@ func (s *server) serve(ctx *fasthttp.RequestCtx) {
 	e := s.copies.entry(key{path: utils.UnsafeString(s.path(ctx)), suffix: s.suffixes[to], server: s.id, encoding: to})
 	v, since := e.version.Load(), time.Now().Add(-s.lifetime)
 	if !v.current(header, since) {
-		if s.suffixes[to] != "" && s.serveSibling(ctx) {
+		if s.suffixes[to] != "" && s.serveSibling(ctx, date) {
 			return
 		}
 		v = s.refresh(header, e, since)
 	}
 	switch {
 	case v == nil && s.siblings != nil:
-		s.serveSibling(ctx) // a listing
+		s.serveSibling(ctx, date) // a listing
 	case v != nil && v.body != nil:
-		send(ctx, v, encodings[to].name)
+		send(ctx, v, encodings[to].name, date)
 	}
 }
 
 // send replaces the body of the response with the compressed copy in v, and the date with the one of the file that the
 // copy is of: the file server may still have the file open that this one replaced. The copy is read, not handed over:
 // it is sent again.
-func send(ctx *fasthttp.RequestCtx, v *version, name string) {
+func send(ctx *fasthttp.RequestCtx, v *version, name, appDate string) {
 	header := &ctx.Response.Header
 	header.SetContentEncoding(name)
+	resetDate(header, appDate)
 	// The zero time and the Unix epoch stand for a date that is not known, for which the file server sends none.
 	if date := v.info.ModTime(); !date.IsZero() && !date.Equal(time.Unix(0, 0)) {
 		header.SetLastModified(date)
@@ -209,13 +211,23 @@ func send(ctx *fasthttp.RequestCtx, v *version, name string) {
 	ctx.Response.SetBodyStream(bytes.NewReader(v.body), len(v.body))
 }
 
+// resetDate takes off the date that the file server gave, which can be the one of a file that was replaced, and puts back
+// appDate, the one that the app set, if any. What is sent instead keeps that one if its own date is not known.
+func resetDate(header *fasthttp.ResponseHeader, appDate string) {
+	header.Del(fasthttp.HeaderLastModified)
+	if appDate != "" {
+		header.Set(fasthttp.HeaderLastModified, appDate)
+	}
+}
+
 // serveSibling answers with the copy of the file that the app made, or with the listing compressed. It reports false,
 // with the answer as it was, if there is neither, or only a copy that is older than the file.
-func (s *server) serveSibling(ctx *fasthttp.RequestCtx) bool {
+func (s *server) serveSibling(ctx *fasthttp.RequestCtx, appDate string) bool {
 	resp := &ctx.Response
 	before := fasthttp.AcquireResponse()
 	defer fasthttp.ReleaseResponse(before)
 	resp.Header.CopyTo(&before.Header)
+	resetDate(&resp.Header, appDate)
 	s.siblings(ctx)
 	if status := resp.StatusCode(); status == fasthttp.StatusOK || status == fasthttp.StatusNotModified {
 		return true
