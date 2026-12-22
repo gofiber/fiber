@@ -255,7 +255,8 @@ func (r *Request) Params() iter.Seq2[string, []string] {
 		j := 0
 		for i := range vals {
 			if i == vals-1 || p.k[i] != p.k[i+1] {
-				if !yield(p.k[i], p.v[j:i+1]) {
+				// Capped, so appending to one key's values cannot overwrite the next key's.
+				if !yield(p.k[i], p.v[j:i+1:i+1]) {
 					break
 				}
 				j = i + 1
@@ -510,7 +511,8 @@ func (r *Request) AllFormData() iter.Seq2[string, []string] {
 		j := 0
 		for i := range vals {
 			if i == vals-1 || p.k[i] != p.k[i+1] {
-				if !yield(p.k[i], p.v[j:i+1]) {
+				// Capped, so appending to one key's values cannot overwrite the next key's.
+				if !yield(p.k[i], p.v[j:i+1:i+1]) {
 					break
 				}
 				j = i + 1
