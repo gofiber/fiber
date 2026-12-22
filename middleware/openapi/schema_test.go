@@ -8,6 +8,7 @@ import (
 	"mime/multipart"
 	"net"
 	"reflect"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -1240,6 +1241,8 @@ func Test_OpenAPI_ConditionalRulesCompareAsTheValidator(t *testing.T) {
 	t.Parallel()
 	is := func(value any) map[string]any { return map[string]any{"const": value} }
 	not := func(schema map[string]any) map[string]any { return map[string]any{"not": schema} }
+	either := func(schemas ...any) map[string]any { return map[string]any{"anyOf": schemas} }
+	spelled := func(pattern string) map[string]any { return map[string]any{"type": "string", "pattern": pattern} }
 	length := func(typ, unit string, n float64) map[string]any {
 		return map[string]any{"type": typ, "min" + unit: n, "max" + unit: n}
 	}
@@ -1253,7 +1256,11 @@ func Test_OpenAPI_ConditionalRulesCompareAsTheValidator(t *testing.T) {
 	filledText := func(name string) map[string]any {
 		return map[string]any{"properties": map[string]any{name: map[string]any{"minLength": float64(1)}}, "required": []any{name}}
 	}
-	zero, notNull := is(float64(0)), not(map[string]any{"type": "null"})
+	const nullable = `json:"b" openapi:"nullable"`
+	null := map[string]any{"type": "null"}
+	zero, notNull := is(float64(0)), not(null)
+	// A json:",string" property is JSON in a text, which can be null as well.
+	quotedZero, quotedNull := spelled(`^[-+]?[0.]+([eE][-+]?[0-9]+)?$`), map[string]any{"enum": []any{"null", nil}}
 	for _, tc := range []struct {
 		field any // a pointer to the type of the field
 		want  map[string]any
@@ -1271,20 +1278,48 @@ func Test_OpenAPI_ConditionalRulesCompareAsTheValidator(t *testing.T) {
 		{new(bool), sent(is(true)), `json:"b"`, "true"},
 		{new(json.Number), sent(zero), `json:"b"`, "0"},
 		{new(any), sent(is("x")), `json:"b"`, "x"},
-		{new(int), orMissing(is("0")), `json:"b,string"`, "0"},
-		{new(int), sent(not(is("0"))), `json:"b,string"`, ""},
+		{new(int), orMissing(either(quotedZero, quotedNull)), `json:"b,string"`, "0"},
+		{new(int), sent(spelled(`^\+?0*16$`)), `json:"b,string"`, "0x10"},
+		{new(int), sent(spelled("^-0*2$")), `json:"b,string"`, "-2"},
+		{new(int), sent(not(either(quotedZero, quotedNull))), `json:"b,string"`, ""},
+		{new(float64), orMissing(either(quotedZero, quotedNull)), `json:"b,string"`, "-0.0"},
+		{new(float64), sent(not(either(quotedZero, quotedNull))), `json:"b,string"`, ""},
+		{new(bool), orMissing(either(is("false"), quotedNull)), `json:"b,string"`, "false"},
 		{new(bool), sent(is("true")), `json:"b,string"`, ""},
-		{new(float64), sent(is("1.5")), `json:"b,string"`, "1.50"},
-		{new(float64), sent(is("1e-7")), `json:"b,string"`, "0.0000001"}, // as encoding/json writes it
+		{new(*int), sent(quotedZero), `json:"b,string"`, "0"},
+		{new(*int), orMissing(quotedNull), `json:"b,string"`, "nil"},
+		{new(*int), sent(not(quotedNull)), `json:"b,string"`, ""},
 		{new(*int), sent(zero), `json:"b"`, "0"},
-		{new(*int), orMissing(is(nil)), `json:"b"`, "nil"},
-		{new(*struct{}), orMissing(is(nil)), `json:"b"`, "nil"},
-		{new(*bool), orMissing(map[string]any{"enum": []any{false, nil}}), `json:"b"`, "nil"}, // "nil" also reads as false
+		{new(*int), orMissing(null), `json:"b"`, "nil"},
+		{new(*struct{}), orMissing(null), `json:"b"`, "nil"},
+		{new(*bool), orMissing(either(is(false), null)), `json:"b"`, "nil"}, // "nil" also reads as false
 		{new([]string), orMissing(length("array", "Items", 0)), `json:"b"`, "0"},
 		{new([]string), sent(length("array", "Items", 2)), `json:"b"`, "2"},
-		{new([]string), orMissing(is(nil)), `json:"b"`, "nil"},
+		{new([]string), orMissing(null), `json:"b"`, "nil"},
 		{new(map[string]string), orMissing(length("object", "Properties", 0)), `json:"b"`, "0"},
 		{new([]byte), orMissing(is("")), `json:"b"`, "0"},
+
+		// null leaves the field as a missing property does.
+		{new(int), orMissing(either(zero, null)), nullable, "0"},
+		{new(int), sent(is(float64(2))), nullable, "2"},
+		{new(int), sent(not(either(zero, null))), nullable, ""},
+		{new(string), orMissing(either(is(""), null)), nullable, "''"},
+		{new(string), sent(map[string]any{"minLength": float64(1), "not": null}), nullable, ""},
+		{new(struct{}), sent(notNull), nullable, ""},
+		{new([]string), orMissing(either(length("array", "Items", 0), null)), nullable, "0"},
+		{new([]string), sent(length("array", "Items", 1)), nullable, "1"},
+		{new(map[int]int), orMissing(either(length("object", "Properties", 0), null)), nullable, "0"},
+		{new(map[int]int), sent(length("object", "Properties", 1)), nullable, "1"},
+
+		// An array has the length of its type whatever is sent, so the condition holds always or never.
+		{new([2]string), map[string]any{}, `json:"b"`, "2"},
+		{new([2]string), not(map[string]any{}), `json:"b"`, "0"},
+		{new([2]string), map[string]any{}, nullable, "0x2"},
+		{new(*[2]string), sent(notNull), `json:"b"`, "2"},
+		{new(*[2]string), orMissing(null), `json:"b"`, "nil"},
+		// An array of zero items is no value.
+		{new([2]int), sent(map[string]any{"type": "array", "contains": not(zero)}), `json:"b"`, ""},
+		{new([2]struct{}), sent(map[string]any{"type": "array", "contains": map[string]any{}}), `json:"b"`, ""},
 
 		{new(int), sent(zero), `form:"b,default:1"`, "0"},
 		{new(int), orMissing(is(float64(1))), `form:"b,default:1"`, "1"},
@@ -1297,13 +1332,14 @@ func Test_OpenAPI_ConditionalRulesCompareAsTheValidator(t *testing.T) {
 		{new(float32), orMissing(is(0.1)), `form:"b,default:0.1"`, "0.1"},
 		{new(float32), sent(not(zero)), `form:"b,default:1e-50"`, ""}, // too small for a float32, so 0
 		{new([]string), orMissing(length("array", "Items", 2)), `form:"b,default:x|y"`, "2"},
-		{new([]string), sent(is(nil)), `form:"b,default:x|y"`, "nil"},
+		{new([]string), sent(null), `form:"b,default:x|y"`, "nil"},
 		{new([]string), orMissing(notNull), `form:"b,default:x|y"`, ""},
 		{new(textLevel), sent(not(zero)), `form:"b"`, ""}, // any text can be any number
 
 		// Rules no schema can express are left out.
 		{new(int), nil, `json:"b"`, "x"},
 		{new(float64), nil, `json:"b"`, "NaN"},
+		{new(float64), nil, `json:"b,string"`, "1.50"}, // also "1.5", "15e-1", "150e-2" and so on
 		{new(json.Number), nil, `json:"b"`, "NaN"},
 		{new([]string), nil, `json:"b"`, "-1"},
 		{new([]byte), nil, `json:"b"`, "2"},
@@ -1352,6 +1388,44 @@ func Test_OpenAPI_ConditionalRulesCompareAsTheValidator(t *testing.T) {
 			"properties": map[string]any{"c": not(zero)}, "required": []any{"c"},
 		}},
 	}, form["allOf"], "a default meets the rule on its field unless it leaves a zero value")
+}
+
+// Test_OpenAPI_NumbersInTextFollowTheDecoder pins that the pattern a conditional rule compares a json:",string" number
+// with takes every text that encoding/json reads as the number, and none it reads as another.
+func Test_OpenAPI_NumbersInTextFollowTheDecoder(t *testing.T) {
+	t.Parallel()
+	texts := []string{
+		"0", "00", "-0", "+0", "0.0", "-0.00", ".0", "0.", "0e5", "0E-8", "0.2", "2e-5", "2", "02", "+2", "-2", "-02",
+		"20", "12", "-20", "2.0", "2e0", "", "x", " 2", "0x2", "--2",
+	}
+	for _, tc := range []struct {
+		body    any // a pointer to a struct with the number as its only field
+		numbers []any
+	}{
+		{new(struct {
+			B int64 `json:"b,string"`
+		}), []any{int64(0), int64(2), int64(-2)}},
+		{new(struct {
+			B uint64 `json:"b,string"`
+		}), []any{uint64(0), uint64(2)}},
+		{new(struct {
+			B float64 `json:"b,string"`
+		}), []any{0.0}},
+	} {
+		t.Run(fmt.Sprintf("%T", tc.numbers[0]), func(t *testing.T) {
+			t.Parallel()
+			for _, text := range texts {
+				if json.Unmarshal(fmt.Appendf(nil, `{"b":%q}`, text), tc.body) != nil {
+					continue // no rule applies to a request the decoder refuses
+				}
+				read := reflect.ValueOf(tc.body).Elem().Field(0).Interface()
+				for _, number := range tc.numbers {
+					pattern := regexp.MustCompile(fmt.Sprint(numberInText(number)["pattern"]))
+					require.Equal(t, read == number, pattern.MatchString(text), "%q compared with %v", text, number)
+				}
+			}
+		})
+	}
 }
 
 type nullableCountModel struct {

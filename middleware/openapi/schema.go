@@ -260,6 +260,7 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 		required   bool
 		tagged     bool
 		quoted     bool // json:",string" writes the number or boolean as a string
+		nullable   bool
 		// hidden marks a field openapi:"-" hides, or one no request fills: never documented itself, it keeps the
 		// deeper fields of its name out of the schema.
 		hidden bool
@@ -322,6 +323,7 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 			goName:     field.Name,
 			conditions: conditionalRules(field),
 			quoted:     quoted,
+			nullable:   nullable,
 		}
 		if decoded {
 			candidate.required = reg.binderRequires(field, tagKey)
@@ -338,7 +340,8 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 	document := func(name string, field *fieldCandidate) {
 		properties[name] = field.schema
 		ruleFields[name] = conditionalField{
-			schema: field.schema, goType: field.goType, fallback: field.fallback, quoted: field.quoted,
+			schema: field.schema, goType: field.goType, fallback: field.fallback,
+			quoted: field.quoted, nullable: field.nullable,
 		}
 		if _, taken := goNames[field.goName]; !taken {
 			goNames[field.goName] = name
@@ -1181,6 +1184,15 @@ type conditionalField struct {
 	goType   reflect.Type
 	fallback any  // what the binder gives the field when the property is missing, nil for its zero value
 	quoted   bool // json:",string" writes the number or boolean as a string
+	nullable bool // the property can be null
+}
+
+// null is the schema of a null for the property. A json:",string" one holds JSON in a text, which can be null as well.
+func (field conditionalField) null() map[string]any {
+	if field.quoted {
+		return map[string]any{schemaKeyEnum: []any{"null", nil}}
+	}
+	return map[string]any{schemaKeyType: schemaTypeNull}
 }
 
 // conditionalRules reads the required_with, required_with_all, required_without, required_without_all, required_if
@@ -1252,12 +1264,6 @@ func conditionalSchema(property string, rule conditionalRule, goNames map[string
 	if len(names) == 0 {
 		return nil
 	}
-	anyOf := func(list []any) map[string]any {
-		if len(list) == 1 {
-			return list[0].(map[string]any) //nolint:errcheck,forcetypeassert // built just above
-		}
-		return map[string]any{schemaKeyAnyOf: list}
-	}
 	allOf := func(list []any) map[string]any {
 		if len(list) == 1 {
 			return list[0].(map[string]any) //nolint:errcheck,forcetypeassert // built just above
@@ -1274,26 +1280,34 @@ func conditionalSchema(property string, rule conditionalRule, goNames map[string
 
 	switch rule.name {
 	case "required_with":
-		return when(anyOf(each(func(i int) any { return present(names[i]) })))
+		return when(anyOfSchemas(each(func(i int) any { return present(names[i]) })))
 	case "required_with_all":
 		return when(allOf(each(func(i int) any { return present(names[i]) })))
 	case "required_without":
-		return when(anyOf(each(func(i int) any { return absent(names[i]) })))
+		return when(anyOfSchemas(each(func(i int) any { return absent(names[i]) })))
 	case "required_without_all":
 		return when(map[string]any{schemaKeyAllOf: each(func(i int) any { return absent(names[i]) })})
 	case "required_if":
 		return when(map[string]any{schemaKeyAllOf: equal})
 	case "required_unless":
-		return when(map[string]any{schemaKeyNot: anyOf(equal)})
+		return when(map[string]any{schemaKeyNot: anyOfSchemas(equal)})
 	default:
 		return nil
 	}
 }
 
+// anyOfSchemas accepts what one of the schemas in list does.
+func anyOfSchemas(list []any) map[string]any {
+	if len(list) == 1 {
+		return list[0].(map[string]any) //nolint:errcheck,forcetypeassert // the callers build it
+	}
+	return map[string]any{schemaKeyAnyOf: list}
+}
+
 // filled is the condition that property name holds what the validator counts as a value for its field: a non-zero
-// number, a non-empty string or true, and for a pointer, interface, slice or map anything but null, since the
-// validator only checks those for nil (an empty JSON array or object decodes to a non-nil one). A struct, an array
-// or an unknown type is only required to be present. A property with a default that is such a value can be missing.
+// number, a non-empty string or true, an array with such an item, and for a pointer, interface, slice or map anything
+// but null, since the validator only checks those for nil (an empty JSON array or object decodes to a non-nil one). A
+// struct or an unknown type is only required to be present. A property with a default that is a value can be missing.
 func filled(name string, field conditionalField) map[string]any {
 	condition := map[string]any{}
 	if value := nonEmptyValue(field); value != nil {
@@ -1309,50 +1323,81 @@ func nonEmptyValue(field conditionalField) map[string]any {
 	if field.goType == nil {
 		return nil
 	}
-	var zero, yes any = 0, true
-	if field.quoted {
-		zero, yes = "0", "true"
-	}
+	value := map[string]any{}
+	var empty []any // the schemas of what is no value
+	canBeNull := field.nullable || field.quoted
 	switch field.goType.Kind() {
 	case reflect.Pointer, reflect.Interface, reflect.Slice, reflect.Map:
-		return map[string]any{schemaKeyNot: map[string]any{schemaKeyType: schemaTypeNull}}
+		canBeNull = true
 	case reflect.String:
-		return map[string]any{"minLength": 1}
+		value["minLength"] = 1
 	case reflect.Bool:
-		return map[string]any{schemaKeyConst: yes}
+		return equalValues(field, true)
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
 		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
 		reflect.Float32, reflect.Float64:
-		return map[string]any{schemaKeyNot: map[string]any{schemaKeyConst: zero}}
+		zero := map[string]any{schemaKeyConst: 0}
+		if field.quoted {
+			zero = numberInText(0)
+		}
+		empty = append(empty, zero)
+	case reflect.Array:
+		if items, ok := field.schema[schemaKeyItems].(map[string]any); ok {
+			item := nonEmptyValue(conditionalField{schema: items, goType: field.goType.Elem()})
+			if item == nil {
+				item = map[string]any{}
+			}
+			return map[string]any{schemaKeyType: schemaTypeArray, ruleContains: item}
+		}
 	default:
+	}
+	if canBeNull {
+		empty = append(empty, field.null())
+	}
+	if len(empty) > 0 {
+		value[schemaKeyNot] = anyOfSchemas(empty)
+	}
+	if len(value) == 0 {
 		return nil
 	}
+	return value
 }
 
 // equalTo is the condition that property name equals text, a value of a required_if or required_unless rule, or nil
 // when no schema can say so.
 func equalTo(name string, field conditionalField, text string) map[string]any {
-	t := derefType(field.goType)
-	var value map[string]any // the values that equal text
-	missing := false         // whether a missing property does too
-	if operand, ok := ruleOperand(text, t); ok {
-		value, missing = equalValues(field.schema, operand), missingEquals(field, operand)
-	}
-	nilable := field.goType.Kind() == reflect.Pointer || t.Kind() == reflect.Slice || t.Kind() == reflect.Map
-	if text == "nil" && nilable {
-		missing = missing || field.fallback == nil
-		switch t.Kind() {
-		case reflect.String, reflect.Bool:
-			// The pointer can also point to a value that equals it: the text "nil", or false.
-			value = map[string]any{schemaKeyEnum: []any{value[schemaKeyConst], nil}}
+	t, isPointer := derefType(field.goType), field.goType.Kind() == reflect.Pointer
+	if n, err := strconv.ParseInt(text, 0, 64); err == nil && t.Kind() == reflect.Array {
+		// The validator compares the length of the type, whatever is sent or left out.
+		switch {
+		case n != int64(t.Len()):
+			return map[string]any{schemaKeyNot: map[string]any{}}
+		case isPointer:
+			return filled(name, field)
 		default:
-			value = map[string]any{schemaKeyConst: nil}
+			return map[string]any{}
 		}
 	}
-	if value == nil {
+
+	var values []any // the schemas of the values that equal text
+	isNil := text == "nil" && (isPointer || t.Kind() == reflect.Slice || t.Kind() == reflect.Map)
+	missing := isNil && field.fallback == nil // whether a missing property equals it too
+	// A pointer to a text or a boolean can also point to a value that equals nil: that text, or false.
+	if operand, ok := ruleOperand(text, t); ok && (!isNil || t.Kind() == reflect.String || t.Kind() == reflect.Bool) {
+		value := equalValues(field, operand)
+		if value == nil {
+			return nil
+		}
+		values, missing = append(values, value), missing || missingEquals(field, operand)
+	}
+	// Without a default, null leaves the field as a missing property does.
+	if isNil || (missing && field.fallback == nil && (field.nullable || field.quoted)) {
+		values = append(values, field.null())
+	}
+	if len(values) == 0 {
 		return nil
 	}
-	condition := map[string]any{schemaKeyProperties: map[string]any{name: value}}
+	condition := map[string]any{schemaKeyProperties: map[string]any{name: anyOfSchemas(values)}}
 	if !missing {
 		condition[schemaKeyRequired] = []any{name}
 	}
@@ -1409,11 +1454,11 @@ func missingEquals(field conditionalField, operand any) bool {
 	}
 }
 
-// equalValues is the schema of the values of a property, itself described by schema, that equal operand. It is nil for
-// a number JSON cannot hold (NaN or an infinity), and for the item count of a list written as a text, such as a []byte,
-// unless it is 0.
-func equalValues(schema map[string]any, operand any) map[string]any {
-	typ := scalarType(schema[schemaKeyType])
+// equalValues is the schema of the values of a property that equal operand. It is nil for a number JSON cannot hold
+// (NaN or an infinity), for a json:",string" one that numberInText cannot describe, and for the item count of a list
+// written as a text, such as a []byte, unless it is 0.
+func equalValues(field conditionalField, operand any) map[string]any {
+	typ := scalarType(field.schema[schemaKeyType])
 	switch operand := operand.(type) {
 	case itemCount:
 		switch n := int64(operand); {
@@ -1426,21 +1471,41 @@ func equalValues(schema map[string]any, operand any) map[string]any {
 			return nil
 		}
 	case string:
-		if constant, ok := constantFor(schema, operand); ok {
+		if constant, ok := constantFor(field.schema, operand); ok {
 			return map[string]any{schemaKeyConst: constant}
 		}
 		return nil
 	default:
+		if _, isBool := operand.(bool); field.quoted && !isBool {
+			return numberInText(operand)
+		}
 		data, err := json.Marshal(operand)
 		if err != nil {
 			return nil
 		}
 		if typ == schemaTypeString {
-			// The text of a json:",string" number. As in eq, it stands for that of a type with its own text as well.
+			// The text of a json:",string" boolean. As in eq, it stands for that of a type with its own text as well.
 			return map[string]any{schemaKeyConst: string(data)}
 		}
 		return map[string]any{schemaKeyConst: operand}
 	}
+}
+
+// numberInText is the schema of the texts that encoding/json reads as n for a json:",string" number, such as 2, 02 and
+// +2. It is nil for a float other than 0, which an exponent spells in endless ways: 1.5, 15e-1, 150e-2 and so on.
+func numberInText(n any) map[string]any {
+	digits, negative := strings.CutPrefix(utils.ToString(n), "-")
+	pattern := `^\+?0*` + digits + "$"
+	switch {
+	case digits == "0":
+		pattern = `^[-+]?[0.]+([eE][-+]?[0-9]+)?$`
+	case reflect.ValueOf(n).CanFloat():
+		return nil
+	case negative:
+		pattern = "^-0*" + digits + "$"
+	default:
+	}
+	return map[string]any{schemaKeyType: schemaTypeString, "pattern": pattern}
 }
 
 // scalarType is the one type a schema's type keyword names besides null: a nullable property is ["integer",
