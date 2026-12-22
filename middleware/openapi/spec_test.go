@@ -1650,7 +1650,7 @@ func Test_OpenAPI_DefaultsBadRequest(t *testing.T) {
 	}
 	autoTenant := func(c fiber.Ctx) error { var h tenantOnly; return c.Bind().WithAutoHandling().Header(&h) }
 	learned := func(app *fiber.App) {
-		LearnBindings(app)
+		Learn(app)
 		app.Post("/api/o/:id", autoTenant)
 	}
 	cfg := Config{Defaults: []Defaults{{

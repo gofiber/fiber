@@ -221,7 +221,7 @@ func statusHasNoBody(code string) bool {
 type routePolicy struct {
 	equal               segmentEqual
 	custom              map[codeSite]middlewareKind // by where the constructor of each Config.Middleware handler was written
-	learned             map[learnedKey][]bindDoc    // the binds LearnBindings learned for the routes; nil for Generate
+	learned             map[learnedKey]learnedDocs  // what Learn learned for the routes; nil for Generate
 	infer               func(route *fiber.Route, name string) bool
 	defaultProduces     string
 	defaultConsumes     string
@@ -288,6 +288,7 @@ type routeFacts struct {
 	doc                *Operation // the route's own copy of its documentation, never nil
 	security           *[]map[string][]string
 	defaultResponses   map[string]RouteResponse // from Config.Defaults, for the statuses the route does not declare
+	answered           map[string]RouteResponse // what the route answered, as Learn learned it, by status
 	defaultParams      []RouteParameter
 	defaultSecurity    *[]map[string][]string // from Config.Defaults, for a route that sets none and has no authentication inferred
 	host               string                 // the effective host pattern of a domain route, or "" for any host
@@ -297,7 +298,7 @@ type routeFacts struct {
 	bodyType           string
 	tags               []string
 	declared           []RouteParameter
-	bound              []RouteParameterModel // what the route's handlers bind, as LearnBindings learned it
+	bound              []RouteParameterModel // what the route's handlers bind, as Learn learned it
 	chain              middlewareSet
 	authReplaced       middlewareSet // custom authentication middleware whose scheme and 401/403 an explicit Security replaces
 	documentsInput     bool
@@ -314,7 +315,8 @@ func resolveRoute(r *fiber.Route, covering []coveringMiddleware, policy *routePo
 	handler := routeHandlerName(r, doc)
 	// The binds of the Use routes in front of the route come before those of its own handlers, so on a name clash the
 	// handler closest to the route wins, as a later parameter replaces an earlier one.
-	bound, body, boundBadRequest := bindParts(r.Method, append(coveringBinds(covering, r, policy.equal), learnedBinds(policy.learned, r)...))
+	learned := learnedFor(policy.learned, r)
+	bound, body, boundBadRequest := bindParts(r.Method, append(coveringBinds(covering, r, policy.equal), learned.binds...))
 	if doc.RequestBody == nil {
 		doc.RequestBody = body // the body the route declares wins
 	}
@@ -327,6 +329,7 @@ func resolveRoute(r *fiber.Route, covering []coveringMiddleware, policy *routePo
 		bodyType:        doc.Consumes,
 		bound:           bound,
 		boundBadRequest: boundBadRequest,
+		answered:        learnedResponses(learned.responses),
 		documentsInput: doc.RequestBody != nil || len(doc.ParameterModels) > 0 ||
 			len(doc.Parameters) > 0 || len(bound) > 0,
 	}

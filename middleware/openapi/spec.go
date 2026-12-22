@@ -369,6 +369,16 @@ func uniqueOperationID(id string, used map[string]struct{}, next map[string]int)
 	}
 }
 
+// answersSuccess reports whether one of the statuses learned for a route is not an error.
+func answersSuccess(answered map[string]RouteResponse) bool {
+	for status := range answered {
+		if status < "4" {
+			return true
+		}
+	}
+	return false
+}
+
 // configuredStatus reports whether Config.Defaults or a Config.Middleware entry on the route documents status.
 func configuredStatus(facts *routeFacts, cfg *Config, status string) bool {
 	if _, ok := facts.defaultResponses[status]; ok {
@@ -424,7 +434,7 @@ func undeclaredTags(paths map[string]map[string]operation, extras map[string]pat
 type specEnv struct {
 	validator fiber.StructValidator
 	equal     segmentEqual
-	learned   map[learnedKey][]bindDoc // the binds LearnBindings learned for the app's routes; nil for Generate
+	learned   map[learnedKey]learnedDocs // what Learn learned for the app's routes; nil for Generate
 	strict    bool
 }
 
@@ -479,7 +489,7 @@ func (b *specBuilder) addRoutes(routes []fiber.Route) {
 			if b.policy.middlewareInference {
 				set = handlerMiddleware(r.InnerHandlers(), b.policy.custom)
 			}
-			if learned := learnedBinds(b.policy.learned, r); set != 0 || len(learned) > 0 {
+			if learned := learnedFor(b.policy.learned, r).binds; set != 0 || len(learned) > 0 {
 				covering = append(covering, coveringMiddleware{prefix: r.Path, domain: host, set: set, learned: learned})
 			}
 			continue
@@ -649,11 +659,11 @@ func (b *specBuilder) buildOperation(r *fiber.Route, facts *routeFacts, variant 
 
 	responses := convertRouteResponses(doc.Responses, facts.respType, b.reg)
 	if len(responses) == 0 {
-		// The synthetic success response only when no configuration documents that status: Config.Defaults and
-		// the route's Config.Middleware entries are merged below.
+		// The synthetic success response only when no configuration documents that status, as Config.Defaults and
+		// the route's Config.Middleware entries are merged below, and only until the route was seen to succeed.
 		status, defaultResp := defaultResponseForMethod(r.Method, facts.respType)
 		responses = map[string]response{}
-		if !configuredStatus(facts, cfg, status) {
+		if !configuredStatus(facts, cfg, status) && !answersSuccess(facts.answered) {
 			responses[status] = defaultResp
 		}
 	}
@@ -677,6 +687,10 @@ func (b *specBuilder) buildOperation(r *fiber.Route, facts *routeFacts, variant 
 			responses[key] = errorResponse(description, cfg, b.reg)
 		}
 	}
+	// What the route was seen to answer comes next, for the statuses it does not document itself.
+	answered := maps.Clone(facts.answered) // the facts are those of every path the route is documented under
+	maps.DeleteFunc(answered, func(status string, _ RouteResponse) bool { _, ok := responses[status]; return ok })
+	maps.Copy(responses, convertRouteResponses(answered, facts.respType, b.reg))
 	if facts.chain != 0 {
 		applyMiddlewareResponses(responses, r.Method, facts.chain, facts.authReplaced, cfg, b.reg)
 	}

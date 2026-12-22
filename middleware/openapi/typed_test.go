@@ -1454,7 +1454,7 @@ type hiddenScopeRequest struct {
 func Test_OpenAPI_HiddenEmbedLeavesEveryParameterList(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
-	LearnBindings(app)
+	Learn(app)
 	Doc(app.Get("/params", listUsers)).Params(ParamInQuery, hiddenScopeRequest{})
 	Typed(app, fiber.MethodGet, "/typed", func(_ fiber.Ctx, req *hiddenScopeRequest) (*userResponse, error) {
 		return &userResponse{Echo: req.Secret + "," + req.Name}, nil

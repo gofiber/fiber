@@ -39,7 +39,7 @@ type appCache struct {
 	uiMu   sync.Mutex
 }
 
-// documentRevision is what a cached document was built from: the app's routes and the binds learned for them.
+// documentRevision is what a cached document was built from: the app's routes and what was learned for them.
 type documentRevision struct {
 	routes  uint64
 	learned uint64
@@ -395,9 +395,9 @@ func routePrefix(pattern, requestPath string) string {
 	return requestPath
 }
 
-// buildDocument generates the document of app under cfg, with the binds learned for its routes, and encodes it with
+// buildDocument generates the document of app under cfg, with what was learned for its routes, and encodes it with
 // the app's JSON encoder, the way the middleware serves it: Transform runs on a decoded copy before the final encoding.
-func buildDocument(app *fiber.App, cfg *Config, learned map[learnedKey][]bindDoc) ([]byte, error) {
+func buildDocument(app *fiber.App, cfg *Config, learned map[learnedKey]learnedDocs) ([]byte, error) {
 	appCfg := app.Config()
 	env := specEnv{validator: appCfg.StructValidator, equal: segmentEqualFor(&appCfg), strict: appCfg.StrictRouting, learned: learned}
 	spec := generateSpec(app.GetRoutes(false), cfg, env)
@@ -427,7 +427,7 @@ func buildDocument(app *fiber.App, cfg *Config, learned map[learnedKey][]bindDoc
 // Generate returns the OpenAPI document of app, encoded with the app's JSON encoder, without serving it: for
 // writing the document to a file, diffing it in CI or feeding a client generator. It prepares the app the way
 // serving does, so mounted apps are included, and builds the document byte for byte as New serves it for
-// the same config, apart from the binds [LearnBindings] learned, which it leaves out: what it returns does not
+// the same config, apart from what [Learn] learned, which it leaves out: what it returns does not
 // depend on the requests the app served. Only the config's document fields matter; the UI settings are ignored.
 func Generate(app *fiber.App, config ...Config) ([]byte, error) {
 	if app == nil {
