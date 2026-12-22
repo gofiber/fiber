@@ -44,6 +44,7 @@ const (
 	schemaKeyRef        = "$ref"
 	schemaTypeArray     = "array"
 	schemaKeyFormat     = "format"
+	schemaKeyPattern    = "pattern"
 	schemaTypeString    = "string"
 	schemaTypeObject    = "object"
 	schemaTypeBoolean   = "boolean"

@@ -729,8 +729,8 @@ func applyOpenAPITag(field *reflect.StructField, schema map[string]any) bool {
 			schema[schemaKeyEnum] = enumSlice
 		case keyDefault:
 			schema[keyDefault] = inferExampleValue(val, schema)
-		case "pattern":
-			schema["pattern"] = val
+		case schemaKeyPattern:
+			schema[schemaKeyPattern] = val
 		case "title":
 			schema["title"] = val
 		case "multipleOf":
@@ -962,8 +962,8 @@ func (t *validateTarget) pattern(expression string) {
 	if t.schema[schemaKeyType] != schemaTypeString || !t.comparedAsJSON() {
 		return
 	}
-	if _, has := t.schema["pattern"]; !has {
-		t.schema["pattern"] = expression
+	if _, has := t.schema[schemaKeyPattern]; !has {
+		t.schema[schemaKeyPattern] = expression
 	}
 }
 
@@ -1230,14 +1230,25 @@ func conditionalSchemas(conditions []fieldConditions, goNames map[string]string,
 	return out
 }
 
+// maybeZero matches the texts of a json:",string" float that can be 0 without looking like it: a hexadecimal number,
+// one with underscores, and one that can be too small for its type, such as 1e-500.
+const maybeZero = `[xX_]|[eE]-|0{40}`
+
 func conditionalSchema(property string, rule conditionalRule, goNames map[string]string, fields map[string]conditionalField) map[string]any {
 	// The validator's rules test what a field holds, not whether its property was sent: "" or 0 is as absent as a
 	// missing property, and a default of the binder as present as a value that was sent.
 	present := func(name string) map[string]any { return filled(name, fields[name]) }
 	absent := func(name string) map[string]any { return map[string]any{schemaKeyNot: present(name)} }
 	then := present(property)
+	allOf := func(list []any) map[string]any {
+		if len(list) == 1 {
+			return list[0].(map[string]any) //nolint:errcheck,forcetypeassert // built just above
+		}
+		return map[string]any{schemaKeyAllOf: list}
+	}
+	var limits []any // keep the rule off a request with a text that maybeZero matches
 	when := func(condition map[string]any) map[string]any {
-		return map[string]any{"if": condition, schemaKeyThen: then}
+		return map[string]any{"if": allOf(append(limits, condition)), schemaKeyThen: then}
 	}
 
 	names := make([]string, 0, len(rule.args))
@@ -1249,26 +1260,28 @@ func conditionalSchema(property string, rule conditionalRule, goNames map[string
 			return nil
 		}
 		names = append(names, name)
+		field := fields[name]
+		t := field.goType
 		if pairs {
 			if i+1 >= len(rule.args) {
 				return nil
 			}
 			i++
-			condition := equalTo(name, fields[name], rule.args[i])
+			condition := equalTo(name, field, rule.args[i])
 			if condition == nil {
 				return nil
 			}
 			equal = append(equal, condition)
+			t = derefType(t) // the other rules only check a pointer for nil
+		}
+		if field.quoted && (t.Kind() == reflect.Float32 || t.Kind() == reflect.Float64) {
+			unsure := map[string]any{schemaKeyType: schemaTypeString, schemaKeyPattern: maybeZero}
+			sure := map[string]any{name: map[string]any{schemaKeyNot: unsure}}
+			limits = append(limits, map[string]any{schemaKeyProperties: sure})
 		}
 	}
 	if len(names) == 0 {
 		return nil
-	}
-	allOf := func(list []any) map[string]any {
-		if len(list) == 1 {
-			return list[0].(map[string]any) //nolint:errcheck,forcetypeassert // built just above
-		}
-		return map[string]any{schemaKeyAllOf: list}
 	}
 	each := func(build func(i int) any) []any {
 		list := make([]any, len(names))
@@ -1505,7 +1518,7 @@ func numberInText(n any) map[string]any {
 		pattern = "^-0*" + digits + "$"
 	default:
 	}
-	return map[string]any{schemaKeyType: schemaTypeString, "pattern": pattern}
+	return map[string]any{schemaKeyType: schemaTypeString, schemaKeyPattern: pattern}
 }
 
 // scalarType is the one type a schema's type keyword names besides null: a nullable property is ["integer",

@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
+	"math"
 	"mime/multipart"
 	"net"
 	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -1235,6 +1237,33 @@ func Test_OpenAPI_ConditionalRulesEdgeCases(t *testing.T) {
 	}
 }
 
+// ruledModel returns a struct whose fields C and D depend on its field B, and the schema of it. C has the rule
+// required_if and D required_unless with value, or they have required_with and required_without when value is "".
+//
+//nolint:nonamedreturns // the two results read better named
+func ruledModel(t *testing.T, field any, tag reflect.StructTag, value string) (model reflect.Type, schema rfM) {
+	t.Helper()
+	rule, opposite := "required_with=B", "required_without=B"
+	if value != "" {
+		rule, opposite = "required_if=B "+value, "required_unless=B "+value
+	}
+	dependent := func(name, rule string) reflect.StructField {
+		tag := fmt.Sprintf(`json:"%[1]s,omitempty" form:%[1]q validate:%q`, strings.ToLower(name), rule)
+		return reflect.StructField{Name: name, Type: reflect.TypeFor[string](), Tag: reflect.StructTag(tag)}
+	}
+	b := reflect.StructField{Name: "B", Type: reflect.TypeOf(field).Elem(), Tag: tag}
+	model = reflect.StructOf([]reflect.StructField{b, dependent("C", rule), dependent("D", opposite)})
+	media := fiber.MIMEApplicationJSON
+	if _, isForm := tag.Lookup("form"); isForm {
+		media = fiber.MIMEApplicationForm
+	}
+	spec := rfSpec(t, func(app *fiber.App) {
+		Doc(app.Post("/x", listUsers)).Accepts(reflect.New(model).Elem().Interface(), media)
+	})
+	_, schema = formEntry(t, spec, "/x", media)
+	return model, schema
+}
+
 // Test_OpenAPI_ConditionalRulesCompareAsTheValidator pins that a conditional rule reads its value by the Go type of the
 // field, and takes a missing property for what the field is left with: the default of the binder, or its zero value.
 func Test_OpenAPI_ConditionalRulesCompareAsTheValidator(t *testing.T) {
@@ -1282,8 +1311,6 @@ func Test_OpenAPI_ConditionalRulesCompareAsTheValidator(t *testing.T) {
 		{new(int), sent(spelled(`^\+?0*16$`)), `json:"b,string"`, "0x10"},
 		{new(int), sent(spelled("^-0*2$")), `json:"b,string"`, "-2"},
 		{new(int), sent(not(either(quotedZero, quotedNull))), `json:"b,string"`, ""},
-		{new(float64), orMissing(either(quotedZero, quotedNull)), `json:"b,string"`, "-0.0"},
-		{new(float64), sent(not(either(quotedZero, quotedNull))), `json:"b,string"`, ""},
 		{new(bool), orMissing(either(is("false"), quotedNull)), `json:"b,string"`, "false"},
 		{new(bool), sent(is("true")), `json:"b,string"`, ""},
 		{new(*int), sent(quotedZero), `json:"b,string"`, "0"},
@@ -1346,28 +1373,14 @@ func Test_OpenAPI_ConditionalRulesCompareAsTheValidator(t *testing.T) {
 	} {
 		t.Run(fmt.Sprintf("%T %s %s", tc.field, tc.tag, tc.value), func(t *testing.T) {
 			t.Parallel()
-			rule, opposite, condition := "required_with=B", "required_without=B", tc.want
-			if tc.value != "" {
-				rule, opposite = "required_if=B "+tc.value, "required_unless=B "+tc.value
-				condition = map[string]any{"allOf": []any{tc.want}}
-			}
-			dependent := func(name, rule string) reflect.StructField {
-				tag := fmt.Sprintf(`json:%[1]q form:%[1]q validate:%q`, strings.ToLower(name), rule)
-				return reflect.StructField{Name: name, Type: reflect.TypeFor[string](), Tag: reflect.StructTag(tag)}
-			}
-			field := reflect.StructField{Name: "B", Type: reflect.TypeOf(tc.field).Elem(), Tag: tc.tag}
-			model := reflect.StructOf([]reflect.StructField{field, dependent("C", rule), dependent("D", opposite)})
-			media := fiber.MIMEApplicationJSON
-			if _, isForm := tc.tag.Lookup("form"); isForm {
-				media = fiber.MIMEApplicationForm
-			}
-			spec := rfSpec(t, func(app *fiber.App) {
-				Doc(app.Post("/x", listUsers)).Accepts(reflect.New(model).Elem().Interface(), media)
-			})
-			_, schema := formEntry(t, spec, "/x", media)
+			_, schema := ruledModel(t, tc.field, tc.tag, tc.value)
 			if tc.want == nil {
 				require.NotContains(t, schema, "allOf")
 				return
+			}
+			condition := tc.want
+			if tc.value != "" {
+				condition = map[string]any{"allOf": []any{tc.want}}
 			}
 			require.Equal(t, []any{
 				map[string]any{"if": condition, "then": filledText("c")},
@@ -1390,13 +1403,177 @@ func Test_OpenAPI_ConditionalRulesCompareAsTheValidator(t *testing.T) {
 	}, form["allOf"], "a default meets the rule on its field unless it leaves a zero value")
 }
 
+// schemaAccepts reports whether schema accepts value, both as read from JSON. It knows the keywords of a model with
+// conditional rules and fails the test on any other.
+func schemaAccepts(t *testing.T, schema, value any) bool {
+	t.Helper()
+	keywords := requireMap(t, schema)
+	object, isObject := value.(map[string]any)
+	array, isArray := value.([]any)
+	text, isText := value.(string)
+	number, isNumber := value.(float64)
+	_, isBool := value.(bool)
+	is := map[any]bool{
+		"null": value == nil, "boolean": isBool, "string": isText, "array": isArray, "object": isObject,
+		"number": isNumber, "integer": isNumber && number == math.Trunc(number),
+	}
+	limit := func(arg any) int {
+		n, ok := arg.(float64)
+		require.True(t, ok)
+		return int(n)
+	}
+	equal := func(one any) bool { return reflect.DeepEqual(one, value) }
+	meets := func(one any) bool { return schemaAccepts(t, one, value) }
+	accepted := true
+	for keyword, arg := range keywords {
+		ok := true
+		switch keyword {
+		case "type":
+			types, isList := arg.([]any)
+			if !isList {
+				types = []any{arg}
+			}
+			ok = slices.ContainsFunc(types, func(one any) bool { return is[one] })
+		case "const":
+			ok = equal(arg)
+		case "enum":
+			ok = slices.ContainsFunc(requireSlice(t, arg), equal)
+		case "not":
+			ok = !meets(arg)
+		case "allOf":
+			for _, one := range requireSlice(t, arg) {
+				ok = meets(one) && ok
+			}
+		case "anyOf":
+			ok = slices.ContainsFunc(requireSlice(t, arg), meets)
+		case "if":
+			ok = !meets(arg) || meets(keywords["then"])
+		case "required":
+			for _, name := range requireSlice(t, arg) {
+				_, has := object[requireString(t, name)]
+				ok = ok && (has || !isObject)
+			}
+		case "properties":
+			for name, property := range requireMap(t, arg) {
+				if member, has := object[name]; has {
+					ok = schemaAccepts(t, property, member) && ok
+				}
+			}
+		case "items":
+			for _, item := range array {
+				ok = schemaAccepts(t, arg, item) && ok
+			}
+		case "additionalProperties": // of a map, which has no other properties
+			for _, member := range object {
+				ok = schemaAccepts(t, arg, member) && ok
+			}
+		case "contains":
+			ok = !isArray || slices.ContainsFunc(array, func(item any) bool { return schemaAccepts(t, arg, item) })
+		case "minItems":
+			ok = !isArray || len(array) >= limit(arg)
+		case "maxItems":
+			ok = !isArray || len(array) <= limit(arg)
+		case "minProperties":
+			ok = !isObject || len(object) >= limit(arg)
+		case "maxProperties":
+			ok = !isObject || len(object) <= limit(arg)
+		case "minLength":
+			ok = !isText || len(text) >= limit(arg)
+		case "pattern":
+			ok = !isText || regexp.MustCompile(requireString(t, arg)).MatchString(text)
+		case "then":
+		default:
+			require.Fail(t, "unknown keyword "+keyword)
+		}
+		accepted = accepted && ok
+	}
+	return accepted
+}
+
+// Test_OpenAPI_ConditionalRulesOnRequests pins which requests the document accepts for a model with conditional rules:
+// those with the field that the validator asks for. The validator is no dependency, so the rows state what it asks for.
+func Test_OpenAPI_ConditionalRulesOnRequests(t *testing.T) {
+	t.Parallel()
+	const (
+		plain    = `json:"b,omitempty"`
+		nullable = `json:"b,omitempty" openapi:"nullable"`
+		inText   = `json:"b,omitempty,string"`
+	)
+	for _, tc := range []struct {
+		field any // a pointer to the type of the field
+		tag   reflect.StructTag
+		value string // of required_if and required_unless, or "" for required_with and required_without
+		// The values of B, in JSON, with which the validator asks for C or for D. "" is a missing B.
+		needC, needD []string
+		unjudged     []string // the values of B that no schema can judge, so the document asks for neither
+	}{
+		{new([2]string), plain, "2", []string{"", `[]`, `["x"]`, `["x","y"]`}, nil, nil},
+		{new([2]string), plain, "1", nil, []string{"", `[]`, `["x"]`, `["x","y"]`}, nil},
+		{new(*[2]string), plain, "2", []string{`[]`, `["x","y"]`}, []string{"", `null`}, nil},
+		{new(*[2]string), plain, "1", nil, []string{"", `null`, `["x"]`, `["x","y"]`}, nil},
+		{new([2]int), plain, "", []string{`[1]`, `[0,1]`}, []string{"", `[]`, `[0,0]`}, nil},
+
+		{new([]string), nullable, "0", []string{"", `null`, `[]`}, []string{`["x"]`}, nil},
+		{new([]string), nullable, "1", []string{`["x"]`}, []string{"", `null`, `[]`, `["x","y"]`}, nil},
+		{new([]string), nullable, "", []string{`[]`, `["x"]`}, []string{"", `null`}, nil},
+		{new(map[string]int), nullable, "0", []string{"", `null`, `{}`}, []string{`{"x":1}`}, nil},
+		{new(map[string]int), nullable, "1", []string{`{"x":1}`}, []string{"", `null`, `{}`}, nil},
+		{new(int), nullable, "0", []string{"", `null`, `0`}, []string{`2`}, nil},
+		{new(int), nullable, "", []string{`2`}, []string{"", `null`, `0`}, nil},
+
+		{new(int), inText, "2", []string{`"2"`, `"02"`}, []string{"", `"null"`, `"0"`, `"-2"`, `"20"`}, nil},
+		{new(int), inText, "0", []string{"", `"null"`, `"0"`, `"-0"`, `"00"`}, []string{`"2"`, `"-10"`}, nil},
+		{new(int), inText, "", []string{`"2"`, `"-10"`}, []string{"", `"null"`, `"0"`, `"-0"`, `"00"`}, nil},
+		{
+			new(float64), inText, "-0.0",
+			[]string{"", `"null"`, `"0"`, `"-0.00"`, `"0e5"`},
+			[]string{`"1.50"`, `"0.2"`, `"2E5"`},
+			[]string{`"1e-500"`, `"0x0p0"`, `"0X1p-2000"`, `"0_0"`},
+		},
+		{
+			new(float32), inText, "",
+			[]string{`"1.50"`, `"0.2"`, `"2E5"`},
+			[]string{"", `"null"`, `"0"`, `"-0.00"`, `"0e5"`},
+			[]string{`"1e-50"`, `"0x0p0"`, `"0_0"`, `"0.` + strings.Repeat("0", 50) + `1"`},
+		},
+		{new(*float64), inText, "0", []string{`"0"`, `"0.0"`}, []string{"", `null`, `"1.50"`}, []string{`"1e-500"`}},
+		{new(*float64), inText, "", []string{`"0"`, `"1.50"`, `"1e-500"`}, []string{"", `null`, `"null"`}, nil},
+	} {
+		t.Run(fmt.Sprintf("%T %s %s", tc.field, tc.tag, tc.value), func(t *testing.T) {
+			t.Parallel()
+			model, schema := ruledModel(t, tc.field, tc.tag, tc.value)
+			check := func(values []string, needed string) {
+				for _, b := range values {
+					if b != "" {
+						b = `,"b":` + b
+					}
+					for _, sent := range []string{"", `,"c":"x"`, `,"d":"x"`, `,"c":"x","d":"x"`} {
+						body := []byte("{" + strings.TrimPrefix(b+sent, ",") + "}")
+						require.NoError(t, json.Unmarshal(body, reflect.New(model).Interface()), "read %s", body)
+						var request any
+						require.NoError(t, json.Unmarshal(body, &request))
+						accepted := schemaAccepts(t, schema, request)
+						require.Equal(t, strings.Contains(sent, needed), accepted, "accepted: %s", body)
+					}
+				}
+			}
+			check(tc.needC, `"c"`)
+			check(tc.needD, `"d"`)
+			check(tc.unjudged, "")
+		})
+	}
+}
+
 // Test_OpenAPI_NumbersInTextFollowTheDecoder pins that the pattern a conditional rule compares a json:",string" number
-// with takes every text that encoding/json reads as the number, and none it reads as another.
+// with takes every text that encoding/json reads as the number, and none it reads as another. A rule does not apply to
+// the floats that maybeZero matches.
 func Test_OpenAPI_NumbersInTextFollowTheDecoder(t *testing.T) {
 	t.Parallel()
+	zeros := strings.Repeat("0", 39)
 	texts := []string{
-		"0", "00", "-0", "+0", "0.0", "-0.00", ".0", "0.", "0e5", "0E-8", "0.2", "2e-5", "2", "02", "+2", "-2", "-02",
-		"20", "12", "-20", "2.0", "2e0", "", "x", " 2", "0x2", "--2",
+		"0", "00", "-0", "+0", "0.0", "-0.00", ".0", "0.", "0e5", "0E+8", "0.2", "2e-5", "2", "02", "+2", "-2", "-02",
+		"20", "12", "-20", "2.0", "2e0", "", "x", " 2", "0x2", "--2", "0." + zeros, "0." + zeros + "1", "1" + zeros,
+		"1e-500", "-1E-50", "0x0p0", "0X1p-2000", "0_0", "0.0_0", "0." + zeros + zeros + "1",
 	}
 	for _, tc := range []struct {
 		body    any // a pointer to a struct with the number as its only field
@@ -1411,6 +1588,9 @@ func Test_OpenAPI_NumbersInTextFollowTheDecoder(t *testing.T) {
 		{new(struct {
 			B float64 `json:"b,string"`
 		}), []any{0.0}},
+		{new(struct {
+			B float32 `json:"b,string"`
+		}), []any{float32(0)}},
 	} {
 		t.Run(fmt.Sprintf("%T", tc.numbers[0]), func(t *testing.T) {
 			t.Parallel()
@@ -1418,10 +1598,13 @@ func Test_OpenAPI_NumbersInTextFollowTheDecoder(t *testing.T) {
 				if json.Unmarshal(fmt.Appendf(nil, `{"b":%q}`, text), tc.body) != nil {
 					continue // no rule applies to a request the decoder refuses
 				}
-				read := reflect.ValueOf(tc.body).Elem().Field(0).Interface()
+				read := reflect.ValueOf(tc.body).Elem().Field(0)
+				if read.CanFloat() && regexp.MustCompile(maybeZero).MatchString(text) {
+					continue
+				}
 				for _, number := range tc.numbers {
-					pattern := regexp.MustCompile(fmt.Sprint(numberInText(number)["pattern"]))
-					require.Equal(t, read == number, pattern.MatchString(text), "%q compared with %v", text, number)
+					matches := regexp.MustCompile(fmt.Sprint(numberInText(number)["pattern"])).MatchString(text)
+					require.Equal(t, read.Interface() == number, matches, "%q compared with %v", text, number)
 				}
 			}
 		})
