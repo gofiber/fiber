@@ -312,7 +312,7 @@ func Test_schemaRegistry_NilResolvesInline(t *testing.T) {
 func Test_expandParameterModels_SkipsWhatIsNotAStruct(t *testing.T) {
 	t.Parallel()
 	require.Empty(t, expandParameterModels([]RouteParameterModel{{In: "query", Model: nil}, {In: "query", Model: 42}, {In: "query", Model: "text"}}, nil))
-	require.Len(t, expandParameterModels([]RouteParameterModel{{In: "query", Model: &modelPaging{}}}, nil), 2)
+	require.Len(t, expandParameterModels([]RouteParameterModel{{In: "query", Model: &modelPaging{}}}, newSchemaRegistry(&Config{}, dialect{})), 2)
 }
 
 func Test_resolveHeaderSchemas(t *testing.T) {
@@ -1451,11 +1451,8 @@ type hiddenAuthRequest struct {
 
 func Test_OpenAPI_TypedSourceViewEdgeCases(t *testing.T) {
 	t.Parallel()
-	query := func(field *reflect.StructField) bool { return field.Tag.Get("query") != "" }
-	embedded := func(field *reflect.StructField) bool { return embedsParamStruct(field, "query") }
-
-	require.Nil(t, newSourceView(reflect.TypeFor[typedDiamond](), embedded, query, jsonFieldName), "a name at the same depth twice hides both")
-	view := newSourceView(reflect.TypeFor[selfEmbedded](), embedded, query, jsonFieldName)
+	require.Nil(t, newLocationView(reflect.TypeFor[typedDiamond](), ParamInQuery), "a name at the same depth twice hides both")
+	view := newLocationView(reflect.TypeFor[selfEmbedded](), ParamInQuery)
 	require.NotNil(t, view, "a struct that embeds itself is walked once")
 	require.Equal(t, 1, view.typ.NumField())
 

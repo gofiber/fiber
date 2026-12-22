@@ -731,9 +731,9 @@ func (b *specBuilder) buildOperation(r *fiber.Route, facts *routeFacts, variant 
 	// A body that is not documented must not publish the schemas it would use either.
 	var reqBody *requestBody
 	if r.Method != fiber.MethodTrace && (cfg.DocumentGetBodies || (r.Method != fiber.MethodGet && r.Method != fiber.MethodHead)) {
-		b.reg.request, b.reg.strict = true, doc.strictBody
+		b.reg.request, b.reg.strict, b.reg.typedBody = true, doc.strictBody, doc.typedBody
 		reqBody = buildRequestBody(doc.RequestBody, facts.bodyType, b.reg)
-		b.reg.request, b.reg.strict = false, false
+		b.reg.request, b.reg.strict, b.reg.typedBody = false, false, nil
 		if reqBody == nil && facts.ownConsumes != "" {
 			reqBody = &requestBody{Content: map[string]map[string]any{facts.ownConsumes: {}}}
 		}
@@ -1127,7 +1127,9 @@ func routeMediaTypeContent(content map[string]RouteMediaType, reg *schemaRegistr
 		}
 		mt := content[mediaType]
 		entry := contentEntryFor(mediaType, &mt, reg)
-		if len(mt.Encoding) > 0 {
+		if own, ok := entry["encoding"].(map[string]any); ok {
+			maps.Copy(own, mt.Encoding) // what the route says about a field wins
+		} else if len(mt.Encoding) > 0 {
 			entry["encoding"] = mt.Encoding
 		}
 		out[mediaType] = entry

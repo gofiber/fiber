@@ -17,11 +17,13 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/fxamacker/cbor/v2"
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/binder"
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/gofiber/fiber/v3/middleware/sse"
 
+	"github.com/shamaton/msgpack/v3"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 )
@@ -1468,4 +1470,557 @@ func Test_OpenAPI_HiddenEmbedLeavesEveryParameterList(t *testing.T) {
 		require.NotContains(t, params, "query:secret_inner_q", path)
 		require.Contains(t, params, "query:name", path)
 	}
+}
+
+// pathAndBody declares ID for the path, for every body and for the other parameter locations.
+type pathAndBody struct {
+	Name string `json:"name" form:"name" xml:"name"`
+	ID   int    `uri:"id" json:"id" form:"id" xml:"id" query:"id" header:"X-Id" cookie:"id"`
+}
+
+// defaultedPath gives the path parameter a default.
+type defaultedPath struct {
+	Name string `json:"name"`
+	ID   int    `uri:"id,default:9" json:"id"`
+}
+
+// decodedPathAndBody is pathAndBody with a JSON decoder of its own, so the body is decoded straight into it.
+type decodedPathAndBody struct{ pathAndBody }
+
+func (r *decodedPathAndBody) UnmarshalJSON(data []byte) error {
+	return json.Unmarshal(data, &r.pathAndBody) //nolint:wrapcheck // the decoder reports the error as its own
+}
+
+func Test_OpenAPI_TypedPathParameterWinsOverTheBody(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	echo := func(req *pathAndBody) *userResponse {
+		return &userResponse{Echo: fmt.Sprintf("%d %s", req.ID, req.Name)}
+	}
+	handler := func(_ fiber.Ctx, req *pathAndBody) (*userResponse, error) { return echo(req), nil }
+	for _, path := range []string{"/users/:id", "/cased/:ID", "/optional/:id?", "/none"} {
+		Typed(app, fiber.MethodPost, path, handler)
+	}
+	Typed(app, fiber.MethodPost, "/strict/:id", handler, WithStrictBody())
+	Typed(app, fiber.MethodPost, "/decoded/:id", func(_ fiber.Ctx, req *decodedPathAndBody) (*userResponse, error) {
+		return echo(&req.pathAndBody), nil
+	})
+	for _, path := range []string{"/defaulted/:id", "/defaulted"} {
+		Typed(app, fiber.MethodPost, path, func(_ fiber.Ctx, req *defaultedPath) (*userResponse, error) {
+			return echo(&pathAndBody{Name: req.Name, ID: req.ID}), nil
+		})
+	}
+
+	const jsonBody = `{"id":2,"name":"ann"}`
+	tests := []struct{ name, target, contentType, body, want string }{
+		{name: "json", target: "/users/1", contentType: fiber.MIMEApplicationJSON, body: jsonBody, want: "1 ann"},
+		{name: "form", target: "/users/1", contentType: fiber.MIMEApplicationForm, body: "id=2&name=ann", want: "1 ann"},
+		{name: "xml", target: "/users/1", contentType: fiber.MIMEApplicationXML, body: "<u><id>2</id><name>ann</name></u>", want: "1 ann"},
+		{name: "strict", target: "/strict/1", contentType: fiber.MIMEApplicationJSON, body: jsonBody, want: "1 ann"},
+		{name: "own decoder", target: "/decoded/1", contentType: fiber.MIMEApplicationJSON, body: jsonBody, want: "1 ann"},
+		{name: "parameter in another case", target: "/cased/1", contentType: fiber.MIMEApplicationJSON, body: jsonBody, want: "1 ann"},
+		{name: "zero value in the path", target: "/users/0", contentType: fiber.MIMEApplicationJSON, body: jsonBody, want: "0 ann"},
+		{name: "zero value in the path and a query", target: "/users/0?id=3", contentType: fiber.MIMEApplicationJSON, body: jsonBody, want: "0 ann"},
+		{name: "query without the parameter", target: "/none?id=3", contentType: fiber.MIMEApplicationJSON, body: `{"name":"ann"}`, want: "3 ann"},
+		{name: "path over a default", target: "/defaulted/1", contentType: fiber.MIMEApplicationJSON, body: jsonBody, want: "1 ann"},
+		{name: "body over a default", target: "/defaulted", contentType: fiber.MIMEApplicationJSON, body: jsonBody, want: "2 ann"},
+		{name: "default of a field nothing sets", target: "/defaulted", contentType: fiber.MIMEApplicationJSON, body: `{"name":"ann"}`, want: "9 ann"},
+		{name: "optional parameter left out", target: "/optional", contentType: fiber.MIMEApplicationJSON, body: jsonBody, want: "0 ann"},
+		{name: "route without the parameter", target: "/none", contentType: fiber.MIMEApplicationJSON, body: jsonBody, want: "2 ann"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			apptest.ExpectBody(t, app, strictPost(tt.target, tt.contentType, tt.body), fiber.StatusOK, `{"echo":"`+tt.want+`"}`)
+		})
+	}
+	req := strictPost("/users/0", "", "")
+	req.Header.Set("X-Id", "4")
+	req.Header.Set(fiber.HeaderCookie, "id=5")
+	apptest.ExpectBody(t, app, req, fiber.StatusOK, `{"echo":"0 "}`)
+}
+
+func Test_OpenAPI_TypedValidationErrorNamesThePathThatWon(t *testing.T) {
+	t.Parallel()
+	errs := fakeValidationErrors{fakeFieldError{namespace: "pathAndBody.ID", field: "ID", tag: "gte", param: "5"}}
+	app := fiber.New(fiber.Config{StructValidator: fixedValidator{err: errs}, ErrorHandler: ProblemErrorHandler})
+	Typed(app, fiber.MethodPost, "/users/:id", func(_ fiber.Ctx, _ *pathAndBody) (*Empty, error) { return &Empty{}, nil })
+	resp := apptest.Expect(t, app, rfJSONPost("/users/1", `{"id":2}`), fiber.StatusBadRequest)
+	require.Contains(t, apptest.Body(t, resp), `"in":"path"`)
+}
+
+// PageBy and SortBy each declare By under a key of its own, so both are parameters.
+type PageBy struct {
+	By string `uri:"page_by" query:"page_by" header:"X-Page-By" cookie:"page_by"`
+}
+
+type SortBy struct {
+	By string `uri:"sort_by" query:"sort_by" header:"X-Sort-By" cookie:"sort_by"`
+}
+
+type twoBys struct {
+	PageBy
+	SortBy
+}
+
+// RefID and OptionsID declare ID under the key ref_id and, with a tag of options only, under its Go name.
+type RefID struct {
+	ID string `query:"ref_id"`
+}
+
+type OptionsID struct {
+	ID string `query:",required"`
+}
+
+type outerAndRefID struct {
+	ID string `query:"id"`
+	RefID
+}
+
+type refAndOptionsID struct {
+	RefID
+	OptionsID
+}
+
+func Test_OpenAPI_TypedBindsParametersThatShareAGoName(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	bys := func(_ fiber.Ctx, req *twoBys) (*userResponse, error) {
+		return &userResponse{Echo: req.PageBy.By + "|" + req.SortBy.By}, nil
+	}
+	Typed(app, fiber.MethodGet, "/by", bys)
+	Typed(app, fiber.MethodGet, "/by/:page_by/:sort_by", bys)
+	Typed(app, fiber.MethodGet, "/strict", bys, WithStrict())
+	Typed(app, fiber.MethodGet, "/outer", func(_ fiber.Ctx, req *outerAndRefID) (*userResponse, error) {
+		return &userResponse{Echo: req.ID + "|" + req.RefID.ID}, nil
+	})
+	Typed(app, fiber.MethodGet, "/options", func(_ fiber.Ctx, req *refAndOptionsID) (*userResponse, error) {
+		return &userResponse{Echo: req.OptionsID.ID + "|" + req.RefID.ID}, nil
+	}, WithStrict())
+	spec := modelSpec(t, app)
+
+	tests := []struct {
+		name, target, route string
+		headers             []apptest.Option
+		documented          []string
+	}{
+		{name: "query", target: "/by?page_by=a&sort_by=b", route: "/by", documented: []string{"query:page_by", "query:sort_by"}},
+		{name: "header", target: "/by", headers: []apptest.Option{apptest.WithHeader("X-Page-By", "a"), apptest.WithHeader("X-Sort-By", "b")}, route: "/by", documented: []string{"header:X-Page-By", "header:X-Sort-By"}},
+		{name: "cookie", target: "/by", headers: []apptest.Option{apptest.WithHeader(fiber.HeaderCookie, "page_by=a; sort_by=b")}, route: "/by", documented: []string{"cookie:page_by", "cookie:sort_by"}},
+		{name: "path", target: "/by/a/b", route: "/by/{page_by}/{sort_by}", documented: []string{"path:page_by", "path:sort_by"}},
+		{name: "strict query", target: "/strict?page_by=a&sort_by=b", route: "/strict", documented: []string{"query:page_by", "query:sort_by"}},
+		{name: "embedded under an outer field", target: "/outer?id=a&ref_id=b", route: "/outer", documented: []string{"query:id", "query:ref_id"}},
+		{name: "tag of options only", target: "/options?ID=a&ref_id=b", route: "/options", documented: []string{"query:ID", "query:ref_id"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			apptest.ExpectBody(t, app, apptest.Req(fiber.MethodGet, tt.target, tt.headers...), fiber.StatusOK, `{"echo":"a|b"}`)
+			params := chainParams(t, modelOperation(t, spec, tt.route, "get"))
+			for _, name := range tt.documented {
+				require.Contains(t, params, name)
+			}
+		})
+	}
+}
+
+// LeftBy and RightBy each declare By, one name for JSON, under names of their own for a form and for XML.
+type LeftBy struct {
+	By string `form:"left" xml:"left"`
+}
+
+type RightBy struct {
+	By string `form:"right" xml:"right"`
+}
+
+type namedBys struct {
+	LeftBy
+	RightBy
+	Name string `json:"name" form:"name" xml:"name"`
+}
+
+// DashLeft and DashRight hide By from JSON and name it only for a form, so XML has one name for both.
+type DashLeft struct {
+	By string `json:"-" form:"left"`
+}
+
+type DashRight struct {
+	By string `json:"-" form:"right"`
+}
+
+type dashedBys struct {
+	DashLeft
+	DashRight
+	Name string `json:"name" form:"name" xml:"name"`
+}
+
+// DeepBy declares By under the JSON name of the struct that embeds it, which JSON fills instead.
+type DeepBy struct {
+	By string `json:"by" form:"right" xml:"right"`
+}
+
+type shadowedBy struct {
+	By string `json:"by" form:"left" xml:"left"`
+	DeepBy
+	Name string `json:"name" form:"name" xml:"name"`
+}
+
+func Test_OpenAPI_TypedBodyBindsFieldsThatShareAJSONName(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	echo := func(left, right, name string) (*userResponse, error) {
+		return &userResponse{Echo: left + "|" + right + "|" + name}, nil
+	}
+	Typed(app, fiber.MethodPost, "/named", func(_ fiber.Ctx, req *namedBys) (*userResponse, error) {
+		return echo(req.LeftBy.By, req.RightBy.By, req.Name)
+	})
+	Typed(app, fiber.MethodPost, "/dashed", func(_ fiber.Ctx, req *dashedBys) (*userResponse, error) {
+		return echo(req.DashLeft.By, req.DashRight.By, req.Name)
+	})
+	shadowed := func(_ fiber.Ctx, req *shadowedBy) (*userResponse, error) {
+		return echo(req.By, req.DeepBy.By, req.Name)
+	}
+	Typed(app, fiber.MethodPost, "/shadowed", shadowed)
+	Typed(app, fiber.MethodPost, "/shadowed-strict", shadowed, WithStrictBody())
+
+	const (
+		formBody = "left=a&right=b&name=n"
+		xmlBody  = "<r><left>a</left><right>b</right><name>n</name></r>"
+	)
+	tests := []struct{ name, target, contentType, body, want string }{
+		{name: "form", target: "/named", contentType: fiber.MIMEApplicationForm, body: formBody, want: "a|b|n"},
+		{name: "xml", target: "/named", contentType: fiber.MIMEApplicationXML, body: xmlBody, want: "a|b|n"},
+		{name: "json fills neither of one name", target: "/named", contentType: fiber.MIMEApplicationJSON, body: `{"By":"x","name":"n"}`, want: "||n"},
+		{name: "form of fields hidden from json", target: "/dashed", contentType: fiber.MIMEApplicationForm, body: formBody, want: "a|b|n"},
+		{name: "json fills no hidden field", target: "/dashed", contentType: fiber.MIMEApplicationJSON, body: `{"By":"x","name":"n"}`, want: "||n"},
+		{name: "xml fills neither of one name", target: "/dashed", contentType: fiber.MIMEApplicationXML, body: "<r><By>x</By><name>n</name></r>", want: "||n"},
+		{name: "form of a shadowed field", target: "/shadowed", contentType: fiber.MIMEApplicationForm, body: formBody, want: "a|b|n"},
+		{name: "xml of a shadowed field", target: "/shadowed", contentType: fiber.MIMEApplicationXML, body: xmlBody, want: "a|b|n"},
+		{name: "json fills the shallower field", target: "/shadowed", contentType: fiber.MIMEApplicationJSON, body: `{"by":"x","name":"n"}`, want: "x||n"},
+		{name: "strict json", target: "/shadowed-strict", contentType: fiber.MIMEApplicationJSON, body: `{"by":"x","name":"n"}`, want: "x||n"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			apptest.ExpectBody(t, app, strictPost(tt.target, tt.contentType, tt.body), fiber.StatusOK, `{"echo":"`+tt.want+`"}`)
+		})
+	}
+}
+
+// selfNamed names itself in XML, whatever field holds it.
+type selfNamed struct {
+	XMLName xml.Name `json:"-" xml:"item"`
+	Value   string   `json:"value" xml:",chardata"`
+}
+
+type TaggedItem struct {
+	Item string `form:"left" xml:"left"`
+	Text string `form:"left_text" xml:"text"`
+}
+
+// SelfNamedItem holds an Item whose type names it, and a Text that is the content of the element itself.
+type SelfNamedItem struct {
+	Text string    `form:"right_text" xml:",chardata"`
+	Item selfNamed `form:"-"`
+}
+
+type selfNamedItems struct {
+	TaggedItem
+	SelfNamedItem
+}
+
+// DeepX declares Inner under the XML name of the struct that embeds it, which XML fills instead.
+type DeepX struct {
+	Inner string `json:"inner" xml:"x"`
+}
+
+type takenXMLName struct {
+	Outer string `json:"outer" xml:"x"`
+	DeepX
+}
+
+// xmlParts share the name x with fields of XMLParts that XML tells apart: an attribute, another element of a wrapper and
+// the text. It also takes the element that holds Hidden.
+type xmlParts struct {
+	Element string `json:"element" xml:"x"`
+	First   string `json:"first" xml:"list>first"`
+	Text    string `json:"named" xml:"Text"`
+	Taken   string `json:"taken" xml:"taken"`
+	Inner   string `json:"inner" xml:"wrap>inner"`
+	XMLParts
+	Tags []string `json:"tags" xml:">tag"`
+}
+
+type XMLParts struct {
+	Attribute string   `json:"attribute" xml:"x,attr"`
+	Second    string   `json:"second" xml:"list>second"`
+	Text      string   `json:"content" xml:",chardata"`
+	Hidden    string   `json:"hidden" xml:"taken>hidden"`
+	Wrap      string   `json:"wrap" xml:"wrap"`
+	Labels    []string `json:"labels" xml:">tag"`
+}
+
+// overXMLParts reads an element inside the one that LeftPart and RightPart each read, so XML fills neither of them.
+type overXMLParts struct {
+	Item string `json:"item" xml:"Part>item"`
+	LeftPart
+	RightPart
+}
+
+type LeftPart struct {
+	Part string `json:"left"`
+}
+
+type RightPart struct {
+	Part string `json:"right"`
+}
+
+// overlappingParts declares elements that overlap side by side, which encoding/xml refuses.
+type overlappingParts struct {
+	Part string `json:"part" xml:"part"`
+	Item string `json:"item" xml:"part>item"`
+}
+
+// LeftRoot and RightRoot each name the element they are read from. A struct that embeds both takes neither name.
+type LeftRoot struct {
+	XMLName xml.Name `json:"-" xml:"left_root"`
+	Left    string   `json:"left" xml:"left"`
+}
+
+type RightRoot struct {
+	XMLName xml.Name `json:"-" xml:"right_root"`
+	Right   string   `json:"right" xml:"right"`
+}
+
+type twoRoots struct {
+	LeftRoot
+	RightRoot
+}
+
+func Test_OpenAPI_TypedXMLBodyNames(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	echo := func(parts ...string) (*userResponse, error) {
+		return &userResponse{Echo: strings.Join(parts, "|")}, nil
+	}
+	Typed(app, fiber.MethodPost, "/self-named", func(_ fiber.Ctx, req *selfNamedItems) (*userResponse, error) {
+		return echo(req.TaggedItem.Item, req.TaggedItem.Text, req.SelfNamedItem.Item.Value, req.SelfNamedItem.Text)
+	})
+	Typed(app, fiber.MethodPost, "/taken", func(_ fiber.Ctx, req *takenXMLName) (*userResponse, error) { return echo(req.Outer, req.Inner) })
+	Typed(app, fiber.MethodPost, "/parts", func(_ fiber.Ctx, req *xmlParts) (*userResponse, error) {
+		return echo(
+			req.Element, req.First, req.Text, req.Taken, req.Inner, strings.Join(req.Tags, "+"),
+			req.Attribute, req.Second, req.XMLParts.Text, req.Hidden, req.Wrap, strings.Join(req.Labels, "+"),
+		)
+	})
+	Typed(app, fiber.MethodPost, "/over", func(_ fiber.Ctx, req *overXMLParts) (*userResponse, error) {
+		return echo(req.Item, req.LeftPart.Part, req.RightPart.Part)
+	})
+	Typed(app, fiber.MethodPost, "/overlapping", func(_ fiber.Ctx, _ *overlappingParts) (*Empty, error) { return &Empty{}, nil })
+	Typed(app, fiber.MethodPost, "/roots", func(_ fiber.Ctx, req *twoRoots) (*userResponse, error) { return echo(req.Left, req.Right) })
+
+	tests := []struct{ name, target, body, want string }{
+		// Any name in the tag of the text, or of an item whose type names it, would fail every XML body.
+		{name: "fields that name themselves", target: "/self-named", body: "<r>free<left>a</left><text>b</text><item>c</item></r>", want: "a|b|c|free"},
+		{name: "name a shallower field takes", target: "/taken", body: "<r><x>a</x></r>", want: "a|"},
+		{
+			name: "names of an attribute, a wrapped element and the text", target: "/parts",
+			body: `<r x="a">c<x>e</x><list><first>1</first><second>2</second></list><Text>t</Text><taken>w</taken>` +
+				`<wrap><inner>i</inner></wrap><Tags><tag>g</tag><tag>h</tag></Tags><Labels><tag>l</tag></Labels></r>`,
+			want: "e|1|t|w|i|g+h|a|2|c|||l",
+		},
+		{name: "element inside that of two deeper fields", target: "/over", body: "<r><Part><item>i</item></Part></r>", want: "i||"},
+		{name: "two embedded element names", target: "/roots", body: "<r><left>a</left><right>b</right></r>", want: "a|b"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			apptest.ExpectBody(t, app, strictPost(tt.target, fiber.MIMEApplicationXML, tt.body), fiber.StatusOK, `{"echo":"`+tt.want+`"}`)
+		})
+	}
+	const overlapping = "<r><part><item>i</item></part></r>"
+	apptest.Expect(t, app, strictPost("/overlapping", fiber.MIMEApplicationXML, overlapping), fiber.StatusBadRequest)
+	require.Error(t, xml.Unmarshal([]byte(overlapping), &overlappingParts{}))
+}
+
+// sameNames declares three fields side by side that a form reads under one name, in any case, and an XML body two.
+type sameNames struct {
+	Name  string `json:"name"`
+	Exact string `json:"exact" form:"Name" xml:"Name"`
+	Lower string `json:"lower" form:"name"`
+}
+
+// sharedGoName embeds two fields called Name. JSON reads only the one of RightName, as Clash takes the JSON name of the
+// other, which a form reads. Size takes the names both have in CBOR and MessagePack.
+type sharedGoName struct {
+	LeftName
+	RightName
+	Clash string `json:"clash" form:"other"`
+	Size  string `json:"size" cbor:"width" msgpack:"width"`
+}
+
+type LeftName struct {
+	Name  string `json:"clash" form:"left"`
+	Width string `json:"size" form:"width" cbor:"width" msgpack:"width"`
+	Late  string `json:"late" form:"left"`
+}
+
+type RightName struct {
+	Name string `json:"right"`
+}
+
+// twoGoNames embeds two fields called Name that JSON reads. MessagePack cannot tell which of the others takes a tag.
+type twoGoNames struct {
+	RightName
+	OtherName
+	First  string `json:"first" msgpack:"tag"`
+	Second string `json:"second" msgpack:"tag"`
+}
+
+type OtherName struct {
+	Name string `json:"other"`
+}
+
+// binaryNames has two CBOR keys written 1, a text and an integer, and two fields that share the Go name of a third in
+// MessagePack.
+type binaryNames struct {
+	IntegerKey
+	Text   string `json:"text" cbor:"1"` //nolint:revive // a text key of digits, beside the integer key
+	Name   string `json:"name"`
+	First  string `json:"first" msgpack:"Name"`
+	Second string `json:"second" msgpack:"Name"`
+}
+
+type IntegerKey struct {
+	Integer string `json:"integer" cbor:"1,keyasint"`
+}
+
+func Test_OpenAPI_TypedBodySharedNames(t *testing.T) {
+	t.Parallel()
+	app := fiber.New(fiber.Config{
+		CBOREncoder: cbor.Marshal, CBORDecoder: cbor.Unmarshal, MsgPackEncoder: msgpack.Marshal, MsgPackDecoder: msgpack.Unmarshal,
+	})
+	echo := func(parts ...string) (*userResponse, error) {
+		return &userResponse{Echo: strings.Join(parts, "|")}, nil
+	}
+	Typed(app, fiber.MethodPost, "/same", func(_ fiber.Ctx, req *sameNames) (*sameNames, error) { return req, nil })
+	Typed(app, fiber.MethodPost, "/shared", func(_ fiber.Ctx, req *sharedGoName) (*userResponse, error) {
+		return echo(req.LeftName.Name, req.Width, req.Late, req.Clash, req.RightName.Name, req.Size)
+	})
+	Typed(app, fiber.MethodPost, "/two", func(_ fiber.Ctx, req *twoGoNames) (*userResponse, error) {
+		return echo(req.RightName.Name, req.OtherName.Name, req.First, req.Second)
+	})
+	Typed(app, fiber.MethodPost, "/binary", func(_ fiber.Ctx, req *binaryNames) (*userResponse, error) {
+		return echo(req.Integer, req.Text, req.Name, req.First, req.Second)
+	})
+
+	// The form binder reads the first of several fields with a name, whether a tag names it or not, in any case.
+	first := `{"name":"a","exact":"","lower":""}`
+	apptest.ExpectBody(t, app, strictPost("/same", fiber.MIMEApplicationForm, "Name=a"), fiber.StatusOK, first)
+	bound, err := bindFrom[sameNames](t, "form", "Name", "a")
+	require.NoError(t, err)
+	require.Equal(t, sameNames{Name: "a"}, bound)
+	// encoding/xml refuses them.
+	const element = "<r><Name>a</Name></r>"
+	apptest.Expect(t, app, strictPost("/same", fiber.MIMEApplicationXML, element), fiber.StatusBadRequest)
+	var target any = &sameNames{}
+	require.Error(t, xml.Unmarshal([]byte(element), target))
+
+	// A field that only a form reads takes no name from the others.
+	names := map[string]string{"Name": "a", "Name_1": "b", "Clash": "c", "clash": "c", "right": "a", "width": "d", "tag": "e", "other": "f"}
+	packed, err := msgpack.Marshal(names)
+	require.NoError(t, err)
+	binary, err := cbor.Marshal(names)
+	require.NoError(t, err)
+	keys, err := cbor.Marshal(map[any]string{1: "a", "1": "b", "name": "c"})
+	require.NoError(t, err)
+	for _, tc := range []struct{ path, mediaType, body, want string }{
+		{path: "/shared", mediaType: fiber.MIMEApplicationMsgPack, body: string(packed), want: "|||c|a|d"},
+		{path: "/shared", mediaType: fiber.MIMEApplicationCBOR, body: string(binary), want: "|||c|a|d"},
+		{path: "/shared", mediaType: fiber.MIMEApplicationForm, body: "left=a&width=b&other=c&name=d&size=e", want: "a|b||c|d|e"},
+		{path: "/two", mediaType: fiber.MIMEApplicationMsgPack, body: string(packed), want: "a|||"},
+		{path: "/two", mediaType: fiber.MIMEApplicationCBOR, body: string(binary), want: "a|f||"},
+		{path: "/binary", mediaType: fiber.MIMEApplicationCBOR, body: string(keys), want: "a|b|c||"},
+		{path: "/binary", mediaType: fiber.MIMEApplicationMsgPack, body: string(packed), want: "||||"},
+	} {
+		apptest.ExpectBody(t, app, strictPost(tc.path, tc.mediaType, tc.body), fiber.StatusOK, `{"echo":"`+tc.want+`"}`)
+	}
+}
+
+func Test_BinaryFieldNames(t *testing.T) {
+	t.Parallel()
+	for tag, want := range map[reflect.StructTag]struct{ cbor, msgpack viewName }{
+		"":                               {cbor: viewName{name: "ID"}, msgpack: viewName{name: "ID"}},
+		`json:"id"`:                      {cbor: viewName{name: "id", tagged: true}, msgpack: viewName{name: "ID"}},
+		`json:"-"`:                       {msgpack: viewName{name: "ID"}},
+		`cbor:"1" msgpack:"n"`:           {cbor: viewName{name: "1", tagged: true}, msgpack: viewName{name: "n", tagged: true}},
+		`cbor:"\x001"`:                   {cbor: viewName{name: "\x001", tagged: true}, msgpack: viewName{name: "ID"}},
+		`cbor:"1,keyasint"`:              {cbor: viewName{name: "1,keyasint", tagged: true}, msgpack: viewName{name: "ID"}},
+		`json:"+01,omitempty,keyasint"`:  {cbor: viewName{name: "1,keyasint", tagged: true}, msgpack: viewName{name: "ID"}},
+		`cbor:",omitempty" msgpack:","`:  {cbor: viewName{name: "ID", tagged: true}, msgpack: viewName{name: "ID"}},
+		`json:"id" cbor:"-" msgpack:"-"`: {},
+	} {
+		field := reflect.StructField{Name: "ID", Tag: tag}
+		require.Equal(t, want.cbor, cborFieldName(&field), tag)
+		require.Equal(t, want.msgpack, msgpackFieldName(&field), tag)
+	}
+}
+
+// queryAndDecoder decodes its own JSON, but has no field for a body.
+type queryAndDecoder struct {
+	Page int `query:"page"`
+}
+
+func (*queryAndDecoder) UnmarshalJSON([]byte) error { return errors.New("not a body") }
+
+func Test_OpenAPI_TypedRunsUnmarshalJSONForFieldsBehindAnUnexportedPointer(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	Typed(app, fiber.MethodPost, "/query", func(_ fiber.Ctx, _ *queryAndDecoder) (*Empty, error) { return &Empty{}, nil })
+	apptest.Expect(t, app, rfJSONPost("/query?page=1", `{}`), fiber.StatusNoContent)
+	handler := func(_ fiber.Ctx, _ *fillsItself) (*Empty, error) { return &Empty{}, nil }
+	Typed(app, fiber.MethodPost, "/any", handler)
+	Typed(app, fiber.MethodPost, "/strict", handler, WithStrictBody())
+	for _, path := range []string{"/any", "/strict"} {
+		apptest.Expect(t, app, rfJSONPost(path, `{"deep":3}`), fiber.StatusNoContent)
+		for _, body := range []string{`{"deep":`, `{"deep":"three"}`} {
+			apptest.Expect(t, app, rfJSONPost(path, body), fiber.StatusBadRequest)
+		}
+		operation := modelOperation(t, modelSpec(t, app), path, "post")
+		content := requireMap(t, requireMap(t, operation["requestBody"])["content"])
+		require.Equal(t, []string{fiber.MIMEApplicationJSON}, rfKeys(content))
+	}
+}
+
+func Test_OpenAPI_TypedLeavesOutAnUnexportedPointer(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	handler := func(_ fiber.Ctx, req *partlyFilled) (*partlyFilled, error) { return req, nil }
+	Typed(app, fiber.MethodPost, "/x", handler)
+	Typed(app, fiber.MethodPost, "/strict", handler, WithStrict())
+	Typed(app, fiber.MethodPost, "/none", func(_ fiber.Ctx, _ *struct{ *unfilledPart }) (*Empty, error) { return &Empty{}, nil })
+
+	const body = `{"lost":1,"taken":2,"deep":3,"found":4}`
+	for _, req := range []*http.Request{
+		strictPost("/x", fiber.MIMEApplicationJSON, body),
+		strictPost("/x", fiber.MIMEApplicationXML, "<r><lost>1</lost><taken>2</taken><deep>3</deep><found>4</found></r>"),
+		strictPost("/x", fiber.MIMEApplicationForm, "lost=1&taken=2&deep=3&found=4"),
+		strictPost("/x?lost=1&taken=2&deep=3&found=4", "", ""),
+		strictPost("/strict?found=4", fiber.MIMEApplicationJSON, "{}"),
+	} {
+		apptest.ExpectBody(t, app, req, fiber.StatusOK, `{"found":4}`)
+	}
+	apptest.Expect(t, app, strictPost("/strict", fiber.MIMEApplicationJSON, body), fiber.StatusBadRequest)
+	apptest.Expect(t, app, strictPost("/strict?lost=1", fiber.MIMEApplicationJSON, "{}"), fiber.StatusBadRequest)
+
+	spec := modelSpec(t, app)
+	require.ElementsMatch(t, []string{"query:found", "header:Found", "cookie:found"}, rfKeys(chainParams(t, modelOperation(t, spec, "/x", "post"))))
+	schemas := modelSchemas(t, spec)
+	for _, component := range []string{"partlyFilled_request", "partlyFilled_request_strict"} {
+		require.Contains(t, schemas, component)
+		require.Equal(t, []string{"found"}, rfKeys(requireMap(t, requireMap(t, schemas[component])["properties"])))
+	}
+	none := modelOperation(t, spec, "/none", "post")
+	require.NotContains(t, none, "requestBody")
+	require.NotContains(t, none, "parameters")
 }

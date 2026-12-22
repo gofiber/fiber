@@ -10,6 +10,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/utils/v2"
+	utilsstrings "github.com/gofiber/utils/v2/strings"
 )
 
 const componentsSchemasRef = "#/components/schemas/"
@@ -23,17 +24,23 @@ type schemaKey struct {
 	request bool
 	// strict is set for a struct of the JSON body of a strict typed route, which rejects unknown fields.
 	strict bool
+	// typed is set for the form body of a typed route whose fields differ from those the binder fills.
+	typed bool
 }
 
 const (
-	tagJSON = "json"
-	tagForm = "form"
-	tagXML  = "xml"
+	tagJSON    = "json"
+	tagForm    = "form"
+	tagXML     = "xml"
+	tagCBOR    = "cbor"
+	tagMsgPack = "msgpack"
 )
 
 type schemaRegistry struct {
-	schemas map[string]map[string]any
-	names   map[schemaKey]string
+	// typedBody is the request type of a typed route while its request body is converted, nil otherwise.
+	typedBody reflect.Type
+	schemas   map[string]map[string]any
+	names     map[schemaKey]string
 	// taken maps a component name to the type that owns it; a user-defined name is taken by nil.
 	taken map[string]reflect.Type
 	// typeSchemas and naming come from Config.TypeSchemas and Config.SchemaName.
@@ -42,9 +49,13 @@ type schemaRegistry struct {
 	locationOnly map[locationOnlyKey]bool
 	// customRequest remembers what customRequestIn found for the types hasLocationOnlyFields answers false for.
 	customRequest map[locationOnlyKey]bool
-	naming        func(reflect.Type) string
-	tag           string
-	dialect       dialect
+	// bound remembers the fields a binder fills, per type and tag, and those of the form body of a typed route.
+	bound  map[schemaKey][]reflect.StructField
+	naming func(reflect.Type) string
+	// tag is the struct tag that names the fields being described, of a parameter location or a body format. It is
+	// empty for JSON.
+	tag     string
+	dialect dialect
 	// request is set while a request body is converted: its structs leave out the fields bound from the query,
 	// the path, the headers and the cookies, which are parameters.
 	request bool
@@ -65,6 +76,7 @@ func newSchemaRegistry(cfg *Config, d dialect) *schemaRegistry {
 		schemas: make(map[string]map[string]any),
 		names:   make(map[schemaKey]string),
 		taken:   make(map[string]reflect.Type),
+		bound:   make(map[schemaKey][]reflect.StructField),
 		dialect: d,
 
 		typeSchemas: cfg.TypeSchemas,
@@ -74,6 +86,16 @@ func newSchemaRegistry(cfg *Config, d dialect) *schemaRegistry {
 		reg.taken[name] = nil
 	}
 	return reg
+}
+
+// remember returns the value known has for key, and finds it on the first call.
+func remember[K comparable, V any](known map[K]V, key K, find func() V) V {
+	value, ok := known[key]
+	if !ok {
+		value = find()
+		known[key] = value
+	}
+	return value
 }
 
 func (reg *schemaRegistry) resolve(schema any) map[string]any {
@@ -95,6 +117,9 @@ func (reg *schemaRegistry) resolve(schema any) map[string]any {
 // resolveContent resolves the schema of a media type, whose JSON holds the null a nil element of a list or map is
 // written as. A parameter or header value never does, so those resolve without it.
 func (reg *schemaRegistry) resolveContent(schema any) map[string]any {
+	if t, ok := reg.formModel(schema); ok {
+		return reg.formSchema(t)
+	}
 	resolved := reg.resolve(schema)
 	if _, isSchema := asMap(schema); !isSchema && len(resolved) > 0 {
 		reg.nullableElements(reflect.TypeOf(schema), resolved)
@@ -124,16 +149,25 @@ func (reg *schemaRegistry) itemSchemas() bool {
 // self-referencing types do not recurse; the component is built independent of registration order.
 func (reg *schemaRegistry) ref(t reflect.Type) map[string]any {
 	key := schemaKey{t: t, tag: reg.tagKey(), request: reg.request && reg.requestSpecific(t), strict: reg.strictFor(t)}
-	name, ok := reg.names[key]
-	if !ok {
-		name = reg.claimName(t, &key)
-		reg.names[key] = name
-		reg.schemas[name] = nil // reserve the entry so a recursive reference finds the name taken
+	if hasCustomSchema(t, reg) && len(customSchemaModels(t, reg)) == 0 {
+		key.tag = tagJSON // the same schema under every tag
+	}
+	return reg.component(&key, func() map[string]any {
 		if hasCustomSchema(t, reg) {
-			reg.schemas[name] = reg.customSchemaNotStrict(t, nil)
-		} else {
-			reg.schemas[name] = reg.strictSchema(t, structSchema(t, nil, reg))
+			return reg.customSchemaNotStrict(t, nil)
 		}
+		return reg.strictSchema(t, structSchema(t, nil, reg))
+	})
+}
+
+// component returns a reference to the component of key. The first reference calls describe for the schema.
+func (reg *schemaRegistry) component(key *schemaKey, describe func() map[string]any) map[string]any {
+	name, ok := reg.names[*key]
+	if !ok {
+		name = reg.claimName(key.t, key)
+		reg.names[*key] = name
+		reg.schemas[name] = nil // reserve the entry so a recursive reference finds the name taken
+		reg.schemas[name] = describe()
 	}
 	return map[string]any{schemaKeyRef: componentsSchemasRef + name}
 }
@@ -235,6 +269,9 @@ func (reg *schemaRegistry) claimName(t reflect.Type, key *schemaKey) string {
 	}
 	if key.strict {
 		suffix += "_strict"
+	}
+	if key.typed {
+		suffix += "_typed"
 	}
 	typeName := t.Name()
 	custom := ""
@@ -377,23 +414,64 @@ func isXMLMediaType(mediaType string) bool {
 		(len(base) > len("+xml") && utils.EqualFold(base[len(base)-len("+xml"):], "+xml"))
 }
 
+// contentEntryFor returns the media type entry of a body, with the field names the decoder of the media type reads.
 func contentEntryFor(mediaType string, mt *RouteMediaType, reg *schemaRegistry) map[string]any {
 	if reg == nil {
 		return contentEntry(mt, reg)
 	}
-	var tag string
+	base, _, _ := utils.CutByte(mediaType, ';')
+	encoding, _ := encodingOf(utilsstrings.ToLower(utils.TrimSpace(base)))
+	tag := reg.tag
 	switch {
 	case isFormMediaType(mediaType):
 		tag = tagForm
 	case isXMLMediaType(mediaType):
 		tag = tagXML
+	case encoding == encodeCBOR && (reg.reachesTag(mt.Schema, tagCBOR) || reg.reachesTag(mt.ItemSchema, tagCBOR)):
+		tag = tagCBOR // without a cbor tag the names are those of JSON, so the JSON component is used
+	case encoding == encodeMsgPack:
+		tag = tagMsgPack
 	default:
-		return contentEntry(mt, reg)
 	}
-	previous := reg.tag
-	reg.tag = tag
-	defer func() { reg.tag = previous }()
-	return contentEntry(mt, reg)
+	var entry map[string]any
+	reg.withTag(tag, func() {
+		entry = contentEntry(mt, reg)
+		if reg.request {
+			if encoding := reg.formEncoding(mt.Schema); len(encoding) > 0 {
+				entry["encoding"] = encoding
+			}
+		}
+	})
+	return entry
+}
+
+// reachesTag reports whether a Go model in schema has a field with the tag, at any depth.
+func (reg *schemaRegistry) reachesTag(schema any, tag string) bool {
+	seen := map[reflect.Type]bool{}
+	var reaches func(t reflect.Type) bool
+	reaches = func(t reflect.Type) bool {
+		t = derefElem(t)
+		if seen[t] {
+			return false
+		}
+		seen[t] = true
+		if hasCustomSchema(t, reg) {
+			return slices.ContainsFunc(customSchemaModels(t, reg), reaches)
+		}
+		if t.Kind() != reflect.Struct {
+			return false
+		}
+		for i := range t.NumField() {
+			if field := t.Field(i); field.Tag.Get(tag) != "" || reaches(field.Type) {
+				return true
+			}
+		}
+		return false
+	}
+	if containsCycle(schema) {
+		return false // encoding the document reports the cycle
+	}
+	return slices.ContainsFunc(appendSchemaModels(nil, schema), reaches)
 }
 
 // nullable lets a property schema accept null in the document's dialect.

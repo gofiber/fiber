@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/gofiber/fiber/v3"
@@ -219,7 +220,8 @@ const locationBody = "body"
 // FieldError is one field that failed validation, as [ProblemErrorHandler] lists it under "errors".
 type FieldError struct {
 	// Field is the field's name as the client sends it: its path in the body (address.street, items[0].name)
-	// or the name of the parameter.
+	// or the name of the parameter, with the path to a field nested in it (filter[min] in the query, filter.min in
+	// a header or a cookie).
 	Field string `json:"field"`
 	// In is where the field is read from: body, path, query, header or cookie; empty when unknown.
 	In string `json:"in,omitempty"`
@@ -374,9 +376,10 @@ func clientFieldPath(namespace string, req reflect.Type, bodyTag string, sources
 	}
 	segments = segments[1:]
 	t := derefType(req)
-	names := make([]string, 0, len(segments))
-	top := true  // no segment named yet, so a field here is promoted to the request struct itself
-	var at []int // the index path from the request struct, while the path is still at its top
+	names := make([]pathSegment, 0, len(segments))
+	tag := bodyTag // the tag that names the fields: the body's, then the location's once it is known
+	top := true    // no segment named yet, so a field here is promoted to the request struct itself
+	var at []int   // the index path from the request struct, while the path is still at its top
 	for _, segment := range segments {
 		goName, index, _ := strings.Cut(segment, "[")
 		if index != "" {
@@ -384,11 +387,14 @@ func clientFieldPath(namespace string, req reflect.Type, bodyTag string, sources
 		}
 		field, ok := structField(t, goName)
 		if !ok {
-			names = append(names, segment)
+			names = append(names, pathSegment{name: goName, index: index})
 			t = nil
 			continue
 		}
+		// Below the request struct, whose view promotes every field, the binder reads such a pointer by its name.
+		byName := !top && isBinderTag(tag) && leadsBack(t, &field, tag)
 		t = elemType(field.Type)
+		keyed := derefType(field.Type).Kind() == reflect.Map
 		var source string
 		if top {
 			at = append(at, field.Index...)
@@ -402,22 +408,70 @@ func clientFieldPath(namespace string, req reflect.Type, bodyTag string, sources
 				}
 			}
 			if location != "" {
-				in = location
-				names = append(names, name+index)
+				in, tag = location, modelTagByLocation[ParamLocation(location)]
+				names = append(names, pathSegment{name: name, index: index, keyed: keyed})
 				top = false
 				continue
 			}
 		}
-		if embedsStruct(&field) && field.Tag.Get(bodyTag) == "" && index == "" {
+		if embedsStruct(&field) && fieldTag(&field, tag) == "" && index == "" && !byName {
 			continue // its fields are promoted, so it is no segment of the path
 		}
 		if top {
 			in = locationBody
 			top = false
 		}
-		names = append(names, tagName(&field, bodyTag)+index)
+		names = append(names, pathSegment{name: tagName(&field, tag), index: index, keyed: keyed})
 	}
-	return strings.Join(names, "."), in
+	return joinFieldPath(names, in), in
+}
+
+// pathSegment is one field on the path to the field that failed validation, with the index into it the validator
+// reports.
+type pathSegment struct {
+	name, index string
+	keyed       bool // the index is the key of a map
+}
+
+// joinFieldPath writes the path to a field as the client sends it: filter[min_price] and items[0][name] in the query,
+// filter.min_price and items.0.name in a header or a cookie, address.street and items[0].name in a body.
+func joinFieldPath(segments []pathSegment, in string) string {
+	var path strings.Builder
+	for i, segment := range segments {
+		name, index := segment.name, segment.index
+		switch ParamLocation(in) {
+		case ParamInQuery:
+			if i > 0 {
+				name = "[" + name + "]"
+			}
+		case ParamInHeader, ParamInCookie:
+			// The last index into a list keeps its brackets: it is no part of the name, as each value is sent under the
+			// name of the list.
+			if first, rest, found := strings.Cut(strings.TrimPrefix(index, "["), "]"); found && (segment.keyed || i < len(segments)-1) {
+				index = "." + first + rest
+			}
+			fallthrough
+		default:
+			if i > 0 {
+				name = "." + name
+			}
+		}
+		path.WriteString(name + index) //nolint:errcheck // strings.Builder.WriteString never returns an error
+	}
+	return path.String()
+}
+
+// namePathParameters renames the path parameters among fields to the names the route has them under, params. They can
+// differ in case, which the binder ignores in a uri tag.
+func namePathParameters(fields []FieldError, params []string) {
+	for i := range fields {
+		if fields[i].In != string(ParamInPath) || slices.Contains(params, fields[i].Field) {
+			continue
+		}
+		if j := slices.IndexFunc(params, func(param string) bool { return utils.EqualFold(param, fields[i].Field) }); j >= 0 {
+			fields[i].Field = params[j]
+		}
+	}
 }
 
 // namespaceSegments splits a validator namespace at the dots outside brackets, so a map key such as Items[a.b] stays
@@ -493,7 +547,7 @@ func parameterNameIn(field *reflect.StructField, loc ParamLocation) (string, boo
 
 // tagName is the name a field has under tag: the tag's name, or the Go name when the tag names none.
 func tagName(field *reflect.StructField, tag string) string {
-	name, _, _ := utils.CutByte(field.Tag.Get(tag), ',')
+	name, _, _ := utils.CutByte(fieldTag(field, tag), ',')
 	if tag == tagXML {
 		if _, last, found := utils.LastCutByte(name, '>'); found {
 			name = last
@@ -507,15 +561,17 @@ func tagName(field *reflect.StructField, tag string) string {
 
 // validationFailed is the error a typed route returns when the validator rejects req: a ValidationError when the
 // validator reports its fields in go-playground/validator's shape, else the plain 400.
-func validationFailed(err error, req reflect.Type, bodyTag string, sources fieldSources) error {
+func validationFailed(err error, req reflect.Type, bodyTag string, sources fieldSources, params []string) error {
 	badRequest := typedBadRequest(err)
 	fe, ok := errors.AsType[*fiber.Error](badRequest)
 	if !ok || fe.Code != fiber.StatusBadRequest {
 		return badRequest
 	}
-	fields := validatorFieldErrors(err)
-	if fields == nil {
+	reported := validatorFieldErrors(err)
+	if reported == nil {
 		return badRequest
 	}
-	return &ValidationError{cause: err, badRequest: fe, Fields: fieldErrorsFor(fields, req, bodyTag, sources)}
+	fields := fieldErrorsFor(reported, req, bodyTag, sources)
+	namePathParameters(fields, params)
+	return &ValidationError{cause: err, badRequest: fe, Fields: fields}
 }
