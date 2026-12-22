@@ -528,6 +528,13 @@ func embedsStruct(field *reflect.StructField) bool {
 	return field.Anonymous && derefType(field.Type).Kind() == reflect.Struct
 }
 
+// unfillableEmbed reports whether a field embeds a pointer to an unexported struct. Encoders write the fields it
+// promotes, but no decoder can allocate the struct, so a request cannot fill them: the binder ignores them, and
+// encoding/json refuses them. They take their names from other fields all the same.
+func unfillableEmbed(field *reflect.StructField) bool {
+	return embedsStruct(field) && !field.IsExported() && field.Type.Kind() == reflect.Pointer
+}
+
 // embedsParamStruct reports whether a field embeds a struct whose fields are promoted to the binder of the tag:
 // an embed tagged for it is a parameter of its own, as the document has it.
 func embedsParamStruct(field *reflect.StructField, tag string) bool {
@@ -542,8 +549,8 @@ func embedsBodyStruct(field *reflect.StructField) bool {
 	return embedsStruct(field) && name == ""
 }
 
-// anyField reports whether a struct has an exported field that matches, searching the embedded structs descend
-// accepts.
+// anyField reports whether a struct has an exported field that matches and that a request can fill, searching the
+// embedded structs descend accepts.
 func anyField(t reflect.Type, seen map[reflect.Type]bool, descend, match func(*reflect.StructField) bool) bool {
 	if t.Kind() != reflect.Struct || seen[t] {
 		return false
@@ -551,6 +558,9 @@ func anyField(t reflect.Type, seen map[reflect.Type]bool, descend, match func(*r
 	seen[t] = true
 	for i := range t.NumField() {
 		field := t.Field(i)
+		if unfillableEmbed(&field) {
+			continue
+		}
 		if descend(&field) {
 			if anyField(derefType(field.Type), seen, descend, match) {
 				return true
@@ -819,7 +829,8 @@ type sourceView struct {
 // newSourceView builds the view of the fields of t that keep accepts, searching the embedded structs descend accepts;
 // nil when no field is kept. Each decoder tells the fields apart by the name it reads them under (dominantFields), and
 // a field is in the view when at least one decoder reads it. A "-" in its tag keeps the other decoders from it. For
-// example, a form fills two fields that share a JSON name but have different form names, and JSON fills neither.
+// example, a form fills two fields that share a JSON name but have different form names, and JSON fills neither. A field
+// behind an unfillable embedded pointer is not in the view, but keeps the decoders from the fields it hides.
 func newSourceView(t reflect.Type, descend, keep func(*reflect.StructField) bool, decoders []viewDecoder) *sourceView {
 	var candidates []viewCandidate
 	// Breadth first, a level per depth. A type two embeds reach at one depth is walked once and counted twice, so
@@ -890,6 +901,9 @@ func newSourceView(t reflect.Type, descend, keep func(*reflect.StructField) bool
 	var kept []int
 	reserved := map[string]bool{}
 	for i := range candidates {
+		if pathHas(t, candidates[i].path, unfillableEmbed) {
+			continue
+		}
 		for d := range decoders {
 			if reads(d, i) {
 				kept = append(kept, i)
@@ -1085,8 +1099,7 @@ func (v *sourceView) copyFieldsInto(dst, src reflect.Value, sources fieldSources
 		if !ok || value.IsZero() {
 			continue
 		}
-		target, settable := settableField(dst, path)
-		if settable && target.IsZero() {
+		if target := allocatedField(dst, path); target.IsZero() {
 			target.Set(value)
 			sources[fieldPathKey(path)] = locationBody
 		}
@@ -1531,8 +1544,8 @@ func (v *sourceView) copyInto(dst, view reflect.Value, sources fieldSources, sou
 		if value.IsZero() {
 			continue
 		}
-		target, ok := settableField(dst, path)
-		if !ok || !target.IsZero() {
+		target := allocatedField(dst, path)
+		if !target.IsZero() {
 			continue
 		}
 		key := fieldPathKey(path)
@@ -1554,8 +1567,8 @@ func (v *sourceView) copyPathInto(c fiber.Ctx, dst, view reflect.Value, sources 
 		if value.IsZero() && !v.pathCarries(c, i) {
 			continue
 		}
-		target, ok := settableField(dst, path)
-		if !ok || (!target.IsZero() && !v.pathCarries(c, i)) {
+		target := allocatedField(dst, path)
+		if !target.IsZero() && !v.pathCarries(c, i) {
 			continue
 		}
 		target.Set(value)
@@ -1573,22 +1586,19 @@ func (v *sourceView) pathCarries(c fiber.Ctx, i int) bool {
 	return false
 }
 
-// settableField returns the field at path in v, allocating the embedded structs held by nil pointers on the way;
-// false when it cannot be set, as through a nil pointer to an unexported struct.
-func settableField(v reflect.Value, path []int) (reflect.Value, bool) {
+// allocatedField returns the field at path in v, allocating the embedded structs held by nil pointers on the way. The
+// path is one of a view, which has none through a pointer to an unexported struct.
+func allocatedField(v reflect.Value, path []int) reflect.Value {
 	for depth, index := range path {
 		if depth > 0 && v.Kind() == reflect.Pointer {
 			if v.IsNil() {
-				if !v.CanSet() {
-					return reflect.Value{}, false
-				}
 				v.Set(reflect.New(v.Type().Elem()))
 			}
 			v = v.Elem()
 		}
 		v = v.Field(index)
 	}
-	return v, v.CanSet()
+	return v
 }
 
 // decodeStrictJSON decodes the JSON body of a strict typed route into out, rejecting a field out does not have and

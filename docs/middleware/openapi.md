@@ -342,7 +342,9 @@ The model provides:
   at any depth. Except for cookies, `Bind` also reads an embedded struct under
   its type's name or the name in its tag, so `struct{ Page }` hides a `page`
   field inside `Page`. An embedded pointer that leads back to its own struct is
-  read only under that name. A field is required when a `validate` rule or its tag's
+  read only under that name. The fields of an embedded pointer to an unexported
+  struct (`struct{ *page }`) are left out, since `Bind` cannot allocate that
+  struct and ignores them. A field is required when a `validate` rule or its tag's
   `required` option (`query:"page,required"`) makes `Bind` reject a request
   without it. A `Parameter` of the same name overrides the model. `Params`
   panics on a model that is not a struct and on the `querystring` location. See
@@ -902,6 +904,11 @@ component with a `_request` suffix, as does every struct holding it, since its
 reference changes too. Which fields are parameter-only depends on the body's
 media type: a field tagged `json:"value" query:"v"` is in a JSON body but a
 parameter for a form or XML body.
+
+A request body also leaves out the fields of an embedded pointer to an unexported
+struct. No decoder can allocate that struct, so a typed route never fills them
+either. A response still has them. To bind them, embed the struct by value or
+export its type.
 
 ### Typed event streams
 

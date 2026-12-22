@@ -211,8 +211,8 @@ func bindKey(field *reflect.StructField, tagKey string) string {
 //     it or another embedded struct promotes, except from the cookie binder.
 //   - An embedded pointer that leads back to its struct is only a field. It promotes nothing.
 //
-// The field that takes a key is not always one the binder fills: it can be unexported, of a type the binder does not
-// read, or hidden by openapi:"-".
+// The field that takes a key is not always one the binder fills: it can be unexported, behind an embedded pointer the
+// binder cannot allocate, of a type the binder does not read, or hidden by openapi:"-".
 func (reg *schemaRegistry) boundFields(t reflect.Type, tagKey string) map[string][]int {
 	bound := map[string][]int{}
 	promoted := map[string][][]int{} // the fields the embedded structs promote, by key
@@ -288,7 +288,7 @@ func (reg *schemaRegistry) viewFieldsOf(t reflect.Type, view *sourceView, tagKey
 
 // filledFields returns the fields of struct t the binder of tagKey fills from a request, in the order t declares them
 // and with the path to each as its Index. bound maps each key to the path of the field that takes it. Fields that
-// openapi:"-" hides and those tagged only for another location are left out.
+// openapi:"-" hides, those behind an unfillable embedded pointer and those tagged only for another location are left out.
 func (reg *schemaRegistry) filledFields(t reflect.Type, tagKey string, bound map[string][]int) []reflect.StructField {
 	var fields []reflect.StructField
 	for _, path := range bound {
@@ -296,7 +296,8 @@ func (reg *schemaRegistry) filledFields(t reflect.Type, tagKey string, bound map
 		field.Index = path
 		tag := field.Tag.Get(tagKey)
 		name, _, _ := utils.CutByte(tag, ',')
-		if !field.IsExported() || hiddenPath(t, path) || !reachableName(name, tagKey) || (tag == "" && taggedForAnotherLocation(&field, tagKey)) {
+		if !field.IsExported() || pathHas(t, path, hiddenField) || pathHas(t, path, unfillableEmbed) || !reachableName(name, tagKey) ||
+			(tag == "" && taggedForAnotherLocation(&field, tagKey)) {
 			continue
 		}
 		if name == "" && tagKey == fiber.BindSourceCookie {

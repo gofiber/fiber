@@ -240,6 +240,8 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 	visited = markVisited(visited, t)
 	defer delete(visited, t)
 	tagKey, decoded := reg.tagKey(), reg.bindersDecode()
+	// A type with its own UnmarshalJSON can fill what the decoders cannot.
+	hideUnfillable := reg != nil && reg.request && !implementsMarshaler(t, jsonUnmarshalerType)
 
 	properties := make(map[string]any)
 	objectExample := make(map[string]any)
@@ -255,15 +257,15 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 		hasExample bool
 		required   bool
 		tagged     bool
-		// hidden marks a field openapi:"-" hides: never documented itself, it keeps the deeper fields of its name
-		// out of the schema.
+		// hidden marks a field openapi:"-" hides, or one no request fills: never documented itself, it keeps the
+		// deeper fields of its name out of the schema.
 		hidden bool
 	}
 	type embedRef struct {
 		t        reflect.Type
 		count    int // the paths that reach t at this depth, up to 2: a field reached twice is ambiguous
 		optional bool
-		hidden   bool // reached through an embedded struct openapi:"-" hides
+		hidden   bool // reached through an embedded struct openapi:"-" hides, or one no request fills
 	}
 
 	// The object's own title, description and extensions, from a blank field tagged openapi, and its XML name.
@@ -365,8 +367,9 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 			for i := range ref.t.NumField() {
 				field := ref.t.Field(i)
 				// A hidden field is left out of the schema, but encoding/json still fills it under its name, so it
-				// still shadows the deeper fields of that name: it stays a candidate that is never documented.
-				hidden := ref.hidden || hiddenField(&field)
+				// still shadows the deeper fields of that name: it stays a candidate that is never documented. So do,
+				// in a request, the fields no decoder can fill.
+				hidden := ref.hidden || hiddenField(&field) || (hideUnfillable && unfillableEmbed(&field))
 
 				if field.Name == "_" {
 					continue

@@ -381,12 +381,11 @@ func expandParameterModels(models []RouteParameterModel, reg *schemaRegistry) []
 	return params
 }
 
-// hiddenPath reports whether the field at path in struct t, or an embedded struct on the way to it, is tagged
-// openapi:"-". The view a typed route binds with keeps such a field, as a hidden field is still bound.
-func hiddenPath(t reflect.Type, path []int) bool {
+// pathHas reports whether the field at path in struct t, or an embedded struct on the way to it, is one that is accepts.
+func pathHas(t reflect.Type, path []int, is func(*reflect.StructField) bool) bool {
 	for _, index := range path {
 		field := derefType(t).Field(index)
-		if hiddenField(&field) {
+		if is(&field) {
 			return true
 		}
 		t = field.Type
@@ -411,10 +410,10 @@ type locationOnlyKey struct {
 }
 
 // hasLocationOnlyFields reports whether the schema of a struct has a field bound only from the query, the path,
-// the headers or the cookies, which makes it describe a request body differently from a response. Fields the
-// schema leaves out (a "-" tag, an unexported field) and types with a schema of their own do not count. A named
-// struct the schema references counts too: its request component differs, so the reference to it does. The answer
-// is remembered per registry, by type and body tag.
+// the headers or the cookies, or one no decoder can fill (see unfillableEmbed), which makes it describe a request
+// body differently from a response. Fields the schema leaves out (a "-" tag, an unexported field) and types with a
+// schema of their own do not count. A named struct the schema references counts too: its request component differs,
+// so the reference to it does. The answer is remembered per registry, by type and body tag.
 func (reg *schemaRegistry) hasLocationOnlyFields(t reflect.Type) bool {
 	key := locationOnlyKey{t: t, tag: reg.tagKey()}
 	if answer, known := reg.locationOnly[key]; known {
@@ -443,6 +442,11 @@ func locationOnlyIn(t reflect.Type, tagKey string, reg *schemaRegistry, seen map
 			continue
 		}
 		if !taggedForBody(&field, tagKey) && taggedForAnotherLocation(&field, tagKey) {
+			return true
+		}
+		// The schemas of forms and MessagePack leave these fields out of a response too.
+		if unfillableEmbed(&field) && !isBinderTag(tagKey) && tagKey != tagMsgPack &&
+			anyField(elem, map[reflect.Type]bool{}, embedsStruct, func(inner *reflect.StructField) bool { return !parseJSONTag(inner, tagKey).skip }) {
 			return true
 		}
 		// An embedded or unnamed struct is written into this schema; a named one becomes its own component,

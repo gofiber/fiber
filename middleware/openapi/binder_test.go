@@ -1,6 +1,7 @@
 package openapi
 
 import (
+	"encoding/json"
 	"fmt"
 	"maps"
 	"mime/multipart"
@@ -1255,6 +1256,108 @@ func Test_OpenAPI_BoundFieldOrder(t *testing.T) {
 	}
 	require.Equal(t, []string{"third", "first", "second", "fourth"}, names(false), "as the struct declares them")
 	require.Equal(t, []string{"second", "fourth", "third", "first"}, names(true), "as the view of a typed route declares them")
+}
+
+// partlyFilled embeds two pointers. No decoder can allocate the struct behind the unexported one, so no request fills
+// its fields. They still take their names.
+type partlyFilled struct {
+	*unfilledPart
+	*FilledPart
+}
+
+type unfilledPart struct {
+	Lost  int `json:"lost" xml:"lost" form:"lost" query:"lost" header:"Lost" cookie:"lost"`
+	Taken int `json:"taken" xml:"taken" form:"taken" query:"taken" header:"Taken" cookie:"taken"`
+}
+
+type FilledPart struct {
+	*unfilledDeep
+	TakenPart
+	Found int `json:"found" xml:"found" form:"found" query:"found" header:"Found" cookie:"found"`
+}
+
+type unfilledDeep struct {
+	Deep int `json:"deep" xml:"deep" form:"deep" query:"deep" header:"Deep" cookie:"deep"`
+}
+
+type TakenPart struct {
+	Taken int `json:"taken" xml:"taken" form:"taken" query:"taken" header:"Taken" cookie:"taken"`
+}
+
+// partlyFilledPairs carries every field of partlyFilled.
+var partlyFilledPairs = []string{"lost", "1", "taken", "2", "deep", "3", "found", "4"}
+
+func Test_OpenAPI_BinderCannotFillAnUnexportedPointer(t *testing.T) {
+	t.Parallel()
+	want := partlyFilled{FilledPart: &FilledPart{Found: 4}}
+	for in, name := range map[ParamLocation]string{ParamInQuery: "found", ParamInHeader: "Found", ParamInCookie: "found"} {
+		bound, err := bindFrom[partlyFilled](t, string(in), partlyFilledPairs...)
+		require.NoError(t, err)
+		require.Equal(t, want, bound, in)
+		params, _ := paramsOf(t, in, "/x", partlyFilled{})
+		require.Equal(t, []string{string(in) + ":" + name}, rfKeys(params))
+	}
+	bound, err := bindFrom[partlyFilled](t, "form", partlyFilledPairs...)
+	require.NoError(t, err)
+	require.Equal(t, want, bound)
+	_, form := formOf(t, partlyFilled{})
+	require.Equal(t, []string{"found"}, rfKeys(requireMap(t, form["properties"])))
+}
+
+type partlyFilledHolder struct {
+	Items []partlyFilled `json:"items"`
+}
+
+// stateful embeds a pointer to an unexported struct that no schema has a field of.
+type stateful struct {
+	*state
+	Name string `json:"name"`
+}
+
+type state struct {
+	Busy bool `json:"-" xml:"-"`
+}
+
+// fillsItself decodes its own JSON, so it can allocate the struct behind its unexported pointer.
+type fillsItself struct {
+	*unfilledDeep
+}
+
+func (f *fillsItself) UnmarshalJSON(data []byte) error {
+	f.unfilledDeep = &unfilledDeep{}
+	return json.Unmarshal(data, f.unfilledDeep) //nolint:wrapcheck // the error of the test's own decoding
+}
+
+func Test_OpenAPI_RequestLeavesOutAnUnexportedPointer(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	bodies := []string{fiber.MIMEApplicationJSON, fiber.MIMEApplicationXML, fiber.MIMEApplicationForm, fiber.MIMEApplicationMsgPack}
+	for path, model := range map[string]any{"/a": partlyFilledHolder{}, "/b": partlyFilled{}, "/c": stateful{}, "/d": fillsItself{}} {
+		Doc(app.Post(path, listUsers)).Accepts(model, bodies...).Returns(fiber.StatusOK, model, bodies...)
+	}
+	schemas := modelSchemas(t, modelSpec(t, app))
+	names := func(component string) []string {
+		require.Contains(t, schemas, component)
+		return rfKeys(requireMap(t, requireMap(t, schemas[component])["properties"]))
+	}
+	for _, format := range []string{"", "_xml"} {
+		require.Equal(t, []string{"found"}, names("partlyFilled"+format+"_request"))
+		require.ElementsMatch(t, []string{"deep", "found", "lost", "taken"}, names("partlyFilled"+format), "an encoder writes them")
+	}
+	items := requireMap(t, requireMap(t, requireMap(t, schemas["partlyFilledHolder_request"])["properties"])["items"])
+	require.Equal(t, componentRef("partlyFilled_request"), items["items"])
+	for _, alike := range []string{"stateful_request", "stateful_xml_request", "partlyFilled_form_request", "partlyFilled_msgpack_request"} {
+		require.NotContains(t, schemas, alike, "the request is like the response")
+	}
+	require.Contains(t, schemas, "partlyFilled_form")
+	require.Contains(t, schemas, "partlyFilled_msgpack")
+	require.Equal(t, []string{"deep"}, names("fillsItself_request"))
+
+	// encoding/json refuses each field the request leaves out.
+	for name, refused := range map[string]bool{"lost": true, "taken": true, "deep": true, "found": false} {
+		err := json.Unmarshal([]byte(`{"`+name+`":1}`), &partlyFilled{})
+		require.Equal(t, refused, err != nil, name)
+	}
 }
 
 func Test_OpenAPI_FormFieldsThatShareAName(t *testing.T) {

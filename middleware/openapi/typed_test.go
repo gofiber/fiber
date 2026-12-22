@@ -1840,3 +1840,36 @@ func Test_OpenAPI_TypedXMLBodyNames(t *testing.T) {
 	apptest.Expect(t, app, strictPost("/overlapping", fiber.MIMEApplicationXML, overlapping), fiber.StatusBadRequest)
 	require.Error(t, xml.Unmarshal([]byte(overlapping), &overlappingParts{}))
 }
+
+func Test_OpenAPI_TypedLeavesOutAnUnexportedPointer(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	handler := func(_ fiber.Ctx, req *partlyFilled) (*partlyFilled, error) { return req, nil }
+	Typed(app, fiber.MethodPost, "/x", handler)
+	Typed(app, fiber.MethodPost, "/strict", handler, WithStrict())
+	Typed(app, fiber.MethodPost, "/none", func(_ fiber.Ctx, _ *struct{ *unfilledPart }) (*Empty, error) { return &Empty{}, nil })
+
+	const body = `{"lost":1,"taken":2,"deep":3,"found":4}`
+	for _, req := range []*http.Request{
+		strictPost("/x", fiber.MIMEApplicationJSON, body),
+		strictPost("/x", fiber.MIMEApplicationXML, "<r><lost>1</lost><taken>2</taken><deep>3</deep><found>4</found></r>"),
+		strictPost("/x", fiber.MIMEApplicationForm, "lost=1&taken=2&deep=3&found=4"),
+		strictPost("/x?lost=1&taken=2&deep=3&found=4", "", ""),
+		strictPost("/strict?found=4", fiber.MIMEApplicationJSON, "{}"),
+	} {
+		apptest.ExpectBody(t, app, req, fiber.StatusOK, `{"found":4}`)
+	}
+	apptest.Expect(t, app, strictPost("/strict", fiber.MIMEApplicationJSON, body), fiber.StatusBadRequest)
+	apptest.Expect(t, app, strictPost("/strict?lost=1", fiber.MIMEApplicationJSON, "{}"), fiber.StatusBadRequest)
+
+	spec := modelSpec(t, app)
+	require.ElementsMatch(t, []string{"query:found", "header:Found", "cookie:found"}, rfKeys(chainParams(t, modelOperation(t, spec, "/x", "post"))))
+	schemas := modelSchemas(t, spec)
+	for _, component := range []string{"partlyFilled_request", "partlyFilled_request_strict"} {
+		require.Contains(t, schemas, component)
+		require.Equal(t, []string{"found"}, rfKeys(requireMap(t, requireMap(t, schemas[component])["properties"])))
+	}
+	none := modelOperation(t, spec, "/none", "post")
+	require.NotContains(t, none, "requestBody")
+	require.NotContains(t, none, "parameters")
+}
