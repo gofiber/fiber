@@ -2,6 +2,7 @@ package fiber
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"os"
 	"runtime"
@@ -1007,4 +1008,109 @@ func Test_Hook_OnEncodeWhileEncoding(t *testing.T) {
 	reported.Store(0)
 	require.NoError(t, apptest.Ctx(t, app).JSON(1))
 	require.Equal(t, int64(10), reported.Load(), "an encode after the registrations runs every handler")
+}
+
+// Test_Hook_OnResponse pins that the hook runs once for each request that reached the router, however it was
+// answered, and sees the response as the client gets it.
+func Test_Hook_OnResponse(t *testing.T) {
+	t.Parallel()
+	text := MIMETextPlainCharsetUTF8
+	routes := func(app *App) {
+		app.Use("/refused", func(c Ctx) error { return c.Status(StatusForbidden).SendString("no") })
+		app.Get("/refused/x", testSimpleHandler)
+		app.Get("/json", func(c Ctx) error { return c.Status(StatusCreated).JSON(1) })
+		app.Get("/fails", func(Ctx) error { return NewError(StatusTeapot, "tea") })
+		app.Get("/empty", func(c Ctx) error { return c.NoContent() })
+		app.Get("/reset", func(c Ctx) error { return c.Status(StatusResetContent).SendString("dropped") })
+	}
+	failing := func(Ctx, error) error { return errors.New("the error handler fails too") }
+	for _, tc := range []struct {
+		config    Config
+		name      string
+		method    string // GET when empty
+		target    string
+		route     string // the path of c.Route()
+		mediaType string
+		body      string
+		status    int
+	}{
+		{name: "a handler", target: "/json", route: "/json", status: StatusCreated, mediaType: MIMEApplicationJSONCharsetUTF8, body: "1"},
+		{name: "a Use handler", target: "/refused/x", route: "/refused", status: StatusForbidden, mediaType: text, body: "no"},
+		{name: "the error handler", target: "/fails", route: "/fails", status: StatusTeapot, mediaType: text, body: "tea"},
+		{name: "an error handler that fails", target: "/fails", route: "/fails", config: Config{ErrorHandler: failing}, status: StatusInternalServerError, mediaType: text, body: "Internal Server Error"},
+		{name: "no content", target: "/empty", route: "/empty", status: StatusNoContent},
+		{name: "a 205, whose content is dropped", target: "/reset", route: "/reset", status: StatusResetContent, mediaType: text},
+		{name: "no route", target: "/nope", route: "/nope", status: StatusNotFound, mediaType: text, body: "Not Found"},
+		{name: "another method", method: MethodPost, target: "/json", route: "/json", status: StatusMethodNotAllowed, mediaType: text, body: "Method Not Allowed"},
+		{name: "no route, answered early", target: "/nope", route: "/nope", config: Config{SkipUnmatchedRoutes: true}, status: StatusNotFound, mediaType: text, body: "Not Found"},
+		{name: "another method, answered early", method: MethodPost, target: "/json", route: "/json", config: Config{SkipUnmatchedRoutes: true}, status: StatusMethodNotAllowed, mediaType: text, body: "Method Not Allowed"},
+	} {
+		for kind, newApp := range map[string]func(config ...Config) *App{"default": New, "custom": ctxTestACustomApp} {
+			t.Run(tc.name+", "+kind+" context", func(t *testing.T) {
+				t.Parallel()
+				app := newApp(tc.config)
+				routes(app)
+				type seen struct {
+					route, mediaType, body string
+					status                 int
+				}
+				var got []seen
+				app.Hooks().OnResponse(func(c Ctx) {
+					got = append(got, seen{
+						route: c.Route().Path, status: c.Response().StatusCode(),
+						mediaType: string(c.Response().Header.ContentType()), body: string(c.Response().Body()),
+					})
+				})
+				resp := apptest.Expect(t, app, apptest.Req(cmp.Or(tc.method, MethodGet), tc.target), tc.status)
+				require.Equal(t, tc.body, apptest.Body(t, resp))
+				require.Len(t, got, 1, "once for each request")
+				if tc.mediaType == "" {
+					got[0].mediaType = "" // what a response without content would be sent as, had it any
+				}
+				require.Equal(t, seen{route: tc.route, status: tc.status, mediaType: tc.mediaType, body: tc.body}, got[0])
+			})
+		}
+	}
+}
+
+func Test_Hook_OnResponseChangesTheResponse(t *testing.T) {
+	t.Parallel()
+	app := New()
+	app.Hooks().OnResponse(func(c Ctx) { c.Set("X-Status", strconv.Itoa(c.Response().StatusCode())) })
+	app.Get("/", func(Ctx) error { return ErrTeapot })
+	resp := apptest.Expect(t, app, "/", StatusTeapot)
+	require.Equal(t, "418", resp.Header.Get("X-Status"), "it runs before the response is written, and after the error handler")
+}
+
+// Test_Hook_OnResponseSkips pins the requests the hook does not run for: one the server refuses before it is routed,
+// and one whose context was abandoned, whose handler may still be writing the response.
+func Test_Hook_OnResponseSkips(t *testing.T) {
+	t.Parallel()
+	for kind, newApp := range map[string]func(config ...Config) *App{"default": New, "custom": ctxTestACustomApp} {
+		t.Run(kind+" context", func(t *testing.T) {
+			t.Parallel()
+			app := newApp(Config{BodyLimit: 4})
+			app.Hooks().OnResponse(func(c Ctx) { t.Errorf("ran for %s", c.Path()) })
+			app.Post("/", testSimpleHandler)
+			app.Get("/abandoned", func(c Ctx) error { c.Abandon(); return c.SendString("late") })
+			apptest.Expect(t, app, "/abandoned", StatusOK)
+			refused := "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 9\r\n\r\ntoo large"
+			rawExpectStatus(t, startRawServer(t, app), refused, StatusRequestEntityTooLarge)
+		})
+	}
+}
+
+// Test_Hook_OnResponseHandlers pins that the handlers run in the order they were registered, over several OnResponse
+// calls, and that a nil handler is dropped rather than called: with nil ones only, nothing is stored to run.
+func Test_Hook_OnResponseHandlers(t *testing.T) {
+	t.Parallel()
+	app := New()
+	app.Hooks().OnResponse(nil)
+	require.Nil(t, app.hooks.onResponse.Load())
+	var order []int
+	app.Hooks().OnResponse(func(Ctx) { order = append(order, 1) })
+	app.Hooks().OnResponse(nil, func(Ctx) { order = append(order, 2) }, func(Ctx) { order = append(order, 3) })
+	app.Get("/", testSimpleHandler)
+	apptest.Expect(t, app, "/", StatusOK)
+	require.Equal(t, []int{1, 2, 3}, order)
 }

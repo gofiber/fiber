@@ -36,6 +36,9 @@ type (
 	// OnEncodeHandler runs after JSON, XML, CBOR or MsgPack wrote a value to the response, and receives the request's
 	// context and what was encoded.
 	OnEncodeHandler = func(c Ctx, data EncodeData)
+	// OnResponseHandler runs once for each request the router answered, when its response is complete, and receives the
+	// request's context.
+	OnResponseHandler = func(c Ctx)
 )
 
 // Hooks is a struct to use it with App.
@@ -47,6 +50,8 @@ type Hooks struct {
 	onBind atomic.Pointer[[]OnBindHandler]
 	// onEncode is read on every encode, in the same way.
 	onEncode atomic.Pointer[[]OnEncodeHandler]
+	// onResponse is read once for each request, in the same way.
+	onResponse atomic.Pointer[[]OnResponseHandler]
 
 	// Hooks
 	onRoute        []OnRouteHandler
@@ -355,18 +360,44 @@ func (h *Hooks) OnEncode(handler ...OnEncodeHandler) {
 	addRequestHandlers(h.app, &h.onEncode, handler)
 }
 
+// OnResponse is a hook to execute user functions once for each request that reached the router, however it was answered:
+// by a handler, a Use handler, or the ErrorHandler for an error, an unmatched path or another method. It runs when the
+// response is complete and before it is written, so a handler sees the final status, headers and body, and can still
+// change them. It does not run for a request the server refused before routing it, such as a malformed one or one over
+// BodyLimit, nor for one whose context was abandoned, as by the timeout middleware, since its handler may still be
+// writing the response. It runs on the request's goroutine, for every request, so keep it cheap, and outside the recover
+// middleware, so a panic in it ends the program. Register it during setup; a nil handler is ignored.
+func (h *Hooks) OnResponse(handler ...OnResponseHandler) {
+	addRequestHandlers(h.app, &h.onResponse, handler)
+}
+
+// runOnResponse runs the OnResponse handlers for the complete response of the request on c.
+func runOnResponse(c Ctx, handlers []OnResponseHandler) {
+	if c.IsAbandoned() {
+		return
+	}
+	for _, handler := range handlers {
+		handler(c)
+	}
+}
+
+// requestHandler is the type of the handlers of a hook that runs while requests are served.
+type requestHandler interface {
+	OnBindHandler | OnEncodeHandler | OnResponseHandler
+}
+
 // addRequestHandlers registers the handlers of a hook that runs while requests are served, which reads them without a
 // lock, leaving out nil ones.
-func addRequestHandlers[D any](app *App, registered *atomic.Pointer[[]func(Ctx, D)], added []func(Ctx, D)) {
+func addRequestHandlers[H requestHandler](app *App, registered *atomic.Pointer[[]H], added []H) {
 	app.mutex.Lock()
 	defer app.mutex.Unlock()
 
-	var current []func(Ctx, D)
+	var current []H
 	if handlers := registered.Load(); handlers != nil {
 		current = *handlers
 	}
 	// The slice the requests read is never written to again: a new one replaces it.
-	next := make([]func(Ctx, D), 0, len(current)+len(added))
+	next := make([]H, 0, len(current)+len(added))
 	next = append(next, current...)
 	for _, fn := range added {
 		if fn != nil {

@@ -22,6 +22,7 @@ Fiber lets you run custom callbacks at specific points in the routing lifecycle.
 - [OnMount](#onmount)
 - [OnBind](#onbind)
 - [OnEncode](#onencode)
+- [OnResponse](#onresponse)
 
 Hooks of one kind run in the order you registered them. At startup, `OnListen` runs first, then `OnPreStartupMessage`, the banner and `OnPostStartupMessage`. At shutdown, `OnPreShutdown` runs before the server drains its connections and `OnPostShutdown` after. A `GracefulContext` that is done while the app is still starting up starts the shutdown as soon as the app has its listener, and a `Shutdown` call made then starts it at once, so the two sequences can overlap: the shutdown hooks can run while the startup hooks are still running, also for a context that was already done, or a `Shutdown` call made, before `Listen` was called (see [Server Shutdown](./fiber.md#server-shutdown)). What a returned error does depends on the hook; see [Errors returned by hooks](#errors-returned-by-hooks).
 
@@ -42,6 +43,7 @@ type OnPostShutdownHandler = func(error) error
 type OnMountHandler = func(*App) error
 type OnBindHandler = func(c Ctx, data BindData)
 type OnEncodeHandler = func(c Ctx, data EncodeData)
+type OnResponseHandler = func(c Ctx)
 ```
 
 ## OnRoute
@@ -478,13 +480,62 @@ func main() {
 </TabItem>
 </Tabs>
 
+## OnResponse
+
+Runs once for each request that reached the router, however it was answered: by a handler, a `Use` handler, or the [`ErrorHandler`](../guide/error-handling.md) for an error, an unmatched path or another method. It runs when the response is complete and before it is written, so a handler sees the final status, headers and body, which no middleware does, as the `ErrorHandler` runs after them. The callback receives the request's context.
+
+```go title="Signature"
+func (h *Hooks) OnResponse(handler ...OnResponseHandler)
+```
+
+It does not run for a request the server refuses before it is routed, such as a malformed one or one over [`BodyLimit`](./fiber.md#bodylimit), nor for one whose handler the [`timeout`](../middleware/timeout.md) middleware gave up on, as that handler may still be writing the response. For a request that [`c.End()`](./ctx.md#end) or [`c.Drop()`](./ctx.md#drop) ended, it runs after the response was written or the connection closed.
+
+:::caution
+The handlers run for every request, on the request's goroutine and so concurrently with other requests: keep them cheap and safe for concurrent use, and do not keep the context after they return. They run after the [`recover`](../middleware/recover.md) middleware, so a panic in one ends the program. Register them during setup. With none registered, a request pays one atomic load.
+:::
+
+Register the hook on the app that serves the requests, as for [`OnBind`](#onbind). [`c.Route()`](./ctx.md#route) is the route matched last: the `Use` route for a request a `Use` handler answered, whose endpoint [`c.Endpoint()`](./ctx.md#endpoint) still names.
+
+<Tabs>
+<TabItem value="onresponse-example" label="OnResponse Example">
+
+```go
+package main
+
+import (
+    "fmt"
+
+    "github.com/gofiber/fiber/v3"
+)
+
+func main() {
+    app := fiber.New()
+
+    app.Hooks().OnResponse(func(c fiber.Ctx) {
+        fmt.Printf("%s %s: %d\n", c.Method(), c.Path(), c.Response().StatusCode())
+    })
+
+    app.Get("/orders/:id", func(c fiber.Ctx) error {
+        return fiber.NewError(fiber.StatusNotFound, "no such order")
+    })
+
+    app.Listen(":3000")
+}
+
+// Result for GET /orders/7:
+// GET /orders/7: 404
+```
+
+</TabItem>
+</Tabs>
+
 ## Errors returned by hooks
 
-Every hook handler but those of `OnBind` and `OnEncode` returns an `error`. What Fiber does with it depends on the hook:
+Every hook handler but those of `OnBind`, `OnEncode` and `OnResponse` returns an `error`. What Fiber does with it depends on the hook:
 
 | Hooks | When a handler returns an error |
 | --- | --- |
 | `OnRoute`, `OnName`, `OnGroup`, `OnGroupName`, `OnMount`, `OnListen` | Fiber panics with the error, so the route registration, the mount or the start fails loudly. |
 | `OnPreStartupMessage`, `OnPostStartupMessage` | Fiber logs the error and skips the remaining hooks of that kind. The app keeps starting. |
 | `OnPreShutdown`, `OnPostShutdown`, `OnFork` | Fiber logs the error and still runs the remaining hooks. |
-| `OnBind`, `OnEncode` | Does not apply: their handlers return nothing, and the bind or the response goes on after them. |
+| `OnBind`, `OnEncode`, `OnResponse` | Does not apply: their handlers return nothing, and the bind or the response goes on after them. |
