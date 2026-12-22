@@ -20,7 +20,7 @@ func upstreamResponse(streams bool, res *fasthttp.Response) *fasthttp.Response {
 	// The options the server set on res go along, as the client keeps them across its own reset:
 	// whether a default Content-Type is added, which has no getter to carry alone.
 	res.Header.CopyTo(&upstream.Header)
-	upstream.StreamBody, upstream.SkipBody = res.StreamBody, res.SkipBody
+	upstream.StreamBody, upstream.StreamBodyIf, upstream.SkipBody = res.StreamBody, res.StreamBodyIf, res.SkipBody
 	return upstream
 }
 
@@ -55,7 +55,8 @@ func adoptUpstreamResponse(res, upstream *fasthttp.Response, err error, connect 
 	}
 	upstream.Header.CopyTo(&res.Header)
 	if !upstream.IsBodyStream() {
-		// Buffered: a response without a body, as a HEAD's or a 204, or any by a client that does not stream.
+		// Buffered: a response without a body, as a HEAD's or a 204, one that StreamBodyIf refused to stream, or
+		// any by a client that does not stream.
 		res.SkipBody = upstream.SkipBody
 		moveBody(res, upstream)
 		fasthttp.ReleaseResponse(upstream)

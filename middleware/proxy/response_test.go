@@ -364,6 +364,55 @@ func Test_Proxy_Do_StreamedResponseDefaultBound(t *testing.T) {
 	require.ErrorIs(t, handled, fasthttp.ErrBodyTooLarge)
 }
 
+// Test_Proxy_StreamBodyIf checks that the choice a response makes of the bodies to stream reaches the upstream's,
+// which the proxy reads into a response of its own: the client's StreamBody alone would stream every one of them.
+func Test_Proxy_StreamBodyIf(t *testing.T) {
+	t.Parallel()
+	addr := proxyTestSizedUpstream(t)
+	policy := proxyTestAllowPrivatePolicy()
+
+	choose := func(c fiber.Ctx) error {
+		c.Response().StreamBody = true
+		c.Response().StreamBodyIf = func(header *fasthttp.ResponseHeader) bool { return header.ContentLength() < 0 }
+		return nil
+	}
+	report := func(c fiber.Ctx) error {
+		c.Set("X-Streamed", strconv.FormatBool(c.Response().IsBodyStream()))
+		return nil
+	}
+	for name, handler := range map[string]fiber.Handler{
+		"Balancer": Balancer(Config{Servers: []string{addr}, SecurityPolicy: &policy, ModifyRequest: choose, ModifyResponse: report}),
+		"Do": func(c fiber.Ctx) error {
+			if err := choose(c); err != nil {
+				return err
+			}
+			send := func(cli *fasthttp.Client, req *fasthttp.Request, res *fasthttp.Response, _ *url.URL) error {
+				return cli.Do(req, res)
+			}
+			if err := doActionWithPolicy(c, "http://"+addr, normalizePolicy(policy), nil, send, &fasthttp.Client{}); err != nil {
+				return err
+			}
+			return report(c)
+		},
+	} {
+		for _, chunked := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, chunked=%t", name, chunked), func(t *testing.T) {
+				t.Parallel()
+				app := fiber.New()
+				app.Get("/", handler)
+
+				req := apptest.Req(fiber.MethodGet, "/", apptest.WithHeader("X-Size", "4096"))
+				if chunked {
+					req.Header.Set("X-Chunked", "1")
+				}
+				resp := apptest.Expect(t, app, req, fiber.StatusOK)
+				require.Equal(t, strconv.FormatBool(chunked), resp.Header.Get("X-Streamed"))
+				require.Len(t, apptest.BodyBytes(t, resp), 4096)
+			})
+		}
+	}
+}
+
 func Test_Proxy_FailedResponseLeavesNothing(t *testing.T) {
 	t.Parallel()
 	const bound = 8
