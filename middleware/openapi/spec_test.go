@@ -802,7 +802,7 @@ func Test_resolveRoute(t *testing.T) {
 	require.False(t, resolveRoute(documentedRoute(t, fiber.MethodGet, "/x", omOK, nil), nil, fullPolicy()).badRequest, "nothing to reject")
 	require.False(t, resolveRoute(declares, nil, without(func(p *routePolicy) { p.validates = false })).badRequest, "no validator")
 
-	covering := []coveringMiddleware{{prefix: "/", set: 1 << kindBasicAuth}}
+	covering := []coveringMiddleware{{prefix: "/", links: []chainLink{{kind: kindBasicAuth}}}}
 	route = documentedRoute(t, fiber.MethodGet, "/x", omOK, nil)
 	facts = resolveRoute(route, covering, fullPolicy())
 	require.True(t, facts.chain.has(kindBasicAuth))

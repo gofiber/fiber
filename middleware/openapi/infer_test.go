@@ -423,11 +423,9 @@ func Test_handlerMiddleware(t *testing.T) {
 		kindCache:     cache.New(),
 		kindIPFilter:  ipfilter.New(ipfilter.Config{AllowedIPs: []string{"10.0.0.0/8"}}),
 	} {
-		set := handlerMiddleware([]fiber.Handler{handler}, nil)
-		require.True(t, set.has(kind), kind)
-		require.Equal(t, middlewareSet(1<<kind), set, kind)
+		require.Equal(t, middlewareSet(1<<kind), setOf(handlerMiddleware([]fiber.Handler{handler}, nil)), kind)
 	}
-	require.Zero(t, handlerMiddleware([]fiber.Handler{nil, listUsers, func(c fiber.Ctx) error { return c.Next() }}, nil))
+	require.Empty(t, handlerMiddleware([]fiber.Handler{nil, listUsers, func(c fiber.Ctx) error { return c.Next() }}, nil))
 }
 
 func Test_coversRoute(t *testing.T) {
@@ -513,9 +511,9 @@ func Test_middlewareInFile(t *testing.T) {
 		"github.com/gofiber/contrib/v3/jwt@v1.2.5/jwt.go":                  kindJWT,
 		"/app/vendor/github.com/gofiber/contrib/v3/jwt/jwt.go":             kindJWT,
 	} {
-		var wantSet middlewareSet
-		wantSet.add(want)
-		require.Equal(t, wantSet, middlewareInFile(file), file)
+		kind, ok := middlewareInFile(file)
+		require.True(t, ok, file)
+		require.Equal(t, want, kind, file)
 	}
 	for _, file := range []string{
 		"",
@@ -528,7 +526,8 @@ func Test_middlewareInFile(t *testing.T) {
 		"/src/other/middleware/csrf/csrf.go",
 		"/src/acme/contrib/v3/jwt/jwt.go",
 	} {
-		require.Zero(t, middlewareInFile(file), file)
+		_, ok := middlewareInFile(file)
+		require.False(t, ok, file)
 	}
 }
 
@@ -537,11 +536,10 @@ func Test_middlewareOn_Domain(t *testing.T) {
 	app := fiber.New()
 	app.Get("/x", listUsers)
 	route := app.GetRoutes(true)[0]
-	var set middlewareSet
-	set.add(kindRequestID)
+	links := []chainLink{{kind: kindRequestID}}
 	policy := &routePolicy{equal: utils.EqualFold[string]}
-	require.Zero(t, middlewareOn([]coveringMiddleware{{prefix: "/", domain: "api.example", set: set}}, &route, policy))
-	require.Equal(t, set, middlewareOn([]coveringMiddleware{{prefix: "/", set: set}}, &route, policy))
+	require.Empty(t, middlewareOn([]coveringMiddleware{{prefix: "/", domain: "api.example", links: links}}, &route, policy))
+	require.Equal(t, links, middlewareOn([]coveringMiddleware{{prefix: "/", links: links}}, &route, policy))
 }
 
 func Test_securitySchemes_Declarations(t *testing.T) {
@@ -550,19 +548,17 @@ func Test_securitySchemes_Declarations(t *testing.T) {
 	require.Nil(t, nilSchemes.declarations())
 
 	schemes := newSecuritySchemes(&Config{})
-	require.Nil(t, schemes.requirement(0))
+	require.Nil(t, schemes.requirements(0, nil))
 	require.Nil(t, schemes.declarations())
 
-	var jwt middlewareSet
-	jwt.add(kindJWT)
-	require.Equal(t, map[string][]string{securitySchemeBearer: {}}, schemes.requirement(jwt))
+	jwt := []chainLink{{kind: kindJWT}}
+	require.Equal(t, []map[string][]string{{securitySchemeBearer: {}}}, schemes.requirements(setOf(jwt), jwt))
 	require.Nil(t, schemes.declarations(), "asking for a requirement declares nothing")
-	schemes.use(jwt)
+	schemes.use(setOf(jwt), jwt)
 	require.Equal(t, "JWT", requireMap(t, schemes.declarations()[securitySchemeBearer])["bearerFormat"])
 
-	var key middlewareSet
-	key.add(kindKeyAuth)
-	schemes.use(key)
+	key := []chainLink{{kind: kindKeyAuth}}
+	schemes.use(setOf(key), key)
 	require.NotContains(t, requireMap(t, schemes.declarations()[securitySchemeBearer]), "bearerFormat")
 }
 

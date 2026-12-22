@@ -475,12 +475,12 @@ func (b *specBuilder) addRoutes(routes []fiber.Route) {
 			covering = covering[:0]
 		}
 		if r.IsMiddleware() {
-			var set middlewareSet
+			var links []chainLink
 			if b.policy.middlewareInference {
-				set = handlerMiddleware(r.InnerHandlers(), b.policy.custom)
+				links = handlerMiddleware(r.InnerHandlers(), b.policy.custom)
 			}
-			if learned := learnedFor(b.policy.learned, r).binds; set != 0 || len(learned) > 0 {
-				covering = append(covering, coveringMiddleware{prefix: r.Path, domain: host, set: set, learned: learned})
+			if learned := learnedFor(b.policy.learned, r).binds; len(links) > 0 || len(learned) > 0 {
+				covering = append(covering, coveringMiddleware{prefix: r.Path, domain: host, links: links, learned: learned})
 			}
 			continue
 		}
@@ -518,8 +518,7 @@ func (b *specBuilder) documents(r *fiber.Route) bool {
 func (b *specBuilder) inferRoute(r *fiber.Route, covering []coveringMiddleware) routeFacts {
 	facts := resolveRoute(r, covering, &b.policy)
 	if facts.security == nil {
-		if requirement := b.schemes.requirement(facts.chain); requirement != nil {
-			security := []map[string][]string{requirement}
+		if security := b.schemes.requirements(facts.chain, facts.links); security != nil {
 			facts.security = &security
 		} else {
 			facts.security = facts.defaultSecurity
@@ -537,16 +536,7 @@ func (b *specBuilder) declareParameters(r *fiber.Route, facts *routeFacts) {
 	}
 	facts.parametersDeclared = true
 	bound := expandParameterModels(facts.bound, b.reg)
-	var inferred []RouteParameter
-	if facts.chain.has(kindCSRF) && !isSafeMethod(r.Method) {
-		inferred = append(inferred, csrfParameter(b.cfg.CSRFHeader))
-	}
-	if facts.chain.has(kindIdempotency) && !isSafeMethod(r.Method) {
-		inferred = append(inferred, idempotencyParameter(b.cfg.IdempotencyKeyHeader))
-	}
-	if facts.chain.has(kindSession) {
-		inferred = append(inferred, sessionParameter(b.cfg))
-	}
+	inferred := middlewareParameters(r.Method, facts, b.cfg)
 	for i := range b.cfg.Middleware {
 		if facts.chain.has(kindCustom + middlewareKind(i)) {
 			inferred = append(inferred, b.cfg.Middleware[i].Parameters...)
@@ -578,7 +568,7 @@ func (b *specBuilder) addVariant(r *fiber.Route, facts *routeFacts, variant *pat
 	}
 
 	// Only a route that stays in the document declares the schemes and schemas it uses.
-	b.schemes.use(facts.chain &^ facts.authReplaced)
+	b.schemes.use(facts.chain&^facts.authReplaced, facts.links)
 	b.declareParameters(r, facts)
 	if b.paths[variant.Path] == nil {
 		b.paths[variant.Path] = make(map[string]operation)
@@ -661,7 +651,8 @@ func (b *specBuilder) buildOperation(r *fiber.Route, facts *routeFacts, variant 
 		// Each built-in response only where no configuration documents that status, as for the synthetic one, and
 		// the route was not seen to answer it.
 		responses = map[string]response{}
-		for status, resp := range healthResponses(cfg) {
+		mediaType := setting(cfg.HealthcheckProduces, ConfigDefault.HealthcheckProduces, facts.info(kindHealthcheck).MediaType)
+		for status, resp := range healthResponses(mediaType) {
 			if _, seen := facts.answered[status]; !seen && !configuredStatus(facts, cfg, status) {
 				responses[status] = resp
 			}
@@ -681,7 +672,7 @@ func (b *specBuilder) buildOperation(r *fiber.Route, facts *routeFacts, variant 
 	// What the route was seen to answer comes next, for what it does not document itself.
 	b.addAnswered(responses, doc, facts.answered)
 	if facts.chain != 0 {
-		applyMiddlewareResponses(responses, r.Method, facts.chain, facts.authReplaced, cfg, b.reg)
+		applyMiddlewareResponses(responses, r.Method, facts, cfg, b.reg)
 	}
 	added := false
 	if facts.badRequest {
@@ -722,7 +713,7 @@ func (b *specBuilder) buildOperation(r *fiber.Route, facts *routeFacts, variant 
 	// The responses middleware writes won above; a second pass only gives the ones added since the headers
 	// middleware sets on every response, as it adds no status already present and keeps the headers declared.
 	if added && facts.chain != 0 {
-		applyMiddlewareResponses(responses, r.Method, facts.chain, facts.authReplaced, cfg, b.reg)
+		applyMiddlewareResponses(responses, r.Method, facts, cfg, b.reg)
 	}
 	applyErrorSchema(responses, doc.Responses, cfg, b.reg)
 

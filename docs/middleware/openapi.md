@@ -1678,31 +1678,38 @@ on a prefix that covers its path, documents itself:
 
 | Middleware | `InferMiddleware` name | Adds to the operation |
 |:-----------|:-----------------------|:----------------------|
-| `keyauth`, `gofiber/contrib/v3/jwt` | `MiddlewareKeyAuth`, `MiddlewareJWT` | a `bearerAuth` requirement and scheme, and a `401` with `WWW-Authenticate` |
+| `keyauth` | `MiddlewareKeyAuth` | a requirement and a scheme for each source of its extractor, any of which lets a request in, and a `401` with `WWW-Authenticate` |
+| `gofiber/contrib/v3/jwt` | `MiddlewareJWT` | a `bearerAuth` requirement and scheme, and a `401` with `WWW-Authenticate` |
 | `basicauth` | `MiddlewareBasicAuth` | a `basicAuth` requirement and scheme, and a `401` with `WWW-Authenticate` |
-| `csrf` | `MiddlewareCSRF` | a required `X-Csrf-Token` header and a `403`, on unsafe methods |
-| `limiter` | `MiddlewareLimiter` | the `X-RateLimit-*` headers on `2xx` responses, and a `429` with `Retry-After` (`DisableRateLimitHeaders` drops the headers, `Retry-After` included, and keeps the `429`) |
-| `requestid` | `MiddlewareRequestID` | the `X-Request-ID` response header |
+| `csrf` | `MiddlewareCSRF` | the header, query parameter or cookie it reads its token from, required when it is the only source, and a `403`, on unsafe methods; `NewCrossOriginProtection`, which needs no token, only the `403` |
+| `limiter` | `MiddlewareLimiter` | the `X-RateLimit-*` headers on `2xx` responses, and a `429` with `Retry-After`; only the `429` with its `DisableHeaders` or with `DisableRateLimitHeaders` |
+| `requestid` | `MiddlewareRequestID` | the header it sets |
 | `etag` | `MiddlewareETag` | an `ETag` header on the `200`, and a `304` on `GET` and `HEAD` |
-| `cache` | `MiddlewareCache` | the `X-Cache` response header |
-| `idempotency` | `MiddlewareIdempotency` | an optional `Idempotency-Key` header, on unsafe methods |
-| `session` | `MiddlewareSession` | an optional `session_id` cookie and the `Set-Cookie` response header |
-| `responsetime` | `MiddlewareResponseTime` | the `X-Response-Time` response header |
+| `cache` | `MiddlewareCache` | the header it reports the cache status in |
+| `idempotency` | `MiddlewareIdempotency` | the header it reads its key from, required and with a `400` when `RequireKey` is set, and its `ReplayHeader`, on unsafe methods |
+| `session` | `MiddlewareSession` | the cookie, header or query parameter it reads the session ID from, and the `Set-Cookie` or the header it sends it back in |
+| `responsetime` | `MiddlewareResponseTime` | the header it sets |
 | `cors` | `MiddlewareCORS` | the `Access-Control-Allow-Origin` response header |
 | `compress` | `MiddlewareCompress` | the `Content-Encoding` response header |
 | `timeout` | `MiddlewareTimeout` | a `503` |
 | `recover` | `MiddlewareRecover` | a `500` |
 | `earlydata` | `MiddlewareEarlyData` | a `425 Too Early`, on unsafe methods |
 | `ipfilter` | `MiddlewareIPFilter` | a `403` |
-| `healthcheck` | `MiddlewareHealthcheck` | its `200` and `503` answers, as the handler of a route |
+| `healthcheck` | `MiddlewareHealthcheck` | its `200` and `503` answers in its `ResponseFormat`, as the handler of a route |
 
-- Custom names: a middleware's configuration cannot be read from its handler,
-  so if yours differs from the defaults above, repeat it in the config:
-  `KeyAuthLookup` (a key read from a header, a query parameter or a cookie
-  becomes an `apiKeyAuth` scheme), `CSRFHeader`, `RateLimitHeaders` or
-  `DisableRateLimitHeaders`, `RequestIDHeader`, `CacheHeader`,
-  `IdempotencyKeyHeader`, `SessionLookup`, `ResponseTimeHeader` and
-  `HealthcheckProduces`.
+- Settings: each middleware tells the document how it was configured, so routes
+  behind differently configured instances show their own. A `keyauth` that reads
+  `extractors.FromHeader("X-API-Key")` becomes an `apiKeyAuth` scheme in that
+  header, and one with a chain of a bearer token and that header gives two
+  requirements, either of which is enough. A second API key of the document is
+  named after its header, parameter or cookie, such as `apiKeyAuth_X-Admin-Key`.
+  OpenAPI has no scheme for a key read from a form, a path parameter or a custom
+  extractor: such a route documents only the `401`, so give it a `Security`.
+- Other names: when a proxy in front renames a header, or a middleware of your
+  own does the work, set the name in the config, which wins on every route:
+  `KeyAuthLookup`, `CSRFHeader`, `RateLimitHeaders` or `DisableRateLimitHeaders`,
+  `RequestIDHeader`, `CacheHeader`, `IdempotencyKeyHeader`, `SessionLookup`,
+  `ResponseTimeHeader` and `HealthcheckProduces`.
 - Skipped routes: a middleware's own `Next` function is not visible, so a
   recognized middleware is documented as always applying. Return `false` from
   `InferMiddleware` to leave one out for a route, or give the route an explicit
@@ -1873,14 +1880,14 @@ on a prefix that covers its path, documents itself:
 | DisableDefaultMediaTypes | `bool` | Keeps an empty `DefaultProduces`, `DefaultConsumes` or `ErrorProduces` empty, so a response or body without a media type has no content. Set `ErrorProduces` yourself for `ErrorSchema` to apply. | `false` |
 | DisableMiddlewareInference | `bool` | Stops documenting recognized middleware. | `false` |
 | DisableValidationResponses | `bool` | Stops documenting the `400` of a `StructValidator`; a typed route, and a route whose handlers bind with auto handling, still document the `400` of a request that does not bind. | `false` |
-| RequestIDHeader | `string` | Header the `requestid` middleware sets. | `"X-Request-ID"` |
-| CacheHeader | `string` | Header the `cache` middleware sets. | `"X-Cache"` |
-| CSRFHeader | `string` | Header the `csrf` middleware reads its token from. | `"X-Csrf-Token"` |
-| IdempotencyKeyHeader | `string` | Header the `idempotency` middleware reads its key from. | `"Idempotency-Key"` |
-| SessionLookup | `*APIKeyLookup` | Where `session` keeps its ID: `In` is `cookie` or `header`. | `nil` (a `session_id` cookie) |
-| HealthcheckProduces | `string` | Media type of the `healthcheck` answer. | `"text/plain; charset=utf-8"` |
-| ResponseTimeHeader | `string` | Header the `responsetime` middleware sets. | `"X-Response-Time"` |
-| KeyAuthLookup | `*APIKeyLookup` | Where `keyauth` reads its key: `In` is `header`, `query` or `cookie`. | `nil` (a bearer token) |
+| RequestIDHeader | `string` | Header the `requestid` middleware sets. | the middleware's own, else `"X-Request-ID"` |
+| CacheHeader | `string` | Header the `cache` middleware sets. | the middleware's own, else `"X-Cache"` |
+| CSRFHeader | `string` | Header the `csrf` middleware reads its token from. | the middleware's own, else `"X-Csrf-Token"` |
+| IdempotencyKeyHeader | `string` | Header the `idempotency` middleware reads its key from. | the middleware's own, else `"Idempotency-Key"` |
+| SessionLookup | `*APIKeyLookup` | Where `session` keeps its ID: `In` is `cookie` or `header`. | `nil` (where the middleware keeps it) |
+| HealthcheckProduces | `string` | Media type of the `healthcheck` answer. | the middleware's own, else `"text/plain; charset=utf-8"` |
+| ResponseTimeHeader | `string` | Header the `responsetime` middleware sets. | the middleware's own, else `"X-Response-Time"` |
+| KeyAuthLookup | `*APIKeyLookup` | Where `keyauth` reads its key: `In` is `header`, `query` or `cookie`. | `nil` (where the middleware reads it) |
 | InferMiddleware | `func(*fiber.Route, string) bool` | Returns `false` to leave a recognized middleware off a route. | `nil` |
 | Middleware | `[]MiddlewareDoc` | Describes middleware of your own. | `nil` |
 | Filter | `func(*fiber.Route) bool` | Keeps a route when it returns `true`. | `nil` |
@@ -1895,7 +1902,7 @@ on a prefix that covers its path, documents itself:
 | SchemaName | `func(reflect.Type) string` | Names a model's component; `""` keeps the default. | `nil` |
 | DocumentGetBodies | `bool` | Documents `GET` and `HEAD` request bodies. | `false` |
 | RateLimitHeaders | `RateLimitHeaders` | Headers the `limiter` middleware sets. | `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Reset` |
-| DisableRateLimitHeaders | `bool` | Stops documenting the limiter headers; the `429` stays. | `false` |
+| DisableRateLimitHeaders | `bool` | Stops documenting the limiter headers; the `429` stays. | `false` (as the middleware's `DisableHeaders` says) |
 | DisableGroupTags | `bool` | Stops tagging routes from their group. | `false` |
 | DisableHandlerSummaries | `bool` | Stops deriving summaries from handler names. | `false` |
 

@@ -172,17 +172,17 @@ type Config struct {
 	// Optional. Default: nil, which documents every recognized middleware
 	InferMiddleware func(route *fiber.Route, name string) bool
 
-	// KeyAuthLookup says where the keyauth middleware reads its key from, so it is documented as an apiKey
-	// scheme instead of a bearer token. Optional. Default: nil, which documents a bearer token
+	// KeyAuthLookup documents every keyauth middleware as an apiKey scheme read from here, instead of from where its
+	// extractor reads it. Optional. Default: nil, which documents each as it is configured
 	KeyAuthLookup *APIKeyLookup
 
-	// SessionLookup says where the session middleware keeps the session ID: In is "cookie" or "header" and Name its
-	// name. Optional. Default: nil, which documents a "session_id" cookie
+	// SessionLookup says where every session middleware keeps the session ID: In is "cookie" or "header" and Name its
+	// name. Optional. Default: nil, which documents each as it is configured
 	SessionLookup *APIKeyLookup
 
 	// HealthcheckProduces is the media type of the answer of the healthcheck middleware, which depends on its
 	// ResponseFormat: "text/plain; charset=utf-8", "application/json", "application/xml", "application/msgpack" or
-	// "application/cbor". Optional. Default: "text/plain; charset=utf-8"
+	// "application/cbor". Optional. Default: that of the middleware, else "text/plain; charset=utf-8"
 	HealthcheckProduces string
 
 	// Extensions are "x-" fields added to the document root. Optional. Default: nil
@@ -289,19 +289,19 @@ type Config struct {
 	// ErrorProduces is the media type of error handler responses. Optional. Default: "text/plain; charset=utf-8", or "application/json" when ErrorSchema is set
 	ErrorProduces string
 
-	// RequestIDHeader is the header the requestid middleware sets, documented on routes it covers. Optional. Default: "X-Request-ID"
+	// RequestIDHeader is the header the requestid middleware sets, documented on routes it covers. Optional. Default: that of the middleware, else "X-Request-ID"
 	RequestIDHeader string
 
-	// CacheHeader is the header the cache middleware sets, documented on routes it covers. Optional. Default: "X-Cache"
+	// CacheHeader is the header the cache middleware sets, documented on routes it covers. Optional. Default: that of the middleware, else "X-Cache"
 	CacheHeader string
 
-	// CSRFHeader is the header the csrf middleware reads its token from, documented on unsafe operations it covers. Optional. Default: "X-Csrf-Token"
+	// CSRFHeader is the header the csrf middleware reads its token from, documented on unsafe operations it covers. Optional. Default: what the middleware reads, else "X-Csrf-Token"
 	CSRFHeader string
 
-	// IdempotencyKeyHeader is the header the idempotency middleware reads its key from, documented on unsafe operations it covers. Optional. Default: "Idempotency-Key"
+	// IdempotencyKeyHeader is the header the idempotency middleware reads its key from, documented on unsafe operations it covers. Optional. Default: that of the middleware, else "Idempotency-Key"
 	IdempotencyKeyHeader string
 
-	// ResponseTimeHeader is the header the responsetime middleware sets, documented on routes it covers. Optional. Default: "X-Response-Time"
+	// ResponseTimeHeader is the header the responsetime middleware sets, documented on routes it covers. Optional. Default: that of the middleware, else "X-Response-Time"
 	ResponseTimeHeader string
 
 	// Tags lists top-level tag definitions (with descriptions) used by operations. Optional. Default: nil
@@ -329,7 +329,7 @@ type Config struct {
 	// not bind. Optional. Default: false
 	DisableValidationResponses bool
 
-	// DisableRateLimitHeaders stops documenting the limiter headers on 2xx responses and Retry-After on the 429 (the 429 stays). Optional. Default: false
+	// DisableRateLimitHeaders stops documenting the limiter headers on 2xx responses and Retry-After on the 429 (the 429 stays), as the DisableHeaders of a limiter does for its routes. Optional. Default: false
 	DisableRateLimitHeaders bool
 
 	// DisableGroupTags stops tagging untagged routes with their group's name. Optional. Default: false

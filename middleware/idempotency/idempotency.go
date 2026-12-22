@@ -19,6 +19,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/bodystream"
 	"github.com/gofiber/fiber/v3/internal/ctxlocal"
 	"github.com/gofiber/fiber/v3/internal/errorreplay"
+	"github.com/gofiber/fiber/v3/internal/handlerinfo"
 	"github.com/gofiber/fiber/v3/internal/sizedstream"
 	"github.com/gofiber/fiber/v3/internal/unsent"
 	"github.com/gofiber/fiber/v3/log"
@@ -201,7 +202,7 @@ func New(config ...Config) fiber.Handler {
 		return false, nil
 	}
 
-	return func(c fiber.Ctx) error {
+	return handlerinfo.Describe(func(c fiber.Ctx) error {
 		// Don't execute middleware if Next returns true
 		if cfg.Next != nil && cfg.Next(c) {
 			return c.Next()
@@ -399,7 +400,7 @@ func New(config ...Config) fiber.Handler {
 		_ = ctxlocal.Set(c, localsKeyWasPutToCache, true)
 
 		return nil
-	}
+	}, &handlerinfo.Info{Header: cfg.KeyHeader, ReplayHeader: cfg.ReplayHeader, RequireKey: cfg.RequireKey})
 }
 
 func acquireHeldKeys() *heldKeys {

@@ -8,6 +8,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/extractors"
+	"github.com/gofiber/fiber/v3/internal/handlerinfo"
 	"github.com/gofiber/fiber/v3/internal/quotedstring"
 	"github.com/gofiber/fiber/v3/internal/redact"
 	"github.com/gofiber/fiber/v3/middleware/logger"
@@ -44,7 +45,7 @@ func New(config ...Config) fiber.Handler {
 	errorStatus := bearerErrorStatus(&cfg, authSchemes)
 
 	// Return middleware handler
-	return func(c fiber.Ctx) error {
+	return handlerinfo.Describe(func(c fiber.Ctx) error {
 		// Filter request to skip middleware
 		if cfg.Next != nil && cfg.Next(c) {
 			return c.Next()
@@ -97,7 +98,7 @@ func New(config ...Config) fiber.Handler {
 		}
 
 		return handlerErr
-	}
+	}, &handlerinfo.Info{Extractor: cfg.Extractor})
 }
 
 // omitsBearerErrors reports whether a refused request made no Bearer attempt: it sent

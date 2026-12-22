@@ -7,6 +7,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/redact"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/handlerinfo"
 	"github.com/gofiber/fiber/v3/internal/headerlookup"
 	originpkg "github.com/gofiber/fiber/v3/internal/origin"
 )
@@ -50,7 +51,7 @@ func NewCrossOriginProtection(config ...CrossOriginConfig) fiber.Handler {
 
 	trusted := parseTrustedOrigins(cfg.TrustedOrigins, redact.Masker(true))
 
-	return func(c fiber.Ctx) error {
+	return handlerinfo.Describe(func(c fiber.Ctx) error {
 		if cfg.Next != nil && cfg.Next(c) {
 			return c.Next()
 		}
@@ -58,7 +59,7 @@ func NewCrossOriginProtection(config ...CrossOriginConfig) fiber.Handler {
 			return cfg.ErrorHandler(c, err)
 		}
 		return c.Next()
-	}
+	}, &handlerinfo.Info{NoToken: true})
 }
 
 // checkCrossOrigin follows the decisions of net/http.CrossOriginProtection.Check.

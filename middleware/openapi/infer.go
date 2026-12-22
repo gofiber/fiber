@@ -299,8 +299,9 @@ type routeFacts struct {
 	tags               []string
 	declared           []RouteParameter
 	bound              []RouteParameterModel // what the route's handlers bind, as Learn learned it
-	chain              middlewareSet
-	authReplaced       middlewareSet // custom authentication middleware whose scheme and 401/403 an explicit Security replaces
+	links              []chainLink           // the recognized middleware in front of the route, outermost first
+	chain              middlewareSet         // the kinds of links that are documented
+	authReplaced       middlewareSet         // custom authentication middleware whose scheme and 401/403 an explicit Security replaces
 	documentsInput     bool
 	parametersDeclared bool
 	badRequest         bool
@@ -349,7 +350,8 @@ func resolveRoute(r *fiber.Route, covering []coveringMiddleware, policy *routePo
 	}
 	applyDefaults(&facts, r, policy)
 	if policy.middlewareInference {
-		facts.chain = middlewareOn(covering, r, policy)
+		facts.links = middlewareOn(covering, r, policy)
+		facts.chain = setOf(facts.links)
 	}
 	if doc.Security != nil {
 		// Explicit security replaces what authentication middleware documents: built-in authentication is dropped

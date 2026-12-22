@@ -11,6 +11,7 @@ import (
 	"sync"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/handlerinfo"
 	"github.com/gofiber/utils/v2"
 )
 
@@ -135,26 +136,26 @@ func (s middlewareSet) has(kind middlewareKind) bool { return s&(1<<kind) != 0 }
 func (s *middlewareSet) add(kind middlewareKind) { *s |= 1 << kind }
 
 // middlewareInFile reports which recognized middleware a source file belongs to, by file because an inlined New names its closure after the caller.
-func middlewareInFile(file string) middlewareSet {
-	var set middlewareSet
+func middlewareInFile(file string) (middlewareKind, bool) {
 	file = filepath.ToSlash(file)
 	for i, prefix := range fiberMiddlewarePrefixes() {
 		if strings.HasPrefix(file, prefix) {
-			set.add(fiberMiddlewareDirs[i].kind)
+			return fiberMiddlewareDirs[i].kind, true
 		}
 	}
 	for i := range contribMiddleware {
 		if strings.Contains(file, contribMiddleware[i].dir) {
-			set.add(contribMiddleware[i].kind)
+			return contribMiddleware[i].kind, true
 		}
 	}
-	return set
+	return 0, false
 }
 
-// handlerMiddleware reports the recognized middleware among handlers: Fiber's own by the file they were compiled
-// from, and the ones of Config.Middleware by the code of their constructor.
-func handlerMiddleware(handlers []fiber.Handler, custom map[codeSite]middlewareKind) middlewareSet {
-	var set middlewareSet
+// handlerMiddleware lists the recognized middleware among handlers, in their order: Fiber's own by the file they were
+// compiled from, with the settings their constructor recorded, and the ones of Config.Middleware by the code of their
+// constructor.
+func handlerMiddleware(handlers []fiber.Handler, custom map[codeSite]middlewareKind) []chainLink {
+	var links []chainLink
 	for _, handler := range handlers {
 		if handler == nil {
 			continue
@@ -165,14 +166,17 @@ func handlerMiddleware(handlers []fiber.Handler, custom map[codeSite]middlewareK
 		}
 		file, line := fn.FileLine(fn.Entry())
 		if kind, ok := custom[codeSite{file: filepath.ToSlash(file), line: line}]; ok {
-			set.add(kind)
+			links = append(links, chainLink{kind: kind})
 			continue
 		}
-		if strings.Contains(fn.Name(), ".New") {
-			set |= middlewareInFile(file)
+		if !strings.Contains(fn.Name(), ".New") {
+			continue
+		}
+		if kind, ok := middlewareInFile(file); ok {
+			links = append(links, chainLink{kind: kind, info: handlerinfo.Of(handler)})
 		}
 	}
-	return set
+	return links
 }
 
 // codeSite is where a function was written. A handler is identified by it rather than by its code pointer,
@@ -196,7 +200,7 @@ type coveringMiddleware struct {
 	prefix  string
 	domain  string
 	learned []bindDoc // the binds Learn learned for the Use route
-	set     middlewareSet
+	links   []chainLink
 }
 
 // covers reports whether the Use route this entry stands for sits in front of the route on the given host.
@@ -377,122 +381,28 @@ func literalSatisfies(constraint, literal string) bool {
 	}
 }
 
-func middlewareOn(covering []coveringMiddleware, route *fiber.Route, policy *routePolicy) middlewareSet {
-	set := handlerMiddleware(route.InnerHandlers(), policy.custom)
+// middlewareOn lists the recognized middleware every request to a route passes, outermost first: that of the Use routes
+// that cover it, then its own. What Config.InferMiddleware leaves out for the route is not in it.
+func middlewareOn(covering []coveringMiddleware, route *fiber.Route, policy *routePolicy) []chainLink {
+	var links []chainLink
 	host, _ := effectiveHost(route.Domains())
 	for i := range covering {
-		cover := &covering[i]
-		if cover.covers(route, host, policy.equal) {
-			set |= cover.set
+		if cover := &covering[i]; len(cover.links) > 0 && cover.covers(route, host, policy.equal) {
+			links = append(links, cover.links...)
 		}
 	}
-	if policy.infer != nil && set != 0 {
-		for kind := range middlewareKind(64) {
-			if !set.has(kind) {
-				continue
-			}
-			if name := policy.middlewareName(kind); name != "" && !policy.infer(route, name) {
-				set &^= 1 << kind
-			}
+	links = append(links, handlerMiddleware(route.InnerHandlers(), policy.custom)...)
+	if policy.infer == nil {
+		return links
+	}
+	var left middlewareSet
+	set := setOf(links)
+	for kind := range middlewareKind(64) {
+		if name := policy.middlewareName(kind); set.has(kind) && name != "" && !policy.infer(route, name) {
+			left.add(kind)
 		}
 	}
-	return set
-}
-
-// securitySchemes collects the schemes recognized middleware asked for.
-type securitySchemes struct {
-	keyLookup *APIKeyLookup // where keyauth reads its key from; nil documents a bearer token
-	custom    map[string]any
-	docs      []MiddlewareDoc
-	bearer    bool
-	basic     bool
-	apiKey    bool
-	jwtOnly   bool
-}
-
-func newSecuritySchemes(cfg *Config) *securitySchemes {
-	return &securitySchemes{jwtOnly: true, keyLookup: cfg.KeyAuthLookup, docs: cfg.Middleware}
-}
-
-// keyAuthIsBearer reports whether the keyauth middleware is documented as a bearer token.
-func (s *securitySchemes) keyAuthIsBearer() bool { return s.keyLookup == nil }
-
-func (s *securitySchemes) requirement(set middlewareSet) map[string][]string {
-	requirement := map[string][]string{}
-	if set.has(kindJWT) || (set.has(kindKeyAuth) && s.keyAuthIsBearer()) {
-		requirement[securitySchemeBearer] = []string{}
-	}
-	if set.has(kindKeyAuth) && !s.keyAuthIsBearer() {
-		requirement[securitySchemeAPIKey] = []string{}
-	}
-	if set.has(kindBasicAuth) {
-		requirement[securitySchemeBasic] = []string{}
-	}
-	for i := range s.docs {
-		if set.has(kindCustom + middlewareKind(i)) {
-			for name, scopes := range s.docs[i].Security {
-				requirement[name] = slices.Clone(scopes)
-			}
-		}
-	}
-	if len(requirement) == 0 {
-		return nil
-	}
-	return requirement
-}
-
-// use records the schemes an operation that made it into the document refers to.
-func (s *securitySchemes) use(set middlewareSet) {
-	if set.has(kindJWT) || (set.has(kindKeyAuth) && s.keyAuthIsBearer()) {
-		s.bearer = true
-		if set.has(kindKeyAuth) && s.keyAuthIsBearer() {
-			s.jwtOnly = false
-		}
-	}
-	if set.has(kindKeyAuth) && !s.keyAuthIsBearer() {
-		s.apiKey = true
-	}
-	if set.has(kindBasicAuth) {
-		s.basic = true
-	}
-	for i := range s.docs {
-		if !set.has(kindCustom + middlewareKind(i)) {
-			continue
-		}
-		for name, scheme := range s.docs[i].SecuritySchemes {
-			if s.custom == nil {
-				s.custom = make(map[string]any)
-			}
-			if _, taken := s.custom[name]; !taken {
-				s.custom[name] = scheme
-			}
-		}
-	}
-}
-
-func (s *securitySchemes) declarations() map[string]any {
-	if s == nil {
-		return nil
-	}
-	schemes := make(map[string]any, 3+len(s.custom))
-	maps.Copy(schemes, s.custom)
-	if s.bearer {
-		bearer := map[string]any{schemaKeyType: "http", "scheme": "bearer"}
-		if s.jwtOnly {
-			bearer["bearerFormat"] = "JWT"
-		}
-		schemes[securitySchemeBearer] = bearer
-	}
-	if s.apiKey {
-		schemes[securitySchemeAPIKey] = map[string]any{schemaKeyType: "apiKey", "in": s.keyLookup.In, keyNameField: s.keyLookup.Name}
-	}
-	if s.basic {
-		schemes[securitySchemeBasic] = map[string]any{schemaKeyType: "http", "scheme": "basic"}
-	}
-	if len(schemes) == 0 {
-		return nil
-	}
-	return schemes
+	return slices.DeleteFunc(links, func(link chainLink) bool { return left.has(link.kind) })
 }
 
 func isSafeMethod(method string) bool {
@@ -561,7 +471,9 @@ func applyErrorSchema(responses map[string]response, declared map[string]RouteRe
 // applyMiddlewareResponses adds the responses and headers recognized middleware writes; declared responses only gain
 // missing headers. For a status, the route's own response wins, then one of Config.Middleware, then the built-in one.
 // The Config.Middleware entries in authReplaced leave out their 401 and 403, which the route's explicit security replaced.
-func applyMiddlewareResponses(responses map[string]response, method string, set, authReplaced middlewareSet, cfg *Config, reg *schemaRegistry) {
+func applyMiddlewareResponses(responses map[string]response, method string, facts *routeFacts, cfg *Config, reg *schemaRegistry) {
+	set, authReplaced := facts.chain, facts.authReplaced
+	reportsWindow := !cfg.DisableRateLimitHeaders && !facts.info(kindLimiter).NoHeaders
 	readsOnly := method == fiber.MethodGet || method == fiber.MethodHead
 	addError := func(status, description string) {
 		if _, ok := responses[status]; !ok {
@@ -605,7 +517,7 @@ func applyMiddlewareResponses(responses map[string]response, method string, set,
 	}
 	if set.has(kindLimiter) {
 		addError("429", "Too Many Requests")
-		if !cfg.DisableRateLimitHeaders {
+		if reportsWindow {
 			resp := responses["429"]
 			addHeader(&resp, fiber.HeaderRetryAfter, headerObject("Seconds until the limit resets", schemaTypeInteger))
 			responses["429"] = resp
@@ -622,6 +534,11 @@ func applyMiddlewareResponses(responses map[string]response, method string, set,
 	if set.has(kindRecover) {
 		addError("500", "Internal Server Error")
 	}
+	idempotent := facts.info(kindIdempotency)
+	replays := set.has(kindIdempotency) && !isSafeMethod(method)
+	if replays && idempotent.RequireKey {
+		addError("400", "Bad Request")
+	}
 	// An early-data request is let through only for a safe method, and answered with 425 Too Early otherwise.
 	if set.has(kindEarlyData) && !isSafeMethod(method) {
 		addError("425", "Too Early")
@@ -629,11 +546,11 @@ func applyMiddlewareResponses(responses map[string]response, method string, set,
 
 	for status, resp := range responses {
 		if set.has(kindRequestID) {
-			addHeader(&resp, cfg.RequestIDHeader, headerObject("The request identifier", schemaTypeString))
+			addHeader(&resp, setting(cfg.RequestIDHeader, ConfigDefault.RequestIDHeader, facts.info(kindRequestID).Header), headerObject("The request identifier", schemaTypeString))
 		}
 		success := len(status) == 3 && status[0] == '2'
 		// The limiter reports its window only on the responses it lets through.
-		if set.has(kindLimiter) && !cfg.DisableRateLimitHeaders && success {
+		if set.has(kindLimiter) && reportsWindow && success {
 			addHeader(&resp, cfg.RateLimitHeaders.Limit, headerObject("Requests allowed per window", schemaTypeInteger))
 			addHeader(&resp, cfg.RateLimitHeaders.Remaining, headerObject("Requests left in the window", schemaTypeInteger))
 			addHeader(&resp, cfg.RateLimitHeaders.Reset, headerObject("Seconds until the window resets", schemaTypeInteger))
@@ -642,10 +559,15 @@ func applyMiddlewareResponses(responses map[string]response, method string, set,
 			addHeader(&resp, fiber.HeaderETag, headerObject("The entity tag of the response", schemaTypeString))
 		}
 		if set.has(kindSession) {
-			addHeader(&resp, sessionResponseHeader(cfg), headerObject("The session ID, set when the session is created or changed", schemaTypeString))
+			for _, header := range sessionHeaders(cfg, facts.info(kindSession)) {
+				addHeader(&resp, header, headerObject("The session ID, set when the session is created or changed", schemaTypeString))
+			}
+		}
+		if replays && idempotent.ReplayHeader != "" && success {
+			addHeader(&resp, idempotent.ReplayHeader, headerObject("Set to true when the response is replayed for a key sent before", schemaTypeString))
 		}
 		if set.has(kindResponseTime) {
-			addHeader(&resp, cfg.ResponseTimeHeader, headerObject("How long the request took to handle", schemaTypeString))
+			addHeader(&resp, setting(cfg.ResponseTimeHeader, ConfigDefault.ResponseTimeHeader, facts.info(kindResponseTime).Header), headerObject("How long the request took to handle", schemaTypeString))
 		}
 		if set.has(kindCORS) {
 			addHeader(&resp, fiber.HeaderAccessControlAllowOrigin, headerObject("The origin the CORS policy allows, set when the request names one", schemaTypeString))
@@ -662,7 +584,7 @@ func applyMiddlewareResponses(responses map[string]response, method string, set,
 		}
 		// The cache reports its status on every response the handler produced, but not on earlier middleware's.
 		if set.has(kindCache) && status != "401" && status != "403" && status != "429" {
-			addHeader(&resp, cfg.CacheHeader, headerObject("Whether the response was served from cache", schemaTypeString))
+			addHeader(&resp, setting(cfg.CacheHeader, ConfigDefault.CacheHeader, facts.info(kindCache).Header), headerObject("Whether the response was served from cache", schemaTypeString))
 		}
 		responses[status] = resp
 	}
@@ -678,36 +600,9 @@ func headerValue(header any) map[string]any {
 	return headerObject(description, schemaTypeString)
 }
 
-// sessionLookup is where the session middleware keeps the session ID: a "session_id" cookie unless configured.
-func sessionLookup(cfg *Config) APIKeyLookup {
-	if cfg.SessionLookup != nil {
-		return *cfg.SessionLookup
-	}
-	return APIKeyLookup{In: locCookie, Name: "session_id"}
-}
-
-// sessionResponseHeader is the response header that carries the session ID: Set-Cookie for a cookie.
-func sessionResponseHeader(cfg *Config) string {
-	if lookup := sessionLookup(cfg); lookup.In == locHeader {
-		return lookup.Name
-	}
-	return fiber.HeaderSetCookie
-}
-
-func sessionParameter(cfg *Config) RouteParameter {
-	lookup := sessionLookup(cfg)
-	return RouteParameter{
-		Name:        lookup.Name,
-		In:          ParamLocation(lookup.In),
-		Description: "The session ID, issued by an earlier response",
-		Schema:      map[string]any{schemaKeyType: schemaTypeString},
-	}
-}
-
 // healthResponses are the responses of a route whose handler is the healthcheck middleware: 200 when the probe
 // passes and 503 when it fails, written in the configured format.
-func healthResponses(cfg *Config) map[string]response {
-	mediaType := cfg.HealthcheckProduces
+func healthResponses(mediaType string) map[string]response {
 	schema := map[string]any{schemaKeyType: schemaTypeString}
 	if !strings.HasPrefix(mediaType, "text/") {
 		schema = map[string]any{
@@ -722,24 +617,5 @@ func healthResponses(cfg *Config) map[string]response {
 	return map[string]response{
 		"200": {Description: "OK", Content: content()},
 		"503": {Description: "Service Unavailable", Content: content()},
-	}
-}
-
-func idempotencyParameter(header string) RouteParameter {
-	return RouteParameter{
-		Name:        header,
-		In:          ParamInHeader,
-		Description: "A key that makes a retried request replay the first response instead of running again",
-		Schema:      map[string]any{schemaKeyType: schemaTypeString},
-	}
-}
-
-func csrfParameter(header string) RouteParameter {
-	return RouteParameter{
-		Name:        header,
-		In:          ParamInHeader,
-		Required:    true,
-		Description: "The CSRF token issued to the client",
-		Schema:      map[string]any{schemaKeyType: schemaTypeString},
 	}
 }
