@@ -860,6 +860,7 @@ func Test_Timeout_OnTimeoutDropsHandlerHeadersOnError(t *testing.T) {
 func Test_Timeout_OnTimeoutDropsHandlerResponseFlagsOnError(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
+	var flushed atomic.Bool
 	app.Get("/", New(func(c fiber.Ctx) error {
 		c.Response().SkipBody = true
 		c.Response().ImmediateHeaderFlush = true
@@ -867,12 +868,13 @@ func Test_Timeout_OnTimeoutDropsHandlerResponseFlagsOnError(t *testing.T) {
 	}, Config{
 		Timeout: time.Second,
 		OnTimeout: func(c fiber.Ctx) error {
-			require.False(t, c.Response().ImmediateHeaderFlush)
+			flushed.Store(c.Response().ImmediateHeaderFlush)
 			return c.Status(fiber.StatusGatewayTimeout).SendString("timed out")
 		},
 	}))
 
 	apptest.ExpectBody(t, app, "/", fiber.StatusGatewayTimeout, "timed out")
+	require.False(t, flushed.Load())
 }
 
 // A close the handler, or the middleware in front, asked for is about the connection, so the OnTimeout response keeps it.
