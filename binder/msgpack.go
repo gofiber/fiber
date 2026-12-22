@@ -88,12 +88,13 @@ func checkMsgPack(body []byte) error {
 		first := body[0]
 		body = body[1:]
 		var data, values uint64 // the bytes of data the value has, and the values in it
+		nests := false          // whether it is an array or a map, which may have no values
 		switch {
 		case first < 0x80 || first >= 0xe0: // fixint
 		case first < 0x90: // fixmap
-			values = 2 * uint64(first&0x0f)
+			nests, values = true, 2*uint64(first&0x0f)
 		case first < 0xa0: // fixarray
-			values = uint64(first & 0x0f)
+			nests, values = true, uint64(first&0x0f)
 		case first < 0xc0: // fixstr
 			data = uint64(first & 0x1f)
 		case first == 0xc1: // never used
@@ -109,7 +110,7 @@ func checkMsgPack(body []byte) error {
 			}
 			body = body[format.length:]
 			data = uint64(format.data)
-			if format.values > 0 {
+			if nests = format.values > 0; nests {
 				values = length * uint64(format.values)
 			} else {
 				data += length
@@ -121,15 +122,15 @@ func checkMsgPack(body []byte) error {
 		body = body[data:]
 
 		lacks--
-		if values > 0 {
+		if nests {
 			if len(outer) == maxMsgPackDepth {
 				return errMsgPackDepth
 			}
 			outer = append(outer, lacks)
 			lacks = values
-			continue
 		}
-		// The value may be the last one of the array or map it is in, and that one the last of the next.
+		// The value may be the last one of the array or map it is in, and that one the last of the next. An array or
+		// a map without values ends right here.
 		for lacks == 0 {
 			if len(outer) == 0 {
 				return nil

@@ -120,6 +120,21 @@ func Test_Msgpack_Binding_HostileBody(t *testing.T) {
 	}
 }
 
+// An array or a map without values is one level like any other.
+func Test_Msgpack_Binding_DepthOfEmptyValues(t *testing.T) {
+	t.Parallel()
+	for name, empty := range map[string]string{
+		"fixarray": "\x90", "array 16": "\xdc\x00\x00", "array 32": "\xdd\x00\x00\x00\x00",
+		"fixmap": "\x80", "map 16": "\xde\x00\x00", "map 32": "\xdf\x00\x00\x00\x00",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			require.True(t, msgPackReachesDecoder(t, strings.Repeat("\x91", 9_999)+empty), "10000 deep")
+			require.False(t, msgPackReachesDecoder(t, strings.Repeat("\x91", 10_000)+empty), "10001 deep")
+		})
+	}
+}
+
 func Benchmark_Msgpack_Binding_Bind(b *testing.B) {
 	b.ReportAllocs()
 
