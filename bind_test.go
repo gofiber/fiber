@@ -2147,6 +2147,85 @@ func Test_Bind_All_Query_Precedence(t *testing.T) {
 	require.Equal(t, 5, d.ID)
 }
 
+// Test_Bind_All_OmittedURIParam pins that All does not count an omitted optional route parameter as set.
+func Test_Bind_All_OmittedURIParam(t *testing.T) {
+	t.Parallel()
+	type Filter struct {
+		ID    *int    `uri:"id" query:"id" json:"id"`
+		Owner *string `uri:"owner" query:"owner" json:"owner"`
+		IDs   []int   `uri:"ids" query:"ids" json:"ids"`
+	}
+
+	tests := []struct {
+		name, method, target, body, expected string
+	}{
+		{name: "query", method: MethodGet, target: "/items?id=5&owner=ann", expected: `{"id":5,"owner":"ann","ids":null}`},
+		{name: "body", method: MethodPost, target: "/items", body: `{"id":5}`, expected: `{"id":5,"owner":null,"ids":null}`},
+		{name: "slice", method: MethodGet, target: "/list?ids=5", expected: `{"id":null,"owner":null,"ids":[5]}`},
+		{name: "no value", method: MethodGet, target: "/items", expected: `{"id":null,"owner":null,"ids":null}`},
+		{name: "param sent", method: MethodGet, target: "/items/7?id=5", expected: `{"id":7,"owner":null,"ids":null}`},
+	}
+
+	app := New()
+	handler := func(c Ctx) error {
+		out := new(Filter)
+		if err := c.Bind().All(out); err != nil {
+			return err
+		}
+		return c.JSON(out)
+	}
+	app.All("/items/:id?", handler)
+	app.All("/list/:ids?", handler)
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			req := httptest.NewRequest(tt.method, tt.target, strings.NewReader(tt.body))
+			if tt.body != "" {
+				req.Header.Set(HeaderContentType, MIMEApplicationJSON)
+			}
+			apptest.ExpectBody(t, app, req, StatusOK, tt.expected)
+		})
+	}
+}
+
+// Test_Bind_All_OmittedURIParam_TagOptions pins an omitted optional route parameter in All with the required and
+// default options of a uri tag, and with a binding_source tag.
+func Test_Bind_All_OmittedURIParam_TagOptions(t *testing.T) {
+	t.Parallel()
+	app := New()
+	app.Get("/required/:id?", func(c Ctx) error {
+		out := new(struct {
+			ID int `uri:"id,required" query:"id"`
+		})
+		require.ErrorContains(t, c.Bind().WithoutAutoHandling().All(out), "id is empty")
+		return nil
+	})
+	app.Get("/default/:id?", func(c Ctx) error {
+		type Base struct {
+			ID int `uri:"ID,default:7" query:"id"`
+		}
+		out := new(struct{ Base })
+		require.NoError(t, c.Bind().All(out))
+		require.Equal(t, 5, out.ID, "a default on a route parameter stays unused")
+		return nil
+	})
+
+	app.Get("/custom/:id?", func(c Ctx) error {
+		out := new(struct {
+			ID *int `binding_source:"uri,query" uri:"id" query:"id"`
+		})
+		require.NoError(t, c.Bind().All(out))
+		require.NotNil(t, out.ID)
+		require.Equal(t, 5, *out.ID)
+		return nil
+	})
+
+	apptest.Expect(t, app, "/required?id=5", StatusOK)
+	apptest.Expect(t, app, "/custom?id=5", StatusOK)
+	apptest.Expect(t, app, "/default?id=5", StatusOK)
+}
+
 func Test_Bind_All_EmbeddedAndNestedStructs(t *testing.T) {
 	t.Parallel()
 	t.Run("embedded struct across sources", func(t *testing.T) {

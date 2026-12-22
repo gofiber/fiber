@@ -1,6 +1,7 @@
 package fiber
 
 import (
+	"cmp"
 	"encoding"
 	"encoding/json"
 	"errors"
@@ -554,6 +555,34 @@ func (b *Bind) URI(out any) error {
 	return b.validateStruct(out)
 }
 
+// sentURI is URI for All: it leaves out the route parameters the request omitted, such as an optional :id?, so
+// that they do not count as set and a later source can fill their fields. One with a default option in its uri tag
+// stays in, empty, so that the default remains unused for a route parameter.
+func (b *Bind) sentURI(out any) error {
+	bind := binder.GetFromThePool[*binder.URIBinding](&binder.URIBinderPool)
+
+	defer releasePooledBinder(&binder.URIBinderPool, bind)
+
+	omitted := func(name string) bool {
+		return b.ctx.Params(name) == "" && !hasURIDefault(reflect.TypeOf(out).Elem(), name)
+	}
+	params := b.ctx.Route().Params
+	if slices.ContainsFunc(params, omitted) {
+		params = slices.DeleteFunc(slices.Clone(params), omitted)
+	}
+
+	return b.returnBindErr(bind.Bind(params, b.ctx.Params, out), BindSourceURI)
+}
+
+// hasURIDefault reports whether a field of the struct type t, or one promoted to it, that binds the route
+// parameter name has a default option in its uri tag.
+func hasURIDefault(t reflect.Type, name string) bool {
+	return slices.ContainsFunc(reflect.VisibleFields(t), func(f reflect.StructField) bool {
+		alias, options, _ := strings.Cut(f.Tag.Get("uri"), ",")
+		return strings.Contains(options, "default:") && strings.EqualFold(cmp.Or(alias, f.Name), name)
+	})
+}
+
 // MsgPack binds the body string into the struct.
 // Returns *BindError on parse failure (manual mode) or *Error with status 400 (auto-handling mode).
 func (b *Bind) MsgPack(out any) error {
@@ -759,7 +788,7 @@ func (b *Bind) All(out any) error {
 		for _, source := range customPrecedence {
 			switch source {
 			case sourceURI:
-				sources = append(sources, b.URI)
+				sources = append(sources, b.sentURI)
 			case sourceBody:
 				hasBody, err := b.hasBodySource()
 				if err != nil {
@@ -778,7 +807,7 @@ func (b *Bind) All(out any) error {
 		}
 	} else {
 		// Precedence: URL Params -> Body -> Query -> Headers -> Cookies
-		sources = append(sources, b.URI)
+		sources = append(sources, b.sentURI)
 
 		hasBody, err := b.hasBodySource()
 		if err != nil {
