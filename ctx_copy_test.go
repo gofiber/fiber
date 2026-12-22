@@ -474,6 +474,37 @@ func Test_CopyCtx_StringLocals(t *testing.T) {
 	require.Equal(t, "under a key of the request", c.Locals("request-a"))
 }
 
+// Test_CopyCtx_DomainParam keeps the domain params of the request after the next one wrote over the memory of its Host
+// header, and checks the host again where the app serves the copy.
+func Test_CopyCtx_DomainParam(t *testing.T) {
+	t.Parallel()
+	app := New()
+	copies := make(chan *CtxCopy, 1)
+	app.Domain(":tenant.example.com").Get("/", func(c Ctx) error {
+		tenant := DomainParam(c, "tenant")
+		if tenant == "alice" {
+			copies <- CopyCtx(c)
+		}
+		return c.SendString(tenant)
+	})
+	fctx := new(fasthttp.RequestCtx)
+	for _, host := range []string{"alice.example.com", "mallo.example.com"} {
+		fctx.ResetUserValues()
+		fctx.Request.Reset()
+		fctx.Request.Header.SetHost(host)
+		app.Handler()(fctx)
+	}
+	k := apptest.Recv(t, copies, time.Second, "the handler made no copy")
+	defer k.Release()
+	c, done := k.Ctx()
+	defer done()
+	require.Equal(t, "alice", DomainParam(c, "tenant"))
+
+	c.Request().URI().SetHost("carol.example.com")
+	app.Handler()(c.RequestCtx())
+	require.Equal(t, "carol", string(c.Response().Body()))
+}
+
 // Test_CopyCtx_DoneTwice pins that a second call of the function Ctx returns gives nothing back: by then the pool
 // may have handed its Ctx to a later call.
 func Test_CopyCtx_DoneTwice(t *testing.T) {

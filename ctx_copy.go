@@ -26,9 +26,9 @@ import (
 // Ctx built of a copy is in no chain of handlers: Ctx.Next is not for it. The
 // Locals are the values the request held, not copies of them, so one a
 // middleware changes or releases as the request ends is seen changed. A string
-// Local is copied, and so is a string key, since one read of the request, as
-// Ctx.Get returns it, points into memory the next request reuses; a string
-// inside another value is not.
+// Local is copied, and so are a string key and the params DomainParam returns,
+// since one read of the request, as Ctx.Get returns it, points into memory the
+// next request reuses; a string inside another value is not.
 //
 // The context of Ctx.Context is the request's too, so it is canceled when that
 // is, as timeout.New does once its handler returned: give work that goes on
@@ -77,8 +77,11 @@ func CopyCtx(c Ctx) *CtxCopy {
 		if s, ok := key.(string); ok {
 			key = strings.Clone(s)
 		}
-		if s, ok := value.(string); ok {
-			value = strings.Clone(s)
+		switch v := value.(type) {
+		case string:
+			value = strings.Clone(v)
+		case *domainParams:
+			value = v.clone()
 		}
 		k.locals = append(k.locals, copiedLocal{key: key, value: value})
 	})

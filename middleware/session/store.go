@@ -864,6 +864,9 @@ func (head *cachedID) Close() error {
 	return nil
 }
 
+// CtxCopyOmits leaves the IDs out of a copy of the request (see fiber.CopyCtx): they go back to the pool as it ends.
+func (*cachedID) CtxCopyOmits() {}
+
 // refusedBy returns the storage key of the record the request named and a store could not
 // read, as the newest entry says that is of s or names id, the session s has found: s
 // itself could not read it, or the store that issued id in its place. It is empty when
@@ -890,9 +893,6 @@ func (head *cachedID) of(s *Store) *cachedID {
 // requestIDs returns the head of the IDs that Store.Get cached on the request, newest
 // first, nil if it cached none.
 func requestIDs(c fiber.Ctx) *cachedID {
-	if fromCopy(c) {
-		return nil
-	}
 	head, ok := c.Locals(cachedIDsContextKey).(*cachedID)
 	if !ok {
 		return nil

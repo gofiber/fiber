@@ -3566,6 +3566,9 @@ func Test_Session_Middleware_CopyCtx(t *testing.T) {
 	require.Nil(t, FromContext(cc))
 	require.Nil(t, FromContext(cc.RequestCtx()))
 	require.Nil(t, store.FromContext(cc))
+	derived, cancel := context.WithCancel(cc)
+	defer cancel()
+	require.Nil(t, FromContext(derived))
 	// The store loads the session the copy's request names, as for a request the middleware did not serve.
 	sess, err := store.Get(cc)
 	require.NoError(t, err)
@@ -3605,4 +3608,10 @@ func Test_Store_Get_CopyCtx(t *testing.T) {
 	require.NoError(t, err)
 	defer sess.Release()
 	require.Nil(t, sess.Get("user"), "the copy names no session, so it gets a new one")
+	sess.Set("user", "carol")
+	require.NoError(t, sess.Save())
+	again, err := store.Get(cc)
+	require.NoError(t, err)
+	defer again.Release()
+	require.Equal(t, "carol", again.Get("user"), "the copy finds the session it saved")
 }

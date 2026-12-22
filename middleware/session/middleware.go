@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/gofiber/fiber/v3"
-	"github.com/gofiber/fiber/v3/internal/ctxcopy"
 	"github.com/gofiber/fiber/v3/internal/ctxlocal"
 	"github.com/gofiber/fiber/v3/internal/filestream"
 	"github.com/gofiber/fiber/v3/internal/personalheader"
@@ -115,6 +114,10 @@ var (
 		},
 	}
 )
+
+// CtxCopyOmits leaves the middleware out of a copy of the request (see fiber.CopyCtx): it serves its request alone, and
+// goes back to the pool as that ends.
+func (*Middleware) CtxCopyOmits() {}
 
 // New initializes session middleware with optional configuration.
 //
@@ -506,9 +509,6 @@ func outlivesHandlers(c fiber.Ctx) bool {
 //
 //	m := session.FromContext(c)
 func FromContext(ctx any) *Middleware {
-	if fromCopy(ctx) {
-		return nil
-	}
 	m, ok := fiber.ValueFromContext[*Middleware](ctx, middlewareContextKey)
 	if !ok || m == nil || m.is(lifeReleased) {
 		return nil
@@ -892,27 +892,11 @@ func (m *Middleware) unlinkFromOuter() {
 // currentMiddleware returns the session middleware the request currently holds, or
 // nil if it holds none.
 func currentMiddleware(c fiber.Ctx) *Middleware {
-	if fromCopy(c) {
-		return nil
-	}
 	m, ok := c.Locals(middlewareContextKey).(*Middleware)
 	if !ok {
 		return nil
 	}
 	return m
-}
-
-// fromCopy reports whether ctx is a Ctx built of a fiber.CtxCopy, or the RequestCtx under it. It holds the Locals of
-// its request past the request's end, and with them the pooled middleware and cached IDs of the next one.
-func fromCopy(ctx any) bool {
-	switch c := ctx.(type) {
-	case fiber.Ctx:
-		return ctxcopy.Is(c.RequestCtx())
-	case *fasthttp.RequestCtx:
-		return ctxcopy.Is(c)
-	default:
-		return false
-	}
 }
 
 // isRequest reports whether ctx is a request itself, a fiber.Ctx or the

@@ -26,6 +26,18 @@ type domainParams struct {
 	values []string
 }
 
+// clone copies the values, which point into the memory of the request, for a CtxCopy.
+func (p *domainParams) clone() *domainParams {
+	if p == nil {
+		return nil
+	}
+	values := make([]string, len(p.values))
+	for i, value := range p.values {
+		values[i] = strings.Clone(value)
+	}
+	return &domainParams{names: p.names, values: values}
+}
+
 // domainCheckResult caches a domain match result for a single request.
 // It stores the matched domain params (if any) alongside the match status
 // to avoid allocating a new domainParams struct for every handler invocation.
@@ -33,6 +45,9 @@ type domainCheckResult struct {
 	params    *domainParams // pre-built params (nil if no params or no match)
 	isMatched bool
 }
+
+// CtxCopyOmits leaves the result out of a copy of the request, for its params point into the request's memory.
+func (*domainCheckResult) CtxCopyOmits() {}
 
 // domainMatcher holds the parsed domain pattern for matching against request hostnames.
 type domainMatcher struct {
