@@ -698,8 +698,10 @@ body when only `form` or `xml` tags bind it (a field tagged
   parameter the request carries always wins, so a body cannot replace the ID in
   the URL. That holds for a zero value such as `0` too, where `All` would take
   the body's, and for fields of different Go names tagged with one parameter,
-  where `c.Bind` fills only the first. A `default:` in the `uri` tag fills the
-  field only when neither the path nor the body does.
+  where `c.Bind` fills only the first. It does not reach an embedded field that a
+  field of the same Go name hides, so the body can still set that one: read the
+  outer field. A `default:` in the `uri` tag fills the field only when neither the
+  path nor the body does.
 - Shared Go names: two embedded structs can each declare a field of the same Go
   name under different tags, such as `query:"page_by"` and `query:"sort_by"`.
   Both are filled.
