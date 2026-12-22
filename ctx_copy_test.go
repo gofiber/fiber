@@ -548,3 +548,28 @@ func Test_CopyCtx_RewrittenTarget(t *testing.T) {
 		})
 	}
 }
+
+// requestLocal is a Local that is of use to its request alone.
+type requestLocal struct{}
+
+func (requestLocal) CtxCopyOmits() {}
+
+// Test_CopyCtx_RequestLocal leaves a Local that is its request's alone out of a copy, and keeps the others.
+func Test_CopyCtx_RequestLocal(t *testing.T) {
+	t.Parallel()
+	k := copyOf(t, New(), func(c Ctx) { c.Locals("pooled", requestLocal{}) })
+	c, done := k.Ctx()
+	defer done()
+	require.Nil(t, c.Locals("pooled"))
+	require.Equal(t, "alice", c.Locals("user"))
+}
+
+// Test_CtxCopy_ReleaseTwice does nothing with a copy that was released, which holds no app: it is in the pool, where
+// putting it again would hand it out twice. The copy here never was, so that no other test can hold it.
+func Test_CtxCopy_ReleaseTwice(t *testing.T) {
+	t.Parallel()
+	k := new(CtxCopy)
+	k.header.SetMethod(MethodPost)
+	k.Release()
+	require.Equal(t, MethodPost, string(k.header.Method()), "the copy was given back")
+}
