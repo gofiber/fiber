@@ -118,6 +118,55 @@ func Test_Hook_OnGroup_Mount(t *testing.T) {
 	v1.Get("/doe", func(c Ctx) error { return c.SendStatus(StatusOK) })
 }
 
+// Test_Hook_MountReportsServedPaths pins that the hooks of a mounted app are handed its routes and groups as the router
+// serves them: the hooks used to put the mount path in front of the folded path the router compares with, which renamed
+// the parameters and doubled or dropped slashes, and left Params and URL without the mount path.
+func Test_Hook_MountReportsServedPaths(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		mount  string
+		prefix string
+		url    string
+	}{
+		{mount: "/api", prefix: "/api/Admin", url: "/api/admin/users/5"},
+		{mount: "/Api/", prefix: "/Api/Admin", url: "/api/admin/users/5"},
+		{mount: "api", prefix: "/api/Admin", url: "/api/admin/users/5"},
+		{mount: "/", prefix: "/Admin", url: "/admin/users/5"},
+		{mount: "", prefix: "/Admin", url: "/admin/users/5"},
+		{mount: "/v1/:Tenant", prefix: "/v1/:Tenant/Admin", url: "/v1/acme/admin/users/5"},
+	} {
+		t.Run("mount "+tc.mount, func(t *testing.T) {
+			t.Parallel()
+			app, sub := New(), New()
+			app.Use(tc.mount, sub)
+
+			var routes []Route
+			onRoute := func(r Route) error { routes = append(routes, r); return nil }
+			sub.Hooks().OnRoute(onRoute)
+			sub.Hooks().OnName(onRoute)
+			var prefixes []string
+			onGroup := func(g Group) error { prefixes = append(prefixes, g.Prefix); return nil }
+			sub.Hooks().OnGroup(onGroup)
+			sub.Hooks().OnGroupName(onGroup)
+
+			sub.Group("Admin").Name("admin.").Get("/Users/:ID/", testSimpleHandler).Name("user")
+			app.startupProcess()
+			served := app.GetRoute("admin.user")
+			require.Equal(t, tc.prefix+"/Users/:ID/", served.Path)
+
+			require.Equal(t, []string{tc.prefix, tc.prefix}, prefixes)
+			require.Len(t, routes, 3, "the GET route, its name and its automatic HEAD route")
+			for _, r := range append(routes, served) {
+				require.Equal(t, served.Path, r.Path)
+				require.Equal(t, served.Params, r.Params)
+				url, err := r.URL(Map{"Tenant": "acme", "ID": 5})
+				require.NoError(t, err)
+				require.Equal(t, tc.url, url)
+			}
+		})
+	}
+}
+
 func Test_Hook_OnGroupName(t *testing.T) {
 	t.Parallel()
 	app := New()
