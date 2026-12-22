@@ -395,6 +395,12 @@ func (s *securitySchemes) givenScheme(c credential) securityScheme {
 	return securityScheme{}
 }
 
+// describes reports whether a scheme of the document is that of a key, which then needs no parameter.
+func (s *securitySchemes) describes(c credential) bool {
+	_, ok := s.keys[c.id()]
+	return ok || s.givenScheme(c).name != ""
+}
+
 // taken reports whether a scheme of the config or of another key has the name.
 func (s *securitySchemes) taken(name string) bool {
 	if _, ok := s.given[name]; ok {

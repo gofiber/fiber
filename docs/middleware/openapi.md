@@ -75,7 +75,8 @@ restart when the route table changes, or when the date passes on which a
 
 To document what your handlers read and answer without describing it, call
 `openapi.Learn(app)` before you register routes. Each route then documents the
-structs it [binds](#documented-from-what-handlers-bind) and every response it
+structs it [binds](#documented-from-what-handlers-bind), the values it
+[reads](#documented-from-what-handlers-read) by their name and every response it
 [answers](#documented-from-what-handlers-answer) with, once requests have
 reached it:
 
@@ -1185,6 +1186,92 @@ The `400` of a failed bind is documented when the route answers it:
 Either way, `Body` fails a body whose media type no binder reads with
 `ErrUnprocessableEntity`, which the default error handler answers with a `422`.
 
+### Documented from what handlers read
+
+A handler that reads a value by its name documents it once
+[`openapi.Learn`](#learned-at-run-time) has seen the read, with the type it is
+parsed into:
+
+```go
+app := fiber.New()
+openapi.Learn(app)
+app.Get("/orders/:id", func(c fiber.Ctx) error {
+    id := fiber.Params[int](c, "id")
+    full := fiber.Query[bool](c, "full")
+    tenant := c.Get("X-Tenant")
+    …
+})
+app.Post("/avatar", func(c fiber.Ctx) error {
+    avatar, err := c.FormFile("avatar")
+    …
+})
+app.Use(openapi.New())
+```
+
+After one request to each, `GET /orders/{id}` documents an integer `id`, an
+optional boolean `full` in the query and an optional `X-Tenant` header, and
+`POST /avatar` a multipart body with a file.
+
+| Read | Documented as |
+|:-----|:--------------|
+| `c.Query`, `fiber.Query[V]` | an optional query parameter |
+| `c.Get`, `fiber.GetReqHeader[V]` | an optional header |
+| `c.Cookies` | an optional cookie |
+| `c.FormValue` | a field of a form body, or an optional query parameter on a method without a body, as it looks in the query first |
+| `c.FormFile` | a file of a `multipart/form-data` body |
+| `fiber.Params[V]` | the type of a path parameter that the route does not constrain, as in `:id<int>` |
+
+A value read as text and parsed by hand is a string, so prefer
+`fiber.Query[int](c, "page")` to `strconv.Atoi(c.Query("page"))`. A default you
+pass is not published. A form value or a file joins the form that the same route
+binds.
+
+What a handler reads never replaces what is documented already: the parameters
+of the route, its binds, `Defaults` and [recognized
+middleware](#recognized-middleware), and the header, parameter or cookie of a
+security scheme. A route with a declared body keeps it, and a strict typed route
+leaves out the query parameters its request type does not have, as it refuses
+them.
+
+Not learned:
+
+- what a handler reads after `c.Next()` returned, and what the app's
+  `ErrorHandler` reads;
+- what Fiber's own middleware reads, such as the logger. Those that run a handler
+  of yours in their own (`timeout`, `skip`, `sse`, `adaptor`) do not count as
+  its reader;
+- the header extractors of the [`extractors`](../guide/extractors.md) package, and
+  the methods that return every value, such as `c.Queries()`;
+- the form values a `Use` handler reads, such as a method override, as they would
+  give a form to every route behind it;
+- headers that clients and proxies send on their own: `Accept`, `Authorization`,
+  `Baggage`, `Cache-Control`, `Connection`, `Cookie`, `Date`, `DNT`, `Early-Data`,
+  `Expect`, `Forwarded`, `From`, `Host`, `Keep-Alive`, `Last-Event-ID`,
+  `Max-Forwards`, `Origin`, `Pragma`, `Priority`, `Range`, `Referer`, `Save-Data`,
+  `TE`, `Traceparent`, `Tracestate`, `Trailer`, `Transfer-Encoding`,
+  `True-Client-IP`, `Upgrade`, `Upgrade-Insecure-Requests`, `User-Agent`, `Via`,
+  `X-Real-IP`, `X-Request-ID` and `X-Requested-With`, and those that start with
+  `Accept-`, `Access-Control-`, `CF-`, `Content-`, `If-`, `Proxy-`, `Sec-`,
+  `X-Amzn-`, `X-B3-` or `X-Forwarded-`;
+- a name that does not look like one, by the rules for the [key names of a
+  map](#documented-from-what-handlers-answer), and more than 64 names of a route:
+  a handler can take a name from the request. Names with brackets, such as
+  `filter[status]` and `ids[]`, count as names in the query and in a form.
+
+:::caution The names are published
+Learning publishes the name of every other value that your handlers and
+middleware read, internal ones included, such as a header that turns on debugging.
+Return `false` from `InferParameter` to keep one out:
+
+```go
+openapi.Config{InferParameter: func(r *fiber.Route, in openapi.ParamLocation, name string) bool {
+    return name != "X-Debug"
+}}
+```
+
+`in` is `query`, `header` or `cookie`, or `form` for a field of a form.
+:::
+
 ### Documented from what handlers answer
 
 Every response documents itself once [`openapi.Learn`](#learned-at-run-time) has
@@ -1302,12 +1389,13 @@ A `500` is learned like any other status, also when it comes from a bug.
 ### Learned at run time
 
 `openapi.Learn(app)` registers an [`OnBind`](../api/hooks.md#onbind), an
-[`OnEncode`](../api/hooks.md#onencode) and an
-[`OnResponse`](../api/hooks.md#onresponse) hook on the app; a second call does
+[`OnRead`](../api/hooks.md#onread), an [`OnEncode`](../api/hooks.md#onencode) and
+an [`OnResponse`](../api/hooks.md#onresponse) hook on the app; a second call does
 nothing. The first time a route binds a struct from a source, with a media type
 and an auto handling setting, the bind is stored for the route, and so is each
-answer that shows something its earlier ones did not. Both are stored by route
-(method, path pattern and host patterns), never by the request's URL, and a
+name it reads and each answer that shows something its earlier ones did not. All
+are stored by route (method, path pattern and host patterns), never by the
+request's URL, and a
 route removed or registered again while the app runs leaves its entries in the
 store. A route registered again documents nothing it learned before until
 requests reach it again. The store therefore grows with every route ever
@@ -1319,26 +1407,15 @@ under their full paths: its handlers run with the root app's context, which is
 why `Learn` goes on the root app and not on the mounted one.
 
 A route is learned per method, as each method of a route is a route of its own.
-The binds of a `Use` handler cover the routes its prefix covers only for the
-methods it has run for: a middleware that has seen only `POST` requests
-documents its binds on the `POST` routes it covers, and on the `GET` routes once
-a `GET` request has passed through it.
-
-A bind is stored for the route the router matched last, the one `c.Route()`
-returns, which is not always the route of the handler that binds. A `Use`
-handler that binds after `c.Next()` returns stores its bind under the route
-`c.Next()` reached. An error handler that binds for a request no endpoint
-matched stores its bind under the last `Use` route the request passed, whose
-binds then cover every route under its prefix, for as long as the process runs.
-This is a known limitation: a single unmatched request through such an error
-handler, a `404` say, is enough to document its struct on all those routes.
-Register `openapi.New()` after the routes, as above, so that such binds land on
-its own route, which covers nothing, or keep binds out of the error handler.
-Only a bind on a context with no route at all is skipped: that of a request that
-matched no route, not even a `Use` route, or that failed before it was routed.
+The binds and reads of a `Use` handler cover the routes its prefix covers only for
+the methods it has run for: a middleware that has seen only `POST` requests
+documents them on the `POST` routes it covers, and on the `GET` routes once a
+`GET` request has passed through it.
 
 Of the binds, these are not learned:
 
+- the binds a handler makes after `c.Next()` returned, and those of the app's
+  `ErrorHandler`: the route `c.Route()` names then is not that of the handler;
 - the binds of a typed route's own handlers, those given with `WithMiddleware`
   included, as the route documents its request type already (the binds of a
   `Use` handler in front of one are learned);
@@ -1349,13 +1426,14 @@ Of the binds, these are not learned:
 - `Custom` and `RespHeader`, which `OnBind` does not report, and the binds a
   custom binder makes with the context while `Body` runs it: the `Body` bind is
   learned instead;
-- binds on a context with no route, as above.
+- binds on a context with no route: that of a request that matched no route, not
+  even a `Use` route, or that failed before it was routed.
 
 The document fills in only as requests arrive, can differ between instances,
 and starts empty again when the process restarts. A bind costs a lookup of a few
-tens of nanoseconds, and an answer about 200, or 500 with a small `fiber.Map`,
-which is compared key by key. Neither a Go type nor a `fiber.Map` allocates once
-the route has learned it.
+tens of nanoseconds, a read 50 to 100, and an answer about 300, or 600 with a
+small `fiber.Map`, which is compared key by key. None of them allocates once the
+route has learned it.
 What must be documented from startup, declare on the route with `Params`,
 `Accepts` and `Returns`, or use a [typed route](#typed-routes).
 `openapi.Generate` leaves out what was learned, so what it returns does not
@@ -1921,6 +1999,7 @@ on a prefix that covers its path, documents itself:
 | ResponseTimeHeader | `string` | Header the `responsetime` middleware sets. | the middleware's own, else `"X-Response-Time"` |
 | KeyAuthLookup | `*APIKeyLookup` | Where `keyauth` reads its key: `In` is `header`, `query` or `cookie`. | `nil` (where the middleware reads it) |
 | InferMiddleware | `func(*fiber.Route, string) bool` | Returns `false` to leave a recognized middleware off a route. | `nil` |
+| InferParameter | `func(*fiber.Route, ParamLocation, string) bool` | Returns `false` to leave out a parameter, or a field of a form, that a handler was seen to [read](#documented-from-what-handlers-read). | `nil` |
 | Middleware | `[]MiddlewareDoc` | Describes middleware of your own. | `nil` |
 | Filter | `func(*fiber.Route) bool` | Keeps a route when it returns `true`. | `nil` |
 | Transform | `func(map[string]any) error` | Edits the finished document. | `nil` |

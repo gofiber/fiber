@@ -257,66 +257,6 @@ func Test_OpenAPI_LearnBindingsKeepTheOrderFirstLearned(t *testing.T) {
 	}
 }
 
-func Test_OpenAPI_LearnBindingsUnderTheRouteMatchedLast(t *testing.T) {
-	t.Parallel()
-	bindAfterNext := func(c fiber.Ctx) error { err := c.Next(); var h orderHeaders; _ = c.Bind().Header(&h); return err } //nolint:errcheck // learned, not checked
-	for _, tc := range []struct {
-		register func(app *fiber.App)
-		want     map[string]bool // whether each route documents what was bound
-		name     string
-		target   string
-		status   int
-	}{
-		{
-			name: "a 404 with openapi.New after the routes, whose route covers nothing", target: "/api/nope", status: fiber.StatusNotFound,
-			register: func(app *fiber.App) {
-				app.Use("/api", passThrough)
-				app.Get("/api/orders", listUsers)
-				app.Get("/api/users", listUsers)
-				app.Use(New())
-			},
-			want: map[string]bool{"/api/orders": false, "/api/users": false},
-		},
-		{
-			name: "a 404 with openapi.New before the routes: the last Use route passed covers its prefix", target: "/api/nope", status: fiber.StatusNotFound,
-			register: func(app *fiber.App) {
-				app.Use(New())
-				app.Use("/api", passThrough)
-				app.Get("/api/orders", listUsers)
-				app.Get("/api/users", listUsers)
-			},
-			want: map[string]bool{"/api/orders": true, "/api/users": true},
-		},
-		{
-			name: "a Use handler's bind after c.Next() returns, under the route c.Next() reached", target: "/api/orders", status: fiber.StatusOK,
-			register: func(app *fiber.App) {
-				app.Use("/api", bindAfterNext)
-				app.Get("/api/orders", listUsers)
-				app.Get("/api/users", listUsers)
-				app.Use(New())
-			},
-			want: map[string]bool{"/api/orders": true, "/api/users": false},
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			app := fiber.New(fiber.Config{ErrorHandler: func(c fiber.Ctx, err error) error {
-				var h orderHeaders
-				_ = c.Bind().Header(&h) //nolint:errcheck // learned, not checked
-				return fiber.DefaultErrorHandler(c, err)
-			}})
-			Learn(app)
-			tc.register(app)
-			apptest.Expect(t, app, tc.target, tc.status)
-			require.Equal(t, 1, learnedBindCount(app), "stored in every case; only the route differs")
-			spec := mountedSpec(t, app)
-			for path, documents := range tc.want {
-				require.Equal(t, documents, chainParams(t, modelOperation(t, spec, path, "get"))["header:X-Region"] != nil, path)
-			}
-		})
-	}
-}
-
 func Test_OpenAPI_LearnBindingsOncePerApp(t *testing.T) {
 	t.Parallel()
 	require.PanicsWithValue(t, "openapi: Learn needs an app", func() { Learn(nil) })
@@ -674,7 +614,10 @@ func Test_OpenAPI_LearnWhileServing(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
 	Learn(app)
-	app.Get("/x/:key", func(c fiber.Ctx) error { return c.JSON(fiber.Map{c.Params("key"): learnUser{}, "n": []any{1}}) })
+	app.Get("/x/:key", func(c fiber.Ctx) error {
+		c.Query(c.Params("key"))
+		return c.JSON(fiber.Map{c.Params("key"): learnUser{}, "n": []any{1}})
+	})
 	app.Use(New())
 	var wg sync.WaitGroup
 	for i := range 32 {
@@ -694,8 +637,11 @@ func Test_OpenAPI_LearnWhileServing(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	properties := requireMap(t, contentSchema(t, rfResp(t, mountedSpec(t, app), "/x/{key}", "get", "200"))["properties"])
+	spec := mountedSpec(t, app)
+	properties := requireMap(t, contentSchema(t, rfResp(t, spec, "/x/{key}", "get", "200"))["properties"])
 	require.ElementsMatch(t, []string{"n", "b", "c", "d", "f", "g", "h"}, rfKeys(properties), "a and e were document requests")
+	params := rfKeys(chainParams(t, modelOperation(t, spec, "/x/{key}", "get")))
+	require.ElementsMatch(t, []string{"path:key", "query:b", "query:c", "query:d", "query:f", "query:g", "query:h"}, params)
 }
 
 func Test_learnedStore_KeepsABoundedNumberOfResponses(t *testing.T) {

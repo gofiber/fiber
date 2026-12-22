@@ -11,8 +11,8 @@ import (
 	"github.com/gofiber/fiber/v3"
 )
 
-// Learn learns, from now on, the structs each route of app binds and what it answers, for the documents the middleware
-// serves for app. Call it during setup, on the root app; a second call does nothing.
+// Learn learns, from now on, what each route of app binds, reads and answers, for the documents the middleware serves
+// for app. Call it during setup, on the root app; a second call does nothing.
 //
 // The first time a route binds a struct from a source, with a media type and an auto handling setting, the bind is
 // stored for the route, under its method, path pattern and host patterns rather than the URL of the request. The route
@@ -21,29 +21,30 @@ import (
 // handling documents the 400 it answers. Every struct a route binds is published, internal fields included: tag a field
 // openapi:"-" to keep it out.
 //
+// A value that a handler reads by its name, as with c.Query or fiber.Query, is documented as an optional parameter of
+// the type it is parsed into, or as a field or a file of a form, where nothing else documents it. The headers that
+// clients send on their own are left out, and so is a name that looks like data. The names of the others are published:
+// Config.InferParameter keeps one out.
+//
 // Every response is learned as it is sent, once it is complete: its status, its media type, whether it had a Location
 // header, and the value that JSON, XML, CBOR or MsgPack encoded for it. It is documented on the route the request was
 // for, whoever answered: its handlers, the app's error handler, or a Use handler that refused the request; not what a
-// Use handler in front of the route answers with success, such as a file or a cached copy. A value of a
-// Go type is documented as Returns documents it. Data without one, such as a fiber.Map or a field of type any, is
-// documented by the keys and types it held, never by its values, and a body that was not encoded as text or as bytes,
-// by its media type. A map with a key that does not look like a field name is a plain object, and what is kept of a
-// route is bounded, so a client cannot grow the document. What the route declares wins, then what the config documents
-// for it, and what they leave open, such as the body of a Response with a description only, is filled in.
+// Use handler in front of the route answers with success, such as a file or a cached copy. A value of a Go type is
+// documented as Returns documents it. Data without one, such as a fiber.Map or a field of type any, is documented by the
+// keys and types it held, never by its values, and a body that was not encoded as text or as bytes, by its media type. A
+// map with a key that does not look like a field name is a plain object. What the route declares wins, then what the
+// config documents for it, and what they leave open, such as the body of a Response with a description only, is filled
+// in.
 //
-// The served document is built again on its next request, without moving App.RoutesRevision. A later bind of the same
-// struct, or answer of the same type, is a lookup that allocates nothing.
+// The served document is built again on its next request, without moving App.RoutesRevision. What a route has shown
+// before is a lookup that allocates nothing, and what is kept of a route is bounded, so a client cannot grow the
+// document.
 //
-// The route of a bind is the one the router matched last, which c.Route() returns. A Use handler that binds after
-// c.Next() returns stores its bind under the route c.Next() reached. An error handler that binds for a request no
-// endpoint matched stores its bind under the last Use route the request passed, whose binds then cover its prefix:
-// register the middleware after the routes, so that such binds land on its own route, which covers nothing, or keep
-// binds out of the error handler.
-//
-// Not stored are binds on a context with no route, binds into anything but a struct and those of a typed route's own
-// handlers, which document their request already; the answers to a request no endpoint matched, those a timeout gave up
-// on and dropped or hijacked connections; and anything of an automatic HEAD route, which is not documented. [Generate]
-// leaves out what was learned.
+// Not stored are what a handler binds or reads after c.Next() has returned, and what the app's error handler does, as
+// the route c.Route() names then is not theirs; binds on a context with no route, binds into anything but a struct and
+// those of a typed route's own handlers, which document their request already; what Fiber's own middleware reads; the
+// answers to a request no endpoint matched, those a timeout gave up on and dropped or hijacked connections; and anything
+// of an automatic HEAD route, which is not documented. [Generate] leaves out what was learned.
 func Learn(app *fiber.App) {
 	if app == nil {
 		panic("openapi: Learn needs an app")
@@ -65,6 +66,7 @@ func Learn(app *fiber.App) {
 	store := &learnedStore{}
 	learnedStores.byApp[key] = weak.Make(store)
 	app.Hooks().OnBind(func(c fiber.Ctx, data fiber.BindData) { store.learn(c.Route(), data) })
+	app.Hooks().OnRead(store.learnRead)
 	app.Hooks().OnEncode(store.noteAnswer)
 	app.Hooks().OnResponse(store.learnAnswer)
 }
@@ -130,6 +132,7 @@ func learnedFor(learned map[learnedKey]learnedDocs, r *fiber.Route) learnedDocs 
 type learnedDocs struct {
 	binds     []bindDoc         // in the order they were first made
 	responses []learnedResponse // in the order their status and media type were first sent
+	reads     []learnedRead     // in the order they were first made
 }
 
 // learnedStore is what Learn learned for one app: what is stored is bounded by the app's routes, the types they bind
@@ -145,9 +148,12 @@ type learnedStore struct {
 type learnedRoute struct {
 	binds     atomic.Pointer[[]bindDoc]         // replaced under the store's mutex, never changed in place
 	responses atomic.Pointer[[]learnedResponse] // likewise
+	reads     atomic.Pointer[[]learnedRead]     // likewise
 	// route is the route the binds were made on, whose key snapshot reads: a registration of its method, path and
 	// hosts that merges into it later moves its handlers to another array.
 	route *fiber.Route
+	// settled tells which handlers of the route are Fiber's own middleware, whose reads are not learned.
+	settled []bool
 	// typed is set for a typed route, whose binds fill the views of the request it documents itself, so they are not
 	// stored; undocumented for an automatic HEAD route, for which nothing is.
 	typed        bool
@@ -165,8 +171,12 @@ type learnedBind struct {
 	autoHandling bool
 }
 
-// learn stores a bind of route the first time the route makes it.
+// learn stores a bind of route the first time the route makes it. After c.Next() has returned, or in the app's error
+// handler, the route is not that of the handler that binds.
 func (s *learnedStore) learn(route *fiber.Route, data fiber.BindData) {
+	if data.AfterNext {
+		return
+	}
 	t := reflect.TypeOf(data.Out)
 	if t == nil || t.Kind() != reflect.Pointer {
 		return
@@ -196,7 +206,7 @@ func (s *learnedStore) route(route *fiber.Route) *learnedRoute {
 	}
 	op := OperationOf(route)
 	// An automatic HEAD route is a copy of its GET route without its documentation, so it is not known as typed.
-	entry := &learnedRoute{route: route, typed: op != nil && op.handlerName != "", undocumented: route.IsAutoHead()}
+	entry := &learnedRoute{route: route, settled: settledHandlers(route), typed: op != nil && op.handlerName != "", undocumented: route.IsAutoHead()}
 	if v, loaded := s.routes.LoadOrStore(route, entry); loaded {
 		if first, ok := v.(*learnedRoute); ok {
 			return first // a concurrent request saw the route first
@@ -267,6 +277,7 @@ func (s *learnedStore) snapshot() map[learnedKey]learnedDocs {
 		docs := learned[key]
 		docs.binds = append(docs.binds, loaded(&entry.binds)...)
 		docs.responses = append(docs.responses, loaded(&entry.responses)...)
+		docs.reads = append(docs.reads, loaded(&entry.reads)...)
 		learned[key] = docs
 	}
 	return learned

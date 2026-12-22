@@ -371,6 +371,6 @@ func unencodedSchema(mediaType string) map[string]any {
 	case strings.HasPrefix(utilsstrings.ToLower(mediaType), "text/"):
 		return map[string]any{schemaKeyType: schemaTypeString}
 	default:
-		return map[string]any{schemaKeyType: schemaTypeString, schemaKeyFormat: "binary"}
+		return map[string]any{schemaKeyType: schemaTypeString, schemaKeyFormat: schemaFormatBinary}
 	}
 }

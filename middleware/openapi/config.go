@@ -181,6 +181,11 @@ type Config struct {
 	// Optional. Default: nil, which documents every recognized middleware
 	InferMiddleware func(route *fiber.Route, name string) bool
 
+	// InferParameter returns false to leave a parameter out of a route that Learn saw a handler read by its name, such
+	// as a header for debugging. in is ParamInQuery, ParamInHeader or ParamInCookie, or "form" for a field of a form.
+	// Optional. Default: nil, which documents every name that is learned
+	InferParameter func(route *fiber.Route, in ParamLocation, name string) bool
+
 	// KeyAuthLookup documents every keyauth middleware as an apiKey scheme read from here, instead of from where its
 	// extractor reads it. Optional. Default: nil, which documents each as it is configured
 	KeyAuthLookup *APIKeyLookup

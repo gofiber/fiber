@@ -205,7 +205,8 @@ func siteOf(handler fiber.Handler) codeSite {
 type coveringMiddleware struct {
 	prefix  string
 	domain  string
-	learned []bindDoc // the binds Learn learned for the Use route
+	learned []bindDoc     // the binds Learn learned for the Use route
+	reads   []learnedRead // what Learn learned that it reads by name
 	links   []chainLink
 }
 

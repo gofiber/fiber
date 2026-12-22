@@ -47,6 +47,7 @@ const (
 	schemaTypeArray     = "array"
 	schemaKeyFormat     = "format"
 	schemaTypeString    = "string"
+	schemaFormatBinary  = "binary"
 	schemaTypeObject    = "object"
 	schemaTypeBoolean   = "boolean"
 	schemaTypeInteger   = "integer"
@@ -532,8 +533,8 @@ func (b *specBuilder) addRoutes(routes []fiber.Route) {
 			if b.policy.middlewareInference {
 				links = handlerMiddleware(r.InnerHandlers(), b.policy.custom)
 			}
-			if learned := learnedFor(b.policy.learned, r).binds; len(links) > 0 || len(learned) > 0 {
-				covering = append(covering, coveringMiddleware{prefix: r.Path, domain: host, links: links, learned: learned})
+			if learned := learnedFor(b.policy.learned, r); len(links) > 0 || len(learned.binds) > 0 || len(learned.reads) > 0 {
+				covering = append(covering, coveringMiddleware{prefix: r.Path, domain: host, links: links, learned: learned.binds, reads: learned.reads})
 			}
 			continue
 		}
@@ -640,6 +641,16 @@ func (b *specBuilder) addVariant(r *fiber.Route, facts *routeFacts, variant *pat
 	b.paths[variant.Path][methodLower] = b.buildOperation(r, facts, variant)
 }
 
+// rawParamName returns the name that the pattern of a route has for a path parameter of the document.
+func rawParamName(variant *pathVariant, name string) string {
+	for raw, published := range variant.PathParamAliases {
+		if published == name {
+			return raw
+		}
+	}
+	return name
+}
+
 // addHost lists the host of a route that lost its path and method to an earlier registration on the
 // operation that won. An operation for every host already covers it, and one for an any-host route that
 // follows becomes one for every host.
@@ -674,12 +685,19 @@ func (b *specBuilder) buildOperation(r *fiber.Route, facts *routeFacts, variant 
 			Required: true,
 			Schema:   pathParamSchema(variant.ParamConstraints[p]),
 		}
+		if variant.ParamConstraints[p] == "" {
+			if schema := b.readPathSchema(facts, p, rawParamName(variant, p)); schema != nil {
+				param.Schema = schema
+			}
+		}
 		params = append(params, param)
 		paramIndex[parameterKey{param.In, param.Name}] = len(params) - 1
 	}
 	// What Config.Defaults supplies comes first, so a declared parameter of the same name and location replaces it.
 	declared := append(slices.Clone(facts.defaultParams), facts.declared...)
-	extras := remapRouteParameters(append(declared, doc.Parameters...), variant.PathParamAliases, variant.ParamNames)
+	declared = append(declared, doc.Parameters...)
+	declared = append(declared, b.readParameters(r, facts, declared)...)
+	extras := remapRouteParameters(declared, variant.PathParamAliases, variant.ParamNames)
 	extras = settleCookieStyle(extras, b.dialect)
 	if b.dialect.hasQuerystringLocation() {
 		extras = dropQueryAlongsideQuerystring(extras)
@@ -791,7 +809,7 @@ func (b *specBuilder) buildOperation(r *fiber.Route, facts *routeFacts, variant 
 	var reqBody *requestBody
 	if r.Method != fiber.MethodTrace && (cfg.DocumentGetBodies || (r.Method != fiber.MethodGet && r.Method != fiber.MethodHead)) {
 		b.reg.request, b.reg.strict, b.reg.typedBody = true, doc.strictBody, doc.typedBody
-		reqBody = buildRequestBody(doc.RequestBody, facts.bodyType, b.reg)
+		reqBody = buildRequestBody(b.readBody(r, facts), facts.bodyType, b.reg)
 		b.reg.request, b.reg.strict, b.reg.typedBody = false, false, nil
 		if reqBody == nil && facts.ownConsumes != "" {
 			reqBody = &requestBody{Content: map[string]map[string]any{facts.ownConsumes: {}}}

@@ -148,7 +148,7 @@ func typeSchema(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRegist
 	}
 
 	if t == fileHeaderType {
-		return map[string]any{schemaKeyType: schemaTypeString, schemaKeyFormat: "binary"}
+		return map[string]any{schemaKeyType: schemaTypeString, schemaKeyFormat: schemaFormatBinary}
 	}
 
 	if t == jsonNumberType {

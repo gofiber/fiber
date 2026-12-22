@@ -327,10 +327,12 @@ type routeFacts struct {
 	tags               []string
 	declared           []RouteParameter
 	bound              []RouteParameterModel // what the route's handlers bind, as Learn learned it
+	reads              []learnedRead         // what its handlers, and those in front of it, read by name, likewise
 	links              []chainLink           // the recognized middleware in front of the route, outermost first
 	chain              middlewareSet         // the kinds of links that are documented
 	authReplaced       middlewareSet         // custom authentication middleware whose scheme and 401/403 an explicit Security replaces
 	documentsInput     bool
+	bodyOpen           bool // the route declares no body, so what its handlers read from a form is documented
 	parametersDeclared bool
 	badRequest         bool
 	boundBadRequest    bool // a handler binds with auto handling, which answers 400 to a request that does not bind
@@ -347,11 +349,14 @@ func resolveRoute(r *fiber.Route, covering []coveringMiddleware, policy *routePo
 	// handler closest to the route wins, as a later parameter replaces an earlier one.
 	learned := learnedFor(policy.learned, r)
 	bound, body, boundBadRequest := bindParts(r.Method, append(coveringBinds(covering, r, policy.equal), learned.binds...))
-	if doc.RequestBody == nil {
+	bodyOpen := doc.RequestBody == nil
+	if bodyOpen {
 		doc.RequestBody = body // the body the route declares wins
 	}
 	facts := routeFacts{
 		doc:             doc,
+		bodyOpen:        bodyOpen,
+		reads:           addedReads(coveringReads(covering, r, policy.equal), learned.reads),
 		summary:         doc.Summary,
 		tags:            doc.Tags,
 		respType:        doc.Produces,
