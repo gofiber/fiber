@@ -35,6 +35,7 @@ func populatedResponse() response {
 	return response{
 		Headers:     map[string][]string{"Content-Type": {"application/json"}, "X-Multi": {"a", "b", "c"}},
 		Body:        []byte("hello world"),
+		Replaced:    []string{"X-Multi", "X-Deleted"},
 		Fingerprint: bytes.Repeat([]byte{0xab}, 32),
 		StatusCode:  200,
 	}
@@ -57,6 +58,7 @@ func Test_response_MarshalUnmarshal_Populated(t *testing.T) {
 	require.Empty(t, left)
 	require.Equal(t, v.Headers, out.Headers)
 	require.Equal(t, v.Body, out.Body)
+	require.Equal(t, v.Replaced, out.Replaced)
 	require.Equal(t, v.Fingerprint, out.Fingerprint)
 	require.Equal(t, v.StatusCode, out.StatusCode)
 }
@@ -77,6 +79,7 @@ func Test_response_EncodeDecode_Populated(t *testing.T) {
 
 	require.Equal(t, v.Headers, out.Headers)
 	require.Equal(t, v.Body, out.Body)
+	require.Equal(t, v.Replaced, out.Replaced)
 	require.Equal(t, v.Fingerprint, out.Fingerprint)
 	require.Equal(t, v.StatusCode, out.StatusCode)
 }
@@ -129,7 +132,7 @@ func Test_response_Decode_Truncated(t *testing.T) {
 }
 
 // Test_response_Decode_LimitExceeded covers the ErrLimitExceeded branches for
-// both the outer headers map and the per-header value array.
+// the outer headers map, the per-header value array and the replaced names.
 func Test_response_Decode_LimitExceeded(t *testing.T) {
 	t.Parallel()
 	// Outer headers map header exceeds the 1024 limit.
@@ -146,7 +149,13 @@ func Test_response_Decode_LimitExceeded(t *testing.T) {
 	bigArr = msgp.AppendString(bigArr, "key")
 	bigArr = msgp.AppendArrayHeader(bigArr, 1025)
 
-	for name, raw := range map[string][]byte{"headers map": bigMap, "value array": bigArr} {
+	// Replaced headers array exceeds the 1024 limit.
+	var bigNames []byte
+	bigNames = msgp.AppendMapHeader(bigNames, 1)
+	bigNames = msgp.AppendString(bigNames, "rp")
+	bigNames = msgp.AppendArrayHeader(bigNames, 1025)
+
+	for name, raw := range map[string][]byte{"headers map": bigMap, "value array": bigArr, "replaced names": bigNames} {
 		var out response
 		_, err := out.UnmarshalMsg(raw)
 		require.ErrorIs(t, err, msgp.ErrLimitExceeded, name)

@@ -10,6 +10,10 @@ type response struct {
 	Headers map[string][]string `msg:"hs,limit=1024"` // HTTP header count norms are well below this.
 
 	Body []byte `msg:"b"` // Idempotency bodies are bounded by storage policy, not msgp limits.
+	// Replaced names the headers of which the handler replaced or deleted a line earlier middleware had set. Headers
+	// holds every line such a header was sent with, and a replay sends those alone. It is empty in a response an earlier
+	// version stored.
+	Replaced []string `msg:"rp,omitempty,limit=1024"` // Left out when empty.
 	// Fingerprint is the SHA-256 digest of the request the response answers, when Config.Fingerprint is
 	// set, and empty otherwise.
 	Fingerprint []byte `msg:"fp,omitempty,zerocopy"` // Left out when empty; compared within the request only, so it may share the stored bytes.

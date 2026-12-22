@@ -103,6 +103,35 @@ func Test_New_ReplayDownstreamHeaders(t *testing.T) {
 			},
 			downstream: func(c fiber.Ctx) error { c.Response().Header.Add("X-Tag", "same"); return c.Next() },
 		},
+		{
+			name: "upstream line replaced", header: fiber.HeaderXFrameOptions, want: []string{"DENY"},
+			upstream:   func(c fiber.Ctx) error { c.Set(fiber.HeaderXFrameOptions, "SAMEORIGIN"); return c.Next() },
+			downstream: func(c fiber.Ctx) error { c.Set(fiber.HeaderXFrameOptions, "DENY"); return c.Next() },
+		},
+		{
+			name: "upstream line deleted", header: fiber.HeaderXFrameOptions, want: nil,
+			upstream:   func(c fiber.Ctx) error { c.Set(fiber.HeaderXFrameOptions, "SAMEORIGIN"); return c.Next() },
+			downstream: func(c fiber.Ctx) error { c.Response().Header.Del(fiber.HeaderXFrameOptions); return c.Next() },
+		},
+		{
+			name: "one of two upstream lines replaced", header: "X-Tag", want: []string{"kept", "new"},
+			upstream: func(c fiber.Ctx) error {
+				c.Response().Header.Add("X-Tag", "old")
+				c.Response().Header.Add("X-Tag", "kept")
+				return c.Next()
+			},
+			downstream: func(c fiber.Ctx) error {
+				c.Set("X-Tag", "kept")
+				c.Response().Header.Add("X-Tag", "new")
+				return c.Next()
+			},
+		},
+		{
+			name: "route cors over app cors", header: fiber.HeaderAccessControlAllowOrigin,
+			upstream:   cors.New(),
+			downstream: cors.New(cors.Config{AllowOrigins: []string{"https://first.example"}}),
+			want:       []string{"https://first.example"},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -123,6 +152,47 @@ func Test_New_ReplayDownstreamHeaders(t *testing.T) {
 				require.Equal(t, tc.want, resp.Header.Values(tc.header))
 			}
 			require.Equal(t, 1, calls)
+		})
+	}
+}
+
+// Test_New_ReplayStoredReplacedHeaders pins what a replay makes of the headers a stored entry names as replaced: it
+// drops the line earlier middleware set for one the config keeps, and an entry of an earlier version, which names none,
+// is added to that line as before.
+func Test_New_ReplayStoredReplacedHeaders(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		replaced []string
+		keep     []string
+		want     []string
+	}{
+		{name: "kept header", replaced: []string{fiber.HeaderXFrameOptions}, want: []string{"DENY"}},
+		{
+			name: "header the config leaves out", replaced: []string{fiber.HeaderXFrameOptions},
+			keep: []string{fiber.HeaderContentType}, want: []string{"SAMEORIGIN"},
+		},
+		{name: "entry of an earlier version", want: []string{"SAMEORIGIN", "DENY"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			bs, err := (&response{
+				Headers:    map[string][]string{fiber.HeaderXFrameOptions: {"DENY"}},
+				Replaced:   tc.replaced,
+				Body:       []byte("stored"),
+				StatusCode: fiber.StatusOK,
+			}).MarshalMsg(nil)
+			require.NoError(t, err)
+			app := fiber.New()
+			app.Use(func(c fiber.Ctx) error { c.Set(fiber.HeaderXFrameOptions, "SAMEORIGIN"); return c.Next() })
+			app.Use(New(Config{
+				Storage:             &storagetest.Memory{Data: map[string][]byte{storagePrefix + validKey: bs}},
+				KeepResponseHeaders: tc.keep,
+			}))
+			app.Post("/", func(fiber.Ctx) error { return errors.New("the handler must not run") })
+
+			resp := apptest.ExpectBody(t, app, keyedRequest(fiber.MethodPost, "/", ""), fiber.StatusOK, "stored")
+			require.Equal(t, tc.want, resp.Header.Values(fiber.HeaderXFrameOptions))
 		})
 	}
 }
