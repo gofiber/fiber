@@ -883,7 +883,7 @@ func (r *Request) SetFormDataWithStruct(v any) *Request
 
 ### DelFormData
 
-**DelFormData** deletes one or more form data fields by their keys.
+**DelFormData** deletes one or more form data fields by their keys. It does not change the kind of body the request sends: one set with [SetJSON](#setjson) or [SetRawBody](#setrawbody), for example, stays.
 
 ```go title="Signature"
 func (r *Request) DelFormData(key ...string) *Request
