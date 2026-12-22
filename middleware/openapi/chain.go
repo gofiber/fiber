@@ -453,8 +453,9 @@ func errorResponse(description string, cfg *Config, reg *schemaRegistry) respons
 }
 
 // applyErrorSchema gives a declared error response that documents no body the error media type and schema
-// of the config, as the responses the app's error handler writes have.
-func applyErrorSchema(responses map[string]response, declared map[string]RouteResponse, cfg *Config, reg *schemaRegistry) {
+// of the config, as the responses the app's error handler writes have. When the config only took them from that handler,
+// an answer the route was seen to give is left as it was sent.
+func applyErrorSchema(responses map[string]response, declared map[string]RouteResponse, answered map[string][]learnedResponse, cfg *Config, reg *schemaRegistry) {
 	if cfg.ErrorSchema == nil || cfg.ErrorProduces == "" {
 		return
 	}
@@ -464,8 +465,7 @@ func applyErrorSchema(responses map[string]response, declared map[string]RouteRe
 			continue
 		}
 		resp := declared[code]
-		if resp.Schema != nil || resp.SchemaRef != "" || resp.Example != nil || len(resp.Examples) > 0 ||
-			len(resp.Content) > 0 || len(resp.MediaTypes) > 0 {
+		if describesBody(&resp, "") || len(resp.Content) > 0 || len(resp.MediaTypes) > 0 || (cfg.errorsOfApp && answered[code] != nil) {
 			continue
 		}
 		merged := responses[code]

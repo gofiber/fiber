@@ -488,7 +488,9 @@ Runs once for each request that reached the router, however it was answered: by 
 func (h *Hooks) OnResponse(handler ...OnResponseHandler)
 ```
 
-It does not run for a request the server refuses before it is routed, such as a malformed one or one over [`BodyLimit`](./fiber.md#bodylimit), nor for one whose handler the [`timeout`](../middleware/timeout.md) middleware gave up on, as that handler may still be writing the response. For a request that [`c.End()`](./ctx.md#end) or [`c.Drop()`](./ctx.md#drop) ended, it runs after the response was written or the connection closed.
+A body that is a stream, such as that of [`SendStream`](./ctx.md#sendstream) or the [`sse`](../middleware/sse.md) middleware, has not been produced yet. Look at `c.Response().IsBodyStream()` before you read the body: `c.Response().Body()` reads the stream to its end, which one of server-sent events may never reach.
+
+The hook does not run for a request the server refuses before it is routed, such as a malformed one or one over [`BodyLimit`](./fiber.md#bodylimit), nor for one a timeout answered, as the [`timeout`](../middleware/timeout.md) middleware does, since its handler may still be writing the response. For a request that [`c.End()`](./ctx.md#end) or [`c.Drop()`](./ctx.md#drop) ended, it runs after the response was written or the connection closed.
 
 :::caution
 The handlers run for every request, on the request's goroutine and so concurrently with other requests: keep them cheap and safe for concurrent use, and do not keep the context after they return. They run after the [`recover`](../middleware/recover.md) middleware, so a panic in one ends the program. Register them during setup. With none registered, a request pays one atomic load.

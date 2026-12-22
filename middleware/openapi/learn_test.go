@@ -475,6 +475,11 @@ func Test_OpenAPI_LearnedResponsePrecedence(t *testing.T) {
 	t.Parallel()
 	declared := map[string]any{"type": "string"}
 	other := map[int]RouteResponse{fiber.StatusConflict: {Description: "Configured", Schema: declared}}
+	configured := func(t *testing.T, resp map[string]any) {
+		t.Helper()
+		require.Equal(t, "Configured", resp["description"])
+		require.Equal(t, declared, contentSchema(t, resp))
+	}
 	marker := func(c fiber.Ctx) error { return c.Next() }
 	autoTenant := func(c fiber.Ctx) error { var h orderHeaders; return c.Bind().WithAutoHandling().Header(&h) }
 	auth := keyauth.New(keyauth.Config{
@@ -517,14 +522,16 @@ func Test_OpenAPI_LearnedResponsePrecedence(t *testing.T) {
 			},
 		},
 		{
-			name: "over Defaults", target: "/users?taken=1", status: "409",
+			name: "Defaults win", target: "/users?taken=1", status: "409",
 			register: func(app *fiber.App) { app.Post("/users", createLearnUser) },
 			cfg:      Config{Defaults: []Defaults{{PathPrefix: "/", Responses: other}}},
+			check:    configured,
 		},
 		{
-			name: "over Config.Middleware", target: "/users?taken=1", status: "409",
+			name: "Config.Middleware wins", target: "/users?taken=1", status: "409",
 			register: func(app *fiber.App) { app.Post("/users", marker, createLearnUser) },
 			cfg:      Config{Middleware: []MiddlewareDoc{{Name: "marker", Handler: marker, Responses: other}}},
+			check:    configured,
 		},
 		{
 			name: "over the 400 of a failed bind", target: "/users", status: "400",
@@ -696,7 +703,7 @@ func Test_learnedStore_KeepsABoundedNumberOfResponses(t *testing.T) {
 	var store learnedStore
 	route := &fiber.Route{Method: fiber.MethodGet, Path: "/", Handlers: []fiber.Handler{listUsers}}
 	for i := range maxLearnedResponses + 1 {
-		store.learnResponse(store.route(route), learnedResponse{mediaType: fmt.Sprintf("image/a%d", i), status: fiber.StatusOK})
+		store.learnResponse(store.route(route), learnedResponse{mediaType: fmt.Sprintf("image/a%d", i%maxMediaTypes), status: fiber.StatusOK + i/maxMediaTypes})
 	}
 	require.Len(t, store.snapshot()[learnedKeyOf(route)].responses, maxLearnedResponses)
 	require.Equal(t, uint64(maxLearnedResponses), store.revision.Load())

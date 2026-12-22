@@ -23,12 +23,13 @@ import (
 //
 // Every response is learned as it is sent, once it is complete: its status, its media type, whether it had a Location
 // header, and the value that JSON, XML, CBOR or MsgPack encoded for it. It is documented on the route the request was
-// for, whoever answered: its handlers, the app's error handler, or a Use handler that refused the request. A value of a
+// for, whoever answered: its handlers, the app's error handler, or a Use handler that refused the request; not what a
+// Use handler in front of the route answers with success, such as a file or a cached copy. A value of a
 // Go type is documented as Returns documents it. Data without one, such as a fiber.Map or a field of type any, is
 // documented by the keys and types it held, never by its values, and a body that was not encoded as text or as bytes,
 // by its media type. A map with a key that does not look like a field name is a plain object, and what is kept of a
-// route is bounded, so a client cannot grow the document. What the route declares wins, and what it leaves open, such
-// as the body of a Response with a description only, is filled in.
+// route is bounded, so a client cannot grow the document. What the route declares wins, then what the config documents
+// for it, and what they leave open, such as the body of a Response with a description only, is filled in.
 //
 // The served document is built again on its next request, without moving App.RoutesRevision. A later bind of the same
 // struct, or answer of the same type, is a lookup that allocates nothing.
@@ -151,7 +152,8 @@ type learnedRoute struct {
 	// stored; undocumented for an automatic HEAD route, for which nothing is.
 	typed        bool
 	undocumented bool
-	listed       bool // the route is in the store's learned; guarded by its mutex
+	listed       bool        // the route is in the store's learned; guarded by its mutex
+	restates     atomic.Bool // a handler sets the status after the value, so what is known of a status does not describe a value
 }
 
 // learnedBind tells learned binds apart. It holds the struct's type, not a value of it: a value with a slice or a

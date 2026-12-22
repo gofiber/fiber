@@ -1083,7 +1083,7 @@ func Test_Hook_OnResponseChangesTheResponse(t *testing.T) {
 }
 
 // Test_Hook_OnResponseSkips pins the requests the hook does not run for: one the server refuses before it is routed,
-// and one whose context was abandoned, whose handler may still be writing the response.
+// and one a timeout answered, whose handler may still be writing the response it sees.
 func Test_Hook_OnResponseSkips(t *testing.T) {
 	t.Parallel()
 	for kind, newApp := range map[string]func(config ...Config) *App{"default": New, "custom": ctxTestACustomApp} {
@@ -1092,12 +1092,24 @@ func Test_Hook_OnResponseSkips(t *testing.T) {
 			app := newApp(Config{BodyLimit: 4})
 			app.Hooks().OnResponse(func(c Ctx) { t.Errorf("ran for %s", c.Path()) })
 			app.Post("/", testSimpleHandler)
-			app.Get("/abandoned", func(c Ctx) error { c.Abandon(); return c.SendString("late") })
-			apptest.Expect(t, app, "/abandoned", StatusOK)
+			app.Get("/late", func(c Ctx) error { c.RequestCtx().TimeoutErrorWithCode("late", StatusServiceUnavailable); return nil })
+			apptest.Expect(t, app, "/late", StatusServiceUnavailable)
 			refused := "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 9\r\n\r\ntoo large"
 			rawExpectStatus(t, startRawServer(t, app), refused, StatusRequestEntityTooLarge)
 		})
 	}
+}
+
+// Test_Hook_OnResponseAbandoned pins that the hook runs for a context its handler keeps, as the sse middleware does for
+// the stream it answers with: nothing but the server writes the response once the handler has returned.
+func Test_Hook_OnResponseAbandoned(t *testing.T) {
+	t.Parallel()
+	app := New()
+	var statuses []int
+	app.Hooks().OnResponse(func(c Ctx) { statuses = append(statuses, c.Response().StatusCode()) })
+	app.Get("/", func(c Ctx) error { c.Abandon(); return c.SendStatus(StatusAccepted) })
+	apptest.Expect(t, app, "/", StatusAccepted)
+	require.Equal(t, []int{StatusAccepted}, statuses)
 }
 
 // Test_Hook_OnResponseHandlers pins that the handlers run in the order they were registered, over several OnResponse

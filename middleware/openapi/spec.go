@@ -370,21 +370,26 @@ func uniqueOperationID(id string, used map[string]struct{}, next map[string]int)
 	}
 }
 
-// configuredStatus reports whether Config.Defaults or a Config.Middleware entry on the route documents status.
-func configuredStatus(facts *routeFacts, cfg *Config, status string) bool {
-	if _, ok := facts.defaultResponses[status]; ok {
-		return true
-	}
-	code, err := strconv.Atoi(status)
-	if err != nil {
-		return false
-	}
-	for i := range cfg.Middleware {
-		if _, ok := cfg.Middleware[i].Responses[code]; ok && facts.chain.has(kindCustom+middlewareKind(i)) {
-			return true
+// configuredResponse returns what a Config.Middleware entry on the route, or else Config.Defaults, documents for a status,
+// and the media type of its body when it names none.
+func configuredResponse(facts *routeFacts, cfg *Config, status string) (resp RouteResponse, mediaType string, ok bool) { //nolint:nonamedreturns // three results read better named
+	if code, err := strconv.Atoi(status); err == nil {
+		for i := range cfg.Middleware {
+			kind := kindCustom + middlewareKind(i)
+			replaced := facts.authReplaced.has(kind) && (code == fiber.StatusUnauthorized || code == fiber.StatusForbidden)
+			if resp, ok = cfg.Middleware[i].Responses[code]; ok && !replaced && facts.chain.has(kind) {
+				return resp, cfg.DefaultProduces, true
+			}
 		}
 	}
-	return false
+	resp, ok = facts.defaultResponses[status]
+	return resp, facts.respType, ok
+}
+
+// configuredStatus reports whether Config.Defaults or a Config.Middleware entry on the route documents status.
+func configuredStatus(facts *routeFacts, cfg *Config, status string) bool {
+	_, _, ok := configuredResponse(facts, cfg, status)
+	return ok
 }
 
 // undeclaredTags lists, sorted, the tags operations use that Config.Tags does not describe.
@@ -698,8 +703,8 @@ func (b *specBuilder) buildOperation(r *fiber.Route, facts *routeFacts, variant 
 			responses[key] = errorResponse(description, cfg, b.reg)
 		}
 	}
-	// What the route was seen to answer comes next, for what it does not document itself.
-	b.addAnswered(responses, doc, facts.answered)
+	// What the route was seen to answer comes next, for what neither it nor the config documents.
+	b.addAnswered(responses, doc, facts)
 	if facts.chain != 0 {
 		applyMiddlewareResponses(responses, r.Method, facts, cfg, b.reg)
 	}
@@ -744,7 +749,7 @@ func (b *specBuilder) buildOperation(r *fiber.Route, facts *routeFacts, variant 
 	if added && facts.chain != 0 {
 		applyMiddlewareResponses(responses, r.Method, facts, cfg, b.reg)
 	}
-	applyErrorSchema(responses, doc.Responses, cfg, b.reg)
+	applyErrorSchema(responses, doc.Responses, facts.answered, cfg, b.reg)
 
 	servers := domainServers(facts.host)
 	if len(doc.Servers) > 0 {

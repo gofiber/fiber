@@ -363,17 +363,20 @@ func (h *Hooks) OnEncode(handler ...OnEncodeHandler) {
 // OnResponse is a hook to execute user functions once for each request that reached the router, however it was answered:
 // by a handler, a Use handler, or the ErrorHandler for an error, an unmatched path or another method. It runs when the
 // response is complete and before it is written, so a handler sees the final status, headers and body, and can still
-// change them. It does not run for a request the server refused before routing it, such as a malformed one or one over
-// BodyLimit, nor for one whose context was abandoned, as by the timeout middleware, since its handler may still be
-// writing the response. It runs on the request's goroutine, for every request, so keep it cheap, and outside the recover
-// middleware, so a panic in it ends the program. Register it during setup; a nil handler is ignored.
+// change them. A body that is a stream has not been produced yet: look at c.Response().IsBodyStream() first, as
+// c.Response().Body() reads it to its end, which one of server-sent events may never reach. The hook does not run for a
+// request the server refused before routing it, such as a malformed one or one over BodyLimit, nor for one a timeout
+// answered, as the timeout middleware does, since its handler may still be writing the response. It runs on the
+// request's goroutine, for every request, so keep it cheap, and outside the recover middleware, so a panic in it ends
+// the program. Register it during setup; a nil handler is ignored.
 func (h *Hooks) OnResponse(handler ...OnResponseHandler) {
 	addRequestHandlers(h.app, &h.onResponse, handler)
 }
 
-// runOnResponse runs the OnResponse handlers for the complete response of the request on c.
+// runOnResponse runs the OnResponse handlers for the complete response of the request on c. One that a timeout answered
+// is left alone: what the server sends then is a response of its own, and the handler may still be writing that of c.
 func runOnResponse(c Ctx, handlers []OnResponseHandler) {
-	if c.IsAbandoned() {
+	if c.RequestCtx().LastTimeoutErrorResponse() != nil {
 		return
 	}
 	for _, handler := range handlers {

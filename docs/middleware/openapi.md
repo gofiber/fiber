@@ -1226,34 +1226,42 @@ what it holds:
 | `[]any` | a list of the types its elements had |
 | several types for one status | `anyOf` |
 
-Every other answer is described by its status, its media type and its headers:
+Every other answer is described by its status and its media type:
 
 | Answer | Documented as |
 |:-------|:--------------|
 | `SendStatus`, `SendString`, `Render`, the default error handler | text: a string under the media type sent |
 | `NoContent`, a status without a body | the status, without content |
 | `Redirect`, or a `201` or `202` with a `Location` | the status, with the `Location` header |
-| `SendFile`, `Download`, bytes | a binary string under the media type sent, or `*/*` for a route that sent more than 8 |
-| JSON, XML, CBOR or MessagePack that Fiber did not encode, such as `c.Send` of a stored document | the media type, without a schema |
+| `SendFile`, `Download`, bytes | a binary string under the media type sent, or `*/*` for a status sent with more than 8 |
+| JSON, XML, CBOR or MessagePack that Fiber did not encode, such as `c.Send` of a stored document or a body a middleware wrapped | the media type, without a schema |
+| a body without a media type, or with one that names none | `*/*` |
+| server-sent events, another stream | the media type, as text or as a binary string |
 | a WebSocket upgrade | a `101` |
 
 A response is documented as it was sent, once it is complete, so a status set
-after the value, an error returned after it and a `Use` handler that wraps it
-all count. It belongs to the route the request was for, whoever answered. When a middleware of your
-own refuses a request with a `401`, the route it was for documents the `401`,
-and the others do not until they are refused too; a route the middleware lets
-through, such as `/login`, never does. Use `Defaults` or `Config.Middleware` to
-document a refusal on every route from startup.
+after the value, an error returned after it and a middleware that changes the
+body all count. Of the headers, only `Location` is learned, and not on a `200`,
+where it means nothing.
 
-What the route declares wins, and what it leaves open is filled in:
-`Response(201, "Created")` keeps its description and gets the learned body, and
-so do the errors of `Errors` and `ErrorsFrom`, unless `ErrorSchema` describes
-them. A status the route does not declare is added, on a [typed
-route](#typed-routes) too, whose errors are learned this way. A learned response
-comes before those of [recognized middleware](#recognized-middleware), which
-still add their headers, those of `Defaults` and the `400` of a failed bind. The
-default `200` (or `204` for `DELETE`) goes once the route has answered with a
-status below 400.
+An error or a redirect belongs to the route the request was for, whoever
+answered. When a middleware of your own refuses a request with a `401`, the
+route it was for documents the `401`, and the others do not until they are
+refused too; a route the middleware lets through, such as `/login`, never does.
+Use `Defaults` or `Config.Middleware` to document a refusal on every route from
+startup. What a `Use` handler in front of the route answers with success, such as
+a file, a page or a cached copy, is not the route's answer and is not learned.
+
+What the route declares wins, then what `Defaults` and `Config.Middleware`
+document, and what they leave open is filled in: `Response(201, "Created")` keeps
+its description and gets the learned body, and so do the errors of `Errors` and
+`ErrorsFrom`, unless `ErrorSchema` describes them. A media type you declare, also
+with `Produces`, stays, and gets the learned schema if the route was seen to send
+it. Any other status is added, on a [typed route](#typed-routes) too, whose
+errors are learned this way. A learned response comes before those of [recognized
+middleware](#recognized-middleware), which still add their headers, and before
+the `400` of a failed bind. The default `200` (or `204` for `DELETE`) goes once
+the route itself has answered with a status below 400 other than `304`.
 
 :::caution Key names are published
 Learning publishes the Go types a route sends and the key names of a `fiber.Map`
@@ -1270,7 +1278,8 @@ never published, or declare the response with `Returns`. A field tagged
 :::
 
 What is kept of a route is bounded, so clients cannot grow it: 64 pairs of a
-status and a media type, 64 keys of an object, 8 types in one place, the first 32
+status and a media type, 8 media types of a status for the values Fiber encoded
+and 8 for other bodies, 64 keys of an object, 8 types in one place, the first 32
 elements of a list, 8 levels of nesting and 512 parts (types, keys and lists)
 of one response. Past a bound the schema says less (an object without
 properties, or any value) for as long as the process runs.
@@ -1280,10 +1289,10 @@ Not learned:
 - the answer to a request no route was for, such as the `404` of an unmatched
   path, or a middleware's refusal of one;
 - the answers of automatic `HEAD` routes;
-- what a handler sends after the [`timeout`](./timeout.md) middleware gave up on
-  it, on a connection it dropped or took over, or as events of a stream, whose
-  `200` is documented as text. [`TypedSSE`](#typed-event-streams) describes
-  events.
+- the answer of a [`timeout`](./timeout.md), and what the handler it gave up on
+  sends after it;
+- what a handler sends on a connection it dropped or took over, and the events of
+  a stream, which [`TypedSSE`](#typed-event-streams) describes.
 
 A `500` is learned like any other status, also when it comes from a bug.
 
