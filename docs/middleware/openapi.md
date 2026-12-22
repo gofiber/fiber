@@ -673,14 +673,21 @@ body when only `form` or `xml` tags bind it (a field tagged
   parameter-only fields are left out of the type the body decodes into, or,
   where that type is kept (one with its own `UnmarshalJSON`, one a recursive
   type reaches again, or one embedding an unexported struct), cleared after
-  decoding, promoted fields included. A request that does not bind or validate
-  gets a `400`, unless the binder returns its own `*fiber.Error`, such as the
-  `422` for a body whose `Content-Type` it cannot decode. A route that binds a
-  body or parameters documents that `400` with or without a `StructValidator`,
-  since binding alone fails on a missing `required` field, a value that does
-  not parse, or a malformed body or key. That includes a route that binds only
-  plain strings from the path, which answers the `400` only when
-  `binder.SetParserDecoder` makes the decoder stricter.
+  decoding, promoted fields included. A field tagged for several sources, such
+  as `uri:"id" json:"id"`, takes the first that sets it, in the order of
+  `c.Bind().All`: the path, the body, the query, a header, a cookie. A path
+  parameter the request carries always wins, even with a zero value such as `0`,
+  where `All` would take the body's, so a body cannot replace the ID in the URL.
+  Two embedded structs can each declare a field of one Go name under tags of
+  their own, such as `query:"page_by"` and `query:"sort_by"`: both are filled. A
+  request that does not bind or validate gets a `400`, unless the binder returns
+  its own `*fiber.Error`, such as the `422` for a body whose `Content-Type` it
+  cannot decode. A route that binds a body or parameters documents that `400`
+  with or without a `StructValidator`, since binding alone fails on a missing
+  `required` field, a value that does not parse, or a malformed body or key.
+  That includes a route that binds only plain strings from the path, which
+  answers the `400` only when `binder.SetParserDecoder` makes the decoder
+  stricter.
 - Response: JSON with the status from `WithStatus` (`200` by default, or one the
   response picks; see [Statuses](#statuses)), or a media type `WithProduces`
   negotiates (see below). An `Empty` response type answers with no body (`204`

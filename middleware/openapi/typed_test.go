@@ -1469,3 +1469,298 @@ func Test_OpenAPI_HiddenEmbedLeavesEveryParameterList(t *testing.T) {
 		require.Contains(t, params, "query:name", path)
 	}
 }
+
+// pathAndBody declares ID for the path and for every body.
+type pathAndBody struct {
+	Name string `json:"name" form:"name" xml:"name"`
+	ID   int    `uri:"id" json:"id" form:"id" xml:"id"`
+}
+
+// decodedPathAndBody is pathAndBody with a JSON decoder of its own, which the body is decoded into as it is.
+type decodedPathAndBody struct{ pathAndBody }
+
+func (r *decodedPathAndBody) UnmarshalJSON(data []byte) error {
+	return json.Unmarshal(data, &r.pathAndBody) //nolint:wrapcheck // the decoder reports the error as its own
+}
+
+func Test_OpenAPI_TypedPathParameterWinsOverTheBody(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	echo := func(req *pathAndBody) *userResponse {
+		return &userResponse{Echo: fmt.Sprintf("%d %s", req.ID, req.Name)}
+	}
+	handler := func(_ fiber.Ctx, req *pathAndBody) (*userResponse, error) { return echo(req), nil }
+	for _, path := range []string{"/users/:id", "/cased/:ID", "/optional/:id?", "/none"} {
+		Typed(app, fiber.MethodPost, path, handler)
+	}
+	Typed(app, fiber.MethodPost, "/strict/:id", handler, WithStrictBody())
+	Typed(app, fiber.MethodPost, "/decoded/:id", func(_ fiber.Ctx, req *decodedPathAndBody) (*userResponse, error) {
+		return echo(&req.pathAndBody), nil
+	})
+
+	const jsonBody = `{"id":2,"name":"ann"}`
+	tests := []struct{ name, target, contentType, body, want string }{
+		{name: "json", target: "/users/1", contentType: fiber.MIMEApplicationJSON, body: jsonBody, want: "1 ann"},
+		{name: "form", target: "/users/1", contentType: fiber.MIMEApplicationForm, body: "id=2&name=ann", want: "1 ann"},
+		{name: "xml", target: "/users/1", contentType: fiber.MIMEApplicationXML, body: "<u><id>2</id><name>ann</name></u>", want: "1 ann"},
+		{name: "strict", target: "/strict/1", contentType: fiber.MIMEApplicationJSON, body: jsonBody, want: "1 ann"},
+		{name: "own decoder", target: "/decoded/1", contentType: fiber.MIMEApplicationJSON, body: jsonBody, want: "1 ann"},
+		{name: "parameter in another case", target: "/cased/1", contentType: fiber.MIMEApplicationJSON, body: jsonBody, want: "1 ann"},
+		{name: "zero value in the path", target: "/users/0", contentType: fiber.MIMEApplicationJSON, body: jsonBody, want: "0 ann"},
+		{name: "optional parameter left out", target: "/optional", contentType: fiber.MIMEApplicationJSON, body: jsonBody, want: "2 ann"},
+		{name: "route without the parameter", target: "/none", contentType: fiber.MIMEApplicationJSON, body: jsonBody, want: "2 ann"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			resp := apptest.Expect(t, app, strictPost(tt.target, tt.contentType, tt.body), fiber.StatusOK)
+			require.JSONEq(t, `{"echo":"`+tt.want+`"}`, apptest.Body(t, resp))
+		})
+	}
+}
+
+func Test_OpenAPI_TypedValidationErrorNamesThePathThatWon(t *testing.T) {
+	t.Parallel()
+	errs := fakeValidationErrors{fakeFieldError{namespace: "pathAndBody.ID", field: "ID", tag: "gte", param: "5"}}
+	app := fiber.New(fiber.Config{StructValidator: fixedValidator{err: errs}, ErrorHandler: ProblemErrorHandler})
+	Typed(app, fiber.MethodPost, "/users/:id", func(_ fiber.Ctx, _ *pathAndBody) (*Empty, error) { return &Empty{}, nil })
+	resp := apptest.Expect(t, app, rfJSONPost("/users/1", `{"id":2}`), fiber.StatusBadRequest)
+	require.Contains(t, apptest.Body(t, resp), `"in":"path"`)
+}
+
+// PageBy and SortBy each declare By under a key of its own, so both are parameters.
+type PageBy struct {
+	By string `uri:"page_by" query:"page_by" header:"X-Page-By" cookie:"page_by"`
+}
+
+type SortBy struct {
+	By string `uri:"sort_by" query:"sort_by" header:"X-Sort-By" cookie:"sort_by"`
+}
+
+type twoBys struct {
+	PageBy
+	SortBy
+}
+
+// RefID and OptionsID declare ID under the key ref_id and, with a tag of options only, under its Go name.
+type RefID struct {
+	ID string `query:"ref_id"`
+}
+
+type OptionsID struct {
+	ID string `query:",required"`
+}
+
+type outerAndRefID struct {
+	ID string `query:"id"`
+	RefID
+}
+
+type refAndOptionsID struct {
+	RefID
+	OptionsID
+}
+
+func Test_OpenAPI_TypedBindsParametersThatShareAGoName(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	bys := func(_ fiber.Ctx, req *twoBys) (*userResponse, error) {
+		return &userResponse{Echo: req.PageBy.By + "|" + req.SortBy.By}, nil
+	}
+	Typed(app, fiber.MethodGet, "/by", bys)
+	Typed(app, fiber.MethodGet, "/by/:page_by/:sort_by", bys)
+	Typed(app, fiber.MethodGet, "/strict", bys, WithStrict())
+	Typed(app, fiber.MethodGet, "/outer", func(_ fiber.Ctx, req *outerAndRefID) (*userResponse, error) {
+		return &userResponse{Echo: req.ID + "|" + req.RefID.ID}, nil
+	})
+	Typed(app, fiber.MethodGet, "/options", func(_ fiber.Ctx, req *refAndOptionsID) (*userResponse, error) {
+		return &userResponse{Echo: req.OptionsID.ID + "|" + req.RefID.ID}, nil
+	}, WithStrict())
+	spec := modelSpec(t, app)
+
+	tests := []struct {
+		name, target, route string
+		headers, documented []string
+	}{
+		{name: "query", target: "/by?page_by=a&sort_by=b", route: "/by", documented: []string{"query:page_by", "query:sort_by"}},
+		{name: "header", target: "/by", headers: []string{"X-Page-By", "a", "X-Sort-By", "b"}, route: "/by", documented: []string{"header:X-Page-By", "header:X-Sort-By"}},
+		{name: "cookie", target: "/by", headers: []string{fiber.HeaderCookie, "page_by=a; sort_by=b"}, route: "/by", documented: []string{"cookie:page_by", "cookie:sort_by"}},
+		{name: "path", target: "/by/a/b", route: "/by/{page_by}/{sort_by}", documented: []string{"path:page_by", "path:sort_by"}},
+		{name: "strict query", target: "/strict?page_by=a&sort_by=b", route: "/strict", documented: []string{"query:page_by", "query:sort_by"}},
+		{name: "embedded under an outer field", target: "/outer?id=a&ref_id=b", route: "/outer", documented: []string{"query:id", "query:ref_id"}},
+		{name: "tag of options only", target: "/options?ID=a&ref_id=b", route: "/options", documented: []string{"query:ID", "query:ref_id"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			req := httptest.NewRequest(fiber.MethodGet, tt.target, http.NoBody)
+			for name, value := range apptest.Pairs(tt.headers) {
+				req.Header.Set(name, value)
+			}
+			require.JSONEq(t, `{"echo":"a|b"}`, apptest.Body(t, apptest.Expect(t, app, req, fiber.StatusOK)))
+			params := chainParams(t, modelOperation(t, spec, tt.route, "get"))
+			for _, name := range tt.documented {
+				require.Contains(t, params, name)
+			}
+		})
+	}
+}
+
+// LeftBy and RightBy each declare By, one name for JSON, under names of their own for a form and for XML.
+type LeftBy struct {
+	By string `form:"left" xml:"left"`
+}
+
+type RightBy struct {
+	By string `form:"right" xml:"right"`
+}
+
+type namedBys struct {
+	LeftBy
+	RightBy
+	Name string `json:"name" form:"name" xml:"name"`
+}
+
+// DashLeft and DashRight hide By from JSON, and give it a name only for a form: XML has one name for both.
+type DashLeft struct {
+	By string `json:"-" form:"left"`
+}
+
+type DashRight struct {
+	By string `json:"-" form:"right"`
+}
+
+type dashedBys struct {
+	DashLeft
+	DashRight
+	Name string `json:"name" form:"name" xml:"name"`
+}
+
+// DeepBy declares By under the JSON name of the struct that embeds it, which JSON fills instead.
+type DeepBy struct {
+	By string `json:"by" form:"right" xml:"right"`
+}
+
+type shadowedBy struct {
+	By string `json:"by" form:"left" xml:"left"`
+	DeepBy
+	Name string `json:"name" form:"name" xml:"name"`
+}
+
+func Test_OpenAPI_TypedBodyBindsFieldsThatShareAJSONName(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	echo := func(left, right, name string) (*userResponse, error) {
+		return &userResponse{Echo: left + "|" + right + "|" + name}, nil
+	}
+	Typed(app, fiber.MethodPost, "/named", func(_ fiber.Ctx, req *namedBys) (*userResponse, error) {
+		return echo(req.LeftBy.By, req.RightBy.By, req.Name)
+	})
+	Typed(app, fiber.MethodPost, "/dashed", func(_ fiber.Ctx, req *dashedBys) (*userResponse, error) {
+		return echo(req.DashLeft.By, req.DashRight.By, req.Name)
+	})
+	shadowed := func(_ fiber.Ctx, req *shadowedBy) (*userResponse, error) {
+		return echo(req.By, req.DeepBy.By, req.Name)
+	}
+	Typed(app, fiber.MethodPost, "/shadowed", shadowed)
+	Typed(app, fiber.MethodPost, "/shadowed-strict", shadowed, WithStrictBody())
+
+	const (
+		formBody = "left=a&right=b&name=n"
+		xmlBody  = "<r><left>a</left><right>b</right><name>n</name></r>"
+	)
+	tests := []struct{ name, target, contentType, body, want string }{
+		{name: "form", target: "/named", contentType: fiber.MIMEApplicationForm, body: formBody, want: "a|b|n"},
+		{name: "xml", target: "/named", contentType: fiber.MIMEApplicationXML, body: xmlBody, want: "a|b|n"},
+		{name: "json fills neither of one name", target: "/named", contentType: fiber.MIMEApplicationJSON, body: `{"By":"x","name":"n"}`, want: "||n"},
+		{name: "form of fields hidden from json", target: "/dashed", contentType: fiber.MIMEApplicationForm, body: formBody, want: "a|b|n"},
+		{name: "json fills no hidden field", target: "/dashed", contentType: fiber.MIMEApplicationJSON, body: `{"By":"x","name":"n"}`, want: "||n"},
+		{name: "xml fills neither of one name", target: "/dashed", contentType: fiber.MIMEApplicationXML, body: "<r><By>x</By><name>n</name></r>", want: "||n"},
+		{name: "form of a shadowed field", target: "/shadowed", contentType: fiber.MIMEApplicationForm, body: formBody, want: "a|b|n"},
+		{name: "xml of a shadowed field", target: "/shadowed", contentType: fiber.MIMEApplicationXML, body: xmlBody, want: "a|b|n"},
+		{name: "json fills the shallower field", target: "/shadowed", contentType: fiber.MIMEApplicationJSON, body: `{"by":"x","name":"n"}`, want: "x||n"},
+		{name: "strict json", target: "/shadowed-strict", contentType: fiber.MIMEApplicationJSON, body: `{"by":"x","name":"n"}`, want: "x||n"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			resp := apptest.Expect(t, app, strictPost(tt.target, tt.contentType, tt.body), fiber.StatusOK)
+			require.JSONEq(t, `{"echo":"`+tt.want+`"}`, apptest.Body(t, resp))
+		})
+	}
+}
+
+// selfNamed names itself in XML, whatever field holds it.
+type selfNamed struct {
+	XMLName xml.Name `json:"-" xml:"item"`
+	Value   string   `json:"value" xml:",chardata"`
+}
+
+type TaggedItem struct {
+	Item string `form:"left" xml:"left"`
+	Text string `form:"left_text" xml:"text"`
+}
+
+// SelfNamedItem holds an Item whose type names it, and a Text that is the content of the element itself.
+type SelfNamedItem struct {
+	Text string    `form:"right_text" xml:",chardata"`
+	Item selfNamed `form:"-"`
+}
+
+type selfNamedItems struct {
+	TaggedItem
+	SelfNamedItem
+}
+
+// DeepX declares Inner under the XML name of the struct that embeds it, which XML fills instead.
+type DeepX struct {
+	Inner string `json:"inner" xml:"x"`
+}
+
+type takenXMLName struct {
+	Outer string `json:"outer" xml:"x"`
+	DeepX
+}
+
+// LeftRoot and RightRoot each name the element they are read from, so neither names the one of a struct with both.
+type LeftRoot struct {
+	XMLName xml.Name `json:"-" xml:"left_root"`
+	Left    string   `json:"left" xml:"left"`
+}
+
+type RightRoot struct {
+	XMLName xml.Name `json:"-" xml:"right_root"`
+	Right   string   `json:"right" xml:"right"`
+}
+
+type twoRoots struct {
+	LeftRoot
+	RightRoot
+}
+
+func Test_OpenAPI_TypedXMLBodyNames(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	echo := func(parts ...string) (*userResponse, error) {
+		return &userResponse{Echo: strings.Join(parts, "|")}, nil
+	}
+	Typed(app, fiber.MethodPost, "/self-named", func(_ fiber.Ctx, req *selfNamedItems) (*userResponse, error) {
+		return echo(req.TaggedItem.Item, req.TaggedItem.Text, req.SelfNamedItem.Item.Value, req.SelfNamedItem.Text)
+	})
+	Typed(app, fiber.MethodPost, "/taken", func(_ fiber.Ctx, req *takenXMLName) (*userResponse, error) { return echo(req.Outer, req.Inner) })
+	Typed(app, fiber.MethodPost, "/roots", func(_ fiber.Ctx, req *twoRoots) (*userResponse, error) { return echo(req.Left, req.Right) })
+
+	tests := []struct{ name, target, body, want string }{
+		// A name in the tag of the text or of an item whose type names it would fail every XML body.
+		{name: "fields that name themselves", target: "/self-named", body: "<r>free<left>a</left><text>b</text><item>c</item></r>", want: "a|b|c|free"},
+		{name: "name a shallower field takes", target: "/taken", body: "<r><x>a</x></r>", want: "a|"},
+		{name: "two embedded element names", target: "/roots", body: "<r><left>a</left><right>b</right></r>", want: "a|b"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			resp := apptest.Expect(t, app, strictPost(tt.target, fiber.MIMEApplicationXML, tt.body), fiber.StatusOK)
+			require.JSONEq(t, `{"echo":"`+tt.want+`"}`, apptest.Body(t, resp))
+		})
+	}
+}

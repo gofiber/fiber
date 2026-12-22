@@ -1278,11 +1278,8 @@ type hiddenAuthRequest struct {
 
 func Test_OpenAPI_TypedSourceViewEdgeCases(t *testing.T) {
 	t.Parallel()
-	query := func(field *reflect.StructField) bool { return field.Tag.Get("query") != "" }
-	embedded := func(field *reflect.StructField) bool { return embedsParamStruct(field, "query") }
-
-	require.Nil(t, newSourceView(reflect.TypeFor[typedDiamond](), embedded, query, goFieldName), "a name at the same depth twice hides both")
-	view := newSourceView(reflect.TypeFor[selfEmbedded](), embedded, query, goFieldName)
+	require.Nil(t, newLocationView(reflect.TypeFor[typedDiamond](), ParamInQuery), "a name at the same depth twice hides both")
+	view := newLocationView(reflect.TypeFor[selfEmbedded](), ParamInQuery)
 	require.NotNil(t, view, "a struct that embeds itself is walked once")
 	require.Equal(t, 1, view.typ.NumField())
 
