@@ -1317,12 +1317,6 @@ type refsRequest struct {
 	pageRef
 }
 
-// hiddenFieldRequest promotes a field behind one of its own with the same names, but of a type that the binder skips.
-type hiddenFieldRequest struct {
-	ID func() `uri:"org" json:"-"`
-	orgRef
-}
-
 // A handler that runs before a typed route checks the parameter with c.Params, so the request must hold the same value.
 func Test_OpenAPI_TypedTakesAPathParameterFromThePathOnly(t *testing.T) {
 	t.Parallel()
@@ -1363,9 +1357,22 @@ func Test_OpenAPI_TypedTakesAPathParameterFromThePathOnly(t *testing.T) {
 	Typed(app, fiber.MethodPost, "/orgs/:org/:page", func(_ fiber.Ctx, req *refsRequest) (*strictEcho, error) {
 		return &strictEcho{ID: req.orgRef.ID, Page: req.pageRef.ID}, nil
 	})
-	Typed(app, fiber.MethodPost, "/hidden/:org", func(_ fiber.Ctx, req *hiddenFieldRequest) (*strictEcho, error) {
-		return &strictEcho{ID: req.orgRef.ID}, nil
-	})
+	// A field of a type that the binder skips, before a promoted one with the same names. Even the types print the same
+	// name, openapi.ID.
+	type ID int
+	type idRef struct {
+		ID ID `uri:"org" json:"org"`
+	}
+	{
+		type ID func()
+		type hiddenFieldRequest struct {
+			ID ID `uri:"org" json:"-"`
+			idRef
+		}
+		Typed(app, fiber.MethodPost, "/hidden/:org", func(_ fiber.Ctx, req *hiddenFieldRequest) (*strictEcho, error) {
+			return &strictEcho{ID: int(req.idRef.ID)}, nil
+		})
+	}
 
 	for _, tc := range []struct {
 		name, target, body, header, cookie string
