@@ -1298,6 +1298,11 @@ type untypedRequest struct {
 	ID any `uri:"id" json:"id"`
 }
 
+// defaultRequest has a default for the path that equals the text of pathFilled but for its first byte.
+type defaultRequest struct {
+	Name string `uri:"name,default:path" json:"name"`
+}
+
 type orgRef struct {
 	ID int `uri:"org" json:"org"`
 }
@@ -1343,6 +1348,9 @@ func Test_OpenAPI_TypedTakesAPathParameterFromThePathOnly(t *testing.T) {
 		require.True(t, ok)
 		return &strictEcho{ID: int(id)}, nil
 	})
+	Typed(app, fiber.MethodPost, "/default/:id", func(_ fiber.Ctx, req *defaultRequest) (*strictEcho, error) {
+		return &strictEcho{Name: req.Name}, nil
+	})
 	Typed(app, fiber.MethodPost, "/orgs/:org/:page", func(_ fiber.Ctx, req *refsRequest) (*strictEcho, error) {
 		return &strictEcho{ID: req.orgRef.ID, Page: req.pageRef.ID}, nil
 	})
@@ -1366,6 +1374,7 @@ func Test_OpenAPI_TypedTakesAPathParameterFromThePathOnly(t *testing.T) {
 		{name: "a parameter after a field the binder skips", target: "/skipped/1", body: `{"id":2}`, want: strictEcho{ID: 1}},
 		{name: "a zero after a field the binder skips", target: "/skipped/0", body: `{"id":2}`},
 		{name: "only a field the binder skips", target: "/untyped/1", body: `{"id":2}`, want: strictEcho{ID: 2}},
+		{name: "a default for the path", target: "/default/1", body: `{"name":"ann"}`, want: strictEcho{Name: "ann"}},
 		{name: "two fields of one Go name", target: "/orgs/1/0", body: `{"org":8,"page":9}`, want: strictEcho{ID: 1}},
 		// A route without the parameter still takes the field from the other sources, the body first.
 		{name: "no parameter", target: "/users?id=3", body: `{"id":2}`, want: strictEcho{ID: 2}},

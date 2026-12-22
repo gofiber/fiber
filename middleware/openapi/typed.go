@@ -594,7 +594,7 @@ type pathFills struct {
 // own so that no converter for strings (see binder.SetParserDecoder) applies.
 type pathMark string
 
-const pathFilled pathMark = "path"
+const pathFilled pathMark = "\x00path" // which no default in a tag equals
 
 var pathMarkType = reflect.TypeFor[pathMark]()
 
