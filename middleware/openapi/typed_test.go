@@ -1954,8 +1954,9 @@ func Test_BinaryFieldNames(t *testing.T) {
 		`json:"id"`:                      {cbor: viewName{name: "id", tagged: true}, msgpack: viewName{name: "ID"}},
 		`json:"-"`:                       {msgpack: viewName{name: "ID"}},
 		`cbor:"1" msgpack:"n"`:           {cbor: viewName{name: "1", tagged: true}, msgpack: viewName{name: "n", tagged: true}},
-		`cbor:"1,keyasint"`:              {cbor: viewName{name: "\x001", tagged: true}, msgpack: viewName{name: "ID"}},
-		`json:"+01,omitempty,keyasint"`:  {cbor: viewName{name: "\x001", tagged: true}, msgpack: viewName{name: "ID"}},
+		`cbor:"\x001"`:                   {cbor: viewName{name: "\x001", tagged: true}, msgpack: viewName{name: "ID"}},
+		`cbor:"1,keyasint"`:              {cbor: viewName{name: "1,keyasint", tagged: true}, msgpack: viewName{name: "ID"}},
+		`json:"+01,omitempty,keyasint"`:  {cbor: viewName{name: "1,keyasint", tagged: true}, msgpack: viewName{name: "ID"}},
 		`cbor:",omitempty" msgpack:","`:  {cbor: viewName{name: "ID", tagged: true}, msgpack: viewName{name: "ID"}},
 		`json:"id" cbor:"-" msgpack:"-"`: {},
 	} {

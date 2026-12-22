@@ -704,7 +704,7 @@ func cborFieldName(field *reflect.StructField) viewName {
 		if key, err := strconv.Atoi(name); err == nil {
 			name = strconv.Itoa(key)
 		}
-		name = "\x00" + name
+		name += ",keyasint" // no text key has a comma
 	}
 	return viewName{name: name, tagged: tag != ""}
 }
