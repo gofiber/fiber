@@ -377,9 +377,6 @@ func (h *Hooks) runRouteHooks(route *Route, handlersOf func(*Hooks) []OnRouteHan
 	handlers := handlersOf(h)
 	mountPath := h.app.mountFields.mountPath
 	h.app.mutex.Unlock()
-	if len(handlers) == 0 {
-		return nil
-	}
 
 	cloned := *route
 	if mountPath != "" {
