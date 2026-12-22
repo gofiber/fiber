@@ -226,6 +226,10 @@ func (s *chainState) Close() error {
 	return nil
 }
 
+// CtxCopyOmits leaves the state out of a copy of the request (see fiber.CopyCtx): the
+// request returns it to the pool as it ends, and each Ctx of the copy has its own.
+func (*chainState) CtxCopyOmits() {}
+
 // reset returns the state to the shape a fresh one has. Split from Close so it
 // can be tested without handing the state to the pool, where another request
 // may already own it.

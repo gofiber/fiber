@@ -113,6 +113,9 @@ func Test_NewOriginList_Invalid(t *testing.T) {
 		"https://app.example.com:0443", "http://app.example.com:080", "https://app.example.com:08443", "https://app.example.com:00",
 		"https://*.example.com:0443", "https://[::1]:0443", "tauri://localhost:080", "https://app.example.com:",
 		"https://app.example.com:65536", "https://app.example.com:abc",
+		// Without a host, or with an empty label in it: a wildcard would allow every host written with a final dot.
+		"https://:8443", "https://*.:8443", "https://*.", "https://*..", "https://.", "https://..",
+		"https://.example.com", "https://*..example.com", "https://a..example.com", "https://example.com..",
 	} {
 		t.Run(entry, func(t *testing.T) {
 			t.Parallel()

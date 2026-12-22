@@ -26,8 +26,15 @@ import (
 // Ctx built of a copy is in no chain of handlers: Ctx.Next is not for it. The
 // Locals are the values the request held, not copies of them, so one a
 // middleware changes or releases as the request ends is seen changed. A string
-// Local is copied, since one read of the request, as Ctx.Get returns it, points
-// into memory the next request reuses; a string inside another value is not.
+// Local is copied, and so is a string key, since one read of the request, as
+// Ctx.Get returns it, points into memory the next request reuses; a string
+// inside another value is not.
+//
+// The context of Ctx.Context is the request's too, so it is canceled when that
+// is, as timeout.New does once its handler returned: give work that goes on
+// context.WithoutCancel of it. One derived from the Ctx itself, as
+// context.WithValue(c, key, value) is, still reads the Locals of that Ctx, by
+// then those of another request: derive it from Ctx.Context instead.
 type CtxCopy struct {
 	app    *App
 	ctx    context.Context //nolint:containedctx // c.Context() of a custom Ctx, which may keep it outside the Locals; nil for the default Ctx
@@ -63,7 +70,13 @@ func CopyCtx(c Ctx) *CtxCopy {
 	fctx.Request.Header.CopyTo(&k.header)
 	fctx.Request.URI().CopyTo(&k.uri)
 	fctx.VisitUserValuesAll(func(key, value any) {
+		if ctxcopy.Omits(value) {
+			return
+		}
 		// A string read of the request, as c.Get returns one, points into memory the next request reuses.
+		if s, ok := key.(string); ok {
+			key = strings.Clone(s)
+		}
 		if s, ok := value.(string); ok {
 			value = strings.Clone(s)
 		}
@@ -148,10 +161,17 @@ var copiedCtxPool sync.Pool
 // release gives back c, the Ctx built on cc, and cc.
 func (cc *copiedCtx) release(app *App, c CustomCtx) {
 	fctx := &cc.fctx
-	if !c.IsAbandoned() {
+	switch {
+	case !c.IsAbandoned():
 		// The response first, while the Ctx is still the handler's: closing its body stream may read the Ctx and its
 		// Locals, as the OnDiscard of an sse stream does, and store a Local, which is then taken off with the others.
 		fctx.Response.Reset()
+	case fctx.LastTimeoutErrorResponse() == nil:
+		// No server sends the response of a copy, so only here is its body stream closed: an sse stream, whose handler
+		// abandons the Ctx, waits for that to run its OnDiscard and to end its context. After a timeout response the
+		// reclaim closes it (see closeTimedOutResponse), since the handler may still run.
+		_ = fctx.Response.CloseBodyStream() //nolint:errcheck // the response is never sent
+	default:
 	}
 	// A handler that abandoned the Ctx goes on with it, as the handler of an sse stream does, and so with what the
 	// Ctx was built on: that is neither reset nor built on again, and is left to the garbage collector, or to the

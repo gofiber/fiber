@@ -465,11 +465,13 @@ func Test_CopyCtx_StringLocals(t *testing.T) {
 	buf := []byte("request-a")
 	k := copyOf(t, New(), func(c Ctx) {
 		c.Locals("id", utils.UnsafeString(buf))
+		c.Locals(utils.UnsafeString(buf), "under a key of the request")
 	})
 	copy(buf, "request-b")
 	c, done := k.Ctx()
 	defer done()
 	require.Equal(t, "request-a", c.Locals("id"))
+	require.Equal(t, "under a key of the request", c.Locals("request-a"))
 }
 
 // Test_CopyCtx_DoneTwice pins that a second call of the function Ctx returns gives nothing back: by then the pool
@@ -485,4 +487,64 @@ func Test_CopyCtx_DoneTwice(t *testing.T) {
 	second, doneSecond := k.Ctx()
 	defer doneSecond()
 	require.NotSame(t, first.RequestCtx(), second.RequestCtx())
+}
+
+// Test_CopyCtx_AbandonedStream closes the body stream of a context a handler abandoned as the context is given back,
+// as the server does for a request: an sse stream, which abandons its context, learns only so that nobody reads it.
+func Test_CopyCtx_AbandonedStream(t *testing.T) {
+	t.Parallel()
+	c, done := copyOf(t, New(), nil).Ctx()
+	var closed int
+	var user any
+	c.RequestCtx().Response.SetBodyStream(&closeStream{onClose: func() { closed, user = closed+1, c.Locals("user") }}, -1)
+	c.Abandon()
+	done()
+	require.Equal(t, 1, closed)
+	require.Equal(t, "alice", user)
+}
+
+// Test_CopyCtx_ContentEncoding reads no body on a context built of a copy of a request whose body was encoded, rather
+// than the error of decoding the body that was not copied, and still decodes one a handler gives the context.
+func Test_CopyCtx_ContentEncoding(t *testing.T) {
+	t.Parallel()
+	for _, encoding := range []string{"gzip", "br", "unknown"} {
+		t.Run(encoding, func(t *testing.T) {
+			t.Parallel()
+			k := copyOf(t, New(), func(c Ctx) { c.Request().Header.Set(HeaderContentEncoding, encoding) })
+			c, done := k.Ctx()
+			defer done()
+			require.Equal(t, encoding, c.Get(HeaderContentEncoding))
+			require.Empty(t, c.Body())
+			require.Equal(t, StatusOK, c.Response().StatusCode())
+			if encoding == "gzip" {
+				c.Request().SetBody(fasthttp.AppendGzipBytes(nil, []byte("written")))
+				require.Equal(t, "written", string(c.Body()))
+			}
+		})
+	}
+}
+
+// Test_CopyCtx_RewrittenTarget keeps the path and the query a handler gave the request before it was copied, also for
+// a target that begins with "//", which the Reset of a request reads anew from the request line.
+func Test_CopyCtx_RewrittenTarget(t *testing.T) {
+	t.Parallel()
+	for _, target := range []string{"/a/b?x=1", "//a/b?x=1", "//a/b?x=http://c"} {
+		t.Run(target, func(t *testing.T) {
+			t.Parallel()
+			fctx := new(fasthttp.RequestCtx)
+			fctx.Request.Header.SetHost("example.com")
+			fctx.Request.Header.SetRequestURI(target)
+			request := apptest.CtxFor(t, New(), fctx)
+			request.Path("/rewritten")
+			request.Request().URI().QueryArgs().Set("x", "2")
+			k := CopyCtx(request)
+			defer k.Release()
+			c, done := k.Ctx()
+			defer done()
+			require.Equal(t, "/rewritten", c.Path())
+			require.Equal(t, "2", c.Query("x"))
+			require.Equal(t, "example.com", c.Host())
+			require.Equal(t, target, c.OriginalURL())
+		})
+	}
 }

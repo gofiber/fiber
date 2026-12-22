@@ -21,3 +21,14 @@ func Test_Is(t *testing.T) {
 	copied.Init2(copyConn{}, nil, false)
 	require.True(t, Is(&copied))
 }
+
+type requestLocal struct{}
+
+func (requestLocal) CtxCopyOmits() {}
+
+func Test_Omits(t *testing.T) {
+	t.Parallel()
+	require.True(t, Omits(requestLocal{}))
+	require.False(t, Omits("plain"))
+	require.False(t, Omits(nil))
+}

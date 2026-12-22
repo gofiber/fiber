@@ -90,6 +90,10 @@ func (h *hold) Close() error {
 	return nil
 }
 
+// CtxCopyOmits leaves the hold out of a copy of the request (see fiber.CopyCtx): the request does not wait for a
+// handler that runs on the copy.
+func (*hold) CtxCopyOmits() {}
+
 // hijacked lets go of the response once the handler took the connection over. fasthttpadaptor takes the io.Closer
 // values off the RequestCtx on a hijack, the hold among them, and closes them on the handler's goroutine once the
 // handler returned, which is also when the reset that waits for the hold put back on the RequestCtx goes on: the

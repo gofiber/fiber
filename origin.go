@@ -51,10 +51,11 @@ type OriginList struct {
 // names every origin. The scheme may be any, so that the origin of an app's
 // own pages, as "tauri://localhost", can be listed. The space around an entry
 // is ignored. An entry that is none of these is refused with an error that is
-// ErrInvalidOrigin, and so is one without a scheme, or with a port that a
-// browser leaves out or writes otherwise, as "https://app.example.com:443" or
-// "https://app.example.com:08443", which no request would match: a mistake in
-// a list would refuse the pages it was meant to allow, or allow others.
+// ErrInvalidOrigin, and so is one without a scheme, one whose host is empty or
+// has an empty label, as "https://*.:8443" or "https://.example.com", and one
+// with a port that a browser leaves out or writes otherwise, as
+// "https://app.example.com:443" or "https://app.example.com:08443": a mistake
+// in a list would refuse the pages it was meant to allow, or allow others.
 func NewOriginList(entries ...string) (OriginList, error) {
 	var list OriginList
 	origins := make([]string, 0, len(entries))
@@ -69,8 +70,8 @@ func NewOriginList(entries ...string) (OriginList, error) {
 		if !found || scheme == "" {
 			return OriginList{}, invalidOrigin(entry)
 		}
-		// So would one with a port that a browser writes otherwise, or not at all.
-		if u, err := url.Parse(trimmed); err == nil && !portAsSent(scheme, u) {
+		// So would one with a port that a browser writes otherwise, or not at all, or with a host no page has.
+		if u, err := url.Parse(trimmed); err == nil && (!portAsSent(scheme, u) || !namesHost(u)) {
 			return OriginList{}, invalidOrigin(entry)
 		}
 		origins = append(origins, entry)
@@ -81,6 +82,14 @@ func NewOriginList(entries ...string) (OriginList, error) {
 	}
 	list.allowed = allowed
 	return list, nil
+}
+
+// namesHost reports whether u, an entry, has a host a page can have, after the "*." of one that names subdomains: one
+// that is not empty and has no empty label but the root's, which a final dot stands for. The wildcard of
+// "https://*.:8443" would allow every host written with a final dot.
+func namesHost(u *url.URL) bool {
+	host := strings.TrimSuffix(strings.TrimPrefix(u.Hostname(), "*."), ".")
+	return host != "" && host[0] != '.' && host[len(host)-1] != '.' && !strings.Contains(host, "..")
 }
 
 // portAsSent reports whether u, an entry of scheme, has its port as a browser writes the port of an origin: not at

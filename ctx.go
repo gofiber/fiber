@@ -924,7 +924,8 @@ func (c *DefaultCtx) Reset(fctx *fasthttp.RequestCtx) {
 	c.firstMatchIndex = -1
 	c.route = nil
 	// Set paths
-	if target := fctx.Request.Header.RequestURI(); len(target) > 1 && target[0] == '/' && target[1] == '/' {
+	if target := fctx.Request.Header.RequestURI(); len(target) > 1 && target[0] == '/' && target[1] == '/' && !isCopied(fctx) {
+		// The URI of a copy was read so by the request's own Reset, and holds what its handlers changed since.
 		wiretarget.ReadAsOriginForm(fctx, target)
 	}
 	uri := fctx.URI()
