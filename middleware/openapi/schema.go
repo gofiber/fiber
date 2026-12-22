@@ -1018,10 +1018,11 @@ func encodedLength(n int64) int64 {
 	return 4 * ((n + 2) / 3)
 }
 
-// splitRuleParams splits on whitespace except inside single quotes, as the validator does.
+// splitRuleParams splits on whitespace except inside single quotes, as the validator does with '[^']*'|\S+, whose
+// whitespace has no vertical tab.
 func splitRuleParams(value string) []string {
 	var params []string
-	isSpace := func(c byte) bool { return c == ' ' || c == '\t' || c == '\n' }
+	isSpace := func(c byte) bool { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' }
 	for i := 0; i < len(value); {
 		if isSpace(value[i]) {
 			i++

@@ -400,6 +400,8 @@ func Test_splitRuleParams(t *testing.T) {
 		"'red green' 'blue yellow'": {"red green", "blue yellow"},
 		"'in progress'  done":       {"in progress", "done"},
 		"a'b'":                      {"ab"},
+		"a\tb\nc\rd\fe":             {"a", "b", "c", "d", "e"},
+		"a\vb":                      {"a\vb"},
 	} {
 		require.Equal(t, want, splitRuleParams(in), in)
 	}
