@@ -1024,14 +1024,15 @@ resolve to the **request**; use `c.Res().Get()`, `c.Res().GetHeaders()`, `c.Res(
   though a `206` has to carry the `Vary` of the `200` to the same request
   ([RFC 9110, Section 15.3.7](https://www.rfc-editor.org/rfc/rfc9110#section-15.3.7)): a cache could hand them to a
   client that had asked for, and would have got, the compressed file.
-- **SendFile() and the static middleware, compressed copies**: With `Compress`, the compressed copy of a file is kept
-  in memory, at most 64 MiB of them in the process, and no longer written next to the file under a suffix such as
-  `.fiber.gz`. There it was a file of its own: a route that guards the file does not cover its name, it stayed when
-  the file was deleted, and whatever lay under that name was sent for the file. The default suffixes are no longer
-  looked for, and a name that ends in one of them, or in fasthttp's `.fasthttp.gz`, `.fasthttp.br` or `.fasthttp.zst`,
-  is not found. A copy that your build puts there under a suffix from `CompressedFileSuffixes` is still sent, unless
-  it is older than the file; it is then left alone, where it used to be overwritten. Delete the copies that earlier
-  versions wrote, see [Static](./middleware/static.md#serving-pre-compressed-files).
+- **SendFile() and the static middleware, compressed copies**: With `Compress`, the compressed copy of a file on
+  disk is kept in memory, at most 64 MiB of them in the process, and no longer written next to the file under a suffix
+  such as `.fiber.gz`. There it was a file of its own: a route that guards the file does not cover its name, it stayed
+  when the file was deleted, and whatever lay under that name was sent for the file. The default suffixes are no longer
+  looked for, and a file whose name ends in one of them, or in fasthttp's `.fasthttp.gz`, `.fasthttp.br` or
+  `.fasthttp.zst`, is not found, unless it is itself the root given to the static middleware. A copy that your build
+  puts there under a suffix from `CompressedFileSuffixes` is still sent, unless it is a second or more older than the
+  file; it is then left alone, where it used to be overwritten. Delete the copies that earlier versions wrote, see
+  [Static](./middleware/static.md#serving-pre-compressed-files).
 - **Static middleware, with `StrictRouting`**: The `Location` of the redirect to a directory's spelling with the slash
   is always a path on the host that was asked. One that starts with `//`, as a request served outside a route or under
   a route whose prefix starts with `//` can, is written behind `/.` (`/.//name/`); it used to name another host.
@@ -1204,7 +1205,7 @@ Fiber v3 introduces a new binding mechanism that binds request data to structs f
 - Custom converters registered with `binder.ParserType.ConverterE` can report why a value failed to bind. [Learn more](./api/bind.md#setparserdecoder).
 - Support multipart file binding for `*multipart.FileHeader`, `*[]*multipart.FileHeader`, and `[]*multipart.FileHeader` field types.
 - Support for unified binding (`Bind().All()`) with defined precedence order: (URI -> Body -> Query -> Headers -> Cookies). A struct can customize the order for all its fields with one `binding_source` tag on any top-level field. [Learn more](./api/bind.md#all).
-- Support MsgPack binding for request body. The body has to start with a complete MessagePack value whose arrays and maps nest at most 10,000 deep, or it fails the bind before `MsgPackDecoder` gets it. [Learn more](./guide/advance-format.md#msgpack).
+- Support MsgPack binding for request body. The body has to start with a complete MessagePack value whose arrays and maps nest at most 10,000 deep, or it fails the bind before `MsgPackDecoder` gets it. An empty body is left to the decoder. [Learn more](./guide/advance-format.md#msgpack).
 - An XML, MsgPack or CBOR decoder that panics on a request body fails the bind like one that returns an error, instead of ending a server that does not use the Recover middleware. [Learn more](./api/bind.md#body).
 - A request body that `c.Body()` cannot read fails `Body`, `JSON`, `XML`, `MsgPack`, `CBOR` and `All` with the status `c.Body()` answers it with: `415 Unsupported Media Type` for a `Content-Encoding` that is not undone, with the accepted codings in `Accept-Encoding` ([RFC 9110, Section 12.5.3](https://www.rfc-editor.org/rfc/rfc9110#section-12.5.3)), `501` for `compress` or `x-compress`, and `413` for a body past `BodyLimit`, on the default context: a [custom context](./api/app.md#newwithcustomctx) is read through its own `Body` method, and its decoders are still given the text of the error, as below. `c.Body()` returns the text of such an error in the body's place, and the decoders took that text for the payload: a JSON bind failed with `invalid character 'U'`, which `WithAutoHandling` answered `400` and the default error handler `500`, and a CBOR or MsgPack bind could succeed with a value read from the text. [Learn more](./api/bind.md#body).
 - `Bind().Body()` and `Bind().All()` read the structured syntax suffix of a media type after its last `+`, where it always stands ([RFC 6838, Section 4.2](https://www.rfc-editor.org/rfc/rfc6838#section-4.2)). A subtype with more than one, such as `application/did+ld+json` or `application/vc+ld+json`, was read from the first `+`, as `application/ld+json`, and answered `422 Unprocessable Entity`; it now binds as JSON. A custom binder registered for `application/ld+json` no longer receives those types.
@@ -2664,7 +2665,7 @@ The static middleware opens the name the router matched and does not percent-dec
 
 An empty root on disk is refused: `New` panics instead of serving the filesystem root, so an unset variable cannot expose every file the process can read; use `"."` for the working directory, and `FS` for an empty root that means the root of that file system. A directory root on disk is confined: a symbolic link that leaves it, and an absolute link even when it points inside, is handled like a missing file. Set `AllowSymlinksOutsideRoot` to follow such links. A file root, and a root given through `FS`, are not confined.
 
-With `Compress`, the compressed copies are kept in memory. `app.Static()` wrote them next to the files, such as `app.js.fiber.gz` for `app.js`. They are no longer sent or updated, so delete them; [Static](./middleware/static.md#serving-pre-compressed-files) has the command.
+With `Compress`, the compressed copies are kept in memory. `app.Static()` wrote them next to the files, such as `app.js.fiber.gz` for `app.js`. The middleware neither looks for them nor updates them, so delete them; [Static](./middleware/static.md#serving-pre-compressed-files) has the command.
 
 #### Trusted Proxies
 

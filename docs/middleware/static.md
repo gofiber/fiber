@@ -145,16 +145,18 @@ With `Compress`, a file that has a compressed copy next to it under the suffix o
 
 - The suffixes are set on the app with `CompressedFileSuffixes`, not on the middleware. Only the `gzip`, `br` and `zstd` keys are allowed; entries you leave out or set to `""` get Fiber's defaults (`.fiber.gz`, `.fiber.br`, `.fiber.zst`), under which no copy is looked for. Any other key, a suffix that is only whitespace or contains a path separator or `..`, or two suffixes that are equal case-insensitively make `fiber.New` panic.
 - A copy whose original was modified a second or more after it counts as stale and is not used, so compress the files after the build writes them.
-- What is kept in memory takes at most 64 MiB for the whole process, `SendFile` included. Past that, the copy that was not asked for the longest makes room, and its file is compressed again for the next client that asks. A file larger than 8 MiB, or one that compression hardly makes smaller, such as an image, goes out as it is stored; a copy next to it is sent whatever its size.
+- The compressed copies in memory take at most 64 MiB for the whole process, `SendFile` included. Past that, the copy that was not asked for the longest makes room, and its file is compressed again for the next client that asks. Files from an `FS` do not count towards this: each file server keeps their compressed copies for `CacheDuration`, however much memory they take. A file larger than 8 MiB, or one that compression hardly makes smaller, such as an image, goes out as it is stored; a copy next to it is sent whatever its size.
 - Without `Compress`, the original is served and the copies are not used.
 
 :::caution Delete the copies that earlier versions wrote
-Earlier versions wrote the compressed copy of a file next to it. It stayed there when the file was deleted, under a name that a route guarding the file does not cover. A name that ends in `.fiber.gz`, `.fiber.br`, `.fiber.zst`, `.fasthttp.gz`, `.fasthttp.br` or `.fasthttp.zst` is now handled like a missing file, but another server for the same directory would still send it, so delete those files:
+Earlier versions wrote the compressed copy of a file next to it. It stayed there when the file was deleted, under a name that a route guarding the file does not cover. In a directory you serve, a name that ends in `.fiber.gz`, `.fiber.br`, `.fiber.zst`, `.fasthttp.gz`, `.fasthttp.br` or `.fasthttp.zst` is now handled like a missing file, but another server for the same directory would still send it, so delete those files:
 
 ```sh
-find ./public -type f \( -name '*.fiber.gz' -o -name '*.fiber.br' -o -name '*.fiber.zst' \
+find ./dist/ -type f \( -name '*.fiber.gz' -o -name '*.fiber.br' -o -name '*.fiber.zst' \
   -o -name '*.fasthttp.gz' -o -name '*.fasthttp.br' -o -name '*.fasthttp.zst' \) -delete
 ```
+
+Run it for every directory you serve files from, and for every directory that a symbolic link in one of them leads to: `find` does not follow those links, but the file server may have.
 
 With suffixes of your own in `CompressedFileSuffixes`, the copies were written under those, where nothing tells them from the ones your build made. Delete them all and run the build again.
 :::
