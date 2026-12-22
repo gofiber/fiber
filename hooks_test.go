@@ -1,12 +1,18 @@
 package fiber
 
 import (
+	"bufio"
 	"bytes"
 	"cmp"
+	"encoding/hex"
 	"errors"
+	"mime/multipart"
+	"net/http/httptest"
 	"os"
+	"reflect"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -16,6 +22,7 @@ import (
 	"github.com/shamaton/msgpack/v3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/valyala/fasthttp"
 	"github.com/valyala/fasthttp/fasthttputil"
 	"github.com/valyala/fasthttp/prefork"
 
@@ -1125,4 +1132,285 @@ func Test_Hook_OnResponseHandlers(t *testing.T) {
 	app.Get("/", testSimpleHandler)
 	apptest.Expect(t, app, "/", StatusOK)
 	require.Equal(t, []int{1, 2, 3}, order)
+}
+
+// onReadCtx is a custom context that changes nothing.
+type onReadCtx struct{ DefaultCtx }
+
+// onReadApps makes an app with each kind of context.
+func onReadApps() map[string]func(config ...Config) *App {
+	return map[string]func(config ...Config) *App{
+		"default context": New,
+		"custom context": func(config ...Config) *App {
+			return NewWithCustomCtx(func(app *App) CustomCtx { return &onReadCtx{DefaultCtx: *NewDefaultCtx(app)} }, config...)
+		},
+	}
+}
+
+// Test_Hook_OnReadReportsEachRead reads each source with the method of Ctx and with the generic function, and compares
+// what the hook is told: one read each, with the type the value is parsed into.
+func Test_Hook_OnReadReportsEachRead(t *testing.T) {
+	t.Parallel()
+	text, number, file := reflect.TypeFor[string](), reflect.TypeFor[int](), reflect.TypeFor[*multipart.FileHeader]()
+	for _, tc := range []struct {
+		want any
+		read func(c Ctx) any
+		name string
+		data ReadData
+	}{
+		{name: "Params", read: func(c Ctx) any { return c.Params("id") }, want: "7", data: ReadData{Type: text, Key: "id", Source: BindSourceURI}},
+		{name: "generic Params", read: func(c Ctx) any { return Params[int](c, "id") }, want: 7, data: ReadData{Type: number, Key: "id", Source: BindSourceURI}},
+		{name: "Query", read: func(c Ctx) any { return c.Query("page") }, want: "2", data: ReadData{Type: text, Key: "page", Source: BindSourceQuery}},
+		{name: "generic Query", read: func(c Ctx) any { return Query[int](c, "page") }, want: 2, data: ReadData{Type: number, Key: "page", Source: BindSourceQuery}},
+		{name: "a default", read: func(c Ctx) any { return Query(c, "size", 20) }, want: 20, data: ReadData{Type: number, Key: "size", Source: BindSourceQuery}},
+		{name: "Get", read: func(c Ctx) any { return c.Get("X-Count") }, want: "3", data: ReadData{Type: text, Key: "X-Count", Source: BindSourceHeader}},
+		{name: "GetReqHeader", read: func(c Ctx) any { return GetReqHeader[int](c, "X-Count") }, want: 3, data: ReadData{Type: number, Key: "X-Count", Source: BindSourceHeader}},
+		{name: "Cookies", read: func(c Ctx) any { return c.Cookies("theme") }, want: "dark", data: ReadData{Type: text, Key: "theme", Source: BindSourceCookie}},
+		{name: "FormValue", read: func(c Ctx) any { return c.FormValue("title") }, want: "Hi", data: ReadData{Type: text, Key: "title", Source: ReadSourceForm}},
+		{name: "FormFile", read: func(c Ctx) any {
+			header, err := c.FormFile("avatar")
+			if err != nil {
+				return err
+			}
+			return header.Filename
+		}, want: "a.png", data: ReadData{Type: file, Key: "avatar", Source: ReadSourceFile}},
+		{name: "Req", read: func(c Ctx) any { return c.Req().Query("page") }, want: "2", data: ReadData{Type: text, Key: "page", Source: BindSourceQuery}},
+	} {
+		for kind, newApp := range onReadApps() {
+			t.Run(tc.name+", "+kind, func(t *testing.T) {
+				t.Parallel()
+				app := newApp()
+				var got []ReadData
+				app.Hooks().OnRead(func(c Ctx, data ReadData) {
+					require.IsType(t, app.AcquireCtx(&fasthttp.RequestCtx{}), c, "the context the app's handlers receive")
+					got = append(got, data)
+				})
+				var value any
+				app.Post("/orders/:id", func(c Ctx) error { value = tc.read(c); return nil })
+				body := "--b\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nHi\r\n" +
+					"--b\r\nContent-Disposition: form-data; name=\"avatar\"; filename=\"a.png\"\r\n\r\npng\r\n--b--\r\n"
+				req := httptest.NewRequest(MethodPost, "/orders/7?page=2", strings.NewReader(body))
+				req.Header.Set(HeaderContentType, "multipart/form-data; boundary=b")
+				req.Header.Set("X-Count", "3")
+				req.Header.Set(HeaderCookie, "theme=dark")
+				apptest.Expect(t, app, req, StatusOK)
+				require.Equal(t, tc.want, value)
+				require.Equal(t, []ReadData{tc.data}, got)
+			})
+		}
+	}
+}
+
+// Test_Hook_OnReadTellsTheReader pins which handler a read is reported of: the one at Handler of c.Route(), but for a
+// read AfterNext, whose reader is one in front of it. Binds tell the same.
+func Test_Hook_OnReadTellsTheReader(t *testing.T) {
+	t.Parallel()
+	type seen struct {
+		key, route string
+		handler    int
+		afterNext  bool
+	}
+	read := func(key string, next func(c Ctx) error) Handler {
+		return func(c Ctx) error {
+			c.Get(key + "-before")
+			err := next(c)
+			c.Get(key + "-after")
+			var bound struct {
+				A string `header:"A"`
+			}
+			return errors.Join(err, c.Bind().Header(&bound))
+		}
+	}
+	onNext := func(c Ctx) error { return c.Next() }
+	restart := func(c Ctx) error {
+		if c.Query("again") != "" {
+			return c.Next()
+		}
+		c.Request().URI().SetQueryString("again=1")
+		if err := c.Next(); err != nil {
+			return err
+		}
+		return c.RestartRouting()
+	}
+	for _, tc := range []struct {
+		register func(app *App)
+		name     string
+		target   string
+		want     []seen // of the reads; the binds after a handler's own after are checked beside them
+	}{
+		{name: "a chain", target: "/a/x", register: func(app *App) {
+			app.Use("/a", read("use", onNext))
+			app.Get("/a/x", read("one", onNext), read("two", func(Ctx) error { return nil }))
+		}, want: []seen{
+			{"use-before", "/a", 0, false},
+			{"one-before", "/a/x", 0, false},
+			{"two-before", "/a/x", 1, false},
+			{"two-after", "/a/x", 1, false},
+			{"one-after", "/a/x", 1, true},
+			{"use-after", "/a/x", 1, true},
+		}},
+		{name: "handlers behind a second call of Next", target: "/a", register: func(app *App) {
+			app.Use(func(c Ctx) error { return errors.Join(c.Next(), c.Next()) })
+			app.Get("/a", read("one", func(Ctx) error { return nil }), read("two", func(Ctx) error { return nil }))
+		}, want: []seen{{"one-before", "/a", 0, false}, {"one-after", "/a", 0, false}, {"two-before", "/a", 1, false}, {"two-after", "/a", 1, false}}},
+		{name: "routing restarted once the handlers returned", target: "/r", register: func(app *App) {
+			app.Use(restart)
+			app.Get("/r", read("one", func(Ctx) error { return nil }))
+		}, want: []seen{{"one-before", "/r", 0, false}, {"one-after", "/r", 0, false}, {"one-before", "/r", 0, false}, {"one-after", "/r", 0, false}}},
+		{name: "an error handler", target: "/fails", register: func(app *App) {
+			app.Get("/fails", func(Ctx) error { return ErrTeapot })
+		}, want: []seen{{"error-before", "/fails", 0, true}, {"error-after", "/fails", 0, true}}},
+		{name: "an error handler for a path no route has", target: "/nope", want: []seen{{"error-before", "/nope", 0, true}, {"error-after", "/nope", 0, true}}},
+		{name: "a handler that calls the error handler", target: "/x", register: func(app *App) {
+			app.Get("/x", read("one", func(c Ctx) error { return c.App().ErrorHandler(c, ErrTeapot) }))
+		}, want: []seen{
+			{"one-before", "/x", 0, false}, {"error-before", "/x", 0, true}, {"error-after", "/x", 0, true}, {"one-after", "/x", 0, false},
+		}},
+	} {
+		for kind, newApp := range onReadApps() {
+			t.Run(tc.name+", "+kind, func(t *testing.T) {
+				t.Parallel()
+				app := newApp(Config{ErrorHandler: func(c Ctx, _ error) error {
+					return read("error", func(c Ctx) error { return c.SendStatus(StatusTeapot) })(c)
+				}})
+				var got []seen
+				app.Hooks().OnRead(func(c Ctx, data ReadData) {
+					if data.Source == BindSourceHeader {
+						got = append(got, seen{data.Key, c.Route().Path, data.Handler, data.AfterNext})
+					}
+				})
+				app.Hooks().OnBind(func(_ Ctx, data BindData) {
+					require.Equal(t, got[len(got)-1].afterNext, data.AfterNext, "the bind behind %s", got[len(got)-1].key)
+				})
+				if tc.register != nil {
+					tc.register(app)
+				}
+				apptest.Do(t, app, apptest.Req(MethodGet, tc.target))
+				require.Equal(t, tc.want, got)
+			})
+		}
+	}
+}
+
+// Test_Hook_OnReadOfAStream pins that the handler of a stream, which runs once the middleware in front returned, is
+// still the reader: it keeps the context, as the sse middleware does.
+func Test_Hook_OnReadOfAStream(t *testing.T) {
+	t.Parallel()
+	for kind, newApp := range onReadApps() {
+		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
+			app := newApp()
+			got := map[string]ReadData{}
+			var route string
+			app.Hooks().OnRead(func(c Ctx, data ReadData) { got[data.Key], route = data, c.Route().Path })
+			app.Use(func(c Ctx) error {
+				err := c.Next()
+				c.Get("X-Log")
+				return err
+			})
+			app.Get("/events", passHandler, func(c Ctx) error {
+				c.Abandon()
+				return c.SendStream(&onReadStream{value: func() string { return c.Query("topic") }})
+			})
+			apptest.ExpectBody(t, app, "/events?topic=news", StatusOK, "news")
+			require.True(t, got["X-Log"].AfterNext, "the middleware in front")
+			require.Equal(t, ReadData{Type: reflect.TypeFor[string](), Key: "topic", Source: BindSourceQuery, Handler: 1}, got["topic"])
+			require.Equal(t, "/events", route)
+		})
+	}
+}
+
+// onReadStream is a body that is made when the server first reads it.
+type onReadStream struct {
+	value func() string
+	body  *strings.Reader
+}
+
+func (s *onReadStream) Read(p []byte) (int, error) {
+	if s.body == nil {
+		s.body = strings.NewReader(s.value())
+	}
+	return s.body.Read(p) //nolint:wrapcheck // io.EOF must stay as it is
+}
+
+func passHandler(c Ctx) error { return c.Next() }
+
+// Test_Hook_OnReadWhileStreaming pins that a goroutine that writes a stream may read the request while the middleware
+// in front does, with the hook on. The race detector is what fails here.
+func Test_Hook_OnReadWhileStreaming(t *testing.T) {
+	t.Parallel()
+	app := New()
+	app.Hooks().OnRead(func(Ctx, ReadData) {})
+	app.Use(func(c Ctx) error {
+		err := c.Next()
+		for range 50 {
+			c.Query("topic")
+		}
+		return err
+	})
+	app.Get("/", func(c Ctx) error {
+		c.Abandon()
+		c.Query("topic") // parses the query string, which only one goroutine may do
+		return c.SendStreamWriter(func(w *bufio.Writer) {
+			for range 50 {
+				_, _ = w.WriteString(c.Query("topic")) //nolint:errcheck // the body is compared
+			}
+		})
+	})
+	for range 20 {
+		apptest.ExpectBody(t, app, "/?topic=a", StatusOK, strings.Repeat("a", 50))
+	}
+}
+
+// Test_Hook_OnReadSkips pins what is not reported: what the core reads itself, and what a handler of the hook reads
+// with the context it receives.
+func Test_Hook_OnReadSkips(t *testing.T) {
+	t.Parallel()
+	for kind, newApp := range onReadApps() {
+		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
+			app := newApp()
+			var keys []string
+			app.Hooks().OnRead(func(c Ctx, data ReadData) {
+				keys = append(keys, data.Key)
+				require.Equal(t, "2", c.Query("page"))
+				require.Equal(t, 2, Query[int](c, "page"))
+				require.Equal(t, 7, Params[int](c, "id"))
+			})
+			app.Get("/x/:id", func(c Ctx) error {
+				c.RequestID()
+				if _, err := c.Range(100); err != nil {
+					return err
+				}
+				c.Query("mine")
+				Params[int](c, "id")
+				return c.Redirect().Back("/")
+			})
+			flash := hex.EncodeToString([]byte{0x90}) // an empty list of messages
+			req := apptest.Req(MethodGet, "/x/7?page=2", apptest.WithHeader(HeaderReferer, "http://example.com/"), apptest.WithHeader(HeaderRange, "bytes=0-9"),
+				apptest.WithHeader(HeaderCookie, FlashCookieName+"="+flash))
+			apptest.Expect(t, app, req, StatusSeeOther)
+			require.Equal(t, []string{"mine", "id"}, keys)
+		})
+	}
+}
+
+// Test_Hook_OnReadHandlers pins that the handlers run in the order they were registered, that a nil one is dropped, and
+// that the reads after one that panicked are reported again.
+func Test_Hook_OnReadHandlers(t *testing.T) {
+	t.Parallel()
+	app := New()
+	app.Hooks().OnRead(nil)
+	require.Nil(t, app.hooks.onRead.Load())
+	var order []int
+	app.Hooks().OnRead(func(Ctx, ReadData) { order = append(order, 1) }, nil, func(_ Ctx, data ReadData) {
+		order = append(order, 2)
+		if data.Key == "bad" {
+			panic("bad")
+		}
+	})
+	c := apptest.Ctx(t, app)
+	require.Panics(t, func() { c.Query("bad") })
+	c.Query("good")
+	require.Equal(t, []int{1, 2, 1, 2}, order)
 }

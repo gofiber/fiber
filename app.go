@@ -150,6 +150,9 @@ type App struct {
 	autoHeadStackLen int
 	latestRegID      uint64
 	routesRevision   atomic.Uint64
+	// tellsReader is set once a hook for binds or reads has a handler, which is told whether c.Next() has returned to
+	// the handler that binds or reads. No request keeps track of that without one.
+	tellsReader atomic.Bool
 	// holdsAutoHead is set once an automatic HEAD route was placed in the stack: until
 	// then there is none for a HEAD registration to replace (pruneAutoHeadRouteLocked).
 	holdsAutoHead bool
@@ -1863,7 +1866,7 @@ func (app *App) ErrorHandler(ctx Ctx, err error) error {
 
 	// Fast path: no mounted sub-apps, so no prefix lookup is needed
 	if len(app.mountFields.appListKeys) == 0 && len(app.mountFields.domainAppList) == 0 {
-		return app.config.ErrorHandler(ctx, err)
+		return app.runErrorHandler(app.config.ErrorHandler, ctx, err)
 	}
 
 	var (
@@ -1912,10 +1915,18 @@ func (app *App) ErrorHandler(ctx Ctx, err error) error {
 	}
 
 	if mountedErrHandler != nil {
-		return mountedErrHandler(ctx, err)
+		return app.runErrorHandler(mountedErrHandler, ctx, err)
 	}
 
-	return app.config.ErrorHandler(ctx, err)
+	return app.runErrorHandler(app.config.ErrorHandler, ctx, err)
+}
+
+// runErrorHandler runs an error handler, whose reads and binds are reported as those of no handler of the route.
+func (app *App) runErrorHandler(handler ErrorHandler, ctx Ctx, err error) error {
+	if app.tellsReader.Load() {
+		return ctx.runErrorHandler(handler, ctx, err)
+	}
+	return handler(ctx, err)
 }
 
 const (

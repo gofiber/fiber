@@ -39,6 +39,9 @@ type (
 	// OnResponseHandler runs once for each request the router answered, when its response is complete, and receives the
 	// request's context.
 	OnResponseHandler = func(c Ctx)
+	// OnReadHandler runs each time a value is read from the request by its name, before it is read, and receives the
+	// request's context and what is read.
+	OnReadHandler = func(c Ctx, data ReadData)
 )
 
 // Hooks is a struct to use it with App.
@@ -52,6 +55,8 @@ type Hooks struct {
 	onEncode atomic.Pointer[[]OnEncodeHandler]
 	// onResponse is read once for each request, in the same way.
 	onResponse atomic.Pointer[[]OnResponseHandler]
+	// onRead is read on every read of a named value, in the same way.
+	onRead atomic.Pointer[[]OnReadHandler]
 
 	// Hooks
 	onRoute        []OnRouteHandler
@@ -349,6 +354,7 @@ func (h *Hooks) OnMount(handler ...OnMountHandler) {
 // the request's goroutine, for every request, so keep it cheap. Register it during setup; a nil handler is ignored.
 func (h *Hooks) OnBind(handler ...OnBindHandler) {
 	addRequestHandlers(h.app, &h.onBind, handler)
+	h.app.tellsReader.Store(h.onBind.Load() != nil || h.onRead.Load() != nil)
 }
 
 // OnEncode is a hook to execute user functions each time JSON, XML, CBOR or MsgPack writes a value to the response of
@@ -384,9 +390,22 @@ func runOnResponse(c Ctx, handlers []OnResponseHandler) {
 	}
 }
 
+// OnRead is a hook to execute user functions each time a value is read from a request by its name: with Params, Query,
+// Get, Cookies, FormValue and FormFile of Ctx, and with the functions Params, Query and GetReqHeader, which tell the type
+// the value is parsed into. It runs before the value is read, whether the request has it or not, once for each call. The
+// methods that return every value, such as Queries, those for one header, such as UserAgent, and c.Bind() are not
+// reported, nor is what Fiber reads itself outside its middleware, what a handler of the hook reads with the context it
+// receives, or what is read after a timeout answered the request. It runs on the goroutine of the reader, for every
+// request, so keep it cheap. Two goroutines of one request that read at the same time may be reported as one. Register
+// it during setup; a nil handler is ignored.
+func (h *Hooks) OnRead(handler ...OnReadHandler) {
+	addRequestHandlers(h.app, &h.onRead, handler)
+	h.app.tellsReader.Store(h.onBind.Load() != nil || h.onRead.Load() != nil)
+}
+
 // requestHandler is the type of the handlers of a hook that runs while requests are served.
 type requestHandler interface {
-	OnBindHandler | OnEncodeHandler | OnResponseHandler
+	OnBindHandler | OnEncodeHandler | OnResponseHandler | OnReadHandler
 }
 
 // addRequestHandlers registers the handlers of a hook that runs while requests are served, which reads them without a

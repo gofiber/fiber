@@ -1512,3 +1512,43 @@ func Test_Timeout_CopyCtx(t *testing.T) {
 	require.ErrorIs(t, apptest.Recv(t, copied, time.Second, "the copy did not time out"), fiber.ErrServiceUnavailable)
 	require.NotNil(t, fctx.LastTimeoutErrorResponse())
 }
+
+// Test_Timeout_HooksWhileTheHandlerRunsOn pins that a handler that was given up on and the middleware in front of it
+// can read a request at the same time with a hook that reports reads, and that neither is reported from then on. The
+// race detector is what fails here.
+func Test_Timeout_HooksWhileTheHandlerRunsOn(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	var late atomic.Int64
+	app.Hooks().OnRead(func(_ fiber.Ctx, data fiber.ReadData) {
+		if data.Key == "late" {
+			late.Add(1)
+		}
+	})
+	running := make(chan struct{})
+	readLate := func(c fiber.Ctx) {
+		for range 20 {
+			c.Params("late")
+			fiber.Params[int](c, "late")
+		}
+	}
+	app.Use("/:late", func(c fiber.Ctx) error {
+		err := c.Next()
+		<-running
+		readLate(c)
+		return err
+	}, New(func(c fiber.Ctx) error { return c.Next() }, Config{Timeout: time.Millisecond}))
+	app.Get("/:late", func(c fiber.Ctx) error {
+		<-c.Context().Done()
+		for !c.IsAbandoned() {
+			time.Sleep(time.Microsecond)
+		}
+		running <- struct{}{}
+		readLate(c)
+		return nil
+	})
+	for range 50 {
+		apptest.Expect(t, app, "/7", fiber.StatusServiceUnavailable)
+	}
+	require.Zero(t, late.Load())
+}

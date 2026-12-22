@@ -77,6 +77,7 @@ type DefaultCtx struct {
 	firstMatchIndex        int                          // Pre-resolved endpoint index from the SkipUnmatchedRoutes lookahead; -1 when unused
 	methodInt              int                          // HTTP method INT equivalent
 	isAbandoned            atomic.Bool                  // If true, ctx won't be pooled until ForceRelease is called
+	reader                 atomic.Uint32                // What the reads and binds are reported with; see readerAfterNext
 	isMatched              bool                         // Non use route matched
 	shouldSkipNonUseRoutes bool                         // Skip non-use routes while iterating middleware
 	isUserContextSet       bool                         // User context was stored in fasthttp user values
@@ -369,6 +370,9 @@ func (c *DefaultCtx) ClientHelloInfo() *tls.ClientHelloInfo {
 func (c *DefaultCtx) Next() error {
 	// Increment handler index
 	c.indexHandler++
+	if c.app.tellsReader.Load() {
+		return c.nextTellingReader()
+	}
 
 	// Did we execute all route handlers?
 	if c.indexHandler < len(c.route.Handlers) {
@@ -386,6 +390,53 @@ func (c *DefaultCtx) Next() error {
 	return err
 }
 
+// The bits of DefaultCtx.reader. A goroutine that a handler started may read beside the handlers in front of it, so
+// they are atomic, and they share one field, as the context fills its cache lines to the last byte.
+const (
+	// readerAfterNext is set when Next has returned to the running handler, or the ErrorHandler runs: the handler at
+	// indexHandler of route is not the running one then. It is kept only for an app with a hook that is told it.
+	readerAfterNext uint32 = 1 << iota
+	// readerReported is set while the OnRead handlers run, whose own reads are not reported.
+	readerReported
+)
+
+// nextTellingReader is Next, once it has moved on, for an app whose hooks are told which handler binds or reads.
+func (c *DefaultCtx) nextTellingReader() error {
+	c.reader.And(^readerAfterNext)
+	var err error
+	switch {
+	case c.indexHandler < len(c.route.Handlers):
+		err = c.route.Handlers[c.indexHandler](c.ctxForHandlers())
+	case c.handlerCtx != nil:
+		_, err = c.app.nextCustom(c.handlerCtx)
+	default:
+		_, err = c.app.next(c)
+	}
+	c.reader.Or(readerAfterNext)
+	return err
+}
+
+// timedOut reports whether a timeout answered the request, as the timeout middleware does. The handler it gave up on
+// then runs beside those in front of it, so nothing tells which of them reads. IsAbandoned orders the read of the answer.
+func (c *DefaultCtx) timedOut() bool {
+	return c.isAbandoned.Load() && c.fasthttp.LastTimeoutErrorResponse() != nil
+}
+
+// isAfterNext reports whether the running handler need not be the one at indexHandler of route.
+func (c *DefaultCtx) isAfterNext() bool {
+	return c.timedOut() || c.reader.Load()&readerAfterNext != 0
+}
+
+// runErrorHandler runs an error handler, whose binds and reads are those of no handler of the route.
+func (c *DefaultCtx) runErrorHandler(handler ErrorHandler, ctx Ctx, err error) error {
+	was := c.reader.Or(readerAfterNext)
+	err = handler(ctx, err)
+	if was&readerAfterNext == 0 {
+		c.reader.And(^readerAfterNext)
+	}
+	return err
+}
+
 // RestartRouting instead of going to the next handler. This may be useful after
 // changing the request path. Note that handlers might be executed again.
 func (c *DefaultCtx) RestartRouting() error {
@@ -396,11 +447,14 @@ func (c *DefaultCtx) RestartRouting() error {
 	c.indexRoute = -1
 	// Path may have changed; invalidate the lookahead index
 	c.firstMatchIndex = -1
+	c.reader.And(^readerAfterNext)
+	var err error
 	if c.handlerCtx != nil {
-		_, err := c.app.nextCustom(c.handlerCtx)
-		return err
+		_, err = c.app.nextCustom(c.handlerCtx)
+	} else {
+		_, err = c.app.next(c)
 	}
-	_, err := c.app.next(c)
+	c.reader.Or(readerAfterNext)
 	return err
 }
 
@@ -437,7 +491,7 @@ func (c *DefaultCtx) RequestID() string {
 	if requestID := c.GetRespHeader(HeaderXRequestID); requestID != "" {
 		return requestID
 	}
-	return c.Get(HeaderXRequestID)
+	return c.app.toString(c.headerField(HeaderXRequestID))
 }
 
 // Req returns a convenience type whose API is limited to operations
@@ -917,6 +971,9 @@ func (c *DefaultCtx) Reset(fctx *fasthttp.RequestCtx) {
 	// Reset route and handler index
 	c.indexRoute = -1
 	c.indexHandler = 0
+	if c.reader.Load() != 0 { // a store costs more than the check, and few requests need it
+		c.reader.Store(0)
+	}
 	// Reset matched flag
 	c.isMatched = false
 	c.shouldSkipNonUseRoutes = false
@@ -1123,14 +1180,18 @@ func closeTimedOutRequest(fctx *fasthttp.RequestCtx) {
 }
 
 // signalReleased records that the request handler is done touching an abandoned,
-// reclaim-armed context (event b). It is a no-op when reclamation was not armed
-// and is safe to call multiple times.
+// reclaim-armed context (event b). Reclamation that was not armed has nothing to
+// signal. It is safe to call multiple times.
 func (c *DefaultCtx) signalReleased() {
 	if latch := c.reclaim.Load(); latch != nil {
 		latch.once.Do(func() {
 			close(latch.releasedCh)
 		})
+		return
 	}
+	// The handlers in front have returned, and what still uses the context is the handler that kept it, such as that of
+	// the sse middleware: the last one that was started.
+	c.reader.And(^readerAfterNext)
 }
 
 func (c *DefaultCtx) renderExtensions(bind any) {

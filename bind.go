@@ -76,6 +76,9 @@ type BindData struct {
 	MediaType string
 	// AutoHandling is set when the bind answers its own 400 (WithAutoHandling).
 	AutoHandling bool
+	// AfterNext is set for a bind after c.Next() returned, and for one of the app's ErrorHandler. c.Route() is then the
+	// route matched last, and not the one of the handler that binds.
+	AfterNext bool
 }
 
 // BindError wraps a binding failure with the source and field that failed.
@@ -169,7 +172,7 @@ func (b *Bind) report(source, mediaType string, out any) {
 // reported, so a handler that binds does not run itself again. The reports resume when the handlers return, or when
 // one panics, whose panic goes on to the bind's caller.
 func (b *Bind) runOnBind(handlers []OnBindHandler, source, mediaType string, out any) {
-	data := BindData{Out: out, Source: source, MediaType: mediaType, AutoHandling: !b.shouldSkipErrHandling}
+	data := BindData{Out: out, Source: source, MediaType: mediaType, AutoHandling: !b.shouldSkipErrHandling, AfterNext: b.ctx.isAfterNext()}
 	defer b.resumeReports(b.shouldSkipReport)
 	b.shouldSkipReport = true
 	for _, handler := range handlers {
