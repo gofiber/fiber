@@ -138,11 +138,43 @@ func (reg *schemaRegistry) decoderKind(t reflect.Type) bindKind {
 	}
 }
 
-// promotesFields reports whether the decoder promotes the fields of an embedded field into the struct that holds it.
-// The tag of the embedded field makes no difference.
-func (reg *schemaRegistry) promotesFields(field *reflect.StructField) bool {
+// promotesFields reports whether the decoder promotes the fields of an embedded field into struct t, which holds it.
+// The name in the tag of the embedded field makes no difference.
+func (reg *schemaRegistry) promotesFields(t reflect.Type, field *reflect.StructField, tagKey string) bool {
 	return field.Anonymous && indirectType(field.Type).Kind() == reflect.Struct && !holdsFileHeaders(field.Type) &&
-		reg.bindKindOf(field.Type) == bindObject
+		reg.bindKindOf(field.Type) == bindObject && !leadsBack(t, field, tagKey)
+}
+
+// leadsBack reports whether a field embedded in struct t is a pointer to a struct that holds a t itself, by value or
+// behind other embedded pointers. The decoder promotes nothing through such a pointer. It reads the pointer as a field
+// called like its type, so the walk over promoted fields always ends.
+func leadsBack(t reflect.Type, field *reflect.StructField, tagKey string) bool {
+	if field.Type.Kind() != reflect.Pointer {
+		return false
+	}
+	seen := map[reflect.Type]bool{}
+	var holds func(from reflect.Type) bool
+	holds = func(from reflect.Type) bool {
+		if from == t {
+			return true
+		}
+		if from.Kind() != reflect.Struct || seen[from] {
+			return false
+		}
+		seen[from] = true
+		for i := range from.NumField() {
+			inner := from.Field(i)
+			held := inner.Type
+			if inner.Anonymous {
+				held = indirectType(held)
+			}
+			if bindKey(&inner, tagKey) != "" && holds(held) {
+				return true
+			}
+		}
+		return false
+	}
+	return holds(field.Type.Elem())
 }
 
 // reachableName reports whether a key can name a field called name. Keys are split at dots, and in the query and in
@@ -177,16 +209,11 @@ func bindKey(field *reflect.StructField, tagKey string) string {
 //     depth, no field takes it, so a struct embedded twice promotes nothing.
 //   - An embedded struct is also a field, called like its type when no tag names it. It hides a field of that name that
 //     it or another embedded struct promotes, except from the cookie binder.
+//   - An embedded pointer that leads back to its struct is only a field. It promotes nothing.
 //
 // The field that takes a key is not always one the binder fills: it can be unexported, of a type the binder does not
 // read, or hidden by openapi:"-".
 func (reg *schemaRegistry) boundFields(t reflect.Type, tagKey string) map[string][]int {
-	return reg.structBoundFields(t, tagKey, map[reflect.Type]bool{t: true})
-}
-
-// structBoundFields is boundFields for struct t, reached through the types in within. An embedded struct that leads
-// back to one of them is not walked again.
-func (reg *schemaRegistry) structBoundFields(t reflect.Type, tagKey string, within map[reflect.Type]bool) map[string][]int {
 	bound := map[string][]int{}
 	promoted := map[string][][]int{} // the fields the embedded structs promote, by key
 	for i := range t.NumField() {
@@ -195,17 +222,12 @@ func (reg *schemaRegistry) structBoundFields(t reflect.Type, tagKey string, with
 		if key == "" || reg.bindKindOf(field.Type) == bindNever {
 			continue
 		}
-		if reg.promotesFields(&field) {
-			embedded := indirectType(field.Type)
-			if !within[embedded] {
-				within[embedded] = true
-				for key, path := range reg.structBoundFields(embedded, tagKey, within) {
-					promoted[key] = append(promoted[key], append([]int{i}, path...))
-				}
-				delete(within, embedded)
-				if tagKey == fiber.BindSourceCookie {
-					continue
-				}
+		if reg.promotesFields(t, &field, tagKey) {
+			for key, path := range reg.boundFields(indirectType(field.Type), tagKey) {
+				promoted[key] = append(promoted[key], append([]int{i}, path...))
+			}
+			if tagKey == fiber.BindSourceCookie {
+				continue
 			}
 		}
 		if _, taken := bound[key]; !taken {
@@ -229,18 +251,21 @@ func (reg *schemaRegistry) binderFieldsOf(t reflect.Type, tagKey string) []refle
 }
 
 func (reg *schemaRegistry) findBinderFields(t reflect.Type, tagKey string) []reflect.StructField {
-	expands := func(field *reflect.StructField) bool {
+	expands := func(holder reflect.Type, field *reflect.StructField) bool {
 		name, _, _ := utils.CutByte(field.Tag.Get(tagKey), ',')
-		return reg.promotesFields(field) &&
+		return reg.promotesFields(holder, field, tagKey) &&
 			(name == "" || !reachableName(name, tagKey) || (tagKey == fiber.BindSourceCookie && name != "-"))
 	}
 	return slices.DeleteFunc(reg.filledFields(t, tagKey, reg.boundFields(t, tagKey)), func(field reflect.StructField) bool {
-		for depth := range field.Index[1:] {
-			if embedded := t.FieldByIndex(field.Index[:depth+1]); !expands(&embedded) {
+		holder := t
+		for _, index := range field.Index[:len(field.Index)-1] {
+			embedded := holder.Field(index)
+			if !expands(holder, &embedded) {
 				return true
 			}
+			holder = indirectType(embedded.Type)
 		}
-		return expands(&field)
+		return expands(holder, &field)
 	})
 }
 
@@ -289,9 +314,10 @@ func (reg *schemaRegistry) filledFields(t reflect.Type, tagKey string, bound map
 }
 
 // bindersDecode reports whether the binders' decoder reads the values being described, as it does parameters and forms.
-func (reg *schemaRegistry) bindersDecode() bool {
-	return reg.tagKey() == tagForm || bindLocations[reg.tagKey()] != ""
-}
+func (reg *schemaRegistry) bindersDecode() bool { return isBinderTag(reg.tagKey()) }
+
+// isBinderTag reports whether tag names the fields of a form or of a parameter location.
+func isBinderTag(tag string) bool { return tag == tagForm || bindLocations[tag] != "" }
 
 // withTag calls describe while tag names the fields of what is described.
 func (reg *schemaRegistry) withTag(tag string, describe func()) {
@@ -314,20 +340,15 @@ func binderOption(field *reflect.StructField, tagKey, option string) (string, bo
 }
 
 // binderDefault returns the value the binder gives a field the request does not carry, from the default option of its
-// tag, as the schema writes it. A "|" separates the items of a list. It returns false when the binder sets no default,
-// because the type takes none or the text is no value of it. For a type with an UnmarshalText the value is nil: the
-// binder stores the default without calling it, so the default is no text a client could send.
+// tag. A "|" separates the items of a list. It returns false when the binder sets no default, because the type takes
+// none or the text is no value of it.
 func binderDefault(field *reflect.StructField, tagKey string) (any, bool) {
 	text, _ := binderOption(field, tagKey, keyDefault)
 	if text == "" {
 		return nil, false
 	}
 	if field.Type.Kind() != reflect.Slice {
-		value, ok := scalarDefault(text, indirectType(field.Type))
-		if readsText(field.Type) {
-			value = nil
-		}
-		return value, ok
+		return scalarDefault(text, indirectType(field.Type))
 	}
 	var list []any
 	for item := range strings.SplitSeq(text, "|") {
@@ -337,17 +358,25 @@ func binderDefault(field *reflect.StructField, tagKey string) (any, bool) {
 		}
 		list = append(list, value)
 	}
-	if readsText(field.Type) || readsText(field.Type.Elem()) {
-		return nil, true
-	}
 	return list, true
 }
 
-// applyBinderDefault adds the default the binder gives a field to its schema.
+// applyBinderDefault adds the default the binder gives a field to its schema. It leaves out the default of a type with
+// an UnmarshalText: the binder stores it without calling that, so it is no text a client could send.
 func applyBinderDefault(field *reflect.StructField, tagKey string, schema map[string]any) {
-	if value, ok := binderDefault(field, tagKey); ok && value != nil {
+	if readsText(field.Type) || (field.Type.Kind() == reflect.Slice && readsText(field.Type.Elem())) {
+		return
+	}
+	if value, ok := binderDefault(field, tagKey); ok {
 		schema[keyDefault] = value
 	}
+}
+
+// defaultMeetsRequired reports whether the default of a field satisfies a "required" rule. The validator refuses a zero
+// value, such as the one default:0 leaves, but not a pointer to one.
+func defaultMeetsRequired(field *reflect.StructField, tagKey string) bool {
+	value, ok := binderDefault(field, tagKey)
+	return ok && (field.Type.Kind() == reflect.Pointer || !reflect.ValueOf(value).IsZero())
 }
 
 // scalarDefault reads text as a value of type t, as the decoder does. It returns false when text is no such value.
@@ -381,7 +410,7 @@ type requiredStruct struct {
 }
 
 // binderRequires reports whether a request that carries nothing for a field is refused. The binder refuses it when the
-// tag has the required option. The validator does when its rules require the field and no default fills it. A struct
+// tag has the required option. The validator does when its rules require the field and no default meets them. A struct
 // held by value is required when one of its fields is; below a nil pointer the binder requires nothing.
 func (reg *schemaRegistry) binderRequires(field *reflect.StructField, tagKey string) bool {
 	seen := map[requiredStruct]bool{} // the structs that require nothing, or lead back here
@@ -390,11 +419,11 @@ func (reg *schemaRegistry) binderRequires(field *reflect.StructField, tagKey str
 		if _, required := binderOption(field, tagKey, schemaKeyRequired); required {
 			return true
 		}
-		if _, defaulted := binderDefault(field, tagKey); validated && !defaulted && validateRequires(field) {
+		if validated && validateRequires(field) && !defaultMeetsRequired(field, tagKey) {
 			return true
 		}
-		// A validate tag on a field that holds a struct can keep the validator out of the struct.
-		inside := requiredStruct{t: field.Type, validated: field.Tag.Get("validate") == ""}
+		// A validate tag on a field that holds a struct can keep the validator out of the struct, and of those in it.
+		inside := requiredStruct{t: field.Type, validated: validated && field.Tag.Get("validate") == ""}
 		if field.Type.Kind() != reflect.Struct || seen[inside] || reg.bindKindOf(field.Type) != bindObject {
 			return false
 		}

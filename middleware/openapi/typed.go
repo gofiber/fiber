@@ -629,9 +629,17 @@ func newLocationView(t reflect.Type, location ParamLocation) *sourceView {
 		name, _, _ := utils.CutByte(value, ',')
 		return value != "" && name != "-"
 	}
-	return newSourceView(t, descend, taggedFor, []viewDecoder{{tag: tag, name: func(field *reflect.StructField) viewName {
+	view := newSourceView(t, descend, taggedFor, []viewDecoder{{tag: tag, name: func(field *reflect.StructField) viewName {
 		return viewName{name: field.Name + "\x00" + bindKey(field, tag)}
 	}}})
+	if view != nil && location == ParamInPath {
+		view.params = make([]string, len(view.paths))
+		for i := range view.params {
+			field := view.typ.Field(i)
+			view.params[i] = bindKey(&field, tag)
+		}
+	}
+	return view
 }
 
 // newBodyView is the view of the fields a typed route binds from the body; nil when there are none.
@@ -656,8 +664,8 @@ type viewName struct {
 // JSON's.
 var bodyDecoders = [...]viewDecoder{
 	{tag: tagJSON, name: jsonFieldName},
-	{tag: tagForm, name: func(field *reflect.StructField) viewName { return bodyFieldName(field, tagForm) }},
-	{tag: tagXML, name: func(field *reflect.StructField) viewName { return bodyFieldName(field, tagXML) }},
+	{tag: tagForm, name: formFieldName},
+	{tag: tagXML, name: xmlFieldName},
 }
 
 // jsonFieldName names a field as encoding/json does: by the name of its json tag, else by its Go name. A field
@@ -675,17 +683,45 @@ func jsonFieldName(field *reflect.StructField) viewName {
 	}
 }
 
-// bodyFieldName names a field of a form or XML body as its schema does: by its tag, else by its Go name. It leaves out
-// the XMLName that names the element itself.
-func bodyFieldName(field *reflect.StructField, tag string) viewName {
-	info := parseJSONTag(field, tag)
-	if info.skip || (tag == tagXML && field.Type == xmlNameType) {
+// formFieldName names a field of a form as its schema does: by its tag, else by its Go name.
+func formFieldName(field *reflect.StructField) viewName {
+	info := parseJSONTag(field, tagForm)
+	switch {
+	case info.skip:
+		return viewName{}
+	case info.name == "":
+		return viewName{name: field.Name}
+	default:
+		return viewName{name: info.name, tagged: true}
+	}
+}
+
+// xmlFieldName names a field as encoding/xml tells fields apart. An attribute, the text and an element can share a
+// name, so the kind of the field comes first, before a comma. The name of a wrapped element is its whole path, as in
+// "list>item". It leaves out the XMLName that names the element itself.
+func xmlFieldName(field *reflect.StructField) viewName {
+	if parseJSONTag(field, tagXML).skip || field.Type == xmlNameType {
 		return viewName{}
 	}
-	if info.name == "" {
-		return viewName{name: field.Name}
+	name, options, _ := strings.Cut(field.Tag.Get(tagXML), ",")
+	kind := ""
+	for option := range strings.SplitSeq(options, ",") {
+		switch option {
+		case "attr", "chardata", "cdata":
+			kind = option
+		default:
+		}
 	}
-	return viewName{name: info.name, tagged: true}
+	if strings.HasPrefix(name, ">") {
+		name = field.Name + name // the wrapper is called like the field
+	}
+	if name != "" {
+		return viewName{name: kind + "," + name, tagged: true}
+	}
+	if name = untaggedName(field, tagXML); name == "" {
+		name = field.Name
+	}
+	return viewName{name: kind + "," + name}
 }
 
 // bodyTags are the tags of the body decoders.
@@ -772,10 +808,12 @@ func (b *typedBinding) bind(c fiber.Ctx, req any) (fieldSources, error) {
 }
 
 // sourceView is a struct type that holds only the fields one source binds, with the fields of embedded structs
-// promoted to the top as the decoders promote them, and the index path of each field in the request struct.
+// promoted to the top as the decoders promote them, and the index path of each field in the request struct. The view of
+// the path also has the name of each field's parameter.
 type sourceView struct {
-	typ   reflect.Type
-	paths [][]int
+	typ    reflect.Type
+	paths  [][]int
+	params []string
 }
 
 // newSourceView builds the view of the fields of t that keep accepts, searching the embedded structs descend accepts;
@@ -830,6 +868,9 @@ func newSourceView(t reflect.Type, descend, keep func(*reflect.StructField) bool
 	dominant := make([]map[string]int, len(decoders))
 	for d := range decoders {
 		dominant[d] = dominantFields(candidates, decoders[d].name)
+		if decoders[d].tag == tagXML {
+			hideOverlappingElements(candidates, dominant[d])
+		}
 	}
 	// reads reports whether decoder d reads candidate i: no other candidate takes its name.
 	reads := func(d, i int) bool {
@@ -929,6 +970,35 @@ func dominantFields(candidates []viewCandidate, nameOf func(*reflect.StructField
 		}
 	}
 	return dominant
+}
+
+// hideOverlappingElements hides from XML each field whose element holds the one of a shallower field, or is held by it.
+// For example, "list" and "list>item" both read the element list, which encoding/xml refuses in one struct. dominant
+// maps the names of the fields, by xmlFieldName, and gets the shallower field for a hidden one.
+func hideOverlappingElements(candidates []viewCandidate, dominant map[string]int) {
+	type element struct {
+		path  string
+		index int
+	}
+	var read []element
+	for i := range candidates {
+		path := xmlFieldName(&candidates[i].field).name
+		winner, ok := dominant[path]
+		if !ok || (winner != i && winner != noField) {
+			continue
+		}
+		over := slices.IndexFunc(read, func(other element) bool {
+			return candidates[other.index].depth < candidates[i].depth &&
+				(strings.HasPrefix(path, other.path+">") || strings.HasPrefix(other.path, path+">"))
+		})
+		switch {
+		case over >= 0:
+			dominant[path] = read[over].index
+		case winner == i:
+			read = append(read, element{path: path, index: i})
+		default:
+		}
+	}
 }
 
 // untaggedName is the name the decoder of tag reads a field under when its tag gives none. That is its Go name, except
@@ -1452,9 +1522,9 @@ func fieldPathKey(path []int) string {
 	return string(key)
 }
 
-// copyInto copies the fields source set in view into dst. A value already set, by the body or an earlier source,
-// is kept; an embedded struct held by a nil pointer is allocated when one of its fields is set. The fields it sets
-// are recorded under source.
+// copyInto copies the fields source set in view into dst. A value already set, by the body or an earlier source, is
+// kept, and so is a zero value from the path. An embedded struct held by a nil pointer is allocated when one of its
+// fields is set. The fields it sets are recorded under source.
 func (v *sourceView) copyInto(dst, view reflect.Value, sources fieldSources, source string) {
 	for i, path := range v.paths {
 		value := view.Field(i)
@@ -1462,36 +1532,41 @@ func (v *sourceView) copyInto(dst, view reflect.Value, sources fieldSources, sou
 			continue
 		}
 		target, ok := settableField(dst, path)
-		if ok && target.IsZero() {
-			convertInto(target, value)
-			sources[fieldPathKey(path)] = source
+		if !ok || !target.IsZero() {
+			continue
 		}
+		key := fieldPathKey(path)
+		if _, set := sources[key]; set {
+			continue // the path set the zero value
+		}
+		convertInto(target, value)
+		sources[key] = source
 	}
 }
 
 // copyPathInto copies the path parameters the request carries from view into dst, over what the body set. The path
 // names what the request is for, which a middleware may have authorized, so the body cannot name something else. A zero
 // value in the path (/users/0) counts too. A parameter the path lacks, such as an optional one, leaves the field to the
-// other sources.
+// other sources, and the default in its tag fills only a field the body did not set.
 func (v *sourceView) copyPathInto(c fiber.Ctx, dst, view reflect.Value, sources fieldSources) {
 	for i, path := range v.paths {
 		value := view.Field(i)
 		if value.IsZero() && !v.pathCarries(c, i) {
 			continue
 		}
-		if target, ok := settableField(dst, path); ok {
-			target.Set(value)
-			sources[fieldPathKey(path)] = string(ParamInPath)
+		target, ok := settableField(dst, path)
+		if !ok || (!target.IsZero() && !v.pathCarries(c, i)) {
+			continue
 		}
+		target.Set(value)
+		sources[fieldPathKey(path)] = string(ParamInPath)
 	}
 }
 
 // pathCarries reports whether the path of the request has a value for field i of the view.
 func (v *sourceView) pathCarries(c fiber.Ctx, i int) bool {
-	field := v.typ.Field(i)
-	key := bindKey(&field, fiber.BindSourceURI)
 	for _, param := range c.Route().Params {
-		if utils.EqualFold(param, key) && c.Params(param) != "" {
+		if utils.EqualFold(param, v.params[i]) && c.Params(param) != "" {
 			return true
 		}
 	}

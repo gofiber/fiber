@@ -391,6 +391,8 @@ func clientFieldPath(namespace string, req reflect.Type, bodyTag string, sources
 			t = nil
 			continue
 		}
+		// Below the request struct, whose view promotes every field, the binder reads such a pointer by its name.
+		byName := !top && isBinderTag(tag) && leadsBack(t, &field, tag)
 		t = elemType(field.Type)
 		keyed := derefType(field.Type).Kind() == reflect.Map
 		var source string
@@ -412,7 +414,7 @@ func clientFieldPath(namespace string, req reflect.Type, bodyTag string, sources
 				continue
 			}
 		}
-		if embedsStruct(&field) && fieldTag(&field, tag) == "" && index == "" {
+		if embedsStruct(&field) && fieldTag(&field, tag) == "" && index == "" && !byName {
 			continue // its fields are promoted, so it is no segment of the path
 		}
 		if top {

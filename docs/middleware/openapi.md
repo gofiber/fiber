@@ -341,7 +341,8 @@ The model provides:
   struct promotes, and none when two of its embedded structs promote the name,
   at any depth. Except for cookies, `Bind` also reads an embedded struct under
   its type's name or the name in its tag, so `struct{ Page }` hides a `page`
-  field inside `Page`. A field is required when a `validate` rule or its tag's
+  field inside `Page`. An embedded pointer that leads back to its own struct is
+  read only under that name. A field is required when a `validate` rule or its tag's
   `required` option (`query:"page,required"`) makes `Bind` reject a request
   without it. A `Parameter` of the same name overrides the model. `Params`
   panics on a model that is not a struct and on the `querystring` location. See
@@ -694,7 +695,8 @@ body when only `form` or `xml` tags bind it (a field tagged
   `c.Bind().All`: the path, the body, the query, a header, a cookie. A path
   parameter the request carries always wins, so a body cannot replace the ID in
   the URL. That holds for a zero value such as `0` too, where `All` would take
-  the body's.
+  the body's. A `default:` in the `uri` tag fills the field only when neither the
+  path nor the body does.
 - Shared Go names: two embedded structs can each declare a field of the same Go
   name under different tags, such as `query:"page_by"` and `query:"sort_by"`.
   Both are filled.
@@ -1917,7 +1919,8 @@ A list of structs is documented as an array. The binder reads it by index
 The document also shows two options of a binder tag. `required`, as in
 `form:"name,required"`, makes the field required. `default:`, as in
 `query:"page,default:1"` or `default:a|b` for a list, sets the schema's `default`
-and satisfies a `validate:"required"`. An `openapi:"default:value"` directive
+and satisfies a `validate:"required"`, unless it is a zero value such as `0` or
+`false`, which the validator refuses. An `openapi:"default:value"` directive
 replaces the documented default.
 
 A typed route binds each field on its own, so it fills some fields that `Bind`

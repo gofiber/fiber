@@ -419,15 +419,62 @@ type ruledFilters struct {
 	Dived   ruledTags   `query:"dived"`
 	Checked ruledLimit  `query:"checked"`
 	Skipped ruledLimit  `query:"skipped" validate:"omitempty"`
+	Outer   ruledOuter  `query:"outer" validate:"omitempty"`
+	Asked   ruledAsked  `query:"asked" validate:"omitempty"`
+}
+
+// ruledOuter holds a struct whose rules the validator skips with it.
+type ruledOuter struct {
+	Inner ruledLimit `query:"inner"`
+}
+
+// ruledAsked requires a field by an option of the binder, which reads no validate tag.
+type ruledAsked struct {
+	Inner struct {
+		Max int `query:"max,required"`
+	} `query:"inner"`
 }
 
 func Test_OpenAPI_NestedRulesRequireTheParameter(t *testing.T) {
 	t.Parallel()
 	params, _ := paramsOf(t, ParamInQuery, "/x", ruledFilters{})
-	require.Len(t, params, 4)
+	require.Len(t, params, 6)
 	for name, param := range params {
-		require.Equal(t, name == "query:checked", param["required"], name)
+		require.Equal(t, name == "query:checked" || name == "query:asked", param["required"], name)
 	}
+}
+
+// emptyDefaults are required fields with defaults. The validator refuses the ones that leave a zero value.
+type emptyDefaults struct {
+	Set  *int      `query:"set,default:0" validate:"required"`
+	Name string    `query:"name,default:a" validate:"required"`
+	List []int     `query:"list,default:0" validate:"required"`
+	Zero int       `query:"zero,default:0" validate:"required"`
+	Rate float64   `query:"rate,default:0.0" validate:"required"`
+	Text textLevel `query:"text,default:0" validate:"required"`
+	Off  bool      `query:"off,default:false" validate:"required"`
+}
+
+// textLevel reads itself from a text, which a default skips.
+type textLevel int
+
+func (l *textLevel) UnmarshalText(text []byte) error {
+	*l = textLevel(len(text))
+	return nil
+}
+
+func Test_OpenAPI_EmptyDefaultLeavesTheParameterRequired(t *testing.T) {
+	t.Parallel()
+	bound, err := bindFrom[emptyDefaults](t, "query", "other", "1")
+	require.NoError(t, err)
+	value := reflect.ValueOf(bound)
+	params, _ := paramsOf(t, ParamInQuery, "/x", emptyDefaults{})
+	for i := range value.NumField() {
+		name, _, _ := strings.Cut(value.Type().Field(i).Tag.Get("query"), ",")
+		require.Equal(t, value.Field(i).IsZero(), params["query:"+name]["required"], name)
+	}
+	require.Equal(t, true, params["query:zero"]["required"])
+	require.Equal(t, false, params["query:set"]["required"])
 }
 
 // binderValues are fields of types the binder reads differently from encoding/json.
@@ -1103,6 +1150,86 @@ func Test_OpenAPI_RecursiveStructRequiresNothing(t *testing.T) {
 			require.NotEqual(t, true, param["required"], name)
 		}
 	}
+}
+
+// An embedded pointer that leads back to its struct promotes nothing. The binder reads it as a field of its type's name.
+func Test_OpenAPI_EmbeddedPointerThatLeadsBackIsAField(t *testing.T) {
+	t.Parallel()
+	bound, err := bindFrom[CycleNode](t, "query", "CycleEdge[next][size]", "1", "next[size]", "2")
+	require.NoError(t, err)
+	require.Equal(t, CycleNode{CycleEdge: &CycleEdge{Next: CycleNode{Size: 1}}}, bound)
+
+	params, schemas := paramsOf(t, ParamInQuery, "/x", CycleNode{})
+	require.ElementsMatch(t, []string{"query:CycleEdge", "query:size"}, rfKeys(params))
+	require.Equal(t, componentRef("CycleEdge_query"), params["query:CycleEdge"]["schema"])
+	require.ElementsMatch(t, []string{"CycleEdge", "size"}, rfKeys(requireMap(t, schemas["CycleNode_query"]["properties"])))
+	require.Equal(t, map[string]any{"next": componentRef("CycleNode_query")}, schemas["CycleEdge_query"]["properties"])
+	_, schema := formOf(t, CycleNode{})
+	require.ElementsMatch(t, []string{"CycleEdge", "size"}, rfKeys(requireMap(t, schema["properties"])))
+	params, _ = paramsOf(t, ParamInHeader, "/x", CycleNode{})
+	require.Contains(t, params, "header:CycleEdge.Next.Size")
+	require.NotContains(t, params, "header:Next.Size")
+
+	// A pointer that does not lead back, to a struct that is part of a cycle, promotes its fields.
+	params, _ = paramsOf(t, ParamInQuery, "/x", holdsCycle{})
+	require.ElementsMatch(t, []string{"query:CycleEdge", "query:size", "query:name"}, rfKeys(params))
+	held, err := bindFrom[holdsCycle](t, "query", "size", "1", "CycleEdge[next][size]", "2")
+	require.NoError(t, err)
+	require.Equal(t, holdsCycle{CycleNode: &CycleNode{Size: 1, CycleEdge: &CycleEdge{Next: CycleNode{Size: 2}}}}, held)
+
+	// A typed route binds the fields of the edge itself, through its view of the request.
+	app := fiber.New()
+	Typed(app, fiber.MethodGet, "/x", func(_ fiber.Ctx, req *CycleNode) (*userResponse, error) {
+		return &userResponse{Echo: strconv.Itoa(req.Next.Size) + "|" + strconv.Itoa(req.Next.Next.Size)}, nil
+	})
+	apptest.ExpectBody(t, app, "/x?next[size]=1&next[CycleEdge][next][size]=2", fiber.StatusOK, `{"echo":"1|2"}`)
+	require.Contains(t, paramKeys(t, modelOperation(t, modelSpec(t, app), "/x", "get")), "query:next")
+	for _, tt := range []struct{ tag, source, want string }{
+		{tag: tagJSON, source: "query", want: "next[CycleEdge][next][size]"},
+		{tag: tagForm, source: locationBody, want: "next.CycleEdge.next.size"},
+		{tag: tagJSON, source: locationBody, want: "Next.Next.Size"}, // encoding/json promotes the fields
+	} {
+		name, in := clientFieldPath("CycleNode.CycleEdge.Next.CycleEdge.Next.Size", reflect.TypeFor[CycleNode](), tt.tag, fieldSources{"0.0": tt.source})
+		require.Equal(t, tt.source, in)
+		require.Equal(t, tt.want, name)
+	}
+
+	// Two structs that embed pointers to each other lead back too. A struct the binder skips does not.
+	params, _ = paramsOf(t, ParamInQuery, "/x", MutualLeft{})
+	require.ElementsMatch(t, []string{"query:left", "query:MutualRight"}, rfKeys(params))
+	mutual, err := bindFrom[MutualLeft](t, "query", "MutualRight[right]", "1", "right", "2")
+	require.NoError(t, err)
+	require.Equal(t, MutualLeft{MutualRight: &MutualRight{Right: 1}}, mutual)
+	params, _ = paramsOf(t, ParamInQuery, "/x", skipsCycle{})
+	require.ElementsMatch(t, []string{"query:outer", "query:inner"}, rfKeys(params))
+	skips, err := bindFrom[skipsCycle](t, "query", "inner", "1")
+	require.NoError(t, err)
+	require.Equal(t, 1, skips.Inner)
+}
+
+type MutualLeft struct {
+	*MutualRight
+	Left int `query:"left"`
+}
+
+type MutualRight struct {
+	*MutualLeft
+	Right int `query:"right"`
+}
+
+type skipsCycle struct {
+	*SkippedCycle
+	Outer int `query:"outer"`
+}
+
+type SkippedCycle struct {
+	Back  skipsCycle `query:"-"`
+	Inner int        `query:"inner"`
+}
+
+type holdsCycle struct {
+	*CycleNode
+	Name string `query:"name"`
 }
 
 type OrderedPart struct {

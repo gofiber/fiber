@@ -1470,10 +1470,16 @@ func Test_OpenAPI_HiddenEmbedLeavesEveryParameterList(t *testing.T) {
 	}
 }
 
-// pathAndBody declares ID for the path and for every body.
+// pathAndBody declares ID for the path, for every body and for the other parameter locations.
 type pathAndBody struct {
 	Name string `json:"name" form:"name" xml:"name"`
-	ID   int    `uri:"id" json:"id" form:"id" xml:"id"`
+	ID   int    `uri:"id" json:"id" form:"id" xml:"id" query:"id" header:"X-Id" cookie:"id"`
+}
+
+// defaultedPath gives the path parameter a default.
+type defaultedPath struct {
+	Name string `json:"name"`
+	ID   int    `uri:"id,default:9" json:"id"`
 }
 
 // decodedPathAndBody is pathAndBody with a JSON decoder of its own, so the body is decoded straight into it.
@@ -1497,6 +1503,11 @@ func Test_OpenAPI_TypedPathParameterWinsOverTheBody(t *testing.T) {
 	Typed(app, fiber.MethodPost, "/decoded/:id", func(_ fiber.Ctx, req *decodedPathAndBody) (*userResponse, error) {
 		return echo(&req.pathAndBody), nil
 	})
+	for _, path := range []string{"/defaulted/:id", "/defaulted"} {
+		Typed(app, fiber.MethodPost, path, func(_ fiber.Ctx, req *defaultedPath) (*userResponse, error) {
+			return echo(&pathAndBody{Name: req.Name, ID: req.ID}), nil
+		})
+	}
 
 	const jsonBody = `{"id":2,"name":"ann"}`
 	tests := []struct{ name, target, contentType, body, want string }{
@@ -1507,6 +1518,11 @@ func Test_OpenAPI_TypedPathParameterWinsOverTheBody(t *testing.T) {
 		{name: "own decoder", target: "/decoded/1", contentType: fiber.MIMEApplicationJSON, body: jsonBody, want: "1 ann"},
 		{name: "parameter in another case", target: "/cased/1", contentType: fiber.MIMEApplicationJSON, body: jsonBody, want: "1 ann"},
 		{name: "zero value in the path", target: "/users/0", contentType: fiber.MIMEApplicationJSON, body: jsonBody, want: "0 ann"},
+		{name: "zero value in the path and a query", target: "/users/0?id=3", contentType: fiber.MIMEApplicationJSON, body: jsonBody, want: "0 ann"},
+		{name: "query without the parameter", target: "/optional?id=3", contentType: fiber.MIMEApplicationJSON, body: `{"name":"ann"}`, want: "3 ann"},
+		{name: "path over a default", target: "/defaulted/1", contentType: fiber.MIMEApplicationJSON, body: jsonBody, want: "1 ann"},
+		{name: "body over a default", target: "/defaulted", contentType: fiber.MIMEApplicationJSON, body: jsonBody, want: "2 ann"},
+		{name: "default of a field nothing sets", target: "/defaulted", contentType: fiber.MIMEApplicationJSON, body: `{"name":"ann"}`, want: "9 ann"},
 		{name: "optional parameter left out", target: "/optional", contentType: fiber.MIMEApplicationJSON, body: jsonBody, want: "2 ann"},
 		{name: "route without the parameter", target: "/none", contentType: fiber.MIMEApplicationJSON, body: jsonBody, want: "2 ann"},
 	}
@@ -1516,6 +1532,10 @@ func Test_OpenAPI_TypedPathParameterWinsOverTheBody(t *testing.T) {
 			apptest.ExpectBody(t, app, strictPost(tt.target, tt.contentType, tt.body), fiber.StatusOK, `{"echo":"`+tt.want+`"}`)
 		})
 	}
+	req := strictPost("/users/0", "", "")
+	req.Header.Set("X-Id", "4")
+	req.Header.Set(fiber.HeaderCookie, "id=5")
+	apptest.ExpectBody(t, app, req, fiber.StatusOK, `{"echo":"0 "}`)
 }
 
 func Test_OpenAPI_TypedValidationErrorNamesThePathThatWon(t *testing.T) {
@@ -1717,6 +1737,48 @@ type takenXMLName struct {
 	DeepX
 }
 
+// xmlParts share the name x with fields of XMLParts that XML tells apart: an attribute, another element of a wrapper and
+// the text. It also takes the element that holds Hidden.
+type xmlParts struct {
+	Element string `json:"element" xml:"x"`
+	First   string `json:"first" xml:"list>first"`
+	Text    string `json:"named" xml:"Text"`
+	Taken   string `json:"taken" xml:"taken"`
+	Inner   string `json:"inner" xml:"wrap>inner"`
+	XMLParts
+	Tags []string `json:"tags" xml:">tag"`
+}
+
+type XMLParts struct {
+	Attribute string   `json:"attribute" xml:"x,attr"`
+	Second    string   `json:"second" xml:"list>second"`
+	Text      string   `json:"content" xml:",chardata"`
+	Hidden    string   `json:"hidden" xml:"taken>hidden"`
+	Wrap      string   `json:"wrap" xml:"wrap"`
+	Labels    []string `json:"labels" xml:">tag"`
+}
+
+// overXMLParts reads an element inside the one that LeftPart and RightPart each read, so XML fills neither of them.
+type overXMLParts struct {
+	Item string `json:"item" xml:"Part>item"`
+	LeftPart
+	RightPart
+}
+
+type LeftPart struct {
+	Part string `json:"left"`
+}
+
+type RightPart struct {
+	Part string `json:"right"`
+}
+
+// overlappingParts declares elements that overlap side by side, which encoding/xml refuses.
+type overlappingParts struct {
+	Part string `json:"part" xml:"part"`
+	Item string `json:"item" xml:"part>item"`
+}
+
 // LeftRoot and RightRoot each name the element they are read from. A struct that embeds both takes neither name.
 type LeftRoot struct {
 	XMLName xml.Name `json:"-" xml:"left_root"`
@@ -1743,12 +1805,29 @@ func Test_OpenAPI_TypedXMLBodyNames(t *testing.T) {
 		return echo(req.TaggedItem.Item, req.TaggedItem.Text, req.SelfNamedItem.Item.Value, req.SelfNamedItem.Text)
 	})
 	Typed(app, fiber.MethodPost, "/taken", func(_ fiber.Ctx, req *takenXMLName) (*userResponse, error) { return echo(req.Outer, req.Inner) })
+	Typed(app, fiber.MethodPost, "/parts", func(_ fiber.Ctx, req *xmlParts) (*userResponse, error) {
+		return echo(
+			req.Element, req.First, req.Text, req.Taken, req.Inner, strings.Join(req.Tags, "+"),
+			req.Attribute, req.Second, req.XMLParts.Text, req.Hidden, req.Wrap, strings.Join(req.Labels, "+"),
+		)
+	})
+	Typed(app, fiber.MethodPost, "/over", func(_ fiber.Ctx, req *overXMLParts) (*userResponse, error) {
+		return echo(req.Item, req.LeftPart.Part, req.RightPart.Part)
+	})
+	Typed(app, fiber.MethodPost, "/overlapping", func(_ fiber.Ctx, _ *overlappingParts) (*Empty, error) { return &Empty{}, nil })
 	Typed(app, fiber.MethodPost, "/roots", func(_ fiber.Ctx, req *twoRoots) (*userResponse, error) { return echo(req.Left, req.Right) })
 
 	tests := []struct{ name, target, body, want string }{
 		// Any name in the tag of the text, or of an item whose type names it, would fail every XML body.
 		{name: "fields that name themselves", target: "/self-named", body: "<r>free<left>a</left><text>b</text><item>c</item></r>", want: "a|b|c|free"},
 		{name: "name a shallower field takes", target: "/taken", body: "<r><x>a</x></r>", want: "a|"},
+		{
+			name: "names of an attribute, a wrapped element and the text", target: "/parts",
+			body: `<r x="a">c<x>e</x><list><first>1</first><second>2</second></list><Text>t</Text><taken>w</taken>` +
+				`<wrap><inner>i</inner></wrap><Tags><tag>g</tag><tag>h</tag></Tags><Labels><tag>l</tag></Labels></r>`,
+			want: "e|1|t|w|i|g+h|a|2|c|||l",
+		},
+		{name: "element inside that of two deeper fields", target: "/over", body: "<r><Part><item>i</item></Part></r>", want: "i||"},
 		{name: "two embedded element names", target: "/roots", body: "<r><left>a</left><right>b</right></r>", want: "a|b"},
 	}
 	for _, tt := range tests {
@@ -1757,4 +1836,7 @@ func Test_OpenAPI_TypedXMLBodyNames(t *testing.T) {
 			apptest.ExpectBody(t, app, strictPost(tt.target, fiber.MIMEApplicationXML, tt.body), fiber.StatusOK, `{"echo":"`+tt.want+`"}`)
 		})
 	}
+	const overlapping = "<r><part><item>i</item></part></r>"
+	apptest.Expect(t, app, strictPost("/overlapping", fiber.MIMEApplicationXML, overlapping), fiber.StatusBadRequest)
+	require.Error(t, xml.Unmarshal([]byte(overlapping), &overlappingParts{}))
 }
