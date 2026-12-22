@@ -9,13 +9,16 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/gofiber/fiber/v3/middleware/cache"
 	"github.com/gofiber/fiber/v3/middleware/etag"
+	"github.com/gofiber/fiber/v3/middleware/static"
 	"github.com/gofiber/utils/v2"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -267,19 +270,19 @@ func Test_Compress_RespectsBodyLimitOnCompressedRequestBody(t *testing.T) {
 }
 
 // Test_Compress_ETag covers what happens to the ETag a handler set: a strong
-// one is recalculated for the compressed body, a weak one and a strong one on a
-// response that was not compressed stay as they are.
+// one is made weak on a compressed body, whose bytes it no longer names, a weak
+// one and a strong one on a response that was not compressed stay as they are.
 func Test_Compress_ETag(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		handler      fiber.Handler
 		name         string
 		wantEncoding string
-		wantETag     string // "" for the ETag generated from the compressed body
+		wantETag     string
 		wantBody     string // "" for a body that is not compared
 	}{
 		{
-			name: "strong ETag is recalculated", wantEncoding: "gzip",
+			name: "strong ETag is made weak", wantEncoding: "gzip", wantETag: "W/\"abc\"",
 			handler: func(c fiber.Ctx) error {
 				c.Set(fiber.HeaderETag, "\"abc\"")
 				return compressTestSendReadme(c)
@@ -318,19 +321,15 @@ func Test_Compress_ETag(t *testing.T) {
 			if tc.wantBody != "" {
 				require.Equal(t, tc.wantBody, string(body))
 			}
-			wantETag := tc.wantETag
-			if wantETag == "" {
-				wantETag = string(etag.Generate(body))
-			}
-			require.Equal(t, wantETag, resp.Header.Get(fiber.HeaderETag))
+			require.Equal(t, tc.wantETag, resp.Header.Get(fiber.HeaderETag))
 		})
 	}
 }
 
 // In a store that does not normalize, whether DisableHeaderNormalizing or the
 // response itself turned that off, a strong ETag set in another case than the
-// canonical one is still recalculated for the compressed body, and the
-// response carries the one recalculated line.
+// canonical one is still made weak on the compressed body, and the
+// response carries that one line.
 func Test_Compress_ETagAsSpelled(t *testing.T) {
 	t.Parallel()
 	for _, name := range []string{"etag", "Etag"} {
@@ -345,27 +344,27 @@ func Test_Compress_ETagAsSpelled(t *testing.T) {
 					return compressTestSendReadme(c)
 				})
 				resp := compressTestGet(t, app, "gzip")
-				body := apptest.BodyBytes(t, resp)
 				require.Equal(t, "gzip", resp.Header.Get(fiber.HeaderContentEncoding))
-				require.Equal(t, []string{string(etag.Generate(body))}, resp.Header.Values(fiber.HeaderETag))
+				require.Equal(t, []string{`W/"orig"`}, resp.Header.Values(fiber.HeaderETag))
 			})
 		}
 	}
 }
 
-// The compressed response carries one tag of its own bytes when etag.New(), which writes the name as Etag under
+// The compressed response carries one weak tag when etag.New(), which writes the name as Etag under
 // DisableHeaderNormalizing, runs behind it, and when a weak line comes before the strong one.
-func Test_Compress_ETagRecalculatedOnce(t *testing.T) {
+func Test_Compress_ETagWeakenedOnce(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		setup func(app *fiber.App)
 		name  string
+		want  string
 	}{
-		{name: "etag middleware behind", setup: func(app *fiber.App) {
+		{name: "etag middleware behind", want: string(etag.GenerateWeak(filedata)), setup: func(app *fiber.App) {
 			app.Use(etag.New())
 			app.Get("/", compressTestSendReadme)
 		}},
-		{name: "weak line before a strong one", setup: func(app *fiber.App) {
+		{name: "weak line before a strong one", want: `W/"old"`, setup: func(app *fiber.App) {
 			app.Get("/", func(c fiber.Ctx) error {
 				c.Response().Header.Add("etag", `W/"old"`)
 				c.Response().Header.Add(fiber.HeaderETag, `"old"`)
@@ -379,31 +378,312 @@ func Test_Compress_ETagRecalculatedOnce(t *testing.T) {
 			app.Use(New())
 			tc.setup(app)
 			resp := compressTestGet(t, app, "gzip")
-			body := apptest.BodyBytes(t, resp)
 			require.Equal(t, "gzip", resp.Header.Get(fiber.HeaderContentEncoding))
-			require.Equal(t, []string{string(etag.Generate(body))}, resp.Header.Values(fiber.HeaderETag))
+			require.Equal(t, []string{tc.want}, resp.Header.Values(fiber.HeaderETag))
 		})
 	}
 }
 
-func Test_Compress_Skip_Head(t *testing.T) {
+// compressTestHead sends HEAD / to app, accepting gzip, and returns the response.
+func compressTestHead(t *testing.T, app *fiber.App, opts ...apptest.Option) *http.Response {
+	t.Helper()
+
+	return apptest.Do(t, app, apptest.Req(fiber.MethodHead, "/", append(opts, acceptGzip)...), testConfig)
+}
+
+// A HEAD carries the fields the GET would (RFC 9110 Section 9.3.2): the coding, the length and the tag of the
+// encoded content, which is not sent.
+func Test_Compress_Head_MatchesGet(t *testing.T) {
 	t.Parallel()
-	handler := func(c fiber.Ctx) error {
+	app := compressTestApp(func(c fiber.Ctx) error {
 		c.Set(fiber.HeaderETag, "\"abc\"")
 		return c.Send(filedata)
-	}
-	app := compressTestApp(handler)
-	app.Head("/", handler)
+	})
 
 	getResp := compressTestGet(t, app, "gzip")
-	require.NotEmpty(t, apptest.BodyBytes(t, getResp))
+	body := apptest.BodyBytes(t, getResp)
 	require.Equal(t, "gzip", getResp.Header.Get(fiber.HeaderContentEncoding))
 
-	headResp := apptest.Do(t, app, apptest.Req(fiber.MethodHead, "/", acceptGzip), testConfig)
+	headResp := compressTestHead(t, app)
 	require.Empty(t, apptest.BodyBytes(t, headResp))
-	require.Empty(t, headResp.Header.Get(fiber.HeaderContentEncoding))
+	require.Equal(t, fiber.StatusOK, headResp.StatusCode)
+	require.Equal(t, "gzip", headResp.Header.Get(fiber.HeaderContentEncoding))
+	require.Equal(t, strconv.Itoa(len(body)), headResp.Header.Get(fiber.HeaderContentLength))
 	require.Equal(t, "Accept-Encoding", headResp.Header.Get(fiber.HeaderVary))
-	require.Equal(t, "\"abc\"", headResp.Header.Get(fiber.HeaderETag))
+	require.Equal(t, "W/\"abc\"", getResp.Header.Get(fiber.HeaderETag))
+	require.Equal(t, "W/\"abc\"", headResp.Header.Get(fiber.HeaderETag))
+}
+
+// What keeps a GET from being compressed keeps its HEAD from it as well.
+func Test_Compress_Head_SkipsAsGet(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		handler fiber.Handler
+		name    string
+		opts    []apptest.Option
+	}{
+		{name: "body below the size fasthttp compresses", handler: func(c fiber.Ctx) error { return c.SendString("tiny") }},
+		{name: "no-transform", handler: func(c fiber.Ctx) error {
+			c.Set(fiber.HeaderCacheControl, "no-transform")
+			return c.Send(filedata)
+		}},
+		{name: "range request", handler: compressTestSendReadme, opts: []apptest.Option{apptest.WithHeader(fiber.HeaderRange, "bytes=0-1")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			resp := compressTestHead(t, compressTestApp(tc.handler), tc.opts...)
+			require.Empty(t, resp.Header.Get(fiber.HeaderContentEncoding))
+			require.Equal(t, "Accept-Encoding", resp.Header.Get(fiber.HeaderVary))
+		})
+	}
+}
+
+// With the etag middleware in the chain, in either order, a GET and a HEAD are answered with the same tag, and that
+// tag revalidates both. In front of this middleware etag makes a strong tag of the encoded content. Behind it, its
+// tag of the unencoded content is made weak, so it still matches under the weak comparison of If-None-Match
+// (RFC 9110 Section 13.1.2), on the 304 as on the 200, and never under the strong one of If-Match (Section 13.1.1).
+func Test_Compress_ETagMiddleware_Conditions(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name        string
+		wantIfMatch int
+		etagOutside bool
+	}{
+		{name: "etag before compress", etagOutside: true, wantIfMatch: fiber.StatusOK},
+		{name: "compress before etag", wantIfMatch: fiber.StatusPreconditionFailed},
+	} {
+		for _, method := range []string{fiber.MethodGet, fiber.MethodHead} {
+			t.Run(tc.name+", "+method, func(t *testing.T) {
+				t.Parallel()
+				app := fiber.New()
+				if tc.etagOutside {
+					app.Use(etag.New(), New())
+				} else {
+					app.Use(New(), etag.New())
+				}
+				app.Get("/", compressTestSendReadme)
+				do := func(opts ...apptest.Option) *http.Response {
+					return apptest.Do(t, app, apptest.Req(method, "/", append(opts, acceptGzip)...), testConfig)
+				}
+
+				getResp := compressTestGet(t, app, "gzip")
+				tag := getResp.Header.Get(fiber.HeaderETag)
+				if tc.etagOutside {
+					require.Equal(t, string(etag.Generate(apptest.BodyBytes(t, getResp))), tag)
+				} else {
+					require.Equal(t, string(etag.GenerateWeak(filedata)), tag)
+				}
+
+				resp := do()
+				require.Equal(t, tag, resp.Header.Get(fiber.HeaderETag))
+				require.Equal(t, getResp.Header.Get(fiber.HeaderContentLength), resp.Header.Get(fiber.HeaderContentLength))
+				require.Equal(t, "gzip", resp.Header.Get(fiber.HeaderContentEncoding))
+
+				notModified := do(apptest.WithHeader(fiber.HeaderIfNoneMatch, tag))
+				require.Equal(t, fiber.StatusNotModified, notModified.StatusCode)
+				require.Equal(t, tag, notModified.Header.Get(fiber.HeaderETag))
+				require.Equal(t, tc.wantIfMatch, do(apptest.WithHeader(fiber.HeaderIfMatch, tag)).StatusCode)
+			})
+		}
+	}
+}
+
+// A 304 keeps its strong tag where its fields show that the 200 is not compressed: one that is encoded already,
+// that forbids the transformation, or that is an event stream.
+func Test_Compress_NotModified_ResponseExclusion_KeepsStrongETag(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, field, value string
+	}{
+		{name: "encoded by the handler", field: fiber.HeaderContentEncoding, value: "gzip"},
+		{name: "no-transform", field: fiber.HeaderCacheControl, value: "max-age=60, no-transform"},
+		{name: "event stream", field: fiber.HeaderContentType, value: "text/event-stream"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := compressTestApp(func(c fiber.Ctx) error {
+				c.Set(fiber.HeaderETag, `"abc"`)
+				c.Set(tc.field, tc.value)
+				if c.Get(fiber.HeaderIfNoneMatch) != "" {
+					return c.SendStatus(fiber.StatusNotModified)
+				}
+				return c.Send(filedata)
+			})
+			require.Equal(t, `"abc"`, compressTestGet(t, app, "gzip").Header.Get(fiber.HeaderETag))
+			resp := compressTestGet(t, app, "gzip", apptest.WithHeader(fiber.HeaderIfNoneMatch, `"abc"`))
+			require.Equal(t, fiber.StatusNotModified, resp.StatusCode)
+			require.Equal(t, `"abc"`, resp.Header.Get(fiber.HeaderETag))
+		})
+	}
+}
+
+// A 304 does not tell how large the content is, so it carries the tag weak also where the 200 is below the size
+// compression starts at and keeps its strong one. A weak tag holds for either, and still matches If-None-Match.
+func Test_Compress_NotModified_SmallBody_WeakETag(t *testing.T) {
+	t.Parallel()
+	app := compressTestApp(func(c fiber.Ctx) error {
+		c.Set(fiber.HeaderETag, `"abc"`)
+		if c.Get(fiber.HeaderIfNoneMatch) != "" {
+			return c.SendStatus(fiber.StatusNotModified)
+		}
+		return c.SendString("tiny")
+	})
+	resp := compressTestGet(t, app, "gzip")
+	require.Empty(t, resp.Header.Get(fiber.HeaderContentEncoding))
+	require.Equal(t, `"abc"`, resp.Header.Get(fiber.HeaderETag))
+	resp = compressTestGet(t, app, "gzip", apptest.WithHeader(fiber.HeaderIfNoneMatch, `"abc"`))
+	require.Equal(t, fiber.StatusNotModified, resp.StatusCode)
+	require.Equal(t, `W/"abc"`, resp.Header.Get(fiber.HeaderETag))
+}
+
+// A 304 from behind the middleware keeps its strong tag where the 200 would not have been compressed.
+func Test_Compress_NotModified_KeepsStrongETag(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		opts []apptest.Option
+	}{
+		{name: "no Accept-Encoding"},
+		{name: "range request", opts: []apptest.Option{acceptGzip, apptest.WithHeader(fiber.HeaderRange, "bytes=0-1")}},
+		{name: "no-transform", opts: []apptest.Option{acceptGzip, apptest.WithHeader(fiber.HeaderCacheControl, "no-transform")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Use(New(), etag.New())
+			app.Get("/", compressTestSendReadme)
+			tag := string(etag.Generate(filedata))
+			req := apptest.Req(fiber.MethodGet, "/", append(tc.opts, apptest.WithHeader(fiber.HeaderIfNoneMatch, tag))...)
+			resp := apptest.Do(t, app, req, testConfig)
+			require.Equal(t, fiber.StatusNotModified, resp.StatusCode)
+			require.Equal(t, tag, resp.Header.Get(fiber.HeaderETag))
+		})
+	}
+}
+
+// A HEAD of a file carries the fields of its GET (RFC 9110 Section 9.3.2): the file server, which reads no file for a
+// HEAD, is asked for the one it sends a GET, so there is content to give the coding. With middleware behind this one
+// that reads the file of a GET, as etag does to make its tag and cache to store it, the HEAD carries that tag and the
+// length of the encoded file as well.
+func Test_Compress_Head_File_MatchesGet(t *testing.T) {
+	t.Parallel()
+	sendFile := func(c fiber.Ctx) error { return c.SendFile("../../README.md") }
+	for _, tc := range []struct {
+		setup func(app *fiber.App)
+		name  string
+	}{
+		{name: "SendFile", setup: func(app *fiber.App) {
+			app.Use(New())
+			app.Get("/", sendFile)
+		}},
+		{name: "static", setup: func(app *fiber.App) {
+			app.Use(New())
+			app.Get("/*", static.New("../../README.md"))
+		}},
+		{name: "SendFile behind etag", setup: func(app *fiber.App) {
+			app.Use(New(), etag.New())
+			app.Get("/", sendFile)
+		}},
+		{name: "SendFile, etag in front", setup: func(app *fiber.App) {
+			app.Use(etag.New(), New())
+			app.Get("/", sendFile)
+		}},
+		{name: "static behind cache", setup: func(app *fiber.App) {
+			app.Use(New(), cache.New())
+			app.Get("/*", static.New("../../README.md"))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			tc.setup(app)
+
+			getResp := compressTestGet(t, app, "gzip")
+			require.Equal(t, "gzip", getResp.Header.Get(fiber.HeaderContentEncoding))
+
+			headResp := compressTestHead(t, app)
+			require.Empty(t, apptest.BodyBytes(t, headResp))
+			require.Equal(t, fiber.StatusOK, headResp.StatusCode)
+			for _, field := range []string{
+				fiber.HeaderContentEncoding, fiber.HeaderContentLength, fiber.HeaderETag, fiber.HeaderVary,
+				fiber.HeaderContentType, fiber.HeaderLastModified,
+			} {
+				require.Equal(t, getResp.Header.Values(field), headResp.Header.Values(field), field)
+			}
+		})
+	}
+}
+
+// A HEAD of a file whose GET is not encoded is answered by the file server alone, as it is without the middleware.
+func Test_Compress_Head_File_NotEncodedAsGet(t *testing.T) {
+	t.Parallel()
+	sendFile := func(c fiber.Ctx) error { return c.SendFile("../../README.md", fiber.SendFile{ByteRange: true}) }
+	for _, tc := range []struct {
+		name string
+		opts []apptest.Option
+	}{
+		{name: "no Accept-Encoding"},
+		{name: "no coding accepted", opts: []apptest.Option{apptest.WithHeader(fiber.HeaderAcceptEncoding, "identity")}},
+		{name: "no-transform", opts: []apptest.Option{acceptGzip, apptest.WithHeader(fiber.HeaderCacheControl, "no-transform")}},
+		{name: "range request", opts: []apptest.Option{acceptGzip, apptest.WithHeader(fiber.HeaderRange, "bytes=0-9")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			bare := fiber.New()
+			bare.Get("/", sendFile)
+			want := apptest.Do(t, bare, apptest.Req(fiber.MethodHead, "/", tc.opts...), testConfig)
+			require.NotEmpty(t, want.Header.Get(fiber.HeaderContentLength))
+
+			resp := apptest.Do(t, compressTestApp(sendFile), apptest.Req(fiber.MethodHead, "/", tc.opts...), testConfig)
+			require.Equal(t, want.StatusCode, resp.StatusCode)
+			require.Empty(t, resp.Header.Get(fiber.HeaderContentEncoding))
+			require.Equal(t, want.Header.Get(fiber.HeaderContentLength), resp.Header.Get(fiber.HeaderContentLength))
+		})
+	}
+}
+
+// The method of a HEAD is the handlers' to read as it was sent, also once the middleware asked the file server for
+// the file of the GET.
+func Test_Compress_Head_File_KeepsMethod(t *testing.T) {
+	t.Parallel()
+	var before, after string
+	app := compressTestApp(func(c fiber.Ctx) error {
+		before = c.Method()
+		err := c.SendFile("../../README.md")
+		after = c.Method()
+		return err
+	})
+	resp := compressTestHead(t, app)
+	require.Equal(t, "gzip", resp.Header.Get(fiber.HeaderContentEncoding))
+	require.Equal(t, fiber.MethodHead, before)
+	require.Equal(t, fiber.MethodHead, after)
+}
+
+// closeRecorder is a stream that records that it was closed.
+type closeRecorder struct {
+	io.Reader
+	closed chan struct{}
+}
+
+func (r *closeRecorder) Close() error {
+	close(r.closed)
+	return nil
+}
+
+// A streamed body is given its encoder for a HEAD as for a GET, and is closed although nothing of it is sent.
+func Test_Compress_Head_ClosesStream(t *testing.T) {
+	t.Parallel()
+	closed := make(chan struct{})
+	app := compressTestApp(func(c fiber.Ctx) error {
+		c.Set(fiber.HeaderETag, "\"abc\"")
+		return c.SendStream(&closeRecorder{Reader: bytes.NewReader(filedata), closed: closed})
+	})
+
+	resp := compressTestHead(t, app)
+	require.Empty(t, apptest.BodyBytes(t, resp))
+	require.Equal(t, "gzip", resp.Header.Get(fiber.HeaderContentEncoding))
+	require.Equal(t, "W/\"abc\"", resp.Header.Get(fiber.HeaderETag))
+	apptest.Recv(t, closed, 5*time.Second)
 }
 
 func Test_Compress_Skip_Status(t *testing.T) {
@@ -411,15 +691,16 @@ func Test_Compress_Skip_Status(t *testing.T) {
 	for _, tc := range []struct {
 		send fiber.Handler
 		name string
-		// etag is set by the handler before it sends the status, and the
-		// response must keep it.
-		etag   string
-		status int
+		// etag is set by the handler before it sends the status. wantETag is what the response carries: the tag as
+		// it is, but for a 304, which names the 200 that would have been compressed and so carries it weak.
+		etag     string
+		wantETag string
+		status   int
 	}{
-		{name: "no_content", status: fiber.StatusNoContent, etag: "\"abc\"", send: func(c fiber.Ctx) error {
+		{name: "no_content", status: fiber.StatusNoContent, etag: "\"abc\"", wantETag: "\"abc\"", send: func(c fiber.Ctx) error {
 			return c.SendStatus(fiber.StatusNoContent)
 		}},
-		{name: "not_modified", status: fiber.StatusNotModified, etag: "\"abc\"", send: func(c fiber.Ctx) error {
+		{name: "not_modified", status: fiber.StatusNotModified, etag: "\"abc\"", wantETag: "W/\"abc\"", send: func(c fiber.Ctx) error {
 			c.Status(fiber.StatusNotModified)
 			return nil
 		}},
@@ -440,7 +721,7 @@ func Test_Compress_Skip_Status(t *testing.T) {
 			resp := compressTestGet(t, app, "gzip")
 			require.Equal(t, tc.status, resp.StatusCode)
 			require.Empty(t, resp.Header.Get(fiber.HeaderContentEncoding))
-			require.Equal(t, tc.etag, resp.Header.Get(fiber.HeaderETag))
+			require.Equal(t, tc.wantETag, resp.Header.Get(fiber.HeaderETag))
 		})
 	}
 }

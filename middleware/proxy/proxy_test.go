@@ -1127,7 +1127,8 @@ func (c proxyTestMemoryClient) DoDeadline(_ *fasthttp.Request, resp *fasthttp.Re
 func (proxyTestMemoryClient) PendingRequests() int { return 0 }
 
 // Test_Proxy_Balancer_CustomClientBodyMoved checks that a body a client of the caller's own type buffers reaches
-// the response whole and in place: the buffer, or the raw body, moves over rather than being copied.
+// the response whole and in place: the buffer moves over rather than being copied. A raw body arrives whole too,
+// copied by fasthttp's SwapBody.
 func Test_Proxy_Balancer_CustomClientBodyMoved(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -1148,10 +1149,11 @@ func Test_Proxy_Balancer_CustomClientBodyMoved(t *testing.T) {
 
 			apptest.ExpectBody(t, app, "/", fiber.StatusOK, string(body))
 			set, got := apptest.Recv(t, sent, time.Second), apptest.Recv(t, adopted, time.Second)
-			require.Same(t, &set[0], &got[0], "the body was copied")
 			if tc.raw {
-				require.Same(t, &body[0], &got[0], "the raw body was copied")
+				require.Equal(t, body, got)
+				return
 			}
+			require.Same(t, &set[0], &got[0], "the body was copied")
 		})
 	}
 }
