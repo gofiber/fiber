@@ -511,7 +511,8 @@ type Config struct { //nolint:govet // Aligning the struct fields is not necessa
 	// When set by an external client of Fiber it will use the provided implementation of a
 	// MsgPackUnmarshal
 	//
-	// Allowing for flexibility in using another msgpack library for decoding
+	// Allowing for flexibility in using another msgpack library for decoding. Bind gives it a request body that is
+	// empty or starts with a complete MessagePack value, and refuses any other
 	// Default: binder.UnimplementedMsgpackUnmarshal
 	MsgPackDecoder utils.MsgPackUnmarshal `json:"-"`
 

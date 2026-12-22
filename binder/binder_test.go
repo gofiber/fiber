@@ -60,6 +60,29 @@ func Test_Unimplemented_ReturnsError(t *testing.T) {
 	}
 }
 
+// Test_Binders_DecoderPanic pins that a decoder that panics on a body fails the
+// bind. The client picks the decoder with the Content-Type of its request, and
+// a panic ends the server of an app that does not use the recover middleware.
+func Test_Binders_DecoderPanic(t *testing.T) {
+	t.Parallel()
+	decode := func([]byte, any) error { panic("index out of range") }
+	for _, binding := range []interface {
+		Name() string
+		Bind(body []byte, out any) error
+	}{
+		&MsgPackBinding{MsgPackDecoder: decode},
+		&CBORBinding{CBORDecoder: decode},
+		&XMLBinding{XMLDecoder: decode},
+	} {
+		t.Run(binding.Name(), func(t *testing.T) {
+			t.Parallel()
+			var err error
+			require.NotPanics(t, func() { err = binding.Bind([]byte{0x01}, new(any)) })
+			require.ErrorContains(t, err, "the decoder panicked: index out of range")
+		})
+	}
+}
+
 // Test_Binders_ErrorPaths pins that a key with an unmatched bracket is an error
 // from the binders that rewrite bracket notation, and so is a multipart request
 // without a body.

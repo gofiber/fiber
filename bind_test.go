@@ -3196,6 +3196,50 @@ type bodyOverrideCtx struct {
 
 func (*bodyOverrideCtx) Body() []byte { return []byte(`{"name":"override"}`) }
 
+type bindHiddenMeta struct{ By string }
+
+// bindEmbeddedMeta embeds a pointer to an unexported struct, which encoding/xml panics on when a body names a field of it.
+type bindEmbeddedMeta struct {
+	*bindHiddenMeta
+	Item string
+}
+
+// A body that makes its decoder panic is answered 400, like any other body the decoder cannot read. The client picks the
+// decoder with the Content-Type, so that holds for every route that binds a body.
+func Test_Bind_Body_DecoderPanic(t *testing.T) {
+	t.Parallel()
+	type list struct {
+		Tags []string `msgpack:"tags"`
+	}
+	app := New(Config{MsgPackDecoder: msgpack.Unmarshal})
+	for _, tc := range []struct {
+		bind        func(b *Bind, out any) error
+		out         any
+		name        string
+		contentType string
+		body        string
+	}{
+		{name: "MsgPack", contentType: MIMEApplicationMsgPack, body: "\x81\xa4tags\xa0", bind: (*Bind).MsgPack, out: new(list)},
+		{name: "Body MsgPack", contentType: MIMEApplicationMsgPack, body: "\x81\xa4tags\xa0", bind: (*Bind).Body, out: new(list)},
+		{name: "All MsgPack", contentType: MIMEApplicationMsgPack, body: "\x81\xa4tags\xa0", bind: (*Bind).All, out: new(list)},
+		{name: "XML", contentType: MIMEApplicationXML, body: "<o><By>x</By></o>", bind: (*Bind).XML, out: new(bindEmbeddedMeta)},
+		{name: "Body XML", contentType: MIMETextXML, body: "<o><By>x</By></o>", bind: (*Bind).Body, out: new(bindEmbeddedMeta)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c := apptest.Ctx(t, app)
+			(&RequestConfig{ContentType: tc.contentType, Body: []byte(tc.body)}).ApplyTo(c)
+			var err error
+			require.NotPanics(t, func() { err = tc.bind(c.Bind().WithAutoHandling(), tc.out) })
+			fiberErr, ok := errors.AsType[*Error](err)
+			require.True(t, ok, "%v", err)
+			require.Equal(t, StatusBadRequest, fiberErr.Code)
+			require.ErrorContains(t, err, "the decoder panicked")
+			require.Equal(t, StatusBadRequest, c.Response().StatusCode())
+		})
+	}
+}
+
 // A body that Body cannot read or decode fails the bind with the error and its status. Body answers such a request
 // 415, 501 or 413 and returns the text of the error in the body's place, which the decoders took for the payload.
 func Test_Bind_Body_UnreadableBody(t *testing.T) {

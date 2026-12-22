@@ -18,7 +18,7 @@ func (*CBORBinding) Name() string {
 
 // Bind parses the request body as CBOR and returns the result.
 func (b *CBORBinding) Bind(body []byte, out any) error {
-	return b.CBORDecoder(body, out)
+	return decodeBody(b.CBORDecoder, body, out)
 }
 
 // Reset resets the CBORBinding binder.
