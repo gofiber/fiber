@@ -459,11 +459,12 @@ func locationOnlyIn(t reflect.Type, tagKey string, reg *schemaRegistry, seen map
 }
 
 // nesting is the place of a nested field that is a parameter of its own: the names before its own, the struct types on
-// the way to it, and whether the binder can leave one of them out.
+// the way to it, whether the binder can leave one of them out, and whether one is tagged for the location.
 type nesting struct {
 	prefix   string
 	path     []reflect.Type
 	optional bool
+	named    bool
 }
 
 // appendParameter appends the parameters of one field of a parameter model. That is one parameter, except for a struct
@@ -479,11 +480,11 @@ func appendParameter(params []RouteParameter, field *reflect.StructField, in Par
 		if t.Kind() != reflect.Struct || slices.Contains(at.path, t) {
 			return params // a recursive struct has no last level
 		}
-		if at.prefix == "" && !namedFor(field, tagKey) {
+		named := at.named || taggedFor(field, tagKey)
+		if !named && !holdsTaggedFor(t, tagKey) {
 			return params // part of the body: every field of its tree would be a parameter
 		}
-		optional := at.optional || (field.Type.Kind() == reflect.Pointer && !reg.binderRequires(field, tagKey))
-		below := nesting{prefix: name + ".", path: append(slices.Clip(at.path), t), optional: optional}
+		below := nesting{prefix: name + ".", path: append(slices.Clip(at.path), t), optional: at.optional || field.Type.Kind() == reflect.Pointer, named: named}
 		for _, inner := range reg.binderFieldsOf(t, tagKey) {
 			params = appendParameter(params, &inner, in, below, reg)
 		}
@@ -520,13 +521,18 @@ func appendParameter(params []RouteParameter, field *reflect.StructField, in Par
 	return append(params, param)
 }
 
-// namedFor reports whether a field, or one in the structs below it, has a tag for the location of tagKey.
-func namedFor(field *reflect.StructField, tagKey string) bool {
-	tagged := func(field *reflect.StructField) bool { return field.Tag.Get(tagKey) != "" }
+// taggedFor reports whether a field has a name or options for the location of tagKey.
+func taggedFor(field *reflect.StructField, tagKey string) bool {
+	return field.Tag.Get(tagKey) != "" && bindKey(field, tagKey) != ""
+}
+
+// holdsTaggedFor reports whether struct t, or a struct below it, has a field tagged for the location of tagKey.
+func holdsTaggedFor(t reflect.Type, tagKey string) bool {
+	tagged := func(field *reflect.StructField) bool { return taggedFor(field, tagKey) }
 	below := func(field *reflect.StructField) bool {
 		return !tagged(field) && indirectType(field.Type).Kind() == reflect.Struct
 	}
-	return tagged(field) || anyField(indirectType(field.Type), map[reflect.Type]bool{}, below, tagged)
+	return anyField(t, map[reflect.Type]bool{}, below, tagged)
 }
 
 // derefElem strips pointers, slices, arrays and maps from a type, down to what a field holds.

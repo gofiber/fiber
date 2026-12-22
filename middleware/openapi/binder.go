@@ -66,7 +66,9 @@ func (reg *schemaRegistry) converted(t reflect.Type) bool {
 	raw, _ := customSchemaValue(t, reg)
 	schema, isMap := asMap(raw)
 	if !isMap {
-		return false // no schema, or the schema of another Go type
+		// No schema, or the one of another Go type, which is one value when the binder reads that type from one.
+		model := reflect.TypeOf(raw)
+		return model != nil && (readsText(model) || isBindScalar(model.Kind()))
 	}
 	typ, isName := schema[schemaKeyType].(string)
 	return isName && typ != schemaTypeObject
@@ -97,7 +99,12 @@ func (reg *schemaRegistry) readsNestedKeys(t reflect.Type) bool {
 	}
 	raw, custom := customSchemaValue(indirectType(t), reg)
 	schema, _ := asMap(raw)
-	return !custom || schema[schemaKeyType] == schemaTypeObject || schema[schemaKeyProperties] != nil
+	types, isList := listOf(schema[schemaKeyType])
+	if !isList {
+		types = []any{schema[schemaKeyType]}
+	}
+	return !custom || slices.Contains(types, any(schemaTypeObject)) || schema[schemaKeyProperties] != nil ||
+		slices.ContainsFunc(customSchemaModels(indirectType(t), reg), func(model reflect.Type) bool { return reg.bindKindOf(model) == bindObject })
 }
 
 func (reg *schemaRegistry) decoderKind(t reflect.Type) bindKind {

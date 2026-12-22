@@ -279,11 +279,6 @@ func Test_OpenAPI_RecursiveNestedParameters(t *testing.T) {
 	}
 	_, err := bindFrom[spanParams](t, "header")
 	require.NoError(t, err)
-
-	params, _ = paramsOf(t, ParamInHeader, "/x", struct {
-		Span *spanFilter `header:"Span" validate:"required"`
-	}{})
-	require.Equal(t, true, params["header:Span.Low.At"]["required"], "the pointer itself is required")
 }
 
 func Test_OpenAPI_NestedFormFields(t *testing.T) {
@@ -724,6 +719,34 @@ func Test_OpenAPI_NestedParameterWithItsOwnSchema(t *testing.T) {
 	}
 }
 
+// The keys filter[min] are documented whenever the schema of a type can be an object's.
+func Test_OpenAPI_DeepObjectFollowsTheOwnSchema(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		schema any
+		style  any
+	}{
+		"nullable object": {schema: map[string]any{"type": []string{"object", "null"}}, style: "deepObject"},
+		"properties":      {schema: map[string]any{"properties": map[string]any{"a": true}}, style: "deepObject"},
+		"one of structs":  {schema: OneOf(spanEnd{}, spanFilter{}), style: "deepObject"},
+		"struct":          {schema: spanEnd{}, style: "deepObject"},
+		"one of values":   {schema: OneOf("", 0)},
+		"value":           {schema: 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			cfg := Config{TypeSchemas: map[reflect.Type]any{reflect.TypeFor[point2](): tc.schema}}
+			params, _ := paramsOf(t, ParamInQuery, "/x", convertedStruct{}, cfg)
+			require.Equal(t, tc.style, params["query:at"]["style"])
+		})
+	}
+
+	params, _ := paramsOf(t, ParamInQuery, "/x", struct {
+		Days map[string]point2 `query:"days"`
+	}{}, Config{TypeSchemas: map[reflect.Type]any{reflect.TypeFor[point2](): time.Time{}}})
+	require.Equal(t, "deepObject", params["query:days"]["style"], "a map of converted values is read by its keys")
+}
+
 type fixedSchema struct{ Amount int }
 
 func (fixedSchema) OpenAPISchema() map[string]any { return map[string]any{"type": "string"} }
@@ -745,7 +768,12 @@ type (
 		Owner bodyOwner `json:"owner"`
 	}
 	traceInfo struct {
-		ID string `header:"Trace-Id"`
+		ID    string `header:"Trace-Id"`
+		Owner bodyOwner
+	}
+	hiddenInfo struct {
+		ID string `header:"-"`
+		By string
 	}
 )
 
@@ -753,11 +781,13 @@ type (
 func Test_OpenAPI_HeaderLeavesOutStructsOfTheBody(t *testing.T) {
 	t.Parallel()
 	params, _ := paramsOf(t, ParamInHeader, "/x", struct {
-		Tenant string `header:"X-Tenant"`
-		Trace  traceInfo
+		Tenant string   `header:"X-Tenant"`
 		User   bodyUser `json:"user"`
+		Hidden hiddenInfo
+		Trace  traceInfo
+		Owner  bodyOwner `header:"X-Owner"`
 	}{})
-	require.ElementsMatch(t, []string{"header:X-Tenant", "header:Trace.Trace-Id"}, slices.Collect(maps.Keys(params)))
+	require.ElementsMatch(t, []string{"header:X-Tenant", "header:Trace.Trace-Id", "header:X-Owner.Name"}, slices.Collect(maps.Keys(params)))
 }
 
 type timesQuery struct {
