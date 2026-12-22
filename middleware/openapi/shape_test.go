@@ -1,10 +1,12 @@
 package openapi
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"maps"
 	"math/big"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -284,5 +286,119 @@ func Test_observe_KnownTypeAllocatesNothing(t *testing.T) {
 	for _, value := range []any{&shapeUser{}, []shapeUser{{}}, shapeEnvelope{Data: &shapeUser{}}, fiber.Map{"data": &shapeUser{}, "n": 1}, []any{1, "a"}} {
 		shape := shapeOf(value)
 		require.Zero(t, apptest.FewestAllocs(3, 100, func() { shape = observe(shape, value, tagJSON) }), "%T", value)
+	}
+}
+
+// shapeTagged names its fields apart in each format.
+type shapeTagged struct {
+	Data any `json:"j" cbor:"c" msgpack:"m"`
+}
+
+// shapeShadowed hides the Items of shapePage, and Data is ambiguous between its other two embedded structs.
+type shapeShadowed struct {
+	shapeEnvelope
+	shapePage
+	shapeLeft        //nolint:govet // structtag: the clash of names is what the test is about
+	Extra     any    `json:"extra"`
+	Items     string `json:"items"`
+}
+
+type shapeLeft struct {
+	Data any `json:"data"`
+}
+
+func Test_shapeSchema(t *testing.T) {
+	t.Parallel()
+	typ := func(name string) map[string]any { return map[string]any{"type": name} }
+	object := func(properties map[string]any, required ...string) map[string]any {
+		schema := map[string]any{"type": "object", "properties": properties}
+		if len(required) > 0 {
+			schema["required"] = required
+		}
+		return schema
+	}
+	anyOf := func(schemas ...any) map[string]any { return map[string]any{"anyOf": schemas} }
+	narrowed := func(component string, properties map[string]any) map[string]any {
+		return map[string]any{"allOf": []any{componentRef(component), object(properties)}}
+	}
+	user, account := componentRef("shapeUser"), componentRef("shapeAccount")
+	for _, tc := range []struct {
+		want    map[string]any
+		name    string
+		media   string // application/json when empty
+		version string // 3.1.0 when empty
+		values  []any
+	}{
+		{name: "a struct", values: []any{&shapeUser{}}, want: user},
+		{name: "a list of structs", values: []any{[]shapeUser{}}, want: map[string]any{"type": "array", "items": user}},
+		{name: "a list of pointers, whose nil elements are null", values: []any{[]*shapeUser{}}, want: map[string]any{"type": "array", "items": anyOf(user, typ("null"))}},
+		{name: "two structs", values: []any{shapeUser{}, shapeAccount{}}, want: anyOf(user, account)},
+		{name: "two Go types of one schema", values: []any{1, int64(1)}, want: typ("integer")},
+		{name: "a map", values: []any{fiber.Map{"n": 1, "data": shapeUser{}}}, want: object(map[string]any{"data": user, "n": typ("integer")}, "data", "n")},
+		{name: "a map with an optional key", values: []any{fiber.Map{"a": "x"}, fiber.Map{}}, want: object(map[string]any{"a": typ("string")})},
+		{name: "an empty map", values: []any{fiber.Map{}}, want: typ("object")},
+		{name: "a map keyed by data", values: []any{fiber.Map{"a@b.c": 1}}, want: typ("object")},
+		{name: "null and a struct", values: []any{nil, shapeUser{}}, want: anyOf(user, typ("null"))},
+		{name: "null and a struct in 3.0", version: "3.0.3", values: []any{nil, shapeUser{}}, want: anyOf(user, map[string]any{"type": "object", "nullable": true, "enum": []any{nil}})},
+		{name: "a key that was null", values: []any{fiber.Map{"a": nil}, fiber.Map{"a": "x"}}, want: object(map[string]any{"a": map[string]any{"type": []any{"string", "null"}}}, "a")},
+		{name: "a key that was null in 3.0", version: "3.0.3", values: []any{fiber.Map{"a": nil}, fiber.Map{"a": "x"}}, want: object(map[string]any{"a": map[string]any{"type": "string", "nullable": true}}, "a")},
+		{name: "a key that was only null", values: []any{fiber.Map{"a": nil}}, want: object(map[string]any{"a": map[string]any{}}, "a")},
+		{name: "an untyped list", values: []any{[]any{1, "a"}}, want: map[string]any{"type": "array", "items": anyOf(typ("integer"), typ("string"))}},
+		{name: "an empty untyped list", values: []any{[]any{}}, want: map[string]any{"type": "array", "items": map[string]any{}}},
+		{name: "null alone says nothing", values: []any{nil}, want: map[string]any{}},
+		{name: "a type any value fits beside another", values: []any{shapeMoney{}, shapeUser{}}, want: map[string]any{}},
+		{name: "an envelope", values: []any{shapeEnvelope{Data: shapeUser{}}}, want: narrowed("shapeEnvelope", map[string]any{"data": user})},
+		{name: "an envelope that held nothing", values: []any{shapeEnvelope{}}, want: componentRef("shapeEnvelope")},
+		{name: "an envelope in a list", values: []any{[]shapeEnvelope{{Data: 1}}}, want: map[string]any{"type": "array", "items": narrowed("shapeEnvelope", map[string]any{"data": typ("integer")})}},
+		{name: "an anonymous envelope", values: []any{struct {
+			Data any `json:"data"`
+		}{Data: 1}}, want: object(map[string]any{"data": typ("integer")}, "data")},
+		{name: "an embedded struct's field", values: []any{shapeWrapped{shapePage: shapePage{Items: 1}, Internal: 1, Hidden: 1}}, want: narrowed("shapeWrapped", map[string]any{"items": typ("integer")})},
+		{
+			name: "only the fields an encoder writes under their name",
+			values: []any{shapeShadowed{
+				shapePage: shapePage{Items: 1}, shapeEnvelope: shapeEnvelope{Data: 1, Meta: true}, shapeLeft: shapeLeft{Data: 1}, Extra: 1,
+			}},
+			want: narrowed("shapeShadowed", map[string]any{"meta": typ("boolean"), "extra": typ("integer")}),
+		},
+		{name: "CBOR names", media: fiber.MIMEApplicationCBOR, values: []any{shapeTagged{Data: 1}}, want: narrowed("shapeTagged_cbor", map[string]any{"c": typ("integer")})},
+		{name: "CBOR names of a struct in a map", media: fiber.MIMEApplicationCBOR, values: []any{fiber.Map{"a": shapeTagged{}}}, want: object(map[string]any{"a": componentRef("shapeTagged_cbor")}, "a")},
+		{name: "CBOR without cbor tags", media: fiber.MIMEApplicationCBOR, values: []any{fiber.Map{"a": shapeUser{}}}, want: object(map[string]any{"a": user}, "a")},
+		{name: "MsgPack names", media: fiber.MIMEApplicationMsgPack, values: []any{shapeTagged{Data: 1}}, want: narrowed("shapeTagged_msgpack", map[string]any{"m": typ("integer")})},
+		{name: "XML", media: fiber.MIMEApplicationXML, values: []any{shapeEnvelope{Data: 1}}, want: componentRef("shapeEnvelope_xml")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			media := cmp.Or(tc.media, fiber.MIMEApplicationJSON)
+			var shape *valueShape
+			for _, value := range tc.values {
+				shape = observe(shape, value, formatTag(media))
+			}
+			reg := newSchemaRegistry(&Config{}, newDialect(cmp.Or(tc.version, "3.1.0")))
+			entry := contentEntryFor(media, &RouteMediaType{Schema: shape}, reg)
+			if len(tc.want) == 0 {
+				require.NotContains(t, entry, "schema")
+				return
+			}
+			require.Equal(t, tc.want, entry["schema"])
+		})
+	}
+}
+
+// Test_shapeSchema_ConfiguredType pins that a type Config.TypeSchemas describes is described so, whatever it held.
+func Test_shapeSchema_ConfiguredType(t *testing.T) {
+	t.Parallel()
+	configured := map[string]any{"type": "string"}
+	reg := newSchemaRegistry(&Config{TypeSchemas: map[reflect.Type]any{reflect.TypeFor[shapeEnvelope](): configured}}, newDialect("3.1.0"))
+	require.Equal(t, configured, reg.shapeSchema(shapeOf(shapeEnvelope{Data: 1})))
+}
+
+func Test_formatTag(t *testing.T) {
+	t.Parallel()
+	for media, want := range map[string]string{
+		fiber.MIMEApplicationJSONCharsetUTF8: tagJSON, "Application/Problem+JSON": tagJSON, fiber.MIMETextXML: tagXML,
+		"application/vnd.a+cbor": tagCBOR, "application/x-msgpack": tagMsgPack, "application/x-custom": "", "": "",
+	} {
+		require.Equal(t, want, formatTag(media), media)
 	}
 }

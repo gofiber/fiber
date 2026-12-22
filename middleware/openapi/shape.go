@@ -1,6 +1,7 @@
 package openapi
 
 import (
+	"cmp"
 	"encoding"
 	"maps"
 	"reflect"
@@ -9,6 +10,8 @@ import (
 	"sync"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/utils/v2"
+	utilsstrings "github.com/gofiber/utils/v2/strings"
 )
 
 // The bounds of a learned shape. What a handler sends can follow what a client sent, so nothing that is stored may
@@ -471,4 +474,172 @@ func untypedFields(t reflect.Type, tag string) []shapeField {
 		fields = append(fields, shapeField{index: i})
 	}
 	return fields
+}
+
+// formatTag is the struct tag that names the fields of a body of a media type, or "" for a format it does not tell.
+func formatTag(mediaType string) string {
+	base, _, _ := strings.Cut(mediaType, ";")
+	format, ok := encodingOf(utilsstrings.ToLower(utils.TrimSpace(base)))
+	if !ok {
+		return ""
+	}
+	switch format {
+	case encodeXML:
+		return tagXML
+	case encodeCBOR:
+		return tagCBOR
+	case encodeMsgPack:
+		return tagMsgPack
+	default:
+		return tagJSON
+	}
+}
+
+// appendTypes appends the Go types of the forms of s, at any depth.
+func (s *valueShape) appendTypes(types []reflect.Type) []reflect.Type {
+	if s == nil {
+		return types
+	}
+	for i := range s.forms {
+		form := &s.forms[i]
+		if form.typ != nil {
+			types = append(types, form.typ)
+		}
+		types = form.elem.appendTypes(types)
+		for _, key := range form.keys {
+			types = key.shape.appendTypes(types)
+		}
+		for _, field := range form.fields {
+			types = field.shape.appendTypes(types)
+		}
+	}
+	return types
+}
+
+// shapeSchema describes the values of a shape: by the schema of its only form, or by anyOf over several. It is empty
+// for a position that holds any value, also one where only nil was seen, as that does not tell what else it holds.
+func (reg *schemaRegistry) shapeSchema(shape *valueShape) map[string]any {
+	if shape == nil || shape.unknown {
+		return map[string]any{}
+	}
+	var schemas []any
+	for i := range shape.forms {
+		schema := reg.formSchemaOf(&shape.forms[i])
+		if len(schema) == 0 {
+			return map[string]any{} // it accepts what the other forms do
+		}
+		// Different Go types can share a schema, as the integer types do.
+		if !slices.ContainsFunc(schemas, func(other any) bool { return reflect.DeepEqual(other, schema) }) {
+			schemas = append(schemas, schema)
+		}
+	}
+	var schema map[string]any
+	switch len(schemas) {
+	case 0:
+		return map[string]any{}
+	case 1:
+		schema = schemaMap(schemas[0])
+	default:
+		schema = map[string]any{schemaKeyAnyOf: schemas}
+	}
+	if shape.null {
+		schema = reg.nullable(schema)
+	}
+	return schema
+}
+
+func (reg *schemaRegistry) formSchemaOf(form *shapeForm) map[string]any {
+	switch form.kind {
+	case formList:
+		return map[string]any{schemaKeyType: schemaTypeArray, schemaKeyItems: reg.shapeSchema(form.elem)}
+	case formPlainObject:
+		return map[string]any{schemaKeyType: schemaTypeObject}
+	case formObject:
+		schema := map[string]any{schemaKeyType: schemaTypeObject}
+		if len(form.keys) == 0 {
+			return schema
+		}
+		properties := make(map[string]any, len(form.keys))
+		var required []string
+		for _, name := range sortedKeys(form.keys) {
+			properties[name] = reg.shapeSchema(form.keys[name].shape)
+			if !form.keys[name].optional {
+				required = append(required, name)
+			}
+		}
+		schema[schemaKeyProperties] = properties
+		if len(required) > 0 {
+			schema[schemaKeyRequired] = required
+		}
+		return schema
+	default:
+		schema := typeSchema(form.typ, nil, reg)
+		reg.nullableElements(form.typ, schema)
+		if form.kind == formStruct && !hasCustomSchema(form.typ, reg) {
+			return reg.narrowed(schema, form)
+		}
+		return schema
+	}
+}
+
+// narrowed adds to the schema of a struct what its untyped fields held. The component of a named struct is shared by
+// every route that sends it, so what the fields held on one route goes beside the reference.
+func (reg *schemaRegistry) narrowed(schema map[string]any, form *shapeForm) map[string]any {
+	held := make(map[string]any)
+	reg.addHeld(held, propertyNames(form.typ, reg.tagKey()), form, nil)
+	if len(held) == 0 {
+		return schema
+	}
+	if properties, inline := schema[schemaKeyProperties].(map[string]any); inline {
+		maps.Copy(properties, held)
+		return schema
+	}
+	return map[string]any{schemaKeyAllOf: []any{schema, map[string]any{schemaKeyType: schemaTypeObject, schemaKeyProperties: held}}}
+}
+
+// addHeld adds the schema of each untyped field of form under its property name, those of embedded structs included.
+// names are the properties of the outermost struct by the index paths of their fields, and path leads to form in it.
+func (reg *schemaRegistry) addHeld(held map[string]any, names map[string]string, form *shapeForm, path []int) {
+	for _, field := range form.fields {
+		at := append(slices.Clip(path), field.index)
+		if name, ok := names[fieldPathKey(at)]; ok {
+			if schema := reg.shapeSchema(field.shape); len(schema) > 0 {
+				held[name] = schema
+			}
+			continue
+		}
+		if embed := form.typ.Field(field.index); promotes(&embed, reg.tagKey()) && field.shape != nil {
+			for i := range field.shape.forms {
+				if inner := &field.shape.forms[i]; inner.kind == formStruct {
+					reg.addHeld(held, names, inner, at)
+				}
+			}
+		}
+	}
+}
+
+// promotes reports whether an encoder writes the fields of an embedded struct as those of the struct around it.
+func promotes(field *reflect.StructField, tag string) bool {
+	info := parseJSONTag(field, tag)
+	return embedsStruct(field) && derefType(field.Type) != timeType && !info.skip && info.name == ""
+}
+
+// propertyNames maps the index path of each field of struct t that an encoder writes, by fieldPathKey, to its name.
+func propertyNames(t reflect.Type, tag string) map[string]string {
+	candidates := viewCandidates(t,
+		func(field *reflect.StructField) bool { return promotes(field, tag) },
+		func(*reflect.StructField) bool { return true })
+	names := make(map[string]string, len(candidates))
+	for name, i := range dominantFields(candidates, &viewDecoder{tag: tag, name: func(field *reflect.StructField) viewName {
+		info := parseJSONTag(field, tag)
+		if info.skip {
+			return viewName{}
+		}
+		return viewName{name: cmp.Or(info.name, field.Name), tagged: info.name != ""}
+	}}) {
+		if i != noField {
+			names[fieldPathKey(candidates[i].path)] = name
+		}
+	}
+	return names
 }
