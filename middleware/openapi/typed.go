@@ -2,7 +2,6 @@ package openapi
 
 import (
 	"bytes"
-	"encoding"
 	"encoding/json"
 	"encoding/xml"
 	"errors"
@@ -47,7 +46,7 @@ var (
 	cborUnmarshalerType     = reflect.TypeFor[interface{ UnmarshalCBOR([]byte) error }]()
 	msgpackUnmarshalerType  = reflect.TypeFor[interface{ UnmarshalMsgpack([]byte) error }]()
 	msgpUnmarshalerType     = reflect.TypeFor[interface{ UnmarshalMsg([]byte) ([]byte, error) }]()
-	binaryUnmarshalerType   = reflect.TypeFor[encoding.BinaryUnmarshaler]()
+	binaryUnmarshalerType   = reflect.TypeFor[interface{ UnmarshalBinary([]byte) error }]()
 )
 
 // TypedOption configures [Typed].

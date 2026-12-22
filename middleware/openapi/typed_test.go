@@ -1484,8 +1484,8 @@ type nestedHiddenRequest struct {
 }
 
 type recursiveHiddenNode struct {
-	Name    string               `json:"name" form:"name" xml:"Name"`
 	Next    *recursiveHiddenNode `json:"next" form:"next" xml:"Next"`
+	Name    string               `json:"name" form:"name" xml:"Name"`
 	IsAdmin bool                 `json:"-"`
 }
 
@@ -1525,8 +1525,8 @@ type unexportedHiddenEmbed struct {
 }
 
 type nestedUnexportedHidden struct {
-	unexportedHiddenEmbed `json:"-"`
 	Name                  string `json:"name" form:"name" xml:"Name"`
+	unexportedHiddenEmbed `json:"-"`
 }
 
 type nestedUnexportedHiddenRequest struct {
@@ -1544,7 +1544,7 @@ func (s *customJSONShape) UnmarshalJSON(data []byte) error {
 		R    float64 `json:"r"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
-		return err
+		return fmt.Errorf("unmarshal customJSONShape: %w", err)
 	}
 	s.Kind = raw.Kind
 	s.Radius = raw.R
@@ -1563,7 +1563,7 @@ func (r *rootCustomJSONRequest) UnmarshalJSON(data []byte) error {
 	type alias rootCustomJSONRequest
 	var raw alias
 	if err := json.Unmarshal(data, &raw); err != nil {
-		return err
+		return fmt.Errorf("unmarshal rootCustomJSONRequest: %w", err)
 	}
 	*r = rootCustomJSONRequest(raw)
 	return nil
@@ -1579,7 +1579,7 @@ func (a *customXMLAccount) UnmarshalXML(d *xml.Decoder, start xml.StartElement) 
 		Legacy string `xml:"Legacy"`
 	}
 	if err := d.DecodeElement(&raw, &start); err != nil {
-		return err
+		return fmt.Errorf("unmarshal customXMLAccount: %w", err)
 	}
 	a.Name = raw.Legacy
 	return nil
@@ -1615,6 +1615,7 @@ type nestedPointRequest struct {
 
 func Test_OpenAPI_NestedJSONDashFieldNotSetByBody(t *testing.T) {
 	t.Parallel()
+	sealedEmbed{}.sealed()
 	app := fiber.New()
 	Typed(app, fiber.MethodPost, "/account", func(_ fiber.Ctx, req *nestedHiddenRequest) (*userResponse, error) {
 		return &userResponse{
@@ -1696,6 +1697,37 @@ func Test_OpenAPI_NestedJSONDashFieldNotSetByBody(t *testing.T) {
 		props := requireMap(t, requireMap(t, schemas["xmlHiddenLeaf"+suffix])["properties"])
 		require.NotContains(t, props, "IsAdmin", suffix)
 	}
+
+	// Cover slice, map, nested unexported embed, and decodesFormat branches directly.
+	type deepInnerHidden struct {
+		Secret string
+	}
+	type deepOuterHidden struct {
+		deepInnerHidden
+	}
+	type hiddenCollections struct {
+		ByKey           map[string]nestedHiddenAccount
+		deepOuterHidden `json:"-"`
+		Items           []nestedHiddenAccount
+	}
+	h := newHiddenJSONTypes(reflect.TypeFor[hiddenCollections]())
+	val := hiddenCollections{
+		Items:           []nestedHiddenAccount{{Name: "a", IsAdmin: true}},
+		ByKey:           map[string]nestedHiddenAccount{"k": {Name: "b", IsAdmin: true}},
+		deepOuterHidden: deepOuterHidden{deepInnerHidden: deepInnerHidden{Secret: "s"}},
+	}
+	h.clearIn(reflect.ValueOf(&val).Elem(), fiber.MIMEApplicationXML)
+	require.False(t, val.Items[0].IsAdmin)
+	require.Equal(t, "a", val.Items[0].Name)
+	require.False(t, val.ByKey["k"].IsAdmin)
+	require.Equal(t, "b", val.ByKey["k"].Name)
+	require.Empty(t, val.Secret)
+
+	require.True(t, decodesFormat(timeType, fiber.MIMEApplicationXML))
+	require.True(t, decodesFormat(reflect.TypeFor[customJSONShape](), fiber.MIMEApplicationJSON))
+	require.False(t, decodesFormat(reflect.TypeFor[customJSONShape](), fiber.MIMEApplicationCBOR))
+	require.False(t, decodesFormat(reflect.TypeFor[customJSONShape](), fiber.MIMEApplicationMsgPack))
+	require.False(t, decodesFormat(reflect.TypeFor[customJSONShape](), "application/octet-stream"))
 }
 
 // pathAndBody declares ID for the path, for every body and for the other parameter locations.
