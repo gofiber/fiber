@@ -494,8 +494,8 @@ const ruleDive = "dive"
 // validateRequires reports whether the validate tag of a field requires the field itself. The rules after "dive" are
 // for its elements.
 func validateRequires(field *reflect.StructField) bool {
-	for rule := range utils.SplitTrimSeq(field.Tag.Get("validate"), ',') {
-		switch key, _, _ := utils.CutByte(rule, '='); key {
+	for rule := range validateRules(field.Tag.Get("validate")) {
+		switch rule {
 		case ruleDive:
 			return false
 		case schemaKeyRequired:

@@ -2018,6 +2018,11 @@ no `enum` either, as its text can be of any length, and in a parameter
 so a `[]byte` element gets base64 counts and `omitempty` keeps every rule on a
 pointer element.
 
+The tag is read with the validator's syntax. A rule with alternatives, such as
+`eq=red|eq=blue`, is one the schema leaves out, as any of them may hold, and
+`0x2C` and `0x7C` in a rule's parameter stand for a comma and a pipe:
+`eq=a0x2Cb` is the value `a,b`.
+
 ### Describing the struct itself
 
 A blank field tagged `openapi` sets what the object says about itself: `title`,

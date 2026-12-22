@@ -973,6 +973,37 @@ func Test_OpenAPI_MoreValidateRules(t *testing.T) {
 	}, requireProps(t, SchemaOf(validated{})))
 }
 
+// validateSyntax uses the parts of the validator's tag syntax that are not a rule: "|" between alternatives, and the
+// escapes 0x2C and 0x7C for a comma and a pipe in a parameter.
+type validateSyntax struct {
+	Color  string   `json:"color" validate:"eq=red|eq=blue"`
+	Colors []string `json:"colors" validate:"min=1,dive,eq=red|eq=blue"`
+	Kind   string   `json:"kind" validate:"oneof=a b|eq=c"`
+	Name   string   `json:"name" validate:"max=9,startswith=a|startswith=b"`
+	Other  string   `json:"other" validate:"ne=x|len=3"`
+	Comma  string   `json:"comma" validate:"eq=a0x2Cb"`
+	Pipe   string   `json:"pipe" validate:"contains=0x7C"`
+	List   []string `json:"list" validate:"dive,oneof=a0x7Cb 'c0x2C d'"`
+	Size   int      `json:"size" validate:"eq=0|min=5"`
+}
+
+func Test_SchemaOf_ValidateSyntax(t *testing.T) {
+	t.Parallel()
+	str := rfM{"type": "string"}
+	require.Equal(t, rfM{
+		// One of the alternatives has to hold, so none of them constrains the value; the other rules of the tag do.
+		"color":  str,
+		"colors": rfM{"type": "array", "items": str, "minItems": int64(1)},
+		"kind":   str,
+		"name":   rfM{"type": "string", "maxLength": int64(9)},
+		"other":  str,
+		"size":   rfM{"type": "integer"},
+		"comma":  rfM{"type": "string", "enum": []any{"a,b"}},
+		"pipe":   rfM{"type": "string", "pattern": `\|`},
+		"list":   rfM{"type": "array", "items": rfM{"type": "string", "enum": []any{"a|b", "c, d"}}},
+	}, requireProps(t, SchemaOf(validateSyntax{})))
+}
+
 type conditionalModel struct {
 	Kind     string `json:"kind"`
 	Email    string `json:"email,omitempty" validate:"required_without=Phone"`
@@ -1150,6 +1181,9 @@ type conditionalEdgeModel struct {
 	C     string  `json:"c,omitempty" validate:"required_without=A B"`
 	D     string  `json:"d,omitempty" validate:"required_with_all=A"`
 	E     string  `json:"e,omitempty" validate:"required_if=Price 1.5"`
+	F     string  `json:"f,omitempty" validate:"required_if=B x|eq=y"`
+	G     string  `json:"g,omitempty" validate:"required_if=B x0x2Cy"`
+	H     string  `json:"h,omitempty" validate:"required_if=B 'two words'"`
 	Price float64 `json:"price"`
 }
 
@@ -1157,7 +1191,7 @@ func Test_OpenAPI_ConditionalRulesEdgeCases(t *testing.T) {
 	t.Parallel()
 	spec := rfSpec(t, func(app *fiber.App) { Doc(app.Post("/c", listUsers)).Accepts(conditionalEdgeModel{}) })
 	rules := requireSlice(t, requireMap(t, modelSchemas(t, spec)["conditionalEdgeModel"])["allOf"])
-	require.Len(t, rules, 3, "a rule missing its value or naming no field is left out")
+	require.Len(t, rules, 5, "a rule missing its value, naming no field or with an alternative is left out")
 	filledString := func(name string) map[string]any {
 		return map[string]any{"required": []any{name}, "properties": map[string]any{name: map[string]any{"minLength": float64(1)}}}
 	}
@@ -1172,6 +1206,14 @@ func Test_OpenAPI_ConditionalRulesEdgeCases(t *testing.T) {
 		}},
 		"then": filledString("e"),
 	})
+	for name, value := range map[string]string{"g": "x,y", "h": "two words"} {
+		require.Contains(t, rules, map[string]any{
+			"if": map[string]any{"allOf": []any{
+				map[string]any{"required": []any{"b"}, "properties": map[string]any{"b": map[string]any{"const": value}}},
+			}},
+			"then": filledString(name),
+		})
+	}
 	constant := func(schema any, text string) any {
 		value, ok := constantFor(schema, text)
 		require.True(t, ok)

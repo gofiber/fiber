@@ -4,6 +4,7 @@ import (
 	"encoding"
 	"encoding/json"
 	"encoding/xml"
+	"iter"
 	"math"
 	"mime/multipart"
 	"reflect"
@@ -760,6 +761,23 @@ func inferExampleValue(val string, schema map[string]any) any {
 	return val
 }
 
+// validateRules yields the name and the parameter of each rule in a validate tag, read as the validator reads them:
+// 0x2C and 0x7C in a parameter stand for a comma and a pipe, which would end it. A rule with alternatives, such as
+// "eq=a|eq=b", is left out: it holds when any of them does, so none of them constrains the value.
+func validateRules(tag string) iter.Seq2[string, string] {
+	return func(yield func(string, string) bool) {
+		for rule := range utils.SplitTrimSeq(tag, ',') {
+			if strings.IndexByte(rule, '|') >= 0 {
+				continue
+			}
+			name, param, _ := utils.CutByte(rule, '=')
+			if !yield(name, strings.ReplaceAll(strings.ReplaceAll(param, "0x2C", ","), "0x7C", "|")) {
+				return
+			}
+		}
+	}
+}
+
 // applyValidateTag translates validate rules into schema constraints, except "required" (validateRequires).
 // It follows the validator: rules after "dive" go to the elements, "keys"…"endkeys" is skipped, and
 // after "omitempty" the rules an empty value would break are skipped.
@@ -773,8 +791,7 @@ func applyValidateTag(field *reflect.StructField, schema map[string]any) {
 	// Only a JSON body quotes the number; a parameter schema keeps its numeric type.
 	rules.numeric = quotedNumber(field) && schema[schemaKeyType] == schemaTypeString
 	inKeys := false
-	for rule := range utils.SplitTrimSeq(tag, ',') {
-		key, value, _ := utils.CutByte(rule, '=')
+	for key, value := range validateRules(tag) {
 		switch key {
 		case "keys":
 			inKeys = true
@@ -1150,14 +1167,13 @@ func conditionalRules(field *reflect.StructField) []conditionalRule {
 		return nil
 	}
 	var rules []conditionalRule
-	for rule := range utils.SplitTrimSeq(tag, ',') {
-		key, value, _ := utils.CutByte(rule, '=')
+	for key, value := range validateRules(tag) {
 		if key == ruleDive || key == "keys" {
 			break
 		}
 		switch key {
 		case "required_with", "required_with_all", "required_without", "required_without_all", "required_if", "required_unless":
-			rules = append(rules, conditionalRule{name: key, args: strings.Fields(value)})
+			rules = append(rules, conditionalRule{name: key, args: splitRuleParams(value)})
 		default:
 		}
 	}
@@ -1425,8 +1441,8 @@ func asMap(v any) (map[string]any, bool) {
 		return nil, false
 	}
 	out := make(map[string]any, value.Len())
-	for iter := value.MapRange(); iter.Next(); {
-		out[iter.Key().String()] = iter.Value().Interface()
+	for entries := value.MapRange(); entries.Next(); {
+		out[entries.Key().String()] = entries.Value().Interface()
 	}
 	return out, true
 }
