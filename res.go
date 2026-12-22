@@ -262,7 +262,8 @@ func sanitizeFilename(filename string) string {
 }
 
 func fallbackFilenameIfInvalid(filename string) string {
-	if filename == "" || filename == "." {
+	// filepath.Base returns a lone separator for a path of separators only, such as "/".
+	if filename == "" || filename == "." || filename == string(filepath.Separator) {
 		return "download"
 	}
 
