@@ -150,7 +150,7 @@ curl -i http://localhost:3000/sleep/3000   # returns 503 Service Unavailable
 | Next        | `func(fiber.Ctx) bool` | Function to skip this middleware when it returns `true`.            | `nil`  |
 | Timeout     | `time.Duration`    | Timeout duration for requests. `0` or a negative value disables the timeout. | `0`    |
 | OnTimeout   | `fiber.Handler`    | Handler executed when a timeout occurs. It may write the response itself or return a `*fiber.Error`, whose status and message then form the response; otherwise the default 503 is sent. After the deadline it runs on a context of its own, see [Known limitations](#known-limitations). Defaults to returning `fiber.ErrServiceUnavailable`. | `nil`  |
-| Errors      | `[]error`          | Custom errors treated as timeout errors, in addition to `context.DeadlineExceeded`. A handler that returns one of them (checked with `errors.Is`) gets the timeout response. | `nil`  |
+| Errors      | `[]error`          | Custom errors treated as timeout errors, in addition to `context.DeadlineExceeded`. A handler that returns one of them (checked with `errors.Is`) gets the timeout response, and as after the deadline, `OnTimeout` starts from the response headers as they were when the handler started. | `nil`  |
 
 ### Use with a custom error
 

@@ -76,12 +76,18 @@ func New(h fiber.Handler, config ...Config) fiber.Handler {
 		// An enclosing timeout.New whose deadline fires first, or one that already answered,
 		// leaves nothing to guard: a goroutine of our own would time the ctx out a second time.
 		if nested && (req.answered.Load() || enclosingFiresFirst(parent, ctx, deadline)) {
+			var snap *snapshot
+			// Once answered, an abandoned handler may still write to ctx, and OnTimeout will not run.
+			if cfg.OnTimeout != nil && !req.answered.Load() {
+				snap = takeSnapshot(ctx.RequestCtx())
+				defer snap.release()
+			}
 			err := runInline(h, ctx)
 			if parent.Err() != nil || req.answered.Load() {
 				// The enclosing timeout.New answers this request.
 				return err
 			}
-			return handleResult(err, ctx, cfg, nil)
+			return handleResult(err, ctx, cfg, snap)
 		}
 		if !nested {
 			req = new(request)
@@ -405,15 +411,13 @@ func (s *snapshot) release() {
 }
 
 // invokeOnTimeout calls the OnTimeout handler if configured.
-// snap holds the response headers the handler started with, or is nil to keep the current ones.
+// snap holds the response headers the handler started with.
 func invokeOnTimeout(ctx fiber.Ctx, cfg Config, snap *snapshot) error {
 	if cfg.OnTimeout != nil {
 		// OnTimeout starts from an empty response, as after the deadline, so what the
 		// handler wrote before it gave up is never sent as the timeout response.
 		resp := ctx.Response()
-		if snap != nil {
-			snap.restoreHeader(ctx, resp)
-		}
+		snap.restoreHeader(ctx, resp)
 		resp.ResetBody()
 		resp.SkipBody = false
 		resp.ImmediateHeaderFlush = false
