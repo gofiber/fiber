@@ -24,6 +24,20 @@ func upstreamResponse(streams bool, res *fasthttp.Response) *fasthttp.Response {
 	return upstream
 }
 
+// streamPastLimit has upstream stream a body that is not known to fit limit, whatever its StreamBodyIf says. A
+// client of the caller's buffers a body within its own bound only, if it has one, while adoptUpstreamResponse
+// holds a body that is streamed to limit. Zero is no limit.
+func streamPastLimit(upstream *fasthttp.Response, limit int) {
+	choose := upstream.StreamBodyIf
+	if choose == nil || limit <= 0 {
+		return
+	}
+	upstream.StreamBodyIf = func(header *fasthttp.ResponseHeader) bool {
+		size := header.ContentLength()
+		return choose(header) || size < 0 || size > limit
+	}
+}
+
 // adoptUpstreamResponse readies upstream, the response the client filled with err as the outcome, as res, the
 // client's: sanitized and, when upstream is the proxy's own, its header section copied over and its body read
 // from it through an upstreamBody, which releases it once the body has been sent, or moved over without a copy
