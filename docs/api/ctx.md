@@ -3013,6 +3013,7 @@ app.Get("/", func(c fiber.Ctx) error {
 ```
 
 With a filename, the `Content-Type` is set from its extension the way [`Type`](#type) does it, charset included.
+A filename without an extension leaves the `Content-Type` as it is.
 
 The `filename` parameter is emitted as an RFC 9110 quoted-string: spaces and
 punctuation stay literal, and quotes/backslashes are escaped with a backslash
