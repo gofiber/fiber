@@ -738,7 +738,7 @@ func (b *specBuilder) buildOperation(r *fiber.Route, facts *routeFacts, variant 
 		Summary:      summary,
 		Description:  doc.Description,
 		Tags:         facts.tags,
-		Deprecated:   doc.Deprecated,
+		Deprecated:   doc.Deprecated || facts.deprecated(),
 		Parameters:   params,
 		RequestBody:  reqBody,
 		Responses:    responses,

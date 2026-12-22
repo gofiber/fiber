@@ -7,6 +7,7 @@ package handlerinfo
 import (
 	"runtime"
 	"sync"
+	"time"
 	"unsafe"
 
 	"github.com/gofiber/fiber/v3"
@@ -16,12 +17,17 @@ import (
 // Info is what a middleware was configured with, as far as a client sees it. A field that means nothing for the
 // middleware is left out.
 type Info struct {
+	// Deprecation and Sunset are the dates that deprecation announces, zero for none.
+	Deprecation time.Time
+	Sunset      time.Time
 	// Header is the header that requestid, cache and responsetime set, and the one that idempotency reads its key from.
 	Header string
 	// ReplayHeader is the header that idempotency sets on a replayed response, or "" for none.
 	ReplayHeader string
 	// MediaType is the media type that healthcheck answers with.
 	MediaType string
+	// Parameters are the query parameters that paginate reads.
+	Parameters []Parameter
 	// Extractor is where keyauth, csrf and session read their key, token or session ID from.
 	Extractor extractors.Extractor
 	// NoToken is set for the csrf middleware that checks where a request comes from instead of a token.
@@ -30,6 +36,17 @@ type Info struct {
 	NoHeaders bool
 	// RequireKey is set for an idempotency middleware that refuses a request without a key.
 	RequireKey bool
+	// Links is set for a deprecation or paginate middleware that adds links to the Link header.
+	Links bool
+}
+
+// Parameter is a query parameter a middleware reads.
+type Parameter struct {
+	// Schema is its JSON schema, with the default the middleware uses without it.
+	Schema map[string]any
+	// Name is its name in the query, and Description says what it does.
+	Name        string
+	Description string
 }
 
 // infos holds what was recorded, by the address of the handler's closure. An entry goes when its handler is collected.

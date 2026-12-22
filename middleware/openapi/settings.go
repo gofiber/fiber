@@ -5,6 +5,7 @@ import (
 	"maps"
 	"slices"
 	"strconv"
+	"time"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/extractors"
@@ -105,7 +106,20 @@ func middlewareParameters(method string, facts *routeFacts, cfg *Config) []Route
 	if facts.chain.has(kindSession) {
 		parameters = append(parameters, sessionParameters(cfg, facts.info(kindSession))...)
 	}
+	if facts.chain.has(kindPaginate) {
+		for _, parameter := range facts.info(kindPaginate).Parameters {
+			parameters = append(parameters, RouteParameter{
+				Name: parameter.Name, In: ParamInQuery, Description: parameter.Description, Schema: maps.Clone(parameter.Schema),
+			})
+		}
+	}
 	return parameters
+}
+
+// deprecated reports whether a deprecation middleware on the route says that it is deprecated by now.
+func (f *routeFacts) deprecated() bool {
+	since := f.info(kindDeprecation).Deprecation
+	return f.chain.has(kindDeprecation) && !since.IsZero() && !since.After(time.Now())
 }
 
 const csrfDescription = "The CSRF token issued to the client"

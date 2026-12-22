@@ -2,8 +2,11 @@ package paginate
 
 import (
 	"slices"
+	"strconv"
+	"strings"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/handlerinfo"
 )
 
 const defaultOffsetKey = "offset"
@@ -187,4 +190,41 @@ func configDefault(config ...Config) Config {
 	}
 
 	return cfg
+}
+
+// parameters describes the query parameters the middleware reads, for the OpenAPI middleware. Bounds are part of a
+// schema only with Strict: without it the middleware takes another value for one that is out of them.
+func (cfg *Config) parameters() []handlerinfo.Parameter {
+	number := func(name, description string, value, least int) handlerinfo.Parameter {
+		schema := map[string]any{"type": "integer", "default": value}
+		if cfg.Strict {
+			schema["minimum"] = least
+		}
+		return handlerinfo.Parameter{Name: name, Description: description, Schema: schema}
+	}
+	text := func(name, description string) handlerinfo.Parameter {
+		return handlerinfo.Parameter{Name: name, Description: description, Schema: map[string]any{"type": "string"}}
+	}
+	limit := number(cfg.LimitKey, "The number of items on a page, "+strconv.Itoa(cfg.MaxLimit)+" at most", cfg.DefaultLimit, 1)
+	if cfg.Strict {
+		limit.Schema["maximum"] = cfg.MaxLimit
+	}
+	parameters := []handlerinfo.Parameter{
+		number(cfg.PageKey, "The number of the page to return", cfg.DefaultPage, 1),
+		limit,
+		number(cfg.OffsetKey, "The number of items to skip; above 0 it is used instead of "+cfg.PageKey, 0, 0),
+		text(cfg.CursorKey, "The cursor of the page to return, from an earlier response; "+cfg.PageKey+" and "+cfg.OffsetKey+" are then ignored"),
+	}
+	if cfg.CursorParam != "" && cfg.CursorParam != cfg.CursorKey {
+		parameters = append(parameters, text(cfg.CursorParam, "Another name for "+cfg.CursorKey))
+	}
+	if cfg.PreviousCursorKey != "" {
+		parameters = append(parameters, text(cfg.PreviousCursorKey, "A cursor from an earlier response, to return the page before it; not together with "+cfg.CursorKey))
+	}
+	if cfg.SortKey != "" && len(cfg.AllowedSorts) > 0 {
+		order := text(cfg.SortKey, "The fields to sort by, separated by commas, each with a leading - for descending order: "+strings.Join(cfg.AllowedSorts, ", "))
+		order.Schema["default"] = cfg.DefaultSort
+		parameters = append(parameters, order)
+	}
+	return parameters
 }

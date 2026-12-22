@@ -40,6 +40,8 @@ const (
 	kindHealthcheck
 	kindEarlyData
 	kindIPFilter
+	kindDeprecation
+	kindPaginate
 	// kindCustom is the kind of the first Config.Middleware entry, the next one of the second, and so on.
 	kindCustom
 )
@@ -67,6 +69,8 @@ var middlewareNames = [...]string{
 	kindHealthcheck:  MiddlewareHealthcheck,
 	kindEarlyData:    MiddlewareEarlyData,
 	kindIPFilter:     MiddlewareIPFilter,
+	kindDeprecation:  MiddlewareDeprecation,
+	kindPaginate:     MiddlewarePaginate,
 }
 
 const authMiddleware middlewareSet = 1<<kindKeyAuth | 1<<kindBasicAuth | 1<<kindJWT
@@ -92,6 +96,8 @@ var fiberMiddlewareDirs = [...]struct {
 	{"healthcheck", kindHealthcheck},
 	{"earlydata", kindEarlyData},
 	{"ipfilter", kindIPFilter},
+	{"deprecation", kindDeprecation},
+	{"paginate", kindPaginate},
 }
 
 // contribMiddleware matches gofiber/contrib middleware by source path fragment (contrib/v3/jwt; the unversioned jwt is v2).
@@ -536,9 +542,11 @@ func applyMiddlewareResponses(responses map[string]response, method string, fact
 	}
 	idempotent := facts.info(kindIdempotency)
 	replays := set.has(kindIdempotency) && !isSafeMethod(method)
-	if replays && idempotent.RequireKey {
+	// A cursor that is none is refused whatever the settings of paginate.
+	if (replays && idempotent.RequireKey) || set.has(kindPaginate) {
 		addError("400", "Bad Request")
 	}
+	outdated := facts.info(kindDeprecation)
 	// An early-data request is let through only for a safe method, and answered with 425 Too Early otherwise.
 	if set.has(kindEarlyData) && !isSafeMethod(method) {
 		addError("425", "Too Early")
@@ -565,6 +573,20 @@ func applyMiddlewareResponses(responses map[string]response, method string, fact
 		}
 		if replays && idempotent.ReplayHeader != "" && success {
 			addHeader(&resp, idempotent.ReplayHeader, headerObject("Set to true when the response is replayed for a key sent before", schemaTypeString))
+		}
+		if set.has(kindDeprecation) {
+			if !outdated.Deprecation.IsZero() {
+				addHeader(&resp, fiber.HeaderDeprecation, headerObject("When the operation was or will be deprecated (RFC 9745)", schemaTypeString))
+			}
+			if !outdated.Sunset.IsZero() {
+				addHeader(&resp, fiber.HeaderSunset, headerObject("When the operation is expected to stop answering (RFC 8594)", schemaTypeString))
+			}
+			if outdated.Links {
+				addHeader(&resp, fiber.HeaderLink, headerObject("Links to the policy the operation is retired by", schemaTypeString))
+			}
+		}
+		if set.has(kindPaginate) && facts.info(kindPaginate).Links && success {
+			addHeader(&resp, fiber.HeaderLink, headerObject("Links to the other pages (RFC 8288)", schemaTypeString))
 		}
 		if set.has(kindResponseTime) {
 			addHeader(&resp, setting(cfg.ResponseTimeHeader, ConfigDefault.ResponseTimeHeader, facts.info(kindResponseTime).Header), headerObject("How long the request took to handle", schemaTypeString))

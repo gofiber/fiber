@@ -1696,6 +1696,8 @@ on a prefix that covers its path, documents itself:
 | `earlydata` | `MiddlewareEarlyData` | a `425 Too Early`, on unsafe methods |
 | `ipfilter` | `MiddlewareIPFilter` | a `403` |
 | `healthcheck` | `MiddlewareHealthcheck` | its `200` and `503` answers in its `ResponseFormat`, as the handler of a route |
+| `deprecation` | `MiddlewareDeprecation` | `deprecated`, once the `Deprecation` date has passed when the document is built, and the `Deprecation`, `Sunset` and `Link` headers it is configured to send |
+| `paginate` | `MiddlewarePaginate` | the query parameters it reads, with their names, defaults and, with `Strict`, bounds, a `400`, and the `Link` header of `LinkHeader` |
 
 - Settings: each middleware tells the document how it was configured, so routes
   behind differently configured instances show their own. A `keyauth` that reads
@@ -1756,8 +1758,8 @@ on a prefix that covers its path, documents itself:
   }}}))
   ```
 
-  A `MiddlewareDoc` can also add `Parameters`. `Middleware` holds at most 46
-  entries (64 minus the 18 middleware recognized by default), and `New` panics
+  A `MiddlewareDoc` can also add `Parameters`. `Middleware` holds at most 44
+  entries (64 minus the 20 middleware recognized by default), and `New` panics
   on more, on an entry without a `Handler`, or on two entries whose handlers the
   same constructor built, since only one could ever be recognized.
 
@@ -1834,7 +1836,7 @@ on a prefix that covers its path, documents itself:
   - a `Tag.Parent` that names no other tag of `Tags`, or parents that lead back
     to the tag;
   - a nil key in `TypeSchemas`;
-  - more than 46 `Middleware` entries, or one without a `Handler`;
+  - more than 44 `Middleware` entries, or one without a `Handler`;
   - a `KeyAuthLookup` whose `In` is not `header`, `query` or `cookie`, or a
     `SessionLookup` whose `In` is not `cookie` or `header`, or either with an
     empty `Name`;

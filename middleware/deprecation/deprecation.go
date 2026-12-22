@@ -5,6 +5,7 @@ import (
 	"slices"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/handlerinfo"
 	"github.com/gofiber/utils/v2"
 )
 
@@ -31,7 +32,7 @@ func New(config ...Config) fiber.Handler {
 		}
 	}
 
-	return func(c fiber.Ctx) error {
+	return handlerinfo.Describe(func(c fiber.Ctx) error {
 		if cfg.Next != nil && cfg.Next(c) {
 			return c.Next()
 		}
@@ -56,7 +57,7 @@ func New(config ...Config) fiber.Handler {
 		}
 
 		return c.Next()
-	}
+	}, &handlerinfo.Info{Deprecation: cfg.Deprecation, Sunset: cfg.Sunset, Links: len(links) > 0})
 }
 
 // missingLinks returns the pairs of links whose link no Link line holds yet, so
