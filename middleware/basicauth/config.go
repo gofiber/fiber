@@ -289,7 +289,12 @@ func parseHashedPassword(h string) (passwordVerifier, error) {
 	switch {
 	case strings.HasPrefix(h, "$2"):
 		hash := []byte(h)
-		if _, err := bcrypt.Cost(hash); err != nil {
+		_, err := bcrypt.Cost(hash)
+		// Cost takes 59 bytes, enough for the legacy "$2$" only: a hash with a minor version has 60.
+		if err == nil && hash[2] != '$' && len(hash) < 60 {
+			err = bcrypt.ErrHashTooShort
+		}
+		if err != nil {
 			return nil, fmt.Errorf("decode bcrypt password: %w", err)
 		}
 		return func(p string) bool {

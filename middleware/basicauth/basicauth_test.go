@@ -843,6 +843,7 @@ func Test_BasicAuth_RejectsMalformedHash(t *testing.T) {
 		wantErr string
 	}{
 		{"bcrypt truncated", string(valid[:40]), "decode bcrypt password"},
+		{"bcrypt last byte missing", string(valid[:59]), "decode bcrypt password"},
 		{"bcrypt prefix only", "$2", "decode bcrypt password"},
 		{"bcrypt invalid cost", "$2a$99" + string(valid[6:]), "decode bcrypt password"},
 		{"sha512 not base64", "{SHA512}!", "decode SHA512 password"},
@@ -858,6 +859,19 @@ func Test_BasicAuth_RejectsMalformedHash(t *testing.T) {
 			require.ErrorContains(t, err, tt.wantErr)
 			require.Panics(t, func() { New(Config{Users: users}) })
 		})
+	}
+}
+
+func Test_BasicAuth_AcceptsBcryptForms(t *testing.T) {
+	t.Parallel()
+	hash, err := bcrypt.GenerateFromPassword([]byte("doe"), bcrypt.MinCost)
+	require.NoError(t, err)
+	rest := string(hash[len("$2a"):])
+
+	for _, h := range []string{"$2a" + rest, "$2b" + rest, "$2y" + rest, "$2" + rest, "$2a" + rest + "\n"} {
+		verifiers, _, err := buildVerifiers(map[string]string{"john": h})
+		require.NoError(t, err, "%q", h)
+		require.True(t, verifiers["john"]("doe"), "%q", h)
 	}
 }
 
