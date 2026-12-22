@@ -1542,7 +1542,7 @@ func Test_OpenAPI_TypedPathParameterWinsOverTheBody(t *testing.T) {
 
 type (
 	RefOwner struct {
-		OwnerID int `uri:"id"`
+		OwnerID string `uri:"id"`
 	}
 	RefPayload struct {
 		ID int `uri:"id" json:"id"`
@@ -1553,14 +1553,16 @@ type (
 	}
 )
 
-// The binder gives a path parameter to the first field with its key, so the body keeps the other one.
-func Test_OpenAPI_TypedPathParameterFillsOneField(t *testing.T) {
+// The binder gives a path parameter only to the first field with its key, which would leave the other to the body.
+func Test_OpenAPI_TypedPathParameterFillsEachField(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
-	Typed(app, fiber.MethodPost, "/users/:id", func(_ fiber.Ctx, req *sharedPathKey) (*userResponse, error) {
-		return &userResponse{Echo: fmt.Sprintf("%d %d", req.OwnerID, req.ID)}, nil
+	Typed(app, fiber.MethodPost, "/users/:id?", func(_ fiber.Ctx, req *sharedPathKey) (*userResponse, error) {
+		return &userResponse{Echo: fmt.Sprintf("%s %d", req.OwnerID, req.ID)}, nil
 	})
-	apptest.ExpectBody(t, app, rfJSONPost("/users/1", `{"id":2}`), fiber.StatusOK, `{"echo":"1 2"}`)
+	apptest.ExpectBody(t, app, rfJSONPost("/users/1", `{"id":2}`), fiber.StatusOK, `{"echo":"1 1"}`)
+	apptest.ExpectBody(t, app, rfJSONPost("/users/0", `{"id":2}`), fiber.StatusOK, `{"echo":"0 0"}`)
+	apptest.ExpectBody(t, app, rfJSONPost("/users", `{"id":2}`), fiber.StatusOK, `{"echo":" 2"}`)
 }
 
 func Test_OpenAPI_TypedValidationErrorNamesThePathThatWon(t *testing.T) {

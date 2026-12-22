@@ -697,8 +697,9 @@ body when only `form` or `xml` tags bind it (a field tagged
   `c.Bind().All`: the path, the body, the query, a header, a cookie. A path
   parameter the request carries always wins, so a body cannot replace the ID in
   the URL. That holds for a zero value such as `0` too, where `All` would take
-  the body's. A `default:` in the `uri` tag fills the field only when neither the
-  path nor the body does.
+  the body's, and for fields of different Go names tagged with one parameter,
+  where `c.Bind` fills only the first. A `default:` in the `uri` tag fills the
+  field only when neither the path nor the body does.
 - Shared Go names: two embedded structs can each declare a field of the same Go
   name under different tags, such as `query:"page_by"` and `query:"sort_by"`.
   Both are filled.
@@ -1921,7 +1922,7 @@ How a nested struct or a map is documented depends on where it is sent:
 - In a header or a cookie each field of the struct is a parameter with a dotted
   name (`X-Filter.Min`), since no OpenAPI style describes such an object. A map or
   a list of structs has no fixed names there and is left out, and so is a struct
-  when neither it nor a field in it has a `header` or `cookie` tag.
+  when neither it nor a field in it has a tag for that location.
 
 A list of structs is documented as an array. The binder reads it by index
 (`items[0][name]=a`), which no OpenAPI style can express. The same goes for a

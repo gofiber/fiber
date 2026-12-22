@@ -602,7 +602,15 @@ func newTypedBinding(t reflect.Type, method string) *typedBinding {
 		return binding
 	}
 	for _, location := range typedLocations {
-		if view := newLocationView(t, location); view != nil {
+		view := newLocationView(t, location)
+		if view == nil {
+			continue
+		}
+		views := []*sourceView{view}
+		if location == ParamInPath {
+			views = view.splitSharedParams()
+		}
+		for _, view := range views {
 			binding.locations = append(binding.locations, locationView{location: location, view: view})
 		}
 	}
@@ -642,22 +650,15 @@ var typedLocations = [...]ParamLocation{ParamInPath, ParamInQuery, ParamInHeader
 func newLocationView(t reflect.Type, location ParamLocation) *sourceView {
 	tag := modelTagByLocation[location]
 	descend := func(field *reflect.StructField) bool { return embedsParamStruct(field, tag) }
-	taggedFor := func(field *reflect.StructField) bool {
-		value := field.Tag.Get(tag)
-		name, _, _ := utils.CutByte(value, ',')
-		return value != "" && name != "-"
-	}
-	view := newSourceView(t, descend, taggedFor, []viewDecoder{{tag: tag, name: func(field *reflect.StructField) viewName {
+	keep := func(field *reflect.StructField) bool { return taggedFor(field, tag) }
+	view := newSourceView(t, descend, keep, []viewDecoder{{tag: tag, name: func(field *reflect.StructField) viewName {
 		return viewName{name: field.Name + "\x00" + bindKey(field, tag)}
 	}}})
 	if view != nil && location == ParamInPath {
 		view.params = make([]string, len(view.paths))
 		for i := range view.params {
 			field := view.typ.Field(i)
-			// The binder fills only the first field with a key.
-			if key := bindKey(&field, tag); !slices.Contains(view.params[:i], key) {
-				view.params[i] = key
-			}
+			view.params[i] = bindKey(&field, tag)
 		}
 	}
 	return view
@@ -1626,6 +1627,27 @@ func (v *sourceView) copyInto(dst, view reflect.Value, sources fieldSources, sou
 		convertInto(target, value)
 		sources[key] = source
 	}
+}
+
+// splitSharedParams splits a view of the path into views whose fields each have a parameter of their own. The binder
+// fills only the first field of a parameter, and the body would keep the others.
+func (v *sourceView) splitSharedParams() []*sourceView {
+	var views []*sourceView
+	var fields [][]reflect.StructField // of each view
+	for i, param := range v.params {
+		at := slices.IndexFunc(views, func(view *sourceView) bool { return !slices.Contains(view.params, param) })
+		if at < 0 {
+			at = len(views)
+			views, fields = append(views, &sourceView{}), append(fields, nil)
+		}
+		views[at].params = append(views[at].params, param)
+		views[at].paths = append(views[at].paths, v.paths[i])
+		fields[at] = append(fields[at], v.typ.Field(i))
+	}
+	for i, view := range views {
+		view.typ = reflect.StructOf(fields[i])
+	}
+	return views
 }
 
 // copyPathInto copies the path parameters the request carries from view into dst, over what the body set. The path
