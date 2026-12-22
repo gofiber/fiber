@@ -443,7 +443,7 @@ On every route, such a parameter ends the same way when a `/` and another parame
 
 Because the value is data, one that already carries escapes is encoded again. With `UnescapePath` off, which is the default, `c.Params` returns the value as the request spelled it, so forwarding it into a generated URL turns `M%C3%BCller` into `M%25C3%25BCller`. Decode it first, or turn `UnescapePath` on.
 
-A value the router could not match back returns `ErrRouteNotRepresentable` instead of a URL: one that forms a `.` or `..` segment, which clients and the router remove (`/user/:name` with `..`), and, with `UnescapePath` on, a `/` in an ordinary single-segment parameter, which the router decodes before matching. Greedy parameters keep accepting slashes.
+A value the router could not match back returns `ErrRouteNotRepresentable` instead of a URL: one that forms a `.` or `..` segment, which clients and the router remove (`/user/:name` with `..`), and, with `UnescapePath` on, a `/` in an ordinary single-segment parameter, which the router decodes before matching. So does a value the router would cut at an earlier copy of the constant text that follows its named parameter, such as `report.v2` for `:name` in `/files/:name.:ext`. Greedy parameters keep accepting slashes.
 
 The route's own text is composed as the router matches it as well. With `UnescapePath` on, a `%`, `?` or `#` in the route path is percent-encoded: `/a\?b` used to compose `/a?b`, which requests `/a`, and `/a%20b` composed `/a%20b`, which the router decodes to `/a b`. Both now name the route, as `/a%3Fb` and `/a%2520b`. With `UnescapePath` off, the router keeps `%3F` and `%23` encoded, so a route whose path holds a `?` or `#` is reached by no request, and it returns `ErrRouteNotRepresentable`.
 
