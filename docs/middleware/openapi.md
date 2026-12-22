@@ -25,7 +25,7 @@ func WithProduces(mediaTypes ...string) TypedOption
 func WithRequestTransform[Req any](transform func(c fiber.Ctx, req *Req) error) TypedOption
 func WithResponseTransform[Res any](transform func(c fiber.Ctx, res *Res) error) TypedOption
 func ProblemErrorHandler(c fiber.Ctx, err error) error
-func LearnBindings(app *fiber.App)
+func Learn(app *fiber.App)
 func WithErrors(statuses ...int) TypedOption
 func WithStrictBody() TypedOption
 func WithStrict() TypedOption
@@ -71,6 +71,25 @@ see [Behavior and defaults](#behavior-and-defaults).
 
 The document is built on the first request, cached, and rebuilt without a
 restart when the route table changes.
+
+To document what your handlers read and answer without describing it, call
+`openapi.Learn(app)` before you register routes. Each route then documents the
+structs it [binds](#documented-from-what-handlers-bind) and the values it
+[answers](#documented-from-what-handlers-answer) with, once requests have
+reached it:
+
+```go
+app := fiber.New()
+openapi.Learn(app)
+app.Post("/users", func(c fiber.Ctx) error {
+    var in CreateUser
+    if err := c.Bind().WithAutoHandling().Body(&in); err != nil {
+        return err
+    }
+    return c.Status(fiber.StatusCreated).JSON(User{ID: 1, Name: in.Name})
+}) // documents the CreateUser body, a 201 with User and a 400
+app.Use(openapi.New())
+```
 
 ### Document metadata
 
@@ -1056,7 +1075,7 @@ name function gives) and no `in`. The `Problem` schema documents `errors`.
 ### Documented from what handlers bind
 
 A handler that reads its input with the binder, such as `c.Bind().Header(&h)`,
-documents that input once [`openapi.LearnBindings`](#learned-at-run-time) has
+documents that input once [`openapi.Learn`](#learned-at-run-time) has
 seen the bind. Call it during setup, on the root app:
 
 ```go
@@ -1074,7 +1093,7 @@ func CreateOrder(c fiber.Ctx) error {
 }
 
 app := fiber.New()
-openapi.LearnBindings(app)
+openapi.Learn(app)
 app.Post("/orders", CreateOrder)
 app.Use(openapi.New())
 ```
@@ -1098,7 +1117,7 @@ bind, once a request has reached the bind: the headers, cookies, query
 parameters and body fields they read, internal ones included, such as a header
 only a gateway sets, also in middleware you did not write. Tag a field
 `openapi:"-"` to keep it out of every document; it is still bound and
-validated. `LearnBindings` has no setting that leaves out one type or one
+validated. `Learn` has no setting that leaves out one type or one
 route. The only way is `openapi:"-"` on the struct's fields, which needs a
 struct whose source you can change.
 :::
@@ -1150,22 +1169,102 @@ The `400` of a failed bind is documented when the route answers it:
 Either way, `Body` fails a body whose media type no binder reads with
 `ErrUnprocessableEntity`, which the default error handler answers with a `422`.
 
-#### Learned at run time
+### Documented from what handlers answer
 
-`openapi.LearnBindings(app)` registers an [`OnBind`](../api/hooks.md#onbind)
-hook on the app; a second call does nothing. The first time a route binds a
-struct from a source, with a media type and an auto handling setting, the bind
-is stored for the route. Binds are stored by route (method, path pattern and
-host patterns), never by the request's URL, and a route removed or registered
-again while the app runs leaves its entries in the store. A route registered
-again documents nothing it learned before until a request reaches its binds
-again. The store therefore grows with every
-route ever registered and the structs those routes bind, never with traffic.
-The served document is built again on its next request, and
-`App.RoutesRevision()` does not change. As learning starts at setup, no bind is
+A value that `c.JSON`, `c.XML`, `c.CBOR` or `c.MsgPack` sends documents a
+response once [`openapi.Learn`](#learned-at-run-time) has seen it, with the
+status and the media type it was sent with:
+
+```go
+type User struct {
+    ID   int    `json:"id"`
+    Name string `json:"name"`
+}
+
+app := fiber.New(fiber.Config{ErrorHandler: func(c fiber.Ctx, err error) error {
+    status := fiber.StatusInternalServerError
+    if e, ok := errors.AsType[*fiber.Error](err); ok {
+        status = e.Code
+    }
+    return c.Status(status).JSON(fiber.Map{"error": err.Error()})
+}})
+openapi.Learn(app)
+app.Post("/users", func(c fiber.Ctx) error {
+    if taken(c) {
+        return fiber.NewError(fiber.StatusConflict, "name taken")
+    }
+    return c.Status(fiber.StatusCreated).JSON(User{ID: 1})
+})
+app.Use(openapi.New())
+```
+
+After one request of each kind, `POST /users` documents a `201` with the `User`
+component, and a `409` with an object whose `error` is a string. No route
+declares anything.
+
+| Value sent | Documented as |
+|:-----------|:--------------|
+| a struct, a list or a map of a Go type | what `Returns` documents for it |
+| `fiber.Map`, `map[string]any` | an object with the keys sent; those that every value had are `required` |
+| a struct with fields of type `any` | its component, narrowed with `allOf` by what the fields held on this route |
+| `[]any` | a list of the types its elements had |
+| several types for one status | `anyOf` |
+
+What the route declares wins: a response from `Returns`, `Response` or
+`ErrorsFrom` is not learned over, and a status it does not declare is added.
+A learned response comes before those of [recognized
+middleware](#recognized-middleware), which still add their headers, those of
+`Defaults` and the `400` of a failed bind. The default `200` (or `204` for
+`DELETE`) goes once the route has answered with a status below 400.
+
+:::caution Key names are published
+Learning publishes the Go types and the key names a route sends, never the
+values. A map can be keyed by data, though. One with a key that does not look
+like a field name (empty, longer than 64 bytes, starting with a digit, with more
+than 4 digits, or with anything but ASCII letters, digits, `_`, `-`, `.` and
+`$`), such as an email, a date or a UUID, is documented as an object without
+properties. A map keyed by plain words, such as user names, or one that a
+handler echoes from the client, publishes them: send a struct or a
+`map[string]User` there, or declare the response with `Returns`. A field tagged
+`openapi:"-"` is left out here too.
+:::
+
+What is kept of a route is bounded, so clients cannot grow it: 64 pairs of a
+status and a media type, 64 keys of an object, 8 types in one place, the first 32
+elements of a list and 8 levels of nesting. Past a bound the schema says less (an
+object without properties, or any value) for as long as the process runs.
+
+Not learned:
+
+- what is sent while a `Use` handler is the last one matched, such as the
+  refusal of a middleware or the JSON of a `404` for a path no route has:
+  it does not belong to one route. Document it with `Defaults` or
+  `Config.Middleware`;
+- the answers of typed routes, which document their response type already, and
+  those of automatic `HEAD` routes;
+- `SendString`, `SendStatus`, `NoContent`, `SendFile`, streams, `Render` and
+  `JSONP`, which send no value to describe, so neither the text that the
+  default error handler sends;
+- a status set after the value is encoded: `c.JSON(v)` followed by
+  `c.Status(201)` is learned as a `200`.
+
+### Learned at run time
+
+`openapi.Learn(app)` registers an [`OnBind`](../api/hooks.md#onbind) and an
+[`OnEncode`](../api/hooks.md#onencode) hook on the app; a second call does
+nothing. The first time a route binds a struct from a source, with a media type
+and an auto handling setting, the bind is stored for the route, and so is each
+answer that shows something its earlier ones did not. Both are stored by route
+(method, path pattern and host patterns), never by the request's URL, and a
+route removed or registered again while the app runs leaves its entries in the
+store. A route registered again documents nothing it learned before until
+requests reach it again. The store therefore grows with every route ever
+registered and the types those routes bind and send, never with traffic. The
+served document is built again on its next request, and
+`App.RoutesRevision()` does not change. As learning starts at setup, nothing is
 lost before the document is first fetched. A mounted app's routes are learned
 under their full paths: its handlers run with the root app's context, which is
-why `LearnBindings` goes on the root app and not on the mounted one.
+why `Learn` goes on the root app and not on the mounted one.
 
 A route is learned per method, as each method of a route is a route of its own.
 The binds of a `Use` handler cover the routes its prefix covers only for the
@@ -1186,7 +1285,7 @@ its own route, which covers nothing, or keep binds out of the error handler.
 Only a bind on a context with no route at all is skipped: that of a request that
 matched no route, not even a `Use` route, or that failed before it was routed.
 
-Not learned:
+Of the binds, these are not learned:
 
 - the binds of a typed route's own handlers, those given with `WithMiddleware`
   included, as the route documents its request type already (the binds of a
@@ -1201,11 +1300,13 @@ Not learned:
 - binds on a context with no route, as above.
 
 The document fills in only as requests arrive, can differ between instances,
-and starts empty again when the process restarts. Each bind costs a lookup of a
-few tens of nanoseconds that allocates nothing. For input that must be
-documented from startup, declare it on the route with `Params` and `Accepts`,
-or use a [typed route](#typed-routes). `openapi.Generate` leaves learned binds
-out, so what it returns does not depend on the requests the app served.
+and starts empty again when the process restarts. A bind costs a lookup of a few
+tens of nanoseconds, and so does an answer of a Go type; one that holds untyped
+data is compared key by key, a few hundred nanoseconds for a small `fiber.Map`.
+None of them allocates once the route has learned them. What must be documented
+from startup, declare on the route with `Params`, `Accepts` and `Returns`, or
+use a [typed route](#typed-routes). `openapi.Generate` leaves out what was
+learned, so what it returns does not depend on the requests the app served.
 
 ### Operation id, callbacks and servers
 
@@ -1277,7 +1378,7 @@ partners := openapi.New(openapi.Config{
 without starting a server: write it to a file in CI, diff it against the last
 release or feed a client generator. It prepares the app as serving does, so
 mounted apps are included, and its bytes match what `New` serves for the same
-config, apart from the binds [`LearnBindings`](#learned-at-run-time) learned,
+config, apart from what [`Learn`](#learned-at-run-time) learned,
 which it leaves out.
 
 ```go
@@ -1505,7 +1606,8 @@ Anything a route sets explicitly wins over these defaults.
 #### What is filled in for you
 
 - Responses: a route that declares none gets `200 OK`, or `204 No Content`
-  for `DELETE`. Declaring any response turns this off.
+  for `DELETE`. Declaring any response turns this off, and so does a
+  [learned](#documented-from-what-handlers-answer) one below 400.
 - Summary: derived from the handler's function name: `listUsers` becomes
   `List users` and `(*Server).GetUserByID` becomes `Get user by ID`. A typed
   route uses the handler passed to `Typed`, and a closure falls back to
