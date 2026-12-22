@@ -225,6 +225,83 @@ func Test_Limiter_RequireClientIP_NoPeerAddress(t *testing.T) {
 	}
 }
 
+// Test_Limiter_DefaultKey_Network pins whom the default key takes for one client: an IPv4 address however it is
+// written, and the /64 of an IPv6 address, all of which is one customer's to send from. What is not an address, as the
+// chain an app without EnableIPValidation takes for one, is the key as it is. The second request is limited if it
+// counts for the client of the first.
+func Test_Limiter_DefaultKey_Network(t *testing.T) {
+	t.Parallel()
+	validated := rawProxied
+	validated.EnableIPValidation = true
+	const (
+		same  = fiber.StatusTooManyRequests
+		other = fiber.StatusOK
+	)
+	for _, tc := range []struct {
+		name          string
+		first, second string
+		want          int
+		raw           bool
+	}{
+		{name: "an IPv4 address", first: "203.0.113.7", second: "203.0.113.7", want: same},
+		{name: "another IPv4 address", first: "203.0.113.7", second: "203.0.113.8", want: other},
+		{name: "another address of an IPv6 /64", first: "2001:db8:1:2::1", second: "2001:db8:1:2:ffff:ffff:ffff:ffff", want: same},
+		{name: "another spelling of an IPv6 address", first: "2001:db8:1:2::1", second: "2001:0DB8:1:2:0:0:0:1", want: same},
+		{name: "another IPv6 /64", first: "2001:db8:1:2::1", second: "2001:db8:1:3::1", want: other},
+		{name: "an IPv4-mapped spelling", first: "203.0.113.7", second: "::ffff:203.0.113.7", want: same},
+		{name: "another IPv4-mapped address", first: "::ffff:203.0.113.7", second: "::ffff:203.0.113.8", want: other},
+		{name: "an IPv4 address behind NAT64", first: "64:ff9b::203.0.113.7", second: "203.0.113.7", want: same},
+		{name: "another IPv4 address behind NAT64", first: "64:ff9b::203.0.113.7", second: "64:ff9b::203.0.113.8", want: other},
+		{name: "a chain", raw: true, first: "2001:db8:1:2::1, 192.0.2.1", second: "2001:db8:1:2::1, 192.0.2.1", want: same},
+		{name: "another chain", raw: true, first: "2001:db8:1:2::1, 192.0.2.1", second: "2001:db8:1:2::2, 192.0.2.1", want: other},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			appConfig := &validated
+			if tc.raw {
+				appConfig = &rawProxied
+			}
+			app := keyCheckApp(appConfig, New(Config{Max: 1, RequireClientIP: !tc.raw}))
+			apptest.Expect(t, app, forwardedFor(tc.first), fiber.StatusOK)
+			apptest.Expect(t, app, forwardedFor(tc.second), tc.want)
+		})
+	}
+}
+
+// Test_Limiter_DefaultKey_NetworkOfPeer pins that a client that connects from one address after another of its IPv6
+// /64 is limited by every strategy, and that a KeyGenerator of the app's own decides what is one client instead.
+func Test_Limiter_DefaultKey_NetworkOfPeer(t *testing.T) {
+	t.Parallel()
+	const requests, limit = 50, 5
+	admitted := func(limiter fiber.Handler) int {
+		handler := keyCheckApp(&fiber.Config{}, limiter).Handler()
+		n := 0
+		for i := range requests {
+			peer := &net.TCPAddr{IP: net.ParseIP(fmt.Sprintf("2001:db8:1:2::%x", i+1))}
+			if servePeer(handler, peer, "") == fiber.StatusOK {
+				n++
+			}
+		}
+		return n
+	}
+	for _, strategy := range lifecycleStrategies {
+		t.Run(strategy.name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, limit, admitted(New(limiterTestStrategy(t, strategy.handler, &Config{Max: limit}))))
+		})
+	}
+	t.Run("an app that builds on the default key", func(t *testing.T) {
+		t.Parallel()
+		perRoute := func(c fiber.Ctx) string { return ConfigDefault.KeyGenerator(c) + c.Path() }
+		require.Equal(t, limit, admitted(New(Config{Max: limit, KeyGenerator: perRoute})))
+	})
+	t.Run("an app that keys by address", func(t *testing.T) {
+		t.Parallel()
+		perAddress := func(c fiber.Ctx) string { return c.IP() }
+		require.Equal(t, requests, admitted(New(Config{Max: limit, KeyGenerator: perAddress})))
+	})
+}
+
 // fixedIPCtx is a context whose IP() returns ip, whatever the request says.
 type fixedIPCtx struct {
 	ip string

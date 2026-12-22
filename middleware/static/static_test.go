@@ -9,12 +9,15 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -64,6 +67,38 @@ func staticTestRead(t *testing.T, path string) string {
 	data, err := os.ReadFile(filepath.Clean(path))
 	require.NoError(t, err)
 	return string(data)
+}
+
+// staticTestNames returns the slash-separated paths of the files below root.
+func staticTestNames(t *testing.T, root string) []string {
+	t.Helper()
+
+	var names []string
+	require.NoError(t, fs.WalkDir(os.DirFS(root), ".", func(path string, d fs.DirEntry, err error) error {
+		if err == nil && !d.IsDir() {
+			names = append(names, path)
+		}
+		return err
+	}))
+	return names
+}
+
+// staticTestDecoders undo the encodings the file server sends a file in.
+var staticTestDecoders = map[string]func(dst, src []byte) ([]byte, error){
+	"br": fasthttp.AppendUnbrotliBytes, "gzip": fasthttp.AppendGunzipBytes, "zstd": fasthttp.AppendUnzstdBytes,
+}
+
+// staticTestDecoded returns what app sends for target to a client that accepts encoding, and requires it to be encoded.
+func staticTestDecoded(t *testing.T, app *fiber.App, target, encoding string) string {
+	t.Helper()
+
+	req := apptest.Req(fiber.MethodGet, target, apptest.WithHeader(fiber.HeaderAcceptEncoding, encoding))
+	resp := apptest.Do(t, app, req, testConfig)
+	require.Equal(t, fiber.StatusOK, resp.StatusCode)
+	require.Equal(t, encoding, resp.Header.Get(fiber.HeaderContentEncoding))
+	body, err := staticTestDecoders[encoding](nil, apptest.BodyBytes(t, resp))
+	require.NoError(t, err)
+	return string(body)
 }
 
 // staticTestApp returns an app whose UnescapePath is unescape and which answers 403 on each of the guards, the paths
@@ -651,56 +686,127 @@ func Test_Static_Compress_FileRoot(t *testing.T) {
 	require.Equal(t, "gzip", resp.Header.Get(fiber.HeaderContentEncoding))
 }
 
-// Test_Static_Compress_Suffixes requests index.html with each encoding once the file cache has expired:
-// the compressed copy is served, and written next to the file under the suffix of the app, its default
-// one or one it configures.
-func Test_Static_Compress_Suffixes(t *testing.T) {
+// Test_Static_Compress_LeavesRootAlone requests a file in each encoding, again once the file server opens it anew. The
+// compressed copy is no file next to it: there it had a name of its own, which a route guarding the file does not cover
+// and which was still served once the file was gone.
+func Test_Static_Compress_LeavesRootAlone(t *testing.T) {
 	t.Parallel()
-	dir := "../../.github/testdata/fs"
+	page := strings.Repeat("<p>compressible</p>\n", 1000)
+
 	for _, tc := range []struct {
-		suffixes   map[string]string
-		name       string
-		configured bool // the app configures the suffixes, which are otherwise its defaults
-		plainFirst bool // the file is first requested without an encoding
+		suffixes           map[string]string
+		name, root, target string
+		config             Config
 	}{
-		{
-			name: "WithoutEncoding", plainFirst: true,
-			suffixes: map[string]string{"gzip": ".fiber.gz", "br": ".fiber.br", "zstd": ".fiber.zst"},
-		},
-		{
-			name: "WithFileSuffixes", configured: true,
-			suffixes: map[string]string{"gzip": ".test.gz", "br": ".test.br", "zstd": ".test.zst"},
-		},
+		{name: "file", target: "/report.csv"},
+		{name: "index of a directory", target: "/docs/"},
+		{name: "directory named without a slash", target: "/docs"},
+		{name: "file root", root: "report.csv", target: "/"},
+		{name: "links allowed", target: "/report.csv", config: Config{AllowSymlinksOutsideRoot: true}},
+		{name: "suffixes of the app", target: "/report.csv", suffixes: map[string]string{"gzip": ".gz", "br": ".br", "zstd": ".zst"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			var appCfg []fiber.Config
-			if tc.configured {
-				appCfg = append(appCfg, fiber.Config{CompressedFileSuffixes: tc.suffixes})
+			root := staticTestRoot(t, map[string]string{"report.csv": page, "docs/index.html": page})
+			config := tc.config
+			config.Compress, config.CacheDuration = true, -1
+			app := fiber.New(fiber.Config{CompressedFileSuffixes: tc.suffixes})
+			app.Get("/*", New(filepath.Join(root, tc.root), config))
+
+			for _, encoding := range []string{"zstd", "gzip", "br", "zstd", "gzip", "br"} {
+				require.Equal(t, page, staticTestDecoded(t, app, tc.target, encoding), encoding)
 			}
-			app := fiber.New(appCfg...)
-			app.Get("/*", New(dir, Config{Compress: true, CacheDuration: 1 * time.Second}))
+			require.ElementsMatch(t, []string{"report.csv", "docs/index.html"}, staticTestNames(t, root))
+		})
+	}
+}
 
-			if tc.plainFirst {
-				resp := apptest.Do(t, app, "/index.html", testConfig)
-				require.Equal(t, 200, resp.StatusCode, "Status code")
-				require.Empty(t, resp.Header.Get(fiber.HeaderContentEncoding))
-				require.Equal(t, "299", resp.Header.Get(fiber.HeaderContentLength))
+// Test_Static_Compress_CopyInRoot covers a file in the root under a name that former versions gave to a compressed copy,
+// left there by one of them or put there by whoever can write a file of that name. It is not sent for the file it is
+// named after, and it is no file a client can ask for.
+func Test_Static_Compress_CopyInRoot(t *testing.T) {
+	t.Parallel()
+	page := strings.Repeat("<p>compressible</p>\n", 1000)
+	copies := map[string]string{
+		"gzip": string(fasthttp.AppendGzipBytes(nil, []byte("planted"))),
+		"br":   string(fasthttp.AppendBrotliBytes(nil, []byte("planted"))),
+		"zstd": string(fasthttp.AppendZstdBytes(nil, []byte("planted"))),
+	}
+
+	for _, tc := range []struct {
+		name  string
+		fsys  bool
+		plain bool
+	}{
+		{name: "root on disk"},
+		{name: "fs.FS", fsys: true},
+		{name: "root on disk, not compressed", plain: true},
+		{name: "fs.FS, not compressed", fsys: true, plain: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			files := map[string]string{"page.html": page}
+			extensions := map[string]string{"gzip": ".gz", "br": ".br", "zstd": ".zst"}
+			for encoding, extension := range extensions {
+				files["page.html.fiber"+extension] = copies[encoding]
+				files["page.html.fasthttp"+extension] = copies[encoding]
 			}
-
-			for _, algo := range []string{"zstd", "gzip", "br"} {
-				// Wait for cache to expire
-				time.Sleep(2 * time.Second)
-
-				req := apptest.Req(fiber.MethodGet, "/index.html", apptest.WithHeader("Accept-Encoding", algo))
-				resp := apptest.Do(t, app, req, testConfig)
-				require.Equal(t, 200, resp.StatusCode, "Status code")
-				require.Equal(t, algo, resp.Header.Get(fiber.HeaderContentEncoding))
-				require.Greater(t, "299", resp.Header.Get(fiber.HeaderContentLength))
-
-				_, err := os.Stat(dir + "/index.html" + tc.suffixes[algo])
-				require.NoError(t, err, "File should exist")
+			root, config := staticTestRoot(t, files), Config{Compress: !tc.plain, Browse: true, CacheDuration: -1}
+			older := time.Now().Add(-time.Hour) // a copy older than its original counted as stale
+			require.NoError(t, os.Chtimes(filepath.Join(root, "page.html"), older, older))
+			if tc.fsys {
+				config.FS, root = os.DirFS(root), ""
 			}
+			app := fiber.New()
+			app.Get("/*", New(root, config))
+
+			for encoding, extension := range extensions {
+				if !tc.plain {
+					require.Equal(t, page, staticTestDecoded(t, app, "/page.html", encoding), encoding)
+				}
+				apptest.Expect(t, app, "/page.html.fiber"+extension, fiber.StatusNotFound)
+				apptest.Expect(t, app, "/page.html.fasthttp"+extension, fiber.StatusNotFound)
+			}
+			listing := apptest.Body(t, apptest.Expect(t, app, "/", fiber.StatusOK))
+			require.Contains(t, listing, `href="/page.html"`)
+			require.NotContains(t, listing, "page.html.fiber")
+			require.NotContains(t, listing, "page.html.fasthttp")
+		})
+	}
+}
+
+// Test_Static_Compress_ChangedFile pins that a compressed copy is not sent for a version of the file it was not made of.
+func Test_Static_Compress_ChangedFile(t *testing.T) {
+	t.Parallel()
+	first, second := strings.Repeat("first  version\n", 1000), strings.Repeat("second version\n", 1000)
+	date := time.Date(2024, time.June, 1, 12, 0, 0, 0, time.UTC)
+
+	for _, tc := range []struct {
+		date          time.Time
+		name, content string
+	}{
+		{name: "newer", content: second, date: date.Add(time.Second)},
+		{name: "older, as after a rollback", content: second, date: date.Add(-time.Hour)},
+		{name: "same date", content: second + "longer", date: date},
+		{name: "same date and length, as in a reproducible build", content: second, date: date},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			root := staticTestRoot(t, map[string]string{"app.js": first})
+			file := filepath.Join(root, "app.js")
+			require.NoError(t, os.Chtimes(file, date, date))
+			app := fiber.New()
+			app.Get("/*", New(root, Config{Compress: true, CacheDuration: -1}))
+			require.Equal(t, first, staticTestDecoded(t, app, "/app.js", "gzip"))
+
+			built := filepath.Join(t.TempDir(), "app.js")
+			require.NoError(t, os.WriteFile(built, []byte(tc.content), 0o600))
+			require.NoError(t, os.Chtimes(built, tc.date, tc.date))
+			require.NoError(t, os.Rename(built, file))
+			require.Equal(t, tc.content, staticTestDecoded(t, app, "/app.js", "gzip"))
+			require.NoError(t, os.Remove(file))
+			gzipped := apptest.WithHeader(fiber.HeaderAcceptEncoding, "gzip")
+			apptest.Expect(t, app, apptest.Req(fiber.MethodGet, "/app.js", gzipped), fiber.StatusNotFound)
 		})
 	}
 }
@@ -755,6 +861,133 @@ func Test_Static_Compress_PrecompressedSibling(t *testing.T) {
 				names = append(names, e.Name())
 			}
 			require.ElementsMatch(t, []string{"app.js", "app.js.gz"}, names)
+		})
+	}
+}
+
+// Test_Static_Compress_PrecompressedPlaces covers where a copy the app made itself is found: next to the file that is
+// served, whatever the path names. The copies hold another text than their originals, so the answer tells which of the
+// two was sent. A copy that is not used is no file of the server's to replace or to delete either.
+func Test_Static_Compress_PrecompressedPlaces(t *testing.T) {
+	t.Parallel()
+	page := strings.Repeat("<p>compressible</p>\n", 1000)
+	ready := string(fasthttp.AppendGzipBytes(nil, []byte("ready")))
+	outside := staticTestRoot(t, map[string]string{"ready.gz": ready})
+
+	for _, tc := range []struct {
+		name, file, root, target, want string
+		config                         Config
+		age                            time.Duration // of the copy, of a file that is one minute old
+		link                           bool          // the copy is a link to a file outside the root
+	}{
+		{name: "file", file: "app.js", target: "/app.js", want: "ready"},
+		{name: "same date", file: "app.js", target: "/app.js", want: "ready", age: time.Minute},
+		{name: "index of the root", file: "index.html", target: "/", want: "ready"},
+		{name: "index of a directory", file: "docs/index.html", target: "/docs/", want: "ready"},
+		{name: "directory named without a slash", file: "docs/index.html", target: "/docs", want: "ready"},
+		{
+			name: "second index name", file: "docs/index.html", target: "/docs/", want: "ready",
+			config: Config{IndexNames: []string{"home.html", "index.html"}},
+		},
+		{name: "file root", file: "app.js", root: "app.js", target: "/any/name", want: "ready"},
+		{
+			name: "link, links allowed", file: "app.js", target: "/app.js", want: "ready", link: true,
+			config: Config{AllowSymlinksOutsideRoot: true},
+		},
+		{name: "link, links confined", file: "app.js", target: "/app.js", want: page, link: true},
+		{name: "older than the file", file: "app.js", target: "/app.js", want: page, age: time.Hour},
+		{name: "index older than the file", file: "docs/index.html", target: "/docs/", want: page, age: time.Hour},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			root := staticTestRoot(t, map[string]string{tc.file: page})
+			file, now := filepath.Join(root, tc.file), time.Now()
+			if tc.link {
+				if err := os.Symlink(filepath.Join(outside, "ready.gz"), file+".gz"); err != nil {
+					t.Skipf("symlinks unavailable: %v", err)
+				}
+			} else {
+				require.NoError(t, os.WriteFile(file+".gz", []byte(ready), 0o600))
+				require.NoError(t, os.Chtimes(file+".gz", now.Add(-tc.age), now.Add(-tc.age)))
+			}
+			require.NoError(t, os.Chtimes(file, now.Add(-time.Minute), now.Add(-time.Minute)))
+
+			config := tc.config
+			config.Compress, config.CacheDuration = true, -1
+			app := fiber.New(fiber.Config{CompressedFileSuffixes: map[string]string{"gzip": ".gz"}})
+			app.Get("/*", New(filepath.Join(root, tc.root), config))
+
+			for range 2 {
+				require.Equal(t, tc.want, staticTestDecoded(t, app, tc.target, "gzip"))
+			}
+			require.ElementsMatch(t, []string{tc.file, tc.file + ".gz"}, staticTestNames(t, root))
+			require.Equal(t, ready, staticTestRead(t, file+".gz"))
+		})
+	}
+}
+
+// Test_Static_Compress_Head pins that a HEAD is answered as the GET for the same file would be (RFC 9110 §9.3.2),
+// whichever of the two asks for the file first.
+func Test_Static_Compress_Head(t *testing.T) {
+	t.Parallel()
+	page := strings.Repeat("<p>compressible</p>\n", 1000)
+	files := map[string]string{
+		"page.html": page, "small.css": "a{}", "app.js": page,
+		"app.js.gz": string(fasthttp.AppendGzipBytes(nil, []byte(page+"ready"))),
+	}
+	fields := []string{
+		fiber.HeaderContentEncoding, fiber.HeaderContentLength, fiber.HeaderContentType,
+		fiber.HeaderLastModified, fiber.HeaderVary,
+	}
+
+	for _, target := range []string{"/page.html", "/small.css", "/app.js"} {
+		for _, order := range [][]string{{fiber.MethodHead, fiber.MethodGet}, {fiber.MethodGet, fiber.MethodHead}} {
+			t.Run(order[0]+" "+target, func(t *testing.T) {
+				t.Parallel()
+				app := fiber.New(fiber.Config{CompressedFileSuffixes: map[string]string{"gzip": ".gz"}})
+				app.Get("/*", New(staticTestRoot(t, files), Config{Compress: true, CacheDuration: -1}))
+
+				sent := map[string]http.Header{}
+				for _, method := range order {
+					req := apptest.Req(method, target, apptest.WithHeader(fiber.HeaderAcceptEncoding, "gzip"))
+					resp := apptest.Expect(t, app, req, fiber.StatusOK)
+					sent[method] = resp.Header
+					if body := apptest.BodyBytes(t, resp); method == fiber.MethodHead {
+						require.Empty(t, body)
+					} else {
+						require.Equal(t, strconv.Itoa(len(body)), resp.Header.Get(fiber.HeaderContentLength))
+					}
+				}
+				for _, field := range fields {
+					require.Equal(t, sent[fiber.MethodGet].Values(field), sent[fiber.MethodHead].Values(field), field)
+				}
+			})
+		}
+	}
+}
+
+// Test_Static_Compress_Browse requests the same listing twice, spelled as the client sees it and compressed: the links
+// of a listing are written for the path of the request.
+func Test_Static_Compress_Browse(t *testing.T) {
+	t.Parallel()
+	files := map[string]string{}
+	for i := range 50 {
+		files[fmt.Sprintf("docs/chapter-%d.txt", i)] = "text"
+	}
+	root := staticTestRoot(t, files)
+
+	for _, suffixes := range []map[string]string{nil, {"gzip": ".gz"}} {
+		t.Run(fmt.Sprint(suffixes), func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New(fiber.Config{CompressedFileSuffixes: suffixes})
+			app.Get("/:user/files/*", New(root, Config{Compress: true, Browse: true}))
+
+			for _, user := range []string{"ada", "bob", "ada"} {
+				listing := staticTestDecoded(t, app, "/"+user+"/files/docs/", "gzip")
+				require.Contains(t, listing, `href="/`+user+`/files/docs/chapter-7.txt"`)
+				require.Equal(t, 51, strings.Count(listing, `href="/`+user+`/files/`), "every link and the parent")
+			}
+			require.ElementsMatch(t, slices.Collect(maps.Keys(files)), staticTestNames(t, root))
 		})
 	}
 }
@@ -2753,8 +2986,10 @@ func Test_Static_Symlinks(t *testing.T) {
 	app := fiber.New()
 	app.Get("/confined/*", New(root))
 	app.Get("/open/*", New(root, Config{AllowSymlinksOutsideRoot: true}))
+	app.Get("/file", New(filepath.Join(root, "outside.txt"), Config{Compress: true})) // the root itself is the link
 
 	for path, want := range map[string]int{
+		"/file":                  fiber.StatusOK,
 		"/confined/relative.txt": fiber.StatusOK,
 		"/confined/absolute.txt": fiber.StatusNotFound,
 		"/confined/outside.txt":  fiber.StatusNotFound,

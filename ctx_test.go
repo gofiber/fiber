@@ -7830,6 +7830,151 @@ func Test_SendFile_CompressVaries(t *testing.T) {
 	}
 }
 
+// sendFileTestDecoded returns what app sends for target to a client that accepts encoding, and requires it to be encoded.
+func sendFileTestDecoded(t *testing.T, app *App, target, encoding string) string {
+	t.Helper()
+
+	req := apptest.Req(MethodGet, target, apptest.WithHeader(HeaderAcceptEncoding, encoding))
+	resp := apptest.Do(t, app, req, TestConfig{Timeout: 10 * time.Second, FailOnTimeout: true})
+	require.Equal(t, StatusOK, resp.StatusCode)
+	require.Equal(t, encoding, resp.Header.Get(HeaderContentEncoding))
+	decode := map[string]func(dst, src []byte) ([]byte, error){
+		"br": fasthttp.AppendUnbrotliBytes, "gzip": fasthttp.AppendGunzipBytes, "zstd": fasthttp.AppendUnzstdBytes,
+	}
+	body, err := decode[encoding](nil, apptest.BodyBytes(t, resp))
+	require.NoError(t, err)
+	return string(body)
+}
+
+// sendFileTestNames returns the names of the files in dir.
+func sendFileTestNames(t *testing.T, dir string) []string {
+	t.Helper()
+
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		names = append(names, entry.Name())
+	}
+	return names
+}
+
+// Test_SendFile_CompressLeavesDirectoryAlone sends a file in each encoding, again once the file server opens it anew,
+// and once more after it changed. The compressed copy is no file next to it: there a handler that sends a file by its
+// name, or a file server for the directory, would send the copy to a client that may not have the file.
+func Test_SendFile_CompressLeavesDirectoryAlone(t *testing.T) {
+	t.Parallel()
+	first, second := strings.Repeat("first  version\n", 1000), strings.Repeat("second version\n", 1000)
+
+	for _, tc := range []struct {
+		suffixes map[string]string
+		name     string
+	}{
+		{name: "default suffixes"},
+		{name: "suffixes of the app", suffixes: map[string]string{"gzip": ".gz", "br": ".br", "zstd": ".zst"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			file := filepath.Join(dir, "report.csv")
+			app := New(Config{CompressedFileSuffixes: tc.suffixes})
+			app.Get("/", func(c Ctx) error { return c.SendFile(file, SendFile{Compress: true, CacheDuration: -1}) })
+
+			for _, content := range []string{first, second} {
+				require.NoError(t, os.WriteFile(file, []byte(content), 0o600))
+				for _, encoding := range []string{"zstd", "gzip", "br", "zstd", "gzip", "br"} {
+					require.Equal(t, content, sendFileTestDecoded(t, app, "/", encoding), encoding)
+				}
+			}
+			require.Equal(t, []string{"report.csv"}, sendFileTestNames(t, dir))
+		})
+	}
+}
+
+// Test_SendFile_CompressedCopyInDirectory covers a file under a name that former versions gave to a compressed copy. It
+// is not sent for the file it is named after, and a name that a client can choose does not reach it.
+func Test_SendFile_CompressedCopyInDirectory(t *testing.T) {
+	t.Parallel()
+	page := strings.Repeat("<p>compressible</p>\n", 1000)
+	dir := t.TempDir()
+	older := time.Now().Add(-time.Hour) // a copy older than its original counted as stale
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "page.html"), []byte(page), 0o600))
+	require.NoError(t, os.Chtimes(filepath.Join(dir, "page.html"), older, older))
+	copies := map[string][]byte{
+		".gz": fasthttp.AppendGzipBytes(nil, []byte("planted")), ".br": fasthttp.AppendBrotliBytes(nil, []byte("planted")),
+		".zst": fasthttp.AppendZstdBytes(nil, []byte("planted")),
+	}
+	for extension, content := range copies {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "page.html.fiber"+extension), content, 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "page.html.fasthttp"+extension), content, 0o600))
+	}
+
+	for _, compressed := range []bool{true, false} {
+		for name, config := range map[string]SendFile{"disk": {}, "fs.FS": {FS: os.DirFS(dir)}} {
+			t.Run(fmt.Sprintf("%s compressed=%t", name, compressed), func(t *testing.T) {
+				t.Parallel()
+				config.Compress, config.CacheDuration = compressed, -1
+				app := New()
+				app.Get("/*", func(c Ctx) error {
+					if config.FS != nil {
+						return c.SendFile(c.Params("*"), config)
+					}
+					return c.SendFile(dir+"/"+c.Params("*"), config)
+				})
+
+				if compressed {
+					for _, encoding := range []string{"gzip", "br", "zstd"} {
+						require.Equal(t, page, sendFileTestDecoded(t, app, "/page.html", encoding), encoding)
+					}
+				}
+				for extension := range copies {
+					apptest.Expect(t, app, "/page.html.fiber"+extension, StatusNotFound)
+					apptest.Expect(t, app, "/page.html.fasthttp"+extension, StatusNotFound)
+					apptest.Expect(t, app, "/page.html.fiber"+extension+"/", StatusNotFound)
+				}
+				apptest.Expect(t, app, "/page.html", StatusOK)
+			})
+		}
+	}
+}
+
+// Test_SendFile_Precompressed pins that a copy the app made itself, under a suffix it configured, is sent in place of
+// the file, for a HEAD as for a GET, and that one older than the file is neither sent nor replaced.
+func Test_SendFile_Precompressed(t *testing.T) {
+	t.Parallel()
+	page := strings.Repeat("<p>compressible</p>\n", 1000)
+	ready := fasthttp.AppendGzipBytes(nil, []byte("ready"))
+	dir, now := t.TempDir(), time.Now()
+	require.NoError(t, os.Mkdir(filepath.Join(dir, "docs"), 0o750))
+	for name, age := range map[string]time.Duration{"fresh.js": 0, "stale.js": time.Hour, "docs/index.html": 0} {
+		file := filepath.Join(dir, filepath.FromSlash(name))
+		require.NoError(t, os.WriteFile(file, []byte(page), 0o600))
+		require.NoError(t, os.Chtimes(file, now.Add(-time.Minute), now.Add(-time.Minute)))
+		require.NoError(t, os.WriteFile(file+".gz", ready, 0o600))
+		require.NoError(t, os.Chtimes(file+".gz", now.Add(-age), now.Add(-age)))
+	}
+	app := New(Config{CompressedFileSuffixes: map[string]string{"gzip": ".gz"}})
+	app.Get("/*", func(c Ctx) error {
+		return c.SendFile(dir+"/"+c.Params("*"), SendFile{Compress: true, CacheDuration: -1})
+	})
+
+	for target, want := range map[string]string{"/fresh.js": "ready", "/docs/": "ready", "/stale.js": page} {
+		require.Equal(t, want, sendFileTestDecoded(t, app, target, "gzip"), target)
+		var lengths []string
+		for _, method := range []string{MethodGet, MethodHead} {
+			req := apptest.Req(method, target, apptest.WithHeader(HeaderAcceptEncoding, "gzip"))
+			resp := apptest.Expect(t, app, req, StatusOK)
+			require.Equal(t, "gzip", resp.Header.Get(HeaderContentEncoding), target)
+			lengths = append(lengths, resp.Header.Get(HeaderContentLength))
+		}
+		require.Equal(t, lengths[0], lengths[1], target)
+	}
+	require.ElementsMatch(t, []string{"docs", "fresh.js", "fresh.js.gz", "stale.js", "stale.js.gz"}, sendFileTestNames(t, dir))
+	stale, err := os.ReadFile(filepath.Join(dir, "stale.js.gz"))
+	require.NoError(t, err)
+	require.Equal(t, ready, stale)
+}
+
 func Test_SendFile_NotModifiedKeepsHeaders(t *testing.T) {
 	t.Parallel()
 	const private = "private, no-store"

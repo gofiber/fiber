@@ -384,12 +384,14 @@ type Config struct { //nolint:govet // Aligning the struct fields is not necessa
 	// Default: 8192
 	WriteBufferSize int `json:"write_buffer_size"`
 
-	// CompressedFileSuffixes adds suffix to the original file name and
-	// tries saving the resulting compressed file under the new file name.
+	// CompressedFileSuffixes are the suffixes of files that you compressed
+	// ahead, such as ".gz" for an app.js.gz next to app.js. The static
+	// middleware and SendFile send them with Compress. No file is written
+	// under a suffix, and none is looked for under the defaults.
 	// Only the gzip, br and zstd keys are allowed; missing or empty entries
-	// fall back to the defaults. Any other key, a suffix that is only
-	// whitespace or contains a path separator or "..", or two suffixes that
-	// are equal case-insensitively make New panic.
+	// get the defaults. Any other key, a suffix that is only whitespace or
+	// contains a path separator or "..", or two suffixes that are equal
+	// case-insensitively make New panic.
 	//
 	// Default: map[string]string{"gzip": ".fiber.gz", "br": ".fiber.br", "zstd": ".fiber.zst"}
 	CompressedFileSuffixes map[string]string `json:"compressed_file_suffixes"`
@@ -511,7 +513,8 @@ type Config struct { //nolint:govet // Aligning the struct fields is not necessa
 	// When set by an external client of Fiber it will use the provided implementation of a
 	// MsgPackUnmarshal
 	//
-	// Allowing for flexibility in using another msgpack library for decoding
+	// Allowing for flexibility in using another msgpack library for decoding. Bind gives it a request body that is
+	// empty or starts with a complete MessagePack value, and refuses any other
 	// Default: binder.UnimplementedMsgpackUnmarshal
 	MsgPackDecoder utils.MsgPackUnmarshal `json:"-"`
 
