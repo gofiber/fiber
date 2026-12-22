@@ -58,6 +58,8 @@ type Client struct {
 	cborMarshal   utils.CBORMarshal
 	cborUnmarshal utils.CBORUnmarshal
 
+	streamResponseBodyIf func(header *fasthttp.ResponseHeader) bool
+
 	cookieJar                *CookieJar
 	retryConfig              *RetryConfig
 	baseURL                  string
@@ -802,6 +804,36 @@ func (c *Client) SetStreamResponseBody(enable bool) *Client {
 	return c
 }
 
+// SetStreamResponseBodyIf limits SetStreamResponseBody(true) to the responses fn
+// returns true for, such as event streams or large files. The others are read
+// into memory, within MaxResponseBodySize, as if streaming were disabled. A nil fn
+// removes the limit, and fn is not called while streaming is disabled.
+//
+// fn is called with the header of each response that can have a body, a redirect the
+// request follows included, before that body is read. ContentLength is -1 for a
+// chunked body and -2 for one that ends with the connection. The header is only
+// valid until fn returns, and fn must be safe for concurrent use: it may also run
+// for a call that has already returned because its context ended.
+//
+// It applies to requests sent through Request and the client's Get, Post and the
+// like. Do, DoTimeout, DoDeadline and DoRedirects take a fasthttp.Response, whose
+// own StreamBodyIf decides.
+func (c *Client) SetStreamResponseBodyIf(fn func(header *fasthttp.ResponseHeader) bool) *Client {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.streamResponseBodyIf = fn
+	return c
+}
+
+// streamBodyIf returns the function SetStreamResponseBodyIf set.
+func (c *Client) streamBodyIf() func(header *fasthttp.ResponseHeader) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	return c.streamResponseBodyIf
+}
+
 // MaxResponseBodySize returns the largest response body the client buffers, in
 // bytes. Zero or less means no limit.
 func (c *Client) MaxResponseBodySize() int {
@@ -942,6 +974,7 @@ func (c *Client) Reset() {
 	c.isDebug = false
 	c.isPathNormalizingDisabled = false
 	c.redirectSensitiveHeaders = crosshost.HeaderNames{}
+	c.streamResponseBodyIf = nil
 
 	if c.cookieJar != nil {
 		c.cookieJar.Release()

@@ -551,6 +551,28 @@ Returns the largest response body the client buffers, in bytes. Zero or less mea
 func (c *Client) MaxResponseBodySize() int
 ```
 
+### SetStreamResponseBodyIf
+
+Limits `SetStreamResponseBody(true)` to the responses `fn` returns `true` for. The others are read into memory within [MaxResponseBodySize](#setmaxresponsebodysize), as if streaming were disabled. A `nil` function removes the limit, and `fn` is not called while streaming is disabled.
+
+`fn` is called with the header of each response that can have a body, a redirect the request follows included, before that body is read. `ContentLength()` is `-1` for a chunked body and `-2` for one that ends with the connection. The header is only valid until `fn` returns, and `fn` must be safe for concurrent use. It decides for requests sent through `Request` and the client's `Get`, `Post` and similar methods; `Do`, `DoTimeout`, `DoDeadline` and `DoRedirects` go by the `StreamBodyIf` of the `fasthttp.Response` you pass them.
+
+On a client that streams, a canceled context does not close the connection, not even for a response that `fn` has buffered. Use a timeout or deadline to bound such requests.
+
+```go title="Signature"
+func (c *Client) SetStreamResponseBodyIf(fn func(header *fasthttp.ResponseHeader) bool) *Client
+```
+
+```go title="Example"
+cc := client.New()
+cc.SetStreamResponseBody(true)
+
+// Stream event streams, buffer everything else
+cc.SetStreamResponseBodyIf(func(header *fasthttp.ResponseHeader) bool {
+    return bytes.HasPrefix(header.ContentType(), []byte("text/event-stream"))
+})
+```
+
 ### SetMaxResponseBodySize
 
 Sets the largest response body the client buffers, in bytes. A response that declares or sends more fails with `fasthttp.ErrBodyTooLarge`. A client from `New`, the default client behind the package-level helpers included, starts at 100 MiB; a client built around a `fasthttp.Client`, `HostClient` or `LBClient` keeps that client's `MaxResponseBodySize`, which `fasthttp` leaves unlimited. Zero or less removes the limit. Call it before the first request: a `fasthttp.Client` gives each host the limit it has when it first serves that host. A body read through [response streaming](#response-streaming) is not buffered and not limited, which makes streaming the way to receive a larger one.

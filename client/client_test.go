@@ -1625,6 +1625,113 @@ func Test_Client_StreamResponseBody(t *testing.T) {
 	})
 }
 
+// clientTestStreamServer serves an event stream at /events, a page of 4 KiB at /page and a redirect to the event
+// stream at /redirect.
+func clientTestStreamServer(t *testing.T) *testServer {
+	t.Helper()
+
+	server := startTestServer(t, func(app *fiber.App) {
+		app.Get("/events", func(c fiber.Ctx) error {
+			c.Set(fiber.HeaderContentType, "text/event-stream")
+			return c.SendString("data: 1\n\n")
+		})
+		app.Get("/page", func(c fiber.Ctx) error { return c.SendString(strings.Repeat("a", 4096)) })
+		app.Get("/redirect", func(c fiber.Ctx) error { return c.Redirect().To("/events") })
+	})
+	t.Cleanup(server.stop)
+	return server
+}
+
+// clientTestIsEventStream picks the event streams of clientTestStreamServer.
+func clientTestIsEventStream(header *fasthttp.ResponseHeader) bool {
+	return string(header.ContentType()) == "text/event-stream"
+}
+
+func Test_Client_SetStreamResponseBodyIf(t *testing.T) {
+	t.Parallel()
+	expect := func(t *testing.T, client *Client, path string, streaming bool, cfg ...Config) { //nolint:revive // flag-parameter: the property under test
+		t.Helper()
+
+		resp := clientTestBClientGet(t, client, "http://example.com"+path, cfg...)
+		require.Equal(t, fiber.StatusOK, resp.StatusCode())
+		require.Equal(t, streaming, resp.IsStreaming())
+		body, err := io.ReadAll(resp.BodyStream())
+		require.NoError(t, err)
+		if path == "/page" {
+			require.Len(t, body, 4096)
+			return
+		}
+		require.Equal(t, "data: 1\n\n", string(body))
+	}
+
+	for name, build := range map[string]func(dial fasthttp.DialFunc) *Client{
+		"new client": func(dial fasthttp.DialFunc) *Client { return New().SetDial(dial) },
+		"client":     func(dial fasthttp.DialFunc) *Client { return NewWithClient(&fasthttp.Client{Dial: dial}) },
+		"host client": func(dial fasthttp.DialFunc) *Client {
+			return NewWithHostClient(&fasthttp.HostClient{Addr: "example.com:80", Dial: dial})
+		},
+		"lb client": func(dial fasthttp.DialFunc) *Client {
+			return NewWithLBClient(&fasthttp.LBClient{Clients: []fasthttp.BalancingClient{&fasthttp.HostClient{Addr: "example.com:80", Dial: dial}}})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			client := build(clientTestStreamServer(t).dial())
+			require.Same(t, client, client.SetStreamResponseBody(true).SetStreamResponseBodyIf(clientTestIsEventStream))
+
+			expect(t, client, "/events", true)
+			expect(t, client, "/page", false)
+			expect(t, client, "/redirect", true, Config{MaxRedirects: 1})
+
+			client.SetStreamResponseBodyIf(nil)
+			expect(t, client, "/page", true)
+		})
+	}
+
+	t.Run("not asked while streaming is off", func(t *testing.T) {
+		t.Parallel()
+		client := New().SetDial(clientTestStreamServer(t).dial()).SetStreamResponseBodyIf(func(*fasthttp.ResponseHeader) bool {
+			t.Error("asked about a response of a client that does not stream")
+			return true
+		})
+		expect(t, client, "/events", false)
+	})
+
+	t.Run("a buffered response is held to the size limit", func(t *testing.T) {
+		t.Parallel()
+		client := New().SetDial(clientTestStreamServer(t).dial()).SetMaxResponseBodySize(8).
+			SetStreamResponseBody(true).SetStreamResponseBodyIf(clientTestIsEventStream)
+
+		expect(t, client, "/events", true)
+		_, err := client.Get("http://example.com/page")
+		require.ErrorIs(t, err, fasthttp.ErrBodyTooLarge)
+	})
+
+	t.Run("kept across retries", func(t *testing.T) {
+		t.Parallel()
+		var dials atomic.Int32
+		dial := clientTestStreamServer(t).dial()
+		client := New().SetDial(func(addr string) (net.Conn, error) {
+			if dials.Add(1) == 1 {
+				return nil, errors.New("first dial fails")
+			}
+			return dial(addr)
+		}).SetStreamResponseBody(true).SetStreamResponseBodyIf(clientTestIsEventStream)
+		client.SetRetryConfig(&RetryConfig{InitialInterval: time.Millisecond, MaxRetryCount: 3})
+
+		expect(t, client, "/page", false)
+		require.Greater(t, dials.Load(), int32(1))
+	})
+
+	t.Run("Reset removes it", func(t *testing.T) {
+		t.Parallel()
+		client := New().SetStreamResponseBodyIf(func(*fasthttp.ResponseHeader) bool { return false })
+		client.Reset()
+		client.SetDial(clientTestStreamServer(t).dial()).SetStreamResponseBody(true)
+		expect(t, client, "/page", true)
+	})
+}
+
 func Test_Client_MaxResponseBodySize(t *testing.T) {
 	t.Parallel()
 	// answerWith serves response on every connection after reading the request.
