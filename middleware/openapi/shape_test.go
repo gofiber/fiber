@@ -81,6 +81,8 @@ func sketch(shape *valueShape) string {
 		switch form.kind {
 		case formList:
 			forms = append(forms, "["+sketch(form.elem)+"]")
+		case formDictionary:
+			forms = append(forms, "{*: "+sketch(form.elem)+"}")
 		case formPlainObject:
 			forms = append(forms, "object")
 		case formObject:
@@ -136,7 +138,9 @@ func Test_observe(t *testing.T) {
 		{name: "every key after an empty map is optional", values: []any{fiber.Map{}, fiber.Map{"a": 1}}, want: "{a?: int}"},
 		{name: "a key that was nil", values: []any{fiber.Map{"a": nil}, fiber.Map{"a": shapeUser{}}}, want: "{a: shapeUser | null}"},
 		{name: "a map in a map", values: []any{fiber.Map{"a": fiber.Map{"b": true}}}, want: "{a: {b: bool}}"},
-		{name: "a map of untyped maps", values: []any{map[string]fiber.Map{"a": {"b": true}}}, want: "{a: {b: bool}}"},
+		{name: "a map of untyped maps, whose keys are data", values: []any{map[string]fiber.Map{"a": {"b": true}, "c": {"b": true}}}, want: "{*: {b: bool}}"},
+		{name: "a map of structs with an untyped field", values: []any{map[string]shapeEnvelope{"alice.smith": {Data: 1}}, map[string]*shapeEnvelope{"bob_jones": {Data: "a"}}}, want: "{*: shapeEnvelope(Data: int | string, Meta: null)}"},
+		{name: "an empty map of structs with an untyped field", values: []any{map[string]shapeEnvelope{}}, want: "{*: ?}"},
 		{name: "an untyped list", values: []any{[]any{1, "a", nil, 2}}, want: "[int | string | null]"},
 		{name: "an empty untyped list, then one with an element", values: []any{[]any{}, []any{1}}, want: "[int]"},
 		{name: "an empty untyped list", values: []any{[]any{}, []any(nil)}, want: "[?]"},
@@ -253,6 +257,7 @@ func Test_observe_DataKeys(t *testing.T) {
 	for _, key := range []string{
 		"", "a@b.c", "42", "1a", "user name", "a/b", "a\x00", "größe", strings.Repeat("a", 65),
 		"f47ac10b-58cc-4372-a567-0e02b2c3d479", "user_12345", "2026-12-22",
+		"V1StGXR8_Z5jdHi6B-myT", "dQw4w9WgXcQ", "v1.2",
 	} {
 		t.Run(fmt.Sprintf("data %q", key), func(t *testing.T) {
 			t.Parallel()
@@ -262,7 +267,7 @@ func Test_observe_DataKeys(t *testing.T) {
 			require.Equal(t, "object", sketch(shapeOf(fiber.Map{"name": 1}, fiber.Map{"name": 1, key: 1})), "also once keys were kept")
 		})
 	}
-	for _, key := range []string{"created_at", "X-Trace-Id", "$ref", "_id", "sha256", "v1.2", "iso8601", strings.Repeat("a", 64)} {
+	for _, key := range []string{"created_at", "X-Trace-Id", "$ref", "_id", "sha256", "oauth2Token", "iso8601", strings.Repeat("a", 64)} {
 		t.Run("name "+key, func(t *testing.T) {
 			t.Parallel()
 			require.Equal(t, "{"+key+": int}", sketch(shapeOf(fiber.Map{key: 1})))
@@ -304,6 +309,11 @@ type shapeShadowed struct {
 }
 
 type shapeLeft struct{ OK any }
+
+type shapeNullable struct {
+	Page *shapePage `json:"page"`
+	Note any        `json:"note" openapi:"nullable"`
+}
 
 func Test_shapeSchema(t *testing.T) {
 	t.Parallel()
@@ -351,6 +361,20 @@ func Test_shapeSchema(t *testing.T) {
 		{name: "an anonymous envelope", values: []any{struct {
 			Data any `json:"data"`
 		}{Data: 1}}, want: object(map[string]any{"data": typ("integer")}, "data")},
+		{name: "a map of envelopes", values: []any{map[string]shapeEnvelope{"alice.smith": {Data: 1}}}, want: map[string]any{
+			"type": "object", "additionalProperties": narrowed("shapeEnvelope", map[string]any{"data": typ("integer")}),
+		}},
+		{name: "what the tags of an anonymous envelope say", values: []any{struct {
+			Data any `json:"data" openapi:"description:The payload"`
+			Kind any `json:"kind" openapi:"enum:a|b"`
+		}{Data: 1, Kind: "a"}}, want: object(map[string]any{
+			"data": map[string]any{"allOf": []any{map[string]any{"description": "The payload"}, typ("integer")}},
+			"kind": map[string]any{"allOf": []any{map[string]any{"enum": []any{"a", "b"}}, typ("string")}},
+		}, "data", "kind")},
+		{name: "fields whose type or tag allows null", values: []any{shapeNullable{Page: &shapePage{Items: 1}, Note: "a"}}, want: narrowed("shapeNullable", map[string]any{
+			"page": anyOf(narrowed("shapePage", map[string]any{"items": typ("integer")}), typ("null")),
+			"note": map[string]any{"type": []any{"string", "null"}},
+		})},
 		{name: "an embedded struct's field", values: []any{shapeWrapped{shapePage: shapePage{Items: 1}, Internal: 1, Hidden: 1}}, want: narrowed("shapeWrapped", map[string]any{"items": typ("integer")})},
 		{
 			name: "only the fields an encoder writes under their name",
@@ -383,12 +407,39 @@ func Test_shapeSchema(t *testing.T) {
 	}
 }
 
+type (
+	shapeLabels  map[string]any
+	shapeList    []any
+	shapeLabeled struct {
+		Labels shapeLabels `json:"labels"`
+	}
+)
+
 // Test_shapeSchema_ConfiguredType pins that a type Config.TypeSchemas describes is described so, whatever it held.
 func Test_shapeSchema_ConfiguredType(t *testing.T) {
 	t.Parallel()
 	configured := map[string]any{"type": "string"}
-	reg := newSchemaRegistry(&Config{TypeSchemas: map[reflect.Type]any{reflect.TypeFor[shapeEnvelope](): configured}}, newDialect("3.1.0"))
-	require.Equal(t, configured, reg.shapeSchema(shapeOf(shapeEnvelope{Data: 1})))
+	inKey := map[string]any{"type": "object", "properties": map[string]any{"a": configured}, "required": []string{"a"}}
+	for _, tc := range []struct {
+		value any
+		want  map[string]any
+		name  string
+	}{
+		{name: "a struct", value: shapeEnvelope{Data: 1}, want: configured},
+		{name: "a map", value: shapeLabels{"k": 1}, want: configured},
+		{name: "a map with a data key", value: shapeLabels{"a@b.c": 1}, want: configured},
+		{name: "a list", value: shapeList{1}, want: configured},
+		{name: "in a map", value: fiber.Map{"a": shapeLabels{"k": 1}}, want: inKey},
+		{name: "in a struct's field", value: shapeLabeled{Labels: shapeLabels{"k": 1}}, want: componentRef("shapeLabeled")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			reg := newSchemaRegistry(&Config{TypeSchemas: map[reflect.Type]any{
+				reflect.TypeFor[shapeEnvelope](): configured, reflect.TypeFor[shapeLabels](): configured, reflect.TypeFor[shapeList](): configured,
+			}}, newDialect("3.1.0"))
+			require.Equal(t, tc.want, reg.shapeSchema(shapeOf(tc.value)))
+		})
+	}
 }
 
 func Test_formatTag(t *testing.T) {

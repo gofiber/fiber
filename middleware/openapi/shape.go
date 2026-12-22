@@ -42,14 +42,15 @@ const (
 	formType        formKind = iota // a Go type that describes its values
 	formStruct                      // a struct with fields that hold untyped data
 	formList                        // a list whose element type is untyped
-	formObject                      // a map with string keys whose element type is untyped, by its keys
+	formObject                      // a map of interface values, by its keys: they are the fields of an object
 	formPlainObject                 // such a map whose keys are data, or too many
+	formDictionary                  // a map of one Go type that is untyped, whose keys are data
 )
 
 // shapeForm is one of the forms the values at a position took.
 type shapeForm struct {
-	typ      reflect.Type        // of a formType or a formStruct
-	elem     *valueShape         // of a formList; nil until an element was seen
+	typ      reflect.Type        // the type of a formType or a formStruct; of the others, a defined type, or nil
+	elem     *valueShape         // of a formList and a formDictionary; nil until an element was seen
 	keys     map[string]shapeKey // of a formObject
 	fields   []shapeField        // of a formStruct, the fields that hold untyped data
 	required int                 // of a formObject, the keys every value had
@@ -114,8 +115,12 @@ func observeAt(shape *valueShape, v reflect.Value, tag string, depth int) *value
 		return shape.withUnknown()
 	case t.Kind() == reflect.Struct:
 		return observeStruct(shape, v, tag, depth)
-	case t.Kind() == reflect.Map:
+	case t.Kind() == reflect.Map && v.IsNil():
+		return shape.withNull()
+	case t.Kind() == reflect.Map && t.Elem().Kind() == reflect.Interface:
 		return observeMap(shape, v, tag, depth)
+	case t.Kind() == reflect.Map:
+		return observeDictionary(shape, v, tag, depth)
 	default:
 		return observeList(shape, v, tag, depth)
 	}
@@ -123,13 +128,9 @@ func observeAt(shape *valueShape, v reflect.Value, tag string, depth int) *value
 
 func observeStruct(shape *valueShape, v reflect.Value, tag string, depth int) *valueShape {
 	t := v.Type()
-	at := shape.find(formStruct, t)
-	var form shapeForm
-	if at >= 0 {
-		form = shape.forms[at]
-	} else {
-		form = shapeForm{kind: formStruct, typ: t, fields: untypedFields(t, tag)}
-		if len(form.fields) == 0 {
+	at, form := shape.formOf(formStruct, t)
+	if at < 0 {
+		if form.fields = untypedFields(t, tag); len(form.fields) == 0 {
 			return shape.withType(t)
 		}
 	}
@@ -152,46 +153,42 @@ func observeStruct(shape *valueShape, v reflect.Value, tag string, depth int) *v
 }
 
 func observeList(shape *valueShape, v reflect.Value, tag string, depth int) *valueShape {
-	at := shape.find(formList, nil)
-	form := shapeForm{kind: formList}
-	if at >= 0 {
-		form = shape.forms[at]
-	}
+	at, form := shape.formOf(formList, definedType(v.Type()))
 	elem := form.elem
 	for i := range min(v.Len(), maxShapeElements) {
 		elem = observeAt(elem, v.Index(i), tag, depth+1)
 	}
-	if at >= 0 && elem == form.elem {
-		return shape
+	return shape.withElem(at, &form, elem)
+}
+
+// observeDictionary reads a map of one Go type, which holds entries of a kind under keys that tell them apart, such as
+// accounts by name: the keys are data, and are not kept.
+func observeDictionary(shape *valueShape, v reflect.Value, tag string, depth int) *valueShape {
+	at, form := shape.formOf(formDictionary, definedType(v.Type()))
+	elem, read := form.elem, 0
+	for entry := v.MapRange(); read < maxShapeElements && entry.Next(); read++ {
+		elem = observeAt(elem, entry.Value(), tag, depth+1)
 	}
-	form.elem = elem
-	return shape.with(at, &form)
+	return shape.withElem(at, &form, elem)
 }
 
 func observeMap(shape *valueShape, v reflect.Value, tag string, depth int) *valueShape {
-	if v.IsNil() {
-		return shape.withNull()
-	}
-	if shape.find(formPlainObject, nil) >= 0 {
+	typ := definedType(v.Type())
+	if shape.find(formPlainObject, typ) >= 0 {
 		return shape
 	}
-	at := shape.find(formObject, nil)
-	merge := mapMerge{tag: tag, depth: depth}
-	required := 0
-	if at >= 0 {
-		merge.known, merge.later = shape.forms[at].keys, true
-		required = shape.forms[at].required
-	}
+	at, form := shape.formOf(formObject, typ)
+	merge := mapMerge{tag: tag, depth: depth, known: form.keys, later: at >= 0}
 	if v.Len() > maxShapeKeys || !merge.addAll(v) || len(merge.keys) > maxShapeKeys {
-		return shape.with(at, &shapeForm{kind: formPlainObject})
+		return shape.with(at, &shapeForm{kind: formPlainObject, typ: typ})
 	}
-	if merge.required < required {
+	if merge.required < form.required {
 		merge.markMissing(v)
 	}
 	if at >= 0 && merge.keys == nil {
 		return shape
 	}
-	form := shapeForm{kind: formObject, keys: merge.keys}
+	form.keys, form.required = merge.keys, 0
 	for _, key := range form.keys {
 		if !key.optional {
 			form.required++
@@ -279,25 +276,57 @@ func (m *mapMerge) markMissing(v reflect.Value) {
 }
 
 // namesField reports whether a map's key looks like the name of a field, rather than like the data an entry is
-// stored under: an email, a date, an ID.
+// stored under: an email, a date, an ID. A name has few digits, all in one place, as in sha256; those of an ID are
+// scattered.
 func namesField(key string) bool {
 	if key == "" || len(key) > maxFieldName || isASCIIDigit(key[0]) {
 		return false
 	}
-	digits := 0
+	digits, places := 0, 0
 	for i := range len(key) {
 		switch c := key[i]; {
 		case isASCIIDigit(c):
 			digits++
+			if !isASCIIDigit(key[i-1]) { // the first byte is no digit
+				places++
+			}
 		case isUpper(c), isLower(c), c == '_', c == '-', c == '.', c == '$':
 		default:
 			return false
 		}
 	}
-	return digits <= maxFieldDigits
+	return digits <= maxFieldDigits && places <= 1
 }
 
-// find returns the index of the form of a kind, and for a type or a struct of type t, or -1.
+// definedType returns t for a map or list type with a name of its own, whose schema Config.TypeSchemas may give, and
+// nil for the others, which share a form.
+func definedType(t reflect.Type) reflect.Type {
+	if t.Name() == "" || t == fiberMapType {
+		return nil
+	}
+	return t
+}
+
+var fiberMapType = reflect.TypeFor[fiber.Map]()
+
+// formOf returns the form of a kind and type with its index, or a new one with -1.
+func (s *valueShape) formOf(kind formKind, t reflect.Type) (int, shapeForm) {
+	if at := s.find(kind, t); at >= 0 {
+		return at, s.forms[at]
+	}
+	return -1, shapeForm{kind: kind, typ: t}
+}
+
+// withElem returns the shape with elem as the element of form, which is the one at index at, or a new one for -1.
+func (s *valueShape) withElem(at int, form *shapeForm, elem *valueShape) *valueShape {
+	if at >= 0 && elem == form.elem {
+		return s
+	}
+	form.elem = elem
+	return s.with(at, form)
+}
+
+// find returns the index of the form of a kind and type, or -1.
 func (s *valueShape) find(kind formKind, t reflect.Type) int {
 	if s == nil {
 		return -1
@@ -379,10 +408,10 @@ func (s *valueShape) outline() *valueShape {
 		switch form := &next.forms[i]; form.kind {
 		case formStruct:
 			*form = shapeForm{kind: formType, typ: form.typ}
-		case formList:
+		case formList, formDictionary:
 			form.elem = form.elem.withUnknown()
 		case formObject:
-			*form = shapeForm{kind: formPlainObject}
+			*form = shapeForm{kind: formPlainObject, typ: form.typ}
 		default:
 		}
 	}
@@ -549,9 +578,15 @@ func (reg *schemaRegistry) shapeSchema(shape *valueShape) map[string]any {
 }
 
 func (reg *schemaRegistry) formSchemaOf(form *shapeForm) map[string]any {
-	switch form.kind {
+	kind := form.kind
+	if form.typ != nil && hasCustomSchema(form.typ, reg) {
+		kind = formType // the type says itself what its values are
+	}
+	switch kind {
 	case formList:
 		return map[string]any{schemaKeyType: schemaTypeArray, schemaKeyItems: reg.shapeSchema(form.elem)}
+	case formDictionary:
+		return map[string]any{schemaKeyType: schemaTypeObject, schemaKeyAdditional: reg.shapeSchema(form.elem)}
 	case formPlainObject:
 		return map[string]any{schemaKeyType: schemaTypeObject}
 	case formObject:
@@ -575,44 +610,66 @@ func (reg *schemaRegistry) formSchemaOf(form *shapeForm) map[string]any {
 	default:
 		schema := typeSchema(form.typ, nil, reg)
 		reg.nullableElements(form.typ, schema)
-		if form.kind == formStruct && !hasCustomSchema(form.typ, reg) {
+		if kind == formStruct {
 			return reg.narrowed(schema, form)
 		}
 		return schema
 	}
 }
 
+// heldField is what an untyped field of a struct held. tagged is set when its tags describe it too.
+type heldField struct {
+	schema map[string]any
+	tagged bool
+}
+
 // narrowed adds to the schema of a struct what its untyped fields held. The component of a named struct is shared by
 // every route that sends it, so what the fields held on one route goes beside the reference.
 func (reg *schemaRegistry) narrowed(schema map[string]any, form *shapeForm) map[string]any {
-	held := make(map[string]any)
+	held := make(map[string]heldField)
 	reg.addHeld(held, propertyNames(form.typ, reg.tagKey()), form, nil)
 	if len(held) == 0 {
 		return schema
 	}
-	if properties, inline := schema[schemaKeyProperties].(map[string]any); inline {
-		maps.Copy(properties, held)
-		return schema
+	properties, inline := schema[schemaKeyProperties].(map[string]any)
+	if !inline {
+		properties = make(map[string]any, len(held))
+		schema = map[string]any{schemaKeyAllOf: []any{schema, map[string]any{schemaKeyType: schemaTypeObject, schemaKeyProperties: properties}}}
 	}
-	return map[string]any{schemaKeyAllOf: []any{schema, map[string]any{schemaKeyType: schemaTypeObject, schemaKeyProperties: held}}}
+	for name, field := range held {
+		if described := schemaMap(properties[name]); field.tagged && len(described) > 0 {
+			properties[name] = map[string]any{schemaKeyAllOf: []any{described, field.schema}}
+			continue
+		}
+		properties[name] = field.schema
+	}
+	return schema
 }
 
 // addHeld adds the schema of each untyped field of form under its property name, those of embedded structs included.
 // names are the properties of the outermost struct by the index paths of their fields, and path leads to form in it.
-func (reg *schemaRegistry) addHeld(held map[string]any, names map[string]string, form *shapeForm, path []int) {
-	for _, field := range form.fields {
-		at := append(slices.Clip(path), field.index)
+func (reg *schemaRegistry) addHeld(held map[string]heldField, names map[string]string, form *shapeForm, path []int) {
+	for i := range form.fields {
+		at := append(slices.Clip(path), form.fields[i].index)
+		field, shape := form.typ.Field(form.fields[i].index), form.fields[i].shape
 		if name, ok := names[fieldPathKey(at)]; ok {
-			if schema := reg.shapeSchema(field.shape); len(schema) > 0 {
-				held[name] = schema
+			if hasCustomSchema(derefType(field.Type), reg) {
+				continue // the component has the schema its type describes itself with
+			}
+			if field.Type.Kind() == reflect.Pointer || applyOpenAPITag(&field, map[string]any{}) {
+				shape = shape.withNull() // the type or the tag allows a null that was not seen yet
+			}
+			if schema := reg.shapeSchema(shape); len(schema) > 0 {
+				held[name] = heldField{schema: schema, tagged: field.Tag.Get("openapi") != "" || field.Tag.Get("validate") != ""}
 			}
 			continue
 		}
-		if embed := form.typ.Field(field.index); promotes(&embed, reg.tagKey()) && field.shape != nil {
-			for i := range field.shape.forms {
-				if inner := &field.shape.forms[i]; inner.kind == formStruct {
-					reg.addHeld(held, names, inner, at)
-				}
+		if shape == nil || !promotes(&field, reg.tagKey()) {
+			continue
+		}
+		for k := range shape.forms {
+			if shape.forms[k].kind == formStruct {
+				reg.addHeld(held, names, &shape.forms[k], at)
 			}
 		}
 	}

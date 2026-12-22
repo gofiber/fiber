@@ -668,10 +668,11 @@ func (b *specBuilder) buildOperation(r *fiber.Route, facts *routeFacts, variant 
 		}
 	}
 	if facts.chain.has(kindHealthcheck) && len(doc.Responses) == 0 {
-		// Each built-in response only where no configuration documents that status, as for the synthetic one.
+		// Each built-in response only where no configuration documents that status, as for the synthetic one, and
+		// the route was not seen to answer it.
 		responses = map[string]response{}
 		for status, resp := range healthResponses(cfg) {
-			if !configuredStatus(facts, cfg, status) {
+			if _, seen := facts.answered[status]; !seen && !configuredStatus(facts, cfg, status) {
 				responses[status] = resp
 			}
 		}

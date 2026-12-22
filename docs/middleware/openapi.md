@@ -1206,6 +1206,7 @@ declares anything.
 |:-----------|:--------------|
 | a struct, a list or a map of a Go type | what `Returns` documents for it |
 | `fiber.Map`, `map[string]any` | an object with the keys sent; those that every value had are `required` |
+| a map of another type with untyped data in it, such as `map[string]Account` | an object whose `additionalProperties` describe the entries; its keys are left out |
 | a struct with fields of type `any` | its component, narrowed with `allOf` by what the fields held on this route |
 | `[]any` | a list of the types its elements had |
 | several types for one status | `anyOf` |
@@ -1218,21 +1219,24 @@ middleware](#recognized-middleware), which still add their headers, those of
 `DELETE`) goes once the route has answered with a status below 400.
 
 :::caution Key names are published
-Learning publishes the Go types and the key names a route sends, never the
-values. A map can be keyed by data, though. One with a key that does not look
-like a field name (empty, longer than 64 bytes, starting with a digit, with more
-than 4 digits, or with anything but ASCII letters, digits, `_`, `-`, `.` and
-`$`), such as an email, a date or a UUID, is documented as an object without
-properties. A map keyed by plain words, such as user names, or one that a
-handler echoes from the client, publishes them: send a struct or a
-`map[string]User` there, or declare the response with `Returns`. A field tagged
+Learning publishes the Go types a route sends and the key names of a `fiber.Map`
+or a `map[string]any`, never the values. Such a map can be keyed by data,
+though. One with a key that does not look like a field name is documented as an
+object without properties: a key that is empty, longer than 64 bytes, starts
+with a digit, has more than 4 digits or digits in more than one place, or has
+anything but ASCII letters, digits, `_`, `-`, `.` and `$`. That keeps out emails,
+dates, UUIDs and most IDs. A map keyed by plain words, such as user names, by
+IDs made of letters, or one that a handler echoes from the client, still
+publishes its keys: send a struct or a `map[string]User` there, whose keys are
+never published, or declare the response with `Returns`. A field tagged
 `openapi:"-"` is left out here too.
 :::
 
 What is kept of a route is bounded, so clients cannot grow it: 64 pairs of a
 status and a media type, 64 keys of an object, 8 types in one place, the first 32
-elements of a list and 8 levels of nesting. Past a bound the schema says less (an
-object without properties, or any value) for as long as the process runs.
+elements of a list, 8 levels of nesting and 512 parts (types, keys and lists)
+of one response. Past a bound the schema says less (an object without
+properties, or any value) for as long as the process runs.
 
 Not learned:
 
@@ -1240,13 +1244,19 @@ Not learned:
   refusal of a middleware or the JSON of a `404` for a path no route has:
   it does not belong to one route. Document it with `Defaults` or
   `Config.Middleware`;
-- the answers of typed routes, which document their response type already, and
-  those of automatic `HEAD` routes;
+- the answers of typed routes, which document their response type already, their
+  errors included ([`WithErrorsFrom`](#error-responses-of-a-typed-route)
+  documents those), and the answers of automatic `HEAD` routes;
 - `SendString`, `SendStatus`, `NoContent`, `SendFile`, streams, `Render` and
-  `JSONP`, which send no value to describe, so neither the text that the
-  default error handler sends;
+  `JSONP`, which send no value to describe. The default error handler sends
+  text, so the errors it answers are not learned either;
 - a status set after the value is encoded: `c.JSON(v)` followed by
   `c.Status(201)` is learned as a `200`.
+
+Every value a request encodes is learned, also one that is replaced before it is
+sent: a handler that sends JSON and then fails documents both answers, and a
+`Use` handler that wraps the answer after `c.Next()` documents the wrapper beside
+what it wraps. Declare the response with `Returns` where that is wrong.
 
 ### Learned at run time
 
@@ -1303,10 +1313,11 @@ The document fills in only as requests arrive, can differ between instances,
 and starts empty again when the process restarts. A bind costs a lookup of a few
 tens of nanoseconds, and so does an answer of a Go type; one that holds untyped
 data is compared key by key, a few hundred nanoseconds for a small `fiber.Map`.
-None of them allocates once the route has learned them. What must be documented
-from startup, declare on the route with `Params`, `Accepts` and `Returns`, or
-use a [typed route](#typed-routes). `openapi.Generate` leaves out what was
-learned, so what it returns does not depend on the requests the app served.
+Neither a Go type nor a `fiber.Map` allocates once the route has learned it.
+What must be documented from startup, declare on the route with `Params`,
+`Accepts` and `Returns`, or use a [typed route](#typed-routes).
+`openapi.Generate` leaves out what was learned, so what it returns does not
+depend on the requests the app served.
 
 ### Operation id, callbacks and servers
 

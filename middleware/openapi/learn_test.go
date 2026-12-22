@@ -6,11 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/gofiber/fiber/v3/middleware/healthcheck"
 	"github.com/gofiber/fiber/v3/middleware/keyauth"
 	"github.com/gofiber/utils/v2"
 	"github.com/stretchr/testify/require"
@@ -472,6 +474,7 @@ func Test_OpenAPI_LearnedResponsePrecedence(t *testing.T) {
 		register func(app *fiber.App)
 		check    func(t *testing.T, resp map[string]any)
 		name     string
+		method   string // POST when empty
 		target   string
 		status   string
 		cfg      Config
@@ -517,6 +520,16 @@ func Test_OpenAPI_LearnedResponsePrecedence(t *testing.T) {
 			register: func(app *fiber.App) { app.Post("/users", autoTenant) },
 		},
 		{
+			name: "over what a healthcheck route is known to answer", method: fiber.MethodGet, target: "/users", status: "200",
+			register: func(app *fiber.App) {
+				app.Get("/users", healthcheck.New(healthcheck.Config{ResponseFormat: healthcheck.FormatJSON}))
+			},
+			check: func(t *testing.T, resp map[string]any) {
+				t.Helper()
+				require.Equal(t, []string{fiber.MIMEApplicationJSON}, rfKeys(requireMap(t, resp["content"])))
+			},
+		},
+		{
 			name: "over the 401 of keyauth, which keeps its challenge", target: "/users", status: "401",
 			register: func(app *fiber.App) { app.Post("/users", auth, createLearnUser) },
 			check: func(t *testing.T, resp map[string]any) {
@@ -532,10 +545,11 @@ func Test_OpenAPI_LearnedResponsePrecedence(t *testing.T) {
 			Learn(app)
 			tc.register(app)
 			app.Use(New(tc.cfg))
-			apptest.Do(t, app, apptest.Req(fiber.MethodPost, tc.target))
+			method := cmp.Or(tc.method, fiber.MethodPost)
+			apptest.Do(t, app, apptest.Req(method, tc.target))
 			require.NotZero(t, learnedRevision(app))
 			spec := mountedSpec(t, app)
-			resp := rfResp(t, spec, "/users", "post", tc.status)
+			resp := rfResp(t, spec, "/users", strings.ToLower(method), tc.status)
 			if tc.check == nil {
 				require.Equal(t, learnedError(), contentSchema(t, resp))
 				return
@@ -662,6 +676,27 @@ func Test_OpenAPI_LearnEchoedMap(t *testing.T) {
 	apptest.Expect(t, app, rfJSONPost("/echo", `{"john@example.com": 1}`), fiber.StatusOK)
 	require.LessOrEqual(t, learnedRevision(app), uint64(maxShapeKeys+2))
 	require.Equal(t, map[string]any{"type": "object"}, contentSchema(t, rfResp(t, mountedSpec(t, app), "/echo", "post", "200")))
+}
+
+// Test_OpenAPI_LearnMapOfStructs pins that the keys of a map of a Go type stay out of the document, as the docs
+// promise, also when the type has a field of untyped data.
+func Test_OpenAPI_LearnMapOfStructs(t *testing.T) {
+	t.Parallel()
+	type account struct {
+		Meta map[string]any `json:"meta"`
+		Plan string         `json:"plan"`
+	}
+	app := fiber.New()
+	Learn(app)
+	app.Get("/x", func(c fiber.Ctx) error {
+		return c.JSON(map[string]account{"alice.smith": {Meta: fiber.Map{"seats": 1}}, "bob_jones": {}})
+	})
+	app.Use(New())
+	apptest.Expect(t, app, "/x", fiber.StatusOK)
+	document := string(fetchSpecBody(t, app))
+	require.NotContains(t, document, "alice")
+	require.NotContains(t, document, "bob")
+	require.Contains(t, document, "seats")
 }
 
 func Test_OpenAPI_LearnWhileServing(t *testing.T) {
