@@ -95,7 +95,7 @@ func Test_App_Prefork_Master_Process(t *testing.T) {
 	cfg.PreforkRecoverThreshold = 1
 	cfg.PreforkRecoverInterval = 10 * time.Millisecond
 	cfg.PreforkShutdownGracePeriod = 100 * time.Millisecond
-	cfg.ShutdownDelay = time.Hour // for the children alone: the Shutdown of the master does not wait
+	cfg.ShutdownDelay = time.Hour // only the children wait for it, not the Shutdown of the master
 	err := app.prefork(":0", nil, &cfg)
 	require.ErrorIs(t, err, prefork.ErrOverRecovery)
 	require.NoError(t, shutdownErr)

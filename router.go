@@ -1137,20 +1137,21 @@ func (app *App) customRequestHandler(rctx *fasthttp.RequestCtx) {
 	}
 }
 
-// closeIfShuttingDown makes the response the last one on its connection while the app shuts down, and announces it
-// (RFC 9112 Section 9.6): the client opens its next connection, on another instance behind a load balancer, instead of
-// sending a request on this one as it closes. The request handlers defer it, which covers every way out of them.
+// closeIfShuttingDown makes the response the last one on its connection while the app shuts down, and tells the client
+// so with "Connection: close" (RFC 9112 Section 9.6). Without that, the client could send its next request just as the
+// connection closes. With it, the client opens a new connection, which a load balancer sends to another instance. Both
+// request handlers defer the call, so it runs on every way out of them.
 func (app *App) closeIfShuttingDown(rctx *fasthttp.RequestCtx) {
 	if !app.IsShuttingDown() {
 		return
 	}
 	if resp := rctx.LastTimeoutErrorResponse(); resp != nil {
-		// fasthttp sends this response. The handler that was given up on may still write the one of rctx.
+		// fasthttp sends this response. The handler that timed out may still be writing to rctx.Response.
 		resp.SetConnectionClose()
 	} else if !rctx.Hijacked() && !rctx.Request.IsBodyStream() {
-		// A hijacked connection, such as that of a WebSocket, goes on, but only if its response does not close it. So
-		// does that of an upload the handler left unread: fasthttp drops the rest of its body only then, and to close
-		// the connection with unread data resets it, which can cost the client the response.
+		// Two kinds of connection have to stay open. fasthttp hands over a hijacked one, such as a WebSocket, only
+		// if its response does not close it. If the handler left an upload unread, fasthttp drops the rest only on a
+		// connection that stays open. Closing it with unread data resets it, and the client can lose the response.
 		rctx.Response.SetConnectionClose()
 	}
 }

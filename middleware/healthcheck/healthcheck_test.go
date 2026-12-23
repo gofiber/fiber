@@ -287,8 +287,8 @@ func Test_HealthCheck_Formats(t *testing.T) {
 	}
 }
 
-// The readiness probe of the docs fails as soon as a shutdown begins, which takes the instance out of a load balancer,
-// while the liveness probe goes on to pass, as a restart would cut the shutdown short.
+// The readiness probe from the docs fails as soon as a shutdown begins, so a load balancer takes the instance out. The
+// liveness probe keeps passing, because a restart would cut the shutdown short.
 func Test_HealthCheck_ReadinessDuringShutdown(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()

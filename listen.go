@@ -133,20 +133,20 @@ type ListenConfig struct {
 	// When the graceful shutdown begins, use this field to set the timeout
 	// duration. If the timeout is reached, OnPostShutdown will be called with the error.
 	// It bounds the wait for connections only; Listen also waits for the shutdown hooks.
-	// ShutdownDelay is not taken from it.
+	// ShutdownDelay does not count toward it.
 	// Negative disables the timeout and waits indefinitely; zero applies the default.
 	//
 	// Default: 10 * time.Second
 	ShutdownTimeout time.Duration `json:"shutdown_timeout"`
 
-	// ShutdownDelay is how long the server goes on serving once a shutdown begins, before its
-	// listener closes. It gives a load balancer the time to see that a readiness check which
-	// reports App.IsShuttingDown fails, and to stop sending requests. Those that still arrive are
-	// answered as usual, with "Connection: close".
+	// ShutdownDelay is how long the server keeps serving after a shutdown begins, before its
+	// listener closes. If the readiness check fails while App.IsShuttingDown is true, the delay
+	// gives a load balancer time to notice and stop sending requests. Requests that still arrive
+	// are answered as usual, with "Connection: close".
 	//
-	// Shutdown and ShutdownWithTimeout wait for it as the shutdown of a GracefulContext does, and
-	// the context of ShutdownWithContext covers it. A server that does not serve yet when the
-	// shutdown begins is not delayed. With EnablePrefork each child waits, but not the master.
+	// Shutdown, ShutdownWithTimeout and the shutdown of a GracefulContext all wait for it. The
+	// context of ShutdownWithContext covers it too. There is no delay if the server is not serving
+	// yet when the shutdown begins. With EnablePrefork, each child waits and the master does not.
 	//
 	// Default: 0 (no delay)
 	ShutdownDelay time.Duration `json:"shutdown_delay"`
@@ -792,10 +792,10 @@ type gracefulRun struct {
 	delay time.Duration
 }
 
-// shutdownDelayLocked is how long a shutdown that begins now lets the server go on: the longest
-// ShutdownDelay of the runs that serve, as the server stops as a whole. No load balancer sends
-// requests to a run that is still starting up, and one that drains has had its delay. The caller
-// holds app.mutex.
+// shutdownDelayLocked returns the delay of a shutdown that begins now. The server stops as a whole,
+// so this is the longest ShutdownDelay of the runs that serve. A run that is still starting up does
+// not count, because no load balancer sends it requests. A draining run has already had its delay.
+// The caller holds app.mutex.
 func (app *App) shutdownDelayLocked() time.Duration {
 	var delay time.Duration
 	for run := range app.runs {
@@ -891,8 +891,8 @@ func (app *App) beginDrainingLocked(keep bool) { //nolint:revive // flag-paramet
 	}
 }
 
-// closeDraining closes the listeners of the runs that drain. A shutdown that leaves the server to another one calls it,
-// as that one may not have got to them yet, and no shutdown returns while the server still accepts connections.
+// closeDraining closes the listeners of the draining runs. A shutdown that leaves the server to another one calls it,
+// because that one may not have closed them yet. No shutdown may return while the server still accepts connections.
 func (app *App) closeDraining() {
 	app.mutex.Lock()
 	var listeners []*gracefulListener
@@ -909,7 +909,7 @@ func (app *App) closeDraining() {
 }
 
 // shutdown is the shutdown the context asks for. It waits up to timeout for the connections to
-// drain, not counting the ShutdownDelay, or without a limit when timeout is not positive.
+// drain, or without a limit when timeout is not positive. The ShutdownDelay does not count.
 func (g *gracefulRun) shutdown(timeout time.Duration) {
 	// The OnPostShutdown hooks are fired by the shutdown with the real error, so we must not
 	// fire them again here or they would run twice. That error is already delivered to those

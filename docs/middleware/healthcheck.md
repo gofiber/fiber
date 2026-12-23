@@ -57,7 +57,7 @@ app.Get(healthcheck.StartupEndpoint, healthcheck.New())
 app.Get("/healthz", healthcheck.New())
 ```
 
-This readiness probe fails as soon as the app begins to shut down, which tells a load balancer to stop sending requests. Set `ShutdownDelay` to give it the time to notice, see [Shutdown behind a load balancer](../api/fiber.md#shutdown-behind-a-load-balancer). Leave `IsShuttingDown` out of the liveness probe, as an orchestrator may kill an app whose liveness check fails before its requests have finished.
+This readiness probe fails as soon as the app begins to shut down, which tells a load balancer to stop sending requests. Set `ShutdownDelay` to give it time to notice; see [Shutdown behind a load balancer](../api/fiber.md#shutdown-behind-a-load-balancer). Leave `IsShuttingDown` out of the liveness probe. If that one fails, an orchestrator may kill the app before its requests have finished.
 
 The middleware responds to GET and HEAD, where HEAD returns the same status code without a body. Use `app.All` to expose a probe on every method; other methods fall through to the next handler:
 

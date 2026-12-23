@@ -263,8 +263,8 @@ curl -sS -w '\n%{http_code}\n' http://localhost:3000/items/1
   [Bind](../api/bind.md).
 - The handlers accept any name, including an empty one. See
   [Validation](./validation.md) for rejecting bad input.
-- The readiness probe also fails once the app begins to shut down. For a deploy
-  that drops no requests, pass a `GracefulContext` to `Listen`, and a
-  `ShutdownDelay` that gives the load balancer time to notice, see
+- The readiness probe also fails once the app begins to shut down. To deploy
+  without dropping requests, pass `Listen` a `GracefulContext` and a
+  `ShutdownDelay` long enough for the load balancer to notice. See
   [Shutdown behind a load balancer](../api/fiber.md#shutdown-behind-a-load-balancer).
 - For production persistence, replace the `store` with a database of your choice.
