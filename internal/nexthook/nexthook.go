@@ -34,8 +34,10 @@ type Ctx interface {
 	SetHook(hook Hook)
 	// Resume is SetHook for when handlers that ran without hook have returned. abandons is the count from before them. If
 	// the context was abandoned since, one of them may still run on it, as after a timeout. Resume then leaves the hook
-	// alone and reports false, and c.Next() returns an error from there on: the chain is wherever that handler got to.
+	// alone, calls Stop and reports false: the chain is wherever that handler got to.
 	Resume(hook Hook, abandons uint32) bool
+	// Stop has c.Next() and c.RestartRouting() return an error from there on, rather than run a handler.
+	Stop()
 	// Restarts returns how often c.RestartRouting() was called on this context, for this request or one before it.
 	Restarts() int
 	// Abandons returns the same of c.Abandon(). Unlike c.IsAbandoned(), it tells a context that was abandoned since

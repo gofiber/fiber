@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -547,7 +548,8 @@ func Test_NextAfterTheDeadline(t *testing.T) {
 	}
 }
 
-// A request may get to a group only after a timeout has answered it. The group then runs none of its handlers.
+// A request may get to a group only after a timeout has answered it. The group then runs none of its handlers, and a
+// handler in front that calls c.Next() again does not get past it.
 func Test_GroupReachedAfterTheDeadline(t *testing.T) {
 	t.Parallel()
 	for name, build := range map[string]func(...fiber.Handler) fiber.Handler{"any": combine.Any, "all": combine.All} {
@@ -555,9 +557,10 @@ func Test_GroupReachedAfterTheDeadline(t *testing.T) {
 			t.Run(name+"/"+front, func(t *testing.T) {
 				t.Parallel()
 				var ran atomic.Bool
-				answered, returned := make(chan struct{}), make(chan error, 1)
+				answered, returned := make(chan struct{}), make(chan error, 2)
 				late := func(c fiber.Ctx) error {
 					<-answered
+					returned <- c.Next()
 					returned <- c.Next()
 					return nil
 				}
@@ -566,6 +569,7 @@ func Test_GroupReachedAfterTheDeadline(t *testing.T) {
 
 				apptest.Expect(t, app, "/", fiber.StatusServiceUnavailable)
 				close(answered)
+				require.ErrorIs(t, apptest.Recv(t, returned, 10*time.Second), fiber.ErrServiceUnavailable)
 				require.ErrorIs(t, apptest.Recv(t, returned, 10*time.Second), fiber.ErrServiceUnavailable)
 				require.False(t, ran.Load())
 			})
@@ -672,26 +676,79 @@ func Test_NextBehindTheGroupAtTheDeadline(t *testing.T) {
 	}
 }
 
-// While the handler that ran into the deadline has the request routed again, the group is off the context. That does not
+// A handler in front may answer an error with a page that it has the request routed to. Once the request was given up
+// on, that page is out of reach. The handler is told so, rather than run again and again until the stack overflows.
+func Test_RestartRoutingAfterTheDeadline(t *testing.T) {
+	t.Parallel()
+	for name, build := range map[string]func(...fiber.Handler) fiber.Handler{
+		"any": combine.Any, "all": combine.All, "no group": func(handlers ...fiber.Handler) fiber.Handler { return handlers[0] },
+	} {
+		for _, deadline := range []string{"in the group", "behind it", "in front of it"} {
+			t.Run(name+"/"+deadline, func(t *testing.T) {
+				t.Parallel()
+				const most = 10
+				// The late handler leaves the context alone from idle to answered.
+				restarts, idle, answered := 0, make(chan struct{}), make(chan struct{})
+				isIdle := sync.OnceFunc(func() { close(idle) })
+				limit := func(handler fiber.Handler) fiber.Handler {
+					return timeout.New(func(c fiber.Ctx) error {
+						defer isIdle()
+						return handler(c)
+					}, timeout.Config{Timeout: time.Millisecond})
+				}
+				slow := func(c fiber.Ctx) error {
+					if c.Path() == "/slow" {
+						isIdle()
+						<-answered
+					}
+					return c.SendString("sorry")
+				}
+				var handlers []any
+				switch deadline {
+				case "in the group":
+					handlers = []any{build(limit(slow), pass)}
+				case "behind it":
+					handlers = []any{build(twice(pass)...), limit(slow)}
+				default:
+					handlers = []any{limit(pass), build(twice(pass)...), slow}
+				}
+				app := fiber.New()
+				app.Use(func(c fiber.Ctx) error {
+					err := c.Next()
+					if err == nil || restarts == most {
+						return err
+					}
+					<-idle
+					restarts++
+					c.Path("/error")
+					return c.RestartRouting()
+				})
+				app.Get("/:page", handlers[0], handlers[1:]...)
+
+				apptest.Expect(t, app, "/slow", fiber.StatusServiceUnavailable)
+				close(answered)
+				require.Less(t, restarts, most)
+			})
+		}
+	}
+}
+
+// While a handler that runs into the deadline has the request routed again, the group is off the context. That does not
 // let a handler before it into the other route, past its first check.
 func Test_NextDuringALateRestart(t *testing.T) {
 	t.Parallel()
 	var ran atomic.Bool
-	returned, routed, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	done := make(chan struct{})
 	app := fiber.New()
 	app.Get("/", combine.All(func(c fiber.Ctx) error {
 		defer close(done)
 		require.ErrorIs(t, c.Next(), fiber.ErrServiceUnavailable)
-		close(returned)
-		apptest.Recv(t, routed, 10*time.Second)
 		return c.Next()
 	}, timeout.New(func(c fiber.Ctx) error {
-		<-returned
 		c.Path("/other")
 		return c.RestartRouting()
-	}, timeout.Config{Timeout: time.Millisecond})))
+	}, timeout.Config{Timeout: 10 * time.Millisecond})))
 	app.Get("/other", func(c fiber.Ctx) error {
-		close(routed)
 		<-done
 		return c.SendStatus(fiber.StatusForbidden)
 	}, flag(&ran))

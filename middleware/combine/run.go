@@ -26,13 +26,14 @@ type run struct {
 	abandons uint32 // of the context, before the first handler
 }
 
-// enter installs self, the group r belongs to, on c. It reports false, and does not, when a timeout answered the
-// request before it got to the group.
+// enter installs self, the group r belongs to, on c. When a timeout answered the request before it got to the group, it
+// stops the chain instead, for nothing else to get past the group, and reports false.
 func (r *run) enter(self nexthook.Hook, c fiber.Ctx, handlers []fiber.Handler) bool {
 	r.c, r.ctx, r.handlers = c, nexthook.Of(c), handlers
 	// In this order: a timeout whose answer timedOut does not see yet moves the count from here on.
 	r.abandons = r.ctx.Abandons()
 	if c.IsAbandoned() && timedOut(c) {
+		r.ctx.Stop()
 		return false
 	}
 	if !r.ctx.Is(c) {

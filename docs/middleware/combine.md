@@ -125,7 +125,7 @@ Register middleware that several handlers need, such as [Session](./session.md),
 
 Once a handler lets the request through, no other is tried, even if a handler behind the group returns an error. Nor is one tried after a handler that ran into the deadline of [`timeout.New`](./timeout.md), closed or took over the connection, or called `c.RestartRouting()`.
 
-A handler can still be running after its deadline. The client already has its answer then, so the group lets nothing more through: `c.Next()` returns `fiber.ErrServiceUnavailable`. It makes no difference whether the deadline passed in the group, in front of it, behind it, or on another route that a handler had the request routed to.
+A handler can still be running after its deadline. The client already has its answer then, so the group lets nothing more through: `c.Next()` returns `fiber.ErrServiceUnavailable`. It makes no difference whether the deadline passed in the group, in front of it, behind it, or on another route that a handler had the request routed to. Once the group has returned, `c.RestartRouting()` returns the same error: an error page would not reach the client anymore.
 
 [`c.Abandon()`](../api/ctx.md#abandon) has the same effect once the request got to the group. A handler of your own that answers a request while another goroutine goes on with it has to call that, as `timeout.New` does.
 

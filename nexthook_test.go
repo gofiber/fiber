@@ -154,7 +154,7 @@ func Test_NextHook_RestartRoutingSuspendsIt(t *testing.T) {
 }
 
 // A handler of the route that was found may still run on a context that was given up on, so the hook stays off then. The
-// chain is wherever that handler got to, so c.Next() does not go on from there either.
+// chain is wherever that handler got to, so c.Next() does not go on from there either, nor does another restart begin.
 func Test_NextHook_RestartRoutingGivenUpOn(t *testing.T) {
 	t.Parallel()
 	forEachHookCtx(t, func(t *testing.T, app *App, wrap func(Ctx) Ctx) {
@@ -165,6 +165,7 @@ func Test_NextHook_RestartRoutingGivenUpOn(t *testing.T) {
 			c.Path("/slow")
 			require.NoError(t, c.RestartRouting())
 			require.ErrorIs(t, wrap(c).Next(), ErrServiceUnavailable)
+			require.ErrorIs(t, wrap(c).RestartRouting(), ErrServiceUnavailable)
 			require.Zero(t, hook.calls)
 			return nil
 		})

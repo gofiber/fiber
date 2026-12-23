@@ -81,7 +81,7 @@ type DefaultCtx struct {
 	restarts               int                          // Counts the calls of RestartRouting; never reset, only what is added to it says something
 	abandons               atomic.Uint32                // Counts the calls of Abandon likewise
 	isAbandoned            atomic.Bool                  // If true, ctx won't be pooled until ForceRelease is called
-	stopped                atomic.Bool                  // If true, Next goes no further; set by hookedCtx.Resume only
+	stopped                atomic.Bool                  // If true, Next and RestartRouting run nothing; set by hookedCtx.Stop only
 	isMatched              bool                         // Non use route matched
 	shouldSkipNonUseRoutes bool                         // Skip non-use routes while iterating middleware
 	isUserContextSet       bool                         // User context was stored in fasthttp user values
@@ -409,6 +409,9 @@ func (c *DefaultCtx) RestartRouting() error {
 	// Only an ErrorHandler for a request the server refused gets here with a method that has no routing tree.
 	if c.methodInt == -1 {
 		return ErrNotImplemented
+	}
+	if c.stopped.Load() {
+		return ErrServiceUnavailable
 	}
 	if hook := c.hooked().Hook(); hook != nil {
 		defer c.hooked().Resume(hook, c.abandons.Load())

@@ -76,11 +76,16 @@ func (c *hookedCtx) SetHook(hook nexthook.Hook) {
 // Resume implements nexthook.Ctx.
 func (c *hookedCtx) Resume(hook nexthook.Hook, abandons uint32) bool {
 	if c.abandons.Load() != abandons {
-		c.stopped.Store(true)
+		c.Stop()
 		return false
 	}
 	c.SetHook(hook)
 	return true
+}
+
+// Stop implements nexthook.Ctx.
+func (c *hookedCtx) Stop() {
+	c.stopped.Store(true)
 }
 
 // Restarts implements nexthook.Ctx.
