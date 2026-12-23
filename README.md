@@ -836,18 +836,17 @@ For more articles, middlewares, examples, or tools, check our [awesome list](htt
 
 ## 🧩 Agent Skills
 
-This repository includes an agent-agnostic skills marketplace at [`.agents/plugins/marketplace.json`](.agents/plugins/marketplace.json). The `fiber` plugin in [`plugins/fiber/`](plugins/fiber/) bundles four skills that help coding agents write Fiber v3 code: `fiber-app-routing`, `fiber-middleware`, `fiber-context` and `fiber-v2-migration`.
+The [gofiber/skills](https://github.com/gofiber/skills) plugin helps coding agents write Fiber v3 code and migrate apps from v2.
 
 ```bash
-# Add this repository as a marketplace, then install the plugin
-codex plugin marketplace add gofiber/fiber
-codex plugin add fiber@fiber
-
-claude plugin marketplace add gofiber/fiber
+# Claude Code
+claude plugin marketplace add gofiber/skills
 claude plugin install fiber@fiber
-```
 
-Other agents can read the skill files directly from [`plugins/fiber/skills/`](plugins/fiber/skills/).
+# Codex
+codex plugin marketplace add gofiber/skills
+codex plugin add fiber@fiber
+```
 
 ## 👍 Contribute
 
