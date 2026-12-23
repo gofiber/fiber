@@ -361,6 +361,9 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 	if decoded {
 		level = nil // the binder resolved the names already
 		for i := range fields {
+			if reg.request && reg.typedBody != nil && !isBodyField(&fields[i]) {
+				continue
+			}
 			if candidate, ok := describe(&fields[i], &jsonTagInfo{}, false); ok {
 				document(tagName(&fields[i], tagKey), &candidate)
 			}
@@ -394,8 +397,8 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 					continue
 				}
 
-				if reg != nil && reg.request && !taggedForBody(&field, reg.tagKey()) && taggedForAnotherLocation(&field, reg.tagKey()) {
-					continue // a parameter, not a part of the body
+				if reg != nil && reg.request && ((reg.typedBody != nil && !isBodyField(&field)) || (!taggedForBody(&field, reg.tagKey()) && taggedForAnotherLocation(&field, reg.tagKey()))) {
+					continue // a parameter or json:"-" hidden field, not a part of the body
 				}
 
 				tagInfo := parseJSONTag(&field, reg.tagKey())
