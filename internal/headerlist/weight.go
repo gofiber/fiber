@@ -12,9 +12,6 @@ import (
 // element the client accepts in full. What is no number at all counts as 1, as
 // a weight left out does.
 func Weight(value []byte) float64 {
-	if q, err := fasthttp.ParseQvalue(value); err == nil {
-		return q
-	}
 	if q, err := fasthttp.ParseUfloat(value); err == nil {
 		return min(q, 1)
 	}

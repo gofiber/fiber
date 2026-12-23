@@ -1637,6 +1637,7 @@ func clientTestStreamServer(t *testing.T) *testServer {
 		})
 		app.Get("/page", func(c fiber.Ctx) error { return c.SendString(strings.Repeat("a", 4096)) })
 		app.Get("/redirect", func(c fiber.Ctx) error { return c.Redirect().To("/events") })
+		app.Get("/redirect-page", func(c fiber.Ctx) error { return c.Redirect().To("/page") })
 	})
 	t.Cleanup(server.stop)
 	return server
@@ -1657,7 +1658,7 @@ func Test_Client_SetStreamResponseBodyIf(t *testing.T) {
 		require.Equal(t, streaming, resp.IsStreaming())
 		body, err := io.ReadAll(resp.BodyStream())
 		require.NoError(t, err)
-		if path == "/page" {
+		if strings.HasSuffix(path, "page") {
 			require.Len(t, body, 4096)
 			return
 		}
@@ -1682,6 +1683,7 @@ func Test_Client_SetStreamResponseBodyIf(t *testing.T) {
 			expect(t, client, "/events", true)
 			expect(t, client, "/page", false)
 			expect(t, client, "/redirect", true, Config{MaxRedirects: 1})
+			expect(t, client, "/redirect-page", false, Config{MaxRedirects: 1})
 
 			client.SetStreamResponseBodyIf(nil)
 			expect(t, client, "/page", true)

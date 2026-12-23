@@ -84,7 +84,6 @@ func (c *core) execFunc() (*Response, error) {
 	// transport is still finishing, so reading the flag from the goroutine races.
 	reqOwned := c.req.clientOwned
 	method := string(reqv.Header.Method())
-	streamBodyIf := c.client.streamBodyIf()
 	var redirects *redirectOptions // nil: the request follows no redirects
 	if c.req.maxRedirects > 0 && (method == fiber.MethodGet || method == fiber.MethodHead || method == fiber.MethodQuery) {
 		opts := c.client.redirectOptionsFor(c.req.maxRedirects, c.req.redirectSensitiveHeaders)
@@ -102,7 +101,7 @@ func (c *core) execFunc() (*Response, error) {
 		defer fasthttp.ReleaseRequest(reqv)
 
 		respv := fasthttp.AcquireResponse()
-		respv.StreamBodyIf = streamBodyIf
+		respv.StreamBodyIf = c.client.streamBodyIf()
 		defer func() {
 			if respv != nil {
 				fasthttp.ReleaseResponse(respv)
