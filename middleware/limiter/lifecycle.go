@@ -3,6 +3,7 @@ package limiter
 import (
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/clientip"
+	"github.com/gofiber/fiber/v3/internal/handlerinfo"
 )
 
 // refusalRule says what becomes of the hit of a refused request. The Skip options and LimitReached settle it once
@@ -95,7 +96,12 @@ func (l lifecycle[H]) New() fiber.Handler {
 		check = &keyCheck{}
 	}
 
-	return func(c fiber.Ctx) error {
+	mediaType := fiber.MIMETextPlainCharsetUTF8
+	if cfg.customLimitReached {
+		mediaType = ""
+	}
+
+	return handlerinfo.Describe(func(c fiber.Ctx) error {
 		// Don't execute middleware if Next returns true or if the max is 0
 		maxRequests, ok := cfg.limit(c)
 		if !ok {
@@ -159,5 +165,5 @@ func (l lifecycle[H]) New() fiber.Handler {
 		}
 
 		return err
-	}
+	}, &handlerinfo.Info{NoHeaders: cfg.DisableHeaders, MediaType: mediaType})
 }

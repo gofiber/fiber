@@ -9,6 +9,7 @@ import (
 	"io"
 	"mime/multipart"
 	"net"
+	"reflect"
 	"time"
 
 	"github.com/gofiber/fiber/v3/internal/clientip"
@@ -97,6 +98,25 @@ type Ctx interface {
 	ClientHelloInfo() *tls.ClientHelloInfo
 	// Next executes the next method in the stack that matches the current route.
 	Next() error
+	// nextTellingReader does the rest of Next for an app with OnBind or OnRead handlers, and keeps readerAfterNext up to
+	// date.
+	nextTellingReader() error
+	// timedOut reports whether a timeout, such as the timeout middleware, has answered the request. The abandoned handler
+	// then runs at the same time as the handlers in front of it, so nothing tells which of them reads. isAbandoned has to
+	// be loaded first, which makes it safe to look at the timeout response.
+	timedOut() bool
+	// isAfterNext reports whether the handler that is running can be a different one than the one at indexHandler of route.
+	isAfterNext() bool
+	// leaveRoute is called before the ErrorHandler or a hook runs, so that what it reads and binds is not attributed to a
+	// handler of the route. Pass the result to returnToRoute afterwards.
+	leaveRoute() (was uint32)
+	// returnToRoute undoes leaveRoute.
+	returnToRoute(was uint32)
+	// silenceReads keeps reads from being reported while a bind or a read that was already reported runs. If it returns
+	// true, the caller has to call resumeReads. If it returns false, reads were silenced already.
+	silenceReads() bool
+	// resumeReads undoes silenceReads.
+	resumeReads()
 	// RestartRouting instead of going to the next handler. This may be useful after
 	// changing the request path. Note that handlers might be executed again.
 	RestartRouting() error
@@ -265,9 +285,8 @@ type Ctx interface {
 	// This method calls Abandon internally, so callers do not need to call Abandon
 	// separately. Calling Abandon before ScheduleReclaim is still safe (idempotent).
 	ScheduleReclaim(handlerDone <-chan struct{}, cancel context.CancelFunc)
-	// signalReleased records that the request handler is done touching an abandoned,
-	// reclaim-armed context (event b). It is a no-op when reclamation was not armed
-	// and is safe to call multiple times.
+	// signalReleased records that the request handler is done touching an abandoned, reclaim-armed context (event b). It
+	// has nothing to signal if reclamation was not armed. It is safe to call multiple times.
 	signalReleased()
 	renderExtensions(bind any)
 	// Bind You can bind body, cookie, headers etc. into the map, map slice, struct easily by using Binding method.
@@ -345,6 +364,17 @@ type Ctx interface {
 	// Returned value is only valid within the handler. Do not store any references.
 	// Make copies or use the Immutable setting to use the value outside the Handler.
 	Origin() string
+	// reportRead tells the OnRead handlers of the app about a read, before the value is read. Their own reads are not
+	// reported, and neither are reads after a timeout has answered. A goroutine that writes a stream can read at the same
+	// time as the handlers in front, and one of two such reads may go unreported.
+	reportRead(key, source string, typ reflect.Type)
+	// queryAs returns a query parameter for the function Query, which parses it into typ.
+	queryAs(key string, typ reflect.Type) string
+	// headerAs returns a request header for GetReqHeader, which parses it into typ.
+	headerAs(key string, typ reflect.Type) string
+	// paramAs returns a route parameter for the function Params, which parses it into typ. It calls the Params method of
+	// ctx, because a custom context may override it, and that call is not reported a second time.
+	paramAs(ctx Ctx, key string, typ reflect.Type) string
 	// headerField returns a request header's first non-empty field value, matching
 	// the field name case-insensitively (RFC 9110 Section 5.1). fieldname.First
 	// also steps over a present-but-empty first line, so a value on a later line

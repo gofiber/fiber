@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/handlerinfo"
 	"github.com/gofiber/utils/v2"
 )
 
@@ -26,7 +27,7 @@ const maxCursorLen = 2048
 func New(config ...Config) fiber.Handler {
 	cfg := configDefault(config...)
 
-	return func(c fiber.Ctx) error {
+	return handlerinfo.Describe(func(c fiber.Ctx) error {
 		if cfg.Next != nil && cfg.Next(c) {
 			return c.Next()
 		}
@@ -104,7 +105,7 @@ func New(config ...Config) fiber.Handler {
 		pageInfo.jsonMarshal = appCfg.JSONEncoder
 		pageInfo.jsonUnmarshal = appCfg.JSONDecoder
 		return run(c, &cfg, pageInfo)
-	}
+	}, &handlerinfo.Info{Parameters: cfg.parameters(), Links: cfg.LinkHeader})
 }
 
 // run stores pageInfo on the request, calls the rest of the chain and, with

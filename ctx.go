@@ -77,12 +77,14 @@ type DefaultCtx struct {
 	firstMatchIndex        int                          // Pre-resolved endpoint index from the SkipUnmatchedRoutes lookahead; -1 when unused
 	methodInt              int                          // HTTP method INT equivalent
 	isAbandoned            atomic.Bool                  // If true, ctx won't be pooled until ForceRelease is called
+	reader                 atomic.Uint32                // State for the reports of reads and binds; see readerAfterNext
 	isMatched              bool                         // Non use route matched
 	shouldSkipNonUseRoutes bool                         // Skip non-use routes while iterating middleware
 	isUserContextSet       bool                         // User context was stored in fasthttp user values
 	pathNeedsNorm          bool                         // pathOriginal holds an escape or a dot segment; set wherever pathOriginal is
 	sentHead               bool                         // The client sent HEAD and a Method override took it off the request
 	pathSwapped            bool                         // A Path override took pathSpare in this request
+	isReportingEncode      bool                         // The OnEncode handlers are running, and their own encodes are not reported
 }
 
 // TLSHandler hosts the callback hooks Fiber invokes while negotiating TLS
@@ -368,6 +370,9 @@ func (c *DefaultCtx) ClientHelloInfo() *tls.ClientHelloInfo {
 func (c *DefaultCtx) Next() error {
 	// Increment handler index
 	c.indexHandler++
+	if c.app.tellsReader.Load() {
+		return c.nextTellingReader()
+	}
 
 	// Did we execute all route handlers?
 	if c.indexHandler < len(c.route.Handlers) {
@@ -385,6 +390,69 @@ func (c *DefaultCtx) Next() error {
 	return err
 }
 
+// The bits of DefaultCtx.reader. They are atomic because a goroutine that a handler started can read at the same time
+// as the handlers in front of it. They share one field because the context has no room for another without growing past
+// its cache lines.
+const (
+	// readerAfterNext is set once Next has returned, and while the ErrorHandler or a hook runs. The running handler may
+	// then not be the one at indexHandler of route. It is only maintained while App.tellsReader is set.
+	readerAfterNext uint32 = 1 << iota
+	// readerReported keeps reads from being reported, for example while the OnRead handlers run.
+	readerReported
+)
+
+// nextTellingReader does the rest of Next for an app with OnBind or OnRead handlers, and keeps readerAfterNext up to
+// date.
+func (c *DefaultCtx) nextTellingReader() error {
+	c.reader.And(^readerAfterNext)
+	defer c.reader.Or(readerAfterNext) // also after a panic: a middleware in front may recover and read
+	if c.indexHandler < len(c.route.Handlers) {
+		return c.route.Handlers[c.indexHandler](c.ctxForHandlers())
+	}
+	if c.handlerCtx != nil {
+		_, err := c.app.nextCustom(c.handlerCtx)
+		return err
+	}
+	_, err := c.app.next(c)
+	return err
+}
+
+// timedOut reports whether a timeout, such as the timeout middleware, has answered the request. The abandoned handler
+// then runs at the same time as the handlers in front of it, so nothing tells which of them reads. isAbandoned has to
+// be loaded first, which makes it safe to look at the timeout response.
+func (c *DefaultCtx) timedOut() bool {
+	return c.isAbandoned.Load() && c.fasthttp.LastTimeoutErrorResponse() != nil
+}
+
+// isAfterNext reports whether the handler that is running can be a different one than the one at indexHandler of route.
+func (c *DefaultCtx) isAfterNext() bool {
+	return c.timedOut() || c.reader.Load()&readerAfterNext != 0
+}
+
+// leaveRoute is called before the ErrorHandler or a hook runs, so that what it reads and binds is not attributed to a
+// handler of the route. Pass the result to returnToRoute afterwards.
+func (c *DefaultCtx) leaveRoute() (was uint32) { //nolint:nonamedreturns // it reads better named
+	return c.reader.Or(readerAfterNext)
+}
+
+// returnToRoute undoes leaveRoute.
+func (c *DefaultCtx) returnToRoute(was uint32) {
+	if was&readerAfterNext == 0 {
+		c.reader.And(^readerAfterNext)
+	}
+}
+
+// silenceReads keeps reads from being reported while a bind or a read that was already reported runs. If it returns
+// true, the caller has to call resumeReads. If it returns false, reads were silenced already.
+func (c *DefaultCtx) silenceReads() bool {
+	return c.reader.Or(readerReported)&readerReported == 0
+}
+
+// resumeReads undoes silenceReads.
+func (c *DefaultCtx) resumeReads() {
+	c.reader.And(^readerReported)
+}
+
 // RestartRouting instead of going to the next handler. This may be useful after
 // changing the request path. Note that handlers might be executed again.
 func (c *DefaultCtx) RestartRouting() error {
@@ -395,6 +463,10 @@ func (c *DefaultCtx) RestartRouting() error {
 	c.indexRoute = -1
 	// Path may have changed; invalidate the lookahead index
 	c.firstMatchIndex = -1
+	if c.app.tellsReader.Load() {
+		c.reader.And(^readerAfterNext)
+		defer c.reader.Or(readerAfterNext) // as in nextTellingReader
+	}
 	if c.handlerCtx != nil {
 		_, err := c.app.nextCustom(c.handlerCtx)
 		return err
@@ -436,7 +508,7 @@ func (c *DefaultCtx) RequestID() string {
 	if requestID := c.GetRespHeader(HeaderXRequestID); requestID != "" {
 		return requestID
 	}
-	return c.Get(HeaderXRequestID)
+	return c.app.toString(c.headerField(HeaderXRequestID))
 }
 
 // Req returns a convenience type whose API is limited to operations
@@ -916,6 +988,9 @@ func (c *DefaultCtx) Reset(fctx *fasthttp.RequestCtx) {
 	// Reset route and handler index
 	c.indexRoute = -1
 	c.indexHandler = 0
+	if c.reader.Load() != 0 { // few requests set it, and a check is cheaper than a store
+		c.reader.Store(0)
+	}
 	// Reset matched flag
 	c.isMatched = false
 	c.shouldSkipNonUseRoutes = false
@@ -1121,15 +1196,18 @@ func closeTimedOutRequest(fctx *fasthttp.RequestCtx) {
 	fctx.Request.RemoveMultipartFormFiles()
 }
 
-// signalReleased records that the request handler is done touching an abandoned,
-// reclaim-armed context (event b). It is a no-op when reclamation was not armed
-// and is safe to call multiple times.
+// signalReleased records that the request handler is done touching an abandoned, reclaim-armed context (event b). It
+// has nothing to signal if reclamation was not armed. It is safe to call multiple times.
 func (c *DefaultCtx) signalReleased() {
 	if latch := c.reclaim.Load(); latch != nil {
 		latch.once.Do(func() {
 			close(latch.releasedCh)
 		})
+		return
 	}
+	// The handlers in front have returned. Only the handler that kept the context still uses it, like the one of the
+	// sse middleware, and that is the handler that started last.
+	c.reader.And(^readerAfterNext)
 }
 
 func (c *DefaultCtx) renderExtensions(bind any) {

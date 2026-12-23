@@ -2,6 +2,7 @@ package healthcheck
 
 import (
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/handlerinfo"
 )
 
 // healthResponse represents the JSON/XML/MsgPack/CBOR response structure.
@@ -14,7 +15,7 @@ type healthResponse struct {
 func New(config ...Config) fiber.Handler {
 	cfg := configDefault(config...)
 
-	return func(c fiber.Ctx) error {
+	return handlerinfo.Describe(func(c fiber.Ctx) error {
 		// Don't execute middleware if Next returns true
 		if cfg.Next != nil && cfg.Next(c) {
 			return c.Next()
@@ -49,5 +50,21 @@ func New(config ...Config) fiber.Handler {
 		default: // FormatText
 			return c.SendString(statusMessage)
 		}
+	}, &handlerinfo.Info{MediaType: cfg.ResponseFormat.mediaType()})
+}
+
+// mediaType is the media type of the answers in format f.
+func (f ResponseFormat) mediaType() string {
+	switch f {
+	case FormatJSON:
+		return fiber.MIMEApplicationJSON
+	case FormatXML:
+		return fiber.MIMEApplicationXML
+	case FormatMsgPack:
+		return fiber.MIMEApplicationMsgPack
+	case FormatCBOR:
+		return fiber.MIMEApplicationCBOR
+	default: // FormatText
+		return fiber.MIMETextPlainCharsetUTF8
 	}
 }

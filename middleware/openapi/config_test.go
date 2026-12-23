@@ -719,17 +719,16 @@ func Test_OpenAPI_CustomMiddlewareResponseWinsOverABuiltInOne(t *testing.T) {
 
 func Test_securitySchemes_KeyAuthAPIKeyKeepsTheJWTBearerFormat(t *testing.T) {
 	t.Parallel()
-	var both middlewareSet
-	both.add(kindJWT)
-	both.add(kindKeyAuth)
+	both := []chainLink{{kind: kindJWT}, {kind: kindKeyAuth}}
 	schemes := newSecuritySchemes(&Config{KeyAuthLookup: &APIKeyLookup{In: "header", Name: "X-API-Key"}})
-	schemes.use(both)
+	schemes.nameKeys(both)
+	schemes.use(setOf(both), both)
 	declared := schemes.declarations()
 	require.Equal(t, "JWT", requireMap(t, declared[securitySchemeBearer])["bearerFormat"], "keyauth reads an API key, not the bearer token")
 	require.Contains(t, declared, securitySchemeAPIKey)
 
 	bearer := newSecuritySchemes(&Config{})
-	bearer.use(both)
+	bearer.use(setOf(both), both)
 	require.NotContains(t, requireMap(t, bearer.declarations()[securitySchemeBearer]), "bearerFormat", "a keyauth bearer token need not be a JWT")
 }
 

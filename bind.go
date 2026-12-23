@@ -77,6 +77,10 @@ type BindData struct {
 	MediaType string
 	// AutoHandling is set when the bind answers its own 400 (WithAutoHandling).
 	AutoHandling bool
+	// AfterNext is true for a bind that runs after c.Next() has returned, in the app's ErrorHandler, in a handler of
+	// another hook, or after a timeout has answered the request. c.Route() then returns the last route the router
+	// matched, which may not be the route of the handler that binds.
+	AfterNext bool
 }
 
 // BindError wraps a binding failure with the source and field that failed.
@@ -170,9 +174,10 @@ func (b *Bind) report(source, mediaType string, out any) {
 // reported, so a handler that binds does not run itself again. The reports resume when the handlers return, or when
 // one panics, whose panic goes on to the bind's caller.
 func (b *Bind) runOnBind(handlers []OnBindHandler, source, mediaType string, out any) {
-	data := BindData{Out: out, Source: source, MediaType: mediaType, AutoHandling: !b.shouldSkipErrHandling}
+	data := BindData{Out: out, Source: source, MediaType: mediaType, AutoHandling: !b.shouldSkipErrHandling, AfterNext: b.ctx.isAfterNext()}
 	defer b.resumeReports(b.shouldSkipReport)
 	b.shouldSkipReport = true
+	defer b.ctx.returnToRoute(b.ctx.leaveRoute())
 	for _, handler := range handlers {
 		handler(b.ctx, data)
 	}
@@ -548,6 +553,11 @@ func (b *Bind) URI(out any) error {
 
 	defer releasePooledBinder(&binder.URIBinderPool, bind)
 
+	// The bind calls Params for each parameter, because a custom context may override it. Those calls are not reported
+	// as reads.
+	if b.ctx.App().tellsReader.Load() && b.ctx.silenceReads() {
+		defer b.ctx.resumeReads()
+	}
 	if err := b.returnBindErr(bind.Bind(b.ctx.Route().Params, b.ctx.Params, out), BindSourceURI); err != nil {
 		return err
 	}
@@ -562,6 +572,9 @@ func (b *Bind) sentURI(out any) error {
 
 	defer releasePooledBinder(&binder.URIBinderPool, bind)
 
+	if b.ctx.App().tellsReader.Load() && b.ctx.silenceReads() { // as in URI
+		defer b.ctx.resumeReads()
+	}
 	params := b.ctx.Route().Params
 	leftOut := func(name string) bool {
 		return b.ctx.Params(name) == "" && !hasURIOption(reflect.TypeOf(out).Elem(), name)

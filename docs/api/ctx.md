@@ -3630,6 +3630,8 @@ Converts any interface or string to JSON using the [encoding/json](https://pkg.g
 
 :::info
 JSON also sets the content header to the `ctype` parameter. If no `ctype` is passed in, the header is set to `application/json; charset=utf-8` by default.
+
+`JSON`, `XML`, `CBOR` and `MsgPack` also pass the value they wrote to the app's [`OnEncode`](./hooks.md#onencode) hooks.
 :::
 
 ```go title="Signature"

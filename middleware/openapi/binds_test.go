@@ -272,7 +272,7 @@ func Test_OpenAPI_LearnedBindsDocumentTheRoute(t *testing.T) {
 			t.Parallel()
 			method, path := cmp.Or(tc.method, fiber.MethodPost), cmp.Or(tc.path, "/o")
 			app := fiber.New(fiber.Config{StructValidator: tc.validator})
-			LearnBindings(app)
+			Learn(app)
 			tc.register(app)
 			app.Use(New(tc.cfg...))
 			// A bind is learned before it decodes anything, so the request need not bind; it carries the X-Tenant that
@@ -357,7 +357,7 @@ func Test_bindParts_AllBindsTheSourcesItsTagLists(t *testing.T) {
 func Test_OpenAPI_UseBindsCoverTheirRoutes(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
-	LearnBindings(app)
+	Learn(app)
 	app.Use("/api", headersThenNext[tenantOnly])
 	app.Get("/api/orders", listUsers)
 	app.Get("/apiary", listUsers)

@@ -1081,6 +1081,9 @@ func (app *App) defaultRequestHandler(rctx *fasthttp.RequestCtx) {
 	if !ctx.IsAbandoned() && finish.Needed(rctx.Response.StatusCode()) {
 		finish.Response(rctx)
 	}
+	if handlers := app.hooks.onResponse.Load(); handlers != nil {
+		runOnResponse(ctx, *handlers)
+	}
 }
 
 func (app *App) customRequestHandler(rctx *fasthttp.RequestCtx) {
@@ -1132,6 +1135,9 @@ func (app *App) customRequestHandler(rctx *fasthttp.RequestCtx) {
 	// As in defaultRequestHandler.
 	if !ctx.IsAbandoned() && finish.Needed(rctx.Response.StatusCode()) {
 		finish.Response(rctx)
+	}
+	if handlers := app.hooks.onResponse.Load(); handlers != nil {
+		runOnResponse(ctx, *handlers)
 	}
 }
 

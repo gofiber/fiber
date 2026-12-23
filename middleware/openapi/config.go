@@ -1,6 +1,7 @@
 package openapi
 
 import (
+	"cmp"
 	"maps"
 	"reflect"
 	"slices"
@@ -12,8 +13,14 @@ import (
 	"github.com/gofiber/utils/v2"
 )
 
-// versionOpenAPI31 is the OpenAPIVersion used when Config leaves it empty.
-const versionOpenAPI31 = "3.1.0"
+const (
+	// versionOpenAPI31 is the OpenAPIVersion used when Config leaves it empty.
+	versionOpenAPI31 = "3.1.0"
+	// defaultTitle is the title of a document that neither the config nor the app names.
+	defaultTitle = "Fiber API"
+	// defaultErrorProduces is the ErrorProduces of ConfigDefault, unless the application changed it.
+	defaultErrorProduces = fiber.MIMETextPlainCharsetUTF8
+)
 
 // Contact holds contact information for the exposed API.
 type Contact struct {
@@ -149,6 +156,8 @@ const (
 	MiddlewareHealthcheck  = "healthcheck"
 	MiddlewareEarlyData    = "earlydata"
 	MiddlewareIPFilter     = "ipfilter"
+	MiddlewareDeprecation  = "deprecation"
+	MiddlewarePaginate     = "paginate"
 )
 
 // Config defines the config for middleware.
@@ -172,17 +181,22 @@ type Config struct {
 	// Optional. Default: nil, which documents every recognized middleware
 	InferMiddleware func(route *fiber.Route, name string) bool
 
-	// KeyAuthLookup says where the keyauth middleware reads its key from, so it is documented as an apiKey
-	// scheme instead of a bearer token. Optional. Default: nil, which documents a bearer token
+	// InferParameter returns false to leave out a parameter that Learn saw a handler read by name, such as a header for
+	// debugging. in is ParamInQuery, ParamInHeader, ParamInCookie, or "form" for a form field. Optional. Default: nil,
+	// which documents every name that is learned
+	InferParameter func(route *fiber.Route, in ParamLocation, name string) bool
+
+	// KeyAuthLookup documents every keyauth middleware as an apiKey scheme that is read from here, whatever its
+	// extractor reads. Optional. Default: nil, which documents each as it is configured
 	KeyAuthLookup *APIKeyLookup
 
-	// SessionLookup says where the session middleware keeps the session ID: In is "cookie" or "header" and Name its
-	// name. Optional. Default: nil, which documents a "session_id" cookie
+	// SessionLookup says where every session middleware keeps the session ID: In is "cookie" or "header" and Name its
+	// name. Optional. Default: nil, which documents each as it is configured
 	SessionLookup *APIKeyLookup
 
 	// HealthcheckProduces is the media type of the answer of the healthcheck middleware, which depends on its
 	// ResponseFormat: "text/plain; charset=utf-8", "application/json", "application/xml", "application/msgpack" or
-	// "application/cbor". Optional. Default: "text/plain; charset=utf-8"
+	// "application/cbor". Optional. Default: the middleware's own, else "text/plain; charset=utf-8"
 	HealthcheckProduces string
 
 	// Extensions are "x-" fields added to the document root. Optional. Default: nil
@@ -249,7 +263,7 @@ type Config struct {
 	// SwaggerPresetURL is the preset script URL; empty selects the default, never omits it. Optional. Default: "https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui-standalone-preset.js"
 	SwaggerPresetURL string
 
-	// Title is the title for the generated OpenAPI specification. Optional. Default: "Fiber API"
+	// Title is the title for the generated OpenAPI specification. Optional. Default: the AppName of the app, else "Fiber API"
 	Title string
 
 	// Version is the version for the generated OpenAPI specification. Optional. Default: "1.0.0"
@@ -289,19 +303,19 @@ type Config struct {
 	// ErrorProduces is the media type of error handler responses. Optional. Default: "text/plain; charset=utf-8", or "application/json" when ErrorSchema is set
 	ErrorProduces string
 
-	// RequestIDHeader is the header the requestid middleware sets, documented on routes it covers. Optional. Default: "X-Request-ID"
+	// RequestIDHeader is the header the requestid middleware sets, documented on routes it covers. Optional. Default: the middleware's own, else "X-Request-ID"
 	RequestIDHeader string
 
-	// CacheHeader is the header the cache middleware sets, documented on routes it covers. Optional. Default: "X-Cache"
+	// CacheHeader is the header the cache middleware sets, documented on routes it covers. Optional. Default: the middleware's own, else "X-Cache"
 	CacheHeader string
 
-	// CSRFHeader is the header the csrf middleware reads its token from, documented on unsafe operations it covers. Optional. Default: "X-Csrf-Token"
+	// CSRFHeader is the header the csrf middleware reads its token from, documented on unsafe operations it covers. Optional. Default: the middleware's own, else "X-Csrf-Token"
 	CSRFHeader string
 
-	// IdempotencyKeyHeader is the header the idempotency middleware reads its key from, documented on unsafe operations it covers. Optional. Default: "Idempotency-Key"
+	// IdempotencyKeyHeader is the header the idempotency middleware reads its key from, documented on unsafe operations it covers. Optional. Default: the middleware's own, else "Idempotency-Key"
 	IdempotencyKeyHeader string
 
-	// ResponseTimeHeader is the header the responsetime middleware sets, documented on routes it covers. Optional. Default: "X-Response-Time"
+	// ResponseTimeHeader is the header the responsetime middleware sets, documented on routes it covers. Optional. Default: the middleware's own, else "X-Response-Time"
 	ResponseTimeHeader string
 
 	// Tags lists top-level tag definitions (with descriptions) used by operations. Optional. Default: nil
@@ -313,9 +327,9 @@ type Config struct {
 	// Servers lists the servers hosting the API; it takes precedence over ServerURL. Optional. Default: nil
 	Servers []Server
 
-	// ProblemDetails documents error responses as RFC 9457 problem details: an unset ErrorSchema becomes Problem{}
-	// and an unset ErrorProduces "application/problem+json". It documents what ProblemErrorHandler writes, so
-	// install that as the app's ErrorHandler too. Optional. Default: false
+	// ProblemDetails documents error responses as RFC 9457 problem details: an unset ErrorSchema becomes Problem{} and
+	// an unset ErrorProduces "application/problem+json". It documents what ProblemErrorHandler writes. If that is the
+	// app's ErrorHandler, it is on automatically, unless ErrorSchema or ErrorProduces is set. Optional. Default: false
 	ProblemDetails bool
 
 	// DisableDefaultMediaTypes stops filling in unset DefaultProduces, DefaultConsumes and ErrorProduces. Optional. Default: false
@@ -329,10 +343,11 @@ type Config struct {
 	// not bind. Optional. Default: false
 	DisableValidationResponses bool
 
-	// DisableRateLimitHeaders stops documenting the limiter headers on 2xx responses and Retry-After on the 429 (the 429 stays). Optional. Default: false
+	// DisableRateLimitHeaders stops documenting the limiter headers on 2xx responses and Retry-After on the 429 (the 429 stays). The DisableHeaders of a limiter does the same for its routes. Optional. Default: false
 	DisableRateLimitHeaders bool
 
-	// DisableGroupTags stops tagging untagged routes with their group's name. Optional. Default: false
+	// DisableGroupTags stops tagging untagged routes with their group's name, or with the segment of their path that
+	// they share with another operation. Optional. Default: false
 	DisableGroupTags bool
 
 	// DisableHandlerSummaries stops deriving a missing summary from the handler name. Optional. Default: false
@@ -340,6 +355,9 @@ type Config struct {
 
 	// DisableUI serves no documentation page, only the document. Optional. Default: false
 	DisableUI bool
+
+	// errorsOfApp is set when the config leaves the format of errors to the app that serves the document: see forApp.
+	errorsOfApp bool
 
 	// DocumentGetBodies documents the request body of a GET or HEAD route, which has no defined meaning
 	// (RFC 9110) and is left out by default. TRACE never has one. Optional. Default: false
@@ -349,7 +367,6 @@ type Config struct {
 // ConfigDefault is the default config.
 var ConfigDefault = Config{
 	Next:             nil,
-	Title:            "Fiber API",
 	Version:          "1.0.0",
 	Description:      "",
 	ServerURL:        "",
@@ -363,18 +380,12 @@ var ConfigDefault = Config{
 	OpenAPIVersion:             versionOpenAPI31,
 	DefaultProduces:            fiber.MIMEApplicationJSON,
 	DefaultConsumes:            fiber.MIMEApplicationJSON,
-	ErrorProduces:              fiber.MIMETextPlainCharsetUTF8,
+	ErrorProduces:              defaultErrorProduces,
 	DisableGroupTags:           false,
 	DisableHandlerSummaries:    false,
 	DisableDefaultMediaTypes:   false,
 	DisableMiddlewareInference: false,
 	DisableValidationResponses: false,
-	RequestIDHeader:            fiber.HeaderXRequestID,
-	CacheHeader:                "X-Cache",
-	CSRFHeader:                 "X-Csrf-Token",
-	IdempotencyKeyHeader:       fiber.HeaderIdempotencyKey,
-	HealthcheckProduces:        fiber.MIMETextPlainCharsetUTF8,
-	ResponseTimeHeader:         fiber.HeaderXResponseTime,
 	RateLimitHeaders: RateLimitHeaders{
 		Limit:     "X-RateLimit-Limit",
 		Remaining: "X-RateLimit-Remaining",
@@ -396,12 +407,35 @@ func defaultAsset(url *string, defaultURL string) {
 	}
 }
 
+// leavesErrors reports whether a config leaves the format of errors to the app. It looks at the config before the
+// defaults are filled in. A changed ErrorProduces in ConfigDefault counts as a choice of format.
+func (cfg *Config) leavesErrors() bool {
+	return !cfg.ProblemDetails && cfg.ErrorSchema == nil && cfg.ErrorProduces == "" && ConfigDefault.ErrorProduces == defaultErrorProduces
+}
+
+// forApp returns the config with what it leaves to the app filled in: the name of the app as the title, and problem
+// details as the error format if the app uses ProblemErrorHandler.
+func (cfg *Config) forApp(app *fiber.App) *Config {
+	appCfg := app.Config()
+	own := *cfg
+	own.Title = cmp.Or(own.Title, appCfg.AppName, defaultTitle)
+	own.errorsOfApp = own.errorsOfApp && funcName(appCfg.ErrorHandler) == funcName(ProblemErrorHandler)
+	if own.errorsOfApp {
+		own.ProblemDetails, own.ErrorSchema, own.ErrorProduces = true, Problem{}, MIMEApplicationProblemJSON
+	}
+	return &own
+}
+
 func configDefault(config ...Config) Config {
 	if len(config) < 1 {
-		return ConfigDefault
+		cfg := ConfigDefault
+		// ProblemDetails is only turned into a schema and a media type below, so here it is left to the app as well.
+		cfg.errorsOfApp = cfg.ErrorSchema == nil && cfg.ErrorProduces == defaultErrorProduces
+		return cfg
 	}
 
 	cfg := config[0]
+	cfg.errorsOfApp = cfg.leavesErrors()
 
 	if cfg.Next == nil {
 		cfg.Next = ConfigDefault.Next

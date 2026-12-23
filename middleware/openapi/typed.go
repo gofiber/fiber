@@ -955,50 +955,7 @@ type sourceView struct {
 // example, a form fills two fields that share a JSON name but have different form names, and JSON fills neither. A field
 // behind an unfillable embedded pointer is not in the view, but keeps the decoders from the fields it hides.
 func newSourceView(t reflect.Type, descend, keep func(*reflect.StructField) bool, decoders []viewDecoder) *sourceView {
-	var candidates []viewCandidate
-	// Breadth first, a level per depth. A type two embeds reach at one depth is walked once and counted twice, so
-	// each of its fields is a candidate twice and ambiguous, as for encoding/json, and a chain of diamonds stays
-	// linear; a type reached at a shallower depth already is not walked again, as its fields there hide these.
-	type node struct {
-		t      reflect.Type
-		prefix []int
-		count  int
-	}
-	level := []node{{t: t, count: 1}}
-	expanded := map[reflect.Type]bool{t: true}
-	for depth := 0; len(level) > 0; depth++ {
-		var next []node
-		queued := make(map[reflect.Type]int)
-		for _, n := range level {
-			for i := range n.t.NumField() {
-				field := n.t.Field(i)
-				path := append(slices.Clip(n.prefix), i)
-				if descend(&field) {
-					embedded := derefType(field.Type)
-					if expanded[embedded] {
-						continue
-					}
-					if k, ok := queued[embedded]; ok {
-						next[k].count = min(next[k].count+n.count, 2)
-						continue
-					}
-					queued[embedded] = len(next)
-					next = append(next, node{t: embedded, prefix: path, count: n.count})
-					continue
-				}
-				if field.IsExported() && keep(&field) {
-					for range n.count {
-						candidates = append(candidates, viewCandidate{field: field, path: path, depth: depth})
-					}
-				}
-			}
-		}
-		for _, n := range next {
-			expanded[n.t] = true
-		}
-		level = next
-	}
-
+	candidates := viewCandidates(t, descend, keep)
 	dominant := make([]map[string]int, len(decoders))
 	// reads reports whether decoder d reads candidate i: no other candidate takes its name.
 	reads := func(d, i int) bool {
@@ -1081,6 +1038,56 @@ type viewCandidate struct {
 	path  []int
 	field reflect.StructField
 	depth int
+}
+
+// viewCandidates lists the exported fields of struct t that keep accepts, ordered by depth. It searches the embedded
+// structs that descend accepts.
+func viewCandidates(t reflect.Type, descend, keep func(*reflect.StructField) bool) []viewCandidate {
+	var candidates []viewCandidate
+	// The search is breadth first, with one level for each depth. If two embeds reach a type at the same depth, it is
+	// walked once and counted twice. Each of its fields is then a candidate twice, which makes it ambiguous, as in
+	// encoding/json, and a chain of diamonds stays linear. A type that was reached at a shallower depth is not walked
+	// again, because its fields there hide these.
+	type node struct {
+		t      reflect.Type
+		prefix []int
+		count  int
+	}
+	level := []node{{t: t, count: 1}}
+	expanded := map[reflect.Type]bool{t: true}
+	for depth := 0; len(level) > 0; depth++ {
+		var next []node
+		queued := make(map[reflect.Type]int)
+		for _, n := range level {
+			for i := range n.t.NumField() {
+				field := n.t.Field(i)
+				path := append(slices.Clip(n.prefix), i)
+				if descend(&field) {
+					embedded := derefType(field.Type)
+					if expanded[embedded] {
+						continue
+					}
+					if k, ok := queued[embedded]; ok {
+						next[k].count = min(next[k].count+n.count, 2)
+						continue
+					}
+					queued[embedded] = len(next)
+					next = append(next, node{t: embedded, prefix: path, count: n.count})
+					continue
+				}
+				if field.IsExported() && keep(&field) {
+					for range n.count {
+						candidates = append(candidates, viewCandidate{field: field, path: path, depth: depth})
+					}
+				}
+			}
+		}
+		for _, n := range next {
+			expanded[n.t] = true
+		}
+		level = next
+	}
+	return candidates
 }
 
 // noField marks a name that no field takes.
