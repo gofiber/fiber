@@ -53,13 +53,17 @@ func validateServicesSlice(services []Service) error {
 
 // initServices If the app is configured to use services, this function registers
 // a post shutdown hook to shutdown them after the server is closed.
-// This function panics if there is an error starting the services.
+// This function panics if there is an error starting the services, after terminating the ones that started.
 func (app *App) initServices() {
 	if !app.hasConfiguredServices() {
 		return
 	}
 
 	if err := app.startServices(app.servicesStartupCtx()); err != nil {
+		// New panics, so no app is left to shut down the services that did start: terminate them here.
+		if terminateErr := app.shutdownServices(app.servicesShutdownCtx()); terminateErr != nil {
+			err = errors.Join(err, terminateErr)
+		}
 		panic(err)
 	}
 }

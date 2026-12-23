@@ -780,3 +780,18 @@ func Test_ShutdownServices_ConcurrentCallersTerminateOnce(t *testing.T) {
 	}
 	require.Zero(t, app.state.ServicesLen())
 }
+
+func Test_New_StartFailureTerminatesStartedServices(t *testing.T) {
+	t.Parallel()
+	var terminated []string
+	first := &orderedService{mockService: mockService{name: "dep1"}, terminated: &terminated}
+	second := &orderedService{mockService: mockService{name: "dep2"}, terminated: &terminated}
+	failing := &mockService{name: "dep3", startError: errors.New(startErrorMessage)}
+	// New panics, so no app is left to shut the services that did start down: New has to.
+	require.PanicsWithError(t, "service dep3 start: "+startErrorMessage, func() {
+		New(Config{Services: []Service{first, second, failing}})
+	})
+	require.Equal(t, []string{"dep2", "dep1"}, terminated)
+	require.True(t, first.mockService.terminated)
+	require.True(t, second.mockService.terminated)
+}
