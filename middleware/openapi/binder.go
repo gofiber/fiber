@@ -425,11 +425,10 @@ func applyBinderDefault(field *reflect.StructField, tagKey string, schema map[st
 	}
 }
 
-// defaultMeetsRequired reports whether the default of a field satisfies a "required" rule. The validator refuses a zero
-// value, such as the one default:0 leaves, but not a pointer to one.
-func defaultMeetsRequired(field *reflect.StructField, tagKey string) bool {
-	value, ok := binderDefault(field, tagKey)
-	return ok && (field.Type.Kind() == reflect.Pointer || !reflect.ValueOf(value).IsZero())
+// defaultMeetsRequired reports whether value, the default of a field of type t or nil for none, satisfies a "required"
+// rule. The validator refuses a zero value, such as the one default:0 leaves, but not a pointer to one.
+func defaultMeetsRequired(t reflect.Type, value any) bool {
+	return value != nil && (t.Kind() == reflect.Pointer || !reflect.ValueOf(value).IsZero())
 }
 
 // scalarDefault reads text as a value of type t, as the decoder does. It returns false when text is no such value.
@@ -448,8 +447,10 @@ func scalarDefault(text string, t reflect.Type) (any, bool) {
 		value, err = strconv.ParseInt(text, 10, t.Bits())
 	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
 		value, err = strconv.ParseUint(text, 10, t.Bits())
-	case reflect.Float32, reflect.Float64:
-		value, err = parseFloat(text)
+	case reflect.Float32:
+		value, err = utils.ParseFloat32(text)
+	case reflect.Float64:
+		value, err = utils.ParseFloat64(text)
 	default:
 		return nil, false
 	}
@@ -472,8 +473,10 @@ func (reg *schemaRegistry) binderRequires(field *reflect.StructField, tagKey str
 		if _, required := binderOption(field, tagKey, schemaKeyRequired); required {
 			return true
 		}
-		if validated && validateRequires(field) && !defaultMeetsRequired(field, tagKey) {
-			return true
+		if validated && validateRequires(field) {
+			if value, ok := binderDefault(field, tagKey); !ok || !defaultMeetsRequired(field.Type, value) {
+				return true
+			}
 		}
 		// A validate tag on a field that holds a struct can keep the validator out of the struct, and of those in it.
 		inside := requiredStruct{t: field.Type, validated: validated && field.Tag.Get("validate") == ""}
@@ -494,8 +497,8 @@ const ruleDive = "dive"
 // validateRequires reports whether the validate tag of a field requires the field itself. The rules after "dive" are
 // for its elements.
 func validateRequires(field *reflect.StructField) bool {
-	for rule := range utils.SplitTrimSeq(field.Tag.Get("validate"), ',') {
-		switch key, _, _ := utils.CutByte(rule, '='); key {
+	for rule := range validateRules(field.Tag.Get("validate")) {
+		switch rule {
 		case ruleDive:
 			return false
 		case schemaKeyRequired:

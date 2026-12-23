@@ -175,20 +175,27 @@ func Test_Exec_Func(t *testing.T) {
 		apptest.Recv(t, blockingTransport.finished, time.Second, "transport Do did not finish")
 	})
 
-	t.Run("timeout snapshots ownership before transport", func(t *testing.T) {
+	t.Run("cancel snapshots ownership before transport", func(t *testing.T) {
 		t.Parallel()
 		core, client, req := newCore(), New(), AcquireRequest()
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
 		// A helper-owned request: execute releases it as soon as the caller
-		// times out, while the transport goroutine is still completing on its
+		// gives up, while the transport goroutine is still completing on its
 		// own clock. Nothing orders that release before the goroutine builds
 		// its response, so any read of req there is a data race.
 		req.clientOwned = true
-		req.SetURL("http://example.com/owned-timeout")
+		req.SetURL("http://example.com/owned-cancel")
 
+		// Canceled from within the transport: a deadline can pass before the
+		// transport is reached, and then the request is never sent.
 		transport := newDelayedTransport(150 * time.Millisecond)
+		answer := transport.do
+		transport.do = func(sent *fasthttp.Request, resp *fasthttp.Response) error {
+			cancel()
+			return answer(sent, resp)
+		}
 		client.transport = transport
 
 		// Once execute returns, req is back in the pool, so the test must not

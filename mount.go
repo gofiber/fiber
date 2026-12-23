@@ -19,7 +19,9 @@ import (
 type mountFields struct {
 	// Mounted and main apps
 	appList map[string]*App
-	// Prefix of app if it was mounted
+	// App this one was last mounted on, directly or inside another app
+	mountedOn *App
+	// Prefix of app if it was mounted, as seen from mountedOn
 	mountPath string
 	// Apps mounted through a domain router. They are kept out of appList
 	// because that map is keyed by path alone: two apps mounted at the same
@@ -218,6 +220,7 @@ func (app *App) mount(prefix string, subApp *App) Router {
 		path := getGroupPath(prefix, mountedPrefixes)
 
 		subApp.mountFields.mountPath = path
+		subApp.mountFields.mountedOn = app
 		app.mountFields.appList[path] = subApp
 	}
 	app.mutex.Unlock()
@@ -253,6 +256,7 @@ func (grp *Group) mount(prefix string, subApp *App) Router {
 		path := getGroupPath(groupPath, mountedPrefixes)
 
 		subApp.mountFields.mountPath = path
+		subApp.mountFields.mountedOn = grp.app
 		grp.app.mountFields.appList[path] = subApp
 	}
 	grp.app.mutex.Unlock()
@@ -753,6 +757,26 @@ func addDomainMount(dst []domainMountedApp, mount *domainMountedApp) []domainMou
 // MountPath returns the route pattern where the current app instance was mounted as a sub-application.
 func (app *App) MountPath() string {
 	return app.mountFields.mountPath
+}
+
+// servedBy returns the app that serves the routes of app, the outermost one it is mounted in, and the path it serves
+// them under: app itself and "" when it is not mounted. That path can be longer than mountPath, which lacks the prefix
+// of an app that was mounted before this one was mounted on it.
+func (app *App) servedBy() (server *App, path string) { //nolint:nonamedreturns // gocritic unnamedResult requires naming the pair for clarity
+	server = app
+	for chain := []*App{app}; ; chain = append(chain, server) {
+		server.mutex.Lock()
+		mountPath, mountedOn := server.mountFields.mountPath, server.mountFields.mountedOn
+		server.mutex.Unlock()
+
+		// Joined up to the app that is not mounted, whose "" gives a path written without its leading slash one.
+		path = getGroupPath(mountPath, path)
+		// A mount cycle, which panics once an app of it starts, leads back to an app of the chain.
+		if mountedOn == nil || slices.Contains(chain, mountedOn) {
+			return server, path
+		}
+		server = mountedOn
+	}
 }
 
 // hasMountedApps Checks if there are any mounted apps in the current application.

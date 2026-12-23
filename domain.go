@@ -495,6 +495,7 @@ func (d *domainRouter) mount(prefix string, subApp *App) Router {
 
 		mount.app.mutex.Lock()
 		mount.app.mountFields.mountPath = mount.path
+		mount.app.mountFields.mountedOn = d.app
 		mount.app.mutex.Unlock()
 	}
 

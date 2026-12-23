@@ -36,6 +36,7 @@ func populatedResponse() response {
 	return response{
 		Headers:     map[string][]string{"Content-Type": {"application/json"}, "X-Multi": {"a", "b", "c"}},
 		Body:        []byte("hello world"),
+		Replaced:    []string{"X-Multi", "X-Deleted"},
 		Fingerprint: bytes.Repeat([]byte{0xab}, 32),
 		StatusCode:  200,
 	}
@@ -58,6 +59,7 @@ func Test_response_MarshalUnmarshal_Populated(t *testing.T) {
 	require.Empty(t, left)
 	require.Equal(t, v.Headers, out.Headers)
 	require.Equal(t, v.Body, out.Body)
+	require.Equal(t, v.Replaced, out.Replaced)
 	require.Equal(t, v.Fingerprint, out.Fingerprint)
 	require.Equal(t, v.StatusCode, out.StatusCode)
 }
@@ -78,6 +80,7 @@ func Test_response_EncodeDecode_Populated(t *testing.T) {
 
 	require.Equal(t, v.Headers, out.Headers)
 	require.Equal(t, v.Body, out.Body)
+	require.Equal(t, v.Replaced, out.Replaced)
 	require.Equal(t, v.Fingerprint, out.Fingerprint)
 	require.Equal(t, v.StatusCode, out.StatusCode)
 }
@@ -138,6 +141,7 @@ func Test_response_decode_FalseCounts(t *testing.T) {
 	for name, entry := range map[string][]byte{
 		"names":               msgp.AppendMapHeader(headers(), claimed),
 		"lines of one header": msgp.AppendArrayHeader(oneHeader, claimed),
+		"replaced names":      msgp.AppendArrayHeader(msgp.AppendString(msgp.AppendMapHeader(nil, 1), "rp"), claimed),
 	} {
 		var out response
 		var err error

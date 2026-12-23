@@ -803,16 +803,11 @@ func (d dialect) nullable(schema map[string]any) map[string]any {
 				schema[schemaKeyType] = []any{typ, schemaTypeNull}
 			}
 			return schema
-		case []string:
-			types := make([]any, 0, len(typ)+1)
-			for _, name := range typ {
-				types = append(types, name)
+		default:
+			if types, ok := listOf(typ); ok {
+				schema[schemaKeyType] = appendNullType(types)
+				return schema
 			}
-			schema[schemaKeyType] = appendNullType(types)
-			return schema
-		case []any:
-			schema[schemaKeyType] = appendNullType(slices.Clone(typ))
-			return schema
 		}
 	} else if _, typed := schema[schemaKeyType]; typed {
 		schema["nullable"] = true

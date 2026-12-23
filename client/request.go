@@ -556,10 +556,10 @@ func (r *Request) SetFormDataWithStruct(v any) *Request {
 	return r
 }
 
-// DelFormData deletes one or more form fields.
+// DelFormData deletes one or more form fields. It does not change the kind of
+// body the Request sends: one set with SetJSON or SetRawBody, for example, stays.
 func (r *Request) DelFormData(key ...string) *Request {
 	r.formData.DelData(key...)
-	r.resetBody(formBody)
 	return r
 }
 

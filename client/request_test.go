@@ -629,6 +629,43 @@ func Test_Request_FormData(t *testing.T) {
 	clientTestBFormData.runSetMany(t)
 }
 
+// Test_Request_DelFormData_KeepsTheBody checks that deleting a form field changes nothing but the form: it used to make
+// every body an urlencoded form, so a JSON or raw body was sent empty.
+func Test_Request_DelFormData_KeepsTheBody(t *testing.T) {
+	t.Parallel()
+	client := clientTestAClient(t, func(app *fiber.App) {
+		app.Post("/", func(c fiber.Ctx) error {
+			return c.SendString(c.Get(fiber.HeaderContentType) + "|" + string(c.Body()))
+		})
+	})
+
+	for _, tc := range []struct {
+		set  func(r *Request) *Request
+		name string
+		want string
+	}{
+		{name: "json", want: `application/json|{"a":1}`, set: func(r *Request) *Request {
+			return r.SetJSON(map[string]int{"a": 1})
+		}},
+		{name: "raw", want: "text/plain|hello", set: func(r *Request) *Request {
+			return r.SetHeader(fiber.HeaderContentType, "text/plain").SetRawBody([]byte("hello"))
+		}},
+		{name: "form", want: "application/x-www-form-urlencoded|b=2", set: func(r *Request) *Request {
+			return r.SetFormData("a", "1").SetFormData("b", "2")
+		}},
+		{name: "form left empty", want: "application/x-www-form-urlencoded|", set: func(r *Request) *Request {
+			return r.SetFormData("a", "1")
+		}},
+		{name: "none", want: "|", set: func(r *Request) *Request { return r }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			resp, err := tc.set(clientTestBRequest(t).SetClient(client)).DelFormData("a").Post("http://example.com/")
+			clientTestARequireOK(t, resp, err, tc.want)
+		})
+	}
+}
+
 func Test_Request_File(t *testing.T) {
 	t.Parallel()
 	t.Run("add file", func(t *testing.T) {
