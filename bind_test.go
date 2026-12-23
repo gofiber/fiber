@@ -2369,7 +2369,17 @@ func Test_Bind_All_OmittedURIParam_ShadowedGoName(t *testing.T) {
 		High int  `uri:"ID,default:7" query:"id"`
 	}
 
+	type skipped struct {
+		Own  *int `uri:"id" query:"own"`
+		Base `uri:"-"`
+	}
+
 	app := New()
+	app.Get("/skipped/:id?", func(c Ctx) error {
+		out := new(skipped)
+		require.NoError(t, c.Bind().All(out))
+		return c.JSON(out.Own)
+	})
 	app.Get("/standard/:id?", func(c Ctx) error {
 		out := new(standard)
 		require.NoError(t, c.Bind().All(out))
@@ -2401,6 +2411,8 @@ func Test_Bind_All_OmittedURIParam_ShadowedGoName(t *testing.T) {
 		{target: "/custom/3", expected: "[3,0]"},
 		{target: "/ignored?id=5", expected: "5"},
 		{target: "/twins?id=5", expected: "5"},
+		{target: "/skipped", expected: "null"},
+		{target: "/skipped?own=5", expected: "5"},
 	} {
 		t.Run(tt.target, func(t *testing.T) {
 			t.Parallel()

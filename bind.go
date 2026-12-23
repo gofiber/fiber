@@ -593,6 +593,9 @@ func namesWithURIOption(t reflect.Type, path []reflect.Type) []string {
 	for i := range t.NumField() {
 		f := t.Field(i)
 		alias, options, _ := strings.Cut(f.Tag.Get("uri"), ",")
+		if alias == "-" {
+			continue
+		}
 		for option := range strings.SplitSeq(options, ",") {
 			if option == "required" || strings.HasPrefix(option, "default:") {
 				names = append(names, cmp.Or(alias, f.Name))
