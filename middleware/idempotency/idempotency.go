@@ -326,12 +326,15 @@ func New(config ...Config) fiber.Handler {
 		}
 		held.keys = append(held.keys, storageKey)
 		defer func() {
-			n := len(held.keys) - 1
-			held.keys[n] = ""
-			held.keys = held.keys[:n]
-			if !holding {
-				c.RequestCtx().SetUserValue(localsKeyHeld, nil)
-				heldKeysPool.Put(held)
+			// A handler timeout.New gave up on may still read the list; IsAbandoned orders the read.
+			if !c.IsAbandoned() || c.RequestCtx().LastTimeoutErrorResponse() == nil {
+				n := len(held.keys) - 1
+				held.keys[n] = ""
+				held.keys = held.keys[:n]
+				if !holding {
+					c.RequestCtx().SetUserValue(localsKeyHeld, nil)
+					heldKeysPool.Put(held)
+				}
 			}
 			if err := cfg.Lock.Unlock(storageKey); err != nil {
 				log.Errorf("[IDEMPOTENCY] failed to unlock key %q: %v", maskKey(key), err)

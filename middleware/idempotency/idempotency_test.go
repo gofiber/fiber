@@ -26,6 +26,7 @@ import (
 	"github.com/gofiber/fiber/v3/middleware/cors"
 	recoverer "github.com/gofiber/fiber/v3/middleware/recover"
 	"github.com/gofiber/fiber/v3/middleware/requestid"
+	"github.com/gofiber/fiber/v3/middleware/timeout"
 	"github.com/valyala/fasthttp"
 
 	"github.com/stretchr/testify/assert"
@@ -2199,6 +2200,27 @@ func Test_Idempotency_HijackAfterResponseIsNotStored(t *testing.T) {
 	}
 	require.Empty(t, s.Calls(storagetest.OpSet))
 	require.Equal(t, int32(2), calls.Load())
+}
+
+// A handler that timeout.New gave up on may still read which locks its request holds, so that list goes to no other
+// request. The lock itself is released.
+func Test_Idempotency_TimedOutRequest(t *testing.T) {
+	t.Parallel()
+	answered, held := make(chan struct{}), make(chan any, 1)
+	lock := NewMemoryLock()
+	app := fiber.New()
+	app.Use(New(Config{Lock: lock}))
+	app.Post("/", timeout.New(func(c fiber.Ctx) error {
+		<-answered
+		held <- c.RequestCtx().UserValue(localsKeyHeld)
+		return nil
+	}, timeout.Config{Timeout: time.Millisecond}))
+
+	apptest.Expect(t, app, apptest.Req(fiber.MethodPost, "/", apptest.WithHeader(ConfigDefault.KeyHeader, validKey)),
+		fiber.StatusServiceUnavailable)
+	close(answered)
+	require.Equal(t, &heldKeys{keys: []string{validKey}}, apptest.Recv(t, held, 10*time.Second))
+	require.Empty(t, lock.keys)
 }
 
 // The locks are the request's: the middleware on a copy of it must not take them, or what a later request writes to
