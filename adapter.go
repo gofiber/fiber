@@ -349,7 +349,7 @@ func offerRoute(c Ctx) *requesthold.Context {
 		route := c.Route()
 		pattern, names = route.Path, route.Params
 	}
-	return requesthold.Offer(c, pattern, names, c.App().config.UnescapePath)
+	return requesthold.Offer(c, c.App(), pattern, names, c.App().config.UnescapePath)
 }
 
 // collectHandlers converts a slice of handler arguments to Fiber handlers.

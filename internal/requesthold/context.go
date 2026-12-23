@@ -30,6 +30,11 @@ type Ctx interface {
 	RequestCtx() *fasthttp.RequestCtx
 }
 
+// App is what Offer reads of the fiber.App of the request.
+type App interface {
+	ShutdownSignal() <-chan struct{}
+}
+
 // local is a user value of the RequestCtx as the handler found it.
 type local struct {
 	key, value any
@@ -37,59 +42,134 @@ type local struct {
 
 // Context is the context of the request a handler adapted by NewFastHTTPHandler is given, in place of the one
 // fasthttpadaptor makes it. It answers with the user values of the request (c.Locals) as they were when the handler
-// started, then with the values of c.Context(), and ends as the RequestCtx does. fasthttpadaptor's answers with the
-// user values of the RequestCtx as they are when asked, and once a handler that flushed lets the goroutine that ran
-// the adaptor go on, that goroutine changes them: a race, and values no net/http server would hand a handler.
+// started, then with the values of c.Context(), and ends when the handler returns, or before that when the server
+// shuts down.
+//
+// fasthttpadaptor's answers with the user values of the RequestCtx as they are when asked, and once a handler that
+// flushed lets the goroutine that ran the adaptor go on, that goroutine changes them: a race, and values no net/http
+// server would hand a handler. It also ends only with the server, which net/http's does not: what a handler left
+// waiting on it waited until the shutdown, and could take the process down then (see shutdownOf).
 type Context struct {
-	inlineL     [4]local             // backs locals
-	user        context.Context      //nolint:containedctx // c.Context() as Offer found it, without its cancellation; nil when nothing was offered
-	local       net.Addr             // the address the request arrived at, for http.LocalAddrContextKey
-	failure     error                // panicked, once contained on the goroutine that ran the adaptor (see Failure)
-	rctx        *fasthttp.RequestCtx // the request's, which answers Deadline, Done and Err
-	panicked    *panicError          // the handler's panic, recorded on its goroutine before fasthttpadaptor panics again
-	writer      watchedWriter        // the writer the handler is given, which tells whether it hijacked the connection
-	inlineV     [2]string            // backs values
-	pattern     string               // the path of the route, for http.Request.Pattern
-	locals      []local              // the user values of the request when the handler started
-	names       []string             // the names of the route's params, for http.Request.PathValue
-	values      []string             // their values, copied out of the Fiber context
-	inlineB     [32]byte             // backs the copy of the values when they are short
-	aborted     atomic.Bool          // the handler panicked with http.ErrAbortHandler before any hijack, so nothing is sent
-	unescape    bool                 // the router decoded the values already (UnescapePath)
-	readsLocals bool                 // user ends in the user values of the request, which Value reads the copy of instead
+	inlineL     [4]local                 // backs locals
+	user        context.Context          //nolint:containedctx // c.Context() as Offer found it, without its cancellation; nil when nothing was offered
+	local       net.Addr                 // the address the request arrived at, for http.LocalAddrContextKey
+	shutdown    <-chan struct{}          // closed when the server shuts down, nil when none is to be told of (see shutdownOf)
+	own         atomic.Pointer[canceler] // what Done and Err answer with, nil until something asks for it (see cancelable)
+	panicked    *panicError              // the handler's panic, recorded on its goroutine before fasthttpadaptor panics again
+	writer      watchedWriter            // the writer the handler is given, which tells whether it hijacked the connection
+	inlineV     [2]string                // backs values
+	pattern     string                   // the path of the route, for http.Request.Pattern
+	locals      []local                  // the user values of the request when the handler started
+	names       []string                 // the names of the route's params, for http.Request.PathValue
+	values      []string                 // their values, copied out of the Fiber context
+	inlineB     [32]byte                 // backs the copy of the values when they are short
+	aborted     atomic.Bool              // the handler panicked with http.ErrAbortHandler before any hijack, so nothing is sent
+	unescape    bool                     // the router decoded the values already (UnescapePath)
+	readsLocals bool                     // user ends in the user values of the request, which Value reads the copy of instead
+	ends        bool                     // a handler was given the context, which ends with it; any other never ends
+	contained   bool                     // panicked was answered for on the goroutine that ran the adaptor (see Failure)
 }
 
-// Deadline answers as the RequestCtx does, whose Done the server closes as it shuts down. The deadline and the
-// cancellation of c.Context() are not handed on: a handler that flushed goes on running once the Fiber handlers in
-// front of it returned, and a middleware that cancels its context as c.Next() returns, as timeout.New does, would end
-// it there, where a net/http server ends the context of a handler that still runs only once its client has left.
-func (c *Context) Deadline() (deadline time.Time, ok bool) { //nolint:nonamedreturns // the names document the pair
-	return c.request().Deadline()
+// canceler is a context of the context package and what cancels it.
+type canceler struct {
+	context.Context //nolint:containedctx // what cancel ends
+	cancel          context.CancelFunc
 }
 
-// Done answers as Deadline does.
-func (c *Context) Done() <-chan struct{} {
-	return c.request().Done()
+func newCanceler() *canceler {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &canceler{Context: ctx, cancel: cancel}
 }
 
-// Err answers as Deadline does.
-func (c *Context) Err() error {
-	return c.request().Err() //nolint:wrapcheck // compared with context.Canceled as it is
-}
+// canceled is the canceler of every Context that nothing asked for its end before it came.
+var canceled = func() *canceler {
+	c := newCanceler()
+	c.cancel()
+	return c
+}()
 
-// request returns the context that answers Deadline, Done and Err: the RequestCtx, or for a Context nothing was
-// handed over to, one that never ends.
-func (c *Context) request() context.Context {
-	if c.rctx != nil {
-		return c.rctx
+// cancelOn cancels c once shutdown is closed, or returns when c was canceled before.
+func (c *canceler) cancelOn(shutdown <-chan struct{}) {
+	select {
+	case <-shutdown:
+		c.cancel()
+	case <-c.Done():
 	}
-	return context.Background()
+}
+
+// Deadline answers that there is none. The deadline and the cancellation of c.Context() are not handed on: a handler
+// that flushed goes on running once the Fiber handlers in front of it returned, and a middleware that cancels its
+// context as c.Next() returns, as timeout.New does, would end it there, where a net/http server ends the context of a
+// handler that still runs only once its client has left.
+func (*Context) Deadline() (deadline time.Time, ok bool) { //nolint:nonamedreturns // the names document the pair
+	return time.Time{}, false
+}
+
+// Done returns a channel that is closed when the handler returns, as net/http's server ends the context of a request
+// then, or before that when the server shuts down.
+func (c *Context) Done() <-chan struct{} {
+	return c.cancelable().Done()
+}
+
+// Err returns context.Canceled once Done is closed, and goes on to.
+func (c *Context) Err() error {
+	if c.own.Load() == nil && !isClosed(c.shutdown) {
+		return nil // the handler runs, and nothing has asked for Done yet
+	}
+	return c.cancelable().Err() //nolint:wrapcheck // compared with context.Canceled as it is
+}
+
+// cancelable returns the context c ends with. It is made when something first asks for it, as most handlers never do,
+// and with it, on a server that can shut down, a goroutine that waits for that until the handler returns.
+func (c *Context) cancelable() context.Context {
+	if !c.ends {
+		return context.Background()
+	}
+	if own := c.own.Load(); own != nil {
+		return own
+	}
+	if isClosed(c.shutdown) {
+		c.end()
+		return c.own.Load()
+	}
+	own := newCanceler()
+	if !c.own.CompareAndSwap(nil, own) {
+		return c.own.Load() // another goroutine asked first, or the handler returned
+	}
+	if c.shutdown != nil {
+		go own.cancelOn(c.shutdown)
+	}
+	return own
+}
+
+// end ends c, with the contexts derived from it.
+func (c *Context) end() {
+	if !c.own.CompareAndSwap(nil, canceled) {
+		c.own.Load().cancel()
+	}
+}
+
+// isClosed reports whether ch is closed; a nil channel never is.
+func isClosed(ch <-chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
 }
 
 // Value answers from the user values of the request as the handler found them, then with the values of c.Context()
 // unless that ends in those user values (see Offer), and for http.LocalAddrContextKey, which net/http's server sets,
 // with the address the request arrived at.
 func (c *Context) Value(key any) any {
+	if own := c.own.Load(); own != nil {
+		// Holds nothing but itself, under a key of the context package, which attaches a context derived from c to it
+		// then, rather than have a goroutine wait for c.
+		if value := own.Value(key); value != nil {
+			return value
+		}
+	}
 	lookup := key
 	if b, ok := key.([]byte); ok {
 		// fasthttp files a []byte key under its string
@@ -115,13 +195,40 @@ func (c *Context) Value(key any) any {
 // adapted to read when it runs next (see Context). pattern is the route's path, "" for none, and names are its
 // params. Their values are copied: they point into the Fiber context, which goes back to the pool once its handler
 // returns, while a handler that flushed goes on reading its request. unescape reports that the router decoded them
-// already (UnescapePath); otherwise the handler is given them decoded, as net/http decodes a path value. A caller
-// whose handler did not run takes the offer back with Withdraw.
+// already (UnescapePath); otherwise the handler is given them decoded, as net/http decodes a path value. app is c's,
+// whose shutdown ends the context of a handler that still runs. A caller whose handler did not run takes the offer
+// back with Withdraw.
 //
 // A c.Context() derived from c or from its RequestCtx, as context.WithValue(c, k, v) is, ends in the user values of
 // the request, read as they are when asked, and c reads those of another request once it went back to the pool:
 // looking the offer up through it tells, and the handler's request context then answers with none of its values.
-func Offer(c Ctx, pattern string, names []string, unescape bool) *Context {
+func Offer(c Ctx, app App, pattern string, names []string, unescape bool) *Context {
+	hc := offerValues(c, pattern, names, unescape)
+	hc.shutdown = shutdownOf(c.RequestCtx(), app)
+	return hc
+}
+
+// shutdownOf returns the channel that is closed when the server of ctx shuts down, or nil when there is none to wait
+// for. A Context keeps the channel, and does not ask ctx when it is asked: ctx answers with the one the server has at
+// that time, which it drops once the shutdown is done, and with it the error of ctx. The context package panics over a
+// parent that is done and has no error, on a goroutine of its own, where nothing can recover it.
+func shutdownOf(ctx *fasthttp.RequestCtx, app App) <-chan struct{} {
+	// A server numbers the requests of a connection from one. Without a server a ctx never ends, or panics when asked.
+	if ctx.ConnRequestNum() == 0 {
+		return nil
+	}
+	done := ctx.Done()
+	if isClosed(done) {
+		// A shutdown runs, or an earlier one gave up waiting, which leaves the channel closed although the app may serve
+		// again. The app's signal tells one from the other: it is open again once a shutdown gave up. A shutdown of the
+		// server alone goes unnoticed here, as nothing changes when it begins.
+		return app.ShutdownSignal()
+	}
+	return done
+}
+
+// offerValues is Offer for a Context that no shutdown ends.
+func offerValues(c Ctx, pattern string, names []string, unescape bool) *Context {
 	user := c.Context()
 	if user != nil && user.Done() != nil {
 		// context.Cause looks a cancellation up with Value and would report that of c.Context(), which the handler's
@@ -144,7 +251,10 @@ func Offer(c Ctx, pattern string, names []string, unescape bool) *Context {
 // Failure returns the error the handler's panic was answered with (see NewFastHTTPHandler), for the caller of the
 // adaptor to return in place of the panic, or nil.
 func (c *Context) Failure() error {
-	return c.failure
+	if !c.contained {
+		return nil
+	}
+	return c.panicked
 }
 
 // panicError is a handler's panic, contained: net/http's server recovers the panic of a handler, logs it with its
@@ -216,7 +326,7 @@ func (c *Context) contain(rec any) {
 	if c.panicked == nil {
 		panic(rec)
 	}
-	c.failure = c.panicked
+	c.contained = true
 }
 
 // copyValues appends the values of the params names of c to values, copied into one string, which is scratch when
@@ -262,7 +372,7 @@ func IsContext(ctx any) bool {
 // then with the values of c.Context(). The context never ends: no server serves r, and a RequestCtx built outside a
 // server, as a test builds one, has nothing to end with.
 func Attach(c Ctx, r *http.Request, pattern string, names []string, unescape bool) {
-	hc := Offer(c, pattern, names, unescape)
+	hc := offerValues(c, pattern, names, unescape)
 	ctx := c.RequestCtx()
 	Withdraw(ctx)
 	hc.handTo(ctx, r)
@@ -278,7 +388,7 @@ func handOver(ctx *fasthttp.RequestCtx, r *http.Request) *Context {
 	} else {
 		hc = new(Context)
 	}
-	hc.rctx = ctx
+	hc.ends = true
 	hc.handTo(ctx, r)
 	return hc
 }

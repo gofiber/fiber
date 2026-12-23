@@ -1822,7 +1822,8 @@ An adapted `net/http` handler, middleware or `ConvertRequest` request is built f
 Adapted `net/http` handlers behave more as they do under a `net/http` server, whether they are registered directly or wrapped with `HTTPHandler`, `HTTPHandlerFunc`, `HTTPHandlerWithContext` or `HTTPMiddleware`:
 
 - `r.PathValue` reads the params of their route, decoded once as `net/http`'s `ServeMux` decodes them, and `r.Pattern` is the route's path, except for `HTTPMiddleware`.
-- `r.Context()` carries `c.Locals` as they were when the handler started, the values of `c.Context()` and `http.LocalAddrContextKey`, and ends when the server shuts down, not with `c.Context()`. It is no longer the `*fasthttp.RequestCtx`: code that asserted that has to take it from a Fiber middleware instead. A handler that flushed no longer races with a middleware that stores locals after `c.Next()`.
+- `r.Context()` carries `c.Locals` as they were when the handler started, the values of `c.Context()` and `http.LocalAddrContextKey`. It is no longer the `*fasthttp.RequestCtx`: code that asserted that has to take it from a Fiber middleware instead. A handler that flushed no longer races with a middleware that stores locals after `c.Next()`.
+- `r.Context()` ends when the handler returns, or before that when Fiber's own server shuts down, not with `c.Context()`. It used to end only with the server, so what a handler left waiting on it stayed until then, and could take the process down as the server shut down. Work that goes on with `r.Context()` once the handler has returned is now canceled: give it `context.WithoutCancel(r.Context())` instead, which a shutdown does not end either.
 - A `c.Context()` derived from `c` itself, such as `context.WithValue(c, key, value)`, hands none of its values on. Derive it from `c.Context()` instead.
 - A panic is recovered and logged with its stack, as `net/http`'s server does, and the error handler answers it: with `500 Internal Server Error` by default, or with the status of a `*fiber.Error` the handler panicked with. It used to take the process down unless the recover middleware caught it, and that middleware no longer sees it. `errors.Unwrap` returns what the handler panicked with (that error, or an error made of any other value), and the error has a `Stack() []byte` method. A handler that panics after it flushed still has its stream cut, and `http.ErrAbortHandler` still ends the exchange without a response. One that panics after it hijacked the connection has its panic logged and is left the connection, as under `net/http`: fasthttp's adaptor logged it through the request's `fasthttp.RequestCtx`, which the server could already have reused, and the next request read into it was then routed as `/`.
 - The request `ConvertRequest` returns gets the same path values, pattern and context values, where its context was `context.Background()`. That context never ends, as before.
@@ -2788,8 +2789,9 @@ middleware ran for. A `net/http` handler is answered with `400 Bad Request` for 
 whose `%` begins no escape, such as `/100%/x`, as `net/http`'s own server answers it.
 
 An adapted handler reads the params of its route with `r.PathValue` and its path as
-`r.Pattern`, and its `r.Context()` carries `c.Locals` and the values of `c.Context()`,
-rather than being the request's `*fasthttp.RequestCtx` (see the adaptor's
+`r.Pattern`, and its `r.Context()` carries `c.Locals` and the values of `c.Context()`
+and ends when the handler returns, rather than being the request's
+`*fasthttp.RequestCtx`, which ends when the server shuts down (see the adaptor's
 [notes and limitations](./middleware/adaptor.md#notes-and-limitations)).
 
 A panic in an adapted handler no longer reaches the recover middleware, and no longer

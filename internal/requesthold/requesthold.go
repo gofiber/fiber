@@ -24,7 +24,7 @@
 //
 // The handler's request does not have fasthttpadaptor's context either, but a Context: the user values of the
 // request as they were when the handler started, then the values of c.Context(), which the caller hands over with
-// Offer together with the path values and the pattern of the route.
+// Offer together with the path values and the pattern of the route. It ends when the handler returns.
 package requesthold
 
 import (
@@ -148,6 +148,7 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 		hc := handOver(ctx, r)
 		hc.writer.ResponseWriter = w
 		hc.writer.hold = hd
+		defer hc.end()
 		defer func() { hc.recordPanic(recover()) }()
 		h.ServeHTTP(&hc.writer, r)
 	}))
