@@ -834,6 +834,20 @@ List of externally hosted middleware modules and maintained by the [Fiber team](
 
 For more articles, middlewares, examples, or tools, check our [awesome list](https://github.com/gofiber/awesome-fiber).
 
+## 🧩 Agent Skills
+
+The [gofiber/skills](https://github.com/gofiber/skills) plugin helps coding agents write Fiber v3 code and migrate apps from v2.
+
+```bash
+# Claude Code
+claude plugin marketplace add gofiber/skills
+claude plugin install fiber@fiber
+
+# Codex
+codex plugin marketplace add gofiber/skills
+codex plugin add fiber@fiber
+```
+
 ## 👍 Contribute
 
 If you want to say **Thank You** and/or support the active development of `Fiber`:
