@@ -157,7 +157,7 @@ func New(config ...Config) fiber.Handler {
 			return false, fmt.Errorf("failed to read response: %w", err)
 		} else if val != nil {
 			var res response
-			if _, err := res.UnmarshalMsg(val); err != nil {
+			if err := res.decode(val); err != nil {
 				return false, fmt.Errorf("failed to unmarshal response: %w", err)
 			}
 			// A response an earlier version stored names no method, host or path, and is replayed as it was then.
