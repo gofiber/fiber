@@ -1,6 +1,7 @@
 package fiber
 
 import (
+	"cmp"
 	"encoding"
 	"encoding/json"
 	"errors"
@@ -554,6 +555,63 @@ func (b *Bind) URI(out any) error {
 	return b.validateStruct(out)
 }
 
+// sentURI is URI for All: a route parameter the request omitted, such as an optional :id?, is left out, so that a
+// later source can fill its field. One whose uri tag has an option stays in as the empty string URI supplies.
+func (b *Bind) sentURI(out any) error {
+	bind := binder.GetFromThePool[*binder.URIBinding](&binder.URIBinderPool)
+
+	defer releasePooledBinder(&binder.URIBinderPool, bind)
+
+	params := b.ctx.Route().Params
+	leftOut := func(name string) bool {
+		return b.ctx.Params(name) == "" && !hasURIOption(reflect.TypeOf(out).Elem(), name)
+	}
+	if slices.ContainsFunc(params, leftOut) {
+		params = slices.DeleteFunc(slices.Clone(params), leftOut)
+	}
+
+	return b.returnBindErr(bind.Bind(params, b.ctx.Params, out), BindSourceURI)
+}
+
+var uriOptionsCache sync.Map // map[reflect.Type][]string
+
+// hasURIOption reports whether a uri tag of the struct type t gives name a default or required option.
+func hasURIOption(t reflect.Type, name string) bool {
+	cached, ok := uriOptionsCache.Load(t)
+	if !ok {
+		cached, _ = uriOptionsCache.LoadOrStore(t, namesWithURIOption(t, nil))
+	}
+	names, ok := cached.([]string)
+	return ok && slices.ContainsFunc(names, func(n string) bool { return strings.EqualFold(n, name) })
+}
+
+// namesWithURIOption also lists names another field shadows: a name too many only keeps what URI does. path holds the
+// types t is embedded in, for a type that embeds a pointer to itself.
+func namesWithURIOption(t reflect.Type, path []reflect.Type) []string {
+	path = append(path, t)
+	var names []string
+	for i := range t.NumField() {
+		f := t.Field(i)
+		alias, options, _ := strings.Cut(f.Tag.Get("uri"), ",")
+		if alias == "-" {
+			continue
+		}
+		for option := range strings.SplitSeq(options, ",") {
+			if option == "required" || strings.HasPrefix(option, "default:") {
+				names = append(names, cmp.Or(alias, f.Name))
+			}
+		}
+		typ := f.Type
+		if typ.Kind() == reflect.Pointer {
+			typ = typ.Elem()
+		}
+		if f.Anonymous && typ.Kind() == reflect.Struct && !slices.Contains(path, typ) {
+			names = append(names, namesWithURIOption(typ, path)...)
+		}
+	}
+	return names
+}
+
 // MsgPack binds the body string into the struct.
 // Returns *BindError on parse failure (manual mode) or *Error with status 400 (auto-handling mode).
 func (b *Bind) MsgPack(out any) error {
@@ -759,7 +817,7 @@ func (b *Bind) All(out any) error {
 		for _, source := range customPrecedence {
 			switch source {
 			case sourceURI:
-				sources = append(sources, b.URI)
+				sources = append(sources, b.sentURI)
 			case sourceBody:
 				hasBody, err := b.hasBodySource()
 				if err != nil {
@@ -778,7 +836,7 @@ func (b *Bind) All(out any) error {
 		}
 	} else {
 		// Precedence: URL Params -> Body -> Query -> Headers -> Cookies
-		sources = append(sources, b.URI)
+		sources = append(sources, b.sentURI)
 
 		hasBody, err := b.hasBodySource()
 		if err != nil {
