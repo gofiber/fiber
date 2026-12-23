@@ -15,6 +15,7 @@ import (
 	"slices"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/handlergroup"
 )
 
 // Any returns a handler that lets a request through when one of handlers does. It runs them in order until one calls
@@ -35,7 +36,13 @@ func Any(handlers ...fiber.Handler) fiber.Handler {
 	if len(handlers) == 1 {
 		return handlers[0]
 	}
-	return func(c fiber.Ctx) error { return serveAny(c, handlers) }
+	return func(c fiber.Ctx) error {
+		if group, ok := c.(*handlergroup.Group); ok {
+			group.Handlers, group.Any = handlers, true
+			return nil
+		}
+		return serveAny(c, handlers)
+	}
 }
 
 // All returns a handler that lets a request through when all of handlers do. It runs them in order, each one inside
@@ -47,7 +54,13 @@ func All(handlers ...fiber.Handler) fiber.Handler {
 	if len(handlers) == 1 {
 		return handlers[0]
 	}
-	return func(c fiber.Ctx) error { return serveAll(c, handlers) }
+	return func(c fiber.Ctx) error {
+		if group, ok := c.(*handlergroup.Group); ok {
+			group.Handlers = handlers
+			return nil
+		}
+		return serveAll(c, handlers)
+	}
 }
 
 // members returns the handlers of a group, copied so that the caller cannot change them later. A group of none has

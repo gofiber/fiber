@@ -118,3 +118,7 @@ Register middleware that several handlers need, such as [Session](./session.md),
 ### When a group ends early
 
 Once a handler lets the request through, no other is tried, even if a handler behind the group returns an error. Nor is one tried after a handler that ran into the deadline of [`timeout.New`](./timeout.md), closed or took over the connection, or called `c.RestartRouting()`.
+
+## API documentation
+
+The [OpenAPI](./openapi.md#recognized-middleware) middleware documents the authentication in a group: one security requirement for each way through it.

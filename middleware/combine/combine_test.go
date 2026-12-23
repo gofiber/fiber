@@ -10,6 +10,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/gofiber/fiber/v3/internal/handlergroup"
 	"github.com/gofiber/fiber/v3/middleware/combine"
 )
 
@@ -228,5 +229,19 @@ func Test_Panics(t *testing.T) {
 			require.PanicsWithValue(t, "combine: Any "+tc.message, func() { combine.Any(tc.handlers...) })
 			require.PanicsWithValue(t, "combine: All "+tc.message, func() { combine.All(tc.handlers...) })
 		})
+	}
+}
+
+// Test_Group asks groups for their handlers, as the openapi middleware does to document them.
+func Test_Group(t *testing.T) {
+	t.Parallel()
+	for enough, group := range map[bool]func(...fiber.Handler) fiber.Handler{true: combine.Any, false: combine.All} {
+		ran := 0
+		handler := func(fiber.Ctx) error { ran++; return nil }
+		var asked handlergroup.Group
+		require.NoError(t, group(twice(handler)...)(&asked))
+		require.Len(t, asked.Handlers, 2)
+		require.Equal(t, enough, asked.Any)
+		require.Zero(t, ran, "a group that is asked runs nothing")
 	}
 }

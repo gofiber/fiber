@@ -1584,6 +1584,15 @@ on a prefix that covers its path, documents itself:
   }}
   ```
 
+- Groups: the handlers in a [`combine`](./combine.md) group are recognized too.
+  Those of `All` are documented like handlers in a row, and those of `Any` as
+  alternatives, each with a requirement of its own. With `KeyAuthLookup` set,
+  `combine.Any(apiKey, jwt)` asks for `apiKeyAuth` or `bearerAuth`. An
+  alternative without recognized authentication, such as an `ipfilter`, is left
+  out: if it lets clients in without credentials, document that with an explicit
+  `Security(...)` that has an empty requirement. A parameter that not every
+  alternative needs, such as the CSRF token, is optional. A `Middleware` entry
+  describes a handler in a group, never the group, for which `New` panics.
 - Precedence: an explicit `Security(...)` replaces every inferred
   authentication detail, the `401` included. For a `Middleware` entry that sets
   `Security`, that means its requirement, its `SecuritySchemes` and its `401` and

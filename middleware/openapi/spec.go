@@ -477,12 +477,12 @@ func (b *specBuilder) addRoutes(routes []fiber.Route) {
 			covering = covering[:0]
 		}
 		if r.IsMiddleware() {
-			var set middlewareSet
+			var chain middlewareChain
 			if b.policy.middlewareInference {
-				set = handlerMiddleware(r.InnerHandlers(), b.policy.custom)
+				chain = handlerMiddleware(r.InnerHandlers(), b.policy.custom)
 			}
-			if learned := learnedBinds(b.policy.learned, r); set != 0 || len(learned) > 0 {
-				covering = append(covering, coveringMiddleware{prefix: r.Path, domain: host, set: set, learned: learned})
+			if learned := learnedBinds(b.policy.learned, r); chain.set != 0 || len(learned) > 0 {
+				covering = append(covering, coveringMiddleware{prefix: r.Path, domain: host, chain: chain, learned: learned})
 			}
 			continue
 		}
@@ -520,8 +520,7 @@ func (b *specBuilder) documents(r *fiber.Route) bool {
 func (b *specBuilder) inferRoute(r *fiber.Route, covering []coveringMiddleware) routeFacts {
 	facts := resolveRoute(r, covering, &b.policy)
 	if facts.security == nil {
-		if requirement := b.schemes.requirement(facts.chain); requirement != nil {
-			security := []map[string][]string{requirement}
+		if security := b.schemes.requirements(facts.ways); security != nil {
 			facts.security = &security
 		} else {
 			facts.security = facts.defaultSecurity
@@ -542,6 +541,7 @@ func (b *specBuilder) declareParameters(r *fiber.Route, facts *routeFacts) {
 	var inferred []RouteParameter
 	if facts.chain.has(kindCSRF) && !isSafeMethod(r.Method) {
 		inferred = append(inferred, csrfParameter(b.cfg.CSRFHeader))
+		inferred[len(inferred)-1].Required = facts.always.has(kindCSRF)
 	}
 	if facts.chain.has(kindIdempotency) && !isSafeMethod(r.Method) {
 		inferred = append(inferred, idempotencyParameter(b.cfg.IdempotencyKeyHeader))
@@ -550,8 +550,12 @@ func (b *specBuilder) declareParameters(r *fiber.Route, facts *routeFacts) {
 		inferred = append(inferred, sessionParameter(b.cfg))
 	}
 	for i := range b.cfg.Middleware {
-		if facts.chain.has(kindCustom + middlewareKind(i)) {
+		if kind := kindCustom + middlewareKind(i); facts.chain.has(kind) {
+			first := len(inferred)
 			inferred = append(inferred, b.cfg.Middleware[i].Parameters...)
+			for j := range inferred[first:] {
+				inferred[first+j].Required = inferred[first+j].Required && facts.always.has(kind)
+			}
 		}
 	}
 	facts.declared = slices.Concat(bound, inferred, expandParameterModels(facts.doc.ParameterModels, b.reg))

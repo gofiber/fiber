@@ -595,8 +595,11 @@ func cloneExtensions(cfg *Config) {
 			panic("openapi: Middleware[" + strconv.Itoa(i) + "].Handler is required")
 		}
 		// Every handler of a constructor is recognized as the same middleware, so a second entry for it could
-		// never document anything.
+		// never document anything, and one for a group of middleware/combine would document every other group.
 		site := siteOf(cfg.Middleware[i].Handler)
+		if _, ok := groupOf(cfg.Middleware[i].Handler, site.file); ok {
+			panic("openapi: Middleware[" + strconv.Itoa(i) + "].Handler is a combine group; document the handlers in it instead")
+		}
 		if site == (codeSite{}) {
 			continue
 		}

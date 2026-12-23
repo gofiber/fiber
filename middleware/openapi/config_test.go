@@ -15,6 +15,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/gofiber/fiber/v3/middleware/combine"
 	"github.com/gofiber/fiber/v3/middleware/compress"
 	"github.com/gofiber/fiber/v3/middleware/cors"
 	"github.com/gofiber/fiber/v3/middleware/earlydata"
@@ -579,6 +580,10 @@ func Test_OpenAPI_CustomMiddlewareDocumentsItself(t *testing.T) {
 				{Handler: customAuth()}, {Handler: customAuth(), ResponseHeaders: map[string]any{"X-Other": "never documented"}},
 			}})
 		})
+	for _, group := range []fiber.Handler{combine.Any(customAuth(), chainKeyAuth()), combine.All(customAuth(), chainKeyAuth())} {
+		require.PanicsWithValue(t, "openapi: Middleware[1].Handler is a combine group; document the handlers in it instead",
+			func() { New(Config{Middleware: []MiddlewareDoc{{Handler: customAuth()}, {Handler: group}}}) })
+	}
 }
 
 func Test_OpenAPI_ServedDocumentCarriesTheNewConfigThroughACachedBuild(t *testing.T) {

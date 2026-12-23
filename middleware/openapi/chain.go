@@ -11,6 +11,7 @@ import (
 	"sync"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/handlergroup"
 	"github.com/gofiber/utils/v2"
 )
 
@@ -151,10 +152,52 @@ func middlewareInFile(file string) middlewareSet {
 	return set
 }
 
+// middlewareChain is the recognized middleware on the way to a route's handler.
+type middlewareChain struct {
+	groups [][]middlewareChain // the combine.Any groups: the middleware in each handler of one
+	set    middlewareSet       // every one there is, in the groups too
+	always middlewareSet       // those every request passes, whichever handler of a group lets it through
+}
+
+// join puts next behind the chain.
+func (c *middlewareChain) join(next *middlewareChain) {
+	c.groups = append(c.groups, next.groups...)
+	c.set |= next.set
+	c.always |= next.always
+}
+
+// ways returns the ways to authenticate that get a request through the chain, each as the middleware of auth that it
+// has to pass: one way without a combine.Any group, and one for each handler of a group. A handler with none of auth
+// is left out, since the document cannot tell which requests it lets through.
+func (c *middlewareChain) ways(auth middlewareSet) []middlewareSet {
+	ways := []middlewareSet{c.always & auth}
+	for _, group := range c.groups {
+		var through []middlewareSet
+		for i := range group {
+			for _, way := range group[i].ways(auth) {
+				if way != 0 {
+					through = append(through, way)
+				}
+			}
+		}
+		if len(through) == 0 {
+			continue
+		}
+		both := make([]middlewareSet, 0, len(ways)*len(through))
+		for _, way := range ways {
+			for _, next := range through {
+				both = append(both, way|next)
+			}
+		}
+		ways = both
+	}
+	return ways
+}
+
 // handlerMiddleware reports the recognized middleware among handlers: Fiber's own by the file they were compiled
-// from, and the ones of Config.Middleware by the code of their constructor.
-func handlerMiddleware(handlers []fiber.Handler, custom map[codeSite]middlewareKind) middlewareSet {
-	var set middlewareSet
+// from, the ones of Config.Middleware by the code of their constructor, and both in the groups of middleware/combine.
+func handlerMiddleware(handlers []fiber.Handler, custom map[codeSite]middlewareKind) middlewareChain {
+	var chain middlewareChain
 	for _, handler := range handlers {
 		if handler == nil {
 			continue
@@ -164,15 +207,49 @@ func handlerMiddleware(handlers []fiber.Handler, custom map[codeSite]middlewareK
 			continue
 		}
 		file, line := fn.FileLine(fn.Entry())
-		if kind, ok := custom[codeSite{file: filepath.ToSlash(file), line: line}]; ok {
-			set.add(kind)
+		file = filepath.ToSlash(file)
+		if group, ok := groupOf(handler, file); ok {
+			chain.addGroup(group, custom)
 			continue
 		}
-		if strings.Contains(fn.Name(), ".New") {
-			set |= middlewareInFile(file)
+		var set middlewareSet
+		if kind, ok := custom[codeSite{file: file, line: line}]; ok {
+			set.add(kind)
+		} else if strings.Contains(fn.Name(), ".New") {
+			set = middlewareInFile(file)
 		}
+		chain.set |= set
+		chain.always |= set
 	}
-	return set
+	return chain
+}
+
+// addGroup puts a group of middleware/combine behind the chain.
+func (c *middlewareChain) addGroup(group *handlergroup.Group, custom map[codeSite]middlewareKind) {
+	if !group.Any {
+		all := handlerMiddleware(group.Handlers, custom)
+		c.join(&all)
+		return
+	}
+	members := make([]middlewareChain, len(group.Handlers))
+	always := ^middlewareSet(0)
+	for i := range group.Handlers {
+		members[i] = handlerMiddleware(group.Handlers[i:i+1], custom)
+		c.set |= members[i].set
+		always &= members[i].always
+	}
+	c.always |= always
+	c.groups = append(c.groups, members)
+}
+
+// groupOf returns the group of middleware/combine that a handler compiled from file is, and false for any other.
+func groupOf(handler fiber.Handler, file string) (*handlergroup.Group, bool) {
+	root := fiberRoot()
+	if root == "" || file != root+"/middleware/combine/combine.go" {
+		return nil, false
+	}
+	group := new(handlergroup.Group)
+	return group, handler(group) == nil
 }
 
 // codeSite is where a function was written. A handler is identified by it rather than by its code pointer,
@@ -196,7 +273,7 @@ type coveringMiddleware struct {
 	prefix  string
 	domain  string
 	learned []bindDoc // the binds LearnBindings learned for the Use route
-	set     middlewareSet
+	chain   middlewareChain
 }
 
 // covers reports whether the Use route this entry stands for sits in front of the route on the given host.
@@ -377,26 +454,27 @@ func literalSatisfies(constraint, literal string) bool {
 	}
 }
 
-func middlewareOn(covering []coveringMiddleware, route *fiber.Route, policy *routePolicy) middlewareSet {
-	set := handlerMiddleware(route.InnerHandlers(), policy.custom)
+func middlewareOn(covering []coveringMiddleware, route *fiber.Route, policy *routePolicy) middlewareChain {
+	var chain middlewareChain
 	host, _ := effectiveHost(route.Domains())
 	for i := range covering {
-		cover := &covering[i]
-		if cover.covers(route, host, policy.equal) {
-			set |= cover.set
+		if cover := &covering[i]; cover.covers(route, host, policy.equal) {
+			chain.join(&cover.chain)
 		}
 	}
-	if policy.infer != nil && set != 0 {
+	own := handlerMiddleware(route.InnerHandlers(), policy.custom)
+	chain.join(&own)
+	if policy.infer != nil && chain.set != 0 {
 		for kind := range middlewareKind(64) {
-			if !set.has(kind) {
+			if !chain.set.has(kind) {
 				continue
 			}
 			if name := policy.middlewareName(kind); name != "" && !policy.infer(route, name) {
-				set &^= 1 << kind
+				chain.set &^= 1 << kind
 			}
 		}
 	}
-	return set
+	return chain
 }
 
 // securitySchemes collects the schemes recognized middleware asked for.
@@ -416,6 +494,20 @@ func newSecuritySchemes(cfg *Config) *securitySchemes {
 
 // keyAuthIsBearer reports whether the keyauth middleware is documented as a bearer token.
 func (s *securitySchemes) keyAuthIsBearer() bool { return s.keyLookup == nil }
+
+// requirements returns the requirement of each way through a route's middleware, each once; nil when none asks for
+// authentication.
+func (s *securitySchemes) requirements(ways []middlewareSet) []map[string][]string {
+	var requirements []map[string][]string
+	for _, way := range ways {
+		requirement := s.requirement(way)
+		known := func(other map[string][]string) bool { return maps.EqualFunc(other, requirement, slices.Equal) }
+		if requirement != nil && !slices.ContainsFunc(requirements, known) {
+			requirements = append(requirements, requirement)
+		}
+	}
+	return requirements
+}
 
 func (s *securitySchemes) requirement(set middlewareSet) map[string][]string {
 	requirement := map[string][]string{}

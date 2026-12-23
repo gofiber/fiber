@@ -10,6 +10,7 @@ import (
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/middleware/basicauth"
 	"github.com/gofiber/fiber/v3/middleware/cache"
+	"github.com/gofiber/fiber/v3/middleware/combine"
 	"github.com/gofiber/fiber/v3/middleware/csrf"
 	"github.com/gofiber/fiber/v3/middleware/etag"
 	"github.com/gofiber/fiber/v3/middleware/ipfilter"
@@ -334,6 +335,128 @@ func Test_OpenAPI_MiddlewareSecurity(t *testing.T) {
 	})
 }
 
+// Test_OpenAPI_CombinedSecurity documents one requirement for each way through the groups of middleware/combine.
+func Test_OpenAPI_CombinedSecurity(t *testing.T) {
+	t.Parallel()
+	const (
+		bearer = securitySchemeBearer
+		basic  = securitySchemeBasic
+		custom = "customAuth"
+	)
+	key, password, own := chainKeyAuth(), chainBasicAuth(), customAuth()
+	network := ipfilter.New(ipfilter.Config{AllowedIPs: []string{"10.0.0.0/8"}})
+	cfg := Config{Middleware: []MiddlewareDoc{{
+		Handler:         customAuth(),
+		SecuritySchemes: map[string]any{custom: map[string]any{"type": "apiKey", "in": "header", "name": "X-Custom"}},
+		Security:        map[string][]string{custom: {}},
+	}}}
+	for name, tc := range map[string]struct {
+		handlers []any
+		want     [][]string // the schemes of each requirement; nil for no security
+	}{
+		"any":         {handlers: []any{combine.Any(key, password)}, want: [][]string{{bearer}, {basic}}},
+		"all":         {handlers: []any{combine.All(key, password)}, want: [][]string{{bearer, basic}}},
+		"all in any":  {handlers: []any{combine.Any(key, combine.All(password, own))}, want: [][]string{{bearer}, {basic, custom}}},
+		"any in all":  {handlers: []any{combine.All(key, combine.Any(password, own))}, want: [][]string{{bearer, basic}, {bearer, custom}}},
+		"any in any":  {handlers: []any{combine.Any(key, combine.Any(password, own))}, want: [][]string{{bearer}, {basic}, {custom}}},
+		"in a stack":  {handlers: []any{key, combine.Any(password, own)}, want: [][]string{{bearer, basic}, {bearer, custom}}},
+		"two groups":  {handlers: []any{combine.Any(key, own), combine.Any(password, own)}, want: [][]string{{bearer, basic}, {bearer, custom}, {basic, custom}, {custom}}},
+		"same scheme": {handlers: []any{combine.Any(key, chainKeyAuth())}, want: [][]string{{bearer}}},
+		// The document cannot tell which requests a handler that does not authenticate lets through.
+		"no scheme":        {handlers: []any{combine.Any(network, password)}, want: [][]string{{basic}}},
+		"no scheme in all": {handlers: []any{combine.Any(password, combine.All(network, passThrough))}, want: [][]string{{basic}}},
+		"no scheme beside": {handlers: []any{key, combine.Any(password, network, passThrough)}, want: [][]string{{bearer, basic}}},
+		"no scheme behind": {handlers: []any{key, combine.Any(network, passThrough)}, want: [][]string{{bearer}}},
+		"no scheme at all": {handlers: []any{combine.Any(network, passThrough)}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			spec := rfSpec(t, func(app *fiber.App) {
+				app.Get("/route", tc.handlers[0], append(tc.handlers[1:len(tc.handlers):len(tc.handlers)], listUsers)...)
+				app.Group("/covered", tc.handlers...).Get("/route", listUsers)
+			}, cfg)
+			var want []any
+			for _, schemes := range tc.want {
+				want = append(want, rfRequirement(schemes...)...)
+			}
+			for _, path := range []string{"/route", "/covered/route"} {
+				if want == nil {
+					require.Nil(t, rfSecurity(t, spec, path), path)
+				} else {
+					require.Equal(t, want, rfSecurity(t, spec, path), path)
+				}
+			}
+		})
+	}
+
+	t.Run("explicit security wins", func(t *testing.T) {
+		t.Parallel()
+		spec := rfSpec(t, func(app *fiber.App) {
+			Doc(app.Get("/x", combine.Any(key, password), listUsers)).Security(map[string][]string{custom: {}})
+		}, Config{SecuritySchemes: cfg.Middleware[0].SecuritySchemes})
+		require.Equal(t, rfRequirement(custom), rfSecurity(t, spec, "/x"))
+		require.NotContains(t, chainResponses(t, modelOperation(t, spec, "/x", "get")), "401")
+		require.Len(t, rfSchemes(t, spec), 1, "no scheme of the group is declared")
+	})
+
+	t.Run("left out by InferMiddleware", func(t *testing.T) {
+		t.Parallel()
+		spec := rfSpec(t, func(app *fiber.App) { app.Get("/x", combine.Any(key, password), listUsers) },
+			Config{InferMiddleware: func(_ *fiber.Route, name string) bool { return name != MiddlewareBasicAuth }})
+		require.Equal(t, rfRequirement(bearer), rfSecurity(t, spec, "/x"))
+		require.NotContains(t, rfSchemes(t, spec), basic)
+	})
+}
+
+// Test_OpenAPI_CombinedMiddleware documents what the middleware in a group writes as that of a stack, and requires
+// what it reads only where every way through the group passes it.
+func Test_OpenAPI_CombinedMiddleware(t *testing.T) {
+	t.Parallel()
+	key, password, own := chainKeyAuth(), chainBasicAuth(), customAuth()
+	network := ipfilter.New(ipfilter.Config{AllowedIPs: []string{"10.0.0.0/8"}})
+	cfg := Config{Middleware: []MiddlewareDoc{{
+		Handler:    customAuth(),
+		Parameters: []RouteParameter{{Name: "X-Tenant", In: ParamInHeader, Required: true}, {Name: "X-Trace", In: ParamInHeader}},
+	}}}
+	for name, tc := range map[string]struct {
+		handlers []any
+		required bool
+	}{
+		"all":          {handlers: []any{combine.All(csrf.New(), own, password)}, required: true},
+		"any":          {handlers: []any{combine.Any(key, combine.All(csrf.New(), own, password))}},
+		"any, in each": {handlers: []any{combine.Any(combine.All(csrf.New(), own, key), combine.All(own, csrf.New(), password))}, required: true},
+		"any behind":   {handlers: []any{csrf.New(), own, combine.Any(key, combine.All(csrf.New(), own))}, required: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			spec := rfSpec(t, func(app *fiber.App) {
+				app.Post("/route", tc.handlers[0], append(tc.handlers[1:len(tc.handlers):len(tc.handlers)], listUsers)...)
+				app.Group("/covered", tc.handlers...).Post("/route", listUsers)
+			}, cfg)
+			for _, path := range []string{"/route", "/covered/route"} {
+				params := chainParams(t, modelOperation(t, spec, path, "post"))
+				for _, param := range []string{"header:X-Csrf-Token", "header:X-Tenant"} {
+					require.Contains(t, params, param, path)
+					require.Equal(t, tc.required, params[param]["required"], "%s %s", path, param)
+				}
+				require.Equal(t, false, params["header:X-Trace"]["required"], path)
+			}
+		})
+	}
+	require.True(t, cfg.Middleware[0].Parameters[0].Required, "the config is not changed")
+
+	spec := rfSpec(t, func(app *fiber.App) {
+		app.Get("/x", combine.Any(network, combine.All(limiter.New(), password)), requestid.New(), listUsers)
+	})
+	responses := chainResponses(t, modelOperation(t, spec, "/x", "get"))
+	for _, status := range []string{"200", "401", "403", "429"} {
+		require.Contains(t, responses, status)
+		require.Contains(t, chainHeaders(t, responses[status]), fiber.HeaderXRequestID, status)
+	}
+	require.Contains(t, chainHeaders(t, responses["401"]), fiber.HeaderWWWAuthenticate)
+	require.Contains(t, chainHeaders(t, responses["200"]), "X-RateLimit-Limit")
+}
+
 func Test_OpenAPI_MiddlewareHeadersAndResponses(t *testing.T) {
 	t.Parallel()
 	spec := rfSpec(t, func(app *fiber.App) {
@@ -423,7 +546,7 @@ func Test_handlerMiddleware(t *testing.T) {
 		kindCache:     cache.New(),
 		kindIPFilter:  ipfilter.New(ipfilter.Config{AllowedIPs: []string{"10.0.0.0/8"}}),
 	} {
-		set := handlerMiddleware([]fiber.Handler{handler}, nil)
+		set := handlerMiddleware([]fiber.Handler{handler}, nil).set
 		require.True(t, set.has(kind), kind)
 		require.Equal(t, middlewareSet(1<<kind), set, kind)
 	}
@@ -540,8 +663,9 @@ func Test_middlewareOn_Domain(t *testing.T) {
 	var set middlewareSet
 	set.add(kindRequestID)
 	policy := &routePolicy{equal: utils.EqualFold[string]}
-	require.Zero(t, middlewareOn([]coveringMiddleware{{prefix: "/", domain: "api.example", set: set}}, &route, policy))
-	require.Equal(t, set, middlewareOn([]coveringMiddleware{{prefix: "/", set: set}}, &route, policy))
+	chain := middlewareChain{set: set, always: set}
+	require.Zero(t, middlewareOn([]coveringMiddleware{{prefix: "/", domain: "api.example", chain: chain}}, &route, policy))
+	require.Equal(t, chain, middlewareOn([]coveringMiddleware{{prefix: "/", chain: chain}}, &route, policy))
 }
 
 func Test_securitySchemes_Declarations(t *testing.T) {
