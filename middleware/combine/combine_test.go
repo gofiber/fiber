@@ -169,47 +169,55 @@ func combinations(names []string) [][]string {
 	return subsets
 }
 
+// abandon is a middleware that keeps the context out of the pool, for a goroutine that reads it later say, and goes on.
+func abandon(c fiber.Ctx) error {
+	c.Abandon()
+	return c.Next()
+}
+
 // Test_EveryCombination sends each rule a request for every combination of methods that pass, a check that fails in
-// every position of a nested group among them.
+// every position of a nested group among them. A handler in front that abandoned the context makes no difference.
 func Test_EveryCombination(t *testing.T) {
 	t.Parallel()
 	for _, r := range rules() {
-		t.Run(r.String(), func(t *testing.T) {
-			t.Parallel()
-			var ran, kept, seen []string
-			names := append(r.methods(), "outer")
-			app := fiber.New()
-			app.Use(func(c fiber.Ctx) error {
-				write(c, "outer")
-				err := c.Next()
-				kept = written(t, c, names)
-				return err
-			})
-			app.Get("/", r.handler(&ran), func(c fiber.Ctx) error {
-				require.Nil(t, seen, "the handler ran twice")
-				seen = written(t, c, names)
-				return c.SendString(granted)
-			})
+		for name, front := range map[string]fiber.Handler{"kept": pass, "abandoned": abandon} {
+			t.Run(r.String()+"/"+name, func(t *testing.T) {
+				t.Parallel()
+				var ran, kept, seen []string
+				names := append(r.methods(), "outer")
+				app := fiber.New()
+				app.Use(front, func(c fiber.Ctx) error {
+					write(c, "outer")
+					err := c.Next()
+					kept = written(t, c, names)
+					return err
+				})
+				app.Get("/", r.handler(&ran), func(c fiber.Ctx) error {
+					require.Nil(t, seen, "the handler ran twice")
+					seen = written(t, c, names)
+					return c.SendString(granted)
+				})
 
-			for _, passing := range combinations(r.methods()) {
-				ran, kept, seen = nil, nil, nil
-				want := r.expect(passing)
-				req := apptest.Req(fiber.MethodGet, "/", apptest.WithHeaderIf(headerPass, strings.Join(passing, ",")))
+				for _, passing := range combinations(r.methods()) {
+					ran, kept, seen = nil, nil, nil
+					want := r.expect(passing)
+					req := apptest.Req(fiber.MethodGet, "/", apptest.WithHeaderIf(headerPass, strings.Join(passing, ",")))
 
-				wantKept := append([]string{want.kept[len(want.kept)-1]}, append(want.kept, "outer")...)
+					wantKept := append([]string{want.kept[len(want.kept)-1]}, append(want.kept, "outer")...)
 
-				if want.passes {
-					apptest.ExpectBody(t, app, req, fiber.StatusOK, granted)
-					require.Equal(t, wantKept, seen, "passing: %v", passing)
-				} else {
-					// The method that failed last answers.
-					apptest.ExpectBody(t, app, req, fiber.StatusUnauthorized, want.ran[len(want.ran)-1])
-					require.Nil(t, seen, "the handler ran, passing: %v", passing)
+					if want.passes {
+						apptest.ExpectBody(t, app, req, fiber.StatusOK, granted)
+						require.Equal(t, wantKept, seen, "passing: %v", passing)
+					} else {
+						// The method that failed last answers.
+						apptest.ExpectBody(t, app, req, fiber.StatusUnauthorized, want.ran[len(want.ran)-1])
+						require.Nil(t, seen, "the handler ran, passing: %v", passing)
+					}
+					require.Equal(t, want.ran, ran, "passing: %v", passing)
+					require.Equal(t, wantKept, kept, "passing: %v", passing)
 				}
-				require.Equal(t, want.ran, ran, "passing: %v", passing)
-				require.Equal(t, wantKept, kept, "passing: %v", passing)
-			}
-		})
+			})
+		}
 	}
 }
 
@@ -228,6 +236,22 @@ func Test_Panics(t *testing.T) {
 			t.Parallel()
 			require.PanicsWithValue(t, "combine: Any "+tc.message, func() { combine.Any(tc.handlers...) })
 			require.PanicsWithValue(t, "combine: All "+tc.message, func() { combine.All(tc.handlers...) })
+		})
+	}
+}
+
+// A caller that reuses the slice it passed, for the group of another route say, does not change a group it built.
+func Test_CopiesTheHandlers(t *testing.T) {
+	t.Parallel()
+	for name, group := range map[string]func(...fiber.Handler) fiber.Handler{"any": combine.Any, "all": combine.All} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			handlers := twice(refuse("check"))
+			app := fiber.New()
+			app.Get("/", group(handlers...), func(c fiber.Ctx) error { return c.SendString(granted) })
+			handlers[0], handlers[1] = pass, pass
+
+			apptest.ExpectBody(t, app, "/", fiber.StatusUnauthorized, "check")
 		})
 	}
 }

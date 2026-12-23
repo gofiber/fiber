@@ -24,9 +24,14 @@ type Hook interface {
 type Ctx interface {
 	// Hook returns the hook that is installed, or nil.
 	Hook() Hook
-	// SetHook installs hook in place of the one that is installed, or takes that one off when hook is nil.
-	// c.RestartRouting() takes it off as well, since it runs the chain from its start.
+	// SetHook installs hook in place of the one that is installed, or takes that one off when hook is nil. While
+	// c.RestartRouting() has another route run, none is installed: that route runs from its start.
 	SetHook(hook Hook)
+	// Restarts returns how often c.RestartRouting() was called on this context, for this request or one before it.
+	Restarts() int
+	// Abandons returns the same of c.Abandon(). Unlike c.IsAbandoned(), it tells a context that was abandoned since
+	// some point from one that already was. It may be called on any goroutine, as c.Abandon() may.
+	Abandons() uint32
 	// Settings returns what handlers set on the context itself for the rest of the request: the variables of ViewBind,
 	// and the messages, status and options that Redirect and Bind keep. It returns nil when there is nothing.
 	Settings() any

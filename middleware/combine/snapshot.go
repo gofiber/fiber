@@ -1,12 +1,14 @@
 package combine
 
 import (
+	"context"
 	"errors"
 	"io"
 	"slices"
 
 	"github.com/valyala/fasthttp"
 
+	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/contextvalue"
 	"github.com/gofiber/fiber/v3/internal/filestream"
 	"github.com/gofiber/fiber/v3/internal/nexthook"
@@ -30,26 +32,39 @@ func restores(key any) bool {
 	return !kept && contextvalue.IsKey(key)
 }
 
+// ownsContext reports whether c is a custom Ctx, which may keep the context of c.Context() elsewhere than among the
+// user values, such as in a field of its own.
+func ownsContext(c fiber.Ctx) bool {
+	_, isDefault := c.(*fiber.DefaultCtx)
+	return !isDefault
+}
+
 // snapshot is what a handler can change of a request, as it was at some point.
 type snapshot struct {
-	settings any // of the Ctx, see nexthook.Ctx
+	settings any             // of the Ctx, see nexthook.Ctx
+	context  context.Context //nolint:containedctx // of c.Context(), see ownsContext
 	resp     fasthttp.Response
 	locals   []local
 	added    []local // scratch of restore
 }
 
-// take makes s hold what the request has now.
-func (s *snapshot) take(fctx *fasthttp.RequestCtx, ctx nexthook.Ctx) {
+// take makes s hold what the request of c has now.
+func (s *snapshot) take(c fiber.Ctx, ctx nexthook.Ctx) {
+	fctx := c.RequestCtx()
 	fctx.Response.CopyTo(&s.resp)
 	s.resp.ImmediateHeaderFlush = fctx.Response.ImmediateHeaderFlush
 	fctx.VisitUserValuesAll(func(key, value any) {
 		s.locals = append(s.locals, local{key: key, value: value})
 	})
 	s.settings = ctx.Settings()
+	if ownsContext(c) {
+		s.context = c.Context()
+	}
 }
 
-// restore puts what s holds back on the request.
-func (s *snapshot) restore(fctx *fasthttp.RequestCtx, ctx nexthook.Ctx) {
+// restore puts what s holds back on the request of c.
+func (s *snapshot) restore(c fiber.Ctx, ctx nexthook.Ctx) {
+	fctx := c.RequestCtx()
 	// Not CopyTo: it resets the response, which ends the request for a completion callback set on it.
 	resp := &fctx.Response
 	resp.ResetBody()
@@ -59,10 +74,13 @@ func (s *snapshot) restore(fctx *fasthttp.RequestCtx, ctx nexthook.Ctx) {
 	s.resp.Header.CopyTo(&resp.Header)
 	resp.SkipBody, resp.ImmediateHeaderFlush = s.resp.SkipBody, s.resp.ImmediateHeaderFlush
 	ctx.RestoreSettings(s.settings)
+	if ownsContext(c) { // before the user values, for a Ctx that keeps it there after all
+		c.SetContext(s.context)
+	}
 
 	// Collected before they are removed: a walk over the values must not change them.
 	fctx.VisitUserValuesAll(func(key, value any) {
-		if restores(key) && !s.holds(key) {
+		if restores(key) && s.index(key) < 0 {
 			s.added = append(s.added, local{key: key, value: value})
 		}
 	})
@@ -75,27 +93,27 @@ func (s *snapshot) restore(fctx *fasthttp.RequestCtx, ctx nexthook.Ctx) {
 	clear(s.added)
 	s.added = s.added[:0]
 	for _, l := range s.locals {
-		if restores(l.key) {
-			fctx.SetUserValue(l.key, l.value)
+		if !restores(l.key) {
+			continue
 		}
+		// One that cannot be compared may be the value s holds, which fasthttp closes.
+		if value, ok := fctx.UserValue(l.key).(io.Closer); ok && contextvalue.IsKey(value) && value != l.value {
+			closeLater(fctx, value)
+		}
+		fctx.SetUserValue(l.key, l.value)
 	}
 }
 
-// holds reports whether s holds a value under key, which restores accepts.
-func (s *snapshot) holds(key any) bool {
-	for i := range s.locals {
-		if s.locals[i].key == key {
-			return true
-		}
-	}
-	return false
+// index returns where in s.locals the value under key is, -1 for none. restores accepts key.
+func (s *snapshot) index(key any) int {
+	return slices.IndexFunc(s.locals, func(l local) bool { return l.key == key })
 }
 
 // drop lets go of what s holds, for the next request to use s.
 func (s *snapshot) drop() {
 	clear(s.locals)
 	s.locals = s.locals[:0]
-	s.settings = nil
+	s.settings, s.context = nil, nil
 	s.resp.Reset()
 }
 
@@ -108,16 +126,24 @@ type failure struct {
 	snapshot
 }
 
-// newFailure returns the answer the request holds now, along with err. before is the request ahead of the handler.
-func newFailure(err error, fctx *fasthttp.RequestCtx, ctx nexthook.Ctx, before *snapshot) *failure {
-	f := &failure{err: err}
-	f.take(fctx, ctx)
-	// The values the handler added describe its answer to the middleware outside the group, but for those that restore
+// newFailure returns the answer the request of c holds now, along with err. before is the request ahead of the handler.
+func newFailure(err error, c fiber.Ctx, ctx nexthook.Ctx, before *snapshot) *failure {
+	f, fctx := &failure{err: err}, c.RequestCtx()
+	f.take(c, ctx)
+	// The values the handler stored describe its answer to the middleware outside the group, but for those that restore
 	// has closed when the request ends: fasthttp would close them a second time.
-	f.locals = slices.DeleteFunc(f.locals, func(l local) bool {
-		_, closes := l.value.(io.Closer)
-		return closes && restores(l.key) && !before.holds(l.key)
-	})
+	locals := f.locals[:0]
+	for _, l := range f.locals {
+		if _, closes := l.value.(io.Closer); closes && restores(l.key) {
+			i := before.index(l.key)
+			if i < 0 {
+				continue
+			}
+			l.value = before.locals[i].value
+		}
+		locals = append(locals, l)
+	}
+	f.locals = locals
 	if stream := fctx.Response.BodyStream(); stream != nil {
 		f.buffer(stream, fctx.Response.Header.ContentLength())
 	}

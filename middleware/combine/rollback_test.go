@@ -51,12 +51,12 @@ type refusingValidator struct{}
 
 func (refusingValidator) Validate(any) error { return errors.New("invalid") }
 
-// dump returns the response of app to a GET of "/" as it is sent, without the date.
-func dump(tb testing.TB, app *fiber.App) string {
+// dump returns the response of app to a request for "/" as it is sent, without the date.
+func dump(tb testing.TB, app *fiber.App, method string) string {
 	tb.Helper()
-	resp := apptest.Do(tb, app, "/")
+	resp := apptest.Do(tb, app, apptest.Req(method, "/"))
 	resp.Header.Del(fiber.HeaderDate)
-	raw, err := httputil.DumpResponse(resp, true)
+	raw, err := httputil.DumpResponse(resp, method != fiber.MethodHead)
 	require.NoError(tb, err)
 	return string(raw)
 }
@@ -181,13 +181,114 @@ func Test_Any_UndoesARefusal(t *testing.T) {
 				respond := func(methods ...fiber.Handler) string {
 					app := fiber.New(fiber.Config{Views: bindViews{}, StructValidator: refusingValidator{}})
 					app.Get("/", before, combine.Any(methods...), tc.handler)
-					return dump(t, app)
+					return dump(t, app, fiber.MethodGet)
 				}
 				want := respond(pass)
 				require.Equal(t, want, respond(tc.refusal, pass))
 				require.Equal(t, want, respond(append(twice(tc.refusal), pass)...), "refused twice")
 			})
 		}
+	}
+}
+
+// fieldCtx is a custom context that keeps the one of c.Context() in a field, where no walk over the request finds it.
+type fieldCtx struct {
+	ctx context.Context //nolint:containedctx // what it is for
+	fiber.DefaultCtx
+}
+
+func (c *fieldCtx) Context() context.Context {
+	if c.ctx == nil {
+		return context.Background()
+	}
+	return c.ctx
+}
+
+func (c *fieldCtx) SetContext(ctx context.Context) { c.ctx = ctx }
+
+func (c *fieldCtx) Reset(fctx *fasthttp.RequestCtx) {
+	c.ctx = nil
+	c.DefaultCtx.Reset(fctx)
+}
+
+// The context a handler sets says who the client is as well as a Local does, wherever a custom context keeps it.
+func Test_Any_UndoesTheContextOfACustomContext(t *testing.T) {
+	t.Parallel()
+	key := ctxKey("name")
+	stores := func(name string, then fiber.Handler) fiber.Handler {
+		return func(c fiber.Ctx) error {
+			c.SetContext(context.WithValue(c.Context(), key, name))
+			return then(c)
+		}
+	}
+	for outer, front := range map[string]fiber.Handler{"none": pass, "outer": stores("outer", pass)} {
+		t.Run(outer, func(t *testing.T) {
+			t.Parallel()
+			var want, seen any
+			if outer != "none" {
+				want = outer
+			}
+			sees := func(name any, then fiber.Handler) fiber.Handler {
+				return func(c fiber.Ctx) error {
+					require.Equal(t, name, c.Context().Value(key))
+					return then(c)
+				}
+			}
+			app := fiber.NewWithCustomCtx(func(app *fiber.App) fiber.CustomCtx {
+				return &fieldCtx{DefaultCtx: *fiber.NewDefaultCtx(app)}
+			})
+			app.Use(front, func(c fiber.Ctx) error {
+				err := c.Next()
+				seen = c.Context().Value(key)
+				return err
+			})
+			app.Get("/passes", combine.Any(
+				stores("first", refuse("first")),
+				combine.All(stores("second", pass), refuse("second")),
+				sees(want, stores("third", pass)),
+			), sees("third", func(c fiber.Ctx) error { return c.SendString(granted) }))
+			app.Get("/fails", combine.Any(
+				stores("failed", func(fiber.Ctx) error { return fiber.ErrBadGateway }),
+				sees(want, stores("last", refuse("last"))),
+			))
+
+			apptest.ExpectBody(t, app, "/passes", fiber.StatusOK, granted)
+			apptest.Expect(t, app, "/fails", fiber.StatusBadGateway)
+			require.Equal(t, "failed", seen, "the context belongs to the answer")
+		})
+	}
+}
+
+// fasthttp has no way to set a body stream aside. One from in front of the group is gone after a refusal, along with what
+// the header says about it: a HEAD request must not be told the length of a body that GET does not send.
+func Test_Any_StreamFromInFrontOfTheGroup(t *testing.T) {
+	t.Parallel()
+	sets := func(stream string) fiber.Handler {
+		return func(c fiber.Ctx) error {
+			c.Set("X-Outer", "outer")
+			if stream != "" {
+				c.Set(fiber.HeaderContentEncoding, "x-test")
+				if err := c.SendStream(strings.NewReader(stream), len(stream)); err != nil {
+					return err
+				}
+			}
+			return c.Next()
+		}
+	}
+	respond := func(method string, handlers ...any) string {
+		app := fiber.New()
+		app.Get("/", handlers[0], append(handlers[1:], func(fiber.Ctx) error { return nil })...)
+		return dump(t, app, method)
+	}
+	unauthorized := func(fiber.Ctx) error { return fiber.ErrUnauthorized }
+	for _, method := range []string{fiber.MethodGet, fiber.MethodHead} {
+		want := respond(method, sets("stream"))
+		require.Contains(t, want, "Content-Length: 6")
+		require.Equal(t, want, respond(method, sets("stream"), combine.Any(pass, refuse("last"))))
+
+		want = respond(method, sets(""))
+		require.Equal(t, want, respond(method, sets("stream"), combine.Any(refuse("first"), pass)))
+		require.Equal(t, want, respond(method, sets("stream"), combine.Any(unauthorized, pass)))
 	}
 }
 
@@ -199,8 +300,13 @@ func (c *closer) Close() error {
 	return nil
 }
 
+// closers is a closer that cannot be compared.
+type closers []*closer
+
+func (c closers) Close() error { return c[0].Close() }
+
 // fasthttp closes the Locals that are an io.Closer once the response was sent. One that a refusal's undoing takes off
-// the request is still closed then, and no earlier.
+// the request is still closed then, and no earlier, and so is one it puts back.
 func Test_Any_ClosesTheLocalsOfARefusal(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -212,37 +318,40 @@ func Test_Any_ClosesTheLocalsOfARefusal(t *testing.T) {
 			return combine.Any(combine.Any(stores[:2]...), combine.Any(stores[2], refuse("nested")), pass)
 		}},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			outer, stored := &closer{}, []*closer{{}, {}, {}}
-			stores := make([]fiber.Handler, len(stored))
-			for i, value := range stored {
-				stores[i] = func(c fiber.Ctx) error {
-					c.Locals("closer", value)
+		for _, key := range []string{"new", "outer"} {
+			t.Run(tc.name+"/"+key+" key", func(t *testing.T) {
+				t.Parallel()
+				outer, untouched, stored := &closer{}, &closer{}, []*closer{{}, {}, {}}
+				stores := make([]fiber.Handler, len(stored))
+				for i, value := range stored {
+					stores[i] = func(c fiber.Ctx) error {
+						c.Locals(key, value)
+						return nil
+					}
+				}
+				handled := false
+				app := fiber.New()
+				app.Get("/", func(c fiber.Ctx) error {
+					c.Locals("outer", outer)
+					c.Locals("untouched", closers{untouched})
+					return c.Next()
+				}, tc.group(stores...), func(c fiber.Ctx) error {
+					require.Nil(t, c.Locals("new"))
+					require.Same(t, outer, c.Locals("outer"))
+					for _, value := range stored {
+						require.Zero(t, value.closed.Load(), "closed while the request goes on")
+					}
+					handled = true
 					return nil
-				}
-			}
-			handled := false
-			app := fiber.New()
-			app.Get("/", func(c fiber.Ctx) error {
-				c.Locals("outer", outer)
-				return c.Next()
-			}, tc.group(stores...), func(c fiber.Ctx) error {
-				require.Nil(t, c.Locals("closer"))
-				require.Same(t, outer, c.Locals("outer"))
-				for _, value := range stored {
-					require.Zero(t, value.closed.Load(), "closed while the request goes on")
-				}
-				handled = true
-				return nil
-			})
+				})
 
-			apptest.Expect(t, app, "/", fiber.StatusOK)
-			require.True(t, handled)
-			for i, value := range append(stored, outer) {
-				require.EqualValues(t, 1, value.closed.Load(), "value %d", i)
-			}
-		})
+				apptest.Expect(t, app, "/", fiber.StatusOK)
+				require.True(t, handled)
+				for i, value := range append(stored, outer, untouched) {
+					require.EqualValues(t, 1, value.closed.Load(), "value %d", i)
+				}
+			})
+		}
 	}
 }
 
@@ -251,18 +360,22 @@ func Test_Any_ClosesTheLocalsOfARefusal(t *testing.T) {
 func Test_Any_KeepsTheLocalsOfAFailure(t *testing.T) {
 	t.Parallel()
 	// The last two are stored under keys that cannot be compared.
-	outer, inner, outerUnnamed, innerUnnamed := &closer{}, &closer{}, &closer{}, &closer{}
+	outer, inner, over, outerUnnamed, innerUnnamed := &closer{}, &closer{}, &closer{}, &closer{}, &closer{}
 	app := fiber.New()
 	app.Use(func(c fiber.Ctx) error {
 		c.Locals("outer", outer)
+		c.Locals("state", "outer")
 		c.RequestCtx().SetUserValue([]int{1}, outerUnnamed)
 		err := c.Next()
 		require.Same(t, outer, c.Locals("outer"))
+		require.Equal(t, "failed", c.Locals("state"))
 		require.Equal(t, "no key server", c.Locals("reason"))
 		require.Nil(t, c.Locals("inner"))
 		return err
 	})
 	app.Get("/", combine.Any(func(c fiber.Ctx) error {
+		c.Locals("outer", over)
+		c.Locals("state", "failed")
 		c.Locals("reason", "no key server")
 		c.Locals("inner", inner)
 		c.RequestCtx().SetUserValue([1]any{[]int{1}}, innerUnnamed)
@@ -270,7 +383,7 @@ func Test_Any_KeepsTheLocalsOfAFailure(t *testing.T) {
 	}, refuse("last")))
 
 	apptest.Expect(t, app, "/", fiber.StatusBadGateway)
-	for i, value := range []*closer{outer, inner, outerUnnamed, innerUnnamed} {
+	for i, value := range []*closer{outer, inner, over, outerUnnamed, innerUnnamed} {
 		require.EqualValues(t, 1, value.closed.Load(), "value %d", i)
 	}
 }

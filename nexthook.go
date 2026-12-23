@@ -10,6 +10,9 @@ import (
 // hookInstalled is set in the handler index of a context while a hook is installed on it. It puts the index past the
 // last handler of any route, so Next looks for a hook only once it ran out of handlers, and costs a request without
 // one a single comparison.
+//
+// A route that RestartRouting finds sets the index to its first handler, which suspends the hook until RestartRouting
+// returns (see resume). When there is no such route, the index and the hook stay as they are.
 const hookInstalled = 1 << 30
 
 // middleware/combine runs its handlers inside the chain and has to be what their c.Next() runs. Only package fiber can
@@ -37,6 +40,9 @@ type hookedCtx DefaultCtx
 
 // Hook implements nexthook.Ctx.
 func (c *hookedCtx) Hook() nexthook.Hook {
+	if c.indexHandler < hookInstalled {
+		return nil
+	}
 	return c.nextHook
 }
 
@@ -48,6 +54,25 @@ func (c *hookedCtx) SetHook(hook nexthook.Hook) {
 	} else {
 		c.indexHandler &^= hookInstalled
 	}
+}
+
+// resume installs hook again for the handler that called RestartRouting, which may go on with Next. abandons is the
+// count from before the restart. If the context was abandoned since, it is left alone: a handler of the route that was
+// found may still run on it.
+func (c *hookedCtx) resume(hook nexthook.Hook, abandons uint32) {
+	if c.abandons.Load() == abandons {
+		c.SetHook(hook)
+	}
+}
+
+// Restarts implements nexthook.Ctx.
+func (c *hookedCtx) Restarts() int {
+	return c.restarts
+}
+
+// Abandons implements nexthook.Ctx.
+func (c *hookedCtx) Abandons() uint32 {
+	return c.abandons.Load()
 }
 
 // ctxSettings is what handlers set on a Ctx itself for the rest of the request.

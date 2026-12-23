@@ -1591,7 +1591,9 @@ on a prefix that covers its path, documents itself:
   alternative without recognized authentication, such as an `ipfilter`, is left
   out: if it lets clients in without credentials, document that with an explicit
   `Security(...)` that has an empty requirement. A parameter that not every
-  alternative needs, such as the CSRF token, is optional. A `Middleware` entry
+  alternative needs, such as the CSRF token, is optional. The exception is input
+  that a handler in the group [binds](#learned-at-run-time): it is documented as
+  if every request needed it, unless the route declares it. A `Middleware` entry
   describes a handler in a group, never the group, for which `New` panics.
 - Precedence: an explicit `Security(...)` replaces every inferred
   authentication detail, the `401` included. For a `Middleware` entry that sets

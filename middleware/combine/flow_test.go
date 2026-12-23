@@ -35,6 +35,14 @@ func flag(ran *atomic.Bool) fiber.Handler {
 	}
 }
 
+// retry calls c.Next() again when the handlers behind it did not let the request through.
+func retry(c fiber.Ctx) error {
+	if err := c.Next(); err == nil && c.Response().StatusCode() < fiber.StatusBadRequest {
+		return nil
+	}
+	return c.Next()
+}
+
 // c.Next() leads into the group however a handler gets to it. c.Status and c.Type return the context itself, so a
 // wrapper around it that waits for the call would be stepped around, and the rest of an all-of group with it.
 func Test_NextReachedAnotherWay(t *testing.T) {
@@ -120,7 +128,7 @@ func Test_All_IsAStack(t *testing.T) {
 			respond := func(handlers ...any) string {
 				app := fiber.New()
 				app.Get("/", handlers[0], append(handlers[1:], trace("handler", func(c fiber.Ctx) error { return c.SendString(granted) }))...)
-				return dump(t, app)
+				return dump(t, app, fiber.MethodGet)
 			}
 			stack := make([]any, len(tc.handlers))
 			for i, handler := range tc.handlers {
@@ -181,6 +189,9 @@ func Test_Any_EndsWithTheRequest(t *testing.T) {
 		status int
 	}{
 		{name: "dropped", err: fiber.ErrTestGotEmptyResponse, method: func(c fiber.Ctx) error { return c.Drop() }},
+		{name: "ended", status: fiber.StatusUnauthorized, body: "ended", method: func(c fiber.Ctx) error {
+			return errors.Join(c.Status(fiber.StatusUnauthorized).SendString("ended"), c.End())
+		}},
 		{name: "hijacked", status: fiber.StatusOK, method: func(c fiber.Ctx) error {
 			c.RequestCtx().Hijack(func(net.Conn) {})
 			return nil
@@ -225,6 +236,66 @@ func Test_Any_EndsWithTheRequest(t *testing.T) {
 	}
 }
 
+// A handler that has the request routed again and then goes on with c.Next() is still in its group, so the handlers after
+// it run as they do on a route.
+func Test_NextAfterRestartRouting(t *testing.T) {
+	t.Parallel()
+	restart := func(c fiber.Ctx, path string) error {
+		old := c.Path()
+		c.Path(path)
+		defer c.Path(old)
+		return c.RestartRouting()
+	}
+	// tryNew serves a newer version of the route, or goes on when there is none.
+	tryNew := func(c fiber.Ctx) error {
+		if err := restart(c, "/new"+c.Path()); !errors.Is(err, fiber.ErrNotFound) {
+			return err
+		}
+		return c.Next()
+	}
+	onlyNew := func(c fiber.Ctx) error { return restart(c, "/new"+c.Path()) }
+	// again has the whole route run a second time, and goes on whatever that came to.
+	again := func(c fiber.Ctx) error {
+		if c.Locals("again") == nil {
+			c.Locals("again", true)
+			if err := restart(c, c.Path()); err != nil {
+				return err
+			}
+		}
+		return c.Next()
+	}
+	for _, tc := range []struct {
+		name     string
+		body     string
+		handlers []any
+		status   int
+	}{
+		{name: "no group", handlers: []any{tryNew, refuse("check")}, status: fiber.StatusUnauthorized, body: "check"},
+		{name: "all", handlers: []any{combine.All(tryNew, refuse("check"))}, status: fiber.StatusUnauthorized, body: "check"},
+		{name: "second of all", handlers: []any{combine.All(pass, tryNew, refuse("check"))}, status: fiber.StatusUnauthorized, body: "check"},
+		{name: "all in any", handlers: []any{combine.Any(refuse("first"), combine.All(tryNew, refuse("check")))}, status: fiber.StatusUnauthorized, body: "check"},
+		{name: "any in all", handlers: []any{combine.All(combine.Any(refuse("first"), tryNew), refuse("check"))}, status: fiber.StatusUnauthorized, body: "check"},
+		{name: "after another handler", handlers: []any{combine.All(retry, onlyNew, refuse("check"))}, status: fiber.StatusNotFound, body: "Not Found"},
+		{name: "after its own route", handlers: []any{combine.All(again, refuse("check"))}, status: fiber.StatusUnauthorized, body: "check"},
+		{name: "all pass", handlers: []any{combine.All(tryNew, pass)}, status: fiber.StatusOK, body: granted},
+		{name: "any passes", handlers: []any{combine.Any(refuse("first"), tryNew)}, status: fiber.StatusOK, body: granted},
+	} {
+		for app, newApp := range map[string]func() *fiber.App{
+			"default context": func() *fiber.App { return fiber.New() },
+			"custom context":  func() *fiber.App { return fiber.NewWithCustomCtx(newCustomCtx) },
+		} {
+			t.Run(tc.name+"/"+app, func(t *testing.T) {
+				t.Parallel()
+				app := newApp()
+				handler := func(c fiber.Ctx) error { return c.SendString(granted) }
+				app.Get("/", tc.handlers[0], append(tc.handlers[1:len(tc.handlers):len(tc.handlers)], handler)...)
+
+				apptest.ExpectBody(t, app, "/", tc.status, tc.body)
+			})
+		}
+	}
+}
+
 // A handler behind the group may route the request again, which runs the group again.
 func Test_RestartRoutingBehindTheGroup(t *testing.T) {
 	t.Parallel()
@@ -239,64 +310,121 @@ func Test_RestartRoutingBehindTheGroup(t *testing.T) {
 	apptest.ExpectBody(t, app, "/", fiber.StatusOK, "other")
 }
 
-// A method that timed out may still call c.Next(), when the request is being answered or long after. It goes on as it
-// would have: the checks after it run before the handler does. No other request that runs a group at that time sees it.
-func Test_TimedOutMethodGoesOn(t *testing.T) {
+// Once a request was given up on, the client has its answer, and its groups let nothing through any more. A method that
+// timed out may still call c.Next(), at the deadline or long after, and one before it may call it again. No other
+// request that runs a group at that time sees either.
+func Test_NextAfterTheDeadline(t *testing.T) {
 	t.Parallel()
-	type counts struct{ after, handled int32 }
-	const requests = 20
-	for _, tc := range []struct {
-		group func(slow, after fiber.Handler) fiber.Handler
-		name  string
-		want  counts
-	}{
-		{name: "any", want: counts{handled: requests}, group: func(slow, after fiber.Handler) fiber.Handler {
-			return combine.Any(slow, after)
-		}},
-		{name: "all", want: counts{after: requests}, group: func(slow, after fiber.Handler) fiber.Handler {
-			return combine.All(pass, slow, after)
-		}},
-		{name: "any in all", want: counts{after: requests}, group: func(slow, after fiber.Handler) fiber.Handler {
-			return combine.All(combine.Any(refuse("first"), slow, pass), after)
-		}},
-		{name: "all in any", want: counts{after: requests}, group: func(slow, after fiber.Handler) fiber.Handler {
-			return combine.Any(refuse("first"), combine.All(slow, after))
-		}},
+	type handlers struct {
+		limit               func(fiber.Handler) fiber.Handler
+		before, slow, check fiber.Handler
+	}
+	for name, group := range map[string]func(h handlers) fiber.Handler{
+		"any":           func(h handlers) fiber.Handler { return combine.Any(h.limit(h.slow), h.check) },
+		"first of all":  func(h handlers) fiber.Handler { return combine.All(h.limit(h.slow), h.check) },
+		"second of all": func(h handlers) fiber.Handler { return combine.All(h.before, h.limit(h.slow), h.check) },
+		"last of all":   func(h handlers) fiber.Handler { return combine.All(h.before, h.limit(h.slow)) },
+		"any in all": func(h handlers) fiber.Handler {
+			return combine.All(h.before, combine.Any(refuse("first"), h.limit(h.slow), pass), h.check)
+		},
+		"all in any": func(h handlers) fiber.Handler {
+			return combine.Any(refuse("first"), combine.All(h.before, h.limit(h.slow), h.check))
+		},
+		"around any":  func(h handlers) fiber.Handler { return h.limit(combine.Any(h.slow, h.check)) },
+		"around all":  func(h handlers) fiber.Handler { return h.limit(combine.All(h.before, h.slow)) },
+		"around both": func(h handlers) fiber.Handler { return h.limit(combine.Any(combine.All(h.before, h.slow), h.check)) },
+		"in front": func(h handlers) fiber.Handler {
+			return combine.All(h.limit(pass), combine.Any(combine.All(h.before, h.slow), h.check))
+		},
 	} {
-		for _, atDeadline := range []bool{true, false} {
-			t.Run(fmt.Sprintf("%s/at the deadline %t", tc.name, atDeadline), func(t *testing.T) {
-				t.Parallel()
-				var after, handled atomic.Int32
-				answered, done := make(chan struct{}), make(chan struct{}, requests)
-				slow := timeout.New(func(c fiber.Ctx) error {
-					defer func() { done <- struct{}{} }()
-					<-c.Context().Done()
-					if !atDeadline {
-						<-answered
-					}
-					return c.Next()
-				}, timeout.Config{Timeout: time.Millisecond})
-				app := fiber.New()
-				app.Get("/slow", tc.group(slow, func(c fiber.Ctx) error {
-					after.Add(1)
-					return c.SendStatus(fiber.StatusForbidden)
-				}), func(c fiber.Ctx) error {
-					handled.Add(1)
-					return c.SendString(granted)
-				})
-				app.Get("/fast", combine.Any(refuse("first"), combine.All(twice(pass)...)), func(c fiber.Ctx) error { return c.SendString(granted) })
+		for _, method := range []struct {
+			before, slow fiber.Handler
+			name         string
+			refuses      bool
+		}{
+			{name: "passes", before: pass, slow: pass},
+			{name: "refuses", before: retry, slow: refuse("slow"), refuses: true},
+		} {
+			for _, late := range []bool{false, true} {
+				for front, first := range map[string]fiber.Handler{"kept": pass, "abandoned": abandon} {
+					t.Run(fmt.Sprintf("%s/%s/late %t/%s", name, method.name, late, front), func(t *testing.T) {
+						t.Parallel()
+						const requests = 10
+						var checked, handled atomic.Int32
+						answered, done := make(chan struct{}), make(chan struct{}, requests)
+						app := fiber.New()
+						app.Use(first)
+						app.Get("/slow", group(handlers{
+							limit: func(handler fiber.Handler) fiber.Handler {
+								return timeout.New(func(c fiber.Ctx) error {
+									defer func() { done <- struct{}{} }()
+									return handler(c)
+								}, timeout.Config{Timeout: time.Millisecond})
+							},
+							before: method.before,
+							slow: func(c fiber.Ctx) error {
+								<-c.Context().Done()
+								if late {
+									<-answered
+								}
+								return method.slow(c)
+							},
+							check: func(c fiber.Ctx) error {
+								checked.Add(1)
+								return c.SendStatus(fiber.StatusForbidden)
+							},
+						}), func(c fiber.Ctx) error {
+							handled.Add(1)
+							return c.SendString(granted)
+						})
+						app.Get("/fast", combine.Any(refuse("first"), combine.All(twice(pass)...)), func(c fiber.Ctx) error {
+							return c.SendString(granted)
+						})
 
-				for range requests {
-					if resp := apptest.Do(t, app, "/slow"); !atDeadline { // a method that wakes up then may be in time
-						require.Equal(t, fiber.StatusServiceUnavailable, resp.StatusCode)
-					}
+						for range requests {
+							if resp := apptest.Do(t, app, "/slow"); late {
+								require.Equal(t, fiber.StatusServiceUnavailable, resp.StatusCode)
+							}
+						}
+						close(answered)
+						for range requests {
+							apptest.ExpectBody(t, app, "/fast", fiber.StatusOK, granted)
+							apptest.Recv(t, done, 10*time.Second, "a handler that timed out")
+						}
+						if late {
+							require.Zero(t, checked.Load(), "a check ran after the deadline")
+						}
+						if late || method.refuses {
+							require.Zero(t, handled.Load(), "the handler ran after the deadline, or without the method's leave")
+						}
+					})
 				}
+			}
+		}
+	}
+}
+
+// A request may get to a group only after a timeout has answered it. The group then runs none of its handlers.
+func Test_GroupReachedAfterTheDeadline(t *testing.T) {
+	t.Parallel()
+	for name, build := range map[string]func(...fiber.Handler) fiber.Handler{"any": combine.Any, "all": combine.All} {
+		for front, first := range map[string]fiber.Handler{"kept": pass, "abandoned": abandon} {
+			t.Run(name+"/"+front, func(t *testing.T) {
+				t.Parallel()
+				var ran atomic.Bool
+				answered, returned := make(chan struct{}), make(chan error, 1)
+				late := func(c fiber.Ctx) error {
+					<-answered
+					returned <- c.Next()
+					return nil
+				}
+				app := fiber.New()
+				app.Get("/", first, timeout.New(late, timeout.Config{Timeout: time.Millisecond}), build(twice(flag(&ran))...), flag(&ran))
+
+				apptest.Expect(t, app, "/", fiber.StatusServiceUnavailable)
 				close(answered)
-				for range requests {
-					apptest.ExpectBody(t, app, "/fast", fiber.StatusOK, granted)
-					apptest.Recv(t, done, time.Second, "a method that timed out")
-				}
-				require.Equal(t, tc.want, counts{after: after.Load(), handled: handled.Load()})
+				require.ErrorIs(t, apptest.Recv(t, returned, 10*time.Second), fiber.ErrServiceUnavailable)
+				require.False(t, ran.Load())
 			})
 		}
 	}

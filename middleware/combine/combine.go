@@ -24,7 +24,7 @@ import (
 //
 // What a handler that refused the request changed is undone before the next one runs: the response, the Locals, the
 // context, and the settings of ViewBind, Redirect and Bind. Changes to the request itself stay, and so do those inside
-// a value that was stored before the group.
+// a value that was stored before the group and those to the fields a custom Ctx adds.
 //
 // When no handler lets the request through, the client gets the answer of the last one, with the WWW-Authenticate and
 // Proxy-Authenticate challenges of all of them. A handler that broke, which answered with a 5xx or returned an error

@@ -111,13 +111,21 @@ A `SuccessHandler` of your own has to call `c.Next()`, or the request counts as 
 
 Before `Any` runs the next handler, it undoes what the one that refused the request changed: the response, the `Locals`, the context set with `c.SetContext()`, and the settings of `c.ViewBind()`, `c.Redirect()` and `c.Bind()`. The handlers behind the group therefore find no claims of a JWT that `isAdmin` turned down.
 
-Changes to the request itself stay, and so do changes inside a value that was stored before the group, such as the data of a session. A handler that sets a request header an upstream server trusts, such as the name of the user, therefore belongs behind the group.
+Some changes stay:
 
-Register middleware that several handlers need, such as [Session](./session.md), in front of the group, or inside `All` with the handler that needs it.
+- Those to the request itself. A handler that sets a request header an upstream server trusts, such as the name of the user, therefore belongs behind the group.
+- Those inside a value that was stored before the group, such as the data of a session.
+- What a [custom context](../api/app.md#newwithcustomctx) keeps in fields of its own, or stores in a `Locals` method of its own. If a handler that refused the request set the user there, the next one finds that user. Keep what your handlers learn about the client in Fiber's `Locals` instead.
+
+A body stream that was set in front of the group cannot be put back, so a refusal leaves the response without a body.
+
+Register middleware that several handlers need, such as [Session](./session.md), in front of the group, or inside `All` with the handler that needs it. List that `All` after an API key: Session stores a new session for a client without one, even when the login check behind it refuses the request.
 
 ### When a group ends early
 
 Once a handler lets the request through, no other is tried, even if a handler behind the group returns an error. Nor is one tried after a handler that ran into the deadline of [`timeout.New`](./timeout.md), closed or took over the connection, or called `c.RestartRouting()`.
+
+A handler can still be running after its deadline. The client already has its answer then, so `c.Next()` no longer goes on in any handler of the group: it returns `fiber.ErrServiceUnavailable`, and so does a group the request gets to after the deadline. The same is true of `c.Next()` once a handler of the group called `c.Abandon()`.
 
 ## API documentation
 

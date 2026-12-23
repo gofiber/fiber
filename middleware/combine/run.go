@@ -10,8 +10,10 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
+	"github.com/gofiber/fiber/v3/internal/filestream"
 	"github.com/gofiber/fiber/v3/internal/nexthook"
 	"github.com/gofiber/fiber/v3/internal/unsent"
+	"github.com/gofiber/fiber/v3/internal/wiretarget"
 )
 
 // run is a group that runs its handlers for a request, which makes it what their c.Next() runs.
@@ -20,41 +22,51 @@ type run struct {
 	ctx      nexthook.Ctx  // where c holds its hook
 	outer    nexthook.Hook // the group this one is a handler of, nil for none
 	handlers []fiber.Handler
+	abandons uint32 // of the context, before the first handler
 }
 
-// enter installs self, the group r belongs to, on c.
-func (r *run) enter(self nexthook.Hook, c fiber.Ctx, handlers []fiber.Handler) {
+// enter installs self, the group r belongs to, on c. It reports false, and does not, when a timeout answered the
+// request before it got to the group.
+func (r *run) enter(self nexthook.Hook, c fiber.Ctx, handlers []fiber.Handler) bool {
 	r.c, r.ctx, r.handlers = c, nexthook.Of(c), handlers
+	// In this order: a timeout whose answer timedOut does not see yet moves the count from here on.
+	r.abandons = r.ctx.Abandons()
+	if c.IsAbandoned() && timedOut(c) {
+		return false
+	}
 	r.outer = r.ctx.Hook()
 	r.ctx.SetHook(self)
+	return true
 }
+
+// givenUp reports whether the context was abandoned while the group ran, as timeout.New abandons that of a handler it
+// no longer waits for. That handler still runs on the context, so the one that returns has to leave the group alone.
+//
+// It does not count when the context was abandoned in front of the group: whoever did went on with the request.
+func (r *run) givenUp() bool {
+	return r.ctx.Abandons() != r.abandons
+}
+
+// errGivenUp is what a group returns, and c.Next() in it, once the request was given up on. The client has its answer,
+// and c.Next() cannot tell whether it is called by the handler that still runs, or by one before it that would go past
+// that one.
+var errGivenUp = fiber.ErrServiceUnavailable
 
 // proceed runs what comes after the group: the next handler of the chain, or what c.Next() runs in the outer group.
 func (r *run) proceed(self nexthook.Hook) error {
 	r.ctx.SetHook(r.outer)
-	defer r.swap(r.outer, self)
+	defer r.install(self)
 	return r.c.Next()
 }
 
-// leave puts the outer group back in the place of self, the group r belongs to. It reports whether r can be used for
-// another request.
-func (r *run) leave(self nexthook.Hook) bool {
-	return r.swap(self, r.outer)
-}
-
-// swap installs next in the place of hook, and does nothing when a handler had the request routed again with
-// c.RestartRouting(), which answered it and took every group off.
-//
-// It reports false, and does nothing either, for a context that was given up on, as timeout.New does with that of a
-// handler it no longer waits for. That handler still runs on the context and may yet call c.Next(), which has to find
-// the group as it was: the group taken off, the call would go past the handlers it has not run.
-func (r *run) swap(hook, next nexthook.Hook) bool {
-	if r.c.IsAbandoned() {
+// install puts hook, that of a group or nil for none, on the context. It reports false, and does nothing, once the
+// request was given up on: the handler that still runs may yet call c.Next(), which has to find the group. With the
+// group taken off, the call would go past it.
+func (r *run) install(hook nexthook.Hook) bool {
+	if r.givenUp() {
 		return false
 	}
-	if r.ctx.Hook() == hook {
-		r.ctx.SetHook(next)
-	}
+	r.ctx.SetHook(hook)
 	return true
 }
 
@@ -71,13 +83,18 @@ func serveAll(c fiber.Ctx, handlers []fiber.Handler) error {
 	if !ok {
 		r = new(allRun)
 	}
-	r.enter(r, c, handlers)
+	if !r.enter(r, c, handlers) {
+		return errGivenUp
+	}
 	defer r.end()
 	return handlers[0](c)
 }
 
 // Next runs the handler after the one that calls c.Next(), and what comes after the group once the last one does.
 func (r *allRun) Next() error {
+	if r.givenUp() {
+		return errGivenUp
+	}
 	if r.index == len(r.handlers)-1 {
 		return r.proceed(r)
 	}
@@ -88,13 +105,14 @@ func (r *allRun) Next() error {
 
 // back returns to the handler before, which may call c.Next() again.
 func (r *allRun) back() {
-	if !r.c.IsAbandoned() { // see swap
+	if !r.givenUp() {
 		r.index--
 	}
 }
 
+// end puts the outer group back, and r where another request finds it.
 func (r *allRun) end() {
-	if r.leave(r) {
+	if r.install(r.outer) {
 		*r = allRun{}
 		allRuns.Put(r)
 	}
@@ -106,6 +124,7 @@ type anyRun struct {
 	before     snapshot                // the request as it was before the first handler
 	failure    *failure                // the answer of the last handler that failed, nil for none
 	challenges fasthttp.ResponseHeader // of the handlers that refused the request
+	restarts   int                     // of the context, before the first handler
 	passed     bool                    // a handler let the request through
 }
 
@@ -116,10 +135,17 @@ func serveAny(c fiber.Ctx, handlers []fiber.Handler) error {
 	if !ok {
 		r = new(anyRun)
 	}
-	r.enter(r, c, handlers)
+	if !r.enter(r, c, handlers) {
+		return errGivenUp
+	}
 	defer r.end()
 
-	r.before.take(c.RequestCtx(), r.ctx)
+	r.before.take(c, r.ctx)
+	if c.RequestCtx().Response.IsBodyStream() {
+		// fasthttp has no way to set the stream aside, so a refusal leaves the next handler a response without content.
+		filestream.DropBodyFields(&r.before.resp.Header)
+	}
+	r.restarts = r.ctx.Restarts()
 	last := len(handlers) - 1
 	for _, handler := range handlers[:last] {
 		err := handler(c)
@@ -138,12 +164,26 @@ func serveAny(c fiber.Ctx, handlers []fiber.Handler) error {
 // settled reports whether what the handler that returned did to the request is final: it let the request through, or
 // it did not, but the request is dealt with, so that no other handler may.
 func (r *anyRun) settled() bool {
-	if r.c.IsAbandoned() || r.passed || r.ctx.Hook() != r { // in this order, and for these reasons, see swap
+	// Whether the request was given up on goes first, since a handler may still write the rest then. One that had the
+	// request routed again answers with what that came to.
+	if r.givenUp() || r.passed || r.ctx.Restarts() != r.restarts {
 		return true
 	}
-	// The connection is closed or taken over, or fasthttp sends the answer it was given in place of the response.
+	// The connection is closed or taken over, or a timeout answers.
 	fctx := r.c.RequestCtx()
-	return unsent.Is(fctx) || fctx.LastTimeoutErrorResponse() != nil
+	return unsent.Is(fctx) || unsent.Ended(fctx) || timedOut(r.c)
+}
+
+// timedOut reports whether fasthttp was given an answer to send in place of the response, as after a timeout.
+func timedOut(c fiber.Ctx) bool {
+	// A timeout.New in front answers from another goroutine and holds this mutex while it does, as it may now.
+	if mu, ok := c.Locals(wiretarget.TimeoutAnswerKey).(*sync.Mutex); ok {
+		if !mu.TryLock() {
+			return true
+		}
+		defer mu.Unlock()
+	}
+	return c.RequestCtx().LastTimeoutErrorResponse() != nil
 }
 
 // undo takes what the handler that refused the request with err changed off the request, for the next one to find it
@@ -152,9 +192,9 @@ func (r *anyRun) undo(err error) {
 	fctx := r.c.RequestCtx()
 	r.challenge(&fctx.Response.Header)
 	if failed(&fctx.Response, err) {
-		r.failure = newFailure(err, fctx, r.ctx, &r.before)
+		r.failure = newFailure(err, r.c, r.ctx, &r.before)
 	}
-	r.before.restore(fctx, r.ctx)
+	r.before.restore(r.c, r.ctx)
 }
 
 // answer returns the error to answer a request with that every handler refused, the last one with err. The response is
@@ -165,7 +205,7 @@ func (r *anyRun) answer(err error) error {
 	h := &fctx.Response.Header
 	r.challenge(h)
 	if r.failure != nil && !failed(&fctx.Response, err) {
-		r.failure.restore(fctx, r.ctx)
+		r.failure.restore(r.c, r.ctx)
 		err = r.failure.err
 	}
 	canonical := fieldname.Canonical(h)
@@ -210,12 +250,16 @@ func failed(resp *fasthttp.Response, err error) bool {
 
 // Next lets the request through.
 func (r *anyRun) Next() error {
+	if r.givenUp() {
+		return errGivenUp
+	}
 	r.passed = true
 	return r.proceed(r)
 }
 
+// end puts the outer group back, and r where another request finds it.
 func (r *anyRun) end() {
-	if r.leave(r) {
+	if r.install(r.outer) {
 		r.run, r.failure, r.passed = run{}, nil, false
 		r.before.drop()
 		r.challenges.Reset()

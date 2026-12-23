@@ -78,6 +78,8 @@ type DefaultCtx struct {
 	indexHandler           int                          // Index of the current handler
 	firstMatchIndex        int                          // Pre-resolved endpoint index from the SkipUnmatchedRoutes lookahead; -1 when unused
 	methodInt              int                          // HTTP method INT equivalent
+	restarts               int                          // Counts the calls of RestartRouting; never reset, only what is added to it says something
+	abandons               atomic.Uint32                // Counts the calls of Abandon likewise
 	isAbandoned            atomic.Bool                  // If true, ctx won't be pooled until ForceRelease is called
 	isMatched              bool                         // Non use route matched
 	shouldSkipNonUseRoutes bool                         // Skip non-use routes while iterating middleware
@@ -404,7 +406,10 @@ func (c *DefaultCtx) RestartRouting() error {
 	if c.methodInt == -1 {
 		return ErrNotImplemented
 	}
-	c.hooked().SetHook(nil)
+	if hook := c.hooked().Hook(); hook != nil {
+		defer c.hooked().resume(hook, c.abandons.Load())
+	}
+	c.restarts++
 	c.indexRoute = -1
 	// Path may have changed; invalidate the lookahead index
 	c.firstMatchIndex = -1
@@ -1022,6 +1027,7 @@ type reclaimLatch struct {
 // finished and the request handler has released the context.
 func (c *DefaultCtx) Abandon() {
 	c.isAbandoned.Store(true)
+	c.abandons.Add(1) // last, so that whoever sees the count move finds the ctx abandoned
 }
 
 // IsAbandoned returns true if Abandon() was called on this context.

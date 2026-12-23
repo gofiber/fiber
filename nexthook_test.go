@@ -116,24 +116,61 @@ func Test_NextHook_KeepsTheHandlerPosition(t *testing.T) {
 }
 
 // Routing starts over from the first route, so a hook of the handler that restarted it must not cut the new run short.
-func Test_NextHook_RestartRoutingRemovesIt(t *testing.T) {
+// It is there again for that handler to go on with, whether or not a route served the request.
+func Test_NextHook_RestartRoutingSuspendsIt(t *testing.T) {
+	t.Parallel()
+	for path, want := range map[string]error{"/served": nil, "/unknown": ErrNotFound} {
+		t.Run(path, func(t *testing.T) {
+			t.Parallel()
+			forEachHookCtx(t, func(t *testing.T, app *App, wrap func(Ctx) Ctx) {
+				t.Helper()
+				hook, ran := &countingHook{}, 0
+				app.Get("/", func(c Ctx) error {
+					c = wrap(c)
+					ctx := nexthook.Of(c)
+					ctx.SetHook(hook)
+					c.Abandon() // before the restart, so it is still this handler that goes on
+					c.Path(path)
+					require.ErrorIs(t, c.RestartRouting(), want)
+					require.Zero(t, hook.calls)
+					require.Same(t, hook, ctx.Hook())
+					require.NoError(t, c.Next())
+					ctx.SetHook(nil)
+					return nil
+				}, func(Ctx) error { return ErrTeapot })
+				suspended := func(c Ctx) error {
+					ran++
+					require.Nil(t, nexthook.Of(wrap(c)).Hook())
+					return c.Next()
+				}
+				app.Get("/served", suspended, suspended, func(c Ctx) error { return c.SendString("served") })
+
+				apptest.Expect(t, app, "/", StatusOK)
+				require.Equal(t, 1, hook.calls)
+				require.Equal(t, want == nil, ran == 2)
+			})
+		})
+	}
+}
+
+// A handler of the route that was found may still run on a context that was given up on, so the hook stays off then.
+func Test_NextHook_RestartRoutingGivenUpOn(t *testing.T) {
 	t.Parallel()
 	forEachHookCtx(t, func(t *testing.T, app *App, wrap func(Ctx) Ctx) {
 		t.Helper()
-		hook := &countingHook{}
-		app.Use(func(c Ctx) error { return c.Next() })
-		app.Get("/old", func(c Ctx) error {
-			c = wrap(c)
-			nexthook.Of(c).SetHook(hook)
-			c.Path("/new")
+		app.Get("/", func(c Ctx) error {
+			nexthook.Of(wrap(c)).SetHook(&countingHook{})
+			c.Path("/slow")
 			err := c.RestartRouting()
-			require.Nil(t, nexthook.Of(c).Hook())
+			require.Nil(t, nexthook.Of(wrap(c)).Hook())
 			return err
 		})
-		app.Get("/new", func(c Ctx) error { return c.SendString("new") })
+		app.Get("/slow", func(c Ctx) error {
+			c.Abandon()
+			return nil
+		})
 
-		apptest.ExpectBody(t, app, "/old", StatusOK, "new")
-		require.Zero(t, hook.calls)
+		apptest.Expect(t, app, "/", StatusOK)
 	})
 }
 

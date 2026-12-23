@@ -33,6 +33,20 @@ func Test_Is(t *testing.T) {
 	}
 }
 
+func Test_Ended(t *testing.T) {
+	t.Parallel()
+	ctx := &fasthttp.RequestCtx{}
+	require.False(t, Ended(ctx))
+	Mark(ctx)
+	require.False(t, Ended(ctx), "closed without a response")
+
+	ctx = &fasthttp.RequestCtx{}
+	MarkEnded(ctx)
+	require.True(t, Ended(ctx))
+	require.False(t, Is(ctx), "the response was sent")
+	require.False(t, NoFinal(ctx, fasthttp.StatusOK), "the response was sent")
+}
+
 func Test_NoFinal(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
