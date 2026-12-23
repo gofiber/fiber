@@ -483,6 +483,56 @@ func Test_Utils_GetOffer_QualityZeroRejection(t *testing.T) {
 	require.Equal(t, "text/plain", getOffer([]byte("text/*;q=0.8, text/plain;q=0.3"), acceptsOfferType, "", "text/plain"))
 }
 
+func Test_Utils_GetOffer_DoesNotMutateHeader(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name   string
+		header string
+		want   string
+		offers []string
+	}{
+		{
+			name:   "uppercase media param",
+			header: "application/json; VERSION=1",
+			offers: []string{"application/json;version=1", "text/plain"},
+			want:   "application/json;version=1",
+		},
+		{
+			name:   "mixed case repeated param",
+			header: "text/plain; A=1; B=1; b=2",
+			offers: []string{"text/plain;a=1;b=2", "text/plain;a=1;b=1"},
+			want:   "text/plain;a=1;b=2",
+		},
+		{
+			name:   "uppercase param with quality",
+			header: `text/html; CHARSET="UTF-8"; Q=0.8, application/json; Profile="v1"; q=0.9`,
+			offers: []string{"text/html;charset=utf-8", "application/json;profile=v1"},
+			want:   "application/json;profile=v1",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			raw := []byte(tc.header)
+			require.Equal(t, tc.want, getOffer(raw, acceptsOfferType, tc.offers...))
+			require.Equal(t, tc.header, string(raw))
+		})
+	}
+
+	t.Run("request header unchanged after Accepts", func(t *testing.T) {
+		t.Parallel()
+		const wantHeader = "application/json; CHARSET=UTF-8; VERSION=1"
+		c := apptest.Ctx(t, New())
+		c.Request().Header.Set(HeaderAccept, wantHeader)
+
+		before := c.Get(HeaderAccept)
+		require.Equal(t, "application/json;charset=utf-8;version=1", c.Accepts("application/json;charset=utf-8;version=1"))
+		require.Equal(t, wantHeader, before)
+		require.Equal(t, wantHeader, c.Get(HeaderAccept))
+	})
+}
+
 func Benchmark_Utils_GetOffer(b *testing.B) {
 	testCases := []struct {
 		description string

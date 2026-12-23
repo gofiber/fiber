@@ -250,12 +250,15 @@ func configDefault(config ...Config) Config {
 	if cfg.Methods == nil {
 		cfg.Methods = ConfigDefault.Methods
 	} else {
-		// Normalize method names to uppercase (HTTP methods are case-sensitive
-		// and c.Method() returns uppercase, e.g. "GET" not "get").
+		// Match a method as the router registers it: as written when RequestMethods
+		// lists it (a custom "Purge"), otherwise in uppercase ("get" is GET).
 		// Copy first to avoid mutating the caller's slice.
-		normalized := make([]string, len(cfg.Methods))
-		for i, m := range cfg.Methods {
-			normalized[i] = utilsstrings.ToUpper(m)
+		normalized := make([]string, 0, 2*len(cfg.Methods))
+		for _, m := range cfg.Methods {
+			normalized = append(normalized, m)
+			if upper := utilsstrings.ToUpper(m); upper != m {
+				normalized = append(normalized, upper)
+			}
 		}
 		cfg.Methods = normalized
 	}

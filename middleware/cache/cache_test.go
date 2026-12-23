@@ -1109,6 +1109,19 @@ func Test_Cache_CustomMethods(t *testing.T) {
 	}
 }
 
+func Test_Cache_MixedCaseCustomMethod(t *testing.T) {
+	t.Parallel()
+	app := fiber.New(fiber.Config{RequestMethods: append(append([]string{}, fiber.DefaultMethods...), "Purge")})
+	app.Use(New(Config{Methods: []string{"Purge"}}))
+	calls := new(atomic.Int32)
+	app.All("/", func(c fiber.Ctx) error {
+		return c.SendString(strconv.Itoa(int(calls.Add(1))))
+	})
+
+	cacheTestAExpectBody(t, app, apptest.Req("Purge", "/"), cacheMiss, "1")
+	cacheTestAExpectBody(t, app, apptest.Req("Purge", "/"), cacheHit, "1")
+}
+
 func Test_Cache_QueryMethod(t *testing.T) {
 	t.Parallel()
 	queryOnly := Config{Methods: []string{fiber.MethodQuery}}

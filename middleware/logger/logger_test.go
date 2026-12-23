@@ -721,6 +721,20 @@ func Test_Logger_WithLatency(t *testing.T) {
 	}
 }
 
+func Test_Logger_ReqHeaders_Order(t *testing.T) {
+	t.Parallel()
+	app, buf := loggerTestApp(t, &Config{Format: "${reqHeaders}\n"})
+
+	// A map is read in a new order every time, so one request could pass by chance.
+	for range 20 {
+		buf.Reset()
+		req := apptest.Req(fiber.MethodGet, "/", apptest.WithHeader("X-C", "1"), apptest.WithHeader("X-A", "1"),
+			apptest.WithHeader("X-D", "1"), apptest.WithHeader("X-B", "1"))
+		apptest.Expect(t, app, req, fiber.StatusNotFound)
+		require.Equal(t, "Host=example.com&X-A=1&X-B=1&X-C=1&X-D=1\n", buf.String())
+	}
+}
+
 func Test_Logger_ReqHeaders_DeepName(t *testing.T) {
 	t.Parallel()
 	app, buf := loggerTestApp(t, &Config{Format: "${reqHeaders} | ${method} ${path}\n"})

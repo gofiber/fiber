@@ -331,6 +331,8 @@ func Test_BasicAuth_AuthorizationHeader(t *testing.T) {
 	}{
 		{name: "invalid base64", authorization: "Basic notbase64", status: fiber.StatusBadRequest},
 		{name: "missing scheme", authorization: "Bearer token", status: fiber.StatusUnauthorized, challenged: true},
+		{name: "scheme that begins with Basic", authorization: "BasicToken " + creds, status: fiber.StatusUnauthorized, challenged: true},
+		{name: "scheme alone that begins with Basic", authorization: "Basics", status: fiber.StatusUnauthorized, challenged: true},
 		{name: "missing colon", authorization: "Basic " + base64.StdEncoding.EncodeToString([]byte("john")), status: fiber.StatusBadRequest},
 		{name: "empty", authorization: "", status: fiber.StatusUnauthorized},
 		{name: "blank", authorization: "   ", status: fiber.StatusUnauthorized},

@@ -25,7 +25,6 @@ import (
 	"unsafe"
 
 	"github.com/gofiber/utils/v2"
-	utilsbytes "github.com/gofiber/utils/v2/bytes"
 	utilsstrings "github.com/gofiber/utils/v2/strings"
 	"github.com/gofiber/utils/v2/swar"
 
@@ -722,7 +721,9 @@ func getOffer(header []byte, isAccepted func(spec, offer string, specParams head
 						}
 						return false
 					}
-					lowerKey := utils.UnsafeString(utilsbytes.UnsafeToLower(key))
+					// Do not fold key in place: header aliases the request buffer.
+					// ToLower returns its input unchanged when already lowercase.
+					lowerKey := utilsstrings.ToLower(utils.UnsafeString(key))
 					val, ok := mediatype.Unescape(value)
 					if !ok {
 						return true
@@ -1105,6 +1106,16 @@ func (*testConn) SetWriteDeadline(_ time.Time) error { return nil }
 
 func toStringImmutable(b []byte) string {
 	return string(b)
+}
+
+// routeMethod returns method as a route is registered under it: as given when
+// RequestMethods lists it, since method tokens are case-sensitive (RFC 9110
+// Section 9.1), and otherwise in upper case, so "get" still names GET.
+func (app *App) routeMethod(method string) string {
+	if app.methodInt(method) != -1 {
+		return method
+	}
+	return utilsstrings.ToUpper(method)
 }
 
 // HTTP methods and their unique INTs
