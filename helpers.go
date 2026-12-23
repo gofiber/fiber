@@ -25,7 +25,6 @@ import (
 	"unsafe"
 
 	"github.com/gofiber/utils/v2"
-	utilsbytes "github.com/gofiber/utils/v2/bytes"
 	utilsstrings "github.com/gofiber/utils/v2/strings"
 	"github.com/gofiber/utils/v2/swar"
 
@@ -722,7 +721,9 @@ func getOffer(header []byte, isAccepted func(spec, offer string, specParams head
 						}
 						return false
 					}
-					lowerKey := utils.UnsafeString(utilsbytes.UnsafeToLower(key))
+					// Do not fold key in place: header aliases the request buffer.
+					// ToLower returns its input unchanged when already lowercase.
+					lowerKey := utilsstrings.ToLower(utils.UnsafeString(key))
 					val, ok := mediatype.Unescape(value)
 					if !ok {
 						return true
