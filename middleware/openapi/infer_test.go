@@ -668,6 +668,18 @@ func Test_middlewareOn_Domain(t *testing.T) {
 	require.Equal(t, chain, middlewareOn([]coveringMiddleware{{prefix: "/", chain: chain}}, &route, policy))
 }
 
+// Each way is there once, or the ones of a route behind several groups would multiply with every group.
+func Test_middlewareChain_ways(t *testing.T) {
+	t.Parallel()
+	var key, password middlewareSet
+	key.add(kindKeyAuth)
+	password.add(kindBasicAuth)
+	either := []middlewareChain{{set: key, always: key}, {set: password, always: password}, {set: key, always: key}}
+	chain := middlewareChain{groups: [][]middlewareChain{either, either, either}}
+
+	require.Equal(t, []middlewareSet{key, key | password, password}, chain.ways(key|password))
+}
+
 func Test_securitySchemes_Declarations(t *testing.T) {
 	t.Parallel()
 	var nilSchemes *securitySchemes

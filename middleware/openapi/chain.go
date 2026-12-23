@@ -176,22 +176,30 @@ func (c *middlewareChain) ways(auth middlewareSet) []middlewareSet {
 		for i := range group {
 			for _, way := range group[i].ways(auth) {
 				if way != 0 {
-					through = append(through, way)
+					through = appendWay(through, way)
 				}
 			}
 		}
 		if len(through) == 0 {
 			continue
 		}
-		both := make([]middlewareSet, 0, len(ways)*len(through))
+		var both []middlewareSet
 		for _, way := range ways {
 			for _, next := range through {
-				both = append(both, way|next)
+				both = appendWay(both, way|next)
 			}
 		}
 		ways = both
 	}
 	return ways
+}
+
+// appendWay appends way unless it is among ways. With duplicates, each group of a route would multiply them.
+func appendWay(ways []middlewareSet, way middlewareSet) []middlewareSet {
+	if slices.Contains(ways, way) {
+		return ways
+	}
+	return append(ways, way)
 }
 
 // handlerMiddleware reports the recognized middleware among handlers: Fiber's own by the file they were compiled
