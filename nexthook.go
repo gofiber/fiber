@@ -12,7 +12,7 @@ import (
 // one a single comparison.
 //
 // A route that RestartRouting finds sets the index to its first handler, which suspends the hook until RestartRouting
-// returns (see resume). When there is no such route, the index and the hook stay as they are.
+// returns (see Resume). When there is no such route, the index and the hook stay as they are.
 const hookInstalled = 1 << 30
 
 // middleware/combine runs its handlers inside the chain and has to be what their c.Next() runs. Only package fiber can
@@ -56,13 +56,14 @@ func (c *hookedCtx) SetHook(hook nexthook.Hook) {
 	}
 }
 
-// resume installs hook again for the handler that called RestartRouting, which may go on with Next. abandons is the
-// count from before the restart. If the context was abandoned since, it is left alone: a handler of the route that was
-// found may still run on it.
-func (c *hookedCtx) resume(hook nexthook.Hook, abandons uint32) {
-	if c.abandons.Load() == abandons {
-		c.SetHook(hook)
+// Resume implements nexthook.Ctx.
+func (c *hookedCtx) Resume(hook nexthook.Hook, abandons uint32) bool {
+	if c.abandons.Load() != abandons {
+		c.stopped.Store(true)
+		return false
 	}
+	c.SetHook(hook)
+	return true
 }
 
 // Restarts implements nexthook.Ctx.

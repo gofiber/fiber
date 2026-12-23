@@ -81,6 +81,7 @@ type DefaultCtx struct {
 	restarts               int                          // Counts the calls of RestartRouting; never reset, only what is added to it says something
 	abandons               atomic.Uint32                // Counts the calls of Abandon likewise
 	isAbandoned            atomic.Bool                  // If true, ctx won't be pooled until ForceRelease is called
+	stopped                atomic.Bool                  // If true, Next goes no further; set by hookedCtx.Resume only
 	isMatched              bool                         // Non use route matched
 	shouldSkipNonUseRoutes bool                         // Skip non-use routes while iterating middleware
 	isUserContextSet       bool                         // User context was stored in fasthttp user values
@@ -370,6 +371,9 @@ func (c *DefaultCtx) ClientHelloInfo() *tls.ClientHelloInfo {
 
 // Next executes the next method in the stack that matches the current route.
 func (c *DefaultCtx) Next() error {
+	if c.stopped.Load() {
+		return ErrServiceUnavailable
+	}
 	// Increment handler index
 	c.indexHandler++
 
@@ -407,7 +411,7 @@ func (c *DefaultCtx) RestartRouting() error {
 		return ErrNotImplemented
 	}
 	if hook := c.hooked().Hook(); hook != nil {
-		defer c.hooked().resume(hook, c.abandons.Load())
+		defer c.hooked().Resume(hook, c.abandons.Load())
 	}
 	c.restarts++
 	c.indexRoute = -1
@@ -1000,7 +1004,11 @@ func (c *DefaultCtx) release() {
 		c.reclaim.Store(nil)
 	}
 	c.handlerCtx = nil
-	c.nextHook = nil // still there when the ctx was abandoned with a hook installed
+	// Both are left as they are on a ctx that was abandoned while a hook was installed.
+	c.nextHook = nil
+	if c.stopped.Load() {
+		c.stopped.Store(false)
+	}
 }
 
 // reclaimLatch coordinates the safe, automatic reclamation of an abandoned

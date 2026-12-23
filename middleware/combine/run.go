@@ -55,19 +55,8 @@ var errGivenUp = fiber.ErrServiceUnavailable
 // proceed runs what comes after the group: the next handler of the chain, or what c.Next() runs in the outer group.
 func (r *run) proceed(self nexthook.Hook) error {
 	r.ctx.SetHook(r.outer)
-	defer r.install(self)
+	defer r.ctx.Resume(self, r.abandons)
 	return r.c.Next()
-}
-
-// install puts hook, that of a group or nil for none, on the context. It reports false, and does nothing, once the
-// request was given up on: the handler that still runs may yet call c.Next(), which has to find the group. With the
-// group taken off, the call would go past it.
-func (r *run) install(hook nexthook.Hook) bool {
-	if r.givenUp() {
-		return false
-	}
-	r.ctx.SetHook(hook)
-	return true
 }
 
 // allRun is a run of All.
@@ -105,14 +94,14 @@ func (r *allRun) Next() error {
 
 // back returns to the handler before, which may call c.Next() again.
 func (r *allRun) back() {
-	if !r.givenUp() {
+	if r.ctx.Resume(r, r.abandons) {
 		r.index--
 	}
 }
 
-// end puts the outer group back, and r where another request finds it.
+// end puts the outer group back, and r where another request finds it. A handler that still runs keeps both.
 func (r *allRun) end() {
-	if r.install(r.outer) {
+	if r.ctx.Resume(r.outer, r.abandons) {
 		*r = allRun{}
 		allRuns.Put(r)
 	}
@@ -259,9 +248,9 @@ func (r *anyRun) Next() error {
 	return r.proceed(r)
 }
 
-// end puts the outer group back, and r where another request finds it.
+// end puts the outer group back, and r where another request finds it. A handler that still runs keeps both.
 func (r *anyRun) end() {
-	if r.install(r.outer) {
+	if r.ctx.Resume(r.outer, r.abandons) {
 		r.run, r.failure, r.passed = run{}, nil, false
 		r.before.drop()
 		r.challenges.Reset()

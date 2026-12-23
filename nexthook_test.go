@@ -153,22 +153,25 @@ func Test_NextHook_RestartRoutingSuspendsIt(t *testing.T) {
 	}
 }
 
-// A handler of the route that was found may still run on a context that was given up on, so the hook stays off then.
+// A handler of the route that was found may still run on a context that was given up on, so the hook stays off then. The
+// chain is wherever that handler got to, so c.Next() does not go on from there either.
 func Test_NextHook_RestartRoutingGivenUpOn(t *testing.T) {
 	t.Parallel()
 	forEachHookCtx(t, func(t *testing.T, app *App, wrap func(Ctx) Ctx) {
 		t.Helper()
+		hook := &countingHook{}
 		app.Get("/", func(c Ctx) error {
-			nexthook.Of(wrap(c)).SetHook(&countingHook{})
+			nexthook.Of(wrap(c)).SetHook(hook)
 			c.Path("/slow")
-			err := c.RestartRouting()
-			require.Nil(t, nexthook.Of(wrap(c)).Hook())
-			return err
+			require.NoError(t, c.RestartRouting())
+			require.ErrorIs(t, wrap(c).Next(), ErrServiceUnavailable)
+			require.Zero(t, hook.calls)
+			return nil
 		})
 		app.Get("/slow", func(c Ctx) error {
 			c.Abandon()
 			return nil
-		})
+		}, func(Ctx) error { return ErrTeapot })
 
 		apptest.Expect(t, app, "/", StatusOK)
 	})
@@ -180,10 +183,16 @@ func Test_NextHook_ReleaseRemovesIt(t *testing.T) {
 	app := New()
 	c, ok := app.AcquireCtx(&fasthttp.RequestCtx{}).(*DefaultCtx)
 	require.True(t, ok)
-	nexthook.Of(c).SetHook(&countingHook{})
+	ctx := nexthook.Of(c)
+	ctx.SetHook(&countingHook{})
+	before := ctx.Abandons()
+	c.Abandon()
+	require.False(t, ctx.Resume(nil, before))
+	require.ErrorIs(t, c.Next(), ErrServiceUnavailable)
 
 	c.release()
 	require.Nil(t, c.nextHook)
+	require.False(t, c.stopped.Load())
 	c.Reset(&fasthttp.RequestCtx{})
 	require.Zero(t, c.indexHandler)
 	app.ReleaseCtx(c)

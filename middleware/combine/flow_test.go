@@ -430,6 +430,109 @@ func Test_GroupReachedAfterTheDeadline(t *testing.T) {
 	}
 }
 
+// A request may be given up on behind the group, or on another route that a handler of the group had it routed to. The
+// handler that ran into the deadline can still be running then, and the chain is wherever it got to, past checks that
+// did not run. So a c.Next() in the group does not go on from there.
+func Test_NextAfterGivingUp(t *testing.T) {
+	t.Parallel()
+	limit := func(handler fiber.Handler) fiber.Handler {
+		return timeout.New(handler, timeout.Config{Timeout: time.Millisecond})
+	}
+	// tryNew has the request routed to the new version, and goes on with the old one when that refuses it.
+	tryNew := func(c fiber.Ctx) error {
+		c.Path("/new")
+		if err := c.RestartRouting(); err == nil {
+			return nil
+		}
+		c.Path("/old")
+		return c.Next()
+	}
+	for _, tc := range []struct {
+		group  func(after fiber.Handler) fiber.Handler
+		name   string
+		behind bool // the handler that gives up is behind the group, rather than on the other route
+	}{
+		{name: "other route, all", group: func(after fiber.Handler) fiber.Handler { return combine.All(tryNew, after) }},
+		{name: "other route, any", group: func(fiber.Handler) fiber.Handler { return combine.Any(refuse("first"), tryNew) }},
+		{name: "other route, nested", group: func(after fiber.Handler) fiber.Handler {
+			return combine.Any(refuse("first"), combine.All(pass, tryNew, after))
+		}},
+		{name: "behind all", behind: true, group: func(fiber.Handler) fiber.Handler { return combine.All(retry, pass) }},
+		{name: "behind any", behind: true, group: func(fiber.Handler) fiber.Handler { return combine.Any(refuse("first"), retry) }},
+		{name: "behind nested", behind: true, group: func(fiber.Handler) fiber.Handler {
+			return combine.All(retry, combine.Any(refuse("first"), pass))
+		}},
+	} {
+		for _, how := range []string{"abandoned", "timed out", "timed out in front"} {
+			t.Run(tc.name+"/"+how, func(t *testing.T) {
+				t.Parallel()
+				var ran atomic.Bool
+				answered, done := make(chan struct{}), make(chan struct{})
+				front := func(c fiber.Ctx) error {
+					defer close(done)
+					return c.Next()
+				}
+				gone := func(fiber.Ctx) error {
+					<-answered
+					return fiber.ErrTeapot
+				}
+				switch how {
+				case "timed out":
+					gone = limit(gone)
+				case "timed out in front":
+					front = limit(front)
+				default:
+					gone = func(c fiber.Ctx) error {
+						c.Abandon()
+						return fiber.ErrTeapot
+					}
+				}
+				old := []any{gone, flag(&ran)}
+				if !tc.behind {
+					old = old[1:]
+				}
+				app := fiber.New()
+				app.Use("/old", front, tc.group(flag(&ran)))
+				app.Get("/new", gone)
+				app.Get("/old", old[0], old[1:]...)
+
+				apptest.Expect(t, app, "/old", fiber.StatusServiceUnavailable)
+				close(answered)
+				apptest.Recv(t, done, 10*time.Second)
+				require.False(t, ran.Load())
+			})
+		}
+	}
+}
+
+// While the handler that ran into the deadline has the request routed again, the group is off the context. That does not
+// let a handler before it into the other route, past its first check.
+func Test_NextDuringALateRestart(t *testing.T) {
+	t.Parallel()
+	var ran atomic.Bool
+	returned, routed, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	app := fiber.New()
+	app.Get("/", combine.All(func(c fiber.Ctx) error {
+		defer close(done)
+		require.ErrorIs(t, c.Next(), fiber.ErrServiceUnavailable)
+		close(returned)
+		apptest.Recv(t, routed, 10*time.Second)
+		return c.Next()
+	}, timeout.New(func(c fiber.Ctx) error {
+		<-returned
+		c.Path("/other")
+		return c.RestartRouting()
+	}, timeout.Config{Timeout: time.Millisecond})))
+	app.Get("/other", func(c fiber.Ctx) error {
+		close(routed)
+		<-done
+		return c.SendStatus(fiber.StatusForbidden)
+	}, flag(&ran))
+
+	apptest.Expect(t, app, "/", fiber.StatusServiceUnavailable)
+	require.False(t, ran.Load())
+}
+
 // The handler of a stream leaves the context to the goroutine that writes it.
 func Test_StreamBehindTheGroup(t *testing.T) {
 	t.Parallel()
