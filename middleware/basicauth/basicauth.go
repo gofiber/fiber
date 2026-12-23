@@ -68,7 +68,13 @@ func New(config ...Config) fiber.Handler {
 		if auth == "" {
 			return cfg.Unauthorized(c)
 		}
-		if len(auth) < len(basicScheme) || !utils.EqualFold(auth[:len(basicScheme)], basicScheme) {
+		// The scheme is the whole token before the first space or tab, so
+		// another scheme that merely begins with "Basic" is not malformed Basic.
+		schemeEnd := utils.IndexAny2(auth, ' ', '\t')
+		if schemeEnd < 0 {
+			schemeEnd = len(auth)
+		}
+		if !utils.EqualFold(auth[:schemeEnd], basicScheme) {
 			return cfg.Unauthorized(c)
 		}
 		rest := auth[len(basicScheme):]
