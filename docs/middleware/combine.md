@@ -46,7 +46,7 @@ The handlers run in order until one lets the request through, and the rest are n
 
 ### API key, or JWT with a role
 
-`combine.All` does what the same handlers do when a route lists them one after the other, so its place is inside `Any`:
+Handlers that a route lists one after the other all have to let the request through already, so the place of `combine.All` is inside `Any`:
 
 ```go
 app.Delete("/orders/:id", combine.Any(apiKey, combine.All(userToken, isAdmin)), deleteOrder)
@@ -98,14 +98,14 @@ Every handler in `Any` has to be enough on its own, as any one of them opens the
 
 :::
 
-A `SuccessHandler` of your own has to call `c.Next()`, or the request counts as refused.
+A `SuccessHandler` of your own has to call `c.Next()`, or the request counts as refused. [Cache](./cache.md) and [Idempotency](./idempotency.md) do not call it when they answer from their storage, so both belong behind the group.
 
 ### When no handler lets it through
 
 `Any` sends the answer of the last handler, so the order decides what the client is told. The example with the office network answers `401`, which makes a browser ask for the password. With the two handlers swapped, it would answer `403`.
 
 - The answer carries the `WWW-Authenticate` challenges of all the handlers, since each of them names credentials that would do ([RFC 9110, Section 11.6.1](https://www.rfc-editor.org/rfc/rfc9110#section-11.6.1)). The same goes for `Proxy-Authenticate`.
-- A handler that broke is not a refusal. If one answered with a `5xx` status, or returned an error that is not a `*fiber.Error`, its answer is sent instead, so an outage of your user database does not look like a wrong password.
+- A handler that broke is not a refusal. If one answered with a `5xx` status, or returned an error that is not a `*fiber.Error`, its answer is sent instead, so an outage of your user database does not look like a wrong password. The body of that answer is left out when it is a stream of unknown length, or of more than 64 KiB.
 
 ### What a refusal leaves behind
 
@@ -119,13 +119,19 @@ Some changes stay:
 
 A body stream that was set in front of the group cannot be put back, so a refusal leaves the response without a body.
 
-Register middleware that several handlers need, such as [Session](./session.md), in front of the group, or inside `All` with the handler that needs it. List that `All` after an API key: Session stores a new session for a client without one, even when the login check behind it refuses the request.
+Register middleware that several handlers need, such as [Session](./session.md), in front of the group, or inside `All` with the handler that needs it. An `All` with Session belongs behind the API key in an `Any` group: Session stores a new session for a client without one, even when the login check behind it refuses the request.
 
 ### When a group ends early
 
 Once a handler lets the request through, no other is tried, even if a handler behind the group returns an error. Nor is one tried after a handler that ran into the deadline of [`timeout.New`](./timeout.md), closed or took over the connection, or called `c.RestartRouting()`.
 
-A handler can still be running after its deadline. The client already has its answer then, so `c.Next()` no longer goes on in any handler of the group: it returns `fiber.ErrServiceUnavailable`, and so does a group the request gets to after the deadline. The same is true of `c.Next()` once a handler of the group called `c.Abandon()`.
+A handler can still be running after its deadline. The client already has its answer then, so the group lets nothing more through: `c.Next()` returns `fiber.ErrServiceUnavailable`. It makes no difference whether the deadline passed in the group, in front of it, behind it, or on another route that a handler had the request routed to.
+
+[`c.Abandon()`](../api/ctx.md#abandon) has the same effect once the request got to the group. A handler of your own that answers a request while another goroutine goes on with it has to call that, as `timeout.New` does.
+
+### Calling `c.Next()` twice
+
+When a handler in `All` calls `c.Next()` again, the handlers after it in the group run again. A handler in front of the group is different: its second call goes past the group, as it goes past any other middleware, whether or not the group refused the request. So a handler that tries again belongs inside `All`, in front of the checks.
 
 ## API documentation
 
