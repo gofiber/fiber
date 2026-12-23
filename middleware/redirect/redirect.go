@@ -38,8 +38,7 @@ type compiledRule struct {
 }
 
 // tokenQuery is a target whose query holds "$N" tokens, which is where a
-// capture of a decoded path is written as the data of a query and not as that
-// of a path.
+// capture is written as the data of a query and not as that of a path.
 type tokenQuery struct {
 	// head is the target up to the "?" of its query, and tail what follows the
 	// query: the fragment, from its "#" on.
@@ -263,8 +262,10 @@ func New(config ...Config) fiber.Handler {
 				continue
 			}
 
+			// In the query of a target a capture stays one value in either mode:
+			// a raw "&", "=" or "+" of the request path is data there too.
 			var location string
-			if unescaped && rule.query != nil {
+			if rule.query != nil {
 				location = rule.query.replace(captures)
 			} else {
 				location = captures.Replace(rule.target)
