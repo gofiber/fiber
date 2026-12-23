@@ -27,6 +27,21 @@ func newCustomCtx(app *fiber.App) fiber.CustomCtx {
 	return &customCtx{DefaultCtx: *fiber.NewDefaultCtx(app)}
 }
 
+// valueCtx is a custom context that cannot be compared.
+type valueCtx struct {
+	*fiber.DefaultCtx
+	_ []string
+}
+
+// apps has a function that returns an app of each kind of context.
+var apps = map[string]func() *fiber.App{
+	"default context": func() *fiber.App { return fiber.New() },
+	"custom context":  func() *fiber.App { return fiber.NewWithCustomCtx(newCustomCtx) },
+	"context value": func() *fiber.App {
+		return fiber.NewWithCustomCtx(func(app *fiber.App) fiber.CustomCtx { return valueCtx{DefaultCtx: fiber.NewDefaultCtx(app)} })
+	},
+}
+
 // flag is a method that records that it ran, and passes.
 func flag(ran *atomic.Bool) fiber.Handler {
 	return func(c fiber.Ctx) error {
@@ -47,10 +62,6 @@ func retry(c fiber.Ctx) error {
 // wrapper around it that waits for the call would be stepped around, and the rest of an all-of group with it.
 func Test_NextReachedAnotherWay(t *testing.T) {
 	t.Parallel()
-	apps := map[string]func() *fiber.App{
-		"default context": func() *fiber.App { return fiber.New() },
-		"custom context":  func() *fiber.App { return fiber.NewWithCustomCtx(newCustomCtx) },
-	}
 	for _, tc := range []struct {
 		pass fiber.Handler
 		name string
@@ -83,19 +94,117 @@ func Test_NextReachedAnotherWay(t *testing.T) {
 	}
 }
 
-// The methods get the app's own context, not a stand-in that fails their type assertions.
-func Test_MethodsGetTheCustomContext(t *testing.T) {
-	t.Parallel()
-	check := func(c fiber.Ctx) error {
-		if _, ok := c.(*customCtx); !ok {
-			return errors.New("not the custom context")
-		}
-		return c.Next()
-	}
-	app := fiber.NewWithCustomCtx(newCustomCtx)
-	app.Get("/", combine.Any(refuse("first"), combine.All(twice(check)...)), check, func(c fiber.Ctx) error { return c.SendString(granted) })
+// trap is a context whose Next only notes the call. A handler can hand it to others to learn whether they pass.
+type trap struct {
+	fiber.Ctx
+	passes int
+}
 
-	apptest.ExpectBody(t, app, "/", fiber.StatusOK, granted)
+func (t *trap) Next() error {
+	t.passes++
+	return nil
+}
+
+// The Next of the context that a group is given is what comes after the group, not after its first handler.
+func Test_ContextWithANextOfItsOwn(t *testing.T) {
+	t.Parallel()
+	chained := func(c fiber.Ctx) error { return c.Status(fiber.StatusOK).Next() }
+	for _, tc := range []struct {
+		group  fiber.Handler
+		name   string
+		body   string
+		passes int
+	}{
+		{name: "all", group: combine.All(pass, refuse("check")), body: "check"},
+		{name: "all, chained", group: combine.All(chained, refuse("check")), body: "check"},
+		{name: "all in any", group: combine.Any(refuse("first"), combine.All(pass, refuse("check"))), body: "check"},
+		{name: "all in all", group: combine.All(combine.All(twice(pass)...), refuse("check")), body: "check"},
+		{name: "any in all", group: combine.All(combine.Any(refuse("first"), pass), refuse("check")), body: "check"},
+		{name: "any refuses", group: combine.Any(refuse("first"), refuse("check")), body: "check"},
+		{name: "all pass", group: combine.All(pass, chained, pass), passes: 1},
+		{name: "any passes", group: combine.Any(refuse("first"), pass, refuse("last")), passes: 1},
+		{name: "nested pass", group: combine.All(combine.Any(refuse("first"), combine.All(pass, chained)), pass), passes: 1},
+		{name: "passes twice", group: combine.All(func(c fiber.Ctx) error { return errors.Join(c.Next(), c.Next()) }, pass), passes: 2},
+	} {
+		for app, newApp := range apps {
+			t.Run(tc.name+"/"+app, func(t *testing.T) {
+				t.Parallel()
+				app := newApp()
+				app.Get("/", func(c fiber.Ctx) error {
+					trapped := &trap{Ctx: c}
+					err := tc.group(trapped)
+					require.Equal(t, tc.passes, trapped.passes)
+					if trapped.passes == 0 {
+						return err
+					}
+					return c.Next()
+				}, func(c fiber.Ctx) error { return c.SendString(granted) })
+
+				if tc.passes == 0 {
+					apptest.ExpectBody(t, app, "/", fiber.StatusUnauthorized, tc.body)
+				} else {
+					apptest.ExpectBody(t, app, "/", fiber.StatusOK, granted)
+				}
+			})
+		}
+	}
+}
+
+// countingCtx is a custom context that counts the calls of its Next.
+type countingCtx struct {
+	fiber.DefaultCtx
+	calls int
+}
+
+func (c *countingCtx) Next() error {
+	c.calls++
+	return c.DefaultCtx.Next()
+}
+
+// The Next of a custom context runs once for every handler that calls it, as on a route without the group.
+func Test_CustomContextWithANextOfItsOwn(t *testing.T) {
+	t.Parallel()
+	for name, group := range map[string]fiber.Handler{
+		"all":        combine.All(twice(pass)...),
+		"any in all": combine.All(pass, combine.Any(refuse("first"), pass)),
+		"all in any": combine.Any(refuse("first"), combine.All(twice(pass)...)),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.NewWithCustomCtx(func(app *fiber.App) fiber.CustomCtx {
+				return &countingCtx{DefaultCtx: *fiber.NewDefaultCtx(app)}
+			})
+			app.Get("/", group, func(c fiber.Ctx) error {
+				counting, ok := c.(*countingCtx)
+				require.True(t, ok)
+				return c.JSON(counting.calls)
+			})
+
+			apptest.ExpectBody(t, app, "/", fiber.StatusOK, "2")
+		})
+	}
+}
+
+// The methods get the app's own context, not a stand-in that fails their type assertions.
+func Test_MethodsGetTheContextOfTheApp(t *testing.T) {
+	t.Parallel()
+	for name, newApp := range apps {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var own fiber.Ctx
+			check := func(c fiber.Ctx) error {
+				require.IsType(t, own, c)
+				return c.Next()
+			}
+			app := newApp()
+			app.Get("/", func(c fiber.Ctx) error {
+				own = c
+				return c.Next()
+			}, combine.Any(refuse("first"), combine.All(twice(check)...)), func(c fiber.Ctx) error { return c.SendString(granted) })
+
+			apptest.ExpectBody(t, app, "/", fiber.StatusOK, granted)
+		})
+	}
 }
 
 // All runs its handlers as a route runs the ones registered on it.
@@ -280,10 +389,7 @@ func Test_NextAfterRestartRouting(t *testing.T) {
 		{name: "all pass", handlers: []any{combine.All(tryNew, pass)}, status: fiber.StatusOK, body: granted},
 		{name: "any passes", handlers: []any{combine.Any(refuse("first"), tryNew)}, status: fiber.StatusOK, body: granted},
 	} {
-		for app, newApp := range map[string]func() *fiber.App{
-			"default context": func() *fiber.App { return fiber.New() },
-			"custom context":  func() *fiber.App { return fiber.NewWithCustomCtx(newCustomCtx) },
-		} {
+		for app, newApp := range apps {
 			t.Run(tc.name+"/"+app, func(t *testing.T) {
 				t.Parallel()
 				app := newApp()

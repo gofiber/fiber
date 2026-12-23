@@ -2,6 +2,7 @@ package fiber
 
 import (
 	"maps"
+	"reflect"
 	"slices"
 
 	"github.com/gofiber/fiber/v3/internal/nexthook"
@@ -37,6 +38,19 @@ func init() {
 // hookedCtx is a DefaultCtx as internal/nexthook hands it out. It is a type of its own, so that its methods do not
 // join the API of Ctx.
 type hookedCtx DefaultCtx
+
+// Is implements nexthook.Ctx. It goes by the type, as a custom context need not be comparable.
+func (c *hookedCtx) Is(ctx any) bool {
+	if _, ok := ctx.(*DefaultCtx); ok {
+		return true
+	}
+	return c.handlerCtx != nil && reflect.TypeOf(ctx) == reflect.TypeOf(c.handlerCtx)
+}
+
+// Next implements nexthook.Ctx.
+func (c *hookedCtx) Next() error {
+	return (*DefaultCtx)(c).Next()
+}
 
 // Hook implements nexthook.Ctx.
 func (c *hookedCtx) Hook() nexthook.Hook {

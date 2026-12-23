@@ -18,7 +18,8 @@ import (
 
 // run is a group that runs its handlers for a request, which makes it what their c.Next() runs.
 type run struct {
-	c        fiber.Ctx
+	c        fiber.Ctx     // what the handlers get
+	given    fiber.Ctx     // what the group got, if that may have a Next of its own, nil otherwise
 	ctx      nexthook.Ctx  // where c holds its hook
 	outer    nexthook.Hook // the group this one is a handler of, nil for none
 	handlers []fiber.Handler
@@ -34,9 +35,24 @@ func (r *run) enter(self nexthook.Hook, c fiber.Ctx, handlers []fiber.Handler) b
 	if c.IsAbandoned() && timedOut(c) {
 		return false
 	}
+	if !r.ctx.Is(c) {
+		r.c, r.given = &wrapped{Ctx: c, ctx: r.ctx}, c
+	}
 	r.outer = r.ctx.Hook()
 	r.ctx.SetHook(self)
 	return true
+}
+
+// wrapped is what the handlers get in place of a context that something wrapped before it ran the group. The Next of
+// that one stands for what comes after the group, and need not lead to the hook.
+type wrapped struct {
+	fiber.Ctx
+	ctx nexthook.Ctx
+}
+
+// Next runs what the hook does.
+func (c *wrapped) Next() error {
+	return c.ctx.Next()
 }
 
 // givenUp reports whether the context was abandoned while the group ran, as timeout.New abandons that of a handler it
@@ -56,7 +72,10 @@ var errGivenUp = fiber.ErrServiceUnavailable
 func (r *run) proceed(self nexthook.Hook) error {
 	r.ctx.SetHook(r.outer)
 	defer r.ctx.Resume(self, r.abandons)
-	return r.c.Next()
+	if r.given != nil {
+		return r.given.Next()
+	}
+	return r.ctx.Next()
 }
 
 // allRun is a run of All.
@@ -76,7 +95,7 @@ func serveAll(c fiber.Ctx, handlers []fiber.Handler) error {
 		return errGivenUp
 	}
 	defer r.end()
-	return handlers[0](c)
+	return handlers[0](r.c)
 }
 
 // Next runs the handler after the one that calls c.Next(), and what comes after the group once the last one does.
@@ -137,13 +156,13 @@ func serveAny(c fiber.Ctx, handlers []fiber.Handler) error {
 	r.restarts = r.ctx.Restarts()
 	last := len(handlers) - 1
 	for _, handler := range handlers[:last] {
-		err := handler(c)
+		err := handler(r.c)
 		if r.settled() {
 			return err
 		}
 		r.undo(err)
 	}
-	err := handlers[last](c)
+	err := handlers[last](r.c)
 	if r.settled() {
 		return err
 	}
