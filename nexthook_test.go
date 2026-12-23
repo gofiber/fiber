@@ -1,0 +1,204 @@
+package fiber
+
+import (
+	"maps"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+	"github.com/valyala/fasthttp"
+
+	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/gofiber/fiber/v3/internal/nexthook"
+)
+
+// countingHook is a nexthook.Hook that counts how often c.Next() ran it.
+type countingHook struct{ calls int }
+
+func (h *countingHook) Next() error {
+	h.calls++
+	return nil
+}
+
+// hookCustomCtx is a custom context, which embeds the DefaultCtx a hook is installed on.
+type hookCustomCtx struct{ DefaultCtx }
+
+// forEachHookCtx runs test on an app of each kind of context a middleware can be handed: the default one, a custom one,
+// and one a middleware wrapped, which has only the methods of the Ctx interface.
+func forEachHookCtx(t *testing.T, test func(t *testing.T, app *App, wrap func(Ctx) Ctx)) {
+	t.Helper()
+	same := func(c Ctx) Ctx { return c }
+	for _, tc := range []struct {
+		newApp func() *App
+		wrap   func(Ctx) Ctx
+		name   string
+	}{
+		{name: "default", newApp: func() *App { return New() }, wrap: same},
+		{name: "custom", newApp: func() *App {
+			return NewWithCustomCtx(func(app *App) CustomCtx { return &hookCustomCtx{DefaultCtx: *NewDefaultCtx(app)} })
+		}, wrap: same},
+		{name: "wrapped", newApp: func() *App { return New() }, wrap: func(c Ctx) Ctx { return struct{ Ctx }{c} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			test(t, tc.newApp(), tc.wrap)
+		})
+	}
+}
+
+func Test_NextHook_ReplacesTheNextHandler(t *testing.T) {
+	t.Parallel()
+	forEachHookCtx(t, func(t *testing.T, app *App, wrap func(Ctx) Ctx) {
+		t.Helper()
+		hook := &countingHook{}
+		app.Get("/", func(c Ctx) error {
+			c = wrap(c)
+			ctx := nexthook.Of(c)
+			require.Nil(t, ctx.Hook())
+
+			ctx.SetHook(hook)
+			require.Same(t, hook, ctx.Hook())
+			require.NoError(t, c.Next())
+			require.NoError(t, c.Next())
+			require.Equal(t, 2, hook.calls, "every c.Next() runs the hook")
+
+			ctx.SetHook(nil)
+			require.Nil(t, ctx.Hook())
+			return c.Next()
+		}, func(c Ctx) error { return c.SendString("next") })
+
+		apptest.ExpectBody(t, app, "/", StatusOK, "next")
+		require.Equal(t, 2, hook.calls)
+	})
+}
+
+// A route's last handler goes on to the next route, so a hook has to hold there too.
+func Test_NextHook_ReplacesTheNextRoute(t *testing.T) {
+	t.Parallel()
+	forEachHookCtx(t, func(t *testing.T, app *App, wrap func(Ctx) Ctx) {
+		t.Helper()
+		hook := &countingHook{}
+		app.Use(func(c Ctx) error {
+			c = wrap(c)
+			nexthook.Of(c).SetHook(hook)
+			require.NoError(t, c.Next())
+			nexthook.Of(c).SetHook(nil)
+			return c.Next()
+		})
+		app.Get("/", func(c Ctx) error { return c.SendString("route") })
+
+		apptest.ExpectBody(t, app, "/", StatusOK, "route")
+		require.Equal(t, 1, hook.calls)
+	})
+}
+
+func Test_NextHook_KeepsTheHandlerPosition(t *testing.T) {
+	t.Parallel()
+	app := New()
+	app.Get("/", func(c Ctx) error {
+		ctx := nexthook.Of(c)
+		ctx.SetHook(&countingHook{})
+		require.True(t, c.IsMiddleware())
+		require.False(t, c.IsFinal())
+		require.NoError(t, c.Next())
+		require.True(t, c.IsMiddleware(), "running the hook does not move the chain on")
+		ctx.SetHook(nil)
+		return c.Next()
+	}, func(c Ctx) error {
+		ctx := nexthook.Of(c)
+		ctx.SetHook(&countingHook{})
+		require.False(t, c.IsMiddleware())
+		require.True(t, c.IsFinal())
+		ctx.SetHook(nil)
+		return c.SendString("last")
+	})
+
+	apptest.ExpectBody(t, app, "/", StatusOK, "last")
+}
+
+// Routing starts over from the first route, so a hook of the handler that restarted it must not cut the new run short.
+func Test_NextHook_RestartRoutingRemovesIt(t *testing.T) {
+	t.Parallel()
+	forEachHookCtx(t, func(t *testing.T, app *App, wrap func(Ctx) Ctx) {
+		t.Helper()
+		hook := &countingHook{}
+		app.Use(func(c Ctx) error { return c.Next() })
+		app.Get("/old", func(c Ctx) error {
+			c = wrap(c)
+			nexthook.Of(c).SetHook(hook)
+			c.Path("/new")
+			err := c.RestartRouting()
+			require.Nil(t, nexthook.Of(c).Hook())
+			return err
+		})
+		app.Get("/new", func(c Ctx) error { return c.SendString("new") })
+
+		apptest.ExpectBody(t, app, "/old", StatusOK, "new")
+		require.Zero(t, hook.calls)
+	})
+}
+
+// A context given up on, as after a timeout, never has its hook taken off by whoever installed it.
+func Test_NextHook_ReleaseRemovesIt(t *testing.T) {
+	t.Parallel()
+	app := New()
+	c, ok := app.AcquireCtx(&fasthttp.RequestCtx{}).(*DefaultCtx)
+	require.True(t, ok)
+	nexthook.Of(c).SetHook(&countingHook{})
+
+	c.release()
+	require.Nil(t, c.nextHook)
+	c.Reset(&fasthttp.RequestCtx{})
+	require.Zero(t, c.indexHandler)
+	app.ReleaseCtx(c)
+}
+
+// What a handler sets on the context for the rest of the request is put back as it was, whether or not there was any.
+func Test_NextHook_RestoreSettings(t *testing.T) {
+	t.Parallel()
+	forEachHookCtx(t, func(t *testing.T, app *App, wrap func(Ctx) Ctx) {
+		t.Helper()
+		type state struct {
+			views                     Map
+			messages                  redirectionMsgs
+			status                    int
+			auto, skip, report, merge bool
+		}
+		read := func(c Ctx) state {
+			views := Map{}
+			maps.Copy(views, c.hooked().viewBindMap)
+			b, r := c.Bind(), c.Redirect()
+			return state{
+				views: views, messages: append(redirectionMsgs{}, r.messages...), status: r.status,
+				auto: !b.shouldSkipErrHandling, skip: b.ValidationSkipped(), report: !b.shouldSkipReport, merge: b.MergesNested(),
+			}
+		}
+		change := func(c Ctx, value string) {
+			require.NoError(t, c.ViewBind(Map{"key": value, value: value}))
+			c.Redirect().Status(StatusFound).With("key", value).With(value, value)
+			c.Bind().WithAutoHandling().SkipValidation(true).MergeNested(true)
+		}
+
+		untouched := wrap(apptest.Ctx(t, app))
+		ctx := nexthook.Of(untouched)
+		saved := ctx.Settings()
+		require.Nil(t, saved, "a request that set nothing costs no allocation")
+		change(untouched, "refused")
+		ctx.RestoreSettings(saved)
+		require.Equal(t, read(wrap(apptest.Ctx(t, app))), read(untouched))
+
+		used := wrap(apptest.Ctx(t, app))
+		ctx = nexthook.Of(used)
+		require.NoError(t, used.ViewBind(Map{"key": "outer"}))
+		redirect, bind := used.Redirect().With("key", "outer"), used.Bind().SkipValidation(true)
+		want := read(used)
+		saved = ctx.Settings()
+		for range 2 {
+			change(used, "refused")
+			require.NotEqual(t, want, read(used))
+			ctx.RestoreSettings(saved)
+			require.Equal(t, want, read(used))
+		}
+		require.Same(t, redirect, used.Redirect(), "a handler up the chain may hold it")
+		require.Same(t, bind, used.Bind(), "a handler up the chain may hold it")
+	})
+}

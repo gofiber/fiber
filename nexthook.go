@@ -1,0 +1,95 @@
+package fiber
+
+import (
+	"maps"
+	"slices"
+
+	"github.com/gofiber/fiber/v3/internal/nexthook"
+)
+
+// hookInstalled is set in the handler index of a context while a hook is installed on it. It puts the index past the
+// last handler of any route, so Next looks for a hook only once it ran out of handlers, and costs a request without
+// one a single comparison.
+const hookInstalled = 1 << 30
+
+// middleware/combine runs its handlers inside the chain and has to be what their c.Next() runs. Only package fiber can
+// install that on a context, and internal/nexthook cannot import fiber without a cycle, so fiber installs the accessor
+// there.
+//
+// It is installed from init rather than New, so no request can reach the accessor before it is set.
+func init() {
+	nexthook.SetAccessor(func(c any) nexthook.Ctx {
+		if d, ok := c.(*DefaultCtx); ok {
+			return (*hookedCtx)(d)
+		}
+		// Every other Ctx embeds a DefaultCtx or wraps a Ctx, and has its hooked.
+		ctx, ok := c.(Ctx)
+		if !ok {
+			return nil
+		}
+		return ctx.hooked()
+	})
+}
+
+// hookedCtx is a DefaultCtx as internal/nexthook hands it out. It is a type of its own, so that its methods do not
+// join the API of Ctx.
+type hookedCtx DefaultCtx
+
+// Hook implements nexthook.Ctx.
+func (c *hookedCtx) Hook() nexthook.Hook {
+	return c.nextHook
+}
+
+// SetHook implements nexthook.Ctx.
+func (c *hookedCtx) SetHook(hook nexthook.Hook) {
+	c.nextHook = hook
+	if hook != nil {
+		c.indexHandler |= hookInstalled
+	} else {
+		c.indexHandler &^= hookInstalled
+	}
+}
+
+// ctxSettings is what handlers set on a Ctx itself for the rest of the request.
+type ctxSettings struct {
+	views    Map             // of ViewBind
+	bind     Bind            // the options of Bind
+	messages redirectionMsgs // of Redirect
+	status   int             // of Redirect
+}
+
+// initialSettings are those of a request that set nothing.
+var initialSettings = ctxSettings{status: StatusSeeOther, bind: Bind{shouldSkipErrHandling: true}}
+
+// Settings implements nexthook.Ctx.
+func (c *hookedCtx) Settings() any {
+	if len(c.viewBindMap) == 0 && c.redirect == nil && c.bind == nil {
+		return nil
+	}
+	s := initialSettings
+	s.views = maps.Clone(c.viewBindMap)
+	if c.redirect != nil {
+		s.messages, s.status = slices.Clone(c.redirect.messages), c.redirect.status
+	}
+	if c.bind != nil {
+		s.bind = *c.bind
+	}
+	return &s
+}
+
+// RestoreSettings implements nexthook.Ctx. It changes the Redirect and the Bind of c in place, since a handler up the
+// chain may hold them.
+func (c *hookedCtx) RestoreSettings(settings any) {
+	s, ok := settings.(*ctxSettings)
+	if !ok {
+		s = &initialSettings
+	}
+	clear(c.viewBindMap)
+	maps.Copy(c.viewBindMap, s.views)
+	if c.redirect != nil {
+		c.redirect.messages, c.redirect.status = append(c.redirect.messages[:0], s.messages...), s.status
+	}
+	if c.bind != nil {
+		*c.bind = s.bind
+	}
+}

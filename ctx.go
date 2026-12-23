@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/gofiber/fiber/v3/internal/nexthook"
 	"github.com/gofiber/fiber/v3/internal/requesthold"
 	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/gofiber/utils/v2"
@@ -53,6 +54,7 @@ var userContextKey = requesthold.UserContextKey{}
 //go:generate ifacemaker --file ctx.go --file req.go --file res.go --struct DefaultCtx --iface Ctx --pkg fiber --promoted --output ctx_interface_gen.go --not-exported true --iface-comment "Ctx represents the Context which hold the HTTP request and response.\nIt has methods for the request query string, parameters, body, HTTP headers and so on."
 type DefaultCtx struct {
 	handlerCtx             CustomCtx                    // Active custom context implementation, if any
+	nextHook               nexthook.Hook                // What Next runs in place of the next handler, if any; set by SetHook only
 	DefaultReq                                          // Default request api
 	DefaultRes                                          // Default response api
 	app                    *App                         // Reference to *App
@@ -376,6 +378,10 @@ func (c *DefaultCtx) Next() error {
 		}
 		return c.route.Handlers[c.indexHandler](c)
 	}
+	if c.indexHandler >= hookInstalled {
+		c.indexHandler-- // the chain stays where it is
+		return c.nextHook.Next()
+	}
 
 	if c.handlerCtx != nil {
 		_, err := c.app.nextCustom(c.handlerCtx)
@@ -385,6 +391,12 @@ func (c *DefaultCtx) Next() error {
 	return err
 }
 
+// hooked returns c as internal/nexthook hands it out. Being a method, it is there for a context that embeds this one
+// and for one that wraps a Ctx.
+func (c *DefaultCtx) hooked() *hookedCtx {
+	return (*hookedCtx)(c)
+}
+
 // RestartRouting instead of going to the next handler. This may be useful after
 // changing the request path. Note that handlers might be executed again.
 func (c *DefaultCtx) RestartRouting() error {
@@ -392,6 +404,7 @@ func (c *DefaultCtx) RestartRouting() error {
 	if c.methodInt == -1 {
 		return ErrNotImplemented
 	}
+	c.hooked().SetHook(nil)
 	c.indexRoute = -1
 	// Path may have changed; invalidate the lookahead index
 	c.firstMatchIndex = -1
@@ -617,7 +630,7 @@ func (c *DefaultCtx) IsMiddleware() bool {
 		return true
 	}
 	// For route-level middleware, there will be a next handler in the chain
-	return c.indexHandler+1 < len(c.route.Handlers)
+	return c.indexHandler&^hookInstalled+1 < len(c.route.Handlers)
 }
 
 // IsFinal reports whether this is the last handler of a matched non-middleware
@@ -982,6 +995,7 @@ func (c *DefaultCtx) release() {
 		c.reclaim.Store(nil)
 	}
 	c.handlerCtx = nil
+	c.nextHook = nil // still there when the ctx was abandoned with a hook installed
 }
 
 // reclaimLatch coordinates the safe, automatic reclamation of an abandoned

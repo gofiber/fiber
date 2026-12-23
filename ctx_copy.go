@@ -5,13 +5,13 @@ import (
 	"crypto/tls"
 	"io"
 	"net"
-	"reflect"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/valyala/fasthttp"
 
+	"github.com/gofiber/fiber/v3/internal/contextvalue"
 	"github.com/gofiber/fiber/v3/internal/ctxcopy"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 )
@@ -212,7 +212,7 @@ func (cc *copiedCtx) release(app *App, c CustomCtx) {
 func dropLocals(fctx *fasthttp.RequestCtx, keys *[]any) bool {
 	removable := true
 	fctx.VisitUserValuesAll(func(key, _ any) {
-		if removable = removable && isKey(key); removable {
+		if removable = removable && contextvalue.IsKey(key); removable {
 			*keys = append(*keys, key)
 		}
 	})
@@ -234,12 +234,6 @@ func isCopied(fctx *fasthttp.RequestCtx) bool {
 	default:
 		return false
 	}
-}
-
-// isKey reports whether a user value stored under key is found under it again: key can be compared, and equals
-// itself, which a NaN does not.
-func isKey(key any) bool {
-	return reflect.ValueOf(key).Comparable() && key == key //nolint:gocritic,revive // a NaN does not equal itself
 }
 
 // copyConn is the connection the RequestCtx of a copied Ctx reports: the addresses of the request's. It carries no

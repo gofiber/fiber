@@ -43,6 +43,10 @@ import (
 
 type holdKey struct{}
 
+// CombineKeeps leaves the hold, or its absence, on a request that middleware/combine takes what its handler changed
+// off, once that handler refused the request: a net/http handler that flushed its refusal may still run.
+func (holdKey) CombineKeeps() {}
+
 // hold counts the net/http handler of one request that is still running.
 type hold struct {
 	// resp is the response whose stream Close ends: nil once the handler hijacked the connection, and while the hold

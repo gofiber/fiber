@@ -1,0 +1,349 @@
+package combine_test
+
+import (
+	"context"
+	"encoding/base64"
+	"fmt"
+	"net/http"
+	"net/http/httputil"
+	"strconv"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/extractors"
+	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/gofiber/fiber/v3/middleware/adaptor"
+	"github.com/gofiber/fiber/v3/middleware/basicauth"
+	"github.com/gofiber/fiber/v3/middleware/combine"
+	"github.com/gofiber/fiber/v3/middleware/csrf"
+	"github.com/gofiber/fiber/v3/middleware/ipfilter"
+	"github.com/gofiber/fiber/v3/middleware/keyauth"
+	"github.com/gofiber/fiber/v3/middleware/limiter"
+	"github.com/gofiber/fiber/v3/middleware/session"
+)
+
+const (
+	keyHeader    = "X-API-Key"
+	keyChallenge = `ApiKey realm="Restricted"`
+)
+
+// withPassword authenticates a request as john with basicauth.
+func withPassword(password string) apptest.Option {
+	return apptest.WithHeader(fiber.HeaderAuthorization, "Basic "+base64.StdEncoding.EncodeToString([]byte("john:"+password)))
+}
+
+// newAPIKey returns a method that lets the key "service" in.
+func newAPIKey() fiber.Handler {
+	return keyauth.New(keyauth.Config{
+		Extractor: extractors.FromHeader(keyHeader),
+		Validator: func(_ fiber.Ctx, key string) (bool, error) { return key == "service", nil },
+	})
+}
+
+// newPassword returns a method that lets every user in whose password is "secret".
+func newPassword() fiber.Handler {
+	return basicauth.New(basicauth.Config{
+		Realm:      "users",
+		Authorizer: func(_, password string, _ fiber.Ctx) bool { return password == "secret" },
+	})
+}
+
+// newToken returns a method that lets the bearer tokens "guest" and "admin" in and stores which one it is, as the
+// middleware for JWT stores the claims.
+func newToken() fiber.Handler {
+	return keyauth.New(keyauth.Config{Validator: func(c fiber.Ctx, key string) (bool, error) {
+		c.Locals("role", key)
+		return key == "guest" || key == "admin", nil
+	}})
+}
+
+// isAdmin lets a request in whose token is that of an administrator.
+func isAdmin(c fiber.Ctx) error {
+	if c.Locals("role") != "admin" {
+		return fiber.ErrForbidden
+	}
+	return c.Next()
+}
+
+// newOffice returns a method that lets the addresses in, 10.0.0.0/8, that an app of officeConfig reads from
+// X-Forwarded-For.
+func newOffice() fiber.Handler {
+	return ipfilter.New(ipfilter.Config{AllowedIPs: []string{"10.0.0.0/8"}})
+}
+
+func officeConfig() fiber.Config {
+	return fiber.Config{
+		TrustProxy: true, ProxyHeader: fiber.HeaderXForwardedFor, EnableIPValidation: true,
+		TrustProxyConfig: fiber.TrustProxyConfig{Proxies: []string{"0.0.0.0"}},
+	}
+}
+
+// whoami answers with what the methods stored about the client.
+func whoami(c fiber.Ctx) error {
+	return c.SendString(fmt.Sprintf("user %q, key %q, role %v",
+		basicauth.UsernameFromContext(c), keyauth.TokenFromContext(c), c.Locals("role")))
+}
+
+// Test_Authentication names in each row what a group is meant to say, and sends it the request that a mistake in the
+// group would let in. The rows of a key from outside the office are the authorization bypass @fastify/auth had
+// (CVE-2026-92087): a check of a nested group that failed was forgotten once one after it passed.
+func Test_Authentication(t *testing.T) {
+	t.Parallel()
+	const (
+		tokenChallenge    = `Bearer realm="Restricted"`
+		passwordChallenge = `Basic realm="users", charset="UTF-8"`
+		service           = `user "", key "service", role <nil>`
+		john              = `user "john", key "", role <nil>`
+		admin             = `user "", key "admin", role admin`
+	)
+	apiKey, password, token, office := newAPIKey(), newPassword(), newToken(), newOffice()
+	groups := map[string]fiber.Handler{
+		"key or password":                  combine.Any(apiKey, password),
+		"key, or token of an admin":        combine.Any(apiKey, combine.All(token, isAdmin)),
+		"token of an admin, or key":        combine.Any(combine.All(token, isAdmin), apiKey),
+		"key or token, of an admin":        combine.All(combine.Any(apiKey, token), isAdmin),
+		"key in the office, or password":   combine.Any(combine.All(office, apiKey), password),
+		"key, in the office, or password":  combine.Any(combine.All(apiKey, office), password),
+		"password, or key in the office":   combine.Any(password, combine.All(office, apiKey)),
+		"password, or key, in the office":  combine.Any(password, combine.All(apiKey, office)),
+		"(key or password), in the office": combine.All(combine.Any(apiKey, password), office),
+		"in the office, (key or password)": combine.All(office, combine.Any(apiKey, password)),
+	}
+	type options = []apptest.Option
+	key := func(value string) apptest.Option { return apptest.WithHeader(keyHeader, value) }
+	bearer := func(value string) apptest.Option {
+		return apptest.WithHeader(fiber.HeaderAuthorization, "Bearer "+value)
+	}
+	from := func(ip string) apptest.Option { return apptest.WithHeader(fiber.HeaderXForwardedFor, ip) }
+	inside, outside := from("10.1.2.3"), from("203.0.113.7")
+	for _, tc := range []struct {
+		group      string
+		name       string
+		body       string // of a refusal, that of the method that answers
+		request    options
+		challenges []string
+		status     int
+	}{
+		{group: "key or password", name: "nothing", status: 401, body: "Unauthorized", challenges: []string{keyChallenge, passwordChallenge}},
+		{group: "key or password", name: "the key", request: options{key("service")}, status: 200, body: service},
+		{group: "key or password", name: "the password", request: options{withPassword("secret")}, status: 200, body: john},
+		{group: "key or password", name: "a wrong key and the password", request: options{key("?"), withPassword("secret")}, status: 200, body: john},
+		{group: "key or password", name: "the key and a wrong password", request: options{key("service"), withPassword("?")}, status: 200, body: service},
+		{group: "key or password", name: "both wrong", request: options{key("?"), withPassword("?")}, status: 401, body: "Unauthorized", challenges: []string{keyChallenge, passwordChallenge}},
+
+		{group: "key, or token of an admin", name: "the key", request: options{key("service")}, status: 200, body: service},
+		{group: "key, or token of an admin", name: "an admin", request: options{bearer("admin")}, status: 200, body: admin},
+		{group: "key, or token of an admin", name: "a guest", request: options{bearer("guest")}, status: 403, body: "Forbidden", challenges: []string{keyChallenge}},
+		{group: "key, or token of an admin", name: "nothing", status: 401, body: keyauth.ErrMissingOrMalformedAPIKey.Error(), challenges: []string{keyChallenge, tokenChallenge}},
+		{group: "token of an admin, or key", name: "a guest with the key", request: options{bearer("guest"), key("service")}, status: 200, body: service},
+		{group: "key or token, of an admin", name: "an admin", request: options{bearer("admin")}, status: 200, body: admin},
+		{group: "key or token, of an admin", name: "the key", request: options{key("service")}, status: 403, body: "Forbidden"},
+		{group: "key or token, of an admin", name: "a guest", request: options{bearer("guest")}, status: 403, body: "Forbidden"},
+
+		{group: "key in the office, or password", name: "the key inside", request: options{key("service"), inside}, status: 200, body: service},
+		{group: "key in the office, or password", name: "the key outside", request: options{key("service"), outside}, status: 401, body: "Unauthorized", challenges: []string{passwordChallenge}},
+		{group: "key in the office, or password", name: "a wrong key inside", request: options{key("?"), inside}, status: 401, body: "Unauthorized", challenges: []string{keyChallenge, passwordChallenge}},
+		{group: "key in the office, or password", name: "the password outside", request: options{withPassword("secret"), outside}, status: 200, body: john},
+		{group: "key, in the office, or password", name: "the key outside", request: options{key("service"), outside}, status: 401, body: "Unauthorized", challenges: []string{passwordChallenge}},
+		{group: "key, in the office, or password", name: "the key and the password outside", request: options{key("service"), withPassword("secret"), outside}, status: 200, body: john},
+		{group: "password, or key in the office", name: "the key outside", request: options{key("service"), outside}, status: 403, body: "Forbidden", challenges: []string{passwordChallenge}},
+		{group: "password, or key, in the office", name: "the key outside", request: options{key("service"), outside}, status: 403, body: "Forbidden", challenges: []string{passwordChallenge}},
+		{group: "(key or password), in the office", name: "the key inside", request: options{key("service"), inside}, status: 200, body: service},
+		{group: "(key or password), in the office", name: "the key outside", request: options{key("service"), outside}, status: 403, body: "Forbidden"},
+		{group: "(key or password), in the office", name: "the password outside", request: options{withPassword("secret"), outside}, status: 403, body: "Forbidden"},
+		{group: "in the office, (key or password)", name: "the password inside", request: options{withPassword("secret"), inside}, status: 200, body: john},
+		{group: "in the office, (key or password)", name: "the key outside", request: options{key("service"), outside}, status: 403, body: "Forbidden"},
+		{group: "in the office, (key or password)", name: "nothing inside", request: options{inside}, status: 401, body: "Unauthorized", challenges: []string{keyChallenge, passwordChallenge}},
+	} {
+		t.Run(tc.group+"/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New(officeConfig())
+			app.Get("/", groups[tc.group], whoami)
+
+			resp := apptest.ExpectBody(t, app, apptest.Req(fiber.MethodGet, "/", tc.request...), tc.status, tc.body)
+			require.Equal(t, tc.challenges, resp.Header.Values(fiber.HeaderWWWAuthenticate))
+		})
+	}
+}
+
+// Whatever a middleware puts on a request it refuses, the response is the one of a request that never met it.
+func Test_Any_AfterMiddlewareRefused(t *testing.T) {
+	t.Parallel()
+	for name, refused := range map[string]fiber.Handler{
+		"keyauth":     newToken(),
+		"basicauth":   newPassword(),
+		"ipfilter":    newOffice(),
+		"csrf":        csrf.New(),
+		"limiter":     limiter.New(limiter.Config{MaxFunc: func(fiber.Ctx) int { return -1 }}),
+		"session":     combine.All(session.New(), refuse("no user")),
+		"net/http":    adaptor.HTTPMiddleware(func(http.Handler) http.Handler { return http.NotFoundHandler() }),
+		"passed some": combine.All(limiter.New(), csrf.New(csrf.Config{Next: func(fiber.Ctx) bool { return true }}), session.New(), refuse("last")),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			respond := func(method fiber.Handler) string {
+				app := fiber.New(officeConfig())
+				app.Post("/", method, whoami)
+				resp := apptest.Expect(t, app, apptest.Req(fiber.MethodPost, "/", apptest.WithHeader(keyHeader, "service")), fiber.StatusOK)
+				resp.Header.Del(fiber.HeaderDate)
+				raw, err := httputil.DumpResponse(resp, true)
+				require.NoError(t, err)
+				return string(raw)
+			}
+			require.Equal(t, respond(newAPIKey()), respond(combine.Any(refused, newAPIKey())))
+		})
+	}
+}
+
+// limiter looks at the answer once its c.Next() returned, by when the methods after it and the handler have run.
+func Test_All_Limiter(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Get("/", combine.Any(combine.All(limiter.New(limiter.Config{Max: 1, SkipFailedRequests: true}), newAPIKey()), newPassword()), whoami)
+	key := func(value string) *http.Request {
+		return apptest.Req(fiber.MethodGet, "/", apptest.WithHeader(keyHeader, value))
+	}
+
+	for range 3 {
+		apptest.Expect(t, app, key("wrong"), fiber.StatusUnauthorized) // not counted
+	}
+	resp := apptest.Expect(t, app, key("service"), fiber.StatusOK)
+	require.Equal(t, "0", resp.Header.Get("X-RateLimit-Remaining"))
+	resp = apptest.Expect(t, app, key("service"), fiber.StatusUnauthorized)
+	require.Empty(t, resp.Header.Get(fiber.HeaderRetryAfter), "the limit is not what the last method refused")
+	apptest.Expect(t, app, apptest.Req(fiber.MethodGet, "/", withPassword("secret")), fiber.StatusOK)
+}
+
+// session saves once its c.Next() returned, with what the handler stored.
+func Test_All_Session(t *testing.T) {
+	t.Parallel()
+	loggedIn := func(c fiber.Ctx) error {
+		if session.FromContext(c).Get("user") == nil {
+			return c.SendStatus(fiber.StatusUnauthorized)
+		}
+		return c.Next()
+	}
+	sessions := session.New()
+	app := fiber.New()
+	app.Get("/login", sessions, func(c fiber.Ctx) error {
+		session.FromContext(c).Set("user", "john")
+		return nil
+	})
+	app.Get("/", combine.Any(combine.All(sessions, loggedIn), newAPIKey()), func(c fiber.Ctx) error {
+		m := session.FromContext(c)
+		if m == nil {
+			return c.SendString("no session")
+		}
+		visits, ok := m.Get("visits").(int)
+		if !ok {
+			visits = 0
+		}
+		m.Set("visits", visits+1)
+		return c.JSON(visits + 1)
+	})
+	login := apptest.Expect(t, app, "/login", fiber.StatusOK).Cookies()
+	require.Len(t, login, 1)
+
+	req := apptest.Req(fiber.MethodGet, "/", apptest.WithHeader(fiber.HeaderCookie, login[0].Name+"="+login[0].Value))
+	apptest.ExpectBody(t, app, req, fiber.StatusOK, "1")
+	apptest.ExpectBody(t, app, req, fiber.StatusOK, "2")
+	resp := apptest.ExpectBody(t, app, apptest.Req(fiber.MethodGet, "/", apptest.WithHeader(keyHeader, "service")), fiber.StatusOK, "no session")
+	require.Empty(t, resp.Cookies())
+	apptest.Expect(t, app, "/", fiber.StatusUnauthorized)
+}
+
+// A client that sends its key needs no CSRF token. One that a browser logs in with a cookie does.
+func Test_All_CSRF(t *testing.T) {
+	t.Parallel()
+	hasSession := func(c fiber.Ctx) error {
+		if c.Cookies("user") == "" {
+			return c.SendStatus(fiber.StatusUnauthorized)
+		}
+		return c.Next()
+	}
+	app := fiber.New()
+	app.All("/", combine.Any(newAPIKey(), combine.All(hasSession, csrf.New())), whoami)
+	resp := apptest.Expect(t, app, apptest.Req(fiber.MethodGet, "/", apptest.WithHeader(fiber.HeaderCookie, "user=john")), fiber.StatusOK)
+	require.Len(t, resp.Cookies(), 1)
+	token := resp.Cookies()[0]
+	cookies := apptest.WithHeader(fiber.HeaderCookie, "user=john; "+token.Name+"="+token.Value)
+
+	for _, tc := range []struct {
+		name    string
+		request []apptest.Option
+		cookies int
+		status  int
+	}{
+		{name: "nothing", status: fiber.StatusUnauthorized},
+		{name: "the cookies", request: []apptest.Option{cookies}, status: fiber.StatusForbidden},
+		{name: "a forged token", request: []apptest.Option{cookies, apptest.WithHeader(csrf.HeaderName, "forged")}, status: fiber.StatusForbidden},
+		{name: "the token without a login", request: []apptest.Option{apptest.WithHeader(csrf.HeaderName, token.Value)}, status: fiber.StatusUnauthorized},
+		{name: "the token", request: []apptest.Option{cookies, apptest.WithHeader(csrf.HeaderName, token.Value)}, status: fiber.StatusOK, cookies: 1},
+		{name: "the key", request: []apptest.Option{apptest.WithHeader(keyHeader, "service")}, status: fiber.StatusOK},
+		{name: "the key and the cookies", request: []apptest.Option{cookies, apptest.WithHeader(keyHeader, "service")}, status: fiber.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			resp := apptest.Expect(t, app, apptest.Req(fiber.MethodPost, "/", tc.request...), tc.status)
+			if tc.status == fiber.StatusOK {
+				require.Len(t, resp.Cookies(), tc.cookies)
+			}
+		})
+	}
+}
+
+// A net/http middleware lets a request through when it calls next, and may hand on a context of its own.
+func Test_NetHTTPMiddleware(t *testing.T) {
+	t.Parallel()
+	team := adaptor.HTTPMiddleware(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			name := r.Header.Get("X-Team")
+			if name == "" {
+				http.Error(w, "no team", http.StatusForbidden)
+				return
+			}
+			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxKey("team"), name)))
+		})
+	})
+	app := fiber.New()
+	handler := func(c fiber.Ctx) error { return c.SendString(fmt.Sprint(c.Value(ctxKey("team")))) }
+	app.Get("/any", combine.Any(newAPIKey(), team), handler)
+	app.Get("/all", combine.All(team, newAPIKey()), handler)
+	inTeam, withKey := apptest.WithHeader("X-Team", "blue"), apptest.WithHeader(keyHeader, "service")
+
+	apptest.ExpectBody(t, app, apptest.Req(fiber.MethodGet, "/any", inTeam), fiber.StatusOK, "blue")
+	apptest.ExpectBody(t, app, apptest.Req(fiber.MethodGet, "/any", withKey), fiber.StatusOK, "<nil>")
+	apptest.ExpectBody(t, app, "/any", fiber.StatusForbidden, "no team\n")
+	apptest.ExpectBody(t, app, apptest.Req(fiber.MethodGet, "/all", inTeam, withKey), fiber.StatusOK, "blue")
+	apptest.Expect(t, app, apptest.Req(fiber.MethodGet, "/all", inTeam), fiber.StatusUnauthorized)
+	apptest.ExpectBody(t, app, apptest.Req(fiber.MethodGet, "/all", withKey), fiber.StatusForbidden, "no team\n")
+}
+
+// Requests at the same time do not see each other's groups.
+func Test_ParallelRequests(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Get("/", combine.Any(combine.All(newToken(), isAdmin), combine.All(pass, newAPIKey()), newPassword()), whoami)
+	requests := []struct {
+		option apptest.Option
+		body   string
+		status int
+	}{
+		{option: apptest.WithHeader(fiber.HeaderAuthorization, "Bearer admin"), status: 200, body: `user "", key "admin", role admin`},
+		{option: apptest.WithHeader(fiber.HeaderAuthorization, "Bearer guest"), status: 401, body: "Unauthorized"},
+		{option: apptest.WithHeader(keyHeader, "service"), status: 200, body: `user "", key "service", role <nil>`},
+		{option: withPassword("secret"), status: 200, body: `user "john", key "", role <nil>`},
+		{option: withPassword("wrong"), status: 401, body: "Unauthorized"},
+	}
+	for i := range 20 {
+		t.Run(strconv.Itoa(i), func(t *testing.T) {
+			t.Parallel()
+			for j := range 50 {
+				req := requests[(i+j)%len(requests)]
+				apptest.ExpectBody(t, app, apptest.Req(fiber.MethodGet, "/", req.option), req.status, req.body)
+			}
+		})
+	}
+}
