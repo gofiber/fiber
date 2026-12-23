@@ -62,6 +62,23 @@ func isCookieHeader(name string) bool {
 	return utils.EqualFold(name, fiber.HeaderSetCookie) || utils.EqualFold(name, fiber.HeaderSetCookie2)
 }
 
+// replacedHeaders returns the names of the headers of which the handler replaced or deleted a line that earlier
+// middleware had set: the lines upstream still counts. It leaves out those whose stored lines a replay adds to the ones
+// it finds: Vary, as a cache needs the fields of both, and the cookies, each of them a header of its own. Content-Type
+// is left out too, as setting the stored one replaces the other.
+func replacedHeaders(upstream map[string]int) []string {
+	var names []string
+	for line, count := range upstream {
+		name, _, _ := utils.CutByte(line, 0)
+		if count == 0 || isCookieHeader(name) || utils.EqualFold(name, fiber.HeaderVary) ||
+			utils.EqualFold(name, fiber.HeaderContentType) || slices.Contains(names, name) {
+			continue
+		}
+		names = append(names, name)
+	}
+	return names
+}
+
 // scopedKey returns the key a response is stored under when Config.KeyScope is
 // set: storagePrefix and a digest of the scope and the key together, the digest
 // alone being the key it is locked under. The length of the scope goes in front
@@ -158,7 +175,7 @@ func New(config ...Config) fiber.Handler {
 			return false, fmt.Errorf("failed to read response: %w", err)
 		} else if val != nil {
 			var res response
-			if _, err := res.UnmarshalMsg(val); err != nil {
+			if err := res.decode(val); err != nil {
 				return false, fmt.Errorf("failed to unmarshal response: %w", err)
 			}
 			// A response an earlier version stored names no method, host or path, and is replayed as it was then.
@@ -171,6 +188,11 @@ func New(config ...Config) fiber.Handler {
 
 			_ = c.Status(res.StatusCode)
 
+			for _, header := range res.Replaced {
+				if keepHeader(header) {
+					c.RequestCtx().Response.Header.Del(header)
+				}
+			}
 			for header, vals := range res.Headers {
 				// A stored entry goes through the same filter: one an earlier
 				// version wrote, or one written under another configuration,
@@ -382,6 +404,20 @@ func New(config ...Config) fiber.Handler {
 				}
 				name := string(k)
 				headers[name] = append(headers[name], string(v))
+			}
+			// Earlier middleware sets the lines the handler replaced again on a replay, which drops them by the
+			// name of the header, so all the lines it was sent with are stored, the unchanged ones too.
+			res.Replaced = replacedHeaders(upstream)
+			if len(res.Replaced) > 0 {
+				for _, name := range res.Replaced {
+					delete(headers, name)
+				}
+				for k, v := range c.Response().Header.All() {
+					if slices.Contains(res.Replaced, utils.UnsafeString(k)) {
+						name := string(k)
+						headers[name] = append(headers[name], string(v))
+					}
+				}
 			}
 			res.Headers = headers
 		}

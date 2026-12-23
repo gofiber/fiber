@@ -284,6 +284,8 @@ func (t *routeTree) lookup(hash int) (routes []*Route, filter *bucketFilter) {
 // Parameter matching respects the app's CaseSensitive configuration:
 // case-insensitive by default, case-sensitive when CaseSensitive is true.
 // Parameter values are percent-encoded using URL path-segment rules.
+// A value the router would cut at the text following its named parameter, such as
+// "a.b" for ":name" in ":name.:ext", returns ErrRouteNotRepresentable.
 // Dot-containing values that form a dot-only path segment, and slashes that
 // UnescapePath would decode outside a parameter's match, return ErrRouteNotRepresentable.
 // With UnescapePath, a '%', '?' or '#' in the route path is percent-encoded; without
@@ -420,7 +422,11 @@ func buildRouteURL(route *Route, params Map) (string, error) {
 				buf.B = utils.AppendPathSegmentsEscape(buf.B, value)
 				continue
 			}
+			start := len(buf.B)
 			buf.B = utils.AppendPathEscape(buf.B, value)
+			if route.valueSplitsParam(segment, value, buf.B[start:]) {
+				return "", ErrRouteNotRepresentable
+			}
 		}
 	}
 
@@ -471,6 +477,29 @@ func (*Route) slashLeavesParam(segment *routeSegment, value string) bool {
 		(segment.IsLast || (segment.IsOptional && len(segment.ComparePart) == 1) ||
 			(segment.Length == 1 && len(value) > 1) ||
 			(segment.Length != 1 && (len(segment.ComparePart) != 1 || segment.ComparePart[0] == slashDelimiter)))
+}
+
+// valueSplitsParam reports whether the router would end the parameter inside its
+// value, at an earlier occurrence of the text that terminates it. Without
+// UnescapePath the router matches value as escaped in the URL. Greedy, last and
+// adjacent parameters end by other rules and are not checked.
+func (r *Route) valueSplitsParam(segment *routeSegment, value string, escaped []byte) bool {
+	if segment.IsLast || segment.Length != 0 || segment.ComparePart == "" {
+		return false
+	}
+	if !r.unescapePath {
+		value = utils.UnsafeString(escaped)
+	}
+	// Without its first byte in value, in either case, the terminator cannot start
+	// early. Checked before ToLower, which allocates for an uppercase letter.
+	first := segment.ComparePart[:1]
+	if !strings.Contains(value, first) && !strings.Contains(value, utilsstrings.ToUpper(first)) {
+		return false
+	}
+	if !r.caseSensitive {
+		value = utilsstrings.ToLower(value)
+	}
+	return findParamLen(value+segment.ComparePart, segment) != len(value)
 }
 
 // urlHasDotSegment checks the composed path, since constants can complete or
@@ -1296,7 +1325,7 @@ func (app *App) removalScope(methods []string) ([]string, []int) { //nolint:gocr
 
 	indexes := make([]int, 0, len(methods))
 	for _, method := range methods {
-		if m := app.methodInt(utilsstrings.ToUpper(method)); m != -1 {
+		if m := app.methodInt(app.routeMethod(method)); m != -1 {
 			indexes = append(indexes, m)
 		}
 	}
@@ -1479,7 +1508,7 @@ func (app *App) registerChain(methods []string, pathRaw string, group *Group, ho
 	merge := app.mergesInEveryStack(&Route{Path: pathRaw, use: use, mount: isMount, hosts: hosts}, stacks)
 
 	for _, method := range methods {
-		method = utilsstrings.ToUpper(method)
+		method = app.routeMethod(method)
 		if method != methodUse && app.methodInt(method) == -1 {
 			panic(fmt.Sprintf("add: invalid http method %s\n", method))
 		}
@@ -1544,7 +1573,7 @@ func (app *App) addRoute(method string, route *Route, merge bool) { //nolint:rev
 func (app *App) registrationStacks(methods []string) []int {
 	stacks := make([]int, 0, len(methods))
 	for _, method := range methods {
-		method = utilsstrings.ToUpper(method)
+		method = app.routeMethod(method)
 		if method == methodUse {
 			for m := range app.config.RequestMethods {
 				stacks = append(stacks, m)

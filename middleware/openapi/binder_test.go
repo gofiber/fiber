@@ -337,6 +337,8 @@ type binderOptions struct {
 	Hues     []hue     `form:"hues,default:red|blue" query:"hues,default:red|blue"`
 	Page     int       `form:"page,default:3" query:"page,default:3" validate:"required,min=1"`
 	Bad      int       `form:"bad,default:x" query:"bad,default:x"`
+	Tenth    float32   `form:"tenth,default:0.1" query:"tenth,default:0.1"`
+	Tiny     float32   `form:"tiny,default:1e-50" query:"tiny,default:1e-50"`
 	Count    uint8     `form:"count,default:7" query:"count,default:7"`
 	Exact    bool      `form:"exact,default:true" query:"exact,default:true"`
 	Flag     bool      `form:"flag,default:on" query:"flag,default:on"`
@@ -358,6 +360,8 @@ func Test_OpenAPI_BinderTagOptions(t *testing.T) {
 		"exact": map[string]any{"type": "boolean", "default": true},
 		"order": map[string]any{"type": "string", "default": "desc"},
 		"bad":   integerSchema,
+		"tenth": map[string]any{"type": "number", "default": 0.1},
+		"tiny":  map[string]any{"type": "number", "default": float64(0)},
 		"count": map[string]any{"type": "integer", "default": float64(7)},
 		"flag":  map[string]any{"type": "boolean", "default": true},
 		"hue":   stringSchema,
@@ -394,9 +398,13 @@ func Test_OpenAPI_BinderTagOptions(t *testing.T) {
 	type badDefaults struct {
 		Sizes []int      `query:"sizes,default:1|x"`
 		Limit ruledLimit `query:"limit,default:x"`
+		Huge  float32    `query:"huge,default:1e50"`
+		Hex   float64    `query:"hex,default:0x1p0"`
 	}
 	params, _ = paramsOf(t, ParamInQuery, "/x", badDefaults{})
-	require.NotContains(t, params["query:limit"]["schema"], "default")
+	for _, name := range []string{"limit", "huge", "hex"} {
+		require.NotContains(t, params["query:"+name]["schema"], "default", name)
+	}
 	require.Equal(t, map[string]any{"type": "array", "items": integerSchema}, params["query:sizes"]["schema"])
 	// A JSON body reads no such option.
 	app := fiber.New()
@@ -454,6 +462,7 @@ type emptyDefaults struct {
 	Zero int       `query:"zero,default:0" validate:"required"`
 	Rate float64   `query:"rate,default:0.0" validate:"required"`
 	Text textLevel `query:"text,default:0" validate:"required"`
+	Tiny float32   `query:"tiny,default:1e-50" validate:"required"`
 	Off  bool      `query:"off,default:false" validate:"required"`
 }
 

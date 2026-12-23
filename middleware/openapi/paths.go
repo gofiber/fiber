@@ -557,7 +557,7 @@ func applyConstraintToSchema(schema map[string]any, name string, args []string) 
 	case fiber.ConstraintRegex:
 		setSchemaType(schema, schemaTypeString)
 		if len(args) > 0 && args[0] != "" && !strings.Contains(args[0], "/") && ecmaCompatiblePattern(args[0]) {
-			setSchemaKey(schema, "pattern", args[0])
+			setSchemaKey(schema, schemaKeyPattern, args[0])
 		}
 	case fiber.ConstraintMinLen:
 		setSchemaType(schema, schemaTypeString)

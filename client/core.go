@@ -101,6 +101,7 @@ func (c *core) execFunc() (*Response, error) {
 		defer fasthttp.ReleaseRequest(reqv)
 
 		respv := fasthttp.AcquireResponse()
+		respv.StreamBodyIf = c.client.streamBodyIf()
 		defer func() {
 			if respv != nil {
 				fasthttp.ReleaseResponse(respv)

@@ -25,7 +25,6 @@ import (
 	"unsafe"
 
 	"github.com/gofiber/utils/v2"
-	utilsbytes "github.com/gofiber/utils/v2/bytes"
 	utilsstrings "github.com/gofiber/utils/v2/strings"
 	"github.com/gofiber/utils/v2/swar"
 
@@ -706,23 +705,21 @@ func getOffer(header []byte, isAccepted func(spec, offer string, specParams head
 				// A list element may be followed by optional whitespace before
 				// the comma (RFC 9110 §5.6.1.2), and forEachMediaRange only
 				// trims the leading side. Trim the trailing side here so the
-				// weight still parses; otherwise the error below is swallowed
-				// and an explicit q=0 rejection silently becomes q=1.
-				if q, err := fasthttp.ParseUfloat(utils.TrimSpace(accept[qIndex:])); err == nil {
-					quality = q
-				}
+				// weight still parses; otherwise an explicit q=0 rejection
+				// silently becomes q=1.
+				quality = headerlist.Weight(utils.TrimSpace(accept[qIndex:]))
 			} else {
 				params, _ = headerParamPool.Get().(headerParams) //nolint:errcheck // only contains headerParams
 				fasthttp.VisitHeaderParams(accept[i:], func(key, value []byte) bool {
 					// The weight parameter name "q" is case-insensitive
 					// (RFC 9110 §12.4.2).
 					if len(key) == 1 && (key[0] == 'q' || key[0] == 'Q') {
-						if q, err := fasthttp.ParseUfloat(value); err == nil {
-							quality = q
-						}
+						quality = headerlist.Weight(value)
 						return false
 					}
-					lowerKey := utils.UnsafeString(utilsbytes.UnsafeToLower(key))
+					// Do not fold key in place: header aliases the request buffer.
+					// ToLower returns its input unchanged when already lowercase.
+					lowerKey := utilsstrings.ToLower(utils.UnsafeString(key))
 					val, ok := mediatype.Unescape(value)
 					if !ok {
 						return true
@@ -1105,6 +1102,16 @@ func (*testConn) SetWriteDeadline(_ time.Time) error { return nil }
 
 func toStringImmutable(b []byte) string {
 	return string(b)
+}
+
+// routeMethod returns method as a route is registered under it: as given when
+// RequestMethods lists it, since method tokens are case-sensitive (RFC 9110
+// Section 9.1), and otherwise in upper case, so "get" still names GET.
+func (app *App) routeMethod(method string) string {
+	if app.methodInt(method) != -1 {
+		return method
+	}
+	return utilsstrings.ToUpper(method)
 }
 
 // HTTP methods and their unique INTs

@@ -551,6 +551,28 @@ Returns the largest response body the client buffers, in bytes. Zero or less mea
 func (c *Client) MaxResponseBodySize() int
 ```
 
+### SetStreamResponseBodyIf
+
+Limits `SetStreamResponseBody(true)` to the responses `fn` returns `true` for. The others are read into memory within [MaxResponseBodySize](#setmaxresponsebodysize). A `nil` function removes the limit, and `fn` is not called while streaming is disabled.
+
+`fn` is called with the header of each response that can have a body, a redirect the request follows included, before that body is read. `ContentLength()` is `-1` for a chunked body and `-2` for one that ends with the connection. The header is only valid until `fn` returns, and `fn` must be safe for concurrent use: it may also run for a call that has already returned because its context ended. It decides for requests sent through `Request` and the client's `Get`, `Post` and similar methods; `Do`, `DoTimeout`, `DoDeadline` and `DoRedirects` go by the `StreamBodyIf` of the `fasthttp.Response` you pass them.
+
+On a client that streams, a canceled context does not close the connection, not even for a response that `fn` has buffered. Use a timeout or deadline to bound such requests.
+
+```go title="Signature"
+func (c *Client) SetStreamResponseBodyIf(fn func(header *fasthttp.ResponseHeader) bool) *Client
+```
+
+```go title="Example"
+cc := client.New()
+cc.SetStreamResponseBody(true)
+
+// Stream event streams, buffer everything else
+cc.SetStreamResponseBodyIf(func(header *fasthttp.ResponseHeader) bool {
+    return bytes.HasPrefix(header.ContentType(), []byte("text/event-stream"))
+})
+```
+
 ### SetMaxResponseBodySize
 
 Sets the largest response body the client buffers, in bytes. A response that declares or sends more fails with `fasthttp.ErrBodyTooLarge`. A client from `New`, the default client behind the package-level helpers included, starts at 100 MiB; a client built around a `fasthttp.Client`, `HostClient` or `LBClient` keeps that client's `MaxResponseBodySize`, which `fasthttp` leaves unlimited. Zero or less removes the limit. Call it before the first request: a `fasthttp.Client` gives each host the limit it has when it first serves that host. A body read through [response streaming](#response-streaming) is not buffered and not limited, which makes streaming the way to receive a larger one.
@@ -980,7 +1002,7 @@ func (cj *CookieJar) Get(uri *fasthttp.URI) []*fasthttp.Cookie
 
 ### CookieJar.Set
 
-**Set** stores copies of the cookies for the host of a URI, ignoring the port. A cookie without a usable `Path` is scoped to the default path of the URI (RFC 6265), so cookies set against `/a/b` apply to `/a` and below; set `Path` on the cookie to widen it. A cookie whose `Domain` the host may not set, such as an unrelated domain, a public suffix or a domain above the host's registrable domain, is skipped. This and the other setters below also skip a cookie without a name, and whitespace around a name is not part of it. They store a `Secure` or prefixed cookie whatever the scheme of the URI: the [rules for a response](./examples.md#cookie-jar) are about who may set a cookie from the network, and these cookies come from the application.
+**Set** stores copies of the cookies for the host of a URI, ignoring the port. A cookie without a usable `Path` is scoped to the default path of the URI (RFC 6265), so cookies set against `/a/b` apply to `/a` and below; set `Path` on the cookie to widen it. A `Max-Age` on the cookie counts from the call and takes precedence over `Expires`, and a negative one deletes the stored cookie; the jar keeps the date it stands for, so the cookies [CookieJar.Get](#cookiejarget) returns carry `Expires` and no `Max-Age`, and storing one again does not extend it. A cookie whose `Domain` the host may not set, such as an unrelated domain, a public suffix or a domain above the host's registrable domain, is skipped. This and the other setters below also skip a cookie without a name, and whitespace around a name is not part of it. They store a `Secure` or prefixed cookie whatever the scheme of the URI: the [rules for a response](./examples.md#cookie-jar) are about who may set a cookie from the network, and these cookies come from the application.
 
 ```go title="Signature"
 func (cj *CookieJar) Set(uri *fasthttp.URI, cookies ...*fasthttp.Cookie)

@@ -59,6 +59,19 @@ func Test_Route_URL_ParameterRepresentability(t *testing.T) {
 		{name: "lowercase hex escape in constant", pattern: "/p/:value/a%2fb", key: "value", value: "v", want: "/p/v/a%2fb"},
 		{name: "lowercase hex escape in case-sensitive constant", pattern: "/p/:value/a%2fb", key: "value", value: "v", caseSensitive: true, reject: true},
 		{name: "uppercase hex escape in case-sensitive constant", pattern: "/p/:value/a%2Fb", key: "value", value: "v", caseSensitive: true, want: "/p/v/a%2Fb"},
+		{name: "value holds dot terminator", pattern: "/files/:value.:tail", key: "value", value: "report.v2", reject: true},
+		{name: "value holds hyphen terminator", pattern: "/trips/:value-:tail", key: "value", value: "Aix-en-Provence", reject: true},
+		{name: "decoded value holds terminator", pattern: "/trips/:value-:tail", key: "value", value: "a-b", unescape: true, reject: true},
+		{name: "value holds longer terminator", pattern: "/p/:value-to-:tail", key: "value", value: "a-to-b", reject: true},
+		{name: "value overlaps longer terminator", pattern: "/p/:value--", key: "value", value: "a-", reject: true},
+		{name: "value tail short of longer terminator", pattern: "/p/:value--x", key: "value", value: "a-", want: "/p/a---x"},
+		{name: "terminator in another case", pattern: "/p/:value-at-:tail", key: "value", value: "a-AT-b", reject: true},
+		{name: "letter terminator in another case", pattern: "/p/:value?at-:tail", key: "value", value: "xAT-y", reject: true},
+		{name: "terminator case differs when sensitive", pattern: "/p/:value-at-:tail", key: "value", value: "a-AT-b", caseSensitive: true, want: "/p/a-AT-b-at-b"},
+		{name: "value holds another delimiter", pattern: "/files/:value.:tail", key: "value", value: "my-report", want: "/files/my-report.b"},
+		{name: "last parameter holds delimiter", pattern: "/files/:tail.:value", key: "value", value: "tar.gz", want: "/files/b.tar.gz"},
+		{name: "terminator that ends the segment", pattern: "/p/:value.json/:tail", key: "value", value: "a.json", want: "/p/a.json.json/b"},
+		{name: "escaped slash does not form terminator", pattern: "/p/:value/end", key: "value", value: "a/end", want: "/p/a%2Fend/end"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -389,6 +389,9 @@ not match a `/`, so a decoded `/` in its value returns `ErrRouteNotRepresentable
 Dot-containing values are also rejected when the composed path has a `.` or
 `..` segment that would be removed during normalization. Surrounding route
 constants are considered: `:name.txt` with `name="."` remains representable.
+When constant text follows a named parameter, a value the router would cut at an
+earlier copy of that text is rejected too: `report.v2` for `:name` in
+`/files/:name.:ext`, or `en-US` for `:from` in `/:from-:to`.
 Pass a different value or use a route that can represent it; do not pre-encode it.
 The route's own text is written as the router matches it. With `UnescapePath`
 enabled, a `%`, `?` or `#` in the route path, such as the escaped `\?` in
@@ -1057,7 +1060,7 @@ app.Get("/", func(c fiber.Ctx) error {
 })
 ```
 
-The weight of an offer is the one of the most specific range matching it (RFC 9110 §12.5.1), so a broad range with a higher weight never overrides a more specific range that lowers or rejects that offer:
+A weight above `1`, the highest there is (RFC 9110 §12.4.2), counts as `1`. The weight of an offer is the one of the most specific range matching it (RFC 9110 §12.5.1), so a broad range with a higher weight never overrides a more specific range that lowers or rejects that offer:
 
 ```go title="Example 3"
 // Accept: text/*;q=1, text/html;q=0.5

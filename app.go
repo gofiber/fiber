@@ -492,6 +492,17 @@ type Config struct { //nolint:govet // Aligning the struct fields is not necessa
 	// Default: false
 	ReduceMemoryUsage bool `json:"reduce_memory_usage"`
 
+	// InlineCompression compresses responses on the goroutine serving the request
+	// instead of handing them to a worker goroutine. It applies to the gzip, deflate
+	// and brotli bodies of the compress middleware that are not streamed.
+	//
+	// That saves two goroutine switches per response, which shows on a server with
+	// idle CPUs and not on a saturated one. In exchange, the goroutine of a connection
+	// may keep a larger stack for as long as the connection lives.
+	//
+	// Default: false
+	InlineCompression bool `json:"inline_compression"`
+
 	// When set by an external client of Fiber it will use the provided implementation of a
 	// JSONMarshal
 	//
@@ -1830,6 +1841,7 @@ func (app *App) init() *App {
 		app.server.WriteBufferSize = app.config.WriteBufferSize
 		app.server.GetOnly = app.config.GETOnly
 		app.server.ReduceMemoryUsage = app.config.ReduceMemoryUsage
+		app.server.InlineCompression = app.config.InlineCompression
 		app.server.StreamRequestBody = app.config.StreamRequestBody
 		// fasthttp pre-parses a streamed multipart body of any length before the
 		// handler runs; MultipartForm parses it on demand within BodyLimit instead.

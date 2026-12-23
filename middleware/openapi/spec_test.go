@@ -390,6 +390,7 @@ func Test_Dialect_Nullable(t *testing.T) {
 		{name: "3.1 composition", d: modern, in: composed, want: map[string]any{"anyOf": []any{composed, map[string]any{"type": "null"}}}},
 		{name: "3.1 accepts anything already", d: modern, in: map[string]any{}, want: map[string]any{}},
 		{name: "3.1 list type", d: modern, in: map[string]any{"type": []string{"string", "integer"}, "enum": []string{"a"}}, want: map[string]any{"type": []any{"string", "integer", "null"}, "enum": []any{"a", nil}}},
+		{name: "3.1 list type as an array", d: modern, in: map[string]any{"type": [2]string{"string", "integer"}}, want: map[string]any{"type": []any{"string", "integer", "null"}}},
 		{name: "3.1 null not added twice", d: modern, in: map[string]any{"type": []any{"string", "null"}}, want: map[string]any{"type": []any{"string", "null"}}},
 		{name: "3.1 list type and typed enum", d: modern, in: map[string]any{"type": []any{"string"}, "enum": []int{1}}, want: map[string]any{"type": []any{"string", "null"}, "enum": []any{1, nil}}},
 	} {

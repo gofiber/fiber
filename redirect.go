@@ -12,6 +12,7 @@ import (
 	"sync"
 
 	"github.com/gofiber/utils/v2"
+	"github.com/gofiber/utils/v2/simd"
 	"github.com/valyala/bytebufferpool"
 	"github.com/valyala/fasthttp"
 
@@ -55,11 +56,40 @@ var flashCookieNeedle = []byte(FlashCookieName + "=")
 // 2) an exact cookie lookup to avoid prefix false positives (e.g. fiber_flashX).
 func hasFlashCookie(header *fasthttp.RequestHeader) bool {
 	// A request built programmatically has no raw headers, so the prefilter cannot answer for it.
-	if rawHeaders := header.RawHeaders(); len(rawHeaders) > 0 && !bytes.Contains(rawHeaders, flashCookieNeedle) {
+	if rawHeaders := header.RawHeaders(); len(rawHeaders) > 0 && !containsFlashCookie(rawHeaders) {
 		return false
 	}
 
 	return header.Cookie(FlashCookieName) != nil
+}
+
+const (
+	flashCookieAnchor    = len("fiber")  // the '_' of flashCookieNeedle
+	flashCookieAnchorGap = len("_flash") // from there to its '='
+	maxFlashCookieMisses = 16
+	minFlashCookieScan   = 256 // bytes.Contains is as fast on shorter header blocks
+)
+
+// containsFlashCookie is bytes.Contains(raw, flashCookieNeedle). That one stops at every 'f' of a
+// header block, while a '_' with a '=' six bytes on is rare and takes one vector scan to find.
+func containsFlashCookie(raw []byte) bool {
+	start := 0
+	if len(raw) >= minFlashCookieScan && simd.Accelerated() {
+		for range maxFlashCookieMisses {
+			i := simd.MemchrPair(raw[start:], '_', '=', flashCookieAnchorGap)
+			if i < 0 {
+				return false
+			}
+			i += start
+			if i >= flashCookieAnchor && bytes.HasPrefix(raw[i-flashCookieAnchor:], flashCookieNeedle) {
+				return true
+			}
+			start = i + 1
+		}
+		// A client can fill its headers with near misses, so the rest is not left to this loop.
+		start = max(start-flashCookieAnchor, 0)
+	}
+	return bytes.Contains(raw[start:], flashCookieNeedle)
 }
 
 // redirectionMsgs is a struct that used to store flash messages and old input data in cookie using MSGP.

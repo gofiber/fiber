@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"net/http"
 	"net/http/cookiejar"
@@ -705,6 +706,84 @@ func Test_CookieJar_SetScoping(t *testing.T) {
 
 			jar.Set(clientTestCURI(t, tc.origin), tc.cookie(t))
 			tc.check(t, jar)
+		})
+	}
+}
+
+// Test_CookieJar_SetMaxAge covers a cookie the application stores with a Max-Age. fasthttp documents it as taking
+// precedence over Expires and, when negative, as deleting the cookie at once; the jar looked at Expires alone, so such
+// a cookie was sent for ever.
+func Test_CookieJar_SetMaxAge(t *testing.T) {
+	t.Parallel()
+	past, future := time.Now().Add(-time.Hour), time.Now().Add(time.Hour)
+
+	for _, tc := range []struct {
+		expire time.Time
+		name   string
+		want   []string
+		maxAge int
+	}{
+		{name: "positive", maxAge: 3600, want: []string{"sid=new"}},
+		{name: "positive over a past Expires", maxAge: 3600, expire: past, want: []string{"sid=new"}},
+		{name: "beyond a duration", maxAge: math.MaxInt, want: []string{"sid=new"}},
+		{name: "negative", maxAge: -1, want: []string{}},
+		{name: "negative over a future Expires", maxAge: -1, expire: future, want: []string{}},
+		{name: "unset keeps a future Expires", expire: future, want: []string{"sid=new"}},
+		{name: "unset keeps a past Expires", expire: past, want: []string{}},
+		{name: "unset without Expires", want: []string{"sid=new"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			jar := clientTestCJar(t)
+			jar.SetKeyValue("example.com", "sid", "old")
+
+			cookie := clientTestCCookie(t, "sid", "new")
+			cookie.SetMaxAge(tc.maxAge)
+			cookie.SetExpire(tc.expire)
+			jar.Set(clientTestCURI(t, "http://example.com/"), cookie)
+
+			require.Equal(t, tc.want, clientTestCPairs(jarGet(t, jar, "http://example.com/")))
+			require.Equal(t, tc.maxAge, cookie.MaxAge(), "the jar stores a copy")
+		})
+	}
+}
+
+// Test_CookieJar_MaxAgeBecomesExpiry pins that the jar keeps the date a Max-Age stands for instead of the Max-Age, so
+// that storing a cookie Get returned, as an application that saves its jar does, does not start its lifetime over.
+func Test_CookieJar_MaxAgeBecomesExpiry(t *testing.T) {
+	t.Parallel()
+	const url = "http://example.com/"
+
+	for _, tc := range []struct {
+		store func(t *testing.T, jar *CookieJar)
+		name  string
+	}{
+		{name: "set", store: func(t *testing.T, jar *CookieJar) {
+			t.Helper()
+			cookie := clientTestCCookie(t, "sid", "x")
+			cookie.SetMaxAge(60)
+			jar.Set(clientTestCURI(t, url), cookie)
+		}},
+		{name: "received", store: func(_ *testing.T, jar *CookieJar) {
+			clientTestCReceive(jar, "example.com", "/", "sid=x; Max-Age=60")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			jar := clientTestCJar(t)
+			before := time.Now()
+			tc.store(t, jar)
+			after := time.Now()
+
+			stored := jarGet(t, jar, url)
+			require.Len(t, stored, 1)
+			require.WithinRange(t, stored[0].Expire(), before.Add(time.Minute), after.Add(time.Minute))
+			require.Zero(t, stored[0].MaxAge())
+
+			jar.Set(clientTestCURI(t, url), stored...)
+			again := jarGet(t, jar, url)
+			require.Len(t, again, 1)
+			require.Equal(t, stored[0].Expire(), again[0].Expire())
 		})
 	}
 }

@@ -443,23 +443,23 @@ func (h *Hooks) executeOnNameHooks(route *Route) error {
 	return h.runRouteHooks(route, func(h *Hooks) []OnNameHandler { return h.onName })
 }
 
-// runRouteHooks gives each handler a copy of route with the mount path in front of its path.
+// runRouteHooks gives each handler a copy of route as the outermost app serves it, under the mount path.
 func (h *Hooks) runRouteHooks(route *Route, handlersOf func(*Hooks) []OnRouteHandler) error {
 	if route == nil {
 		return nil
 	}
 
-	cloned := *route
-
-	// Read the hook list and mount path under the lock; the hooks run without it.
+	// Read the hook list under the lock; the hooks run without it.
 	h.app.mutex.Lock()
 	handlers := handlersOf(h)
-	mountPath := h.app.mountFields.mountPath
 	h.app.mutex.Unlock()
 
-	if mountPath != "" {
-		cloned.path = mountPath + cloned.path
-		cloned.Path = cloned.path
+	cloned := *route
+	if server, mountPath := h.app.servedBy(); mountPath != "" {
+		// As the start that expands the mount does, so Path, Params and URL agree with the route served then.
+		// The copy matches no request: its regex() patterns are left uncompiled.
+		var uncompiled []*deferredConstraint
+		server.addPrefixToRoute(mountPath, &cloned, &deferringRegexHandler{pending: &uncompiled}, nil)
 	}
 
 	for _, v := range handlers {
@@ -471,17 +471,16 @@ func (h *Hooks) runRouteHooks(route *Route, handlersOf func(*Hooks) []OnRouteHan
 	return nil
 }
 
-// runGroupHooks gives each handler the group with the mount path in front of its prefix.
+// runGroupHooks gives each handler the group with its prefix under the mount path.
 //
 //nolint:gocritic // hugeParam: the hook API passes the Group by value.
 func (h *Hooks) runGroupHooks(group Group, handlersOf func(*Hooks) []OnGroupHandler) error {
 	h.app.mutex.Lock()
 	handlers := handlersOf(h)
-	mountPath := h.app.mountFields.mountPath
 	h.app.mutex.Unlock()
 
-	if mountPath != "" {
-		group.Prefix = mountPath + group.Prefix
+	if _, mountPath := h.app.servedBy(); mountPath != "" {
+		group.Prefix = getGroupPath(mountPath, group.Prefix)
 	}
 	for _, v := range handlers {
 		if err := v(group); err != nil {

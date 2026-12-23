@@ -151,9 +151,9 @@ func (reg *schemaRegistry) itemSchemas() bool {
 // ref registers a named struct type and returns a reference to it. The name is claimed first so
 // self-referencing types do not recurse; the component is built independent of registration order.
 func (reg *schemaRegistry) ref(t reflect.Type) map[string]any {
-	key := schemaKey{t: t, tag: reg.tagKey(), request: reg.request && reg.requestSpecific(t), strict: reg.strictFor(t)}
+	key := schemaKey{t: t, tag: reg.tagKey(), request: reg.request && reg.requestSpecific(t), strict: reg.strictFor(t), typed: reg.hidesFields(t)}
 	if hasCustomSchema(t, reg) && len(customSchemaModels(t, reg)) == 0 {
-		key.tag = tagJSON // the same schema under every tag
+		key.tag, key.typed = tagJSON, false // the same schema under every tag
 	}
 	return reg.component(&key, func() map[string]any {
 		if hasCustomSchema(t, reg) {
@@ -161,6 +161,12 @@ func (reg *schemaRegistry) ref(t reflect.Type) map[string]any {
 		}
 		return reg.strictSchema(t, structSchema(t, nil, reg))
 	})
+}
+
+// hidesFields reports whether t reaches a json:"-" field that the body of a typed route never fills, but the binder does
+// elsewhere.
+func (reg *schemaRegistry) hidesFields(t reflect.Type) bool {
+	return reg.request && reg.typedBody != nil && reg.tagKey() != tagJSON && newHiddenJSONTypes(t).reaches[t]
 }
 
 // component returns a reference to the component of key. The first reference calls describe for the schema.

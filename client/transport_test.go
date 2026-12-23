@@ -606,6 +606,42 @@ func TestDoRedirectsWithClient_StripsCredentialsCrossHost(t *testing.T) {
 	})
 }
 
+// TestDoRedirectsWithClient_HostHeader verifies that a custom Host header
+// follows a redirect only to the hostname and effective port of the initial URL.
+func TestDoRedirectsWithClient_HostHeader(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, from, location string
+		kept                 bool
+	}{
+		{name: "relative", from: "http://example.com/", location: "/next", kept: true},
+		{name: "hostname in another case", from: "http://example.com/", location: "http://EXAMPLE.com/", kept: true},
+		{name: "default port added", from: "http://example.com/", location: "http://example.com:80/", kept: true},
+		{name: "default port removed", from: "https://example.com:443/", location: "https://example.com/", kept: true},
+		{name: "same port, another scheme", from: "http://example.com:443/", location: "https://example.com/", kept: true},
+		{name: "IPv6 default port added", from: "http://[::1]/", location: "http://[::1]:80/", kept: true},
+		{name: "another scheme", from: "http://example.com/", location: "https://example.com/"},
+		{name: "another scheme with its port", from: "http://example.com/", location: "https://example.com:443/"},
+		{name: "IPv6 another scheme", from: "http://[::1]/", location: "https://[::1]/"},
+		{name: "another port", from: "http://example.com/", location: "http://example.com:8080/"},
+		{name: "subdomain", from: "http://example.com/", location: "http://www.example.com/"},
+		{name: "another host", from: "http://example.com/", location: "http://other.example/"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			req, resp := clientTestCReqResp(t)
+			req.SetRequestURI(tc.from)
+			req.Header.SetHost("api.example.com")
+			req.UseHostHeader = true
+
+			client := clientTestCRedirectStub(fasthttp.StatusFound, tc.location)
+			require.NoError(t, doRedirectsWithClient(req, resp, &redirectOptions{maxRedirects: 1}, client))
+			require.Equal(t, 2, client.CallCount())
+			require.Equal(t, tc.kept, req.UseHostHeader)
+		})
+	}
+}
+
 func TestDoRedirectsWithClient_DropsBuiltInHeadersWhateverTheirCase(t *testing.T) {
 	t.Parallel()
 	names := []string{

@@ -356,7 +356,7 @@ func testSimpleHandler(c fiber.Ctx) error {
 </Tabs>
 
 :::caution
-OnName, OnRoute, OnGroup, and OnGroupName are mount-sensitive. When you mount a sub-app that registers these hooks, the route and group paths it reports include the mount prefix, but only for routes and groups registered after the mount. The parent app's hooks do not run for the routes of its sub-apps.
+OnName, OnRoute, OnGroup, and OnGroupName are mount-sensitive. When you mount a sub-app that registers these hooks, the route and group paths it reports include the mount prefix, as do the `Params` and the `URL` of a route, but only for routes and groups registered after the mount. This covers every mount above the sub-app, up to the top-level app, whose routing settings the `URL` follows. The parent app's hooks do not run for the routes of its sub-apps.
 :::
 
 ## OnBind

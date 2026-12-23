@@ -320,6 +320,8 @@ fmt.Println(resp.String())
 
 **SetHeader** sets a single header field and its value, overriding any previously set header with the same key.
 
+A `Host` header, set here, with `AddHeader` or on the client, is sent in place of the host of the URL. The URL still decides where the request connects and, over TLS, which server name is verified. A redirect to a URL with another host or port drops it. A URL without a port has the default one of its scheme, so a redirect from `http://example.com` to `http://example.com:80` keeps the header, and one to `https://example.com` drops it.
+
 ```go title="Signature"
 func (r *Request) SetHeader(key, val string) *Request
 ```
@@ -883,7 +885,7 @@ func (r *Request) SetFormDataWithStruct(v any) *Request
 
 ### DelFormData
 
-**DelFormData** deletes one or more form data fields by their keys.
+**DelFormData** deletes one or more form data fields by their keys. It does not change the kind of body the request sends: one set with [SetJSON](#setjson) or [SetRawBody](#setrawbody), for example, stays.
 
 ```go title="Signature"
 func (r *Request) DelFormData(key ...string) *Request

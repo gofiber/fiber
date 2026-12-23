@@ -76,6 +76,7 @@ type Request struct {
 
 	isPathNormalizingDisabled bool
 	clientOwned               bool
+	hostHeaderSent            bool // the last send took its Host header from the request or client
 }
 
 // Method returns the HTTP method set in the Request.
@@ -420,8 +421,9 @@ func (r *Request) ResetPathParams() *Request {
 	return r
 }
 
-// dropSentHeaders removes headers copied from the client or generated for the previous body.
-// Run before user hooks so they can set those headers for the current send.
+// dropSentHeaders removes headers copied from the client or generated for the previous body, and
+// clears the UseHostHeader that a configured Host header set. Run before user hooks so they can
+// set those for the current send.
 func (r *Request) dropSentHeaders() {
 	header := &r.RawRequest.Header
 	for _, key := range r.clientHeaderKeys {
@@ -434,6 +436,10 @@ func (r *Request) dropSentHeaders() {
 		header.Del(headerAccept)
 	}
 	r.generatedContentType = ""
+	if r.hostHeaderSent {
+		r.RawRequest.UseHostHeader = false
+		r.hostHeaderSent = false
+	}
 }
 
 // SetJSON sets the request body to a JSON-encoded value.
@@ -556,10 +562,10 @@ func (r *Request) SetFormDataWithStruct(v any) *Request {
 	return r
 }
 
-// DelFormData deletes one or more form fields.
+// DelFormData deletes one or more form fields. It does not change the kind of
+// body the Request sends: one set with SetJSON or SetRawBody, for example, stays.
 func (r *Request) DelFormData(key ...string) *Request {
 	r.formData.DelData(key...)
-	r.resetBody(formBody)
 	return r
 }
 
@@ -745,6 +751,7 @@ func (r *Request) Reset() {
 	r.isPathNormalizingDisabled = false
 	r.clientHeaderKeys = r.clientHeaderKeys[:0]
 	r.generatedContentType = ""
+	r.hostHeaderSent = false
 
 	files := r.files
 	r.files = r.files[:0]

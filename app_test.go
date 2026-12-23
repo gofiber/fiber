@@ -719,6 +719,30 @@ func Test_App_All_Method_Test(t *testing.T) {
 	require.Panics(t, func() { app.Add([]string{"JANE"}, "/jane", testEmptyHandler) })
 }
 
+// Method tokens are case-sensitive (RFC 9110 Section 9.1), so a mixed-case
+// method listed in RequestMethods is registered, served and removed as listed.
+func Test_App_Add_MixedCaseCustomMethod(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		register func(app *App)
+		name     string
+	}{
+		{name: "Add", register: func(app *App) { app.Add([]string{"Purge"}, "/purge", testEmptyHandler) }},
+		{name: "All", register: func(app *App) { app.All("/purge", testEmptyHandler) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := New(Config{RequestMethods: append(append([]string{}, DefaultMethods...), "Purge")})
+			require.NotPanics(t, func() { tc.register(app) })
+			apptest.Expect(t, app, apptest.Req("Purge", "/purge"), StatusOK)
+
+			app.RemoveRoute("/purge")
+			app.RebuildTree()
+			apptest.Expect(t, app, apptest.Req("Purge", "/purge"), StatusNotFound)
+		})
+	}
+}
+
 func Test_App_GETOnly(t *testing.T) {
 	t.Parallel()
 	app := New(Config{GETOnly: true})
@@ -2918,6 +2942,12 @@ func Test_App_ReadBodyStream_BodyLimit(t *testing.T) {
 			apptest.ExpectBody(t, app, req, tc.status, strconv.Itoa(tc.size))
 		})
 	}
+}
+
+func Test_App_InlineCompression(t *testing.T) {
+	t.Parallel()
+	require.False(t, New().Server().InlineCompression, "opt-in, as in fasthttp")
+	require.True(t, New(Config{InlineCompression: true}).Server().InlineCompression)
 }
 
 func Test_App_DisablePreParseMultipartForm(t *testing.T) {
