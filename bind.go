@@ -77,9 +77,9 @@ type BindData struct {
 	MediaType string
 	// AutoHandling is set when the bind answers its own 400 (WithAutoHandling).
 	AutoHandling bool
-	// AfterNext is set for a bind after c.Next() returned, for one of the app's ErrorHandler or of a handler of another
-	// hook, and for one after a timeout answered the request. c.Route() is then the route matched last, and not the one of
-	// the handler that binds.
+	// AfterNext is true for a bind that runs after c.Next() has returned, in the app's ErrorHandler, in a handler of
+	// another hook, or after a timeout has answered the request. c.Route() then returns the last route the router
+	// matched, which may not be the route of the handler that binds.
 	AfterNext bool
 }
 
@@ -553,7 +553,8 @@ func (b *Bind) URI(out any) error {
 
 	defer releasePooledBinder(&binder.URIBinderPool, bind)
 
-	// The bind reads each parameter with Params, which a custom context may override.
+	// The bind calls Params for each parameter, because a custom context may override it. Those calls are not reported
+	// as reads.
 	if b.ctx.App().tellsReader.Load() && b.ctx.silenceReads() {
 		defer b.ctx.resumeReads()
 	}

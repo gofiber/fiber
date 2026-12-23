@@ -27,7 +27,7 @@ import (
 	"github.com/valyala/fasthttp/fasthttputil"
 )
 
-// answeredWith is the response documented for a body of a media type, described by schema, or by none when it is nil.
+// answeredWith is the documented response for a body of a media type. schema is nil if the body has none.
 func answeredWith(description, mediaType string, schema map[string]any) map[string]any {
 	entry := map[string]any{}
 	if schema != nil {
@@ -46,14 +46,14 @@ func (stubViews) Render(w io.Writer, _ string, _ any, _ ...string) error {
 	return err //nolint:wrapcheck // the writer's own error
 }
 
-// Test_OpenAPI_LearnEveryResponse pins what each way to answer documents: the responses of GET /x once it was requested,
-// and nothing else, so no placeholder is left beside them.
+// Test_OpenAPI_LearnEveryResponse pins what each way to answer documents. The expected responses are all that GET /x
+// has after it was requested, so no placeholder may be left next to them.
 func Test_OpenAPI_LearnEveryResponse(t *testing.T) {
 	t.Parallel()
 	text, user := fiber.MIMETextPlain, componentRef("learnUser")
 	files := fstest.MapFS{"a.png": {Data: []byte("\x89PNG\r\n")}}
 	location := map[string]any{"Location": map[string]any{
-		"description": "Where the client is sent", "schema": map[string]any{"type": "string", "format": "uri-reference"},
+		"description": "The URL the client is redirected to", "schema": map[string]any{"type": "string", "format": "uri-reference"},
 	}}
 	for _, tc := range []struct {
 		handler fiber.Handler
@@ -61,7 +61,7 @@ func Test_OpenAPI_LearnEveryResponse(t *testing.T) {
 		name    string
 	}{
 		{name: "a status", handler: func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusNotFound) }, want: map[string]any{
-			"200": answeredWith("OK", fiber.MIMEApplicationJSON, nil), // what a success is has not been seen
+			"200": answeredWith("OK", fiber.MIMEApplicationJSON, nil), // no success has been seen yet
 			"404": answeredWith("Not Found", text, stringSchema),
 		}},
 		{name: "no content", handler: func(c fiber.Ctx) error { return c.NoContent() }, want: map[string]any{"204": map[string]any{"description": "No Content"}}},
@@ -136,7 +136,7 @@ func Test_OpenAPI_LearnEveryResponse(t *testing.T) {
 			Learn(app)
 			app.Get("/x", tc.handler)
 			app.Use(New())
-			for range 2 { // what a second request shows is known
+			for range 2 { // a second request adds nothing
 				apptest.Do(t, app, apptest.Req(fiber.MethodGet, "/x"))
 			}
 			require.Equal(t, uint64(1), learnedRevision(app), "one response, learned once")
@@ -149,7 +149,7 @@ func Test_OpenAPI_LearnEveryResponse(t *testing.T) {
 	}
 }
 
-// Test_OpenAPI_LearnSkipsResponses pins the responses no route documents.
+// Test_OpenAPI_LearnSkipsResponses pins which responses are not documented on any route.
 func Test_OpenAPI_LearnSkipsResponses(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -206,8 +206,8 @@ func Test_OpenAPI_LearnSkipsResponses(t *testing.T) {
 	}
 }
 
-// Test_OpenAPI_LearnRefusals pins that what a Use handler answers in place of a route is documented on the route the
-// request was for, and on no other: this one lets /login through.
+// Test_OpenAPI_LearnRefusals pins that the answer of a Use handler that refuses a request is documented on the route
+// the request was for, and on no other. The one here lets /login through.
 func Test_OpenAPI_LearnRefusals(t *testing.T) {
 	t.Parallel()
 	for name, newApp := range map[string]func(config ...fiber.Config) *fiber.App{"default context": fiber.New, "custom context": learnCustomCtxApp} {
@@ -237,15 +237,15 @@ func Test_OpenAPI_LearnRefusals(t *testing.T) {
 	}
 }
 
-// learnCustomCtx is a custom context, as an application adds methods to it.
+// learnCustomCtx is a custom context like the ones applications use to add methods.
 type learnCustomCtx struct{ fiber.DefaultCtx }
 
 func learnCustomCtxApp(config ...fiber.Config) *fiber.App {
 	return fiber.NewWithCustomCtx(func(app *fiber.App) fiber.CustomCtx { return &learnCustomCtx{DefaultCtx: *fiber.NewDefaultCtx(app)} }, config...)
 }
 
-// Test_OpenAPI_LearnFillsIn pins that a declared response keeps what it says, and gets what it leaves open from what
-// the route answered.
+// Test_OpenAPI_LearnFillsIn pins that a declared response keeps what it says, and gets the rest from what the route
+// answered.
 func Test_OpenAPI_LearnFillsIn(t *testing.T) {
 	t.Parallel()
 	user, taken := componentRef("learnUser"), fiber.NewError(fiber.StatusConflict, "The name is taken")
@@ -302,7 +302,8 @@ func Test_OpenAPI_LearnFillsIn(t *testing.T) {
 	}
 }
 
-// Test_OpenAPI_LearnFillsInNoBody pins that a declared response sent without a body, and with a Location, says so.
+// Test_OpenAPI_LearnFillsInNoBody pins that a declared response that was sent with a Location and without a body is
+// documented like that.
 func Test_OpenAPI_LearnFillsInNoBody(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
@@ -317,8 +318,8 @@ func Test_OpenAPI_LearnFillsInNoBody(t *testing.T) {
 	require.Contains(t, chainHeaders(t, made), fiber.HeaderLocation)
 }
 
-// Test_OpenAPI_LearnTypedRouteAnswers pins that a typed route keeps what it documents, and learns the statuses it does
-// not: its errors, and the 400 of a request that does not bind as the app's error handler answers it.
+// Test_OpenAPI_LearnTypedRouteAnswers pins that a typed route keeps what it documents and learns the other statuses:
+// its errors, and the 400 that the app's error handler sends for a request that does not bind.
 func Test_OpenAPI_LearnTypedRouteAnswers(t *testing.T) {
 	t.Parallel()
 	app := fiber.New(fiber.Config{ErrorHandler: learnErrorHandler})
@@ -339,7 +340,7 @@ func Test_OpenAPI_LearnTypedRouteAnswers(t *testing.T) {
 	require.Equal(t, learnedError(), contentSchema(t, rfResp(t, spec, "/t", "post", "400")))
 }
 
-// Test_OpenAPI_LearnManyMediaTypes pins that a route that serves files of many types documents any type.
+// Test_OpenAPI_LearnManyMediaTypes pins that a route that serves files of many types is documented with any type.
 func Test_OpenAPI_LearnManyMediaTypes(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
@@ -367,8 +368,8 @@ func Test_OpenAPI_LearnManyMediaTypes(t *testing.T) {
 	require.Equal(t, []string{"*/*", fiber.MIMEApplicationJSON}, mediaTypes(), "the encoded one keeps its schema")
 }
 
-// Test_OpenAPI_LearnUpgrade pins that a WebSocket upgrade documents its 101, while a connection a handler took over for
-// something else, whose answer is not known, documents nothing.
+// Test_OpenAPI_LearnUpgrade pins that a WebSocket upgrade documents its 101. If a handler takes over the connection for
+// something else, its answer is not known and nothing is documented.
 func Test_OpenAPI_LearnUpgrade(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
@@ -380,7 +381,7 @@ func Test_OpenAPI_LearnUpgrade(t *testing.T) {
 	})
 	app.Use(New())
 	for _, status := range []string{"200", "101"} {
-		if resp, err := app.Test(apptest.Req(fiber.MethodGet, "/ws/"+status)); err == nil { // the connection is not answered over
+		if resp, err := app.Test(apptest.Req(fiber.MethodGet, "/ws/"+status)); err == nil { // no response comes over the connection
 			apptest.Body(t, resp)
 		}
 	}
@@ -388,7 +389,7 @@ func Test_OpenAPI_LearnUpgrade(t *testing.T) {
 		chainResponses(t, modelOperation(t, mountedSpec(t, app), "/ws/{status}", "get")))
 }
 
-// Test_OpenAPI_LearnNotModified pins what a conditional request adds beside the response it saves.
+// Test_OpenAPI_LearnNotModified pins what a conditional request adds to the documented response.
 func Test_OpenAPI_LearnNotModified(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
@@ -404,8 +405,8 @@ func Test_OpenAPI_LearnNotModified(t *testing.T) {
 	require.Equal(t, componentRef("learnUser"), contentSchema(t, rfResp(t, spec, "/x", "get", "200")))
 }
 
-// Test_OpenAPI_LearnNotModifiedAlone pins that a 304 does not tell what a success is: a client that has the document
-// may ask before any other does.
+// Test_OpenAPI_LearnNotModifiedAlone pins that a 304 does not count as a success. A client that has the document
+// already may be the first one to ask.
 func Test_OpenAPI_LearnNotModifiedAlone(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
@@ -416,8 +417,8 @@ func Test_OpenAPI_LearnNotModifiedAlone(t *testing.T) {
 	require.ElementsMatch(t, []string{"200", "304"}, rfKeys(chainResponses(t, modelOperation(t, mountedSpec(t, app), "/x", "get"))))
 }
 
-// Test_OpenAPI_LearnRefusalsByRedirect pins that a Use handler that sends a client elsewhere does not tell what a
-// success of the route is, while a route that redirects does.
+// Test_OpenAPI_LearnRefusalsByRedirect pins that a redirect by a Use handler does not count as a success of the route,
+// while a redirect by the route itself does.
 func Test_OpenAPI_LearnRefusalsByRedirect(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
@@ -439,14 +440,15 @@ func Test_OpenAPI_LearnRefusalsByRedirect(t *testing.T) {
 	require.ElementsMatch(t, []string{"303"}, statuses())
 }
 
-// Test_OpenAPI_LearnChangedAnswers pins that a value documents only the body it was sent as: not one a Use handler, or
-// the app's error handler, sends in its place under the same media type, but the compressed one.
+// Test_OpenAPI_LearnChangedAnswers pins that a value only documents the body it was sent as. A body that a Use handler
+// or the app's error handler sends in its place does not get its schema, even under the same media type. A compressed
+// body does.
 func Test_OpenAPI_LearnChangedAnswers(t *testing.T) {
 	t.Parallel()
 	user := map[string]any{"schema": componentRef("learnUser")}
 	for _, tc := range []struct {
 		use    fiber.Handler
-		want   map[string]any // what is documented of the JSON of the status
+		want   map[string]any // what is documented for the JSON of the status
 		name   string
 		status int // 200 when 0
 	}{
@@ -481,12 +483,12 @@ func Test_OpenAPI_LearnChangedAnswers(t *testing.T) {
 			}})
 			Learn(app)
 			app.Get("/x", tc.use, func(c fiber.Ctx) error {
-				c.Locals("user", "john") // a user value beside the note of what was encoded
+				c.Locals("user", "john") // a user value next to the note of what was encoded
 				return c.JSON(learnUser{Name: strings.Repeat("a", 1000)})
 			})
 			app.Use(New())
 			status := cmp.Or(tc.status, fiber.StatusOK)
-			for range 2 { // the first value of a route, and one it is known to send
+			for range 2 { // the first value of a route, and one that is known
 				resp := apptest.Expect(t, app, apptest.Req(fiber.MethodGet, "/x", apptest.WithHeader(fiber.HeaderAcceptEncoding, "gzip")), status)
 				require.Equal(t, tc.name == "compressed", resp.Header.Get(fiber.HeaderContentEncoding) != "")
 				content := requireMap(t, rfResp(t, mountedSpec(t, app), "/x", "get", strconv.Itoa(status))["content"])
@@ -496,8 +498,8 @@ func Test_OpenAPI_LearnChangedAnswers(t *testing.T) {
 	}
 }
 
-// Test_OpenAPI_LearnStatusAfterTheValue pins that a value sent under a status that is set after it does not bring the
-// other values of the status it was encoded under along.
+// Test_OpenAPI_LearnStatusAfterTheValue pins that if the status is set after the value was encoded, the final status
+// only gets that value, and not the other values known for the earlier status.
 func Test_OpenAPI_LearnStatusAfterTheValue(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
@@ -521,7 +523,7 @@ func Test_OpenAPI_LearnStatusAfterTheValue(t *testing.T) {
 	require.Len(t, contentSchema(t, rfResp(t, spec, "/x", "put", "200"))["anyOf"], 2)
 }
 
-// Test_OpenAPI_LearnValueInTime pins that a value is learned that a handler in timeout.New answers in time.
+// Test_OpenAPI_LearnValueInTime pins that a value is learned if a handler in timeout.New answers in time.
 func Test_OpenAPI_LearnValueInTime(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
@@ -532,7 +534,7 @@ func Test_OpenAPI_LearnValueInTime(t *testing.T) {
 	require.Equal(t, componentRef("learnUser"), contentSchema(t, rfResp(t, mountedSpec(t, app), "/x", "get", "200")))
 }
 
-// Test_OpenAPI_LearnEmptyAnswers pins that an answer without a body leaves the body of the others in the document.
+// Test_OpenAPI_LearnEmptyAnswers pins that an answer without a body does not remove the documented body of the others.
 func Test_OpenAPI_LearnEmptyAnswers(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
@@ -550,8 +552,8 @@ func Test_OpenAPI_LearnEmptyAnswers(t *testing.T) {
 	require.Equal(t, want, chainResponses(t, modelOperation(t, mountedSpec(t, app), "/x/{kind}", "get")))
 }
 
-// Test_OpenAPI_LearnTimedOutValue pins that a handler a timeout gave up on, which still encodes its answer, does not
-// write to the request while the handlers in front read it. The race detector is what fails here.
+// Test_OpenAPI_LearnTimedOutValue pins that an abandoned handler that still encodes its answer does not write to the
+// request while the handlers in front read it. If this breaks, the race detector fails the test.
 func Test_OpenAPI_LearnTimedOutValue(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
@@ -569,12 +571,12 @@ func Test_OpenAPI_LearnTimedOutValue(t *testing.T) {
 		return c.JSON(learnUser{})
 	}, timeout.Config{Timeout: time.Microsecond}))
 	for range 300 {
-		apptest.Do(t, app, apptest.Req(fiber.MethodGet, "/x")) // a 503, or a 200 of a handler that was just in time
+		apptest.Do(t, app, apptest.Req(fiber.MethodGet, "/x")) // a 503, or a 200 if the handler was just in time
 	}
 }
 
-// Test_OpenAPI_LearnMediaTypesOfClients pins that a route that answers with the media type a client sends keeps a few of
-// them, whether it encodes the value or not, and still learns what else it answers.
+// Test_OpenAPI_LearnMediaTypesOfClients pins that a route that answers with media types from the request only keeps a
+// few of them, whether it encodes the value or not, and that it still learns its other answers.
 func Test_OpenAPI_LearnMediaTypesOfClients(t *testing.T) {
 	t.Parallel()
 	for name, send := range map[string]func(c fiber.Ctx, mediaType string) error{
@@ -608,7 +610,8 @@ func Test_OpenAPI_LearnMediaTypesOfClients(t *testing.T) {
 	}
 }
 
-// Test_OpenAPI_LearnLeavesNoOrphans pins that an error the config describes leaves no schema of what was sent behind.
+// Test_OpenAPI_LearnLeavesNoOrphans pins that if the config describes an error, no unused schema of the value that was
+// sent is left in the document.
 func Test_OpenAPI_LearnLeavesNoOrphans(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
@@ -621,8 +624,8 @@ func Test_OpenAPI_LearnLeavesNoOrphans(t *testing.T) {
 	require.NotContains(t, modelSchemas(t, spec), "learnOther")
 }
 
-// Test_OpenAPI_LearnOverTheAppsErrorFormat pins that the format of errors that is only taken from the app's error
-// handler gives way to what a route was seen to send.
+// Test_OpenAPI_LearnOverTheAppsErrorFormat pins that what a route was seen to send wins over an error format that was
+// only taken from the app's error handler.
 func Test_OpenAPI_LearnOverTheAppsErrorFormat(t *testing.T) {
 	t.Parallel()
 	app := fiber.New(fiber.Config{ErrorHandler: ProblemErrorHandler})
@@ -640,8 +643,8 @@ func Test_OpenAPI_LearnOverTheAppsErrorFormat(t *testing.T) {
 	}, chainResponses(t, modelOperation(t, mountedSpec(t, app), "/x", "get")))
 }
 
-// Test_OpenAPI_LearnErrorsBesideProduces pins that the media type a route declares for its success does not replace the
-// format of the app's errors once the route was seen to answer one.
+// Test_OpenAPI_LearnErrorsBesideProduces pins that an error keeps the format of the app's errors after the route was
+// seen to answer it, even if the route declares a media type for its success.
 func Test_OpenAPI_LearnErrorsBesideProduces(t *testing.T) {
 	t.Parallel()
 	app := fiber.New(fiber.Config{ErrorHandler: ProblemErrorHandler})
@@ -655,7 +658,8 @@ func Test_OpenAPI_LearnErrorsBesideProduces(t *testing.T) {
 	require.Equal(t, want, chainResponses(t, modelOperation(t, mountedSpec(t, app), "/x", "get"))["404"])
 }
 
-// Test_OpenAPI_LearnForgetsTheLastRequest pins that what one request of a connection encoded says nothing of the next.
+// Test_OpenAPI_LearnForgetsTheLastRequest pins that what one request of a connection encoded does not affect the next
+// one.
 func Test_OpenAPI_LearnForgetsTheLastRequest(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()

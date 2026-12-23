@@ -1513,9 +1513,9 @@ func Test_Timeout_CopyCtx(t *testing.T) {
 	require.NotNil(t, fctx.LastTimeoutErrorResponse())
 }
 
-// Test_Timeout_HooksWhileTheHandlerRunsOn pins that a handler that was given up on and the middleware in front of it
-// can read a request at the same time with a hook that reports reads, and that neither is reported from then on. The
-// race detector is what fails here.
+// Test_Timeout_HooksWhileTheHandlerRunsOn pins that an abandoned handler and the middleware in front of it can read a
+// request at the same time while a hook reports reads, and that none of their reads is reported from then on. If this
+// breaks, the race detector fails the test.
 func Test_Timeout_HooksWhileTheHandlerRunsOn(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()

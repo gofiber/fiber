@@ -157,9 +157,9 @@ func middlewareInFile(file string) (middlewareKind, bool) {
 	return 0, false
 }
 
-// handlerMiddleware lists the recognized middleware among handlers, in their order: Fiber's own by the file they were
-// compiled from, with the settings their constructor recorded, and the ones of Config.Middleware by the code of their
-// constructor.
+// handlerMiddleware lists the recognized middleware among handlers, in order. Fiber's own middleware is recognized by
+// the file it was compiled from and comes with the settings that its constructor recorded. The middleware of
+// Config.Middleware is recognized by the code of its constructor.
 func handlerMiddleware(handlers []fiber.Handler, custom map[codeSite]middlewareKind) []chainLink {
 	var links []chainLink
 	for _, handler := range handlers {
@@ -205,8 +205,8 @@ func siteOf(handler fiber.Handler) codeSite {
 type coveringMiddleware struct {
 	prefix  string
 	domain  string
-	learned []bindDoc     // the binds Learn learned for the Use route
-	reads   []learnedRead // what Learn learned that it reads by name
+	learned []bindDoc     // the binds learned for the Use route
+	reads   []learnedRead // the reads learned for the Use route
 	links   []chainLink
 }
 
@@ -215,8 +215,8 @@ func (cover *coveringMiddleware) covers(route *fiber.Route, host string, equal s
 	return hostCovers(cover.domain, host) && coversRoute(cover.prefix, route.Path, equal)
 }
 
-// coveringBinds returns the binds learned for the Use routes that cover the route, in registration order. One of the path
-// parameters is that of the route only when the patterns have those they share at the same place.
+// coveringBinds returns the binds learned for the Use routes that cover the route, in registration order. A bind of
+// path parameters is left out if the two patterns have a shared parameter in different positions.
 func coveringBinds(covering []coveringMiddleware, route *fiber.Route, equal segmentEqual) []bindDoc {
 	host, _ := effectiveHost(route.Domains())
 	var learned []bindDoc
@@ -398,8 +398,8 @@ func literalSatisfies(constraint, literal string) bool {
 	}
 }
 
-// middlewareOn lists the recognized middleware every request to a route passes, outermost first: that of the Use routes
-// that cover it, then its own. What Config.InferMiddleware leaves out for the route is not in it.
+// middlewareOn lists the recognized middleware that every request to a route passes through, outermost first: that of
+// the Use routes that cover it, then its own. Middleware that Config.InferMiddleware rejects for the route is left out.
 func middlewareOn(covering []coveringMiddleware, route *fiber.Route, policy *routePolicy) []chainLink {
 	var links []chainLink
 	host, _ := effectiveHost(route.Domains())
@@ -463,10 +463,11 @@ func errorResponse(description string, cfg *Config, reg *schemaRegistry) respons
 	return resp
 }
 
-// errorContent is the content of an error response of the route: what the config says that errors look like. When the
-// config only took that from the app's error handler, it adds what the middleware in front of the route refuses a
-// request with itself, which that handler never sees, and leaves the app's format out of a status that nothing else
-// answers. declared is set for a status the route declares, which its handlers may answer too.
+// errorContent returns the content of an error response of the route, in the error format of the config. If the config
+// took that format from the app's error handler, there may be middleware in front of the route that writes its own
+// refusals, which that handler never sees. The media types of those refusals are added, and the app's format is left
+// out of a status that nothing else answers. declared is set for a status that the route declares, because its handlers
+// may answer it too.
 func (f *routeFacts) errorContent(status string, declared bool, cfg *Config, reg *schemaRegistry) map[string]map[string]any { //nolint:revive // flag-parameter: declared is a property of the response
 	content := errorResponse("", cfg, reg).Content
 	if !cfg.errorsOfApp {
@@ -482,9 +483,9 @@ func (f *routeFacts) errorContent(status string, declared bool, cfg *Config, reg
 	return content
 }
 
-// applyErrorSchema gives a declared error response that documents no body the error media type and schema
-// of the config, as the responses the app's error handler writes have. When the config only took them from that handler,
-// an answer the route was seen to give is left as it was sent.
+// applyErrorSchema gives declared error responses without a documented body the error media type and schema of the
+// config, because that is what the app's error handler writes. If the config took them from that handler, a response
+// that was learned is left as it was sent.
 func applyErrorSchema(responses map[string]response, declared map[string]RouteResponse, facts *routeFacts, cfg *Config, reg *schemaRegistry) {
 	if cfg.ErrorSchema == nil || cfg.ErrorProduces == "" {
 		return
@@ -511,7 +512,7 @@ func applyMiddlewareResponses(responses map[string]response, method string, fact
 	set, authReplaced := facts.chain, facts.authReplaced
 	reportsWindow := !cfg.DisableRateLimitHeaders && facts.anySetting(kindLimiter, func(info *handlerinfo.Info) bool { return !info.NoHeaders })
 	readsOnly := method == fiber.MethodGet || method == fiber.MethodHead
-	// refuse adds a status that a middleware refuses a request with.
+	// refuse adds a status with which a middleware refuses requests.
 	refuse := func(status, description string) {
 		if _, ok := responses[status]; !ok {
 			responses[status] = response{Description: description, Content: facts.errorContent(status, false, cfg, reg)}
@@ -546,7 +547,7 @@ func applyMiddlewareResponses(responses map[string]response, method string, fact
 		addHeader(&resp, fiber.HeaderWWWAuthenticate, headerObject("The authentication challenge", schemaTypeString))
 		responses["401"] = resp
 	}
-	// A csrf middleware that checks the origin instead of a token lets fewer methods through, not a QUERY among them.
+	// A csrf middleware that checks the origin instead of a token also refuses a QUERY.
 	checksOrigin := !readsOnly && method != fiber.MethodOptions
 	if facts.anySetting(kindCSRF, func(info *handlerinfo.Info) bool { return !isSafeMethod(method) || (info.NoToken && checksOrigin) }) {
 		refuse("403", "Forbidden")
@@ -575,7 +576,7 @@ func applyMiddlewareResponses(responses map[string]response, method string, fact
 	}
 	replays := !isSafeMethod(method)
 	needsKey := replays && facts.anySetting(kindIdempotency, func(info *handlerinfo.Info) bool { return info.RequireKey })
-	if needsKey || set.has(kindPaginate) { // which refuses a cursor that is none whatever its settings
+	if needsKey || set.has(kindPaginate) { // paginate refuses a malformed cursor whatever its settings are
 		refuse("400", "Bad Request")
 	}
 	retired := facts.retirement()
@@ -604,7 +605,7 @@ func applyMiddlewareResponses(responses map[string]response, method string, fact
 		}
 		for _, info := range facts.settings(kindIdempotency) {
 			if info.ReplayHeader != "" && replays && success {
-				addHeader(&resp, info.ReplayHeader, headerObject("Set to true when the response is replayed for a key sent before", schemaTypeString))
+				addHeader(&resp, info.ReplayHeader, headerObject("Set to true if the response is a replay for a key that was sent before", schemaTypeString))
 			}
 		}
 		if !retired.Deprecation.IsZero() {
@@ -614,7 +615,7 @@ func applyMiddlewareResponses(responses map[string]response, method string, fact
 			addHeader(&resp, fiber.HeaderSunset, headerObject("When the operation is expected to stop answering (RFC 8594)", schemaTypeString))
 		}
 		if retired.Links {
-			addHeader(&resp, fiber.HeaderLink, headerObject("Links to the policy the operation is retired by", schemaTypeString))
+			addHeader(&resp, fiber.HeaderLink, headerObject("Links to the policy under which the operation is retired", schemaTypeString))
 		}
 		if pageLinks && success {
 			addHeader(&resp, fiber.HeaderLink, headerObject("Links to the other pages (RFC 8288)", schemaTypeString))

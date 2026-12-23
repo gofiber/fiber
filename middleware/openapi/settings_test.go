@@ -33,13 +33,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// keyAuthFrom is the keyauth middleware reading its key with extractor.
+// keyAuthFrom is a keyauth middleware that reads its key with extractor.
 func keyAuthFrom(extractor extractors.Extractor) fiber.Handler {
 	return keyauth.New(keyauth.Config{Extractor: extractor, Validator: func(fiber.Ctx, string) (bool, error) { return true, nil }})
 }
 
-// Test_OpenAPI_KeyAuthSettings pins that the document says where a keyauth middleware reads its key from: one scheme
-// for each source, any of which lets a request in.
+// Test_OpenAPI_KeyAuthSettings pins that the document says where a keyauth middleware reads its key from, with one
+// scheme for each source. Any one of them is enough.
 func Test_OpenAPI_KeyAuthSettings(t *testing.T) {
 	t.Parallel()
 	apiKey := func(in, name string) map[string]any { return map[string]any{"type": "apiKey", "in": in, "name": name} }
@@ -142,8 +142,9 @@ func Test_OpenAPI_KeyAuthSettings(t *testing.T) {
 	}
 }
 
-// Test_OpenAPI_SettingsPerRoute pins that each route shows the instances it is behind, on the route, a group, a mounted
-// app or a domain, as its answers do, and that the name of a key does not depend on the order of the routes.
+// Test_OpenAPI_SettingsPerRoute pins that each route documents the instances in front of it, whether they are on the
+// route, a group, a mounted app or a domain, and that its answers agree. The name of a key must not depend on the order
+// of the routes.
 func Test_OpenAPI_SettingsPerRoute(t *testing.T) {
 	t.Parallel()
 	id := func(header string) fiber.Handler { return requestid.New(requestid.Config{Header: header}) }
@@ -176,8 +177,8 @@ func Test_OpenAPI_SettingsPerRoute(t *testing.T) {
 	}
 }
 
-// Test_OpenAPI_MiddlewareSettings compares, for each middleware, the parameters, the response headers and the statuses
-// documented for an instance with settings of its own.
+// Test_OpenAPI_MiddlewareSettings compares the documented parameters, response headers and statuses for an instance of
+// each middleware with settings of its own.
 func Test_OpenAPI_MiddlewareSettings(t *testing.T) {
 	t.Parallel()
 	limited := limiter.New(limiter.Config{DisableHeaders: true})
@@ -293,8 +294,8 @@ func Test_OpenAPI_HealthcheckSettings(t *testing.T) {
 	}
 }
 
-// Test_OpenAPI_SettingsAddUp pins that a route behind two instances of one middleware documents what both do, as its
-// answers show.
+// Test_OpenAPI_SettingsAddUp pins that a route behind two instances of one middleware documents what both of them do,
+// and that its answers agree.
 func Test_OpenAPI_SettingsAddUp(t *testing.T) {
 	t.Parallel()
 	past, future := time.Now().Add(-time.Hour), time.Now().Add(time.Hour)
@@ -355,8 +356,8 @@ func Test_OpenAPI_SettingsAddUp(t *testing.T) {
 	}
 }
 
-// Test_OpenAPI_DeprecationDatePasses pins that the document a running app serves says that a route is deprecated once
-// its date has passed, though nothing else about the app changed.
+// Test_OpenAPI_DeprecationDatePasses pins that the document of a running app marks a route as deprecated once its date
+// has passed, even if nothing else about the app has changed.
 func Test_OpenAPI_DeprecationDatePasses(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
@@ -371,8 +372,9 @@ func Test_OpenAPI_DeprecationDatePasses(t *testing.T) {
 	require.False(t, deprecated("/later"))
 }
 
-// Test_OpenAPI_StrictRouteLeavesOutMiddlewareQueries pins that a strict typed route, which refuses a query parameter
-// its request does not declare, does not document those of the middleware in front of it.
+// Test_OpenAPI_StrictRouteLeavesOutMiddlewareQueries pins that a strict typed route does not document the query
+// parameters of the middleware in front of it, because it refuses every query parameter that its request does not
+// declare.
 func Test_OpenAPI_StrictRouteLeavesOutMiddlewareQueries(t *testing.T) {
 	t.Parallel()
 	type filter struct {
@@ -411,7 +413,7 @@ func Test_OpenAPI_CrossOriginProtectionOfQuery(t *testing.T) {
 }
 
 // Test_OpenAPI_DeprecationSettings pins that a route behind the deprecation middleware is deprecated once its date has
-// passed, and documents the headers that are configured.
+// passed, and that it documents the configured headers.
 func Test_OpenAPI_DeprecationSettings(t *testing.T) {
 	t.Parallel()
 	past, future := time.Now().Add(-time.Hour), time.Now().Add(time.Hour)
@@ -443,7 +445,7 @@ func Test_OpenAPI_DeprecationSettings(t *testing.T) {
 }
 
 // Test_OpenAPI_PaginateSettings pins that a route behind the paginate middleware documents the query parameters it
-// reads, with the names, the defaults and, where it refuses other values, the bounds it is configured with.
+// reads, with their configured names and defaults, and with their bounds if it refuses other values.
 func Test_OpenAPI_PaginateSettings(t *testing.T) {
 	t.Parallel()
 	integer := func(keywords map[string]any) map[string]any {
@@ -497,8 +499,8 @@ func Test_OpenAPI_PaginateSettings(t *testing.T) {
 	}
 }
 
-// Test_OpenAPI_TitleFromAppName pins that the document and the UI page are titled after the app, unless Config.Title
-// titles them, and that two apps that share a handler keep their own.
+// Test_OpenAPI_TitleFromAppName pins that the document and the UI page have the name of the app as their title, unless
+// Config.Title is set, and that two apps that share a handler keep their own titles.
 func Test_OpenAPI_TitleFromAppName(t *testing.T) {
 	t.Parallel()
 	shared := New()
@@ -530,13 +532,13 @@ func Test_OpenAPI_TitleFromAppName(t *testing.T) {
 	require.Contains(t, string(data), `"title":"Shop"`)
 }
 
-// Test_OpenAPI_TagsFromPaths pins the tags of routes that no group tags: the first segment of the path that names
-// something, once at least two operations share it.
+// Test_OpenAPI_TagsFromPaths pins the tags of routes without a group tag: the first segment of the path that names
+// something, if at least two operations share it.
 func Test_OpenAPI_TagsFromPaths(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		register func(app *fiber.App)
-		want     map[string][]any // by path of a GET operation, the tags; none for an untagged one
+		want     map[string][]any // the tags by the path of a GET operation; none for an untagged one
 		name     string
 		cfg      Config
 	}{
@@ -597,8 +599,8 @@ func Test_OpenAPI_TagsFromPaths(t *testing.T) {
 	}
 }
 
-// Test_OpenAPI_ProblemDetailsFromTheApp pins that errors are documented as problem details when the app answers them
-// with ProblemErrorHandler, unless the config describes them.
+// Test_OpenAPI_ProblemDetailsFromTheApp pins that errors are documented as problem details if the app uses
+// ProblemErrorHandler, unless the config describes them.
 func Test_OpenAPI_ProblemDetailsFromTheApp(t *testing.T) {
 	t.Parallel()
 	wrapped := func(c fiber.Ctx, err error) error { c.Set("X-Failed", "1"); return ProblemErrorHandler(c, err) }
@@ -630,8 +632,8 @@ func Test_OpenAPI_ProblemDetailsFromTheApp(t *testing.T) {
 	}
 }
 
-// Test_OpenAPI_ProblemDetailsOverConfigDefault pins that New without a Config documents errors as the app answers them
-// too, unless ConfigDefault has a schema for them.
+// Test_OpenAPI_ProblemDetailsOverConfigDefault pins that New without a Config also documents errors in the format of
+// the app, unless ConfigDefault has a schema for them.
 //
 // conventions:ignore parallel: it sets ConfigDefault, which every test that calls New() without a Config reads
 func Test_OpenAPI_ProblemDetailsOverConfigDefault(t *testing.T) {
@@ -660,8 +662,8 @@ func Test_OpenAPI_ProblemDetailsOverConfigDefault(t *testing.T) {
 	}
 }
 
-// Test_OpenAPI_ProblemDetailsAndRefusals pins that what a middleware answers itself, as text, is not documented as the
-// problem details the app's error handler writes, unless the config says that every error is one.
+// Test_OpenAPI_ProblemDetailsAndRefusals pins that a refusal that a middleware writes itself, as text, is not
+// documented as the problem details of the app's error handler, unless the config says that every error is one.
 func Test_OpenAPI_ProblemDetailsAndRefusals(t *testing.T) {
 	t.Parallel()
 	valid := func(fiber.Ctx, string) (bool, error) { return true, nil }
@@ -672,10 +674,10 @@ func Test_OpenAPI_ProblemDetailsAndRefusals(t *testing.T) {
 	text, problem := fiber.MIMETextPlainCharsetUTF8, MIMEApplicationProblemJSON
 	for _, tc := range []struct {
 		handler fiber.Handler
-		behind  fiber.Handler // one behind it, passThrough when nil
+		behind  fiber.Handler // the handler behind it, passThrough when nil
 		name    string
-		want    string // what the request below is answered with
-		also    string // what another one can be answered with
+		want    string // the media type of the answer to the request below
+		also    string // the media type of another possible answer
 		before  int    // how many requests are let through before one is refused
 		status  int
 	}{
@@ -721,14 +723,14 @@ func Test_OpenAPI_ProblemDetailsAndRefusals(t *testing.T) {
 			}
 			require.ElementsMatch(t, want, mediaTypes(Config{}, "/x"))
 			if !slices.Contains(want, problem) {
-				want = append(want, problem) // the route declares that it answers with the status as well
+				want = append(want, problem) // the route declares that it answers with this status too
 			}
 			for _, path := range []string{"/declared", "/described"} {
 				require.ElementsMatch(t, want, mediaTypes(Config{}, path), path)
 				require.Equal(t, []string{problem}, mediaTypes(Config{ProblemDetails: true}, path), "the config says so")
 			}
 
-			// What the document says is what is sent.
+			// The answer has to match the document.
 			app := newApp()
 			for range tc.before {
 				apptest.Expect(t, app, apptest.Req(fiber.MethodPost, "/x"), fiber.StatusOK)

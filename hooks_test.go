@@ -1047,8 +1047,8 @@ func Test_Hook_OnEncodeSkipsAFailedEncode(t *testing.T) {
 	require.Error(t, c.XML(map[string]any{"a": 1}))
 }
 
-// Test_Hook_OnEncodeHandlers pins that the handlers run in the order they were registered, over several OnEncode
-// calls, and that a nil handler is dropped rather than called: with nil ones only, nothing is stored to run.
+// Test_Hook_OnEncodeHandlers pins that the handlers run in the order they were registered, over several OnEncode calls,
+// and that nil handlers are dropped. If all of them are nil, nothing is stored.
 func Test_Hook_OnEncodeHandlers(t *testing.T) {
 	t.Parallel()
 	app := New()
@@ -1063,8 +1063,8 @@ func Test_Hook_OnEncodeHandlers(t *testing.T) {
 	require.Equal(t, []int{1, 2, 3}, order)
 }
 
-// Test_Hook_OnEncodeHandlerEncodes pins that what a handler encodes with the context it receives is not reported, so
-// a handler that answers does not run again for its own answer, and that the reports resume after a handler panics.
+// Test_Hook_OnEncodeHandlerEncodes pins that a handler can encode with the context it receives without triggering
+// itself, and that encodes are reported again after a handler panics.
 func Test_Hook_OnEncodeHandlerEncodes(t *testing.T) {
 	t.Parallel()
 	app := New()
@@ -1102,8 +1102,8 @@ func Test_Hook_OnEncodeCustomCtx(t *testing.T) {
 	require.IsType(t, &customCtx{}, got, "the context the app's handlers receive")
 }
 
-// Test_Hook_OnEncodeWhileEncoding registers handlers while other goroutines encode, for the race detector: the
-// methods read the handlers without a lock.
+// Test_Hook_OnEncodeWhileEncoding registers handlers while other goroutines encode. The methods read the handlers
+// without a lock, so this is a test for the race detector.
 func Test_Hook_OnEncodeWhileEncoding(t *testing.T) {
 	t.Parallel()
 	app := New()
@@ -1128,8 +1128,8 @@ func Test_Hook_OnEncodeWhileEncoding(t *testing.T) {
 	require.Equal(t, int64(10), reported.Load(), "an encode after the registrations runs every handler")
 }
 
-// Test_Hook_OnResponse pins that the hook runs once for each request that reached the router, however it was
-// answered, and sees the response as the client gets it.
+// Test_Hook_OnResponse pins that the hook runs once for each request that reached the router, whoever answered it, and
+// that it sees the response as the client gets it.
 func Test_Hook_OnResponse(t *testing.T) {
 	t.Parallel()
 	text := MIMETextPlainCharsetUTF8
@@ -1183,7 +1183,7 @@ func Test_Hook_OnResponse(t *testing.T) {
 				require.Equal(t, tc.body, apptest.Body(t, resp))
 				require.Len(t, got, 1, "once for each request")
 				if tc.mediaType == "" {
-					got[0].mediaType = "" // what a response without content would be sent as, had it any
+					got[0].mediaType = "" // the default for a response without content, which is not sent
 				}
 				require.Equal(t, seen{route: tc.route, status: tc.status, mediaType: tc.mediaType, body: tc.body}, got[0])
 			})
@@ -1200,8 +1200,8 @@ func Test_Hook_OnResponseChangesTheResponse(t *testing.T) {
 	require.Equal(t, "418", resp.Header.Get("X-Status"), "it runs before the response is written, and after the error handler")
 }
 
-// Test_Hook_OnResponseSkips pins the requests the hook does not run for: one the server refuses before it is routed,
-// and one a timeout answered, whose handler may still be writing the response it sees.
+// Test_Hook_OnResponseSkips pins that the hook does not run for a request that the server refuses before routing it, or
+// for one that a timeout answered, because its handler may still be writing the response.
 func Test_Hook_OnResponseSkips(t *testing.T) {
 	t.Parallel()
 	for kind, newApp := range map[string]func(config ...Config) *App{"default": New, "custom": ctxTestACustomApp} {
@@ -1218,8 +1218,8 @@ func Test_Hook_OnResponseSkips(t *testing.T) {
 	}
 }
 
-// Test_Hook_OnResponseAbandoned pins that the hook runs for a context its handler keeps, as the sse middleware does for
-// the stream it answers with: nothing but the server writes the response once the handler has returned.
+// Test_Hook_OnResponseAbandoned pins that the hook runs even if the handler keeps the context, as the sse middleware
+// does for its stream. Once such a handler has returned, only the server writes the response.
 func Test_Hook_OnResponseAbandoned(t *testing.T) {
 	t.Parallel()
 	app := New()
@@ -1231,7 +1231,7 @@ func Test_Hook_OnResponseAbandoned(t *testing.T) {
 }
 
 // Test_Hook_OnResponseHandlers pins that the handlers run in the order they were registered, over several OnResponse
-// calls, and that a nil handler is dropped rather than called: with nil ones only, nothing is stored to run.
+// calls, and that nil handlers are dropped. If all of them are nil, nothing is stored.
 func Test_Hook_OnResponseHandlers(t *testing.T) {
 	t.Parallel()
 	app := New()
@@ -1258,8 +1258,8 @@ func onReadApps() map[string]func(config ...Config) *App {
 	}
 }
 
-// Test_Hook_OnReadReportsEachRead reads each source with the method of Ctx and with the generic function, and compares
-// what the hook is told: one read each, with the type the value is parsed into.
+// Test_Hook_OnReadReportsEachRead reads each source with the method of Ctx and with the generic function. The hook has
+// to be told of each read once, with the type the value is parsed into.
 func Test_Hook_OnReadReportsEachRead(t *testing.T) {
 	t.Parallel()
 	text, number, file := reflect.TypeFor[string](), reflect.TypeFor[int](), reflect.TypeFor[*multipart.FileHeader]()
@@ -1312,8 +1312,8 @@ func Test_Hook_OnReadReportsEachRead(t *testing.T) {
 	}
 }
 
-// Test_Hook_OnReadTellsTheReader pins which handler a read is reported of: the one at Handler of c.Route(), but for a
-// read AfterNext, whose reader is one in front of it. Binds tell the same.
+// Test_Hook_OnReadTellsTheReader pins which handler a read is attributed to. That is the one at index Handler of
+// c.Route(), unless AfterNext is set, which means that a handler in front of it reads. The same goes for binds.
 func Test_Hook_OnReadTellsTheReader(t *testing.T) {
 	t.Parallel()
 	type seen struct {
@@ -1355,7 +1355,7 @@ func Test_Hook_OnReadTellsTheReader(t *testing.T) {
 		register func(app *App)
 		name     string
 		target   string
-		want     []seen // of the reads; the binds after a handler's own after are checked beside them
+		want     []seen // the reads; the binds that follow them are checked as well
 	}{
 		{name: "a chain", target: "/a/x", register: func(app *App) {
 			app.Use("/a", read("use", onNext))
@@ -1425,8 +1425,8 @@ func Test_Hook_OnReadTellsTheReader(t *testing.T) {
 	}
 }
 
-// Test_Hook_OnReadOfAStream pins that the handler of a stream, which runs once the middleware in front returned, is
-// still the reader: it keeps the context, as the sse middleware does.
+// Test_Hook_OnReadOfAStream pins that the handler of a stream still counts as the reader, although it runs after the
+// middleware in front has returned. It keeps the context, as the sse middleware does.
 func Test_Hook_OnReadOfAStream(t *testing.T) {
 	t.Parallel()
 	for kind, newApp := range onReadApps() {
@@ -1453,15 +1453,15 @@ func Test_Hook_OnReadOfAStream(t *testing.T) {
 	}
 }
 
-// Test_Hook_OnReadOfHooks pins that what the handlers of the other hooks read and bind is not taken for that of the
-// handler they interrupt, or that answered.
+// Test_Hook_OnReadOfHooks pins that reads and binds by the handlers of other hooks are not attributed to the route
+// handler that is running or that has answered.
 func Test_Hook_OnReadOfHooks(t *testing.T) {
 	t.Parallel()
 	for kind, newApp := range onReadApps() {
 		t.Run(kind, func(t *testing.T) {
 			t.Parallel()
 			app := newApp()
-			got := map[string]bool{} // whether each read, and the bind behind it, is AfterNext
+			got := map[string]bool{} // whether each read and the bind after it have AfterNext set
 			look := func(c Ctx, key string) {
 				c.Get(key)
 				var h struct {
@@ -1490,8 +1490,8 @@ func Test_Hook_OnReadOfHooks(t *testing.T) {
 	}
 }
 
-// Test_Hook_OnReadLeavesOutBinds pins that a bind is not reported as reads: OnBind reports it, also when it reads the
-// route parameters with the Params method of a custom context.
+// Test_Hook_OnReadLeavesOutBinds pins that a bind is reported by OnBind only and not as reads, even though it reads the
+// route parameters with the Params method of the context.
 func Test_Hook_OnReadLeavesOutBinds(t *testing.T) {
 	t.Parallel()
 	for kind, newApp := range onReadApps() {
@@ -1527,7 +1527,7 @@ func Test_Hook_OnReadLeavesOutBinds(t *testing.T) {
 	}
 }
 
-// onReadStream is a body that is made when the server first reads it.
+// onReadStream is a body that is produced when the server first reads it.
 type onReadStream struct {
 	value func() string
 	body  *strings.Reader
@@ -1542,8 +1542,8 @@ func (s *onReadStream) Read(p []byte) (int, error) {
 
 func passHandler(c Ctx) error { return c.Next() }
 
-// Test_Hook_OnReadWhileStreaming pins that a goroutine that writes a stream may read the request while the middleware
-// in front does, with the hook on. The race detector is what fails here.
+// Test_Hook_OnReadWhileStreaming pins that with the hook on, a goroutine that writes a stream can read the request at
+// the same time as the middleware in front. If this breaks, the race detector fails the test.
 func Test_Hook_OnReadWhileStreaming(t *testing.T) {
 	t.Parallel()
 	app := New()
@@ -1569,8 +1569,8 @@ func Test_Hook_OnReadWhileStreaming(t *testing.T) {
 	}
 }
 
-// Test_Hook_OnReadSkips pins what is not reported: what the core reads itself, and what a handler of the hook reads
-// with the context it receives.
+// Test_Hook_OnReadSkips pins that reads by the core itself are not reported, and neither are reads by a handler of the
+// hook with the context it receives.
 func Test_Hook_OnReadSkips(t *testing.T) {
 	t.Parallel()
 	for kind, newApp := range onReadApps() {
@@ -1602,7 +1602,8 @@ func Test_Hook_OnReadSkips(t *testing.T) {
 	}
 }
 
-// Test_Hook_OnReadSkipsPathValues pins that the params Fiber hands every net/http handler as path values are no reads.
+// Test_Hook_OnReadSkipsPathValues pins that handing the params to a net/http handler as path values does not count as
+// reading them.
 func Test_Hook_OnReadSkipsPathValues(t *testing.T) {
 	t.Parallel()
 	for kind, newApp := range onReadApps() {
@@ -1621,7 +1622,7 @@ func Test_Hook_OnReadSkipsPathValues(t *testing.T) {
 	}
 }
 
-// Test_Hook_OnReadOfTheNextRequest pins that a context which is used again tells nothing of the request before.
+// Test_Hook_OnReadOfTheNextRequest pins that a reused context keeps nothing from the previous request.
 func Test_Hook_OnReadOfTheNextRequest(t *testing.T) {
 	t.Parallel()
 	c := apptest.CtxAs[*DefaultCtx](t, New())
@@ -1631,7 +1632,7 @@ func Test_Hook_OnReadOfTheNextRequest(t *testing.T) {
 	require.False(t, c.isAfterNext())
 }
 
-// Test_Params_WithoutHook pins that the generic function reads the same on each kind of context when no hook is told.
+// Test_Params_WithoutHook pins that the generic Params works on each kind of context without a hook.
 func Test_Params_WithoutHook(t *testing.T) {
 	t.Parallel()
 	for kind, newApp := range onReadApps() {
@@ -1644,8 +1645,8 @@ func Test_Params_WithoutHook(t *testing.T) {
 	}
 }
 
-// Test_Hook_OnReadHandlers pins that the handlers run in the order they were registered, that a nil one is dropped, and
-// that the reads after one that panicked are reported again.
+// Test_Hook_OnReadHandlers pins that the handlers run in the order they were registered, that nil handlers are dropped,
+// and that reads are reported again after a handler panics.
 func Test_Hook_OnReadHandlers(t *testing.T) {
 	t.Parallel()
 	app := New()

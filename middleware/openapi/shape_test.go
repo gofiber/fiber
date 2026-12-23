@@ -41,9 +41,9 @@ type shapePage struct {
 }
 
 type shapeWrapped struct {
-	shapePage // unexported and embedded: encoding/json still writes its exported fields
+	shapePage // unexported, but embedded: encoding/json still writes its exported fields
 	*shapeAccount
-	private  any //nolint:unused // read by no encoder, so by no shape either
+	private  any //nolint:unused // no encoder reads it, so a shape does not either
 	Internal any `json:"-"`
 	Hidden   any `json:"hidden" openapi:"-"`
 }
@@ -53,7 +53,7 @@ type shapeNode struct {
 	Next  []shapeNode `json:"next"`
 }
 
-// shapeTree holds itself and nothing untyped.
+// shapeTree contains itself and nothing untyped.
 type shapeTree struct {
 	Name     string
 	Children []shapeTree
@@ -67,7 +67,7 @@ type shapeMoney struct{ Raw any }
 
 func (shapeMoney) MarshalJSON() ([]byte, error) { return []byte(`"1.00"`), nil }
 
-// shapeOf observes values in turn, as the responses of one route.
+// shapeOf observes values one after another, like the responses of one route.
 func shapeOf(values ...any) *valueShape {
 	var shape *valueShape
 	for _, value := range values {
@@ -120,8 +120,8 @@ func sketch(shape *valueShape) string {
 	return strings.Join(forms, " | ")
 }
 
-// requireCombines asserts that the shapes of single values combine into the shape of all of them, which has the sketch
-// want, and that a shape that shows nothing new leaves it as it is.
+// requireCombines asserts that the shapes of single values combine into the shape of all of them, whose sketch is want,
+// and that a shape that adds nothing leaves it unchanged.
 func requireCombines(t *testing.T, want string, values []any) {
 	t.Helper()
 	var shape *valueShape
@@ -192,8 +192,8 @@ func Test_observe(t *testing.T) {
 	}
 }
 
-// Test_observe_FieldsOfTheFormat pins which untyped fields are read: only those the encoder of the format reads, as
-// another goroutine may be writing a field that no encoder touches.
+// Test_observe_FieldsOfTheFormat pins that only the untyped fields that the encoder of the format reads are looked at,
+// because another goroutine may be writing the others.
 func Test_observe_FieldsOfTheFormat(t *testing.T) {
 	t.Parallel()
 	type mixed struct {
@@ -293,8 +293,8 @@ func Test_observe_ReadsTheStartOfAList(t *testing.T) {
 	require.Equal(t, "[int]", sketch(shapeOf(list)))
 }
 
-// Test_observe_DataKeys pins that a map whose keys do not look like field names is a plain object: such keys are the
-// response's data, such as the email each entry is stored under, which the document must not publish.
+// Test_observe_DataKeys pins that a map whose keys do not look like field names is a plain object. Such keys are data
+// of the response, for example the email that an entry is stored under, and must not be published.
 func Test_observe_DataKeys(t *testing.T) {
 	t.Parallel()
 	for _, key := range []string{
@@ -323,7 +323,7 @@ func Test_observe_ClonesKeys(t *testing.T) {
 	buffer := []byte("name")
 	shape := shapeOf(fiber.Map{utils.UnsafeString(buffer): 1})
 	next := []byte("name")
-	shape = observe(shape, fiber.Map{utils.UnsafeString(next): "a"}, tagJSON) // a known key with something new
+	shape = observe(shape, fiber.Map{utils.UnsafeString(next): "a"}, tagJSON) // a known key with a new type
 	copy(buffer, "XXXX")                                                      // as the server does once it reads the next request into the buffer
 	copy(next, "XXXX")
 	require.Equal(t, "{name: int | string}", sketch(shape))
@@ -337,7 +337,7 @@ func Test_observe_KnownTypeAllocatesNothing(t *testing.T) {
 	}
 }
 
-// shapeTagged names its fields apart in each format.
+// shapeTagged names its fields differently in each format.
 type shapeTagged struct {
 	Data any `json:"j" cbor:"c" msgpack:"m"`
 }
@@ -458,7 +458,8 @@ type (
 	}
 )
 
-// Test_shapeSchema_ConfiguredType pins that a type Config.TypeSchemas describes is described so, whatever it held.
+// Test_shapeSchema_ConfiguredType pins that a type that Config.TypeSchemas describes gets that schema, whatever its
+// values held.
 func Test_shapeSchema_ConfiguredType(t *testing.T) {
 	t.Parallel()
 	configured := map[string]any{"type": "string"}
@@ -495,8 +496,9 @@ func Test_formatTag(t *testing.T) {
 	}
 }
 
-// Test_valueShape_combine covers what the rows of Test_observe do not, whose shapes are each of one value: shapes that
-// saw several values, with keys and fields of their own in both, and the forms that replace one another.
+// Test_valueShape_combine covers what the rows of Test_observe do not, because each of their shapes comes from a single
+// value: shapes of several values, where both sides have keys and fields of their own, and forms that replace each
+// other.
 func Test_valueShape_combine(t *testing.T) {
 	t.Parallel()
 	plain := fiber.Map{"a@b.c": 1}

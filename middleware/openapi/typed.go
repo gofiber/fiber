@@ -1040,13 +1040,14 @@ type viewCandidate struct {
 	depth int
 }
 
-// viewCandidates lists the exported fields of struct t that keep accepts, searching the embedded structs descend
-// accepts, in the order of their depth.
+// viewCandidates lists the exported fields of struct t that keep accepts, ordered by depth. It searches the embedded
+// structs that descend accepts.
 func viewCandidates(t reflect.Type, descend, keep func(*reflect.StructField) bool) []viewCandidate {
 	var candidates []viewCandidate
-	// Breadth first, a level per depth. A type two embeds reach at one depth is walked once and counted twice, so
-	// each of its fields is a candidate twice and ambiguous, as for encoding/json, and a chain of diamonds stays
-	// linear; a type reached at a shallower depth already is not walked again, as its fields there hide these.
+	// The search is breadth first, with one level for each depth. If two embeds reach a type at the same depth, it is
+	// walked once and counted twice. Each of its fields is then a candidate twice, which makes it ambiguous, as in
+	// encoding/json, and a chain of diamonds stays linear. A type that was reached at a shallower depth is not walked
+	// again, because its fields there hide these.
 	type node struct {
 		t      reflect.Type
 		prefix []int

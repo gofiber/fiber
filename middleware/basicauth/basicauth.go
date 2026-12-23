@@ -42,7 +42,7 @@ func New(config ...Config) fiber.Handler {
 	if len(config) > 0 {
 		unauthorized = config[0].Unauthorized
 	}
-	refusal := "" // of a handler of the application, which answers as it likes
+	refusal := "" // unknown if the application writes the refusal itself
 	if unauthorized == nil {
 		refusal = fiber.MIMETextPlainCharsetUTF8
 	}

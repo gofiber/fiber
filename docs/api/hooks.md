@@ -373,7 +373,7 @@ func (h *Hooks) OnBind(handler ...OnBindHandler)
 | `Source` | `string` | `fiber.BindSourceURI`, `BindSourceQuery`, `BindSourceHeader`, `BindSourceCookie` or `BindSourceBody`, and `BindSourceAll` for `All`. |
 | `MediaType` | `string` | The media type that `JSON`, `XML`, `Form`, `CBOR` and `MsgPack` decode: `fiber.MIMEApplicationJSON`, `MIMEApplicationXML`, `MIMEApplicationForm`, `MIMEApplicationCBOR` and `MIMEApplicationMsgPack`. Empty for `Body`, which picks a decoder by the request's `Content-Type`, and for the other methods. |
 | `AutoHandling` | `bool` | The bind answers its own `400`: [`WithAutoHandling`](./bind.md#withautohandling) is in effect when the method is called. |
-| `AfterNext` | `bool` | Set for a bind after [`c.Next()`](./ctx.md#next) returned, for one of the [`ErrorHandler`](../guide/error-handling.md) or of a handler of another hook, and for one after a [timeout](../middleware/timeout.md) answered the request. `c.Route()` is then the route matched last, and not the one of the handler that binds. |
+| `AfterNext` | `bool` | `true` for a bind that runs after [`c.Next()`](./ctx.md#next) has returned, in the [`ErrorHandler`](../guide/error-handling.md), in a callback of another hook, or after a [timeout](../middleware/timeout.md) has answered the request. `c.Route()` then returns the last route the router matched, which may not be the route of the handler that binds. |
 
 :::caution
 The handlers run for every bind of every request, on the request's goroutine and so concurrently with other requests: keep them cheap and safe for concurrent use, and do not keep `Out` or the context after they return. Register them during setup. With none registered, a bind pays one atomic load. A handler registered while the app is serving runs for the binds that start after it.
@@ -428,7 +428,9 @@ func main() {
 
 ## OnEncode
 
-Runs each time [`JSON`](./ctx.md#json), [`XML`](./ctx.md#xml), [`CBOR`](./ctx.md#cbor) or [`MsgPack`](./ctx.md#msgpack) writes a value to the response of a request the app serves, also from an error handler. It runs once per call, after the value is encoded and the body and `Content-Type` are written, so an encode that fails is not reported. `JSONP`, whose body is a script, and the methods that send text, bytes, files or streams do not run it. What a handler encodes with the context it receives is not reported, so a handler may answer without running itself again. The callback receives the request's context and an `EncodeData`.
+Runs each time [`JSON`](./ctx.md#json), [`XML`](./ctx.md#xml), [`CBOR`](./ctx.md#cbor) or [`MsgPack`](./ctx.md#msgpack) writes a value to the response of a request the app serves, including calls in middleware and in the error handler. The callback receives the request's context and an `EncodeData`.
+
+It runs once per call, after the body and the `Content-Type` are written, so an encode that fails is not reported. `JSONP` does not run it, because its body is a script, and neither do the methods that send text, bytes, files or streams. A callback can answer the request itself: encoding with the context it receives does not trigger the hook again.
 
 ```go title="Signature"
 func (h *Hooks) OnEncode(handler ...OnEncodeHandler)
@@ -436,15 +438,17 @@ func (h *Hooks) OnEncode(handler ...OnEncodeHandler)
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `Value` | `any` | The value that was encoded, as passed to the method. |
-| `MediaType` | `string` | The `Content-Type` written with it, parameters included. |
-| `Status` | `int` | The status of the response at that moment. A handler that sets the status after it encodes, or an error handler that answers later, can still change it. |
+| `Value` | `any` | The encoded value, as passed to the method. |
+| `MediaType` | `string` | The `Content-Type` that was written with it, including parameters. |
+| `Status` | `int` | The status of the response at that moment. It can still change if the handler sets a status after encoding, or if an error handler answers later. |
 
 :::caution
-The handlers run for every encoded response, on the request's goroutine and so concurrently with other requests: keep them cheap and safe for concurrent use, and do not change `Value`, or keep it, `MediaType` or the context after they return. Register them during setup. With none registered, an encode pays one atomic load. A handler registered while the app is serving runs for the encodes that end after it.
+Callbacks run for every encoded response, on the request's goroutine, so several can run at once. Keep them cheap and safe for concurrent use. Do not modify `Value`, and do not hold on to `Value`, `MediaType` or the context after the callback returns.
+
+Register them during setup. A callback registered while the app is serving runs for encodes that finish after that. Without any, an encode costs one extra atomic load.
 :::
 
-Register the hook on the app that serves the requests, as for [`OnBind`](#onbind): the handlers of a mounted sub-app run with the context of the app it is mounted on.
+Register the hook on the app that serves the requests, as with [`OnBind`](#onbind). The handlers of a mounted sub-app run with the context of the app it is mounted on.
 
 <Tabs>
 <TabItem value="onencode-example" label="OnEncode Example">
@@ -485,21 +489,25 @@ func main() {
 
 ## OnResponse
 
-Runs once for each request that reached the router, however it was answered: by a handler, a `Use` handler, or the [`ErrorHandler`](../guide/error-handling.md) for an error, an unmatched path or another method. It runs when the response is complete and before it is written, so a handler sees the final status, headers and body, which no middleware does, as the `ErrorHandler` runs after them. The callback receives the request's context.
+Runs once for each request that reaches the router, whether a route handler, a `Use` handler or the [`ErrorHandler`](../guide/error-handling.md) answers it. That includes requests for an unmatched path or method. The callback receives the request's context.
+
+At that point the response is complete but not yet written, so the callback sees the final status, headers and body. A middleware cannot, because the `ErrorHandler` runs after every middleware has returned.
 
 ```go title="Signature"
 func (h *Hooks) OnResponse(handler ...OnResponseHandler)
 ```
 
-A body that is a stream, such as that of [`SendStream`](./ctx.md#sendstream) or the [`sse`](../middleware/sse.md) middleware, has not been produced yet. Look at `c.Response().IsBodyStream()` before you read the body: `c.Response().Body()` reads the stream to its end, which one of server-sent events may never reach.
+If the body is a stream, as with [`SendStream`](./ctx.md#sendstream) or the [`sse`](../middleware/sse.md) middleware, it has not been produced yet. Check `c.Response().IsBodyStream()` before you read the body. `c.Response().Body()` reads a stream to its end, and a stream of server-sent events may never end.
 
-The hook does not run for a request the server refuses before it is routed, such as a malformed one or one over [`BodyLimit`](./fiber.md#bodylimit), nor for one a timeout answered, as the [`timeout`](../middleware/timeout.md) middleware does, since its handler may still be writing the response. For a request that [`c.End()`](./ctx.md#end) or [`c.Drop()`](./ctx.md#drop) ended, it runs after the response was written or the connection closed.
+The hook does not run when the server refuses a request before routing it, for example because it is malformed or exceeds [`BodyLimit`](./fiber.md#bodylimit). It also does not run when a timeout has answered, as the [`timeout`](../middleware/timeout.md) middleware does, because the handler may still be writing the response. If [`c.End()`](./ctx.md#end) or [`c.Drop()`](./ctx.md#drop) ended the request, the hook runs after the response was written or the connection was closed.
 
 :::caution
-The handlers run for every request, on the request's goroutine and so concurrently with other requests: keep them cheap and safe for concurrent use, and do not keep the context after they return. They run after the [`recover`](../middleware/recover.md) middleware, so a panic in one ends the program. Register them during setup. With none registered, a request pays one atomic load.
+Callbacks run for every request, on the request's goroutine, so several can run at once. Keep them cheap and safe for concurrent use, and do not hold on to the context after they return. The [`recover`](../middleware/recover.md) middleware has already returned at that point, so a panic in a callback ends the program.
+
+Register them during setup. Without any, a request costs one extra atomic load.
 :::
 
-Register the hook on the app that serves the requests, as for [`OnBind`](#onbind). [`c.Route()`](./ctx.md#route) is the route matched last: the `Use` route for a request a `Use` handler answered, whose endpoint [`c.Endpoint()`](./ctx.md#endpoint) still names.
+Register the hook on the app that serves the requests, as with [`OnBind`](#onbind). [`c.Route()`](./ctx.md#route) returns the last route that matched. If a `Use` handler answered the request, that is the `Use` route, and [`c.Endpoint()`](./ctx.md#endpoint) still returns the endpoint the request was for.
 
 <Tabs>
 <TabItem value="onresponse-example" label="OnResponse Example">
@@ -536,7 +544,7 @@ func main() {
 
 ## OnRead
 
-Runs each time a value is read from a request by its name: with [`Params`](./ctx.md#params), [`Query`](./ctx.md#query), [`Get`](./ctx.md#get), [`Cookies`](./ctx.md#cookies), [`FormValue`](./ctx.md#formvalue) and [`FormFile`](./ctx.md#formfile), and with the generic functions `fiber.Params`, `fiber.Query` and `fiber.GetReqHeader`. It runs once per call, before the value is read, so a value the request does not have is reported too. The callback receives the request's context and a `ReadData`.
+Runs each time a handler reads a value from the request by name, with [`Params`](./ctx.md#params), [`Query`](./ctx.md#query), [`Get`](./ctx.md#get), [`Cookies`](./ctx.md#cookies), [`FormValue`](./ctx.md#formvalue) or [`FormFile`](./ctx.md#formfile), or with the generic functions `fiber.Params`, `fiber.Query` and `fiber.GetReqHeader`. The callback receives the request's context and a `ReadData`. It runs once per call, before the value is read, so a value that the request does not have is reported too.
 
 ```go title="Signature"
 func (h *Hooks) OnRead(handler ...OnReadHandler)
@@ -545,26 +553,27 @@ func (h *Hooks) OnRead(handler ...OnReadHandler)
 | Field | Type | Description |
 | --- | --- | --- |
 | `Type` | `reflect.Type` | The type the value is parsed into: `V` for the generic functions, `string` for the methods and `*multipart.FileHeader` for `FormFile`. |
-| `Key` | `string` | The name, as the reader gave it. Copy it to keep it: it can point into the buffer of the request. |
-| `Source` | `string` | `fiber.BindSourceURI`, `BindSourceQuery`, `BindSourceHeader` or `BindSourceCookie`, `ReadSourceForm` for `FormValue`, which looks in the query string first and then in the form, or `ReadSourceFile` for `FormFile`. |
-| `Handler` | `int` | The index of the reader among the `Handlers` of [`c.Route()`](./ctx.md#route). |
-| `AfterNext` | `bool` | Set for a read after [`c.Next()`](./ctx.md#next) returned, as in a logger, and for one of the [`ErrorHandler`](../guide/error-handling.md) or of a handler of another hook. `c.Route()` and `Handler` then tell which handler was started last, and not the one that reads. |
+| `Key` | `string` | The name that was asked for. It can point into the request's buffer, so copy it if you keep it. |
+| `Source` | `string` | `fiber.BindSourceURI`, `BindSourceQuery`, `BindSourceHeader` or `BindSourceCookie`. It is `ReadSourceForm` for `FormValue`, which looks in the query string before the form, and `ReadSourceFile` for `FormFile`. |
+| `Handler` | `int` | The handler that reads, as an index into the `Handlers` of [`c.Route()`](./ctx.md#route). |
+| `AfterNext` | `bool` | `true` for a read after [`c.Next()`](./ctx.md#next) has returned, as in a logger, in the [`ErrorHandler`](../guide/error-handling.md), or in a callback of another hook. `c.Route()` and `Handler` then point to the handler that started last, which may not be the one that reads. |
 
-Not reported are:
+The hook does not report:
 
-- the methods that return every value, such as `Queries` and `GetHeaders`, those for one header, such as `UserAgent`, and [`c.Bind()`](./bind.md), which has [`OnBind`](#onbind);
-- the header extractors of the [`extractors`](../guide/extractors.md) package, which read the header themselves;
-- what Fiber reads itself, such as the `Referer` for a redirect; what its middleware read is reported;
-- what a handler of the hook reads with the context it receives, so it may read without running itself again;
-- what is read after a [timeout](../middleware/timeout.md) answered the request.
+- methods that return every value, such as `Queries` and `GetHeaders`, or that read one fixed header, such as `UserAgent`;
+- [`c.Bind()`](./bind.md), which has its own hook, [`OnBind`](#onbind);
+- the header extractors of the [`extractors`](../guide/extractors.md) package, which read the header directly;
+- reads by Fiber itself, such as the `Referer` for a redirect (reads by its middleware are reported);
+- reads by an `OnRead` callback with the context it receives, so a callback can read without triggering itself;
+- reads after a [timeout](../middleware/timeout.md) has answered the request.
 
 :::caution
-The handlers run for every read, on the goroutine of the reader and so concurrently with other requests: keep them cheap and safe for concurrent use, and do not keep the context after they return. Register them during setup. With none registered, a read pays for one check.
+Callbacks run for every read, on the goroutine that reads, so several can run at once. Keep them cheap and safe for concurrent use, and do not hold on to the context after they return. Register them during setup. Without any, a read costs one extra check.
 
-With a handler registered, no goroutine may read from the context while the handler that started it calls `c.Next()`: the hook would tell the wrong route, in a data race with the router. Read the values first and pass them to the goroutine. A goroutine that writes a stream may read, but of two reads at the same time one may not be reported.
+With a callback registered, do not read from the context in a goroutine while the handler that started it calls `c.Next()`. That is a data race with the router, and the hook could report the wrong route. Read the values first and pass them to the goroutine. A goroutine that writes a stream may read from the context, but if two goroutines read at the same moment, one of the reads may go unreported.
 :::
 
-Register the hook on the app that serves the requests, as for [`OnBind`](#onbind).
+Register the hook on the app that serves the requests, as with [`OnBind`](#onbind).
 
 <Tabs>
 <TabItem value="onread-example" label="OnRead Example">
@@ -605,11 +614,11 @@ func main() {
 
 ## Errors returned by hooks
 
-Every hook handler but those of `OnBind`, `OnEncode`, `OnResponse` and `OnRead` returns an `error`. What Fiber does with it depends on the hook:
+Hook handlers return an `error`, except those of `OnBind`, `OnEncode`, `OnResponse` and `OnRead`. What Fiber does with it depends on the hook:
 
 | Hooks | When a handler returns an error |
 | --- | --- |
 | `OnRoute`, `OnName`, `OnGroup`, `OnGroupName`, `OnMount`, `OnListen` | Fiber panics with the error, so the route registration, the mount or the start fails loudly. |
 | `OnPreStartupMessage`, `OnPostStartupMessage` | Fiber logs the error and skips the remaining hooks of that kind. The app keeps starting. |
 | `OnPreShutdown`, `OnPostShutdown`, `OnFork` | Fiber logs the error and still runs the remaining hooks. |
-| `OnBind`, `OnEncode`, `OnResponse`, `OnRead` | Does not apply: their handlers return nothing, and the bind, the read or the response goes on after them. |
+| `OnBind`, `OnEncode`, `OnResponse`, `OnRead` | Does not apply. Their handlers return nothing, and the request carries on after them. |

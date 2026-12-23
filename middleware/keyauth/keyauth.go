@@ -36,7 +36,7 @@ func New(config ...Config) fiber.Handler {
 	// Init config
 	cfg := configDefault(config...)
 
-	refusal := "" // of a handler of the application, which answers as it likes
+	refusal := "" // unknown if the application writes the refusal itself
 	if len(config) == 0 || config[0].ErrorHandler == nil {
 		refusal = fiber.MIMETextPlainCharsetUTF8
 	}

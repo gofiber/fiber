@@ -347,34 +347,33 @@ func (r *DefaultReq) Origin() string {
 	return r.c.app.toString(r.headerField(HeaderOrigin))
 }
 
-// The sources of a read, beside BindSourceURI, BindSourceQuery, BindSourceHeader and BindSourceCookie.
+// The sources of a read, in addition to BindSourceURI, BindSourceQuery, BindSourceHeader and BindSourceCookie.
 const (
-	// ReadSourceForm is ReadData.Source for FormValue, which looks in the query string first and then in the form.
+	// ReadSourceForm is ReadData.Source for FormValue, which looks in the query string before the form.
 	ReadSourceForm = "form"
 	// ReadSourceFile is ReadData.Source for FormFile.
 	ReadSourceFile = "file"
 )
 
-// ReadData is what OnRead handlers receive for each value that is read from the request by its name.
+// ReadData is what OnRead handlers receive each time a value is read from the request by name.
 type ReadData struct {
 	// Type is the type the value is parsed into: V for the functions Params[V], Query[V] and GetReqHeader[V], string for
 	// the methods of Ctx, and *multipart.FileHeader for FormFile.
 	Type reflect.Type
-	// Key is the name, as the reader gave it: copy it to keep it, as it can point into the buffer of the request.
+	// Key is the name that was asked for. It can point into the request's buffer, so copy it if you keep it.
 	Key string
 	// Source is BindSourceURI, BindSourceQuery, BindSourceHeader, BindSourceCookie, ReadSourceForm or ReadSourceFile.
 	Source string
-	// Handler is the index, among the handlers of c.Route(), of the one that reads.
+	// Handler is the handler that reads, as an index into the handlers of c.Route().
 	Handler int
-	// AfterNext is set for a read after c.Next() returned, and for one of the app's ErrorHandler or of a handler of
-	// another hook. c.Route() and Handler then tell which handler was started last, and not the one that reads.
+	// AfterNext is true for a read after c.Next() has returned, in the app's ErrorHandler, or in a handler of another
+	// hook. c.Route() and Handler then point to the handler that started last, which may not be the one that reads.
 	AfterNext bool
 }
 
-// reportRead passes a read to the OnRead handlers of the app, before the value is read. What a handler reads with the
-// context it receives is not reported, nor what is read after a timeout answered. A goroutine that a handler started,
-// such as one that writes a stream, can read at the same time as the middleware in front: of two such reads one may not
-// be reported.
+// reportRead tells the OnRead handlers of the app about a read, before the value is read. Their own reads are not
+// reported, and neither are reads after a timeout has answered. A goroutine that writes a stream can read at the same
+// time as the handlers in front, and one of two such reads may go unreported.
 func (r *DefaultReq) reportRead(key, source string, typ reflect.Type) {
 	c := r.c
 	handlers := c.app.hooks.onRead.Load()
@@ -382,7 +381,7 @@ func (r *DefaultReq) reportRead(key, source string, typ reflect.Type) {
 		return
 	}
 	defer c.resumeReads() // also when a handler panics
-	was := c.leaveRoute() // what a handler of the hook binds is not of the route
+	was := c.leaveRoute() // a bind by a handler of the hook is not one of the route
 	defer c.returnToRoute(was)
 	ctx := c.ctxForHandlers()
 	data := ReadData{Type: typ, Key: key, Source: source, Handler: c.indexHandler, AfterNext: was&readerAfterNext != 0}
@@ -407,8 +406,8 @@ func (r *DefaultReq) headerAs(key string, typ reflect.Type) string {
 	return r.c.app.toString(r.headerField(key))
 }
 
-// paramAs returns a route parameter for the function Params, which parses it into typ. It reads with the Params method
-// of ctx, which a custom context may override, and which does not report the read again.
+// paramAs returns a route parameter for the function Params, which parses it into typ. It calls the Params method of
+// ctx, because a custom context may override it, and that call is not reported a second time.
 func (r *DefaultReq) paramAs(ctx Ctx, key string, typ reflect.Type) string {
 	if !r.c.app.tellsReader.Load() {
 		return ctx.Params(key)
@@ -1489,7 +1488,7 @@ func (r *DefaultReq) Params(key string, defaultValue ...string) string {
 func Params[V GenericType](c Ctx, key string, defaultValue ...V) V {
 	var raw string
 	if d, ok := c.(*DefaultCtx); ok && !d.app.tellsReader.Load() {
-		raw = d.Params(key) // nearly always, and without a call through the interface
+		raw = d.Params(key) // the usual case, without a call through the interface
 	} else {
 		raw = c.paramAs(c, key, reflect.TypeFor[V]())
 	}

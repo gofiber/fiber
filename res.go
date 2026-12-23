@@ -193,8 +193,8 @@ type EncodeData struct {
 	Status int
 }
 
-// runOnEncode runs the OnEncode handlers for a value written to the response. What a handler encodes with the context
-// it receives is not reported, so a handler that answers does not run itself again.
+// runOnEncode runs the OnEncode handlers for a value written to the response. Their own encodes are not reported, so a
+// handler can answer the request without triggering itself.
 func runOnEncode(c *DefaultCtx, handlers []OnEncodeHandler, value any, mediaType string) {
 	if c.isReportingEncode {
 		return

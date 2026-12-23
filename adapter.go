@@ -349,7 +349,7 @@ func offerRoute(c Ctx) *requesthold.Context {
 		route := c.Route()
 		pattern, names = route.Path, route.Params
 	}
-	// The values are offered whether the handler reads them or not, so they are no reads of the route.
+	// Every param is copied here, whether the handler asks for it or not, so the copies are not reported as reads.
 	if c.App().tellsReader.Load() && c.silenceReads() {
 		defer c.resumeReads()
 	}

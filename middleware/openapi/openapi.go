@@ -32,7 +32,7 @@ const maxCachedEntries = 32
 type appCache struct {
 	uiPages  map[string]cachedBody
 	specErr  error
-	specEnds time.Time // when specBody is out of date though nothing about the app changed; zero for never
+	specEnds time.Time // when specBody expires even if the app has not changed; zero for never
 	specBody cachedBody
 	specRev  documentRevision
 	// specMu and uiMu serialize the builds of one app, so a slow spec build holds up neither another app's
@@ -41,7 +41,8 @@ type appCache struct {
 	uiMu   sync.Mutex
 }
 
-// documentRevision is what a cached document was built from: the app's routes and what was learned for them.
+// documentRevision identifies what a cached document was built from: the routes of the app and what was learned for
+// them.
 type documentRevision struct {
 	routes  uint64
 	learned uint64

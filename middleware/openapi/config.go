@@ -18,7 +18,7 @@ const (
 	versionOpenAPI31 = "3.1.0"
 	// defaultTitle is the title of a document that neither the config nor the app names.
 	defaultTitle = "Fiber API"
-	// defaultErrorProduces is what ConfigDefault holds, unless the application changed it.
+	// defaultErrorProduces is the ErrorProduces of ConfigDefault, unless the application changed it.
 	defaultErrorProduces = fiber.MIMETextPlainCharsetUTF8
 )
 
@@ -181,13 +181,13 @@ type Config struct {
 	// Optional. Default: nil, which documents every recognized middleware
 	InferMiddleware func(route *fiber.Route, name string) bool
 
-	// InferParameter returns false to leave a parameter out of a route that Learn saw a handler read by its name, such
-	// as a header for debugging. in is ParamInQuery, ParamInHeader or ParamInCookie, or "form" for a field of a form.
-	// Optional. Default: nil, which documents every name that is learned
+	// InferParameter returns false to leave out a parameter that Learn saw a handler read by name, such as a header for
+	// debugging. in is ParamInQuery, ParamInHeader, ParamInCookie, or "form" for a form field. Optional. Default: nil,
+	// which documents every name that is learned
 	InferParameter func(route *fiber.Route, in ParamLocation, name string) bool
 
-	// KeyAuthLookup documents every keyauth middleware as an apiKey scheme read from here, instead of from where its
-	// extractor reads it. Optional. Default: nil, which documents each as it is configured
+	// KeyAuthLookup documents every keyauth middleware as an apiKey scheme that is read from here, whatever its
+	// extractor reads. Optional. Default: nil, which documents each as it is configured
 	KeyAuthLookup *APIKeyLookup
 
 	// SessionLookup says where every session middleware keeps the session ID: In is "cookie" or "header" and Name its
@@ -196,7 +196,7 @@ type Config struct {
 
 	// HealthcheckProduces is the media type of the answer of the healthcheck middleware, which depends on its
 	// ResponseFormat: "text/plain; charset=utf-8", "application/json", "application/xml", "application/msgpack" or
-	// "application/cbor". Optional. Default: that of the middleware, else "text/plain; charset=utf-8"
+	// "application/cbor". Optional. Default: the middleware's own, else "text/plain; charset=utf-8"
 	HealthcheckProduces string
 
 	// Extensions are "x-" fields added to the document root. Optional. Default: nil
@@ -303,19 +303,19 @@ type Config struct {
 	// ErrorProduces is the media type of error handler responses. Optional. Default: "text/plain; charset=utf-8", or "application/json" when ErrorSchema is set
 	ErrorProduces string
 
-	// RequestIDHeader is the header the requestid middleware sets, documented on routes it covers. Optional. Default: that of the middleware, else "X-Request-ID"
+	// RequestIDHeader is the header the requestid middleware sets, documented on routes it covers. Optional. Default: the middleware's own, else "X-Request-ID"
 	RequestIDHeader string
 
-	// CacheHeader is the header the cache middleware sets, documented on routes it covers. Optional. Default: that of the middleware, else "X-Cache"
+	// CacheHeader is the header the cache middleware sets, documented on routes it covers. Optional. Default: the middleware's own, else "X-Cache"
 	CacheHeader string
 
-	// CSRFHeader is the header the csrf middleware reads its token from, documented on unsafe operations it covers. Optional. Default: what the middleware reads, else "X-Csrf-Token"
+	// CSRFHeader is the header the csrf middleware reads its token from, documented on unsafe operations it covers. Optional. Default: the middleware's own, else "X-Csrf-Token"
 	CSRFHeader string
 
-	// IdempotencyKeyHeader is the header the idempotency middleware reads its key from, documented on unsafe operations it covers. Optional. Default: that of the middleware, else "Idempotency-Key"
+	// IdempotencyKeyHeader is the header the idempotency middleware reads its key from, documented on unsafe operations it covers. Optional. Default: the middleware's own, else "Idempotency-Key"
 	IdempotencyKeyHeader string
 
-	// ResponseTimeHeader is the header the responsetime middleware sets, documented on routes it covers. Optional. Default: that of the middleware, else "X-Response-Time"
+	// ResponseTimeHeader is the header the responsetime middleware sets, documented on routes it covers. Optional. Default: the middleware's own, else "X-Response-Time"
 	ResponseTimeHeader string
 
 	// Tags lists top-level tag definitions (with descriptions) used by operations. Optional. Default: nil
@@ -327,9 +327,9 @@ type Config struct {
 	// Servers lists the servers hosting the API; it takes precedence over ServerURL. Optional. Default: nil
 	Servers []Server
 
-	// ProblemDetails documents error responses as RFC 9457 problem details: an unset ErrorSchema becomes Problem{}
-	// and an unset ErrorProduces "application/problem+json". It documents what ProblemErrorHandler writes, and is on by
-	// itself in an app whose ErrorHandler that is, unless ErrorSchema or ErrorProduces is set. Optional. Default: false
+	// ProblemDetails documents error responses as RFC 9457 problem details: an unset ErrorSchema becomes Problem{} and
+	// an unset ErrorProduces "application/problem+json". It documents what ProblemErrorHandler writes. If that is the
+	// app's ErrorHandler, it is on automatically, unless ErrorSchema or ErrorProduces is set. Optional. Default: false
 	ProblemDetails bool
 
 	// DisableDefaultMediaTypes stops filling in unset DefaultProduces, DefaultConsumes and ErrorProduces. Optional. Default: false
@@ -343,7 +343,7 @@ type Config struct {
 	// not bind. Optional. Default: false
 	DisableValidationResponses bool
 
-	// DisableRateLimitHeaders stops documenting the limiter headers on 2xx responses and Retry-After on the 429 (the 429 stays), as the DisableHeaders of a limiter does for its routes. Optional. Default: false
+	// DisableRateLimitHeaders stops documenting the limiter headers on 2xx responses and Retry-After on the 429 (the 429 stays). The DisableHeaders of a limiter does the same for its routes. Optional. Default: false
 	DisableRateLimitHeaders bool
 
 	// DisableGroupTags stops tagging untagged routes with their group's name, or with the segment of their path that
@@ -407,14 +407,14 @@ func defaultAsset(url *string, defaultURL string) {
 	}
 }
 
-// leavesErrors reports whether a config, before its defaults, leaves the format of errors to the app. A changed
-// ConfigDefault does not.
+// leavesErrors reports whether a config leaves the format of errors to the app. It looks at the config before the
+// defaults are filled in. A changed ErrorProduces in ConfigDefault counts as a choice of format.
 func (cfg *Config) leavesErrors() bool {
 	return !cfg.ProblemDetails && cfg.ErrorSchema == nil && cfg.ErrorProduces == "" && ConfigDefault.ErrorProduces == defaultErrorProduces
 }
 
-// forApp returns the config with what it leaves to app filled in: the name of app as the title, and problem details as
-// the format of its errors when it answers them with ProblemErrorHandler.
+// forApp returns the config with what it leaves to the app filled in: the name of the app as the title, and problem
+// details as the error format if the app uses ProblemErrorHandler.
 func (cfg *Config) forApp(app *fiber.App) *Config {
 	appCfg := app.Config()
 	own := *cfg
@@ -429,7 +429,7 @@ func (cfg *Config) forApp(app *fiber.App) *Config {
 func configDefault(config ...Config) Config {
 	if len(config) < 1 {
 		cfg := ConfigDefault
-		// Nothing below fills in what ProblemDetails stands for, so it is left to the app as well.
+		// ProblemDetails is only turned into a schema and a media type below, so here it is left to the app as well.
 		cfg.errorsOfApp = cfg.ErrorSchema == nil && cfg.ErrorProduces == defaultErrorProduces
 		return cfg
 	}

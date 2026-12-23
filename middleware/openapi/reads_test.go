@@ -39,8 +39,8 @@ func paramSchemas(t *testing.T, op map[string]any) map[string]map[string]any {
 	return schemas
 }
 
-// Test_OpenAPI_LearnReads pins what a handler that reads the request by name documents: one optional parameter for each
-// name, with the type it is parsed into.
+// Test_OpenAPI_LearnReads pins what the reads of a handler document: one optional parameter for each name, with the
+// type it is parsed into.
 func Test_OpenAPI_LearnReads(t *testing.T) {
 	t.Parallel()
 	typed := func(name string) map[string]any { return map[string]any{"type": name} }
@@ -69,7 +69,7 @@ func Test_OpenAPI_LearnReads(t *testing.T) {
 		{name: "a typed header", read: func(c fiber.Ctx) { fiber.GetReqHeader[float64](c, "X-Rate") }, want: only("header:X-Rate", typed("number"))},
 		{name: "a cookie", read: func(c fiber.Ctx) { c.Cookies("theme") }, want: only("cookie:theme", stringSchema)},
 		{name: "a form value on a method without a body, which is looked for in the query", read: func(c fiber.Ctx) { c.FormValue("q") }, want: only("query:q", stringSchema)},
-		{name: "a file on a method without a body", read: func(c fiber.Ctx) { _, _ = c.FormFile("f") }}, //nolint:errcheck // there is none
+		{name: "a file on a method without a body", read: func(c fiber.Ctx) { _, _ = c.FormFile("f") }}, //nolint:errcheck // the request has no file
 		{name: "a path parameter", path: "/x/:id", target: "/x/7", read: func(c fiber.Ctx) { c.Params("id") }, want: only("path:id", stringSchema)},
 		{name: "a typed path parameter", path: "/x/:id", target: "/x/7", read: func(c fiber.Ctx) { fiber.Params[int](c, "ID") }, want: only("path:id", typed("integer"))},
 		{name: "a path parameter the route constrains", path: "/x/:id<minLen(2)>", target: "/x/77", read: func(c fiber.Ctx) { fiber.Params[int](c, "id") }, want: only("path:id", map[string]any{"type": "string", "minLength": 2.0})},
@@ -187,8 +187,8 @@ func Test_OpenAPI_LearnReads(t *testing.T) {
 	}
 }
 
-// Test_OpenAPI_LearnReadsLeavePathItems pins that the type a handler parses a path parameter into does not replace what
-// Config.PathItems declares for it.
+// Test_OpenAPI_LearnReadsLeavePathItems pins that a path parameter that Config.PathItems declares does not get the type
+// that a handler parses it into.
 func Test_OpenAPI_LearnReadsLeavePathItems(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
@@ -202,8 +202,8 @@ func Test_OpenAPI_LearnReadsLeavePathItems(t *testing.T) {
 		paramSchemas(t, modelOperation(t, mountedSpec(t, app), "/x/{id}/{page}", "get")))
 }
 
-// Test_OpenAPI_LearnReadsStayOutOfGenerate pins that the document made without serving the app does not depend on the
-// requests it has served.
+// Test_OpenAPI_LearnReadsStayOutOfGenerate pins that the result of Generate does not depend on the requests the app has
+// served.
 func Test_OpenAPI_LearnReadsStayOutOfGenerate(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
@@ -217,8 +217,8 @@ func Test_OpenAPI_LearnReadsStayOutOfGenerate(t *testing.T) {
 	require.JSONEq(t, string(before), string(after))
 }
 
-// Test_OpenAPI_LearnReadsKeepsABoundedNumber pins that a route keeps a number of names, as a handler can take them from
-// the request.
+// Test_OpenAPI_LearnReadsKeepsABoundedNumber pins that a route only keeps a limited number of names, because a handler
+// can take them from the request.
 func Test_OpenAPI_LearnReadsKeepsABoundedNumber(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
@@ -236,7 +236,8 @@ func Test_OpenAPI_LearnReadsKeepsABoundedNumber(t *testing.T) {
 	require.Contains(t, params, "query:"+name(maxLearnedReads-1))
 }
 
-// Test_OpenAPI_LearnReadsClonesTheName pins that a name is copied: a handler can take one from the request's buffer.
+// Test_OpenAPI_LearnReadsClonesTheName pins that a name is copied, because a handler can take one from the request's
+// buffer.
 func Test_OpenAPI_LearnReadsClonesTheName(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
@@ -252,8 +253,8 @@ func Test_OpenAPI_LearnReadsClonesTheName(t *testing.T) {
 	require.ElementsMatch(t, []string{"query:by", "query:color", "query:price"}, rfKeys(chainParams(t, modelOperation(t, mountedSpec(t, app), "/x", "get"))))
 }
 
-// Test_OpenAPI_LearnReadsOfWhom pins whose reads document a route: its handlers' and those of the Use handlers in front
-// of it, but not what Fiber's own middleware read, unless they run a handler of the application.
+// Test_OpenAPI_LearnReadsOfWhom pins whose reads document a route: those of its own handlers and of the Use handlers in
+// front of it, but not those of Fiber's own middleware, unless it runs a handler of the application.
 func Test_OpenAPI_LearnReadsOfWhom(t *testing.T) {
 	t.Parallel()
 	tenant := func(c fiber.Ctx) error { c.Get("X-Tenant"); return c.Next() }
@@ -372,8 +373,8 @@ func Test_OpenAPI_LearnReadsOfWhom(t *testing.T) {
 	}
 }
 
-// Test_OpenAPI_LearnReadsOfTypedRoutes pins that a typed route adds what its handler reads besides its request, unless
-// it is strict and refuses it.
+// Test_OpenAPI_LearnReadsOfTypedRoutes pins that a typed route also documents what its handler reads in addition to its
+// request. A strict one does not, because it would refuse such a parameter.
 func Test_OpenAPI_LearnReadsOfTypedRoutes(t *testing.T) {
 	t.Parallel()
 	type filter struct {
@@ -429,7 +430,7 @@ func Test_OpenAPI_LearnReadForms(t *testing.T) {
 	bindFilter := func(c fiber.Ctx) { var s search; _ = c.Bind().Form(&s) }            //nolint:errcheck // learned, not checked
 	bindAll := func(c fiber.Ctx) { var p profile; _ = c.Bind().All(&p) }               //nolint:errcheck // learned, not checked
 	bindJSON := func(c fiber.Ctx) { var p profile; _ = c.Bind().JSON(&p) }             //nolint:errcheck // learned, not checked
-	readName := func(c fiber.Ctx) { c.FormValue("name"); c.FormValue("me@home.test") } // one the struct has, and one that is data
+	readName := func(c fiber.Ctx) { c.FormValue("name"); c.FormValue("me@home.test") } // a name that the struct has, and one that is data
 	inForm := componentRef("profile_form")
 	priceEncoding := map[string]any{"price": map[string]any{"style": "deepObject", "explode": true}}
 	for _, tc := range []struct {
@@ -501,8 +502,8 @@ func Test_OpenAPI_LearnReadForms(t *testing.T) {
 	}
 }
 
-// Test_OpenAPI_LearnReadsTakeTheType pins that a value which a Use handler reads as text has the type that the handler of
-// the route parses it into.
+// Test_OpenAPI_LearnReadsTakeTheType pins that if a Use handler reads a value as text and the route parses it, the type
+// of the route is documented.
 func Test_OpenAPI_LearnReadsTakeTheType(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
@@ -518,8 +519,8 @@ func Test_OpenAPI_LearnReadsTakeTheType(t *testing.T) {
 	}
 }
 
-// Test_OpenAPI_LearnReadFormOfAMiddleware pins that a form value a Use handler reads, such as a method override, does not
-// give a form to every route behind it.
+// Test_OpenAPI_LearnReadFormOfAMiddleware pins that a form value that a Use handler reads, such as a method override,
+// does not give every route behind it a form.
 func Test_OpenAPI_LearnReadFormOfAMiddleware(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
@@ -552,8 +553,8 @@ func Test_OpenAPI_LearnKnownReadAllocatesNothing(t *testing.T) {
 	require.NotZero(t, learnedRevision(app))
 }
 
-// Test_OpenAPI_LearnIgnoresWhatRunsAfterNext pins that what a handler reads or binds once c.Next() has returned, and
-// what the app's error handler does, documents nothing: the route c.Route() names then is not that of the handler.
+// Test_OpenAPI_LearnIgnoresWhatRunsAfterNext pins that nothing is documented for reads and binds after c.Next() has
+// returned or in the app's error handler, because c.Route() may then return the route of another handler.
 func Test_OpenAPI_LearnIgnoresWhatRunsAfterNext(t *testing.T) {
 	t.Parallel()
 	look := func(c fiber.Ctx) {

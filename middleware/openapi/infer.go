@@ -44,8 +44,8 @@ func groupTag(route *fiber.Route) string {
 	return ""
 }
 
-// pathTag is the tag the path of a route suggests: its first segment that names something, which a parameter, "api", a
-// version such as v1beta1 and a date do not.
+// pathTag returns the tag that the path of a route suggests: its first segment that is not a parameter, "api", a
+// version such as v1beta1 or a date.
 func pathTag(path string) string {
 	digit := func(c byte) bool { return c >= '0' && c <= '9' }
 	for segment := range strings.SplitSeq(path, "/") {
@@ -59,8 +59,9 @@ func pathTag(path string) string {
 	return ""
 }
 
-// inferredTag is the tag of a route that declares none: that of its group, else the one its path suggests, when
-// another operation shares it or Config.Tags describes it. A section of one route for each path would say nothing.
+// inferredTag returns the tag of a route that declares none. That is the tag of its group, or else the one its path
+// suggests, provided that another operation shares it or Config.Tags describes it. Otherwise every path would get a
+// section of its own.
 func inferredTag(route *fiber.Route, policy *routePolicy) string {
 	if tag := groupTag(route); tag != "" {
 		return tag
@@ -250,7 +251,7 @@ type routePolicy struct {
 	custom              map[codeSite]middlewareKind // by where the constructor of each Config.Middleware handler was written
 	learned             map[learnedKey]learnedDocs  // what Learn learned for the routes; nil for Generate
 	infer               func(route *fiber.Route, name string) bool
-	tagUses             map[string]int // how many operations have, or suggest by their path, each tag, and Config.Tags
+	tagUses             map[string]int // the number of operations with each tag, set or suggested by the path, plus one if Config.Tags has it
 	defaultProduces     string
 	defaultConsumes     string
 	names               []string // the names of the Config.Middleware entries, by kind from kindCustom
@@ -316,7 +317,7 @@ type routeFacts struct {
 	doc                *Operation // the route's own copy of its documentation, never nil
 	security           *[]map[string][]string
 	defaultResponses   map[string]RouteResponse     // from Config.Defaults, for the statuses the route does not declare
-	answered           map[string][]learnedResponse // what the route answered, as Learn learned it, by status
+	answered           map[string][]learnedResponse // the answers learned for the route, by status
 	defaultParams      []RouteParameter
 	defaultSecurity    *[]map[string][]string // from Config.Defaults, for a route that sets none and has no authentication inferred
 	host               string                 // the effective host pattern of a domain route, or "" for any host
@@ -327,8 +328,8 @@ type routeFacts struct {
 	tags               []string
 	inferred           []RouteParameter      // what the route's handlers bind, and what recognized middleware reads
 	declared           []RouteParameter      // what Config.Middleware and the route's models declare
-	bound              []RouteParameterModel // what the route's handlers bind, as Learn learned it
-	reads              []learnedRead         // what its handlers, and those in front of it, read by name, likewise
+	bound              []RouteParameterModel // the binds learned for the route
+	reads              []learnedRead         // the reads learned for the route, including those of the Use handlers in front of it
 	links              []chainLink           // the recognized middleware in front of the route, outermost first
 	chain              middlewareSet         // the kinds of links that are documented
 	authReplaced       middlewareSet         // custom authentication middleware whose scheme and 401/403 an explicit Security replaces
@@ -337,7 +338,7 @@ type routeFacts struct {
 	parametersDeclared bool
 	badRequest         bool
 	boundBadRequest    bool // a handler binds with auto handling, which answers 400 to a request that does not bind
-	deprecated         bool // a deprecation middleware in front of the route says that it is, by now
+	deprecated         bool // a deprecation middleware in front of the route has a date that has passed
 }
 
 // resolveRoute fills unset route metadata from handler names, the binds learned for the route's handlers, groups,

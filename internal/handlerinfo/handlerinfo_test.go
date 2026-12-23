@@ -10,7 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// newHandler is a constructor of a middleware: its handlers share their code and differ in what they captured.
+// newHandler is the constructor of a middleware. Its handlers share their code and only differ in what they captured.
 func newHandler(header string) fiber.Handler {
 	return Describe(func(c fiber.Ctx) error {
 		c.Set(header, "1")
@@ -20,7 +20,7 @@ func newHandler(header string) fiber.Handler {
 
 func plainHandler(c fiber.Ctx) error { return c.Next() }
 
-// Test_Of finds what was recorded for the handlers of routes, which hold copies of the function values.
+// Test_Of looks up what was recorded for the handlers of routes, which hold copies of the function values.
 func Test_Of(t *testing.T) {
 	t.Parallel()
 	app, sub := fiber.New(), fiber.New()
@@ -43,8 +43,8 @@ func Test_Of(t *testing.T) {
 	require.Nil(t, Of(nil))
 }
 
-// Test_Describe_ForgetsCollectedHandlers pins that what is recorded for a handler goes with it, so that an app that
-// builds handlers as it runs, or a test that builds many apps, does not keep them.
+// Test_Describe_ForgetsCollectedHandlers pins that a record goes away with its handler, so that an app that builds
+// handlers while it runs, or a test that builds many apps, does not keep them all.
 func Test_Describe_ForgetsCollectedHandlers(t *testing.T) {
 	t.Parallel()
 	const marker = "X-Forgotten"
@@ -62,7 +62,7 @@ func Test_Describe_ForgetsCollectedHandlers(t *testing.T) {
 	kept := newHandler(marker)
 	for range 100 {
 		newHandler(marker)
-		// An extractor that leads back to its handler, as the method of a server that holds the app does.
+		// An extractor that refers back to its handler, like the method of a server that holds the app.
 		var server struct{ handler fiber.Handler }
 		extractor := extractors.FromCustom("key", func(fiber.Ctx) (string, error) { return "", server.handler(nil) })
 		server.handler = Describe(func(c fiber.Ctx) error {
@@ -75,13 +75,13 @@ func Test_Describe_ForgetsCollectedHandlers(t *testing.T) {
 	runtime.KeepAlive(kept)
 }
 
-// Test_Describe_AddressTakenAgain pins that the cleanup of a collected handler leaves the info of a handler that got its
-// address since.
+// Test_Describe_AddressTakenAgain pins that the cleanup of a collected handler does not remove the record of a new
+// handler that got the same address.
 func Test_Describe_AddressTakenAgain(t *testing.T) {
 	t.Parallel()
 	handler := newHandler("X-First")
 	second := &Info{Header: "X-Second"}
-	Describe(handler, second) // as another closure at the address does
+	Describe(handler, second) // as a new closure at the same address does
 	forget(addressOf(handler), &Info{Header: "X-First"})
 	require.Same(t, second, Of(handler))
 	forget(addressOf(handler), second)

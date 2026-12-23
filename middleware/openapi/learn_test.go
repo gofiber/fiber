@@ -342,7 +342,7 @@ func Benchmark_OpenAPI_LearnBindings(b *testing.B) {
 	}
 }
 
-// learnUser is what the handlers of the tests of learned responses send.
+// learnUser is the value that handlers send in the tests of learned responses.
 type learnUser struct {
 	Name string `json:"name"`
 }
@@ -520,8 +520,8 @@ func Test_OpenAPI_LearnedResponsePrecedence(t *testing.T) {
 	}
 }
 
-// Test_OpenAPI_LearnTheAnswerSent pins what several answers of one route add up to: each media type of a status has its
-// own schema, and of an answer that a Use handler wraps after the route ran, only the wrapper is documented.
+// Test_OpenAPI_LearnTheAnswerSent pins how several answers of one route are combined. Each media type of a status has
+// its own schema. If a Use handler wraps an answer after the route ran, only the wrapper is documented.
 func Test_OpenAPI_LearnTheAnswerSent(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
@@ -567,8 +567,9 @@ func Test_OpenAPI_LearnResponsesOfMountedAndDomainRoutes(t *testing.T) {
 	}
 }
 
-// Test_OpenAPI_LearnEchoedMap pins that a handler that answers with a map the client sent neither publishes the data
-// it is keyed by nor lets the client grow the store: the document is built again a bounded number of times.
+// Test_OpenAPI_LearnEchoedMap pins that a handler that sends back a map from the client does not publish the data that
+// the map uses as keys, and that the client cannot grow the store: the document is only rebuilt a limited number of
+// times.
 func Test_OpenAPI_LearnEchoedMap(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
@@ -590,7 +591,7 @@ func Test_OpenAPI_LearnEchoedMap(t *testing.T) {
 }
 
 // Test_OpenAPI_LearnMapOfStructs pins that the keys of a map of a Go type stay out of the document, as the docs
-// promise, also when the type has a field of untyped data.
+// promise, even if the type has a field of untyped data.
 func Test_OpenAPI_LearnMapOfStructs(t *testing.T) {
 	t.Parallel()
 	type account struct {
@@ -655,8 +656,8 @@ func Test_learnedStore_KeepsABoundedNumberOfResponses(t *testing.T) {
 	require.Equal(t, uint64(maxLearnedResponses), store.revision.Load())
 }
 
-// Test_learnedStore_ClonesTheMediaType pins that a content type is copied: a handler can pass one that points into
-// the buffer of the request, such as a header it read.
+// Test_learnedStore_ClonesTheMediaType pins that a content type is copied, because a handler can pass one that points
+// into the request's buffer, such as a header it read.
 func Test_learnedStore_ClonesTheMediaType(t *testing.T) {
 	t.Parallel()
 	var store learnedStore

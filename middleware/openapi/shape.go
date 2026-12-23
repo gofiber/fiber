@@ -14,25 +14,25 @@ import (
 	utilsstrings "github.com/gofiber/utils/v2/strings"
 )
 
-// The bounds of a learned shape. What a handler sends can follow what a client sent, so nothing that is stored may
-// grow with the traffic: past a bound the shape says less, and keeps saying it.
+// Limits of a learned shape. What a handler sends can depend on what a client sent, so nothing that is stored may grow
+// with the traffic. Beyond a limit the shape says less, and it stays that way.
 const (
-	maxShapeForms    = 8   // the types kept at one position; a position with more holds any value
-	maxShapeKeys     = 64  // the keys kept of an object; one with more is a plain object
-	maxShapeElements = 32  // the elements read of a list
-	maxShapeDepth    = 8   // the depth untyped data is described to; deeper it is any value
-	maxShapeParts    = 512 // the positions and forms kept of a response; one with more keeps only its outermost form
-	maxFieldName     = 64  // the length of a key that names a field
-	maxFieldDigits   = 4   // the digits in a key that names a field
+	maxShapeForms    = 8   // types at one position; with more, the position holds any value
+	maxShapeKeys     = 64  // keys of an object; with more, it is a plain object
+	maxShapeElements = 32  // elements of a list that are looked at
+	maxShapeDepth    = 8   // levels of untyped data; anything deeper is any value
+	maxShapeParts    = 512 // positions and forms of a response; with more, only the outermost form is kept
+	maxFieldName     = 64  // length of a key that names a field
+	maxFieldDigits   = 4   // digits in a key that names a field
 )
 
-// valueShape is what the values at one position of a response were: the response itself, an untyped field, the value
-// of a key or the elements of a list. It holds types and key names, never a value, and is never changed: a value that
-// shows something new makes another shape.
+// valueShape describes the values at one position of a response: the response itself, an untyped field, the value of a
+// key or the elements of a list. It holds types and key names, but no values. A shape never changes. A value that adds
+// something results in a new shape.
 type valueShape struct {
 	forms   []shapeForm // in the order they were first seen
 	null    bool        // a nil was seen
-	unknown bool        // the position holds any value: it held more than a shape keeps
+	unknown bool        // the position held more than a shape keeps, so it can hold any value
 	closed  bool        // the response reached maxShapeParts and learns nothing more
 }
 
@@ -42,14 +42,14 @@ const (
 	formType        formKind = iota // a Go type that describes its values
 	formStruct                      // a struct with fields that hold untyped data
 	formList                        // a list whose element type is untyped
-	formObject                      // a map of interface values, by its keys: they are the fields of an object
-	formPlainObject                 // such a map whose keys are data, or too many
-	formDictionary                  // a map of one Go type that is untyped, whose keys are data
+	formObject                      // a map of interface values, whose keys are the fields of an object
+	formPlainObject                 // such a map with too many keys, or with keys that are data
+	formDictionary                  // a map of one untyped Go type, whose keys are data
 )
 
-// shapeForm is one of the forms the values at a position took.
+// shapeForm is one of the forms that the values at a position had.
 type shapeForm struct {
-	typ      reflect.Type        // the type of a formType or a formStruct; of the others, a defined type, or nil
+	typ      reflect.Type        // the type of a formType or a formStruct; for the others, a defined type or nil
 	elem     *valueShape         // of a formList and a formDictionary; nil until an element was seen
 	keys     map[string]shapeKey // of a formObject
 	fields   []shapeField        // of a formStruct, the fields that hold untyped data
@@ -67,10 +67,10 @@ type shapeField struct {
 	index int
 }
 
-// observe adds what value shows to the shape of the values seen before it, nil for none. It returns shape itself when
-// value shows nothing new, which allocates nothing for the types and maps handlers usually send. tag is the struct tag
-// that names the fields in the format value was encoded in, "" when the format is not known: only fields the encoder
-// read are read, since another goroutine may be writing the others.
+// observe adds value to the shape of the values seen before it, which is nil for the first one. If value adds nothing,
+// observe returns shape itself, and allocates nothing for the types and maps that handlers usually send. tag is the
+// struct tag that names the fields in the format value was encoded in, or "" if the format is not known. observe only
+// reads the fields that the encoder has read, because another goroutine may be writing the others.
 func observe(shape *valueShape, value any, tag string) *valueShape {
 	if shape != nil && shape.closed {
 		return shape
@@ -108,9 +108,9 @@ func observeAt(shape *valueShape, v reflect.Value, tag string, depth int) *value
 	}
 	switch {
 	case t.Kind() == reflect.Pointer || t.Kind() == reflect.Interface:
-		return shape.withUnknown() // a pointer that leads back to itself
+		return shape.withUnknown() // a pointer that points to itself
 	case tag == tagXML || !untyped(t):
-		return shape.withType(t) // encoding/xml cannot write a map, so a type says all there is to say
+		return shape.withType(t) // encoding/xml cannot write a map, so the type says everything
 	case depth >= maxShapeDepth:
 		return shape.withUnknown()
 	case t.Kind() == reflect.Struct:
@@ -161,8 +161,8 @@ func observeList(shape *valueShape, v reflect.Value, tag string, depth int) *val
 	return shape.withElem(at, &form, elem)
 }
 
-// observeDictionary reads a map of one Go type, which holds entries of a kind under keys that tell them apart, such as
-// accounts by name: the keys are data, and are not kept.
+// observeDictionary reads a map whose entries have one Go type and are stored under keys that tell them apart, such as
+// accounts by name. The keys are data and are not kept.
 func observeDictionary(shape *valueShape, v reflect.Value, tag string, depth int) *valueShape {
 	at, form := shape.formOf(formDictionary, definedType(v.Type()))
 	elem, read := form.elem, 0
@@ -191,18 +191,18 @@ func observeMap(shape *valueShape, v reflect.Value, tag string, depth int) *valu
 	return shape.withKeys(at, &form, merge.keys)
 }
 
-// mapMerge adds the entries of a map to the keys kept of the maps seen before it.
+// mapMerge adds the entries of a map to the keys that are known from earlier maps.
 type mapMerge struct {
-	known    map[string]shapeKey // the keys kept so far, never changed
-	keys     map[string]shapeKey // known with what the map shows; nil while that is nothing new
+	known    map[string]shapeKey // the keys known so far, never changed
+	keys     map[string]shapeKey // known plus what the map adds; nil as long as it adds nothing
 	tag      string
 	depth    int
-	required int  // the keys of known that every map had, and this one has
-	later    bool // a map was seen before this one, so a key it adds is optional
+	required int  // how many keys every earlier map had and this one has too
+	later    bool // there was an earlier map, so a key that this one adds is optional
 }
 
-// addAll adds the entries of v, and reports false when a key does not name a field. It ranges over the maps that
-// handlers usually send without reflection, which would copy each entry.
+// addAll adds the entries of v. It returns false if a key does not name a field. The maps that handlers usually send
+// are ranged over without reflection, which would copy each entry.
 func (m *mapMerge) addAll(v reflect.Value) bool {
 	var entries map[string]any
 	switch typed := v.Interface().(type) {
@@ -241,7 +241,8 @@ func (m *mapMerge) add(name string, value reflect.Value) bool {
 		return true
 	}
 	key.shape = seen
-	// The name can point into the buffer of the request, and an assignment replaces the key of a known name too.
+	// The name can point into the request's buffer. This also matters for a known name, because the assignment replaces
+	// its key.
 	m.set(strings.Clone(name), key)
 	return true
 }
@@ -269,9 +270,8 @@ func (m *mapMerge) markMissing(v reflect.Value) {
 	}
 }
 
-// namesField reports whether a map's key looks like the name of a field, rather than like the data an entry is
-// stored under: an email, a date, an ID. A name has few digits, all in one place, as in sha256; those of an ID are
-// scattered.
+// namesField reports whether the key of a map looks like the name of a field and not like data, such as an email, a
+// date or an ID. A name has few digits, and they are all in one place, as in sha256. The digits of an ID are scattered.
 func namesField(key string) bool {
 	if key == "" || len(key) > maxFieldName || isASCIIDigit(key[0]) {
 		return false
@@ -281,7 +281,7 @@ func namesField(key string) bool {
 		switch c := key[i]; {
 		case isASCIIDigit(c):
 			digits++
-			if !isASCIIDigit(key[i-1]) { // the first byte is no digit
+			if !isASCIIDigit(key[i-1]) { // i is not 0, because the first byte is no digit
 				places++
 			}
 		case isUpper(c), isLower(c), c == '_', c == '-', c == '.', c == '$':
@@ -292,8 +292,8 @@ func namesField(key string) bool {
 	return digits <= maxFieldDigits && places <= 1
 }
 
-// definedType returns t for a map or list type with a name of its own, whose schema Config.TypeSchemas may give, and
-// nil for the others, which share a form.
+// definedType returns t for a map or list type with a name of its own, because Config.TypeSchemas may have a schema for
+// it. It returns nil for the others, which share a form.
 func definedType(t reflect.Type) reflect.Type {
 	if t.Name() == "" || t == fiberMapType {
 		return nil
@@ -311,7 +311,7 @@ func (s *valueShape) formOf(kind formKind, t reflect.Type) (int, shapeForm) {
 	return -1, shapeForm{kind: kind, typ: t}
 }
 
-// withElem returns the shape with elem as the element of form, which is the one at index at, or a new one for -1.
+// withElem returns the shape with elem as the element of form. at is the index of form, or -1 for a new one.
 func (s *valueShape) withElem(at int, form *shapeForm, elem *valueShape) *valueShape {
 	if at >= 0 && elem == form.elem {
 		return s
@@ -320,8 +320,8 @@ func (s *valueShape) withElem(at int, form *shapeForm, elem *valueShape) *valueS
 	return s.with(at, form)
 }
 
-// withKeys returns the shape with keys as the keys of form, which is the object form at index at, or a new one for -1.
-// Too many make it a plain object.
+// withKeys returns the shape with keys as the keys of form, which is an object form. at is the index of form, or -1 for
+// a new one. With too many keys, the form becomes a plain object.
 func (s *valueShape) withKeys(at int, form *shapeForm, keys map[string]shapeKey) *valueShape {
 	if len(keys) > maxShapeKeys {
 		return s.with(at, &shapeForm{kind: formPlainObject, typ: form.typ})
@@ -335,8 +335,8 @@ func (s *valueShape) withKeys(at int, form *shapeForm, keys map[string]shapeKey)
 	return s.with(at, form)
 }
 
-// combine adds what other shows to s, as observe adds what a value shows: the shapes of single values combine into the
-// shape of all of them. It returns s itself when other shows nothing new, and changes neither.
+// combine adds other to s, in the way that observe adds a value. The shapes of single values combine into the shape of
+// all of them. If other adds nothing, combine returns s itself. It changes neither shape.
 func (s *valueShape) combine(other *valueShape) *valueShape {
 	if s != nil && s.closed {
 		return s
@@ -348,7 +348,7 @@ func (s *valueShape) combine(other *valueShape) *valueShape {
 	return next
 }
 
-// join is combine for one position, whatever it adds up to.
+// join is combine for one position, without a limit on the size of the result.
 func (s *valueShape) join(other *valueShape) *valueShape {
 	switch {
 	case other == nil || s == other || (s != nil && s.unknown):
@@ -362,7 +362,7 @@ func (s *valueShape) join(other *valueShape) *valueShape {
 	}
 	for i := range other.forms {
 		if next = next.joinForm(&other.forms[i]); next.unknown {
-			break // more forms than a position keeps
+			break // the position has too many forms
 		}
 	}
 	return next
@@ -374,7 +374,7 @@ func (s *valueShape) joinForm(form *shapeForm) *valueShape {
 	case form.kind == formObject && s.find(formPlainObject, form.typ) >= 0:
 		return s
 	case form.kind == formPlainObject && at < 0:
-		return s.with(s.find(formObject, form.typ), form) // in place of the keys kept so far
+		return s.with(s.find(formObject, form.typ), form) // it replaces the keys known so far
 	case at < 0:
 		return s.with(-1, form)
 	}
@@ -383,7 +383,7 @@ func (s *valueShape) joinForm(form *shapeForm) *valueShape {
 		return s.withElem(at, &own, own.elem.join(form.elem))
 	case formStruct:
 		changed := false
-		for i := range form.fields { // of one type and format, so the same fields
+		for i := range form.fields { // both have the same type and format, and so the same fields
 			seen := own.fields[i].shape.join(form.fields[i].shape)
 			if seen == own.fields[i].shape {
 				continue
@@ -416,7 +416,7 @@ func (s *valueShape) joinForm(form *shapeForm) *valueShape {
 		}
 		return s.withKeys(at, &own, merge.keys)
 	default:
-		return s // a type or a plain object, which says all it can
+		return s // a type or a plain object, which cannot say more
 	}
 }
 
@@ -433,7 +433,7 @@ func (s *valueShape) find(kind formKind, t reflect.Type) int {
 	return -1
 }
 
-// with returns the shape with form in place of the one at index at, or after the others for -1.
+// with returns the shape with form at index at, or appended to the others if at is -1.
 func (s *valueShape) with(at int, form *shapeForm) *valueShape {
 	next := s.clone()
 	if at >= 0 {
@@ -465,7 +465,7 @@ func (s *valueShape) withNull() *valueShape {
 
 func (*valueShape) withUnknown() *valueShape { return &valueShape{unknown: true} }
 
-// clone returns a copy whose forms may be replaced; that of nil is empty.
+// clone returns a copy whose forms can be replaced. The copy of nil is empty.
 func (s *valueShape) clone() *valueShape {
 	if s == nil {
 		return &valueShape{}
@@ -494,7 +494,7 @@ func (s *valueShape) size() int {
 	return size
 }
 
-// outline returns the shape without what its forms hold, closed to what later values show.
+// outline returns the shape without the contents of its forms. It is closed, so later values add nothing to it.
 func (s *valueShape) outline() *valueShape {
 	next := s.clone()
 	next.closed = true
@@ -512,11 +512,13 @@ func (s *valueShape) outline() *valueShape {
 	return next
 }
 
-// untypedTypes remembers what untyped found for each type: the types of a program, never what a request holds.
+// untypedTypes caches the result of untyped for each type. It holds types of the program, and nothing that depends on a
+// request.
 var untypedTypes sync.Map
 
-// untyped reports whether values of t can hold data that t does not describe: t is an interface, or has one in an
-// element, in the value of a string-keyed map or in a field. A type that writes itself is described as such.
+// untyped reports whether values of t can hold data that t does not describe. That is the case if t is an interface or
+// contains one, as an element, as the value of a map with string keys or as a field. A type that writes itself is
+// described as that type.
 func untyped(t reflect.Type) bool {
 	if known, ok := untypedTypes.Load(t); ok {
 		holds, isBool := known.(bool)
@@ -562,21 +564,22 @@ var (
 	untypedFormats = [...]string{tagJSON, tagCBOR, tagMsgPack}
 )
 
-// writesItself reports whether an encoder or the document takes a value of t, or its schema, from its methods.
+// writesItself reports whether t has methods that encode its values or describe its schema.
 func writesItself(t reflect.Type) bool {
 	return marshalsItself(t) || slices.ContainsFunc(schemaWriterTypes[:], func(writer reflect.Type) bool {
 		return implementsMarshaler(t, writer)
 	})
 }
 
-// encodedField reports whether encoders look at a field: an exported one, or an embedded struct, whose own exported
-// fields they write.
+// encodedField reports whether encoders look at a field. They look at exported fields and at embedded structs, whose
+// own exported fields they write.
 func encodedField(field *reflect.StructField) bool {
 	return field.Name != "_" && (field.IsExported() || (field.Anonymous && derefType(field.Type).Kind() == reflect.Struct))
 }
 
-// untypedFields lists the fields of struct t that hold untyped data, without those the document hides and those the
-// encoder of the format of tag does not read; for an unknown format, without those any encoder does not read.
+// untypedFields lists the fields of struct t that hold untyped data. It leaves out the fields that the document hides
+// and those that the encoder of the format of tag does not read. If the format is not known, it leaves out every field
+// that at least one encoder does not read.
 func untypedFields(t reflect.Type, tag string) []shapeField {
 	formats := untypedFormats[:]
 	if tag != "" {
@@ -599,7 +602,8 @@ func untypedFields(t reflect.Type, tag string) []shapeField {
 	return fields
 }
 
-// formatTag is the struct tag that names the fields of a body of a media type, or "" for a format it does not tell.
+// formatTag returns the struct tag that names the fields in a body with this media type, or "" if the media type does
+// not tell the format.
 func formatTag(mediaType string) string {
 	base, _, _ := strings.Cut(mediaType, ";")
 	format, ok := encodingOf(utilsstrings.ToLower(utils.TrimSpace(base)))
@@ -639,8 +643,9 @@ func (s *valueShape) appendTypes(types []reflect.Type) []reflect.Type {
 	return types
 }
 
-// shapeSchema describes the values of a shape: by the schema of its only form, or by anyOf over several. It is empty
-// for a position that holds any value, also one where only nil was seen, as that does not tell what else it holds.
+// shapeSchema returns the schema of the values of a shape: that of its only form, or anyOf over several. The schema is
+// empty if the position can hold any value. It is also empty if only nil was seen, because that does not tell what else
+// the position holds.
 func (reg *schemaRegistry) shapeSchema(shape *valueShape) map[string]any {
 	if shape == nil || shape.unknown {
 		return map[string]any{}
@@ -711,14 +716,14 @@ func (reg *schemaRegistry) formSchemaOf(form *shapeForm) map[string]any {
 	}
 }
 
-// heldField is what an untyped field of a struct held. tagged is set when its tags describe it too.
+// heldField is what an untyped field of a struct held. tagged is set if the tags of the field describe it too.
 type heldField struct {
 	schema map[string]any
 	tagged bool
 }
 
-// narrowed adds to the schema of a struct what its untyped fields held. The component of a named struct is shared by
-// every route that sends it, so what the fields held on one route goes beside the reference.
+// narrowed adds what the untyped fields of a struct held to its schema. The component of a named struct is shared by
+// every route that sends it, so what its fields held on one route is added next to the reference.
 func (reg *schemaRegistry) narrowed(schema map[string]any, form *shapeForm) map[string]any {
 	held := make(map[string]heldField)
 	reg.addHeld(held, propertyNames(form.typ, reg.tagKey()), form, nil)
@@ -740,18 +745,19 @@ func (reg *schemaRegistry) narrowed(schema map[string]any, form *shapeForm) map[
 	return schema
 }
 
-// addHeld adds the schema of each untyped field of form under its property name, those of embedded structs included.
-// names are the properties of the outermost struct by the index paths of their fields, and path leads to form in it.
+// addHeld adds the schema of each untyped field of form under its property name, including the fields of embedded
+// structs. names has the properties of the outermost struct by the index paths of their fields, and path is the index
+// path of form in that struct.
 func (reg *schemaRegistry) addHeld(held map[string]heldField, names map[string]string, form *shapeForm, path []int) {
 	for i := range form.fields {
 		at := append(slices.Clip(path), form.fields[i].index)
 		field, shape := form.typ.Field(form.fields[i].index), form.fields[i].shape
 		if name, ok := names[fieldPathKey(at)]; ok {
 			if hasCustomSchema(derefType(field.Type), reg) {
-				continue // the component has the schema its type describes itself with
+				continue // the component has the schema that the type provides itself
 			}
 			if field.Type.Kind() == reflect.Pointer || applyOpenAPITag(&field, map[string]any{}) {
-				shape = shape.withNull() // the type or the tag allows a null that was not seen yet
+				shape = shape.withNull() // the type or the tag allows null, even if none was seen yet
 			}
 			if schema := reg.shapeSchema(shape); len(schema) > 0 {
 				held[name] = heldField{schema: schema, tagged: field.Tag.Get("openapi") != "" || field.Tag.Get("validate") != ""}
@@ -769,7 +775,7 @@ func (reg *schemaRegistry) addHeld(held map[string]heldField, names map[string]s
 	}
 }
 
-// promotes reports whether an encoder writes the fields of an embedded struct as those of the struct around it.
+// promotes reports whether an encoder writes the fields of an embedded struct as fields of the struct around it.
 func promotes(field *reflect.StructField, tag string) bool {
 	info := parseJSONTag(field, tag)
 	return embedsStruct(field) && derefType(field.Type) != timeType && !info.skip && info.name == ""

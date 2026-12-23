@@ -11,40 +11,49 @@ import (
 	"github.com/gofiber/fiber/v3"
 )
 
-// Learn learns, from now on, what each route of app binds, reads and answers, for the documents the middleware serves
-// for app. Call it during setup, on the root app; a second call does nothing.
+// Learn makes the documents that the middleware serves for app show what each route binds, reads and answers, as
+// requests come in. Call it during setup, on the root app. A second call does nothing.
 //
-// The first time a route binds a struct from a source, with a media type and an auto handling setting, the bind is
-// stored for the route, under its method, path pattern and host patterns rather than the URL of the request. The route
-// then documents the struct as the route helpers would: a parameter source as Params documents it, a body as Accepts
-// does, and All split by tags as a typed request is. What the route declares wins a clash, and a bind with auto
-// handling documents the 400 it answers. Every struct a route binds is published, internal fields included: tag a field
-// openapi:"-" to keep it out.
+// A struct that a route binds is documented the way the route helpers would do it: a parameter source like Params, a
+// body like Accepts, and All split by tags like a typed request. A bind with auto handling documents the 400 it
+// answers. Every struct that a route binds is published, including its internal fields. Tag a field openapi:"-" to keep
+// it out.
 //
-// A value that a handler reads by its name, as with c.Query or fiber.Query, is documented as an optional parameter of
-// the type it is parsed into, or as a field or a file of a form, where nothing else documents it. The headers that
-// clients send on their own are left out, and so is a name that looks like data. The names of the others are published:
-// Config.InferParameter keeps one out.
+// A value that a handler reads by name, as with c.Query or fiber.Query, becomes an optional parameter of the type it is
+// parsed into, or a field or a file of a form, unless something else documents it already. Headers that clients send on
+// their own are left out, and so are names that look like data. All other names are published. Config.InferParameter
+// keeps one out.
 //
-// Every response is learned as it is sent, once it is complete: its status, its media type, whether it had a Location
-// header, and the value that JSON, XML, CBOR or MsgPack encoded for it. It is documented on the route the request was
-// for, whoever answered: its handlers, the app's error handler, or a Use handler that refused the request; not what a
-// Use handler in front of the route answers with success, such as a file or a cached copy. A value of a Go type is
-// documented as Returns documents it. Data without one, such as a fiber.Map or a field of type any, is documented by the
-// keys and types it held, never by its values, and a body that was not encoded as text or as bytes, by its media type. A
-// map with a key that does not look like a field name is a plain object. What the route declares wins, then what the
-// config documents for it, and what they leave open, such as the body of a Response with a description only, is filled
-// in.
+// A response is learned once it is complete: its status, its media type, whether it has a Location header, and the
+// value that JSON, XML, CBOR or MsgPack encoded for it. It is documented on the route the request was for, whether a
+// handler of the route, the app's error handler or a Use handler that refused the request sent it. If a Use handler in
+// front of the route answers successfully, for example with a file or a cached copy, nothing is learned.
 //
-// The served document is built again on its next request, without moving App.RoutesRevision. What a route has shown
-// before is a lookup that allocates nothing, and what is kept of a route is bounded, so a client cannot grow the
-// document.
+// A value of a Go type is documented like Returns documents it. Data without a Go type, such as a fiber.Map or a field
+// of type any, is documented by the keys and types it held, and never by its values. A map with a key that does not
+// look like a field name becomes a plain object. A body that Fiber did not encode is documented by its media type, as
+// text or as bytes.
 //
-// Not stored are what a handler binds or reads after c.Next() has returned, and what the app's error handler does, as
-// the route c.Route() names then is not theirs; binds on a context with no route, binds into anything but a struct and
-// those of a typed route's own handlers, which document their request already; what Fiber's own middleware reads; the
-// answers to a request no endpoint matched, those a timeout gave up on and dropped or hijacked connections; and anything
-// of an automatic HEAD route, which is not documented. [Generate] leaves out what was learned.
+// What the route declares takes precedence, followed by what the config documents for it. What they leave open is
+// filled in, such as the body of a Response that only has a description.
+//
+// Everything is stored under the method, path pattern and host patterns of the route, never under the URL of a request.
+// There are limits to what is kept of a route, so a client cannot make the document grow, and nothing is allocated for
+// what a route has shown before. The served document is rebuilt on its next request, and App.RoutesRevision does not
+// change.
+//
+// Not learned are:
+//
+//   - binds and reads after c.Next() has returned or in the app's error handler, because c.Route() may then return the
+//     route of another handler;
+//   - binds on a context without a route, binds into anything but a struct, and binds by the handlers of a typed route,
+//     which documents its request already;
+//   - reads by Fiber's own middleware;
+//   - answers to a request that matched no endpoint, answers of a handler that a timeout gave up on, and answers on a
+//     dropped or hijacked connection;
+//   - anything about an automatic HEAD route, because it is not documented.
+//
+// [Generate] leaves out what was learned.
 func Learn(app *fiber.App) {
 	if app == nil {
 		panic("openapi: Learn needs an app")
@@ -71,8 +80,8 @@ func Learn(app *fiber.App) {
 	app.Hooks().OnResponse(store.learnAnswer)
 }
 
-// learnedStores finds the store of each app Learn was called for. It keeps neither alive: the app holds its store
-// through its hooks, and the store holds the app's routes.
+// learnedStores finds the store of each app that Learn was called for. It keeps neither of them alive. The app holds
+// its store through its hooks, and the store holds the routes of the app.
 var learnedStores struct {
 	byApp map[weak.Pointer[fiber.App]]weak.Pointer[learnedStore]
 	mu    sync.Mutex
@@ -85,7 +94,7 @@ func learnedStoreOf(app *fiber.App) *learnedStore {
 	return learnedStores.byApp[weak.Make(app)].Value()
 }
 
-// learnedRevision is moved on by each bind or answer learned for app; 0 without Learn.
+// learnedRevision returns a number that increases whenever something new is learned for app. It is 0 without Learn.
 func learnedRevision(app *fiber.App) uint64 {
 	if store := learnedStoreOf(app); store != nil {
 		return store.revision.Load()
@@ -135,12 +144,12 @@ type learnedDocs struct {
 	reads     []learnedRead     // in the order they were first made
 }
 
-// learnedStore is what Learn learned for one app: what is stored is bounded by the app's routes, the types they bind
-// and send and the bounds of a shape, never by what a request holds.
+// learnedStore is what Learn learned for one app. Its size depends on the routes of the app, the types they bind and
+// send and the limits of a shape, and not on what requests contain.
 type learnedStore struct {
 	routes   sync.Map        // the *learnedRoute of each *fiber.Route seen, read without a lock
 	learned  []*learnedRoute // the routes something was learned for, in that order; guarded by mu
-	revision atomic.Uint64   // moved on by each bind stored, and each answer that showed something new
+	revision atomic.Uint64   // increases with each new bind, read or answer that is stored
 	mu       sync.Mutex      // serializes the writers and the snapshots
 }
 
@@ -152,14 +161,14 @@ type learnedRoute struct {
 	// route is the route the binds were made on, whose key snapshot reads: a registration of its method, path and
 	// hosts that merges into it later moves its handlers to another array.
 	route *fiber.Route
-	// settled tells which handlers of the route are Fiber's own middleware, whose reads are not learned.
+	// settled tells which handlers of the route are Fiber's own middleware. Their reads are not learned.
 	settled []bool
-	// typed is set for a typed route, whose binds fill the views of the request it documents itself, so they are not
-	// stored; undocumented for an automatic HEAD route, for which nothing is.
+	// typed is set for a typed route. Its binds only fill parts of the request that the route documents itself, so they
+	// are not stored. undocumented is set for an automatic HEAD route, for which nothing is stored.
 	typed        bool
 	undocumented bool
 	listed       bool        // the route is in the store's learned; guarded by its mutex
-	restates     atomic.Bool // a handler sets the status after the value, so what is known of a status does not describe a value
+	restates     atomic.Bool // a handler sets the status after encoding, so a value is not compared with what is known of the current status
 }
 
 // learnedBind tells learned binds apart. It holds the struct's type, not a value of it: a value with a slice or a
@@ -171,8 +180,8 @@ type learnedBind struct {
 	autoHandling bool
 }
 
-// learn stores a bind of route the first time the route makes it. After c.Next() has returned, or in the app's error
-// handler, the route is not that of the handler that binds.
+// learn stores a bind of route the first time the route makes it. It skips binds after c.Next() has returned and in the
+// app's error handler, because route may then not be the route of the handler that binds.
 func (s *learnedStore) learn(route *fiber.Route, data fiber.BindData) {
 	if data.AfterNext {
 		return
@@ -249,7 +258,8 @@ func (s *learnedStore) add(entry *learnedRoute, bind learnedBind) {
 	s.changed(entry)
 }
 
-// changed lists the route of entry among the learned ones and moves the revision on, once what was learned is stored.
+// changed lists the route of entry among the learned ones and increases the revision. Call it after storing what was
+// learned.
 func (s *learnedStore) changed(entry *learnedRoute) {
 	if !entry.listed {
 		entry.listed = true
@@ -266,8 +276,8 @@ func loaded[T any](p *atomic.Pointer[[]T]) []T {
 	return nil
 }
 
-// snapshot returns what was learned by route key, for one document: the key of each route as it is now, which the
-// copies GetRoutes makes for the document share.
+// snapshot returns what was learned for one document, by route key. It uses the key that each route has now, because
+// the copies that GetRoutes makes for the document have the same one.
 func (s *learnedStore) snapshot() map[learnedKey]learnedDocs {
 	s.mu.Lock()
 	defer s.mu.Unlock()

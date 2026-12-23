@@ -375,8 +375,8 @@ func uniqueOperationID(id string, used map[string]struct{}, next map[string]int)
 	}
 }
 
-// configuredResponse returns what a Config.Middleware entry on the route, or else Config.Defaults, documents for a status,
-// and the media type of its body when it names none.
+// configuredResponse returns the response that a Config.Middleware entry on the route, or else Config.Defaults,
+// documents for a status, and the media type of its body if the response names none.
 func configuredResponse(facts *routeFacts, cfg *Config, status string) (resp RouteResponse, mediaType string, ok bool) { //nolint:nonamedreturns // three results read better named
 	if code, err := strconv.Atoi(status); err == nil {
 		for i := range cfg.Middleware {
@@ -472,8 +472,9 @@ func generateSpec(routes []fiber.Route, cfg *Config, env specEnv) openAPISpec {
 	return b.document()
 }
 
-// countTags counts the operations each tag is on, or would be by the path of its route. documented tells which routes are
-// operations of the document: one for each path a route has, and one for the routes that differ in their host only.
+// countTags counts the operations for each tag, including the tags that only the path of a route suggests. documented
+// tells which routes are operations of the document. A route with several paths counts once for each path, and routes
+// that only differ in their host count once.
 func (b *specBuilder) countTags(routes []fiber.Route, documented []bool) map[string]int {
 	uses := make(map[string]int)
 	for i := range b.cfg.Tags {
@@ -695,8 +696,9 @@ func (b *specBuilder) buildOperation(r *fiber.Route, facts *routeFacts, variant 
 		params = append(params, param)
 		paramIndex[parameterKey{param.In, param.Name}] = len(params) - 1
 	}
-	// What Config.Defaults supplies comes first, so a declared parameter of the same name and location replaces it. A
-	// parameter of the operation would also replace a shared one, so what is only inferred of it is left out.
+	// What Config.Defaults supplies comes first, so that a declared parameter of the same name and location replaces
+	// it. A parameter of the operation would also replace a shared one, so an inferred parameter is left out if there
+	// is a shared one.
 	inferred := slices.DeleteFunc(slices.Clone(facts.inferred), func(p RouteParameter) bool {
 		return documents(shared, effectiveLocation(p.In), p.Name, false)
 	})
@@ -726,8 +728,9 @@ func (b *specBuilder) buildOperation(r *fiber.Route, facts *routeFacts, variant 
 
 	responses := convertRouteResponses(doc.Responses, facts.respType, b.reg)
 	if len(responses) == 0 {
-		// The synthetic success response only when no configuration documents that status, as Config.Defaults and
-		// the route's Config.Middleware entries are merged below, and only until the route was seen to succeed.
+		// Add the synthetic success response only if no configuration documents that status, because Config.Defaults
+		// and the route's Config.Middleware entries are merged below. It is also left out once the route was seen to
+		// succeed.
 		status, defaultResp := defaultResponseForMethod(r.Method, facts.respType)
 		responses = map[string]response{}
 		if !configuredStatus(facts, cfg, status) && !answeredSuccess(facts.answered) {
@@ -735,8 +738,8 @@ func (b *specBuilder) buildOperation(r *fiber.Route, facts *routeFacts, variant 
 		}
 	}
 	if facts.chain.has(kindHealthcheck) && len(doc.Responses) == 0 {
-		// Each built-in response only where no configuration documents that status, as for the synthetic one, and
-		// the route was not seen to answer it.
+		// Add each built-in response only if no configuration documents its status and the route was not seen to answer
+		// it.
 		responses = map[string]response{}
 		settings := facts.settings(kindHealthcheck)
 		mediaType := cmp.Or(cfg.HealthcheckProduces, settings[len(settings)-1].MediaType, fiber.MIMETextPlainCharsetUTF8)
@@ -757,7 +760,7 @@ func (b *specBuilder) buildOperation(r *fiber.Route, facts *routeFacts, variant 
 			responses[key] = response{Description: description, Content: facts.errorContent(key, true, cfg, b.reg)}
 		}
 	}
-	// What the route was seen to answer comes next, for what neither it nor the config documents.
+	// The learned answers come next. They fill in what neither the route nor the config documents.
 	b.addAnswered(responses, doc, facts)
 	if facts.chain != 0 {
 		applyMiddlewareResponses(responses, r.Method, facts, cfg, b.reg)

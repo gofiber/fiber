@@ -14,14 +14,14 @@ import (
 	utilsstrings "github.com/gofiber/utils/v2/strings"
 )
 
-// The default headers of the csrf and cache middleware, which no constant of Fiber names.
+// The default headers of the csrf and cache middleware. Fiber has no constants for them.
 const (
 	headerCSRFToken   = "X-Csrf-Token" //nolint:gosec // G101: the name of a header, not a credential
 	headerCacheStatus = "X-Cache"
 )
 
-// chainLink is a recognized middleware among the handlers a request to a route passes, with what its constructor
-// recorded of its settings; nil when it recorded nothing.
+// chainLink is a recognized middleware that a request to a route passes through, with the settings that its constructor
+// recorded, or nil if it recorded none.
 type chainLink struct {
 	info *handlerinfo.Info
 	kind middlewareKind
@@ -36,8 +36,8 @@ func setOf(links []chainLink) middlewareSet {
 	return set
 }
 
-// settings returns the settings of each middleware of a kind in front of the route, outermost first: zero ones for a
-// middleware that recorded none, and none at all when the kind is not documented for the route.
+// settings returns the settings of each middleware of a kind in front of the route, outermost first. A middleware that
+// recorded nothing has zero settings. If the kind is not documented for the route, there are none.
 func (f *routeFacts) settings(kind middlewareKind) []*handlerinfo.Info {
 	if !f.chain.has(kind) {
 		return nil
@@ -51,13 +51,13 @@ func (f *routeFacts) settings(kind middlewareKind) []*handlerinfo.Info {
 	return found
 }
 
-// anySetting reports whether one of the middleware of a kind in front of the route is set up so.
+// anySetting reports whether the settings of any middleware of a kind in front of the route satisfy is.
 func (f *routeFacts) anySetting(kind middlewareKind, is func(info *handlerinfo.Info) bool) bool {
 	return slices.ContainsFunc(f.settings(kind), is)
 }
 
-// headerNames are the headers that the middleware of a kind set: the one that Config names, else the one each is
-// configured with, else its default.
+// headerNames returns the headers that the middleware of a kind uses. That is the header that Config names, or else the
+// one each middleware is configured with, or else the default.
 func (f *routeFacts) headerNames(kind middlewareKind, configured, fallback string) []string {
 	var names []string
 	for _, info := range f.settings(kind) {
@@ -68,16 +68,16 @@ func (f *routeFacts) headerNames(kind middlewareKind, configured, fallback strin
 	return names
 }
 
-// refusalStatus is the status of the middleware that can refuse a request themselves, so that the app's error handler
-// does not see the refusal.
+// refusalStatus is the status with which each middleware refuses requests, for the middleware that can write its
+// refusals itself. The app's error handler never sees those.
 var refusalStatus = map[middlewareKind]string{
 	kindKeyAuth: "401", kindBasicAuth: "401", kindJWT: "401", kindLimiter: "429", kindTimeout: "503",
 }
 
-// refusals returns the media types that middleware in front of the route refuse a request with themselves, with a
-// status, and whether one leaves that to the app. The JWT middleware of gofiber/contrib records nothing, so its default
-// is taken: text. A timeout answers with text when it gives up on the handler, and leaves an error that the handler
-// returns in time to the app.
+// refusals returns the media types of the refusals with a status that middleware in front of the route writes itself,
+// and whether any middleware leaves that to the app. The JWT middleware of gofiber/contrib records nothing, so its
+// default is assumed, which is text. A timeout writes text when it gives up on the handler, and leaves a timeout error
+// that the handler returns in time to the app.
 func (f *routeFacts) refusals(status string) (own []string, byApp bool) { //nolint:nonamedreturns // two results read better named
 	for i := range f.links {
 		link := &f.links[i]
@@ -100,15 +100,15 @@ func (f *routeFacts) refusals(status string) (own []string, byApp bool) { //noli
 	return own, byApp
 }
 
-// sourceLocations are the parameter locations of the sources that name one. The value of a form or of a custom
-// extractor is not a parameter, and the path parameter of a route is documented by its pattern.
+// sourceLocations are the parameter locations of the sources that have one. A form value and the value of a custom
+// extractor are not parameters, and a path parameter is documented by the pattern of the route.
 var sourceLocations = map[extractors.Source]ParamLocation{
 	extractors.SourceHeader: ParamInHeader,
 	extractors.SourceQuery:  ParamInQuery,
 	extractors.SourceCookie: ParamInCookie,
 }
 
-// middlewareParameters are the parameters the recognized middleware on a route reads.
+// middlewareParameters returns the parameters that the recognized middleware on a route reads.
 func middlewareParameters(method string, facts *routeFacts, cfg *Config) []RouteParameter {
 	var parameters []RouteParameter
 	add := func(parameter RouteParameter) {
@@ -120,7 +120,7 @@ func middlewareParameters(method string, facts *routeFacts, cfg *Config) []Route
 		}
 		parameters = append(parameters, parameter)
 	}
-	// Any of the sources can hold the value, so one is required only when there is no other.
+	// Any of the sources can hold the value, so a source is only required if it is the only one.
 	addSources := func(sources []handlerinfo.Source, required bool, description string) {
 		for _, source := range sources {
 			if in, ok := sourceLocations[source.Kind]; ok && source.Key != "" {
@@ -156,8 +156,9 @@ func middlewareParameters(method string, facts *routeFacts, cfg *Config) []Route
 	return parameters
 }
 
-// retirement is what the deprecation middleware in front of the route announce together: the date of each that is
-// closest to the route, as an inner instance replaces the one of an outer, and the links of all.
+// retirement returns what the deprecation middleware in front of the route announces. For each date, the instance
+// closest to the route counts, because an inner instance overwrites the header of an outer one. The links of all
+// instances add up.
 func (f *routeFacts) retirement() handlerinfo.Info {
 	var announced handlerinfo.Info
 	for _, info := range f.settings(kindDeprecation) {
@@ -172,8 +173,9 @@ func (f *routeFacts) retirement() handlerinfo.Info {
 	return announced
 }
 
-// csrfSources are where a csrf middleware reads its token from: the header that Config names, else what it is configured
-// with, else its default. One that checks where a request comes from needs no token.
+// csrfSources returns where a csrf middleware reads its token from. That is the header that Config names, or else what
+// the middleware is configured with, or else its default. A middleware that checks the origin of a request needs no
+// token.
 func csrfSources(cfg *Config, info *handlerinfo.Info) []handlerinfo.Source {
 	switch {
 	case info.NoToken:
@@ -185,8 +187,8 @@ func csrfSources(cfg *Config, info *handlerinfo.Info) []handlerinfo.Source {
 	}
 }
 
-// sessionSources are where a session middleware keeps the session ID: where Config.SessionLookup says, else where the
-// middleware reads it from, else a "session_id" cookie.
+// sessionSources returns where a session middleware keeps the session ID. That is where Config.SessionLookup says, or
+// else where the middleware reads it from, or else a "session_id" cookie.
 func sessionSources(cfg *Config, info *handlerinfo.Info) []handlerinfo.Source {
 	switch {
 	case cfg.SessionLookup != nil && cfg.SessionLookup.In == locHeader:
@@ -200,8 +202,8 @@ func sessionSources(cfg *Config, info *handlerinfo.Info) []handlerinfo.Source {
 	}
 }
 
-// sessionHeaders are the response headers that carry the session ID: Set-Cookie for a cookie and the header itself for
-// a header. A session read from another source is not written back.
+// sessionHeaders returns the response headers that carry the session ID: Set-Cookie for a cookie, and the header itself
+// for a header. A session ID from another source is not sent back.
 func sessionHeaders(cfg *Config, facts *routeFacts) []string {
 	var headers []string
 	for _, info := range facts.settings(kindSession) {
@@ -218,8 +220,8 @@ func sessionHeaders(cfg *Config, facts *routeFacts) []string {
 	return headers
 }
 
-// The schemes of the Authorization header that have a security scheme of their own, and the types of a Security Scheme
-// Object that recognized middleware uses.
+// The schemes of the Authorization header that have a fixed security scheme, and the types of the Security Scheme
+// Objects that recognized middleware uses.
 const (
 	schemeBearer     = "bearer"
 	schemeBasic      = "basic"
@@ -227,15 +229,15 @@ const (
 	schemeTypeAPIKey = "apiKey"
 )
 
-// credential is one way to present the key a keyauth middleware asks for: with a scheme of the Authorization header,
-// in lower case, or as an API key in a header, a query parameter or a cookie.
+// credential is one way to present the key that a keyauth middleware asks for: with a scheme of the Authorization
+// header, which is stored in lower case, or as an API key in a header, a query parameter or a cookie.
 type credential struct {
 	scheme string // "" for an API key
 	in     string
 	name   string
 }
 
-// id tells credentials apart: the name of a header has no case.
+// id returns the credential in the form that tells it apart from others. Header names are case-insensitive.
 func (c credential) id() credential {
 	if c.in == locHeader {
 		c.name = utilsstrings.ToLower(c.name)
@@ -251,10 +253,10 @@ func (c credential) object() map[string]any {
 	return map[string]any{schemaKeyType: schemeTypeHTTP, "scheme": c.scheme}
 }
 
-// describedBy reports whether a Security Scheme Object that the config declares is that of the credential.
+// describedBy reports whether a Security Scheme Object that the config declares describes the credential.
 func (c credential) describedBy(object map[string]any) bool {
 	field := func(key string) string {
-		if v := reflect.ValueOf(object[key]); v.Kind() == reflect.String { // a ParamLocation is one too
+		if v := reflect.ValueOf(object[key]); v.Kind() == reflect.String { // this includes a ParamLocation
 			return v.String()
 		}
 		return ""
@@ -265,8 +267,8 @@ func (c credential) describedBy(object map[string]any) bool {
 	return field(schemaKeyType) == schemeTypeAPIKey && credential{in: field("in"), name: field(keyNameField)}.id() == c.id()
 }
 
-// credentialsOf lists the credentials a keyauth middleware takes, any of which lets a request in. OpenAPI has no scheme
-// for the other sources, so for a key read only from those there is none.
+// credentialsOf lists the credentials that a keyauth middleware accepts. Any one of them is enough. OpenAPI has no
+// scheme for other sources, so the list is empty for a key that is only read from those.
 func credentialsOf(info *handlerinfo.Info) []credential {
 	if info == nil {
 		return []credential{{scheme: schemeBearer}}
@@ -300,7 +302,7 @@ type securitySchemes struct {
 	given     map[string]any                // the schemes the config declares anywhere
 	custom    map[string]any                // the schemes of the Config.Middleware entries in use
 	declared  map[string]map[string]any     // the schemes of Fiber's own middleware in use, by name
-	keys      map[credential]securityScheme // the schemes of the keys the keyauth middleware read, by the ID of each
+	keys      map[credential]securityScheme // the schemes of the keys that keyauth middleware reads, by credential id
 	docs      []MiddlewareDoc
 	keyBearer bool // a keyauth middleware takes the bearer token, so it need not be a JWT
 }
@@ -318,7 +320,7 @@ func newSecuritySchemes(cfg *Config) *securitySchemes {
 	}
 }
 
-// keyCredentials lists the credentials of a keyauth middleware, those of Config.KeyAuthLookup when it is set.
+// keyCredentials lists the credentials of a keyauth middleware, or the one of Config.KeyAuthLookup if it is set.
 func (s *securitySchemes) keyCredentials(info *handlerinfo.Info) []credential {
 	if s.keyLookup != nil {
 		return []credential{{in: s.keyLookup.In, name: s.keyLookup.Name}}
@@ -326,8 +328,8 @@ func (s *securitySchemes) keyCredentials(info *handlerinfo.Info) []credential {
 	return credentialsOf(info)
 }
 
-// nameKeys names the schemes of the keys that the keyauth middleware among links, those of all routes, read. A name
-// then depends on the keys of the app and not on the order of its routes, so that no key takes the name of another.
+// nameKeys names the schemes of the keys that the keyauth middleware among links reads. links are those of all routes,
+// so a name depends on the keys of the app and not on the order of its routes, and no key can take the name of another.
 func (s *securitySchemes) nameKeys(links []chainLink) {
 	var found []credential
 	apiKeys := make(map[credential]struct{})
@@ -364,9 +366,10 @@ func (s *securitySchemes) schemeOf(c credential) securityScheme {
 	}
 }
 
-// name returns the scheme of a key under a name of its own: as the config declares it, else after its scheme, or
-// apiKeyAuth for the only API key of the app and after its header, parameter or cookie for one of several. A name that
-// the config gives to something else is not taken.
+// name returns the scheme of a key under a unique name. If the config declares a scheme for the key, that one is used.
+// Otherwise a key is named after its scheme of the Authorization header. The only API key of an app is called
+// apiKeyAuth, and with several API keys each is named after its header, parameter or cookie. Names that the config uses
+// for something else are skipped.
 func (s *securitySchemes) name(c credential, alone bool) securityScheme { //nolint:revive // flag-parameter: alone is a property of the key
 	named := s.givenScheme(c)
 	if named.name == "" {
@@ -385,7 +388,7 @@ func (s *securitySchemes) name(c credential, alone bool) securityScheme { //noli
 	return named
 }
 
-// givenScheme returns the scheme the config declares for a credential, or the zero one.
+// givenScheme returns the scheme that the config declares for a credential, or a zero one.
 func (s *securitySchemes) givenScheme(c credential) securityScheme {
 	for _, name := range sortedKeys(s.given) {
 		if object, ok := asMap(s.given[name]); ok && c.describedBy(object) {
@@ -395,8 +398,8 @@ func (s *securitySchemes) givenScheme(c credential) securityScheme {
 	return securityScheme{}
 }
 
-// presents reports whether a request that meets one of the requirements of a route presents a key: one of the schemes
-// they name is that of the key.
+// presents reports whether one of the requirements of a route names the scheme of a credential, so that a request that
+// meets it presents the credential.
 func (s *securitySchemes) presents(c credential, requirements []map[string][]string) bool {
 	if known, ok := s.keys[c.id()]; ok && requires(requirements, known.name) {
 		return true
@@ -429,8 +432,8 @@ func (s *securitySchemes) taken(name string) bool {
 	return false
 }
 
-// requirements returns what the authentication middleware on a route asks for, any one of which lets a request in: each
-// has a scheme of every middleware on the chain. It is nil without one.
+// requirements returns the security requirements of the authentication middleware on a route. Meeting any one of them
+// lets a request in, and each has a scheme for every such middleware. It is nil if there is none.
 func (s *securitySchemes) requirements(chain middlewareSet, links []chainLink) []map[string][]string {
 	every := map[string][]string{}
 	if chain.has(kindJWT) {
@@ -475,7 +478,7 @@ func (s *securitySchemes) requirements(chain middlewareSet, links []chainLink) [
 	return alternatives
 }
 
-// use records the schemes an operation that made it into the document refers to.
+// use records the schemes that an operation of the document refers to.
 func (s *securitySchemes) use(chain middlewareSet, links []chainLink) {
 	if chain.has(kindJWT) {
 		s.declare(credential{scheme: schemeBearer})
@@ -512,7 +515,7 @@ func (s *securitySchemes) declare(c credential) {
 	s.declared[scheme.name] = scheme.object
 }
 
-// declarations returns the schemes in use by name, nil when there are none.
+// declarations returns the schemes in use by name, or nil if there are none.
 func (s *securitySchemes) declarations() map[string]any {
 	if s == nil || len(s.declared)+len(s.custom) == 0 {
 		return nil
