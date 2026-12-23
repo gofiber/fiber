@@ -21,6 +21,7 @@ import (
 	"github.com/gofiber/fiber/v3/middleware/ipfilter"
 	"github.com/gofiber/fiber/v3/middleware/keyauth"
 	"github.com/gofiber/fiber/v3/middleware/limiter"
+	recoverer "github.com/gofiber/fiber/v3/middleware/recover"
 	"github.com/gofiber/fiber/v3/middleware/session"
 )
 
@@ -252,6 +253,43 @@ func Test_All_Session(t *testing.T) {
 	resp := apptest.ExpectBody(t, app, apptest.Req(fiber.MethodGet, "/", apptest.WithHeader(keyHeader, "service")), fiber.StatusOK, "no session")
 	require.Empty(t, resp.Cookies())
 	apptest.Expect(t, app, "/", fiber.StatusUnauthorized)
+}
+
+// The stores that a request uses keep the IDs they issued for it in one list, whose entries go back to a pool when the
+// request ends. With an entry in there twice, two visitors would share a session.
+func Test_Any_KeepsSessionsApart(t *testing.T) {
+	t.Parallel()
+	visitors := session.NewStore(session.Config{Extractor: extractors.FromCookie("visitor")})
+	logins := session.NewStore(session.Config{Extractor: extractors.FromCookie("login")})
+	// id returns the ID of the session that store has for the request.
+	id := func(c fiber.Ctx, store *session.Store) string {
+		s, err := store.Get(c)
+		require.NoError(t, err)
+		defer s.Release()
+		require.NoError(t, s.Save())
+		return s.ID()
+	}
+	app := fiber.New()
+	app.Use(recoverer.New(), func(c fiber.Ctx) error {
+		visitor := id(c, visitors)
+		err := c.Next()
+		require.Equal(t, visitor, id(c, visitors), "the session of another visitor")
+		return err
+	})
+	app.Get("/", combine.Any(func(c fiber.Ctx) error {
+		id(c, logins)
+		return c.SendStatus(fiber.StatusUnauthorized)
+	}, newAPIKey()), func(c fiber.Ctx) error { return c.SendString(granted) })
+	app.Get("/visit", func(c fiber.Ctx) error { return c.SendString("alone") })
+	app.Get("/meet", func(c fiber.Ctx) error {
+		apptest.ExpectBody(t, app, "/visit", fiber.StatusOK, "alone")
+		return c.SendString("met")
+	})
+
+	for range 20 {
+		apptest.ExpectBody(t, app, apptest.Req(fiber.MethodGet, "/", apptest.WithHeader(keyHeader, "service")), fiber.StatusOK, granted)
+	}
+	apptest.ExpectBody(t, app, "/meet", fiber.StatusOK, "met")
 }
 
 // A client that sends its key needs no CSRF token. One that a browser logs in with a cookie does.

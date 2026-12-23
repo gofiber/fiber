@@ -194,6 +194,7 @@ func (r *anyRun) undo(err error) {
 	if failed(&fctx.Response, err) {
 		r.failure = newFailure(err, r.c, r.ctx, &r.before)
 	}
+	r.before.discard(fctx)
 	r.before.restore(r.c, r.ctx)
 }
 
@@ -205,6 +206,7 @@ func (r *anyRun) answer(err error) error {
 	h := &fctx.Response.Header
 	r.challenge(h)
 	if r.failure != nil && !failed(&fctx.Response, err) {
+		r.before.discard(fctx)
 		r.failure.restore(r.c, r.ctx)
 		err = r.failure.err
 	}

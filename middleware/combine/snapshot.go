@@ -45,7 +45,7 @@ type snapshot struct {
 	context  context.Context //nolint:containedctx // of c.Context(), see ownsContext
 	resp     fasthttp.Response
 	locals   []local
-	added    []local // scratch of restore
+	added    []local // scratch of discard and restore
 }
 
 // take makes s hold what the request of c has now.
@@ -78,30 +78,53 @@ func (s *snapshot) restore(c fiber.Ctx, ctx nexthook.Ctx) {
 		c.SetContext(s.context)
 	}
 
-	// Collected before they are removed: a walk over the values must not change them.
-	fctx.VisitUserValuesAll(func(key, value any) {
-		if restores(key) && s.index(key) < 0 {
-			s.added = append(s.added, local{key: key, value: value})
-		}
-	})
-	for _, l := range s.added {
+	s.each(fctx, func(l local) bool { return restores(l.key) && s.index(l.key) < 0 }, func(l local) {
 		fctx.RemoveUserValue(l.key)
+	})
+	for _, l := range s.locals {
+		if restores(l.key) {
+			fctx.SetUserValue(l.key, l.value)
+		}
+	}
+}
+
+// discard has the io.Closer values that a handler stored since s was taken closed when the request ends, as fasthttp
+// closes those it still finds then. The caller goes on to take them off the request.
+func (s *snapshot) discard(fctx *fasthttp.RequestCtx) {
+	s.each(fctx, s.discards, func(l local) {
 		if value, ok := l.value.(io.Closer); ok {
 			closeLater(fctx, value)
 		}
+	})
+}
+
+// discards reports whether discard closes l, a value the request has now. It leaves out one that took the place of
+// another io.Closer: it may close that one in turn, as the entry of a list that goes back to a pool does, and fasthttp
+// closes that one too once it is back on the request.
+func (s *snapshot) discards(l local) bool {
+	if _, closes := l.value.(io.Closer); !closes || !restores(l.key) {
+		return false
+	}
+	i := s.index(l.key)
+	if i < 0 {
+		return true
+	}
+	_, replaced := s.locals[i].value.(io.Closer)
+	return !replaced
+}
+
+// each calls do with the user values of fctx that match, which do may change: a walk over them must not.
+func (s *snapshot) each(fctx *fasthttp.RequestCtx, match func(local) bool, do func(local)) {
+	fctx.VisitUserValuesAll(func(key, value any) {
+		if l := (local{key: key, value: value}); match(l) {
+			s.added = append(s.added, l)
+		}
+	})
+	for _, l := range s.added {
+		do(l)
 	}
 	clear(s.added)
 	s.added = s.added[:0]
-	for _, l := range s.locals {
-		if !restores(l.key) {
-			continue
-		}
-		// One that cannot be compared may be the value s holds, which fasthttp closes.
-		if value, ok := fctx.UserValue(l.key).(io.Closer); ok && contextvalue.IsKey(value) && value != l.value {
-			closeLater(fctx, value)
-		}
-		fctx.SetUserValue(l.key, l.value)
-	}
 }
 
 // index returns where in s.locals the value under key is, -1 for none. restores accepts key.
@@ -130,11 +153,11 @@ type failure struct {
 func newFailure(err error, c fiber.Ctx, ctx nexthook.Ctx, before *snapshot) *failure {
 	f, fctx := &failure{err: err}, c.RequestCtx()
 	f.take(c, ctx)
-	// The values the handler stored describe its answer to the middleware outside the group, but for those that restore
+	// The values the handler stored describe its answer to the middleware outside the group, but for those that discard
 	// has closed when the request ends: fasthttp would close them a second time.
 	locals := f.locals[:0]
 	for _, l := range f.locals {
-		if _, closes := l.value.(io.Closer); closes && restores(l.key) {
+		if before.discards(l) {
 			i := before.index(l.key)
 			if i < 0 {
 				continue
@@ -167,7 +190,10 @@ func (f *failure) buffer(stream io.Reader, length int) {
 // removedKey is the user value closeLater keeps the values under that restore took off the request.
 type removedKey struct{}
 
-// removed holds them. It is one of them itself for an outer group that undoes a refusal in turn.
+// CombineKeeps leaves them to one owner, also when an outer group undoes a refusal in turn.
+func (removedKey) CombineKeeps() {}
+
+// removed holds them.
 type removed struct {
 	values []io.Closer
 }
