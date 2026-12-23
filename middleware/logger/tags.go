@@ -3,6 +3,7 @@ package logger
 import (
 	"errors"
 	"maps"
+	"slices"
 	"strings"
 	"sync"
 
@@ -233,9 +234,14 @@ func createTagMap(cfg *Config) map[string]LogFunc {
 				return 0, err
 			}
 
+			// Sorted by name: the order of a map differs from one log line to the next.
 			reqHeaders := make([]string, 0, len(out))
-			for k, v := range out {
-				reqHeaders = append(reqHeaders, k+"="+strings.Join(v, ","))
+			for k := range out {
+				reqHeaders = append(reqHeaders, k)
+			}
+			slices.Sort(reqHeaders)
+			for i, k := range reqHeaders {
+				reqHeaders[i] = k + "=" + strings.Join(out[k], ",")
 			}
 			return writeSanitizedString(output, strings.Join(reqHeaders, "&"))
 		},
