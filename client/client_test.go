@@ -2523,3 +2523,42 @@ func Test_CookieJar_MaxAgeBeyond32Bit(t *testing.T) {
 	require.Equal(t, int64(3000000000), seconds)
 	require.Equal(t, 3000000000*time.Second, maxAgeDuration(seconds))
 }
+
+func Test_Client_HostHeader(t *testing.T) {
+	t.Parallel()
+	server := startTestServer(t, func(app *fiber.App) {
+		app.Get("/", func(c fiber.Ctx) error { return c.SendString(c.Host()) })
+		app.Get("/relative", func(c fiber.Ctx) error { return c.Redirect().To("/") })
+		app.Get("/absolute", func(c fiber.Ctx) error { return c.Redirect().To("http://other.example/") })
+		app.Get("/default-port", func(c fiber.Ctx) error { return c.Redirect().To("http://example.com:80/") })
+	})
+	t.Cleanup(server.stop)
+
+	for _, tc := range []struct {
+		name, client, request, path, want string
+	}{
+		{name: "no Host header", want: "example.com"},
+		{name: "request header", request: "api.example.com", want: "api.example.com"},
+		{name: "client header", client: "api.example.com", want: "api.example.com"},
+		{name: "request over client", client: "client.example", request: "req.example", want: "req.example"},
+		{name: "kept on a relative redirect", request: "api.example.com", path: "relative", want: "api.example.com"},
+		{name: "kept on a redirect to the default port", request: "api.example.com", path: "default-port", want: "api.example.com"},
+		{name: "dropped on a redirect to another host", request: "api.example.com", path: "absolute", want: "other.example"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			client := New().SetDial(server.dial())
+			if tc.client != "" {
+				client.SetHeader(fiber.HeaderHost, tc.client)
+			}
+			req := client.R().SetMaxRedirects(1)
+			if tc.request != "" {
+				req.SetHeader(fiber.HeaderHost, tc.request)
+			}
+
+			resp, err := req.Get("http://example.com/" + tc.path)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, resp.String())
+		})
+	}
+}
