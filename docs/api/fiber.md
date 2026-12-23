@@ -125,7 +125,8 @@ app.Listen(":8080", fiber.ListenConfig{
 | <Reference id="enableprefork">EnablePrefork</Reference>                 | `bool`                        | When set to true, this will spawn multiple Go processes listening on the same port.                                                                                                                                                                                                                                          | `false`            |
 | <Reference id="enableprintroutes">EnablePrintRoutes</Reference>         | `bool`                        | If set to true, will print all routes with their method, path, name, and handlers.                                                                                                                                                                                                                                                  | `false`            |
 | <Reference id="gracefulcontext">GracefulContext</Reference>             | `context.Context`             | Field to shutdown Fiber by given context gracefully. A context that is already done, or is canceled while `Listen` / `Listener` is still starting up, shuts the app down too; see [Server Shutdown](#server-shutdown). With `EnablePrefork` it stops only the process it is canceled in; see [Prefork](#prefork).                                                                                                                                                                              | `nil`              |
-| <Reference id="ShutdownTimeout">ShutdownTimeout</Reference>             | `time.Duration`               | Specifies the maximum duration to wait for the server to gracefully shutdown. When the timeout is reached, the shutdown stops waiting, without closing the connections that are still active, and the `context.DeadlineExceeded` error is passed to the `OnPostShutdown` callback. A zero value applies the default; set a negative value to disable the timeout and wait indefinitely. | `10 * time.Second` |
+| <Reference id="ShutdownTimeout">ShutdownTimeout</Reference>             | `time.Duration`               | Specifies the maximum duration to wait for the server to gracefully shutdown, not counting a `ShutdownDelay`. When the timeout is reached, the shutdown stops waiting, without closing the connections that are still active, and the `context.DeadlineExceeded` error is passed to the `OnPostShutdown` callback. A zero value applies the default; set a negative value to disable the timeout and wait indefinitely. | `10 * time.Second` |
+| <Reference id="shutdowndelay">ShutdownDelay</Reference>                 | `time.Duration`               | How long the server goes on serving once a shutdown begins, before it stops accepting connections. It does not count toward `ShutdownTimeout`. It gives a load balancer the time to see the readiness check fail and to stop sending requests; see [Shutdown behind a load balancer](#shutdown-behind-a-load-balancer). With `EnablePrefork` each child waits, but not the master, which needs a longer `PreforkShutdownGracePeriod`; see [Prefork](#prefork). | `0` (no delay)     |
 | <Reference id="listeneraddrfunc">ListenerAddrFunc</Reference>           | `func(addr net.Addr)`         | Called with the `net.Addr` of the listener that `Listen` creates, for example to read the port the OS picked for `:0`; with prefork, once in each child process. `Listener` does not call it.                                                                                                                                                                                                                                                                             | `nil`              |
 | <Reference id="listenernetwork">ListenerNetwork</Reference>             | `string`                      | Known networks are "tcp" (`fiber.NetworkTCP`), "tcp4" (`fiber.NetworkTCP4`, IPv4-only), "tcp6" (`fiber.NetworkTCP6`, IPv6-only), "unix" (`fiber.NetworkUnix`, Unix Domain Sockets). WARNING: When prefork is set to true, only "tcp4" and "tcp6" can be chosen.                                                                                                                                                  | `tcp4`             |
 | <Reference id="preforkrecoverinterval">PreforkRecoverInterval</Reference> | `time.Duration`             | Delays the respawn of a crashed child process by this duration. Only applies when prefork is enabled.                                                                                                                                                                                                                        | `0` (respawn immediately) |
@@ -172,6 +173,8 @@ On Linux, prefork typically relies on the `SO_REUSEPORT` socket option for kerne
 ##### Shutdown
 
 Each prefork process handles shutdown on its own. A `GracefulContext` canceled in a child, even while that child is still starting up, drains that child's connections, honoring `ShutdownTimeout`. Canceled in the master, it only runs the master's shutdown hooks: the master never serves requests itself and keeps supervising the children until it exits, and a child whose master is gone exits immediately, without draining. The master binds no listener, so for a context that is already done it runs those hooks at once, even if starting the children then fails. To stop a prefork deployment gracefully, deliver the signal to every process, for example to the whole process group as `systemd` does by default, so that each child's `GracefulContext` observes it. Explicit `Shutdown*` calls behave the same way: they only affect the process they run in. One called in the master while no `Listen` is running there is kept for the next `Listen`, and the master of that call returns at once, without spawning children; see [Server Shutdown](#server-shutdown).
+
+A `ShutdownDelay` applies to each child, and the master does not wait for one. The master replaces children that have shut down until more than `PreforkRecoverThreshold` of them have exited, and only then stops the replacements. Those serve until then, with a readiness check that succeeds again, and wait for a delay of their own once they are told to stop. So allow a prefork deployment twice the `ShutdownDelay` and `ShutdownTimeout` to stop, and set `PreforkShutdownGracePeriod` to more than the two together, as the master kills a child that takes longer.
 
 ##### Security Considerations
 
@@ -421,7 +424,11 @@ Shutdown gracefully shuts down the server without interrupting any active connec
 
 ShutdownWithTimeout stops waiting once the timeout expires and returns `context.DeadlineExceeded`; it does not close connections that are still active.
 
-ShutdownWithContext does the same, bounded by the context instead of a timeout. Shutdown hooks will still be executed, even if an error occurs during the shutdown process, as they are deferred to ensure cleanup happens regardless of errors.
+ShutdownWithContext does the same, bounded by the context instead of a timeout.
+
+With a [`ShutdownDelay`](#shutdown-behind-a-load-balancer), each of them lets the server go on serving for that long before it closes the listeners.
+
+Shutdown hooks will still be executed, even if an error occurs during the shutdown process, as they are deferred to ensure cleanup happens regardless of errors.
 
 ```go
 func (app *App) Shutdown() error
@@ -430,22 +437,111 @@ func (app *App) ShutdownWithContext(ctx context.Context) error
 ```
 
 :::info How long does shutdown wait?
-`Shutdown` / `ShutdownWithTimeout` / `ShutdownWithContext` wait for **in-flight handlers** (including streaming responses written with `SendStream` / `SendStreamWriter`) until they return or the timeout fires. The timeout is measured from the start of shutdown; if a handler finishes before the deadline, shutdown returns without waiting for the full timeout. A response written once the shutdown has begun carries `Connection: close` ([RFC 9112, Section 9.6](https://www.rfc-editor.org/rfc/rfc9112#section-9.6)), so the client sends its next request on another connection, and a handler registered with [`Hijack`](./ctx.md#hijack) is not called for it.
+`Shutdown` / `ShutdownWithTimeout` / `ShutdownWithContext` wait for **in-flight handlers** (including streaming responses written with `SendStream` / `SendStreamWriter`) until they return or the timeout fires. The timeout is measured from the start of shutdown and leaves out a `ShutdownDelay`; if a handler finishes before the deadline, shutdown returns without waiting for the full timeout. A response written once the shutdown has begun carries `Connection: close` ([RFC 9112, Section 9.6](https://www.rfc-editor.org/rfc/rfc9112#section-9.6)), so the client sends its next request on another connection. Once the `OnPreShutdown` hooks and a `ShutdownDelay` are done, that includes a response that upgrades the connection, and a handler registered with [`Hijack`](./ctx.md#hijack) is not called for it. Until then, a response is also sent without the field if the app has `StreamRequestBody` set and did not read the request's body with `c.Body()` or as a form: the client may still be sending it, and could lose the response if the connection were closed.
 
 Call `Shutdown*` from a separate goroutine while `Listen` / `Listener` runs, and keep the process alive until `Shutdown*` returns. Set a non-zero `ReadTimeout`: a connection that has not sent its first request yet, such as a browser preconnect, otherwise holds the shutdown until the timeout, or forever with `Shutdown`. Long-lived streams should end once `c.RequestCtx().Done()` is closed.
 
 `ListenConfig.ShutdownTimeout` is applied only when Fiber runs its **built-in** graceful shutdown path (for example with `GracefulContext`). If you call `app.ShutdownWithTimeout` yourself, that argument is the one that applies. On that built-in path `Listen` / `Listener` returns only once the shutdown has finished, so the caller may exit as soon as it returns (a prefork master is the exception: it keeps supervising its children, see [Prefork](#prefork)); an explicit `Shutdown*` call still needs the process kept alive until it returns. That wait includes the `OnPreShutdown` and `OnPostShutdown` hooks, which `ShutdownTimeout` does not bound. The `OnPreShutdown` and `OnPostShutdown` hooks run exactly once per shutdown, whether it was started by the context or by an explicit `Shutdown*` call, and not at all when `Listen` cannot bind its address, even if the `GracefulContext` is already done. When `Listen` fails after that, for example because `BeforeServeFunc` returned an error, they run only if a `GracefulContext` has already started the shutdown.
 
-Outside the prefork master, a `GracefulContext` can also be done before the server serves: canceled while the app is still starting up, or already done when `Listen` / `Listener` is called. The shutdown starts as soon as the app has its listener (`Listen` has bound its address, or `Listener` was handed one) and `Listen` / `Listener` returns once it has finished, so a signal that arrives during startup cannot leave the process serving. The startup still runs to completion, so the `OnListen` hooks, the startup message and `BeforeServeFunc` can run after the shutdown hooks; do not count on services or `SharedStorage` being open in them. As with a server that already serves, connections are accepted until the `OnPreShutdown` hooks are done; a server that starts to serve after that point accepts none.
+Outside the prefork master, a `GracefulContext` can also be done before the server serves: canceled while the app is still starting up, or already done when `Listen` / `Listener` is called. The shutdown starts as soon as the app has its listener (`Listen` has bound its address, or `Listener` was handed one) and `Listen` / `Listener` returns once it has finished, so a signal that arrives during startup cannot leave the process serving. The startup still runs to completion, so the `OnListen` hooks, the startup message and `BeforeServeFunc` can run after the shutdown hooks; do not count on services or `SharedStorage` being open in them. Connections are accepted until the `OnPreShutdown` hooks are done, and a server that starts to serve after that point accepts none. There is no `ShutdownDelay` then: only a server that already serves waits for one.
 
 An explicit `Shutdown*` call can come before the server serves as well: while `Listen` / `Listener` is still starting up, or before either is called, for example when `app.Shutdown()` follows `go app.Listen(":3000")` before that goroutine has started. The shutdown runs its hooks and returns as usual, and it stops every `Listen` / `Listener` call that is running, counting a `Listen` call only once it has bound its address and its `ListenerAddrFunc` has returned; when no call is running, it stops the next call instead. A call stopped this way still runs its startup to completion, as above, and then returns `nil`, or the error of a startup that failed, such as one that `BeforeServeFunc` returned; it accepts connections only while the `OnPreShutdown` hooks are still running. Only a shutdown that finds no call running, neither when it begins nor once its `OnPreShutdown` hooks are done, is kept for the next one, and for one call only, so the app can be served again after a shutdown: a `Listen` / `Listener` call made after a shutdown that stopped a running call serves as usual, and so does a `Listen` call that was still binding its address, or inside its `ListenerAddrFunc`, while that shutdown ran. The call that takes a kept shutdown logs a warning that says so, as its caller may not mean to stop it, for example one that calls `Shutdown` to clean up after a `Listen` that failed to bind and then retries on another address. That call does not watch its `GracefulContext`, as the app is shut down already, so the shutdown hooks run once even when that context is done. A prefork master that takes a kept shutdown is the exception to running the startup to completion: it returns at once, spawns no children and runs neither the `OnFork` nor the `OnListen` hooks.
 
 With prefork enabled, `Shutdown*` and `GracefulContext` act only on the process they run in; see [Prefork](#prefork).
 :::
 
+### Shutdown behind a load balancer
+
+A load balancer sends requests to an instance until it notices that the instance is going away. A server that stops at once refuses the ones that arrive in between. Set `ShutdownDelay` to keep serving them, and let the readiness check fail while [`IsShuttingDown`](#isshuttingdown) is true:
+
+```go title="Example"
+package main
+
+import (
+    "cmp"
+    "context"
+    "log"
+    "os"
+    "os/signal"
+    "syscall"
+    "time"
+
+    "github.com/gofiber/fiber/v3"
+    "github.com/gofiber/fiber/v3/middleware/healthcheck"
+)
+
+func main() {
+    ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+    defer stop()
+
+    // SHUTDOWN_DELAY=15s in production. Unset in development, Ctrl+C stops the app without a wait.
+    delay, err := time.ParseDuration(cmp.Or(os.Getenv("SHUTDOWN_DELAY"), "0s"))
+    if err != nil {
+        log.Fatal(err)
+    }
+
+    app := fiber.New()
+
+    app.Get(healthcheck.ReadinessEndpoint, healthcheck.New(healthcheck.Config{
+        Probe: func(c fiber.Ctx) bool {
+            return !c.App().IsShuttingDown()
+        },
+    }))
+
+    err = app.Listen(":3000", fiber.ListenConfig{
+        GracefulContext: ctx,
+        ShutdownDelay:   delay,            // keep serving
+        ShutdownTimeout: 10 * time.Second, // then finish the running requests
+    })
+    if err != nil {
+        log.Fatal(err)
+    }
+}
+```
+
+A shutdown then goes through these steps:
+
+1. `IsShuttingDown` turns true, so the readiness check answers `503 Service Unavailable`, and the `OnPreShutdown` hooks run.
+2. The server goes on serving for `ShutdownDelay`. Its responses carry `Connection: close`, so that clients which keep a connection open move to another instance too.
+3. The channel of [`ShutdownSignal`](#shutdownsignal) closes and the server stops accepting connections. The requests that still run have `ShutdownTimeout` to finish, less the time the `OnPreShutdown` hooks took.
+4. The `OnPostShutdown` hooks run, and `Listen` returns.
+
+How long the delay has to be depends on what is in front of the app:
+
+- **A load balancer with a health check of its own** takes an instance out after a number of failed checks. The delay has to be longer than the interval between two checks times that number: more than 10 seconds for a check every 5 seconds that has to fail twice.
+- **Kubernetes** takes a pod out of its Service when it deletes the pod, whatever the readiness probe says, but sends the `SIGTERM` at the same time. The delay covers the moment until every node and ingress controller knows, for which a few seconds are usually enough. A `preStop` hook that sleeps gives the same time, but the app gets the signal only after it, so it cannot tell its clients with `Connection: close`.
+
+The orchestrator kills a process that takes too long to stop, by default after 30 seconds on Kubernetes (`terminationGracePeriodSeconds`) and after 10 seconds with `docker stop`. `ShutdownDelay` and `ShutdownTimeout` have to fit in that time together, with [prefork](#prefork) twice.
+
+A `time.Sleep` in an `OnPreShutdown` hook does not replace the delay. The hooks take their time from `ShutdownTimeout`, so the requests that still run after the sleep have less of it, or none.
+
+The delay applies to every shutdown of a server that already serves:
+
+- `Shutdown` and `ShutdownWithTimeout` wait for it like the shutdown of a `GracefulContext`, and it does not count toward the timeout.
+- The context of `ShutdownWithContext` covers the delay as well. A deadline that ends within it leaves the running requests no time, which Fiber logs as a warning.
+- With more than one `Listen` or `Listener` call, the longest of their delays counts, as the server stops as a whole.
+- Shutdowns that overlap share one delay: the server stops once the first of them is done with it, and none of them waits for running requests longer than that one does. So `app.ShutdownWithTimeout(0)`, called during the delay, on a second signal for example, stops the server as soon as its own `OnPreShutdown` hooks are done, and does not wait for running requests.
+
+### IsShuttingDown
+
+`IsShuttingDown` reports whether a shutdown of the app is in progress, however it was started: from before its `OnPreShutdown` hooks until its `OnPostShutdown` hooks are done. It is `false` again after that, so an app that goes on to listen again is ready. In a handler, ask `c.App()`, which is the app that serves the request, also for a handler of a mounted app.
+
+```go title="Signature"
+func (app *App) IsShuttingDown() bool
+```
+
+```go title="Example"
+app.Get("/readyz", func(c fiber.Ctx) error {
+    if c.App().IsShuttingDown() {
+        return c.SendStatus(fiber.StatusServiceUnavailable)
+    }
+    return c.SendStatus(fiber.StatusOK)
+})
+```
+
 ### ShutdownSignal
 
-`ShutdownSignal` returns a channel that is closed while a shutdown of the app runs: from the end of its `OnPreShutdown` hooks until the server has shut down or the shutdown gave up waiting, before its `OnPostShutdown` hooks. A handler that blocks, such as one that streams, can watch it to return in time, as the shutdown waits for every connection. Once no shutdown is in that span, the next call returns a new, open channel, so take it for each request. A shutdown of the server alone, such as `app.Server().Shutdown()`, does not close it.
+`ShutdownSignal` returns a channel that is closed while a shutdown of the app runs: from the end of its `OnPreShutdown` hooks and of a `ShutdownDelay` until the server has shut down or the shutdown gave up waiting, before its `OnPostShutdown` hooks. A handler that blocks, such as one that streams, can watch it to return in time, as the shutdown waits for every connection. Once no shutdown is in that span, the next call returns a new, open channel, so take it for each request. A shutdown of the server alone, such as `app.Server().Shutdown()`, does not close it.
 
 ```go title="Signature"
 func (app *App) ShutdownSignal() <-chan struct{}

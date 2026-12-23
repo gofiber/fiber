@@ -257,8 +257,8 @@ Requests that the server refuses before routing, because of how they are framed 
 - **Failed TLS handshake**: neither middleware registered with `Use` nor the `ErrorHandler` runs for a TLS connection whose handshake failed, such as one from a client without the certificate `CertClientFile` requires, or plain HTTP sent to the TLS port. No request arrived on it, and both used to run for a made-up `GET /`.
 - **ALPN with `CertFile` and `CertKeyFile`**: the TLS config Fiber builds from a certificate file names `http/1.1` as its ALPN protocol, as the one for `AutoCertManager` already did. A client that offers `http/1.1` has it selected, and a client that offers only protocols the server does not speak, such as `h2`, now fails the handshake with `no_application_protocol` ([RFC 7301, Section 3.2](https://www.rfc-editor.org/rfc/rfc7301#section-3.2)); its bytes used to be read as an HTTP/1.1 request and answered `400`, the confusion between protocols that [RFC 9325, Section 3.8](https://www.rfc-editor.org/rfc/rfc9325#section-3.8) has servers rule out. A client that sends no ALPN extension is served as before, and `TLSConfigFunc` can change `NextProtos`.
 - **`Content-Length` together with `Transfer-Encoding`**: the request is processed as before, by its `Transfer-Encoding` or, when the field says `identity`, which fasthttp ignores, by its `Content-Length`, and the connection is now closed after the response (`Connection: close`). The two fields are how a request-smuggling message looks, and the bytes behind it on the connection may belong to a request that another recipient framed differently. Fiber installs this check right before the server it starts begins to serve (`Listen`, `Listener`, `Test`), and keeps the `HeaderReceived` callback you set on `app.Server()` up to then, in `ListenConfig.BeforeServeFunc` too. A callback you set again between two starts is wrapped at the next one. The same holds for a `ConnState` callback, which Fiber wraps to drop the `ClientHelloInfo` the `TLSHandler` keeps for a closed connection: one set in an `OnListen` hook or `BeforeServeFunc` no longer replaces that wrapper. A `fasthttp.Server` of your own that serves `app.Handler()` needs the same check in its own `HeaderReceived` callback.
-- **Responses during a shutdown**: a response written once `Shutdown`, `ShutdownWithTimeout`, `ShutdownWithContext` or a `GracefulContext` has begun to stop the server carries `Connection: close`, as a sender that is about to close a connection should send ([RFC 9112, Section 9.6](https://www.rfc-editor.org/rfc/rfc9112#section-9.6)). The connection was closed after such a response before as well, but nothing said so, and a client that had its next request on the way lost it. A handler registered with `c.Hijack` is not called for such a response.
-- **`ShutdownSignal`**: `app.ShutdownSignal()` returns a channel that is closed while a shutdown of the app runs, from the end of its `OnPreShutdown` hooks until the server has shut down, so a handler that blocks can return in time for the shutdown, which waits for every connection.
+- **Responses during a shutdown**: a response written once `Shutdown`, `ShutdownWithTimeout`, `ShutdownWithContext` or a `GracefulContext` has begun a shutdown carries `Connection: close`, as a sender that is about to close a connection should send ([RFC 9112, Section 9.6](https://www.rfc-editor.org/rfc/rfc9112#section-9.6)). A server that had begun to stop closed the connection after such a response before as well, but nothing said so, and a client that had its next request on the way lost it. A handler registered with `c.Hijack` is not called for such a response once the server has begun to stop.
+- **`ShutdownSignal`**: `app.ShutdownSignal()` returns a channel that is closed while a shutdown of the app runs, from the end of its `OnPreShutdown` hooks and of a `ShutdownDelay` until the server has shut down, so a handler that blocks can return in time for the shutdown, which waits for every connection.
 
 ## 🎣 Hooks
 
@@ -351,6 +351,20 @@ app.Listen(":443", fiber.ListenConfig{
             return myProvider.Certificate(info.ServerName)
         },
     },
+})
+```
+
+- Added `ShutdownDelay` to `ListenConfig` and `app.IsShuttingDown()`, for deploys that drop no requests. Once a shutdown begins, the readiness check can fail while the server goes on serving for the delay, so a load balancer stops sending requests before the server stops accepting them. The delay does not count toward `ShutdownTimeout`, and is off by default. See [Shutdown behind a load balancer](./api/fiber.md#shutdown-behind-a-load-balancer).
+
+```go
+app.Get(healthcheck.ReadinessEndpoint, healthcheck.New(healthcheck.Config{
+    Probe: func(c fiber.Ctx) bool { return !c.App().IsShuttingDown() },
+}))
+
+app.Listen(":3000", fiber.ListenConfig{
+    GracefulContext: ctx,
+    ShutdownDelay:   15 * time.Second, // keep serving
+    ShutdownTimeout: 10 * time.Second, // then finish the running requests
 })
 ```
 

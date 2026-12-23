@@ -144,12 +144,16 @@ type App struct {
 	routeNames atomic.Pointer[map[string]*Route]
 	// shutdowns is the channel ShutdownSignal returns
 	shutdowns shutdownSignal
+	// nextStop is the next stop of the server, once a shutdown waits for it (see serverStop). Guarded by mutex.
+	nextStop *serverStop
 	// Precomputed unmatched-route indexes, rebuilt with the tree (router_skip.go)
 	skip             skipRouteIndex
 	autoHeadRouteID  uint64
 	autoHeadStackLen int
 	latestRegID      uint64
 	routesRevision   atomic.Uint64
+	// shuttingDown counts the shutdowns in progress, hooks included, for IsShuttingDown
+	shuttingDown atomic.Int32
 	// holdsAutoHead is set once an automatic HEAD route was placed in the stack: until
 	// then there is none for a HEAD registration to replace (pruneAutoHeadRouteLocked).
 	holdsAutoHead bool
@@ -1505,6 +1509,7 @@ func (app *App) HandlersCount() uint32 {
 
 // Shutdown gracefully shuts down the server without interrupting any active connections.
 // Shutdown works by first closing all open listeners and then waiting indefinitely for all connections to return to idle before shutting down.
+// With a ListenConfig.ShutdownDelay, the server goes on serving for that long before it closes them.
 //
 // Make sure the program doesn't exit and waits instead for Shutdown to return.
 //
@@ -1530,18 +1535,26 @@ func (app *App) Shutdown() error {
 // it stops waiting and returns context.DeadlineExceeded; connections still active are not closed.
 // ShutdownWithTimeout works by first closing all open listeners and then waiting for all connections to return to idle before shutting down.
 //
+// The timeout does not include a ListenConfig.ShutdownDelay. A timeout of zero or less waits neither for that delay nor
+// for the connections. It also ends the delay of a shutdown in progress, which then does not wait for them either.
+//
 // Make sure the program doesn't exit and waits instead for ShutdownWithTimeout to return.
 //
 // Like Shutdown, it also stops a Listen or Listener call that has not started to serve yet.
 //
 // ShutdownWithTimeout does not close keepalive connections so its recommended to set ReadTimeout to something else than 0.
 func (app *App) ShutdownWithTimeout(timeout time.Duration) error {
-	ctx, cancelFunc := context.WithTimeout(context.Background(), timeout)
-	defer cancelFunc()
-	return app.ShutdownWithContext(ctx)
+	if timeout <= 0 {
+		// This context is done from the start, so nothing is waited for.
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		return app.ShutdownWithContext(ctx)
+	}
+	return app.runShutdown(context.Background(), timeout)
 }
 
 // ShutdownWithContext shuts down the server and stops waiting once ctx is done; connections still active are not closed.
+// That includes the wait for a ListenConfig.ShutdownDelay, so a deadline has to leave the connections time after it.
 //
 // Make sure the program doesn't exit and waits instead for ShutdownWithContext to return.
 //
@@ -1549,19 +1562,30 @@ func (app *App) ShutdownWithTimeout(timeout time.Duration) error {
 //
 // ShutdownWithContext does not close keepalive connections so its recommended to set ReadTimeout to something else than 0.
 func (app *App) ShutdownWithContext(ctx context.Context) error {
-	return app.runShutdown(ctx)
+	return app.runShutdown(ctx, 0)
 }
 
-// runShutdown is the body of ShutdownWithContext and of the shutdown a GracefulContext starts.
-// Once the OnPreShutdown hooks are done, right before the server is told to stop, it tells the
-// runs of the app that the server is about to stop accepting (see beginDraining). A Serve that
+// runShutdown is the body of every shutdown. ctx bounds the ShutdownDelay and the wait for the
+// connections. A positive timeout bounds only that wait, less the time the OnPreShutdown hooks took.
+//
+// Once the hooks and the delay are done, right before the server is told to stop, it tells the
+// runs of the app that the server is about to stop accepting (see beginStop). A Serve that
 // has not registered its listener by then closes nothing in fasthttp's shutdown, and the listener
 // of its run finds the news instead.
-func (app *App) runShutdown(ctx context.Context) error {
+func (app *App) runShutdown(ctx context.Context, timeout time.Duration) error {
+	start := time.Now()
+	app.shuttingDown.Add(1)
+	defer app.shuttingDown.Add(-1)
+
 	app.mutex.Lock()
 	server := app.server
 	// A shutdown that begins while a run is alive is that run's, even if another shutdown ends it first.
 	keep := len(app.runs) == 0
+	delay := app.shutdownDelayLocked()
+	var next *serverStop
+	if delay > 0 {
+		next = app.nextStopLocked()
+	}
 	app.mutex.Unlock()
 
 	if server == nil {
@@ -1578,21 +1602,130 @@ func (app *App) runShutdown(ctx context.Context) error {
 	// `defer ...(err)` would capture the nil value at registration time.
 	defer func() { app.hooks.executeOnPostShutdownHooks(err) }()
 
-	// Closed after the pre-shutdown hooks, so they can still write to what watches it.
-	app.shutdowns.begin()
-	defer app.shutdowns.end()
+	// The timeout covers the hooks, as it did before there was a delay, but not the delay.
+	remaining := timeout - time.Since(start)
+	if next != nil {
+		waitShutdownDelay(ctx, delay, next.begun)
+	}
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, remaining)
+		defer cancel()
+	}
 
-	app.beginDraining(keep)
-
+	stop := app.beginStop(keep, next)
+	if stop == nil {
+		// Another shutdown has begun to stop the server since this one began, and the app may already listen again.
+		app.closeDraining()
+		err = next.wait(ctx)
+		return err
+	}
+	defer app.endStop(stop)
 	err = server.ShutdownWithContext(ctx)
+	stop.err = err
 	return err
 }
 
+// errStopPanicked is what a shutdown returns if the one it left the server to panicked, such as in the Close of a
+// listener: requests may still run.
+var errStopPanicked = errors.New("shutdown: another shutdown panicked while it stopped the server")
+
+// serverStop is the part of a shutdown in which it stops the server. A shutdown that still waits for its ShutdownDelay
+// when another one gets there joins that one: fasthttp waits for the running requests only once, and to stop the server
+// a second time would end a Listen that came after the first.
+type serverStop struct {
+	begun chan struct{}
+	over  chan struct{}
+	err   error // what the server returned, errStopPanicked until then. Not to be read before over is closed
+}
+
+// wait waits until the stop is over and returns its error, or that of ctx if ctx is done before.
+func (s *serverStop) wait(ctx context.Context) error {
+	select {
+	case <-s.over:
+	case <-ctx.Done():
+		select {
+		case <-s.over: // both, if the hooks of the shutdown that waits took long
+		default:
+			return ctx.Err() //nolint:wrapcheck // as the server returns it
+		}
+	}
+	return s.err
+}
+
+// nextStopLocked returns the next stop of the server, whichever shutdown begins it. The caller holds app.mutex.
+func (app *App) nextStopLocked() *serverStop {
+	if app.nextStop == nil {
+		app.nextStop = &serverStop{begun: make(chan struct{}), over: make(chan struct{}), err: errStopPanicked}
+	}
+	return app.nextStop
+}
+
+// beginStop begins the next stop of the server, for a shutdown whose OnPreShutdown hooks and delay are done. It returns
+// nil if another shutdown has begun the one that this shutdown waited for, next, which is nil without a delay.
+func (app *App) beginStop(keep bool, next *serverStop) *serverStop {
+	app.mutex.Lock()
+	defer app.mutex.Unlock()
+
+	if next != nil && next != app.nextStop {
+		return nil
+	}
+	stop := app.nextStopLocked()
+	app.nextStop = nil
+	close(stop.begun)
+
+	// Closed after the pre-shutdown hooks, so they can still write to what watches it.
+	app.shutdowns.begin()
+	app.beginDrainingLocked(keep)
+	return stop
+}
+
+func (app *App) endStop(stop *serverStop) {
+	app.shutdowns.end()
+	close(stop.over)
+}
+
+// waitShutdownDelay lets the server go on serving for delay, less if ctx is done or another shutdown stops the server,
+// which closes stopped. It logs why the process stays up, so that the delay does not look like a shutdown that hangs.
+func waitShutdownDelay(ctx context.Context, delay time.Duration, stopped <-chan struct{}) {
+	select {
+	case <-ctx.Done():
+		return
+	case <-stopped:
+		return
+	default:
+	}
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= delay {
+		log.Warnf("[Shutdown] The context of this shutdown ends before its ShutdownDelay of %v, so running requests "+
+			"may get no time to finish.", delay)
+	} else {
+		log.Infof("[Shutdown] The server goes on serving for up to %v (ShutdownDelay) before it stops.", delay)
+	}
+
+	select {
+	case <-time.After(delay):
+	case <-stopped:
+	case <-ctx.Done():
+	}
+}
+
+// IsShuttingDown reports whether a shutdown of the app is in progress, however it was started: from
+// before its OnPreShutdown hooks until its OnPostShutdown hooks are done. A readiness check that
+// fails while it is true takes the instance out of a load balancer, for which
+// ListenConfig.ShutdownDelay gives the time. It is false again once the shutdown has returned, so an
+// app that goes on to listen again is ready.
+//
+// In a handler, ask c.App(): a mounted app is not the one that is shut down.
+func (app *App) IsShuttingDown() bool {
+	return app.shuttingDown.Load() > 0
+}
+
 // ShutdownSignal returns a channel that is closed while a shutdown of the app runs, from the
-// end of its OnPreShutdown hooks until the server has shut down or the shutdown gave up waiting,
-// before its OnPostShutdown hooks. Once no shutdown is in that span, the next call returns a new,
-// open channel. A handler that blocks can watch it to return, as the shutdown waits for every
-// connection. A shutdown of the server alone, such as app.Server().Shutdown(), does not close it.
+// end of its OnPreShutdown hooks and of a ListenConfig.ShutdownDelay until the server has shut
+// down or the shutdown gave up waiting, before its OnPostShutdown hooks. Once no shutdown is in
+// that span, the next call returns a new, open channel. A handler that blocks can watch it to
+// return, as the shutdown waits for every connection. IsShuttingDown tells earlier that a shutdown
+// began. A shutdown of the server alone, such as app.Server().Shutdown(), does not close it.
 func (app *App) ShutdownSignal() <-chan struct{} {
 	return app.shutdowns.wait()
 }
@@ -1827,7 +1960,8 @@ func (app *App) init() *App {
 		app.server.DisableKeepalive = app.config.DisableKeepalive
 		// A response written while the server shuts down is the last on its connection, and says so: a sender
 		// that intends to close a connection SHOULD send the "close" option (RFC 9112 Section 9.6), without
-		// which the client learns it only when its next request fails.
+		// which the client learns it only when its next request fails. Until the server is told to stop,
+		// closeIfShuttingDown does the same.
 		app.server.CloseOnShutdown = true
 		app.server.MaxRequestBodySize = app.config.BodyLimit
 		app.server.NoDefaultServerHeader = app.config.ServerHeader == ""

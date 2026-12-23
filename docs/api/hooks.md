@@ -286,6 +286,8 @@ func (h *Hooks) OnFork(handler ...OnForkHandler)
 
 Runs when a shutdown begins, before the server stops accepting connections. It runs once per shutdown, whether `Shutdown`, `ShutdownWithTimeout`, `ShutdownWithContext` or a `GracefulContext` started it.
 
+To give a load balancer time to stop sending requests, set [`ShutdownDelay`](./fiber.md#shutdown-behind-a-load-balancer), which begins once these hooks are done, instead of sleeping in one of them.
+
 ```go title="Signature"
 func (h *Hooks) OnPreShutdown(handler ...OnPreShutdownHandler)
 ```

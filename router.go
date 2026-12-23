@@ -1034,6 +1034,7 @@ func (app *App) defaultRequestHandler(rctx *fasthttp.RequestCtx) {
 		return
 	}
 	defer app.releaseDefaultCtx(ctx)
+	defer app.closeIfShuttingDown(rctx)
 
 	// Check if the HTTP method is valid
 	if ctx.methodInt == -1 {
@@ -1086,6 +1087,7 @@ func (app *App) defaultRequestHandler(rctx *fasthttp.RequestCtx) {
 func (app *App) customRequestHandler(rctx *fasthttp.RequestCtx) {
 	ctx := app.AcquireCtx(rctx)
 	defer app.ReleaseCtx(ctx)
+	defer app.closeIfShuttingDown(rctx)
 
 	// Check if the HTTP method is valid
 	if ctx.getMethodInt() == -1 {
@@ -1132,6 +1134,24 @@ func (app *App) customRequestHandler(rctx *fasthttp.RequestCtx) {
 	// As in defaultRequestHandler.
 	if !ctx.IsAbandoned() && finish.Needed(rctx.Response.StatusCode()) {
 		finish.Response(rctx)
+	}
+}
+
+// closeIfShuttingDown makes the response the last one on its connection while the app shuts down, and announces it
+// (RFC 9112 Section 9.6): the client opens its next connection, on another instance behind a load balancer, instead of
+// sending a request on this one as it closes. The request handlers defer it, which covers every way out of them.
+func (app *App) closeIfShuttingDown(rctx *fasthttp.RequestCtx) {
+	if !app.IsShuttingDown() {
+		return
+	}
+	if resp := rctx.LastTimeoutErrorResponse(); resp != nil {
+		// fasthttp sends this response. The handler that was given up on may still write the one of rctx.
+		resp.SetConnectionClose()
+	} else if !rctx.Hijacked() && !rctx.Request.IsBodyStream() {
+		// A hijacked connection, such as that of a WebSocket, goes on, but only if its response does not close it. So
+		// does that of an upload the handler left unread: fasthttp drops the rest of its body only then, and to close
+		// the connection with unread data resets it, which can cost the client the response.
+		rctx.Response.SetConnectionClose()
 	}
 }
 

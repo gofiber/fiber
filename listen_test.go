@@ -3,6 +3,7 @@ package fiber
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -10,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -17,6 +19,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gofiber/fiber/v3/internal/apptest"
@@ -150,6 +153,15 @@ type stubListener struct {
 	accepts   atomic.Int32
 	closes    atomic.Int32
 }
+
+// slowCloseListener takes a moment to close, and tells when it has.
+type slowCloseListener struct {
+	net.Listener
+	closed atomic.Bool
+}
+
+// panicCloseListener panics when it is closed, and stays open.
+type panicCloseListener struct{ net.Listener }
 
 type benchConn struct{ net.Conn }
 
@@ -1779,7 +1791,7 @@ func Test_gracefulRun_Draining_ClosesListenerOnce(t *testing.T) {
 	graceful.stopAndWait()
 
 	// fasthttp still holds the listener Accept closed, and its Shutdown closes it once more.
-	require.NoError(t, f.app.runShutdown(context.Background()))
+	require.NoError(t, f.app.Shutdown())
 	f.probe.requireCleanShutdown(t)
 }
 
@@ -1972,27 +1984,30 @@ func Test_Shutdown_KeptShutdownRunsHooksOnce(t *testing.T) {
 // call takes nothing, serves, and logs no such warning.
 // conventions:ignore parallel: redirects the process-wide logger output, which every test writes to
 func Test_Shutdown_KeptShutdownIsLogged(t *testing.T) {
-	// logged returns what fn logs. The output goes back to stderr before the buffer is read, which
-	// waits for a write in progress.
-	t.Cleanup(func() { fiberlog.SetOutput(os.Stderr) })
-	logged := func(fn func()) string {
-		var buf bytes.Buffer
-		fiberlog.SetOutput(&buf)
-		fn()
-		fiberlog.SetOutput(os.Stderr)
-
-		return buf.String()
-	}
-
 	f := newPlainFixture(t)
 	require.NoError(t, f.app.Shutdown())
-	out := logged(func() { require.NoError(t, awaitServe(t, f.start(listenerEntry.run))) })
+	out := logged(t, func() { require.NoError(t, awaitServe(t, f.start(listenerEntry.run))) })
 	require.Contains(t, out, keptShutdownWarning)
 
 	// apptest.Serve fails the test if the next call stops before it serves, and shuts it down when
 	// the test ends, even after a failed assertion.
-	out = logged(func() { apptest.Serve(t, f.app, f.cfg) })
+	out = logged(t, func() { apptest.Serve(t, f.app, f.cfg) })
 	require.NotContains(t, out, keptShutdownWarning)
+}
+
+// logged returns what fn logs. The output goes back to stderr before the buffer is read, which
+// waits for a write in progress, so a goroutine of another test cannot race the read. A test that
+// calls it is not parallel, as it redirects the process-wide logger output.
+func logged(t *testing.T, fn func()) string {
+	t.Helper()
+
+	t.Cleanup(func() { fiberlog.SetOutput(os.Stderr) })
+	var buf bytes.Buffer
+	fiberlog.SetOutput(&buf)
+	fn()
+	fiberlog.SetOutput(os.Stderr)
+
+	return buf.String()
 }
 
 // The documented pattern, go app.Listen(...) followed at once by app.Shutdown(): whichever of the
@@ -2128,6 +2143,14 @@ func (s *stubListener) Close() error {
 
 func (*stubListener) Addr() net.Addr { return &net.TCPAddr{} }
 
+func (l *slowCloseListener) Close() error {
+	time.Sleep(50 * time.Millisecond)
+	defer l.closed.Store(true)
+	return l.Listener.Close() //nolint:wrapcheck // a test double, passing on what the wrapped listener returned
+}
+
+func (panicCloseListener) Close() error { panic("close") }
+
 func Test_gracefulListener(t *testing.T) {
 	t.Parallel()
 	t.Run("forwards Accept until the shutdown is draining", func(t *testing.T) {
@@ -2177,19 +2200,7 @@ func Test_gracefulListener(t *testing.T) {
 func Test_gracefulListener_LogsAFailedCloseOnce(t *testing.T) {
 	// Not parallel: redirects the process-wide logger output.
 	closeErr := errors.New("close failed")
-	message := []byte("failed to close the listener: close failed")
-
-	// logged returns what fn logs. The output goes back to stderr before the buffer is read, which
-	// waits for a write in progress, so a goroutine of another test cannot race the read.
-	t.Cleanup(func() { fiberlog.SetOutput(os.Stderr) })
-	logged := func(fn func()) []byte {
-		var buf bytes.Buffer
-		fiberlog.SetOutput(&buf)
-		fn()
-		fiberlog.SetOutput(os.Stderr)
-
-		return buf.Bytes()
-	}
+	message := "failed to close the listener: close failed"
 
 	// Accept closes the draining listener first: the failure is logged once, however often Accept is
 	// called, and a later Close still gets it without logging again.
@@ -2198,32 +2209,32 @@ func Test_gracefulListener_LogsAFailedCloseOnce(t *testing.T) {
 	stub := &stubListener{closeErr: closeErr}
 	ln := &gracefulListener{Listener: stub, draining: draining}
 
-	out := logged(func() {
+	out := logged(t, func() {
 		for range 3 {
 			conn, err := ln.Accept()
 			require.Nil(t, conn)
 			require.ErrorIs(t, err, net.ErrClosed)
 		}
 	})
-	require.Equal(t, 1, bytes.Count(out, message), "logged: %q", out)
+	require.Equal(t, 1, strings.Count(out, message), "logged: %q", out)
 	require.Equal(t, int32(1), stub.closes.Load())
 
-	out = logged(func() { require.ErrorIs(t, ln.Close(), closeErr) })
-	require.Empty(t, string(out))
+	out = logged(t, func() { require.ErrorIs(t, ln.Close(), closeErr) })
+	require.Empty(t, out)
 
 	// Shutdown closes the listener first: the error is its to report, and Accept has nothing to log.
 	draining = new(atomic.Bool)
 	stub = &stubListener{closeErr: closeErr}
 	ln = &gracefulListener{Listener: stub, draining: draining}
 
-	out = logged(func() {
+	out = logged(t, func() {
 		require.ErrorIs(t, ln.Close(), closeErr)
 		draining.Store(true)
 
 		_, err := ln.Accept()
 		require.ErrorIs(t, err, net.ErrClosed)
 	})
-	require.Empty(t, string(out))
+	require.Empty(t, out)
 	require.Equal(t, int32(1), stub.closes.Load())
 }
 
@@ -2641,4 +2652,677 @@ func Test_Listener_TLS_ClientHelloInfo_LateConnState_NoLeak(t *testing.T) {
 			require.Positive(t, userCalls.Load(), "the user ConnState callback was not called")
 		})
 	}
+}
+
+// fasthttp keeps the date for its responses in a goroutine that the first one starts and that never ends. A synctest
+// bubble waits for every goroutine started in it, so this one is started before any test.
+var _ = (&fasthttp.ResponseHeader{}).String()
+
+// newBubbleFixture is newGracefulFixture for a test in a synctest bubble, whose clock moves on only while every
+// goroutine in it waits. A test of a delay then takes no time, however long the delay is, and can tell the exact moment
+// something happened.
+func newBubbleFixture(t *testing.T) *gracefulFixture {
+	t.Helper()
+
+	// A stopped server takes up to ten seconds to end its last goroutine. The first cleanup is the last to run.
+	settle := func() { time.Sleep(time.Minute) }
+	t.Cleanup(settle)
+	f := newGracefulFixture(t)
+	// A test that fails can leave a shutdown behind. The one that canceling the context starts would wait for a lock
+	// which that one holds, and a goroutine that waits for a lock stops the clock.
+	t.Cleanup(settle)
+
+	return f
+}
+
+// timedShutdowns are the ways to shut an app down with a timeout. begin starts the shutdown and returns at once.
+var timedShutdowns = []struct {
+	begin func(f *gracefulFixture)
+	name  string
+}{
+	{name: "GracefulContext", begin: func(f *gracefulFixture) { f.cancel() }},
+	{name: "ShutdownWithTimeout", begin: func(f *gracefulFixture) {
+		go func() { _ = f.app.ShutdownWithTimeout(f.cfg.ShutdownTimeout) }() //nolint:errcheck // the probe gets it too
+	}},
+}
+
+// serveSlow adds a route that answers after d and starts to serve. It returns once the server accepts connections.
+func (f *gracefulFixture) serveSlow(d time.Duration) <-chan error {
+	f.app.Get("/slow", func(c Ctx) error {
+		time.Sleep(d)
+		return c.SendString("slow")
+	})
+	errs := f.start(listenerEntry.run)
+	synctest.Wait()
+
+	return errs
+}
+
+// request sends a GET for target on a new connection, as a client that would like to keep the connection does, and
+// returns the channel its response arrives on.
+func (f *gracefulFixture) request(t *testing.T, target string) <-chan *http.Response {
+	t.Helper()
+
+	conn, err := f.ln.Dial()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() }) //nolint:errcheck // usually closed by the server already
+	_, err = conn.Write([]byte("GET " + target + " HTTP/1.1\r\nHost: example.com\r\n\r\n"))
+	require.NoError(t, err)
+
+	responses := make(chan *http.Response, 1)
+	go func() {
+		resp, readErr := http.ReadResponse(bufio.NewReader(conn), nil)
+		assert.NoError(t, readErr, "GET %s got no response", target)
+		responses <- resp
+	}()
+
+	return responses
+}
+
+// The timeout is for the requests that still run when the delay is over, so the delay is not taken from it. The sleep
+// in OnPreShutdown that people used instead is: with these numbers the server quit 50ms into the request.
+func Test_ShutdownDelay_NotTakenFromTimeout(t *testing.T) {
+	t.Parallel()
+	for _, shutdown := range timedShutdowns {
+		t.Run(shutdown.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				f := newBubbleFixture(t)
+				f.cfg.ShutdownDelay, f.cfg.ShutdownTimeout = time.Second, time.Second
+				errs := f.serveSlow(400 * time.Millisecond)
+
+				shutdown.begin(f)
+				time.Sleep(950 * time.Millisecond)
+				resp := apptest.Recv(t, f.request(t, "/slow"), listenWait)
+				require.Equal(t, "slow", apptest.Body(t, resp))
+
+				require.NoError(t, awaitServe(t, errs))
+				apptest.Recv(t, f.probe.posted, listenWait)
+				f.probe.requireCleanShutdown(t)
+			})
+		})
+	}
+}
+
+// How long a shutdown waits for a request that is still running 9.95s after it began. A timeout leaves out the delay
+// but not the time of the OnPreShutdown hooks, which was in it before there was a delay. A context bounds everything.
+func Test_ShutdownDelay_WaitForRunningRequest(t *testing.T) {
+	t.Parallel()
+	withContext := func(timeout time.Duration) func(f *gracefulFixture) error {
+		return func(f *gracefulFixture) error {
+			ctx, cancel := context.WithTimeout(context.Background(), timeout)
+			defer cancel()
+			return f.app.ShutdownWithContext(ctx)
+		}
+	}
+	withTimeout := func(timeout time.Duration) func(f *gracefulFixture) error {
+		return func(f *gracefulFixture) error { return f.app.ShutdownWithTimeout(timeout) }
+	}
+	canceled := func(f *gracefulFixture) error {
+		f.cancel()
+		return nil // the probe has the error
+	}
+	for _, tc := range []struct {
+		shutdown func(f *gracefulFixture) error
+		wantErr  error
+		name     string
+		cfg      ListenConfig // its GracefulContext is the fixture's
+		hooks    time.Duration
+		want     time.Duration
+	}{
+		{
+			name:     "Shutdown waits for the request",
+			shutdown: func(f *gracefulFixture) error { return f.app.Shutdown() },
+			cfg:      ListenConfig{ShutdownDelay: 3 * time.Second}, want: 10 * time.Second,
+		},
+		{
+			name: "ShutdownWithTimeout", shutdown: withTimeout(time.Second),
+			cfg: ListenConfig{ShutdownDelay: 3 * time.Second}, want: 4 * time.Second, wantErr: context.DeadlineExceeded,
+		},
+		{
+			name: "ShutdownWithTimeout after hooks", shutdown: withTimeout(time.Second), hooks: 400 * time.Millisecond,
+			cfg: ListenConfig{ShutdownDelay: 3 * time.Second}, want: 4 * time.Second, wantErr: context.DeadlineExceeded,
+		},
+		{
+			name: "ShutdownWithTimeout after hooks without a delay", shutdown: withTimeout(time.Second),
+			hooks: 400 * time.Millisecond, want: time.Second, wantErr: context.DeadlineExceeded,
+		},
+		{
+			name: "ShutdownWithTimeout of zero", shutdown: withTimeout(0),
+			cfg: ListenConfig{ShutdownDelay: 3 * time.Second}, wantErr: context.DeadlineExceeded,
+		},
+		{
+			name: "ShutdownWithTimeout of zero without a delay", shutdown: withTimeout(0),
+			wantErr: context.DeadlineExceeded,
+		},
+		{
+			name: "negative ShutdownWithTimeout", shutdown: withTimeout(-time.Second),
+			cfg: ListenConfig{ShutdownDelay: 3 * time.Second}, wantErr: context.DeadlineExceeded,
+		},
+		{
+			name: "ShutdownWithContext done during the delay", shutdown: withContext(time.Second),
+			cfg: ListenConfig{ShutdownDelay: 3 * time.Second}, want: time.Second, wantErr: context.DeadlineExceeded,
+		},
+		{
+			name: "ShutdownWithContext done after the delay", shutdown: withContext(5 * time.Second),
+			cfg: ListenConfig{ShutdownDelay: 3 * time.Second}, want: 5 * time.Second, wantErr: context.DeadlineExceeded,
+		},
+		{
+			name: "ShutdownTimeout", shutdown: canceled,
+			cfg:  ListenConfig{ShutdownDelay: 3 * time.Second, ShutdownTimeout: time.Second},
+			want: 4 * time.Second, wantErr: context.DeadlineExceeded,
+		},
+		{
+			name: "ShutdownTimeout after hooks without a delay", shutdown: canceled, hooks: 400 * time.Millisecond,
+			cfg: ListenConfig{ShutdownTimeout: time.Second}, want: time.Second, wantErr: context.DeadlineExceeded,
+		},
+		{
+			name: "negative ShutdownDelay", shutdown: canceled,
+			cfg:  ListenConfig{ShutdownDelay: -time.Second, ShutdownTimeout: time.Second},
+			want: time.Second, wantErr: context.DeadlineExceeded,
+		},
+		{
+			name: "disabled ShutdownTimeout", shutdown: canceled,
+			cfg: ListenConfig{ShutdownDelay: 3 * time.Second, ShutdownTimeout: -1}, want: 10 * time.Second,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				f := newBubbleFixture(t)
+				f.cfg.ShutdownDelay, f.cfg.ShutdownTimeout = tc.cfg.ShutdownDelay, tc.cfg.ShutdownTimeout
+				f.app.Hooks().OnPreShutdown(func() error {
+					time.Sleep(tc.hooks)
+					return nil
+				})
+				errs := f.serveSlow(9950 * time.Millisecond)
+				response := f.request(t, "/slow")
+				synctest.Wait()
+
+				start := time.Now()
+				go func() { _ = tc.shutdown(f) }() //nolint:errcheck // the probe gets it too
+				apptest.Recv(t, f.probe.posted, time.Minute, "the shutdown did not return")
+				require.Equal(t, tc.want, time.Since(start))
+				require.ErrorIs(t, f.probe.postErr, tc.wantErr)
+				require.NoError(t, awaitServe(t, errs))
+
+				// A shutdown that gave up does not cut the request off, which only the end of the process does.
+				require.Equal(t, "slow", apptest.Body(t, apptest.Recv(t, response, time.Minute)))
+			})
+		})
+	}
+}
+
+// Only a server that serves when the shutdown begins has requests coming its way to wait for. One that is still
+// starting up has none, even if it serves by the time the hooks are done, so it is not delayed.
+func Test_ShutdownDelay_OnlyWhileServing(t *testing.T) {
+	t.Parallel()
+	const delay = 3 * time.Second
+	// The whole shutdown runs at the point, before Serve, as in Test_GracefulContext_DoneBeforeServe.
+	duringStartup := func(shutdown func(f *gracefulFixture)) func(f *gracefulFixture) {
+		return func(f *gracefulFixture) { onListenPoint.wire(f, func() { shutdown(f) }) }
+	}
+	callShutdown := func(f *gracefulFixture) { _ = f.app.Shutdown() } //nolint:errcheck // the probe gets it too
+	for _, tc := range []struct {
+		before func(f *gracefulFixture) // before the server starts
+		name   string
+		entry  gracefulEntry
+		hooks  time.Duration
+		want   time.Duration
+	}{
+		{name: "Listener serves", entry: listenerEntry, want: delay},
+		{name: "prefork child serves", entry: preforkChildEntry, want: delay},
+		{name: "Shutdown before the call", entry: listenerEntry, before: callShutdown},
+		{name: "Shutdown during startup", entry: listenerEntry, before: duringStartup(callShutdown)},
+		{
+			name: "context done during startup", entry: listenerEntry,
+			before: duringStartup((*gracefulFixture).cancelAndAwait),
+		},
+		{
+			name: "serves only once the hooks run", entry: listenerEntry, hooks: time.Second, want: time.Second,
+			before: duringStartup(func(f *gracefulFixture) {
+				f.cancel()
+				time.Sleep(time.Millisecond) // the shutdown is in the hook by then
+			}),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				f := newBubbleFixture(t)
+				f.cfg.ShutdownDelay = delay
+				f.app.Hooks().OnPreShutdown(func() error {
+					time.Sleep(tc.hooks)
+					return nil
+				})
+
+				start := time.Now()
+				if tc.before != nil {
+					tc.before(f)
+				}
+				errs := f.start(tc.entry.run)
+				synctest.Wait()
+				if tc.before == nil {
+					f.cancel()
+				}
+
+				f.requireStopped(t, errs)
+				// Whole seconds, as fasthttp looks only every 100ms whether an idle server has stopped.
+				require.Equal(t, tc.want, time.Since(start).Truncate(time.Second))
+			})
+		})
+	}
+}
+
+// Shutdowns that overlap share one delay: the server stops once the first of them is done with it. None waits for the
+// running requests longer than that one, as fasthttp waits for them only once, but each gives up at its own limit.
+func Test_ShutdownDelay_Overlap(t *testing.T) {
+	t.Parallel()
+	type call struct {
+		wantErr error
+		at      time.Duration // when it is made, counted from the first call as all times here
+		hooks   time.Duration // how long its OnPreShutdown hooks take
+		limit   time.Duration // of its context: none when zero, done from the start when negative
+		timeout time.Duration // of ShutdownWithTimeout, which it calls when that is set
+		want    time.Duration // when it returns
+	}
+	const (
+		delay = 3 * time.Second
+		done  = 5 * time.Second // when the server finds that the request has finished
+	)
+	timedOut := context.DeadlineExceeded
+	for _, tc := range []struct {
+		name     string
+		calls    []call
+		wantStop time.Duration // when the server stops accepting connections
+	}{
+		{name: "both wait", wantStop: delay, calls: []call{{want: done}, {at: time.Second, want: done}}},
+		{name: "both begin at once", wantStop: delay, calls: []call{{want: done}, {want: done}}},
+		{
+			name: "first gives up", wantStop: delay,
+			calls: []call{
+				{limit: 4 * time.Second, want: 4 * time.Second, wantErr: timedOut},
+				{at: time.Second, want: 4 * time.Second, wantErr: timedOut},
+			},
+		},
+		{
+			name: "second gives up", wantStop: delay,
+			calls: []call{
+				{want: done},
+				{at: time.Second, limit: 3 * time.Second, want: 4 * time.Second, wantErr: timedOut},
+			},
+		},
+		{
+			name: "second gives up on its timeout", wantStop: delay,
+			calls: []call{
+				{want: done},
+				{at: time.Second, timeout: time.Second, want: 4 * time.Second, wantErr: timedOut},
+			},
+		},
+		{
+			name: "second does not reach its timeout", wantStop: delay,
+			calls: []call{{want: done}, {at: time.Second, timeout: 3 * time.Second, want: done}},
+		},
+		{
+			name: "context of the first ends during the delay", wantStop: 2 * time.Second,
+			calls: []call{
+				{limit: 2 * time.Second, want: 2 * time.Second, wantErr: timedOut},
+				{at: time.Second, want: 2 * time.Second, wantErr: timedOut},
+			},
+		},
+		{
+			name: "context of the second ends during the delay", wantStop: 2 * time.Second,
+			calls: []call{
+				{want: 2 * time.Second, wantErr: timedOut},
+				{at: time.Second, limit: time.Second, want: 2 * time.Second, wantErr: timedOut},
+			},
+		},
+		{
+			name: "second does not wait", wantStop: time.Second,
+			calls: []call{
+				{want: time.Second, wantErr: timedOut},
+				{at: time.Second, limit: -1, want: time.Second, wantErr: timedOut},
+			},
+		},
+		{
+			name: "second does not wait, during the hooks of the first", wantStop: time.Second,
+			calls: []call{
+				{hooks: 2 * time.Second, want: 2 * time.Second, wantErr: timedOut},
+				{at: time.Second, limit: -1, want: time.Second, wantErr: timedOut},
+			},
+		},
+		{
+			name: "hooks of the first outlast the delay of the second", wantStop: 4 * time.Second,
+			calls: []call{{hooks: 4500 * time.Millisecond, want: done}, {at: time.Second, want: done}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				f := newBubbleFixture(t)
+				f.cfg.ShutdownDelay = delay
+				var begun atomic.Int32
+				f.app.Hooks().OnPreShutdown(func() error {
+					time.Sleep(tc.calls[begun.Add(1)-1].hooks)
+					return nil
+				})
+				errs := f.serveSlow(done - 50*time.Millisecond)
+				response := f.request(t, "/slow")
+				signal := f.app.ShutdownSignal()
+				synctest.Wait()
+
+				start := time.Now()
+				elapsed := func() time.Duration { return time.Since(start).Truncate(time.Millisecond) }
+				var calls sync.WaitGroup
+				for i, call := range tc.calls {
+					calls.Go(func() {
+						time.Sleep(call.at + time.Duration(i)) // in this order
+						ctx := context.Background()
+						if call.limit != 0 {
+							var cancel context.CancelFunc
+							ctx, cancel = context.WithTimeout(ctx, call.limit)
+							defer cancel()
+						}
+						shutdown := func() error { return f.app.ShutdownWithContext(ctx) }
+						if call.timeout > 0 {
+							shutdown = func() error { return f.app.ShutdownWithTimeout(call.timeout) }
+						}
+						err := shutdown()
+						assert.Equal(t, call.want, elapsed(), "when call %d returned", i)
+						assert.ErrorIs(t, err, call.wantErr, "what call %d returned", i)
+					})
+				}
+				apptest.Recv(t, signal, listenWait)
+				require.Equal(t, tc.wantStop, elapsed(), "when the signal closed")
+				// Listener waits only for a shutdown of its GracefulContext, so it returns once its listener is closed.
+				require.NoError(t, awaitServe(t, errs))
+				require.Equal(t, tc.wantStop, elapsed(), "when the server stopped accepting")
+				calls.Wait()
+				require.Equal(t, "slow", apptest.Body(t, apptest.Recv(t, response, listenWait)))
+				require.Equal(t, len(tc.calls), int(f.probe.post.Load()))
+				first := slices.MinFunc(tc.calls, func(a, b call) int { return cmp.Compare(a.want, b.want) })
+				require.ErrorIs(t, f.probe.postErr, first.wantErr, "what the hooks of the first call to return got")
+			})
+		})
+	}
+}
+
+// An app that listens again has a delay again, and a shutdown that another one overtook leaves it alone: the server
+// that one was called for has stopped.
+func Test_ShutdownDelay_ListenAgain(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		f := newBubbleFixture(t)
+		f.cfg.ShutdownDelay = 3 * time.Second
+		var begun atomic.Int32
+		f.app.Hooks().OnPreShutdown(func() error {
+			if begun.Add(1) == 1 {
+				time.Sleep(2 * time.Second)
+			}
+			return nil
+		})
+		errs := f.start(listenerEntry.run)
+		synctest.Wait()
+		overtaken := make(chan error, 1)
+		go func() { overtaken <- f.app.Shutdown() }()
+		synctest.Wait()
+		stopped := f.app.ShutdownWithTimeout(0) // nil or the timeout, as fasthttp looks at both at once
+		require.NoError(t, awaitServe(t, errs))
+
+		f.ln = fasthttputil.NewInmemoryListener()
+		errs = f.start(listenerEntry.run)
+		require.Equal(t, stopped, apptest.Recv(t, overtaken, listenWait))
+		require.False(t, f.app.IsShuttingDown())
+		code, err := getOnNewConn(f.ln)
+		require.NoError(t, err, "the overtaken shutdown stopped a server that started after it")
+		require.Equal(t, StatusOK, code)
+
+		start := time.Now()
+		require.NoError(t, f.app.Shutdown())
+		require.Equal(t, 3*time.Second, time.Since(start).Truncate(time.Second))
+		require.NoError(t, awaitServe(t, errs))
+	})
+}
+
+// A shutdown whose hooks outlast the server gets the result of the one that stopped it, although its own timeout is up.
+func Test_ShutdownDelay_HooksOutlastTheServer(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		f := newBubbleFixture(t)
+		f.cfg.ShutdownDelay = time.Second
+		var begun atomic.Int32
+		f.app.Hooks().OnPreShutdown(func() error {
+			if begun.Add(1)%2 == 1 {
+				time.Sleep(5 * time.Second)
+			}
+			return nil
+		})
+		// The result and the timeout are both there when it looks, and a select takes either: one round could miss it.
+		for range 20 {
+			f.ln = fasthttputil.NewInmemoryListener()
+			errs := f.start(listenerEntry.run)
+			synctest.Wait()
+			overtaken := make(chan error, 1)
+			go func() { overtaken <- f.app.ShutdownWithTimeout(3 * time.Second) }()
+			synctest.Wait()
+			require.NoError(t, f.app.Shutdown())
+			require.NoError(t, awaitServe(t, errs))
+			require.NoError(t, apptest.Recv(t, overtaken, listenWait))
+		}
+	})
+}
+
+// No shutdown returns before the listener is closed, so that its caller can use the address again. Here one gives up
+// while the other, whose context ends at the same time, is about to close it.
+func Test_ShutdownDelay_ListenerClosedOnReturn(t *testing.T) {
+	t.Parallel()
+	f := newGracefulFixture(t)
+	f.cfg.ShutdownDelay = time.Hour
+	ln := &slowCloseListener{Listener: f.ln}
+	errs := f.start(func(f *gracefulFixture) error { return f.app.Listener(ln, f.cfg) })
+	waitUntilServing(t, f.ln)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var both sync.WaitGroup
+	for range 2 {
+		both.Go(func() {
+			_ = f.app.ShutdownWithContext(ctx) //nolint:errcheck // nil or that of ctx: fasthttp looks at both at once
+			assert.True(t, ln.closed.Load(), "a shutdown returned while the listener was open")
+		})
+	}
+	require.Eventually(t, func() bool { return f.probe.pre.Load() == 2 }, listenWait, time.Millisecond)
+	cancel()
+	both.Wait()
+	require.NoError(t, awaitServe(t, errs))
+}
+
+// A shutdown does not stop the server if a listener panics as it is closed. One that waited for it closes the listeners
+// that are left, as it would without a delay, and returns an error instead of waiting for ever.
+func Test_ShutdownDelay_PanicInClose(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		f := newBubbleFixture(t)
+		f.cfg.ShutdownDelay = 3 * time.Second
+		var begun atomic.Int32
+		f.app.Hooks().OnPreShutdown(func() error {
+			if begun.Add(1) == 1 {
+				time.Sleep(4 * time.Second)
+			}
+			return nil
+		})
+		f.start(func(f *gracefulFixture) error { return f.app.Listener(panicCloseListener{f.ln}, f.cfg) })
+		t.Cleanup(func() { assert.NoError(t, f.ln.Close()) })
+		synctest.Wait()
+		other := fasthttputil.NewInmemoryListener()
+		errs := f.start(func(f *gracefulFixture) error { return f.app.Listener(other, f.cfg) })
+		synctest.Wait()
+
+		joined := make(chan error, 1)
+		go func() { joined <- f.app.Shutdown() }()
+		synctest.Wait()
+		require.Panics(t, func() { _ = f.app.Shutdown() }) //nolint:errcheck // it does not return
+		require.ErrorIs(t, apptest.Recv(t, joined, listenWait), errStopPanicked)
+		require.NoError(t, awaitServe(t, errs))
+		require.False(t, f.app.IsShuttingDown())
+	})
+}
+
+// A shutdown that began before the server served has no delay. It ends the one of a shutdown that began later, as the
+// server stops for both.
+func Test_ShutdownDelay_EndedByAnEarlierShutdown(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		f := newBubbleFixture(t)
+		f.cfg.ShutdownDelay = 3 * time.Second
+		var begun atomic.Int32
+		f.app.Hooks().OnPreShutdown(func() error {
+			if begun.Add(1) == 1 {
+				time.Sleep(time.Second)
+			}
+			return nil
+		})
+		onListenPoint.wire(f, func() {
+			f.cancel()
+			time.Sleep(time.Millisecond) // the shutdown is in the hook by then
+		})
+
+		start := time.Now()
+		errs := f.start(listenerEntry.run)
+		time.Sleep(500 * time.Millisecond)
+		require.NoError(t, f.app.Shutdown())
+		require.Equal(t, time.Second, time.Since(start).Truncate(time.Second))
+		require.NoError(t, awaitServe(t, errs))
+	})
+}
+
+// A server that has stopped has nothing left to delay, although its Listener has yet to return.
+func Test_ShutdownDelay_EndsWithTheServer(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		f := newBubbleFixture(t)
+		f.cfg.ShutdownDelay = 3 * time.Second
+		var second time.Duration
+		f.app.Hooks().OnPostShutdown(func(error) error {
+			if f.probe.post.Load() > 1 {
+				return nil // of the second shutdown
+			}
+			start := time.Now()
+			defer func() { second = time.Since(start) }()
+			return f.app.Shutdown()
+		})
+		errs := f.start(listenerEntry.run)
+		synctest.Wait()
+
+		f.cancel()
+		require.NoError(t, awaitServe(t, errs))
+		require.Equal(t, int32(2), f.probe.post.Load())
+		require.Zero(t, second, "the second shutdown waited for a server that had stopped")
+	})
+}
+
+// The server stops as a whole, so an app that serves more than one listener waits for the longest of their delays.
+func Test_ShutdownDelay_LongestOfTheListeners(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		f := newBubbleFixture(t)
+		var served []<-chan error
+		for _, delay := range []time.Duration{time.Second, 3 * time.Second, 2 * time.Second} {
+			f.cfg.ShutdownDelay = delay
+			f.ln = fasthttputil.NewInmemoryListener()
+			served = append(served, f.start(listenerEntry.run))
+			synctest.Wait()
+		}
+
+		start := time.Now()
+		go func() { assert.NoError(t, f.app.Shutdown()) }()
+		for _, errs := range served {
+			require.NoError(t, awaitServe(t, errs))
+			require.Equal(t, 3*time.Second, time.Since(start))
+		}
+	})
+}
+
+// The process stays up for the whole delay, which the log explains. It warns when the context the caller passed ends
+// first: the delay then takes the time that was meant for the requests, as a sleep in OnPreShutdown does.
+// conventions:ignore parallel: redirects the process-wide logger output, which every test writes to
+func Test_ShutdownDelay_IsLogged(t *testing.T) {
+	withDeadline := func(timeout time.Duration) func(app *App) error {
+		return func(app *App) error {
+			ctx, cancel := context.WithTimeout(context.Background(), timeout)
+			defer cancel()
+			return app.ShutdownWithContext(ctx)
+		}
+	}
+	for _, tc := range []struct {
+		shutdown func(app *App) error
+		name     string
+		want     string // the level of the line, if there is one
+		delay    time.Duration
+	}{
+		{name: "delay", delay: 3 * time.Second, shutdown: (*App).Shutdown, want: "[Info]"},
+		{name: "deadline after the delay", delay: time.Second, shutdown: withDeadline(2 * time.Second), want: "[Info]"},
+		{name: "deadline as the delay ends", delay: time.Second, shutdown: withDeadline(time.Second), want: "[Warn]"},
+		{name: "deadline in the delay", delay: 2 * time.Second, shutdown: withDeadline(time.Second), want: "[Warn]"},
+		{name: "context done already", delay: 3 * time.Second, shutdown: withDeadline(0)},
+		{name: "no delay", shutdown: (*App).Shutdown},
+		{
+			name: "stopped by another shutdown during the hooks", delay: 3 * time.Second,
+			shutdown: func(app *App) error {
+				app.Hooks().OnPreShutdown(func() error {
+					time.Sleep(time.Second)
+					return nil
+				})
+				other := make(chan error, 1)
+				go func() { other <- app.ShutdownWithTimeout(0) }()
+				time.Sleep(time.Millisecond)
+				return errors.Join(app.Shutdown(), <-other)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var lines []string
+			for line := range strings.Lines(logged(t, func() {
+				synctest.Test(t, func(t *testing.T) {
+					f := newBubbleFixture(t)
+					f.cfg.ShutdownDelay = tc.delay
+					errs := f.start(listenerEntry.run)
+					synctest.Wait()
+					_ = tc.shutdown(f.app) //nolint:errcheck // a deadline is one
+					require.NoError(t, awaitServe(t, errs))
+				})
+			})) {
+				if strings.Contains(line, "[Shutdown]") {
+					lines = append(lines, line)
+				}
+			}
+			if tc.want == "" {
+				require.Empty(t, lines)
+				return
+			}
+			require.Len(t, lines, 1)
+			require.Contains(t, lines[0], tc.want)
+			require.Contains(t, lines[0], tc.delay.String())
+		})
+	}
+}
+
+// Listen delays its shutdown too, here on a TCP port and in real time.
+func Test_ShutdownDelay_Listen(t *testing.T) {
+	t.Parallel()
+	f := newGracefulFixture(t)
+	f.cfg.ShutdownDelay = 300 * time.Millisecond
+	addrs := make(chan net.Addr, 1)
+	f.cfg.ListenerAddrFunc = func(addr net.Addr) { addrs <- addr }
+	errs := f.start(listenEntry.run)
+	url := "http://" + apptest.Recv(t, addrs, listenWait).String()
+	// The port is bound already, so the request waits in its backlog until the server serves.
+	code, _, err := fasthttp.Get(nil, url)
+	require.NoError(t, err)
+	require.Equal(t, StatusOK, code)
+
+	start := time.Now()
+	f.cancel()
+	f.requireStopped(t, errs)
+	require.GreaterOrEqual(t, time.Since(start), f.cfg.ShutdownDelay)
 }

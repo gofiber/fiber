@@ -25,6 +25,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unsafe"
 
@@ -1761,6 +1762,224 @@ func Test_App_ShutdownSignalDuringShutdown(t *testing.T) {
 	require.False(t, closedInPre)
 	require.False(t, closedInPost)
 	require.False(t, isClosed())
+}
+
+// A readiness check reports IsShuttingDown, so it has to hold for the whole shutdown, its hooks included, and to end
+// with it: the app is ready again when it listens once more, which the second round checks.
+func Test_App_IsShuttingDown(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		f := newBubbleFixture(t)
+		f.cfg.ShutdownDelay = 3 * time.Second
+		var inHooks []bool
+		f.app.Hooks().OnPreShutdown(func() error {
+			inHooks = append(inHooks, f.app.IsShuttingDown())
+			return nil
+		})
+		f.app.Hooks().OnPostShutdown(func(error) error {
+			inHooks = append(inHooks, f.app.IsShuttingDown())
+			return nil
+		})
+		ready := func(c Ctx) error {
+			if c.App().IsShuttingDown() {
+				return c.SendStatus(StatusServiceUnavailable)
+			}
+			return c.SendStatus(StatusOK)
+		}
+		mounted := New()
+		mounted.Get("/ready", ready) // its c.App() is the app that serves it, not mounted, which no one shuts down
+		f.app.Use("/mounted", mounted)
+		f.app.Get("/ready-after-the-delay", func(c Ctx) error {
+			time.Sleep(3950 * time.Millisecond)
+			return ready(c)
+		})
+		requireStatus := func(want int, response <-chan *http.Response) {
+			t.Helper()
+			require.Equal(t, want, apptest.Recv(t, response, listenWait).StatusCode)
+		}
+
+		for range 2 {
+			f.ln = fasthttputil.NewInmemoryListener()
+			errs := f.start(listenerEntry.run)
+			synctest.Wait()
+			require.False(t, f.app.IsShuttingDown())
+			requireStatus(StatusOK, f.request(t, "/mounted/ready"))
+			late := f.request(t, "/ready-after-the-delay")
+			synctest.Wait()
+
+			start := time.Now()
+			returned := make(chan error, 1)
+			go func() { returned <- f.app.Shutdown() }()
+			time.Sleep(2 * time.Second)
+			requireStatus(StatusServiceUnavailable, f.request(t, "/mounted/ready"))
+			requireStatus(StatusServiceUnavailable, late)
+			require.NoError(t, apptest.Recv(t, returned, listenWait))
+			require.Equal(t, 4*time.Second, time.Since(start))
+			require.NoError(t, awaitServe(t, errs))
+			require.False(t, f.app.IsShuttingDown())
+		}
+		require.Equal(t, []bool{true, true, true, true}, inHooks)
+	})
+}
+
+// It stays true until the last of the shutdowns that overlap has returned.
+func Test_App_IsShuttingDown_OverlappingShutdowns(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		app := New()
+		hooks := []time.Duration{3 * time.Second, time.Second} // how long those of each shutdown take
+		var calls atomic.Int32
+		app.Hooks().OnPreShutdown(func() error {
+			time.Sleep(hooks[calls.Add(1)-1])
+			return nil
+		})
+		for range hooks {
+			go func() { assert.NoError(t, app.Shutdown()) }()
+		}
+
+		time.Sleep(2 * time.Second)
+		require.True(t, app.IsShuttingDown(), "one shutdown still runs")
+		time.Sleep(2 * time.Second)
+		require.False(t, app.IsShuttingDown())
+	})
+}
+
+// holdShutdown starts a shutdown of app and returns once it is in its OnPreShutdown hooks, where it stays until t ends.
+func holdShutdown(t *testing.T, app *App) {
+	t.Helper()
+
+	held, release := make(chan struct{}), make(chan struct{})
+	hold := sync.OnceFunc(func() { close(held) })
+	app.Hooks().OnPreShutdown(func() error {
+		hold()
+		<-release
+		return nil
+	})
+	returned := make(chan error, 1)
+	go func() { returned <- app.Shutdown() }()
+	apptest.Recv(t, held, listenWait)
+	t.Cleanup(func() {
+		close(release)
+		require.NoError(t, apptest.Recv(t, returned, listenWait))
+	})
+}
+
+// Whichever part of Fiber answers, the response of an app that shuts down closes its connection and says so (RFC 9112
+// Section 9.6), which makes the client open the next one, on another instance behind a load balancer. None does before.
+//
+// The answer to an upload that the handler left unread is the exception: fasthttp drops the rest of a body only if the
+// connection goes on, and closed with unread data it would be reset, which can cost the client the answer.
+func Test_App_IsShuttingDown_ClosesConnections(t *testing.T) {
+	t.Parallel()
+	apps := []struct {
+		newApp     func(config ...Config) *App
+		name       string
+		middleware bool // with one, Fiber answers a 404 or a 405 before any handler runs
+	}{
+		{name: "default ctx", newApp: New},
+		{name: "default ctx with middleware", newApp: New, middleware: true},
+		{name: "custom ctx", newApp: ctxTestACustomApp},
+		{name: "custom ctx with middleware", newApp: ctxTestACustomApp, middleware: true},
+	}
+	trailers := []string{"X"}
+	for i := range fieldname.MaxTrailers {
+		trailers = append(trailers, "X-"+strconv.Itoa(i))
+	}
+	requests := []struct {
+		name, line, fields, body string
+		want                     int
+		staysOpen                bool
+	}{
+		{name: "handler", line: "GET /", want: StatusOK},
+		{name: "mounted app", line: "GET /mounted", want: StatusOK},
+		{name: "error", line: "GET /error", want: StatusInternalServerError},
+		{name: "timed out", line: "GET /timeout", want: StatusRequestTimeout},
+		{name: "no route", line: "GET /missing", want: StatusNotFound},
+		{name: "other method", line: "POST /", want: StatusMethodNotAllowed},
+		{name: "unknown method", line: "BREW /", want: StatusNotImplemented},
+		{
+			name: "too many trailers", line: "GET /", want: StatusRequestHeaderFieldsTooLarge,
+			fields: "Trailer: " + strings.Join(trailers, ", ") + "\r\n",
+		},
+		{name: "upload", line: "POST /upload", fields: "Content-Length: 4\r\n", body: "data", want: StatusOK},
+		{
+			name: "upload left unread", line: "POST /unread", fields: "Content-Length: 4\r\n", body: "data",
+			want: StatusUnauthorized, staysOpen: true,
+		},
+	}
+	for _, shuttingDown := range []bool{false, true} {
+		for _, a := range apps {
+			t.Run(fmt.Sprintf("%s shutting down %v", a.name, shuttingDown), func(t *testing.T) {
+				t.Parallel()
+				app, mounted := a.newApp(Config{StreamRequestBody: true}), New()
+				ok := func(c Ctx) error { return c.SendStatus(StatusOK) }
+				if a.middleware {
+					app.Use(func(c Ctx) error { return c.Next() })
+				}
+				app.Get("/", ok)
+				app.Get("/error", func(Ctx) error { return errors.New("broken") })
+				app.Get("/timeout", func(c Ctx) error {
+					c.Abandon()
+					c.RequestCtx().TimeoutError("late")
+					go c.Response().Reset() // the work given up on goes on, which the race detector watches
+					return nil
+				})
+				app.Post("/upload", func(c Ctx) error { return c.Send(c.Body()) })
+				app.Post("/unread", func(c Ctx) error { return c.SendStatus(StatusUnauthorized) })
+				mounted.Get("/", ok)
+				app.Use("/mounted", mounted)
+				ln := startRawServer(t, app)
+				if shuttingDown {
+					holdShutdown(t, app)
+				}
+
+				for _, r := range requests {
+					t.Run(r.name, func(t *testing.T) {
+						t.Parallel()
+						closes := shuttingDown && !r.staysOpen
+						raw := r.line + " HTTP/1.1\r\nHost: example.com\r\n" + r.fields + "\r\n" + r.body
+						// The request behind it is answered only if the connection goes on, and ends it then.
+						raw += "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"
+						responses, after := rawExchange(t, ln, raw, map[bool]int{false: 2, true: 1}[closes])
+						require.Equal(t, r.want, responses[0].status)
+						require.Equal(t, closes, responses[0].closes)
+						require.Equal(t, connClosed, after)
+					})
+				}
+			})
+		}
+	}
+}
+
+// An upgrade keeps its connection, which the shutdown must not announce as closing: fasthttp would not hand it over.
+func Test_App_IsShuttingDown_KeepsUpgrades(t *testing.T) {
+	t.Parallel()
+	app := New()
+	app.Get("/", func(c Ctx) error {
+		c.Set(HeaderConnection, HeaderUpgrade)
+		c.Set(HeaderUpgrade, "echo")
+		c.RequestCtx().Hijack(func(conn net.Conn) {
+			_, _ = io.WriteString(conn, "upgraded") //nolint:errcheck // the test reads it
+		})
+		return c.SendStatus(StatusSwitchingProtocols)
+	})
+	ln := startRawServer(t, app)
+	holdShutdown(t, app)
+
+	raw := "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n"
+	responses, after := rawExchange(t, ln, raw, 1)
+	require.Equal(t, StatusSwitchingProtocols, responses[0].status)
+	require.Equal(t, []string{HeaderUpgrade}, responses[0].header[HeaderConnection])
+	require.Equal(t, connData, after, "the upgraded connection was closed")
+}
+
+// A shutdown whose hook panics is over as well: an app that recovers from the panic is ready again.
+func Test_App_IsShuttingDown_PanicInHook(t *testing.T) {
+	t.Parallel()
+	app := New()
+	app.Hooks().OnPreShutdown(func() error { panic("hook") })
+	require.Panics(t, func() { _ = app.Shutdown() }) //nolint:errcheck // it does not return
+	require.False(t, app.IsShuttingDown())
 }
 
 // Test_App_Shutdown_ContextNotCanceled pins #3431: c.Context() stays usable for
