@@ -10,12 +10,14 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"testing/fstest"
 	"time"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/gofiber/fiber/v3/middleware/compress"
 	"github.com/gofiber/fiber/v3/middleware/etag"
 	"github.com/gofiber/fiber/v3/middleware/sse"
@@ -118,6 +120,12 @@ func Test_OpenAPI_LearnEveryResponse(t *testing.T) {
 			c.Response().Header.SetNoDefaultContentType(true)
 			return c.SendString("hi")
 		}, want: map[string]any{"200": answeredWith("OK", "*/*", nil)}},
+		{name: "a value while a timeout answers, whose handlers in front read what it would be noted in", handler: func(c fiber.Ctx) error {
+			var answering sync.Mutex
+			answering.Lock()
+			c.Locals(wiretarget.TimeoutAnswerKey, &answering)
+			return c.JSON(learnUser{})
+		}, want: map[string]any{"200": answeredWith("OK", fiber.MIMEApplicationJSON, nil)}},
 		{name: "server-sent events", handler: sse.New(sse.Config{Handler: func(_ fiber.Ctx, stream *sse.Stream) error { return stream.Event(sse.Event{Data: "1"}) }}), want: map[string]any{
 			"200": answeredWith("OK", "text/event-stream", stringSchema),
 		}},
@@ -163,6 +171,7 @@ func Test_OpenAPI_LearnSkipsResponses(t *testing.T) {
 		{name: "to a request for another method", method: fiber.MethodPost, register: func(app *fiber.App) { app.Get("/x", listUsers) }},
 		{name: "to a host the route does not serve", register: func(app *fiber.App) { app.Domain("api.example.com").Get("/x", listUsers) }},
 		{name: "of an automatic HEAD route", method: fiber.MethodHead, register: func(app *fiber.App) { app.Get("/x", createLearnUser) }},
+		{name: "with a status that is none", register: func(app *fiber.App) { app.Get("/x", func(c fiber.Ctx) error { return c.Status(700).SendString("x") }) }},
 		{name: "of a dropped connection", register: func(app *fiber.App) { app.Get("/x", func(c fiber.Ctx) error { return c.Drop() }) }},
 		{name: "of a handler that answers with a timeout of fasthttp", register: func(app *fiber.App) {
 			app.Get("/x", func(c fiber.Ctx) error {
@@ -471,7 +480,10 @@ func Test_OpenAPI_LearnChangedAnswers(t *testing.T) {
 				return c.Status(fiber.StatusInternalServerError).Type("json").SendString(`{"error":"internal"}`)
 			}})
 			Learn(app)
-			app.Get("/x", tc.use, func(c fiber.Ctx) error { return c.JSON(learnUser{Name: strings.Repeat("a", 1000)}) })
+			app.Get("/x", tc.use, func(c fiber.Ctx) error {
+				c.Locals("user", "john") // a user value beside the note of what was encoded
+				return c.JSON(learnUser{Name: strings.Repeat("a", 1000)})
+			})
 			app.Use(New())
 			status := cmp.Or(tc.status, fiber.StatusOK)
 			for range 2 { // the first value of a route, and one it is known to send
@@ -507,6 +519,35 @@ func Test_OpenAPI_LearnStatusAfterTheValue(t *testing.T) {
 	spec := mountedSpec(t, app)
 	require.Equal(t, componentRef("learnUser"), contentSchema(t, rfResp(t, spec, "/x", "put", "201")))
 	require.Len(t, contentSchema(t, rfResp(t, spec, "/x", "put", "200"))["anyOf"], 2)
+}
+
+// Test_OpenAPI_LearnValueInTime pins that a value is learned that a handler in timeout.New answers in time.
+func Test_OpenAPI_LearnValueInTime(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	Learn(app)
+	app.Get("/x", timeout.New(func(c fiber.Ctx) error { return c.JSON(learnUser{}) }, timeout.Config{Timeout: time.Minute}))
+	app.Use(New())
+	apptest.Expect(t, app, "/x", fiber.StatusOK)
+	require.Equal(t, componentRef("learnUser"), contentSchema(t, rfResp(t, mountedSpec(t, app), "/x", "get", "200")))
+}
+
+// Test_OpenAPI_LearnEmptyAnswers pins that an answer without a body leaves the body of the others in the document.
+func Test_OpenAPI_LearnEmptyAnswers(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	Learn(app)
+	app.Get("/x/:kind", func(c fiber.Ctx) error {
+		if c.Params("kind") == "none" {
+			return nil
+		}
+		return c.JSON(learnUser{})
+	})
+	app.Use(New())
+	apptest.Expect(t, app, "/x/none", fiber.StatusOK)
+	apptest.Expect(t, app, "/x/some", fiber.StatusOK)
+	want := map[string]any{"200": answeredWith("OK", fiber.MIMEApplicationJSON, componentRef("learnUser"))}
+	require.Equal(t, want, chainResponses(t, modelOperation(t, mountedSpec(t, app), "/x/{kind}", "get")))
 }
 
 // Test_OpenAPI_LearnTimedOutValue pins that a handler a timeout gave up on, which still encodes its answer, does not

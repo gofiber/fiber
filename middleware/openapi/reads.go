@@ -205,8 +205,9 @@ func coveringReads(covering []coveringMiddleware, route *fiber.Route, equal segm
 	return reads
 }
 
-// sameParam reports whether two patterns, that of a Use route and that of a route behind it, have a path parameter in
-// the same segment. Behind a wildcard or an optional segment a parameter has no fixed place, so it is not the same.
+// sameParam reports whether two patterns, that of a Use route and that of a route it covers, have a path parameter in the
+// same segment. That segment has a fixed place, as coversRoute claims no route for a pattern with a parameter behind a
+// wildcard or an optional segment.
 func sameParam(prefix, path, name string) bool {
 	at := paramSegment(prefix, name)
 	return at >= 0 && at == paramSegment(path, name)
@@ -216,8 +217,7 @@ func sameParam(prefix, path, name string) bool {
 func paramSegment(pattern, name string) int {
 	at := 0
 	for segment := range strings.SplitSeq(utils.Trim(pattern, '/'), "/") {
-		kind, tokens := classifySegment(segment)
-		for rest, found := tokens, true; found; {
+		for rest, found := routeTokens(segment), true; found; {
 			if _, rest, found = strings.Cut(rest, ":"); !found {
 				break
 			}
@@ -228,9 +228,6 @@ func paramSegment(pattern, name string) int {
 			if utils.EqualFold(rest[:end], name) {
 				return at
 			}
-		}
-		if kind == segmentGreedy || kind == segmentOptional {
-			return -1
 		}
 		at++
 	}

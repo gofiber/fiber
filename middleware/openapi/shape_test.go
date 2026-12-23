@@ -53,6 +53,15 @@ type shapeNode struct {
 	Next  []shapeNode `json:"next"`
 }
 
+// shapeTree holds itself and nothing untyped.
+type shapeTree struct {
+	Name     string
+	Children []shapeTree
+}
+
+// shapeLoop can point to itself.
+type shapeLoop *shapeLoop
+
 // shapeMoney marshals itself, whatever its fields are.
 type shapeMoney struct{ Raw any }
 
@@ -131,6 +140,8 @@ func Test_observe(t *testing.T) {
 	var nilUser *shapeUser
 	var nilEnvelope *shapeEnvelope
 	var nilMap fiber.Map
+	var loop shapeLoop
+	loop = &loop
 	for _, tc := range []struct {
 		name   string
 		want   string
@@ -163,6 +174,8 @@ func Test_observe(t *testing.T) {
 		{name: "a struct's untyped fields", values: []any{shapeEnvelope{Data: shapeUser{}}, &shapeEnvelope{Data: []shapeUser{}}}, want: "shapeEnvelope(Data: shapeUser | []shapeUser, Meta: null)"},
 		{name: "only the fields an encoder writes", values: []any{shapeWrapped{shapePage: shapePage{Items: 1}, Internal: 1, Hidden: 1}}, want: "shapeWrapped(shapePage: shapePage(Items: int))"},
 		{name: "a type that contains itself", values: []any{shapeNode{Value: 1, Next: []shapeNode{{Value: "a"}}}}, want: "shapeNode(Value: int, Next: [shapeNode(Value: string, Next: [?])])"},
+		{name: "a type that contains itself, without untyped data", values: []any{shapeTree{Children: []shapeTree{{Name: "a"}}}}, want: "shapeTree"},
+		{name: "a pointer that leads to itself", values: []any{loop}, want: "any"},
 		{name: "types that write themselves", values: []any{shapeMoney{Raw: 1}, time.Time{}, big.NewInt(1)}, want: "shapeMoney | time.Time | big.Int"},
 		{name: "an error", values: []any{fiber.Map{"error": errors.New("x")}}, want: "{error: errors.errorString}"},
 		{name: "a map with another key type", values: []any{map[int]any{1: 1}}, want: "map[int]interface {}"},
@@ -202,6 +215,11 @@ func Test_observe_FieldsOfTheFormat(t *testing.T) {
 			require.Equal(t, tc.want, sketch(observe(nil, value, tc.tag)))
 		})
 	}
+	type cached struct {
+		Entry any `json:"-"`
+		ID    int
+	}
+	require.Equal(t, "cached", sketch(observe(nil, cached{Entry: 1}, tagJSON)), "no field of the format is untyped")
 }
 
 // numberedMap has n keys that look like field names.

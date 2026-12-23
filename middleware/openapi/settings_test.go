@@ -96,6 +96,16 @@ func Test_OpenAPI_KeyAuthSettings(t *testing.T) {
 			schemes: map[string]any{"shopKey": map[string]any{"type": "apiKey", "in": "header", "name": "x-api-key", "description": "Ask us"}},
 		},
 		{
+			name: "a scheme declared for another scheme of Authorization", handlers: []any{keyAuthFrom(extractors.FromAuthHeader("Token"))}, security: []any{needs("legacy")},
+			cfg:     Config{SecuritySchemes: map[string]any{"legacy": map[string]any{"type": "http", "scheme": "Token"}, "header": apiKey("header", "X-API-Key")}},
+			schemes: map[string]any{"legacy": map[string]any{"type": "http", "scheme": "Token"}, "header": apiKey("header", "X-API-Key")},
+		},
+		{
+			name: "schemes declared for something else", handlers: []any{keyAuthFrom(header)}, security: []any{needs("apiKeyAuth")},
+			cfg:     Config{SecuritySchemes: map[string]any{"mtls": map[string]any{"type": "mutualTLS"}, "bearer": bearer}},
+			schemes: map[string]any{"mtls": map[string]any{"type": "mutualTLS"}, "bearer": bearer, "apiKeyAuth": apiKey("header", "X-API-Key")},
+		},
+		{
 			name: "a scheme declared with the name for another key", handlers: []any{keyAuthFrom(header)}, security: []any{needs("apiKeyAuth_X-API-Key")},
 			cfg:     Config{Components: map[string]any{"securitySchemes": map[string]any{"apiKeyAuth": apiKey("header", "X-Tenant")}}},
 			schemes: map[string]any{"apiKeyAuth": apiKey("header", "X-Tenant"), "apiKeyAuth_X-API-Key": apiKey("header", "X-API-Key")},

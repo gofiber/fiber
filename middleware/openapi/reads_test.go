@@ -91,8 +91,12 @@ func Test_OpenAPI_LearnReads(t *testing.T) {
 			c.Cookies("a=b")
 			c.Query(strings.Repeat("a", maxFieldName+1))
 		}},
-		{name: "names with brackets", read: func(c fiber.Ctx) { c.Query("filter[status]"); c.Query("ids[]"); c.Query("filter[john@example.com]") }, want: map[string]map[string]any{
-			"query:filter[status]": stringSchema, "query:ids[]": stringSchema,
+		{name: "names with brackets", read: func(c fiber.Ctx) {
+			for _, name := range []string{"filter[status]", "ids[]", "price[eur][min]", "filter[john@example.com]", "filter[status", "filter[status]x", "price[eur][1 2]"} {
+				c.Query(name)
+			}
+		}, want: map[string]map[string]any{
+			"query:filter[status]": stringSchema, "query:ids[]": stringSchema, "query:price[eur][min]": stringSchema,
 		}},
 		{
 			name: "not what the route declares", declare: func(doc *RouteDoc) { doc.Parameter("page", ParamInQuery, false, typed("integer"), "The page") },
@@ -433,6 +437,7 @@ func Test_OpenAPI_LearnReadForms(t *testing.T) {
 		want    map[string]any // the content of the body
 		name    string
 		reads   []func(c fiber.Ctx)
+		cfg     Config
 	}{
 		{name: "a value", reads: []func(fiber.Ctx){readTitle}, want: forms(object(title))},
 		{name: "a file", reads: []func(fiber.Ctx){readAvatar}, want: uploads(object(avatar))},
@@ -463,6 +468,9 @@ func Test_OpenAPI_LearnReadForms(t *testing.T) {
 		}},
 		{name: "a value beside a bound form that has it", reads: []func(fiber.Ctx){bindForm, readName}, want: forms(inForm)},
 		{name: "a value beside bound JSON", reads: []func(fiber.Ctx){bindJSON, readTitle}, want: map[string]any{fiber.MIMEApplicationJSON: map[string]any{"schema": componentRef("profile")}}},
+		{name: "not what InferParameter leaves out", reads: []func(fiber.Ctx){readTitle, readAvatar}, want: uploads(object(avatar)), cfg: Config{
+			InferParameter: func(_ *fiber.Route, in ParamLocation, name string) bool { return in != "form" || name != "title" },
+		}},
 		{name: "a value under a declared form type", reads: []func(fiber.Ctx){readTitle}, declare: func(doc *RouteDoc) { doc.Consumes(fiber.MIMEMultipartForm) }, want: uploads(object(title))},
 		{name: "a value under a declared type that is no form", reads: []func(fiber.Ctx){readTitle}, declare: func(doc *RouteDoc) { doc.Consumes(fiber.MIMEApplicationJSON) }, want: map[string]any{
 			fiber.MIMEApplicationJSON: map[string]any{},
@@ -483,13 +491,30 @@ func Test_OpenAPI_LearnReadForms(t *testing.T) {
 			if tc.declare != nil {
 				tc.declare(Doc(route))
 			}
-			app.Use(New())
+			app.Use(New(tc.cfg))
 			apptest.Expect(t, app, apptest.Req(fiber.MethodPost, "/x"), fiber.StatusOK)
 			op := modelOperation(t, mountedSpec(t, app), "/x", "post")
 			body := requireMap(t, op["requestBody"])
 			require.Equal(t, tc.want, body["content"])
 			require.Empty(t, chainParams(t, op))
 		})
+	}
+}
+
+// Test_OpenAPI_LearnReadsTakeTheType pins that a value which a Use handler reads as text has the type that the handler of
+// the route parses it into.
+func Test_OpenAPI_LearnReadsTakeTheType(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	Learn(app)
+	app.Use(func(c fiber.Ctx) error { c.Query("page"); return c.Next() })
+	app.Get("/x", learnReading(func(c fiber.Ctx) { fiber.Query[int](c, "page") }))
+	app.Get("/y", listUsers)
+	app.Use(New())
+	for path, typ := range map[string]string{"/x": "integer", "/y": "string"} {
+		apptest.Expect(t, app, path, fiber.StatusOK)
+		want := map[string]map[string]any{"query:page": {"type": typ}}
+		require.Equal(t, want, paramSchemas(t, modelOperation(t, mountedSpec(t, app), path, "get")), path)
 	}
 }
 

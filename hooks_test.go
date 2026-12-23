@@ -1621,6 +1621,29 @@ func Test_Hook_OnReadSkipsPathValues(t *testing.T) {
 	}
 }
 
+// Test_Hook_OnReadOfTheNextRequest pins that a context which is used again tells nothing of the request before.
+func Test_Hook_OnReadOfTheNextRequest(t *testing.T) {
+	t.Parallel()
+	c := apptest.CtxAs[*DefaultCtx](t, New())
+	c.leaveRoute()
+	require.True(t, c.isAfterNext())
+	c.Reset(&fasthttp.RequestCtx{})
+	require.False(t, c.isAfterNext())
+}
+
+// Test_Params_WithoutHook pins that the generic function reads the same on each kind of context when no hook is told.
+func Test_Params_WithoutHook(t *testing.T) {
+	t.Parallel()
+	for kind, newApp := range onReadApps() {
+		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
+			app := newApp()
+			app.Get("/x/:id", func(c Ctx) error { return c.JSON([]int{Params[int](c, "id"), Params(c, "none", 3)}) })
+			apptest.ExpectBody(t, app, "/x/7", StatusOK, "[7,3]")
+		})
+	}
+}
+
 // Test_Hook_OnReadHandlers pins that the handlers run in the order they were registered, that a nil one is dropped, and
 // that the reads after one that panicked are reported again.
 func Test_Hook_OnReadHandlers(t *testing.T) {
