@@ -133,6 +133,11 @@ A handler can still be running after its deadline. The client already has its an
 
 When a handler in `All` calls `c.Next()` again, the handlers after it in the group run again. A handler in front of the group is different: its second call goes past the group, as it goes past any other middleware, whether or not the group refused the request. So a handler that tries again belongs inside `All`, in front of the checks.
 
+### Contexts of your own
+
+- When a [custom context](../api/app.md#newwithcustomctx) has a `Next` of its own, that has to call the `Next` of the context it embeds. The group does not notice the call otherwise.
+- A handler can wrap the context in a type of its own and run a group on that. The `Next` of the wrapper is then what comes after the group. The handlers in the group can call the methods of the wrapper, but a type assertion to it fails.
+
 ## API documentation
 
 The [OpenAPI](./openapi.md#recognized-middleware) middleware documents the authentication in a group: one security requirement for each way through it.

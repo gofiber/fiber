@@ -97,17 +97,52 @@ func Test_NextReachedAnotherWay(t *testing.T) {
 // trap is a context whose Next only notes the call. A handler can hand it to others to learn whether they pass.
 type trap struct {
 	fiber.Ctx
-	passes int
+	passes *int
 }
 
 func (t *trap) Next() error {
-	t.passes++
+	*t.passes++
+	return nil
+}
+
+// trapCtx is a custom context that is a trap too when it has passes. It cannot be compared.
+type trapCtx struct {
+	*fiber.DefaultCtx
+	passes *int
+	_      []string
+}
+
+func (t trapCtx) Next() error {
+	if t.passes == nil {
+		return t.DefaultCtx.Next()
+	}
+	*t.passes++
 	return nil
 }
 
 // The Next of the context that a group is given is what comes after the group, not after its first handler.
 func Test_ContextWithANextOfItsOwn(t *testing.T) {
 	t.Parallel()
+	type kind struct {
+		newApp func() *fiber.App
+		trap   func(c fiber.Ctx, passes *int) fiber.Ctx
+	}
+	// The app's own context can be a trap as well, which its type does not tell.
+	kinds := map[string]kind{
+		"pointer of the app's type": {newApp: func() *fiber.App {
+			return fiber.NewWithCustomCtx(func(app *fiber.App) fiber.CustomCtx { return &trapCtx{DefaultCtx: fiber.NewDefaultCtx(app)} })
+		}, trap: func(c fiber.Ctx, passes *int) fiber.Ctx {
+			return &trapCtx{DefaultCtx: c.(*trapCtx).DefaultCtx, passes: passes} //nolint:errcheck,forcetypeassert // see newApp
+		}},
+		"value of the app's type": {newApp: func() *fiber.App {
+			return fiber.NewWithCustomCtx(func(app *fiber.App) fiber.CustomCtx { return trapCtx{DefaultCtx: fiber.NewDefaultCtx(app)} })
+		}, trap: func(c fiber.Ctx, passes *int) fiber.Ctx {
+			return trapCtx{DefaultCtx: c.(trapCtx).DefaultCtx, passes: passes} //nolint:errcheck,forcetypeassert // see newApp
+		}},
+	}
+	for name, newApp := range apps {
+		kinds[name] = kind{newApp: newApp, trap: func(c fiber.Ctx, passes *int) fiber.Ctx { return &trap{Ctx: c, passes: passes} }}
+	}
 	chained := func(c fiber.Ctx) error { return c.Status(fiber.StatusOK).Next() }
 	for _, tc := range []struct {
 		group  fiber.Handler
@@ -128,15 +163,15 @@ func Test_ContextWithANextOfItsOwn(t *testing.T) {
 		{name: "nested pass", group: combine.All(combine.Any(refuse("first"), combine.All(pass, chained)), pass), passes: 1},
 		{name: "passes twice", group: combine.All(func(c fiber.Ctx) error { return errors.Join(c.Next(), c.Next()) }, pass), passes: 2},
 	} {
-		for app, newApp := range apps {
-			t.Run(tc.name+"/"+app, func(t *testing.T) {
+		for name, kind := range kinds {
+			t.Run(tc.name+"/"+name, func(t *testing.T) {
 				t.Parallel()
-				app := newApp()
+				app := kind.newApp()
 				app.Get("/", func(c fiber.Ctx) error {
-					trapped := &trap{Ctx: c}
-					err := tc.group(trapped)
-					require.Equal(t, tc.passes, trapped.passes)
-					if trapped.passes == 0 {
+					passes := 0
+					err := tc.group(kind.trap(c, &passes))
+					require.Equal(t, tc.passes, passes)
+					if passes == 0 {
 						return err
 					}
 					return c.Next()

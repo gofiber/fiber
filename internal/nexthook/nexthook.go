@@ -23,7 +23,7 @@ type Hook interface {
 // Ctx is the part of a fiber.Ctx that a middleware needs to run other handlers and cannot reach through its API.
 type Ctx interface {
 	// Is reports whether c is the context itself, as the router hands it to a handler. One that a handler wrapped around
-	// it is not, and may have a Next that does not lead here.
+	// it, or made of the same type, is not, and may have a Next that does not lead here.
 	Is(c any) bool
 	// Next is the Next of the context itself. A custom context may have one of its own, which leads here.
 	Next() error

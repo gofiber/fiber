@@ -2,8 +2,8 @@ package fiber
 
 import (
 	"maps"
-	"reflect"
 	"slices"
+	"unsafe"
 
 	"github.com/gofiber/fiber/v3/internal/nexthook"
 )
@@ -39,12 +39,15 @@ func init() {
 // join the API of Ctx.
 type hookedCtx DefaultCtx
 
-// Is implements nexthook.Ctx. It goes by the type, as a custom context need not be comparable.
+// Is implements nexthook.Ctx. The type of a custom context is not enough, as a handler can make another one of it, and
+// == panics for one that cannot be compared. So it goes by the two words of the interface: the type, and the pointer to
+// the context.
 func (c *hookedCtx) Is(ctx any) bool {
 	if _, ok := ctx.(*DefaultCtx); ok {
 		return true
 	}
-	return c.handlerCtx != nil && reflect.TypeOf(ctx) == reflect.TypeOf(c.handlerCtx)
+	own := any(c.handlerCtx)
+	return *(*[2]uintptr)(unsafe.Pointer(&ctx)) == *(*[2]uintptr)(unsafe.Pointer(&own)) //nolint:gosec // G103: reading the interfaces' words, see above
 }
 
 // Next implements nexthook.Ctx.

@@ -171,6 +171,7 @@ func Test_Any_UndoesARefusal(t *testing.T) {
 			}
 			c.Redirect().Status(fiber.StatusSeeOther).With("outer", "outer")
 			c.Bind().SkipValidation(false)
+			c.Response().ImmediateHeaderFlush = true
 			if err := c.Status(fiber.StatusAccepted).SendString("outer"); err != nil {
 				return err
 			}
