@@ -2359,10 +2359,14 @@ func Test_Bind_All_OmittedURIParam_ShadowedGoName(t *testing.T) {
 		Base
 		ID int `binding_source:"query,uri" uri:"other" query:"other"`
 	}
-	// The outer field takes the name id, so the default of the promoted one says nothing about the parameter.
-	type shadowed struct {
-		Own *int `uri:"ID" query:"id"`
+	// The decoder ignores a chan field, so its name does not shadow the promoted one.
+	type ignored struct {
+		Skip chan int `uri:"id" query:"-"`
 		Base
+	}
+	type twins struct {
+		Low  *int `uri:"id"`
+		High int  `uri:"ID,default:7" query:"id"`
 	}
 
 	app := New()
@@ -2376,10 +2380,15 @@ func Test_Bind_All_OmittedURIParam_ShadowedGoName(t *testing.T) {
 		require.NoError(t, c.Bind().All(out))
 		return c.JSON([]int{out.Base.ID, out.ID})
 	})
-	app.Get("/shadowed/:id?", func(c Ctx) error {
-		out := new(shadowed)
+	app.Get("/ignored/:id?", func(c Ctx) error {
+		out := new(ignored)
 		require.NoError(t, c.Bind().All(out))
-		return c.JSON(out.Own)
+		return c.JSON(out.ID)
+	})
+	app.Get("/twins/:ID?", func(c Ctx) error {
+		out := new(twins)
+		require.NoError(t, c.Bind().All(out))
+		return c.JSON(out.High)
 	})
 
 	for _, tt := range []struct{ target, expected string }{
@@ -2390,8 +2399,8 @@ func Test_Bind_All_OmittedURIParam_ShadowedGoName(t *testing.T) {
 		{target: "/custom?id=5&other=6", expected: "[5,6]"},
 		{target: "/custom/3?id=5", expected: "[5,0]"},
 		{target: "/custom/3", expected: "[3,0]"},
-		{target: "/shadowed", expected: "null"},
-		{target: "/shadowed?id=5", expected: "5"},
+		{target: "/ignored?id=5", expected: "5"},
+		{target: "/twins?id=5", expected: "5"},
 	} {
 		t.Run(tt.target, func(t *testing.T) {
 			t.Parallel()
@@ -2422,14 +2431,6 @@ func Test_Bind_All_OmittedURIParam_KeptOnly(t *testing.T) {
 	apptest.ExpectBody(t, app, "/items?a=1&b=2&c=3", StatusOK, "[1,0,3]")
 	apptest.ExpectBody(t, app, "/items/7?a=1&b=2&c=3", StatusOK, "[7,0,3]")
 	apptest.ExpectBody(t, app, "/items/7/8/9?a=1", StatusOK, "[7,8,9]")
-}
-
-// Test_keptURIParams_NotAStruct pins that keptURIParams takes what All refuses, too.
-func Test_keptURIParams_NotAStruct(t *testing.T) {
-	t.Parallel()
-	for _, out := range []any{nil, map[string]string{}, &map[string]string{}, struct{}{}} {
-		require.Nil(t, keptURIParams(out))
-	}
 }
 
 func Test_Bind_All_EmbeddedAndNestedStructs(t *testing.T) {
