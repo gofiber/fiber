@@ -131,7 +131,7 @@ func loggingMiddleware(next http.Handler) http.Handler {
 ```
 
 :::caution The Fiber handlers run after the middleware has returned
-`HTTPMiddleware` does not run the rest of the Fiber chain inside `next.ServeHTTP`. `next` copies the request back onto the Fiber request and returns; the Fiber handlers run once the middleware has returned, read the body Fiber received and write to Fiber's response. What a middleware does before `next`, or instead of calling it, works as under `net/http`. What it does around `next` does not reach the Fiber handlers: a deferred `recover()`, `http.MaxBytesHandler` or any other replaced `r.Body`, `http.TimeoutHandler`, a lock or an in-flight limit held during the call, a wrapped `http.ResponseWriter`.
+`HTTPMiddleware` does not run the rest of the Fiber chain inside `next.ServeHTTP`. `next` copies the request back onto the Fiber request and returns; the Fiber handlers run once the middleware has returned, read the body Fiber received and write to Fiber's response. What a middleware does before `next`, or instead of calling it, works as under `net/http`. What it does around `next` does not reach the Fiber handlers: a deferred `recover()`, `http.MaxBytesHandler` or any other replaced `r.Body`, `http.TimeoutHandler`, a lock or an in-flight limit held during the call, a wrapped `http.ResponseWriter`. The middleware's `r.Context()` has ended by then as well, and so has what was started with it, such as a database transaction. The values the middleware added to it are in `c.Locals`.
 
 Use the Fiber equivalent instead ([recover](./recover.md), [timeout](./timeout.md), the app-wide [`BodyLimit`](../api/fiber.md#bodylimit)), or wrap a `net/http` handler and convert the result: `adaptor.HTTPHandler(mw(handler))`.
 :::
@@ -425,7 +425,7 @@ func main() {
 What an adapted `net/http` handler gets, whether it is registered directly or wrapped with `HTTPHandler`, `HTTPHandlerFunc`, `HTTPHandlerWithContext` or `HTTPMiddleware`:
 
 - `r.PathValue` reads the params of its route, and `r.Pattern` is the route's path.
-- `r.Context()` carries `c.Locals` and the values of `c.Context()`. It is no longer the request's `*fasthttp.RequestCtx`.
+- `r.Context()` carries `c.Locals` and the values of `c.Context()`, and ends when the handler returns. It is no longer the request's `*fasthttp.RequestCtx`.
 - A panic is recovered and answered by the error handler. It no longer reaches the [recover middleware](./recover.md).
 
 Behind `FiberHandler`, `FiberHandlerFunc` and `FiberApp`, `c.Context()` carries the values of the `net/http` request's context. The notes below give the details and the edge cases.
@@ -445,7 +445,8 @@ Behind `FiberHandler`, `FiberHandlerFunc` and `FiberApp`, `c.Context()` carries 
   - `r.Context().Value` answers with the `c.Locals` as they were when the handler started, then with `c.Context()`, and for `http.LocalAddrContextKey` with the address the request arrived at.
   - A local stored after the handler started is not seen, such as one a middleware stores once `c.Next()` returned to it while a handler that flushed still runs: reading the locals as they are would race with that middleware.
   - Derive a context for `c.SetContext` from `c.Context()`, not from `c` or `c.RequestCtx()`. A context such as `context.WithValue(c, key, value)` reads the request's locals as they are when asked, and those of another request once `c` went back to the pool, so none of its values are handed on.
-  - The context ends when the server shuts down, and not with `c.Context()`, whose deadline and cancellation are not handed on. A handler that flushed keeps running once the Fiber handlers in front of it returned. A middleware that cancels its context as `c.Next()` returns, as the [timeout middleware](./timeout.md) does, would end it there, where a `net/http` server ends it only once the client has left. A handler behind `timeout.New` therefore does not see the deadline either.
+  - The context ends when the handler returns, as a `net/http` server ends it, or before that when the server shuts down. Work the handler leaves running on it is canceled then: give a goroutine that goes on after the handler has returned `context.WithoutCancel(r.Context())`, which keeps the values.
+  - The context does not end with `c.Context()`, whose deadline and cancellation are not handed on. A handler that flushed keeps running once the Fiber handlers in front of it returned. A middleware that cancels its context as `c.Next()` returns, as the [timeout middleware](./timeout.md) does, would end it there, where a `net/http` server ends the context of a handler that still runs only once the client has left. A handler behind `timeout.New` therefore does not see the deadline either.
   - The context does not end when the client leaves: fasthttp tells no handler that, and behind `FiberApp` the cancellation of `r.Context()` is not handed on.
   - `http.ServerContextKey` holds nothing, as no `*http.Server` serves the request, unless one serves the app through `FiberApp` (see below).
 - A panic in an adapted handler is recovered and answered by the error handler, as `net/http`'s server recovers one. It no longer reaches the [recover middleware](./recover.md), and no longer takes the process down when that middleware is not installed. The panic is logged with its stack through the [log](../api/log.md) package.

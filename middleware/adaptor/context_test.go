@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -433,6 +434,151 @@ func Test_HTTPHandler_RequestContextEndsOnShutdown(t *testing.T) {
 	}
 }
 
+// Test_HTTPHandler_RequestContextEndsWithTheHandler pins that the handler's request context ends when the handler
+// returns, as a net/http server ends it, so that a goroutine the handler left waiting on it returns too, and that it
+// stays canceled once the server has shut down. The channel fasthttp's server closes then is gone once the shutdown is
+// done, and with it the error of the RequestCtx: the context package panics, on a goroutine nothing can recover, over a
+// parent that is done without an error.
+func Test_HTTPHandler_RequestContextEndsWithTheHandler(t *testing.T) {
+	t.Parallel()
+	for name, register := range adaptedRegistrations {
+		for _, flushes := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/flushes=%v", name, flushes), func(t *testing.T) {
+				t.Parallel()
+				running, left := make(chan error, 1), make(chan error, 1)
+				contexts := make(chan context.Context, 1)
+				app := fiber.New()
+				register(app, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if flushes {
+						assert.NoError(t, http.NewResponseController(w).Flush())
+					}
+					ctx := r.Context()
+					go func() {
+						<-ctx.Done()
+						left <- ctx.Err()
+					}()
+					running <- ctx.Err()
+					contexts <- ctx
+				}))
+				conn := apptest.Dial(t, apptest.Serve(t, app, fiber.ListenConfig{DisableStartupMessage: true}))
+				_, err := io.WriteString(conn, "GET /stream/x HTTP/1.1\r\nHost: example.com\r\n\r\n")
+				require.NoError(t, err)
+				require.NoError(t, apptest.Recv(t, running, 10*time.Second, "the handler did not run"))
+				require.ErrorIs(t, apptest.Recv(t, left, 10*time.Second, "the goroutine the handler left still waits"), context.Canceled)
+
+				require.NoError(t, app.Shutdown())
+				require.ErrorIs(t, apptest.Recv(t, contexts, 10*time.Second).Err(), context.Canceled)
+			})
+		}
+	}
+}
+
+// Test_HTTPHandler_HijackedHandlerOutlivesShutdown pins that the request context of a handler that hijacked the
+// connection stays canceled once the shutdown is done, which does not wait for that handler.
+func Test_HTTPHandler_HijackedHandlerOutlivesShutdown(t *testing.T) {
+	t.Parallel()
+	for name, register := range adaptedRegistrations {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			running, after, shutDown := make(chan error, 1), make(chan error, 1), make(chan struct{})
+			app := fiber.New()
+			register(app, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				conn, _, err := http.NewResponseController(w).Hijack()
+				if !assert.NoError(t, err) {
+					return
+				}
+				running <- r.Context().Err()
+				select {
+				case <-shutDown:
+				case <-time.After(10 * time.Second):
+				}
+				after <- r.Context().Err()
+				assert.NoError(t, conn.Close())
+			}))
+			conn := apptest.Dial(t, apptest.Serve(t, app, fiber.ListenConfig{DisableStartupMessage: true}))
+			_, err := io.WriteString(conn, "GET /stream/x HTTP/1.1\r\nHost: example.com\r\n\r\n")
+			require.NoError(t, err)
+			require.NoError(t, apptest.Recv(t, running, 10*time.Second, "the handler did not hijack"))
+			require.NoError(t, app.Shutdown())
+			close(shutDown)
+			require.ErrorIs(t, apptest.Recv(t, after, 10*time.Second), context.Canceled)
+		})
+	}
+}
+
+// Test_HTTPHandler_RequestContextAfterAShutdownThatGaveUp pins that an app that serves again after a shutdown that gave
+// up waiting, as one does for a handler that ignores it, hands its handlers a context that has not ended, although
+// fasthttp's server leaves the channel of its shutdown closed then, and that the next shutdown ends it.
+func Test_HTTPHandler_RequestContextAfterAShutdownThatGaveUp(t *testing.T) {
+	t.Parallel()
+	for name, register := range adaptedRegistrations {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			entered, release := make(chan struct{}), make(chan struct{})
+			running, ended := make(chan error, 1), make(chan error, 1)
+			app := fiber.New()
+			app.Get("/stuck", func(fiber.Ctx) error {
+				close(entered)
+				<-release
+				return nil
+			})
+			register(app, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				running <- r.Context().Err()
+				select {
+				case <-r.Context().Done():
+					ended <- r.Context().Err()
+				case <-time.After(10 * time.Second):
+					ended <- errors.New("the shutdown did not reach the handler")
+				}
+			}))
+
+			// Also when the test fails: the shutdown that ends a run waits for /stuck.
+			free := sync.OnceFunc(func() { close(release) })
+			serve := func(request string) {
+				ln := apptest.Serve(t, app, fiber.ListenConfig{DisableStartupMessage: true})
+				t.Cleanup(free)
+				_, err := io.WriteString(apptest.Dial(t, ln), request+" HTTP/1.1\r\nHost: example.com\r\n\r\n")
+				require.NoError(t, err)
+			}
+			serve("GET /stuck")
+			apptest.Recv(t, entered, 10*time.Second, "the handler that ignores the shutdown did not start")
+			require.ErrorIs(t, app.ShutdownWithTimeout(50*time.Millisecond), context.DeadlineExceeded)
+
+			serve("GET /stream/x")
+			require.NoError(t, apptest.Recv(t, running, 10*time.Second), "the context ended though the app serves again")
+			free()
+			require.NoError(t, app.ShutdownWithTimeout(10*time.Second))
+			require.ErrorIs(t, apptest.Recv(t, ended, 10*time.Second), context.Canceled)
+		})
+	}
+}
+
+// Test_HTTPHandler_RequestContextDuringShutdown pins that the request context of a handler that starts while the app
+// shuts down has ended, which that tells from a shutdown that gave up: the shutdown waits for the handler, which may
+// wait on its context.
+func Test_HTTPHandler_RequestContextDuringShutdown(t *testing.T) {
+	t.Parallel()
+	for name, register := range adaptedRegistrations {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			waiting, started := make(chan struct{}), make(chan error, 1)
+			app := fiber.New()
+			app.Use(func(c fiber.Ctx) error {
+				close(waiting)
+				<-c.RequestCtx().Done()
+				return c.Next()
+			})
+			register(app, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { started <- r.Context().Err() }))
+			conn := apptest.Dial(t, apptest.Serve(t, app, fiber.ListenConfig{DisableStartupMessage: true}))
+			_, err := io.WriteString(conn, "GET /stream/x HTTP/1.1\r\nHost: example.com\r\n\r\n")
+			require.NoError(t, err)
+			apptest.Recv(t, waiting, 10*time.Second, "the request did not arrive")
+			require.NoError(t, app.Shutdown())
+			require.ErrorIs(t, apptest.Recv(t, started, 10*time.Second), context.Canceled)
+		})
+	}
+}
+
 // Test_HTTPHandler_RemovesMultipartFiles pins that the temporary files of a form the handler parsed are removed once
 // it returned, as net/http's server removes them: fasthttpadaptor removes those of the request it built, so the
 // handler has to be given that request, with the context of its own set in place, and no copy.
@@ -496,6 +642,28 @@ func Test_HTTPMiddleware_CopiesOnlyWhatTheMiddlewareAdded(t *testing.T) {
 		return c.SendString(fmt.Sprintf("%v|%v", c.Locals(userKey{}), c.Locals(middlewareKey{})))
 	})
 	apptest.ExpectBody(t, app, "/", fiber.StatusOK, "<nil>|middleware")
+}
+
+// Test_HTTPMiddleware_RequestContextEndsBeforeTheHandlersBehindIt pins that the request context of a middleware ends when
+// the middleware returns, before the Fiber handlers behind it run, and that these still read the values it added, on a
+// c.Context() that has not ended.
+func Test_HTTPMiddleware_RequestContextEndsBeforeTheHandlersBehindIt(t *testing.T) {
+	t.Parallel()
+	type ctxKey struct{}
+	contexts := make(chan context.Context, 1)
+	app := fiber.New()
+	app.Use(HTTPMiddleware(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ctx, cancel := context.WithCancel(context.WithValue(r.Context(), ctxKey{}, "span"))
+			defer cancel()
+			contexts <- r.Context()
+			next.ServeHTTP(w, r.WithContext(ctx))
+		})
+	}))
+	app.Get("/", func(c fiber.Ctx) error {
+		return c.SendString(fmt.Sprintf("%v|%v|%v", c.Value(ctxKey{}), c.Context().Err(), (<-contexts).Err()))
+	})
+	apptest.ExpectBody(t, app, "/", fiber.StatusOK, "span|<nil>|context canceled")
 }
 
 // Test_FiberApp_ContextCarriesRequestContext pins that c.Context() holds the values of the net/http request's context,
