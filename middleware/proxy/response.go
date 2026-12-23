@@ -20,8 +20,22 @@ func upstreamResponse(streams bool, res *fasthttp.Response) *fasthttp.Response {
 	// The options the server set on res go along, as the client keeps them across its own reset:
 	// whether a default Content-Type is added, which has no getter to carry alone.
 	res.Header.CopyTo(&upstream.Header)
-	upstream.StreamBody, upstream.SkipBody = res.StreamBody, res.SkipBody
+	upstream.StreamBody, upstream.StreamBodyIf, upstream.SkipBody = res.StreamBody, res.StreamBodyIf, res.SkipBody
 	return upstream
+}
+
+// streamPastLimit has upstream stream a body that is not known to fit limit, whatever its StreamBodyIf says. A
+// client of the caller's buffers a body within its own bound only, if it has one, while adoptUpstreamResponse
+// holds a body that is streamed to limit. Zero is no limit.
+func streamPastLimit(upstream *fasthttp.Response, limit int) {
+	choose := upstream.StreamBodyIf
+	if choose == nil || limit <= 0 {
+		return
+	}
+	upstream.StreamBodyIf = func(header *fasthttp.ResponseHeader) bool {
+		size := header.ContentLength()
+		return choose(header) || size < 0 || size > limit
+	}
 }
 
 // adoptUpstreamResponse readies upstream, the response the client filled with err as the outcome, as res, the
@@ -55,7 +69,8 @@ func adoptUpstreamResponse(res, upstream *fasthttp.Response, err error, connect 
 	}
 	upstream.Header.CopyTo(&res.Header)
 	if !upstream.IsBodyStream() {
-		// Buffered: a response without a body, as a HEAD's or a 204, or any by a client that does not stream.
+		// Buffered: a response without a body, as a HEAD's or a 204, one that StreamBodyIf refused to stream, or
+		// any by a client that does not stream.
 		res.SkipBody = upstream.SkipBody
 		moveBody(res, upstream)
 		fasthttp.ReleaseResponse(upstream)

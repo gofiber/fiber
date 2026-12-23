@@ -705,20 +705,16 @@ func getOffer(header []byte, isAccepted func(spec, offer string, specParams head
 				// A list element may be followed by optional whitespace before
 				// the comma (RFC 9110 §5.6.1.2), and forEachMediaRange only
 				// trims the leading side. Trim the trailing side here so the
-				// weight still parses; otherwise the error below is swallowed
-				// and an explicit q=0 rejection silently becomes q=1.
-				if q, err := fasthttp.ParseUfloat(utils.TrimSpace(accept[qIndex:])); err == nil {
-					quality = q
-				}
+				// weight still parses; otherwise an explicit q=0 rejection
+				// silently becomes q=1.
+				quality = headerlist.Weight(utils.TrimSpace(accept[qIndex:]))
 			} else {
 				params, _ = headerParamPool.Get().(headerParams) //nolint:errcheck // only contains headerParams
 				fasthttp.VisitHeaderParams(accept[i:], func(key, value []byte) bool {
 					// The weight parameter name "q" is case-insensitive
 					// (RFC 9110 §12.4.2).
 					if len(key) == 1 && (key[0] == 'q' || key[0] == 'Q') {
-						if q, err := fasthttp.ParseUfloat(value); err == nil {
-							quality = q
-						}
+						quality = headerlist.Weight(value)
 						return false
 					}
 					// Do not fold key in place: header aliases the request buffer.

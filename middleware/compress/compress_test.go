@@ -111,6 +111,33 @@ func Test_Compress_Algorithms(t *testing.T) {
 	}
 }
 
+// Test_Compress_InlineCompression checks that a response is the same whichever goroutine compresses it. app.Test
+// serves the request through the app's server, which is where fasthttp reads the option.
+func Test_Compress_InlineCompression(t *testing.T) {
+	t.Parallel()
+	for _, encoding := range []string{"gzip", "deflate", "br", "zstd"} {
+		t.Run(encoding, func(t *testing.T) {
+			t.Parallel()
+			get := func(inline bool) (http.Header, []byte) { //nolint:revive // flag-parameter: the option under test
+				app := fiber.New(fiber.Config{InlineCompression: inline, DisableDefaultDate: true})
+				app.Use(New())
+				app.Get("/", compressTestSendReadme)
+				resp := compressTestGet(t, app, encoding)
+				require.Equal(t, fiber.StatusOK, resp.StatusCode)
+				return resp.Header, apptest.BodyBytes(t, resp)
+			}
+
+			wantHeader, wantBody := get(false)
+			require.Equal(t, encoding, wantHeader.Get(fiber.HeaderContentEncoding))
+			require.Less(t, len(wantBody), len(filedata))
+
+			header, body := get(true)
+			require.Equal(t, wantHeader, header)
+			require.Equal(t, wantBody, body)
+		})
+	}
+}
+
 func Test_Compress_Different_Level(t *testing.T) {
 	t.Parallel()
 	levels := []Level{LevelDefault, LevelBestSpeed, LevelBestCompression}
@@ -997,6 +1024,12 @@ func Test_Compress_AcceptEncoding_Negotiation(t *testing.T) {
 		{accept: "gzip;foo=bar;q=0.4, br;q=0.2", encoding: "gzip"},
 		{accept: "gzip;foo=bar", encoding: "gzip"},
 		{accept: "gzip;q=bogus", encoding: "gzip"},
+		// A weight is at most 1, so none outranks a coding the client accepts in full.
+		{accept: "gzip;q=5, br;q=1", encoding: "br"},
+		{accept: "gzip;q=5, br;q=0.9", encoding: "gzip"},
+		// More digits than the grammar allows still say what they say.
+		{accept: "gzip;q=0.0000", encoding: ""},
+		{accept: "gzip;q=0.5, br;q=0.4999", encoding: "gzip"},
 		{accept: "*;foo=bar", encoding: "br"},
 		{accept: "identity", encoding: ""},
 		{accept: "", encoding: ""},

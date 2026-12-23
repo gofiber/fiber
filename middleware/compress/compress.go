@@ -249,9 +249,7 @@ func encodingQuality(accept, offer string) float64 {
 		if params != "" {
 			fasthttp.VisitHeaderParams(utils.UnsafeBytes(params), func(key, value []byte) bool {
 				if len(key) == 1 && (key[0] == 'q' || key[0] == 'Q') {
-					if parsed, err := fasthttp.ParseUfloat(value); err == nil {
-						quality = parsed
-					}
+					quality = headerlist.Weight(value)
 					return false
 				}
 				return true

@@ -364,6 +364,110 @@ func Test_Proxy_Do_StreamedResponseDefaultBound(t *testing.T) {
 	require.ErrorIs(t, handled, fasthttp.ErrBodyTooLarge)
 }
 
+// Test_Proxy_StreamBodyIf checks that the choice a response makes of the bodies to stream reaches the upstream's,
+// which the proxy reads into a response of its own: the client's StreamBody alone would stream every one of them.
+func Test_Proxy_StreamBodyIf(t *testing.T) {
+	t.Parallel()
+	addr := proxyTestSizedUpstream(t)
+	policy := proxyTestAllowPrivatePolicy()
+
+	choose := func(c fiber.Ctx) error {
+		c.Response().StreamBody = true
+		c.Response().StreamBodyIf = func(header *fasthttp.ResponseHeader) bool { return header.ContentLength() < 0 }
+		return nil
+	}
+	report := func(c fiber.Ctx) error {
+		c.Set("X-Streamed", strconv.FormatBool(c.Response().IsBodyStream()))
+		return nil
+	}
+	for name, handler := range map[string]fiber.Handler{
+		"Balancer": Balancer(Config{Servers: []string{addr}, SecurityPolicy: &policy, ModifyRequest: choose, ModifyResponse: report}),
+		"Do": func(c fiber.Ctx) error {
+			if err := choose(c); err != nil {
+				return err
+			}
+			send := func(cli *fasthttp.Client, req *fasthttp.Request, res *fasthttp.Response, _ *url.URL) error {
+				return cli.Do(req, res)
+			}
+			if err := doActionWithPolicy(c, "http://"+addr, normalizePolicy(policy), nil, send, &fasthttp.Client{}); err != nil {
+				return err
+			}
+			return report(c)
+		},
+	} {
+		for _, chunked := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, chunked=%t", name, chunked), func(t *testing.T) {
+				t.Parallel()
+				app := fiber.New()
+				app.Get("/", handler)
+
+				req := apptest.Req(fiber.MethodGet, "/", apptest.WithHeader("X-Size", "4096"))
+				if chunked {
+					req.Header.Set("X-Chunked", "1")
+				}
+				resp := apptest.Expect(t, app, req, fiber.StatusOK)
+				require.Equal(t, strconv.FormatBool(chunked), resp.Header.Get("X-Streamed"))
+				require.Len(t, apptest.BodyBytes(t, resp), 4096)
+			})
+		}
+	}
+}
+
+// Test_Proxy_StreamBodyIf_KeepsBound checks that a response which refuses to stream does not take a body past
+// Config.MaxResponseBodySize: a client of the caller's buffers within its own bound only, and has none here.
+func Test_Proxy_StreamBodyIf_KeepsBound(t *testing.T) {
+	t.Parallel()
+	const bound = 4096
+	addr := proxyTestSizedUpstream(t)
+	policy := proxyTestAllowPrivatePolicy()
+
+	for name, tc := range map[string]struct {
+		size     int
+		chunked  bool
+		streamed bool
+		refused  bool
+	}{
+		"declared, within the bound": {size: bound},
+		"declared, past the bound":   {size: bound + 1, refused: true},
+		"length not declared":        {size: bound, chunked: true, streamed: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var handled error
+			app := fiber.New(fiber.Config{ErrorHandler: func(c fiber.Ctx, err error) error {
+				handled = err
+				return c.SendStatus(fiber.StatusBadGateway)
+			}})
+			app.Get("/", Balancer(Config{
+				Client:         &fasthttp.LBClient{Clients: []fasthttp.BalancingClient{&fasthttp.HostClient{Addr: addr}}},
+				SecurityPolicy: &policy, MaxResponseBodySize: bound,
+				ModifyRequest: func(c fiber.Ctx) error {
+					c.Response().StreamBody = true
+					c.Response().StreamBodyIf = func(*fasthttp.ResponseHeader) bool { return false }
+					return nil
+				},
+				ModifyResponse: func(c fiber.Ctx) error {
+					c.Set("X-Streamed", strconv.FormatBool(c.Response().IsBodyStream()))
+					return nil
+				},
+			}))
+
+			req := apptest.Req(fiber.MethodGet, "/", apptest.WithHeader("X-Size", strconv.Itoa(tc.size)))
+			if tc.chunked {
+				req.Header.Set("X-Chunked", "1")
+			}
+			if tc.refused {
+				apptest.Expect(t, app, req, fiber.StatusBadGateway)
+				require.ErrorIs(t, handled, fasthttp.ErrBodyTooLarge)
+				return
+			}
+			resp := apptest.Expect(t, app, req, fiber.StatusOK)
+			require.Equal(t, strconv.FormatBool(tc.streamed), resp.Header.Get("X-Streamed"))
+			require.Len(t, apptest.BodyBytes(t, resp), tc.size)
+		})
+	}
+}
+
 func Test_Proxy_FailedResponseLeavesNothing(t *testing.T) {
 	t.Parallel()
 	const bound = 8
