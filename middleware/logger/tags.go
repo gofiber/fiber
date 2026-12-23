@@ -236,8 +236,12 @@ func createTagMap(cfg *Config) map[string]LogFunc {
 
 			// Sorted by name: the order of a map differs from one log line to the next.
 			reqHeaders := make([]string, 0, len(out))
-			for _, k := range slices.Sorted(maps.Keys(out)) {
-				reqHeaders = append(reqHeaders, k+"="+strings.Join(out[k], ","))
+			for k := range out {
+				reqHeaders = append(reqHeaders, k)
+			}
+			slices.Sort(reqHeaders)
+			for i, k := range reqHeaders {
+				reqHeaders[i] = k + "=" + strings.Join(out[k], ",")
 			}
 			return writeSanitizedString(output, strings.Join(reqHeaders, "&"))
 		},
