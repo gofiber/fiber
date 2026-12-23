@@ -117,12 +117,14 @@ func Test_ContextWithANextOfItsOwn(t *testing.T) {
 	}{
 		{name: "all", group: combine.All(pass, refuse("check")), body: "check"},
 		{name: "all, chained", group: combine.All(chained, refuse("check")), body: "check"},
+		{name: "all of three", group: combine.All(chained, pass, refuse("check")), body: "check"},
 		{name: "all in any", group: combine.Any(refuse("first"), combine.All(pass, refuse("check"))), body: "check"},
 		{name: "all in all", group: combine.All(combine.All(twice(pass)...), refuse("check")), body: "check"},
 		{name: "any in all", group: combine.All(combine.Any(refuse("first"), pass), refuse("check")), body: "check"},
 		{name: "any refuses", group: combine.Any(refuse("first"), refuse("check")), body: "check"},
-		{name: "all pass", group: combine.All(pass, chained, pass), passes: 1},
+		{name: "all pass", group: combine.All(pass, chained), passes: 1},
 		{name: "any passes", group: combine.Any(refuse("first"), pass, refuse("last")), passes: 1},
+		{name: "the last of any passes", group: combine.Any(func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusBadGateway) }, pass), passes: 1},
 		{name: "nested pass", group: combine.All(combine.Any(refuse("first"), combine.All(pass, chained)), pass), passes: 1},
 		{name: "passes twice", group: combine.All(func(c fiber.Ctx) error { return errors.Join(c.Next(), c.Next()) }, pass), passes: 2},
 	} {
@@ -608,6 +610,30 @@ func Test_NextAfterGivingUp(t *testing.T) {
 				require.False(t, ran.Load())
 			})
 		}
+	}
+}
+
+// A handler behind the group may go on just as the group returns because of its deadline. The two do not get into each
+// other's way, which is for the race detector to tell.
+func Test_NextBehindTheGroupAtTheDeadline(t *testing.T) {
+	t.Parallel()
+	for name, build := range map[string]func(...fiber.Handler) fiber.Handler{"any": combine.Any, "all": combine.All} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			const requests = 10
+			done := make(chan struct{}, requests)
+			app := fiber.New()
+			app.Get("/", build(twice(pass)...), timeout.New(func(c fiber.Ctx) error {
+				defer func() { done <- struct{}{} }()
+				<-c.Context().Done()
+				return c.Next()
+			}, timeout.Config{Timeout: time.Millisecond}), func(c fiber.Ctx) error { return c.SendString(granted) })
+
+			for range requests {
+				apptest.Do(t, app, "/")
+				apptest.Recv(t, done, 10*time.Second, "the handler that timed out")
+			}
+		})
 	}
 }
 

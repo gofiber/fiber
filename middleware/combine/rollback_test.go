@@ -379,34 +379,41 @@ func Test_Any_ClosesTheLocalsOfARefusal(t *testing.T) {
 func Test_Any_KeepsTheLocalsOfAFailure(t *testing.T) {
 	t.Parallel()
 	// The last two are stored under keys that cannot be compared.
-	outer, inner, over, taken, outerUnnamed, innerUnnamed := &closer{}, &closer{}, &closer{}, &closer{}, &closer{}, &closer{}
+	var outer, over, taken, named, inner, last, outerUnnamed, innerUnnamed closer
 	app := fiber.New()
 	app.Use(func(c fiber.Ctx) error {
-		c.Locals("outer", outer)
-		c.Locals("taken", taken)
+		c.Locals("outer", &outer)
+		c.Locals("taken", &taken)
+		c.Locals("name", "outer")
 		c.Locals("state", "outer")
-		c.RequestCtx().SetUserValue([]int{1}, outerUnnamed)
+		c.RequestCtx().SetUserValue([]int{1}, &outerUnnamed)
 		err := c.Next()
-		require.Same(t, over, c.Locals("outer"))
+		require.Same(t, &over, c.Locals("outer"))
 		require.Equal(t, "by the handler", c.Locals("taken"))
+		require.Equal(t, "outer", c.Locals("name"))
 		require.Equal(t, "failed", c.Locals("state"))
 		require.Equal(t, "no key server", c.Locals("reason"))
 		require.Nil(t, c.Locals("inner"))
+		require.Nil(t, c.Locals("last"))
 		return err
 	})
 	app.Get("/", combine.Any(func(c fiber.Ctx) error {
 		over.store(c, "outer")
 		require.NoError(t, taken.Close())
 		c.Locals("taken", "by the handler")
+		c.Locals("name", &named)
 		c.Locals("state", "failed")
 		c.Locals("reason", "no key server")
-		c.Locals("inner", inner)
-		c.RequestCtx().SetUserValue([1]any{[]int{1}}, innerUnnamed)
+		c.Locals("inner", &inner)
+		c.RequestCtx().SetUserValue([1]any{[]int{1}}, &innerUnnamed)
 		return fiber.ErrBadGateway
-	}, refuse("last")))
+	}, func(c fiber.Ctx) error {
+		c.Locals("last", &last)
+		return fiber.ErrUnauthorized
+	}))
 
 	apptest.Expect(t, app, "/", fiber.StatusBadGateway)
-	for i, value := range []*closer{outer, inner, over, taken, outerUnnamed, innerUnnamed} {
+	for i, value := range []*closer{&outer, &over, &taken, &named, &inner, &last, &outerUnnamed, &innerUnnamed} {
 		require.EqualValues(t, 1, value.closed.Load(), "value %d", i)
 	}
 }
