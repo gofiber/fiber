@@ -97,8 +97,8 @@ type Ctx interface {
 	ClientHelloInfo() *tls.ClientHelloInfo
 	// Next executes the next method in the stack that matches the current route.
 	Next() error
-	// hooked returns c as internal/nexthook hands it out. Being a method, it is there for a context that embeds this one
-	// and for one that wraps a Ctx.
+	// hooked returns c as internal/nexthook hands it out. It is a method, so that a context that embeds this one and a
+	// wrapper around a Ctx have it too.
 	hooked() *hookedCtx
 	// RestartRouting instead of going to the next handler. This may be useful after
 	// changing the request path. Note that handlers might be executed again.

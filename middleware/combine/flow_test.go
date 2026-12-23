@@ -21,20 +21,20 @@ import (
 	"github.com/gofiber/fiber/v3/middleware/timeout"
 )
 
-// customCtx is the context of an app that has its own.
+// customCtx is a custom context that adds nothing to the default one.
 type customCtx struct{ fiber.DefaultCtx }
 
 func newCustomCtx(app *fiber.App) fiber.CustomCtx {
 	return &customCtx{DefaultCtx: *fiber.NewDefaultCtx(app)}
 }
 
-// valueCtx is a custom context that cannot be compared.
+// valueCtx is a custom context that is not comparable.
 type valueCtx struct {
 	*fiber.DefaultCtx
 	_ []string
 }
 
-// apps has a function that returns an app of each kind of context.
+// apps has, for each kind of context, a function that returns an app with it.
 var apps = map[string]func() *fiber.App{
 	"default context": func() *fiber.App { return fiber.New() },
 	"custom context":  func() *fiber.App { return fiber.NewWithCustomCtx(newCustomCtx) },
@@ -51,7 +51,7 @@ func flag(ran *atomic.Bool) fiber.Handler {
 	}
 }
 
-// retry calls c.Next() again when the handlers behind it did not let the request through.
+// retry calls c.Next() a second time if the handlers behind it did not let the request through.
 func retry(c fiber.Ctx) error {
 	if err := c.Next(); err == nil && c.Response().StatusCode() < fiber.StatusBadRequest {
 		return nil
@@ -59,8 +59,8 @@ func retry(c fiber.Ctx) error {
 	return c.Next()
 }
 
-// c.Next() leads into the group however a handler gets to it. c.Status and c.Type return the context itself, so a
-// wrapper around it that waits for the call would be stepped around, and the rest of an all-of group with it.
+// c.Next() leads into the group no matter how a handler calls it. c.Status and c.Type return the context itself. If the
+// group waited for the call on a wrapper, c.Status(200).Next() would skip the wrapper and the rest of an all-of group.
 func Test_NextReachedAnotherWay(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -95,7 +95,8 @@ func Test_NextReachedAnotherWay(t *testing.T) {
 	}
 }
 
-// trap is a context whose Next only notes the call. A handler can hand it to others to learn whether they pass.
+// trap is a context whose Next only counts the call. A handler can pass it to other handlers to learn whether they let
+// the request through.
 type trap struct {
 	fiber.Ctx
 	passes *int
@@ -106,7 +107,7 @@ func (t *trap) Next() error {
 	return nil
 }
 
-// trapCtx is a custom context that is a trap too when it has passes. It cannot be compared.
+// trapCtx is a custom context that acts as a trap too if passes is set. It is not comparable.
 type trapCtx struct {
 	*fiber.DefaultCtx
 	passes *int
@@ -121,14 +122,15 @@ func (t trapCtx) Next() error {
 	return nil
 }
 
-// The Next of the context that a group is given is what comes after the group, not after its first handler.
+// If a group is called with a context that has its own Next, that Next runs after the whole group, not after its first
+// handler.
 func Test_ContextWithANextOfItsOwn(t *testing.T) {
 	t.Parallel()
 	type kind struct {
 		newApp func() *fiber.App
 		trap   func(c fiber.Ctx, passes *int) fiber.Ctx
 	}
-	// The app's own context can be a trap as well, which its type does not tell.
+	// A second context of the app's own type can be a trap as well, and its type does not show it.
 	kinds := map[string]kind{
 		"pointer of the app's type": {newApp: func() *fiber.App {
 			return fiber.NewWithCustomCtx(func(app *fiber.App) fiber.CustomCtx { return &trapCtx{DefaultCtx: fiber.NewDefaultCtx(app)} })
@@ -188,7 +190,7 @@ func Test_ContextWithANextOfItsOwn(t *testing.T) {
 	}
 }
 
-// countingCtx is a custom context that counts the calls of its Next.
+// countingCtx is a custom context that counts the calls to its Next.
 type countingCtx struct {
 	fiber.DefaultCtx
 	calls int
@@ -223,7 +225,7 @@ func Test_CustomContextWithANextOfItsOwn(t *testing.T) {
 	}
 }
 
-// The methods get the app's own context, not a stand-in that fails their type assertions.
+// The methods get the app's own context, so their type assertions work.
 func Test_MethodsGetTheContextOfTheApp(t *testing.T) {
 	t.Parallel()
 	for name, newApp := range apps {
@@ -245,7 +247,7 @@ func Test_MethodsGetTheContextOfTheApp(t *testing.T) {
 	}
 }
 
-// All runs its handlers as a route runs the ones registered on it.
+// All runs its handlers the way a route runs the handlers registered on it.
 func Test_All_IsAStack(t *testing.T) {
 	t.Parallel()
 	trace := func(name string, next func(c fiber.Ctx) error) fiber.Handler {
@@ -287,7 +289,7 @@ func Test_All_IsAStack(t *testing.T) {
 	}
 }
 
-// A handler that calls c.Next() again runs the checks after it again. It never gets past one that way.
+// A handler that calls c.Next() again runs the checks after it again. It cannot skip a check that way.
 func Test_All_NextTwice(t *testing.T) {
 	t.Parallel()
 	for _, passes := range []int{0, 1, 2} {
@@ -311,7 +313,8 @@ func Test_All_NextTwice(t *testing.T) {
 	}
 }
 
-// Once a method let the request through, an error behind the group is the answer: no other method runs.
+// Once a method has let the request through, no other method runs. If a handler behind the group returns an error, that
+// is the answer.
 func Test_Any_ErrorBehindTheGroup(t *testing.T) {
 	t.Parallel()
 	var ran atomic.Bool
@@ -322,8 +325,8 @@ func Test_Any_ErrorBehindTheGroup(t *testing.T) {
 	require.False(t, ran.Load())
 }
 
-// A method that closed the connection, or gave the request another answer than its own, ends the group: a method after
-// it could let through a request that was already dealt with.
+// A method ends the group if it closes or takes over the connection, runs into a timeout, or restarts the routing.
+// Otherwise a later method could let through a request that is already dealt with.
 func Test_Any_EndsWithTheRequest(t *testing.T) {
 	t.Parallel()
 	blocked := make(chan struct{})
@@ -383,8 +386,8 @@ func Test_Any_EndsWithTheRequest(t *testing.T) {
 	}
 }
 
-// A handler that has the request routed again and then goes on with c.Next() is still in its group, so the handlers after
-// it run as they do on a route.
+// A handler that restarts the routing and then calls c.Next() is still in its group, so the handlers after it run as
+// they would on a route.
 func Test_NextAfterRestartRouting(t *testing.T) {
 	t.Parallel()
 	restart := func(c fiber.Ctx, path string) error {
@@ -393,7 +396,7 @@ func Test_NextAfterRestartRouting(t *testing.T) {
 		defer c.Path(old)
 		return c.RestartRouting()
 	}
-	// tryNew serves a newer version of the route, or goes on when there is none.
+	// tryNew serves a newer version of the route, or goes on if there is none.
 	tryNew := func(c fiber.Ctx) error {
 		if err := restart(c, "/new"+c.Path()); !errors.Is(err, fiber.ErrNotFound) {
 			return err
@@ -401,7 +404,7 @@ func Test_NextAfterRestartRouting(t *testing.T) {
 		return c.Next()
 	}
 	onlyNew := func(c fiber.Ctx) error { return restart(c, "/new"+c.Path()) }
-	// again has the whole route run a second time, and goes on whatever that came to.
+	// again runs the whole route a second time, and then goes on unless that returned an error.
 	again := func(c fiber.Ctx) error {
 		if c.Locals("again") == nil {
 			c.Locals("again", true)
@@ -440,7 +443,7 @@ func Test_NextAfterRestartRouting(t *testing.T) {
 	}
 }
 
-// A handler behind the group may route the request again, which runs the group again.
+// A handler behind the group may restart the routing, which runs the group again.
 func Test_RestartRoutingBehindTheGroup(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
@@ -454,9 +457,9 @@ func Test_RestartRoutingBehindTheGroup(t *testing.T) {
 	apptest.ExpectBody(t, app, "/", fiber.StatusOK, "other")
 }
 
-// Once a request was given up on, the client has its answer, and its groups let nothing through any more. A method that
-// timed out may still call c.Next(), at the deadline or long after, and one before it may call it again. No other
-// request that runs a group at that time sees either.
+// Once a request was given up on, the client has its answer, and the groups let nothing more through. The method that
+// timed out may still call c.Next(), at the deadline or long after it, and a method before it may call it again.
+// Neither may affect other requests that run a group at that time.
 func Test_NextAfterTheDeadline(t *testing.T) {
 	t.Parallel()
 	type handlers struct {
@@ -548,8 +551,8 @@ func Test_NextAfterTheDeadline(t *testing.T) {
 	}
 }
 
-// A request may get to a group only after a timeout has answered it. The group then runs none of its handlers, and a
-// handler in front that calls c.Next() again does not get past it.
+// A timeout may already have answered a request when it reaches a group. The group then runs none of its handlers, and
+// a handler in front cannot get past the group by calling c.Next() again.
 func Test_GroupReachedAfterTheDeadline(t *testing.T) {
 	t.Parallel()
 	for name, build := range map[string]func(...fiber.Handler) fiber.Handler{"any": combine.Any, "all": combine.All} {
@@ -577,15 +580,15 @@ func Test_GroupReachedAfterTheDeadline(t *testing.T) {
 	}
 }
 
-// A request may be given up on behind the group, or on another route that a handler of the group had it routed to. The
-// handler that ran into the deadline can still be running then, and the chain is wherever it got to, past checks that
-// did not run. So a c.Next() in the group does not go on from there.
+// A request may be given up on behind the group, or on another route that a handler of the group sent it to. The
+// handler that ran into the deadline can still be running then. The chain is wherever that handler got to, possibly
+// past checks that did not run, so c.Next() in the group must not go on from there.
 func Test_NextAfterGivingUp(t *testing.T) {
 	t.Parallel()
 	limit := func(handler fiber.Handler) fiber.Handler {
 		return timeout.New(handler, timeout.Config{Timeout: time.Millisecond})
 	}
-	// tryNew has the request routed to the new version, and goes on with the old one when that refuses it.
+	// tryNew sends the request to the new version of the route, and goes on with the old one if that returns an error.
 	tryNew := func(c fiber.Ctx) error {
 		c.Path("/new")
 		if err := c.RestartRouting(); err == nil {
@@ -597,7 +600,7 @@ func Test_NextAfterGivingUp(t *testing.T) {
 	for _, tc := range []struct {
 		group  func(after fiber.Handler) fiber.Handler
 		name   string
-		behind bool // the handler that gives up is behind the group, rather than on the other route
+		behind bool // whether the handler that gives up is behind the group; it is on the other route otherwise
 	}{
 		{name: "other route, all", group: func(after fiber.Handler) fiber.Handler { return combine.All(tryNew, after) }},
 		{name: "other route, any", group: func(fiber.Handler) fiber.Handler { return combine.Any(refuse("first"), tryNew) }},
@@ -652,8 +655,8 @@ func Test_NextAfterGivingUp(t *testing.T) {
 	}
 }
 
-// A handler behind the group may go on just as the group returns because of its deadline. The two do not get into each
-// other's way, which is for the race detector to tell.
+// A handler behind the group may call c.Next() at the same moment as the group returns because of its deadline. The
+// race detector checks that the two do not conflict.
 func Test_NextBehindTheGroupAtTheDeadline(t *testing.T) {
 	t.Parallel()
 	for name, build := range map[string]func(...fiber.Handler) fiber.Handler{"any": combine.Any, "all": combine.All} {
@@ -676,8 +679,9 @@ func Test_NextBehindTheGroupAtTheDeadline(t *testing.T) {
 	}
 }
 
-// A handler in front may answer an error with a page that it has the request routed to. Once the request was given up
-// on, that page is out of reach. The handler is told so, rather than run again and again until the stack overflows.
+// A handler in front may answer an error by routing the request to an error page. Once the request was given up on,
+// that page cannot be reached. c.RestartRouting() has to return an error then, or the handler would run again and again
+// until the stack overflows.
 func Test_RestartRoutingAfterTheDeadline(t *testing.T) {
 	t.Parallel()
 	for name, build := range map[string]func(...fiber.Handler) fiber.Handler{
@@ -687,7 +691,7 @@ func Test_RestartRoutingAfterTheDeadline(t *testing.T) {
 			t.Run(name+"/"+deadline, func(t *testing.T) {
 				t.Parallel()
 				const most = 10
-				// The late handler leaves the context alone from idle to answered.
+				// The late handler does not use the context between idle and answered.
 				restarts, idle, answered := 0, make(chan struct{}), make(chan struct{})
 				isIdle := sync.OnceFunc(func() { close(idle) })
 				limit := func(handler fiber.Handler) fiber.Handler {
@@ -733,8 +737,8 @@ func Test_RestartRoutingAfterTheDeadline(t *testing.T) {
 	}
 }
 
-// While a handler that runs into the deadline has the request routed again, the group is off the context. That does not
-// let a handler before it into the other route, past its first check.
+// While a handler that runs into the deadline restarts the routing, the group is not installed on the context. That
+// must not let a handler before it into the other route, past the first check there.
 func Test_NextDuringALateRestart(t *testing.T) {
 	t.Parallel()
 	var ran atomic.Bool
@@ -757,7 +761,7 @@ func Test_NextDuringALateRestart(t *testing.T) {
 	require.False(t, ran.Load())
 }
 
-// The handler of a stream leaves the context to the goroutine that writes it.
+// The handler of a stream returns and leaves the context to the goroutine that writes the stream.
 func Test_StreamBehindTheGroup(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
@@ -774,7 +778,7 @@ func Test_StreamBehindTheGroup(t *testing.T) {
 	apptest.ExpectBody(t, app, "/writer", fiber.StatusOK, granted)
 }
 
-// A panic that is recovered outside the group leaves nothing of the group on the context.
+// After a panic that is recovered outside the group, nothing of the group is left on the context.
 func Test_PanicEndsTheGroup(t *testing.T) {
 	t.Parallel()
 	panics := func(fiber.Ctx) error { panic("broken") }
@@ -802,7 +806,7 @@ func Test_PanicEndsTheGroup(t *testing.T) {
 	}
 }
 
-// A method that recovers from a panic of the ones after it answers for them, and the group goes on.
+// A method may recover from a panic in the methods after it. Its answer then counts as theirs, and the group goes on.
 func Test_PanicRecoveredInTheGroup(t *testing.T) {
 	t.Parallel()
 	panics := func(fiber.Ctx) error { panic("broken") }

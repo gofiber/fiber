@@ -22,8 +22,8 @@ const (
 // ctxKey is the key of a value in c.Context().
 type ctxKey string
 
-// write leaves the mark of name on every part of the request a handler writes to but its answer: a header, a Local
-// and the context hold it, and so do the ones every name writes to.
+// write leaves the mark of name everywhere a handler can write to, except in its answer: in a header, a Local and the
+// context. Each of them has an entry of its own for every name, and a "latest" entry that all names share.
 func write(c fiber.Ctx, name string) {
 	for _, key := range []string{name, "latest"} {
 		c.Set("X-"+key, name)
@@ -32,8 +32,8 @@ func write(c fiber.Ctx, name string) {
 	}
 }
 
-// written returns the names out of names whose mark is on c, after the one that wrote last. Each part of the request
-// has to give the same.
+// written returns the name that wrote last, followed by all of names whose mark is on c. The header, the Locals and the
+// context have to agree.
 func written(tb testing.TB, c fiber.Ctx, names []string) []string {
 	tb.Helper()
 	var marks [3][]string
@@ -50,7 +50,7 @@ func written(tb testing.TB, c fiber.Ctx, names []string) []string {
 	return marks[0]
 }
 
-// rule is a method, or a group of rules, that says what it expects of a request as well as building its handler.
+// rule is a method or a group of rules. It builds the handler, and predicts what that handler does with a request.
 type rule struct {
 	group func(...fiber.Handler) fiber.Handler // nil for a method
 	name  string
@@ -86,8 +86,8 @@ func (r rule) methods() []string {
 	return names
 }
 
-// handler builds r. A method adds its name to ran and leaves its mark on the request (see write), then passes when the
-// request names it in headerPass, and answers a 401 of its own otherwise.
+// handler builds r. A method adds its name to ran and leaves its mark on the request (see write). It passes if the
+// request names it in headerPass, and answers with a 401 and its name otherwise.
 func (r rule) handler(ran *[]string) fiber.Handler {
 	if r.group != nil {
 		members := make([]fiber.Handler, len(r.rules))
@@ -109,7 +109,7 @@ func (r rule) handler(ran *[]string) fiber.Handler {
 // outcome is what a rule does with a request.
 type outcome struct {
 	ran    []string // the methods that ran, in order
-	kept   []string // those of them whose marks stay on the request
+	kept   []string // the ones among them whose marks stay on the request
 	passes bool
 }
 
@@ -134,8 +134,8 @@ func (r rule) expect(passing []string) outcome {
 	return out
 }
 
-// rules are the shapes the tests build: every method in every position of a group on its own, of an all-of group in
-// an any-of group and the other way around, and three levels deep.
+// rules returns the groups to test: groups on their own, an all-of group in every position of an any-of group, the
+// other way around, and groups that are nested three levels deep.
 func rules() []rule {
 	a, b, c, d := method("a"), method("b"), method("c"), method("d")
 	return []rule{
@@ -169,14 +169,15 @@ func combinations(names []string) [][]string {
 	return subsets
 }
 
-// abandon is a middleware that keeps the context out of the pool, for a goroutine that reads it later say, and goes on.
+// abandon is a middleware that keeps the context out of the pool, as one does for a goroutine that reads it later, and
+// then goes on with the request.
 func abandon(c fiber.Ctx) error {
 	c.Abandon()
 	return c.Next()
 }
 
-// Test_EveryCombination sends each rule a request for every combination of methods that pass, a check that fails in
-// every position of a nested group among them. A handler in front that abandoned the context makes no difference.
+// Test_EveryCombination sends each rule a request for every combination of methods that pass. Among them is a check
+// that fails in every position of a nested group. Nothing changes if a handler in front has abandoned the context.
 func Test_EveryCombination(t *testing.T) {
 	t.Parallel()
 	for _, r := range rules() {
@@ -240,7 +241,7 @@ func Test_Panics(t *testing.T) {
 	}
 }
 
-// A caller that reuses the slice it passed, for the group of another route say, does not change a group it built.
+// A caller may reuse the slice it passed, for example for another route's group, without changing the first group.
 func Test_CopiesTheHandlers(t *testing.T) {
 	t.Parallel()
 	for name, group := range map[string]func(...fiber.Handler) fiber.Handler{"any": combine.Any, "all": combine.All} {

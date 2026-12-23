@@ -1,6 +1,6 @@
 // Package unsent marks a request whose connection was closed without a response,
-// so middleware that stores or counts responses can tell. It marks one that was closed
-// after the response as well, for middleware that would write another.
+// so middleware that stores or counts responses can tell. It also marks a request whose
+// connection was closed after the response, for middleware that would write another one.
 package unsent
 
 import (
@@ -23,7 +23,7 @@ func MarkHijack(ctx *fasthttp.RequestCtx) {
 	ctx.SetUserValue(hijackKey{}, true)
 }
 
-// MarkEnded flags ctx as a request whose response was written to the connection, which is closed after it, as End does.
+// MarkEnded flags ctx as a request whose response is written to a connection that is closed after it, as End does.
 func MarkEnded(ctx *fasthttp.RequestCtx) {
 	ctx.SetUserValue(endedKey{}, true)
 }

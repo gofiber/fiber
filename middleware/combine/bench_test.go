@@ -10,7 +10,7 @@ import (
 	"github.com/gofiber/fiber/v3/middleware/combine"
 )
 
-// chains are the routes that are measured. "stacked" is what "all" costs without this package.
+// chains returns the routes to measure. "stacked" lists the handlers of "all" on the route, without this package.
 func chains() []struct {
 	name     string
 	handlers []any
@@ -34,7 +34,7 @@ func chains() []struct {
 	}
 }
 
-// newRequest returns the server's handler for a route of handlers, and a request for it.
+// newRequest returns the server's handler of an app whose only route runs handlers, and a request for that route.
 func newRequest(handlers []any) (fasthttp.RequestHandler, *fasthttp.RequestCtx) {
 	app := fiber.New()
 	app.Get("/", handlers[0], append(handlers[1:], func(c fiber.Ctx) error { return c.SendString(granted) })...)
@@ -57,8 +57,8 @@ func Benchmark_Combine(b *testing.B) {
 	}
 }
 
-// Not parallel: testing.AllocsPerRun panics in a parallel test. The fewest of many single runs count, since a sync.Pool
-// drops values at random under the race detector.
+// Not parallel: testing.AllocsPerRun panics in a parallel test. The lowest count of many single runs is what matters,
+// since a sync.Pool drops values at random under the race detector.
 func Test_DoesNotAllocate(t *testing.T) {
 	for _, tc := range chains() {
 		handler, fctx := newRequest(tc.handlers)

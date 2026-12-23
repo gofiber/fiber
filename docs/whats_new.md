@@ -1935,9 +1935,9 @@ The deprecated `Store` and `Key` options have been removed in v3. Use `Storage` 
 
 ### Combine
 
-The new [combine middleware](./middleware/combine.md) accepts any of several authentication methods on a route, or requires all of them. `combine.Any(apiKey, jwt)` lets a request through with either, and `combine.Any(apiKey, combine.All(jwt, isAdmin))` with an API key or the JWT of an administrator. It takes the middleware you already use, since a handler lets a request through by calling `c.Next()`. What a method that refused the request changed on the response, the `Locals` and the context is undone before the next one runs. A client that none of them lets in gets the answer of the last, with the `WWW-Authenticate` challenges of all.
+The new [combine middleware](./middleware/combine.md) accepts any of several authentication methods on a route, or requires all of them. `combine.Any(apiKey, jwt)` accepts either one, and `combine.Any(apiKey, combine.All(jwt, isAdmin))` accepts an API key or the JWT of an administrator. It works with the middleware you already use, since a handler lets a request through by calling `c.Next()`. When a method refuses the request, its changes to the response, the `Locals` and the context are undone before the next one runs. If every method refuses, the client gets the answer of the last one, with the `WWW-Authenticate` challenges of all of them.
 
-The [OpenAPI](./middleware/openapi.md#recognized-middleware) middleware documents each way through a group as a security requirement of its own.
+The [OpenAPI](./middleware/openapi.md#recognized-middleware) middleware documents each way through a group as a separate security requirement.
 
 ### ResponseTime
 

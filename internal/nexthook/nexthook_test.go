@@ -8,7 +8,7 @@ import (
 
 type fakeCtx struct{ Ctx }
 
-// Test_SetAccessor is sequential: it installs the accessor every Of of this package reads.
+// Test_SetAccessor is sequential: it installs the accessor that every call of Of in this package uses.
 //
 // conventions:ignore parallel: installs package-level state
 func Test_SetAccessor(t *testing.T) {

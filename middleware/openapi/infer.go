@@ -298,9 +298,9 @@ type routeFacts struct {
 	tags               []string
 	declared           []RouteParameter
 	bound              []RouteParameterModel // what the route's handlers bind, as LearnBindings learned it
-	ways               []middlewareSet       // the authentication of each way through chain; several with a combine.Any group
+	ways               []middlewareSet       // the authentication on each way through chain; more than one with a combine.Any group
 	chain              middlewareSet
-	always             middlewareSet // the part of chain that a request passes whichever handler of a combine.Any group accepts it
+	always             middlewareSet // the part of chain that every request passes, whichever handler of a combine.Any group accepts it
 	authReplaced       middlewareSet // custom authentication middleware whose scheme and 401/403 an explicit Security replaces
 	documentsInput     bool
 	parametersDeclared bool

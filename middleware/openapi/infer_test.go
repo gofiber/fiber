@@ -335,7 +335,7 @@ func Test_OpenAPI_MiddlewareSecurity(t *testing.T) {
 	})
 }
 
-// Test_OpenAPI_CombinedSecurity documents one requirement for each way through the groups of middleware/combine.
+// Test_OpenAPI_CombinedSecurity expects one requirement for each way through the groups of middleware/combine.
 func Test_OpenAPI_CombinedSecurity(t *testing.T) {
 	t.Parallel()
 	const (
@@ -408,8 +408,8 @@ func Test_OpenAPI_CombinedSecurity(t *testing.T) {
 	})
 }
 
-// Test_OpenAPI_CombinedMiddleware documents what the middleware in a group writes as that of a stack, and requires
-// what it reads only where every way through the group passes it.
+// Test_OpenAPI_CombinedMiddleware expects that what the middleware in a group writes is documented as if the route
+// listed that middleware itself. What it reads is only required if every way through the group passes it.
 func Test_OpenAPI_CombinedMiddleware(t *testing.T) {
 	t.Parallel()
 	key, password, own := chainKeyAuth(), chainBasicAuth(), customAuth()
@@ -668,7 +668,7 @@ func Test_middlewareOn_Domain(t *testing.T) {
 	require.Equal(t, chain, middlewareOn([]coveringMiddleware{{prefix: "/", chain: chain}}, &route, policy))
 }
 
-// Each way is there once, or the ones of a route behind several groups would multiply with every group.
+// Each way is returned once. Otherwise the duplicates would multiply with every further group on a route.
 func Test_middlewareChain_ways(t *testing.T) {
 	t.Parallel()
 	var key, password middlewareSet

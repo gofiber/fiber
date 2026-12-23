@@ -14,41 +14,41 @@ import (
 	"github.com/gofiber/fiber/v3/internal/nexthook"
 )
 
-// local is a user value of a request, which is where its Locals and the context of c.Context() are.
+// local is a user value of a request. The Locals and the context of c.Context() are stored as user values.
 type local struct {
 	key, value any
 }
 
-// keeper is implemented by the key of a user value that restore leaves as it is, since the value says what is still so
-// once the handler that stored it refused the request: that a goroutine it started still runs, for one.
+// keeper is implemented by the keys of user values that restore leaves alone. What such a value says is still true
+// after the handler that stored it refused the request, for example that a goroutine it started is still running.
 type keeper interface {
 	CombineKeeps()
 }
 
-// restores reports whether restore changes the user value under key. A value under a key that cannot be found again
-// can be neither read nor taken off the request.
+// restores reports whether restore changes the user value under key. If a key cannot be looked up again, its value can
+// be neither read nor removed.
 func restores(key any) bool {
 	_, kept := key.(keeper)
 	return !kept && contextvalue.IsKey(key)
 }
 
-// ownsContext reports whether c is a custom Ctx, which may keep the context of c.Context() elsewhere than among the
-// user values, such as in a field of its own.
+// ownsContext reports whether c is a custom Ctx, which may keep the context of c.Context() outside the user values,
+// such as in a field.
 func ownsContext(c fiber.Ctx) bool {
 	_, isDefault := c.(*fiber.DefaultCtx)
 	return !isDefault
 }
 
-// snapshot is what a handler can change of a request, as it was at some point.
+// snapshot records everything on a request that Any undoes when a handler refuses it.
 type snapshot struct {
 	settings any             // of the Ctx, see nexthook.Ctx
 	context  context.Context //nolint:containedctx // of c.Context(), see ownsContext
 	resp     fasthttp.Response
 	locals   []local
-	added    []local // scratch of discard and restore
+	added    []local // scratch space for discard and restore
 }
 
-// take makes s hold what the request of c has now.
+// take records the current state of the request of c.
 func (s *snapshot) take(c fiber.Ctx, ctx nexthook.Ctx) {
 	fctx := c.RequestCtx()
 	fctx.Response.CopyTo(&s.resp)
@@ -62,10 +62,10 @@ func (s *snapshot) take(c fiber.Ctx, ctx nexthook.Ctx) {
 	}
 }
 
-// restore puts what s holds back on the request of c.
+// restore puts the request of c back into the state that s recorded.
 func (s *snapshot) restore(c fiber.Ctx, ctx nexthook.Ctx) {
 	fctx := c.RequestCtx()
-	// Not CopyTo: it resets the response, which ends the request for a completion callback set on it.
+	// CopyTo would reset the response, which a completion callback set on it takes for the end of the request.
 	resp := &fctx.Response
 	resp.ResetBody()
 	if body := s.resp.Body(); len(body) > 0 {
@@ -74,7 +74,7 @@ func (s *snapshot) restore(c fiber.Ctx, ctx nexthook.Ctx) {
 	s.resp.Header.CopyTo(&resp.Header)
 	resp.SkipBody, resp.ImmediateHeaderFlush = s.resp.SkipBody, s.resp.ImmediateHeaderFlush
 	ctx.RestoreSettings(s.settings)
-	if ownsContext(c) { // before the user values, for a Ctx that keeps it there after all
+	if ownsContext(c) { // before the user values, in case the Ctx keeps it there after all
 		c.SetContext(s.context)
 	}
 
@@ -88,8 +88,8 @@ func (s *snapshot) restore(c fiber.Ctx, ctx nexthook.Ctx) {
 	}
 }
 
-// discard has the io.Closer values that a handler stored since s was taken closed when the request ends, as fasthttp
-// closes those it still finds then. The caller goes on to take them off the request.
+// discard makes sure that the io.Closer values a handler stored since s was taken are closed when the request ends.
+// fasthttp only closes the ones that are still on the request by then, and the caller is about to remove these.
 func (s *snapshot) discard(fctx *fasthttp.RequestCtx) {
 	s.each(fctx, s.discards, func(l local) {
 		if value, ok := l.value.(io.Closer); ok {
@@ -98,9 +98,9 @@ func (s *snapshot) discard(fctx *fasthttp.RequestCtx) {
 	})
 }
 
-// discards reports whether discard closes l, a value the request has now. It leaves out one that took the place of
-// another io.Closer: it may close that one in turn, as the entry of a list that goes back to a pool does, and fasthttp
-// closes that one too once it is back on the request.
+// discards reports whether discard closes l, a value that is on the request now. It does not if l replaced another
+// io.Closer. Closing l may close the replaced one as well, as it does with the list of session IDs that the session
+// stores keep. fasthttp would then close that one a second time, since restore puts it back on the request.
 func (s *snapshot) discards(l local) bool {
 	if _, closes := l.value.(io.Closer); !closes || !restores(l.key) {
 		return false
@@ -113,7 +113,8 @@ func (s *snapshot) discards(l local) bool {
 	return !replaced
 }
 
-// each calls do with the user values of fctx that match, which do may change: a walk over them must not.
+// each calls do with every user value of fctx that matches. It collects them first, since do may change the user
+// values, which is not allowed while walking over them.
 func (s *snapshot) each(fctx *fasthttp.RequestCtx, match func(local) bool, do func(local)) {
 	fctx.VisitUserValuesAll(func(key, value any) {
 		if l := (local{key: key, value: value}); match(l) {
@@ -127,12 +128,12 @@ func (s *snapshot) each(fctx *fasthttp.RequestCtx, match func(local) bool, do fu
 	s.added = s.added[:0]
 }
 
-// index returns where in s.locals the value under key is, -1 for none. restores accepts key.
+// index returns the position in s.locals of the value under key, or -1. The key has to be one that restores accepts.
 func (s *snapshot) index(key any) int {
 	return slices.IndexFunc(s.locals, func(l local) bool { return l.key == key })
 }
 
-// drop lets go of what s holds, for the next request to use s.
+// drop clears s, so that another request can use it.
 func (s *snapshot) drop() {
 	clear(s.locals)
 	s.locals = s.locals[:0]
@@ -140,7 +141,7 @@ func (s *snapshot) drop() {
 	s.resp.Reset()
 }
 
-// maxFailureBody is the longest body stream that is kept of a failure. An error page is shorter.
+// maxFailureBody is the longest body stream that is kept from a failure. Error pages are shorter than that.
 const maxFailureBody = 64 * 1024
 
 // failure is the answer of a handler that failed, kept while the handlers after it run.
@@ -149,12 +150,13 @@ type failure struct {
 	snapshot
 }
 
-// newFailure returns the answer the request of c holds now, along with err. before is the request ahead of the handler.
+// newFailure records the answer that is on the request of c, along with err. before is the request as it was before the
+// handler ran.
 func newFailure(err error, c fiber.Ctx, ctx nexthook.Ctx, before *snapshot) *failure {
 	f, fctx := &failure{err: err}, c.RequestCtx()
 	f.take(c, ctx)
-	// The values the handler stored describe its answer to the middleware outside the group, but for those that discard
-	// has closed when the request ends: fasthttp would close them a second time.
+	// Keep the values that the handler stored, since they describe its answer to the middleware outside the group.
+	// Leave out those that discard closes, or fasthttp would close them a second time.
 	locals := f.locals[:0]
 	for _, l := range f.locals {
 		if before.discards(l) {
@@ -173,9 +175,9 @@ func newFailure(err error, c fiber.Ctx, ctx nexthook.Ctx, before *snapshot) *fai
 	return f
 }
 
-// buffer reads the body stream of the answer into memory, since fasthttp has no way to set one aside. A stream that is
-// long, or that does not say how long it is and so may go on for as long as the client reads it, is left out, and the
-// answer has no content.
+// buffer reads the body stream of the answer into memory, since fasthttp cannot set one aside. If the stream is too
+// long, or does not declare its length and so may go on for as long as the client reads it, the answer is left without
+// a body.
 func (f *failure) buffer(stream io.Reader, length int) {
 	if length >= 0 && length <= maxFailureBody {
 		body := make([]byte, length)
@@ -187,19 +189,19 @@ func (f *failure) buffer(stream io.Reader, length int) {
 	filestream.DropBodyFields(&f.resp.Header)
 }
 
-// removedKey is the user value closeLater keeps the values under that restore took off the request.
+// removedKey is the key under which closeLater keeps the values that restore removes from the request.
 type removedKey struct{}
 
-// CombineKeeps leaves them to one owner, also when an outer group undoes a refusal in turn.
+// CombineKeeps leaves the values where they are when an outer group undoes a refusal too, so they have a single owner.
 func (removedKey) CombineKeeps() {}
 
-// removed holds them.
+// removed holds the values that restore removed from the request.
 type removed struct {
 	values []io.Closer
 }
 
-// closeLater has value closed when the request ends, as fasthttp closes the user values that can be. Until then the
-// handler that stored it may have left it in use.
+// closeLater closes value when the request ends, as fasthttp does with user values that are an io.Closer. The handler
+// that stored it may have left it in use until then.
 func closeLater(fctx *fasthttp.RequestCtx, value io.Closer) {
 	r, ok := fctx.UserValue(removedKey{}).(*removed)
 	if !ok {
@@ -209,7 +211,7 @@ func closeLater(fctx *fasthttp.RequestCtx, value io.Closer) {
 	r.values = append(r.values, value)
 }
 
-// Close closes them. fasthttp calls it when it resets the request.
+// Close closes the values. fasthttp calls it when it resets the request.
 func (r *removed) Close() error {
 	var err error
 	for _, value := range r.values {
@@ -218,5 +220,5 @@ func (r *removed) Close() error {
 	return err
 }
 
-// CtxCopyOmits leaves them out of a copy of the request (see fiber.CopyCtx), which closes none of its Locals.
+// CtxCopyOmits leaves the values out of a copy of the request (see fiber.CopyCtx), which does not close its Locals.
 func (*removed) CtxCopyOmits() bool { return true }

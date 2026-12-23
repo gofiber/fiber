@@ -1,13 +1,13 @@
-// Package combine groups handlers that each decide whether a request goes on, as the authentication middleware do,
-// into a single handler. Any lets a request through when one of its handlers does, All when all of them do, and the
-// groups nest:
+// Package combine groups handlers that each decide whether a request may continue, such as authentication middleware,
+// into a single handler. Any lets a request through when one of its handlers does, and All requires all of them. Groups
+// can be nested:
 //
 //	combine.Any(apiKey, combine.All(jwt, isAdmin))
 //
-// lets a request through with an API key, or with the JWT of an administrator.
+// accepts an API key, or the JWT of an administrator.
 //
-// A handler lets a request through by calling c.Next(). One that returns without calling it refuses the request,
-// whatever it returns.
+// A handler lets a request through by calling c.Next(). If it returns without calling it, the request is refused,
+// whatever the handler returned.
 package combine
 
 import (
@@ -19,18 +19,18 @@ import (
 )
 
 // Any returns a handler that lets a request through when one of handlers does. It runs them in order until one calls
-// c.Next(), so each of them has to be enough on its own: one that is skipped by its Next option, or that refuses
-// nothing, lets the request through too.
+// c.Next(), so each has to be enough on its own. Middleware that its Next option skips, or that never refuses a
+// request, lets the request through too.
 //
-// What a handler that refused the request changed is undone before the next one runs: the response, the Locals, the
-// context, and the settings of ViewBind, Redirect and Bind. Changes to the request itself stay, and so do those inside
-// a value that was stored before the group and those to the fields a custom Ctx adds.
+// When a handler refuses the request, Any undoes its changes to the response, the Locals, the context, and the settings
+// of ViewBind, Redirect and Bind before the next one runs. It does not undo changes to the request itself, to the
+// inside of a value that was stored before the group, or to the fields that a custom Ctx adds.
 //
-// When no handler lets the request through, the client gets the answer of the last one, with the WWW-Authenticate and
-// Proxy-Authenticate challenges of all of them. A handler that broke, which answered with a 5xx or returned an error
-// that is not a *fiber.Error, has its answer sent instead, so that an outage does not look like wrong credentials.
+// When every handler refuses, the client gets the answer of the last one, with the WWW-Authenticate and
+// Proxy-Authenticate challenges of all of them. If a handler answered with a 5xx, or returned an error that is not a
+// *fiber.Error, that answer is sent instead, so an outage does not look like wrong credentials.
 //
-// It panics when it is given no handler, or a nil one.
+// Any panics if it is given no handlers or a nil one.
 func Any(handlers ...fiber.Handler) fiber.Handler {
 	handlers = members("Any", handlers)
 	if len(handlers) == 1 {
@@ -45,10 +45,10 @@ func Any(handlers ...fiber.Handler) fiber.Handler {
 	}
 }
 
-// All returns a handler that lets a request through when all of handlers do. It runs them in order, each one inside
-// the c.Next() of the one before it, as handlers of a route run, until one refuses the request.
+// All returns a handler that lets a request through when all of handlers do. It runs them in order until one refuses
+// the request, each inside the c.Next() of the one before it, like the handlers of a route.
 //
-// It panics when it is given no handler, or a nil one.
+// All panics if it is given no handlers or a nil one.
 func All(handlers ...fiber.Handler) fiber.Handler {
 	handlers = members("All", handlers)
 	if len(handlers) == 1 {
@@ -63,8 +63,9 @@ func All(handlers ...fiber.Handler) fiber.Handler {
 	}
 }
 
-// members returns the handlers of a group, copied so that the caller cannot change them later. A group of none has
-// nothing to refuse a request with, and a nil handler would only fail once a request gets to it, so both panic.
+// members returns a copy of the handlers of a group, so the caller cannot change them later. It panics if there are
+// none, since an empty group cannot refuse anything, and if one is nil, which would otherwise only fail once a request
+// reaches it.
 func members(group string, handlers []fiber.Handler) []fiber.Handler {
 	if len(handlers) == 0 {
 		panic("combine: " + group + " needs at least one handler")

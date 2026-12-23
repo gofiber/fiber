@@ -28,15 +28,15 @@ import (
 // pass lets every request through.
 func pass(c fiber.Ctx) error { return c.Next() }
 
-// twice returns a group's worth of the same handler.
+// twice returns handler two times, as the handlers of a group.
 func twice(handler fiber.Handler) []fiber.Handler { return []fiber.Handler{handler, handler} }
 
-// refuse returns a method that refuses a request with a 401 that says name.
+// refuse returns a method that refuses a request with a 401 and name as the body.
 func refuse(name string) fiber.Handler {
 	return func(c fiber.Ctx) error { return c.Status(fiber.StatusUnauthorized).SendString(name) }
 }
 
-// bindViews renders a template as the variables it is given.
+// bindViews renders every template as the variables it is given.
 type bindViews struct{}
 
 func (bindViews) Load() error { return nil }
@@ -46,12 +46,12 @@ func (bindViews) Render(w io.Writer, _ string, bind any, _ ...string) error {
 	return err //nolint:wrapcheck // the writer's own
 }
 
-// refusingValidator fails every struct.
+// refusingValidator rejects every struct.
 type refusingValidator struct{}
 
 func (refusingValidator) Validate(any) error { return errors.New("invalid") }
 
-// dump returns the response of app to a request for "/" as it is sent, without the date.
+// dump returns the response of app to a request for "/" as it is sent, without the Date header.
 func dump(tb testing.TB, app *fiber.App, method string) string {
 	tb.Helper()
 	resp := apptest.Do(tb, app, apptest.Req(method, "/"))
@@ -61,7 +61,7 @@ func dump(tb testing.TB, app *fiber.App, method string) string {
 	return string(raw)
 }
 
-// A request a method refused and another one let through gets the response it would get without the first one.
+// If one method refuses a request and another lets it through, the response is the same as without the first method.
 func Test_Any_UndoesARefusal(t *testing.T) {
 	t.Parallel()
 	echo := func(c fiber.Ctx) error {
@@ -160,7 +160,7 @@ func Test_Any_UndoesARefusal(t *testing.T) {
 			return nil
 		}},
 	} {
-		// The request holds nothing before the group, or something of each kind.
+		// In front of the group, the request holds either nothing or something of each kind.
 		for outer, before := range map[string]fiber.Handler{"nothing before": pass, "something before": func(c fiber.Ctx) error {
 			c.Set("X-Outer", "outer")
 			c.Set(fiber.HeaderServer, "outer")
@@ -192,7 +192,7 @@ func Test_Any_UndoesARefusal(t *testing.T) {
 	}
 }
 
-// fieldCtx is a custom context that keeps the one of c.Context() in a field, where no walk over the request finds it.
+// fieldCtx is a custom context that keeps the context of c.Context() in a field, outside the request's user values.
 type fieldCtx struct {
 	ctx context.Context //nolint:containedctx // what it is for
 	fiber.DefaultCtx
@@ -212,7 +212,8 @@ func (c *fieldCtx) Reset(fctx *fasthttp.RequestCtx) {
 	c.DefaultCtx.Reset(fctx)
 }
 
-// The context a handler sets says who the client is as well as a Local does, wherever a custom context keeps it.
+// A handler may store who the client is in the context instead of a Local, so the context is undone too, wherever a
+// custom context keeps it.
 func Test_Any_UndoesTheContextOfACustomContext(t *testing.T) {
 	t.Parallel()
 	key := ctxKey("name")
@@ -260,8 +261,8 @@ func Test_Any_UndoesTheContextOfACustomContext(t *testing.T) {
 	}
 }
 
-// fasthttp has no way to set a body stream aside. One from in front of the group is gone after a refusal, along with what
-// the header says about it: a HEAD request must not be told the length of a body that GET does not send.
+// fasthttp cannot set a body stream aside, so a stream from in front of the group is gone after a refusal. The header
+// fields that describe it are gone too, since a HEAD request must not get the length of a body that GET does not send.
 func Test_Any_StreamFromInFrontOfTheGroup(t *testing.T) {
 	t.Parallel()
 	sets := func(stream string) fiber.Handler {
@@ -293,8 +294,8 @@ func Test_Any_StreamFromInFrontOfTheGroup(t *testing.T) {
 	}
 }
 
-// closer counts how often it was closed. It closes the one it took the place of as well, as the session IDs that the
-// stores of a request keep on it do.
+// closer counts how often it was closed. It also closes the closer it replaced, like the session IDs that the session
+// stores keep on a request.
 type closer struct {
 	replaced *closer
 	closed   atomic.Int32
@@ -316,13 +317,13 @@ func (c *closer) store(ctx fiber.Ctx, key string) {
 	ctx.Locals(key, c)
 }
 
-// closers is a closer that cannot be compared.
+// closers is a closer that is not comparable.
 type closers []*closer
 
 func (c closers) Close() error { return c[0].Close() }
 
-// fasthttp closes the Locals that are an io.Closer once the response was sent. One that a refusal's undoing takes off
-// the request is still closed then, and no earlier. If it took the place of another, only the one put back is.
+// fasthttp closes the Locals that are an io.Closer once the response was sent. If undoing a refusal removes one, it is
+// still closed at that point, and no earlier. If it had replaced another one, only the one that is put back is closed.
 func Test_Any_ClosesTheLocalsOfARefusal(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -375,11 +376,11 @@ func Test_Any_ClosesTheLocalsOfARefusal(t *testing.T) {
 	}
 }
 
-// What a method that failed stored stays with its answer, for the middleware outside the group to read. A value that is
-// closed when the request ends does not, or it would be closed twice.
+// What a failed method stored stays with its answer, so the middleware outside the group can read it. Values that are
+// closed when the request ends do not stay, or they would be closed twice.
 func Test_Any_KeepsTheLocalsOfAFailure(t *testing.T) {
 	t.Parallel()
-	// The last two are stored under keys that cannot be compared.
+	// The last two are stored under keys that are not comparable.
 	var outer, over, taken, named, inner, last, outerUnnamed, innerUnnamed closer
 	app := fiber.New()
 	app.Use(func(c fiber.Ctx) error {
@@ -441,7 +442,7 @@ func Test_Any_CopyAfterARefusal(t *testing.T) {
 	apptest.ExpectBody(t, app, "/", fiber.StatusOK, "value")
 }
 
-// Some values say what is still so once the handler that stored them refused the request.
+// Some values say something that is still true after the handler that stored them refused the request.
 func Test_Any_KeepsTheFactsOfARefusal(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -477,7 +478,8 @@ func Test_Any_KeepsTheFactsOfARefusal(t *testing.T) {
 				return c.SendString(granted)
 			})
 
-			// The adaptor records the received order once it rewrites a header of more fields than it deletes one by one.
+			// The adaptor only records the received order when it rewrites a header with more fields than it deletes
+			// one by one.
 			req := apptest.Req(fiber.MethodGet, "/")
 			for i := range 200 {
 				req.Header.Set(fmt.Sprintf("X-Field-%d", i), "value")
@@ -487,7 +489,7 @@ func Test_Any_KeepsTheFactsOfARefusal(t *testing.T) {
 	}
 }
 
-// A value under a key that is not equal to itself cannot be read back, nor taken off the request.
+// If a key is not comparable, or not equal to itself, the value under it can be neither read back nor removed.
 func Test_Any_LeavesValuesItCannotFind(t *testing.T) {
 	t.Parallel()
 	for name, key := range map[string]any{"uncomparable key": []int{1}, "NaN key": math.NaN()} {

@@ -1935,7 +1935,7 @@ func (r *DefaultRes) End() error {
 		}
 	}
 
-	// From here on the client may have read some of it, even if the write fails.
+	// From here on the client may have read part of the response, even if the write fails.
 	unsent.MarkEnded(ctx)
 	bw := bufio.NewWriter(conn)
 	if err := ctx.Response.Write(bw); err != nil {

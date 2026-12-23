@@ -35,7 +35,7 @@ func withPassword(password string) apptest.Option {
 	return apptest.WithHeader(fiber.HeaderAuthorization, "Basic "+base64.StdEncoding.EncodeToString([]byte("john:"+password)))
 }
 
-// newAPIKey returns a method that lets the key "service" in.
+// newAPIKey returns a method that accepts the key "service".
 func newAPIKey() fiber.Handler {
 	return keyauth.New(keyauth.Config{
 		Extractor: extractors.FromHeader(keyHeader),
@@ -43,7 +43,7 @@ func newAPIKey() fiber.Handler {
 	})
 }
 
-// newPassword returns a method that lets every user in whose password is "secret".
+// newPassword returns a method that accepts any user with the password "secret".
 func newPassword() fiber.Handler {
 	return basicauth.New(basicauth.Config{
 		Realm:      "users",
@@ -51,8 +51,8 @@ func newPassword() fiber.Handler {
 	})
 }
 
-// newToken returns a method that lets the bearer tokens "guest" and "admin" in and stores which one it is, as the
-// middleware for JWT stores the claims.
+// newToken returns a method that accepts the bearer tokens "guest" and "admin". It stores the token, as the JWT
+// middleware stores the claims.
 func newToken() fiber.Handler {
 	return keyauth.New(keyauth.Config{Validator: func(c fiber.Ctx, key string) (bool, error) {
 		c.Locals("role", key)
@@ -60,7 +60,7 @@ func newToken() fiber.Handler {
 	}})
 }
 
-// isAdmin lets a request in whose token is that of an administrator.
+// isAdmin lets a request through if its token is that of an administrator.
 func isAdmin(c fiber.Ctx) error {
 	if c.Locals("role") != "admin" {
 		return fiber.ErrForbidden
@@ -68,7 +68,7 @@ func isAdmin(c fiber.Ctx) error {
 	return c.Next()
 }
 
-// newOffice returns a method that lets the addresses in, 10.0.0.0/8, that an app of officeConfig reads from
+// newOffice returns a method that accepts the addresses in 10.0.0.0/8. An app with officeConfig reads the address from
 // X-Forwarded-For.
 func newOffice() fiber.Handler {
 	return ipfilter.New(ipfilter.Config{AllowedIPs: []string{"10.0.0.0/8"}})
@@ -87,9 +87,9 @@ func whoami(c fiber.Ctx) error {
 		basicauth.UsernameFromContext(c), keyauth.TokenFromContext(c), c.Locals("role")))
 }
 
-// Test_Authentication names in each row what a group is meant to say, and sends it the request that a mistake in the
-// group would let in. The rows of a key from outside the office are the authorization bypass @fastify/auth had
-// (CVE-2026-92087): a check of a nested group that failed was forgotten once one after it passed.
+// Test_Authentication names each group after the rule it stands for, and sends it the requests that a mistake in the
+// group would let in. The rows with a key from outside the office cover the authorization bypass that @fastify/auth had
+// (CVE-2026-92087): a failed check in a nested group was forgotten once a later one passed.
 func Test_Authentication(t *testing.T) {
 	t.Parallel()
 	const (
@@ -122,7 +122,7 @@ func Test_Authentication(t *testing.T) {
 	for _, tc := range []struct {
 		group      string
 		name       string
-		body       string // of a refusal, that of the method that answers
+		body       string // for a refusal, the body of the method that answers
 		request    options
 		challenges []string
 		status     int
@@ -169,7 +169,7 @@ func Test_Authentication(t *testing.T) {
 	}
 }
 
-// Whatever a middleware puts on a request it refuses, the response is the one of a request that never met it.
+// Whatever a middleware that refuses the request leaves on it, the response is the same as without that middleware.
 func Test_Any_AfterMiddlewareRefused(t *testing.T) {
 	t.Parallel()
 	for name, refused := range map[string]fiber.Handler{
@@ -198,7 +198,7 @@ func Test_Any_AfterMiddlewareRefused(t *testing.T) {
 	}
 }
 
-// limiter looks at the answer once its c.Next() returned, by when the methods after it and the handler have run.
+// limiter looks at the answer after its c.Next() returns. The methods after it and the handler have run by then.
 func Test_All_Limiter(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
@@ -217,7 +217,7 @@ func Test_All_Limiter(t *testing.T) {
 	apptest.Expect(t, app, apptest.Req(fiber.MethodGet, "/", withPassword("secret")), fiber.StatusOK)
 }
 
-// session saves once its c.Next() returned, with what the handler stored.
+// session saves after its c.Next() returns, so that includes what the handler stored.
 func Test_All_Session(t *testing.T) {
 	t.Parallel()
 	loggedIn := func(c fiber.Ctx) error {
@@ -255,8 +255,8 @@ func Test_All_Session(t *testing.T) {
 	apptest.Expect(t, app, "/", fiber.StatusUnauthorized)
 }
 
-// The stores that a request uses keep the IDs they issued for it in one list, whose entries go back to a pool when the
-// request ends. With an entry in there twice, two visitors would share a session.
+// The stores that a request uses keep the IDs they issued for it in one list. Its entries go back to a pool when the
+// request ends. If one entry went back twice, two visitors would share a session.
 func Test_Any_KeepsSessionsApart(t *testing.T) {
 	t.Parallel()
 	visitors := session.NewStore(session.Config{Extractor: extractors.FromCookie("visitor")})
@@ -292,7 +292,7 @@ func Test_Any_KeepsSessionsApart(t *testing.T) {
 	apptest.ExpectBody(t, app, "/meet", fiber.StatusOK, "met")
 }
 
-// A client that sends its key needs no CSRF token. One that a browser logs in with a cookie does.
+// A client that sends an API key needs no CSRF token. A browser that is logged in with a cookie does.
 func Test_All_CSRF(t *testing.T) {
 	t.Parallel()
 	hasSession := func(c fiber.Ctx) error {
@@ -332,7 +332,7 @@ func Test_All_CSRF(t *testing.T) {
 	}
 }
 
-// A net/http middleware lets a request through when it calls next, and may hand on a context of its own.
+// A net/http middleware lets a request through by calling next, and may pass on a context of its own.
 func Test_NetHTTPMiddleware(t *testing.T) {
 	t.Parallel()
 	team := adaptor.HTTPMiddleware(func(next http.Handler) http.Handler {
@@ -359,7 +359,7 @@ func Test_NetHTTPMiddleware(t *testing.T) {
 	apptest.ExpectBody(t, app, apptest.Req(fiber.MethodGet, "/all", withKey), fiber.StatusForbidden, "no team\n")
 }
 
-// Requests at the same time do not see each other's groups.
+// Concurrent requests do not see each other's groups.
 func Test_ParallelRequests(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()

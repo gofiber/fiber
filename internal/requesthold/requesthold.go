@@ -43,8 +43,8 @@ import (
 
 type holdKey struct{}
 
-// CombineKeeps leaves the hold, or its absence, on a request that middleware/combine takes what its handler changed
-// off, once that handler refused the request: a net/http handler that flushed its refusal may still run.
+// CombineKeeps makes middleware/combine leave the hold as it is, set or not, when it undoes the changes of a handler
+// that refused the request. A net/http handler that flushed its refusal may still be running.
 func (holdKey) CombineKeeps() {}
 
 // hold counts the net/http handler of one request that is still running.

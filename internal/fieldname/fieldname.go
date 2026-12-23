@@ -52,8 +52,8 @@ type Deleter interface {
 
 type receivedKey struct{}
 
-// CombineKeeps leaves the block on a request that middleware/combine takes what its handler changed off, once that
-// handler refused the request: the request header it describes stays as the handler left it.
+// CombineKeeps makes middleware/combine leave the block on the request when it undoes the changes of a handler that
+// refused it. The block describes the request header, which stays as that handler left it.
 func (receivedKey) CombineKeeps() {}
 
 // orderedLine is a stored line KeepReceivedOrder may move. rank is its place among the received lines, or

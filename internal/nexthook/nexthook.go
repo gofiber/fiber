@@ -1,11 +1,12 @@
-// Package nexthook lets a middleware take over c.Next(), for one that runs other handlers as a part of the chain.
+// Package nexthook lets a middleware that runs other handlers as part of the chain take over their c.Next().
 //
-// A handler lets its request through by calling c.Next(). What it returns and what it writes do not tell whether it
-// did, so middleware/combine, which lets a request through when one of its handlers does, or when all of them do, has
-// to be what that call runs. A Ctx wrapped around the handlers' own cannot be: c.Status(200) returns the context
-// inside the wrapper, so c.Status(200).Next() would run the handler behind the group and skip the rest of the group.
-// The hook is part of the context itself, where every c.Next() ends up. The same middleware undoes what a handler that
-// refused the request changed, some of which only the context knows too.
+// middleware/combine needs that to find out whether a handler let the request through. A handler does so by calling
+// c.Next(), and neither what it returns nor what it writes tells whether it did. Wrapping the Ctx would not work:
+// c.Status(200) returns the context inside the wrapper, so c.Status(200).Next() would skip the rest of the group and
+// run the handler behind it. The hook is part of the context itself, where every c.Next() ends up.
+//
+// The same middleware undoes the changes of a handler that refused the request. Some of them are only known to the
+// context, so this package gives access to those as well.
 //
 // Only package fiber can reach that part of a context, and importing fiber here would create a cycle, so fiber installs
 // the accessor, as it installs the reader of clientip.
@@ -15,43 +16,44 @@ import (
 	"sync"
 )
 
-// Hook is what c.Next() runs in place of the next handler while it is installed.
+// Hook is what c.Next() runs instead of the next handler while the hook is installed.
 type Hook interface {
 	Next() error
 }
 
-// Ctx is the part of a fiber.Ctx that a middleware needs to run other handlers and cannot reach through its API.
+// Ctx is the part of a fiber.Ctx that a middleware needs to run other handlers, and that the API of fiber.Ctx does not
+// offer.
 type Ctx interface {
-	// Is reports whether c is the context itself, as the router hands it to a handler. One that a handler wrapped around
-	// it, or made of the same type, is not, and may have a Next that does not lead here.
+	// Is reports whether c is the context itself, as the router hands it to a handler. A wrapper around it is not, nor
+	// is a second context of the same type that a handler created, and the Next of either may not lead here.
 	Is(c any) bool
-	// Next is the Next of the context itself. A custom context may have one of its own, which leads here.
+	// Next calls the Next of the context itself. A custom context may have its own Next, which leads here.
 	Next() error
 	// Hook returns the hook that is installed, or nil.
 	Hook() Hook
-	// SetHook installs hook in place of the one that is installed, or takes that one off when hook is nil. While
-	// c.RestartRouting() has another route run, none is installed: that route runs from its start.
+	// SetHook replaces the installed hook with hook, or removes it if hook is nil. No hook is installed while
+	// c.RestartRouting() runs another route, since that route runs from its start.
 	SetHook(hook Hook)
-	// Resume is SetHook for when handlers that ran without hook have returned. abandons is the count from before them. If
-	// the context was abandoned since, one of them may still run on it, as after a timeout. Resume then leaves the hook
-	// alone, calls Stop and reports false: the chain is wherever that handler got to.
+	// Resume installs hook again after handlers that ran without it have returned. abandons is what Abandons returned
+	// before they ran. If the context was abandoned since, one of them may still be running on it, as after a timeout,
+	// and the chain is wherever that handler got to. Resume then leaves the hook alone, calls Stop and returns false.
 	Resume(hook Hook, abandons uint32) bool
-	// Stop has c.Next() and c.RestartRouting() return an error from there on, rather than run a handler.
+	// Stop makes c.Next() and c.RestartRouting() return an error from then on, without running a handler.
 	Stop()
-	// Restarts returns how often c.RestartRouting() was called on this context, for this request or one before it.
+	// Restarts returns how often c.RestartRouting() was called on this context, in this request and earlier ones.
 	Restarts() int
-	// Abandons returns the same of c.Abandon(). Unlike c.IsAbandoned(), it tells a context that was abandoned since
-	// some point from one that already was. It may be called on any goroutine, as c.Abandon() may.
+	// Abandons returns the same count for c.Abandon(). Unlike c.IsAbandoned(), it shows whether the context was
+	// abandoned after some point or already before it. Like c.Abandon(), it may be called on any goroutine.
 	Abandons() uint32
 	// Settings returns what handlers set on the context itself for the rest of the request: the variables of ViewBind,
-	// and the messages, status and options that Redirect and Bind keep. It returns nil when there is nothing.
+	// the messages and the status of Redirect, and the options of Bind. It returns nil if they set nothing.
 	Settings() any
-	// RestoreSettings puts back what Settings returned.
+	// RestoreSettings puts back the settings that Settings returned.
 	RestoreSettings(settings any)
 }
 
 var (
-	// access answers Of. Every caller holds a fiber.Ctx and so has imported fiber, whose init is ordered before them.
+	// access answers Of. Every caller holds a fiber.Ctx, so it has imported fiber, whose init has run by then.
 	access = func(any) Ctx { return nil }
 	// accessOnce makes "installed once, before main" true of the code rather than of a comment: without it any package
 	// could decide which handlers every app runs, and could do it while requests are being served.
@@ -68,7 +70,7 @@ func SetAccessor(fn func(c any) Ctx) {
 	accessOnce.Do(func() { access = fn })
 }
 
-// Of returns that part of c, which must be a fiber.Ctx.
+// Of returns the Ctx of c, which must be a fiber.Ctx.
 func Of(c any) Ctx {
 	return access(c)
 }

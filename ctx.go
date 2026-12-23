@@ -54,7 +54,7 @@ var userContextKey = requesthold.UserContextKey{}
 //go:generate ifacemaker --file ctx.go --file req.go --file res.go --struct DefaultCtx --iface Ctx --pkg fiber --promoted --output ctx_interface_gen.go --not-exported true --iface-comment "Ctx represents the Context which hold the HTTP request and response.\nIt has methods for the request query string, parameters, body, HTTP headers and so on."
 type DefaultCtx struct {
 	handlerCtx             CustomCtx                    // Active custom context implementation, if any
-	nextHook               nexthook.Hook                // What Next runs in place of the next handler, if any; set by SetHook only
+	nextHook               nexthook.Hook                // What Next runs instead of the next handler, if any; set by SetHook only
 	DefaultReq                                          // Default request api
 	DefaultRes                                          // Default response api
 	app                    *App                         // Reference to *App
@@ -78,8 +78,8 @@ type DefaultCtx struct {
 	indexHandler           int                          // Index of the current handler
 	firstMatchIndex        int                          // Pre-resolved endpoint index from the SkipUnmatchedRoutes lookahead; -1 when unused
 	methodInt              int                          // HTTP method INT equivalent
-	restarts               int                          // Counts the calls of RestartRouting; never reset, only what is added to it says something
-	abandons               atomic.Uint32                // Counts the calls of Abandon likewise
+	restarts               int                          // Counts the calls of RestartRouting; never reset, so only a difference says something
+	abandons               atomic.Uint32                // Counts the calls of Abandon; never reset either
 	isAbandoned            atomic.Bool                  // If true, ctx won't be pooled until ForceRelease is called
 	stopped                atomic.Bool                  // If true, Next and RestartRouting run nothing; set by hookedCtx.Stop only
 	isMatched              bool                         // Non use route matched
@@ -397,8 +397,8 @@ func (c *DefaultCtx) Next() error {
 	return err
 }
 
-// hooked returns c as internal/nexthook hands it out. Being a method, it is there for a context that embeds this one
-// and for one that wraps a Ctx.
+// hooked returns c as internal/nexthook hands it out. It is a method, so that a context that embeds this one and a
+// wrapper around a Ctx have it too.
 func (c *DefaultCtx) hooked() *hookedCtx {
 	return (*hookedCtx)(c)
 }
@@ -1007,7 +1007,7 @@ func (c *DefaultCtx) release() {
 		c.reclaim.Store(nil)
 	}
 	c.handlerCtx = nil
-	// Both are left as they are on a ctx that was abandoned while a hook was installed.
+	// Both may still be set if the ctx was abandoned while a hook was installed.
 	c.nextHook = nil
 	if c.stopped.Load() {
 		c.stopped.Store(false)
@@ -1038,7 +1038,7 @@ type reclaimLatch struct {
 // finished and the request handler has released the context.
 func (c *DefaultCtx) Abandon() {
 	c.isAbandoned.Store(true)
-	c.abandons.Add(1) // last, so that whoever sees the count move finds the ctx abandoned
+	c.abandons.Add(1) // last, so that whoever sees the new count also sees the ctx as abandoned
 }
 
 // IsAbandoned returns true if Abandon() was called on this context.

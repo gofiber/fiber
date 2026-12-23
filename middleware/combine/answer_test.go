@@ -19,7 +19,7 @@ const (
 	bearer = `Bearer realm="api"`
 )
 
-// challenge returns a method that answers status with a WWW-Authenticate line for each of challenges.
+// challenge returns a method that answers with status and a WWW-Authenticate line for each of challenges.
 func challenge(status int, challenges ...string) fiber.Handler {
 	return func(c fiber.Ctx) error {
 		c.Response().Header.Del(fiber.HeaderWWWAuthenticate)
@@ -30,7 +30,7 @@ func challenge(status int, challenges ...string) fiber.Handler {
 	}
 }
 
-// A client that was refused is told every way it has to authenticate, in the order of the methods.
+// A client that was refused learns every way to authenticate, in the order of the methods.
 func Test_Any_SendsEveryChallenge(t *testing.T) {
 	t.Parallel()
 	proxy := func(c fiber.Ctx) error {
@@ -116,7 +116,7 @@ func Test_Any_SendsEveryChallenge(t *testing.T) {
 	}
 }
 
-// streams returns a method that fails with a stream of length bytes that is said to have declared, -1 for any number.
+// streams returns a method that fails with a stream of length bytes. declared is the length it announces, -1 for none.
 func streams(length, declared int) fiber.Handler {
 	return func(c fiber.Ctx) error {
 		c.Set(fiber.HeaderContentEncoding, "gzip")
@@ -147,7 +147,7 @@ func Test_Any_SendsAFailure(t *testing.T) {
 			name: "written as a file", status: fiber.StatusServiceUnavailable, body: string(page),
 			group: combine.Any(func(c fiber.Ctx) error { return c.Status(fiber.StatusServiceUnavailable).SendFile(file) }, refused),
 		},
-		// A stream cannot wait until the next method has run, so what is not known to be short is left out.
+		// A stream cannot be set aside while the next method runs, so it is left out unless it is known to be short.
 		{name: "written as a short stream", group: combine.Any(streams(13, 13), refused), status: fiber.StatusBadGateway, body: strings.Repeat("x", 13)},
 		{name: "written as a stream of any length", group: combine.Any(streams(13, -1), refused), status: fiber.StatusBadGateway},
 		{name: "written as a long stream", group: combine.Any(streams(1<<20, 1<<20), refused), status: fiber.StatusBadGateway},
@@ -209,7 +209,7 @@ func Test_Any_SendsAFailure(t *testing.T) {
 	}
 }
 
-// A handler that answers and never calls c.Next() has the last word when it is last.
+// If the last handler answers without calling c.Next(), the client gets its answer.
 func Test_Any_LastHandlerOverridesTheAnswer(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()

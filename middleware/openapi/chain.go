@@ -154,21 +154,21 @@ func middlewareInFile(file string) middlewareSet {
 
 // middlewareChain is the recognized middleware on the way to a route's handler.
 type middlewareChain struct {
-	groups [][]middlewareChain // the combine.Any groups: the middleware in each handler of one
-	set    middlewareSet       // every one there is, in the groups too
-	always middlewareSet       // those every request passes, whichever handler of a group lets it through
+	groups [][]middlewareChain // for each combine.Any group, the chain of each of its handlers
+	set    middlewareSet       // all of the middleware, including that in the groups
+	always middlewareSet       // the middleware that every request passes, whichever handler of a group lets it through
 }
 
-// join puts next behind the chain.
+// join appends next to the chain.
 func (c *middlewareChain) join(next *middlewareChain) {
 	c.groups = append(c.groups, next.groups...)
 	c.set |= next.set
 	c.always |= next.always
 }
 
-// ways returns the ways to authenticate that get a request through the chain, each as the middleware of auth that it
-// has to pass: one way without a combine.Any group, and one for each handler of a group. A handler with none of auth
-// is left out, since the document cannot tell which requests it lets through.
+// ways returns the ways to authenticate that get a request through the chain, each as the middleware of auth that the
+// request has to pass. There is one way without a combine.Any group, and one for each handler of a group. A handler
+// without any middleware of auth is left out, since the document cannot tell which requests it lets through.
 func (c *middlewareChain) ways(auth middlewareSet) []middlewareSet {
 	ways := []middlewareSet{c.always & auth}
 	for _, group := range c.groups {
@@ -194,7 +194,7 @@ func (c *middlewareChain) ways(auth middlewareSet) []middlewareSet {
 	return ways
 }
 
-// appendWay appends way unless it is among ways. With duplicates, each group of a route would multiply them.
+// appendWay appends way unless ways has it already. Each further group of a route would multiply the duplicates.
 func appendWay(ways []middlewareSet, way middlewareSet) []middlewareSet {
 	if slices.Contains(ways, way) {
 		return ways
@@ -202,8 +202,9 @@ func appendWay(ways []middlewareSet, way middlewareSet) []middlewareSet {
 	return append(ways, way)
 }
 
-// handlerMiddleware reports the recognized middleware among handlers: Fiber's own by the file they were compiled
-// from, the ones of Config.Middleware by the code of their constructor, and both in the groups of middleware/combine.
+// handlerMiddleware reports the recognized middleware among handlers, including the handlers in a group of
+// middleware/combine. It recognizes Fiber's own by the file they were compiled from, and the ones of Config.Middleware
+// by the code of their constructor.
 func handlerMiddleware(handlers []fiber.Handler, custom map[codeSite]middlewareKind) middlewareChain {
 	var chain middlewareChain
 	for _, handler := range handlers {
@@ -232,7 +233,7 @@ func handlerMiddleware(handlers []fiber.Handler, custom map[codeSite]middlewareK
 	return chain
 }
 
-// addGroup puts a group of middleware/combine behind the chain.
+// addGroup appends a group of middleware/combine to the chain.
 func (c *middlewareChain) addGroup(group *handlergroup.Group, custom map[codeSite]middlewareKind) {
 	if !group.Any {
 		all := handlerMiddleware(group.Handlers, custom)
@@ -250,7 +251,8 @@ func (c *middlewareChain) addGroup(group *handlergroup.Group, custom map[codeSit
 	c.groups = append(c.groups, members)
 }
 
-// groupOf returns the group of middleware/combine that a handler compiled from file is, and false for any other.
+// groupOf returns the group of middleware/combine that handler is, going by the file it was compiled from. It returns
+// false for any other handler.
 func groupOf(handler fiber.Handler, file string) (*handlergroup.Group, bool) {
 	root := fiberRoot()
 	if root == "" || file != root+"/middleware/combine/combine.go" {
@@ -503,8 +505,8 @@ func newSecuritySchemes(cfg *Config) *securitySchemes {
 // keyAuthIsBearer reports whether the keyauth middleware is documented as a bearer token.
 func (s *securitySchemes) keyAuthIsBearer() bool { return s.keyLookup == nil }
 
-// requirements returns the requirement of each way through a route's middleware, each once; nil when none asks for
-// authentication.
+// requirements returns the requirement of each way through a route's middleware, without duplicates. It returns nil if
+// none of them asks for authentication.
 func (s *securitySchemes) requirements(ways []middlewareSet) []map[string][]string {
 	var requirements []map[string][]string
 	for _, way := range ways {

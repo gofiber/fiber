@@ -19,11 +19,11 @@ func (h *countingHook) Next() error {
 	return nil
 }
 
-// hookCustomCtx is a custom context, which embeds the DefaultCtx a hook is installed on.
+// hookCustomCtx is a custom context. It embeds the DefaultCtx that a hook is installed on.
 type hookCustomCtx struct{ DefaultCtx }
 
-// forEachHookCtx runs test on an app of each kind of context a middleware can be handed: the default one, a custom one,
-// and one a middleware wrapped, which has only the methods of the Ctx interface.
+// forEachHookCtx runs test with each kind of context that a middleware can get: the default one, a custom one, and a
+// wrapper made by another middleware, which only has the methods of the Ctx interface.
 func forEachHookCtx(t *testing.T, test func(t *testing.T, app *App, wrap func(Ctx) Ctx)) {
 	t.Helper()
 	same := func(c Ctx) Ctx { return c }
@@ -71,7 +71,7 @@ func Test_NextHook_ReplacesTheNextHandler(t *testing.T) {
 	})
 }
 
-// A route's last handler goes on to the next route, so a hook has to hold there too.
+// In the last handler of a route, c.Next() goes on to the next route, so the hook has to work there too.
 func Test_NextHook_ReplacesTheNextRoute(t *testing.T) {
 	t.Parallel()
 	forEachHookCtx(t, func(t *testing.T, app *App, wrap func(Ctx) Ctx) {
@@ -115,8 +115,8 @@ func Test_NextHook_KeepsTheHandlerPosition(t *testing.T) {
 	apptest.ExpectBody(t, app, "/", StatusOK, "last")
 }
 
-// Routing starts over from the first route, so a hook of the handler that restarted it must not cut the new run short.
-// It is there again for that handler to go on with, whether or not a route served the request.
+// RestartRouting starts over from the first route, so the hook of the handler that called it must not cut the new run
+// short. The hook is back when RestartRouting returns, whether or not a route served the request.
 func Test_NextHook_RestartRoutingSuspendsIt(t *testing.T) {
 	t.Parallel()
 	for path, want := range map[string]error{"/served": nil, "/unknown": ErrNotFound} {
@@ -153,8 +153,9 @@ func Test_NextHook_RestartRoutingSuspendsIt(t *testing.T) {
 	}
 }
 
-// A handler of the route that was found may still run on a context that was given up on, so the hook stays off then. The
-// chain is wherever that handler got to, so c.Next() does not go on from there either, nor does another restart begin.
+// If the context was given up on, a handler of the route that was found may still be running on it, so the hook stays
+// off. The chain is wherever that handler got to, so c.Next() does not go on from there, and the routing cannot be
+// restarted.
 func Test_NextHook_RestartRoutingGivenUpOn(t *testing.T) {
 	t.Parallel()
 	forEachHookCtx(t, func(t *testing.T, app *App, wrap func(Ctx) Ctx) {
@@ -178,7 +179,7 @@ func Test_NextHook_RestartRoutingGivenUpOn(t *testing.T) {
 	})
 }
 
-// A context given up on, as after a timeout, never has its hook taken off by whoever installed it.
+// If a context was given up on, as after a timeout, whoever installed the hook does not remove it, so release has to.
 func Test_NextHook_ReleaseRemovesIt(t *testing.T) {
 	t.Parallel()
 	app := New()
@@ -199,7 +200,7 @@ func Test_NextHook_ReleaseRemovesIt(t *testing.T) {
 	app.ReleaseCtx(c)
 }
 
-// What a handler sets on the context for the rest of the request is put back as it was, whether or not there was any.
+// What a handler sets on the context for the rest of the request can be undone, whether or not it replaced something.
 func Test_NextHook_RestoreSettings(t *testing.T) {
 	t.Parallel()
 	forEachHookCtx(t, func(t *testing.T, app *App, wrap func(Ctx) Ctx) {

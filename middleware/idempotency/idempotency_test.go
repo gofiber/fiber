@@ -2202,8 +2202,8 @@ func Test_Idempotency_HijackAfterResponseIsNotStored(t *testing.T) {
 	require.Equal(t, int32(2), calls.Load())
 }
 
-// A handler that timeout.New gave up on may still read which locks its request holds, so that list goes to no other
-// request. The lock itself is released.
+// A handler that timeout.New gave up on may still read the list of the locks its request holds, so the list must not go
+// to another request. The lock itself is released.
 func Test_Idempotency_TimedOutRequest(t *testing.T) {
 	t.Parallel()
 	answered, held := make(chan struct{}), make(chan any, 1)

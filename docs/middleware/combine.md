@@ -4,7 +4,7 @@ id: combine
 
 # Combine
 
-The Combine middleware groups handlers that decide whether a request goes on, such as the authentication middleware. `combine.Any` lets a request through when one of its handlers does, and `combine.All` when all of them do. Use it to accept an API key or a JWT on the same route, and nest the groups for a rule like "an API key, or the JWT of an administrator".
+The Combine middleware groups handlers that each decide whether a request may continue, such as authentication middleware. `combine.Any` lets a request through when one of its handlers does, and `combine.All` requires all of them. Use it to accept an API key or a JWT on the same route, or nest the groups for a rule like "an API key, or the JWT of an administrator".
 
 ## Signatures
 
@@ -13,7 +13,7 @@ func Any(handlers ...fiber.Handler) fiber.Handler
 func All(handlers ...fiber.Handler) fiber.Handler
 ```
 
-Both panic when they are given no handler, or a nil one, so an empty group cannot leave a route open.
+Both panic if you pass no handlers or a `nil` one, so an empty group cannot leave a route open.
 
 ## Examples
 
@@ -28,7 +28,7 @@ import (
 
 ### API key or JWT
 
-This route takes the key of another service as well as the token of a user. It uses the [KeyAuth](./keyauth.md) middleware and the [JWT](https://github.com/gofiber/contrib/tree/main/v3/jwt) middleware from Contrib:
+This route accepts either the API key of another service or the token of a user. It uses the [KeyAuth](./keyauth.md) middleware and the [JWT](https://github.com/gofiber/contrib/tree/main/v3/jwt) middleware from Contrib:
 
 ```go
 apiKey := keyauth.New(keyauth.Config{
@@ -42,11 +42,11 @@ userToken := jwtware.New(jwtware.Config{
 app.Get("/orders", combine.Any(apiKey, userToken), listOrders)
 ```
 
-The handlers run in order until one lets the request through, and the rest are not run. `listOrders` finds what that handler stored, so it can tell the two apart: `jwtware.FromContext(c)` is `nil` for a request with an API key.
+The handlers run in order until one lets the request through, and the rest do not run. `listOrders` can read what that handler stored and tell the two apart: `jwtware.FromContext(c)` is `nil` for a request with an API key.
 
 ### API key, or JWT with a role
 
-Handlers that a route lists one after the other all have to let the request through already, so the place of `combine.All` is inside `Any`:
+A route already requires every handler you list on it, so `combine.All` belongs inside `Any`:
 
 ```go
 app.Delete("/orders/:id", combine.Any(apiKey, combine.All(userToken, isAdmin)), deleteOrder)
@@ -75,7 +75,7 @@ app.Use("/admin", combine.Any(
 
 ### Your own answer
 
-A client that no handler lets through gets the answer of the last one. The JWT middleware, for example, answers a request without a token with `400 Bad Request`. To send another answer, end the group with a handler that writes it:
+When no handler lets a request through, the client gets the answer of the last one. The JWT middleware, for example, answers a request without a token with `400 Bad Request`. To send something else, end the group with a handler that writes it:
 
 ```go
 app.Get("/orders", combine.Any(apiKey, userToken, func(c fiber.Ctx) error {
@@ -87,57 +87,57 @@ app.Get("/orders", combine.Any(apiKey, userToken, func(c fiber.Ctx) error {
 
 ### Letting a request through
 
-A handler lets a request through by calling `c.Next()`. One that returns without calling it refuses the request, whatever it returns. The middleware of Fiber and Contrib works that way, and so can your own handlers.
+A handler lets a request through by calling `c.Next()`. If it returns without calling it, the request is refused, whatever the handler returned. The middleware in Fiber and Contrib works this way, and your own handlers can too.
 
 :::caution
-Every handler in `Any` has to be enough on its own, as any one of them opens the route. These call `c.Next()` too:
+Every handler in `Any` can open the route, so each has to be enough on its own. These call `c.Next()` too:
 
-- A middleware that its `Next` option skips. With `Next: isPublic` in the config of `apiKey`, `combine.Any(apiKey, userToken)` asks for no credentials at all where `isPublic` returns `true`.
-- A middleware that refuses nothing, such as `requestid`, or only some requests, such as `csrf`, which lets every `GET` through.
-- An `ErrorHandler` that goes on without credentials.
+- Middleware that its `Next` option skips. With `Next: isPublic` in the config of `apiKey`, `combine.Any(apiKey, userToken)` asks for no credentials at all when `isPublic` returns `true`.
+- Middleware that never refuses a request, such as `requestid`, or refuses only some, such as `csrf`, which lets every `GET` through.
+- An `ErrorHandler` that continues without credentials.
 
 :::
 
-A `SuccessHandler` of your own has to call `c.Next()`, or the request counts as refused. [Cache](./cache.md) and [Idempotency](./idempotency.md) do not call it when they answer from their storage, so both belong behind the group.
+If you set a `SuccessHandler`, it has to call `c.Next()`, or the request counts as refused. [Cache](./cache.md) and [Idempotency](./idempotency.md) do not call it when they answer from their storage, so register both behind the group.
 
-### When no handler lets it through
+### When every handler refuses
 
-`Any` sends the answer of the last handler, so the order decides what the client is told. The example with the office network answers `401`, which makes a browser ask for the password. With the two handlers swapped, it would answer `403`.
+`Any` sends the answer of the last handler, so the order of the handlers decides what the client sees. The office network example answers `401`, which makes a browser ask for the password. With the two handlers swapped, it would answer `403`.
 
-- The answer carries the `WWW-Authenticate` challenges of all the handlers, since each of them names credentials that would do ([RFC 9110, Section 11.6.1](https://www.rfc-editor.org/rfc/rfc9110#section-11.6.1)). The same goes for `Proxy-Authenticate`.
-- A handler that broke is not a refusal. If one answered with a `5xx` status, or returned an error that is not a `*fiber.Error`, its answer is sent instead, so an outage of your user database does not look like a wrong password. The body of that answer is left out when it is a stream of unknown length, or of more than 64 KiB.
+- The answer carries the `WWW-Authenticate` challenges of all the handlers, since each one names credentials that would work ([RFC 9110, Section 11.6.1](https://www.rfc-editor.org/rfc/rfc9110#section-11.6.1)). The same goes for `Proxy-Authenticate`.
+- If a handler breaks, meaning it answers with a `5xx` status or returns an error that is not a `*fiber.Error`, its answer is sent instead, so an outage of your user database does not look like a wrong password. That answer goes out without a body if the body is a stream of unknown length or of more than 64 KiB.
 
-### What a refusal leaves behind
+### What is undone after a refusal
 
-Before `Any` runs the next handler, it undoes what the one that refused the request changed: the response, the `Locals`, the context set with `c.SetContext()`, and the settings of `c.ViewBind()`, `c.Redirect()` and `c.Bind()`. The handlers behind the group therefore find no claims of a JWT that `isAdmin` turned down.
+When a handler refuses the request, `Any` undoes its changes to the response, the `Locals`, the context set with `c.SetContext()`, and the settings of `c.ViewBind()`, `c.Redirect()` and `c.Bind()` before the next one runs. If `isAdmin` turns down a JWT, for example, the handlers behind the group do not find its claims.
 
 Some changes stay:
 
-- Those to the request itself. A handler that sets a request header an upstream server trusts, such as the name of the user, therefore belongs behind the group.
-- Those inside a value that was stored before the group, such as the data of a session.
-- What a [custom context](../api/app.md#newwithcustomctx) keeps in fields of its own, or stores in a `Locals` method of its own. If a handler that refused the request set the user there, the next one finds that user. Keep what your handlers learn about the client in Fiber's `Locals` instead.
+- Changes to the request itself. If a handler sets a request header that an upstream server trusts, such as the name of the user, register it behind the group.
+- Changes inside a value that was stored before the group, such as the data of a session.
+- What a [custom context](../api/app.md#newwithcustomctx) keeps in its own fields, or stores with its own `Locals` method. If a handler sets the user there and then refuses the request, the next handler still finds that user. Keep what your handlers learn about the client in Fiber's `Locals` instead.
 
-A body stream that was set in front of the group cannot be put back, so a refusal leaves the response without a body.
+A body stream that was set in front of the group cannot be put back, so after a refusal the response has no body.
 
-Register middleware that several handlers need, such as [Session](./session.md), in front of the group, or inside `All` with the handler that needs it. An `All` with Session belongs behind the API key in an `Any` group: Session stores a new session for a client without one, even when the login check behind it refuses the request.
+Register middleware that several handlers need, such as [Session](./session.md), in front of the group, or put it in an `All` with the handler that needs it. In an `Any` group, list the API key before an `All` that contains Session: Session stores a new session for a client without one, even when the login check behind it refuses the request.
 
 ### When a group ends early
 
-Once a handler lets the request through, no other is tried, even if a handler behind the group returns an error. Nor is one tried after a handler that ran into the deadline of [`timeout.New`](./timeout.md), closed or took over the connection, or called `c.RestartRouting()`.
+Once a handler lets the request through, `Any` does not try the others, even if a handler behind the group returns an error. It also stops after a handler that ran into the deadline of [`timeout.New`](./timeout.md), closed or took over the connection, or called `c.RestartRouting()`.
 
-A handler can still be running after its deadline. The client already has its answer then, so the group lets nothing more through: `c.Next()` returns `fiber.ErrServiceUnavailable`. It makes no difference whether the deadline passed in the group, in front of it, behind it, or on another route that a handler had the request routed to. Once the group has returned, `c.RestartRouting()` returns the same error: an error page would not reach the client anymore.
+A handler can keep running after its deadline. By then the client has its answer, so the group lets nothing more through and `c.Next()` returns `fiber.ErrServiceUnavailable`. It does not matter whether the deadline passed in the group, in front of it, behind it, or on another route that a handler sent the request to. Once the group has returned, `c.RestartRouting()` returns the same error, since an error page would no longer reach the client.
 
-[`c.Abandon()`](../api/ctx.md#abandon) has the same effect once the request got to the group. A handler of your own that answers a request while another goroutine goes on with it has to call that, as `timeout.New` does.
+[`c.Abandon()`](../api/ctx.md#abandon) has the same effect once the request has reached the group. If your own handler answers a request while another goroutine keeps working on it, the handler has to call `c.Abandon()`, as `timeout.New` does.
 
 ### Calling `c.Next()` twice
 
-When a handler in `All` calls `c.Next()` again, the handlers after it in the group run again. A handler in front of the group is different: its second call goes past the group, as it goes past any other middleware, whether or not the group refused the request. So a handler that tries again belongs inside `All`, in front of the checks.
+When a handler in `All` calls `c.Next()` again, the handlers after it in the group run again. A handler in front of the group is different: its second call skips the group, as it would skip any other middleware, even if the group refused the request. Put a handler that tries again inside `All`, in front of the checks.
 
-### Contexts of your own
+### Custom and wrapped contexts
 
-- When a [custom context](../api/app.md#newwithcustomctx) has a `Next` of its own, that has to call the `Next` of the context it embeds. The group does not notice the call otherwise.
-- A handler can wrap the context in a type of its own and run a group on that. The `Next` of the wrapper is then what comes after the group. The handlers in the group can call the methods of the wrapper, but a type assertion to it fails.
+- If your [custom context](../api/app.md#newwithcustomctx) has its own `Next`, that method has to call the `Next` of the context it embeds. Otherwise the group does not notice the call.
+- A handler can wrap the context in its own type and run a group on the wrapper. The `Next` of the wrapper is then what comes after the group. The handlers in the group can call the methods of the wrapper, but a type assertion to it fails.
 
 ## API documentation
 
-The [OpenAPI](./openapi.md#recognized-middleware) middleware documents the authentication in a group: one security requirement for each way through it.
+The [OpenAPI](./openapi.md#recognized-middleware) middleware documents the authentication in a group, with one security requirement for each way through it.
