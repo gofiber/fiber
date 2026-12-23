@@ -2421,6 +2421,7 @@ func Test_Client_HostHeader(t *testing.T) {
 		app.Get("/", func(c fiber.Ctx) error { return c.SendString(c.Host()) })
 		app.Get("/relative", func(c fiber.Ctx) error { return c.Redirect().To("/") })
 		app.Get("/absolute", func(c fiber.Ctx) error { return c.Redirect().To("http://other.example/") })
+		app.Get("/default-port", func(c fiber.Ctx) error { return c.Redirect().To("http://example.com:80/") })
 	})
 	t.Cleanup(server.stop)
 
@@ -2432,6 +2433,7 @@ func Test_Client_HostHeader(t *testing.T) {
 		{name: "client header", client: "api.example.com", want: "api.example.com"},
 		{name: "request over client", client: "client.example", request: "req.example", want: "req.example"},
 		{name: "kept on a relative redirect", request: "api.example.com", path: "relative", want: "api.example.com"},
+		{name: "kept on a redirect to the default port", request: "api.example.com", path: "default-port", want: "api.example.com"},
 		{name: "dropped on a redirect to another host", request: "api.example.com", path: "absolute", want: "other.example"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -158,7 +158,13 @@ cc.AddFinalRequestHook(func(_ *client.Client, req *client.Request) error {
         return errors.New("cannot sign a streamed body")
     }
 
-    signature := sign(raw.URI().RequestURI(), raw.URI().Host(), raw.Body())
+    // The host that is sent: a custom Host header, or else the host of the URL.
+    host := raw.URI().Host()
+    if raw.UseHostHeader && len(raw.Header.Host()) > 0 {
+        host = raw.Header.Host()
+    }
+
+    signature := sign(raw.URI().RequestURI(), host, raw.Body())
     raw.Header.Set("X-Signature", signature)
     return nil
 })
@@ -166,9 +172,11 @@ cc.AddFinalRequestHook(func(_ *client.Client, req *client.Request) error {
 
 :::caution
 fasthttp writes the request line, `Host` and `Content-Length` when it sends the
-request, which is after this hook. Take the target and the host from
-`RawRequest.URI()`: `Header.Header()` still carries the absolute URL without its
-query string, and `Header.Host()` is empty.
+request, which is after this hook. Take the target from `RawRequest.URI()`:
+`Header.Header()` still carries the absolute URL without its query string. Take
+the host from `RawRequest.Header.Host()` when `RawRequest.UseHostHeader` is set
+and that value is not empty, as with a custom `Host` header, and from
+`RawRequest.URI().Host()` otherwise.
 
 The hook runs once per call, not once per attempt: retries resend the request it
 signed, and a redirect is followed below it, carrying a signature bound to the

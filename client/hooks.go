@@ -467,12 +467,13 @@ func parserRequestHeader(c *Client, req *Request) error {
 	}
 
 	// fasthttp writes the URL's host over a Host header unless UseHostHeader is set. RawRequest
-	// outlives a send, so clear the flag once the header that set it is gone.
+	// outlives a send: dropSentHeaders clears the flag before the next one. Without a configured
+	// Host header, leave the flag alone, as a user hook may have set it.
 	hostHeader := len(c.header.Host()) > 0 || len(req.header.Host()) > 0
-	if hostHeader || req.hostHeaderSent {
-		req.RawRequest.UseHostHeader = hostHeader
+	if hostHeader {
+		req.RawRequest.UseHostHeader = true
+		req.hostHeaderSent = true
 	}
-	req.hostHeaderSent = hostHeader
 
 	// Track generated headers so they can be cleared before the next send.
 	var contentType string

@@ -421,8 +421,9 @@ func (r *Request) ResetPathParams() *Request {
 	return r
 }
 
-// dropSentHeaders removes headers copied from the client or generated for the previous body.
-// Run before user hooks so they can set those headers for the current send.
+// dropSentHeaders removes headers copied from the client or generated for the previous body, and
+// clears the UseHostHeader that a configured Host header set. Run before user hooks so they can
+// set those for the current send.
 func (r *Request) dropSentHeaders() {
 	header := &r.RawRequest.Header
 	for _, key := range r.clientHeaderKeys {
@@ -435,6 +436,10 @@ func (r *Request) dropSentHeaders() {
 		header.Del(headerAccept)
 	}
 	r.generatedContentType = ""
+	if r.hostHeaderSent {
+		r.RawRequest.UseHostHeader = false
+		r.hostHeaderSent = false
+	}
 }
 
 // SetJSON sets the request body to a JSON-encoded value.

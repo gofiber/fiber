@@ -2,6 +2,7 @@ package client
 
 import (
 	"bytes"
+	"context"
 	"encoding/xml"
 	"fmt"
 	"io"
@@ -607,6 +608,38 @@ func Test_Parser_Request_Header(t *testing.T) {
 
 		require.NoError(t, parserRequestHeader(New(), req))
 		require.True(t, req.RawRequest.UseHostHeader)
+	})
+
+	t.Run("a resend keeps a UseHostHeader that a request hook set", func(t *testing.T) {
+		t.Parallel()
+		hook := false
+		client := New().AddRequestHook(func(_ *Client, r *Request) error {
+			if hook {
+				r.RawRequest.UseHostHeader = true
+				r.RawRequest.Header.SetHost("hook.example")
+			}
+			return nil
+		})
+		req := clientTestBRequest(t).SetURL("http://example.com/").SetClient(client)
+		c := core{client: client, req: req, ctx: context.Background()}
+
+		client.SetHeader(fiber.HeaderHost, "internal.example")
+		require.NoError(t, c.preHooks())
+		require.True(t, req.RawRequest.UseHostHeader)
+
+		// The configured Host is gone and no hook sets one: the URL's host is sent again.
+		client.header.Del(fiber.HeaderHost)
+		require.NoError(t, c.preHooks())
+		require.False(t, req.RawRequest.UseHostHeader)
+
+		// Send with a configured Host once more, so that the hook takes over from it.
+		client.SetHeader(fiber.HeaderHost, "internal.example")
+		require.NoError(t, c.preHooks())
+		client.header.Del(fiber.HeaderHost)
+		hook = true
+		require.NoError(t, c.preHooks())
+		require.True(t, req.RawRequest.UseHostHeader)
+		require.Equal(t, "hook.example", string(req.RawRequest.Header.Host()))
 	})
 
 	t.Run("a reset request forgets the headers of its last client", func(t *testing.T) {
