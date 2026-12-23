@@ -43,10 +43,8 @@ var (
 	requestTransformerType  = reflect.TypeFor[RequestTransformer]()
 	responseTransformerType = reflect.TypeFor[ResponseTransformer]()
 	xmlUnmarshalerType      = reflect.TypeFor[xml.Unmarshaler]()
-	cborUnmarshalerType     = reflect.TypeFor[interface{ UnmarshalCBOR([]byte) error }]()
 	msgpackUnmarshalerType  = reflect.TypeFor[interface{ UnmarshalMsgpack([]byte) error }]()
 	msgpUnmarshalerType     = reflect.TypeFor[interface{ UnmarshalMsg([]byte) ([]byte, error) }]()
-	binaryUnmarshalerType   = reflect.TypeFor[interface{ UnmarshalBinary([]byte) error }]()
 )
 
 // TypedOption configures [Typed].
@@ -1328,18 +1326,11 @@ func decodesItself(t reflect.Type) bool {
 
 // decodesFormat reports whether t implements its own decoder for the request's decoded body mediaType.
 func decodesFormat(t reflect.Type, mediaType string) bool {
-	if t == timeType {
-		return true
-	}
 	switch mediaType {
-	case fiber.MIMEApplicationJSON:
-		return implementsMarshaler(t, jsonUnmarshalerType) || implementsMarshaler(t, textUnmarshalerType)
 	case fiber.MIMEApplicationXML, fiber.MIMETextXML:
 		return implementsMarshaler(t, xmlUnmarshalerType) || implementsMarshaler(t, textUnmarshalerType)
-	case fiber.MIMEApplicationCBOR:
-		return implementsMarshaler(t, cborUnmarshalerType) || implementsMarshaler(t, binaryUnmarshalerType) || implementsMarshaler(t, textUnmarshalerType)
 	case fiber.MIMEApplicationMsgPack:
-		return implementsMarshaler(t, msgpackUnmarshalerType) || implementsMarshaler(t, msgpUnmarshalerType) || implementsMarshaler(t, binaryUnmarshalerType) || implementsMarshaler(t, textUnmarshalerType)
+		return implementsMarshaler(t, msgpackUnmarshalerType) || implementsMarshaler(t, msgpUnmarshalerType)
 	case fiber.MIMEApplicationForm, fiber.MIMEMultipartForm:
 		return implementsMarshaler(t, textUnmarshalerType)
 	default:
@@ -1498,7 +1489,7 @@ func (b *bodyTypes) rebuildStruct(t reflect.Type) (reflect.Type, bool) {
 // as the outer struct's own without a name in its json tag, and as a nested object under one. A pointer to an
 // unexported struct is not, since the decoder cannot allocate one.
 func promotedEmbed(field *reflect.StructField) bool {
-	return !field.IsExported() && field.Anonymous && field.Type.Kind() == reflect.Struct && field.Tag.Get(tagJSON) != "-"
+	return !field.IsExported() && field.Anonymous && field.Type.Kind() == reflect.Struct && !isHiddenBodyField(field)
 }
 
 // isParamOnlyField reports whether a struct field is bound only from a parameter, never from the body.
@@ -1617,10 +1608,15 @@ func (h hiddenJSONTypes) reach(t reflect.Type) bool {
 }
 
 func (h hiddenJSONTypes) clearIn(v reflect.Value, mediaType string) {
-	if len(h.reaches) == 0 || mediaType == fiber.MIMEApplicationJSON {
+	if len(h.reaches) == 0 || mediaType == fiber.MIMEApplicationJSON || mediaType == fiber.MIMEApplicationCBOR {
+		return // these decoders follow the json tag
+	}
+	visited := map[uintptr]bool{}
+	if mediaType == fiber.MIMEApplicationForm || mediaType == fiber.MIMEMultipartForm {
+		h.clearFields(v, mediaType, visited) // the binder calls UnmarshalText on fields only, not on the body itself
 		return
 	}
-	h.clearValue(v, mediaType, map[uintptr]bool{})
+	h.clearValue(v, mediaType, visited)
 }
 
 func (h hiddenJSONTypes) clearValue(v reflect.Value, mediaType string, visited map[uintptr]bool) {
@@ -1648,19 +1644,23 @@ func (h hiddenJSONTypes) clearValue(v reflect.Value, mediaType string, visited m
 			v.SetMapIndex(iter.Key(), elem)
 		}
 	case reflect.Struct:
-		plan := h.plans[t]
-		for _, i := range plan.hiddenFields {
-			if fv := v.Field(i); fv.CanSet() {
-				fv.SetZero()
-			}
-		}
-		for _, i := range plan.hiddenEmbeds {
-			zeroExportedFields(v.Field(i))
-		}
-		for _, i := range plan.walkFields {
-			h.clearValue(v.Field(i), mediaType, visited)
-		}
+		h.clearFields(v, mediaType, visited)
 	default:
+	}
+}
+
+func (h hiddenJSONTypes) clearFields(v reflect.Value, mediaType string, visited map[uintptr]bool) {
+	plan := h.plans[v.Type()]
+	for _, i := range plan.hiddenFields {
+		if fv := v.Field(i); fv.CanSet() {
+			fv.SetZero()
+		}
+	}
+	for _, i := range plan.hiddenEmbeds {
+		zeroExportedFields(v.Field(i))
+	}
+	for _, i := range plan.walkFields {
+		h.clearValue(v.Field(i), mediaType, visited)
 	}
 }
 

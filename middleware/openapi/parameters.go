@@ -441,7 +441,7 @@ func locationOnlyIn(t reflect.Type, tagKey string, reg *schemaRegistry, seen map
 		if !field.IsExported() && (!field.Anonymous || elem.Kind() != reflect.Struct) {
 			continue
 		}
-		if !isBodyField(&field) || (!taggedForBody(&field, tagKey) && taggedForAnotherLocation(&field, tagKey)) {
+		if !taggedForBody(&field, tagKey) && taggedForAnotherLocation(&field, tagKey) {
 			return true
 		}
 		// The schemas of forms and MessagePack leave these fields out of a response too.

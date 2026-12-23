@@ -10,6 +10,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -1613,10 +1614,42 @@ type nestedPointRequest struct {
 	Point pointWithHiddenCache `json:"point" form:"point"`
 }
 
+type taggedHiddenMeta struct {
+	Label   string `form:"label" xml:"Label"`
+	IsAdmin bool   `json:"-"`
+}
+
+type taggedHiddenEmbed struct {
+	Name             string `form:"name" xml:"Name"`
+	taggedHiddenMeta `json:"-" form:"meta" xml:"Meta"`
+}
+
+type taggedHiddenEmbedRequest struct {
+	Account taggedHiddenEmbed `form:"account" xml:"Account"`
+}
+
+type rootTextRequest struct {
+	Account nestedHiddenAccount `form:"account"`
+}
+
+func (*rootTextRequest) UnmarshalJSON([]byte) error { return nil }
+func (*rootTextRequest) UnmarshalText([]byte) error { return nil }
+
+type binaryHidden struct {
+	Name    string `msgpack:"name"`
+	IsAdmin bool   `json:"-"`
+}
+
+func (*binaryHidden) UnmarshalBinary([]byte) error { return nil }
+
+type binaryHiddenRequest struct {
+	Account binaryHidden `msgpack:"account"`
+}
+
 func Test_OpenAPI_NestedJSONDashFieldNotSetByBody(t *testing.T) {
 	t.Parallel()
 	sealedEmbed{}.sealed()
-	app := fiber.New()
+	app := fiber.New(fiber.Config{MsgPackEncoder: msgpack.Marshal, MsgPackDecoder: msgpack.Unmarshal})
 	Typed(app, fiber.MethodPost, "/account", func(_ fiber.Ctx, req *nestedHiddenRequest) (*userResponse, error) {
 		return &userResponse{
 			Echo: fmt.Sprintf("%s|%s|%t|%t", req.Account.Name, req.Account.Alias, req.IsAdmin, req.Account.IsAdmin),
@@ -1649,6 +1682,15 @@ func Test_OpenAPI_NestedJSONDashFieldNotSetByBody(t *testing.T) {
 	Typed(app, fiber.MethodPost, "/custom-xml", func(_ fiber.Ctx, req *nestedCustomXMLRequest) (*userResponse, error) {
 		return &userResponse{Echo: fmt.Sprintf("%s|%t", req.Account.Name, req.Account.IsAdmin)}, nil
 	})
+	Typed(app, fiber.MethodPost, "/tagged-embed", func(_ fiber.Ctx, req *taggedHiddenEmbedRequest) (*userResponse, error) {
+		return &userResponse{Echo: fmt.Sprintf("%s|%s|%t", req.Account.Name, req.Account.Label, req.Account.IsAdmin)}, nil
+	})
+	Typed(app, fiber.MethodPost, "/root-text", func(_ fiber.Ctx, req *rootTextRequest) (*userResponse, error) {
+		return &userResponse{Echo: fmt.Sprintf("%s|%t", req.Account.Name, req.Account.IsAdmin)}, nil
+	})
+	Typed(app, fiber.MethodPost, "/binary", func(_ fiber.Ctx, req *binaryHiddenRequest) (*userResponse, error) {
+		return &userResponse{Echo: fmt.Sprintf("%s|%t", req.Account.Name, req.Account.IsAdmin)}, nil
+	})
 	Typed(app, fiber.MethodPost, "/xml-schema", func(_ fiber.Ctx, _ *xmlHiddenSchemaRequest) (*Empty, error) {
 		return &Empty{}, nil
 	})
@@ -1675,6 +1717,10 @@ func Test_OpenAPI_NestedJSONDashFieldNotSetByBody(t *testing.T) {
 		{"custom-json-preserves-derived", "/custom-json", fiber.MIMEApplicationJSON, `{"shape":{"kind":"circle","r":2.5}}`, `{"echo":"circle|2.5"}`},
 		{"custom-json-xml-clears-hidden", "/custom-json", fiber.MIMEApplicationXML, `<nestedCustomJSONRequest><Shape><Kind>circle</Kind><Radius>9.5</Radius></Shape></nestedCustomJSONRequest>`, `{"echo":"circle|0.0"}`},
 		{"root-unmarshaler-xml-clears-hidden", "/root-custom-json", fiber.MIMEApplicationXML, `<rootCustomJSONRequest><Account><Name>alice</Name><IsAdmin>true</IsAdmin></Account></rootCustomJSONRequest>`, `{"echo":"alice|false"}`},
+		{"tagged-embed-form", "/tagged-embed", fiber.MIMEApplicationForm, "account.name=alice&account.meta.label=l&account.meta.IsAdmin=true", `{"echo":"alice|l|false"}`},
+		{"tagged-embed-xml", "/tagged-embed", fiber.MIMEApplicationXML, `<taggedHiddenEmbedRequest><Account><Name>alice</Name><IsAdmin>true</IsAdmin></Account></taggedHiddenEmbedRequest>`, `{"echo":"alice||false"}`},
+		{"root-text-form", "/root-text", fiber.MIMEApplicationForm, "account.name=alice&account.IsAdmin=true", `{"echo":"alice|false"}`},
+		{"binary-msgpack", "/binary", fiber.MIMEApplicationMsgPack, "\x81\xa7account\x82\xa4name\xa5alice\xa7IsAdmin\xc3", `{"echo":"alice|false"}`},
 		{"custom-xml", "/custom-xml", fiber.MIMEApplicationXML, `<nestedCustomXMLRequest><Account><Legacy>alice</Legacy></Account></nestedCustomXMLRequest>`, `{"echo":"alice|false"}`},
 	}
 	for _, tc := range cases {
@@ -1693,7 +1739,7 @@ func Test_OpenAPI_NestedJSONDashFieldNotSetByBody(t *testing.T) {
 
 	// Form and XML request schemas omit nested json:"-" fields without a tag for that format.
 	schemas := modelSchemas(t, modelSpec(t, app))
-	for _, suffix := range []string{"_xml_request", "_form_request"} {
+	for _, suffix := range []string{"_xml_typed", "_form_typed"} {
 		props := requireMap(t, requireMap(t, schemas["xmlHiddenLeaf"+suffix])["properties"])
 		require.NotContains(t, props, "IsAdmin", suffix)
 	}
@@ -1723,11 +1769,25 @@ func Test_OpenAPI_NestedJSONDashFieldNotSetByBody(t *testing.T) {
 	require.Equal(t, "b", val.ByKey["k"].Name)
 	require.Empty(t, val.Secret)
 
-	require.True(t, decodesFormat(timeType, fiber.MIMEApplicationXML))
-	require.True(t, decodesFormat(reflect.TypeFor[customJSONShape](), fiber.MIMEApplicationJSON))
-	require.False(t, decodesFormat(reflect.TypeFor[customJSONShape](), fiber.MIMEApplicationCBOR))
 	require.False(t, decodesFormat(reflect.TypeFor[customJSONShape](), fiber.MIMEApplicationMsgPack))
 	require.False(t, decodesFormat(reflect.TypeFor[customJSONShape](), "application/octet-stream"))
+}
+
+type plainHiddenForm struct {
+	File  *multipart.FileHeader `json:"-"`
+	Title string                `json:"title" form:"title"`
+	Note  string                `json:"-"`
+}
+
+// Only Typed clears json:"-" fields. The binder fills them on any other route, so its document lists them.
+func Test_OpenAPI_JSONDashFieldDocumentedOnPlainRoute(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	Doc(app.Post("/plain", listUsers)).Accepts(plainHiddenForm{}, fiber.MIMEMultipartForm)
+	Typed(app, fiber.MethodPost, "/typed", func(fiber.Ctx, *formHiddenSchemaRequest) (*Empty, error) { return &Empty{}, nil })
+	props := requireMap(t, requireMap(t, modelSchemas(t, modelSpec(t, app))["plainHiddenForm_form"])["properties"])
+	require.Contains(t, props, "File")
+	require.Contains(t, props, "Note")
 }
 
 // pathAndBody declares ID for the path, for every body and for the other parameter locations.
