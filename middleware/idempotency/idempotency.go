@@ -174,7 +174,7 @@ func New(config ...Config) fiber.Handler {
 			return false, fmt.Errorf("failed to read response: %w", err)
 		} else if val != nil {
 			var res response
-			if _, err := res.UnmarshalMsg(val); err != nil {
+			if err := res.decode(val); err != nil {
 				return false, fmt.Errorf("failed to unmarshal response: %w", err)
 			}
 			// A response an earlier version stored names no method, host or path, and is replayed as it was then.
@@ -405,12 +405,9 @@ func New(config ...Config) fiber.Handler {
 				headers[name] = append(headers[name], string(v))
 			}
 			// Earlier middleware sets the lines the handler replaced again on a replay, which drops them by the
-			// name of the header, so all the lines it was sent with are stored, the unchanged ones too. An entry
-			// past the limits of the decoder would fail every retry: a response with more lines, or more replaced
-			// headers, keeps its new and changed lines alone, and a replay adds them to those of earlier middleware.
-			replaced := replacedHeaders(upstream)
-			if len(replaced) > 0 && max(len(replaced), c.Response().Header.Len()) <= maxStoredHeaders {
-				res.Replaced = replaced
+			// name of the header, so all the lines it was sent with are stored, the unchanged ones too.
+			res.Replaced = replacedHeaders(upstream)
+			if len(res.Replaced) > 0 {
 				for _, name := range res.Replaced {
 					delete(headers, name)
 				}

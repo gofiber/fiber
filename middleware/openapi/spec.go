@@ -28,7 +28,8 @@ const (
 	schemaKeyProperties = "properties"
 	locCookie           = "cookie"
 	locHeader           = "header"
-	ruleContains        = "contains" // the validate rule, and the schema keyword of that name
+	ruleContains        = "contains"  // the validate rule, and the schema keyword of that name
+	tagOmitEmpty        = "omitempty" // the json option, and the validate rule of that name
 	ruleMin             = "min"
 	schemaKeyMinimum    = "minimum"
 	schemaKeyThen       = "then"

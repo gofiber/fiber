@@ -3,6 +3,7 @@ package idempotency
 import (
 	"bytes"
 	"errors"
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -131,38 +132,41 @@ func Test_response_Decode_Truncated(t *testing.T) {
 	}
 }
 
-// Test_response_Decode_LimitExceeded covers the ErrLimitExceeded branches for
-// the outer headers map, the per-header value array and the replaced names.
-func Test_response_Decode_LimitExceeded(t *testing.T) {
-	t.Parallel()
-	// Outer headers map header exceeds maxStoredHeaders.
-	var bigMap []byte
-	bigMap = msgp.AppendMapHeader(bigMap, 1)
-	bigMap = msgp.AppendString(bigMap, "hs")
-	bigMap = msgp.AppendMapHeader(bigMap, maxStoredHeaders+1)
-
-	// Per-header value array header exceeds maxStoredHeaders.
-	var bigArr []byte
-	bigArr = msgp.AppendMapHeader(bigArr, 1)
-	bigArr = msgp.AppendString(bigArr, "hs")
-	bigArr = msgp.AppendMapHeader(bigArr, 1)
-	bigArr = msgp.AppendString(bigArr, "key")
-	bigArr = msgp.AppendArrayHeader(bigArr, maxStoredHeaders+1)
-
-	// Replaced headers array exceeds maxStoredHeaders.
-	var bigNames []byte
-	bigNames = msgp.AppendMapHeader(bigNames, 1)
-	bigNames = msgp.AppendString(bigNames, "rp")
-	bigNames = msgp.AppendArrayHeader(bigNames, maxStoredHeaders+1)
-
-	for name, raw := range map[string][]byte{"headers map": bigMap, "value array": bigArr, "replaced names": bigNames} {
+// Test_response_decode_FalseCounts pins that an entry cannot make the decoder allocate for elements it does not hold.
+// Sequential: testing.AllocsPerRun panics in a parallel test.
+func Test_response_decode_FalseCounts(t *testing.T) {
+	const claimed = 1 << 20
+	headers := func() []byte { return msgp.AppendString(msgp.AppendMapHeader(nil, 1), "hs") }
+	oneHeader := msgp.AppendString(msgp.AppendMapHeader(headers(), 1), "X-Tag")
+	for name, entry := range map[string][]byte{
+		"names":               msgp.AppendMapHeader(headers(), claimed),
+		"lines of one header": msgp.AppendArrayHeader(oneHeader, claimed),
+		"replaced names":      msgp.AppendArrayHeader(msgp.AppendString(msgp.AppendMapHeader(nil, 1), "rp"), claimed),
+	} {
 		var out response
-		_, err := out.UnmarshalMsg(raw)
-		require.ErrorIs(t, err, msgp.ErrLimitExceeded, name)
-
-		var dec response
-		require.ErrorIs(t, dec.DecodeMsg(msgp.NewReader(bytes.NewReader(raw))), msgp.ErrLimitExceeded, name)
+		var err error
+		require.Zero(t, testing.AllocsPerRun(10, func() { err = out.decode(entry) }), name)
+		require.ErrorIs(t, err, msgp.ErrShortBytes, name)
 	}
+}
+
+// Test_response_decode_WrappedCount pins that a header count of 1<<31 or more is refused on a 32-bit build too, where
+// msgp.Skip wraps twice that count around and takes the entry to end early, before the false count of "Y".
+func Test_response_decode_WrappedCount(t *testing.T) {
+	t.Parallel()
+	entry := msgp.AppendMapHeader(msgp.AppendString(msgp.AppendMapHeader(nil, 1), "hs"), 1<<31+1)
+	entry = msgp.AppendArrayHeader(msgp.AppendString(entry, "X"), 0)
+	entry = msgp.AppendArrayHeader(msgp.AppendString(entry, "Y"), math.MaxUint32)
+	require.Error(t, new(response).decode(entry))
+}
+
+func Test_response_decode_TrailingBytes(t *testing.T) {
+	t.Parallel()
+	v := populatedResponse()
+	entry, err := v.MarshalMsg(nil)
+	require.NoError(t, err)
+	require.NoError(t, new(response).decode(entry))
+	require.ErrorIs(t, new(response).decode(append(entry, 0)), errTrailingBytes)
 }
 
 // Test_response_EncodeMsg_WriterErrors drives the error-return branches of

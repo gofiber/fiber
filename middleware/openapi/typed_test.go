@@ -73,6 +73,15 @@ func Test_OpenAPI_TypedNegotiatesTheResponseMediaType(t *testing.T) {
 	}
 }
 
+func Test_OpenAPI_TypedRegistersAMixedCaseCustomMethodAsListed(t *testing.T) {
+	t.Parallel()
+	app := fiber.New(fiber.Config{RequestMethods: append(append([]string{}, fiber.DefaultMethods...), "Purge")})
+	Typed(app, "Purge", "/pet", func(_ fiber.Ctx, _ *Empty) (*negotiatedPet, error) {
+		return &negotiatedPet{Name: "rex", Age: 3}, nil
+	})
+	apptest.Expect(t, app, apptest.Req("Purge", "/pet"), fiber.StatusOK)
+}
+
 func Test_OpenAPI_TypedAnswersNotAcceptableBeforeTheHandlerRuns(t *testing.T) {
 	t.Parallel()
 	calls := 0

@@ -613,7 +613,7 @@ func parseJSONTag(field *reflect.StructField, key string) jsonTagInfo {
 		var opt string
 		opt, opts, _ = utils.CutByte(opts, ',')
 		switch opt {
-		case "omitempty", "omitzero":
+		case tagOmitEmpty, "omitzero":
 			info.omit = true
 		case "string":
 			info.asString = key == tagJSON
@@ -874,7 +874,7 @@ func (t validateTarget) dive() validateTarget {
 }
 
 func (t *validateTarget) apply(key, value string) {
-	if key == "omitempty" {
+	if key == tagOmitEmpty {
 		t.omitted = !t.pointer
 		return
 	}
@@ -1204,7 +1204,8 @@ func conditionalRules(field *reflect.StructField) []conditionalRule {
 	}
 	var rules []conditionalRule
 	for key, value := range validateRules(tag) {
-		if key == ruleDive || key == "keys" {
+		// The validator stops at omitempty for an empty value, the only one these rules refuse.
+		if key == ruleDive || key == "keys" || key == tagOmitEmpty {
 			break
 		}
 		switch key {

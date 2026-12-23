@@ -1194,6 +1194,7 @@ type conditionalEdgeModel struct {
 	F     string  `json:"f,omitempty" validate:"required_if=B x|eq=y"`
 	G     string  `json:"g,omitempty" validate:"required_if=B x0x2Cy"`
 	H     string  `json:"h,omitempty" validate:"required_if=B 'two words'"`
+	I     string  `json:"i,omitempty" validate:"omitempty,required_if=B x"`
 	Price float64 `json:"price"`
 }
 
@@ -1201,7 +1202,7 @@ func Test_OpenAPI_ConditionalRulesEdgeCases(t *testing.T) {
 	t.Parallel()
 	spec := rfSpec(t, func(app *fiber.App) { Doc(app.Post("/c", listUsers)).Accepts(conditionalEdgeModel{}) })
 	rules := requireSlice(t, requireMap(t, modelSchemas(t, spec)["conditionalEdgeModel"])["allOf"])
-	require.Len(t, rules, 5, "a rule missing its value, naming no field or with an alternative is left out")
+	require.Len(t, rules, 5, "a rule missing its value, naming no field, with an alternative or behind omitempty is left out")
 	filledString := func(name string) map[string]any {
 		return map[string]any{"required": []any{name}, "properties": map[string]any{name: map[string]any{"minLength": float64(1)}}}
 	}

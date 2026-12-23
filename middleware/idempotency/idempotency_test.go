@@ -156,9 +156,9 @@ func Test_New_ReplayDownstreamHeaders(t *testing.T) {
 	}
 }
 
-// Test_New_ReplayAtCodecLimits pins that a retry is answered however many header lines the response has. The decoder
-// alone enforces the limits, so an entry that holds every line of a replaced header has to stay within them.
-func Test_New_ReplayAtCodecLimits(t *testing.T) {
+// Test_New_ReplayManyReplacedHeaders pins the replay of replaced headers in a response with more than 1024 header lines
+// or replaced names, the limit the decoder once had.
+func Test_New_ReplayManyReplacedHeaders(t *testing.T) {
 	t.Parallel()
 	add := func(c fiber.Ctx, name, value string, n int) {
 		for range n {
@@ -200,33 +200,28 @@ func Test_New_ReplayAtCodecLimits(t *testing.T) {
 			},
 		},
 	} {
-		for _, n := range []int{maxStoredHeaders, maxStoredHeaders + 1} {
-			t.Run(fmt.Sprintf("%s/%d", tc.name, n), func(t *testing.T) {
-				t.Parallel()
-				calls := 0
-				app := fiber.New()
-				app.Use(func(c fiber.Ctx) error { tc.upstream(c, n); return c.Next() })
-				app.Use(New())
-				app.Post("/", func(c fiber.Ctx) error {
-					calls++
-					// Without a Content-Type, the lines set here are all the response has.
-					c.Response().Header.SetNoDefaultContentType(true)
-					tc.downstream(c, n)
-					return c.SendString("ok")
-				})
-				send := func() []string {
-					req := apptest.Req(http.MethodPost, "/", apptest.WithHeader(ConfigDefault.KeyHeader, validKey))
-					return apptest.ExpectBody(t, app, req, fiber.StatusOK, "ok").Header.Values(tc.header)
-				}
-				want := send()
-				if n > maxStoredHeaders {
-					// The new and changed lines alone are stored, so the line the handler replaced is back.
-					want = append([]string{"old"}, want...)
-				}
-				require.Equal(t, want, send())
-				require.Equal(t, 1, calls)
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			const n = 1025
+			calls := 0
+			app := fiber.New()
+			app.Use(func(c fiber.Ctx) error { tc.upstream(c, n); return c.Next() })
+			app.Use(New())
+			app.Post("/", func(c fiber.Ctx) error {
+				calls++
+				// Without a Content-Type, the lines set here are all the response has.
+				c.Response().Header.SetNoDefaultContentType(true)
+				tc.downstream(c, n)
+				return c.SendString("ok")
 			})
-		}
+			send := func() []string {
+				req := apptest.Req(http.MethodPost, "/", apptest.WithHeader(ConfigDefault.KeyHeader, validKey))
+				return apptest.ExpectBody(t, app, req, fiber.StatusOK, "ok").Header.Values(tc.header)
+			}
+			want := send()
+			require.Equal(t, want, send())
+			require.Equal(t, 1, calls)
+		})
 	}
 }
 
@@ -329,6 +324,42 @@ func Test_New_ReplayUpstreamAndHandlerCookies(t *testing.T) {
 		require.Equal(t, "created", cookies[1].Value)
 	}
 	require.Equal(t, 1, calls)
+}
+
+// Test_New_ReplayManyHeaders pins that a retry gets the stored response however many headers it has. The decoder took no
+// more than 1024 names, or lines of one header, so a response with more was stored and then failed every retry.
+func Test_New_ReplayManyHeaders(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		header func(i int) string
+		name   string
+	}{
+		{name: "names", header: func(i int) string { return "X-" + strconv.Itoa(i) }},
+		{name: "lines of one header", header: func(int) string { return "X-Tag" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			calls := 0
+			app := fiber.New()
+			app.Use(New())
+			app.Post("/", func(c fiber.Ctx) error {
+				calls++
+				for i := range 1025 {
+					c.Response().Header.Add(tc.header(i), strconv.Itoa(i))
+				}
+				return c.SendString("ok")
+			})
+			send := func() http.Header {
+				req := apptest.Req(fiber.MethodPost, "/", apptest.WithHeader(ConfigDefault.KeyHeader, validKey))
+				header := apptest.ExpectBody(t, app, req, fiber.StatusOK, "ok").Header
+				header.Del(fiber.HeaderDate)
+				return header
+			}
+			first := send()
+			require.Equal(t, first, send())
+			require.Equal(t, 1, calls)
+		})
+	}
 }
 
 func Benchmark_Idempotency_UpstreamHeaders(b *testing.B) {
