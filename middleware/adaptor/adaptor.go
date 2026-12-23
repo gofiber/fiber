@@ -880,7 +880,7 @@ func isFramingHeader(name string) bool {
 
 // HTTPMiddleware wraps net/http middleware to fiber middleware. The Fiber handlers behind it run after the middleware
 // has returned, so what it does around its call to next (a deferred recover, a replaced r.Body, a deadline) misses them,
-// and the context of its request has ended by then.
+// and the context of its request has ended by then, unless it flushed or hijacked the response and still runs.
 func HTTPMiddleware(mw func(http.Handler) http.Handler) fiber.Handler {
 	return func(c fiber.Ctx) error {
 		var (
