@@ -114,7 +114,7 @@ The values a rule captures come from the request path, so a `$N` may stand in
 the path, the query or the fragment of a target, but never in its authority. A
 value keeps the percent-escapes of the request path:
 `{From: "/old/*", To: "/new/$1"}` redirects `/old/a%3Fb` to `/new/a%3Fb`.
-In the query of a target a capture's `&`, `=` and `+` are escaped, so it stays
+In the query of a target a capture's `&`, `=`, `+` and `;` are escaped, so it stays
 one value there: `{From: "/old/*", To: "/find?q=$1"}` redirects `/old/c++` to
 `/find?q=c%2B%2B` and `/old/a&b=c` to `/find?q=a%26b%3Dc`.
 

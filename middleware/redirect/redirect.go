@@ -332,9 +332,9 @@ func cutTokenQuery(target string) *tokenQuery {
 }
 
 // queryDelimiters escapes the bytes the escaping of a path segment keeps that
-// delimit in a query: "&" parts its parameters, "=" a name from its value, and
-// "+" stands for a space.
-var queryDelimiters = strings.NewReplacer("&", "%26", "+", "%2B", "=", "%3D")
+// delimit in a query: "&" parts its parameters, "=" a name from its value,
+// "+" stands for a space, and ";" is refused by Go's url.ParseQuery.
+var queryDelimiters = strings.NewReplacer("&", "%26", "+", "%2B", "=", "%3D", ";", "%3B")
 
 // replace is captures.Replace on the target, for the captures of a path that
 // UnescapePath decoded. They come escaped as the segments of a path, which

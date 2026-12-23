@@ -657,6 +657,7 @@ func Test_Redirect_UnescapePathSendsTheSameLocation(t *testing.T) {
 				{name: "semicolon in a query", target: "/find?q=$1", request: "/old/a%3Bb", want: "/find?q=a%3Bb"},
 				{name: "raw ampersand in a query", target: "/find?q=$1", request: "/old/a&admin=1", want: "/find?q=a%26admin%3D1"},
 				{name: "raw plus sign in a query", target: "/find?q=$1", request: "/old/c++", want: "/find?q=c%2B%2B"},
+				{name: "raw semicolon in a query", target: "/find?q=$1", request: "/old/a;b", want: "/find?q=a%3Bb"},
 			})
 		})
 	}
