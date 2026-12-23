@@ -277,6 +277,9 @@ func (b *specBuilder) addAnswered(responses map[string]response, doc *Operation,
 		resp, documented := responses[status]
 		declared, isDeclared := doc.Responses[status]
 		produces := doc.Produces // the media type of what the route declares, or was seen to answer, without one
+		if status >= "4" && b.cfg.errorsOfApp {
+			produces = "" // errors have the format of the app, not that of the route's success
+		}
 		if !documented {
 			configured, mediaType, ok := configuredResponse(facts, b.cfg, status)
 			switch {

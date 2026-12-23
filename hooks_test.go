@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"mime/multipart"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"reflect"
@@ -1487,6 +1488,25 @@ func Test_Hook_OnReadSkips(t *testing.T) {
 				apptest.WithHeader(HeaderCookie, FlashCookieName+"="+flash))
 			apptest.Expect(t, app, req, StatusSeeOther)
 			require.Equal(t, []string{"mine", "id"}, keys)
+		})
+	}
+}
+
+// Test_Hook_OnReadSkipsPathValues pins that the params Fiber hands every net/http handler as path values are no reads.
+func Test_Hook_OnReadSkipsPathValues(t *testing.T) {
+	t.Parallel()
+	for kind, newApp := range onReadApps() {
+		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
+			app := newApp()
+			var keys []string
+			app.Hooks().OnRead(func(_ Ctx, data ReadData) { keys = append(keys, data.Key) })
+			app.Get("/x/:id", func(c Ctx) error { c.Query("before"); err := c.Next(); c.Query("after"); return err }, func(w http.ResponseWriter, r *http.Request) {
+				_, err := w.Write([]byte(r.PathValue("id")))
+				assert.NoError(t, err)
+			})
+			apptest.ExpectBody(t, app, "/x/7", StatusOK, "7")
+			require.Equal(t, []string{"before", "after"}, keys)
 		})
 	}
 }

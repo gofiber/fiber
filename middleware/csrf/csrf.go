@@ -237,7 +237,7 @@ func New(config ...Config) fiber.Handler {
 
 		// Continue stack
 		return c.Next()
-	}, &handlerinfo.Info{Sources: handlerinfo.SourcesOf(cfg.Extractor)})
+	}, &handlerinfo.Info{Sources: handlerinfo.SourcesOf(cfg.Extractor), Cookie: cfg.CookieName})
 }
 
 func registerLogContextTags() {

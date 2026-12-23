@@ -25,6 +25,8 @@ type Info struct {
 	Header string
 	// ReplayHeader is the header that idempotency sets on a replayed response, or "" for none.
 	ReplayHeader string
+	// Cookie is the cookie that csrf keeps its token in.
+	Cookie string
 	// MediaType is the media type that healthcheck answers with, and the one that keyauth, basicauth, limiter and timeout
 	// refuse a request with themselves, or "" when a handler of the application refuses it.
 	MediaType string

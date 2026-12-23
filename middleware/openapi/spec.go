@@ -674,6 +674,7 @@ func (b *specBuilder) addHost(path, method, host string) {
 func (b *specBuilder) buildOperation(r *fiber.Route, facts *routeFacts, variant *pathVariant) operation {
 	cfg := b.cfg
 	doc := facts.doc
+	shared := cfg.PathItems[variant.Path].Parameters // what the config declares for the path wins over what is inferred
 
 	params := make([]parameter, 0, len(variant.ParamNames))
 	paramIndex := make(map[parameterKey]int, len(variant.ParamNames))
@@ -684,7 +685,7 @@ func (b *specBuilder) buildOperation(r *fiber.Route, facts *routeFacts, variant 
 			Required: true,
 			Schema:   pathParamSchema(variant.ParamConstraints[p]),
 		}
-		if variant.ParamConstraints[p] == "" {
+		if variant.ParamConstraints[p] == "" && !documents(shared, ParamInPath, p, false) {
 			if schema := b.readPathSchema(facts, p, rawParamName(variant, p)); schema != nil {
 				param.Schema = schema
 			}
@@ -693,9 +694,7 @@ func (b *specBuilder) buildOperation(r *fiber.Route, facts *routeFacts, variant 
 		paramIndex[parameterKey{param.In, param.Name}] = len(params) - 1
 	}
 	// What Config.Defaults supplies comes first, so a declared parameter of the same name and location replaces it. A
-	// parameter of the operation would also replace one that Config.PathItems declares for the path, so what is only
-	// inferred of it is left out.
-	shared := cfg.PathItems[variant.Path].Parameters
+	// parameter of the operation would also replace a shared one, so what is only inferred of it is left out.
 	inferred := slices.DeleteFunc(slices.Clone(facts.inferred), func(p RouteParameter) bool {
 		return documents(shared, effectiveLocation(p.In), p.Name, false)
 	})

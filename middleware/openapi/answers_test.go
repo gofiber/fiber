@@ -599,6 +599,21 @@ func Test_OpenAPI_LearnOverTheAppsErrorFormat(t *testing.T) {
 	}, chainResponses(t, modelOperation(t, mountedSpec(t, app), "/x", "get")))
 }
 
+// Test_OpenAPI_LearnErrorsBesideProduces pins that the media type a route declares for its success does not replace the
+// format of the app's errors once the route was seen to answer one.
+func Test_OpenAPI_LearnErrorsBesideProduces(t *testing.T) {
+	t.Parallel()
+	app := fiber.New(fiber.Config{ErrorHandler: ProblemErrorHandler})
+	Learn(app)
+	Doc(app.Get("/x", func(fiber.Ctx) error { return fiber.ErrNotFound })).
+		Produces(fiber.MIMEApplicationJSON).Response(fiber.StatusOK, "Found").Response(fiber.StatusNotFound, "Missing")
+	app.Use(New())
+	want := answeredWith("Missing", MIMEApplicationProblemJSON, componentRef("Problem"))
+	require.Equal(t, want, chainResponses(t, modelOperation(t, mountedSpec(t, app), "/x", "get"))["404"])
+	apptest.Expect(t, app, "/x", fiber.StatusNotFound)
+	require.Equal(t, want, chainResponses(t, modelOperation(t, mountedSpec(t, app), "/x", "get"))["404"])
+}
+
 // Test_OpenAPI_LearnForgetsTheLastRequest pins that what one request of a connection encoded says nothing of the next.
 func Test_OpenAPI_LearnForgetsTheLastRequest(t *testing.T) {
 	t.Parallel()

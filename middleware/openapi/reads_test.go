@@ -11,6 +11,7 @@ import (
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/extractors"
 	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/gofiber/fiber/v3/middleware/csrf"
 	"github.com/gofiber/fiber/v3/middleware/logger"
 	"github.com/gofiber/fiber/v3/middleware/paginate"
 	"github.com/gofiber/fiber/v3/middleware/requestid"
@@ -141,6 +142,10 @@ func Test_OpenAPI_LearnReads(t *testing.T) {
 			cfg:  Config{KeyAuthLookup: &APIKeyLookup{In: "header", Name: "X-Key"}},
 			read: func(c fiber.Ctx) { c.Get("X-Key"); c.Query("page") }, want: only("query:page", stringSchema),
 		},
+		{name: "the cookie that csrf reads for the handler", middleware: csrf.New(csrf.Config{CookieName: "token"}), read: func(c fiber.Ctx) {
+			_ = csrf.HandlerFromContext(c).DeleteToken(c) //nolint:errcheck // the request has no token
+			c.Cookies("theme")
+		}, want: only("cookie:theme", stringSchema)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -176,6 +181,21 @@ func Test_OpenAPI_LearnReads(t *testing.T) {
 			require.NotContains(t, op, "requestBody")
 		})
 	}
+}
+
+// Test_OpenAPI_LearnReadsLeavePathItems pins that the type a handler parses a path parameter into does not replace what
+// Config.PathItems declares for it.
+func Test_OpenAPI_LearnReadsLeavePathItems(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	Learn(app)
+	app.Get("/x/:id/:page", learnReading(func(c fiber.Ctx) { fiber.Params[int](c, "id"); fiber.Params[int](c, "page") }))
+	app.Use(New(Config{PathItems: map[string]PathItem{"/x/{id}/{page}": {Parameters: []RouteParameter{
+		{Name: "id", In: ParamInPath, Schema: map[string]any{"type": "string", "pattern": "^[0-9]+$"}},
+	}}}}))
+	apptest.Expect(t, app, "/x/7/1", fiber.StatusOK)
+	require.Equal(t, map[string]map[string]any{"path:id": stringSchema, "path:page": {"type": "integer"}},
+		paramSchemas(t, modelOperation(t, mountedSpec(t, app), "/x/{id}/{page}", "get")))
 }
 
 // Test_OpenAPI_LearnReadsStayOutOfGenerate pins that the document made without serving the app does not depend on the

@@ -620,6 +620,36 @@ func Test_OpenAPI_ProblemDetailsFromTheApp(t *testing.T) {
 	}
 }
 
+// Test_OpenAPI_ProblemDetailsOverConfigDefault pins that New without a Config documents errors as the app answers them
+// too, unless ConfigDefault has a schema for them.
+//
+// conventions:ignore parallel: it sets ConfigDefault, which every test that calls New() without a Config reads
+func Test_OpenAPI_ProblemDetailsOverConfigDefault(t *testing.T) {
+	saved := ConfigDefault
+	t.Cleanup(func() { ConfigDefault = saved })
+	for _, tc := range []struct {
+		name string
+		want string // the schema of a failed bind
+		set  Config
+	}{
+		{name: "nothing", want: "Problem"},
+		{name: "problem details", set: Config{ProblemDetails: true}, want: "Problem"},
+		{name: "a schema", set: Config{ErrorSchema: learnOther{}}, want: "learnOther"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ConfigDefault.ProblemDetails, ConfigDefault.ErrorSchema = tc.set.ProblemDetails, tc.set.ErrorSchema
+			app := fiber.New(fiber.Config{ErrorHandler: ProblemErrorHandler})
+			Typed(app, fiber.MethodPost, "/x", func(fiber.Ctx, *learnUser) (*learnUser, error) { return &learnUser{}, nil })
+			app.Use(New())
+			content := requireMap(t, rfResp(t, mountedSpec(t, app), "/x", "post", "400")["content"])
+			require.Len(t, content, 1)
+			for mediaType, entry := range content {
+				require.Equal(t, componentRef(tc.want), requireMap(t, entry)["schema"], mediaType)
+			}
+		})
+	}
+}
+
 // Test_OpenAPI_ProblemDetailsAndRefusals pins that what a middleware answers itself, as text, is not documented as the
 // problem details the app's error handler writes, unless the config says that every error is one.
 func Test_OpenAPI_ProblemDetailsAndRefusals(t *testing.T) {

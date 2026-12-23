@@ -429,7 +429,8 @@ func (cfg *Config) forApp(app *fiber.App) *Config {
 func configDefault(config ...Config) Config {
 	if len(config) < 1 {
 		cfg := ConfigDefault
-		cfg.errorsOfApp = (&Config{}).leavesErrors()
+		// Nothing below fills in what ProblemDetails stands for, so it is left to the app as well.
+		cfg.errorsOfApp = cfg.ErrorSchema == nil && cfg.ErrorProduces == defaultErrorProduces
 		return cfg
 	}
 

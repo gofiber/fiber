@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/handlerinfo"
 	"github.com/gofiber/utils/v2"
 )
 
@@ -279,6 +280,9 @@ func (b *specBuilder) readParameters(r *fiber.Route, facts *routeFacts, known []
 		}
 		if b.schemes.presents(credential{in: string(in), name: read.name}, b.requirementsOf(facts)) {
 			continue // the scheme documents it
+		}
+		if in == ParamInCookie && facts.anySetting(kindCSRF, func(info *handlerinfo.Info) bool { return info.Cookie == read.name }) {
+			continue // the csrf middleware reads its cookie for a handler that calls its DeleteToken
 		}
 		parameters = append(parameters, RouteParameter{Name: read.name, In: in, Schema: readSchema(read.typ)})
 	}
