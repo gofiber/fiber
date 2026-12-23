@@ -795,3 +795,12 @@ func Test_New_StartFailureTerminatesStartedServices(t *testing.T) {
 	require.True(t, first.mockService.terminated)
 	require.True(t, second.mockService.terminated)
 }
+
+func Test_New_StartFailureReportsTerminateError(t *testing.T) {
+	t.Parallel()
+	stuck := &mockService{name: "dep1", terminateError: errors.New(terminateErrorMessage)}
+	failing := &mockService{name: "dep2", startError: errors.New(startErrorMessage)}
+	require.PanicsWithError(t, "service dep2 start: "+startErrorMessage+"\nservice dep1 terminate: "+terminateErrorMessage, func() {
+		New(Config{Services: []Service{stuck, failing}})
+	})
+}
