@@ -1107,6 +1107,16 @@ func toStringImmutable(b []byte) string {
 	return string(b)
 }
 
+// routeMethod returns method as a route is registered under it: as given when
+// RequestMethods lists it, since method tokens are case-sensitive (RFC 9110
+// Section 9.1), and otherwise in upper case, so "get" still names GET.
+func (app *App) routeMethod(method string) string {
+	if app.methodInt(method) != -1 {
+		return method
+	}
+	return utilsstrings.ToUpper(method)
+}
+
 // HTTP methods and their unique INTs
 func (app *App) methodInt(s string) int {
 	// For better performance
