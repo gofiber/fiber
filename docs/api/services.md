@@ -87,6 +87,8 @@ Fiber calls a provider each time it needs a context, so build a context that car
 - A `Start` call returns an error. Fiber still tries the remaining services, then panics with all the collected errors, unless the error wraps `context.Canceled` or `context.DeadlineExceeded`: then startup stops at once and the panic carries only that error.
 - The startup context is canceled or reaches its deadline. Startup stops at once and the panic carries the context error.
 
+In the last two cases, the services that did start are terminated before `fiber.New` panics, in reverse start order and with the context returned by `ServicesShutdownContextProvider`, since no app is returned to shut them down. An error one of them returns from `Terminate` is joined to the panic.
+
 :::warning
 With `ListenConfig.EnablePrefork`, the master process and every child process run your `main` function, and with it `fiber.New`, so each process starts its own copy of every service.
 :::

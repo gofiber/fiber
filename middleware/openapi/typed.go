@@ -153,7 +153,10 @@ func WithResponseTransform[Res any](transform func(c fiber.Ctx, res *Res) error)
 //	openapi.Typed(app, fiber.MethodPost, "/users", createUser, openapi.WithStatus(fiber.StatusCreated)).
 //	    Summary("Create a user")
 func Typed[Req, Res any](router fiber.Router, method, path string, handler func(c fiber.Ctx, req *Req) (*Res, error), options ...TypedOption) *RouteDoc {
-	method = utilsstrings.ToUpper(method) // as the router registers it
+	// The router keeps a method that RequestMethods lists as written ("Purge"); the checks below compare
+	// with the uppercase names.
+	registered := method
+	method = utilsstrings.ToUpper(method)
 	cfg := typedConfig{}
 	for _, option := range options {
 		option(&cfg)
@@ -231,7 +234,7 @@ func Typed[Req, Res any](router fiber.Router, method, path string, handler func(
 	}
 
 	handlers := append(slices.Clone(cfg.middleware), wrapped)
-	doc := Doc(router.Add([]string{method}, path, handlers[0], handlers[1:]...))
+	doc := Doc(router.Add([]string{registered}, path, handlers[0], handlers[1:]...))
 	var consumes []string
 	if request.binding.strict {
 		// A strict route answers 415 to anything but JSON, whatever Config.DefaultConsumes says.

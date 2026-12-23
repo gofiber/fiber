@@ -20,7 +20,6 @@ import (
 	"github.com/gofiber/fiber/v3/internal/finish"
 	"github.com/gofiber/fiber/v3/internal/urlnorm"
 	"github.com/gofiber/utils/v2"
-	utilsstrings "github.com/gofiber/utils/v2/strings"
 	"github.com/gofiber/utils/v2/swar"
 	"github.com/valyala/bytebufferpool"
 	"github.com/valyala/fasthttp"
@@ -1290,7 +1289,7 @@ func (app *App) removalScope(methods []string) ([]string, []int) { //nolint:gocr
 
 	indexes := make([]int, 0, len(methods))
 	for _, method := range methods {
-		if m := app.methodInt(utilsstrings.ToUpper(method)); m != -1 {
+		if m := app.methodInt(app.routeMethod(method)); m != -1 {
 			indexes = append(indexes, m)
 		}
 	}
@@ -1473,7 +1472,7 @@ func (app *App) registerChain(methods []string, pathRaw string, group *Group, ho
 	merge := app.mergesInEveryStack(&Route{Path: pathRaw, use: use, mount: isMount, hosts: hosts}, stacks)
 
 	for _, method := range methods {
-		method = utilsstrings.ToUpper(method)
+		method = app.routeMethod(method)
 		if method != methodUse && app.methodInt(method) == -1 {
 			panic(fmt.Sprintf("add: invalid http method %s\n", method))
 		}
@@ -1538,7 +1537,7 @@ func (app *App) addRoute(method string, route *Route, merge bool) { //nolint:rev
 func (app *App) registrationStacks(methods []string) []int {
 	stacks := make([]int, 0, len(methods))
 	for _, method := range methods {
-		method = utilsstrings.ToUpper(method)
+		method = app.routeMethod(method)
 		if method == methodUse {
 			for m := range app.config.RequestMethods {
 				stacks = append(stacks, m)

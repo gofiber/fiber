@@ -940,6 +940,91 @@ func Benchmark_Redirect_FlashCookieCheck(b *testing.B) {
 	}
 }
 
+func Test_containsFlashCookie(t *testing.T) {
+	t.Parallel()
+	require.Equal(t, byte('_'), flashCookieNeedle[flashCookieAnchor])
+	require.Equal(t, byte('='), flashCookieNeedle[flashCookieAnchor+flashCookieAnchorGap])
+
+	needle := string(flashCookieNeedle)
+	fill := strings.Repeat("Accept: text/html\r\n", 15)
+	require.Greater(t, len(fill), minFlashCookieScan)
+	nearMiss := "csrf_token="
+	for name, raw := range map[string]string{
+		"empty":                  "",
+		"needle only":            needle,
+		"needle cut short":       fill + needle[:len(needle)-1],
+		"at the start":           needle + "x" + fill,
+		"at the end":             fill + needle,
+		"no candidate":           fill,
+		"anchor at the start":    needle[flashCookieAnchor:] + fill,
+		"near miss":              fill + nearMiss,
+		"near miss, then needle": fill + nearMiss + "x; " + needle,
+		"last miss, then needle": strings.Repeat(nearMiss, maxFlashCookieMisses) + needle,
+		"more misses than tried": strings.Repeat(nearMiss, 5*maxFlashCookieMisses),
+		"needle behind them":     strings.Repeat(nearMiss, 5*maxFlashCookieMisses) + needle,
+		"overlapping misses":     strings.Repeat("______======", 40) + needle,
+		"needle in the misses":   strings.Repeat(nearMiss, maxFlashCookieMisses-1) + needle + strings.Repeat(nearMiss, 9),
+	} {
+		for _, s := range []string{raw, fill + raw, raw + fill} {
+			require.Equal(t, strings.Contains(s, needle), containsFlashCookie([]byte(s)), "%s: %q", name, s)
+		}
+	}
+
+	for n := range 100 {
+		pad := fill + strings.Repeat("a", n)
+		require.True(t, containsFlashCookie([]byte(pad+needle)), "needle at %d", n)
+		require.True(t, containsFlashCookie([]byte(needle+pad)), "%d bytes behind the needle", n)
+		require.False(t, containsFlashCookie([]byte(pad+needle[1:])), "needle without its first byte at %d", n)
+	}
+}
+
+// Benchmark_containsFlashCookie compares the scan with bytes.Contains on the header blocks of common clients.
+func Benchmark_containsFlashCookie(b *testing.B) {
+	const (
+		api = "Host: api.example.com\r\n" +
+			"User-Agent: okhttp/4.12.0\r\n" +
+			"Accept: application/json\r\n" +
+			"Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9P\r\n" +
+			"Accept-Encoding: gzip\r\n\r\n"
+		browser = "Host: app.example.com\r\n" +
+			"Connection: keep-alive\r\n" +
+			"sec-ch-ua: \"Chromium\";v=\"142\", \"Not_A Brand\";v=\"99\"\r\n" +
+			"sec-ch-ua-mobile: ?0\r\n" +
+			"sec-ch-ua-platform: \"macOS\"\r\n" +
+			"Upgrade-Insecure-Requests: 1\r\n" +
+			"User-Agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36\r\n" +
+			"Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8\r\n" +
+			"Sec-Fetch-Site: same-origin\r\n" +
+			"Sec-Fetch-Mode: navigate\r\n" +
+			"Sec-Fetch-Dest: document\r\n" +
+			"Referer: https://app.example.com/dashboard\r\n" +
+			"Accept-Encoding: gzip, deflate, br, zstd\r\n" +
+			"Accept-Language: de-DE,de;q=0.9,en;q=0.8\r\n"
+		cookies = "Cookie: session_id=4f9c2b7e1a; csrf_token=9f86d081884c7d65; _ga=GA1.1.123456789.1700000000\r\n"
+	)
+
+	for _, bc := range []struct{ name, raw string }{
+		{"minimal", "Host: example.com\r\n\r\n"},
+		{"api", api},
+		{"browser", browser + "\r\n"},
+		{"browser-cookies", browser + cookies + "\r\n"},
+	} {
+		raw := []byte(bc.raw)
+		b.Run(bc.name+"/fiber", func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = containsFlashCookie(raw)
+			}
+		})
+		b.Run(bc.name+"/default", func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = bytes.Contains(raw, flashCookieNeedle)
+			}
+		})
+	}
+}
+
 var testredirectionMsgs = redirectionMsgs{
 	{key: "success", value: "1"},
 	{key: "message", value: "test"},
