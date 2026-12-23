@@ -1583,6 +1583,44 @@ func Benchmark_Bind_URI(b *testing.B) {
 	require.Equal(b, "awesome", res.Param4)
 }
 
+// Benchmark_Bind_All_OptionalURIParam binds a flat struct without tag options on /items/:id?, with the parameter
+// omitted and sent.
+func Benchmark_Bind_All_OptionalURIParam(b *testing.B) {
+	type flat struct {
+		Name   string `query:"name"`
+		Owner  string `query:"owner"`
+		Status string `query:"status"`
+		Sort   string `query:"sort"`
+		ID     int    `uri:"id" query:"id"`
+		Page   int    `query:"page"`
+		Limit  int    `query:"limit"`
+		Offset int    `query:"offset"`
+		Active bool   `query:"active"`
+	}
+
+	for _, bm := range []struct{ name, target string }{{name: "omitted", target: "/items"}, {name: "sent", target: "/items/7"}} {
+		b.Run(bm.name, func(b *testing.B) {
+			var err error
+			app := New()
+			app.Get("/items/:id?", func(c Ctx) error {
+				var in flat
+				err = c.Bind().All(&in)
+				return err
+			})
+			handler := app.Handler()
+			fctx := &fasthttp.RequestCtx{}
+			fctx.Request.Header.SetMethod(MethodGet)
+			fctx.Request.SetRequestURI(bm.target)
+			b.ReportAllocs()
+
+			for b.Loop() {
+				handler(fctx)
+			}
+			require.NoError(b, err)
+		})
+	}
+}
+
 func Benchmark_Bind_URI_Map(b *testing.B) {
 	var err error
 
@@ -2224,6 +2262,174 @@ func Test_Bind_All_OmittedURIParam_TagOptions(t *testing.T) {
 	apptest.Expect(t, app, "/required?id=5", StatusOK)
 	apptest.Expect(t, app, "/custom?id=5", StatusOK)
 	apptest.Expect(t, app, "/default?id=5", StatusOK)
+}
+
+// uriText is a struct that decodes itself from one text value, also from an empty one.
+type uriText struct{ Text string }
+
+func (u *uriText) UnmarshalText(text []byte) error {
+	u.Text = string(text)
+	return nil
+}
+
+// uriLevel decodes itself too, but is of a plain kind, for which the decoder counts an empty value as missing.
+type uriLevel int
+
+func (l *uriLevel) UnmarshalText(text []byte) error {
+	*l = uriLevel(len(text))
+	return nil
+}
+
+// Test_Bind_All_OmittedURIParam_Required pins that All accepts an omitted optional route parameter for a required
+// field exactly where URI does: where the decoder takes the empty value URI supplies as provided.
+func Test_Bind_All_OmittedURIParam_Required(t *testing.T) {
+	t.Parallel()
+	type pointer struct {
+		ID *int `uri:"id,required" query:"id"`
+	}
+	type slice struct {
+		ID []string `uri:"id,required" query:"id"`
+	}
+	type text struct {
+		ID uriText `uri:"id,required" query:"id"`
+	}
+	type embedded struct{ pointer }
+	type scalar struct {
+		ID int `uri:"id,required" query:"id"`
+	}
+	type scalarText struct {
+		ID uriLevel `uri:"id,required" query:"id"`
+	}
+	zero := new(int)
+
+	tests := []struct {
+		out       func() any
+		expected  any // what All binds for /items
+		withQuery any // what All binds for /items?id=5
+		name      string
+	}{
+		{name: "pointer", out: func() any { return new(pointer) }, expected: &pointer{ID: zero}, withQuery: &pointer{ID: zero}},
+		{name: "slice", out: func() any { return new(slice) }, expected: &slice{ID: []string{""}}, withQuery: &slice{ID: []string{""}}},
+		{name: "text struct", out: func() any { return new(text) }, expected: &text{}, withQuery: &text{ID: uriText{Text: "5"}}},
+		{name: "embedded", out: func() any { return new(embedded) }, expected: &embedded{pointer{ID: zero}}, withQuery: &embedded{pointer{ID: zero}}},
+		{name: "scalar", out: func() any { return new(scalar) }},
+		{name: "scalar text", out: func() any { return new(scalarText) }},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			app := New()
+			app.Get("/items/:id?", func(c Ctx) error {
+				all, uri := tt.out(), tt.out()
+				allErr, uriErr := c.Bind().All(all), c.Bind().URI(uri)
+				if tt.expected == nil {
+					require.ErrorContains(t, uriErr, "id is empty")
+					require.EqualError(t, allErr, uriErr.Error())
+					return nil
+				}
+				require.NoError(t, uriErr)
+				require.NoError(t, allErr)
+				if c.Query("id") == "" {
+					require.Equal(t, tt.expected, all)
+					require.Equal(t, uri, all)
+				} else {
+					require.Equal(t, tt.withQuery, all)
+				}
+				return nil
+			})
+			apptest.Expect(t, app, "/items", StatusOK)
+			apptest.Expect(t, app, "/items?id=5", StatusOK)
+		})
+	}
+}
+
+// Test_Bind_All_OmittedURIParam_ShadowedGoName pins that the uri names decide which field a route parameter belongs
+// to: a promoted field keeps its default unused although a field of the outer struct has its Go name.
+func Test_Bind_All_OmittedURIParam_ShadowedGoName(t *testing.T) {
+	t.Parallel()
+	type Base struct {
+		ID int `uri:"id,default:7" query:"id"`
+	}
+	type standard struct {
+		Base
+		ID int `uri:"other" query:"other"`
+	}
+	type custom struct {
+		Base
+		ID int `binding_source:"query,uri" uri:"other" query:"other"`
+	}
+	// The outer field takes the name id, so the default of the promoted one says nothing about the parameter.
+	type shadowed struct {
+		Own *int `uri:"ID" query:"id"`
+		Base
+	}
+
+	app := New()
+	app.Get("/standard/:id?", func(c Ctx) error {
+		out := new(standard)
+		require.NoError(t, c.Bind().All(out))
+		return c.JSON([]int{out.Base.ID, out.ID})
+	})
+	app.Get("/custom/:id?", func(c Ctx) error {
+		out := new(custom)
+		require.NoError(t, c.Bind().All(out))
+		return c.JSON([]int{out.Base.ID, out.ID})
+	})
+	app.Get("/shadowed/:id?", func(c Ctx) error {
+		out := new(shadowed)
+		require.NoError(t, c.Bind().All(out))
+		return c.JSON(out.Own)
+	})
+
+	for _, tt := range []struct{ target, expected string }{
+		{target: "/standard", expected: "[0,0]"},
+		{target: "/standard?id=5&other=6", expected: "[5,6]"},
+		{target: "/standard/3?id=5", expected: "[3,0]"},
+		{target: "/custom", expected: "[0,0]"},
+		{target: "/custom?id=5&other=6", expected: "[5,6]"},
+		{target: "/custom/3?id=5", expected: "[5,0]"},
+		{target: "/custom/3", expected: "[3,0]"},
+		{target: "/shadowed", expected: "null"},
+		{target: "/shadowed?id=5", expected: "5"},
+	} {
+		t.Run(tt.target, func(t *testing.T) {
+			t.Parallel()
+			apptest.ExpectBody(t, app, tt.target, StatusOK, tt.expected)
+		})
+	}
+}
+
+// Test_Bind_All_OmittedURIParam_KeptOnly pins that All leaves out only the omitted parameters no field needs, for a
+// struct that embeds a pointer to itself as well, and leaves the parameters of the route as they are.
+func Test_Bind_All_OmittedURIParam_KeptOnly(t *testing.T) {
+	t.Parallel()
+	type Node struct {
+		*Node
+		A *int `uri:"a" query:"a"`
+		B *int `uri:"b,required" query:"b"`
+		C *int `uri:"c" query:"c"`
+	}
+
+	app := New()
+	app.Get("/items/:a?/:b?/:c?", func(c Ctx) error {
+		out := new(Node)
+		require.NoError(t, c.Bind().All(out))
+		require.Equal(t, []string{"a", "b", "c"}, c.Route().Params)
+		return c.JSON([]*int{out.A, out.B, out.C})
+	})
+
+	apptest.ExpectBody(t, app, "/items?a=1&b=2&c=3", StatusOK, "[1,0,3]")
+	apptest.ExpectBody(t, app, "/items/7?a=1&b=2&c=3", StatusOK, "[7,0,3]")
+	apptest.ExpectBody(t, app, "/items/7/8/9?a=1", StatusOK, "[7,8,9]")
+}
+
+// Test_keptURIParams_NotAStruct pins that keptURIParams takes what All refuses, too.
+func Test_keptURIParams_NotAStruct(t *testing.T) {
+	t.Parallel()
+	for _, out := range []any{nil, map[string]string{}, &map[string]string{}, struct{}{}} {
+		require.Nil(t, keptURIParams(out))
+	}
 }
 
 func Test_Bind_All_EmbeddedAndNestedStructs(t *testing.T) {

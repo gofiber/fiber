@@ -15,6 +15,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/bodystream"
 	"github.com/gofiber/fiber/v3/internal/nilerror"
 	"github.com/gofiber/schema"
+	utilsstrings "github.com/gofiber/utils/v2/strings"
 	"github.com/valyala/fasthttp"
 )
 
@@ -556,31 +557,151 @@ func (b *Bind) URI(out any) error {
 }
 
 // sentURI is URI for All: it leaves out the route parameters the request omitted, such as an optional :id?, so
-// that they do not count as set and a later source can fill their fields. One with a default option in its uri tag
-// stays in, empty, so that the default remains unused for a route parameter.
+// that they do not count as set and a later source can fill their fields. Those keptURIParams names stay in, empty,
+// as URI supplies them.
 func (b *Bind) sentURI(out any) error {
 	bind := binder.GetFromThePool[*binder.URIBinding](&binder.URIBinderPool)
 
 	defer releasePooledBinder(&binder.URIBinderPool, bind)
 
-	omitted := func(name string) bool {
-		return b.ctx.Params(name) == "" && !hasURIDefault(reflect.TypeOf(out).Elem(), name)
-	}
 	params := b.ctx.Route().Params
-	if slices.ContainsFunc(params, omitted) {
-		params = slices.DeleteFunc(slices.Clone(params), omitted)
+	sent := params
+	var kept map[string]struct{}
+	omitted, dropped := false, false
+	for i, name := range params {
+		if b.ctx.Params(name) == "" {
+			if !omitted {
+				omitted = true
+				kept = keptURIParams(out)
+			}
+			if !isKeptURIParam(kept, name) {
+				if !dropped {
+					dropped = true
+					sent = params[:i:i] // full, so that an append copies it and leaves the route's own slice alone
+				}
+				continue
+			}
+		}
+		if dropped {
+			sent = append(sent, name)
+		}
 	}
 
-	return b.returnBindErr(bind.Bind(params, b.ctx.Params, out), BindSourceURI)
+	return b.returnBindErr(bind.Bind(sent, b.ctx.Params, out), BindSourceURI)
 }
 
-// hasURIDefault reports whether a field of the struct type t, or one promoted to it, that binds the route
-// parameter name has a default option in its uri tag.
-func hasURIDefault(t reflect.Type, name string) bool {
-	return slices.ContainsFunc(reflect.VisibleFields(t), func(f reflect.StructField) bool {
+var keptURIParamsCache sync.Map // map[reflect.Type]map[string]struct{}
+
+// keptURIParams returns the lowercase names of the route parameters that All supplies as an empty string when the
+// request omits them, because leaving them out would change more than whether their field counts as set. It is nil
+// if there are none, as for an out that is not a pointer to a struct.
+func keptURIParams(out any) map[string]struct{} {
+	t := reflect.TypeOf(out)
+	if t == nil || t.Kind() != reflect.Pointer || t.Elem().Kind() != reflect.Struct {
+		return nil
+	}
+	t = t.Elem()
+	if cached, ok := keptURIParamsCache.Load(t); ok {
+		if kept, ok := cached.(map[string]struct{}); ok {
+			return kept
+		}
+	}
+	var kept map[string]struct{}
+	for name, keep := range uriNames(t, nil) {
+		if keep {
+			if kept == nil {
+				kept = make(map[string]struct{})
+			}
+			kept[name] = struct{}{}
+		}
+	}
+	keptURIParamsCache.Store(t, kept)
+	return kept
+}
+
+func isKeptURIParam(kept map[string]struct{}, name string) bool {
+	if len(kept) == 0 {
+		return false
+	}
+	_, ok := kept[utilsstrings.ToLower(name)]
+	return ok
+}
+
+// uriNames returns the lowercase names by which the URI decoder reaches the fields of the struct type t, and whether
+// keepsOmittedURI holds for the field of each. As in the decoder, names and not Go field names shadow each other: a
+// field of t takes its name from a promoted one, and a name that two embedded structs promote reaches neither. path
+// holds the types t is embedded in, so that the recursion ends for a type that embeds a pointer to itself.
+func uriNames(t reflect.Type, path []reflect.Type) map[string]bool {
+	path = append(path, t)
+	names := make(map[string]bool, t.NumField())
+	var embedded []reflect.Type
+	for i := range t.NumField() {
+		f := t.Field(i)
 		alias, options, _ := strings.Cut(f.Tag.Get("uri"), ",")
-		return strings.Contains(options, "default:") && strings.EqualFold(cmp.Or(alias, f.Name), name)
-	})
+		if alias == "-" {
+			continue
+		}
+		name := utilsstrings.ToLower(cmp.Or(alias, f.Name))
+		if _, taken := names[name]; !taken {
+			names[name] = keepsOmittedURI(f.Type, options)
+		}
+		if !f.Anonymous || !isReachable(t, i) {
+			continue
+		}
+		typ := f.Type
+		if typ.Kind() == reflect.Pointer {
+			typ = typ.Elem()
+		}
+		if typ.Kind() == reflect.Struct && !slices.Contains(path, typ) {
+			embedded = append(embedded, typ)
+		}
+	}
+
+	promoted := make(map[string]bool)
+	ambiguous := make(map[string]struct{})
+	for _, typ := range embedded {
+		for name, keep := range uriNames(typ, path) {
+			if _, twice := promoted[name]; twice {
+				ambiguous[name] = struct{}{}
+			}
+			promoted[name] = keep
+		}
+	}
+	for name, keep := range promoted {
+		_, taken := names[name]
+		if _, twice := ambiguous[name]; !taken && !twice {
+			names[name] = keep
+		}
+	}
+	return names
+}
+
+// keepsOmittedURI reports whether a field of type t with these uri tag options needs its route parameter also when
+// the request omitted it: with a default, which would apply otherwise, and with required on a type for which the
+// decoder takes an empty value as provided, which would fail otherwise. That is any type but those of a plain kind.
+func keepsOmittedURI(t reflect.Type, options string) bool {
+	for option := range strings.SplitSeq(options, ",") {
+		if value, ok := strings.CutPrefix(option, "default:"); ok && value != "" {
+			return true
+		}
+		if option == "required" && !isPlainKind(t.Kind()) {
+			return true
+		}
+	}
+	return false
+}
+
+// isPlainKind reports whether the decoder counts an empty value for a required field of kind k as missing. The kind
+// alone decides, also for a type that implements encoding.TextUnmarshaler.
+func isPlainKind(k reflect.Kind) bool {
+	switch k {
+	case reflect.Bool, reflect.String, reflect.Float32, reflect.Float64,
+		reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return true
+	default:
+		return false
+	}
 }
 
 // MsgPack binds the body string into the struct.
