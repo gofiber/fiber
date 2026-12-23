@@ -220,7 +220,8 @@ func shutdownOf(ctx *fasthttp.RequestCtx, app App) <-chan struct{} {
 	done := ctx.Done()
 	if isClosed(done) {
 		// A shutdown runs, or an earlier one gave up waiting, which leaves the channel closed although the app may serve
-		// again. The app's signal tells one from the other: it is open again once a shutdown gave up.
+		// again. The app's signal tells one from the other: it is open again once a shutdown gave up. A shutdown of the
+		// server alone goes unnoticed here, as nothing changes when it begins.
 		return app.ShutdownSignal()
 	}
 	return done
