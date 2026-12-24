@@ -176,6 +176,8 @@ Each prefork process handles shutdown on its own. A `GracefulContext` canceled i
 
 Each child waits for its own `ShutdownDelay`, and the master does not wait. The master replaces children that have shut down until more than `PreforkRecoverThreshold` of them have exited. Only then does it stop the replacements. Until that point they serve requests and the readiness check succeeds again. Once told to stop, they wait for a delay of their own. So allow a prefork deployment twice the sum of `ShutdownDelay` and `ShutdownTimeout` to stop. The master kills a child that takes longer than `PreforkShutdownGracePeriod`, so set that to more than the sum.
 
+This only works if there are more children than `PreforkRecoverThreshold`. Otherwise the master replaces every child that shuts down, and the replacements keep serving until they are killed. That happens with `GOMAXPROCS=1`, which starts one child, because the default threshold is 1 as well.
+
 ##### Security Considerations
 
 Prefork changes the port-ownership model from strict single-owner binding to an intentional multi-listener setup. In shared hosts, a local co-resident attacker with sufficient privileges may be able to race for shared binds or receive a portion of traffic, depending on platform behavior and user boundaries.
