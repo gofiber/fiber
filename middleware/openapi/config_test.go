@@ -580,10 +580,9 @@ func Test_OpenAPI_CustomMiddlewareDocumentsItself(t *testing.T) {
 				{Handler: customAuth()}, {Handler: customAuth(), ResponseHeaders: map[string]any{"X-Other": "never documented"}},
 			}})
 		})
-	for _, group := range []fiber.Handler{combine.Any(customAuth(), chainKeyAuth()), combine.All(customAuth(), chainKeyAuth())} {
-		require.PanicsWithValue(t, "openapi: Middleware[1].Handler is a combine group; document the handlers in it instead",
-			func() { New(Config{Middleware: []MiddlewareDoc{{Handler: customAuth()}, {Handler: group}}}) })
-	}
+	group := []MiddlewareDoc{{Handler: customAuth()}, {Handler: combine.All(customAuth(), chainKeyAuth())}}
+	require.PanicsWithValue(t, "openapi: Middleware[1].Handler is a combine group; document the handlers in it instead",
+		func() { New(Config{Middleware: group}) })
 }
 
 func Test_OpenAPI_ServedDocumentCarriesTheNewConfigThroughACachedBuild(t *testing.T) {

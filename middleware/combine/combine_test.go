@@ -1,9 +1,11 @@
 package combine_test
 
 import (
-	"context"
-	"slices"
-	"strings"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httputil"
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -11,262 +13,257 @@ import (
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/gofiber/fiber/v3/internal/handlergroup"
+	"github.com/gofiber/fiber/v3/internal/nexthook"
+	"github.com/gofiber/fiber/v3/middleware/adaptor"
 	"github.com/gofiber/fiber/v3/middleware/combine"
+	recoverer "github.com/gofiber/fiber/v3/middleware/recover"
 )
 
-const (
-	headerPass = "X-Pass" // names the methods of a rule that let the request through
-	granted    = "granted"
-)
+const granted = "granted"
 
-// ctxKey is the key of a value in c.Context().
-type ctxKey string
+// grant is the handler behind a group.
+func grant(c fiber.Ctx) error { return c.SendString(granted) }
 
-// write leaves the mark of name everywhere a handler can write to, except in its answer: in a header, a Local and the
-// context. Each of them has an entry of its own for every name, and a "latest" entry that all names share.
-func write(c fiber.Ctx, name string) {
-	for _, key := range []string{name, "latest"} {
-		c.Set("X-"+key, name)
-		c.Locals(key, name)
-		c.SetContext(context.WithValue(c.Context(), ctxKey(key), name))
-	}
+// pass is a method that lets every request through.
+func pass(c fiber.Ctx) error { return c.Next() }
+
+// refuse returns a method that refuses every request with a 401 and name as the body.
+func refuse(name string) fiber.Handler {
+	return func(c fiber.Ctx) error { return c.Status(fiber.StatusUnauthorized).SendString(name) }
 }
 
-// written returns the name that wrote last, followed by all of names whose mark is on c. The header, the Locals and the
-// context have to agree.
-func written(tb testing.TB, c fiber.Ctx, names []string) []string {
-	tb.Helper()
-	var marks [3][]string
-	for _, key := range append([]string{"latest"}, names...) {
-		header := c.GetRespHeader("X-" + key)
-		for i, value := range []any{header, c.Locals(key), c.Context().Value(ctxKey(key))} {
-			if name, ok := value.(string); ok && name != "" {
-				marks[i] = append(marks[i], name)
-			}
-		}
-	}
-	require.Equal(tb, marks[0], marks[1], "the Locals do not match the header")
-	require.Equal(tb, marks[0], marks[2], "the context does not match the header")
-	return marks[0]
-}
-
-// rule is a method or a group of rules. It builds the handler, and predicts what that handler does with a request.
-type rule struct {
-	group func(...fiber.Handler) fiber.Handler // nil for a method
-	name  string
-	rules []rule
-}
-
-func method(name string) rule { return rule{name: name} }
-
-func anyOf(rules ...rule) rule { return rule{name: "any", group: combine.Any, rules: rules} }
-
-func allOf(rules ...rule) rule { return rule{name: "all", group: combine.All, rules: rules} }
-
-func (r rule) String() string {
-	if r.group == nil {
-		return r.name
-	}
-	names := make([]string, len(r.rules))
-	for i, member := range r.rules {
-		names[i] = member.String()
-	}
-	return r.name + "(" + strings.Join(names, ", ") + ")"
-}
-
-// methods returns the names of the methods of r.
-func (r rule) methods() []string {
-	if r.group == nil {
-		return []string{r.name}
-	}
-	var names []string
-	for _, member := range r.rules {
-		names = append(names, member.methods()...)
-	}
-	return names
-}
-
-// handler builds r. A method adds its name to ran and leaves its mark on the request (see write). It passes if the
-// request names it in headerPass, and answers with a 401 and its name otherwise.
-func (r rule) handler(ran *[]string) fiber.Handler {
-	if r.group != nil {
-		members := make([]fiber.Handler, len(r.rules))
-		for i, member := range r.rules {
-			members[i] = member.handler(ran)
-		}
-		return r.group(members...)
-	}
+// challenge returns a method that answers with status and asks for each of challenges, for the server and for a proxy.
+func challenge(status int, challenges ...string) fiber.Handler {
 	return func(c fiber.Ctx) error {
-		*ran = append(*ran, r.name)
-		write(c, r.name)
-		if strings.Contains(c.Get(headerPass), r.name) {
-			return c.Next()
+		for _, line := range challenges {
+			c.Response().Header.Add(fiber.HeaderWWWAuthenticate, line)
+			c.Response().Header.Add(fiber.HeaderProxyAuthenticate, line)
 		}
-		return c.Status(fiber.StatusUnauthorized).SendString(r.name)
+		return c.SendStatus(status)
 	}
 }
 
-// outcome is what a rule does with a request.
-type outcome struct {
-	ran    []string // the methods that ran, in order
-	kept   []string // the ones among them whose marks stay on the request
-	passes bool
-}
+// returns makes a method that only returns err.
+func returns(err error) fiber.Handler { return func(fiber.Ctx) error { return err } }
 
-// expect works out the outcome of r for a request that names the methods in passing.
-func (r rule) expect(passing []string) outcome {
-	if r.group == nil {
-		return outcome{ran: []string{r.name}, kept: []string{r.name}, passes: slices.Contains(passing, r.name)}
-	}
-	var out outcome
-	for _, member := range r.rules {
-		got := member.expect(passing)
-		out.ran = append(out.ran, got.ran...)
-		if r.name == "any" {
-			out.kept = nil // the member before did not pass
-		}
-		out.kept = append(out.kept, got.kept...)
-		out.passes = got.passes
-		if got.passes == (r.name == "any") {
-			break // any-of ends with the first that passes, all-of with the first that does not
-		}
-	}
-	return out
-}
-
-// rules returns the groups to test: groups on their own, an all-of group in every position of an any-of group, the
-// other way around, and groups that are nested three levels deep.
-func rules() []rule {
-	a, b, c, d := method("a"), method("b"), method("c"), method("d")
-	return []rule{
-		anyOf(a),
-		allOf(a),
-		anyOf(a, b),
-		allOf(a, b),
-		anyOf(a, b, c),
-		allOf(a, b, c),
-		anyOf(a, allOf(b, c)),
-		anyOf(allOf(a, b), c),
-		anyOf(allOf(a, b), allOf(c, d)),
-		allOf(a, anyOf(b, c)),
-		allOf(anyOf(a, b), c),
-		allOf(anyOf(a, b), anyOf(c, d)),
-		anyOf(a, allOf(b, anyOf(c, d))),
-		anyOf(allOf(anyOf(a, b), c), d),
-		allOf(a, anyOf(b, allOf(c, d))),
-		allOf(anyOf(allOf(a, b), c), d),
-	}
-}
-
-// combinations returns every subset of names.
-func combinations(names []string) [][]string {
-	subsets := [][]string{nil}
-	for _, name := range names {
-		for _, subset := range subsets {
-			subsets = append(subsets, append(slices.Clone(subset), name))
-		}
-	}
-	return subsets
-}
-
-// abandon is a middleware that keeps the context out of the pool, as one does for a goroutine that reads it later, and
-// then goes on with the request.
+// abandon keeps the context out of the pool, as a middleware does for a goroutine that reads it later, and goes on.
 func abandon(c fiber.Ctx) error {
 	c.Abandon()
 	return c.Next()
 }
 
-// Test_EveryCombination sends each rule a request for every combination of methods that pass. Among them is a check
-// that fails in every position of a nested group. Nothing changes if a handler in front has abandoned the context.
-func Test_EveryCombination(t *testing.T) {
+// dump returns the response to a GET request as it is sent, without the Date header.
+func dump(tb testing.TB, app *fiber.App, path string) string {
+	tb.Helper()
+	resp := apptest.Do(tb, app, path)
+	resp.Header.Del(fiber.HeaderDate)
+	raw, err := httputil.DumpResponse(resp, true)
+	require.NoError(tb, err)
+	return string(raw)
+}
+
+// Any is Go's || and All is its &&: the same methods run, in the same order, and the last one that ran decides. If it
+// passes, the answer is that of the handler behind the group, which returns an error here. The rules with a group in a
+// group are the ones where @fastify/auth forgot a failed check (CVE-2026-92087).
+func Test_Rules(t *testing.T) {
 	t.Parallel()
-	for _, r := range rules() {
-		for name, front := range map[string]fiber.Handler{"kept": pass, "abandoned": abandon} {
-			t.Run(r.String()+"/"+name, func(t *testing.T) {
-				t.Parallel()
-				var ran, kept, seen []string
-				names := append(r.methods(), "outer")
-				app := fiber.New()
-				app.Use(front, func(c fiber.Ctx) error {
-					write(c, "outer")
-					err := c.Next()
-					kept = written(t, c, names)
-					return err
-				})
-				app.Get("/", r.handler(&ran), func(c fiber.Ctx) error {
-					require.Nil(t, seen, "the handler ran twice")
-					seen = written(t, c, names)
-					return c.SendString(granted)
-				})
-
-				for _, passing := range combinations(r.methods()) {
-					ran, kept, seen = nil, nil, nil
-					want := r.expect(passing)
-					req := apptest.Req(fiber.MethodGet, "/", apptest.WithHeaderIf(headerPass, strings.Join(passing, ",")))
-
-					wantKept := append([]string{want.kept[len(want.kept)-1]}, append(want.kept, "outer")...)
-
-					if want.passes {
-						apptest.ExpectBody(t, app, req, fiber.StatusOK, granted)
-						require.Equal(t, wantKept, seen, "passing: %v", passing)
-					} else {
-						// The method that failed last answers.
-						apptest.ExpectBody(t, app, req, fiber.StatusUnauthorized, want.ran[len(want.ran)-1])
-						require.Nil(t, seen, "the handler ran, passing: %v", passing)
-					}
-					require.Equal(t, want.ran, ran, "passing: %v", passing)
-					require.Equal(t, wantKept, kept, "passing: %v", passing)
+	var (
+		passing int    // a bit for each method that passes
+		ran     string // the names of the methods that ran
+	)
+	method := func(name string, bit int) (fiber.Handler, func() bool) {
+		passes := func() bool {
+			ran += name
+			return passing&bit != 0
+		}
+		return func(c fiber.Ctx) error {
+			if passes() {
+				return c.Next()
+			}
+			return refuse(name)(c)
+		}, passes
+	}
+	a, isA := method("a", 1)
+	b, isB := method("b", 2)
+	c, isC := method("c", 4)
+	d, isD := method("d", 8)
+	for i, rule := range []struct {
+		group  fiber.Handler
+		passes func() bool
+	}{
+		{combine.Any(combine.Any(a), b, c), func() bool { return isA() || isB() || isC() }},
+		{combine.All(combine.All(a), b, c), func() bool { return isA() && isB() && isC() }},
+		{combine.Any(a, combine.All(b, c)), func() bool { return isA() || isB() && isC() }},
+		{combine.Any(combine.All(a, b), c), func() bool { return isA() && isB() || isC() }},
+		{combine.All(a, combine.Any(b, c)), func() bool { return isA() && (isB() || isC()) }},
+		{combine.All(combine.Any(a, b), c), func() bool { return (isA() || isB()) && isC() }},
+		{combine.Any(combine.All(combine.Any(a, b), c), d), func() bool { return (isA() || isB()) && isC() || isD() }},
+		{combine.All(combine.Any(combine.All(a, b), c), d), func() bool { return (isA() && isB() || isC()) && isD() }},
+	} {
+		for _, front := range []fiber.Handler{pass, abandon} {
+			app := fiber.New()
+			app.Get("/", front, rule.group, returns(fiber.ErrBadGateway))
+			for passing = range 16 {
+				ran = ""
+				status, body := fiber.StatusBadGateway, "Bad Gateway"
+				if !rule.passes() {
+					status, body = fiber.StatusUnauthorized, ran[len(ran)-1:]
 				}
-			})
+				want := ran
+				ran = ""
+				apptest.ExpectBody(t, app, "/", status, body)
+				require.Equal(t, want, ran, "rule %d, passing %04b", i, passing)
+			}
 		}
 	}
 }
 
-func Test_Panics(t *testing.T) {
+// countingCtx is a custom context that counts the calls of its Next. If it is a trap, Next does nothing else. It is not
+// comparable.
+type countingCtx struct {
+	*fiber.DefaultCtx
+	calls *int
+	_     []string
+	trap  bool
+}
+
+func (c countingCtx) Next() error {
+	*c.calls++
+	if c.trap {
+		return nil
+	}
+	return c.DefaultCtx.Next()
+}
+
+// trap returns a second context for the request of c, as a handler can make one to learn whether others call its Next.
+// It has the type of c if that is a custom one.
+func trap(c fiber.Ctx, calls *int) fiber.Ctx {
+	switch c := c.(type) {
+	case countingCtx:
+		return countingCtx{DefaultCtx: c.DefaultCtx, calls: calls, trap: true}
+	case *countingCtx:
+		return &countingCtx{DefaultCtx: c.DefaultCtx, calls: calls, trap: true}
+	case *fiber.DefaultCtx:
+		return countingCtx{DefaultCtx: c, calls: calls, trap: true}
+	}
+	return nil
+}
+
+// The c.Next() of a method leads into the group, however the method reaches it, for every kind of context.
+func Test_Contexts(t *testing.T) {
 	t.Parallel()
-	for _, tc := range []struct {
-		name     string
-		message  string
-		handlers []fiber.Handler
-	}{
-		{name: "no handler", message: "needs at least one handler"},
-		{name: "nil handler", handlers: []fiber.Handler{nil}, message: "handler 0 is nil"},
-		{name: "nil among others", handlers: []fiber.Handler{pass, nil}, message: "handler 1 is nil"},
+	custom := func(newCtx func(d *fiber.DefaultCtx) fiber.CustomCtx) *fiber.App {
+		return fiber.NewWithCustomCtx(func(app *fiber.App) fiber.CustomCtx { return newCtx(fiber.NewDefaultCtx(app)) })
+	}
+	calls := 0
+	methods := combine.Any(refuse("first"), combine.All(func(c fiber.Ctx) error {
+		return c.Status(fiber.StatusOK).Next() // on the context itself, even if c is a wrapper around it
+	}, func(c fiber.Ctx) error {
+		return struct{ fiber.Ctx }{c}.Next()
+	}, adaptor.HTTPMiddleware(func(next http.Handler) http.Handler { return next })))
+	for _, app := range []*fiber.App{
+		fiber.New(),
+		custom(func(d *fiber.DefaultCtx) fiber.CustomCtx { return &countingCtx{DefaultCtx: d, calls: &calls} }),
+		custom(func(d *fiber.DefaultCtx) fiber.CustomCtx { return countingCtx{DefaultCtx: d, calls: &calls} }),
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			require.PanicsWithValue(t, "combine: Any "+tc.message, func() { combine.Any(tc.handlers...) })
-			require.PanicsWithValue(t, "combine: All "+tc.message, func() { combine.All(tc.handlers...) })
+		app.Get("/", func(c fiber.Ctx) error {
+			calls = 0
+			return combine.All(methods, func(method fiber.Ctx) error {
+				require.IsType(t, c, method, "a method may assert the type of the context")
+				return method.Next()
+			})(c)
+		}, func(c fiber.Ctx) error {
+			if _, isDefault := c.(*fiber.DefaultCtx); !isDefault {
+				require.Equal(t, 3, calls, "the Next of a custom context runs once for each method that calls it")
+			}
+			return grant(c)
 		})
+		apptest.ExpectBody(t, app, "/", fiber.StatusOK, granted)
+
+		// A context that is not the app's own runs its Next once the whole group has passed.
+		for i, tc := range []struct {
+			group  fiber.Handler
+			body   string
+			passes int
+			status int
+		}{
+			{group: combine.All(pass, methods, refuse("last")), status: fiber.StatusUnauthorized, body: "last"},
+			{group: combine.Any(refuse("first"), pass, refuse("last")), status: fiber.StatusOK, passes: 1},
+			{group: combine.Any(challenge(fiber.StatusBadGateway), pass), status: fiber.StatusOK, passes: 1},
+		} {
+			path := "/" + strconv.Itoa(i)
+			app.Get(path, func(c fiber.Ctx) error {
+				passes := 0
+				err := tc.group(trap(c, &passes))
+				require.Equal(t, tc.passes, passes, path)
+				return err
+			})
+			apptest.ExpectBody(t, app, path, tc.status, tc.body)
+		}
 	}
 }
 
-// A caller may reuse the slice it passed, for example for another route's group, without changing the first group.
-func Test_CopiesTheHandlers(t *testing.T) {
+// All runs its handlers as a route does: each inside the c.Next() of the one before it.
+func Test_All_IsAStack(t *testing.T) {
 	t.Parallel()
-	for name, group := range map[string]func(...fiber.Handler) fiber.Handler{"any": combine.Any, "all": combine.All} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			handlers := twice(refuse("check"))
-			app := fiber.New()
-			app.Get("/", group(handlers...), func(c fiber.Ctx) error { return c.SendString(granted) })
-			handlers[0], handlers[1] = pass, pass
-
-			apptest.ExpectBody(t, app, "/", fiber.StatusUnauthorized, "check")
-		})
+	trace := func(name string, next fiber.Handler) fiber.Handler {
+		return func(c fiber.Ctx) error {
+			c.Append("X-Trace", name+" in")
+			err := next(c)
+			c.Append("X-Trace", fmt.Sprint(name, " out: ", err))
+			return err
+		}
 	}
+	for _, last := range []fiber.Handler{pass, refuse("b"), returns(fiber.ErrBadGateway)} {
+		a, b := trace("a", pass), trace("b", last)
+		app := fiber.New()
+		app.Get("/route", a, b, trace("handler", grant))
+		app.Get("/group", combine.Any(refuse("first"), combine.All(a, b)), trace("handler", grant))
+		require.Equal(t, dump(t, app, "/route"), dump(t, app, "/group"))
+	}
+
+	// Unlike on a route, a handler that calls c.Next() again runs the checks after it again.
+	checks := 0
+	twice := func(c fiber.Ctx) error { return errors.Join(c.Next(), c.Next()) }
+	app := fiber.New()
+	app.Get("/", combine.All(twice, func(c fiber.Ctx) error {
+		checks++
+		return refuse("check")(c)
+	}), grant)
+	apptest.ExpectBody(t, app, "/", fiber.StatusUnauthorized, "check")
+	require.Equal(t, 2, checks)
 }
 
-// Test_Group asks groups for their handlers, as the openapi middleware does to document them.
-func Test_Group(t *testing.T) {
+// After a panic that is recovered outside the group, nothing of the group is left on the context.
+func Test_Panic(t *testing.T) {
 	t.Parallel()
-	for enough, group := range map[bool]func(...fiber.Handler) fiber.Handler{true: combine.Any, false: combine.All} {
-		ran := 0
-		handler := func(fiber.Ctx) error { ran++; return nil }
-		var asked handlergroup.Group
-		require.NoError(t, group(twice(handler)...)(&asked))
+	panics := func(fiber.Ctx) error { panic("broken") }
+	app := fiber.New()
+	app.Get("/", func(c fiber.Ctx) error {
+		require.EqualError(t, recoverer.New()(c), "broken")
+		require.Nil(t, nexthook.Of(c).Hook())
+		return grant(c)
+	}, combine.All(combine.Any(refuse("first"), combine.All(pass, panics)), pass))
+
+	apptest.ExpectBody(t, app, "/", fiber.StatusOK, granted)
+}
+
+func Test_Constructors(t *testing.T) {
+	t.Parallel()
+	for name, group := range map[string]func(...fiber.Handler) fiber.Handler{"Any": combine.Any, "All": combine.All} {
+		require.PanicsWithValue(t, "combine: "+name+" needs at least one handler", func() { group() })
+		require.PanicsWithValue(t, "combine: "+name+" handler 1 is nil", func() { group(pass, nil) })
+
+		handlers := []fiber.Handler{refuse("check"), refuse("check")}
+		handler := group(handlers...)
+		handlers[0], handlers[1] = pass, pass
+		app := fiber.New()
+		app.Get("/", handler, grant)
+		apptest.ExpectBody(t, app, "/", fiber.StatusUnauthorized, "check") // the caller may reuse the slice
+
+		var asked handlergroup.Group // how the openapi middleware asks a group for its handlers
+		require.NoError(t, handler(&asked))
 		require.Len(t, asked.Handlers, 2)
-		require.Equal(t, enough, asked.Any)
-		require.Zero(t, ran, "a group that is asked runs nothing")
+		require.Equal(t, name == "Any", asked.Any)
 	}
 }

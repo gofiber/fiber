@@ -11,61 +11,55 @@ import (
 	"github.com/gofiber/fiber/v3/middleware/combine"
 )
 
-// chains returns the routes to measure. "stacked" lists the handlers of "all" on the route, without this package.
-func chains() []struct {
-	name     string
-	handlers []any
-	status   int
-} {
+// eachChain calls measure with the server's handler of an app and a request to it, for each chain that is measured.
+// "stacked" has the handlers of "all" on the route itself, without this package.
+func eachChain(tb testing.TB, measure func(name string, handler fasthttp.RequestHandler, fctx *fasthttp.RequestCtx)) {
+	tb.Helper()
 	refused := func(c fiber.Ctx) error {
-		c.Set(fiber.HeaderWWWAuthenticate, basic)
+		c.Set(fiber.HeaderWWWAuthenticate, `Basic realm="Restricted"`)
 		return c.SendStatus(fiber.StatusUnauthorized)
 	}
-	return []struct {
+	bothRefuse, bothPass := []fiber.Handler{refused, refused}, []fiber.Handler{pass, pass}
+	for _, chain := range []struct {
 		name     string
 		handlers []any
 		status   int
 	}{
 		{name: "stacked", handlers: []any{pass, pass}, status: fiber.StatusOK},
-		{name: "all", handlers: []any{combine.All(twice(pass)...)}, status: fiber.StatusOK},
+		{name: "all", handlers: []any{combine.All(bothPass...)}, status: fiber.StatusOK},
 		{name: "any, first passes", handlers: []any{combine.Any(pass, refused)}, status: fiber.StatusOK},
 		{name: "any, second passes", handlers: []any{combine.Any(refused, pass)}, status: fiber.StatusOK},
-		{name: "any, none passes", handlers: []any{combine.Any(twice(refused)...)}, status: fiber.StatusUnauthorized},
-		{name: "nested", handlers: []any{combine.Any(refused, combine.All(twice(pass)...))}, status: fiber.StatusOK},
+		{name: "any, none passes", handlers: []any{combine.Any(bothRefuse...)}, status: fiber.StatusUnauthorized},
+		{name: "nested", handlers: []any{combine.Any(refused, combine.All(bothPass...))}, status: fiber.StatusOK},
+	} {
+		app := fiber.New()
+		app.Get("/", chain.handlers[0], append(chain.handlers[1:], grant)...)
+		handler, fctx := app.Handler(), &fasthttp.RequestCtx{}
+		fctx.Request.SetRequestURI("/")
+		handler(fctx)
+		require.Equal(tb, chain.status, fctx.Response.StatusCode())
+		measure(chain.name, handler, fctx)
 	}
 }
 
-// newRequest returns the server's handler of an app whose only route runs handlers, and a request for that route.
-func newRequest(handlers []any) (fasthttp.RequestHandler, *fasthttp.RequestCtx) {
-	app := fiber.New()
-	app.Get("/", handlers[0], append(handlers[1:], func(c fiber.Ctx) error { return c.SendString(granted) })...)
-	fctx := &fasthttp.RequestCtx{}
-	fctx.Request.SetRequestURI("/")
-	return app.Handler(), fctx
-}
-
 func Benchmark_Combine(b *testing.B) {
-	for _, bc := range chains() {
-		b.Run(bc.name, func(b *testing.B) {
-			handler, fctx := newRequest(bc.handlers)
+	eachChain(b, func(name string, handler fasthttp.RequestHandler, fctx *fasthttp.RequestCtx) {
+		b.Run(name, func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
 				fctx.Response.Reset()
 				handler(fctx)
 			}
-			require.Equal(b, bc.status, fctx.Response.StatusCode())
 		})
-	}
+	})
 }
 
 // Not parallel: apptest.FewestAllocs runs testing.AllocsPerRun, which panics in a parallel test.
 func Test_DoesNotAllocate(t *testing.T) {
-	for _, tc := range chains() {
-		handler, fctx := newRequest(tc.handlers)
+	eachChain(t, func(name string, handler fasthttp.RequestHandler, fctx *fasthttp.RequestCtx) {
 		require.Zero(t, apptest.FewestAllocs(200, 1, func() {
 			fctx.Response.Reset()
 			handler(fctx)
-		}), tc.name)
-		require.Equal(t, tc.status, fctx.Response.StatusCode())
-	}
+		}), name)
+	})
 }
