@@ -10,12 +10,14 @@ import (
 	"fmt"
 	"io"
 	"math/bits"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 
+	"github.com/gofiber/fiber/v3/internal/bodystream"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/finish"
 	"github.com/gofiber/fiber/v3/internal/urlnorm"
@@ -1187,11 +1189,14 @@ func uploadLeft(rctx *fasthttp.RequestCtx, upload io.Reader, size int) bool {
 		_, err := upload.Read(nil)
 		return !errors.Is(err, io.EOF)
 	}
-	// In those cases, nothing is left if the whole body is on the request, where c.Body() puts it. fasthttp itself
-	// puts at most the first 8 KB there, and nothing of a chunked body. A form is not looked at, because Request.Body
-	// would encode it again.
-	req := &rctx.Request
-	return req.IsBodyStream() || len(req.Header.MultipartFormBoundary()) > 0 || len(req.Body()) < max(size, 1)
+	// In those cases, nothing is left if c.Body() has read upload to its end. The body on the request does not tell,
+	// because a handler can replace it.
+	read := bodystream.ReadStream(&rctx.Request)
+	if t, ok := read.(*trailerDropReader); ok {
+		read = t.r // the handlers get a chunked body in this reader
+	}
+	// Comparing two streams panics if their type is not comparable. Those of fasthttp's server are pointers.
+	return reflect.TypeOf(upload).Kind() != reflect.Pointer || read != upload
 }
 
 // dropTrailers drops the trailer section a request carries into the handlers, since fasthttp files a later Set or

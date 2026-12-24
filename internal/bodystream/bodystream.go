@@ -3,6 +3,7 @@ package bodystream
 
 import (
 	"errors"
+	"io"
 	"math"
 	"mime/multipart"
 
@@ -18,6 +19,9 @@ type failedReader struct {
 func (f failedReader) Read([]byte) (int, error) {
 	return 0, f.err
 }
+
+// readKey is the user value under which Buffer keeps the stream it read to its end.
+type readKey struct{}
 
 // Buffer reads a streamed body into req, since fasthttp's Body and PostArgs drain one whatever its size and keep a
 // read error as the body. Past limit (<= 0 is none) it fails with fasthttp.ErrBodyTooLarge; a failure is final.
@@ -40,7 +44,21 @@ func Buffer(req *fasthttp.Request, limit int) error {
 		req.SetBodyStream(failedReader{err: err}, req.Header.ContentLength())
 		return err
 	}
+	// For ReadStream. An io.Closer is left out, because fasthttp would close it once more with the user values. The
+	// streams of its server are none.
+	if _, closer := stream.(io.Closer); !closer {
+		req.SetUserValue(readKey{}, stream)
+	}
 	return nil
+}
+
+// ReadStream returns the stream that Buffer has read to its end for req, or nil.
+func ReadStream(req *fasthttp.Request) io.Reader {
+	stream, ok := req.UserValue(readKey{}).(io.Reader)
+	if !ok {
+		return nil
+	}
+	return stream
 }
 
 // MultipartForm is req.MultipartFormWithLimit, except that a failed parse of a streamed body is final: fasthttp leaves

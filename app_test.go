@@ -1887,15 +1887,20 @@ func Test_App_IsShuttingDown_ClosesConnections(t *testing.T) {
 	for i := range fieldname.MaxTrailers {
 		trailers = append(trailers, "X-"+strconv.Itoa(i))
 	}
-	const form = "--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nb\r\n--b--\r\n"
+	const (
+		multipart = "Content-Type: multipart/form-data; boundary=b\r\n"
+		form      = "--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nb\r\n--b--\r\n"
+	)
 	chunks := func(body string) string {
 		return fmt.Sprintf("Transfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n0\r\n\r\n", len(body), body)
 	}
 	// fasthttp takes in the first 8 KB of a body with a declared length before it calls the handler.
-	sized, chunked := "Content-Length: 10000\r\n\r\n"+strings.Repeat("a", 10000), chunks("data")
+	data := strings.Repeat("a", 10000)
+	sized, chunked := "Content-Length: 10000\r\n\r\n"+data, chunks("data")
 	requests := []struct {
 		name, line, rest string
-		want             int // StatusOK if 0
+		body             string // not checked if empty
+		want             int    // StatusOK if 0
 		staysOpen        bool
 	}{
 		{name: "handler", line: "GET /"},
@@ -1916,11 +1921,11 @@ func Test_App_IsShuttingDown_ClosesConnections(t *testing.T) {
 		{name: "chunked upload", line: "POST /upload?read=body", rest: chunked},
 		{name: "unread chunked upload", line: "POST /upload", rest: chunked, staysOpen: true},
 		{name: "closed chunked upload", line: "POST /upload?read=close", rest: chunked, staysOpen: true},
-		{
-			name: "chunked form", line: "POST /upload?read=form", staysOpen: true,
-			rest: "Content-Type: multipart/form-data; boundary=b\r\n" + chunks(form),
-		},
+		{name: "replaced chunked upload", line: "POST /upload?read=replace", rest: chunked, staysOpen: true},
+		{name: "chunked form", line: "POST /upload?read=body", rest: multipart + chunks(form)},
+		{name: "parsed chunked form", line: "POST /upload?read=form", rest: multipart + chunks(form), staysOpen: true},
 		{name: "streamed response", line: "POST /upload?read=body&answer=stream", rest: sized},
+		{name: "streamed response to a form", line: "POST /upload?read=body&answer=stream", rest: multipart + sized},
 		{
 			name: "streamed response without a body", line: "POST /upload?answer=stream",
 			rest: "Content-Length: 0\r\n\r\n",
@@ -1933,8 +1938,11 @@ func Test_App_IsShuttingDown_ClosesConnections(t *testing.T) {
 			name: "streamed response to a replaced upload", line: "POST /upload?read=replace&answer=stream",
 			rest: sized, staysOpen: true,
 		},
-		{name: "echo", line: "POST /upload?answer=echo", rest: sized, staysOpen: true},
-		{name: "echo of a closed upload", line: "POST /upload?read=close&answer=echo", rest: sized, staysOpen: true},
+		{name: "echo", line: "POST /upload?answer=echo", rest: sized, body: data, staysOpen: true},
+		{
+			name: "echo of a closed upload", line: "POST /upload?read=close&answer=echo",
+			rest: sized, body: data, staysOpen: true,
+		},
 	}
 	for _, shuttingDown := range []bool{false, true} {
 		for _, a := range apps {
@@ -1966,7 +1974,8 @@ func Test_App_IsShuttingDown_ClosesConnections(t *testing.T) {
 					case "close": // as fasthttp's client does with a body it could not forward
 						err = c.Request().CloseBodyStream()
 					case "replace":
-						c.Request().SetBodyStream(nil, 0)
+						c.Request().SetBodyStream(strings.NewReader(data), 0)
+						c.Body()
 					}
 					if err != nil {
 						return err
@@ -1999,6 +2008,7 @@ func Test_App_IsShuttingDown_ClosesConnections(t *testing.T) {
 						responses, after := rawExchange(t, ln, raw, map[bool]int{false: 2, true: 1}[closes])
 						require.Equal(t, cmp.Or(r.want, StatusOK), responses[0].status)
 						require.Equal(t, closes, responses[0].closes)
+						require.Equal(t, cmp.Or(r.body, responses[0].body), responses[0].body)
 						require.Equal(t, connClosed, after)
 					})
 				}
@@ -2040,6 +2050,35 @@ func Test_App_IsShuttingDown_AnswersPartialUpload(t *testing.T) {
 	require.NoError(t, err)
 	apptest.Recv(t, answered, listenWait)
 	require.Equal(t, StatusOK, fctx.Response.StatusCode())
+}
+
+type readerFunc func(p []byte) (int, error)
+
+func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
+
+// A caller of App.Handler can stream a body from any reader, also from one whose type cannot be compared. That must not
+// panic, but such a body is not known to have been read.
+func Test_App_IsShuttingDown_OtherReaders(t *testing.T) {
+	t.Parallel()
+	app := New(Config{StreamRequestBody: true})
+	app.Post("/", func(c Ctx) error { return c.Send(c.Body()) })
+	startRawServer(t, app)
+	holdShutdown(t, app)
+
+	for _, size := range []int{-1, len("data")} {
+		for _, comparable := range []bool{true, false} {
+			var upload io.Reader = strings.NewReader("data")
+			if !comparable {
+				upload = readerFunc(upload.Read)
+			}
+			fctx := &fasthttp.RequestCtx{}
+			fctx.Request.Header.SetMethod(MethodPost)
+			fctx.Request.SetBodyStream(upload, size)
+			app.Handler()(fctx)
+			require.Equal(t, "data", string(fctx.Response.Body()))
+			require.Equal(t, comparable, fctx.Response.ConnectionClose())
+		}
+	}
 }
 
 // An upgraded connection outlives its response, so a shutdown must not add "Connection: close" to that response. If it
