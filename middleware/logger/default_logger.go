@@ -181,8 +181,8 @@ func beforeHandlerFunc(cfg *Config) {
 		return
 	}
 
-	// If colors are enabled, check terminal compatibility
-	if cfg.areColorsEnabled && cfg.Stream == os.Stdout {
+	// On stdout, check terminal compatibility and strip colors when asked
+	if cfg.Stream == os.Stdout {
 		cfg.Stream = colorable.NewColorableStdout()
 		if !cfg.ForceColors && (os.Getenv("TERM") == "dumb" || os.Getenv("NO_COLOR") == "1" || (!isatty.IsTerminal(os.Stdout.Fd()) && !isatty.IsCygwinTerminal(os.Stdout.Fd()))) {
 			cfg.Stream = colorable.NewNonColorable(os.Stdout)

@@ -115,11 +115,25 @@ func Test_beforeHandlerFunc_StdoutColorSelection(t *testing.T) {
 		require.Same(t, buf, cfg.Stream)
 	})
 
-	t.Run("colors disabled is left alone", func(t *testing.T) {
+	t.Run("colors disabled still strips colors on stdout", func(t *testing.T) {
+		t.Setenv("TERM", "xterm")
+		t.Setenv("NO_COLOR", "1")
 		cfg := stdoutCfg()
 		cfg.areColorsEnabled = false
 		beforeHandlerFunc(cfg)
-		require.Same(t, os.Stdout, cfg.Stream)
+		require.True(t, isPlain(cfg.Stream))
+	})
+
+	t.Run("copied config with colors disabled strips colors on stdout", func(t *testing.T) {
+		t.Setenv("TERM", "xterm")
+		t.Setenv("NO_COLOR", "")
+		cfg := ConfigDefault
+		cfg.DisableColors = true
+		cfg.Format = "${red}${status}${reset} ${path}\n"
+		cfg = configDefault(cfg)
+		require.False(t, cfg.areColorsEnabled)
+		beforeHandlerFunc(&cfg)
+		require.True(t, isPlain(cfg.Stream))
 	})
 
 	t.Run("nil config", func(t *testing.T) { require.NotPanics(t, func() { beforeHandlerFunc(nil) }) })
