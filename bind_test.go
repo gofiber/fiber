@@ -3509,7 +3509,8 @@ func Test_Bind_Body_DecoderPanic(t *testing.T) {
 	type list struct {
 		Tags []string `msgpack:"tags"`
 	}
-	app := New(Config{MsgPackDecoder: msgpack.Unmarshal})
+	// msgpack returns an error for the body that made it panic before v3.3.1, so a decoder that panics stands in for it.
+	app := New(Config{MsgPackDecoder: func([]byte, any) error { panic("index out of range") }})
 	for _, tc := range []struct {
 		bind        func(b *Bind, out any) error
 		out         any
