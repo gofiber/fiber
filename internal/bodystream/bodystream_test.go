@@ -146,6 +146,9 @@ func Test_ReadStream(t *testing.T) {
 	require.Same(t, stream, ReadStream(&req))
 	req.SetBodyString("other data")
 	require.Same(t, stream, ReadStream(&req), "the body on the request does not matter")
+	req.SetBodyStream(strings.NewReader("other data"), -1)
+	require.NoError(t, Buffer(&req, limit))
+	require.Same(t, stream, ReadStream(&req), "the first stream counts")
 
 	// fasthttp's server resets the request before it reads the next one.
 	req.Reset()
