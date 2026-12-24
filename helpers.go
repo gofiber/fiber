@@ -312,7 +312,6 @@ func getGroupPath(prefix, path string) string {
 // same or lower specificity per RFC 9110 §12.5.1.
 const (
 	matchWildcard = 1 // "*" / trailing-"*" prefix / language "*"
-	matchPrefix   = 2 // language subtag prefix, e.g. "en" matching "en-US"
 	matchExact    = 3 // exact, case-insensitive match
 
 	// Media ranges rank by their coarse class first and by the number of
@@ -350,9 +349,10 @@ func acceptsOffer(spec, offer string, _ headerParams) int {
 // followed by a hyphen. The comparison is case-insensitive. Only a single "*"
 // as the entire range is allowed. Any "*" appearing after a hyphen renders the
 // range invalid and will not match.
-// It returns the match specificity (0 = no match): "*" is least specific, a
-// prefix match ("en" for "en-US") is more specific, and an exact match is most
-// specific — so an explicit "en-US;q=0" can override a positive "en".
+// It returns the match specificity (0 = no match): "*" is least specific, and
+// otherwise the specificity grows with the number of range subtags, so "zh-Hant"
+// outranks "zh" for "zh-Hant-TW" and an explicit "en-US;q=0" can override a
+// positive "en". An exact match is the deepest range that can match.
 func acceptsLanguageOfferBasic(spec, offer string, _ headerParams) int {
 	if spec == "*" {
 		return matchWildcard
@@ -360,13 +360,9 @@ func acceptsLanguageOfferBasic(spec, offer string, _ headerParams) int {
 	if strings.IndexByte(spec, '*') >= 0 {
 		return 0
 	}
-	if utils.EqualFold(spec, offer) {
-		return matchExact
-	}
-	if len(offer) > len(spec) &&
-		utils.HasPrefixFold(offer, spec) &&
-		offer[len(spec)] == '-' {
-		return matchPrefix
+	if utils.EqualFold(spec, offer) ||
+		(len(offer) > len(spec) && utils.HasPrefixFold(offer, spec) && offer[len(spec)] == '-') {
+		return matchWildcard + 1 + strings.Count(spec, "-")
 	}
 	return 0
 }
