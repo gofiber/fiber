@@ -124,3 +124,35 @@ func Test_beforeHandlerFunc_StdoutColorSelection(t *testing.T) {
 
 	t.Run("nil config", func(t *testing.T) { require.NotPanics(t, func() { beforeHandlerFunc(nil) }) })
 }
+
+// A Config copied from ConfigDefault carries the unexported color flag, so
+// DisableColors and a custom stream must still turn colors off.
+func Test_Logger_ColorsOffForConfigDefaultCopy(t *testing.T) {
+	t.Parallel()
+	colors := fiber.DefaultColors
+
+	for _, tc := range []struct {
+		edit func(*Config)
+		name string
+	}{
+		{name: "custom stream", edit: func(cfg *Config) { cfg.Stream = &bytes.Buffer{} }},
+		{name: "DisableColors", edit: func(cfg *Config) { cfg.DisableColors = true }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := ConfigDefault
+			tc.edit(&cfg)
+			require.False(t, configDefault(cfg).areColorsEnabled)
+		})
+	}
+
+	t.Run("custom stream output", func(t *testing.T) {
+		t.Parallel()
+		cfg := ConfigDefault
+		app, buf := loggerTestApp(t, &cfg)
+		app.Get("/", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
+		apptest.Expect(t, app, "/", fiber.StatusOK)
+		require.Contains(t, buf.String(), "| 200 |")
+		require.NotContains(t, buf.String(), colors.Green)
+	})
+}
