@@ -51,12 +51,12 @@ type refusingValidator struct{}
 
 func (refusingValidator) Validate(any) error { return errors.New("invalid") }
 
-// dump returns the response of app to a request for "/" as it is sent, without the Date header.
-func dump(tb testing.TB, app *fiber.App, method string) string {
+// dump returns the response of app to req as it is sent, without the Date header.
+func dump(tb testing.TB, app *fiber.App, req *http.Request) string {
 	tb.Helper()
-	resp := apptest.Do(tb, app, apptest.Req(method, "/"))
+	resp := apptest.Do(tb, app, req)
 	resp.Header.Del(fiber.HeaderDate)
-	raw, err := httputil.DumpResponse(resp, method != fiber.MethodHead)
+	raw, err := httputil.DumpResponse(resp, req.Method != fiber.MethodHead)
 	require.NoError(tb, err)
 	return string(raw)
 }
@@ -182,7 +182,7 @@ func Test_Any_UndoesARefusal(t *testing.T) {
 				respond := func(methods ...fiber.Handler) string {
 					app := fiber.New(fiber.Config{Views: bindViews{}, StructValidator: refusingValidator{}})
 					app.Get("/", before, combine.Any(methods...), tc.handler)
-					return dump(t, app, fiber.MethodGet)
+					return dump(t, app, apptest.Req(fiber.MethodGet, "/"))
 				}
 				want := respond(pass)
 				require.Equal(t, want, respond(tc.refusal, pass))
@@ -280,7 +280,7 @@ func Test_Any_StreamFromInFrontOfTheGroup(t *testing.T) {
 	respond := func(method string, handlers ...any) string {
 		app := fiber.New()
 		app.Get("/", handlers[0], append(handlers[1:], func(fiber.Ctx) error { return nil })...)
-		return dump(t, app, method)
+		return dump(t, app, apptest.Req(method, "/"))
 	}
 	unauthorized := func(fiber.Ctx) error { return fiber.ErrUnauthorized }
 	for _, method := range []string{fiber.MethodGet, fiber.MethodHead} {

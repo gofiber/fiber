@@ -7,6 +7,7 @@ import (
 	"github.com/valyala/fasthttp"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/gofiber/fiber/v3/middleware/combine"
 )
 
@@ -57,19 +58,14 @@ func Benchmark_Combine(b *testing.B) {
 	}
 }
 
-// Not parallel: testing.AllocsPerRun panics in a parallel test. The lowest count of many single runs is what matters,
-// since a sync.Pool drops values at random under the race detector.
+// Not parallel: apptest.FewestAllocs runs testing.AllocsPerRun, which panics in a parallel test.
 func Test_DoesNotAllocate(t *testing.T) {
 	for _, tc := range chains() {
 		handler, fctx := newRequest(tc.handlers)
-		fewest := testing.AllocsPerRun(1, func() { handler(fctx) })
-		for range 200 {
-			fewest = min(fewest, testing.AllocsPerRun(1, func() {
-				fctx.Response.Reset()
-				handler(fctx)
-			}))
-		}
+		require.Zero(t, apptest.FewestAllocs(200, 1, func() {
+			fctx.Response.Reset()
+			handler(fctx)
+		}), tc.name)
 		require.Equal(t, tc.status, fctx.Response.StatusCode())
-		require.Zero(t, fewest, tc.name)
 	}
 }

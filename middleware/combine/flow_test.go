@@ -277,7 +277,7 @@ func Test_All_IsAStack(t *testing.T) {
 			respond := func(handlers ...any) string {
 				app := fiber.New()
 				app.Get("/", handlers[0], append(handlers[1:], trace("handler", func(c fiber.Ctx) error { return c.SendString(granted) }))...)
-				return dump(t, app, fiber.MethodGet)
+				return dump(t, app, apptest.Req(fiber.MethodGet, "/"))
 			}
 			stack := make([]any, len(tc.handlers))
 			for i, handler := range tc.handlers {

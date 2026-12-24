@@ -217,5 +217,29 @@ func Test_Any_LastHandlerOverridesTheAnswer(t *testing.T) {
 		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "no such page"})
 	}), func(c fiber.Ctx) error { return c.SendString(granted) })
 
-	apptest.ExpectBody(t, app, "/", fiber.StatusNotFound, `{"error":"no such page"}`)
+	resp := apptest.ExpectBody(t, app, "/", fiber.StatusNotFound, `{"error":"no such page"}`)
+	require.Equal(t, []string{basic}, resp.Header.Values(fiber.HeaderWWWAuthenticate), "the client may still log in")
+}
+
+// Any does not ask the app's ErrorHandler whether an error is a refusal: only one with a *fiber.Error in it is.
+func Test_Any_ErrorHandlerIsNotAsked(t *testing.T) {
+	t.Parallel()
+	errToken := errors.New("no token")
+	for _, tc := range []struct {
+		err        error
+		name, body string
+	}{
+		{name: "own error", err: errToken, body: "mapped: no token"},
+		{name: "with a refusal in it", err: fmt.Errorf("%w: %w", fiber.ErrUnauthorized, errToken), body: "last"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New(fiber.Config{ErrorHandler: func(c fiber.Ctx, err error) error {
+				return c.Status(fiber.StatusUnauthorized).SendString("mapped: " + err.Error())
+			}})
+			app.Get("/", combine.Any(func(fiber.Ctx) error { return tc.err }, refuse("last")))
+
+			apptest.ExpectBody(t, app, "/", fiber.StatusUnauthorized, tc.body)
+		})
+	}
 }

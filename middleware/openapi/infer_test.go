@@ -443,9 +443,15 @@ func Test_OpenAPI_CombinedMiddleware(t *testing.T) {
 			}
 		})
 	}
-	require.True(t, cfg.Middleware[0].Parameters[0].Required, "the config is not changed")
-
 	spec := rfSpec(t, func(app *fiber.App) {
+		app.Post("/any", combine.Any(key, own), listUsers)
+		app.Post("/all", combine.All(key, own), listUsers)
+	}, cfg)
+	for path, required := range map[string]bool{"/any": false, "/all": true} {
+		param := chainParams(t, modelOperation(t, spec, path, "post"))["header:X-Tenant"]
+		require.Equal(t, required, param["required"], "%s: a route does not change what the next one documents", path)
+	}
+	spec = rfSpec(t, func(app *fiber.App) {
 		app.Get("/x", combine.Any(network, combine.All(limiter.New(), password)), requestid.New(), listUsers)
 	})
 	responses := chainResponses(t, modelOperation(t, spec, "/x", "get"))

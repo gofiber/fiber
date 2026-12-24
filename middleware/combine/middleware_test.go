@@ -5,8 +5,9 @@ import (
 	"encoding/base64"
 	"fmt"
 	"net/http"
-	"net/http/httputil"
+	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -187,13 +188,34 @@ func Test_Any_AfterMiddlewareRefused(t *testing.T) {
 			respond := func(method fiber.Handler) string {
 				app := fiber.New(officeConfig())
 				app.Post("/", method, whoami)
-				resp := apptest.Expect(t, app, apptest.Req(fiber.MethodPost, "/", apptest.WithHeader(keyHeader, "service")), fiber.StatusOK)
-				resp.Header.Del(fiber.HeaderDate)
-				raw, err := httputil.DumpResponse(resp, true)
-				require.NoError(t, err)
-				return string(raw)
+				return dump(t, app, apptest.Req(fiber.MethodPost, "/", apptest.WithHeader(keyHeader, "service")))
 			}
-			require.Equal(t, respond(newAPIKey()), respond(combine.Any(refused, newAPIKey())))
+			want := respond(newAPIKey())
+			require.Contains(t, want, "200 OK")
+			require.Equal(t, want, respond(combine.Any(refused, newAPIKey())))
+		})
+	}
+}
+
+// A method that read the request body leaves it for the next one and for the handler, also if the server streams it.
+func Test_Any_RequestBody(t *testing.T) {
+	t.Parallel()
+	const form = "old=wrong&new=service"
+	field := func(name string) fiber.Handler {
+		return keyauth.New(keyauth.Config{
+			Extractor: extractors.FromForm(name),
+			Validator: func(_ fiber.Ctx, key string) (bool, error) { return key == "service", nil },
+		})
+	}
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("streamed %v", stream), func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New(fiber.Config{StreamRequestBody: stream})
+			app.Post("/", combine.Any(field("old"), field("new")), func(c fiber.Ctx) error { return c.Send(c.Body()) })
+
+			req := httptest.NewRequest(fiber.MethodPost, "/", strings.NewReader(form))
+			req.Header.Set(fiber.HeaderContentType, fiber.MIMEApplicationForm)
+			apptest.ExpectBody(t, app, req, fiber.StatusOK, form)
 		})
 	}
 }

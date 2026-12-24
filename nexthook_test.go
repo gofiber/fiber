@@ -183,8 +183,7 @@ func Test_NextHook_RestartRoutingGivenUpOn(t *testing.T) {
 func Test_NextHook_ReleaseRemovesIt(t *testing.T) {
 	t.Parallel()
 	app := New()
-	c, ok := app.AcquireCtx(&fasthttp.RequestCtx{}).(*DefaultCtx)
-	require.True(t, ok)
+	c := apptest.CtxAs[*DefaultCtx](t, app)
 	ctx := nexthook.Of(c)
 	ctx.SetHook(&countingHook{})
 	before := ctx.Abandons()
@@ -197,7 +196,6 @@ func Test_NextHook_ReleaseRemovesIt(t *testing.T) {
 	require.False(t, c.stopped.Load())
 	c.Reset(&fasthttp.RequestCtx{})
 	require.Zero(t, c.indexHandler)
-	app.ReleaseCtx(c)
 }
 
 // What a handler sets on the context for the rest of the request can be undone, whether or not it replaced something.
