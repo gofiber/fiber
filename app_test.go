@@ -1910,10 +1910,15 @@ func Test_App_IsShuttingDown_ClosesConnections(t *testing.T) {
 		{name: "upload", line: "POST /upload", rest: sized, want: StatusOK},
 		{name: "chunked upload", line: "POST /upload", rest: chunked, want: StatusOK},
 		{name: "streamed upload", line: "POST /stream", rest: sized, want: StatusOK},
-		{name: "upload in a streamed response", line: "POST /echo", rest: sized, want: StatusOK, staysOpen: true},
+		{name: "upload and a streamed response", line: "POST /upload?stream=1", rest: sized, want: StatusOK},
+		{name: "upload streamed back", line: "POST /echo", rest: sized, want: StatusOK, staysOpen: true},
 		{name: "unread upload", line: "POST /unread", rest: sized, want: StatusUnauthorized, staysOpen: true},
 		{name: "unread chunked upload", line: "POST /unread", rest: chunked, want: StatusUnauthorized, staysOpen: true},
 		{name: "closed unread upload", line: "POST /closed", rest: sized, want: StatusUnauthorized, staysOpen: true},
+		{
+			name: "closed unread upload and a streamed response", line: "POST /closed?stream=1", rest: sized,
+			want: StatusUnauthorized, staysOpen: true,
+		},
 	}
 	for _, shuttingDown := range []bool{false, true} {
 		for _, a := range apps {
@@ -1932,7 +1937,16 @@ func Test_App_IsShuttingDown_ClosesConnections(t *testing.T) {
 					go c.Response().Reset() // the abandoned handler still writes; -race would catch a conflict
 					return nil
 				})
-				app.Post("/upload", func(c Ctx) error { return c.Send(c.Body()) })
+				answer := func(c Ctx, status int) error {
+					if c.Query("stream") != "" {
+						return c.Status(status).SendStream(strings.NewReader("streamed"))
+					}
+					return c.SendStatus(status)
+				}
+				app.Post("/upload", func(c Ctx) error {
+					c.Body()
+					return answer(c, StatusOK)
+				})
 				app.Post("/stream", func(c Ctx) error {
 					_, err := io.Copy(io.Discard, c.BodyStream())
 					return errors.Join(err, c.SendStatus(StatusOK))
@@ -1946,7 +1960,7 @@ func Test_App_IsShuttingDown_ClosesConnections(t *testing.T) {
 				})
 				app.Post("/unread", func(c Ctx) error { return c.SendStatus(StatusUnauthorized) })
 				app.Post("/closed", func(c Ctx) error { // as fasthttp's client does with a body it could not forward
-					return errors.Join(c.Request().CloseBodyStream(), c.SendStatus(StatusUnauthorized))
+					return errors.Join(c.Request().CloseBodyStream(), answer(c, StatusUnauthorized))
 				})
 				mounted.Get("/", ok)
 				app.Use("/mounted", mounted)

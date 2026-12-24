@@ -1171,10 +1171,12 @@ func sizedUpload(req *fasthttp.Request) io.Reader {
 // uploadLeft reports whether the handlers left some of the request's body unread. If upload cannot be asked, a body
 // stream that is still on the request counts as unread.
 func uploadLeft(rctx *fasthttp.RequestCtx, upload io.Reader) bool {
+	onRequest := rctx.Request.IsBodyStream()
 	// ConnRequestNum is 0 for a request that fasthttp's server did not read. Its stream can be of any type, and an
-	// empty read of it could wait. A response stream may be reading upload on another goroutine.
-	if upload == nil || rctx.ConnRequestNum() == 0 || rctx.Response.IsBodyStream() {
-		return rctx.Request.IsBodyStream()
+	// empty read of it could wait. While upload is still on the request, a response stream may be reading it on
+	// another goroutine.
+	if upload == nil || rctx.ConnRequestNum() == 0 || (onRequest && rctx.Response.IsBodyStream()) {
+		return onRequest
 	}
 	// An empty read does not wait for the client. It returns io.EOF once nothing is left to read.
 	_, err := upload.Read(nil)
