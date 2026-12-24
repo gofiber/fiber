@@ -1247,8 +1247,9 @@ func (r *DefaultRes) Render(name string, bind any, layouts ...string) error {
 			// With no engine of its own the search goes on above the owner, as
 			// it does for an ordinary mount — but not through a mount the
 			// owner supersedes, which did not serve the request and whose
-			// engine is not the owner's to borrow.
-			if domain.supersedes(mountDepth(prefix), app) {
+			// engine is not the owner's to borrow. The top-level app is around
+			// every owner.
+			if prefix != "" && domain.supersedes(mountDepth(prefix), app) {
 				continue
 			}
 		}

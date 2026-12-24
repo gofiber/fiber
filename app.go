@@ -1920,7 +1920,7 @@ func (app *App) ErrorHandler(ctx Ctx, err error) error {
 		}
 	}
 
-	defer ctx.nextReturned(err) // for a middleware that called this, and goes on
+	defer ctx.nextDone() // for a middleware that called this, and goes on
 	if mountedErrHandler != nil {
 		return mountedErrHandler(ctx, err)
 	}
@@ -2116,6 +2116,8 @@ func (app *App) answerRefusedRequest(fctx *fasthttp.RequestCtx, err error) {
 		fctx.Response.ResetBody()
 	}
 
+	// The error is the server's, not one of the route the chain ended at.
+	c.nextOK()
 	if catch := app.ErrorHandler(c, err); catch != nil {
 		log.Errorf("serverErrorHandler: failed to call ErrorHandler: %v", catch)
 		_ = c.SendStatus(StatusInternalServerError) //nolint:errcheck // It is fine to ignore the error here

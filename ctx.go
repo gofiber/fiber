@@ -84,7 +84,7 @@ type DefaultCtx struct {
 	sentHead               bool                         // The client sent HEAD and a Method override took it off the request
 	pathSwapped            bool                         // A Path override took pathSpare in this request
 	isNextDone             bool                         // Next has returned, so the handler that runs may not be one of route
-	isNextOK               bool                         // Next has returned without an error
+	isNextOK               bool                         // Next has returned without an error, or found no route
 }
 
 // TLSHandler hosts the callback hooks Fiber invokes while negotiating TLS
@@ -380,13 +380,18 @@ func (c *DefaultCtx) Next() error {
 	}
 
 	c.isNextDone, c.isNextOK = false, false // a middleware can call Next again
+	defer c.nextDone()                      // also when a handler panics
 	if c.handlerCtx != nil {
-		_, err := c.app.nextCustom(c.handlerCtx)
-		c.nextReturned(err)
+		matched, err := c.app.nextCustom(c.handlerCtx)
+		if err == nil || !matched {
+			c.nextOK()
+		}
 		return err
 	}
-	_, err := c.app.next(c)
-	c.nextReturned(err)
+	matched, err := c.app.next(c)
+	if err == nil || !matched {
+		c.nextOK()
+	}
 	return err
 }
 
@@ -401,13 +406,18 @@ func (c *DefaultCtx) RestartRouting() error {
 	// Path may have changed; invalidate the lookahead index
 	c.firstMatchIndex = -1
 	c.isNextDone, c.isNextOK = false, false
+	defer c.nextDone()
 	if c.handlerCtx != nil {
-		_, err := c.app.nextCustom(c.handlerCtx)
-		c.nextReturned(err)
+		matched, err := c.app.nextCustom(c.handlerCtx)
+		if err == nil || !matched {
+			c.nextOK()
+		}
 		return err
 	}
-	_, err := c.app.next(c)
-	c.nextReturned(err)
+	matched, err := c.app.next(c)
+	if err == nil || !matched {
+		c.nextOK()
+	}
 	return err
 }
 
@@ -1221,13 +1231,16 @@ func (c *DefaultCtx) getMatched() bool {
 	return c.isMatched
 }
 
-// nextReturned notes that Next has returned err to a middleware. It is small enough to be inlined into Next.
-func (c *DefaultCtx) nextReturned(err error) {
-	if c.isAbandoned.Load() {
-		return // the handler a timeout gave up on may still run, and note it too
+// nextDone notes that Next is over for a middleware, which may go on.
+func (c *DefaultCtx) nextDone() {
+	if !c.isAbandoned.Load() { // the handler a timeout gave up on may still run, and note it too
+		c.isNextDone = true
 	}
-	c.isNextDone = true
-	if err == nil {
+}
+
+// nextOK notes that an error from now on is not one of the last route.
+func (c *DefaultCtx) nextOK() {
+	if !c.isAbandoned.Load() {
 		c.isNextOK = true
 	}
 }

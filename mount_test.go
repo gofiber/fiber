@@ -20,6 +20,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/valyala/fasthttp"
 )
 
 // Test_App_Mount_ExpansionLockOrder checks that a parent expanding the mounts of a sub-app takes the sub-app's
@@ -1093,6 +1094,23 @@ func Test_App_Mount_SharedPath(t *testing.T) {
 			want: map[string]string{"/api/bare/fail": "a", "/api/bare/view": "a", "/api/b/fail": "b", "/api/none": "b"},
 		},
 		{
+			name: "an app without settings on a domain",
+			mount: func(app, _, _, bare *App) {
+				app.Domain("example.com").Use("/", bare)
+			},
+			want: map[string]string{"/bare/fail": "root", "/bare/view": "root"},
+		},
+		{
+			name: "two apps at the root of one without settings on a domain",
+			mount: func(app, _, _, bare *App) {
+				site := New()
+				site.Use(bare)
+				site.Use(New())
+				app.Domain("example.com").Use("/", site)
+			},
+			want: map[string]string{"/bare/fail": "root", "/bare/view": "root"},
+		},
+		{
 			name: "a domain mount below the path of another app",
 			mount: func(app, a, _, bare *App) {
 				app.Use("/api", a)
@@ -1158,6 +1176,7 @@ func Test_App_Mount_SharedPath_AfterNext(t *testing.T) {
 		{name: "renders", target: "/api/a/ok", views: "root", middleware: func(c Ctx) error { return errors.Join(c.Next(), page(c)) }},
 		{name: "fails", target: "/api/a/ok", handler: "root", views: "root", middleware: func(c Ctx) error { return errors.Join(c.Next(), ErrConflict) }},
 		{name: "is a route that restarts the routing", target: "/restart", views: "root"},
+		{name: "is a route that restarts the routing to a 404", target: "/api/a/restart", handler: "root", views: "root"},
 		{name: "is a handler of the route itself", target: "/api/a/two", views: "a"},
 		{name: "restarts the routing after a 404", target: "/api/none?to=/api/a/view", views: "a", middleware: restart},
 		{name: "restarts the routing after an answer", target: "/api/a/ok?to=/api/a/fail", handler: "a", views: "a", middleware: restart},
@@ -1187,6 +1206,17 @@ func Test_App_Mount_SharedPath_AfterNext(t *testing.T) {
 			middleware: func(c Ctx) error { return errors.Join(c.App().ErrorHandler(c, c.Next()), page(c)) },
 		},
 		{
+			name: "renders after a panic", target: "/api/a/panic", views: "root",
+			middleware: func(c Ctx) (err error) { //nolint:nonamedreturns // recover sets it
+				defer func() {
+					if recover() != nil {
+						err = page(c)
+					}
+				}()
+				return c.Next()
+			},
+		},
+		{
 			name: "recovers from a panic", target: "/api/a/panic", handler: "a", views: "a",
 			middleware: func(c Ctx) (err error) { //nolint:nonamedreturns // recover sets it
 				defer func() {
@@ -1206,6 +1236,10 @@ func Test_App_Mount_SharedPath_AfterNext(t *testing.T) {
 				a.Get("/a/ok", testEmptyHandler)
 				a.Get("/a/two", func(c Ctx) error { return errors.Join(c.Next(), page(c)) }, testEmptyHandler)
 				a.Get("/a/panic", func(Ctx) error { panic("boom") })
+				a.Get("/a/restart", func(c Ctx) error {
+					c.Path("/api/none")
+					return c.RestartRouting()
+				})
 				a.Get("/a/again/:to", testEmptyHandler)
 				a.Get("/a/again/fail", domainTestBoom)
 				a.Get("/a/again/view", page)
@@ -1228,7 +1262,8 @@ func Test_App_Mount_SharedPath_AfterNext(t *testing.T) {
 }
 
 // Test_App_Mount_SharedPath_RefusedRequest verifies that a request the server refuses is not answered in place when the
-// error handler for it is the one of an app around the one that is listed for the path.
+// error handler for it is the one of an app around the one that is listed for the path. The error is not one of the
+// middleware that ended the chain, so the app mounted last answers.
 func Test_App_Mount_SharedPath_RefusedRequest(t *testing.T) {
 	t.Parallel()
 	app, a := New(), sharedPathApp("a")
@@ -1236,6 +1271,20 @@ func Test_App_Mount_SharedPath_RefusedRequest(t *testing.T) {
 	app.Use(a)
 	app.Handler()
 	require.True(t, app.hasCustomErrorHandler())
+
+	app = New(Config{BodyLimit: 8})
+	handler := make(chan string, 1)
+	for _, name := range []string{"a", "b"} {
+		sub := New(Config{ErrorHandler: func(Ctx, error) error {
+			handler <- name
+			return nil
+		}})
+		sub.Use(func(Ctx) error { return ErrUnauthorized })
+		app.Use("/api", sub)
+	}
+	_, err := app.Test(httptest.NewRequest(MethodPost, "/api", strings.NewReader(strings.Repeat("x", 64))))
+	require.ErrorIs(t, err, fasthttp.ErrBodyTooLarge)
+	require.Equal(t, "b", apptest.Recv(t, handler, 5*time.Second))
 }
 
 // Test_Ctx_Next_Abandoned verifies that Next notes nothing on a context whose handler a timeout gave up on, as that one

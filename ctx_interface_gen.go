@@ -291,8 +291,10 @@ type Ctx interface {
 	getPath() string
 	getValues() *[maxParams]string
 	getMatched() bool
-	// nextReturned notes that Next has returned err to a middleware. It is small enough to be inlined into Next.
-	nextReturned(err error)
+	// nextDone notes that Next is over for a middleware, which may go on.
+	nextDone()
+	// nextOK notes that an error from now on is not one of the last route.
+	nextOK()
 	// runningRoute returns the route whose handler runs, or nil when that is not known or the router found no route.
 	runningRoute() *Route
 	// failedRoute returns the route an error came from, or nil as runningRoute does, and has its ErrorHandler run as a
