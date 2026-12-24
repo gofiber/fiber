@@ -294,10 +294,12 @@ func Test_App_UseMountedErrorHandlerForBestPrefixMatch(t *testing.T) {
 	app.Use("/api", fiber)
 	app.Use(`/\l\o\n\g`, domainTestFailingApp(200, "of the longer path", "/"))
 	app.Use("/long/x", domainTestFailingApp(200, "of the deeper path", "/"))
+	app.Use("/long/x/y/z", New())
 
 	apptest.ExpectBody(t, app, "/api/sub", 200, "hi, i'm a custom sub fiber error")
 	apptest.ExpectBody(t, app, "/api/sub/third", 200, "hi, i'm a custom sub fiber error 2")
 	apptest.ExpectBody(t, app, "/long/x", 200, "of the deeper path")
+	apptest.ExpectBody(t, app, "/long/x/y/z", 200, "of the deeper path")
 }
 
 func Test_Mount_Route_Names(t *testing.T) {
@@ -1137,6 +1139,7 @@ func Test_App_Mount_SharedPath(t *testing.T) {
 func Test_App_Mount_SharedPath_AfterNext(t *testing.T) {
 	t.Parallel()
 	page := func(c Ctx) error { return c.Render("page", nil) }
+	twice := func(c Ctx) error { return errors.Join(c.Next(), c.Next()) }
 	restart := func(c Ctx) error {
 		err := c.Next()
 		if to := c.Query("to"); c.Path() != to {
@@ -1159,6 +1162,8 @@ func Test_App_Mount_SharedPath_AfterNext(t *testing.T) {
 		{name: "restarts the routing after a 404", target: "/api/none?to=/api/a/view", views: "a", middleware: restart},
 		{name: "restarts the routing after an answer", target: "/api/a/ok?to=/api/a/fail", handler: "a", views: "a", middleware: restart},
 		{name: "passes an error on", target: "/api/a/fail", handler: "a", views: "a", middleware: Ctx.Next},
+		{name: "goes on again to a route that fails", target: "/api/a/again/fail", handler: "a", views: "a", middleware: twice},
+		{name: "goes on again to a route that renders", target: "/api/a/again/view", views: "a", middleware: twice},
 		{
 			name: "replaces an error", target: "/api/a/fail", handler: "a", views: "a",
 			middleware: func(c Ctx) error {
@@ -1201,6 +1206,9 @@ func Test_App_Mount_SharedPath_AfterNext(t *testing.T) {
 				a.Get("/a/ok", testEmptyHandler)
 				a.Get("/a/two", func(c Ctx) error { return errors.Join(c.Next(), page(c)) }, testEmptyHandler)
 				a.Get("/a/panic", func(Ctx) error { panic("boom") })
+				a.Get("/a/again/:to", testEmptyHandler)
+				a.Get("/a/again/fail", domainTestBoom)
+				a.Get("/a/again/view", page)
 				if tc.middleware != nil {
 					app.Use(tc.middleware)
 				}

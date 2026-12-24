@@ -379,6 +379,7 @@ func (c *DefaultCtx) Next() error {
 		return c.route.Handlers[c.indexHandler](c)
 	}
 
+	c.isNextDone, c.isNextOK = false, false // a middleware can call Next again
 	if c.handlerCtx != nil {
 		_, err := c.app.nextCustom(c.handlerCtx)
 		c.nextReturned(err)

@@ -1881,6 +1881,7 @@ func (app *App) ErrorHandler(ctx Ctx, err error) error {
 	var (
 		mountedErrHandler  ErrorHandler
 		mountedErrApp      *App
+		mountedErrParts    int
 		mountedPrefixParts int
 	)
 
@@ -1888,9 +1889,10 @@ func (app *App) ErrorHandler(ctx Ctx, err error) error {
 		if app.mountCoversPath(prefix, ctx.getDetectionPath()) {
 			// Count slashes instead of splitting - more efficient
 			parts := mountDepth(prefix)
-			if (mountedErrHandler == nil || mountedPrefixParts < parts) && subApp.configured.ErrorHandler != nil {
+			if (mountedErrHandler == nil || mountedErrParts < parts) && subApp.configured.ErrorHandler != nil {
 				mountedErrHandler = subApp.config.ErrorHandler
 				mountedErrApp = subApp
+				mountedErrParts = parts
 			}
 			mountedPrefixParts = max(mountedPrefixParts, parts)
 		}
