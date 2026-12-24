@@ -169,6 +169,9 @@ type App struct {
 	// hasParamRoutes tracks whether any route consults the per-request slash
 	// count (rebuilt with the tree); when false the count is skipped entirely
 	hasParamRoutes bool
+	// sharesMountPath tracks whether several apps are mounted at one path, in
+	// which case each request keeps a handlerTrace
+	sharesMountPath bool
 	// shutdownPending is set by a shutdown that found no run to drain, and taken by
 	// the next run, which then returns without serving. Guarded by mutex.
 	shutdownPending bool
@@ -1884,9 +1887,18 @@ func (app *App) ErrorHandler(ctx Ctx, err error) error {
 		mountedPrefixParts int
 	)
 
+	if app.sharesMountPath {
+		// The settings of the app err came from apply, also to what its error handler renders.
+		trace := traceOf(ctx)
+		running := trace.running
+		trace.running = trace.origin(err)
+		defer func() { trace.running = running }()
+	}
+
+	owner := app.domainMountOwner(ctx)
 	// The depth of the handler is compared too: an escape can make the shallower of two mount paths the longer one.
 	handlerParts := -1
-	for prefix, subApp := range app.mountsFor(ctx) {
+	for prefix, subApp := range app.mountsFor(ctx, owner) {
 		if !app.mountCoversPath(prefix, ctx.getDetectionPath()) {
 			continue
 		}
@@ -1905,7 +1917,7 @@ func (app *App) ErrorHandler(ctx Ctx, err error) error {
 	// error handler cannot be picked by path alone. The owner is considered
 	// after the plain mounts, which lets a domain mount win a tie on path
 	// depth: it matched the host too, so it is the more specific of the two.
-	if owner := app.domainMountOwner(ctx); owner.outranks(mountedPrefixParts) {
+	if owner.outranks(mountedPrefixParts) {
 		// A plain mount the owner supersedes did not serve the request, so its
 		// handler is dropped rather than inherited. One enclosing the owner
 		// still does, and an owner configuring no handler of its own inherits
@@ -2118,6 +2130,9 @@ func (app *App) answerRefusedRequest(fctx *fasthttp.RequestCtx, err error) {
 		fctx.Response.ResetBody()
 	}
 
+	if app.sharesMountPath {
+		*traceOf(c) = handlerTrace{matched: c.getRoute()} // err came from none of the handlers
+	}
 	if catch := app.ErrorHandler(c, err); catch != nil {
 		log.Errorf("serverErrorHandler: failed to call ErrorHandler: %v", catch)
 		_ = c.SendStatus(StatusInternalServerError) //nolint:errcheck // It is fine to ignore the error here

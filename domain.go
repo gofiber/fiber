@@ -469,9 +469,7 @@ func (d *domainRouter) mount(prefix string, subApp *App) Router {
 
 	// Register the sub-app, and every app it has mounted, as domain mounts of
 	// the parent. They are kept out of appList so that their ErrorHandler and
-	// view engine only answer for hosts this domain matches, and so that two
-	// sub-apps mounted at the same path on different domains do not displace
-	// each other.
+	// view engine only answer for hosts this domain matches.
 	//
 	// Collect the mounts before taking the parent's lock, and hold only one
 	// app's lock at a time while doing it. App.mount writes these lists under
@@ -613,7 +611,7 @@ func (d *domainRouter) domainRoutes(dst, src *App, walk *domainClone) [][]*Route
 	// nor have to be the same length.
 	type sourceRoute struct {
 		route       *Route
-		owner       *App
+		owner       mountedApp
 		constraints []CustomConstraint
 		// src's own mark: the app that opted out may be flattened into src already
 		skipAutoHead bool
@@ -640,14 +638,17 @@ func (d *domainRouter) domainRoutes(dst, src *App, walk *domainClone) [][]*Route
 
 			// src is itself a wrapper when the sub-app had domain mounts of its
 			// own, and already knows the real app behind each of its routes.
-			owner := src.routeOwner(route)
-			if owner == nil {
-				owner = src
+			owner, mounted := src.mountFields.routeOwners[route]
+			around := walk.chain
+			if !mounted {
+				owner.app = src
+			} else if !src.mountFields.hostScopedRoutes {
+				around = append(slices.Clip(around), src)
 			}
 
 			stack[m][i] = sourceRoute{
 				route:        src.copyRoute(route),
-				owner:        owner,
+				owner:        mountedApp{app: owner.app, ancestors: slices.Concat(around, owner.ancestors)},
 				constraints:  src.routeConstraintsFor(route),
 				skipAutoHead: src.skipsAutoHeadFor(route),
 			}
@@ -712,7 +713,7 @@ func (d *domainRouter) domainRoutes(dst, src *App, walk *domainClone) [][]*Route
 			// Record the app the route came from, so a request that runs it
 			// resolves that app's config rather than one inferred from the host
 			// and the path.
-			dst.markRouteOwner(clonedRoute, mountedApp{app: source.owner})
+			dst.markRouteOwner(clonedRoute, source.owner)
 
 			if skipAutoHead || source.skipAutoHead {
 				dst.markSkipAutoHead(clonedRoute)

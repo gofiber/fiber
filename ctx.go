@@ -369,6 +369,10 @@ func (c *DefaultCtx) Next() error {
 	// Increment handler index
 	c.indexHandler++
 
+	if c.app.sharesMountPath {
+		return c.nextTraced(c.indexHandler < len(c.route.Handlers))
+	}
+
 	// Did we execute all route handlers?
 	if c.indexHandler < len(c.route.Handlers) {
 		if c.handlerCtx != nil {
@@ -395,6 +399,9 @@ func (c *DefaultCtx) RestartRouting() error {
 	c.indexRoute = -1
 	// Path may have changed; invalidate the lookahead index
 	c.firstMatchIndex = -1
+	if c.app.sharesMountPath {
+		return c.nextTraced(false)
+	}
 	if c.handlerCtx != nil {
 		_, err := c.app.nextCustom(c.handlerCtx)
 		return err
@@ -1212,12 +1219,8 @@ func (c *DefaultCtx) getMatched() bool {
 	return c.isMatched
 }
 
-// runningRoute returns the route whose handler runs, or nil when none does. Once the handlers of a route are through
-// and the router finds no other, which is a 404 or a 405, the route stays set as the last one that ran.
-func (c *DefaultCtx) runningRoute() *Route {
-	if c.route == nil || c.indexHandler >= len(c.route.Handlers) {
-		return nil
-	}
+// getRoute returns the route matched last, or nil when none was.
+func (c *DefaultCtx) getRoute() *Route {
 	return c.route
 }
 
