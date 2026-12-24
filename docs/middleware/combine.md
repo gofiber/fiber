@@ -83,6 +83,8 @@ app.Get("/orders", combine.Any(apiKey, userToken, func(c fiber.Ctx) error {
 }), listOrders)
 ```
 
+Your answer also carries the login challenges of the other handlers (see [When every handler refuses](#when-every-handler-refuses)). With Basic Auth in the group, for example, a `401` still makes a browser ask for the password. To leave the challenges out, delete the `WWW-Authenticate` header in a handler in front of the group, after its `c.Next()` returns.
+
 ## How it works
 
 ### Letting a request through
@@ -106,6 +108,7 @@ If you set a `SuccessHandler`, it has to call `c.Next()`, or the request counts 
 
 - The answer carries the `WWW-Authenticate` challenges of all the handlers, since each one names credentials that would work ([RFC 9110, Section 11.6.1](https://www.rfc-editor.org/rfc/rfc9110#section-11.6.1)). The same goes for `Proxy-Authenticate`.
 - If a handler breaks, meaning it answers with a `5xx` status or returns an error that is not a `*fiber.Error`, its answer is sent instead, so an outage of your user database does not look like a wrong password. That answer goes out without a body if the body is a stream of unknown length or of more than 64 KiB.
+- An error that is not a `*fiber.Error` counts as an outage even if your [`ErrorHandler`](../guide/error-handling.md#custom-error-handler) answers it with a `401`. If it only means that the credentials are missing or wrong, return `fmt.Errorf("%w: %w", fiber.ErrUnauthorized, err)` instead of `err`.
 
 ### What is undone after a refusal
 
