@@ -1887,17 +1887,19 @@ func Test_App_IsShuttingDown_ClosesConnections(t *testing.T) {
 	for i := range fieldname.MaxTrailers {
 		trailers = append(trailers, "X-"+strconv.Itoa(i))
 	}
-	const (
-		sized   = "Content-Length: 4\r\n\r\ndata"
-		chunked = "Transfer-Encoding: chunked\r\n\r\n4\r\ndata\r\n0\r\n\r\n"
-	)
+	const form = "--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nb\r\n--b--\r\n"
+	chunks := func(body string) string {
+		return fmt.Sprintf("Transfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n0\r\n\r\n", len(body), body)
+	}
+	// fasthttp takes in the first 8 KB of a body with a declared length before it calls the handler.
+	sized, chunked := "Content-Length: 10000\r\n\r\n"+strings.Repeat("a", 10000), chunks("data")
 	requests := []struct {
 		name, line, rest string
-		want             int
+		want             int // StatusOK if 0
 		staysOpen        bool
 	}{
-		{name: "handler", line: "GET /", want: StatusOK},
-		{name: "mounted app", line: "GET /mounted", want: StatusOK},
+		{name: "handler", line: "GET /"},
+		{name: "mounted app", line: "GET /mounted"},
 		{name: "error", line: "GET /error", want: StatusInternalServerError},
 		{name: "timed out", line: "GET /timeout", want: StatusRequestTimeout},
 		{name: "no route", line: "GET /missing", want: StatusNotFound},
@@ -1907,18 +1909,32 @@ func Test_App_IsShuttingDown_ClosesConnections(t *testing.T) {
 			name: "too many trailers", line: "GET /", want: StatusRequestHeaderFieldsTooLarge,
 			rest: "Trailer: " + strings.Join(trailers, ", ") + "\r\n\r\n",
 		},
-		{name: "upload", line: "POST /upload", rest: sized, want: StatusOK},
-		{name: "chunked upload", line: "POST /upload", rest: chunked, want: StatusOK},
-		{name: "streamed upload", line: "POST /stream", rest: sized, want: StatusOK},
-		{name: "upload and a streamed response", line: "POST /upload?stream=1", rest: sized, want: StatusOK},
-		{name: "upload streamed back", line: "POST /echo", rest: sized, want: StatusOK, staysOpen: true},
-		{name: "unread upload", line: "POST /unread", rest: sized, want: StatusUnauthorized, staysOpen: true},
-		{name: "unread chunked upload", line: "POST /unread", rest: chunked, want: StatusUnauthorized, staysOpen: true},
-		{name: "closed unread upload", line: "POST /closed", rest: sized, want: StatusUnauthorized, staysOpen: true},
+		{name: "upload", line: "POST /upload?read=body", rest: sized},
+		{name: "upload read as a stream", line: "POST /upload?read=stream", rest: sized},
+		{name: "unread upload", line: "POST /upload", rest: sized, staysOpen: true},
+		{name: "closed upload", line: "POST /upload?read=close", rest: sized, staysOpen: true},
+		{name: "chunked upload", line: "POST /upload?read=body", rest: chunked},
+		{name: "unread chunked upload", line: "POST /upload", rest: chunked, staysOpen: true},
+		{name: "closed chunked upload", line: "POST /upload?read=close", rest: chunked, staysOpen: true},
 		{
-			name: "closed unread upload and a streamed response", line: "POST /closed?stream=1", rest: sized,
-			want: StatusUnauthorized, staysOpen: true,
+			name: "chunked form", line: "POST /upload?read=form", staysOpen: true,
+			rest: "Content-Type: multipart/form-data; boundary=b\r\n" + chunks(form),
 		},
+		{name: "streamed response", line: "POST /upload?read=body&answer=stream", rest: sized},
+		{
+			name: "streamed response without a body", line: "POST /upload?answer=stream",
+			rest: "Content-Length: 0\r\n\r\n",
+		},
+		{
+			name: "streamed response to a closed upload", line: "POST /upload?read=close&answer=stream",
+			rest: sized, staysOpen: true,
+		},
+		{
+			name: "streamed response to a replaced upload", line: "POST /upload?read=replace&answer=stream",
+			rest: sized, staysOpen: true,
+		},
+		{name: "echo", line: "POST /upload?answer=echo", rest: sized, staysOpen: true},
+		{name: "echo of a closed upload", line: "POST /upload?read=close&answer=echo", rest: sized, staysOpen: true},
 	}
 	for _, shuttingDown := range []bool{false, true} {
 		for _, a := range apps {
@@ -1937,30 +1953,34 @@ func Test_App_IsShuttingDown_ClosesConnections(t *testing.T) {
 					go c.Response().Reset() // the abandoned handler still writes; -race would catch a conflict
 					return nil
 				})
-				answer := func(c Ctx, status int) error {
-					if c.Query("stream") != "" {
-						return c.Status(status).SendStream(strings.NewReader("streamed"))
-					}
-					return c.SendStatus(status)
-				}
 				app.Post("/upload", func(c Ctx) error {
-					c.Body()
-					return answer(c, StatusOK)
-				})
-				app.Post("/stream", func(c Ctx) error {
-					_, err := io.Copy(io.Discard, c.BodyStream())
-					return errors.Join(err, c.SendStatus(StatusOK))
-				})
-				app.Post("/echo", func(c Ctx) error {
 					upload := c.BodyStream()
-					// The writer reads upload on another goroutine. -race would catch a conflict.
-					return c.SendStreamWriter(func(w *bufio.Writer) {
-						_, _ = io.Copy(w, upload) //nolint:errcheck // the test checks the response
-					})
-				})
-				app.Post("/unread", func(c Ctx) error { return c.SendStatus(StatusUnauthorized) })
-				app.Post("/closed", func(c Ctx) error { // as fasthttp's client does with a body it could not forward
-					return errors.Join(c.Request().CloseBodyStream(), answer(c, StatusUnauthorized))
+					var err error
+					switch c.Query("read") {
+					case "body":
+						c.Body()
+					case "form":
+						_, err = c.MultipartForm()
+					case "stream":
+						_, err = io.Copy(io.Discard, upload)
+					case "close": // as fasthttp's client does with a body it could not forward
+						err = c.Request().CloseBodyStream()
+					case "replace":
+						c.Request().SetBodyStream(nil, 0)
+					}
+					if err != nil {
+						return err
+					}
+					switch c.Query("answer") {
+					case "stream":
+						return c.SendStream(strings.NewReader("streamed"))
+					case "echo": // on another goroutine, where -race would catch a conflict
+						return c.SendStreamWriter(func(w *bufio.Writer) {
+							_, _ = io.Copy(w, upload) //nolint:errcheck // the test checks the response
+						})
+					default:
+						return c.SendStatus(StatusOK)
+					}
 				})
 				mounted.Get("/", ok)
 				app.Use("/mounted", mounted)
@@ -1977,7 +1997,7 @@ func Test_App_IsShuttingDown_ClosesConnections(t *testing.T) {
 						// The second request is answered only if the connection stays open, and then closes it.
 						raw += "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"
 						responses, after := rawExchange(t, ln, raw, map[bool]int{false: 2, true: 1}[closes])
-						require.Equal(t, r.want, responses[0].status)
+						require.Equal(t, cmp.Or(r.want, StatusOK), responses[0].status)
 						require.Equal(t, closes, responses[0].closes)
 						require.Equal(t, connClosed, after)
 					})
