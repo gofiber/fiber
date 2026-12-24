@@ -552,7 +552,7 @@ func (d *domainRouter) mount(prefix string, subApp *App) Router {
 func (d *domainRouter) cloneRoutesForDomain(dst, src *App) {
 	// The app the routes are mounted on has the last word, as in processSubAppsRoutes:
 	// its opt-out covers everything flattened into it, so it seeds the whole walk.
-	for m, routes := range d.domainRoutes(dst, src, &domainClone{skipAutoHead: d.app.config.DisableHeadAutoRegister}) {
+	for m, routes := range d.domainRoutes(dst, src, &domainClone{owner: &mountedApp{app: src}, skipAutoHead: d.app.config.DisableHeadAutoRegister}) {
 		dst.stack[m] = routes
 		// An app that was started before it was mounted brings its automatic HEAD routes.
 		if slices.ContainsFunc(routes, func(route *Route) bool { return route.autoHead }) {
@@ -563,9 +563,8 @@ func (d *domainRouter) cloneRoutesForDomain(dst, src *App) {
 
 // domainClone is what a walk down a mounted app's tree carries with it.
 type domainClone struct {
-	// prefix is the path the app being walked is mounted at, relative to the
-	// app the domain mount was registered with
-	prefix string
+	// owner is the app being walked, as the app the domain mount was registered with has it
+	owner *mountedApp
 	// chain holds the apps between the mounted sub-app and this one, so a mount
 	// cycle terminates. It is a slice rather than a set because it is only ever
 	// a few entries deep and each branch needs its own: an app mounted twice on
@@ -613,7 +612,7 @@ func (d *domainRouter) domainRoutes(dst, src *App, walk *domainClone) [][]*Route
 	// nor have to be the same length.
 	type sourceRoute struct {
 		route       *Route
-		owner       *App
+		owner       *mountedApp
 		constraints []CustomConstraint
 		// src's own mark: the app that opted out may be flattened into src already
 		skipAutoHead bool
@@ -638,16 +637,11 @@ func (d *domainRouter) domainRoutes(dst, src *App, walk *domainClone) [][]*Route
 				continue
 			}
 
-			// src is itself a wrapper when the sub-app had domain mounts of its
-			// own, and already knows the real app behind each of its routes.
-			owner := src.routeOwner(route)
-			if owner == nil {
-				owner = src
-			}
-
 			stack[m][i] = sourceRoute{
-				route:        src.copyRoute(route),
-				owner:        owner,
+				route: src.copyRoute(route),
+				// src is itself a wrapper when the sub-app had domain mounts of its
+				// own, and already knows the real app behind each of its routes.
+				owner:        src.mountFields.routeOwners[route].in(walk.owner),
 				constraints:  src.routeConstraintsFor(route),
 				skipAutoHead: src.skipsAutoHeadFor(route),
 			}
@@ -675,7 +669,7 @@ func (d *domainRouter) domainRoutes(dst, src *App, walk *domainClone) [][]*Route
 						mounted = make(map[*Group][][]*Route)
 					}
 					mounted[group] = d.domainRoutes(dst, group.app, &domainClone{
-						prefix:       getGroupPath(walk.prefix, source.route.Path),
+						owner:        (&mountedApp{app: group.app, path: source.route.Path}).in(walk.owner),
 						chain:        append(walk.chain, src),
 						constraints:  slices.Concat(walk.constraints, source.route.routeParser.paramConstraints()),
 						customs:      enclosing,
@@ -702,8 +696,8 @@ func (d *domainRouter) domainRoutes(dst, src *App, walk *domainClone) [][]*Route
 			constraints := mergeCustomConstraints(slices.Clone(source.constraints), enclosing)
 			dst.markRouteConstraints(clonedRoute, constraints)
 
-			if walk.prefix != "" {
-				dst.addPrefixToRoute(walk.prefix, clonedRoute, src.config.RegexHandler, walk.constraints, constraints...)
+			if walk.owner.path != "" {
+				dst.addPrefixToRoute(walk.owner.path, clonedRoute, src.config.RegexHandler, walk.constraints, constraints...)
 			}
 			clonedRoute.docHandlers = clonedRoute.InnerHandlers()
 			clonedRoute.Handlers = d.wrapHandlers(clonedRoute.Handlers)

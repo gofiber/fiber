@@ -1823,7 +1823,7 @@ func (app *App) ensureAutoHeadRoutesLocked() []*Route {
 		// The synthesized route belongs to whichever app the GET route came
 		// from, so a HEAD request resolves the same config a GET one does, and
 		// an app re-parsing it later holds it to the same constraints.
-		if owner := app.routeOwner(route); owner != nil {
+		if owner := app.mountFields.routeOwners[route]; owner != nil {
 			app.markRouteOwner(headRoute, owner)
 		}
 		app.markRouteConstraints(headRoute, app.mountFields.routeConstraints[route])

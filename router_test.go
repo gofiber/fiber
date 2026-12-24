@@ -4684,7 +4684,7 @@ func mountedApps(app *App, apps map[*App]struct{}) {
 		return
 	}
 	apps[app] = struct{}{}
-	for _, sub := range app.mountFields.appList {
+	for _, sub := range app.mountFields.ownApps {
 		mountedApps(sub, apps)
 	}
 	for _, mounted := range app.mountFields.domainAppList {

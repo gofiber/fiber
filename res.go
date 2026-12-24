@@ -1231,8 +1231,7 @@ func (r *DefaultRes) Render(name string, bind any, layouts ...string) error {
 	domain := rootApp.domainMountOwner(r.c)
 	domainViews, domainLayout := domainMountRender(domain)
 
-	for _, prefix := range slices.Backward(rootApp.mountFields.appListKeys) {
-		app := rootApp.mountFields.appList[prefix]
+	for prefix, app := range rootApp.mountsFor(r.c.runningRoute()) {
 		if domain.outranks(mountDepth(prefix)) {
 			// The layout applies whether or not the owner brought an engine:
 			// a mount configuring only a layout renders through the engine
@@ -1248,8 +1247,9 @@ func (r *DefaultRes) Render(name string, bind any, layouts ...string) error {
 			// With no engine of its own the search goes on above the owner, as
 			// it does for an ordinary mount — but not through a mount the
 			// owner supersedes, which did not serve the request and whose
-			// engine is not the owner's to borrow.
-			if domain.supersedes(mountDepth(prefix), app) {
+			// engine is not the owner's to borrow. The top-level app is around
+			// every owner.
+			if prefix != "" && domain.supersedes(mountDepth(prefix), app) {
 				continue
 			}
 		}

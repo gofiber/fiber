@@ -856,7 +856,7 @@ func New(config ...Config) *App {
 	app.hooks = newHooks(app)
 
 	// Define mountFields
-	app.mountFields = newMountFields(app)
+	app.mountFields = newMountFields()
 
 	// Define state
 	app.state = newState()
@@ -1881,23 +1881,20 @@ func (app *App) ErrorHandler(ctx Ctx, err error) error {
 	var (
 		mountedErrHandler  ErrorHandler
 		mountedErrApp      *App
+		mountedErrParts    int
 		mountedPrefixParts int
 	)
 
-	for _, prefix := range app.mountFields.appListKeys {
-		subApp := app.mountFields.appList[prefix]
-
+	for prefix, subApp := range app.mountsFor(ctx.failedRoute()) {
 		if app.mountCoversPath(prefix, ctx.getDetectionPath()) {
 			// Count slashes instead of splitting - more efficient
 			parts := mountDepth(prefix)
-			if mountedPrefixParts <= parts {
-				if subApp.configured.ErrorHandler != nil {
-					mountedErrHandler = subApp.config.ErrorHandler
-					mountedErrApp = subApp
-				}
-
-				mountedPrefixParts = parts
+			if (mountedErrHandler == nil || mountedErrParts < parts) && subApp.configured.ErrorHandler != nil {
+				mountedErrHandler = subApp.config.ErrorHandler
+				mountedErrApp = subApp
+				mountedErrParts = parts
 			}
+			mountedPrefixParts = max(mountedPrefixParts, parts)
 		}
 	}
 
@@ -1923,6 +1920,7 @@ func (app *App) ErrorHandler(ctx Ctx, err error) error {
 		}
 	}
 
+	defer ctx.nextDone() // for a middleware that called this, and goes on
 	if mountedErrHandler != nil {
 		return mountedErrHandler(ctx, err)
 	}
@@ -2118,6 +2116,8 @@ func (app *App) answerRefusedRequest(fctx *fasthttp.RequestCtx, err error) {
 		fctx.Response.ResetBody()
 	}
 
+	// The error is the server's, not one of the route the chain ended at.
+	c.nextOK()
 	if catch := app.ErrorHandler(c, err); catch != nil {
 		log.Errorf("serverErrorHandler: failed to call ErrorHandler: %v", catch)
 		_ = c.SendStatus(StatusInternalServerError) //nolint:errcheck // It is fine to ignore the error here
@@ -2182,13 +2182,13 @@ func (app *App) prepareStartup() ([]*Route, []subAppTwins, []*deferredConstraint
 	app.collectSubApps()
 	twins := app.ensureAutoHeadRoutesLocked()
 	var subTwins []subAppTwins
-	for prefix, subApp := range app.mountFields.appList {
-		if prefix == "" {
+	for _, mount := range app.mountFields.appList {
+		if mount == nil {
 			continue
 		}
 		// Every mounted app is listed, with no new HEAD routes too, so the notifications a failed hook left pending
 		// on it are retried by this start.
-		subTwins = append(subTwins, subAppTwins{app: subApp, twins: subApp.ensureAutoHeadRoutes()})
+		subTwins = append(subTwins, subAppTwins{app: mount.app, twins: mount.app.ensureAutoHeadRoutes()})
 	}
 	app.mountStartupProcess()
 	subTwins = append(subTwins, app.takeCreatedTwinsLocked()...)

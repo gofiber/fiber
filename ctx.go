@@ -83,6 +83,8 @@ type DefaultCtx struct {
 	pathNeedsNorm          bool                         // pathOriginal holds an escape or a dot segment; set wherever pathOriginal is
 	sentHead               bool                         // The client sent HEAD and a Method override took it off the request
 	pathSwapped            bool                         // A Path override took pathSpare in this request
+	isNextDone             bool                         // Next has returned, so the handler that runs may not be one of route
+	isNextOK               bool                         // Next has returned without an error, or found no route
 }
 
 // TLSHandler hosts the callback hooks Fiber invokes while negotiating TLS
@@ -377,11 +379,19 @@ func (c *DefaultCtx) Next() error {
 		return c.route.Handlers[c.indexHandler](c)
 	}
 
+	c.isNextDone, c.isNextOK = false, false // a middleware can call Next again
+	defer c.nextDone()                      // also when a handler panics
 	if c.handlerCtx != nil {
-		_, err := c.app.nextCustom(c.handlerCtx)
+		matched, err := c.app.nextCustom(c.handlerCtx)
+		if err == nil || !matched {
+			c.nextOK()
+		}
 		return err
 	}
-	_, err := c.app.next(c)
+	matched, err := c.app.next(c)
+	if err == nil || !matched {
+		c.nextOK()
+	}
 	return err
 }
 
@@ -395,11 +405,19 @@ func (c *DefaultCtx) RestartRouting() error {
 	c.indexRoute = -1
 	// Path may have changed; invalidate the lookahead index
 	c.firstMatchIndex = -1
+	c.isNextDone, c.isNextOK = false, false
+	defer c.nextDone()
 	if c.handlerCtx != nil {
-		_, err := c.app.nextCustom(c.handlerCtx)
+		matched, err := c.app.nextCustom(c.handlerCtx)
+		if err == nil || !matched {
+			c.nextOK()
+		}
 		return err
 	}
-	_, err := c.app.next(c)
+	matched, err := c.app.next(c)
+	if err == nil || !matched {
+		c.nextOK()
+	}
 	return err
 }
 
@@ -919,6 +937,7 @@ func (c *DefaultCtx) Reset(fctx *fasthttp.RequestCtx) {
 	// Reset matched flag
 	c.isMatched = false
 	c.shouldSkipNonUseRoutes = false
+	c.isNextDone, c.isNextOK = false, false
 	c.sentHead = false
 	c.pathSwapped = false
 	c.firstMatchIndex = -1
@@ -1210,6 +1229,35 @@ func (c *DefaultCtx) getValues() *[maxParams]string {
 
 func (c *DefaultCtx) getMatched() bool {
 	return c.isMatched
+}
+
+// nextDone notes that Next is over for a middleware, which may go on.
+func (c *DefaultCtx) nextDone() {
+	if !c.isAbandoned.Load() { // the handler a timeout gave up on may still run, and note it too
+		c.isNextDone = true
+	}
+}
+
+// nextOK notes that an error from now on is not one of the last route.
+func (c *DefaultCtx) nextOK() {
+	if !c.isAbandoned.Load() {
+		c.isNextOK = true
+	}
+}
+
+// runningRoute returns the route whose handler runs, or nil when that is not known or the router found no route.
+func (c *DefaultCtx) runningRoute() *Route {
+	if c.isNextDone || c.route == nil || c.indexHandler >= len(c.route.Handlers) {
+		return nil
+	}
+	return c.route
+}
+
+// failedRoute returns the route an error came from, or nil as runningRoute does, and has its ErrorHandler run as a
+// handler of that route.
+func (c *DefaultCtx) failedRoute() *Route {
+	c.isNextDone = c.isNextOK
+	return c.runningRoute()
 }
 
 func (c *DefaultCtx) getSkipNonUseRoutes() bool {
