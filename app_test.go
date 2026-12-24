@@ -2672,6 +2672,19 @@ func Test_App_ReloadViews_MountedViews(t *testing.T) {
 	require.Greater(t, view.loads, initialLoads)
 }
 
+func Test_App_ReloadViews_MountedViews_SharedPath(t *testing.T) {
+	t.Parallel()
+	first, last := &countingView{}, &countingView{}
+	app := New()
+	app.Use("/sub", New(Config{Views: first}))
+	app.Use("/sub", New(Config{Views: last}))
+	first.loads, last.loads = 0, 0
+
+	require.NoError(t, app.ReloadViews())
+	require.Equal(t, 1, first.loads)
+	require.Equal(t, 1, last.loads)
+}
+
 func Test_App_ReloadViews_MountedViews_ConcurrentMount(t *testing.T) {
 	t.Parallel()
 	view := &countingView{}

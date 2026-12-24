@@ -291,6 +291,9 @@ type Ctx interface {
 	getPath() string
 	getValues() *[maxParams]string
 	getMatched() bool
+	// runningRoute returns the route whose handler runs, or nil when none does. Once the handlers of a route are through
+	// and the router finds no other, which is a 404 or a 405, the route stays set as the last one that ran.
+	runningRoute() *Route
 	getSkipNonUseRoutes() bool
 	getFirstMatchIndex() int
 	setIndexHandler(handler int)

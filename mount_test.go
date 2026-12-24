@@ -7,6 +7,7 @@ package fiber
 import (
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -958,6 +959,200 @@ func mountTestApp(t *testing.T, name string) *App {
 	app.Get("/view", func(c Ctx) error { return c.Render("bruh.tmpl", Map{}) })
 	app.Get("/fail", domainTestBoom)
 	return app
+}
+
+// Test_App_Mount_SharedPath verifies whose settings a request gets when several apps are mounted on one path: those of
+// the app whose route runs or of the nearest app around it, and those of the app mounted last when none of them serves
+// it. The apps used to share one entry per path, so the last one answered for the routes of the others, and which one
+// was kept of an app and another at its root changed from start to start.
+func Test_App_Mount_SharedPath(t *testing.T) {
+	t.Parallel()
+	bare := func(name string, cfg ...Config) *App {
+		app := New(cfg...)
+		app.Get("/"+name+"/fail", domainTestBoom)
+		app.Get("/"+name+"/view", func(c Ctx) error { return c.Render("page", nil) })
+		return app
+	}
+	own := func(name string) *App {
+		return bare(name, Config{Views: taggedViews(name), ViewsLayout: "main", ErrorHandler: domainTestErrorHandler(StatusTeapot, name)})
+	}
+
+	for _, tc := range []struct {
+		mount func(app *App)
+		want  map[string]string // the app that answers each request
+		name  string
+	}{
+		{
+			name: "both with settings",
+			mount: func(app *App) {
+				app.Use("/api", own("a"))
+				app.Group("/").Use("/api", own("b"))
+			},
+			want: map[string]string{"/api/a/fail": "a", "/api/a/view": "a", "/api/b/fail": "b", "/api/b/view": "b", "/api/none": "b"},
+		},
+		{
+			name: "the last without settings",
+			mount: func(app *App) {
+				app.Use("/api", own("a"))
+				app.Use("/api", bare("b"))
+			},
+			want: map[string]string{"/api/a/fail": "a", "/api/a/view": "a", "/api/b/fail": "root", "/api/b/view": "root", "/api/none": "root"},
+		},
+		{
+			name: "the first without settings",
+			mount: func(app *App) {
+				a := bare("a")
+				a.Use("/c", bare("c"))
+				app.Use("/api", a)
+				app.Use("/api", own("b"))
+			},
+			want: map[string]string{"/api/a/fail": "root", "/api/a/view": "root", "/api/c/c/fail": "root", "/api/b/fail": "b", "/api/c/none": "b"},
+		},
+		{
+			name: "middleware of the first",
+			mount: func(app *App) {
+				a := own("a")
+				a.Use(func(c Ctx) error {
+					if c.Query("refuse") != "" {
+						return ErrForbidden
+					}
+					return c.Next()
+				})
+				app.Use("/api", a)
+				app.Use("/api", own("b"))
+			},
+			// Middleware that is through with a request does not make a 404 the first app's.
+			want: map[string]string{"/api/none?refuse=1": "a", "/api/none": "b"},
+		},
+		{
+			name: "an app inside the first",
+			mount: func(app *App) {
+				a := own("a")
+				a.Use("/c", bare("c"))
+				app.Use("/api", a)
+				app.Use("/api", own("b"))
+			},
+			want: map[string]string{"/api/c/c/fail": "a", "/api/c/c/view": "a", "/api/c/none": "b"},
+		},
+		{
+			name: "an app at the root of another",
+			mount: func(app *App) {
+				a := own("a")
+				a.Use(bare("c"))
+				app.Use(a)
+			},
+			want: map[string]string{"/a/fail": "a", "/a/view": "a", "/c/fail": "a", "/c/view": "a", "/none": "a"},
+		},
+		{
+			name: "an app with settings at the root of another",
+			mount: func(app *App) {
+				a := own("a")
+				a.Use(own("c"))
+				app.Use(a)
+			},
+			want: map[string]string{"/a/fail": "a", "/a/view": "a", "/c/fail": "c", "/c/view": "c", "/none": "c"},
+		},
+		{
+			name: "mounted on the first after the last",
+			mount: func(app *App) {
+				a := own("a")
+				app.Use(a)
+				app.Use("/c", own("d"))
+				app.Use(own("b"))
+				a.Use(own("e"))
+				a.Use("/c", own("c"))
+			},
+			want: map[string]string{"/a/fail": "a", "/e/fail": "e", "/none": "b", "/c/c/fail": "c", "/c/d/fail": "d", "/c/none": "d"},
+		},
+		{
+			name: "mounted later at the root of another",
+			mount: func(app *App) {
+				a := own("a")
+				app.Use(a)
+				a.Use(bare("c"))
+			},
+			want: map[string]string{"/c/fail": "a", "/none": "a"},
+		},
+		{
+			name: "mounted later from two sides",
+			mount: func(app *App) {
+				a, b := New(), New()
+				app.Use(a)
+				app.Use("/x", b)
+				a.Use("/x/y", own("c"))
+				b.Use("/y", own("d"))
+			},
+			want: map[string]string{"/x/y/c/fail": "c", "/x/y/d/fail": "d", "/x/y/none": "c"},
+		},
+		{
+			name: "a domain mount in the first",
+			mount: func(app *App) {
+				a := own("a")
+				a.Domain("example.com").Use("/c", own("c"))
+				a.Domain("example.com").Use("/d", bare("d"))
+				app.Use("/api", a)
+				app.Use("/api", own("b"))
+			},
+			want: map[string]string{"/api/c/c/fail": "c", "/api/c/c/view": "c", "/api/d/d/fail": "a", "/api/d/d/view": "a"},
+		},
+		{
+			name: "inside a domain mount",
+			mount: func(app *App) {
+				site := New()
+				site.Use("/api", own("a"))
+				site.Use("/api", own("b"))
+				app.Domain("example.com").Use("/", site)
+			},
+			want: map[string]string{"/api/a/fail": "a", "/api/a/view": "a", "/api/b/fail": "b", "/api/b/view": "b", "/api/none": "b"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			// What depends on the iteration order of a map goes wrong once in a few starts.
+			for range 50 {
+				app := own("root")
+				tc.mount(app)
+				for target, name := range tc.want {
+					if strings.HasSuffix(target, "/view") {
+						name += " [main]"
+					}
+					resp := apptest.Do(t, app, apptest.Req(MethodGet, target, apptest.WithHost("example.com")))
+					require.Equal(t, name, apptest.Body(t, resp), target)
+				}
+			}
+		})
+	}
+}
+
+// Test_App_Mount_SnapshotOutlivesStart verifies that a start which takes in a late mount leaves the lists of an earlier
+// snapshot alone, as ReloadViews reads one without the lock.
+func Test_App_Mount_SnapshotOutlivesStart(t *testing.T) {
+	t.Parallel()
+	app, first := New(), New()
+	app.Use(first)
+	app.Use(New())
+	app.Use(New()) // the list grows to hold four
+	first.Use(New())
+	snapshot := app.plainMountsSnapshot()["/"]
+	want := slices.Clone(snapshot)
+
+	app.startupProcess()
+	require.Len(t, app.plainMountsSnapshot()["/"], 4)
+	for i := range want {
+		require.Same(t, want[i].app, snapshot[i].app)
+	}
+}
+
+// taggedViews renders every template as its own name and the layouts it is given.
+type taggedViews string
+
+func (taggedViews) Load() error { return nil }
+
+func (v taggedViews) Render(w io.Writer, _ string, _ any, layouts ...string) error {
+	if _, err := fmt.Fprint(w, v, " ", layouts); err != nil {
+		return fmt.Errorf("write rendered view: %w", err)
+	}
+	return nil
 }
 
 // Test_App_Mount_AfterStart verifies that an app takes in what is mounted on it after it was started, by itself or by

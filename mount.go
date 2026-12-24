@@ -5,6 +5,7 @@
 package fiber
 
 import (
+	"iter"
 	"maps"
 	"slices"
 	"sort"
@@ -17,8 +18,9 @@ import (
 
 // Put fields related to mounting.
 type mountFields struct {
-	// Mounted and main apps
-	appList map[string]*App
+	// Apps mounted at each path, a nested one after the app it is mounted inside,
+	// and this app at ""
+	appList map[string][]mountedApp
 	// App this one was last mounted on, directly or inside another app
 	mountedOn *App
 	// Prefix of app if it was mounted, as seen from mountedOn
@@ -39,7 +41,7 @@ type mountFields struct {
 	// Mounted app each cloned route came from, so the request that ran one
 	// resolves its config directly instead of inferring an owner from the host
 	// and the path
-	routeOwners map[*Route]*App
+	routeOwners map[*Route]mountedApp
 	// Constraints each cloned route was parsed with, which are the ones of the
 	// apps its path was composed by. Two sibling mounts can name one constraint
 	// differently, and a route is only ever bound by the one its own app has.
@@ -70,6 +72,26 @@ type mountFields struct {
 	hostScopedRoutes bool
 }
 
+// mountedApp is an app mounted on another one, or inside one of its mounts.
+type mountedApp struct {
+	app *App
+	// ancestors are the apps this one is mounted inside, outermost first
+	ancestors []*App
+}
+
+// in returns m, which is sub or an app mounted inside it, as the app sub is mounted on sees it.
+func (m mountedApp) in(sub *App) mountedApp {
+	if m.app == sub {
+		return m
+	}
+	return mountedApp{app: m.app, ancestors: append([]*App{sub}, m.ancestors...)}
+}
+
+// within reports whether m is app or mounted inside it.
+func (m mountedApp) within(app *App) bool {
+	return m.app == app || slices.Contains(m.ancestors, app)
+}
+
 // domainMountedApp is a sub-app mounted through a domain router. Its config —
 // the ErrorHandler and the view engine — applies only to requests whose
 // hostname matches every domain pattern the app was mounted behind.
@@ -97,7 +119,7 @@ type domainMountedApp struct {
 
 type mountedRoute struct {
 	clone        *Route
-	owner        *App
+	owner        mountedApp
 	constraints  []CustomConstraint
 	skipAutoHead bool
 }
@@ -194,7 +216,7 @@ func (m *domainMountedApp) depth() int {
 // Create empty mountFields instance
 func newMountFields(app *App) *mountFields {
 	return &mountFields{
-		appList:     map[string]*App{"": app},
+		appList:     map[string][]mountedApp{"": {{app: app}}},
 		appListKeys: make([]string, 0),
 	}
 }
@@ -214,16 +236,7 @@ func (app *App) mount(prefix string, subApp *App) Router {
 		prefix = "/"
 	}
 
-	app.mutex.Lock()
-	// Support for configs of mounted-apps and sub-mounted-apps
-	for mountedPrefixes, subApp := range subApp.mountFields.appList {
-		path := getGroupPath(prefix, mountedPrefixes)
-
-		subApp.mountFields.mountPath = path
-		subApp.mountFields.mountedOn = app
-		app.mountFields.appList[path] = subApp
-	}
-	app.mutex.Unlock()
+	app.listMounts(prefix, subApp)
 
 	// register mounted group
 	mountGroup := newGroup(subApp, prefix, nil)
@@ -250,16 +263,7 @@ func (grp *Group) mount(prefix string, subApp *App) Router {
 		groupPath = "/"
 	}
 
-	grp.app.mutex.Lock()
-	// Support for configs of mounted-apps and sub-mounted-apps
-	for mountedPrefixes, subApp := range subApp.mountFields.appList {
-		path := getGroupPath(groupPath, mountedPrefixes)
-
-		subApp.mountFields.mountPath = path
-		subApp.mountFields.mountedOn = grp.app
-		grp.app.mountFields.appList[path] = subApp
-	}
-	grp.app.mutex.Unlock()
+	grp.app.listMounts(groupPath, subApp)
 
 	// register mounted group
 	mountGroup := newGroup(subApp, groupPath, nil)
@@ -271,6 +275,46 @@ func (grp *Group) mount(prefix string, subApp *App) Router {
 	}
 
 	return grp
+}
+
+// listMounts puts subApp and the apps mounted inside it on appList, as mounted under prefix.
+func (app *App) listMounts(prefix string, subApp *App) {
+	app.mutex.Lock()
+	defer app.mutex.Unlock()
+
+	mounts := subApp.mountFields.appList
+	// Sorted, so that subApp comes before an app it has at "/" when prefix is "/" as well.
+	for _, mountedPrefix := range slices.Sorted(maps.Keys(mounts)) {
+		path := getGroupPath(prefix, mountedPrefix)
+
+		for _, mount := range mounts[mountedPrefix] {
+			mount.app.mountFields.mountPath = path
+			mount.app.mountFields.mountedOn = app
+			app.mountFields.appList[path] = append(app.mountFields.appList[path], mount.in(subApp))
+		}
+	}
+}
+
+// mountsFor yields each mount path, longest first, with the apps there whose settings apply to c, innermost first. Of
+// several apps on one path those are the app whose route runs and the apps around it, or, when none of them is mounted
+// there, the app mounted last and those around it.
+func (app *App) mountsFor(c Ctx) iter.Seq2[string, *App] {
+	return func(yield func(string, *App) bool) {
+		serving := app.mountFields.routeOwners[c.runningRoute()]
+		for _, prefix := range slices.Backward(app.mountFields.appListKeys) {
+			mounts := app.mountFields.appList[prefix]
+			owner := mounts[len(mounts)-1]
+			if slices.ContainsFunc(mounts, func(mount mountedApp) bool { return serving.within(mount.app) }) {
+				owner = serving
+			}
+
+			for _, mount := range slices.Backward(mounts) {
+				if owner.within(mount.app) && !yield(prefix, mount.app) {
+					return
+				}
+			}
+		}
+	}
 }
 
 // domainOwner is the domain-mounted app a request belongs to, and how deep the
@@ -318,8 +362,10 @@ func (app *App) hasCustomErrorHandler() bool {
 		return true
 	}
 	for _, prefix := range app.mountFields.appListKeys {
-		if appHasErrorHandler(app.mountFields.appList[prefix]) {
-			return true
+		for _, mount := range app.mountFields.appList[prefix] {
+			if appHasErrorHandler(mount.app) {
+				return true
+			}
 		}
 	}
 	for i := range app.mountFields.domainAppList {
@@ -559,12 +605,15 @@ func (w *mountWalk) add(app *App, prefix string, matchers []domainMatcher, decla
 		)
 	}
 
-	for mountPrefix, mounted := range app.plainMountsSnapshot() {
-		if mounted == app {
-			continue
-		}
+	for mountPrefix, mounts := range app.plainMountsSnapshot() {
+		// The last one first: of several at one path it answers for a request none of them serves.
+		for _, mount := range slices.Backward(mounts) {
+			if mount.app == app {
+				continue
+			}
 
-		w.add(mounted, getGroupPath(prefix, mountPrefix), matchers, declared, chain)
+			w.add(mount.app, getGroupPath(prefix, mountPrefix), matchers, declared, chain)
+		}
 	}
 }
 
@@ -575,8 +624,10 @@ func (app *App) mountedAppsSnapshot() []*App {
 	domain := app.domainMountsSnapshot()
 
 	mounted := make([]*App, 0, len(plain)+len(domain))
-	for _, sub := range plain {
-		mounted = append(mounted, sub)
+	for _, mounts := range plain {
+		for _, mount := range mounts {
+			mounted = append(mounted, mount.app)
+		}
 	}
 
 	for i := range domain {
@@ -591,7 +642,7 @@ func (app *App) mountedAppsSnapshot() []*App {
 // unguarded would race a concurrent mount. Only this app is locked, and only
 // for the copy, so a caller may hold no other app's lock — mounting an app on
 // itself would otherwise take one lock twice.
-func (app *App) plainMountsSnapshot() map[string]*App {
+func (app *App) plainMountsSnapshot() map[string][]mountedApp {
 	if app.mountFields == nil {
 		return nil
 	}
@@ -664,9 +715,9 @@ func (app *App) skipsAutoHeadFor(route *Route) bool {
 // already expanded its own mounts carries its children's routes in its stack,
 // and the domain mount that clones them next would otherwise take them all for
 // its own.
-func (app *App) markRouteOwner(route *Route, owner *App) {
+func (app *App) markRouteOwner(route *Route, owner mountedApp) {
 	if app.mountFields.routeOwners == nil {
-		app.mountFields.routeOwners = make(map[*Route]*App)
+		app.mountFields.routeOwners = make(map[*Route]mountedApp)
 	}
 
 	app.mountFields.routeOwners[route] = owner
@@ -701,11 +752,7 @@ func (app *App) routeConstraintsFor(route *Route) []CustomConstraint {
 // routeOwner returns the mounted app route was cloned out of, or nil when the
 // route did not come from a mount.
 func (app *App) routeOwner(route *Route) *App {
-	if route == nil || len(app.mountFields.routeOwners) == 0 {
-		return nil
-	}
-
-	return app.mountFields.routeOwners[route]
+	return app.mountFields.routeOwners[route].app
 }
 
 // appendDomainMounts re-registers the domain mounts of a mounted app on the app
@@ -850,34 +897,56 @@ const mountCyclePanic = "fiber: an app cannot be mounted inside an app it mounts
 
 // appendSubAppLists supports nested for sub apps. chain holds the apps whose lists led
 // here: one listed again is mounted inside itself, and its routes could never be expanded.
-func (app *App) appendSubAppLists(appList map[string]*App, parentPrefix string, chain []*App) {
-	for prefix, subApp := range appList {
+func (app *App) appendSubAppLists(appList map[string][]mountedApp, parentPrefix string, chain []*App) {
+	for _, prefix := range slices.Sorted(maps.Keys(appList)) {
 		// skip real app
 		if prefix == "" {
 			continue
 		}
-		if slices.Contains(chain, subApp) {
-			panic(mountCyclePanic)
-		}
 
+		mounts := appList[prefix]
 		if parentPrefix != "" {
 			prefix = getGroupPath(parentPrefix, prefix)
 		}
 
-		if _, ok := app.mountFields.appList[prefix]; !ok {
-			app.mountFields.appList[prefix] = subApp
-		}
+		for _, mount := range mounts {
+			subApp := mount.app
+			around := append(slices.Clip(chain), mount.ancestors...)
+			if slices.Contains(around, subApp) {
+				panic(mountCyclePanic)
+			}
 
-		// Domain mounts are kept out of appList, so collect them here instead.
-		// Doing it at startup rather than when the sub-app was mounted also
-		// picks up the ones registered in between.
-		app.mountFields.domainAppList = app.appendDomainMounts(app.mountFields.domainAppList, subApp.mountFields.domainAppList, prefix, subApp)
+			app.listNestedMount(prefix, mountedApp{app: subApp, ancestors: around[1:]})
 
-		// The first element of appList is always the app itself. If there are no other sub apps, we should skip appending nested apps.
-		if subApp.hasMountedApps() {
-			app.appendSubAppLists(subApp.mountFields.appList, prefix, append(slices.Clip(chain), subApp))
+			// Domain mounts are kept out of appList, so collect them here instead.
+			// Doing it at startup rather than when the sub-app was mounted also
+			// picks up the ones registered in between.
+			app.mountFields.domainAppList = app.appendDomainMounts(app.mountFields.domainAppList, subApp.mountFields.domainAppList, prefix, subApp)
+
+			// The first element of appList is always the app itself. If there are no other sub apps, we should skip appending nested apps.
+			if subApp.hasMountedApps() {
+				app.appendSubAppLists(subApp.mountFields.appList, prefix, append(slices.Clip(around), subApp))
+			}
 		}
 	}
+}
+
+// listNestedMount puts mount on appList at path unless it is listed: one registered on a sub-app after that sub-app
+// was mounted is not. It goes behind the app it is mounted inside, or, when that one is not at path, ahead of the apps
+// there, so that the one mounted last stays the last.
+func (app *App) listNestedMount(path string, mount mountedApp) {
+	mounts := app.mountFields.appList[path]
+	at := 0
+	for i, listed := range mounts {
+		if listed.app == mount.app && slices.Equal(listed.ancestors, mount.ancestors) {
+			return
+		}
+		if len(mount.ancestors) > 0 && listed.within(mount.ancestors[len(mount.ancestors)-1]) {
+			at = i + 1
+		}
+	}
+	// Clipped, so that a list plainMountsSnapshot handed out is not shifted under its reader.
+	app.mountFields.appList[path] = slices.Insert(slices.Clip(mounts), at, mount)
 }
 
 // expandMountsOfMounted expands the mounts of a mounted app, for the mounts registered since it last
@@ -927,14 +996,14 @@ func (app *App) mountedRoutesOf(subApp *App, method string) []mountedRoute {
 			continue
 		}
 
-		owner := subApp.routeOwner(subAppRoute)
-		if owner == nil {
-			owner = subApp
+		owner, ok := subApp.mountFields.routeOwners[subAppRoute]
+		if !ok {
+			owner = mountedApp{app: subApp}
 		}
 
 		sources = append(sources, mountedRoute{
 			clone:        app.copyRoute(subAppRoute),
-			owner:        owner,
+			owner:        owner.in(subApp),
 			constraints:  slices.Clone(subApp.routeConstraintsFor(subAppRoute)),
 			skipAutoHead: skipsAutoHead || subApp.skipsAutoHeadFor(subAppRoute),
 		})
@@ -966,10 +1035,8 @@ func (app *App) processSubAppsRoutes(chain []*App) {
 				continue
 			}
 
-			// Prepared here, not from appList, which keeps one app per prefix; its own HEAD
-			// routes come first, so a flattened child's HEAD route cannot stand in for them.
+			// Its own HEAD routes come first, so a flattened child's HEAD route cannot stand in for them.
 			subApp := route.group.app
-			// appList keeps one app per prefix, so a cycle through a mount replaced there shows only here.
 			if slices.Contains(chain, subApp) {
 				panic(mountCyclePanic)
 			}

@@ -1884,20 +1884,20 @@ func (app *App) ErrorHandler(ctx Ctx, err error) error {
 		mountedPrefixParts int
 	)
 
-	for _, prefix := range app.mountFields.appListKeys {
-		subApp := app.mountFields.appList[prefix]
+	// The depth of the handler is compared too: an escape can make the shallower of two mount paths the longer one.
+	handlerParts := -1
+	for prefix, subApp := range app.mountsFor(ctx) {
+		if !app.mountCoversPath(prefix, ctx.getDetectionPath()) {
+			continue
+		}
 
-		if app.mountCoversPath(prefix, ctx.getDetectionPath()) {
-			// Count slashes instead of splitting - more efficient
-			parts := mountDepth(prefix)
-			if mountedPrefixParts <= parts {
-				if subApp.configured.ErrorHandler != nil {
-					mountedErrHandler = subApp.config.ErrorHandler
-					mountedErrApp = subApp
-				}
-
-				mountedPrefixParts = parts
-			}
+		// Count slashes instead of splitting - more efficient
+		parts := mountDepth(prefix)
+		mountedPrefixParts = max(mountedPrefixParts, parts)
+		if subApp.configured.ErrorHandler != nil && parts > handlerParts {
+			mountedErrHandler = subApp.config.ErrorHandler
+			mountedErrApp = subApp
+			handlerParts = parts
 		}
 	}
 
@@ -2182,13 +2182,15 @@ func (app *App) prepareStartup() ([]*Route, []subAppTwins, []*deferredConstraint
 	app.collectSubApps()
 	twins := app.ensureAutoHeadRoutesLocked()
 	var subTwins []subAppTwins
-	for prefix, subApp := range app.mountFields.appList {
+	for prefix, mounts := range app.mountFields.appList {
 		if prefix == "" {
 			continue
 		}
 		// Every mounted app is listed, with no new HEAD routes too, so the notifications a failed hook left pending
 		// on it are retried by this start.
-		subTwins = append(subTwins, subAppTwins{app: subApp, twins: subApp.ensureAutoHeadRoutes()})
+		for _, mount := range mounts {
+			subTwins = append(subTwins, subAppTwins{app: mount.app, twins: mount.app.ensureAutoHeadRoutes()})
+		}
 	}
 	app.mountStartupProcess()
 	subTwins = append(subTwins, app.takeCreatedTwinsLocked()...)

@@ -712,7 +712,7 @@ func (d *domainRouter) domainRoutes(dst, src *App, walk *domainClone) [][]*Route
 			// Record the app the route came from, so a request that runs it
 			// resolves that app's config rather than one inferred from the host
 			// and the path.
-			dst.markRouteOwner(clonedRoute, source.owner)
+			dst.markRouteOwner(clonedRoute, mountedApp{app: source.owner})
 
 			if skipAutoHead || source.skipAutoHead {
 				dst.markSkipAutoHead(clonedRoute)

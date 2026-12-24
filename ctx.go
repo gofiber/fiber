@@ -1212,6 +1212,15 @@ func (c *DefaultCtx) getMatched() bool {
 	return c.isMatched
 }
 
+// runningRoute returns the route whose handler runs, or nil when none does. Once the handlers of a route are through
+// and the router finds no other, which is a 404 or a 405, the route stays set as the last one that ran.
+func (c *DefaultCtx) runningRoute() *Route {
+	if c.route == nil || c.indexHandler >= len(c.route.Handlers) {
+		return nil
+	}
+	return c.route
+}
+
 func (c *DefaultCtx) getSkipNonUseRoutes() bool {
 	return c.shouldSkipNonUseRoutes
 }

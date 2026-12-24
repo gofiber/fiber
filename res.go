@@ -1231,8 +1231,7 @@ func (r *DefaultRes) Render(name string, bind any, layouts ...string) error {
 	domain := rootApp.domainMountOwner(r.c)
 	domainViews, domainLayout := domainMountRender(domain)
 
-	for _, prefix := range slices.Backward(rootApp.mountFields.appListKeys) {
-		app := rootApp.mountFields.appList[prefix]
+	for prefix, app := range rootApp.mountsFor(r.c) {
 		if domain.outranks(mountDepth(prefix)) {
 			// The layout applies whether or not the owner brought an engine:
 			// a mount configuring only a layout renders through the engine
