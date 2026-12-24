@@ -1974,8 +1974,7 @@ func Test_App_IsShuttingDown_ClosesConnections(t *testing.T) {
 					case "close": // as fasthttp's client does with a body it could not forward
 						err = c.Request().CloseBodyStream()
 					case "replace":
-						c.Request().SetBodyStream(strings.NewReader(data), 0)
-						c.Body()
+						c.Request().SetBodyString(data)
 					}
 					if err != nil {
 						return err
@@ -2057,26 +2056,35 @@ type readerFunc func(p []byte) (int, error)
 func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
 
 // A caller of App.Handler can stream a body from any reader, also from one whose type cannot be compared. That must not
-// panic, but such a body is not known to have been read.
+// panic, but such a body is not known to have been read. Neither is one that a handler replaced with another stream.
 func Test_App_IsShuttingDown_OtherReaders(t *testing.T) {
 	t.Parallel()
 	app := New(Config{StreamRequestBody: true})
 	app.Post("/", func(c Ctx) error { return c.Send(c.Body()) })
+	app.Post("/replaced", func(c Ctx) error {
+		c.Request().SetBodyStream(strings.NewReader("data"), 0)
+		return c.Send(c.Body())
+	})
 	startRawServer(t, app)
 	holdShutdown(t, app)
 
 	for _, size := range []int{-1, len("data")} {
-		for _, comparable := range []bool{true, false} {
-			var upload io.Reader = strings.NewReader("data")
-			if !comparable {
-				upload = readerFunc(upload.Read)
-			}
+		for _, r := range []struct {
+			upload io.Reader
+			path   string
+			closes bool
+		}{
+			{path: "/", upload: strings.NewReader("data"), closes: true},
+			{path: "/", upload: readerFunc(strings.NewReader("data").Read)},
+			{path: "/replaced", upload: strings.NewReader("data")},
+		} {
 			fctx := &fasthttp.RequestCtx{}
 			fctx.Request.Header.SetMethod(MethodPost)
-			fctx.Request.SetBodyStream(upload, size)
+			fctx.Request.SetRequestURI(r.path)
+			fctx.Request.SetBodyStream(r.upload, size)
 			app.Handler()(fctx)
 			require.Equal(t, "data", string(fctx.Response.Body()))
-			require.Equal(t, comparable, fctx.Response.ConnectionClose())
+			require.Equal(t, r.closes, fctx.Response.ConnectionClose())
 		}
 	}
 }
