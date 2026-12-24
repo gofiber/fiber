@@ -442,7 +442,7 @@ func (app *App) ShutdownWithContext(ctx context.Context) error
 A response written once the shutdown has begun carries `Connection: close` ([RFC 9112, Section 9.6](https://www.rfc-editor.org/rfc/rfc9112#section-9.6)), so the client sends its next request on another connection. Two kinds of response leave it out until the `OnPreShutdown` hooks and any `ShutdownDelay` are done:
 
 - A response that upgrades the connection. After that point it carries the field too, and a handler registered with [`Hijack`](./ctx.md#hijack) is not called for it.
-- With `StreamRequestBody` set, the response to a request whose body the app did not read with `c.Body()` or as a form. The client may still be sending the body, and could lose the response if the connection were closed.
+- With `StreamRequestBody` set, the response to an upload that the app did not read to its end. The client may still be sending the body, and could lose the response if the connection were closed. Fiber cannot tell how much of a chunked body was read. It takes one as read if the app used `c.Body()`, a form or the [proxy middleware](../middleware/proxy.md) on it, and as unread otherwise.
 
 Call `Shutdown*` from a separate goroutine while `Listen` / `Listener` runs, and keep the process alive until `Shutdown*` returns. Set a non-zero `ReadTimeout`: a connection that has not sent its first request yet, such as a browser preconnect, otherwise holds the shutdown until the timeout, or forever with `Shutdown`. Long-lived streams should end once `c.RequestCtx().Done()` is closed.
 

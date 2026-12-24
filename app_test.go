@@ -7,6 +7,7 @@ package fiber
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -1886,10 +1887,14 @@ func Test_App_IsShuttingDown_ClosesConnections(t *testing.T) {
 	for i := range fieldname.MaxTrailers {
 		trailers = append(trailers, "X-"+strconv.Itoa(i))
 	}
+	const (
+		sized   = "Content-Length: 4\r\n\r\ndata"
+		chunked = "Transfer-Encoding: chunked\r\n\r\n4\r\ndata\r\n0\r\n\r\n"
+	)
 	requests := []struct {
-		name, line, fields, body string
-		want                     int
-		staysOpen                bool
+		name, line, rest string
+		want             int
+		staysOpen        bool
 	}{
 		{name: "handler", line: "GET /", want: StatusOK},
 		{name: "mounted app", line: "GET /mounted", want: StatusOK},
@@ -1900,13 +1905,15 @@ func Test_App_IsShuttingDown_ClosesConnections(t *testing.T) {
 		{name: "unknown method", line: "BREW /", want: StatusNotImplemented},
 		{
 			name: "too many trailers", line: "GET /", want: StatusRequestHeaderFieldsTooLarge,
-			fields: "Trailer: " + strings.Join(trailers, ", ") + "\r\n",
+			rest: "Trailer: " + strings.Join(trailers, ", ") + "\r\n\r\n",
 		},
-		{name: "upload", line: "POST /upload", fields: "Content-Length: 4\r\n", body: "data", want: StatusOK},
-		{
-			name: "upload left unread", line: "POST /unread", fields: "Content-Length: 4\r\n", body: "data",
-			want: StatusUnauthorized, staysOpen: true,
-		},
+		{name: "upload", line: "POST /upload", rest: sized, want: StatusOK},
+		{name: "chunked upload", line: "POST /upload", rest: chunked, want: StatusOK},
+		{name: "streamed upload", line: "POST /stream", rest: sized, want: StatusOK},
+		{name: "upload in a streamed response", line: "POST /echo", rest: sized, want: StatusOK, staysOpen: true},
+		{name: "unread upload", line: "POST /unread", rest: sized, want: StatusUnauthorized, staysOpen: true},
+		{name: "unread chunked upload", line: "POST /unread", rest: chunked, want: StatusUnauthorized, staysOpen: true},
+		{name: "closed unread upload", line: "POST /closed", rest: sized, want: StatusUnauthorized, staysOpen: true},
 	}
 	for _, shuttingDown := range []bool{false, true} {
 		for _, a := range apps {
@@ -1926,7 +1933,21 @@ func Test_App_IsShuttingDown_ClosesConnections(t *testing.T) {
 					return nil
 				})
 				app.Post("/upload", func(c Ctx) error { return c.Send(c.Body()) })
+				app.Post("/stream", func(c Ctx) error {
+					_, err := io.Copy(io.Discard, c.BodyStream())
+					return errors.Join(err, c.SendStatus(StatusOK))
+				})
+				app.Post("/echo", func(c Ctx) error {
+					upload := c.BodyStream()
+					// The writer reads upload on another goroutine. -race would catch a conflict.
+					return c.SendStreamWriter(func(w *bufio.Writer) {
+						_, _ = io.Copy(w, upload) //nolint:errcheck // the test checks the response
+					})
+				})
 				app.Post("/unread", func(c Ctx) error { return c.SendStatus(StatusUnauthorized) })
+				app.Post("/closed", func(c Ctx) error { // as fasthttp's client does with a body it could not forward
+					return errors.Join(c.Request().CloseBodyStream(), c.SendStatus(StatusUnauthorized))
+				})
 				mounted.Get("/", ok)
 				app.Use("/mounted", mounted)
 				ln := startRawServer(t, app)
@@ -1938,7 +1959,7 @@ func Test_App_IsShuttingDown_ClosesConnections(t *testing.T) {
 					t.Run(r.name, func(t *testing.T) {
 						t.Parallel()
 						closes := shuttingDown && !r.staysOpen
-						raw := r.line + " HTTP/1.1\r\nHost: example.com\r\n" + r.fields + "\r\n" + r.body
+						raw := r.line + " HTTP/1.1\r\nHost: example.com\r\n" + cmp.Or(r.rest, "\r\n")
 						// The second request is answered only if the connection stays open, and then closes it.
 						raw += "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"
 						responses, after := rawExchange(t, ln, raw, map[bool]int{false: 2, true: 1}[closes])
@@ -1950,6 +1971,41 @@ func Test_App_IsShuttingDown_ClosesConnections(t *testing.T) {
 			})
 		}
 	}
+}
+
+// The client can wait for the response before it sends the rest of its body, so a shutdown must not wait for that body
+// to find out how much of it was read.
+func Test_App_IsShuttingDown_AnswersPartialUpload(t *testing.T) {
+	t.Parallel()
+	const part = 8 << 10 // fasthttp reads this much of a body with a declared length before it calls the handler
+	app := New(Config{StreamRequestBody: true})
+	app.Post("/", func(c Ctx) error {
+		_, err := io.ReadFull(c.BodyStream(), make([]byte, part))
+		return errors.Join(err, c.SendStatus(StatusOK))
+	})
+	ln := startRawServer(t, app)
+	holdShutdown(t, app)
+
+	sent := strings.Repeat("a", part)
+	for _, rest := range []string{
+		"Content-Length: 10000\r\n\r\n" + sent,
+		"Transfer-Encoding: chunked\r\n\r\n2000\r\n" + sent + "\r\n",
+	} {
+		rawExpectStatus(t, ln, "POST / HTTP/1.1\r\nHost: example.com\r\n"+rest, StatusOK)
+	}
+
+	// The body of a request that fasthttp's server did not read can come from any reader. In a pipe, even an empty
+	// read waits for the other end.
+	upload, client := io.Pipe()
+	fctx := &fasthttp.RequestCtx{}
+	fctx.Request.Header.SetMethod(MethodPost)
+	fctx.Request.SetBodyStream(upload, 2*part)
+	answered := make(chan struct{})
+	go func() { app.Handler()(fctx); close(answered) }()
+	_, err := client.Write([]byte(sent))
+	require.NoError(t, err)
+	apptest.Recv(t, answered, listenWait)
+	require.Equal(t, StatusOK, fctx.Response.StatusCode())
 }
 
 // An upgraded connection outlives its response, so a shutdown must not add "Connection: close" to that response. If it

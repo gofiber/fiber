@@ -1034,7 +1034,7 @@ func (app *App) defaultRequestHandler(rctx *fasthttp.RequestCtx) {
 		return
 	}
 	defer app.releaseDefaultCtx(ctx)
-	defer app.closeIfShuttingDown(rctx)
+	defer app.closeIfShuttingDown(rctx, sizedUpload(&rctx.Request))
 
 	// Check if the HTTP method is valid
 	if ctx.methodInt == -1 {
@@ -1087,7 +1087,7 @@ func (app *App) defaultRequestHandler(rctx *fasthttp.RequestCtx) {
 func (app *App) customRequestHandler(rctx *fasthttp.RequestCtx) {
 	ctx := app.AcquireCtx(rctx)
 	defer app.ReleaseCtx(ctx)
-	defer app.closeIfShuttingDown(rctx)
+	defer app.closeIfShuttingDown(rctx, sizedUpload(&rctx.Request))
 
 	// Check if the HTTP method is valid
 	if ctx.getMethodInt() == -1 {
@@ -1140,20 +1140,45 @@ func (app *App) customRequestHandler(rctx *fasthttp.RequestCtx) {
 // closeIfShuttingDown makes the response the last one on its connection while the app shuts down, and tells the client
 // so with "Connection: close" (RFC 9112 Section 9.6). Without that, the client could send its next request just as the
 // connection closes. With it, the client opens a new connection, which a load balancer sends to another instance. Both
-// request handlers defer the call, so it runs on every way out of them.
-func (app *App) closeIfShuttingDown(rctx *fasthttp.RequestCtx) {
+// request handlers defer the call, so it runs on every way out of them. upload comes from sizedUpload.
+func (app *App) closeIfShuttingDown(rctx *fasthttp.RequestCtx, upload io.Reader) {
 	if !app.IsShuttingDown() {
 		return
 	}
 	if resp := rctx.LastTimeoutErrorResponse(); resp != nil {
 		// fasthttp sends this response. The handler that timed out may still be writing to rctx.Response.
 		resp.SetConnectionClose()
-	} else if !rctx.Hijacked() && !rctx.Request.IsBodyStream() {
+	} else if !rctx.Hijacked() && !uploadLeft(rctx, upload) {
 		// Two kinds of connection have to stay open. fasthttp hands over a hijacked one, such as a WebSocket, only
 		// if its response does not close it. If the handler left an upload unread, fasthttp drops the rest only on a
 		// connection that stays open. Closing it with unread data resets it, and the client can lose the response.
 		rctx.Response.SetConnectionClose()
 	}
+}
+
+// sizedUpload returns the body stream of a request that declares the length of its body, or nil. uploadLeft asks that
+// stream how much of the body was read. A handler can take it off the request, so it is looked up before the handlers
+// run. A chunked body is left out, because its stream may have to wait for the client to find the end.
+//
+// It runs for every request, so it is kept small enough for the compiler to inline it.
+func sizedUpload(req *fasthttp.Request) io.Reader {
+	if req.IsBodyStream() && req.Header.ContentLength() >= 0 {
+		return req.BodyStream()
+	}
+	return nil
+}
+
+// uploadLeft reports whether the handlers left some of the request's body unread. If upload cannot be asked, a body
+// stream that is still on the request counts as unread.
+func uploadLeft(rctx *fasthttp.RequestCtx, upload io.Reader) bool {
+	// ConnRequestNum is 0 for a request that fasthttp's server did not read. Its stream can be of any type, and an
+	// empty read of it could wait. A response stream may be reading upload on another goroutine.
+	if upload == nil || rctx.ConnRequestNum() == 0 || rctx.Response.IsBodyStream() {
+		return rctx.Request.IsBodyStream()
+	}
+	// An empty read does not wait for the client. It returns io.EOF once nothing is left to read.
+	_, err := upload.Read(nil)
+	return !errors.Is(err, io.EOF)
 }
 
 // dropTrailers drops the trailer section a request carries into the handlers, since fasthttp files a later Set or
