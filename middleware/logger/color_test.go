@@ -125,8 +125,8 @@ func Test_beforeHandlerFunc_StdoutColorSelection(t *testing.T) {
 	})
 
 	t.Run("copied config with colors disabled strips colors on stdout", func(t *testing.T) {
-		t.Setenv("TERM", "xterm")
-		t.Setenv("NO_COLOR", "")
+		t.Setenv("TERM", "dumb")
+		t.Setenv("NO_COLOR", "1")
 		cfg := ConfigDefault
 		cfg.DisableColors = true
 		cfg.Format = "${red}${status}${reset} ${path}\n"
