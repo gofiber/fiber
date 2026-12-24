@@ -171,6 +171,20 @@ func Test_Response_Header(t *testing.T) {
 	require.Equal(t, "bar", resp.Header("foo"))
 }
 
+// A response that sent no Content-Type field reports none, not the
+// "text/plain; charset=utf-8" fasthttp puts in a header it writes itself.
+func Test_Response_Header_NoContentType(t *testing.T) {
+	t.Parallel()
+	resp := clientTestBGet(t, func(app *fiber.App) {
+		app.Get("/", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusNoContent) })
+	}, "http://example.com")
+
+	require.Equal(t, fiber.StatusNoContent, resp.StatusCode())
+	require.Empty(t, resp.Header(fiber.HeaderContentType))
+	require.NotContains(t, maps.Collect(resp.Headers()), fiber.HeaderContentType)
+	require.Empty(t, resp.RawResponse.Header.ContentType())
+}
+
 func Test_Response_Header_SetCookie(t *testing.T) {
 	t.Parallel()
 	const raw = "HTTP/1.1 200 OK\r\nSet-Cookie: a=1; Path=/\r\nSet-Cookie: b=2; Path=/; HttpOnly\r\nContent-Length: 0\r\n\r\n"
