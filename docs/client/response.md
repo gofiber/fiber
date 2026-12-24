@@ -30,7 +30,9 @@ type Response struct {
 ```
 
 :::caution
-When the server sends no `Content-Type`, `RawResponse` reports none, and `CopyTo` carries that into the app's response. A handler that relays it with `resp.RawResponse.CopyTo(c.Response())` or `resp.RawResponse.Header.CopyTo(&c.Response().Header)` then answers without a `Content-Type`, and a browser may sniff the body as HTML. After the copy, call `c.Response().Header.SetNoDefaultContentType(false)` to send the app's default type, or set a type yourself.
+When the server sends no `Content-Type`, `RawResponse` reports none, and `CopyTo` carries that into the app's response. A handler that relays a response with a body through `resp.RawResponse.CopyTo(c.Response())` or `resp.RawResponse.Header.CopyTo(&c.Response().Header)` then answers without a `Content-Type`, and a browser may sniff the body as HTML. After the copy, call `c.Response().Header.SetNoDefaultContentType(false)` to send the app's default type, or set a type yourself. An empty response, such as a 204, is still sent without a type.
+
+`CopyTo` does not copy a streamed body (see [BodyStream](#bodystream)); read it from `resp.BodyStream()` instead.
 :::
 
 Use the index to jump straight to any response method; filter by name:
