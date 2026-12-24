@@ -21,65 +21,59 @@ func (h *countingHook) Next() error {
 	return nil
 }
 
-// hookCtx is a custom context. It embeds the DefaultCtx that a hook is installed on.
-type hookCtx struct{ DefaultCtx }
-
 // While a hook is installed, c.Next() runs it instead of the next handler or the next route, and the chain stays where
 // it is. Only c.RestartRouting() runs other handlers in the meantime, without the hook.
 func Test_NextHook(t *testing.T) {
 	t.Parallel()
+	nexthook.SetAccessor(nil)
+	nexthook.SetAccessor(func(any) nexthook.Ctx { return nil }) // the accessor that init installed stays
 	require.Nil(t, nexthook.Of("not a context"))
-	for name, app := range map[string]*App{"default": New(), "custom": NewWithCustomCtx(func(app *App) CustomCtx {
-		return &hookCtx{DefaultCtx: *NewDefaultCtx(app)}
-	})} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			hook, other := &countingHook{}, 0
-			app.Get("/", func(c Ctx) error {
-				wrapper := struct{ Ctx }{c}
-				ctx := nexthook.Of(wrapper) // leads to the context itself
-				require.True(t, ctx.Is(c))
-				require.False(t, ctx.Is(wrapper))
-				require.False(t, ctx.Is(&hookCtx{}))
-				require.Nil(t, ctx.Hook())
+	for _, app := range []*App{New(), ctxTestACustomApp()} {
+		hook, other := &countingHook{}, 0
+		app.Get("/", func(c Ctx) error {
+			wrapper := struct{ Ctx }{c}
+			ctx := nexthook.Of(wrapper) // leads to the context itself
+			require.True(t, ctx.Is(c))
+			require.False(t, ctx.Is(wrapper))
+			require.False(t, ctx.Is(&customCtx{}))
+			require.Nil(t, ctx.Hook())
 
-				ctx.SetHook(hook)
-				require.True(t, c.IsMiddleware())
-				require.NoError(t, errors.Join(c.Next(), wrapper.Next()))
-				require.Equal(t, 2, hook.calls)
-				ctx.SetHook(nil)
-				return ctx.Next()
-			}, func(c Ctx) error {
-				ctx := nexthook.Of(c)
-				ctx.SetHook(hook)
-				require.True(t, c.IsFinal())
-				require.NoError(t, c.Next())
-				require.Equal(t, 3, hook.calls)
+			ctx.SetHook(hook)
+			require.True(t, c.IsMiddleware())
+			require.NoError(t, errors.Join(c.Next(), wrapper.Next()))
+			require.Equal(t, 2, hook.calls)
+			ctx.SetHook(nil)
+			return ctx.Next()
+		}, func(c Ctx) error {
+			ctx := nexthook.Of(c)
+			ctx.SetHook(hook)
+			require.True(t, c.IsFinal())
+			require.NoError(t, c.Next())
+			require.Equal(t, 3, hook.calls)
 
-				c.Abandon() // before the restarts, so it is still this handler that goes on after them
-				for path, want := range map[string]error{"/other": nil, "/none": ErrNotFound} {
-					c.Path(path)
-					require.ErrorIs(t, c.RestartRouting(), want)
-					require.Same(t, hook, ctx.Hook())
-				}
-				require.Equal(t, 2, other)
-				require.NoError(t, c.Next())
-				require.Equal(t, 4, hook.calls)
-				ctx.SetHook(nil)
-				return c.SendString("last")
-			})
-			otherHandler := func(c Ctx) error {
-				require.Nil(t, nexthook.Of(c).Hook())
-				other++
-				if other == 2 {
-					return nil
-				}
-				return c.Next()
+			c.Abandon() // before the restarts, so it is still this handler that goes on after them
+			for path, want := range map[string]error{"/other": nil, "/none": ErrNotFound} {
+				c.Path(path)
+				require.ErrorIs(t, c.RestartRouting(), want)
+				require.Same(t, hook, ctx.Hook())
 			}
-			app.Get("/other", otherHandler, otherHandler)
-
-			apptest.ExpectBody(t, app, "/", StatusOK, "last")
+			require.Equal(t, 2, other)
+			require.NoError(t, c.Next())
+			require.Equal(t, 4, hook.calls)
+			ctx.SetHook(nil)
+			return c.SendString("last")
 		})
+		otherHandler := func(c Ctx) error {
+			require.Nil(t, nexthook.Of(c).Hook())
+			other++
+			if other == 2 {
+				return nil
+			}
+			return c.Next()
+		}
+		app.Get("/other", otherHandler, otherHandler)
+
+		apptest.ExpectBody(t, app, "/", StatusOK, "last")
 	}
 }
 
@@ -130,28 +124,26 @@ func Test_NextHook_RestoreSettings(t *testing.T) {
 	}
 	state := func(c *DefaultCtx) string {
 		bind, redirect := *c.Bind(), c.Redirect()
+		require.Same(t, c, bind.ctx)
 		bind.ctx = nil
 		return fmt.Sprint(c.viewBindMap, redirect.messages, redirect.status, bind)
 	}
 	for name, set := range setters {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			c, want := apptest.CtxAs[*DefaultCtx](t, app), apptest.CtxAs[*DefaultCtx](t, app)
-			set(c, 1)
-			set(want, 1)
-			ctx, bind, redirect := nexthook.Of(c), c.bind, c.redirect
-			saved := ctx.Settings()
-			require.Equal(t, name == "nothing", saved == nil, "a request that set nothing costs no allocation")
-			for range 2 {
-				for _, set := range setters {
-					set(c, 2)
-				}
-				ctx.RestoreSettings(saved)
-				require.Equal(t, state(want), state(c))
+		c, want := apptest.CtxAs[*DefaultCtx](t, app), apptest.CtxAs[*DefaultCtx](t, app)
+		set(c, 1)
+		set(want, 1)
+		ctx, bind, redirect := nexthook.Of(c), c.bind, c.redirect
+		saved := ctx.Settings()
+		require.Equal(t, name == "nothing", saved == nil, "a request that set nothing costs no allocation")
+		for range 2 {
+			for _, set := range setters {
+				set(c, 2)
 			}
-			// A handler in front may still hold them.
-			require.True(t, bind == nil || bind == c.bind)
-			require.True(t, redirect == nil || redirect == c.redirect)
-		})
+			ctx.RestoreSettings(saved)
+			require.Equal(t, state(want), state(c), name)
+		}
+		// A handler in front may still hold them.
+		require.True(t, bind == nil || bind == c.bind, name)
+		require.True(t, redirect == nil || redirect == c.redirect, name)
 	}
 }

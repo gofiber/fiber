@@ -497,7 +497,7 @@ func Test_OpenAPI_InferMiddlewareCanSkipARoute(t *testing.T) {
 	}}))
 	app.Use(chainKeyAuth())
 	app.Get("/guarded", listUsers)
-	app.Get("/health", listUsers)
+	app.Get("/health", combine.Any(chainKeyAuth(), chainBasicAuth()), listUsers)
 	spec := mountedSpec(t, app)
 	require.NotNil(t, rfSecurity(t, spec, "/guarded"))
 	require.Nil(t, rfSecurity(t, spec, "/health"), "the skipped middleware documents nothing")
@@ -580,9 +580,10 @@ func Test_OpenAPI_CustomMiddlewareDocumentsItself(t *testing.T) {
 				{Handler: customAuth()}, {Handler: customAuth(), ResponseHeaders: map[string]any{"X-Other": "never documented"}},
 			}})
 		})
-	group := []MiddlewareDoc{{Handler: customAuth()}, {Handler: combine.All(customAuth(), chainKeyAuth())}}
-	require.PanicsWithValue(t, "openapi: Middleware[1].Handler is a combine group; document the handlers in it instead",
-		func() { New(Config{Middleware: group}) })
+	for _, group := range []fiber.Handler{combine.Any(customAuth(), listUsers), combine.All(customAuth(), listUsers)} {
+		require.PanicsWithValue(t, "openapi: Middleware[1].Handler is a combine group; document the handlers in it instead",
+			func() { New(Config{Middleware: []MiddlewareDoc{{Handler: customAuth()}, {Handler: group}}}) })
+	}
 }
 
 func Test_OpenAPI_ServedDocumentCarriesTheNewConfigThroughACachedBuild(t *testing.T) {

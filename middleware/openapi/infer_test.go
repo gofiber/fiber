@@ -386,6 +386,7 @@ func Test_OpenAPI_Combine(t *testing.T) {
 			op := modelOperation(t, spec, path, "post")
 			params := chainParams(t, op)
 			require.Equal(t, security, op["security"], path)
+			require.Contains(t, chainResponses(t, op), "401", path)
 			require.Equal(t, row.required, params["header:X-Csrf-Token"]["required"], path)
 			require.Equal(t, row.required, params["header:X-Tenant"]["required"], path)
 			require.NotEqual(t, true, params["header:X-Trace"]["required"], path)
@@ -487,6 +488,11 @@ func Test_handlerMiddleware(t *testing.T) {
 		require.Equal(t, middlewareSet(1<<kind), set, kind)
 	}
 	require.Zero(t, handlerMiddleware([]fiber.Handler{nil, listUsers, func(c fiber.Ctx) error { return c.Next() }}, nil))
+
+	// Each way is returned once. Otherwise the duplicates would multiply with every further group on a route.
+	group := combine.Any(chainKeyAuth(), combine.Any(chainBasicAuth(), chainKeyAuth()))
+	chain := handlerMiddleware([]fiber.Handler{group, group, group}, nil)
+	require.Len(t, chain.ways(authMiddleware), 3) // the key, the password, or both
 }
 
 func Test_coversRoute(t *testing.T) {
@@ -602,14 +608,6 @@ func Test_middlewareOn_Domain(t *testing.T) {
 	chain := middlewareChain{set: set, always: set}
 	require.Zero(t, middlewareOn([]coveringMiddleware{{prefix: "/", domain: "api.example", chain: chain}}, &route, policy))
 	require.Equal(t, chain, middlewareOn([]coveringMiddleware{{prefix: "/", chain: chain}}, &route, policy))
-}
-
-// Each way is returned once. Otherwise the duplicates would multiply with every further group on a route.
-func Test_middlewareChain_ways(t *testing.T) {
-	t.Parallel()
-	group := combine.Any(chainKeyAuth(), combine.Any(chainBasicAuth(), chainKeyAuth()))
-	chain := handlerMiddleware([]fiber.Handler{group, group, group}, nil)
-	require.Len(t, chain.ways(authMiddleware), 3) // the key, the password, or both
 }
 
 func Test_securitySchemes_Declarations(t *testing.T) {
