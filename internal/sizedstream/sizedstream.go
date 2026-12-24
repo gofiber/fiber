@@ -123,7 +123,6 @@ func Read(resp *fasthttp.Response, n int) bool {
 // stream's own error, which Request.Body would keep as the body. A client's declared length is not presized for.
 func ReadRequest(req *fasthttp.Request, limit int) error {
 	w := acquire(limit)
-	defer buffers.Put(w)
 	w.size = req.Header.ContentLength()
 	var err error
 	if w.size < 0 && cap(w.b) == 0 {
@@ -135,6 +134,7 @@ func ReadRequest(req *fasthttp.Request, limit int) error {
 	}
 	if err != nil {
 		w.b = nil // it can hold limit bytes; as in Read, fasthttp's calibrated pool decides which sizes stay
+		buffers.Put(w)
 		if errors.Is(err, errTooLong) {
 			return fasthttp.ErrBodyTooLarge
 		}
@@ -143,8 +143,30 @@ func ReadRequest(req *fasthttp.Request, limit int) error {
 	// SwapBody keeps a multipart form already parsed off this stream; SetBodyRaw drops it.
 	req.CloseBodyStream() //nolint:errcheck // already read to its end
 	w.b = req.SwapBody(w.b)
+	if len(w.b) == 0 && cap(w.b) > 0 {
+		// The stream may be one that a handler set in place of the body the request came with. fasthttp then empties the
+		// buffer, but its server may still read the start of a streamed body from it, and a handler may still hold what
+		// c.Body() returned from it. So it goes back to the pool only once the request is over. It is not dropped,
+		// because every chunked body leaves an empty buffer too.
+		req.SetUserValue(heldKey{}, (*held)(w))
+		return nil
+	}
+	buffers.Put(w)
 	return nil
 }
+
+type heldKey struct{}
+
+// held is a buffer that goes back to the pool when fasthttp resets the request, which closes its user values.
+type held buffer
+
+func (h *held) Close() error {
+	buffers.Put((*buffer)(h))
+	return nil
+}
+
+// CtxCopyOmits leaves the buffer out of a copy of the request (see fiber.CopyCtx): it is the request's to give back.
+func (*held) CtxCopyOmits() bool { return true }
 
 // readAll is io.ReadAll within limit, failing with errTooLong past it, and ends at a wrapped io.EOF as ReadFrom does.
 func readAll(r io.Reader, limit int) ([]byte, error) {
