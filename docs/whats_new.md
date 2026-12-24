@@ -427,7 +427,7 @@ Each parameter of a mounted route keeps the constraint of the app that wrote it.
 
 An app takes in the apps mounted on it each time it starts, which `Listen`, `Handler` and `Test` do, including apps mounted after it was first started, whether it started itself or an app it is mounted on started it. Before, an app that had anything mounted on it at its first start took nothing in after that: a later mount was not served, and the next app to mount this one panicked with a nil pointer dereference when it started. An app that rendered a view before anything was mounted on it also ignored the error handlers and views of the apps mounted afterwards. `RebuildTree` still takes in no mounts, and routes added to a sub-app after the app above it took it in still do not reach that app, so mount sub-apps, and register their routes, before the app that serves them starts. See [Mounting](./api/app.md#mounting).
 
-Sub-apps mounted on the same path each keep their own `ErrorHandler`, `Views` and `ViewsLayout` for their routes and middleware. `ReloadViews` reloads the views of all of them. Before, the one mounted last answered for the routes of the others. When a sub-app on `/` had another one mounted on its own `/`, which of the two answered could change from one start to the next.
+Sub-apps mounted on the [same path](./api/app.md#mounting) each keep their own `ErrorHandler`, `Views` and `ViewsLayout` for their routes and middleware. `ReloadViews` reloads the views of all of them. Before, the one mounted last answered for the routes of the others. When a sub-app on `/` had another one mounted on its own `/`, which of the two answered could change from one start to the next.
 
 ### Wildcards and parameters in middleware prefixes
 

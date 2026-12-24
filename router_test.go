@@ -4684,10 +4684,8 @@ func mountedApps(app *App, apps map[*App]struct{}) {
 		return
 	}
 	apps[app] = struct{}{}
-	for _, mounts := range app.mountFields.appList {
-		for _, mount := range mounts {
-			mountedApps(mount.app, apps)
-		}
+	for _, sub := range app.mountFields.ownApps {
+		mountedApps(sub, apps)
 	}
 	for _, mounted := range app.mountFields.domainAppList {
 		mountedApps(mounted.app, apps)
@@ -5583,7 +5581,6 @@ func Test_App_AutoHead_FailedHookOfAMountedAppIsRetried(t *testing.T) {
 	child.Get("/a", testEmptyHandler)
 	parent := New()
 	parent.Use("/api", child)
-	parent.Use("/api", New()) // the child is not the last app on its path
 
 	require.Panics(t, func() { parent.startupProcess() })
 	require.Empty(t, notified)

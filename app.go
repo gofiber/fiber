@@ -169,9 +169,6 @@ type App struct {
 	// hasParamRoutes tracks whether any route consults the per-request slash
 	// count (rebuilt with the tree); when false the count is skipped entirely
 	hasParamRoutes bool
-	// sharesMountPath tracks whether several apps are mounted at one path, in
-	// which case each request keeps a handlerTrace
-	sharesMountPath bool
 	// shutdownPending is set by a shutdown that found no run to drain, and taken by
 	// the next run, which then returns without serving. Guarded by mutex.
 	shutdownPending bool
@@ -859,7 +856,7 @@ func New(config ...Config) *App {
 	app.hooks = newHooks(app)
 
 	// Define mountFields
-	app.mountFields = newMountFields(app)
+	app.mountFields = newMountFields()
 
 	// Define state
 	app.state = newState()
@@ -1887,29 +1884,15 @@ func (app *App) ErrorHandler(ctx Ctx, err error) error {
 		mountedPrefixParts int
 	)
 
-	if app.sharesMountPath {
-		// The settings of the app err came from apply, also to what its error handler renders.
-		trace := traceOf(ctx)
-		running := trace.running
-		trace.running = trace.origin(err)
-		defer func() { trace.running = running }()
-	}
-
-	owner := app.domainMountOwner(ctx)
-	// The depth of the handler is compared too: an escape can make the shallower of two mount paths the longer one.
-	handlerParts := -1
-	for prefix, subApp := range app.mountsFor(ctx, owner) {
-		if !app.mountCoversPath(prefix, ctx.getDetectionPath()) {
-			continue
-		}
-
-		// Count slashes instead of splitting - more efficient
-		parts := mountDepth(prefix)
-		mountedPrefixParts = max(mountedPrefixParts, parts)
-		if subApp.configured.ErrorHandler != nil && parts > handlerParts {
-			mountedErrHandler = subApp.config.ErrorHandler
-			mountedErrApp = subApp
-			handlerParts = parts
+	for prefix, subApp := range app.mountsFor(ctx.failedRoute()) {
+		if app.mountCoversPath(prefix, ctx.getDetectionPath()) {
+			// Count slashes instead of splitting - more efficient
+			parts := mountDepth(prefix)
+			if (mountedErrHandler == nil || mountedPrefixParts < parts) && subApp.configured.ErrorHandler != nil {
+				mountedErrHandler = subApp.config.ErrorHandler
+				mountedErrApp = subApp
+			}
+			mountedPrefixParts = max(mountedPrefixParts, parts)
 		}
 	}
 
@@ -1917,7 +1900,7 @@ func (app *App) ErrorHandler(ctx Ctx, err error) error {
 	// error handler cannot be picked by path alone. The owner is considered
 	// after the plain mounts, which lets a domain mount win a tie on path
 	// depth: it matched the host too, so it is the more specific of the two.
-	if owner.outranks(mountedPrefixParts) {
+	if owner := app.domainMountOwner(ctx); owner.outranks(mountedPrefixParts) {
 		// A plain mount the owner supersedes did not serve the request, so its
 		// handler is dropped rather than inherited. One enclosing the owner
 		// still does, and an owner configuring no handler of its own inherits
@@ -1935,6 +1918,7 @@ func (app *App) ErrorHandler(ctx Ctx, err error) error {
 		}
 	}
 
+	defer ctx.nextReturned(err) // for a middleware that called this, and goes on
 	if mountedErrHandler != nil {
 		return mountedErrHandler(ctx, err)
 	}
@@ -2130,9 +2114,6 @@ func (app *App) answerRefusedRequest(fctx *fasthttp.RequestCtx, err error) {
 		fctx.Response.ResetBody()
 	}
 
-	if app.sharesMountPath {
-		*traceOf(c) = handlerTrace{matched: c.getRoute()} // err came from none of the handlers
-	}
 	if catch := app.ErrorHandler(c, err); catch != nil {
 		log.Errorf("serverErrorHandler: failed to call ErrorHandler: %v", catch)
 		_ = c.SendStatus(StatusInternalServerError) //nolint:errcheck // It is fine to ignore the error here
@@ -2197,15 +2178,13 @@ func (app *App) prepareStartup() ([]*Route, []subAppTwins, []*deferredConstraint
 	app.collectSubApps()
 	twins := app.ensureAutoHeadRoutesLocked()
 	var subTwins []subAppTwins
-	for prefix, mounts := range app.mountFields.appList {
-		if prefix == "" {
+	for _, mount := range app.mountFields.appList {
+		if mount == nil {
 			continue
 		}
 		// Every mounted app is listed, with no new HEAD routes too, so the notifications a failed hook left pending
 		// on it are retried by this start.
-		for _, mount := range mounts {
-			subTwins = append(subTwins, subAppTwins{app: mount.app, twins: mount.app.ensureAutoHeadRoutes()})
-		}
+		subTwins = append(subTwins, subAppTwins{app: mount.app, twins: mount.app.ensureAutoHeadRoutes()})
 	}
 	app.mountStartupProcess()
 	subTwins = append(subTwins, app.takeCreatedTwinsLocked()...)

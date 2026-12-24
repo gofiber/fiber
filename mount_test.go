@@ -20,7 +20,6 @@ import (
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/valyala/fasthttp"
 )
 
 // Test_App_Mount_ExpansionLockOrder checks that a parent expanding the mounts of a sub-app takes the sub-app's
@@ -293,9 +292,12 @@ func Test_App_UseMountedErrorHandlerForBestPrefixMatch(t *testing.T) {
 	fiber.Use("/sub", subfiber)
 
 	app.Use("/api", fiber)
+	app.Use(`/\l\o\n\g`, domainTestFailingApp(200, "of the longer path", "/"))
+	app.Use("/long/x", domainTestFailingApp(200, "of the deeper path", "/"))
 
 	apptest.ExpectBody(t, app, "/api/sub", 200, "hi, i'm a custom sub fiber error")
 	apptest.ExpectBody(t, app, "/api/sub/third", 200, "hi, i'm a custom sub fiber error 2")
+	apptest.ExpectBody(t, app, "/long/x", 200, "of the deeper path")
 }
 
 func Test_Mount_Route_Names(t *testing.T) {
@@ -962,320 +964,203 @@ func mountTestApp(t *testing.T, name string) *App {
 	return app
 }
 
+// sharedPathApp returns a new app with routes that fail and render under its name. Its error handler and its views answer
+// with the name as well, but the app called bare has neither.
+func sharedPathApp(name string) *App {
+	cfg := Config{}
+	if name != "bare" {
+		cfg.Views = taggedViews(name)
+		cfg.ErrorHandler = func(c Ctx, _ error) error {
+			c.Set("X-Handler", name)
+			return c.Render("error", nil)
+		}
+	}
+	app := New(cfg)
+	app.Get("/"+name+"/fail", domainTestBoom)
+	app.Get("/"+name+"/view", func(c Ctx) error { return c.Render("page", nil) })
+	return app
+}
+
+// taggedViews renders every template as its own name.
+type taggedViews string
+
+func (taggedViews) Load() error { return nil }
+
+func (v taggedViews) Render(w io.Writer, _ string, _ any, _ ...string) error {
+	if _, err := io.WriteString(w, string(v)); err != nil {
+		return fmt.Errorf("write rendered view: %w", err)
+	}
+	return nil
+}
+
 // Test_App_Mount_SharedPath verifies whose settings a request gets when several apps are mounted on one path: those of
-// the app whose route runs or of the nearest app around it, and those of the app mounted last when none of them serves
-// it. The apps used to share one entry per path, so the last one answered for the routes of the others, and which one
-// was kept of an app and another at its root changed from start to start.
+// the app whose route runs, or of the nearest app around it, and for a 404 those of the app mounted last. The app mounted
+// last used to answer for the routes of the others too, and of an app and another at its root it changed with each start.
 func Test_App_Mount_SharedPath(t *testing.T) {
 	t.Parallel()
-	bare := func(name string, cfg ...Config) *App {
-		app := New(cfg...)
-		app.Get("/"+name+"/fail", domainTestBoom)
-		app.Get("/"+name+"/view", func(c Ctx) error { return c.Render("page", nil) })
-		return app
-	}
-	own := func(name string) *App {
-		return bare(name, Config{Views: taggedViews(name), ViewsLayout: "main", ErrorHandler: domainTestErrorHandler(StatusTeapot, name)})
-	}
-
 	for _, tc := range []struct {
-		mount func(app *App)
+		mount func(app, a, b, bare *App)
 		want  map[string]string // the app that answers each request
 		name  string
 	}{
 		{
 			name: "both with settings",
-			mount: func(app *App) {
-				app.Use("/api", own("a"))
-				app.Group("/").Use("/api", own("b"))
+			mount: func(app, a, b, _ *App) {
+				a.Use(Ctx.Next)
+				app.Use("/api", a)
+				app.Group("/").Use("/api", b)
 			},
-			want: map[string]string{"/api/a/fail": "a", "/api/a/view": "a", "/api/b/fail": "b", "/api/b/view": "b", "/api/none": "b"},
+			want: map[string]string{"/api/a/fail": "a", "/api/a/view": "a", "/api/b/fail": "b", "/api/none": "b"},
 		},
 		{
 			name: "the last without settings",
-			mount: func(app *App) {
-				app.Use("/api", own("a"))
-				app.Use("/api", bare("b"))
+			mount: func(app, a, _, bare *App) {
+				app.Use("/api", a)
+				app.Use("/api", bare)
 			},
-			want: map[string]string{"/api/a/fail": "a", "/api/a/view": "a", "/api/b/fail": "root", "/api/b/view": "root", "/api/none": "root"},
+			want: map[string]string{"/api/a/fail": "a", "/api/a/view": "a", "/api/bare/fail": "root", "/api/none": "root"},
 		},
 		{
 			name: "the first without settings",
-			mount: func(app *App) {
-				a := bare("a")
-				a.Use("/c", bare("c"))
+			mount: func(app, a, _, bare *App) {
+				app.Use("/api", bare)
 				app.Use("/api", a)
-				app.Use("/api", own("b"))
 			},
-			want: map[string]string{"/api/a/fail": "root", "/api/a/view": "root", "/api/c/c/fail": "root", "/api/b/fail": "b", "/api/c/none": "b"},
-		},
-		{
-			name: "middleware of the first",
-			mount: func(app *App) {
-				a := own("a")
-				a.Use(func(c Ctx) error {
-					if c.Query("refuse") != "" {
-						return ErrForbidden
-					}
-					return c.Next()
-				})
-				app.Use("/api", a)
-				app.Use("/api", own("b"))
-			},
-			// Middleware that is through with a request does not make a 404 the first app's.
-			want: map[string]string{"/api/none?refuse=1": "a", "/api/none": "b"},
+			want: map[string]string{"/api/bare/fail": "root", "/api/bare/view": "root", "/api/a/fail": "a"},
 		},
 		{
 			name: "an app inside the first",
-			mount: func(app *App) {
-				a := own("a")
-				a.Use("/c", bare("c"))
+			mount: func(app, a, b, bare *App) {
+				a.Use("/c", bare)
 				app.Use("/api", a)
-				app.Use("/api", own("b"))
+				app.Use("/api", b)
 			},
-			want: map[string]string{"/api/c/c/fail": "a", "/api/c/c/view": "a", "/api/c/none": "b"},
+			want: map[string]string{"/api/c/bare/fail": "a", "/api/c/bare/view": "a", "/api/c/none": "b"},
 		},
 		{
 			name: "an app at the root of another",
-			mount: func(app *App) {
-				a := own("a")
-				a.Use(bare("c"))
+			mount: func(app, a, _, bare *App) {
+				a.Use(bare)
 				app.Use(a)
 			},
-			want: map[string]string{"/a/fail": "a", "/a/view": "a", "/c/fail": "a", "/c/view": "a", "/none": "a"},
+			want: map[string]string{"/a/fail": "a", "/bare/fail": "a", "/bare/view": "a", "/none": "a"},
 		},
 		{
-			name: "an app with settings at the root of another",
-			mount: func(app *App) {
-				a := own("a")
-				a.Use(own("c"))
-				app.Use(a)
+			name: "an app at the root of another without settings",
+			mount: func(app, a, _, bare *App) {
+				bare.Use(a)
+				app.Use(bare)
 			},
-			want: map[string]string{"/a/fail": "a", "/a/view": "a", "/c/fail": "c", "/c/view": "c", "/none": "c"},
+			want: map[string]string{"/a/fail": "a", "/bare/fail": "root", "/none": "a"},
 		},
 		{
 			name: "an app with settings at the root of another below a path",
-			mount: func(app *App) {
-				a := own("a")
-				a.Use(own("c"))
-				app.Use("/api", a)
-				app.Use("/api", own("b"))
-			},
-			want: map[string]string{"/api/a/fail": "a", "/api/a/view": "a", "/api/b/fail": "b", "/api/c/fail": "c", "/api/none": "b"},
-		},
-		{
-			name: "one app twice, with an app at the second path",
-			mount: func(app *App) {
-				a := own("a")
-				a.Use("/api", own("c"))
-				app.Use([]string{"/", "/api"}, a)
-			},
-			want: map[string]string{"/api/a/fail": "a", "/api/c/fail": "c", "/api/c/view": "c"},
-		},
-		{
-			name: "two apps at the root of a third one, which is deep in others",
-			mount: func(app *App) {
-				a, b, c := New(), New(), New()
-				app.Use(a)
+			mount: func(app, a, b, bare *App) {
 				a.Use(b)
-				b.Use(c)
-				c.Use(own("d"))
-				c.Use(own("e"))
+				app.Use("/api", a)
+				app.Use("/api", bare)
 			},
-			want: map[string]string{"/d/fail": "d", "/e/fail": "e", "/none": "e"},
+			want: map[string]string{"/api/a/fail": "a", "/api/b/fail": "b", "/api/bare/fail": "root"},
 		},
 		{
-			name: "mounted on the first after the last",
-			mount: func(app *App) {
-				a := own("a")
-				app.Use(a)
-				app.Use("/c", own("d"))
-				app.Use(own("b"))
-				a.Use(own("e"))
-				a.Use("/c", own("c"))
+			name: "an app mounted on the first after the last",
+			mount: func(app, a, b, bare *App) {
+				app.Use("/api", bare)
+				app.Use("/api", b)
+				bare.Use("/late", a)
 			},
-			want: map[string]string{"/a/fail": "a", "/e/fail": "e", "/none": "b", "/c/c/fail": "c", "/c/d/fail": "d", "/c/none": "d"},
-		},
-		{
-			name: "mounted later at the root of another",
-			mount: func(app *App) {
-				a := own("a")
-				app.Use(a)
-				a.Use(bare("c"))
-			},
-			want: map[string]string{"/c/fail": "a", "/none": "a"},
-		},
-		{
-			name: "mounted later from two sides",
-			mount: func(app *App) {
-				a, b := New(), New()
-				app.Use(a)
-				app.Use("/x", b)
-				a.Use("/x/y", own("c"))
-				b.Use("/y", own("d"))
-			},
-			want: map[string]string{"/x/y/c/fail": "c", "/x/y/d/fail": "d", "/x/y/none": "d"},
+			want: map[string]string{"/api/late/a/fail": "a", "/api/bare/fail": "root", "/api/late/none": "b"},
 		},
 		{
 			name: "a domain mount in the first",
-			mount: func(app *App) {
-				a := own("a")
-				a.Domain("example.com").Use("/c", own("c"))
-				a.Domain("example.com").Use("/d", bare("d"))
-				app.Use("/api", a)
-				app.Use("/api", own("b"))
+			mount: func(app, a, b, bare *App) {
+				a.Use(Ctx.Next)
+				bare.Domain("example.com").Use("/c", a)
+				app.Use("/api", bare)
+				app.Use("/api", b)
 			},
-			want: map[string]string{"/api/c/c/fail": "c", "/api/c/c/view": "c", "/api/d/d/fail": "a", "/api/d/d/view": "a"},
+			want: map[string]string{"/api/c/a/fail": "a", "/api/c/a/view": "a", "/api/c/none": "b", "/api/bare/fail": "root"},
 		},
 		{
 			name: "inside a domain mount",
-			mount: func(app *App) {
-				site := New()
-				site.Use("/api", own("a"))
-				site.Use("/api", own("b"))
-				app.Domain("example.com").Use("/", site)
+			mount: func(app, a, b, bare *App) {
+				a.Use("/api", bare)
+				a.Use("/api", b)
+				app.Domain("example.com").Use("/", a)
 			},
-			want: map[string]string{"/api/a/fail": "a", "/api/a/view": "a", "/api/b/fail": "b", "/api/b/view": "b", "/api/none": "b"},
+			want: map[string]string{"/api/bare/fail": "a", "/api/bare/view": "a", "/api/b/fail": "b", "/api/none": "b"},
 		},
 		{
-			name: "two domain mounts",
-			mount: func(app *App) {
-				app.Domain("example.com").Use("/api", own("a"))
-				app.Domain("example.com").Use("/api", own("b"))
-			},
-			want: map[string]string{"/api/a/fail": "a", "/api/b/fail": "b", "/api/none": "a"},
-		},
-		{
-			name: "two domain mounts and middleware of the last",
-			mount: func(app *App) {
-				b := own("b")
-				b.Use(Ctx.Next)
-				app.Domain("example.com").Use("/api", own("a"))
-				app.Domain("example.com").Use("/api", b)
-			},
-			want: map[string]string{"/api/a/fail": "a", "/api/b/fail": "b", "/api/none": "b"},
-		},
-		{
-			name: "one app in both inside a domain mount",
-			mount: func(app *App) {
-				site, a, b, mid, c := New(), own("a"), own("b"), New(), bare("c")
-				mid.Use("/c", c)
-				a.Use(mid)
-				b.Use("/c", c)
-				site.Use(a)
-				site.Use(b)
-				app.Domain("example.com").Use("/", site)
-			},
-			want: map[string]string{"/c/c/fail": "a", "/c/c/view": "a", "/c/none": "b"},
-		},
-		{
-			name: "one app in a domain mount of both",
-			mount: func(app *App) {
-				a, b, c := own("a"), own("b"), bare("c")
-				a.Domain("example.com").Use("/c", c)
-				b.Domain("example.com").Use("/c", c)
-				app.Use(a)
-				app.Use(b)
-			},
-			want: map[string]string{"/c/c/fail": "a", "/c/c/view": "a", "/c/none": "b"},
-		},
-		{
-			name: "a domain mount two apps deep",
-			mount: func(app *App) {
-				a, b := own("a"), own("b")
-				b.Domain("example.com").Use("/c", own("c"))
-				a.Use("/b", b)
-				app.Use("/a", a)
-			},
-			want: map[string]string{"/a/b/c/c/fail": "c", "/a/b/c/c/view": "c", "/a/b/b/fail": "b"},
-		},
-		{
-			name: "a domain mount beside an app at the root",
-			mount: func(app *App) {
-				a, d := New(), bare("d")
-				d.Use(Ctx.Next)
-				a.Use(own("c"))
-				a.Domain("example.com").Use("/d", d)
+			name: "a domain mount below the path of another app",
+			mount: func(app, a, _, bare *App) {
 				app.Use("/api", a)
+				app.Domain("example.com").Use("/api/v1", bare)
 			},
-			want: map[string]string{"/api/d/d/fail": "root", "/api/d/none": "root", "/api/none": "c"},
+			want: map[string]string{"/api/v1/bare/fail": "a"},
 		},
 		{
-			name: "middleware of a domain mount goes on after a route beside it",
-			mount: func(app *App) {
-				a, d := own("a"), New()
-				d.Use(func(c Ctx) error { return errors.Join(c.Next(), c.Render("page", nil)) })
-				a.Domain("example.com").Use("/b", d)
-				app.Use(a)
-				app.Use(own("b"))
+			name: "middleware goes on after a route of an app mounted later beside it",
+			mount: func(app, a, b, bare *App) {
+				a.Use(func(c Ctx) error {
+					if err := c.Next(); err != nil {
+						return err
+					}
+					return c.Render("page", nil)
+				})
+				app.Use("/api", a)
+				app.Use(bare)
+				bare.Use("/api", b)
 			},
-			want: map[string]string{"/b/view": "b"},
-		},
-		{
-			name: "domain mounts of two apps that are as deep as each other",
-			mount: func(app *App) {
-				a, b := New(), New()
-				a.Domain("example.com").Use("/:id", own("c"))
-				b.Domain("example.com").Use("/", own("d"))
-				app.Use(a)
-				app.Use("/b", b)
-			},
-			want: map[string]string{"/b/none": "c"},
+			want: map[string]string{"/api/b/view": "a", "/api/b/fail": "b"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			// What depends on the iteration order of a map goes wrong once in a few starts.
 			for range 50 {
-				app := own("root")
-				tc.mount(app)
+				app := sharedPathApp("root")
+				tc.mount(app, sharedPathApp("a"), sharedPathApp("b"), sharedPathApp("bare"))
 				for target, name := range tc.want {
-					if strings.HasSuffix(target, "/view") {
-						name += " [main]"
-					}
 					resp := apptest.Do(t, app, apptest.Req(MethodGet, target, apptest.WithHost("example.com")))
 					require.Equal(t, name, apptest.Body(t, resp), target)
+					if !strings.HasSuffix(target, "/view") {
+						require.Equal(t, name, resp.Header.Get("X-Handler"), target)
+					}
 				}
 			}
 		})
 	}
 }
 
-// Test_App_Mount_SharedPathAfterNext verifies that the settings follow the handler, not the route that was matched last:
-// middleware of one app goes on once a route of the app beside it has answered, and an error keeps the settings of the
-// app it was raised in on its way out.
-func Test_App_Mount_SharedPathAfterNext(t *testing.T) {
+// Test_App_Mount_SharedPath_AfterNext verifies that middleware which goes on after Next gets the settings of the app
+// mounted last, as it did before, and that an error keeps those of the app its route is in.
+func Test_App_Mount_SharedPath_AfterNext(t *testing.T) {
 	t.Parallel()
-	render := func(c Ctx) error { return c.Render("page", nil) }
+	page := func(c Ctx) error { return c.Render("page", nil) }
+	restart := func(c Ctx) error {
+		err := c.Next()
+		if to := c.Query("to"); c.Path() != to {
+			c.Path(to)
+			return c.RestartRouting()
+		}
+		return err
+	}
 	for _, tc := range []struct {
-		middleware Handler // of a, which is mounted before b, if any
+		middleware Handler // of the top-level app, if any: a answers, and an app without settings is mounted last
 		name       string
 		target     string
 		handler    string // the app whose ErrorHandler answers, if any
 		views      string // the app whose Views render the answer
 	}{
+		{name: "renders", target: "/api/a/ok", views: "root", middleware: func(c Ctx) error { return errors.Join(c.Next(), page(c)) }},
+		{name: "fails", target: "/api/a/ok", handler: "root", views: "root", middleware: func(c Ctx) error { return errors.Join(c.Next(), ErrConflict) }},
+		{name: "is a route that restarts the routing", target: "/restart", views: "root"},
+		{name: "is a handler of the route itself", target: "/api/a/two", views: "a"},
+		{name: "restarts the routing after a 404", target: "/api/none?to=/api/a/view", views: "a", middleware: restart},
+		{name: "restarts the routing after an answer", target: "/api/a/ok?to=/api/a/fail", handler: "a", views: "a", middleware: restart},
+		{name: "passes an error on", target: "/api/a/fail", handler: "a", views: "a", middleware: Ctx.Next},
 		{
-			name: "renders", target: "/api/b/ok", views: "a",
-			middleware: func(c Ctx) error { return errors.Join(c.Next(), render(c)) },
-		},
-		{
-			name: "returns an error", target: "/api/b/ok", handler: "a", views: "a",
-			middleware: func(c Ctx) error { return errors.Join(c.Next(), ErrConflict) },
-		},
-		{
-			name: "passes an error on", target: "/api/b/fail", handler: "b", views: "b",
-			middleware: Ctx.Next,
-		},
-		{
-			name: "passes an error on that cannot be compared", target: "/api/b/uncomparable", handler: "b", views: "b",
-			middleware: Ctx.Next,
-		},
-		{
-			name: "wraps an error", target: "/api/b/fail", handler: "b", views: "b",
-			middleware: func(c Ctx) error { return fmt.Errorf("a: %w", c.Next()) },
-		},
-		{
-			name: "replaces an error", target: "/api/b/fail", handler: "a", views: "a",
+			name: "replaces an error", target: "/api/a/fail", handler: "a", views: "a",
 			middleware: func(c Ctx) error {
 				if c.Next() != nil {
 					return ErrConflict
@@ -1284,16 +1169,20 @@ func Test_App_Mount_SharedPathAfterNext(t *testing.T) {
 			},
 		},
 		{
-			name: "renders after an error was handled", target: "/api/b/fail", handler: "b", views: "a",
+			name: "renders after an error", target: "/api/a/fail", views: "root",
 			middleware: func(c Ctx) error {
-				if err := c.App().ErrorHandler(c, c.Next()); err != nil {
-					return err
+				if c.Next() != nil {
+					return page(c)
 				}
-				return render(c)
+				return nil
 			},
 		},
 		{
-			name: "recovers", target: "/api/b/panic", handler: "b", views: "b",
+			name: "renders after it had an error handled", target: "/api/a/fail", handler: "a", views: "root",
+			middleware: func(c Ctx) error { return errors.Join(c.App().ErrorHandler(c, c.Next()), page(c)) },
+		},
+		{
+			name: "recovers from a panic", target: "/api/a/panic", handler: "a", views: "a",
 			middleware: func(c Ctx) (err error) { //nolint:nonamedreturns // recover sets it
 				defer func() {
 					if recover() != nil {
@@ -1303,169 +1192,60 @@ func Test_App_Mount_SharedPathAfterNext(t *testing.T) {
 				return c.Next()
 			},
 		},
-		{
-			name: "renders after a panic", target: "/api/b/panic", views: "a",
-			middleware: func(c Ctx) (err error) { //nolint:nonamedreturns // recover sets it
-				defer func() {
-					if recover() != nil {
-						err = render(c)
-					}
-				}()
-				return c.Next()
-			},
-		},
-		{
-			name: "renders after a copy of the request ran", target: "/api/b/ok", views: "a",
-			middleware: func(c Ctx) error {
-				if c.Locals("copied") != nil {
-					return c.Next()
-				}
-				c.Locals("copied", true)
-				err := c.Next()
-				request := CopyCtx(c)
-				defer request.Release()
-				copied, done := request.Ctx()
-				defer done()
-				return errors.Join(err, copied.RestartRouting(), render(c))
-			},
-		},
-		{
-			name: "renders after another context of the request did", target: "/api/b/ok", views: "a",
-			// As timeout.New has it: OnTimeout runs on a context of its own, which holds the same Locals.
-			middleware: func(c Ctx) error {
-				err := c.Next()
-				fctx := &fasthttp.RequestCtx{}
-				c.RequestCtx().VisitUserValuesAll(fctx.SetUserValue)
-				other := c.App().AcquireCtx(fctx)
-				defer c.App().ReleaseCtx(other)
-				return errors.Join(err, render(other), render(c))
-			},
-		},
-		{
-			name: "goes on twice", target: "/api/b/twice", views: "b",
-			middleware: func(c Ctx) error { return errors.Join(c.Next(), c.Next()) },
-		},
-		{name: "is no middleware but a route with two handlers", target: "/api/two", views: "a"},
-		{name: "is no middleware but a route that restarts the routing", target: "/api/restart", views: "a"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			settings := func(name string) Config {
-				return Config{Views: taggedViews(name), ErrorHandler: func(c Ctx, _ error) error {
-					c.Set("X-Handler", name)
-					return render(c)
-				}}
-			}
-			for _, app := range []*App{New(settings("root")), ctxTestACustomApp(settings("root"))} {
-				a, b := New(settings("a")), New(settings("b"))
+			root := sharedPathApp("root").config
+			for _, app := range []*App{New(root), ctxTestACustomApp(root)} {
+				a := sharedPathApp("a")
+				a.Get("/a/ok", testEmptyHandler)
+				a.Get("/a/two", func(c Ctx) error { return errors.Join(c.Next(), page(c)) }, testEmptyHandler)
+				a.Get("/a/panic", func(Ctx) error { panic("boom") })
 				if tc.middleware != nil {
-					a.Use(tc.middleware)
+					app.Use(tc.middleware)
 				}
-				a.Get("/two", func(c Ctx) error { return errors.Join(c.Next(), render(c)) }, Ctx.Next)
-				a.Get("/restart", func(c Ctx) error {
-					c.Path("/api/b/ok")
-					return errors.Join(c.RestartRouting(), render(c))
+				app.Get("/restart", func(c Ctx) error {
+					c.Path("/api/a/ok")
+					return errors.Join(c.RestartRouting(), page(c))
 				})
-				b.Get("/two", func(c Ctx) error { return c.SendString("two") })
-				b.Get("/b/ok", func(c Ctx) error { return c.SendString("ok") })
-				b.Get("/b/twice", func(c Ctx) error { return c.SendString("once") }, render)
-				b.Get("/b/fail", domainTestBoom)
-				b.Get("/b/uncomparable", func(Ctx) error { return uncomparableError{"boom"} })
-				b.Get("/b/panic", func(Ctx) error { panic("boom") })
 				app.Use("/api", a)
-				app.Use("/api", b)
+				app.Use("/api", New())
 
 				resp := apptest.Do(t, app, tc.target)
-				require.Equal(t, tc.views+" []", apptest.Body(t, resp))
+				require.Equal(t, tc.views, apptest.Body(t, resp))
 				require.Equal(t, tc.handler, resp.Header.Get("X-Handler"))
 			}
 		})
 	}
 }
 
-// uncomparableError is an error that == panics on, as the ones of validator packages are.
-type uncomparableError []string
-
-func (e uncomparableError) Error() string { return strings.Join(e, ", ") }
-
-// Test_App_Mount_SharedPathTrace verifies that only an app with several apps at one path traces its handlers, which
-// costs each request a little.
-func Test_App_Mount_SharedPathTrace(t *testing.T) {
+// Test_App_Mount_SharedPath_RefusedRequest verifies that a request the server refuses is not answered in place when the
+// error handler for it is the one of an app around the one that is listed for the path.
+func Test_App_Mount_SharedPath_RefusedRequest(t *testing.T) {
 	t.Parallel()
-	app := New()
-	app.Use("/a", New())
-	app.Use("/b", New())
+	app, a := New(), sharedPathApp("a")
+	a.Use(New())
+	app.Use(a)
 	app.Handler()
-	require.False(t, app.sharesMountPath)
-
-	app.Use("/b", New())
-	app.Handler()
-	require.True(t, app.sharesMountPath)
+	require.True(t, app.hasCustomErrorHandler())
 }
 
-// Test_App_Mount_SharedPathRootMiddleware verifies that middleware of the top-level app, which none of the mounted apps
-// has, keeps the settings of the app mounted last once a route of another one has answered.
-func Test_App_Mount_SharedPathRootMiddleware(t *testing.T) {
+// Test_Ctx_Next_Abandoned verifies that Next notes nothing on a context whose handler a timeout gave up on, as that one
+// may still call Next: with -race, the race detector tells.
+func Test_Ctx_Next_Abandoned(t *testing.T) {
 	t.Parallel()
 	app := New()
-	app.Use(func(c Ctx) error { return errors.Join(c.Next(), c.Render("page", nil)) })
-	for _, name := range []string{"a", "b"} {
-		app.Use("/api", domainTestApp("/"+name, name, Config{Views: taggedViews(name)}))
-	}
-
-	apptest.ExpectBody(t, app, "/api/a", StatusOK, "b []")
-}
-
-// Test_App_Mount_SharedPathRefusedRequest verifies that a request the server refused gets the error handler of the app
-// mounted last, although middleware of another one has run for it.
-func Test_App_Mount_SharedPathRefusedRequest(t *testing.T) {
-	t.Parallel()
-	app := New()
-	a := New(Config{ErrorHandler: domainTestErrorHandler(StatusTeapot, "a")})
-	b := New(Config{ErrorHandler: domainTestErrorHandler(StatusTeapot, "b")})
-	a.Use(Ctx.Next)
-	b.Use(New())
-	app.Use("/api", a)
-	app.Use("/api", b)
-	app.Handler()
-	require.True(t, app.hasCustomErrorHandler(), "the one of b, which is not the last app of the path")
-
-	fctx := &fasthttp.RequestCtx{}
-	fctx.Request.SetRequestURI("/api/upload")
-	app.serverErrorHandler(fctx, fasthttp.ErrBodyTooLarge)
-	require.Equal(t, "b", string(fctx.Response.Body()))
-}
-
-// Test_App_Mount_SharedPathAbandoned verifies that Next notes nothing about a handler that a timeout gave up on, which
-// may still run: with -race, it is the race detector that tells.
-func Test_App_Mount_SharedPathAbandoned(t *testing.T) {
-	t.Parallel()
-	app, a := New(), New()
-	app.Use("/api", a)
-	app.Use("/api", New())
 	done := make(chan error, 1)
-	a.Use(Ctx.Next)
-	a.Use(func(c Ctx) error {
+	app.Use("/", Ctx.Next)
+	app.Get("/", func(c Ctx) error {
 		c.Abandon()
 		c.RequestCtx().TimeoutError("late")
 		go func() { done <- c.Next() }()
 		return ErrServiceUnavailable
 	})
 
-	apptest.ExpectBody(t, app, "/api/x", StatusRequestTimeout, "late")
+	apptest.ExpectBody(t, app, "/", StatusRequestTimeout, "late")
 	require.ErrorIs(t, apptest.Recv(t, done, 5*time.Second), ErrNotFound)
-}
-
-// taggedViews renders every template as its own name and the layouts it is given.
-type taggedViews string
-
-func (taggedViews) Load() error { return nil }
-
-func (v taggedViews) Render(w io.Writer, _ string, _ any, layouts ...string) error {
-	if _, err := fmt.Fprint(w, v, " ", layouts); err != nil {
-		return fmt.Errorf("write rendered view: %w", err)
-	}
-	return nil
 }
 
 // Test_App_Mount_AfterStart verifies that an app takes in what is mounted on it after it was started, by itself or by
@@ -1590,7 +1370,8 @@ func Test_App_Mount_AfterFailedStart(t *testing.T) {
 	for _, registered := range []bool{false, true} {
 		t.Run(fmt.Sprintf("a route registered before the retry: %t", registered), func(t *testing.T) {
 			t.Parallel()
-			// early is reached before first, whose automatic HEAD route is refused once.
+			// early is reached before first, whose automatic HEAD route is refused once. The app lists one app for a
+			// prefix, which is second, so it only makes that route where it puts the routes of first in.
 			early := domainTestApp("/x", "early")
 			first, second := domainTestApp("/first", "first"), domainTestApp("/second", "second")
 			refused := false

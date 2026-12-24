@@ -83,6 +83,8 @@ type DefaultCtx struct {
 	pathNeedsNorm          bool                         // pathOriginal holds an escape or a dot segment; set wherever pathOriginal is
 	sentHead               bool                         // The client sent HEAD and a Method override took it off the request
 	pathSwapped            bool                         // A Path override took pathSpare in this request
+	isNextDone             bool                         // Next has returned, so the handler that runs may not be one of route
+	isNextOK               bool                         // Next has returned without an error
 }
 
 // TLSHandler hosts the callback hooks Fiber invokes while negotiating TLS
@@ -369,10 +371,6 @@ func (c *DefaultCtx) Next() error {
 	// Increment handler index
 	c.indexHandler++
 
-	if c.app.sharesMountPath {
-		return c.nextTraced(c.indexHandler < len(c.route.Handlers))
-	}
-
 	// Did we execute all route handlers?
 	if c.indexHandler < len(c.route.Handlers) {
 		if c.handlerCtx != nil {
@@ -383,9 +381,11 @@ func (c *DefaultCtx) Next() error {
 
 	if c.handlerCtx != nil {
 		_, err := c.app.nextCustom(c.handlerCtx)
+		c.nextReturned(err)
 		return err
 	}
 	_, err := c.app.next(c)
+	c.nextReturned(err)
 	return err
 }
 
@@ -399,14 +399,14 @@ func (c *DefaultCtx) RestartRouting() error {
 	c.indexRoute = -1
 	// Path may have changed; invalidate the lookahead index
 	c.firstMatchIndex = -1
-	if c.app.sharesMountPath {
-		return c.nextTraced(false)
-	}
+	c.isNextDone, c.isNextOK = false, false
 	if c.handlerCtx != nil {
 		_, err := c.app.nextCustom(c.handlerCtx)
+		c.nextReturned(err)
 		return err
 	}
 	_, err := c.app.next(c)
+	c.nextReturned(err)
 	return err
 }
 
@@ -926,6 +926,7 @@ func (c *DefaultCtx) Reset(fctx *fasthttp.RequestCtx) {
 	// Reset matched flag
 	c.isMatched = false
 	c.shouldSkipNonUseRoutes = false
+	c.isNextDone, c.isNextOK = false, false
 	c.sentHead = false
 	c.pathSwapped = false
 	c.firstMatchIndex = -1
@@ -1219,9 +1220,30 @@ func (c *DefaultCtx) getMatched() bool {
 	return c.isMatched
 }
 
-// getRoute returns the route matched last, or nil when none was.
-func (c *DefaultCtx) getRoute() *Route {
+// nextReturned notes that Next has returned err to a middleware. It is small enough to be inlined into Next.
+func (c *DefaultCtx) nextReturned(err error) {
+	if c.isAbandoned.Load() {
+		return // the handler a timeout gave up on may still run, and note it too
+	}
+	c.isNextDone = true
+	if err == nil {
+		c.isNextOK = true
+	}
+}
+
+// runningRoute returns the route whose handler runs, or nil when that is not known or the router found no route.
+func (c *DefaultCtx) runningRoute() *Route {
+	if c.isNextDone || c.route == nil || c.indexHandler >= len(c.route.Handlers) {
+		return nil
+	}
 	return c.route
+}
+
+// failedRoute returns the route an error came from, or nil as runningRoute does, and has its ErrorHandler run as a
+// handler of that route.
+func (c *DefaultCtx) failedRoute() *Route {
+	c.isNextDone = c.isNextOK
+	return c.runningRoute()
 }
 
 func (c *DefaultCtx) getSkipNonUseRoutes() bool {
