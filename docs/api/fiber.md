@@ -176,7 +176,7 @@ Each prefork process handles shutdown on its own. A `GracefulContext` canceled i
 
 Each child waits for its own `ShutdownDelay`, and the master does not wait. The master replaces every child that exits, until more than `PreforkRecoverThreshold` children have exited since it started. Only then does it stop the replacements. Until that point they serve requests and the readiness check succeeds again. Once told to stop, they wait for a delay of their own.
 
-A child needs up to the sum of `ShutdownDelay` and `ShutdownTimeout`, plus the time its shutdown hooks take. The master kills a child that takes longer than `PreforkShutdownGracePeriod`, so set that to more. The whole deployment can take twice as long as a child, plus `PreforkRecoverInterval`, because the master counts an exit only after that interval. With a negative `ShutdownTimeout` there is no upper limit.
+A child needs up to the sum of `ShutdownDelay` and `ShutdownTimeout`, plus the time its shutdown hooks take. The master kills a child that takes longer than `PreforkShutdownGracePeriod`, so set that to more. On Windows, it kills the children at once. Allow the whole deployment at least twice the time of a child, plus `PreforkRecoverInterval`, because the master counts an exit only after that interval. With a negative `ShutdownTimeout` there is no upper limit.
 
 A deployment is only certain to stop on its own if it has more children than `PreforkRecoverThreshold`. Otherwise the master can replace every child that shuts down, and the replacements keep serving until they are killed. With `GOMAXPROCS=1`, for example, there is one child, and the default threshold is 1 as well.
 
@@ -520,7 +520,7 @@ How long the delay has to be depends on what is in front of the app:
 - A load balancer with its own health check takes an instance out after a number of failed checks. The delay has to be longer than the check interval times that number. If the check runs every 5 seconds and has to fail twice, that means more than 10 seconds.
 - Kubernetes takes a pod out of its Service when it deletes the pod, whatever the readiness probe says, and sends the `SIGTERM` at the same time. The delay covers the time until every node and ingress controller has caught up, usually a few seconds. A `preStop` hook that sleeps gives the same time, but the app gets the signal only after the hook, so it cannot send `Connection: close` in the meantime.
 
-A process that takes too long to stop is killed: by default after 30 seconds on Kubernetes (`terminationGracePeriodSeconds`) and after 10 seconds with `docker stop`. The sum of `ShutdownDelay` and `ShutdownTimeout`, plus the time your shutdown hooks take, has to fit in that time. With [prefork](#prefork), allow at least twice as long.
+A process that takes too long to stop is killed: by default after 30 seconds on Kubernetes (`terminationGracePeriodSeconds`) and after 10 seconds with `docker stop`. The sum of `ShutdownDelay` and `ShutdownTimeout`, plus the time your shutdown hooks take, has to fit in that time, and so does a `preStop` hook on Kubernetes. With [prefork](#prefork), allow at least twice as long.
 
 Do not replace the delay with a `time.Sleep` in an `OnPreShutdown` hook. The time the hooks take counts toward `ShutdownTimeout`. Requests that are still running after the sleep then have less time to finish, or none.
 
