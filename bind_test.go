@@ -1555,6 +1555,29 @@ func Test_Bind_URI_Map(t *testing.T) {
 	apptest.Do(t, app, "/test2/111/role/222")
 }
 
+func Test_Bind_URI_WildcardAliases(t *testing.T) {
+	t.Parallel()
+	app := New()
+	app.Get("/files/*", func(c Ctx) error {
+		var out struct {
+			Path string `uri:"*"`
+		}
+		require.NoError(t, c.Bind().URI(&out))
+		require.Equal(t, "docs/readme.md", out.Path)
+		return nil
+	})
+	app.Get("/plus/+", func(c Ctx) error {
+		var out struct {
+			Path string `uri:"+"`
+		}
+		require.NoError(t, c.Bind().All(&out))
+		require.Equal(t, "a/b", out.Path)
+		return nil
+	})
+	apptest.Do(t, app, "/files/docs/readme.md")
+	apptest.Do(t, app, "/plus/a/b")
+}
+
 func Benchmark_Bind_URI(b *testing.B) {
 	var err error
 

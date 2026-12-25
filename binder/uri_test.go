@@ -59,3 +59,29 @@ func Benchmark_URIBinding_Bind(b *testing.B) {
 	require.Equal(b, 42, user.Age)
 	require.Equal(b, []string{"post1,post2,post3"}, user.Posts)
 }
+
+func Test_URIBinding_Bind_WildcardAliases(t *testing.T) {
+	t.Parallel()
+	lookup := func(key string, _ ...string) string {
+		switch key {
+		case "*1", "*":
+			return "docs/readme.md"
+		case "+1", "+":
+			return "a/b"
+		}
+		return ""
+	}
+	var out struct {
+		Path  string `uri:"*"`
+		Plus  string `uri:"+"`
+		First string `uri:"*1"`
+	}
+	require.NoError(t, (&URIBinding{}).Bind([]string{"*1", "+1"}, lookup, &out))
+	require.Equal(t, "docs/readme.md", out.Path)
+	require.Equal(t, "a/b", out.Plus)
+	require.Equal(t, "docs/readme.md", out.First)
+
+	m := make(map[string]string)
+	require.NoError(t, (&URIBinding{}).Bind([]string{"*1", "+1"}, lookup, &m))
+	require.Equal(t, map[string]string{"*1": "docs/readme.md", "+1": "a/b"}, m)
+}

@@ -14,7 +14,19 @@ func (b *URIBinding) Bind(params []string, paramsFunc func(key string, defaultVa
 	defer releaseBindData(data)
 
 	for _, param := range params {
-		data.add(param, paramsFunc(param))
+		value := paramsFunc(param)
+		data.add(param, value)
+		// Params reads the first wildcard as "*" and the first plus parameter as "+", so a
+		// struct field may be tagged with either alias instead of the internal "*1"/"+1"
+		// names. A map destination keeps only the canonical name, without a duplicate key.
+		if data.mode == bindPairs {
+			switch param {
+			case "*1":
+				data.add("*", value)
+			case "+1":
+				data.add("+", value)
+			}
+		}
 	}
 
 	return data.parse(b.Name(), out)
