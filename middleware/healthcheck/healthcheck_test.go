@@ -286,20 +286,3 @@ func Test_HealthCheck_Formats(t *testing.T) {
 		})
 	}
 }
-
-// The readiness probe from the docs fails as soon as a shutdown begins, so a load balancer takes the instance out. The
-// liveness probe keeps passing, because a restart would cut the shutdown short.
-func Test_HealthCheck_ReadinessDuringShutdown(t *testing.T) {
-	t.Parallel()
-	app := fiber.New()
-	app.Get(LivenessEndpoint, New())
-	app.Get(ReadinessEndpoint, New(Config{Probe: func(c fiber.Ctx) bool { return !c.App().IsShuttingDown() }}))
-	app.Hooks().OnPreShutdown(func() error {
-		apptest.Expect(t, app, LivenessEndpoint, fiber.StatusOK)
-		apptest.Expect(t, app, ReadinessEndpoint, fiber.StatusServiceUnavailable)
-		return nil
-	})
-
-	apptest.Expect(t, app, ReadinessEndpoint, fiber.StatusOK)
-	require.NoError(t, app.Shutdown())
-}

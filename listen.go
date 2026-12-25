@@ -762,9 +762,7 @@ func (app *App) printRoutesMessage() {
 // goes through here: without run.wrap, a shutdown that ran before Serve registered ln would
 // leave Serve running for ever.
 func (app *App) serve(run *gracefulRun, ln net.Listener) error {
-	wrapped := run.wrap(ln)
-	run.listener.Store(wrapped)
-	return app.server.Serve(wrapped)
+	return app.server.Serve(run.wrap(ln))
 }
 
 // gracefulRun is one run of the app: a Listen or Listener call, or a prefork child, from the
@@ -869,8 +867,10 @@ func (g *gracefulRun) stopAndWait() {
 }
 
 // wrap returns what to hand to Serve in place of ln.
-func (g *gracefulRun) wrap(ln net.Listener) *gracefulListener {
-	return &gracefulListener{Listener: ln, draining: &g.draining}
+func (g *gracefulRun) wrap(ln net.Listener) net.Listener {
+	wrapped := &gracefulListener{Listener: ln, draining: &g.draining}
+	g.listener.Store(wrapped)
+	return wrapped
 }
 
 // beginDraining records that a shutdown is about to stop the server from accepting.

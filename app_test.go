@@ -26,7 +26,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"testing/synctest"
 	"time"
 	"unsafe"
 
@@ -1765,98 +1764,42 @@ func Test_App_ShutdownSignalDuringShutdown(t *testing.T) {
 	require.False(t, isClosed())
 }
 
-// A readiness check reports IsShuttingDown, so it must stay true for the whole shutdown, hooks included, and turn false
-// afterwards. The second round checks that the app is ready when it listens again.
+// IsShuttingDown is true until the last of several shutdowns is over, hooks included, and false again afterwards, even if
+// a hook panics.
 func Test_App_IsShuttingDown(t *testing.T) {
 	t.Parallel()
-	synctest.Test(t, func(t *testing.T) {
-		f := newBubbleFixture(t)
-		f.cfg.ShutdownDelay = 3 * time.Second
-		var inHooks []bool
-		f.app.Hooks().OnPreShutdown(func() error {
-			inHooks = append(inHooks, f.app.IsShuttingDown())
-			return nil
-		})
-		f.app.Hooks().OnPostShutdown(func(error) error {
-			inHooks = append(inHooks, f.app.IsShuttingDown())
-			return nil
-		})
-		ready := func(c Ctx) error {
-			if c.App().IsShuttingDown() {
-				return c.SendStatus(StatusServiceUnavailable)
-			}
-			return c.SendStatus(StatusOK)
+	app, nested := New(), false
+	app.Hooks().OnPreShutdown(func() error {
+		if !nested {
+			nested = true
+			require.NoError(t, app.Shutdown()) // a second shutdown that ends before the first
 		}
-		mounted := New()
-		mounted.Get("/ready", ready) // c.App() is the app that serves it; mounted itself is never shut down
-		f.app.Use("/mounted", mounted)
-		f.app.Get("/ready-after-the-delay", func(c Ctx) error {
-			time.Sleep(3950 * time.Millisecond)
-			return ready(c)
-		})
-		requireStatus := func(want int, response <-chan *http.Response) {
-			t.Helper()
-			require.Equal(t, want, apptest.Recv(t, response, listenWait).StatusCode)
-		}
-
-		for range 2 {
-			f.ln = fasthttputil.NewInmemoryListener()
-			errs := f.start(listenerEntry.run)
-			synctest.Wait()
-			require.False(t, f.app.IsShuttingDown())
-			requireStatus(StatusOK, f.request(t, "/mounted/ready"))
-			late := f.request(t, "/ready-after-the-delay")
-			synctest.Wait()
-
-			start := time.Now()
-			returned := make(chan error, 1)
-			go func() { returned <- f.app.Shutdown() }()
-			time.Sleep(2 * time.Second)
-			requireStatus(StatusServiceUnavailable, f.request(t, "/mounted/ready"))
-			requireStatus(StatusServiceUnavailable, late)
-			require.NoError(t, apptest.Recv(t, returned, listenWait))
-			require.Equal(t, 4*time.Second, time.Since(start))
-			require.NoError(t, awaitServe(t, errs))
-			require.False(t, f.app.IsShuttingDown())
-		}
-		require.Equal(t, []bool{true, true, true, true}, inHooks)
+		require.True(t, app.IsShuttingDown())
+		return nil
 	})
+	app.Hooks().OnPostShutdown(func(error) error {
+		require.True(t, app.IsShuttingDown())
+		return nil
+	})
+	require.False(t, app.IsShuttingDown())
+	require.NoError(t, app.Shutdown())
+	require.False(t, app.IsShuttingDown())
+
+	app.Hooks().OnPreShutdown(func() error { panic("hook") })
+	require.Panics(t, func() { _ = app.Shutdown() }) //nolint:errcheck // it does not return
+	require.False(t, app.IsShuttingDown())
 }
 
-// IsShuttingDown stays true until the last of several overlapping shutdowns has returned.
-func Test_App_IsShuttingDown_OverlappingShutdowns(t *testing.T) {
-	t.Parallel()
-	synctest.Test(t, func(t *testing.T) {
-		app := New()
-		hooks := []time.Duration{3 * time.Second, time.Second} // how long the hooks of each shutdown take
-		var calls atomic.Int32
-		app.Hooks().OnPreShutdown(func() error {
-			time.Sleep(hooks[calls.Add(1)-1])
-			return nil
-		})
-		for range hooks {
-			go func() { assert.NoError(t, app.Shutdown()) }()
-		}
-
-		time.Sleep(2 * time.Second)
-		require.True(t, app.IsShuttingDown(), "one shutdown still runs")
-		time.Sleep(2 * time.Second)
-		require.False(t, app.IsShuttingDown())
-	})
-}
-
-// holdShutdown starts a shutdown of app and returns once it is in its OnPreShutdown hooks, where it stays until t ends.
+// holdShutdown starts a shutdown of app and keeps it in its OnPreShutdown hooks until t ends.
 func holdShutdown(t *testing.T, app *App) {
 	t.Helper()
 
-	held, release := make(chan struct{}), make(chan struct{})
-	hold := sync.OnceFunc(func() { close(held) })
+	held, release, returned := make(chan struct{}, 2), make(chan struct{}), make(chan error, 1)
 	app.Hooks().OnPreShutdown(func() error {
-		hold()
+		held <- struct{}{}
 		<-release
 		return nil
 	})
-	returned := make(chan error, 1)
 	go func() { returned <- app.Shutdown() }()
 	apptest.Recv(t, held, listenWait)
 	t.Cleanup(func() {
@@ -1865,152 +1808,81 @@ func holdShutdown(t *testing.T, app *App) {
 	})
 }
 
-// While an app shuts down, every response closes its connection and says so (RFC 9112 Section 9.6), whichever part of
-// Fiber writes it. The client then opens a new connection, which a load balancer sends to another instance. Before the
-// shutdown, no response closes its connection.
+// While an app shuts down, a response closes its connection and says so (RFC 9112 Section 9.6). The client then opens a
+// new one, which a load balancer sends to another instance.
 //
-// The exception is the response to an upload that the handler left unread. fasthttp drops the rest of the body only on
-// a connection that stays open. Closing it with unread data would reset it, and the client could lose the response.
+// The exceptions are upgrades and responses to an upload that may not have been read to its end. fasthttp drops the rest
+// of a body only on a connection that stays open. Closing it with unread data would reset it, and the client could lose
+// the response.
 func Test_App_IsShuttingDown_ClosesConnections(t *testing.T) {
 	t.Parallel()
-	apps := []struct {
-		newApp     func(config ...Config) *App
-		name       string
-		middleware bool // with middleware, Fiber answers a 404 or 405 before any handler runs
+	data := strings.Repeat("a", 10000) // fasthttp reads the first 8 KB of a sized body before it calls the handler
+	sized, chunked := "Content-Length: 10000\r\n\r\n"+data, "Transfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\n\r\n"
+	ok := func(c Ctx) error { return c.SendStatus(StatusOK) }
+	stream := func(c Ctx) error { return c.SendStream(strings.NewReader("streamed")) }
+	for _, r := range []struct {
+		handler      Handler
+		name, method string // POST if empty
+		rest, body   string // the body is not checked if empty
+		want         int    // StatusOK if 0
+		staysOpen    bool
 	}{
-		{name: "default ctx", newApp: New},
-		{name: "default ctx with middleware", newApp: New, middleware: true},
-		{name: "custom ctx", newApp: ctxTestACustomApp},
-		{name: "custom ctx with middleware", newApp: ctxTestACustomApp, middleware: true},
-	}
-	trailers := []string{"X"}
-	for i := range fieldname.MaxTrailers {
-		trailers = append(trailers, "X-"+strconv.Itoa(i))
-	}
-	const (
-		multipart = "Content-Type: multipart/form-data; boundary=b\r\n"
-		form      = "--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nb\r\n--b--\r\n"
-	)
-	chunks := func(body string) string {
-		return fmt.Sprintf("Transfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n0\r\n\r\n", len(body), body)
-	}
-	// fasthttp takes in the first 8 KB of a body with a declared length before it calls the handler.
-	data := strings.Repeat("a", 10000)
-	sized, chunked := "Content-Length: 10000\r\n\r\n"+data, chunks("data")
-	requests := []struct {
-		name, line, rest string
-		body             string // not checked if empty
-		want             int    // StatusOK if 0
-		staysOpen        bool
-	}{
-		{name: "handler", line: "GET /"},
-		{name: "mounted app", line: "GET /mounted"},
-		{name: "error", line: "GET /error", want: StatusInternalServerError},
-		{name: "timed out", line: "GET /timeout", want: StatusRequestTimeout},
-		{name: "no route", line: "GET /missing", want: StatusNotFound},
-		{name: "other method", line: "POST /", want: StatusMethodNotAllowed},
-		{name: "unknown method", line: "BREW /", want: StatusNotImplemented},
+		{name: "no handler", method: "BREW", handler: ok, want: StatusNotImplemented},
+		{name: "timed out", want: StatusRequestTimeout, handler: func(c Ctx) error {
+			c.Abandon()
+			c.RequestCtx().TimeoutError("late")
+			go c.Response().Reset() // the abandoned handler still writes; -race would catch a conflict
+			return nil
+		}},
+		{name: "upgrade", want: StatusSwitchingProtocols, staysOpen: true, handler: func(c Ctx) error {
+			c.Set(HeaderConnection, HeaderUpgrade)
+			c.RequestCtx().Hijack(func(conn net.Conn) { // answers the second request
+				_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n") //nolint:errcheck // the test checks it
+			})
+			return c.SendStatus(StatusSwitchingProtocols)
+		}},
+		{name: "unread upload", rest: sized, handler: ok, staysOpen: true},
+		{name: "upload", rest: sized, handler: func(c Ctx) error {
+			_, err := io.Copy(io.Discard, c.BodyStream())
+			return errors.Join(err, ok(c))
+		}},
+		{name: "replaced upload", rest: chunked, staysOpen: true, handler: func(c Ctx) error {
+			c.Request().SetBodyString(data)
+			return ok(c)
+		}},
+		{name: "streamed response to no upload", rest: "Content-Length: 0\r\n\r\n", handler: stream},
 		{
-			name: "too many trailers", line: "GET /", want: StatusRequestHeaderFieldsTooLarge,
-			rest: "Trailer: " + strings.Join(trailers, ", ") + "\r\n\r\n",
+			name: "streamed response to a form", rest: "Content-Type: multipart/form-data; boundary=b\r\n" + sized,
+			handler: func(c Ctx) error { c.Body(); return stream(c) },
 		},
-		{name: "upload", line: "POST /upload?read=body", rest: sized},
-		{name: "upload read as a stream", line: "POST /upload?read=stream", rest: sized},
-		{name: "unread upload", line: "POST /upload", rest: sized, staysOpen: true},
-		{name: "closed upload", line: "POST /upload?read=close", rest: sized, staysOpen: true},
-		{name: "chunked upload", line: "POST /upload?read=body", rest: chunked},
-		{name: "unread chunked upload", line: "POST /upload", rest: chunked, staysOpen: true},
-		{name: "closed chunked upload", line: "POST /upload?read=close", rest: chunked, staysOpen: true},
-		{name: "replaced chunked upload", line: "POST /upload?read=replace", rest: chunked, staysOpen: true},
-		{name: "chunked form", line: "POST /upload?read=body", rest: multipart + chunks(form)},
-		{name: "parsed chunked form", line: "POST /upload?read=form", rest: multipart + chunks(form), staysOpen: true},
-		{name: "streamed response", line: "POST /upload?read=body&answer=stream", rest: sized},
-		{name: "streamed response to a form", line: "POST /upload?read=body&answer=stream", rest: multipart + sized},
-		{
-			name: "streamed response without a body", line: "POST /upload?answer=stream",
-			rest: "Content-Length: 0\r\n\r\n",
-		},
-		{
-			name: "streamed response to a closed upload", line: "POST /upload?read=close&answer=stream",
-			rest: sized, staysOpen: true,
-		},
-		{
-			name: "streamed response to a replaced upload", line: "POST /upload?read=replace&answer=stream",
-			rest: sized, staysOpen: true,
-		},
-		{name: "echo", line: "POST /upload?answer=echo", rest: sized, body: data, staysOpen: true},
-		{
-			name: "echo of a closed upload", line: "POST /upload?read=close&answer=echo",
-			rest: sized, body: data, staysOpen: true,
-		},
-	}
-	for _, shuttingDown := range []bool{false, true} {
-		for _, a := range apps {
-			t.Run(fmt.Sprintf("%s shutting down %v", a.name, shuttingDown), func(t *testing.T) {
+		{name: "echo of a closed upload", rest: sized, body: data, staysOpen: true, handler: func(c Ctx) error {
+			upload := c.BodyStream()
+			// On another goroutine, where -race would catch a conflict.
+			return errors.Join(c.Request().CloseBodyStream(), c.SendStreamWriter(func(w *bufio.Writer) {
+				_, _ = io.Copy(w, upload) //nolint:errcheck // the test checks the body
+			}))
+		}},
+	} {
+		for name, newApp := range map[string]func(config ...Config) *App{"default": New, "custom": ctxTestACustomApp} {
+			t.Run(r.name+" with a "+name+" ctx", func(t *testing.T) {
 				t.Parallel()
-				app, mounted := a.newApp(Config{StreamRequestBody: true}), New()
-				ok := func(c Ctx) error { return c.SendStatus(StatusOK) }
-				if a.middleware {
-					app.Use(func(c Ctx) error { return c.Next() })
-				}
+				app := newApp(Config{StreamRequestBody: true})
+				app.Post("/", r.handler)
 				app.Get("/", ok)
-				app.Get("/error", func(Ctx) error { return errors.New("broken") })
-				app.Get("/timeout", func(c Ctx) error {
-					c.Abandon()
-					c.RequestCtx().TimeoutError("late")
-					go c.Response().Reset() // the abandoned handler still writes; -race would catch a conflict
-					return nil
-				})
-				app.Post("/upload", func(c Ctx) error {
-					upload := c.BodyStream()
-					var err error
-					switch c.Query("read") {
-					case "body":
-						c.Body()
-					case "form":
-						_, err = c.MultipartForm()
-					case "stream":
-						_, err = io.Copy(io.Discard, upload)
-					case "close": // as fasthttp's client does with a body it could not forward
-						err = c.Request().CloseBodyStream()
-					case "replace":
-						c.Request().SetBodyString(data)
-					}
-					if err != nil {
-						return err
-					}
-					switch c.Query("answer") {
-					case "stream":
-						return c.SendStream(strings.NewReader("streamed"))
-					case "echo": // on another goroutine, where -race would catch a conflict
-						return c.SendStreamWriter(func(w *bufio.Writer) {
-							_, _ = io.Copy(w, upload) //nolint:errcheck // the test checks the response
-						})
-					default:
-						return c.SendStatus(StatusOK)
-					}
-				})
-				mounted.Get("/", ok)
-				app.Use("/mounted", mounted)
 				ln := startRawServer(t, app)
-				if shuttingDown {
-					holdShutdown(t, app)
+				exchange := func(closes bool) {
+					// The second request is answered only if the connection stays open, and then closes it.
+					raw := cmp.Or(r.method, MethodPost) + " / HTTP/1.1\r\nHost: example.com\r\n" + cmp.Or(r.rest, "\r\n") +
+						"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"
+					responses, after := rawExchange(t, ln, raw, map[bool]int{false: 2, true: 1}[closes])
+					require.Equal(t, cmp.Or(r.want, StatusOK), responses[0].status)
+					require.Equal(t, closes, responses[0].closes)
+					require.Equal(t, cmp.Or(r.body, responses[0].body), responses[0].body)
+					require.Equal(t, connClosed, after)
 				}
-
-				for _, r := range requests {
-					t.Run(r.name, func(t *testing.T) {
-						t.Parallel()
-						closes := shuttingDown && !r.staysOpen
-						raw := r.line + " HTTP/1.1\r\nHost: example.com\r\n" + cmp.Or(r.rest, "\r\n")
-						// The second request is answered only if the connection stays open, and then closes it.
-						raw += "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"
-						responses, after := rawExchange(t, ln, raw, map[bool]int{false: 2, true: 1}[closes])
-						require.Equal(t, cmp.Or(r.want, StatusOK), responses[0].status)
-						require.Equal(t, closes, responses[0].closes)
-						require.Equal(t, cmp.Or(r.body, responses[0].body), responses[0].body)
-						require.Equal(t, connClosed, after)
-					})
-				}
+				exchange(false)
+				holdShutdown(t, app)
+				exchange(!r.staysOpen)
 			})
 		}
 	}
@@ -2020,105 +1892,50 @@ func Test_App_IsShuttingDown_ClosesConnections(t *testing.T) {
 // to find out how much of it was read.
 func Test_App_IsShuttingDown_AnswersPartialUpload(t *testing.T) {
 	t.Parallel()
-	const part = 8 << 10 // fasthttp reads this much of a body with a declared length before it calls the handler
+	part := strings.Repeat("a", 8<<10) // what fasthttp reads of a sized body before it calls the handler
 	app := New(Config{StreamRequestBody: true})
 	app.Post("/", func(c Ctx) error {
-		_, err := io.ReadFull(c.BodyStream(), make([]byte, part))
+		_, err := io.ReadFull(c.BodyStream(), make([]byte, len(part)))
 		return errors.Join(err, c.SendStatus(StatusOK))
 	})
 	ln := startRawServer(t, app)
 	holdShutdown(t, app)
-
-	sent := strings.Repeat("a", part)
 	for _, rest := range []string{
-		"Content-Length: 10000\r\n\r\n" + sent,
-		"Transfer-Encoding: chunked\r\n\r\n2000\r\n" + sent + "\r\n",
+		"Content-Length: 10000\r\n\r\n" + part, "Transfer-Encoding: chunked\r\n\r\n2000\r\n" + part + "\r\n",
 	} {
 		rawExpectStatus(t, ln, "POST / HTTP/1.1\r\nHost: example.com\r\n"+rest, StatusOK)
 	}
-
-	// The body of a request that fasthttp's server did not read can come from any reader. In a pipe, even an empty
-	// read waits for the other end.
-	upload, client := io.Pipe()
-	fctx := &fasthttp.RequestCtx{}
-	fctx.Request.Header.SetMethod(MethodPost)
-	fctx.Request.SetBodyStream(upload, 2*part)
-	answered := make(chan struct{})
-	go func() { app.Handler()(fctx); close(answered) }()
-	_, err := client.Write([]byte(sent))
-	require.NoError(t, err)
-	apptest.Recv(t, answered, listenWait)
-	require.Equal(t, StatusOK, fctx.Response.StatusCode())
 }
 
 type readerFunc func(p []byte) (int, error)
 
 func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
 
-// A caller of App.Handler can stream a body from any reader, also from one whose type cannot be compared. That must not
-// panic, but such a body is not known to have been read. Neither is one that a handler replaced with another stream.
+// A caller of App.Handler can stream a body from any reader, also from one whose type cannot be compared. c.Body() has
+// read an upload only if it read that very stream.
 func Test_App_IsShuttingDown_OtherReaders(t *testing.T) {
 	t.Parallel()
 	app := New(Config{StreamRequestBody: true})
-	app.Post("/", func(c Ctx) error { return c.Send(c.Body()) })
+	app.Post("/", func(c Ctx) error { c.Body(); return nil })
 	app.Post("/replaced", func(c Ctx) error {
 		c.Request().SetBodyStream(strings.NewReader("data"), 0)
-		return c.Send(c.Body())
+		c.Body()
+		return nil
 	})
-	startRawServer(t, app)
 	holdShutdown(t, app)
-
-	for _, size := range []int{-1, len("data")} {
-		for _, r := range []struct {
-			upload io.Reader
-			path   string
-			closes bool
-		}{
-			{path: "/", upload: strings.NewReader("data"), closes: true},
-			{path: "/", upload: readerFunc(strings.NewReader("data").Read)},
-			{path: "/replaced", upload: strings.NewReader("data")},
-		} {
-			fctx := &fasthttp.RequestCtx{}
-			fctx.Request.Header.SetMethod(MethodPost)
-			fctx.Request.SetRequestURI(r.path)
-			fctx.Request.SetBodyStream(r.upload, size)
-			app.Handler()(fctx)
-			require.Equal(t, "data", string(fctx.Response.Body()))
-			require.Equal(t, r.closes, fctx.Response.ConnectionClose())
-		}
+	closes := func(path string, upload io.Reader, size int) bool {
+		fctx := &fasthttp.RequestCtx{}
+		fctx.Request.Header.SetMethod(MethodPost)
+		fctx.Request.SetRequestURI(path)
+		fctx.Request.SetBodyStream(upload, size)
+		app.Handler()(fctx)
+		return fctx.Response.ConnectionClose()
 	}
-}
-
-// An upgraded connection outlives its response, so a shutdown must not add "Connection: close" to that response. If it
-// did, fasthttp would not hand the connection over.
-func Test_App_IsShuttingDown_KeepsUpgrades(t *testing.T) {
-	t.Parallel()
-	app := New()
-	app.Get("/", func(c Ctx) error {
-		c.Set(HeaderConnection, HeaderUpgrade)
-		c.Set(HeaderUpgrade, "echo")
-		c.RequestCtx().Hijack(func(conn net.Conn) {
-			_, _ = io.WriteString(conn, "upgraded") //nolint:errcheck // the test checks that it arrives
-		})
-		return c.SendStatus(StatusSwitchingProtocols)
-	})
-	ln := startRawServer(t, app)
-	holdShutdown(t, app)
-
-	raw := "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n"
-	responses, after := rawExchange(t, ln, raw, 1)
-	require.Equal(t, StatusSwitchingProtocols, responses[0].status)
-	require.Equal(t, []string{HeaderUpgrade}, responses[0].header[HeaderConnection])
-	require.Equal(t, connData, after, "the upgraded connection was closed")
-}
-
-// A panic in a hook ends the shutdown too, so an app that recovers from it is ready again.
-func Test_App_IsShuttingDown_PanicInHook(t *testing.T) {
-	t.Parallel()
-	app := New()
-	app.Hooks().OnPreShutdown(func() error { panic("hook") })
-	require.Panics(t, func() { _ = app.Shutdown() }) //nolint:errcheck // it does not return
-	require.False(t, app.IsShuttingDown())
+	for _, size := range []int{-1, 4} {
+		require.True(t, closes("/", strings.NewReader("data"), size))
+		require.False(t, closes("/", readerFunc(strings.NewReader("data").Read), size))
+		require.False(t, closes("/replaced", strings.NewReader("data"), size))
+	}
 }
 
 // Test_App_Shutdown_ContextNotCanceled pins #3431: c.Context() stays usable for

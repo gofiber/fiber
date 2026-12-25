@@ -132,49 +132,33 @@ func Test_Buffer_MaxIntLimit(t *testing.T) {
 	require.Equal(t, "hello", string(req.Body()))
 }
 
-func Test_ReadStream(t *testing.T) {
-	t.Parallel()
-	var req fasthttp.Request
-	stream := strings.NewReader("data")
-	req.SetBodyStream(stream, -1)
-	require.Nil(t, ReadStream(&req))
-	require.ErrorIs(t, Buffer(&req, 1), fasthttp.ErrBodyTooLarge)
-	require.Nil(t, ReadStream(&req), "some of it is left")
-
-	req.SetBodyStream(stream, -1)
-	require.NoError(t, Buffer(&req, limit))
-	require.Same(t, stream, ReadStream(&req))
-	req.SetBodyString("other data")
-	require.Same(t, stream, ReadStream(&req), "the body on the request does not matter")
-	req.SetBodyStream(strings.NewReader("other data"), -1)
-	require.NoError(t, Buffer(&req, limit))
-	require.Same(t, stream, ReadStream(&req), "the first stream counts")
-
-	// fasthttp's server resets the request before it reads the next one.
-	req.Reset()
-	require.Nil(t, ReadStream(&req))
-}
-
-type closeCounter struct {
+type countingCloser struct {
 	io.Reader
 	closed int
 }
 
-func (c *closeCounter) Close() error {
-	c.closed++
-	return nil
-}
+func (c *countingCloser) Close() error { c.closed++; return nil }
 
-// fasthttp closes the user values of a request that are an io.Closer. Buffer has closed the stream by then.
-func Test_ReadStream_ClosesOnce(t *testing.T) {
+// Test_ReadStream checks that the first stream which was read to its end counts.
+func Test_ReadStream(t *testing.T) {
 	t.Parallel()
 	var req fasthttp.Request
-	stream := &closeCounter{Reader: strings.NewReader("data")}
-	req.SetBodyStream(stream, -1)
-	require.NoError(t, Buffer(&req, limit))
+	read := func(stream io.Reader, limit int) error {
+		req.SetBodyStream(stream, -1)
+		return Buffer(&req, limit)
+	}
+	// fasthttp closes a user value that is an io.Closer. Buffer has closed the stream by then, so it does not count.
+	closer, stream := &countingCloser{Reader: strings.NewReader("data")}, strings.NewReader("data")
+	require.NoError(t, read(closer, limit))
+	require.ErrorIs(t, read(stream, 1), fasthttp.ErrBodyTooLarge)
 	require.Nil(t, ReadStream(&req))
+	require.NoError(t, read(stream, limit))
+	require.NoError(t, read(strings.NewReader("other data"), limit))
+	require.Same(t, stream, ReadStream(&req))
+
 	req.Reset()
-	require.Equal(t, 1, stream.closed)
+	require.Nil(t, ReadStream(&req))
+	require.Equal(t, 1, closer.closed)
 }
 
 func Test_MultipartForm_FailureIsFinal(t *testing.T) {
