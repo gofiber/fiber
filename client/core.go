@@ -102,6 +102,9 @@ func (c *core) execFunc() (*Response, error) {
 
 		respv := fasthttp.AcquireResponse()
 		respv.StreamBodyIf = c.client.streamBodyIf()
+		// A response without a Content-Type field reports none: fasthttp would make up
+		// "text/plain; charset=utf-8" for it. Do keeps the setting across its reset.
+		respv.Header.SetNoDefaultContentType(true)
 		defer func() {
 			if respv != nil {
 				fasthttp.ReleaseResponse(respv)
