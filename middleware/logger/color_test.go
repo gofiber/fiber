@@ -170,3 +170,37 @@ func Test_Logger_ColorsOffForConfigDefaultCopy(t *testing.T) {
 		require.NotContains(t, buf.String(), colors.Green)
 	})
 }
+
+// uncomparableWriter is a writer whose type cannot be compared with ==.
+type uncomparableWriter func(p []byte) (int, error)
+
+func (w uncomparableWriter) Write(p []byte) (int, error) { return w(p) }
+
+// conventions:ignore parallel: changes ConfigDefault, which every other test of the package reads
+func Test_Logger_ColorsFollowChangedConfigDefault(t *testing.T) {
+	original := ConfigDefault
+	t.Cleanup(func() { ConfigDefault = original })
+	discard := func(cfg *Config) { cfg.Stream = io.Discard }
+
+	for _, tc := range []struct {
+		edit func(cfg *Config)
+		name string
+		cfg  []Config
+		want bool
+	}{
+		{name: "stream", edit: discard},
+		{name: "stream, with a config", edit: discard, cfg: []Config{{TimeZone: "UTC"}}},
+		{name: "stream, with a config for stdout", edit: discard, cfg: []Config{{Stream: os.Stdout}}, want: true},
+		{name: "uncomparable stream, with a config", edit: func(cfg *Config) {
+			cfg.Stream = uncomparableWriter(io.Discard.Write)
+		}, cfg: []Config{{TimeZone: "UTC"}}},
+		{name: "DisableColors", edit: func(cfg *Config) { cfg.DisableColors = true }},
+		{name: "ForceColors", edit: func(cfg *Config) { cfg.Stream, cfg.ForceColors = io.Discard, true }, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ConfigDefault = original
+			tc.edit(&ConfigDefault)
+			require.NotPanics(t, func() { require.Equal(t, tc.want, configDefault(tc.cfg...).areColorsEnabled) })
+		})
+	}
+}

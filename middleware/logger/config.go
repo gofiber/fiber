@@ -127,13 +127,12 @@ var ConfigDefault = Config{
 
 // Helper function to set default values
 func configDefault(config ...Config) Config {
-	// Return default config if nothing provided
-	if len(config) < 1 {
-		return ConfigDefault
-	}
+	cfg := ConfigDefault
 
 	// Override default config
-	cfg := config[0]
+	if len(config) > 0 {
+		cfg = config[0]
+	}
 
 	// Set default values
 	if cfg.Next == nil {
@@ -169,8 +168,8 @@ func configDefault(config ...Config) Config {
 		cfg.LoggerFunc = ConfigDefault.LoggerFunc
 	}
 
-	// Enable colors if no custom format or output is given
-	cfg.areColorsEnabled = (!cfg.DisableColors && cfg.Stream == ConfigDefault.Stream) || cfg.ForceColors
+	// Enable colors on stdout. ConfigDefault can be changed, so its Stream does not tell whether that is the output.
+	cfg.areColorsEnabled = (!cfg.DisableColors && cfg.Stream == os.Stdout) || cfg.ForceColors
 
 	return cfg
 }
