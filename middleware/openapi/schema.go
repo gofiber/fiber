@@ -803,8 +803,6 @@ func applyValidateTag(field *reflect.StructField, schema map[string]any) {
 	}
 
 	rules := newValidateTarget(schema, field.Type)
-	// Only a JSON body quotes the number; a parameter schema keeps its numeric type.
-	rules.numeric = quotedNumber(field) && schema[schemaKeyType] == schemaTypeString
 	inKeys := false
 	for key, value := range validateRules(tag) {
 		switch key {
@@ -833,8 +831,8 @@ type validateTarget struct {
 	schema map[string]any
 	// typ is the Go type of the value the schema describes.
 	typ reflect.Type
-	// bytes: byte slice value; base64: one written as base64; numeric: quoted number; pointer: pointer value.
-	bytes, base64, numeric, pointer bool
+	// bytes: byte slice value; base64: one written as base64; ownForm: see hasOwnForm; pointer: pointer value.
+	bytes, base64, ownForm, pointer bool
 	omitted                         bool
 }
 
@@ -847,7 +845,24 @@ func newValidateTarget(schema map[string]any, typ reflect.Type) validateTarget {
 		typ:     typ,
 		bytes:   bytes,
 		base64:  bytes && !marshalsItself(derefType(typ)),
+		ownForm: !bytes && hasOwnForm(schema, derefType(typ)),
 		pointer: typ.Kind() == reflect.Pointer,
+	}
+}
+
+// hasOwnForm reports whether a number, a boolean, a list or a map is written in another form than its Go kind has: as
+// a text, by json:",string" or a MarshalText, or in one the schema does not tell, by a MarshalJSON. The validator
+// compares the Go value, or its length, which says nothing about that form.
+func hasOwnForm(schema map[string]any, t reflect.Type) bool {
+	switch t.Kind() {
+	case reflect.Bool, reflect.Float32, reflect.Float64,
+		reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
+		reflect.Slice, reflect.Array, reflect.Map:
+		typ, typed := schema[schemaKeyType]
+		return !typed || typ == schemaTypeString
+	default:
+		return false
 	}
 }
 
@@ -955,9 +970,9 @@ func (t *validateTarget) apply(key, value string) {
 }
 
 // comparedAsJSON reports whether the validator compares the value the schema describes: it compares a byte slice by
-// its length, whatever text it is written as, and a json:",string" number as a number, not the quoted text.
+// its length, whatever text it is written as, and a value with a form of its own as its Go kind.
 func (t *validateTarget) comparedAsJSON() bool {
-	return !t.bytes && !t.numeric
+	return !t.bytes && !t.ownForm
 }
 
 // pattern adds a regular expression to a string, unless it has one: a schema holds a single pattern.
@@ -971,7 +986,7 @@ func (t *validateTarget) pattern(expression string) {
 }
 
 // single is the one-value enum a scalar must equal, or nil for a schema that is not a scalar
-// or whose JSON string form is not compared as a string ([]byte length or json:",string" values).
+// or whose JSON form is not the value compared ([]byte lengths and values with a form of their own).
 func (t *validateTarget) single(value string) []any {
 	if !t.comparedAsJSON() {
 		return nil
@@ -999,7 +1014,7 @@ func (t *validateTarget) equal(value string) {
 
 func (t *validateTarget) bound(value string, side boundSide) {
 	switch {
-	case t.numeric:
+	case t.ownForm:
 	case t.base64:
 		if n, ok := byteCount(value, 0); ok {
 			setBound(t.schema, strconv.FormatInt(encodedLength(n), 10), side)
@@ -1013,7 +1028,7 @@ func (t *validateTarget) bound(value string, side boundSide) {
 
 func (t *validateTarget) exclusiveBound(value string, side boundSide) {
 	switch {
-	case t.numeric:
+	case t.ownForm:
 	case t.base64:
 		step := int64(-1)
 		if side == lowerBound {
@@ -1076,24 +1091,6 @@ func holdsFileHeaders(t reflect.Type) bool {
 func isByteSlice(t reflect.Type) bool {
 	t = derefType(t)
 	return t.Kind() == reflect.Slice && t.Elem().Kind() == reflect.Uint8
-}
-
-func quotedNumber(field *reflect.StructField) bool {
-	_, options, _ := utils.CutByte(field.Tag.Get("json"), ',')
-	for option := range utils.SplitTrimSeq(options, ',') {
-		if option != "string" {
-			continue
-		}
-		switch derefType(field.Type).Kind() {
-		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
-			reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64,
-			reflect.Float32, reflect.Float64, reflect.Bool:
-			return true
-		default:
-			return false
-		}
-	}
-	return false
 }
 
 func parseFloat(value string) (float64, error) {

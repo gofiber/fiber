@@ -1154,6 +1154,85 @@ func Test_OpenAPI_ValidateRulesOnByteSlicesWrittenAsText(t *testing.T) {
 	}, requireProps(t, SchemaOf(validateTextModel{})))
 }
 
+// validateLevel is a number that is written and read as its name.
+type validateLevel int
+
+func (l validateLevel) MarshalText() ([]byte, error) {
+	return []byte([]string{"unset", "debug", "info", "critical"}[l]), nil
+}
+
+func (l *validateLevel) UnmarshalText(text []byte) error {
+	*l = validateLevel(slices.Index([]string{"unset", "debug", "info", "critical"}, string(text)))
+	return nil
+}
+
+// validateSwitch is a number whose schema has no type, as its MarshalJSON can write anything.
+type validateSwitch int
+
+func (validateSwitch) MarshalJSON() ([]byte, error) { return []byte(`"on"`), nil }
+
+// validateID is an array that is written as a text longer than it.
+type validateID [16]byte
+
+func (validateID) MarshalText() ([]byte, error) {
+	return []byte("0123456789abcdef0123456789abcdef"), nil
+}
+
+type validateOwnFormModel struct {
+	Pointer *validateLevel           `json:"pointer" validate:"omitempty,min=1,max=3"`
+	Map     map[string]validateLevel `json:"map" validate:"dive,oneof=1 2 3"`
+	List    []validateLevel          `json:"list" validate:"min=1,dive,min=1,max=3"`
+	Bounds  validateLevel            `json:"bounds" validate:"min=1,max=3"`
+	Gt      validateLevel            `json:"gt" validate:"gt=0,lt=4"`
+	OneOf   validateLevel            `json:"one_of" validate:"oneof=1 2 3"`
+	Eq      validateLevel            `json:"eq" validate:"eq=1"`
+	Ne      validateLevel            `json:"ne" validate:"ne=1"`
+	Numeric validateLevel            `json:"numeric" validate:"numeric"`
+	Switch  validateSwitch           `json:"switch" validate:"oneof=0 1"`
+	ID      validateID               `json:"id" validate:"len=16"`
+	UUID    validateID               `json:"uuid" validate:"uuid"`
+	Plain   int                      `json:"plain" validate:"oneof=1 2 3,min=1,max=3"`
+}
+
+func Test_OpenAPI_ValidateRulesOnValuesWithTheirOwnForm(t *testing.T) {
+	t.Parallel()
+	// The validator compares the number, or the length of the array, not the text it is written as.
+	text := rfM{"type": "string"}
+	require.Equal(t, map[string]any{
+		"bounds":  text,
+		"gt":      text,
+		"one_of":  text,
+		"eq":      text,
+		"ne":      text,
+		"numeric": text,
+		"pointer": text,
+		"list":    rfM{"type": "array", "minItems": int64(1), "items": text},
+		"map":     rfM{"type": "object", "additionalProperties": text},
+		"switch":  rfM{},
+		"id":      text,
+		"uuid":    rfM{"type": "string", "format": "uuid"},
+		"plain":   rfM{"type": "integer", "enum": []any{int64(1), int64(2), int64(3)}, "minimum": int64(1), "maximum": int64(3)},
+	}, requireProps(t, SchemaOf(validateOwnFormModel{})))
+}
+
+func Test_OpenAPI_ValidateRulesOnParametersReadFromText(t *testing.T) {
+	t.Parallel()
+	type filter struct {
+		Level validateLevel `query:"level" validate:"oneof=1 2 3"`
+		Plain int           `query:"plain" validate:"oneof=1 2 3"`
+	}
+	spec := rfSpec(t, func(app *fiber.App) { Doc(app.Get("/logs", listUsers)).Params(ParamInQuery, filter{}) })
+	operation := requireMap(t, requireMap(t, requireMap(t, spec["paths"])["/logs"])["get"])
+	schemas := map[any]any{}
+	for _, param := range requireSlice(t, operation["parameters"]) {
+		schemas[requireMap(t, param)["name"]] = requireMap(t, param)["schema"]
+	}
+	require.Equal(t, map[any]any{
+		"level": rfM{"type": "string"},
+		"plain": rfM{"type": "integer", "enum": []any{float64(1), float64(2), float64(3)}},
+	}, schemas)
+}
+
 type validateEdgeModel struct {
 	Any     any      `json:"any" validate:"min=1"`
 	AnyDive any      `json:"any_dive" validate:"dive,min=1"`
