@@ -394,6 +394,50 @@ func Test_OpenAPI_ListsOfBytesThatMarshalThemselves(t *testing.T) {
 	require.Equal(t, "string", requireProp(t, requireProps(t, xmlSchema), "roles")["type"])
 }
 
+// byteLevel is a byte that is written as its name and read back from it.
+type byteLevel uint8
+
+func (byteLevel) MarshalText() ([]byte, error) { return []byte("low"), nil }
+
+func (*byteLevel) UnmarshalText([]byte) error { return nil }
+
+type byteListRequest struct {
+	Roles  []byteRole            `json:"roles" validate:"min=1,max=3"`
+	Teams  map[string][]byteRole `json:"teams"`
+	Levels []byteLevel           `json:"levels"`
+}
+
+type byteLevelRequest struct {
+	Levels []byteLevel `json:"levels"`
+}
+
+func Test_OpenAPI_ListsOfBytesInRequests(t *testing.T) {
+	t.Parallel()
+	// encoding/json reads the names only with an UnmarshalText or UnmarshalJSON. Without one it takes base64.
+	require.Error(t, json.Unmarshal([]byte(`{"roles":["admin"]}`), &byteListRequest{}))
+	require.NoError(t, json.Unmarshal([]byte(`{"roles":"AAE=","teams":{"docs":"AQ=="},"levels":["low"]}`), &byteListRequest{}))
+
+	spec := rfSpec(t, func(app *fiber.App) {
+		Doc(app.Post("/lists", listUsers)).Accepts(byteListRequest{}).Returns(fiber.StatusOK, byteListRequest{})
+		Doc(app.Post("/levels", listUsers)).Accepts(byteLevelRequest{}).Returns(fiber.StatusOK, byteLevelRequest{})
+	})
+	schemas := modelSchemas(t, spec)
+	list := rfM{"type": "array", "items": rfM{"type": "string"}}
+	base64 := rfM{"type": "string", "format": "byte"}
+	require.Equal(t, rfM{
+		"roles":  rfM{"type": "string", "format": "byte", "minLength": float64(4), "maxLength": float64(4)},
+		"teams":  rfM{"type": "object", "additionalProperties": base64},
+		"levels": list,
+	}, requireProps(t, requireMap(t, schemas["byteListRequest_request"])))
+	require.Equal(t, rfM{
+		"roles":  rfM{"type": "array", "items": rfM{"type": "string"}, "minItems": float64(1), "maxItems": float64(3)},
+		"teams":  rfM{"type": "object", "additionalProperties": list},
+		"levels": list,
+	}, requireProps(t, requireMap(t, schemas["byteListRequest"])))
+	require.Equal(t, rfM{"levels": list}, requireProps(t, requireMap(t, schemas["byteLevelRequest"])))
+	require.NotContains(t, schemas, "byteLevelRequest_request", "both directions have the same schema")
+}
+
 type validateStructure struct {
 	Scores  map[string]int    `json:"scores" validate:"dive,keys,min=2,endkeys,gte=1"`
 	Pointer *string           `json:"pointer" validate:"omitempty,min=3"`

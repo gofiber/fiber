@@ -410,8 +410,8 @@ type locationOnlyKey struct {
 }
 
 // hasLocationOnlyFields reports whether the schema of a struct has a field bound only from the query, the path,
-// the headers or the cookies, or one no decoder can fill (see unfillableEmbed), which makes it describe a request
-// body differently from a response. Fields the schema leaves out (a "-" tag, an unexported field) and types with a
+// the headers or the cookies, one no decoder can fill (see unfillableEmbed), or one JSON reads in another form than it
+// writes (see writeOnlyByteList), which makes it describe a request body differently from a response. Fields the schema leaves out (a "-" tag, an unexported field) and types with a
 // schema of their own do not count. A named struct the schema references counts too: its request component differs,
 // so the reference to it does. The answer is remembered per registry, by type and body tag.
 func (reg *schemaRegistry) hasLocationOnlyFields(t reflect.Type) bool {
@@ -449,10 +449,33 @@ func locationOnlyIn(t reflect.Type, tagKey string, reg *schemaRegistry, seen map
 			anyField(elem, map[reflect.Type]bool{}, embedsStruct, func(inner *reflect.StructField) bool { return !parseJSONTag(inner, tagKey).skip }) {
 			return true
 		}
+		if tagKey == tagJSON && holdsWriteOnlyByteList(field.Type, reg) {
+			return true
+		}
 		// An embedded or unnamed struct is written into this schema; a named one becomes its own component,
 		// whose request variant this schema then references instead.
 		if locationOnlyIn(elem, tagKey, reg, seen) {
 			return true
+		}
+	}
+	return false
+}
+
+// holdsWriteOnlyByteList reports whether t is, points to or lists a writeOnlyByteList. A type on the way there whose
+// schema does not follow its Go kind hides what it holds.
+func holdsWriteOnlyByteList(t reflect.Type, reg *schemaRegistry) bool {
+	for range maxPointerDepth {
+		if hasCustomSchema(t, reg) || marshalsItself(t) {
+			return false
+		}
+		switch t.Kind() {
+		case reflect.Pointer, reflect.Slice, reflect.Array, reflect.Map:
+			if writeOnlyByteList(t) {
+				return true
+			}
+			t = t.Elem()
+		default:
+			return false
 		}
 	}
 	return false

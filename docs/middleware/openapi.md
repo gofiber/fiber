@@ -1891,7 +1891,8 @@ becomes a bare `{"type": "object"}`.
 
 In JSON, a slice of a byte type with its own `MarshalText` or `MarshalJSON`, such
 as `type Role uint8`, is an `array` and not base64: `encoding/json` writes each
-element with that method.
+element with that method. A request body lists it only if the type also has an
+`UnmarshalText` or `UnmarshalJSON`, as `encoding/json` reads base64 otherwise.
 
 A slice or map field is documented as non-null, but `encoding/json` writes a nil
 one as `null`: tag it `omitempty` or keep it non-nil (`Items: []Item{}`), and use
