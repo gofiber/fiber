@@ -121,7 +121,15 @@ var (
 	_ pathNormalizingTransport = (*standardClientTransport)(nil)
 	_ pathNormalizingTransport = (*hostClientTransport)(nil)
 	_ pathNormalizingTransport = (*lbClientTransport)(nil)
+	_ tlsConfigUpdater         = (*lbClientTransport)(nil)
 )
+
+// tlsConfigUpdater is implemented by transports that can hold multiple TLS
+// configurations (such as lbClientTransport) so incremental TLS setters apply
+// to every underlying host client without duplicating mutations on shared configs.
+type tlsConfigUpdater interface {
+	UpdateTLSConfigs(fn func(*tls.Config))
+}
 
 // standardClientTransport adapts fasthttp.Client to the httpClientTransport
 // interface used by Fiber's client helpers.
@@ -460,6 +468,23 @@ func (l *lbClientTransport) TLSConfig() *tls.Config {
 func (l *lbClientTransport) SetTLSConfig(config *tls.Config) {
 	forEachHostClient(l.client, func(hc *fasthttp.HostClient) {
 		hc.TLSConfig = config
+	})
+}
+
+func (l *lbClientTransport) UpdateTLSConfigs(fn func(*tls.Config)) {
+	var seen map[*tls.Config]struct{}
+	forEachHostClient(l.client, func(hc *fasthttp.HostClient) {
+		if hc.TLSConfig == nil {
+			hc.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+		}
+		if seen == nil {
+			seen = make(map[*tls.Config]struct{})
+		}
+		if _, ok := seen[hc.TLSConfig]; ok {
+			return
+		}
+		seen[hc.TLSConfig] = struct{}{}
+		fn(hc.TLSConfig)
 	})
 }
 

@@ -1169,6 +1169,72 @@ func Test_Client_SetRootCertificateFromString(t *testing.T) {
 	require.NotNil(t, client.TLSConfig().RootCAs)
 }
 
+func Test_Client_LBClient_TLSCertSetters(t *testing.T) {
+	t.Parallel()
+	serverTLSConf, _, err := tlstest.GetTLSConfigs()
+	require.NoError(t, err)
+	pemBytes, err := os.ReadFile("../.github/testdata/ssl.pem")
+	require.NoError(t, err)
+	pemStr := string(pemBytes)
+
+	t.Run("SetCertificates separate, shared, and mixed configs", func(t *testing.T) {
+		t.Parallel()
+		shared := &tls.Config{MinVersion: tls.VersionTLS12, ServerName: "shared.example"}
+		hostA := &fasthttp.HostClient{Addr: "a.example:443", TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12, ServerName: "a.example"}}
+		hostB := &fasthttp.HostClient{Addr: "b.example:443", TLSConfig: shared}
+		hostC := &fasthttp.HostClient{Addr: "c.example:443", TLSConfig: shared}
+		hostD := &fasthttp.HostClient{Addr: "d.example:443"}
+		cc := NewWithLBClient(&fasthttp.LBClient{Clients: []fasthttp.BalancingClient{hostA, hostB, hostC, hostD}})
+
+		cc.SetCertificates(serverTLSConf.Certificates...)
+
+		require.Len(t, hostA.TLSConfig.Certificates, 1)
+		require.Equal(t, "a.example", hostA.TLSConfig.ServerName)
+		require.Len(t, shared.Certificates, 1)
+		require.NotNil(t, hostD.TLSConfig)
+		require.Equal(t, uint16(tls.VersionTLS12), hostD.TLSConfig.MinVersion)
+		require.Len(t, hostD.TLSConfig.Certificates, 1)
+	})
+
+	for _, tc := range []struct {
+		name  string
+		apply func(*Client) *Client
+	}{
+		{name: "SetRootCertificate", apply: func(c *Client) *Client { return c.SetRootCertificate("../.github/testdata/ssl.pem") }},
+		{name: "SetRootCertificateFromString", apply: func(c *Client) *Client { return c.SetRootCertificateFromString(pemStr) }},
+	} {
+		t.Run(tc.name+" reaches every host client", func(t *testing.T) {
+			t.Parallel()
+			hostA := &fasthttp.HostClient{Addr: "a.example:443", TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12, ServerName: "a.example"}}
+			hostB := &fasthttp.HostClient{Addr: "b.example:443", TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12, ServerName: "b.example"}}
+			hostC := &fasthttp.HostClient{Addr: "c.example:443"}
+			cc := NewWithLBClient(&fasthttp.LBClient{Clients: []fasthttp.BalancingClient{hostA, hostB, hostC}})
+
+			tc.apply(cc)
+
+			require.NotNil(t, hostA.TLSConfig.RootCAs)
+			require.Equal(t, "a.example", hostA.TLSConfig.ServerName)
+			require.NotNil(t, hostB.TLSConfig.RootCAs)
+			require.Equal(t, "b.example", hostB.TLSConfig.ServerName)
+			require.NotNil(t, hostC.TLSConfig)
+			require.Equal(t, uint16(tls.VersionTLS12), hostC.TLSConfig.MinVersion)
+			require.NotNil(t, hostC.TLSConfig.RootCAs)
+		})
+	}
+
+	t.Run("SetRootCertificateFromString invalid PEM does not mutate host configs", func(t *testing.T) {
+		t.Parallel()
+		hostA := &fasthttp.HostClient{Addr: "a.example:443", TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12}}
+		hostB := &fasthttp.HostClient{Addr: "b.example:443"}
+		cc := NewWithLBClient(&fasthttp.LBClient{Clients: []fasthttp.BalancingClient{hostA, hostB}})
+		cc.SetLogger(nil)
+
+		require.Panics(t, func() { cc.SetRootCertificateFromString("not-a-valid-pem") })
+		require.Nil(t, hostA.TLSConfig.RootCAs)
+		require.Nil(t, hostB.TLSConfig)
+	})
+}
+
 func Test_Client_R(t *testing.T) {
 	t.Parallel()
 	client := New()
