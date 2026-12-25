@@ -178,8 +178,10 @@ type preforkApp struct {
 	path   string
 	answer string
 	cfg    ListenConfig
-	// clean is the number of processes that shut down before the time limit, and ended the number of those whose main ends.
+	// clean and late are the numbers of processes that shut down in time and too late, and ended is the number of those
+	// whose main ends.
 	clean int
+	late  int
 	ended int
 	// needsSIGTERM is set for an app whose children end only on the signal, which Windows does not have.
 	needsSIGTERM bool
@@ -280,10 +282,16 @@ func Test_Prefork_Shutdown(t *testing.T) {
 			path: "/", answer: "done", clean: 3, ended: 3,
 		},
 		{
-			// The timeout does not include the delay of the children. They end only if Fiber passes the signal on.
+			// The timeout does not include the delay of the children. They end only if Fiber passes the signal on, and then
+			// not before main does.
 			name: "ShutdownWithTimeout",
-			run:  onSignal(func(app *App) { _ = app.ShutdownWithTimeout(3400 * time.Millisecond) }), //nolint:errcheck // a hook gets it
-			cfg:  ListenConfig{ShutdownDelay: 3 * time.Second, ShutdownTimeout: time.Millisecond},
+			run: onSignal(func(app *App) {
+				_ = app.ShutdownWithTimeout(4 * time.Second) //nolint:errcheck // a hook gets the error
+				time.Sleep(time.Second)
+			}),
+			cfg: ListenConfig{
+				ShutdownDelay: 2500 * time.Millisecond, ShutdownTimeout: time.Millisecond, PreforkShutdownGracePeriod: 500 * time.Millisecond,
+			},
 			path: "/", answer: "done", clean: 3, ended: 3, needsSIGTERM: true,
 		},
 		{
@@ -312,18 +320,30 @@ func Test_Prefork_Shutdown(t *testing.T) {
 				_ = app.Listen(addr, cfg) //nolint:errcheck // main ends in any case
 			},
 			cfg:  ListenConfig{ShutdownDelay: time.Hour},
-			path: "/stuck", answer: "cut off", clean: 1, ended: 3,
+			path: "/stuck", answer: "cut off", clean: 1, late: 2, ended: 3,
 		},
 		{
-			name: "grace period",
+			name: "children that never shut down",
 			run: func(app *App, cfg ListenConfig) {
+				if IsChild() {
+					app.Hooks().OnPreShutdown(func() error { select {} })
+				}
 				_ = app.Listen(addr, cfg) //nolint:errcheck // main ends in any case
+			},
+			cfg:  ListenConfig{ShutdownTimeout: time.Millisecond, PreforkShutdownGracePeriod: time.Second},
+			path: "/", answer: "cut off", late: 1, ended: 1,
+		},
+		{
+			// The shutdown has no limit, so the master would wait for these children forever.
+			name: "children that do not react",
+			run: onSignal(func(app *App) {
 				if IsChild() {
 					select {}
 				}
-			},
-			cfg:  ListenConfig{ShutdownTimeout: time.Millisecond, PreforkShutdownGracePeriod: 2 * time.Second},
-			path: "/stuck", answer: "cut off", clean: 1, ended: 1,
+				_ = app.Shutdown() //nolint:errcheck // a hook gets the error
+			}),
+			cfg:  ListenConfig{PreforkShutdownGracePeriod: time.Second},
+			path: "/", answer: "done", clean: 3, ended: 1,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -388,7 +408,7 @@ func Test_Prefork_Shutdown(t *testing.T) {
 			require.Equal(t, tc.answer, apptest.Recv(t, answer, listenWait), output.String())
 			require.Equal(t, 3, strings.Count(output.String(), " pre\n"), output.String())
 			require.Equal(t, tc.clean, strings.Count(output.String(), " post: <nil>\n"), output.String())
-			require.Equal(t, 3-tc.clean, strings.Count(output.String(), " post: context deadline exceeded\n"), output.String())
+			require.Equal(t, tc.late, strings.Count(output.String(), " post: context deadline exceeded\n"), output.String())
 			require.Equal(t, tc.ended, strings.Count(output.String(), " ends\n"), output.String())
 			require.Equal(t, 2, strings.Count(output.String(), " forks\n"), "the master replaced a child")
 			require.NotContains(t, output.String(), "second signal")

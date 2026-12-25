@@ -161,7 +161,9 @@ type ListenConfig struct {
 
 	// PreforkShutdownGracePeriod is how long the child processes have to exit once
 	// the shutdown of the prefork master has reached its time limit. The master kills
-	// the ones that take longer. This only applies when EnablePrefork is true.
+	// the ones that take longer. A child whose app does not react to the shutdown has
+	// as long after it, and then exits on its own. This only applies when
+	// EnablePrefork is true.
 	//
 	// Default: 5 * time.Second
 	PreforkShutdownGracePeriod time.Duration `json:"prefork_shutdown_grace_period"`

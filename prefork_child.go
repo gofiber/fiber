@@ -8,6 +8,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/gofiber/fiber/v3/log"
 )
 
 // preforkPipe returns two contexts for what the master of this prefork child tells it through the pipe between them. The
@@ -87,20 +89,33 @@ func (app *App) shutdownHooksLocked() *shutdownHooks {
 	return hooks
 }
 
-// endChildRun ends the run of a prefork child. If its master stopped it and the app does not know, it also sends this
-// process SIGTERM: maybe only the master got the signal, and main still waits for one. The app gets a moment to react
-// to a signal of its own first, as it may quit at once on the second.
+// endChildRun ends the run of a prefork child. If its master stopped it, main may still wait for a signal that only the
+// master got. So unless the app reacts within a second, the child sends itself SIGTERM. Any sooner, and it could be the
+// second signal of an app that quits at once on that. If the app does not react to SIGTERM either, the child exits after
+// the grace period, or its master could wait for it forever.
 func (g *gracefulRun) endChildRun(cfg *ListenConfig) {
 	if !g.stopAndWait() {
 		return
 	}
-	time.AfterFunc(time.Second, func() {
-		g.app.mutex.Lock()
-		byApp := g.app.childHooks != nil && g.app.childHooks.byApp
-		g.app.mutex.Unlock()
-		if !byApp && (cfg.GracefulContext == nil || cfg.GracefulContext.Err() == nil) {
-			raiseSIGTERM()
-		}
+
+	unlessAppReacts := func(wait time.Duration, do func()) {
+		time.AfterFunc(wait, func() {
+			g.app.mutex.Lock()
+			byApp := g.app.childHooks != nil && g.app.childHooks.byApp
+			g.app.mutex.Unlock()
+			if !byApp && (cfg.GracefulContext == nil || cfg.GracefulContext.Err() == nil) {
+				do()
+			}
+		})
+	}
+	grace := cfg.gracePeriod()
+	unlessAppReacts(time.Second, func() {
+		raiseSIGTERM()
+		unlessAppReacts(grace, func() {
+			log.Warnf("[Shutdown] main has not ended %v after this prefork child has shut down, so the child exits. "+
+				"If main waits for a signal, it has to handle SIGTERM.", grace)
+			os.Exit(1) //nolint:revive // nothing else ends this process
+		})
 	})
 }
 

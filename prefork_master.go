@@ -61,6 +61,14 @@ type preforkMaster struct {
 	stoppedByApp atomic.Bool
 }
 
+// gracePeriod returns the PreforkShutdownGracePeriod or its default.
+func (cfg *ListenConfig) gracePeriod() time.Duration {
+	if cfg.PreforkShutdownGracePeriod <= 0 {
+		return 5 * time.Second
+	}
+	return cfg.PreforkShutdownGracePeriod
+}
+
 func (app *App) newPreforkMaster(cfg *ListenConfig, logger prefork.Logger) *preforkMaster {
 	stopping := make(chan struct{})
 	m := &preforkMaster{
@@ -73,7 +81,7 @@ func (app *App) newPreforkMaster(cfg *ListenConfig, logger prefork.Logger) *pref
 		threshold: cfg.PreforkRecoverThreshold,
 		interval:  max(cfg.PreforkRecoverInterval, preforkSignalSpread),
 		delay:     cfg.ShutdownDelay,
-		grace:     cfg.PreforkShutdownGracePeriod,
+		grace:     cfg.gracePeriod(),
 		onFork: func(pid int) {
 			if testOnPrefork {
 				pid = dummyPid
@@ -83,9 +91,6 @@ func (app *App) newPreforkMaster(cfg *ListenConfig, logger prefork.Logger) *pref
 	}
 	if m.threshold == 0 {
 		m.threshold = max(1, runtime.GOMAXPROCS(0)/2)
-	}
-	if m.grace <= 0 {
-		m.grace = 5 * time.Second
 	}
 	return m
 }
