@@ -3,6 +3,7 @@ package openapi
 import (
 	"bytes"
 	"encoding/json"
+	"encoding/xml"
 	"fmt"
 	"maps"
 	"math/big"
@@ -1275,6 +1276,84 @@ func Test_OpenAPI_MsgPackTypes(t *testing.T) {
 	})
 	_, schema := formEntry(t, embedded, "/x", fiber.MIMEApplicationMsgPack)
 	require.Equal(t, []string{"value"}, rfKeys(requireMap(t, schema["properties"])))
+}
+
+// jsonOnly, jsonText and xmlOwn write a JSON, a text and an XML of their own.
+type (
+	jsonOnly struct {
+		Size int `xml:"size"`
+	}
+	jsonText int
+	xmlOwn   int
+)
+
+func (jsonOnly) MarshalJSON() ([]byte, error) { return []byte(`"json"`), nil }
+func (jsonText) MarshalJSON() ([]byte, error) { return []byte("1"), nil }
+func (jsonText) MarshalText() ([]byte, error) { return []byte("text"), nil }
+func (*jsonText) UnmarshalText([]byte) error  { return nil }
+
+func (xmlOwn) MarshalXML(e *xml.Encoder, start xml.StartElement) error {
+	return e.EncodeElement("own", start) //nolint:wrapcheck // the encoder reports the error as its own
+}
+
+func (*xmlOwn) UnmarshalXML(d *xml.Decoder, _ xml.StartElement) error {
+	return d.Skip() //nolint:wrapcheck // the decoder reports the error as its own
+}
+
+type xmlField[T any] struct {
+	Value T `xml:"value"`
+}
+
+type xmlCounted struct {
+	Value []byte `xml:"value" validate:"len=4" openapi:"description:Raw,example:YWJjZA=="`
+}
+
+type xmlTime struct {
+	Value time.Time `xml:"value" openapi:"example:1970-01-01T00:00:01Z"`
+}
+
+func Test_OpenAPI_XMLTypes(t *testing.T) {
+	t.Parallel()
+	dateTime := map[string]any{"type": "string", "format": "date-time", "example": "1970-01-01T00:00:01Z"}
+	for name, tc := range map[string]struct {
+		model, want any
+		writes      string
+		unread      bool // encoding/xml writes the type but cannot read it
+	}{
+		"struct with a JSON":  {model: xmlField[jsonOnly]{}, want: componentRef("jsonOnly_xml"), writes: "<size>0</size>"},
+		"JSON and a text":     {model: xmlField[jsonText]{}, want: stringSchema, writes: "text"},
+		"int with a text":     {model: xmlField[cborLevel]{}, want: stringSchema, writes: "low"},
+		"own XML":             {model: xmlField[xmlOwn]{}, want: map[string]any{}, writes: "own"},
+		"[]byte":              {model: xmlField[[]byte]{Value: []byte("a b")}, want: stringSchema, writes: "a b"},
+		"counted []byte":      {model: xmlCounted{Value: []byte("abcd")}, want: map[string]any{"type": "string", "description": "Raw"}, writes: "abcd"},
+		"list of a byte type": {model: xmlField[[]cborByte]{Value: []cborByte{'a'}}, want: stringSchema, writes: "a"},
+		"byte array":          {model: xmlField[[2]byte]{Value: [2]byte{'a', 'b'}}, want: stringSchema, writes: "ab", unread: true},
+		"json.RawMessage":     {model: xmlField[json.RawMessage]{Value: json.RawMessage("1")}, want: stringSchema, writes: "1"},
+		"json.Number":         {model: xmlField[json.Number]{Value: "1"}, want: stringSchema, writes: "1"},
+		"net.IP":              {model: xmlField[net.IP]{Value: net.IP{127, 0, 0, 1}}, want: stringSchema, writes: "127.0.0.1"},
+		"time.Time":           {model: xmlTime{Value: time.Unix(1, 0).UTC()}, want: dateTime, writes: "1970-01-01T00:00:01Z"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			Doc(app.Post("/x", func(c fiber.Ctx) error {
+				return c.Bind().WithAutoHandling().XML(reflect.New(reflect.TypeOf(tc.model)).Interface())
+			})).Accepts(tc.model, fiber.MIMEApplicationXML)
+			_, schema := formEntry(t, modelSpec(t, app), "/x", fiber.MIMEApplicationXML)
+			require.Equal(t, tc.want, requireMap(t, schema["properties"])["value"])
+
+			body, err := xml.Marshal(tc.model)
+			require.NoError(t, err)
+			require.Contains(t, string(body), "<value>"+tc.writes+"</value>")
+			req := httptest.NewRequest(fiber.MethodPost, "/x", bytes.NewReader(body))
+			req.Header.Set(fiber.HeaderContentType, fiber.MIMEApplicationXML)
+			status := fiber.StatusOK
+			if tc.unread {
+				status = fiber.StatusBadRequest
+			}
+			apptest.Expect(t, app, req, status)
+		})
+	}
 }
 
 // cborUnread has types CBOR writes in another way than JSON, but only in fields that are no part of a request body.
