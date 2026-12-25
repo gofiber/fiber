@@ -1,7 +1,9 @@
 package session
 
 import (
+	"net/http"
 	"reflect"
+	"strconv"
 	"strings"
 	"time"
 
@@ -66,12 +68,14 @@ type Config struct {
 	// Optional. Default: utils.SecureToken
 	KeyGenerator func() string
 
-	// CookieDomain defines the domain of the session cookie.
+	// CookieDomain defines the domain of the session cookie, without a port.
+	// An invalid domain panics at startup.
 	//
 	// Optional. Default: ""
 	CookieDomain string
 
 	// CookiePath defines the path of the session cookie.
+	// An invalid path panics at startup.
 	//
 	// Optional. Default: ""
 	CookiePath string
@@ -97,6 +101,7 @@ type Config struct {
 
 	// Extractor is used to extract the session ID from the request.
 	// See: https://docs.gofiber.io/guide/extractors
+	// An invalid cookie name panics at startup.
 	//
 	// Optional. Default: extractors.FromCookie("session_id")
 	Extractor extractors.Extractor
@@ -260,14 +265,35 @@ func isTypedNil(v any) bool {
 	}
 }
 
+// validateCookies panics when a cookie the store would send is invalid, because of its
+// name in the Extractor, the CookieDomain or the CookiePath. fasthttp sends one without
+// an error, and most never come back: browsers ignore a cookie for a domain with a port,
+// for example. The check is the one fiber.Ctx.Cookie makes. It is stricter than browsers,
+// which do accept a few of the cookies it refuses, such as one named "app:session".
+func validateCookies(cfg *Config) {
+	for _, sink := range collectSinks(cfg.Extractor) {
+		if sink.Source != extractors.SourceCookie {
+			continue
+		}
+		cookie := &http.Cookie{ //nolint:gosec // G124: only the name, domain and path are checked, the cookie is never sent
+			Name:   sink.Key,
+			Domain: cfg.CookieDomain,
+			Path:   cfg.CookiePath,
+		}
+		if err := cookie.Valid(); err != nil {
+			panic("[session] invalid name, CookieDomain or CookiePath for cookie " + strconv.Quote(sink.Key) + ": " + err.Error())
+		}
+	}
+}
+
 // warnCookiePrefixes logs a warning for each session cookie whose name carries
 // a prefix that browsers hold to rules the configuration breaks. A browser
 // drops such a cookie without a word, which shows up as sessions that never
 // persist. Browsers match the prefixes case-insensitively (RFC 6265bis, 4.1.3).
 //
-// It only warns: the configurations it flags were accepted before, and a cookie
-// the browser rejects is the application's to fix, not a reason to refuse to
-// start.
+// It only warns: the configurations it flags were accepted before, and a valid
+// cookie the browser rejects is the application's to fix, not a reason to refuse
+// to start.
 func warnCookiePrefixes(cfg *Config) {
 	sameSite, _ := internalcookie.ParseSameSite(cfg.CookieSameSite)
 	secure := cfg.CookieSecure || sameSite.RequiresSecure

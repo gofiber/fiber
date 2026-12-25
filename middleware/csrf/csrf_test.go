@@ -1925,6 +1925,22 @@ func Test_CSRF_Security_CookieAttributes(t *testing.T) {
 	require.NotEmpty(t, cookie.Value)
 }
 
+// A misspelled mode used to be sent as Lax, which is weaker than the Strict it may have meant.
+//
+// conventions:ignore parallel: changes the package-global ConfigDefault, which other tests read
+func Test_CSRF_CookieSameSite_Validation(t *testing.T) {
+	saved := ConfigDefault
+	t.Cleanup(func() { ConfigDefault = saved })
+	for _, value := range []string{"disabled", "LAX", "Strict", "none"} {
+		require.NotPanics(t, func() { New(Config{CookieSameSite: value}) }, value)
+	}
+
+	const message = "CSRF: CookieSameSite must be one of Disabled, Lax, Strict, or None"
+	require.PanicsWithValue(t, message, func() { New(Config{CookieSameSite: "Strct"}) })
+	ConfigDefault.CookieSameSite = "Strct"
+	require.PanicsWithValue(t, message, func() { New() })
+}
+
 // Test_CSRF_Security_TrustedOriginSchemeIsolation ensures that trusting an
 // origin under one scheme does not implicitly trust it under another scheme.
 func Test_CSRF_Security_TrustedOriginSchemeIsolation(t *testing.T) {
