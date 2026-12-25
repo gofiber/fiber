@@ -438,6 +438,72 @@ func Test_OpenAPI_ListsOfBytesInRequests(t *testing.T) {
 	require.NotContains(t, schemas, "byteLevelRequest_request", "both directions have the same schema")
 }
 
+// byteListProvider describes itself with a Go model that lists such bytes.
+type byteListProvider struct {
+	Roles []byteRole `json:"roles"`
+}
+
+func (byteListProvider) OpenAPISchema() map[string]any {
+	return map[string]any{"type": "object", "properties": map[string]any{"roles": []byteRole{}}}
+}
+
+type byteListHolder struct {
+	Access byteListProvider `json:"access"`
+}
+
+func Test_OpenAPI_ListsOfBytesInCustomSchemas(t *testing.T) {
+	t.Parallel()
+	spec := rfSpec(t, func(app *fiber.App) {
+		Doc(app.Post("/provider", listUsers)).Accepts(byteListProvider{}).Returns(fiber.StatusOK, byteListProvider{})
+		Doc(app.Post("/holder", listUsers)).Accepts(byteListHolder{}).Returns(fiber.StatusOK, byteListHolder{})
+	})
+	schemas := modelSchemas(t, spec)
+	require.Equal(t, rfM{"roles": rfM{"type": "string", "format": "byte"}}, requireProps(t, requireMap(t, schemas["byteListProvider_request"])))
+	require.Equal(t, rfM{"roles": rfM{"type": "array", "items": rfM{"type": "string"}}}, requireProps(t, requireMap(t, schemas["byteListProvider"])))
+	require.Equal(t, rfM{"access": rfM{"$ref": "#/components/schemas/byteListProvider_request"}}, requireProps(t, requireMap(t, schemas["byteListHolder_request"])))
+	require.Equal(t, rfM{"access": rfM{"$ref": "#/components/schemas/byteListProvider"}}, requireProps(t, requireMap(t, schemas["byteListHolder"])))
+}
+
+func Test_OpenAPI_ListsOfBytesInParameterContent(t *testing.T) {
+	t.Parallel()
+	spec := rfSpec(t, func(app *fiber.App) {
+		Doc(app.Get("/users", listUsers)).AddParameter(RouteParameter{
+			Name: "filter", In: ParamInQuery,
+			Content: map[string]RouteMediaType{fiber.MIMEApplicationJSON: {Schema: byteListRequest{}}},
+		}).Returns(fiber.StatusOK, byteListRequest{})
+	})
+	schemas := modelSchemas(t, spec)
+	require.Equal(t, "string", requireProp(t, requireProps(t, requireMap(t, schemas["byteListRequest_request"])), "roles")["type"])
+	require.Equal(t, "array", requireProp(t, requireProps(t, requireMap(t, schemas["byteListRequest"])), "roles")["type"], "the response is described after the parameter")
+}
+
+// byteRoles reads the names that byteRole cannot read itself.
+type byteRoles []byteRole
+
+func (r *byteRoles) UnmarshalJSON(data []byte) error {
+	var names []string
+	err := json.Unmarshal(data, &names)
+	*r = make(byteRoles, len(names))
+	return err //nolint:wrapcheck // the test only needs to know that it failed
+}
+
+type byteRolesRequest struct {
+	Roles byteRoles `json:"roles"`
+}
+
+func Test_OpenAPI_ListsOfBytesWithTheirOwnDecoder(t *testing.T) {
+	t.Parallel()
+	require.NoError(t, json.Unmarshal([]byte(`{"roles":["admin"]}`), &byteRolesRequest{}))
+	require.Error(t, json.Unmarshal([]byte(`{"roles":"AA=="}`), &byteRolesRequest{}))
+
+	spec := rfSpec(t, func(app *fiber.App) {
+		Doc(app.Post("/roles", listUsers)).Accepts(byteRolesRequest{}).Returns(fiber.StatusOK, byteRolesRequest{})
+	})
+	schemas := modelSchemas(t, spec)
+	require.Equal(t, rfM{"roles": rfM{"type": "array", "items": rfM{"type": "string"}}}, requireProps(t, requireMap(t, schemas["byteRolesRequest"])))
+	require.NotContains(t, schemas, "byteRolesRequest_request", "both directions have the same schema")
+}
+
 type validateStructure struct {
 	Scores  map[string]int    `json:"scores" validate:"dive,keys,min=2,endkeys,gte=1"`
 	Pointer *string           `json:"pointer" validate:"omitempty,min=3"`

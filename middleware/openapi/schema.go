@@ -1604,9 +1604,10 @@ func marshalsItself(t reflect.Type) bool {
 }
 
 // writeOnlyByteList reports whether t is a slice of a byte type that encoding/json writes with the method of each element
-// but cannot read back that way, as the type has no UnmarshalJSON or UnmarshalText. A request body takes base64 there.
+// but cannot read back that way, as the type has no UnmarshalJSON or UnmarshalText. A request body takes base64 there,
+// unless the slice has an UnmarshalJSON of its own.
 func writeOnlyByteList(t reflect.Type) bool {
-	if t.Kind() != reflect.Slice || t.Elem().Kind() != reflect.Uint8 {
+	if t.Kind() != reflect.Slice || t.Elem().Kind() != reflect.Uint8 || implementsMarshaler(t, jsonUnmarshalerType) {
 		return false
 	}
 	elem := t.Elem()

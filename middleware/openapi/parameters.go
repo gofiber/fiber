@@ -205,7 +205,7 @@ func mergeRouteParameters(params []parameter, index map[parameterKey]int, extras
 			AllowEmptyValue: extra.AllowEmptyValue,
 			AllowReserved:   extra.AllowReserved,
 		}
-		switch content := routeMediaTypeContent(extra.Content, reg); {
+		switch content := parameterContent(extra.Content, reg); {
 		case content != nil:
 			param.Content = content
 			param.Example = nil
@@ -237,6 +237,16 @@ func mergeRouteParameters(params []parameter, index map[parameterKey]int, extras
 		params = appendOrReplaceParameter(params, index, &param)
 	}
 	return params
+}
+
+// parameterContent converts the content of a parameter. The server reads it, so its models are described as in a request
+// body.
+func parameterContent(content map[string]RouteMediaType, reg *schemaRegistry) map[string]map[string]any {
+	if reg != nil && !reg.request {
+		reg.request = true
+		defer func() { reg.request = false }()
+	}
+	return routeMediaTypeContent(content, reg)
 }
 
 func appendOrReplaceParameter(params []parameter, index map[parameterKey]int, p *parameter) []parameter {

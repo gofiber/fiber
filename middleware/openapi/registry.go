@@ -226,7 +226,8 @@ func (reg *schemaRegistry) requestSpecific(t reflect.Type) bool {
 }
 
 // customRequestIn reports whether the schema of t reaches a type with a schema of its own that references a Go model
-// with a field bound only from elsewhere than the body, which hasLocationOnlyFields does not look into.
+// with a field bound only from elsewhere than the body, or one JSON reads in another form than it writes (see
+// writeOnlyByteList), which hasLocationOnlyFields does not look into.
 func (reg *schemaRegistry) customRequestIn(t reflect.Type, seen map[reflect.Type]bool) bool {
 	if seen[t] {
 		return false
@@ -239,7 +240,7 @@ func (reg *schemaRegistry) customRequestIn(t reflect.Type, seen map[reflect.Type
 				continue
 			}
 			elem := derefElem(model)
-			if reg.hasLocationOnlyFields(elem) || reg.customRequestIn(elem, seen) {
+			if (reg.tagKey() == tagJSON && holdsWriteOnlyByteList(model, reg)) || reg.hasLocationOnlyFields(elem) || reg.customRequestIn(elem, seen) {
 				return true
 			}
 		}
