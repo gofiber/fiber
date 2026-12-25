@@ -1,6 +1,7 @@
 package logger
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"os"
@@ -175,6 +176,30 @@ func defaultLoggerInstance(c fiber.Ctx, data *Data, cfg *Config) error {
 	return nil
 }
 
+type plainLogWriter struct {
+	stream io.Writer
+}
+
+func (w plainLogWriter) Write(line []byte) (int, error) {
+	output := line
+	if bytes.IndexByte(line, 0x1b) >= 0 {
+		buf := bytebufferpool.Get()
+		defer bytebufferpool.Put(buf)
+		if _, err := colorable.NewNonColorable(buf).Write(line); err != nil {
+			return 0, fmt.Errorf("strip log colors: %w", err)
+		}
+		output = buf.Bytes()
+	}
+	n, err := w.stream.Write(output)
+	if err != nil {
+		return 0, fmt.Errorf("write log line: %w", err)
+	}
+	if n != len(output) {
+		return 0, io.ErrShortWrite
+	}
+	return len(line), nil
+}
+
 // run something before returning the handler
 func beforeHandlerFunc(cfg *Config) {
 	if cfg == nil {
@@ -185,7 +210,7 @@ func beforeHandlerFunc(cfg *Config) {
 	if cfg.Stream == os.Stdout {
 		cfg.Stream = colorable.NewColorableStdout()
 		if !cfg.ForceColors && (os.Getenv("TERM") == "dumb" || os.Getenv("NO_COLOR") == "1" || (!isatty.IsTerminal(os.Stdout.Fd()) && !isatty.IsCygwinTerminal(os.Stdout.Fd()))) {
-			cfg.Stream = colorable.NewNonColorable(os.Stdout)
+			cfg.Stream = plainLogWriter{os.Stdout}
 		}
 	}
 }

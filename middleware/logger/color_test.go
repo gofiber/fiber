@@ -11,7 +11,6 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/apptest"
-	"github.com/mattn/go-colorable"
 	"github.com/stretchr/testify/require"
 )
 
@@ -80,7 +79,7 @@ func Test_Logger_DefaultFormat_ColoredError(t *testing.T) {
 func Test_beforeHandlerFunc_StdoutColorSelection(t *testing.T) {
 	stdoutCfg := func() *Config { return &Config{Stream: os.Stdout, areColorsEnabled: true} }
 	isPlain := func(w io.Writer) bool {
-		_, ok := w.(*colorable.NonColorable)
+		_, ok := w.(plainLogWriter)
 		return ok
 	}
 
@@ -169,4 +168,32 @@ func Test_Logger_ColorsOffForConfigDefaultCopy(t *testing.T) {
 		require.Contains(t, buf.String(), "| 200 |")
 		require.NotContains(t, buf.String(), colors.Green)
 	})
+}
+
+type logWriteRecorder struct {
+	data  []byte
+	calls int
+}
+
+func (r *logWriteRecorder) Write(line []byte) (int, error) {
+	r.calls++
+	r.data = append(r.data, line...)
+	return len(line), nil
+}
+
+func TestPlainLogWriter(t *testing.T) {
+	t.Parallel()
+	line := []byte("before \x1b[31mred\x1b[0m after\n")
+	var out logWriteRecorder
+	n, err := (plainLogWriter{&out}).Write(line)
+	require.NoError(t, err)
+	require.Equal(t, len(line), n)
+	require.Equal(t, 1, out.calls)
+	require.Equal(t, "before red after\n", string(out.data))
+	r, w := io.Pipe()
+	require.NoError(t, r.Close())
+	n, err = (plainLogWriter{w}).Write(line)
+	require.ErrorIs(t, err, io.ErrClosedPipe)
+	require.Zero(t, n)
+	require.NoError(t, w.Close())
 }
