@@ -1692,14 +1692,37 @@ func Test_Request_Reset_PoolsOnlyOwnFiles(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			file, handedOut := tc.release(t), 0
-			for range 8 {
-				if AcquireFile() == file {
-					handedOut++
+			for range 16 { // with -race, the pool drops some of the files it is given
+				file, handedOut := tc.release(t), 0
+				for range 8 {
+					if AcquireFile() == file {
+						handedOut++
+					}
 				}
+				require.LessOrEqual(t, handedOut, tc.limit)
 			}
-			require.LessOrEqual(t, handedOut, tc.limit)
 		})
+	}
+}
+
+// lateAdder is a file reader that adds another file to its request when it is closed.
+type lateAdder struct{ *Request }
+
+func (lateAdder) Read([]byte) (int, error) { return 0, io.EOF }
+
+func (a lateAdder) Close() error {
+	a.AddFile("late.txt")
+	return nil
+}
+
+func Test_Request_Reset_DropsFileAddedByClose(t *testing.T) {
+	t.Parallel()
+	req := clientTestBRequest(t)
+	req.AddFileWithReader("a.txt", lateAdder{req})
+	for range 2 { // the second Reset must find nothing left of the late file
+		req.Reset()
+		require.Empty(t, req.files)
+		require.Equal(t, noBody, req.bodyType)
 	}
 }
 

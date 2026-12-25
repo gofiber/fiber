@@ -740,6 +740,21 @@ func (r *Request) Send() (*Response, error) {
 // Reset clears the Request object, returning it to its default state.
 // Used by ReleaseRequest to recycle the object.
 func (r *Request) Reset() {
+	// Clear every file, then put back only those taken from the pool. The caller still
+	// holds the others, and may have added them twice or to another request. This comes
+	// first because closing a reader may still change the request.
+	files, ownFiles := r.files, r.ownFiles
+	r.files, r.ownFiles = nil, nil
+	for i, f := range files {
+		files[i] = nil
+		f.Reset()
+	}
+	for i, f := range ownFiles {
+		ownFiles[i] = nil
+		ReleaseFile(f)
+	}
+	r.files, r.ownFiles = files[:0], ownFiles[:0]
+
 	r.client = nil
 	r.clientOwned = false
 	r.url = ""
@@ -757,19 +772,6 @@ func (r *Request) Reset() {
 	r.clientHeaderKeys = r.clientHeaderKeys[:0]
 	r.generatedContentType = ""
 	r.hostHeaderSent = false
-
-	// Clear every file first, then put back only those taken from the pool. The caller
-	// still holds the others, and may have added them twice or to another request.
-	files, ownFiles := r.files, r.ownFiles
-	r.files, r.ownFiles = files[:0], ownFiles[:0]
-	for i, f := range files {
-		files[i] = nil
-		f.Reset()
-	}
-	for i, f := range ownFiles {
-		ownFiles[i] = nil
-		ReleaseFile(f)
-	}
 
 	r.formData.Reset()
 	r.path.Reset()
