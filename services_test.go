@@ -5,16 +5,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
-	stdlog "log" //nolint:depguard // Test needs the concrete stdlib logger type to restore the previous writer.
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/gofiber/fiber/v3/internal/loggertest"
 	"github.com/gofiber/fiber/v3/internal/storagetest"
-	"github.com/gofiber/fiber/v3/log"
 	"github.com/stretchr/testify/require"
 )
 
@@ -33,29 +31,6 @@ type mockService struct {
 	terminated     bool
 	startDelay     time.Duration
 	terminateDelay time.Duration
-}
-
-var servicesTestLogOutputMu sync.Mutex
-
-func withCapturedLogOutput(t *testing.T, writer io.Writer) {
-	t.Helper()
-
-	servicesTestLogOutputMu.Lock()
-	cleanupRegistered := false
-	defer func() {
-		if !cleanupRegistered {
-			servicesTestLogOutputMu.Unlock()
-		}
-	}()
-
-	currentOutput := log.DefaultLogger[*stdlog.Logger]().Logger().Writer()
-	t.Cleanup(func() {
-		log.SetOutput(currentOutput)
-		servicesTestLogOutputMu.Unlock()
-	})
-	cleanupRegistered = true
-
-	log.SetOutput(writer)
 }
 
 // mockServiceWait fails if ctx is done at once, or before the delay has passed.
@@ -164,8 +139,10 @@ func Test_HasConfiguredServices(t *testing.T) {
 	})
 }
 
+// conventions:ignore parallel: the shutdown-hooks subtests capture the process-wide log output
+//
+//nolint:tparallel // the shutdown-hooks subtests capture the process-wide log output
 func Test_InitServices(t *testing.T) {
-	t.Parallel()
 	t.Run("no-services", func(t *testing.T) {
 		t.Parallel()
 		app := &App{configured: Config{}}
@@ -236,7 +213,6 @@ func Test_InitServices(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
 			cfg := Config{Services: tc.services}
 			if tc.storage != nil {
 				cfg.SharedStorage = tc.storage
@@ -245,8 +221,7 @@ func Test_InitServices(t *testing.T) {
 
 			require.NotPanics(t, app.initServices)
 
-			var buf strings.Builder
-			withCapturedLogOutput(t, &buf)
+			buf := loggertest.CaptureContextLog(t, "")
 
 			app.Hooks().executeOnPostShutdownHooks(nil)
 
