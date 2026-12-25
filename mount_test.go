@@ -1753,3 +1753,52 @@ func Test_Mount_SharedAppStarts(t *testing.T) {
 		apptest.Expect(t, app, path, StatusOK)
 	}
 }
+
+// The leading slash of a mount prefix is optional, so leaving it out changes neither the sub-app that answers nor the
+// mount path that sub-app reports.
+func Test_App_Mount_PrefixWithoutLeadingSlash(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		mount func(app, first, last *App)
+		name  string
+		path  string
+	}{
+		{name: "app", path: "/api", mount: func(app, first, last *App) {
+			app.Use("/api", first)
+			app.Use("api", last)
+		}},
+		{name: "group", path: "/api/v1", mount: func(app, first, last *App) {
+			app.Use("/api/v1", first)
+			app.Group("api").Use("/v1", last)
+		}},
+		{name: "domain", path: "/api", mount: func(app, first, last *App) {
+			app.Use("/api", first)
+			app.Domain("example.com").Use("api", last)
+		}},
+		{name: "app below a domain", path: "/api", mount: func(app, first, last *App) {
+			app.Domain("example.com").Use("/", first)
+			app.Use("api", last)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			newSub := func(name, views string) *App {
+				return New(Config{
+					Views:        domainTestEngine(t, views),
+					ErrorHandler: func(c Ctx, err error) error { return c.SendString(name + ": " + err.Error()) },
+				})
+			}
+			app, first, last := New(), newSub("first", ""), newSub("last", "testdata2")
+			last.Get("/fail", func(_ Ctx) error { return errors.New("failed") })
+			last.Get("/page", func(c Ctx) error { return c.Render("bruh.tmpl", Map{}) })
+			last.Get("/path", func(c Ctx) error { return c.SendString(c.MountPath()) })
+			tc.mount(app, first, last)
+
+			assert.Equal(t, tc.path, last.MountPath())
+			domainTestExpectBody(t, app, "example.com", tc.path+"/path", StatusOK, tc.path)
+			domainTestExpectBody(t, app, "example.com", tc.path+"/fail", StatusOK, "last: failed")
+			domainTestExpectBody(t, app, "example.com", tc.path+"/page", StatusOK, "<h1>I'm Bruh</h1>")
+			domainTestExpectBody(t, app, "example.com", tc.path+"/missing", StatusOK, "last: Not Found")
+		})
+	}
+}
