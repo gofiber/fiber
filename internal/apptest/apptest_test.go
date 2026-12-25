@@ -177,8 +177,9 @@ func Test_Do(t *testing.T) {
 
 		apptest.Do(t, app, "/", testConfig{timeout: 7})
 		apptest.Do(t, app, "/")
+		apptest.ExpectBody(t, app, "/", http.StatusOK, "", testConfig{timeout: 8})
 
-		require.Equal(t, [][]testConfig{{{timeout: 7}}, nil}, app.configs)
+		require.Equal(t, [][]testConfig{{{timeout: 7}}, nil, {{timeout: 8}}}, app.configs)
 	})
 
 	t.Run("app error fails the test", func(t *testing.T) {

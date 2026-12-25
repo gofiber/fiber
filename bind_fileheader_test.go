@@ -38,6 +38,7 @@ type bindUploadEmbedded struct {
 }
 
 // bindUploadKeys returns 64 spellings in letter case of each value key that continues the name of the field "avatar".
+// Binding all 448 is costly with -race, so the tests that do it, and those beside them, use sweepTestConfig.
 func bindUploadKeys() []string {
 	var keys []string
 	for i := range 64 {
@@ -107,7 +108,7 @@ func Test_Bind_FileHeader_IgnoresValueKeys(t *testing.T) {
 				require.Equal(t, "john", out.Name)
 				return c.SendString("ok")
 			})
-			apptest.ExpectBody(t, app, bindUploadRequest(t, "../../cat.png", bindUploadKeys()), StatusOK, "ok")
+			apptest.ExpectBody(t, app, bindUploadRequest(t, "../../cat.png", bindUploadKeys()), StatusOK, "ok", sweepTestConfig)
 		})
 	}
 
@@ -120,7 +121,7 @@ func Test_Bind_FileHeader_IgnoresValueKeys(t *testing.T) {
 			require.Nil(t, out.Avatar)
 			return c.SendString("ok")
 		})
-		apptest.ExpectBody(t, app, bindUploadRequest(t, "", bindUploadKeys()), StatusOK, "ok")
+		apptest.ExpectBody(t, app, bindUploadRequest(t, "", bindUploadKeys()), StatusOK, "ok", sweepTestConfig)
 	})
 
 	t.Run("embedded struct of an unexported type", func(t *testing.T) {
@@ -134,7 +135,7 @@ func Test_Bind_FileHeader_IgnoresValueKeys(t *testing.T) {
 			require.Equal(t, int64(3), out.Avatar.Size)
 			return c.SendString("ok")
 		})
-		apptest.ExpectBody(t, app, bindUploadRequest(t, "../../cat.png", bindUploadKeys()), StatusOK, "ok")
+		apptest.ExpectBody(t, app, bindUploadRequest(t, "../../cat.png", bindUploadKeys()), StatusOK, "ok", sweepTestConfig)
 	})
 
 	t.Run("embedded struct of an unexported type, value keys alone", func(t *testing.T) {
@@ -146,7 +147,7 @@ func Test_Bind_FileHeader_IgnoresValueKeys(t *testing.T) {
 			require.Nil(t, out.Avatar)
 			return c.SendString("ok")
 		})
-		apptest.ExpectBody(t, app, bindUploadRequest(t, "", bindUploadKeys()), StatusOK, "ok")
+		apptest.ExpectBody(t, app, bindUploadRequest(t, "", bindUploadKeys()), StatusOK, "ok", sweepTestConfig)
 	})
 
 	t.Run("nested positions", func(t *testing.T) {
@@ -169,7 +170,7 @@ func Test_Bind_FileHeader_IgnoresValueKeys(t *testing.T) {
 		require.NoError(t, w.Close())
 		req := httptest.NewRequest(MethodPost, "/", &body)
 		req.Header.Set(HeaderContentType, w.FormDataContentType())
-		apptest.ExpectBody(t, app, req, StatusOK, "ok")
+		apptest.ExpectBody(t, app, req, StatusOK, "ok", sweepTestConfig)
 	})
 
 	t.Run("a header bound by the form is not changed by the query", func(t *testing.T) {
@@ -186,7 +187,7 @@ func Test_Bind_FileHeader_IgnoresValueKeys(t *testing.T) {
 		})
 		req := bindUploadRequest(t, "../../cat.png", nil)
 		req.URL.RawQuery = "avatar.filename=x&avatar.size=-1&Avatar[Filename]=y"
-		apptest.ExpectBody(t, app, req, StatusOK, "ok")
+		apptest.ExpectBody(t, app, req, StatusOK, "ok", sweepTestConfig)
 	})
 }
 
@@ -206,7 +207,7 @@ func Test_Bind_FileHeader_UploadHandlerWritesInside(t *testing.T) {
 		}
 		return c.SaveFile(p.Avatar, fmt.Sprintf("%s/%s", uploads, p.Avatar.Filename))
 	})
-	apptest.Expect(t, app, bindUploadRequest(t, "../../cat.png", bindUploadKeys()), StatusOK)
+	apptest.Expect(t, app, bindUploadRequest(t, "../../cat.png", bindUploadKeys()), StatusOK, sweepTestConfig)
 
 	require.FileExists(t, filepath.Join(uploads, "cat.png"))
 	require.NoFileExists(t, filepath.Join(root, "escaped.txt"))

@@ -97,12 +97,13 @@ func Do[C any, T Target](tb testing.TB, app Tester[C], target T, cfg ...C) *http
 
 // Expect sends target through app and fails the test unless the response has
 // the given status. A mismatch reports the response body, which usually says
-// why. The response is returned for further assertions on its headers.
-func Expect[C any, T Target](tb testing.TB, app Tester[C], target T, status int) *http.Response {
+// why. The response is returned for further assertions on its headers. Pass cfg
+// as for [Do].
+func Expect[C any, T Target](tb testing.TB, app Tester[C], target T, status int, cfg ...C) *http.Response {
 	tb.Helper()
 
 	req := request(target)
-	resp := Do(tb, app, req)
+	resp := Do(tb, app, req, cfg...)
 	if resp.StatusCode != status {
 		tb.Fatalf("%s %s: status = %d, want %d; body: %q", req.Method, req.URL, resp.StatusCode, status, BodyBytes(tb, resp))
 	}
@@ -111,11 +112,11 @@ func Expect[C any, T Target](tb testing.TB, app Tester[C], target T, status int)
 
 // ExpectBody is [Expect] that also fails the test unless the response body is
 // exactly body. The body stays readable from the returned response.
-func ExpectBody[C any, T Target](tb testing.TB, app Tester[C], target T, status int, body string) *http.Response {
+func ExpectBody[C any, T Target](tb testing.TB, app Tester[C], target T, status int, body string, cfg ...C) *http.Response {
 	tb.Helper()
 
 	req := request(target)
-	resp := Expect(tb, app, req, status)
+	resp := Expect(tb, app, req, status, cfg...)
 	require.Equal(tb, body, Body(tb, resp), "%s %s: body", req.Method, req.URL)
 	return resp
 }
