@@ -1574,8 +1574,8 @@ func Test_Bind_URI_WildcardAliases(t *testing.T) {
 		require.Equal(t, "a/b", out.Path)
 		return nil
 	})
-	apptest.Do(t, app, "/files/docs/readme.md")
-	apptest.Do(t, app, "/plus/a/b")
+	apptest.Expect(t, app, "/files/docs/readme.md", StatusOK)
+	apptest.Expect(t, app, "/plus/a/b", StatusOK)
 }
 
 func Benchmark_Bind_URI(b *testing.B) {

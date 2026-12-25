@@ -85,3 +85,42 @@ func Test_URIBinding_Bind_WildcardAliases(t *testing.T) {
 	require.NoError(t, (&URIBinding{}).Bind([]string{"*1", "+1"}, lookup, &m))
 	require.Equal(t, map[string]string{"*1": "docs/readme.md", "+1": "a/b"}, m)
 }
+
+// conventions:ignore parallel: SetParserDecoder replaces the decoders every parse in the process uses
+func Test_URIBinding_Bind_WildcardAliases_StrictUnknownKeys(t *testing.T) {
+	SetParserDecoder(ParserConfig{IgnoreUnknownKeys: false})
+	defer SetParserDecoder(ParserConfig{IgnoreUnknownKeys: true, ZeroEmpty: true})
+	lookup := func(key string, _ ...string) string {
+		switch key {
+		case "*1", "*":
+			return "docs/readme.md"
+		case "+1", "+":
+			return "a/b"
+		}
+		return ""
+	}
+	// Only the name the destination actually uses may be submitted: the other
+	// spelling is an unknown key under strict decoding.
+	var canonical struct {
+		Path string `uri:"*1"`
+		Plus string `uri:"+1"`
+	}
+	require.NoError(t, (&URIBinding{}).Bind([]string{"*1", "+1"}, lookup, &canonical))
+	require.Equal(t, "docs/readme.md", canonical.Path)
+	require.Equal(t, "a/b", canonical.Plus)
+
+	var alias struct {
+		Path string `uri:"*"`
+		Plus string `uri:"+"`
+	}
+	require.NoError(t, (&URIBinding{}).Bind([]string{"*1", "+1"}, lookup, &alias))
+	require.Equal(t, "docs/readme.md", alias.Path)
+	require.Equal(t, "a/b", alias.Plus)
+
+	// A destination with neither name still gets the canonical name, so a
+	// genuinely unknown parameter keeps being rejected.
+	var neither struct {
+		Name string `uri:"name"`
+	}
+	require.ErrorContains(t, (&URIBinding{}).Bind([]string{"*1"}, lookup, &neither), "*1")
+}
