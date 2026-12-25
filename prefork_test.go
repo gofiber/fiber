@@ -5,23 +5,28 @@
 package fiber
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
+	"os/signal"
+	"runtime"
+	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
-	"github.com/valyala/fasthttp/prefork"
-)
+	"github.com/valyala/fasthttp"
 
-// preforkChildHelperEnv makes Test_Prefork_Child_GracefulContext_Helper run as the prefork child that
-// Test_Prefork_Child_GracefulContext_WatchedOnce starts. In an ordinary test run the helper does nothing.
-const preforkChildHelperEnv = "FIBER_TEST_PREFORK_CHILD_HELPER"
+	"github.com/gofiber/fiber/v3/internal/apptest"
+)
 
 // conventions:ignore parallel: calls t.Setenv and sets the package-level testPreforkMaster flag
 func Test_App_Prefork_Child_Process(t *testing.T) {
@@ -72,45 +77,59 @@ func Test_App_Prefork_Master_Process(t *testing.T) {
 	require.NoError(t, stopped.Shutdown())
 	stoppedCfg := listenConfigDefault()
 	stoppedCfg.PreforkRecoverThreshold = 1
-	stoppedCfg.PreforkRecoverInterval = 10 * time.Millisecond
-	stoppedCfg.PreforkShutdownGracePeriod = 100 * time.Millisecond
 	require.NoError(t, stopped.prefork(":0", nil, &stoppedCfg))
 	require.Zero(t, forks.Load(), "the master spawned children for an app that was shut down")
 	require.Zero(t, listens.Load(), "the master ran the OnListen hooks for an app that was shut down")
 	require.False(t, stopped.shutdownPending, "the master did not take the kept shutdown")
 
-	app := New()
-	// The master runs the OnListen hooks once it has spawned its children. A Shutdown there drains
-	// the run of the master, which never serves, so nothing is left for a later run of the process.
-	shutdownErr := errors.New("the master did not run the OnListen hooks")
-	app.Hooks().OnListen(func(ListenData) error {
-		shutdownErr = app.Shutdown()
-		return nil
-	})
+	// The master runs these hooks while it spawns its children and once it has. A Shutdown there waits
+	// until the children are gone, which must not depend on the goroutine that runs the hooks. Without
+	// the Shutdown, the master would replace the dummy children, which exit immediately, until
+	// PreforkRecoverThreshold is exceeded, and then return ErrOverRecovery.
+	for _, hook := range []func(app *App, shutdown func() error){
+		func(app *App, shutdown func() error) { app.Hooks().OnFork(func(int) error { return shutdown() }) },
+		func(app *App, shutdown func() error) {
+			app.Hooks().OnListen(func(ListenData) error { return shutdown() })
+		},
+	} {
+		app := New()
+		shutdownErr := errors.New("the master did not run the hook")
+		hook(app, func() error {
+			shutdownErr = app.Shutdown()
+			return nil
+		})
+		cfg := listenConfigDefault()
+		cfg.PreforkRecoverThreshold = 1
+		cfg.ShutdownDelay = time.Hour // only the children wait for it, not the Shutdown of the master
+		require.NoError(t, app.prefork(":0", nil, &cfg))
+		require.NoError(t, shutdownErr)
+		require.False(t, app.shutdownPending, "the master left a Shutdown for a later run")
+	}
 
-	// With dummy commands that exit immediately, fasthttp recovers children
-	// until RecoverThreshold is exceeded, then returns ErrOverRecovery.
-	// Use low threshold for fast test execution.
-	cfg := listenConfigDefault()
-	cfg.PreforkRecoverThreshold = 1
-	cfg.PreforkRecoverInterval = 10 * time.Millisecond
-	cfg.PreforkShutdownGracePeriod = 100 * time.Millisecond
-	cfg.ShutdownDelay = time.Hour // only the children wait for it, not the Shutdown of the master
-	err := app.prefork(":0", nil, &cfg)
-	require.ErrorIs(t, err, prefork.ErrOverRecovery)
-	require.NoError(t, shutdownErr)
-	require.False(t, app.shutdownPending, "the master left a Shutdown for a later run")
+	// A replacement always waits a moment, as a signal that stopped the child may be on its way to the master.
+	require.Equal(t, preforkSignalSpread, New().newPreforkMaster(&ListenConfig{}, nil).interval)
 
 	// With invalid command, should get a start error immediately
 	// (error happens during initial spawning, before recovery loop)
 	dummyChildCmd.Store("invalid")
 
-	cfg = listenConfigDefault()
+	cfg := listenConfigDefault()
 	cfg.PreforkRecoverThreshold = 1
-	err = app.prefork("127.0.0.1:", nil, &cfg)
-	require.Error(t, err)
+	require.Error(t, New().prefork("127.0.0.1:", nil, &cfg))
 
+	// The master also gives up if it cannot start a replacement.
 	dummyChildCmd.Store("go")
+	app := New()
+	app.Hooks().OnListen(func(ListenData) error {
+		dummyChildCmd.Store("invalid")
+		return nil
+	})
+	require.Error(t, app.prefork("127.0.0.1:", nil, &cfg))
+
+	// A shutdown that finds no child left is not late, even if its time is up.
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.NoError(t, app.newPreforkMaster(&cfg, nil).wait(ctx))
 }
 
 // conventions:ignore parallel: calls t.Setenv and swaps os.Stdout and os.Stderr
@@ -161,42 +180,254 @@ func Test_preforkServe_GracefulContext_DoneBeforeServe(t *testing.T) {
 	}
 }
 
-// A prefork child watches its GracefulContext once, in preforkServe, and prefork() watches only for the
-// master: a child that watched in both would run its shutdown hooks twice. The child path needs the
-// FASTHTTP_PREFORK_CHILD variable, which t.Setenv cannot set in a parallel test, so the child is a
-// subprocess of this test binary that reports how often its shutdown hooks ran.
-func Test_Prefork_Child_GracefulContext_WatchedOnce(t *testing.T) {
-	t.Parallel()
-	exe, err := os.Executable()
-	require.NoError(t, err)
-
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer cancel()
-
-	cmd := exec.CommandContext(ctx, exe, "-test.v=true", "-test.run=^Test_Prefork_Child_GracefulContext_Helper$")
-	cmd.Env = append(os.Environ(), "FASTHTTP_PREFORK_CHILD=1", preforkChildHelperEnv+"=1")
-
-	out, err := cmd.CombinedOutput()
-	output := string(out)
-	require.NoError(t, err, output)
-	require.Contains(t, output, "child result: err=<nil> pre=1 post=1", output)
+// preforkApp is an app that Test_Prefork_Shutdown runs with two children, each process of it a run of this test binary.
+type preforkApp struct {
+	// run is the end of main. The GracefulContext of cfg is done once the process has to stop: in the master when the
+	// test says so, and in a child when it gets SIGTERM.
+	run  func(app *App, cfg ListenConfig)
+	name string
+	// path is what a client requests from a child before the app stops, and answer what it gets.
+	path   string
+	answer string
+	cfg    ListenConfig
+	// clean and late are the numbers of processes that shut down in time and too late, and ended is the number of those
+	// whose main ends.
+	clean int
+	late  int
+	ended int
+	// needsSIGTERM is set for an app whose children end only on the signal, which Windows does not have.
+	needsSIGTERM bool
+	// signalsAll makes the signal reach the children too, as Ctrl+C and systemd do.
+	signalsAll bool
 }
 
-// Test_Prefork_Child_GracefulContext_Helper is the prefork child of the test above: it cancels its
-// context right before it serves, as the table of Test_preforkServe_GracefulContext_DoneBeforeServe does.
-func Test_Prefork_Child_GracefulContext_Helper(t *testing.T) {
-	t.Parallel()
-	if os.Getenv(preforkChildHelperEnv) != "1" {
-		return
+// main is the main function of the app, in every process. It writes what the test checks to stdout.
+func (a *preforkApp) main() {
+	who := "master "
+	if IsChild() {
+		who = "child "
+	}
+	say := func(what string) { fmt.Fprintln(os.Stdout, who+what) }
+
+	cfg := a.cfg
+	cfg.EnablePrefork, cfg.DisableStartupMessage = true, true
+	cfg.ListenerAddrFunc = func(addr net.Addr) { say("listens on " + addr.String()) }
+	var cancel context.CancelFunc
+	cfg.GracefulContext, cancel = context.WithCancel(context.Background())
+	signals := make(chan os.Signal, 2)
+	signal.Notify(signals, syscall.SIGTERM)
+	go func() {
+		<-signals
+		cancel()
+	}()
+
+	app := New()
+	app.Get("/", func(c Ctx) error {
+		say("answers")
+		<-app.ShutdownSignal()
+		time.Sleep(300 * time.Millisecond) // a master that does not wait is gone by then, and the child with it
+		return c.SendString("done")
+	})
+	app.Get("/stuck", func(Ctx) error {
+		say("answers")
+		select {}
+	})
+	app.Hooks().OnPreShutdown(func() error {
+		if !IsChild() {
+			time.Sleep(500 * time.Millisecond) // the children must not notice yet, nor be replaced if they exit
+		}
+		say("pre")
+		return nil
+	})
+	app.Hooks().OnPostShutdown(func(err error) error {
+		say(fmt.Sprintf("post: %v", err))
+		return nil
+	})
+	children := make(chan int, 10)
+	app.Hooks().OnFork(func(pid int) error {
+		say("forks")
+		children <- pid
+		return nil
+	})
+
+	if !IsChild() {
+		go func() {
+			_, _ = io.Copy(io.Discard, os.Stdin) //nolint:errcheck // it only waits until the test closes stdin
+			for range 2 {
+				if child, err := os.FindProcess(<-children); a.signalsAll && err == nil {
+					_ = child.Signal(syscall.SIGTERM) //nolint:errcheck // the output shows whether it arrived
+				}
+			}
+			cancel()
+		}()
 	}
 
-	f := newGracefulFixture(t)
-	f.cfg.EnablePrefork = true
-	// The child calls this right before it serves.
-	f.cfg.ListenerAddrFunc = func(net.Addr) { f.cancelAndAwait() }
+	a.run(app, cfg)
+	if len(signals) > 0 {
+		say("got a second signal")
+	}
+	say("ends")
+}
 
-	err := f.app.Listen("127.0.0.1:0", f.cfg)
-	t.Logf("child result: err=%v pre=%d post=%d", err, f.probe.pre.Load(), f.probe.post.Load())
+// preforkAppEnv makes Test_Prefork_Shutdown the main function of one of its apps.
+const preforkAppEnv = "FIBER_TEST_PREFORK_APP"
+
+// A shutdown of the master stops the children too, however it starts, and only then does it return. The children run in
+// processes of their own, so this uses a real one for the master as well.
+func Test_Prefork_Shutdown(t *testing.T) {
+	t.Parallel()
+	const addr = "127.0.0.1:0" // each child gets a port of its own
+	// onSignal returns the end of a main that waits for the signal and then calls shutdown.
+	onSignal := func(shutdown func(app *App)) func(app *App, cfg ListenConfig) {
+		return func(app *App, cfg ListenConfig) {
+			stop := cfg.GracefulContext.Done()
+			cfg.GracefulContext = nil
+			go app.Listen(addr, cfg) //nolint:errcheck // main ends in any case
+			<-stop
+			shutdown(app)
+		}
+	}
+	for _, tc := range []preforkApp{
+		{
+			name: "GracefulContext",
+			run:  func(app *App, cfg ListenConfig) { _ = app.Listen(addr, cfg) }, //nolint:errcheck // main ends in any case
+			path: "/", answer: "done", clean: 3, ended: 3,
+		},
+		{
+			// The timeout does not include the delay of the children. They end only if Fiber passes the signal on, and then
+			// not before main does.
+			name: "ShutdownWithTimeout",
+			run: onSignal(func(app *App) {
+				_ = app.ShutdownWithTimeout(4 * time.Second) //nolint:errcheck // a hook gets the error
+				time.Sleep(time.Second)
+			}),
+			cfg: ListenConfig{
+				ShutdownDelay: 2500 * time.Millisecond, ShutdownTimeout: time.Millisecond, PreforkShutdownGracePeriod: 500 * time.Millisecond,
+			},
+			path: "/", answer: "done", clean: 3, ended: 3, needsSIGTERM: true,
+		},
+		{
+			// The children are gone before the master stops. It must not replace them.
+			name: "signal to every process",
+			run:  onSignal(func(app *App) { _ = app.Shutdown() }), //nolint:errcheck // a hook gets the error
+			path: "/", answer: "done", clean: 3, ended: 3, needsSIGTERM: true, signalsAll: true,
+		},
+		{
+			// The master stops the children while they stop on their own. To the app, that is one shutdown and one signal.
+			name: "signal to every process, delay",
+			run: onSignal(func(app *App) {
+				_ = app.Shutdown()                  //nolint:errcheck // a hook gets the error
+				time.Sleep(1500 * time.Millisecond) // a second signal would come by then
+			}),
+			cfg:  ListenConfig{ShutdownDelay: time.Second, ShutdownTimeout: time.Millisecond},
+			path: "/", answer: "done", clean: 3, ended: 3, needsSIGTERM: true, signalsAll: true,
+		},
+		{
+			name: "zero timeout",
+			run: func(app *App, cfg ListenConfig) {
+				if !IsChild() {
+					context.AfterFunc(cfg.GracefulContext, func() { _ = app.ShutdownWithTimeout(0) }) //nolint:errcheck // a hook gets it
+				}
+				cfg.GracefulContext = nil
+				_ = app.Listen(addr, cfg) //nolint:errcheck // main ends in any case
+			},
+			cfg:  ListenConfig{ShutdownDelay: time.Hour},
+			path: "/stuck", answer: "cut off", clean: 1, late: 2, ended: 3,
+		},
+		{
+			name: "children that never shut down",
+			run: func(app *App, cfg ListenConfig) {
+				if IsChild() {
+					app.Hooks().OnPreShutdown(func() error { select {} })
+				}
+				_ = app.Listen(addr, cfg) //nolint:errcheck // main ends in any case
+			},
+			cfg:  ListenConfig{ShutdownTimeout: time.Millisecond, PreforkShutdownGracePeriod: time.Second},
+			path: "/", answer: "cut off", late: 1, ended: 1,
+		},
+		{
+			// The shutdown has no limit, so the master would wait for these children forever.
+			name: "children that do not react",
+			run: onSignal(func(app *App) {
+				if IsChild() {
+					select {}
+				}
+				_ = app.Shutdown() //nolint:errcheck // a hook gets the error
+			}),
+			cfg:  ListenConfig{PreforkShutdownGracePeriod: time.Second},
+			path: "/", answer: "done", clean: 3, ended: 1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if os.Getenv(preforkAppEnv) != "" {
+				tc.main()
+				return
+			}
+			if tc.needsSIGTERM && runtime.GOOS == windowsOS {
+				t.Skip("Windows has no SIGTERM")
+			}
+
+			exe, err := os.Executable()
+			require.NoError(t, err)
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, exe, "-test.run=^"+t.Name()+"$")
+			for _, arg := range os.Args {
+				if strings.HasPrefix(arg, "-test.gocoverdir=") {
+					cmd.Args = append(cmd.Args, arg) // the coverage of the app counts too
+				}
+			}
+			cmd.Env = append(os.Environ(), preforkAppEnv+"=1", "GOMAXPROCS=2", "GORACE=atexit_sleep_ms=0")
+			cmd.Stderr = os.Stderr
+			stdin, err := cmd.StdinPipe()
+			require.NoError(t, err)
+			stdout, err := cmd.StdoutPipe()
+			require.NoError(t, err)
+			require.NoError(t, cmd.Start())
+
+			var output strings.Builder
+			lines := bufio.NewScanner(stdout)
+			// next returns the rest of the next line that begins with prefix, or fails the test if there is none.
+			next := func(prefix string) string {
+				for lines.Scan() {
+					fmt.Fprintln(&output, lines.Text())
+					if rest, ok := strings.CutPrefix(lines.Text(), prefix); ok {
+						return rest
+					}
+				}
+				require.FailNow(t, "the app ended early", output.String())
+				return ""
+			}
+			child := next("child listens on ")
+			next("child listens on ")
+			answer := make(chan string, 1)
+			go func() {
+				_, body, err := fasthttp.GetTimeout(nil, "http://"+child+tc.path, 20*time.Second)
+				if err != nil {
+					body = []byte("cut off")
+				}
+				answer <- string(body)
+			}()
+			next("child answers")
+
+			require.NoError(t, stdin.Close())
+			for lines.Scan() { // until every process is gone
+				fmt.Fprintln(&output, lines.Text())
+			}
+			require.NoError(t, cmd.Wait(), output.String())
+
+			require.Equal(t, tc.answer, apptest.Recv(t, answer, listenWait), output.String())
+			require.Equal(t, 3, strings.Count(output.String(), " pre\n"), output.String())
+			require.Equal(t, tc.clean, strings.Count(output.String(), " post: <nil>\n"), output.String())
+			require.Equal(t, tc.late, strings.Count(output.String(), " post: context deadline exceeded\n"), output.String())
+			require.Equal(t, tc.ended, strings.Count(output.String(), " ends\n"), output.String())
+			require.Equal(t, 2, strings.Count(output.String(), " forks\n"), "the master replaced a child")
+			require.NotContains(t, output.String(), "second signal")
+			masterFirst := strings.Index(output.String(), "master pre") < strings.Index(output.String(), "child pre")
+			require.NotEqual(t, tc.signalsAll, masterFirst, "the children stop after the hooks of the master, or on their own")
+		})
+	}
 }
 
 func setupIsChild(t *testing.T) {

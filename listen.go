@@ -59,10 +59,10 @@ type ListenConfig struct {
 	// already done when Listen or Listener is called, shuts it down the same way:
 	// Listen and Listener return once the shutdown has finished.
 	//
-	// With EnablePrefork the context stops only the process it is canceled in;
-	// deliver the signal to every process so each child drains its own connections.
-	// The master only runs its shutdown hooks and keeps supervising its children, so
-	// Listen returns in a child but not in the master.
+	// With EnablePrefork, the context of the master stops the children too, and Listen
+	// returns in the master once they are gone. ShutdownTimeout applies to all of them
+	// together. The context of a child stops only that child, which the master then
+	// replaces.
 	//
 	// Default: nil
 	GracefulContext context.Context `json:"graceful_context"` //nolint:containedctx // It's needed to set context inside Listen.
@@ -146,23 +146,26 @@ type ListenConfig struct {
 	//
 	// Shutdown, ShutdownWithTimeout and the shutdown of a GracefulContext all wait for it. The
 	// context of ShutdownWithContext covers it too. There is no delay if the server is not serving
-	// yet when the shutdown begins. With EnablePrefork, each child waits and the master does not.
+	// yet when the shutdown begins. With EnablePrefork, each child waits for its own delay.
 	//
 	// Default: 0 (no delay)
 	ShutdownDelay time.Duration `json:"shutdown_delay"`
 
 	// PreforkRecoverInterval delays the respawn of a crashed child process by this
-	// duration. This only applies when EnablePrefork is true.
+	// duration, and by at least 100 milliseconds: if a signal has stopped the child,
+	// it may be about to stop the master too. This only applies when EnablePrefork is
+	// true.
 	//
-	// Default: 0 (respawn immediately)
+	// Default: 0 (respawn after 100 milliseconds)
 	PreforkRecoverInterval time.Duration `json:"prefork_recover_interval"`
 
-	// PreforkShutdownGracePeriod is how long the prefork master waits for child
-	// processes to exit after SIGTERM before sending SIGKILL during shutdown.
-	// On Windows children are always killed immediately. This only applies when
+	// PreforkShutdownGracePeriod is how long the child processes have to exit once
+	// the shutdown of the prefork master has reached its time limit. The master kills
+	// the ones that take longer. A child whose app does not react to the shutdown has
+	// as long after it, and then exits on its own. This only applies when
 	// EnablePrefork is true.
 	//
-	// Default: 5 * time.Second plus ShutdownDelay
+	// Default: 5 * time.Second
 	PreforkShutdownGracePeriod time.Duration `json:"prefork_shutdown_grace_period"`
 
 	// FileMode to set for Unix Domain Socket (ListenerNetwork must be "unix")
@@ -229,10 +232,6 @@ func listenConfigDefault(config ...ListenConfig) ListenConfig {
 
 	if cfg.ShutdownTimeout == 0 {
 		cfg.ShutdownTimeout = 10 * time.Second
-	}
-
-	if cfg.PreforkShutdownGracePeriod == 0 {
-		cfg.PreforkShutdownGracePeriod = 5*time.Second + max(cfg.ShutdownDelay, 0)
 	}
 
 	return cfg
@@ -783,6 +782,8 @@ type gracefulRun struct {
 	done chan struct{}
 	// listener is set once the run serves it, which the prefork master never does.
 	listener atomic.Pointer[gracefulListener]
+	// master is set in the run of a prefork master. A shutdown of the app stops its children.
+	master *preforkMaster
 	// draining is set once a shutdown begins to stop the server from accepting: after the
 	// OnPreShutdown hooks and the ShutdownDelay, right before fasthttp is told to close its
 	// listeners. A run that takes the shutdown an earlier one left for it starts with it set.
@@ -818,11 +819,23 @@ const keptShutdownWarning = "[Shutdown] A Shutdown called while no Listen or Lis
 // run takes a kept shutdown, which it logs. The holder defers stopAndWait and hands its listener to
 // Serve only through App.serve.
 func (app *App) startRun(cfg *ListenConfig) *gracefulRun {
-	g := &gracefulRun{app: app, delay: cfg.ShutdownDelay}
+	g := &gracefulRun{app: app}
+	g.start(cfg)
+
+	return g
+}
+
+func (g *gracefulRun) start(cfg *ListenConfig) {
+	app := g.app
+	g.delay = cfg.ShutdownDelay
 
 	app.mutex.Lock()
 	if app.runs == nil {
 		app.runs = make(map[*gracefulRun]struct{})
+	}
+	// The shutdowns of a prefork child share their hooks until the app serves again.
+	if len(app.runs) == 0 && app.shuttingDown.Load() == 0 {
+		app.childHooks = nil
 	}
 	app.runs[g] = struct{}{}
 	// A shutdown that found no run left itself for the next one: this run.
@@ -849,21 +862,22 @@ func (app *App) startRun(cfg *ListenConfig) *gracefulRun {
 			g.shutdown(timeout)
 		})
 	}
-
-	return g
 }
 
 // stopAndWait stops watching the context, waits out a shutdown the watch has begun and ends the
 // run. Serve returns once the listener closes, but the holder must not hand control back while
-// that shutdown is still draining.
-func (g *gracefulRun) stopAndWait() {
-	if g.stop != nil && !g.stop() {
+// that shutdown is still draining. It reports whether the watch had begun one.
+func (g *gracefulRun) stopAndWait() bool {
+	begun := g.stop != nil && !g.stop()
+	if begun {
 		<-g.done
 	}
 
 	g.app.mutex.Lock()
 	delete(g.app.runs, g)
 	g.app.mutex.Unlock()
+
+	return begun
 }
 
 // wrap returns what to hand to Serve in place of ln.
@@ -913,12 +927,17 @@ func (app *App) closeDraining() {
 }
 
 // shutdown is the shutdown the context asks for. It waits up to timeout for the connections to
-// drain, or without a limit when timeout is not positive. The ShutdownDelay does not count.
+// drain, or without a limit when timeout is not positive. The ShutdownDelay does not count. If the
+// master of a prefork child asks for it, only the master limits it.
 func (g *gracefulRun) shutdown(timeout time.Duration) {
 	// The OnPostShutdown hooks are fired by the shutdown with the real error, so we must not
 	// fire them again here or they would run twice. That error is already delivered to those
 	// hooks, so it is intentionally ignored here.
-	_ = g.app.runShutdown(context.Background(), timeout) //nolint:errcheck // error is delivered to OnPostShutdown hooks
+	stop, giveUp := preforkPipe()
+	if stop.Err() != nil {
+		timeout = 0
+	}
+	_ = g.app.runShutdown(giveUp, timeout, false) //nolint:errcheck // error is delivered to OnPostShutdown hooks
 }
 
 // gracefulListener ends Serve once a shutdown of the app is draining, that is, has begun to stop

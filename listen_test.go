@@ -1513,19 +1513,6 @@ func Test_ListenConfigDefault_ShutdownTimeout(t *testing.T) {
 	}
 }
 
-// The master kills a child that takes too long to stop. A child waits for the ShutdownDelay first, so by default it gets
-// that much more time.
-func Test_ListenConfigDefault_PreforkShutdownGracePeriod(t *testing.T) {
-	t.Parallel()
-	period := func(delay, set time.Duration) time.Duration {
-		cfg := listenConfigDefault(ListenConfig{ShutdownDelay: delay, PreforkShutdownGracePeriod: set})
-		return cfg.PreforkShutdownGracePeriod
-	}
-	require.Equal(t, 12*time.Second, period(7*time.Second, 0))
-	require.Equal(t, 5*time.Second, period(-time.Second, 0))
-	require.Equal(t, time.Second, period(7*time.Second, time.Second))
-}
-
 func Test_GracefulShutdown_NegativeTimeoutWaitsIndefinitely(t *testing.T) {
 	t.Parallel()
 	inHandler := make(chan struct{}, 1)

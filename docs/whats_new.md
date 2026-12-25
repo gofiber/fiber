@@ -368,6 +368,8 @@ app.Listen(":3000", fiber.ListenConfig{
 })
 ```
 
+- A shutdown of the prefork master now stops its children too, and lets them finish their requests. Kubernetes and `docker stop` signal only the master, which used to keep its children running until the app was killed. `Shutdown` and `Listen` return in the master once the children are gone, and `Listen` returns `nil`. The time limit of the shutdown applies to the children, and `PreforkShutdownGracePeriod` starts when it is reached. See [Prefork](./api/fiber.md#prefork).
+
 - Expanded `ListenData` with versioning, handler, process, and PID metadata, plus dedicated startup message hooks for customization. Check out the [Hooks](./api/hooks#startup-message-customization) documentation for further details.
 
 ```go title="Customize the startup message"

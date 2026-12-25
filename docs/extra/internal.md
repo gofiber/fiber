@@ -287,7 +287,7 @@ flowchart LR
 
 - Master Process: The main process determines the number of available CPU cores and spawns that many child processes.
 - Child Processes: Each child sets GOMAXPROCS(1) to run on a single CPU core and listens on the shared port.
-- watchMaster(): Each child process runs a watchdog routine to monitor the master process; if the master exits (or its parent process ID becomes 1 on Unix-like systems), the child terminates gracefully.
+- watchMaster(): Each child process runs a watchdog routine to monitor the master process; if the master is gone, the child exits at once.
 
 ### Detailed Preforking Workflow
 
@@ -300,6 +300,7 @@ Fiber's prefork mode uses OS-level mechanisms to let multiple processes listen o
    - Windows: Fiber uses a `SO_REUSEADDR` fallback path; behavior is platform-dependent and should not be treated as equivalent to Linux `SO_REUSEPORT`.
 4. Parent Monitoring: Each child runs a watchdog function (watchMaster()) to monitor the master process; if the master terminates, children exit.
 5. Request Handling: Each child independently handles incoming HTTP requests.
+6. Shutdown: The master holds a pipe to each child and tells it through the pipe to shut down, so that a child can finish its requests even if only the master got a signal. See [Prefork](../api/fiber.md#prefork).
 
 ```mermaid
 flowchart TD

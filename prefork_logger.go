@@ -7,7 +7,7 @@ import (
 // PreforkLogger defines a logger for the prefork process manager.
 // Compatible with fasthttp/prefork.Logger.
 type PreforkLogger interface {
-	// Printf must have the same semantics as log.Printf.
+	// Printf must have the same semantics as log.Printf, and like it be safe for concurrent use.
 	Printf(format string, args ...any)
 }
 
