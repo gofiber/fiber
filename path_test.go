@@ -1452,7 +1452,8 @@ func Test_UnescapeSafePath_NoForgedEscape(t *testing.T) {
 func Test_UnescapeSafePath_OneCopy(t *testing.T) { //nolint:paralleltest // AllocsPerRun cannot run in a parallel test
 	path := []byte("/" + strings.Repeat("%zz%%370", 4000))
 	buf := make([]byte, len(path))
-	allocs := testing.AllocsPerRun(10, func() {
+	// The fewest of single runs, not an average: the count includes what goroutines left by earlier tests allocate.
+	allocs := apptest.FewestAllocs(10, 1, func() {
 		copy(buf, path)
 		_ = unescapeSafePath(buf)
 	})
