@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"iter"
+	"maps"
 	"math"
+	"math/big"
 	"mime/multipart"
 	"reflect"
 	"regexp"
@@ -46,6 +48,9 @@ var (
 	jsonUnmarshalerType = reflect.TypeFor[json.Unmarshaler]()
 	textUnmarshalerType = reflect.TypeFor[encoding.TextUnmarshaler]()
 	textMarshalerType   = reflect.TypeFor[encoding.TextMarshaler]()
+	binaryMarshalerType = reflect.TypeFor[encoding.BinaryMarshaler]()
+	cborMarshalerType   = reflect.TypeFor[interface{ MarshalCBOR() ([]byte, error) }]()
+	bigIntType          = reflect.TypeFor[big.Int]()
 )
 
 // openapiDirectiveRe finds each directive's start; a value runs to the next one.
@@ -144,6 +149,13 @@ func typeSchema(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRegist
 		return reg.customSchemaNotStrict(t, visited)
 	}
 
+	inCBOR := reg.tagKey() == tagCBOR
+	if inCBOR {
+		if schema := cborSchema(t); schema != nil {
+			return schema
+		}
+	}
+
 	if t == timeType {
 		return map[string]any{schemaKeyType: schemaTypeString, schemaKeyFormat: formatDateTime}
 	}
@@ -157,6 +169,7 @@ func typeSchema(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRegist
 	}
 
 	switch {
+	case inCBOR: // the kind decides, as the encoder calls no MarshalJSON or MarshalText
 	case reg.bindersDecode():
 		// The binders look only for an UnmarshalText.
 		if readsText(t) {
@@ -219,6 +232,24 @@ func typeSchema(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRegist
 		return reg.strictSchema(t, structSchema(t, visited, reg))
 	case reflect.Interface:
 		return map[string]any{}
+	default:
+		return nil
+	}
+}
+
+// cborSchema is the schema of a type that github.com/fxamacker/cbor, with its default options, writes by a rule of its
+// own, or nil for one it writes by its kind, as encoding/json does. A byte string has the schema of a []byte.
+func cborSchema(t reflect.Type) map[string]any {
+	switch {
+	case t == timeType, t == bigIntType: // a time is written as Unix time
+		return map[string]any{schemaKeyType: schemaTypeInteger}
+	case reflect.PointerTo(t).Implements(cborMarshalerType):
+		return map[string]any{}
+	case reflect.PointerTo(t).Implements(binaryMarshalerType),
+		(t.Kind() == reflect.Slice || t.Kind() == reflect.Array) && t.Elem().Kind() == reflect.Uint8:
+		return map[string]any{schemaKeyType: schemaTypeString, schemaKeyFormat: formatByte}
+	case t.Kind() == reflect.String: // a json.Number too
+		return map[string]any{schemaKeyType: schemaTypeString}
 	default:
 		return nil
 	}
@@ -302,8 +333,18 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 		if decoded {
 			applyBinderDefault(field, tagKey, fieldSchema)
 		}
+		form := maps.Clone(fieldSchema)
 		nullable := applyOpenAPITag(field, fieldSchema)
-		applyValidateTag(field, fieldSchema)
+		if tagKey == tagCBOR && reg.cborDiffers(field.Type, map[reflect.Type]bool{}) {
+			// The tag gives these for the JSON form of the value.
+			for _, key := range [...]string{schemaKeyFormat, schemaKeyExample, schemaKeyEnum, keyDefault, schemaKeyPattern} {
+				delete(fieldSchema, key)
+				if value, ok := form[key]; ok {
+					fieldSchema[key] = value
+				}
+			}
+		}
+		applyValidateTag(field, fieldSchema, tagKey)
 		applyXMLTag(fieldSchema, tagInfo, reg)
 		fieldExample, hasExample := propertyExample(fieldSchema, reg)
 		// A nil pointer is written as null; an uploaded file part is never null, and no parameter carries a null.
@@ -397,7 +438,7 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 					continue
 				}
 
-				if reg != nil && reg.request && ((reg.typedBody != nil && !isBodyField(&field)) || (!taggedForBody(&field, reg.tagKey()) && taggedForAnotherLocation(&field, reg.tagKey()))) {
+				if reg.outsideBody(&field) {
 					continue // a parameter or json:"-" hidden field, not a part of the body
 				}
 
@@ -720,7 +761,7 @@ func applyOpenAPITag(field *reflect.StructField, schema map[string]any) bool {
 		switch key {
 		case "description":
 			schema["description"] = val
-		case "example":
+		case schemaKeyExample:
 			schema["example"] = inferExampleValue(val, schema)
 		case "format":
 			schema["format"] = val
@@ -796,7 +837,7 @@ func validateRules(tag string) iter.Seq2[string, string] {
 // applyValidateTag translates validate rules into schema constraints, except "required" (validateRequires).
 // It follows the validator: rules after "dive" go to the elements, "keys"…"endkeys" is skipped, and
 // after "omitempty" the rules an empty value would break are skipped.
-func applyValidateTag(field *reflect.StructField, schema map[string]any) {
+func applyValidateTag(field *reflect.StructField, schema map[string]any, tagKey string) {
 	tag := field.Tag.Get("validate")
 	if tag == "" {
 		return
@@ -822,7 +863,7 @@ func applyValidateTag(field *reflect.StructField, schema map[string]any) {
 			rules = rules.dive()
 			continue
 		}
-		if rules.schema != nil {
+		if rules.schema != nil && (tagKey != tagCBOR || !rules.marshalsBinary()) {
 			rules.apply(key, value)
 		}
 	}
@@ -842,6 +883,8 @@ type validateTarget struct {
 func newValidateTarget(schema map[string]any, typ reflect.Type) validateTarget {
 	// The binders read a byte slice as a list of numbers, whose items the validator counts.
 	bytes := isByteSlice(typ) && schema[schemaKeyType] != schemaTypeArray
+	// JSON writes a byte array as a list, and CBOR as a byte string.
+	bytes = bytes || (derefType(typ).Kind() == reflect.Array && schema[schemaKeyFormat] == formatByte)
 	return validateTarget{
 		schema:  schema,
 		typ:     typ,
@@ -874,6 +917,12 @@ func (t validateTarget) dive() validateTarget {
 		}
 	}
 	return validateTarget{schema: element}
+}
+
+// marshalsBinary reports whether the target is the bytes a MarshalBinary returns. The rules check the Go value, which
+// says nothing about them.
+func (t *validateTarget) marshalsBinary() bool {
+	return t.typ != nil && t.schema[schemaKeyFormat] == formatByte && implementsMarshaler(derefType(t.typ), binaryMarshalerType)
 }
 
 func (t *validateTarget) apply(key, value string) {
