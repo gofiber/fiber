@@ -321,6 +321,11 @@ func remapRouteParameters(extras []RouteParameter, aliases map[string]string, pa
 		copyExtra := extras[i]
 		if copyExtra.In.Normalize() == ParamInPath {
 			declared := copyExtra.Name
+			if copyExtra.fromModel && (declared == "*" || declared == "+") {
+				// The binder reads the first wildcard/plus parameter under the
+				// bare alias too; the route only knows it as *1/+1.
+				declared += "1"
+			}
 			if mapped, ok := aliases[declared]; ok {
 				copyExtra.Name = mapped
 			}
