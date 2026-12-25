@@ -48,7 +48,7 @@ After your app is initialized, register the middleware on the endpoints you want
 app.Get(healthcheck.LivenessEndpoint, healthcheck.New())
 app.Get(healthcheck.ReadinessEndpoint, healthcheck.New(healthcheck.Config{
     Probe: func(c fiber.Ctx) bool {
-        return serviceA.Ready() && serviceB.Ready()
+        return !c.App().IsShuttingDown() && serviceA.Ready() && serviceB.Ready()
     },
 }))
 app.Get(healthcheck.StartupEndpoint, healthcheck.New())
@@ -56,6 +56,8 @@ app.Get(healthcheck.StartupEndpoint, healthcheck.New())
 // Register a custom endpoint
 app.Get("/healthz", healthcheck.New())
 ```
+
+This readiness probe fails as soon as the app begins to shut down, which tells a load balancer to stop sending requests. Set `ShutdownDelay` to give it time to notice; see [Shutdown behind a load balancer](../api/fiber.md#shutdown-behind-a-load-balancer). Leave `IsShuttingDown` out of the liveness probe. If that one fails, an orchestrator may kill the app before its requests have finished.
 
 The middleware responds to GET and HEAD, where HEAD returns the same status code without a body. Use `app.All` to expose a probe on every method; other methods fall through to the next handler:
 

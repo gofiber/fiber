@@ -132,6 +132,35 @@ func Test_Buffer_MaxIntLimit(t *testing.T) {
 	require.Equal(t, "hello", string(req.Body()))
 }
 
+type countingCloser struct {
+	io.Reader
+	closed int
+}
+
+func (c *countingCloser) Close() error { c.closed++; return nil }
+
+// Test_ReadStream checks that the first stream which was read to its end counts.
+func Test_ReadStream(t *testing.T) {
+	t.Parallel()
+	var req fasthttp.Request
+	read := func(stream io.Reader, limit int) error {
+		req.SetBodyStream(stream, -1)
+		return Buffer(&req, limit)
+	}
+	// fasthttp closes a user value that is an io.Closer. Buffer has closed the stream by then, so it does not count.
+	closer, stream := &countingCloser{Reader: strings.NewReader("data")}, strings.NewReader("data")
+	require.NoError(t, read(closer, limit))
+	require.ErrorIs(t, read(stream, 1), fasthttp.ErrBodyTooLarge)
+	require.Nil(t, ReadStream(&req))
+	require.NoError(t, read(stream, limit))
+	require.NoError(t, read(strings.NewReader("other data"), limit))
+	require.Same(t, stream, ReadStream(&req))
+
+	req.Reset()
+	require.Nil(t, ReadStream(&req))
+	require.Equal(t, 1, closer.closed)
+}
+
 func Test_MultipartForm_FailureIsFinal(t *testing.T) {
 	t.Parallel()
 	// The multipart and gzip readers take 4096 bytes at a time: a failed parse of a longer body stops inside it.

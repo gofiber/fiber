@@ -10,12 +10,14 @@ import (
 	"fmt"
 	"io"
 	"math/bits"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 
+	"github.com/gofiber/fiber/v3/internal/bodystream"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/finish"
 	"github.com/gofiber/fiber/v3/internal/urlnorm"
@@ -1033,7 +1035,13 @@ func (app *App) defaultRequestHandler(rctx *fasthttp.RequestCtx) {
 		app.customRequestHandler(rctx)
 		return
 	}
-	defer app.releaseDefaultCtx(ctx)
+	upload, size := uploadOf(&rctx.Request)
+	defer func() {
+		if app.IsShuttingDown() {
+			closeConnection(rctx, upload, size)
+		}
+		app.releaseDefaultCtx(ctx)
+	}()
 
 	// Check if the HTTP method is valid
 	if ctx.methodInt == -1 {
@@ -1085,7 +1093,13 @@ func (app *App) defaultRequestHandler(rctx *fasthttp.RequestCtx) {
 
 func (app *App) customRequestHandler(rctx *fasthttp.RequestCtx) {
 	ctx := app.AcquireCtx(rctx)
-	defer app.ReleaseCtx(ctx)
+	upload, size := uploadOf(&rctx.Request)
+	defer func() {
+		if app.IsShuttingDown() {
+			closeConnection(rctx, upload, size)
+		}
+		app.ReleaseCtx(ctx)
+	}()
 
 	// Check if the HTTP method is valid
 	if ctx.getMethodInt() == -1 {
@@ -1133,6 +1147,56 @@ func (app *App) customRequestHandler(rctx *fasthttp.RequestCtx) {
 	if !ctx.IsAbandoned() && finish.Needed(rctx.Response.StatusCode()) {
 		finish.Response(rctx)
 	}
+}
+
+// closeConnection makes the response the last one on its connection, and tells the client so with "Connection: close"
+// (RFC 9112 Section 9.6). Both request handlers call it on every way out while the app shuts down. Otherwise the client
+// could send its next request just as the connection closes. With the field, it opens a new connection, which a load
+// balancer sends to another instance. upload and size come from uploadOf.
+func closeConnection(rctx *fasthttp.RequestCtx, upload io.Reader, size int) {
+	if resp := rctx.LastTimeoutErrorResponse(); resp != nil {
+		// fasthttp sends this response. The handler that timed out may still be writing to rctx.Response.
+		resp.SetConnectionClose()
+	} else if !rctx.Hijacked() && !uploadLeft(rctx, upload, size) {
+		// Two kinds of connection have to stay open. fasthttp hands over a hijacked one, such as a WebSocket, only
+		// if its response does not close it. If the handler left an upload unread, fasthttp drops the rest only on a
+		// connection that stays open. Closing it with unread data resets it, and the client can lose the response.
+		rctx.Response.SetConnectionClose()
+	}
+}
+
+// uploadOf returns the body stream of a request and the declared length of the body, which is negative if the body is
+// chunked. The length is 0 without a stream. A handler can change both, so they are looked up before the handlers run.
+//
+// It runs for every request, so it is kept small enough for the compiler to inline it.
+func uploadOf(req *fasthttp.Request) (upload io.Reader, size int) { //nolint:nonamedreturns // gocritic's unnamedResult asks for names
+	if req.IsBodyStream() {
+		return req.BodyStream(), req.Header.ContentLength()
+	}
+	return nil, 0
+}
+
+// uploadLeft reports whether some of the request's body may still have to be received. upload and size come from
+// uploadOf.
+func uploadLeft(rctx *fasthttp.RequestCtx, upload io.Reader, size int) bool {
+	if size == 0 {
+		return false
+	}
+	// upload can be asked with an empty read, which returns io.EOF once nothing is left. There are three exceptions.
+	// The read of a chunked body can wait for the client, and so can that of a stream which fasthttp's server did not
+	// set up (ConnRequestNum is 0). A response stream may be reading upload on another goroutine.
+	if size > 0 && rctx.ConnRequestNum() != 0 && !rctx.Response.IsBodyStream() {
+		_, err := upload.Read(nil)
+		return !errors.Is(err, io.EOF)
+	}
+	// In those cases, nothing is left if c.Body() has read upload to its end. The body on the request does not tell,
+	// because a handler can replace it.
+	read := bodystream.ReadStream(&rctx.Request)
+	if t, ok := read.(*trailerDropReader); ok {
+		read = t.r // the handlers get a chunked body in this reader
+	}
+	// Comparing two streams panics if their type is not comparable. Those of fasthttp's server are pointers.
+	return reflect.TypeOf(upload).Kind() != reflect.Pointer || read != upload
 }
 
 // dropTrailers drops the trailer section a request carries into the handlers, since fasthttp files a later Set or
