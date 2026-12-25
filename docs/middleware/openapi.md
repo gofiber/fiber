@@ -358,7 +358,8 @@ The model provides:
   `_cbor` or `_msgpack`; one a parameter refers to gets `_query`, `_header`,
   `_cookie` or `_uri`. A CBOR body shares the JSON component unless the struct
   reaches a `cbor` tag or a type that CBOR writes differently; see
-  [CBOR bodies](#cbor-bodies).
+  [CBOR bodies](#cbor-bodies). For the types of a MessagePack body, see
+  [MessagePack bodies](#messagepack-bodies).
 - Nullability: pointer fields are nullable, spelled for the document's
   version, and so are the pointer elements of a list or map, such as the items
   of a `[]*string`. Slice and map fields are not, though a nil one marshals as
@@ -1920,6 +1921,28 @@ The middleware does not see the options of your encoder. If it is set up
 differently, for example to write times as text, give the type a
 [schema of its own](#types-that-describe-themselves), which applies to every
 format.
+
+#### MessagePack bodies
+
+A MessagePack body is described as `github.com/shamaton/msgpack/v3` writes it. It
+calls no method of a type and ignores `json` tags, so these types differ from the
+table of supported types:
+
+| Go type | OpenAPI type |
+|:--------|:-------------|
+| implements `json.Marshaler`, `encoding.TextMarshaler` or `encoding.BinaryMarshaler` | the schema of its kind |
+| a slice or array of `byte`, such as `[16]byte`, `net.IP` or `json.RawMessage` | `string` (format: `byte`), a MessagePack binary |
+| a slice or array of another type whose kind is `uint8` | `array` of `integer` |
+| `json.Number` | `string` |
+| `time.Time` | `{}`: it is written as the timestamp extension, which no OpenAPI type stands for |
+
+The `openapi` tag of a field that differs is read as for CBOR. The fields of a
+struct with only unexported ones, such as `netip.Addr` or `big.Int`, are not
+written, so it is an `object` without properties.
+
+`github.com/vmihailenco/msgpack/v5` calls `MarshalBinary` and `MarshalText`. If
+you use it, or register an extension with `AddExtCoder`, give the types it writes
+differently a [schema of their own](#types-that-describe-themselves).
 
 #### Parameters and forms
 

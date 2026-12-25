@@ -464,22 +464,22 @@ func (reg *schemaRegistry) needsCBOR(schema any) bool {
 		return false // encoding the document reports the cycle
 	}
 	seen := map[reflect.Type]bool{}
-	return slices.ContainsFunc(appendSchemaModels(nil, schema), func(t reflect.Type) bool { return reg.cborDiffers(t, seen) })
+	return slices.ContainsFunc(appendSchemaModels(nil, schema), func(t reflect.Type) bool { return reg.differsFromJSON(t, tagCBOR, seen) })
 }
 
-// cborDiffers reports whether CBOR writes t in another way than JSON: it has a field with a cbor tag, or a type or a
-// json:",string" that only one of the two has a rule for, at any depth.
-func (reg *schemaRegistry) cborDiffers(t reflect.Type, seen map[reflect.Type]bool) bool {
+// differsFromJSON reports whether the binary format of tag writes t in another way than JSON: it has a field with that
+// tag, or a type or a json:",string" that only one of the two has a rule for, at any depth.
+func (reg *schemaRegistry) differsFromJSON(t reflect.Type, tag string, seen map[reflect.Type]bool) bool {
 	t = derefType(t)
 	if seen[t] {
 		return false
 	}
 	seen[t] = true
-	differs := func(t reflect.Type) bool { return reg.cborDiffers(t, seen) }
+	differs := func(t reflect.Type) bool { return reg.differsFromJSON(t, tag, seen) }
 	if hasCustomSchema(t, reg) {
 		return slices.ContainsFunc(customSchemaModels(t, reg), differs)
 	}
-	if schema := cborSchema(t); schema != nil {
+	if schema := binarySchema(t, tag); schema != nil {
 		return !reflect.DeepEqual(schema, typeSchema(t, nil, nil))
 	}
 	if marshalsItself(t) {
@@ -491,15 +491,15 @@ func (reg *schemaRegistry) cborDiffers(t reflect.Type, seen map[reflect.Type]boo
 	case reflect.Struct:
 		for i := range t.NumField() {
 			field := t.Field(i)
-			if field.Tag.Get(tagCBOR) != "" {
+			if field.Tag.Get(tag) != "" {
 				return true
 			}
-			info, elem := parseJSONTag(&field, tagJSON), derefType(field.Type)
-			if info.skip || hiddenField(&field) || reg.outsideBody(&field) ||
+			elem := derefType(field.Type)
+			if parseJSONTag(&field, tag).skip || hiddenField(&field) || reg.outsideBody(&field) ||
 				(!field.IsExported() && (!field.Anonymous || elem.Kind() != reflect.Struct)) {
 				continue // in neither schema
 			}
-			quoted := info.asString && elem.Kind() >= reflect.Bool && elem.Kind() <= reflect.Float64
+			quoted := parseJSONTag(&field, tagJSON).asString && elem.Kind() >= reflect.Bool && elem.Kind() <= reflect.Float64
 			if quoted || differs(field.Type) {
 				return true
 			}
