@@ -427,10 +427,7 @@ func (d *domainRouter) mount(prefix string, subApp *App) Router {
 	}
 
 	// Normalize the mount path
-	mountPath = utils.TrimRight(mountPath, '/')
-	if mountPath == "" {
-		mountPath = "/"
-	}
+	mountPath = mountPrefix(mountPath)
 
 	// Create a wrapper app so that the original sub-app is not mutated.
 	// This allows the same sub-app to be reused (e.g., mounted on multiple
