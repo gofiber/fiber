@@ -42,12 +42,15 @@ type ParserType struct {
 // decoderPoolSet
 var tags = [...]string{bindingHeader, bindingRespHeader, bindingCookie, bindingQuery, bindingForm, bindingURI}
 
-// decoderPoolSet holds the decoder pool of each tag, at the tag's index in
-// tags. A set is never written once published: SetParserDecoder publishes a
-// new one, so a bind finds its pool with one atomic load instead of the
-// read lock every bind used to take, whose shared reader count every core
-// contended on.
-type decoderPoolSet [len(tags)]*sync.Pool
+// decoderPoolSet holds the decoder pool and field cache of each tag, at the
+// tag's index in tags. A set is never written once published: SetParserDecoder
+// publishes a new one (resetting field caches when custom converters change),
+// so a bind finds its pool or cache with one atomic load instead of the read
+// lock every bind used to take.
+type decoderPoolSet struct {
+	pools       [len(tags)]*sync.Pool
+	fieldCaches [len(tags)]fieldCache
+}
 
 var (
 	// decoderPools is the published decoderPoolSet
@@ -77,7 +80,7 @@ func tagIndex(tag string) int {
 
 func getDecoderPool(tag string) *sync.Pool {
 	if i := tagIndex(tag); i >= 0 {
-		return decoderPools.Load()[i]
+		return decoderPools.Load().pools[i]
 	}
 	panic(fmt.Sprintf("decoder pool not initialized for tag %q", tag))
 }
@@ -85,13 +88,24 @@ func getDecoderPool(tag string) *sync.Pool {
 // newDecoderPools returns a decoderPoolSet whose decoders are built with
 // parserConfig.
 func newDecoderPools(parserConfig ParserConfig) *decoderPoolSet {
-	var pools decoderPoolSet
+	var customTypes map[reflect.Type]struct{}
+	if len(parserConfig.ParserType) > 0 {
+		customTypes = make(map[reflect.Type]struct{}, len(parserConfig.ParserType))
+		for _, v := range parserConfig.ParserType {
+			if v.CustomType != nil {
+				customTypes[reflect.TypeOf(v.CustomType)] = struct{}{}
+			}
+		}
+	}
+
+	var set decoderPoolSet
 	for i, tag := range tags {
-		pools[i] = &sync.Pool{New: func() any {
+		set.pools[i] = &sync.Pool{New: func() any {
 			return decoderBuilder(tag, parserConfig)
 		}}
+		set.fieldCaches[i].customTypes = customTypes
 	}
-	return &pools
+	return &set
 }
 
 // SetParserDecoder allow globally change the option of form decoder, update decoderPool
@@ -623,9 +637,91 @@ func isExported(f *reflect.StructField) bool {
 
 var textUnmarshalerType = reflect.TypeFor[encoding.TextUnmarshaler]()
 
-// decodesWhole reports whether schema decodes a struct from its own key, so none of its fields is promoted.
-func decodesWhole(t reflect.Type) bool {
-	return t.Implements(textUnmarshalerType) || reflect.PointerTo(t).Implements(textUnmarshalerType)
+func hasConverter(t reflect.Type, customTypes map[reflect.Type]struct{}) bool {
+	if len(customTypes) == 0 {
+		return false
+	}
+	_, ok := customTypes[t]
+	return ok
+}
+
+// decodesWhole reports whether schema decodes a type from its own key
+// (TextUnmarshaler or registered converter), so none of its struct fields is promoted.
+func decodesWhole(t reflect.Type, customTypes map[reflect.Type]struct{}) bool {
+	return t.Implements(textUnmarshalerType) || reflect.PointerTo(t).Implements(textUnmarshalerType) || hasConverter(t, customTypes)
+}
+
+func isBuiltinKind(k reflect.Kind) bool {
+	switch k {
+	case reflect.Bool,
+		reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64,
+		reflect.Float32, reflect.Float64,
+		reflect.String:
+		return true
+	default:
+		return false
+	}
+}
+
+func indirectOne(t reflect.Type) reflect.Type {
+	if t.Kind() == reflect.Pointer {
+		return t.Elem()
+	}
+	return t
+}
+
+// isSupportedField reports whether gofiber/schema accepts a field of type t
+// (struct, map, builtin scalar, TextUnmarshaler, registered converter,
+// or pointer/slice/array of those) rather than returning nil in createField.
+func isSupportedField(t reflect.Type, customTypes map[reflect.Type]struct{}) bool {
+	if t.Kind() == reflect.Map || decodesWhole(t, customTypes) {
+		return true
+	}
+	ft := indirectOne(t)
+	if ft.Kind() == reflect.Slice {
+		ft = indirectOne(ft.Elem())
+	}
+	one := ft
+	if ft.Kind() == reflect.Array {
+		ft = indirectOne(ft.Elem())
+	}
+	if ft.Kind() == reflect.Struct {
+		return true
+	}
+	return isBuiltinKind(ft.Kind()) || hasConverter(ft, customTypes) || hasConverter(one, customTypes) || hasConverter(indirectOne(t), customTypes)
+}
+
+// reaches reports whether struct type from is target or reaches it through
+// struct values and anonymous embedded struct pointers (matching schema's leadsBack).
+func reaches(from, target reflect.Type, aliasTag string, customTypes map[reflect.Type]struct{}, seen map[reflect.Type]struct{}) bool {
+	if from == target {
+		return true
+	}
+	if _, ok := seen[from]; ok {
+		return false
+	}
+	seen[from] = struct{}{}
+	for i := range from.NumField() {
+		sf := from.Field(i)
+		ft := sf.Type
+		if sf.Anonymous && ft.Kind() == reflect.Pointer {
+			ft = ft.Elem()
+		}
+		if ft.Kind() != reflect.Struct {
+			continue
+		}
+		if alias, _ := fieldName(&sf, aliasTag); alias == "-" {
+			continue
+		}
+		if decodesWhole(ft, customTypes) {
+			continue
+		}
+		if reaches(ft, target, aliasTag, customTypes, seen) {
+			return true
+		}
+	}
+	return false
 }
 
 // fieldName returns the alias a field is matched by and whether it came from
@@ -720,36 +816,17 @@ func unwrapType(t reflect.Type) reflect.Type {
 // just slower, and a slot is filled with the field information the map holds,
 // so it costs no allocation.
 type fieldCache struct {
-	slots [fieldCacheSlots]atomic.Pointer[fieldInfo]
-	types sync.Map // reflect.Type -> *fieldInfo
+	slots       [fieldCacheSlots]atomic.Pointer[fieldInfo]
+	types       sync.Map // reflect.Type -> *fieldInfo
+	customTypes map[reflect.Type]struct{}
 }
 
 // fieldCacheSlots is a power of two, so a slot is a mask rather than a division.
 const fieldCacheSlots = 64
 
-var (
-	headerFieldCache     fieldCache
-	respHeaderFieldCache fieldCache
-	cookieFieldCache     fieldCache
-	queryFieldCache      fieldCache
-	formFieldCache       fieldCache
-	uriFieldCache        fieldCache
-)
-
 func getFieldCache(aliasTag string) *fieldCache {
-	switch aliasTag {
-	case bindingHeader:
-		return &headerFieldCache
-	case bindingRespHeader:
-		return &respHeaderFieldCache
-	case bindingCookie:
-		return &cookieFieldCache
-	case bindingForm:
-		return &formFieldCache
-	case bindingURI:
-		return &uriFieldCache
-	case bindingQuery:
-		return &queryFieldCache
+	if i := tagIndex(aliasTag); i >= 0 {
+		return &decoderPools.Load().fieldCaches[i]
 	}
 
 	panic("unknown alias tag: " + aliasTag)
@@ -877,7 +954,7 @@ func containsSpelling(infos []*builtStruct, f *resolvedField) bool {
 // own-field, promotion, case-twin, and ExactNames precedence. visiting stops
 // cycles and is scoped to the current embedding chain so diamond embeddings are
 // walked through each branch.
-func buildStruct(t reflect.Type, aliasTag string, visiting map[reflect.Type]struct{}) builtStruct {
+func buildStruct(t reflect.Type, aliasTag string, customTypes map[reflect.Type]struct{}, visiting map[reflect.Type]struct{}) builtStruct {
 	exact := aliasTag == bindingCookie
 	b := builtStruct{exact: exact}
 	visiting[t] = struct{}{}
@@ -890,11 +967,16 @@ func buildStruct(t reflect.Type, aliasTag string, visiting map[reflect.Type]stru
 		if alias == "-" {
 			continue
 		}
+		if !isSupportedField(f.Type, customTypes) {
+			continue
+		}
 		fieldType := unwrapType(f.Type)
 		isStruct := fieldType.Kind() == reflect.Struct
-		whole := isStruct && decodesWhole(fieldType)
+		whole := isStruct && decodesWhole(fieldType, customTypes)
 		_, cyclic := visiting[fieldType]
-		promotes := f.Anonymous && isStruct && !whole && !cyclic
+		leadsBack := f.Anonymous && f.Type.Kind() == reflect.Pointer && isStruct && !whole &&
+			reaches(fieldType, t, aliasTag, customTypes, make(map[reflect.Type]struct{}))
+		promotes := f.Anonymous && isStruct && !whole && !cyclic && !leadsBack
 		if !promotes && !isExported(&f) {
 			continue
 		}
@@ -908,7 +990,7 @@ func buildStruct(t reflect.Type, aliasTag string, visiting map[reflect.Type]stru
 			whole:      whole,
 		})
 		if promotes {
-			embeddedInfos = append(embeddedInfos, buildStruct(fieldType, aliasTag, visiting))
+			embeddedInfos = append(embeddedInfos, buildStruct(fieldType, aliasTag, customTypes, visiting))
 		}
 	}
 
@@ -955,7 +1037,11 @@ func buildStruct(t reflect.Type, aliasTag string, visiting map[reflect.Type]stru
 }
 
 func buildFieldInfo(t reflect.Type, aliasTag string) fieldInfo {
-	built := buildStruct(t, aliasTag, make(map[reflect.Type]struct{}))
+	return buildFieldInfoWithConverters(t, aliasTag, nil)
+}
+
+func buildFieldInfoWithConverters(t reflect.Type, aliasTag string, customTypes map[reflect.Type]struct{}) fieldInfo {
+	built := buildStruct(t, aliasTag, customTypes, make(map[reflect.Type]struct{}))
 	info := fieldInfo{
 		fields:      make(map[string]fieldEntry, len(built.byName)),
 		nestedKinds: make(map[reflect.Kind]struct{}),
@@ -1040,7 +1126,7 @@ func (c *fieldCache) get(t reflect.Type, aliasTag string) (*fieldInfo, bool) {
 
 	val, ok := c.types.Load(t)
 	if !ok {
-		info := buildFieldInfo(t, aliasTag)
+		info := buildFieldInfoWithConverters(t, aliasTag, c.customTypes)
 		info.id = id
 		val, _ = c.types.LoadOrStore(t, &info)
 	}

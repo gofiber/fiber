@@ -1157,6 +1157,95 @@ func Test_CollectPromoted_MutualEmbedding(t *testing.T) {
 	require.False(t, equalFieldType(&unexportedOut, reflect.Bool, "names", "query"))
 }
 
+type CycleDemoteA struct {
+	*CycleDemoteB
+	CycleDemoteC
+}
+
+type CycleDemoteB struct {
+	*CycleDemoteA
+	IDs []string `query:"ids"`
+}
+
+type CycleDemoteC struct {
+	ID string `query:"IDS"`
+}
+
+type NonCycleEmbedB struct {
+	IDs []string `query:"ids"`
+}
+
+type NonCycleEmbedA struct {
+	*NonCycleEmbedB
+	CycleDemoteC
+}
+
+func Test_Bind_CycleDemotedEmbeddedAndNonRecursive(t *testing.T) {
+	t.Parallel()
+	b := &QueryBinding{EnableSplitting: true}
+
+	// *CycleDemoteB reaches CycleDemoteA, so gofiber/schema demotes *CycleDemoteB
+	// to a named field and resolves "ids" case-insensitively to scalar CycleDemoteC.ID.
+	var cyclic CycleDemoteA
+	require.NoError(t, b.Bind(newQueryRequest(t, "ids=c,d"), &cyclic))
+	require.Equal(t, "c,d", cyclic.ID)
+	require.Nil(t, cyclic.CycleDemoteB)
+	require.False(t, equalFieldType(&cyclic, reflect.Slice, "ids", "query"))
+
+	// Non-recursive *NonCycleEmbedB is still promoted, wins exact namesake "ids", and splits.
+	var nonCyclic NonCycleEmbedA
+	require.NoError(t, b.Bind(newQueryRequest(t, "ids=c,d"), &nonCyclic))
+	require.NotNil(t, nonCyclic.NonCycleEmbedB)
+	require.Equal(t, []string{"c", "d"}, nonCyclic.IDs)
+	require.True(t, equalFieldType(&nonCyclic, reflect.Slice, "ids", "query"))
+}
+
+func Test_Bind_UnsupportedFieldDoesNotShadowSupported(t *testing.T) {
+	t.Parallel()
+	b := &QueryBinding{EnableSplitting: true}
+
+	var out struct {
+		Ignored chan int `query:"ids"`
+		IDs     []string `query:"ids"`
+	}
+	require.NoError(t, b.Bind(newQueryRequest(t, "ids=a,b"), &out))
+	require.Equal(t, []string{"a", "b"}, out.IDs)
+	require.True(t, equalFieldType(&out, reflect.Slice, "ids", "query"))
+}
+
+// conventions:ignore parallel: mutates global SetParserDecoder
+func Test_Bind_CustomConverterFieldNotExcluded(t *testing.T) {
+	type customChan chan string
+
+	t.Cleanup(func() {
+		SetParserDecoder(ParserConfig{IgnoreUnknownKeys: true, ZeroEmpty: true})
+	})
+	SetParserDecoder(ParserConfig{
+		IgnoreUnknownKeys: true,
+		ZeroEmpty:         true,
+		ParserType: []ParserType{
+			{
+				CustomType: customChan(nil),
+				Converter: func(v string) reflect.Value {
+					ch := make(customChan, 1)
+					ch <- v
+					return reflect.ValueOf(ch)
+				},
+			},
+		},
+	})
+
+	b := &QueryBinding{EnableSplitting: true}
+	var out struct {
+		First customChan `query:"ids"`
+		IDs   []string   `query:"ids"`
+	}
+	require.NoError(t, b.Bind(newQueryRequest(t, "ids=a,b"), &out))
+	require.NotNil(t, out.First)
+	require.Equal(t, "a,b", <-out.First)
+	require.Empty(t, out.IDs)
+}
+
 // Test_BindData_AlternatingKeys pins that keys whose values alternate cost
 // time and memory linear in the number of pairs. An arena that copied a key's
 // values to its end whenever another key had followed it once grew for a
