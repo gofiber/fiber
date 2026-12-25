@@ -1662,19 +1662,13 @@ func Test_Request_FileReaderClosedOnFailure(t *testing.T) {
 	})
 }
 
-// lateAdder is a file reader that adds a file, with itself as the reader, when it is closed.
-type lateAdder struct {
-	req  *Request
-	late []*File
-}
+// closeFunc is an empty file reader that calls the function when it is closed.
+type closeFunc func()
 
-func (*lateAdder) Read([]byte) (int, error) { return 0, io.EOF }
+func (closeFunc) Read([]byte) (int, error) { return 0, io.EOF }
 
-func (a *lateAdder) Close() error {
-	if len(a.late) < 10 { // an endless Reset fails the test instead of blocking it
-		a.late = append(a.late, AcquireFile(SetFileName("late.txt"), SetFileReader(a)))
-		a.req.AddFiles(a.late[len(a.late)-1])
-	}
+func (f closeFunc) Close() error {
+	f()
 	return nil
 }
 
@@ -1699,9 +1693,9 @@ func Test_Request_Reset_PoolsNoFile(t *testing.T) {
 			return req.File("a.txt")
 		},
 		"a file added by closing a reader": func(*testing.T) *File {
-			adder := &lateAdder{req: AcquireRequest()}
-			ReleaseRequest(adder.req.AddFileWithReader("a.txt", adder))
-			return adder.late[0]
+			req, file := AcquireRequest(), AcquireFile(SetFileName("late.txt"))
+			ReleaseRequest(req.AddFileWithReader("a.txt", closeFunc(func() { req.AddFiles(file) })))
+			return file
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -1718,12 +1712,19 @@ func Test_Request_Reset_PoolsNoFile(t *testing.T) {
 
 func Test_Request_Reset_DropsFileAddedByClose(t *testing.T) {
 	t.Parallel()
-	adder := &lateAdder{req: clientTestBRequest(t)}
-	adder.req.AddFileWithReader("a.txt", adder)
-	adder.req.Reset()
-	require.Len(t, adder.late, 2, "the first late file is closed as well, the one that this adds is not")
-	require.Empty(t, adder.req.files)
-	require.Equal(t, noBody, adder.req.bodyType)
+	req, closes := clientTestBRequest(t), 0
+	var addFiles closeFunc
+	addFiles = func() {
+		closes++
+		if closes < 10 { // an endless Reset fails the test instead of blocking it
+			req.AddFileWithReader("resets.txt", closeFunc(req.Reset)).AddFileWithReader("adds.txt", addFiles)
+		}
+	}
+	req.AddFileWithReader("a.txt", addFiles).AddFile("b.txt")
+	req.Reset()
+	require.Equal(t, 2, closes, "the added files are closed as well, but not the ones that these add")
+	require.Empty(t, req.files)
+	require.Equal(t, noBody, req.bodyType)
 }
 
 func Test_Request_Reset_PreservesFilesCapacityAndClearsPointers(t *testing.T) {

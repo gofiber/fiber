@@ -739,17 +739,18 @@ func (r *Request) Send() (*Response, error) {
 func (r *Request) Reset() {
 	// Clear every file, but put none into the pool: a caller who still holds one, or added
 	// it twice or to another request, would share it with the next request that gets it.
-	// This comes first because closing a reader may still change the request.
-	files := r.files
-	r.files = nil
-	for i, f := range files {
-		files[i] = nil
-		f.Reset()
+	// This comes first because closing a reader may still change the request. The second
+	// pass clears the files added that way; what these add in turn is dropped.
+	noFiles := r.files[:0]
+	for range 2 {
+		files := r.files
+		r.files = nil
+		for i, f := range files {
+			files[i] = nil
+			f.Reset()
+		}
 	}
-	for _, f := range r.files { // added by closing a reader; what these add in turn is dropped
-		f.Reset()
-	}
-	r.files = files[:0]
+	r.files = noFiles
 
 	r.client = nil
 	r.clientOwned = false
