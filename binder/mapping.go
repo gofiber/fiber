@@ -42,12 +42,15 @@ type ParserType struct {
 // decoderPoolSet
 var tags = [...]string{bindingHeader, bindingRespHeader, bindingCookie, bindingQuery, bindingForm, bindingURI}
 
-// decoderPoolSet holds the decoder pool of each tag, at the tag's index in
-// tags. A set is never written once published: SetParserDecoder publishes a
-// new one, so a bind finds its pool with one atomic load instead of the
-// read lock every bind used to take, whose shared reader count every core
-// contended on.
-type decoderPoolSet [len(tags)]*sync.Pool
+// decoderPoolSet holds the decoder pool and field cache of each tag, at the
+// tag's index in tags. A set is never written once published: SetParserDecoder
+// publishes a new one (resetting field caches when custom converters change),
+// so a bind finds its pool or cache with one atomic load instead of the read
+// lock every bind used to take.
+type decoderPoolSet struct {
+	pools       [len(tags)]*sync.Pool
+	fieldCaches [len(tags)]fieldCache
+}
 
 var (
 	// decoderPools is the published decoderPoolSet
@@ -77,7 +80,7 @@ func tagIndex(tag string) int {
 
 func getDecoderPool(tag string) *sync.Pool {
 	if i := tagIndex(tag); i >= 0 {
-		return decoderPools.Load()[i]
+		return decoderPools.Load().pools[i]
 	}
 	panic(fmt.Sprintf("decoder pool not initialized for tag %q", tag))
 }
@@ -85,13 +88,24 @@ func getDecoderPool(tag string) *sync.Pool {
 // newDecoderPools returns a decoderPoolSet whose decoders are built with
 // parserConfig.
 func newDecoderPools(parserConfig ParserConfig) *decoderPoolSet {
-	var pools decoderPoolSet
+	var customTypes map[reflect.Type]struct{}
+	if len(parserConfig.ParserType) > 0 {
+		customTypes = make(map[reflect.Type]struct{}, len(parserConfig.ParserType))
+		for _, v := range parserConfig.ParserType {
+			if v.CustomType != nil {
+				customTypes[reflect.TypeOf(v.CustomType)] = struct{}{}
+			}
+		}
+	}
+
+	var set decoderPoolSet
 	for i, tag := range tags {
-		pools[i] = &sync.Pool{New: func() any {
+		set.pools[i] = &sync.Pool{New: func() any {
 			return decoderBuilder(tag, parserConfig)
 		}}
+		set.fieldCaches[i].customTypes = customTypes
 	}
-	return &pools
+	return &set
 }
 
 // SetParserDecoder allow globally change the option of form decoder, update decoderPool
@@ -623,43 +637,167 @@ func isExported(f *reflect.StructField) bool {
 
 var textUnmarshalerType = reflect.TypeFor[encoding.TextUnmarshaler]()
 
-// decodesWhole reports whether schema decodes a struct from its own key, so none of its fields is promoted.
-func decodesWhole(t reflect.Type) bool {
-	return t.Implements(textUnmarshalerType) || reflect.PointerTo(t).Implements(textUnmarshalerType)
+func hasConverter(t reflect.Type, customTypes map[reflect.Type]struct{}) bool {
+	if len(customTypes) == 0 {
+		return false
+	}
+	_, ok := customTypes[t]
+	return ok
 }
 
-// fieldName returns the lowercased name a field is matched by: the alias from
-// its tag, or the Go field name when the tag carries none.
-func fieldName(f *reflect.StructField, aliasTag string) string {
+// decodesWhole reports whether schema decodes a type from its own key
+// (TextUnmarshaler or registered converter), so none of its struct fields is promoted.
+func decodesWhole(t reflect.Type, customTypes map[reflect.Type]struct{}) bool {
+	return t.Implements(textUnmarshalerType) || reflect.PointerTo(t).Implements(textUnmarshalerType) || hasConverter(t, customTypes)
+}
+
+func isBuiltinKind(k reflect.Kind) bool {
+	switch k {
+	case reflect.Bool,
+		reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64,
+		reflect.Float32, reflect.Float64,
+		reflect.String:
+		return true
+	default:
+		return false
+	}
+}
+
+func indirectOne(t reflect.Type) reflect.Type {
+	if t.Kind() == reflect.Pointer {
+		return t.Elem()
+	}
+	return t
+}
+
+// isSupportedField reports whether gofiber/schema accepts a field of type t
+// (struct, map, builtin scalar, TextUnmarshaler, registered converter,
+// or pointer/slice/array of those) rather than returning nil in createField.
+func isSupportedField(t reflect.Type, customTypes map[reflect.Type]struct{}) bool {
+	if t.Kind() == reflect.Map || decodesWhole(t, customTypes) {
+		return true
+	}
+	ft := indirectOne(t)
+	if ft.Kind() == reflect.Slice {
+		ft = indirectOne(ft.Elem())
+	}
+	one := ft
+	if ft.Kind() == reflect.Array {
+		ft = indirectOne(ft.Elem())
+	}
+	if ft.Kind() == reflect.Struct {
+		return true
+	}
+	return isBuiltinKind(ft.Kind()) || hasConverter(ft, customTypes) || hasConverter(one, customTypes) || hasConverter(indirectOne(t), customTypes)
+}
+
+// reaches reports whether struct type from is target or reaches it through
+// struct values and anonymous embedded struct pointers (matching schema's leadsBack).
+func reaches(from, target reflect.Type, aliasTag string, customTypes map[reflect.Type]struct{}, seen map[reflect.Type]struct{}) bool {
+	if from == target {
+		return true
+	}
+	if _, ok := seen[from]; ok {
+		return false
+	}
+	seen[from] = struct{}{}
+	for i := range from.NumField() {
+		sf := from.Field(i)
+		ft := sf.Type
+		if sf.Anonymous && ft.Kind() == reflect.Pointer {
+			ft = ft.Elem()
+		}
+		if ft.Kind() != reflect.Struct {
+			continue
+		}
+		if alias, _ := fieldName(&sf, aliasTag); alias == "-" {
+			continue
+		}
+		if decodesWhole(ft, customTypes) {
+			continue
+		}
+		if reaches(ft, target, aliasTag, customTypes, seen) {
+			return true
+		}
+	}
+	return false
+}
+
+// fieldName returns the alias a field is matched by and whether it came from
+// the struct tag: the name before any comma in the tag, or the Go field name
+// when the tag carries none.
+func fieldName(f *reflect.StructField, aliasTag string) (string, bool) {
 	if f == nil {
-		return ""
+		return "", false
 	}
 
 	name := f.Tag.Get(aliasTag)
 	if first, _, found := utils.CutByte(name, ','); found {
 		name = first
 	}
-	if name == "" {
-		name = f.Name
+	if name != "" {
+		return name, true
 	}
 
-	return utilsstrings.ToLower(name)
+	return f.Name, false
+}
+
+// maxFoldSegmentLen is the stack buffer size for ASCII case-folding a key
+// segment during field lookup without allocating. Longer segments fall back
+// to utilsstrings.ToLower.
+const maxFoldSegmentLen = 64
+
+// foldASCIILower writes the ASCII-lowercased form of s into buf and reports
+// whether any byte changed. The caller guarantees len(buf) >= len(s).
+func foldASCIILower(buf []byte, s string) bool {
+	changed := false
+	for i := range len(s) {
+		ch := s[i]
+		if ch >= 'A' && ch <= 'Z' {
+			ch += 'a' - 'A'
+			changed = true
+		}
+		buf[i] = ch
+	}
+	return changed
+}
+
+// fieldEntry holds the resolved type metadata for a single addressable field.
+type fieldEntry struct {
+	typ    reflect.Type
+	tagged bool // alias came from a struct tag (exact-match only under ExactNames)
+	whole  bool // struct decoded as a whole (TextUnmarshaler); keys do not descend into it
 }
 
 // fieldInfo describes how the keys of one struct type resolve to fields, so a
 // slice field can be told from a scalar sharing a struct with one. Cached per type.
 type fieldInfo struct {
-	fields      map[string]reflect.Type
-	embedded    map[string]reflect.Type
-	promoted    map[string]promotedField
-	kinds       map[string]reflect.Kind
+	fields      map[string]fieldEntry
+	namesakes   map[string]fieldEntry
 	nestedKinds map[reflect.Kind]struct{}
 	id          uintptr // typeID of the type it describes, which the slot of the cache is checked against
+	exact       bool    // matches schema.Decoder.ExactNames (true for cookie binding)
 }
 
-type promotedField struct {
-	typ   reflect.Type
-	depth int
+// resolvedField is a build-time field descriptor mirroring gofiber/schema's
+// struct-field indexing, promotion, and case-twin rules.
+type resolvedField struct {
+	typ         reflect.Type
+	alias       string
+	aliasLower  string
+	depth       int
+	tagged      bool
+	promotes    bool
+	whole       bool
+	spelledOnly bool
+}
+
+type builtStruct struct {
+	byName    map[string]int
+	namesakes map[string]int
+	fields    []resolvedField
+	exact     bool
 }
 
 func unwrapType(t reflect.Type) reflect.Type {
@@ -678,71 +816,280 @@ func unwrapType(t reflect.Type) reflect.Type {
 // just slower, and a slot is filled with the field information the map holds,
 // so it costs no allocation.
 type fieldCache struct {
-	slots [fieldCacheSlots]atomic.Pointer[fieldInfo]
-	types sync.Map // reflect.Type -> *fieldInfo
+	slots       [fieldCacheSlots]atomic.Pointer[fieldInfo]
+	types       sync.Map // reflect.Type -> *fieldInfo
+	customTypes map[reflect.Type]struct{}
 }
 
 // fieldCacheSlots is a power of two, so a slot is a mask rather than a division.
 const fieldCacheSlots = 64
 
-var (
-	headerFieldCache     fieldCache
-	respHeaderFieldCache fieldCache
-	cookieFieldCache     fieldCache
-	queryFieldCache      fieldCache
-	formFieldCache       fieldCache
-	uriFieldCache        fieldCache
-)
-
 func getFieldCache(aliasTag string) *fieldCache {
-	switch aliasTag {
-	case bindingHeader:
-		return &headerFieldCache
-	case bindingRespHeader:
-		return &respHeaderFieldCache
-	case bindingCookie:
-		return &cookieFieldCache
-	case bindingForm:
-		return &formFieldCache
-	case bindingURI:
-		return &uriFieldCache
-	case bindingQuery:
-		return &queryFieldCache
+	if i := tagIndex(aliasTag); i >= 0 {
+		return &decoderPools.Load().fieldCaches[i]
 	}
 
 	panic("unknown alias tag: " + aliasTag)
 }
 
-func buildFieldInfo(t reflect.Type, aliasTag string) fieldInfo {
-	info := fieldInfo{
-		fields:      make(map[string]reflect.Type),
-		embedded:    make(map[string]reflect.Type),
-		promoted:    make(map[string]promotedField),
-		nestedKinds: make(map[reflect.Kind]struct{}),
+func (b *builtStruct) key(f *resolvedField) string {
+	if b.exact && f.tagged {
+		return f.alias
 	}
+	return f.aliasLower
+}
 
-	for i := 0; i < t.NumField(); i++ {
+// addByName indexes fields not marked spelledOnly from start onward; first field wins.
+// Under ExactNames, embedded structs are left out so promoted fields take precedence.
+func (b *builtStruct) addByName(start int) {
+	for i := start; i < len(b.fields); i++ {
+		f := &b.fields[i]
+		if f.spelledOnly || (b.exact && f.promotes) {
+			continue
+		}
+		k := b.key(f)
+		if _, exists := b.byName[k]; !exists {
+			b.byName[k] = i
+		}
+	}
+}
+
+// addEmbeddedByName indexes promoting embedded structs into any unoccupied slots
+// under ExactNames, matching gofiber/schema's second pass before namesake analysis.
+func (b *builtStruct) addEmbeddedByName() {
+	for i := range b.fields {
+		f := &b.fields[i]
+		if f.spelledOnly || !f.promotes {
+			continue
+		}
+		k := b.key(f)
+		if _, exists := b.byName[k]; !exists {
+			b.byName[k] = i
+		}
+	}
+}
+
+// addNamesakes indexes fields whose names differ only in case from the first
+// field in byName (or spelledOnly promoted fields), so an exact spelling reaches them.
+func (b *builtStruct) addNamesakes() {
+	for i := range b.fields {
+		f := &b.fields[i]
+		if f.promotes {
+			continue
+		}
+		if !f.spelledOnly {
+			if firstIdx, ok := b.byName[b.key(f)]; ok {
+				first := &b.fields[firstIdx]
+				if first.alias == f.alias || first.promotes {
+					continue
+				}
+			}
+		}
+		if gIdx, ok := b.byName[f.alias]; ok {
+			g := &b.fields[gIdx]
+			if g.alias == f.alias && !g.promotes {
+				continue // a tag, which under ExactNames comes before a Go name
+			}
+		}
+		if _, exists := b.namesakes[f.alias]; exists {
+			continue
+		}
+		if b.namesakes == nil {
+			b.namesakes = make(map[string]int)
+		}
+		b.namesakes[f.alias] = i
+	}
+}
+
+// resolvesTo reports whether b resolves b.fields[fi].alias back to index fi.
+func (b *builtStruct) resolvesTo(fi int) bool {
+	f := &b.fields[fi]
+	if idx, ok := b.namesakes[f.alias]; ok {
+		return idx == fi
+	}
+	if idx, ok := b.byName[f.alias]; ok {
+		return idx == fi
+	}
+	if idx, ok := b.byName[f.aliasLower]; ok {
+		return idx == fi
+	}
+	return false
+}
+
+// containsAlias reports whether any struct in infos takes the key of f.
+// Under ExactNames an embedded struct takes none.
+func containsAlias(infos []*builtStruct, f *resolvedField) bool {
+	for _, info := range infos {
+		if gIdx, ok := info.byName[info.key(f)]; ok && (!info.exact || !info.fields[gIdx].promotes) {
+			return true
+		}
+	}
+	return false
+}
+
+// containsSpelling reports whether f cannot be promoted as a namesake beside
+// the structs in infos (same exact spelling, different depth, or an embedded struct).
+func containsSpelling(infos []*builtStruct, f *resolvedField) bool {
+	if f.promotes {
+		return true
+	}
+	for _, info := range infos {
+		if gIdx, ok := info.byName[info.key(f)]; ok {
+			g := &info.fields[gIdx]
+			if g.alias == f.alias || g.promotes || g.depth != f.depth {
+				return true
+			}
+		}
+		for alias, gIdx := range info.namesakes {
+			g := &info.fields[gIdx]
+			if alias == f.alias || (g.depth != f.depth && utils.EqualFold(alias, f.alias)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// buildStruct recursively builds struct field metadata matching gofiber/schema's
+// own-field, promotion, case-twin, and ExactNames precedence. visiting stops
+// cycles and is scoped to the current embedding chain so diamond embeddings are
+// walked through each branch.
+func buildStruct(t reflect.Type, aliasTag string, customTypes map[reflect.Type]struct{}, visiting map[reflect.Type]struct{}) builtStruct {
+	exact := aliasTag == bindingCookie
+	b := builtStruct{exact: exact}
+	visiting[t] = struct{}{}
+	defer delete(visiting, t)
+
+	var embeddedInfos []builtStruct
+	for i := range t.NumField() {
 		f := t.Field(i)
-		name := fieldName(&f, aliasTag)
-		if name == "-" {
+		alias, tagged := fieldName(&f, aliasTag)
+		if alias == "-" {
+			continue
+		}
+		if !isSupportedField(f.Type, customTypes) {
 			continue
 		}
 		fieldType := unwrapType(f.Type)
-		if f.Anonymous && fieldType.Kind() == reflect.Struct {
-			info.embedded[name] = fieldType
-			if !decodesWhole(fieldType) {
-				info.collectPromoted(fieldType, aliasTag, 1, map[reflect.Type]struct{}{t: {}})
-			}
+		isStruct := fieldType.Kind() == reflect.Struct
+		whole := isStruct && decodesWhole(fieldType, customTypes)
+		_, cyclic := visiting[fieldType]
+		leadsBack := f.Anonymous && f.Type.Kind() == reflect.Pointer && isStruct && !whole &&
+			reaches(fieldType, t, aliasTag, customTypes, make(map[reflect.Type]struct{}))
+		promotes := f.Anonymous && isStruct && !whole && !cyclic && !leadsBack
+		if !promotes && !isExported(&f) {
 			continue
 		}
-		if !isExported(&f) {
-			continue
+		b.fields = append(b.fields, resolvedField{
+			typ:        fieldType,
+			alias:      alias,
+			aliasLower: utilsstrings.ToLower(alias),
+			depth:      1,
+			tagged:     tagged,
+			promotes:   promotes,
+			whole:      whole,
+		})
+		if promotes {
+			embeddedInfos = append(embeddedInfos, buildStruct(fieldType, aliasTag, customTypes, visiting))
 		}
+	}
 
-		info.fields[name] = fieldType
-		if fieldType.Kind() == reflect.Struct {
-			for j := 0; j < fieldType.NumField(); j++ {
-				sf := fieldType.Field(j)
+	b.byName = make(map[string]int, len(b.fields))
+	b.addByName(0)
+	b.addNamesakes()
+
+	own := len(b.fields)
+	if len(embeddedInfos) > 0 {
+		others := make([]*builtStruct, 0, len(embeddedInfos))
+		for i := range embeddedInfos {
+			a := &embeddedInfos[i]
+			others = others[:0]
+			others = append(others, &b)
+			for j := range embeddedInfos {
+				if j != i {
+					others = append(others, &embeddedInfos[j])
+				}
+			}
+			for fi := range a.fields {
+				f := &a.fields[fi]
+				if containsAlias(others[:1], f) {
+					continue // t's own field takes the name in any case (or exact tag under ExactNames)
+				}
+				shadowed := f.spelledOnly || containsAlias(others, f)
+				if !shadowed || (a.resolvesTo(fi) && !containsSpelling(others, f)) {
+					pf := *f
+					pf.spelledOnly = shadowed
+					pf.depth++
+					b.fields = append(b.fields, pf)
+				}
+			}
+		}
+	}
+
+	b.addByName(own)
+	if exact {
+		b.addEmbeddedByName()
+	}
+	b.namesakes = nil
+	b.addNamesakes()
+
+	return b
+}
+
+func buildFieldInfo(t reflect.Type, aliasTag string) fieldInfo {
+	return buildFieldInfoWithConverters(t, aliasTag, nil)
+}
+
+func buildFieldInfoWithConverters(t reflect.Type, aliasTag string, customTypes map[reflect.Type]struct{}) fieldInfo {
+	built := buildStruct(t, aliasTag, customTypes, make(map[reflect.Type]struct{}))
+	info := fieldInfo{
+		fields:      make(map[string]fieldEntry, len(built.byName)),
+		nestedKinds: make(map[reflect.Kind]struct{}),
+		exact:       built.exact,
+	}
+
+	for k, idx := range built.byName {
+		f := &built.fields[idx]
+		if built.exact && f.promotes {
+			continue // ExactNames never resolves a key through an embedded struct's name
+		}
+		info.fields[k] = fieldEntry{typ: f.typ, tagged: f.tagged, whole: f.whole}
+	}
+	if len(built.namesakes) > 0 {
+		info.namesakes = make(map[string]fieldEntry, len(built.namesakes))
+		for alias, idx := range built.namesakes {
+			f := &built.fields[idx]
+			info.namesakes[alias] = fieldEntry{typ: f.typ, tagged: f.tagged, whole: f.whole}
+		}
+	}
+
+	if built.exact {
+		// Record refused spellings (other cases of tagged fields and embedded
+		// struct names) as nil-type sentinels so ExactNames refuses them
+		// instead of falling back to nestedKinds.
+		for i := range built.fields {
+			f := &built.fields[i]
+			if !f.promotes && !f.tagged {
+				continue
+			}
+			if _, exists := info.fields[f.aliasLower]; !exists {
+				info.fields[f.aliasLower] = fieldEntry{}
+			}
+		}
+	}
+
+	for i := range built.fields {
+		f := &built.fields[i]
+		if f.promotes {
+			continue
+		}
+		if f.depth > 1 {
+			info.nestedKinds[f.typ.Kind()] = struct{}{}
+			continue
+		}
+		if f.typ.Kind() == reflect.Struct && !f.whole {
+			for j := range f.typ.NumField() {
+				sf := f.typ.Field(j)
 				sfType := unwrapType(sf.Type)
 				if !isExported(&sf) && (!sf.Anonymous || sfType.Kind() != reflect.Struct) {
 					continue
@@ -752,79 +1099,7 @@ func buildFieldInfo(t reflect.Type, aliasTag string) fieldInfo {
 		}
 	}
 
-	for _, p := range info.promoted {
-		if p.typ != nil {
-			info.nestedKinds[p.typ.Kind()] = struct{}{}
-		}
-	}
-	info.resolveKinds()
-
 	return info
-}
-
-// resolveKinds records what resolve answers for a key naming a single field, so
-// that common lookup costs one map hit rather than a walk down the type. It asks
-// resolve rather than reading the maps, keeping the precedence in one place; an
-// unresolvable name is kept as reflect.Invalid, which a missing one is not.
-func (info *fieldInfo) resolveKinds() {
-	info.kinds = make(map[string]reflect.Kind, len(info.fields)+len(info.embedded)+len(info.promoted))
-	record := func(name string) {
-		if _, done := info.kinds[name]; done {
-			return
-		}
-		kind := reflect.Invalid
-		if t, ok := info.resolve(name, false); ok {
-			kind = t.Kind()
-		}
-		info.kinds[name] = kind
-	}
-	for name := range info.fields {
-		record(name)
-	}
-	for name := range info.embedded {
-		record(name)
-	}
-	for name := range info.promoted {
-		record(name)
-	}
-}
-
-// collectPromoted records the fields of an embedded struct, and of the structs
-// it embeds, as promoted fields of the outer type. visited stops cycles, and is
-// scoped to the path being walked: a type two sibling branches both embed has
-// to be seen through each of them for the alias to come out ambiguous.
-func (info *fieldInfo) collectPromoted(t reflect.Type, aliasTag string, depth int, visited map[reflect.Type]struct{}) {
-	if _, seen := visited[t]; seen {
-		return
-	}
-	visited[t] = struct{}{}
-	defer delete(visited, t)
-
-	for i := 0; i < t.NumField(); i++ {
-		f := t.Field(i)
-		name := fieldName(&f, aliasTag)
-		if name == "-" {
-			continue
-		}
-		fieldType := unwrapType(f.Type)
-		if f.Anonymous && fieldType.Kind() == reflect.Struct {
-			if !decodesWhole(fieldType) {
-				info.collectPromoted(fieldType, aliasTag, depth+1, visited)
-			}
-			continue
-		}
-		if !isExported(&f) {
-			continue
-		}
-
-		switch existing, ok := info.promoted[name]; {
-		case !ok || existing.depth > depth:
-			info.promoted[name] = promotedField{typ: fieldType, depth: depth}
-		case existing.depth == depth:
-			// Declared at the same depth by two embedded structs: ambiguous.
-			info.promoted[name] = promotedField{depth: depth}
-		}
-	}
 }
 
 // typeID identifies a type by the address of its descriptor, which is stable
@@ -851,7 +1126,7 @@ func (c *fieldCache) get(t reflect.Type, aliasTag string) (*fieldInfo, bool) {
 
 	val, ok := c.types.Load(t)
 	if !ok {
-		info := buildFieldInfo(t, aliasTag)
+		info := buildFieldInfoWithConverters(t, aliasTag, c.customTypes)
 		info.id = id
 		val, _ = c.types.LoadOrStore(t, &info)
 	}
@@ -904,23 +1179,21 @@ func structKeyKind(cache *fieldCache, t reflect.Type, kind reflect.Kind, key, al
 	if !ok {
 		return kind == reflect.Struct
 	}
-	// A key naming a field of this struct directly is the common case, and
-	// resolveKinds already answered it: no walk down the type, and no second
-	// pass over the key to find out there is nothing after this segment.
+	// A key naming a field of this struct directly is the common case: resolve
+	// it without entering the multi-segment walk.
 	if rest == "" {
 		info, found := cache.get(t, aliasTag)
 		if !found {
 			return false
 		}
-		if k, resolved := info.kinds[segment]; resolved && k != reflect.Invalid {
-			return k == kind
+		if e, resolved := info.resolve(segment); resolved {
+			return e.typ != nil && e.typ.Kind() == kind
 		}
-		_, ok := info.nestedKinds[kind]
-		return ok
+		_, nested := info.nestedKinds[kind]
+		return nested
 	}
-	// One segment of lookahead: whether a segment has more after it decides how
-	// an embedded struct's own alias resolves, and it ends the walk. The kind
-	// travels with the type, so each level asks it once.
+
+	exact := aliasTag == bindingCookie
 	cur, curKind := t, reflect.Struct
 	first := true
 	for {
@@ -932,18 +1205,22 @@ func structKeyKind(cache *fieldCache, t reflect.Type, kind reflect.Kind, key, al
 			if !found {
 				return false
 			}
-			next, resolved := info.resolve(segment, hasMore)
+			e, resolved := info.resolve(segment)
 			if !resolved {
 				if first {
-					_, ok := info.nestedKinds[kind]
-					return ok
+					_, nested := info.nestedKinds[kind]
+					return nested
 				}
 				return false
 			}
-			cur = next
+			if e.typ == nil || (hasMore && e.whole) {
+				return false
+			}
+			cur = e.typ
 		case reflect.Slice, reflect.Array:
-			// Elements are addressed by index before their fields.
-			if !isDigits(segment) {
+			// Elements are addressed by index before their fields. Under
+			// ExactNames, schema rejects leading zeros (e.g. "00").
+			if !isDigits(segment) || (exact && len(segment) > 1 && segment[0] == '0') {
 				return false
 			}
 			cur = unwrapType(cur.Elem())
@@ -966,29 +1243,44 @@ func structKeyKind(cache *fieldCache, t reflect.Type, kind reflect.Kind, key, al
 	return curKind == kind
 }
 
-// resolve returns the type a key segment names within this struct: its own
-// fields first, then an embedded struct's alias or a promoted field.
-func (info *fieldInfo) resolve(segment string, hasMore bool) (reflect.Type, bool) { //nolint:revive // flag-parameter: hasMore is the position of the segment in the key, not a mode switch
-	if t, ok := info.fields[segment]; ok {
-		return t, true
-	}
-	if hasMore {
-		if t, ok := info.embedded[segment]; ok {
-			return t, true
+// resolve returns the field a key segment names within this struct, honoring
+// exact case-twin matches before falling back to case-folded lookup. When ok
+// is true and entry.typ is nil, the segment is a spelling explicitly refused
+// by ExactNames (wrong case of a tagged field or an embedded struct name) and
+// must not fall back to nestedKinds.
+func (info *fieldInfo) resolve(segment string) (fieldEntry, bool) {
+	if info.namesakes != nil {
+		if e, ok := info.namesakes[segment]; ok {
+			return e, true
 		}
 	}
-	if p, ok := info.promoted[segment]; ok {
-		if p.typ == nil {
-			// Ambiguous alias: treated as unresolved.
-			return nil, false
+	if e, ok := info.fields[segment]; ok {
+		return e, true
+	}
+	if len(segment) <= maxFoldSegmentLen {
+		var buf [maxFoldSegmentLen]byte
+		if !foldASCIILower(buf[:], segment) {
+			return fieldEntry{}, false
 		}
-		return p.typ, true
+		if e, ok := info.fields[string(buf[:len(segment)])]; ok {
+			if info.exact && e.tagged {
+				return fieldEntry{}, true
+			}
+			return e, true
+		}
+		return fieldEntry{}, false
 	}
-	if t, ok := info.embedded[segment]; ok {
-		return t, true
+	lower := utilsstrings.ToLower(segment)
+	if lower == segment {
+		return fieldEntry{}, false
 	}
-
-	return nil, false
+	if e, ok := info.fields[lower]; ok {
+		if info.exact && e.tagged {
+			return fieldEntry{}, true
+		}
+		return e, true
+	}
+	return fieldEntry{}, false
 }
 
 // equalFieldType reports whether the value bound under key can hold the pieces
@@ -1027,8 +1319,7 @@ func equalFieldType(out any, kind reflect.Kind, key, aliasTag string) bool {
 		return false
 	}
 
-	// Lower the key only once a struct lookup is needed.
-	return structKeyKind(getFieldCache(aliasTag), typ, kind, utilsstrings.ToLower(key), aliasTag)
+	return structKeyKind(getFieldCache(aliasTag), typ, kind, key, aliasTag)
 }
 
 // FilterFlags returns the media type value by trimming any parameters from a Content-Type header.
