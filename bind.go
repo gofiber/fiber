@@ -582,7 +582,19 @@ func hasURIOption(t reflect.Type, name string) bool {
 		cached, _ = uriOptionsCache.LoadOrStore(t, namesWithURIOption(t, nil))
 	}
 	names, ok := cached.([]string)
-	return ok && slices.ContainsFunc(names, func(n string) bool { return strings.EqualFold(n, name) })
+	if !ok {
+		return false
+	}
+	alias := ""
+	switch name {
+	case "*1":
+		alias = "*"
+	case "+1":
+		alias = "+"
+	}
+	return slices.ContainsFunc(names, func(n string) bool {
+		return strings.EqualFold(n, name) || (alias != "" && n == alias)
+	})
 }
 
 // namesWithURIOption also lists names another field shadows: a name too many only keeps what URI does. path holds the
