@@ -185,7 +185,9 @@ func typeSchema(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRegist
 		return map[string]any{schemaKeyType: schemaTypeNumber}
 	case reflect.Slice, reflect.Array:
 		// []byte marshals as base64; byte arrays marshal as number arrays. The binders read a number for each byte.
-		if t.Kind() == reflect.Slice && t.Elem().Kind() == reflect.Uint8 && !reg.bindersDecode() {
+		// encoding/json calls the method of a byte type that marshals itself and writes a list; other encoders do not.
+		listed := reg.tagKey() == tagJSON && marshalsItself(t.Elem())
+		if t.Kind() == reflect.Slice && t.Elem().Kind() == reflect.Uint8 && !listed && !reg.bindersDecode() {
 			return map[string]any{schemaKeyType: schemaTypeString, schemaKeyFormat: "byte"}
 		}
 		if visited[t] {

@@ -347,6 +347,53 @@ func Test_SchemaOf_CustomMarshalers(t *testing.T) {
 	require.Empty(t, requireProp(t, props, "p"))
 }
 
+// byteRole is a byte that is written as its name.
+type byteRole uint8
+
+func (r byteRole) MarshalText() ([]byte, error) {
+	return []byte([]string{"admin", "editor"}[r]), nil
+}
+
+// byteSwitch is a byte whose schema has no type, as its MarshalJSON can write anything.
+type byteSwitch uint8
+
+func (s byteSwitch) MarshalJSON() ([]byte, error) { return strconv.AppendBool(nil, s != 0), nil }
+
+type byteListModel struct {
+	Roles    []byteRole            `json:"roles" xml:"roles" validate:"min=1,max=3"`
+	Teams    map[string][]byteRole `json:"teams" xml:"-"`
+	Switches []byteSwitch          `json:"switches" xml:"-"`
+	Data     []byte                `json:"data" xml:"-"`
+}
+
+func Test_OpenAPI_ListsOfBytesThatMarshalThemselves(t *testing.T) {
+	t.Parallel()
+	// encoding/json writes a []byte as base64, but calls the method of an element that has one.
+	body, err := json.Marshal(byteListModel{
+		Roles:    []byteRole{0, 1},
+		Teams:    map[string][]byteRole{"docs": {1}},
+		Switches: []byteSwitch{0, 1},
+		Data:     []byte{0, 1},
+	})
+	require.NoError(t, err)
+	require.JSONEq(t, `{"roles":["admin","editor"],"teams":{"docs":["editor"]},"switches":[false,true],"data":"AAE="}`, string(body))
+
+	roles := rfM{"type": "array", "items": rfM{"type": "string"}}
+	require.Equal(t, rfM{
+		"roles":    rfM{"type": "array", "items": rfM{"type": "string"}, "minItems": int64(1), "maxItems": int64(3)},
+		"teams":    rfM{"type": "object", "additionalProperties": roles},
+		"switches": rfM{"type": "array", "items": rfM{}},
+		"data":     rfM{"type": "string", "format": "byte"},
+	}, requireProps(t, SchemaOf(byteListModel{})))
+
+	// encoding/xml writes the bytes whatever their type, so its document stays as it was.
+	spec := rfSpec(t, func(app *fiber.App) {
+		Doc(app.Get("/users", listUsers)).Returns(fiber.StatusOK, byteListModel{}, fiber.MIMEApplicationXML)
+	})
+	xmlSchema := requireMap(t, modelSchemas(t, spec)["byteListModel_xml"])
+	require.Equal(t, "string", requireProp(t, requireProps(t, xmlSchema), "roles")["type"])
+}
+
 type validateStructure struct {
 	Scores  map[string]int    `json:"scores" validate:"dive,keys,min=2,endkeys,gte=1"`
 	Pointer *string           `json:"pointer" validate:"omitempty,min=3"`

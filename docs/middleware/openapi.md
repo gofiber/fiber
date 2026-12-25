@@ -1889,6 +1889,10 @@ recursive struct repeats, a schema reflected for a route (`Accepts`, `Returns`,
 `anyOf` for a pointer field. `SchemaOf` has no components, so there the cycle
 becomes a bare `{"type": "object"}`.
 
+In JSON, a slice of a byte type with its own `MarshalText` or `MarshalJSON`, such
+as `type Role uint8`, is an `array` and not base64: `encoding/json` writes each
+element with that method.
+
 A slice or map field is documented as non-null, but `encoding/json` writes a nil
 one as `null`: tag it `omitempty` or keep it non-nil (`Items: []Item{}`), and use
 a pointer field for a value meant to be `null`.
