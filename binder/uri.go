@@ -14,7 +14,16 @@ func (b *URIBinding) Bind(params []string, paramsFunc func(key string, defaultVa
 	defer releaseBindData(data)
 
 	for _, param := range params {
-		data.add(param, paramsFunc(param))
+		val := paramsFunc(param)
+		data.add(param, val)
+		if data.mode == bindPairs {
+			switch param {
+			case "*1":
+				data.add("*", val)
+			case "+1":
+				data.add("+", val)
+			}
+		}
 	}
 
 	return data.parse(b.Name(), out)
