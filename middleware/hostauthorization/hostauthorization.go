@@ -54,13 +54,14 @@ func parseAllowedHosts(hosts []string) parsedHosts {
 		var isIP bool
 		h, isIP = normalizeEntry(entry, h)
 		if h == "" {
-			continue
+			panic(invalidEntry(entry, "no hostname"))
 		}
 		if isWildcard && isIP {
 			panic(invalidEntry(entry, "subdomain wildcards take a domain name, not an IP address"))
 		}
 		if !isIP {
 			validateHostLength(h)
+			validateHostSyntax(entry, h)
 		}
 
 		if isWildcard {
@@ -75,6 +76,17 @@ func parseAllowedHosts(hosts []string) parsedHosts {
 	}
 
 	return parsed
+}
+
+// validateHostSyntax panics on a name parseNormalizedAuthority refuses in every request.
+func validateHostSyntax(entry, host string) {
+	switch {
+	case isValidHostSyntax(host):
+	case strings.IndexByte(host, '*') >= 0:
+		panic(invalidEntry(entry, `"*" is only supported as the "*." prefix of a domain name`))
+	default:
+		panic(invalidEntry(entry, "not a valid hostname, use letters, digits, hyphens and dots"))
+	}
 }
 
 func validateHostLength(host string) {
