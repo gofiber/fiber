@@ -154,7 +154,7 @@ func configDefault(config ...Config) Config {
 	if cfg.TimeFormat == "" {
 		cfg.TimeFormat = ConfigDefault.TimeFormat
 	}
-	if int(cfg.TimeInterval) <= 0 {
+	if cfg.TimeInterval <= 0 {
 		cfg.TimeInterval = ConfigDefault.TimeInterval
 	}
 	if cfg.Stream == nil {

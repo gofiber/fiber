@@ -2098,3 +2098,25 @@ func Test_Logger_AdaptorHijackKeepsStatus(t *testing.T) {
 	require.Equal(t, fiber.StatusSwitchingProtocols, resp.StatusCode)
 	require.Equal(t, "200", apptest.Recv(t, logged, 5*time.Second, "the request was not logged"))
 }
+
+func Test_Logger_ConfigDefault_TimeInterval(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		label string
+		dur   time.Duration
+		want  time.Duration
+	}{
+		{label: "zero defaults", dur: 0, want: ConfigDefault.TimeInterval},
+		{label: "negative defaults", dur: -time.Second, want: ConfigDefault.TimeInterval},
+		{label: "negative beyond int32 defaults", dur: -3 * time.Second, want: ConfigDefault.TimeInterval},
+		{label: "positive beyond int32 preserved", dur: 3 * time.Second, want: 3 * time.Second},
+		{label: "one hour preserved", dur: time.Hour, want: time.Hour},
+	}
+	for _, tc := range cases {
+		t.Run(tc.label, func(t *testing.T) {
+			t.Parallel()
+			cfg := configDefault(Config{TimeInterval: tc.dur})
+			require.Equal(t, tc.want, cfg.TimeInterval)
+		})
+	}
+}
