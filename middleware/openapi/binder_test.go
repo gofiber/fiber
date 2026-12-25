@@ -1171,6 +1171,10 @@ type cborPackedField struct {
 	Value cborPacked `json:"value" validate:"len=4"`
 }
 
+type cborPackedList struct {
+	Value []cborPacked `json:"value" validate:"dive,len=4"`
+}
+
 type cborExample struct {
 	Value cborLevel `json:"value" openapi:"description:Severity,example:low,enum:low|high,format:level"`
 }
@@ -1192,6 +1196,7 @@ func Test_OpenAPI_CBORTypes(t *testing.T) {
 		"byte array":          {model: cborField[[4]byte]{}, want: bytesSchema, writes: data},
 		"counted byte array":  {model: cborCounted{}, want: map[string]any{"type": "string", "format": "byte", "minLength": 8.0, "maxLength": 8.0}, writes: data},
 		"packed byte array":   {model: cborPackedField{}, want: bytesSchema, writes: data},
+		"list of packed":      {model: cborPackedList{Value: []cborPacked{{}}}, want: map[string]any{"type": "array", "items": bytesSchema}, writes: []any{}},
 		"list of a byte type": {model: cborField[[]cborByte]{Value: []cborByte{1}}, want: bytesSchema, writes: data},
 		"net.IP":              {model: cborField[net.IP]{Value: net.IP{127, 0, 0, 1}}, want: bytesSchema, writes: data},
 		"netip.Addr":          {model: cborField[netip.Addr]{Value: netip.MustParseAddr("127.0.0.1")}, want: bytesSchema, writes: data},

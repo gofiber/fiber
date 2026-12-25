@@ -375,10 +375,7 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 				}
 			}
 		}
-		// The rules check the Go value, which says nothing about the bytes a MarshalBinary returns.
-		if typ := derefType(field.Type); tagKey != tagCBOR || !implementsMarshaler(typ, binaryMarshalerType) || hasCustomSchema(typ, reg) {
-			applyValidateTag(field, fieldSchema)
-		}
+		applyValidateTag(field, fieldSchema, tagKey)
 		applyXMLTag(fieldSchema, tagInfo, reg)
 		fieldExample, hasExample := propertyExample(fieldSchema, reg)
 		// A nil pointer is written as null; an uploaded file part is never null, and no parameter carries a null.
@@ -872,7 +869,7 @@ func validateRules(tag string) iter.Seq2[string, string] {
 // applyValidateTag translates validate rules into schema constraints, except "required" (validateRequires).
 // It follows the validator: rules after "dive" go to the elements, "keys"…"endkeys" is skipped, and
 // after "omitempty" the rules an empty value would break are skipped.
-func applyValidateTag(field *reflect.StructField, schema map[string]any) {
+func applyValidateTag(field *reflect.StructField, schema map[string]any, tagKey string) {
 	tag := field.Tag.Get("validate")
 	if tag == "" {
 		return
@@ -898,7 +895,7 @@ func applyValidateTag(field *reflect.StructField, schema map[string]any) {
 			rules = rules.dive()
 			continue
 		}
-		if rules.schema != nil {
+		if rules.schema != nil && (tagKey != tagCBOR || !rules.marshalsBinary()) {
 			rules.apply(key, value)
 		}
 	}
@@ -952,6 +949,12 @@ func (t validateTarget) dive() validateTarget {
 		}
 	}
 	return validateTarget{schema: element}
+}
+
+// marshalsBinary reports whether the target is the bytes a MarshalBinary returns. The rules check the Go value, which
+// says nothing about them.
+func (t *validateTarget) marshalsBinary() bool {
+	return t.typ != nil && t.schema[schemaKeyFormat] == formatByte && implementsMarshaler(derefType(t.typ), binaryMarshalerType)
 }
 
 func (t *validateTarget) apply(key, value string) {
