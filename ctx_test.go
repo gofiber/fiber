@@ -11276,8 +11276,7 @@ func Test_Ctx_SendFile_CompressedByMiddleware(t *testing.T) {
 	})
 	app.Get("/", func(c Ctx) error { return c.SendFile("./ctx.go") })
 
-	resp := apptest.Expect(t, app, apptest.Req(MethodGet, "/", apptest.WithHeader(HeaderAcceptEncoding, "gzip")), StatusOK)
-	require.Equal(t, "gzip", resp.Header.Get(HeaderContentEncoding))
+	sendFileTestDecoded(t, app, "/", "gzip")
 }
 
 func Test_Ctx_AutoFormat_NoAcceptHeader(t *testing.T) {
