@@ -73,10 +73,20 @@ type BindError struct {
 }
 
 func (e *BindError) Error() string {
-	if e.Field != "" {
+	if e.Field == "" {
+		return fmt.Sprintf("bind from %s: %v", e.Source, e.Err)
+	}
+
+	// MultiError.Error leads with the error of any of its fields, which need not be Field.
+	multiErr, ok := e.Err.(schema.MultiError) //nolint:errorlint // a wrapped MultiError keeps the text around it
+	if !ok || len(multiErr) < 2 || multiErr[e.Field] == nil {
 		return fmt.Sprintf("bind %q from %s: %v", e.Field, e.Source, e.Err)
 	}
-	return fmt.Sprintf("bind from %s: %v", e.Source, e.Err)
+	others := "1 other error"
+	if n := len(multiErr) - 1; n > 1 {
+		others = fmt.Sprintf("%d other errors", n)
+	}
+	return fmt.Sprintf("bind %q from %s: %v (and %s)", e.Field, e.Source, multiErr[e.Field], others)
 }
 
 func (e *BindError) Unwrap() error {
