@@ -50,6 +50,7 @@ var (
 	textMarshalerType   = reflect.TypeFor[encoding.TextMarshaler]()
 	binaryMarshalerType = reflect.TypeFor[encoding.BinaryMarshaler]()
 	cborMarshalerType   = reflect.TypeFor[interface{ MarshalCBOR() ([]byte, error) }]()
+	xmlMarshalerType    = reflect.TypeFor[xml.Marshaler]()
 	bigIntType          = reflect.TypeFor[big.Int]()
 )
 
@@ -149,7 +150,7 @@ func typeSchema(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRegist
 		return reg.customSchemaNotStrict(t, visited)
 	}
 
-	if schema := binarySchema(t, reg.tagKey()); schema != nil {
+	if schema := formatSchema(t, reg.tagKey()); schema != nil {
 		return schema
 	}
 
@@ -166,7 +167,7 @@ func typeSchema(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRegist
 	}
 
 	switch {
-	case isBinary(reg.tagKey()): // the kind decides, as the encoders call no MarshalJSON or MarshalText
+	case hasOwnRules(reg.tagKey()): // the kind decides
 	case reg.bindersDecode():
 		// The binders look only for an UnmarshalText.
 		if readsText(t) {
@@ -234,17 +235,39 @@ func typeSchema(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRegist
 	}
 }
 
-// isBinary reports whether tag names the fields of a binary format, whose encoder has rules of its own for some types.
-func isBinary(tag string) bool { return tag == tagCBOR || tag == tagMsgPack }
+// hasOwnRules reports whether tag names the fields of a format whose encoder has other rules for types than JSON's.
+func hasOwnRules(tag string) bool { return tag == tagCBOR || tag == tagMsgPack || tag == tagXML }
 
-// binarySchema is the schema of a type that the encoder of a binary format writes by a rule of its own. It is nil for
-// one it writes by its kind and for the other formats.
-func binarySchema(t reflect.Type, tag string) map[string]any {
+// formatSchema is the schema of a type that the encoder of such a format writes by a rule of its own. It is nil for one
+// it writes by its kind and for the other formats.
+func formatSchema(t reflect.Type, tag string) map[string]any {
 	switch tag {
 	case tagCBOR:
 		return cborSchema(t)
 	case tagMsgPack:
 		return msgpackSchema(t)
+	case tagXML:
+		return xmlSchema(t)
+	default:
+		return nil
+	}
+}
+
+// xmlSchema is the schema of a type that encoding/xml writes by a rule of its own, or nil for one it writes by its kind.
+// It calls MarshalXML and MarshalText, and writes bytes as the text they are.
+func xmlSchema(t reflect.Type) map[string]any {
+	isList := t.Kind() == reflect.Slice || t.Kind() == reflect.Array
+	switch {
+	case t == timeType:
+		return map[string]any{schemaKeyType: schemaTypeString, schemaKeyFormat: formatDateTime}
+	case implementsMarshaler(t, xmlMarshalerType):
+		return map[string]any{}
+	case t.Implements(textMarshalerType):
+		return map[string]any{schemaKeyType: schemaTypeString}
+	case reflect.PointerTo(t).Implements(textMarshalerType): // not called for every value, as in JSON
+		return map[string]any{}
+	case t.Kind() == reflect.String, isList && t.Elem().Kind() == reflect.Uint8:
+		return map[string]any{schemaKeyType: schemaTypeString}
 	default:
 		return nil
 	}
@@ -366,7 +389,7 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 		}
 		form := maps.Clone(fieldSchema)
 		nullable := applyOpenAPITag(field, fieldSchema)
-		if isBinary(tagKey) && reg.differsFromJSON(field.Type, tagKey, map[reflect.Type]bool{}) {
+		if hasOwnRules(tagKey) && reg.differsFromJSON(field.Type, tagKey, map[reflect.Type]bool{}) {
 			// The tag gives these for the JSON form of the value.
 			for _, key := range [...]string{schemaKeyFormat, schemaKeyExample, schemaKeyEnum, keyDefault, schemaKeyPattern} {
 				delete(fieldSchema, key)
@@ -915,15 +938,18 @@ type validateTarget struct {
 func newValidateTarget(schema map[string]any, typ reflect.Type) validateTarget {
 	// The binders read a byte slice as a list of numbers, whose items the validator counts.
 	bytes := isByteSlice(typ) && schema[schemaKeyType] != schemaTypeArray
-	// JSON writes a byte array as a list, and CBOR as a byte string.
-	bytes = bytes || (derefType(typ).Kind() == reflect.Array && schema[schemaKeyFormat] == formatByte)
-	return validateTarget{
+	// JSON writes a byte array as a list, and the other formats as a byte string or a text.
+	bytes = bytes || (isByteArray(typ) && schema[schemaKeyType] == schemaTypeString)
+	target := validateTarget{
 		schema:  schema,
 		typ:     typ,
 		bytes:   bytes,
 		base64:  bytes && !marshalsItself(derefType(typ)),
 		pointer: typ.Kind() == reflect.Pointer,
 	}
+	// XML has the bytes as they are, in a schema without a format.
+	target.base64 = target.base64 && schema[schemaKeyFormat] != nil
+	return target
 }
 
 // dive is the target for the elements of a list or the values of a map, which the rules after
@@ -1152,6 +1178,11 @@ func holdsFileHeaders(t reflect.Type) bool {
 		t = derefType(t.Elem())
 	}
 	return t == fileHeaderType
+}
+
+func isByteArray(t reflect.Type) bool {
+	t = derefType(t)
+	return t.Kind() == reflect.Array && t.Elem().Kind() == reflect.Uint8
 }
 
 func isByteSlice(t reflect.Type) bool {
