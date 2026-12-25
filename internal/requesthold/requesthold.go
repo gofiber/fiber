@@ -127,7 +127,8 @@ func first(ctx *fasthttp.RequestCtx, hd *hold) {
 
 // NewFastHTTPHandler is fasthttpadaptor.NewFastHTTPHandler(h) that does not let the RequestCtx be reused while h
 // still runs, hands h the lines of a repeated header in the order they were received, and gives h's request the
-// context, the path values and the pattern Offer left for it (see Context). A panic of h that has not flushed is
+// context, the path values and the pattern Offer left for it (see Context). The header h writes to holds what the
+// Fiber handlers in front of it set on the response (see carriedHeader). A panic of h that has not flushed is
 // answered for with an error the offer's Failure returns, rather than going on, and one of an h that hijacked the
 // connection ends with h (see Context.recordPanic).
 func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
@@ -148,8 +149,12 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 		hc := handOver(ctx, r)
 		hc.writer.ResponseWriter = w
 		hc.writer.hold = hd
+		hc.writer.carried.carry(&ctx.Response.Header, w.Header())
 		defer func() { hc.recordPanic(recover()) }()
 		h.ServeHTTP(&hc.writer, r)
+		if !hc.writer.tookOver() { // the connection is the handler's then, and the RequestCtx may serve another request
+			hc.writer.carried.settle(w.Header())
+		}
 	}))
 	return func(ctx *fasthttp.RequestCtx) {
 		// What the caller offered, which the handler's goroutine takes, and where its panic is answered for.
@@ -196,8 +201,9 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 // connection over through its Hijack, whether it asserts http.Hijacker or asks http.ResponseController.
 type watchedWriter struct {
 	http.ResponseWriter
-	hold     *hold       // the hold of the request, nil when there is none
-	hijacked atomic.Bool // the handler took the connection over
+	hold     *hold         // the hold of the request, nil when there is none
+	carried  carriedHeader // the header the Fiber handlers in front left on the response
+	hijacked atomic.Bool   // the handler took the connection over
 }
 
 // tookOver reports whether the handler took the connection over, which is when fasthttpadaptor reads the RequestCtx
@@ -210,6 +216,9 @@ func (w *watchedWriter) tookOver() bool {
 // Flush flushes as fasthttpadaptor's writer does, which streams the response from the first flush on.
 func (w *watchedWriter) Flush() {
 	if flusher, ok := w.ResponseWriter.(http.Flusher); ok {
+		if !w.tookOver() {
+			w.carried.settle(w.Header())
+		}
 		flusher.Flush()
 	}
 }
