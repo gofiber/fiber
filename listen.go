@@ -162,7 +162,7 @@ type ListenConfig struct {
 	// On Windows children are always killed immediately. This only applies when
 	// EnablePrefork is true.
 	//
-	// Default: 5 * time.Second
+	// Default: 5 * time.Second plus ShutdownDelay
 	PreforkShutdownGracePeriod time.Duration `json:"prefork_shutdown_grace_period"`
 
 	// FileMode to set for Unix Domain Socket (ListenerNetwork must be "unix")
@@ -229,6 +229,10 @@ func listenConfigDefault(config ...ListenConfig) ListenConfig {
 
 	if cfg.ShutdownTimeout == 0 {
 		cfg.ShutdownTimeout = 10 * time.Second
+	}
+
+	if cfg.PreforkShutdownGracePeriod == 0 {
+		cfg.PreforkShutdownGracePeriod = 5*time.Second + max(cfg.ShutdownDelay, 0)
 	}
 
 	return cfg
