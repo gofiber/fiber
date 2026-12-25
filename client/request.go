@@ -621,7 +621,9 @@ func (r *Request) AddFileWithReader(name string, reader io.ReadCloser) *Request 
 	return r
 }
 
-// AddFiles adds multiple files at once.
+// AddFiles adds multiple files at once. The request takes them over: when it is
+// reset or released, it clears them and closes their readers. Add a file to one
+// request only, and do not release it yourself.
 func (r *Request) AddFiles(files ...*File) *Request {
 	r.files = append(r.files, files...)
 	r.resetBody(filesBody)
@@ -735,6 +737,21 @@ func (r *Request) Send() (*Response, error) {
 // Reset clears the Request object, returning it to its default state.
 // Used by ReleaseRequest to recycle the object.
 func (r *Request) Reset() {
+	// Clear every file, but put none into the pool: a caller who still holds one, or added
+	// it twice or to another request, would share it with the next request that gets it.
+	// This comes first because closing a reader may still change the request. The second
+	// pass clears the files added that way; what these add in turn is dropped.
+	noFiles := r.files[:0]
+	for range 2 {
+		files := r.files
+		r.files = nil
+		for i, f := range files {
+			files[i] = nil
+			f.Reset()
+		}
+	}
+	r.files = noFiles
+
 	r.client = nil
 	r.clientOwned = false
 	r.url = ""
@@ -752,13 +769,6 @@ func (r *Request) Reset() {
 	r.clientHeaderKeys = r.clientHeaderKeys[:0]
 	r.generatedContentType = ""
 	r.hostHeaderSent = false
-
-	files := r.files
-	r.files = r.files[:0]
-	for i, f := range files {
-		files[i] = nil
-		ReleaseFile(f)
-	}
 
 	r.formData.Reset()
 	r.path.Reset()
@@ -1159,6 +1169,7 @@ func SetFileReader(r io.ReadCloser) SetFileFunc {
 }
 
 // AcquireFile returns a (pooled) File object and applies the provided SetFileFunc functions to it.
+// Return it with ReleaseFile, unless it was added to a request, see Request.AddFiles.
 func AcquireFile(setter ...SetFileFunc) *File {
 	fv := filePool.Get()
 	if fv != nil {

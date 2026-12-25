@@ -996,7 +996,7 @@ fmt.Println(string(resp.Body()))
 
 ### AddFiles
 
-**AddFiles** adds multiple files to the request at once.
+**AddFiles** adds multiple files to the request at once. The request takes them over: when it is reset or released, it clears them and closes their readers. Add a file to one request only, and do not release it yourself.
 
 ```go title="Signature"
 func (r *Request) AddFiles(files ...*File) *Request
@@ -1489,7 +1489,7 @@ When the request is sent, a file with a path but no name takes the base name of 
 
 ### AcquireFile
 
-**AcquireFile** returns a `File` from the pool and applies any provided `SetFileFunc` functions to it. Release it with `ReleaseFile` when done. A file that you add to a request is released together with the request, so do not release it yourself in that case.
+**AcquireFile** returns a `File` from the pool and applies any provided `SetFileFunc` functions to it. Release it with `ReleaseFile` when done, unless you add it to a request, which takes it over: see [AddFiles](#addfiles).
 
 ```go title="Signature"
 func AcquireFile(setter ...SetFileFunc) *File

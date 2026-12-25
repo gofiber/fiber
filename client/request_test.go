@@ -1662,6 +1662,71 @@ func Test_Request_FileReaderClosedOnFailure(t *testing.T) {
 	})
 }
 
+// closeFunc is an empty file reader that calls the function when it is closed.
+type closeFunc func()
+
+func (closeFunc) Read([]byte) (int, error) { return 0, io.EOF }
+
+func (f closeFunc) Close() error {
+	f()
+	return nil
+}
+
+// A request puts none of its files into the pool. The caller may still hold one, and handing it out
+// again would put one file into two requests.
+func Test_Request_Reset_PoolsNoFile(t *testing.T) {
+	t.Parallel()
+	for name, release := range map[string]func(t *testing.T) *File{
+		"the caller's file, added twice in each of two calls": func(t *testing.T) *File {
+			t.Helper()
+			file := AcquireFile(SetFileName("a.txt"), SetFileReader(io.NopCloser(strings.NewReader("a"))))
+			client := New().SetDial(func(string) (net.Conn, error) { return nil, io.ErrClosedPipe })
+			for _, want := range []error{io.ErrClosedPipe, ErrFileNoName} {
+				_, err := client.Post("http://example.com/", Config{File: []*File{file, file}})
+				require.ErrorIs(t, err, want)
+			}
+			return file
+		},
+		"the request's own file": func(*testing.T) *File {
+			req := AcquireRequest().AddFile("a.txt")
+			defer ReleaseRequest(req)
+			return req.File("a.txt")
+		},
+		"a file added by closing a reader": func(*testing.T) *File {
+			req, file := AcquireRequest(), AcquireFile(SetFileName("late.txt"))
+			ReleaseRequest(req.AddFileWithReader("a.txt", closeFunc(func() { req.AddFiles(file) })))
+			return file
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			for range 16 { // with -race, the pool drops some of the files it is given
+				file := release(t)
+				for range 8 {
+					require.NotSame(t, file, AcquireFile())
+				}
+			}
+		})
+	}
+}
+
+func Test_Request_Reset_DropsFileAddedByClose(t *testing.T) {
+	t.Parallel()
+	req, closes := clientTestBRequest(t), 0
+	var addFiles closeFunc
+	addFiles = func() {
+		closes++
+		if closes < 10 { // an endless Reset fails the test instead of blocking it
+			req.AddFileWithReader("resets.txt", closeFunc(req.Reset)).AddFileWithReader("adds.txt", addFiles)
+		}
+	}
+	req.AddFileWithReader("a.txt", addFiles).AddFile("b.txt")
+	req.Reset()
+	require.Equal(t, 2, closes, "the added files are closed as well, but not the ones that these add")
+	require.Empty(t, req.files)
+	require.Equal(t, noBody, req.bodyType)
+}
+
 func Test_Request_Reset_PreservesFilesCapacityAndClearsPointers(t *testing.T) {
 	t.Parallel()
 	req := clientTestBRequest(t)
