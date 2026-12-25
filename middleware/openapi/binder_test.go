@@ -1,10 +1,16 @@
 package openapi
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"maps"
+	"math/big"
 	"mime/multipart"
+	"net"
+	"net/http/httptest"
+	"net/netip"
+	"net/url"
 	"reflect"
 	"slices"
 	"strconv"
@@ -1105,6 +1111,126 @@ func Test_OpenAPI_CBORAndMsgPackNames(t *testing.T) {
 	require.Equal(t, componentRef("plainNames"), schemaOf("application/vnd.x+cbor; v=1"))
 	require.Equal(t, componentRef("plainNames_msgpack"), schemaOf(fiber.MIMEApplicationMsgPack))
 	require.Equal(t, componentRef("plainNames_msgpack"), schemaOf("application/x-msgpack"))
+}
+
+// cborLevel, cborRecord and cborID are texts in JSON. CBOR writes the kind of each, or its bytes.
+type (
+	cborLevel  int
+	cborRecord struct {
+		Size int `json:"size"`
+	}
+	cborID [4]byte
+)
+
+func (cborLevel) MarshalText() ([]byte, error)  { return []byte("low"), nil }
+func (*cborLevel) UnmarshalText([]byte) error   { return nil }
+func (cborRecord) MarshalText() ([]byte, error) { return []byte("record"), nil }
+func (*cborRecord) UnmarshalText([]byte) error  { return nil }
+func (cborID) MarshalText() ([]byte, error)     { return []byte("id"), nil }
+func (*cborID) UnmarshalText([]byte) error      { return nil }
+
+// cborByte is a byte with a text of its own, which CBOR ignores in a list.
+type cborByte byte
+
+func (cborByte) MarshalText() ([]byte, error) { return []byte("b"), nil }
+
+// cborNames is a text in JSON as well as in CBOR.
+type cborNames string
+
+func (cborNames) MarshalText() ([]byte, error) { return []byte("name"), nil }
+
+// cborOwn writes its own CBOR.
+type cborOwn struct{}
+
+func (cborOwn) MarshalCBOR() ([]byte, error) { return []byte{0x61, 'x'}, nil }
+func (*cborOwn) UnmarshalCBOR([]byte) error  { return nil }
+
+type cborField[T any] struct {
+	Value T `json:"value"`
+}
+
+type cborQuoted struct {
+	Value int `json:"value,string"`
+}
+
+type cborTagged struct {
+	Value cborLevel `json:"value" cbor:"value"`
+}
+
+type cborExample struct {
+	Value cborLevel `json:"value" openapi:"description:Severity,example:low,enum:low|high,format:level"`
+}
+
+func Test_OpenAPI_CBORTypes(t *testing.T) {
+	t.Parallel()
+	num, text, data := uint64(0), "", []byte{}
+	bytesSchema := map[string]any{"type": "string", "format": "byte"}
+	for name, tc := range map[string]struct {
+		model, want, writes any
+		shared              bool // the JSON component describes CBOR too
+	}{
+		"int with a text":     {model: cborField[cborLevel]{Value: 1}, want: integerSchema, writes: num},
+		"list of them":        {model: cborField[[]cborLevel]{Value: []cborLevel{1}}, want: map[string]any{"type": "array", "items": integerSchema}, writes: []any{}},
+		"with a cbor tag":     {model: cborTagged{Value: 1}, want: integerSchema, writes: num},
+		"text of the tag":     {model: cborExample{Value: 1}, want: map[string]any{"type": "integer", "description": "Severity"}, writes: num},
+		"struct with a text":  {model: cborField[cborRecord]{}, want: componentRef("cborRecord_cbor"), writes: map[any]any{}},
+		"byte array, text":    {model: cborField[cborID]{}, want: bytesSchema, writes: data},
+		"byte array":          {model: cborField[[4]byte]{}, want: bytesSchema, writes: data},
+		"list of a byte type": {model: cborField[[]cborByte]{Value: []cborByte{1}}, want: bytesSchema, writes: data},
+		"net.IP":              {model: cborField[net.IP]{Value: net.IP{127, 0, 0, 1}}, want: bytesSchema, writes: data},
+		"netip.Addr":          {model: cborField[netip.Addr]{Value: netip.MustParseAddr("127.0.0.1")}, want: bytesSchema, writes: data},
+		"url.URL":             {model: cborField[url.URL]{}, want: bytesSchema, writes: data},
+		"json.RawMessage":     {model: cborField[json.RawMessage]{Value: json.RawMessage("1")}, want: bytesSchema, writes: data},
+		"json.Number":         {model: cborField[json.Number]{Value: "1"}, want: stringSchema, writes: text},
+		"quoted number":       {model: cborQuoted{Value: 1}, want: integerSchema, writes: num},
+		"big.Int":             {model: cborField[*big.Int]{Value: big.NewInt(1)}, want: map[string]any{"type": []any{"integer", "null"}}, writes: num},
+		"time.Time":           {model: cborField[time.Time]{Value: time.Unix(1, 0)}, want: integerSchema, writes: num},
+		"own CBOR":            {model: cborField[cborOwn]{}, want: map[string]any{}, writes: text},
+		"string with a text":  {model: cborField[cborNames]{}, want: stringSchema, shared: true, writes: text},
+		"[]byte":              {model: cborField[[]byte]{Value: []byte{1}}, want: bytesSchema, shared: true, writes: data},
+		"any":                 {model: cborField[any]{Value: "a"}, want: map[string]any{}, shared: true, writes: text},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New(fiber.Config{CBOREncoder: cbor.Marshal, CBORDecoder: cbor.Unmarshal})
+			Doc(app.Post("/x", func(c fiber.Ctx) error {
+				return c.Bind().CBOR(reflect.New(reflect.TypeOf(tc.model)).Interface())
+			})).Accepts(tc.model, fiber.MIMEApplicationJSON, fiber.MIMEApplicationCBOR)
+			spec := modelSpec(t, app)
+			forJSON, _ := formEntry(t, spec, "/x", fiber.MIMEApplicationJSON)
+			forCBOR, schema := formEntry(t, spec, "/x", fiber.MIMEApplicationCBOR)
+			if tc.shared {
+				require.Equal(t, forJSON["schema"], forCBOR["schema"])
+			}
+			require.Equal(t, tc.want, requireMap(t, schema["properties"])["value"])
+
+			// The encoder writes what the schema says, and the decoder takes it.
+			body, err := cbor.Marshal(tc.model)
+			require.NoError(t, err)
+			var written map[string]any
+			require.NoError(t, cbor.Unmarshal(body, &written))
+			require.IsType(t, tc.writes, written["value"])
+			req := httptest.NewRequest(fiber.MethodPost, "/x", bytes.NewReader(body))
+			req.Header.Set(fiber.HeaderContentType, fiber.MIMEApplicationCBOR)
+			apptest.Expect(t, app, req, fiber.StatusOK)
+		})
+	}
+}
+
+// cborUnread has types CBOR writes in another way than JSON, but only in fields that are no part of a request body.
+type cborUnread struct {
+	Since  time.Time `query:"since"`
+	Hidden time.Time `json:"-"`
+	at     time.Time
+	Name   string `json:"name"`
+}
+
+func Test_OpenAPI_CBORSharesTheJSONComponent(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	Doc(app.Post("/x", listUsers)).Accepts(cborUnread{at: time.Time{}}, fiber.MIMEApplicationJSON, fiber.MIMEApplicationCBOR)
+	spec := modelSpec(t, app)
+	require.Equal(t, []string{"cborUnread_request"}, rfKeys(componentsOf(t, spec)))
 }
 
 // providedNames describes itself by a model with cbor tags.

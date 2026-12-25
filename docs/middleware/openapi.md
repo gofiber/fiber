@@ -356,7 +356,9 @@ The model provides:
   `msgpack` tags, so a field without one keeps its Go name. A struct used for
   several formats gets a component for each, with the suffix `_form`, `_xml`,
   `_cbor` or `_msgpack`; one a parameter refers to gets `_query`, `_header`,
-  `_cookie` or `_uri`. A CBOR body without `cbor` tags shares the JSON component.
+  `_cookie` or `_uri`. A CBOR body shares the JSON component unless the struct
+  reaches a `cbor` tag or a type that CBOR writes differently; see
+  [CBOR bodies](#cbor-bodies).
 - Nullability: pointer fields are nullable, spelled for the document's
   version, and so are the pointer elements of a list or map, such as the items
   of a `[]*string`. Slice and map fields are not, though a nil one marshals as
@@ -1892,6 +1894,32 @@ becomes a bare `{"type": "object"}`.
 A slice or map field is documented as non-null, but `encoding/json` writes a nil
 one as `null`: tag it `omitempty` or keep it non-nil (`Items: []Item{}`), and use
 a pointer field for a value meant to be `null`.
+
+#### CBOR bodies
+
+A CBOR body is described as `github.com/fxamacker/cbor/v2` writes it with its
+default options. It ignores `MarshalJSON`, `MarshalText` and `json:",string"`, so
+these types differ from the table above:
+
+| Go type | OpenAPI type |
+|:--------|:-------------|
+| implements `cbor.Marshaler` | `{}` (custom output cannot be predicted) |
+| implements `encoding.BinaryMarshaler`, such as `netip.Addr` or `url.URL` | `string` (format: `byte`), a CBOR byte string |
+| implements only `json.Marshaler` or `encoding.TextMarshaler` | the schema of its kind |
+| a slice or array of bytes, such as `[16]byte`, `net.IP` or `json.RawMessage` | `string` (format: `byte`), a CBOR byte string |
+| `json.Number` | `string` |
+| a number or boolean with `json:",string"` | `integer`, `number` or `boolean` |
+| `time.Time` | `integer`, the Unix time in seconds |
+| `big.Int` | `integer` |
+
+For a field that differs, the `example`, `enum`, `default`, `format` and `pattern`
+of its `openapi` tag are left out of the CBOR schema, as they describe the JSON
+value. A zero `time.Time` is written as `null`: tag it `omitzero` or use a pointer.
+
+The middleware does not see the options of your encoder. If it is set up
+differently, for example to write times as text, give the type a
+[schema of its own](#types-that-describe-themselves), which applies to every
+format.
 
 #### Parameters and forms
 
