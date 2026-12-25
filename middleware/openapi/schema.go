@@ -375,7 +375,10 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 				}
 			}
 		}
-		applyValidateTag(field, fieldSchema)
+		// The rules check the Go value, which says nothing about the bytes a MarshalBinary returns.
+		if typ := derefType(field.Type); tagKey != tagCBOR || !implementsMarshaler(typ, binaryMarshalerType) || hasCustomSchema(typ, reg) {
+			applyValidateTag(field, fieldSchema)
+		}
 		applyXMLTag(fieldSchema, tagInfo, reg)
 		fieldExample, hasExample := propertyExample(fieldSchema, reg)
 		// A nil pointer is written as null; an uploaded file part is never null, and no parameter carries a null.
