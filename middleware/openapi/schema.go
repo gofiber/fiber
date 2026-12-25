@@ -46,6 +46,8 @@ var (
 	jsonUnmarshalerType = reflect.TypeFor[json.Unmarshaler]()
 	textUnmarshalerType = reflect.TypeFor[encoding.TextUnmarshaler]()
 	textMarshalerType   = reflect.TypeFor[encoding.TextMarshaler]()
+	// validatorValuerType is the Valuer interface of go-playground/validator, which compares what the method returns.
+	validatorValuerType = reflect.TypeFor[interface{ ValidatorValue() any }]()
 )
 
 // openapiDirectiveRe finds each directive's start; a value runs to the next one.
@@ -845,7 +847,7 @@ func newValidateTarget(schema map[string]any, typ reflect.Type) validateTarget {
 		typ:     typ,
 		bytes:   bytes,
 		base64:  bytes && !marshalsItself(derefType(typ)),
-		ownForm: !bytes && hasOwnForm(schema, derefType(typ)),
+		ownForm: !bytes && hasOwnForm(schema, derefType(typ)) && !validatedAsText(typ),
 		pointer: typ.Kind() == reflect.Pointer,
 	}
 }
@@ -864,6 +866,18 @@ func hasOwnForm(schema map[string]any, t reflect.Type) bool {
 	default:
 		return false
 	}
+}
+
+// validatedAsText reports whether a type that chooses its own form also hands the validator the value to compare, which
+// is taken to be that form. A method of the pointer only counts for a pointer, as in the validator.
+func validatedAsText(typ reflect.Type) bool {
+	t := derefType(typ)
+	return choosesForm(t) && (typ.Implements(validatorValuerType) || t.Implements(validatorValuerType))
+}
+
+// choosesForm reports whether t writes or reads a form of its own, which a json:",string" number does not.
+func choosesForm(t reflect.Type) bool {
+	return marshalsItself(t) || readsText(t)
 }
 
 // dive is the target for the elements of a list or the values of a map, which the rules after
@@ -919,10 +933,10 @@ func (t *validateTarget) apply(key, value string) {
 		t.bound(value, lowerBound)
 		t.bound(value, upperBound)
 	case ruleOneOf:
-		if !t.comparedAsJSON() {
+		values := splitRuleParams(value)
+		if !t.comparedWith(values...) {
 			return
 		}
-		values := splitRuleParams(value)
 		enum := make([]any, len(values))
 		for i, v := range values {
 			enum[i] = inferExampleValue(v, t.schema)
@@ -975,6 +989,34 @@ func (t *validateTarget) comparedAsJSON() bool {
 	return !t.bytes && !t.ownForm
 }
 
+// comparedWith reports whether the values of a oneof, eq or ne rule are compared with the value the schema describes.
+// One the Go kind cannot hold, such as "debug" for a number, can only be meant for the text of a type that a function
+// given to the validator's RegisterCustomTypeFunc turns into it: the validator panics on it otherwise, or never matches.
+func (t *validateTarget) comparedWith(values ...string) bool {
+	if t.comparedAsJSON() {
+		return true
+	}
+	typ := derefType(t.typ)
+	return t.ownForm && choosesForm(typ) && slices.ContainsFunc(values, func(value string) bool {
+		return !holdsOperand(typ, value)
+	})
+}
+
+// holdsOperand reports whether the validator can read value for eq and ne on a number, a boolean, a list or a map.
+func holdsOperand(t reflect.Type, value string) bool {
+	var err error
+	switch t.Kind() {
+	case reflect.Bool:
+		_, err = strconv.ParseBool(value)
+	case reflect.Array:
+		_, err = strconv.ParseInt(value, 0, 64)
+	default:
+		_, ok := ruleOperand(value, t)
+		return ok
+	}
+	return err == nil
+}
+
 // pattern adds a regular expression to a string, unless it has one: a schema holds a single pattern.
 func (t *validateTarget) pattern(expression string) {
 	if t.schema[schemaKeyType] != schemaTypeString || !t.comparedAsJSON() {
@@ -988,7 +1030,7 @@ func (t *validateTarget) pattern(expression string) {
 // single is the one-value enum a scalar must equal, or nil for a schema that is not a scalar
 // or whose JSON form is not the value compared ([]byte lengths and values with a form of their own).
 func (t *validateTarget) single(value string) []any {
-	if !t.comparedAsJSON() {
+	if !t.comparedWith(value) {
 		return nil
 	}
 	switch t.schema[schemaKeyType] {

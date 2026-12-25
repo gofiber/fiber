@@ -2019,9 +2019,13 @@ or a map with a `MarshalText` or a `MarshalJSON`, such as a `type Level int`
 written as `"debug"`, and for one a parameter or a form reads with an
 `UnmarshalText`: the validator compares the Go value and not its text, so the
 bounds, `enum` and `pattern` rules are left out. List the texts with the
-`openapi` tag instead: `openapi:"enum:debug|info"`. Rules after `dive` treat an
-element as they would a field of its type, so a `[]byte` element gets base64
-counts and `omitempty` keeps every rule on a pointer element.
+`openapi` tag instead: `openapi:"enum:debug|info"`. The rules stay for a type
+that hands the validator its text: all of them when it has a `ValidatorValue`
+method, which is taken to return that text, and otherwise `oneof`, `eq` and `ne`
+with a value its Go kind cannot hold, such as `oneof=debug info` on a number, as
+used with `RegisterCustomTypeFunc`. Rules after `dive` treat an element as they
+would a field of its type, so a `[]byte` element gets base64 counts and
+`omitempty` keeps every rule on a pointer element.
 
 The tag is read with the validator's syntax. A rule with alternatives, such as
 `eq=red|eq=blue`, is one the schema leaves out, as any of them may hold, and

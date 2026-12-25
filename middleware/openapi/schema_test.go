@@ -1215,10 +1215,84 @@ func Test_OpenAPI_ValidateRulesOnValuesWithTheirOwnForm(t *testing.T) {
 	}, requireProps(t, SchemaOf(validateOwnFormModel{})))
 }
 
+// validateNamed is a validateLevel that hands the validator its name.
+type validateNamed int
+
+func (n validateNamed) MarshalText() ([]byte, error) { return validateLevel(n).MarshalText() }
+
+func (n validateNamed) ValidatorValue() any {
+	text, err := n.MarshalText()
+	if err != nil {
+		return nil
+	}
+	return string(text)
+}
+
+// validateNamedPointer hands the validator its name only behind a pointer.
+type validateNamedPointer int
+
+func (validateNamedPointer) MarshalText() ([]byte, error) { return []byte("debug"), nil }
+
+func (*validateNamedPointer) ValidatorValue() any { return "debug" }
+
+// validateQuoted is written as a number, whatever it hands the validator.
+type validateQuoted int
+
+func (validateQuoted) ValidatorValue() any { return "debug" }
+
+// validateFlag is a boolean that is written as a text.
+type validateFlag bool
+
+func (validateFlag) MarshalText() ([]byte, error) { return []byte("on"), nil }
+
+type validateTextValueModel struct {
+	PointerValuer *validateNamedPointer `json:"pointer_valuer" validate:"max=5"`
+	List          []validateNamed       `json:"list" validate:"dive,ne=unset"`
+	OneOf         validateLevel         `json:"one_of" validate:"oneof=debug info critical"`
+	Eq            validateLevel         `json:"eq" validate:"eq=debug"`
+	Ne            validateLevel         `json:"ne" validate:"ne=unset"`
+	Bounds        validateLevel         `json:"bounds" validate:"oneof=debug info,max=5"`
+	Valuer        validateNamed         `json:"valuer" validate:"oneof=debug info,max=5"`
+	Pattern       validateNamed         `json:"pattern" validate:"startswith=de"`
+	ValueValuer   validateNamedPointer  `json:"value_valuer" validate:"max=5"`
+	Quoted        validateQuoted        `json:"quoted,string" validate:"oneof=debug info,max=5"`
+	Plain         int                   `json:"plain,string" validate:"oneof=debug info"`
+	Switch        validateSwitch        `json:"switch" validate:"oneof=on off"`
+	ID            validateID            `json:"id" validate:"ne=0123456789abcdef0123456789abcdef"`
+	Flag          validateFlag          `json:"flag" validate:"eq=on"`
+	FlagValue     validateFlag          `json:"flag_value" validate:"eq=true"`
+}
+
+func Test_OpenAPI_ValidateRulesOnTextHandedToTheValidator(t *testing.T) {
+	t.Parallel()
+	// The validator compares the text of a type with a ValidatorValue method or a RegisterCustomTypeFunc function. The
+	// schema only sees the method, and tells the function by a value that the Go kind cannot hold.
+	text, texts := rfM{"type": "string"}, func(values ...any) rfM { return rfM{"type": "string", "enum": values} }
+	not := func(value any) rfM { return rfM{"type": "string", "not": rfM{"enum": []any{value}}} }
+	require.Equal(t, map[string]any{
+		"one_of":         texts("debug", "info", "critical"),
+		"eq":             texts("debug"),
+		"ne":             not("unset"),
+		"bounds":         texts("debug", "info"),
+		"valuer":         rfM{"type": "string", "enum": []any{"debug", "info"}, "maxLength": int64(5)},
+		"list":           rfM{"type": "array", "items": not("unset")},
+		"pattern":        rfM{"type": "string", "pattern": "^de"},
+		"pointer_valuer": rfM{"type": "string", "maxLength": int64(5)},
+		"value_valuer":   text,
+		"quoted":         text,
+		"plain":          text,
+		"switch":         rfM{"enum": []any{"on", "off"}},
+		"id":             not("0123456789abcdef0123456789abcdef"),
+		"flag":           texts("on"),
+		"flag_value":     text,
+	}, requireProps(t, SchemaOf(validateTextValueModel{})))
+}
+
 func Test_OpenAPI_ValidateRulesOnParametersReadFromText(t *testing.T) {
 	t.Parallel()
 	type filter struct {
 		Level validateLevel `query:"level" validate:"oneof=1 2 3"`
+		Name  validateLevel `query:"name" validate:"oneof=debug info"`
 		Plain int           `query:"plain" validate:"oneof=1 2 3"`
 	}
 	spec := rfSpec(t, func(app *fiber.App) { Doc(app.Get("/logs", listUsers)).Params(ParamInQuery, filter{}) })
@@ -1229,6 +1303,7 @@ func Test_OpenAPI_ValidateRulesOnParametersReadFromText(t *testing.T) {
 	}
 	require.Equal(t, map[any]any{
 		"level": rfM{"type": "string"},
+		"name":  rfM{"type": "string", "enum": []any{"debug", "info"}},
 		"plain": rfM{"type": "integer", "enum": []any{float64(1), float64(2), float64(3)}},
 	}, schemas)
 }
