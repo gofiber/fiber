@@ -42,6 +42,47 @@ func Test_URIBinding_Bind(t *testing.T) {
 	b.Reset()
 }
 
+func Test_URIBinding_Bind_WildcardAliases(t *testing.T) {
+	t.Parallel()
+	b := &URIBinding{}
+
+	params := []string{"*1", "+1"}
+	lookup := func(key string, _ ...string) string {
+		switch key {
+		case "*1":
+			return "docs/readme.md"
+		case "+1":
+			return "static/app.js"
+		default:
+			return ""
+		}
+	}
+
+	var aliased struct {
+		Star string `uri:"*"`
+		Plus string `uri:"+"`
+	}
+	require.NoError(t, b.Bind(params, lookup, &aliased))
+	require.Equal(t, "docs/readme.md", aliased.Star)
+	require.Equal(t, "static/app.js", aliased.Plus)
+
+	var indexed struct {
+		Star string `uri:"*1"`
+		Plus string `uri:"+1"`
+	}
+	require.NoError(t, b.Bind(params, lookup, &indexed))
+	require.Equal(t, "docs/readme.md", indexed.Star)
+	require.Equal(t, "static/app.js", indexed.Plus)
+
+	var m map[string]string
+	require.NoError(t, b.Bind(params, lookup, &m))
+	require.Equal(t, map[string]string{"*1": "docs/readme.md", "+1": "static/app.js"}, m)
+
+	var ms map[string][]string
+	require.NoError(t, b.Bind(params, lookup, &ms))
+	require.Equal(t, map[string][]string{"*1": {"docs/readme.md"}, "+1": {"static/app.js"}}, ms)
+}
+
 func Benchmark_URIBinding_Bind(b *testing.B) {
 	b.ReportAllocs()
 
