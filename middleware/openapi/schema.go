@@ -95,9 +95,10 @@ var boundKeywords = map[string][2]string{
 // readOnly, writeOnly, deprecated) and `validate` (required, min, max, len, gte, lte,
 // oneof, common formats). Nested structs are inlined here, unlike in the route helpers.
 //
-// The schema describes the JSON the server writes, except that a pointer does not allow null. For a request body,
-// pass the model itself to the route helper: SchemaOf also lists the fields a request carries elsewhere, such as one
-// tagged `uri:"id"`. Use SchemaOf when you want the schema as a map, for example to edit it.
+// The schema describes the JSON the server writes, except that it does not allow the null written for a nil pointer,
+// slice or map. For a request body, pass the model itself to the route helper: SchemaOf also lists the fields a request
+// carries elsewhere, such as one tagged `uri:"id"`. Use SchemaOf when you want the schema as a map, for example to
+// edit it.
 func SchemaOf(v any) map[string]any {
 	t := reflect.TypeOf(v)
 	if t == nil {
