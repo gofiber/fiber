@@ -1334,6 +1334,7 @@ func Test_OpenAPI_XMLTypes(t *testing.T) {
 		"struct with a JSON":  {model: xmlField[jsonOnly]{}, want: componentRef("jsonOnly_xml"), writes: "<size>0</size>"},
 		"JSON and a text":     {model: xmlField[jsonText]{}, want: stringSchema, writes: "text"},
 		"int with a text":     {model: xmlField[cborLevel]{}, want: stringSchema, writes: "low"},
+		"pointer text":        {model: xmlField[ptrTextID]{}, want: map[string]any{}, writes: "<V>0</V>"},
 		"own XML":             {model: xmlField[xmlOwn]{}, want: map[string]any{}, writes: "own"},
 		"[]byte":              {model: xmlField[[]byte]{Value: []byte("a b")}, want: stringSchema, writes: "a b"},
 		"counted []byte":      {model: xmlCounted{Value: []byte("abcd")}, want: map[string]any{"type": "string", "description": "Raw"}, writes: "abcd"},
