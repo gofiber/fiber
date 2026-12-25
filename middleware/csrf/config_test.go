@@ -287,3 +287,12 @@ func Test_CSRF_CookieConfig_Validation(t *testing.T) {
 		})
 	}
 }
+
+// conventions:ignore parallel: changes the package-global ConfigDefault, which other tests read
+func Test_CSRF_CookieConfig_Validation_ConfigDefault(t *testing.T) { //nolint:paralleltest // changes ConfigDefault
+	original := ConfigDefault
+	defer func() { ConfigDefault = original }()
+	ConfigDefault.CookieDomain = "localhost:3000"
+	defer func() { require.Contains(t, recover(), "Cookie.Domain") }()
+	New()
+}

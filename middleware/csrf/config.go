@@ -153,6 +153,7 @@ func defaultErrorHandler(_ fiber.Ctx, _ error) error {
 func configDefault(config ...Config) Config {
 	// Return default config if nothing provided
 	if len(config) < 1 {
+		validateCookie(&ConfigDefault)
 		return ConfigDefault
 	}
 
