@@ -90,6 +90,10 @@ func Test_ConfigPanics(t *testing.T) {
 		{name: "empty label", fn: entry("a..b")},
 		{name: "leading hyphen", fn: entry("-bad.com")},
 		{name: "path", fn: entry("example.com/api")},
+		{name: "port only", fn: entry(":3000"), msg: "hostauthorization: invalid host :3000: no hostname"},
+		{name: "wildcard dot only", fn: entry("*."), msg: "hostauthorization: invalid host *.: no hostname"},
+		{name: "wildcard port only", fn: entry("*.:443"), msg: "hostauthorization: invalid host *.:443: no hostname"},
+		{name: "dot only", fn: entry("."), msg: "hostauthorization: invalid host .: no hostname"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

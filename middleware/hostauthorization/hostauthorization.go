@@ -54,7 +54,7 @@ func parseAllowedHosts(hosts []string) parsedHosts {
 		var isIP bool
 		h, isIP = normalizeEntry(entry, h)
 		if h == "" {
-			continue
+			panic(invalidEntry(entry, "no hostname"))
 		}
 		if isWildcard && isIP {
 			panic(invalidEntry(entry, "subdomain wildcards take a domain name, not an IP address"))
