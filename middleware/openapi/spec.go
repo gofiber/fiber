@@ -541,7 +541,7 @@ func (b *specBuilder) declareParameters(r *fiber.Route, facts *routeFacts) {
 	var inferred []RouteParameter
 	if facts.chain.has(kindCSRF) && !isSafeMethod(r.Method) {
 		inferred = append(inferred, csrfParameter(b.cfg.CSRFHeader))
-		inferred[len(inferred)-1].Required = facts.always.has(kindCSRF)
+		inferred[len(inferred)-1].conditional = !facts.always.has(kindCSRF)
 	}
 	if facts.chain.has(kindIdempotency) && !isSafeMethod(r.Method) {
 		inferred = append(inferred, idempotencyParameter(b.cfg.IdempotencyKeyHeader))
@@ -554,7 +554,7 @@ func (b *specBuilder) declareParameters(r *fiber.Route, facts *routeFacts) {
 			first := len(inferred)
 			inferred = append(inferred, b.cfg.Middleware[i].Parameters...)
 			for j := range inferred[first:] {
-				inferred[first+j].Required = inferred[first+j].Required && facts.always.has(kind)
+				inferred[first+j].conditional = !facts.always.has(kind)
 			}
 		}
 	}

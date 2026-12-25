@@ -227,6 +227,10 @@ func mergeRouteParameters(params []parameter, index map[parameterKey]int, extras
 			explode := *extra.Explode
 			param.Explode = &explode
 		}
+		if extra.conditional {
+			idx, ok := index[parameterIdentity(param.In, param.Name)]
+			param.Required = ok && params[idx].Required
+		}
 		if param.In == ParamInPath {
 			param.Required = true
 			// A schema the caller left out must not replace one derived from the route constraint; one they gave does.
