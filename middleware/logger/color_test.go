@@ -11,7 +11,6 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/apptest"
-	"github.com/mattn/go-colorable"
 	"github.com/stretchr/testify/require"
 )
 
@@ -80,7 +79,7 @@ func Test_Logger_DefaultFormat_ColoredError(t *testing.T) {
 func Test_beforeHandlerFunc_StdoutColorSelection(t *testing.T) {
 	stdoutCfg := func() *Config { return &Config{Stream: os.Stdout, areColorsEnabled: true} }
 	isPlain := func(w io.Writer) bool {
-		_, ok := w.(*colorable.NonColorable)
+		_, ok := w.(plainLogWriter)
 		return ok
 	}
 
@@ -115,12 +114,86 @@ func Test_beforeHandlerFunc_StdoutColorSelection(t *testing.T) {
 		require.Same(t, buf, cfg.Stream)
 	})
 
-	t.Run("colors disabled is left alone", func(t *testing.T) {
+	t.Run("colors disabled still strips colors on stdout", func(t *testing.T) {
+		t.Setenv("TERM", "xterm")
+		t.Setenv("NO_COLOR", "1")
 		cfg := stdoutCfg()
 		cfg.areColorsEnabled = false
 		beforeHandlerFunc(cfg)
-		require.Same(t, os.Stdout, cfg.Stream)
+		require.True(t, isPlain(cfg.Stream))
+	})
+
+	t.Run("copied config with colors disabled strips colors on stdout", func(t *testing.T) {
+		t.Setenv("TERM", "dumb")
+		t.Setenv("NO_COLOR", "1")
+		cfg := ConfigDefault
+		cfg.DisableColors = true
+		cfg.Format = "${red}${status}${reset} ${path}\n"
+		cfg = configDefault(cfg)
+		require.False(t, cfg.areColorsEnabled)
+		beforeHandlerFunc(&cfg)
+		require.True(t, isPlain(cfg.Stream))
 	})
 
 	t.Run("nil config", func(t *testing.T) { require.NotPanics(t, func() { beforeHandlerFunc(nil) }) })
+}
+
+// A Config copied from ConfigDefault carries the unexported color flag, so
+// DisableColors and a custom stream must still turn colors off.
+func Test_Logger_ColorsOffForConfigDefaultCopy(t *testing.T) {
+	t.Parallel()
+	colors := fiber.DefaultColors
+
+	for _, tc := range []struct {
+		edit func(*Config)
+		name string
+	}{
+		{name: "custom stream", edit: func(cfg *Config) { cfg.Stream = &bytes.Buffer{} }},
+		{name: "DisableColors", edit: func(cfg *Config) { cfg.DisableColors = true }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := ConfigDefault
+			tc.edit(&cfg)
+			require.False(t, configDefault(cfg).areColorsEnabled)
+		})
+	}
+
+	t.Run("custom stream output", func(t *testing.T) {
+		t.Parallel()
+		cfg := ConfigDefault
+		app, buf := loggerTestApp(t, &cfg)
+		app.Get("/", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
+		apptest.Expect(t, app, "/", fiber.StatusOK)
+		require.Contains(t, buf.String(), "| 200 |")
+		require.NotContains(t, buf.String(), colors.Green)
+	})
+}
+
+type logWriteRecorder struct {
+	data  []byte
+	calls int
+}
+
+func (r *logWriteRecorder) Write(line []byte) (int, error) {
+	r.calls++
+	r.data = append(r.data, line...)
+	return len(line), nil
+}
+
+func TestPlainLogWriter(t *testing.T) {
+	t.Parallel()
+	line := []byte("before \x1b[31mred\x1b[0m after\n")
+	var out logWriteRecorder
+	n, err := (plainLogWriter{&out}).Write(line)
+	require.NoError(t, err)
+	require.Equal(t, len(line), n)
+	require.Equal(t, 1, out.calls)
+	require.Equal(t, "before red after\n", string(out.data))
+	r, w := io.Pipe()
+	require.NoError(t, r.Close())
+	n, err = (plainLogWriter{w}).Write(line)
+	require.ErrorIs(t, err, io.ErrClosedPipe)
+	require.Zero(t, n)
+	require.NoError(t, w.Close())
 }

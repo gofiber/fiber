@@ -170,9 +170,7 @@ func configDefault(config ...Config) Config {
 	}
 
 	// Enable colors if no custom format or output is given
-	if (!cfg.DisableColors && cfg.Stream == ConfigDefault.Stream) || cfg.ForceColors {
-		cfg.areColorsEnabled = true
-	}
+	cfg.areColorsEnabled = (!cfg.DisableColors && cfg.Stream == ConfigDefault.Stream) || cfg.ForceColors
 
 	return cfg
 }
