@@ -29,12 +29,11 @@ var preforkPipe = sync.OnceValues(func() (context.Context, context.Context) {
 	go func() {
 		// The master writes a byte, and closes the pipe later. The system closes it as well, once the master is gone.
 		buf := make([]byte, 1)
-		if n, _ := pipe.Read(buf); n == 0 { //nolint:errcheck // whatever the error is, there is no byte
-			return
+		if n, _ := pipe.Read(buf); n > 0 { //nolint:errcheck // whatever the error is, there is no byte
+			cancelStop()
+			_, _ = pipe.Read(buf) //nolint:errcheck // it only waits for the end of the pipe
+			cancelGiveUp()
 		}
-		cancelStop()
-		_, _ = pipe.Read(buf) //nolint:errcheck // it only waits for the end of the pipe
-		cancelGiveUp()
 	}()
 	return stop, limitContext{giveUp}
 })

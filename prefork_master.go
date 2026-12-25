@@ -173,16 +173,13 @@ func (m *preforkMaster) spawn() (*exec.Cmd, error) {
 	default:
 	}
 
-	cmd, err := preforkCommand()
-	if err != nil {
-		return nil, err
-	}
+	cmd := preforkCommand()
 	r, w, err := os.Pipe()
-	if err != nil {
-		return nil, fmt.Errorf("prefork: open the pipe to a child: %w", err)
+	var fd uintptr
+	if err == nil {
+		defer r.Close() //nolint:errcheck // the child has its own copy
+		fd, err = inheritPipe(cmd, r)
 	}
-	defer r.Close() //nolint:errcheck // the child has its own copy
-	fd, err := inheritPipe(cmd, r)
 	if err == nil {
 		cmd.Env = append(cmd.Env, fmt.Sprintf("%s=%d:%d", preforkPipeEnv, os.Getpid(), fd))
 		err = cmd.Start()
@@ -272,18 +269,16 @@ func (m *preforkMaster) eachChild(f func(cmd *exec.Cmd, pipe *os.File)) int {
 }
 
 // preforkCommand returns the command that starts a child: this program with the same arguments.
-func preforkCommand() (*exec.Cmd, error) {
+func preforkCommand() *exec.Cmd {
 	var cmd *exec.Cmd
 	if testPreforkMaster {
 		cmd = dummyCmd()
 	} else {
 		executable, err := os.Executable()
-		if err != nil {
-			return nil, fmt.Errorf("prefork: resolve executable: %w", err)
-		}
 		cmd = exec.Command(executable, os.Args[1:]...) //nolint:gosec // it is this program
+		cmd.Err = err                                  // Start returns it
 	}
 	cmd.Env = append(os.Environ(), preforkChildEnv+"=1")
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
-	return cmd, nil
+	return cmd
 }

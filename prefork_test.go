@@ -117,7 +117,19 @@ func Test_App_Prefork_Master_Process(t *testing.T) {
 	cfg.PreforkRecoverThreshold = 1
 	require.Error(t, New().prefork("127.0.0.1:", nil, &cfg))
 
+	// The master also gives up if it cannot start a replacement.
 	dummyChildCmd.Store("go")
+	app := New()
+	app.Hooks().OnListen(func(ListenData) error {
+		dummyChildCmd.Store("invalid")
+		return nil
+	})
+	require.Error(t, app.prefork("127.0.0.1:", nil, &cfg))
+
+	// A shutdown that finds no child left is not late, even if its time is up.
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.NoError(t, app.newPreforkMaster(&cfg, nil).wait(ctx))
 }
 
 // conventions:ignore parallel: calls t.Setenv and swaps os.Stdout and os.Stderr
