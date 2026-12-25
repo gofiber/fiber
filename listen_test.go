@@ -12,7 +12,9 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1017,6 +1019,103 @@ func Test_Listen_ListenerNetwork_Unix(t *testing.T) {
 	require.NoError(t, reqErr)
 	require.Equal(t, 200, resp.StatusCode())
 	require.Equal(t, "all good", string(resp.Body()))
+}
+
+// Test_Listen_ListenerNetwork_UnixAbstract serves on a socket of Linux's abstract namespace, which has no file.
+func Test_Listen_ListenerNetwork_UnixAbstract(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS != "linux" {
+		t.Skip("abstract sockets are a Linux feature")
+	}
+
+	name := "fiber-test-" + strconv.Itoa(os.Getpid())
+	for _, tc := range []struct {
+		name string
+		addr string
+	}{
+		{name: "at sign", addr: "@" + name + "-at"},
+		{name: "NUL byte", addr: "\x00" + name + "-nul"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := New()
+			app.Get("/test", func(c Ctx) error { return c.SendString("all good") })
+
+			listening, done := make(chan net.Addr, 1), make(chan error, 1)
+			go func() {
+				done <- app.Listen(tc.addr, ListenConfig{
+					DisableStartupMessage: true,
+					ListenerNetwork:       NetworkUnix,
+					ListenerAddrFunc:      func(addr net.Addr) { listening <- addr },
+				})
+			}()
+
+			select {
+			case err := <-done:
+				require.NoError(t, err)
+			case addr := <-listening:
+				require.Equal(t, "@"+tc.addr[1:], addr.String())
+			}
+
+			client := &fasthttp.HostClient{
+				Addr: tc.addr,
+				Dial: func(addr string) (net.Conn, error) { return net.Dial(NetworkUnix, addr) },
+			}
+			status, body, err := client.Get(nil, "http://host/test")
+			require.NoError(t, err)
+			require.Equal(t, StatusOK, status)
+			require.Equal(t, "all good", string(body))
+
+			require.NoError(t, app.Shutdown())
+			require.NoError(t, <-done)
+		})
+	}
+}
+
+// Test_Listen_UnixSocketFileMode_Warning checks that a mode is not dropped without a word for an abstract socket,
+// even when it equals the default, and that nothing is logged when no mode was set or when the socket has a file.
+// conventions:ignore parallel: redirects the process-wide logger output, which every test writes to
+func Test_Listen_UnixSocketFileMode_Warning(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("abstract sockets are a Linux feature")
+	}
+
+	const warning = "UnixSocketFileMode is ignored"
+	abstract := "@fiber-test-mode-" + strconv.Itoa(os.Getpid())
+	for _, tc := range []struct {
+		name string
+		addr string
+		mode os.FileMode
+		warn bool
+	}{
+		{name: "abstract with mode", addr: abstract, mode: 0o600, warn: true},
+		{name: "abstract with default mode", addr: abstract, mode: 0o770, warn: true},
+		{name: "abstract without mode", addr: abstract},
+		{name: "file with mode", addr: filepath.Join(t.TempDir(), "fiber.sock"), mode: 0o600},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			fiberlog.SetOutput(&buf)
+			t.Cleanup(func() { fiberlog.SetOutput(os.Stderr) })
+
+			// Stop before serving: the warning is logged by then
+			errStop := errors.New("stop")
+			err := New().Listen(tc.addr, ListenConfig{
+				DisableStartupMessage: true,
+				ListenerNetwork:       NetworkUnix,
+				UnixSocketFileMode:    tc.mode,
+				BeforeServeFunc:       func(*App) error { return errStop },
+			})
+			fiberlog.SetOutput(os.Stderr)
+
+			require.ErrorIs(t, err, errStop)
+			if tc.warn {
+				require.Contains(t, buf.String(), warning)
+			} else {
+				require.NotContains(t, buf.String(), warning)
+			}
+		})
+	}
 }
 
 // Test_Listen_Master_Process_Show_Startup_Message renders the startup message of a master process for a host, an
