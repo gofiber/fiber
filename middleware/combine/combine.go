@@ -33,9 +33,6 @@ import (
 // Any panics if it is given no handlers or a nil one.
 func Any(handlers ...fiber.Handler) fiber.Handler {
 	handlers = members("Any", handlers)
-	if len(handlers) == 1 {
-		return handlers[0]
-	}
 	return func(c fiber.Ctx) error {
 		if group, ok := c.(*handlergroup.Group); ok {
 			group.Handlers, group.Any = handlers, true
@@ -51,9 +48,6 @@ func Any(handlers ...fiber.Handler) fiber.Handler {
 // All panics if it is given no handlers or a nil one.
 func All(handlers ...fiber.Handler) fiber.Handler {
 	handlers = members("All", handlers)
-	if len(handlers) == 1 {
-		return handlers[0]
-	}
 	return func(c fiber.Ctx) error {
 		if group, ok := c.(*handlergroup.Group); ok {
 			group.Handlers = handlers

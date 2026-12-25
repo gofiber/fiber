@@ -46,8 +46,8 @@ func Value[T any](ctx, key any) (T, bool) {
 	}
 }
 
-// IsKey reports whether a user value stored under key is found under it again: key can be compared, and equals
-// itself, which a NaN does not.
+// IsKey reports whether a user value stored under key is found under it again: key is nil, or it can be compared and
+// equals itself, which a NaN does not.
 func IsKey(key any) bool {
-	return reflect.ValueOf(key).Comparable() && key == key //nolint:gocritic,revive // a NaN does not equal itself
+	return key == nil || reflect.ValueOf(key).Comparable() && key == key //nolint:gocritic,revive // a NaN does not equal itself
 }

@@ -62,12 +62,11 @@ func (s *snapshot) take(c fiber.Ctx, ctx nexthook.Ctx) {
 	}
 }
 
-// restore puts the request of c back into the state that s recorded.
+// restore puts the request of c back into the state that s recorded, after discard.
 func (s *snapshot) restore(c fiber.Ctx, ctx nexthook.Ctx) {
 	fctx := c.RequestCtx()
 	// CopyTo would reset the response, which a completion callback set on it takes for the end of the request.
 	resp := &fctx.Response
-	resp.ResetBody()
 	if body := s.resp.Body(); len(body) > 0 {
 		resp.SetBody(body)
 	}
@@ -88,9 +87,11 @@ func (s *snapshot) restore(c fiber.Ctx, ctx nexthook.Ctx) {
 	}
 }
 
-// discard makes sure that the io.Closer values a handler stored since s was taken are closed when the request ends.
-// fasthttp only closes the ones that are still on the request by then, and the caller is about to remove these.
+// discard drops the body of the response, and makes sure that the io.Closer values a handler stored since s was taken
+// are closed when the request ends. fasthttp only closes the ones that are still on the request by then, and the caller
+// is about to remove these.
 func (s *snapshot) discard(fctx *fasthttp.RequestCtx) {
+	fctx.Response.ResetBody() // first, since a stream that is closed may store another value
 	s.each(fctx, s.discards, func(l local) {
 		if value, ok := l.value.(io.Closer); ok {
 			closeLater(fctx, value)

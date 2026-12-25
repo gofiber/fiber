@@ -52,12 +52,14 @@ func Test_NextHook(t *testing.T) {
 			require.Equal(t, 3, hook.calls)
 
 			c.Abandon() // before the restarts, so it is still this handler that goes on after them
+			restarts := ctx.Restarts()
 			for path, want := range map[string]error{"/other": nil, "/none": ErrNotFound} {
 				c.Path(path)
 				require.ErrorIs(t, c.RestartRouting(), want)
 				require.Same(t, hook, ctx.Hook())
 			}
 			require.Equal(t, 2, other)
+			require.Equal(t, restarts+2, ctx.Restarts())
 			require.NoError(t, c.Next())
 			require.Equal(t, 4, hook.calls)
 			ctx.SetHook(nil)

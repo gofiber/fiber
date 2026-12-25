@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net"
 	"net/http"
@@ -370,16 +371,21 @@ func Test_Any_ClosesLocals(t *testing.T) {
 	t.Parallel()
 	var closed []string
 	logs := func(names ...string) closer { return func() { closed = append(closed, names...) } }
-	// store returns a method that stores closers in place of another one and of a string, and under two new keys. The
-	// second of these cannot be looked up again, so that closer stays on the request.
+	// store returns a method that stores closers in place of another one and of a string, and under two new keys, nil
+	// and key. The latter cannot be looked up again, so that closer stays on the request. The method answers with a
+	// stream that stores one more closer when it is closed.
 	store := func(name string, key any, err error) fiber.Handler {
 		return func(c fiber.Ctx) error {
 			c.SetContext(context.WithValue(c.Context(), ctxKey{}, name))
 			c.Locals("state", name)
 			c.Locals("closer", logs(name, "outer"))
-			for _, key := range []any{"string", "new", key} {
+			for _, key := range []any{"string", nil, key} {
 				c.RequestCtx().SetUserValue(key, logs(fmt.Sprint(name, " ", key)))
 			}
+			c.Response().SetBodyStream(struct {
+				io.Reader
+				closer
+			}{strings.NewReader(name), func() { c.RequestCtx().SetUserValue("late", logs(name+" late")) }}, -1)
 			return err
 		}
 	}
@@ -404,18 +410,20 @@ func Test_Any_ClosesLocals(t *testing.T) {
 	app.Get("/fails", func(c fiber.Ctx) error {
 		err := c.Next()
 		require.Equal(t, "failed", c.Context().Value(ctxKey{}))
-		require.Equal(t, []any{"failed", "outer", nil}, []any{c.Locals("state"), c.Locals("string"), c.Locals("new")})
+		require.Equal(t, []any{"failed", "outer", nil}, []any{c.Locals("state"), c.Locals("string"), c.Locals(nil)})
 		return err
 	}, combine.Any(store("failed", []int{1}, fiber.ErrBadGateway), store("last", math.NaN(), nil)))
 
 	apptest.ExpectBody(t, app, "/passes", fiber.StatusOK, "granted")
 	require.ElementsMatch(t, []string{
-		"outer", "a string", "a new", "a [1]", "b string", "b new", "b [[1]]", "c string", "c new", "c NaN",
+		"outer", "a string", "a <nil>", "a [1]", "a late", "b string", "b <nil>", "b [[1]]", "b late",
+		"c string", "c <nil>", "c NaN", "c late",
 	}, closed)
 	closed = nil
 	apptest.Expect(t, app, "/fails", fiber.StatusBadGateway)
 	require.ElementsMatch(t, []string{
-		"failed", "outer", "failed string", "failed new", "failed [1]", "last string", "last new", "last NaN",
+		"failed", "outer", "failed string", "failed <nil>", "failed [1]", "failed late",
+		"last string", "last <nil>", "last NaN", "last late",
 	}, closed)
 }
 
@@ -543,6 +551,8 @@ func Test_GivenUp(t *testing.T) {
 		}
 		again := then(pass)
 		for shape, route := range map[string][]any{
+			"alone in any":     {combine.Any(limit(slow)), last},
+			"alone in all":     {combine.All(limit(slow)), last},
 			"in any":           {combine.Any(limit(slow), last), last},
 			"in all":           {combine.All(limit(slow), last), last},
 			"in both":          {combine.Any(refuse("first"), combine.All(again, limit(slow), last), last), last},
