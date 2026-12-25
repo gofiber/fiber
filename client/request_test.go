@@ -1662,6 +1662,47 @@ func Test_Request_FileReaderClosedOnFailure(t *testing.T) {
 	})
 }
 
+// The pool gets back only the files a request took from it, each of them once. The caller still holds a
+// file it passed in, so handing that one out again would put one file into two requests.
+func Test_Request_Reset_PoolsOnlyOwnFiles(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		release func(t *testing.T) *File // releases the requests that held the returned file
+		name    string
+		limit   int // how often the pool may hand that file out
+	}{
+		{name: "the caller's file, added twice in each of two calls", release: func(t *testing.T) *File {
+			t.Helper()
+			file := AcquireFile(SetFileName("a.txt"), SetFileReader(io.NopCloser(strings.NewReader("a"))))
+			client := New().SetDial(func(string) (net.Conn, error) { return nil, io.ErrClosedPipe })
+			for _, want := range []error{io.ErrClosedPipe, ErrFileNoName} {
+				_, err := client.Post("http://example.com/", Config{File: []*File{file, file}})
+				require.ErrorIs(t, err, want)
+			}
+			return file
+		}},
+		{name: "the request's own file, added to another one", limit: 1, release: func(*testing.T) *File {
+			req := AcquireRequest().AddFile("a.txt")
+			file := req.File("a.txt")
+			ReleaseRequest(AcquireRequest().AddFiles(file))
+			req.Reset()
+			ReleaseRequest(req) // resets req a second time
+			return file
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			file, handedOut := tc.release(t), 0
+			for range 8 {
+				if AcquireFile() == file {
+					handedOut++
+				}
+			}
+			require.LessOrEqual(t, handedOut, tc.limit)
+		})
+	}
+}
+
 func Test_Request_Reset_PreservesFilesCapacityAndClearsPointers(t *testing.T) {
 	t.Parallel()
 	req := clientTestBRequest(t)

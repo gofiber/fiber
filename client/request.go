@@ -64,6 +64,7 @@ type Request struct {
 	referer              string
 	generatedContentType string
 	files                []*File
+	ownFiles             []*File // the files taken from the pool, which only this request puts back
 	// clientHeaderKeys are the headers the last send copied from its client, removed by the next one.
 	clientHeaderKeys [][]byte
 
@@ -608,20 +609,24 @@ func (r *Request) FileByPath(path string) *File {
 
 // AddFile adds a single file by its path.
 func (r *Request) AddFile(path string) *Request {
-	r.files = append(r.files, AcquireFile(SetFilePath(path)))
-	r.resetBody(filesBody)
-	return r
+	return r.addOwnFile(AcquireFile(SetFilePath(path)))
 }
 
 // AddFileWithReader adds a file using an io.ReadCloser. The request takes over
 // the reader and closes it, see File.SetReader.
 func (r *Request) AddFileWithReader(name string, reader io.ReadCloser) *Request {
-	r.files = append(r.files, AcquireFile(SetFileName(name), SetFileReader(reader)))
-	r.resetBody(filesBody)
-	return r
+	return r.addOwnFile(AcquireFile(SetFileName(name), SetFileReader(reader)))
 }
 
-// AddFiles adds multiple files at once.
+// addOwnFile adds a file that the request took from the pool and puts back on Reset.
+func (r *Request) addOwnFile(f *File) *Request {
+	r.ownFiles = append(r.ownFiles, f)
+	return r.AddFiles(f)
+}
+
+// AddFiles adds multiple files at once. The request takes them over: when it is
+// reset or released, it clears them and closes their readers. Add a file to one
+// request only, and do not release it yourself.
 func (r *Request) AddFiles(files ...*File) *Request {
 	r.files = append(r.files, files...)
 	r.resetBody(filesBody)
@@ -753,10 +758,16 @@ func (r *Request) Reset() {
 	r.generatedContentType = ""
 	r.hostHeaderSent = false
 
-	files := r.files
-	r.files = r.files[:0]
+	// Clear every file first, then put back only those taken from the pool. The caller
+	// still holds the others, and may have added them twice or to another request.
+	files, ownFiles := r.files, r.ownFiles
+	r.files, r.ownFiles = files[:0], ownFiles[:0]
 	for i, f := range files {
 		files[i] = nil
+		f.Reset()
+	}
+	for i, f := range ownFiles {
+		ownFiles[i] = nil
 		ReleaseFile(f)
 	}
 
@@ -1159,6 +1170,7 @@ func SetFileReader(r io.ReadCloser) SetFileFunc {
 }
 
 // AcquireFile returns a (pooled) File object and applies the provided SetFileFunc functions to it.
+// Return it with ReleaseFile, unless it was added to a request, see Request.AddFiles.
 func AcquireFile(setter ...SetFileFunc) *File {
 	fv := filePool.Get()
 	if fv != nil {
