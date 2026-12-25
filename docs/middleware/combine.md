@@ -122,6 +122,8 @@ Some changes stay:
 
 A body stream that was set in front of the group cannot be put back, so after a refusal the response has no body.
 
+If a handler replaces an `io.Closer` in the `Locals` with another one and then refuses the request, the first one is put back, and the replacement is not closed. Closing it might close the first one as well, which is still in use.
+
 Register middleware that several handlers need, such as [Session](./session.md), in front of the group, or put it in an `All` with the handler that needs it. In an `Any` group, list the API key before an `All` that contains Session: Session stores a new session for a client without one, even when the login check behind it refuses the request.
 
 ### When a group ends early
