@@ -152,7 +152,8 @@ type ListenConfig struct {
 	// Default: 5 * time.Second
 	PreforkShutdownGracePeriod time.Duration `json:"prefork_shutdown_grace_period"`
 
-	// FileMode to set for Unix Domain Socket (ListenerNetwork must be "unix")
+	// FileMode to set for Unix Domain Socket (ListenerNetwork must be "unix").
+	// It has no effect on a Linux abstract socket, an address that starts with "@", which has no file.
 	//
 	// Default: 0770
 	UnixSocketFileMode os.FileMode `json:"unix_socket_file_mode"`
@@ -496,8 +497,11 @@ func (*App) createListener(addr string, tlsConfig *tls.Config, cfg *ListenConfig
 	var listener net.Listener
 	var err error
 
+	// An abstract socket has no file to remove or to set a mode on
+	hasSocketFile := cfg.ListenerNetwork == NetworkUnix && !isAbstractSocket(addr)
+
 	// Remove previously created socket, to make sure it's possible to listen
-	if cfg.ListenerNetwork == NetworkUnix {
+	if hasSocketFile {
 		if err = os.Remove(addr); err != nil && !os.IsNotExist(err) {
 			return nil, fmt.Errorf("unexpected error when trying to remove unix socket file %q: %w", addr, err)
 		}
@@ -515,7 +519,7 @@ func (*App) createListener(addr string, tlsConfig *tls.Config, cfg *ListenConfig
 		return nil, fmt.Errorf("failed to listen: %w", err)
 	}
 
-	if cfg.ListenerNetwork == NetworkUnix {
+	if hasSocketFile {
 		if err = os.Chmod(addr, cfg.UnixSocketFileMode); err != nil {
 			_ = listener.Close() //nolint:errcheck // best-effort cleanup on the error path
 			return nil, fmt.Errorf("cannot chmod %#o for %q: %w", cfg.UnixSocketFileMode, addr, err)
@@ -527,6 +531,13 @@ func (*App) createListener(addr string, tlsConfig *tls.Config, cfg *ListenConfig
 	}
 
 	return listener, nil
+}
+
+// isAbstractSocket reports whether addr names a socket in Linux's abstract namespace, see unix(7).
+// The net package takes a leading '@' for the NUL byte that starts such a name.
+func isAbstractSocket(addr string) bool {
+	return (runtime.GOOS == "linux" || runtime.GOOS == "android") &&
+		addr != "" && (addr[0] == '@' || addr[0] == 0)
 }
 
 func (app *App) printMessages(cfg *ListenConfig, listenData *ListenData) {

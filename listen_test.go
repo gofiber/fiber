@@ -12,7 +12,9 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1017,6 +1019,57 @@ func Test_Listen_ListenerNetwork_Unix(t *testing.T) {
 	require.NoError(t, reqErr)
 	require.Equal(t, 200, resp.StatusCode())
 	require.Equal(t, "all good", string(resp.Body()))
+}
+
+// Test_Listen_ListenerNetwork_UnixAbstract serves on a socket of Linux's abstract namespace, which has no file.
+func Test_Listen_ListenerNetwork_UnixAbstract(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS != "linux" {
+		t.Skip("abstract sockets are a Linux feature")
+	}
+
+	name := "fiber-test-" + strconv.Itoa(os.Getpid())
+	for _, tc := range []struct {
+		name string
+		addr string
+	}{
+		{name: "at sign", addr: "@" + name + "-at"},
+		{name: "NUL byte", addr: "\x00" + name + "-nul"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := New()
+			app.Get("/test", func(c Ctx) error { return c.SendString("all good") })
+
+			listening, done := make(chan net.Addr, 1), make(chan error, 1)
+			go func() {
+				done <- app.Listen(tc.addr, ListenConfig{
+					DisableStartupMessage: true,
+					ListenerNetwork:       NetworkUnix,
+					ListenerAddrFunc:      func(addr net.Addr) { listening <- addr },
+				})
+			}()
+
+			select {
+			case err := <-done:
+				require.NoError(t, err)
+			case addr := <-listening:
+				require.Equal(t, "@"+tc.addr[1:], addr.String())
+			}
+
+			client := &fasthttp.HostClient{
+				Addr: tc.addr,
+				Dial: func(addr string) (net.Conn, error) { return net.Dial(NetworkUnix, addr) },
+			}
+			status, body, err := client.Get(nil, "http://host/test")
+			require.NoError(t, err)
+			require.Equal(t, StatusOK, status)
+			require.Equal(t, "all good", string(body))
+
+			require.NoError(t, app.Shutdown())
+			require.NoError(t, <-done)
+		})
+	}
 }
 
 // Test_Listen_Master_Process_Show_Startup_Message renders the startup message of a master process for a host, an
