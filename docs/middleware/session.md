@@ -79,6 +79,7 @@ Notes:
 
 - AbsoluteTimeout must be greater than or equal to IdleTimeout; otherwise, the middleware panics during configuration.
 - CookieSameSite accepts `"Disabled"`, `"Lax"`, `"Strict"`, or `"None"` case-insensitively; other values panic during configuration.
+- The cookie name in the Extractor, CookieDomain and CookiePath must make a valid cookie; otherwise, the middleware panics during configuration. A domain takes no port (`localhost`, not `localhost:3000`) and no underscore, a name no space and no separator such as `:` or `;`, and a path no `;`.
 - If CookieSameSite is set to `"Disabled"`, the cookie omits the SameSite attribute and preserves `CookieSecure`.
 - If CookieSameSite is set to `"None"`, the middleware automatically forces `CookieSecure=true` when setting the cookie.
 
@@ -1022,15 +1023,15 @@ extractors.Chain(extractors ...extractors.Extractor) extractors.Extractor
 |---------------------|-----------------------------|-----------------------------|--------------------------------------------|
 | `Store`             | `*session.Store`            | Pre-built session store (use when you need to share/register types). The store's own options (including `Codec`) decide how sessions are stored and sent; this config supplies only `Next`, `ErrorHandler` and `SkipEmptySessions`, and a warning is logged for an option of the store set here that the store does not have | `nil` (auto-created)                       |
 | `Storage`           | `fiber.Storage`             | Session storage backend (used when creating a store if `Store` is nil) | `memory.New()`                             |
-| `Extractor`         | `extractors.Extractor`      | Session ID extraction       | `extractors.FromCookie("session_id")`     |
+| `Extractor`         | `extractors.Extractor`      | Session ID extraction. An invalid cookie name panics at startup | `extractors.FromCookie("session_id")`     |
 | `KeyGenerator`      | `func() string`             | Session ID generator        | `utils.SecureToken`                             |
 | `IdleTimeout`       | `time.Duration`             | Inactivity timeout          | `30 * time.Minute`                         |
 | `AbsoluteTimeout`   | `time.Duration`             | Maximum session duration    | `0` (unlimited)                            |
 | `CookieSecure`      | `bool`                      | HTTPS only                  | `false`                                    |
 | `CookieHTTPOnly`    | `bool`                      | No JavaScript access        | `false`                                    |
-| `CookieSameSite`    | `string`                    | SameSite mode: `Disabled`, `Lax`, `Strict`, or `None` | `"Lax"`                    |
-| `CookiePath`        | `string`                    | Cookie path                 | `""`                                       |
-| `CookieDomain`      | `string`                    | Cookie domain               | `""`                                       |
+| `CookieSameSite`    | `string`                    | SameSite mode: `Disabled`, `Lax`, `Strict`, or `None`. Any other value panics at startup | `"Lax"`                    |
+| `CookiePath`        | `string`                    | Cookie path. An invalid path panics at startup | `""`                                       |
+| `CookieDomain`      | `string`                    | Cookie domain, without a port. An invalid domain panics at startup | `""`                                       |
 | `CookieSessionOnly` | `bool`                      | Session cookie              | `false`                                    |
 | `SkipEmptySessions` | `bool`                      | Do not store, or set a cookie for, a new session that holds no data. See [Skipping Empty Sessions](#skipping-empty-sessions) | `false` |
 | `StorageKeyPrefix`  | `string`                    | Prefix of the key every session is stored under. See [Storage Keys](#storage-keys) | `""`                 |

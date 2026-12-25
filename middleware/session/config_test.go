@@ -124,6 +124,43 @@ func Test_Config_TypedNilStorage(t *testing.T) {
 	})
 }
 
+// The session cookie is written through fasthttp, which sends an invalid one without an error, so
+// the store refuses to be created with a name, domain or path that makes one.
+func Test_Config_InvalidCookie(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		want string // the end of the panic message; empty when the config is accepted
+		cfg  Config
+	}{
+		{name: "port in the domain", cfg: Config{CookieDomain: "localhost:3000"}, want: `"session_id": http: invalid Cookie.Domain`},
+		{name: "semicolon in the path", cfg: Config{CookiePath: "/a;b"}, want: `"session_id": http: invalid byte ';' in Cookie.Path`},
+		{
+			name: "space in a name inside a chain", want: `"session id": http: invalid Cookie.Name`,
+			cfg: Config{Extractor: extractors.Chain(extractors.FromHeader("X-Session"), extractors.FromCookie("session id"))},
+		},
+		{
+			name: "valid name, domain and path",
+			cfg:  Config{Extractor: extractors.FromCookie("app.sid"), CookieDomain: "localhost", CookiePath: "/app"},
+		},
+		{name: "no cookie is sent", cfg: Config{Extractor: extractors.FromHeader("X-Session"), CookieDomain: "localhost:3000"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			for _, build := range []func(){func() { New(tc.cfg) }, func() { NewStore(tc.cfg) }} {
+				if tc.want == "" {
+					require.NotPanics(t, build)
+					continue
+				}
+				require.PanicsWithValue(t, "[session] invalid name, CookieDomain or CookiePath for cookie "+tc.want, build)
+			}
+		})
+	}
+
+	require.NotPanics(t, func() { New(Config{Store: NewStore(), CookieDomain: "localhost:3000"}) },
+		"the store sends the cookie, so this domain is not used")
+}
+
 // warningCase is a Config to make a store or a middleware from, and the warning that logs.
 type warningCase struct {
 	name string
