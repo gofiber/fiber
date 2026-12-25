@@ -1662,16 +1662,28 @@ func Test_Request_FileReaderClosedOnFailure(t *testing.T) {
 	})
 }
 
-// The pool gets back only the files a request took from it, each of them once. The caller still holds a
-// file it passed in, so handing that one out again would put one file into two requests.
-func Test_Request_Reset_PoolsOnlyOwnFiles(t *testing.T) {
+// lateAdder is a file reader that adds a file, with itself as the reader, when it is closed.
+type lateAdder struct {
+	req  *Request
+	late []*File
+}
+
+func (*lateAdder) Read([]byte) (int, error) { return 0, io.EOF }
+
+func (a *lateAdder) Close() error {
+	if len(a.late) < 10 { // an endless Reset fails the test instead of blocking it
+		a.late = append(a.late, AcquireFile(SetFileName("late.txt"), SetFileReader(a)))
+		a.req.AddFiles(a.late[len(a.late)-1])
+	}
+	return nil
+}
+
+// A request puts none of its files into the pool. The caller may still hold one, and handing it out
+// again would put one file into two requests.
+func Test_Request_Reset_PoolsNoFile(t *testing.T) {
 	t.Parallel()
-	for _, tc := range []struct {
-		release func(t *testing.T) *File // releases the requests that held the returned file
-		name    string
-		limit   int // how often the pool may hand that file out
-	}{
-		{name: "the caller's file, added twice in each of two calls", release: func(t *testing.T) *File {
+	for name, release := range map[string]func(t *testing.T) *File{
+		"the caller's file, added twice in each of two calls": func(t *testing.T) *File {
 			t.Helper()
 			file := AcquireFile(SetFileName("a.txt"), SetFileReader(io.NopCloser(strings.NewReader("a"))))
 			client := New().SetDial(func(string) (net.Conn, error) { return nil, io.ErrClosedPipe })
@@ -1680,55 +1692,38 @@ func Test_Request_Reset_PoolsOnlyOwnFiles(t *testing.T) {
 				require.ErrorIs(t, err, want)
 			}
 			return file
-		}},
-		{name: "the request's own file, added to another one", limit: 1, release: func(*testing.T) *File {
+		},
+		"the request's own file": func(*testing.T) *File {
 			req := AcquireRequest().AddFile("a.txt")
-			file := req.File("a.txt")
-			ReleaseRequest(AcquireRequest().AddFiles(file))
-			req.Reset()
-			ReleaseRequest(req.AddFile("b.txt")) // the next use must not put the first file back again
-			return file
-		}},
+			defer ReleaseRequest(req)
+			return req.File("a.txt")
+		},
+		"a file added by closing a reader": func(*testing.T) *File {
+			adder := &lateAdder{req: AcquireRequest()}
+			ReleaseRequest(adder.req.AddFileWithReader("a.txt", adder))
+			return adder.late[0]
+		},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			for range 16 { // with -race, the pool drops some of the files it is given
-				file, handedOut := tc.release(t), 0
+				file := release(t)
 				for range 8 {
-					if AcquireFile() == file {
-						handedOut++
-					}
+					require.NotSame(t, file, AcquireFile())
 				}
-				require.LessOrEqual(t, handedOut, tc.limit)
 			}
 		})
 	}
 }
 
-// lateAdder is a file reader that adds two more files to its request when it is closed.
-type lateAdder struct {
-	*Request
-	late *countedReader // read by both files
-}
-
-func (lateAdder) Read([]byte) (int, error) { return 0, io.EOF }
-
-func (a lateAdder) Close() error {
-	a.AddFileWithReader("late.txt", a.late)
-	a.AddFiles(AcquireFile(SetFileName("late.txt"), SetFileReader(a.late)))
-	return nil
-}
-
 func Test_Request_Reset_DropsFileAddedByClose(t *testing.T) {
 	t.Parallel()
-	req, late := clientTestBRequest(t), &countedReader{}
-	req.AddFileWithReader("a.txt", lateAdder{Request: req, late: late})
-	for range 2 { // the second Reset must find nothing left of the late files
-		req.Reset()
-		require.Empty(t, req.files)
-		require.Equal(t, noBody, req.bodyType)
-		require.Equal(t, int32(2), late.closes.Load(), "each late file closes its reader once")
-	}
+	adder := &lateAdder{req: clientTestBRequest(t)}
+	adder.req.AddFileWithReader("a.txt", adder)
+	adder.req.Reset()
+	require.Len(t, adder.late, 2, "the first late file is closed as well, the one that this adds is not")
+	require.Empty(t, adder.req.files)
+	require.Equal(t, noBody, adder.req.bodyType)
 }
 
 func Test_Request_Reset_PreservesFilesCapacityAndClearsPointers(t *testing.T) {

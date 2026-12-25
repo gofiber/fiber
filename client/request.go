@@ -64,7 +64,6 @@ type Request struct {
 	referer              string
 	generatedContentType string
 	files                []*File
-	ownFiles             []*File // the files taken from the pool, which only this request puts back
 	// clientHeaderKeys are the headers the last send copied from its client, removed by the next one.
 	clientHeaderKeys [][]byte
 
@@ -609,19 +608,17 @@ func (r *Request) FileByPath(path string) *File {
 
 // AddFile adds a single file by its path.
 func (r *Request) AddFile(path string) *Request {
-	return r.addOwnFile(AcquireFile(SetFilePath(path)))
+	r.files = append(r.files, AcquireFile(SetFilePath(path)))
+	r.resetBody(filesBody)
+	return r
 }
 
 // AddFileWithReader adds a file using an io.ReadCloser. The request takes over
 // the reader and closes it, see File.SetReader.
 func (r *Request) AddFileWithReader(name string, reader io.ReadCloser) *Request {
-	return r.addOwnFile(AcquireFile(SetFileName(name), SetFileReader(reader)))
-}
-
-// addOwnFile adds a file that the request took from the pool and puts back on Reset.
-func (r *Request) addOwnFile(f *File) *Request {
-	r.ownFiles = append(r.ownFiles, f)
-	return r.AddFiles(f)
+	r.files = append(r.files, AcquireFile(SetFileName(name), SetFileReader(reader)))
+	r.resetBody(filesBody)
+	return r
 }
 
 // AddFiles adds multiple files at once. The request takes them over: when it is
@@ -740,23 +737,19 @@ func (r *Request) Send() (*Response, error) {
 // Reset clears the Request object, returning it to its default state.
 // Used by ReleaseRequest to recycle the object.
 func (r *Request) Reset() {
-	// Clear every file, then put back only those taken from the pool. The caller still
-	// holds the others, and may have added them twice or to another request. This comes
-	// first because closing a reader may still change the request, or add another file.
-	noFiles, noOwnFiles := r.files[:0], r.ownFiles[:0]
-	for len(r.files) > 0 {
-		files, ownFiles := r.files, r.ownFiles
-		r.files, r.ownFiles = nil, nil
-		for i, f := range files {
-			files[i] = nil
-			f.Reset()
-		}
-		for i, f := range ownFiles {
-			ownFiles[i] = nil
-			ReleaseFile(f)
-		}
+	// Clear every file, but put none into the pool: a caller who still holds one, or added
+	// it twice or to another request, would share it with the next request that gets it.
+	// This comes first because closing a reader may still change the request.
+	files := r.files
+	r.files = nil
+	for i, f := range files {
+		files[i] = nil
+		f.Reset()
 	}
-	r.files, r.ownFiles = noFiles, noOwnFiles
+	for _, f := range r.files { // added by closing a reader; what these add in turn is dropped
+		f.Reset()
+	}
+	r.files = files[:0]
 
 	r.client = nil
 	r.clientOwned = false
