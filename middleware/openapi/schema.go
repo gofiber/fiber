@@ -883,6 +883,8 @@ type validateTarget struct {
 func newValidateTarget(schema map[string]any, typ reflect.Type) validateTarget {
 	// The binders read a byte slice as a list of numbers, whose items the validator counts.
 	bytes := isByteSlice(typ) && schema[schemaKeyType] != schemaTypeArray
+	// JSON writes a byte array as a list, and CBOR as a byte string.
+	bytes = bytes || (derefType(typ).Kind() == reflect.Array && schema[schemaKeyFormat] == formatByte)
 	return validateTarget{
 		schema:  schema,
 		typ:     typ,

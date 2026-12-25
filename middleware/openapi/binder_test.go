@@ -1157,6 +1157,10 @@ type cborTagged struct {
 	Value cborLevel `json:"value" cbor:"value"`
 }
 
+type cborCounted struct {
+	Value [4]byte `json:"value" validate:"len=4"`
+}
+
 type cborExample struct {
 	Value cborLevel `json:"value" openapi:"description:Severity,example:low,enum:low|high,format:level"`
 }
@@ -1176,6 +1180,7 @@ func Test_OpenAPI_CBORTypes(t *testing.T) {
 		"struct with a text":  {model: cborField[cborRecord]{}, want: componentRef("cborRecord_cbor"), writes: map[any]any{}},
 		"byte array, text":    {model: cborField[cborID]{}, want: bytesSchema, writes: data},
 		"byte array":          {model: cborField[[4]byte]{}, want: bytesSchema, writes: data},
+		"counted byte array":  {model: cborCounted{}, want: map[string]any{"type": "string", "format": "byte", "minLength": 8.0, "maxLength": 8.0}, writes: data},
 		"list of a byte type": {model: cborField[[]cborByte]{Value: []cborByte{1}}, want: bytesSchema, writes: data},
 		"net.IP":              {model: cborField[net.IP]{Value: net.IP{127, 0, 0, 1}}, want: bytesSchema, writes: data},
 		"netip.Addr":          {model: cborField[netip.Addr]{Value: netip.MustParseAddr("127.0.0.1")}, want: bytesSchema, writes: data},
