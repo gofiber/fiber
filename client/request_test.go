@@ -1686,7 +1686,7 @@ func Test_Request_Reset_PoolsOnlyOwnFiles(t *testing.T) {
 			file := req.File("a.txt")
 			ReleaseRequest(AcquireRequest().AddFiles(file))
 			req.Reset()
-			ReleaseRequest(req) // resets req a second time
+			ReleaseRequest(req.AddFile("b.txt")) // the next use must not put the first file back again
 			return file
 		}},
 	} {
@@ -1705,24 +1705,29 @@ func Test_Request_Reset_PoolsOnlyOwnFiles(t *testing.T) {
 	}
 }
 
-// lateAdder is a file reader that adds another file to its request when it is closed.
-type lateAdder struct{ *Request }
+// lateAdder is a file reader that adds two more files to its request when it is closed.
+type lateAdder struct {
+	*Request
+	late *countedReader // read by both files
+}
 
 func (lateAdder) Read([]byte) (int, error) { return 0, io.EOF }
 
 func (a lateAdder) Close() error {
-	a.AddFile("late.txt")
+	a.AddFileWithReader("late.txt", a.late)
+	a.AddFiles(AcquireFile(SetFileName("late.txt"), SetFileReader(a.late)))
 	return nil
 }
 
 func Test_Request_Reset_DropsFileAddedByClose(t *testing.T) {
 	t.Parallel()
-	req := clientTestBRequest(t)
-	req.AddFileWithReader("a.txt", lateAdder{req})
-	for range 2 { // the second Reset must find nothing left of the late file
+	req, late := clientTestBRequest(t), &countedReader{}
+	req.AddFileWithReader("a.txt", lateAdder{Request: req, late: late})
+	for range 2 { // the second Reset must find nothing left of the late files
 		req.Reset()
 		require.Empty(t, req.files)
 		require.Equal(t, noBody, req.bodyType)
+		require.Equal(t, int32(2), late.closes.Load(), "each late file closes its reader once")
 	}
 }
 

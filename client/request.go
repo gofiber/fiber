@@ -742,18 +742,21 @@ func (r *Request) Send() (*Response, error) {
 func (r *Request) Reset() {
 	// Clear every file, then put back only those taken from the pool. The caller still
 	// holds the others, and may have added them twice or to another request. This comes
-	// first because closing a reader may still change the request.
-	files, ownFiles := r.files, r.ownFiles
-	r.files, r.ownFiles = nil, nil
-	for i, f := range files {
-		files[i] = nil
-		f.Reset()
+	// first because closing a reader may still change the request, or add another file.
+	noFiles, noOwnFiles := r.files[:0], r.ownFiles[:0]
+	for len(r.files) > 0 {
+		files, ownFiles := r.files, r.ownFiles
+		r.files, r.ownFiles = nil, nil
+		for i, f := range files {
+			files[i] = nil
+			f.Reset()
+		}
+		for i, f := range ownFiles {
+			ownFiles[i] = nil
+			ReleaseFile(f)
+		}
 	}
-	for i, f := range ownFiles {
-		ownFiles[i] = nil
-		ReleaseFile(f)
-	}
-	r.files, r.ownFiles = files[:0], ownFiles[:0]
+	r.files, r.ownFiles = noFiles, noOwnFiles
 
 	r.client = nil
 	r.clientOwned = false
