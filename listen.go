@@ -308,6 +308,12 @@ func (app *App) Listen(addr string, config ...ListenConfig) error {
 		return app.prefork(addr, tlsConfig, &cfg)
 	}
 
+	// The defaults fill in UnixSocketFileMode, so only the caller's own config tells whether it was set
+	if len(config) > 0 && config[0].UnixSocketFileMode != 0 && cfg.ListenerNetwork == NetworkUnix && isAbstractSocket(addr) {
+		log.Warnf("[Listen] UnixSocketFileMode is ignored: the abstract socket %q has no file, so any local "+
+			"process in the same network namespace can connect to it.", addr)
+	}
+
 	// Configure Listener
 	ln, err := app.createListener(addr, tlsConfig, &cfg)
 	if err != nil {

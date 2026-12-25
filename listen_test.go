@@ -1072,6 +1072,52 @@ func Test_Listen_ListenerNetwork_UnixAbstract(t *testing.T) {
 	}
 }
 
+// Test_Listen_UnixSocketFileMode_Warning checks that a mode is not dropped without a word for an abstract socket,
+// even when it equals the default, and that nothing is logged when no mode was set or when the socket has a file.
+// conventions:ignore parallel: redirects the process-wide logger output, which every test writes to
+func Test_Listen_UnixSocketFileMode_Warning(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("abstract sockets are a Linux feature")
+	}
+
+	const warning = "UnixSocketFileMode is ignored"
+	abstract := "@fiber-test-mode-" + strconv.Itoa(os.Getpid())
+	for _, tc := range []struct {
+		name string
+		addr string
+		mode os.FileMode
+		warn bool
+	}{
+		{name: "abstract with mode", addr: abstract, mode: 0o600, warn: true},
+		{name: "abstract with default mode", addr: abstract, mode: 0o770, warn: true},
+		{name: "abstract without mode", addr: abstract},
+		{name: "file with mode", addr: filepath.Join(t.TempDir(), "fiber.sock"), mode: 0o600},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			fiberlog.SetOutput(&buf)
+			t.Cleanup(func() { fiberlog.SetOutput(os.Stderr) })
+
+			// Stop before serving: the warning is logged by then
+			errStop := errors.New("stop")
+			err := New().Listen(tc.addr, ListenConfig{
+				DisableStartupMessage: true,
+				ListenerNetwork:       NetworkUnix,
+				UnixSocketFileMode:    tc.mode,
+				BeforeServeFunc:       func(*App) error { return errStop },
+			})
+			fiberlog.SetOutput(os.Stderr)
+
+			require.ErrorIs(t, err, errStop)
+			if tc.warn {
+				require.Contains(t, buf.String(), warning)
+			} else {
+				require.NotContains(t, buf.String(), warning)
+			}
+		})
+	}
+}
+
 // Test_Listen_Master_Process_Show_Startup_Message renders the startup message of a master process for a host, an
 // app name and child PIDs, and checks the lines that depend on them.
 // conventions:ignore parallel: legacy, sequential before the rule; make it parallel and delete this line
