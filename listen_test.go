@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/gofiber/fiber/v3/internal/loggertest"
 	fiberlog "github.com/gofiber/fiber/v3/log"
 	"github.com/gofiber/utils/v2"
 	"github.com/stretchr/testify/assert"
@@ -677,8 +678,7 @@ func Test_Listen_TLSConfig_WarnsSupersededFields(t *testing.T) {
 	// is parallel and warns, so it would otherwise write into this buffer.
 	cert := rootMiscBTestCert(t)
 
-	var buf bytes.Buffer
-	withCapturedLogOutput(t, &buf)
+	buf := loggertest.CaptureContextLog(t, "")
 
 	rootrestListenFor(t, New(), 500*time.Millisecond, ListenConfig{
 		DisableStartupMessage: true,
@@ -708,8 +708,7 @@ func Test_Listen_TLSConfig_NoWarningWhenAlone(t *testing.T) {
 	// Not parallel: captures the package-level log output.
 	cert := rootMiscBTestCert(t)
 
-	var buf bytes.Buffer
-	withCapturedLogOutput(t, &buf)
+	buf := loggertest.CaptureContextLog(t, "")
 
 	rootrestListenFor(t, New(), 500*time.Millisecond, ListenConfig{
 		DisableStartupMessage: true,
@@ -722,8 +721,7 @@ func Test_Listen_TLSConfig_NoWarningWhenAlone(t *testing.T) {
 // conventions:ignore parallel: legacy, sequential before the rule; make it parallel and delete this line
 func Test_Listener_WarnsIgnoredTLSFields(t *testing.T) {
 	// Not parallel: captures the package-level log output.
-	var buf bytes.Buffer
-	withCapturedLogOutput(t, &buf)
+	buf := loggertest.CaptureContextLog(t, "")
 
 	ln := newLocalListener(t)
 
@@ -1276,8 +1274,7 @@ func Test_WarnIgnoredTLSFieldsOnListener_Branches(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			var buf bytes.Buffer
-			withCapturedLogOutput(t, &buf)
+			buf := loggertest.CaptureContextLog(t, "")
 
 			cfg := tc.cfg
 			warnIgnoredTLSFieldsOnListener(&cfg, tc.listener)
@@ -1336,8 +1333,7 @@ func Test_WarnSupersededTLSFields_Branches(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			var buf bytes.Buffer
-			withCapturedLogOutput(t, &buf)
+			buf := loggertest.CaptureContextLog(t, "")
 
 			cfg := tc.cfg
 			warnSupersededTLSFields(&cfg)
@@ -1362,8 +1358,7 @@ func Test_WarnSupersededTLSFields_Branches(t *testing.T) {
 //nolint:tparallel // the warning subtests capture the package-level log output
 func Test_Listen_StaleTLSMinVersionReachesTheDiagnostics(t *testing.T) {
 	t.Run("superseded by TLSConfig", func(t *testing.T) {
-		var buf bytes.Buffer
-		withCapturedLogOutput(t, &buf)
+		buf := loggertest.CaptureContextLog(t, "")
 
 		cfg := listenConfigDefault(ListenConfig{
 			TLSConfig:     &tls.Config{MinVersion: tls.VersionTLS12},
@@ -1374,8 +1369,7 @@ func Test_Listen_StaleTLSMinVersionReachesTheDiagnostics(t *testing.T) {
 	})
 
 	t.Run("ignored on a supplied listener", func(t *testing.T) {
-		var buf bytes.Buffer
-		withCapturedLogOutput(t, &buf)
+		buf := loggertest.CaptureContextLog(t, "")
 
 		ln := newLocalListener(t)
 		defer func() { require.NoError(t, ln.Close()) }()

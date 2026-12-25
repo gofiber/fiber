@@ -18,6 +18,7 @@ import (
 	"github.com/valyala/fasthttp/prefork"
 
 	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/gofiber/fiber/v3/internal/loggertest"
 	"github.com/gofiber/fiber/v3/log"
 )
 
@@ -325,7 +326,6 @@ func Test_Hook_OnPostShutdown(t *testing.T) {
 
 	t.Run("should handle hook error", func(t *testing.T) {
 		t.Parallel()
-		withCapturedLogOutput(t, &bytes.Buffer{})
 		app := New()
 		hookErr := errors.New("hook error")
 
@@ -882,14 +882,13 @@ func Test_executeOnHooks_Error(t *testing.T) {
 	}
 }
 
+// conventions:ignore parallel: captures the process-wide log output
 func Test_executeOnPreShutdownHooks_Error(t *testing.T) {
-	t.Parallel()
 	app := New()
 
 	app.Hooks().OnPreShutdown(func() error { return errors.New("pre error") })
 
-	var buf bytes.Buffer
-	withCapturedLogOutput(t, &buf)
+	buf := loggertest.CaptureContextLog(t, "")
 	app.hooks.executeOnPreShutdownHooks()
 	require.NotZero(t, buf.Len())
 }
