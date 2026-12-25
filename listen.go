@@ -21,6 +21,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"text/tabwriter"
 	"time"
 
@@ -488,6 +489,31 @@ func (app *App) Listener(ln net.Listener, config ...ListenConfig) error {
 	return app.serve(run, ln)
 }
 
+// listenUnix listens on a unix socket whose file never has more permissions than mode where the system can set the
+// mode before the bind, see setUnboundSocketMode. The umask still applies, and elsewhere it alone decides the mode,
+// so the caller has to set the mode on the file as well.
+func listenUnix(addr string, tlsConfig *tls.Config, mode os.FileMode) (net.Listener, error) {
+	if tlsConfig != nil && len(tlsConfig.Certificates) == 0 &&
+		tlsConfig.GetCertificate == nil && tlsConfig.GetConfigForClient == nil {
+		// tls.NewListener accepts a config without certificates, tls.Listen returns the error for it
+		return tls.Listen(NetworkUnix, addr, tlsConfig) //nolint:wrapcheck // createListener wraps it
+	}
+
+	lc := net.ListenConfig{
+		Control: func(_, _ string, conn syscall.RawConn) error {
+			return conn.Control(func(fd uintptr) { setUnboundSocketMode(fd, mode) })
+		},
+	}
+	ln, err := lc.Listen(context.Background(), NetworkUnix, addr)
+	if err != nil {
+		return nil, err //nolint:wrapcheck // createListener wraps it
+	}
+	if tlsConfig != nil {
+		ln = tls.NewListener(ln, tlsConfig)
+	}
+	return ln, nil
+}
+
 // Create listener function.
 func (*App) createListener(addr string, tlsConfig *tls.Config, cfg *ListenConfig) (net.Listener, error) {
 	if cfg == nil {
@@ -503,9 +529,12 @@ func (*App) createListener(addr string, tlsConfig *tls.Config, cfg *ListenConfig
 		}
 	}
 
-	if tlsConfig != nil {
+	switch {
+	case cfg.ListenerNetwork == NetworkUnix:
+		listener, err = listenUnix(addr, tlsConfig, cfg.UnixSocketFileMode)
+	case tlsConfig != nil:
 		listener, err = tls.Listen(cfg.ListenerNetwork, addr, tlsConfig)
-	} else {
+	default:
 		listener, err = net.Listen(cfg.ListenerNetwork, addr)
 	}
 
