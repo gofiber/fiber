@@ -8,9 +8,8 @@ import (
 	"github.com/gofiber/fiber/v3/internal/nexthook"
 )
 
-// hookInstalled is a bit that is set in the handler index of a context while a hook is installed on it. It puts the
-// index past the last handler of any route, so Next only looks for a hook once it has run out of handlers. That costs a
-// request without a hook a single comparison.
+// hookInstalled is a bit that is set in the handler index of a context while a hook is installed on it. A request
+// without a hook only pays for the comparison with it in Next.
 //
 // When RestartRouting finds a route, the index is set to the first handler of that route, which suspends the hook until
 // RestartRouting returns (see Resume). If it finds none, the index and the hook stay as they are.

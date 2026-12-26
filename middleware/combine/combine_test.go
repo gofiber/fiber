@@ -8,6 +8,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
 	"sync"
@@ -221,6 +222,11 @@ func Test_Contexts(t *testing.T) {
 			require.Equal(t, tc.passes, passes, path)
 		}
 	}
+
+	// A net/http handler that is made of Fiber's has a context without a route.
+	w := httptest.NewRecorder()
+	adaptor.FiberHandlerFunc(combine.All(methods, grant))(w, httptest.NewRequest(http.MethodGet, "/", http.NoBody))
+	require.Equal(t, "granted", w.Body.String())
 }
 
 type ctxKey struct{}

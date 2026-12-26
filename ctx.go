@@ -374,6 +374,9 @@ func (c *DefaultCtx) Next() error {
 	if c.stopped.Load() {
 		return ErrServiceUnavailable
 	}
+	if c.indexHandler >= hookInstalled { // before the route, since a context that has none can have a hook
+		return c.nextHook.Next()
+	}
 	// Increment handler index
 	c.indexHandler++
 
@@ -383,10 +386,6 @@ func (c *DefaultCtx) Next() error {
 			return c.route.Handlers[c.indexHandler](c.handlerCtx)
 		}
 		return c.route.Handlers[c.indexHandler](c)
-	}
-	if c.indexHandler >= hookInstalled {
-		c.indexHandler-- // the chain stays where it is
-		return c.nextHook.Next()
 	}
 
 	if c.handlerCtx != nil {

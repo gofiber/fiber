@@ -94,6 +94,7 @@ func Test_NextHook_GivenUp(t *testing.T) {
 	for _, giveUp := range []func(){
 		func() {
 			ctx.SetHook(hook)
+			require.NoError(t, c.Next()) // needs no route
 			require.NoError(t, c.RestartRouting())
 		},
 		func() { require.False(t, ctx.Resume(hook, ctx.Abandons()-1)) },
