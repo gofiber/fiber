@@ -106,7 +106,7 @@ type ListenConfig struct {
 	AutoCertManager *autocert.Manager `json:"auto_cert_manager"`
 
 	// Known networks are "tcp", "tcp4" (IPv4-only), "tcp6" (IPv6-only), "unix" (Unix Domain Sockets)
-	// WARNING: When prefork is set to true, only "tcp4" and "tcp6" can be chosen.
+	// WARNING: When prefork is set to true, only "tcp4" and "tcp6" can be chosen. Listen returns an error for "unix".
 	//
 	// Default: NetworkTCP4
 	ListenerNetwork string `json:"listener_network"`

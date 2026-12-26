@@ -205,6 +205,41 @@ func setupIsChild(t *testing.T) {
 	t.Setenv("FASTHTTP_PREFORK_CHILD", "1")
 }
 
+// conventions:ignore parallel: installs the package-level prefork test seams
+func Test_App_Prefork_UnsupportedNetwork(t *testing.T) {
+	enableTestPreforkMaster(t)
+
+	for _, network := range []string{NetworkUnix, "udp"} {
+		t.Run(network, func(t *testing.T) {
+			app := New()
+			var hooks atomic.Int32
+			app.Hooks().OnFork(func(int) error {
+				hooks.Add(1)
+				return nil
+			})
+			app.Hooks().OnListen(func(ListenData) error {
+				hooks.Add(1)
+				return nil
+			})
+
+			err := app.Listen("fiber.sock", ListenConfig{
+				EnablePrefork:           true,
+				ListenerNetwork:         network,
+				DisableStartupMessage:   true,
+				PreforkRecoverThreshold: 1,
+			})
+			require.ErrorIs(t, err, errPreforkNetwork)
+			require.ErrorContains(t, err, network)
+			require.Zero(t, hooks.Load(), "the master spawned children or ran the OnListen hooks")
+		})
+	}
+
+	// These networks still reach the dummy children, which exit immediately.
+	for _, network := range []string{NetworkTCP, NetworkTCP4, NetworkTCP6} {
+		t.Run(network, func(t *testing.T) { rootrestRequireOverRecovery(t, New(), &ListenConfig{ListenerNetwork: network}) })
+	}
+}
+
 func enableTestPreforkMaster(t *testing.T) {
 	t.Helper()
 
