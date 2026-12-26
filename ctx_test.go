@@ -1808,6 +1808,14 @@ func Test_Ctx_Format_Extension(t *testing.T) {
 			name: "with a parameter", accept: "application/json;version=1", offers: []string{"json", "json;version=1"},
 			wantOffer: "json;version=1", wantContentType: "application/json;version=1",
 		},
+		{
+			name: "with a space before the parameter", accept: "application/json", offers: []string{"html", "json ;version=1"},
+			wantOffer: "json ;version=1", wantContentType: "application/json;version=1",
+		},
+		{
+			name: "with a space and no Accept header", offers: []string{"json ;version=1"},
+			wantOffer: "json ;version=1", wantContentType: "application/json;version=1",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

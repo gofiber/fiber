@@ -639,10 +639,7 @@ const formatDefaultMediaType = "default"
 // takes a file extension as an offer, which is not a media type, so it is
 // resolved the same way here.
 func formatContentType(offer string) string {
-	name, params := offer, ""
-	if i := strings.IndexByte(offer, ';'); i != -1 {
-		name, params = offer[:i], offer[i:]
-	}
+	name, params := splitOffer(offer)
 	if strings.IndexByte(name, '/') != -1 {
 		return offer
 	}
