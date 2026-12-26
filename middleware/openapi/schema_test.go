@@ -715,6 +715,64 @@ func Test_OpenAPI_TagDirectivesBeyondTheBasics(t *testing.T) {
 	}, requireProps(t, schema))
 }
 
+type jsonValuePoint struct {
+	X int `json:"x"`
+}
+
+type jsonValueModel struct {
+	Nums    *[]int         `json:"nums" openapi:"example:[1,2]"`
+	Counts  map[string]int `json:"counts" openapi:"example:{\"a\":1}"`
+	Mixed   map[string]int `json:"mixed" openapi:"example:[1]"`
+	Text    string         `json:"text" openapi:"example:[1]"`
+	Tags    []string       `json:"tags" openapi:"example:[\"a\",\"b\"],default:[]"`
+	Words   []string       `json:"words" openapi:"example:a|b"`
+	Null    []string       `json:"null" openapi:"example:null"`
+	Point   jsonValuePoint `json:"point" openapi:"example:{\"x\":3},default:{\"x\":0}"`
+	Decimal decimal        `json:"decimal" openapi:"example:7.25"`
+	Self    customLocation `json:"self" openapi:"example:{},default:{}"`
+}
+
+func Test_OpenAPI_ExampleAndDefaultOfListsAndObjects(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	Doc(app.Post("/a", listUsers)).Accepts(jsonValueModel{}).Returns(fiber.StatusOK, jsonValueModel{})
+	component := requireMap(t, modelSchemas(t, modelSpec(t, app))["jsonValueModel"])
+	for name, schema := range map[string]map[string]any{"SchemaOf": SchemaOf(jsonValueModel{}), "component": component} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			props := requireMap(t, schema["properties"])
+			requireValue := func(want, field, keyword string) {
+				got, err := json.Marshal(requireProp(t, props, field)[keyword])
+				require.NoError(t, err)
+				require.JSONEq(t, want, string(got), "%s of %s", keyword, field)
+			}
+			for field, want := range map[string]string{
+				"tags": `["a","b"]`, "nums": `[1,2]`, "counts": `{"a":1}`, "point": `{"x":3}`,
+				"words": `"a|b"`, "null": `"null"`, "mixed": `"[1]"`, "text": `"[1]"`, "decimal": `"7.25"`, "self": `"{}"`,
+			} {
+				requireValue(want, field, "example")
+			}
+			requireValue(`[]`, "tags", "default")
+			requireValue(`{"x":0}`, "point", "default")
+			requireValue(`"{}"`, "self", "default")
+		})
+	}
+}
+
+func Test_OpenAPI_ExampleKeepsTheDigitsOfANumber(t *testing.T) {
+	t.Parallel()
+	type model struct {
+		ByName map[string]int64 `json:"by_name" openapi:"example:{\"a\":9007199254740993}"`
+		IDs    []int64          `json:"ids" openapi:"example:[9007199254740993]"`
+	}
+	app := fiber.New()
+	Doc(app.Post("/a", listUsers)).Accepts(model{})
+	spec, err := Generate(app)
+	require.NoError(t, err)
+	require.Contains(t, string(spec), `"example":{"a":9007199254740993}`)
+	require.Contains(t, string(spec), `"example":[9007199254740993]`)
+}
+
 func Test_OpenAPI_NullableTagIsSpelledPerVersion(t *testing.T) {
 	t.Parallel()
 	qty := func(version string) map[string]any {
