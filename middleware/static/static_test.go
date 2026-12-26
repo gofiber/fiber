@@ -2279,6 +2279,26 @@ func Test_Static_IfNoneMatchBeforeIfModifiedSince(t *testing.T) {
 		require.Equal(t, "body{color:red}", apptest.Body(t, resp))
 	})
 
+	t.Run("with an error status and a tag set ahead", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		write(t, filepath.Join(root, "a.css"), "body{color:red}")
+		require.NoError(t, os.Mkdir(filepath.Join(root, "docs"), 0o750))
+		write(t, filepath.Join(root, "docs", "index.html"), "body{color:red}")
+		app := fiber.New()
+		app.Use(func(c fiber.Ctx) error {
+			c.Status(fiber.StatusNotFound).Set(fiber.HeaderETag, `"v1"`)
+			return c.Next()
+		})
+		app.Use(New(root))
+
+		// A directory named without its slash is served by a second call, which goes by that status as well.
+		for _, target := range []string{"/a.css", "/docs/", "/docs"} {
+			req := apptest.Req(fiber.MethodGet, target, apptest.WithHeader(fiber.HeaderIfNoneMatch, `"v1"`))
+			apptest.ExpectBody(t, app, req, fiber.StatusOK, "body{color:red}")
+		}
+	})
+
 	t.Run("without an entity tag", func(t *testing.T) {
 		t.Parallel()
 		root := t.TempDir()

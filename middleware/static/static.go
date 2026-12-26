@@ -450,11 +450,13 @@ func New(root string, cfg ...Config) fiber.Handler {
 			if conditional {
 				fctx.Response.Header.CopyTo(&rw.header)
 			}
+			ahead := fctx.Response.StatusCode()
 			server.serve(fctx)
 			// the router matches dir as dir/ without StrictRouting, so a directory is served, not redirected
 			if !server.strictRouting && fctx.Response.StatusCode() == fiber.StatusFound {
 				fctx.Response.Header.Del(fiber.HeaderLocation)
-				fctx.Response.SetStatusCode(fiber.StatusOK)
+				// precondition.Wrap judges the request by the status set ahead, in this call as in the first
+				fctx.Response.SetStatusCode(ahead)
 				rw.path = append(rw.path, '/')
 				server.serve(fctx)
 			}
