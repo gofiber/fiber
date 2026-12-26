@@ -799,11 +799,11 @@ func (r *DefaultRes) Get(key string, defaultValue ...string) string {
 func (r *DefaultRes) GetHeaders() map[string][]string {
 	app := r.c.app
 	respHeader := &r.c.fasthttp.Response.Header
+	n := respHeader.Len()
 	// Pre-allocate map with known header count to avoid reallocations
-	headers := make(map[string][]string, respHeader.Len())
+	headers, slots := make(map[string][]string, n), app.headerSlots(n)
 	for k, v := range respHeader.All() {
-		key := app.toString(k)
-		headers[key] = append(headers[key], app.toString(v))
+		appendSharedHeader(headers, slots, app.headerString(k), app.headerString(v))
 	}
 	return headers
 }
