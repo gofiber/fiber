@@ -40,6 +40,8 @@ import (
 	"testing/fstest"
 	"text/template"
 	"time"
+	"unsafe"
+	"weak"
 
 	"github.com/fxamacker/cbor/v2"
 	"github.com/gofiber/utils/v2"
@@ -10567,6 +10569,45 @@ func Test_Ctx_GetReqHeaders(t *testing.T) {
 	}
 	require.Equal(t, want, c.GetReqHeaders())
 	require.Equal(t, want, c.GetHeaders())
+}
+
+// A repeated name must clear its old slot without overwriting neighbors, and excess names fall back past slots.
+func Test_Ctx_GetHeaders_SharedSlots(t *testing.T) {
+	t.Parallel()
+	headers, slots := map[string][]string{}, make([]string, 2)
+	for name, value := range apptest.Pairs([]string{"B", "b", "A", "a1", "A", "a2", "C", "c"}) {
+		appendSharedHeader(headers, slots, name, value)
+	}
+	require.Equal(t, map[string][]string{"A": {"a1", "a2"}, "B": {"b"}, "C": {"c"}}, headers)
+	require.Equal(t, 1, cap(headers["B"]))
+	require.Equal(t, []string{"b", ""}, slots)
+}
+
+// With Immutable a slice can be kept past the handler and must not keep the values of the other headers in memory.
+func Test_Ctx_GetHeaders_ImmutableRetention(t *testing.T) {
+	t.Parallel()
+	for name, get := range map[string]func(c Ctx) map[string][]string{
+		"request":  Ctx.GetReqHeaders,
+		"response": Ctx.GetRespHeaders,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			c := apptest.Ctx(t, New(Config{Immutable: true}))
+			for _, header := range []interface{ Set(key, value string) }{&c.Request().Header, &c.Response().Header} {
+				header.Set("X-Id", "1")
+				header.Set("X-Token", strings.Repeat("s", 64))
+			}
+			kept, other := func() ([]string, weak.Pointer[byte]) {
+				headers := get(c)
+				return headers["X-Id"], weak.Make(unsafe.StringData(headers["X-Token"][0]))
+			}()
+			require.Eventually(t, func() bool {
+				runtime.GC()
+				return other.Value() == nil
+			}, 5*time.Second, 10*time.Millisecond, "the slice of X-Id kept the value of X-Token")
+			require.Equal(t, []string{"1"}, kept)
+		})
+	}
 }
 
 func Test_Ctx_GetReqHeaders_TrailerSection(t *testing.T) {
