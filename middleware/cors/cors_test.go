@@ -919,6 +919,29 @@ func Benchmark_CORS_NewHandlerPreflightWildcard_Parallel(b *testing.B) {
 	})
 }
 
+func Benchmark_CORS_NewHandlerSubdomainWildcard(b *testing.B) {
+	h := corsBenchHandler([]string{"https://*.example.com"}, true)
+	ctx := corsBenchCtx("https://api.example.com", fiber.MethodGet)
+	b.ReportAllocs()
+	for b.Loop() {
+		h(ctx)
+	}
+}
+
+func Benchmark_CORS_NewHandlerAllowOriginsFunc(b *testing.B) {
+	app := fiber.New()
+	app.Use(New(Config{
+		AllowOriginsFunc: func(origin string) bool { return origin == "https://api.example.com" },
+	}))
+	app.Get("/", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
+	h := app.Handler()
+	ctx := corsBenchCtx("https://api.example.com", fiber.MethodGet)
+	b.ReportAllocs()
+	for b.Loop() {
+		h(ctx)
+	}
+}
+
 // Test_CORS_setSimpleHeaders_NilConfig ensures the nil-config guard returns
 // without panicking or mutating the response headers.
 func Test_CORS_setSimpleHeaders_NilConfig(t *testing.T) {

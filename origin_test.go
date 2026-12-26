@@ -125,3 +125,59 @@ func Test_NewOriginList_Invalid(t *testing.T) {
 		})
 	}
 }
+
+// AllocsPerRun panics under t.Parallel, so this test stays sequential.
+func Test_IsSameOrigin_Allocations(t *testing.T) {
+	app := New(Config{TrustProxy: true, TrustProxyConfig: TrustProxyConfig{Loopback: true, Proxies: []string{"0.0.0.0"}}})
+	fctx := &fasthttp.RequestCtx{}
+	fctx.Request.Header.SetHost("api.example.com")
+	fctx.Request.Header.Set(HeaderXForwardedProto, "https")
+	c := app.AcquireCtx(fctx)
+	defer app.ReleaseCtx(c)
+
+	for _, tc := range []struct {
+		name   string
+		origin string
+		want   bool
+	}{
+		{name: "same origin", origin: "https://api.example.com", want: true},
+		{name: "mixed case", origin: "HTTPS://API.Example.com", want: true},
+		{name: "default port", origin: "https://api.example.com:443", want: true},
+		{name: "cross origin", origin: "https://evil.example", want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var got bool
+			allocs := testing.AllocsPerRun(100, func() {
+				got = IsSameOrigin(c, tc.origin)
+			})
+			require.Equal(t, tc.want, got)
+			require.Zero(t, allocs)
+		})
+	}
+}
+
+func Benchmark_IsSameOrigin(b *testing.B) {
+	app := New(Config{TrustProxy: true, TrustProxyConfig: TrustProxyConfig{Loopback: true, Proxies: []string{"0.0.0.0"}}})
+	fctx := &fasthttp.RequestCtx{}
+	fctx.Request.Header.SetHost("api.example.com")
+	fctx.Request.Header.Set(HeaderXForwardedProto, "https")
+	c := app.AcquireCtx(fctx)
+	defer app.ReleaseCtx(c)
+
+	for _, tc := range []struct {
+		name   string
+		origin string
+	}{
+		{name: "same_origin", origin: "https://api.example.com"},
+		{name: "mixed_case", origin: "HTTPS://API.Example.com"},
+		{name: "default_port", origin: "https://api.example.com:443"},
+		{name: "cross_origin", origin: "https://evil.example"},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = IsSameOrigin(c, tc.origin)
+			}
+		})
+	}
+}

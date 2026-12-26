@@ -1,7 +1,9 @@
 package origin
 
 import (
+	"math/rand/v2"
 	"net/url"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -411,5 +413,247 @@ func Test_InternationalizedHost(t *testing.T) {
 		"https://xn--mnchen-3ya.example.org": false,
 	} {
 		require.Equal(t, want, list.Contains(origin), origin)
+	}
+}
+
+func refNormalize(raw string, policy SchemePolicy) (string, bool) {
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return "", false
+	}
+	if policy == WebSchemesOnly && parsed.Scheme != schemeHTTP && parsed.Scheme != schemeHTTPS {
+		return "", false
+	}
+	if strings.IndexByte(parsed.Host, '*') >= 0 {
+		return "", false
+	}
+	if parsed.User != nil ||
+		parsed.Host == "" ||
+		(parsed.Path != "" && parsed.Path != "/") ||
+		parsed.RawQuery != "" ||
+		parsed.Fragment != "" {
+		return "", false
+	}
+	return FromURL(parsed), true
+}
+
+func Test_Normalize_MatchesURLParse(t *testing.T) {
+	t.Parallel()
+	cases := []string{
+		"",
+		"null",
+		"/",
+		"//example.com",
+		"//example.com/",
+		"://example.com",
+		"http://",
+		"http:///",
+		"http://example.com",
+		"http://example.com/",
+		"http://example.com//",
+		"http://example.com/path",
+		"http://example.com?",
+		"http://example.com?a=1",
+		"http://example.com#",
+		"http://example.com#frag",
+		"http://example.com:",
+		"http://example.com:8080",
+		"http://example.com:8080/",
+		"http://example.com:0080",
+		"http://example.com:abc",
+		"http://:8080",
+		"http://:",
+		"http://a:b:c",
+		"HTTP://Example.COM:8443/",
+		"HTTPS://API.Example.com",
+		"APP+1.0-test://Sub_1.Example~Host:9000/",
+		"app://example.com",
+		"app://example.com/",
+		"1http://example.com",
+		"http://user@example.com",
+		"http://user:pass@example.com:8080/",
+		"http://*.example.com",
+		"http://example.com%20",
+		"http://[::1]",
+		"http://[::1]:8080/",
+		"http://[0:0:0:0:0:0:0:1]:8080",
+		"https://münchen.example:8443/",
+		"https://example.com\n",
+	}
+
+	// Probe every single byte value in scheme, host, port, and trailing positions.
+	for b := range 256 {
+		ch := string(byte(b))
+		cases = append(cases,
+			ch+"ttp://example.com",
+			"h"+ch+"tp://example.com",
+			"https://"+ch+"example.com",
+			"https://ex"+ch+"mple.com",
+			"https://example.com:"+ch+"0",
+			"https://example.com:80"+ch,
+			"https://example.com/"+ch,
+		)
+	}
+
+	// Deterministic randomized differential fuzzing.
+	rng := rand.New(rand.NewPCG(133, 2026))
+	schemes := []string{"http", "https", "HTTP", "HTTPS", "app", "APP+v1", "", "1bad", "ws-1.0"}
+	seps := []string{"://", "://", "://", "//", ":", "/"}
+	hosts := []string{
+		"example.com", "API.Example.COM", "sub_1.host-2~a.io", "127.0.0.1",
+		"[::1]", "[0:0:0:0:0:0:0:1]", "münchen.example", "user@example.com",
+		"*.example.com", "", ".", "a:b:c", "bad%20host",
+	}
+	ports := []string{"", "", ":8080", ":", ":abc", ":00443", ":80:90"}
+	tails := []string{"", "", "/", "//", "/p", "?", "?q=1", "#", "#f"}
+	for range 500 {
+		raw := schemes[rng.IntN(len(schemes))] +
+			seps[rng.IntN(len(seps))] +
+			hosts[rng.IntN(len(hosts))] +
+			ports[rng.IntN(len(ports))] +
+			tails[rng.IntN(len(tails))]
+		cases = append(cases, raw)
+	}
+
+	subs := []Subdomain{
+		{Prefix: "https://", Suffix: "example.com"},
+		{Prefix: "http://", Suffix: "example.com:8080"},
+		{Prefix: "app://", Suffix: "example.com"},
+	}
+
+	for _, policy := range []SchemePolicy{AnyScheme, WebSchemesOnly} {
+		for _, raw := range cases {
+			want, wantOK := refNormalize(raw, policy)
+			got, gotOK := Normalize(raw, policy)
+			require.Equal(t, wantOK, gotOK, "Normalize(%q, %d) ok", raw, policy)
+			require.Equal(t, want, got, "Normalize(%q, %d) value", raw, policy)
+
+			wantMatch := false
+			if wantOK && want == raw {
+				for _, sub := range subs {
+					if sub.MatchNormalized(raw) {
+						wantMatch = true
+						break
+					}
+				}
+			}
+			require.Equal(t, wantMatch, MatchAny(subs, raw, policy), "MatchAny(%q, %d)", raw, policy)
+		}
+	}
+
+	for _, raw := range cases {
+		u, err := url.Parse(raw)
+		scheme, host, ok := SplitSchemeHost(raw)
+		require.Equal(t, err == nil, ok, "SplitSchemeHost(%q) ok", raw)
+		if err == nil {
+			require.Equal(t, u.Scheme, scheme, "SplitSchemeHost(%q) scheme", raw)
+			require.Equal(t, u.Host, host, "SplitSchemeHost(%q) host", raw)
+		}
+	}
+}
+
+func FuzzNormalizeAndSplitSchemeHost(f *testing.F) {
+	for _, seed := range []string{
+		"", "null", "http://example.com", "https://api.example.com:8443/",
+		"HTTPS://API.Example.COM:443", "APP://Sub.Host:9000/", "//example.com",
+		"http://[::1]:8080/", "http://[0:0:0:0:0:0:0:1]", "https://münchen.example",
+		"http://user@example.com", "http://example.com/path", "http://example.com?",
+		"http://example.com:abc", "http://:8080", "http://example.com:",
+	} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, raw string) {
+		for _, policy := range []SchemePolicy{AnyScheme, WebSchemesOnly} {
+			want, wantOK := refNormalize(raw, policy)
+			got, gotOK := Normalize(raw, policy)
+			require.Equal(t, wantOK, gotOK, "Normalize(%q, %d) ok", raw, policy)
+			require.Equal(t, want, got, "Normalize(%q, %d) value", raw, policy)
+		}
+		u, err := url.Parse(raw)
+		scheme, host, ok := SplitSchemeHost(raw)
+		require.Equal(t, err == nil, ok, "SplitSchemeHost(%q) ok", raw)
+		if err == nil {
+			require.Equal(t, u.Scheme, scheme, "SplitSchemeHost(%q) scheme", raw)
+			require.Equal(t, u.Host, host, "SplitSchemeHost(%q) host", raw)
+		}
+	})
+}
+
+// AllocsPerRun panics under t.Parallel, so this test stays sequential.
+func Test_Normalize_Allocations(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		raw       string
+		want      string
+		maxAllocs float64
+		policy    SchemePolicy
+		wantOK    bool
+	}{
+		{name: "canonical AnyScheme", raw: "https://api.example.com:8443", policy: AnyScheme, want: "https://api.example.com:8443", wantOK: true, maxAllocs: 0},
+		{name: "canonical WebSchemesOnly", raw: "https://api.example.com", policy: WebSchemesOnly, want: "https://api.example.com", wantOK: true, maxAllocs: 0},
+		{name: "trailing slash", raw: "http://localhost:3000/", policy: WebSchemesOnly, want: "http://localhost:3000", wantOK: true, maxAllocs: 0},
+		{name: "rejected non-web scheme", raw: "app://example.com", policy: WebSchemesOnly, want: "", wantOK: false, maxAllocs: 0},
+		{name: "non-url null", raw: "null", policy: AnyScheme, want: "", wantOK: false, maxAllocs: 0},
+		{name: "mixed case ascii", raw: "HTTPS://API.Example.COM:8443/", policy: WebSchemesOnly, want: "https://api.example.com:8443", wantOK: true, maxAllocs: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				got string
+				ok  bool
+			)
+			allocs := testing.AllocsPerRun(100, func() {
+				got, ok = Normalize(tc.raw, tc.policy)
+			})
+			require.Equal(t, tc.wantOK, ok)
+			require.Equal(t, tc.want, got)
+			require.LessOrEqual(t, allocs, tc.maxAllocs)
+		})
+	}
+}
+
+// AllocsPerRun panics under t.Parallel, so this test stays sequential.
+func Test_MatchAny_Allocations(t *testing.T) {
+	list, _, ok := ParseAllowList([]string{"https://a.com", "https://*.example.org"}, WebSchemesOnly)
+	require.True(t, ok)
+
+	for _, tc := range []struct {
+		name   string
+		origin string
+		want   bool
+	}{
+		{name: "wildcard hit", origin: "https://api.example.org", want: true},
+		{name: "wildcard miss", origin: "https://api.example.net", want: false},
+		{name: "malformed miss", origin: "https://user@api.example.net", want: false},
+		{name: "uppercase rejected", origin: "https://API.example.org", want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var got bool
+			allocs := testing.AllocsPerRun(100, func() {
+				got = list.Contains(tc.origin)
+			})
+			require.Equal(t, tc.want, got)
+			require.Zero(t, allocs)
+		})
+	}
+}
+
+func Benchmark_Normalize(b *testing.B) {
+	cases := []struct {
+		name   string
+		raw    string
+		policy SchemePolicy
+	}{
+		{name: "canonical", raw: "https://api.example.com:8443", policy: WebSchemesOnly},
+		{name: "trailing_slash", raw: "http://localhost:3000/", policy: AnyScheme},
+		{name: "mixed_case", raw: "HTTPS://API.Example.COM:8443/", policy: WebSchemesOnly},
+		{name: "rejected_non_web", raw: "app://example.com", policy: WebSchemesOnly},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_, _ = Normalize(tc.raw, tc.policy)
+			}
+		})
 	}
 }

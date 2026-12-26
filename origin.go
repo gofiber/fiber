@@ -29,12 +29,12 @@ func IsSameOrigin(c Ctx, origin string) bool {
 	if origin == "" {
 		return false
 	}
-	u, err := url.Parse(origin)
-	if err != nil {
+	scheme, host, ok := originpkg.SplitSchemeHost(origin)
+	if !ok {
 		return false
 	}
 	// "null", the origin of a page that has none to name, has no scheme, which no request was sent over.
-	return schemehost.Match(u.Scheme, u.Host, c.Scheme(), c.Host())
+	return schemehost.Match(scheme, host, c.Scheme(), c.Host())
 }
 
 // OriginList is a list of origins, such as those whose pages a handler takes

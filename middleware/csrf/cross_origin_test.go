@@ -314,3 +314,72 @@ func Benchmark_Middleware_CSRF_CrossOriginProtection(b *testing.B) {
 
 	require.Equal(b, fiber.StatusTeapot, ctx.Response.Header.StatusCode())
 }
+
+// AllocsPerRun panics under t.Parallel, so this test stays sequential.
+func Test_CSRF_CrossOriginProtection_Allocations(t *testing.T) {
+	app := fiber.New()
+	app.Use(NewCrossOriginProtection(CrossOriginConfig{
+		TrustedOrigins: []string{"https://*.trusted.example"},
+	}))
+	app.Post("/", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusTeapot) })
+	h := app.Handler()
+
+	for _, tc := range []struct {
+		name   string
+		origin string
+		site   string
+	}{
+		{name: "origin same host", origin: "https://example.com"},
+		{name: "trusted wildcard", origin: "https://app.trusted.example", site: "cross-site"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := &fasthttp.RequestCtx{}
+			ctx.Request.Header.SetMethod(fiber.MethodPost)
+			ctx.Request.Header.SetHost("example.com")
+			ctx.Request.Header.Set(fiber.HeaderOrigin, tc.origin)
+			if tc.site != "" {
+				ctx.Request.Header.Set(fiber.HeaderSecFetchSite, tc.site)
+			}
+
+			allocs := testing.AllocsPerRun(100, func() {
+				h(ctx)
+			})
+			require.Equal(t, fiber.StatusTeapot, ctx.Response.Header.StatusCode())
+			require.Zero(t, allocs)
+		})
+	}
+}
+
+func Benchmark_Middleware_CSRF_CrossOriginProtection_Origin(b *testing.B) {
+	app := fiber.New()
+	app.Use(NewCrossOriginProtection(CrossOriginConfig{
+		TrustedOrigins: []string{"https://*.trusted.example"},
+	}))
+	app.Post("/", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusTeapot) })
+	h := app.Handler()
+
+	b.Run("origin_same_host", func(b *testing.B) {
+		ctx := &fasthttp.RequestCtx{}
+		ctx.Request.Header.SetMethod(fiber.MethodPost)
+		ctx.Request.Header.SetHost("example.com")
+		ctx.Request.Header.Set(fiber.HeaderOrigin, "https://example.com")
+		b.ReportAllocs()
+		for b.Loop() {
+			h(ctx)
+		}
+		require.Equal(b, fiber.StatusTeapot, ctx.Response.Header.StatusCode())
+	})
+
+	b.Run("trusted_wildcard", func(b *testing.B) {
+		ctx := &fasthttp.RequestCtx{}
+		ctx.Request.Header.SetMethod(fiber.MethodPost)
+		ctx.Request.Header.SetHost("example.com")
+		ctx.Request.Header.Set(fiber.HeaderSecFetchSite, "cross-site")
+		ctx.Request.Header.Set(fiber.HeaderOrigin, "https://app.trusted.example")
+		b.ReportAllocs()
+		for b.Loop() {
+			h(ctx)
+		}
+		require.Equal(b, fiber.StatusTeapot, ctx.Response.Header.StatusCode())
+	})
+}
