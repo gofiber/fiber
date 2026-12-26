@@ -688,8 +688,11 @@ func applyOpenAPITag(field *reflect.StructField, schema map[string]any) bool {
 	nullable := false
 	valueSchema := schema
 	if _, isRef := schema[schemaKeyRef]; isRef {
-		// The referenced type may describe itself as something other than an object.
-		valueSchema = typeSchema(field.Type, nil, nil)
+		// A reference is to a struct, which may describe itself as something other than an object.
+		valueSchema = map[string]any{schemaKeyType: schemaTypeObject}
+		if custom, ok := customSchemaValue(derefType(field.Type), nil); ok {
+			valueSchema = schemaMap(custom)
+		}
 	}
 
 	// A flag counts only when a comma or the end follows it.
