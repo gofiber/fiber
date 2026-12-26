@@ -482,6 +482,45 @@ func Test_Detach(t *testing.T) {
 	})
 }
 
+func Test_DetachResponse(t *testing.T) {
+	t.Parallel()
+	for _, canonical := range []bool{true, false} {
+		t.Run(fmt.Sprintf("canonical=%v", canonical), func(t *testing.T) {
+			t.Parallel()
+			var h fasthttp.ResponseHeader
+			if !canonical {
+				h.DisableNormalizing()
+			}
+			h.SetStatusCode(fasthttp.StatusTeapot)
+			h.SetContentType("text/plain")
+			h.SetServer("srv")
+			h.SetContentLength(5)
+			h.Set("X-Id", "3f0c2a9e")
+			h.Add("X-Id", "7b1d4c55")
+			h.Set("Set-Cookie", "a=1")
+			names := []string{"X-Id", "Content-Type", "Server"}
+			var aliased [][]byte
+			for _, name := range names {
+				aliased = append(aliased, h.PeekAll(name)...)
+			}
+			held, want := lineValues(aliased), h.String()
+
+			DetachResponse(&h)
+
+			require.Equal(t, want, h.String())
+			for _, name := range names {
+				Del(&h, name, canonical)
+			}
+			for i := range aliased {
+				h.Add("X-Added-"+strconv.Itoa(i), "#")
+			}
+			h.SetContentType("text/html")
+			h.SetServer("px")
+			require.Equal(t, held, lineValues(aliased))
+		})
+	}
+}
+
 // Test_KeepReceivedOrder pins that repeated lines stay in received order. fasthttp before 1.82 moved the last
 // line into the slot of one Del removed.
 func Test_KeepReceivedOrder(t *testing.T) {

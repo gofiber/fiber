@@ -149,12 +149,16 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 		hc := handOver(ctx, r)
 		hc.writer.ResponseWriter = w
 		hc.writer.hold = hd
-		hc.writer.carried.carry(&ctx.Response.Header, w.Header())
-		defer func() { hc.recordPanic(recover()) }()
+		hc.writer.carried.carry(&ctx.Response.Header)
+		defer func() {
+			rec := recover()
+			// After a hijack the connection is the handler's, and the RequestCtx may serve another request.
+			if rec == nil && !hc.writer.tookOver() {
+				hc.writer.carried.returned(w.Header())
+			}
+			hc.recordPanic(rec)
+		}()
 		h.ServeHTTP(&hc.writer, r)
-		if !hc.writer.tookOver() { // the connection is the handler's then, and the RequestCtx may serve another request
-			hc.writer.carried.returned(w.Header())
-		}
 	}))
 	return func(ctx *fasthttp.RequestCtx) {
 		// What the caller offered, which the handler's goroutine takes, and where its panic is answered for.
@@ -213,11 +217,35 @@ func (w *watchedWriter) tookOver() bool {
 	return w.hijacked.Load()
 }
 
+// Header returns the header the handler works on, which starts with what was set in front of it.
+func (w *watchedWriter) Header() http.Header {
+	return w.carried.header(w.ResponseWriter.Header())
+}
+
+// WriteHeader writes the status as fasthttpadaptor's writer does, which panics on an invalid one and ignores an
+// interim one. A final one starts the response.
+func (w *watchedWriter) WriteHeader(code int) {
+	switch {
+	case code < http.StatusContinue || code > 999:
+	case code < http.StatusOK && code != http.StatusSwitchingProtocols:
+		w.carried.interim.Store(true)
+	default:
+		w.carried.started(w.ResponseWriter.Header())
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+// Write writes as fasthttpadaptor's writer does. The first one starts the response.
+func (w *watchedWriter) Write(p []byte) (int, error) {
+	w.carried.started(w.ResponseWriter.Header())
+	return w.ResponseWriter.Write(p) //nolint:wrapcheck // the adaptor's own
+}
+
 // Flush flushes as fasthttpadaptor's writer does, which streams the response from the first flush on.
 func (w *watchedWriter) Flush() {
 	if flusher, ok := w.ResponseWriter.(http.Flusher); ok {
 		if !w.tookOver() {
-			w.carried.flushed(w.Header(), flusher)
+			w.carried.settle(w.ResponseWriter.Header(), flusher)
 		}
 		flusher.Flush() // does nothing more when that was the first flush
 	}

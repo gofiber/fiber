@@ -151,6 +151,13 @@ func Detach(h *fasthttp.RequestHeader) {
 	}
 }
 
+// DetachResponse is Detach for a response.
+func DetachResponse(h *fasthttp.ResponseHeader) {
+	var old fasthttp.ResponseHeader // not pooled: the values read so far view its buffers
+	h.Swap(&old)
+	old.CopyTo(h)
+}
+
 // ClearTrailers is DropTrailers in one pass for any number of names, rebuilding the header in buffers of its own, so
 // a value read earlier keeps the bytes it was read with. It reports false, having dropped the section all the same,
 // for more than MaxTrailers names.

@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/utils/v2"
@@ -15,20 +16,27 @@ import (
 // as it works on that of the net/http middleware in front of it under net/http: Get reads a field, Set replaces it,
 // Add goes on after it and Del removes it. fasthttpadaptor starts the handler with an empty header and adds every
 // line of it to the response, so a field both set, such as Access-Control-Allow-Origin, went out twice.
+//
+// The handler works on a map of its own, which only it writes to: a goroutine it left running may still read it.
+// fasthttpadaptor's map is given what fasthttpadaptor has to add to the response.
 type carriedHeader struct {
-	resp  *fasthttp.ResponseHeader
-	lines []headerLine // the header as the handler was given it, nil when it was empty
-	once  sync.Once
+	resp    *fasthttp.ResponseHeader
+	own     http.Header  // the header of the handler, nil when nothing was set in front: it works on fasthttpadaptor's
+	lines   []headerLine // the lines set in front, as the handler was given them
+	start   sync.Once    // the handler started the response, see started
+	settled sync.Once    // the response is settled, or no longer the handler's to change, see settle
+	interim atomic.Bool  // the handler sent an interim response and has not asked for its header since
 }
 
 // headerLine is a line of the header, under the canonical name net/http keeps it by.
 type headerLine struct {
 	name, value string
-	settled     bool // the line stayed on the response alone, see settle
+	kept        bool // the handler left the field alone: it stays on the response as it is
+	trailer     bool // the handler named the field in Trailer: fasthttpadaptor sends it, with its value at the end
 }
 
-// carry gives header the fields of resp. It runs before the handler does.
-func (h *carriedHeader) carry(resp *fasthttp.ResponseHeader, header http.Header) {
+// carry gives the handler the fields of resp. It runs before the handler does.
+func (h *carriedHeader) carry(resp *fasthttp.ResponseHeader) {
 	h.resp = resp
 	for k, v := range resp.All() {
 		name := http.CanonicalHeaderKey(utils.UnsafeString(k))
@@ -43,48 +51,121 @@ func (h *carriedHeader) carry(resp *fasthttp.ResponseHeader, header http.Header)
 		if len(v) == 0 {
 			line = strings.Clone(name) // name + "" is name itself, not a copy
 		}
-		name, value := line[:len(name)], line[len(name):]
-		h.lines = append(h.lines, headerLine{name: name, value: value})
-		header[name] = append(header[name], value)
+		h.lines = append(h.lines, headerLine{name: line[:len(name)], value: line[len(name):]})
+	}
+	if h.lines != nil {
+		h.own = make(http.Header, len(h.lines))
+		h.fill()
 	}
 }
 
-// settle leaves in header what fasthttpadaptor has to add to the response, and on the response what it has to add it
-// to: a field the handler did not touch stays on the response alone, and one it changed or removed in header alone. One
-// it names in Trailer counts as touched: fasthttpadaptor sends that of header itself, after the body or, in a response
-// that cannot carry trailers, before it.
-func (h *carriedHeader) settle(header http.Header) {
-	for i, line := range h.lines {
-		if first := slices.IndexFunc(h.lines[:i], func(l headerLine) bool { return l.name == line.name }); first >= 0 {
-			h.lines[i].settled = h.lines[first].settled // the field was settled with its first line
-			continue
-		}
-		if h.untouched(line.name, header[line.name]) && !announces(header, line.name) {
-			delete(header, line.name)
-			h.lines[i].settled = true
-			continue
-		}
-		fieldname.Del(h.resp, line.name, false)
+// fill gives the handler's header the lines set in front.
+func (h *carriedHeader) fill() {
+	for _, line := range h.lines {
+		h.own[line.name] = append(h.own[line.name], line.value)
 	}
 }
 
-// returned settles header as the handler returns, unless it flushed.
-func (h *carriedHeader) returned(header http.Header) {
-	h.once.Do(func() { h.settle(header) })
+// header returns the header the handler works on; adapted is fasthttpadaptor's. httputil.ReverseProxy clears the
+// header once it passed an interim response on, to drop the fields of that one. The lines set in front went with them,
+// so a header found empty then is given them back.
+func (h *carriedHeader) header(adapted http.Header) http.Header {
+	if h.own == nil {
+		return adapted
+	}
+	if h.interim.Load() && h.interim.Swap(false) && len(h.own) == 0 {
+		h.fill()
+	}
+	return h.own
 }
 
-// flushed settles header for the first flush, which is when fasthttpadaptor reads it, and gives the handler back the
-// fields that took out of it. From then on fasthttpadaptor only reads the trailer fields of header, which these are not.
-func (h *carriedHeader) flushed(header http.Header, flusher http.Flusher) {
-	h.once.Do(func() {
-		h.settle(header)
-		flusher.Flush()
-		for _, line := range h.lines {
-			if line.settled {
-				header[line.name] = append(header[line.name], line.value)
+// started records what the handler made of the fields set in front as it starts its response, which is when net/http
+// fixes the header. What it does to them later is ignored, but for the value of a trailer field.
+func (h *carriedHeader) started(adapted http.Header) {
+	if h.own == nil {
+		return
+	}
+	h.start.Do(func() {
+		own := h.header(adapted)
+		for i := range h.lines {
+			line := &h.lines[i]
+			values := own[line.name]
+			switch {
+			case announces(own, line.name):
+				line.trailer = true
+			case h.untouched(line.name, values):
+				line.kept = true
+			case len(values) > 0:
+				adapted[line.name] = slices.Clone(values) // a later change in place is ignored as well
+			default: // removed
 			}
 		}
+		h.pass(adapted)
 	})
+}
+
+// pass brings adapted up to date with the handler's header, except for the fields started fixed. It writes nothing
+// that is there already: a goroutine of the handler may have fasthttpadaptor read adapted for a Write meanwhile.
+func (h *carriedHeader) pass(adapted http.Header) {
+	for name, values := range h.own {
+		if now, ok := adapted[name]; !h.fixed(name) && (!ok || !slices.Equal(now, values)) {
+			adapted[name] = values
+		}
+	}
+	for name := range adapted {
+		if _, ok := h.own[name]; !ok && !h.fixed(name) {
+			delete(adapted, name)
+		}
+	}
+}
+
+// fixed reports whether name was set in front and is not one the handler sends as a trailer.
+func (h *carriedHeader) fixed(name string) bool {
+	return slices.ContainsFunc(h.lines, func(line headerLine) bool { return line.name == name && !line.trailer })
+}
+
+// settle takes the fields the handler changed or removed off the response, to which fasthttpadaptor then adds those of
+// adapted. A nil flusher settles as the handler returns; otherwise it is for the first flush, which is done before a
+// handler that returns meanwhile goes on, as fasthttpadaptor reads adapted for it. It runs while the goroutine that ran
+// the adaptor waits.
+func (h *carriedHeader) settle(adapted http.Header, flusher http.Flusher) {
+	if h.own == nil {
+		return
+	}
+	h.settled.Do(func() {
+		h.started(adapted)
+		h.pass(adapted)
+		detached := false
+		for _, line := range h.lines {
+			if line.kept {
+				continue
+			}
+			if !detached {
+				// A Fiber handler in front may hold a value it read, such as c.RequestID().
+				fieldname.DetachResponse(h.resp)
+				detached = true
+			}
+			fieldname.Del(h.resp, line.name, false)
+		}
+		if flusher != nil {
+			flusher.Flush()
+		}
+	})
+}
+
+// returned settles the response as the handler returns, or hands on the trailer fields of one that flushed.
+func (h *carriedHeader) returned(adapted http.Header) {
+	if h.own == nil {
+		return
+	}
+	h.settle(adapted, nil)
+	h.pass(adapted)
+}
+
+// letGo leaves the response as it is from now on: that of a handler that panicked is answered for by the error handler
+// or cut, and then serves the next request, while a goroutine of the handler may still flush.
+func (h *carriedHeader) letGo() {
+	h.settled.Do(func() {})
 }
 
 // untouched reports whether values are the ones the handler was given under name.

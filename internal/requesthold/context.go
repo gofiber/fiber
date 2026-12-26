@@ -195,6 +195,7 @@ func (c *Context) recordPanic(rec any) {
 	if c.writer.tookOver() {
 		return
 	}
+	c.writer.carried.letGo()
 	if abort {
 		c.aborted.Store(true)
 	} else {
