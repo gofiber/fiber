@@ -513,7 +513,7 @@ type byteListBase struct {
 
 type byteListEmbedder struct {
 	byteListBase
-	Name string `json:"name"`
+	Age int `json:"age"`
 }
 
 type byteListOther struct {
@@ -530,8 +530,8 @@ type byteListTwoProviders struct {
 
 func Test_OpenAPI_ListsOfBytesInEmbeddedStructsWithTheirOwnSchema(t *testing.T) {
 	t.Parallel()
-	require.Error(t, json.Unmarshal([]byte(`{"roles":["admin"],"name":"Ada"}`), &byteListEmbedder{}))
-	require.NoError(t, json.Unmarshal([]byte(`{"roles":"AAE=","name":"Ada"}`), &byteListEmbedder{}))
+	require.Error(t, json.Unmarshal([]byte(`{"roles":["admin"],"age":36}`), &byteListEmbedder{}))
+	require.NoError(t, json.Unmarshal([]byte(`{"roles":"AAE=","age":36}`), &byteListEmbedder{}))
 
 	spec := rfSpec(t, func(app *fiber.App) {
 		Doc(app.Post("/configured", listUsers)).Accepts(byteListEmbedder{}).Returns(fiber.StatusOK, byteListEmbedder{})
