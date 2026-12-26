@@ -481,6 +481,31 @@ func Test_OpenAPI_ListsOfBytesInCustomSchemas(t *testing.T) {
 	require.Equal(t, rfM{"type": "array", "items": rfM{"type": "string"}}, access("byteListMapHolder"))
 }
 
+type byteListPointers struct {
+	Access *byteListProvider `json:"access"`
+}
+
+type byteListPointerRoles struct {
+	Roles *[]byteRole `json:"roles"`
+}
+
+func Test_OpenAPI_ListsOfBytesBehindConfiguredPointers(t *testing.T) {
+	t.Parallel()
+	// A schema configured for a pointer type is never used, so it must not hide what the pointer leads to.
+	spec := rfSpec(t, func(app *fiber.App) {
+		Doc(app.Post("/provider", listUsers)).Accepts(byteListPointers{}).Returns(fiber.StatusOK, byteListPointers{})
+		Doc(app.Post("/roles", listUsers)).Accepts(byteListPointerRoles{}).Returns(fiber.StatusOK, byteListPointerRoles{})
+	}, Config{TypeSchemas: map[reflect.Type]any{
+		reflect.TypeFor[*byteListProvider](): map[string]any{"type": "string"},
+		reflect.TypeFor[*[]byteRole]():       map[string]any{"type": "string"},
+	}})
+	schemas := modelSchemas(t, spec)
+	for _, name := range []string{"byteListPointers", "byteListPointerRoles", "byteListProvider"} {
+		require.Contains(t, schemas, name)
+		require.Contains(t, schemas, name+"_request")
+	}
+}
+
 func Test_OpenAPI_ListsOfBytesInParameterContent(t *testing.T) {
 	t.Parallel()
 	spec := rfSpec(t, func(app *fiber.App) {

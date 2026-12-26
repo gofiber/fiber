@@ -475,7 +475,7 @@ func locationOnlyIn(t reflect.Type, tagKey string, reg *schemaRegistry, seen map
 // schema does not follow its Go kind hides what it holds.
 func holdsWriteOnlyByteList(t reflect.Type, reg *schemaRegistry) bool {
 	for range maxPointerDepth {
-		if hasCustomSchema(t, reg) || marshalsItself(t) {
+		if t.Kind() != reflect.Pointer && (hasCustomSchema(t, reg) || marshalsItself(t)) {
 			return false
 		}
 		switch t.Kind() {

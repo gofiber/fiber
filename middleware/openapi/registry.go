@@ -266,10 +266,11 @@ func (reg *schemaRegistry) customRequestIn(t reflect.Type, seen map[reflect.Type
 	return false
 }
 
-// derefToSchema is derefElem, but stops at a type with a schema of its own.
+// derefToSchema is derefElem, but stops at a type with a schema of its own. Like typeSchema, it ignores one configured
+// for a pointer.
 func (reg *schemaRegistry) derefToSchema(t reflect.Type) reflect.Type {
 	for range maxPointerDepth {
-		if hasCustomSchema(t, reg) {
+		if t.Kind() != reflect.Pointer && hasCustomSchema(t, reg) {
 			return t
 		}
 		switch t.Kind() {
