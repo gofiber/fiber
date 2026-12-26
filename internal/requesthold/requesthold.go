@@ -208,6 +208,7 @@ type watchedWriter struct {
 	hold     *hold         // the hold of the request, nil when there is none
 	carried  carriedHeader // the header the Fiber handlers in front left on the response
 	hijacked atomic.Bool   // the handler took the connection over
+	ended    atomic.Bool   // the handler panicked: the response is no longer its to flush
 }
 
 // tookOver reports whether the handler took the connection over, which is when fasthttpadaptor reads the RequestCtx
@@ -241,8 +242,12 @@ func (w *watchedWriter) Write(p []byte) (int, error) {
 	return w.ResponseWriter.Write(p) //nolint:wrapcheck // the adaptor's own
 }
 
-// Flush flushes as fasthttpadaptor's writer does, which streams the response from the first flush on.
+// Flush flushes as fasthttpadaptor's writer does, which streams the response from the first flush on. Once the handler
+// panicked it does nothing: a first flush there races with the close of that writer, then waits for a stream forever.
 func (w *watchedWriter) Flush() {
+	if w.ended.Load() {
+		return
+	}
 	if flusher, ok := w.ResponseWriter.(http.Flusher); ok {
 		if !w.tookOver() {
 			w.carried.settle(w.ResponseWriter.Header(), flusher)

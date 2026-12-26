@@ -264,13 +264,13 @@ func Test_HTTPHandler_ResponseHeaderSetInFront_Trailer(t *testing.T) {
 }
 
 // Test_HTTPHandler_ResponseHeaderSetInFront_PanicThenFlush pins that a goroutine which outlives a handler that panicked
-// and flushes then leaves the response of the next request on the RequestCtx alone.
+// and flushes then leaves the response of the next request on the RequestCtx alone, and that its flush returns.
 func Test_HTTPHandler_ResponseHeaderSetInFront_PanicThenFlush(t *testing.T) {
 	t.Parallel()
 	for how, register := range adaptedRegistrations {
 		t.Run(how, func(t *testing.T) {
 			t.Parallel()
-			next, flushing := make(chan struct{}), make(chan struct{})
+			next, flushed := make(chan struct{}), make(chan struct{})
 			app := fiber.New()
 			app.Use(func(c fiber.Ctx) error {
 				c.Set("X-Front", "a")
@@ -284,15 +284,18 @@ func Test_HTTPHandler_ResponseHeaderSetInFront_PanicThenFlush(t *testing.T) {
 				}
 				go func() {
 					<-next
-					close(flushing)
-					flusher.Flush() // never returns, as fasthttpadaptor has no response left to stream
+					flusher.Flush()
+					close(flushed)
 				}()
 				panic("boom")
 			}))
 			app.Get("/next", func(c fiber.Ctx) error {
 				close(next)
-				<-flushing
-				time.Sleep(20 * time.Millisecond) // for what the flush does before it blocks
+				select {
+				case <-flushed:
+				case <-time.After(2 * time.Second):
+					assert.Fail(t, "the flush did not return")
+				}
 				return c.SendString("ok")
 			})
 			// The requests of one connection are served on one RequestCtx.
