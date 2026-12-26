@@ -135,6 +135,15 @@ func (app *App) preforkServe(tlsConfig *tls.Config, cfg *ListenConfig) func(ln n
 			ln = tls.NewListener(ln, tlsConfig)
 		}
 
+		// Close the listener on any path that doesn't reach Serve, such as a panicking
+		// ListenerAddrFunc, as Listen does, so the bound socket isn't leaked.
+		served := false
+		defer func() {
+			if !served {
+				_ = ln.Close() //nolint:errcheck // best-effort cleanup on the error path
+			}
+		}()
+
 		// prepare the server for the start
 		app.startupProcess()
 		app.hookServer()
@@ -144,6 +153,7 @@ func (app *App) preforkServe(tlsConfig *tls.Config, cfg *ListenConfig) func(ln n
 		}
 
 		// listen for incoming connections
+		served = true
 		return app.serve(run, ln)
 	}
 }
