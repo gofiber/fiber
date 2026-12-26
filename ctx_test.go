@@ -1778,7 +1778,8 @@ func Test_Ctx_Format_NilHandler(t *testing.T) {
 }
 
 // Test_Ctx_Format_Extension verifies that an offer given as a file extension,
-// which Accepts takes too, is sent as the media type it stands for.
+// which Accepts takes too, is sent as the media type it stands for, with the
+// charset that Type adds.
 func Test_Ctx_Format_Extension(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -1790,19 +1791,27 @@ func Test_Ctx_Format_Extension(t *testing.T) {
 	}{
 		{
 			name: "matched", accept: "application/json", offers: []string{"html", "json"},
-			wantOffer: "json", wantContentType: "application/json",
+			wantOffer: "json", wantContentType: "application/json; charset=utf-8",
 		},
 		{
 			name: "matched by a wildcard", accept: "text/*", offers: []string{"json", "html"},
-			wantOffer: "html", wantContentType: "text/html",
+			wantOffer: "html", wantContentType: "text/html; charset=utf-8",
 		},
 		{
 			name: "no Accept header", offers: []string{"default", "json"},
-			wantOffer: "json", wantContentType: "application/json",
+			wantOffer: "json", wantContentType: "application/json; charset=utf-8",
 		},
 		{
 			name: "with a dot and in upper case", accept: "application/json", offers: []string{"html", ".JSON"},
-			wantOffer: ".JSON", wantContentType: "application/json",
+			wantOffer: ".JSON", wantContentType: "application/json; charset=utf-8",
+		},
+		{
+			name: "of a type without a charset", accept: "image/png", offers: []string{"html", "png"},
+			wantOffer: "png", wantContentType: "image/png",
+		},
+		{
+			name: "next to a media type", accept: "text/html", offers: []string{"json", "text/html"},
+			wantOffer: "text/html", wantContentType: "text/html",
 		},
 		{
 			name: "with a parameter", accept: "application/json;version=1", offers: []string{"json", "json;version=1"},

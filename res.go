@@ -637,13 +637,18 @@ const formatDefaultMediaType = "default"
 
 // formatContentType returns the Content-Type of a Format offer. Accepts also
 // takes a file extension as an offer, which is not a media type, so it is
-// resolved the same way here.
+// resolved the same way here and gets the charset that Type adds. No charset is
+// added to a media type or to an offer with parameters.
 func formatContentType(offer string) string {
 	name, params := splitOffer(offer)
 	if strings.IndexByte(name, '/') != -1 {
 		return offer
 	}
-	return utils.GetMIME(name) + params
+	mimeType := utils.GetMIME(name)
+	if params == "" {
+		params = defaultCharset(mimeType)
+	}
+	return mimeType + params
 }
 
 // Format performs content-negotiation on the Accept HTTP header.
@@ -1819,14 +1824,18 @@ func (r *DefaultRes) Type(extension string, charset ...string) Ctx {
 	if len(charset) > 0 {
 		r.c.fasthttp.Response.Header.SetContentType(mimeType + "; charset=" + charset[0])
 	} else {
-		// Automatically add UTF-8 charset for text-based MIME types
-		if shouldIncludeCharset(mimeType) {
-			r.c.fasthttp.Response.Header.SetContentType(mimeType + "; charset=utf-8")
-		} else {
-			r.c.fasthttp.Response.Header.SetContentType(mimeType)
-		}
+		r.c.fasthttp.Response.Header.SetContentType(mimeType + defaultCharset(mimeType))
 	}
 	return r.c
+}
+
+// defaultCharset returns the UTF-8 charset parameter for a text-based MIME
+// type, and nothing for any other.
+func defaultCharset(mimeType string) string {
+	if shouldIncludeCharset(mimeType) {
+		return "; charset=utf-8"
+	}
+	return ""
 }
 
 // shouldIncludeCharset determines if a MIME type should include UTF-8 charset by default
