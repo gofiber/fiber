@@ -1950,7 +1950,8 @@ from the struct's own component for that reason, it gets a component with a
 - `openapi:"description:text"` sets the property description
 - `openapi:"example:value"` sets the property example (auto-converted to the correct type)
 - `openapi:"format:fmt"` sets the format (e.g., `email`, `uuid`, `date-time`)
-- `openapi:"enum:a|b|c"` sets allowed enum values (pipe-separated)
+- `openapi:"enum:a|b|c"` sets allowed enum values (pipe-separated); on a list or map
+  they are the values of its elements
 - `openapi:"default:value"` (converted to the field's type), `openapi:"pattern:regex"`,
   `openapi:"title:text"` and `openapi:"multipleOf:n"` set the keyword of the same name;
   `openapi:"uniqueItems"` marks a list whose items must differ; `openapi:"nullable"`
