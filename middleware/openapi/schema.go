@@ -725,11 +725,16 @@ func applyOpenAPITag(field *reflect.StructField, schema map[string]any) bool {
 		case "format":
 			schema["format"] = val
 		case schemaKeyEnum:
+			// The values are those of the elements of a list or map, which never equals one of them itself.
+			target := validateTarget{schema: schema}
+			for element := target.dive(); element.schema != nil; element = target.dive() {
+				target = element
+			}
 			var enumSlice []any
 			for v := range utils.SplitTrimSeq(val, '|') {
-				enumSlice = append(enumSlice, inferExampleValue(v, schema))
+				enumSlice = append(enumSlice, inferExampleValue(v, target.schema))
 			}
-			schema[schemaKeyEnum] = enumSlice
+			target.schema[schemaKeyEnum] = enumSlice
 		case keyDefault:
 			schema[keyDefault] = inferExampleValue(val, schema)
 		case schemaKeyPattern:
