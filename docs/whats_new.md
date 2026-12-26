@@ -1933,6 +1933,12 @@ Cache handling is limited to `GET` and `HEAD` requests by default, configurable 
 The deprecated `Store` and `Key` options have been removed in v3. Use `Storage` and `KeyGenerator` instead.
 :::
 
+### Combine
+
+The new [combine middleware](./middleware/combine.md) accepts any of several authentication methods on a route, or requires all of them. `combine.Any(apiKey, jwt)` accepts either one, and `combine.Any(apiKey, combine.All(jwt, isAdmin))` accepts an API key or the JWT of an administrator. It works with the middleware you already use, since a handler lets a request through by calling `c.Next()`. When a method refuses the request, its changes to the response, the `Locals` and the context are undone before the next one runs. If every method refuses, the client gets the answer of the last one, with the `WWW-Authenticate` challenges of all of them.
+
+The [OpenAPI](./middleware/openapi.md#recognized-middleware) middleware documents each way through a group as a separate security requirement.
+
 ### ResponseTime
 
 A new response time middleware measures how long each request takes to process and adds the duration to the response headers.

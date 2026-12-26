@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/gofiber/fiber/v3/internal/nexthook"
 	"github.com/gofiber/fiber/v3/internal/requesthold"
 	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/gofiber/utils/v2"
@@ -53,6 +54,7 @@ var userContextKey = requesthold.UserContextKey{}
 //go:generate ifacemaker --file ctx.go --file req.go --file res.go --struct DefaultCtx --iface Ctx --pkg fiber --promoted --output ctx_interface_gen.go --not-exported true --iface-comment "Ctx represents the Context which hold the HTTP request and response.\nIt has methods for the request query string, parameters, body, HTTP headers and so on."
 type DefaultCtx struct {
 	handlerCtx             CustomCtx                    // Active custom context implementation, if any
+	nextHook               nexthook.Hook                // What Next runs instead of the next handler, if any; set by SetHook only
 	DefaultReq                                          // Default request api
 	DefaultRes                                          // Default response api
 	app                    *App                         // Reference to *App
@@ -76,7 +78,10 @@ type DefaultCtx struct {
 	indexHandler           int                          // Index of the current handler
 	firstMatchIndex        int                          // Pre-resolved endpoint index from the SkipUnmatchedRoutes lookahead; -1 when unused
 	methodInt              int                          // HTTP method INT equivalent
+	restarts               int                          // Counts the calls of RestartRouting; never reset, so only a difference says something
+	abandons               atomic.Uint32                // Counts the calls of Abandon; never reset either
 	isAbandoned            atomic.Bool                  // If true, ctx won't be pooled until ForceRelease is called
+	stopped                atomic.Bool                  // If true, Next and RestartRouting run nothing; set by hookedCtx.Stop only
 	isMatched              bool                         // Non use route matched
 	shouldSkipNonUseRoutes bool                         // Skip non-use routes while iterating middleware
 	isUserContextSet       bool                         // User context was stored in fasthttp user values
@@ -366,6 +371,12 @@ func (c *DefaultCtx) ClientHelloInfo() *tls.ClientHelloInfo {
 
 // Next executes the next method in the stack that matches the current route.
 func (c *DefaultCtx) Next() error {
+	if c.stopped.Load() {
+		return ErrServiceUnavailable
+	}
+	if c.indexHandler >= hookInstalled { // before the route, since a context that has none can have a hook
+		return c.nextHook.Next()
+	}
 	// Increment handler index
 	c.indexHandler++
 
@@ -385,6 +396,12 @@ func (c *DefaultCtx) Next() error {
 	return err
 }
 
+// hooked returns c as internal/nexthook hands it out. It is a method, so that a context that embeds this one and a
+// wrapper around a Ctx have it too.
+func (c *DefaultCtx) hooked() *hookedCtx {
+	return (*hookedCtx)(c)
+}
+
 // RestartRouting instead of going to the next handler. This may be useful after
 // changing the request path. Note that handlers might be executed again.
 func (c *DefaultCtx) RestartRouting() error {
@@ -392,6 +409,13 @@ func (c *DefaultCtx) RestartRouting() error {
 	if c.methodInt == -1 {
 		return ErrNotImplemented
 	}
+	if c.stopped.Load() {
+		return ErrServiceUnavailable
+	}
+	if hook := c.hooked().Hook(); hook != nil {
+		defer c.hooked().Resume(hook, c.abandons.Load())
+	}
+	c.restarts++
 	c.indexRoute = -1
 	// Path may have changed; invalidate the lookahead index
 	c.firstMatchIndex = -1
@@ -617,7 +641,7 @@ func (c *DefaultCtx) IsMiddleware() bool {
 		return true
 	}
 	// For route-level middleware, there will be a next handler in the chain
-	return c.indexHandler+1 < len(c.route.Handlers)
+	return c.indexHandler&^hookInstalled+1 < len(c.route.Handlers)
 }
 
 // IsFinal reports whether this is the last handler of a matched non-middleware
@@ -982,6 +1006,11 @@ func (c *DefaultCtx) release() {
 		c.reclaim.Store(nil)
 	}
 	c.handlerCtx = nil
+	// Both may still be set if the ctx was abandoned while a hook was installed.
+	c.nextHook = nil
+	if c.stopped.Load() {
+		c.stopped.Store(false)
+	}
 }
 
 // reclaimLatch coordinates the safe, automatic reclamation of an abandoned
@@ -1008,6 +1037,7 @@ type reclaimLatch struct {
 // finished and the request handler has released the context.
 func (c *DefaultCtx) Abandon() {
 	c.isAbandoned.Store(true)
+	c.abandons.Add(1) // last, so that whoever sees the new count also sees the ctx as abandoned
 }
 
 // IsAbandoned returns true if Abandon() was called on this context.

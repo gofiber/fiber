@@ -17,6 +17,7 @@ func Test_Is(t *testing.T) {
 	}{
 		{name: "untouched", run: func(*fasthttp.RequestCtx) {}},
 		{name: "marked", run: Mark, want: true},
+		{name: "ended", run: MarkEnded},
 		{name: "hijacked with no response", want: true, run: func(ctx *fasthttp.RequestCtx) {
 			ctx.HijackSetNoResponse(true)
 			ctx.Hijack(func(net.Conn) {})
@@ -29,6 +30,7 @@ func Test_Is(t *testing.T) {
 			ctx := &fasthttp.RequestCtx{}
 			tc.run(ctx)
 			require.Equal(t, tc.want, Is(ctx))
+			require.Equal(t, tc.name == "ended", Ended(ctx))
 		})
 	}
 }
@@ -42,6 +44,7 @@ func Test_NoFinal(t *testing.T) {
 	}{
 		{name: "untouched", run: func(*fasthttp.RequestCtx) {}},
 		{name: "marked", run: Mark, want: true},
+		{name: "ended", run: MarkEnded},
 		{name: "hijacked with no response", want: true, run: func(ctx *fasthttp.RequestCtx) {
 			ctx.HijackSetNoResponse(true)
 			ctx.Hijack(func(net.Conn) {})

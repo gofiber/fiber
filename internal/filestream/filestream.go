@@ -80,6 +80,10 @@ type (
 	writerKey struct{}
 )
 
+// CombineKeeps makes middleware/combine leave the mark on the request when it undoes the changes of a handler that
+// refused it, since the writer that the handler started still runs.
+func (writerKey) CombineKeeps() {}
+
 // StartWriter records that ctx started a stream writer. fasthttp runs it on its own goroutine until it
 // returns, whatever body later replaces its stream.
 func StartWriter(ctx *fasthttp.RequestCtx) {

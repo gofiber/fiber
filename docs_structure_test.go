@@ -32,6 +32,11 @@ var middlewareDocExceptions = []middlewareDocException{
 		reason: "a converter between net/http and Fiber, documented one function at a time and with no config",
 	},
 	{
+		file:   "combine.md",
+		skip:   []string{"## Config"},
+		reason: "the handlers of a group are its arguments, there is no config struct",
+	},
+	{
 		file:   "csrf.md",
 		skip:   []string{"## Signatures", "## Config", "## Examples"},
 		reason: "guide-shaped page, config lives under Advanced Configuration and the examples under Recipes",
