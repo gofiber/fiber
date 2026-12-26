@@ -14,37 +14,42 @@ import (
 	"github.com/gofiber/fiber/v3/internal/precondition"
 	"github.com/gofiber/fiber/v3/internal/sizedstream"
 	"github.com/gofiber/utils/v2"
-	"github.com/valyala/bytebufferpool"
 )
 
-var (
-	weakPrefix = []byte("W/")
-	crc32q     = newCRCTable(0xD5828281)
-)
+// maxTagLen is the maximum length of a weak ETag: W/"<10-digit len>-<10-digit crc32>".
+const maxTagLen = 25
+
+var crc32q = newCRCTable(0xD5828281)
 
 // Generate returns a strong ETag for body.
 func Generate(body []byte) []byte {
 	if uint64(len(body)) > uint64(math.MaxUint32) {
 		return nil
 	}
-	bb := bytebufferpool.Get()
-	defer bytebufferpool.Put(bb)
-	b := bb.B[:0]
-	b = append(b, '"')
-	b = appendUint(b, uint32(len(body))) // #nosec G115 -- length checked above
-	b = append(b, '-')
-	b = appendUint(b, crc32q.checksum(body))
-	b = append(b, '"')
-	return slices.Clone(b)
+	var buf [maxTagLen]byte
+	return slices.Clone(appendTag(buf[:0], body, false))
 }
 
 // GenerateWeak returns a weak ETag for body.
 func GenerateWeak(body []byte) []byte {
-	tag := Generate(body)
-	if tag == nil {
+	if uint64(len(body)) > uint64(math.MaxUint32) {
 		return nil
 	}
-	return append(weakPrefix, tag...)
+	var buf [maxTagLen]byte
+	return slices.Clone(appendTag(buf[:0], body, true))
+}
+
+// appendTag appends a strong or weak ETag for body to dst.
+// The caller must verify that len(body) <= math.MaxUint32.
+func appendTag(dst, body []byte, weak bool) []byte { //nolint:revive // flag-parameter: selects strong or weak ETag format
+	if weak {
+		dst = append(dst, 'W', '/')
+	}
+	dst = append(dst, '"')
+	dst = appendUint(dst, uint32(len(body))) // #nosec G115 -- length checked by caller
+	dst = append(dst, '-')
+	dst = appendUint(dst, crc32q.checksum(body))
+	return append(dst, '"')
 }
 
 // New creates a new middleware handler
@@ -101,20 +106,15 @@ func New(config ...Config) fiber.Handler {
 			return nil
 		}
 
-		bodyLength := len(body)
-		if uint64(bodyLength) > uint64(math.MaxUint32) {
+		if uint64(len(body)) > uint64(math.MaxUint32) {
 			return c.SendStatus(fiber.StatusRequestEntityTooLarge)
 		}
 
-		var etag []byte
-		if cfg.Weak {
-			etag = GenerateWeak(body)
-		} else {
-			etag = Generate(body)
-		}
+		var buf [maxTagLen]byte
+		etag := appendTag(buf[:0], body, cfg.Weak)
 
 		// The ETag header is sent on both 200 and 304 responses (RFC 9110 §15.4.5).
-		c.Response().Header.SetCanonical(normalizedHeaderETag, etag)
+		respHeader.SetCanonical(normalizedHeaderETag, etag)
 
 		// 304 is defined for GET and HEAD only (RFC 9110 §13.1.2); other methods pass through.
 		if !isConditional(c.Method()) {
