@@ -185,7 +185,9 @@ func typeSchema(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRegist
 		return map[string]any{schemaKeyType: schemaTypeNumber}
 	case reflect.Slice, reflect.Array:
 		// []byte marshals as base64; byte arrays marshal as number arrays. The binders read a number for each byte.
-		if t.Kind() == reflect.Slice && t.Elem().Kind() == reflect.Uint8 && !reg.bindersDecode() {
+		// encoding/json calls the method of a byte type that marshals itself and writes a list; other encoders do not.
+		listed := reg.tagKey() == tagJSON && marshalsItself(t.Elem()) && (reg == nil || !reg.request || !writeOnlyByteList(t))
+		if t.Kind() == reflect.Slice && t.Elem().Kind() == reflect.Uint8 && !listed && !reg.bindersDecode() {
 			return map[string]any{schemaKeyType: schemaTypeString, schemaKeyFormat: "byte"}
 		}
 		if visited[t] {
@@ -397,7 +399,7 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 					continue
 				}
 
-				if reg != nil && reg.request && ((reg.typedBody != nil && !isBodyField(&field)) || (!taggedForBody(&field, reg.tagKey()) && taggedForAnotherLocation(&field, reg.tagKey()))) {
+				if reg != nil && reg.request && ((reg.typedBody != nil && !isBodyField(&field)) || (!reg.parameter && !taggedForBody(&field, reg.tagKey()) && taggedForAnotherLocation(&field, reg.tagKey()))) {
 					continue // a parameter or json:"-" hidden field, not a part of the body
 				}
 
@@ -1599,6 +1601,17 @@ func marshalsItself(t reflect.Type) bool {
 		}
 	}
 	return false
+}
+
+// writeOnlyByteList reports whether t is a slice of a byte type that encoding/json writes with the method of each element
+// but cannot read back that way, as the type has no UnmarshalJSON or UnmarshalText. A request body takes base64 there,
+// unless the slice has an UnmarshalJSON of its own.
+func writeOnlyByteList(t reflect.Type) bool {
+	if t.Kind() != reflect.Slice || t.Elem().Kind() != reflect.Uint8 || implementsMarshaler(t, jsonUnmarshalerType) {
+		return false
+	}
+	elem := t.Elem()
+	return marshalsItself(elem) && !implementsMarshaler(elem, jsonUnmarshalerType) && !implementsMarshaler(elem, textUnmarshalerType)
 }
 
 // enumType names the JSON Schema type all the enum's values share. An enum that allows null names none: a

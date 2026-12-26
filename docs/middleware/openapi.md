@@ -908,7 +908,9 @@ makes it differ from the same type used as a response, the body gets its own
 component with a `_request` suffix, as does every struct holding it, since its
 reference changes too. Which fields are parameter-only depends on the body's
 media type: a field tagged `json:"value" query:"v"` is in a JSON body but a
-parameter for a form or XML body.
+parameter for a form or XML body. The JSON content of a parameter keeps these
+fields, and gets a component with a `_parameter` suffix if it differs from the
+response.
 
 A request body also leaves out the fields of an embedded pointer to an unexported
 struct. No decoder can allocate that struct, so a typed route never fills them
@@ -1888,6 +1890,12 @@ recursive struct repeats, a schema reflected for a route (`Accepts`, `Returns`,
 `Params`) refers back to its component with a `$ref`, made nullable with an
 `anyOf` for a pointer field. `SchemaOf` has no components, so there the cycle
 becomes a bare `{"type": "object"}`.
+
+In JSON, a slice of a byte type with its own `MarshalText` or `MarshalJSON`, such
+as `type Role uint8`, is an `array` and not base64: `encoding/json` writes each
+element with that method. A request body or the content of a parameter lists it
+only if the type also has an `UnmarshalText` or `UnmarshalJSON`, or the slice has
+an `UnmarshalJSON`, as `encoding/json` reads base64 otherwise.
 
 A slice or map field is documented as non-null, but `encoding/json` writes a nil
 one as `null`: tag it `omitempty` or keep it non-nil (`Items: []Item{}`), and use
