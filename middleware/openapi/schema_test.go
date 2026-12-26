@@ -729,6 +729,7 @@ type jsonValueModel struct {
 	Null    []string       `json:"null" openapi:"example:null"`
 	Point   jsonValuePoint `json:"point" openapi:"example:{\"x\":3},default:{\"x\":0}"`
 	Decimal decimal        `json:"decimal" openapi:"example:7.25"`
+	Self    customLocation `json:"self" openapi:"example:{},default:{}"`
 }
 
 func Test_OpenAPI_ExampleAndDefaultOfListsAndObjects(t *testing.T) {
@@ -739,19 +740,37 @@ func Test_OpenAPI_ExampleAndDefaultOfListsAndObjects(t *testing.T) {
 	for name, schema := range map[string]map[string]any{"SchemaOf": SchemaOf(jsonValueModel{}), "component": component} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			want := map[string]any{
-				"tags": []any{"a", "b"}, "nums": []any{1.0, 2.0}, "counts": map[string]any{"a": 1.0}, "point": map[string]any{"x": 3.0},
-				"words": "a|b", "null": "null", "mixed": "[1]", "text": "[1]", "decimal": "7.25",
-			}
-			require.Equal(t, want, schema["example"])
 			props := requireMap(t, schema["properties"])
-			for field, example := range want {
-				require.Equal(t, example, requireProp(t, props, field)["example"], field)
+			requireValue := func(want, field, keyword string) {
+				got, err := json.Marshal(requireProp(t, props, field)[keyword])
+				require.NoError(t, err)
+				require.JSONEq(t, want, string(got), "%s of %s", keyword, field)
 			}
-			require.Equal(t, []any{}, requireProp(t, props, "tags")["default"])
-			require.Equal(t, map[string]any{"x": 0.0}, requireProp(t, props, "point")["default"])
+			for field, want := range map[string]string{
+				"tags": `["a","b"]`, "nums": `[1,2]`, "counts": `{"a":1}`, "point": `{"x":3}`,
+				"words": `"a|b"`, "null": `"null"`, "mixed": `"[1]"`, "text": `"[1]"`, "decimal": `"7.25"`, "self": `"{}"`,
+			} {
+				requireValue(want, field, "example")
+			}
+			requireValue(`[]`, "tags", "default")
+			requireValue(`{"x":0}`, "point", "default")
+			requireValue(`"{}"`, "self", "default")
 		})
 	}
+}
+
+func Test_OpenAPI_ExampleKeepsTheDigitsOfANumber(t *testing.T) {
+	t.Parallel()
+	type model struct {
+		ByName map[string]int64 `json:"by_name" openapi:"example:{\"a\":9007199254740993}"`
+		IDs    []int64          `json:"ids" openapi:"example:[9007199254740993]"`
+	}
+	app := fiber.New()
+	Doc(app.Post("/a", listUsers)).Accepts(model{})
+	spec, err := Generate(app)
+	require.NoError(t, err)
+	require.Contains(t, string(spec), `"example":{"a":9007199254740993}`)
+	require.Contains(t, string(spec), `"example":[9007199254740993]`)
 }
 
 func Test_OpenAPI_NullableTagIsSpelledPerVersion(t *testing.T) {

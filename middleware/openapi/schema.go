@@ -686,6 +686,11 @@ func applyOpenAPITag(field *reflect.StructField, schema map[string]any) bool {
 		return false
 	}
 	nullable := false
+	valueSchema := schema
+	if _, isRef := schema[schemaKeyRef]; isRef {
+		// The referenced type may describe itself as something other than an object.
+		valueSchema = typeSchema(field.Type, nil, nil)
+	}
 
 	// A flag counts only when a comma or the end follows it.
 	locs := openapiDirectiveRe.FindAllStringSubmatchIndex(tag, -1)
@@ -721,7 +726,7 @@ func applyOpenAPITag(field *reflect.StructField, schema map[string]any) bool {
 		case "description":
 			schema["description"] = val
 		case "example":
-			schema["example"] = inferExampleValue(val, schema)
+			schema["example"] = inferExampleValue(val, valueSchema)
 		case "format":
 			schema["format"] = val
 		case schemaKeyEnum:
@@ -731,7 +736,7 @@ func applyOpenAPITag(field *reflect.StructField, schema map[string]any) bool {
 			}
 			schema[schemaKeyEnum] = enumSlice
 		case keyDefault:
-			schema[keyDefault] = inferExampleValue(val, schema)
+			schema[keyDefault] = inferExampleValue(val, valueSchema)
 		case schemaKeyPattern:
 			schema[schemaKeyPattern] = val
 		case "title":
@@ -756,9 +761,6 @@ func applyOpenAPITag(field *reflect.StructField, schema map[string]any) bool {
 // inferExampleValue converts the text of a tag to the type of schema; text that is not of that type stays text.
 func inferExampleValue(val string, schema map[string]any) any {
 	schemaType, ok := schema[schemaKeyType].(string)
-	if _, isRef := schema[schemaKeyRef]; isRef {
-		schemaType, ok = schemaTypeObject, true
-	}
 	if !ok {
 		return val
 	}
@@ -776,18 +778,30 @@ func inferExampleValue(val string, schema map[string]any) any {
 			return b
 		}
 	case schemaTypeArray:
-		var list []any
-		if err := json.Unmarshal([]byte(val), &list); err == nil && list != nil {
+		if list, isList := decodeExample(val).([]any); isList {
 			return list
 		}
 	case schemaTypeObject:
-		var object map[string]any
-		if err := json.Unmarshal([]byte(val), &object); err == nil && object != nil {
+		if object, isObject := decodeExample(val).(map[string]any); isObject {
 			return object
 		}
 	default:
 	}
 	return val
+}
+
+// decodeExample decodes val with the digits of its numbers as written, or returns nil when it is not JSON.
+func decodeExample(val string) any {
+	if !json.Valid([]byte(val)) {
+		return nil
+	}
+	decoder := json.NewDecoder(strings.NewReader(val))
+	decoder.UseNumber()
+	var decoded any
+	if err := decoder.Decode(&decoded); err != nil {
+		return nil
+	}
+	return decoded
 }
 
 // validateRules yields the name and the parameter of each rule in a validate tag, read as the validator reads them:
