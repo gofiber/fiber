@@ -399,7 +399,7 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 					continue
 				}
 
-				if reg != nil && reg.request && ((reg.typedBody != nil && !isBodyField(&field)) || (!taggedForBody(&field, reg.tagKey()) && taggedForAnotherLocation(&field, reg.tagKey()))) {
+				if reg != nil && reg.request && ((reg.typedBody != nil && !isBodyField(&field)) || (!reg.parameter && !taggedForBody(&field, reg.tagKey()) && taggedForAnotherLocation(&field, reg.tagKey()))) {
 					continue // a parameter or json:"-" hidden field, not a part of the body
 				}
 

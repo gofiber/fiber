@@ -240,11 +240,11 @@ func mergeRouteParameters(params []parameter, index map[parameterKey]int, extras
 }
 
 // parameterContent converts the content of a parameter. The server reads it, so its models are described as in a request
-// body.
+// body, but with the fields tagged for another location, which JSON reads there.
 func parameterContent(content map[string]RouteMediaType, reg *schemaRegistry) map[string]map[string]any {
 	if reg != nil && !reg.request {
-		reg.request = true
-		defer func() { reg.request = false }()
+		reg.request, reg.parameter = true, true
+		defer func() { reg.request, reg.parameter = false, false }()
 	}
 	return routeMediaTypeContent(content, reg)
 }
@@ -415,8 +415,9 @@ func taggedForAnotherLocation(field *reflect.StructField, tagKey string) bool {
 // locationOnlyKey is what the answer of hasLocationOnlyFields depends on: a field tagged both for the body and for
 // a parameter is a body field under that body tag, and a parameter-only field under another.
 type locationOnlyKey struct {
-	t   reflect.Type
-	tag string
+	t         reflect.Type
+	tag       string
+	parameter bool // in the content of a parameter, where both are described
 }
 
 // hasLocationOnlyFields reports whether the schema of a struct has a field bound only from the query, the path,
@@ -425,7 +426,7 @@ type locationOnlyKey struct {
 // schema of their own do not count. A named struct the schema references counts too: its request component differs,
 // so the reference to it does. The answer is remembered per registry, by type and body tag.
 func (reg *schemaRegistry) hasLocationOnlyFields(t reflect.Type) bool {
-	key := locationOnlyKey{t: t, tag: reg.tagKey()}
+	key := locationOnlyKey{t: t, tag: reg.tagKey(), parameter: reg.parameter}
 	if answer, known := reg.locationOnly[key]; known {
 		return answer
 	}
@@ -451,7 +452,7 @@ func locationOnlyIn(t reflect.Type, tagKey string, reg *schemaRegistry, seen map
 		if !field.IsExported() && (!field.Anonymous || elem.Kind() != reflect.Struct) {
 			continue
 		}
-		if !taggedForBody(&field, tagKey) && taggedForAnotherLocation(&field, tagKey) {
+		if !reg.parameter && !taggedForBody(&field, tagKey) && taggedForAnotherLocation(&field, tagKey) {
 			return true
 		}
 		// The schemas of forms and MessagePack leave these fields out of a response too.

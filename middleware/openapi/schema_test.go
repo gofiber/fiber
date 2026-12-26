@@ -515,8 +515,30 @@ func Test_OpenAPI_ListsOfBytesInParameterContent(t *testing.T) {
 		}).Returns(fiber.StatusOK, byteListRequest{})
 	})
 	schemas := modelSchemas(t, spec)
-	require.Equal(t, "string", requireProp(t, requireProps(t, requireMap(t, schemas["byteListRequest_request"])), "roles")["type"])
+	require.Equal(t, "string", requireProp(t, requireProps(t, requireMap(t, schemas["byteListRequest_parameter"])), "roles")["type"])
 	require.Equal(t, "array", requireProp(t, requireProps(t, requireMap(t, schemas["byteListRequest"])), "roles")["type"], "the response is described after the parameter")
+}
+
+type locationTaggedFilter struct {
+	Term  string     `query:"term"`
+	Roles []byteRole `json:"roles"`
+}
+
+func Test_OpenAPI_ParameterContentKeepsFieldsOfOtherLocations(t *testing.T) {
+	t.Parallel()
+	// JSON reads a field tagged for another location in the content of a parameter, where no parameter describes it.
+	spec := rfSpec(t, func(app *fiber.App) {
+		Doc(app.Post("/users", listUsers)).AddParameter(RouteParameter{
+			Name: "filter", In: ParamInQuery,
+			Content: map[string]RouteMediaType{fiber.MIMEApplicationJSON: {Schema: locationTaggedFilter{}}},
+		}).Accepts(locationTaggedFilter{}).Returns(fiber.StatusOK, locationTaggedFilter{})
+	})
+	schemas := modelSchemas(t, spec)
+	require.Contains(t, requireProps(t, requireMap(t, schemas["locationTaggedFilter"])), "Term")
+	require.NotContains(t, requireProps(t, requireMap(t, schemas["locationTaggedFilter_request"])), "Term")
+	parameter := requireProps(t, requireMap(t, schemas["locationTaggedFilter_parameter"]))
+	require.Contains(t, parameter, "Term")
+	require.Equal(t, "string", requireProp(t, parameter, "roles")["type"])
 }
 
 // byteRoles reads the names that byteRole cannot read itself.
