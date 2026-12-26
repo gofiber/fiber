@@ -47,12 +47,12 @@ type Context struct {
 	failure     error                // panicked, once contained on the goroutine that ran the adaptor (see Failure)
 	rctx        *fasthttp.RequestCtx // the request's, which answers Deadline, Done and Err
 	panicked    *panicError          // the handler's panic, recorded on its goroutine before fasthttpadaptor panics again
-	writer      watchedWriter        // the writer the handler is given, which tells whether it hijacked the connection
 	inlineV     [2]string            // backs values
 	pattern     string               // the path of the route, for http.Request.Pattern
 	locals      []local              // the user values of the request when the handler started
 	names       []string             // the names of the route's params, for http.Request.PathValue
 	values      []string             // their values, copied out of the Fiber context
+	writer      watchedWriter        // the writer the handler is given, which tells whether it hijacked the connection
 	inlineB     [32]byte             // backs the copy of the values when they are short
 	aborted     atomic.Bool          // the handler panicked with http.ErrAbortHandler before any hijack, so nothing is sent
 	unescape    bool                 // the router decoded the values already (UnescapePath)
@@ -195,6 +195,8 @@ func (c *Context) recordPanic(rec any) {
 	if c.writer.tookOver() {
 		return
 	}
+	c.writer.ended.Store(true)
+	c.writer.carried.letGo()
 	if abort {
 		c.aborted.Store(true)
 	} else {
