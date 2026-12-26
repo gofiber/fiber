@@ -422,7 +422,8 @@ func (h *hostClientTransport) SetDisablePathNormalizing(disable bool) {
 // lbClientTransport adapts fasthttp.LBClient to the httpClientTransport
 // interface used by Fiber's client helpers.
 type lbClientTransport struct {
-	client *fasthttp.LBClient
+	client           *fasthttp.LBClient
+	defaultTLSConfig *tls.Config
 }
 
 func newLBClientTransport(client *fasthttp.LBClient) *lbClientTransport {
@@ -462,10 +463,31 @@ func (l *lbClientTransport) TLSConfig() *tls.Config {
 	if len(l.client.Clients) == 0 {
 		return nil
 	}
-	return extractTLSConfig(l.client.Clients)
+	if l.defaultTLSConfig == nil {
+		return extractTLSConfig(l.client.Clients)
+	}
+	var fallback *tls.Config
+	for _, c := range l.client.Clients {
+		var explicit *tls.Config
+		if walkBalancingClientWithBreak(c, func(hc *fasthttp.HostClient) bool {
+			if hc.TLSConfig == nil {
+				return false
+			}
+			if hc.TLSConfig == l.defaultTLSConfig {
+				fallback = hc.TLSConfig
+				return false
+			}
+			explicit = hc.TLSConfig
+			return true
+		}) {
+			return explicit
+		}
+	}
+	return fallback
 }
 
 func (l *lbClientTransport) SetTLSConfig(config *tls.Config) {
+	l.defaultTLSConfig = nil
 	forEachHostClient(l.client, func(hc *fasthttp.HostClient) {
 		hc.TLSConfig = config
 	})
@@ -475,7 +497,10 @@ func (l *lbClientTransport) UpdateTLSConfigs(fn func(*tls.Config)) {
 	var seen map[*tls.Config]struct{}
 	forEachHostClient(l.client, func(hc *fasthttp.HostClient) {
 		if hc.TLSConfig == nil {
-			hc.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+			if l.defaultTLSConfig == nil {
+				l.defaultTLSConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+			}
+			hc.TLSConfig = l.defaultTLSConfig
 		}
 		if seen == nil {
 			seen = make(map[*tls.Config]struct{})

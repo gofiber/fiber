@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -1176,6 +1177,8 @@ func Test_Client_LBClient_TLSCertSetters(t *testing.T) {
 	pemBytes, err := os.ReadFile("../.github/testdata/ssl.pem")
 	require.NoError(t, err)
 	pemStr := string(pemBytes)
+	expectedRoots := x509.NewCertPool()
+	require.True(t, expectedRoots.AppendCertsFromPEM(pemBytes))
 
 	t.Run("SetCertificates separate, shared, and mixed configs", func(t *testing.T) {
 		t.Parallel()
@@ -1196,6 +1199,52 @@ func Test_Client_LBClient_TLSCertSetters(t *testing.T) {
 		require.Len(t, hostD.TLSConfig.Certificates, 1)
 	})
 
+	t.Run("TLSConfig stays on explicit host when preceded by nil host", func(t *testing.T) {
+		t.Parallel()
+		nilHost := &fasthttp.HostClient{Addr: "nil.example:443"}
+		explicitCfg := &tls.Config{MinVersion: tls.VersionTLS12, ServerName: "explicit.example"}
+		explicitHost := &fasthttp.HostClient{Addr: "explicit.example:443", TLSConfig: explicitCfg}
+		cc := NewWithLBClient(&fasthttp.LBClient{Clients: []fasthttp.BalancingClient{nilHost, explicitHost}})
+
+		require.Same(t, explicitCfg, cc.TLSConfig())
+		cc.SetCertificates(serverTLSConf.Certificates...)
+		require.Same(t, explicitCfg, cc.TLSConfig())
+		require.Len(t, nilHost.TLSConfig.Certificates, 1)
+		require.Len(t, explicitHost.TLSConfig.Certificates, 1)
+	})
+
+	t.Run("unconfigured hosts share one default config after certificate setters", func(t *testing.T) {
+		t.Parallel()
+		hostA := &fasthttp.HostClient{Addr: "a.example:443"}
+		hostB := &fasthttp.HostClient{Addr: "b.example:443"}
+		cc := NewWithLBClient(&fasthttp.LBClient{Clients: []fasthttp.BalancingClient{hostA, hostB}})
+
+		cc.SetCertificates(serverTLSConf.Certificates...)
+		cc.TLSConfig().ServerName = "service.internal"
+
+		require.Same(t, hostA.TLSConfig, hostB.TLSConfig)
+		require.Same(t, hostA.TLSConfig, cc.TLSConfig())
+		require.Equal(t, "service.internal", hostB.TLSConfig.ServerName)
+		require.Len(t, hostA.TLSConfig.Certificates, 1)
+	})
+
+	t.Run("SetCertificates detaches shared Certificates backing array", func(t *testing.T) {
+		t.Parallel()
+		certX := tls.Certificate{Certificate: [][]byte{{1}}}
+		certY := tls.Certificate{Certificate: [][]byte{{2}}}
+		certZ := tls.Certificate{Certificate: [][]byte{{3}}}
+		backing := make([]tls.Certificate, 2, 4)
+		backing[0], backing[1] = certX, certY
+		hostA := &fasthttp.HostClient{Addr: "a.example:443", TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12, Certificates: backing[:2]}}
+		hostB := &fasthttp.HostClient{Addr: "b.example:443", TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12, Certificates: backing[:1]}}
+		cc := NewWithLBClient(&fasthttp.LBClient{Clients: []fasthttp.BalancingClient{hostA, hostB}})
+
+		cc.SetCertificates(certZ)
+
+		require.Equal(t, []tls.Certificate{certX, certY, certZ}, hostA.TLSConfig.Certificates)
+		require.Equal(t, []tls.Certificate{certX, certZ}, hostB.TLSConfig.Certificates)
+	})
+
 	for _, tc := range []struct {
 		name  string
 		apply func(*Client) *Client
@@ -1213,12 +1262,15 @@ func Test_Client_LBClient_TLSCertSetters(t *testing.T) {
 			tc.apply(cc)
 
 			require.NotNil(t, hostA.TLSConfig.RootCAs)
+			require.True(t, hostA.TLSConfig.RootCAs.Equal(expectedRoots))
 			require.Equal(t, "a.example", hostA.TLSConfig.ServerName)
 			require.NotNil(t, hostB.TLSConfig.RootCAs)
+			require.True(t, hostB.TLSConfig.RootCAs.Equal(expectedRoots))
 			require.Equal(t, "b.example", hostB.TLSConfig.ServerName)
 			require.NotNil(t, hostC.TLSConfig)
 			require.Equal(t, uint16(tls.VersionTLS12), hostC.TLSConfig.MinVersion)
 			require.NotNil(t, hostC.TLSConfig.RootCAs)
+			require.True(t, hostC.TLSConfig.RootCAs.Equal(expectedRoots))
 		})
 	}
 

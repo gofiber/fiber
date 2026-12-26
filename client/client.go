@@ -374,7 +374,7 @@ func (c *Client) appendRootCertificates(pem []byte) {
 // SetCertificates adds certificates to the client's TLS configuration.
 func (c *Client) SetCertificates(certs ...tls.Certificate) *Client {
 	c.updateTLSConfigs(func(config *tls.Config) {
-		config.Certificates = append(config.Certificates, certs...)
+		config.Certificates = append(slices.Clip(config.Certificates), certs...)
 	})
 	return c
 }
