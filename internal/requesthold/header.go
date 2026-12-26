@@ -3,6 +3,7 @@ package requesthold
 import (
 	"net/http"
 	"slices"
+	"strings"
 	"sync"
 
 	"github.com/gofiber/fiber/v3/internal/fieldname"
@@ -23,6 +24,7 @@ type carriedHeader struct {
 // headerLine is a line of the header, under the canonical name net/http keeps it by.
 type headerLine struct {
 	name, value string
+	settled     bool // the line stayed on the response alone, see settle
 }
 
 // carry gives header the fields of resp. It runs before the handler does.
@@ -38,6 +40,9 @@ func (h *carriedHeader) carry(resp *fasthttp.ResponseHeader, header http.Header)
 		}
 		// Both are views of the response, which the handler can outlive: one copy holds the two.
 		line := name + utils.UnsafeString(v)
+		if len(v) == 0 {
+			line = strings.Clone(name) // name + "" is name itself, not a copy
+		}
 		name, value := line[:len(name)], line[len(name):]
 		h.lines = append(h.lines, headerLine{name: name, value: value})
 		header[name] = append(header[name], value)
@@ -45,19 +50,39 @@ func (h *carriedHeader) carry(resp *fasthttp.ResponseHeader, header http.Header)
 }
 
 // settle leaves in header what fasthttpadaptor has to add to the response, and on the response what it has to add it
-// to: a field the handler did not touch stays on the response alone, and one it changed or removed in header alone. It
-// runs once, before fasthttpadaptor reads header: as the handler flushes first, or else as it returns.
+// to: a field the handler did not touch stays on the response alone, and one it changed or removed in header alone. One
+// it names in Trailer counts as touched: fasthttpadaptor sends that of header itself, after the body or, in a response
+// that cannot carry trailers, before it.
 func (h *carriedHeader) settle(header http.Header) {
+	for i, line := range h.lines {
+		if first := slices.IndexFunc(h.lines[:i], func(l headerLine) bool { return l.name == line.name }); first >= 0 {
+			h.lines[i].settled = h.lines[first].settled // the field was settled with its first line
+			continue
+		}
+		if h.untouched(line.name, header[line.name]) && !announces(header, line.name) {
+			delete(header, line.name)
+			h.lines[i].settled = true
+			continue
+		}
+		fieldname.Del(h.resp, line.name, false)
+	}
+}
+
+// returned settles header as the handler returns, unless it flushed.
+func (h *carriedHeader) returned(header http.Header) {
+	h.once.Do(func() { h.settle(header) })
+}
+
+// flushed settles header for the first flush, which is when fasthttpadaptor reads it, and gives the handler back the
+// fields that took out of it. From then on fasthttpadaptor only reads the trailer fields of header, which these are not.
+func (h *carriedHeader) flushed(header http.Header, flusher http.Flusher) {
 	h.once.Do(func() {
-		for i, line := range h.lines {
-			if slices.ContainsFunc(h.lines[:i], func(l headerLine) bool { return l.name == line.name }) {
-				continue // settled with the first line of the field
+		h.settle(header)
+		flusher.Flush()
+		for _, line := range h.lines {
+			if line.settled {
+				header[line.name] = append(header[line.name], line.value)
 			}
-			if h.untouched(line.name, header[line.name]) {
-				delete(header, line.name)
-				continue
-			}
-			fieldname.Del(h.resp, line.name, false)
 		}
 	})
 }
@@ -88,6 +113,18 @@ func carried(name string) bool {
 	default:
 		return true
 	}
+}
+
+// announces reports whether the handler names the field name in the Trailer field of header.
+func announces(header http.Header, name string) bool {
+	for _, list := range header[fasthttp.HeaderTrailer] {
+		for trailer := range strings.SplitSeq(list, ",") {
+			if utils.EqualFold(strings.TrimSpace(trailer), name) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // isTrailer reports whether resp announces name as a trailer field, which is sent after the body.

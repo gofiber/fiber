@@ -153,7 +153,7 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 		defer func() { hc.recordPanic(recover()) }()
 		h.ServeHTTP(&hc.writer, r)
 		if !hc.writer.tookOver() { // the connection is the handler's then, and the RequestCtx may serve another request
-			hc.writer.carried.settle(w.Header())
+			hc.writer.carried.returned(w.Header())
 		}
 	}))
 	return func(ctx *fasthttp.RequestCtx) {
@@ -217,9 +217,9 @@ func (w *watchedWriter) tookOver() bool {
 func (w *watchedWriter) Flush() {
 	if flusher, ok := w.ResponseWriter.(http.Flusher); ok {
 		if !w.tookOver() {
-			w.carried.settle(w.Header())
+			w.carried.flushed(w.Header(), flusher)
 		}
-		flusher.Flush()
+		flusher.Flush() // does nothing more when that was the first flush
 	}
 }
 
