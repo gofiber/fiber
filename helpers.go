@@ -441,6 +441,16 @@ func acceptsLanguageOfferExtended(spec, offer string, _ headerParams) int {
 	return specificity
 }
 
+// splitOffer splits an offer into its media type or file extension, and its
+// parameters starting at the first semicolon. RFC 9110 Section 5.6.6 allows
+// whitespace before the semicolon, which belongs to neither.
+func splitOffer(offer string) (name, params string) { //nolint:nonamedreturns // gocritic's unnamedResult asks for names
+	if i := strings.IndexByte(offer, ';'); i != -1 {
+		return utils.TrimSpace(offer[:i]), offer[i:]
+	}
+	return utils.TrimSpace(offer), ""
+}
+
 // acceptsOfferType This function determines if an offer type matches a given specification.
 // It checks if the specification is equal to */* (i.e., all types are accepted).
 // It gets the MIME type of the offer (either from the offer itself or by its file extension).
@@ -451,14 +461,7 @@ func acceptsLanguageOfferExtended(spec, offer string, _ headerParams) int {
 // ties so "text/html;level=1" outranks "text/html" (letting "text/html;level=1;q=0"
 // override a positive "text/html").
 func acceptsOfferType(spec, offerType string, specParams headerParams) int {
-	var offerMime, offerParams string
-
-	if i := strings.IndexByte(offerType, ';'); i == -1 {
-		offerMime = offerType
-	} else {
-		offerMime = offerType[:i]
-		offerParams = offerType[i:]
-	}
+	offerMime, offerParams := splitOffer(offerType)
 
 	// Accept: */*
 	if spec == "*/*" {

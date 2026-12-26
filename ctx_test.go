@@ -1777,6 +1777,70 @@ func Test_Ctx_Format_NilHandler(t *testing.T) {
 	}
 }
 
+// Test_Ctx_Format_Extension verifies that an offer given as a file extension,
+// which Accepts takes too, is sent as the media type it stands for, with the
+// charset that Type adds.
+func Test_Ctx_Format_Extension(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name            string
+		accept          string // the Accept header, none when empty
+		wantOffer       string
+		wantContentType string
+		offers          []string
+	}{
+		{
+			name: "matched", accept: "application/json", offers: []string{"html", "json"},
+			wantOffer: "json", wantContentType: "application/json; charset=utf-8",
+		},
+		{
+			name: "matched by a wildcard", accept: "text/*", offers: []string{"json", "html"},
+			wantOffer: "html", wantContentType: "text/html; charset=utf-8",
+		},
+		{
+			name: "no Accept header", offers: []string{"default", "json"},
+			wantOffer: "json", wantContentType: "application/json; charset=utf-8",
+		},
+		{
+			name: "with a dot and in upper case", accept: "application/json", offers: []string{"html", ".JSON"},
+			wantOffer: ".JSON", wantContentType: "application/json; charset=utf-8",
+		},
+		{
+			name: "of a type without a charset", accept: "image/png", offers: []string{"html", "png"},
+			wantOffer: "png", wantContentType: "image/png",
+		},
+		{
+			name: "next to a media type", accept: "text/html", offers: []string{"json", "text/html"},
+			wantOffer: "text/html", wantContentType: "text/html",
+		},
+		{
+			name: "with a parameter", accept: "application/json;version=1", offers: []string{"json", "json;version=1"},
+			wantOffer: "json;version=1", wantContentType: "application/json;version=1",
+		},
+		{
+			name: "with a space before the parameter", accept: "application/json", offers: []string{"html", "json ;version=1"},
+			wantOffer: "json ;version=1", wantContentType: "application/json;version=1",
+		},
+		{
+			name: "with a space and no Accept header", offers: []string{"json ;version=1"},
+			wantOffer: "json ;version=1", wantContentType: "application/json;version=1",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c := apptest.Ctx(t, New())
+			if tc.accept != "" {
+				c.Request().Header.Set(HeaderAccept, tc.accept)
+			}
+
+			var accepted string
+			require.NoError(t, c.Format(ctxTestAFormats(&accepted, tc.offers...)...))
+			require.Equal(t, tc.wantOffer, accepted)
+			require.Equal(t, tc.wantContentType, c.GetRespHeader(HeaderContentType))
+		})
+	}
+}
+
 // Test_Ctx_Format_NoAcceptDefaultFirst verifies that a request without an
 // Accept header never emits the literal "default" as a Content-Type value:
 // the first real media type wins regardless of the position of the "default"

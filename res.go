@@ -177,7 +177,8 @@ type Cookie struct {
 	SessionOnly bool      `json:"session_only"` // Indicates if the cookie is a session-only cookie
 }
 
-// ResFmt associates a Content Type to a fiber.Handler for c.Format
+// ResFmt associates a Content Type to a fiber.Handler for c.Format.
+// MediaType can also be a file extension such as "json".
 type ResFmt struct {
 	Handler   func(Ctx) error
 	MediaType string
@@ -634,6 +635,22 @@ func (r *DefaultRes) Response() *fasthttp.Response {
 // the fallback. It is not a media type and is never emitted as a Content-Type.
 const formatDefaultMediaType = "default"
 
+// formatContentType returns the Content-Type of a Format offer. Accepts also
+// takes a file extension as an offer, which is not a media type, so it is
+// resolved the same way here and gets the charset that Type adds. No charset is
+// added to a media type or to an offer with parameters.
+func formatContentType(offer string) string {
+	name, params := splitOffer(offer)
+	if strings.IndexByte(name, '/') != -1 {
+		return offer
+	}
+	mimeType := utils.GetMIME(name)
+	if params == "" {
+		params = defaultCharset(mimeType)
+	}
+	return mimeType + params
+}
+
 // Format performs content-negotiation on the Accept HTTP header.
 // It uses Accepts to select a proper format and calls the matching
 // user-provided handler function.
@@ -668,7 +685,7 @@ func (r *DefaultRes) Format(handlers ...ResFmt) error {
 		// must not be emitted as a Content-Type value.
 		for _, h := range handlers {
 			if h.MediaType != formatDefaultMediaType {
-				r.c.fasthttp.Response.Header.SetContentType(h.MediaType)
+				r.c.fasthttp.Response.Header.SetContentType(formatContentType(h.MediaType))
 				return h.Handler(handlerCtx)
 			}
 		}
@@ -699,7 +716,7 @@ func (r *DefaultRes) Format(handlers ...ResFmt) error {
 
 	for _, h := range handlers {
 		if h.MediaType == accept {
-			r.c.fasthttp.Response.Header.SetContentType(h.MediaType)
+			r.c.fasthttp.Response.Header.SetContentType(formatContentType(h.MediaType))
 			return h.Handler(handlerCtx)
 		}
 	}
@@ -1807,14 +1824,18 @@ func (r *DefaultRes) Type(extension string, charset ...string) Ctx {
 	if len(charset) > 0 {
 		r.c.fasthttp.Response.Header.SetContentType(mimeType + "; charset=" + charset[0])
 	} else {
-		// Automatically add UTF-8 charset for text-based MIME types
-		if shouldIncludeCharset(mimeType) {
-			r.c.fasthttp.Response.Header.SetContentType(mimeType + "; charset=utf-8")
-		} else {
-			r.c.fasthttp.Response.Header.SetContentType(mimeType)
-		}
+		r.c.fasthttp.Response.Header.SetContentType(mimeType + defaultCharset(mimeType))
 	}
 	return r.c
+}
+
+// defaultCharset returns the UTF-8 charset parameter for a text-based MIME
+// type, and nothing for any other.
+func defaultCharset(mimeType string) string {
+	if shouldIncludeCharset(mimeType) {
+		return "; charset=utf-8"
+	}
+	return ""
 }
 
 // shouldIncludeCharset determines if a MIME type should include UTF-8 charset by default

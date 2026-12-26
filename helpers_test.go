@@ -209,6 +209,7 @@ func Test_Utils_GetOffer(t *testing.T) {
 	require.Equal(t, "text/plain", getOffer([]byte("text/plain;q=0.4  ; p=foo"), acceptsOfferType, "text/plain"))
 	require.Equal(t, "text/plain;b=2;a=1", getOffer([]byte("text/plain ;a=1;b=2"), acceptsOfferType, "text/plain;b=2;a=1"))
 	require.Equal(t, "text/plain;a=1", getOffer([]byte("text/plain;   a=1   "), acceptsOfferType, "text/plain;a=1"))
+	require.Equal(t, "text/plain ;a=1", getOffer([]byte("text/plain;a=1"), acceptsOfferType, "text/html", "text/plain ;a=1"))
 	require.Equal(t, `text/plain;a="1;b=2\",text/plain"`, getOffer([]byte(`text/plain;a="1;b=2\",text/plain";q=0.9`), acceptsOfferType, `text/plain;a=1;b=2`, `text/plain;a="1;b=2\",text/plain"`))
 	// A quoted-pair escapes exactly one byte, so the string ends at the genuine
 	// closing quote and the later comma splits the ranges (RFC 9110 Section 5.6.4).
