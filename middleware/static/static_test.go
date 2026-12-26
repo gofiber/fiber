@@ -2272,6 +2272,9 @@ func Test_Static_IfNoneMatchBeforeIfModifiedSince(t *testing.T) {
 
 		resp := get(t, app, fiber.StatusNotModified, since, apptest.WithHeader(fiber.HeaderIfNoneMatch, `"v1"`))
 		require.Equal(t, `"v1"`, resp.Header.Get(fiber.HeaderETag))
+		// Without a date the tag is judged as well.
+		resp = get(t, app, fiber.StatusNotModified, apptest.WithHeader(fiber.HeaderIfNoneMatch, `"v1"`))
+		require.Equal(t, `"v1"`, resp.Header.Get(fiber.HeaderETag))
 		resp = get(t, app, fiber.StatusOK, since, apptest.WithHeader(fiber.HeaderIfNoneMatch, `"v0"`))
 		require.Equal(t, "body{color:red}", apptest.Body(t, resp))
 	})

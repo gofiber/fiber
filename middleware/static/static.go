@@ -444,9 +444,9 @@ func New(root string, cfg ...Config) fiber.Handler {
 
 			// fasthttp keeps only the fields a 304 must repeat, which has to say what the 200 would: without a
 			// guard's "private, no-store" there, MaxAge below would write "max-age" in its place. A 304 needs
-			// an If-Modified-Since: the file server, which sends no ETag, judges the date, and precondition.Wrap
-			// judges in its place an If-None-Match beside it against the ETag set ahead.
-			conditional := len(fctx.Request.Header.Peek(fiber.HeaderIfModifiedSince)) > 0
+			// an If-Modified-Since, which the file server judges, or an If-None-Match, which precondition.Wrap
+			// judges against the ETag set ahead.
+			conditional := precondition.Revalidates(&fctx.Request.Header, !server.config.DisableHeaderNormalizing)
 			if conditional {
 				fctx.Response.Header.CopyTo(&rw.header)
 			}

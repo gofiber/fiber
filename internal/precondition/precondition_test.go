@@ -76,14 +76,16 @@ func Test_Wrap(t *testing.T) {
 	}
 }
 
-// The If-None-Match of a request that also carries a date is judged against the tag set ahead (RFC 9110 §13.1.2).
+// The If-None-Match of a request is judged against the tag set ahead, whether it also carries a date or not (RFC 9110
+// §13.1.2).
 func Test_Wrap_IfNoneMatchJudgesTagSetAhead(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		name      string
 		ahead     string   // the ETag set ahead of the file server
 		method    string   // GET when empty
-		lines     []string // the If-None-Match lines, sent with an If-Modified-Since that holds
+		lines     []string // the If-None-Match lines, sent alone and with an If-Modified-Since that holds
+		status    int      // the status set ahead, 200 when zero
 		want      int
 		ranged    bool
 		missing   bool
@@ -102,37 +104,46 @@ func Test_Wrap_IfNoneMatchJudgesTagSetAhead(t *testing.T) {
 		// A 304 answers a GET or a HEAD only (§13.1.2): another method has acted by the time its file is sent.
 		{name: "POST", ahead: `"a"`, lines: []string{`"a"`}, method: fasthttp.MethodPost, want: fasthttp.StatusOK},
 		{name: "DELETE, wildcard", ahead: `"a"`, lines: []string{"*"}, method: fasthttp.MethodDelete, want: fasthttp.StatusOK},
+		// The conditions are about a response that would be successful (§13.2.1).
+		{name: "error status set ahead", ahead: `"a"`, lines: []string{`"a"`}, status: fasthttp.StatusNotFound, want: fasthttp.StatusOK},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			ctx := &fasthttp.RequestCtx{}
-			if tc.method != "" {
-				ctx.Request.Header.SetMethod(tc.method)
-			}
-			name := fasthttp.HeaderIfNoneMatch
-			if tc.lowerCase {
-				ctx.Request.Header.DisableNormalizing()
-				name = "if-none-match"
-			}
-			for _, line := range tc.lines {
-				addLines(ctx, name, line)
-			}
-			addLines(ctx, fasthttp.HeaderIfModifiedSince, modified)
-			if tc.ranged {
-				addLines(ctx, fasthttp.HeaderRange, "bytes=0-3")
-			}
-			if tc.ahead != "" {
-				ctx.Response.Header.Set(fasthttp.HeaderETag, tc.ahead)
-			}
+		for name, date := range map[string]string{" alone": "", " and date": modified} {
+			t.Run(tc.name+name, func(t *testing.T) {
+				t.Parallel()
+				ctx := &fasthttp.RequestCtx{}
+				if tc.status != 0 {
+					ctx.Response.SetStatusCode(tc.status)
+				}
+				if tc.method != "" {
+					ctx.Request.Header.SetMethod(tc.method)
+				}
+				name := fasthttp.HeaderIfNoneMatch
+				if tc.lowerCase {
+					ctx.Request.Header.DisableNormalizing()
+					name = "if-none-match"
+				}
+				for _, line := range tc.lines {
+					addLines(ctx, name, line)
+				}
+				if date != "" {
+					addLines(ctx, fasthttp.HeaderIfModifiedSince, date)
+				}
+				if tc.ranged {
+					addLines(ctx, fasthttp.HeaderRange, "bytes=0-3")
+				}
+				if tc.ahead != "" {
+					ctx.Response.Header.Set(fasthttp.HeaderETag, tc.ahead)
+				}
 
-			Wrap((&fileServer{missing: tc.missing}).serve, !tc.lowerCase)(ctx)
+				Wrap((&fileServer{missing: tc.missing}).serve, !tc.lowerCase)(ctx)
 
-			require.Equal(t, tc.want, ctx.Response.StatusCode())
-			if tc.want == fasthttp.StatusNotModified {
-				require.Empty(t, ctx.Response.Body())
-				require.Equal(t, tc.ahead, string(ctx.Response.Header.Peek(fasthttp.HeaderETag)))
-			}
-		})
+				require.Equal(t, tc.want, ctx.Response.StatusCode())
+				if tc.want == fasthttp.StatusNotModified {
+					require.Empty(t, ctx.Response.Body())
+					require.Equal(t, tc.ahead, string(ctx.Response.Header.Peek(fasthttp.HeaderETag)))
+				}
+			})
+		}
 	}
 }
 
