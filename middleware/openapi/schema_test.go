@@ -451,17 +451,34 @@ type byteListHolder struct {
 	Access byteListProvider `json:"access"`
 }
 
+// byteListMap is not a struct, so a holder has its schema inline.
+type byteListMap map[string][]byteRole
+
+func (byteListMap) OpenAPISchema() map[string]any {
+	return map[string]any{"type": "object", "additionalProperties": []byteRole{}}
+}
+
+type byteListMapHolder struct {
+	Access []byteListMap `json:"access"`
+}
+
 func Test_OpenAPI_ListsOfBytesInCustomSchemas(t *testing.T) {
 	t.Parallel()
 	spec := rfSpec(t, func(app *fiber.App) {
 		Doc(app.Post("/provider", listUsers)).Accepts(byteListProvider{}).Returns(fiber.StatusOK, byteListProvider{})
 		Doc(app.Post("/holder", listUsers)).Accepts(byteListHolder{}).Returns(fiber.StatusOK, byteListHolder{})
+		Doc(app.Post("/map", listUsers)).Accepts(byteListMapHolder{}).Returns(fiber.StatusOK, byteListMapHolder{})
 	})
 	schemas := modelSchemas(t, spec)
 	require.Equal(t, rfM{"roles": rfM{"type": "string", "format": "byte"}}, requireProps(t, requireMap(t, schemas["byteListProvider_request"])))
 	require.Equal(t, rfM{"roles": rfM{"type": "array", "items": rfM{"type": "string"}}}, requireProps(t, requireMap(t, schemas["byteListProvider"])))
 	require.Equal(t, rfM{"access": rfM{"$ref": "#/components/schemas/byteListProvider_request"}}, requireProps(t, requireMap(t, schemas["byteListHolder_request"])))
 	require.Equal(t, rfM{"access": rfM{"$ref": "#/components/schemas/byteListProvider"}}, requireProps(t, requireMap(t, schemas["byteListHolder"])))
+	access := func(name string) any {
+		return requireMap(t, requireProp(t, requireProps(t, requireMap(t, schemas[name])), "access")["items"])["additionalProperties"]
+	}
+	require.Equal(t, rfM{"type": "string", "format": "byte"}, access("byteListMapHolder_request"))
+	require.Equal(t, rfM{"type": "array", "items": rfM{"type": "string"}}, access("byteListMapHolder"))
 }
 
 func Test_OpenAPI_ListsOfBytesInParameterContent(t *testing.T) {

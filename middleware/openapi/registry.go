@@ -239,7 +239,7 @@ func (reg *schemaRegistry) customRequestIn(t reflect.Type, seen map[reflect.Type
 			if model == nil {
 				continue
 			}
-			elem := derefElem(model)
+			elem := reg.derefToSchema(model)
 			if (reg.tagKey() == tagJSON && holdsWriteOnlyByteList(model, reg)) || reg.hasLocationOnlyFields(elem) || reg.customRequestIn(elem, seen) {
 				return true
 			}
@@ -259,11 +259,27 @@ func (reg *schemaRegistry) customRequestIn(t reflect.Type, seen map[reflect.Type
 		if !field.IsExported() && (!field.Anonymous || elem.Kind() != reflect.Struct) {
 			continue
 		}
-		if reg.customRequestIn(elem, seen) {
+		if reg.customRequestIn(reg.derefToSchema(field.Type), seen) {
 			return true
 		}
 	}
 	return false
+}
+
+// derefToSchema is derefElem, but stops at a type with a schema of its own.
+func (reg *schemaRegistry) derefToSchema(t reflect.Type) reflect.Type {
+	for range maxPointerDepth {
+		if hasCustomSchema(t, reg) {
+			return t
+		}
+		switch t.Kind() {
+		case reflect.Pointer, reflect.Slice, reflect.Array, reflect.Map:
+			t = t.Elem()
+		default:
+			return t
+		}
+	}
+	return t
 }
 
 func (reg *schemaRegistry) claimName(t reflect.Type, key *schemaKey) string {
