@@ -1460,6 +1460,11 @@ func Test_Ctx_Cookie_Attributes(t *testing.T) {
 			want:   "ps=v; path=/; secure; SameSite=None; Partitioned",
 		},
 		{
+			name:   "partitioned path",
+			cookie: &Cookie{Name: "pp", Value: "v", Path: "/scoped", Partitioned: true},
+			want:   "pp=v; path=/scoped; secure; SameSite=Lax; Partitioned",
+		},
+		{
 			// Path intentionally empty to verify defaulting
 			name:   "default path",
 			cookie: &Cookie{Name: "p", Value: "v"},
