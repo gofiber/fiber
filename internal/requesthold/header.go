@@ -38,31 +38,44 @@ type headerLine struct {
 // carry gives the handler the fields of resp. It runs before the handler does.
 func (h *carriedHeader) carry(resp *fasthttp.ResponseHeader) {
 	h.resp = resp
+	size := 0
 	for k, v := range resp.All() {
-		name := http.CanonicalHeaderKey(utils.UnsafeString(k))
+		name := utils.CanonicalHeaderKey(utils.UnsafeString(k))
 		if !carried(name) || isTrailer(resp, name) {
 			continue
 		}
 		if h.lines == nil {
-			h.lines = make([]headerLine, 0, 8)
+			h.lines = make([]headerLine, 0, resp.Len())
 		}
-		// Both are views of the response, which the handler can outlive: one copy holds the two.
-		line := name + utils.UnsafeString(v)
-		if len(v) == 0 {
-			line = strings.Clone(name) // name + "" is name itself, not a copy
-		}
-		h.lines = append(h.lines, headerLine{name: line[:len(name)], value: line[len(name):]})
+		h.lines = append(h.lines, headerLine{name: name, value: utils.UnsafeString(v)})
+		size += len(name) + len(v)
 	}
-	if h.lines != nil {
-		h.own = make(http.Header, len(h.lines))
-		h.fill()
+	if h.lines == nil {
+		return
 	}
+	// The lines are views of the response, which the handler can outlive: one copy holds them all.
+	buf := make([]byte, 0, size)
+	for i, line := range h.lines {
+		start := len(buf)
+		buf = append(append(buf, line.name...), line.value...)
+		held := utils.UnsafeString(buf[start:])
+		h.lines[i] = headerLine{name: held[:len(line.name)], value: held[len(line.name):]}
+	}
+	h.own = make(http.Header, len(h.lines))
+	h.fill()
 }
 
-// fill gives the handler's header the lines set in front.
+// fill gives the handler's header the lines set in front. Their values share one slice, of which each name is given its
+// own element and no room behind it, so that Add does not write into the next one.
 func (h *carriedHeader) fill() {
-	for _, line := range h.lines {
-		h.own[line.name] = append(h.own[line.name], line.value)
+	values := make([]string, len(h.lines))
+	for i, line := range h.lines {
+		values[i] = line.value
+		if first, ok := h.own[line.name]; ok {
+			h.own[line.name] = append(first, line.value)
+		} else {
+			h.own[line.name] = values[i : i+1 : i+1]
+		}
 	}
 }
 
@@ -129,12 +142,14 @@ func (h *carriedHeader) fixed(name string) bool {
 // settle takes the fields the handler changed or removed off the response, to which fasthttpadaptor then adds those of
 // adapted. A nil flusher settles as the handler returns; otherwise it is for the first flush, which is done before a
 // handler that returns, panics or hijacks meanwhile goes on, as fasthttpadaptor reads adapted for it. It runs while the
-// goroutine that ran the adaptor waits.
+// goroutine that ran the adaptor waits. It reports whether it was the one to settle the response.
 //
 // settled is held across that flush, which waits for that goroutine alone: nothing else can have let it go on, as what
 // does so uses settled first, and it needs nothing of the handler to start the stream.
-func (h *carriedHeader) settle(adapted http.Header, flusher http.Flusher) {
+func (h *carriedHeader) settle(adapted http.Header, flusher http.Flusher) bool {
+	first := false
 	h.settled.Do(func() {
+		first = true
 		if h.own != nil {
 			h.takeOff(adapted)
 		}
@@ -142,6 +157,7 @@ func (h *carriedHeader) settle(adapted http.Header, flusher http.Flusher) {
 			flusher.Flush()
 		}
 	})
+	return first
 }
 
 // takeOff is what settle does to the header of the response.
@@ -163,9 +179,9 @@ func (h *carriedHeader) takeOff(adapted http.Header) {
 }
 
 // returned settles the response as the handler returns, or hands on the trailer fields of one that flushed.
+// When it settles, adapted is up to date before settle lets a goroutine's flush go on, which has fasthttpadaptor read it.
 func (h *carriedHeader) returned(adapted http.Header) {
-	h.settle(adapted, nil)
-	if h.own != nil {
+	if !h.settle(adapted, nil) && h.own != nil {
 		h.pass(adapted)
 	}
 }

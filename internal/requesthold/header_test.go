@@ -123,3 +123,34 @@ func Test_WatchedWriter_FlushMeetsPanic(t *testing.T) {
 		require.Equal(t, "a", string(resp.Peek("X-Front")))
 	}
 }
+
+// Test_CarriedHeader_Owned pins that what the handler was given is its own: Add does not write into the next field, and
+// the header it kept stays as it was once the response serves another request.
+func Test_CarriedHeader_Owned(t *testing.T) {
+	t.Parallel()
+	resp := &fasthttp.ResponseHeader{}
+	resp.Set("X-First", "a")
+	resp.Set("X-Empty", "")
+	resp.Set("X-Next", "b")
+	var h carriedHeader
+	h.carry(resp)
+	h.own.Add("X-First", "c")
+	resp.Reset()
+	for _, name := range []string{"Y-First", "Y-Empty", "Y-Next"} {
+		resp.Set(name, "z")
+	}
+	require.Equal(t, http.Header{"X-First": {"a", "c"}, "X-Empty": {""}, "X-Next": {"b"}}, h.own)
+}
+
+// Test_CarriedHeader_ReturnMeetsFlush pins that a field set after the response started, such as a trailer, is handed on
+// before the return lets a goroutine's flush go on: fasthttpadaptor reads the header for that flush, and a write to it
+// then ends the process.
+func Test_CarriedHeader_ReturnMeetsFlush(t *testing.T) {
+	t.Parallel()
+	w := &steppedWriter{flush: func() {}}
+	hc, _ := steppedContext(w)
+	hc.writer.carried.started(w.header)
+	hc.writer.Header().Set(http.TrailerPrefix+"X-Sum", "1")
+	require.True(t, hc.writer.carried.settle(w.header, nil))
+	require.Equal(t, http.Header{"X-Front": {"b"}, http.TrailerPrefix + "X-Sum": {"1"}}, w.header)
+}

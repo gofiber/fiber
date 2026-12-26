@@ -127,37 +127,6 @@ func Test_HTTPHandler_ResponseHeaderSetInFront_KeepsNames(t *testing.T) {
 	require.ElementsMatch(t, []string{"X-Replaced=b", "x-kept=a"}, apptest.Recv(t, names, time.Second))
 }
 
-// Test_HTTPHandler_ResponseHeaderSetInFront_Empty pins that a field set in front with an empty value keeps its name,
-// on the response and in a copy of the header the handler kept, once the response reuses the buffers it was in.
-func Test_HTTPHandler_ResponseHeaderSetInFront_Empty(t *testing.T) {
-	t.Parallel()
-	fields := []string{"X-Empty", "X-Third"} // of one length: one fits the buffer of the other
-	for how, register := range adaptedRegistrations {
-		t.Run(how, func(t *testing.T) {
-			t.Parallel()
-			app := fiber.New()
-			app.Use(func(c fiber.Ctx) error {
-				c.Set("X-Empty", "")
-				return c.Next()
-			})
-			kept := make(chan http.Header, 1)
-			register(app, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				kept <- w.Header().Clone()
-				w.Header()["X-Empty"][0] = "X-Empty" // in place: Set would replace the name in the map as well
-				w.Header().Set("X-Third", "X-Third")
-			}))
-			for range 20 { // the names were mixed up in some orders of the header map only
-				resp := apptest.Expect(t, app, "/stream/a", fiber.StatusOK)
-				before := apptest.Recv(t, kept, time.Second)
-				for _, field := range fields {
-					require.Equal(t, []string{field}, resp.Header.Values(field))
-				}
-				require.Equal(t, http.Header{"X-Empty": {""}}, before)
-			}
-		})
-	}
-}
-
 // Test_HTTPHandler_ResponseHeaderSetInFront_AfterFlush pins that a handler that flushed still finds the header as it
 // flushed it, and that none of it is sent again, as a field or as a trailer.
 func Test_HTTPHandler_ResponseHeaderSetInFront_AfterFlush(t *testing.T) {
