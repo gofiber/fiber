@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"fmt"
 	"net/textproto"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -484,6 +485,8 @@ func Test_Detach(t *testing.T) {
 
 func Test_DetachResponse(t *testing.T) {
 	t.Parallel()
+	// String appends fasthttp's cached server date, which can tick between the two calls.
+	serverDate := regexp.MustCompile("\r\nDate: [^\r]*")
 	for _, canonical := range []bool{true, false} {
 		t.Run(fmt.Sprintf("canonical=%v", canonical), func(t *testing.T) {
 			t.Parallel()
@@ -503,11 +506,11 @@ func Test_DetachResponse(t *testing.T) {
 			for _, name := range names {
 				aliased = append(aliased, h.PeekAll(name)...)
 			}
-			held, want := lineValues(aliased), h.String()
+			held, want := lineValues(aliased), serverDate.ReplaceAllString(h.String(), "")
 
 			DetachResponse(&h)
 
-			require.Equal(t, want, h.String())
+			require.Equal(t, want, serverDate.ReplaceAllString(h.String(), ""))
 			for _, name := range names {
 				Del(&h, name, canonical)
 			}

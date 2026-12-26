@@ -68,7 +68,7 @@ func (h *carriedHeader) fill() {
 
 // header returns the header the handler works on; adapted is fasthttpadaptor's. httputil.ReverseProxy clears the
 // header once it passed an interim response on, to drop the fields of that one. The lines set in front went with them,
-// so a header found empty then is given them back.
+// so a header found empty then is given them back. That is the only write to it that is not the handler's own.
 func (h *carriedHeader) header(adapted http.Header) http.Header {
 	if h.own == nil {
 		return adapted
@@ -86,14 +86,16 @@ func (h *carriedHeader) started(adapted http.Header) {
 		return
 	}
 	h.start.Do(func() {
-		own := h.header(adapted)
+		// Cleared after an interim response and not asked for since: the lines are kept, see header. They are not put
+		// back into own, which a goroutine of the handler may be reading.
+		cleared := h.interim.Swap(false) && len(h.own) == 0
 		for i := range h.lines {
 			line := &h.lines[i]
-			values := own[line.name]
+			values := h.own[line.name]
 			switch {
-			case announces(own, line.name):
+			case announces(h.own, line.name):
 				line.trailer = true
-			case h.untouched(line.name, values):
+			case cleared || h.untouched(line.name, values):
 				line.kept = true
 			case len(values) > 0:
 				adapted[line.name] = slices.Clone(values) // a later change in place is ignored as well

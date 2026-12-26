@@ -476,16 +476,24 @@ func Test_HTTPHandler_ResponseHeaderSetInFront_ReadBefore(t *testing.T) {
 
 // Test_HTTPHandler_ResponseHeaderSetInFront_ReadByGoroutine pins that only the handler writes to the header it was
 // given, so that a goroutine it leaves running can read it. The first read is unordered with the return of the handler
-// or its flush, so go test -race reports a write there.
+// or its flush, so go test -race reports a write there. A header cleared after an interim response stays empty, though
+// the fields set in front are sent.
 func Test_HTTPHandler_ResponseHeaderSetInFront_ReadByGoroutine(t *testing.T) {
 	t.Parallel()
+	testCases := []struct {
+		name          string
+		changed, read string
+		flush         bool
+		interim       bool
+	}{
+		{name: "write", changed: "b", read: "a"},
+		{name: "flush", changed: "b", read: "a", flush: true},
+		{name: "cleared after an interim response, write", changed: "a", interim: true},
+		{name: "cleared after an interim response, flush", changed: "a", interim: true, flush: true},
+	}
 	for how, register := range adaptedRegistrations {
-		for _, flush := range []bool{false, true} {
-			title := how
-			if flush {
-				title += " and flush"
-			}
-			t.Run(title, func(t *testing.T) {
+		for _, tc := range testCases {
+			t.Run(how+"/"+tc.name, func(t *testing.T) {
 				t.Parallel()
 				app := fiber.New()
 				app.Use(func(c fiber.Ctx) error {
@@ -498,12 +506,16 @@ func Test_HTTPHandler_ResponseHeaderSetInFront_ReadByGoroutine(t *testing.T) {
 				register(app, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 					h := w.Header()
 					h.Set("X-Changed", "b")
+					if tc.interim {
+						w.WriteHeader(http.StatusEarlyHints)
+						clear(h)
+					}
 					go func() {
 						first := h.Get("X-Kept")
 						<-served
 						reads <- [2]string{first, h.Get("X-Kept")}
 					}()
-					if flusher, ok := w.(http.Flusher); ok && flush {
+					if flusher, ok := w.(http.Flusher); ok && tc.flush {
 						flusher.Flush()
 					}
 					_, err := w.Write([]byte("ok"))
@@ -512,8 +524,8 @@ func Test_HTTPHandler_ResponseHeaderSetInFront_ReadByGoroutine(t *testing.T) {
 				resp := apptest.ExpectBody(t, app, "/stream/a", fiber.StatusOK, "ok")
 				close(served)
 				require.Equal(t, []string{"a"}, resp.Header.Values("X-Kept"))
-				require.Equal(t, []string{"b"}, resp.Header.Values("X-Changed"))
-				require.Equal(t, [2]string{"a", "a"}, apptest.Recv(t, reads, time.Second))
+				require.Equal(t, []string{tc.changed}, resp.Header.Values("X-Changed"))
+				require.Equal(t, [2]string{tc.read, tc.read}, apptest.Recv(t, reads, time.Second))
 			})
 		}
 	}
