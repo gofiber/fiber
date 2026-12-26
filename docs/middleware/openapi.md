@@ -1948,7 +1948,8 @@ from the struct's own component for that reason, it gets a component with a
   (not in `required`)
 - `json:",string"` documents the field as `string`
 - `openapi:"description:text"` sets the property description
-- `openapi:"example:value"` sets the property example (auto-converted to the correct type)
+- `openapi:"example:value"` sets the property example (auto-converted to the correct type;
+  a list, map or struct is written as JSON, such as `example:[1,2]`)
 - `openapi:"format:fmt"` sets the format (e.g., `email`, `uuid`, `date-time`)
 - `openapi:"enum:a|b|c"` sets allowed enum values (pipe-separated)
 - `openapi:"default:value"` (converted to the field's type), `openapi:"pattern:regex"`,

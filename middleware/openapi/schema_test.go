@@ -715,6 +715,45 @@ func Test_OpenAPI_TagDirectivesBeyondTheBasics(t *testing.T) {
 	}, requireProps(t, schema))
 }
 
+type jsonValuePoint struct {
+	X int `json:"x"`
+}
+
+type jsonValueModel struct {
+	Nums    *[]int         `json:"nums" openapi:"example:[1,2]"`
+	Counts  map[string]int `json:"counts" openapi:"example:{\"a\":1}"`
+	Mixed   map[string]int `json:"mixed" openapi:"example:[1]"`
+	Text    string         `json:"text" openapi:"example:[1]"`
+	Tags    []string       `json:"tags" openapi:"example:[\"a\",\"b\"],default:[]"`
+	Words   []string       `json:"words" openapi:"example:a|b"`
+	Null    []string       `json:"null" openapi:"example:null"`
+	Point   jsonValuePoint `json:"point" openapi:"example:{\"x\":3},default:{\"x\":0}"`
+	Decimal decimal        `json:"decimal" openapi:"example:7.25"`
+}
+
+func Test_OpenAPI_ExampleAndDefaultOfListsAndObjects(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	Doc(app.Post("/a", listUsers)).Accepts(jsonValueModel{}).Returns(fiber.StatusOK, jsonValueModel{})
+	component := requireMap(t, modelSchemas(t, modelSpec(t, app))["jsonValueModel"])
+	for name, schema := range map[string]map[string]any{"SchemaOf": SchemaOf(jsonValueModel{}), "component": component} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			want := map[string]any{
+				"tags": []any{"a", "b"}, "nums": []any{1.0, 2.0}, "counts": map[string]any{"a": 1.0}, "point": map[string]any{"x": 3.0},
+				"words": "a|b", "null": "null", "mixed": "[1]", "text": "[1]", "decimal": "7.25",
+			}
+			require.Equal(t, want, schema["example"])
+			props := requireMap(t, schema["properties"])
+			for field, example := range want {
+				require.Equal(t, example, requireProp(t, props, field)["example"], field)
+			}
+			require.Equal(t, []any{}, requireProp(t, props, "tags")["default"])
+			require.Equal(t, map[string]any{"x": 0.0}, requireProp(t, props, "point")["default"])
+		})
+	}
+}
+
 func Test_OpenAPI_NullableTagIsSpelledPerVersion(t *testing.T) {
 	t.Parallel()
 	qty := func(version string) map[string]any {
