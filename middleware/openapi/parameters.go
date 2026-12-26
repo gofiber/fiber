@@ -430,7 +430,7 @@ func (reg *schemaRegistry) hasLocationOnlyFields(t reflect.Type) bool {
 	if answer, known := reg.locationOnly[key]; known {
 		return answer
 	}
-	answer := locationOnlyIn(t, key.tag, reg, map[reflect.Type]bool{})
+	answer := !hasCustomSchema(t, reg) && locationOnlyIn(t, key.tag, reg, map[reflect.Type]bool{})
 	if reg.locationOnly == nil {
 		reg.locationOnly = make(map[locationOnlyKey]bool)
 	}
@@ -439,7 +439,7 @@ func (reg *schemaRegistry) hasLocationOnlyFields(t reflect.Type) bool {
 }
 
 func locationOnlyIn(t reflect.Type, tagKey string, reg *schemaRegistry, seen map[reflect.Type]bool) bool {
-	if t.Kind() != reflect.Struct || seen[t] || t == timeType || hasCustomSchema(t, reg) {
+	if t.Kind() != reflect.Struct || seen[t] || t == timeType {
 		return false
 	}
 	seen[t] = true
@@ -465,11 +465,18 @@ func locationOnlyIn(t reflect.Type, tagKey string, reg *schemaRegistry, seen map
 		}
 		// An embedded or unnamed struct is written into this schema; a named one becomes its own component,
 		// whose request variant this schema then references instead.
-		if locationOnlyIn(elem, tagKey, reg, seen) {
+		if (promotesFields(&field, tagKey) || !hasCustomSchema(elem, reg)) && locationOnlyIn(elem, tagKey, reg, seen) {
 			return true
 		}
 	}
 	return false
+}
+
+// promotesFields reports whether field embeds a struct whose fields are written into the schema of the outer one, even
+// if the embedded struct has a schema of its own.
+func promotesFields(field *reflect.StructField, tagKey string) bool {
+	tag := parseJSONTag(field, tagKey)
+	return embedsStruct(field) && derefType(field.Type) != timeType && tag.name == "" && !tag.skip
 }
 
 // holdsWriteOnlyByteList reports whether t is, points to or lists a writeOnlyByteList. A type on the way there whose

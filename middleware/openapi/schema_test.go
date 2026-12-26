@@ -506,6 +506,48 @@ func Test_OpenAPI_ListsOfBytesBehindConfiguredPointers(t *testing.T) {
 	}
 }
 
+type byteListBase struct {
+	Trace string     `query:"trace"`
+	Roles []byteRole `json:"roles"`
+}
+
+type byteListEmbedder struct {
+	byteListBase
+	Name string `json:"name"`
+}
+
+type byteListOther struct {
+	Note string `json:"note"`
+}
+
+func (byteListOther) OpenAPISchema() map[string]any { return map[string]any{"type": "object"} }
+
+// byteListTwoProviders has no OpenAPISchema method, as Go promotes neither of the two.
+type byteListTwoProviders struct {
+	byteListOther
+	byteListProvider
+}
+
+func Test_OpenAPI_ListsOfBytesInEmbeddedStructsWithTheirOwnSchema(t *testing.T) {
+	t.Parallel()
+	require.Error(t, json.Unmarshal([]byte(`{"roles":["admin"],"name":"Ada"}`), &byteListEmbedder{}))
+	require.NoError(t, json.Unmarshal([]byte(`{"roles":"AAE=","name":"Ada"}`), &byteListEmbedder{}))
+
+	spec := rfSpec(t, func(app *fiber.App) {
+		Doc(app.Post("/configured", listUsers)).Accepts(byteListEmbedder{}).Returns(fiber.StatusOK, byteListEmbedder{})
+		Doc(app.Post("/providers", listUsers)).Accepts(byteListTwoProviders{}).Returns(fiber.StatusOK, byteListTwoProviders{})
+	}, Config{TypeSchemas: map[reflect.Type]any{
+		reflect.TypeFor[byteListBase](): map[string]any{"type": "object"},
+	}})
+	schemas := modelSchemas(t, spec)
+	for _, name := range []string{"byteListEmbedder", "byteListTwoProviders"} {
+		request := requireProps(t, requireMap(t, schemas[name+"_request"]))
+		require.Equal(t, rfM{"type": "string", "format": "byte"}, requireProp(t, request, "roles"), name)
+		require.NotContains(t, request, "Trace", "a body does not set a field that is only bound from the query")
+		require.Equal(t, rfM{"type": "array", "items": rfM{"type": "string"}}, requireProp(t, requireProps(t, requireMap(t, schemas[name])), "roles"), name)
+	}
+}
+
 func Test_OpenAPI_ListsOfBytesInParameterContent(t *testing.T) {
 	t.Parallel()
 	spec := rfSpec(t, func(app *fiber.App) {

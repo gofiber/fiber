@@ -256,20 +256,11 @@ func (reg *schemaRegistry) customRequestIn(t reflect.Type, seen map[reflect.Type
 		return false
 	}
 	tagKey := reg.tagKey()
-	for i := range t.NumField() {
-		field := t.Field(i)
-		if parseJSONTag(&field, tagKey).skip {
-			continue
-		}
-		elem := derefElem(field.Type)
-		if !field.IsExported() && (!field.Anonymous || elem.Kind() != reflect.Struct) {
-			continue
-		}
-		if reg.customRequestIn(reg.derefToSchema(field.Type), seen) {
-			return true
-		}
-	}
-	return false
+	return anyField(t, map[reflect.Type]bool{},
+		func(field *reflect.StructField) bool { return promotesFields(field, tagKey) },
+		func(field *reflect.StructField) bool {
+			return !parseJSONTag(field, tagKey).skip && reg.customRequestIn(reg.derefToSchema(field.Type), seen)
+		})
 }
 
 // derefToSchema is derefElem, but stops at a type with a schema of its own. Like typeSchema, it ignores one configured
