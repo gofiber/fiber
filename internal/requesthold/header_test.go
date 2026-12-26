@@ -1,0 +1,125 @@
+package requesthold
+
+import (
+	"bufio"
+	"errors"
+	"net"
+	"net/http"
+	"testing"
+	"time"
+
+	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/stretchr/testify/require"
+	"github.com/valyala/fasthttp"
+)
+
+// steppedWriter stands in for fasthttpadaptor's writer, to stop a flush or a hijack where another goroutine meets it.
+type steppedWriter struct {
+	http.ResponseWriter
+	header http.Header
+	onRead func() // called by Header
+	flush  func()
+	hijack func()
+}
+
+func (w *steppedWriter) Header() http.Header {
+	if w.onRead != nil {
+		w.onRead()
+	}
+	return w.header
+}
+
+func (w *steppedWriter) Flush() { w.flush() }
+
+func (w *steppedWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	w.hijack()
+	return nil, nil, nil
+}
+
+// steppedContext returns the context of a handler that writes to w and replaced the X-Front set in front of it.
+func steppedContext(w *steppedWriter) (*Context, *fasthttp.ResponseHeader) {
+	resp := &fasthttp.ResponseHeader{}
+	resp.Set("X-Front", "a")
+	w.header = http.Header{}
+	hc := &Context{}
+	hc.writer.ResponseWriter = w
+	hc.writer.carried.carry(resp)
+	hc.writer.Header().Set("X-Front", "b")
+	return hc, resp
+}
+
+// Test_WatchedWriter_FlushMeetsHijack pins that a flush and a hijack at the same time do not overlap: once the
+// connection is hijacked the server may reuse the RequestCtx, so a flush no longer changes the header of its response.
+func Test_WatchedWriter_FlushMeetsHijack(t *testing.T) {
+	t.Parallel()
+	const wait = 10 * time.Second
+	t.Run("the flush is first", func(t *testing.T) {
+		t.Parallel()
+		flushing, release := make(chan struct{}, 2), make(chan struct{})
+		hijacking, done := make(chan struct{}), make(chan struct{})
+		hc, _ := steppedContext(&steppedWriter{
+			flush:  func() { flushing <- struct{}{}; <-release },
+			hijack: func() { close(hijacking) },
+		})
+		go hc.writer.Flush()
+		apptest.Recv(t, flushing, wait, "the flush did not start")
+		go func() {
+			defer close(done)
+			_, _, _ = hc.writer.Hijack() //nolint:errcheck // cannot fail here
+		}()
+		select {
+		case <-hijacking:
+			t.Error("the connection was hijacked during the flush")
+		case <-time.After(50 * time.Millisecond):
+		}
+		close(release)
+		apptest.Recv(t, done, wait, "the hijack did not return once the flush had")
+	})
+	t.Run("the hijack is first", func(t *testing.T) {
+		t.Parallel()
+		hijacking, release := make(chan struct{}), make(chan struct{})
+		flushed, done := make(chan struct{}), make(chan struct{})
+		hc, resp := steppedContext(&steppedWriter{
+			flush:  func() {},
+			hijack: func() { close(hijacking); <-release },
+		})
+		go func() {
+			defer close(done)
+			_, _, _ = hc.writer.Hijack() //nolint:errcheck // cannot fail here
+		}()
+		apptest.Recv(t, hijacking, wait, "the hijack did not start")
+		go func() {
+			defer close(flushed)
+			hc.writer.Flush()
+		}()
+		select {
+		case <-flushed:
+			t.Error("the flush did not wait for the hijack")
+		case <-time.After(50 * time.Millisecond):
+		}
+		close(release)
+		apptest.Recv(t, done, wait, "the hijack did not return")
+		apptest.Recv(t, flushed, wait, "the flush did not return once the hijack had")
+		require.Equal(t, "a", string(resp.Peek("X-Front")))
+	})
+}
+
+// Test_WatchedWriter_FlushMeetsPanic pins that a flush under way as the handler panics is not handed to
+// fasthttpadaptor after the panic was, where it would wait forever, with and without a header set in front.
+func Test_WatchedWriter_FlushMeetsPanic(t *testing.T) {
+	t.Parallel()
+	for _, front := range []bool{false, true} {
+		w := &steppedWriter{flush: func() { t.Error("flushed after the panic") }}
+		hc, resp := steppedContext(w)
+		if !front {
+			hc.writer.carried = carriedHeader{}
+		}
+		w.onRead = func() { // Flush reads the header on its way
+			w.onRead = nil
+			require.Panics(t, func() { hc.recordPanic(errors.New("boom")) })
+		}
+		hc.writer.Flush()
+		require.Nil(t, w.onRead)
+		require.Equal(t, "a", string(resp.Peek("X-Front")))
+	}
+}

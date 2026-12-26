@@ -24,7 +24,7 @@ type carriedHeader struct {
 	own     http.Header  // the header of the handler, nil when nothing was set in front: it works on fasthttpadaptor's
 	lines   []headerLine // the lines set in front, as the handler was given them
 	start   sync.Once    // the handler started the response, see started
-	settled sync.Once    // the response is settled, or no longer the handler's to change, see settle
+	settled sync.Once    // used by what comes first: the first flush, a hijack, the return or the panic, see settle
 	interim atomic.Bool  // the handler sent an interim response and has not asked for its header since
 }
 
@@ -128,26 +128,15 @@ func (h *carriedHeader) fixed(name string) bool {
 
 // settle takes the fields the handler changed or removed off the response, to which fasthttpadaptor then adds those of
 // adapted. A nil flusher settles as the handler returns; otherwise it is for the first flush, which is done before a
-// handler that returns meanwhile goes on, as fasthttpadaptor reads adapted for it. It runs while the goroutine that ran
-// the adaptor waits.
+// handler that returns, panics or hijacks meanwhile goes on, as fasthttpadaptor reads adapted for it. It runs while the
+// goroutine that ran the adaptor waits.
+//
+// settled is held across that flush, which waits for that goroutine alone: nothing else can have let it go on, as what
+// does so uses settled first, and it needs nothing of the handler to start the stream.
 func (h *carriedHeader) settle(adapted http.Header, flusher http.Flusher) {
-	if h.own == nil {
-		return
-	}
 	h.settled.Do(func() {
-		h.started(adapted)
-		h.pass(adapted)
-		detached := false
-		for _, line := range h.lines {
-			if line.kept {
-				continue
-			}
-			if !detached {
-				// A Fiber handler in front may hold a value it read, such as c.RequestID().
-				fieldname.DetachResponse(h.resp)
-				detached = true
-			}
-			fieldname.Del(h.resp, line.name, false)
+		if h.own != nil {
+			h.takeOff(adapted)
 		}
 		if flusher != nil {
 			flusher.Flush()
@@ -155,13 +144,30 @@ func (h *carriedHeader) settle(adapted http.Header, flusher http.Flusher) {
 	})
 }
 
+// takeOff is what settle does to the header of the response.
+func (h *carriedHeader) takeOff(adapted http.Header) {
+	h.started(adapted)
+	h.pass(adapted)
+	detached := false
+	for _, line := range h.lines {
+		if line.kept {
+			continue
+		}
+		if !detached {
+			// A Fiber handler in front may hold a value it read, such as c.RequestID().
+			fieldname.DetachResponse(h.resp)
+			detached = true
+		}
+		fieldname.Del(h.resp, line.name, false)
+	}
+}
+
 // returned settles the response as the handler returns, or hands on the trailer fields of one that flushed.
 func (h *carriedHeader) returned(adapted http.Header) {
-	if h.own == nil {
-		return
-	}
 	h.settle(adapted, nil)
-	h.pass(adapted)
+	if h.own != nil {
+		h.pass(adapted)
+	}
 }
 
 // letGo leaves the response as it is from now on: that of a handler that panicked is answered for by the error handler

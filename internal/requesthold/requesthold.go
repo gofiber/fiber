@@ -244,26 +244,39 @@ func (w *watchedWriter) Write(p []byte) (int, error) {
 
 // Flush flushes as fasthttpadaptor's writer does, which streams the response from the first flush on. Once the handler
 // panicked it does nothing: a first flush there races with the close of that writer, then waits for a stream forever.
+// That is asked after settle, which waits for a panic, a hijack or a return that came first.
 func (w *watchedWriter) Flush() {
-	if w.ended.Load() {
+	flusher, ok := w.ResponseWriter.(http.Flusher)
+	if !ok {
 		return
 	}
-	if flusher, ok := w.ResponseWriter.(http.Flusher); ok {
-		if !w.tookOver() {
-			w.carried.settle(w.ResponseWriter.Header(), flusher)
-		}
+	w.carried.settle(w.ResponseWriter.Header(), flusher)
+	if !w.ended.Load() {
 		flusher.Flush() // does nothing more when that was the first flush
 	}
 }
 
 // Hijack hands the connection over as fasthttpadaptor's writer does, and records that it did. A hijack that fails is
 // not recorded: the handler's panic is then answered for as that of one that never tried.
+//
+// The first hijack settles the response, which it leaves as it is: the server may reuse the RequestCtx from then on, so
+// a goroutine of the handler that flushes must be done with the response before it, or not touch it at all.
 func (w *watchedWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	hijacker, ok := w.ResponseWriter.(http.Hijacker)
 	if !ok {
 		return nil, nil, http.ErrNotSupported
 	}
-	conn, rw, err := hijacker.Hijack()
+	var conn net.Conn
+	var rw *bufio.ReadWriter
+	var err error
+	first := false
+	w.carried.settled.Do(func() {
+		first = true
+		conn, rw, err = hijacker.Hijack()
+	})
+	if !first {
+		conn, rw, err = hijacker.Hijack() // refused: the handler flushed or hijacked before
+	}
 	if err == nil {
 		w.hijacked.Store(true)
 		if w.hold != nil {
