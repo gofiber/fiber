@@ -7528,6 +7528,7 @@ func Test_SendFile_IfNoneMatchBeforeIfModifiedSince(t *testing.T) {
 			}
 			app.Get("/file", serve)
 			app.Post("/file", serve)
+			app.Get("/error", func(c Ctx) error { return serve(c.Status(StatusNotFound)) })
 			request := func(pairs ...string) *http.Request {
 				req := apptest.Req(MethodGet, "/file")
 				for i := 0; i < len(pairs); i += 2 {
@@ -7543,15 +7544,21 @@ func Test_SendFile_IfNoneMatchBeforeIfModifiedSince(t *testing.T) {
 			require.Equal(t, `"v2"`, resp.Header.Get(HeaderETag))
 			require.Equal(t, since, after, "the handler reads the request as it arrived")
 
-			// The tag set ahead is judged in place of the date.
+			// The tag set ahead is judged in place of the date, and without one.
 			for _, method := range []string{MethodGet, MethodHead} {
-				req := request(tc.tag, `"v2"`, HeaderIfModifiedSince, since)
-				req.Method = method
-				require.Equal(t, `"v2"`, apptest.Expect(t, app, req, StatusNotModified).Header.Get(HeaderETag), method)
+				for _, fields := range [][]string{{tc.tag, `"v2"`, HeaderIfModifiedSince, since}, {tc.tag, `"v2"`}} {
+					req := request(fields...)
+					req.Method = method
+					require.Equal(t, `"v2"`, apptest.Expect(t, app, req, StatusNotModified).Header.Get(HeaderETag), method)
+				}
 			}
+			// An error page goes out whole (RFC 9110 Section 13.2.1).
+			req := request(tc.tag, `"v2"`)
+			req.URL.Path = "/error"
+			apptest.ExpectBody(t, app, req, StatusNotFound, byteRangeContent)
 			// A 304 answers a GET or a HEAD only (RFC 9110 Section 13.1.2): a POST has acted by the time its
 			// file is sent, so the file goes out.
-			req := request(tc.tag, `"v2"`, HeaderIfModifiedSince, since)
+			req = request(tc.tag, `"v2"`, HeaderIfModifiedSince, since)
 			req.Method = MethodPost
 			apptest.ExpectBody(t, app, req, StatusOK, byteRangeContent)
 		})

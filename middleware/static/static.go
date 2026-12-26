@@ -444,12 +444,15 @@ func New(root string, cfg ...Config) fiber.Handler {
 
 			// fasthttp keeps only the fields a 304 must repeat, which has to say what the 200 would: without a
 			// guard's "private, no-store" there, MaxAge below would write "max-age" in its place. A 304 needs
-			// an If-Modified-Since: the file server, which sends no ETag, judges the date, and precondition.Wrap
-			// judges in its place an If-None-Match beside it against the ETag set ahead.
-			conditional := len(fctx.Request.Header.Peek(fiber.HeaderIfModifiedSince)) > 0
+			// an If-Modified-Since, which the file server judges, or an If-None-Match, which precondition.Wrap
+			// judges against the ETag set ahead.
+			conditional := precondition.Revalidates(&fctx.Request.Header, !server.config.DisableHeaderNormalizing)
 			if conditional {
 				fctx.Response.Header.CopyTo(&rw.header)
 			}
+			// A file goes out as 200 whatever status was set ahead, the 404 of a miss that NotFoundHandler answers
+			// for one, so the request is judged as one for a 200 (RFC 9110 §13.2.1).
+			fctx.Response.SetStatusCode(fiber.StatusOK)
 			server.serve(fctx)
 			// the router matches dir as dir/ without StrictRouting, so a directory is served, not redirected
 			if !server.strictRouting && fctx.Response.StatusCode() == fiber.StatusFound {
