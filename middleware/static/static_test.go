@@ -2292,11 +2292,34 @@ func Test_Static_IfNoneMatchBeforeIfModifiedSince(t *testing.T) {
 		})
 		app.Use(New(root))
 
-		// A directory named without its slash is served by a second call, which goes by that status as well.
+		// The file goes out as 200, so the request is judged whatever the status was. A directory named without
+		// its slash is served by a second call.
 		for _, target := range []string{"/a.css", "/docs/", "/docs"} {
-			req := apptest.Req(fiber.MethodGet, target, apptest.WithHeader(fiber.HeaderIfNoneMatch, `"v1"`))
+			req := apptest.Req(fiber.MethodGet, target)
 			apptest.ExpectBody(t, app, req, fiber.StatusOK, "body{color:red}")
+			req = apptest.Req(fiber.MethodGet, target, apptest.WithHeader(fiber.HeaderIfNoneMatch, `"v1"`))
+			apptest.Expect(t, app, req, fiber.StatusNotModified)
+			req = apptest.Req(fiber.MethodGet, target, apptest.WithHeader(fiber.HeaderIfMatch, `"v0"`))
+			apptest.Expect(t, app, req, fiber.StatusPreconditionFailed)
 		}
+	})
+
+	t.Run("in a NotFoundHandler", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		write(t, filepath.Join(root, "index.html"), "app")
+		app := fiber.New()
+		app.Use(func(c fiber.Ctx) error {
+			c.Set(fiber.HeaderETag, `"v1"`)
+			return c.Next()
+		})
+		app.Use(New(root, Config{NotFoundHandler: New(filepath.Join(root, "index.html"))}))
+
+		resp := apptest.ExpectBody(t, app, apptest.Req(fiber.MethodGet, "/users/1"), fiber.StatusOK, "app")
+		since := apptest.WithHeader(fiber.HeaderIfModifiedSince, resp.Header.Get(fiber.HeaderLastModified))
+		tag := apptest.WithHeader(fiber.HeaderIfNoneMatch, `"v1"`)
+		apptest.Expect(t, app, apptest.Req(fiber.MethodGet, "/users/1", tag, since), fiber.StatusNotModified)
+		apptest.Expect(t, app, apptest.Req(fiber.MethodGet, "/users/1", tag), fiber.StatusNotModified)
 	})
 
 	t.Run("without an entity tag", func(t *testing.T) {
