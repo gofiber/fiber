@@ -468,6 +468,8 @@ func (r *DefaultRes) Cookie(cookie *Cookie) {
 		wireValue = `"` + wireValue + `"`
 	}
 	fcookie.SetValue(wireValue)
+	// Before SetPath, as it sets the path to "/" itself.
+	fcookie.SetPartitioned(hc.Partitioned)
 	fcookie.SetPath(hc.Path)
 	fcookie.SetDomain(hc.Domain)
 
@@ -480,8 +482,6 @@ func (r *DefaultRes) Cookie(cookie *Cookie) {
 	fcookie.SetHTTPOnly(hc.HttpOnly)
 
 	fcookie.SetSameSite(sameSite.FastHTTPMode)
-
-	fcookie.SetPartitioned(hc.Partitioned)
 
 	// Set resp header
 	r.c.fasthttp.Response.Header.SetCookie(fcookie)
