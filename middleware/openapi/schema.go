@@ -305,7 +305,7 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 			applyBinderDefault(field, tagKey, fieldSchema)
 		}
 		nullable := applyOpenAPITag(field, fieldSchema)
-		applyValidateTag(field, fieldSchema)
+		applyValidateTag(field, fieldSchema, tagInfo.asString)
 		applyXMLTag(fieldSchema, tagInfo, reg)
 		fieldExample, hasExample := propertyExample(fieldSchema, reg)
 		// A nil pointer is written as null; an uploaded file part is never null, and no parameter carries a null.
@@ -798,13 +798,14 @@ func validateRules(tag string) iter.Seq2[string, string] {
 // applyValidateTag translates validate rules into schema constraints, except "required" (validateRequires).
 // It follows the validator: rules after "dive" go to the elements, "keys"…"endkeys" is skipped, and
 // after "omitempty" the rules an empty value would break are skipped.
-func applyValidateTag(field *reflect.StructField, schema map[string]any) {
+// asString tells that the field is written with json:",string".
+func applyValidateTag(field *reflect.StructField, schema map[string]any, asString bool) {
 	tag := field.Tag.Get("validate")
 	if tag == "" {
 		return
 	}
 
-	rules := newValidateTarget(schema, field.Type)
+	rules := newValidateTarget(schema, field.Type, asString)
 	inKeys := false
 	for key, value := range validateRules(tag) {
 		switch key {
@@ -833,21 +834,24 @@ type validateTarget struct {
 	schema map[string]any
 	// typ is the Go type of the value the schema describes.
 	typ reflect.Type
-	// bytes: byte slice value; base64: one written as base64; ownForm: see hasOwnForm; pointer: pointer value.
-	bytes, base64, ownForm, pointer bool
-	omitted                         bool
+	// bytes: byte slice value; base64: one written as base64; ownForm: see hasOwnForm; quoted: see isQuoted;
+	// pointer: pointer value.
+	bytes, base64, ownForm, quoted, pointer bool
+	omitted                                 bool
 }
 
 // newValidateTarget is the target for a value of type typ described by schema.
-func newValidateTarget(schema map[string]any, typ reflect.Type) validateTarget {
+func newValidateTarget(schema map[string]any, typ reflect.Type, asString bool) validateTarget {
 	// The binders read a byte slice as a list of numbers, whose items the validator counts.
 	bytes := isByteSlice(typ) && schema[schemaKeyType] != schemaTypeArray
+	quoted := asString && isQuoted(derefType(typ))
 	return validateTarget{
 		schema:  schema,
 		typ:     typ,
 		bytes:   bytes,
 		base64:  bytes && !marshalsItself(derefType(typ)),
-		ownForm: !bytes && hasOwnForm(schema, derefType(typ)) && !validatedAsText(typ),
+		ownForm: !bytes && hasOwnForm(schema, derefType(typ)) && (quoted || !handsValue(typ)),
+		quoted:  quoted,
 		pointer: typ.Kind() == reflect.Pointer,
 	}
 }
@@ -868,16 +872,30 @@ func hasOwnForm(schema map[string]any, t reflect.Type) bool {
 	}
 }
 
-// validatedAsText reports whether a type that chooses its own form also hands the validator the value to compare, which
-// is taken to be that form. A method of the pointer only counts for a pointer, as in the validator.
-func validatedAsText(typ reflect.Type) bool {
-	t := derefType(typ)
-	return choosesForm(t) && (typ.Implements(validatorValuerType) || t.Implements(validatorValuerType))
+// isQuoted reports whether json:",string" writes a t as its number or boolean in quotes, whatever text the validator is
+// handed for it. A type that marshals itself keeps its own form, and the option does nothing for a list or a map.
+func isQuoted(t reflect.Type) bool {
+	switch t.Kind() {
+	case reflect.Slice, reflect.Array, reflect.Map:
+		return false
+	default:
+		return !marshalsItself(t)
+	}
 }
 
-// choosesForm reports whether t writes or reads a form of its own, which a json:",string" number does not.
-func choosesForm(t reflect.Type) bool {
-	return marshalsItself(t) || readsText(t)
+// handsValue reports whether the validator asks a typ for the value to compare, which is taken to be the form it is
+// written in. As in the validator, every pointer level counts, and a method of the pointer only behind a pointer.
+func handsValue(typ reflect.Type) bool {
+	for range maxPointerDepth {
+		if typ.Implements(validatorValuerType) {
+			return true
+		}
+		if typ.Kind() != reflect.Pointer {
+			break
+		}
+		typ = typ.Elem()
+	}
+	return false
 }
 
 // dive is the target for the elements of a list or the values of a map, which the rules after
@@ -898,7 +916,7 @@ func (t validateTarget) dive() validateTarget {
 	if t.typ != nil {
 		switch typ := derefType(t.typ); typ.Kind() {
 		case reflect.Slice, reflect.Array, reflect.Map:
-			return newValidateTarget(element, typ.Elem())
+			return newValidateTarget(element, typ.Elem(), false)
 		default:
 		}
 	}
@@ -934,7 +952,7 @@ func (t *validateTarget) apply(key, value string) {
 		t.bound(value, upperBound)
 	case ruleOneOf:
 		values := splitRuleParams(value)
-		if !t.comparedWith(values...) {
+		if !t.comparedWith(t.holdsOneOf, values...) {
 			return
 		}
 		enum := make([]any, len(values))
@@ -990,31 +1008,46 @@ func (t *validateTarget) comparedAsJSON() bool {
 }
 
 // comparedWith reports whether the values of a oneof, eq or ne rule are compared with the value the schema describes.
-// One the Go kind cannot hold, such as "debug" for a number, can only be meant for the text of a type that a function
-// given to the validator's RegisterCustomTypeFunc turns into it: the validator panics on it otherwise, or never matches.
-func (t *validateTarget) comparedWith(values ...string) bool {
+// One that holds refuses, such as "debug" for a number, can only be meant for the text that a function given to the
+// validator's RegisterCustomTypeFunc makes of the Go value: without one the validator panics on it or never matches.
+func (t *validateTarget) comparedWith(holds func(string) bool, values ...string) bool {
 	if t.comparedAsJSON() {
 		return true
 	}
-	typ := derefType(t.typ)
-	return t.ownForm && choosesForm(typ) && slices.ContainsFunc(values, func(value string) bool {
-		return !holdsOperand(typ, value)
-	})
+	return t.ownForm && !t.quoted && slices.ContainsFunc(values, func(value string) bool { return !holds(value) })
 }
 
 // holdsOperand reports whether the validator can read value for eq and ne on a number, a boolean, a list or a map.
-func holdsOperand(t reflect.Type, value string) bool {
+func (t *validateTarget) holdsOperand(value string) bool {
 	var err error
-	switch t.Kind() {
+	switch typ := derefType(t.typ); typ.Kind() {
 	case reflect.Bool:
 		_, err = strconv.ParseBool(value)
 	case reflect.Array:
 		_, err = strconv.ParseInt(value, 0, 64)
 	default:
-		_, ok := ruleOperand(value, t)
+		_, ok := ruleOperand(value, typ)
 		return ok
 	}
 	return err == nil
+}
+
+// holdsOneOf is holdsOperand for oneof, which compares an integer with its plain decimal text and panics on the other
+// kinds. A schema without a type may stand for a number, which no text describes, so it is read as for eq.
+func (t *validateTarget) holdsOneOf(value string) bool {
+	if t.schema[schemaKeyType] != schemaTypeString {
+		return t.holdsOperand(value)
+	}
+	switch derefType(t.typ).Kind() {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		n, err := strconv.ParseInt(value, 10, 64)
+		return err == nil && strconv.FormatInt(n, 10) == value
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		n, err := strconv.ParseUint(value, 10, 64)
+		return err == nil && strconv.FormatUint(n, 10) == value
+	default:
+		return false
+	}
 }
 
 // pattern adds a regular expression to a string, unless it has one: a schema holds a single pattern.
@@ -1030,7 +1063,7 @@ func (t *validateTarget) pattern(expression string) {
 // single is the one-value enum a scalar must equal, or nil for a schema that is not a scalar
 // or whose JSON form is not the value compared ([]byte lengths and values with a form of their own).
 func (t *validateTarget) single(value string) []any {
-	if !t.comparedWith(value) {
+	if !t.comparedWith(t.holdsOperand, value) {
 		return nil
 	}
 	switch t.schema[schemaKeyType] {

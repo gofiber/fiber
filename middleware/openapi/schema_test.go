@@ -1245,22 +1245,122 @@ type validateFlag bool
 
 func (validateFlag) MarshalText() ([]byte, error) { return []byte("on"), nil }
 
+// validateRate, validateMonth, validateCount and validateCode are written as texts that look like numbers.
+type (
+	validateRate  float64
+	validateMonth int
+	validateCount uint
+	validateCode  [4]byte
+)
+
+func (validateRate) MarshalText() ([]byte, error) { return []byte("0.07"), nil }
+
+func (validateMonth) MarshalText() ([]byte, error) { return []byte("01"), nil }
+
+func (validateCount) MarshalText() ([]byte, error) { return []byte("01"), nil }
+
+func (validateCode) MarshalText() ([]byte, error) { return []byte("0001"), nil }
+
+type validateOneOfTextModel struct {
+	Rate       validateRate  `json:"rate" validate:"oneof=0.07 0.19"`
+	RateEq     validateRate  `json:"rate_eq" validate:"eq=0.07"`
+	Month      validateMonth `json:"month" validate:"oneof=01 04 07 10"`
+	MonthPlain validateMonth `json:"month_plain" validate:"oneof=1 4 7 10"`
+	Count      validateCount `json:"count" validate:"oneof=01 10"`
+	CountPlain validateCount `json:"count_plain" validate:"oneof=1 10"`
+	Code       validateCode  `json:"code" validate:"oneof=0001 0002"`
+	CodeLen    validateCode  `json:"code_len" validate:"eq=4"`
+}
+
+func Test_OpenAPI_ValidateOneOfOnTextsThatLookLikeNumbers(t *testing.T) {
+	t.Parallel()
+	// oneof compares an integer with its plain decimal text and reads no other kind, eq reads all of these.
+	text, texts := rfM{"type": "string"}, func(values ...any) rfM { return rfM{"type": "string", "enum": values} }
+	require.Equal(t, map[string]any{
+		"rate":        texts("0.07", "0.19"),
+		"rate_eq":     text,
+		"month":       texts("01", "04", "07", "10"),
+		"month_plain": text,
+		"count":       texts("01", "10"),
+		"count_plain": text,
+		"code":        texts("0001", "0002"),
+		"code_len":    text,
+	}, requireProps(t, SchemaOf(validateOneOfTextModel{})))
+}
+
+// validateDocumented is a number whose text form only its schema tells.
+type validateDocumented int
+
+func (validateDocumented) OpenAPISchema() map[string]any { return map[string]any{"type": "string"} }
+
+// validateDocumentedValuer is a validateDocumented that hands the validator its text.
+type validateDocumentedValuer int
+
+func (validateDocumentedValuer) OpenAPISchema() map[string]any {
+	return map[string]any{"type": "string"}
+}
+
+func (validateDocumentedValuer) ValidatorValue() any { return "debug" }
+
+func Test_OpenAPI_ValidateRulesOnTextToldByTheSchema(t *testing.T) {
+	t.Parallel()
+	type filter struct {
+		Valuer validateDocumentedValuer `query:"valuer" json:"valuer" validate:"oneof=debug info,max=5"`
+		Quoted validateDocumentedValuer `query:"quoted" json:"quoted,string" validate:"oneof=debug info,max=5"`
+		Func   validateDocumented       `query:"func" json:"func" validate:"oneof=debug info"`
+		Number validateDocumented       `query:"number" json:"number" validate:"oneof=1 2,max=5"`
+		Wait   time.Duration            `query:"wait" json:"wait" validate:"ne=0s"`
+	}
+	cfg := Config{TypeSchemas: map[reflect.Type]any{reflect.TypeFor[time.Duration](): map[string]any{"type": "string"}}}
+	spec := rfSpec(t, func(app *fiber.App) {
+		Doc(app.Post("/logs", listUsers)).Params(ParamInQuery, filter{}).Accepts(filter{})
+	}, cfg)
+	valuer := rfM{"type": "string", "enum": []any{"debug", "info"}, "maxLength": float64(5)}
+	want := map[string]any{
+		"valuer": valuer,
+		"quoted": valuer,
+		"func":   rfM{"type": "string", "enum": []any{"debug", "info"}},
+		"number": rfM{"type": "string"},
+		"wait":   rfM{"type": "string", "not": rfM{"enum": []any{"0s"}}},
+	}
+	operation := requireMap(t, requireMap(t, requireMap(t, spec["paths"])["/logs"])["post"])
+	params := map[string]any{}
+	for _, param := range requireSlice(t, operation["parameters"]) {
+		name, ok := requireMap(t, param)["name"].(string)
+		require.True(t, ok)
+		params[name] = requireMap(t, param)["schema"]
+	}
+	require.Equal(t, want, params)
+	// Only JSON has the string option, which quotes the number instead of writing the text.
+	want["quoted"] = rfM{"type": "string"}
+	require.Equal(t, want, requireProps(t, requireMap(t, modelSchemas(t, spec)["filter"])))
+}
+
+// validateReadQuoted is written as a number, but reads itself from a text and hands the validator one.
+type validateReadQuoted int
+
+func (*validateReadQuoted) UnmarshalText([]byte) error { return nil }
+
+func (validateReadQuoted) ValidatorValue() any { return "debug" }
+
 type validateTextValueModel struct {
-	PointerValuer *validateNamedPointer `json:"pointer_valuer" validate:"max=5"`
-	List          []validateNamed       `json:"list" validate:"dive,ne=unset"`
-	OneOf         validateLevel         `json:"one_of" validate:"oneof=debug info critical"`
-	Eq            validateLevel         `json:"eq" validate:"eq=debug"`
-	Ne            validateLevel         `json:"ne" validate:"ne=unset"`
-	Bounds        validateLevel         `json:"bounds" validate:"oneof=debug info,max=5"`
-	Valuer        validateNamed         `json:"valuer" validate:"oneof=debug info,max=5"`
-	Pattern       validateNamed         `json:"pattern" validate:"startswith=de"`
-	ValueValuer   validateNamedPointer  `json:"value_valuer" validate:"max=5"`
-	Quoted        validateQuoted        `json:"quoted,string" validate:"oneof=debug info,max=5"`
-	Plain         int                   `json:"plain,string" validate:"oneof=debug info"`
-	Switch        validateSwitch        `json:"switch" validate:"oneof=on off"`
-	ID            validateID            `json:"id" validate:"ne=0123456789abcdef0123456789abcdef"`
-	Flag          validateFlag          `json:"flag" validate:"eq=on"`
-	FlagValue     validateFlag          `json:"flag_value" validate:"eq=true"`
+	PointerTwice  **validateNamedPointer `json:"pointer_twice" validate:"max=5"`
+	PointerValuer *validateNamedPointer  `json:"pointer_valuer" validate:"max=5"`
+	List          []validateNamed        `json:"list" validate:"dive,ne=unset"`
+	OneOf         validateLevel          `json:"one_of" validate:"oneof=debug info critical"`
+	Eq            validateLevel          `json:"eq" validate:"eq=debug"`
+	Ne            validateLevel          `json:"ne" validate:"ne=unset"`
+	Bounds        validateLevel          `json:"bounds" validate:"oneof=debug info,max=5"`
+	Valuer        validateNamed          `json:"valuer" validate:"oneof=debug info,max=5"`
+	Pattern       validateNamed          `json:"pattern" validate:"startswith=de"`
+	ValueValuer   validateNamedPointer   `json:"value_valuer" validate:"max=5"`
+	Quoted        validateQuoted         `json:"quoted,string" validate:"oneof=debug info,max=5"`
+	ReadQuoted    validateReadQuoted     `json:"read_quoted,string" validate:"oneof=debug info,max=5"`
+	Plain         int                    `json:"plain,string" validate:"oneof=debug info"`
+	Switch        validateSwitch         `json:"switch" validate:"oneof=on off"`
+	ID            validateID             `json:"id" validate:"ne=0123456789abcdef0123456789abcdef"`
+	Flag          validateFlag           `json:"flag" validate:"eq=on"`
+	FlagValue     validateFlag           `json:"flag_value" validate:"eq=true"`
 }
 
 func Test_OpenAPI_ValidateRulesOnTextHandedToTheValidator(t *testing.T) {
@@ -1278,7 +1378,9 @@ func Test_OpenAPI_ValidateRulesOnTextHandedToTheValidator(t *testing.T) {
 		"list":           rfM{"type": "array", "items": not("unset")},
 		"pattern":        rfM{"type": "string", "pattern": "^de"},
 		"pointer_valuer": rfM{"type": "string", "maxLength": int64(5)},
+		"pointer_twice":  rfM{"type": "string", "maxLength": int64(5)},
 		"value_valuer":   text,
+		"read_quoted":    text,
 		"quoted":         text,
 		"plain":          text,
 		"switch":         rfM{"enum": []any{"on", "off"}},

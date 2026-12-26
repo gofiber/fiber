@@ -2022,10 +2022,12 @@ bounds, `enum` and `pattern` rules are left out. List the texts with the
 `openapi` tag instead: `openapi:"enum:debug|info"`. The rules stay for a type
 that hands the validator its text: all of them when it has a `ValidatorValue`
 method, which is taken to return that text, and otherwise `oneof`, `eq` and `ne`
-with a value its Go kind cannot hold, such as `oneof=debug info` on a number, as
-used with `RegisterCustomTypeFunc`. Rules after `dive` treat an element as they
-would a field of its type, so a `[]byte` element gets base64 counts and
-`omitempty` keeps every rule on a pointer element.
+with a value the validator could not compare with the Go value, such as
+`oneof=debug info` on a number or `oneof=01 02` on an integer, as used with
+`RegisterCustomTypeFunc`. Neither applies to a number quoted with
+`json:",string"`. Rules after `dive` treat an element as they would a field of
+its type, so a `[]byte` element gets base64 counts and `omitempty` keeps every
+rule on a pointer element.
 
 The tag is read with the validator's syntax. A rule with alternatives, such as
 `eq=red|eq=blue`, is one the schema leaves out, as any of them may hold, and
