@@ -284,7 +284,7 @@ func (h *Hooks) OnFork(handler ...OnForkHandler)
 
 ## OnPreShutdown
 
-Runs when a shutdown begins, before the server stops accepting connections. It runs once per shutdown, whether `Shutdown`, `ShutdownWithTimeout`, `ShutdownWithContext` or a `GracefulContext` started it.
+Runs when a shutdown begins, before the server stops accepting connections. It runs once per shutdown, whether `Shutdown`, `ShutdownWithTimeout`, `ShutdownWithContext` or a `GracefulContext` started it. With prefork enabled, the master runs it before it stops its children, and each child runs it once; see [Prefork](./fiber.md#prefork).
 
 To give a load balancer time to stop sending requests, set [`ShutdownDelay`](./fiber.md#shutdown-behind-a-load-balancer) instead of sleeping in one of these hooks. The delay begins once they are done.
 
@@ -294,7 +294,7 @@ func (h *Hooks) OnPreShutdown(handler ...OnPreShutdownHandler)
 
 ## OnPostShutdown
 
-Runs once the shutdown has finished, even when it failed, and exactly once per shutdown. The callback receives the error the shutdown returned: `nil` after a clean shutdown, or for example `context.DeadlineExceeded` when the timeout expired while connections were still active.
+Runs once the shutdown has finished, even when it failed, and exactly once per shutdown. The callback receives the error the shutdown returned: `nil` after a clean shutdown, or for example `context.DeadlineExceeded` when the timeout expired while connections were still active. With prefork enabled, the master runs it when its children are gone or the shutdown has reached its time limit.
 
 ```go title="Signature"
 func (h *Hooks) OnPostShutdown(handler ...OnPostShutdownHandler)
