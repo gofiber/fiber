@@ -5,10 +5,12 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 )
@@ -57,9 +59,13 @@ func Test_WatchedWriter_FlushMeetsHijack(t *testing.T) {
 		t.Parallel()
 		flushing, release := make(chan struct{}, 2), make(chan struct{})
 		hijacking, done := make(chan struct{}), make(chan struct{})
+		var isFlushed atomic.Bool
 		hc, _ := steppedContext(&steppedWriter{
-			flush:  func() { flushing <- struct{}{}; <-release },
-			hijack: func() { close(hijacking) },
+			flush: func() { flushing <- struct{}{}; <-release; isFlushed.Store(true) },
+			hijack: func() {
+				assert.True(t, isFlushed.Load(), "the connection was hijacked during the flush")
+				close(hijacking)
+			},
 		})
 		go hc.writer.Flush()
 		apptest.Recv(t, flushing, wait, "the flush did not start")
@@ -69,7 +75,6 @@ func Test_WatchedWriter_FlushMeetsHijack(t *testing.T) {
 		}()
 		select {
 		case <-hijacking:
-			t.Error("the connection was hijacked during the flush")
 		case <-time.After(50 * time.Millisecond):
 		}
 		close(release)
