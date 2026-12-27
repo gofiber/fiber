@@ -1561,7 +1561,7 @@ func (f *File) SetFieldName(n string)
 
 ### SetPath
 
-**SetPath** sets the file's path.
+**SetPath** sets the file's path. Unless you set a file name explicitly, each upload uses the base name of the current path. For example, changing the path from `reports/jan.csv` to `reports/feb.csv` before resending changes the uploaded file name to `feb.csv`.
 
 ```go title="Signature"
 func (f *File) SetPath(p string)

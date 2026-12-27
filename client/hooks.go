@@ -674,12 +674,6 @@ func writeMultipartBody(mw *multipart.Writer, req *Request) error {
 			return ErrFileNoName
 		}
 
-		// Set the file name if not provided.
-		if f.name == "" && f.path != "" {
-			f.path = filepath.Clean(f.path)
-			f.name = filepath.Base(f.path)
-		}
-
 		// Set the field name if not provided.
 		if f.fieldName == "" {
 			f.fieldName = "file" + strconv.Itoa(i+1)
@@ -694,11 +688,18 @@ func writeMultipartBody(mw *multipart.Writer, req *Request) error {
 }
 
 func addFormFile(mw *multipart.Writer, f *File, fileBuf *[]byte) error {
+	// Keep the original path for FileByPath and derive the name anew after SetPath.
+	path, name := f.path, f.name
+	if name == "" {
+		path = filepath.Clean(path)
+		name = filepath.Base(path)
+	}
+
 	// If reader is not set, open the file. Keep it out of f.reader so a
 	// resend opens the file again instead of reading a closed handle.
 	reader := f.reader
 	if reader == nil {
-		file, err := os.Open(f.path)
+		file, err := os.Open(path)
 		if err != nil {
 			return fmt.Errorf("open file error: %w", err)
 		}
@@ -709,7 +710,7 @@ func addFormFile(mw *multipart.Writer, f *File, fileBuf *[]byte) error {
 	}
 
 	// Create form file and copy the content.
-	w, err := mw.CreateFormFile(f.fieldName, f.name)
+	w, err := mw.CreateFormFile(f.fieldName, name)
 	if err != nil {
 		return fmt.Errorf("create file error: %w", err)
 	}

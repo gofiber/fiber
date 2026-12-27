@@ -2408,6 +2408,35 @@ func Test_Request_Resend_Files(t *testing.T) {
 		}
 	})
 
+	t.Run("path changes between sends", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		first := dir + "/./a.txt"
+		second := filepath.Join(dir, "b.txt")
+		require.NoError(t, os.WriteFile(first, []byte("first"), 0o600))
+		require.NoError(t, os.WriteFile(second, []byte("second"), 0o600))
+
+		req := clientTestBRequest(t).SetClient(client).AddFile(first)
+		file := req.Files()[0]
+		file.SetFieldName("file")
+		send := func(want string) {
+			t.Helper()
+			resp, err := req.Post("http://example.com/")
+			clientTestARequireOK(t, resp, err, want)
+			resp.Close()
+		}
+		send("a.txt:first")
+		require.Same(t, file, req.FileByPath(first))
+
+		file.SetPath(second)
+		send("b.txt:second")
+		require.Same(t, file, req.File("b.txt"))
+
+		file.SetName("upload.txt")
+		file.SetPath(first)
+		send("upload.txt:first")
+	})
+
 	t.Run("body is replaced", func(t *testing.T) {
 		t.Parallel()
 		req := clientTestBRequest(t)
