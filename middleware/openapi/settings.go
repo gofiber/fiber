@@ -22,10 +22,35 @@ const (
 )
 
 // chainLink is a recognized middleware that a request to a route passes through, with the settings that its constructor
-// recorded, or nil if it recorded none.
+// recorded, or nil if it recorded none. A combine.Any group is a link too, of kindGroup. It has the links of each of its
+// handlers, and a request only has to get past those of one handler.
 type chainLink struct {
 	info *handlerinfo.Info
+	ways [][]chainLink
 	kind middlewareKind
+}
+
+// flat returns links, with the links in each combine.Any group behind that of the group.
+func flat(links []chainLink) []chainLink {
+	var all []chainLink
+	for _, link := range links {
+		all = append(all, link)
+		for _, way := range link.ways {
+			all = append(all, flat(way)...)
+		}
+	}
+	return all
+}
+
+// onEveryWay reports whether every request passes a middleware of a kind with the settings info, whichever handler of a
+// combine.Any group lets it through.
+func onEveryWay(links []chainLink, kind middlewareKind, info *handlerinfo.Info) bool {
+	return slices.ContainsFunc(links, func(link chainLink) bool {
+		if link.kind == kindGroup {
+			return !slices.ContainsFunc(link.ways, func(way []chainLink) bool { return !onEveryWay(way, kind, info) })
+		}
+		return link.kind == kind && reflect.DeepEqual(link.info, info)
+	})
 }
 
 // setOf returns the kinds of links.
@@ -134,13 +159,13 @@ func middlewareParameters(method string, facts *routeFacts, cfg *Config) []Route
 	}
 	if !isSafeMethod(method) {
 		for _, info := range facts.settings(kindCSRF) {
-			addSources(csrfSources(cfg, info), true, "The CSRF token issued to the client")
+			addSources(csrfSources(cfg, info), onEveryWay(facts.grouped, kindCSRF, info), "The CSRF token issued to the client")
 		}
 		for _, info := range facts.settings(kindIdempotency) {
 			add(RouteParameter{
 				Name:        cmp.Or(cfg.IdempotencyKeyHeader, info.Header, fiber.HeaderIdempotencyKey),
 				In:          ParamInHeader,
-				Required:    info.RequireKey,
+				Required:    info.RequireKey && onEveryWay(facts.grouped, kindIdempotency, info),
 				Description: "A key that makes a retried request replay the first response instead of running again",
 				Schema:      map[string]any{schemaKeyType: schemaTypeString},
 			})
@@ -445,36 +470,43 @@ func (s *securitySchemes) taken(name string) bool {
 }
 
 // requirements returns the security requirements of the authentication middleware on a route. Meeting any one of them
-// lets a request in, and each has a scheme for every such middleware. It is nil if there is none.
+// lets a request in, and each has a scheme for every such middleware. It is nil if there is none. In a combine.Any
+// group, a handler without a requirement is left out, since the document cannot tell which requests it lets through.
 func (s *securitySchemes) requirements(chain middlewareSet, links []chainLink) []map[string][]string {
 	every := map[string][]string{}
-	if chain.has(kindJWT) {
+	direct := chain & setOf(links) // what is on the route itself, and not in a group
+	if direct.has(kindJWT) {
 		every[securitySchemeBearer] = []string{}
 	}
-	if chain.has(kindBasicAuth) {
+	if direct.has(kindBasicAuth) {
 		every[securitySchemeBasic] = []string{}
 	}
 	for i := range s.docs {
-		if chain.has(kindCustom + middlewareKind(i)) {
+		if direct.has(kindCustom + middlewareKind(i)) {
 			for name, scopes := range s.docs[i].Security {
 				every[name] = slices.Clone(scopes)
 			}
 		}
 	}
 	alternatives := []map[string][]string{every}
-	for i := range links {
-		if links[i].kind != kindKeyAuth || !chain.has(kindKeyAuth) {
-			continue
+	for _, link := range links {
+		var choices []map[string][]string // any one of them gets a request past link
+		for _, way := range link.ways {
+			choices = append(choices, s.requirements(chain, way)...)
 		}
-		credentials := s.keyCredentials(links[i].info)
-		if len(credentials) == 0 {
+		if link.kind == kindKeyAuth && chain.has(kindKeyAuth) {
+			for _, c := range s.keyCredentials(link.info) {
+				choices = append(choices, map[string][]string{s.schemeOf(c).name: {}})
+			}
+		}
+		if len(choices) == 0 {
 			continue
 		}
 		var next []map[string][]string
 		for _, alternative := range alternatives {
-			for _, c := range credentials {
+			for _, choice := range choices {
 				requirement := maps.Clone(alternative)
-				requirement[s.schemeOf(c).name] = []string{}
+				maps.Copy(requirement, choice)
 				if !slices.ContainsFunc(next, func(other map[string][]string) bool {
 					return maps.EqualFunc(other, requirement, slices.Equal[[]string])
 				}) {

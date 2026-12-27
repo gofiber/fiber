@@ -521,7 +521,7 @@ func (b *specBuilder) addRoutes(routes []fiber.Route) {
 		}
 	}
 	b.policy.tagUses = b.countTags(routes, documented)
-	b.schemes.nameKeys(links)
+	b.schemes.nameKeys(flat(links))
 	for i := range routes {
 		r := &routes[i]
 		host, reachable := effectiveHost(r.Domains())
@@ -585,7 +585,7 @@ func (b *specBuilder) documents(r *fiber.Route) bool {
 func (b *specBuilder) inferRoute(r *fiber.Route, covering []coveringMiddleware) routeFacts {
 	facts := resolveRoute(r, covering, &b.policy)
 	if facts.security == nil {
-		if security := b.schemes.requirements(facts.chain, facts.links); security != nil {
+		if security := b.schemes.requirements(facts.chain, facts.grouped); security != nil {
 			facts.security = &security
 		} else {
 			facts.security = facts.defaultSecurity
@@ -608,8 +608,15 @@ func (b *specBuilder) declareParameters(r *fiber.Route, facts *routeFacts) {
 		facts.inferred = slices.DeleteFunc(facts.inferred, func(p RouteParameter) bool { return effectiveLocation(p.In) == ParamInQuery })
 	}
 	for i := range b.cfg.Middleware {
-		if facts.chain.has(kindCustom + middlewareKind(i)) {
-			facts.declared = append(facts.declared, b.cfg.Middleware[i].Parameters...)
+		kind := kindCustom + middlewareKind(i)
+		if !facts.chain.has(kind) {
+			continue
+		}
+		conditional := !onEveryWay(facts.grouped, kind, nil)
+		for j := range b.cfg.Middleware[i].Parameters {
+			parameter := b.cfg.Middleware[i].Parameters[j]
+			parameter.conditional = conditional
+			facts.declared = append(facts.declared, parameter)
 		}
 	}
 	facts.declared = append(facts.declared, expandParameterModels(facts.doc.ParameterModels, b.reg)...)

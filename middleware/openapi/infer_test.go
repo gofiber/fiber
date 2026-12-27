@@ -4,12 +4,15 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"slices"
+	"strconv"
 	"testing"
 	"unicode/utf8"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/middleware/basicauth"
 	"github.com/gofiber/fiber/v3/middleware/cache"
+	"github.com/gofiber/fiber/v3/middleware/combine"
 	"github.com/gofiber/fiber/v3/middleware/csrf"
 	"github.com/gofiber/fiber/v3/middleware/etag"
 	"github.com/gofiber/fiber/v3/middleware/ipfilter"
@@ -332,6 +335,68 @@ func Test_OpenAPI_MiddlewareSecurity(t *testing.T) {
 	})
 }
 
+// Test_OpenAPI_Combine expects one security requirement for each way through the groups of middleware/combine. What a
+// middleware in a group reads is only required if every way passes that middleware.
+func Test_OpenAPI_Combine(t *testing.T) {
+	t.Parallel()
+	const bearer, basic, custom = securitySchemeBearer, securitySchemeBasic, "customAuth"
+	type (
+		stack = []any
+		ways  = [][]string // the schemes of each requirement
+	)
+	anyOf, allOf := combine.Any, combine.All
+	key, password, own := chainKeyAuth(), chainBasicAuth(), allOf(customAuth(), csrf.New())
+	network := ipfilter.New(ipfilter.Config{AllowedIPs: []string{"10.0.0.0/8"}})
+	tenant := func(c fiber.Ctx) error { return c.Next() }
+	rows := []struct {
+		required any // whether the headers that own needs are; nil if they are not documented
+		tenant   any // the same for the header that only tenant needs, though own reads it too
+		handlers stack
+		security ways
+	}{
+		{false, false, stack{anyOf(key, allOf(password, own))}, ways{{bearer}, {basic, custom}}},
+		{false, false, stack{allOf(key, anyOf(password, own))}, ways{{bearer, basic}, {bearer, custom}}},
+		{true, false, stack{anyOf(allOf(own, key), allOf(password, own))}, ways{{bearer, custom}, {basic, custom}}},
+		{true, false, stack{own, anyOf(key, own)}, ways{{bearer, custom}, {custom}}},
+		{false, false, stack{anyOf(key, own), anyOf(own, key)}, ways{{bearer, custom}, {bearer}, {custom}}},
+		{false, true, stack{tenant, anyOf(key, own)}, ways{{bearer}, {custom}}},
+		// The document cannot tell which requests a handler that does not authenticate lets through.
+		{nil, nil, stack{key, anyOf(password, network, allOf(network, passThrough))}, ways{{bearer, basic}}},
+		{nil, nil, stack{key, anyOf(network, passThrough)}, ways{{bearer}}},
+	}
+	spec := rfSpec(t, func(app *fiber.App) {
+		for i, row := range rows {
+			path := "/" + strconv.Itoa(i)
+			app.Post(path, row.handlers[0], append(slices.Clone(row.handlers[1:]), listUsers)...)
+			app.Group("/covered"+path, row.handlers...).Post("/", listUsers)
+		}
+	}, Config{Middleware: []MiddlewareDoc{{Handler: tenant, Parameters: []RouteParameter{
+		{Name: "X-Tenant", In: ParamInHeader, Required: true}, {Name: "X-Own", In: ParamInHeader},
+	}}, {
+		Handler:         customAuth(),
+		SecuritySchemes: map[string]any{custom: map[string]any{"type": "apiKey", "in": "header", "name": "X-Custom"}},
+		Security:        map[string][]string{custom: {}},
+		Parameters: []RouteParameter{
+			{Name: "X-Tenant", In: ParamInHeader}, {Name: "X-Own", In: ParamInHeader, Required: true},
+		},
+	}}})
+	for i, row := range rows {
+		var security []any
+		for _, schemes := range row.security {
+			security = append(security, rfRequirement(schemes...)...)
+		}
+		for _, path := range []string{"/" + strconv.Itoa(i), "/covered/" + strconv.Itoa(i)} {
+			op := modelOperation(t, spec, path, "post")
+			params := chainParams(t, op)
+			require.Equal(t, security, op["security"], path)
+			require.Contains(t, chainResponses(t, op), "401", path)
+			require.Equal(t, row.required, params["header:X-Csrf-Token"]["required"], path)
+			require.Equal(t, row.required, params["header:X-Own"]["required"], path)
+			require.Equal(t, row.tenant, params["header:X-Tenant"]["required"], path)
+		}
+	}
+}
+
 func Test_OpenAPI_MiddlewareHeadersAndResponses(t *testing.T) {
 	t.Parallel()
 	spec := rfSpec(t, func(app *fiber.App) {
@@ -426,6 +491,15 @@ func Test_handlerMiddleware(t *testing.T) {
 		require.Equal(t, middlewareSet(1<<kind), setOf(handlerMiddleware([]fiber.Handler{handler}, nil)), kind)
 	}
 	require.Empty(t, handlerMiddleware([]fiber.Handler{nil, listUsers, func(c fiber.Ctx) error { return c.Next() }}, nil))
+}
+
+// Each requirement is listed once. Otherwise the duplicates would multiply with every further group on a route.
+func Test_securitySchemes_RepeatedGroups(t *testing.T) {
+	t.Parallel()
+	group := combine.Any(chainKeyAuth(), combine.Any(chainBasicAuth(), chainKeyAuth()))
+	links := handlerMiddleware([]fiber.Handler{group, group, group}, nil)
+	requirements := newSecuritySchemes(&Config{}).requirements(setOf(flat(links)), links)
+	require.Len(t, requirements, 3) // the key, the password, or both
 }
 
 func Test_coversRoute(t *testing.T) {

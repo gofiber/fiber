@@ -165,3 +165,7 @@ func isAdmin(c fiber.Ctx) error {
 ```
 
 Read what the group needs in a handler in front of it, and store it in the `Locals`. A `Next` method of your custom context runs once, when the whole group has let the request through.
+
+## API documentation
+
+The [OpenAPI](./openapi.md#recognized-middleware) middleware documents the authentication in a group, with one security requirement for each way through it.
