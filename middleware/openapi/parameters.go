@@ -205,7 +205,7 @@ func mergeRouteParameters(params []parameter, index map[parameterKey]int, extras
 			AllowEmptyValue: extra.AllowEmptyValue,
 			AllowReserved:   extra.AllowReserved,
 		}
-		switch content := routeMediaTypeContent(extra.Content, reg); {
+		switch content := parameterContent(extra.Content, reg); {
 		case content != nil:
 			param.Content = content
 			param.Example = nil
@@ -237,6 +237,16 @@ func mergeRouteParameters(params []parameter, index map[parameterKey]int, extras
 		params = appendOrReplaceParameter(params, index, &param)
 	}
 	return params
+}
+
+// parameterContent converts the content of a parameter. The server reads it, so its models are described as in a request
+// body, but with the fields tagged for another location, which JSON reads there.
+func parameterContent(content map[string]RouteMediaType, reg *schemaRegistry) map[string]map[string]any {
+	if reg != nil && !reg.request {
+		reg.request, reg.parameter = true, true
+		defer func() { reg.request, reg.parameter = false, false }()
+	}
+	return routeMediaTypeContent(content, reg)
 }
 
 func appendOrReplaceParameter(params []parameter, index map[parameterKey]int, p *parameter) []parameter {
@@ -405,21 +415,22 @@ func taggedForAnotherLocation(field *reflect.StructField, tagKey string) bool {
 // locationOnlyKey is what the answer of hasLocationOnlyFields depends on: a field tagged both for the body and for
 // a parameter is a body field under that body tag, and a parameter-only field under another.
 type locationOnlyKey struct {
-	t   reflect.Type
-	tag string
+	t         reflect.Type
+	tag       string
+	parameter bool // in the content of a parameter, where both are described
 }
 
 // hasLocationOnlyFields reports whether the schema of a struct has a field bound only from the query, the path,
-// the headers or the cookies, or one no decoder can fill (see unfillableEmbed), which makes it describe a request
-// body differently from a response. Fields the schema leaves out (a "-" tag, an unexported field) and types with a
+// the headers or the cookies, one no decoder can fill (see unfillableEmbed), or one JSON reads in another form than it
+// writes (see writeOnlyByteList), which makes it describe a request body differently from a response. Fields the schema leaves out (a "-" tag, an unexported field) and types with a
 // schema of their own do not count. A named struct the schema references counts too: its request component differs,
 // so the reference to it does. The answer is remembered per registry, by type and body tag.
 func (reg *schemaRegistry) hasLocationOnlyFields(t reflect.Type) bool {
-	key := locationOnlyKey{t: t, tag: reg.tagKey()}
+	key := locationOnlyKey{t: t, tag: reg.tagKey(), parameter: reg.parameter}
 	if answer, known := reg.locationOnly[key]; known {
 		return answer
 	}
-	answer := locationOnlyIn(t, key.tag, reg, map[reflect.Type]bool{})
+	answer := !hasCustomSchema(t, reg) && locationOnlyIn(t, key.tag, reg, map[reflect.Type]bool{})
 	if reg.locationOnly == nil {
 		reg.locationOnly = make(map[locationOnlyKey]bool)
 	}
@@ -428,7 +439,7 @@ func (reg *schemaRegistry) hasLocationOnlyFields(t reflect.Type) bool {
 }
 
 func locationOnlyIn(t reflect.Type, tagKey string, reg *schemaRegistry, seen map[reflect.Type]bool) bool {
-	if t.Kind() != reflect.Struct || seen[t] || t == timeType || hasCustomSchema(t, reg) {
+	if t.Kind() != reflect.Struct || seen[t] || t == timeType {
 		return false
 	}
 	seen[t] = true
@@ -441,7 +452,7 @@ func locationOnlyIn(t reflect.Type, tagKey string, reg *schemaRegistry, seen map
 		if !field.IsExported() && (!field.Anonymous || elem.Kind() != reflect.Struct) {
 			continue
 		}
-		if !taggedForBody(&field, tagKey) && taggedForAnotherLocation(&field, tagKey) {
+		if !reg.parameter && !taggedForBody(&field, tagKey) && taggedForAnotherLocation(&field, tagKey) {
 			return true
 		}
 		// The schemas of forms and MessagePack leave these fields out of a response too.
@@ -449,10 +460,40 @@ func locationOnlyIn(t reflect.Type, tagKey string, reg *schemaRegistry, seen map
 			anyField(elem, map[reflect.Type]bool{}, embedsStruct, func(inner *reflect.StructField) bool { return !parseJSONTag(inner, tagKey).skip }) {
 			return true
 		}
+		if tagKey == tagJSON && holdsWriteOnlyByteList(field.Type, reg) {
+			return true
+		}
 		// An embedded or unnamed struct is written into this schema; a named one becomes its own component,
 		// whose request variant this schema then references instead.
-		if locationOnlyIn(elem, tagKey, reg, seen) {
+		if (promotesFields(&field, tagKey) || !hasCustomSchema(elem, reg)) && locationOnlyIn(elem, tagKey, reg, seen) {
 			return true
+		}
+	}
+	return false
+}
+
+// promotesFields reports whether field embeds a struct whose fields are written into the schema of the outer one, even
+// if the embedded struct has a schema of its own.
+func promotesFields(field *reflect.StructField, tagKey string) bool {
+	tag := parseJSONTag(field, tagKey)
+	return embedsStruct(field) && derefType(field.Type) != timeType && tag.name == "" && !tag.skip
+}
+
+// holdsWriteOnlyByteList reports whether t is, points to or lists a writeOnlyByteList. A type on the way there whose
+// schema does not follow its Go kind hides what it holds.
+func holdsWriteOnlyByteList(t reflect.Type, reg *schemaRegistry) bool {
+	for range maxPointerDepth {
+		if t.Kind() != reflect.Pointer && (hasCustomSchema(t, reg) || marshalsItself(t)) {
+			return false
+		}
+		switch t.Kind() {
+		case reflect.Pointer, reflect.Slice, reflect.Array, reflect.Map:
+			if writeOnlyByteList(t) {
+				return true
+			}
+			t = t.Elem()
+		default:
+			return false
 		}
 	}
 	return false
