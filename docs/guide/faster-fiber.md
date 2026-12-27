@@ -156,8 +156,8 @@ func main() {
   replaced or reset it, since a handler may still use what `c.Body()` returned.
   A large upload that is still the request's body can be freed before that, for
   example ahead of a long [SSE stream](../middleware/sse.md), with
-  `c.Request().ReleaseBody(0)`, or with `c.Request().ResetBody()` if it is a
-  multipart form.
+  `c.Request().ReleaseBody(0)` followed by `c.Request().ResetBody()`, which frees
+  a parsed multipart form.
 - The goroutine per connection stays. To bound how long a keep-alive connection
   waits for its next request, set [`IdleTimeout`](../api/fiber.md#idletimeout).
   A new connection waits for its first request under
