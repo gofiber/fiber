@@ -497,7 +497,7 @@ func appendParameter(params []RouteParameter, field *reflect.StructField, in Par
 		return params
 	}
 	applyBinderDefault(field, tagKey, schema)
-	applyOpenAPITag(field, schema)
+	applyOpenAPITag(field, schema, reg)
 	applyValidateTag(field, schema)
 	param := RouteParameter{
 		Name:      name,

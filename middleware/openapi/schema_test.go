@@ -773,6 +773,60 @@ func Test_OpenAPI_ExampleKeepsTheDigitsOfANumber(t *testing.T) {
 	require.Contains(t, string(spec), `"example":[9007199254740993]`)
 }
 
+type jsonValueCents struct{ amount *int }
+
+// OpenAPISchema fails for the zero value, so it must not be called for a type Config.TypeSchemas gives a schema.
+func (c jsonValueCents) OpenAPISchema() map[string]any {
+	return map[string]any{"type": "integer", "minimum": *c.amount}
+}
+
+type jsonValueNode struct {
+	Next *jsonValueNode `json:"next" openapi:"example:{\"next\":null}"`
+}
+
+func Test_OpenAPI_ExampleAndDefaultFollowTheReference(t *testing.T) {
+	t.Parallel()
+	type price struct {
+		Price jsonValueCents `json:"price" openapi:"example:12,default:{\"x\":0}"`
+	}
+	object := map[string]any{"x": float64(0)}
+	ref := map[string]any{"$ref": "#/components/schemas/Price"}
+	for _, tc := range []struct {
+		schema      any
+		example     any
+		defaultWant any
+		components  map[string]any
+		name        string
+	}{
+		{name: "type with a schema of its own", schema: customLocation{}, example: "12", defaultWant: `{"x":0}`},
+		{name: "struct", schema: jsonValuePoint{}, example: "12", defaultWant: object},
+		{name: "inline", schema: map[string]any{"type": "string"}, example: "12", defaultWant: `{"x":0}`},
+		{name: "string component", schema: ref, components: map[string]any{"Price": map[string]any{"type": "string"}}, example: "12", defaultWant: `{"x":0}`},
+		{name: "integer component", schema: ref, components: map[string]any{"Price": map[string]any{"type": "integer"}}, example: float64(12), defaultWant: `{"x":0}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := Config{
+				TypeSchemas: map[reflect.Type]any{reflect.TypeFor[jsonValueCents](): tc.schema},
+				Components:  map[string]any{"schemas": tc.components},
+			}
+			app := fiber.New()
+			Doc(app.Post("/a", listUsers)).Accepts(price{})
+			prop := requireProp(t, requireProps(t, requireMap(t, modelSchemas(t, modelSpec(t, app, cfg))["price"])), "price")
+			require.Equal(t, tc.example, prop["example"])
+			require.Equal(t, tc.defaultWant, prop["default"])
+		})
+	}
+}
+
+func Test_OpenAPI_ExampleOfARecursiveStruct(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	Doc(app.Post("/a", listUsers)).Accepts(jsonValueNode{})
+	props := requireProps(t, requireMap(t, modelSchemas(t, modelSpec(t, app))["jsonValueNode"]))
+	require.Equal(t, map[string]any{"next": nil}, requireProp(t, props, "next")["example"])
+}
+
 func Test_OpenAPI_NullableTagIsSpelledPerVersion(t *testing.T) {
 	t.Parallel()
 	qty := func(version string) map[string]any {
