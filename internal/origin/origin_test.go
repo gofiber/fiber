@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/gofiber/utils/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -479,11 +480,15 @@ func Test_Normalize_MatchesURLParse(t *testing.T) {
 		"http://[0:0:0:0:0:0:0:1]:8080",
 		"https://münchen.example:8443/",
 		"https://example.com\n",
+		"https://api.example.com",
+		"http://api.example.com:8080",
+		"app://api.example.com",
+		"https://a!b.example.com",
 	}
 
 	// Probe every single byte value in scheme, host, port, and trailing positions.
 	for b := range 256 {
-		ch := string(byte(b))
+		ch := string([]byte{byte(b)})
 		cases = append(cases,
 			ch+"ttp://example.com",
 			"h"+ch+"tp://example.com",
@@ -515,41 +520,56 @@ func Test_Normalize_MatchesURLParse(t *testing.T) {
 		cases = append(cases, raw)
 	}
 
-	subs := []Subdomain{
+	subs := parityTestSubdomains()
+
+	matchAnyHits := 0
+	for _, raw := range cases {
+		matchAnyHits += assertOriginParity(t, raw, subs)
+	}
+	require.Positive(t, matchAnyHits, "differential cases must exercise positive MatchAny hits")
+}
+
+func parityTestSubdomains() []Subdomain {
+	return []Subdomain{
 		{Prefix: "https://", Suffix: "example.com"},
 		{Prefix: "http://", Suffix: "example.com:8080"},
 		{Prefix: "app://", Suffix: "example.com"},
 	}
+}
 
+func assertOriginParity(t *testing.T, raw string, subs []Subdomain) int {
+	t.Helper()
+	hits := 0
 	for _, policy := range []SchemePolicy{AnyScheme, WebSchemesOnly} {
-		for _, raw := range cases {
-			want, wantOK := refNormalize(raw, policy)
-			got, gotOK := Normalize(raw, policy)
-			require.Equal(t, wantOK, gotOK, "Normalize(%q, %d) ok", raw, policy)
-			require.Equal(t, want, got, "Normalize(%q, %d) value", raw, policy)
+		want, wantOK := refNormalize(raw, policy)
+		got, gotOK := Normalize(raw, policy)
+		require.Equal(t, wantOK, gotOK, "Normalize(%q, %d) ok", raw, policy)
+		require.Equal(t, want, got, "Normalize(%q, %d) value", raw, policy)
 
-			wantMatch := false
-			if wantOK && want == raw {
-				for _, sub := range subs {
-					if sub.MatchNormalized(raw) {
-						wantMatch = true
-						break
-					}
+		wantMatch := false
+		if wantOK && want == raw {
+			for _, sub := range subs {
+				if sub.MatchNormalized(raw) {
+					wantMatch = true
+					break
 				}
 			}
-			require.Equal(t, wantMatch, MatchAny(subs, raw, policy), "MatchAny(%q, %d)", raw, policy)
+		}
+		gotMatch := MatchAny(subs, raw, policy)
+		require.Equal(t, wantMatch, gotMatch, "MatchAny(%q, %d)", raw, policy)
+		if wantMatch {
+			hits++
 		}
 	}
 
-	for _, raw := range cases {
-		u, err := url.Parse(raw)
-		scheme, host, ok := SplitSchemeHost(raw)
-		require.Equal(t, err == nil, ok, "SplitSchemeHost(%q) ok", raw)
-		if err == nil {
-			require.Equal(t, u.Scheme, scheme, "SplitSchemeHost(%q) scheme", raw)
-			require.Equal(t, u.Host, host, "SplitSchemeHost(%q) host", raw)
-		}
+	u, err := url.Parse(raw)
+	scheme, host, ok := SplitSchemeHost(raw)
+	require.Equal(t, err == nil, ok, "SplitSchemeHost(%q) ok", raw)
+	if err == nil {
+		require.True(t, utils.EqualFold(u.Scheme, scheme), "SplitSchemeHost(%q) scheme: want %q, got %q", raw, u.Scheme, scheme)
+		require.Equal(t, u.Host, host, "SplitSchemeHost(%q) host", raw)
 	}
+	return hits
 }
 
 func FuzzNormalizeAndSplitSchemeHost(f *testing.F) {
@@ -559,23 +579,13 @@ func FuzzNormalizeAndSplitSchemeHost(f *testing.F) {
 		"http://[::1]:8080/", "http://[0:0:0:0:0:0:0:1]", "https://münchen.example",
 		"http://user@example.com", "http://example.com/path", "http://example.com?",
 		"http://example.com:abc", "http://:8080", "http://example.com:",
+		"https://api.example.com", "https://a!b.example.com",
 	} {
 		f.Add(seed)
 	}
+	subs := parityTestSubdomains()
 	f.Fuzz(func(t *testing.T, raw string) {
-		for _, policy := range []SchemePolicy{AnyScheme, WebSchemesOnly} {
-			want, wantOK := refNormalize(raw, policy)
-			got, gotOK := Normalize(raw, policy)
-			require.Equal(t, wantOK, gotOK, "Normalize(%q, %d) ok", raw, policy)
-			require.Equal(t, want, got, "Normalize(%q, %d) value", raw, policy)
-		}
-		u, err := url.Parse(raw)
-		scheme, host, ok := SplitSchemeHost(raw)
-		require.Equal(t, err == nil, ok, "SplitSchemeHost(%q) ok", raw)
-		if err == nil {
-			require.Equal(t, u.Scheme, scheme, "SplitSchemeHost(%q) scheme", raw)
-			require.Equal(t, u.Host, host, "SplitSchemeHost(%q) host", raw)
-		}
+		assertOriginParity(t, raw, subs)
 	})
 }
 
@@ -617,14 +627,15 @@ func Test_MatchAny_Allocations(t *testing.T) {
 	require.True(t, ok)
 
 	for _, tc := range []struct {
-		name   string
-		origin string
-		want   bool
+		name      string
+		origin    string
+		maxAllocs float64
+		want      bool
 	}{
-		{name: "wildcard hit", origin: "https://api.example.org", want: true},
-		{name: "wildcard miss", origin: "https://api.example.net", want: false},
-		{name: "malformed miss", origin: "https://user@api.example.net", want: false},
-		{name: "uppercase rejected", origin: "https://API.example.org", want: false},
+		{name: "wildcard hit", origin: "https://api.example.org", want: true, maxAllocs: 0},
+		{name: "wildcard miss", origin: "https://api.example.net", want: false, maxAllocs: 0},
+		{name: "subdomain suffix miss", origin: "https://user@api.example.net", want: false, maxAllocs: 0},
+		{name: "uppercase rejected", origin: "https://API.example.org", want: false, maxAllocs: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var got bool
@@ -632,7 +643,7 @@ func Test_MatchAny_Allocations(t *testing.T) {
 				got = list.Contains(tc.origin)
 			})
 			require.Equal(t, tc.want, got)
-			require.Zero(t, allocs)
+			require.LessOrEqual(t, allocs, tc.maxAllocs)
 		})
 	}
 }

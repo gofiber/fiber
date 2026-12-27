@@ -10,13 +10,13 @@ import (
 )
 
 // originCtx returns the Ctx of a request sent to host over scheme, as a proxy the app trusts reports it.
-func originCtx(t *testing.T, scheme, host string) Ctx {
-	t.Helper()
+func originCtx(tb testing.TB, scheme, host string) Ctx {
+	tb.Helper()
 	app := New(Config{TrustProxy: true, TrustProxyConfig: TrustProxyConfig{Loopback: true, Proxies: []string{"0.0.0.0"}}})
 	fctx := &fasthttp.RequestCtx{}
 	fctx.Request.Header.SetHost(host)
 	fctx.Request.Header.Set(HeaderXForwardedProto, scheme)
-	return apptest.CtxFor(t, app, fctx)
+	return apptest.CtxFor(tb, app, fctx)
 }
 
 func Test_IsSameOrigin(t *testing.T) {
@@ -146,12 +146,7 @@ func Test_NewOriginList_Invalid(t *testing.T) {
 
 // AllocsPerRun panics under t.Parallel, so this test stays sequential.
 func Test_IsSameOrigin_Allocations(t *testing.T) {
-	app := New(Config{TrustProxy: true, TrustProxyConfig: TrustProxyConfig{Loopback: true, Proxies: []string{"0.0.0.0"}}})
-	fctx := &fasthttp.RequestCtx{}
-	fctx.Request.Header.SetHost("api.example.com")
-	fctx.Request.Header.Set(HeaderXForwardedProto, "https")
-	c := app.AcquireCtx(fctx)
-	defer app.ReleaseCtx(c)
+	c := originCtx(t, "https", "api.example.com")
 
 	for _, tc := range []struct {
 		name   string
@@ -175,12 +170,7 @@ func Test_IsSameOrigin_Allocations(t *testing.T) {
 }
 
 func Benchmark_IsSameOrigin(b *testing.B) {
-	app := New(Config{TrustProxy: true, TrustProxyConfig: TrustProxyConfig{Loopback: true, Proxies: []string{"0.0.0.0"}}})
-	fctx := &fasthttp.RequestCtx{}
-	fctx.Request.Header.SetHost("api.example.com")
-	fctx.Request.Header.Set(HeaderXForwardedProto, "https")
-	c := app.AcquireCtx(fctx)
-	defer app.ReleaseCtx(c)
+	c := originCtx(b, "https", "api.example.com")
 
 	for _, tc := range []struct {
 		name   string

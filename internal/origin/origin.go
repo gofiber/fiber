@@ -51,45 +51,30 @@ const (
 
 const (
 	charInvalid uint8 = iota
-	charLower
+	charCanonical
 	charUpper
 )
 
-var (
-	schemeCharClass = func() [256]uint8 {
-		var t [256]uint8
-		for c := 'a'; c <= 'z'; c++ {
-			t[c] = charLower
-		}
-		for c := 'A'; c <= 'Z'; c++ {
-			t[c] = charUpper
-		}
-		for c := '0'; c <= '9'; c++ {
-			t[c] = charLower
-		}
-		t['+'] = charLower
-		t['-'] = charLower
-		t['.'] = charLower
-		return t
-	}()
+func makeCharClass(extra string) [256]uint8 {
+	var t [256]uint8
+	for c := 'a'; c <= 'z'; c++ {
+		t[c] = charCanonical
+	}
+	for c := 'A'; c <= 'Z'; c++ {
+		t[c] = charUpper
+	}
+	for c := '0'; c <= '9'; c++ {
+		t[c] = charCanonical
+	}
+	for i := 0; i < len(extra); i++ {
+		t[extra[i]] = charCanonical
+	}
+	return t
+}
 
-	hostCharClass = func() [256]uint8 {
-		var t [256]uint8
-		for c := 'a'; c <= 'z'; c++ {
-			t[c] = charLower
-		}
-		for c := 'A'; c <= 'Z'; c++ {
-			t[c] = charUpper
-		}
-		for c := '0'; c <= '9'; c++ {
-			t[c] = charLower
-		}
-		t['-'] = charLower
-		t['.'] = charLower
-		t['_'] = charLower
-		t['~'] = charLower
-		return t
-	}()
+var (
+	schemeCharClass = makeCharClass("+-.")
+	hostCharClass   = makeCharClass("-._~")
 )
 
 // cleanOrigin holds the parsed parts of a plain ASCII origin of the form
@@ -139,7 +124,7 @@ func parseCleanOrigin(raw string) cleanOrigin {
 		for i := 1; i < len(raw); i++ {
 			c := raw[i]
 			switch schemeCharClass[c] {
-			case charLower:
+			case charCanonical:
 			case charUpper:
 				schemeUpper = true
 			default:
@@ -171,7 +156,7 @@ func parseCleanOrigin(raw string) cleanOrigin {
 	var hostUpper bool
 	for i := hostStart; i < end; i++ {
 		c := raw[i]
-		if cl := hostCharClass[c]; cl == charLower {
+		if cl := hostCharClass[c]; cl == charCanonical {
 			continue
 		} else if cl == charUpper {
 			hostUpper = true
@@ -202,26 +187,13 @@ func isWebScheme(scheme string) bool {
 	return utils.EqualFold(scheme, schemeHTTP) || utils.EqualFold(scheme, schemeHTTPS)
 }
 
-func lowerScheme(scheme string) string {
-	switch {
-	case utils.EqualFold(scheme, schemeHTTPS):
-		return schemeHTTPS
-	case utils.EqualFold(scheme, schemeHTTP):
-		return schemeHTTP
-	default:
-		return utilsstrings.ToLower(scheme)
-	}
-}
-
-// SplitSchemeHost parses raw like url.Parse and returns its lowercased scheme
-// and raw host, avoiding url.Parse allocations for clean ASCII origins.
+// SplitSchemeHost parses raw like url.Parse and returns its scheme and raw
+// host, avoiding url.Parse allocations for clean ASCII origins. Callers
+// compare schemes case-insensitively because the ASCII fast path returns the
+// scheme slice as written.
 func SplitSchemeHost(raw string) (scheme, host string, ok bool) { //nolint:nonamedreturns // names distinguish scheme from host
 	if co := parseCleanOrigin(raw); co.ok {
-		s := co.scheme
-		if co.schemeUpper {
-			s = lowerScheme(s)
-		}
-		return s, co.host, true
+		return co.scheme, co.host, true
 	}
 
 	u, err := url.Parse(raw)
@@ -446,6 +418,8 @@ func MatchAny(subs []Subdomain, raw string, policy SchemePolicy) bool {
 		return false
 	}
 
+	// MatchNormalized expects a normalized origin; Normalize below rejects any
+	// raw value (such as uppercase letters or a trailing slash) that changes form.
 	matched := false
 	for _, sub := range subs {
 		if sub.MatchNormalized(raw) {
@@ -457,13 +431,6 @@ func MatchAny(subs []Subdomain, raw string, policy SchemePolicy) bool {
 		return false
 	}
 
-	if co := parseCleanOrigin(raw); co.ok {
-		if co.end != len(raw) || co.schemeUpper || co.hostUpper {
-			return false
-		}
-		return policy != WebSchemesOnly || isWebScheme(co.scheme)
-	}
-
-	normalized, ok := normalizeSlow(raw, policy)
+	normalized, ok := Normalize(raw, policy)
 	return ok && normalized == raw
 }
