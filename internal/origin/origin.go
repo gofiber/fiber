@@ -237,23 +237,27 @@ func (s Subdomain) MatchNormalized(o string) bool {
 
 // MatchAny reports whether raw sits under any of the wildcards.
 //
-// raw must already be in normalized form: it is normalized again and rejected
-// if that changes it, so a request carrying "https://EXAMPLE.com" or a trailing
-// slash cannot match a pattern that the same value in canonical form would not.
+// raw must already be in normalized form: wildcards are checked first so
+// origins that match none skip parsing, and any matching candidate is still
+// validated through [Normalize] and rejected if normalization changes it, so a
+// request carrying "https://EXAMPLE.com" or a trailing slash cannot match a
+// pattern that the same value in canonical form would not.
 func MatchAny(subs []Subdomain, raw string, policy SchemePolicy) bool {
 	if len(subs) == 0 {
 		return false
 	}
 
-	normalized, ok := Normalize(raw, policy)
-	if !ok || normalized != raw {
+	matched := false
+	for _, sub := range subs {
+		if sub.MatchNormalized(raw) {
+			matched = true
+			break
+		}
+	}
+	if !matched {
 		return false
 	}
 
-	for _, sub := range subs {
-		if sub.MatchNormalized(raw) {
-			return true
-		}
-	}
-	return false
+	normalized, ok := Normalize(raw, policy)
+	return ok && normalized == raw
 }
