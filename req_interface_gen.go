@@ -257,8 +257,8 @@ type Req interface {
 	// IPs returns a string slice of IP addresses specified in the X-Forwarded-For request header.
 	// When IP validation is enabled, only valid IPs are returned.
 	IPs() []string
-	// Is returns the matching content type,
-	// if the incoming request's Content-Type HTTP header field matches the MIME type specified by the type parameter
+	// Is reports whether the media type of the incoming request's Content-Type HTTP header field is the one of the
+	// file extension ("json", ".json") or the media type ("application/json") given, ignoring parameters and case.
 	Is(extension string) bool
 	// HasBody returns true if the request declares a body via Content-Length, Transfer-Encoding, or already buffered payload data.
 	HasBody() bool

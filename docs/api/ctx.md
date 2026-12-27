@@ -1966,7 +1966,7 @@ Improper use of the X-Forwarded-For header can be a security risk. For details, 
 
 ### Is
 
-Returns the matching content type, if the incoming request's [Content-Type](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Content-Type) HTTP header field matches the [MIME type](https://developer.mozilla.org/en-US/docs/Web/HTTP/Basics_of_HTTP/MIME_types) specified by the type parameter.
+Returns `true` if the incoming request's [Content-Type](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Content-Type) HTTP header field matches the [MIME type](https://developer.mozilla.org/en-US/docs/Web/HTTP/Basics_of_HTTP/MIME_types) specified by the type parameter: a file extension, with or without its dot, or the MIME type itself.
 
 :::info
 Only the media type of the `Content-Type` header is compared, ignoring its parameters and its case, whether or not the request has a body. A request without a `Content-Type` returns **false**.
@@ -1984,6 +1984,9 @@ app.Get("/", func(c fiber.Ctx) error {
   c.Is("html")  // true
   c.Is(".html") // true
   c.Is("json")  // false
+
+  c.Is("text/html")        // true
+  c.Is("application/json") // false
 
   // ...
 })

@@ -1033,15 +1033,23 @@ func (r *DefaultReq) IPs() []string {
 	return r.extractIPsFromHeader(HeaderXForwardedFor)
 }
 
-// Is returns the matching content type,
-// if the incoming request's Content-Type HTTP header field matches the MIME type specified by the type parameter
+// Is reports whether the media type of the incoming request's Content-Type HTTP header field is the one of the
+// file extension ("json", ".json") or the media type ("application/json") given, ignoring parameters and case.
 func (r *DefaultReq) Is(extension string) bool {
+	ct := mediatype.StripParams(r.c.fasthttp.Request.Header.ContentType())
+
+	// A media type is compared as it is: GetMIME reads it as an unknown file extension, which is
+	// application/octet-stream.
+	if strings.IndexByte(extension, '/') >= 0 {
+		want := mediatype.StripParams(utils.UnsafeBytes(extension))
+		return len(ct) > 0 && utils.EqualFold(utils.UnsafeString(ct), utils.UnsafeString(want))
+	}
+
 	extensionHeader := utils.GetMIME(extension)
 	if extensionHeader == "" {
 		return false
 	}
 
-	ct := mediatype.StripParams(r.c.fasthttp.Request.Header.ContentType())
 	return utils.EqualFold(utils.UnsafeString(ct), extensionHeader)
 }
 

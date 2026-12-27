@@ -4238,6 +4238,9 @@ func Test_Ctx_Is(t *testing.T) {
 		{name: "plain text", contentType: MIMETextPlain, is: []string{"txt", ".txt"}, isNot: []string{"html"}},
 		{name: "case-insensitive and trimmed", contentType: "APPLICATION/JSON; charset=utf-8", is: []string{"json", ".json"}},
 		{name: "mismatched subtype should not match", contentType: "application/json+xml", isNot: []string{"json", ".json"}},
+		{name: "media type", contentType: MIMEApplicationJSONCharsetUTF8, is: []string{MIMEApplicationJSON, "APPLICATION/JSON", "application/json; charset=utf-8", " application/json "}, isNot: []string{MIMETextHTML, MIMEApplicationXML, "application/", "/json", "/"}},
+		{name: "media type that is not the request's", contentType: MIMEOctetStream, is: []string{MIMEOctetStream, "bin"}, isNot: []string{MIMEApplicationJSON, MIMETextHTML, "image/png"}},
+		{name: "media type without a content type", contentType: "", isNot: []string{MIMEApplicationJSON, MIMEOctetStream, "/"}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
