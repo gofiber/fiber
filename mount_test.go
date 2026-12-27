@@ -1168,6 +1168,7 @@ func Test_App_Mount_SharedPath_AfterNext(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		middleware Handler // of the top-level app, if any: a answers, and an app without settings is mounted last
+		inner      Handler // one more handler of the route of middleware, if any
 		name       string
 		target     string
 		handler    string // the app whose ErrorHandler answers, if any
@@ -1175,6 +1176,13 @@ func Test_App_Mount_SharedPath_AfterNext(t *testing.T) {
 	}{
 		{name: "renders", target: "/api/a/ok", views: "root", middleware: func(c Ctx) error { return errors.Join(c.Next(), page(c)) }},
 		{name: "fails", target: "/api/a/ok", handler: "root", views: "root", middleware: func(c Ctx) error { return errors.Join(c.Next(), ErrConflict) }},
+		{name: "fails after a route that abandoned the context", target: "/api/a/abandon", handler: "root", views: "root", middleware: func(c Ctx) error { return errors.Join(c.Next(), ErrConflict) }},
+		{name: "renders after a route that abandoned the context", target: "/api/a/abandon", views: "root", middleware: func(c Ctx) error { return errors.Join(c.Next(), page(c)) }},
+		{
+			name: "fails after the next handler of its route had an error handled", target: "/api/a/fail", handler: "root", views: "root",
+			middleware: func(c Ctx) error { return errors.Join(c.Next(), ErrConflict) },
+			inner:      func(c Ctx) error { return c.App().ErrorHandler(c, c.Next()) },
+		},
 		{name: "is a route that restarts the routing", target: "/restart", views: "root"},
 		{name: "is a route that restarts the routing to a 404", target: "/api/a/restart", handler: "root", views: "root"},
 		{name: "is a handler of the route itself", target: "/api/a/two", views: "a"},
@@ -1236,6 +1244,10 @@ func Test_App_Mount_SharedPath_AfterNext(t *testing.T) {
 				a.Get("/a/ok", testEmptyHandler)
 				a.Get("/a/two", func(c Ctx) error { return errors.Join(c.Next(), page(c)) }, testEmptyHandler)
 				a.Get("/a/panic", func(Ctx) error { panic("boom") })
+				a.Get("/a/abandon", func(c Ctx) error {
+					c.Abandon()
+					return nil
+				})
 				a.Get("/a/restart", func(c Ctx) error {
 					c.Path("/api/none")
 					return c.RestartRouting()
@@ -1245,6 +1257,9 @@ func Test_App_Mount_SharedPath_AfterNext(t *testing.T) {
 				a.Get("/a/again/view", page)
 				if tc.middleware != nil {
 					app.Use(tc.middleware)
+				}
+				if tc.inner != nil {
+					app.Use(tc.inner)
 				}
 				app.Get("/restart", func(c Ctx) error {
 					c.Path("/api/a/ok")

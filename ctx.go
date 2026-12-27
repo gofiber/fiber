@@ -373,10 +373,11 @@ func (c *DefaultCtx) Next() error {
 
 	// Did we execute all route handlers?
 	if c.indexHandler < len(c.route.Handlers) {
-		if c.handlerCtx != nil {
-			return c.route.Handlers[c.indexHandler](c.handlerCtx)
+		err := c.route.Handlers[c.indexHandler](c.ctxForHandlers())
+		if err == nil && c.isNextDone {
+			c.nextOK()
 		}
-		return c.route.Handlers[c.indexHandler](c)
+		return err
 	}
 
 	c.isNextDone, c.isNextOK = false, false // a middleware can call Next again
@@ -1247,7 +1248,7 @@ func (c *DefaultCtx) nextOK() {
 
 // runningRoute returns the route whose handler runs, or nil when that is not known or the router found no route.
 func (c *DefaultCtx) runningRoute() *Route {
-	if c.isNextDone || c.route == nil || c.indexHandler >= len(c.route.Handlers) {
+	if c.isAbandoned.Load() || c.isNextDone || c.route == nil || c.indexHandler >= len(c.route.Handlers) {
 		return nil
 	}
 	return c.route
@@ -1256,7 +1257,9 @@ func (c *DefaultCtx) runningRoute() *Route {
 // failedRoute returns the route an error came from, or nil as runningRoute does, and has its ErrorHandler run as a
 // handler of that route.
 func (c *DefaultCtx) failedRoute() *Route {
-	c.isNextDone = c.isNextOK
+	if !c.isAbandoned.Load() {
+		c.isNextDone = c.isNextOK
+	}
 	return c.runningRoute()
 }
 
