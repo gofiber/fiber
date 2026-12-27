@@ -301,16 +301,31 @@ func compressWith(c fiber.Ctx, compressor fasthttp.RequestHandler, encoding stri
 	}
 }
 
-// minEncoded is the length of the shortest body fasthttp's compressors encode.
-const minEncoded = 200
+// encodedTypes are the beginnings of the content types fasthttp encodes, see its isCompressibleContentType.
+var encodedTypes = [...]string{"text/", "application/", "image/svg", "image/x-icon", "font/", "multipart/"}
+
+// encodesBuffer reports whether fasthttp's compressors encode the body of resp and pool its buffer. They leave the buffer
+// alone if the body is a stream, is shorter than 200 bytes or is of another type.
+func encodesBuffer(resp *fasthttp.Response) bool {
+	if resp.IsBodyStream() || len(resp.Body()) < 200 {
+		return false
+	}
+	contentType := utils.UnsafeString(resp.Header.ContentType())
+	for _, prefix := range encodedTypes {
+		if len(contentType) >= len(prefix) && utils.EqualFold(contentType[:len(prefix)], prefix) {
+			return true
+		}
+	}
+	return false
+}
 
 // compressBody runs compressor, which is fasthttp's. That one puts the buffer of a body it encodes into a pool at once,
 // while a handler may still hold what c.Response().Body() returned from it. So the body moves to another buffer first,
 // and the one it was in is reused once the request has ended.
 func compressBody(ctx *fasthttp.RequestCtx, compressor fasthttp.RequestHandler) {
 	var old *spare
-	if resp := &ctx.Response; !resp.IsBodyStream() && len(resp.Body()) >= minEncoded {
-		old = moveBody(resp)
+	if encodesBuffer(&ctx.Response) {
+		old = moveBody(&ctx.Response)
 	}
 	compressor(ctx)
 	if old != nil {

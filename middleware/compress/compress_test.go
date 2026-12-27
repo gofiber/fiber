@@ -974,7 +974,7 @@ func Test_Compress_ShouldSkip_DoesNotMaterialize_BodyStream(t *testing.T) {
 //
 // conventions:ignore parallel: reads runtime.MemStats, and other tests use the pool as well
 func Test_Compress_AddsNoEmptyBuffersToThePool(t *testing.T) {
-	body, size := strings.Repeat("a", 5000), 0
+	body, size := strings.Repeat("a", 4000), 0
 	handler := compressTestApp(func(c fiber.Ctx) error { return c.SendString(body[:size]) }).Handler()
 	fctx := benchRequest("br")
 	fctx.Init2(nil, nil, false) // as a server without ReduceMemoryUsage
@@ -993,7 +993,8 @@ func Test_Compress_AddsNoEmptyBuffersToThePool(t *testing.T) {
 		}
 	}
 
-	giveBack(len(body), 42_001) // the pool counts anew after that
+	giveBack(2000, 42_001)
+	giveBack(len(body), 42_001) // the pool counts from zero after a second size, whatever it had counted before
 	giveBack(0, 41_000)
 	for range 1001 {
 		send(199, "")
@@ -1003,12 +1004,34 @@ func Test_Compress_AddsNoEmptyBuffersToThePool(t *testing.T) {
 	for range 50 { // under the race detector a pool drops some of the buffers it is given
 		var before, after runtime.MemStats
 		runtime.ReadMemStats(&before)
-		send(len(body), "br")
+		send(2000, "br")
 		runtime.ReadMemStats(&after)
 		fewest = min(fewest, after.TotalAlloc-before.TotalAlloc)
 	}
 	giveBack(len(body), 42_001)
-	require.Less(t, fewest, uint64(len(body)))
+	require.Less(t, fewest, uint64(2000))
+}
+
+// The bodies that move to another buffer are those fasthttp encodes: the others would be copied for nothing, and one of
+// those left where it is would have its buffer reused at once.
+func Test_Compress_MovesWhatIsEncoded(t *testing.T) {
+	t.Parallel()
+	for _, contentType := range []string{
+		"", "text/plain", "TEXT/html", "application/json", "application/octet-stream", "font/woff2", "multipart/mixed",
+		"image/svg+xml", "image/x-icon", "image/vnd.microsoft.icon", "image/png", "image/jpeg", "image/bmp", "image/avif",
+		"audio/mpeg", "audio/wav", "video/mp4", "model/gltf+json", "message/rfc822", "chemical/x-pdb", "x-world/x-vrml",
+	} {
+		t.Run(contentType, func(t *testing.T) {
+			t.Parallel()
+			fctx := benchRequest("gzip")
+			compressTestApp(func(c fiber.Ctx) error {
+				c.Response().Header.SetContentType(contentType)
+				c.Response().SetBody(filedata)
+				return nil
+			}).Handler()(fctx)
+			require.Equal(t, len(fctx.Response.Header.ContentEncoding()) > 0, fctx.UserValue(spareKey{}) != nil)
+		})
+	}
 }
 
 func Test_Compress_Streaming_With_Compression(t *testing.T) {
