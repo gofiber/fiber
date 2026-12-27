@@ -835,11 +835,11 @@ func (r *DefaultRes) Get(key string, defaultValue ...string) string {
 func (r *DefaultRes) GetHeaders() map[string][]string {
 	app := r.c.app
 	respHeader := &r.c.fasthttp.Response.Header
+	n := respHeader.Len()
 	// Pre-allocate map with known header count to avoid reallocations
-	headers := make(map[string][]string, respHeader.Len())
+	headers, slots := make(map[string][]string, n), app.headerSlots(n)
 	for k, v := range respHeader.All() {
-		key := app.toString(k)
-		headers[key] = append(headers[key], app.toString(v))
+		appendSharedHeader(headers, slots, app.headerString(k), app.headerString(v))
 	}
 	return headers
 }
@@ -1615,11 +1615,10 @@ func (r *DefaultRes) SendFile(file string, config ...SendFile) error {
 
 	// fasthttp wipes the response for a 304, and with it what was set before the call, which has to say what the
 	// 200 would: without a guard's "private, no-store" there, MaxAge below would write "max-age" in its place. The
-	// header is kept for filestream.NotModified to put back. A 304 needs an If-Modified-Since: the file server, which
-	// sends no ETag, judges the date, and precondition.Wrap judges in its place an If-None-Match beside it against
-	// the ETag set ahead.
+	// header is kept for filestream.NotModified to put back. A 304 needs an If-Modified-Since, which the file server
+	// judges, or an If-None-Match, which precondition.Wrap judges against the ETag set ahead.
 	var ahead *fasthttp.Response
-	if len(request.Header.Peek(HeaderIfModifiedSince)) > 0 {
+	if precondition.Revalidates(&request.Header, !app.config.DisableHeaderNormalizing) {
 		ahead = fasthttp.AcquireResponse()
 		response.Header.CopyTo(&ahead.Header)
 	}
