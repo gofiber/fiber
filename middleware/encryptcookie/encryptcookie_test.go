@@ -909,6 +909,38 @@ func Test_Middleware_LeavesTimedOutResponse(t *testing.T) {
 	}
 }
 
+// A fasthttp.TimeoutHandler that gives up after the timeout in front has answered returns no error, and its handler
+// still runs.
+func Test_Middleware_LeavesFastHTTPTimedOutResponse(t *testing.T) {
+	t.Parallel()
+	release, returned, found := make(chan struct{}), make(chan struct{}), make(chan string, 1)
+	finish := sync.OnceFunc(func() { close(release) })
+	defer finish()
+	app := fiber.New()
+	app.Use(timeout.New(func(c fiber.Ctx) error {
+		defer close(returned)
+		return c.Next()
+	}, timeout.Config{Timeout: 10 * time.Millisecond}), New(Config{Key: GenerateKey(32)}))
+	app.Get("/", func(c fiber.Ctx) error {
+		for !c.IsAbandoned() {
+			time.Sleep(time.Millisecond)
+		}
+		return c.Next()
+	}, fasthttp.TimeoutHandler(func(fctx *fasthttp.RequestCtx) {
+		var cookie fasthttp.Cookie
+		cookie.SetKey("late")
+		cookie.SetValue("plain")
+		fctx.Response.Header.SetCookie(&cookie)
+		<-release
+		found <- string(fctx.Response.Header.PeekCookie("late"))
+	}, 10*time.Millisecond, "late"))
+
+	apptest.Expect(t, app, "/", fiber.StatusServiceUnavailable)
+	apptest.Recv(t, returned, 5*time.Second)
+	finish()
+	require.Equal(t, "late=plain", apptest.Recv(t, found, 5*time.Second), "the handler still owns the response")
+}
+
 // Behind timeout the timed-out handler is done when c.Next returns, and a middleware in between, such as idempotency,
 // may store its response for a retry.
 func Test_Middleware_EncryptsTimedOutResponseBehindTimeout(t *testing.T) {
