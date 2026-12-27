@@ -37,14 +37,13 @@ func New(config ...Config) fiber.Handler {
 		}
 		ctxlocal.Set(c, wiretarget.TimeoutHeaderKey, pass)
 
-		// Behind a timeout.New, c.Next returns once the handlers are done, also after that one answered.
-		behindTimeout := c.RequestCtx().UserValue(wiretarget.TimeoutAnswerKey) != nil
+		run := wiretarget.TimeoutRunOf(c.RequestCtx())
 
 		// Deferred, so the response a recover in front sends after a panic is encrypted too.
 		defer func() {
-			// A handler that a timeout.New behind this middleware gave up on may still write the response; IsAbandoned
-			// orders the read. Behind one, a middleware in between may store the finished response, but not with an error.
-			if (!behindTimeout || err != nil) && c.IsAbandoned() && c.RequestCtx().LastTimeoutErrorResponse() != nil {
+			// A handler that was given up on may still write the response. One that is done, but behind a timeout.New that
+			// answered, may have its response stored by a middleware in between.
+			if run.GaveUp(c.IsAbandoned(), c.RequestCtx()) {
 				return
 			}
 			if encErr := encrypt(&c.Response().Header); encErr != nil {
