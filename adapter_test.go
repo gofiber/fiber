@@ -20,6 +20,7 @@ import (
 
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
+	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -1270,6 +1271,51 @@ func Test_HTTPHandler_Direct_RestoresRequestLine(t *testing.T) {
 			require.NoError(t, nextErr)
 			require.Equal(t, StatusOK, resp.StatusCode())
 			require.Equal(t, "/pub/x%20y?q=%2F /pub/x y", string(resp.Body()))
+		})
+	}
+}
+
+// Test_abandonTimedOut covers whether the handlers in front are told that a fasthttp handler behind a timeout.New still
+// runs, whichever of the two gave up first.
+func Test_abandonTimedOut(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		answered bool // the timeout.New in front has answered
+		locked   bool // it is answering now
+		gaveUp   bool // the fasthttp handler answered with a timeout response of its own
+		want     bool
+		wantErr  bool
+	}{
+		{name: "neither gave up"},
+		{name: "handler done behind an answered timeout", answered: true},
+		{name: "handler given up behind an answered timeout", answered: true, gaveUp: true, want: true},
+		{name: "timeout answering now", locked: true, want: true},
+		{name: "only the handler given up", gaveUp: true, want: true, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c := apptest.CtxFor(t, New(), &fasthttp.RequestCtx{})
+			answer, run := new(wiretarget.TimeoutAnswer), new(wiretarget.TimeoutRun)
+			c.Locals(wiretarget.TimeoutAnswerKey, answer)
+			c.Locals(wiretarget.TimeoutRunKey, run)
+			if tc.answered {
+				c.RequestCtx().TimeoutErrorWithCode("timeout", StatusServiceUnavailable)
+				answer.Response = c.RequestCtx().LastTimeoutErrorResponse()
+				c.Abandon()
+			}
+			if tc.locked {
+				answer.Mu.Lock()
+				defer answer.Mu.Unlock()
+			}
+			if tc.gaveUp {
+				c.RequestCtx().TimeoutErrorWithCode("handler", StatusRequestTimeout)
+			}
+
+			err := abandonTimedOut(c)
+			require.Equal(t, tc.wantErr, err != nil)
+			require.Equal(t, tc.want, run.GaveUp(c.IsAbandoned(), c.RequestCtx()))
+			require.Equal(t, tc.answered || tc.wantErr, c.IsAbandoned())
 		})
 	}
 }
