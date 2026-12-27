@@ -1706,7 +1706,8 @@ func (app *App) registrationStacks(methods []string) []int {
 }
 
 // mergesIntoLastLocked reports whether route merges into the last route of stack m. One path
-// behind two Domain patterns stays two routes, each with its own name; the caller holds app.mutex.
+// behind two Domain patterns stays two routes, each with its own name, and a route of a mounted app takes no handler
+// of this one, which would run with the settings of that app; the caller holds app.mutex.
 func (app *App) mergesIntoLastLocked(m int, route *Route) bool {
 	l := len(app.stack[m])
 	if l == 0 {
@@ -1714,7 +1715,8 @@ func (app *App) mergesIntoLastLocked(m int, route *Route) bool {
 	}
 	last := app.stack[m][l-1]
 	return last.Path == route.Path && route.use == last.use && !route.mount && !last.mount && !last.autoHead &&
-		matchersKey(last.hosts) == matchersKey(route.hosts) && !app.headOrderSplitsLocked(m, last)
+		matchersKey(last.hosts) == matchersKey(route.hosts) && app.routeOwner(last) == app.routeOwner(route) &&
+		!app.headOrderSplitsLocked(m, last)
 }
 
 // headOrderSplitsLocked reports whether HEAD runs a route of the other one of GET and HEAD behind last, which
