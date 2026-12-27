@@ -105,8 +105,8 @@ func (*baseIPCtx) IP() string { return "203.0.113.9" }
 
 type derivedIPCtx struct{ baseIPCtx }
 
-// Test_ClientIPReader_CustomCtx checks that a context which overrides IP() is always
-// read as custom, even when its IP() returns the walk's own address. It also checks that
+// Test_ClientIPReader_CustomCtx checks that a context which overrides IP() without asking
+// Fiber is read as custom, even when it returns the walk's own address. It also checks that
 // the context's IsFromUnixSocket() decides whether the request came over a Unix socket
 // and that a context that does not override IP() keeps the walk's source.
 func Test_ClientIPReader_CustomCtx(t *testing.T) {
@@ -150,5 +150,19 @@ func Test_ClientIPReader_CustomCtx(t *testing.T) {
 		fctx.SetRemoteAddr(&net.TCPAddr{IP: net.ParseIP("198.51.100.1"), Port: 1234})
 		want := clientip.Address{IP: "203.0.113.9", Source: clientip.Custom}
 		require.Equal(t, want, clientip.Of(apptest.CtxFor(t, app, fctx)))
+	})
+	t.Run("Fiber's IP() asked by the previous request", func(t *testing.T) {
+		t.Parallel()
+		app := NewWithCustomCtx(func(app *App) CustomCtx {
+			return &overrideCtx{DefaultCtx: *NewDefaultCtx(app), ip: "198.51.100.1"}
+		})
+		fctx := &fasthttp.RequestCtx{}
+		fctx.SetRemoteAddr(&net.TCPAddr{IP: net.ParseIP("198.51.100.1"), Port: 1234})
+		c, ok := apptest.CtxFor(t, app, fctx).(*overrideCtx)
+		require.True(t, ok)
+		require.Equal(t, "198.51.100.1", c.DefaultCtx.IP())
+		require.Equal(t, clientip.Peer, clientip.Of(c).Source)
+		c.Reset(fctx)
+		require.Equal(t, clientip.Custom, clientip.Of(c).Source)
 	})
 }
