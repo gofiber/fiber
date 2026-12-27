@@ -872,23 +872,41 @@ func Benchmark_Middleware_Request_Cookies_Refused(b *testing.B) {
 
 func Test_Middleware_LeavesTimedOutResponse(t *testing.T) {
 	t.Parallel()
-	ctxCh := make(chan fiber.Ctx, 1)
-	release := make(chan struct{})
-	defer close(release)
-	app := newApp(Config{Key: GenerateKey(32)}, timeout.New(func(c fiber.Ctx) error {
-		c.Cookie(&fiber.Cookie{Name: "late", Value: "plain"})
-		<-c.Context().Done()
-		ctxCh <- c
-		<-release
+	next := func(c fiber.Ctx) error { return c.Next() }
+	swallow := func(c fiber.Ctx) error {
+		_ = c.Next() //nolint:errcheck // the point of the test: the error does not reach encryptcookie
 		return nil
-	}, timeout.Config{Timeout: 10 * time.Millisecond}))
+	}
+	for _, tc := range []struct {
+		front, between fiber.Handler
+		name           string
+	}{
+		{name: "timeout behind", front: next, between: next},
+		{name: "timeout on both sides", front: timeout.New(next, timeout.Config{Timeout: time.Minute}), between: swallow},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctxCh := make(chan fiber.Ctx, 1)
+			release := make(chan struct{})
+			defer close(release)
+			app := fiber.New()
+			app.Use(tc.front, New(Config{Key: GenerateKey(32)}), tc.between)
+			app.Get("/", timeout.New(func(c fiber.Ctx) error {
+				c.Cookie(&fiber.Cookie{Name: "late", Value: "plain"})
+				<-c.Context().Done()
+				ctxCh <- c
+				<-release
+				return nil
+			}, timeout.Config{Timeout: 10 * time.Millisecond}))
 
-	apptest.Expect(t, app, "/", fiber.StatusServiceUnavailable)
-	c := <-ctxCh
-	cookie := fasthttp.Cookie{}
-	cookie.SetKey("late")
-	require.True(t, c.Response().Header.Cookie(&cookie))
-	require.Equal(t, "plain", string(cookie.Value()), "the timed-out handler still owns the response")
+			apptest.Expect(t, app, "/", fiber.StatusServiceUnavailable)
+			c := <-ctxCh
+			cookie := fasthttp.Cookie{}
+			cookie.SetKey("late")
+			require.True(t, c.Response().Header.Cookie(&cookie))
+			require.Equal(t, "plain", string(cookie.Value()), "the timed-out handler still owns the response")
+		})
+	}
 }
 
 // Behind timeout the timed-out handler is done when c.Next returns, and a middleware in between, such as idempotency,
