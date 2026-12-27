@@ -6,12 +6,14 @@ import (
 	"errors"
 	"io"
 	"slices"
+	"strings"
 
 	"github.com/valyala/fasthttp"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/contextvalue"
 	"github.com/gofiber/fiber/v3/internal/ctxsettings"
+	"github.com/gofiber/fiber/v3/internal/filecompress"
 	"github.com/gofiber/fiber/v3/internal/filestream"
 )
 
@@ -51,7 +53,7 @@ type snapshot struct {
 	context  context.Context //nolint:containedctx // of c.Context(), see ownsContext
 	resp     fasthttp.Response
 	locals   []local
-	added    []local // scratch space for discard and restore
+	added    []local // scratch space for closeAdded and restore
 }
 
 // take records the current state of the request of c.
@@ -72,7 +74,7 @@ func (s *snapshot) take(c fiber.Ctx) {
 	}
 }
 
-// restore puts the request of c back into the state that s recorded, after discard.
+// restore puts the request of c back into the state that s recorded, after closeAdded.
 func (s *snapshot) restore(c fiber.Ctx) {
 	fctx := c.RequestCtx()
 	// CopyTo would reset the response, which a completion callback set on it takes for the end of the request.
@@ -100,23 +102,21 @@ func (s *snapshot) restore(c fiber.Ctx) {
 	}
 }
 
-// discard drops the body of the response, and makes sure that the io.Closer values a handler stored since s was taken
-// are closed when the request ends. fasthttp only closes the ones that are still on the request by then, and the caller
-// is about to remove these.
-func (s *snapshot) discard(fctx *fasthttp.RequestCtx) {
-	fctx.Response.ResetBody() // first, since a stream that is closed may store another value
-	s.each(fctx, s.discards, func(l local) {
+// closeAdded makes sure that the io.Closer values a handler stored since s was taken are closed when the request ends.
+// fasthttp only closes the ones that are still on the request by then, and the caller is about to remove these.
+func (s *snapshot) closeAdded(fctx *fasthttp.RequestCtx) {
+	s.each(fctx, s.closes, func(l local) {
 		if value, ok := l.value.(io.Closer); ok {
 			closeLater(fctx, value)
 		}
 	})
 }
 
-// discards reports whether discard closes l, a value that is on the request now. It does not if l replaced another
+// closes reports whether closeAdded closes l, a value that is on the request now. It does not if l replaced another
 // io.Closer. Closing l may close the replaced one as well, as it does with the list of session IDs that the session
 // stores keep. fasthttp would then close that one a second time, since restore puts it back on the request.
-func (s *snapshot) discards(l local) bool {
-	if _, closes := l.value.(io.Closer); !closes || !restores(l.key) {
+func (s *snapshot) closes(l local) bool {
+	if _, ok := l.value.(io.Closer); !ok || !restores(l.key) {
 		return false
 	}
 	i := s.index(l.key)
@@ -178,10 +178,10 @@ func newFailure(err error, c fiber.Ctx, before *snapshot) *failure {
 	f, fctx := &failure{err: err}, c.RequestCtx()
 	f.take(c)
 	// Keep the values that the handler stored, since they describe its answer to the middleware outside the group.
-	// Leave out those that discard closes, or fasthttp would close them a second time.
+	// Leave out those that closeAdded closes, or fasthttp would close them a second time.
 	locals := f.locals[:0]
 	for _, l := range f.locals {
-		if before.discards(l) {
+		if before.closes(l) {
 			i := before.index(l.key)
 			if i < 0 {
 				continue
@@ -210,14 +210,14 @@ func (f *failure) buffer(stream io.Reader, length int) {
 	filestream.DropBodyFields(&f.resp.Header)
 }
 
-// atHand reports whether stream is a file or in memory. Reading anything else can take as long as its source does.
+// atHand reports whether stream is known to read from memory or from a file of c.SendFile(). Any other one may have to
+// wait for whoever writes to it, even an *os.File, which can be the end of a pipe.
 func atHand(stream io.Reader) bool {
 	switch stream.(type) {
-	// Files and most in-memory readers can seek. The files of SendFile can change their range instead.
-	case io.Seeker, *bytes.Buffer, interface{ UpdateByteRange(start, end int) error }:
+	case *bytes.Reader, *strings.Reader, *bytes.Buffer, interface{ UpdateByteRange(start, end int) error }:
 		return true
 	default:
-		return false
+		return filecompress.SendsCopy(stream)
 	}
 }
 

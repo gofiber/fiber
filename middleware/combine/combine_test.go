@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"reflect"
 	"slices"
 	"strconv"
@@ -377,6 +378,11 @@ func Test_Any_Answer(t *testing.T) {
 	eachLower := combine.Any(lower("www-authenticate"), lower("proxy-authenticate"))
 	written := func(c fiber.Ctx) error { return c.Status(500).SendString("no key server") }
 	file := func(c fiber.Ctx) error { return c.Status(502).SendFile("../../.github/testdata/index.html") }
+	zipped, route := func(c fiber.Ctx) error {
+		c.Request().Header.Set(fiber.HeaderAcceptEncoding, "gzip")
+		return c.Status(502).SendFile("../../.github/testdata/testRoutes.json", fiber.SendFile{Compress: true})
+	}, fiber.New()
+	route.Get("/", zipped)
 	wrapped := func(err error) fiber.Handler { return returns(fmt.Errorf("keys: %w", err)) }
 	stream := func(length, declared int) fiber.Handler {
 		return func(c fiber.Ctx) error {
@@ -385,8 +391,16 @@ func Test_Any_Answer(t *testing.T) {
 		}
 	}
 	front := then(stream(13, 13))
+	sends := func(stream io.Reader) fiber.Handler {
+		return func(c fiber.Ctx) error { return c.Status(fiber.StatusBadGateway).SendStream(stream, 13) }
+	}
+	// Reading from a pipe can take forever, and an *os.File can be the end of one.
+	pipe, writer, err := os.Pipe()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, writer.Close()) })
 	// The context is abandoned when the group closes the body stream of abandons. The answer has lost its body by then.
 	abandons := func(c fiber.Ctx) error {
+		c.Locals("closer", closer(func() {}))
 		c.Status(fiber.StatusUnauthorized).Response().SetBodyStream(struct {
 			io.Reader
 			closer
@@ -410,6 +424,7 @@ func Test_Any_Answer(t *testing.T) {
 	}{
 		{"/written", between(written), "A", "no key server", 500},
 		{"/file", between(file), "A", "<p>Hello, Fiber!</p>", 502},
+		{"/compressed-file", between(zipped), "A", apptest.Body(t, apptest.Do(t, route, "/")), 502},
 		{"/own-error", between(returns(errors.New("own error"))), "A", "own error", 401},
 		{"/wrapped-error", between(wrapped(fiber.ErrBadGateway)), "A", "keys: Bad Gateway", 401},
 		{"/nil-error", between(returns((*fiber.Error)(nil))), "A", "Internal Server Error", 401},
@@ -419,13 +434,9 @@ func Test_Any_Answer(t *testing.T) {
 		{"/stream-of-any-length", between(stream(13, -1)), "A", "", 502},
 		{"/stream-too-long", between(stream(1<<20, 1<<20)), "A", "", 502},
 		{"/stream-cut-short", between(stream(13, 100)), "A", "", 502},
-		{"/stream-that-stalls", between(func(c fiber.Ctx) error {
-			stalls, _ := io.Pipe()
-			return c.Status(fiber.StatusBadGateway).SendStream(stalls, 13)
-		}), "A", "", 502},
-		{"/stream-in-a-buffer", between(func(c fiber.Ctx) error {
-			return c.Status(fiber.StatusBadGateway).SendStream(bytes.NewBufferString("no key server"), 13)
-		}), "A", "no key server", 502},
+		{"/stream-that-stalls", between(sends(pipe)), "A", "", 502},
+		{"/stream-in-a-buffer", between(sends(bytes.NewBufferString("no key server"))), "A", "no key server", 502},
+		{"/stream-of-bytes", between(sends(bytes.NewReader([]byte("no key server")))), "A", "no key server", 502},
 		{"/stream-abandons", combine.Any(abandons, pass), "", "", 401},
 		{"/stream-abandons-last", combine.Any(returns(fiber.ErrBadGateway), abandons), "", "", 401},
 		{"/stream-in-front", combine.All(front, combine.Any(a, pass), returns(nil)), "", "", 502},
@@ -435,11 +446,18 @@ func Test_Any_Answer(t *testing.T) {
 		{"/refusals", combine.Any(combine.Any(a, eachLower), challenge(403, "B", "D")), "A B C D", "Forbidden", 403},
 		{"/returned", combine.Any(a, returns(fiber.ErrForbidden)), "A B", "Forbidden", 401},
 	} {
-		app.Get(tc.path, tc.group)
+		app.Get(tc.path, func(c fiber.Ctx) error {
+			err := c.Next()
+			// Another goroutine may use the Locals once the context is abandoned, so the group leaves them alone.
+			c.RequestCtx().VisitUserValuesAll(func(_, value any) {
+				require.NotContains(t, fmt.Sprintf("%T", value), "combine.", tc.path)
+			})
+			return err
+		}, tc.group)
 		header := apptest.ExpectBody(t, app, tc.path, tc.status, tc.body).Header
 		require.Equal(t, tc.challenges, strings.Join(header.Values(fiber.HeaderWWWAuthenticate), " "), tc.path)
 		require.Equal(t, tc.challenges, strings.Join(header.Values(fiber.HeaderProxyAuthenticate), " "), tc.path)
-		require.Equal(t, strings.HasPrefix(tc.body, "x"), header.Get(fiber.HeaderContentEncoding) != "", tc.path)
+		require.Equal(t, strings.HasPrefix(tc.body, "x"), header.Get(fiber.HeaderContentEncoding) == "x-test", tc.path)
 	}
 	head := apptest.Do(t, app, apptest.Req(fiber.MethodHead, "/stream-in-front")).Header
 	require.Empty(t, head.Get(fiber.HeaderContentLength), "the length of a body that a GET does not get")

@@ -141,13 +141,18 @@ func (s *refusals) undo(r *anyRun, err error) bool {
 	return true
 }
 
-// discard drops the answer of the handler that just returned. If it has a body stream, that is closed, which runs code
-// of the handler. That code can abandon the context, for example. If it did, discard returns false.
+// discard drops the body of the answer of the handler that just returned, and has the io.Closer values that it stored
+// closed when the request ends. Closing a body stream runs code of the handler, which can also store another value or
+// abandon the context. In the latter case, discard returns false and leaves the rest alone.
 func (s *refusals) discard(r *anyRun) bool {
 	fctx := r.RequestCtx()
 	stream := fctx.Response.IsBodyStream()
-	s.before.discard(fctx)
-	return !stream || !r.settled()
+	fctx.Response.ResetBody()
+	if stream && r.settled() {
+		return false
+	}
+	s.before.closeAdded(fctx)
+	return true
 }
 
 // answer prepares the answer to a request that every handler of r refused, the last one with err, and returns the
