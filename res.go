@@ -357,7 +357,8 @@ func (r *DefaultRes) Attachment(filename ...string) {
 // place. To expire a cookie set with another Path, or with a Domain, call Cookie with both and a past Expires.
 //
 // A browser keeps a Partitioned cookie in a jar of its own, and the request does not tell which cookies are in it.
-// Each name is therefore expired by two Set-Cookie lines, the second one with Partitioned.
+// Each name is therefore expired by two Set-Cookie lines, the second one with Partitioned. Where Cookie has to expire
+// such a cookie, set Partitioned and SameSite=None as well.
 func (r *DefaultRes) ClearCookie(key ...string) {
 	request := &r.c.fasthttp.Request
 	response := &r.c.fasthttp.Response

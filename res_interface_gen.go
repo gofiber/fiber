@@ -46,7 +46,8 @@ type Res interface {
 	// place. To expire a cookie set with another Path, or with a Domain, call Cookie with both and a past Expires.
 	//
 	// A browser keeps a Partitioned cookie in a jar of its own, and the request does not tell which cookies are in it.
-	// Each name is therefore expired by two Set-Cookie lines, the second one with Partitioned.
+	// Each name is therefore expired by two Set-Cookie lines, the second one with Partitioned. Where Cookie has to expire
+	// such a cookie, set Partitioned and SameSite=None as well.
 	ClearCookie(key ...string)
 	// RequestCtx returns *fasthttp.RequestCtx that carries a deadline
 	// a cancellation signal, and other values across API boundaries.
