@@ -6541,22 +6541,27 @@ func Test_Ctx_ClearCookie_Attributes(t *testing.T) {
 	}
 }
 
-// A cookie set after ClearCookie takes the place of both expiring lines, which would otherwise delete it. A line of
-// that name the handler added itself is left when nothing was cleared.
+// A cookie set after ClearCookie takes the place of both expiring lines, which would otherwise delete it, also once a
+// middleware such as encryptcookie gave them a value. Another line of that name is left.
 func Test_Ctx_ClearCookie_ThenCookie(t *testing.T) {
 	t.Parallel()
 	c := apptest.Ctx(t, New())
-	c.ClearCookie("a", "b")
+	c.ClearCookie("a", "b", "c")
+	c.Res().Add(HeaderSetCookie, "a=kept; path=/x")
 	c.Cookie(&Cookie{Name: "a", Value: "new", Partitioned: true})
-	c.Res().Add(HeaderSetCookie, "c=1; path=/x")
-	c.Res().Add(HeaderSetCookie, "c=2; path=/y")
-	c.Cookie(&Cookie{Name: "c", Value: "new"})
+
+	lines := c.GetRespHeaders()[HeaderSetCookie]
+	c.Response().Header.DelAllCookies()
+	for _, line := range lines {
+		c.Res().Add(HeaderSetCookie, strings.Replace(line, "c=;", "c=encrypted;", 1))
+	}
+	c.Cookie(&Cookie{Name: "c", Value: "new", Partitioned: true})
 
 	var got []string
 	for _, cookie := range c.Res().GetCookies() {
 		got = append(got, cookie.Name+"="+cookie.Value)
 	}
-	require.ElementsMatch(t, []string{"a=new", "b=", "b=", "c=new", "c=2"}, got)
+	require.ElementsMatch(t, []string{"a=new", "a=kept", "b=", "b=", "c=new"}, got)
 }
 
 // What Cookie sets, ClearCookie expires, from whatever path the request is for: a client that follows RFC 6265 files

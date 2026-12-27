@@ -394,9 +394,6 @@ func (r *DefaultRes) ClearCookie(key ...string) {
 	}
 }
 
-// partitionedExpiry is what follows the name in the line that expires a partitioned cookie.
-const partitionedExpiry = "=; expires=Tue, 10 Nov 2009 23:00:00 GMT; path=/; secure; SameSite=None; Partitioned"
-
 // addExpiringCookies adds the two lines that expire the name of cookie, one for each jar a browser may keep it in.
 // The partitioned one carries SameSite=None, without which a browser refuses it in a cross-site iframe.
 func addExpiringCookies(header *fasthttp.ResponseHeader, cookie *fasthttp.Cookie) {
@@ -408,19 +405,6 @@ func addExpiringCookies(header *fasthttp.ResponseHeader, cookie *fasthttp.Cookie
 	cookie.SetSameSite(fasthttp.CookieSameSiteNoneMode)
 	cookie.SetPartitioned(true) // sets Secure as well
 	header.AddBytesV(HeaderSetCookie, cookie.Cookie())
-}
-
-// dropExpiringCookies takes back the lines ClearCookie added for name. SetCookie replaces only the first line of a
-// name, and the partitioned one left behind it would delete the cookie being set: a partitioned one in every
-// browser, any other in a browser that does not know Partitioned.
-func dropExpiringCookies(header *fasthttp.ResponseHeader, name string) {
-	for key, line := range header.Cookies() {
-		if len(line) == len(name)+len(partitionedExpiry) && string(key) == name &&
-			string(line[len(name):]) == partitionedExpiry {
-			header.DelCookie(name)
-			return
-		}
-	}
 }
 
 // cookieNameAsksSecure reports whether name carries the __Secure- or __Host- prefix. A client takes a cookie of such
@@ -515,7 +499,7 @@ func (r *DefaultRes) Cookie(cookie *Cookie) {
 
 	// Set resp header
 	header := &r.c.fasthttp.Response.Header
-	dropExpiringCookies(header, hc.Name)
+	internalcookie.DropPartitionedExpiry(header, hc.Name)
 	header.SetCookie(fcookie)
 	fasthttp.ReleaseCookie(fcookie)
 }

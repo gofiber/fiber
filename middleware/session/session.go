@@ -786,8 +786,7 @@ func (s *Session) setSession(ttl time.Duration) {
 			}
 
 			s.setCookieAttributes(fcookie)
-			// SetCookie replaces one line of the name, and ClearCookie leaves two.
-			resp.Header.DelCookie(ext.Key)
+			internalcookie.DropPartitionedExpiry(&resp.Header, ext.Key)
 			resp.Header.SetCookie(fcookie)
 			fasthttp.ReleaseCookie(fcookie)
 		default:
