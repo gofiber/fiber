@@ -79,20 +79,21 @@ func childConfig(cfg *ListenConfig) *ListenConfig {
 // shutdown to the hooks.
 type shutdownHooks struct {
 	pre, post sync.Once
-	// byApp is set once the app has called for a shutdown itself. Guarded by app.mutex.
-	byApp bool
+	// byApp is set once the app has called for a shutdown itself, and forNextRun as long as a shutdown that found no run
+	// waits for one to stop. Guarded by app.mutex.
+	byApp, forNextRun bool
 }
 
 // shutdownHooksLocked returns the hooks for a shutdown that begins now. The caller holds app.mutex.
 func (app *App) shutdownHooksLocked() *shutdownHooks {
-	hooks := &shutdownHooks{}
+	hooks := &shutdownHooks{forNextRun: len(app.runs) == 0}
 	switch {
 	case !IsChild():
 	case app.childHooks == nil:
 		app.childHooks = hooks
 	case bytes.Contains(debug.Stack(), []byte("gofiber/fiber/v3.(*Hooks).execute")):
 		// A hook calls for this shutdown and waits for it. So this one must not wait for the hooks, and leaves them to the
-		// shutdown that runs them.
+		// shutdown that runs them. The hook may be one of another app, because two apps can shut each other down.
 		hooks.pre.Do(func() {})
 		hooks.post.Do(func() {})
 	default:

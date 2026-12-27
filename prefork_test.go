@@ -24,6 +24,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
+	"github.com/valyala/fasthttp/fasthttputil"
 
 	"github.com/gofiber/fiber/v3/internal/apptest"
 )
@@ -41,6 +42,9 @@ func Test_App_Prefork_Child_Process(t *testing.T) {
 	cfg := listenConfigDefault()
 	require.Error(t, app.prefork("invalid", nil, &cfg))
 
+	shutdowns := 0
+	app.Hooks().OnPreShutdown(func() error { shutdowns++; return nil })
+	app.Hooks().OnPostShutdown(func(error) error { time.Sleep(100 * time.Millisecond); return nil }) // the app serves again by then
 	rootMiscBShutdownAfter(t, app, 1000*time.Millisecond)
 
 	ipv6Cfg := ListenConfig{ListenerNetwork: NetworkTCP6}
@@ -52,6 +56,7 @@ func Test_App_Prefork_Child_Process(t *testing.T) {
 
 	cfg = listenConfigDefault()
 	require.NoError(t, app.prefork("127.0.0.1:", config, &cfg))
+	require.Equal(t, 2, shutdowns, "the hooks run once for each time that the app has served")
 
 	// The child installs the Content-Length/Transfer-Encoding close hook before it serves.
 	require.NotNil(t, app.Server().HeaderReceived)
@@ -468,7 +473,13 @@ func Test_Prefork_Child_ShutdownHooks(t *testing.T) {
 	apptest.Bounded(t, listenWait, "the shutdown", func() { require.NoError(t, app.Shutdown()) })
 	require.NoError(t, apptest.Recv(t, others, listenWait))
 	require.NoError(t, apptest.Recv(t, others, listenWait))
-	require.Equal(t, 2, calls)
+
+	// The app was not running, so this was the shutdown of the next run. The run after that has its own.
+	for range 2 {
+		require.NoError(t, app.preforkServe(nil, &ListenConfig{})(fasthttputil.NewInmemoryListener()))
+		require.NoError(t, app.Shutdown())
+	}
+	require.Equal(t, 4, calls)
 }
 
 // A shutdown of a child reports the time limit of the master like its own, even if it has both.

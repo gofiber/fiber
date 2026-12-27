@@ -887,9 +887,13 @@ func (g *gracefulRun) start(cfg *ListenConfig) {
 	if app.runs == nil {
 		app.runs = make(map[*gracefulRun]struct{})
 	}
-	// The shutdowns of a prefork child share their hooks until the app serves again.
-	if len(app.runs) == 0 && app.shuttingDown.Load() == 0 {
-		app.childHooks = nil
+	// The shutdowns of a prefork child share their hooks until the app serves again. If the last one found no run, it
+	// stops this one, so they still share them.
+	if hooks := app.childHooks; hooks != nil && len(app.runs) == 0 {
+		if !hooks.forNextRun {
+			app.childHooks = nil
+		}
+		hooks.forNextRun = false
 	}
 	app.runs[g] = struct{}{}
 	// A shutdown that found no run left itself for the next one: this run.
