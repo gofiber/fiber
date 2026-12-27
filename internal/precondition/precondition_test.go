@@ -253,6 +253,15 @@ func Test_Wrap_IfMatchAndIfUnmodifiedSince(t *testing.T) {
 			name:  "date of the file, then not modified since",
 			lines: []string{since, modified, fasthttp.HeaderIfModifiedSince, modified}, status: 304, calls: 2,
 		},
+		{
+			name: "date of the file, then the tag", tag: `"a"`,
+			lines: []string{since, modified, fasthttp.HeaderIfNoneMatch, `"a"`}, status: 304, calls: 2,
+		},
+		{
+			name: "date of the file, then another tag", tag: `"a"`,
+			lines: []string{since, modified, fasthttp.HeaderIfNoneMatch, `"b"`}, status: 200, body: "whole", calls: 2,
+		},
+		{name: "earlier date comes before the tag", tag: `"a"`, lines: []string{since, earlier, fasthttp.HeaderIfNoneMatch, `"a"`}, status: 412, calls: 1},
 		{name: "earlier date comes before not modified since", lines: []string{since, earlier, fasthttp.HeaderIfModifiedSince, modified}, status: 412, calls: 1},
 		{name: "earlier date in the RFC 850 form", lines: []string{since, "Wednesday, 01-Jan-20 03:04:05 GMT"}, status: 412, calls: 1},
 		{name: "no date", lines: []string{since, "yesterday"}, status: 200, body: "whole", calls: 1},

@@ -298,7 +298,7 @@ func serveIfUnmodifiedSince(ctx *fasthttp.RequestCtx, handler fasthttp.RequestHa
 		refuse(&ctx.Response, &ahead.Header)
 		return
 	}
-	if !whole {
+	if !whole || Revalidates(&ctx.Request.Header, canonical) {
 		// Dropping the body closes the file it streams.
 		ctx.Response.ResetBody()
 		ahead.Header.CopyTo(&ctx.Response.Header)
