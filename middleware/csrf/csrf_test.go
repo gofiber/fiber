@@ -1642,8 +1642,8 @@ func Test_CSRF_Storage_KeyOutlivesRequest(t *testing.T) {
 
 // Test_CSRF_DeleteToken_Errors covers the errors DeleteToken returns, which reach
 // the ErrorHandler too: the early return when no CSRF cookie is present on the
-// request, and the storage delete failure, where the cookie is present but
-// removing the token from storage returns an error.
+// request, and the delete failure, where the cookie is present but removing the
+// token from the storage, or saving the session without it, returns an error.
 func Test_CSRF_DeleteToken_Errors(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -1651,9 +1651,11 @@ func Test_CSRF_DeleteToken_Errors(t *testing.T) {
 		name    string
 		wantMsg string // what both errors must contain, unless empty
 		failing bool   // the request carries a cookie for a token that storage fails to delete
+		session bool   // the token is kept in a session
 	}{
 		{name: "no cookie", wantIs: ErrTokenNotFound},
 		{name: "storage error", failing: true, wantMsg: "csrf: failed to delete token from storage"},
+		{name: "session error", failing: true, session: true, wantMsg: "csrf: failed to delete token from storage"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -1663,11 +1665,13 @@ func Test_CSRF_DeleteToken_Errors(t *testing.T) {
 				return err
 			}}
 			req := apptest.Req(fiber.MethodGet, "/")
+			storage := storagetest.New()
 			if tc.failing {
-				storage := storagetest.New()
 				storage.Data[storagePrefix+"token"] = []byte("value")
-				storage.SetErr(storagetest.OpDelete, storagePrefix+"token", errors.New("boom"))
 				cfg.Storage = storage
+				if tc.session {
+					cfg.Session = session.NewStore(session.Config{Storage: storage})
+				}
 				req.AddCookie(&http.Cookie{Name: ConfigDefault.CookieName, Value: "token"})
 			}
 			app := fiber.New()
@@ -1677,6 +1681,9 @@ func Test_CSRF_DeleteToken_Errors(t *testing.T) {
 			app.Get("/", func(c fiber.Ctx) error {
 				handler := HandlerFromContext(c)
 				require.NotNil(t, handler)
+				// Only now: csrf itself refuses a request whose token it cannot store.
+				storage.SetErr(storagetest.OpDelete, "*", errors.New("boom"))
+				storage.SetErr(storagetest.OpSet, "*", errors.New("boom"))
 				deleteErr = handler.DeleteToken(c)
 				return c.SendStatus(fiber.StatusOK)
 			})
