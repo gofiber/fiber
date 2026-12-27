@@ -153,8 +153,7 @@ func (r *DefaultReq) tryDecodeBodyInOrder(encodings []string) ([]byte, error) {
 		return body, nil
 	}
 
-	// Replacing the request body would pool its buffer while Body and BodyRaw
-	// results still alias it (ReduceMemoryUsage, adaptor).
+	// On a request of its own, so that the handler's keeps the body it came with.
 	scratch := fasthttp.AcquireRequest()
 	defer fasthttp.ReleaseRequest(scratch)
 	for _, encoding := range slices.Backward(encodings[:last]) {
@@ -179,7 +178,7 @@ func (r *DefaultReq) decodeContentCoding(src *fasthttp.Request, encoding string)
 	case StrZstd:
 		return src.BodyUnzstdWithLimit(maxBodySize)
 	case StrIdentity:
-		return src.Body(), nil
+		return bufferedBody(src), nil
 	case StrCompress, "x-compress":
 		return nil, ErrNotImplemented
 	default:
@@ -1889,7 +1888,7 @@ func (r *DefaultReq) rawBody() ([]byte, error) {
 			return nil, err
 		}
 	}
-	return r.c.app.GetBytes(r.c.fasthttp.Request.Body()), nil
+	return r.c.app.GetBytes(bufferedBody(&r.c.fasthttp.Request)), nil
 }
 
 func (r *DefaultReq) getBody() []byte {
@@ -1898,7 +1897,16 @@ func (r *DefaultReq) getBody() []byte {
 			return []byte(err.Error())
 		}
 	}
-	return r.c.app.GetBytes(r.c.fasthttp.Request.Body())
+	return r.c.app.GetBytes(bufferedBody(&r.c.fasthttp.Request))
+}
+
+// bufferedBody returns the body of req, which is no stream, or none anymore, and has its buffer stay with req from now
+// on, see DefaultCtx.Reset.
+func bufferedBody(req *fasthttp.Request) []byte {
+	if !req.KeepBodyBuffer { // set already for most requests, whose body goroutines of a handler may read at once
+		req.KeepBodyBuffer = true
+	}
+	return req.Body()
 }
 
 // bufferBodyStream applies BodyLimit to a streamed body and answers a larger one 413 while no response body was written, as the server would.

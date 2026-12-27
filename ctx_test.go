@@ -11599,7 +11599,8 @@ func Test_Ctx_Body_With_Compression_TooManyCodings(t *testing.T) {
 	}
 }
 
-// Body and BodyRaw results alias the request body buffer, so decoding must not hand it back to the pool.
+// Body and BodyRaw results alias the request body, so decoding must leave it in place, and no result may alias the
+// request a chain is decoded on, which goes back to the pool.
 func Test_Ctx_Body_With_Compression_KeepsRequestBuffer(t *testing.T) {
 	t.Parallel()
 	plain := []byte("john=doe")
@@ -11616,7 +11617,6 @@ func Test_Ctx_Body_With_Compression_KeepsRequestBuffer(t *testing.T) {
 		{encoding: "gzip, gzip", sent: gzipLayers(t, plain, 2), want: plain},
 		{encoding: "unknown, gzip", sent: gzipLayers(t, plain, 1), want: []byte(ErrUnsupportedMediaType.Error())},
 	} {
-		// A bare RequestCtx does not keep its body buffer, like ReduceMemoryUsage or the adaptor.
 		c := app.AcquireCtx(&fasthttp.RequestCtx{})
 		c.Request().Header.Set(HeaderContentEncoding, tc.encoding)
 		c.Request().SetBody(tc.sent)

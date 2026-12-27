@@ -1282,6 +1282,7 @@ func dropStreamedTrailers(req *fasthttp.Request) {
 		return
 	}
 	req.SetBodyStream(&trailerDropReader{r: req.BodyStream(), req: req}, -1)
+	req.KeepBodyBuffer = true // the stream took the buffer along, see DefaultCtx.Reset
 }
 
 type trailerDropReader struct {

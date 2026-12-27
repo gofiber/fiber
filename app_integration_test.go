@@ -9,6 +9,7 @@ import (
 	"mime/multipart"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
 	"testing"
@@ -962,4 +963,79 @@ func Test_Integration_Domain_ReusableSubApp(t *testing.T) {
 
 	integrationDomainBody(t, app, "api1.example.com", "/v1/status", "ok")
 	integrationDomainBody(t, app, "api2.example.com", "/v2/status", "ok")
+}
+
+// What a handler holds of a body stays its own until the request ends, also once another body took its place: no other
+// request may be given the buffer before. No server here keeps the buffers between requests, the adaptor's whatever the
+// config.
+func Test_Integration_HeldBodyIsNotReused(t *testing.T) {
+	t.Parallel()
+	own, others := strings.Repeat("a", 1000), strings.Repeat("z", 1000)
+	for name, handler := range map[string]fiber.Handler{
+		"request": func(c fiber.Ctx) error {
+			c.Locals("held", c.Request().Body())
+			c.Request().SetBodyStream(strings.NewReader("replaced"), -1)
+			return nil
+		},
+		"request replaced before": func(c fiber.Ctx) error {
+			c.Request().ResetBody()
+			c.Request().SetBodyString(own)
+			c.Locals("held", c.Body())
+			c.Request().SetBodyStream(strings.NewReader("replaced"), -1)
+			return nil
+		},
+		"response": func(c fiber.Ctx) error {
+			if err := c.SendString(own); err != nil {
+				return err
+			}
+			c.Locals("held", c.Response().Body())
+			return c.JSON("replaced")
+		},
+	} {
+		check := func(c fiber.Ctx) error {
+			err := c.Next()
+			// What other requests do to the buffers they are given.
+			var reqs [4]fasthttp.Request
+			var resps [4]fasthttp.Response
+			for i := range reqs {
+				resps[i].SetBodyString(others)
+				reqs[i].SetBodyString(others)
+			}
+			return errors.Join(err, c.SendString(string(fiber.Locals[[]byte](c, "held"))))
+		}
+		for _, server := range []string{"ReduceMemoryUsage", "StreamRequestBody", "chunked StreamRequestBody", "adaptor"} {
+			t.Run(name+"/"+server, func(t *testing.T) {
+				t.Parallel()
+				app := fiber.New(fiber.Config{ReduceMemoryUsage: true, StreamRequestBody: strings.HasSuffix(server, "StreamRequestBody")})
+				app.Post("/", check, handler)
+				for range 20 { // under the race detector a pool drops some of the buffers it is given
+					req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(own))
+					if strings.HasPrefix(server, "chunked") {
+						req.TransferEncoding = []string{"chunked"}
+					}
+					if server != "adaptor" {
+						apptest.ExpectBody(t, app, req, fiber.StatusOK, own)
+						continue
+					}
+					w := httptest.NewRecorder()
+					adaptor.FiberApp(app)(w, req)
+					require.Equal(t, own, w.Body.String())
+				}
+			})
+		}
+	}
+}
+
+// The server has read the start of a streamed upload into the request's buffer, and the stream reads it from there. A
+// body that takes the place of the upload must not be written over what is still to be read.
+func Test_Integration_ReplacedUploadIsReadToItsEnd(t *testing.T) {
+	t.Parallel()
+	app := fiber.New(fiber.Config{ReduceMemoryUsage: true, StreamRequestBody: true})
+	app.Post("/", func(c fiber.Ctx) error {
+		c.Request().SetBodyStream(io.MultiReader(strings.NewReader("in front of "), c.Request().BodyStream()), -1)
+		return c.Send(c.Request().Body())
+	})
+	upload := strings.Repeat("the upload ", 1000)
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(upload))
+	apptest.ExpectBody(t, app, req, fiber.StatusOK, "in front of "+upload)
 }

@@ -933,6 +933,15 @@ func pathNeedsNormalization(normalizedLen int, path string) bool {
 
 // Reset is a method to reset context fields by given request when to use server handlers.
 func (c *DefaultCtx) Reset(fctx *fasthttp.RequestCtx) {
+	// What c.Body() and c.Response().Body() return is the handler's until it is done. Where fasthttp keeps no buffers
+	// between requests, as with ReduceMemoryUsage or behind the adaptor, replacing a body would otherwise pool its buffer
+	// at once, for another request to write into. Both stay set after the handler, which can outlive the Ctx: whoever
+	// resets the request clears them to get the buffers back, as fasthttp's server does.
+	//
+	// Not yet for a streamed upload: the stream still reads from the buffer what the server had read ahead, so another
+	// body needs another buffer, and fasthttp leaves this one to the stream. bufferedBody sets it once that is over.
+	fctx.Request.KeepBodyBuffer = !fctx.Request.IsBodyStream()
+	fctx.Response.KeepBodyBuffer = true
 	// Reset route and handler index
 	c.indexRoute = -1
 	c.indexHandler = 0
