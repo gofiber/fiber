@@ -1363,6 +1363,28 @@ func Test_OpenAPI_CBORArrayOfADiamond(t *testing.T) {
 	require.Equal(t, "{}", string(body))
 }
 
+type typedCBORDiamond struct {
+	CBORTwiceA
+	CBORTwiceB //nolint:govet // the test needs the same field twice
+	CBORDeepC
+	Own int `json:"own" cbor:"own"`
+}
+
+func Test_OpenAPI_TypedCBORObjectOfADiamond(t *testing.T) {
+	t.Parallel()
+	app := fiber.New(fiber.Config{CBOREncoder: cbor.Marshal, CBORDecoder: cbor.Unmarshal})
+	Typed(app, fiber.MethodPost, "/x", func(_ fiber.Ctx, req *typedCBORDiamond) (*userResponse, error) {
+		return &userResponse{Echo: fmt.Sprint(req.CBORDeepC.Part, req.Own)}, nil
+	}).Accepts(typedCBORDiamond{}, fiber.MIMEApplicationCBOR)
+	_, schema := formEntry(t, modelSpec(t, app), "/x", fiber.MIMEApplicationCBOR)
+	require.Equal(t, map[string]any{"own": integerSchema}, schema["properties"])
+	body, err := cbor.Marshal(map[string]int{"part": 1, "own": 2})
+	require.NoError(t, err)
+	req := httptest.NewRequest(fiber.MethodPost, "/x", bytes.NewReader(body))
+	req.Header.Set(fiber.HeaderContentType, fiber.MIMEApplicationCBOR)
+	require.JSONEq(t, `{"echo":"0 2"}`, apptest.Body(t, apptest.Expect(t, app, req, fiber.StatusOK)), "the route does not bind the deeper field")
+}
+
 // cborSelfDecoding decodes its own JSON, so a typed route decodes any body into the type itself.
 type cborSelfDecoding struct {
 	_  struct{} `cbor:",toarray"` //nolint:revive // the encoder reads this tag

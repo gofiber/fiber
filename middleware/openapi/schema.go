@@ -658,7 +658,7 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 			document(name, &cands[chosen])
 		}
 
-		if tagKey == tagCBOR { // cbor ignores a type it reaches twice at one depth, but not the same one below
+		if asArray { // cbor writes an item for a type below the depth where it reaches it twice, unlike encoding/json
 			nextLevel = slices.DeleteFunc(nextLevel, func(ref embedRef) bool { return ref.count > 1 })
 		}
 		for _, ref := range nextLevel {
