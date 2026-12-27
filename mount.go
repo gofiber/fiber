@@ -24,8 +24,8 @@ type mountFields struct {
 	ownApps []*App
 	// App this one was last mounted on, directly or inside another app
 	mountedOn *App
-	// App this one was last mounted on directly
-	parent *App
+	// This app as mountedOn has it, inside the apps between the two
+	mountedAs *mountedApp
 	// Prefix of app if it was mounted, as seen from mountedOn
 	mountPath string
 	// Apps mounted through a domain router. They are kept out of appList
@@ -286,8 +286,6 @@ func (grp *Group) mount(prefix string, subApp *App) Router {
 
 // listMounts puts subApp, mounted at prefix, and the apps mounted on it on appList, in place of the apps at their paths.
 func (app *App) listMounts(prefix string, subApp *App) {
-	subApp.setParent(app)
-
 	app.mutex.Lock()
 	defer app.mutex.Unlock()
 
@@ -298,6 +296,7 @@ func (app *App) listMounts(prefix string, subApp *App) {
 		mount := subApp.mountFields.appList[path].in(outer)
 		mount.app.mountFields.mountPath = mount.path
 		mount.app.mountFields.mountedOn = app
+		mount.app.mountFields.mountedAs = mount
 		app.mountFields.appList[mount.path] = mount
 	}
 }
@@ -851,30 +850,44 @@ func (app *App) servedBy() (server *App, path string) { //nolint:nonamedreturns 
 	}
 }
 
-func (app *App) setParent(parent *App) {
-	app.mutex.Lock()
-	defer app.mutex.Unlock()
-	app.mountFields.parent = parent
+// servedConstraints is what the routes of an app are parsed with where they are served, under the path of servedBy.
+type servedConstraints struct {
+	regexHandler any                // of the app mounted directly on the outermost one
+	prefix       [][]*Constraint    // of each parameter of the path, as the app that wrote it resolves them
+	customs      []CustomConstraint // of every app of the path, the innermost first, for names left unresolved
 }
 
-// servedConstraints returns what the routes of app are parsed with where they are served: the RegexHandler of the app
-// mounted directly on the outermost one, and the custom constraints of every app around them, the innermost first.
-func (app *App) servedConstraints() (any, []CustomConstraint) {
-	regexHandler := app.config.RegexHandler
-	var constraints []CustomConstraint
+// servedConstraints calls user code, the Name and Analyze of custom constraints: the caller holds no lock.
+func (app *App) servedConstraints() servedConstraints {
+	served := servedConstraints{regexHandler: app.config.RegexHandler, customs: slices.Clip(app.lockedCustomConstraints())}
 	for chain := []*App{app}; ; chain = append(chain, app) {
 		app.mutex.Lock()
-		constraints = mergeCustomConstraints(constraints, app.customConstraints)
-		parent := app.mountFields.parent
+		mount, server := app.mountFields.mountedAs, app.mountFields.mountedOn
 		app.mutex.Unlock()
 
 		// As in servedBy, a mount cycle leads back to an app of the chain.
-		if parent == nil || slices.Contains(chain, parent) {
-			return regexHandler, constraints
+		if mount == nil || slices.Contains(chain, server) {
+			return served
 		}
-		regexHandler = app.config.RegexHandler
-		app = parent
+		for ; mount != nil; mount = mount.outer {
+			writer, outerPath := server, ""
+			if mount.outer != nil {
+				writer, outerPath = mount.outer.app, mount.outer.path
+			}
+			customs := writer.lockedCustomConstraints()
+			prefix := parseRoute(strings.TrimPrefix(mount.path, outerPath), &deferringRegexHandler{handler: mount.app.config.RegexHandler}, customs...)
+			served.prefix = append(prefix.paramConstraints(), served.prefix...)
+			served.customs = mergeCustomConstraints(served.customs, customs)
+			served.regexHandler = mount.app.config.RegexHandler
+		}
+		app = server
 	}
+}
+
+func (app *App) lockedCustomConstraints() []CustomConstraint {
+	app.mutex.Lock()
+	defer app.mutex.Unlock()
+	return app.customConstraints
 }
 
 // hasMountedApps Checks if there are any mounted apps in the current application.

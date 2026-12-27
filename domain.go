@@ -518,7 +518,6 @@ func (d *domainRouter) mount(prefix string, subApp *App) Router {
 	// descendant domain-mounted itself, since those records live only on the
 	// app they were registered on. The routes reach all of them either way.
 	pending := subApp.mountTree()
-	subApp.setParent(d.app)
 
 	// Each app's mount path is written under its own lock, and before the
 	// parent's is taken: an app registering a route reads it there, and it may
@@ -530,6 +529,7 @@ func (d *domainRouter) mount(prefix string, subApp *App) Router {
 		mount.app.mutex.Lock()
 		mount.app.mountFields.mountPath = mount.path
 		mount.app.mountFields.mountedOn = d.app
+		mount.app.mountFields.mountedAs = &mountedApp{app: mount.app, path: mount.path}
 		mount.app.mutex.Unlock()
 	}
 
