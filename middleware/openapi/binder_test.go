@@ -1622,6 +1622,39 @@ func Test_OpenAPI_StructExampleFitsNestedStruct(t *testing.T) {
 	}
 }
 
+type (
+	// loopPet is described by structs that embed it, and so take over its OpenAPISchema.
+	loopPet struct {
+		Kind string `json:"kind" xml:"kind"`
+	}
+	loopCat struct {
+		loopPet
+		Meow bool `json:"meow" xml:"meow"`
+	}
+	loopDog struct {
+		loopPet
+		Bark bool `json:"bark" xml:"bark"`
+	}
+)
+
+func (loopPet) OpenAPISchema() map[string]any { return OneOf(loopCat{}, loopDog{}) }
+
+// Test_OpenAPI_StructExampleOfARecursiveOneOf pins that a oneOf that leads back to itself does not recurse until the
+// stack overflows, which ends the process.
+func Test_OpenAPI_StructExampleOfARecursiveOneOf(t *testing.T) {
+	t.Parallel()
+	type owner struct {
+		_    struct{} `openapi:"example:{\"name\":\"bob\",\"pet\":{\"kind\":\"cat\"}}"` //nolint:revive // the document reads this tag
+		Name string   `json:"name" xml:"name"`
+		Pet  loopPet  `json:"pet" xml:"pet"`
+	}
+	schemas := componentsOf(t, rfSpec(t, func(app *fiber.App) {
+		Doc(app.Post("/owner", listUsers)).Accepts(owner{}, fiber.MIMEApplicationJSON, fiber.MIMEApplicationXML)
+	}))
+	require.Contains(t, schemas["owner"], "example")
+	require.NotContains(t, schemas["owner_xml"], "example")
+}
+
 func Test_OpenAPI_ExampleFitsSchema(t *testing.T) {
 	t.Parallel()
 	object := map[string]any{"type": "object", "properties": map[string]any{"on": map[string]any{"type": "boolean"}}}

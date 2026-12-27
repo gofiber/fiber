@@ -714,12 +714,19 @@ func (reg *schemaRegistry) dropMisfit(meta, schema map[string]any) {
 }
 
 // fits reports whether schema has the names and types of value, decoded JSON. A reference to a component that is still
-// being built fits anything.
-func (reg *schemaRegistry) fits(value any, schema map[string]any) bool {
-	if ref, isRef := schema[schemaKeyRef].(string); isRef && !reg.fits(value, reg.schemas[strings.TrimPrefix(ref, componentsSchemasRef)]) {
-		return false
+// being built fits anything. refs are the references followed with the same value: one that leads back to itself accepts
+// nothing.
+func (reg *schemaRegistry) fits(value any, schema map[string]any, refs ...string) bool {
+	if ref, isRef := schema[schemaKeyRef].(string); isRef {
+		if slices.Contains(refs, ref) {
+			return false
+		}
+		refs = append(slices.Clone(refs), ref)
+		if !reg.fits(value, reg.schemas[strings.TrimPrefix(ref, componentsSchemasRef)], refs...) {
+			return false
+		}
 	}
-	accepts := func(option any) bool { return reg.fits(value, schemaMap(option)) }
+	accepts := func(option any) bool { return reg.fits(value, schemaMap(option), refs...) }
 	for _, keyword := range [...]string{schemaKeyAnyOf, schemaKeyOneOf} {
 		if options, has := listOf(schema[keyword]); has && !slices.ContainsFunc(options, accepts) {
 			return false
