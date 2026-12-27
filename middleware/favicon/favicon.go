@@ -42,6 +42,9 @@ func New(config ...Config) fiber.Handler {
 		f             fs.File
 	)
 	if cfg.Data != nil {
+		if int64(len(cfg.Data)) > cfg.MaxBytes {
+			panic(fmt.Errorf("favicon: data size exceeds max bytes %d", cfg.MaxBytes))
+		}
 		// use the provided favicon data
 		iconData = cfg.Data
 		iconLenHeader = strconv.Itoa(len(cfg.Data))

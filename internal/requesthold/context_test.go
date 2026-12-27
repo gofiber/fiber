@@ -1,17 +1,24 @@
 package requesthold
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/http"
+	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/gofiber/utils/v2"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
+	"github.com/valyala/fasthttp/fasthttputil"
 )
 
 type ctxKey string
@@ -51,7 +58,7 @@ func Test_Context_Value(t *testing.T) {
 	ctx.SetUserValue(ctxKey("local"), "from-locals")
 	ctx.SetUserValue("name", "string key")
 	user := context.WithValue(context.WithValue(context.Background(), ctxKey("local"), "shadowed"), ctxKey("user"), "from-context")
-	Offer(&offerCtx{user: user, rctx: ctx}, "", nil, false)
+	Offer(&offerCtx{user: user, rctx: ctx}, nil, "", nil, false)
 
 	var got []any
 	serve(ctx, func(_ http.ResponseWriter, r *http.Request) {
@@ -73,7 +80,7 @@ func Test_Offer_ContextThatReadsTheLocals(t *testing.T) {
 	ctx.SetUserValue(ctxKey("local"), "copied")
 	user, cancel := context.WithCancel(context.WithValue(ctx, ctxKey("derived"), "v"))
 	cancel()
-	Offer(&offerCtx{user: user, rctx: ctx}, "", nil, false)
+	Offer(&offerCtx{user: user, rctx: ctx}, nil, "", nil, false)
 
 	var got []any
 	serve(ctx, func(_ http.ResponseWriter, r *http.Request) {
@@ -84,28 +91,222 @@ func Test_Offer_ContextThatReadsTheLocals(t *testing.T) {
 	require.Equal(t, []any{"copied", nil, nil, nil}, got)
 }
 
-// Test_Context_EndsWithTheRequestCtx pins that the request context ends as the RequestCtx does, whose Done the
-// server closes as it shuts down, and not with c.Context(): a middleware cancels that once c.Next() returns to it,
-// while a handler that flushed still runs. Its values are handed on, but not its cancellation, which context.Cause
-// would otherwise report although Err does not.
-func Test_Context_EndsWithTheRequestCtx(t *testing.T) {
+// Test_Context_DoesNotEndWithTheUserContext pins that the request context does not end with c.Context(): a middleware
+// cancels that once c.Next() returns to it, while a handler that flushed still runs. Its values are handed on, but not
+// its deadline or its cancellation, which context.Cause would otherwise report although Err does not.
+func Test_Context_DoesNotEndWithTheUserContext(t *testing.T) {
 	t.Parallel()
 	ctx := servedCtx()
 	deadline := time.Now().Add(-time.Second)
 	user, cancel := context.WithDeadline(context.WithValue(context.Background(), ctxKey("k"), "v"), deadline)
 	defer cancel()
-	Offer(&offerCtx{user: user, rctx: ctx}, "", nil, false)
+	Offer(&offerCtx{user: user, rctx: ctx}, nil, "", nil, false)
 
 	var got []any
 	serve(ctx, func(_ http.ResponseWriter, r *http.Request) {
 		c := r.Context()
 		_, hasDeadline := c.Deadline()
-		got = []any{c.Value(ctxKey("k")), hasDeadline, c.Done() == ctx.Done(), c.Err(), context.Cause(c)}
+		got = []any{c.Value(ctxKey("k")), hasDeadline, isClosed(c.Done()), c.Err(), context.Cause(c)}
 	})
-	require.Equal(t, []any{"v", false, true, nil, nil}, got)
+	require.Equal(t, []any{"v", false, false, nil, nil}, got)
 
 	require.Nil(t, (&Context{}).Done(), "nothing handed over: a context that never ends")
 	require.NoError(t, (&Context{}).Err())
+}
+
+// detached hides the cancellation of a context, as code from before context.WithoutCancel does: context.Cause still
+// reports it.
+type detached struct {
+	context.Context //nolint:containedctx // what it hides the cancellation of
+}
+
+func (detached) Done() <-chan struct{} { return nil }
+func (detached) Err() error            { return nil }
+
+func newDetached() detached {
+	ctx, cancel := context.WithCancelCause(context.Background())
+	cancel(errors.New("client left"))
+	return detached{ctx}
+}
+
+// Test_Context_EndsWithTheHandler pins that the request context has ended by the time the adaptor returns, however the
+// handler did, and with it a context derived from it, for which nothing waits on a goroutine that would hand the end
+// on. Its values stay readable, and its cause is its own, whatever c.Context() holds.
+func Test_Context_EndsWithTheHandler(t *testing.T) {
+	t.Parallel()
+	for name, leave := range map[string]func(){
+		"returns": func() {},
+		"panics":  func() { panic("boom") },
+		"aborts":  func() { panic(http.ErrAbortHandler) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ctx := servedCtx()
+			ctx.SetUserValue(ctxKey("k"), "v")
+			Offer(&offerCtx{user: newDetached(), rctx: ctx}, nil, "", nil, false)
+			var (
+				c, derived context.Context
+				cancel     context.CancelFunc
+				running    []any
+			)
+			serve(ctx, func(_ http.ResponseWriter, r *http.Request) {
+				c = r.Context()
+				derived, cancel = context.WithCancel(context.WithValue(c, ctxKey("derived"), "d"))
+				running = []any{isClosed(c.Done()), c.Err(), derived.Err()}
+				leave()
+			})
+			defer cancel()
+			require.Equal(t, []any{false, nil, nil}, running)
+			require.ErrorIs(t, derived.Err(), context.Canceled)
+			require.True(t, isClosed(c.Done()))
+			require.ErrorIs(t, c.Err(), context.Canceled)
+			require.ErrorIs(t, context.Cause(c), context.Canceled)
+			require.Equal(t, "v", c.Value(ctxKey("k")))
+		})
+	}
+}
+
+// Test_Context_EndsWithAHandlerTheAdaptorLeft pins that the request context of a handler that still runs once the
+// adaptor returned, as one that flushed or hijacked the connection does, ends when that handler returns and not before.
+func Test_Context_EndsWithAHandlerTheAdaptorLeft(t *testing.T) {
+	t.Parallel()
+	for name, hijacks := range map[string]bool{"flushed": false, "hijacked": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			server, client := net.Pipe()
+			t.Cleanup(func() { require.NoError(t, client.Close()) })
+			ctx := new(fasthttp.RequestCtx)
+			ctx.Init2(server, nil, false)
+			contexts, release := make(chan context.Context, 1), make(chan struct{})
+			serve(ctx, func(w http.ResponseWriter, r *http.Request) {
+				if rc := http.NewResponseController(w); hijacks {
+					_, _, err := rc.Hijack()
+					assert.NoError(t, err)
+				} else {
+					assert.NoError(t, rc.Flush())
+				}
+				contexts <- r.Context()
+				<-release
+			})
+			c := apptest.Recv(t, contexts, 10*time.Second, "the handler did not go on")
+			derived, cancel := context.WithCancel(c)
+			defer cancel()
+			require.NoError(t, c.Err())
+			require.NoError(t, derived.Err())
+			close(release)
+			apptest.Recv(t, derived.Done(), 10*time.Second, "the context outlived the handler")
+			require.ErrorIs(t, c.Err(), context.Canceled)
+		})
+	}
+}
+
+// Test_Context_AskedOnceTheHandlerReturned pins that the request context has ended for what asks it only once the
+// handler returned, also where no server set the RequestCtx up, whose own Done panics then.
+func Test_Context_AskedOnceTheHandlerReturned(t *testing.T) {
+	t.Parallel()
+	for name, ctx := range map[string]*fasthttp.RequestCtx{"with a server": servedCtx(), "without a server": newCtx()} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var c context.Context
+			serve(ctx, func(_ http.ResponseWriter, r *http.Request) { c = r.Context() })
+			require.ErrorIs(t, c.Err(), context.Canceled)
+			require.True(t, isClosed(c.Done()))
+			require.ErrorIs(t, context.Cause(c), context.Canceled)
+			derived, cancel := context.WithCancel(c)
+			defer cancel()
+			require.ErrorIs(t, derived.Err(), context.Canceled)
+		})
+	}
+}
+
+// Test_Context_AskedAsTheHandlerReturns pins that the goroutines a handler left are all told of the end of its context
+// when they ask for it at the moment the handler returns, each before the others, before the end or after it.
+func Test_Context_AskedAsTheHandlerReturns(t *testing.T) {
+	t.Parallel()
+	const asking = 2
+	for range 500 {
+		told := make(chan error, asking)
+		var missing atomic.Int32
+		missing.Store(asking + 1)
+		meet := func() { // spins, so that the goroutines and the handler go on together
+			for missing.Add(-1); missing.Load() > 0; {
+				runtime.Gosched()
+			}
+		}
+		serve(servedCtx(), func(_ http.ResponseWriter, r *http.Request) {
+			for range asking {
+				go func() {
+					meet()
+					ctx, cancel := context.WithCancel(r.Context())
+					defer cancel()
+					<-ctx.Done()
+					told <- r.Context().Err()
+				}()
+			}
+			meet()
+		})
+		for range asking {
+			require.ErrorIs(t, apptest.Recv(t, told, 10*time.Second, "a goroutine still waits"), context.Canceled)
+		}
+	}
+}
+
+// shutdownSignal is an app of which Offer reads the shutdown signal.
+type shutdownSignal chan struct{}
+
+func (s shutdownSignal) ShutdownSignal() <-chan struct{} { return s }
+
+// Test_Context_EndsOnShutdown pins what ends the request context of a handler that still runs: the shutdown of the
+// server, or, once such a shutdown gave up waiting, after which the server leaves its channel closed and goes on
+// serving the connection, the next shutdown of the app. While that one runs, the context has ended from the start.
+func Test_Context_EndsOnShutdown(t *testing.T) {
+	t.Parallel()
+	app := make(shutdownSignal)
+	started, ended, answer := make(chan error, 1), make(chan error, 1), make(chan struct{})
+	adapted := NewFastHTTPHandler(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		started <- r.Context().Err()
+		<-r.Context().Done()
+		ended <- r.Context().Err()
+		<-answer
+	}))
+	server := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+		Offer(&offerCtx{user: context.Background(), rctx: ctx}, app, "", nil, false)
+		adapted(ctx)
+	}}
+	ln := fasthttputil.NewInmemoryListener()
+	served := make(chan error, 1)
+	go func() { served <- server.Serve(ln) }()
+	conn, err := ln.Dial()
+	require.NoError(t, err)
+	reader := bufio.NewReader(conn)
+
+	for _, tc := range []struct {
+		shutdown func()
+		atStart  error
+		name     string
+	}{
+		{name: "the server shuts down", shutdown: func() {
+			gaveUp, cancel := context.WithCancel(context.Background())
+			cancel()
+			assert.ErrorIs(t, server.ShutdownWithContext(gaveUp), context.Canceled)
+		}},
+		{name: "the app shuts down after a shutdown that gave up", shutdown: func() { close(app) }},
+		{name: "the app is shutting down", shutdown: func() {}, atStart: context.Canceled},
+	} {
+		_, err = io.WriteString(conn, "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
+		require.NoError(t, err, tc.name)
+		require.Equal(t, tc.atStart, apptest.Recv(t, started, 10*time.Second, tc.name), tc.name)
+		tc.shutdown()
+		require.ErrorIs(t, apptest.Recv(t, ended, 10*time.Second, tc.name), context.Canceled, tc.name)
+		answer <- struct{}{}
+		resp, err := http.ReadResponse(reader, nil)
+		require.NoError(t, err, tc.name)
+		require.Equal(t, http.StatusOK, resp.StatusCode, tc.name)
+		require.Empty(t, apptest.Body(t, resp), tc.name)
+	}
+	require.NoError(t, conn.Close())
+	require.NoError(t, server.Shutdown())
+	require.NoError(t, apptest.Recv(t, served, 10*time.Second))
 }
 
 // Test_Offer_CopiesValues pins that the offered values do not change with the buffer of the Fiber context they
@@ -123,7 +324,7 @@ func Test_Offer_CopiesValues(t *testing.T) {
 			ctx := newCtx()
 			Offer(&offerCtx{user: context.Background(), rctx: ctx, params: map[string]string{
 				"id": utils.UnsafeString(path[7:9]), "*1": utils.UnsafeString(path[16:]), "opt": "",
-			}}, "/users/:id/files/*", []string{"id", "*1", "opt"}, false)
+			}}, nil, "/users/:id/files/*", []string{"id", "*1", "opt"}, false)
 			copy(path, bytes.Repeat([]byte{'X'}, len(path)))
 
 			offered, ok := ctx.UserValue(handoffKey{}).(*Context)
@@ -171,7 +372,7 @@ func Test_NewFastHTTPHandler_PathValues(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			ctx := newCtx()
-			Offer(&offerCtx{user: context.Background(), rctx: ctx, params: tc.params}, "/pattern", tc.names, tc.unescape)
+			Offer(&offerCtx{user: context.Background(), rctx: ctx, params: tc.params}, nil, "/pattern", tc.names, tc.unescape)
 			got := map[string]string{}
 			var pattern string
 			serve(ctx, func(_ http.ResponseWriter, r *http.Request) {
@@ -205,7 +406,7 @@ func Test_NewFastHTTPHandler_ContainsPanic(t *testing.T) {
 	t.Parallel()
 	panics := http.HandlerFunc(func(http.ResponseWriter, *http.Request) { panic("boom") })
 	ctx := servedCtx()
-	offer := Offer(&offerCtx{user: context.Background(), rctx: ctx}, "", nil, false)
+	offer := Offer(&offerCtx{user: context.Background(), rctx: ctx}, nil, "", nil, false)
 	NewFastHTTPHandler(panics)(ctx)
 	require.EqualError(t, offer.Failure(), "net/http handler panicked")
 	require.EqualError(t, errors.Unwrap(offer.Failure()), "boom")

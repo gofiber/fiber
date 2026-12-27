@@ -347,6 +347,295 @@ func Test_SchemaOf_CustomMarshalers(t *testing.T) {
 	require.Empty(t, requireProp(t, props, "p"))
 }
 
+// byteRole is a byte that is written as its name.
+type byteRole uint8
+
+func (r byteRole) MarshalText() ([]byte, error) {
+	return []byte([]string{"admin", "editor"}[r]), nil
+}
+
+// byteSwitch is a byte whose schema has no type, as its MarshalJSON can write anything.
+type byteSwitch uint8
+
+func (s byteSwitch) MarshalJSON() ([]byte, error) { return strconv.AppendBool(nil, s != 0), nil }
+
+type byteListModel struct {
+	Roles    []byteRole            `json:"roles" xml:"roles" validate:"min=1,max=3"`
+	Teams    map[string][]byteRole `json:"teams" xml:"-"`
+	Switches []byteSwitch          `json:"switches" xml:"-"`
+	Data     []byte                `json:"data" xml:"-"`
+}
+
+func Test_OpenAPI_ListsOfBytesThatMarshalThemselves(t *testing.T) {
+	t.Parallel()
+	// encoding/json writes a []byte as base64, but calls the method of an element that has one.
+	body, err := json.Marshal(byteListModel{
+		Roles:    []byteRole{0, 1},
+		Teams:    map[string][]byteRole{"docs": {1}},
+		Switches: []byteSwitch{0, 1},
+		Data:     []byte{0, 1},
+	})
+	require.NoError(t, err)
+	require.JSONEq(t, `{"roles":["admin","editor"],"teams":{"docs":["editor"]},"switches":[false,true],"data":"AAE="}`, string(body))
+
+	roles := rfM{"type": "array", "items": rfM{"type": "string"}}
+	require.Equal(t, rfM{
+		"roles":    rfM{"type": "array", "items": rfM{"type": "string"}, "minItems": int64(1), "maxItems": int64(3)},
+		"teams":    rfM{"type": "object", "additionalProperties": roles},
+		"switches": rfM{"type": "array", "items": rfM{}},
+		"data":     rfM{"type": "string", "format": "byte"},
+	}, requireProps(t, SchemaOf(byteListModel{})))
+
+	// encoding/xml writes the bytes whatever their type, so its document stays as it was.
+	spec := rfSpec(t, func(app *fiber.App) {
+		Doc(app.Get("/users", listUsers)).Returns(fiber.StatusOK, byteListModel{}, fiber.MIMEApplicationXML)
+	})
+	xmlSchema := requireMap(t, modelSchemas(t, spec)["byteListModel_xml"])
+	require.Equal(t, "string", requireProp(t, requireProps(t, xmlSchema), "roles")["type"])
+}
+
+// byteLevel is a byte that is written as its name and read back from it.
+type byteLevel uint8
+
+func (byteLevel) MarshalText() ([]byte, error) { return []byte("low"), nil }
+
+func (*byteLevel) UnmarshalText([]byte) error { return nil }
+
+type byteListRequest struct {
+	Roles  []byteRole            `json:"roles" validate:"min=1,max=3"`
+	Teams  map[string][]byteRole `json:"teams"`
+	Levels []byteLevel           `json:"levels"`
+}
+
+type byteLevelRequest struct {
+	Levels []byteLevel `json:"levels"`
+}
+
+func Test_OpenAPI_ListsOfBytesInRequests(t *testing.T) {
+	t.Parallel()
+	// encoding/json reads the names only with an UnmarshalText or UnmarshalJSON. Without one it takes base64.
+	require.Error(t, json.Unmarshal([]byte(`{"roles":["admin"]}`), &byteListRequest{}))
+	require.NoError(t, json.Unmarshal([]byte(`{"roles":"AAE=","teams":{"docs":"AQ=="},"levels":["low"]}`), &byteListRequest{}))
+
+	spec := rfSpec(t, func(app *fiber.App) {
+		Doc(app.Post("/lists", listUsers)).Accepts(byteListRequest{}).Returns(fiber.StatusOK, byteListRequest{})
+		Doc(app.Post("/levels", listUsers)).Accepts(byteLevelRequest{}).Returns(fiber.StatusOK, byteLevelRequest{})
+	})
+	schemas := modelSchemas(t, spec)
+	list := rfM{"type": "array", "items": rfM{"type": "string"}}
+	base64 := rfM{"type": "string", "format": "byte"}
+	require.Equal(t, rfM{
+		"roles":  rfM{"type": "string", "format": "byte", "minLength": float64(4), "maxLength": float64(4)},
+		"teams":  rfM{"type": "object", "additionalProperties": base64},
+		"levels": list,
+	}, requireProps(t, requireMap(t, schemas["byteListRequest_request"])))
+	require.Equal(t, rfM{
+		"roles":  rfM{"type": "array", "items": rfM{"type": "string"}, "minItems": float64(1), "maxItems": float64(3)},
+		"teams":  rfM{"type": "object", "additionalProperties": list},
+		"levels": list,
+	}, requireProps(t, requireMap(t, schemas["byteListRequest"])))
+	require.Equal(t, rfM{"levels": list}, requireProps(t, requireMap(t, schemas["byteLevelRequest"])))
+	require.NotContains(t, schemas, "byteLevelRequest_request", "both directions have the same schema")
+}
+
+// byteListProvider describes itself with a Go model that lists such bytes.
+type byteListProvider struct {
+	Roles []byteRole `json:"roles"`
+}
+
+func (byteListProvider) OpenAPISchema() map[string]any {
+	return map[string]any{"type": "object", "properties": map[string]any{"roles": []byteRole{}}}
+}
+
+type byteListHolder struct {
+	Access byteListProvider `json:"access"`
+}
+
+// byteListMap is not a struct, so a holder has its schema inline.
+type byteListMap map[string][]byteRole
+
+func (byteListMap) OpenAPISchema() map[string]any {
+	return map[string]any{"type": "object", "additionalProperties": []byteRole{}}
+}
+
+type byteListMapHolder struct {
+	Access []byteListMap `json:"access"`
+}
+
+func Test_OpenAPI_ListsOfBytesInCustomSchemas(t *testing.T) {
+	t.Parallel()
+	spec := rfSpec(t, func(app *fiber.App) {
+		Doc(app.Post("/provider", listUsers)).Accepts(byteListProvider{}).Returns(fiber.StatusOK, byteListProvider{})
+		Doc(app.Post("/holder", listUsers)).Accepts(byteListHolder{}).Returns(fiber.StatusOK, byteListHolder{})
+		Doc(app.Post("/map", listUsers)).Accepts(byteListMapHolder{}).Returns(fiber.StatusOK, byteListMapHolder{})
+	})
+	schemas := modelSchemas(t, spec)
+	require.Equal(t, rfM{"roles": rfM{"type": "string", "format": "byte"}}, requireProps(t, requireMap(t, schemas["byteListProvider_request"])))
+	require.Equal(t, rfM{"roles": rfM{"type": "array", "items": rfM{"type": "string"}}}, requireProps(t, requireMap(t, schemas["byteListProvider"])))
+	require.Equal(t, rfM{"access": rfM{"$ref": "#/components/schemas/byteListProvider_request"}}, requireProps(t, requireMap(t, schemas["byteListHolder_request"])))
+	require.Equal(t, rfM{"access": rfM{"$ref": "#/components/schemas/byteListProvider"}}, requireProps(t, requireMap(t, schemas["byteListHolder"])))
+	access := func(name string) any {
+		return requireMap(t, requireProp(t, requireProps(t, requireMap(t, schemas[name])), "access")["items"])["additionalProperties"]
+	}
+	require.Equal(t, rfM{"type": "string", "format": "byte"}, access("byteListMapHolder_request"))
+	require.Equal(t, rfM{"type": "array", "items": rfM{"type": "string"}}, access("byteListMapHolder"))
+}
+
+type byteListPointers struct {
+	Access *byteListProvider `json:"access"`
+}
+
+type byteListPointerRoles struct {
+	Roles *[]byteRole `json:"roles"`
+}
+
+func Test_OpenAPI_ListsOfBytesBehindConfiguredPointers(t *testing.T) {
+	t.Parallel()
+	// A schema configured for a pointer type is never used, so it must not hide what the pointer leads to.
+	spec := rfSpec(t, func(app *fiber.App) {
+		Doc(app.Post("/provider", listUsers)).Accepts(byteListPointers{}).Returns(fiber.StatusOK, byteListPointers{})
+		Doc(app.Post("/roles", listUsers)).Accepts(byteListPointerRoles{}).Returns(fiber.StatusOK, byteListPointerRoles{})
+	}, Config{TypeSchemas: map[reflect.Type]any{
+		reflect.TypeFor[*byteListProvider](): map[string]any{"type": "string"},
+		reflect.TypeFor[*[]byteRole]():       map[string]any{"type": "string"},
+	}})
+	schemas := modelSchemas(t, spec)
+	for _, name := range []string{"byteListPointers", "byteListPointerRoles", "byteListProvider"} {
+		require.Contains(t, schemas, name)
+		require.Contains(t, schemas, name+"_request")
+	}
+}
+
+type byteListBase struct {
+	Trace string     `query:"trace"`
+	Roles []byteRole `json:"roles"`
+}
+
+type byteListEmbedder struct {
+	byteListBase
+	Age int `json:"age"`
+}
+
+type byteListOther struct {
+	Note string `json:"note"`
+}
+
+func (byteListOther) OpenAPISchema() map[string]any { return map[string]any{"type": "object"} }
+
+// byteListTwoProviders has no OpenAPISchema method, as Go promotes neither of the two.
+type byteListTwoProviders struct {
+	byteListOther
+	byteListProvider
+}
+
+func Test_OpenAPI_ListsOfBytesInEmbeddedStructsWithTheirOwnSchema(t *testing.T) {
+	t.Parallel()
+	require.Error(t, json.Unmarshal([]byte(`{"roles":["admin"],"age":36}`), &byteListEmbedder{}))
+	require.NoError(t, json.Unmarshal([]byte(`{"roles":"AAE=","age":36}`), &byteListEmbedder{}))
+
+	spec := rfSpec(t, func(app *fiber.App) {
+		Doc(app.Post("/configured", listUsers)).Accepts(byteListEmbedder{}).Returns(fiber.StatusOK, byteListEmbedder{})
+		Doc(app.Post("/providers", listUsers)).Accepts(byteListTwoProviders{}).Returns(fiber.StatusOK, byteListTwoProviders{})
+	}, Config{TypeSchemas: map[reflect.Type]any{
+		reflect.TypeFor[byteListBase](): map[string]any{"type": "object"},
+	}})
+	schemas := modelSchemas(t, spec)
+	for _, name := range []string{"byteListEmbedder", "byteListTwoProviders"} {
+		request := requireProps(t, requireMap(t, schemas[name+"_request"]))
+		require.Equal(t, rfM{"type": "string", "format": "byte"}, requireProp(t, request, "roles"), name)
+		require.NotContains(t, request, "Trace", "a body does not set a field that is only bound from the query")
+		require.Equal(t, rfM{"type": "array", "items": rfM{"type": "string"}}, requireProp(t, requireProps(t, requireMap(t, schemas[name])), "roles"), name)
+	}
+}
+
+func Test_OpenAPI_ListsOfBytesInParameterContent(t *testing.T) {
+	t.Parallel()
+	spec := rfSpec(t, func(app *fiber.App) {
+		Doc(app.Get("/users", listUsers)).AddParameter(RouteParameter{
+			Name: "filter", In: ParamInQuery,
+			Content: map[string]RouteMediaType{fiber.MIMEApplicationJSON: {Schema: byteListRequest{}}},
+		}).Returns(fiber.StatusOK, byteListRequest{})
+	})
+	schemas := modelSchemas(t, spec)
+	require.Equal(t, "string", requireProp(t, requireProps(t, requireMap(t, schemas["byteListRequest_parameter"])), "roles")["type"])
+	require.Equal(t, "array", requireProp(t, requireProps(t, requireMap(t, schemas["byteListRequest"])), "roles")["type"], "the response is described after the parameter")
+}
+
+type locationTaggedFilter struct {
+	Term  string     `query:"term"`
+	Roles []byteRole `json:"roles"`
+}
+
+func Test_OpenAPI_ParameterContentKeepsFieldsOfOtherLocations(t *testing.T) {
+	t.Parallel()
+	// JSON reads a field tagged for another location in the content of a parameter, where no parameter describes it.
+	spec := rfSpec(t, func(app *fiber.App) {
+		Doc(app.Post("/users", listUsers)).AddParameter(RouteParameter{
+			Name: "filter", In: ParamInQuery,
+			Content: map[string]RouteMediaType{fiber.MIMEApplicationJSON: {Schema: locationTaggedFilter{}}},
+		}).Accepts(locationTaggedFilter{}).Returns(fiber.StatusOK, locationTaggedFilter{})
+	})
+	schemas := modelSchemas(t, spec)
+	require.Contains(t, requireProps(t, requireMap(t, schemas["locationTaggedFilter"])), "Term")
+	require.NotContains(t, requireProps(t, requireMap(t, schemas["locationTaggedFilter_request"])), "Term")
+	parameter := requireProps(t, requireMap(t, schemas["locationTaggedFilter_parameter"]))
+	require.Contains(t, parameter, "Term")
+	require.Equal(t, "string", requireProp(t, parameter, "roles")["type"])
+}
+
+// byteRoles reads the names that byteRole cannot read itself.
+type byteRoles []byteRole
+
+func (r *byteRoles) UnmarshalJSON(data []byte) error {
+	var names []string
+	err := json.Unmarshal(data, &names)
+	*r = make(byteRoles, len(names))
+	return err //nolint:wrapcheck // the test only needs to know that it failed
+}
+
+type byteRolesRequest struct {
+	Roles byteRoles `json:"roles"`
+}
+
+func Test_OpenAPI_ListsOfBytesWithTheirOwnDecoder(t *testing.T) {
+	t.Parallel()
+	require.NoError(t, json.Unmarshal([]byte(`{"roles":["admin"]}`), &byteRolesRequest{}))
+	require.Error(t, json.Unmarshal([]byte(`{"roles":"AA=="}`), &byteRolesRequest{}))
+
+	spec := rfSpec(t, func(app *fiber.App) {
+		Doc(app.Post("/roles", listUsers)).Accepts(byteRolesRequest{}).Returns(fiber.StatusOK, byteRolesRequest{})
+	})
+	schemas := modelSchemas(t, spec)
+	require.Equal(t, rfM{"roles": rfM{"type": "array", "items": rfM{"type": "string"}}}, requireProps(t, requireMap(t, schemas["byteRolesRequest"])))
+	require.NotContains(t, schemas, "byteRolesRequest_request", "both directions have the same schema")
+}
+
+// byteListRecursiveRequest has a list with no last element type next to a list of bytes.
+type byteListRecursiveRequest struct {
+	Nodes recursiveNodes `json:"nodes"`
+	Roles []byteRole     `json:"roles"`
+}
+
+func Test_OpenAPI_ListsOfBytesNextToARecursiveList(t *testing.T) {
+	t.Parallel()
+	spec := rfSpec(t, func(app *fiber.App) {
+		Doc(app.Post("/nodes", listUsers)).Accepts(byteListRecursiveRequest{}).Returns(fiber.StatusOK, byteListRecursiveRequest{})
+		Doc(app.Post("/only-nodes", listUsers)).Accepts(recursiveBody{}).Returns(fiber.StatusOK, recursiveBody{})
+	})
+	schemas := modelSchemas(t, spec)
+	nodes := rfM{"type": "array", "items": rfM{"type": "array"}}
+	require.Equal(t, rfM{
+		"nodes": nodes,
+		"roles": rfM{"type": "array", "items": rfM{"type": "string"}},
+	}, requireProps(t, requireMap(t, schemas["byteListRecursiveRequest"])))
+	require.Equal(t, rfM{
+		"nodes": nodes,
+		"roles": rfM{"type": "string", "format": "byte"},
+	}, requireProps(t, requireMap(t, schemas["byteListRecursiveRequest_request"])))
+	require.Equal(t, rfM{"nodes": nodes}, requireProps(t, requireMap(t, schemas["recursiveBody"])))
+	require.NotContains(t, schemas, "recursiveBody_request", "both directions have the same schema")
+}
+
 type validateStructure struct {
 	Scores  map[string]int    `json:"scores" validate:"dive,keys,min=2,endkeys,gte=1"`
 	Pointer *string           `json:"pointer" validate:"omitempty,min=3"`
@@ -773,6 +1062,29 @@ func Test_OpenAPI_TypesDescribeThemselves(t *testing.T) {
 	require.NotPanics(t, func() { New(Config{TypeSchemas: map[reflect.Type]any{reflect.TypeFor[duration](): cat{}}}) })
 }
 
+func Test_OpenAPI_TypeSchemasAcceptReflectTypes(t *testing.T) {
+	t.Parallel()
+	specOf := func(schemaOf func(cat, dog any) any, cat, dog any) map[string]any {
+		cfg := Config{TypeSchemas: map[reflect.Type]any{reflect.TypeFor[duration](): schemaOf(cat, dog)}}
+		return rfSpec(t, func(app *fiber.App) { Doc(app.Get("/invoices", listUsers)).Returns(fiber.StatusOK, invoice{}) }, cfg)
+	}
+	for name, schemaOf := range map[string]func(cat, dog any) any{
+		"the schema itself": func(cat, _ any) any { return cat },
+		"items":             func(cat, _ any) any { return map[string]any{"type": "array", "items": cat} },
+		"properties":        func(cat, _ any) any { return map[string]any{"properties": map[string]any{"pet": cat}} },
+		"oneOf and discriminator mapping": func(cat, dog any) any {
+			return WithDiscriminator(OneOf(cat, dog), "kind", map[string]any{"cat": cat, "dog": dog})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			want := specOf(schemaOf, cat{}, dog{})
+			require.Contains(t, modelSchemas(t, want), "cat")
+			require.Equal(t, want, specOf(schemaOf, reflect.TypeFor[cat](), reflect.TypeFor[dog]()))
+		})
+	}
+}
+
 func Test_OpenAPI_SchemaOfUsesTheProvider(t *testing.T) {
 	t.Parallel()
 	require.Equal(t, "string", SchemaOf(decimal{})["type"])
@@ -1124,6 +1436,28 @@ func Test_OpenAPI_TagValueCommaLimitation(t *testing.T) {
 	require.Equal(t, true, prop("flagged")["deprecated"])
 }
 
+type enumListModel struct {
+	Labels map[string]string `json:"labels" openapi:"enum:a|b"`
+	Status string            `json:"status" query:"status" openapi:"enum:open|closed"`
+	States []string          `json:"states" query:"states" openapi:"enum:open|closed,uniqueItems"`
+	Sizes  []int             `json:"sizes" query:"sizes" openapi:"enum:1|2"`
+	Grid   [][]string        `json:"grid" openapi:"enum:x|y"`
+}
+
+func Test_OpenAPI_EnumOfListsConstrainsTheElements(t *testing.T) {
+	t.Parallel()
+	require.Equal(t, rfM{
+		"labels": rfM{"type": "object", "additionalProperties": rfM{"type": "string", "enum": []any{"a", "b"}}},
+		"status": rfM{"type": "string", "enum": []any{"open", "closed"}},
+		"states": rfM{"type": "array", "items": rfM{"type": "string", "enum": []any{"open", "closed"}}, "uniqueItems": true},
+		"sizes":  rfM{"type": "array", "items": rfM{"type": "integer", "enum": []any{int64(1), int64(2)}}},
+		"grid":   rfM{"type": "array", "items": rfM{"type": "array", "items": rfM{"type": "string", "enum": []any{"x", "y"}}}},
+	}, requireProps(t, SchemaOf(enumListModel{})))
+
+	params, _ := paramsOf(t, ParamInQuery, "/a", enumListModel{})
+	require.Equal(t, rfM{"type": "array", "items": rfM{"type": "integer", "enum": []any{1.0, 2.0}}}, params["query:sizes"]["schema"])
+}
+
 // validateText is a byte slice that encoding/json writes through MarshalText as its plain text.
 type validateText []byte
 
@@ -1152,6 +1486,262 @@ func Test_OpenAPI_ValidateRulesOnByteSlicesWrittenAsText(t *testing.T) {
 		"ne":    rfM{"type": "string"},
 		"eq_in": rfM{"type": "array", "items": rfM{"type": "string"}},
 	}, requireProps(t, SchemaOf(validateTextModel{})))
+}
+
+// validateLevel is a number that is written and read as its name.
+type validateLevel int
+
+func (l validateLevel) MarshalText() ([]byte, error) {
+	return []byte([]string{"unset", "debug", "info", "critical"}[l]), nil
+}
+
+func (l *validateLevel) UnmarshalText(text []byte) error {
+	*l = validateLevel(slices.Index([]string{"unset", "debug", "info", "critical"}, string(text)))
+	return nil
+}
+
+// validateSwitch is a number whose schema has no type, as its MarshalJSON can write anything.
+type validateSwitch int
+
+func (validateSwitch) MarshalJSON() ([]byte, error) { return []byte(`"on"`), nil }
+
+// validateID is an array that is written as a text longer than it.
+type validateID [16]byte
+
+func (validateID) MarshalText() ([]byte, error) {
+	return []byte("0123456789abcdef0123456789abcdef"), nil
+}
+
+type validateOwnFormModel struct {
+	Pointer *validateLevel           `json:"pointer" validate:"omitempty,min=1,max=3"`
+	Map     map[string]validateLevel `json:"map" validate:"dive,oneof=1 2 3"`
+	List    []validateLevel          `json:"list" validate:"min=1,dive,min=1,max=3"`
+	Bounds  validateLevel            `json:"bounds" validate:"min=1,max=3"`
+	Gt      validateLevel            `json:"gt" validate:"gt=0,lt=4"`
+	OneOf   validateLevel            `json:"one_of" validate:"oneof=1 2 3"`
+	Eq      validateLevel            `json:"eq" validate:"eq=1"`
+	Ne      validateLevel            `json:"ne" validate:"ne=1"`
+	Numeric validateLevel            `json:"numeric" validate:"numeric"`
+	Switch  validateSwitch           `json:"switch" validate:"oneof=0 1"`
+	ID      validateID               `json:"id" validate:"len=16"`
+	UUID    validateID               `json:"uuid" validate:"uuid"`
+	Plain   int                      `json:"plain" validate:"oneof=1 2 3,min=1,max=3"`
+}
+
+func Test_OpenAPI_ValidateRulesOnValuesWithTheirOwnForm(t *testing.T) {
+	t.Parallel()
+	// The validator compares the number, or the length of the array, not the text it is written as.
+	text := rfM{"type": "string"}
+	require.Equal(t, map[string]any{
+		"bounds":  text,
+		"gt":      text,
+		"one_of":  text,
+		"eq":      text,
+		"ne":      text,
+		"numeric": text,
+		"pointer": text,
+		"list":    rfM{"type": "array", "minItems": int64(1), "items": text},
+		"map":     rfM{"type": "object", "additionalProperties": text},
+		"switch":  rfM{},
+		"id":      text,
+		"uuid":    rfM{"type": "string", "format": "uuid"},
+		"plain":   rfM{"type": "integer", "enum": []any{int64(1), int64(2), int64(3)}, "minimum": int64(1), "maximum": int64(3)},
+	}, requireProps(t, SchemaOf(validateOwnFormModel{})))
+}
+
+// validateNamed is a validateLevel that hands the validator its name.
+type validateNamed int
+
+func (n validateNamed) MarshalText() ([]byte, error) { return validateLevel(n).MarshalText() }
+
+func (n validateNamed) ValidatorValue() any {
+	text, err := n.MarshalText()
+	if err != nil {
+		return nil
+	}
+	return string(text)
+}
+
+// validateNamedPointer hands the validator its name only behind a pointer.
+type validateNamedPointer int
+
+func (validateNamedPointer) MarshalText() ([]byte, error) { return []byte("debug"), nil }
+
+func (*validateNamedPointer) ValidatorValue() any { return "debug" }
+
+// validateQuoted is written as a number, whatever it hands the validator.
+type validateQuoted int
+
+func (validateQuoted) ValidatorValue() any { return "debug" }
+
+// validateFlag is a boolean that is written as a text.
+type validateFlag bool
+
+func (validateFlag) MarshalText() ([]byte, error) { return []byte("on"), nil }
+
+// validateRate, validateMonth, validateCount and validateCode are written as texts that look like numbers.
+type (
+	validateRate  float64
+	validateMonth int
+	validateCount uint
+	validateCode  [4]byte
+)
+
+func (validateRate) MarshalText() ([]byte, error) { return []byte("0.07"), nil }
+
+func (validateMonth) MarshalText() ([]byte, error) { return []byte("01"), nil }
+
+func (validateCount) MarshalText() ([]byte, error) { return []byte("01"), nil }
+
+func (validateCode) MarshalText() ([]byte, error) { return []byte("0001"), nil }
+
+type validateOneOfTextModel struct {
+	Rate       validateRate  `json:"rate" validate:"oneof=0.07 0.19"`
+	RateEq     validateRate  `json:"rate_eq" validate:"eq=0.07"`
+	Month      validateMonth `json:"month" validate:"oneof=01 04 07 10"`
+	MonthPlain validateMonth `json:"month_plain" validate:"oneof=1 4 7 10"`
+	Count      validateCount `json:"count" validate:"oneof=01 10"`
+	CountPlain validateCount `json:"count_plain" validate:"oneof=1 10"`
+	Code       validateCode  `json:"code" validate:"oneof=0001 0002"`
+	CodeLen    validateCode  `json:"code_len" validate:"eq=4"`
+}
+
+func Test_OpenAPI_ValidateOneOfOnTextsThatLookLikeNumbers(t *testing.T) {
+	t.Parallel()
+	// oneof compares an integer with its plain decimal text and reads no other kind, eq reads all of these.
+	text, texts := rfM{"type": "string"}, func(values ...any) rfM { return rfM{"type": "string", "enum": values} }
+	require.Equal(t, map[string]any{
+		"rate":        texts("0.07", "0.19"),
+		"rate_eq":     text,
+		"month":       texts("01", "04", "07", "10"),
+		"month_plain": text,
+		"count":       texts("01", "10"),
+		"count_plain": text,
+		"code":        texts("0001", "0002"),
+		"code_len":    text,
+	}, requireProps(t, SchemaOf(validateOneOfTextModel{})))
+}
+
+// validateDocumented is a number whose text form only its schema tells.
+type validateDocumented int
+
+func (validateDocumented) OpenAPISchema() map[string]any { return map[string]any{"type": "string"} }
+
+// validateDocumentedValuer is a validateDocumented that hands the validator its text.
+type validateDocumentedValuer int
+
+func (validateDocumentedValuer) OpenAPISchema() map[string]any {
+	return map[string]any{"type": "string"}
+}
+
+func (validateDocumentedValuer) ValidatorValue() any { return "debug" }
+
+func Test_OpenAPI_ValidateRulesOnTextToldByTheSchema(t *testing.T) {
+	t.Parallel()
+	type filter struct {
+		Valuer validateDocumentedValuer `query:"valuer" json:"valuer" validate:"oneof=debug info,max=5"`
+		Quoted validateDocumentedValuer `query:"quoted" json:"quoted,string" validate:"oneof=debug info,max=5"`
+		Func   validateDocumented       `query:"func" json:"func" validate:"oneof=debug info"`
+		Number validateDocumented       `query:"number" json:"number" validate:"oneof=1 2,max=5"`
+		Wait   time.Duration            `query:"wait" json:"wait" validate:"ne=0s"`
+	}
+	cfg := Config{TypeSchemas: map[reflect.Type]any{reflect.TypeFor[time.Duration](): map[string]any{"type": "string"}}}
+	spec := rfSpec(t, func(app *fiber.App) {
+		Doc(app.Post("/logs", listUsers)).Params(ParamInQuery, filter{}).Accepts(filter{})
+	}, cfg)
+	valuer := rfM{"type": "string", "enum": []any{"debug", "info"}, "maxLength": float64(5)}
+	want := map[string]any{
+		"valuer": valuer,
+		"quoted": valuer,
+		"func":   rfM{"type": "string", "enum": []any{"debug", "info"}},
+		"number": rfM{"type": "string"},
+		"wait":   rfM{"type": "string", "not": rfM{"enum": []any{"0s"}}},
+	}
+	operation := requireMap(t, requireMap(t, requireMap(t, spec["paths"])["/logs"])["post"])
+	params := map[string]any{}
+	for _, param := range requireSlice(t, operation["parameters"]) {
+		name, ok := requireMap(t, param)["name"].(string)
+		require.True(t, ok)
+		params[name] = requireMap(t, param)["schema"]
+	}
+	require.Equal(t, want, params)
+	// Only JSON has the string option, which quotes the number instead of writing the text.
+	want["quoted"] = rfM{"type": "string"}
+	require.Equal(t, want, requireProps(t, requireMap(t, modelSchemas(t, spec)["filter"])))
+}
+
+// validateReadQuoted is written as a number, but reads itself from a text and hands the validator one.
+type validateReadQuoted int
+
+func (*validateReadQuoted) UnmarshalText([]byte) error { return nil }
+
+func (validateReadQuoted) ValidatorValue() any { return "debug" }
+
+type validateTextValueModel struct {
+	PointerTwice  **validateNamedPointer `json:"pointer_twice" validate:"max=5"`
+	PointerValuer *validateNamedPointer  `json:"pointer_valuer" validate:"max=5"`
+	List          []validateNamed        `json:"list" validate:"dive,ne=unset"`
+	OneOf         validateLevel          `json:"one_of" validate:"oneof=debug info critical"`
+	Eq            validateLevel          `json:"eq" validate:"eq=debug"`
+	Ne            validateLevel          `json:"ne" validate:"ne=unset"`
+	Bounds        validateLevel          `json:"bounds" validate:"oneof=debug info,max=5"`
+	Valuer        validateNamed          `json:"valuer" validate:"oneof=debug info,max=5"`
+	Pattern       validateNamed          `json:"pattern" validate:"startswith=de"`
+	ValueValuer   validateNamedPointer   `json:"value_valuer" validate:"max=5"`
+	Quoted        validateQuoted         `json:"quoted,string" validate:"oneof=debug info,max=5"`
+	ReadQuoted    validateReadQuoted     `json:"read_quoted,string" validate:"oneof=debug info,max=5"`
+	Plain         int                    `json:"plain,string" validate:"oneof=debug info"`
+	Switch        validateSwitch         `json:"switch" validate:"oneof=on off"`
+	ID            validateID             `json:"id" validate:"ne=0123456789abcdef0123456789abcdef"`
+	Flag          validateFlag           `json:"flag" validate:"eq=on"`
+	FlagValue     validateFlag           `json:"flag_value" validate:"eq=true"`
+}
+
+func Test_OpenAPI_ValidateRulesOnTextHandedToTheValidator(t *testing.T) {
+	t.Parallel()
+	// The validator compares the text of a type with a ValidatorValue method or a RegisterCustomTypeFunc function. The
+	// schema only sees the method, and tells the function by a value that the Go kind cannot hold.
+	text, texts := rfM{"type": "string"}, func(values ...any) rfM { return rfM{"type": "string", "enum": values} }
+	not := func(value any) rfM { return rfM{"type": "string", "not": rfM{"enum": []any{value}}} }
+	require.Equal(t, map[string]any{
+		"one_of":         texts("debug", "info", "critical"),
+		"eq":             texts("debug"),
+		"ne":             not("unset"),
+		"bounds":         texts("debug", "info"),
+		"valuer":         rfM{"type": "string", "enum": []any{"debug", "info"}, "maxLength": int64(5)},
+		"list":           rfM{"type": "array", "items": not("unset")},
+		"pattern":        rfM{"type": "string", "pattern": "^de"},
+		"pointer_valuer": rfM{"type": "string", "maxLength": int64(5)},
+		"pointer_twice":  rfM{"type": "string", "maxLength": int64(5)},
+		"value_valuer":   text,
+		"read_quoted":    text,
+		"quoted":         text,
+		"plain":          text,
+		"switch":         rfM{"enum": []any{"on", "off"}},
+		"id":             not("0123456789abcdef0123456789abcdef"),
+		"flag":           texts("on"),
+		"flag_value":     text,
+	}, requireProps(t, SchemaOf(validateTextValueModel{})))
+}
+
+func Test_OpenAPI_ValidateRulesOnParametersReadFromText(t *testing.T) {
+	t.Parallel()
+	type filter struct {
+		Level validateLevel `query:"level" validate:"oneof=1 2 3"`
+		Name  validateLevel `query:"name" validate:"oneof=debug info"`
+		Plain int           `query:"plain" validate:"oneof=1 2 3"`
+	}
+	spec := rfSpec(t, func(app *fiber.App) { Doc(app.Get("/logs", listUsers)).Params(ParamInQuery, filter{}) })
+	operation := requireMap(t, requireMap(t, requireMap(t, spec["paths"])["/logs"])["get"])
+	schemas := map[any]any{}
+	for _, param := range requireSlice(t, operation["parameters"]) {
+		schemas[requireMap(t, param)["name"]] = requireMap(t, param)["schema"]
+	}
+	require.Equal(t, map[any]any{
+		"level": rfM{"type": "string"},
+		"name":  rfM{"type": "string", "enum": []any{"debug", "info"}},
+		"plain": rfM{"type": "integer", "enum": []any{float64(1), float64(2), float64(3)}},
+	}, schemas)
 }
 
 type validateEdgeModel struct {

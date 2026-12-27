@@ -6,16 +6,19 @@ package fiber
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
 	"math/bits"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 
+	"github.com/gofiber/fiber/v3/internal/bodystream"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/finish"
 	"github.com/gofiber/fiber/v3/internal/urlnorm"
@@ -113,6 +116,7 @@ type Route struct { // betteralign:ignore - see below
 	autoHead      bool // Automatically generated HEAD route
 	caseSensitive bool // Whether parameter matching is case-sensitive
 	unescapePath  bool // Whether request routing decodes escaped slashes
+	strictRouting bool // Whether request routing keeps trailing slashes
 
 	routeParser routeParser // Parameter parser
 
@@ -285,7 +289,8 @@ func (t *routeTree) lookup(hash int) (routes []*Route, filter *bucketFilter) {
 // case-insensitive by default, case-sensitive when CaseSensitive is true.
 // Parameter values are percent-encoded using URL path-segment rules.
 // A value the router would cut at the text following its named parameter, such as
-// "a.b" for ":name" in ":name.:ext", returns ErrRouteNotRepresentable.
+// "a.b" for ":name" in ":name.:ext", returns ErrRouteNotRepresentable, and so do values
+// of adjacent parameters the router would split elsewhere, such as "USD" in ":symbol:amount".
 // Dot-containing values that form a dot-only path segment, and slashes that
 // UnescapePath would decode outside a parameter's match, return ErrRouteNotRepresentable.
 // With UnescapePath, a '%', '?' or '#' in the route path is percent-encoded; without
@@ -342,8 +347,9 @@ func buildRouteURL(route *Route, params Map) (string, error) {
 	buf := bytebufferpool.Get()
 	defer bytebufferpool.Put(buf)
 	checkDotSegments := false
+	adjacentParams := false
 
-	for _, segment := range route.routeParser.segs {
+	for i, segment := range route.routeParser.segs {
 		if !segment.IsParam {
 			// constEscapes keeps the scan off the path of routes whose constants
 			// hold none of these bytes.
@@ -369,38 +375,9 @@ func buildRouteURL(route *Route, params Map) (string, error) {
 			continue
 		}
 
-		var (
-			val   any
-			found bool
-		)
+		adjacentParams = adjacentParams || (i > 0 && route.routeParser.segs[i-1].IsParam)
 
-		// Prefer an exact parameter name match
-		if val, found = params[segment.ParamName]; !found && !route.caseSensitive {
-			// Fall back to a case-insensitive match using a deterministic winner
-			var matchedKey string
-			foundMatch := false
-			for key := range params {
-				if utils.EqualFold(key, segment.ParamName) && (!foundMatch || key < matchedKey) {
-					matchedKey = key
-					foundMatch = true
-				}
-			}
-			if foundMatch {
-				val = params[matchedKey]
-				found = true
-			}
-		}
-
-		// For greedy parameters, fall back to generic greedy keys
-		if !found && segment.IsGreedy {
-			for _, greedyKey := range preferredGreedyParameters(segment.ParamName) {
-				if val, found = params[greedyKey]; found {
-					break
-				}
-			}
-		}
-
-		if found {
+		if val, found := route.urlParam(segment, params); found {
 			value := utils.ToString(val)
 			if !checkDotSegments {
 				if segment.IsGreedy {
@@ -433,7 +410,92 @@ func buildRouteURL(route *Route, params Map) (string, error) {
 	if checkDotSegments && route.urlHasDotSegment(buf.B) {
 		return "", ErrRouteNotRepresentable
 	}
-	return urlnorm.RootedPath(buf.String()), nil
+	location := urlnorm.RootedPath(buf.String())
+	if adjacentParams && !route.paramsRoundTrip(location, params) {
+		return "", ErrRouteNotRepresentable
+	}
+	return location, nil
+}
+
+// urlParam looks up the value params holds for segment, as described at buildRouteURL.
+func (r *Route) urlParam(segment *routeSegment, params Map) (any, bool) {
+	// Prefer an exact parameter name match
+	val, found := params[segment.ParamName]
+	if !found && !r.caseSensitive {
+		// Fall back to a case-insensitive match using a deterministic winner
+		var matchedKey string
+		for key := range params {
+			if utils.EqualFold(key, segment.ParamName) && (!found || key < matchedKey) {
+				matchedKey = key
+				found = true
+			}
+		}
+		if found {
+			val = params[matchedKey]
+		}
+	}
+
+	// For greedy parameters, fall back to generic greedy keys
+	if !found && segment.IsGreedy {
+		for _, greedyKey := range preferredGreedyParameters(segment.ParamName) {
+			if val, found = params[greedyKey]; found {
+				break
+			}
+		}
+	}
+	return val, found
+}
+
+// paramsRoundTrip reports whether the router reads the values of params back from location.
+// A parameter directly before another one takes a single byte, and an optional one may yield it.
+func (r *Route) paramsRoundTrip(location string, params Map) bool {
+	pathBytes := []byte(location)
+	if r.unescapePath {
+		pathBytes = unescapePath(pathBytes)
+	} else {
+		pathBytes = unescapeSafePath(pathBytes)
+	}
+	path := utils.UnsafeString(pathBytes)
+	detectionPath := path
+	if !r.caseSensitive {
+		detectionPath = utilsstrings.ToLower(path)
+	}
+	if !r.strictRouting {
+		detectionPath = cmp.Or(utils.TrimRight(detectionPath, slashDelimiter), "/")
+	}
+
+	var matched [maxParams]string
+	if !r.routeParser.getMatch(detectionPath, path, &matched, r.use) {
+		return false
+	}
+
+	i := 0
+	for _, segment := range r.routeParser.segs {
+		if !segment.IsParam {
+			continue
+		}
+		want := ""
+		if val, found := r.urlParam(segment, params); found {
+			want = utils.ToString(val)
+		}
+		if segment.IsGreedy && segment.IsLast && !r.strictRouting {
+			// The router drops these slashes for every wildcard, which says nothing about the split.
+			want = utils.TrimRight(want, slashDelimiter)
+		}
+		if !r.unescapePath {
+			// The router matches and returns the value as escaped in the URL.
+			if segment.IsGreedy {
+				want = string(utils.AppendPathSegmentsEscape(nil, want))
+			} else {
+				want = string(utils.AppendPathEscape(nil, want))
+			}
+		}
+		if matched[i] != want {
+			return false
+		}
+		i++
+	}
+	return true
 }
 
 // appendRouteConstEscape appends the route constant c, writing '%', '?' and '#' as
@@ -1033,7 +1095,13 @@ func (app *App) defaultRequestHandler(rctx *fasthttp.RequestCtx) {
 		app.customRequestHandler(rctx)
 		return
 	}
-	defer app.releaseDefaultCtx(ctx)
+	upload, size := uploadOf(&rctx.Request)
+	defer func() {
+		if app.IsShuttingDown() {
+			closeConnection(rctx, upload, size)
+		}
+		app.releaseDefaultCtx(ctx)
+	}()
 
 	// Check if the HTTP method is valid
 	if ctx.methodInt == -1 {
@@ -1085,7 +1153,13 @@ func (app *App) defaultRequestHandler(rctx *fasthttp.RequestCtx) {
 
 func (app *App) customRequestHandler(rctx *fasthttp.RequestCtx) {
 	ctx := app.AcquireCtx(rctx)
-	defer app.ReleaseCtx(ctx)
+	upload, size := uploadOf(&rctx.Request)
+	defer func() {
+		if app.IsShuttingDown() {
+			closeConnection(rctx, upload, size)
+		}
+		app.ReleaseCtx(ctx)
+	}()
 
 	// Check if the HTTP method is valid
 	if ctx.getMethodInt() == -1 {
@@ -1133,6 +1207,56 @@ func (app *App) customRequestHandler(rctx *fasthttp.RequestCtx) {
 	if !ctx.IsAbandoned() && finish.Needed(rctx.Response.StatusCode()) {
 		finish.Response(rctx)
 	}
+}
+
+// closeConnection makes the response the last one on its connection, and tells the client so with "Connection: close"
+// (RFC 9112 Section 9.6). Both request handlers call it on every way out while the app shuts down. Otherwise the client
+// could send its next request just as the connection closes. With the field, it opens a new connection, which a load
+// balancer sends to another instance. upload and size come from uploadOf.
+func closeConnection(rctx *fasthttp.RequestCtx, upload io.Reader, size int) {
+	if resp := rctx.LastTimeoutErrorResponse(); resp != nil {
+		// fasthttp sends this response. The handler that timed out may still be writing to rctx.Response.
+		resp.SetConnectionClose()
+	} else if !rctx.Hijacked() && !uploadLeft(rctx, upload, size) {
+		// Two kinds of connection have to stay open. fasthttp hands over a hijacked one, such as a WebSocket, only
+		// if its response does not close it. If the handler left an upload unread, fasthttp drops the rest only on a
+		// connection that stays open. Closing it with unread data resets it, and the client can lose the response.
+		rctx.Response.SetConnectionClose()
+	}
+}
+
+// uploadOf returns the body stream of a request and the declared length of the body, which is negative if the body is
+// chunked. The length is 0 without a stream. A handler can change both, so they are looked up before the handlers run.
+//
+// It runs for every request, so it is kept small enough for the compiler to inline it.
+func uploadOf(req *fasthttp.Request) (upload io.Reader, size int) { //nolint:nonamedreturns // gocritic's unnamedResult asks for names
+	if req.IsBodyStream() {
+		return req.BodyStream(), req.Header.ContentLength()
+	}
+	return nil, 0
+}
+
+// uploadLeft reports whether some of the request's body may still have to be received. upload and size come from
+// uploadOf.
+func uploadLeft(rctx *fasthttp.RequestCtx, upload io.Reader, size int) bool {
+	if size == 0 {
+		return false
+	}
+	// upload can be asked with an empty read, which returns io.EOF once nothing is left. There are three exceptions.
+	// The read of a chunked body can wait for the client, and so can that of a stream which fasthttp's server did not
+	// set up (ConnRequestNum is 0). A response stream may be reading upload on another goroutine.
+	if size > 0 && rctx.ConnRequestNum() != 0 && !rctx.Response.IsBodyStream() {
+		_, err := upload.Read(nil)
+		return !errors.Is(err, io.EOF)
+	}
+	// In those cases, nothing is left if c.Body() has read upload to its end. The body on the request does not tell,
+	// because a handler can replace it.
+	read := bodystream.ReadStream(&rctx.Request)
+	if t, ok := read.(*trailerDropReader); ok {
+		read = t.r // the handlers get a chunked body in this reader
+	}
+	// Comparing two streams panics if their type is not comparable. Those of fasthttp's server are pointers.
+	return reflect.TypeOf(upload).Kind() != reflect.Pointer || read != upload
 }
 
 // dropTrailers drops the trailer section a request carries into the handlers, since fasthttp files a later Set or
@@ -1210,6 +1334,7 @@ func (app *App) addPrefixToRoute(prefix string, route *Route, regexHandler any, 
 	route.star = false
 	route.caseSensitive = app.config.CaseSensitive
 	route.unescapePath = app.config.UnescapePath
+	route.strictRouting = app.config.StrictRouting
 	// buildTree recomputes this for every route, but this function rewrites the
 	// path and parser a filter is derived from, so refresh it here too rather
 	// than depend on a caller marking the routes refreshed.
@@ -1519,6 +1644,7 @@ func (app *App) registerChain(methods []string, pathRaw string, group *Group, ho
 			root:          isRoot,
 			caseSensitive: app.config.CaseSensitive,
 			unescapePath:  app.config.UnescapePath,
+			strictRouting: app.config.StrictRouting,
 			id:            routeID,
 			copies:        len(stacks),
 			hosts:         hosts,

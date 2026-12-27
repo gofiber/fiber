@@ -637,7 +637,11 @@ Dot-containing values are also rejected when the composed path has a `.` or
 constants are considered: `:name.txt` with `name="."` remains representable.
 When constant text follows a named parameter, a value the router would cut at an
 earlier copy of that text is rejected too: `report.v2` for `:name` in
-`/files/:name.:ext`, or `en-US` for `:from` in `/:from-:to`.
+`/files/:name.:ext`, or `en-US` for `:from` in `/:from-:to`. A parameter directly
+before another one takes a single byte, so values of adjacent parameters are
+rejected when the router would not read them back: `USD` or `€` for `:symbol` in
+`/price/:symbol:amount`, or an empty value for a required parameter. Without
+`UnescapePath` an escape such as `%20` counts as three bytes.
 Pass a different value or use a route that can represent it; do not pre-encode it.
 The route's own text is written as the router matches it. With `UnescapePath`
 enabled, a `%`, `?` or `#` in the route path, such as the escaped `\?` in

@@ -3979,6 +3979,92 @@ func Test_Route_URL_RefusesUnrepresentableRoute(t *testing.T) {
 	require.Empty(t, ref.Host)
 }
 
+// The URL is checked as a request for it is routed: with a single leading slash, and without the trailing ones unless
+// StrictRouting is set.
+func Test_Route_URL_AdjacentParams_Slashes(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		params  Map
+		pattern string
+		want    string // empty for ErrRouteNotRepresentable
+		strict  bool
+	}{
+		{pattern: "/price/:a?:b?/:c?", want: "/price//"},
+		{pattern: "/price/:a?:b?/:c?", strict: true},
+		{pattern: "/:a?:b?/:c?", want: "/"},
+		{pattern: "/:a?:b?/:c?", want: "/", strict: true},
+		{pattern: "/:a?:b?/:c", params: Map{"c": "x"}},
+		{pattern: "/:a:b/*", params: Map{"a": "x", "b": "y", "*": "z/"}, want: "/xy/z/"},
+		{pattern: "/:a:b/*", params: Map{"a": "x", "b": "y", "*": "z/"}, want: "/xy/z/", strict: true},
+	} {
+		for _, unescape := range []bool{false, true} {
+			app := New(Config{StrictRouting: tc.strict, UnescapePath: unescape})
+			app.Get(tc.pattern, func(c Ctx) error { return c.SendString(c.Params("a") + "," + c.Params("b") + "," + c.Params("c")) }).Name("price")
+
+			got, err := app.GetRoute("price").URL(tc.params)
+			if tc.want == "" {
+				require.ErrorIs(t, err, ErrRouteNotRepresentable, "%+v", tc)
+				continue
+			}
+			require.NoError(t, err, "%+v", tc)
+			require.Equal(t, tc.want, got)
+			a, _ := tc.params["a"].(string) //nolint:errcheck // empty when not given
+			b, _ := tc.params["b"].(string) //nolint:errcheck // empty when not given
+			apptest.ExpectBody(t, app, got, StatusOK, a+","+b+",")
+		}
+	}
+}
+
+func Test_Route_URL_AdjacentParams(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name         string
+		pattern      string
+		symbol       string
+		amount       string
+		wantURL      string
+		wantBody     string
+		unescapePath bool
+		wantErr      bool
+	}{
+		{name: "ascii single byte with unescape", pattern: "/price/:symbol:amount", symbol: "$", amount: "42", unescapePath: true, wantURL: "/price/$42", wantBody: `"$" "42"`},
+		{name: "space single byte with unescape", pattern: "/price/:symbol:amount", symbol: " ", amount: "42", unescapePath: true, wantURL: "/price/%2042", wantBody: `" " "42"`},
+		{name: "multibyte utf8 with unescape", pattern: "/price/:symbol:amount", symbol: "€", amount: "42", unescapePath: true, wantErr: true},
+		{name: "multi-byte ascii with unescape", pattern: "/price/:symbol:amount", symbol: "USD", amount: "42", unescapePath: true, wantErr: true},
+		{name: "empty required with unescape", pattern: "/price/:symbol:amount", symbol: "", amount: "42", unescapePath: true, wantErr: true},
+		{name: "ascii single byte without unescape", pattern: "/price/:symbol:amount", symbol: "$", amount: "42", wantURL: "/price/$42", wantBody: `"$" "42"`},
+		{name: "percent-encoded space without unescape", pattern: "/price/:symbol:amount", symbol: " ", amount: "42", wantErr: true},
+		{name: "multibyte utf8 without unescape", pattern: "/price/:symbol:amount", symbol: "€", amount: "42", wantErr: true},
+		{name: "multi-byte ascii without unescape", pattern: "/price/:symbol:amount", symbol: "USD", amount: "42", wantErr: true},
+		{name: "empty required without unescape", pattern: "/price/:symbol:amount", symbol: "", amount: "42", wantErr: true},
+		{name: "optional adjacent empty", pattern: "/price/:symbol?:amount?", symbol: "", amount: "", wantURL: "/price/", wantBody: `"" ""`},
+		{name: "optional adjacent empty with required next backtracks", pattern: "/price/:symbol?:amount", symbol: "", amount: "4", wantURL: "/price/4", wantBody: `"" "4"`},
+		{name: "optional adjacent empty with required next backtracks unescape", pattern: "/price/:symbol?:amount", symbol: "", amount: "4", unescapePath: true, wantURL: "/price/4", wantBody: `"" "4"`},
+		{name: "optional adjacent both empty before constant", pattern: "/price/:symbol?:amount?/end", symbol: "", amount: "", wantURL: "/price//end", wantBody: `"" ""`},
+		{name: "optional adjacent empty with non-empty next and unescape", pattern: "/price/:symbol?:amount?", symbol: "", amount: "42", unescapePath: true, wantErr: true},
+		{name: "optional adjacent empty with non-empty next without unescape", pattern: "/price/:symbol?:amount?", symbol: "", amount: "42", wantErr: true},
+		{name: "optional adjacent before empty required", pattern: "/price/:symbol?:amount", symbol: "$", amount: "", wantErr: true},
+		{name: "greedy adjacent takes the next value", pattern: "/price/*:amount?", symbol: "USD", amount: "42", wantErr: true},
+		{name: "optional adjacent too long", pattern: "/price/:symbol?:amount?", symbol: "USD", amount: "42", wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := New(Config{UnescapePath: tc.unescapePath})
+			app.Get(tc.pattern, func(c Ctx) error { return c.SendString(fmt.Sprintf("%q %q", c.Params("symbol"), c.Params("amount"))) }).Name("price")
+
+			got, err := app.GetRoute("price").URL(Map{"symbol": tc.symbol, "*": tc.symbol, "amount": tc.amount})
+			if tc.wantErr {
+				require.ErrorIs(t, err, ErrRouteNotRepresentable)
+				require.Empty(t, got)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.wantURL, got)
+			apptest.ExpectBody(t, app, got, StatusOK, tc.wantBody)
+		})
+	}
+}
+
 // Constraints must not be lowercased along with the pattern.
 func Test_Router_Constraints_CaseInsensitiveRouting(t *testing.T) {
 	t.Parallel()

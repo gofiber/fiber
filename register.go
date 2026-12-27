@@ -123,7 +123,7 @@ func (r *Registering) Add(methods []string, handler any, handlers ...any) Regist
 	var hosts []domainMatcher
 	if r.domain != nil {
 		inner = converted
-		converted = r.domain.wrapHandlers(converted)
+		converted = r.domain.wrapHandlers(converted, false)
 		hosts = r.domain.hosts()
 	}
 	regID := r.app.registerChain(methods, r.path, r.group, hosts, inner, converted)

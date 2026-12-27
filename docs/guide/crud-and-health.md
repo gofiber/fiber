@@ -120,7 +120,9 @@ func main() {
     // Readiness needs a probe of its own: the default one always answers
     // "healthy", so it could never take this instance out of rotation.
     var ready atomic.Bool
-    readiness := healthcheck.Config{Probe: func(fiber.Ctx) bool { return ready.Load() }}
+    readiness := healthcheck.Config{Probe: func(c fiber.Ctx) bool {
+        return ready.Load() && !c.App().IsShuttingDown()
+    }}
 
     app.Get(healthcheck.LivenessEndpoint, healthcheck.New())
     app.Get(healthcheck.ReadinessEndpoint, healthcheck.New(readiness))
@@ -261,6 +263,8 @@ curl -sS -w '\n%{http_code}\n' http://localhost:3000/items/1
   [Bind](../api/bind.md).
 - The handlers accept any name, including an empty one. See
   [Validation](./validation.md) for rejecting bad input.
-- Store `false` in `ready` while shutting down so a load balancer drains this
-  instance; `app.Hooks().OnPreShutdown` runs while the server still answers.
+- The readiness probe also fails once the app begins to shut down. To deploy
+  without dropping requests, pass `Listen` a `GracefulContext` and a
+  `ShutdownDelay` long enough for the load balancer to notice. See
+  [Shutdown behind a load balancer](../api/fiber.md#shutdown-behind-a-load-balancer).
 - For production persistence, replace the `store` with a database of your choice.
