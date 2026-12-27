@@ -56,12 +56,12 @@ type Context struct {
 	shutdown    <-chan struct{}          // closed when the server shuts down, nil when none is to be told of (see shutdownOf)
 	own         atomic.Pointer[canceler] // what Done and Err answer with, nil until something asks for it (see cancelable)
 	panicked    *panicError              // the handler's panic, recorded on its goroutine before fasthttpadaptor panics again
-	writer      watchedWriter            // the writer the handler is given, which tells whether it hijacked the connection
 	inlineV     [2]string                // backs values
 	pattern     string                   // the path of the route, for http.Request.Pattern
 	locals      []local                  // the user values of the request when the handler started
 	names       []string                 // the names of the route's params, for http.Request.PathValue
 	values      []string                 // their values, copied out of the Fiber context
+	writer      watchedWriter            // the writer the handler is given, which tells whether it hijacked the connection
 	inlineB     [32]byte                 // backs the copy of the values when they are short
 	holders     atomic.Int32             // who has yet to Release the context when it is not the handler alone (see Share)
 	aborted     atomic.Bool              // the handler panicked with http.ErrAbortHandler before any hijack, so nothing is sent
@@ -319,6 +319,8 @@ func (c *Context) recordPanic(rec any) {
 	if c.writer.tookOver() {
 		return
 	}
+	c.writer.ended.Store(true)
+	c.writer.carried.letGo()
 	if abort {
 		c.aborted.Store(true)
 	} else {

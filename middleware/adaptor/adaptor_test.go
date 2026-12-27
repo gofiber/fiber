@@ -1447,6 +1447,24 @@ func Benchmark_HTTPHandler(b *testing.B) {
 	require.NoError(b, err)
 }
 
+// Benchmark_HTTPHandler_HeaderInFront runs a handler behind Fiber handlers that set three response headers.
+func Benchmark_HTTPHandler_HeaderInFront(b *testing.B) {
+	var err error
+	ctx := apptest.Ctx(b, fiber.New())
+	fiberHandler := HTTPHandler(http.HandlerFunc(adaptorBenchOK))
+	b.ReportAllocs()
+	for b.Loop() {
+		ctx.Request().Reset()
+		ctx.Response().Reset()
+		ctx.Request().SetRequestURI("/test")
+		ctx.Set(fiber.HeaderAccessControlAllowOrigin, "*")
+		ctx.Set(fiber.HeaderXFrameOptions, "DENY")
+		ctx.Set(fiber.HeaderVary, "Origin")
+		err = fiberHandler(ctx)
+	}
+	require.NoError(b, err)
+}
+
 func Benchmark_HTTPHandlerWithContext(b *testing.B) {
 	var err error
 	ctx := apptest.Ctx(b, fiber.New())
