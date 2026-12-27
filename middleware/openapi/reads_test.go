@@ -242,13 +242,43 @@ func Test_OpenAPI_LearnReadsKeepsABoundedNumber(t *testing.T) {
 	}}))
 }
 
+// Test_OpenAPI_InferParameter pins that InferParameter is asked about the route that is documented, also for what a Use
+// handler reads. So the config of New leaves out the same names if Learn has it as well.
+func Test_OpenAPI_InferParameter(t *testing.T) {
+	t.Parallel()
+	config := Config{InferParameter: func(route *fiber.Route, _ ParamLocation, name string) bool {
+		return name != "X-Debug" || route.Path == "/stats"
+	}}
+	for name, learn := range map[string][]Config{"given to Learn": {config}, "given to New only": nil} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			Learn(app, learn...)
+			app.Use(func(c fiber.Ctx) error { c.Get("X-Debug"); c.Get("X-Tenant"); return c.Next() })
+			app.Get("/x", listUsers)
+			app.Get("/stats", listUsers)
+			app.Use(New(config))
+			apptest.Expect(t, app, "/nope", fiber.StatusNotFound)
+			apptest.Expect(t, app, "/x", fiber.StatusOK)
+			apptest.Expect(t, app, "/stats", fiber.StatusOK)
+			spec := mountedSpec(t, app)
+			require.Equal(t, []string{"header:X-Tenant"}, rfKeys(chainParams(t, modelOperation(t, spec, "/x", "get"))))
+			require.ElementsMatch(t, []string{"header:X-Debug", "header:X-Tenant"}, rfKeys(chainParams(t, modelOperation(t, spec, "/stats", "get"))))
+		})
+	}
+}
+
 // Test_OpenAPI_LearnReadsClonesTheName pins that a name is copied, because a handler can take one from the request's
-// buffer.
+// buffer. That also goes for the names and keys that the config of Learn is asked about, which it may remember.
 func Test_OpenAPI_LearnReadsClonesTheName(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
-	Learn(app)
-	app.Get("/x", learnReading(func(c fiber.Ctx) { c.Query(c.Query("by")) }))
+	names, keys := make(map[string]bool), make(map[string]bool)
+	Learn(app, Config{
+		InferParameter: func(_ *fiber.Route, _ ParamLocation, name string) bool { names[name] = true; return true },
+		InferKey:       func(_ *fiber.Route, key string) bool { keys[key] = true; return true },
+	})
+	app.Get("/x", func(c fiber.Ctx) error { by := c.Query("by"); c.Query(by); return c.JSON(fiber.Map{by: 1}) })
 	app.Use(New())
 	handler, fctx := app.Handler(), &fasthttp.RequestCtx{}
 	for _, target := range []string{"/x?by=color", "/x?by=price"} {
@@ -257,6 +287,8 @@ func Test_OpenAPI_LearnReadsClonesTheName(t *testing.T) {
 		handler(fctx)
 	}
 	require.ElementsMatch(t, []string{"query:by", "query:color", "query:price"}, rfKeys(chainParams(t, modelOperation(t, mountedSpec(t, app), "/x", "get"))))
+	require.Equal(t, map[string]bool{"by": true, "color": true, "price": true}, names)
+	require.Equal(t, map[string]bool{"color": true, "price": true}, keys)
 }
 
 // Test_OpenAPI_LearnReadsOfWhom pins whose reads document a route: those of its own handlers and of the Use handlers in

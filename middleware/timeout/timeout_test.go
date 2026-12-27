@@ -1514,13 +1514,13 @@ func Test_Timeout_CopyCtx(t *testing.T) {
 	require.NotNil(t, fctx.LastTimeoutErrorResponse())
 }
 
-// readCounter is a watcher that counts the reads by name.
+// readCounter is a watcher that counts the reads by name. It looks for the endpoint of a request, as openapi.Learn does.
 type readCounter struct{ atomic.Int64 }
 
-func (*readCounter) Bind(fiber.Ctx, int, fiber.BindData)       {}
-func (r *readCounter) Read(fiber.Ctx, requestwatch.Read)       { r.Add(1) }
-func (*readCounter) Encode(fiber.Ctx, any, *requestwatch.Note) {}
-func (*readCounter) Respond(fiber.Ctx, *requestwatch.Note)     {}
+func (*readCounter) Bind(fiber.Ctx, int, fiber.BindData)             {}
+func (r *readCounter) Read(c fiber.Ctx, _ requestwatch.Read)         { c.Endpoint(); r.Add(1) }
+func (*readCounter) Encode(c fiber.Ctx, _ any, _ *requestwatch.Note) { c.Endpoint() }
+func (*readCounter) Respond(c fiber.Ctx, _ *requestwatch.Note)       { c.Endpoint() }
 
 // Test_Timeout_WatchedWhileTheHandlerRunsOn pins that an abandoned handler and the middleware in front of it can read a
 // request at the same time while the app has a watcher, which is not told about their reads. If this breaks, the race
@@ -1555,4 +1555,37 @@ func Test_Timeout_WatchedWhileTheHandlerRunsOn(t *testing.T) {
 		apptest.Expect(t, app, "/7", fiber.StatusServiceUnavailable)
 	}
 	require.Zero(t, reads.Load())
+}
+
+// Test_Timeout_WatchedWhileRoutingGoesOn pins that a middleware can send the request to another route after a timeout
+// while the app has a watcher, whatever the abandoned handler did before and still does. If this breaks, the race
+// detector fails the test.
+func Test_Timeout_WatchedWhileRoutingGoesOn(t *testing.T) {
+	t.Parallel()
+	for name, routeOn := range map[string]func(c fiber.Ctx) error{
+		"with Next":         fiber.Ctx.Next,
+		"with another path": func(c fiber.Ctx) error { c.Path("/other"); return c.RestartRouting() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app, done := fiber.New(), make(chan struct{})
+			requestwatch.Attach[fiber.Ctx, fiber.BindData](app, &readCounter{})
+			app.Use("/slow", func(c fiber.Ctx) error {
+				if c.Next() != nil {
+					return routeOn(c)
+				}
+				return nil
+			}, New(func(c fiber.Ctx) error {
+				defer close(done)
+				c.Query("page")
+				err := c.JSON("early")
+				for !c.IsAbandoned() {
+					time.Sleep(time.Millisecond)
+				}
+				return errors.Join(err, c.JSON("late"))
+			}, Config{Timeout: 20 * time.Millisecond}))
+			app.Get("/:any", func(fiber.Ctx) error { <-done; return nil })
+			apptest.Expect(t, app, "/slow", fiber.StatusServiceUnavailable)
+		})
+	}
 }

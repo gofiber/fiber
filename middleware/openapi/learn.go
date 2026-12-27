@@ -44,9 +44,12 @@ import (
 // filled in, such as the body of a Response that only has a description.
 //
 // Everything is stored under the method, path pattern and host patterns of the route, never under the URL of a request.
-// There are limits to what is kept of a route, so a client cannot make the document grow, and nothing is allocated for
-// what a route has shown before, unless its handler sets the status after it encoded the value. The document does not
-// depend on the order of the requests. It is rebuilt on its next request, and App.RoutesRevision does not change.
+// There are limits to what is kept of a route, so a client cannot make the document grow. Nothing is allocated for what
+// a route has shown before, unless the response changes after a value was encoded for it. The document is rebuilt on its
+// next request, and App.RoutesRevision does not change.
+//
+// The order of the requests makes no difference, with one exception: if a handler sets the status or the media type
+// after it encoded the value, the first response with them can be documented without its schema. The next one adds it.
 //
 // Do not bind or read in a goroutine while the handler that started it calls c.Next(). That is a data race, and what the
 // goroutine binds or reads can end up on another route or be missed.
@@ -161,7 +164,7 @@ type learnedRoute struct {
 	typed        bool
 	undocumented bool
 	listed       bool        // the route is in the store's learned; guarded by its mutex
-	restates     atomic.Bool // a handler sets the status after encoding, so a value is not compared with what is known of the current status
+	restates     atomic.Bool // a handler sets the status or the media type after encoding, so a value is not compared with what is known of the current ones
 }
 
 // compareBinds orders the binds of a route by the handler that makes them, so that the last of its handlers wins if two

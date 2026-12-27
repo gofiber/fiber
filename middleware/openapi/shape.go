@@ -237,7 +237,7 @@ func (m *mapMerge) addAll(v reflect.Value) bool {
 func (m *mapMerge) add(name string, value reflect.Value) bool {
 	key, ok := m.known[name]
 	if !ok {
-		if m.observer.inferKey != nil && !m.observer.inferKey(m.observer.route, name) {
+		if m.observer.inferKey != nil && !m.observer.inferKey(m.observer.route, strings.Clone(name)) {
 			return true
 		}
 		if !namesField(name) {

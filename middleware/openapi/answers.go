@@ -49,7 +49,7 @@ func (s *learnedStore) Encode(c fiber.Ctx, value any, note *requestwatch.Note) {
 	}
 	mediaType := baseMediaType(utils.UnsafeString(resp.Header.ContentType()))
 	values := observer{inferKey: s.inferKey, route: entry.route, tag: formatTag(mediaType)}
-	note.Body = &resp.Body()[0]
+	note.Body = resp.Body()
 	responses := loaded(&entry.responses)
 	if i := findResponse(responses, resp.StatusCode(), mediaType); i >= 0 && responses[i].shape != nil && !entry.restates.Load() {
 		if known := &responses[i]; values.observe(known.shape, value) == known.shape {
@@ -60,13 +60,9 @@ func (s *learnedStore) Encode(c fiber.Ctx, value any, note *requestwatch.Note) {
 	note.Value = &learnedResponse{shape: values.observe(nil, value), mediaType: strings.Clone(mediaType)}
 }
 
-// sentValue returns what was noted about the value that resp finally has as its body, or nil. Compressing a body
-// replaces it, so a body with a content coding is taken for the value that was encoded last.
+// sentValue returns what was noted about the value that resp finally has as its body, or nil.
 func sentValue(resp *fasthttp.Response, note *requestwatch.Note) *learnedResponse {
-	if resp.IsBodyStream() {
-		return nil
-	}
-	if &resp.Body()[0] != note.Body && len(resp.Header.ContentEncoding()) == 0 {
+	if resp.IsBodyStream() || !note.HasBody(resp.Body()) {
 		return nil
 	}
 	encoded, ok := note.Value.(*learnedResponse)
@@ -96,12 +92,13 @@ func (s *learnedStore) Respond(c fiber.Ctx, note *requestwatch.Note) {
 	if (resp.IsBodyStream() || len(resp.Body()) > 0) && !bodylessStatus(seen.status) && c.Method() != fiber.MethodHead {
 		seen.mediaType = cmp.Or(baseMediaType(utils.UnsafeString(resp.Header.ContentType())), anyMediaType)
 		encoded := sentValue(resp, note)
+		retyped := encoded != nil && !utils.EqualFold(encoded.mediaType, seen.mediaType)
 		switch {
-		case encoded == nil || !utils.EqualFold(encoded.mediaType, seen.mediaType):
-		case encoded.status != 0 && encoded.status != seen.status:
-			// The handler set the status after encoding the value. The note then describes what the route sends with
-			// the earlier status, which can be more than this value, so from now on the values of this route are
-			// described on their own.
+		case encoded == nil || (retyped && !sameFormat(encoded.mediaType, seen.mediaType)):
+		case encoded.status != 0 && (retyped || encoded.status != seen.status):
+			// The handler set the status or the media type after encoding the value. The note then describes what the
+			// route sends with the earlier ones, which can be more than this value, so from now on the values of this
+			// route are described on their own.
 			entry.restates.Store(true)
 		default:
 			seen.shape = encoded.shape
@@ -110,6 +107,13 @@ func (s *learnedStore) Respond(c fiber.Ctx, note *requestwatch.Note) {
 	// A Location has no meaning on a 200 (RFC 9110 Section 10.2.2), and a 200 has to stay the cheapest answer to learn.
 	seen.location = seen.status != fiber.StatusOK && len(resp.Header.Peek(fiber.HeaderLocation)) > 0
 	s.learnResponse(entry, seen)
+}
+
+// sameFormat reports whether two media types stand for the same format, as application/json and application/problem+json
+// do.
+func sameFormat(a, b string) bool {
+	tag := formatTag(a)
+	return tag != "" && tag == formatTag(b)
 }
 
 // answering returns the entry of the route that the request of c was for, even if a Use handler answered in its place.

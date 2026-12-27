@@ -76,8 +76,13 @@ func (s *learnedStore) Read(c fiber.Ctx, seen requestwatch.Read) {
 	if _, changed := withRead(loaded(&entry.reads), &read); !changed {
 		return
 	}
-	if in := read.location(route.Method); s.inferParameter != nil && in != ParamInPath && !s.inferParameter(route, in, read.name) {
-		return
+	if in := read.location(route.Method); s.inferParameter != nil && in != ParamInPath {
+		// As for a document, this is about the route of the request, also if a Use handler reads.
+		endpoint := c.Endpoint()
+		read.name = strings.Clone(read.name) // it can point into the request's buffer
+		if endpoint == nil || !s.inferParameter(endpoint, in, read.name) {
+			return
+		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()

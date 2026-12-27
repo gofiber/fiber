@@ -442,21 +442,27 @@ func Test_OpenAPI_LearnRefusalsByRedirect(t *testing.T) {
 }
 
 // Test_OpenAPI_LearnChangedAnswers pins that a value only documents the body it was sent as. A body that a Use handler
-// or the app's error handler sends in its place does not get its schema, even under the same media type. A compressed
-// body does.
+// or the app's error handler sends in its place does not get its schema, even under the same media type. It makes no
+// difference whether the compress middleware runs, before that or afterwards.
 func Test_OpenAPI_LearnChangedAnswers(t *testing.T) {
 	t.Parallel()
 	user := map[string]any{"schema": componentRef("learnUser")}
 	for _, tc := range []struct {
 		use    fiber.Handler
-		want   map[string]any // what is documented for the JSON of the status
+		want   map[string]any // what is documented for the media type of the status
 		name   string
-		status int // 200 when 0
+		media  string // application/json when empty
+		status int    // 200 when 0
 	}{
 		{name: "as it is", use: passThrough, want: user},
 		{name: "in an envelope", want: map[string]any{}, use: func(c fiber.Ctx) error {
 			err := c.Next()
 			c.Response().SetBodyString(`{"data":` + string(c.Response().Body()) + "}")
+			return err
+		}},
+		{name: "as another text of that length", want: map[string]any{}, use: func(c fiber.Ctx) error {
+			err := c.Next()
+			c.Response().SetBodyString(strings.ToUpper(string(c.Response().Body())))
 			return err
 		}},
 		{name: "with something behind it", want: map[string]any{}, use: func(c fiber.Ctx) error {
@@ -470,58 +476,85 @@ func Test_OpenAPI_LearnChangedAnswers(t *testing.T) {
 			}
 			return fiber.ErrInternalServerError
 		}},
-		{name: "compressed", use: compress.New(), want: user},
 		{name: "under another status", status: fiber.StatusAccepted, want: user, use: func(c fiber.Ctx) error {
 			err := c.Next()
 			c.Status(fiber.StatusAccepted)
 			return err
 		}},
+		{name: "under another media type for JSON", media: "application/problem+json", want: user, use: retyped("application/problem+json")},
+		{name: "under a media type for another format", media: fiber.MIMEApplicationXML, want: map[string]any{}, use: retyped(fiber.MIMEApplicationXML)},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			app := fiber.New(fiber.Config{ErrorHandler: func(c fiber.Ctx, _ error) error {
-				return c.Status(fiber.StatusInternalServerError).Type("json").SendString(`{"error":"internal"}`)
-			}})
-			Learn(app)
-			app.Get("/x", tc.use, func(c fiber.Ctx) error {
-				c.Locals("user", "john") // a user value next to the note of what was encoded
-				return c.JSON(learnUser{Name: strings.Repeat("a", 1000)})
+		for name, chain := range map[string][]any{
+			tc.name: {tc.use}, tc.name + ", then compressed": {compress.New(), tc.use}, "compressed, then " + tc.name: {tc.use, compress.New()},
+		} {
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				app := fiber.New(fiber.Config{ErrorHandler: func(c fiber.Ctx, _ error) error {
+					return c.Status(fiber.StatusInternalServerError).Type("json").SendString(`{"error":"internal"}`)
+				}})
+				Learn(app)
+				app.Get("/x", chain[0], append(chain[1:], func(c fiber.Ctx) error {
+					c.Locals("user", "john") // a user value next to the note of what was encoded
+					return c.JSON(learnUser{Name: strings.Repeat("a", 1000)})
+				})...)
+				app.Use(New())
+				status := cmp.Or(tc.status, fiber.StatusOK)
+				for range 2 { // the first value of a route, and one that is known
+					apptest.Expect(t, app, apptest.Req(fiber.MethodGet, "/x", apptest.WithHeader(fiber.HeaderAcceptEncoding, "gzip")), status)
+					content := requireMap(t, rfResp(t, mountedSpec(t, app), "/x", "get", strconv.Itoa(status))["content"])
+					require.Equal(t, map[string]any{cmp.Or(tc.media, fiber.MIMEApplicationJSON): tc.want}, content)
+				}
 			})
-			app.Use(New())
-			status := cmp.Or(tc.status, fiber.StatusOK)
-			for range 2 { // the first value of a route, and one that is known
-				resp := apptest.Expect(t, app, apptest.Req(fiber.MethodGet, "/x", apptest.WithHeader(fiber.HeaderAcceptEncoding, "gzip")), status)
-				require.Equal(t, tc.name == "compressed", resp.Header.Get(fiber.HeaderContentEncoding) != "")
-				content := requireMap(t, rfResp(t, mountedSpec(t, app), "/x", "get", strconv.Itoa(status))["content"])
-				require.Equal(t, map[string]any{fiber.MIMEApplicationJSON: tc.want}, content)
-			}
-		})
+		}
 	}
 }
 
-// Test_OpenAPI_LearnStatusAfterTheValue pins that if the status is set after the value was encoded, the final status
-// only gets that value, and not the other values known for the earlier status.
+// retyped returns a middleware that changes the media type of a complete response.
+func retyped(mediaType string) fiber.Handler {
+	return func(c fiber.Ctx) error {
+		err := c.Next()
+		c.Set(fiber.HeaderContentType, mediaType)
+		return err
+	}
+}
+
+// Test_OpenAPI_LearnStatusAfterTheValue pins that if the status or the media type is set after the value was encoded,
+// the final one only gets that value, and not the other values known for the earlier one.
 func Test_OpenAPI_LearnStatusAfterTheValue(t *testing.T) {
 	t.Parallel()
-	app := fiber.New()
-	Learn(app)
-	app.Put("/x", func(c fiber.Ctx) error {
-		if c.Query("list") != "" {
-			return c.JSON([]learnOther{})
-		}
-		err := c.JSON(learnUser{})
-		if c.Query("made") != "" {
-			c.Status(fiber.StatusCreated)
-		}
-		return err
-	})
-	app.Use(New())
-	for _, target := range []string{"/x?list=1", "/x", "/x?made=1", "/x?made=1"} {
-		apptest.Do(t, app, apptest.Req(fiber.MethodPut, target))
+	for name, tc := range map[string]struct {
+		change        func(c fiber.Ctx)
+		status, media string
+	}{
+		"status":     {status: "201", media: fiber.MIMEApplicationJSON, change: func(c fiber.Ctx) { c.Status(fiber.StatusCreated) }},
+		"media type": {status: "200", media: "application/problem+json", change: func(c fiber.Ctx) { c.Set(fiber.HeaderContentType, "application/problem+json") }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			Learn(app)
+			app.Put("/x", func(c fiber.Ctx) error {
+				if c.Query("list") != "" {
+					return c.JSON([]learnOther{})
+				}
+				err := c.JSON(learnUser{})
+				if c.Query("changed") != "" {
+					tc.change(c)
+				}
+				return err
+			})
+			app.Use(New())
+			for _, target := range []string{"/x?list=1", "/x", "/x?changed=1", "/x?changed=1"} {
+				apptest.Do(t, app, apptest.Req(fiber.MethodPut, target))
+			}
+			spec := mountedSpec(t, app)
+			content := func(status, media string) map[string]any {
+				return requireMap(t, requireMap(t, requireMap(t, rfResp(t, spec, "/x", "put", status)["content"])[media])["schema"])
+			}
+			require.Equal(t, componentRef("learnUser"), content(tc.status, tc.media))
+			require.Len(t, content("200", fiber.MIMEApplicationJSON)["anyOf"], 2)
+		})
 	}
-	spec := mountedSpec(t, app)
-	require.Equal(t, componentRef("learnUser"), contentSchema(t, rfResp(t, spec, "/x", "put", "201")))
-	require.Len(t, contentSchema(t, rfResp(t, spec, "/x", "put", "200"))["anyOf"], 2)
 }
 
 // Test_OpenAPI_LearnValueInTime pins that a value is learned if a handler in timeout.New answers in time.

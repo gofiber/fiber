@@ -182,8 +182,9 @@ type Config struct {
 	InferMiddleware func(route *fiber.Route, name string) bool
 
 	// InferParameter returns false to leave out a parameter that Learn saw a handler read by name, such as a header for
-	// debugging. in is ParamInQuery, ParamInHeader, ParamInCookie, or "form" for a form field. Give the config to Learn as
-	// well if a handler takes names from the request. Optional. Default: nil, which documents every name that is learned
+	// debugging. in is ParamInQuery, ParamInHeader, ParamInCookie, or "form" for a form field. route is the documented
+	// one, also if a Use handler in front of it reads the value. Give the config to Learn as well if a handler takes names
+	// from the request. Optional. Default: nil, which documents every name that is learned
 	InferParameter func(route *fiber.Route, in ParamLocation, name string) bool
 
 	// InferKey returns false to leave out a key of the maps that Learn saw a route answer with, at any depth. Give the

@@ -1337,7 +1337,7 @@ Other responses are described by their status and media type:
 | `NoContent`, a status without a body | the status without content |
 | `Redirect`, or a `201` or `202` with a `Location` | the status with the `Location` header |
 | `SendFile`, `Download`, bytes | a binary string under the media type that was sent, or `*/*` for a status with more than 8 media types |
-| JSON, XML, CBOR or MessagePack that Fiber did not encode, such as a stored document sent with `c.Send` or a body that a middleware wrapped | the media type without a schema |
+| JSON, XML, CBOR or MessagePack that Fiber did not encode, such as a stored document sent with `c.Send`, or that a middleware other than `compress` replaced | the media type without a schema |
 | a body without a valid media type | `*/*` |
 | server-sent events and other streams | the media type, as text or as a binary string |
 | a WebSocket upgrade | a `101` |
@@ -1347,9 +1347,10 @@ error after it encodes a value, or if a middleware changes the body, the end
 result counts. `Location` is the only header that is learned, and not on a
 `200`, where it has no meaning.
 
-Set the status before you send the value, as in `c.Status(201).JSON(user)`. If a
-route sets it afterwards, the first response with the new status can be
-documented without its schema, until another one follows.
+Set the status and the media type before or together with the value, as in
+`c.Status(400).JSON(problem, "application/problem+json")`. If they are set
+afterwards, the first response with them can be documented without its schema,
+until another one follows.
 
 Errors and redirects are documented on the route the request was for, no matter
 who sent them. Suppose your own middleware refuses a request with a `401`. The
@@ -1485,8 +1486,10 @@ These binds are not learned:
 
 The document only fills in as requests arrive, and it starts empty again when
 the process restarts. The order of the requests makes no difference: instances
-that serve the same kinds of requests end up with the same document, except for
-a route that reaches one of the limits above. If something has to be documented
+that serve the same kinds of requests end up with the same document. There are
+two exceptions: a route that reaches one of the limits above, and one that sets
+the status or the media type [after the
+value](#documented-from-what-handlers-answer). If something has to be documented
 from startup, declare it on the route with `Params`, `Accepts` and `Returns`, or
 use a [typed route](#typed-routes). `openapi.Generate` leaves out what was
 learned, so its result does not depend on the requests the app has served.
@@ -1494,7 +1497,7 @@ learned, so its result does not depend on the requests the app has served.
 Learning costs a few tens of nanoseconds per bind, 50 to 100 per read and about
 200 per response. A small `fiber.Map` takes about 500, because it is compared
 key by key. Nothing is allocated for what the route has already learned, unless
-it sets the status after it encoded the value.
+the response changes after a value was encoded for it.
 
 ### Operation id, callbacks and servers
 

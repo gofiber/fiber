@@ -9,6 +9,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/headerlookup"
 	"github.com/gofiber/fiber/v3/internal/mediatype"
 	"github.com/gofiber/fiber/v3/internal/precondition"
+	"github.com/gofiber/fiber/v3/internal/requestwatch"
 	"github.com/gofiber/utils/v2"
 	"github.com/valyala/fasthttp"
 )
@@ -152,7 +153,12 @@ func New(config ...Config) fiber.Handler {
 			return nil
 		}
 
+		var body []byte
+		if resp := c.Response(); !resp.IsBodyStream() { // Body would read the stream
+			body = resp.Body()
+		}
 		compressWith(c, compressor, encoding)
+		requestwatch.Recoded(c, body)
 
 		if c.GetRespHeader(fiber.HeaderContentEncoding) != "" {
 			weakenTag(c)

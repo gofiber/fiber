@@ -408,15 +408,14 @@ func (c *DefaultCtx) RestartRouting() error {
 	if c.methodInt == -1 {
 		return ErrNotImplemented
 	}
+	if c.watched != nil {
+		defer c.watchNextDone(c.watchNext())
+	}
 	c.indexRoute = -1
 	// Path may have changed; invalidate the lookahead index
 	c.firstMatchIndex = -1
 	c.isNextDone, c.isNextOK = false, false
 	defer c.nextDone()
-	if c.watched != nil {
-		c.watched.isNextDone = false
-		defer c.watchNextDone()
-	}
 	if c.handlerCtx != nil {
 		matched, err := c.app.nextCustom(c.handlerCtx)
 		if err == nil || !matched {
@@ -1042,6 +1041,10 @@ type reclaimLatch struct {
 // ScheduleReclaim, which arranges a race-free ForceRelease once the handler has
 // finished and the request handler has released the context.
 func (c *DefaultCtx) Abandon() {
+	if c.watched != nil {
+		c.watched.mu.Lock() // the handler that a timeout gives up on may be telling the watcher something
+		defer c.watched.mu.Unlock()
+	}
 	c.isAbandoned.Store(true)
 }
 
