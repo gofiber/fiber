@@ -1055,6 +1055,31 @@ func Test_Domain_UseMountKeepsOuterParams(t *testing.T) {
 	domainTestExpect(t, app, "acme.example.org", "/own", StatusNotFound)
 }
 
+// Test_Domain_UseMountKeepsMergedHeadHandlers verifies that a handler merged into a Domain route once its automatic
+// HEAD route exists runs for HEAD as for GET, also when the app is mounted on a Domain router afterwards.
+func Test_Domain_UseMountKeepsMergedHeadHandlers(t *testing.T) {
+	t.Parallel()
+	subApp := New()
+	subApp.Domain("acme.example.com").Get("/", func(c Ctx) error {
+		c.Set("X-First", "yes")
+		return c.Next()
+	})
+	subApp.RebuildTree()
+	subApp.Domain("acme.example.com").Get("/", func(c Ctx) error { return c.SendStatus(StatusForbidden) })
+	subApp.RebuildTree()
+	for _, route := range subApp.GetRoutes() {
+		require.Len(t, route.InnerHandlers(), 2, route.Method)
+	}
+
+	app := New()
+	app.Domain(":tenant.example.com").Use(subApp)
+
+	for _, method := range []string{MethodGet, MethodHead} {
+		resp := apptest.Expect(t, app, apptest.Req(method, "/", apptest.WithHost("acme.example.com")), StatusForbidden)
+		require.Equal(t, "yes", resp.Header.Get("X-First"), method)
+	}
+}
+
 // Test_Domain_UseMountNestedMiddleware verifies that middleware of a nested
 // sub-app is domain-filtered too, instead of running on every host.
 func Test_Domain_UseMountNestedMiddleware(t *testing.T) {
