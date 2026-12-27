@@ -1,5 +1,5 @@
 // Package deepcopy clones the loosely typed values OpenAPI metadata is made of, sharing only map keys,
-// unexported struct fields and anything nested deeper than maxDepth.
+// unexported struct fields, reflect.Types and anything nested deeper than maxDepth.
 package deepcopy
 
 import (
@@ -14,6 +14,10 @@ const (
 	// memoAfter is how many containers are copied before every one is remembered, so shared children stop being copied once per path.
 	memoAfter = 1024
 )
+
+// typePointer is the type of the pointer a reflect.Type holds. It leads to the runtime's own type data, which is
+// identified by its address: the runtime ends the process when it is given a copy.
+var typePointer = reflect.TypeOf(reflect.TypeFor[any]())
 
 // copier clones values. A container met again while it is still being copied is a cycle: the copy under way is reused.
 type copier struct {
@@ -151,7 +155,7 @@ func (c *copier) copyValue(v reflect.Value, depth int) reflect.Value {
 		out.Set(c.copyValue(v.Elem(), depth+1))
 		return out
 	case reflect.Pointer:
-		if v.IsNil() {
+		if v.IsNil() || v.Type() == typePointer {
 			return v
 		}
 		if copied, ok := c.recall(v); ok {

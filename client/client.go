@@ -995,6 +995,8 @@ func (c *Client) Reset() {
 // JSON is used as the default serialization mechanism. The priority is:
 // Body > FormData > File.
 //
+// File is passed to Request.AddFiles, which takes the files over: use a Config that has files for one request only.
+//
 // RedirectSensitiveHeaders is passed to Request.SetRedirectSensitiveHeaders; an empty list changes nothing.
 type Config struct {
 	Ctx                      context.Context //nolint:containedctx // It's needed to be stored in the config.

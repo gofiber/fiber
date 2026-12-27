@@ -473,8 +473,8 @@ type guidConstraintType struct{}
 
 func (guidConstraintType) Name() string { return ConstraintGUID }
 func (guidConstraintType) Execute(param string, _ []any) bool {
-	_, err := uuid.Parse(param)
-	return err == nil
+	// Not uuid.Parse: it skips the first and last byte of a 38-byte value without checking that they are braces.
+	return uuid.Validate(param) == nil
 }
 
 type datetimeConstraintType struct{}

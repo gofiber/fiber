@@ -98,6 +98,11 @@ var boundKeywords = map[string][2]string{
 // Recognized tags: `json`, `openapi` (description, example, format, enum with "|",
 // readOnly, writeOnly, deprecated) and `validate` (required, min, max, len, gte, lte,
 // oneof, common formats). Nested structs are inlined here, unlike in the route helpers.
+//
+// The schema describes the JSON the server writes, except that it does not allow the null written for a nil pointer,
+// slice or map. For a request body, pass the model itself to the route helper: SchemaOf also lists the fields a request
+// carries elsewhere, such as one tagged `uri:"id"`. Use SchemaOf when you want the schema as a map, for example to
+// edit it.
 func SchemaOf(v any) map[string]any {
 	t := reflect.TypeOf(v)
 	if t == nil {
@@ -364,7 +369,7 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 			applyBinderDefault(field, tagKey, fieldSchema)
 		}
 		var skipped []string
-		if isBinary(tagKey) && reg.differsFromJSON(field.Type, tagKey, map[reflect.Type]bool{}) {
+		if isBinary(tagKey) && field.Tag.Get("openapi") != "" && reg.differsFromJSON(field.Type, tagKey, map[reflect.Type]bool{}) {
 			skipped = jsonFormDirectives
 		}
 		nullable := applyOpenAPITag(field, fieldSchema, skipped...)
