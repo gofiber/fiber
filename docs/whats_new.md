@@ -341,6 +341,8 @@ app.Listen("app.sock", fiber.ListenConfig{
 })
 ```
 
+  On Linux and FreeBSD 14.3 or later, the socket file is created without permissions that `UnixSocketFileMode` leaves out. On other systems the mode is set right after the file is created, so a permissive umask applies until then.
+
 - Added `TLSConfig` to `ListenConfig` so external providers can supply certificates via `GetCertificate`. Prefer `TLSConfig` when configuring TLS; when set, it is cloned and takes precedence over other TLS fields.
 
 ```go
