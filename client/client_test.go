@@ -1272,8 +1272,8 @@ func Test_Client_LBClient_TLSCertSetters(t *testing.T) {
 	})
 
 	for _, tc := range []struct {
-		name  string
 		apply func(*Client) *Client
+		name  string
 	}{
 		{name: "SetRootCertificate", apply: func(c *Client) *Client { return c.SetRootCertificate("../.github/testdata/ssl.pem") }},
 		{name: "SetRootCertificateFromString", apply: func(c *Client) *Client { return c.SetRootCertificateFromString(pemStr) }},
