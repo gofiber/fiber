@@ -372,7 +372,7 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 	visited = markVisited(visited, t)
 	defer delete(visited, t)
 	tagKey, decoded := reg.tagKey(), reg.bindersDecode()
-	asArray := tagKey == tagCBOR && writtenAsArray(t) && !reg.readsArrayAsObject(t)
+	asArray := tagKey == tagCBOR && writtenAsArray(t)
 	// A type with its own UnmarshalJSON can fill what the decoders cannot.
 	hideUnfillable := reg != nil && reg.request && !implementsMarshaler(t, jsonUnmarshalerType)
 
@@ -712,14 +712,6 @@ func writtenAsArray(t reflect.Type) bool {
 	return slices.ContainsFunc(strings.Split(options, ","), func(option string) bool {
 		return option == "toarray" || option == "toindefarray"
 	})
-}
-
-// readsArrayAsObject reports whether a typed route reads struct t of its request, which cbor writes as an array, from an
-// object: it decodes the request type, and a type with fields bound from elsewhere, into a view without the option. A
-// type with an UnmarshalJSON has no view.
-func (reg *schemaRegistry) readsArrayAsObject(t reflect.Type) bool {
-	return reg.request && reg.typedBody != nil && reg.tagKey() == tagCBOR && writtenAsArray(t) &&
-		!implementsMarshaler(t, jsonUnmarshalerType) && (t == reg.typedBody || reg.requestSpecific(t))
 }
 
 // tupleSchema is the schema of an array with exactly the given items.
