@@ -24,9 +24,14 @@ func (reg *schemaRegistry) dropMisfit(meta, schema, assembled map[string]any) {
 		if check.fits(example, schema, "") {
 			return check.unfinished
 		}
-		if own, isObject := schema[schemaKeyExample].(map[string]any); isObject { // the example of a parent can have it too
+		switch own := schema[schemaKeyExample].(type) { // the example of a parent can have it too
+		case map[string]any:
 			clear(own)
 			maps.Copy(own, assembled)
+		case []any:
+			for _, component := range reg.schemas {
+				removeList(component[schemaKeyExample], own)
+			}
 		}
 		if len(assembled) == 0 {
 			delete(schema, schemaKeyExample)
@@ -37,6 +42,21 @@ func (reg *schemaRegistry) dropMisfit(meta, schema, assembled map[string]any) {
 	}
 	if drop() {
 		reg.undecided = append(reg.undecided, drop)
+	}
+}
+
+// removeList removes list itself, but no equal one, from the objects in example.
+func removeList(example any, list []any) {
+	object, isObject := example.(map[string]any)
+	if !isObject || len(list) == 0 {
+		return
+	}
+	for name, value := range object {
+		if other, isList := value.([]any); isList && len(other) > 0 && &other[0] == &list[0] {
+			delete(object, name)
+			continue
+		}
+		removeList(value, list)
 	}
 }
 
@@ -83,11 +103,8 @@ func (c *exampleCheck) check(value any, schema map[string]any, place string) exa
 	}
 	switch value := value.(type) {
 	case []any:
-		least, hasLeast := schema["minItems"].(int) // as tupleSchema writes them
-		most, hasMost := schema["maxItems"].(int)
-		if (hasLeast && len(value) < least) || (hasMost && len(value) > most) {
-			fit.fits = false
-		}
+		count := float64(len(value))
+		fit.fits = fit.fits && count >= limitOf(schema["minItems"], count) && count <= limitOf(schema["maxItems"], count)
 		first, _ := listOf(schema["prefixItems"])
 		for i, item := range value {
 			itemSchema := schema[schemaKeyItems]
@@ -160,6 +177,20 @@ func (c *exampleCheck) component(value any, ref, place string) exampleFit {
 	})
 }
 
+// limitOf returns the number in limit, or fallback without one.
+func limitOf(limit any, fallback float64) float64 {
+	switch limit := limit.(type) {
+	case int:
+		return float64(limit)
+	case int64:
+		return float64(limit)
+	case float64:
+		return limit
+	default:
+		return fallback
+	}
+}
+
 // hasTypeOf reports whether schema itself allows the type of value.
 func hasTypeOf(value any, schema map[string]any) bool {
 	// OpenAPI 3.0 writes the null of a nullable reference as enum [null].
@@ -173,7 +204,7 @@ func hasTypeOf(value any, schema map[string]any) bool {
 	}
 	switch value := value.(type) {
 	case nil:
-		return allows(schemaTypeNull) || schema["nullable"] != nil // the keyword is of 3.0
+		return allows(schemaTypeNull) || schema["nullable"] == any(true) // the keyword is of 3.0
 	case float64:
 		return allows(schemaTypeNumber) || (allows(schemaTypeInteger) && value == math.Trunc(value))
 	case string:

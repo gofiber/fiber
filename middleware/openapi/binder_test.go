@@ -1698,6 +1698,28 @@ type (
 	}
 )
 
+type (
+	// loopHolder and loopTuple lead to each other, and the example of the tuple is copied into that of the holder.
+	loopHolder struct {
+		Tuple *loopTuple `cbor:"tuple"`
+		Count int        `cbor:"count" openapi:"example:5"`
+		ID    int        `json:"id" cbor:"ID"`
+	}
+	loopTuple struct {
+		_    struct{}    `cbor:",toarray" openapi:"example:[{\"id\":1}]"` //nolint:revive // the document reads this tag
+		Back *loopHolder `json:"back"`
+	}
+)
+
+func Test_OpenAPI_StructExampleOfARecursiveTuple(t *testing.T) {
+	t.Parallel()
+	schemas := componentsOf(t, rfSpec(t, func(app *fiber.App) {
+		Doc(app.Post("/holder", listUsers)).Accepts(loopHolder{}, fiber.MIMEApplicationCBOR)
+	}))
+	require.NotContains(t, schemas["loopTuple_cbor"], "example")
+	require.Equal(t, map[string]any{"count": 5.0}, schemas["loopHolder_cbor"]["example"])
+}
+
 // Test_OpenAPI_StructExampleOfARecursiveStruct pins that an example is checked against the components that were not
 // built yet when its own was: MessagePack knows ID by its Go name.
 func Test_OpenAPI_StructExampleOfARecursiveStruct(t *testing.T) {
@@ -1759,6 +1781,10 @@ func Test_OpenAPI_ExampleFitsSchema(t *testing.T) {
 		{value: nil, schema: nullable, fits: true},
 		{value: nil, schema: map[string]any{"type": []any{"string", "null"}}, fits: true},
 		{value: nil, schema: stringSchema},
+		{value: nil, schema: map[string]any{"type": "string", "nullable": true}, fits: true},
+		{value: nil, schema: map[string]any{"type": "string", "nullable": false}},
+		{value: []any{1.0}, schema: map[string]any{"type": "array", "minItems": 2.0}},
+		{value: []any{1.0}, schema: map[string]any{"type": "array", "maxItems": int64(0)}},
 		{value: 1.5, schema: integerSchema},
 		{value: []any{1.0, "a"}, schema: map[string]any{"type": "array", "items": integerSchema}},
 		{value: []any{1.0, "a"}, schema: tuple, fits: true},
