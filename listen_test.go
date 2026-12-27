@@ -1149,6 +1149,43 @@ func Test_Listen_UnixSocketFileMode_Warning(t *testing.T) {
 	}
 }
 
+// Test_Listen_Unix_Banner checks that the startup message shows the address of a unix socket, not a URL.
+// conventions:ignore parallel: captureOutput redirects the process-wide stdout
+func Test_Listen_Unix_Banner(t *testing.T) {
+	dir := t.TempDir()
+	addrs := map[string]string{"file": filepath.Join(dir, "a.sock")}
+	if runtime.GOOS != "windows" {
+		addrs["file with a colon"] = filepath.Join(dir, "a:b.sock")
+	}
+	if runtime.GOOS == "linux" {
+		addrs["abstract"] = "@fiber-test-banner-" + strconv.Itoa(os.Getpid())
+	}
+
+	// Stop before serving: the message is printed by then
+	errStop := errors.New("stop")
+	cfg := ListenConfig{BeforeServeFunc: func(*App) error { return errStop }}
+	for name, addr := range addrs {
+		t.Run(name, func(t *testing.T) {
+			var err error
+			listenCfg := cfg
+			listenCfg.ListenerNetwork = NetworkUnix
+			out := captureOutput(func() { err = New().Listen(addr, listenCfg) })
+			require.ErrorIs(t, err, errStop)
+			require.Contains(t, out, "unix:"+addr)
+			require.NotContains(t, out, "http://")
+
+			// Listener is not told the network
+			ln, err := net.Listen(NetworkUnix, addr)
+			require.NoError(t, err)
+			defer func() { _ = ln.Close() }() //nolint:errcheck // Listener may have closed it
+			out = captureOutput(func() { err = New().Listener(ln, cfg) })
+			require.ErrorIs(t, err, errStop)
+			require.Contains(t, out, "unix:"+addr)
+			require.NotContains(t, out, "http://")
+		})
+	}
+}
+
 // Test_Listen_Master_Process_Show_Startup_Message renders the startup message of a master process for a host, an
 // app name and child PIDs, and checks the lines that depend on them.
 // conventions:ignore parallel: legacy, sequential before the rule; make it parallel and delete this line

@@ -482,6 +482,11 @@ func (app *App) Listener(ln net.Listener, config ...ListenConfig) error {
 	cfg := listenConfigDefault(config...)
 	warnIgnoredTLSFieldsOnListener(&cfg, ln)
 
+	// The startup message shows a unix socket differently, and only the listener tells whether it is one
+	if ln.Addr().Network() == NetworkUnix {
+		cfg.ListenerNetwork = NetworkUnix
+	}
+
 	// Graceful shutdown
 	run := app.startRun(&cfg)
 	defer run.stopAndWait()
@@ -660,10 +665,18 @@ func (app *App) startupMessage(listenData *ListenData, cfg *ListenConfig) {
 		scheme = schemeHTTPS
 	}
 
-	if listenData.Host == globalIpv4Addr {
+	switch {
+	case cfg.ListenerNetwork == NetworkUnix:
+		// A socket has no port: one that is set was split off a name with a colon
+		addr := listenData.Host
+		if listenData.Port != "" {
+			addr += ":" + listenData.Port
+		}
+		preData.AddInfo("server_address", "Server started on", fmt.Sprintf("%sunix:%s%s", colors.Blue, addr, colors.Reset), 10)
+	case listenData.Host == globalIpv4Addr:
 		preData.AddInfo("server_address", "Server started on", fmt.Sprintf("%s%s://127.0.0.1:%s%s (bound on host 0.0.0.0 and port %s)",
 			colors.Blue, scheme, listenData.Port, colors.Reset, listenData.Port), 10)
-	} else {
+	default:
 		preData.AddInfo("server_address", "Server started on", fmt.Sprintf("%s%s://%s:%s%s",
 			colors.Blue, scheme, listenData.Host, listenData.Port, colors.Reset), 10)
 	}
