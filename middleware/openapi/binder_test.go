@@ -1686,6 +1686,11 @@ func Test_OpenAPI_ExampleFitsSchema(t *testing.T) {
 	object := map[string]any{"type": "object", "properties": map[string]any{"on": map[string]any{"type": "boolean"}}}
 	reg := &schemaRegistry{schemas: map[string]map[string]any{"object": object}}
 	nullable := map[string]any{"anyOf": []any{componentRef("object"), map[string]any{"type": "null"}}}
+	tuple := map[string]any{"type": "array", "prefixItems": []any{integerSchema, stringSchema}, "items": stringSchema}
+	scalars := map[string]any{"type": []string{"string", "integer"}}
+	withID := map[string]any{"type": "object", "properties": map[string]any{"id": integerSchema}}
+	parts := map[string]any{"allOf": []any{componentRef("object"), withID}}
+	labels := map[string]any{"type": "object", "properties": withID["properties"], "additionalProperties": stringSchema}
 	for _, tc := range []struct {
 		value  any
 		schema map[string]any
@@ -1702,8 +1707,20 @@ func Test_OpenAPI_ExampleFitsSchema(t *testing.T) {
 		{value: nil, schema: stringSchema},
 		{value: 1.5, schema: integerSchema},
 		{value: []any{1.0, "a"}, schema: map[string]any{"type": "array", "items": integerSchema}},
+		{value: []any{1.0, "a"}, schema: tuple, fits: true},
+		{value: []any{"a", "a"}, schema: tuple},
+		{value: []any{1.0, "a", true}, schema: tuple},
+		{value: "a", schema: scalars, fits: true},
+		{value: 1.0, schema: scalars, fits: true},
+		{value: 1.5, schema: scalars},
+		{value: true, schema: scalars},
+		{value: map[string]any{"on": true, "id": 1.0}, schema: parts, fits: true},
+		{value: map[string]any{"on": true, "id": "a"}, schema: parts},
+		{value: map[string]any{"id": 1.0, "label": "a"}, schema: labels, fits: true},
+		{value: map[string]any{"id": 1.0, "label": 1.0}, schema: labels},
+		{value: map[string]any{"id": 1.0}, schema: map[string]any{"type": "object", "additionalProperties": false}},
 	} {
-		require.Equal(t, tc.fits, reg.fits(tc.value, tc.schema), "%v in %v", tc.value, tc.schema)
+		require.Equal(t, tc.fits, reg.fits(tc.value, tc.schema, false), "%v in %v", tc.value, tc.schema)
 	}
 }
 

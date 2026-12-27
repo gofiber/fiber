@@ -708,68 +708,87 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 func (reg *schemaRegistry) dropMisfit(meta, schema map[string]any) {
 	text, isText := meta[schemaKeyExample].(string)
 	var example any
-	if reg.tagKey() != tagJSON && isText && json.Unmarshal([]byte(text), &example) == nil && !reg.fits(example, schema) {
+	if reg.tagKey() != tagJSON && isText && json.Unmarshal([]byte(text), &example) == nil && !reg.fits(example, schema, false) {
 		delete(meta, schemaKeyExample)
 	}
 }
 
 // fits reports whether schema has the names and types of value, decoded JSON. A reference to a component that is still
-// being built fits anything, as does one of refs, which were followed with the same value before.
-func (reg *schemaRegistry) fits(value any, schema map[string]any, refs ...string) bool {
+// being built fits anything, as does one of refs, which were followed with the same value before. With isPart, schema is
+// one of several that describe value together, and value can have names that schema does not.
+func (reg *schemaRegistry) fits(value any, schema map[string]any, isPart bool, refs ...string) bool { //nolint:revive // isPart is a property of schema, not a mode
 	if ref, isRef := schema[schemaKeyRef].(string); isRef && !slices.Contains(refs, ref) {
 		refs = append(slices.Clone(refs), ref)
-		if !reg.fits(value, reg.schemas[strings.TrimPrefix(ref, componentsSchemasRef)], refs...) {
+		if !reg.fits(value, reg.schemas[strings.TrimPrefix(ref, componentsSchemasRef)], isPart, refs...) {
 			return false
 		}
 	}
-	accepts := func(option any) bool { return reg.fits(value, schemaMap(option), refs...) }
+	accepts := func(option any) bool { return reg.fits(value, schemaMap(option), isPart, refs...) }
 	for _, keyword := range [...]string{schemaKeyAnyOf, schemaKeyOneOf} {
 		if options, has := listOf(schema[keyword]); has && !slices.ContainsFunc(options, accepts) {
 			return false
 		}
 	}
 	// OpenAPI 3.0 wraps a reference that has siblings in allOf, and writes the null of a nullable one as enum [null].
-	// Of several parts, each has only some of the names.
-	if parts, has := listOf(schema[schemaKeyAllOf]); has && len(parts) == 1 && !accepts(parts[0]) {
-		return false
+	parts, _ := listOf(schema[schemaKeyAllOf])
+	for _, part := range parts {
+		if !reg.fits(value, schemaMap(part), isPart || len(parts) > 1, refs...) {
+			return false
+		}
 	}
 	if values, has := listOf(schema[schemaKeyEnum]); has && len(values) == 1 && values[0] == nil && value != nil {
 		return false
 	}
-	typ := scalarType(schema[schemaKeyType])
+	types, _ := listOf(schema[schemaKeyType])
+	allows := func(name string) bool {
+		typ := schema[schemaKeyType]
+		return typ == nil || typ == name || slices.Contains(types, any(name))
+	}
 	switch value := value.(type) {
 	case nil:
-		// 3.0 has the keyword nullable, and later versions a list of types.
-		return typ == "" || typ == schemaTypeNull || schema["nullable"] != nil || typ != schema[schemaKeyType]
+		return allows(schemaTypeNull) || schema["nullable"] != nil // the keyword is of 3.0
 	case float64:
-		return typ == "" || typ == schemaTypeNumber || (typ == schemaTypeInteger && value == math.Trunc(value))
+		return allows(schemaTypeNumber) || (allows(schemaTypeInteger) && value == math.Trunc(value))
 	case string:
 		if schema[schemaKeyFormat] == formatByte {
 			_, err := base64.StdEncoding.DecodeString(value)
 			return err == nil
 		}
-		return typ == "" || typ == schemaTypeString
+		return allows(schemaTypeString)
 	case []any:
-		items, isSchema := schema[schemaKeyItems].(map[string]any)
-		return typ == "" || (typ == schemaTypeArray && (!isSchema ||
-			!slices.ContainsFunc(value, func(item any) bool { return !reg.fits(item, items) })))
+		first, _ := listOf(schema["prefixItems"])
+		for i, item := range value {
+			itemSchema := schema[schemaKeyItems]
+			if i < len(first) {
+				itemSchema = first[i]
+			}
+			if !reg.fits(item, schemaMap(itemSchema), false) {
+				return false
+			}
+		}
+		return allows(schemaTypeArray)
 	case map[string]any:
-		if typ != "" && typ != schemaTypeObject {
+		if !allows(schemaTypeObject) {
 			return false
 		}
 		properties, isStruct := schema[schemaKeyProperties].(map[string]any)
 		for name, item := range value {
 			property, known := properties[name]
 			if !known {
-				property = schema[schemaKeyAdditional]
+				additional, hasAdditional := schema[schemaKeyAdditional]
+				allowed, isBool := additional.(bool)
+				if (isBool && !allowed) || (isStruct && !hasAdditional && !isPart) {
+					return false
+				}
+				property = additional
 			}
-			if (isStruct && !known) || !reg.fits(item, schemaMap(property)) {
+			if !reg.fits(item, schemaMap(property), false) {
 				return false
 			}
 		}
 		return true
 	default: // the only other value is a boolean
-		return typ == "" || typ == schemaTypeBoolean
+		return allows(schemaTypeBoolean)
 	}
 }
 
