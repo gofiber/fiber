@@ -10,6 +10,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/gofiber/fiber/v3/internal/loggertest"
 	"github.com/gofiber/utils/v2"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -84,6 +85,54 @@ func Test_ConfigPanics(t *testing.T) {
 				return
 			}
 			require.Panics(t, tc.fn)
+		})
+	}
+}
+
+// Test_AllowedHostsEntrySyntax pins that an entry that is no hostname is logged and left out, and the others still work.
+//
+// conventions:ignore parallel: it captures the default logger
+func Test_AllowedHostsEntrySyntax(t *testing.T) {
+	const (
+		asterisk = `"*" is only supported as the "*." prefix of a domain name`
+		syntax   = "not a valid hostname, use letters, digits, hyphens and dots"
+		empty    = "no hostname"
+	)
+	for _, tc := range []struct{ entry, reason string }{
+		{"*", asterisk},
+		{"api.*.com", asterisk},
+		{"*example.com", asterisk},
+		{"my_service", syntax},
+		{"my_service:3000", syntax},
+		{"*.my_app.com", syntax},
+		{"a_b.example.com", syntax},
+		{"a..b", syntax},
+		{"-bad.com", syntax},
+		{"example.com/api", syntax},
+		{":3000", empty},
+		{"*.", empty},
+		{"*.:443", empty},
+		{".", empty},
+		{"api.example.com", ""},
+		{"*.example.com", ""},
+		{"192.168.1.1", ""},
+		{"127.0.0.1:8080", ""},
+		{"[::1]", ""},
+		{"münchen.example.com", ""},
+	} {
+		t.Run(tc.entry, func(t *testing.T) { // conventions:ignore parallel: it captures the default logger
+			logged := loggertest.CaptureContextLog(t, "")
+			app := fiber.New()
+			app.Use(New(Config{AllowedHosts: []string{tc.entry, "allowed.com"}}))
+			app.Get("/", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
+
+			if tc.reason == "" {
+				require.Empty(t, logged.String())
+			} else {
+				require.Contains(t, logged.String(), "hostauthorization: invalid host "+tc.entry+": "+tc.reason+"; the entry is ignored")
+			}
+			apptest.Expect(t, app, "http://allowed.com/", fiber.StatusOK)
+			apptest.Expect(t, app, "http://other.com/", fiber.StatusForbidden)
 		})
 	}
 }
