@@ -102,8 +102,8 @@ type Ctx interface {
 	nextRoute() (matched bool, err error)
 	// nextKeepingParams runs the next route for a c.route that has parameters. A route writes its parameters to c.values even
 	// if it turns out not to match, and so do the routes of other methods that are tried for a 405. If no route runs, c.route
-	// stays, so its parameters get their values back, also if a constraint panicked.
-	nextKeepingParams() (err error)
+	// stays, so its parameters get their values back.
+	nextKeepingParams() error
 	// RestartRouting instead of going to the next handler. This may be useful after
 	// changing the request path. Note that handlers might be executed again.
 	RestartRouting() error
