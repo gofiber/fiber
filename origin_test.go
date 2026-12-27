@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/gofiber/utils/v2"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 )
@@ -100,6 +101,23 @@ func Test_NewOriginList_Empty(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, list.Allows("https://app.example.com"))
 	require.False(t, OriginList{}.Allows("https://app.example.com"), "the zero value is an empty list")
+}
+
+func Test_NewOriginList_ClonesMutableInput(t *testing.T) {
+	t.Parallel()
+	exactBuf := []byte("https://app.example.com")
+	wildBuf := []byte("https://*.example.org")
+	list, err := NewOriginList(utils.UnsafeString(exactBuf), utils.UnsafeString(wildBuf))
+	require.NoError(t, err)
+
+	// Overwrite the caller buffers as fasthttp does when reusing request memory with Immutable=false.
+	copy(exactBuf, "https://mut.invalid.net")
+	copy(wildBuf, "https://*.invalid.net")
+
+	require.True(t, list.Allows("https://app.example.com"))
+	require.True(t, list.Allows("https://sub.example.org"))
+	require.False(t, list.Allows("https://mut.invalid.net"))
+	require.False(t, list.Allows("https://sub.invalid.net"))
 }
 
 func Test_NewOriginList_Invalid(t *testing.T) {

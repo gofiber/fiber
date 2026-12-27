@@ -346,7 +346,7 @@ func ParsePattern(pattern string, policy SchemePolicy) (Pattern, bool) {
 		if !valid {
 			return Pattern{}, false
 		}
-		return Pattern{Origin: normalized}, true
+		return Pattern{Origin: strings.Clone(normalized)}, true
 	}
 
 	// Validate the pattern with the wildcard label removed, so that everything
