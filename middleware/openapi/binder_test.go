@@ -1281,9 +1281,16 @@ type alikeNames struct {
 	Code string `json:"code" cbor:"code" msgpack:"code"`
 }
 
+// optionNames is written as an array in CBOR alone.
+type optionNames struct {
+	_    struct{} `cbor:",toarray"` //nolint:revive // the encoder reads this tag
+	Code string   `json:"code" cbor:"code" msgpack:"code"`
+}
+
 type exampleOfAStruct struct {
-	Same    alikeNames `json:"same" cbor:"same" msgpack:"same" openapi:"example:{\"code\":\"a\"}"`
-	Renamed wireChild  `json:"renamed" cbor:"renamed" msgpack:"renamed" openapi:"example:{\"size\":1}"`
+	Option  optionNames `json:"option" cbor:"option" msgpack:"option" openapi:"example:{\"code\":\"a\"}"`
+	Same    alikeNames  `json:"same" cbor:"same" msgpack:"same" openapi:"example:{\"code\":\"a\"}"`
+	Renamed wireChild   `json:"renamed" cbor:"renamed" msgpack:"renamed" openapi:"example:{\"size\":1}"`
 }
 
 func Test_OpenAPI_ExampleOfAStructField(t *testing.T) {
@@ -1296,6 +1303,8 @@ func Test_OpenAPI_ExampleOfAStructField(t *testing.T) {
 		require.Equal(t, map[string]any{"code": "a"}, requireMap(t, properties["same"])["example"], component)
 		require.NotContains(t, properties["renamed"], "example", component)
 	}
+	require.NotContains(t, requireMap(t, schemas["exampleOfAStruct_cbor"]["properties"])["option"], "example")
+	require.Contains(t, requireMap(t, schemas["exampleOfAStruct_msgpack"]["properties"])["option"], "example")
 }
 
 func Test_OpenAPI_MsgPackListOfAConfiguredByte(t *testing.T) {
