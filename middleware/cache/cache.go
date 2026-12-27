@@ -31,6 +31,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/precondition"
 	"github.com/gofiber/fiber/v3/internal/sizedstream"
 	"github.com/gofiber/fiber/v3/internal/unsent"
+	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/gofiber/fiber/v3/log"
 )
 
@@ -1204,11 +1205,12 @@ func New(config ...Config) fiber.Handler {
 		// it (RFC 9110 section 7.6.1) while the key and Vary hold it as sent.
 		if connectionWithholdsHeader(&c.Request().Header, canonical) {
 			releaseEntry()
+			behindTimeout := wiretarget.BehindTimeout(c.RequestCtx())
 			if err := c.Next(); err != nil {
 				return err
 			}
 			// A handler timeout.New gave up on may still write the response; IsAbandoned orders the read.
-			if c.IsAbandoned() && c.RequestCtx().LastTimeoutErrorResponse() != nil {
+			if !behindTimeout && c.IsAbandoned() && c.RequestCtx().LastTimeoutErrorResponse() != nil {
 				return nil
 			}
 			// Set after the handler: proxy replaces the response headers with the upstream's.
@@ -1334,6 +1336,7 @@ func New(config ...Config) fiber.Handler {
 			upstream = storableFieldLines(&c.Response().Header)
 		}
 
+		behindTimeout := wiretarget.BehindTimeout(c.RequestCtx())
 		// Continue stack, return err to Fiber if exist
 		if err := c.Next(); err != nil {
 			// A handler that returns the refusal (fiber.ErrUnauthorized) writes no status.
@@ -1350,7 +1353,7 @@ func New(config ...Config) fiber.Handler {
 
 		// Its response is unfinished, also when a middleware in between answered the error.
 		// A handler timeout.New gave up on may still write the response; IsAbandoned orders the read.
-		if c.IsAbandoned() && c.RequestCtx().LastTimeoutErrorResponse() != nil {
+		if !behindTimeout && c.IsAbandoned() && c.RequestCtx().LastTimeoutErrorResponse() != nil {
 			releaseEntry()
 			return nil
 		}

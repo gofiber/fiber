@@ -34,6 +34,15 @@ type timeoutAnswerKey struct{}
 // answers a request that timed out.
 var TimeoutAnswerKey any = timeoutAnswerKey{}
 
+// BehindTimeout reports whether a timeout.New in front runs the handlers of ctx. When that one answers, c.Next still
+// returns only once the handlers behind are done, so their response is finished and the caller's to use. When a
+// timeout.New behind the caller answers, the handler it gave up on may still write the response. With one on each side
+// it reports true, and only the error of the one behind tells. Ask before c.Next: after it, such a handler may write
+// the locals this reads.
+func BehindTimeout(ctx *fasthttp.RequestCtx) bool {
+	return ctx.UserValue(TimeoutAnswerKey) != nil
+}
+
 type timeoutHeaderKey struct{}
 
 // TimeoutHeaderKey is the request local under which a middleware leaves a *TimeoutHeaderPass that timeout.New

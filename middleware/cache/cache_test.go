@@ -39,6 +39,7 @@ import (
 	"github.com/gofiber/fiber/v3/middleware/encryptcookie"
 	"github.com/gofiber/fiber/v3/middleware/etag"
 	"github.com/gofiber/fiber/v3/middleware/helmet"
+	"github.com/gofiber/fiber/v3/middleware/paginate"
 	"github.com/gofiber/fiber/v3/middleware/recover"
 	"github.com/gofiber/fiber/v3/middleware/timeout"
 	"github.com/gofiber/utils/v2"
@@ -6386,5 +6387,44 @@ func Test_Cache_TimedOutResponseIsNotStored(t *testing.T) {
 			require.Equal(t, "done", string(second.Response.Body()))
 			require.Equal(t, tc.second, cacheTestXCache(second))
 		})
+	}
+}
+
+// With timeout in front, c.Next returns once the timed-out handler is done: the response is stored, with what the
+// middleware behind the cache adds to it, as it is without a timeout.
+func Test_Cache_BehindTimeoutStoresTheResponse(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	release, stored := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	inner := New(Config{StoreResponseHeaders: true})
+	app.Use(timeout.New(func(c fiber.Ctx) error {
+		if calls.Load() == 0 {
+			defer close(stored)
+		}
+		return inner(c)
+	}, timeout.Config{Timeout: 20 * time.Millisecond}), etag.New(), compress.New(), paginate.New(paginate.Config{LinkHeader: true}))
+	app.Get("/", func(c fiber.Ctx) error {
+		calls.Add(1)
+		<-release
+		page, ok := paginate.FromContext(c)
+		if !ok {
+			return fiber.ErrInternalServerError
+		}
+		page.SetTotal(100)
+		return c.SendString("done")
+	})
+
+	req := func() *http.Request {
+		return apptest.Req(fiber.MethodGet, "/", apptest.WithHeader(fiber.HeaderAcceptEncoding, "gzip"))
+	}
+	apptest.Expect(t, app, req(), fiber.StatusServiceUnavailable)
+	close(release)
+	apptest.Recv(t, stored, 5*time.Second)
+	hit := apptest.Expect(t, app, req(), fiber.StatusOK)
+	require.Equal(t, cacheHit, hit.Header.Get("X-Cache"))
+	require.Equal(t, int32(1), calls.Load())
+	for _, name := range []string{fiber.HeaderETag, fiber.HeaderVary, fiber.HeaderLink} {
+		require.NotEmpty(t, hit.Header.Get(name), name)
 	}
 }

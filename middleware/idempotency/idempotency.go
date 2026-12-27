@@ -21,6 +21,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/errorreplay"
 	"github.com/gofiber/fiber/v3/internal/sizedstream"
 	"github.com/gofiber/fiber/v3/internal/unsent"
+	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/gofiber/fiber/v3/log"
 )
 
@@ -381,6 +382,7 @@ func New(config ...Config) fiber.Handler {
 			}
 		}
 
+		behindTimeout := wiretarget.BehindTimeout(c.RequestCtx())
 		// Execute the request handler
 		if err := c.Next(); err != nil {
 			// If the request handler returned an error, return it and skip idempotency
@@ -389,7 +391,7 @@ func New(config ...Config) fiber.Handler {
 
 		// Its response is unfinished, also when a middleware in between answered the error.
 		// A handler timeout.New gave up on may still write the response; IsAbandoned orders the read.
-		if c.IsAbandoned() && c.RequestCtx().LastTimeoutErrorResponse() != nil {
+		if !behindTimeout && c.IsAbandoned() && c.RequestCtx().LastTimeoutErrorResponse() != nil {
 			return nil
 		}
 

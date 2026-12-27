@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/gofiber/utils/v2"
 )
 
@@ -114,11 +115,12 @@ func run(c fiber.Ctx, cfg *Config, pageInfo *PageInfo) error {
 	if !cfg.LinkHeader {
 		return c.Next()
 	}
+	behindTimeout := wiretarget.BehindTimeout(c.RequestCtx())
 	if err := c.Next(); err != nil {
 		return err
 	}
 	// A handler timeout.New gave up on may still write the response; IsAbandoned orders the read.
-	if c.IsAbandoned() && c.RequestCtx().LastTimeoutErrorResponse() != nil {
+	if !behindTimeout && c.IsAbandoned() && c.RequestCtx().LastTimeoutErrorResponse() != nil {
 		return nil
 	}
 	if status := c.Response().StatusCode(); status < fiber.StatusOK || status >= fiber.StatusMultipleChoices {
