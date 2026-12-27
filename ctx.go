@@ -381,6 +381,9 @@ func (c *DefaultCtx) Next() error {
 		return err
 	}
 
+	if len(c.route.Params) > 0 {
+		return c.nextKeepingParams()
+	}
 	c.isNextDone, c.isNextOK = false, false // a middleware can call Next again
 	defer c.nextDone()                      // also when a handler panics
 	if c.handlerCtx != nil {
@@ -397,6 +400,43 @@ func (c *DefaultCtx) Next() error {
 	return err
 }
 
+// nextRoute runs the next route that matches the request, and reports whether there is one. Next has the same steps of
+// its own, because it runs for every middleware.
+func (c *DefaultCtx) nextRoute() (matched bool, err error) { //nolint:nonamedreturns // both branches set them
+	c.isNextDone, c.isNextOK = false, false
+	defer c.nextDone()
+	if c.handlerCtx != nil {
+		matched, err = c.app.nextCustom(c.handlerCtx)
+	} else {
+		matched, err = c.app.next(c)
+	}
+	if err == nil || !matched {
+		c.nextOK()
+	}
+	return matched, err
+}
+
+// nextKeepingParams runs the next route for a c.route that has parameters. A route writes its parameters to c.values even
+// if it turns out not to match, and so do the routes of other methods that are tried for a 405. If no route runs, c.route
+// stays, so its parameters get their values back.
+func (c *DefaultCtx) nextKeepingParams() error {
+	const few = 4 // most routes have no more, and copying all maxParams values takes twice as long
+	if len(c.route.Params) > few {
+		values := c.values
+		matched, err := c.nextRoute()
+		if !matched {
+			c.values = values
+		}
+		return err
+	}
+	values := [few]string(c.values[:few])
+	matched, err := c.nextRoute()
+	if !matched {
+		copy(c.values[:], values[:])
+	}
+	return err
+}
+
 // RestartRouting instead of going to the next handler. This may be useful after
 // changing the request path. Note that handlers might be executed again.
 func (c *DefaultCtx) RestartRouting() error {
@@ -407,19 +447,10 @@ func (c *DefaultCtx) RestartRouting() error {
 	c.indexRoute = -1
 	// Path may have changed; invalidate the lookahead index
 	c.firstMatchIndex = -1
-	c.isNextDone, c.isNextOK = false, false
-	defer c.nextDone()
-	if c.handlerCtx != nil {
-		matched, err := c.app.nextCustom(c.handlerCtx)
-		if err == nil || !matched {
-			c.nextOK()
-		}
-		return err
+	if c.route != nil && len(c.route.Params) > 0 {
+		return c.nextKeepingParams()
 	}
-	matched, err := c.app.next(c)
-	if err == nil || !matched {
-		c.nextOK()
-	}
+	_, err := c.nextRoute()
 	return err
 }
 
