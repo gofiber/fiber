@@ -60,7 +60,7 @@ Whoever sends a stored key with the method, host and path it was stored for rece
 :::
 
 :::caution Put timeout in front
-Register the [timeout](./timeout.md) middleware before this one. A timed-out handler can keep running after the client got its `503`. With `timeout` in front, this middleware waits for that handler: it holds the lock until the handler ends and then stores its response for the retry. In the other order it sees the timeout error instead, stores nothing and releases the lock, so a retry runs the handler again, even while the first run is still going.
+Register the [timeout](./timeout.md) middleware before this one. A timed-out handler can keep running after the client got its `503`. With `timeout` in front, this middleware waits for that handler: it holds the lock until the handler ends and then stores its response for the retry, if it is one that is stored (see [Behavior](#behavior)). In the other order it sees the timeout error when the deadline passes, stores nothing and releases the lock, so a retry runs the handler again, even while the first run is still going.
 
 ```go
 app.Post("/payments", timeout.New(idempotency.New(), timeout.Config{
@@ -68,7 +68,7 @@ app.Post("/payments", timeout.New(idempotency.New(), timeout.Config{
 }), createPayment)
 ```
 
-A handler that stops at the deadline and returns an error has no response stored in either order, so a retry runs it again.
+In this order, a handler that gives up and returns an error has no response stored, so a retry runs it again. In the other order, when the handler returns a timeout error before the deadline passes and `OnTimeout` writes a response and returns `nil`, that response is stored, and a retry gets it instead of running the handler.
 :::
 
 ## Differences from the Draft
