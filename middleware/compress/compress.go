@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/bodyhold"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/headerlist"
 	"github.com/gofiber/fiber/v3/internal/headerlookup"
@@ -280,7 +281,7 @@ func compressWith(c fiber.Ctx, compressor fasthttp.RequestHandler, encoding stri
 	vary := string(headerlist.Join(respHeader.PeekAll(fiber.HeaderVary)))
 
 	header.Set(fiber.HeaderAcceptEncoding, encoding)
-	compressor(c.RequestCtx())
+	compressBody(c.RequestCtx(), compressor)
 
 	if len(saved) == 0 {
 		// A spelling PeekAll misses (normalizing off): drop the line added above.
@@ -294,5 +295,38 @@ func compressWith(c fiber.Ctx, compressor fasthttp.RequestHandler, encoding stri
 	}
 	if vary != "" {
 		respHeader.Set(fiber.HeaderVary, vary)
+	}
+}
+
+type oldBodyKey struct{}
+
+// compressBody runs compressor, which is fasthttp's: once it has encoded a body, it puts the buffer it finds on the
+// response into a pool, while a handler may still hold what c.Response().Body() returned from the buffer the body was in.
+// So the body is set raw for it, on top of a spare buffer, and the one it was in goes back when the request ends.
+func compressBody(ctx *fasthttp.RequestCtx, compressor fasthttp.RequestHandler) {
+	resp := &ctx.Response
+	if resp.IsBodyStream() || ctx.LastTimeoutErrorResponse() != nil {
+		compressor(ctx) // it leaves the buffer alone, and a handler that timed out may still write to it
+		return
+	}
+	body := resp.Body()
+	resp.ResetBody()
+	spare := fasthttp.AcquireResponse()
+	own := resp.SwapBody(spare.SwapBody(nil))
+	own = own[:min(len(body), cap(own))] // as it was, unless body is raw; fasthttp's pool learns what sizes to keep from it
+	resp.SetBodyRaw(body)
+	compressor(ctx)
+
+	if len(resp.Header.ContentEncoding()) > 0 {
+		spare.SwapBody(own)
+		bodyhold.Release(ctx, oldBodyKey{}, spare)
+		return
+	}
+	// Not encoded: the response gets its buffer back, so that what it sends is its own.
+	resp.ResetBody()
+	spare.SwapBody(resp.SwapBody(own))
+	fasthttp.ReleaseResponse(spare)
+	if len(own) == 0 || &own[0] != &body[0] {
+		resp.SetBodyRaw(body)
 	}
 }

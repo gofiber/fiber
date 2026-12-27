@@ -5,6 +5,8 @@ import (
 	"io"
 
 	"github.com/valyala/fasthttp"
+
+	"github.com/gofiber/fiber/v3/internal/bodyhold"
 )
 
 // upstreamResponse returns the response the client fills with the upstream's: res, the client's own, or one
@@ -38,17 +40,19 @@ func streamPastLimit(upstream *fasthttp.Response, limit int) {
 	}
 }
 
-// adoptUpstreamResponse readies upstream, the response the client filled with err as the outcome, as res, the
-// client's: sanitized and, when upstream is the proxy's own, its header section copied over and its body read
+// adoptUpstreamResponse readies upstream, the response the client filled with err as the outcome, as the response of
+// ctx, the client's: sanitized and, when upstream is the proxy's own, its header section copied over and its body read
 // from it through an upstreamBody, which releases it once the body has been sent, or moved over without a copy
-// when the client buffered the body after all. On an error res is emptied and upstream, if the proxy's own, released.
+// when the client buffered the body after all. On an error the response of ctx is emptied and upstream, if the
+// proxy's own, released.
 // connect says that the request answered is a CONNECT, whose 2xx sanitizeUpstreamResponse refuses.
 //
 // A body the client streams is held to limit bytes when that is positive, which fasthttp does not do for one:
 // it ignores a client's MaxResponseBodySize for a body it hands over as a stream. A length the response declares
 // above it is refused before anything is sent, as a body read into memory would be, and a body that passes it
 // without declaring one ends with fasthttp.ErrBodyTooLarge, which aborts the response.
-func adoptUpstreamResponse(res, upstream *fasthttp.Response, err error, connect bool, policy SecurityPolicy, limit int, except ...string) error { //nolint:revive // argument-limit: the bound and the method answered are as much the caller's as the policy
+func adoptUpstreamResponse(ctx *fasthttp.RequestCtx, upstream *fasthttp.Response, err error, connect bool, policy SecurityPolicy, limit int, except ...string) error { //nolint:revive // argument-limit: the bound and the method answered are as much the caller's as the policy
+	res := &ctx.Response
 	if err == nil {
 		err = sanitizeUpstreamResponse(upstream, connect, policy, except...)
 	}
@@ -73,7 +77,7 @@ func adoptUpstreamResponse(res, upstream *fasthttp.Response, err error, connect 
 		// any by a client that does not stream.
 		res.SkipBody = upstream.SkipBody
 		moveBody(res, upstream)
-		fasthttp.ReleaseResponse(upstream)
+		bodyhold.Release(ctx, movedKey{}, upstream)
 		return nil
 	}
 	res.SetBodyStream(&upstreamBody{Reader: upstream.BodyStream(), upstream: upstream, limit: int64(limit)}, upstream.Header.ContentLength())
@@ -90,9 +94,11 @@ func resetUpstreamResponse(res *fasthttp.Response) {
 	res.Header.SetNoDefaultContentType(noDefaultContentType)
 }
 
+type movedKey struct{}
+
 // moveBody gives res the buffered body of upstream without copying it: res takes upstream's buffer and
-// upstream the one res had, to be released with it. A raw body, which a client of the caller's may have set
-// in place of the buffer, SwapBody copies into the buffer first.
+// upstream the one res had, which a handler may still hold, see bodyhold. A raw body, which a client of the
+// caller's may have set in place of the buffer, SwapBody copies into the buffer first.
 func moveBody(res, upstream *fasthttp.Response) {
 	buffer := upstream.SwapBody(nil)
 	res.ResetBody()

@@ -854,12 +854,16 @@ func Benchmark_Compress_Vary(b *testing.B) {
 		{name: "skipped_one_line", vary: []string{"Origin"}},
 	} {
 		b.Run(bm.name, func(b *testing.B) {
-			h := compressTestApp(func(c fiber.Ctx) error {
+			handler := compressTestApp(func(c fiber.Ctx) error {
 				for _, line := range bm.vary {
 					c.Response().Header.Add(fiber.HeaderVary, line)
 				}
 				return compressTestSendUntypedReadme(c)
 			}).Handler()
+			h := func(fctx *fasthttp.RequestCtx) {
+				handler(fctx)
+				fctx.ResetUserValues() // as fasthttp's server ends a request, which gives the buffers it holds back
+			}
 			fctx := benchRequest(bm.acceptEncoding)
 
 			b.ReportAllocs()
@@ -960,6 +964,36 @@ func Test_Compress_ShouldSkip_DoesNotMaterialize_BodyStream(t *testing.T) {
 	require.True(t, c.Response().IsBodyStream())
 	require.Zero(t, stream.readCalls)
 	require.Zero(t, stream.closeCalls)
+}
+
+// A body that is not encoded stays the response's own, also when middleware in front resets the request, which closes its
+// user values, before the response is sent.
+func Test_Compress_UnencodedBodyStaysWithTheResponse(t *testing.T) {
+	t.Parallel()
+	own, others := strings.Repeat("a", 1000), strings.Repeat("z", 1000)
+	for name, send := range map[string]func(c fiber.Ctx) error{
+		"buffered": func(c fiber.Ctx) error { return c.SendString(own) },
+		"raw":      func(c fiber.Ctx) error { return c.Send([]byte(own)) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Get("/", func(c fiber.Ctx) error {
+				err := c.Next()
+				c.Request().Reset()
+				other := fasthttp.AcquireResponse()
+				defer fasthttp.ReleaseResponse(other)
+				other.SetBodyString(others)
+				return err
+			}, New(), func(c fiber.Ctx) error {
+				c.Set(fiber.HeaderContentType, "image/png")
+				return send(c)
+			})
+			for range 20 { // under the race detector a pool drops some of the buffers it is given
+				apptest.ExpectBody(t, app, apptest.Req(fiber.MethodGet, "/", acceptGzip), fiber.StatusOK, own)
+			}
+		})
+	}
 }
 
 func Test_Compress_Streaming_With_Compression(t *testing.T) {

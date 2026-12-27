@@ -164,7 +164,7 @@ func tagSource(c fiber.Ctx) []byte {
 		return nil
 	}
 	if resp.IsBodyStream() {
-		if length := resp.Header.ContentLength(); length < 0 || !sizedstream.Read(resp, length) {
+		if length := resp.Header.ContentLength(); length < 0 || !sizedstream.Read(c.RequestCtx(), length) {
 			return nil
 		}
 	}

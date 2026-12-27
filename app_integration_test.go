@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"cmp"
 	"errors"
+	"fmt"
 	"io"
 	"mime/multipart"
 	"net"
@@ -19,7 +20,9 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/gofiber/fiber/v3/internal/ctxcopy"
 	"github.com/gofiber/fiber/v3/internal/errorreplay"
+	"github.com/gofiber/fiber/v3/internal/sizedstream"
 	"github.com/gofiber/fiber/v3/middleware/adaptor"
 	"github.com/gofiber/fiber/v3/middleware/basicauth"
 	"github.com/gofiber/fiber/v3/middleware/cache"
@@ -28,9 +31,11 @@ import (
 	"github.com/gofiber/fiber/v3/middleware/csrf"
 	"github.com/gofiber/fiber/v3/middleware/encryptcookie"
 	"github.com/gofiber/fiber/v3/middleware/envvar"
+	"github.com/gofiber/fiber/v3/middleware/etag"
 	"github.com/gofiber/fiber/v3/middleware/helmet"
 	"github.com/gofiber/fiber/v3/middleware/keyauth"
 	"github.com/gofiber/fiber/v3/middleware/limiter"
+	"github.com/gofiber/fiber/v3/middleware/proxy"
 	"github.com/gofiber/fiber/v3/middleware/recover"
 	"github.com/gofiber/fiber/v3/middleware/requestid"
 	"github.com/gofiber/fiber/v3/middleware/session"
@@ -965,41 +970,68 @@ func Test_Integration_Domain_ReusableSubApp(t *testing.T) {
 	integrationDomainBody(t, app, "api2.example.com", "/v2/status", "ok")
 }
 
+// answeringClient answers every request a proxy sends through it with itself.
+type answeringClient string
+
+func (a answeringClient) DoDeadline(_ *fasthttp.Request, resp *fasthttp.Response, _ time.Time) error {
+	resp.SetBodyString(string(a))
+	return nil
+}
+
+func (answeringClient) PendingRequests() int { return 0 }
+
 // What a handler holds of a body stays its own until the request ends, also once another body took its place: no other
 // request may be given the buffer before. No server here keeps the buffers between requests, the adaptor's whatever the
 // config.
 func Test_Integration_HeldBodyIsNotReused(t *testing.T) {
 	t.Parallel()
 	own, others := strings.Repeat("a", 1000), strings.Repeat("z", 1000)
-	for name, handler := range map[string]fiber.Handler{
-		"request": func(c fiber.Ctx) error {
-			c.Locals("held", c.Request().Body())
-			c.Request().SetBodyStream(strings.NewReader("replaced"), -1)
-			return nil
-		},
-		"request replaced before": func(c fiber.Ctx) error {
-			c.Request().ResetBody()
-			c.Request().SetBodyString(own)
-			c.Locals("held", c.Body())
-			c.Request().SetBodyStream(strings.NewReader("replaced"), -1)
-			return nil
-		},
-		"response": func(c fiber.Ctx) error {
+	const replaced = "replaced"
+	respond := func(next func(c fiber.Ctx) error) fiber.Handler {
+		return func(c fiber.Ctx) error {
 			if err := c.SendString(own); err != nil {
 				return err
 			}
 			c.Locals("held", c.Response().Body())
-			return c.JSON("replaced")
-		},
+			return next(c)
+		}
+	}
+
+	for name, handlers := range map[string][]any{
+		"request": {func(c fiber.Ctx) error {
+			c.Locals("held", c.Request().Body())
+			c.Request().SetBodyStream(strings.NewReader(replaced), -1)
+			return nil
+		}},
+		"request replaced before": {func(c fiber.Ctx) error {
+			c.Request().ResetBody()
+			c.Request().SetBodyString(own)
+			c.Locals("held", c.Body())
+			c.Request().SetBodyStream(strings.NewReader(replaced), -1)
+			return nil
+		}},
+		"response": {respond(func(c fiber.Ctx) error { return c.JSON(replaced) })},
+		"compress": {compress.New(), respond(func(fiber.Ctx) error { return nil })},
+		"etag":     {etag.New(), respond(func(c fiber.Ctx) error { return c.SendStream(strings.NewReader(replaced), len(replaced)) })},
+		"proxy": {respond(fiber.Ctx.Next), proxy.Balancer(proxy.Config{
+			Client: &fasthttp.LBClient{Clients: []fasthttp.BalancingClient{answeringClient(replaced)}},
+		})},
 	} {
 		check := func(c fiber.Ctx) error {
 			err := c.Next()
+			c.RequestCtx().VisitUserValuesAll(func(_, value any) {
+				if _, closes := value.(io.Closer); closes && !ctxcopy.Omits(value) {
+					err = fmt.Errorf("a copy of the request would give back %T as well", value)
+				}
+			})
 			// What other requests do to the buffers they are given.
 			var reqs [4]fasthttp.Request
 			var resps [4]fasthttp.Response
 			for i := range reqs {
 				resps[i].SetBodyString(others)
 				reqs[i].SetBodyString(others)
+				reqs[i].SetBodyStream(strings.NewReader(others), len(others))
+				err = errors.Join(err, sizedstream.ReadRequest(&reqs[i], len(others)))
 			}
 			return errors.Join(err, c.SendString(string(fiber.Locals[[]byte](c, "held"))))
 		}
@@ -1007,9 +1039,10 @@ func Test_Integration_HeldBodyIsNotReused(t *testing.T) {
 			t.Run(name+"/"+server, func(t *testing.T) {
 				t.Parallel()
 				app := fiber.New(fiber.Config{ReduceMemoryUsage: true, StreamRequestBody: strings.HasSuffix(server, "StreamRequestBody")})
-				app.Post("/", check, handler)
+				app.Post("/", check, handlers...)
 				for range 20 { // under the race detector a pool drops some of the buffers it is given
 					req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(own))
+					req.Header.Set(fiber.HeaderAcceptEncoding, "gzip")
 					if strings.HasPrefix(server, "chunked") {
 						req.TransferEncoding = []string{"chunked"}
 					}

@@ -96,11 +96,11 @@ func acquire(limit int) *buffer {
 	return w
 }
 
-// Read reads the body stream of resp, which declares n bytes, into its body and reports whether
+// Read reads the body stream of ctx's response, which declares n bytes, into its body and reports whether
 // exactly n arrived without error. Response.Body reads to the end and keeps a read error as the body.
-func Read(resp *fasthttp.Response, n int) bool {
+func Read(ctx *fasthttp.RequestCtx, n int) bool {
+	resp := &ctx.Response
 	w := acquire(n)
-	defer buffers.Put(w)
 	w.size = n
 
 	// Sized up front, since growing to it leaves about the body again as garbage. A larger
@@ -111,11 +111,14 @@ func Read(resp *fasthttp.Response, n int) bool {
 	// BodyWriteTo keeps the stream's own WriteTo and closes it with the error that stopped it.
 	if err := resp.BodyWriteTo(w); err == nil && w.past == 0 && len(w.b) == n {
 		w.b = resp.SwapBody(w.b)
+		// As in ReadRequest: a handler may still hold what c.Response().Body() returned from the old buffer.
+		ctx.SetUserValue(heldResponseKey{}, (*held)(w))
 		return true
 	}
 	// Sent on as it arrived, so a stream that fell short or ran longer still does for the client and an outer reader.
 	resp.SetBodyStream(bytes.NewReader(append(w.b, w.tail[:w.past]...)), n)
 	w.b = nil
+	buffers.Put(w)
 	return false
 }
 
@@ -155,7 +158,10 @@ func ReadRequest(req *fasthttp.Request, limit int) error {
 	return nil
 }
 
-type heldKey struct{}
+type (
+	heldKey         struct{} // for the buffer of a request
+	heldResponseKey struct{}
+)
 
 // held is a buffer that goes back to the pool when fasthttp resets the request, which closes its user values.
 type held buffer
