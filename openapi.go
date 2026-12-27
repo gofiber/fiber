@@ -114,7 +114,7 @@ func (d *domainRouter) remember(regID uint64) {
 }
 
 func (d *domainRouter) registerWrapped(methods []string, path string, group *Group, handlers []Handler) uint64 {
-	return d.app.registerChain(methods, path, group, d.hosts(), handlers, d.wrapHandlers(handlers))
+	return d.app.registerChain(methods, path, group, d.hosts(), handlers, d.wrapHandlers(handlers, false))
 }
 
 // ### Registration index and routes revision ###

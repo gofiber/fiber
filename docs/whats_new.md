@@ -257,8 +257,8 @@ Requests that the server refuses before routing, because of how they are framed 
 - **Failed TLS handshake**: neither middleware registered with `Use` nor the `ErrorHandler` runs for a TLS connection whose handshake failed, such as one from a client without the certificate `CertClientFile` requires, or plain HTTP sent to the TLS port. No request arrived on it, and both used to run for a made-up `GET /`.
 - **ALPN with `CertFile` and `CertKeyFile`**: the TLS config Fiber builds from a certificate file names `http/1.1` as its ALPN protocol, as the one for `AutoCertManager` already did. A client that offers `http/1.1` has it selected, and a client that offers only protocols the server does not speak, such as `h2`, now fails the handshake with `no_application_protocol` ([RFC 7301, Section 3.2](https://www.rfc-editor.org/rfc/rfc7301#section-3.2)); its bytes used to be read as an HTTP/1.1 request and answered `400`, the confusion between protocols that [RFC 9325, Section 3.8](https://www.rfc-editor.org/rfc/rfc9325#section-3.8) has servers rule out. A client that sends no ALPN extension is served as before, and `TLSConfigFunc` can change `NextProtos`.
 - **`Content-Length` together with `Transfer-Encoding`**: the request is processed as before, by its `Transfer-Encoding` or, when the field says `identity`, which fasthttp ignores, by its `Content-Length`, and the connection is now closed after the response (`Connection: close`). The two fields are how a request-smuggling message looks, and the bytes behind it on the connection may belong to a request that another recipient framed differently. Fiber installs this check right before the server it starts begins to serve (`Listen`, `Listener`, `Test`), and keeps the `HeaderReceived` callback you set on `app.Server()` up to then, in `ListenConfig.BeforeServeFunc` too. A callback you set again between two starts is wrapped at the next one. The same holds for a `ConnState` callback, which Fiber wraps to drop the `ClientHelloInfo` the `TLSHandler` keeps for a closed connection: one set in an `OnListen` hook or `BeforeServeFunc` no longer replaces that wrapper. A `fasthttp.Server` of your own that serves `app.Handler()` needs the same check in its own `HeaderReceived` callback.
-- **Responses during a shutdown**: a response written once `Shutdown`, `ShutdownWithTimeout`, `ShutdownWithContext` or a `GracefulContext` has begun to stop the server carries `Connection: close`, as a sender that is about to close a connection should send ([RFC 9112, Section 9.6](https://www.rfc-editor.org/rfc/rfc9112#section-9.6)). The connection was closed after such a response before as well, but nothing said so, and a client that had its next request on the way lost it. A handler registered with `c.Hijack` is not called for such a response.
-- **`ShutdownSignal`**: `app.ShutdownSignal()` returns a channel that is closed while a shutdown of the app runs, from the end of its `OnPreShutdown` hooks until the server has shut down, so a handler that blocks can return in time for the shutdown, which waits for every connection.
+- **Responses during a shutdown**: a response written once `Shutdown`, `ShutdownWithTimeout`, `ShutdownWithContext` or a `GracefulContext` has begun a shutdown carries `Connection: close`, as a sender that is about to close a connection should send ([RFC 9112, Section 9.6](https://www.rfc-editor.org/rfc/rfc9112#section-9.6)). Before, a server that had begun to stop closed the connection after such a response without saying so, and a client that already had its next request on the way lost it. Until the server begins to stop, connection upgrades and responses to uploads that may not have been read to the end [leave the field out](./api/fiber.md#server-shutdown). A handler registered with `c.Hijack` is not called for such a response once the server has begun to stop.
+- **`ShutdownSignal`**: `app.ShutdownSignal()` returns a channel that is closed while a shutdown of the app runs, from the end of its `OnPreShutdown` hooks and any `ShutdownDelay` until the server has shut down, so a handler that blocks can return in time for the shutdown, which waits for every connection.
 
 ## 🎣 Hooks
 
@@ -356,6 +356,20 @@ app.Listen(":443", fiber.ListenConfig{
 })
 ```
 
+- Added `ShutdownDelay` to `ListenConfig` and `app.IsShuttingDown()`, for deploys that drop no requests. After a shutdown begins, the readiness check can fail while the server keeps serving for the length of the delay, so a load balancer stops sending requests before the server stops accepting them. The delay is off by default and does not count toward `ShutdownTimeout`. See [Shutdown behind a load balancer](./api/fiber.md#shutdown-behind-a-load-balancer).
+
+```go
+app.Get(healthcheck.ReadinessEndpoint, healthcheck.New(healthcheck.Config{
+    Probe: func(c fiber.Ctx) bool { return !c.App().IsShuttingDown() },
+}))
+
+app.Listen(":3000", fiber.ListenConfig{
+    GracefulContext: ctx,
+    ShutdownDelay:   15 * time.Second, // keep serving
+    ShutdownTimeout: 10 * time.Second, // then finish the running requests
+})
+```
+
 - Expanded `ListenData` with versioning, handler, process, and PID metadata, plus dedicated startup message hooks for customization. Check out the [Hooks](./api/hooks#startup-message-customization) documentation for further details.
 
 ```go title="Customize the startup message"
@@ -430,6 +444,8 @@ A mount prefix written without its leading slash, as in `app.Use("api", sub)`, i
 Each parameter of a mounted route keeps the constraint of the app that wrote it. Before, a sub-app's constraint, or its override of a built-in, replaced a same-named one in the mount prefix and in the routes of the apps mounted beside it, so the mounted routes answered values that middleware on the prefix rejected. An app's override of a built-in no longer reaches the routes of an app mounted into it, and a name a route's own app leaves unresolved is resolved only by the apps above it, never by a sibling: register the constraint on every app that uses it, the one that writes a mount prefix included, since a name it leaves unresolved there still takes the sub-app's constraint.
 
 An app takes in the apps mounted on it each time it starts, which `Listen`, `Handler` and `Test` do, including apps mounted after it was first started, whether it started itself or an app it is mounted on started it. Before, an app that had anything mounted on it at its first start took nothing in after that: a later mount was not served, and the next app to mount this one panicked with a nil pointer dereference when it started. An app that rendered a view before anything was mounted on it also ignored the error handlers and views of the apps mounted afterwards. `RebuildTree` still takes in no mounts, and routes added to a sub-app after the app above it took it in still do not reach that app, so mount sub-apps, and register their routes, before the app that serves them starts. See [Mounting](./api/app.md#mounting).
+
+Sub-apps mounted on the [same path](./api/app.md#mounting) each keep their own `ErrorHandler`, `Views` and `ViewsLayout` for their routes and middleware. `ReloadViews` reloads the views of all of them. Before, the one mounted last answered for the routes of the others. When a sub-app on `/` had another one mounted on its own `/`, which of the two answered could change from one start to the next.
 
 ### Wildcards and parameters in middleware prefixes
 
@@ -1461,6 +1477,7 @@ it used to carry an empty one.
 - `SetParam`, `SetParams`, `SetFormData` and `SetFormDataWithMap` on a `Request`, `SetParam`, `SetParams` and `SetHeader` on the `Client`, and `QueryParam.Set` and `FormData.Set` replace every value stored under the key, not only the first, so a value added before with `AddParam`, `AddFormData` or `AddHeader` is no longer sent next to the new one. The key moves to the end of the query string or form body.
 - `DelFormData` on a `Request` deletes form fields only. On a request with a JSON or raw body it used to replace that body with an empty form.
 - `Response.Header` and `Response.Headers` read the header section only; a trailer field of a chunked response is read with `RawResponse.Header.PeekTrailer`.
+- A response without a `Content-Type` reports none. `Response.Header`, `Response.Headers` and `RawResponse` used to report `text/plain; charset=utf-8` for it. A handler that relays such a response with `RawResponse.CopyTo` now sends no type either, so a browser may read the body as HTML: see the [note on relaying](./client/response.md).
 - A file reader given with `AddFileWithReader` or `SetReader` is closed when the request is released unsent or the reader is replaced, as it already was when the body was built. The body is built after the client lock is released, so a reader or marshaler that waits on its source no longer holds up the client's other requests.
 - Releasing a request no longer puts its files into the file pool. A file that was added twice, used for two requests or kept by the caller used to end up in unrelated requests that way, which could send the wrong file or panic. A file is cleared with its request, so use it for one request only. See [AddFiles](./client/request.md#addfiles).
 - A multipart boundary set with `SetBoundary` that is not a token, such as `a:b` or one with a space, is written as a quoted string in the `Content-Type` header: `multipart/form-data; boundary="a:b"`. A parameter value is a token or a quoted string ([RFC 9110, Section 5.6.6](https://www.rfc-editor.org/rfc/rfc9110#section-5.6.6)), and a boundary may hold characters that are no token ([RFC 2046, Section 5.1.1](https://www.rfc-editor.org/rfc/rfc2046#section-5.1.1)); such a boundary used to be written bare, in a header that a parser such as Go's `mime.ParseMediaType` refuses. A boundary that is a token, the generated one included, is sent as before.
@@ -1837,7 +1854,8 @@ An adapted `net/http` handler, middleware or `ConvertRequest` request is built f
 Adapted `net/http` handlers behave more as they do under a `net/http` server, whether they are registered directly or wrapped with `HTTPHandler`, `HTTPHandlerFunc`, `HTTPHandlerWithContext` or `HTTPMiddleware`:
 
 - `r.PathValue` reads the params of their route, decoded once as `net/http`'s `ServeMux` decodes them, and `r.Pattern` is the route's path, except for `HTTPMiddleware`.
-- `r.Context()` carries `c.Locals` as they were when the handler started, the values of `c.Context()` and `http.LocalAddrContextKey`, and ends when the server shuts down, not with `c.Context()`. It is no longer the `*fasthttp.RequestCtx`: code that asserted that has to take it from a Fiber middleware instead. A handler that flushed no longer races with a middleware that stores locals after `c.Next()`.
+- `r.Context()` carries `c.Locals` as they were when the handler started, the values of `c.Context()` and `http.LocalAddrContextKey`. It is no longer the `*fasthttp.RequestCtx`: code that asserted that has to take it from a Fiber middleware instead. A handler that flushed no longer races with a middleware that stores locals after `c.Next()`.
+- `r.Context()` ends when the handler returns, or before that when Fiber's own server shuts down, not with `c.Context()`. In a middleware wrapped with `adaptor.HTTPMiddleware` it lasts until the Fiber handlers behind the middleware have returned. It used to end only with the server, so what a handler left waiting on it stayed until then, and could take the process down as the server shut down. Work that goes on with `r.Context()` once the handler has returned is now canceled: give it `context.WithoutCancel(r.Context())` instead, which a shutdown does not end either.
 - A `c.Context()` derived from `c` itself, such as `context.WithValue(c, key, value)`, hands none of its values on. Derive it from `c.Context()` instead.
 - A panic is recovered and logged with its stack, as `net/http`'s server does, and the error handler answers it: with `500 Internal Server Error` by default, or with the status of a `*fiber.Error` the handler panicked with. It used to take the process down unless the recover middleware caught it, and that middleware no longer sees it. `errors.Unwrap` returns what the handler panicked with (that error, or an error made of any other value), and the error has a `Stack() []byte` method. A handler that panics after it flushed still has its stream cut, and `http.ErrAbortHandler` still ends the exchange without a response. One that panics after it hijacked the connection has its panic logged and is left the connection, as under `net/http`: fasthttp's adaptor logged it through the request's `fasthttp.RequestCtx`, which the server could already have reused, and the next request read into it was then routed as `/`.
 - The request `ConvertRequest` returns gets the same path values, pattern and context values, where its context was `context.Background()`. That context never ends, as before.
@@ -2000,6 +2018,8 @@ A host outside ASCII in `AllowOrigins` is converted to the Punycode form that an
 The `Expiration` field in the CSRF middleware configuration has been renamed to `IdleTimeout` to better describe its functionality, and its default value has been reduced from 1 hour to 30 minutes.
 
 CSRF now redacts tokens and storage keys by default and exposes a `DisableValueRedaction` toggle (default `false`) if you must surface those values in diagnostics.
+
+A `CookieName`, `CookieDomain` or `CookiePath` that makes an invalid cookie, such as `CookieDomain: "localhost:3000"`, now panics at startup. Before, the cookie was never set and every unsafe request was answered with a 403.
 
 With a `Storage`, a token is stored under `csrf:<token>`, so a token sent by a client cannot read, extend or delete an entry another middleware keeps in the same storage. Tokens stored by an earlier version are not found after the upgrade: an unsafe request that still carries one is rejected, and the next safe request receives a new token.
 
@@ -2804,8 +2824,9 @@ middleware ran for. A `net/http` handler is answered with `400 Bad Request` for 
 whose `%` begins no escape, such as `/100%/x`, as `net/http`'s own server answers it.
 
 An adapted handler reads the params of its route with `r.PathValue` and its path as
-`r.Pattern`, and its `r.Context()` carries `c.Locals` and the values of `c.Context()`,
-rather than being the request's `*fasthttp.RequestCtx` (see the adaptor's
+`r.Pattern`, and its `r.Context()` carries `c.Locals` and the values of `c.Context()`
+and ends when the handler returns, rather than being the request's
+`*fasthttp.RequestCtx`, which ends when the server shuts down (see the adaptor's
 [notes and limitations](./middleware/adaptor.md#notes-and-limitations)).
 
 A panic in an adapted handler no longer reaches the recover middleware, and no longer

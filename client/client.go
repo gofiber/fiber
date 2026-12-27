@@ -341,10 +341,42 @@ func (c *Client) SetTLSConfig(config *tls.Config) *Client {
 	return c
 }
 
+// updateTLSConfigs calls fn once for every TLS configuration of the client, and fn must not use the client, whose lock
+// is held. Hosts behind a load balancer that all lack a configuration share a new one first, as TLSConfig shares it.
+func (c *Client) updateTLSConfigs(fn func(*tls.Config)) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	cfg := c.currentTLSConfig()
+	if cfg == nil {
+		cfg = &tls.Config{MinVersion: tls.VersionTLS12}
+		c.applyTLSConfig(cfg)
+	}
+	if updater, ok := c.transport.(tlsConfigUpdater); ok {
+		updater.UpdateTLSConfigs(fn)
+		return
+	}
+	fn(cfg)
+}
+
+func (c *Client) appendRootCertificates(pem []byte) {
+	// Checked before any configuration changes, so an invalid PEM leaves all of them as they were.
+	if !x509.NewCertPool().AppendCertsFromPEM(pem) {
+		c.panicf("client: %v", ErrFailedToAppendCert)
+	}
+	c.updateTLSConfigs(func(config *tls.Config) {
+		if config.RootCAs == nil {
+			config.RootCAs = x509.NewCertPool()
+		}
+		config.RootCAs.AppendCertsFromPEM(pem)
+	})
+}
+
 // SetCertificates adds certificates to the client's TLS configuration.
 func (c *Client) SetCertificates(certs ...tls.Certificate) *Client {
-	config := c.TLSConfig()
-	config.Certificates = append(config.Certificates, certs...)
+	c.updateTLSConfigs(func(config *tls.Config) {
+		config.Certificates = append(slices.Clip(config.Certificates), certs...)
+	})
 	return c
 }
 
@@ -378,31 +410,14 @@ func (c *Client) SetRootCertificate(path string) *Client {
 		c.panicf("client: %v", err)
 	}
 
-	config := c.TLSConfig()
-	if config.RootCAs == nil {
-		config.RootCAs = x509.NewCertPool()
-	}
-
-	if !config.RootCAs.AppendCertsFromPEM(pem) {
-		c.panicf("client: %v", ErrFailedToAppendCert)
-	}
-
+	c.appendRootCertificates(pem)
 	return c
 }
 
 // SetRootCertificateFromString adds one or more root certificates from a string to the client's TLS configuration.
 // It panics when the string holds no valid PEM certificate.
 func (c *Client) SetRootCertificateFromString(pem string) *Client {
-	config := c.TLSConfig()
-
-	if config.RootCAs == nil {
-		config.RootCAs = x509.NewCertPool()
-	}
-
-	if !config.RootCAs.AppendCertsFromPEM([]byte(pem)) {
-		c.panicf("client: %v", ErrFailedToAppendCert)
-	}
-
+	c.appendRootCertificates([]byte(pem))
 	return c
 }
 

@@ -463,11 +463,15 @@ func socketSays(socket bool) func(app *fiber.App) fiber.CustomCtx {
 func Test_IPFilter_CustomIP(t *testing.T) {
 	t.Parallel()
 	peer := &net.TCPAddr{IP: net.ParseIP("198.51.100.1"), Port: 1234}
+	proxy := fiber.Config{TrustProxy: true, ProxyHeader: fiber.HeaderXForwardedFor, EnableIPValidation: true, TrustProxyConfig: fiber.TrustProxyConfig{Proxies: []string{"10.0.0.1"}}}
 	for _, tc := range []struct {
-		name   string
-		ip     string
-		config Config
-		want   int
+		appConfig fiber.Config
+		peer      net.Addr
+		name      string
+		ip        string
+		header    []string
+		config    Config
+		want      int
 	}{
 		{name: "a denied override", ip: "203.0.113.9", config: Config{DeniedIPs: []string{"203.0.113.9"}}, want: fiber.StatusForbidden},
 		{name: "an allowed override", ip: "203.0.113.9", config: Config{AllowedIPs: []string{"203.0.113.9"}}, want: fiber.StatusOK},
@@ -476,15 +480,23 @@ func Test_IPFilter_CustomIP(t *testing.T) {
 		{name: "an override of 0.0.0.0", ip: "0.0.0.0", config: Config{DeniedIPs: []string{"192.0.2.0/24"}}, want: fiber.StatusForbidden},
 		{name: "an override of ::", ip: "::", config: Config{DeniedIPs: []string{"192.0.2.0/24"}}, want: fiber.StatusForbidden},
 		{name: "an override that returns the peer", ip: "198.51.100.1", config: Config{AllowedIPs: []string{"198.51.100.1"}}, want: fiber.StatusOK},
+		// An override that matches the socket's 0.0.0.0 must not inherit AllowUnixSocket.
+		{name: "an override of 0.0.0.0 over a Unix socket", ip: "0.0.0.0", peer: &net.UnixAddr{Name: "/run/app.sock", Net: "unix"}, config: Config{AllowedIPs: []string{"10.0.0.0/8"}, AllowUnixSocket: true}, want: fiber.StatusForbidden},
+		// An override that matches the trusted proxy must not inherit the header's FellBack refusal.
+		{name: "an override matching the trusted proxy", appConfig: proxy, peer: &net.TCPAddr{IP: net.ParseIP("10.0.0.1"), Port: 1234}, ip: "10.0.0.1", header: []string{fiber.HeaderXForwardedFor, "not-an-ip"}, config: Config{AllowedIPs: []string{"10.0.0.1"}}, want: fiber.StatusOK},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			app := fiber.NewWithCustomCtx(func(app *fiber.App) fiber.CustomCtx {
 				return &fixedIPCtx{DefaultCtx: *fiber.NewDefaultCtx(app), ip: tc.ip}
-			})
+			}, tc.appConfig)
 			app.Use(New(tc.config))
 			app.Get("/", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
-			require.Equal(t, tc.want, serve(t, app, peer))
+			remote := tc.peer
+			if remote == nil {
+				remote = peer
+			}
+			require.Equal(t, tc.want, serve(t, app, remote, tc.header...))
 		})
 	}
 }
@@ -643,6 +655,72 @@ func Benchmark_IPFilter(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
 				handler(fctx)
+			}
+		})
+	}
+}
+
+// cachedIPCtx is a context whose IP() takes Fiber's address, once per request.
+type cachedIPCtx struct{ fiber.DefaultCtx }
+
+func (c *cachedIPCtx) IP() string {
+	ip, ok := c.Locals("ip").(string)
+	if !ok {
+		ip = c.DefaultCtx.IP()
+		c.Locals("ip", ip)
+	}
+	return ip
+}
+
+// fallbackIPCtx is a context whose IP() reads a CDN's header, and is Fiber's address without one.
+type fallbackIPCtx struct{ fiber.DefaultCtx }
+
+func (c *fallbackIPCtx) IP() string {
+	if ip := c.Get("CF-Connecting-IP"); ip != "" {
+		return ip
+	}
+	return c.DefaultCtx.IP()
+}
+
+// wrappedCtx has its methods from an interface, so its type does not tell whose IP() it calls.
+type wrappedCtx struct{ fiber.CustomCtx }
+
+// recursiveCtx embeds itself, next to the DefaultCtx that has its methods.
+type recursiveCtx struct {
+	*recursiveCtx //nolint:unused // only its type matters
+	fiber.DefaultCtx
+}
+
+// An address that comes from Fiber is judged by where Fiber found it, whatever the context's type is, and also when a
+// middleware in front, such as an access log, asked for it first.
+func Test_IPFilter_CustomIP_FromFiber(t *testing.T) {
+	t.Parallel()
+	appConfig := fiber.Config{TrustProxy: true, ProxyHeader: fiber.HeaderXForwardedFor, EnableIPValidation: true, TrustProxyConfig: fiber.TrustProxyConfig{Proxies: []string{"10.0.0.1"}}}
+	config := Config{AllowedIPs: []string{"10.0.0.0/8"}, AllowUnixSocket: true}
+	askIP := func(c fiber.Ctx) error {
+		_ = c.IP()
+		return c.Next()
+	}
+	for _, tc := range []struct {
+		newCtx func(app *fiber.App) fiber.CustomCtx
+		name   string
+	}{
+		{name: "cached", newCtx: func(app *fiber.App) fiber.CustomCtx { return &cachedIPCtx{DefaultCtx: *fiber.NewDefaultCtx(app)} }},
+		{name: "fallback", newCtx: func(app *fiber.App) fiber.CustomCtx { return &fallbackIPCtx{DefaultCtx: *fiber.NewDefaultCtx(app)} }},
+		{name: "embedded interface", newCtx: func(app *fiber.App) fiber.CustomCtx { return &wrappedCtx{fiber.NewDefaultCtx(app)} }},
+		{name: "recursive type", newCtx: func(app *fiber.App) fiber.CustomCtx { return &recursiveCtx{DefaultCtx: *fiber.NewDefaultCtx(app)} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			for _, before := range [][]any{nil, {askIP}} {
+				app := fiber.NewWithCustomCtx(tc.newCtx, appConfig)
+				app.Use(append(before, New(config))...)
+				app.Get("/", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
+				proxy := &net.TCPAddr{IP: net.ParseIP("10.0.0.1"), Port: 1234}
+				// The entry is not an IP address, so the proxy's own address stands in for the client.
+				require.Equal(t, fiber.StatusForbidden, serve(t, app, proxy, fiber.HeaderXForwardedFor, "203.0.113.9:4711"))
+				require.Equal(t, fiber.StatusOK, serve(t, app, proxy, fiber.HeaderXForwardedFor, "10.1.2.3"))
+				require.Equal(t, fiber.StatusOK, serve(t, app, &net.UnixAddr{Name: "/run/app.sock", Net: "unix"}))
 			}
 		})
 	}

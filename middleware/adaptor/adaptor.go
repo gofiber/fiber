@@ -443,8 +443,8 @@ func HTTPHandlerFunc(h http.HandlerFunc) fiber.Handler {
 }
 
 // HTTPHandler wraps net/http handler to fiber handler. The handler's request carries the path values of the route
-// (r.PathValue), its path as r.Pattern, and a context that answers with c.Locals and the values of c.Context() (see
-// requesthold.Context).
+// (r.PathValue), its path as r.Pattern, and a context that answers with c.Locals and the values of c.Context() and ends
+// when the handler returns (see requesthold.Context).
 func HTTPHandler(h http.Handler) fiber.Handler {
 	handler := requesthold.NewFastHTTPHandler(h)
 	return func(c fiber.Ctx) error {
@@ -496,7 +496,7 @@ func offerRoute(c fiber.Ctx) *requesthold.Context {
 	if route := currentRoute(c); route != nil {
 		pattern, names = route.Path, route.Params
 	}
-	return requesthold.Offer(c, pattern, names, appconfig.Of(c.App()).UnescapePath)
+	return requesthold.Offer(c, c.App(), pattern, names, appconfig.Of(c.App()).UnescapePath)
 }
 
 // offerParams is offerRoute for a middleware, which is given no pattern: the route that serves the request is not
@@ -506,7 +506,7 @@ func offerParams(c fiber.Ctx) *requesthold.Context {
 	if route := currentRoute(c); route != nil {
 		names = route.Params
 	}
-	return requesthold.Offer(c, "", names, appconfig.Of(c.App()).UnescapePath)
+	return requesthold.Offer(c, c.App(), "", names, appconfig.Of(c.App()).UnescapePath)
 }
 
 // currentRoute returns the route c runs, or nil for a context that runs none, for which Route would build one out of
@@ -880,6 +880,7 @@ func isFramingHeader(name string) bool {
 
 // HTTPMiddleware wraps net/http middleware to fiber middleware. The Fiber handlers behind it run after the middleware
 // has returned, so what it does around its call to next (a deferred recover, a replaced r.Body, a deadline) misses them.
+// The context of its request lasts until they have returned as well.
 func HTTPMiddleware(mw func(http.Handler) http.Handler) fiber.Handler {
 	return func(c fiber.Ctx) error {
 		var (
@@ -1001,6 +1002,9 @@ func HTTPMiddleware(mw func(http.Handler) http.Handler) fiber.Handler {
 		// keeps running after this handler returned, so it is held like the handlers are
 		// (see requesthold).
 		offer := offerParams(c)
+		// As under net/http, what the middleware tied to its context, a transaction say, lasts for what runs behind next.
+		offer.Share()
+		defer offer.Release()
 		requesthold.NewFastHTTPHandler(mw(nextHandler))(c.RequestCtx())
 		requesthold.Withdraw(c.RequestCtx())
 
@@ -1450,9 +1454,10 @@ func handlerFunc(app *fiber.App, h ...fiber.Handler) http.HandlerFunc {
 		// cancellation: Fiber's handlers and middleware are written for a context that is not canceled while they run,
 		// as c.Context() is not under Fiber's own server. timeout.New would take a client that left for a timeout of
 		// its own and answer for it, and the storage calls of the limiter and the cache would fail.
-		// Wrapped as well when it is an io.Closer: the pooled ctx closes such user values when it is reset.
+		// Wrapped as well when it is an io.Closer: the pooled ctx closes such user values when it is reset. The context
+		// of an adapted handler is wrapped without a call of its Done, which would make a channel for nothing.
 		reqCtx := r.Context()
-		if _, closer := reqCtx.(io.Closer); closer || reqCtx.Done() != nil {
+		if _, closer := reqCtx.(io.Closer); closer || requesthold.IsContext(reqCtx) || reqCtx.Done() != nil {
 			reqCtx = context.WithoutCancel(reqCtx)
 		}
 		fctx.SetUserValue(requesthold.UserContextKey{}, reqCtx)
