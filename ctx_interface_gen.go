@@ -291,6 +291,15 @@ type Ctx interface {
 	getPath() string
 	getValues() *[maxParams]string
 	getMatched() bool
+	// nextDone notes that Next is over for a middleware, which may go on.
+	nextDone()
+	// nextOK notes that an error from now on is not one of the last route.
+	nextOK()
+	// runningRoute returns the route whose handler runs, or nil when that is not known or the router found no route.
+	runningRoute() *Route
+	// failedRoute returns the route an error came from, or nil as runningRoute does, and has its ErrorHandler run as a
+	// handler of that route.
+	failedRoute() *Route
 	getSkipNonUseRoutes() bool
 	getFirstMatchIndex() int
 	setIndexHandler(handler int)
@@ -494,6 +503,9 @@ type Ctx interface {
 	// clientAddress is IP together with where the address came from and how the peer is connected. The clientip reader
 	// answers with it, so a middleware learns how the walk ended without walking the header again.
 	clientAddress() clientip.Address
+	// askedIP reports whether IP was called for this request. The clientip reader tells by it whether a context's own IP()
+	// may have its address from Fiber.
+	askedIP() bool
 	// headerAddress is clientAddress for a request whose peer is a trusted proxy: the client address named by header, the
 	// ProxyHeader. It joins the header's field lines in the order received and reads them as sent or, with
 	// EnableIPValidation, walks them.
