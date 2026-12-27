@@ -1462,6 +1462,7 @@ func Test_OpenAPI_TypedCBORArrays(t *testing.T) {
 			body: cbor.Tag{Number: 55799, Content: typedArray{Query: "body", Name: "a", Items: []typedArrayItem{item}}}, status: fiber.StatusOK,
 		},
 		"self-described object": {body: cbor.Tag{Number: 55799, Content: object}, status: fiber.StatusOK},
+		"tagged object":         {body: cbor.Tag{Number: 100, Content: cbor.Tag{Number: 70000, Content: object}}, status: fiber.StatusOK},
 		"short array":           {body: []any{"a"}, status: fiber.StatusBadRequest},
 		"not a struct":          {body: 1, status: fiber.StatusBadRequest},
 		"not gzip":              {body: 1, coding: "gzip", status: fiber.StatusBadRequest},
@@ -1477,9 +1478,53 @@ func Test_OpenAPI_TypedCBORArrays(t *testing.T) {
 			require.JSONEq(t, `{"echo":"query|a|[{_:{} Token: ID:7}]"}`, apptest.Body(t, resp), name)
 		}
 	}
+	// A JSON body is read as without the option: it cannot name the field of a parameter, of whatever type its value is.
+	req := httptest.NewRequest(fiber.MethodPost, "/x?q=query", strings.NewReader(`{"name":"a","items":[{"Token":1,"id":7}]}`))
+	req.Header.Set(fiber.HeaderContentType, fiber.MIMEApplicationJSON)
+	require.JSONEq(t, `{"echo":"query|a|[{_:{} Token: ID:7}]"}`, apptest.Body(t, apptest.Expect(t, app, req, fiber.StatusOK)))
 	spec := modelSpec(t, app)
 	_, schema := formEntry(t, spec, "/x", fiber.MIMEApplicationCBOR)
 	require.Len(t, schema["prefixItems"], 3)
+}
+
+// typedArrayDiamond is a cborDiamond with a field that every format reads.
+type typedArrayDiamond struct {
+	_ struct{} `cbor:",toarray"` //nolint:revive // the encoder reads this tag
+	CBORTwiceA
+	CBORTwiceB //nolint:govet // the test needs the same field twice
+	CBORDeepC
+	Own int `json:"own"`
+}
+
+// typedArrayHolder is an object in CBOR with an array in it.
+type typedArrayHolder struct {
+	Item typedArrayItem `json:"item"`
+}
+
+func Test_OpenAPI_TypedCBORArrayValues(t *testing.T) {
+	t.Parallel()
+	app := fiber.New(fiber.Config{CBOREncoder: cbor.Marshal, CBORDecoder: cbor.Unmarshal})
+	Typed(app, fiber.MethodPost, "/diamond", func(_ fiber.Ctx, req *typedArrayDiamond) (*userResponse, error) {
+		return &userResponse{Echo: fmt.Sprint(req.CBORDeepC.Part, req.Own)}, nil
+	})
+	Typed(app, fiber.MethodPost, "/holder", func(_ fiber.Ctx, req *typedArrayHolder) (*userResponse, error) {
+		return &userResponse{Echo: fmt.Sprintf("%s|%d", req.Item.Token, req.Item.ID)}, nil
+	})
+	diamond := typedArrayDiamond{Own: 8}
+	diamond.CBORDeepC.Part = 7
+	for path, tc := range map[string]struct {
+		body any
+		want string
+	}{
+		"/diamond": {body: diamond, want: `{"echo":"7 8"}`},
+		"/holder":  {body: typedArrayHolder{Item: typedArrayItem{Token: "body", ID: 7}}, want: `{"echo":"|7"}`},
+	} {
+		body, err := cbor.Marshal(tc.body)
+		require.NoError(t, err)
+		req := httptest.NewRequest(fiber.MethodPost, path, bytes.NewReader(body))
+		req.Header.Set(fiber.HeaderContentType, fiber.MIMEApplicationCBOR)
+		require.JSONEq(t, tc.want, apptest.Body(t, apptest.Expect(t, app, req, fiber.StatusOK)), path)
+	}
 }
 
 // expectWireType checks that the body of mediaType documents the property "value" of model as want, that marshal writes
