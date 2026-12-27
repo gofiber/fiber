@@ -12,6 +12,7 @@ import (
 	"testing"
 	"testing/iotest"
 
+	"github.com/gofiber/fiber/v3/internal/ctxcopy"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 )
@@ -167,6 +168,45 @@ func Test_ReadRequest_FailureLeavesNoBufferInThePool(t *testing.T) {
 	w := acquire(1)
 	defer buffers.Put(w)
 	require.Less(t, cap(w.b), limit)
+}
+
+// A handler can set another stream in place of the body the request came with. fasthttp's server still reads the start
+// of a streamed body from the buffer of the request, and the handler may hold what c.Body() returned from it. So no other
+// request may get that buffer before the request is over.
+func Test_ReadRequest_ReplacedBodyKeepsItsBuffer(t *testing.T) {
+	t.Parallel()
+	first, others := strings.Repeat("a", 4096), strings.Repeat("b", 4096)
+	for _, readFirst := range []bool{false, true} {
+		t.Run(fmt.Sprintf("read before %v", readFirst), func(t *testing.T) {
+			t.Parallel()
+			for range 50 { // under the race detector the pool drops some of the buffers
+				req := fasthttp.AcquireRequest()
+				req.KeepBodyBuffer = true // as on fasthttp's server
+				req.Header.SetMethod(fasthttp.MethodPost)
+				req.Header.SetContentLength(len(first))
+				upload := bufio.NewReader(strings.NewReader(first))
+				require.NoError(t, req.ContinueReadBodyStream(upload, math.MaxInt, false))
+				held := req.BodyStream()
+				if readFirst {
+					require.NoError(t, ReadRequest(req, math.MaxInt))
+					held = bytes.NewReader(req.Body())
+				}
+				req.SetBodyStream(strings.NewReader("second"), -1)
+				require.NoError(t, ReadRequest(req, math.MaxInt))
+				require.Equal(t, "second", string(req.Body()))
+				require.True(t, ctxcopy.Omits(req.UserValue(heldKey{})), "a copy of the request would give it back as well")
+
+				other := fasthttp.AcquireRequest()
+				other.SetBodyStream(strings.NewReader(others), len(others))
+				require.NoError(t, ReadRequest(other, math.MaxInt))
+				got, err := io.ReadAll(held)
+				require.NoError(t, err)
+				require.Equal(t, first, string(got))
+				fasthttp.ReleaseRequest(req)
+				fasthttp.ReleaseRequest(other)
+			}
+		})
+	}
 }
 
 func Test_ReadFrom_DeclaredLengthDoesNotGrowAFullBuffer(t *testing.T) {

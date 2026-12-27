@@ -2,6 +2,7 @@ package fiber
 
 import (
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -20,6 +21,8 @@ var (
 	dummyChildCmd     atomic.Value
 )
 
+var errPreforkNetwork = errors.New("prefork: ListenerNetwork must be a TCP network")
+
 // IsChild determines if the current process is a child of Prefork
 func IsChild() bool {
 	return prefork.IsChild()
@@ -30,6 +33,14 @@ func IsChild() bool {
 func (app *App) prefork(addr string, tlsConfig *tls.Config, cfg *ListenConfig) error {
 	if cfg == nil {
 		cfg = &ListenConfig{}
+	}
+
+	// The children cannot bind any other network. Without this check the master would respawn them
+	// until RecoverThreshold is exceeded, after it has run the OnFork and OnListen hooks.
+	switch cfg.ListenerNetwork {
+	case "", NetworkTCP, NetworkTCP4, NetworkTCP6:
+	default:
+		return fmt.Errorf("%w, got %q", errPreforkNetwork, cfg.ListenerNetwork)
 	}
 
 	// Determine RecoverThreshold
@@ -135,6 +146,15 @@ func (app *App) preforkServe(tlsConfig *tls.Config, cfg *ListenConfig) func(ln n
 			ln = tls.NewListener(ln, tlsConfig)
 		}
 
+		// Close the listener on any path that doesn't reach Serve, such as a panicking
+		// ListenerAddrFunc, as Listen does, so the bound socket isn't leaked.
+		served := false
+		defer func() {
+			if !served {
+				_ = ln.Close() //nolint:errcheck // best-effort cleanup on the error path
+			}
+		}()
+
 		// prepare the server for the start
 		app.startupProcess()
 		app.hookServer()
@@ -144,6 +164,7 @@ func (app *App) preforkServe(tlsConfig *tls.Config, cfg *ListenConfig) func(ln n
 		}
 
 		// listen for incoming connections
+		served = true
 		return app.serve(run, ln)
 	}
 }

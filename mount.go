@@ -199,6 +199,12 @@ func newMountFields(app *App) *mountFields {
 	}
 }
 
+// mountPrefix returns the path of a mount with its leading slash and without trailing ones. The router adds the slash
+// to the routes as well, and mountDepth counts it.
+func mountPrefix(path string) string {
+	return getGroupPath("/", utils.TrimRight(path, '/'))
+}
+
 // Mount attaches another app instance as a sub-router along a routing path.
 // It's very useful to split up a large API as many independent routers and
 // compose them as a single service using Mount. The fiber's error handler and
@@ -209,10 +215,7 @@ func (app *App) mount(prefix string, subApp *App) Router {
 		panic("fiber: an app cannot be mounted onto itself")
 	}
 
-	prefix = utils.TrimRight(prefix, '/')
-	if prefix == "" {
-		prefix = "/"
-	}
+	prefix = mountPrefix(prefix)
 
 	app.mutex.Lock()
 	// Support for configs of mounted-apps and sub-mounted-apps
@@ -244,11 +247,7 @@ func (grp *Group) mount(prefix string, subApp *App) Router {
 	if subApp == grp.app {
 		panic("fiber: an app cannot be mounted onto itself")
 	}
-	groupPath := getGroupPath(grp.Prefix, prefix)
-	groupPath = utils.TrimRight(groupPath, '/')
-	if groupPath == "" {
-		groupPath = "/"
-	}
+	groupPath := mountPrefix(getGroupPath(grp.Prefix, prefix))
 
 	grp.app.mutex.Lock()
 	// Support for configs of mounted-apps and sub-mounted-apps
