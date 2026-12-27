@@ -109,8 +109,9 @@ func (m *member) Format(handlers ...fiber.ResFmt) error {
 func (m *member) formats(handlers []fiber.ResFmt) []fiber.ResFmt {
 	handlers = slices.Clone(handlers)
 	for i := range handlers {
-		handler := handlers[i].Handler
-		handlers[i].Handler = func(fiber.Ctx) error { return handler(m.run) }
+		if handler := handlers[i].Handler; handler != nil { // Format returns an error for a missing one
+			handlers[i].Handler = func(fiber.Ctx) error { return handler(m.run) }
+		}
 	}
 	return handlers
 }

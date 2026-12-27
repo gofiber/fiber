@@ -30,8 +30,8 @@ var initialSettings = ctxSettings{status: StatusSeeOther, bind: Bind{shouldSkipE
 // settingsAccessor implements ctxsettings.Accessor.
 type settingsAccessor struct{}
 
-// defaultOf returns the DefaultCtx of ctx. Every other Ctx embeds one or wraps a Ctx, so its Req leads there, unless it
-// has a Req of its own. In that case, defaultOf returns nil.
+// defaultOf returns the DefaultCtx of ctx. Every other Ctx embeds one or wraps a Ctx, so its Req leads there, or its
+// Redirect if it has a Req of its own. If it has both, defaultOf returns nil.
 func (settingsAccessor) defaultOf(ctx any) *DefaultCtx {
 	switch c := ctx.(type) {
 	case *DefaultCtx:
@@ -39,6 +39,9 @@ func (settingsAccessor) defaultOf(ctx any) *DefaultCtx {
 	case Ctx:
 		if req, ok := c.Req().(*DefaultReq); ok {
 			return req.c
+		}
+		if redirect := c.Redirect(); redirect != nil {
+			return redirect.c
 		}
 	}
 	return nil

@@ -37,22 +37,22 @@ func Test_CtxSettings(t *testing.T) {
 		set(want, 1)
 		bind, redirect := c.bind, c.redirect
 		saved := ctxsettings.Save(struct{ Ctx }{c}) // a wrapper leads to the context as well
+		own := ownReqCtx{c}                         // and so does a context with a Req of its own
 		require.Equal(t, name == "nothing", saved == nil, "a request that set nothing costs no allocation")
 		for range 2 {
 			for _, set := range setters {
 				set(c, 2)
 			}
-			ctxsettings.Restore(c, saved)
+			ctxsettings.Restore(own, saved)
 			require.Equal(t, state(want), state(c), name)
 		}
 		// A handler in front may still hold them.
 		require.True(t, bind == nil || bind == c.bind, name)
 		require.True(t, redirect == nil || redirect == c.redirect, name)
 
-		// A context with a Req of its own does not lead there.
-		own := ownReqCtx{c}
-		require.Nil(t, ctxsettings.Save(own))
-		ctxsettings.Restore(own, nil)
+		// One that has a Redirect of its own too is left alone.
+		require.Nil(t, ctxsettings.Save(ownRedirectCtx{own}))
+		ctxsettings.Restore(ownRedirectCtx{own}, nil)
 		require.Equal(t, state(want), state(c), name)
 	}
 	require.Nil(t, ctxsettings.Save("not a context"))
@@ -61,4 +61,9 @@ func Test_CtxSettings(t *testing.T) {
 // ownReqCtx is a context with a Req of its own.
 type ownReqCtx struct{ Ctx }
 
-func (ownReqCtx) Req() Req { return nil }
+func (c ownReqCtx) Req() Req { return struct{ Req }{c.Ctx.Req()} }
+
+// ownRedirectCtx is a context with a Req and a Redirect of its own.
+type ownRedirectCtx struct{ ownReqCtx }
+
+func (ownRedirectCtx) Redirect() *Redirect { return nil }
