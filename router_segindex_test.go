@@ -125,20 +125,25 @@ func Test_SegmentsEnd(t *testing.T) {
 	}
 }
 
-// Benchmark_Router_SharedPrefix routes in an API of 100 resources under one
-// prefix, whose routes all share a tree bucket.
+// sharedPrefixApp returns an app with an API of 100 resources under one prefix,
+// whose routes all share a tree bucket, behind a middleware.
+func sharedPrefixApp(cfg ...Config) *App {
+	app := New(cfg...)
+	app.Use(func(c Ctx) error { return c.Next() })
+	for i := range 100 {
+		res := "/api/v1/res" + strconv.Itoa(i)
+		app.Get(res, testEmptyHandler)
+		app.Post(res, testEmptyHandler)
+		app.Get(res+"/:id", testEmptyHandler)
+		app.Put(res+"/:id", testEmptyHandler)
+		app.Delete(res+"/:id", testEmptyHandler)
+	}
+	return app
+}
+
 func Benchmark_Router_SharedPrefix(b *testing.B) {
 	for _, skip := range []bool{false, true} {
-		app := New(Config{SkipUnmatchedRoutes: skip})
-		app.Use(func(c Ctx) error { return c.Next() })
-		for i := range 100 {
-			res := "/api/v1/res" + strconv.Itoa(i)
-			app.Get(res, testEmptyHandler)
-			app.Post(res, testEmptyHandler)
-			app.Get(res+"/:id", testEmptyHandler)
-			app.Put(res+"/:id", testEmptyHandler)
-			app.Delete(res+"/:id", testEmptyHandler)
-		}
+		app := sharedPrefixApp(Config{SkipUnmatchedRoutes: skip})
 		for _, res := range []string{"res0", "res99", "missing"} {
 			b.Run(res+"/skip="+strconv.FormatBool(skip), func(b *testing.B) {
 				appHandler, c := routerBenchHandler(app, MethodGet, "/api/v1/"+res+"/42")
