@@ -725,6 +725,13 @@ func (reg *schemaRegistry) fits(value any, schema map[string]any) bool {
 			return false
 		}
 	}
+	// OpenAPI 3.0 wraps a reference that has siblings in allOf, and writes the null of a nullable one as enum [null].
+	if parts, has := listOf(schema[schemaKeyAllOf]); has && slices.ContainsFunc(parts, func(part any) bool { return !accepts(part) }) {
+		return false
+	}
+	if values, has := listOf(schema[schemaKeyEnum]); has && len(values) == 1 && values[0] == nil && value != nil {
+		return false
+	}
 	typ := scalarType(schema[schemaKeyType])
 	switch value := value.(type) {
 	case nil:

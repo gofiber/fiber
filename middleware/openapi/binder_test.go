@@ -1590,6 +1590,38 @@ func Test_OpenAPI_StructExampleFitsTheFormat(t *testing.T) {
 	}
 }
 
+func Test_OpenAPI_StructExampleFitsNestedStruct(t *testing.T) {
+	t.Parallel()
+	type inner struct {
+		At time.Time `json:"at"`
+	}
+	type nullable struct {
+		_     struct{} `openapi:"example:{\"inner\":{\"at\":\"2020-01-01T00:00:00Z\"}}"` //nolint:revive // the document reads this tag
+		Inner *inner   `json:"inner"`
+	}
+	type described struct {
+		_     struct{} `openapi:"example:{\"inner\":{\"at\":\"2020-01-01T00:00:00Z\"}}"` //nolint:revive // the document reads this tag
+		Inner inner    `json:"inner" openapi:"description:the inner one"`
+	}
+	type null struct {
+		_     struct{} `openapi:"example:{\"inner\":null}"` //nolint:revive // the document reads this tag
+		Inner *inner   `json:"inner"`
+	}
+	withTime := map[string]any{"inner": map[string]any{"at": "2020-01-01T00:00:00Z"}}
+	for _, version := range []string{"3.0.3", "3.1.0"} {
+		schemas := componentsOf(t, rfSpec(t, func(app *fiber.App) {
+			for path, model := range map[string]any{"/nullable": nullable{}, "/described": described{}, "/null": null{}} {
+				Doc(app.Post(path, listUsers)).Accepts(model, fiber.MIMEApplicationJSON, fiber.MIMEApplicationCBOR)
+			}
+		}, Config{OpenAPIVersion: version}))
+		for _, name := range []string{"nullable", "described"} {
+			require.Equal(t, withTime, schemas[name]["example"], "%s in %s", name, version)
+			require.NotContains(t, schemas[name+"_cbor"], "example", "CBOR writes the time as a number: %s in %s", name, version)
+		}
+		require.Equal(t, map[string]any{"inner": nil}, schemas["null_cbor"]["example"], version)
+	}
+}
+
 func Test_OpenAPI_ExampleFitsSchema(t *testing.T) {
 	t.Parallel()
 	object := map[string]any{"type": "object", "properties": map[string]any{"on": map[string]any{"type": "boolean"}}}
