@@ -637,7 +637,11 @@ Dot-containing values are also rejected when the composed path has a `.` or
 constants are considered: `:name.txt` with `name="."` remains representable.
 When constant text follows a named parameter, a value the router would cut at an
 earlier copy of that text is rejected too: `report.v2` for `:name` in
-`/files/:name.:ext`, or `en-US` for `:from` in `/:from-:to`.
+`/files/:name.:ext`, or `en-US` for `:from` in `/:from-:to`. Likewise, an
+adjacent single-byte parameter such as `:symbol` in `/price/:symbol:amount`
+returns `ErrRouteNotRepresentable` when the matched byte length of its value
+does not fit (for example, multi-byte UTF-8 or multi-character values, or an
+empty value for a required parameter).
 Pass a different value or use a route that can represent it; do not pre-encode it.
 The route's own text is written as the router matches it. With `UnescapePath`
 enabled, a `%`, `?` or `#` in the route path, such as the escaped `\?` in
