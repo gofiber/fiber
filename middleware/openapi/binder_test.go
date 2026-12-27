@@ -1211,6 +1211,7 @@ func Test_OpenAPI_CBORTypes(t *testing.T) {
 		"quoted number":       {model: cborQuoted{Value: 1}, want: integerSchema, writes: num},
 		"big.Int":             {model: cborField[*big.Int]{Value: big.NewInt(1)}, want: map[string]any{"type": []any{"integer", "null"}}, writes: num},
 		"time.Time":           {model: cborField[time.Time]{Value: time.Unix(1, 0)}, want: integerSchema, writes: num},
+		"zero time.Time":      {model: cborField[time.Time]{}, want: integerSchema, writes: nil}, // the documented exception
 		"own CBOR":            {model: cborField[cborOwn]{}, want: map[string]any{}, writes: text},
 		"string with a text":  {model: cborField[cborNames]{}, want: stringSchema, shared: true, writes: text},
 		"[]byte":              {model: cborField[[]byte]{Value: []byte{1}}, want: bytesSchema, shared: true, writes: data},
