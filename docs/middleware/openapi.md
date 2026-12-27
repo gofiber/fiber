@@ -2056,10 +2056,10 @@ app.Use(openapi.New(openapi.Config{TypeSchemas: map[reflect.Type]any{
 }}))
 ```
 
-A Go value in a schema position of the returned map (an item of `oneOf`, `anyOf`
-or `allOf`, `items`, `properties`, a `discriminator` mapping) is replaced by its
-type's schema, so a provider can stand for one of several types. `openapi.OneOf`,
-`AnyOf`, `AllOf` and `WithDiscriminator` build those maps:
+A Go value, or its `reflect.Type`, in a schema position of either map (an item of
+`oneOf`, `anyOf` or `allOf`, `items`, `properties`, a `discriminator` mapping) is
+replaced by its type's schema, so a provider can stand for one of several types.
+`openapi.OneOf`, `AnyOf`, `AllOf` and `WithDiscriminator` build those maps:
 
 ```go
 func (Pet) OpenAPISchema() map[string]any {
