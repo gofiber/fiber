@@ -285,7 +285,7 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 	objectMeta := map[string]any{}
 	for i := range t.NumField() {
 		if field := t.Field(i); field.Name == "_" && !hiddenField(&field) {
-			applyOpenAPITag(&field, objectMeta)
+			applyOpenAPITag(&field, objectMeta, reg)
 		}
 	}
 
@@ -311,7 +311,7 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 		if decoded {
 			applyBinderDefault(field, tagKey, fieldSchema)
 		}
-		nullable := applyOpenAPITag(field, fieldSchema)
+		nullable := applyOpenAPITag(field, fieldSchema, reg)
 		applyValidateTag(field, fieldSchema, tagInfo.asString)
 		applyXMLTag(fieldSchema, tagInfo, reg)
 		fieldExample, hasExample := propertyExample(fieldSchema, reg)
@@ -689,12 +689,13 @@ func hiddenField(field *reflect.StructField) bool {
 }
 
 // applyOpenAPITag applies the openapi tag of field to its schema, and reports whether it asked for null.
-func applyOpenAPITag(field *reflect.StructField, schema map[string]any) bool {
+func applyOpenAPITag(field *reflect.StructField, schema map[string]any, reg *schemaRegistry) bool {
 	tag := field.Tag.Get("openapi")
 	if tag == "" {
 		return false
 	}
 	nullable := false
+	valueSchema := referencedSchema(schema, reg)
 
 	// A flag counts only when a comma or the end follows it.
 	locs := openapiDirectiveRe.FindAllStringSubmatchIndex(tag, -1)
@@ -730,7 +731,7 @@ func applyOpenAPITag(field *reflect.StructField, schema map[string]any) bool {
 		case "description":
 			schema["description"] = val
 		case "example":
-			schema["example"] = inferExampleValue(val, schema)
+			schema["example"] = inferExampleValue(val, valueSchema)
 		case "format":
 			schema["format"] = val
 		case schemaKeyEnum:
@@ -745,7 +746,7 @@ func applyOpenAPITag(field *reflect.StructField, schema map[string]any) bool {
 			}
 			target.schema[schemaKeyEnum] = enumSlice
 		case keyDefault:
-			schema[keyDefault] = inferExampleValue(val, schema)
+			schema[keyDefault] = inferExampleValue(val, valueSchema)
 		case schemaKeyPattern:
 			schema[schemaKeyPattern] = val
 		case "title":
@@ -767,6 +768,29 @@ func applyOpenAPITag(field *reflect.StructField, schema map[string]any) bool {
 	return nullable
 }
 
+// referencedSchema returns the component a $ref in schema names, and a schema without one or with a type of its own
+// as it is.
+func referencedSchema(schema map[string]any, reg *schemaRegistry) map[string]any {
+	ref, isRef := schema[schemaKeyRef].(string)
+	if _, typed := schema[schemaKeyType].(string); typed || !isRef || reg == nil {
+		return schema
+	}
+	name := strings.TrimPrefix(ref, componentsSchemasRef)
+	if configured := stringKeyedEntries(reg.configSchemas[name]); configured != nil {
+		return configured
+	}
+	component, found := reg.schemas[name]
+	if !found || component != nil {
+		return component
+	}
+	// The component is still being described.
+	if custom, ok := customSchemaValue(reg.taken[name], reg); ok {
+		return schemaMap(custom)
+	}
+	return map[string]any{schemaKeyType: schemaTypeObject}
+}
+
+// inferExampleValue converts the text of a tag to the type of schema; text that is not of that type stays text.
 func inferExampleValue(val string, schema map[string]any) any {
 	schemaType, ok := schema[schemaKeyType].(string)
 	if !ok {
@@ -785,9 +809,31 @@ func inferExampleValue(val string, schema map[string]any) any {
 		if b, err := strconv.ParseBool(val); err == nil {
 			return b
 		}
+	case schemaTypeArray:
+		if list, isList := decodeExample(val).([]any); isList {
+			return list
+		}
+	case schemaTypeObject:
+		if object, isObject := decodeExample(val).(map[string]any); isObject {
+			return object
+		}
 	default:
 	}
 	return val
+}
+
+// decodeExample decodes val with the digits of its numbers as written, or returns nil when it is not JSON.
+func decodeExample(val string) any {
+	if !json.Valid([]byte(val)) {
+		return nil
+	}
+	decoder := json.NewDecoder(strings.NewReader(val))
+	decoder.UseNumber()
+	var decoded any
+	if err := decoder.Decode(&decoded); err != nil {
+		return nil
+	}
+	return decoded
 }
 
 // validateRules yields the name and the parameter of each rule in a validate tag, read as the validator reads them:

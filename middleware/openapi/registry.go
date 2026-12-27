@@ -45,6 +45,8 @@ type schemaRegistry struct {
 	names     map[schemaKey]string
 	// taken maps a component name to the type that owns it; a user-defined name is taken by nil.
 	taken map[string]reflect.Type
+	// configSchemas holds the schemas of Config.Components.
+	configSchemas map[string]any
 	// typeSchemas and naming come from Config.TypeSchemas and Config.SchemaName.
 	typeSchemas map[reflect.Type]any
 	// locationOnly remembers hasLocationOnlyFields per type and body tag.
@@ -84,10 +86,11 @@ func newSchemaRegistry(cfg *Config, d dialect) *schemaRegistry {
 		bound:   make(map[schemaKey][]reflect.StructField),
 		dialect: d,
 
-		typeSchemas: cfg.TypeSchemas,
-		naming:      cfg.SchemaName,
+		configSchemas: stringKeyedEntries(cfg.Components["schemas"]),
+		typeSchemas:   cfg.TypeSchemas,
+		naming:        cfg.SchemaName,
 	}
-	for name := range stringKeyedEntries(cfg.Components["schemas"]) {
+	for name := range reg.configSchemas {
 		reg.taken[name] = nil
 	}
 	return reg
