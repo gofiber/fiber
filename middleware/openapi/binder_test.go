@@ -1180,6 +1180,10 @@ type cborExample struct {
 	Value cborLevel `json:"value" openapi:"description:Severity,example:low,enum:low|high,format:level"`
 }
 
+type cborNestedExample struct {
+	Value map[string][]cborLevel `json:"value" openapi:"enum:low|high"`
+}
+
 func Test_OpenAPI_CBORTypes(t *testing.T) {
 	t.Parallel()
 	num, text, data := uint64(0), "", []byte{}
@@ -1192,6 +1196,7 @@ func Test_OpenAPI_CBORTypes(t *testing.T) {
 		"list of them":        {model: cborField[[]cborLevel]{Value: []cborLevel{1}}, want: map[string]any{"type": "array", "items": integerSchema}, writes: []any{}},
 		"with a cbor tag":     {model: cborTagged{Value: 1}, want: integerSchema, writes: num},
 		"text of the tag":     {model: cborExample{Value: 1}, want: map[string]any{"type": "integer", "description": "Severity"}, writes: num},
+		"enum of elements":    {model: cborNestedExample{Value: map[string][]cborLevel{}}, want: map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "array", "items": integerSchema}}, writes: map[any]any{}},
 		"struct with a text":  {model: cborField[cborRecord]{}, want: componentRef("cborRecord_cbor"), writes: map[any]any{}},
 		"byte array, text":    {model: cborField[cborID]{}, want: bytesSchema, writes: data},
 		"byte array":          {model: cborField[[4]byte]{}, want: bytesSchema, writes: data},
@@ -1257,6 +1262,10 @@ type msgpackExample struct {
 	Value cborLevel `msgpack:"value" openapi:"description:Severity,example:low,enum:low|high,format:level"`
 }
 
+type msgpackNestedExample struct {
+	Value map[string][]cborLevel `msgpack:"value" openapi:"enum:low|high"`
+}
+
 // msgpackEmbedded embeds a time.Time, whose fields MessagePack flattens: it has none.
 type msgpackEmbedded struct {
 	time.Time
@@ -1272,6 +1281,7 @@ func Test_OpenAPI_MsgPackTypes(t *testing.T) {
 		"int with a text":     {model: msgpackField[cborLevel]{Value: 1}, want: integerSchema, writes: num},
 		"list of them":        {model: msgpackField[[]cborLevel]{Value: []cborLevel{1}}, want: integers, writes: []any{}},
 		"text of the tag":     {model: msgpackExample{Value: 1}, want: map[string]any{"type": "integer", "description": "Severity"}, writes: num},
+		"enum of elements":    {model: msgpackNestedExample{Value: map[string][]cborLevel{}}, want: map[string]any{"type": "object", "additionalProperties": integers}, writes: object},
 		"struct with a text":  {model: msgpackField[cborRecord]{}, want: componentRef("cborRecord_msgpack"), writes: object},
 		"struct with bytes":   {model: msgpackField[url.URL]{}, want: componentRef("URL_msgpack"), writes: object},
 		"byte array, text":    {model: msgpackField[cborID]{}, want: bytesSchema, writes: data},
@@ -1324,6 +1334,10 @@ type xmlCounted struct {
 	Value []byte `xml:"value" validate:"len=4" openapi:"description:Raw,example:YWJjZA=="`
 }
 
+type xmlNestedExample struct {
+	Value [][]byte `xml:"value" openapi:"enum:YQ==|Yg=="`
+}
+
 type xmlTime struct {
 	Value time.Time `xml:"value" openapi:"example:1970-01-01T00:00:01Z"`
 }
@@ -1343,6 +1357,7 @@ func Test_OpenAPI_XMLTypes(t *testing.T) {
 		"own XML":             {model: xmlField[xmlOwn]{}, want: map[string]any{}, writes: "own"},
 		"[]byte":              {model: xmlField[[]byte]{Value: []byte("a b")}, want: stringSchema, writes: "a b"},
 		"counted []byte":      {model: xmlCounted{Value: []byte("abcd")}, want: map[string]any{"type": "string", "description": "Raw"}, writes: "abcd"},
+		"enum of elements":    {model: xmlNestedExample{Value: [][]byte{[]byte("a")}}, want: map[string]any{"type": "array", "items": stringSchema}, writes: "a"},
 		"list of a byte type": {model: xmlField[[]cborByte]{Value: []cborByte{'a'}}, want: stringSchema, writes: "a"},
 		"byte array":          {model: xmlField[[2]byte]{Value: [2]byte{'a', 'b'}}, want: stringSchema, writes: "ab", unread: true},
 		"json.RawMessage":     {model: xmlField[json.RawMessage]{Value: json.RawMessage("1")}, want: stringSchema, writes: "1"},
