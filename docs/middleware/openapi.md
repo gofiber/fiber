@@ -2122,7 +2122,8 @@ A blank field tagged `openapi` sets what the object says about itself: `title`,
 `description`, `deprecated`, an `x-` extension, or an `example` that is JSON and
 replaces the assembled one. In a component for another format than JSON, such as
 `Pet_cbor`, the assembled one stays when the `example` has a name or a type that the
-component does not have.
+component does not have. No example is assembled for a struct that CBOR writes as an
+array.
 
 ```go
 type Pet struct {
