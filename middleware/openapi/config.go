@@ -271,8 +271,8 @@ type Config struct {
 	SwaggerStylesURL string
 
 	// TypeSchemas gives a Go type the schema you choose, written inline wherever the type is used: a generic
-	// map, or a Go value reflected like any model. It wins over a SchemaProvider, and serves types you cannot
-	// add a method to, such as time.Duration or a decimal of another package. Optional. Default: nil
+	// map, or a Go value or its reflect.Type, reflected like any model. It wins over a SchemaProvider, and serves
+	// types you cannot add a method to, such as time.Duration or a decimal of another package. Optional. Default: nil
 	TypeSchemas map[reflect.Type]any
 
 	// SchemaName names the component of a model type; return "" to keep the default (the type's name, then

@@ -773,6 +773,29 @@ func Test_OpenAPI_TypesDescribeThemselves(t *testing.T) {
 	require.NotPanics(t, func() { New(Config{TypeSchemas: map[reflect.Type]any{reflect.TypeFor[duration](): cat{}}}) })
 }
 
+func Test_OpenAPI_TypeSchemasAcceptReflectTypes(t *testing.T) {
+	t.Parallel()
+	specOf := func(schemaOf func(cat, dog any) any, cat, dog any) map[string]any {
+		cfg := Config{TypeSchemas: map[reflect.Type]any{reflect.TypeFor[duration](): schemaOf(cat, dog)}}
+		return rfSpec(t, func(app *fiber.App) { Doc(app.Get("/invoices", listUsers)).Returns(fiber.StatusOK, invoice{}) }, cfg)
+	}
+	for name, schemaOf := range map[string]func(cat, dog any) any{
+		"the schema itself": func(cat, _ any) any { return cat },
+		"items":             func(cat, _ any) any { return map[string]any{"type": "array", "items": cat} },
+		"properties":        func(cat, _ any) any { return map[string]any{"properties": map[string]any{"pet": cat}} },
+		"oneOf and discriminator mapping": func(cat, dog any) any {
+			return WithDiscriminator(OneOf(cat, dog), "kind", map[string]any{"cat": cat, "dog": dog})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			want := specOf(schemaOf, cat{}, dog{})
+			require.Contains(t, modelSchemas(t, want), "cat")
+			require.Equal(t, want, specOf(schemaOf, reflect.TypeFor[cat](), reflect.TypeFor[dog]()))
+		})
+	}
+}
+
 func Test_OpenAPI_SchemaOfUsesTheProvider(t *testing.T) {
 	t.Parallel()
 	require.Equal(t, "string", SchemaOf(decimal{})["type"])
@@ -1122,6 +1145,28 @@ func Test_OpenAPI_TagValueCommaLimitation(t *testing.T) {
 	require.Equal(t, "Name", prop("split")["title"])
 	require.Equal(t, "Old", prop("flagged")["description"])
 	require.Equal(t, true, prop("flagged")["deprecated"])
+}
+
+type enumListModel struct {
+	Labels map[string]string `json:"labels" openapi:"enum:a|b"`
+	Status string            `json:"status" query:"status" openapi:"enum:open|closed"`
+	States []string          `json:"states" query:"states" openapi:"enum:open|closed,uniqueItems"`
+	Sizes  []int             `json:"sizes" query:"sizes" openapi:"enum:1|2"`
+	Grid   [][]string        `json:"grid" openapi:"enum:x|y"`
+}
+
+func Test_OpenAPI_EnumOfListsConstrainsTheElements(t *testing.T) {
+	t.Parallel()
+	require.Equal(t, rfM{
+		"labels": rfM{"type": "object", "additionalProperties": rfM{"type": "string", "enum": []any{"a", "b"}}},
+		"status": rfM{"type": "string", "enum": []any{"open", "closed"}},
+		"states": rfM{"type": "array", "items": rfM{"type": "string", "enum": []any{"open", "closed"}}, "uniqueItems": true},
+		"sizes":  rfM{"type": "array", "items": rfM{"type": "integer", "enum": []any{int64(1), int64(2)}}},
+		"grid":   rfM{"type": "array", "items": rfM{"type": "array", "items": rfM{"type": "string", "enum": []any{"x", "y"}}}},
+	}, requireProps(t, SchemaOf(enumListModel{})))
+
+	params, _ := paramsOf(t, ParamInQuery, "/a", enumListModel{})
+	require.Equal(t, rfM{"type": "array", "items": rfM{"type": "integer", "enum": []any{1.0, 2.0}}}, params["query:sizes"]["schema"])
 }
 
 // validateText is a byte slice that encoding/json writes through MarshalText as its plain text.
