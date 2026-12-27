@@ -10,6 +10,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/gofiber/fiber/v3/internal/loggertest"
 	"github.com/gofiber/utils/v2"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -76,24 +77,6 @@ func Test_ConfigPanics(t *testing.T) {
 		{name: "non-numeric port", fn: entry("allowed.com:http"), msg: `hostauthorization: invalid host allowed.com:http: invalid port "http"`},
 		{name: "url", fn: entry("https://myapp.com"), msg: "hostauthorization: invalid host https://myapp.com: write host[:port], not a URL"},
 		{name: "url with port", fn: entry("http://localhost:3000")},
-		{
-			name: "lone wildcard", fn: entry("*"),
-			msg: `hostauthorization: invalid host *: "*" is only supported as the "*." prefix of a domain name`,
-		},
-		{name: "wildcard inside a name", fn: entry("api.*.com")},
-		{name: "wildcard without a dot", fn: entry("*example.com")},
-		{
-			name: "underscore", fn: entry("my_service:3000"),
-			msg: "hostauthorization: invalid host my_service:3000: not a valid hostname, use letters, digits, hyphens and dots",
-		},
-		{name: "wildcard of a name with an underscore", fn: entry("*.my_app.com")},
-		{name: "empty label", fn: entry("a..b")},
-		{name: "leading hyphen", fn: entry("-bad.com")},
-		{name: "path", fn: entry("example.com/api")},
-		{name: "port only", fn: entry(":3000"), msg: "hostauthorization: invalid host :3000: no hostname"},
-		{name: "wildcard dot only", fn: entry("*."), msg: "hostauthorization: invalid host *.: no hostname"},
-		{name: "wildcard port only", fn: entry("*.:443"), msg: "hostauthorization: invalid host *.:443: no hostname"},
-		{name: "dot only", fn: entry("."), msg: "hostauthorization: invalid host .: no hostname"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -106,46 +89,50 @@ func Test_ConfigPanics(t *testing.T) {
 	}
 }
 
-// Test_AllowedHostsEntrySyntax ensures AllowedHosts entries use the same hostname rules as requests.
+// Test_AllowedHostsEntrySyntax pins that an entry that is no hostname is logged and left out, and the others still work.
+//
+// conventions:ignore parallel: it captures the default logger
 func Test_AllowedHostsEntrySyntax(t *testing.T) {
-	t.Parallel()
-	entry := func(h string) func() { return func() { New(Config{AllowedHosts: []string{h}}) } }
-	for _, tc := range []struct {
-		name      string
-		entry     string
-		msg       string
-		wantPanic bool
-	}{
-		{name: "lone asterisk", entry: "*", wantPanic: true, msg: `hostauthorization: invalid host *: "*" is only supported as the "*." prefix of a domain name`},
-		{name: "asterisk between labels", entry: "api.*.com", wantPanic: true},
-		{name: "asterisk without dot prefix", entry: "*example.com", wantPanic: true},
-		{name: "underscore service name", entry: "my_service", wantPanic: true},
-		{name: "underscore service name with port", entry: "my_service:3000", wantPanic: true, msg: "hostauthorization: invalid host my_service:3000: not a valid hostname, use letters, digits, hyphens and dots"},
-		{name: "wildcard of underscore domain", entry: "*.my_app.com", wantPanic: true},
-		{name: "underscore in label", entry: "a_b.example.com", wantPanic: true},
-		{name: "empty label", entry: "a..b", wantPanic: true},
-		{name: "leading hyphen label", entry: "-bad.com", wantPanic: true},
-		{name: "path in entry", entry: "example.com/api", wantPanic: true},
-		{name: "plain domain", entry: "example.com", wantPanic: false},
-		{name: "subdomain", entry: "api.example.com", wantPanic: false},
-		{name: "subdomain wildcard", entry: "*.example.com", wantPanic: false},
-		{name: "ipv4 address", entry: "192.168.1.1", wantPanic: false},
-		{name: "ipv4 with port", entry: "127.0.0.1:8080", wantPanic: false},
-		{name: "ipv6 bracketed", entry: "[::1]", wantPanic: false},
-		{name: "idn unicode host", entry: "münchen.example.com", wantPanic: false},
+	const (
+		asterisk = `"*" is only supported as the "*." prefix of a domain name`
+		syntax   = "not a valid hostname, use letters, digits, hyphens and dots"
+		empty    = "no hostname"
+	)
+	for _, tc := range []struct{ entry, reason string }{
+		{"*", asterisk},
+		{"api.*.com", asterisk},
+		{"*example.com", asterisk},
+		{"my_service", syntax},
+		{"my_service:3000", syntax},
+		{"*.my_app.com", syntax},
+		{"a_b.example.com", syntax},
+		{"a..b", syntax},
+		{"-bad.com", syntax},
+		{"example.com/api", syntax},
+		{":3000", empty},
+		{"*.", empty},
+		{"*.:443", empty},
+		{".", empty},
+		{"api.example.com", ""},
+		{"*.example.com", ""},
+		{"192.168.1.1", ""},
+		{"127.0.0.1:8080", ""},
+		{"[::1]", ""},
+		{"münchen.example.com", ""},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			fn := entry(tc.entry)
-			if tc.wantPanic {
-				if tc.msg != "" {
-					require.PanicsWithValue(t, tc.msg, fn)
-					return
-				}
-				require.Panics(t, fn)
-				return
+		t.Run(tc.entry, func(t *testing.T) { // conventions:ignore parallel: it captures the default logger
+			logged := loggertest.CaptureContextLog(t, "")
+			app := fiber.New()
+			app.Use(New(Config{AllowedHosts: []string{tc.entry, "allowed.com"}}))
+			app.Get("/", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
+
+			if tc.reason == "" {
+				require.Empty(t, logged.String())
+			} else {
+				require.Contains(t, logged.String(), "hostauthorization: invalid host "+tc.entry+": "+tc.reason+"; the entry is ignored")
 			}
-			require.NotPanics(t, fn)
+			apptest.Expect(t, app, "http://allowed.com/", fiber.StatusOK)
+			apptest.Expect(t, app, "http://other.com/", fiber.StatusForbidden)
 		})
 	}
 }

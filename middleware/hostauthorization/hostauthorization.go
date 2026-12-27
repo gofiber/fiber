@@ -8,6 +8,7 @@ import (
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/hostname"
 	"github.com/gofiber/fiber/v3/internal/ipv6host"
+	"github.com/gofiber/fiber/v3/log"
 	"github.com/gofiber/utils/v2"
 	utilsstrings "github.com/gofiber/utils/v2/strings"
 )
@@ -27,7 +28,8 @@ type parsedHosts struct {
 
 // parseAllowedHosts splits AllowedHosts into exact and wildcard groups,
 // normalizing entries (port strip, lowercase, IDN→Punycode) and enforcing
-// RFC 1035 length limits. Panics on misconfiguration so it surfaces at startup.
+// RFC 1035 length limits. Panics on misconfiguration so it surfaces at startup,
+// but only warns about a name that is no hostname, which it leaves out.
 func parseAllowedHosts(hosts []string) parsedHosts {
 	parsed := parsedHosts{
 		exact: make(map[string]struct{}, len(hosts)),
@@ -54,14 +56,18 @@ func parseAllowedHosts(hosts []string) parsedHosts {
 		var isIP bool
 		h, isIP = normalizeEntry(entry, h)
 		if h == "" {
-			panic(invalidEntry(entry, "no hostname"))
+			warnIgnored(entry, "no hostname")
+			continue
 		}
 		if isWildcard && isIP {
 			panic(invalidEntry(entry, "subdomain wildcards take a domain name, not an IP address"))
 		}
 		if !isIP {
 			validateHostLength(h)
-			validateHostSyntax(entry, h)
+			if reason := syntaxError(h); reason != "" {
+				warnIgnored(entry, reason)
+				continue
+			}
 		}
 
 		if isWildcard {
@@ -78,15 +84,21 @@ func parseAllowedHosts(hosts []string) parsedHosts {
 	return parsed
 }
 
-// validateHostSyntax panics on a name parseNormalizedAuthority refuses in every request.
-func validateHostSyntax(entry, host string) {
+// syntaxError returns why parseNormalizedAuthority refuses host in every request, or "" when it does not.
+func syntaxError(host string) string {
 	switch {
 	case isValidHostSyntax(host):
+		return ""
 	case strings.IndexByte(host, '*') >= 0:
-		panic(invalidEntry(entry, `"*" is only supported as the "*." prefix of a domain name`))
+		return `"*" is only supported as the "*." prefix of a domain name`
 	default:
-		panic(invalidEntry(entry, "not a valid hostname, use letters, digits, hyphens and dots"))
+		return "not a valid hostname, use letters, digits, hyphens and dots"
 	}
+}
+
+// warnIgnored logs an entry that is left out instead of stopping an app that runs on its other entries.
+func warnIgnored(entry, reason string) {
+	log.Warnf("%s; the entry is ignored", invalidEntry(entry, reason))
 }
 
 func validateHostLength(host string) {
