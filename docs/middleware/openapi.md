@@ -2179,7 +2179,7 @@ The types are described as `encoding/xml` writes them, which differs from the
 | Go type | OpenAPI type |
 |:--------|:-------------|
 | implements `xml.Marshaler`, or `xml.MarshalerAttr` in an attribute | `{}` (custom output cannot be predicted) |
-| implements `json.Marshaler` | `string` with a value-receiver `MarshalText`, else the schema of its kind |
+| implements `json.Marshaler` | `string` with a value-receiver `MarshalText`, `{}` with a pointer-receiver one, else the schema of its kind |
 | `[]byte`, or a slice of another type whose kind is `uint8` | `string`, the bytes as they are and not base64 |
 | `[N]byte` | `string`; `encoding/xml` writes it but cannot read it, so a request with one fails |
 | `json.Number` | `string` |
