@@ -68,16 +68,15 @@ func serveAny(c fiber.Ctx, handlers []fiber.Handler) error {
 	last := len(handlers) - 1
 	for _, handler := range handlers[:last] {
 		err := handler(r)
-		if r.settled() {
+		if r.settled() || !s.undo(r, err) {
 			return err
 		}
-		s.undo(c, err)
 	}
 	err := handlers[last](r)
 	if r.settled() {
 		return err
 	}
-	return s.answer(c, err)
+	return s.answer(r, err)
 }
 
 // Next lets the request through.
@@ -127,28 +126,42 @@ func (s *refusals) release() {
 	refusalsPool.Put(s)
 }
 
-// undo takes back what a handler changed on the request of c before it refused it with err, so the next handler finds
-// the request as the first one did.
-func (s *refusals) undo(c fiber.Ctx, err error) {
-	fctx := c.RequestCtx()
-	s.challenge(&fctx.Response.Header)
-	if failed(&fctx.Response, err) {
-		s.failure = newFailure(err, c, &s.before)
+// undo takes back what a handler of r changed before it refused the request with err, so the next handler finds the
+// request as the first one did. It returns false if the group ends here instead, see discard.
+func (s *refusals) undo(r *anyRun, err error) bool {
+	resp := &r.RequestCtx().Response
+	s.challenge(&resp.Header)
+	if failed(resp, err) {
+		s.failure = newFailure(err, r.Ctx, &s.before)
 	}
-	s.before.discard(fctx)
-	s.before.restore(c)
+	if !s.discard(r) {
+		return false
+	}
+	s.before.restore(r.Ctx)
+	return true
 }
 
-// answer prepares the answer to the request of c, which every handler refused, the last one with err, and returns the
+// discard drops the answer of the handler that just returned. If it has a body stream, that is closed, which runs code
+// of the handler. That code can abandon the context, for example. If it did, discard returns false.
+func (s *refusals) discard(r *anyRun) bool {
+	fctx := r.RequestCtx()
+	stream := fctx.Response.IsBodyStream()
+	s.before.discard(fctx)
+	return !stream || !r.settled()
+}
+
+// answer prepares the answer to a request that every handler of r refused, the last one with err, and returns the
 // error to go with it. The answer is that of the last handler, or of the last one that failed. It gets the challenges
 // of all the handlers, since each one names credentials that may let the client in (RFC 9110 Section 11.6.1).
-func (s *refusals) answer(c fiber.Ctx, err error) error {
-	fctx := c.RequestCtx()
-	h := &fctx.Response.Header
+func (s *refusals) answer(r *anyRun, err error) error {
+	resp := &r.RequestCtx().Response
+	h := &resp.Header
 	s.challenge(h)
-	if s.failure != nil && !failed(&fctx.Response, err) {
-		s.before.discard(fctx)
-		s.failure.restore(c)
+	if s.failure != nil && !failed(resp, err) {
+		if !s.discard(r) {
+			return err
+		}
+		s.failure.restore(r.Ctx)
 		err = s.failure.err
 	}
 	for i, field := range challengeFields {

@@ -1,6 +1,7 @@
 package combine
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -196,11 +197,10 @@ func newFailure(err error, c fiber.Ctx, before *snapshot) *failure {
 	return f
 }
 
-// buffer reads the body stream of the answer into memory, since fasthttp cannot set one aside. If the stream is too
-// long, or does not declare its length and so may go on for as long as the client reads it, the answer is left without
-// a body.
+// buffer reads the body stream of the answer into memory, since fasthttp cannot set one aside. The answer is left
+// without a body if the stream is too long, does not declare its length, or could make the next handler wait.
 func (f *failure) buffer(stream io.Reader, length int) {
-	if length >= 0 && length <= maxFailureBody {
+	if length >= 0 && length <= maxFailureBody && atHand(stream) {
 		body := make([]byte, length)
 		if _, err := io.ReadFull(stream, body); err == nil {
 			f.resp.SetBodyRaw(body)
@@ -208,6 +208,17 @@ func (f *failure) buffer(stream io.Reader, length int) {
 		}
 	}
 	filestream.DropBodyFields(&f.resp.Header)
+}
+
+// atHand reports whether stream is a file or in memory. Reading anything else can take as long as its source does.
+func atHand(stream io.Reader) bool {
+	switch stream.(type) {
+	// Files and most in-memory readers can seek. The files of SendFile can change their range instead.
+	case io.Seeker, *bytes.Buffer, interface{ UpdateByteRange(start, end int) error }:
+		return true
+	default:
+		return false
+	}
 }
 
 // removedKey is the key under which closeLater keeps the values that restore removes from the request.

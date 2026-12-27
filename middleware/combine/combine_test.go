@@ -1,6 +1,7 @@
 package combine_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -384,6 +385,14 @@ func Test_Any_Answer(t *testing.T) {
 		}
 	}
 	front := then(stream(13, 13))
+	// The context is abandoned when the group closes the body stream of abandons. The answer has lost its body by then.
+	abandons := func(c fiber.Ctx) error {
+		c.Status(fiber.StatusUnauthorized).Response().SetBodyStream(struct {
+			io.Reader
+			closer
+		}{strings.NewReader("refused"), c.Abandon}, -1)
+		return nil
+	}
 	// between has method answer between a failure and a refusal.
 	between := func(method fiber.Handler) fiber.Handler {
 		return combine.Any(returns(fiber.ErrGatewayTimeout), method, challenge(401, "A"))
@@ -410,6 +419,15 @@ func Test_Any_Answer(t *testing.T) {
 		{"/stream-of-any-length", between(stream(13, -1)), "A", "", 502},
 		{"/stream-too-long", between(stream(1<<20, 1<<20)), "A", "", 502},
 		{"/stream-cut-short", between(stream(13, 100)), "A", "", 502},
+		{"/stream-that-stalls", between(func(c fiber.Ctx) error {
+			stalls, _ := io.Pipe()
+			return c.Status(fiber.StatusBadGateway).SendStream(stalls, 13)
+		}), "A", "", 502},
+		{"/stream-in-a-buffer", between(func(c fiber.Ctx) error {
+			return c.Status(fiber.StatusBadGateway).SendStream(bytes.NewBufferString("no key server"), 13)
+		}), "A", "no key server", 502},
+		{"/stream-abandons", combine.Any(abandons, pass), "", "", 401},
+		{"/stream-abandons-last", combine.Any(returns(fiber.ErrBadGateway), abandons), "", "", 401},
 		{"/stream-in-front", combine.All(front, combine.Any(a, pass), returns(nil)), "", "", 502},
 		{"/stream-kept", combine.All(front, combine.Any(pass, a), returns(nil)), "", strings.Repeat("x", 13), 502},
 		// These come last, so that they would get an answer that an earlier request left behind.
