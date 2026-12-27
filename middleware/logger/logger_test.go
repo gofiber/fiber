@@ -439,6 +439,7 @@ func Test_Logger_LoggerToWriter(t *testing.T) {
 	stdlogger := logger.Logger()
 	stdlogger.SetFlags(0)
 	logger.SetOutput(buf)
+	t.Cleanup(func() { logger.SetOutput(os.Stderr) })
 
 	testCases := []struct {
 		levelStr string
