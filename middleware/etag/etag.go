@@ -79,6 +79,11 @@ func New(config ...Config) fiber.Handler {
 			return err
 		}
 
+		// A handler timeout.New gave up on may still write the response; IsAbandoned orders the read.
+		if c.IsAbandoned() && c.RequestCtx().LastTimeoutErrorResponse() != nil {
+			return nil
+		}
+
 		// Don't generate ETags for invalid responses
 		if c.Res().StatusCode() != fiber.StatusOK {
 			return nil

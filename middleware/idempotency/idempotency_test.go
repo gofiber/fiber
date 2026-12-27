@@ -2267,3 +2267,32 @@ func Test_Idempotency_CopyCtx(t *testing.T) {
 	})
 	apptest.Expect(t, app, apptest.Req(fiber.MethodPost, "/", apptest.WithHeader(ConfigDefault.KeyHeader, validKey)), fiber.StatusOK)
 }
+
+// The unfinished response of a handler timeout.New gave up on is not stored, also when a middleware in between
+// answers its error: the retry runs the handler.
+func Test_Idempotency_TimedOutResponseIsNotStored(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(New(), func(c fiber.Ctx) error {
+		_ = c.Next() //nolint:errcheck // the point of the test: the error does not reach the middleware in front
+		return nil
+	})
+	var calls atomic.Int32
+	release := make(chan struct{})
+	defer close(release)
+	app.Post("/", timeout.New(func(c fiber.Ctx) error {
+		if calls.Add(1) > 1 {
+			return c.SendString("done")
+		}
+		err := c.SendString("partial secret")
+		<-release
+		return err
+	}, timeout.Config{Timeout: 20 * time.Millisecond}))
+
+	post := func(status int, body string) {
+		req := apptest.Req(fiber.MethodPost, "/", apptest.WithHeader(ConfigDefault.KeyHeader, validKey))
+		apptest.ExpectBody(t, app, req, status, body)
+	}
+	post(fiber.StatusServiceUnavailable, fiber.ErrServiceUnavailable.Message)
+	post(fiber.StatusOK, "done")
+}

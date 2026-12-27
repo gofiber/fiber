@@ -131,6 +131,11 @@ func New(config ...Config) fiber.Handler {
 			return err
 		}
 
+		// A handler timeout.New gave up on may still write the response; IsAbandoned orders the read.
+		if c.IsAbandoned() && c.RequestCtx().LastTimeoutErrorResponse() != nil {
+			return nil
+		}
+
 		if shouldSkip(c) {
 			// The 304 names the response the 200 would have been (RFC 9110 Section 15.4.5), whose tag is made weak
 			// below when it is encoded: a strong one here would replace it in the client's cache and name the

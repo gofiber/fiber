@@ -40,6 +40,7 @@ import (
 	"github.com/gofiber/fiber/v3/middleware/etag"
 	"github.com/gofiber/fiber/v3/middleware/helmet"
 	"github.com/gofiber/fiber/v3/middleware/recover"
+	"github.com/gofiber/fiber/v3/middleware/timeout"
 	"github.com/gofiber/utils/v2"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -6346,4 +6347,44 @@ func Test_Cache_StoreResponseHeadersKeepsOuterLinesThatRestrictTheBody(t *testin
 	require.Equal(t, cacheHit, hit.cache)
 	require.Equal(t, "script-src 'nonce-1'", hit.header.Get(fiber.HeaderContentSecurityPolicy))
 	require.Equal(t, "outer-2", hit.header.Get("X-Trace"))
+}
+
+// The unfinished response of a handler timeout.New gave up on is neither touched nor stored, also when a middleware
+// in between answers its error: the next request runs the handler.
+func Test_Cache_TimedOutResponseIsNotStored(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ name, connection, second string }{
+		{name: "stored path", second: cacheMiss},
+		{name: "header withheld by Connection", connection: "X-Tenant", second: cacheUnreachable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Use(New(), func(c fiber.Ctx) error {
+				_ = c.Next() //nolint:errcheck // the point of the test: the error does not reach the middleware in front
+				return nil
+			})
+			var calls atomic.Int32
+			release := make(chan struct{})
+			defer close(release)
+			app.Get("/", timeout.New(func(c fiber.Ctx) error {
+				if calls.Add(1) > 1 {
+					return c.SendString("done")
+				}
+				err := c.SendString("partial secret")
+				<-release
+				return err
+			}, timeout.Config{Timeout: 20 * time.Millisecond}))
+
+			get := func() *fasthttp.RequestCtx {
+				return cacheTestServe(app.Handler(), "/", fiber.HeaderConnection, tc.connection, "X-Tenant", "a")
+			}
+			first := get()
+			require.NotNil(t, first.LastTimeoutErrorResponse())
+			require.Empty(t, cacheTestXCache(first), "the timed-out handler still owns the response")
+			second := get()
+			require.Equal(t, "done", string(second.Response.Body()))
+			require.Equal(t, tc.second, cacheTestXCache(second))
+		})
+	}
 }

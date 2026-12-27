@@ -387,6 +387,12 @@ func New(config ...Config) fiber.Handler {
 			return err
 		}
 
+		// Its response is unfinished, also when a middleware in between answered the error.
+		// A handler timeout.New gave up on may still write the response; IsAbandoned orders the read.
+		if c.IsAbandoned() && c.RequestCtx().LastTimeoutErrorResponse() != nil {
+			return nil
+		}
+
 		// A dropped or hijacked connection is sent nothing, so there is no answer to replay.
 		if unsent.Is(c.RequestCtx()) {
 			return nil

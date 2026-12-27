@@ -1207,6 +1207,10 @@ func New(config ...Config) fiber.Handler {
 			if err := c.Next(); err != nil {
 				return err
 			}
+			// A handler timeout.New gave up on may still write the response; IsAbandoned orders the read.
+			if c.IsAbandoned() && c.RequestCtx().LastTimeoutErrorResponse() != nil {
+				return nil
+			}
 			// Set after the handler: proxy replaces the response headers with the upstream's.
 			c.Set(cfg.CacheHeader, cacheUnreachable)
 			return nil
@@ -1342,6 +1346,13 @@ func New(config ...Config) fiber.Handler {
 			}
 			releaseEntry()
 			return err
+		}
+
+		// Its response is unfinished, also when a middleware in between answered the error.
+		// A handler timeout.New gave up on may still write the response; IsAbandoned orders the read.
+		if c.IsAbandoned() && c.RequestCtx().LastTimeoutErrorResponse() != nil {
+			releaseEntry()
+			return nil
 		}
 
 		if cfg.accounting != nil {

@@ -117,6 +117,10 @@ func run(c fiber.Ctx, cfg *Config, pageInfo *PageInfo) error {
 	if err := c.Next(); err != nil {
 		return err
 	}
+	// A handler timeout.New gave up on may still write the response; IsAbandoned orders the read.
+	if c.IsAbandoned() && c.RequestCtx().LastTimeoutErrorResponse() != nil {
+		return nil
+	}
 	if status := c.Response().StatusCode(); status < fiber.StatusOK || status >= fiber.StatusMultipleChoices {
 		return nil
 	}
