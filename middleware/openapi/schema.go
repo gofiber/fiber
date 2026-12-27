@@ -715,7 +715,7 @@ func (reg *schemaRegistry) dropMisfit(meta, schema map[string]any) {
 
 // fits reports whether schema has the names and types of value, decoded JSON. A reference to a component that is still
 // being built fits anything, as does one of refs, which were followed with the same value before. With isPart, schema is
-// one of several that describe value together, and value can have names that schema does not.
+// one of several that describe value together: the caller checks that one of them has each name of value.
 func (reg *schemaRegistry) fits(value any, schema map[string]any, isPart bool, refs ...string) bool { //nolint:revive // isPart is a property of schema, not a mode
 	if ref, isRef := schema[schemaKeyRef].(string); isRef && !slices.Contains(refs, ref) {
 		refs = append(slices.Clone(refs), ref)
@@ -723,18 +723,18 @@ func (reg *schemaRegistry) fits(value any, schema map[string]any, isPart bool, r
 			return false
 		}
 	}
-	accepts := func(option any) bool { return reg.fits(value, schemaMap(option), isPart, refs...) }
+	parts, _ := listOf(schema[schemaKeyAllOf])
+	properties, isStruct := schema[schemaKeyProperties].(map[string]any)
+	hasParts := isPart || isStruct || len(parts) > 1
+	accepts := func(option any) bool { return reg.fits(value, schemaMap(option), hasParts, refs...) }
 	for _, keyword := range [...]string{schemaKeyAnyOf, schemaKeyOneOf} {
 		if options, has := listOf(schema[keyword]); has && !slices.ContainsFunc(options, accepts) {
 			return false
 		}
 	}
 	// OpenAPI 3.0 wraps a reference that has siblings in allOf, and writes the null of a nullable one as enum [null].
-	parts, _ := listOf(schema[schemaKeyAllOf])
-	for _, part := range parts {
-		if !reg.fits(value, schemaMap(part), isPart || len(parts) > 1, refs...) {
-			return false
-		}
+	if slices.ContainsFunc(parts, func(part any) bool { return !accepts(part) }) {
+		return false
 	}
 	if values, has := listOf(schema[schemaKeyEnum]); has && len(values) == 1 && values[0] == nil && value != nil {
 		return false
@@ -768,19 +768,20 @@ func (reg *schemaRegistry) fits(value any, schema map[string]any, isPart bool, r
 		}
 		return allows(schemaTypeArray)
 	case map[string]any:
-		if !allows(schemaTypeObject) {
+		var names propertyNames
+		if !isPart {
+			names.add(reg, schema)
+		}
+		if !allows(schemaTypeObject) || !names.haveAll(value) {
 			return false
 		}
-		properties, isStruct := schema[schemaKeyProperties].(map[string]any)
 		for name, item := range value {
 			property, known := properties[name]
 			if !known {
-				additional, hasAdditional := schema[schemaKeyAdditional]
-				allowed, isBool := additional.(bool)
-				if (isBool && !allowed) || (isStruct && !hasAdditional && !isPart) {
+				property = schema[schemaKeyAdditional]
+				if allowed, isBool := property.(bool); isBool && !allowed {
 					return false
 				}
-				property = additional
 			}
 			if !reg.fits(item, schemaMap(property), false) {
 				return false
@@ -790,6 +791,53 @@ func (reg *schemaRegistry) fits(value any, schema map[string]any, isPart bool, r
 	default: // the only other value is a boolean
 		return allows(schemaTypeBoolean)
 	}
+}
+
+// propertyNames are the names of the properties an object can have by a schema and those it refers to or is composed of.
+type propertyNames struct {
+	names  map[string]bool // nil when no schema lists its properties
+	refs   []string        // the references that were followed
+	isOpen bool            // other names are allowed, or a component is still being built
+}
+
+func (n *propertyNames) add(reg *schemaRegistry, schema map[string]any) {
+	if ref, isRef := schema[schemaKeyRef].(string); isRef && !slices.Contains(n.refs, ref) {
+		n.refs = append(n.refs, ref)
+		component := reg.schemas[strings.TrimPrefix(ref, componentsSchemasRef)]
+		n.isOpen = n.isOpen || len(component) == 0
+		n.add(reg, component)
+	}
+	if properties, isStruct := schema[schemaKeyProperties].(map[string]any); isStruct {
+		if n.names == nil {
+			n.names = make(map[string]bool, len(properties))
+		}
+		for name := range properties {
+			n.names[name] = true
+		}
+	}
+	if additional, has := schema[schemaKeyAdditional]; has {
+		allowed, isBool := additional.(bool)
+		n.isOpen = n.isOpen || allowed || !isBool
+	}
+	for _, keyword := range [...]string{schemaKeyAllOf, schemaKeyAnyOf, schemaKeyOneOf} {
+		parts, _ := listOf(schema[keyword])
+		for _, part := range parts {
+			n.add(reg, schemaMap(part))
+		}
+	}
+}
+
+// haveAll reports whether object has no other names than these.
+func (n *propertyNames) haveAll(object map[string]any) bool {
+	if n.isOpen || n.names == nil {
+		return true
+	}
+	for name := range object {
+		if !n.names[name] {
+			return false
+		}
+	}
+	return true
 }
 
 // writtenAsArray reports whether github.com/fxamacker/cbor writes struct t as an array of its fields: the blank field of t, or

@@ -1690,6 +1690,8 @@ func Test_OpenAPI_ExampleFitsSchema(t *testing.T) {
 	scalars := map[string]any{"type": []string{"string", "integer"}}
 	withID := map[string]any{"type": "object", "properties": map[string]any{"id": integerSchema}}
 	parts := map[string]any{"allOf": []any{componentRef("object"), withID}}
+	extended := map[string]any{"allOf": []any{componentRef("object")}, "properties": withID["properties"]}
+	variants := map[string]any{"oneOf": []any{componentRef("object")}, "properties": withID["properties"]}
 	labels := map[string]any{"type": "object", "properties": withID["properties"], "additionalProperties": stringSchema}
 	for _, tc := range []struct {
 		value  any
@@ -1718,6 +1720,13 @@ func Test_OpenAPI_ExampleFitsSchema(t *testing.T) {
 		{value: "YQ==", schema: map[string]any{"type": "integer", "format": "byte"}},
 		{value: map[string]any{"on": true, "id": 1.0}, schema: parts, fits: true},
 		{value: map[string]any{"on": true, "id": "a"}, schema: parts},
+		{value: map[string]any{"on": true, "off": true}, schema: parts},
+		{value: map[string]any{"on": true, "off": true}, schema: map[string]any{"allOf": []any{withID, componentRef("unfinished")}}, fits: true},
+		{value: map[string]any{"on": true, "id": 1.0}, schema: extended, fits: true},
+		{value: map[string]any{"on": true, "off": true}, schema: extended},
+		{value: map[string]any{"on": true, "id": 1.0}, schema: variants, fits: true},
+		{value: map[string]any{"off": true, "id": 1.0}, schema: variants},
+		{value: map[string]any{"on": true}, schema: map[string]any{"type": "object", "properties": map[string]any{}}},
 		{value: map[string]any{"id": 1.0, "label": "a"}, schema: labels, fits: true},
 		{value: map[string]any{"id": 1.0, "label": 1.0}, schema: labels},
 		{value: map[string]any{"id": 1.0}, schema: map[string]any{"type": "object", "additionalProperties": false}},
