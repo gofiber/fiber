@@ -1574,6 +1574,15 @@ func Test_Bind_URI_WildcardAliases(t *testing.T) {
 		require.Equal(t, "a/b", out.Path)
 		return nil
 	})
+	app.Get("/required/*", func(c Ctx) error {
+		var out struct {
+			Path *string `uri:"*,required" query:"path"`
+			Rest *string `uri:"rest" query:"rest"`
+		}
+		require.NoError(t, c.Bind().All(&out))
+		return c.JSON([]*string{out.Path, out.Rest})
+	})
+	apptest.ExpectBody(t, app, "/required?path=a&rest=b", StatusOK, `["","b"]`)
 	apptest.Expect(t, app, "/files/docs/readme.md", StatusOK)
 	apptest.Expect(t, app, "/plus/a/b", StatusOK)
 }

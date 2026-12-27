@@ -19,28 +19,12 @@ func (b *URIBinding) Bind(params []string, paramsFunc func(key string, defaultVa
 
 	for _, param := range params {
 		value := paramsFunc(param)
-		// Params reads the first wildcard as "*" and the first plus parameter
-		// as "+", so a struct field may be tagged with either alias instead of
-		// the internal "*1"/"+1" names. Submit only the name(s) the
-		// destination actually uses: the other spelling names no field and
-		// strict unknown-key decoding would reject the bind. A map
-		// destination keeps only the canonical name, without a duplicate key.
-		if data.mode == bindPairs {
-			switch param {
-			case "*1":
-				if hasURIField(out, "*") {
-					data.add("*", value)
-					if !hasURIField(out, "*1") {
-						continue
-					}
-				}
-			case "+1":
-				if hasURIField(out, "+") {
-					data.add("+", value)
-					if !hasURIField(out, "+1") {
-						continue
-					}
-				}
+		// Params reads "*1" and "+1" as "*" and "+" too. Only the names the struct has are filed: a strict decoder
+		// rejects the other one as unknown.
+		if data.mode == bindPairs && (param == "*1" || param == "+1") && hasURIField(out, param[:1]) {
+			data.add(param[:1], value)
+			if !hasURIField(out, param) {
+				continue
 			}
 		}
 		data.add(param, value)
@@ -49,8 +33,7 @@ func (b *URIBinding) Bind(params []string, paramsFunc func(key string, defaultVa
 	return data.parse(b.Name(), out)
 }
 
-// hasURIField reports whether the struct destination out has a field the uri
-// tag names name, promoted embedded fields included.
+// hasURIField reports whether the struct out points to has a field for the route parameter name.
 func hasURIField(out any, name string) bool {
 	t := reflect.TypeOf(out)
 	if t == nil {
@@ -60,15 +43,12 @@ func hasURIField(out any, name string) bool {
 	if t.Kind() != reflect.Struct {
 		return false
 	}
-	info, found := getFieldCache(bindingURI).get(t, bindingURI)
-	if !found {
+	info, ok := getFieldCache(bindingURI).get(t, bindingURI)
+	if !ok {
 		return false
 	}
-	if _, ok := info.fields[name]; ok {
-		return true
-	}
-	p, ok := info.promoted[name]
-	return ok && p.typ != nil
+	_, ok = info.resolve(name, false)
+	return ok
 }
 
 // Reset resets URIBinding binder.

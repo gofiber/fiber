@@ -1,6 +1,7 @@
 package binder
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -60,6 +61,14 @@ func Benchmark_URIBinding_Bind(b *testing.B) {
 	require.Equal(b, []string{"post1,post2,post3"}, user.Posts)
 }
 
+// UpperText decodes itself from one value, also as an embedded field.
+type UpperText struct{ Text string }
+
+func (u *UpperText) UnmarshalText(text []byte) error {
+	u.Text = strings.ToUpper(string(text))
+	return nil
+}
+
 func Test_URIBinding_Bind_WildcardAliases(t *testing.T) {
 	t.Parallel()
 	lookup := func(key string, _ ...string) string {
@@ -80,6 +89,14 @@ func Test_URIBinding_Bind_WildcardAliases(t *testing.T) {
 	require.Equal(t, "docs/readme.md", out.Path)
 	require.Equal(t, "a/b", out.Plus)
 	require.Equal(t, "docs/readme.md", out.First)
+
+	var whole struct {
+		UpperText `uri:"*1"`
+		Path      string `uri:"*"`
+	}
+	require.NoError(t, (&URIBinding{}).Bind([]string{"*1"}, lookup, &whole))
+	require.Equal(t, UpperText{Text: "DOCS/README.MD"}, whole.UpperText, "an embedded field keeps its own name")
+	require.Equal(t, "docs/readme.md", whole.Path)
 
 	m := make(map[string]string)
 	require.NoError(t, (&URIBinding{}).Bind([]string{"*1", "+1"}, lookup, &m))
