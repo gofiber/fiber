@@ -487,6 +487,9 @@ func setupIsChild(t *testing.T) {
 
 	// Set the environment variable that fasthttp's prefork.IsChild() checks
 	t.Setenv("FASTHTTP_PREFORK_CHILD", "1")
+	// A child that listens runs on one processor from then on, and the tests after this one should not.
+	procs := runtime.GOMAXPROCS(0)
+	t.Cleanup(func() { runtime.GOMAXPROCS(procs) })
 }
 
 // conventions:ignore parallel: installs the package-level prefork test seams

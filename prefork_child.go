@@ -134,8 +134,10 @@ func (g *gracefulRun) endChildRun(cfg *ListenConfig) {
 // raiseSIGTERM sends this process SIGTERM, at most once. It does nothing on Windows.
 var raiseSIGTERM = sync.OnceFunc(func() {
 	// Without a handler, the signal would end the process before main is done.
-	signal.Notify(make(chan os.Signal, 1), syscall.SIGTERM)
-	if self, err := os.FindProcess(os.Getpid()); err == nil {
-		_ = self.Signal(syscall.SIGTERM) //nolint:errcheck // Windows has no signals
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, syscall.SIGTERM)
+	defer signal.Stop(signals)
+	if self, err := os.FindProcess(os.Getpid()); err == nil && self.Signal(syscall.SIGTERM) == nil {
+		<-signals
 	}
 })
