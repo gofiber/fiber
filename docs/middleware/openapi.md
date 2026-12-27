@@ -357,8 +357,8 @@ The model provides:
   several formats gets a component for each, with the suffix `_form`, `_xml`,
   `_cbor` or `_msgpack`; one a parameter refers to gets `_query`, `_header`,
   `_cookie` or `_uri`. A CBOR body shares the JSON component unless the struct
-  reaches a `cbor` tag or a type that CBOR writes differently; see
-  [CBOR bodies](#cbor-bodies).
+  reaches a `cbor` tag or a type that CBOR writes differently, and then has a
+  `_cbor` component for each struct in it; see [CBOR bodies](#cbor-bodies).
 - Nullability: pointer fields are nullable, spelled for the document's
   version, and so are the pointer elements of a list or map, such as the items
   of a `[]*string`. Slice and map fields are not, though a nil one marshals as

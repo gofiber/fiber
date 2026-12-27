@@ -338,7 +338,7 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 			applyBinderDefault(field, tagKey, fieldSchema)
 		}
 		var skipped []string
-		if tagKey == tagCBOR && reg.cborDiffers(field.Type, map[reflect.Type]bool{}) {
+		if tagKey == tagCBOR && field.Tag.Get("openapi") != "" && reg.cborDiffers(field.Type, map[reflect.Type]bool{}) {
 			skipped = jsonFormDirectives
 		}
 		nullable := applyOpenAPITag(field, fieldSchema, skipped...)
