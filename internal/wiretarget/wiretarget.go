@@ -34,6 +34,53 @@ type timeoutAnswerKey struct{}
 // answers a request that timed out.
 var TimeoutAnswerKey any = timeoutAnswerKey{}
 
+type timeoutRunKey struct{}
+
+// TimeoutRunKey is the request local under which timeout.New leaves the *TimeoutRun of the handlers behind it.
+var TimeoutRunKey any = timeoutRunKey{}
+
+// TimeoutRun is the handlers one timeout.New runs on a goroutine of its own. When that timeout.New answers, c.Next
+// still returns there only once the handlers behind are done, so their response is finished and the caller's to use.
+type TimeoutRun struct {
+	gaveUp bool // only the goroutine of the run uses it
+}
+
+// TimeoutRunOf returns the run c.Next is about to be called in, or nil if no timeout.New is in front. Ask before c.Next:
+// after it, a handler that was given up on may write the locals this reads.
+func TimeoutRunOf(ctx *fasthttp.RequestCtx) *TimeoutRun {
+	run, ok := ctx.UserValue(TimeoutRunKey).(*TimeoutRun)
+	if !ok {
+		return nil
+	}
+	return run
+}
+
+// CtxCopyOmits keeps the run out of a CtxCopy, whose handlers are not part of it.
+func (*TimeoutRun) CtxCopyOmits() bool { return true }
+
+// GiveUp records that a handler behind the caller was given up on and may still run.
+func (r *TimeoutRun) GiveUp() {
+	if r != nil {
+		r.gaveUp = true
+	}
+}
+
+// Inherit records what inner, a run the caller waited for, did.
+func (r *TimeoutRun) Inherit(inner *TimeoutRun) {
+	if inner.gaveUp {
+		r.GiveUp()
+	}
+}
+
+// GaveUp reports whether a handler behind the caller was given up on, once c.Next returned: it may still write the
+// response. abandoned is c.IsAbandoned(), whose atomic load orders the read of the timeout response.
+func (r *TimeoutRun) GaveUp(abandoned bool, ctx *fasthttp.RequestCtx) bool {
+	if r != nil {
+		return r.gaveUp
+	}
+	return abandoned && ctx.LastTimeoutErrorResponse() != nil
+}
+
 type timeoutHeaderKey struct{}
 
 // TimeoutHeaderKey is the request local under which a middleware leaves a *TimeoutHeaderPass that timeout.New

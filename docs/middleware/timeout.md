@@ -50,7 +50,7 @@ timeout.Config{
 
 - After the deadline, `OnTimeout` has to buffer the response it writes. A body stream it sets, as `c.SendStream`, `c.SendStreamWriter` or `c.SendFile` do, is closed without being sent: under status `200` the default `503` response takes its place, under any other status the response goes out with that status and no body.
 
-- When `OnTimeout` writes the response and returns `nil` while the handler still runs, the middleware returns `fiber.ErrServiceUnavailable` instead, so middleware registered before it that skips its work on an error, such as `compress`, `etag` or `cache`, leaves the response to the timed-out handler. The client receives the response `OnTimeout` wrote.
+- When `OnTimeout` writes the response and returns `nil` while the handler still runs, the middleware returns `fiber.ErrServiceUnavailable` instead, so middleware registered before it that skips its work on an error leaves the response to the timed-out handler. The client receives the response `OnTimeout` wrote. Fiber's own middleware, such as `compress`, `etag`, `cache` or `idempotency`, does not rely on that error: it leaves the response alone, and stores none, also when a middleware in between handles the error and returns `nil`.
 
 - The error is returned to the outer middleware, but the app's `ErrorHandler` is not run for a timed-out request: fasthttp already holds the response it will send, so the handler could not change it, and the timed-out handler may still be writing to the context.
 
