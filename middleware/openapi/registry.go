@@ -490,7 +490,7 @@ func (reg *schemaRegistry) needsCBOR(schema any) bool {
 	return slices.ContainsFunc(appendSchemaModels(nil, schema), func(t reflect.Type) bool { return reg.anyDiffers(t, tagCBOR, tagged, seen) })
 }
 
-// differsFromJSON reports whether the binary format of tag writes t in another way than JSON: a field has another name
+// differsFromJSON reports whether the format of tag writes t in another way than JSON: a field has another name
 // in it, or a type or a json:",string" is one that only one of the two has a rule for, at any depth.
 func (reg *schemaRegistry) differsFromJSON(t reflect.Type, tag string) bool {
 	renamed := func(field *reflect.StructField) bool {
@@ -506,8 +506,8 @@ func (reg *schemaRegistry) differsFromJSON(t reflect.Type, tag string) bool {
 	return reg.anyDiffers(t, tag, renamed, map[reflect.Type]bool{})
 }
 
-// anyDiffers reports whether t reaches a field that other accepts, or a type or a json:",string" that the binary format
-// of tag writes in another way than JSON.
+// anyDiffers reports whether t reaches a field that other accepts, or a type or a json:",string" that the format of
+// tag writes in another way than JSON.
 func (reg *schemaRegistry) anyDiffers(t reflect.Type, tag string, other func(*reflect.StructField) bool, seen map[reflect.Type]bool) bool {
 	t = derefType(t)
 	if seen[t] {
@@ -518,7 +518,7 @@ func (reg *schemaRegistry) anyDiffers(t reflect.Type, tag string, other func(*re
 	if hasCustomSchema(t, reg) {
 		return slices.ContainsFunc(customSchemaModels(t, reg), differs)
 	}
-	if schema := binarySchema(t, tag); schema != nil {
+	if schema := formatSchema(t, tag); schema != nil {
 		return !reflect.DeepEqual(schema, typeSchema(t, nil, nil))
 	}
 	if marshalsItself(t) {
