@@ -962,6 +962,11 @@ resolve to the **request**; use `c.Res().Get()`, `c.Res().GetHeaders()`, `c.Res(
   also carries `Secure`, without which a browser refuses it. A cookie set with a `Path` other than `/`, which
   `ClearCookie` used to expire only from a request in that directory, is expired with `Cookie`, that `Path` and a past
   `Expires`, as one set with a `Domain` always had to be.
+- **Cookie(), with `Partitioned`**: The `Path` of a partitioned cookie is now sent as given; it used to be replaced by
+  `/`. A browser that got such a cookie before the update keeps it under `Path=/`, so a logout that expires the cookie
+  with its own `Path` leaves the old one in place, and the browser goes on sending it until it expires. Where the server
+  still accepts the old value, expire it once more with `Partitioned`, `Path: "/"` and a past `Expires`. A name with the
+  `__Host-` prefix still gets `Path=/`, without which a browser refuses the cookie.
 - **Cookie()**: A value with a space or a comma is now written in double quotes, as `net/http` does, because neither is
   a `cookie-octet` ([RFC 6265, Section 4.1.1](https://www.rfc-editor.org/rfc/rfc6265#section-4.1.1)).
   `c.Cookie(&fiber.Cookie{Name: "n", Value: "hello world"})` used to send `n=hello world` and sends `n="hello world"`

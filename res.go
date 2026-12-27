@@ -468,9 +468,11 @@ func (r *DefaultRes) Cookie(cookie *Cookie) {
 		wireValue = `"` + wireValue + `"`
 	}
 	fcookie.SetValue(wireValue)
-	// Before SetPath, as it sets the path to "/" itself.
+	// Before SetPath, as it sets the path to "/" itself. A browser refuses a __Host- cookie with any other path.
 	fcookie.SetPartitioned(hc.Partitioned)
-	fcookie.SetPath(hc.Path)
+	if !hc.Partitioned || !utils.HasPrefixFold(hc.Name, "__Host-") {
+		fcookie.SetPath(hc.Path)
+	}
 	fcookie.SetDomain(hc.Domain)
 
 	if !c.SessionOnly {
