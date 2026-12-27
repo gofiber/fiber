@@ -374,19 +374,23 @@ func Test_OpenAPI_SettingsAddUp(t *testing.T) {
 // has passed, even if nothing else about the app has changed.
 func Test_OpenAPI_DeprecationDatePasses(t *testing.T) {
 	t.Parallel()
-	app := fiber.New()
-	app.Get("/later", deprecation.New(deprecation.Config{Deprecation: time.Now().Add(time.Hour)}), listUsers)
-	soon := time.Now().Add(time.Second)
-	app.Get("/soon", deprecation.New(deprecation.Config{Deprecation: soon}), listUsers)
-	app.Use(New())
-	deprecated := func(path string) bool {
+	deprecated := func(app *fiber.App, path string) bool {
 		return modelOperation(t, mountedSpec(t, app), path, "get")["deprecated"] != nil
 	}
-	if early := deprecated("/soon"); time.Now().Before(soon) { // a slow machine can take longer than that
-		require.False(t, early)
+	var app *fiber.App
+	for wait := time.Second; ; wait *= 2 { // a slow machine can need longer than that for the first document
+		soon := time.Now().Add(wait)
+		app = fiber.New()
+		app.Get("/later", deprecation.New(deprecation.Config{Deprecation: time.Now().Add(time.Hour)}), listUsers)
+		app.Get("/soon", deprecation.New(deprecation.Config{Deprecation: soon}), listUsers)
+		app.Use(New())
+		if early := deprecated(app, "/soon"); time.Now().Before(soon) {
+			require.False(t, early)
+			break
+		}
 	}
-	require.Eventually(t, func() bool { return deprecated("/soon") }, 10*time.Second, 50*time.Millisecond)
-	require.False(t, deprecated("/later"))
+	require.Eventually(t, func() bool { return deprecated(app, "/soon") }, 30*time.Second, 50*time.Millisecond)
+	require.False(t, deprecated(app, "/later"))
 }
 
 // Test_OpenAPI_StrictRouteLeavesOutMiddlewareQueries pins that a strict typed route does not document the query
