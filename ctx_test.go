@@ -6559,9 +6559,9 @@ func Test_Ctx_ClearCookie_ThenCookie(t *testing.T) {
 
 	var got []string
 	for _, cookie := range c.Res().GetCookies() {
-		got = append(got, cookie.Name+"="+cookie.Value)
+		got = append(got, cookie.Name+"="+cookie.Value+" "+cookie.Path)
 	}
-	require.ElementsMatch(t, []string{"a=new", "a=kept", "b=", "b=", "c=new"}, got)
+	require.ElementsMatch(t, []string{"a=new /", "a=kept /x", "b= /", "b= /", "c=new /"}, got)
 }
 
 // What Cookie sets, ClearCookie expires, from whatever path the request is for: a client that follows RFC 6265 files
