@@ -1929,7 +1929,7 @@ these types differ from the table above:
 | a number or boolean with `json:",string"` | `integer`, `number` or `boolean` |
 | `time.Time` | `integer`, the Unix time in seconds |
 | `big.Int` | `integer` |
-| a struct with `cbor:",toarray"` or `cbor:",toindefarray"` on its `_` field | `array` with one item for each field |
+| a struct with `cbor:",toarray"` on its `_` field, or with `cbor:",toindefarray"`, which the default options refuse to write | `array` with one item for each field |
 
 For a field that differs, the `example`, `enum`, `default`, `format` and `pattern`
 of its `openapi` tag are left out of the CBOR schema, as they describe the JSON
