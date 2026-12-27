@@ -152,6 +152,9 @@ func (h *carriedHeader) settle(adapted http.Header, flusher http.Flusher) bool {
 		first = true
 		if h.own != nil {
 			h.takeOff(adapted)
+			if flusher == nil {
+				h.pass(adapted) // not on a flush: the handler may be setting its trailers, which returned hands on
+			}
 		}
 		if flusher != nil {
 			flusher.Flush()
@@ -163,7 +166,6 @@ func (h *carriedHeader) settle(adapted http.Header, flusher http.Flusher) bool {
 // takeOff is what settle does to the header of the response.
 func (h *carriedHeader) takeOff(adapted http.Header) {
 	h.started(adapted)
-	h.pass(adapted)
 	detached := false
 	for _, line := range h.lines {
 		if line.kept {

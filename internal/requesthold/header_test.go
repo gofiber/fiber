@@ -154,3 +154,17 @@ func Test_CarriedHeader_ReturnMeetsFlush(t *testing.T) {
 	require.True(t, hc.writer.carried.settle(w.header, nil))
 	require.Equal(t, http.Header{"X-Front": {"b"}, http.TrailerPrefix + "X-Sum": {"1"}}, w.header)
 }
+
+// Test_CarriedHeader_FlushMeetsTrailers pins that a flush by a goroutine does not read the fields the handler sets after
+// the response started, such as its trailers, which it may be setting at that moment: the return hands them on.
+func Test_CarriedHeader_FlushMeetsTrailers(t *testing.T) {
+	t.Parallel()
+	w := &steppedWriter{flush: func() {}}
+	hc, _ := steppedContext(w)
+	hc.writer.carried.started(w.header)
+	hc.writer.Header().Set(http.TrailerPrefix+"X-Sum", "1")
+	hc.writer.carried.settle(w.header, w)
+	require.Equal(t, http.Header{"X-Front": {"b"}}, w.header)
+	hc.writer.carried.returned(w.header)
+	require.Equal(t, http.Header{"X-Front": {"b"}, http.TrailerPrefix + "X-Sum": {"1"}}, w.header)
+}
