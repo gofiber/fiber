@@ -44,6 +44,9 @@ type (
 	OnReadHandler = func(c Ctx, data ReadData)
 )
 
+// readHookInUse is set once any app has an OnRead handler. Until then the function Params calls nothing but c.Params.
+var readHookInUse atomic.Bool
+
 // Hooks is a struct to use it with App.
 type Hooks struct {
 	// Embed app
@@ -354,7 +357,9 @@ func (h *Hooks) OnMount(handler ...OnMountHandler) {
 // the request's goroutine, for every request, so keep it cheap. Register it during setup; a nil handler is ignored.
 func (h *Hooks) OnBind(handler ...OnBindHandler) {
 	addRequestHandlers(h.app, &h.onBind, handler)
-	h.app.tellsReader.Store(h.onBind.Load() != nil || h.onRead.Load() != nil)
+	if h.onBind.Load() != nil {
+		h.app.tellsReader.Store(true)
+	}
 }
 
 // OnEncode is a hook to execute user functions each time JSON, XML, CBOR or MsgPack writes a value to the response of a
@@ -421,7 +426,10 @@ func runOnResponse(c Ctx, handlers []OnResponseHandler) {
 // ignored.
 func (h *Hooks) OnRead(handler ...OnReadHandler) {
 	addRequestHandlers(h.app, &h.onRead, handler)
-	h.app.tellsReader.Store(h.onBind.Load() != nil || h.onRead.Load() != nil)
+	if h.onRead.Load() != nil {
+		readHookInUse.Store(true)
+		h.app.tellsReader.Store(true)
+	}
 }
 
 // requestHandler is a handler of a hook that runs while requests are served.

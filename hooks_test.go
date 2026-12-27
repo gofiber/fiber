@@ -1645,6 +1645,29 @@ func Test_Params_WithoutHook(t *testing.T) {
 	}
 }
 
+// mockCtx stands for the mock of an app's own tests: it embeds Ctx and has only the methods the handler calls.
+type mockCtx struct {
+	Ctx
+	app  *App
+	fctx *fasthttp.RequestCtx
+}
+
+func (m mockCtx) App() *App                        { return m.app }
+func (m mockCtx) RequestCtx() *fasthttp.RequestCtx { return m.fctx }
+func (mockCtx) Params(string, ...string) string    { return "7" }
+
+// Test_GenericReads_Mock pins that Params and Query call no unexported method of a mock while no app has an OnRead hook.
+//
+// conventions:ignore parallel: it resets the package-global mark of the hook
+func Test_GenericReads_Mock(t *testing.T) {
+	inUse := readHookInUse.Swap(false)
+	t.Cleanup(func() { readHookInUse.Store(inUse) })
+	mock := mockCtx{app: New(), fctx: &fasthttp.RequestCtx{}}
+	mock.fctx.QueryArgs().Set("page", "3")
+	require.Equal(t, 7, Params[int](mock, "id"))
+	require.Equal(t, 3, Query[int](mock, "page"))
+}
+
 // Test_Hook_OnReadHandlers pins that the handlers run in the order they were registered, that nil handlers are dropped,
 // and that reads are reported again after a handler panics.
 func Test_Hook_OnReadHandlers(t *testing.T) {

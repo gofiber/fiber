@@ -390,22 +390,6 @@ func (r *DefaultReq) reportRead(key, source string, typ reflect.Type) {
 	}
 }
 
-// queryAs returns a query parameter for the function Query, which parses it into typ.
-func (r *DefaultReq) queryAs(key string, typ reflect.Type) string {
-	if r.c.app.tellsReader.Load() {
-		r.reportRead(key, BindSourceQuery, typ)
-	}
-	return r.c.app.toString(r.c.fasthttp.QueryArgs().Peek(key))
-}
-
-// headerAs returns a request header for GetReqHeader, which parses it into typ.
-func (r *DefaultReq) headerAs(key string, typ reflect.Type) string {
-	if r.c.app.tellsReader.Load() {
-		r.reportRead(key, BindSourceHeader, typ)
-	}
-	return r.c.app.toString(r.headerField(key))
-}
-
 // paramAs returns a route parameter for the function Params, which parses it into typ. It calls the Params method of
 // ctx, because a custom context may override it, and that call is not reported a second time.
 func (r *DefaultReq) paramAs(ctx Ctx, key string, typ reflect.Type) string {
@@ -832,7 +816,11 @@ func (r *DefaultReq) Get(key string, defaultValue ...string) string {
 // If the generic type cannot be matched to a supported type, the function
 // returns the default value (if provided) or the zero value of type V.
 func GetReqHeader[V GenericType](c Ctx, key string, defaultValue ...V) V {
-	v, err := genericParseType[V](c.headerAs(key, reflect.TypeFor[V]()))
+	app := c.App()
+	if app.tellsReader.Load() {
+		c.reportRead(key, BindSourceHeader, reflect.TypeFor[V]())
+	}
+	v, err := genericParseType[V](app.toString(c.Req().headerField(key)))
 	if err != nil && len(defaultValue) > 0 {
 		return defaultValue[0]
 	}
@@ -1489,6 +1477,8 @@ func Params[V GenericType](c Ctx, key string, defaultValue ...V) V {
 	var raw string
 	if d, ok := c.(*DefaultCtx); ok && !d.app.tellsReader.Load() {
 		raw = d.Params(key) // the usual case, without a call through the interface
+	} else if !readHookInUse.Load() {
+		raw = c.Params(key) // all that a mock of Ctx may implement
 	} else {
 		raw = c.paramAs(c, key, reflect.TypeFor[V]())
 	}
@@ -1654,7 +1644,11 @@ func (r *DefaultReq) Queries() map[string]string {
 //	age := Query[int](c, "age") // Returns 8
 //	unknown := Query[string](c, "unknown", "default") // Returns "default" since the query parameter "unknown" is not found
 func Query[V GenericType](c Ctx, key string, defaultValue ...V) V {
-	v, err := genericParseType[V](c.queryAs(key, reflect.TypeFor[V]()))
+	app := c.App()
+	if app.tellsReader.Load() {
+		c.reportRead(key, BindSourceQuery, reflect.TypeFor[V]())
+	}
+	v, err := genericParseType[V](app.toString(c.RequestCtx().QueryArgs().Peek(key)))
 	if err != nil && len(defaultValue) > 0 {
 		return defaultValue[0]
 	}
