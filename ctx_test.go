@@ -6486,7 +6486,7 @@ func Test_Ctx_ClearCookie(t *testing.T) {
 	require.Contains(t, string(c.Response().Header.Peek(HeaderSetCookie)), "test2=; expires=")
 }
 
-// Each name the request holds is expired once, and a pending cookie of that name is withdrawn.
+// Each name the request holds is expired once, by a plain and a partitioned line, and a pending cookie of that name is withdrawn.
 func Test_Ctx_ClearCookie_AllNames(t *testing.T) {
 	t.Parallel()
 	c := apptest.Ctx(t, New())
@@ -6499,25 +6499,30 @@ func Test_Ctx_ClearCookie_AllNames(t *testing.T) {
 	for _, line := range c.Response().Header.PeekAll(HeaderSetCookie) {
 		got = append(got, strings.SplitN(string(line), ";", 2)[0])
 	}
-	require.ElementsMatch(t, []string{"kept=v", "a=", "b="}, got)
+	require.ElementsMatch(t, []string{"kept=v", "a=", "a=", "b=", "b="}, got)
 }
 
 // A client replaces a cookie only with one of the same name, domain and path (RFC 6265 Section 5.3), and Cookie
-// sets Path=/ when it is given none. A name with the __Secure- or __Host- prefix is taken only with Secure.
+// sets Path=/ when it is given none. A name with the __Secure- or __Host- prefix is taken only with Secure. The second
+// line of a name expires a partitioned cookie; a cross-site iframe takes it only with SameSite=None.
 func Test_Ctx_ClearCookie_Attributes(t *testing.T) {
 	t.Parallel()
-	const expired = "=; expires=Tue, 10 Nov 2009 23:00:00 GMT; path=/"
+	const (
+		expired     = "=; expires=Tue, 10 Nov 2009 23:00:00 GMT; path=/"
+		partitioned = expired + "; secure; SameSite=None; Partitioned"
+	)
 	for _, tc := range []struct {
 		name, cookie string
 		names, want  []string
 	}{
-		{"named", "john=doe", []string{"john"}, []string{"john" + expired}},
-		{"several", "", []string{"a", "b"}, []string{"a" + expired, "b" + expired}},
-		{"all", "a=1; b=2", nil, []string{"a" + expired, "b" + expired}},
-		{"__Host- prefix", "", []string{"__Host-sid"}, []string{"__Host-sid" + expired + "; secure"}},
-		{"__Secure- prefix in another case", "", []string{"__secure-sid"}, []string{"__secure-sid" + expired + "; secure"}},
-		{"all, with a prefix", "__Host-sid=1; a=2", nil, []string{"__Host-sid" + expired + "; secure", "a" + expired}},
-		{"a prefix further in is none", "", []string{"x__Host-sid"}, []string{"x__Host-sid" + expired}},
+		{"named", "john=doe", []string{"john"}, []string{"john" + expired, "john" + partitioned}},
+		{"several", "", []string{"a", "b"}, []string{"a" + expired, "a" + partitioned, "b" + expired, "b" + partitioned}},
+		{"repeated", "", []string{"a", "a"}, []string{"a" + expired, "a" + partitioned}},
+		{"all", "a=1; b=2", nil, []string{"a" + expired, "a" + partitioned, "b" + expired, "b" + partitioned}},
+		{"__Host- prefix", "", []string{"__Host-sid"}, []string{"__Host-sid" + expired + "; secure", "__Host-sid" + partitioned}},
+		{"__Secure- prefix in another case", "", []string{"__secure-sid"}, []string{"__secure-sid" + expired + "; secure", "__secure-sid" + partitioned}},
+		{"all, with a prefix", "__Host-sid=1; a=2", nil, []string{"__Host-sid" + expired + "; secure", "__Host-sid" + partitioned, "a" + expired, "a" + partitioned}},
+		{"a prefix further in is none", "", []string{"x__Host-sid"}, []string{"x__Host-sid" + expired, "x__Host-sid" + partitioned}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -6534,6 +6539,24 @@ func Test_Ctx_ClearCookie_Attributes(t *testing.T) {
 			require.Equal(t, tc.want, got)
 		})
 	}
+}
+
+// A cookie set after ClearCookie takes the place of both expiring lines, which would otherwise delete it. A line of
+// that name the handler added itself is left when nothing was cleared.
+func Test_Ctx_ClearCookie_ThenCookie(t *testing.T) {
+	t.Parallel()
+	c := apptest.Ctx(t, New())
+	c.ClearCookie("a", "b")
+	c.Cookie(&Cookie{Name: "a", Value: "new", Partitioned: true})
+	c.Res().Add(HeaderSetCookie, "c=1; path=/x")
+	c.Res().Add(HeaderSetCookie, "c=2; path=/y")
+	c.Cookie(&Cookie{Name: "c", Value: "new"})
+
+	var got []string
+	for _, cookie := range c.Res().GetCookies() {
+		got = append(got, cookie.Name+"="+cookie.Value)
+	}
+	require.ElementsMatch(t, []string{"a=new", "b=", "b=", "c=new", "c=2"}, got)
 }
 
 // What Cookie sets, ClearCookie expires, from whatever path the request is for: a client that follows RFC 6265 files

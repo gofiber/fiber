@@ -578,6 +578,22 @@ func Test_Session_Cookie(t *testing.T) {
 	require.Regexp(t, `^session_id=[A-Za-z0-9\-_]{43}; max-age=\d+; path=/; SameSite=Lax$`, string(cookie))
 }
 
+// The lines ClearCookie expires the session cookie with would delete the one the middleware sends after them.
+func Test_Session_Cookie_AfterClearCookie(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(New())
+	app.Get("/", func(c fiber.Ctx) error {
+		c.ClearCookie("session_id")
+		FromContext(c).Set("name", "john")
+		return nil
+	})
+
+	cookies := apptest.Expect(t, app, "/", fiber.StatusOK).Cookies()
+	require.Len(t, cookies, 1)
+	require.NotEmpty(t, cookies[0].Value)
+}
+
 // Test_Session_Cookie_SameSite verifies every supported mode's emitted
 // attribute and interaction with the Secure flag.
 func Test_Session_Cookie_SameSite(t *testing.T) {

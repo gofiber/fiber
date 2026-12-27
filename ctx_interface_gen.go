@@ -659,6 +659,9 @@ type Ctx interface {
 	// (RFC 6265 Section 5.3). The expiring cookie carries Path=/, the path Cookie sets when it is given none; without
 	// a Path attribute it would stand for the directory of the request path (Section 5.1.4) and leave that cookie in
 	// place. To expire a cookie set with another Path, or with a Domain, call Cookie with both and a past Expires.
+	//
+	// A browser keeps a Partitioned cookie in a jar of its own, and the request does not tell which cookies are in it.
+	// Each name is therefore expired by two Set-Cookie lines, the second one with Partitioned.
 	ClearCookie(key ...string)
 	// Cookie sets a cookie by passing a cookie struct.
 	//
