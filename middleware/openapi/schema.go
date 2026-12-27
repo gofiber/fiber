@@ -759,10 +759,11 @@ func applyOpenAPITag(field *reflect.StructField, schema map[string]any, reg *sch
 	return nullable
 }
 
-// referencedSchema returns the component a $ref in schema names, and a schema without one as it is.
+// referencedSchema returns the component a $ref in schema names, and a schema without one or with a type of its own
+// as it is.
 func referencedSchema(schema map[string]any, reg *schemaRegistry) map[string]any {
 	ref, isRef := schema[schemaKeyRef].(string)
-	if !isRef || reg == nil {
+	if _, typed := schema[schemaKeyType].(string); typed || !isRef || reg == nil {
 		return schema
 	}
 	name := strings.TrimPrefix(ref, componentsSchemasRef)

@@ -819,6 +819,40 @@ func Test_OpenAPI_ExampleAndDefaultFollowTheReference(t *testing.T) {
 	}
 }
 
+type jsonValueTypedRef int64
+
+func (jsonValueTypedRef) OpenAPISchema() map[string]any {
+	return map[string]any{"$ref": "common.yaml#/Money", "type": "integer"}
+}
+
+func Test_OpenAPI_ExampleFollowsATypeNextToTheReference(t *testing.T) {
+	t.Parallel()
+	type order struct {
+		Price jsonValueCents    `json:"price" openapi:"example:12,default:0"`
+		Total jsonValueTypedRef `json:"total" openapi:"example:12,default:0"`
+	}
+	for name, ref := range map[string]string{
+		"another document":         "common.yaml#/Money",
+		"component with two types": "#/components/schemas/Money",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			cfg := Config{
+				TypeSchemas: map[reflect.Type]any{reflect.TypeFor[jsonValueCents](): map[string]any{"$ref": ref, "type": "integer"}},
+				Components:  map[string]any{"schemas": map[string]any{"Money": map[string]any{"type": []string{"integer", "null"}}}},
+			}
+			app := fiber.New()
+			Doc(app.Post("/a", listUsers)).Accepts(order{})
+			props := requireProps(t, requireMap(t, modelSchemas(t, modelSpec(t, app, cfg))["order"]))
+			for _, field := range []string{"price", "total"} {
+				prop := requireProp(t, props, field)
+				require.InDelta(t, 12, prop["example"], 0, field)
+				require.InDelta(t, 0, prop["default"], 0, field)
+			}
+		})
+	}
+}
+
 func Test_OpenAPI_ExampleOfARecursiveStruct(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
