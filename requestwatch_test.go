@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -225,6 +226,30 @@ func (*mockCtx) Params(string, ...string) string    { return "7" }
 type looseCtx struct{ DefaultCtx }
 
 func (*looseCtx) Params(string, ...string) string { return "7" }
+
+// Test_RequestWatch_HoldsValue pins when the body of a response counts as the value that was encoded for it.
+func Test_RequestWatch_HoldsValue(t *testing.T) {
+	t.Parallel()
+	app := New()
+	requestwatch.Attach[Ctx, BindData](app, &watchLog{})
+	c := apptest.Ctx(t, app)
+	require.False(t, requestwatch.HoldsValue(c), "nothing was encoded")
+	c.Response().SetBodyString("value")
+	core := lockWatched(c)
+	core.watched.note.SetBody(c.Response().Body())
+	core.watched.mu.Unlock()
+	require.True(t, requestwatch.HoldsValue(c))
+	copy(c.Response().Body(), "other")
+	require.False(t, requestwatch.HoldsValue(c), "a handler wrote to the body")
+	requestwatch.Recoded(c)
+	require.True(t, requestwatch.HoldsValue(c), "the same value in another coding")
+	c.Response().SetBodyStream(strings.NewReader("other"), -1)
+	requestwatch.Recoded(c)
+	require.False(t, requestwatch.HoldsValue(c), "a stream is not read")
+	plain := apptest.Ctx(t, New())
+	requestwatch.Recoded(plain)
+	require.False(t, requestwatch.HoldsValue(plain), "an app without a watcher")
+}
 
 // Test_RequestWatch_Mock pins that the generic functions work with a mock, even if an app has a watcher.
 func Test_RequestWatch_Mock(t *testing.T) {
