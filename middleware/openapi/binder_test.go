@@ -1388,6 +1388,69 @@ func Test_OpenAPI_XMLTypes(t *testing.T) {
 	}
 }
 
+// xmlEmbeds embeds structs with a name or an option in their xml tags, which encoding/xml ignores. It has the XMLName of
+// the first, and a time.Time has no field to write.
+type xmlEmbeds struct {
+	time.Time
+	xmlNamed   `xml:"root"`
+	cborRecord `xml:",omitempty"`
+	jsonOnly   `xml:"-"`
+	Own        int `xml:"own"`
+}
+
+type xmlNamed struct {
+	XMLName xml.Name `xml:"root"`
+	Named   int      `xml:"inner"`
+}
+
+// xmlUnnamed has an XMLName of its own, so that of the embedded struct does not count.
+type xmlUnnamed struct {
+	XMLName xml.Name
+	xmlNamed
+}
+
+func Test_OpenAPI_XMLEmbeddedStructs(t *testing.T) {
+	t.Parallel()
+	spec := rfSpec(t, func(app *fiber.App) {
+		Doc(app.Post("/x", listUsers)).Accepts(xmlEmbeds{}, fiber.MIMEApplicationXML)
+		Doc(app.Post("/unnamed", listUsers)).Accepts(xmlUnnamed{}, fiber.MIMEApplicationXML)
+	})
+	_, schema := formEntry(t, spec, "/x", fiber.MIMEApplicationXML)
+	require.Equal(t, map[string]any{"inner": integerSchema, "Size": integerSchema, "own": integerSchema}, schema["properties"])
+	require.ElementsMatch(t, []any{"inner", "Size", "own"}, schema["required"])
+	require.Equal(t, map[string]any{"name": "root"}, schema["xml"])
+	_, unnamed := formEntry(t, spec, "/unnamed", fiber.MIMEApplicationXML)
+	require.NotContains(t, unnamed, "xml")
+	body, err := xml.Marshal(xmlEmbeds{})
+	require.NoError(t, err)
+	require.Equal(t, "<root><inner>0</inner><Size>0</Size><own>0</own></root>", string(body))
+}
+
+// xmlAttr writes a text of its own, but only as an attribute.
+type xmlAttr int
+
+func (xmlAttr) MarshalXMLAttr(name xml.Name) (xml.Attr, error) {
+	return xml.Attr{Name: name, Value: "own"}, nil
+}
+
+type xmlAttrs struct {
+	Attribute xmlAttr `xml:"attribute,attr" openapi:"example:1"`
+	Element   xmlAttr `xml:"element"`
+}
+
+func Test_OpenAPI_XMLAttributeMarshaler(t *testing.T) {
+	t.Parallel()
+	spec := rfSpec(t, func(app *fiber.App) {
+		Doc(app.Post("/x", listUsers)).Accepts(xmlAttrs{}, fiber.MIMEApplicationXML)
+	})
+	_, schema := formEntry(t, spec, "/x", fiber.MIMEApplicationXML)
+	attribute := map[string]any{"xml": map[string]any{"attribute": true}}
+	require.Equal(t, map[string]any{"attribute": attribute, "element": integerSchema}, schema["properties"])
+	body, err := xml.Marshal(xmlAttrs{})
+	require.NoError(t, err)
+	require.Equal(t, `<xmlAttrs attribute="own"><element>0</element></xmlAttrs>`, string(body))
+}
+
 // cborUnread has types CBOR writes in another way than JSON, but only in fields that are no part of a request body.
 type cborUnread struct {
 	Since  time.Time `query:"since"`

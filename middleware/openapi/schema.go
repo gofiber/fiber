@@ -50,6 +50,7 @@ var (
 	binaryMarshalerType = reflect.TypeFor[encoding.BinaryMarshaler]()
 	cborMarshalerType   = reflect.TypeFor[interface{ MarshalCBOR() ([]byte, error) }]()
 	xmlMarshalerType    = reflect.TypeFor[xml.Marshaler]()
+	xmlAttrType         = reflect.TypeFor[xml.MarshalerAttr]()
 	bigIntType          = reflect.TypeFor[big.Int]()
 )
 
@@ -371,7 +372,12 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 	// describe returns the candidate for a field, and false when no schema describes the field. optional marks a field
 	// of an embedded struct that is written only when it is set.
 	describe := func(field *reflect.StructField, tagInfo *jsonTagInfo, optional bool) (fieldCandidate, bool) { //nolint:revive // flag-parameter: optional is a property of the field
-		fieldSchema := typeSchema(field.Type, visited, reg)
+		// Only an attribute is written by a MarshalXMLAttr.
+		ownAttr := tagInfo.attr && implementsMarshaler(derefType(field.Type), xmlAttrType) && !hasCustomSchema(derefType(field.Type), reg)
+		fieldSchema := map[string]any{}
+		if !ownAttr {
+			fieldSchema = typeSchema(field.Type, visited, reg)
+		}
 		if fieldSchema == nil {
 			return fieldCandidate{}, false
 		}
@@ -387,7 +393,7 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 			applyBinderDefault(field, tagKey, fieldSchema)
 		}
 		var skipped []string
-		if hasOwnRules(tagKey) && reg.differsFromJSON(field.Type, tagKey, map[reflect.Type]bool{}) {
+		if ownAttr || hasOwnRules(tagKey) && reg.differsFromJSON(field.Type, tagKey, map[reflect.Type]bool{}) {
 			skipped = jsonFormDirectives
 		}
 		nullable := applyOpenAPITag(field, fieldSchema, skipped...)
@@ -460,6 +466,7 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 
 	// Names resolve like encoding/json: the shallowest depth wins.
 	expanded := map[reflect.Type]bool{t: true}
+	xmlNamed := false // an XMLName was found
 	dropped := make(map[string]bool)
 	for len(level) > 0 {
 		var nextLevel []embedRef
@@ -478,10 +485,13 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 				if field.Name == "_" {
 					continue
 				}
-				if ref.t == t && field.Type == xmlNameType && reg.tagKey() == tagXML {
-					if name, _, _ := utils.CutByte(field.Tag.Get(tagXML), ','); name != "" && name != "-" && !hidden {
+				if field.Type == xmlNameType && reg.tagKey() == tagXML {
+					// The first XMLName counts, tagged or not, and the struct's own comes before that of an embedded one.
+					name, _, _ := utils.CutByte(field.Tag.Get(tagXML), ',')
+					if !xmlNamed && name != "" && name != "-" && !hidden {
 						objectMeta["xml"] = map[string]any{keyNameField: name}
 					}
+					xmlNamed = xmlNamed || name != "-"
 					continue
 				}
 
@@ -489,15 +499,18 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 					continue // a parameter or json:"-" hidden field, not a part of the body
 				}
 
-				tagInfo := parseJSONTag(&field, reg.tagKey())
+				tagInfo, embeddedType := parseJSONTag(&field, reg.tagKey()), derefType(field.Type)
+				embedded := field.Anonymous && embeddedType.Kind() == reflect.Struct
+				if embedded && reg.tagKey() == tagXML && field.Tag.Get(tagXML) != "-" {
+					tagInfo = jsonTagInfo{} // encoding/xml flattens an embedded struct whatever its tag says
+				}
 				if tagInfo.skip {
 					continue
 				}
 				name := tagInfo.name
 
-				embeddedType := derefType(field.Type)
-				isEmbeddedStruct := field.Anonymous && embeddedType.Kind() == reflect.Struct && name == "" &&
-					(embeddedType != timeType || reg.tagKey() == tagMsgPack)
+				isEmbeddedStruct := embedded && name == "" &&
+					(embeddedType != timeType || reg.tagKey() == tagMsgPack || reg.tagKey() == tagXML)
 
 				// encoding/json still promotes fields of an embedded unexported struct.
 				if !field.IsExported() && !isEmbeddedStruct {

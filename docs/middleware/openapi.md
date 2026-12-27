@@ -2140,14 +2140,16 @@ component is named with an `_xml` suffix): `xml:"name"` names the property,
 `xml:",attr"` marks an attribute, `xml:"items>item"` a list wrapped in an element,
 `xml:"-"` skips the field and `omitempty` makes it optional. A tagged
 `XMLName xml.Name` field names the root element. Fields that are not elements of
-their own (`,any`, `,comment` and `,innerxml`) are left out.
+their own (`,any`, `,comment` and `,innerxml`) are left out. The fields of an
+embedded struct are part of the outer one, whatever its tag says besides `-`, and
+its `XMLName` names the outer element when that has none.
 
 The types are described as `encoding/xml` writes them, which differs from the
 [supported types](#supported-types) of JSON in these:
 
 | Go type | OpenAPI type |
 |:--------|:-------------|
-| implements `xml.Marshaler` | `{}` (custom output cannot be predicted) |
+| implements `xml.Marshaler`, or `xml.MarshalerAttr` in an attribute | `{}` (custom output cannot be predicted) |
 | implements `json.Marshaler` | `string` with a value-receiver `MarshalText`, else the schema of its kind |
 | `[]byte`, or a slice of another type whose kind is `uint8` | `string`, the bytes as they are and not base64 |
 | `[N]byte` | `string`; `encoding/xml` writes it but cannot read it, so a request with one fails |
