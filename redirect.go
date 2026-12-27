@@ -484,7 +484,7 @@ func (r *Redirect) Back(fallback ...string) error {
 // must (RFC 9110 §5.1). Ctx.Get is byte-exact, so under DisableHeaderNormalizing
 // a lower-case "referer:" read as absent and Back always took the fallback.
 func (r *Redirect) refererHeader() string {
-	if v := r.c.Get(HeaderReferer); v != "" {
+	if v := r.c.app.toString(r.c.headerField(HeaderReferer)); v != "" {
 		return v
 	}
 	if !r.c.app.config.DisableHeaderNormalizing {
@@ -541,7 +541,7 @@ func (r *Redirect) parseAndClearFlashMessages() {
 	r.c.flashMessages = r.c.flashMessages[:0]
 
 	// parse flash messages
-	if cookieValue, err := hex.DecodeString(r.c.Cookies(FlashCookieName)); err == nil {
+	if cookieValue, err := hex.DecodeString(r.c.app.toString(r.c.fasthttp.Request.Header.Cookie(FlashCookieName))); err == nil {
 		if _, err := r.c.flashMessages.UnmarshalMsg(cookieValue); err != nil {
 			// UnmarshalMsg re-slices to the length the payload declared before
 			// it decodes any element, so a failure partway leaves the slice

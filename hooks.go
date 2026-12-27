@@ -33,6 +33,15 @@ type (
 	// OnBindHandler runs for each call of a Bind method, before the method decodes anything, and receives the
 	// request's context and what the method was asked to bind.
 	OnBindHandler = func(c Ctx, data BindData)
+	// OnEncodeHandler runs after JSON, XML, CBOR or MsgPack has written a value to the response. It receives the
+	// request's context and what was encoded.
+	OnEncodeHandler = func(c Ctx, data EncodeData)
+	// OnResponseHandler runs once for each request that reached the router, when its response is complete. It receives
+	// the request's context.
+	OnResponseHandler = func(c Ctx)
+	// OnReadHandler runs each time a value is about to be read from the request by name. It receives the request's
+	// context and what is read.
+	OnReadHandler = func(c Ctx, data ReadData)
 )
 
 // Hooks is a struct to use it with App.
@@ -42,6 +51,12 @@ type Hooks struct {
 
 	// onBind is read on every bind, without a lock, and replaced as a whole when a handler is added.
 	onBind atomic.Pointer[[]OnBindHandler]
+	// onEncode is read on every encode, in the same way.
+	onEncode atomic.Pointer[[]OnEncodeHandler]
+	// onResponse is read once for each request, in the same way.
+	onResponse atomic.Pointer[[]OnResponseHandler]
+	// onRead is read on every read of a named value, in the same way.
+	onRead atomic.Pointer[[]OnReadHandler]
 
 	// Hooks
 	onRoute        []OnRouteHandler
@@ -338,23 +353,102 @@ func (h *Hooks) OnMount(handler ...OnMountHandler) {
 // when Custom runs the binder. The binds a handler makes with the context it receives are not reported. It runs on
 // the request's goroutine, for every request, so keep it cheap. Register it during setup; a nil handler is ignored.
 func (h *Hooks) OnBind(handler ...OnBindHandler) {
-	h.app.mutex.Lock()
-	defer h.app.mutex.Unlock()
+	addRequestHandlers(h.app, &h.onBind, handler)
+	h.app.tellsReader.Store(h.onBind.Load() != nil || h.onRead.Load() != nil)
+}
 
-	var current []OnBindHandler
-	if registered := h.onBind.Load(); registered != nil {
-		current = *registered
+// OnEncode is a hook to execute user functions each time JSON, XML, CBOR or MsgPack writes a value to the response of a
+// request the app serves. It runs once per call, after the body and the Content-Type are written, so an encode that
+// fails is not reported. JSONP does not run it, because its body is a script, and neither do the methods that send
+// text, bytes, files or streams. What a handler of the hook encodes with the context it receives is not reported
+// either.
+//
+// It runs on the request's goroutine for every request, so keep it cheap. Register it during setup; a nil handler is
+// ignored.
+func (h *Hooks) OnEncode(handler ...OnEncodeHandler) {
+	addRequestHandlers(h.app, &h.onEncode, handler)
+}
+
+// OnResponse is a hook to execute user functions once for each request that reached the router, whether a route
+// handler, a Use handler or the ErrorHandler answered it. That includes requests for an unmatched path or method. The
+// response is complete but not yet written, so a handler sees the final status, headers and body and can still change
+// them.
+//
+// If the body is a stream, it has not been produced yet. Check c.Response().IsBodyStream() before reading the body:
+// c.Response().Body() reads a stream to its end, and a stream of server-sent events may never end.
+//
+// The hook does not run when the server refuses a request before routing it, for example because it is malformed or
+// exceeds BodyLimit. It also does not run when a timeout has answered, as the timeout middleware does, because the
+// handler may still be writing the response.
+//
+// It runs on the request's goroutine for every request, so keep it cheap. It runs outside the recover middleware, so a
+// panic in it ends the program. Register it during setup; a nil handler is ignored.
+func (h *Hooks) OnResponse(handler ...OnResponseHandler) {
+	addRequestHandlers(h.app, &h.onResponse, handler)
+}
+
+// runOnResponse runs the OnResponse handlers once the response of the request on c is complete. It skips a request that
+// a timeout has answered, because the server then sends a separate response and the handler may still be writing the
+// one of c.
+func runOnResponse(c Ctx, handlers []OnResponseHandler) {
+	if c.RequestCtx().LastTimeoutErrorResponse() != nil {
+		return
 	}
-	// The slice the binder reads is never written to again: a new one replaces it.
-	next := make([]OnBindHandler, 0, len(current)+len(handler))
+	if c.App().tellsReader.Load() {
+		c.leaveRoute()
+	}
+	for _, handler := range handlers {
+		handler(c)
+	}
+}
+
+// OnRead is a hook to execute user functions each time a value is read from a request by name, with Params, Query, Get,
+// Cookies, FormValue or FormFile of Ctx, or with the functions Params, Query and GetReqHeader, which also tell the type
+// the value is parsed into. It runs once per call, before the value is read, so a value that the request does not have
+// is reported too.
+//
+// It does not report:
+//
+//   - methods that return every value, such as Queries, or that read one fixed header, such as UserAgent;
+//   - c.Bind(), which has its own hook, OnBind;
+//   - reads by Fiber itself, except in its middleware;
+//   - reads by a handler of the hook with the context it receives;
+//   - reads after a timeout has answered the request.
+//
+// It runs for every request, on the goroutine that reads, so keep it cheap. With a handler registered, do not read from
+// the context in a goroutine while the handler that started it calls Next, because that is a data race. If two
+// goroutines read at the same moment, one of the reads may go unreported. Register it during setup; a nil handler is
+// ignored.
+func (h *Hooks) OnRead(handler ...OnReadHandler) {
+	addRequestHandlers(h.app, &h.onRead, handler)
+	h.app.tellsReader.Store(h.onBind.Load() != nil || h.onRead.Load() != nil)
+}
+
+// requestHandler is a handler of a hook that runs while requests are served.
+type requestHandler interface {
+	OnBindHandler | OnEncodeHandler | OnResponseHandler | OnReadHandler
+}
+
+// addRequestHandlers registers handlers of a hook that runs while requests are served, and leaves out nil ones.
+// Requests read the handlers without a lock.
+func addRequestHandlers[H requestHandler](app *App, registered *atomic.Pointer[[]H], added []H) {
+	app.mutex.Lock()
+	defer app.mutex.Unlock()
+
+	var current []H
+	if handlers := registered.Load(); handlers != nil {
+		current = *handlers
+	}
+	// Requests may be reading the current slice, so it is replaced and never written to.
+	next := make([]H, 0, len(current)+len(added))
 	next = append(next, current...)
-	for _, fn := range handler {
+	for _, fn := range added {
 		if fn != nil {
 			next = append(next, fn)
 		}
 	}
 	if len(next) > len(current) {
-		h.onBind.Store(&next)
+		registered.Store(&next)
 	}
 }
 

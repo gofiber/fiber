@@ -8,6 +8,7 @@ import (
 	"mime/multipart"
 	"net"
 	"net/netip"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -346,6 +347,78 @@ func (r *DefaultReq) Origin() string {
 	return r.c.app.toString(r.headerField(HeaderOrigin))
 }
 
+// The sources of a read, in addition to BindSourceURI, BindSourceQuery, BindSourceHeader and BindSourceCookie.
+const (
+	// ReadSourceForm is ReadData.Source for FormValue, which looks in the query string before the form.
+	ReadSourceForm = "form"
+	// ReadSourceFile is ReadData.Source for FormFile.
+	ReadSourceFile = "file"
+)
+
+// ReadData is what OnRead handlers receive each time a value is read from the request by name.
+type ReadData struct {
+	// Type is the type the value is parsed into: V for the functions Params[V], Query[V] and GetReqHeader[V], string for
+	// the methods of Ctx, and *multipart.FileHeader for FormFile.
+	Type reflect.Type
+	// Key is the name that was asked for. It can point into the request's buffer, so copy it if you keep it.
+	Key string
+	// Source is BindSourceURI, BindSourceQuery, BindSourceHeader, BindSourceCookie, ReadSourceForm or ReadSourceFile.
+	Source string
+	// Handler is the handler that reads, as an index into the handlers of c.Route().
+	Handler int
+	// AfterNext is true for a read after c.Next() has returned, in the app's ErrorHandler, or in a handler of another
+	// hook. c.Route() and Handler then point to the handler that started last, which may not be the one that reads.
+	AfterNext bool
+}
+
+// reportRead tells the OnRead handlers of the app about a read, before the value is read. Their own reads are not
+// reported, and neither are reads after a timeout has answered. A goroutine that writes a stream can read at the same
+// time as the handlers in front, and one of two such reads may go unreported.
+func (r *DefaultReq) reportRead(key, source string, typ reflect.Type) {
+	c := r.c
+	handlers := c.app.hooks.onRead.Load()
+	if handlers == nil || c.timedOut() || !c.silenceReads() {
+		return
+	}
+	defer c.resumeReads() // also when a handler panics
+	was := c.leaveRoute() // a bind by a handler of the hook is not one of the route
+	defer c.returnToRoute(was)
+	ctx := c.ctxForHandlers()
+	data := ReadData{Type: typ, Key: key, Source: source, Handler: c.indexHandler, AfterNext: was&readerAfterNext != 0}
+	for _, handler := range *handlers {
+		handler(ctx, data)
+	}
+}
+
+// queryAs returns a query parameter for the function Query, which parses it into typ.
+func (r *DefaultReq) queryAs(key string, typ reflect.Type) string {
+	if r.c.app.tellsReader.Load() {
+		r.reportRead(key, BindSourceQuery, typ)
+	}
+	return r.c.app.toString(r.c.fasthttp.QueryArgs().Peek(key))
+}
+
+// headerAs returns a request header for GetReqHeader, which parses it into typ.
+func (r *DefaultReq) headerAs(key string, typ reflect.Type) string {
+	if r.c.app.tellsReader.Load() {
+		r.reportRead(key, BindSourceHeader, typ)
+	}
+	return r.c.app.toString(r.headerField(key))
+}
+
+// paramAs returns a route parameter for the function Params, which parses it into typ. It calls the Params method of
+// ctx, because a custom context may override it, and that call is not reported a second time.
+func (r *DefaultReq) paramAs(ctx Ctx, key string, typ reflect.Type) string {
+	if !r.c.app.tellsReader.Load() {
+		return ctx.Params(key)
+	}
+	r.reportRead(key, BindSourceURI, typ)
+	if r.c.silenceReads() {
+		defer r.c.resumeReads()
+	}
+	return ctx.Params(key)
+}
+
 // headerField returns a request header's first non-empty field value, matching
 // the field name case-insensitively (RFC 9110 Section 5.1). fieldname.First
 // also steps over a present-but-empty first line, so a value on a later line
@@ -488,6 +561,9 @@ func (r *DefaultReq) AcceptsEventStream() bool {
 // The returned value is only valid within the handler. Do not store any references.
 // Make copies or use the Immutable setting to use the value outside the Handler.
 func (r *DefaultReq) Cookies(key string, defaultValue ...string) string {
+	if r.c.app.tellsReader.Load() {
+		r.reportRead(key, BindSourceCookie, reflect.TypeFor[string]())
+	}
 	return defaultString(r.c.app.toString(r.c.fasthttp.Request.Header.Cookie(key)), defaultValue)
 }
 
@@ -531,6 +607,9 @@ func (r *DefaultReq) Request() *fasthttp.Request {
 // The multipart form is parsed using the application's BodyLimit to prevent
 // unbounded memory usage.
 func (r *DefaultReq) FormFile(key string) (*multipart.FileHeader, error) {
+	if r.c.app.tellsReader.Load() {
+		r.reportRead(key, ReadSourceFile, reflect.TypeFor[*multipart.FileHeader]())
+	}
 	if _, err := r.MultipartForm(); err != nil {
 		return nil, err
 	}
@@ -551,6 +630,9 @@ func (r *DefaultReq) FormFile(key string) (*multipart.FileHeader, error) {
 // which aliases those bytes unless Immutable is set — can change during the
 // call. Copy it first if you need it to outlive one.
 func (r *DefaultReq) FormValue(key string, defaultValue ...string) string {
+	if r.c.app.tellsReader.Load() {
+		r.reportRead(key, ReadSourceForm, reflect.TypeFor[string]())
+	}
 	// fasthttp locates the urlencoded body and multipart boundary
 	// case-sensitively, so a legal "Multipart/Form-Data" yielded nothing here.
 	// Guarded, because the fold rewrites the request's own bytes.
@@ -739,6 +821,9 @@ func (r *DefaultReq) IfModifiedSince() (time.Time, error) {
 // Returned value is only valid within the handler. Do not store any references.
 // Make copies or use the Immutable setting instead.
 func (r *DefaultReq) Get(key string, defaultValue ...string) string {
+	if r.c.app.tellsReader.Load() {
+		r.reportRead(key, BindSourceHeader, reflect.TypeFor[string]())
+	}
 	return defaultString(r.c.app.toString(r.headerField(key)), defaultValue)
 }
 
@@ -747,7 +832,7 @@ func (r *DefaultReq) Get(key string, defaultValue ...string) string {
 // If the generic type cannot be matched to a supported type, the function
 // returns the default value (if provided) or the zero value of type V.
 func GetReqHeader[V GenericType](c Ctx, key string, defaultValue ...V) V {
-	v, err := genericParseType[V](c.App().toString(c.Req().headerField(key)))
+	v, err := genericParseType[V](c.headerAs(key, reflect.TypeFor[V]()))
 	if err != nil && len(defaultValue) > 0 {
 		return defaultValue[0]
 	}
@@ -1359,6 +1444,9 @@ func (r *DefaultReq) Path(override ...string) string {
 // Returned value is only valid within the handler. Do not store any references.
 // Make copies or use the Immutable setting to use the value outside the Handler.
 func (r *DefaultReq) Params(key string, defaultValue ...string) string {
+	if r.c.app.tellsReader.Load() {
+		r.reportRead(key, BindSourceURI, reflect.TypeFor[string]())
+	}
 	if key == "*" || key == "+" {
 		key += "1"
 	}
@@ -1398,7 +1486,13 @@ func (r *DefaultReq) Params(key string, defaultValue ...string) string {
 // http://example.com/id/:number -> http://example.com/id/john
 // Params[int](c, "number", 0) -> returns 0 because can't parse 'john' as integer.
 func Params[V GenericType](c Ctx, key string, defaultValue ...V) V {
-	v, err := genericParseType[V](c.Params(key))
+	var raw string
+	if d, ok := c.(*DefaultCtx); ok && !d.app.tellsReader.Load() {
+		raw = d.Params(key) // the usual case, without a call through the interface
+	} else {
+		raw = c.paramAs(c, key, reflect.TypeFor[V]())
+	}
+	v, err := genericParseType[V](raw)
 	if err != nil && len(defaultValue) > 0 {
 		return defaultValue[0]
 	}
@@ -1500,6 +1594,9 @@ func (r *DefaultReq) Protocol() string {
 // Returned value is only valid within the handler. Do not store any references.
 // Make copies or use the Immutable setting to use the value outside the Handler.
 func (r *DefaultReq) Query(key string, defaultValue ...string) string {
+	if r.c.app.tellsReader.Load() {
+		r.reportRead(key, BindSourceQuery, reflect.TypeFor[string]())
+	}
 	return defaultString(r.c.app.toString(r.c.fasthttp.QueryArgs().Peek(key)), defaultValue)
 }
 
@@ -1557,8 +1654,7 @@ func (r *DefaultReq) Queries() map[string]string {
 //	age := Query[int](c, "age") // Returns 8
 //	unknown := Query[string](c, "unknown", "default") // Returns "default" since the query parameter "unknown" is not found
 func Query[V GenericType](c Ctx, key string, defaultValue ...V) V {
-	q := c.App().toString(c.RequestCtx().QueryArgs().Peek(key))
-	v, err := genericParseType[V](q)
+	v, err := genericParseType[V](c.queryAs(key, reflect.TypeFor[V]()))
 	if err != nil && len(defaultValue) > 0 {
 		return defaultValue[0]
 	}
@@ -1571,7 +1667,7 @@ func (r *DefaultReq) Range(size int64) (Range, error) {
 		rangeData Range
 		ranges    string
 	)
-	rangeStr := utils.TrimSpace(r.Get(HeaderRange))
+	rangeStr := utils.TrimSpace(r.c.app.toString(r.headerField(HeaderRange)))
 	maxRanges := r.c.app.config.MaxRanges
 	const maxRangePrealloc = 8
 	prealloc := min(maxRanges, maxRangePrealloc)

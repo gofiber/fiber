@@ -24,6 +24,7 @@ import (
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/errorreplay"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
+	"github.com/gofiber/fiber/v3/internal/handlerinfo"
 	"github.com/gofiber/fiber/v3/internal/headerlist"
 	"github.com/gofiber/fiber/v3/internal/headerlookup"
 	"github.com/gofiber/fiber/v3/internal/mediatype"
@@ -509,7 +510,7 @@ func New(config ...Config) fiber.Handler {
 	}
 
 	// Return new handler
-	return func(c fiber.Ctx) error {
+	return handlerinfo.Describe(func(c fiber.Ctx) error {
 		// Every field line, like the hash below: an empty first Authorization line
 		// would otherwise read as anonymous. canonical is app config, fixed for the
 		// life of the handler, so read it once.
@@ -2044,5 +2045,5 @@ func New(config ...Config) fiber.Handler {
 
 		// Finish response
 		return nil
-	}
+	}, &handlerinfo.Info{Header: cfg.CacheHeader})
 }

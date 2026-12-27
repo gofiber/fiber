@@ -19,7 +19,7 @@ var bindLocations = map[string]ParamLocation{
 
 // bindDoc is one bind a route's handlers make: the struct it fills and the source it reads.
 type bindDoc struct {
-	// model is a value of the bound struct: LearnBindings stores its zero value.
+	// model is a value of the bound struct: Learn stores its zero value.
 	model any
 	// source is fiber.BindSourceURI, BindSourceQuery, BindSourceHeader, BindSourceCookie, BindSourceBody, or
 	// BindSourceAll for Bind().All.

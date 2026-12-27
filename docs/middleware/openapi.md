@@ -25,7 +25,7 @@ func WithProduces(mediaTypes ...string) TypedOption
 func WithRequestTransform[Req any](transform func(c fiber.Ctx, req *Req) error) TypedOption
 func WithResponseTransform[Res any](transform func(c fiber.Ctx, res *Res) error) TypedOption
 func ProblemErrorHandler(c fiber.Ctx, err error) error
-func LearnBindings(app *fiber.App)
+func Learn(app *fiber.App)
 func WithErrors(statuses ...int) TypedOption
 func WithStrictBody() TypedOption
 func WithStrict() TypedOption
@@ -66,11 +66,31 @@ app.Use(openapi.New())
 ![Swagger UI page served by the OpenAPI middleware, listing the documented operations grouped by tag](./img/openapi-swagger-ui.png)
 
 Undocumented routes still get a summary from the handler name, a tag from the
-group and `application/json` responses. The helpers below refine these defaults;
-see [Behavior and defaults](#behavior-and-defaults).
+group or the path and `application/json` responses. The helpers below refine
+these defaults; see [Behavior and defaults](#behavior-and-defaults).
 
 The document is built on the first request, cached, and rebuilt without a
-restart when the route table changes.
+restart when the route table changes or when a route reaches the date on which
+its [`deprecation`](./deprecation.md) middleware deprecates it.
+
+To have routes documented from what their handlers read and answer, call
+`openapi.Learn(app)` before you register them. As requests come in, each route
+documents the structs it [binds](#documented-from-what-handlers-bind), the
+values it [reads](#documented-from-what-handlers-read) by name and the responses
+it [sends](#documented-from-what-handlers-answer):
+
+```go
+app := fiber.New()
+openapi.Learn(app)
+app.Post("/users", func(c fiber.Ctx) error {
+    var in CreateUser
+    if err := c.Bind().WithAutoHandling().Body(&in); err != nil {
+        return err
+    }
+    return c.Status(fiber.StatusCreated).JSON(User{ID: 1, Name: in.Name})
+}) // documents the CreateUser body, a 201 with User and a 400
+app.Use(openapi.New())
+```
 
 ### Document metadata
 
@@ -738,11 +758,12 @@ openapi.Typed(app, fiber.MethodPut, "/users/:id", upsertUser,
     openapi.WithStatus(fiber.StatusOK, fiber.StatusCreated))
 ```
 
-A status without a body (`1xx`, `204`, `205`, `304`) is answered without one.
-An unlisted status is still sent but not documented, and one outside 100 to 599
-makes the route answer `500`. Several `WithStatus` options add up; the first
-status of the first one is the default. `Typed` panics on a listed status
-outside 100 to 599 and on `WithStatus()` with none.
+A status without a body (`1xx`, `204`, `205`, `304`) is answered without one. An
+unlisted status is still sent, but it is only documented once
+[`openapi.Learn`](#documented-from-what-handlers-answer) has seen it. A status
+outside 100 to 599 makes the route answer `500`. Several `WithStatus` options
+add up; the first status of the first one is the default. `Typed` panics on a
+listed status outside 100 to 599 and on `WithStatus()` with none.
 
 #### Response media types
 
@@ -970,13 +991,28 @@ events of the same type, as a sent value could not name its event.
 
 `openapi.ProblemErrorHandler` answers every error with an
 [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) problem details document
-(`application/problem+json`), and `ProblemDetails` documents error responses with
-its schema. Set both, since the document cannot see which handler the app uses:
+(`application/problem+json`), and the OpenAPI document describes error responses
+with the matching schema:
 
 ```go
 app := fiber.New(fiber.Config{ErrorHandler: openapi.ProblemErrorHandler})
-app.Use(openapi.New(openapi.Config{ProblemDetails: true}))
+app.Use(openapi.New())
 ```
+
+Some middleware answers a request itself, and those responses never reach the
+error handler. The `401` of `keyauth`, `basicauth` and `contrib/jwt` and the
+`429` of `limiter` are plain text, so they are documented as text. If you set a
+handler of your own (`ErrorHandler`, `Unauthorized` or `LimitReached`), it can
+return an error for the app to answer, so they are documented as problem
+details. The `503` of `timeout` is documented as both: it is text when the
+middleware gives up on the handler, and problem details when the handler returns
+a timeout error in time.
+
+Set `ProblemDetails` if the middleware cannot see that your app writes problem
+details, for example because your own error handler calls `ProblemErrorHandler`.
+Every error response is then described with the schema. The error handler of a
+mounted app is not checked. Declare the errors on that app's routes, or in
+`Defaults`.
 
 `ProblemDetails` makes an unset `ErrorSchema` `openapi.Problem{}` (the `Problem`
 component) and an unset `ErrorProduces` `application/problem+json`, even with
@@ -1056,7 +1092,7 @@ name function gives) and no `in`. The `Problem` schema documents `errors`.
 ### Documented from what handlers bind
 
 A handler that reads its input with the binder, such as `c.Bind().Header(&h)`,
-documents that input once [`openapi.LearnBindings`](#learned-at-run-time) has
+documents that input once [`openapi.Learn`](#learned-at-run-time) has
 seen the bind. Call it during setup, on the root app:
 
 ```go
@@ -1074,7 +1110,7 @@ func CreateOrder(c fiber.Ctx) error {
 }
 
 app := fiber.New()
-openapi.LearnBindings(app)
+openapi.Learn(app)
 app.Post("/orders", CreateOrder)
 app.Use(openapi.New())
 ```
@@ -1098,7 +1134,7 @@ bind, once a request has reached the bind: the headers, cookies, query
 parameters and body fields they read, internal ones included, such as a header
 only a gateway sets, also in middleware you did not write. Tag a field
 `openapi:"-"` to keep it out of every document; it is still bound and
-validated. `LearnBindings` has no setting that leaves out one type or one
+validated. `Learn` has no setting that leaves out one type or one
 route. The only way is `openapi:"-"` on the struct's fields, which needs a
 struct whose source you can change.
 :::
@@ -1110,22 +1146,23 @@ none, as a typed route does. For a struct with a
 the sources the tag lists, which are all it binds, and nothing for a tag it
 rejects, as it then fails every request.
 
-What the route declares and what its handlers bind add up, location by
-location: a bound header does not hide a header the route declares. When both
-document a parameter of the same name and location, the route's own declaration
+What the route declares and what its handlers bind add up, location by location:
+a bound header does not hide a header the route declares. When both document a
+parameter of the same name and location, the route's own declaration
 (`Parameter`, `AddParameter`, `Params` or a typed route's request) wins, then
 the parameters of [recognized middleware](#recognized-middleware), then the
-binds, and `Defaults` last. Among the binds, a later one replaces an earlier
-one. A route keeps its binds in the order they were first learned, which can
-differ from the order of its handlers: a bind a later request reaches first
-comes after the binds learned before it, even when its handler runs first. A
-struct the route binds twice the same way is kept once, where it was first
-learned: with handlers that bind `A`, `B` and then `A` again, `B` wins a clash.
-A header's name matches in any case, as HTTP compares header names, so a bound
-`X-Tenant` and a declared `x-tenant` are one parameter, under the winner's
-spelling; the names of the other locations match as written. The request body is
-one schema: the route's own body wins, else the first body its handlers bind,
-those of the `Use` handlers in front of it first.
+binds, and `Defaults` last. A parameter that `PathItems` declares for the path
+wins over binds and over what a recognized middleware reads. Among the binds, a
+later one replaces an earlier one. A route keeps its binds in the order they
+were first learned, which can differ from the order of its handlers: a bind a
+later request reaches first comes after the binds learned before it, even when
+its handler runs first. A struct the route binds twice the same way is kept
+once, where it was first learned: with handlers that bind `A`, `B` and then `A`
+again, `B` wins a clash. A header's name matches in any case, as HTTP compares
+header names, so a bound `X-Tenant` and a declared `x-tenant` are one parameter,
+under the winner's spelling; the names of the other locations match as written.
+The request body is one schema: the route's own body wins, else the first body
+its handlers bind, those of the `Use` handlers in front of it first.
 
 The binds of a `Use` handler apply to every route its prefix covers, at a
 segment boundary: `app.Use("/api", mw)` documents the binds of `mw` on
@@ -1150,44 +1187,262 @@ The `400` of a failed bind is documented when the route answers it:
 Either way, `Body` fails a body whose media type no binder reads with
 `ErrUnprocessableEntity`, which the default error handler answers with a `422`.
 
-#### Learned at run time
+### Documented from what handlers read
 
-`openapi.LearnBindings(app)` registers an [`OnBind`](../api/hooks.md#onbind)
-hook on the app; a second call does nothing. The first time a route binds a
-struct from a source, with a media type and an auto handling setting, the bind
-is stored for the route. Binds are stored by route (method, path pattern and
-host patterns), never by the request's URL, and a route removed or registered
-again while the app runs leaves its entries in the store. A route registered
-again documents nothing it learned before until a request reaches its binds
-again. The store therefore grows with every
-route ever registered and the structs those routes bind, never with traffic.
-The served document is built again on its next request, and
-`App.RoutesRevision()` does not change. As learning starts at setup, no bind is
-lost before the document is first fetched. A mounted app's routes are learned
-under their full paths: its handlers run with the root app's context, which is
-why `LearnBindings` goes on the root app and not on the mounted one.
+When a handler reads a value by name, [`openapi.Learn`](#learned-at-run-time)
+documents it with the type the handler parses it into:
 
-A route is learned per method, as each method of a route is a route of its own.
-The binds of a `Use` handler cover the routes its prefix covers only for the
-methods it has run for: a middleware that has seen only `POST` requests
-documents its binds on the `POST` routes it covers, and on the `GET` routes once
-a `GET` request has passed through it.
+```go
+app := fiber.New()
+openapi.Learn(app)
+app.Get("/orders/:id", func(c fiber.Ctx) error {
+    id := fiber.Params[int](c, "id")
+    full := fiber.Query[bool](c, "full")
+    tenant := c.Get("X-Tenant")
+    …
+})
+app.Post("/avatar", func(c fiber.Ctx) error {
+    avatar, err := c.FormFile("avatar")
+    …
+})
+app.Use(openapi.New())
+```
 
-A bind is stored for the route the router matched last, the one `c.Route()`
-returns, which is not always the route of the handler that binds. A `Use`
-handler that binds after `c.Next()` returns stores its bind under the route
-`c.Next()` reached. An error handler that binds for a request no endpoint
-matched stores its bind under the last `Use` route the request passed, whose
-binds then cover every route under its prefix, for as long as the process runs.
-This is a known limitation: a single unmatched request through such an error
-handler, a `404` say, is enough to document its struct on all those routes.
-Register `openapi.New()` after the routes, as above, so that such binds land on
-its own route, which covers nothing, or keep binds out of the error handler.
-Only a bind on a context with no route at all is skipped: that of a request that
-matched no route, not even a `Use` route, or that failed before it was routed.
+After one request to each route, `GET /orders/{id}` has an integer `id`, an
+optional boolean query parameter `full` and an optional `X-Tenant` header, and
+`POST /avatar` has a multipart body with a file.
 
-Not learned:
+| Read | Documented as |
+|:-----|:--------------|
+| `c.Query`, `fiber.Query[V]` | an optional query parameter |
+| `c.Get`, `fiber.GetReqHeader[V]` | an optional header |
+| `c.Cookies` | an optional cookie |
+| `c.FormValue` | a form field, or an optional query parameter if the method has no body, because `FormValue` looks in the query first |
+| `c.FormFile` | a file in a `multipart/form-data` body |
+| `fiber.Params[V]` | the type of the path parameter, unless the route constrains it already, as `:id<int>` does |
 
+A value that you read as text and parse yourself is documented as a string, so
+prefer `fiber.Query[int](c, "page")` to `strconv.Atoi(c.Query("page"))`. The
+default value you pass is not published. If the route also binds a form, the
+form values and files its handlers read are added to that form. Other media
+types the bind accepts, such as JSON with `Bind().Body`, stay documented next to
+it.
+
+Reads never replace existing documentation. A parameter that the route, one of
+its binds, `Defaults`, `PathItems` or a [recognized
+middleware](#recognized-middleware) already documents stays as it is, and so
+does the header, parameter or cookie of a security scheme that the route
+requires. A declared body does not change either. A strict typed route rejects
+query parameters that its request type does not have, so they are left out.
+
+What a `Use` handler reads is documented on every route its prefix covers, like
+its [binds](#documented-from-what-handlers-bind). If it parses a path parameter,
+the type applies only to routes that have the parameter in the same position.
+With `app.Use("/users/:id", mw)`, the `id` of `/users/:id/posts` gets the type
+and the `id` of `/users/:user/posts/:id` does not.
+
+These reads are not learned:
+
+- reads after `c.Next()` has returned, and reads in the app's `ErrorHandler`;
+- reads by Fiber's own middleware, such as the logger. A handler of yours that
+  runs inside `timeout`, `skip`, `sse` or `adaptor` is learned as usual;
+- the header extractors of the [`extractors`](../guide/extractors.md) package,
+  and methods that return every value, such as `c.Queries()`;
+- form values that a `Use` handler reads, such as a method override, because
+  every route behind it would get a form;
+- headers that clients and proxies send on their own: `Accept`, `Authorization`,
+  `Baggage`, `Cache-Control`, `Connection`, `Cookie`, `Date`, `DNT`,
+  `Early-Data`, `Expect`, `Forwarded`, `From`, `Host`, `Keep-Alive`,
+  `Last-Event-ID`, `Max-Forwards`, `Origin`, `Pragma`, `Priority`, `Range`,
+  `Referer`, `Save-Data`, `TE`, `Traceparent`, `Tracestate`, `Trailer`,
+  `Transfer-Encoding`, `True-Client-IP`, `Upgrade`, `Upgrade-Insecure-Requests`,
+  `User-Agent`, `Via`, `X-Real-IP`, `X-Request-ID` and `X-Requested-With`, and
+  headers that start with `Accept-`, `Access-Control-`, `CF-`, `Content-`,
+  `If-`, `Proxy-`, `Sec-`, `X-Amzn-`, `X-B3-` or `X-Forwarded-`;
+- names that look like data, by the rules for the [key names of a
+  map](#documented-from-what-handlers-answer), and any beyond the first 64 names
+  of a route, because a handler can take a name from the request. Names with
+  brackets, such as `filter[status]` and `ids[]`, are accepted in the query and
+  in a form.
+
+:::caution The names are published
+All other names that your handlers and middleware read are published, including
+internal ones, such as a header that turns on debugging. Return `false` from
+`InferParameter` to keep a name out:
+
+```go
+openapi.Config{InferParameter: func(r *fiber.Route, in openapi.ParamLocation, name string) bool {
+    return name != "X-Debug"
+}}
+```
+
+`in` is `query`, `header`, `cookie`, or `form` for a form field.
+:::
+
+### Documented from what handlers answer
+
+[`openapi.Learn`](#learned-at-run-time) also documents each response, with the
+status and the media type it was sent with:
+
+```go
+type User struct {
+    ID   int    `json:"id"`
+    Name string `json:"name"`
+}
+
+app := fiber.New(fiber.Config{ErrorHandler: func(c fiber.Ctx, err error) error {
+    status := fiber.StatusInternalServerError
+    if e, ok := errors.AsType[*fiber.Error](err); ok {
+        status = e.Code
+    }
+    return c.Status(status).JSON(fiber.Map{"error": err.Error()})
+}})
+openapi.Learn(app)
+app.Post("/users", func(c fiber.Ctx) error {
+    if taken(c) {
+        return fiber.NewError(fiber.StatusConflict, "name taken")
+    }
+    return c.Status(fiber.StatusCreated).JSON(User{ID: 1})
+})
+app.Use(openapi.New())
+```
+
+After one request of each kind, `POST /users` has a `201` with the `User`
+component and a `409` with an object whose `error` is a string, although the
+route declares nothing.
+
+A value sent with `c.JSON`, `c.XML`, `c.CBOR` or `c.MsgPack` is described by
+what it contains:
+
+| Value sent | Documented as |
+|:-----------|:--------------|
+| a struct, a list or a map of a Go type | the same as with `Returns` |
+| `fiber.Map`, `map[string]any` | an object with the keys that were sent; keys that every value had are `required` |
+| another map with untyped data in it, such as `map[string]Account` | an object whose `additionalProperties` describe the entries; the keys are left out |
+| a struct with fields of type `any` | its component, narrowed with `allOf` to what the fields held on this route |
+| `[]any` | a list of the types its elements had |
+| several types for one status | `anyOf` |
+
+Other responses are described by their status and media type:
+
+| Response | Documented as |
+|:---------|:--------------|
+| `SendStatus`, `SendString`, `Render`, the default error handler | a string under the media type that was sent |
+| `NoContent`, a status without a body | the status without content |
+| `Redirect`, or a `201` or `202` with a `Location` | the status with the `Location` header |
+| `SendFile`, `Download`, bytes | a binary string under the media type that was sent, or `*/*` for a status with more than 8 media types |
+| JSON, XML, CBOR or MessagePack that Fiber did not encode, such as a stored document sent with `c.Send` or a body that a middleware wrapped | the media type without a schema |
+| a body without a valid media type | `*/*` |
+| server-sent events and other streams | the media type, as text or as a binary string |
+| a WebSocket upgrade | a `101` |
+
+The document shows each response as it finally went out. If a handler sets the
+status after it encodes the value, or returns an error after it, or if a
+middleware changes the body, the end result counts. `Location` is the only
+header that is learned, and not on a `200`, where it has no meaning.
+
+Errors and redirects are documented on the route the request was for, no matter
+who sent them. Suppose your own middleware refuses a request with a `401`. The
+route that was requested then documents the `401`. Other routes only do so once
+a request to them is refused as well, and a route the middleware lets through,
+such as `/login`, never does. To document a refusal on every route from startup,
+use `Defaults` or `Config.Middleware`. If a `Use` handler in front of the route
+answers successfully, for example with a file, a page or a cached copy, that is
+not the route's own answer and it is not learned.
+
+Whatever the route declares takes precedence, followed by `Defaults` and
+`Config.Middleware`. Learned responses fill in the rest:
+
+- `Response(201, "Created")` keeps its description and gets the learned body. So
+  do the errors of `Errors` and `ErrorsFrom`, unless `ErrorSchema` describes
+  them.
+- A media type that you declare, for example with `Produces`, is kept. It gets
+  the learned schema if the route has sent that media type.
+- Any other status is added. This is also how the errors of a [typed
+  route](#typed-routes) get documented.
+- A learned response takes precedence over the one a [recognized
+  middleware](#recognized-middleware) adds for the same status, although the
+  middleware still adds its headers, and over the `400` of a failed bind.
+- The default `200` (or `204` for `DELETE`) disappears once the route itself has
+  answered with a status below 400 other than `304`.
+
+:::caution Key names are published
+Learning publishes the Go types a route sends and the key names of a `fiber.Map`
+or a `map[string]any`, but never the values.
+
+Some maps use data as their keys. If a key does not look like a field name, the
+whole map is documented as an object without properties. That applies to a key
+that is empty, is longer than 64 bytes, starts with a digit, has more than 4
+digits or digits in more than one place, or contains anything other than ASCII
+letters, digits, `_`, `-`, `.` and `$`. This keeps out emails, dates, UUIDs and
+most IDs.
+
+Keys that look like ordinary words are still published. Examples are user names,
+IDs made of letters, and the keys of a map that a handler echoes from the
+client. In those cases send a struct or a `map[string]User`, whose keys are
+never published, or declare the response with `Returns`. A field tagged
+`openapi:"-"` is left out here too.
+:::
+
+There are limits to what is kept, so clients cannot make the document grow. A
+route keeps up to 64 combinations of a status and a media type, with up to 8
+media types per status for values that Fiber encoded and 8 for other bodies. A
+response keeps up to 64 keys per object, 8 types in one place, the first 32
+elements of a list, 8 levels of nesting and 512 parts (types, keys and lists) in
+total. Beyond a limit the schema gets less specific, such as an object without
+properties or any value, and stays that way for as long as the process runs.
+
+These responses are not learned:
+
+- answers to a request that no route was for, such as the `404` of an unmatched
+  path or a middleware's refusal of such a request;
+- answers of automatic `HEAD` routes;
+- the answer of a [`timeout`](./timeout.md), and anything the abandoned handler
+  sends afterwards;
+- anything a handler sends on a connection it dropped or took over, and the
+  events of a stream, which [`TypedSSE`](#typed-event-streams) describes.
+
+A `500` is learned like any other status, even when a bug causes it.
+
+### Learned at run time
+
+`openapi.Learn(app)` registers [`OnBind`](../api/hooks.md#onbind),
+[`OnRead`](../api/hooks.md#onread), [`OnEncode`](../api/hooks.md#onencode) and
+[`OnResponse`](../api/hooks.md#onresponse) hooks on the app. Calling it again
+does nothing. Learning starts at setup, so nothing is lost before the document
+is first fetched.
+
+For each route, `Learn` stores only what is new: a bind whose struct, source,
+media type and auto handling setting the route has not combined before, a name
+it has not read before, or a response that adds something to the earlier ones.
+The served document is then rebuilt on its next request, and
+`App.RoutesRevision()` does not change.
+
+Everything is stored under the route, which means its method, path pattern and
+host patterns, and never under the URL of a request. The store therefore grows
+with the routes you register and the types they bind and send, not with traffic.
+A route that you remove or register again while the app runs leaves its old
+entries in the store. After registering it again, it documents nothing until
+requests reach it.
+
+The routes of a mounted app are learned under their full paths. Their handlers
+run with the root app's context, so call `Learn` on the root app and not on the
+mounted one.
+
+With `Learn` on, do not read from the context in a goroutine while the handler
+that started it calls `c.Next()`, because that is a data race. Read the values
+first and pass them to the goroutine.
+
+Each method of a route is a route of its own, so it is learned separately. This
+also applies to the binds and reads of a `Use` handler, which cover the routes
+under its prefix only for the methods it has run for. A middleware that has only
+seen `POST` requests documents them on the `POST` routes it covers. The `GET`
+routes follow once a `GET` request has passed through it.
+
+These binds are not learned:
+
+- binds after `c.Next()` has returned, and binds in the app's `ErrorHandler`,
+  because `c.Route()` may then return the route of another handler;
 - the binds of a typed route's own handlers, those given with `WithMiddleware`
   included, as the route documents its request type already (the binds of a
   `Use` handler in front of one are learned);
@@ -1198,14 +1453,19 @@ Not learned:
 - `Custom` and `RespHeader`, which `OnBind` does not report, and the binds a
   custom binder makes with the context while `Body` runs it: the `Body` bind is
   learned instead;
-- binds on a context with no route, as above.
+- binds on a context without a route, because the request matched no route, not
+  even a `Use` route, or failed before it was routed.
 
-The document fills in only as requests arrive, can differ between instances,
-and starts empty again when the process restarts. Each bind costs a lookup of a
-few tens of nanoseconds that allocates nothing. For input that must be
-documented from startup, declare it on the route with `Params` and `Accepts`,
-or use a [typed route](#typed-routes). `openapi.Generate` leaves learned binds
-out, so what it returns does not depend on the requests the app served.
+The document only fills in as requests arrive. It can differ between instances,
+and it starts empty again when the process restarts. If something has to be
+documented from startup, declare it on the route with `Params`, `Accepts` and
+`Returns`, or use a [typed route](#typed-routes). `openapi.Generate` leaves out
+what was learned, so its result does not depend on the requests the app has
+served.
+
+Learning costs a few tens of nanoseconds per bind, 50 to 100 per read and about
+300 per response. A small `fiber.Map` takes about 600, because it is compared
+key by key. Nothing is allocated for what the route has already learned.
 
 ### Operation id, callbacks and servers
 
@@ -1277,7 +1537,7 @@ partners := openapi.New(openapi.Config{
 without starting a server: write it to a file in CI, diff it against the last
 release or feed a client generator. It prepares the app as serving does, so
 mounted apps are included, and its bytes match what `New` serves for the same
-config, apart from the binds [`LearnBindings`](#learned-at-run-time) learned,
+config, apart from what [`Learn`](#learned-at-run-time) learned,
 which it leaves out.
 
 ```go
@@ -1505,7 +1765,8 @@ Anything a route sets explicitly wins over these defaults.
 #### What is filled in for you
 
 - Responses: a route that declares none gets `200 OK`, or `204 No Content`
-  for `DELETE`. Declaring any response turns this off.
+  for `DELETE`. Declaring any response turns this off, and so does a
+  [learned](#documented-from-what-handlers-answer) one with a status below 400.
 - Summary: derived from the handler's function name: `listUsers` becomes
   `List users` and `(*Server).GetUserByID` becomes `Get user by ID`. A typed
   route uses the handler passed to `Typed`, and a closure falls back to
@@ -1514,8 +1775,11 @@ Anything a route sets explicitly wins over these defaults.
 - Tags: from the enclosing group, the last segment of its name
   (`Name("users.")` tags `users`), or else the last static segment of its
   prefix, skipping parameters and version markers (`/api/v1/users` tags
-  `users`). The innermost group wins, and a route on the app itself gets no
-  tag. `DisableGroupTags` turns this off. Tags in use are declared at the top
+  `users`). The innermost group wins. A route without a group tag, such as one
+  registered on the app itself, is tagged with the first static segment of its
+  path that is not `api` or a version, so `/users/:id` gets the tag `users`.
+  This needs another operation that shares the segment, or an entry for it in
+  `Tags`. `DisableGroupTags` turns both off. Tags in use are declared at the top
   level automatically.
 - Media types: a response without one documents `DefaultProduces`, and a
   request body the route's `Consumes`, then `DefaultConsumes`. A status without
@@ -1535,8 +1799,9 @@ Anything a route sets explicitly wins over these defaults.
   `DisableValidationResponses` leaves that one in. A `400` that a `Defaults`
   entry documents replaces that one, but not a validator's or a strict route's.
 - Error bodies: inferred error responses use `ErrorProduces` and
-  `ErrorSchema`, which should match your app's error handler
-  (`ProblemDetails` matches `ProblemErrorHandler`).
+  `ErrorSchema`, which should match your app's error handler. If that is
+  `ProblemErrorHandler`, problem details are documented automatically.
+- Title: the app's `AppName`, or `Fiber API` if it has none.
 - Not Acceptable: a typed route with several `WithProduces` media types gets
   a `406`.
 
@@ -1547,28 +1812,42 @@ on a prefix that covers its path, documents itself:
 
 | Middleware | `InferMiddleware` name | Adds to the operation |
 |:-----------|:-----------------------|:----------------------|
-| `keyauth`, `gofiber/contrib/v3/jwt` | `MiddlewareKeyAuth`, `MiddlewareJWT` | a `bearerAuth` requirement and scheme, and a `401` with `WWW-Authenticate` |
+| `keyauth` | `MiddlewareKeyAuth` | a scheme and a requirement for each source of its extractor, any one of which is enough, and a `401` with `WWW-Authenticate` |
+| `gofiber/contrib/v3/jwt` | `MiddlewareJWT` | a `bearerAuth` requirement and scheme, and a `401` with `WWW-Authenticate` |
 | `basicauth` | `MiddlewareBasicAuth` | a `basicAuth` requirement and scheme, and a `401` with `WWW-Authenticate` |
-| `csrf` | `MiddlewareCSRF` | a required `X-Csrf-Token` header and a `403`, on unsafe methods |
-| `limiter` | `MiddlewareLimiter` | the `X-RateLimit-*` headers on `2xx` responses, and a `429` with `Retry-After` (`DisableRateLimitHeaders` drops the headers, `Retry-After` included, and keeps the `429`) |
-| `requestid` | `MiddlewareRequestID` | the `X-Request-ID` response header |
+| `csrf` | `MiddlewareCSRF` | on unsafe methods, a `403` and the header, query parameter or cookie it reads its token from, which is required if it is the only source; `NewCrossOriginProtection` needs no token, so it only adds the `403` |
+| `limiter` | `MiddlewareLimiter` | the `X-RateLimit-*` headers on `2xx` responses and a `429` with `Retry-After`; if the limiter's `DisableHeaders` or the config's `DisableRateLimitHeaders` is set, only the `429` |
+| `requestid` | `MiddlewareRequestID` | the header it sets |
 | `etag` | `MiddlewareETag` | an `ETag` header on the `200`, and a `304` on `GET` and `HEAD` |
-| `cache` | `MiddlewareCache` | the `X-Cache` response header |
-| `idempotency` | `MiddlewareIdempotency` | an optional `Idempotency-Key` header, on unsafe methods |
-| `session` | `MiddlewareSession` | an optional `session_id` cookie and the `Set-Cookie` response header |
-| `responsetime` | `MiddlewareResponseTime` | the `X-Response-Time` response header |
+| `cache` | `MiddlewareCache` | the header with the cache status |
+| `idempotency` | `MiddlewareIdempotency` | on unsafe methods, the header it reads its key from and its `ReplayHeader`; with `RequireKey`, the header is required and a `400` is added |
+| `session` | `MiddlewareSession` | the cookie, header or query parameter it reads the session ID from, and the `Set-Cookie` or other header it sends the ID back in |
+| `responsetime` | `MiddlewareResponseTime` | the header it sets |
 | `cors` | `MiddlewareCORS` | the `Access-Control-Allow-Origin` response header |
 | `compress` | `MiddlewareCompress` | the `Content-Encoding` response header |
 | `timeout` | `MiddlewareTimeout` | a `503` |
 | `recover` | `MiddlewareRecover` | a `500` |
 | `earlydata` | `MiddlewareEarlyData` | a `425 Too Early`, on unsafe methods |
 | `ipfilter` | `MiddlewareIPFilter` | a `403` |
-| `healthcheck` | `MiddlewareHealthcheck` | its `200` and `503` answers, as the handler of a route |
+| `healthcheck` | `MiddlewareHealthcheck` | its `200` and `503` responses in its `ResponseFormat`, when it is the handler of a route |
+| `deprecation` | `MiddlewareDeprecation` | `deprecated` once the `Deprecation` date has passed, and those of the `Deprecation`, `Sunset` and `Link` headers that it is configured to send |
+| `paginate` | `MiddlewarePaginate` | the query parameters it reads, with their names and defaults (and their bounds, with `Strict`), a `400`, and the `Link` header if `LinkHeader` is set |
 
-- Custom names: a middleware's configuration cannot be read from its handler,
-  so if yours differs from the defaults above, repeat it in the config:
-  `KeyAuthLookup` (a key read from a header, a query parameter or a cookie
-  becomes an `apiKeyAuth` scheme), `CSRFHeader`, `RateLimitHeaders` or
+- Settings: each middleware is documented the way it was configured. Routes
+  behind differently configured instances show different settings, and a route
+  behind two instances shows what both of them do.
+- API keys: a `keyauth` that reads `extractors.FromHeader("X-API-Key")` becomes
+  an `apiKeyAuth` scheme for that header. One that accepts a bearer token or
+  that header, through an extractor chain, gives two requirements, either of
+  which is enough. If the app reads more than one API key, each scheme is named
+  after its header, parameter or cookie, such as `apiKeyAuth_X-Admin-Key`. To
+  choose the name yourself, declare a scheme for the same key in
+  `SecuritySchemes`. OpenAPI has no scheme for a key that is read from a form, a
+  path parameter or a custom extractor, so such a route only documents the
+  `401`. Give it a `Security`.
+- Other names: if a proxy in front renames a header, set the new name in the
+  config. It then applies to every route the middleware is on. The settings are
+  `KeyAuthLookup`, `CSRFHeader`, `RateLimitHeaders` or
   `DisableRateLimitHeaders`, `RequestIDHeader`, `CacheHeader`,
   `IdempotencyKeyHeader`, `SessionLookup`, `ResponseTimeHeader` and
   `HealthcheckProduces`.
@@ -1618,8 +1897,8 @@ on a prefix that covers its path, documents itself:
   }}}))
   ```
 
-  A `MiddlewareDoc` can also add `Parameters`. `Middleware` holds at most 46
-  entries (64 minus the 18 middleware recognized by default), and `New` panics
+  A `MiddlewareDoc` can also add `Parameters`. `Middleware` holds at most 44
+  entries (64 minus the 20 middleware recognized by default), and `New` panics
   on more, on an entry without a `Handler`, or on two entries whose handlers the
   same constructor built, since only one could ever be recognized.
 
@@ -1696,7 +1975,7 @@ on a prefix that covers its path, documents itself:
   - a `Tag.Parent` that names no other tag of `Tags`, or parents that lead back
     to the tag;
   - a nil key in `TypeSchemas`;
-  - more than 46 `Middleware` entries, or one without a `Handler`;
+  - more than 44 `Middleware` entries, or one without a `Handler`;
   - a `KeyAuthLookup` whose `In` is not `header`, `query` or `cookie`, or a
     `SessionLookup` whose `In` is not `cookie` or `header`, or either with an
     empty `Name`;
@@ -1710,7 +1989,7 @@ on a prefix that covers its path, documents itself:
 | Property | Type | Description | Default |
 |:---|:---|:---|:---|
 | Next | `func(fiber.Ctx) bool` | Skips the middleware when it returns `true`. | `nil` |
-| Title | `string` | Document title. | `"Fiber API"` |
+| Title | `string` | Document title. | the app's `AppName`, else `"Fiber API"` |
 | Version | `string` | API version. | `"1.0.0"` |
 | Description | `string` | API description. | `""` |
 | ServerURL | `string` | Server URL; `Servers` takes precedence. | `""` |
@@ -1738,19 +2017,20 @@ on a prefix that covers its path, documents itself:
 | DefaultConsumes | `string` | Media type of a request body that declares none. | `"application/json"` |
 | ErrorProduces | `string` | Media type of inferred error responses. | `"text/plain; charset=utf-8"`, or `"application/json"` when `ErrorSchema` is set, or `"application/problem+json"` with `ProblemDetails` |
 | ErrorSchema | `any` | Schema, or Go value, of those error responses. | `nil` |
-| ProblemDetails | `bool` | Documents error responses as RFC 9457 problem details: an unset `ErrorSchema` becomes `Problem{}` and an unset `ErrorProduces` `application/problem+json`. Pair it with `ProblemErrorHandler`. | `false` |
+| ProblemDetails | `bool` | Documents error responses as RFC 9457 problem details: an unset `ErrorSchema` becomes `Problem{}` and an unset `ErrorProduces` `application/problem+json`. Pair it with an error handler that calls `ProblemErrorHandler`. | `false`, or `true` if the app's `ErrorHandler` is `ProblemErrorHandler` |
 | DisableDefaultMediaTypes | `bool` | Keeps an empty `DefaultProduces`, `DefaultConsumes` or `ErrorProduces` empty, so a response or body without a media type has no content. Set `ErrorProduces` yourself for `ErrorSchema` to apply. | `false` |
 | DisableMiddlewareInference | `bool` | Stops documenting recognized middleware. | `false` |
 | DisableValidationResponses | `bool` | Stops documenting the `400` of a `StructValidator`; a typed route, and a route whose handlers bind with auto handling, still document the `400` of a request that does not bind. | `false` |
-| RequestIDHeader | `string` | Header the `requestid` middleware sets. | `"X-Request-ID"` |
-| CacheHeader | `string` | Header the `cache` middleware sets. | `"X-Cache"` |
-| CSRFHeader | `string` | Header the `csrf` middleware reads its token from. | `"X-Csrf-Token"` |
-| IdempotencyKeyHeader | `string` | Header the `idempotency` middleware reads its key from. | `"Idempotency-Key"` |
-| SessionLookup | `*APIKeyLookup` | Where `session` keeps its ID: `In` is `cookie` or `header`. | `nil` (a `session_id` cookie) |
-| HealthcheckProduces | `string` | Media type of the `healthcheck` answer. | `"text/plain; charset=utf-8"` |
-| ResponseTimeHeader | `string` | Header the `responsetime` middleware sets. | `"X-Response-Time"` |
-| KeyAuthLookup | `*APIKeyLookup` | Where `keyauth` reads its key: `In` is `header`, `query` or `cookie`. | `nil` (a bearer token) |
+| RequestIDHeader | `string` | Header the `requestid` middleware sets. | the middleware's own, else `"X-Request-ID"` |
+| CacheHeader | `string` | Header the `cache` middleware sets. | the middleware's own, else `"X-Cache"` |
+| CSRFHeader | `string` | Header the `csrf` middleware reads its token from. | the middleware's own, else `"X-Csrf-Token"` |
+| IdempotencyKeyHeader | `string` | Header the `idempotency` middleware reads its key from. | the middleware's own, else `"Idempotency-Key"` |
+| SessionLookup | `*APIKeyLookup` | Where `session` keeps its ID: `In` is `cookie` or `header`. | `nil` (where the middleware keeps it) |
+| HealthcheckProduces | `string` | Media type of the `healthcheck` answer. | the middleware's own, else `"text/plain; charset=utf-8"` |
+| ResponseTimeHeader | `string` | Header the `responsetime` middleware sets. | the middleware's own, else `"X-Response-Time"` |
+| KeyAuthLookup | `*APIKeyLookup` | Where `keyauth` reads its key: `In` is `header`, `query` or `cookie`. | `nil` (where the middleware reads it) |
 | InferMiddleware | `func(*fiber.Route, string) bool` | Returns `false` to leave a recognized middleware off a route. | `nil` |
+| InferParameter | `func(*fiber.Route, ParamLocation, string) bool` | Returns `false` to leave out a parameter or form field that a handler [reads](#documented-from-what-handlers-read). | `nil` |
 | Middleware | `[]MiddlewareDoc` | Describes middleware of your own. | `nil` |
 | Filter | `func(*fiber.Route) bool` | Keeps a route when it returns `true`. | `nil` |
 | Transform | `func(map[string]any) error` | Edits the finished document. | `nil` |
@@ -1764,8 +2044,8 @@ on a prefix that covers its path, documents itself:
 | SchemaName | `func(reflect.Type) string` | Names a model's component; `""` keeps the default. | `nil` |
 | DocumentGetBodies | `bool` | Documents `GET` and `HEAD` request bodies. | `false` |
 | RateLimitHeaders | `RateLimitHeaders` | Headers the `limiter` middleware sets. | `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Reset` |
-| DisableRateLimitHeaders | `bool` | Stops documenting the limiter headers; the `429` stays. | `false` |
-| DisableGroupTags | `bool` | Stops tagging routes from their group. | `false` |
+| DisableRateLimitHeaders | `bool` | Stops documenting the limiter headers; the `429` stays. | `false` (the middleware's own `DisableHeaders` decides) |
+| DisableGroupTags | `bool` | Stops tagging routes after their group or path. | `false` |
 | DisableHandlerSummaries | `bool` | Stops deriving summaries from handler names. | `false` |
 
 Fields marked 3.1+ or 3.2 are left out of older documents, as are `Server.Name`
@@ -1786,23 +2066,16 @@ middleware serves only the document, so the UI page needs its own registration.
 
 ```go
 var ConfigDefault = Config{
-    Title:                "Fiber API",
-    Version:              "1.0.0",
-    Path:                 "/openapi.json",
-    UIPath:               "/swagger",
-    OpenAPIVersion:       "3.1.0",
-    SwaggerStylesURL:     "https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui.css",
-    SwaggerBundleURL:     "https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui-bundle.js",
-    SwaggerPresetURL:     "https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui-standalone-preset.js",
-    DefaultProduces:      "application/json",
-    DefaultConsumes:      "application/json",
-    ErrorProduces:        "text/plain; charset=utf-8",
-    RequestIDHeader:      "X-Request-ID",
-    CacheHeader:          "X-Cache",
-    CSRFHeader:           "X-Csrf-Token",
-    IdempotencyKeyHeader: "Idempotency-Key",
-    ResponseTimeHeader:   "X-Response-Time",
-    HealthcheckProduces:  "text/plain; charset=utf-8",
+    Version:          "1.0.0",
+    Path:             "/openapi.json",
+    UIPath:           "/swagger",
+    OpenAPIVersion:   "3.1.0",
+    SwaggerStylesURL: "https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui.css",
+    SwaggerBundleURL: "https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui-bundle.js",
+    SwaggerPresetURL: "https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui-standalone-preset.js",
+    DefaultProduces:  "application/json",
+    DefaultConsumes:  "application/json",
+    ErrorProduces:    "text/plain; charset=utf-8",
     RateLimitHeaders: RateLimitHeaders{
         Limit:     "X-RateLimit-Limit",
         Remaining: "X-RateLimit-Remaining",
@@ -1810,6 +2083,9 @@ var ConfigDefault = Config{
     },
 }
 ```
+
+`Title` and the header names of recognized middleware are empty here, because
+the document takes them from the app and from the middleware.
 
 A field left at its zero value falls back to its default, so an empty string
 never means "disable", except that `DisableDefaultMediaTypes` keeps an empty
