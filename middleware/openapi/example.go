@@ -24,8 +24,13 @@ func (reg *schemaRegistry) dropMisfit(meta, schema, assembled map[string]any) {
 		if check.fits(example, schema, "") {
 			return check.unfinished
 		}
-		delete(schema, schemaKeyExample)
-		if len(assembled) > 0 {
+		if own, isObject := schema[schemaKeyExample].(map[string]any); isObject { // the example of a parent can have it too
+			clear(own)
+			maps.Copy(own, assembled)
+		}
+		if len(assembled) == 0 {
+			delete(schema, schemaKeyExample)
+		} else {
 			schema[schemaKeyExample] = assembled
 		}
 		return false
@@ -78,6 +83,11 @@ func (c *exampleCheck) check(value any, schema map[string]any, place string) exa
 	}
 	switch value := value.(type) {
 	case []any:
+		least, hasLeast := schema["minItems"].(int) // as tupleSchema writes them
+		most, hasMost := schema["maxItems"].(int)
+		if (hasLeast && len(value) < least) || (hasMost && len(value) > most) {
+			fit.fits = false
+		}
 		first, _ := listOf(schema["prefixItems"])
 		for i, item := range value {
 			itemSchema := schema[schemaKeyItems]
@@ -131,17 +141,20 @@ func (c *exampleCheck) check(value any, schema map[string]any, place string) exa
 	return fit
 }
 
-// component checks value against the component that ref refers to. One that is not built yet fits anything, as does one
-// that leads back to itself with the same value.
+// component checks value against the component that ref refers to. One that is not built yet fits anything. One that
+// leads back to itself with the same value, which JSON Schema leaves undefined, adds nothing there.
 func (c *exampleCheck) component(value any, ref, place string) exampleFit {
 	key := exampleKey{ref: ref, place: place}
 	return remember(c.components, key, func() exampleFit {
-		anything := exampleFit{fits: true, anyOthers: true}
-		c.components[key] = anything
-		schema, isKnown := c.reg.schemas[strings.TrimPrefix(ref, componentsSchemasRef)]
+		c.components[key] = exampleFit{fits: true}
+		name := strings.TrimPrefix(ref, componentsSchemasRef)
+		if configured := stringKeyedEntries(c.reg.configSchemas[name]); configured != nil {
+			return c.check(value, configured, place)
+		}
+		schema, isKnown := c.reg.schemas[name]
 		if schema == nil {
 			c.unfinished = c.unfinished || isKnown
-			return anything
+			return exampleFit{fits: true, anyOthers: true}
 		}
 		return c.check(value, schema, place)
 	})

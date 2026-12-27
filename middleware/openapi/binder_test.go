@@ -1713,6 +1713,7 @@ func Test_OpenAPI_StructExampleOfARecursiveStruct(t *testing.T) {
 	}
 	require.Equal(t, map[string]any{"ID": 5.0}, schemas["loopNode_msgpack"]["example"])
 	require.NotContains(t, schemas["loopInner_msgpack"], "example")
+	require.Equal(t, map[string]any{"inner": map[string]any{}}, schemas["loopOuter_msgpack"]["example"], "it has the example of the inner one")
 }
 
 // Test_OpenAPI_ExampleOfSharedComponents pins that a component is checked once: each of these has the next one twice,
@@ -1731,11 +1732,15 @@ func Test_OpenAPI_ExampleOfSharedComponents(t *testing.T) {
 func Test_OpenAPI_ExampleFitsSchema(t *testing.T) {
 	t.Parallel()
 	object := map[string]any{"type": "object", "properties": map[string]any{"on": map[string]any{"type": "boolean"}}}
-	reg := &schemaRegistry{schemas: map[string]map[string]any{"object": object}}
+	reg := &schemaRegistry{
+		schemas:       map[string]map[string]any{"object": object},
+		configSchemas: map[string]any{"configured": stringSchema},
+	}
 	nullable := map[string]any{"anyOf": []any{componentRef("object"), map[string]any{"type": "null"}}}
 	tuple := map[string]any{"type": "array", "prefixItems": []any{integerSchema, stringSchema}, "items": stringSchema}
 	scalars := map[string]any{"type": []string{"string", "integer"}}
 	withID := map[string]any{"type": "object", "properties": map[string]any{"id": integerSchema}}
+	reg.schemas["loop"] = map[string]any{"allOf": []any{componentRef("loop"), withID}}
 	parts := map[string]any{"allOf": []any{componentRef("object"), withID}}
 	extended := map[string]any{"allOf": []any{componentRef("object")}, "properties": withID["properties"]}
 	variants := map[string]any{"oneOf": []any{componentRef("object")}, "properties": withID["properties"]}
@@ -1759,6 +1764,13 @@ func Test_OpenAPI_ExampleFitsSchema(t *testing.T) {
 		{value: []any{1.0, "a"}, schema: tuple, fits: true},
 		{value: []any{"a", "a"}, schema: tuple},
 		{value: []any{1.0, "a", true}, schema: tuple},
+		{value: []any{1.0}, schema: reg.tupleSchema([]any{integerSchema}), fits: true},
+		{value: []any{}, schema: reg.tupleSchema([]any{integerSchema})},
+		{value: []any{1.0, 1.0}, schema: reg.tupleSchema([]any{integerSchema})},
+		{value: "a", schema: componentRef("configured"), fits: true},
+		{value: 1.0, schema: componentRef("configured")},
+		{value: map[string]any{"id": 1.0}, schema: componentRef("loop"), fits: true},
+		{value: map[string]any{"off": true}, schema: componentRef("loop")},
 		{value: "a", schema: scalars, fits: true},
 		{value: 1.0, schema: scalars, fits: true},
 		{value: 1.5, schema: scalars},
