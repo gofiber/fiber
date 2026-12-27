@@ -965,7 +965,9 @@ resolve to the **request**; use `c.Res().Get()`, `c.Res().GetHeaders()`, `c.Res(
 - **Cookie(), with `Partitioned`**: The `Path` of a partitioned cookie is now sent as given; it used to be replaced by
   `/`. A browser that got such a cookie before the update keeps it under `Path=/`, so a logout that expires the cookie
   with its own `Path` leaves the old one in place, and the browser goes on sending it until it expires. Where the server
-  still accepts the old value, expire it once more with `Partitioned`, `Path: "/"` and a past `Expires`. A name with the
+  still accepts the old value, expire that one too. `Cookie` keeps one cookie per name, so a second call would replace the
+  first: add it as a line of its own after the call, with the cookie's name, `SameSite` and `Domain`, as in
+  `c.Res().Add(fiber.HeaderSetCookie, "auth=; Max-Age=0; Path=/; Secure; SameSite=None; Partitioned")`. A name with the
   `__Host-` prefix still gets `Path=/`, without which a browser refuses the cookie.
 - **Cookie()**: A value with a space or a comma is now written in double quotes, as `net/http` does, because neither is
   a `cookie-octet` ([RFC 6265, Section 4.1.1](https://www.rfc-editor.org/rfc/rfc6265#section-4.1.1)).
