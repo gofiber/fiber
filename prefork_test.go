@@ -180,6 +180,27 @@ func Test_preforkServe_GracefulContext_DoneBeforeServe(t *testing.T) {
 	}
 }
 
+// A panic before the child serves must not leave the socket it bound open. TLS wraps the listener, so
+// closing it has to reach the one underneath.
+func Test_preforkServe_ClosesListenerOnPanic(t *testing.T) {
+	t.Parallel()
+	for name, tlsConfig := range map[string]*tls.Config{
+		"plain": nil,
+		"tls":   {Certificates: []tls.Certificate{rootMiscBTestCert(t)}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ln, err := net.Listen(NetworkTCP4, "127.0.0.1:0")
+			require.NoError(t, err)
+
+			cfg := listenConfigDefault(ListenConfig{ListenerAddrFunc: func(net.Addr) { panic("boom") }})
+			require.PanicsWithValue(t, "boom", func() { _ = New().preforkServe(tlsConfig, &cfg)(ln) }) //nolint:errcheck // it panics
+
+			require.ErrorIs(t, ln.Close(), net.ErrClosed)
+		})
+	}
+}
+
 // preforkApp is an app that Test_Prefork_Shutdown runs with two children, each process of it a run of this test binary.
 type preforkApp struct {
 	// run is the end of main. The GracefulContext of cfg is done once the process has to stop: in the master when the
@@ -435,6 +456,41 @@ func setupIsChild(t *testing.T) {
 
 	// Set the environment variable that fasthttp's prefork.IsChild() checks
 	t.Setenv("FASTHTTP_PREFORK_CHILD", "1")
+}
+
+// conventions:ignore parallel: installs the package-level prefork test seams
+func Test_App_Prefork_UnsupportedNetwork(t *testing.T) {
+	enableTestPreforkMaster(t)
+
+	for _, network := range []string{NetworkUnix, "udp"} {
+		t.Run(network, func(t *testing.T) {
+			app := New()
+			var hooks atomic.Int32
+			app.Hooks().OnFork(func(int) error {
+				hooks.Add(1)
+				return nil
+			})
+			app.Hooks().OnListen(func(ListenData) error {
+				hooks.Add(1)
+				return nil
+			})
+
+			err := app.Listen("fiber.sock", ListenConfig{
+				EnablePrefork:           true,
+				ListenerNetwork:         network,
+				DisableStartupMessage:   true,
+				PreforkRecoverThreshold: 1,
+			})
+			require.ErrorIs(t, err, errPreforkNetwork)
+			require.ErrorContains(t, err, network)
+			require.Zero(t, hooks.Load(), "the master spawned children or ran the OnListen hooks")
+		})
+	}
+
+	// These networks still reach the dummy children, which exit immediately.
+	for _, network := range []string{NetworkTCP, NetworkTCP4, NetworkTCP6} {
+		t.Run(network, func(t *testing.T) { rootrestRequireOverRecovery(t, New(), &ListenConfig{ListenerNetwork: network}) })
+	}
 }
 
 func enableTestPreforkMaster(t *testing.T) {

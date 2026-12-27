@@ -341,6 +341,8 @@ app.Listen("app.sock", fiber.ListenConfig{
 })
 ```
 
+  On Linux and FreeBSD 14.3 or later, the socket file is created without permissions that `UnixSocketFileMode` leaves out. On other systems the mode is set right after the file is created, so a permissive umask applies until then.
+
 - Added `TLSConfig` to `ListenConfig` so external providers can supply certificates via `GetCertificate`. Prefer `TLSConfig` when configuring TLS; when set, it is cloned and takes precedence over other TLS fields.
 
 ```go
@@ -438,6 +440,8 @@ An optional parameter that ends at a single-character constant, such as `:month?
 ### Mount prefixes
 
 The routes of a mounted app are re-parsed with the mount prefix as written. Before, they were re-parsed from its comparison key, which has the case folded and the escapes removed: an escaped literal such as `/v1\:internal` became a parameter, and a custom constraint with an upper-case name such as `/tenants/:id<tenantID>` was dropped, so the mounted routes answered paths that middleware on the same prefix did not cover. `Route.Path` of a mounted route now keeps the prefix's case and escapes, as it does for a route registered through a `Group`.
+
+A mount prefix written without its leading slash, as in `app.Use("api", sub)`, is the same mount as `"/api"`, also on a `Group` and a `Domain` router. Before, its routes were served, but `MountPath` returned `api`, and another sub-app covering the same path could answer with its own `ErrorHandler` and `Views` in place of the one mounted last.
 
 Each parameter of a mounted route keeps the constraint of the app that wrote it. Before, a sub-app's constraint, or its override of a built-in, replaced a same-named one in the mount prefix and in the routes of the apps mounted beside it, so the mounted routes answered values that middleware on the prefix rejected. An app's override of a built-in no longer reaches the routes of an app mounted into it, and a name a route's own app leaves unresolved is resolved only by the apps above it, never by a sibling: register the constraint on every app that uses it, the one that writes a mount prefix included, since a name it leaves unresolved there still takes the sub-app's constraint.
 
@@ -977,7 +981,17 @@ resolve to the **request**; use `c.Res().Get()`, `c.Res().GetHeaders()`, `c.Res(
   for `/account/logout` left the `Path=/` cookie in the browser. For a name with the `__Secure-` or `__Host-` prefix it
   also carries `Secure`, without which a browser refuses it. A cookie set with a `Path` other than `/`, which
   `ClearCookie` used to expire only from a request in that directory, is expired with `Cookie`, that `Path` and a past
-  `Expires`, as one set with a `Domain` always had to be.
+  `Expires`, as one set with a `Domain` always had to be. Each name is now expired by two `Set-Cookie` lines, the second
+  one with `Secure`, `SameSite=None` and `Partitioned`: a browser keeps partitioned cookies in a jar of their own, so
+  one set with `Partitioned: true` used to stay in it. The second line adds about 100 bytes per cookie to the response
+  header, which counts when `ClearCookie()` expires many cookies behind a proxy that limits the header size.
+- **Cookie(), with `Partitioned`**: The `Path` of a partitioned cookie is now sent as given; it used to be replaced by
+  `/`. A browser that got such a cookie before the update keeps it under `Path=/`, so a logout that expires the cookie
+  with its own `Path` leaves the old one in place, and the browser goes on sending it until it expires. Where the server
+  still accepts the old value, expire that one too. `Cookie` keeps one cookie per name, so a second call would replace the
+  first: add it as a line of its own after the call, with the cookie's name, `SameSite` and `Domain`, as in
+  `c.Res().Add(fiber.HeaderSetCookie, "auth=; Max-Age=0; Path=/; Secure; SameSite=None; Partitioned")`. A name with the
+  `__Host-` prefix still gets `Path=/`, without which a browser refuses the cookie.
 - **Cookie()**: A value with a space or a comma is now written in double quotes, as `net/http` does, because neither is
   a `cookie-octet` ([RFC 6265, Section 4.1.1](https://www.rfc-editor.org/rfc/rfc6265#section-4.1.1)).
   `c.Cookie(&fiber.Cookie{Name: "n", Value: "hello world"})` used to send `n=hello world` and sends `n="hello world"`
@@ -1464,6 +1478,7 @@ it used to carry an empty one.
 - `DelFormData` on a `Request` deletes form fields only. On a request with a JSON or raw body it used to replace that body with an empty form.
 - `Response.Header` and `Response.Headers` read the header section only; a trailer field of a chunked response is read with `RawResponse.Header.PeekTrailer`.
 - A file reader given with `AddFileWithReader` or `SetReader` is closed when the request is released unsent or the reader is replaced, as it already was when the body was built. The body is built after the client lock is released, so a reader or marshaler that waits on its source no longer holds up the client's other requests.
+- Releasing a request no longer puts its files into the file pool. A file that was added twice, used for two requests or kept by the caller used to end up in unrelated requests that way, which could send the wrong file or panic. A file is cleared with its request, so use it for one request only. See [AddFiles](./client/request.md#addfiles).
 - A multipart boundary set with `SetBoundary` that is not a token, such as `a:b` or one with a space, is written as a quoted string in the `Content-Type` header: `multipart/form-data; boundary="a:b"`. A parameter value is a token or a quoted string ([RFC 9110, Section 5.6.6](https://www.rfc-editor.org/rfc/rfc9110#section-5.6.6)), and a boundary may hold characters that are no token ([RFC 2046, Section 5.1.1](https://www.rfc-editor.org/rfc/rfc2046#section-5.1.1)); such a boundary used to be written bare, in a header that a parser such as Go's `mime.ParseMediaType` refuses. A boundary that is a token, the generated one included, is sent as before.
 
 ## 🧰 Generic functions
@@ -1838,7 +1853,8 @@ An adapted `net/http` handler, middleware or `ConvertRequest` request is built f
 Adapted `net/http` handlers behave more as they do under a `net/http` server, whether they are registered directly or wrapped with `HTTPHandler`, `HTTPHandlerFunc`, `HTTPHandlerWithContext` or `HTTPMiddleware`:
 
 - `r.PathValue` reads the params of their route, decoded once as `net/http`'s `ServeMux` decodes them, and `r.Pattern` is the route's path, except for `HTTPMiddleware`.
-- `r.Context()` carries `c.Locals` as they were when the handler started, the values of `c.Context()` and `http.LocalAddrContextKey`, and ends when the server shuts down, not with `c.Context()`. It is no longer the `*fasthttp.RequestCtx`: code that asserted that has to take it from a Fiber middleware instead. A handler that flushed no longer races with a middleware that stores locals after `c.Next()`.
+- `r.Context()` carries `c.Locals` as they were when the handler started, the values of `c.Context()` and `http.LocalAddrContextKey`. It is no longer the `*fasthttp.RequestCtx`: code that asserted that has to take it from a Fiber middleware instead. A handler that flushed no longer races with a middleware that stores locals after `c.Next()`.
+- `r.Context()` ends when the handler returns, or before that when Fiber's own server shuts down, not with `c.Context()`. In a middleware wrapped with `adaptor.HTTPMiddleware` it lasts until the Fiber handlers behind the middleware have returned. It used to end only with the server, so what a handler left waiting on it stayed until then, and could take the process down as the server shut down. Work that goes on with `r.Context()` once the handler has returned is now canceled: give it `context.WithoutCancel(r.Context())` instead, which a shutdown does not end either.
 - A `c.Context()` derived from `c` itself, such as `context.WithValue(c, key, value)`, hands none of its values on. Derive it from `c.Context()` instead.
 - A panic is recovered and logged with its stack, as `net/http`'s server does, and the error handler answers it: with `500 Internal Server Error` by default, or with the status of a `*fiber.Error` the handler panicked with. It used to take the process down unless the recover middleware caught it, and that middleware no longer sees it. `errors.Unwrap` returns what the handler panicked with (that error, or an error made of any other value), and the error has a `Stack() []byte` method. A handler that panics after it flushed still has its stream cut, and `http.ErrAbortHandler` still ends the exchange without a response. One that panics after it hijacked the connection has its panic logged and is left the connection, as under `net/http`: fasthttp's adaptor logged it through the request's `fasthttp.RequestCtx`, which the server could already have reused, and the next request read into it was then routed as `/`.
 - The request `ConvertRequest` returns gets the same path values, pattern and context values, where its context was `context.Background()`. That context never ends, as before.
@@ -2089,6 +2105,7 @@ A `GET` or `HEAD` that carries `If-Match` is answered `412 Precondition Failed`,
 ### Favicon
 
 The favicon middleware now caps cached favicon assets with a configurable `MaxBytes` limit (default `1 MiB`) and uses a limited reader to guard against oversized files when loading from disk.
+The limit covers an icon passed as `Data` too: an app whose `Data` is larger than 1 MiB has to raise `MaxBytes`, or `New` panics at startup.
 A request the server refused while reading it, such as one over `BodyLimit`, gets its error response without the icon's `Cache-Control`, so a shared cache does not store the refusal as the icon.
 
 An icon is served with its own media type instead of always `image/x-icon`: the type comes from `File`'s extension, the bytes of a raster image, or `URL`'s extension, whichever first names an image type, so `File: "./favicon.svg"` is served as `image/svg+xml`, which browsers need to render an SVG icon. An ICO icon is still served as `image/x-icon`. The new `ContentType` setting sets the type outright, for example for an SVG passed as `Data` at a URL with no image extension. See [Favicon](./middleware/favicon.md).
@@ -2804,8 +2821,9 @@ middleware ran for. A `net/http` handler is answered with `400 Bad Request` for 
 whose `%` begins no escape, such as `/100%/x`, as `net/http`'s own server answers it.
 
 An adapted handler reads the params of its route with `r.PathValue` and its path as
-`r.Pattern`, and its `r.Context()` carries `c.Locals` and the values of `c.Context()`,
-rather than being the request's `*fasthttp.RequestCtx` (see the adaptor's
+`r.Pattern`, and its `r.Context()` carries `c.Locals` and the values of `c.Context()`
+and ends when the handler returns, rather than being the request's
+`*fasthttp.RequestCtx`, which ends when the server shuts down (see the adaptor's
 [notes and limitations](./middleware/adaptor.md#notes-and-limitations)).
 
 A panic in an adapted handler no longer reaches the recover middleware, and no longer

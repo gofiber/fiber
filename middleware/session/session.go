@@ -786,6 +786,7 @@ func (s *Session) setSession(ttl time.Duration) {
 			}
 
 			s.setCookieAttributes(fcookie)
+			internalcookie.DropPartitionedExpiry(&resp.Header, ext.Key)
 			resp.Header.SetCookie(fcookie)
 			fasthttp.ReleaseCookie(fcookie)
 		default:

@@ -6,6 +6,7 @@ package fiber
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
@@ -115,6 +116,7 @@ type Route struct { // betteralign:ignore - see below
 	autoHead      bool // Automatically generated HEAD route
 	caseSensitive bool // Whether parameter matching is case-sensitive
 	unescapePath  bool // Whether request routing decodes escaped slashes
+	strictRouting bool // Whether request routing keeps trailing slashes
 
 	routeParser routeParser // Parameter parser
 
@@ -287,7 +289,8 @@ func (t *routeTree) lookup(hash int) (routes []*Route, filter *bucketFilter) {
 // case-insensitive by default, case-sensitive when CaseSensitive is true.
 // Parameter values are percent-encoded using URL path-segment rules.
 // A value the router would cut at the text following its named parameter, such as
-// "a.b" for ":name" in ":name.:ext", returns ErrRouteNotRepresentable.
+// "a.b" for ":name" in ":name.:ext", returns ErrRouteNotRepresentable, and so do values
+// of adjacent parameters the router would split elsewhere, such as "USD" in ":symbol:amount".
 // Dot-containing values that form a dot-only path segment, and slashes that
 // UnescapePath would decode outside a parameter's match, return ErrRouteNotRepresentable.
 // With UnescapePath, a '%', '?' or '#' in the route path is percent-encoded; without
@@ -344,8 +347,9 @@ func buildRouteURL(route *Route, params Map) (string, error) {
 	buf := bytebufferpool.Get()
 	defer bytebufferpool.Put(buf)
 	checkDotSegments := false
+	adjacentParams := false
 
-	for _, segment := range route.routeParser.segs {
+	for i, segment := range route.routeParser.segs {
 		if !segment.IsParam {
 			// constEscapes keeps the scan off the path of routes whose constants
 			// hold none of these bytes.
@@ -371,38 +375,9 @@ func buildRouteURL(route *Route, params Map) (string, error) {
 			continue
 		}
 
-		var (
-			val   any
-			found bool
-		)
+		adjacentParams = adjacentParams || (i > 0 && route.routeParser.segs[i-1].IsParam)
 
-		// Prefer an exact parameter name match
-		if val, found = params[segment.ParamName]; !found && !route.caseSensitive {
-			// Fall back to a case-insensitive match using a deterministic winner
-			var matchedKey string
-			foundMatch := false
-			for key := range params {
-				if utils.EqualFold(key, segment.ParamName) && (!foundMatch || key < matchedKey) {
-					matchedKey = key
-					foundMatch = true
-				}
-			}
-			if foundMatch {
-				val = params[matchedKey]
-				found = true
-			}
-		}
-
-		// For greedy parameters, fall back to generic greedy keys
-		if !found && segment.IsGreedy {
-			for _, greedyKey := range preferredGreedyParameters(segment.ParamName) {
-				if val, found = params[greedyKey]; found {
-					break
-				}
-			}
-		}
-
-		if found {
+		if val, found := route.urlParam(segment, params); found {
 			value := utils.ToString(val)
 			if !checkDotSegments {
 				if segment.IsGreedy {
@@ -435,7 +410,92 @@ func buildRouteURL(route *Route, params Map) (string, error) {
 	if checkDotSegments && route.urlHasDotSegment(buf.B) {
 		return "", ErrRouteNotRepresentable
 	}
-	return urlnorm.RootedPath(buf.String()), nil
+	location := urlnorm.RootedPath(buf.String())
+	if adjacentParams && !route.paramsRoundTrip(location, params) {
+		return "", ErrRouteNotRepresentable
+	}
+	return location, nil
+}
+
+// urlParam looks up the value params holds for segment, as described at buildRouteURL.
+func (r *Route) urlParam(segment *routeSegment, params Map) (any, bool) {
+	// Prefer an exact parameter name match
+	val, found := params[segment.ParamName]
+	if !found && !r.caseSensitive {
+		// Fall back to a case-insensitive match using a deterministic winner
+		var matchedKey string
+		for key := range params {
+			if utils.EqualFold(key, segment.ParamName) && (!found || key < matchedKey) {
+				matchedKey = key
+				found = true
+			}
+		}
+		if found {
+			val = params[matchedKey]
+		}
+	}
+
+	// For greedy parameters, fall back to generic greedy keys
+	if !found && segment.IsGreedy {
+		for _, greedyKey := range preferredGreedyParameters(segment.ParamName) {
+			if val, found = params[greedyKey]; found {
+				break
+			}
+		}
+	}
+	return val, found
+}
+
+// paramsRoundTrip reports whether the router reads the values of params back from location.
+// A parameter directly before another one takes a single byte, and an optional one may yield it.
+func (r *Route) paramsRoundTrip(location string, params Map) bool {
+	pathBytes := []byte(location)
+	if r.unescapePath {
+		pathBytes = unescapePath(pathBytes)
+	} else {
+		pathBytes = unescapeSafePath(pathBytes)
+	}
+	path := utils.UnsafeString(pathBytes)
+	detectionPath := path
+	if !r.caseSensitive {
+		detectionPath = utilsstrings.ToLower(path)
+	}
+	if !r.strictRouting {
+		detectionPath = cmp.Or(utils.TrimRight(detectionPath, slashDelimiter), "/")
+	}
+
+	var matched [maxParams]string
+	if !r.routeParser.getMatch(detectionPath, path, &matched, r.use) {
+		return false
+	}
+
+	i := 0
+	for _, segment := range r.routeParser.segs {
+		if !segment.IsParam {
+			continue
+		}
+		want := ""
+		if val, found := r.urlParam(segment, params); found {
+			want = utils.ToString(val)
+		}
+		if segment.IsGreedy && segment.IsLast && !r.strictRouting {
+			// The router drops these slashes for every wildcard, which says nothing about the split.
+			want = utils.TrimRight(want, slashDelimiter)
+		}
+		if !r.unescapePath {
+			// The router matches and returns the value as escaped in the URL.
+			if segment.IsGreedy {
+				want = string(utils.AppendPathSegmentsEscape(nil, want))
+			} else {
+				want = string(utils.AppendPathEscape(nil, want))
+			}
+		}
+		if matched[i] != want {
+			return false
+		}
+		i++
+	}
+	return true
 }
 
 // appendRouteConstEscape appends the route constant c, writing '%', '?' and '#' as
@@ -1274,6 +1334,7 @@ func (app *App) addPrefixToRoute(prefix string, route *Route, regexHandler any, 
 	route.star = false
 	route.caseSensitive = app.config.CaseSensitive
 	route.unescapePath = app.config.UnescapePath
+	route.strictRouting = app.config.StrictRouting
 	// buildTree recomputes this for every route, but this function rewrites the
 	// path and parser a filter is derived from, so refresh it here too rather
 	// than depend on a caller marking the routes refreshed.
@@ -1583,6 +1644,7 @@ func (app *App) registerChain(methods []string, pathRaw string, group *Group, ho
 			root:          isRoot,
 			caseSensitive: app.config.CaseSensitive,
 			unescapePath:  app.config.UnescapePath,
+			strictRouting: app.config.StrictRouting,
 			id:            routeID,
 			copies:        len(stacks),
 			hosts:         hosts,

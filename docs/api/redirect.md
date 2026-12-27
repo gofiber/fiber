@@ -217,7 +217,7 @@ type RedirectConfig struct {
 
 ### Flash Message
 
-Similar to [Laravel](https://laravel.com/docs/11.x/redirects#redirecting-with-flashed-session-data), we can flash a message and retrieve it in the next request.
+Similar to [Laravel](https://laravel.com/docs/responses#redirecting-with-flashed-session-data), we can flash a message and retrieve it in the next request.
 
 :::note
 

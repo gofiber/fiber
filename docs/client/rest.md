@@ -233,6 +233,8 @@ type Config struct {
 
 The REST helpers accept an optional `Config` and use only the first one passed. A `string` or `[]byte` `Body` is sent as is; any other value is encoded as JSON.
 
+The request takes over the files in `File`, see [AddFiles](./request.md#addfiles), so use a `Config` with files for one call only and build a new one for the next, a retry included. The files are cleared once the call fails or its response is closed, and sending them again returns `ErrFileNoName`.
+
 `MaxRedirects` is honored for `GET`, `HEAD` and `QUERY` requests only; other methods receive the redirect response as-is. The default is `0`, which follows no redirects. See [SetMaxRedirects](./request.md#setmaxredirects) for how redirects are followed.
 
 `RedirectSensitiveHeaders` sets [SetRedirectSensitiveHeaders](./request.md#setredirectsensitiveheaders) for the request; an empty list leaves the request's own names as they are.

@@ -732,6 +732,8 @@ func Test_Ctx_AcceptsLanguages(t *testing.T) {
 		{name: "wildcard accepts the first offer", lines: []string{"*"}, offers: []string{"en", "fr"}, want: "en"},
 		{name: "underscore is not a subtag separator", lines: []string{"en_US"}, offers: []string{"en-US"}},
 		{name: "wildcard subtag needs extended filtering", lines: []string{"en-*"}, offers: []string{"en-US"}},
+		{name: "longer range weighs a tag", lines: []string{"zh, zh-Hant;q=0.1"}, offers: []string{"zh-Hant-TW", "zh-Hans-CN"}, want: "zh-Hans-CN"},
+		{name: "longer range overrides a rejection", lines: []string{"zh-Hant, zh;q=0"}, offers: []string{"zh-Hant-TW"}, want: "zh-Hant-TW"},
 	})
 }
 
@@ -1460,6 +1462,16 @@ func Test_Ctx_Cookie_Attributes(t *testing.T) {
 			want:   "ps=v; path=/; secure; SameSite=None; Partitioned",
 		},
 		{
+			name:   "partitioned path",
+			cookie: &Cookie{Name: "pp", Value: "v", Path: "/scoped", Partitioned: true},
+			want:   "pp=v; path=/scoped; secure; SameSite=Lax; Partitioned",
+		},
+		{
+			name:   "partitioned path of a __Host- name",
+			cookie: &Cookie{Name: "__host-pp", Value: "v", Path: "/scoped", Partitioned: true},
+			want:   "__host-pp=v; path=/; secure; SameSite=Lax; Partitioned",
+		},
+		{
 			// Path intentionally empty to verify defaulting
 			name:   "default path",
 			cookie: &Cookie{Name: "p", Value: "v"},
@@ -1773,6 +1785,70 @@ func Test_Ctx_Format_NilHandler(t *testing.T) {
 			require.Error(t, err)
 			require.Contains(t, err.Error(), tc.wantMediaType)
 			require.Contains(t, err.Error(), tc.wantIndex)
+		})
+	}
+}
+
+// Test_Ctx_Format_Extension verifies that an offer given as a file extension,
+// which Accepts takes too, is sent as the media type it stands for, with the
+// charset that Type adds.
+func Test_Ctx_Format_Extension(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name            string
+		accept          string // the Accept header, none when empty
+		wantOffer       string
+		wantContentType string
+		offers          []string
+	}{
+		{
+			name: "matched", accept: "application/json", offers: []string{"html", "json"},
+			wantOffer: "json", wantContentType: "application/json; charset=utf-8",
+		},
+		{
+			name: "matched by a wildcard", accept: "text/*", offers: []string{"json", "html"},
+			wantOffer: "html", wantContentType: "text/html; charset=utf-8",
+		},
+		{
+			name: "no Accept header", offers: []string{"default", "json"},
+			wantOffer: "json", wantContentType: "application/json; charset=utf-8",
+		},
+		{
+			name: "with a dot and in upper case", accept: "application/json", offers: []string{"html", ".JSON"},
+			wantOffer: ".JSON", wantContentType: "application/json; charset=utf-8",
+		},
+		{
+			name: "of a type without a charset", accept: "image/png", offers: []string{"html", "png"},
+			wantOffer: "png", wantContentType: "image/png",
+		},
+		{
+			name: "next to a media type", accept: "text/html", offers: []string{"json", "text/html"},
+			wantOffer: "text/html", wantContentType: "text/html",
+		},
+		{
+			name: "with a parameter", accept: "application/json;version=1", offers: []string{"json", "json;version=1"},
+			wantOffer: "json;version=1", wantContentType: "application/json;version=1",
+		},
+		{
+			name: "with a space before the parameter", accept: "application/json", offers: []string{"html", "json ;version=1"},
+			wantOffer: "json ;version=1", wantContentType: "application/json;version=1",
+		},
+		{
+			name: "with a space and no Accept header", offers: []string{"json ;version=1"},
+			wantOffer: "json ;version=1", wantContentType: "application/json;version=1",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c := apptest.Ctx(t, New())
+			if tc.accept != "" {
+				c.Request().Header.Set(HeaderAccept, tc.accept)
+			}
+
+			var accepted string
+			require.NoError(t, c.Format(ctxTestAFormats(&accepted, tc.offers...)...))
+			require.Equal(t, tc.wantOffer, accepted)
+			require.Equal(t, tc.wantContentType, c.GetRespHeader(HeaderContentType))
 		})
 	}
 }
@@ -6486,7 +6562,7 @@ func Test_Ctx_ClearCookie(t *testing.T) {
 	require.Contains(t, string(c.Response().Header.Peek(HeaderSetCookie)), "test2=; expires=")
 }
 
-// Each name the request holds is expired once, and a pending cookie of that name is withdrawn.
+// Each name the request holds is expired once, by a plain and a partitioned line, and a pending cookie of that name is withdrawn.
 func Test_Ctx_ClearCookie_AllNames(t *testing.T) {
 	t.Parallel()
 	c := apptest.Ctx(t, New())
@@ -6499,25 +6575,30 @@ func Test_Ctx_ClearCookie_AllNames(t *testing.T) {
 	for _, line := range c.Response().Header.PeekAll(HeaderSetCookie) {
 		got = append(got, strings.SplitN(string(line), ";", 2)[0])
 	}
-	require.ElementsMatch(t, []string{"kept=v", "a=", "b="}, got)
+	require.ElementsMatch(t, []string{"kept=v", "a=", "a=", "b=", "b="}, got)
 }
 
 // A client replaces a cookie only with one of the same name, domain and path (RFC 6265 Section 5.3), and Cookie
-// sets Path=/ when it is given none. A name with the __Secure- or __Host- prefix is taken only with Secure.
+// sets Path=/ when it is given none. A name with the __Secure- or __Host- prefix is taken only with Secure. The second
+// line of a name expires a partitioned cookie; a cross-site iframe takes it only with SameSite=None.
 func Test_Ctx_ClearCookie_Attributes(t *testing.T) {
 	t.Parallel()
-	const expired = "=; expires=Tue, 10 Nov 2009 23:00:00 GMT; path=/"
+	const (
+		expired     = "=; expires=Tue, 10 Nov 2009 23:00:00 GMT; path=/"
+		partitioned = expired + "; secure; SameSite=None; Partitioned"
+	)
 	for _, tc := range []struct {
 		name, cookie string
 		names, want  []string
 	}{
-		{"named", "john=doe", []string{"john"}, []string{"john" + expired}},
-		{"several", "", []string{"a", "b"}, []string{"a" + expired, "b" + expired}},
-		{"all", "a=1; b=2", nil, []string{"a" + expired, "b" + expired}},
-		{"__Host- prefix", "", []string{"__Host-sid"}, []string{"__Host-sid" + expired + "; secure"}},
-		{"__Secure- prefix in another case", "", []string{"__secure-sid"}, []string{"__secure-sid" + expired + "; secure"}},
-		{"all, with a prefix", "__Host-sid=1; a=2", nil, []string{"__Host-sid" + expired + "; secure", "a" + expired}},
-		{"a prefix further in is none", "", []string{"x__Host-sid"}, []string{"x__Host-sid" + expired}},
+		{"named", "john=doe", []string{"john"}, []string{"john" + expired, "john" + partitioned}},
+		{"several", "", []string{"a", "b"}, []string{"a" + expired, "a" + partitioned, "b" + expired, "b" + partitioned}},
+		{"repeated", "", []string{"a", "a"}, []string{"a" + expired, "a" + partitioned}},
+		{"all", "a=1; b=2", nil, []string{"a" + expired, "a" + partitioned, "b" + expired, "b" + partitioned}},
+		{"__Host- prefix", "", []string{"__Host-sid"}, []string{"__Host-sid" + expired + "; secure", "__Host-sid" + partitioned}},
+		{"__Secure- prefix in another case", "", []string{"__secure-sid"}, []string{"__secure-sid" + expired + "; secure", "__secure-sid" + partitioned}},
+		{"all, with a prefix", "__Host-sid=1; a=2", nil, []string{"__Host-sid" + expired + "; secure", "__Host-sid" + partitioned, "a" + expired, "a" + partitioned}},
+		{"a prefix further in is none", "", []string{"x__Host-sid"}, []string{"x__Host-sid" + expired, "x__Host-sid" + partitioned}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -6534,6 +6615,29 @@ func Test_Ctx_ClearCookie_Attributes(t *testing.T) {
 			require.Equal(t, tc.want, got)
 		})
 	}
+}
+
+// A cookie set after ClearCookie takes the place of both expiring lines, which would otherwise delete it, also once a
+// middleware such as encryptcookie gave them a value. Another line of that name is left.
+func Test_Ctx_ClearCookie_ThenCookie(t *testing.T) {
+	t.Parallel()
+	c := apptest.Ctx(t, New())
+	c.ClearCookie("a", "b", "c")
+	c.Res().Add(HeaderSetCookie, "a=kept; path=/x")
+	c.Cookie(&Cookie{Name: "a", Value: "new", Partitioned: true})
+
+	lines := c.GetRespHeaders()[HeaderSetCookie]
+	c.Response().Header.DelAllCookies()
+	for _, line := range lines {
+		c.Res().Add(HeaderSetCookie, strings.Replace(line, "c=;", "c=encrypted;", 1))
+	}
+	c.Cookie(&Cookie{Name: "c", Value: "new", Partitioned: true})
+
+	var got []string
+	for _, cookie := range c.Res().GetCookies() {
+		got = append(got, cookie.Name+"="+cookie.Value+" "+cookie.Path)
+	}
+	require.ElementsMatch(t, []string{"a=new /", "a=kept /x", "b= /", "b= /", "c=new /"}, got)
 }
 
 // What Cookie sets, ClearCookie expires, from whatever path the request is for: a client that follows RFC 6265 files
@@ -11276,8 +11380,7 @@ func Test_Ctx_SendFile_CompressedByMiddleware(t *testing.T) {
 	})
 	app.Get("/", func(c Ctx) error { return c.SendFile("./ctx.go") })
 
-	resp := apptest.Expect(t, app, apptest.Req(MethodGet, "/", apptest.WithHeader(HeaderAcceptEncoding, "gzip")), StatusOK)
-	require.Equal(t, "gzip", resp.Header.Get(HeaderContentEncoding))
+	sendFileTestDecoded(t, app, "/", "gzip")
 }
 
 func Test_Ctx_AutoFormat_NoAcceptHeader(t *testing.T) {
