@@ -15,11 +15,14 @@ import (
 // bucketFilter lets the scan rule out a bucket's routes before loading them.
 // Only a bucket of filterMinBucket routes or more carries one.
 type bucketFilter struct {
+	// index narrows the scan to the routes a path can match; nil where it would
+	// not shorten it, see newSegIndex
+	index *segIndex
 	// heads is parallel to the bucket: each route's scanHead
 	heads []scanHead
 	// prints is parallel to the bucket: each static route's fingerprint, 0 for
 	// a route the fingerprint cannot speak for. nil below fingerprintMinBucket
-	// static routes.
+	// static routes, and with an index, which leaves few of them to reject.
 	prints []uint64
 	// maxLen is the longest static path in the bucket; a longer request
 	// matches none of them, so the scan need not hash it
@@ -41,7 +44,7 @@ func newBucketFilter(routes []*Route) *bucketFilter {
 			static++
 		}
 	}
-	if static < fingerprintMinBucket {
+	if f.index = newSegIndex(routes); f.index != nil || static < fingerprintMinBucket {
 		return f
 	}
 
@@ -210,7 +213,12 @@ func (h *scanHead) rejects(head, head2 uint64, slash uint32) bool {
 // a filtered bucket past the candidates it tests inline (inlineCandidates),
 // and skip then walks such a bucket to the next route the filter lets through.
 type routeScan struct {
+	// index is the segIndex enter last set the scan up for
+	index         *segIndex
 	detectionPath string
+	// fixed and open are the routes of index the scan has not reached yet
+	fixed []uint32
+	open  []uint32
 	// head and head2 are the path's first two words, packed by pathHeadWord
 	head  uint64
 	head2 uint64
@@ -218,6 +226,9 @@ type routeScan struct {
 	slash uint32
 	// probes shares the constant probes' slash search among candidates
 	probes probeMemo
+	// key is segmentsKey of the path for depth, 0 when depth is 0
+	key   uint64
+	depth int
 }
 
 // init sets up s, a zero routeScan, for detectionPath, whose leading bytes
@@ -246,6 +257,9 @@ func (s *routeScan) init(detectionPath string, head uint64, pathSlashes int) {
 // skip stores it there; DefaultCtx keeps it across the scans of a request. It
 // is a parameter rather than a field so that a caller's local does not escape.
 func (s *routeScan) skip(f *bucketFilter, i, first int, pathPrint *uint64) int {
+	if f.index != nil {
+		return s.skipIndexed(f, i)
+	}
 	heads := f.heads
 	// The request fingerprint: fingerprintNone when no static route in the
 	// bucket is as long as the path, else *pathPrint, hashed the first time a
@@ -287,6 +301,7 @@ func (s *routeScan) skip(f *bucketFilter, i, first int, pathPrint *uint64) int {
 // false when there is none, which is where those scans leave the context.
 // pathPrint is as for skip.
 func (s *routeScan) endpoint(tree []*Route, f *bucketFilter, path string, values *[maxParams]string, pathPrint *uint64) (int, bool) {
+	s.index = nil // a new walk, from the front of its lists
 	for i := 0; ; i++ {
 		if i = s.skip(f, i, 0, pathPrint); i >= len(tree) {
 			return len(tree) - 1, false

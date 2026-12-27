@@ -1673,8 +1673,9 @@ func (app *App) registerChain(methods []string, pathRaw string, group *Group, ho
 				app.addRoute(m, &r, merge)
 			}
 		} else {
-			// Add route to stack
-			app.addRoute(method, &route, merge)
+			// Add route to stack; as a copy, so that only what a stack keeps is allocated
+			r := route
+			app.addRoute(method, &r, merge)
 		}
 	}
 

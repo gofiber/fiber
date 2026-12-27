@@ -5786,7 +5786,7 @@ func routerTestPathHandler(c Ctx) error { return c.SendString(c.Path()) }
 func Test_RouteTree_Fingerprints_LineUp(t *testing.T) {
 	t.Parallel()
 	app := New()
-	routerTestStatics(app, "/routes/", fingerprintMinBucket*2, testEmptyHandler)
+	routerTestStatics(app, "/routes/", fingerprintMinBucket, testEmptyHandler) // too few for a segIndex
 	app.Use("/routes", func(c Ctx) error { return c.Next() })
 	app.Get("/routes/:id/edit", testEmptyHandler)
 	app.RebuildTree()
@@ -5799,7 +5799,7 @@ func Test_RouteTree_Fingerprints_LineUp(t *testing.T) {
 		require.Equal(t, staticFingerprint(route), filter.prints[i], "fingerprint %d is not this route's", i)
 		require.Equal(t, newScanHead(route), filter.heads[i], "head %d is not this route's", i)
 	}
-	require.Equal(t, len("/routes/"+strconv.Itoa(fingerprintMinBucket*2-1)), filter.maxLen,
+	require.Equal(t, len("/routes/"+strconv.Itoa(fingerprintMinBucket-1)), filter.maxLen,
 		"maxLen must be the longest static path, not the longer param route")
 }
 
@@ -5849,11 +5849,11 @@ func Test_RouteTree_Fingerprints_CountsStaticRoutes(t *testing.T) {
 func Test_Router_Fingerprint_HashedOnDemand(t *testing.T) {
 	t.Parallel()
 	app := New()
-	routerTestStatics(app, "/routes/", fingerprintMinBucket*2, testEmptyHandler)
+	routerTestStatics(app, "/routes/", fingerprintMinBucket, testEmptyHandler) // too few for a segIndex
 	app.startupProcess()
 
-	last := "/routes/" + strconv.Itoa(fingerprintMinBucket*2-1)
-	miss := "/routes/" + strconv.Itoa(fingerprintMinBucket*2)
+	last := "/routes/" + strconv.Itoa(fingerprintMinBucket-1)
+	miss := "/routes/" + strconv.Itoa(fingerprintMinBucket)
 	long := "/routes/" + strings.Repeat("a", 64)
 	for _, tc := range []struct {
 		path      string
@@ -6018,15 +6018,24 @@ func Test_Router_LargeBucket_SkipUnmatchedRoutes(t *testing.T) {
 	})
 	routerTestStatics(app, "/routes/", fingerprintMinBucket*4, routerTestPathHandler)
 	app.Get("/routes/:id/edit", func(c Ctx) error { return c.SendString("edit:" + c.Params("id")) })
+	// Enough parametric endpoints for the lookahead to go through the segIndex
+	for i := range filterMinBucket {
+		app.Get("/routes/r"+strconv.Itoa(i)+"/:id", func(c Ctx) error { return c.SendString(c.Path()) })
+	}
 
 	last := "/routes/" + strconv.Itoa(fingerprintMinBucket*4-1)
 	routerTestExpectAll(t, app, []routerReq{
 		{path: "/routes/0", body: "/routes/0"},
 		{path: last, body: last},
 		{path: "/routes/5/edit", body: "edit:5"},
+		{path: "/routes/r7/42", body: "/routes/r7/42"},
+		{path: "/routes/r7/edit", body: "edit:r7"},
 		{path: "/routes/missing", status: StatusNotFound},
+		{path: "/routes/r8/42", status: StatusNotFound},
+		{method: MethodPost, path: "/routes/r7/42", status: StatusMethodNotAllowed},
 	}...)
 	require.Positive(t, ran, "the middleware must still have run")
+	require.NotZero(t, app.skip.buckets['/'<<16|'r'<<8|'o'].indexed, "the lookahead must have used the segIndex")
 }
 
 // Test_ScanHead_SlashMask pins the slash counts newScanHead lets through for
