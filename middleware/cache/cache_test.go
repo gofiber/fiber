@@ -6396,6 +6396,8 @@ func Test_Cache_BehindTimeoutStoresTheResponse(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
 	release, stored := make(chan struct{}), make(chan struct{})
+	finish := sync.OnceFunc(func() { close(release) })
+	defer finish()
 	var calls atomic.Int32
 	inner := New(Config{StoreResponseHeaders: true})
 	app.Use(timeout.New(func(c fiber.Ctx) error {
@@ -6419,7 +6421,7 @@ func Test_Cache_BehindTimeoutStoresTheResponse(t *testing.T) {
 		return apptest.Req(fiber.MethodGet, "/", apptest.WithHeader(fiber.HeaderAcceptEncoding, "gzip"))
 	}
 	apptest.Expect(t, app, req(), fiber.StatusServiceUnavailable)
-	close(release)
+	finish()
 	apptest.Recv(t, stored, 5*time.Second)
 	hit := apptest.Expect(t, app, req(), fiber.StatusOK)
 	require.Equal(t, cacheHit, hit.Header.Get("X-Cache"))
