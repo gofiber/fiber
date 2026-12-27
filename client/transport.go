@@ -422,7 +422,9 @@ func (h *hostClientTransport) SetDisablePathNormalizing(disable bool) {
 // lbClientTransport adapts fasthttp.LBClient to the httpClientTransport
 // interface used by Fiber's client helpers.
 type lbClientTransport struct {
-	client           *fasthttp.LBClient
+	client *fasthttp.LBClient
+	// defaultTLSConfig is what UpdateTLSConfigs gave the hosts without a configuration, next to hosts that have one.
+	// TLSConfig prefers those, so a setter does not change which configuration it returns.
 	defaultTLSConfig *tls.Config
 }
 

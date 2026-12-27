@@ -1228,6 +1228,32 @@ func Test_Client_LBClient_TLSCertSetters(t *testing.T) {
 		require.Len(t, hostA.TLSConfig.Certificates, 1)
 	})
 
+	t.Run("TLSConfig stays on the first host when a later one gets its own config", func(t *testing.T) {
+		t.Parallel()
+		hostA := &fasthttp.HostClient{Addr: "a.example:443"}
+		hostB := &fasthttp.HostClient{Addr: "b.example:443"}
+		cc := NewWithLBClient(&fasthttp.LBClient{Clients: []fasthttp.BalancingClient{hostA, hostB}})
+
+		cc.SetRootCertificateFromString(pemStr)
+		hostB.TLSConfig = cc.TLSConfig().Clone()
+
+		require.Same(t, hostA.TLSConfig, cc.TLSConfig())
+	})
+
+	t.Run("a removed config does not come back", func(t *testing.T) {
+		t.Parallel()
+		hostA := &fasthttp.HostClient{Addr: "a.example:443"}
+		hostB := &fasthttp.HostClient{Addr: "b.example:443"}
+		cc := NewWithLBClient(&fasthttp.LBClient{Clients: []fasthttp.BalancingClient{hostA, hostB}})
+
+		cc.SetCertificates(serverTLSConf.Certificates...)
+		hostA.TLSConfig, hostB.TLSConfig = nil, nil
+		cc.SetRootCertificateFromString(pemStr)
+
+		require.Empty(t, hostA.TLSConfig.Certificates)
+		require.Same(t, hostA.TLSConfig, hostB.TLSConfig)
+	})
+
 	t.Run("SetCertificates detaches shared Certificates backing array", func(t *testing.T) {
 		t.Parallel()
 		certX := tls.Certificate{Certificate: [][]byte{{1}}}

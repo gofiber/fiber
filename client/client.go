@@ -341,23 +341,26 @@ func (c *Client) SetTLSConfig(config *tls.Config) *Client {
 	return c
 }
 
+// updateTLSConfigs calls fn once for every TLS configuration of the client, and fn must not use the client, whose lock
+// is held. Hosts behind a load balancer that all lack a configuration share a new one first, as TLSConfig shares it.
 func (c *Client) updateTLSConfigs(fn func(*tls.Config)) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if updater, ok := c.transport.(tlsConfigUpdater); ok {
-		updater.UpdateTLSConfigs(fn)
-		return
-	}
 	cfg := c.currentTLSConfig()
 	if cfg == nil {
 		cfg = &tls.Config{MinVersion: tls.VersionTLS12}
 		c.applyTLSConfig(cfg)
 	}
+	if updater, ok := c.transport.(tlsConfigUpdater); ok {
+		updater.UpdateTLSConfigs(fn)
+		return
+	}
 	fn(cfg)
 }
 
 func (c *Client) appendRootCertificates(pem []byte) {
+	// Checked before any configuration changes, so an invalid PEM leaves all of them as they were.
 	if !x509.NewCertPool().AppendCertsFromPEM(pem) {
 		c.panicf("client: %v", ErrFailedToAppendCert)
 	}
@@ -365,9 +368,7 @@ func (c *Client) appendRootCertificates(pem []byte) {
 		if config.RootCAs == nil {
 			config.RootCAs = x509.NewCertPool()
 		}
-		if !config.RootCAs.AppendCertsFromPEM(pem) {
-			c.panicf("client: %v", ErrFailedToAppendCert)
-		}
+		config.RootCAs.AppendCertsFromPEM(pem)
 	})
 }
 
