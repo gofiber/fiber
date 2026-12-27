@@ -557,7 +557,7 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 				name := tagInfo.name
 
 				isEmbeddedStruct := embedded && name == "" &&
-					(embeddedType != timeType || reg.tagKey() == tagMsgPack || reg.tagKey() == tagXML)
+					(embeddedType != timeType || asArray || tagKey == tagMsgPack || tagKey == tagXML)
 
 				// encoding/json still promotes fields of an embedded unexported struct.
 				if !field.IsExported() && !isEmbeddedStruct {

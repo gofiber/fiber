@@ -1363,6 +1363,29 @@ func Test_OpenAPI_CBORArrayOfADiamond(t *testing.T) {
 	require.Equal(t, "{}", string(body))
 }
 
+type CBORBinary struct{}
+
+func (CBORBinary) MarshalBinary() ([]byte, error) { return nil, nil }
+
+// cborTimeEmbed has two MarshalBinary methods at one depth, so none of its own, and cbor finds no field in a time.Time.
+type cborTimeEmbed struct {
+	_ struct{} `cbor:",toarray"` //nolint:revive // the encoder reads this tag
+	time.Time
+	CBORBinary
+	Number int `cbor:"number"`
+}
+
+func Test_OpenAPI_CBORArrayOfAnEmbeddedTime(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	Doc(app.Post("/x", listUsers)).Accepts(cborTimeEmbed{}, fiber.MIMEApplicationCBOR)
+	_, schema := formEntry(t, modelSpec(t, app), "/x", fiber.MIMEApplicationCBOR)
+	require.Equal(t, []any{map[string]any{"type": "integer", "title": "number"}}, schema["prefixItems"])
+	body, err := cbor.Marshal(cborTimeEmbed{Number: 7})
+	require.NoError(t, err)
+	require.Equal(t, "\x81\x07", string(body))
+}
+
 type typedCBORDiamond struct {
 	CBORTwiceA
 	CBORTwiceB //nolint:govet // the test needs the same field twice
