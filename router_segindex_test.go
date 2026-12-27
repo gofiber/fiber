@@ -86,20 +86,23 @@ func Test_SegIndex_OnlyWhereItHelps(t *testing.T) {
 		{name: "distinct past a parameter", before: "/api/:id/res", n: segIndexMinBucket},
 		{name: "distinct past the depth limit", before: "/api/1/2/3/4/5/6/7/8/res", n: segIndexMinBucket},
 	} {
-		app := New()
-		for i := range tc.n {
-			app.Get(tc.before+strconv.Itoa(i)+tc.after, testEmptyHandler)
-		}
-		app.RebuildTree()
-		_, filter := routerTestBucket(app, MethodGet, tc.before)
-		require.NotNil(t, filter, tc.name)
-		if tc.depth == 0 {
-			require.Nil(t, filter.index, tc.name)
-			continue
-		}
-		require.NotNil(t, filter.index, tc.name)
-		require.Equal(t, tc.depth, filter.index.depth, tc.name)
-		require.Len(t, filter.index.fixed, tc.n, tc.name)
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := New()
+			for i := range tc.n {
+				app.Get(tc.before+strconv.Itoa(i)+tc.after, testEmptyHandler)
+			}
+			app.RebuildTree()
+			_, filter := routerTestBucket(app, MethodGet, tc.before)
+			require.NotNil(t, filter)
+			if tc.depth == 0 {
+				require.Nil(t, filter.index)
+				return
+			}
+			require.NotNil(t, filter.index)
+			require.Equal(t, tc.depth, filter.index.depth)
+			require.Len(t, filter.index.fixed, tc.n)
+		})
 	}
 }
 
