@@ -347,6 +347,55 @@ func Test_CSRF_StorageErrors(t *testing.T) {
 	}
 }
 
+// Test_CSRF_SessionStorageErrors: without a session middleware, a failing session storage reaches the ErrorHandler
+// too, instead of a request that passes without a stored token or, for an unsafe one, a lost cookie.
+func Test_CSRF_SessionStorageErrors(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name      string
+		failing   string // the storage operation that fails, one of the storagetest.Op constants
+		method    string
+		want      string
+		visited   bool // the request carries the cookies and the token of an earlier one
+		singleUse bool
+	}{
+		{name: "store a new token", failing: storagetest.OpSet, method: fiber.MethodGet, want: "csrf: failed to store token in storage"},
+		{name: "fetch on a safe method", failing: storagetest.OpGet, method: fiber.MethodGet, visited: true, want: "csrf: failed to fetch token from storage"},
+		{name: "fetch on an unsafe method", failing: storagetest.OpGet, method: fiber.MethodPost, visited: true, want: "csrf: failed to fetch token from storage"},
+		{name: "delete a single-use token", failing: storagetest.OpSet, method: fiber.MethodPost, visited: true, singleUse: true, want: "csrf: failed to delete token from storage"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			errBoom := errors.New("boom")
+			var captured error
+			storage := storagetest.New()
+			app := fiber.New()
+			app.Use(New(Config{
+				Session:        session.NewStore(session.Config{Storage: storage}),
+				SingleUseToken: tc.singleUse,
+				ErrorHandler: func(_ fiber.Ctx, err error) error {
+					captured = err
+					return fiber.ErrTeapot
+				},
+			}))
+			app.All("/", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
+
+			req := apptest.Req(tc.method, "/")
+			if tc.visited {
+				resp := apptest.Expect(t, app, "/", fiber.StatusOK)
+				req.Header.Set(fiber.HeaderCookie, cookieHeaderOf(resp))
+				req.Header.Set(HeaderName, responseCookie(t, resp, ConfigDefault.CookieName).Value)
+			}
+			storage.SetErr(tc.failing, "*", errBoom)
+
+			resp := apptest.Expect(t, app, req, fiber.StatusTeapot)
+			require.ErrorIs(t, captured, errBoom)
+			require.ErrorContains(t, captured, tc.want)
+			require.NotContains(t, strings.Join(resp.Header.Values(fiber.HeaderSetCookie), "\n"), ConfigDefault.CookieName)
+		})
+	}
+}
+
 func Test_CSRF(t *testing.T) {
 	t.Parallel()
 	h := csrfTestHandler(fiber.New(), &Config{})
@@ -1168,10 +1217,12 @@ func Test_deleteTokenFromStorage(t *testing.T) {
 	sm := newSessionManager(store)
 	stm := newStorageManager(nil, true)
 
-	sm.setRaw(ctx, token, dummy, time.Minute)
+	_, err := sm.setRaw(ctx, token, dummy, time.Minute)
+	require.NoError(t, err)
 	cfg := Config{Session: store}
 	require.NoError(t, deleteTokenFromStorage(ctx, token, &cfg, sm, stm))
-	raw := sm.getRaw(ctx, token, dummy)
+	raw, err := sm.getRaw(ctx, token, dummy)
+	require.NoError(t, err)
 	require.Nil(t, raw)
 
 	sm2 := newSessionManager(nil)
@@ -1180,7 +1231,7 @@ func Test_deleteTokenFromStorage(t *testing.T) {
 	require.NoError(t, stm2.setRaw(context.Background(), token, dummy, time.Minute))
 	cfg = Config{}
 	require.NoError(t, deleteTokenFromStorage(ctx, token, &cfg, sm2, stm2))
-	raw, err := stm2.getRaw(context.Background(), token)
+	raw, err = stm2.getRaw(context.Background(), token)
 	require.NoError(t, err)
 	require.Nil(t, raw)
 }
@@ -1740,49 +1791,30 @@ func newSessionCtx(t *testing.T, sessionID string) fiber.Ctx {
 	return apptest.CtxFor(t, fiber.New(), reqCtx)
 }
 
-// Test_SessionManager_StoreError covers the error branch of each operation when
-// loading the session from the store fails.
-func Test_SessionManager_StoreError(t *testing.T) {
+// Test_SessionManager_StorageErrors covers what each operation returns when loading or saving the session fails.
+func Test_SessionManager_StorageErrors(t *testing.T) {
 	t.Parallel()
-	t.Run("GetRaw", func(t *testing.T) {
-		t.Parallel()
-		m, c := newFlakySessionManager(storagetest.OpGet), newSessionCtx(t, "abc")
-		require.Nil(t, m.getRaw(c, "key", dummyValue))
-	})
-
-	t.Run("SetRaw", func(t *testing.T) {
-		t.Parallel()
-		m, c := newFlakySessionManager(storagetest.OpGet), newSessionCtx(t, "abc")
-		require.NotPanics(t, func() { m.setRaw(c, "key", dummyValue, time.Minute) })
-	})
-
-	t.Run("DelRaw", func(t *testing.T) {
-		t.Parallel()
-		m, c := newFlakySessionManager(storagetest.OpGet), newSessionCtx(t, "abc")
-		require.NotPanics(t, func() { m.delRaw(c) })
-	})
-}
-
-// Test_SessionManager_SaveError covers the save-failure warning branch of setRaw
-// and delRaw, where the store loads successfully but persisting it fails. It and
-// its subtests run serially because they replace the output of the package-global
-// logger.
-// conventions:ignore parallel: redirects the output of the package-global logger
-func Test_SessionManager_SaveError(t *testing.T) {
+	get := func(m *sessionManager, c fiber.Ctx) error { _, err := m.getRaw(c, "key", dummyValue); return err }
+	set := func(m *sessionManager, c fiber.Ctx) error {
+		_, err := m.setRaw(c, "key", dummyValue, time.Minute)
+		return err
+	}
+	del := func(m *sessionManager, c fiber.Ctx) error { return m.delRaw(c) }
 	for _, tc := range []struct {
-		op   func(m *sessionManager, c fiber.Ctx)
-		name string
+		op      func(m *sessionManager, c fiber.Ctx) error
+		name    string
+		failing string
+		want    string
 	}{
-		{name: "SetRaw", op: func(m *sessionManager, c fiber.Ctx) { m.setRaw(c, "key", dummyValue, time.Minute) }},
-		{name: "DelRaw", op: func(m *sessionManager, c fiber.Ctx) { m.delRaw(c) }},
+		{name: "GetRaw load", op: get, failing: storagetest.OpGet, want: "csrf: failed to load session"},
+		{name: "SetRaw load", op: set, failing: storagetest.OpGet, want: "csrf: failed to load session"},
+		{name: "SetRaw save", op: set, failing: storagetest.OpSet, want: "csrf: failed to save session"},
+		{name: "DelRaw load", op: del, failing: storagetest.OpGet, want: "csrf: failed to load session"},
+		{name: "DelRaw save", op: del, failing: storagetest.OpSet, want: "csrf: failed to save session"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var buf bytes.Buffer
-			fiberlog.SetOutput(&buf)
-			t.Cleanup(func() { fiberlog.SetOutput(os.Stderr) })
-
-			tc.op(newFlakySessionManager(storagetest.OpSet), newSessionCtx(t, ""))
-			require.Contains(t, buf.String(), "failed to save session")
+			t.Parallel()
+			require.ErrorContains(t, tc.op(newFlakySessionManager(tc.failing), newSessionCtx(t, "abc")), tc.want)
 		})
 	}
 }
