@@ -177,15 +177,15 @@ To stop a prefork app, shut down its master, with a `GracefulContext` or one of 
 1. The `OnPreShutdown` hooks of the master run. From now on, the master replaces no child that exits.
 2. The master tells its children to shut down. Each child then does so as if its own `GracefulContext` were canceled, even if it has none: it runs its hooks, waits for its `ShutdownDelay` and lets its running requests finish. A child that is still starting up shuts down once it calls `Listen`.
 3. `Listen` returns in the child, and the child exits once its `main` function has ended.
-4. When all children are gone, the `OnPostShutdown` hooks of the master run, and `Listen` returns `nil` in the master.
+4. When all children are gone, or the time limit is reached, the `OnPostShutdown` hooks of the master run. `Listen` returns `nil` in the master once no child is left.
 
-The hooks run once in a child, even if it gets the signal itself as well.
+A child that gets the signal itself may begin to shut down before its master tells it to, even while the hooks of the master still run. Its own hooks run only once in any case.
 
 The shutdown of the master has the same time limit as any other: `ShutdownTimeout` if a `GracefulContext` started it, or else what you pass to the `Shutdown*` method. The limit applies to the children. A timeout starts when the master tells them to shut down and does not include their `ShutdownDelay`. A context includes it. Once the limit is reached, the children wait neither for the rest of the delay nor for their requests any longer, and the `Shutdown*` call returns an error. Wait for `Listen` to return as well before the master exits, because its children exit with it. The master kills the ones that have still not exited after `PreforkShutdownGracePeriod`, 5 seconds by default. `Shutdown` has no limit, so it waits until all children have exited on their own.
 
-`main` itself may wait for the signal, for example to call `Shutdown` then. A child that has not got the signal would wait forever. So if the app does not react within a second after the child has shut down for its master, the child sends itself `SIGTERM`. If the app does not react to that either, for example because it handles only `os.Interrupt`, the child exits after `PreforkShutdownGracePeriod`. That is always the case on Windows, which has no `SIGTERM`.
+`main` itself may wait for the signal, for example to call `Shutdown` then. A child that has not got the signal would wait forever. So the child sends itself `SIGTERM` if the app has neither called a `Shutdown*` method nor canceled its `GracefulContext` one second after the child has shut down for its master. If the app does neither on `SIGTERM`, for example because it handles only `os.Interrupt`, the child exits after `PreforkShutdownGracePeriod`, even if `main` is still cleaning up. That is always the case on Windows, which has no `SIGTERM`.
 
-A shutdown in a child, for example in a request handler, stops only that child. The master replaces it, as it replaces a child that has crashed.
+A shutdown in a child, for example in a request handler, stops only that child. The master replaces it like a child that has crashed, and both count toward `PreforkRecoverThreshold`.
 
 A `Shutdown*` method called in the master while no `Listen` is running there is kept for the next `Listen`, whose master returns at once, without spawning children; see [Server Shutdown](#server-shutdown).
 
@@ -529,7 +529,7 @@ How long the delay has to be depends on what is in front of the app:
 - A load balancer with its own health check takes an instance out after a number of failed checks. The delay has to be longer than the check interval times that number. If the check runs every 5 seconds and has to fail twice, that means more than 10 seconds.
 - Kubernetes takes a pod out of its Service when it deletes the pod, whatever the readiness probe says, and sends the `SIGTERM` at the same time. The delay covers the time until every node and ingress controller has caught up, usually a few seconds. A `preStop` hook that sleeps gives the same time, but the app gets the signal only after the hook, so it cannot send `Connection: close` in the meantime.
 
-A process that takes too long to stop is killed: by default after 30 seconds on Kubernetes (`terminationGracePeriodSeconds`) and after 10 seconds with `docker stop`. The sum of `ShutdownDelay` and `ShutdownTimeout`, plus the time your shutdown hooks take, has to fit in that time, and so does a `preStop` hook on Kubernetes. With [prefork](#prefork), the `OnPreShutdown` hooks run in the master first and then in the children, and children that do not exit in time can take `PreforkShutdownGracePeriod` longer.
+A process that takes too long to stop is killed: by default after 30 seconds on Kubernetes (`terminationGracePeriodSeconds`) and after 10 seconds with `docker stop`. The sum of `ShutdownDelay` and `ShutdownTimeout`, plus the time your shutdown hooks take, has to fit in that time, and so does a `preStop` hook on Kubernetes. With [prefork](#prefork), the `OnPreShutdown` hooks run in the master first and then in the children that have not got the signal themselves, and children that do not exit in time can take `PreforkShutdownGracePeriod` longer.
 
 Do not replace the delay with a `time.Sleep` in an `OnPreShutdown` hook. The time the hooks take counts toward `ShutdownTimeout`. Requests that are still running after the sleep then have less time to finish, or none.
 

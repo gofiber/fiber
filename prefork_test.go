@@ -451,6 +451,37 @@ func Test_Prefork_Shutdown(t *testing.T) {
 	}
 }
 
+// The hooks of a child run once. Every shutdown waits for them, except one that a hook calls for.
+// conventions:ignore parallel: calls t.Setenv
+func Test_Prefork_Child_ShutdownHooks(t *testing.T) {
+	setupIsChild(t)
+	app, calls, others := New(), 0, make(chan error, 2)
+	hook := func() error {
+		calls++
+		go func() { others <- app.Shutdown() }()
+		time.Sleep(20 * time.Millisecond)
+		require.Empty(t, others, "a shutdown returned before the hooks were done")
+		return app.Shutdown()
+	}
+	app.Hooks().OnPreShutdown(hook)
+	app.Hooks().OnPostShutdown(func(error) error { return hook() })
+	apptest.Bounded(t, listenWait, "the shutdown", func() { require.NoError(t, app.Shutdown()) })
+	require.NoError(t, apptest.Recv(t, others, listenWait))
+	require.NoError(t, apptest.Recv(t, others, listenWait))
+	require.Equal(t, 2, calls)
+}
+
+// A shutdown of a child reports the time limit of the master like its own, even if it has both.
+func Test_limitContext(t *testing.T) {
+	t.Parallel()
+	master, giveUp := context.WithCancel(t.Context())
+	ctx, cancel := context.WithTimeout(limitContext{master}, time.Hour)
+	defer cancel()
+	giveUp()
+	apptest.Recv(t, ctx.Done(), listenWait)
+	require.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)
+}
+
 func setupIsChild(t *testing.T) {
 	t.Helper()
 

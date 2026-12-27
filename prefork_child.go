@@ -1,10 +1,12 @@
 package fiber
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"sync"
 	"syscall"
 	"time"
@@ -50,6 +52,11 @@ func (c limitContext) Err() error {
 	return context.DeadlineExceeded
 }
 
+// Value hides the context inside, because a context derived from this one would take its error from there.
+func (limitContext) Value(any) any {
+	return nil
+}
+
 // childConfig returns cfg with a GracefulContext that is also done once the master tells this child to stop.
 func childConfig(cfg *ListenConfig) *ListenConfig {
 	stop, _ := preforkPipe()
@@ -78,12 +85,18 @@ type shutdownHooks struct {
 
 // shutdownHooksLocked returns the hooks for a shutdown that begins now. The caller holds app.mutex.
 func (app *App) shutdownHooksLocked() *shutdownHooks {
-	if app.childHooks != nil {
-		return app.childHooks
-	}
 	hooks := &shutdownHooks{}
-	if IsChild() {
+	switch {
+	case !IsChild():
+	case app.childHooks == nil:
 		app.childHooks = hooks
+	case bytes.Contains(debug.Stack(), []byte("gofiber/fiber/v3.(*Hooks).execute")):
+		// A hook calls for this shutdown and waits for it. So this one must not wait for the hooks, and leaves them to the
+		// shutdown that runs them.
+		hooks.pre.Do(func() {})
+		hooks.post.Do(func() {})
+	default:
+		hooks = app.childHooks
 	}
 	return hooks
 }
