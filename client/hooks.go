@@ -689,9 +689,8 @@ func writeMultipartBody(mw *multipart.Writer, req *Request) error {
 
 func addFormFile(mw *multipart.Writer, f *File, fileBuf *[]byte) error {
 	// Keep the original path for FileByPath and derive the name anew after SetPath.
-	path, name := f.path, f.name
+	path, name := filepath.Clean(f.path), f.name
 	if name == "" {
-		path = filepath.Clean(path)
 		name = filepath.Base(path)
 	}
 

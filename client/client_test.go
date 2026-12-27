@@ -2412,9 +2412,10 @@ func Test_Request_Resend_Files(t *testing.T) {
 		t.Parallel()
 		dir := t.TempDir()
 		first := dir + "/./a.txt"
-		second := filepath.Join(dir, "b.txt")
+		// Keep the missing directory in the input so a resend must still clean the path.
+		second := dir + "/missing/../b.txt"
 		require.NoError(t, os.WriteFile(first, []byte("first"), 0o600))
-		require.NoError(t, os.WriteFile(second, []byte("second"), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "b.txt"), []byte("second"), 0o600))
 
 		req := clientTestBRequest(t).SetClient(client).AddFile(first)
 		file := req.Files()[0]
@@ -2433,6 +2434,9 @@ func Test_Request_Resend_Files(t *testing.T) {
 		require.Same(t, file, req.File("b.txt"))
 
 		file.SetName("upload.txt")
+		send("upload.txt:second")
+		require.Same(t, file, req.FileByPath(second))
+
 		file.SetPath(first)
 		send("upload.txt:first")
 	})
