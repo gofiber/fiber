@@ -43,6 +43,7 @@ func Test_Middleware_Favicon_Panics(t *testing.T) {
 		{name: "file not found", config: Config{File: "non-exist.ico"}},
 		{name: "file larger than MaxBytes", config: Config{File: filepath.Join(dir, "favicon.ico"), MaxBytes: 10}},
 		{name: "file in the FileSystem larger than MaxBytes", config: Config{File: "favicon.ico", FileSystem: os.DirFS(dir), MaxBytes: 10}},
+		{name: "data larger than MaxBytes", config: Config{Data: bytes.Repeat([]byte("a"), 11), MaxBytes: 10}},
 		// mime.ParseMediaType accepts a lone token, which is no media type; New checks it without an icon too.
 		{name: "content type without a subtype", config: Config{ContentType: "svg"}},
 		{

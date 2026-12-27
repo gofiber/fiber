@@ -773,6 +773,29 @@ func Test_OpenAPI_TypesDescribeThemselves(t *testing.T) {
 	require.NotPanics(t, func() { New(Config{TypeSchemas: map[reflect.Type]any{reflect.TypeFor[duration](): cat{}}}) })
 }
 
+func Test_OpenAPI_TypeSchemasAcceptReflectTypes(t *testing.T) {
+	t.Parallel()
+	specOf := func(schemaOf func(cat, dog any) any, cat, dog any) map[string]any {
+		cfg := Config{TypeSchemas: map[reflect.Type]any{reflect.TypeFor[duration](): schemaOf(cat, dog)}}
+		return rfSpec(t, func(app *fiber.App) { Doc(app.Get("/invoices", listUsers)).Returns(fiber.StatusOK, invoice{}) }, cfg)
+	}
+	for name, schemaOf := range map[string]func(cat, dog any) any{
+		"the schema itself": func(cat, _ any) any { return cat },
+		"items":             func(cat, _ any) any { return map[string]any{"type": "array", "items": cat} },
+		"properties":        func(cat, _ any) any { return map[string]any{"properties": map[string]any{"pet": cat}} },
+		"oneOf and discriminator mapping": func(cat, dog any) any {
+			return WithDiscriminator(OneOf(cat, dog), "kind", map[string]any{"cat": cat, "dog": dog})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			want := specOf(schemaOf, cat{}, dog{})
+			require.Contains(t, modelSchemas(t, want), "cat")
+			require.Equal(t, want, specOf(schemaOf, reflect.TypeFor[cat](), reflect.TypeFor[dog]()))
+		})
+	}
+}
+
 func Test_OpenAPI_SchemaOfUsesTheProvider(t *testing.T) {
 	t.Parallel()
 	require.Equal(t, "string", SchemaOf(decimal{})["type"])

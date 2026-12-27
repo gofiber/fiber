@@ -7,11 +7,13 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"math"
 	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -269,6 +271,33 @@ func Benchmark_Etag(b *testing.B) {
 
 	require.Equal(b, 200, fctx.Response.Header.StatusCode())
 	require.Equal(b, `"13-1831710635"`, string(fctx.Response.Header.Peek(fiber.HeaderETag)))
+}
+
+func Benchmark_Etag_Generate(b *testing.B) {
+	for _, tc := range []struct {
+		name string
+		want string
+		cfg  Config
+	}{
+		{name: "strong", want: `"13-1831710635"`},
+		{name: "weak", cfg: Config{Weak: true}, want: `W/"13-1831710635"`},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			h := etagTestApp(etagTestHello, tc.cfg).Handler()
+			fctx := &fasthttp.RequestCtx{}
+			fctx.Request.Header.SetMethod(fiber.MethodGet)
+			fctx.Request.SetRequestURI("/")
+			h(fctx)
+			require.Equal(b, fiber.StatusOK, fctx.Response.Header.StatusCode())
+			require.Equal(b, tc.want, string(fctx.Response.Header.Peek(fiber.HeaderETag)))
+
+			b.ReportAllocs()
+			for b.Loop() {
+				fctx.Response.Reset()
+				h(fctx)
+			}
+		})
+	}
 }
 
 func Test_ETag_WeakComparison(t *testing.T) {
@@ -750,6 +779,122 @@ func Test_Generate_MatchesCRC(t *testing.T) {
 	}
 }
 
+func Test_Generate_WeakAndOwnership(t *testing.T) {
+	t.Parallel()
+	maxUintLen := len(appendUint(nil, math.MaxUint32))
+	require.Equal(t, maxTagLen, len(`W/"`)+maxUintLen+len("-")+maxUintLen+len(`"`))
+
+	for _, tc := range []struct {
+		name string
+		want string
+		body []byte
+	}{
+		{name: "nil body", want: `"0-0"`},
+		{name: "empty body", body: []byte{}, want: `"0-0"`},
+		{name: "single byte", body: []byte("a"), want: `"1-613195939"`},
+		{name: "hello", body: []byte("Hello, World!"), want: `"13-1831710635"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			input := slices.Clone(tc.body)
+			strong := Generate(input)
+			strong2 := Generate(input)
+			weak := GenerateWeak(input)
+			weak2 := GenerateWeak(input)
+			require.Equal(t, tc.want, string(strong))
+			require.Equal(t, "W/"+tc.want, string(weak))
+
+			// Mutating the input or returned slices must not affect other tags.
+			if len(input) > 0 {
+				input[0] ^= 0xff
+			}
+			require.Equal(t, tc.want, string(strong))
+			require.Equal(t, "W/"+tc.want, string(weak))
+
+			strong[0] = 'X'
+			require.Equal(t, tc.want, string(strong2))
+			require.Equal(t, "W/"+tc.want, string(weak))
+
+			weak[0] = 'Y'
+			require.Equal(t, "W/"+tc.want, string(weak2))
+		})
+	}
+}
+
+func Test_ETag_MatchesGenerate(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		body []byte
+	}{
+		{name: "empty"},
+		{name: "single byte", body: []byte("a")},
+		{name: "hello", body: []byte("Hello, World!")},
+		{name: "1KiB", body: bytes.Repeat([]byte("fiber-etag-"), 100)},
+	} {
+		for _, weak := range []bool{false, true} {
+			name := tc.name + "/strong"
+			if weak {
+				name = tc.name + "/weak"
+			}
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				app := etagTestApp(func(c fiber.Ctx) error { return c.Send(tc.body) }, Config{Weak: weak})
+
+				resp := apptest.ExpectBody(t, app, "/", fiber.StatusOK, string(tc.body))
+				if len(tc.body) == 0 {
+					require.Empty(t, resp.Header.Get(fiber.HeaderETag))
+					return
+				}
+
+				want := string(Generate(tc.body))
+				if weak {
+					want = string(GenerateWeak(tc.body))
+				}
+				require.Equal(t, want, resp.Header.Get(fiber.HeaderETag))
+
+				req := apptest.Req(fiber.MethodGet, "/", apptest.WithHeader(fiber.HeaderIfNoneMatch, want))
+				notMod := apptest.ExpectBody(t, app, req, fiber.StatusNotModified, "")
+				require.Equal(t, want, notMod.Header.Get(fiber.HeaderETag))
+			})
+		}
+	}
+}
+
+// Sequential: apptest.FewestAllocs wraps testing.AllocsPerRun, which panics in a parallel test.
+func Test_ETag_DoesNotAllocate(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		ifNoneMatch string
+		want        string
+		cfg         Config
+		status      int
+	}{
+		{name: "strong", want: `"13-1831710635"`, status: fiber.StatusOK},
+		{name: "weak", cfg: Config{Weak: true}, want: `W/"13-1831710635"`, status: fiber.StatusOK},
+		{name: "strong 304", ifNoneMatch: `"13-1831710635"`, want: `"13-1831710635"`, status: fiber.StatusNotModified},
+		{name: "weak 304", cfg: Config{Weak: true}, ifNoneMatch: `W/"13-1831710635"`, want: `W/"13-1831710635"`, status: fiber.StatusNotModified},
+	} {
+		h := etagTestApp(etagTestHello, tc.cfg).Handler()
+		fctx := &fasthttp.RequestCtx{}
+		fctx.Request.Header.SetMethod(fiber.MethodGet)
+		fctx.Request.SetRequestURI("/")
+		if tc.ifNoneMatch != "" {
+			fctx.Request.Header.Set(fiber.HeaderIfNoneMatch, tc.ifNoneMatch)
+		}
+		h(fctx)
+		require.Equal(t, tc.status, fctx.Response.Header.StatusCode(), tc.name)
+		require.Equal(t, tc.want, string(fctx.Response.Header.Peek(fiber.HeaderETag)), tc.name)
+
+		// The fewest of many single runs: under -race sync.Pool drops items at random, so averages vary.
+		allocs := apptest.FewestAllocs(200, 1, func() {
+			fctx.Response.Reset()
+			h(fctx)
+		})
+		require.Zero(t, allocs, tc.name)
+	}
+}
+
 func Benchmark_Generate(b *testing.B) {
 	for _, size := range []int{13, 100, 1 << 10, 10 << 10, 100 << 10} {
 		body := bytes.Repeat([]byte("0123456789abcdef"), size/16+1)[:size]
@@ -760,5 +905,14 @@ func Benchmark_Generate(b *testing.B) {
 				_ = Generate(body)
 			}
 		})
+	}
+}
+
+func Benchmark_GenerateWeak(b *testing.B) {
+	body := []byte("Hello, World!")
+	b.SetBytes(int64(len(body)))
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = GenerateWeak(body)
 	}
 }
