@@ -461,7 +461,6 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 			schema:     reg.withRefSiblings(fieldSchema),
 			example:    fieldExample,
 			hasExample: hasExample,
-			tagged:     tagInfo.name != "",
 			goType:     field.Type,
 			goName:     field.Name,
 			conditions: conditionalRules(field),
@@ -570,7 +569,8 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 					if expanded[embeddedType] || (reg.tagKey() == tagMsgPack && !field.IsExported()) {
 						continue
 					}
-					optional := ref.optional || tagInfo.omit || field.Type.Kind() == reflect.Pointer
+					// An array has the items of an embedded struct whatever its options, as null behind a nil pointer.
+					optional := ref.optional || (tagInfo.omit && !asArray) || field.Type.Kind() == reflect.Pointer
 					// A type two embeds reach at one depth is expanded once, counted twice, so the next level does
 					// not grow with every diamond.
 					if k, ok := queued[embeddedType]; ok {
@@ -586,6 +586,14 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 				if name == "" {
 					name = field.Name
 				}
+				tagged := tagInfo.name != ""
+				if tagKey == tagCBOR {
+					view := cborFieldName(&field)
+					tagged = view.tagged
+					if asArray {
+						name = view.name // tells an integer key from a text key
+					}
+				}
 
 				if hidden {
 					// No schema is built for it, so its type adds no component either.
@@ -593,7 +601,7 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 						order = append(order, name)
 					}
 					for range ref.count {
-						candidates[name] = append(candidates[name], fieldCandidate{index: index, tagged: tagInfo.name != "", hidden: true})
+						candidates[name] = append(candidates[name], fieldCandidate{index: index, tagged: tagged, hidden: true})
 					}
 					continue
 				}
@@ -602,7 +610,7 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 				if !ok {
 					continue
 				}
-				candidate.index = index
+				candidate.index, candidate.tagged = index, tagged
 				if _, ok := candidates[name]; !ok {
 					order = append(order, name)
 				}
@@ -638,7 +646,7 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 			if asArray {
 				items = append(items, cands[chosen])
 				if !cands[chosen].hidden {
-					title := map[string]any{memberTitle: name}
+					title := map[string]any{memberTitle: strings.TrimSuffix(name, cborKeyAsInt)}
 					maps.Copy(title, cands[chosen].schema)
 					items[len(items)-1].schema = reg.withRefSiblings(title)
 				}
@@ -704,9 +712,11 @@ func writtenAsArray(t reflect.Type) bool {
 }
 
 // readsArrayAsObject reports whether a typed route reads struct t of its request, which cbor writes as an array, from an
-// object: it decodes the request type, and a type with fields bound from elsewhere, into a view without the option.
+// object: it decodes the request type, and a type with fields bound from elsewhere, into a view without the option. A
+// type with an UnmarshalJSON has no view.
 func (reg *schemaRegistry) readsArrayAsObject(t reflect.Type) bool {
-	return reg.request && reg.typedBody != nil && reg.tagKey() == tagCBOR && writtenAsArray(t) && (t == reg.typedBody || reg.requestSpecific(t))
+	return reg.request && reg.typedBody != nil && reg.tagKey() == tagCBOR && writtenAsArray(t) &&
+		!implementsMarshaler(t, jsonUnmarshalerType) && (t == reg.typedBody || reg.requestSpecific(t))
 }
 
 // tupleSchema is the schema of an array with exactly the given items.

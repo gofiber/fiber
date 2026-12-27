@@ -1940,7 +1940,8 @@ The items of such an array have the order of the fields and carry their names as
 is an item that accepts any value, as the decoder takes no other number of items.
 OpenAPI 3.0 cannot describe an item by its place, so there every item accepts the
 schema of any field. A typed route reads its request type from an object instead,
-and so a struct in it with fields bound from elsewhere: they are documented as one.
+and so a struct in it with fields bound from elsewhere: they are documented as one,
+unless they have an `UnmarshalJSON`.
 
 The middleware does not see the options of your encoder. If it is set up
 differently, for example to write times as text, give the type a

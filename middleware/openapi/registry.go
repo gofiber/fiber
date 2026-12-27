@@ -42,6 +42,9 @@ const (
 // xmlRootField is the name of the field that encoding/xml takes the name of a struct's element from.
 const xmlRootField = "XMLName"
 
+// cborKeyAsInt ends the name that cborFieldName gives a field with an integer key.
+const cborKeyAsInt = ",keyasint"
+
 type schemaRegistry struct {
 	// typedBody is the request type of a typed route while its request body is converted, nil otherwise.
 	typedBody reflect.Type
