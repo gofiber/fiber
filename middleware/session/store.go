@@ -183,7 +183,7 @@ func NewStore(config ...Config) *Store {
 		checkCodecName(name)
 		named = &namedCodec{Codec: cfg.Codec, name: name}
 	}
-	validateCookies(&cfg)
+	warnInvalidCookies(&cfg)
 	warnCookiePrefixes(&cfg)
 
 	if cfg.Storage == nil {
