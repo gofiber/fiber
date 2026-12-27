@@ -77,6 +77,7 @@ type DefaultCtx struct {
 	firstMatchIndex        int                          // Pre-resolved endpoint index from the SkipUnmatchedRoutes lookahead; -1 when unused
 	methodInt              int                          // HTTP method INT equivalent
 	isAbandoned            atomic.Bool                  // If true, ctx won't be pooled until ForceRelease is called
+	isIPAsked              atomic.Bool                  // DefaultReq.IP was called for this request
 	isMatched              bool                         // Non use route matched
 	shouldSkipNonUseRoutes bool                         // Skip non-use routes while iterating middleware
 	isUserContextSet       bool                         // User context was stored in fasthttp user values
@@ -941,6 +942,9 @@ func (c *DefaultCtx) Reset(fctx *fasthttp.RequestCtx) {
 	c.isNextDone, c.isNextOK = false, false
 	c.sentHead = false
 	c.pathSwapped = false
+	if c.isIPAsked.Load() {
+		c.isIPAsked.Store(false)
+	}
 	c.firstMatchIndex = -1
 	c.route = nil
 	// Set paths
