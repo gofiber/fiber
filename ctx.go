@@ -374,7 +374,7 @@ func (c *DefaultCtx) Next() error {
 	// Did we execute all route handlers?
 	if c.indexHandler < len(c.route.Handlers) {
 		err := c.route.Handlers[c.indexHandler](c.ctxForHandlers())
-		if err == nil && c.isNextDone {
+		if err == nil && !c.isAbandoned.Load() && c.isNextDone {
 			c.nextOK()
 		}
 		return err

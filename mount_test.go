@@ -1306,18 +1306,23 @@ func Test_App_Mount_SharedPath_RefusedRequest(t *testing.T) {
 // may still call Next: with -race, the race detector tells.
 func Test_Ctx_Next_Abandoned(t *testing.T) {
 	t.Parallel()
-	app := New()
-	done := make(chan error, 1)
-	app.Use("/", Ctx.Next)
-	app.Get("/", func(c Ctx) error {
-		c.Abandon()
-		c.RequestCtx().TimeoutError("late")
-		go func() { done <- c.Next() }()
-		return ErrServiceUnavailable
-	})
+	for name, returned := range map[string]error{"error": ErrServiceUnavailable, "success": nil} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := New()
+			done := make(chan error, 1)
+			app.Use("/", Ctx.Next, Ctx.Next)
+			app.Get("/", func(c Ctx) error {
+				c.Abandon()
+				c.RequestCtx().TimeoutError("late")
+				go func() { done <- c.Next() }()
+				return returned
+			})
 
-	apptest.ExpectBody(t, app, "/", StatusRequestTimeout, "late")
-	require.ErrorIs(t, apptest.Recv(t, done, 5*time.Second), ErrNotFound)
+			apptest.ExpectBody(t, app, "/", StatusRequestTimeout, "late")
+			require.ErrorIs(t, apptest.Recv(t, done, 5*time.Second), ErrNotFound)
+		})
+	}
 }
 
 // Test_App_Mount_AfterStart verifies that an app takes in what is mounted on it after it was started, by itself or by
