@@ -20,6 +20,7 @@ const (
 
 	schemaKeyType       = "type"
 	schemaKeyEnum       = "enum"
+	schemaKeyExample    = "example"
 	schemaKeyAllOf      = "allOf"
 	schemaKeyOneOf      = "oneOf"
 	schemaKeyAnyOf      = "anyOf"

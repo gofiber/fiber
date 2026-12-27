@@ -1,6 +1,7 @@
 package session
 
 import (
+	"net/http"
 	"reflect"
 	"strings"
 	"time"
@@ -66,12 +67,14 @@ type Config struct {
 	// Optional. Default: utils.SecureToken
 	KeyGenerator func() string
 
-	// CookieDomain defines the domain of the session cookie.
+	// CookieDomain defines the domain of the session cookie, without a port.
+	// An invalid domain logs a warning at startup.
 	//
 	// Optional. Default: ""
 	CookieDomain string
 
 	// CookiePath defines the path of the session cookie.
+	// An invalid path logs a warning at startup.
 	//
 	// Optional. Default: ""
 	CookiePath string
@@ -97,6 +100,7 @@ type Config struct {
 
 	// Extractor is used to extract the session ID from the request.
 	// See: https://docs.gofiber.io/guide/extractors
+	// An invalid cookie name logs a warning at startup.
 	//
 	// Optional. Default: extractors.FromCookie("session_id")
 	Extractor extractors.Extractor
@@ -257,6 +261,29 @@ func isTypedNil(v any) bool {
 	default:
 		// Non-nilable kinds (struct, int, string, ...) cannot be a typed nil.
 		return false
+	}
+}
+
+// warnInvalidCookies logs a warning for each session cookie that fiber.Ctx.Cookie would refuse
+// because of its name in the Extractor, the CookieDomain or the CookiePath. fasthttp sends it
+// without an error, and browsers ignore most of them, such as one for a domain with a port.
+//
+// It only warns: browsers do accept some, such as one named "app:session" or a domain with an
+// underscore, and an application that uses one works.
+func warnInvalidCookies(cfg *Config) {
+	for _, sink := range collectSinks(cfg.Extractor) {
+		if sink.Source != extractors.SourceCookie {
+			continue
+		}
+		cookie := &http.Cookie{ //nolint:gosec // G124: only the name, domain and path are checked, the cookie is never sent
+			Name:   sink.Key,
+			Domain: cfg.CookieDomain,
+			Path:   cfg.CookiePath,
+		}
+		if err := cookie.Valid(); err != nil {
+			log.Warnf("[session] cookie %q with Domain=%q and Path=%q is invalid, and a browser may drop it: %v",
+				sink.Key, cfg.CookieDomain, cfg.CookiePath, err)
+		}
 	}
 }
 

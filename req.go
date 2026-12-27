@@ -882,14 +882,41 @@ func (r *DefaultReq) Bearer() string {
 	return r.c.app.toString(credentials)
 }
 
+func (app *App) headerSlots(n int) []string {
+	if app.config.Immutable { // retaining one field must not keep the other values alive
+		return nil
+	}
+	return make([]string, n)
+}
+
+func (app *App) headerString(b []byte) string {
+	if app.config.Immutable {
+		return toStringImmutable(b)
+	}
+	return utils.UnsafeString(b)
+}
+
+// Each shared slot has capacity one, so a second value moves the first into its own slice.
+func appendSharedHeader(headers map[string][]string, slots []string, key, val string) {
+	if i := len(headers); i < len(slots) {
+		if _, ok := headers[key]; !ok {
+			slots[i] = val
+			headers[key] = slots[i : i+1 : i+1]
+			return
+		}
+	}
+	headers[key] = append(headers[key], val)
+}
+
 // GetHeaders (a.k.a GetReqHeaders) returns the HTTP request headers.
 // Returned value is only valid within the handler. Do not store any references.
 // Make copies or use the Immutable setting instead.
 func (r *DefaultReq) GetHeaders() map[string][]string {
 	app := r.c.app
 	reqHeader := &r.c.fasthttp.Request.Header
+	n := reqHeader.Len()
 	// Pre-allocate map with known header count to avoid reallocations
-	headers := make(map[string][]string, reqHeader.Len())
+	headers, slots := make(map[string][]string, n), app.headerSlots(n)
 	// Lines under a trailer name are left out, as c.Get leaves them; one set, not InTrailer per line, keeps it linear.
 	var (
 		trailers map[string]struct{}
@@ -909,8 +936,7 @@ func (r *DefaultReq) GetHeaders() map[string][]string {
 				continue
 			}
 		}
-		key := app.toString(k)
-		headers[key] = append(headers[key], app.toString(fieldname.Retain(k, v)))
+		appendSharedHeader(headers, slots, app.headerString(k), app.headerString(fieldname.Retain(k, v)))
 	}
 	return headers
 }
@@ -981,6 +1007,9 @@ func (r *DefaultReq) Port() string {
 // header spoofing if your app is behind a proxy.
 func (r *DefaultReq) IP() string {
 	app := r.c.app
+	if !r.askedIP() {
+		r.c.reader.Or(readerIPAsked)
+	}
 	if r.IsProxyTrusted() && app.config.ProxyHeader != "" {
 		if !app.config.EnableIPValidation {
 			// Without validation c.IP() is the header as sent, which is what clientip.Raw answers. Reading it here
@@ -1036,6 +1065,12 @@ func (r *DefaultReq) clientAddress() clientip.Address {
 		return r.headerAddress(r.c.app.config.ProxyHeader)
 	}
 	return clientip.FromPeer(clientip.PeerIP(r.c.fasthttp.RemoteAddr()))
+}
+
+// askedIP reports whether IP was called for this request. The clientip reader tells by it whether a context's own IP()
+// may have its address from Fiber.
+func (r *DefaultReq) askedIP() bool {
+	return r.c.reader.Load()&readerIPAsked != 0
 }
 
 // headerAddress is clientAddress for a request whose peer is a trusted proxy: the client address named by header, the

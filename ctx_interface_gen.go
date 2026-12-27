@@ -98,9 +98,6 @@ type Ctx interface {
 	ClientHelloInfo() *tls.ClientHelloInfo
 	// Next executes the next method in the stack that matches the current route.
 	Next() error
-	// nextTellingReader does the rest of Next for an app with OnBind or OnRead handlers, and keeps readerAfterNext up to
-	// date.
-	nextTellingReader() error
 	// timedOut reports whether a timeout, such as the timeout middleware, has answered the request. The abandoned handler
 	// then runs at the same time as the handlers in front of it, so nothing tells which of them reads. isAbandoned has to
 	// be loaded first, which makes it safe to look at the timeout response.
@@ -310,6 +307,15 @@ type Ctx interface {
 	getPath() string
 	getValues() *[maxParams]string
 	getMatched() bool
+	// nextDone notes that Next is over for a middleware, which may go on.
+	nextDone()
+	// nextOK notes that an error from now on is not one of the last route.
+	nextOK()
+	// runningRoute returns the route whose handler runs, or nil when that is not known or the router found no route.
+	runningRoute() *Route
+	// failedRoute returns the route an error came from, or nil as runningRoute does, and has its ErrorHandler run as a
+	// handler of that route.
+	failedRoute() *Route
 	getSkipNonUseRoutes() bool
 	getFirstMatchIndex() int
 	setIndexHandler(handler int)
@@ -520,6 +526,9 @@ type Ctx interface {
 	// clientAddress is IP together with where the address came from and how the peer is connected. The clientip reader
 	// answers with it, so a middleware learns how the walk ended without walking the header again.
 	clientAddress() clientip.Address
+	// askedIP reports whether IP was called for this request. The clientip reader tells by it whether a context's own IP()
+	// may have its address from Fiber.
+	askedIP() bool
 	// headerAddress is clientAddress for a request whose peer is a trusted proxy: the client address named by header, the
 	// ProxyHeader. It joins the header's field lines in the order received and reads them as sent or, with
 	// EnableIPValidation, walks them.
@@ -685,6 +694,10 @@ type Ctx interface {
 	// (RFC 6265 Section 5.3). The expiring cookie carries Path=/, the path Cookie sets when it is given none; without
 	// a Path attribute it would stand for the directory of the request path (Section 5.1.4) and leave that cookie in
 	// place. To expire a cookie set with another Path, or with a Domain, call Cookie with both and a past Expires.
+	//
+	// A browser keeps a Partitioned cookie in a jar of its own, and the request does not tell which cookies are in it.
+	// Each name is therefore expired by two Set-Cookie lines, the second one with Partitioned. Where Cookie has to expire
+	// such a cookie, set Partitioned and SameSite=None as well.
 	ClearCookie(key ...string)
 	// Cookie sets a cookie by passing a cookie struct.
 	//

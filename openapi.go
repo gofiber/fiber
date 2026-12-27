@@ -114,7 +114,7 @@ func (d *domainRouter) remember(regID uint64) {
 }
 
 func (d *domainRouter) registerWrapped(methods []string, path string, group *Group, handlers []Handler) uint64 {
-	return d.app.registerChain(methods, path, group, d.hosts(), handlers, d.wrapHandlers(handlers))
+	return d.app.registerChain(methods, path, group, d.hosts(), handlers, d.wrapHandlers(handlers, false))
 }
 
 // ### Registration index and routes revision ###
@@ -258,9 +258,12 @@ func (app *App) copyRoute(route *Route) *Route {
 	return copied
 }
 
-// copyRouteInto copies route into dst; Handlers, Params and annotations are shared.
+// copyRouteInto copies route into dst; Handlers, Params and annotations are shared. The handler slices are
+// clipped, so a handler insertRoute merges into one copy is never written to an array another one uses.
 func (*App) copyRouteInto(dst, route *Route) {
 	*dst = *route
+	dst.Handlers = slices.Clip(route.Handlers)
+	dst.docHandlers = slices.Clip(route.docHandlers)
 	dst.group = nil
 }
 

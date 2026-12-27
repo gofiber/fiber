@@ -342,6 +342,12 @@ type shapeTagged struct {
 	Data any `json:"j" cbor:"c" msgpack:"m"`
 }
 
+// shapeTuple is an array of its fields in CBOR, and an object in the other formats.
+type shapeTuple struct {
+	_    struct{} `cbor:",toarray"` //nolint:revive // the encoder reads this tag
+	Data any      `json:"data"`
+}
+
 // shapeShadowed hides the Items of shapePage, and OK is ambiguous between its other two embedded structs.
 type shapeShadowed struct {
 	shapeEnvelope
@@ -429,6 +435,8 @@ func Test_shapeSchema(t *testing.T) {
 		{name: "CBOR names", media: fiber.MIMEApplicationCBOR, values: []any{shapeTagged{Data: 1}}, want: narrowed("shapeTagged_cbor", map[string]any{"c": typ("integer")})},
 		{name: "CBOR names of a struct in a map", media: fiber.MIMEApplicationCBOR, values: []any{fiber.Map{"a": shapeTagged{}}}, want: object(map[string]any{"a": componentRef("shapeTagged_cbor")}, "a")},
 		{name: "CBOR without cbor tags", media: fiber.MIMEApplicationCBOR, values: []any{fiber.Map{"a": shapeUser{}}}, want: object(map[string]any{"a": user}, "a")},
+		{name: "a CBOR array of fields", media: fiber.MIMEApplicationCBOR, values: []any{shapeTuple{Data: 1}}, want: componentRef("shapeTuple_cbor")},
+		{name: "a CBOR array of fields as JSON", values: []any{shapeTuple{Data: 1}}, want: narrowed("shapeTuple", map[string]any{"data": typ("integer")})},
 		{name: "MsgPack names", media: fiber.MIMEApplicationMsgPack, values: []any{shapeTagged{Data: 1}}, want: narrowed("shapeTagged_msgpack", map[string]any{"m": typ("integer")})},
 		{name: "XML", media: fiber.MIMEApplicationXML, values: []any{shapeEnvelope{Data: 1}}, want: componentRef("shapeEnvelope_xml")},
 	} {

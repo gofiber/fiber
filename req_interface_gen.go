@@ -255,6 +255,9 @@ type Req interface {
 	// clientAddress is IP together with where the address came from and how the peer is connected. The clientip reader
 	// answers with it, so a middleware learns how the walk ended without walking the header again.
 	clientAddress() clientip.Address
+	// askedIP reports whether IP was called for this request. The clientip reader tells by it whether a context's own IP()
+	// may have its address from Fiber.
+	askedIP() bool
 	// headerAddress is clientAddress for a request whose peer is a trusted proxy: the client address named by header, the
 	// ProxyHeader. It joins the header's field lines in the order received and reads them as sent or, with
 	// EnableIPValidation, walks them.

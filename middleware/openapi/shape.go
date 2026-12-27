@@ -725,6 +725,9 @@ type heldField struct {
 // narrowed adds what the untyped fields of a struct held to its schema. The component of a named struct is shared by
 // every route that sends it, so what its fields held on one route is added next to the reference.
 func (reg *schemaRegistry) narrowed(schema map[string]any, form *shapeForm) map[string]any {
+	if reg.tagKey() == tagCBOR && writtenAsArray(form.typ) {
+		return schema // an array has no properties to add to
+	}
 	held := make(map[string]heldField)
 	reg.addHeld(held, propertyNames(form.typ, reg.tagKey()), form, nil)
 	if len(held) == 0 {
@@ -756,7 +759,7 @@ func (reg *schemaRegistry) addHeld(held map[string]heldField, names map[string]s
 			if hasCustomSchema(derefType(field.Type), reg) {
 				continue // the component has the schema that the type provides itself
 			}
-			if field.Type.Kind() == reflect.Pointer || applyOpenAPITag(&field, map[string]any{}) {
+			if field.Type.Kind() == reflect.Pointer || applyOpenAPITag(&field, map[string]any{}, reg) {
 				shape = shape.withNull() // the type or the tag allows null, even if none was seen yet
 			}
 			if schema := reg.shapeSchema(shape); len(schema) > 0 {
@@ -783,17 +786,18 @@ func promotes(field *reflect.StructField, tag string) bool {
 
 // propertyNames maps the index path of each field of struct t that an encoder writes, by fieldPathKey, to its name.
 func propertyNames(t reflect.Type, tag string) map[string]string {
-	candidates := viewCandidates(t,
-		func(field *reflect.StructField) bool { return promotes(field, tag) },
-		func(*reflect.StructField) bool { return true })
-	names := make(map[string]string, len(candidates))
-	for name, i := range dominantFields(candidates, &viewDecoder{tag: tag, name: func(field *reflect.StructField) viewName {
+	decoder := viewDecoder{tag: tag, name: func(field *reflect.StructField) viewName {
 		info := parseJSONTag(field, tag)
 		if info.skip {
 			return viewName{}
 		}
 		return viewName{name: cmp.Or(info.name, field.Name), tagged: info.name != ""}
-	}}) {
+	}}
+	candidates := viewCandidates(t,
+		func(field *reflect.StructField) bool { return promotes(field, tag) },
+		func(*reflect.StructField) bool { return true }, []viewDecoder{decoder})
+	names := make(map[string]string, len(candidates))
+	for name, i := range dominantFields(candidates, &decoder) {
 		if i != noField {
 			names[fieldPathKey(candidates[i].path)] = name
 		}

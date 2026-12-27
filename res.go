@@ -177,7 +177,8 @@ type Cookie struct {
 	SessionOnly bool      `json:"session_only"` // Indicates if the cookie is a session-only cookie
 }
 
-// ResFmt associates a Content Type to a fiber.Handler for c.Format
+// ResFmt associates a Content Type to a fiber.Handler for c.Format.
+// MediaType can also be a file extension such as "json".
 type ResFmt struct {
 	Handler   func(Ctx) error
 	MediaType string
@@ -196,11 +197,10 @@ type EncodeData struct {
 // runOnEncode runs the OnEncode handlers for a value written to the response. Their own encodes are not reported, so a
 // handler can answer the request without triggering itself.
 func runOnEncode(c *DefaultCtx, handlers []OnEncodeHandler, value any, mediaType string) {
-	if c.isReportingEncode {
+	if c.reader.Or(readerEncoding)&readerEncoding != 0 {
 		return
 	}
-	c.isReportingEncode = true
-	defer func() { c.isReportingEncode = false }() // also when a handler panics
+	defer c.reader.And(^readerEncoding) // also when a handler panics
 	if c.app.tellsReader.Load() {
 		defer c.returnToRoute(c.leaveRoute())
 	}
@@ -383,6 +383,10 @@ func (r *DefaultRes) Attachment(filename ...string) {
 // (RFC 6265 Section 5.3). The expiring cookie carries Path=/, the path Cookie sets when it is given none; without
 // a Path attribute it would stand for the directory of the request path (Section 5.1.4) and leave that cookie in
 // place. To expire a cookie set with another Path, or with a Domain, call Cookie with both and a past Expires.
+//
+// A browser keeps a Partitioned cookie in a jar of its own, and the request does not tell which cookies are in it.
+// Each name is therefore expired by two Set-Cookie lines, the second one with Partitioned. Where Cookie has to expire
+// such a cookie, set Partitioned and SameSite=None as well.
 func (r *DefaultRes) ClearCookie(key ...string) {
 	request := &r.c.fasthttp.Request
 	response := &r.c.fasthttp.Response
@@ -394,8 +398,7 @@ func (r *DefaultRes) ClearCookie(key ...string) {
 		for i := range key {
 			response.Header.DelCookie(key[i])
 			cookie.SetKey(key[i])
-			cookie.SetSecure(cookieNameAsksSecure(key[i]))
-			response.Header.SetCookie(cookie)
+			addExpiringCookies(&response.Header, cookie)
 		}
 		return
 	}
@@ -416,9 +419,21 @@ func (r *DefaultRes) ClearCookie(key ...string) {
 		}
 		delete(names, utils.UnsafeString(k))
 		cookie.SetKeyBytes(k)
-		cookie.SetSecure(cookieNameAsksSecure(utils.UnsafeString(k)))
-		response.Header.AddBytesV(HeaderSetCookie, cookie.Cookie())
+		addExpiringCookies(&response.Header, cookie)
 	}
+}
+
+// addExpiringCookies adds the two lines that expire the name of cookie, one for each jar a browser may keep it in.
+// The partitioned one carries SameSite=None, without which a browser refuses it in a cross-site iframe.
+func addExpiringCookies(header *fasthttp.ResponseHeader, cookie *fasthttp.Cookie) {
+	cookie.SetPartitioned(false)
+	cookie.SetSameSite(fasthttp.CookieSameSiteDisabled)
+	cookie.SetSecure(cookieNameAsksSecure(utils.UnsafeString(cookie.Key())))
+	header.AddBytesV(HeaderSetCookie, cookie.Cookie())
+
+	cookie.SetSameSite(fasthttp.CookieSameSiteNoneMode)
+	cookie.SetPartitioned(true) // sets Secure as well
+	header.AddBytesV(HeaderSetCookie, cookie.Cookie())
 }
 
 // cookieNameAsksSecure reports whether name carries the __Secure- or __Host- prefix. A client takes a cookie of such
@@ -496,7 +511,11 @@ func (r *DefaultRes) Cookie(cookie *Cookie) {
 		wireValue = `"` + wireValue + `"`
 	}
 	fcookie.SetValue(wireValue)
-	fcookie.SetPath(hc.Path)
+	// Before SetPath, as it sets the path to "/" itself. A browser refuses a __Host- cookie with any other path.
+	fcookie.SetPartitioned(hc.Partitioned)
+	if !hc.Partitioned || !utils.HasPrefixFold(hc.Name, "__Host-") {
+		fcookie.SetPath(hc.Path)
+	}
 	fcookie.SetDomain(hc.Domain)
 
 	if !c.SessionOnly {
@@ -509,10 +528,10 @@ func (r *DefaultRes) Cookie(cookie *Cookie) {
 
 	fcookie.SetSameSite(sameSite.FastHTTPMode)
 
-	fcookie.SetPartitioned(hc.Partitioned)
-
 	// Set resp header
-	r.c.fasthttp.Response.Header.SetCookie(fcookie)
+	header := &r.c.fasthttp.Response.Header
+	internalcookie.DropPartitionedExpiry(header, hc.Name)
+	header.SetCookie(fcookie)
 	fasthttp.ReleaseCookie(fcookie)
 }
 
@@ -662,6 +681,22 @@ func (r *DefaultRes) Response() *fasthttp.Response {
 // the fallback. It is not a media type and is never emitted as a Content-Type.
 const formatDefaultMediaType = "default"
 
+// formatContentType returns the Content-Type of a Format offer. Accepts also
+// takes a file extension as an offer, which is not a media type, so it is
+// resolved the same way here and gets the charset that Type adds. No charset is
+// added to a media type or to an offer with parameters.
+func formatContentType(offer string) string {
+	name, params := splitOffer(offer)
+	if strings.IndexByte(name, '/') != -1 {
+		return offer
+	}
+	mimeType := utils.GetMIME(name)
+	if params == "" {
+		params = defaultCharset(mimeType)
+	}
+	return mimeType + params
+}
+
 // Format performs content-negotiation on the Accept HTTP header.
 // It uses Accepts to select a proper format and calls the matching
 // user-provided handler function.
@@ -696,7 +731,7 @@ func (r *DefaultRes) Format(handlers ...ResFmt) error {
 		// must not be emitted as a Content-Type value.
 		for _, h := range handlers {
 			if h.MediaType != formatDefaultMediaType {
-				r.c.fasthttp.Response.Header.SetContentType(h.MediaType)
+				r.c.fasthttp.Response.Header.SetContentType(formatContentType(h.MediaType))
 				return h.Handler(handlerCtx)
 			}
 		}
@@ -727,7 +762,7 @@ func (r *DefaultRes) Format(handlers ...ResFmt) error {
 
 	for _, h := range handlers {
 		if h.MediaType == accept {
-			r.c.fasthttp.Response.Header.SetContentType(h.MediaType)
+			r.c.fasthttp.Response.Header.SetContentType(formatContentType(h.MediaType))
 			return h.Handler(handlerCtx)
 		}
 	}
@@ -827,11 +862,11 @@ func (r *DefaultRes) Get(key string, defaultValue ...string) string {
 func (r *DefaultRes) GetHeaders() map[string][]string {
 	app := r.c.app
 	respHeader := &r.c.fasthttp.Response.Header
+	n := respHeader.Len()
 	// Pre-allocate map with known header count to avoid reallocations
-	headers := make(map[string][]string, respHeader.Len())
+	headers, slots := make(map[string][]string, n), app.headerSlots(n)
 	for k, v := range respHeader.All() {
-		key := app.toString(k)
-		headers[key] = append(headers[key], app.toString(v))
+		appendSharedHeader(headers, slots, app.headerString(k), app.headerString(v))
 	}
 	return headers
 }
@@ -1271,8 +1306,7 @@ func (r *DefaultRes) Render(name string, bind any, layouts ...string) error {
 	domain := rootApp.domainMountOwner(r.c)
 	domainViews, domainLayout := domainMountRender(domain)
 
-	for _, prefix := range slices.Backward(rootApp.mountFields.appListKeys) {
-		app := rootApp.mountFields.appList[prefix]
+	for prefix, app := range rootApp.mountsFor(r.c.runningRoute()) {
 		if domain.outranks(mountDepth(prefix)) {
 			// The layout applies whether or not the owner brought an engine:
 			// a mount configuring only a layout renders through the engine
@@ -1288,8 +1322,9 @@ func (r *DefaultRes) Render(name string, bind any, layouts ...string) error {
 			// With no engine of its own the search goes on above the owner, as
 			// it does for an ordinary mount — but not through a mount the
 			// owner supersedes, which did not serve the request and whose
-			// engine is not the owner's to borrow.
-			if domain.supersedes(mountDepth(prefix), app) {
+			// engine is not the owner's to borrow. The top-level app is around
+			// every owner.
+			if prefix != "" && domain.supersedes(mountDepth(prefix), app) {
 				continue
 			}
 		}
@@ -1619,11 +1654,10 @@ func (r *DefaultRes) SendFile(file string, config ...SendFile) error {
 
 	// fasthttp wipes the response for a 304, and with it what was set before the call, which has to say what the
 	// 200 would: without a guard's "private, no-store" there, MaxAge below would write "max-age" in its place. The
-	// header is kept for filestream.NotModified to put back. A 304 needs an If-Modified-Since: the file server, which
-	// sends no ETag, judges the date, and precondition.Wrap judges in its place an If-None-Match beside it against
-	// the ETag set ahead.
+	// header is kept for filestream.NotModified to put back. A 304 needs an If-Modified-Since, which the file server
+	// judges, or an If-None-Match, which precondition.Wrap judges against the ETag set ahead.
 	var ahead *fasthttp.Response
-	if len(request.Header.Peek(HeaderIfModifiedSince)) > 0 {
+	if precondition.Revalidates(&request.Header, !app.config.DisableHeaderNormalizing) {
 		ahead = fasthttp.AcquireResponse()
 		response.Header.CopyTo(&ahead.Header)
 	}
@@ -1847,14 +1881,18 @@ func (r *DefaultRes) Type(extension string, charset ...string) Ctx {
 	if len(charset) > 0 {
 		r.c.fasthttp.Response.Header.SetContentType(mimeType + "; charset=" + charset[0])
 	} else {
-		// Automatically add UTF-8 charset for text-based MIME types
-		if shouldIncludeCharset(mimeType) {
-			r.c.fasthttp.Response.Header.SetContentType(mimeType + "; charset=utf-8")
-		} else {
-			r.c.fasthttp.Response.Header.SetContentType(mimeType)
-		}
+		r.c.fasthttp.Response.Header.SetContentType(mimeType + defaultCharset(mimeType))
 	}
 	return r.c
+}
+
+// defaultCharset returns the UTF-8 charset parameter for a text-based MIME
+// type, and nothing for any other.
+func defaultCharset(mimeType string) string {
+	if shouldIncludeCharset(mimeType) {
+		return "; charset=utf-8"
+	}
+	return ""
 }
 
 // shouldIncludeCharset determines if a MIME type should include UTF-8 charset by default

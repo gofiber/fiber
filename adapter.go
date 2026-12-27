@@ -353,7 +353,7 @@ func offerRoute(c Ctx) *requesthold.Context {
 	if c.App().tellsReader.Load() && c.silenceReads() {
 		defer c.resumeReads()
 	}
-	return requesthold.Offer(c, pattern, names, c.App().config.UnescapePath)
+	return requesthold.Offer(c, c.App(), pattern, names, c.App().config.UnescapePath)
 }
 
 // collectHandlers converts a slice of handler arguments to Fiber handlers.

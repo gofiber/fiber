@@ -21,6 +21,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"text/tabwriter"
 	"time"
 
@@ -59,10 +60,10 @@ type ListenConfig struct {
 	// already done when Listen or Listener is called, shuts it down the same way:
 	// Listen and Listener return once the shutdown has finished.
 	//
-	// With EnablePrefork the context stops only the process it is canceled in;
-	// deliver the signal to every process so each child drains its own connections.
-	// The master only runs its shutdown hooks and keeps supervising its children, so
-	// Listen returns in a child but not in the master.
+	// With EnablePrefork, the context of the master stops the children too, and Listen
+	// returns in the master once they are gone. ShutdownTimeout applies to all of them
+	// together. The context of a child stops only that child, which the master then
+	// replaces.
 	//
 	// Default: nil
 	GracefulContext context.Context `json:"graceful_context"` //nolint:containedctx // It's needed to set context inside Listen.
@@ -106,7 +107,7 @@ type ListenConfig struct {
 	AutoCertManager *autocert.Manager `json:"auto_cert_manager"`
 
 	// Known networks are "tcp", "tcp4" (IPv4-only), "tcp6" (IPv6-only), "unix" (Unix Domain Sockets)
-	// WARNING: When prefork is set to true, only "tcp4" and "tcp6" can be chosen.
+	// WARNING: When prefork is set to true, only "tcp4" and "tcp6" can be chosen. Listen returns an error for "unix".
 	//
 	// Default: NetworkTCP4
 	ListenerNetwork string `json:"listener_network"`
@@ -133,26 +134,43 @@ type ListenConfig struct {
 	// When the graceful shutdown begins, use this field to set the timeout
 	// duration. If the timeout is reached, OnPostShutdown will be called with the error.
 	// It bounds the wait for connections only; Listen also waits for the shutdown hooks.
+	// ShutdownDelay does not count toward it.
 	// Negative disables the timeout and waits indefinitely; zero applies the default.
 	//
 	// Default: 10 * time.Second
 	ShutdownTimeout time.Duration `json:"shutdown_timeout"`
 
-	// PreforkRecoverInterval delays the respawn of a crashed child process by this
-	// duration. This only applies when EnablePrefork is true.
+	// ShutdownDelay is how long the server keeps serving after a shutdown begins, before its
+	// listener closes. If the readiness check fails while App.IsShuttingDown is true, the delay
+	// gives a load balancer time to notice and stop sending requests. Requests that still arrive
+	// are answered as usual, with "Connection: close".
 	//
-	// Default: 0 (respawn immediately)
+	// Shutdown, ShutdownWithTimeout and the shutdown of a GracefulContext all wait for it. The
+	// context of ShutdownWithContext covers it too. There is no delay if the server is not serving
+	// yet when the shutdown begins. With EnablePrefork, each child waits for its own delay.
+	//
+	// Default: 0 (no delay)
+	ShutdownDelay time.Duration `json:"shutdown_delay"`
+
+	// PreforkRecoverInterval delays the respawn of a crashed child process by this
+	// duration, and by at least 100 milliseconds: if a signal has stopped the child,
+	// it may be about to stop the master too. This only applies when EnablePrefork is
+	// true.
+	//
+	// Default: 0 (respawn after 100 milliseconds)
 	PreforkRecoverInterval time.Duration `json:"prefork_recover_interval"`
 
-	// PreforkShutdownGracePeriod is how long the prefork master waits for child
-	// processes to exit after SIGTERM before sending SIGKILL during shutdown.
-	// On Windows children are always killed immediately. This only applies when
+	// PreforkShutdownGracePeriod is how long the child processes have to exit once
+	// the shutdown of the prefork master has reached its time limit. The master kills
+	// the ones that take longer. A child whose app does not react to the shutdown has
+	// as long after it, and then exits on its own. This only applies when
 	// EnablePrefork is true.
 	//
 	// Default: 5 * time.Second
 	PreforkShutdownGracePeriod time.Duration `json:"prefork_shutdown_grace_period"`
 
-	// FileMode to set for Unix Domain Socket (ListenerNetwork must be "unix")
+	// FileMode to set for Unix Domain Socket (ListenerNetwork must be "unix").
+	// It has no effect on a Linux abstract socket, an address that starts with "@", which has no file.
 	//
 	// Default: 0770
 	UnixSocketFileMode os.FileMode `json:"unix_socket_file_mode"`
@@ -305,6 +323,12 @@ func (app *App) Listen(addr string, config ...ListenConfig) error {
 	// Start prefork
 	if cfg.EnablePrefork {
 		return app.prefork(addr, tlsConfig, &cfg)
+	}
+
+	// The defaults fill in UnixSocketFileMode, so only the caller's own config tells whether it was set
+	if len(config) > 0 && config[0].UnixSocketFileMode != 0 && cfg.ListenerNetwork == NetworkUnix && isAbstractSocket(addr) {
+		log.Warnf("[Listen] UnixSocketFileMode is ignored: the abstract socket %q has no file, so any local "+
+			"process in the same network namespace can connect to it.", addr)
 	}
 
 	// Configure Listener
@@ -488,6 +512,31 @@ func (app *App) Listener(ln net.Listener, config ...ListenConfig) error {
 	return app.serve(run, ln)
 }
 
+// listenUnix listens on a unix socket whose file never has more permissions than mode where the system can set the
+// mode before the bind, see setUnboundSocketMode. The umask still applies, and elsewhere it alone decides the mode,
+// so the caller has to set the mode on the file as well.
+func listenUnix(addr string, tlsConfig *tls.Config, mode os.FileMode) (net.Listener, error) {
+	if tlsConfig != nil && len(tlsConfig.Certificates) == 0 &&
+		tlsConfig.GetCertificate == nil && tlsConfig.GetConfigForClient == nil {
+		// tls.NewListener accepts a config without certificates, tls.Listen returns the error for it
+		return tls.Listen(NetworkUnix, addr, tlsConfig) //nolint:wrapcheck // createListener wraps it
+	}
+
+	lc := net.ListenConfig{
+		Control: func(_, _ string, conn syscall.RawConn) error {
+			return conn.Control(func(fd uintptr) { setUnboundSocketMode(fd, mode) })
+		},
+	}
+	ln, err := lc.Listen(context.Background(), NetworkUnix, addr)
+	if err != nil {
+		return nil, err //nolint:wrapcheck // createListener wraps it
+	}
+	if tlsConfig != nil {
+		ln = tls.NewListener(ln, tlsConfig)
+	}
+	return ln, nil
+}
+
 // Create listener function.
 func (*App) createListener(addr string, tlsConfig *tls.Config, cfg *ListenConfig) (net.Listener, error) {
 	if cfg == nil {
@@ -496,16 +545,22 @@ func (*App) createListener(addr string, tlsConfig *tls.Config, cfg *ListenConfig
 	var listener net.Listener
 	var err error
 
+	// An abstract socket has no file to remove or to set a mode on
+	hasSocketFile := cfg.ListenerNetwork == NetworkUnix && !isAbstractSocket(addr)
+
 	// Remove previously created socket, to make sure it's possible to listen
-	if cfg.ListenerNetwork == NetworkUnix {
+	if hasSocketFile {
 		if err = os.Remove(addr); err != nil && !os.IsNotExist(err) {
 			return nil, fmt.Errorf("unexpected error when trying to remove unix socket file %q: %w", addr, err)
 		}
 	}
 
-	if tlsConfig != nil {
+	switch {
+	case cfg.ListenerNetwork == NetworkUnix:
+		listener, err = listenUnix(addr, tlsConfig, cfg.UnixSocketFileMode)
+	case tlsConfig != nil:
 		listener, err = tls.Listen(cfg.ListenerNetwork, addr, tlsConfig)
-	} else {
+	default:
 		listener, err = net.Listen(cfg.ListenerNetwork, addr)
 	}
 
@@ -515,9 +570,16 @@ func (*App) createListener(addr string, tlsConfig *tls.Config, cfg *ListenConfig
 		return nil, fmt.Errorf("failed to listen: %w", err)
 	}
 
-	if cfg.ListenerNetwork == NetworkUnix {
-		if err = os.Chmod(addr, cfg.UnixSocketFileMode); err != nil {
+	// Close the listener unless it is returned: on an error, or when ListenerAddrFunc panics.
+	returned := false
+	defer func() {
+		if !returned {
 			_ = listener.Close() //nolint:errcheck // best-effort cleanup on the error path
+		}
+	}()
+
+	if hasSocketFile {
+		if err = os.Chmod(addr, cfg.UnixSocketFileMode); err != nil {
 			return nil, fmt.Errorf("cannot chmod %#o for %q: %w", cfg.UnixSocketFileMode, addr, err)
 		}
 	}
@@ -526,7 +588,15 @@ func (*App) createListener(addr string, tlsConfig *tls.Config, cfg *ListenConfig
 		cfg.ListenerAddrFunc(listener.Addr())
 	}
 
+	returned = true
 	return listener, nil
+}
+
+// isAbstractSocket reports whether addr names a socket in Linux's abstract namespace, see unix(7).
+// The net package takes a leading '@' for the NUL byte that starts such a name.
+func isAbstractSocket(addr string) bool {
+	return (runtime.GOOS == "linux" || runtime.GOOS == "android") &&
+		addr != "" && (addr[0] == '@' || addr[0] == 0)
 }
 
 func (app *App) printMessages(cfg *ListenConfig, listenData *ListenData) {
@@ -764,13 +834,33 @@ type gracefulRun struct {
 	stop func() bool
 	// done is closed when the shutdown the watch started has finished.
 	done chan struct{}
+	// listener is set once the run serves it, which the prefork master never does.
+	listener atomic.Pointer[gracefulListener]
+	// master is set in the run of a prefork master. A shutdown of the app stops its children.
+	master *preforkMaster
 	// draining is set once a shutdown begins to stop the server from accepting: after the
-	// OnPreShutdown hooks, right before fasthttp is told to close its listeners. A run that takes
-	// the shutdown an earlier one left for it starts with it set.
+	// OnPreShutdown hooks and the ShutdownDelay, right before fasthttp is told to close its
+	// listeners. A run that takes the shutdown an earlier one left for it starts with it set.
 	draining atomic.Bool
 	// keptShutdown tells whether the run took, in startRun, a shutdown kept for it. Unlike draining,
 	// no later shutdown sets it, so the prefork master can tell that it was stopped before it started.
 	keptShutdown bool
+	// delay is the ShutdownDelay of its ListenConfig.
+	delay time.Duration
+}
+
+// shutdownDelayLocked returns the delay of a shutdown that begins now. The server stops as a whole,
+// so this is the longest ShutdownDelay of the runs that serve. A run that is still starting up does
+// not count, because no load balancer sends it requests. A draining run has already had its delay.
+// The caller holds app.mutex.
+func (app *App) shutdownDelayLocked() time.Duration {
+	var delay time.Duration
+	for run := range app.runs {
+		if run.listener.Load() != nil && !run.draining.Load() {
+			delay = max(delay, run.delay)
+		}
+	}
+	return delay
 }
 
 // keptShutdownWarning is what a run that takes a kept shutdown logs. The call returns without
@@ -784,10 +874,26 @@ const keptShutdownWarning = "[Shutdown] A Shutdown called while no Listen or Lis
 // Serve only through App.serve.
 func (app *App) startRun(cfg *ListenConfig) *gracefulRun {
 	g := &gracefulRun{app: app}
+	g.start(cfg)
+
+	return g
+}
+
+func (g *gracefulRun) start(cfg *ListenConfig) {
+	app := g.app
+	g.delay = cfg.ShutdownDelay
 
 	app.mutex.Lock()
 	if app.runs == nil {
 		app.runs = make(map[*gracefulRun]struct{})
+	}
+	// The shutdowns of a prefork child share their hooks until the app serves again. If the last one found no run, it
+	// stops this one, so they still share them.
+	if hooks := app.childHooks; hooks != nil && len(app.runs) == 0 {
+		if !hooks.forNextRun {
+			app.childHooks = nil
+		}
+		hooks.forNextRun = false
 	}
 	app.runs[g] = struct{}{}
 	// A shutdown that found no run left itself for the next one: this run.
@@ -814,26 +920,29 @@ func (app *App) startRun(cfg *ListenConfig) *gracefulRun {
 			g.shutdown(timeout)
 		})
 	}
-
-	return g
 }
 
 // stopAndWait stops watching the context, waits out a shutdown the watch has begun and ends the
 // run. Serve returns once the listener closes, but the holder must not hand control back while
-// that shutdown is still draining.
-func (g *gracefulRun) stopAndWait() {
-	if g.stop != nil && !g.stop() {
+// that shutdown is still draining. It reports whether the watch had begun one.
+func (g *gracefulRun) stopAndWait() bool {
+	begun := g.stop != nil && !g.stop()
+	if begun {
 		<-g.done
 	}
 
 	g.app.mutex.Lock()
 	delete(g.app.runs, g)
 	g.app.mutex.Unlock()
+
+	return begun
 }
 
 // wrap returns what to hand to Serve in place of ln.
 func (g *gracefulRun) wrap(ln net.Listener) net.Listener {
-	return &gracefulListener{Listener: ln, draining: &g.draining}
+	wrapped := &gracefulListener{Listener: ln, draining: &g.draining}
+	g.listener.Store(wrapped)
+	return wrapped
 }
 
 // beginDraining records that a shutdown is about to stop the server from accepting.
@@ -841,15 +950,12 @@ func (g *gracefulRun) beginDraining() {
 	g.draining.Store(true)
 }
 
-// beginDraining tells the runs of the app that the shutdown is about to stop the server from
+// beginDrainingLocked tells the runs of the app that the shutdown is about to stop the server from
 // accepting. A shutdown that finds no run, here or when it began (keep), leaves itself for the next
 // run, which takes it in startRun: a Shutdown right after `go app.Listen(...)` can come before
 // Listen has even started. A shutdown that finds a run leaves nothing: a run that starts after it
-// cannot be told from one that serves the app again.
-func (app *App) beginDraining(keep bool) { //nolint:revive // flag-parameter: runShutdown decides it before its hooks run
-	app.mutex.Lock()
-	defer app.mutex.Unlock()
-
+// cannot be told from one that serves the app again. The caller holds app.mutex.
+func (app *App) beginDrainingLocked(keep bool) { //nolint:revive // flag-parameter: decided before the hooks run
 	if len(app.runs) == 0 {
 		if keep {
 			app.shutdownPending = true
@@ -861,20 +967,35 @@ func (app *App) beginDraining(keep bool) { //nolint:revive // flag-parameter: ru
 	}
 }
 
-// shutdown is the shutdown the context asks for. It waits up to timeout for the connections to
-// drain, or without a limit when timeout is not positive.
-func (g *gracefulRun) shutdown(timeout time.Duration) {
-	ctx := context.Background()
-	if timeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, timeout)
-		defer cancel()
+// closeDraining closes the listeners of the draining runs. A shutdown that leaves the server to another one calls it,
+// because that one may not have closed them yet. No shutdown may return while the server still accepts connections.
+func (app *App) closeDraining() {
+	app.mutex.Lock()
+	var listeners []*gracefulListener
+	for run := range app.runs {
+		if ln := run.listener.Load(); ln != nil && run.draining.Load() {
+			listeners = append(listeners, ln)
+		}
 	}
+	app.mutex.Unlock()
 
+	for _, ln := range listeners {
+		_ = ln.Close() //nolint:errcheck // the other shutdown gets the same error from the server, and returns it
+	}
+}
+
+// shutdown is the shutdown the context asks for. It waits up to timeout for the connections to
+// drain, or without a limit when timeout is not positive. The ShutdownDelay does not count. If the
+// master of a prefork child asks for it, only the master limits it.
+func (g *gracefulRun) shutdown(timeout time.Duration) {
 	// The OnPostShutdown hooks are fired by the shutdown with the real error, so we must not
 	// fire them again here or they would run twice. That error is already delivered to those
 	// hooks, so it is intentionally ignored here.
-	_ = g.app.runShutdown(ctx) //nolint:errcheck // error is delivered to OnPostShutdown hooks
+	stop, giveUp := preforkPipe()
+	if stop.Err() != nil {
+		timeout = 0
+	}
+	_ = g.app.runShutdown(giveUp, timeout, false) //nolint:errcheck // error is delivered to OnPostShutdown hooks
 }
 
 // gracefulListener ends Serve once a shutdown of the app is draining, that is, has begun to stop
