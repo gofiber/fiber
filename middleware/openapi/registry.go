@@ -132,8 +132,7 @@ func (reg *schemaRegistry) resolveContent(schema any) map[string]any {
 // SchemaProvider.
 type modelSchema map[string]any
 
-// typeModel stands for a Go type in a modelSchema. Unlike a reflect.Type, which the deep copy of a documented
-// schema would rebuild field by field, a struct with an unexported field is copied as it is.
+// typeModel stands for a Go type in a modelSchema, with what a reflect.Type alone cannot say about it.
 type typeModel struct {
 	t reflect.Type
 	// content marks a value written as JSON, such as an SSE event's data, where a nil element is null.
@@ -515,10 +514,10 @@ func (reg *schemaRegistry) nullableElements(t reflect.Type, schema map[string]an
 // types (see [OneOf]). The method may have a value or a pointer receiver and is called on a zero value, so it
 // must not depend on one.
 //
-// The schema is a generic map. A Go value inside it (a struct, a pointer to one, a slice of them) in a place
-// that holds a schema, such as an item of oneOf, anyOf or allOf, `items`, a property or a discriminator
-// mapping, is replaced by the schema of its type. A struct there is registered under components.schemas,
-// like any model.
+// The schema is a generic map. A Go value inside it (a struct, a pointer to one, a slice of them) or its
+// reflect.Type, in a place that holds a schema, such as an item of oneOf, anyOf or allOf, `items`, a property
+// or a discriminator mapping, is replaced by the schema of its type. A struct there is registered under
+// components.schemas, like any model.
 type SchemaProvider interface {
 	OpenAPISchema() map[string]any
 }
