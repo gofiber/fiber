@@ -677,8 +677,8 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 			}
 		}
 		schema := reg.tupleSchema(schemas)
-		delete(objectMeta, schemaKeyExample) // it is the JSON object
 		applyObjectMeta(schema, objectMeta)
+		reg.dropMisfit(objectMeta, schema, nil)
 		return schema
 	}
 
@@ -698,6 +698,7 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 		schema["example"] = objectExample
 	}
 	applyObjectMeta(schema, objectMeta)
+	reg.dropMisfit(objectMeta, schema, objectExample)
 	return schema
 }
 

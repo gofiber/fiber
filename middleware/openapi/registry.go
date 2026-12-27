@@ -65,8 +65,11 @@ type schemaRegistry struct {
 	naming func(reflect.Type) string
 	// tag is the struct tag that names the fields being described, of a parameter location or a body format. It is
 	// empty for JSON.
-	tag     string
-	dialect dialect
+	tag string
+	// undecided holds the checks of examples that need a component which is not built yet; unbuilt counts those.
+	undecided []func() bool
+	unbuilt   int
+	dialect   dialect
 	// request is set while a request body is converted: its structs leave out the fields bound from the query,
 	// the path, the headers and the cookies, which are parameters.
 	request bool
@@ -188,7 +191,15 @@ func (reg *schemaRegistry) component(key *schemaKey, describe func() map[string]
 		name = reg.claimName(key.t, key)
 		reg.names[*key] = name
 		reg.schemas[name] = nil // reserve the entry so a recursive reference finds the name taken
+		reg.unbuilt++
 		reg.schemas[name] = describe()
+		reg.unbuilt--
+		if reg.unbuilt == 0 {
+			for _, drop := range reg.undecided {
+				drop()
+			}
+			reg.undecided = nil
+		}
 	}
 	return map[string]any{schemaKeyRef: componentsSchemasRef + name}
 }

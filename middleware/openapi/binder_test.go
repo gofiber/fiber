@@ -1304,7 +1304,7 @@ func Test_OpenAPI_CBORArrays(t *testing.T) {
 
 // cborKeys has names that only the rules of cbor tell apart: an integer key is no text key, 01 is the key 1, and a tag
 // with nothing but options counts as one.
-type cborKeys struct { //nolint:govet // the test needs this order of the fields
+type cborKeys struct { //nolint:govet // the test needs this order of the fields; betteralign:ignore
 	_         struct{} `cbor:",toarray"` //nolint:revive // the encoder reads this tag
 	Integer   int      `cbor:"1,keyasint"`
 	Text      string   `cbor:"1"` //nolint:revive // the integer key above is another one
@@ -1330,19 +1330,25 @@ func Test_OpenAPI_CBORArrayKeys(t *testing.T) {
 	require.Equal(t, "\x83\x00\x60\x00", string(body))
 }
 
-type CBORTwiceA struct{ CBORPart }
+// CBORRepeated is the field the diamonds below reach more than once. Its name is a cbor tag, as go vet rejects a
+// repeated json one.
+type CBORRepeated struct {
+	Part int `cbor:"part"`
+}
 
-type CBORTwiceB struct{ CBORPart }
+type CBORTwiceA struct{ CBORRepeated }
+
+type CBORTwiceB struct{ CBORRepeated }
 
 type CBORDeepC struct{ CBORDeeper }
 
-type CBORDeeper struct{ CBORPart }
+type CBORDeeper struct{ CBORRepeated }
 
-// cborDiamond reaches CBORPart twice at one depth, which cbor ignores, and once below it.
+// cborDiamond reaches CBORRepeated twice at one depth, which cbor ignores, and once below it.
 type cborDiamond struct {
 	_ struct{} `cbor:",toarray"` //nolint:revive // the encoder reads this tag
 	CBORTwiceA
-	CBORTwiceB //nolint:govet // the test needs the same field twice
+	CBORTwiceB
 	CBORDeepC
 }
 
@@ -1358,7 +1364,7 @@ func Test_OpenAPI_CBORArrayOfADiamond(t *testing.T) {
 	body, err := cbor.Marshal(cborDiamond{})
 	require.NoError(t, err)
 	require.Equal(t, "\x81\x00", string(body))
-	body, err = json.Marshal(cborDiamond{})
+	body, err = json.Marshal(cborDiamond{}) //nolint:musttag // only a cbor tag: JSON drops the field under any name
 	require.NoError(t, err)
 	require.Equal(t, "{}", string(body))
 }
@@ -1388,7 +1394,7 @@ func Test_OpenAPI_CBORArrayOfAnEmbeddedTime(t *testing.T) {
 
 type typedCBORDiamond struct {
 	CBORTwiceA
-	CBORTwiceB //nolint:govet // the test needs the same field twice
+	CBORTwiceB
 	CBORDeepC
 	Own int `json:"own" cbor:"own"`
 }
@@ -1491,7 +1497,7 @@ func Test_OpenAPI_TypedCBORArrays(t *testing.T) {
 type typedArrayDiamond struct {
 	_ struct{} `cbor:",toarray"` //nolint:revive // the encoder reads this tag
 	CBORTwiceA
-	CBORTwiceB //nolint:govet // the test needs the same field twice
+	CBORTwiceB
 	CBORDeepC
 	Own int `json:"own"`
 }
@@ -1537,6 +1543,285 @@ func Test_OpenAPI_TypedCBORArrayValues(t *testing.T) {
 	require.Panics(t, func() {
 		Typed(app, fiber.MethodPost, "/strict", func(_ fiber.Ctx, _ *cborDiamond) (*userResponse, error) { return &userResponse{}, nil }, WithStrictBody())
 	}, "the route has no JSON body")
+}
+
+type (
+	exampleTime struct {
+		_  struct{}  `openapi:"example:{\"at\":\"2020-01-01T00:00:00Z\",\"id\":1}"` //nolint:revive // the document reads this tag
+		At time.Time `json:"at" msgpack:"at" xml:"at" form:"at"`
+		ID int       `json:"id" msgpack:"id" xml:"id" form:"id" openapi:"example:5"`
+	}
+	exampleNames struct {
+		_     struct{}     `openapi:"example:{\"items\":[{\"id\":1}]}"` //nolint:revive // the document reads this tag
+		Items []plainNames `json:"items" cbor:"items" msgpack:"items" xml:"items" form:"items"`
+		Count int          `json:"count" cbor:"count" msgpack:"count" xml:"count" form:"count" openapi:"example:5"`
+	}
+	// exampleBytes has names in no format but these, for which its example is.
+	exampleBytes struct {
+		_  struct{}        `openapi:"example:{\"ip\":\"127.0.0.1\",\"map\":{\"a\":null},\"n\":1.5}"` //nolint:revive // the document reads this tag
+		M  map[string]*int `cbor:"map" msgpack:"map" xml:"map"`
+		IP net.IP          `cbor:"ip" msgpack:"ip" xml:"ip"`
+		N  float64         `cbor:"n" msgpack:"n" xml:"n" openapi:"example:5"`
+	}
+)
+
+func Test_OpenAPI_StructExampleFitsTheFormat(t *testing.T) {
+	t.Parallel()
+	mediaTypes := []string{
+		fiber.MIMEApplicationJSON, fiber.MIMEApplicationCBOR, fiber.MIMEApplicationMsgPack, fiber.MIMEApplicationXML, fiber.MIMEApplicationForm,
+	}
+	schemas := componentsOf(t, rfSpec(t, func(app *fiber.App) {
+		Doc(app.Post("/time", listUsers)).Accepts(exampleTime{}, mediaTypes...)
+		Doc(app.Post("/names", listUsers)).Accepts(exampleNames{}, mediaTypes...)
+		Doc(app.Post("/bytes", listUsers)).Accepts(exampleBytes{}, mediaTypes[1:4]...)
+	}))
+	withTime := map[string]any{"at": "2020-01-01T00:00:00Z", "id": 1.0}
+	names := map[string]any{"items": []any{map[string]any{"id": 1.0}}}
+	withBytes := map[string]any{"ip": "127.0.0.1", "map": map[string]any{"a": nil}, "n": 1.5}
+	// The examples of the fields stand in for one that does not fit.
+	id, count, n := map[string]any{"id": 5.0}, map[string]any{"count": 5.0}, map[string]any{"n": 5.0}
+	for component, want := range map[string]map[string]any{
+		"exampleTime": withTime, "exampleTime_cbor": id, "exampleTime_msgpack": withTime, "exampleTime_xml": withTime, "exampleTime_form": withTime,
+		// MessagePack, XML and forms know the ID of an item by its Go name.
+		"exampleNames": names, "exampleNames_cbor": names, "exampleNames_msgpack": count, "exampleNames_xml": count, "exampleNames_form": count,
+		"exampleBytes_cbor": n, "exampleBytes_msgpack": n, "exampleBytes_xml": withBytes,
+	} {
+		require.Equal(t, want, schemas[component]["example"], component)
+	}
+}
+
+func Test_OpenAPI_StructExampleFitsNestedStruct(t *testing.T) {
+	t.Parallel()
+	type inner struct {
+		At time.Time `json:"at"`
+	}
+	type nullable struct {
+		_     struct{} `openapi:"example:{\"inner\":{\"at\":\"2020-01-01T00:00:00Z\"}}"` //nolint:revive // the document reads this tag
+		Inner *inner   `json:"inner"`
+	}
+	type described struct {
+		_     struct{} `openapi:"example:{\"inner\":{\"at\":\"2020-01-01T00:00:00Z\"}}"` //nolint:revive // the document reads this tag
+		Inner inner    `json:"inner" openapi:"description:the inner one"`
+	}
+	type null struct {
+		_     struct{} `openapi:"example:{\"inner\":null}"` //nolint:revive // the document reads this tag
+		Inner *inner   `json:"inner"`
+	}
+	withTime := map[string]any{"inner": map[string]any{"at": "2020-01-01T00:00:00Z"}}
+	for _, version := range []string{"3.0.3", "3.1.0"} {
+		schemas := componentsOf(t, rfSpec(t, func(app *fiber.App) {
+			for path, model := range map[string]any{"/nullable": nullable{}, "/described": described{}, "/null": null{}} {
+				Doc(app.Post(path, listUsers)).Accepts(model, fiber.MIMEApplicationJSON, fiber.MIMEApplicationCBOR)
+			}
+		}, Config{OpenAPIVersion: version}))
+		for _, name := range []string{"nullable", "described"} {
+			require.Equal(t, withTime, schemas[name]["example"], "%s in %s", name, version)
+			require.NotContains(t, schemas[name+"_cbor"], "example", "CBOR writes the time as a number: %s in %s", name, version)
+		}
+		require.Equal(t, map[string]any{"inner": nil}, schemas["null_cbor"]["example"], version)
+	}
+}
+
+type (
+	// loopPet is described by structs that embed it, and so take over its OpenAPISchema.
+	loopPet struct {
+		Kind string `json:"kind" xml:"kind"`
+	}
+	loopCat struct {
+		loopPet
+		Meow bool `json:"meow" xml:"meow"`
+	}
+	loopDog struct {
+		loopPet
+		Bark bool `json:"bark" xml:"bark"`
+	}
+)
+
+func (loopPet) OpenAPISchema() map[string]any { return OneOf(loopCat{}, loopDog{}) }
+
+type (
+	exampleBase struct {
+		ID int `json:"id" xml:"id"`
+	}
+	exampleExtra struct {
+		Name string `json:"name" xml:"name"`
+	}
+	exampleParts struct{}
+)
+
+func (exampleParts) OpenAPISchema() map[string]any { return AllOf(exampleBase{}, exampleExtra{}) }
+
+func Test_OpenAPI_StructExampleOfAllOf(t *testing.T) {
+	t.Parallel()
+	type owner struct {
+		_     struct{}     `openapi:"example:{\"parts\":{\"id\":1,\"name\":\"a\"}}"` //nolint:revive // the document reads this tag
+		Parts exampleParts `json:"parts" xml:"parts"`
+	}
+	for _, version := range []string{"3.0.3", "3.1.0"} {
+		schemas := componentsOf(t, rfSpec(t, func(app *fiber.App) {
+			Doc(app.Post("/owner", listUsers)).Accepts(owner{}, fiber.MIMEApplicationJSON, fiber.MIMEApplicationXML)
+		}, Config{OpenAPIVersion: version}))
+		require.Equal(t, schemas["owner"]["example"], schemas["owner_xml"]["example"], version)
+		require.Contains(t, schemas["owner_xml"], "example", version)
+	}
+}
+
+// Test_OpenAPI_StructExampleOfARecursiveOneOf pins that a oneOf that leads back to itself does not recurse until the
+// stack overflows, which ends the process.
+func Test_OpenAPI_StructExampleOfARecursiveOneOf(t *testing.T) {
+	t.Parallel()
+	type owner struct {
+		_    struct{} `openapi:"example:{\"name\":\"bob\",\"pet\":{\"kind\":\"cat\"}}"` //nolint:revive // the document reads this tag
+		Name string   `json:"name" xml:"name"`
+		Pet  loopPet  `json:"pet" xml:"pet"`
+	}
+	schemas := componentsOf(t, rfSpec(t, func(app *fiber.App) {
+		Doc(app.Post("/owner", listUsers)).Accepts(owner{}, fiber.MIMEApplicationJSON, fiber.MIMEApplicationXML)
+	}))
+	require.Contains(t, schemas["owner_xml"], "example")
+}
+
+type (
+	loopNode struct {
+		_     struct{}  `openapi:"example:{\"id\":1,\"child\":{\"id\":2}}"` //nolint:revive // the document reads this tag
+		Child *loopNode `json:"child" xml:"child" msgpack:"child"`
+		ID    int       `json:"id" xml:"id" openapi:"example:5"`
+	}
+	// loopOuter and loopInner lead to each other: the example of the inner one has a name of the outer one.
+	loopOuter struct {
+		Inner *loopInner `json:"inner" xml:"inner" msgpack:"inner"`
+		ID    int        `json:"id" xml:"id"`
+	}
+	loopInner struct {
+		_     struct{}   `openapi:"example:{\"outer\":{\"id\":1}}"` //nolint:revive // the document reads this tag
+		Outer *loopOuter `json:"outer" xml:"outer" msgpack:"outer"`
+	}
+)
+
+type (
+	// loopHolder and loopTuple lead to each other, and the example of the tuple is copied into that of the holder.
+	loopHolder struct {
+		Tuple *loopTuple `cbor:"tuple"`
+		Count int        `cbor:"count" openapi:"example:5"`
+		ID    int        `json:"id" cbor:"ID"`
+	}
+	loopTuple struct {
+		_    struct{}    `cbor:",toarray" openapi:"example:[{\"id\":1}]"` //nolint:revive // the document reads this tag
+		Back *loopHolder `json:"back"`
+	}
+)
+
+func Test_OpenAPI_StructExampleOfARecursiveTuple(t *testing.T) {
+	t.Parallel()
+	schemas := componentsOf(t, rfSpec(t, func(app *fiber.App) {
+		Doc(app.Post("/holder", listUsers)).Accepts(loopHolder{}, fiber.MIMEApplicationCBOR)
+	}))
+	require.NotContains(t, schemas["loopTuple_cbor"], "example")
+	require.Equal(t, map[string]any{"count": 5.0}, schemas["loopHolder_cbor"]["example"])
+}
+
+// Test_OpenAPI_StructExampleOfARecursiveStruct pins that an example is checked against the components that were not
+// built yet when its own was: MessagePack knows ID by its Go name.
+func Test_OpenAPI_StructExampleOfARecursiveStruct(t *testing.T) {
+	t.Parallel()
+	mediaTypes := []string{fiber.MIMEApplicationJSON, fiber.MIMEApplicationXML, fiber.MIMEApplicationMsgPack}
+	schemas := componentsOf(t, rfSpec(t, func(app *fiber.App) {
+		Doc(app.Post("/node", listUsers)).Accepts(loopNode{}, mediaTypes...)
+		Doc(app.Post("/outer", listUsers)).Accepts(loopOuter{}, mediaTypes...)
+	}))
+	for _, name := range []string{"loopNode", "loopInner"} {
+		require.Contains(t, schemas[name], "example")
+		require.Equal(t, schemas[name]["example"], schemas[name+"_xml"]["example"])
+	}
+	require.Equal(t, map[string]any{"ID": 5.0}, schemas["loopNode_msgpack"]["example"])
+	require.NotContains(t, schemas["loopInner_msgpack"], "example")
+	require.Equal(t, map[string]any{"inner": map[string]any{}}, schemas["loopOuter_msgpack"]["example"], "it has the example of the inner one")
+}
+
+// Test_OpenAPI_ExampleOfSharedComponents pins that a component is checked once: each of these has the next one twice,
+// so following every reference takes 2^64 checks.
+func Test_OpenAPI_ExampleOfSharedComponents(t *testing.T) {
+	t.Parallel()
+	reg := &schemaRegistry{schemas: map[string]map[string]any{"64": {"type": "object", "properties": map[string]any{"id": integerSchema}}}}
+	for i := range 64 {
+		next := componentRef(strconv.Itoa(i + 1))
+		reg.schemas[strconv.Itoa(i)] = map[string]any{"allOf": []any{next, next}}
+	}
+	require.True(t, newExampleCheck(reg).fits(map[string]any{"id": 1.0}, componentRef("0"), ""))
+	require.False(t, newExampleCheck(reg).fits(map[string]any{"id": "a"}, componentRef("0"), ""))
+}
+
+func Test_OpenAPI_ExampleFitsSchema(t *testing.T) {
+	t.Parallel()
+	object := map[string]any{"type": "object", "properties": map[string]any{"on": map[string]any{"type": "boolean"}}}
+	reg := &schemaRegistry{
+		schemas:       map[string]map[string]any{"object": object},
+		configSchemas: map[string]any{"configured": stringSchema},
+	}
+	nullable := map[string]any{"anyOf": []any{componentRef("object"), map[string]any{"type": "null"}}}
+	tuple := map[string]any{"type": "array", "prefixItems": []any{integerSchema, stringSchema}, "items": stringSchema}
+	scalars := map[string]any{"type": []string{"string", "integer"}}
+	withID := map[string]any{"type": "object", "properties": map[string]any{"id": integerSchema}}
+	reg.schemas["loop"] = map[string]any{"allOf": []any{componentRef("loop"), withID}}
+	parts := map[string]any{"allOf": []any{componentRef("object"), withID}}
+	extended := map[string]any{"allOf": []any{componentRef("object")}, "properties": withID["properties"]}
+	variants := map[string]any{"oneOf": []any{componentRef("object")}, "properties": withID["properties"]}
+	labels := map[string]any{"type": "object", "properties": withID["properties"], "additionalProperties": stringSchema}
+	for _, tc := range []struct {
+		value  any
+		schema map[string]any
+		fits   bool
+	}{
+		{value: map[string]any{"on": true}, schema: componentRef("object"), fits: true},
+		{value: map[string]any{"on": 1.0}, schema: componentRef("object")},
+		{value: map[string]any{}, schema: componentRef("unfinished"), fits: true},
+		{value: map[string]any{}, schema: nullable, fits: true},
+		{value: map[string]any{"off": true}, schema: nullable},
+		{value: map[string]any{}, schema: stringSchema},
+		{value: nil, schema: nullable, fits: true},
+		{value: nil, schema: map[string]any{"type": []any{"string", "null"}}, fits: true},
+		{value: nil, schema: stringSchema},
+		{value: nil, schema: map[string]any{"type": "string", "nullable": true}, fits: true},
+		{value: nil, schema: map[string]any{"type": "string", "nullable": false}},
+		{value: []any{1.0}, schema: map[string]any{"type": "array", "minItems": 2.0}},
+		{value: []any{1.0}, schema: map[string]any{"type": "array", "maxItems": int64(0)}},
+		{value: 1.5, schema: integerSchema},
+		{value: []any{1.0, "a"}, schema: map[string]any{"type": "array", "items": integerSchema}},
+		{value: []any{1.0, "a"}, schema: tuple, fits: true},
+		{value: []any{"a", "a"}, schema: tuple},
+		{value: []any{1.0, "a", true}, schema: tuple},
+		{value: []any{1.0}, schema: reg.tupleSchema([]any{integerSchema}), fits: true},
+		{value: []any{}, schema: reg.tupleSchema([]any{integerSchema})},
+		{value: []any{1.0, 1.0}, schema: reg.tupleSchema([]any{integerSchema})},
+		{value: "a", schema: componentRef("configured"), fits: true},
+		{value: 1.0, schema: componentRef("configured")},
+		{value: map[string]any{"id": 1.0}, schema: componentRef("loop"), fits: true},
+		{value: map[string]any{"off": true}, schema: componentRef("loop")},
+		{value: "a", schema: scalars, fits: true},
+		{value: 1.0, schema: scalars, fits: true},
+		{value: 1.5, schema: scalars},
+		{value: true, schema: scalars},
+		{value: "YQ==", schema: map[string]any{"type": "string", "format": "byte"}, fits: true},
+		{value: "YQ==", schema: map[string]any{"type": "integer", "format": "byte"}},
+		{value: map[string]any{"on": true, "id": 1.0}, schema: parts, fits: true},
+		{value: map[string]any{"on": true, "id": "a"}, schema: parts},
+		{value: map[string]any{"on": true, "off": true}, schema: parts},
+		{value: map[string]any{"on": true, "off": true}, schema: map[string]any{"allOf": []any{withID, componentRef("unfinished")}}, fits: true},
+		{value: map[string]any{"on": true, "id": 1.0}, schema: extended, fits: true},
+		{value: map[string]any{"on": true, "off": true}, schema: extended},
+		{value: map[string]any{"on": true, "id": 1.0}, schema: map[string]any{"$ref": "#/components/schemas/object", "properties": withID["properties"]}, fits: true},
+		{value: map[string]any{"off": true}, schema: map[string]any{"anyOf": []any{withID, map[string]any{}}}, fits: true},
+		{value: map[string]any{"off": true}, schema: map[string]any{"anyOf": []any{withID, map[string]any{"type": "null"}}}},
+		{value: map[string]any{"off": true}, schema: map[string]any{"allOf": []any{withID, map[string]any{}}}},
+		{value: map[string]any{"on": true, "id": 1.0}, schema: variants, fits: true},
+		{value: map[string]any{"off": true, "id": 1.0}, schema: variants},
+		{value: map[string]any{"on": true}, schema: map[string]any{"type": "object", "properties": map[string]any{}}},
+		{value: map[string]any{"id": 1.0, "label": "a"}, schema: labels, fits: true},
+		{value: map[string]any{"id": 1.0, "label": 1.0}, schema: labels},
+		{value: map[string]any{"id": 1.0}, schema: map[string]any{"type": "object", "additionalProperties": false}},
+	} {
+		require.Equal(t, tc.fits, newExampleCheck(reg).fits(tc.value, tc.schema, ""), "%v in %v", tc.value, tc.schema)
+	}
 }
 
 // expectWireType checks that the body of mediaType documents the property "value" of model as want, that marshal writes
