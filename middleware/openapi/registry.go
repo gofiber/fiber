@@ -503,8 +503,6 @@ func (reg *schemaRegistry) differsFromJSON(t reflect.Type, tag string) bool {
 		inJSON, info := parseJSONTag(field, tagJSON), parseJSONTag(field, tag)
 		if embedded := field.Anonymous && derefType(field.Type).Kind() == reflect.Struct; !embedded {
 			inJSON.name, info.name = cmp.Or(inJSON.name, field.Name), cmp.Or(info.name, field.Name)
-		} else if tag == tagXML {
-			info.name = "" // its fields are promoted whatever the tag says, as they are elsewhere without a name
 		}
 		return field.IsExported() && (inJSON.skip != info.skip || inJSON.name != info.name)
 	}

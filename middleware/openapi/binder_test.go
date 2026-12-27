@@ -1519,6 +1519,20 @@ type xmlNotNamed struct {
 	Other      xml.Name  `xml:"other"`
 }
 
+type xmlHiddenEmbed struct {
+	XMLDeeper `openapi:"-"`
+	XMLShallow
+}
+
+// XMLName is embedded under the name of the field that names the root.
+type XMLName struct {
+	Other xml.Name `xml:"other"`
+}
+
+type xmlEmbeddedName struct {
+	XMLName `xml:"ignored"`
+}
+
 type xmlHiddenName struct {
 	XMLName xml.Name `xml:"hidden" openapi:"-"`
 	Other   xml.Name `xml:"other"`
@@ -1540,6 +1554,8 @@ func Test_OpenAPI_XMLRootName(t *testing.T) {
 	}{
 		{model: xmlDeepFirst{}, root: map[string]any{"name": "deep"}, body: "<deep><other></other></deep>"},
 		{model: xmlShallowFirst{}, root: map[string]any{"name": "shallow"}, body: "<shallow><other></other></shallow>"},
+		{model: xmlHiddenEmbed{}, body: "<deep><other></other></deep>"},
+		{model: xmlEmbeddedName{}, body: "<xmlEmbeddedName><other></other></xmlEmbeddedName>"},
 		{model: xmlHiddenName{}, body: "<hidden><other></other></hidden>"},
 		{model: XMLLoop{}},
 		{model: xmlNotNamed{}, body: "<xmlNotNamed><other></other></xmlNotNamed>"},
@@ -1560,6 +1576,25 @@ func Test_OpenAPI_XMLRootName(t *testing.T) {
 			require.Equal(t, tc.body, string(body))
 		})
 	}
+}
+
+type XMLSearch struct {
+	Query string `query:"q"`
+	Text  string `xml:"text"`
+}
+
+type xmlEmbedsQuery struct {
+	XMLSearch `xml:",any"`
+}
+
+func Test_OpenAPI_XMLEmbeddedQueryParameter(t *testing.T) {
+	t.Parallel()
+	spec := rfSpec(t, func(app *fiber.App) {
+		Doc(app.Post("/x", listUsers)).Accepts(xmlEmbedsQuery{}, fiber.MIMEApplicationXML).
+			Returns(fiber.StatusOK, xmlEmbedsQuery{}, fiber.MIMEApplicationXML)
+	})
+	_, schema := formEntry(t, spec, "/x", fiber.MIMEApplicationXML)
+	require.Equal(t, []any{"text"}, schema["required"])
 }
 
 // xmlAttr writes a text of its own, but only as an attribute.

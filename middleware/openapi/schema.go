@@ -295,7 +295,7 @@ func xmlRootName(t reflect.Type, seen map[reflect.Type]bool) (string, bool) {
 		return "", false
 	}
 	seen[t] = true
-	if field, ok := t.FieldByName(xmlRootField); ok && len(field.Index) == 1 && field.Tag.Get(tagXML) != "-" {
+	if field, ok := t.FieldByName(xmlRootField); ok && len(field.Index) == 1 && !field.Anonymous && field.Tag.Get(tagXML) != "-" {
 		if hiddenField(&field) {
 			return "", true
 		}
@@ -309,6 +309,9 @@ func xmlRootName(t reflect.Type, seen map[reflect.Type]bool) (string, bool) {
 			continue
 		}
 		if name, ok := xmlRootName(embedded, seen); ok {
+			if hiddenField(&field) {
+				name = ""
+			}
 			return name, true
 		}
 	}
@@ -530,7 +533,7 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 				if field.Name == "_" {
 					continue
 				}
-				if field.Name == xmlRootField && reg.tagKey() == tagXML {
+				if field.Name == xmlRootField && !field.Anonymous && reg.tagKey() == tagXML {
 					continue // names the element
 				}
 
@@ -540,9 +543,6 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 
 				tagInfo, embeddedType := parseJSONTag(&field, reg.tagKey()), derefType(field.Type)
 				embedded := field.Anonymous && embeddedType.Kind() == reflect.Struct
-				if embedded && reg.tagKey() == tagXML && field.Tag.Get(tagXML) != "-" {
-					tagInfo = jsonTagInfo{} // encoding/xml flattens an embedded struct whatever its tag says
-				}
 				if tagInfo.skip {
 					continue
 				}
@@ -740,6 +740,9 @@ func parseJSONTag(field *reflect.StructField, key string) jsonTagInfo {
 	}
 	if tag == "-" {
 		return jsonTagInfo{skip: true}
+	}
+	if key == tagXML && embedsStruct(field) {
+		return jsonTagInfo{} // encoding/xml flattens an embedded struct whatever its tag says
 	}
 	name, opts, _ := utils.CutByte(tag, ',')
 	// Unusual names are resolved against the running encoding/json.
