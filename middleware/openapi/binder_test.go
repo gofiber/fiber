@@ -1330,6 +1330,39 @@ func Test_OpenAPI_CBORArrayKeys(t *testing.T) {
 	require.Equal(t, "\x83\x00\x60\x00", string(body))
 }
 
+type CBORTwiceA struct{ CBORPart }
+
+type CBORTwiceB struct{ CBORPart }
+
+type CBORDeepC struct{ CBORDeeper }
+
+type CBORDeeper struct{ CBORPart }
+
+// cborDiamond reaches CBORPart twice at one depth, which cbor ignores, and once below it.
+type cborDiamond struct {
+	_ struct{} `cbor:",toarray"` //nolint:revive // the encoder reads this tag
+	CBORTwiceA
+	CBORTwiceB //nolint:govet // the test needs the same field twice
+	CBORDeepC
+}
+
+func Test_OpenAPI_CBORArrayOfADiamond(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	Doc(app.Post("/x", listUsers)).Accepts(cborDiamond{}, fiber.MIMEApplicationCBOR, fiber.MIMEApplicationJSON)
+	spec := modelSpec(t, app)
+	_, schema := formEntry(t, spec, "/x", fiber.MIMEApplicationCBOR)
+	require.Equal(t, []any{map[string]any{"type": "integer", "title": "part"}}, schema["prefixItems"])
+	_, schema = formEntry(t, spec, "/x", fiber.MIMEApplicationJSON)
+	require.Empty(t, schema["properties"], "encoding/json drops the deeper one too")
+	body, err := cbor.Marshal(cborDiamond{})
+	require.NoError(t, err)
+	require.Equal(t, "\x81\x00", string(body))
+	body, err = json.Marshal(cborDiamond{})
+	require.NoError(t, err)
+	require.Equal(t, "{}", string(body))
+}
+
 // cborSelfDecoding decodes its own JSON, so a typed route decodes any body into the type itself.
 type cborSelfDecoding struct {
 	_  struct{} `cbor:",toarray"` //nolint:revive // the encoder reads this tag

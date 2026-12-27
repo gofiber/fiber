@@ -1934,6 +1934,8 @@ these types differ from the table above:
 For a field that differs, the `example`, `enum`, `default`, `format` and `pattern`
 of its `openapi` tag are left out of the CBOR schema, as they describe the JSON
 value. A zero `time.Time` is written as `null`: tag it `omitzero` or use a pointer.
+A schema cannot tell an integer key (`cbor:"1,keyasint"`) from the text key `"1"`,
+so an object with both documents neither.
 
 The items of such an array have the order of the fields and carry their names as
 `title`. A field that is hidden, or in a request read from elsewhere than the body,
