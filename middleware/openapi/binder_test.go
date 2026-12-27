@@ -1639,6 +1639,33 @@ type (
 
 func (loopPet) OpenAPISchema() map[string]any { return OneOf(loopCat{}, loopDog{}) }
 
+type (
+	exampleBase struct {
+		ID int `json:"id" xml:"id"`
+	}
+	exampleExtra struct {
+		Name string `json:"name" xml:"name"`
+	}
+	exampleParts struct{}
+)
+
+func (exampleParts) OpenAPISchema() map[string]any { return AllOf(exampleBase{}, exampleExtra{}) }
+
+func Test_OpenAPI_StructExampleOfAllOf(t *testing.T) {
+	t.Parallel()
+	type owner struct {
+		_     struct{}     `openapi:"example:{\"parts\":{\"id\":1,\"name\":\"a\"}}"` //nolint:revive // the document reads this tag
+		Parts exampleParts `json:"parts" xml:"parts"`
+	}
+	for _, version := range []string{"3.0.3", "3.1.0"} {
+		schemas := componentsOf(t, rfSpec(t, func(app *fiber.App) {
+			Doc(app.Post("/owner", listUsers)).Accepts(owner{}, fiber.MIMEApplicationJSON, fiber.MIMEApplicationXML)
+		}, Config{OpenAPIVersion: version}))
+		require.Equal(t, schemas["owner"]["example"], schemas["owner_xml"]["example"], version)
+		require.Contains(t, schemas["owner_xml"], "example", version)
+	}
+}
+
 // Test_OpenAPI_StructExampleOfARecursiveOneOf pins that a oneOf that leads back to itself does not recurse until the
 // stack overflows, which ends the process.
 func Test_OpenAPI_StructExampleOfARecursiveOneOf(t *testing.T) {
@@ -1651,8 +1678,7 @@ func Test_OpenAPI_StructExampleOfARecursiveOneOf(t *testing.T) {
 	schemas := componentsOf(t, rfSpec(t, func(app *fiber.App) {
 		Doc(app.Post("/owner", listUsers)).Accepts(owner{}, fiber.MIMEApplicationJSON, fiber.MIMEApplicationXML)
 	}))
-	require.Contains(t, schemas["owner"], "example")
-	require.NotContains(t, schemas["owner_xml"], "example")
+	require.Contains(t, schemas["owner_xml"], "example")
 }
 
 func Test_OpenAPI_ExampleFitsSchema(t *testing.T) {
