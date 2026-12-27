@@ -182,6 +182,8 @@ func Test_OpenAPI_SettingsPerRoute(t *testing.T) {
 func Test_OpenAPI_MiddlewareSettings(t *testing.T) {
 	t.Parallel()
 	limited := limiter.New(limiter.Config{DisableHeaders: true})
+	replacedSession, store := session.NewWithStore(session.Config{Extractor: extractors.FromHeader("X-Session")})
+	store.Extractor = extractors.FromCookie("sid")
 	byDefault := []any{requestid.New(), cache.New(), responsetime.New(), idempotency.New(), limiter.New(), csrf.New(), session.New(), listUsers}
 	for _, tc := range []struct {
 		handler  fiber.Handler
@@ -213,6 +215,10 @@ func Test_OpenAPI_MiddlewareSettings(t *testing.T) {
 			name: "csrf from one of two", handler: csrf.New(csrf.Config{Extractor: extractors.Chain(extractors.FromHeader("X-Token"), extractors.FromForm("t"))}),
 			params: map[string]bool{"header:X-Token": false}, statuses: []string{"200", "403"},
 		},
+		{
+			name: "csrf from one header, named twice", handler: csrf.New(csrf.Config{Extractor: extractors.Chain(extractors.FromHeader("X-Token"), extractors.FromHeader("x-token"))}),
+			params: map[string]bool{"header:X-Token": true}, statuses: []string{"200", "403"},
+		},
 		{name: "csrf, configured", handler: csrf.New(csrf.Config{Extractor: extractors.FromForm("t")}), cfg: Config{CSRFHeader: "X-Edge-Token"}, params: map[string]bool{"header:X-Edge-Token": true}, statuses: []string{"200", "403"}},
 		{name: "csrf without a token", handler: csrf.NewCrossOriginProtection(), statuses: []string{"200", "403"}},
 		{name: "session in a header", handler: session.New(session.Config{Extractor: extractors.FromHeader("X-Session")}), params: map[string]bool{"header:X-Session": false}, headers: []string{"X-Session"}},
@@ -220,6 +226,7 @@ func Test_OpenAPI_MiddlewareSettings(t *testing.T) {
 			name: "session of a store", handler: session.New(session.Config{Store: session.NewStore(session.Config{Extractor: extractors.FromHeader("X-Session")})}),
 			params: map[string]bool{"header:X-Session": false}, headers: []string{"X-Session"},
 		},
+		{name: "session whose store got another extractor", handler: replacedSession, params: map[string]bool{"cookie:sid": false}, headers: []string{"Set-Cookie"}},
 		{name: "session read from a query parameter only", handler: session.New(session.Config{Extractor: extractors.FromQuery("sid")}), params: map[string]bool{"query:sid": false}},
 		{
 			name: "session in a cookie or a header", handler: session.New(session.Config{Extractor: extractors.Chain(extractors.FromCookie("sid"), extractors.FromHeader("X-Session"))}),
@@ -284,6 +291,9 @@ func Test_OpenAPI_HealthcheckSettings(t *testing.T) {
 		require.Equal(t, []string{mediaType}, mediaTypes(spec, path, "503"), path)
 	}
 	app = fiber.New()
+	app.Get("/two", healthcheck.New(), healthcheck.New(healthcheck.Config{ResponseFormat: healthcheck.FormatJSON}))
+	require.Equal(t, []string{fiber.MIMETextPlainCharsetUTF8}, mediaTypes(modelSpec(t, app), "/two", "200"), "the first one answers")
+	app = fiber.New()
 	app.Get("/json", healthcheck.New(healthcheck.Config{ResponseFormat: healthcheck.FormatJSON}))
 	for _, produces := range []string{fiber.MIMEApplicationXML, fiber.MIMETextPlainCharsetUTF8} {
 		data, err := Generate(app, Config{HealthcheckProduces: produces})
@@ -320,6 +330,10 @@ func Test_OpenAPI_SettingsAddUp(t *testing.T) {
 		}},
 		{name: "a token and the origin", outer: []any{csrf.New()}, inner: []any{csrf.NewCrossOriginProtection()}, params: map[string]bool{"header:X-Csrf-Token": true}, status: fiber.StatusForbidden},
 		{name: "two tokens", outer: []any{csrf.New()}, inner: []any{csrf.New(csrf.Config{Extractor: extractors.FromHeader("X-Token")})}, params: map[string]bool{"header:X-Csrf-Token": true, "header:X-Token": true}, status: fiber.StatusForbidden},
+		{
+			name: "a token and one that a form can hold too", outer: []any{csrf.New()}, status: fiber.StatusForbidden, params: map[string]bool{"header:X-Csrf-Token": true},
+			inner: []any{csrf.New(csrf.Config{Extractor: extractors.Chain(extractors.FromHeader("x-csrf-token"), extractors.FromForm("t"))})},
+		},
 		{name: "a limit and a silent one", outer: []any{limiter.New()}, inner: []any{limiter.New(limiter.Config{DisableHeaders: true})}, headers: []string{"X-RateLimit-Limit", "X-RateLimit-Remaining", "X-RateLimit-Reset"}, check: func(t *testing.T, op map[string]any) {
 			t.Helper()
 			require.Contains(t, chainHeaders(t, chainResponses(t, op)["429"]), fiber.HeaderRetryAfter)
@@ -362,12 +376,15 @@ func Test_OpenAPI_DeprecationDatePasses(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
 	app.Get("/later", deprecation.New(deprecation.Config{Deprecation: time.Now().Add(time.Hour)}), listUsers)
-	app.Get("/soon", deprecation.New(deprecation.Config{Deprecation: time.Now().Add(time.Second)}), listUsers)
+	soon := time.Now().Add(time.Second)
+	app.Get("/soon", deprecation.New(deprecation.Config{Deprecation: soon}), listUsers)
 	app.Use(New())
 	deprecated := func(path string) bool {
 		return modelOperation(t, mountedSpec(t, app), path, "get")["deprecated"] != nil
 	}
-	require.False(t, deprecated("/soon"))
+	if early := deprecated("/soon"); time.Now().Before(soon) { // a slow machine can take longer than that
+		require.False(t, early)
+	}
 	require.Eventually(t, func() bool { return deprecated("/soon") }, 10*time.Second, 50*time.Millisecond)
 	require.False(t, deprecated("/later"))
 }
@@ -689,6 +706,9 @@ func Test_OpenAPI_ProblemDetailsAndRefusals(t *testing.T) {
 		{name: "keyauth", handler: chainKeyAuth(), status: fiber.StatusUnauthorized, want: text},
 		{name: "keyauth, by the app", status: fiber.StatusUnauthorized, want: problem, handler: keyauth.New(keyauth.Config{
 			Validator: valid, ErrorHandler: func(fiber.Ctx, error) error { return fiber.ErrUnauthorized },
+		})},
+		{name: "keyauth, by its own handler", status: fiber.StatusUnauthorized, want: text, handler: keyauth.New(keyauth.Config{
+			Validator: valid, ErrorHandler: keyauth.ConfigDefault.ErrorHandler,
 		})},
 		{name: "basicauth", handler: chainBasicAuth(), status: fiber.StatusUnauthorized, want: text},
 		{name: "basicauth, by the app", handler: basicauth.New(basicauth.Config{Unauthorized: returns(fiber.ErrUnauthorized)}), status: fiber.StatusUnauthorized, want: problem},

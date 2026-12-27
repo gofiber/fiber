@@ -113,7 +113,7 @@ func middlewareParameters(method string, facts *routeFacts, cfg *Config) []Route
 	var parameters []RouteParameter
 	add := func(parameter RouteParameter) {
 		for i := range parameters {
-			if known := &parameters[i]; known.In == parameter.In && known.Name == parameter.Name {
+			if known := &parameters[i]; parameterIdentity(known.In, known.Name) == parameterIdentity(parameter.In, parameter.Name) {
 				known.Required = known.Required || parameter.Required // two instances read it
 				return
 			}
@@ -201,8 +201,8 @@ func sessionSources(cfg *Config, info *handlerinfo.Info) []handlerinfo.Source {
 		return []handlerinfo.Source{{Kind: extractors.SourceHeader, Key: cfg.SessionLookup.Name}}
 	case cfg.SessionLookup != nil:
 		return []handlerinfo.Source{{Kind: extractors.SourceCookie, Key: cfg.SessionLookup.Name}}
-	case len(info.Sources) > 0:
-		return info.Sources
+	case info.SessionSources != nil:
+		return info.SessionSources()
 	default:
 		return []handlerinfo.Source{{Kind: extractors.SourceCookie, Key: "session_id"}}
 	}
