@@ -732,6 +732,8 @@ func Test_Ctx_AcceptsLanguages(t *testing.T) {
 		{name: "wildcard accepts the first offer", lines: []string{"*"}, offers: []string{"en", "fr"}, want: "en"},
 		{name: "underscore is not a subtag separator", lines: []string{"en_US"}, offers: []string{"en-US"}},
 		{name: "wildcard subtag needs extended filtering", lines: []string{"en-*"}, offers: []string{"en-US"}},
+		{name: "longer range weighs a tag", lines: []string{"zh, zh-Hant;q=0.1"}, offers: []string{"zh-Hant-TW", "zh-Hans-CN"}, want: "zh-Hans-CN"},
+		{name: "longer range overrides a rejection", lines: []string{"zh-Hant, zh;q=0"}, offers: []string{"zh-Hant-TW"}, want: "zh-Hant-TW"},
 	})
 }
 
