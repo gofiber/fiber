@@ -1033,8 +1033,8 @@ func (r *DefaultReq) IPs() []string {
 	return r.extractIPsFromHeader(HeaderXForwardedFor)
 }
 
-// Is reports whether the media type of the incoming request's Content-Type HTTP header field is one of the
-// file extensions ("json", ".json") or the media type ("application/json") given, ignoring parameters and case.
+// Is reports whether the request's Content-Type is the given media type ("application/json") or the media type of the
+// given file extension ("json", ".json"). Parameters and case are ignored.
 func (r *DefaultReq) Is(extension string) bool {
 	ct := mediatype.StripParams(r.c.fasthttp.Request.Header.ContentType())
 

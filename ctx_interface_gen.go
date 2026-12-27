@@ -513,8 +513,8 @@ type Ctx interface {
 	// IPs returns a string slice of IP addresses specified in the X-Forwarded-For request header.
 	// When IP validation is enabled, only valid IPs are returned.
 	IPs() []string
-	// Is reports whether the media type of the incoming request's Content-Type HTTP header field is the one of the
-	// file extension ("json", ".json") or the media type ("application/json") given, ignoring parameters and case.
+	// Is reports whether the request's Content-Type is the given media type ("application/json") or the media type of the
+	// given file extension ("json", ".json"). Parameters and case are ignored.
 	Is(extension string) bool
 	// HasBody returns true if the request declares a body via Content-Length, Transfer-Encoding, or already buffered payload data.
 	HasBody() bool
