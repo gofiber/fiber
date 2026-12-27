@@ -1018,6 +1018,43 @@ func Test_Domain_UseMountNestedDeep(t *testing.T) {
 	domainTestExpect(t, app, "acme.example.org", "/api/v1/v2/deep", StatusNotFound)
 }
 
+// Test_Domain_UseMountKeepsOuterParams verifies that a route of a sub-app behind a Domain pattern of its own reads
+// the parameters of the pattern the sub-app is mounted on as well, and that its own win where both have the name.
+func Test_Domain_UseMountKeepsOuterParams(t *testing.T) {
+	t.Parallel()
+	reply := func(c Ctx) error {
+		params := "tenant=" + DomainParam(c, "tenant") + " zone=" + DomainParam(c, "zone") + " name=" + DomainParam(c, "name")
+		c.Set("X-Params", params)
+		return c.SendString(params)
+	}
+
+	inner := New()
+	inner.Domain("acme.:name.com").Get("/three", reply)
+
+	subApp := New()
+	subApp.Domain("acme.example.com").Get("/constant", reply)
+	subApp.Domain(":name.:zone.com").Get("/own", reply)
+	subApp.Domain(":name.:zone.com").Use(inner)
+	subApp.Get("/plain", reply)
+
+	app := New()
+	app.Domain(":tenant.:name.com").Use(subApp)
+
+	for path, want := range map[string]string{
+		"/constant": "tenant=acme zone= name=example",
+		"/own":      "tenant=acme zone=example name=acme",
+		"/three":    "tenant=acme zone=example name=example",
+		"/plain":    "tenant=acme zone= name=example",
+	} {
+		domainTestExpectBody(t, app, "acme.example.com", path, StatusOK, want)
+		// The automatic HEAD route is a copy of the GET route.
+		head := apptest.Req(MethodHead, path, apptest.WithHost("acme.example.com"))
+		require.Equal(t, want, apptest.Do(t, app, head).Header.Get("X-Params"), "HEAD "+path)
+	}
+	domainTestExpect(t, app, "other.example.com", "/constant", StatusNotFound)
+	domainTestExpect(t, app, "acme.example.org", "/own", StatusNotFound)
+}
+
 // Test_Domain_UseMountNestedMiddleware verifies that middleware of a nested
 // sub-app is domain-filtered too, instead of running on every host.
 func Test_Domain_UseMountNestedMiddleware(t *testing.T) {

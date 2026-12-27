@@ -264,12 +264,10 @@ func (*App) copyRouteInto(dst, route *Route) {
 	dst.group = nil
 }
 
-// copyRouteBase is copyRoute without what was attached to the route after it was registered: its annotations
-// and the handlers it documents.
+// copyRouteBase is copyRoute without what was attached to the route after it was registered: its annotations.
 func (app *App) copyRouteBase(route *Route) *Route {
 	copied := new(Route)
 	app.copyRouteInto(copied, route)
-	copied.docHandlers = nil
 	copied.annotations = nil
 	return copied
 }

@@ -294,13 +294,22 @@ var _ Router = (*domainRouter)(nil)
 // one route) cannot cause a non-domain handler to be skipped.
 // domainCheckResult objects are cached per-request in c.Locals() to avoid redundant hostname parsing.
 func (d *domainRouter) wrapHandlers(handlers []Handler) []Handler {
+	// Use the domainRouter pointer as cache key to avoid cross-matcher collisions.
+	// Each domainRouter instance gets its own cache slot.
+	return wrapDomainHandlers(handlers, d.hosts(), d)
+}
+
+// wrapDomainHandlers is wrapHandlers for handlers behind every pattern of hosts, whose parameters a handler reads
+// together. cacheKey is the Locals key the match is cached under, one for each list of hosts.
+func wrapDomainHandlers(handlers []Handler, hosts []domainMatcher, cacheKey any) []Handler {
 	if len(handlers) == 0 {
 		return handlers
 	}
 
-	// Use the domainRouter pointer as cache key to avoid cross-matcher collisions.
-	// Each domainRouter instance gets its own cache slot.
-	cacheKey := d
+	names := hosts[0].paramNames
+	for i := range hosts[1:] {
+		names = append(slices.Clip(names), hosts[i+1].paramNames...)
+	}
 
 	result := make([]Handler, len(handlers))
 	for i, h := range handlers {
@@ -312,14 +321,19 @@ func (d *domainRouter) wrapHandlers(handlers []Handler) []Handler {
 				check = cached
 			} else {
 				hostname := c.Hostname()
-				isMatched, values := d.matcher.match(hostname)
+				isMatched, values := hosts[0].match(hostname)
+				for i := 1; isMatched && i < len(hosts); i++ {
+					var more []string
+					isMatched, more = hosts[i].match(hostname)
+					values = append(values, more...)
+				}
 				check = &domainCheckResult{isMatched: isMatched}
 				if isMatched && len(values) > 0 {
 					// Store values directly — match() returns a fresh slice each time.
 					// Build domainParams once and cache it alongside the match result
 					// so subsequent handlers reuse the same struct.
 					check.params = &domainParams{
-						names:  d.matcher.paramNames,
+						names:  names,
 						values: values,
 					}
 				}
@@ -706,8 +720,15 @@ func (d *domainRouter) domainRoutes(dst, src *App, walk *domainClone) [][]*Route
 				dst.addPrefixToRoute(walk.prefix, clonedRoute, src.config.RegexHandler, walk.constraints, constraints...)
 			}
 			clonedRoute.docHandlers = clonedRoute.InnerHandlers()
-			clonedRoute.Handlers = d.wrapHandlers(clonedRoute.Handlers)
-			clonedRoute.hosts = append(slices.Clone(clonedRoute.hosts), d.matcher)
+			if len(clonedRoute.hosts) == 0 {
+				clonedRoute.Handlers = d.wrapHandlers(clonedRoute.Handlers)
+				clonedRoute.hosts = d.hosts()
+			} else {
+				// One check of all the patterns: a wrapper around the wrapped handlers would lose the
+				// parameters of this one, as the inner check stores its own.
+				clonedRoute.hosts = append(slices.Clone(clonedRoute.hosts), d.matcher)
+				clonedRoute.Handlers = wrapDomainHandlers(clonedRoute.docHandlers, clonedRoute.hosts, clonedRoute)
+			}
 
 			// Record the app the route came from, so a request that runs it
 			// resolves that app's config rather than one inferred from the host
