@@ -39,11 +39,11 @@ func Test_CtxSettings(t *testing.T) {
 		saved := ctxsettings.Save(struct{ Ctx }{c}) // a wrapper leads to the context as well
 		own := ownReqCtx{c}                         // and so does a context with a Req of its own
 		require.Equal(t, name == "nothing", saved == nil, "a request that set nothing costs no allocation")
-		for range 2 {
+		for _, ctx := range []Ctx{c, own} {
 			for _, set := range setters {
 				set(c, 2)
 			}
-			ctxsettings.Restore(own, saved)
+			ctxsettings.Restore(ctx, saved)
 			require.Equal(t, state(want), state(c), name)
 		}
 		// A handler in front may still hold them.
