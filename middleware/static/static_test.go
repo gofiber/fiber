@@ -2266,7 +2266,11 @@ func Test_Static_IfNoneMatchBeforeIfModifiedSince(t *testing.T) {
 		root := t.TempDir()
 		write(t, filepath.Join(root, "a.css"), "body{color:red}")
 		app := fiber.New()
-		app.Use(func(c fiber.Ctx) error { c.Set(fiber.HeaderETag, `"v1"`); return c.Next() })
+		app.Use(func(c fiber.Ctx) error {
+			c.Set(fiber.HeaderETag, `"v1"`)
+			c.Set(fiber.HeaderCacheControl, "private, no-store")
+			return c.Next()
+		})
 		app.Use(New(root, Config{CacheDuration: -1}))
 		since := apptest.WithHeader(fiber.HeaderIfModifiedSince, modified.Format(http.TimeFormat))
 
@@ -2275,6 +2279,7 @@ func Test_Static_IfNoneMatchBeforeIfModifiedSince(t *testing.T) {
 		// Without a date the tag is judged as well.
 		resp = get(t, app, fiber.StatusNotModified, apptest.WithHeader(fiber.HeaderIfNoneMatch, `"v1"`))
 		require.Equal(t, `"v1"`, resp.Header.Get(fiber.HeaderETag))
+		require.Equal(t, "private, no-store", resp.Header.Get(fiber.HeaderCacheControl))
 		resp = get(t, app, fiber.StatusOK, since, apptest.WithHeader(fiber.HeaderIfNoneMatch, `"v0"`))
 		require.Equal(t, "body{color:red}", apptest.Body(t, resp))
 	})

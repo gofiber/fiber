@@ -255,11 +255,19 @@ func Test_Wrap_IfMatchAndIfUnmodifiedSince(t *testing.T) {
 		},
 		{
 			name: "date of the file, then the tag", tag: `"a"`,
-			lines: []string{since, modified, fasthttp.HeaderIfNoneMatch, `"a"`}, status: 304, calls: 2,
+			lines: []string{since, modified, fasthttp.HeaderIfNoneMatch, `"a"`}, status: 304, calls: 1,
 		},
 		{
 			name: "date of the file, then another tag", tag: `"a"`,
-			lines: []string{since, modified, fasthttp.HeaderIfNoneMatch, `"b"`}, status: 200, body: "whole", calls: 2,
+			lines: []string{since, modified, fasthttp.HeaderIfNoneMatch, `"b"`}, status: 200, body: "whole", calls: 1,
+		},
+		{
+			name: "date of the file and a range, then the tag", tag: `"a"`,
+			lines: []string{since, modified, byRng, "bytes=0-3", fasthttp.HeaderIfNoneMatch, `"a"`}, status: 304, calls: 2,
+		},
+		{
+			name: "date of the file and a range, then the tag, the file replaced in between", tag: `"a"`, replaced: true,
+			lines: []string{since, modified, byRng, "bytes=0-3", fasthttp.HeaderIfNoneMatch, `"a"`}, status: 412, calls: 2,
 		},
 		{name: "earlier date comes before the tag", tag: `"a"`, lines: []string{since, earlier, fasthttp.HeaderIfNoneMatch, `"a"`}, status: 412, calls: 1},
 		{name: "earlier date comes before not modified since", lines: []string{since, earlier, fasthttp.HeaderIfModifiedSince, modified}, status: 412, calls: 1},

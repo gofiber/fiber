@@ -7522,6 +7522,7 @@ func Test_SendFile_IfNoneMatchBeforeIfModifiedSince(t *testing.T) {
 			var after string
 			serve := func(c Ctx) error {
 				c.Set(HeaderETag, `"v2"`)
+				c.Set(HeaderCacheControl, "private, no-store")
 				err := c.SendFile(fixture)
 				after = c.Get(HeaderIfModifiedSince)
 				return err
@@ -7549,7 +7550,9 @@ func Test_SendFile_IfNoneMatchBeforeIfModifiedSince(t *testing.T) {
 				for _, fields := range [][]string{{tc.tag, `"v2"`, HeaderIfModifiedSince, since}, {tc.tag, `"v2"`}} {
 					req := request(fields...)
 					req.Method = method
-					require.Equal(t, `"v2"`, apptest.Expect(t, app, req, StatusNotModified).Header.Get(HeaderETag), method)
+					header := apptest.Expect(t, app, req, StatusNotModified).Header
+					require.Equal(t, `"v2"`, header.Get(HeaderETag), method)
+					require.Equal(t, "private, no-store", header.Get(HeaderCacheControl), method)
 				}
 			}
 			// An error page goes out whole (RFC 9110 Section 13.2.1).
