@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/stretchr/testify/require"
@@ -82,6 +83,17 @@ func bindUploadRequest(t *testing.T, fileName string, values []string) *http.Req
 	return req
 }
 
+// bindUploadExpect sends req through app and requires the status 200 and the given body. On a loaded machine the value
+// parts of bindUploadKeys can take longer than the second that app.Test allows by default, and they hold up the small
+// requests of the subtests next to them.
+func bindUploadExpect(t *testing.T, app *App, req *http.Request, body string) {
+	t.Helper()
+	resp := apptest.Do(t, app, req, TestConfig{Timeout: 10 * time.Second, FailOnTimeout: true})
+	got := apptest.Body(t, resp)
+	require.Equal(t, StatusOK, resp.StatusCode, got)
+	require.Equal(t, body, got)
+}
+
 func Test_Bind_FileHeader_IgnoresValueKeys(t *testing.T) {
 	t.Parallel()
 	binders := map[string]func(c Ctx, out any) error{
@@ -107,7 +119,7 @@ func Test_Bind_FileHeader_IgnoresValueKeys(t *testing.T) {
 				require.Equal(t, "john", out.Name)
 				return c.SendString("ok")
 			})
-			apptest.ExpectBody(t, app, bindUploadRequest(t, "../../cat.png", bindUploadKeys()), StatusOK, "ok")
+			bindUploadExpect(t, app, bindUploadRequest(t, "../../cat.png", bindUploadKeys()), "ok")
 		})
 	}
 
@@ -120,7 +132,7 @@ func Test_Bind_FileHeader_IgnoresValueKeys(t *testing.T) {
 			require.Nil(t, out.Avatar)
 			return c.SendString("ok")
 		})
-		apptest.ExpectBody(t, app, bindUploadRequest(t, "", bindUploadKeys()), StatusOK, "ok")
+		bindUploadExpect(t, app, bindUploadRequest(t, "", bindUploadKeys()), "ok")
 	})
 
 	t.Run("embedded struct of an unexported type", func(t *testing.T) {
@@ -134,7 +146,7 @@ func Test_Bind_FileHeader_IgnoresValueKeys(t *testing.T) {
 			require.Equal(t, int64(3), out.Avatar.Size)
 			return c.SendString("ok")
 		})
-		apptest.ExpectBody(t, app, bindUploadRequest(t, "../../cat.png", bindUploadKeys()), StatusOK, "ok")
+		bindUploadExpect(t, app, bindUploadRequest(t, "../../cat.png", bindUploadKeys()), "ok")
 	})
 
 	t.Run("embedded struct of an unexported type, value keys alone", func(t *testing.T) {
@@ -146,7 +158,7 @@ func Test_Bind_FileHeader_IgnoresValueKeys(t *testing.T) {
 			require.Nil(t, out.Avatar)
 			return c.SendString("ok")
 		})
-		apptest.ExpectBody(t, app, bindUploadRequest(t, "", bindUploadKeys()), StatusOK, "ok")
+		bindUploadExpect(t, app, bindUploadRequest(t, "", bindUploadKeys()), "ok")
 	})
 
 	t.Run("nested positions", func(t *testing.T) {
@@ -169,7 +181,7 @@ func Test_Bind_FileHeader_IgnoresValueKeys(t *testing.T) {
 		require.NoError(t, w.Close())
 		req := httptest.NewRequest(MethodPost, "/", &body)
 		req.Header.Set(HeaderContentType, w.FormDataContentType())
-		apptest.ExpectBody(t, app, req, StatusOK, "ok")
+		bindUploadExpect(t, app, req, "ok")
 	})
 
 	t.Run("a header bound by the form is not changed by the query", func(t *testing.T) {
@@ -186,7 +198,7 @@ func Test_Bind_FileHeader_IgnoresValueKeys(t *testing.T) {
 		})
 		req := bindUploadRequest(t, "../../cat.png", nil)
 		req.URL.RawQuery = "avatar.filename=x&avatar.size=-1&Avatar[Filename]=y"
-		apptest.ExpectBody(t, app, req, StatusOK, "ok")
+		bindUploadExpect(t, app, req, "ok")
 	})
 }
 
@@ -206,7 +218,7 @@ func Test_Bind_FileHeader_UploadHandlerWritesInside(t *testing.T) {
 		}
 		return c.SaveFile(p.Avatar, fmt.Sprintf("%s/%s", uploads, p.Avatar.Filename))
 	})
-	apptest.Expect(t, app, bindUploadRequest(t, "../../cat.png", bindUploadKeys()), StatusOK)
+	bindUploadExpect(t, app, bindUploadRequest(t, "../../cat.png", bindUploadKeys()), "")
 
 	require.FileExists(t, filepath.Join(uploads, "cat.png"))
 	require.NoFileExists(t, filepath.Join(root, "escaped.txt"))
