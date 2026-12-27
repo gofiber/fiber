@@ -1493,6 +1493,75 @@ func Test_OpenAPI_XMLEmbeddedStructs(t *testing.T) {
 	require.Equal(t, "<root><inner>0</inner><Size>0</Size><own>0</own></root>", string(body))
 }
 
+type XMLDeep struct {
+	XMLName xml.Name `xml:"deep"`
+}
+
+type XMLDeeper struct{ XMLDeep }
+
+type XMLShallow struct {
+	XMLName xml.Name `xml:"shallow"`
+	Other   xml.Name `xml:"other"`
+}
+
+type xmlDeepFirst struct {
+	XMLDeeper
+	XMLShallow
+}
+
+type xmlShallowFirst struct {
+	XMLShallow
+	XMLDeeper
+}
+
+type xmlNotNamed struct {
+	XMLShallow `xml:"-"` //nolint:staticcheck // the tag leaves out the struct and its name
+	Other      xml.Name  `xml:"other"`
+}
+
+type xmlHiddenName struct {
+	XMLName xml.Name `xml:"hidden" openapi:"-"`
+	Other   xml.Name `xml:"other"`
+}
+
+// XMLLoop embeds itself, which encoding/xml never returns from.
+type XMLLoop struct {
+	*XMLLoop
+	Other xml.Name `xml:"other"`
+}
+
+func Test_OpenAPI_XMLRootName(t *testing.T) {
+	t.Parallel()
+	other := map[string]any{"other": map[string]any{"type": "object"}}
+	for _, tc := range []struct {
+		model any
+		root  any
+		body  string
+	}{
+		{model: xmlDeepFirst{}, root: map[string]any{"name": "deep"}, body: "<deep><other></other></deep>"},
+		{model: xmlShallowFirst{}, root: map[string]any{"name": "shallow"}, body: "<shallow><other></other></shallow>"},
+		{model: xmlHiddenName{}, body: "<hidden><other></other></hidden>"},
+		{model: XMLLoop{}},
+		{model: xmlNotNamed{}, body: "<xmlNotNamed><other></other></xmlNotNamed>"},
+	} {
+		t.Run(reflect.TypeOf(tc.model).Name(), func(t *testing.T) {
+			t.Parallel()
+			spec := rfSpec(t, func(app *fiber.App) {
+				Doc(app.Post("/x", listUsers)).Accepts(tc.model, fiber.MIMEApplicationXML)
+			})
+			_, schema := formEntry(t, spec, "/x", fiber.MIMEApplicationXML)
+			require.Equal(t, tc.root, schema["xml"])
+			require.Equal(t, other, schema["properties"])
+			if tc.body == "" {
+				return
+			}
+			body, err := xml.Marshal(tc.model)
+			require.NoError(t, err)
+			require.Equal(t, tc.body, string(body))
+		})
+	}
+}
+
 // xmlAttr writes a text of its own, but only as an attribute.
 type xmlAttr int
 

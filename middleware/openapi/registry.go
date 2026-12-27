@@ -39,6 +39,9 @@ const (
 	tagMsgPack = "msgpack"
 )
 
+// xmlRootField is the name of the field that encoding/xml takes the name of a struct's element from.
+const xmlRootField = "XMLName"
+
 type schemaRegistry struct {
 	// typedBody is the request type of a typed route while its request body is converted, nil otherwise.
 	typedBody reflect.Type

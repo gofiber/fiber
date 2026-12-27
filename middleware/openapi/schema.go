@@ -272,6 +272,8 @@ func xmlSchema(t reflect.Type) map[string]any {
 	switch {
 	case t == timeType:
 		return map[string]any{schemaKeyType: schemaTypeString, schemaKeyFormat: formatDateTime}
+	case t == xmlNameType:
+		return map[string]any{schemaKeyType: schemaTypeObject} // an element without content
 	case implementsMarshaler(t, xmlMarshalerType):
 		return map[string]any{}
 	case t.Implements(textMarshalerType):
@@ -283,6 +285,34 @@ func xmlSchema(t reflect.Type) map[string]any {
 	default:
 		return nil
 	}
+}
+
+// xmlRootName returns the name that the XMLName field of a struct gives its element, which is "" for one without a name,
+// and whether there is such a field. As in encoding/xml, the struct's own comes first, then that of the first embedded
+// struct that has one at any depth.
+func xmlRootName(t reflect.Type, seen map[reflect.Type]bool) (string, bool) {
+	if seen[t] {
+		return "", false
+	}
+	seen[t] = true
+	if field, ok := t.FieldByName(xmlRootField); ok && len(field.Index) == 1 && field.Tag.Get(tagXML) != "-" {
+		if hiddenField(&field) {
+			return "", true
+		}
+		name, _, _ := utils.CutByte(field.Tag.Get(tagXML), ',')
+		return name, true
+	}
+	for i := range t.NumField() {
+		field := t.Field(i)
+		embedded := derefType(field.Type)
+		if !field.Anonymous || embedded.Kind() != reflect.Struct || field.Tag.Get(tagXML) == "-" {
+			continue
+		}
+		if name, ok := xmlRootName(embedded, seen); ok {
+			return name, true
+		}
+	}
+	return "", false
 }
 
 // msgpackSchema is the schema of a type that github.com/shamaton/msgpack writes by a rule of its own, or nil for one it
@@ -474,11 +504,14 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 				document(tagName(&fields[i], tagKey), &candidate)
 			}
 		}
+	} else if tagKey == tagXML {
+		if name, _ := xmlRootName(t, map[reflect.Type]bool{}); name != "" {
+			objectMeta["xml"] = map[string]any{keyNameField: name}
+		}
 	}
 
 	// Names resolve like encoding/json: the shallowest depth wins.
 	expanded := map[reflect.Type]bool{t: true}
-	xmlNamed := false // an XMLName was found
 	dropped := make(map[string]bool)
 	for len(level) > 0 {
 		var nextLevel []embedRef
@@ -497,14 +530,8 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 				if field.Name == "_" {
 					continue
 				}
-				if field.Type == xmlNameType && reg.tagKey() == tagXML {
-					// The first XMLName counts, tagged or not, and the struct's own comes before that of an embedded one.
-					name, _, _ := utils.CutByte(field.Tag.Get(tagXML), ',')
-					if !xmlNamed && name != "" && name != "-" && !hidden {
-						objectMeta["xml"] = map[string]any{keyNameField: name}
-					}
-					xmlNamed = xmlNamed || name != "-"
-					continue
+				if field.Name == xmlRootField && reg.tagKey() == tagXML {
+					continue // names the element
 				}
 
 				if reg.outsideBody(&field) {
