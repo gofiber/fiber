@@ -1681,6 +1681,53 @@ func Test_OpenAPI_StructExampleOfARecursiveOneOf(t *testing.T) {
 	require.Contains(t, schemas["owner_xml"], "example")
 }
 
+type (
+	loopNode struct {
+		_     struct{}  `openapi:"example:{\"id\":1,\"child\":{\"id\":2}}"` //nolint:revive // the document reads this tag
+		Child *loopNode `json:"child" xml:"child" msgpack:"child"`
+		ID    int       `json:"id" xml:"id" openapi:"example:5"`
+	}
+	// loopOuter and loopInner lead to each other: the example of the inner one has a name of the outer one.
+	loopOuter struct {
+		Inner *loopInner `json:"inner" xml:"inner" msgpack:"inner"`
+		ID    int        `json:"id" xml:"id"`
+	}
+	loopInner struct {
+		_     struct{}   `openapi:"example:{\"outer\":{\"id\":1}}"` //nolint:revive // the document reads this tag
+		Outer *loopOuter `json:"outer" xml:"outer" msgpack:"outer"`
+	}
+)
+
+// Test_OpenAPI_StructExampleOfARecursiveStruct pins that an example is checked against the components that were not
+// built yet when its own was: MessagePack knows ID by its Go name.
+func Test_OpenAPI_StructExampleOfARecursiveStruct(t *testing.T) {
+	t.Parallel()
+	mediaTypes := []string{fiber.MIMEApplicationJSON, fiber.MIMEApplicationXML, fiber.MIMEApplicationMsgPack}
+	schemas := componentsOf(t, rfSpec(t, func(app *fiber.App) {
+		Doc(app.Post("/node", listUsers)).Accepts(loopNode{}, mediaTypes...)
+		Doc(app.Post("/outer", listUsers)).Accepts(loopOuter{}, mediaTypes...)
+	}))
+	for _, name := range []string{"loopNode", "loopInner"} {
+		require.Contains(t, schemas[name], "example")
+		require.Equal(t, schemas[name]["example"], schemas[name+"_xml"]["example"])
+	}
+	require.Equal(t, map[string]any{"ID": 5.0}, schemas["loopNode_msgpack"]["example"])
+	require.NotContains(t, schemas["loopInner_msgpack"], "example")
+}
+
+// Test_OpenAPI_ExampleOfSharedComponents pins that a component is checked once: each of these has the next one twice,
+// so following every reference takes 2^64 checks.
+func Test_OpenAPI_ExampleOfSharedComponents(t *testing.T) {
+	t.Parallel()
+	reg := &schemaRegistry{schemas: map[string]map[string]any{"64": {"type": "object", "properties": map[string]any{"id": integerSchema}}}}
+	for i := range 64 {
+		next := componentRef(strconv.Itoa(i + 1))
+		reg.schemas[strconv.Itoa(i)] = map[string]any{"allOf": []any{next, next}}
+	}
+	require.True(t, newExampleCheck(reg).fits(map[string]any{"id": 1.0}, componentRef("0"), ""))
+	require.False(t, newExampleCheck(reg).fits(map[string]any{"id": "a"}, componentRef("0"), ""))
+}
+
 func Test_OpenAPI_ExampleFitsSchema(t *testing.T) {
 	t.Parallel()
 	object := map[string]any{"type": "object", "properties": map[string]any{"on": map[string]any{"type": "boolean"}}}
@@ -1724,6 +1771,10 @@ func Test_OpenAPI_ExampleFitsSchema(t *testing.T) {
 		{value: map[string]any{"on": true, "off": true}, schema: map[string]any{"allOf": []any{withID, componentRef("unfinished")}}, fits: true},
 		{value: map[string]any{"on": true, "id": 1.0}, schema: extended, fits: true},
 		{value: map[string]any{"on": true, "off": true}, schema: extended},
+		{value: map[string]any{"on": true, "id": 1.0}, schema: map[string]any{"$ref": "#/components/schemas/object", "properties": withID["properties"]}, fits: true},
+		{value: map[string]any{"off": true}, schema: map[string]any{"anyOf": []any{withID, map[string]any{}}}, fits: true},
+		{value: map[string]any{"off": true}, schema: map[string]any{"anyOf": []any{withID, map[string]any{"type": "null"}}}},
+		{value: map[string]any{"off": true}, schema: map[string]any{"allOf": []any{withID, map[string]any{}}}},
 		{value: map[string]any{"on": true, "id": 1.0}, schema: variants, fits: true},
 		{value: map[string]any{"off": true, "id": 1.0}, schema: variants},
 		{value: map[string]any{"on": true}, schema: map[string]any{"type": "object", "properties": map[string]any{}}},
@@ -1731,7 +1782,7 @@ func Test_OpenAPI_ExampleFitsSchema(t *testing.T) {
 		{value: map[string]any{"id": 1.0, "label": 1.0}, schema: labels},
 		{value: map[string]any{"id": 1.0}, schema: map[string]any{"type": "object", "additionalProperties": false}},
 	} {
-		require.Equal(t, tc.fits, reg.fits(tc.value, tc.schema, false), "%v in %v", tc.value, tc.schema)
+		require.Equal(t, tc.fits, newExampleCheck(reg).fits(tc.value, tc.schema, ""), "%v in %v", tc.value, tc.schema)
 	}
 }
 
