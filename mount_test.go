@@ -2119,6 +2119,49 @@ func Test_Mount_SharedAppStarts(t *testing.T) {
 	}
 }
 
+// Test_Mount_SharedAppMergesApart verifies that a route merged into the copy one app made of a shared
+// sub-app's route stays out of the copy of another. Three registrations leave their slice room for a fourth.
+func Test_Mount_SharedAppMergesApart(t *testing.T) {
+	t.Parallel()
+	const host = "api.example.com"
+	onApp := func(app *App) Router { return app }
+	onDomain := func(app *App) Router { return app.Domain(host) }
+
+	for _, tc := range []struct {
+		register, mount, merge func(app *App) Router
+		name                   string
+	}{
+		{name: "plain mount", register: onApp, mount: onApp, merge: onApp},
+		{name: "plain mount of Domain routes", register: onDomain, mount: onApp, merge: onDomain},
+		{name: "Domain mount", register: onApp, mount: onDomain, merge: onDomain},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			sub := New()
+			for range 3 {
+				tc.register(sub).Get("/p", func(c Ctx) error { return c.Next() })
+			}
+
+			one, two := New(), New()
+			for _, app := range []*App{one, two} {
+				tc.mount(app).Use(sub)
+				app.Handler()
+			}
+			guard := func(c Ctx) error { return c.SendStatus(StatusForbidden) }
+			open := func(c Ctx) error { return c.SendStatus(StatusOK) }
+			tc.merge(one).Get("/p", guard)
+			tc.merge(two).Get("/p", open)
+
+			apptest.Expect(t, one, apptest.Req(MethodGet, "/p", apptest.WithHost(host)), StatusForbidden)
+			apptest.Expect(t, two, apptest.Req(MethodGet, "/p", apptest.WithHost(host)), StatusOK)
+
+			inner := one.stack[one.methodInt(MethodGet)][0].InnerHandlers()
+			require.Len(t, inner, 4)
+			require.Equal(t, handlerPointer(guard), handlerPointer(inner[3]))
+		})
+	}
+}
+
 // The leading slash of a mount prefix is optional, so leaving it out changes neither the sub-app that answers nor the
 // mount path that sub-app reports.
 func Test_App_Mount_PrefixWithoutLeadingSlash(t *testing.T) {
