@@ -1179,6 +1179,10 @@ type cborExample struct {
 	Value cborLevel `json:"value" openapi:"description:Severity,example:low,enum:low|high,format:level"`
 }
 
+type cborNestedExample struct {
+	Value map[string][]cborLevel `json:"value" openapi:"enum:low|high"`
+}
+
 func Test_OpenAPI_CBORTypes(t *testing.T) {
 	t.Parallel()
 	num, text, data := uint64(0), "", []byte{}
@@ -1191,6 +1195,7 @@ func Test_OpenAPI_CBORTypes(t *testing.T) {
 		"list of them":        {model: cborField[[]cborLevel]{Value: []cborLevel{1}}, want: map[string]any{"type": "array", "items": integerSchema}, writes: []any{}},
 		"with a cbor tag":     {model: cborTagged{Value: 1}, want: integerSchema, writes: num},
 		"text of the tag":     {model: cborExample{Value: 1}, want: map[string]any{"type": "integer", "description": "Severity"}, writes: num},
+		"enum of elements":    {model: cborNestedExample{Value: map[string][]cborLevel{}}, want: map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "array", "items": integerSchema}}, writes: map[any]any{}},
 		"struct with a text":  {model: cborField[cborRecord]{}, want: componentRef("cborRecord_cbor"), writes: map[any]any{}},
 		"byte array, text":    {model: cborField[cborID]{}, want: bytesSchema, writes: data},
 		"byte array":          {model: cborField[[4]byte]{}, want: bytesSchema, writes: data},

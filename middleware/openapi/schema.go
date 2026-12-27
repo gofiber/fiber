@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"iter"
-	"maps"
 	"math"
 	"math/big"
 	"mime/multipart"
@@ -333,17 +332,11 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 		if decoded {
 			applyBinderDefault(field, tagKey, fieldSchema)
 		}
-		form := maps.Clone(fieldSchema)
-		nullable := applyOpenAPITag(field, fieldSchema)
+		var skipped []string
 		if tagKey == tagCBOR && reg.cborDiffers(field.Type, map[reflect.Type]bool{}) {
-			// The tag gives these for the JSON form of the value.
-			for _, key := range [...]string{schemaKeyFormat, schemaKeyExample, schemaKeyEnum, keyDefault, schemaKeyPattern} {
-				delete(fieldSchema, key)
-				if value, ok := form[key]; ok {
-					fieldSchema[key] = value
-				}
-			}
+			skipped = jsonFormDirectives
 		}
+		nullable := applyOpenAPITag(field, fieldSchema, skipped...)
 		applyValidateTag(field, fieldSchema, tagKey)
 		applyXMLTag(fieldSchema, tagInfo, reg)
 		fieldExample, hasExample := propertyExample(fieldSchema, reg)
@@ -720,8 +713,12 @@ func hiddenField(field *reflect.StructField) bool {
 	return field.Tag.Get("openapi") == "-"
 }
 
-// applyOpenAPITag applies the openapi tag of field to its schema, and reports whether it asked for null.
-func applyOpenAPITag(field *reflect.StructField, schema map[string]any) bool {
+// jsonFormDirectives are the directives of the openapi tag that give the JSON form of the value.
+var jsonFormDirectives = []string{schemaKeyFormat, schemaKeyExample, schemaKeyEnum, keyDefault, schemaKeyPattern}
+
+// applyOpenAPITag applies the openapi tag of field to its schema, without the skipped directives, and reports whether it
+// asked for null.
+func applyOpenAPITag(field *reflect.StructField, schema map[string]any, skipped ...string) bool {
 	tag := field.Tag.Get("openapi")
 	if tag == "" {
 		return false
@@ -751,6 +748,9 @@ func applyOpenAPITag(field *reflect.StructField, schema map[string]any) bool {
 			continue
 		}
 		key := tag[loc[2]:loc[3]]
+		if slices.Contains(skipped, key) {
+			continue
+		}
 		valStart := loc[1]
 		valEnd := len(tag)
 		if i+1 < len(locs) {
