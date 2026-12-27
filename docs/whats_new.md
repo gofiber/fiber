@@ -965,7 +965,10 @@ resolve to the **request**; use `c.Res().Get()`, `c.Res().GetHeaders()`, `c.Res(
   for `/account/logout` left the `Path=/` cookie in the browser. For a name with the `__Secure-` or `__Host-` prefix it
   also carries `Secure`, without which a browser refuses it. A cookie set with a `Path` other than `/`, which
   `ClearCookie` used to expire only from a request in that directory, is expired with `Cookie`, that `Path` and a past
-  `Expires`, as one set with a `Domain` always had to be.
+  `Expires`, as one set with a `Domain` always had to be. Each name is now expired by two `Set-Cookie` lines, the second
+  one with `Secure`, `SameSite=None` and `Partitioned`: a browser keeps partitioned cookies in a jar of their own, so
+  one set with `Partitioned: true` used to stay in it. The second line adds about 100 bytes per cookie to the response
+  header, which counts when `ClearCookie()` expires many cookies behind a proxy that limits the header size.
 - **Cookie()**: A value with a space or a comma is now written in double quotes, as `net/http` does, because neither is
   a `cookie-octet` ([RFC 6265, Section 4.1.1](https://www.rfc-editor.org/rfc/rfc6265#section-4.1.1)).
   `c.Cookie(&fiber.Cookie{Name: "n", Value: "hello world"})` used to send `n=hello world` and sends `n="hello world"`
