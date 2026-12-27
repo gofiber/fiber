@@ -63,6 +63,7 @@ type Context struct {
 	names       []string                 // the names of the route's params, for http.Request.PathValue
 	values      []string                 // their values, copied out of the Fiber context
 	inlineB     [32]byte                 // backs the copy of the values when they are short
+	holders     atomic.Int32             // who has yet to Release the context when it is not the handler alone (see Share)
 	aborted     atomic.Bool              // the handler panicked with http.ErrAbortHandler before any hijack, so nothing is sent
 	unescape    bool                     // the router decoded the values already (UnescapePath)
 	readsLocals bool                     // user ends in the user values of the request, which Value reads the copy of instead
@@ -140,6 +141,19 @@ func (c *Context) cancelable() context.Context {
 		go own.cancelOn(c.shutdown)
 	}
 	return own
+}
+
+// Share has c end only once Release was called twice: by the handler as it returns, and by the caller, once what runs
+// behind the handler has returned too.
+func (c *Context) Share() {
+	c.holders.Store(2)
+}
+
+// Release ends c, or leaves that to the other one who holds it (see Share).
+func (c *Context) Release() {
+	if c.holders.Add(-1) <= 0 {
+		c.end()
+	}
 }
 
 // end ends c, with the contexts derived from it.

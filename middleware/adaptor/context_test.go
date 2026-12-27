@@ -644,26 +644,31 @@ func Test_HTTPMiddleware_CopiesOnlyWhatTheMiddlewareAdded(t *testing.T) {
 	apptest.ExpectBody(t, app, "/", fiber.StatusOK, "<nil>|middleware")
 }
 
-// Test_HTTPMiddleware_RequestContextEndsBeforeTheHandlersBehindIt pins that the request context of a middleware ends when
-// the middleware returns, before the Fiber handlers behind it run, and that these still read the values it added, on a
-// c.Context() that has not ended.
-func Test_HTTPMiddleware_RequestContextEndsBeforeTheHandlersBehindIt(t *testing.T) {
+// Test_HTTPMiddleware_RequestContextEndsBehindTheHandlers pins that the request context of a middleware lasts until the
+// Fiber handlers behind it have returned, as a transaction the middleware began with it has to, and that these read the
+// values the middleware added on a c.Context() that has not ended, although the middleware canceled its own.
+func Test_HTTPMiddleware_RequestContextEndsBehindTheHandlers(t *testing.T) {
 	t.Parallel()
 	type ctxKey struct{}
-	contexts := make(chan context.Context, 1)
+	var ctx context.Context
 	app := fiber.New()
 	app.Use(HTTPMiddleware(func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			ctx, cancel := context.WithCancel(context.WithValue(r.Context(), ctxKey{}, "span"))
+			ctx = r.Context()
+			derived, cancel := context.WithCancel(context.WithValue(ctx, ctxKey{}, "span"))
 			defer cancel()
-			contexts <- r.Context()
-			next.ServeHTTP(w, r.WithContext(ctx))
+			if r.URL.Path == "/" {
+				next.ServeHTTP(w, r.WithContext(derived))
+			}
 		})
 	}))
 	app.Get("/", func(c fiber.Ctx) error {
-		return c.SendString(fmt.Sprintf("%v|%v|%v", c.Value(ctxKey{}), c.Context().Err(), (<-contexts).Err()))
+		return c.SendString(fmt.Sprintf("%v|%v|%v", c.Value(ctxKey{}), c.Context().Err(), ctx.Err()))
 	})
-	apptest.ExpectBody(t, app, "/", fiber.StatusOK, "span|<nil>|context canceled")
+	apptest.ExpectBody(t, app, "/", fiber.StatusOK, "span|<nil>|<nil>")
+	require.ErrorIs(t, ctx.Err(), context.Canceled)
+	apptest.Expect(t, app, "/refused", fiber.StatusOK)
+	require.ErrorIs(t, ctx.Err(), context.Canceled)
 }
 
 // Test_FiberApp_ContextCarriesRequestContext pins that c.Context() holds the values of the net/http request's context,

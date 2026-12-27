@@ -148,7 +148,7 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 		hc := handOver(ctx, r)
 		hc.writer.ResponseWriter = w
 		hc.writer.hold = hd
-		defer hc.end()
+		defer hc.Release()
 		defer func() { hc.recordPanic(recover()) }()
 		h.ServeHTTP(&hc.writer, r)
 	}))
