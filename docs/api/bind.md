@@ -891,6 +891,8 @@ app.Get("/user/:id", func(c fiber.Ctx) error {
 
 :::note
 `URI` binds the values as `c.Params` returns them. With [`UnescapePath`](fiber.md#unescapepath) off (the default) they are still percent-encoded, so `/user/a%20b` binds `a%20b`.
+
+Tag a field `uri:"*"` or `uri:"+"` for the first wildcard or plus parameter of the route, and `uri:"*2"` for the second wildcard.
 :::
 
 ## Binding into Maps
