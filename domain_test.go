@@ -7,6 +7,7 @@ package fiber
 import (
 	"errors"
 	"net/http"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -1132,8 +1133,14 @@ func Test_Domain_UseMountKeepsHandlersOfLaterMerges(t *testing.T) {
 	app := New()
 	app.Domain("acme.example.com").Use(subApp)
 	app.Handler()
-	app.Domain("acme.example.com").Get("/p", func(c Ctx) error { return c.SendStatus(StatusForbidden) })
+	guard := func(c Ctx) error { return c.SendStatus(StatusForbidden) }
+	app.Domain("acme.example.com").Get("/p", guard).Name("guarded")
 	subApp.Get("/p", func(c Ctx) error { return c.SendStatus(StatusOK) })
+
+	route := app.GetRoute("guarded")
+	documented := route.InnerHandlers()
+	require.Len(t, documented, 4)
+	require.Equal(t, reflect.ValueOf(guard).Pointer(), reflect.ValueOf(documented[3]).Pointer())
 
 	outer := New()
 	outer.Domain(":tenant.example.com").Use(app)

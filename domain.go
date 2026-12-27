@@ -741,7 +741,7 @@ func (d *domainRouter) domainRoutes(dst, src *App, walk *domainClone) [][]*Route
 			if walk.prefix != "" {
 				dst.addPrefixToRoute(walk.prefix, clonedRoute, src.config.RegexHandler, walk.constraints, constraints...)
 			}
-			clonedRoute.docHandlers = clonedRoute.InnerHandlers()
+			clonedRoute.docHandlers = slices.Clip(clonedRoute.InnerHandlers())
 			clonedRoute.Handlers = d.wrapHandlers(clonedRoute.Handlers, len(clonedRoute.hosts) > 0)
 			clonedRoute.hosts = append(slices.Clone(clonedRoute.hosts), d.matcher)
 
