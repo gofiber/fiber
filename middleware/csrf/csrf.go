@@ -13,6 +13,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/extractors"
+	internalcookie "github.com/gofiber/fiber/v3/internal/cookie"
 	"github.com/gofiber/fiber/v3/internal/headerlookup"
 	originpkg "github.com/gofiber/fiber/v3/internal/origin"
 	"github.com/gofiber/fiber/v3/internal/redact"
@@ -82,6 +83,11 @@ func New(config ...Config) fiber.Handler {
 
 	// Set default config
 	cfg := configDefault(config...)
+
+	// c.Cookie sends a mode it does not know as Lax, which may be weaker than what was meant.
+	if _, valid := internalcookie.ParseSameSite(cfg.CookieSameSite); !valid {
+		panic("CSRF: CookieSameSite must be one of Disabled, Lax, Strict, or None")
+	}
 
 	redactKeys := !cfg.DisableValueRedaction
 
