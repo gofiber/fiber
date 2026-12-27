@@ -155,11 +155,11 @@ func typeSchema(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRegist
 		return reg.customSchemaNotStrict(t, visited)
 	}
 
-	inCBOR := reg.tagKey() == tagCBOR
-	if inCBOR {
-		if schema := cborSchema(t); schema != nil {
-			return schema
+	if schema := binarySchema(t, reg.tagKey()); schema != nil {
+		if _, isList := schema[schemaKeyItems]; isList {
+			schema[schemaKeyItems] = typeSchema(t.Elem(), visited, reg) // the element may have a schema of its own
 		}
+		return schema
 	}
 
 	if t == timeType {
@@ -175,7 +175,7 @@ func typeSchema(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRegist
 	}
 
 	switch {
-	case inCBOR: // the kind decides, as the encoder calls no MarshalJSON or MarshalText
+	case isBinary(reg.tagKey()): // the kind decides, as the encoders call no MarshalJSON or MarshalText
 	case reg.bindersDecode():
 		// The binders look only for an UnmarshalText.
 		if readsText(t) {
@@ -240,6 +240,40 @@ func typeSchema(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRegist
 		return reg.strictSchema(t, structSchema(t, visited, reg))
 	case reflect.Interface:
 		return map[string]any{}
+	default:
+		return nil
+	}
+}
+
+// isBinary reports whether tag names the fields of a binary format, whose encoder has rules of its own for some types.
+func isBinary(tag string) bool { return tag == tagCBOR || tag == tagMsgPack }
+
+// binarySchema is the schema of a type that the encoder of a binary format writes by a rule of its own. It is nil for
+// one it writes by its kind and for the other formats.
+func binarySchema(t reflect.Type, tag string) map[string]any {
+	switch tag {
+	case tagCBOR:
+		return cborSchema(t)
+	case tagMsgPack:
+		return msgpackSchema(t)
+	default:
+		return nil
+	}
+}
+
+// msgpackSchema is the schema of a type that github.com/shamaton/msgpack writes by a rule of its own, or nil for one it
+// writes by its kind. It calls no method of a type.
+func msgpackSchema(t reflect.Type) map[string]any {
+	isList := t.Kind() == reflect.Slice || t.Kind() == reflect.Array
+	switch {
+	case t == timeType:
+		return map[string]any{} // the timestamp extension, which no JSON type stands for
+	case isList && t.Elem() == reflect.TypeFor[byte]():
+		return map[string]any{schemaKeyType: schemaTypeString, schemaKeyFormat: formatByte}
+	case isList && t.Elem().Kind() == reflect.Uint8: // only byte itself makes a binary
+		return map[string]any{schemaKeyType: schemaTypeArray, schemaKeyItems: map[string]any{schemaKeyType: schemaTypeInteger}}
+	case t.Kind() == reflect.String: // a json.Number too
+		return map[string]any{schemaKeyType: schemaTypeString}
 	default:
 		return nil
 	}
@@ -342,7 +376,7 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 			applyBinderDefault(field, tagKey, fieldSchema)
 		}
 		var skipped []string
-		if tagKey == tagCBOR && field.Tag.Get("openapi") != "" && reg.cborDiffers(field.Type, map[reflect.Type]bool{}) {
+		if isBinary(tagKey) && field.Tag.Get("openapi") != "" && reg.differsFromJSON(field.Type, tagKey) {
 			skipped = jsonFormDirectives
 		}
 		nullable := applyOpenAPITag(field, fieldSchema, reg, skipped...)
@@ -451,7 +485,8 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 				name := tagInfo.name
 
 				embeddedType := derefType(field.Type)
-				isEmbeddedStruct := field.Anonymous && embeddedType.Kind() == reflect.Struct && embeddedType != timeType && name == ""
+				isEmbeddedStruct := field.Anonymous && embeddedType.Kind() == reflect.Struct && name == "" &&
+					(embeddedType != timeType || reg.tagKey() == tagMsgPack)
 
 				// encoding/json still promotes fields of an embedded unexported struct.
 				if !field.IsExported() && !isEmbeddedStruct {
