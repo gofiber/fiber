@@ -68,7 +68,7 @@ app.Post("/payments", timeout.New(idempotency.New(), timeout.Config{
 }), createPayment)
 ```
 
-In this order, a handler that gives up and returns an error has no response stored, so a retry runs it again. In the other order, when the handler returns a timeout error before the deadline passes and `OnTimeout` writes a response and returns `nil`, that response is stored, and a retry gets it instead of running the handler.
+In this order, a handler that gives up and returns an error has no response stored, so a retry runs it again. In the other order, when the handler returns a timeout error before the deadline passes and `OnTimeout` writes a response and returns `nil`, that response can be stored like any other, and a retry then gets it instead of running the handler.
 :::
 
 ## Differences from the Draft
