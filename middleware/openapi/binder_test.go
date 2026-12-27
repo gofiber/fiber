@@ -1233,11 +1233,13 @@ func Test_OpenAPI_CBORTypes(t *testing.T) {
 // body and of that one.
 func expectWireType(t *testing.T, model, want, writes any, mediaType string, marshal func(any) ([]byte, error), unmarshal func([]byte, any) error) map[string]any {
 	t.Helper()
+	var bound reflect.Value
 	app := fiber.New(fiber.Config{
 		CBOREncoder: cbor.Marshal, CBORDecoder: cbor.Unmarshal, MsgPackEncoder: msgpack.Marshal, MsgPackDecoder: msgpack.Unmarshal,
 	})
 	Doc(app.Post("/x", func(c fiber.Ctx) error {
-		return c.Bind().Body(reflect.New(reflect.TypeOf(model)).Interface())
+		bound = reflect.New(reflect.TypeOf(model))
+		return c.Bind().Body(bound.Interface())
 	})).Accepts(model, fiber.MIMEApplicationJSON, mediaType)
 	spec := modelSpec(t, app)
 	forJSON, _ := formEntry(t, spec, "/x", fiber.MIMEApplicationJSON)
@@ -1252,6 +1254,7 @@ func expectWireType(t *testing.T, model, want, writes any, mediaType string, mar
 	req := httptest.NewRequest(fiber.MethodPost, "/x", bytes.NewReader(body))
 	req.Header.Set(fiber.HeaderContentType, mediaType)
 	apptest.Expect(t, app, req, fiber.StatusOK)
+	require.Equal(t, model, bound.Elem().Interface())
 	return map[string]any{fiber.MIMEApplicationJSON: forJSON["schema"], mediaType: entry["schema"]}
 }
 
@@ -1273,6 +1276,38 @@ type msgpackEmbedded struct {
 	Value int `msgpack:"value"`
 }
 
+// alikeNames has the names and types of JSON in each format, so an example of it is right in all of them.
+type alikeNames struct {
+	Code string `json:"code" cbor:"code" msgpack:"code"`
+}
+
+type exampleOfAStruct struct {
+	Same    alikeNames `json:"same" cbor:"same" msgpack:"same" openapi:"example:{\"code\":\"a\"}"`
+	Renamed wireChild  `json:"renamed" cbor:"renamed" msgpack:"renamed" openapi:"example:{\"size\":1}"`
+}
+
+func Test_OpenAPI_ExampleOfAStructField(t *testing.T) {
+	t.Parallel()
+	schemas := componentsOf(t, rfSpec(t, func(app *fiber.App) {
+		Doc(app.Post("/x", listUsers)).Accepts(exampleOfAStruct{}, fiber.MIMEApplicationCBOR, fiber.MIMEApplicationMsgPack)
+	}))
+	for _, component := range []string{"exampleOfAStruct_cbor", "exampleOfAStruct_msgpack"} {
+		properties := requireMap(t, schemas[component]["properties"])
+		require.Equal(t, map[string]any{"code": "a"}, requireMap(t, properties["same"])["example"], component)
+		require.NotContains(t, properties["renamed"], "example", component)
+	}
+}
+
+func Test_OpenAPI_MsgPackListOfAConfiguredByte(t *testing.T) {
+	t.Parallel()
+	configured := map[string]any{"type": "integer", "enum": []any{1.0, 2.0}}
+	app := fiber.New()
+	Doc(app.Post("/x", listUsers)).Accepts(msgpackField[[2]cborByte]{}, fiber.MIMEApplicationMsgPack)
+	spec := modelSpec(t, app, Config{TypeSchemas: map[reflect.Type]any{reflect.TypeFor[cborByte](): configured}})
+	_, schema := formEntry(t, spec, "/x", fiber.MIMEApplicationMsgPack)
+	require.Equal(t, map[string]any{"type": "array", "items": configured}, requireMap(t, schema["properties"])["value"])
+}
+
 func Test_OpenAPI_MsgPackTypes(t *testing.T) {
 	t.Parallel()
 	num, text, data, object := uint8(0), "", []byte{}, map[any]any{}
@@ -1291,7 +1326,7 @@ func Test_OpenAPI_MsgPackTypes(t *testing.T) {
 		"net.IP":              {model: msgpackField[net.IP]{Value: net.IP{127, 0, 0, 1}}, want: bytesSchema, writes: data},
 		"json.RawMessage":     {model: msgpackField[json.RawMessage]{Value: json.RawMessage("1")}, want: bytesSchema, writes: data},
 		"json.Number":         {model: msgpackField[json.Number]{Value: "1"}, want: stringSchema, writes: text},
-		"time.Time":           {model: msgpackField[time.Time]{Value: time.Unix(1, 0)}, want: map[string]any{}, writes: time.Time{}},
+		"time.Time":           {model: msgpackField[time.Time]{Value: time.Unix(1, 0).UTC()}, want: map[string]any{}, writes: time.Time{}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
