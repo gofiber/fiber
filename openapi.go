@@ -114,7 +114,7 @@ func (d *domainRouter) remember(regID uint64) {
 }
 
 func (d *domainRouter) registerWrapped(methods []string, path string, group *Group, handlers []Handler) uint64 {
-	return d.app.registerChain(methods, path, group, d.hosts(), handlers, d.wrapHandlers(handlers))
+	return d.app.registerChain(methods, path, group, d.hosts(), handlers, d.wrapHandlers(handlers, false))
 }
 
 // ### Registration index and routes revision ###
@@ -264,10 +264,12 @@ func (*App) copyRouteInto(dst, route *Route) {
 	dst.group = nil
 }
 
-// copyRouteBase is copyRoute without what was attached to the route after it was registered: its annotations.
+// copyRouteBase is copyRoute without what was attached to the route after it was registered: its annotations
+// and the handlers it documents.
 func (app *App) copyRouteBase(route *Route) *Route {
 	copied := new(Route)
 	app.copyRouteInto(copied, route)
+	copied.docHandlers = nil
 	copied.annotations = nil
 	return copied
 }

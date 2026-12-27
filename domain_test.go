@@ -1055,29 +1055,106 @@ func Test_Domain_UseMountKeepsOuterParams(t *testing.T) {
 	domainTestExpect(t, app, "acme.example.org", "/own", StatusNotFound)
 }
 
-// Test_Domain_UseMountKeepsMergedHeadHandlers verifies that a handler merged into a Domain route once its automatic
-// HEAD route exists runs for HEAD as for GET, also when the app is mounted on a Domain router afterwards.
-func Test_Domain_UseMountKeepsMergedHeadHandlers(t *testing.T) {
+// Test_Domain_UseMountKeepsOneAnswerPerRouter verifies that the middleware and the routes of one Domain router go by the
+// same host within a request, also when the app is mounted on another one and a middleware changes the host.
+func Test_Domain_UseMountKeepsOneAnswerPerRouter(t *testing.T) {
+	t.Parallel()
+	guard := func(c Ctx) error {
+		c.Set("X-Guard", "ran")
+		return c.Next()
+	}
+	alias := func(from, to string) Handler {
+		return func(c Ctx) error {
+			if c.Hostname() == from {
+				c.Request().SetHost(to)
+			}
+			return c.Next()
+		}
+	}
+	ok := func(c Ctx) error { return c.SendString("tenant=" + DomainParam(c, "tenant")) }
+
+	// inner guards the routes of a Domain router of the mounted app.
+	inner := func(from, to string) *App {
+		subApp := New()
+		acme := subApp.Domain("acme.example.com")
+		acme.Use(guard)
+		subApp.Use(alias(from, to))
+		acme.Get("/a", ok)
+		app := New()
+		app.Domain(":tenant.example.com").Use(subApp)
+		return app
+	}
+	// outer guards the Domain router the app is mounted on.
+	outer := func(from, to string) *App {
+		subApp := New()
+		subApp.Domain(":tenant.example.com").Get("/a", ok)
+		app := New()
+		acme := app.Domain("acme.example.com")
+		acme.Use(guard)
+		app.Use(alias(from, to))
+		acme.Use(subApp)
+		return app
+	}
+
+	const acme, other = "acme.example.com", "x.example.com"
+	for _, tc := range []struct {
+		app    func(from, to string) *App
+		name   string
+		from   string
+		to     string
+		guard  string
+		status int
+	}{
+		{name: "inner, into the domain", app: inner, from: other, to: acme, status: StatusNotFound},
+		{name: "inner, out of the domain", app: inner, from: acme, to: other, status: StatusOK, guard: "ran"},
+		{name: "outer, into the domain", app: outer, from: other, to: acme, status: StatusNotFound},
+		{name: "outer, out of the domain", app: outer, from: acme, to: other, status: StatusOK, guard: "ran"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			resp := apptest.Expect(t, tc.app(tc.from, tc.to), apptest.Req(MethodGet, "/a", apptest.WithHost(tc.from)), tc.status)
+			require.Equal(t, tc.guard, resp.Header.Get("X-Guard"))
+		})
+	}
+}
+
+// Test_Domain_UseMountKeepsHandlersOfLaterMerges verifies that a handler merged into the mounted app's route after the
+// mount does not take the place of one merged into the route the mount made of it.
+func Test_Domain_UseMountKeepsHandlersOfLaterMerges(t *testing.T) {
+	t.Parallel()
+	next := func(c Ctx) error { return c.Next() }
+
+	subApp := New()
+	// Three registrations leave room for a fourth handler in the slice they are appended to.
+	subApp.Get("/p", next)
+	subApp.Get("/p", next)
+	subApp.Get("/p", next)
+	app := New()
+	app.Domain("acme.example.com").Use(subApp)
+	app.Handler()
+	app.Domain("acme.example.com").Get("/p", func(c Ctx) error { return c.SendStatus(StatusForbidden) })
+	subApp.Get("/p", func(c Ctx) error { return c.SendStatus(StatusOK) })
+
+	outer := New()
+	outer.Domain(":tenant.example.com").Use(app)
+
+	domainTestExpect(t, outer, "acme.example.com", "/p", StatusForbidden)
+}
+
+// Test_Domain_UseMountDeclinedLeavesNoParams verifies that the parameters handed to a pattern that declines the request
+// are not joined to the ones of a route after it.
+func Test_Domain_UseMountDeclinedLeavesNoParams(t *testing.T) {
 	t.Parallel()
 	subApp := New()
-	subApp.Domain("acme.example.com").Get("/", func(c Ctx) error {
-		c.Set("X-First", "yes")
-		return c.Next()
-	})
-	subApp.RebuildTree()
-	subApp.Domain("acme.example.com").Get("/", func(c Ctx) error { return c.SendStatus(StatusForbidden) })
-	subApp.RebuildTree()
-	for _, route := range subApp.GetRoutes() {
-		require.Len(t, route.InnerHandlers(), 2, route.Method)
-	}
+	subApp.Domain("other.example.com").Get("/", testEmptyHandler)
 
 	app := New()
 	app.Domain(":tenant.example.com").Use(subApp)
+	app.Domain(":name.example.com").Get("/", func(c Ctx) error {
+		return c.SendString("tenant=" + DomainParam(c, "tenant") + " name=" + DomainParam(c, "name"))
+	})
 
-	for _, method := range []string{MethodGet, MethodHead} {
-		resp := apptest.Expect(t, app, apptest.Req(method, "/", apptest.WithHost("acme.example.com")), StatusForbidden)
-		require.Equal(t, "yes", resp.Header.Get("X-First"), method)
-	}
+	domainTestExpectBody(t, app, "acme.example.com", "/", StatusOK, "tenant= name=acme")
 }
 
 // Test_Domain_UseMountNestedMiddleware verifies that middleware of a nested

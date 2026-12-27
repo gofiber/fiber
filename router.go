@@ -1792,7 +1792,6 @@ func (app *App) ensureAutoHeadRoutesLocked() []*Route {
 			if head := headStack[at[0]]; head.autoHead && len(head.Handlers) != len(route.Handlers) {
 				atomic.AddUint32(&app.handlersCount, uint32(len(route.Handlers)-len(head.Handlers))) //nolint:gosec // G115 - a merge only appends
 				head.Handlers = route.Handlers
-				head.docHandlers = route.docHandlers
 			}
 			if at[0] >= next {
 				merged = append(merged, headStack[next:at[0]+1]...)
