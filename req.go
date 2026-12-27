@@ -908,6 +908,9 @@ func (r *DefaultReq) Port() string {
 // header spoofing if your app is behind a proxy.
 func (r *DefaultReq) IP() string {
 	app := r.c.app
+	if !r.c.isIPAsked.Load() {
+		r.c.isIPAsked.Store(true)
+	}
 	if r.IsProxyTrusted() && app.config.ProxyHeader != "" {
 		if !app.config.EnableIPValidation {
 			// Without validation c.IP() is the header as sent, which is what clientip.Raw answers. Reading it here
@@ -963,6 +966,12 @@ func (r *DefaultReq) clientAddress() clientip.Address {
 		return r.headerAddress(r.c.app.config.ProxyHeader)
 	}
 	return clientip.FromPeer(clientip.PeerIP(r.c.fasthttp.RemoteAddr()))
+}
+
+// askedIP reports whether IP was called for this request. The clientip reader tells by it whether a context's own IP()
+// may have its address from Fiber.
+func (r *DefaultReq) askedIP() bool {
+	return r.c.isIPAsked.Load()
 }
 
 // headerAddress is clientAddress for a request whose peer is a trusted proxy: the client address named by header, the

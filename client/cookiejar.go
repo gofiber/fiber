@@ -152,15 +152,24 @@ func (cj *CookieJar) deleteHostLocked(key string) {
 type storedCookie struct {
 	cookie *fasthttp.Cookie
 	// seq is the jar-wide sequence number of the write that last stored this
-	// cookie. It orders equal-length paths deterministically in
-	// cookiesForRequest (RFC 6265 Section 5.4 breaks such ties by creation
-	// time; sorting by last write matches that for cookies that are never
-	// rewritten, which is the common case) and picks the eviction victim in
-	// enforceHostCookieLimitLocked. Refreshing it on every write is what keeps
-	// a session cookie the server re-sends on each response from aging out
-	// behind a flood of one-off cookies.
-	seq        uint64
-	isHostOnly bool
+	// cookie. It picks the eviction victim in enforceHostCookieLimitLocked.
+	// Refreshing it on every write is what keeps a session cookie the server
+	// re-sends on each response from aging out behind a flood of one-off cookies.
+	seq uint64
+	// creationSeq is the jar-wide sequence number of the write that first
+	// stored this cookie. RFC 6265 Section 5.4 uses creation time to break
+	// equal-length path ties, and replacing a cookie preserves that time.
+	creationSeq uint64
+	isHostOnly  bool
+}
+
+// rewrite records write seq, which replaces the cookie, before its new value is copied in. RFC 6265 Section 5.3 evicts
+// an expired cookie, so what replaces one is a new cookie.
+func (sc *storedCookie) rewrite(seq uint64, isHostOnly bool, now time.Time) {
+	if expire := sc.cookie.Expire(); !expire.Equal(fasthttp.CookieExpireUnlimited) && expire.Before(now) {
+		sc.creationSeq = seq
+	}
+	sc.seq, sc.isHostOnly = seq, isHostOnly
 }
 
 type cookieDomainAcceptance struct {
@@ -289,7 +298,7 @@ func (cj *CookieJar) cookiesForRequest(host string, path []byte, secure bool) []
 				// fasthttp.Cookie has no host-only flag: a copy keeping Domain would come back through Set for every subdomain.
 				nc.SetDomain("")
 			}
-			matched = append(matched, matchedCookie{cookie: nc, seq: sc.seq})
+			matched = append(matched, matchedCookie{cookie: nc, creationSeq: sc.creationSeq})
 		}
 		if len(kept) == 0 {
 			cj.deleteHostLocked(domain)
@@ -310,7 +319,7 @@ func (cj *CookieJar) cookiesForRequest(host string, path []byte, secure bool) []
 			if d := len(b.cookie.Path()) - len(a.cookie.Path()); d != 0 {
 				return d
 			}
-			return cmp.Compare(a.seq, b.seq)
+			return cmp.Compare(a.creationSeq, b.creationSeq)
 		})
 	}
 
@@ -327,11 +336,11 @@ func (cj *CookieJar) cookiesForRequest(host string, path []byte, secure bool) []
 	return out
 }
 
-// matchedCookie pairs a cookie copy with the write sequence of the entry it
-// came from, so cookiesForRequest can order equal-length paths deterministically.
+// matchedCookie pairs a cookie copy with the creation sequence of the entry it
+// came from, so cookiesForRequest can apply RFC 6265 Section 5.4 ordering.
 type matchedCookie struct {
-	cookie *fasthttp.Cookie
-	seq    uint64
+	cookie      *fasthttp.Cookie
+	creationSeq uint64
 }
 
 // Set stores the given cookies for the specified URI host. A stored cookie is
@@ -465,12 +474,11 @@ func (cj *CookieJar) setByHostAndPath(host, requestPath []byte, cookies ...*fast
 		existing := searchCookieByKeyAndPath(name, lookupPath, hostCookies)
 		if existing == nil {
 			existing = fasthttp.AcquireCookie()
-			hostCookies = append(hostCookies, storedCookie{cookie: existing, seq: seq, isHostOnly: isHostOnly})
+			hostCookies = append(hostCookies, storedCookie{cookie: existing, seq: seq, creationSeq: seq, isHostOnly: isHostOnly})
 		} else {
 			for i := range hostCookies {
 				if hostCookies[i].cookie == existing {
-					hostCookies[i].isHostOnly = isHostOnly
-					hostCookies[i].seq = seq
+					hostCookies[i].rewrite(seq, isHostOnly, now)
 					break
 				}
 			}
@@ -1006,12 +1014,11 @@ func (cj *CookieJar) storeCookiesFromResp(host, path []byte, secure bool, resp *
 		c := searchCookieByKeyAndPath(tmp.Key(), tmp.Path(), cookies)
 		if c == nil {
 			c = fasthttp.AcquireCookie()
-			cookies = append(cookies, storedCookie{cookie: c, seq: seq, isHostOnly: isHostOnly})
+			cookies = append(cookies, storedCookie{cookie: c, seq: seq, creationSeq: seq, isHostOnly: isHostOnly})
 		} else {
 			for i := range cookies {
 				if cookies[i].cookie == c {
-					cookies[i].isHostOnly = isHostOnly
-					cookies[i].seq = seq
+					cookies[i].rewrite(seq, isHostOnly, now)
 					break
 				}
 			}

@@ -1,6 +1,7 @@
 package csrf
 
 import (
+	"net/http"
 	"time"
 
 	"github.com/gofiber/fiber/v3"
@@ -152,6 +153,7 @@ func defaultErrorHandler(_ fiber.Ctx, _ error) error {
 func configDefault(config ...Config) Config {
 	// Return default config if nothing provided
 	if len(config) < 1 {
+		validateCookie(&ConfigDefault)
 		return ConfigDefault
 	}
 
@@ -180,8 +182,22 @@ func configDefault(config ...Config) Config {
 	}
 	// Validate extractor security configurations
 	validateExtractorSecurity(&cfg)
+	validateCookie(&cfg)
 
 	return cfg
+}
+
+// validateCookie panics when the cookie settings make a cookie that c.Cookie drops
+// without an error, which would leave every unsafe request refused.
+func validateCookie(cfg *Config) {
+	cookie := &http.Cookie{ //nolint:gosec // G124: only the name, domain and path are checked, the cookie is never sent
+		Name:   cfg.CookieName,
+		Domain: cfg.CookieDomain,
+		Path:   cfg.CookiePath,
+	}
+	if err := cookie.Valid(); err != nil {
+		panic("CSRF: invalid CookieName, CookieDomain or CookiePath: " + err.Error())
+	}
 }
 
 // validateExtractorSecurity checks for insecure extractor configurations

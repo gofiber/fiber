@@ -910,7 +910,9 @@ makes it differ from the same type used as a response, the body gets its own
 component with a `_request` suffix, as does every struct holding it, since its
 reference changes too. Which fields are parameter-only depends on the body's
 media type: a field tagged `json:"value" query:"v"` is in a JSON body but a
-parameter for a form or XML body.
+parameter for a form or XML body. The JSON content of a parameter keeps these
+fields, and gets a component with a `_parameter` suffix if it differs from the
+response.
 
 A request body also leaves out the fields of an embedded pointer to an unexported
 struct. No decoder can allocate that struct, so a typed route never fills them
@@ -1900,6 +1902,12 @@ recursive struct repeats, a schema reflected for a route (`Accepts`, `Returns`,
 `anyOf` for a pointer field. `SchemaOf` has no components, so there the cycle
 becomes a bare `{"type": "object"}`.
 
+In JSON, a slice of a byte type with its own `MarshalText` or `MarshalJSON`, such
+as `type Role uint8`, is an `array` and not base64: `encoding/json` writes each
+element with that method. A request body or the content of a parameter lists it
+only if the type also has an `UnmarshalText` or `UnmarshalJSON`, or the slice has
+an `UnmarshalJSON`, as `encoding/json` reads base64 otherwise.
+
 A slice or map field is documented as non-null, but `encoding/json` writes a nil
 one as `null`: tag it `omitempty` or keep it non-nil (`Items: []Item{}`), and use
 a pointer field for a value meant to be `null`.
@@ -1985,7 +1993,8 @@ from the struct's own component for that reason, it gets a component with a
   (not in `required`)
 - `json:",string"` documents the field as `string`
 - `openapi:"description:text"` sets the property description
-- `openapi:"example:value"` sets the property example (auto-converted to the correct type)
+- `openapi:"example:value"` sets the property example (auto-converted to the correct type;
+  a list, map or struct is written as JSON, such as `example:[1,2]`)
 - `openapi:"format:fmt"` sets the format (e.g., `email`, `uuid`, `date-time`)
 - `openapi:"enum:a|b|c"` sets allowed enum values (pipe-separated); on a list or map
   they are the values of its elements
@@ -2052,9 +2061,20 @@ express is ignored. Neither of those two gets an `enum` from `oneof`, `eq` or
 `ne`, since the validator compares the bytes or the number and not its JSON
 text. A byte slice that marshals itself, such as `net.IP`, gets no bounds and
 no `enum` either, as its text can be of any length, and in a parameter
-`json:",string"` changes nothing. Rules after `dive` treat an element as they would a field of its type,
-so a `[]byte` element gets base64 counts and `omitempty` keeps every rule on a
-pointer element.
+`json:",string"` changes nothing. The same holds for a number, a boolean, a list
+or a map with a `MarshalText` or a `MarshalJSON`, such as a `type Level int`
+written as `"debug"`, and for one a parameter or a form reads with an
+`UnmarshalText`: the validator compares the Go value and not its text, so the
+bounds, `enum` and `pattern` rules are left out. List the texts with the
+`openapi` tag instead: `openapi:"enum:debug|info"`. The rules stay for a type
+that hands the validator its text: all of them when it has a `ValidatorValue`
+method, which is taken to return that text, and otherwise `oneof`, `eq` and `ne`
+with a value the validator could not compare with the Go value, such as
+`oneof=debug info` on a number or `oneof=01 02` on an integer, as used with
+`RegisterCustomTypeFunc`. Neither applies to a number quoted with
+`json:",string"`. Rules after `dive` treat an element as they would a field of
+its type, so a `[]byte` element gets base64 counts and `omitempty` keeps every
+rule on a pointer element.
 
 The tag is read with the validator's syntax. A rule with alternatives, such as
 `eq=red|eq=blue`, is one the schema leaves out, as any of them may hold, and
