@@ -120,6 +120,8 @@ type App struct {
 	// runs are the runs of Listen, Listener and the prefork processes that have not
 	// returned yet (see gracefulRun); every shutdown drains them. Guarded by mutex.
 	runs map[*gracefulRun]struct{}
+	// childHooks is what the shutdowns of a prefork child share. It is nil in another process. Guarded by mutex.
+	childHooks *shutdownHooks
 	// Route stack divided by HTTP methods
 	stack [][]*Route
 	// customConstraints is a list of external constraints
@@ -1527,6 +1529,9 @@ func (app *App) HandlersCount() uint32 {
 // failed, serving at most until the OnPreShutdown hooks are done. The next call that takes a shutdown
 // kept for it logs a warning, and a prefork master that takes one returns without spawning children.
 //
+// In a prefork master, a shutdown stops the children too and returns once they are gone. In a prefork
+// child, it stops only that child, which the master then replaces.
+//
 // Shutdown does not close keepalive connections so its recommended to set ReadTimeout to something else than 0.
 func (app *App) Shutdown() error {
 	return app.ShutdownWithContext(context.Background())
@@ -1552,7 +1557,7 @@ func (app *App) ShutdownWithTimeout(timeout time.Duration) error {
 		defer cancel()
 		return app.ShutdownWithContext(ctx)
 	}
-	return app.runShutdown(context.Background(), timeout)
+	return app.runShutdown(context.Background(), timeout, true)
 }
 
 // ShutdownWithContext shuts down the server and stops waiting once ctx is done; connections still active are not closed.
@@ -1564,7 +1569,7 @@ func (app *App) ShutdownWithTimeout(timeout time.Duration) error {
 //
 // ShutdownWithContext does not close keepalive connections so its recommended to set ReadTimeout to something else than 0.
 func (app *App) ShutdownWithContext(ctx context.Context) error {
-	return app.runShutdown(ctx, 0)
+	return app.runShutdown(ctx, 0, true)
 }
 
 // runShutdown is the body of every shutdown. ctx limits the ShutdownDelay and the wait for
@@ -1575,7 +1580,10 @@ func (app *App) ShutdownWithContext(ctx context.Context) error {
 // runs of the app that the server is about to stop accepting (see beginStop). A Serve that
 // has not registered its listener by then closes nothing in fasthttp's shutdown, and the listener
 // of its run finds the news instead.
-func (app *App) runShutdown(ctx context.Context, timeout time.Duration) error {
+//
+// In a prefork master, it stops the children, and the timeout starts only once the hooks of the master are done. byApp
+// tells that the app called for the shutdown, and not the watch of a run.
+func (app *App) runShutdown(ctx context.Context, timeout time.Duration, byApp bool) error {
 	start := time.Now()
 	app.shuttingDown.Add(1)
 	defer app.shuttingDown.Add(-1)
@@ -1589,6 +1597,9 @@ func (app *App) runShutdown(ctx context.Context, timeout time.Duration) error {
 	if delay > 0 {
 		next = app.nextStopLocked()
 	}
+	masters, childDelay := app.stopRecoveryLocked()
+	hooks := app.shutdownHooksLocked()
+	hooks.byApp = hooks.byApp || byApp
 	app.mutex.Unlock()
 
 	if server == nil {
@@ -1600,13 +1611,19 @@ func (app *App) runShutdown(ctx context.Context, timeout time.Duration) error {
 	var err error
 
 	// Execute the Shutdown hook
-	app.hooks.executeOnPreShutdownHooks()
+	hooks.pre.Do(app.hooks.executeOnPreShutdownHooks)
 	// Use a closure so the hooks receive the final error; a plain
 	// `defer ...(err)` would capture the nil value at registration time.
-	defer func() { app.hooks.executeOnPostShutdownHooks(err) }()
+	defer func() { hooks.post.Do(func() { app.hooks.executeOnPostShutdownHooks(err) }) }()
 
 	// The time the hooks took counts toward the timeout. The delay does not.
 	remaining := timeout - time.Since(start)
+	if len(masters) > 0 {
+		remaining = timeout + childDelay // the children begin only now, with their hooks
+	}
+	for _, master := range masters {
+		master.tell()
+	}
 	if next != nil {
 		waitShutdownDelay(ctx, delay, next.begun)
 	}
@@ -1625,6 +1642,11 @@ func (app *App) runShutdown(ctx context.Context, timeout time.Duration) error {
 	}
 	defer app.endStop(stop)
 	err = server.ShutdownWithContext(ctx)
+	for _, master := range masters {
+		if childErr := master.wait(ctx); childErr != nil {
+			err = childErr
+		}
+	}
 	stop.err = err
 	return err
 }
