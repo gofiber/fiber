@@ -1530,6 +1530,10 @@ func Test_OpenAPI_TypedCBORArrayValues(t *testing.T) {
 		req.Header.Set(fiber.HeaderContentType, fiber.MIMEApplicationCBOR)
 		require.JSONEq(t, tc.want, apptest.Body(t, apptest.Expect(t, app, req, fiber.StatusOK)), path)
 	}
+	// JSON reads no field of a cborDiamond, so what a JSON body holds does not matter.
+	req := httptest.NewRequest(fiber.MethodPost, "/deep", strings.NewReader("[]"))
+	req.Header.Set(fiber.HeaderContentType, fiber.MIMEApplicationJSON)
+	require.JSONEq(t, `{"echo":"0"}`, apptest.Body(t, apptest.Expect(t, app, req, fiber.StatusOK)))
 }
 
 // expectWireType checks that the body of mediaType documents the property "value" of model as want, that marshal writes

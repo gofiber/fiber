@@ -888,6 +888,7 @@ func (b *typedBinding) bind(c fiber.Ctx, req any) (fieldSources, error) {
 	decoder := b
 	if hasBody {
 		decoder = b.forBody(bind)
+		hasBody = decoder.root != nil || decoder.body.typ.NumField() > 0 // else no field is read from this body
 	}
 	if hasBody && decoder.root != nil {
 		decoded := reflect.New(decoder.root)
