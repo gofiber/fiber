@@ -84,10 +84,10 @@ func Test_Wrap_IfNoneMatchJudgesTagSetAhead(t *testing.T) {
 		name      string
 		ahead     string   // the ETag set ahead of the file server
 		method    string   // GET when empty
+		span      string   // the Range, none when empty
 		lines     []string // the If-None-Match lines, sent alone and with an If-Modified-Since that holds
 		status    int      // the status set ahead, 200 when zero
 		want      int
-		ranged    bool
 		missing   bool
 		lowerCase bool
 	}{
@@ -95,7 +95,10 @@ func Test_Wrap_IfNoneMatchJudgesTagSetAhead(t *testing.T) {
 		{name: "weak, in a list", ahead: `"a"`, lines: []string{`"b", W/"a"`}, want: fasthttp.StatusNotModified},
 		{name: "on a later line", ahead: `"a"`, lines: []string{`"b"`, `"a"`}, want: fasthttp.StatusNotModified},
 		{name: "wildcard", ahead: `"a"`, lines: []string{"*"}, want: fasthttp.StatusNotModified},
-		{name: "range", ahead: `"a"`, lines: []string{`"a"`}, ranged: true, want: fasthttp.StatusNotModified},
+		{name: "range", ahead: `"a"`, lines: []string{`"a"`}, span: "bytes=0-3", want: fasthttp.StatusNotModified},
+		// The tag comes before the Range (§13.2.2).
+		{name: "range past the end", ahead: `"a"`, lines: []string{`"a"`}, span: "bytes=5-", want: fasthttp.StatusNotModified},
+		{name: "another tag, range past the end", ahead: `"a"`, lines: []string{`"b"`}, span: "bytes=5-", want: fasthttp.StatusRequestedRangeNotSatisfiable},
 		{name: "peer spelling", ahead: `"a"`, lines: []string{`"a"`}, lowerCase: true, want: fasthttp.StatusNotModified},
 		{name: "another tag", ahead: `"a"`, lines: []string{`"b"`}, want: fasthttp.StatusOK},
 		{name: "no tag set ahead", lines: []string{`"a"`}, want: fasthttp.StatusOK},
@@ -128,8 +131,8 @@ func Test_Wrap_IfNoneMatchJudgesTagSetAhead(t *testing.T) {
 				if date != "" {
 					addLines(ctx, fasthttp.HeaderIfModifiedSince, date)
 				}
-				if tc.ranged {
-					addLines(ctx, fasthttp.HeaderRange, "bytes=0-3")
+				if tc.span != "" {
+					addLines(ctx, fasthttp.HeaderRange, tc.span)
 				}
 				if tc.ahead != "" {
 					ctx.Response.Header.Set(fasthttp.HeaderETag, tc.ahead)
@@ -163,7 +166,7 @@ const (
 )
 
 // fileServer stands for fasthttp's, as far as the conditions go: it misses a file that is not there, answers 304
-// to an If-Modified-Since that is not before modified and 206 to a Range, and sends the whole file otherwise.
+// to an If-Modified-Since that is not before modified, 206 to a Range and 416 to one past the end of the file, and sends the whole file otherwise.
 type fileServer struct {
 	seen     [][]string // the fields of partial each call was run with
 	missing  bool
@@ -200,7 +203,12 @@ func (f *fileServer) serve(ctx *fasthttp.RequestCtx) {
 			// As fasthttp's file server does, it streams the file, of the length it declares.
 			ctx.Response.SetBodyStream(bytes.NewReader(nil), 0)
 		}
-		if len(header.Peek(fasthttp.HeaderRange)) > 0 {
+		switch string(header.Peek(fasthttp.HeaderRange)) {
+		case "":
+		case "bytes=5-":
+			ctx.Response.SetStatusCode(fasthttp.StatusRequestedRangeNotSatisfiable)
+			ctx.Response.ResetBody()
+		default:
 			ctx.Response.SetStatusCode(fasthttp.StatusPartialContent)
 			ctx.Response.SetBodyString("part")
 		}

@@ -7674,6 +7674,32 @@ func Test_SendFile_IfNoneMatchBeforeIfModifiedSince(t *testing.T) {
 	}
 }
 
+// If-None-Match is judged before Range (RFC 9110 Section 13.2.2): a client that holds the whole file and asks for
+// what comes after it was answered 416, though its tag names the file.
+func Test_SendFile_IfNoneMatchBeforeRange(t *testing.T) {
+	t.Parallel()
+	fixture := byteRangeFixture(t)
+	app := New()
+	app.Get("/file", func(c Ctx) error {
+		c.Set(HeaderETag, `"v2"`)
+		c.Set(HeaderCacheControl, "private, no-store")
+		return c.SendFile(fixture, SendFile{ByteRange: true})
+	})
+	pastEnd := apptest.WithHeader(HeaderRange, fmt.Sprintf("bytes=%d-", len(byteRangeContent)))
+
+	for _, method := range []string{MethodGet, MethodHead} {
+		resp := apptest.ExpectBody(t, app, apptest.Req(method, "/file", pastEnd, apptest.WithHeader(HeaderIfNoneMatch, `"v2"`)),
+			StatusNotModified, "")
+		require.Equal(t, `"v2"`, resp.Header.Get(HeaderETag), method)
+		require.Equal(t, "private, no-store", resp.Header.Get(HeaderCacheControl), method)
+		require.Empty(t, resp.Header.Get(HeaderContentRange), method)
+	}
+
+	// Another tag leaves the range to be judged.
+	apptest.Expect(t, app, apptest.Req(MethodGet, "/file", pastEnd, apptest.WithHeader(HeaderIfNoneMatch, `"v1"`)),
+		StatusRequestedRangeNotSatisfiable)
+}
+
 // SendFile wires If-Match and If-Unmodified-Since (RFC 9110 Sections 13.1.1, 13.1.4) into the file server;
 // internal/precondition tests them in full.
 func Test_SendFile_IfMatchAndIfUnmodifiedSince(t *testing.T) {

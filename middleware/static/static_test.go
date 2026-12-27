@@ -2284,6 +2284,25 @@ func Test_Static_IfNoneMatchBeforeIfModifiedSince(t *testing.T) {
 		require.Equal(t, "body{color:red}", apptest.Body(t, resp))
 	})
 
+	// The tag comes before the Range (RFC 9110 §13.2.2).
+	t.Run("with a tag set ahead and a range past the end", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		write(t, filepath.Join(root, "a.css"), "body{color:red}")
+		app := fiber.New()
+		app.Use(func(c fiber.Ctx) error {
+			c.Set(fiber.HeaderETag, `"v1"`)
+			return c.Next()
+		})
+		app.Use(New(root, Config{ByteRange: true}))
+		pastEnd := apptest.WithHeader(fiber.HeaderRange, "bytes=15-")
+
+		resp := get(t, app, fiber.StatusNotModified, pastEnd, apptest.WithHeader(fiber.HeaderIfNoneMatch, `"v1"`))
+		require.Equal(t, `"v1"`, resp.Header.Get(fiber.HeaderETag))
+		require.Empty(t, resp.Header.Get(fiber.HeaderContentRange))
+		get(t, app, fiber.StatusRequestedRangeNotSatisfiable, pastEnd, apptest.WithHeader(fiber.HeaderIfNoneMatch, `"v0"`))
+	})
+
 	t.Run("with an error status and a tag set ahead", func(t *testing.T) {
 		t.Parallel()
 		root := t.TempDir()
