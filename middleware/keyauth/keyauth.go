@@ -2,6 +2,7 @@ package keyauth
 
 import (
 	"errors"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -37,7 +38,7 @@ func New(config ...Config) fiber.Handler {
 	cfg := configDefault(config...)
 
 	refusal := "" // unknown if the application writes the refusal itself
-	if len(config) == 0 || config[0].ErrorHandler == nil {
+	if reflect.ValueOf(cfg.ErrorHandler).Pointer() == reflect.ValueOf(defaultErrorHandler).Pointer() {
 		refusal = fiber.MIMETextPlainCharsetUTF8
 	}
 

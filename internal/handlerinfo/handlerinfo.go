@@ -1,19 +1,21 @@
 // Package handlerinfo lets the constructor of a middleware record how it configured the handler it returns.
 //
 // The OpenAPI middleware documents a route from the handlers it finds on it. A handler is a function and does not
-// reveal the settings it captured, so the constructor records those that matter to a client. A record has to be plain
-// data. If it held something that refers back to the handler, such as a function of the application that holds the app,
-// neither could ever be collected.
+// reveal the settings it captured, so the constructor records those that matter to a client. A record must not hold
+// anything that can refer back to the handler, such as a function of the application that holds the app: neither could
+// ever be collected.
 package handlerinfo
 
 import (
 	"runtime"
+	"slices"
 	"sync"
 	"time"
 	"unsafe"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/extractors"
+	"github.com/gofiber/utils/v2"
 )
 
 // Info holds the settings of a middleware that matter to a client. Fields that do not apply to the middleware are left
@@ -33,8 +35,10 @@ type Info struct {
 	MediaType string
 	// Parameters are the query parameters that paginate reads.
 	Parameters []Parameter
-	// Sources are the places that keyauth, csrf and session read their key, token or session ID from. Any one of them
-	// can hold it.
+	// SessionSources returns the places that session reads the session ID from. Any one of them can hold it. It looks at
+	// the store, which can get another extractor after the middleware was made, but must not keep the store alive.
+	SessionSources func() []Source
+	// Sources are the places that keyauth and csrf read their key or token from. Any one of them can hold it.
 	Sources []Source
 	// NoToken is set for the csrf middleware that checks the origin of a request instead of a token.
 	NoToken bool
@@ -55,12 +59,22 @@ type Source struct {
 	Kind       extractors.Source
 }
 
-// SourcesOf lists the places an extractor reads from, including those of nested chains.
+// is reports whether two sources are the same place. The spelling of a header can differ, and so can that of a scheme.
+func (s Source) is(other Source) bool {
+	sameKey := s.Key == other.Key || (s.Kind == extractors.SourceHeader && utils.EqualFold(s.Key, other.Key))
+	return s.Kind == other.Kind && sameKey && utils.EqualFold(s.AuthScheme, other.AuthScheme)
+}
+
+// SourcesOf lists the places an extractor reads from, including those of nested chains, each of them once.
 func SourcesOf(extractor extractors.Extractor) []Source {
 	var sources []Source
-	extractor.Walk(func(source extractors.Extractor) bool {
-		if len(source.Chain) == 0 {
-			sources = append(sources, Source{Kind: source.Source, Key: source.Key, AuthScheme: source.AuthScheme})
+	extractor.Walk(func(leaf extractors.Extractor) bool {
+		if len(leaf.Chain) > 0 || leaf.Extract == nil { // a chain skips an extractor without a function
+			return true
+		}
+		source := Source{Kind: leaf.Source, Key: leaf.Key, AuthScheme: leaf.AuthScheme}
+		if !slices.ContainsFunc(sources, source.is) {
+			sources = append(sources, source)
 		}
 		return true
 	})

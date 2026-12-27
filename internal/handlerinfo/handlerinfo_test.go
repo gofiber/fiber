@@ -97,4 +97,9 @@ func Test_SourcesOf(t *testing.T) {
 		{Kind: extractors.SourceQuery, Key: "q"},
 		{Kind: extractors.SourceCustom, Key: "own"},
 	}, SourcesOf(nested))
+	// A chain skips an extractor without a function, and a header has the same name in any spelling.
+	repeated := extractors.Chain(extractors.Extractor{}, extractors.FromHeader("X-Key"), extractors.FromHeader("x-key"), extractors.FromQuery("Key"), extractors.FromQuery("key"))
+	require.Equal(t, []Source{
+		{Kind: extractors.SourceHeader, Key: "X-Key"}, {Kind: extractors.SourceQuery, Key: "Key"}, {Kind: extractors.SourceQuery, Key: "key"},
+	}, SourcesOf(repeated))
 }

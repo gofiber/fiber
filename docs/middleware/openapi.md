@@ -1589,7 +1589,8 @@ YAML is not generated; convert the JSON with any tool.
 `Transform` receives the finished document as a generic map before encoding;
 change it in place, or return an error to fail the request. It runs on a fresh
 copy for every build, with numbers as `json.Number`. A failed build is cached
-like a successful one: until the route table changes, every request fails with
+like a successful one: until the route table changes or the announced
+[deprecation](./deprecation.md) of a route takes effect, every request fails with
 the same error and `Transform` does not run again.
 
 ```go

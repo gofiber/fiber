@@ -743,7 +743,7 @@ func (b *specBuilder) buildOperation(r *fiber.Route, facts *routeFacts, variant 
 		// it.
 		responses = map[string]response{}
 		settings := facts.settings(kindHealthcheck)
-		mediaType := cmp.Or(cfg.HealthcheckProduces, settings[len(settings)-1].MediaType, fiber.MIMETextPlainCharsetUTF8)
+		mediaType := cmp.Or(cfg.HealthcheckProduces, settings[0].MediaType, fiber.MIMETextPlainCharsetUTF8) // the first one answers
 		for status, resp := range healthResponses(mediaType) {
 			if _, seen := facts.answered[status]; !seen && !configuredStatus(facts, cfg, status) {
 				responses[status] = resp
