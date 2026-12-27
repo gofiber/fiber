@@ -30,9 +30,19 @@ type Ctx[App any] interface {
 
 type timeoutAnswerKey struct{}
 
-// TimeoutAnswerKey is the request local under which timeout.New leaves the *sync.Mutex it holds while it
-// answers a request that timed out.
+// TimeoutAnswerKey is the request local under which timeout.New leaves the *TimeoutAnswer of the request.
 var TimeoutAnswerKey any = timeoutAnswerKey{}
+
+// TimeoutAnswer is what timeout.New answered a request with that timed out. It holds Mu while it answers.
+type TimeoutAnswer struct {
+	// Response is the timeout response it set, nil if it left one in place that a fasthttp handler answered with. Read
+	// it with Mu, or once the Ctx is abandoned.
+	Response *fasthttp.Response
+	Mu       sync.Mutex
+}
+
+// CtxCopyOmits keeps the answer out of a CtxCopy, whose own timeout.New answers for it.
+func (*TimeoutAnswer) CtxCopyOmits() bool { return true }
 
 type timeoutRunKey struct{}
 
@@ -330,11 +340,11 @@ func restoreNative[App any](c Ctx[App], original string, saved *fasthttp.URI) {
 	// timeout.New writes the timeout response on another goroutine while it holds this mutex, so the read and
 	// the write of the line below are ordered with its answer by the lock. A lock it holds means it is
 	// answering for the request now.
-	if mu, ok := c.Locals(TimeoutAnswerKey).(*sync.Mutex); ok {
-		if !mu.TryLock() {
+	if answer, ok := c.Locals(TimeoutAnswerKey).(*TimeoutAnswer); ok {
+		if !answer.Mu.TryLock() {
 			return
 		}
-		defer mu.Unlock()
+		defer answer.Mu.Unlock()
 	}
 	// fasthttp.TimeoutHandler answers on this goroutine, so there is nothing to order with.
 	rctx := c.RequestCtx()

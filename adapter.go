@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net/http"
 	"reflect"
-	"sync"
 
 	"github.com/gofiber/utils/v2"
 	"github.com/valyala/fasthttp"
@@ -269,13 +268,20 @@ func adaptFastHTTPHandler(handler any) (Handler, bool) {
 func abandonTimedOut(c Ctx) error {
 	// In this order, as in wiretarget.restoreNative: a timeout.New in front answers for the request itself.
 	if c.IsAbandoned() {
+		// A timeout response that is not the one of timeout.New is the handler's, which then still runs.
+		answer, ok := c.Locals(wiretarget.TimeoutAnswerKey).(*wiretarget.TimeoutAnswer)
+		if ok && c.RequestCtx().LastTimeoutErrorResponse() != answer.Response {
+			wiretarget.TimeoutRunOf(c.RequestCtx()).GiveUp()
+		}
 		return nil
 	}
-	if mu, ok := c.Locals(wiretarget.TimeoutAnswerKey).(*sync.Mutex); ok {
-		if !mu.TryLock() {
+	if answer, ok := c.Locals(wiretarget.TimeoutAnswerKey).(*wiretarget.TimeoutAnswer); ok {
+		if !answer.Mu.TryLock() {
+			// It is answering now, so the handler's response cannot be told from its own: the handler may still run.
+			wiretarget.TimeoutRunOf(c.RequestCtx()).GiveUp()
 			return nil
 		}
-		defer mu.Unlock()
+		defer answer.Mu.Unlock()
 	}
 	resp := c.RequestCtx().LastTimeoutErrorResponse()
 	if resp == nil {
