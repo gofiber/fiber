@@ -1534,6 +1534,9 @@ func Test_OpenAPI_TypedCBORArrayValues(t *testing.T) {
 	req := httptest.NewRequest(fiber.MethodPost, "/deep", strings.NewReader("[]"))
 	req.Header.Set(fiber.HeaderContentType, fiber.MIMEApplicationJSON)
 	require.JSONEq(t, `{"echo":"0"}`, apptest.Body(t, apptest.Expect(t, app, req, fiber.StatusOK)))
+	require.Panics(t, func() {
+		Typed(app, fiber.MethodPost, "/strict", func(_ fiber.Ctx, _ *cborDiamond) (*userResponse, error) { return &userResponse{}, nil }, WithStrictBody())
+	}, "the route has no JSON body")
 }
 
 // expectWireType checks that the body of mediaType documents the property "value" of model as want, that marshal writes

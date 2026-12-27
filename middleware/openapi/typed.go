@@ -709,6 +709,12 @@ func (b *typedBinding) forBody(bind *fiber.Bind) *typedBinding {
 	return b.array
 }
 
+// readsFields reports whether the binding, which has a body, reads a field from it. That of a type whose fields only a
+// CBOR array has does not, and any other body is ignored.
+func (b *typedBinding) readsFields() bool {
+	return b.root != nil || b.body.typ.NumField() > 0
+}
+
 // binds reports whether the route binds anything from the request, and so documents the 400 it answers to a request
 // that does not bind. Even a field that is a plain string can fail: the decoder refuses a malformed query key and a
 // header or cookie name too deep to decode, whichever field it names, and a path parameter under the settings of
@@ -888,7 +894,7 @@ func (b *typedBinding) bind(c fiber.Ctx, req any) (fieldSources, error) {
 	decoder := b
 	if hasBody {
 		decoder = b.forBody(bind)
-		hasBody = decoder.root != nil || decoder.body.typ.NumField() > 0 // else no field is read from this body
+		hasBody = decoder.readsFields()
 	}
 	if hasBody && decoder.root != nil {
 		decoded := reflect.New(decoder.root)
@@ -2077,7 +2083,7 @@ func newTypedRequest[Req any](method, path string, cfg *typedConfig) *typedReque
 		default:
 		}
 	}
-	jsonBody := r.binding.body != nil && r.bodyTag == tagJSON
+	jsonBody := r.binding.body != nil && r.binding.readsFields() && r.bodyTag == tagJSON
 	if cfg.strict && !jsonBody {
 		panic("openapi: WithStrictBody needs a route with a JSON body, which " + method + " " + path + " has not")
 	}
