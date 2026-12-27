@@ -1228,6 +1228,99 @@ func Test_OpenAPI_CBORTypes(t *testing.T) {
 	}
 }
 
+type cborArray struct {
+	_ struct{} `cbor:",toarray" openapi:"title:Row"` //nolint:revive // the encoder and the document read this tag
+	*CBORPart
+	Name   string     `json:"name,omitempty" openapi:"example:a"`
+	Query  int        `query:"q"`
+	Hidden int        `json:"hidden" openapi:"-"`
+	Last   plainNames `json:"last"`
+}
+
+// CBORPart is embedded by a pointer, so its field is null without it.
+type CBORPart struct {
+	Part int `json:"part"`
+}
+
+// cborPromoted has the toarray of the struct it embeds.
+type cborPromoted struct {
+	cborRow
+	More int `json:"more"`
+}
+
+type cborRow struct {
+	_  struct{} `cbor:",toarray"` //nolint:revive // the encoder reads this tag
+	ID int      `json:"id"`
+}
+
+type cborEmpty struct {
+	_ struct{} `cbor:",toarray"` //nolint:revive // the encoder reads this tag
+}
+
+func Test_OpenAPI_CBORArrays(t *testing.T) {
+	t.Parallel()
+	row := func(items any, count float64) map[string]any {
+		return map[string]any{"type": "array", "prefixItems": items, "minItems": count, "maxItems": count}
+	}
+	name := map[string]any{"type": "string", "title": "name", "example": "a"}
+	part := map[string]any{"type": []any{"integer", "null"}, "title": "part"}
+	last := map[string]any{"$ref": "#/components/schemas/plainNames_cbor", "title": "last"}
+	query := map[string]any{"type": "integer", "title": "Query"}
+	request := row([]any{part, name, map[string]any{}, map[string]any{}, last}, 5)
+	response := row([]any{part, name, query, map[string]any{}, last}, 5)
+	request["title"], response["title"] = "Row", "Row"
+
+	app := fiber.New(fiber.Config{CBOREncoder: cbor.Marshal, CBORDecoder: cbor.Unmarshal})
+	Doc(app.Post("/x", func(c fiber.Ctx) error { return c.Bind().Body(new(cborArray)) })).
+		Accepts(cborArray{}, fiber.MIMEApplicationCBOR).Returns(fiber.StatusOK, cborArray{}, fiber.MIMEApplicationCBOR)
+	Doc(app.Post("/promoted", listUsers)).Accepts(cborPromoted{}, fiber.MIMEApplicationCBOR)
+	Doc(app.Post("/empty", listUsers)).Accepts(cborEmpty{}, fiber.MIMEApplicationCBOR)
+	spec := modelSpec(t, app)
+	_, schema := formEntry(t, spec, "/x", fiber.MIMEApplicationCBOR)
+	require.Equal(t, request, schema)
+	require.Equal(t, response, componentsOf(t, spec)["cborArray_cbor"])
+	_, schema = formEntry(t, spec, "/promoted", fiber.MIMEApplicationCBOR)
+	require.Len(t, schema["prefixItems"], 2)
+	_, schema = formEntry(t, spec, "/empty", fiber.MIMEApplicationCBOR)
+	require.Equal(t, map[string]any{"type": "array", "items": map[string]any{}, "minItems": 0.0, "maxItems": 0.0}, schema)
+
+	// The encoder writes that many items, and the decoder takes no other number.
+	body, err := cbor.Marshal(cborArray{})
+	require.NoError(t, err)
+	var written []any
+	require.NoError(t, cbor.Unmarshal(body, &written))
+	require.Len(t, written, 5)
+	req := httptest.NewRequest(fiber.MethodPost, "/x", bytes.NewReader(body))
+	req.Header.Set(fiber.HeaderContentType, fiber.MIMEApplicationCBOR)
+	apptest.Expect(t, app, req, fiber.StatusOK)
+
+	// OpenAPI 3.0 has no prefixItems.
+	app = fiber.New()
+	Doc(app.Post("/row", listUsers)).Accepts(cborRow{}, fiber.MIMEApplicationCBOR)
+	_, schema = formEntry(t, modelSpec(t, app, Config{OpenAPIVersion: "3.0.3"}), "/row", fiber.MIMEApplicationCBOR)
+	id := map[string]any{"type": "integer", "title": "id"}
+	require.Equal(t, map[string]any{"type": "array", "items": id, "minItems": 1.0, "maxItems": 1.0}, schema)
+}
+
+func Test_OpenAPI_CBORArrayOfATypedRequestIsAnObject(t *testing.T) {
+	t.Parallel()
+	app := fiber.New(fiber.Config{CBOREncoder: cbor.Marshal, CBORDecoder: cbor.Unmarshal})
+	Typed(app, fiber.MethodPost, "/x", func(_ fiber.Ctx, req *cborRow) (*cborRow, error) { return req, nil },
+		WithProduces(fiber.MIMEApplicationCBOR)).Accepts(cborRow{}, fiber.MIMEApplicationCBOR)
+	spec := modelSpec(t, app)
+	_, schema := formEntry(t, spec, "/x", fiber.MIMEApplicationCBOR)
+	require.Equal(t, map[string]any{"id": integerSchema}, schema["properties"])
+	require.Equal(t, "array", componentsOf(t, spec)["cborRow_cbor"]["type"], "the response is an array")
+
+	// The view a typed route decodes its request into does not have the option.
+	body, err := cbor.Marshal(map[string]int{"id": 1})
+	require.NoError(t, err)
+	req := httptest.NewRequest(fiber.MethodPost, "/x", bytes.NewReader(body))
+	req.Header.Set(fiber.HeaderContentType, fiber.MIMEApplicationCBOR)
+	req.Header.Set(fiber.HeaderAccept, fiber.MIMEApplicationCBOR)
+	require.Equal(t, "\x81\x01", apptest.Body(t, apptest.Expect(t, app, req, fiber.StatusOK)))
+}
+
 // expectWireType checks that the body of mediaType documents the property "value" of model as want, that marshal writes
 // a value of the type of writes for it, and that a route binds what marshal wrote. It returns the schemas of the JSON
 // body and of that one.

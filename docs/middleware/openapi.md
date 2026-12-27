@@ -1929,10 +1929,18 @@ these types differ from the table above:
 | a number or boolean with `json:",string"` | `integer`, `number` or `boolean` |
 | `time.Time` | `integer`, the Unix time in seconds |
 | `big.Int` | `integer` |
+| a struct with `cbor:",toarray"` or `cbor:",toindefarray"` on its `_` field | `array` with one item for each field |
 
 For a field that differs, the `example`, `enum`, `default`, `format` and `pattern`
 of its `openapi` tag are left out of the CBOR schema, as they describe the JSON
 value. A zero `time.Time` is written as `null`: tag it `omitzero` or use a pointer.
+
+The items of such an array have the order of the fields and carry their names as
+`title`. A field that is hidden, or in a request read from elsewhere than the body,
+is an item that accepts any value, as the decoder takes no other number of items.
+OpenAPI 3.0 cannot describe an item by its place, so there every item accepts the
+schema of any field. A typed route reads its request type from an object instead,
+and so a struct in it with fields bound from elsewhere: they are documented as one.
 
 The middleware does not see the options of your encoder. If it is set up
 differently, for example to write times as text, give the type a

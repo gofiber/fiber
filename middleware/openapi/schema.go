@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"iter"
+	"maps"
 	"math"
 	"math/big"
 	"mime/multipart"
@@ -371,6 +372,7 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 	visited = markVisited(visited, t)
 	defer delete(visited, t)
 	tagKey, decoded := reg.tagKey(), reg.bindersDecode()
+	asArray := tagKey == tagCBOR && writtenAsArray(t) && !reg.readsArrayAsObject(t)
 	// A type with its own UnmarshalJSON can fill what the decoders cannot.
 	hideUnfillable := reg != nil && reg.request && !implementsMarshaler(t, jsonUnmarshalerType)
 
@@ -379,6 +381,7 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 	var required []string
 
 	type fieldCandidate struct {
+		index []int // the path to the field, which orders the items of a CBOR array
 		// example is what the property adds to the object's example, read before a wrapper hides its $ref.
 		example    any
 		schema     map[string]any
@@ -397,6 +400,7 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 	}
 	type embedRef struct {
 		t        reflect.Type
+		index    []int
 		count    int // the paths that reach t at this depth, up to 2: a field reached twice is ambiguous
 		optional bool
 		hidden   bool // reached through an embedded struct openapi:"-" hides, or one no request fills
@@ -450,7 +454,7 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 			reg.nullableElements(field.Type, fieldSchema)
 			nullable = nullable || (field.Type.Kind() == reflect.Pointer && !holdsFileHeaders(field.Type))
 		}
-		if nullable {
+		if nullable || (asArray && optional) { // the array has a null for each field of a nil embedded pointer
 			fieldSchema = reg.nullable(fieldSchema)
 		}
 		candidate := fieldCandidate{
@@ -496,6 +500,7 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 		}
 	}
 
+	var items []fieldCandidate // those of a CBOR array
 	level := []embedRef{{t: t, count: 1}}
 	if decoded {
 		level = nil // the binder resolved the names already
@@ -538,10 +543,14 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 				}
 
 				if reg.outsideBody(&field) {
-					continue // a parameter or json:"-" hidden field, not a part of the body
+					if !asArray {
+						continue // a parameter or json:"-" hidden field, not a part of the body
+					}
+					hidden = true // it has a place in the array all the same
 				}
 
 				tagInfo, embeddedType := parseJSONTag(&field, reg.tagKey()), derefType(field.Type)
+				index := append(slices.Clip(ref.index), i)
 				embedded := field.Anonymous && embeddedType.Kind() == reflect.Struct
 				if tagInfo.skip {
 					continue
@@ -570,7 +579,7 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 						continue
 					}
 					queued[embeddedType] = len(nextLevel)
-					nextLevel = append(nextLevel, embedRef{t: embeddedType, count: ref.count, optional: optional, hidden: hidden})
+					nextLevel = append(nextLevel, embedRef{t: embeddedType, index: index, count: ref.count, optional: optional, hidden: hidden})
 					continue
 				}
 
@@ -584,7 +593,7 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 						order = append(order, name)
 					}
 					for range ref.count {
-						candidates[name] = append(candidates[name], fieldCandidate{tagged: tagInfo.name != "", hidden: true})
+						candidates[name] = append(candidates[name], fieldCandidate{index: index, tagged: tagInfo.name != "", hidden: true})
 					}
 					continue
 				}
@@ -593,6 +602,7 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 				if !ok {
 					continue
 				}
+				candidate.index = index
 				if _, ok := candidates[name]; !ok {
 					order = append(order, name)
 				}
@@ -625,6 +635,14 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 				}
 				chosen = taggedIdx
 			}
+			if asArray {
+				items = append(items, cands[chosen])
+				if !cands[chosen].hidden {
+					title := map[string]any{memberTitle: name}
+					maps.Copy(title, cands[chosen].schema)
+					items[len(items)-1].schema = reg.withRefSiblings(title)
+				}
+			}
 			if cands[chosen].hidden {
 				dropped[name] = true // the hidden field takes the name: no deeper field is documented under it
 				continue
@@ -636,6 +654,21 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 			expanded[ref.t] = true
 		}
 		level = nextLevel
+	}
+
+	if asArray {
+		slices.SortFunc(items, func(a, b fieldCandidate) int { return slices.Compare(a.index, b.index) })
+		schemas := make([]any, len(items))
+		for i := range items {
+			schemas[i] = map[string]any{} // a hidden field is an item too
+			if !items[i].hidden {
+				schemas[i] = items[i].schema
+			}
+		}
+		schema := reg.tupleSchema(schemas)
+		delete(objectMeta, schemaKeyExample) // it is the JSON object
+		applyObjectMeta(schema, objectMeta)
+		return schema
 	}
 
 	schema := map[string]any{
@@ -654,6 +687,39 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 		schema["example"] = objectExample
 	}
 	applyObjectMeta(schema, objectMeta)
+	return schema
+}
+
+// writtenAsArray reports whether github.com/fxamacker/cbor writes struct t as an array of its fields: the blank field of t, or
+// of a struct it embeds, has the option toarray or toindefarray.
+func writtenAsArray(t reflect.Type) bool {
+	field, ok := t.FieldByName("_")
+	if !ok {
+		return false
+	}
+	_, options, _ := strings.Cut(field.Tag.Get(tagCBOR), ",")
+	return slices.ContainsFunc(strings.Split(options, ","), func(option string) bool {
+		return option == "toarray" || option == "toindefarray"
+	})
+}
+
+// readsArrayAsObject reports whether a typed route reads struct t of its request, which cbor writes as an array, from an
+// object: it decodes the request type, and a type with fields bound from elsewhere, into a view without the option.
+func (reg *schemaRegistry) readsArrayAsObject(t reflect.Type) bool {
+	return reg.request && reg.typedBody != nil && reg.tagKey() == tagCBOR && writtenAsArray(t) && (t == reg.typedBody || reg.requestSpecific(t))
+}
+
+// tupleSchema is the schema of an array with exactly the given items.
+func (reg *schemaRegistry) tupleSchema(items []any) map[string]any {
+	schema := map[string]any{schemaKeyType: schemaTypeArray, "minItems": len(items), "maxItems": len(items)}
+	switch {
+	case len(items) == 0:
+		schema[schemaKeyItems] = map[string]any{}
+	case reg.dialect.hasJSONSchemaDialect():
+		schema["prefixItems"] = items
+	default: // OpenAPI 3.0 cannot tell the items apart by their place
+		schema[schemaKeyItems] = anyOfSchemas(items)
+	}
 	return schema
 }
 
