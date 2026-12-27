@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/extractors"
@@ -154,6 +155,17 @@ func middlewareParameters(method string, facts *routeFacts, cfg *Config) []Route
 		}
 	}
 	return parameters
+}
+
+// documents reports whether parameters has one with a location and name. With object, a name with a key in brackets
+// also matches the parameter in front of the bracket.
+func documents(parameters []RouteParameter, in ParamLocation, name string, object bool) bool { //nolint:revive // flag-parameter: object is a property of the location
+	identity := parameterIdentity(in, name)
+	base, _, nested := strings.Cut(name, "[")
+	return slices.ContainsFunc(parameters, func(p RouteParameter) bool {
+		known := parameterIdentity(effectiveLocation(p.In), p.Name)
+		return known == identity || (object && nested && known == parameterIdentity(in, base))
+	})
 }
 
 // retirement returns what the deprecation middleware in front of the route announces. For each date, the instance

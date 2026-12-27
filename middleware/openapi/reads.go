@@ -1,6 +1,7 @@
 package openapi
 
 import (
+	"cmp"
 	"maps"
 	"reflect"
 	"slices"
@@ -8,6 +9,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/handlerinfo"
+	"github.com/gofiber/fiber/v3/internal/requestwatch"
 	"github.com/gofiber/utils/v2"
 )
 
@@ -23,10 +25,16 @@ var stringReadType = reflect.TypeFor[string]()
 type learnedRead struct {
 	typ    reflect.Type // what it is parsed into; string if it is not parsed
 	name   string
-	source string // BindSourceURI, BindSourceQuery, BindSourceHeader, BindSourceCookie, ReadSourceForm or ReadSourceFile of fiber
+	source string // what requestwatch.Read says about it
 }
 
-// is reports whether two reads are of the same value.
+// compareReads orders the reads of a route by their source and name.
+func compareReads(a, b learnedRead) int {
+	return cmp.Or(cmp.Compare(a.source, b.source), cmp.Compare(a.name, b.name))
+}
+
+// is reports whether two reads are of the same value. The spelling of a header can differ, and so can that of a path
+// parameter.
 func (r *learnedRead) is(other *learnedRead) bool {
 	if r.source != other.source {
 		return false
@@ -37,18 +45,26 @@ func (r *learnedRead) is(other *learnedRead) bool {
 	return r.name == other.name
 }
 
-// learnRead stores a value that a handler reads, the first time its route does. It skips reads after c.Next() has
-// returned and in the app's error handler, because c.Route() may then return the route of another handler.
-func (s *learnedStore) learnRead(c fiber.Ctx, data fiber.ReadData) {
+// location returns where a request to a route of a method has the value: a parameter location, or formLocation.
+func (r *learnedRead) location(method string) ParamLocation {
+	switch {
+	case r.source == requestwatch.SourceForm && isBodylessMethod(method):
+		return ParamInQuery // where FormValue looks first
+	case r.source == requestwatch.SourceForm, r.source == requestwatch.SourceFile:
+		return formLocation
+	default:
+		return bindLocations[r.source]
+	}
+}
+
+// Read stores a value that a handler reads, the first time its route does.
+func (s *learnedStore) Read(c fiber.Ctx, seen requestwatch.Read) {
 	route := c.Route()
-	if data.AfterNext || route == nil || len(route.Handlers) == 0 {
-		return
-	}
 	entry := s.route(route)
-	if entry.undocumented || (data.Handler < len(entry.settled) && entry.settled[data.Handler]) {
+	if entry.undocumented || (seen.Handler < len(entry.settled) && entry.settled[seen.Handler]) {
 		return
 	}
-	read := learnedRead{typ: data.Type, name: data.Key, source: data.Source}
+	read := learnedRead{typ: seen.Type, name: seen.Key, source: seen.Source}
 	if read.source == fiber.BindSourceURI {
 		if read.name == "*" || read.name == "+" {
 			read.name += "1" // the first wildcard of the pattern
@@ -58,6 +74,9 @@ func (s *learnedStore) learnRead(c fiber.Ctx, data fiber.ReadData) {
 		}
 	}
 	if _, changed := withRead(loaded(&entry.reads), &read); !changed {
+		return
+	}
+	if in := read.location(route.Method); s.inferParameter != nil && in != ParamInPath && !s.inferParameter(route, in, read.name) {
 		return
 	}
 	s.mu.Lock()
@@ -79,11 +98,13 @@ func (s *learnedStore) learnRead(c fiber.Ctx, data fiber.ReadData) {
 }
 
 // withRead returns the index of read in the reads of a route, or -1, and whether it adds anything. That is the case for
-// a new name, and for a type if the name was only known as text.
+// a new name, and for a type if the name was only known as text. Of two types, the one whose name comes first is kept,
+// whichever a request read first.
 func withRead(reads []learnedRead, read *learnedRead) (at int, changed bool) { //nolint:nonamedreturns // two results read better named
-	at = slices.IndexFunc(reads, func(known learnedRead) bool { return known.is(read) })
+	at = slices.IndexFunc(reads, func(known learnedRead) bool { return known.source == read.source && known.name == read.name })
 	if at >= 0 {
-		return at, reads[at].typ == stringReadType && read.typ != stringReadType
+		known := reads[at].typ
+		return at, read.typ != stringReadType && (known == stringReadType || compareTypes(read.typ, known) < 0)
 	}
 	return at, len(reads) < maxLearnedReads && read.describes()
 }
@@ -193,7 +214,7 @@ func coveringReads(covering []coveringMiddleware, route *fiber.Route, equal segm
 		}
 		for _, read := range cover.reads {
 			switch read.source {
-			case fiber.ReadSourceForm, fiber.ReadSourceFile:
+			case requestwatch.SourceForm, requestwatch.SourceFile:
 			case fiber.BindSourceURI:
 				if sameParam(cover.prefix, route.Path, read.name) {
 					reads = append(reads, read)
@@ -266,11 +287,8 @@ func readSchema(t reflect.Type) any {
 func (b *specBuilder) readParameters(r *fiber.Route, facts *routeFacts, known []RouteParameter) []RouteParameter {
 	var parameters []RouteParameter
 	for _, read := range facts.reads {
-		in := bindLocations[read.source]
-		if read.source == fiber.ReadSourceForm && isBodylessMethod(r.Method) {
-			in = ParamInQuery // where FormValue looks first
-		}
-		if in == "" || in == ParamInPath || (in == ParamInQuery && facts.doc.strictQuery) {
+		in := read.location(r.Method)
+		if in == formLocation || in == ParamInPath || (in == ParamInQuery && facts.doc.strictQuery) {
 			continue
 		}
 		object := in == ParamInQuery // "filter[status]" is a key of the object "filter", and "ids[]" is the list "ids"
@@ -286,17 +304,6 @@ func (b *specBuilder) readParameters(r *fiber.Route, facts *routeFacts, known []
 		parameters = append(parameters, RouteParameter{Name: read.name, In: in, Schema: readSchema(read.typ)})
 	}
 	return parameters
-}
-
-// documents reports whether parameters has one with a location and name. With object, a name with a key in brackets
-// also matches the parameter in front of the bracket.
-func documents(parameters []RouteParameter, in ParamLocation, name string, object bool) bool { //nolint:revive // flag-parameter: object is a property of the location
-	identity := parameterIdentity(in, name)
-	base, _, nested := strings.Cut(name, "[")
-	return slices.ContainsFunc(parameters, func(p RouteParameter) bool {
-		known := parameterIdentity(effectiveLocation(p.In), p.Name)
-		return known == identity || (object && nested && known == parameterIdentity(in, base))
-	})
 }
 
 // requirementsOf returns the security requirements of a route, or those of the document if the route has none of its
@@ -369,13 +376,10 @@ func (b *specBuilder) readBody(r *fiber.Route, facts *routeFacts) *RouteRequestB
 func (b *specBuilder) formFields(r *fiber.Route, facts *routeFacts) (fields map[string]any, upload bool) { //nolint:nonamedreturns // two results read better named
 	fields = map[string]any{}
 	for _, read := range facts.reads {
-		if read.source != fiber.ReadSourceForm && read.source != fiber.ReadSourceFile {
+		if read.location(r.Method) != formLocation || !b.infersParameter(r, formLocation, read.name) {
 			continue
 		}
-		if !b.infersParameter(r, formLocation, read.name) {
-			continue
-		}
-		if read.source == fiber.ReadSourceFile {
+		if read.source == requestwatch.SourceFile {
 			fields[read.name], upload = map[string]any{schemaKeyType: schemaTypeString, schemaKeyFormat: schemaFormatBinary}, true
 		} else if _, known := fields[read.name]; !known {
 			fields[read.name] = map[string]any{schemaKeyType: schemaTypeString}

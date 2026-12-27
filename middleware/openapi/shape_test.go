@@ -67,6 +67,11 @@ type shapeMoney struct{ Raw any }
 
 func (shapeMoney) MarshalJSON() ([]byte, error) { return []byte(`"1.00"`), nil }
 
+// observe adds a value whose fields have the names that the struct tag gives them.
+func observe(shape *valueShape, value any, tag string) *valueShape {
+	return observer{tag: tag}.observe(shape, value)
+}
+
 // shapeOf observes values one after another, like the responses of one route.
 func shapeOf(values ...any) *valueShape {
 	var shape *valueShape
@@ -337,15 +342,15 @@ func Test_observe_KnownTypeAllocatesNothing(t *testing.T) {
 	}
 }
 
-// shapeTagged names its fields differently in each format.
-type shapeTagged struct {
-	Data any `json:"j" cbor:"c" msgpack:"m"`
-}
-
 // shapeTuple is an array of its fields in CBOR, and an object in the other formats.
 type shapeTuple struct {
 	_    struct{} `cbor:",toarray"` //nolint:revive // the encoder reads this tag
 	Data any      `json:"data"`
+}
+
+// shapeTagged names its fields differently in each format.
+type shapeTagged struct {
+	Data any `json:"j" cbor:"c" msgpack:"m"`
 }
 
 // shapeShadowed hides the Items of shapePage, and OK is ambiguous between its other two embedded structs.
@@ -389,7 +394,7 @@ func Test_shapeSchema(t *testing.T) {
 		{name: "a struct", values: []any{&shapeUser{}}, want: user},
 		{name: "a list of structs", values: []any{[]shapeUser{}}, want: map[string]any{"type": "array", "items": user}},
 		{name: "a list of pointers, whose nil elements are null", values: []any{[]*shapeUser{}}, want: map[string]any{"type": "array", "items": anyOf(user, typ("null"))}},
-		{name: "two structs", values: []any{shapeUser{}, shapeAccount{}}, want: anyOf(user, account)},
+		{name: "two structs", values: []any{shapeUser{}, shapeAccount{}}, want: anyOf(account, user)},
 		{name: "two Go types of one schema", values: []any{1, int64(1)}, want: typ("integer")},
 		{name: "a map", values: []any{fiber.Map{"n": 1, "data": shapeUser{}}}, want: object(map[string]any{"data": user, "n": typ("integer")}, "data", "n")},
 		{name: "a map with an optional key", values: []any{fiber.Map{"a": "x"}, fiber.Map{}}, want: object(map[string]any{"a": typ("string")})},

@@ -66,7 +66,7 @@ func inferredTag(route *fiber.Route, policy *routePolicy) string {
 	if tag := groupTag(route); tag != "" {
 		return tag
 	}
-	if tag := pathTag(route.Path); policy.tagUses[tag] > 1 {
+	if tag := pathTag(route.Path); policy.pathTags && policy.tagUses[tag] > 1 {
 		return tag
 	}
 	return ""
@@ -259,6 +259,7 @@ type routePolicy struct {
 	customAuth          middlewareSet // the Config.Middleware entries that add a security requirement
 	handlerSummaries    bool
 	groupTags           bool
+	pathTags            bool
 	middlewareInference bool
 	validates           bool
 }
@@ -307,6 +308,7 @@ func newRoutePolicy(cfg *Config, env specEnv) routePolicy {
 		defaultConsumes:     cfg.DefaultConsumes,
 		handlerSummaries:    !cfg.DisableHandlerSummaries,
 		groupTags:           !cfg.DisableGroupTags,
+		pathTags:            !cfg.DisablePathTags,
 		middlewareInference: !cfg.DisableMiddlewareInference,
 		validates:           env.validator != nil && !cfg.DisableValidationResponses,
 	}

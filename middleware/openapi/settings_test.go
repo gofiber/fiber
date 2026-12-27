@@ -577,9 +577,14 @@ func Test_OpenAPI_TagsFromPaths(t *testing.T) {
 			app.Get("/users", listUsers)
 			app.Get("/users/:id", listUsers)
 		}, want: map[string][]any{"/users": {"all"}, "/users/{id}": {"all"}}},
-		{name: "disabled", cfg: Config{DisableGroupTags: true}, register: func(app *fiber.App) {
+		{name: "disabled", cfg: Config{DisablePathTags: true}, register: func(app *fiber.App) {
 			app.Get("/users", listUsers)
 			app.Get("/users/:id", listUsers)
+			app.Group("/orders").Name("orders.").Get("/:id", listUsers)
+		}, want: map[string][]any{"/users": nil, "/users/{id}": nil, "/orders/{id}": {"orders"}}},
+		{name: "disabled together with those of groups", cfg: Config{DisableGroupTags: true}, register: func(app *fiber.App) {
+			app.Get("/users", listUsers)
+			app.Group("/users").Name("users.").Get("/:id", listUsers)
 		}, want: map[string][]any{"/users": nil, "/users/{id}": nil}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -614,14 +619,14 @@ func Test_OpenAPI_ProblemDetailsFromTheApp(t *testing.T) {
 		{name: "without default media types", handler: ProblemErrorHandler, cfg: Config{DisableDefaultMediaTypes: true}, want: MIMEApplicationProblemJSON},
 		{name: "a handler that calls it cannot be seen", handler: wrapped, want: fiber.MIMETextPlainCharsetUTF8},
 		{name: "the default handler", want: fiber.MIMETextPlainCharsetUTF8},
-		{name: "a schema in the config", handler: ProblemErrorHandler, cfg: Config{ErrorSchema: learnOther{}}, want: fiber.MIMEApplicationJSON},
+		{name: "a schema in the config", handler: ProblemErrorHandler, cfg: Config{ErrorSchema: modelAddress{}}, want: fiber.MIMEApplicationJSON},
 		{name: "a media type in the config", handler: ProblemErrorHandler, cfg: Config{ErrorProduces: fiber.MIMETextHTML}, want: fiber.MIMETextHTML},
 		{name: "the default media type in the config", handler: ProblemErrorHandler, cfg: Config{ErrorProduces: fiber.MIMETextPlainCharsetUTF8}, want: fiber.MIMETextPlainCharsetUTF8},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			app := fiber.New(fiber.Config{ErrorHandler: tc.handler})
-			Typed(app, fiber.MethodPost, "/x", func(fiber.Ctx, *learnUser) (*learnUser, error) { return &learnUser{}, nil })
+			Typed(app, fiber.MethodPost, "/x", func(fiber.Ctx, *modelUser) (*modelUser, error) { return &modelUser{}, nil })
 			spec := modelSpec(t, app, tc.cfg)
 			content := requireMap(t, rfResp(t, spec, "/x", "post", "400")["content"])
 			require.Equal(t, []string{tc.want}, rfKeys(content))
@@ -646,12 +651,12 @@ func Test_OpenAPI_ProblemDetailsOverConfigDefault(t *testing.T) {
 	}{
 		{name: "nothing", want: "Problem"},
 		{name: "problem details", set: Config{ProblemDetails: true}, want: "Problem"},
-		{name: "a schema", set: Config{ErrorSchema: learnOther{}}, want: "learnOther"},
+		{name: "a schema", set: Config{ErrorSchema: modelAddress{}}, want: "modelAddress"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ConfigDefault.ProblemDetails, ConfigDefault.ErrorSchema = tc.set.ProblemDetails, tc.set.ErrorSchema
 			app := fiber.New(fiber.Config{ErrorHandler: ProblemErrorHandler})
-			Typed(app, fiber.MethodPost, "/x", func(fiber.Ctx, *learnUser) (*learnUser, error) { return &learnUser{}, nil })
+			Typed(app, fiber.MethodPost, "/x", func(fiber.Ctx, *modelUser) (*modelUser, error) { return &modelUser{}, nil })
 			app.Use(New())
 			content := requireMap(t, rfResp(t, mountedSpec(t, app), "/x", "post", "400")["content"])
 			require.Len(t, content, 1)

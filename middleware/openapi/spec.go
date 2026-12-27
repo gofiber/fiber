@@ -762,7 +762,7 @@ func (b *specBuilder) buildOperation(r *fiber.Route, facts *routeFacts, variant 
 		}
 	}
 	// The learned answers come next. They fill in what neither the route nor the config documents.
-	b.addAnswered(responses, doc, facts)
+	b.addAnswered(r, responses, doc, facts)
 	if facts.chain != 0 {
 		applyMiddlewareResponses(responses, r.Method, facts, cfg, b.reg)
 	}

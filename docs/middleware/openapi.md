@@ -25,7 +25,7 @@ func WithProduces(mediaTypes ...string) TypedOption
 func WithRequestTransform[Req any](transform func(c fiber.Ctx, req *Req) error) TypedOption
 func WithResponseTransform[Res any](transform func(c fiber.Ctx, res *Res) error) TypedOption
 func ProblemErrorHandler(c fiber.Ctx, err error) error
-func Learn(app *fiber.App)
+func Learn(app *fiber.App, config ...Config)
 func WithErrors(statuses ...int) TypedOption
 func WithStrictBody() TypedOption
 func WithStrict() TypedOption
@@ -1157,17 +1157,16 @@ parameter of the same name and location, the route's own declaration
 (`Parameter`, `AddParameter`, `Params` or a typed route's request) wins, then
 the parameters of [recognized middleware](#recognized-middleware), then the
 binds, and `Defaults` last. A parameter that `PathItems` declares for the path
-wins over binds and over what a recognized middleware reads. Among the binds, a
-later one replaces an earlier one. A route keeps its binds in the order they
-were first learned, which can differ from the order of its handlers: a bind a
-later request reaches first comes after the binds learned before it, even when
-its handler runs first. A struct the route binds twice the same way is kept
-once, where it was first learned: with handlers that bind `A`, `B` and then `A`
-again, `B` wins a clash. A header's name matches in any case, as HTTP compares
-header names, so a bound `X-Tenant` and a declared `x-tenant` are one parameter,
-under the winner's spelling; the names of the other locations match as written.
-The request body is one schema: the route's own body wins, else the first body
-its handlers bind, those of the `Use` handlers in front of it first.
+wins over binds and over what a recognized middleware reads. Among the binds,
+those of a later handler replace those of an earlier one, whichever a request
+reached first. A struct that several handlers bind the same way counts for the
+first of them: with handlers that bind `A`, `B` and then `A` again, `B` wins a
+clash. A header's name matches in any case, as HTTP compares header names, so a
+bound `X-Tenant` and a declared `x-tenant` are one parameter, under the winner's
+spelling; the names of the other locations match as written. The request body is
+one schema: the route's own body wins, else the first body its handlers bind,
+those of the `Use` handlers in front of it first. If one handler binds several
+bodies, JSON comes first.
 
 The binds of a `Use` handler apply to every route its prefix covers, at a
 segment boundary: `app.Use("/api", mw)` documents the binds of `mw` on
@@ -1281,7 +1280,9 @@ openapi.Config{InferParameter: func(r *fiber.Route, in openapi.ParamLocation, na
 }}
 ```
 
-`in` is `query`, `header`, `cookie`, or `form` for a form field.
+`in` is `query`, `header`, `cookie`, or `form` for a form field. If a handler
+takes names from the request, give the config to [`Learn`](#learned-at-run-time)
+as well.
 :::
 
 ### Documented from what handlers answer
@@ -1341,10 +1342,14 @@ Other responses are described by their status and media type:
 | server-sent events and other streams | the media type, as text or as a binary string |
 | a WebSocket upgrade | a `101` |
 
-The document shows each response as it finally went out. If a handler sets the
-status after it encodes the value, or returns an error after it, or if a
-middleware changes the body, the end result counts. `Location` is the only
-header that is learned, and not on a `200`, where it has no meaning.
+The document shows each response as it finally went out. If a handler returns an
+error after it encodes a value, or if a middleware changes the body, the end
+result counts. `Location` is the only header that is learned, and not on a
+`200`, where it has no meaning.
+
+Set the status before you send the value, as in `c.Status(201).JSON(user)`. If a
+route sets it afterwards, the first response with the new status can be
+documented without its schema, until another one follows.
 
 Errors and redirects are documented on the route the request was for, no matter
 who sent them. Suppose your own middleware refuses a request with a `401`. The
@@ -1384,9 +1389,22 @@ most IDs.
 
 Keys that look like ordinary words are still published. Examples are user names,
 IDs made of letters, and the keys of a map that a handler echoes from the
-client. In those cases send a struct or a `map[string]User`, whose keys are
-never published, or declare the response with `Returns`. A field tagged
-`openapi:"-"` is left out here too.
+client, to which every client can add its own. Return `false` from `InferKey` to
+keep a key out, whatever its depth in the response:
+
+```go
+config := openapi.Config{InferKey: func(r *fiber.Route, key string) bool {
+    return r.Path != "/echo" || key == "name" || key == "tags"
+}}
+openapi.Learn(app, config)
+app.Use(openapi.New(config))
+```
+
+`New` leaves the other keys out of its document. `Learn` treats them as if they
+had never been sent, so a client cannot use up the limits below with them and
+turn the object into one without properties. You can also send a struct or a
+`map[string]User`, whose keys are never published, or declare the response with
+`Returns`. A field tagged `openapi:"-"` is left out here too.
 :::
 
 There are limits to what is kept, so clients cannot make the document grow. A
@@ -1411,11 +1429,15 @@ A `500` is learned like any other status, even when a bug causes it.
 
 ### Learned at run time
 
-`openapi.Learn(app)` registers [`OnBind`](../api/hooks.md#onbind),
-[`OnRead`](../api/hooks.md#onread), [`OnEncode`](../api/hooks.md#onencode) and
-[`OnResponse`](../api/hooks.md#onresponse) hooks on the app. Calling it again
-does nothing. Learning starts at setup, so nothing is lost before the document
-is first fetched.
+`openapi.Learn(app)` makes the app report what its handlers bind, read and
+answer. Calling it again does nothing. Learning starts at setup, so nothing is
+lost before the document is first fetched.
+
+You can give it the config of `New`. It only uses `InferParameter` and
+`InferKey`, and does not store the names and keys that they refuse. These two
+then also run while requests are served, so they have to be fast and safe for
+concurrent use. If the app serves several documents, names and keys that `Learn`
+refuses are missing from all of them.
 
 For each route, `Learn` stores only what is new: a bind whose struct, source,
 media type and auto handling setting the route has not combined before, a name
@@ -1434,9 +1456,10 @@ The routes of a mounted app are learned under their full paths. Their handlers
 run with the root app's context, so call `Learn` on the root app and not on the
 mounted one.
 
-With `Learn` on, do not read from the context in a goroutine while the handler
-that started it calls `c.Next()`, because that is a data race. Read the values
-first and pass them to the goroutine.
+With `Learn` on, do not bind or read from the context in a goroutine while the
+handler that started it calls `c.Next()`. That is a data race, and what the
+goroutine binds or reads can end up on another route or be missed. Read the
+values first and pass them to the goroutine.
 
 Each method of a route is a route of its own, so it is learned separately. This
 also applies to the binds and reads of a `Use` handler, which cover the routes
@@ -1455,22 +1478,23 @@ These binds are not learned:
   documented;
 - binds into maps and other values that are not structs, such as those of the
   logger's `${reqHeaders}` tag and of `Redirect().WithInput()`;
-- `Custom` and `RespHeader`, which `OnBind` does not report, and the binds a
-  custom binder makes with the context while `Body` runs it: the `Body` bind is
-  learned instead;
+- `Custom` and `RespHeader`, and the binds a custom binder makes with the context
+  while `Body` runs it: the `Body` bind is learned instead;
 - binds on a context without a route, because the request matched no route, not
   even a `Use` route, or failed before it was routed.
 
-The document only fills in as requests arrive. It can differ between instances,
-and it starts empty again when the process restarts. If something has to be
-documented from startup, declare it on the route with `Params`, `Accepts` and
-`Returns`, or use a [typed route](#typed-routes). `openapi.Generate` leaves out
-what was learned, so its result does not depend on the requests the app has
-served.
+The document only fills in as requests arrive, and it starts empty again when
+the process restarts. The order of the requests makes no difference: instances
+that serve the same kinds of requests end up with the same document, except for
+a route that reaches one of the limits above. If something has to be documented
+from startup, declare it on the route with `Params`, `Accepts` and `Returns`, or
+use a [typed route](#typed-routes). `openapi.Generate` leaves out what was
+learned, so its result does not depend on the requests the app has served.
 
 Learning costs a few tens of nanoseconds per bind, 50 to 100 per read and about
-300 per response. A small `fiber.Map` takes about 600, because it is compared
-key by key. Nothing is allocated for what the route has already learned.
+200 per response. A small `fiber.Map` takes about 500, because it is compared
+key by key. Nothing is allocated for what the route has already learned, unless
+it sets the status after it encoded the value.
 
 ### Operation id, callbacks and servers
 
@@ -1784,8 +1808,9 @@ Anything a route sets explicitly wins over these defaults.
   registered on the app itself, is tagged with the first static segment of its
   path that is not `api` or a version, so `/users/:id` gets the tag `users`.
   This needs another operation that shares the segment, or an entry for it in
-  `Tags`. `DisableGroupTags` turns both off. Tags in use are declared at the top
-  level automatically.
+  `Tags`. `DisablePathTags` turns off the tags from paths, and
+  `DisableGroupTags` those from groups as well. Tags in use are declared at the
+  top level automatically.
 - Media types: a response without one documents `DefaultProduces`, and a
   request body the route's `Consumes`, then `DefaultConsumes`. A status without
   a body (`1xx`, `204`, `205`, `304`) gets no content, and a request body is
@@ -2036,6 +2061,7 @@ on a prefix that covers its path, documents itself:
 | KeyAuthLookup | `*APIKeyLookup` | Where `keyauth` reads its key: `In` is `header`, `query` or `cookie`. | `nil` (where the middleware reads it) |
 | InferMiddleware | `func(*fiber.Route, string) bool` | Returns `false` to leave a recognized middleware off a route. | `nil` |
 | InferParameter | `func(*fiber.Route, ParamLocation, string) bool` | Returns `false` to leave out a parameter or form field that a handler [reads](#documented-from-what-handlers-read). | `nil` |
+| InferKey | `func(*fiber.Route, string) bool` | Returns `false` to leave out a key of the maps that a route [answers](#documented-from-what-handlers-answer) with, at any depth. | `nil` |
 | Middleware | `[]MiddlewareDoc` | Describes middleware of your own. | `nil` |
 | Filter | `func(*fiber.Route) bool` | Keeps a route when it returns `true`. | `nil` |
 | Transform | `func(map[string]any) error` | Edits the finished document. | `nil` |
@@ -2050,7 +2076,8 @@ on a prefix that covers its path, documents itself:
 | DocumentGetBodies | `bool` | Documents `GET` and `HEAD` request bodies. | `false` |
 | RateLimitHeaders | `RateLimitHeaders` | Headers the `limiter` middleware sets. | `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Reset` |
 | DisableRateLimitHeaders | `bool` | Stops documenting the limiter headers; the `429` stays. | `false` (the middleware's own `DisableHeaders` decides) |
-| DisableGroupTags | `bool` | Stops tagging routes after their group or path. | `false` |
+| DisableGroupTags | `bool` | Stops tagging routes after their group, and after their path. | `false` |
+| DisablePathTags | `bool` | Stops tagging routes after their path only. | `false` |
 | DisableHandlerSummaries | `bool` | Stops deriving summaries from handler names. | `false` |
 
 Fields marked 3.1+ or 3.2 are left out of older documents, as are `Server.Name`

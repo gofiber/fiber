@@ -5,7 +5,6 @@ package fiber
 import (
 	"io"
 	"mime/multipart"
-	"reflect"
 	"time"
 
 	"github.com/gofiber/fiber/v3/internal/clientip"
@@ -76,13 +75,6 @@ type Req interface {
 	// Returned value is only valid within the handler. Do not store any references.
 	// Make copies or use the Immutable setting to use the value outside the Handler.
 	Origin() string
-	// reportRead tells the OnRead handlers of the app about a read, before the value is read. Their own reads are not
-	// reported, and neither are reads after a timeout has answered. A goroutine that writes a stream can read at the same
-	// time as the handlers in front, and one of two such reads may go unreported.
-	reportRead(key, source string, typ reflect.Type)
-	// paramAs returns a route parameter for the function Params, which parses it into typ. It calls the Params method of
-	// ctx, because a custom context may override it, and that call is not reported a second time.
-	paramAs(ctx Ctx, key string, typ reflect.Type) string
 	// headerField returns a request header's first non-empty field value, matching
 	// the field name case-insensitively (RFC 9110 Section 5.1). fieldname.First
 	// also steps over a present-but-empty first line, so a value on a later line

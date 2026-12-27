@@ -63,6 +63,8 @@ type schemaRegistry struct {
 	// bound remembers the fields a binder fills, per type and tag, and those of the form body of a typed route.
 	bound  map[schemaKey][]reflect.StructField
 	naming func(reflect.Type) string
+	// publishesKey is Config.InferKey for the route whose learned answers are described, or nil.
+	publishesKey func(key string) bool
 	// tag is the struct tag that names the fields being described, of a parameter location or a body format. It is
 	// empty for JSON.
 	tag string

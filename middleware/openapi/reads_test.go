@@ -218,22 +218,28 @@ func Test_OpenAPI_LearnReadsStayOutOfGenerate(t *testing.T) {
 }
 
 // Test_OpenAPI_LearnReadsKeepsABoundedNumber pins that a route only keeps a limited number of names, because a handler
-// can take them from the request.
+// can take them from the request, and that a name that the config of Learn refuses is not one of them.
 func Test_OpenAPI_LearnReadsKeepsABoundedNumber(t *testing.T) {
 	t.Parallel()
-	app := fiber.New()
-	Learn(app)
 	name := func(i int) string { return "n" + string(rune('a'+i/26)) + string(rune('a'+i%26)) }
-	app.Get("/x", learnReading(func(c fiber.Ctx) {
-		for i := range maxLearnedReads + 10 {
-			c.Query(name(i))
-		}
-	}))
-	app.Use(New())
-	apptest.Expect(t, app, "/x", fiber.StatusOK)
-	params := chainParams(t, modelOperation(t, mountedSpec(t, app), "/x", "get"))
-	require.Len(t, params, maxLearnedReads)
-	require.Contains(t, params, "query:"+name(maxLearnedReads-1))
+	last := name(maxLearnedReads + 9)
+	params := func(config ...Config) []string {
+		app := fiber.New()
+		Learn(app, config...)
+		app.Get("/x", learnReading(func(c fiber.Ctx) {
+			for i := range maxLearnedReads + 10 {
+				c.Query(name(i))
+			}
+		}))
+		app.Use(New())
+		apptest.Expect(t, app, "/x", fiber.StatusOK)
+		return rfKeys(chainParams(t, modelOperation(t, mountedSpec(t, app), "/x", "get")))
+	}
+	require.Len(t, params(), maxLearnedReads)
+	require.NotContains(t, params(), "query:"+last)
+	require.Equal(t, []string{"query:" + last}, params(Config{InferParameter: func(_ *fiber.Route, in ParamLocation, key string) bool {
+		return in == ParamInQuery && key == last
+	}}))
 }
 
 // Test_OpenAPI_LearnReadsClonesTheName pins that a name is copied, because a handler can take one from the request's
@@ -298,14 +304,6 @@ func Test_OpenAPI_LearnReadsOfWhom(t *testing.T) {
 			app.Get("/:scope/y", page)
 			app.Get("/:org/z/:scope", page)
 		}, want: map[string][]string{"/api/x": {"query:page"}, "/{scope}/y": {"path:scope=integer"}, "/{org}/z/{scope}": {"path:org=string", "path:scope=string"}}},
-		{name: "a hook that reads and binds once the request is answered", register: func(app *fiber.App) {
-			app.Hooks().OnResponse(func(c fiber.Ctx) {
-				var h orderHeaders
-				_ = c.Bind().Header(&h) //nolint:errcheck // learned, not checked
-				c.Get("X-Client-Version")
-			})
-			app.Get("/api/x", page)
-		}, want: map[string][]string{"/api/x": {"query:page"}}},
 		{name: "a middleware that recovers", register: func(app *fiber.App) {
 			app.Use(func(c fiber.Ctx) (err error) { //nolint:nonamedreturns // set once a handler panicked
 				defer func() {
@@ -326,6 +324,10 @@ func Test_OpenAPI_LearnReadsOfWhom(t *testing.T) {
 			app.Use(func(c fiber.Ctx) error { err := c.Next(); c.Get("X-After"); return err })
 			app.Get("/api/x", page)
 		}, want: map[string][]string{"/api/x": {"query:page"}}},
+		{name: "a handler that has restarted the routing", register: func(app *fiber.App) {
+			app.Get("/api/x", func(c fiber.Ctx) error { c.Path("/y"); err := c.RestartRouting(); c.Query("late"); return err })
+			app.Get("/y", page)
+		}, want: map[string][]string{"/api/x": {}, "/y": {"query:page"}}},
 		{name: "a logger", register: func(app *fiber.App) {
 			app.Use(logger.New(logger.Config{Stream: io.Discard, Format: "${reqHeader:X-Trace} ${query:debug} ${cookie:who}"}))
 			app.Get("/api/x", page)
@@ -348,6 +350,19 @@ func Test_OpenAPI_LearnReadsOfWhom(t *testing.T) {
 			app.Use(passThrough)
 			app.Get("/api/x", streams)
 		}, want: map[string][]string{"/api/x": {"query:topic"}}},
+		{name: "a logger in front of a handler of events", register: func(app *fiber.App) {
+			app.Use(logger.New(logger.Config{Stream: io.Discard, Format: "${query:debug}"}))
+			app.Use(func(c fiber.Ctx) error { err := c.Next(); c.Get("X-After"); return err })
+			app.Get("/api/x", streams)
+		}, want: map[string][]string{"/api/x": {"query:topic"}}},
+		{name: "a logger beside a handler that refuses the request", register: func(app *fiber.App) {
+			app.Use("/api", logger.New(logger.Config{Stream: io.Discard, Format: "${query:debug}"}))
+			app.Use("/api", func(c fiber.Ctx) error { c.Get("X-Key"); return c.SendStatus(fiber.StatusOK) })
+			app.Get("/api/x", page)
+		}, want: map[string][]string{"/api/x": {"header:X-Key"}}},
+		{name: "a logger of the route", register: func(app *fiber.App) {
+			app.Get("/api/x", logger.New(logger.Config{Stream: io.Discard, Format: "${query:debug}"}), page)
+		}, want: map[string][]string{"/api/x": {"query:page"}}},
 	} {
 		for kind, newApp := range map[string]func(config ...fiber.Config) *fiber.App{"default context": fiber.New, "custom context": learnCustomCtxApp} {
 			t.Run(tc.name+", "+kind, func(t *testing.T) {

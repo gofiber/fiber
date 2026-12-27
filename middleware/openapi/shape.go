@@ -67,22 +67,30 @@ type shapeField struct {
 	index int
 }
 
+// observer adds encoded values to shapes.
+type observer struct {
+	// inferKey is Config.InferKey, or nil. A key that it refuses for route is treated as if the map did not have it.
+	inferKey func(route *fiber.Route, key string) bool
+	route    *fiber.Route
+	// tag is the struct tag that names the fields in the format of the values, or "" if the format is not known.
+	tag string
+}
+
 // observe adds value to the shape of the values seen before it, which is nil for the first one. If value adds nothing,
-// observe returns shape itself, and allocates nothing for the types and maps that handlers usually send. tag is the
-// struct tag that names the fields in the format value was encoded in, or "" if the format is not known. observe only
-// reads the fields that the encoder has read, because another goroutine may be writing the others.
-func observe(shape *valueShape, value any, tag string) *valueShape {
+// observe returns shape itself, and allocates nothing for the types and maps that handlers usually send. It only reads
+// the fields that the encoder has read, because another goroutine may be writing the others.
+func (o observer) observe(shape *valueShape, value any) *valueShape {
 	if shape != nil && shape.closed {
 		return shape
 	}
-	next := observeAt(shape, reflect.ValueOf(value), tag, 0)
+	next := o.at(shape, reflect.ValueOf(value), 0)
 	if next != shape && next.size() > maxShapeParts {
 		return next.outline()
 	}
 	return next
 }
 
-func observeAt(shape *valueShape, v reflect.Value, tag string, depth int) *valueShape {
+func (o observer) at(shape *valueShape, v reflect.Value, depth int) *valueShape {
 	if shape != nil && shape.unknown {
 		return shape
 	}
@@ -109,35 +117,35 @@ func observeAt(shape *valueShape, v reflect.Value, tag string, depth int) *value
 	switch {
 	case t.Kind() == reflect.Pointer || t.Kind() == reflect.Interface:
 		return shape.withUnknown() // a pointer that points to itself
-	case tag == tagXML || !untyped(t):
+	case o.tag == tagXML || !untyped(t):
 		return shape.withType(t) // encoding/xml cannot write a map, so the type says everything
 	case depth >= maxShapeDepth:
 		return shape.withUnknown()
 	case t.Kind() == reflect.Struct:
-		return observeStruct(shape, v, tag, depth)
+		return o.atStruct(shape, v, depth)
 	case t.Kind() == reflect.Map && v.IsNil():
 		return shape.withNull()
 	case t.Kind() == reflect.Map && t.Elem().Kind() == reflect.Interface:
-		return observeMap(shape, v, tag, depth)
+		return o.atMap(shape, v, depth)
 	case t.Kind() == reflect.Map:
-		return observeDictionary(shape, v, tag, depth)
+		return o.atDictionary(shape, v, depth)
 	default:
-		return observeList(shape, v, tag, depth)
+		return o.atList(shape, v, depth)
 	}
 }
 
-func observeStruct(shape *valueShape, v reflect.Value, tag string, depth int) *valueShape {
+func (o observer) atStruct(shape *valueShape, v reflect.Value, depth int) *valueShape {
 	t := v.Type()
 	at, form := shape.formOf(formStruct, t)
 	if at < 0 {
-		if form.fields = untypedFields(t, tag); len(form.fields) == 0 {
+		if form.fields = untypedFields(t, o.tag); len(form.fields) == 0 {
 			return shape.withType(t)
 		}
 	}
 	changed := at < 0 // the fields are this call's own
 	for i := range form.fields {
 		field := form.fields[i]
-		seen := observeAt(field.shape, v.Field(field.index), tag, depth+1)
+		seen := o.at(field.shape, v.Field(field.index), depth+1)
 		if seen == field.shape {
 			continue
 		}
@@ -152,34 +160,34 @@ func observeStruct(shape *valueShape, v reflect.Value, tag string, depth int) *v
 	return shape.with(at, &form)
 }
 
-func observeList(shape *valueShape, v reflect.Value, tag string, depth int) *valueShape {
+func (o observer) atList(shape *valueShape, v reflect.Value, depth int) *valueShape {
 	at, form := shape.formOf(formList, definedType(v.Type()))
 	elem := form.elem
 	for i := range min(v.Len(), maxShapeElements) {
-		elem = observeAt(elem, v.Index(i), tag, depth+1)
+		elem = o.at(elem, v.Index(i), depth+1)
 	}
 	return shape.withElem(at, &form, elem)
 }
 
-// observeDictionary reads a map whose entries have one Go type and are stored under keys that tell them apart, such as
+// atDictionary reads a map whose entries have one Go type and are stored under keys that tell them apart, such as
 // accounts by name. The keys are data and are not kept.
-func observeDictionary(shape *valueShape, v reflect.Value, tag string, depth int) *valueShape {
+func (o observer) atDictionary(shape *valueShape, v reflect.Value, depth int) *valueShape {
 	at, form := shape.formOf(formDictionary, definedType(v.Type()))
 	elem, read := form.elem, 0
 	for entry := v.MapRange(); read < maxShapeElements && entry.Next(); read++ {
-		elem = observeAt(elem, entry.Value(), tag, depth+1)
+		elem = o.at(elem, entry.Value(), depth+1)
 	}
 	return shape.withElem(at, &form, elem)
 }
 
-func observeMap(shape *valueShape, v reflect.Value, tag string, depth int) *valueShape {
+func (o observer) atMap(shape *valueShape, v reflect.Value, depth int) *valueShape {
 	typ := definedType(v.Type())
 	if shape.find(formPlainObject, typ) >= 0 {
 		return shape
 	}
 	at, form := shape.formOf(formObject, typ)
-	merge := mapMerge{tag: tag, depth: depth, known: form.keys, later: at >= 0}
-	if v.Len() > maxShapeKeys || !merge.addAll(v) {
+	merge := mapMerge{observer: o, depth: depth, known: form.keys, later: at >= 0}
+	if !merge.addAll(v) {
 		return shape.with(at, &shapeForm{kind: formPlainObject, typ: typ})
 	}
 	if merge.required < form.required {
@@ -195,14 +203,14 @@ func observeMap(shape *valueShape, v reflect.Value, tag string, depth int) *valu
 type mapMerge struct {
 	known    map[string]shapeKey // the keys known so far, never changed
 	keys     map[string]shapeKey // known plus what the map adds; nil as long as it adds nothing
-	tag      string
+	observer observer
 	depth    int
 	required int  // how many keys every earlier map had and this one has too
 	later    bool // there was an earlier map, so a key that this one adds is optional
 }
 
-// addAll adds the entries of v. It returns false if a key does not name a field. The maps that handlers usually send
-// are ranged over without reflection, which would copy each entry.
+// addAll adds the entries of v. It returns false if a key does not name a field, or if there are too many. The maps that
+// handlers usually send are ranged over without reflection, which would copy each entry.
 func (m *mapMerge) addAll(v reflect.Value) bool {
 	var entries map[string]any
 	switch typed := v.Interface().(type) {
@@ -229,6 +237,9 @@ func (m *mapMerge) addAll(v reflect.Value) bool {
 func (m *mapMerge) add(name string, value reflect.Value) bool {
 	key, ok := m.known[name]
 	if !ok {
+		if m.observer.inferKey != nil && !m.observer.inferKey(m.observer.route, name) {
+			return true
+		}
 		if !namesField(name) {
 			return false
 		}
@@ -236,7 +247,7 @@ func (m *mapMerge) add(name string, value reflect.Value) bool {
 	} else if !key.optional {
 		m.required++
 	}
-	seen := observeAt(key.shape, value, m.tag, m.depth+1)
+	seen := m.observer.at(key.shape, value, m.depth+1)
 	if ok && seen == key.shape {
 		return true
 	}
@@ -244,7 +255,7 @@ func (m *mapMerge) add(name string, value reflect.Value) bool {
 	// The name can point into the request's buffer. This also matters for a known name, because the assignment replaces
 	// its key.
 	m.set(strings.Clone(name), key)
-	return true
+	return len(m.keys) <= maxShapeKeys
 }
 
 func (m *mapMerge) set(name string, key shapeKey) {
@@ -651,8 +662,13 @@ func (reg *schemaRegistry) shapeSchema(shape *valueShape) map[string]any {
 		return map[string]any{}
 	}
 	var schemas []any
-	for i := range shape.forms {
-		schema := reg.formSchemaOf(&shape.forms[i])
+	forms := shape.forms
+	if len(forms) > 1 {
+		// The order of the forms, and with it the names of their components, must not depend on the requests.
+		forms = slices.SortedFunc(slices.Values(forms), func(a, b shapeForm) int { return cmp.Or(cmp.Compare(a.kind, b.kind), compareTypes(a.typ, b.typ)) })
+	}
+	for i := range forms {
+		schema := reg.formSchemaOf(&forms[i])
 		if len(schema) == 0 {
 			return map[string]any{} // it accepts what the other forms do
 		}
@@ -690,18 +706,20 @@ func (reg *schemaRegistry) formSchemaOf(form *shapeForm) map[string]any {
 		return map[string]any{schemaKeyType: schemaTypeObject}
 	case formObject:
 		schema := map[string]any{schemaKeyType: schemaTypeObject}
-		if len(form.keys) == 0 {
-			return schema
-		}
 		properties := make(map[string]any, len(form.keys))
 		var required []string
 		for _, name := range sortedKeys(form.keys) {
+			if reg.publishesKey != nil && !reg.publishesKey(name) {
+				continue
+			}
 			properties[name] = reg.shapeSchema(form.keys[name].shape)
 			if !form.keys[name].optional {
 				required = append(required, name)
 			}
 		}
-		schema[schemaKeyProperties] = properties
+		if len(properties) > 0 {
+			schema[schemaKeyProperties] = properties
+		}
 		if len(required) > 0 {
 			schema[schemaKeyRequired] = required
 		}
@@ -726,7 +744,7 @@ type heldField struct {
 // every route that sends it, so what its fields held on one route is added next to the reference.
 func (reg *schemaRegistry) narrowed(schema map[string]any, form *shapeForm) map[string]any {
 	if reg.tagKey() == tagCBOR && writtenAsArray(form.typ) {
-		return schema // an array has no properties to add to
+		return schema // its items have no names
 	}
 	held := make(map[string]heldField)
 	reg.addHeld(held, propertyNames(form.typ, reg.tagKey()), form, nil)
@@ -767,7 +785,7 @@ func (reg *schemaRegistry) addHeld(held map[string]heldField, names map[string]s
 			}
 			continue
 		}
-		if shape == nil || !promotes(&field, reg.tagKey()) {
+		if shape == nil || !flattens(&field, reg.tagKey()) {
 			continue
 		}
 		for k := range shape.forms {
@@ -778,29 +796,30 @@ func (reg *schemaRegistry) addHeld(held map[string]heldField, names map[string]s
 	}
 }
 
-// promotes reports whether an encoder writes the fields of an embedded struct as fields of the struct around it.
-func promotes(field *reflect.StructField, tag string) bool {
-	info := parseJSONTag(field, tag)
-	return embedsStruct(field) && derefType(field.Type) != timeType && !info.skip && info.name == ""
+// flattens reports whether an encoder writes the fields of an embedded struct as fields of the struct around it.
+// github.com/shamaton/msgpack skips an unexported embedded struct with all its fields.
+func flattens(field *reflect.StructField, tag string) bool {
+	return promotesFields(field, tag) && (tag != tagMsgPack || field.IsExported())
 }
 
 // propertyNames maps the index path of each field of struct t that an encoder writes, by fieldPathKey, to its name.
 func propertyNames(t reflect.Type, tag string) map[string]string {
-	decoder := viewDecoder{tag: tag, name: func(field *reflect.StructField) viewName {
+	encoder := viewDecoder{tag: tag, name: func(field *reflect.StructField) viewName {
 		info := parseJSONTag(field, tag)
 		if info.skip {
 			return viewName{}
 		}
-		return viewName{name: cmp.Or(info.name, field.Name), tagged: info.name != ""}
+		return viewName{name: cmp.Or(info.name, field.Name), tagged: info.name != "" || (tag == tagCBOR && cborFieldName(field).tagged)}
 	}}
-	candidates := viewCandidates(t,
-		func(field *reflect.StructField) bool { return promotes(field, tag) },
-		func(*reflect.StructField) bool { return true }, []viewDecoder{decoder})
-	names := make(map[string]string, len(candidates))
-	for name, i := range dominantFields(candidates, &decoder) {
-		if i != noField {
-			names[fieldPathKey(candidates[i].path)] = name
-		}
+	view := newSourceView(t, func(field *reflect.StructField) bool { return flattens(field, tag) },
+		func(*reflect.StructField) bool { return true }, []viewDecoder{encoder})
+	if view == nil {
+		return nil
+	}
+	names := make(map[string]string, len(view.paths))
+	for _, path := range view.paths {
+		field := t.FieldByIndex(path)
+		names[fieldPathKey(path)] = encoder.name(&field).name
 	}
 	return names
 }

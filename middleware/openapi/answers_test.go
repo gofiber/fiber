@@ -11,13 +11,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/fstest"
 	"time"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/apptest"
-	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/gofiber/fiber/v3/middleware/compress"
 	"github.com/gofiber/fiber/v3/middleware/etag"
 	"github.com/gofiber/fiber/v3/middleware/sse"
@@ -120,12 +120,6 @@ func Test_OpenAPI_LearnEveryResponse(t *testing.T) {
 			c.Response().Header.SetNoDefaultContentType(true)
 			return c.SendString("hi")
 		}, want: map[string]any{"200": answeredWith("OK", "*/*", nil)}},
-		{name: "a value while a timeout answers, whose handlers in front read what it would be noted in", handler: func(c fiber.Ctx) error {
-			var answering sync.Mutex
-			answering.Lock()
-			c.Locals(wiretarget.TimeoutAnswerKey, &answering)
-			return c.JSON(learnUser{})
-		}, want: map[string]any{"200": answeredWith("OK", fiber.MIMEApplicationJSON, nil)}},
 		{name: "server-sent events", handler: sse.New(sse.Config{Handler: func(_ fiber.Ctx, stream *sse.Stream) error { return stream.Event(sse.Event{Data: "1"}) }}), want: map[string]any{
 			"200": answeredWith("OK", "text/event-stream", stringSchema),
 		}},
@@ -163,6 +157,13 @@ func Test_OpenAPI_LearnSkipsResponses(t *testing.T) {
 			app.Get("/api/x", listUsers)
 		}},
 		{name: "to a request no route matched, not even a Use route", target: "/nope", register: func(app *fiber.App) { app.Get("/x", listUsers) }},
+		{name: "to a request that was moved to a route in front", target: "/old", register: func(app *fiber.App) {
+			app.Get("/news", listUsers)
+			app.Get("/newest", listUsers)
+			app.Get("/new", listUsers)
+			app.Post("/other", listUsers)
+			app.Use(func(c fiber.Ctx) error { c.Path("/new"); return c.Next() })
+		}},
 		{name: "a refusal of a request no route matched", target: "/api/nope", register: func(app *fiber.App) {
 			app.Use("/api", func(fiber.Ctx) error { return fiber.ErrUnauthorized })
 			app.Get("/api/x", listUsers)
@@ -552,27 +553,39 @@ func Test_OpenAPI_LearnEmptyAnswers(t *testing.T) {
 	require.Equal(t, want, chainResponses(t, modelOperation(t, mountedSpec(t, app), "/x/{kind}", "get")))
 }
 
-// Test_OpenAPI_LearnTimedOutValue pins that an abandoned handler that still encodes its answer does not write to the
-// request while the handlers in front read it. If this breaks, the race detector fails the test.
+// Test_OpenAPI_LearnTimedOutValue pins that learning the value of a handler that runs out of time does not touch the user
+// values, which the handlers in front already use for the timeout's answer. If this breaks, the race detector fails the
+// test.
 func Test_OpenAPI_LearnTimedOutValue(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
 	Learn(app)
 	app.Use(func(c fiber.Ctx) error {
-		c.Locals("user", "john")
 		err := c.Next()
-		for range 50 { // as an access log does once the answer is known
-			require.Equal(t, "john", c.Locals("user"))
-		}
+		c.Locals("took", 1)
 		return err
 	})
-	app.Get("/x", timeout.New(func(c fiber.Ctx) error {
-		<-c.Context().Done()
-		return c.JSON(learnUser{})
-	}, timeout.Config{Timeout: time.Microsecond}))
-	for range 300 {
-		apptest.Do(t, app, apptest.Req(fiber.MethodGet, "/x")) // a 503, or a 200 if the handler was just in time
+	rows := make([]any, maxShapeElements)
+	for i := range rows {
+		rows[i] = numberedMap(8)
 	}
+	var sent atomic.Int64
+	app.Get("/x", timeout.New(func(c fiber.Ctx) error {
+		time.Sleep(time.Duration(600+100*(sent.Add(1)%8)) * time.Microsecond) // about as long as the timeout
+		return c.JSON(fiber.Map{"rows": rows})
+	}, timeout.Config{Timeout: time.Millisecond}))
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			for range 100 {
+				resp, err := app.Test(apptest.Req(fiber.MethodGet, "/x"))
+				if err != nil || resp.Body.Close() != nil {
+					t.Error("no answer", err)
+				}
+			}
+		})
+	}
+	wg.Wait()
 }
 
 // Test_OpenAPI_LearnMediaTypesOfClients pins that a route that answers with media types from the request only keeps a
@@ -659,13 +672,13 @@ func Test_OpenAPI_LearnErrorsBesideProduces(t *testing.T) {
 }
 
 // Test_OpenAPI_LearnForgetsTheLastRequest pins that what one request of a connection encoded does not affect the next
-// one.
+// one, not even if that one is compressed, which hides whether its body is the encoded value.
 func Test_OpenAPI_LearnForgetsTheLastRequest(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
 	Learn(app)
 	app.Get("/value", func(c fiber.Ctx) error { return c.JSON(learnUser{}) })
-	app.Get("/text", func(c fiber.Ctx) error { return c.Type("json").SendString(`{"a":1}`) })
+	app.Get("/text", compress.New(), func(c fiber.Ctx) error { return c.Type("json").SendString(`{"a":"` + strings.Repeat("a", 1000) + `"}`) })
 	app.Use(New())
 	ln := fasthttputil.NewInmemoryListener()
 	go func() { _ = app.Listener(ln, fiber.ListenConfig{DisableStartupMessage: true}) }() //nolint:errcheck // it ends with the app
@@ -674,11 +687,12 @@ func Test_OpenAPI_LearnForgetsTheLastRequest(t *testing.T) {
 	require.NoError(t, err)
 	reader := bufio.NewReader(conn)
 	for _, target := range []string{"/value", "/text", "/value", "/text"} {
-		_, err = conn.Write([]byte("GET " + target + " HTTP/1.1\r\nHost: example.com\r\n\r\n"))
+		_, err = conn.Write([]byte("GET " + target + " HTTP/1.1\r\nHost: example.com\r\nAccept-Encoding: gzip\r\n\r\n"))
 		require.NoError(t, err)
 		var resp fasthttp.Response
 		require.NoError(t, resp.Read(reader))
 		require.Equal(t, fiber.StatusOK, resp.StatusCode())
+		require.Equal(t, target == "/text", len(resp.Header.ContentEncoding()) > 0)
 	}
 	require.NoError(t, conn.Close())
 	content := requireMap(t, rfResp(t, mountedSpec(t, app), "/text", "get", "200")["content"])

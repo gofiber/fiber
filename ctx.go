@@ -61,6 +61,7 @@ type DefaultCtx struct {
 	bind                   *Bind                        // Default bind reference
 	redirect               *Redirect                    // Default redirect reference
 	reclaim                atomic.Pointer[reclaimLatch] // Coordinates safe pool reclamation of an abandoned ctx; nil on the hot path
+	watched                *watchState                  // What the request keeps for the watcher of its app; nil without one
 	viewBindMap            Map                          // Default view map to bind template engine
 	values                 [maxParams]string            // Route parameter values
 	baseURI                string                       // HTTP base uri
@@ -69,15 +70,15 @@ type DefaultCtx struct {
 	path                   []byte                       // HTTP path with the modifications by the configuration
 	detectionPath          []byte                       // Route detection path
 	pathSpare              []byte                       // Buffer the first Path override of a request writes to
-	treePathHash           int                          // Hash of the path for the search in the tree
-	pathSlashes            int                          // Number of '/' in the detection path, used to quick-reject routes
 	pathPrint              uint64                       // Fingerprint of the detection path; 0 until the route scan hashes it
 	indexRoute             int                          // Index of the current route
 	indexHandler           int                          // Index of the current handler
 	firstMatchIndex        int                          // Pre-resolved endpoint index from the SkipUnmatchedRoutes lookahead; -1 when unused
 	methodInt              int                          // HTTP method INT equivalent
+	treePathHash           uint32                       // Hash of the path for the search in the tree
+	pathSlashes            int32                        // Number of '/' in the detection path, used to quick-reject routes
 	isAbandoned            atomic.Bool                  // If true, ctx won't be pooled until ForceRelease is called
-	reader                 atomic.Uint32                // What was read and is reported in this request; see readerAfterNext
+	isIPAsked              atomic.Bool                  // DefaultReq.IP was called for this request
 	isMatched              bool                         // Non use route matched
 	shouldSkipNonUseRoutes bool                         // Skip non-use routes while iterating middleware
 	isUserContextSet       bool                         // User context was stored in fasthttp user values
@@ -369,12 +370,11 @@ func (c *DefaultCtx) ClientHelloInfo() *tls.ClientHelloInfo {
 
 // Next executes the next method in the stack that matches the current route.
 func (c *DefaultCtx) Next() error {
+	if c.watched != nil && c.watched.entersNext() {
+		return c.watchedNext()
+	}
 	// Increment handler index
 	c.indexHandler++
-	if c.app.tellsReader.Load() {
-		c.reader.And(^readerAfterNext)
-		defer c.reader.Or(readerAfterNext) // also after a panic: a middleware in front may recover and read
-	}
 
 	// Did we execute all route handlers?
 	if c.indexHandler < len(c.route.Handlers) {
@@ -401,57 +401,6 @@ func (c *DefaultCtx) Next() error {
 	return err
 }
 
-// The bits of DefaultCtx.reader. They are atomic because a goroutine that a handler started can read at the same time
-// as the handlers in front of it. They share one field because the context has no room for another without growing past
-// its cache lines.
-const (
-	// readerAfterNext is set once Next has returned, and while the ErrorHandler or a hook runs. The running handler may
-	// then not be the one at indexHandler of route. It is only maintained while App.tellsReader is set.
-	readerAfterNext uint32 = 1 << iota
-	// readerReported keeps reads from being reported, for example while the OnRead handlers run.
-	readerReported
-	// readerEncoding is set while the OnEncode handlers run, whose own encodes are not reported.
-	readerEncoding
-	// readerIPAsked is set once DefaultReq.IP was called for this request.
-	readerIPAsked
-)
-
-// timedOut reports whether a timeout, such as the timeout middleware, has answered the request. The abandoned handler
-// then runs at the same time as the handlers in front of it, so nothing tells which of them reads. isAbandoned has to
-// be loaded first, which makes it safe to look at the timeout response.
-func (c *DefaultCtx) timedOut() bool {
-	return c.isAbandoned.Load() && c.fasthttp.LastTimeoutErrorResponse() != nil
-}
-
-// isAfterNext reports whether the handler that is running can be a different one than the one at indexHandler of route.
-func (c *DefaultCtx) isAfterNext() bool {
-	return c.timedOut() || c.reader.Load()&readerAfterNext != 0
-}
-
-// leaveRoute is called before the ErrorHandler or a hook runs, so that what it reads and binds is not attributed to a
-// handler of the route. Pass the result to returnToRoute afterwards.
-func (c *DefaultCtx) leaveRoute() (was uint32) { //nolint:nonamedreturns // it reads better named
-	return c.reader.Or(readerAfterNext)
-}
-
-// returnToRoute undoes leaveRoute.
-func (c *DefaultCtx) returnToRoute(was uint32) {
-	if was&readerAfterNext == 0 {
-		c.reader.And(^readerAfterNext)
-	}
-}
-
-// silenceReads keeps reads from being reported while a bind or a read that was already reported runs. If it returns
-// true, the caller has to call resumeReads. If it returns false, reads were silenced already.
-func (c *DefaultCtx) silenceReads() bool {
-	return c.reader.Or(readerReported)&readerReported == 0
-}
-
-// resumeReads undoes silenceReads.
-func (c *DefaultCtx) resumeReads() {
-	c.reader.And(^readerReported)
-}
-
 // RestartRouting instead of going to the next handler. This may be useful after
 // changing the request path. Note that handlers might be executed again.
 func (c *DefaultCtx) RestartRouting() error {
@@ -462,12 +411,12 @@ func (c *DefaultCtx) RestartRouting() error {
 	c.indexRoute = -1
 	// Path may have changed; invalidate the lookahead index
 	c.firstMatchIndex = -1
-	if c.app.tellsReader.Load() {
-		c.reader.And(^readerAfterNext)
-		defer c.reader.Or(readerAfterNext) // as in Next
-	}
 	c.isNextDone, c.isNextOK = false, false
 	defer c.nextDone()
+	if c.watched != nil {
+		c.watched.isNextDone = false
+		defer c.watchNextDone()
+	}
 	if c.handlerCtx != nil {
 		matched, err := c.app.nextCustom(c.handlerCtx)
 		if err == nil || !matched {
@@ -515,7 +464,7 @@ func (c *DefaultCtx) RequestID() string {
 	if requestID := c.GetRespHeader(HeaderXRequestID); requestID != "" {
 		return requestID
 	}
-	return c.app.toString(c.headerField(HeaderXRequestID))
+	return c.Get(HeaderXRequestID)
 }
 
 // Req returns a convenience type whose API is limited to operations
@@ -607,7 +556,7 @@ func (c *DefaultCtx) Endpoint() *Route {
 		return nil
 	}
 
-	tree, _ := c.app.treeIndex[c.methodInt].lookup(c.treePathHash)
+	tree, _ := c.app.treeIndex[c.methodInt].lookup(int(c.treePathHash))
 	detectionPath := utils.UnsafeString(c.detectionPath)
 	path := utils.UnsafeString(c.path)
 	head := pathHeadWord(detectionPath)
@@ -953,15 +902,15 @@ func (c *DefaultCtx) configDependentPaths() {
 	// since the first three characters area select a list of routes
 	c.treePathHash = 0
 	if len(c.detectionPath) >= maxDetectionPaths {
-		c.treePathHash = int(c.detectionPath[0])<<16 |
-			int(c.detectionPath[1])<<8 |
-			int(c.detectionPath[2])
+		c.treePathHash = uint32(c.detectionPath[0])<<16 |
+			uint32(c.detectionPath[1])<<8 |
+			uint32(c.detectionPath[2])
 	}
 
 	// The slash count of the detection path, or 0 when it was not counted
 	// above, in which case pathSlashCount counts it when route matching first
 	// needs it.
-	c.pathSlashes = slashes
+	c.pathSlashes = int32(slashes)
 	c.pathPrint = 0
 }
 
@@ -995,17 +944,20 @@ func (c *DefaultCtx) Reset(fctx *fasthttp.RequestCtx) {
 	// Reset route and handler index
 	c.indexRoute = -1
 	c.indexHandler = 0
-	if c.reader.Load() != 0 { // few requests set it, and a check is cheaper than a store
-		c.reader.Store(0)
-	}
 	// Reset matched flag
 	c.isMatched = false
 	c.shouldSkipNonUseRoutes = false
 	c.isNextDone, c.isNextOK = false, false
 	c.sentHead = false
 	c.pathSwapped = false
+	if c.isIPAsked.Load() {
+		c.isIPAsked.Store(false)
+	}
 	c.firstMatchIndex = -1
 	c.route = nil
+	if watching.Load() {
+		c.watch()
+	}
 	// Set paths
 	if target := fctx.Request.Header.RequestURI(); len(target) > 1 && target[0] == '/' && target[1] == '/' && !isCopied(fctx) {
 		// The URI of a copy was read so by the request's own Reset, and holds what its handlers changed since.
@@ -1204,18 +1156,18 @@ func closeTimedOutRequest(fctx *fasthttp.RequestCtx) {
 	fctx.Request.RemoveMultipartFormFiles()
 }
 
-// signalReleased records that the request handler is done touching an abandoned, reclaim-armed context (event b). It
-// has nothing to signal if reclamation was not armed. It is safe to call multiple times.
+// signalReleased records that the request handler is done touching an abandoned,
+// reclaim-armed context (event b). It is a no-op when reclamation was not armed
+// and is safe to call multiple times.
 func (c *DefaultCtx) signalReleased() {
+	if c.watched != nil {
+		c.watched.isReleased.Store(true)
+	}
 	if latch := c.reclaim.Load(); latch != nil {
 		latch.once.Do(func() {
 			close(latch.releasedCh)
 		})
-		return
 	}
-	// The handlers in front have returned. Only the handler that kept the context still uses it, like the one of the
-	// sse middleware, and that is the handler that started last.
-	c.reader.And(^readerAfterNext)
 }
 
 func (c *DefaultCtx) renderExtensions(bind any) {
@@ -1264,7 +1216,7 @@ func (c *DefaultCtx) getIndexRoute() int {
 }
 
 func (c *DefaultCtx) getTreePathHash() int {
-	return c.treePathHash
+	return int(c.treePathHash)
 }
 
 // pathSlashCount lazily counts the '/' bytes of the detection path and caches
@@ -1276,9 +1228,9 @@ func (c *DefaultCtx) getTreePathHash() int {
 // Route.match skip the quick-reject entirely.
 func (c *DefaultCtx) pathSlashCount(app *App) int {
 	if c.pathSlashes == 0 && app.hasParamRoutes {
-		c.pathSlashes = bytes.Count(c.detectionPath, slashDelimiterBytes)
+		c.pathSlashes = int32(bytes.Count(c.detectionPath, slashDelimiterBytes)) //nolint:gosec // G115 - a request line is far shorter
 	}
-	return c.pathSlashes
+	return int(c.pathSlashes)
 }
 
 func (c *DefaultCtx) getDetectionPath() string {

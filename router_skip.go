@@ -272,8 +272,8 @@ func (app *App) emitSkip(c *DefaultCtx, allowMask uint64, err error) {
 	if !c.IsAbandoned() && finish.Needed(c.fasthttp.Response.StatusCode()) {
 		finish.Response(c.fasthttp)
 	}
-	if handlers := app.hooks.onResponse.Load(); handlers != nil {
-		runOnResponse(c, *handlers)
+	if watching.Load() {
+		watchResponse(c)
 	}
 }
 
@@ -293,8 +293,8 @@ func (app *App) emitSkipCustom(c CustomCtx, allowMask uint64, err error) {
 	if !c.IsAbandoned() && finish.Needed(c.RequestCtx().Response.StatusCode()) {
 		finish.Response(c.RequestCtx())
 	}
-	if handlers := app.hooks.onResponse.Load(); handlers != nil {
-		runOnResponse(c, *handlers)
+	if watching.Load() {
+		watchResponse(c)
 	}
 }
 

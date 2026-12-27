@@ -182,9 +182,14 @@ type Config struct {
 	InferMiddleware func(route *fiber.Route, name string) bool
 
 	// InferParameter returns false to leave out a parameter that Learn saw a handler read by name, such as a header for
-	// debugging. in is ParamInQuery, ParamInHeader, ParamInCookie, or "form" for a form field. Optional. Default: nil,
-	// which documents every name that is learned
+	// debugging. in is ParamInQuery, ParamInHeader, ParamInCookie, or "form" for a form field. Give the config to Learn as
+	// well if a handler takes names from the request. Optional. Default: nil, which documents every name that is learned
 	InferParameter func(route *fiber.Route, in ParamLocation, name string) bool
+
+	// InferKey returns false to leave out a key of the maps that Learn saw a route answer with, at any depth. Give the
+	// config to Learn as well if clients can choose keys, so that what this refuses does not count toward the limits of a
+	// response. Optional. Default: nil, which documents every key that looks like the name of a field
+	InferKey func(route *fiber.Route, key string) bool
 
 	// KeyAuthLookup documents every keyauth middleware as an apiKey scheme that is read from here, whatever its
 	// extractor reads. Optional. Default: nil, which documents each as it is configured
@@ -346,9 +351,12 @@ type Config struct {
 	// DisableRateLimitHeaders stops documenting the limiter headers on 2xx responses and Retry-After on the 429 (the 429 stays). The DisableHeaders of a limiter does the same for its routes. Optional. Default: false
 	DisableRateLimitHeaders bool
 
-	// DisableGroupTags stops tagging untagged routes with their group's name, or with the segment of their path that
-	// they share with another operation. Optional. Default: false
+	// DisableGroupTags stops tagging untagged routes, with their group's name or as DisablePathTags describes. Optional. Default: false
 	DisableGroupTags bool
+
+	// DisablePathTags stops tagging untagged routes outside of a named group with the segment of their path that they
+	// share with another operation. Optional. Default: false
+	DisablePathTags bool
 
 	// DisableHandlerSummaries stops deriving a missing summary from the handler name. Optional. Default: false
 	DisableHandlerSummaries bool
@@ -382,6 +390,7 @@ var ConfigDefault = Config{
 	DefaultConsumes:            fiber.MIMEApplicationJSON,
 	ErrorProduces:              defaultErrorProduces,
 	DisableGroupTags:           false,
+	DisablePathTags:            false,
 	DisableHandlerSummaries:    false,
 	DisableDefaultMediaTypes:   false,
 	DisableMiddlewareInference: false,

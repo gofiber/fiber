@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/gofiber/fiber/v3/internal/requestwatch"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -1241,7 +1242,7 @@ func Test_App_Mount_SharedPath_AfterNext(t *testing.T) {
 			root := sharedPathApp("root").config
 			for i, app := range []*App{New(root), ctxTestACustomApp(root), New(root), ctxTestACustomApp(root)} {
 				if i > 1 {
-					app.Hooks().OnRead(func(Ctx, ReadData) {}) // Next then does more
+					requestwatch.Attach[Ctx, BindData](app, &watchLog{}) // Next then does more
 				}
 				a := sharedPathApp("a")
 				a.Get("/a/ok", testEmptyHandler)

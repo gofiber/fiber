@@ -211,19 +211,19 @@ func Test_OpenAPI_LearnedBindsDocumentTheRoute(t *testing.T) {
 			},
 		},
 		{
-			name: "the first bound body wins",
+			name: "of the bodies of one handler, JSON comes first",
 			register: func(app *fiber.App) {
 				app.Post("/o", func(c fiber.Ctx) error {
 					var (
 						address modelAddress
 						user    modelUser
 					)
-					return errors.Join(c.Bind().JSON(&address), c.Bind().Body(&user))
+					return errors.Join(c.Bind().Body(&address), c.Bind().JSON(&user))
 				})
 			},
 			check: func(t *testing.T, op map[string]any) {
 				t.Helper()
-				require.Equal(t, componentRef("modelAddress"), bodySchema(t, op))
+				require.Equal(t, componentRef("modelUser"), bodySchema(t, op))
 			},
 		},
 		{

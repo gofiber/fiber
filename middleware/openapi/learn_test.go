@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -211,50 +211,64 @@ func Test_OpenAPI_LearnBindingsPerMethod(t *testing.T) {
 	require.NotContains(t, post, "header:X-Tenant", "a Use handler's bind covers only the methods it ran for")
 }
 
-// Test_OpenAPI_LearnBindingsKeepTheOrderFirstLearned pins the order a route keeps its learned binds in, which
-// decides a parameter clash: the order they were first made, a struct bound twice the same way in its first place.
-func Test_OpenAPI_LearnBindingsKeepTheOrderFirstLearned(t *testing.T) {
+// Test_OpenAPI_LearnInAnyOrder pins that the document only depends on what the requests showed and not on their order,
+// so that the instances of an app agree. The last handler of a route wins if two bind the same parameter.
+func Test_OpenAPI_LearnInAnyOrder(t *testing.T) {
 	t.Parallel()
-	ordersOnDemand := func(c fiber.Ctx) error {
-		if fiber.Query[string](c, "orders") != "" {
-			return headersThenNext[orderHeaders](c)
-		}
-		return c.Next()
-	}
-	for _, tc := range []struct {
-		register func(app *fiber.App)
-		name     string
-		targets  []string // the requests made, in order
-	}{
-		{
-			// tenantHeader's second bind is its first: orderHeaders, bound in between, comes after it.
-			name: "a struct bound twice",
-			register: func(app *fiber.App) {
-				app.Get("/x", headersThenNext[tenantHeader], headersThenNext[orderHeaders], bindHeaders[tenantHeader])
-			},
-			targets: []string{"/x"},
-		},
-		{
-			// orderHeaders' handler runs first, but its bind is learned after tenantHeader's.
-			name:     "a bind a later request makes",
-			register: func(app *fiber.App) { app.Get("/x", ordersOnDemand, bindHeaders[tenantHeader]) },
-			targets:  []string{"/x", "/x?orders=1"},
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			app := fiber.New()
-			Learn(app)
-			tc.register(app)
-			app.Use(New())
-			for _, target := range tc.targets {
-				apptest.Expect(t, app, apptest.Req(fiber.MethodGet, target, apptest.WithHeader("X-Tenant", "acme")), fiber.StatusOK)
+	document := func(targets ...string) string {
+		app := fiber.New()
+		Learn(app)
+		app.Get("/x", func(c fiber.Ctx) error {
+			if c.Query("orders") != "" {
+				return headersThenNext[orderHeaders](c)
 			}
-			tenant := chainParams(t, modelOperation(t, mountedSpec(t, app), "/x", "get"))["header:X-Tenant"]
-			require.Equal(t, true, tenant["required"], "orderHeaders' X-Tenant, learned last, wins the clash")
-			require.NotContains(t, tenant, "description", "not tenantHeader's")
+			return c.Next()
+		}, headersThenNext[tenantHeader], func(c fiber.Ctx) error {
+			switch c.Query("kind") {
+			case "text":
+				fiber.Query[int](c, "limit")
+				c.Get("X-Trace")
+				return c.JSON("a")
+			case "one":
+				type item struct{ One int }
+				fiber.Query[bool](c, "limit")
+				c.Get("x-trace")
+				return c.JSON(item{})
+			case "two":
+				type item struct{ Two int }
+				c.Cookies("theme")
+				return c.JSON(item{})
+			case "number":
+				type code int
+				return c.JSON(code(1))
+			case "word":
+				type code string
+				return c.JSON(code("a"))
+			case "v1":
+				type user struct{ One int }
+				return c.JSON(user{}, "application/vnd.acme.v1+json")
+			case "v2":
+				type user struct{ Two int }
+				return c.JSON(user{}, "application/vnd.acme.v2+json")
+			default:
+				return c.JSON(fiber.Map{"n": 1})
+			}
 		})
+		app.Use(New())
+		for _, target := range targets {
+			apptest.Expect(t, app, apptest.Req(fiber.MethodGet, target, apptest.WithHeader("X-Tenant", "acme")), fiber.StatusOK)
+		}
+		return string(fetchSpecBody(t, app))
 	}
+	targets := []string{"/x", "/x?orders=1", "/x?kind=text", "/x?kind=one", "/x?kind=two", "/x?kind=number", "/x?kind=word", "/x?kind=v1", "/x?kind=v2"}
+	want := document(targets...)
+	require.Contains(t, want, "Optional here", "the later handler binds X-Tenant as tenantHeader does")
+	for range targets {
+		targets = append(targets[1:], targets[0])
+		require.JSONEq(t, want, document(targets...), targets)
+	}
+	slices.Reverse(targets)
+	require.JSONEq(t, want, document(targets...), targets)
 }
 
 func Test_OpenAPI_LearnBindingsOncePerApp(t *testing.T) {
@@ -277,69 +291,60 @@ func Test_OpenAPI_LearnBindingsNeedsAMatchedRoute(t *testing.T) {
 	require.Equal(t, uint64(0), learnedRevision(app))
 }
 
+// serveRoute runs handler as the handler of GET /x, so that its context has a route.
+func serveRoute(app *fiber.App, handler func(c fiber.Ctx)) {
+	app.Get("/x", func(c fiber.Ctx) error { handler(c); return nil })
+	fctx := &fasthttp.RequestCtx{}
+	fctx.Request.SetRequestURI("/x")
+	app.Handler()(fctx)
+}
+
 func Test_learnedStore_IgnoresWhatNoStructDocuments(t *testing.T) {
 	t.Parallel()
-	route := &fiber.Route{Method: fiber.MethodGet, Path: "/", Handlers: []fiber.Handler{listUsers}}
-	for _, tc := range []struct {
-		route *fiber.Route
-		out   any
-		name  string
-	}{
-		{name: "a map, as the logger's ${reqHeaders} binds", route: route, out: &map[string][]string{}},
-		{name: "nil", route: route},
-		{name: "a struct, not a pointer to one", route: route, out: tenantOnly{}},
-		{name: "a pointer to a string", route: route, out: new(string)},
-		{name: "no route", out: &tenantOnly{}},
-		{name: "a route without handlers, as on a context with no route", route: &fiber.Route{Path: "/anything"}, out: &tenantOnly{}},
+	for name, out := range map[string]any{
+		"a map, as the logger's ${reqHeaders} binds": &map[string][]string{},
+		"nil":                            nil,
+		"a struct, not a pointer to one": tenantOnly{},
+		"a pointer to a string":          new(string),
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		t.Run(name, func(t *testing.T) {
 			t.Parallel()
+			app := fiber.New()
 			var store learnedStore
-			store.learn(tc.route, fiber.BindData{Out: tc.out, Source: fiber.BindSourceHeader})
+			serveRoute(app, func(c fiber.Ctx) { store.Bind(c, 0, fiber.BindData{Out: out, Source: fiber.BindSourceHeader}) })
 			require.Zero(t, store.revision.Load())
 			require.Empty(t, store.snapshot())
 		})
 	}
 }
 
-func Test_learnedStore_StoresEachBindOfARouteOnce(t *testing.T) {
-	t.Parallel()
-	var store learnedStore
-	route := &fiber.Route{Method: fiber.MethodGet, Path: "/", Handlers: []fiber.Handler{listUsers}}
-	entry := store.route(route)
-	header := learnedBind{typ: reflect.TypeFor[orderHeaders](), source: fiber.BindSourceHeader}
-	query := learnedBind{typ: reflect.TypeFor[tagFilter](), source: fiber.BindSourceQuery}
-	store.add(entry, header)
-	store.add(entry, header) // as a concurrent request does that saw the bind before the first one stored it
-	store.add(entry, query)
-	require.Equal(t, uint64(2), store.revision.Load(), "only a bind stored moves the revision on")
-	want := map[learnedKey]learnedDocs{learnedKeyOf(route): {binds: []bindDoc{
-		{model: orderHeaders{}, source: fiber.BindSourceHeader}, {model: tagFilter{}, source: fiber.BindSourceQuery},
-	}}}
-	require.Equal(t, want, store.snapshot())
-}
-
 // Test_learnedStore_KnownBindAllocatesNothing stays sequential: testing.AllocsPerRun panics in a parallel test.
 func Test_learnedStore_KnownBindAllocatesNothing(t *testing.T) {
+	app := fiber.New()
 	var store learnedStore
-	route := &fiber.Route{Method: fiber.MethodGet, Path: "/", Handlers: []fiber.Handler{listUsers}}
 	data := fiber.BindData{Out: &tagFilter{}, Source: fiber.BindSourceQuery}
-	store.learn(route, data)
-	require.Zero(t, apptest.FewestAllocs(3, 100, func() { store.learn(route, data) }), "a known bind is a lookup")
-	require.Equal(t, uint64(1), store.revision.Load())
-	want := map[learnedKey]learnedDocs{learnedKeyOf(route): {binds: []bindDoc{{model: tagFilter{}, source: fiber.BindSourceQuery}}}}
-	require.Equal(t, want, store.snapshot(), "the model is a zero value of the struct")
+	serveRoute(app, func(c fiber.Ctx) {
+		store.Bind(c, 1, data)
+		require.Zero(t, apptest.FewestAllocs(3, 100, func() { store.Bind(c, 1, data) }), "a known bind is a lookup")
+		require.Equal(t, uint64(1), store.revision.Load())
+		store.Bind(c, 0, data)
+		require.Equal(t, uint64(2), store.revision.Load(), "an earlier handler makes it too")
+		want := map[learnedKey]learnedDocs{learnedKeyOf(c.Route()): {binds: []bindDoc{{model: tagFilter{}, source: fiber.BindSourceQuery}}}}
+		require.Equal(t, want, store.snapshot(), "the model is a zero value of the struct")
+	})
 }
 
 func Benchmark_OpenAPI_LearnBindings(b *testing.B) {
+	app := fiber.New()
 	var store learnedStore
-	route := &fiber.Route{Method: fiber.MethodGet, Path: "/", Handlers: []fiber.Handler{listUsers}}
 	data := fiber.BindData{Out: &orderHeaders{}, Source: fiber.BindSourceHeader}
-	store.learn(route, data)
-	b.ReportAllocs()
-	for b.Loop() {
-		store.learn(route, data)
-	}
+	serveRoute(app, func(c fiber.Ctx) {
+		store.Bind(c, 0, data)
+		b.ReportAllocs()
+		for b.Loop() {
+			store.Bind(c, 0, data)
+		}
+	})
 }
 
 // learnUser is the value that handlers send in the tests of learned responses.
@@ -567,6 +572,15 @@ func Test_OpenAPI_LearnResponsesOfMountedAndDomainRoutes(t *testing.T) {
 	}
 }
 
+// echoMap sends back a map from the client.
+func echoMap(c fiber.Ctx) error {
+	var sent map[string]any
+	if err := c.Bind().JSON(&sent); err != nil {
+		return err
+	}
+	return c.JSON(sent)
+}
+
 // Test_OpenAPI_LearnEchoedMap pins that a handler that sends back a map from the client does not publish the data that
 // the map uses as keys, and that the client cannot grow the store: the document is only rebuilt a limited number of
 // times.
@@ -574,13 +588,7 @@ func Test_OpenAPI_LearnEchoedMap(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
 	Learn(app)
-	app.Post("/echo", func(c fiber.Ctx) error {
-		var sent map[string]any
-		if err := c.Bind().JSON(&sent); err != nil {
-			return err
-		}
-		return c.JSON(sent)
-	})
+	app.Post("/echo", echoMap)
 	app.Use(New())
 	for i := range 200 {
 		apptest.Expect(t, app, rfJSONPost("/echo", fmt.Sprintf(`{"key_%c%c": 1}`, 'a'+i%26, 'a'+i/26)), fiber.StatusOK)
@@ -588,6 +596,57 @@ func Test_OpenAPI_LearnEchoedMap(t *testing.T) {
 	apptest.Expect(t, app, rfJSONPost("/echo", `{"john@example.com": 1}`), fiber.StatusOK)
 	require.LessOrEqual(t, learnedRevision(app), uint64(maxShapeKeys+2))
 	require.Equal(t, map[string]any{"type": "object"}, contentSchema(t, rfResp(t, mountedSpec(t, app), "/echo", "post", "200")))
+}
+
+// Test_OpenAPI_InferKey pins that Config.InferKey keeps the keys of a client out of a document at any depth. If Learn has
+// the config as well, a client cannot turn the described object into a plain one either, whatever it sends.
+func Test_OpenAPI_InferKey(t *testing.T) {
+	t.Parallel()
+	object := func(properties map[string]any, required ...any) map[string]any {
+		return map[string]any{"type": "object", "properties": properties, "required": required}
+	}
+	number, text := map[string]any{"type": "number"}, map[string]any{"type": "string"}
+	tags := map[string]any{"type": "array", "items": object(map[string]any{"id": number}, "id")}
+	own := Config{InferKey: func(route *fiber.Route, key string) bool {
+		return route.Path != "/echo" || slices.Contains([]string{"name", "tags", "id"}, key)
+	}}
+	many := numberedMap(maxShapeKeys + 1)
+	many["name"] = "x"
+	manyKeys, err := json.Marshal(many)
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		learn    []Config
+		internal map[string]any // what a second document without the filter says
+		name     string
+		sent     []string
+	}{
+		{
+			name: "given to Learn", learn: []Config{own}, internal: object(map[string]any{"name": text, "tags": tags}, "name"),
+			sent: []string{`{"name": "x", "tags": [{"id": 1, "bob": 2}]}`, `{"name": "x", "alice": 1}`, `{"name": "x", "john@example.com": 1}`, string(manyKeys)},
+		},
+		{
+			name: "of one document only", internal: object(map[string]any{"name": text, "alice": number, "tags": tags}, "name"),
+			sent: []string{`{"name": "x", "tags": [{"id": 1}]}`, `{"name": "x", "alice": 1}`},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			Learn(app, tc.learn...)
+			app.Post("/echo", echoMap)
+			app.Use(New(own))
+			app.Use(New(Config{Path: "/internal.json"}))
+			for _, sent := range tc.sent {
+				apptest.Expect(t, app, rfJSONPost("/echo", sent), fiber.StatusOK)
+			}
+			require.Equal(t, uint64(2), learnedRevision(app))
+			for path, want := range map[string]map[string]any{"/openapi.json": object(map[string]any{"name": text, "tags": tags}, "name"), "/internal.json": tc.internal} {
+				var spec map[string]any
+				require.NoError(t, json.Unmarshal([]byte(apptest.Body(t, apptest.Expect(t, app, path, fiber.StatusOK))), &spec))
+				require.Equal(t, want, contentSchema(t, rfResp(t, spec, "/echo", "post", "200")), path)
+			}
+		})
+	}
 }
 
 // Test_OpenAPI_LearnMapOfStructs pins that the keys of a map of a Go type stay out of the document, as the docs

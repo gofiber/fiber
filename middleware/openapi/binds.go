@@ -27,6 +27,8 @@ type bindDoc struct {
 	// mediaType is set for a body bound by JSON, XML, Form, CBOR or MsgPack: fiber.MIMEApplicationJSON,
 	// MIMEApplicationXML, MIMEApplicationForm, MIMEApplicationCBOR or MIMEApplicationMsgPack; "" otherwise.
 	mediaType string
+	// handler is the index of the first handler of the route that was seen to make the bind.
+	handler int
 	// autoHandling is set when the bind answers its own 400 (WithAutoHandling).
 	autoHandling bool
 }

@@ -5,14 +5,14 @@ import (
 	"maps"
 	"slices"
 	"strings"
-	"sync"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/mediatype"
+	"github.com/gofiber/fiber/v3/internal/requestwatch"
 	"github.com/gofiber/fiber/v3/internal/unsent"
-	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/gofiber/utils/v2"
 	utilsstrings "github.com/gofiber/utils/v2/strings"
+	"github.com/valyala/fasthttp"
 )
 
 // Limits on what is kept and documented of the answers of a route. A handler can take the status and the media type of
@@ -37,87 +37,47 @@ type learnedResponse struct {
 	own       bool // the route itself answered, not only a Use handler in front of it
 }
 
-// answerKey is the key under which a request notes a value it encoded, among its user values. The note is a
-// *learnedResponse with the shape and the media type of the value. body points to the first byte of the encoded value,
-// which shows whether the value is still the body once the response is complete. The status and the media type are not
-// final until then either. The value itself is not kept, because its handler may change it or use it for another
-// request after it returns.
-type answerKey struct{ body *byte }
-
-func answerKeyOf(body []byte) answerKey {
-	if len(body) == 0 {
-		return answerKey{}
-	}
-	return answerKey{&body[0]}
-}
-
-// noteAnswer notes a value that c encoded. It compares the value with what the route has answered under the current
-// status and media type. These are nearly always the final ones, so a known answer allocates nothing.
-func (s *learnedStore) noteAnswer(c fiber.Ctx, data fiber.EncodeData) {
-	if c.IsAbandoned() {
-		return // a timeout has answered, so the value is not sent
-	}
-	entry := s.answering(c)
-	if entry == nil {
+// Encode notes the shape and the media type of a value that c encoded. It compares the value with what the route has
+// answered under the current status and media type. These are nearly always the final ones, so a known answer allocates
+// nothing. The value itself is not kept, because its handler may change it or use it for another request after it
+// returns.
+func (s *learnedStore) Encode(c fiber.Ctx, value any, note *requestwatch.Note) {
+	*note = requestwatch.Note{}
+	entry, resp := s.answering(c), c.Response()
+	if entry == nil || len(resp.Body()) == 0 {
 		return
 	}
-	mediaType := baseMediaType(data.MediaType)
-	tag := formatTag(mediaType)
-	var note *learnedResponse
+	mediaType := baseMediaType(utils.UnsafeString(resp.Header.ContentType()))
+	values := observer{inferKey: s.inferKey, route: entry.route, tag: formatTag(mediaType)}
+	note.Body = &resp.Body()[0]
 	responses := loaded(&entry.responses)
-	if i := findResponse(responses, data.Status, mediaType); i >= 0 && responses[i].shape != nil && !entry.restates.Load() {
-		if known := &responses[i]; observe(known.shape, data.Value, tag) == known.shape {
-			note = known // never changed once it is stored
-		}
-	}
-	if note == nil {
-		note = &learnedResponse{shape: observe(nil, data.Value, tag), mediaType: mediaType}
-	}
-	keepNote(c, answerKeyOf(c.Response().Body()), note)
-}
-
-// keepNote stores a note, unless a timeout has answered the request. The handlers in front of timeout.New then go on
-// and may be reading the user values. timeout.New holds the lock while it answers, which abandonTimedOut in the core
-// relies on too.
-func keepNote(c fiber.Ctx, key answerKey, note *learnedResponse) {
-	if mu, ok := c.Locals(wiretarget.TimeoutAnswerKey).(*sync.Mutex); ok {
-		if !mu.TryLock() {
+	if i := findResponse(responses, resp.StatusCode(), mediaType); i >= 0 && responses[i].shape != nil && !entry.restates.Load() {
+		if known := &responses[i]; values.observe(known.shape, value) == known.shape {
+			note.Value = known // never changed once it is stored
 			return
 		}
-		defer mu.Unlock()
 	}
-	if !c.IsAbandoned() {
-		c.RequestCtx().SetUserValue(key, note)
-	}
+	note.Value = &learnedResponse{shape: values.observe(nil, value), mediaType: strings.Clone(mediaType)}
 }
 
-// sentNote returns the note of the value that c finally sent, or nil. Compressing a body replaces it, so a body with a
-// content coding is taken for the last value that was encoded.
-func sentNote(c fiber.Ctx) *learnedResponse {
-	ctx, resp := c.RequestCtx(), c.Response()
+// sentValue returns what was noted about the value that resp finally has as its body, or nil. Compressing a body
+// replaces it, so a body with a content coding is taken for the value that was encoded last.
+func sentValue(resp *fasthttp.Response, note *requestwatch.Note) *learnedResponse {
 	if resp.IsBodyStream() {
 		return nil
 	}
-	if note, ok := ctx.UserValue(answerKeyOf(resp.Body())).(*learnedResponse); ok {
-		return note
-	}
-	if len(resp.Header.ContentEncoding()) == 0 {
+	if &resp.Body()[0] != note.Body && len(resp.Header.ContentEncoding()) == 0 {
 		return nil
 	}
-	var last *learnedResponse
-	ctx.VisitUserValuesAll(func(key, value any) {
-		if _, ok := key.(answerKey); !ok {
-			return
-		}
-		if note, ok := value.(*learnedResponse); ok {
-			last = note
-		}
-	})
-	return last
+	encoded, ok := note.Value.(*learnedResponse)
+	if !ok {
+		return nil
+	}
+	return encoded
 }
 
-// learnAnswer stores what the complete response of c adds to the earlier answers of its route.
-func (s *learnedStore) learnAnswer(c fiber.Ctx) {
+// Respond stores what the complete response of c adds to the earlier answers of its route.
+func (s *learnedStore) Respond(c fiber.Ctx, note *requestwatch.Note) {
 	entry := s.answering(c)
 	if entry == nil {
 		return
@@ -135,16 +95,16 @@ func (s *learnedStore) learnAnswer(c fiber.Ctx) {
 	}
 	if (resp.IsBodyStream() || len(resp.Body()) > 0) && !bodylessStatus(seen.status) && c.Method() != fiber.MethodHead {
 		seen.mediaType = cmp.Or(baseMediaType(utils.UnsafeString(resp.Header.ContentType())), anyMediaType)
-		note := sentNote(c)
+		encoded := sentValue(resp, note)
 		switch {
-		case note == nil || !utils.EqualFold(note.mediaType, seen.mediaType):
-		case note.status != 0 && note.status != seen.status:
+		case encoded == nil || !utils.EqualFold(encoded.mediaType, seen.mediaType):
+		case encoded.status != 0 && encoded.status != seen.status:
 			// The handler set the status after encoding the value. The note then describes what the route sends with
 			// the earlier status, which can be more than this value, so from now on the values of this route are
 			// described on their own.
 			entry.restates.Store(true)
 		default:
-			seen.shape = note.shape
+			seen.shape = encoded.shape
 		}
 	}
 	// A Location has no meaning on a 200 (RFC 9110 Section 10.2.2), and a 200 has to stay the cheapest answer to learn.
@@ -277,7 +237,10 @@ func answeredSuccess(answered map[string][]learnedResponse) bool {
 // addAnswered adds the learned answers of the route to its responses. A status that neither the route nor the config
 // documents gets a new response. An existing response only gets what it leaves open, which can be its body and the
 // Location header.
-func (b *specBuilder) addAnswered(responses map[string]response, doc *Operation, facts *routeFacts) {
+func (b *specBuilder) addAnswered(r *fiber.Route, responses map[string]response, doc *Operation, facts *routeFacts) {
+	if infer := b.cfg.InferKey; infer != nil {
+		b.reg.publishesKey = func(key string) bool { return infer(r, key) }
+	}
 	for _, status := range sortedKeys(facts.answered) {
 		answers := facts.answered[status]
 		resp, documented := responses[status]
@@ -330,12 +293,12 @@ func sentBody(answers []learnedResponse) bool {
 // describeBodies fills in the bodies that a declared response does not describe. Each media type gets the schema of
 // what the route was seen to send with it.
 func (b *specBuilder) describeBodies(content map[string]map[string]any, declared *RouteResponse, answers []learnedResponse) {
-	for mediaType, entry := range content {
+	for _, mediaType := range sortedKeys(content) {
 		if describesBody(declared, mediaType) {
 			continue
 		}
 		if i := findResponse(answers, answers[0].status, baseMediaType(mediaType)); i >= 0 && answers[i].shape != nil {
-			maps.Copy(entry, contentEntryFor(mediaType, &RouteMediaType{Schema: answers[i].shape}, b.reg))
+			maps.Copy(content[mediaType], contentEntryFor(mediaType, &RouteMediaType{Schema: answers[i].shape}, b.reg))
 		}
 	}
 }

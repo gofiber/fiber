@@ -77,10 +77,6 @@ type BindData struct {
 	MediaType string
 	// AutoHandling is set when the bind answers its own 400 (WithAutoHandling).
 	AutoHandling bool
-	// AfterNext is true for a bind that runs after c.Next() has returned, in the app's ErrorHandler, in a handler of
-	// another hook, or after a timeout has answered the request. c.Route() then returns the last route the router
-	// matched, which may not be the route of the handler that binds.
-	AfterNext bool
 }
 
 // BindError wraps a binding failure with the source and field that failed.
@@ -159,11 +155,14 @@ func (b *Bind) release() {
 	b.shouldMergeNested = false
 }
 
-// report passes the call of a bind method to the OnBind handlers of the app, before the method decodes anything.
-// With none registered it costs one atomic load.
+// report passes the call of a bind method to the OnBind handlers of the app and to its watcher, before the method
+// decodes anything. With neither it costs two atomic loads.
 func (b *Bind) report(source, mediaType string, out any) {
 	if b.shouldSkipReport {
 		return
+	}
+	if watching.Load() {
+		watchBind(b.ctx, BindData{Out: out, Source: source, MediaType: mediaType, AutoHandling: !b.shouldSkipErrHandling})
 	}
 	if handlers := b.ctx.App().hooks.onBind.Load(); handlers != nil {
 		b.runOnBind(*handlers, source, mediaType, out)
@@ -174,10 +173,12 @@ func (b *Bind) report(source, mediaType string, out any) {
 // reported, so a handler that binds does not run itself again. The reports resume when the handlers return, or when
 // one panics, whose panic goes on to the bind's caller.
 func (b *Bind) runOnBind(handlers []OnBindHandler, source, mediaType string, out any) {
-	data := BindData{Out: out, Source: source, MediaType: mediaType, AutoHandling: !b.shouldSkipErrHandling, AfterNext: b.ctx.isAfterNext()}
+	data := BindData{Out: out, Source: source, MediaType: mediaType, AutoHandling: !b.shouldSkipErrHandling}
 	defer b.resumeReports(b.shouldSkipReport)
 	b.shouldSkipReport = true
-	defer b.ctx.returnToRoute(b.ctx.leaveRoute())
+	if watching.Load() {
+		defer resumeWatch(b.ctx, pauseWatch(b.ctx))
+	}
 	for _, handler := range handlers {
 		handler(b.ctx, data)
 	}
@@ -553,11 +554,6 @@ func (b *Bind) URI(out any) error {
 
 	defer releasePooledBinder(&binder.URIBinderPool, bind)
 
-	// The bind calls Params for each parameter, because a custom context may override it. Those calls are not reported
-	// as reads.
-	if b.ctx.App().tellsReader.Load() && b.ctx.silenceReads() {
-		defer b.ctx.resumeReads()
-	}
 	if err := b.returnBindErr(bind.Bind(b.ctx.Route().Params, b.ctx.Params, out), BindSourceURI); err != nil {
 		return err
 	}
@@ -572,9 +568,6 @@ func (b *Bind) sentURI(out any) error {
 
 	defer releasePooledBinder(&binder.URIBinderPool, bind)
 
-	if b.ctx.App().tellsReader.Load() && b.ctx.silenceReads() { // as in URI
-		defer b.ctx.resumeReads()
-	}
 	params := b.ctx.Route().Params
 	leftOut := func(name string) bool {
 		if b.ctx.Params(name) != "" {

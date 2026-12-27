@@ -20,6 +20,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/gofiber/fiber/v3/internal/requestwatch"
 	recoverer "github.com/gofiber/fiber/v3/middleware/recover"
 )
 
@@ -1513,23 +1514,26 @@ func Test_Timeout_CopyCtx(t *testing.T) {
 	require.NotNil(t, fctx.LastTimeoutErrorResponse())
 }
 
-// Test_Timeout_HooksWhileTheHandlerRunsOn pins that an abandoned handler and the middleware in front of it can read a
-// request at the same time while a hook reports reads, and that none of their reads is reported from then on. If this
-// breaks, the race detector fails the test.
-func Test_Timeout_HooksWhileTheHandlerRunsOn(t *testing.T) {
+// readCounter is a watcher that counts the reads by name.
+type readCounter struct{ atomic.Int64 }
+
+func (*readCounter) Bind(fiber.Ctx, int, fiber.BindData)       {}
+func (r *readCounter) Read(fiber.Ctx, requestwatch.Read)       { r.Add(1) }
+func (*readCounter) Encode(fiber.Ctx, any, *requestwatch.Note) {}
+func (*readCounter) Respond(fiber.Ctx, *requestwatch.Note)     {}
+
+// Test_Timeout_WatchedWhileTheHandlerRunsOn pins that an abandoned handler and the middleware in front of it can read a
+// request at the same time while the app has a watcher, which is not told about their reads. If this breaks, the race
+// detector fails the test.
+func Test_Timeout_WatchedWhileTheHandlerRunsOn(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
-	var late atomic.Int64
-	app.Hooks().OnRead(func(_ fiber.Ctx, data fiber.ReadData) {
-		if data.Key == "late" {
-			late.Add(1)
-		}
-	})
+	var reads readCounter
+	requestwatch.Attach[fiber.Ctx, fiber.BindData](app, &reads)
 	running := make(chan struct{})
 	readLate := func(c fiber.Ctx) {
 		for range 20 {
-			c.Params("late")
-			fiber.Params[int](c, "late")
+			fiber.Params[int](c, "late") // reading a parameter is no data race itself
 		}
 	}
 	app.Use("/:late", func(c fiber.Ctx) error {
@@ -1550,5 +1554,5 @@ func Test_Timeout_HooksWhileTheHandlerRunsOn(t *testing.T) {
 	for range 50 {
 		apptest.Expect(t, app, "/7", fiber.StatusServiceUnavailable)
 	}
-	require.Zero(t, late.Load())
+	require.Zero(t, reads.Load())
 }
