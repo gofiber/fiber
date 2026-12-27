@@ -24,6 +24,8 @@ type mountFields struct {
 	ownApps []*App
 	// App this one was last mounted on, directly or inside another app
 	mountedOn *App
+	// App this one was last mounted on directly
+	parent *App
 	// Prefix of app if it was mounted, as seen from mountedOn
 	mountPath string
 	// Apps mounted through a domain router. They are kept out of appList
@@ -284,6 +286,8 @@ func (grp *Group) mount(prefix string, subApp *App) Router {
 
 // listMounts puts subApp, mounted at prefix, and the apps mounted on it on appList, in place of the apps at their paths.
 func (app *App) listMounts(prefix string, subApp *App) {
+	subApp.setParent(app)
+
 	app.mutex.Lock()
 	defer app.mutex.Unlock()
 
@@ -844,6 +848,32 @@ func (app *App) servedBy() (server *App, path string) { //nolint:nonamedreturns 
 			return server, path
 		}
 		server = mountedOn
+	}
+}
+
+func (app *App) setParent(parent *App) {
+	app.mutex.Lock()
+	defer app.mutex.Unlock()
+	app.mountFields.parent = parent
+}
+
+// servedConstraints returns what the routes of app are parsed with where they are served: the RegexHandler of the app
+// mounted directly on the outermost one, and the custom constraints of every app around them, the innermost first.
+func (app *App) servedConstraints() (any, []CustomConstraint) {
+	regexHandler := app.config.RegexHandler
+	var constraints []CustomConstraint
+	for chain := []*App{app}; ; chain = append(chain, app) {
+		app.mutex.Lock()
+		constraints = mergeCustomConstraints(constraints, app.customConstraints)
+		parent := app.mountFields.parent
+		app.mutex.Unlock()
+
+		// As in servedBy, a mount cycle leads back to an app of the chain.
+		if parent == nil || slices.Contains(chain, parent) {
+			return regexHandler, constraints
+		}
+		regexHandler = app.config.RegexHandler
+		app = parent
 	}
 }
 
