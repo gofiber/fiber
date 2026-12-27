@@ -299,6 +299,11 @@ func serveIfUnmodifiedSince(ctx *fasthttp.RequestCtx, handler fasthttp.RequestHa
 		refuse(&ctx.Response, &ahead.Header)
 		return
 	}
+	// The tag comes after the date and before the Range (§13.2.2), so it is judged with the file the date is of.
+	if matched {
+		notModified(ctx)
+		return
+	}
 	if !whole {
 		// Dropping the body closes the file it streams.
 		ctx.Response.ResetBody()
@@ -308,12 +313,7 @@ func serveIfUnmodifiedSince(ctx *fasthttp.RequestCtx, handler fasthttp.RequestHa
 		if status := ctx.Response.StatusCode(); (status == fasthttp.StatusOK || status == fasthttp.StatusPartialContent) &&
 			modifiedAfter(&ctx.Response, date) {
 			refuse(&ctx.Response, &ahead.Header)
-			return
 		}
-	}
-	// The tag comes after the date (§13.2.2).
-	if matched {
-		notModified(ctx)
 	}
 }
 
