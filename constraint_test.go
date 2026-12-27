@@ -135,8 +135,22 @@ func Test_ConstraintExecute(t *testing.T) {
 			},
 		},
 		{
-			name: "guid", handler: guidConstraintType{}, valid: []string{"12345678-1234-1234-1234-123456789abc"},
-			invalid: []string{"not-a-guid"},
+			name: "guid", handler: guidConstraintType{},
+			valid: []string{
+				"12345678-1234-1234-1234-123456789abc",
+				"CD2C1638-1638-72D5-1638-DEADBEEF1638",
+				// The other forms uuid.Parse reads stay accepted.
+				"12345678123412341234123456789abc",
+				"{12345678-1234-1234-1234-123456789abc}",
+				"urn:uuid:12345678-1234-1234-1234-123456789abc",
+			},
+			invalid: []string{
+				"not-a-guid", "", "12345678-1234-1234-1234-123456789abg",
+				// Only braces may surround the 36 characters.
+				"x12345678-1234-1234-1234-123456789abcy",
+				"{12345678-1234-1234-1234-123456789abc)",
+				"012345678-1234-1234-1234-123456789abc0",
+			},
 		},
 		{
 			name: "regex compiled", handler: regexConstraintType{}, data: []any{re}, valid: []string{"123"},

@@ -81,29 +81,43 @@ func benchmarkSetupParallel(b *testing.B, app *fiber.App, path string) {
 	})
 }
 
-// loggerTestBuf returns a pooled buffer that goes back to the pool once the
-// test and all of its subtests have finished.
-func loggerTestBuf(tb testing.TB) *bytebufferpool.ByteBuffer {
-	tb.Helper()
-
-	buf := bytebufferpool.Get()
-	tb.Cleanup(func() { bytebufferpool.Put(buf) })
-	return buf
-}
+// loggerTestBuf returns a new buffer for a logger to write to. It does not come
+// from the pool: a request that outlives its test, because app.Test timed out,
+// could still log into the buffer after it went back.
+func loggerTestBuf() *bytebufferpool.ByteBuffer { return &bytebufferpool.ByteBuffer{} }
 
 // loggerTestApp returns an app whose first middleware is the logger configured
-// by cfg, plus the pooled buffer it writes to: the copy of cfg the logger gets
+// by cfg, plus the buffer it writes to: the copy of cfg the logger gets
 // has its Stream replaced by that buffer. appCfg, when given, configures the
 // app itself.
 func loggerTestApp(t *testing.T, cfg *Config, appCfg ...fiber.Config) (*fiber.App, *bytebufferpool.ByteBuffer) {
 	t.Helper()
 
-	buf := loggerTestBuf(t)
+	buf := loggerTestBuf()
 	logCfg := *cfg
 	logCfg.Stream = buf
 	app := fiber.New(appCfg...)
 	app.Use(New(logCfg))
 	return app, buf
+}
+
+// Test_Logger_TestBuf_LateWrite covers a request that outlives the test that
+// sent it: its log line must not race with the release of the test's buffer.
+func Test_Logger_TestBuf_LateWrite(t *testing.T) {
+	t.Parallel()
+	release, logged := make(chan struct{}), make(chan struct{})
+	// Registered before the buffer is taken, so it runs after any cleanup of it.
+	t.Cleanup(func() { apptest.Recv(t, logged, 5*time.Second, "the late log line") })
+
+	app, _ := loggerTestApp(t, &Config{Format: "late", Done: func(fiber.Ctx, []byte) { close(logged) }})
+	app.Get("/", func(c fiber.Ctx) error {
+		<-release
+		return c.SendStatus(fiber.StatusOK)
+	})
+
+	_, err := app.Test(apptest.Req(fiber.MethodGet, "/"), fiber.TestConfig{Timeout: 10 * time.Millisecond, FailOnTimeout: true})
+	close(release)
+	require.ErrorIs(t, err, os.ErrDeadlineExceeded)
 }
 
 // loggerTestTag returns a LogFunc that writes s.
@@ -433,12 +447,13 @@ func Test_Logger_ErrorTimeZone(t *testing.T) {
 func Test_Logger_LoggerToWriter(t *testing.T) {
 	app := fiber.New()
 
-	buf := loggerTestBuf(t)
+	buf := loggerTestBuf()
 
 	logger := fiberlog.DefaultLogger[*log.Logger]()
 	stdlogger := logger.Logger()
 	stdlogger.SetFlags(0)
 	logger.SetOutput(buf)
+	t.Cleanup(func() { logger.SetOutput(os.Stderr) })
 
 	testCases := []struct {
 		levelStr string
@@ -521,7 +536,7 @@ func Test_Logger_StreamWrites(t *testing.T) {
 // exercise the padding (and net/http rejects 2-digit status lines).
 func Test_AppendIntPadded(t *testing.T) {
 	t.Parallel()
-	buf := loggerTestBuf(t)
+	buf := loggerTestBuf()
 
 	testCases := []struct {
 		expected string
@@ -816,7 +831,7 @@ func Test_Logger_SharedTimestampState(t *testing.T) {
 
 func Test_Response_Header(t *testing.T) {
 	t.Parallel()
-	buf := loggerTestBuf(t)
+	buf := loggerTestBuf()
 
 	app := fiber.New()
 
@@ -875,7 +890,7 @@ func Test_Logger_MustRegisterTagPanicsOnInvalidInput(t *testing.T) {
 
 func Test_Logger_DataLegacyTemplateChains(t *testing.T) {
 	t.Parallel()
-	buf := loggerTestBuf(t)
+	buf := loggerTestBuf()
 
 	app := fiber.New()
 	app.Use(New(Config{
@@ -1072,7 +1087,7 @@ func loggerTestWriteErrors(t *testing.T, call func(t *testing.T, sink Buffer) (i
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			buf := &failingBuffer{ByteBuffer: loggerTestBuf(t), failAfter: tc.failAfter}
+			buf := &failingBuffer{ByteBuffer: loggerTestBuf(), failAfter: tc.failAfter}
 
 			n, err := call(t, buf)
 			if tc.succeeds {
@@ -1570,7 +1585,7 @@ func Test_Logger_TimedOutRequestLeavesRequestToHandler(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			app, logged := loggerTestApp(t, &Config{Format: format}, tc.cfg)
-			plain, colored := loggerTestBuf(t), loggerTestBuf(t)
+			plain, colored := loggerTestBuf(), loggerTestBuf()
 			app.Use(New(Config{Format: DefaultFormat, Stream: plain}))
 			app.Use(New(Config{Format: DefaultFormat, Stream: colored, ForceColors: true}))
 			read := make(chan struct{})
@@ -1716,8 +1731,8 @@ func Test_LatencyColumns_MatchFmt(t *testing.T) {
 		durations = append(durations, d)
 	}
 
-	tagBuf := loggerTestBuf(t)
-	padBuf := loggerTestBuf(t)
+	tagBuf := loggerTestBuf()
+	padBuf := loggerTestBuf()
 
 	for _, d := range durations {
 		tagBuf.Reset()
@@ -1843,7 +1858,7 @@ func Test_Logger_StreamedBody_KeepsHandlerResponse(t *testing.T) {
 
 func Test_Logger_Form_LeavesNonFormStreamUnread(t *testing.T) {
 	t.Parallel()
-	buf := loggerTestBuf(t)
+	buf := loggerTestBuf()
 	var unread atomic.Bool
 	app := fiber.New(fiber.Config{StreamRequestBody: true, BodyLimit: 1024})
 	app.Use(func(c fiber.Ctx) error {
@@ -2097,4 +2112,26 @@ func Test_Logger_AdaptorHijackKeepsStatus(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, fiber.StatusSwitchingProtocols, resp.StatusCode)
 	require.Equal(t, "200", apptest.Recv(t, logged, 5*time.Second, "the request was not logged"))
+}
+
+func Test_Logger_ConfigDefault_TimeInterval(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		label string
+		dur   time.Duration
+		want  time.Duration
+	}{
+		{label: "zero defaults", dur: 0, want: ConfigDefault.TimeInterval},
+		{label: "negative defaults", dur: -time.Second, want: ConfigDefault.TimeInterval},
+		{label: "negative beyond int32 defaults", dur: -3 * time.Second, want: ConfigDefault.TimeInterval},
+		{label: "positive beyond int32 preserved", dur: 3 * time.Second, want: 3 * time.Second},
+		{label: "one hour preserved", dur: time.Hour, want: time.Hour},
+	}
+	for _, tc := range cases {
+		t.Run(tc.label, func(t *testing.T) {
+			t.Parallel()
+			cfg := configDefault(Config{TimeInterval: tc.dur})
+			require.Equal(t, tc.want, cfg.TimeInterval)
+		})
+	}
 }

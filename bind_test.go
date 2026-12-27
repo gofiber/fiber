@@ -1555,6 +1555,38 @@ func Test_Bind_URI_Map(t *testing.T) {
 	apptest.Do(t, app, "/test2/111/role/222")
 }
 
+func Test_Bind_URI_WildcardAliases(t *testing.T) {
+	t.Parallel()
+	app := New()
+	app.Get("/files/*", func(c Ctx) error {
+		var out struct {
+			Path string `uri:"*"`
+		}
+		require.NoError(t, c.Bind().URI(&out))
+		require.Equal(t, "docs/readme.md", out.Path)
+		return nil
+	})
+	app.Get("/plus/+", func(c Ctx) error {
+		var out struct {
+			Path string `uri:"+"`
+		}
+		require.NoError(t, c.Bind().All(&out))
+		require.Equal(t, "a/b", out.Path)
+		return nil
+	})
+	app.Get("/required/*", func(c Ctx) error {
+		var out struct {
+			Path *string `uri:"*,required" query:"path"`
+			Rest *string `uri:"rest" query:"rest"`
+		}
+		require.NoError(t, c.Bind().All(&out))
+		return c.JSON([]*string{out.Path, out.Rest})
+	})
+	apptest.ExpectBody(t, app, "/required?path=a&rest=b", StatusOK, `["","b"]`)
+	apptest.Expect(t, app, "/files/docs/readme.md", StatusOK)
+	apptest.Expect(t, app, "/plus/a/b", StatusOK)
+}
+
 func Benchmark_Bind_URI(b *testing.B) {
 	var err error
 
@@ -3509,7 +3541,8 @@ func Test_Bind_Body_DecoderPanic(t *testing.T) {
 	type list struct {
 		Tags []string `msgpack:"tags"`
 	}
-	app := New(Config{MsgPackDecoder: msgpack.Unmarshal})
+	// msgpack returns an error for the body that made it panic before v3.3.1, so a decoder that panics stands in for it.
+	app := New(Config{MsgPackDecoder: func([]byte, any) error { panic("index out of range") }})
 	for _, tc := range []struct {
 		bind        func(b *Bind, out any) error
 		out         any

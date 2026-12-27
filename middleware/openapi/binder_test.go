@@ -1,10 +1,17 @@
 package openapi
 
 import (
+	"bytes"
 	"encoding/json"
+	"encoding/xml"
 	"fmt"
 	"maps"
+	"math/big"
 	"mime/multipart"
+	"net"
+	"net/http/httptest"
+	"net/netip"
+	"net/url"
 	"reflect"
 	"slices"
 	"strconv"
@@ -1105,6 +1112,751 @@ func Test_OpenAPI_CBORAndMsgPackNames(t *testing.T) {
 	require.Equal(t, componentRef("plainNames"), schemaOf("application/vnd.x+cbor; v=1"))
 	require.Equal(t, componentRef("plainNames_msgpack"), schemaOf(fiber.MIMEApplicationMsgPack))
 	require.Equal(t, componentRef("plainNames_msgpack"), schemaOf("application/x-msgpack"))
+}
+
+// cborLevel, cborRecord and cborID are texts in JSON. CBOR writes the kind of each, or its bytes.
+type (
+	cborLevel  int
+	cborRecord struct {
+		Size int `json:"size"`
+	}
+	cborID [4]byte
+)
+
+func (cborLevel) MarshalText() ([]byte, error)  { return []byte("low"), nil }
+func (*cborLevel) UnmarshalText([]byte) error   { return nil }
+func (cborRecord) MarshalText() ([]byte, error) { return []byte("record"), nil }
+func (*cborRecord) UnmarshalText([]byte) error  { return nil }
+func (cborID) MarshalText() ([]byte, error)     { return []byte("id"), nil }
+func (*cborID) UnmarshalText([]byte) error      { return nil }
+
+// cborByte is a byte with a text of its own, which CBOR ignores in a list.
+type cborByte byte
+
+func (cborByte) MarshalText() ([]byte, error) { return []byte("b"), nil }
+
+// cborNames is a text in JSON as well as in CBOR.
+type cborNames string
+
+func (cborNames) MarshalText() ([]byte, error) { return []byte("name"), nil }
+
+// cborOwn writes its own CBOR.
+type cborOwn struct{}
+
+func (cborOwn) MarshalCBOR() ([]byte, error) { return []byte{0x61, 'x'}, nil }
+func (*cborOwn) UnmarshalCBOR([]byte) error  { return nil }
+
+type cborField[T any] struct {
+	Value T `json:"value"`
+}
+
+type cborQuoted struct {
+	Value int `json:"value,string"`
+}
+
+type cborTagged struct {
+	Value cborLevel `json:"value" cbor:"value"`
+}
+
+type cborCounted struct {
+	Value [4]byte `json:"value" validate:"len=4"`
+}
+
+// cborPacked writes one byte for its four, so the length validate checks is not the one in the body.
+type cborPacked [4]byte
+
+func (cborPacked) MarshalBinary() ([]byte, error) { return []byte{1}, nil }
+func (*cborPacked) UnmarshalBinary([]byte) error  { return nil }
+
+type cborPackedField struct {
+	Value cborPacked `json:"value" validate:"len=4"`
+}
+
+type cborPackedList struct {
+	Value []cborPacked `json:"value" validate:"dive,len=4"`
+}
+
+type cborExample struct {
+	Value cborLevel `json:"value" openapi:"description:Severity,example:low,enum:low|high,format:level"`
+}
+
+type cborNestedExample struct {
+	Value map[string][]cborLevel `json:"value" openapi:"enum:low|high"`
+}
+
+func Test_OpenAPI_CBORTypes(t *testing.T) {
+	t.Parallel()
+	num, text, data := uint64(0), "", []byte{}
+	bytesSchema := map[string]any{"type": "string", "format": "byte"}
+	for name, tc := range map[string]struct {
+		model, want, writes any
+		shared              bool // the JSON component describes CBOR too
+	}{
+		"int with a text":     {model: cborField[cborLevel]{Value: 1}, want: integerSchema, writes: num},
+		"list of them":        {model: cborField[[]cborLevel]{Value: []cborLevel{1}}, want: map[string]any{"type": "array", "items": integerSchema}, writes: []any{}},
+		"with a cbor tag":     {model: cborTagged{Value: 1}, want: integerSchema, writes: num},
+		"text of the tag":     {model: cborExample{Value: 1}, want: map[string]any{"type": "integer", "description": "Severity"}, writes: num},
+		"enum of elements":    {model: cborNestedExample{Value: map[string][]cborLevel{}}, want: map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "array", "items": integerSchema}}, writes: map[any]any{}},
+		"struct with a text":  {model: cborField[cborRecord]{}, want: componentRef("cborRecord_cbor"), writes: map[any]any{}},
+		"byte array, text":    {model: cborField[cborID]{}, want: bytesSchema, writes: data},
+		"byte array":          {model: cborField[[4]byte]{}, want: bytesSchema, writes: data},
+		"counted byte array":  {model: cborCounted{}, want: map[string]any{"type": "string", "format": "byte", "minLength": 8.0, "maxLength": 8.0}, writes: data},
+		"packed byte array":   {model: cborPackedField{}, want: bytesSchema, writes: data},
+		"list of packed":      {model: cborPackedList{Value: []cborPacked{{}}}, want: map[string]any{"type": "array", "items": bytesSchema}, writes: []any{}},
+		"list of a byte type": {model: cborField[[]cborByte]{Value: []cborByte{1}}, want: bytesSchema, writes: data},
+		"net.IP":              {model: cborField[net.IP]{Value: net.IP{127, 0, 0, 1}}, want: bytesSchema, writes: data},
+		"netip.Addr":          {model: cborField[netip.Addr]{Value: netip.MustParseAddr("127.0.0.1")}, want: bytesSchema, writes: data},
+		"url.URL":             {model: cborField[url.URL]{}, want: bytesSchema, writes: data},
+		"json.RawMessage":     {model: cborField[json.RawMessage]{Value: json.RawMessage("1")}, want: bytesSchema, writes: data},
+		"json.Number":         {model: cborField[json.Number]{Value: "1"}, want: stringSchema, writes: text},
+		"quoted number":       {model: cborQuoted{Value: 1}, want: integerSchema, writes: num},
+		"big.Int":             {model: cborField[*big.Int]{Value: big.NewInt(1)}, want: map[string]any{"type": []any{"integer", "null"}}, writes: num},
+		"time.Time":           {model: cborField[time.Time]{Value: time.Unix(1, 0)}, want: integerSchema, writes: num},
+		"zero time.Time":      {model: cborField[time.Time]{}, want: integerSchema, writes: nil}, // the documented exception
+		"own CBOR":            {model: cborField[cborOwn]{}, want: map[string]any{}, writes: text},
+		"string with a text":  {model: cborField[cborNames]{}, want: stringSchema, shared: true, writes: text},
+		"[]byte":              {model: cborField[[]byte]{Value: []byte{1}}, want: bytesSchema, shared: true, writes: data},
+		"any":                 {model: cborField[any]{Value: "a"}, want: map[string]any{}, shared: true, writes: text},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			schemas := expectWireType(t, tc.model, tc.want, tc.writes, fiber.MIMEApplicationCBOR, cbor.Marshal, cbor.Unmarshal)
+			if tc.shared {
+				require.Equal(t, schemas[fiber.MIMEApplicationJSON], schemas[fiber.MIMEApplicationCBOR])
+			}
+		})
+	}
+}
+
+type cborArray struct {
+	_ struct{} `cbor:",toarray" openapi:"title:Row"` //nolint:revive // the encoder and the document read this tag
+	*CBORPart
+	Name   string     `json:"name,omitempty" openapi:"example:a"`
+	Query  int        `query:"q"`
+	Hidden int        `json:"hidden" openapi:"-"`
+	Last   plainNames `json:"last"`
+}
+
+// CBORPart is embedded by a pointer, so its field is null without it.
+type CBORPart struct {
+	Part int `json:"part"`
+}
+
+// cborPromoted has the toarray of the struct it embeds.
+type cborPromoted struct {
+	cborRow
+	More int `json:"more"`
+}
+
+type cborRow struct {
+	_  struct{} `cbor:",toarray"` //nolint:revive // the encoder reads this tag
+	ID int      `json:"id"`
+}
+
+type cborEmpty struct {
+	_ struct{} `cbor:",toarray"` //nolint:revive // the encoder reads this tag
+}
+
+func Test_OpenAPI_CBORArrays(t *testing.T) {
+	t.Parallel()
+	row := func(items any, count float64) map[string]any {
+		return map[string]any{"type": "array", "prefixItems": items, "minItems": count, "maxItems": count}
+	}
+	name := map[string]any{"type": "string", "title": "name", "example": "a"}
+	part := map[string]any{"type": []any{"integer", "null"}, "title": "part"}
+	last := map[string]any{"$ref": "#/components/schemas/plainNames_cbor", "title": "last"}
+	query := map[string]any{"type": "integer", "title": "Query"}
+	request := row([]any{part, name, map[string]any{}, map[string]any{}, last}, 5)
+	response := row([]any{part, name, query, map[string]any{}, last}, 5)
+	request["title"], response["title"] = "Row", "Row"
+
+	app := fiber.New(fiber.Config{CBOREncoder: cbor.Marshal, CBORDecoder: cbor.Unmarshal})
+	Doc(app.Post("/x", func(c fiber.Ctx) error { return c.Bind().Body(new(cborArray)) })).
+		Accepts(cborArray{}, fiber.MIMEApplicationCBOR).Returns(fiber.StatusOK, cborArray{}, fiber.MIMEApplicationCBOR)
+	Doc(app.Post("/promoted", listUsers)).Accepts(cborPromoted{}, fiber.MIMEApplicationCBOR)
+	Doc(app.Post("/empty", listUsers)).Accepts(cborEmpty{}, fiber.MIMEApplicationCBOR)
+	spec := modelSpec(t, app)
+	_, schema := formEntry(t, spec, "/x", fiber.MIMEApplicationCBOR)
+	require.Equal(t, request, schema)
+	require.Equal(t, response, componentsOf(t, spec)["cborArray_cbor"])
+	_, schema = formEntry(t, spec, "/promoted", fiber.MIMEApplicationCBOR)
+	require.Len(t, schema["prefixItems"], 2)
+	_, schema = formEntry(t, spec, "/empty", fiber.MIMEApplicationCBOR)
+	require.Equal(t, map[string]any{"type": "array", "items": map[string]any{}, "minItems": 0.0, "maxItems": 0.0}, schema)
+
+	// The encoder writes that many items, and the decoder takes no other number.
+	body, err := cbor.Marshal(cborArray{})
+	require.NoError(t, err)
+	var written []any
+	require.NoError(t, cbor.Unmarshal(body, &written))
+	require.Len(t, written, 5)
+	req := httptest.NewRequest(fiber.MethodPost, "/x", bytes.NewReader(body))
+	req.Header.Set(fiber.HeaderContentType, fiber.MIMEApplicationCBOR)
+	apptest.Expect(t, app, req, fiber.StatusOK)
+
+	// OpenAPI 3.0 has no prefixItems.
+	app = fiber.New()
+	Doc(app.Post("/row", listUsers)).Accepts(cborRow{}, fiber.MIMEApplicationCBOR)
+	_, schema = formEntry(t, modelSpec(t, app, Config{OpenAPIVersion: "3.0.3"}), "/row", fiber.MIMEApplicationCBOR)
+	id := map[string]any{"type": "integer", "title": "id"}
+	require.Equal(t, map[string]any{"type": "array", "items": id, "minItems": 1.0, "maxItems": 1.0}, schema)
+}
+
+// cborKeys has names that only the rules of cbor tell apart: an integer key is no text key, 01 is the key 1, and a tag
+// with nothing but options counts as one.
+type cborKeys struct { //nolint:govet // the test needs this order of the fields
+	_         struct{} `cbor:",toarray"` //nolint:revive // the encoder reads this tag
+	Integer   int      `cbor:"1,keyasint"`
+	Text      string   `cbor:"1"` //nolint:revive // the integer key above is another one
+	Two       int      `cbor:"2,keyasint"`
+	SameTwo   int      `cbor:"02,keyasint"` //nolint:revive // the test needs the same key twice
+	Value     int      `cbor:",omitempty"`
+	SameValue int      `cbor:"Value"`
+	CBORPart  `cbor:",omitempty"`
+}
+
+func Test_OpenAPI_CBORArrayKeys(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	Doc(app.Post("/x", listUsers)).Accepts(cborKeys{}, fiber.MIMEApplicationCBOR)
+	_, schema := formEntry(t, modelSpec(t, app), "/x", fiber.MIMEApplicationCBOR)
+	require.Equal(t, []any{
+		map[string]any{"type": "integer", "title": "1"},
+		map[string]any{"type": "string", "title": "1"},
+		map[string]any{"type": "integer", "title": "part"},
+	}, schema["prefixItems"])
+	body, err := cbor.Marshal(cborKeys{})
+	require.NoError(t, err)
+	require.Equal(t, "\x83\x00\x60\x00", string(body))
+}
+
+type CBORTwiceA struct{ CBORPart }
+
+type CBORTwiceB struct{ CBORPart }
+
+type CBORDeepC struct{ CBORDeeper }
+
+type CBORDeeper struct{ CBORPart }
+
+// cborDiamond reaches CBORPart twice at one depth, which cbor ignores, and once below it.
+type cborDiamond struct {
+	_ struct{} `cbor:",toarray"` //nolint:revive // the encoder reads this tag
+	CBORTwiceA
+	CBORTwiceB //nolint:govet // the test needs the same field twice
+	CBORDeepC
+}
+
+func Test_OpenAPI_CBORArrayOfADiamond(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	Doc(app.Post("/x", listUsers)).Accepts(cborDiamond{}, fiber.MIMEApplicationCBOR, fiber.MIMEApplicationJSON)
+	spec := modelSpec(t, app)
+	_, schema := formEntry(t, spec, "/x", fiber.MIMEApplicationCBOR)
+	require.Equal(t, []any{map[string]any{"type": "integer", "title": "part"}}, schema["prefixItems"])
+	_, schema = formEntry(t, spec, "/x", fiber.MIMEApplicationJSON)
+	require.Empty(t, schema["properties"], "encoding/json drops the deeper one too")
+	body, err := cbor.Marshal(cborDiamond{})
+	require.NoError(t, err)
+	require.Equal(t, "\x81\x00", string(body))
+	body, err = json.Marshal(cborDiamond{})
+	require.NoError(t, err)
+	require.Equal(t, "{}", string(body))
+}
+
+type CBORBinary struct{}
+
+func (CBORBinary) MarshalBinary() ([]byte, error) { return nil, nil }
+
+// cborTimeEmbed has two MarshalBinary methods at one depth, so none of its own, and cbor finds no field in a time.Time.
+type cborTimeEmbed struct {
+	_ struct{} `cbor:",toarray"` //nolint:revive // the encoder reads this tag
+	time.Time
+	CBORBinary
+	Number int `cbor:"number"`
+}
+
+func Test_OpenAPI_CBORArrayOfAnEmbeddedTime(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	Doc(app.Post("/x", listUsers)).Accepts(cborTimeEmbed{}, fiber.MIMEApplicationCBOR)
+	_, schema := formEntry(t, modelSpec(t, app), "/x", fiber.MIMEApplicationCBOR)
+	require.Equal(t, []any{map[string]any{"type": "integer", "title": "number"}}, schema["prefixItems"])
+	body, err := cbor.Marshal(cborTimeEmbed{Number: 7})
+	require.NoError(t, err)
+	require.Equal(t, "\x81\x07", string(body))
+}
+
+type typedCBORDiamond struct {
+	CBORTwiceA
+	CBORTwiceB //nolint:govet // the test needs the same field twice
+	CBORDeepC
+	Own int `json:"own" cbor:"own"`
+}
+
+func Test_OpenAPI_TypedCBORObjectOfADiamond(t *testing.T) {
+	t.Parallel()
+	app := fiber.New(fiber.Config{CBOREncoder: cbor.Marshal, CBORDecoder: cbor.Unmarshal})
+	Typed(app, fiber.MethodPost, "/x", func(_ fiber.Ctx, req *typedCBORDiamond) (*userResponse, error) {
+		return &userResponse{Echo: fmt.Sprint(req.CBORDeepC.Part, req.Own)}, nil
+	}).Accepts(typedCBORDiamond{}, fiber.MIMEApplicationCBOR)
+	_, schema := formEntry(t, modelSpec(t, app), "/x", fiber.MIMEApplicationCBOR)
+	require.Equal(t, map[string]any{"own": integerSchema}, schema["properties"])
+	body, err := cbor.Marshal(map[string]int{"part": 1, "own": 2})
+	require.NoError(t, err)
+	req := httptest.NewRequest(fiber.MethodPost, "/x", bytes.NewReader(body))
+	req.Header.Set(fiber.HeaderContentType, fiber.MIMEApplicationCBOR)
+	require.JSONEq(t, `{"echo":"0 2"}`, apptest.Body(t, apptest.Expect(t, app, req, fiber.StatusOK)), "the route does not bind the deeper field")
+}
+
+// cborSelfDecoding decodes its own JSON, so a typed route decodes any body into the type itself.
+type cborSelfDecoding struct {
+	_  struct{} `cbor:",toarray"` //nolint:revive // the encoder reads this tag
+	ID int      `json:"id"`
+}
+
+func (*cborSelfDecoding) UnmarshalJSON([]byte) error { return nil }
+
+func Test_OpenAPI_CBORArrayOfASelfDecodingTypedRequest(t *testing.T) {
+	t.Parallel()
+	app := fiber.New(fiber.Config{CBOREncoder: cbor.Marshal, CBORDecoder: cbor.Unmarshal})
+	Typed(app, fiber.MethodPost, "/x", func(_ fiber.Ctx, req *cborSelfDecoding) (*cborSelfDecoding, error) { return req, nil }).
+		Accepts(cborSelfDecoding{}, fiber.MIMEApplicationCBOR)
+	_, schema := formEntry(t, modelSpec(t, app), "/x", fiber.MIMEApplicationCBOR)
+	require.Equal(t, "array", schema["type"])
+	for body, status := range map[string]int{"\x81\x01": fiber.StatusOK, "\xa1\x62id\x01": fiber.StatusBadRequest} {
+		req := httptest.NewRequest(fiber.MethodPost, "/x", strings.NewReader(body))
+		req.Header.Set(fiber.HeaderContentType, fiber.MIMEApplicationCBOR)
+		apptest.Expect(t, app, req, status)
+	}
+}
+
+func Test_OpenAPI_CBORArrayOfATypedRequestIsAnObject(t *testing.T) {
+	t.Parallel()
+	app := fiber.New(fiber.Config{CBOREncoder: cbor.Marshal, CBORDecoder: cbor.Unmarshal})
+	Typed(app, fiber.MethodPost, "/x", func(_ fiber.Ctx, req *cborRow) (*cborRow, error) { return req, nil },
+		WithProduces(fiber.MIMEApplicationCBOR)).Accepts(cborRow{}, fiber.MIMEApplicationCBOR)
+	spec := modelSpec(t, app)
+	_, schema := formEntry(t, spec, "/x", fiber.MIMEApplicationCBOR)
+	require.Equal(t, map[string]any{"id": integerSchema}, schema["properties"])
+	require.Equal(t, "array", componentsOf(t, spec)["cborRow_cbor"]["type"], "the response is an array")
+
+	// The view a typed route decodes its request into does not have the option.
+	body, err := cbor.Marshal(map[string]int{"id": 1})
+	require.NoError(t, err)
+	req := httptest.NewRequest(fiber.MethodPost, "/x", bytes.NewReader(body))
+	req.Header.Set(fiber.HeaderContentType, fiber.MIMEApplicationCBOR)
+	req.Header.Set(fiber.HeaderAccept, fiber.MIMEApplicationCBOR)
+	require.Equal(t, "\x81\x01", apptest.Body(t, apptest.Expect(t, app, req, fiber.StatusOK)))
+}
+
+// expectWireType checks that the body of mediaType documents the property "value" of model as want, that marshal writes
+// a value of the type of writes for it, and that a route binds what marshal wrote. It returns the schemas of the JSON
+// body and of that one.
+func expectWireType(t *testing.T, model, want, writes any, mediaType string, marshal func(any) ([]byte, error), unmarshal func([]byte, any) error) map[string]any {
+	t.Helper()
+	var bound reflect.Value
+	app := fiber.New(fiber.Config{
+		CBOREncoder: cbor.Marshal, CBORDecoder: cbor.Unmarshal, MsgPackEncoder: msgpack.Marshal, MsgPackDecoder: msgpack.Unmarshal,
+	})
+	Doc(app.Post("/x", func(c fiber.Ctx) error {
+		bound = reflect.New(reflect.TypeOf(model))
+		return c.Bind().Body(bound.Interface())
+	})).Accepts(model, fiber.MIMEApplicationJSON, mediaType)
+	spec := modelSpec(t, app)
+	forJSON, _ := formEntry(t, spec, "/x", fiber.MIMEApplicationJSON)
+	entry, schema := formEntry(t, spec, "/x", mediaType)
+	require.Equal(t, want, requireMap(t, schema["properties"])["value"])
+
+	body, err := marshal(model)
+	require.NoError(t, err)
+	var written map[string]any
+	require.NoError(t, unmarshal(body, &written))
+	require.IsType(t, writes, written["value"])
+	req := httptest.NewRequest(fiber.MethodPost, "/x", bytes.NewReader(body))
+	req.Header.Set(fiber.HeaderContentType, mediaType)
+	apptest.Expect(t, app, req, fiber.StatusOK)
+	require.Equal(t, model, bound.Elem().Interface())
+	return map[string]any{fiber.MIMEApplicationJSON: forJSON["schema"], mediaType: entry["schema"]}
+}
+
+type msgpackField[T any] struct {
+	Value T `msgpack:"value"`
+}
+
+type msgpackExample struct {
+	Value cborLevel `msgpack:"value" openapi:"description:Severity,example:low,enum:low|high,format:level"`
+}
+
+type msgpackNestedExample struct {
+	Value map[string][]cborLevel `msgpack:"value" openapi:"enum:low|high"`
+}
+
+// msgpackEmbedded embeds a time.Time, whose fields MessagePack flattens: it has none.
+type msgpackEmbedded struct {
+	time.Time
+	Value int `msgpack:"value"`
+}
+
+// alikeNames has the names and types of JSON in each format, so an example of it is right in all of them.
+type alikeNames struct {
+	Code string `json:"code" cbor:"code" msgpack:"code"`
+}
+
+// optionNames is written as an array in CBOR alone.
+type optionNames struct {
+	_    struct{} `cbor:",toarray"` //nolint:revive // the encoder reads this tag
+	Code string   `json:"code" cbor:"code" msgpack:"code"`
+}
+
+type exampleOfAStruct struct {
+	Option  optionNames `json:"option" cbor:"option" msgpack:"option" openapi:"example:{\"code\":\"a\"}"`
+	Same    alikeNames  `json:"same" cbor:"same" msgpack:"same" openapi:"example:{\"code\":\"a\"}"`
+	Renamed wireChild   `json:"renamed" cbor:"renamed" msgpack:"renamed" openapi:"example:{\"size\":1}"`
+}
+
+func Test_OpenAPI_ExampleOfAStructField(t *testing.T) {
+	t.Parallel()
+	schemas := componentsOf(t, rfSpec(t, func(app *fiber.App) {
+		Doc(app.Post("/x", listUsers)).Accepts(exampleOfAStruct{}, fiber.MIMEApplicationCBOR, fiber.MIMEApplicationMsgPack)
+	}))
+	for _, component := range []string{"exampleOfAStruct_cbor", "exampleOfAStruct_msgpack"} {
+		properties := requireMap(t, schemas[component]["properties"])
+		require.Equal(t, map[string]any{"code": "a"}, requireMap(t, properties["same"])["example"], component)
+		require.NotContains(t, properties["renamed"], "example", component)
+	}
+	require.NotContains(t, requireMap(t, schemas["exampleOfAStruct_cbor"]["properties"])["option"], "example")
+	require.Contains(t, requireMap(t, schemas["exampleOfAStruct_msgpack"]["properties"])["option"], "example")
+}
+
+func Test_OpenAPI_MsgPackListOfAConfiguredByte(t *testing.T) {
+	t.Parallel()
+	configured := map[string]any{"type": "integer", "enum": []any{1.0, 2.0}}
+	app := fiber.New()
+	Doc(app.Post("/x", listUsers)).Accepts(msgpackField[[2]cborByte]{}, fiber.MIMEApplicationMsgPack)
+	spec := modelSpec(t, app, Config{TypeSchemas: map[reflect.Type]any{reflect.TypeFor[cborByte](): configured}})
+	_, schema := formEntry(t, spec, "/x", fiber.MIMEApplicationMsgPack)
+	require.Equal(t, map[string]any{"type": "array", "items": configured}, requireMap(t, schema["properties"])["value"])
+}
+
+func Test_OpenAPI_MsgPackTypes(t *testing.T) {
+	t.Parallel()
+	num, text, data, object := uint8(0), "", []byte{}, map[any]any{}
+	bytesSchema := map[string]any{"type": "string", "format": "byte"}
+	integers := map[string]any{"type": "array", "items": integerSchema}
+	for name, tc := range map[string]struct{ model, want, writes any }{
+		"int with a text":     {model: msgpackField[cborLevel]{Value: 1}, want: integerSchema, writes: num},
+		"list of them":        {model: msgpackField[[]cborLevel]{Value: []cborLevel{1}}, want: integers, writes: []any{}},
+		"text of the tag":     {model: msgpackExample{Value: 1}, want: map[string]any{"type": "integer", "description": "Severity"}, writes: num},
+		"enum of elements":    {model: msgpackNestedExample{Value: map[string][]cborLevel{}}, want: map[string]any{"type": "object", "additionalProperties": integers}, writes: object},
+		"struct with a text":  {model: msgpackField[cborRecord]{}, want: componentRef("cborRecord_msgpack"), writes: object},
+		"struct with bytes":   {model: msgpackField[url.URL]{}, want: componentRef("URL_msgpack"), writes: object},
+		"byte array, text":    {model: msgpackField[cborID]{}, want: bytesSchema, writes: data},
+		"byte array":          {model: msgpackField[[4]byte]{}, want: bytesSchema, writes: data},
+		"list of a byte type": {model: msgpackField[[]cborByte]{Value: []cborByte{1}}, want: integers, writes: []any{}},
+		"net.IP":              {model: msgpackField[net.IP]{Value: net.IP{127, 0, 0, 1}}, want: bytesSchema, writes: data},
+		"json.RawMessage":     {model: msgpackField[json.RawMessage]{Value: json.RawMessage("1")}, want: bytesSchema, writes: data},
+		"json.Number":         {model: msgpackField[json.Number]{Value: "1"}, want: stringSchema, writes: text},
+		"time.Time":           {model: msgpackField[time.Time]{Value: time.Unix(1, 0).UTC()}, want: map[string]any{}, writes: time.Time{}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			expectWireType(t, tc.model, tc.want, tc.writes, fiber.MIMEApplicationMsgPack, msgpack.Marshal, msgpack.Unmarshal)
+		})
+	}
+	embedded := rfSpec(t, func(app *fiber.App) {
+		Doc(app.Post("/x", listUsers)).Accepts(msgpackEmbedded{}, fiber.MIMEApplicationMsgPack)
+	})
+	_, schema := formEntry(t, embedded, "/x", fiber.MIMEApplicationMsgPack)
+	require.Equal(t, []string{"value"}, rfKeys(requireMap(t, schema["properties"])))
+}
+
+// jsonOnly, jsonText and xmlOwn write a JSON, a text and an XML of their own.
+type (
+	jsonOnly struct {
+		Size int `xml:"size"`
+	}
+	jsonText int
+	xmlOwn   int
+)
+
+func (jsonOnly) MarshalJSON() ([]byte, error) { return []byte(`"json"`), nil }
+func (jsonText) MarshalJSON() ([]byte, error) { return []byte("1"), nil }
+func (jsonText) MarshalText() ([]byte, error) { return []byte("text"), nil }
+func (*jsonText) UnmarshalText([]byte) error  { return nil }
+
+func (xmlOwn) MarshalXML(e *xml.Encoder, start xml.StartElement) error {
+	return e.EncodeElement("own", start) //nolint:wrapcheck // the encoder reports the error as its own
+}
+
+func (*xmlOwn) UnmarshalXML(d *xml.Decoder, _ xml.StartElement) error {
+	return d.Skip() //nolint:wrapcheck // the decoder reports the error as its own
+}
+
+type xmlField[T any] struct {
+	Value T `xml:"value"`
+}
+
+type xmlCounted struct {
+	Value []byte `xml:"value" validate:"len=4" openapi:"description:Raw,example:YWJjZA=="`
+}
+
+type xmlNestedExample struct {
+	Value [][]byte `xml:"value" openapi:"enum:YQ==|Yg=="`
+}
+
+type xmlTime struct {
+	Value time.Time `xml:"value" openapi:"example:1970-01-01T00:00:01Z"`
+}
+
+func Test_OpenAPI_XMLTypes(t *testing.T) {
+	t.Parallel()
+	dateTime := map[string]any{"type": "string", "format": "date-time", "example": "1970-01-01T00:00:01Z"}
+	for name, tc := range map[string]struct {
+		model, want any
+		writes      string
+		unread      bool // encoding/xml writes the type but cannot read it
+	}{
+		"struct with a JSON":  {model: xmlField[jsonOnly]{}, want: componentRef("jsonOnly_xml"), writes: "<size>0</size>"},
+		"JSON and a text":     {model: xmlField[jsonText]{}, want: stringSchema, writes: "text"},
+		"int with a text":     {model: xmlField[cborLevel]{}, want: stringSchema, writes: "low"},
+		"pointer text":        {model: xmlField[ptrTextID]{}, want: map[string]any{}, writes: "<V>0</V>"},
+		"own XML":             {model: xmlField[xmlOwn]{}, want: map[string]any{}, writes: "own"},
+		"[]byte":              {model: xmlField[[]byte]{Value: []byte("a b")}, want: stringSchema, writes: "a b"},
+		"counted []byte":      {model: xmlCounted{Value: []byte("abcd")}, want: map[string]any{"type": "string", "description": "Raw"}, writes: "abcd"},
+		"enum of elements":    {model: xmlNestedExample{Value: [][]byte{[]byte("a")}}, want: map[string]any{"type": "array", "items": stringSchema}, writes: "a"},
+		"list of a byte type": {model: xmlField[[]cborByte]{Value: []cborByte{'a'}}, want: stringSchema, writes: "a"},
+		"byte array":          {model: xmlField[[2]byte]{Value: [2]byte{'a', 'b'}}, want: stringSchema, writes: "ab", unread: true},
+		"json.RawMessage":     {model: xmlField[json.RawMessage]{Value: json.RawMessage("1")}, want: stringSchema, writes: "1"},
+		"json.Number":         {model: xmlField[json.Number]{Value: "1"}, want: stringSchema, writes: "1"},
+		"net.IP":              {model: xmlField[net.IP]{Value: net.IP{127, 0, 0, 1}}, want: stringSchema, writes: "127.0.0.1"},
+		"time.Time":           {model: xmlTime{Value: time.Unix(1, 0).UTC()}, want: dateTime, writes: "1970-01-01T00:00:01Z"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			Doc(app.Post("/x", func(c fiber.Ctx) error {
+				return c.Bind().WithAutoHandling().XML(reflect.New(reflect.TypeOf(tc.model)).Interface())
+			})).Accepts(tc.model, fiber.MIMEApplicationXML)
+			_, schema := formEntry(t, modelSpec(t, app), "/x", fiber.MIMEApplicationXML)
+			require.Equal(t, tc.want, requireMap(t, schema["properties"])["value"])
+
+			body, err := xml.Marshal(tc.model)
+			require.NoError(t, err)
+			require.Contains(t, string(body), "<value>"+tc.writes+"</value>")
+			req := httptest.NewRequest(fiber.MethodPost, "/x", bytes.NewReader(body))
+			req.Header.Set(fiber.HeaderContentType, fiber.MIMEApplicationXML)
+			status := fiber.StatusOK
+			if tc.unread {
+				status = fiber.StatusBadRequest
+			}
+			apptest.Expect(t, app, req, status)
+		})
+	}
+}
+
+// xmlEmbeds embeds structs with a name or an option in their xml tags, which encoding/xml ignores. It has the XMLName of
+// the first, and a time.Time has no field to write.
+type xmlEmbeds struct {
+	time.Time
+	xmlNamed   `xml:"root"`
+	cborRecord `xml:",omitempty"`
+	jsonOnly   `xml:"-"`
+	Own        int `xml:"own"`
+}
+
+type xmlNamed struct {
+	XMLName xml.Name `xml:"root"`
+	Named   int      `xml:"inner"`
+}
+
+// xmlUnnamed has an XMLName of its own, so that of the embedded struct does not count.
+type xmlUnnamed struct {
+	XMLName xml.Name
+	xmlNamed
+}
+
+// XMLPart has the names of JSON, and its fields are part of xmlWhole in both formats.
+type XMLPart struct {
+	Part int `json:"part" xml:"part"`
+}
+
+type xmlWhole struct {
+	XMLPart `xml:"ignored"`
+}
+
+type xmlWholeField struct {
+	Whole xmlWhole `json:"whole" xml:"whole" openapi:"example:{\"part\":1}"`
+}
+
+func Test_OpenAPI_XMLExampleOfAnEmbeddingStruct(t *testing.T) {
+	t.Parallel()
+	spec := rfSpec(t, func(app *fiber.App) {
+		Doc(app.Post("/x", listUsers)).Accepts(xmlWholeField{}, fiber.MIMEApplicationXML)
+	})
+	_, schema := formEntry(t, spec, "/x", fiber.MIMEApplicationXML)
+	require.Equal(t, map[string]any{"part": 1.0}, requireMap(t, requireMap(t, schema["properties"])["whole"])["example"])
+}
+
+func Test_OpenAPI_XMLEmbeddedStructs(t *testing.T) {
+	t.Parallel()
+	spec := rfSpec(t, func(app *fiber.App) {
+		Doc(app.Post("/x", listUsers)).Accepts(xmlEmbeds{}, fiber.MIMEApplicationXML)
+		Doc(app.Post("/unnamed", listUsers)).Accepts(xmlUnnamed{}, fiber.MIMEApplicationXML)
+	})
+	_, schema := formEntry(t, spec, "/x", fiber.MIMEApplicationXML)
+	require.Equal(t, map[string]any{"inner": integerSchema, "Size": integerSchema, "own": integerSchema}, schema["properties"])
+	require.ElementsMatch(t, []any{"inner", "Size", "own"}, schema["required"])
+	require.Equal(t, map[string]any{"name": "root"}, schema["xml"])
+	_, unnamed := formEntry(t, spec, "/unnamed", fiber.MIMEApplicationXML)
+	require.NotContains(t, unnamed, "xml")
+	body, err := xml.Marshal(xmlEmbeds{})
+	require.NoError(t, err)
+	require.Equal(t, "<root><inner>0</inner><Size>0</Size><own>0</own></root>", string(body))
+}
+
+type XMLDeep struct {
+	XMLName xml.Name `xml:"deep"`
+}
+
+type XMLDeeper struct{ XMLDeep }
+
+type XMLShallow struct {
+	XMLName xml.Name `xml:"shallow"`
+	Other   xml.Name `xml:"other"`
+}
+
+type xmlDeepFirst struct {
+	XMLDeeper
+	XMLShallow
+}
+
+type xmlShallowFirst struct {
+	XMLShallow
+	XMLDeeper
+}
+
+type xmlNotNamed struct {
+	XMLShallow `xml:"-"` //nolint:staticcheck // the tag leaves out the struct and its name
+	Other      xml.Name  `xml:"other"`
+}
+
+type xmlHiddenEmbed struct {
+	XMLDeeper `openapi:"-"`
+	XMLShallow
+}
+
+// XMLName is embedded under the name of the field that names the root.
+type XMLName struct {
+	Other xml.Name `xml:"other"`
+}
+
+type xmlEmbeddedName struct {
+	XMLName `xml:"ignored"`
+}
+
+type xmlHiddenName struct {
+	XMLName xml.Name `xml:"hidden" openapi:"-"`
+	Other   xml.Name `xml:"other"`
+}
+
+// XMLLoop embeds itself, which encoding/xml never returns from.
+type XMLLoop struct {
+	*XMLLoop
+	Other xml.Name `xml:"other"`
+}
+
+func Test_OpenAPI_XMLRootName(t *testing.T) {
+	t.Parallel()
+	other := map[string]any{"other": map[string]any{"type": "object"}}
+	for _, tc := range []struct {
+		model any
+		root  any
+		body  string
+	}{
+		{model: xmlDeepFirst{}, root: map[string]any{"name": "deep"}, body: "<deep><other></other></deep>"},
+		{model: xmlShallowFirst{}, root: map[string]any{"name": "shallow"}, body: "<shallow><other></other></shallow>"},
+		{model: xmlHiddenEmbed{}, body: "<deep><other></other></deep>"},
+		{model: xmlEmbeddedName{}, body: "<xmlEmbeddedName><other></other></xmlEmbeddedName>"},
+		{model: xmlHiddenName{}, body: "<hidden><other></other></hidden>"},
+		{model: XMLLoop{}},
+		{model: xmlNotNamed{}, body: "<xmlNotNamed><other></other></xmlNotNamed>"},
+	} {
+		t.Run(reflect.TypeOf(tc.model).Name(), func(t *testing.T) {
+			t.Parallel()
+			spec := rfSpec(t, func(app *fiber.App) {
+				Doc(app.Post("/x", listUsers)).Accepts(tc.model, fiber.MIMEApplicationXML)
+			})
+			_, schema := formEntry(t, spec, "/x", fiber.MIMEApplicationXML)
+			require.Equal(t, tc.root, schema["xml"])
+			require.Equal(t, other, schema["properties"])
+			if tc.body == "" {
+				return
+			}
+			body, err := xml.Marshal(tc.model)
+			require.NoError(t, err)
+			require.Equal(t, tc.body, string(body))
+		})
+	}
+}
+
+type XMLSearch struct {
+	Query string `query:"q"`
+	Text  string `xml:"text"`
+}
+
+type xmlEmbedsQuery struct {
+	XMLSearch `xml:",any"`
+}
+
+func Test_OpenAPI_XMLEmbeddedQueryParameter(t *testing.T) {
+	t.Parallel()
+	spec := rfSpec(t, func(app *fiber.App) {
+		Doc(app.Post("/x", listUsers)).Accepts(xmlEmbedsQuery{}, fiber.MIMEApplicationXML).
+			Returns(fiber.StatusOK, xmlEmbedsQuery{}, fiber.MIMEApplicationXML)
+	})
+	_, schema := formEntry(t, spec, "/x", fiber.MIMEApplicationXML)
+	require.Equal(t, []any{"text"}, schema["required"])
+}
+
+// xmlAttr writes a text of its own, but only as an attribute.
+type xmlAttr int
+
+func (xmlAttr) MarshalXMLAttr(name xml.Name) (xml.Attr, error) {
+	return xml.Attr{Name: name, Value: "own"}, nil
+}
+
+type xmlAttrs struct {
+	Attribute xmlAttr `xml:"attribute,attr" openapi:"example:1"`
+	Element   xmlAttr `xml:"element"`
+}
+
+func Test_OpenAPI_XMLAttributeMarshaler(t *testing.T) {
+	t.Parallel()
+	spec := rfSpec(t, func(app *fiber.App) {
+		Doc(app.Post("/x", listUsers)).Accepts(xmlAttrs{}, fiber.MIMEApplicationXML)
+	})
+	_, schema := formEntry(t, spec, "/x", fiber.MIMEApplicationXML)
+	attribute := map[string]any{"xml": map[string]any{"attribute": true}}
+	require.Equal(t, map[string]any{"attribute": attribute, "element": integerSchema}, schema["properties"])
+	body, err := xml.Marshal(xmlAttrs{})
+	require.NoError(t, err)
+	require.Equal(t, `<xmlAttrs attribute="own"><element>0</element></xmlAttrs>`, string(body))
+}
+
+// cborUnread has types CBOR writes in another way than JSON, but only in fields that are no part of a request body.
+type cborUnread struct {
+	Since  time.Time `query:"since"`
+	Hidden time.Time `json:"-"`
+	at     time.Time
+	Name   string `json:"name"`
+}
+
+func Test_OpenAPI_CBORSharesTheJSONComponent(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	Doc(app.Post("/x", listUsers)).Accepts(cborUnread{at: time.Time{}}, fiber.MIMEApplicationJSON, fiber.MIMEApplicationCBOR)
+	spec := modelSpec(t, app)
+	require.Equal(t, []string{"cborUnread_request"}, rfKeys(componentsOf(t, spec)))
 }
 
 // providedNames describes itself by a model with cbor tags.

@@ -730,7 +730,7 @@ func cborFieldName(field *reflect.StructField) viewName {
 		if key, err := strconv.Atoi(name); err == nil {
 			name = strconv.Itoa(key)
 		}
-		name += ",keyasint" // no text key has a comma
+		name += cborKeyAsInt // no text key has a comma
 	}
 	return viewName{name: name, tagged: tag != ""}
 }
@@ -1187,7 +1187,7 @@ func untaggedName(field *reflect.StructField, tag string) string {
 		}
 	}
 	if t := derefType(field.Type); t.Kind() == reflect.Struct {
-		if xmlName, ok := t.FieldByName("XMLName"); ok && len(xmlName.Index) == 1 {
+		if xmlName, ok := t.FieldByName(xmlRootField); ok && len(xmlName.Index) == 1 {
 			if name, _, _ := strings.Cut(xmlName.Tag.Get(tagXML), ","); name != "" {
 				return name
 			}

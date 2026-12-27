@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"fmt"
 	"net/textproto"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -480,6 +481,47 @@ func Test_Detach(t *testing.T) {
 		Detach(&req.Header)
 		require.False(t, req.Header.EnableSpecialHeader())
 	})
+}
+
+func Test_DetachResponse(t *testing.T) {
+	t.Parallel()
+	// String appends fasthttp's cached server date, which can tick between the two calls.
+	serverDate := regexp.MustCompile("\r\nDate: [^\r]*")
+	for _, canonical := range []bool{true, false} {
+		t.Run(fmt.Sprintf("canonical=%v", canonical), func(t *testing.T) {
+			t.Parallel()
+			var h fasthttp.ResponseHeader
+			if !canonical {
+				h.DisableNormalizing()
+			}
+			h.SetStatusCode(fasthttp.StatusTeapot)
+			h.SetContentType("text/plain")
+			h.SetServer("srv")
+			h.SetContentLength(5)
+			h.Set("X-Id", "3f0c2a9e")
+			h.Add("X-Id", "7b1d4c55")
+			h.Set("Set-Cookie", "a=1")
+			names := []string{"X-Id", "Content-Type", "Server"}
+			var aliased [][]byte
+			for _, name := range names {
+				aliased = append(aliased, h.PeekAll(name)...)
+			}
+			held, want := lineValues(aliased), serverDate.ReplaceAllString(h.String(), "")
+
+			DetachResponse(&h)
+
+			require.Equal(t, want, serverDate.ReplaceAllString(h.String(), ""))
+			for _, name := range names {
+				Del(&h, name, canonical)
+			}
+			for i := range aliased {
+				h.Add("X-Added-"+strconv.Itoa(i), "#")
+			}
+			h.SetContentType("text/html")
+			h.SetServer("px")
+			require.Equal(t, held, lineValues(aliased))
+		})
+	}
 }
 
 // Test_KeepReceivedOrder pins that repeated lines stay in received order. fasthttp before 1.82 moved the last
