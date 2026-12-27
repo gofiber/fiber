@@ -324,10 +324,11 @@ func (b *specBuilder) infersParameter(r *fiber.Route, in ParamLocation, name str
 	return b.cfg.InferParameter == nil || b.cfg.InferParameter(r, in, name)
 }
 
-// readPathSchema returns the schema of a path parameter that a handler parses, or nil. raw is its name in the pattern.
-func (b *specBuilder) readPathSchema(facts *routeFacts, name, raw string) map[string]any {
+// readPathSchema returns the schema of a path parameter that a handler parses, or nil. name is its name in the pattern
+// of the route, which another parameter can have in the document.
+func (b *specBuilder) readPathSchema(facts *routeFacts, name string) map[string]any {
 	for _, read := range facts.reads {
-		if read.source == fiber.BindSourceURI && (utils.EqualFold(read.name, name) || utils.EqualFold(read.name, raw)) {
+		if read.source == fiber.BindSourceURI && utils.EqualFold(read.name, name) {
 			return b.reg.resolve(readSchema(read.typ))
 		}
 	}

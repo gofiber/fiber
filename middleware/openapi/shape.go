@@ -21,7 +21,7 @@ const (
 	maxShapeKeys     = 64  // keys of an object; with more, it is a plain object
 	maxShapeElements = 32  // elements of a list that are looked at
 	maxShapeDepth    = 8   // levels of untyped data; anything deeper is any value
-	maxShapeParts    = 512 // positions and forms of a response; with more, only the outermost form is kept
+	maxShapeParts    = 512 // positions and forms of a response; with more, only its outermost forms are kept
 	maxFieldName     = 64  // length of a key that names a field
 	maxFieldDigits   = 4   // digits in a key that names a field
 )
@@ -33,7 +33,7 @@ type valueShape struct {
 	forms   []shapeForm // in the order they were first seen
 	null    bool        // a nil was seen
 	unknown bool        // the position held more than a shape keeps, so it can hold any value
-	closed  bool        // the response reached maxShapeParts and learns nothing more
+	closed  bool        // the response reached maxShapeParts and only learns more outermost forms
 }
 
 type formKind uint8
@@ -64,7 +64,7 @@ type shapeKey struct {
 
 type shapeField struct {
 	shape *valueShape
-	index int
+	path  []int // its index path, because it can be a field of an embedded struct
 }
 
 // observer adds encoded values to shapes.
@@ -80,9 +80,6 @@ type observer struct {
 // observe returns shape itself, and allocates nothing for the types and maps that handlers usually send. It only reads
 // the fields that the encoder has read, because another goroutine may be writing the others.
 func (o observer) observe(shape *valueShape, value any) *valueShape {
-	if shape != nil && shape.closed {
-		return shape
-	}
 	next := o.at(shape, reflect.ValueOf(value), 0)
 	if next != shape && next.size() > maxShapeParts {
 		return next.outline()
@@ -121,10 +118,13 @@ func (o observer) at(shape *valueShape, v reflect.Value, depth int) *valueShape 
 		return shape.withType(t) // encoding/xml cannot write a map, so the type says everything
 	case depth >= maxShapeDepth:
 		return shape.withUnknown()
-	case t.Kind() == reflect.Struct:
-		return o.atStruct(shape, v, depth)
 	case t.Kind() == reflect.Map && v.IsNil():
 		return shape.withNull()
+	case shape != nil && shape.closed:
+		form := outlineOf(t)
+		return shape.joinForm(&form)
+	case t.Kind() == reflect.Struct:
+		return o.atStruct(shape, v, depth)
 	case t.Kind() == reflect.Map && t.Elem().Kind() == reflect.Interface:
 		return o.atMap(shape, v, depth)
 	case t.Kind() == reflect.Map:
@@ -142,10 +142,14 @@ func (o observer) atStruct(shape *valueShape, v reflect.Value, depth int) *value
 			return shape.withType(t)
 		}
 	}
-	changed := at < 0 // the fields are this call's own
+	changed := false
 	for i := range form.fields {
 		field := form.fields[i]
-		seen := o.at(field.shape, v.Field(field.index), depth+1)
+		value, ok := fieldAt(v, field.path)
+		if !ok {
+			continue
+		}
+		seen := o.at(field.shape, value, depth+1)
 		if seen == field.shape {
 			continue
 		}
@@ -154,7 +158,7 @@ func (o observer) atStruct(shape *valueShape, v reflect.Value, depth int) *value
 		}
 		form.fields[i].shape = seen
 	}
-	if !changed {
+	if at >= 0 && !changed {
 		return shape
 	}
 	return shape.with(at, &form)
@@ -170,12 +174,14 @@ func (o observer) atList(shape *valueShape, v reflect.Value, depth int) *valueSh
 }
 
 // atDictionary reads a map whose entries have one Go type and are stored under keys that tell them apart, such as
-// accounts by name. The keys are data and are not kept.
+// accounts by name. The keys are data and are not kept. It looks at every entry, because a map is ranged over in a
+// random order, and a part of it would show something else each time.
 func (o observer) atDictionary(shape *valueShape, v reflect.Value, depth int) *valueShape {
 	at, form := shape.formOf(formDictionary, definedType(v.Type()))
-	elem, read := form.elem, 0
-	for entry := v.MapRange(); read < maxShapeElements && entry.Next(); read++ {
-		elem = o.at(elem, entry.Value(), depth+1)
+	elem, value := form.elem, reflect.New(v.Type().Elem()).Elem()
+	for entry := v.MapRange(); entry.Next(); {
+		value.SetIterValue(entry) // without a copy of its own for each entry
+		elem = o.at(elem, value, depth+1)
 	}
 	return shape.withElem(at, &form, elem)
 }
@@ -349,11 +355,11 @@ func (s *valueShape) withKeys(at int, form *shapeForm, keys map[string]shapeKey)
 // combine adds other to s, in the way that observe adds a value. The shapes of single values combine into the shape of
 // all of them. If other adds nothing, combine returns s itself. It changes neither shape.
 func (s *valueShape) combine(other *valueShape) *valueShape {
-	if s != nil && s.closed {
-		return s
+	if s != nil && other != nil && s != other && (s.closed || other.closed) {
+		return s.outline().join(other.outline())
 	}
 	next := s.join(other)
-	if next != s && next != other && (other.closed || next.size() > maxShapeParts) {
+	if next != s && next != other && next.size() > maxShapeParts {
 		return next.outline()
 	}
 	return next
@@ -474,7 +480,10 @@ func (s *valueShape) withNull() *valueShape {
 	return next
 }
 
-func (*valueShape) withUnknown() *valueShape { return &valueShape{unknown: true} }
+func (*valueShape) withUnknown() *valueShape { return anyValue }
+
+// anyValue is the shape of a position that can hold any value.
+var anyValue = &valueShape{unknown: true}
 
 // clone returns a copy whose forms can be replaced. The copy of nil is empty.
 func (s *valueShape) clone() *valueShape {
@@ -505,22 +514,45 @@ func (s *valueShape) size() int {
 	return size
 }
 
-// outline returns the shape without the contents of its forms. It is closed, so later values add nothing to it.
+// outline returns the shape without the contents of its forms. It is closed, so later values only add forms to it.
 func (s *valueShape) outline() *valueShape {
+	if s.closed {
+		return s
+	}
 	next := s.clone()
 	next.closed = true
 	for i := range next.forms {
-		switch form := &next.forms[i]; form.kind {
-		case formStruct:
-			*form = shapeForm{kind: formType, typ: form.typ}
-		case formList, formDictionary:
-			form.elem = form.elem.withUnknown()
-		case formObject:
-			*form = shapeForm{kind: formPlainObject, typ: form.typ}
-		default:
-		}
+		next.forms[i] = next.forms[i].outline()
 	}
 	return next
+}
+
+func (f *shapeForm) outline() shapeForm {
+	switch f.kind {
+	case formStruct:
+		return shapeForm{kind: formType, typ: f.typ}
+	case formObject:
+		return shapeForm{kind: formPlainObject, typ: f.typ}
+	case formList, formDictionary:
+		return shapeForm{kind: f.kind, typ: f.typ, elem: f.elem.withUnknown()}
+	default:
+		return *f
+	}
+}
+
+// outlineOf returns the outline of the form that a value of the untyped type t has.
+func outlineOf(t reflect.Type) shapeForm {
+	form := shapeForm{kind: formList, typ: definedType(t)}
+	switch {
+	case t.Kind() == reflect.Struct:
+		form = shapeForm{kind: formStruct, typ: t}
+	case t.Kind() == reflect.Map && t.Elem().Kind() == reflect.Interface:
+		form.kind = formObject
+	case t.Kind() == reflect.Map:
+		form.kind = formDictionary
+	default:
+	}
+	return form.outline()
 }
 
 // untypedTypes caches the result of untyped for each type. It holds types of the program, and nothing that depends on a
@@ -588,28 +620,42 @@ func encodedField(field *reflect.StructField) bool {
 	return field.Name != "_" && (field.IsExported() || (field.Anonymous && derefType(field.Type).Kind() == reflect.Struct))
 }
 
-// untypedFields lists the fields of struct t that hold untyped data. It leaves out the fields that the document hides
-// and those that the encoder of the format of tag does not read. If the format is not known, it leaves out every field
-// that at least one encoder does not read.
+// untypedFieldsOf caches the result of untypedFields for each type and format, as untypedTypes does for untyped.
+var untypedFieldsOf sync.Map
+
+type structFormat struct {
+	typ reflect.Type
+	tag string
+}
+
+// untypedFields lists the fields of struct t that hold untyped data, including those of embedded structs. It leaves out
+// the fields that the document hides and those that the encoder of the format of tag does not read, for example because
+// another field takes their name. If the format is not known, it leaves out every field that at least one encoder does
+// not read.
 func untypedFields(t reflect.Type, tag string) []shapeField {
+	key := structFormat{typ: t, tag: tag}
+	if known, ok := untypedFieldsOf.Load(key); ok {
+		if fields, isFields := known.([]shapeField); isFields {
+			return fields
+		}
+	}
 	formats := untypedFormats[:]
 	if tag != "" {
 		formats = []string{tag}
 	}
 	var fields []shapeField
-	for i := range t.NumField() {
-		field := t.Field(i)
-		if !encodedField(&field) || hiddenField(&field) || !untyped(field.Type) {
-			continue
+	for _, written := range writtenFields(t, formats[0]) {
+		if untyped(t.FieldByIndex(written.path).Type) && !pathHas(t, written.path, hiddenField) {
+			fields = append(fields, shapeField{path: written.path})
 		}
-		if slices.ContainsFunc(formats, func(format string) bool {
-			// github.com/shamaton/msgpack skips an unexported embedded struct with all its fields.
-			return parseJSONTag(&field, format).skip || (format == tagMsgPack && !field.IsExported())
-		}) {
-			continue
-		}
-		fields = append(fields, shapeField{index: i})
 	}
+	for _, format := range formats[1:] {
+		others := writtenFields(t, format)
+		fields = slices.DeleteFunc(fields, func(field shapeField) bool {
+			return !slices.ContainsFunc(others, func(other writtenField) bool { return slices.Equal(other.path, field.path) })
+		})
+	}
+	untypedFieldsOf.Store(key, fields)
 	return fields
 }
 
@@ -747,7 +793,22 @@ func (reg *schemaRegistry) narrowed(schema map[string]any, form *shapeForm) map[
 		return schema // its items have no names
 	}
 	held := make(map[string]heldField)
-	reg.addHeld(held, propertyNames(form.typ, reg.tagKey()), form, nil)
+	for _, written := range writtenFields(form.typ, reg.tagKey()) {
+		i := slices.IndexFunc(form.fields, func(field shapeField) bool { return slices.Equal(field.path, written.path) })
+		if i < 0 {
+			continue
+		}
+		field, shape := form.typ.FieldByIndex(written.path), form.fields[i].shape
+		if hasCustomSchema(derefType(field.Type), reg) {
+			continue // the component has the schema that the type provides itself
+		}
+		if field.Type.Kind() == reflect.Pointer || applyOpenAPITag(&field, map[string]any{}, reg) {
+			shape = shape.withNull() // the type or the tag allows null, even if none was seen yet
+		}
+		if own := reg.shapeSchema(shape); len(own) > 0 {
+			held[written.name] = heldField{schema: own, tagged: field.Tag.Get("openapi") != "" || field.Tag.Get("validate") != ""}
+		}
+	}
 	if len(held) == 0 {
 		return schema
 	}
@@ -766,44 +827,21 @@ func (reg *schemaRegistry) narrowed(schema map[string]any, form *shapeForm) map[
 	return schema
 }
 
-// addHeld adds the schema of each untyped field of form under its property name, including the fields of embedded
-// structs. names has the properties of the outermost struct by the index paths of their fields, and path is the index
-// path of form in that struct.
-func (reg *schemaRegistry) addHeld(held map[string]heldField, names map[string]string, form *shapeForm, path []int) {
-	for i := range form.fields {
-		at := append(slices.Clip(path), form.fields[i].index)
-		field, shape := form.typ.Field(form.fields[i].index), form.fields[i].shape
-		if name, ok := names[fieldPathKey(at)]; ok {
-			if hasCustomSchema(derefType(field.Type), reg) {
-				continue // the component has the schema that the type provides itself
-			}
-			if field.Type.Kind() == reflect.Pointer || applyOpenAPITag(&field, map[string]any{}, reg) {
-				shape = shape.withNull() // the type or the tag allows null, even if none was seen yet
-			}
-			if schema := reg.shapeSchema(shape); len(schema) > 0 {
-				held[name] = heldField{schema: schema, tagged: field.Tag.Get("openapi") != "" || field.Tag.Get("validate") != ""}
-			}
-			continue
-		}
-		if shape == nil || !flattens(&field, reg.tagKey()) {
-			continue
-		}
-		for k := range shape.forms {
-			if shape.forms[k].kind == formStruct {
-				reg.addHeld(held, names, &shape.forms[k], at)
-			}
-		}
-	}
-}
-
 // flattens reports whether an encoder writes the fields of an embedded struct as fields of the struct around it.
 // github.com/shamaton/msgpack skips an unexported embedded struct with all its fields.
 func flattens(field *reflect.StructField, tag string) bool {
 	return promotesFields(field, tag) && (tag != tagMsgPack || field.IsExported())
 }
 
-// propertyNames maps the index path of each field of struct t that an encoder writes, by fieldPathKey, to its name.
-func propertyNames(t reflect.Type, tag string) map[string]string {
+// writtenField is a field that an encoder writes, with the name it has there.
+type writtenField struct {
+	name string
+	path []int // its index path, because it can be a field of an embedded struct
+}
+
+// writtenFields returns the fields of struct t that the encoder of the format of tag writes. A field of an embedded
+// struct is one of them, unless another field takes its name.
+func writtenFields(t reflect.Type, tag string) []writtenField {
 	encoder := viewDecoder{tag: tag, name: func(field *reflect.StructField) viewName {
 		info := parseJSONTag(field, tag)
 		if info.skip {
@@ -816,10 +854,10 @@ func propertyNames(t reflect.Type, tag string) map[string]string {
 	if view == nil {
 		return nil
 	}
-	names := make(map[string]string, len(view.paths))
-	for _, path := range view.paths {
+	fields := make([]writtenField, len(view.paths))
+	for i, path := range view.paths {
 		field := t.FieldByIndex(path)
-		names[fieldPathKey(path)] = encoder.name(&field).name
+		fields[i] = writtenField{name: encoder.name(&field).name, path: path}
 	}
-	return names
+	return fields
 }

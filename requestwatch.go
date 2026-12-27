@@ -28,9 +28,12 @@ func init() {
 			}
 		}
 		return nil
-	}, func(a any, body []byte) {
-		if c, ok := a.(Ctx); ok && watching.Load() {
-			watchRecoded(c, body)
+	}, func(a any) bool {
+		c, ok := a.(Ctx)
+		return ok && watching.Load() && holdsWatchedValue(c)
+	}, func(a any) {
+		if c, ok := a.(Ctx); ok {
+			watchRecoded(c)
 		}
 	})
 }
@@ -190,15 +193,26 @@ func watchEncode(c Ctx, value any) {
 	}
 }
 
-// watchRecoded keeps the note of the value that body is, now that the response has the same content in another coding.
-func watchRecoded(c Ctx, body []byte) {
+// holdsWatchedValue reports whether the body of the response still is the value that was encoded last.
+func holdsWatchedValue(c Ctx) bool {
+	core := lockWatched(c)
+	if core == nil {
+		return false
+	}
+	defer core.watched.mu.Unlock()
+	resp := &core.fasthttp.Response
+	return !resp.IsBodyStream() && core.watched.note.HasBody(resp.Body())
+}
+
+// watchRecoded notes that the body of the response is the same value in another content coding now.
+func watchRecoded(c Ctx) {
 	core := lockWatched(c)
 	if core == nil {
 		return
 	}
 	defer core.watched.mu.Unlock()
-	if resp := &core.fasthttp.Response; core.watched.note.HasBody(body) && !resp.IsBodyStream() {
-		core.watched.note.Body = resp.Body()
+	if resp := &core.fasthttp.Response; !resp.IsBodyStream() {
+		core.watched.note.SetBody(resp.Body())
 	}
 }
 
@@ -218,7 +232,7 @@ func watchResponse(c Ctx) {
 	default:
 		core.watched.watcher.Respond(core, &core.watched.note)
 	}
-	core.watched.note = requestwatch.Note{} // a context in the pool must not hold on to a body
+	core.watched.note = requestwatch.Note{} // a context in the pool must not hold on to what was sent
 }
 
 // pauseWatch is called before an ErrorHandler or a hook runs, which is not one of the handlers of c.route. Pass the

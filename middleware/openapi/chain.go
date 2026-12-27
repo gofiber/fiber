@@ -205,6 +205,7 @@ func siteOf(handler fiber.Handler) codeSite {
 type coveringMiddleware struct {
 	prefix  string
 	domain  string
+	params  []string      // the path parameters of the Use route
 	learned []bindDoc     // the binds learned for the Use route
 	reads   []learnedRead // the reads learned for the Use route
 	links   []chainLink
@@ -215,8 +216,7 @@ func (cover *coveringMiddleware) covers(route *fiber.Route, host string, equal s
 	return hostCovers(cover.domain, host) && coversRoute(cover.prefix, route.Path, equal)
 }
 
-// coveringBinds returns the binds learned for the Use routes that cover the route, in registration order. A bind of
-// path parameters is left out if the two patterns have a shared parameter in different positions.
+// coveringBinds returns the binds learned for the Use routes that cover the route, in registration order.
 func coveringBinds(covering []coveringMiddleware, route *fiber.Route, equal segmentEqual) []bindDoc {
 	host, _ := effectiveHost(route.Domains())
 	var learned []bindDoc
@@ -225,13 +225,15 @@ func coveringBinds(covering []coveringMiddleware, route *fiber.Route, equal segm
 		if len(cover.learned) == 0 || !cover.covers(route, host, equal) {
 			continue
 		}
-		moved := slices.ContainsFunc(route.Params, func(name string) bool {
-			return paramSegment(cover.prefix, name) >= 0 && !sameParam(cover.prefix, route.Path, name)
-		})
-		for _, bind := range cover.learned {
-			if bind.source != fiber.BindSourceURI || !moved {
-				learned = append(learned, bind)
+		var elsewhere []string
+		for _, name := range cover.params {
+			if paramSegment(cover.prefix, name) >= 0 && !sameParam(cover.prefix, route.Path, name) {
+				elsewhere = append(elsewhere, name)
 			}
+		}
+		for _, bind := range cover.learned {
+			bind.elsewhere = strings.Join(elsewhere, "/")
+			learned = append(learned, bind)
 		}
 	}
 	return learned

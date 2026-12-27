@@ -334,8 +334,11 @@ func Test_learnedStore_KnownBindAllocatesNothing(t *testing.T) {
 		require.Zero(t, apptest.FewestAllocs(3, 100, func() { store.Bind(c, 1, data) }), "a known bind is a lookup")
 		require.Equal(t, uint64(1), store.revision.Load())
 		store.Bind(c, 0, data)
-		require.Equal(t, uint64(2), store.revision.Load(), "an earlier handler makes it too")
-		want := map[learnedKey]learnedDocs{learnedKeyOf(c.Route()): {binds: []bindDoc{{model: tagFilter{}, source: fiber.BindSourceQuery}}}}
+		require.Equal(t, uint64(2), store.revision.Load(), "another handler makes it too")
+		bind := bindDoc{model: tagFilter{}, source: fiber.BindSourceQuery}
+		second := bind
+		second.handler = 1
+		want := map[learnedKey]learnedDocs{learnedKeyOf(c.Route()): {binds: []bindDoc{bind, second}}}
 		require.Equal(t, want, store.snapshot(), "the model is a zero value of the struct")
 	})
 }

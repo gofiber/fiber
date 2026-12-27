@@ -49,7 +49,7 @@ func (s *learnedStore) Encode(c fiber.Ctx, value any, note *requestwatch.Note) {
 	}
 	mediaType := baseMediaType(utils.UnsafeString(resp.Header.ContentType()))
 	values := observer{inferKey: s.inferKey, route: entry.route, tag: formatTag(mediaType)}
-	note.Body = resp.Body()
+	note.SetBody(resp.Body())
 	responses := loaded(&entry.responses)
 	if i := findResponse(responses, resp.StatusCode(), mediaType); i >= 0 && responses[i].shape != nil && !entry.restates.Load() {
 		if known := &responses[i]; values.observe(known.shape, value) == known.shape {

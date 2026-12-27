@@ -34,7 +34,8 @@ func (w *watchLog) Read(c Ctx, read requestwatch.Read) {
 
 func (w *watchLog) Encode(c Ctx, value any, note *requestwatch.Note) {
 	w.addf(c, "encode %v after %v", value, note.Value)
-	note.Value, note.Body = value, c.Response().Body()
+	note.Value = value
+	note.SetBody(c.Response().Body())
 }
 
 func (w *watchLog) Respond(c Ctx, note *requestwatch.Note) {
@@ -153,7 +154,7 @@ func Test_RequestWatch(t *testing.T) {
 					apptest.Body(t, resp)
 				}
 				require.Equal(t, want, log.lines)
-				require.Zero(t, core.watched.note, "a context in the pool must not hold on to a body")
+				require.Zero(t, core.watched.note, "a context in the pool must not hold on to what was sent")
 			})
 		}
 	}

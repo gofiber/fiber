@@ -48,8 +48,10 @@ import (
 // a route has shown before, unless the response changes after a value was encoded for it. The document is rebuilt on its
 // next request, and App.RoutesRevision does not change.
 //
-// The order of the requests makes no difference, with one exception: if a handler sets the status or the media type
-// after it encoded the value, the first response with them can be documented without its schema. The next one adds it.
+// The order of the requests makes no difference, with two exceptions. A route that reaches a limit, such as 64 names it
+// reads or 8 media types per status, keeps the first ones, so that no client can push them out. And if a handler sets the
+// status or the media type after it encoded the value, the first response with them can be documented without its schema.
+// The next one adds it.
 //
 // Do not bind or read in a goroutine while the handler that started it calls c.Next(). That is a data race, and what the
 // goroutine binds or reads can end up on another route or be missed.
@@ -170,7 +172,7 @@ type learnedRoute struct {
 // compareBinds orders the binds of a route by the handler that makes them, so that the last of its handlers wins if two
 // bind the same parameter. What one handler binds has an order that does not depend on the requests either. JSON is the
 // first of its bodies, because only the first one is documented.
-func compareBinds(a, b bindDoc) int {
+func compareBinds(a, b bindDoc) int { //nolint:gocritic // hugeParam: slices.SortFunc passes the binds by value
 	format := func(bind *bindDoc) string {
 		if bind.mediaType == fiber.MIMEApplicationJSON {
 			return ""
@@ -232,34 +234,28 @@ func (s *learnedStore) Bind(c fiber.Ctx, handler int, data fiber.BindData) {
 		return
 	}
 	bind := bindDoc{source: data.Source, mediaType: data.MediaType, handler: handler, autoHandling: data.AutoHandling}
-	if _, changed := withBind(loaded(&entry.binds), t, &bind); !changed {
+	if hasBind(loaded(&entry.binds), t, &bind) {
 		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	binds := loaded(&entry.binds) // another request may have stored the same in the meantime
-	at, changed := withBind(binds, t, &bind)
-	if !changed {
-		return
+	binds := loaded(&entry.binds)
+	if hasBind(binds, t, &bind) {
+		return // another request has stored it in the meantime
 	}
-	next := slices.Clone(binds) // a document may be reading the current array
-	if at >= 0 {
-		next[at].handler = handler
-	} else {
-		bind.model = reflect.Zero(t).Interface()
-		next = append(next, bind)
-	}
+	bind.model = reflect.Zero(t).Interface()
+	next := append(slices.Clone(binds), bind) // a document may be reading the current array
 	entry.binds.Store(&next)
 	s.changed(entry)
 }
 
-// withBind returns the index of a bind of a struct t in the binds of a route, or -1, and whether it adds anything. A
-// known bind does if an earlier handler makes it as well.
-func withBind(binds []bindDoc, t reflect.Type, bind *bindDoc) (at int, changed bool) { //nolint:nonamedreturns // two results read better named
-	at = slices.IndexFunc(binds, func(known bindDoc) bool {
-		return reflect.TypeOf(known.model) == t && known.source == bind.source && known.mediaType == bind.mediaType && known.autoHandling == bind.autoHandling
+// hasBind reports whether the binds of a route include this one of a struct t. Two handlers that make the same bind have
+// one each, because their order decides which bind of a parameter wins.
+func hasBind(binds []bindDoc, t reflect.Type, bind *bindDoc) bool {
+	return slices.ContainsFunc(binds, func(known bindDoc) bool {
+		return known.handler == bind.handler && reflect.TypeOf(known.model) == t && known.source == bind.source &&
+			known.mediaType == bind.mediaType && known.autoHandling == bind.autoHandling
 	})
-	return at, at < 0 || bind.handler < binds[at].handler
 }
 
 // route returns the entry of a route, made at its first sighting.

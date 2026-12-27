@@ -7,6 +7,7 @@
 package requestwatch
 
 import (
+	"hash/maphash"
 	"reflect"
 	"sync"
 )
@@ -36,14 +37,18 @@ type Read struct {
 type Note struct {
 	// Value is what the watcher found out about the value that was encoded last.
 	Value any
-	// Body is the body that the value was encoded as. Only HasBody uses it, because the memory can have another purpose
-	// once the response has another body.
-	Body []byte
+	size  int
+	sum   uint64
 }
 
-// HasBody reports whether body still is what the value was encoded as.
+var seed = maphash.MakeSeed()
+
+// SetBody notes that the value was encoded as body. It keeps a checksum, because a handler can write to the body.
+func (n *Note) SetBody(body []byte) { n.size, n.sum = len(body), maphash.Bytes(seed, body) }
+
+// HasBody reports whether body is what the value was encoded as.
 func (n *Note) HasBody(body []byte) bool {
-	return len(body) > 0 && len(body) == len(n.Body) && &body[0] == &n.Body[0]
+	return len(body) > 0 && len(body) == n.size && maphash.Bytes(seed, body) == n.sum
 }
 
 // Watcher is told what the handlers of an app do. Its methods run on the goroutine of the handler, for every request. C
@@ -64,16 +69,17 @@ type Watcher[C, B any] interface {
 }
 
 var (
-	attach  = func(_, _ any) {}
-	of      = func(any) any { return nil }
-	recoded = func(any, []byte) {}
-	install sync.Once
+	attach     = func(_, _ any) {}
+	of         = func(any) any { return nil }
+	holdsValue = func(any) bool { return false }
+	recoded    = func(any) {}
+	install    sync.Once
 )
 
-// Install sets what Attach, Of and Recoded do. The first call wins. Package fiber calls this from its init, and nothing
-// else should.
-func Install(attachTo func(app, watcher any), watcherOf func(app any) any, bodyRecoded func(c any, body []byte)) {
-	install.Do(func() { attach, of, recoded = attachTo, watcherOf, bodyRecoded })
+// Install sets what Attach, Of, HoldsValue and Recoded do. The first call wins. Package fiber calls this from its init,
+// and nothing else should.
+func Install(attachTo func(app, watcher any), watcherOf func(app any) any, bodyHoldsValue func(c any) bool, bodyRecoded func(c any)) {
+	install.Do(func() { attach, of, holdsValue, recoded = attachTo, watcherOf, bodyHoldsValue, bodyRecoded })
 }
 
 // Attach gives app, which must be a *fiber.App, its watcher. An app keeps the first one it gets.
@@ -82,6 +88,9 @@ func Attach[C, B any](app any, watcher Watcher[C, B]) { attach(app, watcher) }
 // Of returns the watcher of app, which must be a *fiber.App, or nil.
 func Of(app any) any { return of(app) }
 
-// Recoded tells that a middleware has given the response of c, a fiber.Ctx, the same content in another coding, as
-// compress does. body is what the response had before, or nil if that was a stream. It is not read.
-func Recoded(c any, body []byte) { recoded(c, body) }
+// HoldsValue reports whether the body of c, a fiber.Ctx, still is the value that was encoded for it. A middleware that
+// gives the body another content coding, as compress does, asks this first. If so, it calls Recoded afterwards.
+func HoldsValue(c any) bool { return holdsValue(c) }
+
+// Recoded tells that the body of c is the same value in another content coding now.
+func Recoded(c any) { recoded(c) }

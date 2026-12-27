@@ -153,12 +153,11 @@ func New(config ...Config) fiber.Handler {
 			return nil
 		}
 
-		var body []byte
-		if resp := c.Response(); !resp.IsBodyStream() { // Body would read the stream
-			body = resp.Body()
-		}
+		holdsValue := requestwatch.HoldsValue(c)
 		compressWith(c, compressor, encoding)
-		requestwatch.Recoded(c, body)
+		if holdsValue {
+			requestwatch.Recoded(c)
+		}
 
 		if c.GetRespHeader(fiber.HeaderContentEncoding) != "" {
 			weakenTag(c)

@@ -538,7 +538,9 @@ func (b *specBuilder) addRoutes(routes []fiber.Route) {
 				links = handlerMiddleware(r.InnerHandlers(), b.policy.custom)
 			}
 			if learned := learnedFor(b.policy.learned, r); len(links) > 0 || len(learned.binds) > 0 || len(learned.reads) > 0 {
-				covering = append(covering, coveringMiddleware{prefix: r.Path, domain: host, links: links, learned: learned.binds, reads: learned.reads})
+				covering = append(covering, coveringMiddleware{
+					prefix: r.Path, domain: host, params: r.Params, links: links, learned: learned.binds, reads: learned.reads,
+				})
 			}
 			continue
 		}
@@ -690,7 +692,7 @@ func (b *specBuilder) buildOperation(r *fiber.Route, facts *routeFacts, variant 
 			Schema:   pathParamSchema(variant.ParamConstraints[p]),
 		}
 		if variant.ParamConstraints[p] == "" && !documents(shared, ParamInPath, p, false) {
-			if schema := b.readPathSchema(facts, p, rawParamName(variant, p)); schema != nil {
+			if schema := b.readPathSchema(facts, rawParamName(variant, p)); schema != nil {
 				param.Schema = schema
 			}
 		}

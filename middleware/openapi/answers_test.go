@@ -465,6 +465,11 @@ func Test_OpenAPI_LearnChangedAnswers(t *testing.T) {
 			c.Response().SetBodyString(strings.ToUpper(string(c.Response().Body())))
 			return err
 		}},
+		{name: "written over", want: map[string]any{}, use: func(c fiber.Ctx) error {
+			err := c.Next()
+			copy(c.Response().Body(), strings.ToUpper(string(c.Response().Body())))
+			return err
+		}},
 		{name: "with something behind it", want: map[string]any{}, use: func(c fiber.Ctx) error {
 			err := c.Next()
 			c.Response().AppendBodyString("\n")

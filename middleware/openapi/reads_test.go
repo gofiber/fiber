@@ -243,21 +243,29 @@ func Test_OpenAPI_LearnReadsKeepsABoundedNumber(t *testing.T) {
 }
 
 // Test_OpenAPI_InferParameter pins that InferParameter is asked about the route that is documented, also for what a Use
-// handler reads. So the config of New leaves out the same names if Learn has it as well.
+// handler reads. So it makes no difference whether Learn or New has it. If both have one, a name needs both.
 func Test_OpenAPI_InferParameter(t *testing.T) {
 	t.Parallel()
-	config := Config{InferParameter: func(route *fiber.Route, _ ParamLocation, name string) bool {
+	debug := func(route *fiber.Route, _ ParamLocation, name string) bool {
 		return name != "X-Debug" || route.Path == "/stats"
-	}}
-	for name, learn := range map[string][]Config{"given to Learn": {config}, "given to New only": nil} {
+	}
+	trace := func(_ *fiber.Route, _ ParamLocation, name string) bool { return name != "X-Trace" }
+	both := func(route *fiber.Route, in ParamLocation, name string) bool {
+		return debug(route, in, name) && trace(route, in, name)
+	}
+	for name, configs := range map[string][2]Config{
+		"in Learn":    {{InferParameter: both}},
+		"in New":      {1: {InferParameter: both}},
+		"one in each": {{InferParameter: debug}, {InferParameter: trace}},
+	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			app := fiber.New()
-			Learn(app, learn...)
-			app.Use(func(c fiber.Ctx) error { c.Get("X-Debug"); c.Get("X-Tenant"); return c.Next() })
+			Learn(app, configs[0])
+			app.Use(func(c fiber.Ctx) error { c.Get("X-Debug"); c.Get("X-Tenant"); c.Get("X-Trace"); return c.Next() })
 			app.Get("/x", listUsers)
 			app.Get("/stats", listUsers)
-			app.Use(New(config))
+			app.Use(New(configs[1]))
 			apptest.Expect(t, app, "/nope", fiber.StatusNotFound)
 			apptest.Expect(t, app, "/x", fiber.StatusOK)
 			apptest.Expect(t, app, "/stats", fiber.StatusOK)
@@ -336,6 +344,18 @@ func Test_OpenAPI_LearnReadsOfWhom(t *testing.T) {
 			app.Get("/:scope/y", page)
 			app.Get("/:org/z/:scope", page)
 		}, want: map[string][]string{"/api/x": {"query:page"}, "/{scope}/y": {"path:scope=integer"}, "/{org}/z/{scope}": {"path:org=string", "path:scope=string"}}},
+		{name: "a Use handler, for the parameters that are the ones it binds", register: func(app *fiber.App) {
+			app.Use("/:scope/:id", func(c fiber.Ctx) error {
+				var p struct {
+					Scope int `uri:"scope"`
+					ID    int `uri:"id"`
+				}
+				_, _ = c.Bind().URI(&p), c.Bind().All(&p) //nolint:errcheck // learned, not checked
+				return c.Next()
+			})
+			app.Get("/api/x", page)
+			app.Get("/:scope/:other/:id", page)
+		}, want: map[string][]string{"/api/x": {"query:page"}, "/{scope}/{other}/{id}": {"path:scope=integer", "path:other=string", "path:id=string"}}},
 		{name: "a middleware that recovers", register: func(app *fiber.App) {
 			app.Use(func(c fiber.Ctx) (err error) { //nolint:nonamedreturns // set once a handler panicked
 				defer func() {
@@ -563,6 +583,33 @@ func Test_OpenAPI_LearnReadsTakeTheType(t *testing.T) {
 		apptest.Expect(t, app, path, fiber.StatusOK)
 		want := map[string]map[string]any{"query:page": {"type": typ}}
 		require.Equal(t, want, paramSchemas(t, modelOperation(t, mountedSpec(t, app), path, "get")), path)
+	}
+}
+
+// Test_OpenAPI_LearnRenamedPathParameters pins that a type is documented for the parameter that has the name in the
+// pattern of the route. The document can call another one so, because it has one path for both methods.
+func Test_OpenAPI_LearnRenamedPathParameters(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	Learn(app)
+	app.Get("/read/:a/:b", listUsers)
+	app.Post("/read/:b/:a", learnReading(func(c fiber.Ctx) { fiber.Params[int](c, "b"); fiber.Params[bool](c, "a") }))
+	app.Use("/bound/:a", func(c fiber.Ctx) error {
+		var p struct {
+			A int `uri:"a"`
+		}
+		_ = c.Bind().URI(&p) //nolint:errcheck // learned, not checked
+		return c.Next()
+	})
+	app.Get("/bound/:id/:a", listUsers)
+	app.Post("/bound/:b/:c", listUsers)
+	app.Use(New())
+	for path, want := range map[string]map[string]map[string]any{
+		"/read/{a}/{b}":   {"path:a": {"type": "integer"}, "path:b": {"type": "boolean"}},
+		"/bound/{id}/{a}": {"path:id": {"type": "string"}, "path:a": {"type": "string"}},
+	} {
+		apptest.Expect(t, app, apptest.Req(fiber.MethodPost, strings.NewReplacer("{", "", "}", "").Replace(path)), fiber.StatusOK)
+		require.Equal(t, want, paramSchemas(t, modelOperation(t, mountedSpec(t, app), path, "post")), path)
 	}
 }
 

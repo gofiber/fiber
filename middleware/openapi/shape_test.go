@@ -112,7 +112,7 @@ func sketch(shape *valueShape) string {
 		case formStruct:
 			var fields []string
 			for _, field := range form.fields {
-				fields = append(fields, form.typ.Field(field.index).Name+": "+sketch(field.shape))
+				fields = append(fields, form.typ.FieldByIndex(field.path).Name+": "+sketch(field.shape))
 			}
 			forms = append(forms, form.typ.Name()+"("+strings.Join(fields, ", ")+")")
 		default:
@@ -177,7 +177,7 @@ func Test_observe(t *testing.T) {
 		{name: "an empty untyped list", values: []any{[]any{}, []any(nil)}, want: "[?]"},
 		{name: "a list of maps", values: []any{[]fiber.Map{{"a": 1}, {"b": 1}}}, want: "[{a?: int, b?: int}]"},
 		{name: "a struct's untyped fields", values: []any{shapeEnvelope{Data: shapeUser{}}, &shapeEnvelope{Data: []shapeUser{}}}, want: "shapeEnvelope(Data: shapeUser | []shapeUser, Meta: null)"},
-		{name: "only the fields an encoder writes", values: []any{shapeWrapped{shapePage: shapePage{Items: 1}, Internal: 1, Hidden: 1}}, want: "shapeWrapped(shapePage: shapePage(Items: int))"},
+		{name: "only the fields an encoder writes", values: []any{shapeWrapped{shapePage: shapePage{Items: 1}, Internal: 1, Hidden: 1}}, want: "shapeWrapped(Items: int)"},
 		{name: "a type that contains itself", values: []any{shapeNode{Value: 1, Next: []shapeNode{{Value: "a"}}}}, want: "shapeNode(Value: int, Next: [shapeNode(Value: string, Next: [?])])"},
 		{name: "a type that contains itself, without untyped data", values: []any{shapeTree{Children: []shapeTree{{Name: "a"}}}}, want: "shapeTree"},
 		{name: "a pointer that leads to itself", values: []any{loop}, want: "any"},
@@ -225,6 +225,16 @@ func Test_observe_FieldsOfTheFormat(t *testing.T) {
 		ID    int
 	}
 	require.Equal(t, "cached", sketch(observe(nil, cached{Entry: 1}, tagJSON)), "no field of the format is untyped")
+	type Page struct {
+		Items any `json:"items" cbor:"list"`
+	}
+	type hiding struct {
+		*Page
+		Items string `json:"items"`
+	}
+	require.Equal(t, "hiding", sketch(observe(nil, hiding{Page: &Page{Items: 1}}, tagJSON)), "the outer field takes the name")
+	require.Equal(t, "hiding(Items: int)", sketch(observe(nil, hiding{Page: &Page{Items: 1}}, tagCBOR)), "it has another name there")
+	require.Equal(t, "hiding(Items: ?)", sketch(observe(nil, hiding{}, tagCBOR)), "the embedded struct is missing")
 }
 
 // numberedMap has n keys that look like field names.
@@ -274,6 +284,7 @@ func Test_observe_Bounds(t *testing.T) {
 		{name: "more parts than a response keeps", values: []any{wide}, want: "object"},
 		{name: "more parts in a struct's field", values: []any{shapeEnvelope{Data: wide}}, want: "shapeEnvelope"},
 		{name: "more parts in a list", values: []any{[]any{wide}}, want: "[any]"},
+		{name: "other types after that", values: []any{wide, "a", nil, []any{1}, shapeEnvelope{Data: 1}, map[string][]any{"a": {1}}}, want: "object | string | [any] | shapeEnvelope | {*: any} | null"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -296,6 +307,16 @@ func Test_observe_ReadsTheStartOfAList(t *testing.T) {
 	}
 	list[maxShapeElements] = "last"
 	require.Equal(t, "[int]", sketch(shapeOf(list)))
+}
+
+// Test_observe_ReadsAllOfAMap pins that equal maps have the same shape, although they are ranged over in a random order.
+func Test_observe_ReadsAllOfAMap(t *testing.T) {
+	t.Parallel()
+	dictionary := map[string]shapePage{"one": {Items: "a"}}
+	for i := range 50 * maxShapeElements {
+		dictionary[strconv.Itoa(i)] = shapePage{Items: i}
+	}
+	require.Contains(t, []string{"{*: shapePage(Items: int | string)}", "{*: shapePage(Items: string | int)}"}, sketch(shapeOf(dictionary)))
 }
 
 // Test_observe_DataKeys pins that a map whose keys do not look like field names is a plain object. Such keys are data
@@ -336,7 +357,7 @@ func Test_observe_ClonesKeys(t *testing.T) {
 
 // Test_observe_KnownTypeAllocatesNothing stays sequential: testing.AllocsPerRun panics in a parallel test.
 func Test_observe_KnownTypeAllocatesNothing(t *testing.T) {
-	for _, value := range []any{&shapeUser{}, []shapeUser{{}}, shapeEnvelope{Data: &shapeUser{}}, fiber.Map{"data": &shapeUser{}, "n": 1}, []any{1, "a"}} {
+	for _, value := range []any{&shapeUser{}, []shapeUser{{}}, shapeEnvelope{Data: &shapeUser{}}, fiber.Map{"data": &shapeUser{}, "n": 1}, []any{1, "a"}, []any{wideMap()}} {
 		shape := shapeOf(value)
 		require.Zero(t, apptest.FewestAllocs(3, 100, func() { shape = observe(shape, value, tagJSON) }), "%T", value)
 	}
@@ -532,6 +553,7 @@ func Test_valueShape_combine(t *testing.T) {
 		{name: "untyped fields", left: []any{shapeEnvelope{Data: 1}}, right: []any{shapeEnvelope{Meta: "x"}}, want: "shapeEnvelope(Data: int | null, Meta: string | null)"},
 		{name: "a position of any value", left: []any{1}, right: []any{1, "a", true, 1.5, int8(1), uint(1), int16(1), int32(1), int64(1)}, want: "any"},
 		{name: "a response that reached its bound", left: []any{shapeUser{}}, right: []any{shapeEnvelope{Data: wideMap()}}, want: "shapeUser | shapeEnvelope"},
+		{name: "a response that had reached its bound", left: []any{shapeEnvelope{Data: wideMap()}}, right: []any{shapeEnvelope{Data: 1}, 1}, want: "shapeEnvelope | int"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

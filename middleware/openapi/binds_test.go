@@ -107,6 +107,13 @@ func Test_OpenAPI_LearnedBindsDocumentTheRoute(t *testing.T) {
 			},
 		},
 		{
+			name: "the last bind of a header wins, also if an earlier handler makes it too",
+			register: func(app *fiber.App) {
+				app.Post("/o", headersThenNext[tenantHeader], headersThenNext[orderHeaders], bindHeaders[tenantHeader])
+			},
+			check: optionalTenant,
+		},
+		{
 			name: "a header clashes in any case",
 			register: func(app *fiber.App) {
 				Doc(app.Post("/o", orders)).Parameter("x-tenant", ParamInHeader, false, "", "route says").

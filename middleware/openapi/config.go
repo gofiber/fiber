@@ -433,6 +433,12 @@ func (cfg *Config) forApp(app *fiber.App) *Config {
 	if own.errorsOfApp {
 		own.ProblemDetails, own.ErrorSchema, own.ErrorProduces = true, Problem{}, MIMEApplicationProblemJSON
 	}
+	if store := learnedStoreOf(app); store != nil && store.inferParameter != nil {
+		// What a Use handler reads is stored for all routes behind it, also for those that the config of Learn refuses it for.
+		own.InferParameter = func(route *fiber.Route, in ParamLocation, name string) bool {
+			return store.inferParameter(route, in, name) && (cfg.InferParameter == nil || cfg.InferParameter(route, in, name))
+		}
+	}
 	return &own
 }
 
