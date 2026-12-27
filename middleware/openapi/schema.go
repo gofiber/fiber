@@ -158,6 +158,9 @@ func typeSchema(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRegist
 	}
 
 	if schema := formatSchema(t, reg.tagKey()); schema != nil {
+		if _, isList := schema[schemaKeyItems]; isList {
+			schema[schemaKeyItems] = typeSchema(t.Elem(), visited, reg) // the element may have a schema of its own
+		}
 		return schema
 	}
 
@@ -402,7 +405,7 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 			applyBinderDefault(field, tagKey, fieldSchema)
 		}
 		var skipped []string
-		if ownAttr || hasOwnRules(tagKey) && field.Tag.Get("openapi") != "" && reg.differsFromJSON(field.Type, tagKey, map[reflect.Type]bool{}) {
+		if ownAttr || hasOwnRules(tagKey) && field.Tag.Get("openapi") != "" && reg.differsFromJSON(field.Type, tagKey) {
 			skipped = jsonFormDirectives
 		}
 		nullable := applyOpenAPITag(field, fieldSchema, reg, skipped...)
