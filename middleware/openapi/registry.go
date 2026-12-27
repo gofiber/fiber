@@ -498,12 +498,10 @@ func (reg *schemaRegistry) differsFromJSON(t reflect.Type, tag string) bool {
 			return field.Tag.Get(tag) != "" // an option for the struct
 		}
 		inJSON, info := parseJSONTag(field, tagJSON), parseJSONTag(field, tag)
-		switch embedded := field.Anonymous && derefType(field.Type).Kind() == reflect.Struct; {
-		case !embedded:
+		if embedded := field.Anonymous && derefType(field.Type).Kind() == reflect.Struct; !embedded {
 			inJSON.name, info.name = cmp.Or(inJSON.name, field.Name), cmp.Or(info.name, field.Name)
-		case tag == tagXML:
+		} else if tag == tagXML {
 			info.name = "" // its fields are promoted whatever the tag says, as they are elsewhere without a name
-		default:
 		}
 		return field.IsExported() && (inJSON.skip != info.skip || inJSON.name != info.name)
 	}
