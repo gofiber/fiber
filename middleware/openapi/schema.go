@@ -50,6 +50,7 @@ var (
 	binaryMarshalerType = reflect.TypeFor[encoding.BinaryMarshaler]()
 	cborMarshalerType   = reflect.TypeFor[interface{ MarshalCBOR() ([]byte, error) }]()
 	xmlMarshalerType    = reflect.TypeFor[xml.Marshaler]()
+	xmlAttrType         = reflect.TypeFor[xml.MarshalerAttr]()
 	bigIntType          = reflect.TypeFor[big.Int]()
 	// validatorValuerType is the Valuer interface of go-playground/validator, which compares what the method returns.
 	validatorValuerType = reflect.TypeFor[interface{ ValidatorValue() any }]()
@@ -271,6 +272,8 @@ func xmlSchema(t reflect.Type) map[string]any {
 	switch {
 	case t == timeType:
 		return map[string]any{schemaKeyType: schemaTypeString, schemaKeyFormat: formatDateTime}
+	case t == xmlNameType:
+		return map[string]any{schemaKeyType: schemaTypeObject} // an element without content
 	case implementsMarshaler(t, xmlMarshalerType):
 		return map[string]any{}
 	case t.Implements(textMarshalerType):
@@ -282,6 +285,37 @@ func xmlSchema(t reflect.Type) map[string]any {
 	default:
 		return nil
 	}
+}
+
+// xmlRootName returns the name that the XMLName field of a struct gives its element, which is "" for one without a name,
+// and whether there is such a field. As in encoding/xml, the struct's own comes first, then that of the first embedded
+// struct that has one at any depth.
+func xmlRootName(t reflect.Type, seen map[reflect.Type]bool) (string, bool) {
+	if seen[t] {
+		return "", false
+	}
+	seen[t] = true
+	if field, ok := t.FieldByName(xmlRootField); ok && len(field.Index) == 1 && !field.Anonymous && field.Tag.Get(tagXML) != "-" {
+		if hiddenField(&field) {
+			return "", true
+		}
+		name, _, _ := utils.CutByte(field.Tag.Get(tagXML), ',')
+		return name, true
+	}
+	for i := range t.NumField() {
+		field := t.Field(i)
+		embedded := derefType(field.Type)
+		if !field.Anonymous || embedded.Kind() != reflect.Struct || field.Tag.Get(tagXML) == "-" {
+			continue
+		}
+		if name, ok := xmlRootName(embedded, seen); ok {
+			if hiddenField(&field) {
+				name = ""
+			}
+			return name, true
+		}
+	}
+	return "", false
 }
 
 // msgpackSchema is the schema of a type that github.com/shamaton/msgpack writes by a rule of its own, or nil for one it
@@ -383,7 +417,12 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 	// describe returns the candidate for a field, and false when no schema describes the field. optional marks a field
 	// of an embedded struct that is written only when it is set.
 	describe := func(field *reflect.StructField, tagInfo *jsonTagInfo, optional bool) (fieldCandidate, bool) { //nolint:revive // flag-parameter: optional is a property of the field
-		fieldSchema := typeSchema(field.Type, visited, reg)
+		// Only an attribute is written by a MarshalXMLAttr.
+		ownAttr := tagInfo.attr && implementsMarshaler(derefType(field.Type), xmlAttrType) && !hasCustomSchema(derefType(field.Type), reg)
+		fieldSchema := map[string]any{}
+		if !ownAttr {
+			fieldSchema = typeSchema(field.Type, visited, reg)
+		}
 		if fieldSchema == nil {
 			return fieldCandidate{}, false
 		}
@@ -399,7 +438,7 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 			applyBinderDefault(field, tagKey, fieldSchema)
 		}
 		var skipped []string
-		if hasOwnRules(tagKey) && field.Tag.Get("openapi") != "" && reg.differsFromJSON(field.Type, tagKey) {
+		if ownAttr || hasOwnRules(tagKey) && field.Tag.Get("openapi") != "" && reg.differsFromJSON(field.Type, tagKey) {
 			skipped = jsonFormDirectives
 		}
 		nullable := applyOpenAPITag(field, fieldSchema, reg, skipped...)
@@ -468,6 +507,10 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 				document(tagName(&fields[i], tagKey), &candidate)
 			}
 		}
+	} else if tagKey == tagXML {
+		if name, _ := xmlRootName(t, map[reflect.Type]bool{}); name != "" {
+			objectMeta["xml"] = map[string]any{keyNameField: name}
+		}
 	}
 
 	// Names resolve like encoding/json: the shallowest depth wins.
@@ -490,26 +533,23 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 				if field.Name == "_" {
 					continue
 				}
-				if ref.t == t && field.Type == xmlNameType && reg.tagKey() == tagXML {
-					if name, _, _ := utils.CutByte(field.Tag.Get(tagXML), ','); name != "" && name != "-" && !hidden {
-						objectMeta["xml"] = map[string]any{keyNameField: name}
-					}
-					continue
+				if field.Name == xmlRootField && !field.Anonymous && reg.tagKey() == tagXML {
+					continue // names the element
 				}
 
 				if reg.outsideBody(&field) {
 					continue // a parameter or json:"-" hidden field, not a part of the body
 				}
 
-				tagInfo := parseJSONTag(&field, reg.tagKey())
+				tagInfo, embeddedType := parseJSONTag(&field, reg.tagKey()), derefType(field.Type)
+				embedded := field.Anonymous && embeddedType.Kind() == reflect.Struct
 				if tagInfo.skip {
 					continue
 				}
 				name := tagInfo.name
 
-				embeddedType := derefType(field.Type)
-				isEmbeddedStruct := field.Anonymous && embeddedType.Kind() == reflect.Struct && name == "" &&
-					(embeddedType != timeType || reg.tagKey() == tagMsgPack)
+				isEmbeddedStruct := embedded && name == "" &&
+					(embeddedType != timeType || reg.tagKey() == tagMsgPack || reg.tagKey() == tagXML)
 
 				// encoding/json still promotes fields of an embedded unexported struct.
 				if !field.IsExported() && !isEmbeddedStruct {
@@ -700,6 +740,9 @@ func parseJSONTag(field *reflect.StructField, key string) jsonTagInfo {
 	}
 	if tag == "-" {
 		return jsonTagInfo{skip: true}
+	}
+	if key == tagXML && embedsStruct(field) {
+		return jsonTagInfo{} // encoding/xml flattens an embedded struct whatever its tag says
 	}
 	name, opts, _ := utils.CutByte(tag, ',')
 	// Unusual names are resolved against the running encoding/json.

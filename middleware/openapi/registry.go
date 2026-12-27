@@ -39,6 +39,9 @@ const (
 	tagMsgPack = "msgpack"
 )
 
+// xmlRootField is the name of the field that encoding/xml takes the name of a struct's element from.
+const xmlRootField = "XMLName"
+
 type schemaRegistry struct {
 	// typedBody is the request type of a typed route while its request body is converted, nil otherwise.
 	typedBody reflect.Type
@@ -498,7 +501,7 @@ func (reg *schemaRegistry) differsFromJSON(t reflect.Type, tag string) bool {
 			return field.Tag.Get(tag) != "" // an option for the struct
 		}
 		inJSON, info := parseJSONTag(field, tagJSON), parseJSONTag(field, tag)
-		if !field.Anonymous || derefType(field.Type).Kind() != reflect.Struct { // the fields of an embedded struct without a name are promoted
+		if embedded := field.Anonymous && derefType(field.Type).Kind() == reflect.Struct; !embedded {
 			inJSON.name, info.name = cmp.Or(inJSON.name, field.Name), cmp.Or(info.name, field.Name)
 		}
 		return field.IsExported() && (inJSON.skip != info.skip || inJSON.name != info.name)

@@ -1433,6 +1433,195 @@ func Test_OpenAPI_XMLTypes(t *testing.T) {
 	}
 }
 
+// xmlEmbeds embeds structs with a name or an option in their xml tags, which encoding/xml ignores. It has the XMLName of
+// the first, and a time.Time has no field to write.
+type xmlEmbeds struct {
+	time.Time
+	xmlNamed   `xml:"root"`
+	cborRecord `xml:",omitempty"`
+	jsonOnly   `xml:"-"`
+	Own        int `xml:"own"`
+}
+
+type xmlNamed struct {
+	XMLName xml.Name `xml:"root"`
+	Named   int      `xml:"inner"`
+}
+
+// xmlUnnamed has an XMLName of its own, so that of the embedded struct does not count.
+type xmlUnnamed struct {
+	XMLName xml.Name
+	xmlNamed
+}
+
+// XMLPart has the names of JSON, and its fields are part of xmlWhole in both formats.
+type XMLPart struct {
+	Part int `json:"part" xml:"part"`
+}
+
+type xmlWhole struct {
+	XMLPart `xml:"ignored"`
+}
+
+type xmlWholeField struct {
+	Whole xmlWhole `json:"whole" xml:"whole" openapi:"example:{\"part\":1}"`
+}
+
+func Test_OpenAPI_XMLExampleOfAnEmbeddingStruct(t *testing.T) {
+	t.Parallel()
+	spec := rfSpec(t, func(app *fiber.App) {
+		Doc(app.Post("/x", listUsers)).Accepts(xmlWholeField{}, fiber.MIMEApplicationXML)
+	})
+	_, schema := formEntry(t, spec, "/x", fiber.MIMEApplicationXML)
+	require.Equal(t, map[string]any{"part": 1.0}, requireMap(t, requireMap(t, schema["properties"])["whole"])["example"])
+}
+
+func Test_OpenAPI_XMLEmbeddedStructs(t *testing.T) {
+	t.Parallel()
+	spec := rfSpec(t, func(app *fiber.App) {
+		Doc(app.Post("/x", listUsers)).Accepts(xmlEmbeds{}, fiber.MIMEApplicationXML)
+		Doc(app.Post("/unnamed", listUsers)).Accepts(xmlUnnamed{}, fiber.MIMEApplicationXML)
+	})
+	_, schema := formEntry(t, spec, "/x", fiber.MIMEApplicationXML)
+	require.Equal(t, map[string]any{"inner": integerSchema, "Size": integerSchema, "own": integerSchema}, schema["properties"])
+	require.ElementsMatch(t, []any{"inner", "Size", "own"}, schema["required"])
+	require.Equal(t, map[string]any{"name": "root"}, schema["xml"])
+	_, unnamed := formEntry(t, spec, "/unnamed", fiber.MIMEApplicationXML)
+	require.NotContains(t, unnamed, "xml")
+	body, err := xml.Marshal(xmlEmbeds{})
+	require.NoError(t, err)
+	require.Equal(t, "<root><inner>0</inner><Size>0</Size><own>0</own></root>", string(body))
+}
+
+type XMLDeep struct {
+	XMLName xml.Name `xml:"deep"`
+}
+
+type XMLDeeper struct{ XMLDeep }
+
+type XMLShallow struct {
+	XMLName xml.Name `xml:"shallow"`
+	Other   xml.Name `xml:"other"`
+}
+
+type xmlDeepFirst struct {
+	XMLDeeper
+	XMLShallow
+}
+
+type xmlShallowFirst struct {
+	XMLShallow
+	XMLDeeper
+}
+
+type xmlNotNamed struct {
+	XMLShallow `xml:"-"` //nolint:staticcheck // the tag leaves out the struct and its name
+	Other      xml.Name  `xml:"other"`
+}
+
+type xmlHiddenEmbed struct {
+	XMLDeeper `openapi:"-"`
+	XMLShallow
+}
+
+// XMLName is embedded under the name of the field that names the root.
+type XMLName struct {
+	Other xml.Name `xml:"other"`
+}
+
+type xmlEmbeddedName struct {
+	XMLName `xml:"ignored"`
+}
+
+type xmlHiddenName struct {
+	XMLName xml.Name `xml:"hidden" openapi:"-"`
+	Other   xml.Name `xml:"other"`
+}
+
+// XMLLoop embeds itself, which encoding/xml never returns from.
+type XMLLoop struct {
+	*XMLLoop
+	Other xml.Name `xml:"other"`
+}
+
+func Test_OpenAPI_XMLRootName(t *testing.T) {
+	t.Parallel()
+	other := map[string]any{"other": map[string]any{"type": "object"}}
+	for _, tc := range []struct {
+		model any
+		root  any
+		body  string
+	}{
+		{model: xmlDeepFirst{}, root: map[string]any{"name": "deep"}, body: "<deep><other></other></deep>"},
+		{model: xmlShallowFirst{}, root: map[string]any{"name": "shallow"}, body: "<shallow><other></other></shallow>"},
+		{model: xmlHiddenEmbed{}, body: "<deep><other></other></deep>"},
+		{model: xmlEmbeddedName{}, body: "<xmlEmbeddedName><other></other></xmlEmbeddedName>"},
+		{model: xmlHiddenName{}, body: "<hidden><other></other></hidden>"},
+		{model: XMLLoop{}},
+		{model: xmlNotNamed{}, body: "<xmlNotNamed><other></other></xmlNotNamed>"},
+	} {
+		t.Run(reflect.TypeOf(tc.model).Name(), func(t *testing.T) {
+			t.Parallel()
+			spec := rfSpec(t, func(app *fiber.App) {
+				Doc(app.Post("/x", listUsers)).Accepts(tc.model, fiber.MIMEApplicationXML)
+			})
+			_, schema := formEntry(t, spec, "/x", fiber.MIMEApplicationXML)
+			require.Equal(t, tc.root, schema["xml"])
+			require.Equal(t, other, schema["properties"])
+			if tc.body == "" {
+				return
+			}
+			body, err := xml.Marshal(tc.model)
+			require.NoError(t, err)
+			require.Equal(t, tc.body, string(body))
+		})
+	}
+}
+
+type XMLSearch struct {
+	Query string `query:"q"`
+	Text  string `xml:"text"`
+}
+
+type xmlEmbedsQuery struct {
+	XMLSearch `xml:",any"`
+}
+
+func Test_OpenAPI_XMLEmbeddedQueryParameter(t *testing.T) {
+	t.Parallel()
+	spec := rfSpec(t, func(app *fiber.App) {
+		Doc(app.Post("/x", listUsers)).Accepts(xmlEmbedsQuery{}, fiber.MIMEApplicationXML).
+			Returns(fiber.StatusOK, xmlEmbedsQuery{}, fiber.MIMEApplicationXML)
+	})
+	_, schema := formEntry(t, spec, "/x", fiber.MIMEApplicationXML)
+	require.Equal(t, []any{"text"}, schema["required"])
+}
+
+// xmlAttr writes a text of its own, but only as an attribute.
+type xmlAttr int
+
+func (xmlAttr) MarshalXMLAttr(name xml.Name) (xml.Attr, error) {
+	return xml.Attr{Name: name, Value: "own"}, nil
+}
+
+type xmlAttrs struct {
+	Attribute xmlAttr `xml:"attribute,attr" openapi:"example:1"`
+	Element   xmlAttr `xml:"element"`
+}
+
+func Test_OpenAPI_XMLAttributeMarshaler(t *testing.T) {
+	t.Parallel()
+	spec := rfSpec(t, func(app *fiber.App) {
+		Doc(app.Post("/x", listUsers)).Accepts(xmlAttrs{}, fiber.MIMEApplicationXML)
+	})
+	_, schema := formEntry(t, spec, "/x", fiber.MIMEApplicationXML)
+	attribute := map[string]any{"xml": map[string]any{"attribute": true}}
+	require.Equal(t, map[string]any{"attribute": attribute, "element": integerSchema}, schema["properties"])
+	body, err := xml.Marshal(xmlAttrs{})
+	require.NoError(t, err)
+	require.Equal(t, `<xmlAttrs attribute="own"><element>0</element></xmlAttrs>`, string(body))
+}
+
 // cborUnread has types CBOR writes in another way than JSON, but only in fields that are no part of a request body.
 type cborUnread struct {
 	Since  time.Time `query:"since"`
