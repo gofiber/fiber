@@ -9839,6 +9839,18 @@ func Test_Ctx_Type(t *testing.T) {
 		{extension: "pdf", want: "application/pdf"},
 		// Test custom charset override
 		{extension: "html", charset: []string{"iso-8859-1"}, want: "text/html; charset=iso-8859-1"},
+		// Test media types follow the same charset rule
+		{extension: "application/json", want: "application/json; charset=utf-8"},
+		{extension: "TEXT/HTML", want: "TEXT/HTML; charset=utf-8"},
+		{extension: "image/png", want: "image/png"},
+		{extension: "text/html", charset: []string{"iso-8859-1"}, want: "text/html; charset=iso-8859-1"},
+		// Test a media type keeps its parameters and never gets a second charset
+		{extension: "text/csv; header=present", want: "text/csv; header=present; charset=utf-8"},
+		{extension: "application/json; charset=utf-8", want: "application/json; charset=utf-8"},
+		{extension: "text/html; Charset=iso-8859-1", want: "text/html; charset=iso-8859-1"},
+		{extension: `text/csv; charset=utf-8; note="a;b"`, charset: []string{"iso-8859-1"}, want: `text/csv; note="a;b"; charset=iso-8859-1`},
+		// Test a line break cannot add a header
+		{extension: "image/png\r\nX-Injected: 1", want: "image/png  X-Injected: 1"},
 	} {
 		c.Type(tc.extension, tc.charset...)
 		require.Equal(t, tc.want, string(c.Response().Header.Peek("Content-Type")), "Type(%q, %v)", tc.extension, tc.charset)
