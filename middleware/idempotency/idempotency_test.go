@@ -2331,6 +2331,8 @@ func Test_Idempotency_BehindTimeoutStoresTheResponse(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
 	release, stored := make(chan struct{}), make(chan struct{})
+	finish := sync.OnceFunc(func() { close(release) })
+	defer finish()
 	var calls atomic.Int32
 	inner := New()
 	app.Post("/", timeout.New(func(c fiber.Ctx) error {
@@ -2348,7 +2350,7 @@ func Test_Idempotency_BehindTimeoutStoresTheResponse(t *testing.T) {
 		return apptest.Req(fiber.MethodPost, "/", apptest.WithHeader(ConfigDefault.KeyHeader, validKey))
 	}
 	apptest.Expect(t, app, req(), fiber.StatusServiceUnavailable)
-	close(release)
+	finish()
 	apptest.Recv(t, stored, 5*time.Second)
 	apptest.ExpectBody(t, app, req(), fiber.StatusOK, "done")
 	require.Equal(t, int32(1), calls.Load())
