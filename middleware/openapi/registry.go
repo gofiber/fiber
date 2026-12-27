@@ -1,6 +1,7 @@
 package openapi
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"maps"
@@ -485,18 +486,35 @@ func (reg *schemaRegistry) needsCBOR(schema any) bool {
 		return false // encoding the document reports the cycle
 	}
 	seen := map[reflect.Type]bool{}
-	return slices.ContainsFunc(appendSchemaModels(nil, schema), func(t reflect.Type) bool { return reg.differsFromJSON(t, tagCBOR, seen) })
+	tagged := func(field *reflect.StructField) bool { return field.Tag.Get(tagCBOR) != "" } // also when it changes nothing
+	return slices.ContainsFunc(appendSchemaModels(nil, schema), func(t reflect.Type) bool { return reg.anyDiffers(t, tagCBOR, tagged, seen) })
 }
 
-// differsFromJSON reports whether the binary format of tag writes t in another way than JSON: it has a field with that
-// tag, or a type or a json:",string" that only one of the two has a rule for, at any depth.
-func (reg *schemaRegistry) differsFromJSON(t reflect.Type, tag string, seen map[reflect.Type]bool) bool {
+// differsFromJSON reports whether the binary format of tag writes t in another way than JSON: a field has another name
+// in it, or a type or a json:",string" is one that only one of the two has a rule for, at any depth.
+func (reg *schemaRegistry) differsFromJSON(t reflect.Type, tag string) bool {
+	renamed := func(field *reflect.StructField) bool {
+		if field.Name == "_" {
+			return field.Tag.Get(tag) != "" // an option for the struct
+		}
+		inJSON, info := parseJSONTag(field, tagJSON), parseJSONTag(field, tag)
+		if !field.Anonymous || derefType(field.Type).Kind() != reflect.Struct { // the fields of an embedded struct without a name are promoted
+			inJSON.name, info.name = cmp.Or(inJSON.name, field.Name), cmp.Or(info.name, field.Name)
+		}
+		return field.IsExported() && (inJSON.skip != info.skip || inJSON.name != info.name)
+	}
+	return reg.anyDiffers(t, tag, renamed, map[reflect.Type]bool{})
+}
+
+// anyDiffers reports whether t reaches a field that other accepts, or a type or a json:",string" that the binary format
+// of tag writes in another way than JSON.
+func (reg *schemaRegistry) anyDiffers(t reflect.Type, tag string, other func(*reflect.StructField) bool, seen map[reflect.Type]bool) bool {
 	t = derefType(t)
 	if seen[t] {
 		return false
 	}
 	seen[t] = true
-	differs := func(t reflect.Type) bool { return reg.differsFromJSON(t, tag, seen) }
+	differs := func(t reflect.Type) bool { return reg.anyDiffers(t, tag, other, seen) }
 	if hasCustomSchema(t, reg) {
 		return slices.ContainsFunc(customSchemaModels(t, reg), differs)
 	}
@@ -512,7 +530,7 @@ func (reg *schemaRegistry) differsFromJSON(t reflect.Type, tag string, seen map[
 	case reflect.Struct:
 		for i := range t.NumField() {
 			field := t.Field(i)
-			if field.Tag.Get(tag) != "" {
+			if other(&field) {
 				return true
 			}
 			elem := derefType(field.Type)
