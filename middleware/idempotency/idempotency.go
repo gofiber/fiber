@@ -40,7 +40,30 @@ const (
 
 // heldKeys is the keys a request holds the lock of, in any instance: one that reaches the middleware again with
 // such a key, by RestartRouting or a second registration, would otherwise wait on its own lock.
-type heldKeys struct{ keys []string }
+type heldKeys struct {
+	keys []string
+	mu   sync.Mutex // a handler timeout.New gave up on goes on while the request gives its locks back
+}
+
+func (h *heldKeys) has(key string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return slices.Contains(h.keys, key)
+}
+
+func (h *heldKeys) add(key string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.keys = append(h.keys, key)
+}
+
+func (h *heldKeys) remove(key string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if i := slices.Index(h.keys, key); i >= 0 {
+		h.keys = slices.Delete(h.keys, i, i+1)
+	}
+}
 
 // CtxCopyOmits leaves the keys out of a copy of the request (see fiber.CopyCtx): the locks are the request's, and the
 // list goes back to the pool as it ends.
@@ -281,7 +304,7 @@ func New(config ...Config) fiber.Handler {
 
 		// The pass that holds the lock stores the response. The keys are internal state, kept on the RequestCtx past Locals.
 		held, holding := c.RequestCtx().UserValue(localsKeyHeld).(*heldKeys)
-		if holding && slices.Contains(held.keys, storageKey) {
+		if holding && held.has(storageKey) {
 			return c.Next()
 		}
 
@@ -324,12 +347,11 @@ func New(config ...Config) fiber.Handler {
 			held = acquireHeldKeys()
 			c.RequestCtx().SetUserValue(localsKeyHeld, held)
 		}
-		held.keys = append(held.keys, storageKey)
+		held.add(storageKey)
 		defer func() {
-			n := len(held.keys) - 1
-			held.keys[n] = ""
-			held.keys = held.keys[:n]
-			if !holding {
+			held.remove(storageKey)
+			// A handler timeout.New gave up on may still find the list, so it must not go to another request.
+			if !holding && (!c.IsAbandoned() || c.RequestCtx().LastTimeoutErrorResponse() == nil) {
 				c.RequestCtx().SetUserValue(localsKeyHeld, nil)
 				heldKeysPool.Put(held)
 			}

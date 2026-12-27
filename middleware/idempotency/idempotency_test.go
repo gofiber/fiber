@@ -26,6 +26,7 @@ import (
 	"github.com/gofiber/fiber/v3/middleware/cors"
 	recoverer "github.com/gofiber/fiber/v3/middleware/recover"
 	"github.com/gofiber/fiber/v3/middleware/requestid"
+	"github.com/gofiber/fiber/v3/middleware/timeout"
 	"github.com/valyala/fasthttp"
 
 	"github.com/stretchr/testify/assert"
@@ -2199,6 +2200,54 @@ func Test_Idempotency_HijackAfterResponseIsNotStored(t *testing.T) {
 	}
 	require.Empty(t, s.Calls(storagetest.OpSet))
 	require.Equal(t, int32(2), calls.Load())
+}
+
+// A handler that timeout.New gave up on may still read the list of the locks its request holds, so the list must not go
+// to another request. It holds no lock any more: once another request has the lock, the handler must not pass it.
+func Test_Idempotency_TimedOutRequest(t *testing.T) {
+	t.Parallel()
+	const second = "X-Second"
+	resume, entered, leave := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	held, resumed := make(chan any, 1), make(chan error, 1)
+	idempotent := New()
+	app := fiber.New()
+	app.Use(idempotent)
+	app.Use(timeout.New(func(c fiber.Ctx) error {
+		if c.Get(second) != "" {
+			return c.Next()
+		}
+		<-resume
+		held <- c.RequestCtx().UserValue(localsKeyHeld)
+		err := c.Next()
+		resumed <- err
+		return err
+	}, timeout.Config{Timeout: time.Millisecond, Next: func(c fiber.Ctx) bool { return c.Get(second) != "" }}))
+	app.Use(idempotent)
+	app.Post("/", func(c fiber.Ctx) error {
+		if c.Get(second) != "" {
+			close(entered)
+			<-leave
+		}
+		return c.SendStatus(fiber.StatusCreated)
+	})
+	withKey := apptest.WithHeader(ConfigDefault.KeyHeader, validKey)
+	apptest.Expect(t, app, apptest.Req(fiber.MethodPost, "/", withKey), fiber.StatusServiceUnavailable)
+
+	status := make(chan int, 1)
+	go func() {
+		resp, err := app.Test(apptest.Req(fiber.MethodPost, "/", withKey, apptest.WithHeader(second, "1")), fiber.TestConfig{Timeout: 0})
+		if err != nil {
+			status <- 0
+			return
+		}
+		status <- resp.StatusCode
+	}()
+	apptest.Recv(t, entered, 10*time.Second)
+	close(resume)
+	require.NotNil(t, apptest.Recv(t, held, 10*time.Second))
+	require.ErrorIs(t, apptest.Recv(t, resumed, 10*time.Second), ErrRequestInProgress)
+	close(leave)
+	require.Equal(t, fiber.StatusCreated, apptest.Recv(t, status, 10*time.Second))
 }
 
 // The locks are the request's: the middleware on a copy of it must not take them, or what a later request writes to
