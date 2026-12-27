@@ -22,6 +22,8 @@ type schemaKey struct {
 	tag string
 	// request is set for a struct that has fields bound from elsewhere than the body, which a request body leaves out.
 	request bool
+	// parameter is set beside request for a struct in the content of a parameter, which keeps those fields.
+	parameter bool
 	// strict is set for a struct of the JSON body of a strict typed route, which rejects unknown fields.
 	strict bool
 	// typed is set for the form body of a typed route whose fields differ from those the binder fills.
@@ -43,6 +45,8 @@ type schemaRegistry struct {
 	names     map[schemaKey]string
 	// taken maps a component name to the type that owns it; a user-defined name is taken by nil.
 	taken map[string]reflect.Type
+	// configSchemas holds the schemas of Config.Components.
+	configSchemas map[string]any
 	// typeSchemas and naming come from Config.TypeSchemas and Config.SchemaName.
 	typeSchemas map[reflect.Type]any
 	// locationOnly remembers hasLocationOnlyFields per type and body tag.
@@ -59,6 +63,9 @@ type schemaRegistry struct {
 	// request is set while a request body is converted: its structs leave out the fields bound from the query,
 	// the path, the headers and the cookies, which are parameters.
 	request bool
+	// parameter is set beside request while the content of a parameter is converted: its structs keep those fields, as
+	// JSON reads them there.
+	parameter bool
 	// strict is set while the request body of a strict typed route is converted: its JSON structs reject
 	// unknown fields, documented as additionalProperties: false.
 	strict bool
@@ -79,10 +86,11 @@ func newSchemaRegistry(cfg *Config, d dialect) *schemaRegistry {
 		bound:   make(map[schemaKey][]reflect.StructField),
 		dialect: d,
 
-		typeSchemas: cfg.TypeSchemas,
-		naming:      cfg.SchemaName,
+		configSchemas: stringKeyedEntries(cfg.Components["schemas"]),
+		typeSchemas:   cfg.TypeSchemas,
+		naming:        cfg.SchemaName,
 	}
-	for name := range stringKeyedEntries(cfg.Components["schemas"]) {
+	for name := range reg.configSchemas {
 		reg.taken[name] = nil
 	}
 	return reg
@@ -148,6 +156,7 @@ func (reg *schemaRegistry) itemSchemas() bool {
 // self-referencing types do not recurse; the component is built independent of registration order.
 func (reg *schemaRegistry) ref(t reflect.Type) map[string]any {
 	key := schemaKey{t: t, tag: reg.tagKey(), request: reg.request && reg.requestSpecific(t), strict: reg.strictFor(t), typed: reg.hidesFields(t)}
+	key.parameter = key.request && reg.parameter
 	if hasCustomSchema(t, reg) && len(customSchemaModels(t, reg)) == 0 {
 		key.tag, key.typed = tagJSON, false // the same schema under every tag
 	}
@@ -212,7 +221,7 @@ func (reg *schemaRegistry) requestSpecific(t reflect.Type) bool {
 	if reg.hasLocationOnlyFields(t) {
 		return true
 	}
-	key := locationOnlyKey{t: t, tag: reg.tagKey()}
+	key := locationOnlyKey{t: t, tag: reg.tagKey(), parameter: reg.parameter}
 	if answer, known := reg.customRequest[key]; known {
 		return answer
 	}
@@ -225,7 +234,8 @@ func (reg *schemaRegistry) requestSpecific(t reflect.Type) bool {
 }
 
 // customRequestIn reports whether the schema of t reaches a type with a schema of its own that references a Go model
-// with a field bound only from elsewhere than the body, which hasLocationOnlyFields does not look into.
+// with a field bound only from elsewhere than the body, or one JSON reads in another form than it writes (see
+// writeOnlyByteList), which hasLocationOnlyFields does not look into.
 func (reg *schemaRegistry) customRequestIn(t reflect.Type, seen map[reflect.Type]bool) bool {
 	if seen[t] {
 		return false
@@ -237,8 +247,8 @@ func (reg *schemaRegistry) customRequestIn(t reflect.Type, seen map[reflect.Type
 			if model == nil {
 				continue
 			}
-			elem := derefElem(model)
-			if reg.hasLocationOnlyFields(elem) || reg.customRequestIn(elem, seen) {
+			elem := reg.derefToSchema(model)
+			if (reg.tagKey() == tagJSON && holdsWriteOnlyByteList(model, reg)) || reg.hasLocationOnlyFields(elem) || reg.customRequestIn(elem, seen) {
 				return true
 			}
 		}
@@ -248,20 +258,28 @@ func (reg *schemaRegistry) customRequestIn(t reflect.Type, seen map[reflect.Type
 		return false
 	}
 	tagKey := reg.tagKey()
-	for i := range t.NumField() {
-		field := t.Field(i)
-		if parseJSONTag(&field, tagKey).skip {
-			continue
+	return anyField(t, map[reflect.Type]bool{},
+		func(field *reflect.StructField) bool { return promotesFields(field, tagKey) },
+		func(field *reflect.StructField) bool {
+			return !parseJSONTag(field, tagKey).skip && reg.customRequestIn(reg.derefToSchema(field.Type), seen)
+		})
+}
+
+// derefToSchema is derefElem, but stops at a type with a schema of its own. Like typeSchema, it ignores one configured
+// for a pointer.
+func (reg *schemaRegistry) derefToSchema(t reflect.Type) reflect.Type {
+	for range maxPointerDepth {
+		if t.Kind() != reflect.Pointer && hasCustomSchema(t, reg) {
+			return t
 		}
-		elem := derefElem(field.Type)
-		if !field.IsExported() && (!field.Anonymous || elem.Kind() != reflect.Struct) {
-			continue
-		}
-		if reg.customRequestIn(elem, seen) {
-			return true
+		switch t.Kind() {
+		case reflect.Pointer, reflect.Slice, reflect.Array, reflect.Map:
+			t = t.Elem()
+		default:
+			return t
 		}
 	}
-	return false
+	return t
 }
 
 func (reg *schemaRegistry) claimName(t reflect.Type, key *schemaKey) string {
@@ -269,8 +287,12 @@ func (reg *schemaRegistry) claimName(t reflect.Type, key *schemaKey) string {
 	if key.tag != tagJSON {
 		suffix = "_" + key.tag
 	}
-	if key.request {
+	switch {
+	case key.parameter:
+		suffix += "_parameter"
+	case key.request:
 		suffix += "_request"
+	default:
 	}
 	if key.strict {
 		suffix += "_strict"
@@ -454,7 +476,7 @@ func contentEntryFor(mediaType string, mt *RouteMediaType, reg *schemaRegistry) 
 // json:"-" hides from a typed route.
 func (reg *schemaRegistry) outsideBody(field *reflect.StructField) bool {
 	return reg != nil && reg.request && ((reg.typedBody != nil && !isBodyField(field)) ||
-		(!taggedForBody(field, reg.tagKey()) && taggedForAnotherLocation(field, reg.tagKey())))
+		(!reg.parameter && !taggedForBody(field, reg.tagKey()) && taggedForAnotherLocation(field, reg.tagKey())))
 }
 
 // needsCBOR reports whether CBOR writes a Go model in schema in another way than JSON.
