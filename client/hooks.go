@@ -488,8 +488,8 @@ func parserRequestHeader(c *Client, req *Request) error {
 	case formBody:
 		contentType = applicationForm
 	case filesBody:
-		// If boundary is default, append a random string to it.
-		if req.boundary == boundary {
+		// Generate once per request, preserving an explicit boundary even when it equals the prefix.
+		if !req.boundarySet && req.boundary == boundary {
 			randStr, err := unsafeRandString(16)
 			if err != nil {
 				return fmt.Errorf("boundary generation: %w", err)

@@ -523,11 +523,15 @@ func Test_Parser_Request_Header(t *testing.T) {
 	t.Run("auto set file header", func(t *testing.T) {
 		t.Parallel()
 		client := New()
-		req := AcquireRequest().AddFileWithReader("hello", io.NopCloser(strings.NewReader("world"))).
+		req := clientTestBRequest(t).SetBoundary(boundary)
+		req.Reset()
+		req.AddFileWithReader("hello", io.NopCloser(strings.NewReader("world"))).
 			SetFormData("foo", "bar")
 
 		require.NoError(t, parserRequestHeader(client, req))
-		require.Contains(t, string(req.RawRequest.Header.MultipartFormBoundary()), "FiberFormBoundary")
+		require.Len(t, req.Boundary(), len(boundary)+16)
+		require.True(t, strings.HasPrefix(req.Boundary(), boundary))
+		require.Equal(t, req.Boundary(), string(req.RawRequest.Header.MultipartFormBoundary()))
 		require.Contains(t, string(req.RawRequest.Header.ContentType()), "multipart/form-data")
 	})
 

@@ -77,6 +77,7 @@ type Request struct {
 	isPathNormalizingDisabled bool
 	clientOwned               bool
 	hostHeaderSent            bool // the last send took its Host header from the request or client
+	boundarySet               bool // SetBoundary can explicitly select the default prefix.
 }
 
 // Method returns the HTTP method set in the Request.
@@ -323,6 +324,7 @@ func (r *Request) Boundary() string {
 // SetBoundary sets the multipart boundary.
 func (r *Request) SetBoundary(b string) *Request {
 	r.boundary = b
+	r.boundarySet = true
 	return r
 }
 
@@ -765,6 +767,7 @@ func (r *Request) Reset() {
 	r.redirectSensitiveHeaders = crosshost.HeaderNames{}
 	r.bodyType = noBody
 	r.boundary = boundary
+	r.boundarySet = false
 	r.isPathNormalizingDisabled = false
 	r.clientHeaderKeys = r.clientHeaderKeys[:0]
 	r.generatedContentType = ""
