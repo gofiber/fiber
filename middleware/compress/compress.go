@@ -127,14 +127,14 @@ func New(config ...Config) fiber.Handler {
 			precondition.SendForHead(c.RequestCtx())
 		}
 
-		behindTimeout := wiretarget.BehindTimeout(c.RequestCtx())
+		run := wiretarget.TimeoutRunOf(c.RequestCtx())
 		// Continue stack
 		if err := c.Next(); err != nil {
 			return err
 		}
 
 		// A handler timeout.New gave up on may still write the response; IsAbandoned orders the read.
-		if !behindTimeout && c.IsAbandoned() && c.RequestCtx().LastTimeoutErrorResponse() != nil {
+		if run.GaveUp(c.IsAbandoned(), c.RequestCtx()) {
 			return nil
 		}
 

@@ -98,6 +98,8 @@ func New(h fiber.Handler, config ...Config) fiber.Handler {
 			_ = ctxlocal.Set(ctx, requestKey, req)
 			_ = ctxlocal.Set(ctx, wiretarget.TimeoutAnswerKey, &req.mu)
 		}
+		outer, run := wiretarget.TimeoutRunOf(ctx.RequestCtx()), new(wiretarget.TimeoutRun)
+		_ = ctxlocal.Set(ctx, wiretarget.TimeoutRunKey, run)
 		// The deadline enclosingFiresFirst judged, not a later time.Now().
 		tCtx, cancel := context.WithDeadline(parent, deadline)
 		ctx.SetContext(tCtx)
@@ -148,8 +150,10 @@ func New(h fiber.Handler, config ...Config) fiber.Handler {
 			cancel()
 			if req.answered.Load() {
 				// An inner timeout.New answered, and the handler it gave up on may still read the context.
+				outer.Inherit(run)
 				return err
 			}
+			_ = ctxlocal.Set(ctx, wiretarget.TimeoutRunKey, outer)
 			ctx.SetContext(parent)
 			return handleResult(err, ctx, cfg, snap)
 
@@ -157,6 +161,7 @@ func New(h fiber.Handler, config ...Config) fiber.Handler {
 			// Timeout occurred - abandon context and return immediately.
 			// Reclamation is scheduled so the abandoned fiber.Ctx is returned to
 			// the pool once the handler goroutine finishes, instead of leaking.
+			outer.GiveUp()
 			return handleTimeout(ctx, cancel, handlerDone, req, snap, cfg, isHead)
 		}
 	}

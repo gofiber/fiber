@@ -115,12 +115,12 @@ func run(c fiber.Ctx, cfg *Config, pageInfo *PageInfo) error {
 	if !cfg.LinkHeader {
 		return c.Next()
 	}
-	behindTimeout := wiretarget.BehindTimeout(c.RequestCtx())
+	run := wiretarget.TimeoutRunOf(c.RequestCtx())
 	if err := c.Next(); err != nil {
 		return err
 	}
 	// A handler timeout.New gave up on may still write the response; IsAbandoned orders the read.
-	if !behindTimeout && c.IsAbandoned() && c.RequestCtx().LastTimeoutErrorResponse() != nil {
+	if run.GaveUp(c.IsAbandoned(), c.RequestCtx()) {
 		return nil
 	}
 	if status := c.Response().StatusCode(); status < fiber.StatusOK || status >= fiber.StatusMultipleChoices {

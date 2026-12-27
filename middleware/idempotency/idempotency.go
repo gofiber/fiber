@@ -382,7 +382,7 @@ func New(config ...Config) fiber.Handler {
 			}
 		}
 
-		behindTimeout := wiretarget.BehindTimeout(c.RequestCtx())
+		run := wiretarget.TimeoutRunOf(c.RequestCtx())
 		// Execute the request handler
 		if err := c.Next(); err != nil {
 			// If the request handler returned an error, return it and skip idempotency
@@ -391,7 +391,7 @@ func New(config ...Config) fiber.Handler {
 
 		// Its response is unfinished, also when a middleware in between answered the error.
 		// A handler timeout.New gave up on may still write the response; IsAbandoned orders the read.
-		if !behindTimeout && c.IsAbandoned() && c.RequestCtx().LastTimeoutErrorResponse() != nil {
+		if run.GaveUp(c.IsAbandoned(), c.RequestCtx()) {
 			return nil
 		}
 

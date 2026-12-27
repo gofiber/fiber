@@ -239,11 +239,12 @@ func adaptFastHTTPHandler(handler any) (Handler, bool) {
 			return nil, false
 		}
 		return func(c Ctx) error {
+			run := wiretarget.TimeoutRunOf(c.RequestCtx())
 			// Like a net/http handler, it reads the path the router matched, not the request line as it arrived.
 			if !serveNative(c, h) {
 				return ErrNotFound
 			}
-			return abandonTimedOut(c)
+			return abandonTimedOut(c, run)
 		}, true
 	case func(*fasthttp.RequestCtx) error: // (17) fasthttp handler with error return
 		if h == nil {
@@ -251,10 +252,11 @@ func adaptFastHTTPHandler(handler any) (Handler, bool) {
 		}
 		return func(c Ctx) error {
 			var err error
+			run := wiretarget.TimeoutRunOf(c.RequestCtx())
 			if !serveNative(c, func(ctx *fasthttp.RequestCtx) { err = h(ctx) }) {
 				return ErrNotFound
 			}
-			if timeoutErr := abandonTimedOut(c); timeoutErr != nil {
+			if timeoutErr := abandonTimedOut(c, run); timeoutErr != nil {
 				return timeoutErr
 			}
 			return err
@@ -265,8 +267,9 @@ func adaptFastHTTPHandler(handler any) (Handler, bool) {
 }
 
 // abandonTimedOut abandons c when the fasthttp handler answered with a timeout response of its own
-// (fasthttp.TimeoutHandler) and so still runs on the request, as timeout.New does, and returns its status.
-func abandonTimedOut(c Ctx) error {
+// (fasthttp.TimeoutHandler) and so still runs on the request, as timeout.New does, and returns its status. run is the
+// one the handler was called in.
+func abandonTimedOut(c Ctx, run *wiretarget.TimeoutRun) error {
 	// In this order, as in wiretarget.restoreNative: a timeout.New in front answers for the request itself.
 	if c.IsAbandoned() {
 		return nil
@@ -283,6 +286,7 @@ func abandonTimedOut(c Ctx) error {
 	}
 	// Nothing tells when the handler is done, so c is left to the garbage collector, as fasthttp leaves the RequestCtx.
 	c.Abandon()
+	run.GiveUp()
 	return NewError(resp.StatusCode())
 }
 
