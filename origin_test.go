@@ -4,19 +4,18 @@ import (
 	"testing"
 
 	"github.com/gofiber/fiber/v3/internal/apptest"
-	"github.com/gofiber/utils/v2"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 )
 
 // originCtx returns the Ctx of a request sent to host over scheme, as a proxy the app trusts reports it.
-func originCtx(tb testing.TB, scheme, host string) Ctx {
-	tb.Helper()
+func originCtx(t *testing.T, scheme, host string) Ctx {
+	t.Helper()
 	app := New(Config{TrustProxy: true, TrustProxyConfig: TrustProxyConfig{Loopback: true, Proxies: []string{"0.0.0.0"}}})
 	fctx := &fasthttp.RequestCtx{}
 	fctx.Request.Header.SetHost(host)
 	fctx.Request.Header.Set(HeaderXForwardedProto, scheme)
-	return apptest.CtxFor(tb, app, fctx)
+	return apptest.CtxFor(t, app, fctx)
 }
 
 func Test_IsSameOrigin(t *testing.T) {
@@ -103,23 +102,6 @@ func Test_NewOriginList_Empty(t *testing.T) {
 	require.False(t, OriginList{}.Allows("https://app.example.com"), "the zero value is an empty list")
 }
 
-func Test_NewOriginList_ClonesMutableInput(t *testing.T) {
-	t.Parallel()
-	exactBuf := []byte("https://app.example.com")
-	wildBuf := []byte("https://*.example.org")
-	list, err := NewOriginList(utils.UnsafeString(exactBuf), utils.UnsafeString(wildBuf))
-	require.NoError(t, err)
-
-	// Overwrite the caller buffers as fasthttp does when reusing request memory with Immutable=false.
-	copy(exactBuf, "https://mut.invalid.net")
-	copy(wildBuf, "https://*.invalid.net")
-
-	require.True(t, list.Allows("https://app.example.com"))
-	require.True(t, list.Allows("https://sub.example.org"))
-	require.False(t, list.Allows("https://mut.invalid.net"))
-	require.False(t, list.Allows("https://sub.invalid.net"))
-}
-
 func Test_NewOriginList_Invalid(t *testing.T) {
 	t.Parallel()
 	for _, entry := range []string{
@@ -140,52 +122,6 @@ func Test_NewOriginList_Invalid(t *testing.T) {
 			_, err := NewOriginList("https://ok.example", entry)
 			require.ErrorIs(t, err, ErrInvalidOrigin)
 			require.ErrorContains(t, err, `"`+entry+`"`)
-		})
-	}
-}
-
-// AllocsPerRun panics under t.Parallel, so this test stays sequential.
-func Test_IsSameOrigin_Allocations(t *testing.T) {
-	c := originCtx(t, "https", "api.example.com")
-
-	for _, tc := range []struct {
-		name   string
-		origin string
-		want   bool
-	}{
-		{name: "same origin", origin: "https://api.example.com", want: true},
-		{name: "mixed case", origin: "HTTPS://API.Example.com", want: true},
-		{name: "default port", origin: "https://api.example.com:443", want: true},
-		{name: "cross origin", origin: "https://evil.example", want: false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var got bool
-			allocs := testing.AllocsPerRun(100, func() {
-				got = IsSameOrigin(c, tc.origin)
-			})
-			require.Equal(t, tc.want, got)
-			require.Zero(t, allocs)
-		})
-	}
-}
-
-func Benchmark_IsSameOrigin(b *testing.B) {
-	c := originCtx(b, "https", "api.example.com")
-
-	for _, tc := range []struct {
-		name   string
-		origin string
-	}{
-		{name: "same_origin", origin: "https://api.example.com"},
-		{name: "mixed_case", origin: "HTTPS://API.Example.com"},
-		{name: "default_port", origin: "https://api.example.com:443"},
-		{name: "cross_origin", origin: "https://evil.example"},
-	} {
-		b.Run(tc.name, func(b *testing.B) {
-			b.ReportAllocs()
-			for b.Loop() {
-				_ = IsSameOrigin(c, tc.origin)
-			}
 		})
 	}
 }

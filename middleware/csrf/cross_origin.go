@@ -2,13 +2,13 @@ package csrf
 
 import (
 	"errors"
+	"net/url"
 
 	"github.com/gofiber/fiber/v3/internal/redact"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/headerlookup"
 	originpkg "github.com/gofiber/fiber/v3/internal/origin"
-	"github.com/gofiber/utils/v2"
 )
 
 // ErrCrossOriginRequest is the error NewCrossOriginProtection denies a request with.
@@ -90,7 +90,7 @@ func checkCrossOrigin(c fiber.Ctx, trusted originpkg.AllowList) error {
 		// Host carries no scheme, so http to https on one host passes, as in net/http.
 		// The header as sent, not c.Host(), which would also honor X-Forwarded-Host.
 		if host := c.Request().Header.Host(); len(host) > 0 {
-			if _, originHost, ok := originpkg.SplitSchemeHost(origin); ok && originHost == utils.UnsafeString(host) {
+			if originURL, err := url.Parse(origin); err == nil && originURL.Host == string(host) {
 				return nil
 			}
 		}

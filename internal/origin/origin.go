@@ -49,160 +49,6 @@ const (
 	wildcardSep = schemeSep + "*."
 )
 
-const (
-	charInvalid uint8 = iota
-	charCanonical
-	charUpper
-)
-
-func makeCharClass(extra string) [256]uint8 {
-	var t [256]uint8
-	for c := 'a'; c <= 'z'; c++ {
-		t[c] = charCanonical
-	}
-	for c := 'A'; c <= 'Z'; c++ {
-		t[c] = charUpper
-	}
-	for c := '0'; c <= '9'; c++ {
-		t[c] = charCanonical
-	}
-	for i := 0; i < len(extra); i++ {
-		t[extra[i]] = charCanonical
-	}
-	return t
-}
-
-var (
-	schemeCharClass = makeCharClass("+-.")
-	hostCharClass   = makeCharClass("-._~")
-)
-
-// cleanOrigin holds the parsed parts of a plain ASCII origin of the form
-// "<scheme>://<host>[:<port>][/]" without percent-escapes, IPv6 brackets,
-// userinfo, path segments, query, or fragment.
-type cleanOrigin struct {
-	scheme      string
-	host        string
-	end         int
-	schemeUpper bool
-	hostUpper   bool
-	ok          bool
-}
-
-// parseCleanOrigin scans raw in one pass for a plain ASCII origin that
-// net/url.Parse is guaranteed to accept without unescaping or IPv6/IDN
-// rewriting. Anything else returns ok=false so the caller falls back to
-// net/url.Parse.
-func parseCleanOrigin(raw string) cleanOrigin {
-	var (
-		scheme      string
-		hostStart   int
-		schemeUpper bool
-	)
-
-	switch {
-	case strings.HasPrefix(raw, "https://"):
-		scheme = schemeHTTPS
-		hostStart = len("https://")
-	case strings.HasPrefix(raw, "http://"):
-		scheme = schemeHTTP
-		hostStart = len("http://")
-	default:
-		if raw == "" {
-			return cleanOrigin{}
-		}
-		c0 := raw[0]
-		switch {
-		case c0 >= 'a' && c0 <= 'z':
-		case c0 >= 'A' && c0 <= 'Z':
-			schemeUpper = true
-		default:
-			return cleanOrigin{}
-		}
-
-		schemeEnd := -1
-		for i := 1; i < len(raw); i++ {
-			c := raw[i]
-			switch schemeCharClass[c] {
-			case charCanonical:
-			case charUpper:
-				schemeUpper = true
-			default:
-				if c == ':' {
-					schemeEnd = i
-					break
-				}
-				return cleanOrigin{}
-			}
-			if schemeEnd >= 0 {
-				break
-			}
-		}
-		if schemeEnd < 0 || schemeEnd+3 > len(raw) || raw[schemeEnd+1] != '/' || raw[schemeEnd+2] != '/' {
-			return cleanOrigin{}
-		}
-		scheme = raw[:schemeEnd]
-		hostStart = schemeEnd + 3
-	}
-
-	end := len(raw)
-	if end > hostStart && raw[end-1] == '/' {
-		end--
-	}
-	if end <= hostStart {
-		return cleanOrigin{}
-	}
-
-	var hostUpper bool
-	for i := hostStart; i < end; i++ {
-		c := raw[i]
-		if cl := hostCharClass[c]; cl == charCanonical {
-			continue
-		} else if cl == charUpper {
-			hostUpper = true
-			continue
-		}
-		if c == ':' {
-			for j := i + 1; j < end; j++ {
-				if raw[j] < '0' || raw[j] > '9' {
-					return cleanOrigin{}
-				}
-			}
-			break
-		}
-		return cleanOrigin{}
-	}
-
-	return cleanOrigin{
-		scheme:      scheme,
-		host:        raw[hostStart:end],
-		end:         end,
-		schemeUpper: schemeUpper,
-		hostUpper:   hostUpper,
-		ok:          true,
-	}
-}
-
-func isWebScheme(scheme string) bool {
-	return utils.EqualFold(scheme, schemeHTTP) || utils.EqualFold(scheme, schemeHTTPS)
-}
-
-// SplitSchemeHost parses raw like url.Parse and returns its scheme and raw
-// host, avoiding url.Parse allocations for clean ASCII origins. Callers
-// compare schemes case-insensitively because the ASCII fast path returns the
-// scheme slice as written.
-func SplitSchemeHost(raw string) (scheme, host string, ok bool) { //nolint:nonamedreturns // names distinguish scheme from host
-	if co := parseCleanOrigin(raw); co.ok {
-		return co.scheme, co.host, true
-	}
-
-	u, err := url.Parse(raw)
-	if err != nil {
-		return "", "", false
-	}
-	return u.Scheme, u.Host, true
-}
-
 // Normalize reports whether raw is a well formed origin and returns it as
 // lowercase "scheme://host".
 //
@@ -213,25 +59,6 @@ func SplitSchemeHost(raw string) (scheme, host string, ok bool) { //nolint:nonam
 // "https://*" is not an origin (see the note on Access-Control-Allow-Origin in
 // RFC 6454 Section 7.1).
 func Normalize(raw string, policy SchemePolicy) (string, bool) {
-	if co := parseCleanOrigin(raw); co.ok {
-		if policy == WebSchemesOnly && !isWebScheme(co.scheme) {
-			return "", false
-		}
-		if !co.schemeUpper && !co.hostUpper {
-			return raw[:co.end], true
-		}
-		return utilsstrings.ToLower(raw[:co.end]), true
-	}
-
-	return normalizeSlow(raw, policy)
-}
-
-func normalizeSlow(raw string, policy SchemePolicy) (string, bool) {
-	// url.Parse only populates Host when raw contains "//".
-	if !strings.Contains(raw, "//") {
-		return "", false
-	}
-
 	parsed, err := url.Parse(raw)
 	if err != nil {
 		return "", false
@@ -318,7 +145,7 @@ func ParsePattern(pattern string, policy SchemePolicy) (Pattern, bool) {
 		if !valid {
 			return Pattern{}, false
 		}
-		return Pattern{Origin: strings.Clone(normalized)}, true
+		return Pattern{Origin: normalized}, true
 	}
 
 	// Validate the pattern with the wildcard label removed, so that everything
@@ -410,16 +237,16 @@ func (s Subdomain) MatchNormalized(o string) bool {
 
 // MatchAny reports whether raw sits under any of the wildcards.
 //
-// raw must already be in normalized form: it is normalized again and rejected
-// if that changes it, so a request carrying "https://EXAMPLE.com" or a trailing
-// slash cannot match a pattern that the same value in canonical form would not.
+// raw must already be in normalized form: wildcards are checked first so
+// origins that match none skip parsing, and any matching candidate is still
+// validated through [Normalize] and rejected if normalization changes it, so a
+// request carrying "https://EXAMPLE.com" or a trailing slash cannot match a
+// pattern that the same value in canonical form would not.
 func MatchAny(subs []Subdomain, raw string, policy SchemePolicy) bool {
 	if len(subs) == 0 {
 		return false
 	}
 
-	// MatchNormalized expects a normalized origin; Normalize below rejects any
-	// raw value (such as uppercase letters or a trailing slash) that changes form.
 	matched := false
 	for _, sub := range subs {
 		if sub.MatchNormalized(raw) {
