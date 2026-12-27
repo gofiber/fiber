@@ -4342,11 +4342,13 @@ app.Use(func(c fiber.Ctx) error {
 
 ### Type
 
-Sets the [Content-Type](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Content-Type) HTTP header to the MIME type listed [in the Nginx MIME types configuration](https://github.com/nginx/nginx/blob/master/conf/mime.types) specified by the file extension.
+Sets the [Content-Type](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Content-Type) HTTP header to the MIME type listed [in the Nginx MIME types configuration](https://github.com/nginx/nginx/blob/master/conf/mime.types) specified by the file extension, or to the media type given: an argument with a `/`, such as `application/json`, is taken as a media type.
 
 A text type gets `; charset=utf-8` unless you pass another `charset`: every `text/*` type, `application/json`, `application/javascript`, `application/xml` and any `+json` or `+xml` type. Other types, such as `image/png`, get none.
 
 An extension missing from that list is looked up in the standard library's MIME tables, and the parameters of its answer are dropped: `csv` gives `text/csv`, which takes `charset=utf-8` by the rule above. The header never holds two charsets. Pass `charset` to send another one.
+
+A media type keeps its parameters. A `charset` among them is sent instead of the default, and the `charset` argument replaces it.
 
 :::info
 This method is **chainable**.
@@ -4365,6 +4367,9 @@ app.Get("/", func(c fiber.Ctx) error {
 
   c.Type("json", "utf-8")      // => "application/json; charset=utf-8"
   c.Type("html", "iso-8859-1") // => "text/html; charset=iso-8859-1"
+
+  c.Type("application/json")              // => "application/json; charset=utf-8"
+  c.Type("text/html; charset=iso-8859-1") // => "text/html; charset=iso-8859-1"
 
   // ...
 })

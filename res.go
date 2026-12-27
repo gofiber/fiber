@@ -26,11 +26,13 @@ import (
 	"github.com/gofiber/fiber/v3/internal/freshness"
 	"github.com/gofiber/fiber/v3/internal/fspath"
 	"github.com/gofiber/fiber/v3/internal/headerlist"
+	"github.com/gofiber/fiber/v3/internal/mediatype"
 	"github.com/gofiber/fiber/v3/internal/precondition"
 	"github.com/gofiber/fiber/v3/internal/quotedstring"
 	"github.com/gofiber/fiber/v3/internal/unsent"
 	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/gofiber/utils/v2"
+	utilsstrings "github.com/gofiber/utils/v2/strings"
 	"github.com/gofiber/utils/v2/swar"
 	"github.com/valyala/bytebufferpool"
 	"github.com/valyala/fasthttp"
@@ -1835,8 +1837,15 @@ func statusDisallowsBody(status int) bool {
 	}
 }
 
-// Type sets the Content-Type HTTP header to the MIME type specified by the file extension.
+// Type sets the Content-Type HTTP header to the MIME type specified by the file extension ("json", ".json")
+// or to the media type ("application/json") given. A text-based type gets "charset=utf-8" unless a charset is set.
 func (r *DefaultRes) Type(extension string, charset ...string) Ctx {
+	// GetMIME reads a media type as an unknown file extension, which is application/octet-stream.
+	if strings.IndexByte(extension, '/') >= 0 {
+		r.c.fasthttp.Response.Header.SetContentTypeBytes(mediaTypeWithCharset(extension, charset...))
+		return r.c
+	}
+
 	mimeType := utils.GetMIME(extension)
 
 	if len(charset) > 0 {
@@ -1845,6 +1854,35 @@ func (r *DefaultRes) Type(extension string, charset ...string) Ctx {
 		r.c.fasthttp.Response.Header.SetContentType(mimeType + defaultCharset(mimeType))
 	}
 	return r.c
+}
+
+// mediaTypeWithCharset returns mediaType with its parameters and one charset at
+// most: the one given, else its own, else the default of its type.
+func mediaTypeWithCharset(mediaType string, charset ...string) []byte {
+	name, params := splitOffer(mediaType)
+
+	var chosen string
+	if len(charset) > 0 {
+		chosen = charset[0]
+	}
+
+	contentType := append(make([]byte, 0, len(mediaType)+len("; charset=utf-8")), name...)
+	for key, value := range mediatype.Params(utils.UnsafeBytes(params)) {
+		if !utils.EqualFold(utils.UnsafeString(key), "charset") {
+			contentType = append(contentType, "; "...)
+			contentType = append(contentType, key...)
+			contentType = append(contentType, '=')
+			contentType = append(contentType, value...)
+		} else if chosen == "" {
+			chosen = string(value)
+		}
+	}
+
+	if chosen == "" {
+		return append(contentType, defaultCharset(utilsstrings.ToLower(name))...)
+	}
+	contentType = append(contentType, "; charset="...)
+	return append(contentType, chosen...)
 }
 
 // defaultCharset returns the UTF-8 charset parameter for a text-based MIME
