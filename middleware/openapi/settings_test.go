@@ -378,8 +378,9 @@ func Test_OpenAPI_DeprecationDatePasses(t *testing.T) {
 		return modelOperation(t, mountedSpec(t, app), path, "get")["deprecated"] != nil
 	}
 	var app *fiber.App
+	var soon time.Time
 	for wait := time.Second; ; wait *= 2 { // a slow machine can need longer than that for the first document
-		soon := time.Now().Add(wait)
+		soon = time.Now().Add(wait)
 		app = fiber.New()
 		app.Get("/later", deprecation.New(deprecation.Config{Deprecation: time.Now().Add(time.Hour)}), listUsers)
 		app.Get("/soon", deprecation.New(deprecation.Config{Deprecation: soon}), listUsers)
@@ -389,7 +390,7 @@ func Test_OpenAPI_DeprecationDatePasses(t *testing.T) {
 			break
 		}
 	}
-	require.Eventually(t, func() bool { return deprecated(app, "/soon") }, 30*time.Second, 50*time.Millisecond)
+	require.Eventually(t, func() bool { return deprecated(app, "/soon") }, time.Until(soon)+30*time.Second, 50*time.Millisecond)
 	require.False(t, deprecated(app, "/later"))
 }
 
