@@ -77,7 +77,7 @@ func adoptUpstreamResponse(ctx *fasthttp.RequestCtx, upstream *fasthttp.Response
 		// any by a client that does not stream.
 		res.SkipBody = upstream.SkipBody
 		moveBody(res, upstream)
-		bodyhold.Release(ctx, movedKey{}, upstream)
+		bodyhold.Keep(ctx, movedKey{}, (*moved)(upstream))
 		return nil
 	}
 	res.SetBodyStream(&upstreamBody{Reader: upstream.BodyStream(), upstream: upstream, limit: int64(limit)}, upstream.Header.ContentLength())
@@ -94,7 +94,13 @@ func resetUpstreamResponse(res *fasthttp.Response) {
 	res.Header.SetNoDefaultContentType(noDefaultContentType)
 }
 
-type movedKey struct{}
+type (
+	movedKey struct{}
+	moved    fasthttp.Response // one that moveBody gave the buffer of the client's
+)
+
+// GiveBack releases the response, see bodyhold.
+func (m *moved) GiveBack() { fasthttp.ReleaseResponse((*fasthttp.Response)(m)) }
 
 // moveBody gives res the buffered body of upstream without copying it: res takes upstream's buffer and
 // upstream the one res had, which a handler may still hold, see bodyhold. A raw body, which a client of the

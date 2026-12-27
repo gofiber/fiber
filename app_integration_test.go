@@ -22,7 +22,6 @@ import (
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/gofiber/fiber/v3/internal/ctxcopy"
 	"github.com/gofiber/fiber/v3/internal/errorreplay"
-	"github.com/gofiber/fiber/v3/internal/sizedstream"
 	"github.com/gofiber/fiber/v3/middleware/adaptor"
 	"github.com/gofiber/fiber/v3/middleware/basicauth"
 	"github.com/gofiber/fiber/v3/middleware/cache"
@@ -39,6 +38,7 @@ import (
 	"github.com/gofiber/fiber/v3/middleware/recover"
 	"github.com/gofiber/fiber/v3/middleware/requestid"
 	"github.com/gofiber/fiber/v3/middleware/session"
+	"github.com/gofiber/fiber/v3/middleware/timeout"
 	"github.com/valyala/fasthttp"
 )
 
@@ -985,18 +985,17 @@ func (answeringClient) PendingRequests() int { return 0 }
 // config.
 func Test_Integration_HeldBodyIsNotReused(t *testing.T) {
 	t.Parallel()
-	own, others := strings.Repeat("a", 1000), strings.Repeat("z", 1000)
 	const replaced = "replaced"
-	respond := func(next func(c fiber.Ctx) error) fiber.Handler {
+	bodyOf := func(c fiber.Ctx) string { return strings.Repeat(c.Get("X-Fill"), 200) } // no shorter one is compressed
+	respond := func(next fiber.Handler) fiber.Handler {
 		return func(c fiber.Ctx) error {
-			if err := c.SendString(own); err != nil {
+			if err := c.SendString(bodyOf(c)); err != nil {
 				return err
 			}
 			c.Locals("held", c.Response().Body())
 			return next(c)
 		}
 	}
-
 	for name, handlers := range map[string][]any{
 		"request": {func(c fiber.Ctx) error {
 			c.Locals("held", c.Request().Body())
@@ -1005,7 +1004,7 @@ func Test_Integration_HeldBodyIsNotReused(t *testing.T) {
 		}},
 		"request replaced before": {func(c fiber.Ctx) error {
 			c.Request().ResetBody()
-			c.Request().SetBodyString(own)
+			c.Request().SetBodyString(bodyOf(c))
 			c.Locals("held", c.Body())
 			c.Request().SetBodyStream(strings.NewReader(replaced), -1)
 			return nil
@@ -1017,43 +1016,85 @@ func Test_Integration_HeldBodyIsNotReused(t *testing.T) {
 			Client: &fasthttp.LBClient{Clients: []fasthttp.BalancingClient{answeringClient(replaced)}},
 		})},
 	} {
-		check := func(c fiber.Ctx) error {
-			err := c.Next()
-			c.RequestCtx().VisitUserValuesAll(func(_, value any) {
-				if _, closes := value.(io.Closer); closes && !ctxcopy.Omits(value) {
-					err = fmt.Errorf("a copy of the request would give back %T as well", value)
-				}
-			})
-			// What other requests do to the buffers they are given.
-			var reqs [4]fasthttp.Request
-			var resps [4]fasthttp.Response
-			for i := range reqs {
-				resps[i].SetBodyString(others)
-				reqs[i].SetBodyString(others)
-				reqs[i].SetBodyStream(strings.NewReader(others), len(others))
-				err = errors.Join(err, sizedstream.ReadRequest(&reqs[i], len(others)))
-			}
-			return errors.Join(err, c.SendString(string(fiber.Locals[[]byte](c, "held"))))
-		}
 		for _, server := range []string{"ReduceMemoryUsage", "StreamRequestBody", "chunked StreamRequestBody", "adaptor"} {
 			t.Run(name+"/"+server, func(t *testing.T) {
 				t.Parallel()
 				app := fiber.New(fiber.Config{ReduceMemoryUsage: true, StreamRequestBody: strings.HasSuffix(server, "StreamRequestBody")})
-				app.Post("/", check, handlers...)
-				for range 20 { // under the race detector a pool drops some of the buffers it is given
-					req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(own))
+				request := func(fill string) *http.Request {
+					req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(strings.Repeat(fill, 200)))
+					req.Header.Set("X-Fill", fill)
 					req.Header.Set(fiber.HeaderAcceptEncoding, "gzip")
 					if strings.HasPrefix(server, "chunked") {
 						req.TransferEncoding = []string{"chunked"}
 					}
+					return req
+				}
+				app.Post("/", func(c fiber.Ctx) error {
+					err := c.Next()
+					if c.Get("X-Fill") != "a" {
+						return err
+					}
+					c.RequestCtx().VisitUserValuesAll(func(_, value any) {
+						if _, closes := value.(io.Closer); closes && !ctxcopy.Omits(value) {
+							err = fmt.Errorf("a copy of the request would give back %T as well", value)
+						}
+					})
+					for range 4 {
+						adaptor.FiberApp(app)(httptest.NewRecorder(), request("z"))
+					}
+					return errors.Join(err, c.SendString(string(fiber.Locals[[]byte](c, "held"))))
+				}, handlers...)
+				for range 20 { // under the race detector a pool drops some of the buffers it is given
 					if server != "adaptor" {
-						apptest.ExpectBody(t, app, req, fiber.StatusOK, own)
+						apptest.ExpectBody(t, app, request("a"), fiber.StatusOK, strings.Repeat("a", 200))
 						continue
 					}
 					w := httptest.NewRecorder()
-					adaptor.FiberApp(app)(w, req)
-					require.Equal(t, own, w.Body.String())
+					adaptor.FiberApp(app)(w, request("a"))
+					require.Equal(t, strings.Repeat("a", 200), w.Body.String())
 				}
+			})
+		}
+	}
+}
+
+// A handler that timeout.New has given up on runs beside the middleware in front, which may read the Locals. Whatever
+// another middleware behind the timeout replaces the body with, before the deadline or after it, the two do not race.
+func Test_Integration_ReplacedBodyBehindTimeout(t *testing.T) {
+	t.Parallel()
+	body := strings.Repeat("a", 1000)
+	for name, handlers := range map[string][]any{
+		"compress": {compress.New(), func(c fiber.Ctx) error { return c.SendString(body) }},
+		"etag":     {etag.New(), func(c fiber.Ctx) error { return c.SendStream(strings.NewReader(body), len(body)) }},
+		"proxy": {proxy.Balancer(proxy.Config{
+			Client: &fasthttp.LBClient{Clients: []fasthttp.BalancingClient{answeringClient(body)}},
+		})},
+	} {
+		for _, late := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/late=%t", name, late), func(t *testing.T) {
+				t.Parallel()
+				answered, done := make(chan struct{}), make(chan struct{})
+				app := fiber.New()
+				app.Use(func(c fiber.Ctx) error {
+					err := c.Next()
+					c.Locals("read")
+					return err
+				})
+				app.Get("/", timeout.New(func(c fiber.Ctx) error {
+					defer close(done)
+					if late {
+						// Slept, as a signal from in front would put the two in an order for the race detector.
+						<-c.Context().Done()
+						time.Sleep(20 * time.Millisecond)
+					}
+					err := c.Next()
+					<-answered
+					return err
+				}, timeout.Config{Timeout: 20 * time.Millisecond}), handlers...)
+				req := apptest.Req(http.MethodGet, "/", apptest.WithHeader(fiber.HeaderAcceptEncoding, "gzip"))
+				apptest.Expect(t, app, req, fiber.StatusServiceUnavailable)
+				close(answered)
+				apptest.Recv(t, done, 10*time.Second)
 			})
 		}
 	}

@@ -1,7 +1,10 @@
 package compress
 
 import (
+	"math"
+	"math/bits"
 	"strings"
+	"sync"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/bodyhold"
@@ -298,35 +301,59 @@ func compressWith(c fiber.Ctx, compressor fasthttp.RequestHandler, encoding stri
 	}
 }
 
-type oldBodyKey struct{}
+// minEncoded is the length of the shortest body fasthttp's compressors encode.
+const minEncoded = 200
 
-// compressBody runs compressor, which is fasthttp's: once it has encoded a body, it puts the buffer it finds on the
-// response into a pool, while a handler may still hold what c.Response().Body() returned from the buffer the body was in.
-// So the body is set raw for it, on top of a spare buffer, and the one it was in goes back when the request ends.
+// compressBody runs compressor, which is fasthttp's. That one puts the buffer of a body it encodes into a pool at once,
+// while a handler may still hold what c.Response().Body() returned from it. So the body moves to another buffer first,
+// and the one it was in is reused once the request has ended.
 func compressBody(ctx *fasthttp.RequestCtx, compressor fasthttp.RequestHandler) {
-	resp := &ctx.Response
-	if resp.IsBodyStream() || ctx.LastTimeoutErrorResponse() != nil {
-		compressor(ctx) // it leaves the buffer alone, and a handler that timed out may still write to it
-		return
+	var old *spare
+	if resp := &ctx.Response; !resp.IsBodyStream() && len(resp.Body()) >= minEncoded {
+		old = moveBody(resp)
 	}
-	body := resp.Body()
-	resp.ResetBody()
-	spare := fasthttp.AcquireResponse()
-	own := resp.SwapBody(spare.SwapBody(nil))
-	own = own[:min(len(body), cap(own))] // as it was, unless body is raw; fasthttp's pool learns what sizes to keep from it
-	resp.SetBodyRaw(body)
 	compressor(ctx)
-
-	if len(resp.Header.ContentEncoding()) > 0 {
-		spare.SwapBody(own)
-		bodyhold.Release(ctx, oldBodyKey{}, spare)
-		return
-	}
-	// Not encoded: the response gets its buffer back, so that what it sends is its own.
-	resp.ResetBody()
-	spare.SwapBody(resp.SwapBody(own))
-	fasthttp.ReleaseResponse(spare)
-	if len(own) == 0 || &own[0] != &body[0] {
-		resp.SetBodyRaw(body)
+	if old != nil {
+		bodyhold.Keep(ctx, spareKey{}, old)
 	}
 }
+
+// moveBody gives resp a spare buffer with a copy of its body, and returns the one the body was in. A body set with
+// SetBodyRaw is in no buffer of the response and stays where it is, but the buffer may have held an earlier one.
+//
+// fasthttp's pool learns which sizes to keep from the lengths of what it gets. So it gets a buffer as full as the one it
+// would have got, rather than an empty one, and the spares have pools of their own.
+func moveBody(resp *fasthttp.Response) *spare {
+	body := resp.Body()
+	resp.ReleaseBody(math.MaxInt) // only drops a raw body
+	buffered := resp.Body()       // empty if that was one, nil if there is no buffer either
+	if cap(buffered) == 0 {
+		resp.SetBodyRaw(body)
+		return nil
+	}
+	pool := &spares[bits.Len(uint(len(buffered)))]
+	s, ok := pool.Get().(*spare)
+	if !ok {
+		s = &spare{pool: pool}
+	}
+	s.resp.SetBody(buffered)
+	s.resp.SwapBody(resp.SwapBody(s.resp.SwapBody(nil)))
+	if len(buffered) == 0 {
+		resp.SetBodyRaw(body)
+	}
+	return s
+}
+
+type spareKey struct{}
+
+// spares has the spare buffers, by the size of the body that was in them last, so that the next one fits.
+var spares [bits.UintSize + 1]sync.Pool
+
+// spare is a response used for its buffer alone.
+type spare struct {
+	pool *sync.Pool
+	resp fasthttp.Response
+}
+
+// GiveBack returns s to its pool, see bodyhold.
+func (s *spare) GiveBack() { s.pool.Put(s) }

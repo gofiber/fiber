@@ -9,6 +9,8 @@ import (
 	"sync"
 
 	"github.com/valyala/fasthttp"
+
+	"github.com/gofiber/fiber/v3/internal/bodyhold"
 )
 
 // errTooLong stops a stream that delivers more than it declares.
@@ -96,6 +98,9 @@ func acquire(limit int) *buffer {
 	return w
 }
 
+// GiveBack returns w to the pool, see bodyhold.
+func (w *buffer) GiveBack() { buffers.Put(w) }
+
 // Read reads the body stream of ctx's response, which declares n bytes, into its body and reports whether
 // exactly n arrived without error. Response.Body reads to the end and keeps a read error as the body.
 func Read(ctx *fasthttp.RequestCtx, n int) bool {
@@ -112,7 +117,7 @@ func Read(ctx *fasthttp.RequestCtx, n int) bool {
 	if err := resp.BodyWriteTo(w); err == nil && w.past == 0 && len(w.b) == n {
 		w.b = resp.SwapBody(w.b)
 		// As in ReadRequest: a handler may still hold what c.Response().Body() returned from the old buffer.
-		ctx.SetUserValue(heldResponseKey{}, (*held)(w))
+		bodyhold.Keep(ctx, heldResponseKey{}, w)
 		return true
 	}
 	// Sent on as it arrived, so a stream that fell short or ran longer still does for the client and an outer reader.

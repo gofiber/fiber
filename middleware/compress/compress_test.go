@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -862,7 +864,8 @@ func Benchmark_Compress_Vary(b *testing.B) {
 			}).Handler()
 			h := func(fctx *fasthttp.RequestCtx) {
 				handler(fctx)
-				fctx.ResetUserValues() // as fasthttp's server ends a request, which gives the buffers it holds back
+				fctx.ResetUserValues() // these two as fasthttp's server ends a request, which gives the buffers it holds back
+				fctx.Response.KeepBodyBuffer = false
 			}
 			fctx := benchRequest(bm.acceptEncoding)
 
@@ -966,34 +969,46 @@ func Test_Compress_ShouldSkip_DoesNotMaterialize_BodyStream(t *testing.T) {
 	require.Zero(t, stream.closeCalls)
 }
 
-// A body that is not encoded stays the response's own, also when middleware in front resets the request, which closes its
-// user values, before the response is sent.
-func Test_Compress_UnencodedBodyStaysWithTheResponse(t *testing.T) {
-	t.Parallel()
-	own, others := strings.Repeat("a", 1000), strings.Repeat("z", 1000)
-	for name, send := range map[string]func(c fiber.Ctx) error{
-		"buffered": func(c fiber.Ctx) error { return c.SendString(own) },
-		"raw":      func(c fiber.Ctx) error { return c.Send([]byte(own)) },
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			app := fiber.New()
-			app.Get("/", func(c fiber.Ctx) error {
-				err := c.Next()
-				c.Request().Reset()
-				other := fasthttp.AcquireResponse()
-				defer fasthttp.ReleaseResponse(other)
-				other.SetBodyString(others)
-				return err
-			}, New(), func(c fiber.Ctx) error {
-				c.Set(fiber.HeaderContentType, "image/png")
-				return send(c)
-			})
-			for range 20 { // under the race detector a pool drops some of the buffers it is given
-				apptest.ExpectBody(t, app, apptest.Req(fiber.MethodGet, "/", acceptGzip), fiber.StatusOK, own)
-			}
-		})
+// fasthttp's compressors take their buffers from a pool. Once it has got back 42,000 of one size, it keeps the sizes it
+// got most of and drops larger ones, so the middleware must not add empty buffers. Here 1,000 more of them would do.
+//
+// conventions:ignore parallel: reads runtime.MemStats, and other tests use the pool as well
+func Test_Compress_AddsNoEmptyBuffersToThePool(t *testing.T) {
+	body, size := strings.Repeat("a", 5000), 0
+	handler := compressTestApp(func(c fiber.Ctx) error { return c.SendString(body[:size]) }).Handler()
+	fctx := benchRequest("br")
+	fctx.Init2(nil, nil, false) // as a server without ReduceMemoryUsage
+	send := func(length int, encoding string) {
+		size = length
+		handler(fctx)
+		require.Equal(t, encoding, string(fctx.Response.Header.ContentEncoding()), length)
+		fctx.ResetUserValues()
+		fctx.Response.Reset()
 	}
+	giveBack := func(length, times int) {
+		for range times {
+			resp := fasthttp.AcquireResponse()
+			resp.SetBodyString(body[:length])
+			fasthttp.ReleaseResponse(resp)
+		}
+	}
+
+	giveBack(len(body), 42_001) // the pool counts anew after that
+	giveBack(0, 41_000)
+	for range 1001 {
+		send(199, "")
+		send(200, "br")
+	}
+	fewest := uint64(math.MaxUint64)
+	for range 50 { // under the race detector a pool drops some of the buffers it is given
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		send(len(body), "br")
+		runtime.ReadMemStats(&after)
+		fewest = min(fewest, after.TotalAlloc-before.TotalAlloc)
+	}
+	giveBack(len(body), 42_001)
+	require.Less(t, fewest, uint64(len(body)))
 }
 
 func Test_Compress_Streaming_With_Compression(t *testing.T) {
