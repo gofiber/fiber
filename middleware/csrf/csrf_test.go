@@ -514,6 +514,40 @@ func Test_CSRF_SingleUseToken(t *testing.T) {
 	csrfTestPost(t, h, ctx, token, 403)
 }
 
+// Test_CSRF_SingleUseToken_WithSession_SaveError: a single-use token the session cannot drop is still valid, so
+// the request reaches the ErrorHandler and not the handler. The token is then good for one request, as before.
+func Test_CSRF_SingleUseToken_WithSession_SaveError(t *testing.T) {
+	t.Parallel()
+	storage, errSave := storagetest.New(), errors.New("boom")
+	var captured error
+	app := fiber.New()
+	app.Use(New(Config{
+		Session:        session.NewStore(session.Config{Storage: storage}),
+		SingleUseToken: true,
+		ErrorHandler: func(_ fiber.Ctx, err error) error {
+			captured = err
+			return fiber.ErrTeapot
+		},
+	}))
+	app.All("/", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
+
+	resp := apptest.Expect(t, app, "/", fiber.StatusOK)
+	post := func(status int) {
+		apptest.Expect(t, app, apptest.Req(fiber.MethodPost, "/", apptest.WithHeader(fiber.HeaderCookie, cookieHeaderOf(resp)),
+			apptest.WithHeader(HeaderName, responseCookie(t, resp, ConfigDefault.CookieName).Value)), status)
+	}
+
+	storage.SetErr(storagetest.OpSet, "*", errSave)
+	post(fiber.StatusTeapot)
+	require.ErrorIs(t, captured, errSave)
+	require.ErrorContains(t, captured, "csrf: failed to delete token from storage")
+
+	storage.ClearErrs()
+	post(fiber.StatusOK)
+	post(fiber.StatusTeapot)
+	require.ErrorIs(t, captured, ErrTokenNotFound)
+}
+
 func Test_CSRF_Next(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
@@ -1591,8 +1625,8 @@ func Test_CSRF_Storage_KeyOutlivesRequest(t *testing.T) {
 
 // Test_CSRF_DeleteToken_Errors covers the errors DeleteToken returns, which reach
 // the ErrorHandler too: the early return when no CSRF cookie is present on the
-// request, and the storage delete failure, where the cookie is present but
-// removing the token from storage returns an error.
+// request, and the delete failure, where the cookie is present but removing the
+// token from the storage, or saving the session without it, returns an error.
 func Test_CSRF_DeleteToken_Errors(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -1600,9 +1634,11 @@ func Test_CSRF_DeleteToken_Errors(t *testing.T) {
 		name    string
 		wantMsg string // what both errors must contain, unless empty
 		failing bool   // the request carries a cookie for a token that storage fails to delete
+		session bool   // the token is kept in a session
 	}{
 		{name: "no cookie", wantIs: ErrTokenNotFound},
 		{name: "storage error", failing: true, wantMsg: "csrf: failed to delete token from storage"},
+		{name: "session error", failing: true, session: true, wantMsg: "csrf: failed to delete token from storage"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -1617,6 +1653,10 @@ func Test_CSRF_DeleteToken_Errors(t *testing.T) {
 				storage.Data[storagePrefix+"token"] = []byte("value")
 				storage.SetErr(storagetest.OpDelete, storagePrefix+"token", errors.New("boom"))
 				cfg.Storage = storage
+				if tc.session {
+					storage.SetErr(storagetest.OpSet, "*", errors.New("boom"))
+					cfg.Session = session.NewStore(session.Config{Storage: storage})
+				}
 				req.AddCookie(&http.Cookie{Name: ConfigDefault.CookieName, Value: "token"})
 			}
 			app := fiber.New()
@@ -1759,32 +1799,21 @@ func Test_SessionManager_StoreError(t *testing.T) {
 	t.Run("DelRaw", func(t *testing.T) {
 		t.Parallel()
 		m, c := newFlakySessionManager(storagetest.OpGet), newSessionCtx(t, "abc")
-		require.NotPanics(t, func() { m.delRaw(c) })
+		require.ErrorContains(t, m.delRaw(c), "csrf: failed to load session")
 	})
 }
 
-// Test_SessionManager_SaveError covers the save-failure warning branch of setRaw
-// and delRaw, where the store loads successfully but persisting it fails. It and
-// its subtests run serially because they replace the output of the package-global
-// logger.
+// Test_SessionManager_SetRaw_SaveError covers the save-failure warning branch of
+// setRaw, where the store loads successfully but persisting it fails. It runs
+// serially because it replaces the output of the package-global logger.
 // conventions:ignore parallel: redirects the output of the package-global logger
-func Test_SessionManager_SaveError(t *testing.T) {
-	for _, tc := range []struct {
-		op   func(m *sessionManager, c fiber.Ctx)
-		name string
-	}{
-		{name: "SetRaw", op: func(m *sessionManager, c fiber.Ctx) { m.setRaw(c, "key", dummyValue, time.Minute) }},
-		{name: "DelRaw", op: func(m *sessionManager, c fiber.Ctx) { m.delRaw(c) }},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var buf bytes.Buffer
-			fiberlog.SetOutput(&buf)
-			t.Cleanup(func() { fiberlog.SetOutput(os.Stderr) })
+func Test_SessionManager_SetRaw_SaveError(t *testing.T) {
+	var buf bytes.Buffer
+	fiberlog.SetOutput(&buf)
+	t.Cleanup(func() { fiberlog.SetOutput(os.Stderr) })
 
-			tc.op(newFlakySessionManager(storagetest.OpSet), newSessionCtx(t, ""))
-			require.Contains(t, buf.String(), "failed to save session")
-		})
-	}
+	newFlakySessionManager(storagetest.OpSet).setRaw(newSessionCtx(t, ""), "key", dummyValue, time.Minute)
+	require.Contains(t, buf.String(), "failed to save session")
 }
 
 // Test_CSRF_Security_SecFetchSite_Normalization ensures the Sec-Fetch-Site

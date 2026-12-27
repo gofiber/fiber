@@ -1,6 +1,7 @@
 package csrf
 
 import (
+	"fmt"
 	"sync"
 	"time"
 
@@ -134,22 +135,22 @@ func (t *Token) kept(raw []byte, exp time.Duration) bool {
 	return compareTokens(raw, t.Raw) && time.Until(t.Expiration) > exp/2
 }
 
-// delete token from session
-func (m *sessionManager) delRaw(c fiber.Ctx) {
-	sess := m.middleware(c)
-	if sess != nil {
+// delRaw deletes the token from the session. An error means that the token may still be accepted.
+// It is nil when a session middleware holds the token, which saves the session after the handler.
+func (m *sessionManager) delRaw(c fiber.Ctx) error {
+	if sess := m.middleware(c); sess != nil {
 		sess.Delete(sessionKey)
-	} else {
-		// Try to get the session from the store
-		storeSess, err := m.session.Get(c)
-		if err != nil {
-			// Handle error
-			return
-		}
-		defer storeSess.Release()
-		storeSess.Delete(sessionKey)
-		if err := storeSess.Save(); err != nil {
-			log.Warn("csrf: failed to save session: ", err)
-		}
+		return nil
 	}
+	// Try to get the session from the store
+	storeSess, err := m.session.Get(c)
+	if err != nil {
+		return fmt.Errorf("csrf: failed to load session: %w", err)
+	}
+	defer storeSess.Release()
+	storeSess.Delete(sessionKey)
+	if err := storeSess.Save(); err != nil {
+		return fmt.Errorf("csrf: failed to save session: %w", err)
+	}
+	return nil
 }

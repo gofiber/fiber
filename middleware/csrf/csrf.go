@@ -301,11 +301,13 @@ func createOrExtendTokenInStorage(c fiber.Ctx, token string, cfg *Config, sessio
 }
 
 func deleteTokenFromStorage(c fiber.Ctx, token string, cfg *Config, sessionManager *sessionManager, storageManager *storageManager) error {
+	var err error
 	if cfg.Session != nil {
-		sessionManager.delRaw(c)
-		return nil
+		err = sessionManager.delRaw(c)
+	} else {
+		err = storageManager.delRaw(c, token)
 	}
-	if err := storageManager.delRaw(c, token); err != nil {
+	if err != nil {
 		return fmt.Errorf("csrf: failed to delete token from storage: %w", err)
 	}
 	return nil
@@ -335,8 +337,9 @@ func setCSRFCookie(c fiber.Ctx, cfg *Config, token string, expires time.Time) {
 	c.Cookie(cookie)
 }
 
-// DeleteToken removes the token found in the context from the storage
-// and expires the CSRF cookie
+// DeleteToken removes the token found in the context from the storage or session
+// and expires the CSRF cookie. When the token cannot be removed, the cookie is kept
+// and the result of the ErrorHandler is returned.
 func (handler *Handler) DeleteToken(c fiber.Ctx) error {
 	// Extract token from the client request cookie
 	cookieToken := c.Cookies(handler.config.CookieName)
