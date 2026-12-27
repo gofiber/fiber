@@ -1895,6 +1895,17 @@ func Test_RouteParameterInternals(t *testing.T) {
 	require.Len(t, remapped, 1, "an unknown path parameter is dropped")
 	require.Equal(t, "q", remapped[0].Name)
 
+	// A model field tagged uri:"*" or uri:"+" binds the first wildcard/plus
+	// parameter, so it documents that parameter; a bare declaration does not.
+	remapped = remapRouteParameters([]RouteParameter{
+		{Name: "*", In: "path", fromModel: true},
+		{Name: "+", In: "path", fromModel: true},
+		{Name: "*", In: "path"},
+	}, map[string]string{"*1": "wildcard1", "+1": "plus1"}, []string{"wildcard1", "plus1"})
+	require.Len(t, remapped, 2)
+	require.Equal(t, "wildcard1", remapped[0].Name)
+	require.Equal(t, "plus1", remapped[1].Name)
+
 	require.Equal(t, "___", sanitizeOpenAPIParamName("***", 1))
 	require.Equal(t, "param1", sanitizeOpenAPIParamName("", 1))
 	require.Equal(t, "id", sanitizeOpenAPIParamName("id", 1))

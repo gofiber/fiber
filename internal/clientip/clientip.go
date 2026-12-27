@@ -41,8 +41,8 @@ const (
 	// RawValue is the whole value of the ProxyHeader, as sent, read without
 	// EnableIPValidation.
 	RawValue
-	// Custom is what a context that overrides IP() returns, when that differs from
-	// what the walk chose.
+	// Custom is what a context that overrides IP() returns, unless it is the address
+	// the walk chose and Fiber's own IP() was asked for it.
 	Custom
 )
 

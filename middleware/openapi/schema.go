@@ -51,6 +51,8 @@ var (
 	cborMarshalerType   = reflect.TypeFor[interface{ MarshalCBOR() ([]byte, error) }]()
 	xmlMarshalerType    = reflect.TypeFor[xml.Marshaler]()
 	bigIntType          = reflect.TypeFor[big.Int]()
+	// validatorValuerType is the Valuer interface of go-playground/validator, which compares what the method returns.
+	validatorValuerType = reflect.TypeFor[interface{ ValidatorValue() any }]()
 )
 
 // openapiDirectiveRe finds each directive's start; a value runs to the next one.
@@ -200,7 +202,9 @@ func typeSchema(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRegist
 		return map[string]any{schemaKeyType: schemaTypeNumber}
 	case reflect.Slice, reflect.Array:
 		// []byte marshals as base64; byte arrays marshal as number arrays. The binders read a number for each byte.
-		if t.Kind() == reflect.Slice && t.Elem().Kind() == reflect.Uint8 && !reg.bindersDecode() {
+		// encoding/json calls the method of a byte type that marshals itself and writes a list; other encoders do not.
+		listed := reg.tagKey() == tagJSON && marshalsItself(t.Elem()) && (reg == nil || !reg.request || !writeOnlyByteList(t))
+		if t.Kind() == reflect.Slice && t.Elem().Kind() == reflect.Uint8 && !listed && !reg.bindersDecode() {
 			return map[string]any{schemaKeyType: schemaTypeString, schemaKeyFormat: "byte"}
 		}
 		if visited[t] {
@@ -365,7 +369,7 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 	objectMeta := map[string]any{}
 	for i := range t.NumField() {
 		if field := t.Field(i); field.Name == "_" && !hiddenField(&field) {
-			applyOpenAPITag(&field, objectMeta)
+			applyOpenAPITag(&field, objectMeta, reg)
 		}
 	}
 
@@ -395,7 +399,7 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 		if hasOwnRules(tagKey) && field.Tag.Get("openapi") != "" && reg.differsFromJSON(field.Type, tagKey, map[reflect.Type]bool{}) {
 			skipped = jsonFormDirectives
 		}
-		nullable := applyOpenAPITag(field, fieldSchema, skipped...)
+		nullable := applyOpenAPITag(field, fieldSchema, reg, skipped...)
 		applyValidateTag(field, fieldSchema, tagKey)
 		applyXMLTag(fieldSchema, tagInfo, reg)
 		fieldExample, hasExample := propertyExample(fieldSchema, reg)
@@ -778,12 +782,13 @@ var jsonFormDirectives = []string{schemaKeyFormat, schemaKeyExample, schemaKeyEn
 
 // applyOpenAPITag applies the openapi tag of field to its schema, without the skipped directives, and reports whether it
 // asked for null.
-func applyOpenAPITag(field *reflect.StructField, schema map[string]any, skipped ...string) bool {
+func applyOpenAPITag(field *reflect.StructField, schema map[string]any, reg *schemaRegistry, skipped ...string) bool {
 	tag := field.Tag.Get("openapi")
 	if tag == "" {
 		return false
 	}
 	nullable := false
+	valueSchema := referencedSchema(schema, reg)
 
 	// A flag counts only when a comma or the end follows it.
 	locs := openapiDirectiveRe.FindAllStringSubmatchIndex(tag, -1)
@@ -822,7 +827,7 @@ func applyOpenAPITag(field *reflect.StructField, schema map[string]any, skipped 
 		case "description":
 			schema["description"] = val
 		case schemaKeyExample:
-			schema["example"] = inferExampleValue(val, schema)
+			schema["example"] = inferExampleValue(val, valueSchema)
 		case "format":
 			schema["format"] = val
 		case schemaKeyEnum:
@@ -837,7 +842,7 @@ func applyOpenAPITag(field *reflect.StructField, schema map[string]any, skipped 
 			}
 			target.schema[schemaKeyEnum] = enumSlice
 		case keyDefault:
-			schema[keyDefault] = inferExampleValue(val, schema)
+			schema[keyDefault] = inferExampleValue(val, valueSchema)
 		case schemaKeyPattern:
 			schema[schemaKeyPattern] = val
 		case "title":
@@ -859,6 +864,29 @@ func applyOpenAPITag(field *reflect.StructField, schema map[string]any, skipped 
 	return nullable
 }
 
+// referencedSchema returns the component a $ref in schema names, and a schema without one or with a type of its own
+// as it is.
+func referencedSchema(schema map[string]any, reg *schemaRegistry) map[string]any {
+	ref, isRef := schema[schemaKeyRef].(string)
+	if _, typed := schema[schemaKeyType].(string); typed || !isRef || reg == nil {
+		return schema
+	}
+	name := strings.TrimPrefix(ref, componentsSchemasRef)
+	if configured := stringKeyedEntries(reg.configSchemas[name]); configured != nil {
+		return configured
+	}
+	component, found := reg.schemas[name]
+	if !found || component != nil {
+		return component
+	}
+	// The component is still being described.
+	if custom, ok := customSchemaValue(reg.taken[name], reg); ok {
+		return schemaMap(custom)
+	}
+	return map[string]any{schemaKeyType: schemaTypeObject}
+}
+
+// inferExampleValue converts the text of a tag to the type of schema; text that is not of that type stays text.
 func inferExampleValue(val string, schema map[string]any) any {
 	schemaType, ok := schema[schemaKeyType].(string)
 	if !ok {
@@ -877,9 +905,31 @@ func inferExampleValue(val string, schema map[string]any) any {
 		if b, err := strconv.ParseBool(val); err == nil {
 			return b
 		}
+	case schemaTypeArray:
+		if list, isList := decodeExample(val).([]any); isList {
+			return list
+		}
+	case schemaTypeObject:
+		if object, isObject := decodeExample(val).(map[string]any); isObject {
+			return object
+		}
 	default:
 	}
 	return val
+}
+
+// decodeExample decodes val with the digits of its numbers as written, or returns nil when it is not JSON.
+func decodeExample(val string) any {
+	if !json.Valid([]byte(val)) {
+		return nil
+	}
+	decoder := json.NewDecoder(strings.NewReader(val))
+	decoder.UseNumber()
+	var decoded any
+	if err := decoder.Decode(&decoded); err != nil {
+		return nil
+	}
+	return decoded
 }
 
 // validateRules yields the name and the parameter of each rule in a validate tag, read as the validator reads them:
@@ -908,9 +958,7 @@ func applyValidateTag(field *reflect.StructField, schema map[string]any, tagKey 
 		return
 	}
 
-	rules := newValidateTarget(schema, field.Type)
-	// Only a JSON body quotes the number; a parameter schema keeps its numeric type.
-	rules.numeric = quotedNumber(field) && schema[schemaKeyType] == schemaTypeString
+	rules := newValidateTarget(schema, field.Type, parseJSONTag(field, tagKey).asString)
 	inKeys := false
 	for key, value := range validateRules(tag) {
 		switch key {
@@ -939,27 +987,73 @@ type validateTarget struct {
 	schema map[string]any
 	// typ is the Go type of the value the schema describes.
 	typ reflect.Type
-	// bytes: byte slice value; base64: one written as base64; numeric: quoted number; pointer: pointer value.
-	bytes, base64, numeric, pointer bool
-	omitted                         bool
+	// bytes: byte slice value; base64: one written as base64; ownForm: see hasOwnForm; quoted: see isQuoted;
+	// pointer: pointer value.
+	bytes, base64, ownForm, quoted, pointer bool
+	omitted                                 bool
 }
 
 // newValidateTarget is the target for a value of type typ described by schema.
-func newValidateTarget(schema map[string]any, typ reflect.Type) validateTarget {
+func newValidateTarget(schema map[string]any, typ reflect.Type, asString bool) validateTarget {
 	// The binders read a byte slice as a list of numbers, whose items the validator counts.
 	bytes := isByteSlice(typ) && schema[schemaKeyType] != schemaTypeArray
 	// JSON writes a byte array as a list, and the other formats as a byte string or a text.
-	bytes = bytes || (isByteArray(typ) && schema[schemaKeyType] == schemaTypeString)
+	bytes = bytes || (isByteArray(typ) && schema[schemaKeyType] == schemaTypeString && !marshalsItself(derefType(typ)))
+	quoted := asString && isQuoted(derefType(typ))
 	target := validateTarget{
 		schema:  schema,
 		typ:     typ,
 		bytes:   bytes,
 		base64:  bytes && !marshalsItself(derefType(typ)),
+		ownForm: !bytes && hasOwnForm(schema, derefType(typ)) && (quoted || !handsValue(typ)),
+		quoted:  quoted,
 		pointer: typ.Kind() == reflect.Pointer,
 	}
 	// XML has the bytes as they are, in a schema without a format.
 	target.base64 = target.base64 && schema[schemaKeyFormat] != nil
 	return target
+}
+
+// hasOwnForm reports whether a number, a boolean, a list or a map is written in another form than its Go kind has: as
+// a text, by json:",string" or a MarshalText, or in one the schema does not tell, by a MarshalJSON. The validator
+// compares the Go value, or its length, which says nothing about that form.
+func hasOwnForm(schema map[string]any, t reflect.Type) bool {
+	switch t.Kind() {
+	case reflect.Bool, reflect.Float32, reflect.Float64,
+		reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
+		reflect.Slice, reflect.Array, reflect.Map:
+		typ, typed := schema[schemaKeyType]
+		return !typed || typ == schemaTypeString
+	default:
+		return false
+	}
+}
+
+// isQuoted reports whether json:",string" writes a t as its number or boolean in quotes, whatever text the validator is
+// handed for it. A type that marshals itself keeps its own form, and the option does nothing for a list or a map.
+func isQuoted(t reflect.Type) bool {
+	switch t.Kind() {
+	case reflect.Slice, reflect.Array, reflect.Map:
+		return false
+	default:
+		return !marshalsItself(t)
+	}
+}
+
+// handsValue reports whether the validator asks a typ for the value to compare, which is taken to be the form it is
+// written in. As in the validator, every pointer level counts, and a method of the pointer only behind a pointer.
+func handsValue(typ reflect.Type) bool {
+	for range maxPointerDepth {
+		if typ.Implements(validatorValuerType) {
+			return true
+		}
+		if typ.Kind() != reflect.Pointer {
+			break
+		}
+		typ = typ.Elem()
+	}
+	return false
 }
 
 // dive is the target for the elements of a list or the values of a map, which the rules after
@@ -980,7 +1074,7 @@ func (t validateTarget) dive() validateTarget {
 	if t.typ != nil {
 		switch typ := derefType(t.typ); typ.Kind() {
 		case reflect.Slice, reflect.Array, reflect.Map:
-			return newValidateTarget(element, typ.Elem())
+			return newValidateTarget(element, typ.Elem(), false)
 		default:
 		}
 	}
@@ -1021,10 +1115,10 @@ func (t *validateTarget) apply(key, value string) {
 		t.bound(value, lowerBound)
 		t.bound(value, upperBound)
 	case ruleOneOf:
-		if !t.comparedAsJSON() {
+		values := splitRuleParams(value)
+		if !t.comparedWith(t.holdsOneOf, values...) {
 			return
 		}
-		values := splitRuleParams(value)
 		enum := make([]any, len(values))
 		for i, v := range values {
 			enum[i] = inferExampleValue(v, t.schema)
@@ -1072,9 +1166,52 @@ func (t *validateTarget) apply(key, value string) {
 }
 
 // comparedAsJSON reports whether the validator compares the value the schema describes: it compares a byte slice by
-// its length, whatever text it is written as, and a json:",string" number as a number, not the quoted text.
+// its length, whatever text it is written as, and a value with a form of its own as its Go kind.
 func (t *validateTarget) comparedAsJSON() bool {
-	return !t.bytes && !t.numeric
+	return !t.bytes && !t.ownForm
+}
+
+// comparedWith reports whether the values of a oneof, eq or ne rule are compared with the value the schema describes.
+// One that holds refuses, such as "debug" for a number, can only be meant for the text that a function given to the
+// validator's RegisterCustomTypeFunc makes of the Go value: without one the validator panics on it or never matches.
+func (t *validateTarget) comparedWith(holds func(string) bool, values ...string) bool {
+	if t.comparedAsJSON() {
+		return true
+	}
+	return t.ownForm && !t.quoted && slices.ContainsFunc(values, func(value string) bool { return !holds(value) })
+}
+
+// holdsOperand reports whether the validator can read value for eq and ne on a number, a boolean, a list or a map.
+func (t *validateTarget) holdsOperand(value string) bool {
+	var err error
+	switch typ := derefType(t.typ); typ.Kind() {
+	case reflect.Bool:
+		_, err = strconv.ParseBool(value)
+	case reflect.Array:
+		_, err = strconv.ParseInt(value, 0, 64)
+	default:
+		_, ok := ruleOperand(value, typ)
+		return ok
+	}
+	return err == nil
+}
+
+// holdsOneOf is holdsOperand for oneof, which compares an integer with its plain decimal text and panics on the other
+// kinds. A schema without a type may stand for a number, which no text describes, so it is read as for eq.
+func (t *validateTarget) holdsOneOf(value string) bool {
+	if t.schema[schemaKeyType] != schemaTypeString {
+		return t.holdsOperand(value)
+	}
+	switch derefType(t.typ).Kind() {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		n, err := strconv.ParseInt(value, 10, 64)
+		return err == nil && strconv.FormatInt(n, 10) == value
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		n, err := strconv.ParseUint(value, 10, 64)
+		return err == nil && strconv.FormatUint(n, 10) == value
+	default:
+		return false
+	}
 }
 
 // pattern adds a regular expression to a string, unless it has one: a schema holds a single pattern.
@@ -1088,9 +1225,9 @@ func (t *validateTarget) pattern(expression string) {
 }
 
 // single is the one-value enum a scalar must equal, or nil for a schema that is not a scalar
-// or whose JSON string form is not compared as a string ([]byte length or json:",string" values).
+// or whose JSON form is not the value compared ([]byte lengths and values with a form of their own).
 func (t *validateTarget) single(value string) []any {
-	if !t.comparedAsJSON() {
+	if !t.comparedWith(t.holdsOperand, value) {
 		return nil
 	}
 	switch t.schema[schemaKeyType] {
@@ -1116,7 +1253,7 @@ func (t *validateTarget) equal(value string) {
 
 func (t *validateTarget) bound(value string, side boundSide) {
 	switch {
-	case t.numeric:
+	case t.ownForm:
 	case t.base64:
 		if n, ok := byteCount(value, 0); ok {
 			setBound(t.schema, strconv.FormatInt(encodedLength(n), 10), side)
@@ -1130,7 +1267,7 @@ func (t *validateTarget) bound(value string, side boundSide) {
 
 func (t *validateTarget) exclusiveBound(value string, side boundSide) {
 	switch {
-	case t.numeric:
+	case t.ownForm:
 	case t.base64:
 		step := int64(-1)
 		if side == lowerBound {
@@ -1198,24 +1335,6 @@ func isByteArray(t reflect.Type) bool {
 func isByteSlice(t reflect.Type) bool {
 	t = derefType(t)
 	return t.Kind() == reflect.Slice && t.Elem().Kind() == reflect.Uint8
-}
-
-func quotedNumber(field *reflect.StructField) bool {
-	_, options, _ := utils.CutByte(field.Tag.Get("json"), ',')
-	for option := range utils.SplitTrimSeq(options, ',') {
-		if option != "string" {
-			continue
-		}
-		switch derefType(field.Type).Kind() {
-		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
-			reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64,
-			reflect.Float32, reflect.Float64, reflect.Bool:
-			return true
-		default:
-			return false
-		}
-	}
-	return false
 }
 
 func parseFloat(value string) (float64, error) {
@@ -1721,6 +1840,17 @@ func marshalsItself(t reflect.Type) bool {
 		}
 	}
 	return false
+}
+
+// writeOnlyByteList reports whether t is a slice of a byte type that encoding/json writes with the method of each element
+// but cannot read back that way, as the type has no UnmarshalJSON or UnmarshalText. A request body takes base64 there,
+// unless the slice has an UnmarshalJSON of its own.
+func writeOnlyByteList(t reflect.Type) bool {
+	if t.Kind() != reflect.Slice || t.Elem().Kind() != reflect.Uint8 || implementsMarshaler(t, jsonUnmarshalerType) {
+		return false
+	}
+	elem := t.Elem()
+	return marshalsItself(elem) && !implementsMarshaler(elem, jsonUnmarshalerType) && !implementsMarshaler(elem, textUnmarshalerType)
 }
 
 // enumType names the JSON Schema type all the enum's values share. An enum that allows null names none: a

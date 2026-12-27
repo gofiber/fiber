@@ -257,3 +257,42 @@ func Test_CSRF_validateExtractorSecurity_NilConfig(t *testing.T) {
 	t.Parallel()
 	require.NotPanics(t, func() { validateExtractorSecurity(nil) })
 }
+
+func Test_CSRF_CookieConfig_Validation(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name   string
+		reason string
+		config Config
+	}{
+		{name: "default name", config: Config{}},
+		{name: "valid name, domain and path", config: Config{CookieName: "__Secure-csrf", CookieDomain: "example.com", CookiePath: "/app"}},
+		{name: "leading dot in domain", config: Config{CookieDomain: ".example.com"}},
+		{name: "localhost domain", config: Config{CookieDomain: "localhost"}},
+		{name: "space in name", config: Config{CookieName: "csrf token"}, reason: "Cookie.Name"},
+		{name: "semicolon in name", config: Config{CookieName: "csrf;x"}, reason: "Cookie.Name"},
+		{name: "port in domain", config: Config{CookieDomain: "localhost:3000"}, reason: "Cookie.Domain"},
+		{name: "space in domain", config: Config{CookieDomain: "exa mple.com"}, reason: "Cookie.Domain"},
+		{name: "semicolon in path", config: Config{CookiePath: "/a;b"}, reason: "Cookie.Path"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if tc.reason == "" {
+				require.NotPanics(t, func() { New(tc.config) })
+				return
+			}
+			defer func() { require.Contains(t, recover(), tc.reason) }()
+			New(tc.config)
+		})
+	}
+}
+
+// conventions:ignore parallel: changes the package-global ConfigDefault, which other tests read
+func Test_CSRF_CookieConfig_Validation_ConfigDefault(t *testing.T) { //nolint:paralleltest // changes ConfigDefault
+	original := ConfigDefault
+	defer func() { ConfigDefault = original }()
+	ConfigDefault.CookieDomain = "localhost:3000"
+	defer func() { require.Contains(t, recover(), "Cookie.Domain") }()
+	New()
+}
