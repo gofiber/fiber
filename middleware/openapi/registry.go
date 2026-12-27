@@ -162,7 +162,7 @@ func (reg *schemaRegistry) itemSchemas() bool {
 // ref registers a named struct type and returns a reference to it. The name is claimed first so
 // self-referencing types do not recurse; the component is built independent of registration order.
 func (reg *schemaRegistry) ref(t reflect.Type) map[string]any {
-	key := schemaKey{t: t, tag: reg.tagKey(), request: reg.request && reg.requestSpecific(t), strict: reg.strictFor(t), typed: reg.hidesFields(t) || reg.readsArrayAsObject(t)}
+	key := schemaKey{t: t, tag: reg.tagKey(), request: reg.request && reg.requestSpecific(t), strict: reg.strictFor(t), typed: reg.hidesFields(t)}
 	key.parameter = key.request && reg.parameter
 	if hasCustomSchema(t, reg) && len(customSchemaModels(t, reg)) == 0 {
 		key.tag, key.typed = tagJSON, false // the same schema under every tag

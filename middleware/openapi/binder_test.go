@@ -1430,23 +1430,49 @@ func Test_OpenAPI_CBORArrayOfASelfDecodingTypedRequest(t *testing.T) {
 	}
 }
 
-func Test_OpenAPI_CBORArrayOfATypedRequestIsAnObject(t *testing.T) {
+type typedArray struct {
+	_     struct{}         `cbor:",toarray"` //nolint:revive // the encoder reads this tag
+	Query string           `query:"q"`
+	Name  string           `json:"name"`
+	Items []typedArrayItem `json:"items"`
+}
+
+type typedArrayItem struct {
+	_     struct{} `cbor:",toarray"` //nolint:revive // the encoder reads this tag
+	Token string   `header:"X-Token"`
+	ID    int      `json:"id"`
+}
+
+func Test_OpenAPI_TypedCBORArrays(t *testing.T) {
 	t.Parallel()
 	app := fiber.New(fiber.Config{CBOREncoder: cbor.Marshal, CBORDecoder: cbor.Unmarshal})
-	Typed(app, fiber.MethodPost, "/x", func(_ fiber.Ctx, req *cborRow) (*cborRow, error) { return req, nil },
-		WithProduces(fiber.MIMEApplicationCBOR)).Accepts(cborRow{}, fiber.MIMEApplicationCBOR)
+	Typed(app, fiber.MethodPost, "/x", func(_ fiber.Ctx, req *typedArray) (*userResponse, error) {
+		return &userResponse{Echo: fmt.Sprintf("%s|%s|%+v", req.Query, req.Name, req.Items)}, nil
+	}).Accepts(typedArray{}, fiber.MIMEApplicationCBOR)
+	item := typedArrayItem{Token: "body", ID: 7}
+	object := map[string]any{"name": "a", "items": []typedArrayItem{item}, "Query": "body"}
+	for name, tc := range map[string]struct {
+		body   any
+		status int
+	}{
+		"array":        {body: typedArray{Query: "body", Name: "a", Items: []typedArrayItem{item}}, status: fiber.StatusOK},
+		"object":       {body: object, status: fiber.StatusOK},
+		"short array":  {body: []any{"a"}, status: fiber.StatusBadRequest},
+		"not a struct": {body: 1, status: fiber.StatusBadRequest},
+	} {
+		body, err := cbor.Marshal(tc.body)
+		require.NoError(t, err)
+		req := httptest.NewRequest(fiber.MethodPost, "/x?q=query", bytes.NewReader(body))
+		req.Header.Set(fiber.HeaderContentType, fiber.MIMEApplicationCBOR)
+		resp := apptest.Expect(t, app, req, tc.status)
+		if tc.status == fiber.StatusOK {
+			// The query and the header of the body are not the ones of the request.
+			require.JSONEq(t, `{"echo":"query|a|[{_:{} Token: ID:7}]"}`, apptest.Body(t, resp), name)
+		}
+	}
 	spec := modelSpec(t, app)
 	_, schema := formEntry(t, spec, "/x", fiber.MIMEApplicationCBOR)
-	require.Equal(t, map[string]any{"id": integerSchema}, schema["properties"])
-	require.Equal(t, "array", componentsOf(t, spec)["cborRow_cbor"]["type"], "the response is an array")
-
-	// The view a typed route decodes its request into does not have the option.
-	body, err := cbor.Marshal(map[string]int{"id": 1})
-	require.NoError(t, err)
-	req := httptest.NewRequest(fiber.MethodPost, "/x", bytes.NewReader(body))
-	req.Header.Set(fiber.HeaderContentType, fiber.MIMEApplicationCBOR)
-	req.Header.Set(fiber.HeaderAccept, fiber.MIMEApplicationCBOR)
-	require.Equal(t, "\x81\x01", apptest.Body(t, apptest.Expect(t, app, req, fiber.StatusOK)))
+	require.Len(t, schema["prefixItems"], 3)
 }
 
 // expectWireType checks that the body of mediaType documents the property "value" of model as want, that marshal writes

@@ -595,7 +595,8 @@ type typedBinding struct {
 	// type that decodes itself, or one a cycle kept from being rebuilt. Those fields are cleared after decoding.
 	paramOnly  paramOnlyTypes
 	hiddenJSON hiddenJSONTypes
-	root       reflect.Type // the request type, when it decodes its own JSON (json.Unmarshaler); nil otherwise
+	root       reflect.Type  // the request type, when it decodes its own JSON (json.Unmarshaler); nil otherwise
+	array      *typedBinding // reads a CBOR array into the request type, when cbor writes it as one; nil otherwise
 	locations  []*locationView
 	strict     bool // the JSON body rejects unknown fields
 }
@@ -643,20 +644,43 @@ func newTypedBinding(t reflect.Type, method string) *typedBinding {
 	switch {
 	case reflect.PointerTo(t).Implements(jsonUnmarshalerType):
 		// Its own UnmarshalJSON decides which keys mean what, so the body is decoded into the type itself.
-		binding.root = t
-		binding.paramOnly = newParamOnlyTypes()
-		binding.paramOnly.mark(t)
-		binding.paramOnly.prepare(t)
-		binding.hiddenJSON = newHiddenJSONTypes(t)
+		binding.decodeInto(t)
 		if binding.body == nil {
 			binding.body = &sourceView{} // each field is behind an unfillable embedded pointer, so none is copied
 		}
 	case binding.body != nil:
 		binding.paramOnly = binding.body.isolateNested()
 		binding.hiddenJSON = newHiddenJSONTypes(binding.body.typ)
+		if writtenAsArray(t) {
+			// The items of the array are told apart by their place, which a view without some of the fields changes.
+			binding.array = &typedBinding{body: binding.body}
+			binding.array.decodeInto(t)
+		}
 	default:
 	}
 	return binding
+}
+
+// decodeInto has the body decoded into the request type t itself, whose parameter-only fields are cleared after.
+func (b *typedBinding) decodeInto(t reflect.Type) {
+	b.root = t
+	b.paramOnly = newParamOnlyTypes()
+	b.paramOnly.mark(t)
+	b.paramOnly.prepare(t)
+	b.hiddenJSON = newHiddenJSONTypes(t)
+}
+
+// forBody is the binding that decodes the body: that of the CBOR array for any CBOR body but an object, which the view
+// reads.
+func (b *typedBinding) forBody(bind *fiber.Bind) *typedBinding {
+	if b.array == nil || b.strict || bind.DecoderMediaType() != fiber.MIMEApplicationCBOR {
+		return b
+	}
+	const majorTypeMap = 5
+	if body, err := bind.BodyBytes(); err != nil || len(body) == 0 || body[0]>>5 == majorTypeMap {
+		return b
+	}
+	return b.array
 }
 
 // binds reports whether the route binds anything from the request, and so documents the 400 it answers to a request
@@ -826,10 +850,14 @@ func (b *typedBinding) bind(c fiber.Ctx, req any) (fieldSources, error) {
 		}
 		hasBody = present
 	}
-	if hasBody && b.root != nil {
-		decoded := reflect.New(b.root)
+	decoder := b
+	if hasBody {
+		decoder = b.forBody(bind)
+	}
+	if hasBody && decoder.root != nil {
+		decoded := reflect.New(decoder.root)
 		mediaType := fiber.MIMEApplicationJSON
-		if b.strict {
+		if decoder.strict {
 			body, err := readJSONBody(c)
 			if err != nil {
 				return nil, err
@@ -843,14 +871,14 @@ func (b *typedBinding) bind(c fiber.Ctx, req any) (fieldSources, error) {
 			}
 			mediaType = bind.DecoderMediaType()
 		}
-		b.paramOnly.clearIn(decoded.Elem())
-		b.hiddenJSON.clearIn(decoded.Elem(), mediaType)
+		decoder.paramOnly.clearIn(decoded.Elem())
+		decoder.hiddenJSON.clearIn(decoded.Elem(), mediaType)
 		// Only the body's fields: a parameter field its UnmarshalJSON set is left to the parameter's source.
-		b.body.copyFieldsInto(dst, decoded.Elem(), sources)
+		decoder.body.copyFieldsInto(dst, decoded.Elem(), sources)
 	} else if hasBody {
-		view := reflect.New(b.body.typ)
+		view := reflect.New(decoder.body.typ)
 		mediaType := fiber.MIMEApplicationJSON
-		if b.strict {
+		if decoder.strict {
 			if err := decodeStrictJSON(c, view.Interface()); err != nil {
 				return nil, err
 			}
@@ -860,9 +888,9 @@ func (b *typedBinding) bind(c fiber.Ctx, req any) (fieldSources, error) {
 			}
 			mediaType = bind.DecoderMediaType()
 		}
-		b.paramOnly.clearIn(view.Elem())
-		b.hiddenJSON.clearIn(view.Elem(), mediaType)
-		b.body.copyInto(dst, view.Elem(), sources, locationBody)
+		decoder.paramOnly.clearIn(view.Elem())
+		decoder.hiddenJSON.clearIn(view.Elem(), mediaType)
+		decoder.body.copyInto(dst, view.Elem(), sources, locationBody)
 	}
 	for _, source := range b.locations {
 		view := reflect.New(source.view.typ)
@@ -1459,6 +1487,11 @@ func (b *bodyTypes) rebuildKind(t reflect.Type) (reflect.Type, bool) {
 }
 
 func (b *bodyTypes) rebuildStruct(t reflect.Type) (reflect.Type, bool) {
+	if writtenAsArray(t) {
+		// A rebuilt struct has neither the option nor all the items of the array.
+		b.paramOnly.mark(t)
+		return t, false
+	}
 	fields := make([]reflect.StructField, 0, t.NumField())
 	changed := false
 	for i := range t.NumField() {
