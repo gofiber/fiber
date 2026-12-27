@@ -163,6 +163,15 @@ type storedCookie struct {
 	isHostOnly  bool
 }
 
+// rewrite records write seq, which replaces the cookie, before its new value is copied in. RFC 6265 Section 5.3 evicts
+// an expired cookie, so what replaces one is a new cookie.
+func (sc *storedCookie) rewrite(seq uint64, isHostOnly bool, now time.Time) {
+	if expire := sc.cookie.Expire(); !expire.Equal(fasthttp.CookieExpireUnlimited) && expire.Before(now) {
+		sc.creationSeq = seq
+	}
+	sc.seq, sc.isHostOnly = seq, isHostOnly
+}
+
 type cookieDomainAcceptance struct {
 	domain     string
 	isHostOnly bool
@@ -289,13 +298,7 @@ func (cj *CookieJar) cookiesForRequest(host string, path []byte, secure bool) []
 				// fasthttp.Cookie has no host-only flag: a copy keeping Domain would come back through Set for every subdomain.
 				nc.SetDomain("")
 			}
-			creationSeq := sc.creationSeq
-			if creationSeq == 0 {
-				// Keep entries constructed before creationSeq was introduced
-				// deterministic, including entries made directly by package tests.
-				creationSeq = sc.seq
-			}
-			matched = append(matched, matchedCookie{cookie: nc, creationSeq: creationSeq})
+			matched = append(matched, matchedCookie{cookie: nc, creationSeq: sc.creationSeq})
 		}
 		if len(kept) == 0 {
 			cj.deleteHostLocked(domain)
@@ -475,11 +478,7 @@ func (cj *CookieJar) setByHostAndPath(host, requestPath []byte, cookies ...*fast
 		} else {
 			for i := range hostCookies {
 				if hostCookies[i].cookie == existing {
-					hostCookies[i].isHostOnly = isHostOnly
-					hostCookies[i].seq = seq
-					if hostCookies[i].creationSeq == 0 {
-						hostCookies[i].creationSeq = seq
-					}
+					hostCookies[i].rewrite(seq, isHostOnly, now)
 					break
 				}
 			}
@@ -1019,11 +1018,7 @@ func (cj *CookieJar) storeCookiesFromResp(host, path []byte, secure bool, resp *
 		} else {
 			for i := range cookies {
 				if cookies[i].cookie == c {
-					cookies[i].isHostOnly = isHostOnly
-					cookies[i].seq = seq
-					if cookies[i].creationSeq == 0 {
-						cookies[i].creationSeq = seq
-					}
+					cookies[i].rewrite(seq, isHostOnly, now)
 					break
 				}
 			}

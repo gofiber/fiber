@@ -68,7 +68,7 @@ func clientTestCStored(key string, expire time.Time, seq uint64) storedCookie {
 	c.SetValue("v")
 	c.SetExpire(expire)
 
-	return storedCookie{cookie: c, seq: seq, isHostOnly: true}
+	return storedCookie{cookie: c, seq: seq, creationSeq: seq, isHostOnly: true}
 }
 
 // clientTestCPairs renders cookies as "name=value" and returns them to the pool.
@@ -1344,6 +1344,35 @@ func Test_CookieJar_ReplacingCookieKeepsCreationOrder(t *testing.T) {
 	// Both cookies have the same path. The Domain cookie was created first,
 	// so its replacement must remain first and be the value sent on the wire.
 	require.Equal(t, "sid=DOMAIN-UPDATED", cookieHeaderFor(jar, "http://sub.example.com/"))
+}
+
+func Test_CookieJar_ReplacingExpiredCookieIsNew(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		renew func(jar *CookieJar)
+		name  string
+	}{
+		{name: "response", renew: func(jar *CookieJar) {
+			clientTestCReceive(jar, "sub.example.com", "/", "sid=DOMAIN-NEW; Domain=example.com; Path=/")
+		}},
+		{name: "SetByHost", renew: func(jar *CookieJar) {
+			c := &fasthttp.Cookie{}
+			require.NoError(t, c.Parse("sid=DOMAIN-NEW; Domain=example.com; Path=/"))
+			jar.SetByHost([]byte("sub.example.com"), c)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			jar := clientTestCJar(t)
+			clientTestCReceive(jar, "sub.example.com", "/", "sid=DOMAIN; Domain=example.com; Path=/")
+			clientTestCReceive(jar, "sub.example.com", "/", "sid=HOST; Path=/")
+			jar.hostCookies["example.com"][0].cookie.SetExpire(time.Now().Add(-time.Minute))
+
+			tc.renew(jar)
+
+			require.Equal(t, "sid=HOST", cookieHeaderFor(jar, "http://sub.example.com/"))
+		})
+	}
 }
 
 // cookieHeaderFor renders the Cookie header the jar would put on a request.
