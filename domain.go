@@ -38,12 +38,33 @@ func (p *domainParams) clone() *domainParams {
 	return &domainParams{names: p.names, values: values}
 }
 
+// enclosingParams are the params a Domain router stores for the handlers of another one it encloses, which take them
+// over. A type of its own tells them from the params another route of the request left behind.
+type enclosingParams domainParams
+
 // domainCheckResult caches a domain match result for a single request.
 // It stores the matched domain params (if any) alongside the match status
 // to avoid allocating a new domainParams struct for every handler invocation.
 type domainCheckResult struct {
 	params    *domainParams // pre-built params (nil if no params or no match)
+	outer     *domainParams // enclosing params that joined was built with
+	joined    *domainParams // params followed by outer
 	isMatched bool
+}
+
+// join returns the params of the result followed by outer.
+func (r *domainCheckResult) join(outer *domainParams) *domainParams {
+	if r.params == nil {
+		return outer
+	}
+	if r.outer != outer {
+		r.outer = outer
+		r.joined = &domainParams{
+			names:  slices.Concat(r.params.names, outer.names),
+			values: slices.Concat(r.params.values, outer.values),
+		}
+	}
+	return r.joined
 }
 
 // CtxCopyOmits leaves the result out of a copy of the request, for its params point into the request's memory.
@@ -293,7 +314,9 @@ var _ Router = (*domainRouter)(nil)
 // route-merging behavior (combining handlers from multiple registrations into
 // one route) cannot cause a non-domain handler to be skipped.
 // domainCheckResult objects are cached per-request in c.Locals() to avoid redundant hostname parsing.
-func (d *domainRouter) wrapHandlers(handlers []Handler) []Handler {
+//
+// encloses says that the handlers are wrapped by another domain router already.
+func (d *domainRouter) wrapHandlers(handlers []Handler, encloses bool) []Handler { //nolint:revive // flag-parameter: only domainRoutes wraps wrapped handlers
 	if len(handlers) == 0 {
 		return handlers
 	}
@@ -306,6 +329,8 @@ func (d *domainRouter) wrapHandlers(handlers []Handler) []Handler {
 	for i, h := range handlers {
 		origHandler := h
 		result[i] = func(c Ctx) error {
+			enclosing, isEnclosed := c.Locals(domainLocalsKey).(*enclosingParams)
+
 			// Check if we already matched this domain on this request.
 			var check *domainCheckResult
 			if cached, ok := c.Locals(cacheKey).(*domainCheckResult); ok {
@@ -327,12 +352,23 @@ func (d *domainRouter) wrapHandlers(handlers []Handler) []Handler {
 			}
 
 			if !check.isMatched {
+				if isEnclosed {
+					setLocal(c, domainLocalsKey, (*domainParams)(enclosing))
+				}
 				return c.Next()
 			}
 
 			// Reuse the cached domainParams (or nil to clear stale values)
 			// instead of allocating a new struct per handler invocation.
-			setLocal(c, domainLocalsKey, check.params)
+			params := check.params
+			if isEnclosed {
+				params = check.join((*domainParams)(enclosing))
+			}
+			if encloses && params != nil {
+				setLocal(c, domainLocalsKey, (*enclosingParams)(params))
+			} else {
+				setLocal(c, domainLocalsKey, params)
+			}
 
 			return origHandler(c)
 		}
@@ -427,10 +463,7 @@ func (d *domainRouter) mount(prefix string, subApp *App) Router {
 	}
 
 	// Normalize the mount path
-	mountPath = utils.TrimRight(mountPath, '/')
-	if mountPath == "" {
-		mountPath = "/"
-	}
+	mountPath = mountPrefix(mountPath)
 
 	// Create a wrapper app so that the original sub-app is not mutated.
 	// This allows the same sub-app to be reused (e.g., mounted on multiple
@@ -705,8 +738,8 @@ func (d *domainRouter) domainRoutes(dst, src *App, walk *domainClone) [][]*Route
 			if walk.prefix != "" {
 				dst.addPrefixToRoute(walk.prefix, clonedRoute, src.config.RegexHandler, walk.constraints, constraints...)
 			}
-			clonedRoute.docHandlers = clonedRoute.InnerHandlers()
-			clonedRoute.Handlers = d.wrapHandlers(clonedRoute.Handlers)
+			clonedRoute.docHandlers = slices.Clip(clonedRoute.InnerHandlers())
+			clonedRoute.Handlers = d.wrapHandlers(clonedRoute.Handlers, len(clonedRoute.hosts) > 0)
 			clonedRoute.hosts = append(slices.Clone(clonedRoute.hosts), d.matcher)
 
 			// Record the app the route came from, so a request that runs it
