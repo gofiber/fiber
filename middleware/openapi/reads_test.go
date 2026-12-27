@@ -564,7 +564,7 @@ func Test_OpenAPI_LearnKnownReadAllocatesNothing(t *testing.T) {
 	fctx.Request.SetRequestURI("/x/7?page=2")
 	serve := func() { handler(fctx); fctx.ResetUserValues() }
 	serve()
-	require.Zero(t, apptest.FewestAllocs(3, 100, serve))
+	require.Zero(t, apptest.FewestAllocs(200, 1, serve)) // an average would count what sync.Pool drops under the race detector
 	require.NotZero(t, learnedRevision(app))
 }
 
