@@ -59,6 +59,18 @@ type Locker interface {
 Whoever sends a stored key with the method, host and path it was stored for receives the response stored for it, whatever the user of their request and, unless `Fingerprint` is set, whatever its query or body: its status, its body and every header the config keeps. The default validator checks only the length, so `00000000-0000-0000-0000-000000000000` passes. Have clients draw keys from a cryptographically secure random source, such as a version 4 UUID, and never derive one from a counter, a timestamp or an identifier like a user ID that another client can guess. When responses differ per user, set `KeyScope` to something that identifies the caller, so that a key someone else sent or guessed returns nothing stored for you. If you name a cookie in `KeepResponseHeaders`, scope the keys too: an unscoped replay would hand that cookie to whoever sends the key. Only the cookies are left out by default. A session or token carried in another response header, such as the session ID the session middleware writes to the header it reads it from, is stored and replayed like any header: list the headers to replay in `KeepResponseHeaders` so that it is left out, or scope the keys.
 :::
 
+:::caution Put timeout in front
+Register the [timeout](./timeout.md) middleware before this one. A timed-out handler can keep running after the client got its `503`. With `timeout` in front, this middleware waits for that handler: it holds the lock until the handler ends and then stores its response for the retry. In the other order it sees the timeout error instead, stores nothing and releases the lock, so a retry runs the handler again, even while the first run is still going.
+
+```go
+app.Post("/payments", timeout.New(idempotency.New(), timeout.Config{
+    Timeout: 5 * time.Second,
+}), createPayment)
+```
+
+A handler that stops at the deadline and returns an error has no response stored in either order, so a retry runs it again.
+:::
+
 ## Differences from the Draft
 
 * A value that is not in double quotes is read as the key as it is, as earlier versions read it, although the draft defines the field as a Structured Field String only. Clients that send a bare UUID keep working.
@@ -84,6 +96,7 @@ import (
     "github.com/gofiber/fiber/v3"
     "github.com/gofiber/fiber/v3/middleware/basicauth"
     "github.com/gofiber/fiber/v3/middleware/idempotency"
+    "github.com/gofiber/fiber/v3/middleware/timeout"
 )
 ```
 
