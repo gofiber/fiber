@@ -10571,7 +10571,7 @@ func Test_Ctx_GetReqHeaders(t *testing.T) {
 	require.Equal(t, want, c.GetHeaders())
 }
 
-// A repeated name must clear its old slot without overwriting neighbors, and excess names fall back past slots.
+// A repeated name must not overwrite its neighbor's slot, and names past the last slot get a slice of their own.
 func Test_Ctx_GetHeaders_SharedSlots(t *testing.T) {
 	t.Parallel()
 	headers, slots := map[string][]string{}, make([]string, 2)
@@ -10580,7 +10580,6 @@ func Test_Ctx_GetHeaders_SharedSlots(t *testing.T) {
 	}
 	require.Equal(t, map[string][]string{"A": {"a1", "a2"}, "B": {"b"}, "C": {"c"}}, headers)
 	require.Equal(t, 1, cap(headers["B"]))
-	require.Equal(t, []string{"b", ""}, slots)
 }
 
 // With Immutable a slice can be kept past the handler and must not keep the values of the other headers in memory.

@@ -823,19 +823,16 @@ func (app *App) headerString(b []byte) string {
 	return utils.UnsafeString(b)
 }
 
-// Each shared slot has capacity one. A second value moves the first into its own slice.
+// Each shared slot has capacity one, so a second value moves the first into its own slice.
 func appendSharedHeader(headers map[string][]string, slots []string, key, val string) {
-	vals := headers[key]
-	switch i := len(headers); {
-	case vals == nil && i < len(slots):
-		slots[i] = val
-		headers[key] = slots[i : i+1 : i+1]
-	case len(vals) == 1:
-		headers[key] = []string{vals[0], val}
-		vals[0] = ""
-	default:
-		headers[key] = append(vals, val)
+	if i := len(headers); i < len(slots) {
+		if _, ok := headers[key]; !ok {
+			slots[i] = val
+			headers[key] = slots[i : i+1 : i+1]
+			return
+		}
 	}
+	headers[key] = append(headers[key], val)
 }
 
 // GetHeaders (a.k.a GetReqHeaders) returns the HTTP request headers.
