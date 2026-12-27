@@ -484,7 +484,11 @@ func (r *DefaultRes) Cookie(cookie *Cookie) {
 		wireValue = `"` + wireValue + `"`
 	}
 	fcookie.SetValue(wireValue)
-	fcookie.SetPath(hc.Path)
+	// Before SetPath, as it sets the path to "/" itself. A browser refuses a __Host- cookie with any other path.
+	fcookie.SetPartitioned(hc.Partitioned)
+	if !hc.Partitioned || !utils.HasPrefixFold(hc.Name, "__Host-") {
+		fcookie.SetPath(hc.Path)
+	}
 	fcookie.SetDomain(hc.Domain)
 
 	if !c.SessionOnly {
@@ -496,8 +500,6 @@ func (r *DefaultRes) Cookie(cookie *Cookie) {
 	fcookie.SetHTTPOnly(hc.HttpOnly)
 
 	fcookie.SetSameSite(sameSite.FastHTTPMode)
-
-	fcookie.SetPartitioned(hc.Partitioned)
 
 	// Set resp header
 	header := &r.c.fasthttp.Response.Header
