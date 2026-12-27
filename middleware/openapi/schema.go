@@ -752,7 +752,7 @@ func (reg *schemaRegistry) fits(value any, schema map[string]any, isPart bool, r
 	case string:
 		if schema[schemaKeyFormat] == formatByte {
 			_, err := base64.StdEncoding.DecodeString(value)
-			return err == nil
+			return err == nil && allows(schemaTypeString)
 		}
 		return allows(schemaTypeString)
 	case []any:

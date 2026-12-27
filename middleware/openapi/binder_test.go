@@ -1714,6 +1714,8 @@ func Test_OpenAPI_ExampleFitsSchema(t *testing.T) {
 		{value: 1.0, schema: scalars, fits: true},
 		{value: 1.5, schema: scalars},
 		{value: true, schema: scalars},
+		{value: "YQ==", schema: map[string]any{"type": "string", "format": "byte"}, fits: true},
+		{value: "YQ==", schema: map[string]any{"type": "integer", "format": "byte"}},
 		{value: map[string]any{"on": true, "id": 1.0}, schema: parts, fits: true},
 		{value: map[string]any{"on": true, "id": "a"}, schema: parts},
 		{value: map[string]any{"id": 1.0, "label": "a"}, schema: labels, fits: true},
