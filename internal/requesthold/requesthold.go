@@ -154,6 +154,7 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 			rec := recover()
 			// After a hijack the connection is the handler's, and the RequestCtx may serve another request.
 			if rec == nil && !hc.writer.tookOver() {
+				hc.writer.ended.Store(true)
 				hc.writer.carried.returned(w.Header())
 			}
 			hc.recordPanic(rec)
@@ -208,7 +209,7 @@ type watchedWriter struct {
 	hold     *hold         // the hold of the request, nil when there is none
 	carried  carriedHeader // the header the Fiber handlers in front left on the response
 	hijacked atomic.Bool   // the handler took the connection over
-	ended    atomic.Bool   // the handler panicked: the response is no longer its to flush
+	ended    atomic.Bool   // the handler returned or panicked: the response is no longer its to flush
 }
 
 // tookOver reports whether the handler took the connection over, which is when fasthttpadaptor reads the RequestCtx
@@ -243,8 +244,9 @@ func (w *watchedWriter) Write(p []byte) (int, error) {
 }
 
 // Flush flushes as fasthttpadaptor's writer does, which streams the response from the first flush on. Once the handler
-// panicked it does nothing: a first flush there races with the close of that writer, then waits for a stream forever.
-// That is asked after settle, which waits for a panic, a hijack or a return that came first.
+// returned or panicked it does nothing: a first flush there races with the close of that writer, and then waits for a
+// stream forever or starts one that never ends. That is asked after settle, which waits for a panic, a hijack or a
+// return that came first.
 func (w *watchedWriter) Flush() {
 	flusher, ok := w.ResponseWriter.(http.Flusher)
 	if !ok {

@@ -287,6 +287,31 @@ func Test_HTTPHandler_ResponseHeaderSetInFront_PanicThenFlush(t *testing.T) {
 	}
 }
 
+// Test_HTTPHandler_FlushAfterReturn pins that the first flush of a goroutine that outlives its handler returns, with and
+// without a header set in front.
+func Test_HTTPHandler_FlushAfterReturn(t *testing.T) {
+	t.Parallel()
+	for _, front := range []bool{false, true} {
+		answered, flushed := make(chan struct{}), make(chan struct{})
+		app := fiber.New()
+		app.Get("/", func(c fiber.Ctx) error {
+			if front {
+				c.Set("X-Front", "a")
+			}
+			return c.Next()
+		}, HTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			go func() {
+				defer close(flushed)
+				<-answered
+				assert.NoError(t, http.NewResponseController(w).Flush())
+			}()
+		}))
+		apptest.Expect(t, app, "/", fiber.StatusOK)
+		close(answered)
+		apptest.Recv(t, flushed, 2*time.Second, "the flush did not return")
+	}
+}
+
 // Test_HTTPHandler_ResponseHeaderSetInFront_Interim pins that the fields set in front are sent though the handler clears
 // its header after an interim response, as httputil.ReverseProxy does, and that it can still remove one after it.
 func Test_HTTPHandler_ResponseHeaderSetInFront_Interim(t *testing.T) {
