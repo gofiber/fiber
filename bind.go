@@ -564,7 +564,21 @@ func (b *Bind) sentURI(out any) error {
 
 	params := b.ctx.Route().Params
 	leftOut := func(name string) bool {
-		return b.ctx.Params(name) == "" && !hasURIOption(reflect.TypeOf(out).Elem(), name)
+		if b.ctx.Params(name) != "" {
+			return false
+		}
+		t := reflect.TypeOf(out).Elem()
+		if hasURIOption(t, name) {
+			return false
+		}
+		// A field may tag the first wildcard or plus parameter by its Params alias.
+		switch name {
+		case "*1":
+			return !hasURIOption(t, "*")
+		case "+1":
+			return !hasURIOption(t, "+")
+		}
+		return true
 	}
 	if slices.ContainsFunc(params, leftOut) {
 		params = slices.DeleteFunc(slices.Clone(params), leftOut)

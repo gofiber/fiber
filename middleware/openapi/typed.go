@@ -1187,7 +1187,7 @@ func untaggedName(field *reflect.StructField, tag string) string {
 		}
 	}
 	if t := derefType(field.Type); t.Kind() == reflect.Struct {
-		if xmlName, ok := t.FieldByName("XMLName"); ok && len(xmlName.Index) == 1 {
+		if xmlName, ok := t.FieldByName(xmlRootField); ok && len(xmlName.Index) == 1 {
 			if name, _, _ := strings.Cut(xmlName.Tag.Get(tagXML), ","); name != "" {
 				return name
 			}
