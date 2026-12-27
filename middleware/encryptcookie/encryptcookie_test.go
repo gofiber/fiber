@@ -891,6 +891,35 @@ func Test_Middleware_LeavesTimedOutResponse(t *testing.T) {
 	require.Equal(t, "plain", string(cookie.Value()), "the timed-out handler still owns the response")
 }
 
+// Behind timeout the timed-out handler is done when c.Next returns, and a middleware in between, such as idempotency,
+// may store its response for a retry.
+func Test_Middleware_EncryptsTimedOutResponseBehindTimeout(t *testing.T) {
+	t.Parallel()
+	key := GenerateKey(32)
+	stored := make(chan string, 1)
+	app := fiber.New()
+	app.Use(timeout.New(func(c fiber.Ctx) error {
+		err := c.Next()
+		stored <- string(c.Response().Header.PeekCookie("late"))
+		return err
+	}, timeout.Config{Timeout: 10 * time.Millisecond}), New(Config{Key: key}))
+	app.Get("/", func(c fiber.Ctx) error {
+		<-c.Context().Done()
+		for !c.IsAbandoned() {
+			time.Sleep(time.Millisecond)
+		}
+		c.Cookie(&fiber.Cookie{Name: "late", Value: "plain"})
+		return nil
+	})
+
+	apptest.Expect(t, app, "/", fiber.StatusServiceUnavailable)
+	var cookie fasthttp.Cookie
+	require.NoError(t, cookie.Parse(apptest.Recv(t, stored, 5*time.Second)))
+	value, err := DecryptCookie("late", string(cookie.Value()), key)
+	require.NoError(t, err)
+	require.Equal(t, "plain", value)
+}
+
 // Test_KeyedAEAD covers the AEAD the middleware builds once for its key: its
 // output must interoperate with EncryptCookie and DecryptCookie.
 func Test_KeyedAEAD(t *testing.T) {
