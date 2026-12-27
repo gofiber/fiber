@@ -1304,7 +1304,7 @@ func Test_OpenAPI_CBORArrays(t *testing.T) {
 
 // cborKeys has names that only the rules of cbor tell apart: an integer key is no text key, 01 is the key 1, and a tag
 // with nothing but options counts as one.
-type cborKeys struct { //nolint:govet // the test needs this order of the fields
+type cborKeys struct { //nolint:govet // the test needs this order of the fields; betteralign:ignore
 	_         struct{} `cbor:",toarray"` //nolint:revive // the encoder reads this tag
 	Integer   int      `cbor:"1,keyasint"`
 	Text      string   `cbor:"1"` //nolint:revive // the integer key above is another one
