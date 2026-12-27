@@ -643,6 +643,9 @@ func newTypedBinding(t reflect.Type, method string) *typedBinding {
 		return binding
 	}
 	binding.body = newBodyView(t)
+	if binding.body == nil && writtenAsArray(t) {
+		binding.body = &sourceView{typ: reflect.TypeFor[struct{}]()} // only the array may have a field to read
+	}
 	switch {
 	case reflect.PointerTo(t).Implements(jsonUnmarshalerType):
 		// Its own UnmarshalJSON decides which keys mean what, so the body is decoded into the type itself.

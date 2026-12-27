@@ -1507,16 +1507,21 @@ func Test_OpenAPI_TypedCBORArrayValues(t *testing.T) {
 	Typed(app, fiber.MethodPost, "/diamond", func(_ fiber.Ctx, req *typedArrayDiamond) (*userResponse, error) {
 		return &userResponse{Echo: fmt.Sprint(req.CBORDeepC.Part, req.Own)}, nil
 	})
+	Typed(app, fiber.MethodPost, "/deep", func(_ fiber.Ctx, req *cborDiamond) (*userResponse, error) {
+		return &userResponse{Echo: strconv.Itoa(req.CBORDeepC.Part)}, nil
+	})
 	Typed(app, fiber.MethodPost, "/holder", func(_ fiber.Ctx, req *typedArrayHolder) (*userResponse, error) {
 		return &userResponse{Echo: fmt.Sprintf("%s|%d", req.Item.Token, req.Item.ID)}, nil
 	})
 	diamond := typedArrayDiamond{Own: 8}
 	diamond.CBORDeepC.Part = 7
+	deep := cborDiamond{CBORDeepC: diamond.CBORDeepC}
 	for path, tc := range map[string]struct {
 		body any
 		want string
 	}{
 		"/diamond": {body: diamond, want: `{"echo":"7 8"}`},
+		"/deep":    {body: deep, want: `{"echo":"7"}`}, // no other format reads a field of it
 		"/holder":  {body: typedArrayHolder{Item: typedArrayItem{Token: "body", ID: 7}}, want: `{"echo":"|7"}`},
 	} {
 		body, err := cbor.Marshal(tc.body)
