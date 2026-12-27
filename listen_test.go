@@ -1156,6 +1156,7 @@ func Test_Listen_Unix_Banner(t *testing.T) {
 	addrs := map[string]string{"file": filepath.Join(dir, "a.sock")}
 	if runtime.GOOS != "windows" {
 		addrs["file with a colon"] = filepath.Join(dir, "a:b.sock")
+		addrs["file with a trailing colon"] = filepath.Join(dir, "a:")
 	}
 	if runtime.GOOS == "linux" {
 		addrs["abstract"] = "@fiber-test-banner-" + strconv.Itoa(os.Getpid())
@@ -1171,7 +1172,7 @@ func Test_Listen_Unix_Banner(t *testing.T) {
 			listenCfg.ListenerNetwork = NetworkUnix
 			out := captureOutput(func() { err = New().Listen(addr, listenCfg) })
 			require.ErrorIs(t, err, errStop)
-			require.Contains(t, out, "unix:"+addr)
+			require.Contains(t, out, "unix:"+addr+"\n")
 			require.NotContains(t, out, "http://")
 
 			// Listener is not told the network
@@ -1180,10 +1181,22 @@ func Test_Listen_Unix_Banner(t *testing.T) {
 			defer func() { _ = ln.Close() }() //nolint:errcheck // Listener may have closed it
 			out = captureOutput(func() { err = New().Listener(ln, cfg) })
 			require.ErrorIs(t, err, errStop)
-			require.Contains(t, out, "unix:"+addr)
+			require.Contains(t, out, "unix:"+addr+"\n")
 			require.NotContains(t, out, "http://")
 		})
 	}
+
+	t.Run("TCP listener with the unix network in the config", func(t *testing.T) {
+		ln, err := net.Listen(NetworkTCP4, "127.0.0.1:0")
+		require.NoError(t, err)
+		defer func() { _ = ln.Close() }() //nolint:errcheck // Listener may have closed it
+		listenCfg := cfg
+		listenCfg.ListenerNetwork = NetworkUnix
+		out := captureOutput(func() { err = New().Listener(ln, listenCfg) })
+		require.ErrorIs(t, err, errStop)
+		require.Contains(t, out, "http://"+ln.Addr().String())
+		require.NotContains(t, out, "unix:")
+	})
 }
 
 // Test_Listen_Master_Process_Show_Startup_Message renders the startup message of a master process for a host, an

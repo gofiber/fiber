@@ -482,10 +482,8 @@ func (app *App) Listener(ln net.Listener, config ...ListenConfig) error {
 	cfg := listenConfigDefault(config...)
 	warnIgnoredTLSFieldsOnListener(&cfg, ln)
 
-	// The startup message shows a unix socket differently, and only the listener tells whether it is one
-	if ln.Addr().Network() == NetworkUnix {
-		cfg.ListenerNetwork = NetworkUnix
-	}
+	// The startup message depends on the network, and only the listener tells which one it uses
+	cfg.ListenerNetwork = ln.Addr().Network()
 
 	// Graceful shutdown
 	run := app.startRun(&cfg)
@@ -615,7 +613,12 @@ func (app *App) printMessages(cfg *ListenConfig, listenData *ListenData) {
 
 // prepareListenData creates a ListenData instance populated with the application metadata.
 func (app *App) prepareListenData(addr string, isTLS bool, cfg *ListenConfig, childPIDs []int) *ListenData { //revive:disable-line:flag-parameter // Accepting a bool param named isTLS is fine here
-	host, port := hostname.SplitPort(utils.TrimSpace(addr))
+	var host, port string
+	if cfg.ListenerNetwork == NetworkUnix {
+		host = addr // a socket has no port, and its name may contain a colon
+	} else {
+		host, port = hostname.SplitPort(utils.TrimSpace(addr))
+	}
 	if host == "" {
 		if cfg.ListenerNetwork == NetworkTCP6 {
 			host = "[::1]"
@@ -667,12 +670,7 @@ func (app *App) startupMessage(listenData *ListenData, cfg *ListenConfig) {
 
 	switch {
 	case cfg.ListenerNetwork == NetworkUnix:
-		// A socket has no port: one that is set was split off a name with a colon
-		addr := listenData.Host
-		if listenData.Port != "" {
-			addr += ":" + listenData.Port
-		}
-		preData.AddInfo("server_address", "Server started on", fmt.Sprintf("%sunix:%s%s", colors.Blue, addr, colors.Reset), 10)
+		preData.AddInfo("server_address", "Server started on", fmt.Sprintf("%sunix:%s%s", colors.Blue, listenData.Host, colors.Reset), 10)
 	case listenData.Host == globalIpv4Addr:
 		preData.AddInfo("server_address", "Server started on", fmt.Sprintf("%s%s://127.0.0.1:%s%s (bound on host 0.0.0.0 and port %s)",
 			colors.Blue, scheme, listenData.Port, colors.Reset, listenData.Port), 10)
