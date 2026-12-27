@@ -166,7 +166,8 @@ type ListenConfig struct {
 	// Default: 5 * time.Second plus ShutdownDelay
 	PreforkShutdownGracePeriod time.Duration `json:"prefork_shutdown_grace_period"`
 
-	// FileMode to set for Unix Domain Socket (ListenerNetwork must be "unix")
+	// FileMode to set for Unix Domain Socket (ListenerNetwork must be "unix").
+	// It has no effect on a Linux abstract socket, an address that starts with "@", which has no file.
 	//
 	// Default: 0770
 	UnixSocketFileMode os.FileMode `json:"unix_socket_file_mode"`
@@ -323,6 +324,12 @@ func (app *App) Listen(addr string, config ...ListenConfig) error {
 	// Start prefork
 	if cfg.EnablePrefork {
 		return app.prefork(addr, tlsConfig, &cfg)
+	}
+
+	// The defaults fill in UnixSocketFileMode, so only the caller's own config tells whether it was set
+	if len(config) > 0 && config[0].UnixSocketFileMode != 0 && cfg.ListenerNetwork == NetworkUnix && isAbstractSocket(addr) {
+		log.Warnf("[Listen] UnixSocketFileMode is ignored: the abstract socket %q has no file, so any local "+
+			"process in the same network namespace can connect to it.", addr)
 	}
 
 	// Configure Listener
@@ -539,8 +546,11 @@ func (*App) createListener(addr string, tlsConfig *tls.Config, cfg *ListenConfig
 	var listener net.Listener
 	var err error
 
+	// An abstract socket has no file to remove or to set a mode on
+	hasSocketFile := cfg.ListenerNetwork == NetworkUnix && !isAbstractSocket(addr)
+
 	// Remove previously created socket, to make sure it's possible to listen
-	if cfg.ListenerNetwork == NetworkUnix {
+	if hasSocketFile {
 		if err = os.Remove(addr); err != nil && !os.IsNotExist(err) {
 			return nil, fmt.Errorf("unexpected error when trying to remove unix socket file %q: %w", addr, err)
 		}
@@ -569,7 +579,7 @@ func (*App) createListener(addr string, tlsConfig *tls.Config, cfg *ListenConfig
 		}
 	}()
 
-	if cfg.ListenerNetwork == NetworkUnix {
+	if hasSocketFile {
 		if err = os.Chmod(addr, cfg.UnixSocketFileMode); err != nil {
 			return nil, fmt.Errorf("cannot chmod %#o for %q: %w", cfg.UnixSocketFileMode, addr, err)
 		}
@@ -581,6 +591,13 @@ func (*App) createListener(addr string, tlsConfig *tls.Config, cfg *ListenConfig
 
 	returned = true
 	return listener, nil
+}
+
+// isAbstractSocket reports whether addr names a socket in Linux's abstract namespace, see unix(7).
+// The net package takes a leading '@' for the NUL byte that starts such a name.
+func isAbstractSocket(addr string) bool {
+	return (runtime.GOOS == "linux" || runtime.GOOS == "android") &&
+		addr != "" && (addr[0] == '@' || addr[0] == 0)
 }
 
 func (app *App) printMessages(cfg *ListenConfig, listenData *ListenData) {
