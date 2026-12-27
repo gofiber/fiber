@@ -1,6 +1,8 @@
 package binder
 
-import "reflect"
+import (
+	"reflect"
+)
 
 // URIBinding is the binder implementation for populating values from route parameters.
 type URIBinding struct{}
