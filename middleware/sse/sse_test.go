@@ -1359,9 +1359,12 @@ func Test_SSE_StreamStartedInAPreShutdownHookEnds(t *testing.T) {
 	}))
 
 	ln := apptest.Serve(t, app, fiber.ListenConfig{DisableStartupMessage: true})
+	var once sync.Once // the cleanup of Serve can shut the app down again, when ln is closed
 	app.Hooks().OnPreShutdown(func() error {
-		sseTestGet(t, ln)
-		require.NoError(t, apptest.Recv(t, atStart, time.Second, "Handler did not run"))
+		once.Do(func() {
+			sseTestGet(t, ln)
+			require.NoError(t, apptest.Recv(t, atStart, time.Second, "Handler did not run"))
+		})
 		return nil
 	})
 	require.NoError(t, app.ShutdownWithTimeout(5*time.Second), "the shutdown waited for the stream")
