@@ -42,6 +42,9 @@ const (
 // xmlRootField is the name of the field that encoding/xml takes the name of a struct's element from.
 const xmlRootField = "XMLName"
 
+// cborKeyAsInt ends the name that cborFieldName gives a field with an integer key.
+const cborKeyAsInt = ",keyasint"
+
 type schemaRegistry struct {
 	// typedBody is the request type of a typed route while its request body is converted, nil otherwise.
 	typedBody reflect.Type
@@ -159,7 +162,7 @@ func (reg *schemaRegistry) itemSchemas() bool {
 // ref registers a named struct type and returns a reference to it. The name is claimed first so
 // self-referencing types do not recurse; the component is built independent of registration order.
 func (reg *schemaRegistry) ref(t reflect.Type) map[string]any {
-	key := schemaKey{t: t, tag: reg.tagKey(), request: reg.request && reg.requestSpecific(t), strict: reg.strictFor(t), typed: reg.hidesFields(t)}
+	key := schemaKey{t: t, tag: reg.tagKey(), request: reg.request && reg.requestSpecific(t), strict: reg.strictFor(t), typed: reg.hidesFields(t) || reg.readsArrayAsObject(t)}
 	key.parameter = key.request && reg.parameter
 	if hasCustomSchema(t, reg) && len(customSchemaModels(t, reg)) == 0 {
 		key.tag, key.typed = tagJSON, false // the same schema under every tag
