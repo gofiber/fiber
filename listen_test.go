@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/gofiber/fiber/v3/internal/loggertest"
 	fiberlog "github.com/gofiber/fiber/v3/log"
 	"github.com/gofiber/utils/v2"
 	"github.com/stretchr/testify/assert"
@@ -310,6 +311,32 @@ func Test_Listen_ClosesListenerOnBeforeServeError(t *testing.T) {
 	ln, err := net.Listen("tcp", addr)
 	require.NoError(t, err, "listener leaked: port still bound after BeforeServeFunc error")
 	require.NoError(t, ln.Close())
+}
+
+func Test_Listen_ClosesListenerOnListenerAddrFuncPanic(t *testing.T) {
+	t.Parallel()
+	// Not t.TempDir: its path can exceed the length limit of a unix socket address
+	dir, err := os.MkdirTemp("", "fiber")
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, os.RemoveAll(dir)) })
+
+	for network, addr := range map[string]string{
+		NetworkTCP4: "127.0.0.1:0",
+		NetworkUnix: filepath.Join(dir, "fiber.sock"),
+	} {
+		t.Run(network, func(t *testing.T) {
+			t.Parallel()
+			var bound net.Addr
+			cfg := ListenConfig{DisableStartupMessage: true, ListenerNetwork: network, ListenerAddrFunc: func(addr net.Addr) {
+				bound = addr
+				panic("boom")
+			}}
+			require.PanicsWithValue(t, "boom", func() { _ = New().Listen(addr, cfg) }) //nolint:errcheck // it panics
+
+			_, err := net.Dial(network, bound.String())
+			require.Error(t, err, "listener leaked: it still accepts connections")
+		})
+	}
 }
 
 // conventions:ignore parallel: legacy, sequential before the rule; make it parallel and delete this line
@@ -679,8 +706,7 @@ func Test_Listen_TLSConfig_WarnsSupersededFields(t *testing.T) {
 	// is parallel and warns, so it would otherwise write into this buffer.
 	cert := rootMiscBTestCert(t)
 
-	var buf bytes.Buffer
-	withCapturedLogOutput(t, &buf)
+	buf := loggertest.CaptureContextLog(t, "")
 
 	rootrestListenFor(t, New(), 500*time.Millisecond, ListenConfig{
 		DisableStartupMessage: true,
@@ -710,8 +736,7 @@ func Test_Listen_TLSConfig_NoWarningWhenAlone(t *testing.T) {
 	// Not parallel: captures the package-level log output.
 	cert := rootMiscBTestCert(t)
 
-	var buf bytes.Buffer
-	withCapturedLogOutput(t, &buf)
+	buf := loggertest.CaptureContextLog(t, "")
 
 	rootrestListenFor(t, New(), 500*time.Millisecond, ListenConfig{
 		DisableStartupMessage: true,
@@ -724,8 +749,7 @@ func Test_Listen_TLSConfig_NoWarningWhenAlone(t *testing.T) {
 // conventions:ignore parallel: legacy, sequential before the rule; make it parallel and delete this line
 func Test_Listener_WarnsIgnoredTLSFields(t *testing.T) {
 	// Not parallel: captures the package-level log output.
-	var buf bytes.Buffer
-	withCapturedLogOutput(t, &buf)
+	buf := loggertest.CaptureContextLog(t, "")
 
 	ln := newLocalListener(t)
 
@@ -1375,8 +1399,7 @@ func Test_WarnIgnoredTLSFieldsOnListener_Branches(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			var buf bytes.Buffer
-			withCapturedLogOutput(t, &buf)
+			buf := loggertest.CaptureContextLog(t, "")
 
 			cfg := tc.cfg
 			warnIgnoredTLSFieldsOnListener(&cfg, tc.listener)
@@ -1435,8 +1458,7 @@ func Test_WarnSupersededTLSFields_Branches(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			var buf bytes.Buffer
-			withCapturedLogOutput(t, &buf)
+			buf := loggertest.CaptureContextLog(t, "")
 
 			cfg := tc.cfg
 			warnSupersededTLSFields(&cfg)
@@ -1461,8 +1483,7 @@ func Test_WarnSupersededTLSFields_Branches(t *testing.T) {
 //nolint:tparallel // the warning subtests capture the package-level log output
 func Test_Listen_StaleTLSMinVersionReachesTheDiagnostics(t *testing.T) {
 	t.Run("superseded by TLSConfig", func(t *testing.T) {
-		var buf bytes.Buffer
-		withCapturedLogOutput(t, &buf)
+		buf := loggertest.CaptureContextLog(t, "")
 
 		cfg := listenConfigDefault(ListenConfig{
 			TLSConfig:     &tls.Config{MinVersion: tls.VersionTLS12},
@@ -1473,8 +1494,7 @@ func Test_Listen_StaleTLSMinVersionReachesTheDiagnostics(t *testing.T) {
 	})
 
 	t.Run("ignored on a supplied listener", func(t *testing.T) {
-		var buf bytes.Buffer
-		withCapturedLogOutput(t, &buf)
+		buf := loggertest.CaptureContextLog(t, "")
 
 		ln := newLocalListener(t)
 		defer func() { require.NoError(t, ln.Close()) }()
