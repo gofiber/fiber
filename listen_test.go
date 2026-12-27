@@ -310,6 +310,32 @@ func Test_Listen_ClosesListenerOnBeforeServeError(t *testing.T) {
 	require.NoError(t, ln.Close())
 }
 
+func Test_Listen_ClosesListenerOnListenerAddrFuncPanic(t *testing.T) {
+	t.Parallel()
+	// Not t.TempDir: its path can exceed the length limit of a unix socket address
+	dir, err := os.MkdirTemp("", "fiber")
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, os.RemoveAll(dir)) })
+
+	for network, addr := range map[string]string{
+		NetworkTCP4: "127.0.0.1:0",
+		NetworkUnix: filepath.Join(dir, "fiber.sock"),
+	} {
+		t.Run(network, func(t *testing.T) {
+			t.Parallel()
+			var bound net.Addr
+			cfg := ListenConfig{DisableStartupMessage: true, ListenerNetwork: network, ListenerAddrFunc: func(addr net.Addr) {
+				bound = addr
+				panic("boom")
+			}}
+			require.PanicsWithValue(t, "boom", func() { _ = New().Listen(addr, cfg) }) //nolint:errcheck // it panics
+
+			_, err := net.Dial(network, bound.String())
+			require.Error(t, err, "listener leaked: it still accepts connections")
+		})
+	}
+}
+
 // conventions:ignore parallel: legacy, sequential before the rule; make it parallel and delete this line
 func Test_Listen_Graceful_Shutdown(t *testing.T) {
 	t.Run("Basic Graceful Shutdown", func(t *testing.T) { testGracefulShutdown(t, 0) })

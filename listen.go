@@ -515,9 +515,16 @@ func (*App) createListener(addr string, tlsConfig *tls.Config, cfg *ListenConfig
 		return nil, fmt.Errorf("failed to listen: %w", err)
 	}
 
+	// Close the listener unless it is returned: on an error, or when ListenerAddrFunc panics.
+	returned := false
+	defer func() {
+		if !returned {
+			_ = listener.Close() //nolint:errcheck // best-effort cleanup on the error path
+		}
+	}()
+
 	if cfg.ListenerNetwork == NetworkUnix {
 		if err = os.Chmod(addr, cfg.UnixSocketFileMode); err != nil {
-			_ = listener.Close() //nolint:errcheck // best-effort cleanup on the error path
 			return nil, fmt.Errorf("cannot chmod %#o for %q: %w", cfg.UnixSocketFileMode, addr, err)
 		}
 	}
@@ -526,6 +533,7 @@ func (*App) createListener(addr string, tlsConfig *tls.Config, cfg *ListenConfig
 		cfg.ListenerAddrFunc(listener.Addr())
 	}
 
+	returned = true
 	return listener, nil
 }
 
