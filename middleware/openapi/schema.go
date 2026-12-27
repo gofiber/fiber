@@ -2,6 +2,7 @@ package openapi
 
 import (
 	"encoding"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/xml"
 	"iter"
@@ -677,7 +678,7 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 			}
 		}
 		schema := reg.tupleSchema(schemas)
-		delete(objectMeta, schemaKeyExample) // it is the JSON object
+		reg.dropMisfit(objectMeta, schema)
 		applyObjectMeta(schema, objectMeta)
 		return schema
 	}
@@ -697,8 +698,68 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 	if len(objectExample) > 0 {
 		schema["example"] = objectExample
 	}
+	reg.dropMisfit(objectMeta, schema)
 	applyObjectMeta(schema, objectMeta)
 	return schema
+}
+
+// dropMisfit removes the example the struct gives for itself when schema does not accept it: it is written once, mostly
+// for JSON, and another format can have other names and types.
+func (reg *schemaRegistry) dropMisfit(meta, schema map[string]any) {
+	text, isText := meta[schemaKeyExample].(string)
+	var example any
+	if reg.tagKey() != tagJSON && isText && json.Unmarshal([]byte(text), &example) == nil && !reg.fits(example, schema) {
+		delete(meta, schemaKeyExample)
+	}
+}
+
+// fits reports whether schema has the names and types of value, decoded JSON. A reference to a component that is still
+// being built fits anything.
+func (reg *schemaRegistry) fits(value any, schema map[string]any) bool {
+	if ref, isRef := schema[schemaKeyRef].(string); isRef && !reg.fits(value, reg.schemas[strings.TrimPrefix(ref, componentsSchemasRef)]) {
+		return false
+	}
+	accepts := func(option any) bool { return reg.fits(value, schemaMap(option)) }
+	for _, keyword := range [...]string{schemaKeyAnyOf, schemaKeyOneOf} {
+		if options, has := listOf(schema[keyword]); has && !slices.ContainsFunc(options, accepts) {
+			return false
+		}
+	}
+	typ := scalarType(schema[schemaKeyType])
+	switch value := value.(type) {
+	case nil:
+		// 3.0 has the keyword nullable, and later versions a list of types.
+		return typ == "" || typ == schemaTypeNull || schema["nullable"] != nil || typ != schema[schemaKeyType]
+	case float64:
+		return typ == "" || typ == schemaTypeNumber || (typ == schemaTypeInteger && value == math.Trunc(value))
+	case string:
+		if schema[schemaKeyFormat] == formatByte {
+			_, err := base64.StdEncoding.DecodeString(value)
+			return err == nil
+		}
+		return typ == "" || typ == schemaTypeString
+	case []any:
+		items, isSchema := schema[schemaKeyItems].(map[string]any)
+		return typ == "" || (typ == schemaTypeArray && (!isSchema ||
+			!slices.ContainsFunc(value, func(item any) bool { return !reg.fits(item, items) })))
+	case map[string]any:
+		if typ != "" && typ != schemaTypeObject {
+			return false
+		}
+		properties, isStruct := schema[schemaKeyProperties].(map[string]any)
+		for name, item := range value {
+			property, known := properties[name]
+			if !known {
+				property = schema[schemaKeyAdditional]
+			}
+			if (isStruct && !known) || !reg.fits(item, schemaMap(property)) {
+				return false
+			}
+		}
+		return true
+	default: // the only other value is a boolean
+		return typ == "" || typ == schemaTypeBoolean
+	}
 }
 
 // writtenAsArray reports whether github.com/fxamacker/cbor writes struct t as an array of its fields: the blank field of t, or

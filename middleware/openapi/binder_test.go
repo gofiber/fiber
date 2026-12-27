@@ -1545,6 +1545,77 @@ func Test_OpenAPI_TypedCBORArrayValues(t *testing.T) {
 	}, "the route has no JSON body")
 }
 
+type (
+	exampleTime struct {
+		_  struct{}  `openapi:"example:{\"at\":\"2020-01-01T00:00:00Z\",\"id\":1}"` //nolint:revive // the document reads this tag
+		At time.Time `json:"at" msgpack:"at" xml:"at" form:"at"`
+		ID int       `json:"id" msgpack:"id" xml:"id" form:"id" openapi:"example:5"`
+	}
+	exampleNames struct {
+		_     struct{}     `openapi:"example:{\"items\":[{\"id\":1}]}"` //nolint:revive // the document reads this tag
+		Items []plainNames `json:"items" cbor:"items" msgpack:"items" xml:"items" form:"items"`
+		Count int          `json:"count" cbor:"count" msgpack:"count" xml:"count" form:"count" openapi:"example:5"`
+	}
+	// exampleBytes has names in no format but these, for which its example is.
+	exampleBytes struct {
+		_  struct{}        `openapi:"example:{\"ip\":\"127.0.0.1\",\"map\":{\"a\":null},\"n\":1.5}"` //nolint:revive // the document reads this tag
+		M  map[string]*int `cbor:"map" msgpack:"map" xml:"map"`
+		IP net.IP          `cbor:"ip" msgpack:"ip" xml:"ip"`
+		N  float64         `cbor:"n" msgpack:"n" xml:"n" openapi:"example:5"`
+	}
+)
+
+func Test_OpenAPI_StructExampleFitsTheFormat(t *testing.T) {
+	t.Parallel()
+	mediaTypes := []string{
+		fiber.MIMEApplicationJSON, fiber.MIMEApplicationCBOR, fiber.MIMEApplicationMsgPack, fiber.MIMEApplicationXML, fiber.MIMEApplicationForm,
+	}
+	schemas := componentsOf(t, rfSpec(t, func(app *fiber.App) {
+		Doc(app.Post("/time", listUsers)).Accepts(exampleTime{}, mediaTypes...)
+		Doc(app.Post("/names", listUsers)).Accepts(exampleNames{}, mediaTypes...)
+		Doc(app.Post("/bytes", listUsers)).Accepts(exampleBytes{}, mediaTypes[1:4]...)
+	}))
+	withTime := map[string]any{"at": "2020-01-01T00:00:00Z", "id": 1.0}
+	names := map[string]any{"items": []any{map[string]any{"id": 1.0}}}
+	withBytes := map[string]any{"ip": "127.0.0.1", "map": map[string]any{"a": nil}, "n": 1.5}
+	// The examples of the fields stand in for one that does not fit.
+	id, count, n := map[string]any{"id": 5.0}, map[string]any{"count": 5.0}, map[string]any{"n": 5.0}
+	for component, want := range map[string]map[string]any{
+		"exampleTime": withTime, "exampleTime_cbor": id, "exampleTime_msgpack": withTime, "exampleTime_xml": withTime, "exampleTime_form": withTime,
+		// MessagePack, XML and forms know the ID of an item by its Go name.
+		"exampleNames": names, "exampleNames_cbor": names, "exampleNames_msgpack": count, "exampleNames_xml": count, "exampleNames_form": count,
+		"exampleBytes_cbor": n, "exampleBytes_msgpack": n, "exampleBytes_xml": withBytes,
+	} {
+		require.Equal(t, want, schemas[component]["example"], component)
+	}
+}
+
+func Test_OpenAPI_ExampleFitsSchema(t *testing.T) {
+	t.Parallel()
+	object := map[string]any{"type": "object", "properties": map[string]any{"on": map[string]any{"type": "boolean"}}}
+	reg := &schemaRegistry{schemas: map[string]map[string]any{"object": object}}
+	nullable := map[string]any{"anyOf": []any{componentRef("object"), map[string]any{"type": "null"}}}
+	for _, tc := range []struct {
+		value  any
+		schema map[string]any
+		fits   bool
+	}{
+		{value: map[string]any{"on": true}, schema: componentRef("object"), fits: true},
+		{value: map[string]any{"on": 1.0}, schema: componentRef("object")},
+		{value: map[string]any{}, schema: componentRef("unfinished"), fits: true},
+		{value: map[string]any{}, schema: nullable, fits: true},
+		{value: map[string]any{"off": true}, schema: nullable},
+		{value: map[string]any{}, schema: stringSchema},
+		{value: nil, schema: nullable, fits: true},
+		{value: nil, schema: map[string]any{"type": []any{"string", "null"}}, fits: true},
+		{value: nil, schema: stringSchema},
+		{value: 1.5, schema: integerSchema},
+		{value: []any{1.0, "a"}, schema: map[string]any{"type": "array", "items": integerSchema}},
+	} {
+		require.Equal(t, tc.fits, reg.fits(tc.value, tc.schema), "%v in %v", tc.value, tc.schema)
+	}
+}
+
 // expectWireType checks that the body of mediaType documents the property "value" of model as want, that marshal writes
 // a value of the type of writes for it, and that a route binds what marshal wrote. It returns the schemas of the JSON
 // body and of that one.
