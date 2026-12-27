@@ -2,6 +2,7 @@ package fiber
 
 import (
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -20,6 +21,8 @@ var (
 	dummyChildCmd     atomic.Value
 )
 
+var errPreforkNetwork = errors.New("prefork: ListenerNetwork must be a TCP network")
+
 // IsChild determines if the current process is a child of Prefork
 func IsChild() bool {
 	return prefork.IsChild()
@@ -30,6 +33,14 @@ func IsChild() bool {
 func (app *App) prefork(addr string, tlsConfig *tls.Config, cfg *ListenConfig) error {
 	if cfg == nil {
 		cfg = &ListenConfig{}
+	}
+
+	// The children cannot bind any other network. Without this check the master would respawn them
+	// until RecoverThreshold is exceeded, after it has run the OnFork and OnListen hooks.
+	switch cfg.ListenerNetwork {
+	case "", NetworkTCP, NetworkTCP4, NetworkTCP6:
+	default:
+		return fmt.Errorf("%w, got %q", errPreforkNetwork, cfg.ListenerNetwork)
 	}
 
 	// Determine RecoverThreshold
