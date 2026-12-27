@@ -384,6 +384,7 @@ func Test_shapeSchema(t *testing.T) {
 		return map[string]any{"allOf": []any{componentRef(component), object(properties)}}
 	}
 	user, account := componentRef("shapeUser"), componentRef("shapeAccount")
+	type right struct{ OK any }
 	for _, tc := range []struct {
 		want    map[string]any
 		name    string
@@ -392,6 +393,10 @@ func Test_shapeSchema(t *testing.T) {
 		values  []any
 	}{
 		{name: "a struct", values: []any{&shapeUser{}}, want: user},
+		{name: "a struct whose only fields are ambiguous", values: []any{struct {
+			shapeLeft
+			right
+		}{shapeLeft{OK: 1}, right{OK: 1}}}, want: object(map[string]any{})},
 		{name: "a list of structs", values: []any{[]shapeUser{}}, want: map[string]any{"type": "array", "items": user}},
 		{name: "a list of pointers, whose nil elements are null", values: []any{[]*shapeUser{}}, want: map[string]any{"type": "array", "items": anyOf(user, typ("null"))}},
 		{name: "two structs", values: []any{shapeUser{}, shapeAccount{}}, want: anyOf(account, user)},

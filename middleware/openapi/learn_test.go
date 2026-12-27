@@ -230,13 +230,19 @@ func Test_OpenAPI_LearnInAnyOrder(t *testing.T) {
 				c.Get("X-Trace")
 				return c.JSON("a")
 			case "one":
-				type item struct{ One int }
+				type part struct{ One int }
+				type item struct{ Parts []part }
 				fiber.Query[bool](c, "limit")
 				c.Get("x-trace")
 				return c.JSON(item{})
 			case "two":
-				type item struct{ Two int }
+				type part struct{ Two int }
+				type item struct{ Parts []part }
 				c.Cookies("theme")
+				return c.JSON(item{})
+			case "both":
+				type part struct{ One, Two int }
+				type item struct{ Parts []part }
 				return c.JSON(item{})
 			case "number":
 				type code int
@@ -260,7 +266,7 @@ func Test_OpenAPI_LearnInAnyOrder(t *testing.T) {
 		}
 		return string(fetchSpecBody(t, app))
 	}
-	targets := []string{"/x", "/x?orders=1", "/x?kind=text", "/x?kind=one", "/x?kind=two", "/x?kind=number", "/x?kind=word", "/x?kind=v1", "/x?kind=v2"}
+	targets := []string{"/x", "/x?orders=1", "/x?kind=text", "/x?kind=one", "/x?kind=two", "/x?kind=both", "/x?kind=number", "/x?kind=word", "/x?kind=v1", "/x?kind=v2"}
 	want := document(targets...)
 	require.Contains(t, want, "Optional here", "the later handler binds X-Tenant as tenantHeader does")
 	for range targets {
