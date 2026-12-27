@@ -1453,6 +1453,7 @@ func Test_OpenAPI_TypedCBORArrays(t *testing.T) {
 	object := map[string]any{"name": "a", "items": []typedArrayItem{item}, "Query": "body"}
 	for name, tc := range map[string]struct {
 		body   any
+		coding string
 		status int
 	}{
 		"array":  {body: typedArray{Query: "body", Name: "a", Items: []typedArrayItem{item}}, status: fiber.StatusOK},
@@ -1463,11 +1464,13 @@ func Test_OpenAPI_TypedCBORArrays(t *testing.T) {
 		"self-described object": {body: cbor.Tag{Number: 55799, Content: object}, status: fiber.StatusOK},
 		"short array":           {body: []any{"a"}, status: fiber.StatusBadRequest},
 		"not a struct":          {body: 1, status: fiber.StatusBadRequest},
+		"not gzip":              {body: 1, coding: "gzip", status: fiber.StatusBadRequest},
 	} {
 		body, err := cbor.Marshal(tc.body)
 		require.NoError(t, err)
 		req := httptest.NewRequest(fiber.MethodPost, "/x?q=query", bytes.NewReader(body))
 		req.Header.Set(fiber.HeaderContentType, fiber.MIMEApplicationCBOR)
+		req.Header.Set(fiber.HeaderContentEncoding, tc.coding)
 		resp := apptest.Expect(t, app, req, tc.status)
 		if tc.status == fiber.StatusOK {
 			// The query and the header of the body are not the ones of the request.
