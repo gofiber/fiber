@@ -1943,7 +1943,8 @@ a request read from elsewhere than the body, is an item without a schema: send
 `null` or a value of its type. OpenAPI 3.0 cannot describe an item by its place, so
 there every item accepts the schema of any field. A typed route ignores the value
 of an item that it reads from elsewhere, and also reads its request type from an
-object with the names of the fields, unless the type has an `UnmarshalJSON`.
+object with the names of the fields, unless the type has an `UnmarshalJSON`. It
+reads a struct inside the request type only from the array, as the decoder does.
 
 The middleware does not see the options of your encoder. If it is set up
 differently, for example to write times as text, give the type a

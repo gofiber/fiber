@@ -1455,10 +1455,14 @@ func Test_OpenAPI_TypedCBORArrays(t *testing.T) {
 		body   any
 		status int
 	}{
-		"array":        {body: typedArray{Query: "body", Name: "a", Items: []typedArrayItem{item}}, status: fiber.StatusOK},
-		"object":       {body: object, status: fiber.StatusOK},
-		"short array":  {body: []any{"a"}, status: fiber.StatusBadRequest},
-		"not a struct": {body: 1, status: fiber.StatusBadRequest},
+		"array":  {body: typedArray{Query: "body", Name: "a", Items: []typedArrayItem{item}}, status: fiber.StatusOK},
+		"object": {body: object, status: fiber.StatusOK},
+		"self-described array": {
+			body: cbor.Tag{Number: 55799, Content: typedArray{Query: "body", Name: "a", Items: []typedArrayItem{item}}}, status: fiber.StatusOK,
+		},
+		"self-described object": {body: cbor.Tag{Number: 55799, Content: object}, status: fiber.StatusOK},
+		"short array":           {body: []any{"a"}, status: fiber.StatusBadRequest},
+		"not a struct":          {body: 1, status: fiber.StatusBadRequest},
 	} {
 		body, err := cbor.Marshal(tc.body)
 		require.NoError(t, err)

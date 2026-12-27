@@ -676,8 +676,13 @@ func (b *typedBinding) forBody(bind *fiber.Bind) *typedBinding {
 	if b.array == nil || b.strict || bind.DecoderMediaType() != fiber.MIMEApplicationCBOR {
 		return b
 	}
+	body, err := bind.BodyBytes()
+	if err != nil {
+		return b
+	}
 	const majorTypeMap = 5
-	if body, err := bind.BodyBytes(); err != nil || len(body) == 0 || body[0]>>5 == majorTypeMap {
+	body = bytes.TrimPrefix(body, []byte{0xd9, 0xd9, 0xf7}) // the tag of self-described CBOR (RFC 8949, section 3.4.6)
+	if len(body) == 0 || body[0]>>5 == majorTypeMap {
 		return b
 	}
 	return b.array
