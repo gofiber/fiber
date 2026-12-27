@@ -766,7 +766,7 @@ func referencedSchema(schema map[string]any, reg *schemaRegistry) map[string]any
 		return schema
 	}
 	name := strings.TrimPrefix(ref, componentsSchemasRef)
-	if configured, ok := asMap(reg.configSchemas[name]); ok {
+	if configured := stringKeyedEntries(reg.configSchemas[name]); configured != nil {
 		return configured
 	}
 	component, found := reg.schemas[name]

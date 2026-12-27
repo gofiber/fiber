@@ -802,7 +802,7 @@ func Test_OpenAPI_ExampleAndDefaultFollowTheReference(t *testing.T) {
 		{name: "struct", schema: jsonValuePoint{}, example: "12", defaultWant: object},
 		{name: "inline", schema: map[string]any{"type": "string"}, example: "12", defaultWant: `{"x":0}`},
 		{name: "string component", schema: ref, components: map[string]any{"Price": map[string]any{"type": "string"}}, example: "12", defaultWant: `{"x":0}`},
-		{name: "integer component", schema: ref, components: map[string]any{"Price": map[string]any{"type": "integer"}}, example: float64(12), defaultWant: `{"x":0}`},
+		{name: "integer component", schema: ref, components: map[string]any{"Price": map[string]string{"type": "integer"}}, example: float64(12), defaultWant: `{"x":0}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
