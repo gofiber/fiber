@@ -610,6 +610,32 @@ func Test_OpenAPI_ListsOfBytesWithTheirOwnDecoder(t *testing.T) {
 	require.NotContains(t, schemas, "byteRolesRequest_request", "both directions have the same schema")
 }
 
+// byteListRecursiveRequest has a list with no last element type next to a list of bytes.
+type byteListRecursiveRequest struct {
+	Nodes recursiveNodes `json:"nodes"`
+	Roles []byteRole     `json:"roles"`
+}
+
+func Test_OpenAPI_ListsOfBytesNextToARecursiveList(t *testing.T) {
+	t.Parallel()
+	spec := rfSpec(t, func(app *fiber.App) {
+		Doc(app.Post("/nodes", listUsers)).Accepts(byteListRecursiveRequest{}).Returns(fiber.StatusOK, byteListRecursiveRequest{})
+		Doc(app.Post("/only-nodes", listUsers)).Accepts(recursiveBody{}).Returns(fiber.StatusOK, recursiveBody{})
+	})
+	schemas := modelSchemas(t, spec)
+	nodes := rfM{"type": "array", "items": rfM{"type": "array"}}
+	require.Equal(t, rfM{
+		"nodes": nodes,
+		"roles": rfM{"type": "array", "items": rfM{"type": "string"}},
+	}, requireProps(t, requireMap(t, schemas["byteListRecursiveRequest"])))
+	require.Equal(t, rfM{
+		"nodes": nodes,
+		"roles": rfM{"type": "string", "format": "byte"},
+	}, requireProps(t, requireMap(t, schemas["byteListRecursiveRequest_request"])))
+	require.Equal(t, rfM{"nodes": nodes}, requireProps(t, requireMap(t, schemas["recursiveBody"])))
+	require.NotContains(t, schemas, "recursiveBody_request", "both directions have the same schema")
+}
+
 type validateStructure struct {
 	Scores  map[string]int    `json:"scores" validate:"dive,keys,min=2,endkeys,gte=1"`
 	Pointer *string           `json:"pointer" validate:"omitempty,min=3"`
