@@ -1972,16 +1972,30 @@ func Test_Next_SkipNonUseRoutesSkipsFallback(t *testing.T) {
 	require.Empty(t, ctx.Response().Header.Peek(HeaderAllow))
 }
 
+type panicConstraint struct{}
+
+func (panicConstraint) Name() string                   { return "panics" }
+func (panicConstraint) Execute(string, ...string) bool { panic("x") }
+
 // Test_Next_KeepsParamsWithoutMatch pins that a handler, and the ErrorHandler after it, still read the parameters of the
 // route after a Next or RestartRouting that found no other one. The routes that it tried have written theirs by then. If
 // another route ran, its parameters are the ones to read.
 func Test_Next_KeepsParamsWithoutMatch(t *testing.T) {
 	t.Parallel()
+	recovered := func(c Ctx) (err error) { //nolint:nonamedreturns // set once Next has panicked
+		defer func() {
+			if recover() != nil {
+				err = ErrInternalServerError
+			}
+		}()
+		return c.Next()
+	}
 	for _, tc := range []struct {
 		behind   func(app *App)      // registers the routes behind the handler
 		pass     func(c Ctx) error   // passes the request on
 		register func(*App, Handler) // registers the handler; as a middleware when nil
 		name     string
+		target   string // /api/acme/7 when empty
 		want     string // "acme" when empty
 	}{
 		{name: "a route of another method", pass: Ctx.Next, behind: func(app *App) { app.Post("/api/acme/:id", testEmptyHandler) }},
@@ -1991,9 +2005,16 @@ func Test_Next_KeepsParamsWithoutMatch(t *testing.T) {
 			}
 		}},
 		{name: "a route whose constraint fails", pass: Ctx.Next, behind: func(app *App) { app.Get("/api/acme/:id<alpha>", testEmptyHandler) }},
-		{name: "a route of another method, behind many parameters", register: func(app *App, handler Handler) {
-			app.Use("/api/:tenant/:a?/:b?/:c?/:d?", handler)
-		}, pass: Ctx.Next, behind: func(app *App) { app.Post("/api/acme/:id", testEmptyHandler) }},
+		{name: "a route of another method, behind many parameters", target: "/api/1/2/3/4/acme/7", register: func(app *App, handler Handler) {
+			app.Use("/api/:a/:b/:c/:d/:tenant", handler)
+		}, pass: Ctx.Next, behind: func(app *App) { app.Post("/api/:a/:b/:c/:d/acme/:id", testEmptyHandler) }},
+		{name: "a route whose constraint panics", pass: recovered, behind: func(app *App) {
+			app.RegisterCustomConstraint(panicConstraint{})
+			app.Get("/api/acme/:id<panics>", testEmptyHandler)
+		}},
+		{name: "a route that runs and panics", want: "7", pass: recovered, behind: func(app *App) {
+			app.Get("/api/acme/:tenant", func(Ctx) error { panic("x") })
+		}},
 		{name: "a route that runs", want: "7", pass: Ctx.Next, behind: func(app *App) {
 			app.Get("/api/acme/:tenant", func(Ctx) error { return ErrTeapot })
 		}},
@@ -2001,6 +2022,13 @@ func Test_Next_KeepsParamsWithoutMatch(t *testing.T) {
 			c.Path("/other/7")
 			return c.RestartRouting()
 		}, behind: func(app *App) { app.Post("/other/:id", testEmptyHandler) }},
+		{name: "a restart that runs the handler again", want: "globex", pass: func(c Ctx) error {
+			if c.Path() == "/api/globex/7" {
+				return c.Next()
+			}
+			c.Path("/api/globex/7")
+			return c.RestartRouting()
+		}, behind: func(app *App) { app.Post("/api/globex/:id", testEmptyHandler) }},
 		{name: "a parameter that was overridden", want: "globex", register: func(app *App, handler Handler) { app.Get("/api/:tenant/:id", handler) }, pass: func(c Ctx) error {
 			c.OverrideParam("tenant", "globex")
 			return c.Next()
@@ -2019,12 +2047,12 @@ func Test_Next_KeepsParamsWithoutMatch(t *testing.T) {
 					app.Use("/api/:tenant", handler)
 				}
 				tc.behind(app)
-				resp, err := app.Test(httptest.NewRequest(MethodGet, "/api/acme/7", http.NoBody))
+				resp, err := app.Test(httptest.NewRequest(MethodGet, cmp.Or(tc.target, "/api/acme/7"), http.NoBody))
 				require.NoError(t, err)
 				require.GreaterOrEqual(t, resp.StatusCode, StatusBadRequest)
 				apptest.Body(t, resp)
-				want := cmp.Or(tc.want, "acme")
-				require.Equal(t, []string{want, want}, seen)
+				require.GreaterOrEqual(t, len(seen), 2)
+				require.Equal(t, slices.Repeat([]string{cmp.Or(tc.want, "acme")}, len(seen)), seen)
 			})
 		}
 	}

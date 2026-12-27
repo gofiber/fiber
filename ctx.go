@@ -418,22 +418,24 @@ func (c *DefaultCtx) nextRoute() (matched bool, err error) { //nolint:nonamedret
 
 // nextKeepingParams runs the next route for a c.route that has parameters. A route writes its parameters to c.values even
 // if it turns out not to match, and so do the routes of other methods that are tried for a 405. If no route runs, c.route
-// stays, so its parameters get their values back.
-func (c *DefaultCtx) nextKeepingParams() error {
+// stays, so its parameters get their values back, also if a constraint panicked.
+func (c *DefaultCtx) nextKeepingParams() (err error) { //nolint:nonamedreturns // set after the defer
 	const few = 4 // most routes have no more, and copying all maxParams values takes twice as long
-	if len(c.route.Params) > few {
-		values := c.values
-		matched, err := c.nextRoute()
-		if !matched {
-			c.values = values
+	route, matched := c.route, false
+	var values []string
+	if len(route.Params) <= few {
+		kept := [few]string(c.values[:few])
+		values = kept[:]
+	} else {
+		kept := c.values
+		values = kept[:]
+	}
+	defer func() {
+		if !matched && c.route == route {
+			copy(c.values[:], values)
 		}
-		return err
-	}
-	values := [few]string(c.values[:few])
-	matched, err := c.nextRoute()
-	if !matched {
-		copy(c.values[:], values[:])
-	}
+	}()
+	matched, err = c.nextRoute()
 	return err
 }
 
