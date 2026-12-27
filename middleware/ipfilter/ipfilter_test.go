@@ -463,11 +463,15 @@ func socketSays(socket bool) func(app *fiber.App) fiber.CustomCtx {
 func Test_IPFilter_CustomIP(t *testing.T) {
 	t.Parallel()
 	peer := &net.TCPAddr{IP: net.ParseIP("198.51.100.1"), Port: 1234}
+	proxy := fiber.Config{TrustProxy: true, ProxyHeader: fiber.HeaderXForwardedFor, EnableIPValidation: true, TrustProxyConfig: fiber.TrustProxyConfig{Proxies: []string{"10.0.0.1"}}}
 	for _, tc := range []struct {
-		name   string
-		ip     string
-		config Config
-		want   int
+		appConfig fiber.Config
+		peer      net.Addr
+		name      string
+		ip        string
+		header    []string
+		config    Config
+		want      int
 	}{
 		{name: "a denied override", ip: "203.0.113.9", config: Config{DeniedIPs: []string{"203.0.113.9"}}, want: fiber.StatusForbidden},
 		{name: "an allowed override", ip: "203.0.113.9", config: Config{AllowedIPs: []string{"203.0.113.9"}}, want: fiber.StatusOK},
@@ -476,15 +480,23 @@ func Test_IPFilter_CustomIP(t *testing.T) {
 		{name: "an override of 0.0.0.0", ip: "0.0.0.0", config: Config{DeniedIPs: []string{"192.0.2.0/24"}}, want: fiber.StatusForbidden},
 		{name: "an override of ::", ip: "::", config: Config{DeniedIPs: []string{"192.0.2.0/24"}}, want: fiber.StatusForbidden},
 		{name: "an override that returns the peer", ip: "198.51.100.1", config: Config{AllowedIPs: []string{"198.51.100.1"}}, want: fiber.StatusOK},
+		// An override that matches the socket's 0.0.0.0 must not inherit AllowUnixSocket.
+		{name: "an override of 0.0.0.0 over a Unix socket", ip: "0.0.0.0", peer: &net.UnixAddr{Name: "/run/app.sock", Net: "unix"}, config: Config{AllowedIPs: []string{"10.0.0.0/8"}, AllowUnixSocket: true}, want: fiber.StatusForbidden},
+		// An override that matches the trusted proxy must not inherit the header's FellBack refusal.
+		{name: "an override matching the trusted proxy", appConfig: proxy, peer: &net.TCPAddr{IP: net.ParseIP("10.0.0.1"), Port: 1234}, ip: "10.0.0.1", header: []string{fiber.HeaderXForwardedFor, "not-an-ip"}, config: Config{AllowedIPs: []string{"10.0.0.1"}}, want: fiber.StatusOK},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			app := fiber.NewWithCustomCtx(func(app *fiber.App) fiber.CustomCtx {
 				return &fixedIPCtx{DefaultCtx: *fiber.NewDefaultCtx(app), ip: tc.ip}
-			})
+			}, tc.appConfig)
 			app.Use(New(tc.config))
 			app.Get("/", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
-			require.Equal(t, tc.want, serve(t, app, peer))
+			remote := tc.peer
+			if remote == nil {
+				remote = peer
+			}
+			require.Equal(t, tc.want, serve(t, app, remote, tc.header...))
 		})
 	}
 }
