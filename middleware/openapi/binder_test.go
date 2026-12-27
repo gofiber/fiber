@@ -1330,19 +1330,25 @@ func Test_OpenAPI_CBORArrayKeys(t *testing.T) {
 	require.Equal(t, "\x83\x00\x60\x00", string(body))
 }
 
-type CBORTwiceA struct{ CBORPart }
+// CBORRepeated is the field the diamonds below reach more than once. Its name is a cbor tag, as go vet rejects a
+// repeated json one.
+type CBORRepeated struct {
+	Part int `cbor:"part"`
+}
 
-type CBORTwiceB struct{ CBORPart }
+type CBORTwiceA struct{ CBORRepeated }
+
+type CBORTwiceB struct{ CBORRepeated }
 
 type CBORDeepC struct{ CBORDeeper }
 
-type CBORDeeper struct{ CBORPart }
+type CBORDeeper struct{ CBORRepeated }
 
-// cborDiamond reaches CBORPart twice at one depth, which cbor ignores, and once below it.
+// cborDiamond reaches CBORRepeated twice at one depth, which cbor ignores, and once below it.
 type cborDiamond struct {
 	_ struct{} `cbor:",toarray"` //nolint:revive // the encoder reads this tag
 	CBORTwiceA
-	CBORTwiceB //nolint:govet // the test needs the same field twice
+	CBORTwiceB
 	CBORDeepC
 }
 
@@ -1358,7 +1364,7 @@ func Test_OpenAPI_CBORArrayOfADiamond(t *testing.T) {
 	body, err := cbor.Marshal(cborDiamond{})
 	require.NoError(t, err)
 	require.Equal(t, "\x81\x00", string(body))
-	body, err = json.Marshal(cborDiamond{})
+	body, err = json.Marshal(cborDiamond{}) //nolint:musttag // only a cbor tag: JSON drops the field under any name
 	require.NoError(t, err)
 	require.Equal(t, "{}", string(body))
 }
@@ -1388,7 +1394,7 @@ func Test_OpenAPI_CBORArrayOfAnEmbeddedTime(t *testing.T) {
 
 type typedCBORDiamond struct {
 	CBORTwiceA
-	CBORTwiceB //nolint:govet // the test needs the same field twice
+	CBORTwiceB
 	CBORDeepC
 	Own int `json:"own" cbor:"own"`
 }
@@ -1491,7 +1497,7 @@ func Test_OpenAPI_TypedCBORArrays(t *testing.T) {
 type typedArrayDiamond struct {
 	_ struct{} `cbor:",toarray"` //nolint:revive // the encoder reads this tag
 	CBORTwiceA
-	CBORTwiceB //nolint:govet // the test needs the same field twice
+	CBORTwiceB
 	CBORDeepC
 	Own int `json:"own"`
 }
