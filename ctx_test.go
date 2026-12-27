@@ -1206,6 +1206,32 @@ func Test_Ctx_Body_StreamedBodyLimit(t *testing.T) {
 	}
 }
 
+// Goroutines of a handler may read a streamed body at once, whatever has put it, or another one, into the request.
+func Test_Ctx_BodyRaw_StreamedBodyReadAtOnce(t *testing.T) {
+	t.Parallel()
+	for name, put := range map[string]func(c Ctx) error{
+		"by Bind":     func(c Ctx) error { return c.Bind().Form(&struct{}{}) },
+		"by fasthttp": func(c Ctx) error { c.Request().SetBodyString("a=b"); return nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			fctx := &fasthttp.RequestCtx{}
+			fctx.Request.Header.SetContentType(MIMEApplicationForm)
+			fctx.Request.SetBodyStream(strings.NewReader("a=b"), 3)
+			c := apptest.CtxFor(t, New(), fctx)
+			require.NoError(t, put(c))
+
+			var wg sync.WaitGroup
+			var read [2]string
+			for i := range read {
+				wg.Go(func() { read[i] = string(c.BodyRaw()) })
+			}
+			wg.Wait()
+			require.Equal(t, [2]string{"a=b", "a=b"}, read)
+		})
+	}
+}
+
 // A streamed multipart body that failed to parse is left partly read, and no later reader takes the rest for the form or the body.
 func Test_Ctx_MultipartForm_StreamedFailureIsFinal(t *testing.T) {
 	t.Parallel()

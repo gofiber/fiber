@@ -144,6 +144,7 @@ func (r *DefaultReq) tryDecodeBodyInOrder(encodings []string) ([]byte, error) {
 	if err := bodystream.Buffer(request, r.c.app.config.BodyLimit); err != nil {
 		return nil, err
 	}
+	keepBody(r.c)
 	last := len(encodings) - 1
 	body, err := r.decodeContentCoding(request, encodings[last])
 	if err != nil {
@@ -178,7 +179,7 @@ func (r *DefaultReq) decodeContentCoding(src *fasthttp.Request, encoding string)
 	case StrZstd:
 		return src.BodyUnzstdWithLimit(maxBodySize)
 	case StrIdentity:
-		return bufferedBody(src), nil
+		return src.Body(), nil
 	case StrCompress, "x-compress":
 		return nil, ErrNotImplemented
 	default:
@@ -1888,7 +1889,8 @@ func (r *DefaultReq) rawBody() ([]byte, error) {
 			return nil, err
 		}
 	}
-	return r.c.app.GetBytes(bufferedBody(&r.c.fasthttp.Request)), nil
+	keepBody(r.c)
+	return r.c.app.GetBytes(r.c.fasthttp.Request.Body()), nil
 }
 
 func (r *DefaultReq) getBody() []byte {
@@ -1897,16 +1899,16 @@ func (r *DefaultReq) getBody() []byte {
 			return []byte(err.Error())
 		}
 	}
-	return r.c.app.GetBytes(bufferedBody(&r.c.fasthttp.Request))
+	keepBody(r.c)
+	return r.c.app.GetBytes(r.c.fasthttp.Request.Body())
 }
 
-// bufferedBody returns the body of req, which is no stream, or none anymore, and has its buffer stay with req from now
-// on, see DefaultCtx.Reset.
-func bufferedBody(req *fasthttp.Request) []byte {
-	if !req.KeepBodyBuffer { // set already for most requests, whose body goroutines of a handler may read at once
-		req.KeepBodyBuffer = true
+// keepBody has the buffer of the request's body, which is no stream, or none anymore, stay with the request from now on,
+// see DefaultCtx.Reset. Goroutines of a handler may ask for the body at once, so only one of them sets the flag.
+func keepBody(c *DefaultCtx) {
+	if c.isBodyStreamed.Load() && c.isBodyStreamed.CompareAndSwap(true, false) {
+		c.fasthttp.Request.KeepBodyBuffer = true
 	}
-	return req.Body()
 }
 
 // bufferBodyStream applies BodyLimit to a streamed body and answers a larger one 413 while no response body was written, as the server would.
