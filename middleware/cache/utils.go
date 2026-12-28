@@ -180,7 +180,7 @@ func responseSetsCookie(h *fasthttp.ResponseHeader, normalized bool) bool { //no
 func collectKeyField(h *fasthttp.RequestHeader, name string) bool {
 	switch {
 	case utils.EqualFold(name, fiber.HeaderCookie):
-		collectCookies(h)
+		fieldname.CollectCookies(h)
 		return true
 	case utils.EqualFold(name, fiber.HeaderContentType) && mediatype.IsForm(h.ContentType()):
 		// Fold here rather than read whatever arrived: the key is built once before
@@ -189,12 +189,6 @@ func collectKeyField(h *fasthttp.RequestHeader, name string) bool {
 		mediatype.NormalizeRequestContentType(h)
 	}
 	return false
-}
-
-// collectCookies replaces the Cookie lines of h with the one fasthttp writes for the cookies it reads in them, as it does
-// for a cookie that is changed: reading one leaves the lines as they were sent.
-func collectCookies(h *fasthttp.RequestHeader) {
-	h.DelCookie("=") // no cookie a client sends has this name
 }
 
 // droppedReceivedCookie reports whether the request was received with a cookie fasthttp's collection

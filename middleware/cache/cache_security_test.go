@@ -27,6 +27,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/storagetest"
 	"github.com/gofiber/fiber/v3/middleware/adaptor"
 	"github.com/gofiber/fiber/v3/middleware/helmet"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 )
@@ -3109,28 +3110,37 @@ func Test_Cache_CookieTheCollectionDropsIsNotStored(t *testing.T) {
 }
 
 // The key holds the collected cookies, so the handler reads those as well, also on the first request for a page that turns
-// out to vary on them. Otherwise the page an upstream made of lang="de" would be served for lang=de.
+// out to vary on them. Otherwise the page an upstream made of lang="de" would be served for lang=de. What middleware in
+// front read of the field stays as it was, also once the handler writes a header.
 func Test_Cache_HandlerReadsTheCookiesOfTheKey(t *testing.T) {
 	t.Parallel()
 	for name, cfg := range map[string]Config{
 		"Vary":         {},
 		"KeyCookies":   {KeyCookies: []string{"lang"}},
 		"KeyHeaders":   {KeyHeaders: []string{fiber.HeaderCookie}},
-		"KeyGenerator": {KeyGenerator: func(c fiber.Ctx) string { return c.Cookies("lang") }},
+		"KeyGenerator": {KeyGenerator: func(c fiber.Ctx) string { return c.OriginalURL() + c.Cookies("lang") }},
 	} {
 		for _, field := range []string{fiber.HeaderCookie, "cookie"} {
 			t.Run(name+"/"+field, func(t *testing.T) {
 				t.Parallel()
 				app := fiber.New(fiber.Config{DisableHeaderNormalizing: field != fiber.HeaderCookie})
-				app.Use(New(cfg))
+				app.Use(func(c fiber.Ctx) error {
+					kept := c.Get(fiber.HeaderCookie)
+					sent := strings.Clone(kept)
+					defer func() { assert.Equal(t, sent, kept) }()
+					return c.Next()
+				}, New(cfg))
 				app.Get("/", func(c fiber.Ctx) error {
+					c.Request().Header.Set("X-Written", "later")
 					c.Set(fiber.HeaderVary, fiber.HeaderCookie)
 					return c.SendString(fmt.Sprintf("%q", c.GetAll(fiber.HeaderCookie)))
 				})
-				for _, lines := range [][]string{{"a=1", `lang="de"`}, {"a=1; lang=de"}} {
-					req := apptest.Req(fiber.MethodGet, "/")
-					req.Header[field] = lines
-					apptest.ExpectBody(t, app, req, fiber.StatusOK, `["a=1; lang=de"]`)
+				for i, sent := range [][]string{{"a=1", `lang="de"`}, {"a=1", "lang=de"}, {"a=1;lang=de"}, {"a=1; lang=de;"}} {
+					for _, lines := range [][]string{sent, {"a=1; lang=de"}} {
+						req := apptest.Req(fiber.MethodGet, "/?"+strconv.Itoa(i))
+						req.Header[field] = lines
+						apptest.ExpectBody(t, app, req, fiber.StatusOK, `["a=1; lang=de"]`)
+					}
 				}
 			})
 		}

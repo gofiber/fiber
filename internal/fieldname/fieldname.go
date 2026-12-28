@@ -15,6 +15,7 @@ import (
 	"math"
 	"net/textproto"
 	"slices"
+	"strings"
 
 	"github.com/gofiber/fiber/v3/internal/headerlist"
 	"github.com/gofiber/utils/v2"
@@ -148,6 +149,39 @@ func Detach(h *fasthttp.RequestHeader) {
 	if old.EnableSpecialHeader() { // CopyTo leaves the setting out
 		h.DisableSpecialHeader()
 	}
+}
+
+// CollectCookies has h hold its cookies on the one line fasthttp writes for those it reads: without quotes around a
+// value, and without a cookie whose value holds a quote or a backslash. Most requests come with that line. Any other
+// field is collected as for a cookie that is changed, in buffers of its own (see Detach).
+func CollectCookies(h *fasthttp.RequestHeader) {
+	var line []byte
+	lines := h.PeekAll(fasthttp.HeaderCookie)
+	if len(lines) == 1 {
+		line = lines[0]
+	}
+	if len(lines) > 1 || !holdsCookies(line, h) {
+		Detach(h)
+		h.DelCookie("=") // no cookie a client sends has this name
+	}
+}
+
+// holdsCookies reports whether line is the one fasthttp writes for the cookies it reads in h, which all have a name.
+func holdsCookies(line []byte, h *fasthttp.RequestHeader) bool {
+	rest, separator := utils.UnsafeString(line), ""
+	for name, value := range h.Cookies() {
+		if len(name) == 0 {
+			return false // written as its value alone, however it was sent
+		}
+		for _, part := range [...]string{separator, utils.UnsafeString(name), "=", utils.UnsafeString(value)} {
+			var found bool
+			if rest, found = strings.CutPrefix(rest, part); !found {
+				return false
+			}
+		}
+		separator = "; "
+	}
+	return rest == ""
 }
 
 // DetachResponse is Detach for a response.

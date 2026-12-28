@@ -1216,7 +1216,7 @@ func New(config ...Config) fiber.Handler {
 
 		// The key holds the collected cookies, so the handler is given those as well, whether or not its page turns out to
 		// vary on them: a page built from another spelling, such as lang="de", would be served for lang=de.
-		collectCookies(&c.Request().Header)
+		fieldname.CollectCookies(&c.Request().Header)
 
 		// Read before the handler can clear the credential or rewrite the path.
 		urlGroup := refusals.group(c, generatedKey)
