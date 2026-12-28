@@ -1242,6 +1242,19 @@ func Test_writeColoredInt_PropagatesWriteErrors(t *testing.T) {
 	})
 }
 
+// Test_writeJSONString_PropagatesWriteErrors covers a value split at a tab, which is written in parts.
+func Test_writeJSONString_PropagatesWriteErrors(t *testing.T) {
+	t.Parallel()
+	loggerTestWriteErrors(t, func(_ *testing.T, sink Buffer) (int, error) {
+		return writeJSONString(sink, "a\tb")
+	}, []loggerTestWriteCase{
+		{name: "value write fails", failAfter: 0},
+		{name: "tab write fails", failAfter: 1, wantN: 1, wantOut: "a"},
+		{name: "rest write fails", failAfter: 2, wantN: 3, wantOut: `a\t`},
+		{name: "all writes succeed", failAfter: loggerTestAllWrites, succeeds: true, wantN: 4, wantOut: `a\tb`},
+	})
+}
+
 // Test_Logger_SanitizesControlBytes ensures user-controlled values cannot
 // inject CR/LF (or other C0/DEL bytes) into a log line and forge log entries.
 // See https://github.com/gofiber/fiber/issues/4341.
