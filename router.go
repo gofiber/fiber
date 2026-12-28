@@ -1084,9 +1084,10 @@ func (app *App) defaultRequestHandler(rctx *fasthttp.RequestCtx) {
 		return
 	}
 	upload, size := uploadOf(&rctx.Request)
+	connect := ctx.methodInt == app.connectMethod // a handler can change the method
 	defer func() {
-		if app.IsShuttingDown() {
-			closeConnection(rctx, upload, size)
+		if connect || app.IsShuttingDown() {
+			closeConnection(rctx, upload, size, connect)
 		}
 		app.releaseDefaultCtx(ctx)
 	}()
@@ -1148,9 +1149,10 @@ func (app *App) defaultRequestHandler(rctx *fasthttp.RequestCtx) {
 func (app *App) customRequestHandler(rctx *fasthttp.RequestCtx) {
 	ctx := app.AcquireCtx(rctx)
 	upload, size := uploadOf(&rctx.Request)
+	connect := ctx.getMethodInt() == app.connectMethod // a handler can change the method
 	defer func() {
-		if app.IsShuttingDown() {
-			closeConnection(rctx, upload, size)
+		if connect || app.IsShuttingDown() {
+			closeConnection(rctx, upload, size, connect)
 		}
 		app.ReleaseCtx(ctx)
 	}()
@@ -1211,11 +1213,15 @@ func (app *App) customRequestHandler(rctx *fasthttp.RequestCtx) {
 // (RFC 9112 Section 9.6). Both request handlers call it on every way out while the app shuts down. Otherwise the client
 // could send its next request just as the connection closes. With the field, it opens a new connection, which a load
 // balancer sends to another instance. upload and size come from uploadOf.
-func closeConnection(rctx *fasthttp.RequestCtx, upload io.Reader, size int) {
+//
+// They also call it for a CONNECT request, as net/http's server closes the connection after one. With a 2xx answer every
+// proxy in front takes the connection for a tunnel (RFC 9110 Section 9.3.6) and passes on what the client sends, so none
+// of that may be read as a request, whatever is left of an upload.
+func closeConnection(rctx *fasthttp.RequestCtx, upload io.Reader, size int, connect bool) { //nolint:revive // flag-parameter: what the request was
 	if resp := rctx.LastTimeoutErrorResponse(); resp != nil {
 		// fasthttp sends this response. The handler that timed out may still be writing to rctx.Response.
 		resp.SetConnectionClose()
-	} else if !rctx.Hijacked() && !uploadLeft(rctx, upload, size) {
+	} else if !rctx.Hijacked() && (connect || !uploadLeft(rctx, upload, size)) {
 		// Two kinds of connection have to stay open. fasthttp hands over a hijacked one, such as a WebSocket, only
 		// if its response does not close it. If the handler left an upload unread, fasthttp drops the rest only on a
 		// connection that stays open. Closing it with unread data resets it, and the client can lose the response.

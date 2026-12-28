@@ -160,8 +160,10 @@ type App struct {
 	skip             skipRouteIndex
 	autoHeadRouteID  uint64
 	autoHeadStackLen int
-	latestRegID      uint64
-	routesRevision   atomic.Uint64
+	// connectMethod is the index of CONNECT in RequestMethods, or one that no request has
+	connectMethod  int
+	latestRegID    uint64
+	routesRevision atomic.Uint64
 	// shuttingDown counts the shutdowns in progress, hooks included, for IsShuttingDown
 	shuttingDown atomic.Int32
 	// holdsAutoHead is set once an automatic HEAD route was placed in the stack: until
@@ -951,6 +953,10 @@ func New(config ...Config) *App {
 	app.sharedState = newSharedState(&app.config)
 	if len(app.config.RequestMethods) == 0 {
 		app.config.RequestMethods = DefaultMethods
+	}
+	app.connectMethod = app.methodInt(MethodConnect)
+	if app.connectMethod < 0 {
+		app.connectMethod = -2 // the index of no request, unlike -1
 	}
 
 	// A Config copied from another app carries that app's loaded set: start from an empty one.

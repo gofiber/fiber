@@ -4371,6 +4371,55 @@ func Test_App_serverErrorHandler_RestartRoutingUnregisteredMethod(t *testing.T) 
 	}
 }
 
+// RFC 9110 §9.3.6: a 2xx answer to CONNECT has every proxy in front take the connection for a tunnel, so no other request
+// is read from it. A handler that hijacks it serves the tunnel itself.
+func Test_App_Connect_EndsConnection(t *testing.T) {
+	t.Parallel()
+	ok := func(c Ctx) error { return c.SendStatus(StatusOK) }
+	for name, r := range map[string]struct {
+		handler Handler
+		rest    string
+		after   string // connClosed if empty
+	}{
+		"answered":       {handler: ok},
+		"another method": {handler: func(c Ctx) error { c.Method(MethodGet); return ok(c) }},
+		"unread upload":  {handler: ok, rest: "Content-Length: 10000\r\n\r\n" + strings.Repeat("a", 10000)},
+		"timed out": {handler: func(c Ctx) error {
+			c.Abandon()
+			c.RequestCtx().TimeoutErrorWithCode("OK", StatusOK)
+			return nil
+		}},
+		"hijacked": {after: connData, handler: func(c Ctx) error {
+			c.RequestCtx().Hijack(func(conn net.Conn) { _, _ = io.WriteString(conn, "tunnel") }) //nolint:errcheck // the test checks it
+			return ok(c)
+		}},
+	} {
+		for ctx, newApp := range map[string]func(config ...Config) *App{"default": New, "custom": ctxTestACustomApp} {
+			t.Run(name+" with a "+ctx+" ctx", func(t *testing.T) {
+				t.Parallel()
+				app := newApp(Config{StreamRequestBody: true})
+				app.Use(r.handler)
+				raw := "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n" + cmp.Or(r.rest, "\r\n") +
+					"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"
+				responses, after := rawExchange(t, startRawServer(t, app), raw, 1)
+				require.Equal(t, "OK", responses[0].body)
+				require.Equal(t, cmp.Or(r.after, connClosed), after)
+			})
+		}
+	}
+
+	// One that the app has no method for is refused, so it opens no tunnel and the connection goes on.
+	t.Run("not one of RequestMethods", func(t *testing.T) {
+		t.Parallel()
+		app := New(Config{RequestMethods: []string{MethodGet}})
+		app.Use(ok)
+		const raw = "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\nGET / HTTP/1.1\r\nHost: example.com\r\n\r\n"
+		responses, _ := rawExchange(t, startRawServer(t, app), raw, 2)
+		require.Equal(t, StatusNotImplemented, responses[0].status)
+		require.Equal(t, StatusOK, responses[1].status)
+	})
+}
+
 // RFC 9112 §6.1: a request with both Content-Length and Transfer-Encoding is
 // framed by Transfer-Encoding, and the connection must close after the response.
 func Test_App_ContentLengthWithTransferEncoding_ClosesConnection(t *testing.T) {
