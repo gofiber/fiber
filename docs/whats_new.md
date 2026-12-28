@@ -939,6 +939,11 @@ resolve to the **request**; use `c.Res().Get()`, `c.Res().GetHeaders()`, `c.Res(
   are read case-insensitively for the same reason, so `c.Fresh()` can now return `true` where it returned `false`
   under `DisableHeaderNormalizing`.
   That changes which requests are answered `304 Not Modified`.
+- **Entity tags with a space, a quote or a control character**: Such a tag is invalid
+  ([RFC 9110, Section 8.8.3](https://www.rfc-editor.org/rfc/rfc9110#section-8.8.3)) and no longer matches anything, not
+  even itself. For an `ETag` such as `"v1 beta"` that your app sets, `c.Fresh()` returns `false`, a `cache` hit,
+  `SendFile` and the static middleware answer `If-None-Match` with `200` instead of `304`, and the last two answer
+  `If-Match` with `412 Precondition Failed`. Use a tag without these characters, such as `"v1-beta"`.
 - **SendStatus()**: For a status that cannot carry a body (`1xx`, `204`, `205` and `304`), the response body and
   any `Content-Length` already set are now dropped.
   [RFC 9110, Section 8.6](https://www.rfc-editor.org/rfc/rfc9110#section-8.6) requires that for `1xx` and `204`;
