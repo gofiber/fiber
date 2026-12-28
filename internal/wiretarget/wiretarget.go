@@ -58,6 +58,21 @@ func (a *TimeoutAnswer) Foreign(ctx *fasthttp.RequestCtx) bool {
 	return resp != nil && resp != a.response
 }
 
+// SetBeforeAnswer sets a user value of ctx, unless timeout.New has answered the request: it does so on another goroutine
+// than the handlers behind it run on, and the middleware in front may then read the user values.
+func SetBeforeAnswer(ctx *fasthttp.RequestCtx, key, value any) {
+	if answer, ok := ctx.Value(TimeoutAnswerKey).(*TimeoutAnswer); ok { // UserValue would read without a lock
+		if !answer.Mu.TryLock() {
+			return
+		}
+		defer answer.Mu.Unlock()
+		if ctx.LastTimeoutErrorResponse() != nil {
+			return
+		}
+	}
+	ctx.SetUserValue(key, value)
+}
+
 // CtxCopyOmits keeps the answer out of a CtxCopy, whose own timeout.New answers for it.
 func (*TimeoutAnswer) CtxCopyOmits() bool { return true }
 

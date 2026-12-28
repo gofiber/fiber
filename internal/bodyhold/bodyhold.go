@@ -4,7 +4,6 @@
 package bodyhold
 
 import (
-	"sync"
 	"weak"
 
 	"github.com/valyala/fasthttp"
@@ -22,19 +21,9 @@ type Buffer[T any] interface {
 // request only has a weak pointer to it, as a user value under key, the caller's own. So the garbage collector can free
 // the buffer while a slow client receives the new body, unless a handler still uses it.
 //
-// timeout.New answers a request on another goroutine than the handlers behind it run on, under a lock, and the middleware
-// in front may then read the user values. So the pointer is stored under that lock, and not at all after the answer.
+// The pointer is not stored once timeout.New has answered the request (see wiretarget.SetBeforeAnswer).
 func Keep[T any, P Buffer[T]](ctx *fasthttp.RequestCtx, key any, buffer P) {
-	if mu, ok := ctx.Value(wiretarget.TimeoutAnswerKey).(*sync.Mutex); ok { // UserValue would read without a lock
-		if !mu.TryLock() {
-			return
-		}
-		defer mu.Unlock()
-		if ctx.LastTimeoutErrorResponse() != nil {
-			return
-		}
-	}
-	ctx.SetUserValue(key, kept[T, P]{weak.Make((*T)(buffer))})
+	wiretarget.SetBeforeAnswer(ctx, key, kept[T, P]{weak.Make((*T)(buffer))})
 }
 
 type kept[T any, P Buffer[T]] struct{ buffer weak.Pointer[T] }

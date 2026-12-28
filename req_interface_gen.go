@@ -390,6 +390,9 @@ type Req interface {
 	// failed, where getBody returns its text. It answers nothing.
 	rawBody() ([]byte, error)
 	getBody() []byte
+	// bufferedBody returns the request's body, which is no stream, or none anymore. Goroutines of a handler may ask for it at
+	// once, and fasthttp's Body notes on the request that it was asked for.
+	bufferedBody() []byte
 	// bufferBodyStream applies BodyLimit to a streamed body and answers a larger one 413 while no response body was written, as the server would.
 	bufferBodyStream() error
 }
