@@ -66,6 +66,9 @@ func ReadStream(req *fasthttp.Request) io.Reader {
 // MultipartForm is req.MultipartFormWithLimit, except that a failed parse of a streamed body is final: fasthttp leaves
 // the stream where the parse stopped, and the next read would take the rest of the body for a new form or the body.
 func MultipartForm(req *fasthttp.Request, limit int) (*multipart.Form, error) {
+	if limit == math.MaxInt {
+		limit = 0 // none: for a stream, fasthttp adds one to the limit
+	}
 	form, err := req.MultipartFormWithLimit(limit)
 	if err == nil || !req.IsBodyStream() || !readsMultipartStream(req, err) {
 		return form, err

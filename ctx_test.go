@@ -52,7 +52,6 @@ import (
 	"github.com/valyala/bytebufferpool"
 	"github.com/valyala/fasthttp"
 
-	"github.com/gofiber/fiber/v3/binder"
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/storage/memory"
@@ -1359,6 +1358,7 @@ func Test_App_DecompressedBodyLimit(t *testing.T) {
 		"BodyLimit by default":   {config: Config{BodyLimit: 16}, want: ErrRequestEntityTooLarge},
 		"smaller than BodyLimit": {config: Config{DecompressedBodyLimit: 16}, want: ErrRequestEntityTooLarge},
 		"larger than BodyLimit":  {config: Config{BodyLimit: 16, DecompressedBodyLimit: 1024}},
+		"the largest, streamed":  {config: Config{DecompressedBodyLimit: math.MaxInt, StreamRequestBody: true}},
 		"negative":               {config: Config{DecompressedBodyLimit: -1}, want: ErrUnsupportedMediaType},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -1370,7 +1370,11 @@ func Test_App_DecompressedBodyLimit(t *testing.T) {
 				if coding != "" {
 					c.Request().Header.Set(HeaderContentEncoding, coding)
 				}
-				c.Request().SetBody(body)
+				if tc.config.StreamRequestBody {
+					c.Request().SetBodyStream(bytes.NewReader(body), len(body))
+				} else {
+					c.Request().SetBody(body)
+				}
 				return c
 			}
 			var bound struct {
@@ -1396,14 +1400,20 @@ func Test_App_DecompressedBodyLimit(t *testing.T) {
 
 			c = request(formType, StrGzip, ctxTestACompress(t, StrGzip, form))
 			_, formErr := c.MultipartForm()
-			bindErr = request(formType, StrGzip, ctxTestACompress(t, StrGzip, form)).Bind().Form(&bound)
+			toBind := request(formType, StrGzip, ctxTestACompress(t, StrGzip, form))
+			bound.Name = ""
+			bindErr = toBind.Bind().Form(&bound)
 			switch tc.want {
 			case nil:
 				require.NoError(t, errors.Join(formErr, bindErr))
 				require.Equal(t, "decompressed", c.FormValue("name"))
+				require.Equal(t, "decompressed", bound.Name)
 			case ErrUnsupportedMediaType:
 				require.ErrorIs(t, formErr, ErrUnsupportedMediaType)
-				require.ErrorIs(t, bindErr, binder.ErrFormContentEncoding)
+				require.ErrorIs(t, bindErr, ErrUnsupportedMediaType)
+				for _, refused := range []Ctx{c, toBind} {
+					require.Equal(t, StrIdentity, string(refused.Response().Header.Peek(HeaderAcceptEncoding)))
+				}
 			default:
 				require.ErrorIs(t, formErr, fasthttp.ErrBodyTooLarge)
 				require.ErrorIs(t, bindErr, fasthttp.ErrBodyTooLarge)
@@ -6253,6 +6263,7 @@ func Test_Ctx_SaveFileToStorage_Stores(t *testing.T) {
 	}{
 		{name: "large upload", filename: "large.bin", payload: bytes.Repeat([]byte{'a'}, 5*1024*1024), bodyLimit: 8 * 1024 * 1024},
 		{name: "upload that came compressed", filename: "form.bin", payload: bytes.Repeat([]byte{'a'}, 100), bodyLimit: 10, decompressed: 1024},
+		{name: "the largest limit", filename: "small.txt", payload: []byte("hello"), decompressed: math.MaxInt},
 		{name: "default body limit fallback", filename: "small.txt", payload: []byte("hello"), zeroLimit: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

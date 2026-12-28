@@ -502,7 +502,11 @@ func (b *Bind) form(out any) error { //nolint:revive // confusing-naming: the tw
 
 	defer releasePooledBinder(&binder.FormBinderPool, bind)
 
-	if err := b.returnBindErr(bind.Bind(&b.ctx.RequestCtx().Request, out), BindSourceBody); err != nil {
+	bindErr := bind.Bind(&b.ctx.RequestCtx().Request, out)
+	if bind.MaxDecompressedSize < 0 && errors.Is(bindErr, binder.ErrFormContentEncoding) {
+		return b.returnBodyErr(ErrUnsupportedMediaType) // as Ctx.Body refuses any other compressed body
+	}
+	if err := b.returnBindErr(bindErr, BindSourceBody); err != nil {
 		return err
 	}
 

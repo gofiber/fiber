@@ -1378,6 +1378,7 @@ func (r *DefaultReq) MultipartForm() (*multipart.Form, error) {
 	if mediatype.IsCompressedForm(&r.c.fasthttp.Request.Header) {
 		limit = r.c.app.config.DecompressedBodyLimit
 		if limit < 0 {
+			r.c.Set(HeaderAcceptEncoding, r.c.app.acceptsContentCodings())
 			return nil, ErrUnsupportedMediaType
 		}
 	}
