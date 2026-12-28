@@ -46,6 +46,9 @@ type skipBucket struct {
 	cands [][]indexedRoute
 	// paramMask has a bit per method with at least one candidate in cands
 	paramMask uint64
+	// indexed has a bit per method whose tree bucket carries a segIndex, which
+	// finds the endpoint without going through a long list of candidates
+	indexed uint64
 }
 
 // indexedRoute pairs a candidate route with its position in its tree bucket.
@@ -181,6 +184,15 @@ func (idx *skipRouteIndex) buildLookahead(app *App) {
 		}
 	}
 
+	for treeHash, sb := range buckets {
+		for method, cands := range sb.cands {
+			_, filter := app.treeIndex[method].lookup(treeHash)
+			if len(cands) >= filterMinBucket && filter != nil && filter.index != nil {
+				sb.indexed |= uint64(1) << method
+			}
+		}
+	}
+
 	idx.staticMethods = static
 	idx.buckets = buckets
 	idx.zeroBucket = zero
@@ -208,23 +220,19 @@ func (app *App) resolveSkip(methodInt, treeHash, pathSlashes int, detectionPath,
 		return skipResult{decision: skipRunChain, matchIndex: -1}
 	}
 
-	// Only the candidate scans below need the leading-byte filter's request word.
-	head := pathHeadWord(detectionPath)
-
 	// Single bucket lookup; an unknown tree hash falls back to bucket 0 like next() does.
 	b, ok := skip.buckets[treeHash]
 	if !ok {
 		b = skip.zeroBucket
 	}
 
-	// Tier 2: scan this method's parametric candidates, leading-byte filter first.
-	for _, cand := range b.cands[methodInt] {
-		if cand.route.prefixRejects(head) {
-			continue
-		}
-		if cand.route.match(detectionPath, path, values, pathSlashes) {
-			return skipResult{decision: skipRunChain, matchIndex: cand.idx}
-		}
+	// Only the candidate scans below need the request's side of the filters, and
+	// only an indexed bucket the rest of it, which skipCandidate then sets up.
+	scan := routeScan{detectionPath: detectionPath, head: pathHeadWord(detectionPath)}
+
+	// Tier 2: scan this method's parametric candidates.
+	if i := app.skipCandidate(b, methodInt, treeHash, pathSlashes, path, values, &scan); i >= 0 {
+		return skipResult{decision: skipRunChain, matchIndex: i}
 	}
 
 	// No param route reachable for any method: the static index alone decides 404 vs 405.
@@ -242,20 +250,44 @@ func (app *App) resolveSkip(methodInt, treeHash, pathSlashes int, detectionPath,
 		if m == methodInt || allow&bit != 0 || b.paramMask&bit == 0 {
 			continue
 		}
-		for _, cand := range b.cands[m] {
-			if cand.route.prefixRejects(head) {
-				continue
-			}
-			if cand.route.match(detectionPath, path, values, pathSlashes) {
-				allow |= bit
-				break
-			}
+		if app.skipCandidate(b, m, treeHash, pathSlashes, path, values, &scan) >= 0 {
+			allow |= bit
 		}
 	}
 	if allow != 0 {
 		return skipResult{decision: skipNotAllowed, allowMask: allow, matchIndex: -1}
 	}
 	return skipResult{decision: skipNotFound, matchIndex: -1}
+}
+
+// skipCandidate returns the index of the first parametric endpoint of method that matches the request, in the tree
+// bucket next() scans for treeHash, or -1 when there is none. The static ones are left to staticMethods: resolveSkip
+// only asks about a method that has none for the path, so the static routes a scan of the whole bucket goes through do
+// not match either.
+func (app *App) skipCandidate(
+	b *skipBucket, method, treeHash, pathSlashes int, path string, values *[maxParams]string, scan *routeScan,
+) int {
+	cands := b.cands[method]
+	indexed := b.indexed&(uint64(1)<<method) != 0
+	if indexed {
+		cands = cands[:inlineCandidates] // as in next, a match among these is found sooner than the scan is set up
+	}
+	// Leading-byte filter first
+	for _, cand := range cands {
+		if !cand.route.prefixRejects(scan.head) && cand.route.match(scan.detectionPath, path, values, pathSlashes) {
+			return cand.idx
+		}
+	}
+	if !indexed {
+		return -1
+	}
+
+	if scan.slash == 0 { // init always sets a bit
+		scan.init(scan.detectionPath, scan.head, pathSlashes)
+	}
+	var pathPrint uint64 // an indexed bucket has no fingerprints to compare
+	tree, filter := app.treeIndex[method].lookup(treeHash)
+	return scan.endpoint(tree, filter, cands[inlineCandidates-1].idx+1, path, values, &pathPrint) // behind those tested above
 }
 
 // emitSkip answers the skipped 404/405 via the error handler. Takes *DefaultCtx so
@@ -392,7 +424,7 @@ func (app *App) methodNotAllowed(
 				scan = &lateScan
 				scan.init(detectionPath, head, pathSlashes)
 			}
-			if scan.endpoint(tree, filter, path, &c.values, &c.pathPrint) {
+			if scan.endpoint(tree, filter, 0, path, &c.values, &c.pathPrint) >= 0 {
 				exists = true
 				if prune {
 					allow |= uint64(1) << i

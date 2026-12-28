@@ -1048,7 +1048,7 @@ func (app *App) nextCustom(c CustomCtx) (bool, error) {
 				scan.init(detectionPath, head, pathSlashes)
 				scanReady = true
 			}
-			if scan.endpoint(tree, filter, path, values, &pathPrint) {
+			if scan.endpoint(tree, filter, 0, path, values, &pathPrint) >= 0 {
 				exists = true
 				c.Append(HeaderAllow, methods[i])
 			}
@@ -1667,8 +1667,9 @@ func (app *App) registerChain(methods []string, pathRaw string, group *Group, ho
 				app.addRoute(m, &r, merge)
 			}
 		} else {
-			// Add route to stack
-			app.addRoute(method, &route, merge)
+			// Add route to stack; as a copy, so that only what a stack keeps is allocated
+			r := route
+			app.addRoute(method, &r, merge)
 		}
 	}
 

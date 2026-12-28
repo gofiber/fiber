@@ -585,7 +585,7 @@ func (c *DefaultCtx) Endpoint() *Route {
 		return nil
 	}
 
-	tree, _ := c.app.treeIndex[c.methodInt].lookup(int(c.treePathHash))
+	tree, filter := c.app.treeIndex[c.methodInt].lookup(int(c.treePathHash))
 	detectionPath := utils.UnsafeString(c.detectionPath)
 	path := utils.UnsafeString(c.path)
 	head := pathHeadWord(detectionPath)
@@ -607,12 +607,21 @@ func (c *DefaultCtx) Endpoint() *Route {
 
 	// Starting past indexRoute follows the chain, which is why the result needs no
 	// cache: every mutation that would invalidate one already moves a field read here.
-	for i := c.indexRoute + 1; i < len(tree); i++ {
-		route := tree[i]
-		if route.mount || route.use {
-			continue
+	// The scan rules routes out as next does, a filtered bucket's before loading them.
+	var scan routeScan
+	start := c.indexRoute + 1
+	for i := start; i < len(tree); i++ {
+		if filter != nil && i >= start+inlineCandidates {
+			if scan.slash == 0 { // init always sets a bit
+				scan.init(detectionPath, head, pathSlashes)
+				pathSlashes = skipSlashFilters // skip applies them
+			}
+			if i = scan.skip(filter, i, start, &c.pathPrint); i >= len(tree) {
+				break
+			}
 		}
-		if route.prefixRejects(head) {
+		route := tree[i]
+		if route.mount || route.use || route.prefixRejects(head) {
 			continue
 		}
 		// A Domain route declines a request for another hostname, and next() then
