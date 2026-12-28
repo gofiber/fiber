@@ -44,6 +44,34 @@ func groupTag(route *fiber.Route) string {
 	return ""
 }
 
+// pathTag returns the tag that the path of a route suggests: its first segment that is not a parameter, "api", a
+// version such as v1beta1 or a date.
+func pathTag(path string) string {
+	digit := func(c byte) bool { return c >= '0' && c <= '9' }
+	for segment := range strings.SplitSeq(path, "/") {
+		if segment == "" || digit(segment[0]) || (segment[0]|0x20 == 'v' && len(segment) > 1 && digit(segment[1])) || utils.EqualFold(segment, "api") {
+			continue
+		}
+		if kind, _ := classifySegment(segment); kind == segmentLiteral {
+			return fiber.RemoveEscapeChar(segment)
+		}
+	}
+	return ""
+}
+
+// inferredTag returns the tag of a route that declares none. That is the tag of its group, or else the one its path
+// suggests, provided that another operation shares it or Config.Tags describes it. Otherwise every path would get a
+// section of its own.
+func inferredTag(route *fiber.Route, policy *routePolicy) string {
+	if tag := groupTag(route); tag != "" {
+		return tag
+	}
+	if tag := pathTag(route.Path); policy.pathTags && policy.tagUses[tag] > 1 {
+		return tag
+	}
+	return ""
+}
+
 func isParamSegment(segment string) bool {
 	switch segment[0] {
 	case ':', '*', '+':
@@ -223,6 +251,7 @@ type routePolicy struct {
 	custom              map[codeSite]middlewareKind // by where the constructor of each Config.Middleware handler was written
 	learned             map[learnedKey][]bindDoc    // the binds LearnBindings learned for the routes; nil for Generate
 	infer               func(route *fiber.Route, name string) bool
+	tagUses             map[string]int // the number of operations with each tag, set or suggested by the path, plus one if Config.Tags has it
 	defaultProduces     string
 	defaultConsumes     string
 	names               []string // the names of the Config.Middleware entries, by kind from kindCustom
@@ -230,6 +259,7 @@ type routePolicy struct {
 	customAuth          middlewareSet // the Config.Middleware entries that add a security requirement
 	handlerSummaries    bool
 	groupTags           bool
+	pathTags            bool
 	middlewareInference bool
 	validates           bool
 }
@@ -278,6 +308,7 @@ func newRoutePolicy(cfg *Config, env specEnv) routePolicy {
 		defaultConsumes:     cfg.DefaultConsumes,
 		handlerSummaries:    !cfg.DisableHandlerSummaries,
 		groupTags:           !cfg.DisableGroupTags,
+		pathTags:            !cfg.DisablePathTags,
 		middlewareInference: !cfg.DisableMiddlewareInference,
 		validates:           env.validator != nil && !cfg.DisableValidationResponses,
 	}
@@ -296,14 +327,17 @@ type routeFacts struct {
 	ownConsumes        string
 	bodyType           string
 	tags               []string
-	declared           []RouteParameter
+	inferred           []RouteParameter      // what the route's handlers bind, and what recognized middleware reads
+	declared           []RouteParameter      // what Config.Middleware and the route's models declare
 	bound              []RouteParameterModel // what the route's handlers bind, as LearnBindings learned it
-	chain              middlewareSet
-	authReplaced       middlewareSet // custom authentication middleware whose scheme and 401/403 an explicit Security replaces
+	links              []chainLink           // the recognized middleware in front of the route, outermost first
+	chain              middlewareSet         // the kinds of links that are documented
+	authReplaced       middlewareSet         // custom authentication middleware whose scheme and 401/403 an explicit Security replaces
 	documentsInput     bool
 	parametersDeclared bool
 	badRequest         bool
 	boundBadRequest    bool // a handler binds with auto handling, which answers 400 to a request that does not bind
+	deprecated         bool // a deprecation middleware in front of the route has a date that has passed
 }
 
 // resolveRoute fills unset route metadata from handler names, the binds learned for the route's handlers, groups,
@@ -334,7 +368,7 @@ func resolveRoute(r *fiber.Route, covering []coveringMiddleware, policy *routePo
 		facts.summary = summaryFromFuncName(handler)
 	}
 	if len(facts.tags) == 0 && policy.groupTags {
-		if tag := groupTag(r); tag != "" {
+		if tag := inferredTag(r, policy); tag != "" {
 			facts.tags = []string{tag}
 		}
 	}
@@ -346,7 +380,8 @@ func resolveRoute(r *fiber.Route, covering []coveringMiddleware, policy *routePo
 	}
 	applyDefaults(&facts, r, policy)
 	if policy.middlewareInference {
-		facts.chain = middlewareOn(covering, r, policy)
+		facts.links = middlewareOn(covering, r, policy)
+		facts.chain = setOf(facts.links)
 	}
 	if doc.Security != nil {
 		// Explicit security replaces what authentication middleware documents: built-in authentication is dropped
