@@ -1,6 +1,7 @@
 package compress
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/gofiber/fiber/v3"
@@ -264,6 +265,27 @@ func encodingQuality(accept, offer string) float64 {
 	return wildcard
 }
 
+type headerLine struct {
+	name  string
+	value []byte
+}
+
+// appendAcceptEncoding appends copies of the Accept-Encoding lines of h, in every spelling the compressor reads.
+func appendAcceptEncoding(dst []headerLine, h *fasthttp.RequestHeader) []headerLine {
+	if !h.NormalizingDisabled() {
+		for _, line := range h.PeekAll(fiber.HeaderAcceptEncoding) {
+			dst = append(dst, headerLine{name: fiber.HeaderAcceptEncoding, value: utils.CopyBytes(line)})
+		}
+		return dst
+	}
+	for k, v := range h.All() {
+		if utils.EqualFold(utils.UnsafeString(k), fiber.HeaderAcceptEncoding) {
+			dst = append(dst, headerLine{name: string(k), value: utils.CopyBytes(v)})
+		}
+	}
+	return dst
+}
+
 // compressWith runs fasthttp's compressor for the negotiated encoding, handing
 // it the bare token in place of the client's Accept-Encoding, and restores the
 // handler's Vary afterwards.
@@ -273,17 +295,24 @@ func compressWith(c fiber.Ctx, compressor fasthttp.RequestHandler, encoding stri
 	respHeader := &c.Response().Header
 	vary := string(headerlist.Join(respHeader.PeekAll(fiber.HeaderVary)))
 
-	// It reads nothing else of the request, whose own header is out of its way meanwhile.
+	// Set in place, not with the header swapped out: a net/http handler that flushed may still run, and fasthttp reads
+	// the method and the URL to log its panic.
 	header := &c.Request().Header
-	kept := fasthttp.AcquireRequest()
-	header.Swap(&kept.Header)
-	defer func() {
-		header.Swap(&kept.Header)
-		fasthttp.ReleaseRequest(kept)
-	}()
-	header.Set(fiber.HeaderAcceptEncoding, encoding)
+	var buf [4]headerLine
+	saved := appendAcceptEncoding(buf[:0], header)
+	for _, line := range saved {
+		header.Set(line.name, encoding)
+	}
 	compressor(c.RequestCtx())
 
+	for i, line := range saved {
+		if slices.ContainsFunc(saved[:i], func(l headerLine) bool { return l.name == line.name }) {
+			header.AddBytesV(line.name, line.value)
+		} else {
+			// Set keeps the first line in place, where Del would swap the last header into it.
+			header.SetBytesV(line.name, line.value)
+		}
+	}
 	if vary != "" {
 		respHeader.Set(fiber.HeaderVary, vary)
 	}

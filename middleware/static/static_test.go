@@ -2988,6 +2988,36 @@ func Test_Static_ByteRange_RFC9110(t *testing.T) {
 	apptest.ExpectBody(t, asSent, req, fiber.StatusPartialContent, "01234")
 }
 
+// The whole file sent for an If-Range that does not match is compressed like one asked for without a Range.
+func Test_Static_ByteRange_StaleIfRangeIsCompressed(t *testing.T) {
+	t.Parallel()
+	root := staticTestRoot(t, map[string]string{"file.txt": strings.Repeat("0123456789", 300)})
+	for name, config := range map[string]Config{
+		"disk": {ByteRange: true, Compress: true},
+		"fs":   {ByteRange: true, Compress: true, FS: os.DirFS(root)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			dir := root
+			if config.FS != nil {
+				dir = ""
+			}
+			app := fiber.New()
+			app.Get("/*", New(dir, config))
+
+			for _, ifRange := range []string{`"stale"`, "Wed, 01 Jan 2020 03:04:05 GMT"} {
+				req := apptest.Req(fiber.MethodGet, "/file.txt")
+				req.Header.Set(fiber.HeaderAcceptEncoding, "gzip")
+				req.Header.Set(fiber.HeaderRange, "bytes=0-9")
+				req.Header.Set(fiber.HeaderIfRange, ifRange)
+				resp := apptest.Expect(t, app, req, fiber.StatusOK)
+				require.Equal(t, "gzip", resp.Header.Get(fiber.HeaderContentEncoding), ifRange)
+				require.Empty(t, resp.Header.Get(fiber.HeaderContentRange), ifRange)
+			}
+		})
+	}
+}
+
 func Test_Static_NonGetMethod_PassesThrough(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()

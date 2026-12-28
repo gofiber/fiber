@@ -118,11 +118,16 @@ func serveAt(ctx *fasthttp.RequestCtx, handler fasthttp.RequestHandler, canonica
 
 	// The file server matches no date with a file that has none, as in an embed.FS. The one that the caller set is sent
 	// with it all the same, so the client that sends it back holds this file.
-	if p.verdict != ignore && len(ifRange) > 0 && ctx.Response.StatusCode() == fasthttp.StatusOK &&
-		bytes.Equal(lastModified(&ctx.Response.Header), ifRange) {
-		ctx.Response.ResetBody()
-		fieldname.Without(header, canonical, func() { p.serve(ctx, handler, canonical) }, fasthttp.HeaderIfRange)
+	if p.verdict == ignore || len(ifRange) == 0 || ctx.Response.StatusCode() != fasthttp.StatusOK {
+		return
 	}
+	ctx.Response.ResetBody()
+	if bytes.Equal(lastModified(&ctx.Response.Header), ifRange) {
+		fieldname.Without(header, canonical, func() { p.serve(ctx, handler, canonical) }, fasthttp.HeaderIfRange)
+		return
+	}
+	// The whole file is the answer, which goes out compressed only to a request without a Range.
+	serveWithField(ctx, handler, canonical, nil)
 }
 
 // serve runs handler for the Range field as the plan has it.

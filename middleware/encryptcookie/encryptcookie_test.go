@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
+	"net/http"
 	"strconv"
 	"strings"
 	"sync"
@@ -595,6 +596,33 @@ func Test_Middleware_Drops_Unread_Cookies(t *testing.T) {
 	} {
 		req := apptest.Req(fiber.MethodGet, "/", apptest.WithHeader(fiber.HeaderCookie, sent))
 		apptest.ExpectBody(t, app, req, fiber.StatusOK, want)
+	}
+}
+
+// Test_Middleware_Drops_Unread_Cookies_AsSent is the same for a Cookie line whose name the app keeps as sent.
+func Test_Middleware_Drops_Unread_Cookies_AsSent(t *testing.T) {
+	t.Parallel()
+	app := fiber.New(fiber.Config{DisableHeaderNormalizing: true})
+	app.Use(New(Config{Key: GenerateKey(32), Except: []string{"theme"}}))
+	app.Get("/", func(c fiber.Ctx) error {
+		var lines []string
+		for name, value := range c.Request().Header.All() {
+			if strings.EqualFold(string(name), fiber.HeaderCookie) {
+				lines = append(lines, string(value))
+			}
+		}
+		return c.SendString(strings.Join(lines, "|"))
+	})
+	for _, tc := range []struct {
+		header http.Header
+		want   string
+	}{
+		{header: http.Header{"cookie": {`session=a\b`}}},
+		{header: http.Header{"Cookie": {"theme=dark"}, "cookie": {`session=a\b`}}, want: "theme=dark"},
+	} {
+		req := apptest.Req(fiber.MethodGet, "/")
+		req.Header = tc.header
+		apptest.ExpectBody(t, app, req, fiber.StatusOK, tc.want)
 	}
 }
 
