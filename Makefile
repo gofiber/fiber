@@ -60,7 +60,7 @@ tidy:
 # Releases that support Go 1.27 also need it to build; +auto fetches that toolchain when GOVERSION is older.
 .PHONY: betteralign
 betteralign:
-	GOTOOLCHAIN=$(GOVERSION)+auto go run github.com/dkorunic/betteralign/cmd/betteralign@v0.16.3 -test_files -generated_files -apply ./...
+	GOTOOLCHAIN=$(GOVERSION:go%=go%+auto) go run github.com/dkorunic/betteralign/cmd/betteralign@v0.16.3 -test_files -generated_files -apply ./...
 
 ## generate: ⚡️ Generate msgp && interface implementations
 .PHONY: generate
