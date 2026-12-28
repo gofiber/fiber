@@ -1589,3 +1589,32 @@ func Test_Timeout_WatchedWhileRoutingGoesOn(t *testing.T) {
 		})
 	}
 }
+
+// The race detector fails this test if a Next of the handler that was given up on puts the parameters back.
+func Test_Timeout_ParamsAfterLateNext(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	timedOut := make(chan struct{})
+	var finished atomic.Bool
+	app.Use("/:tenant", func(c fiber.Ctx) error {
+		err := c.Next()
+		close(timedOut)
+		for !finished.Load() {
+			if c.Params("tenant") != "acme" {
+				return errUnrelated
+			}
+		}
+		return err
+	})
+	app.Get("/:tenant/slow", New(func(c fiber.Ctx) error {
+		<-timedOut
+		time.Sleep(5 * time.Millisecond) // lets the middleware read the parameters
+		defer finished.Store(true)
+		return c.Next()
+	}, Config{Timeout: time.Millisecond}))
+
+	fctx := new(fasthttp.RequestCtx)
+	fctx.Request.SetRequestURI("/acme/slow")
+	app.Handler()(fctx)
+	require.True(t, finished.Load())
+}

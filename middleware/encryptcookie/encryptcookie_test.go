@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
+	"net/http"
 	"strconv"
 	"strings"
 	"sync"
@@ -577,6 +578,52 @@ func Test_Middleware_Mixed_Valid_Invalid_Cookies(t *testing.T) {
 	require.NotEmpty(t, ctx.Request.Header.Cookie("valid1"))
 	require.Empty(t, ctx.Request.Header.Cookie("invalid"))
 	require.NotEmpty(t, ctx.Request.Header.Cookie("valid2"))
+}
+
+// Test_Middleware_Drops_Unread_Cookies pins that a cookie fasthttp does not read, one whose value holds a quote or a
+// backslash, is removed like any other that does not decrypt. The line it came on would show it to a handler that reads
+// the Cookie header, and to an upstream.
+func Test_Middleware_Drops_Unread_Cookies(t *testing.T) {
+	t.Parallel()
+	app := newApp(Config{Key: GenerateKey(32), Except: []string{"theme"}}, func(c fiber.Ctx) error {
+		return c.SendString(c.Get(fiber.HeaderCookie))
+	})
+	for sent, want := range map[string]string{
+		`session="a\"b"`:               "",
+		`session=a\b`:                  "",
+		`theme=dark; session="a\"b"`:   "theme=dark",
+		`session=plain; session="a\"b`: "",
+	} {
+		req := apptest.Req(fiber.MethodGet, "/", apptest.WithHeader(fiber.HeaderCookie, sent))
+		apptest.ExpectBody(t, app, req, fiber.StatusOK, want)
+	}
+}
+
+// Test_Middleware_Drops_Unread_Cookies_AsSent is the same for a Cookie line whose name the app keeps as sent.
+func Test_Middleware_Drops_Unread_Cookies_AsSent(t *testing.T) {
+	t.Parallel()
+	app := fiber.New(fiber.Config{DisableHeaderNormalizing: true})
+	app.Use(New(Config{Key: GenerateKey(32), Except: []string{"theme"}}))
+	app.Get("/", func(c fiber.Ctx) error {
+		var lines []string
+		for name, value := range c.Request().Header.All() {
+			if strings.EqualFold(string(name), fiber.HeaderCookie) {
+				lines = append(lines, string(value))
+			}
+		}
+		return c.SendString(strings.Join(lines, "|"))
+	})
+	for _, tc := range []struct {
+		header http.Header
+		want   string
+	}{
+		{header: http.Header{"cookie": {`session=a\b`}}},
+		{header: http.Header{"Cookie": {"theme=dark"}, "cookie": {`session=a\b`}}, want: "theme=dark"},
+	} {
+		req := apptest.Req(fiber.MethodGet, "/")
+		req.Header = tc.header
+		apptest.ExpectBody(t, app, req, fiber.StatusOK, tc.want)
+	}
 }
 
 // Test_Middleware_Duplicate_Cookie_Names covers a Cookie header that carries

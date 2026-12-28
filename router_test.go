@@ -1954,6 +1954,42 @@ func Test_Router_CustomCtx_PathOverrideIsNotRouted(t *testing.T) {
 	}
 }
 
+// Test_Next_AgainWithoutMatch pins that a middleware can call Next again if no route matches: it gets the same error, and
+// no handler runs twice. Telling a 404 from a 405 takes a look at the routes of the other methods, which must not change
+// where the request is in its own routes.
+func Test_Next_AgainWithoutMatch(t *testing.T) {
+	t.Parallel()
+	for name, newApp := range map[string]func(...Config) *App{"default ctx": New, "custom ctx": ctxTestACustomApp} {
+		for _, posts := range []int{1, filterMinBucket} { // the second is enough for a filter
+			for target, want := range map[string]error{"/api/none": ErrNotFound, "/api/0": ErrMethodNotAllowed} {
+				t.Run(fmt.Sprintf("%s, %d routes, %v", name, posts, want), func(t *testing.T) {
+					t.Parallel()
+					app := newApp()
+					for i := range posts + 2 { // puts the middleware behind the last position in the routes for POST
+						app.Get(fmt.Sprintf("/api/get/%d", i), testEmptyHandler)
+					}
+					var ran []string
+					app.Use(func(c Ctx) error {
+						ran = append(ran, "first")
+						if len(ran) > 2 {
+							return ErrLoopDetected // it would go on forever
+						}
+						return errors.Join(c.Next(), c.Next())
+					})
+					app.Use("/api", func(c Ctx) error { ran = append(ran, "second"); return c.Next() })
+					for i := range posts {
+						app.Post(fmt.Sprintf("/api/%d", i), testEmptyHandler)
+					}
+					resp, err := app.Test(httptest.NewRequest(MethodGet, target, http.NoBody))
+					require.NoError(t, err)
+					require.Equal(t, errors.Join(want, want).Error(), apptest.Body(t, resp))
+					require.Equal(t, []string{"first", "second"}, ran)
+				})
+			}
+		}
+	}
+}
+
 func Test_Next_SkipNonUseRoutesSkipsFallback(t *testing.T) {
 	t.Parallel()
 	app := New()
@@ -1970,6 +2006,72 @@ func Test_Next_SkipNonUseRoutesSkipsFallback(t *testing.T) {
 	require.False(t, matched)
 	require.NoError(t, err)
 	require.Empty(t, ctx.Response().Header.Peek(HeaderAllow))
+}
+
+// Test_Next_KeepsParamsWithoutMatch pins that a handler, and the ErrorHandler after it, still read the parameters of the
+// route after a Next or RestartRouting that found no other one. The routes that it tried have written theirs by then. If
+// another route ran, its parameters are the ones to read.
+func Test_Next_KeepsParamsWithoutMatch(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		behind   func(app *App)      // registers the routes behind the handler
+		pass     func(c Ctx) error   // passes the request on
+		register func(*App, Handler) // registers the handler; as a middleware when nil
+		name     string
+		target   string // /api/acme/7 when empty
+		want     string // "acme" when empty
+	}{
+		{name: "a route of another method", pass: Ctx.Next, behind: func(app *App) { app.Post("/api/acme/:id", testEmptyHandler) }},
+		{name: "many routes of another method", pass: Ctx.Next, behind: func(app *App) {
+			for i := range filterMinBucket {
+				app.Post(fmt.Sprintf("/api/acme/:id<range(%d,%d)>", i, i+7), testEmptyHandler)
+			}
+		}},
+		{name: "a route whose constraint fails", pass: Ctx.Next, behind: func(app *App) { app.Get("/api/acme/:id<alpha>", testEmptyHandler) }},
+		{name: "a route of another method, behind many parameters", target: "/api/1/2/3/4/acme/7", register: func(app *App, handler Handler) {
+			app.Use("/api/:a/:b/:c/:d/:tenant", handler)
+		}, pass: Ctx.Next, behind: func(app *App) { app.Post("/api/:a/:b/:c/:d/acme/:id", testEmptyHandler) }},
+		{name: "a route that runs", want: "7", pass: Ctx.Next, behind: func(app *App) {
+			app.Get("/api/acme/:tenant", func(Ctx) error { return ErrTeapot })
+		}},
+		{name: "a restart with another path", pass: func(c Ctx) error {
+			c.Path("/other/7")
+			return c.RestartRouting()
+		}, behind: func(app *App) { app.Post("/other/:id", testEmptyHandler) }},
+		{name: "a restart that runs the handler again", want: "globex", pass: func(c Ctx) error {
+			if c.Path() == "/api/globex/7" {
+				return c.Next()
+			}
+			c.Path("/api/globex/7")
+			return c.RestartRouting()
+		}, behind: func(app *App) { app.Post("/api/globex/:id", testEmptyHandler) }},
+		{name: "a parameter that was overridden", want: "globex", register: func(app *App, handler Handler) { app.Get("/api/:tenant/:id", handler) }, pass: func(c Ctx) error {
+			c.OverrideParam("tenant", "globex")
+			return c.Next()
+		}, behind: func(app *App) { app.Get("/api/acme/:id<alpha>", testEmptyHandler) }},
+	} {
+		for name, newApp := range map[string]func(...Config) *App{"default ctx": New, "custom ctx": ctxTestACustomApp} {
+			t.Run(tc.name+", "+name, func(t *testing.T) {
+				t.Parallel()
+				var seen []string
+				look := func(c Ctx) { seen = append(seen, strings.TrimPrefix(c.Params("tenant"), "prefix_")) } // customCtx adds it
+				app := newApp(Config{ErrorHandler: func(c Ctx, err error) error { look(c); return DefaultErrorHandler(c, err) }})
+				handler := func(c Ctx) error { err := tc.pass(c); look(c); return err }
+				if tc.register != nil {
+					tc.register(app, handler)
+				} else {
+					app.Use("/api/:tenant", handler)
+				}
+				tc.behind(app)
+				resp, err := app.Test(httptest.NewRequest(MethodGet, cmp.Or(tc.target, "/api/acme/7"), http.NoBody))
+				require.NoError(t, err)
+				require.GreaterOrEqual(t, resp.StatusCode, StatusBadRequest)
+				apptest.Body(t, resp)
+				require.GreaterOrEqual(t, len(seen), 2)
+				require.Equal(t, slices.Repeat([]string{cmp.Or(tc.want, "acme")}, len(seen)), seen)
+			})
+		}
+	}
 }
 
 func Test_NextCustom_MethodNotAllowed(t *testing.T) {

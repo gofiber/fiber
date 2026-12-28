@@ -13,6 +13,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/mediatype"
 	"github.com/gofiber/fiber/v3/internal/precondition"
 	"github.com/gofiber/fiber/v3/internal/sizedstream"
+	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/gofiber/utils/v2"
 )
 
@@ -74,9 +75,15 @@ func New(config ...Config) fiber.Handler {
 			precondition.Defer(c.RequestCtx())
 		}
 
+		run := wiretarget.TimeoutRunOf(c.RequestCtx())
 		// Return err if next handler returns one
 		if err := c.Next(); err != nil {
 			return err
+		}
+
+		// A handler timeout.New gave up on may still write the response; IsAbandoned orders the read.
+		if run.GaveUp(c.IsAbandoned(), c.RequestCtx()) {
+			return nil
 		}
 
 		// Don't generate ETags for invalid responses

@@ -4238,6 +4238,9 @@ func Test_Ctx_Is(t *testing.T) {
 		{name: "plain text", contentType: MIMETextPlain, is: []string{"txt", ".txt"}, isNot: []string{"html"}},
 		{name: "case-insensitive and trimmed", contentType: "APPLICATION/JSON; charset=utf-8", is: []string{"json", ".json"}},
 		{name: "mismatched subtype should not match", contentType: "application/json+xml", isNot: []string{"json", ".json"}},
+		{name: "media type", contentType: MIMEApplicationJSONCharsetUTF8, is: []string{MIMEApplicationJSON, "APPLICATION/JSON", "application/json; charset=utf-8", " application/json "}, isNot: []string{MIMETextHTML, MIMEApplicationXML, "application/", "/json", "/"}},
+		{name: "media type that is not the request's", contentType: MIMEOctetStream, is: []string{MIMEOctetStream, "bin"}, isNot: []string{MIMEApplicationJSON, MIMETextHTML, "image/png"}},
+		{name: "media type without a content type", contentType: "", isNot: []string{MIMEApplicationJSON, MIMEOctetStream, "/"}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -7095,6 +7098,7 @@ func Test_Ctx_SendFile_ErrorKeepsHeaders(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "a.txt"), []byte("0123456789"), 0o600))
 	app := New()
 	app.Get("/*", func(c Ctx) error {
+		c.Set(HeaderETag, `"v1"`)
 		c.Set(HeaderCacheControl, "private")
 		c.Cookie(&Cookie{Name: "session", Value: "s1"})
 		return c.SendFile(dir+"/"+c.Params("*"), SendFile{ByteRange: true})
@@ -7107,6 +7111,11 @@ func Test_Ctx_SendFile_ErrorKeepsHeaders(t *testing.T) {
 		{req: apptest.Req(MethodGet, "/"), status: StatusForbidden},
 		{
 			req:    apptest.Req(MethodGet, "/a.txt", apptest.WithHeader(HeaderRange, "bytes=20-30")),
+			status: StatusRequestedRangeNotSatisfiable,
+		},
+		{
+			req: apptest.Req(MethodGet, "/a.txt",
+				apptest.WithHeader(HeaderRange, "bytes=20-30"), apptest.WithHeader(HeaderIfRange, `"v1"`)),
 			status: StatusRequestedRangeNotSatisfiable,
 		},
 	} {
@@ -7615,12 +7624,15 @@ func Test_SendFile_IfNoneMatchBeforeIfModifiedSince(t *testing.T) {
 	since := time.Date(2020, time.January, 2, 3, 4, 5, 0, time.UTC).Format(http.TimeFormat)
 
 	for _, tc := range []struct {
-		name   string
-		config Config
-		tag    string // the If-None-Match field name as the client spells it
+		name      string
+		config    Config
+		tag, date string // the names of If-None-Match and If-Modified-Since as the client spells them
 	}{
-		{name: "canonical names", tag: HeaderIfNoneMatch},
-		{name: "names as the peer spelled them", config: Config{DisableHeaderNormalizing: true}, tag: "if-none-match"},
+		{name: "canonical names", tag: HeaderIfNoneMatch, date: HeaderIfModifiedSince},
+		{
+			name: "names as the peer spelled them", config: Config{DisableHeaderNormalizing: true},
+			tag: "if-none-match", date: "if-modified-since",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -7630,7 +7642,7 @@ func Test_SendFile_IfNoneMatchBeforeIfModifiedSince(t *testing.T) {
 				c.Set(HeaderETag, `"v2"`)
 				c.Set(HeaderCacheControl, "private, no-store")
 				err := c.SendFile(fixture)
-				after = c.Get(HeaderIfModifiedSince)
+				after = c.Get(tc.date)
 				return err
 			}
 			app.Get("/file", serve)
@@ -7645,15 +7657,16 @@ func Test_SendFile_IfNoneMatchBeforeIfModifiedSince(t *testing.T) {
 			}
 
 			// The date alone is judged as before.
-			apptest.Expect(t, app, request(HeaderIfModifiedSince, since), StatusNotModified)
+			resp := apptest.Expect(t, app, request(tc.date, since), StatusNotModified)
+			require.Equal(t, "private, no-store", resp.Header.Get(HeaderCacheControl))
 
-			resp := apptest.ExpectBody(t, app, request(tc.tag, `"v1"`, HeaderIfModifiedSince, since), StatusOK, byteRangeContent)
+			resp = apptest.ExpectBody(t, app, request(tc.tag, `"v1"`, tc.date, since), StatusOK, byteRangeContent)
 			require.Equal(t, `"v2"`, resp.Header.Get(HeaderETag))
 			require.Equal(t, since, after, "the handler reads the request as it arrived")
 
 			// The tag set ahead is judged in place of the date, and without one.
 			for _, method := range []string{MethodGet, MethodHead} {
-				for _, fields := range [][]string{{tc.tag, `"v2"`, HeaderIfModifiedSince, since}, {tc.tag, `"v2"`}} {
+				for _, fields := range [][]string{{tc.tag, `"v2"`, tc.date, since}, {tc.tag, `"v2"`}} {
 					req := request(fields...)
 					req.Method = method
 					header := apptest.Expect(t, app, req, StatusNotModified).Header
@@ -7662,12 +7675,12 @@ func Test_SendFile_IfNoneMatchBeforeIfModifiedSince(t *testing.T) {
 				}
 			}
 			// An error page goes out whole (RFC 9110 Section 13.2.1).
-			req := request(tc.tag, `"v2"`)
+			req := request(tc.tag, `"v2"`, tc.date, since)
 			req.URL.Path = "/error"
 			apptest.ExpectBody(t, app, req, StatusNotFound, byteRangeContent)
 			// A 304 answers a GET or a HEAD only (RFC 9110 Section 13.1.2): a POST has acted by the time its
 			// file is sent, so the file goes out.
-			req = request(tc.tag, `"v2"`, HeaderIfModifiedSince, since)
+			req = request(tc.tag, `"v2"`, tc.date, since)
 			req.Method = MethodPost
 			apptest.ExpectBody(t, app, req, StatusOK, byteRangeContent)
 		})
@@ -7700,6 +7713,11 @@ func Test_SendFile_IfMatchAndIfUnmodifiedSince(t *testing.T) {
 		{
 			name: "an earlier tag as the peer spelled the name", config: Config{DisableHeaderNormalizing: true},
 			fields: []string{"if-match", `"v1"`}, status: 412, tag: `"v2"`,
+		},
+		// Only a GET has ranges (RFC 9110 Section 14.2).
+		{
+			name: "a range on a HEAD as the peer spelled the name", config: Config{DisableHeaderNormalizing: true}, method: MethodHead,
+			fields: []string{"range", "bytes=10-"}, status: 200, tag: `"v2"`,
 		},
 		// The conditions are about a GET or HEAD that would succeed.
 		{name: "an error page", path: "/page", fields: []string{HeaderIfMatch, `"v1"`, HeaderIfUnmodifiedSince, byteRangeStale}, status: 404, body: byteRangeContent, tag: `"v2"`},
@@ -9839,6 +9857,18 @@ func Test_Ctx_Type(t *testing.T) {
 		{extension: "pdf", want: "application/pdf"},
 		// Test custom charset override
 		{extension: "html", charset: []string{"iso-8859-1"}, want: "text/html; charset=iso-8859-1"},
+		// Test media types follow the same charset rule
+		{extension: "application/json", want: "application/json; charset=utf-8"},
+		{extension: "TEXT/HTML", want: "TEXT/HTML; charset=utf-8"},
+		{extension: "image/png", want: "image/png"},
+		{extension: "text/html", charset: []string{"iso-8859-1"}, want: "text/html; charset=iso-8859-1"},
+		// Test a media type keeps its parameters and never gets a second charset
+		{extension: "text/csv; header=present", want: "text/csv; header=present; charset=utf-8"},
+		{extension: "application/json; charset=utf-8", want: "application/json; charset=utf-8"},
+		{extension: "text/html; Charset=iso-8859-1", want: "text/html; charset=iso-8859-1"},
+		{extension: `text/csv; charset=utf-8; note="a;b"`, charset: []string{"iso-8859-1"}, want: `text/csv; note="a;b"; charset=iso-8859-1`},
+		// Test a line break cannot add a header
+		{extension: "image/png\r\nX-Injected: 1", want: "image/png  X-Injected: 1"},
 	} {
 		c.Type(tc.extension, tc.charset...)
 		require.Equal(t, tc.want, string(c.Response().Header.Peek("Content-Type")), "Type(%q, %v)", tc.extension, tc.charset)

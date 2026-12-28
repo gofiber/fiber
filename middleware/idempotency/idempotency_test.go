@@ -26,6 +26,7 @@ import (
 	"github.com/gofiber/fiber/v3/middleware/cors"
 	recoverer "github.com/gofiber/fiber/v3/middleware/recover"
 	"github.com/gofiber/fiber/v3/middleware/requestid"
+	"github.com/gofiber/fiber/v3/middleware/timeout"
 	"github.com/valyala/fasthttp"
 
 	"github.com/stretchr/testify/assert"
@@ -2201,6 +2202,54 @@ func Test_Idempotency_HijackAfterResponseIsNotStored(t *testing.T) {
 	require.Equal(t, int32(2), calls.Load())
 }
 
+// A handler that timeout.New gave up on may still read the list of the locks its request holds, so the list must not go
+// to another request. It holds no lock any more: once another request has the lock, the handler must not pass it.
+func Test_Idempotency_TimedOutRequest(t *testing.T) {
+	t.Parallel()
+	const second = "X-Second"
+	resume, entered, leave := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	held, resumed := make(chan any, 1), make(chan error, 1)
+	idempotent := New()
+	app := fiber.New()
+	app.Use(idempotent)
+	app.Use(timeout.New(func(c fiber.Ctx) error {
+		if c.Get(second) != "" {
+			return c.Next()
+		}
+		<-resume
+		held <- c.RequestCtx().UserValue(localsKeyHeld)
+		err := c.Next()
+		resumed <- err
+		return err
+	}, timeout.Config{Timeout: time.Millisecond, Next: func(c fiber.Ctx) bool { return c.Get(second) != "" }}))
+	app.Use(idempotent)
+	app.Post("/", func(c fiber.Ctx) error {
+		if c.Get(second) != "" {
+			close(entered)
+			<-leave
+		}
+		return c.SendStatus(fiber.StatusCreated)
+	})
+	withKey := apptest.WithHeader(ConfigDefault.KeyHeader, validKey)
+	apptest.Expect(t, app, apptest.Req(fiber.MethodPost, "/", withKey), fiber.StatusServiceUnavailable)
+
+	status := make(chan int, 1)
+	go func() {
+		resp, err := app.Test(apptest.Req(fiber.MethodPost, "/", withKey, apptest.WithHeader(second, "1")), fiber.TestConfig{Timeout: 0})
+		if err != nil {
+			status <- 0
+			return
+		}
+		status <- resp.StatusCode
+	}()
+	apptest.Recv(t, entered, 10*time.Second)
+	close(resume)
+	require.NotNil(t, apptest.Recv(t, held, 10*time.Second))
+	require.ErrorIs(t, apptest.Recv(t, resumed, 10*time.Second), ErrRequestInProgress)
+	close(leave)
+	require.Equal(t, fiber.StatusCreated, apptest.Recv(t, status, 10*time.Second))
+}
+
 // The locks are the request's: the middleware on a copy of it must not take them, or what a later request writes to
 // the pooled list, for its own.
 func Test_Idempotency_CopyCtx(t *testing.T) {
@@ -2217,4 +2266,171 @@ func Test_Idempotency_CopyCtx(t *testing.T) {
 		return nil
 	})
 	apptest.Expect(t, app, apptest.Req(fiber.MethodPost, "/", apptest.WithHeader(ConfigDefault.KeyHeader, validKey)), fiber.StatusOK)
+}
+
+// The unfinished response of a handler that was given up on is not stored, also when a middleware in between answers
+// its error: the retry runs the handler.
+func Test_Idempotency_TimedOutResponseIsNotStored(t *testing.T) {
+	t.Parallel()
+	const short = 200 * time.Millisecond // the retry has to finish within it on a busy machine
+	limit := func(h fiber.Handler, after time.Duration) fiber.Handler {
+		return timeout.New(h, timeout.Config{Timeout: after})
+	}
+	swallow := func(h fiber.Handler) fiber.Handler {
+		return func(c fiber.Ctx) error {
+			_ = h(c) //nolint:errcheck // the point of the test: the error does not reach the middleware in front
+			return nil
+		}
+	}
+	next := func(c fiber.Ctx) error { return c.Next() }
+	native := func(h fiber.Handler) fasthttp.RequestHandler {
+		return fasthttp.TimeoutWithCodeHandler(func(fctx *fasthttp.RequestCtx) {
+			_ = h(fiber.New().AcquireCtx(fctx)) //nolint:errcheck // the handler returns none
+		}, short, fiber.ErrServiceUnavailable.Message, fiber.StatusServiceUnavailable)
+	}
+	for _, tc := range []struct {
+		front fiber.Handler
+		inner func(h fiber.Handler) []any
+		name  string
+	}{
+		{name: "timeout behind", front: next, inner: func(h fiber.Handler) []any { return []any{limit(h, short)} }},
+		{name: "timeout on both sides", front: limit(next, time.Minute), inner: func(h fiber.Handler) []any { return []any{limit(h, short)} }},
+		{name: "two timeouts behind", front: limit(next, time.Minute), inner: func(h fiber.Handler) []any {
+			return []any{limit(swallow(limit(h, short)), 30*time.Second)}
+		}},
+		{name: "fasthttp timeout on the inside", front: limit(next, time.Minute), inner: func(h fiber.Handler) []any { return []any{native(h)} }},
+		{name: "fasthttp timeout two timeouts behind", front: limit(next, time.Minute), inner: func(h fiber.Handler) []any {
+			return []any{limit(next, 30*time.Second), native(h)}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var calls atomic.Int32
+			release := make(chan struct{})
+			defer close(release)
+			app := fiber.New()
+			app.Use(tc.front, New(), swallow(next))
+			handlers := tc.inner(func(c fiber.Ctx) error {
+				if calls.Add(1) > 1 {
+					return c.SendString("done")
+				}
+				err := c.SendString("partial secret")
+				<-release
+				return err
+			})
+			app.Post("/", handlers[0], handlers[1:]...)
+
+			post := func(status int, body string) {
+				req := apptest.Req(fiber.MethodPost, "/", apptest.WithHeader(ConfigDefault.KeyHeader, validKey))
+				apptest.ExpectBody(t, app, req, status, body)
+			}
+			post(fiber.StatusServiceUnavailable, fiber.ErrServiceUnavailable.Message)
+			post(fiber.StatusOK, "done")
+		})
+	}
+}
+
+// A fasthttp handler that answers with a timeout response after the timeout in front has answered returns no error, and
+// what it started still runs: the response is not stored either.
+func Test_Idempotency_FastHTTPTimeoutBehindTimeoutIsNotStored(t *testing.T) {
+	t.Parallel()
+	returned, answered := make(chan struct{}), make(chan struct{})
+	finish := sync.OnceFunc(func() { close(returned) })
+	answer := sync.OnceFunc(func() { close(answered) })
+	defer answer()
+	var calls atomic.Int32
+	inner := New()
+	app := fiber.New()
+	app.Post("/", timeout.New(func(c fiber.Ctx) error {
+		defer finish()
+		return inner(c)
+	}, timeout.Config{
+		Timeout: 10 * time.Millisecond,
+		Next:    func(fiber.Ctx) bool { return calls.Load() > 0 },
+	}), func(c fiber.Ctx) error {
+		if calls.Add(1) > 1 {
+			return c.SendString("done")
+		}
+		// Not before the server has sent the timeout response: fasthttp would write its own into the same field.
+		<-answered
+		return c.Next()
+	}, fasthttp.RequestHandler(func(fctx *fasthttp.RequestCtx) {
+		fctx.SetBodyString("partial secret")
+		fctx.TimeoutError("late")
+	}))
+
+	post := func(body string, status int) {
+		req := apptest.Req(fiber.MethodPost, "/", apptest.WithHeader(ConfigDefault.KeyHeader, validKey))
+		apptest.ExpectBody(t, app, req, status, body)
+	}
+	post(fiber.ErrServiceUnavailable.Message, fiber.StatusServiceUnavailable)
+	answer()
+	apptest.Recv(t, returned, 5*time.Second)
+	post("done", fiber.StatusOK)
+}
+
+// A fasthttp handler that is done while the timeout in front still answers has its response stored: the retry does not
+// run it again.
+func Test_Idempotency_FastHTTPHandlerDoneWhileTimeoutAnswers(t *testing.T) {
+	t.Parallel()
+	answering, returned := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	inner := New()
+	app := fiber.New()
+	app.Post("/", timeout.New(func(c fiber.Ctx) error {
+		if calls.Load() == 0 {
+			defer close(returned)
+		}
+		return inner(c)
+	}, timeout.Config{
+		Timeout: 10 * time.Millisecond,
+		Next:    func(fiber.Ctx) bool { return calls.Load() > 0 },
+		OnTimeout: func(c fiber.Ctx) error {
+			close(answering)
+			<-returned
+			return c.SendStatus(fiber.StatusServiceUnavailable)
+		},
+	}), fasthttp.RequestHandler(func(fctx *fasthttp.RequestCtx) {
+		calls.Add(1)
+		<-answering
+		fctx.SetBodyString("done")
+	}))
+
+	req := func() *http.Request {
+		return apptest.Req(fiber.MethodPost, "/", apptest.WithHeader(ConfigDefault.KeyHeader, validKey))
+	}
+	apptest.Expect(t, app, req(), fiber.StatusServiceUnavailable)
+	apptest.ExpectBody(t, app, req(), fiber.StatusOK, "done")
+	require.Equal(t, int32(1), calls.Load())
+}
+
+// With timeout in front, as the docs advise, c.Next returns once the timed-out handler is done: its response is stored,
+// and the retry does not run the handler again.
+func Test_Idempotency_BehindTimeoutStoresTheResponse(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	release, stored := make(chan struct{}), make(chan struct{})
+	finish := sync.OnceFunc(func() { close(release) })
+	defer finish()
+	var calls atomic.Int32
+	inner := New()
+	app.Post("/", timeout.New(func(c fiber.Ctx) error {
+		if calls.Load() == 0 {
+			defer close(stored)
+		}
+		return inner(c)
+	}, timeout.Config{Timeout: 20 * time.Millisecond}), func(c fiber.Ctx) error {
+		calls.Add(1)
+		<-release
+		return c.SendString("done")
+	})
+
+	req := func() *http.Request {
+		return apptest.Req(fiber.MethodPost, "/", apptest.WithHeader(ConfigDefault.KeyHeader, validKey))
+	}
+	apptest.Expect(t, app, req(), fiber.StatusServiceUnavailable)
+	finish()
+	apptest.Recv(t, stored, 5*time.Second)
+	apptest.ExpectBody(t, app, req(), fiber.StatusOK, "done")
+	require.Equal(t, int32(1), calls.Load())
 }

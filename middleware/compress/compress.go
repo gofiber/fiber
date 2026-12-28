@@ -1,6 +1,7 @@
 package compress
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/gofiber/fiber/v3"
@@ -10,6 +11,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/mediatype"
 	"github.com/gofiber/fiber/v3/internal/precondition"
 	"github.com/gofiber/fiber/v3/internal/requestwatch"
+	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/gofiber/utils/v2"
 	"github.com/valyala/fasthttp"
 )
@@ -127,9 +129,15 @@ func New(config ...Config) fiber.Handler {
 			precondition.SendForHead(c.RequestCtx())
 		}
 
+		run := wiretarget.TimeoutRunOf(c.RequestCtx())
 		// Continue stack
 		if err := c.Next(); err != nil {
 			return err
+		}
+
+		// A handler timeout.New gave up on may still write the response; IsAbandoned orders the read.
+		if run.GaveUp(c.IsAbandoned(), c.RequestCtx()) {
+			return nil
 		}
 
 		if shouldSkip(c) {
@@ -269,32 +277,52 @@ func encodingQuality(accept, offer string) float64 {
 	return wildcard
 }
 
+type headerLine struct {
+	name  string
+	value []byte
+}
+
+// appendAcceptEncoding appends copies of the Accept-Encoding lines of h, in every spelling the compressor reads.
+func appendAcceptEncoding(dst []headerLine, h *fasthttp.RequestHeader) []headerLine {
+	if !h.NormalizingDisabled() {
+		for _, line := range h.PeekAll(fiber.HeaderAcceptEncoding) {
+			dst = append(dst, headerLine{name: fiber.HeaderAcceptEncoding, value: utils.CopyBytes(line)})
+		}
+		return dst
+	}
+	for k, v := range h.All() {
+		if utils.EqualFold(utils.UnsafeString(k), fiber.HeaderAcceptEncoding) {
+			dst = append(dst, headerLine{name: string(k), value: utils.CopyBytes(v)})
+		}
+	}
+	return dst
+}
+
 // compressWith runs fasthttp's compressor for the negotiated encoding, handing
-// it the bare token, and restores the client's Accept-Encoding and the
+// it the bare token in place of the client's Accept-Encoding, and restores the
 // handler's Vary afterwards.
 func compressWith(c fiber.Ctx, compressor fasthttp.RequestHandler, encoding string) {
-	header := &c.Request().Header
-	lines := header.PeekAll(fiber.HeaderAcceptEncoding)
-	saved := make([][]byte, len(lines))
-	for i, line := range lines {
-		saved[i] = utils.CopyBytes(line)
-	}
 	// The compressor merges Accept-Encoding into the first Vary line byte for
 	// byte; the handler's lines go back as one list.
 	respHeader := &c.Response().Header
 	vary := string(headerlist.Join(respHeader.PeekAll(fiber.HeaderVary)))
 
-	header.Set(fiber.HeaderAcceptEncoding, encoding)
+	// Set in place, not with the header swapped out: a net/http handler that flushed may still run, and fasthttp reads
+	// the method and the URL to log its panic.
+	header := &c.Request().Header
+	var buf [4]headerLine
+	saved := appendAcceptEncoding(buf[:0], header)
+	for _, line := range saved {
+		header.Set(line.name, encoding)
+	}
 	compressor(c.RequestCtx())
 
-	if len(saved) == 0 {
-		// A spelling PeekAll misses (normalizing off): drop the line added above.
-		header.Del(fiber.HeaderAcceptEncoding)
-	} else {
-		// Set keeps the first line in place, where Del would swap the last header into it.
-		header.SetBytesV(fiber.HeaderAcceptEncoding, saved[0])
-		for _, line := range saved[1:] {
-			header.AddBytesV(fiber.HeaderAcceptEncoding, line)
+	for i, line := range saved {
+		if slices.ContainsFunc(saved[:i], func(l headerLine) bool { return l.name == line.name }) {
+			header.AddBytesV(line.name, line.value)
+		} else {
+			// Set keeps the first line in place, where Del would swap the last header into it.
+			header.SetBytesV(line.name, line.value)
 		}
 	}
 	if vary != "" {

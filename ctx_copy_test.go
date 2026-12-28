@@ -9,6 +9,7 @@ import (
 	"mime/multipart"
 	"net"
 	"net/http/httptest"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -446,10 +447,15 @@ func Test_CopyCtx_Upload(t *testing.T) {
 			form, err := c.MultipartForm()
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, form.RemoveAll()) })
-			upload := form.File["file"][0]
+			upload, err := form.File["file"][0].Open()
+			require.NoError(t, err)
+			file, ok := upload.(*os.File)
+			require.True(t, ok, "the upload is not in a temp file")
+			require.NoError(t, file.Close())
+			// Stat does not keep the file open: Windows refuses to remove an open file.
 			onDisk := func() bool {
-				f, err := upload.Open()
-				return err == nil && f.Close() == nil
+				_, err := os.Stat(file.Name())
+				return err == nil
 			}
 			require.True(t, onDisk())
 
