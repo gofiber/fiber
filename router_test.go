@@ -1863,12 +1863,14 @@ func Benchmark_Router_Handler_StrictRouting(b *testing.B) {
 
 func Benchmark_Router_GitHub_API(b *testing.B) {
 	app := routerBenchStarted()
-	c := &fasthttp.RequestCtx{}
-	var match bool
-	var err error
+	// Each worker gets its own RequestCtx to avoid data races, reused from route to route
+	requests := sync.Pool{New: func() any { return new(fasthttp.RequestCtx) }}
 	b.ResetTimer()
 	for i := range routesFixture.TestRoutes {
 		b.RunParallel(func(pb *testing.PB) {
+			c := requests.Get().(*fasthttp.RequestCtx) //nolint:errcheck,forcetypeassert // not needed
+			defer requests.Put(c)
+			match, err := true, error(nil) // as they stay for a worker that gets no iteration
 			c.Request.Header.SetMethod(routesFixture.TestRoutes[i].Method)
 			for pb.Next() {
 				c.URI().SetPath(routesFixture.TestRoutes[i].Path)
@@ -1878,9 +1880,10 @@ func Benchmark_Router_GitHub_API(b *testing.B) {
 				match, err = app.next(ctx)
 				app.ReleaseCtx(ctx)
 			}
+			if err != nil || !match {
+				b.Errorf("%v: match = %t, error = %v", routesFixture.TestRoutes[i], match, err)
+			}
 		})
-		require.NoError(b, err)
-		require.True(b, match)
 	}
 }
 
