@@ -153,9 +153,9 @@ func New(h fiber.Handler, config ...Config) fiber.Handler {
 		case err := <-done:
 			// Handler finished or panicked - cleanup and return
 			cancel()
-			outer.Inherit(run) // also of a fasthttp.TimeoutHandler, which answers without req
-			if req.answered.Load() {
-				// An inner timeout.New answered, and the handler it gave up on may still read the context.
+			if outer.Inherit(run) || req.answered.Load() {
+				// An inner timeout.New answered, or a fasthttp.TimeoutHandler. The handler it gave up on may still read
+				// the context and the locals.
 				return err
 			}
 			_ = ctxlocal.Set(ctx, wiretarget.TimeoutRunKey, outer)

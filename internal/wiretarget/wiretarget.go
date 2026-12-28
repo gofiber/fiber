@@ -118,7 +118,7 @@ var TimeoutRunKey any = timeoutRunKey{}
 // TimeoutRun is the handlers one timeout.New runs on a goroutine of its own. When that timeout.New answers, c.Next
 // still returns there only once the handlers behind are done, so their response is finished and the caller's to use.
 type TimeoutRun struct {
-	gaveUp bool // only the goroutine of the run uses it
+	gaveUp atomic.Bool // a handler that a fasthttp.TimeoutHandler gave up on may still set it
 }
 
 // TimeoutRunOf returns the run c.Next is about to be called in, or nil if no timeout.New is in front. Ask before c.Next:
@@ -134,25 +134,43 @@ func TimeoutRunOf(ctx *fasthttp.RequestCtx) *TimeoutRun {
 // CtxCopyOmits keeps the run out of a CtxCopy, whose handlers are not part of it.
 func (*TimeoutRun) CtxCopyOmits() bool { return true }
 
+// TimeoutInFront is what the innermost timeout.New in front of a handler goes by, or nil for both without one.
+type TimeoutInFront struct {
+	Answer *TimeoutAnswer
+	Run    *TimeoutRun
+}
+
+// TimeoutInFrontOf returns that for a handler that is about to run on ctx. Ask before it does: one that was given up on
+// may write the locals this reads, and a timeout.New of an app it calls leaves its own there.
+func TimeoutInFrontOf(ctx *fasthttp.RequestCtx) TimeoutInFront {
+	answer, ok := ctx.UserValue(TimeoutAnswerKey).(*TimeoutAnswer)
+	if !ok {
+		return TimeoutInFront{}
+	}
+	return TimeoutInFront{Answer: answer, Run: TimeoutRunOf(ctx)}
+}
+
 // GiveUp records that a handler behind the caller was given up on and may still run.
 func (r *TimeoutRun) GiveUp() {
 	if r != nil {
-		r.gaveUp = true
+		r.gaveUp.Store(true)
 	}
 }
 
-// Inherit records what inner, a run the caller waited for, did.
-func (r *TimeoutRun) Inherit(inner *TimeoutRun) {
-	if inner.gaveUp {
+// Inherit records what inner, a run the caller waited for, did. It reports whether a handler behind inner was given up on.
+func (r *TimeoutRun) Inherit(inner *TimeoutRun) bool {
+	gaveUp := inner.gaveUp.Load()
+	if gaveUp {
 		r.GiveUp()
 	}
+	return gaveUp
 }
 
 // GaveUp reports whether a handler behind the caller was given up on, once c.Next returned: it may still write the
 // response. abandoned is c.IsAbandoned(), whose atomic load orders the read of the timeout response.
 func (r *TimeoutRun) GaveUp(abandoned bool, ctx *fasthttp.RequestCtx) bool {
 	if r != nil {
-		return r.gaveUp
+		return r.gaveUp.Load()
 	}
 	return abandoned && ctx.LastTimeoutErrorResponse() != nil
 }
@@ -453,8 +471,10 @@ func Serve[App any](c Ctx[App], handler fasthttp.RequestHandler) Outcome {
 // timed out (fasthttp.TimeoutHandler, the timeout middleware), which leaves it running on the request. A "%" that
 // begins no escape is handed on, as "%25": fasthttp decodes "/100%" and "/100%25" into one path for the handler, as
 // it does without Fiber, so a second spelling is not what it gets (see HasStrayPercent).
-func ServeNative[App any](c Ctx[App], handler fasthttp.RequestHandler) bool {
-	return serveWith(c, handler, func(original string, saved *fasthttp.URI) { restoreNative(c, original, saved) }, nil) == Served
+func ServeNative[App any](c Ctx[App], handler fasthttp.RequestHandler, front TimeoutInFront) bool {
+	return serveWith(c, handler, func(original string, saved *fasthttp.URI) {
+		restoreNative(c, front.Answer, original, saved)
+	}, nil) == Served
 }
 
 // serveWith runs handler on the routed request line and has putBack set the original and the saved URI back
@@ -535,8 +555,9 @@ func isAuthority(target string) bool {
 }
 
 // restoreNative puts original and saved back as the request line and the URI of a request whose fasthttp handler
-// returned, unless a timeout answered for the request and left the handler running on it.
-func restoreNative[App any](c Ctx[App], original string, saved *fasthttp.URI) {
+// returned, unless a timeout answered for the request and left the handler running on it. answer is the one of a
+// timeout.New in front, or nil.
+func restoreNative[App any](c Ctx[App], answer *TimeoutAnswer, original string, saved *fasthttp.URI) {
 	// IsAbandoned goes first, as in the limiter: its atomic load orders the read of the timeout response
 	// after the write of a timeout.New that gave up on the request on another goroutine.
 	if c.IsAbandoned() {
@@ -545,7 +566,7 @@ func restoreNative[App any](c Ctx[App], original string, saved *fasthttp.URI) {
 	// timeout.New writes the timeout response on another goroutine while it holds this mutex, so the read and
 	// the write of the line below are ordered with its answer by the lock. A lock it holds means it is
 	// answering for the request now.
-	if answer, ok := c.Locals(TimeoutAnswerKey).(*TimeoutAnswer); ok {
+	if answer != nil {
 		if !answer.Mu.TryLock() {
 			return
 		}

@@ -238,11 +238,12 @@ func adaptFastHTTPHandler(handler any) (Handler, bool) {
 			return nil, false
 		}
 		return func(c Ctx) error {
+			front := wiretarget.TimeoutInFrontOf(c.RequestCtx())
 			// Like a net/http handler, it reads the path the router matched, not the request line as it arrived.
-			if !serveNative(c, h) {
+			if !serveNative(c, h, front) {
 				return ErrNotFound
 			}
-			return abandonTimedOut(c)
+			return abandonTimedOut(c, front)
 		}, true
 	case func(*fasthttp.RequestCtx) error: // (17) fasthttp handler with error return
 		if h == nil {
@@ -250,10 +251,11 @@ func adaptFastHTTPHandler(handler any) (Handler, bool) {
 		}
 		return func(c Ctx) error {
 			var err error
-			if !serveNative(c, func(ctx *fasthttp.RequestCtx) { err = h(ctx) }) {
+			front := wiretarget.TimeoutInFrontOf(c.RequestCtx())
+			if !serveNative(c, func(ctx *fasthttp.RequestCtx) { err = h(ctx) }, front) {
 				return ErrNotFound
 			}
-			if timeoutErr := abandonTimedOut(c); timeoutErr != nil {
+			if timeoutErr := abandonTimedOut(c, front); timeoutErr != nil {
 				return timeoutErr
 			}
 			return err
@@ -265,19 +267,18 @@ func adaptFastHTTPHandler(handler any) (Handler, bool) {
 
 // abandonTimedOut abandons c when the fasthttp handler answered with a timeout response of its own
 // (fasthttp.TimeoutHandler) and so still runs on the request, as timeout.New does, and returns its status.
-func abandonTimedOut(c Ctx) error {
+func abandonTimedOut(c Ctx, front wiretarget.TimeoutInFront) error {
 	// In this order, as in wiretarget.restoreNative: a timeout.New in front answers for the request itself.
-	abandoned := c.IsAbandoned()
-	answer, ok := c.Locals(wiretarget.TimeoutAnswerKey).(*wiretarget.TimeoutAnswer)
-	if ok && (abandoned || !answer.Mu.TryLock()) {
+	abandoned, answer := c.IsAbandoned(), front.Answer
+	if answer != nil && (abandoned || !answer.Mu.TryLock()) {
 		fctx := c.RequestCtx()
 		if answer.Foreign(fctx) || answer.Sent() && wiretarget.TimeoutHandlerRuns(fctx) {
-			wiretarget.TimeoutRunOf(fctx).GiveUp()
+			front.Run.GiveUp()
 			c.timeoutWatch().Keep()
 		}
 		return nil
 	}
-	if ok {
+	if answer != nil {
 		defer answer.Mu.Unlock()
 	} else if abandoned {
 		return nil
@@ -288,7 +289,7 @@ func abandonTimedOut(c Ctx) error {
 	}
 	// Nothing tells when the handler is done, so c is left to the garbage collector, as fasthttp leaves the RequestCtx.
 	c.Abandon()
-	wiretarget.TimeoutRunOf(c.RequestCtx()).GiveUp()
+	front.Run.GiveUp()
 	c.timeoutWatch().GiveUp(resp.StatusCode()) // there is none in a process without a timeout.New
 	return NewError(resp.StatusCode())
 }
@@ -296,14 +297,14 @@ func abandonTimedOut(c Ctx) error {
 // serveNative runs a fasthttp route handler on the routed path, but leaves a request target that is not a path alone:
 // the asterisk form of OPTIONS and the authority form of CONNECT. fasthttp and the router read the same path for
 // them, so there is nothing to guard, and the handler needs the target as sent ("*", "example.com:443").
-func serveNative(c Ctx, h fasthttp.RequestHandler) bool {
+func serveNative(c Ctx, h fasthttp.RequestHandler, front wiretarget.TimeoutInFront) bool {
 	// A view of the line, as c.OriginalURL() copies it under Immutable and it is only read here.
 	req := c.Request()
 	if wiretarget.NoPath(utils.UnsafeString(req.Header.RequestURI()), req.Header.IsConnect()) {
 		h(c.RequestCtx())
 		return true
 	}
-	return wiretarget.ServeNative(c, h)
+	return wiretarget.ServeNative(c, h, front)
 }
 
 // wrapHTTPHandler adapts a net/http handler to a Fiber handler.

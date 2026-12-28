@@ -1437,12 +1437,13 @@ func Test_abandonTimedOut(t *testing.T) {
 			t.Parallel()
 			c := apptest.CtxFor(t, New(), &fasthttp.RequestCtx{})
 			answer, run := new(wiretarget.TimeoutAnswer), new(wiretarget.TimeoutRun)
+			c.Locals(wiretarget.TimeoutRunKey, run)
 			if tc.abandoned {
 				c.Abandon()
 			} else {
 				c.Locals(wiretarget.TimeoutAnswerKey, answer)
 			}
-			c.Locals(wiretarget.TimeoutRunKey, run)
+			front := wiretarget.TimeoutInFrontOf(c.RequestCtx())
 			if tc.answered {
 				answer.Set(c.RequestCtx(), &fasthttp.Response{})
 				c.Abandon()
@@ -1455,7 +1456,7 @@ func Test_abandonTimedOut(t *testing.T) {
 				c.RequestCtx().TimeoutErrorWithCode("handler", StatusRequestTimeout)
 			}
 
-			require.Equal(t, tc.wantErr, abandonTimedOut(c))
+			require.Equal(t, tc.wantErr, abandonTimedOut(c, front))
 			require.Equal(t, tc.want, run.GaveUp(c.IsAbandoned(), c.RequestCtx()))
 			require.Equal(t, tc.answered || tc.abandoned || tc.wantErr != nil, c.IsAbandoned())
 		})

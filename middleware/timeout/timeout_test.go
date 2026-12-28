@@ -704,6 +704,45 @@ func Test_Timeout_CalledApp_ClosesTheRequestOnce(t *testing.T) {
 	}
 }
 
+// A route can run an app in a fasthttp.TimeoutHandler that has a timeout.New of its own. The middleware in front of the route
+// learns that a handler still runs, whichever of the two gives up first.
+func Test_Timeout_CalledApp_BehindTimeoutHandler(t *testing.T) {
+	t.Parallel()
+	const ms = time.Millisecond
+	for name, tc := range map[string]struct {
+		limit   time.Duration // of the fasthttp.TimeoutHandler
+		timeout time.Duration // of timeout.New in the called app
+		after   time.Duration // how long the called app goes on after that
+		status  int
+	}{
+		"which gives up first": {limit: 10 * ms, timeout: 100 * ms, status: fiber.StatusRequestTimeout},
+		"which gives up last":  {limit: 100 * ms, timeout: 10 * ms, after: 200 * ms, status: fiber.StatusServiceUnavailable},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var gaveUp bool
+			release := make(chan struct{})
+			t.Cleanup(func() { close(release) })
+			called := fiber.New()
+			called.Use(func(c fiber.Ctx) error {
+				defer time.Sleep(tc.after)
+				return c.Next()
+			}, New(func(fiber.Ctx) error { <-release; return nil }, Config{Timeout: tc.timeout}))
+			app := fiber.New()
+			app.Use(outerTimeout(Config{Timeout: time.Hour}), func(c fiber.Ctx) error {
+				run := wiretarget.TimeoutRunOf(c.RequestCtx())
+				err := c.Next()
+				gaveUp = run.GaveUp(c.IsAbandoned(), c.RequestCtx())
+				return err
+			})
+			app.Get("/", fasthttp.TimeoutHandler(called.Handler(), tc.limit, "late"))
+
+			apptest.Expect(t, app, "/", tc.status)
+			require.True(t, gaveUp, "the middleware in front takes the handler for done")
+		})
+	}
+}
+
 // A context that no app serves, as the one adaptor.FiberHandler runs a handler on, is not abandoned when an app that the
 // handler calls times out. Its release may then be what ends the request, which it no longer reads by then.
 func Test_Timeout_CalledApp_ReleaseEndsTheRequest(t *testing.T) {
@@ -844,6 +883,37 @@ func Test_Timeout_FrontOfTimeoutHandler(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A handler that a fasthttp.TimeoutHandler behind timeout.New gave up on may still use the context. It finds the one of
+// timeout.New, which is canceled by then, not the one from before.
+func Test_Timeout_FrontOfTimeoutHandler_KeepsContext(t *testing.T) {
+	t.Parallel()
+	answered, got := make(chan struct{}), make(chan error, 1)
+	called := fiber.New()
+	called.Get("/", func(c fiber.Ctx) error { <-answered; got <- c.Context().Err(); return nil })
+	app := fiber.New()
+	app.Use(outerTimeout(Config{Timeout: time.Hour}))
+	app.Get("/", fasthttp.TimeoutHandler(called.Handler(), 10*time.Millisecond, "late"))
+
+	apptest.Expect(t, app, "/", fiber.StatusRequestTimeout)
+	close(answered)
+	require.ErrorIs(t, apptest.Recv(t, got, 5*time.Second), context.Canceled)
+}
+
+// One in front of the app gives up on the whole app, whose handlers go on as if nothing had happened: the middleware in
+// front of timeout.New get their context back.
+func Test_Timeout_BehindTimeoutHandler_RestoresContext(t *testing.T) {
+	t.Parallel()
+	answered, got := make(chan struct{}), make(chan error, 1)
+	app := fiber.New()
+	app.Server().Handler = fasthttp.TimeoutHandler(app.Handler(), 10*time.Millisecond, "late")
+	app.Use(func(c fiber.Ctx) error { err := c.Next(); got <- c.Context().Err(); return err })
+	app.Get("/", New(func(fiber.Ctx) error { <-answered; return nil }, Config{Timeout: time.Hour}))
+
+	apptest.Expect(t, app, "/", fiber.StatusRequestTimeout)
+	close(answered)
+	require.NoError(t, apptest.Recv(t, got, 5*time.Second))
 }
 
 type neverReturningReader struct{}
