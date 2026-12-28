@@ -5812,6 +5812,20 @@ func Benchmark_Ctx_Endpoint(b *testing.B) {
 	require.NotNil(b, route)
 }
 
+// Benchmark_Ctx_Endpoint_SharedPrefix looks ahead in a bucket of 100 resources.
+func Benchmark_Ctx_Endpoint_SharedPrefix(b *testing.B) {
+	app := sharedPrefixApp()
+	app.startupProcess()
+	c := acquireDefaultCtxForRouterBenchmark(b, app, routerBenchCtx(MethodGet, "/api/v1/res99/42"))
+
+	var route *Route
+	b.ReportAllocs()
+	for b.Loop() {
+		route = c.Endpoint()
+	}
+	require.NotNil(b, route)
+}
+
 // serverErrorHandler replays the chain for protocol-level errors with
 // shouldSkipNonUseRoutes set, and next() then runs no endpoint at all.
 func Test_Ctx_Endpoint_NilWhenNoEndpointCanRun(t *testing.T) {
@@ -5856,6 +5870,12 @@ func Test_Ctx_Endpoint_MatchesTheRouteThatRuns(t *testing.T) {
 	// and the sweep has to notice if it ever stops doing so.
 	app.Use("/repos", func(c Ctx) error { return c.Next() })
 	registerDummyRoutes(app)
+	// An indexed bucket, in which a Domain route declines ahead of each route that runs.
+	for i := range segIndexMinBucket {
+		path := "/api/v1/res" + strconv.Itoa(i) + "/:id"
+		app.Domain("www.example.com").Get(path, testEmptyHandler)
+		app.Get(path, testEmptyHandler)
+	}
 	// Record what really ran, from inside the endpoint's own chain position.
 	for _, r := range app.stack {
 		for _, route := range r {
@@ -5870,8 +5890,11 @@ func Test_Ctx_Endpoint_MatchesTheRouteThatRuns(t *testing.T) {
 		}
 	}
 
-	for i := range routesFixture.TestRoutes {
-		tr := routesFixture.TestRoutes[i]
+	requests := slices.Clone(routesFixture.TestRoutes)
+	for _, i := range []int{0, 1, segIndexMinBucket - 1, segIndexMinBucket} {
+		requests = append(requests, testRoute{Method: MethodGet, Path: "/api/v1/res" + strconv.Itoa(i) + "/42"})
+	}
+	for _, tr := range requests {
 		predicted, actual = nil, nil
 
 		req := httptest.NewRequest(tr.Method, tr.Path, http.NoBody)
@@ -5883,6 +5906,8 @@ func Test_Ctx_Endpoint_MatchesTheRouteThatRuns(t *testing.T) {
 			"%s %s: look-ahead named %v but %v ran", tr.Method, tr.Path,
 			routeName(predicted), routeName(actual))
 	}
+	_, filter := routerTestBucket(app, MethodGet, "/ap")
+	require.NotNil(t, filter.index, "the look-ahead must have gone through a segIndex")
 }
 
 func routeName(r *Route) any {
