@@ -21,6 +21,7 @@ import (
 	"io"
 	"io/fs"
 	"maps"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -28,6 +29,7 @@ import (
 	"github.com/gofiber/utils/v2"
 	"github.com/valyala/fasthttp"
 
+	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/filestream"
 	"github.com/gofiber/fiber/v3/internal/fspath"
 )
@@ -137,8 +139,14 @@ func newHandler(files *fasthttp.FS, copies *copies) fasthttp.RequestHandler {
 		}
 	}
 	if len(suffixes) > 0 || files.GenerateIndexPages {
+		path := files.PathRewrite
+		if s.disk.isFile {
+			// The file server looks for no copy of what an empty path names, so the one file goes by its name there.
+			name := []byte("/" + filepath.Base(s.disk.root))
+			path = func(*fasthttp.RequestCtx) []byte { return name }
+		}
 		s.siblings = (&fasthttp.FS{
-			FS: &siblings{disk: s.disk, suffixes: suffixes}, AllowEmptyRoot: true, PathRewrite: files.PathRewrite,
+			FS: &siblings{disk: s.disk, suffixes: suffixes}, AllowEmptyRoot: true, PathRewrite: path,
 			IndexNames: files.IndexNames, GenerateIndexPages: files.GenerateIndexPages,
 			Compress: true, CompressBrotli: true, CompressZstd: true, CompressedFileSuffixes: files.CompressedFileSuffixes,
 			CacheDuration: files.CacheDuration, SkipCache: files.SkipCache, CleanStop: files.CleanStop,
@@ -153,7 +161,8 @@ func newHandler(files *fasthttp.FS, copies *copies) fasthttp.RequestHandler {
 // cut from what is stored.
 func accepted(ctx *fasthttp.RequestCtx) int {
 	header := &ctx.Request.Header
-	if (ctx.IsGet() || ctx.IsHead()) && len(header.Peek(fasthttp.HeaderRange)) > 0 {
+	// In any spelling, as the file server reads both fields.
+	if (ctx.IsGet() || ctx.IsHead()) && len(fieldname.First(header, fasthttp.HeaderRange, !header.NormalizingDisabled())) > 0 {
 		return -1
 	}
 	for i := range encodings {

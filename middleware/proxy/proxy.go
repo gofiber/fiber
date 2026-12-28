@@ -312,7 +312,7 @@ func doActionBy(
 	// https://github.com/gofiber/fiber/issues/1762.
 	req.URI().SetScheme(u.Scheme)
 
-	// Whatever the policy: a Set under a held trailer name is filed with the section, not over the client's line.
+	// Whatever the policy: the section is not forwarded, and no header is read under a name it holds.
 	if !fieldname.DropTrailers(&req.Header) {
 		return fiber.ErrRequestHeaderFieldsTooLarge
 	}
