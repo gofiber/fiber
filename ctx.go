@@ -1214,7 +1214,9 @@ func joinReclaim(c *DefaultCtx) *reclaimLatch {
 		}
 		latch := &reclaimLatch{releasedCh: make(chan struct{}), timeouts: c.timeouts}
 		if latch.timeouts == nil {
-			latch.timeouts = new(wiretarget.TimeoutWatch) // no timeout.New was called when the request came in
+			// Neither timeout.New nor this was called when the request came in. The ones after it are watched.
+			wiretarget.UseTimeouts()
+			latch.timeouts = new(wiretarget.TimeoutWatch)
 		}
 		latch.owners.Store(1)
 		if c.reclaim.CompareAndSwap(nil, latch) {

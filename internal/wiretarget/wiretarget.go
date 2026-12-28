@@ -217,13 +217,13 @@ type requestEnd struct {
 // handler that runs on the copy.
 func (*TimeoutWatch) CtxCopyOmits() bool { return true }
 
-// usesTimeouts is set once timeout.New was called. Any other process is spared the watches.
+// usesTimeouts is set once the process uses timeouts. Any other one is spared the watches.
 var usesTimeouts atomic.Bool
 
-// UseTimeouts has WatchTimeouts watch. timeout.New calls it.
+// UseTimeouts has WatchTimeouts watch. timeout.New calls it, and ScheduleReclaim, for a timeout of the caller's own.
 func UseTimeouts() { usesTimeouts.Store(true) }
 
-// WatchTimeouts returns a watch for a context that starts to serve ctx, or nil in a process without a timeout.New. It is
+// WatchTimeouts returns a watch for a context that starts to serve ctx, or nil in a process without timeouts. It is
 // last, the one the context has kept of a request before (see Leave), if that is not nil.
 func WatchTimeouts(ctx *fasthttp.RequestCtx, last *TimeoutWatch) *TimeoutWatch {
 	if !usesTimeouts.Load() {

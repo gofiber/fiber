@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 )
@@ -51,6 +52,7 @@ func TestDefaultCtx_ScheduleReclaim_HappyPath(t *testing.T) {
 	handlerDone := make(chan struct{})
 	c.ScheduleReclaim(handlerDone, nil)
 	require.True(t, c.IsAbandoned(), "ScheduleReclaim must Abandon the ctx internally")
+	require.NotNil(t, wiretarget.WatchTimeouts(&fasthttp.RequestCtx{}, nil), "the next requests are watched")
 
 	close(handlerDone)
 	require.True(t, c.IsAbandoned(), "ctx must stay abandoned until ReleaseCtx fires")
