@@ -253,7 +253,7 @@ func Test_SSE_EventRejectsFieldInjection(t *testing.T) {
 		{name: "invalid name", event: Event{ID: "42", Name: "update\rretry: 1", Data: "ignored"}, want: errInvalidField},
 		// A client ignores an id that holds NUL, and decodes one that is not UTF-8 into
 		// another, so neither comes back in Last-Event-ID as it was written. The server answers
-		// one that holds another control character with 400, and EventSource then gives up.
+		// one that holds another ASCII control character with 400, and EventSource then gives up.
 		{name: "id with NUL", event: Event{ID: "4\x002", Data: "ignored"}, want: errInvalidID},
 		{name: "id not UTF-8", event: Event{ID: "42\xff", Data: "ignored"}, want: errInvalidID},
 		{name: "id with control character", event: Event{ID: "4\x012", Data: "ignored"}, want: errInvalidID},

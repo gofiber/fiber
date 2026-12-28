@@ -18,8 +18,9 @@ var (
 	errInvalidField = errors.New("field must not contain CR or LF")
 	// errInvalidID marks an id that would not come back in Last-Event-ID as it was written: a
 	// client ignores an id field that holds NUL and decodes the stream as UTF-8, and a server
-	// refuses a header value with any other control character but a tab (RFC 9110, Section 5.5).
-	errInvalidID = errors.New("field must be UTF-8 without control characters")
+	// refuses a header value with any other ASCII control character but a tab (RFC 9110,
+	// Section 5.5).
+	errInvalidID = errors.New("field must be UTF-8 without ASCII control characters")
 )
 
 // Event defines a single Server-Sent Event frame.
