@@ -16,12 +16,15 @@ import (
 	"github.com/gofiber/fiber/v3/internal/sizedstream"
 	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/gofiber/utils/v2"
+	"github.com/gofiber/utils/v2/simd"
 )
 
 // maxTagLen is the maximum length of a weak ETag: W/"<10-digit len>-<10-digit crc32>".
 const maxTagLen = 25
 
-var crc32q = newCRCTable(0xD5828281)
+// crc32q computes the checksum in a tag. hash/crc32 is fast only for the IEEE and
+// Castagnoli polynomials, and another polynomial here would change every tag.
+var crc32q = simd.NewCRC32(0xD5828281)
 
 // Generate returns a strong ETag for body.
 func Generate(body []byte) []byte {
@@ -50,7 +53,7 @@ func appendTag(dst, body []byte, weak bool) []byte { //nolint:revive // flag-par
 	dst = append(dst, '"')
 	dst = appendUint(dst, uint32(len(body))) // #nosec G115 -- length checked by caller
 	dst = append(dst, '-')
-	dst = appendUint(dst, crc32q.checksum(body))
+	dst = appendUint(dst, crc32q.Checksum(body))
 	return append(dst, '"')
 }
 
