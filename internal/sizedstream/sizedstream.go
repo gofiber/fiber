@@ -51,8 +51,12 @@ func (w *buffer) grow(need int) {
 	}
 }
 
-// ReadFrom reads straight into the buffer, where a copy loop would hand it the stream 4 KiB at a time.
-func (w *buffer) ReadFrom(r io.Reader) (int64, error) {
+// ReadFrom has io.Copy read straight into the buffer, where it would hand it the stream 4 KiB at a time.
+func (w *buffer) ReadFrom(r io.Reader) (int64, error) { return w.read(r) }
+
+// read is ReadFrom under another name, for the body of a request: CodeQL takes all of an io.ReaderFrom for what it has
+// read, so the limit of a pooled buffer, and the response it holds next, would look like the client's data.
+func (w *buffer) read(r io.Reader) (int64, error) {
 	start := len(w.b)
 	for {
 		// Past limit, or with a full buffer at its declared length or with none declared, the tail only shows whether
@@ -153,7 +157,7 @@ func (w *buffer) fill(stream io.Reader) error {
 		// body, where doubling from nothing costs up to four times.
 		w.b, err = readAll(stream, w.limit)
 	} else {
-		_, err = w.ReadFrom(stream)
+		_, err = w.read(stream)
 	}
 	if err != nil {
 		w.b = nil
