@@ -2570,6 +2570,55 @@ func Test_Static_CompressVaries(t *testing.T) {
 	}
 }
 
+// Test_Static_CompressWeakensETag pins that a strong ETag set ahead of a file goes out weak with the compressed file:
+// it names the file as stored, which a part is cut from, so a client that resumed the compressed one under it would join
+// bytes of both (RFC 9110 Sections 8.8.1 and 8.8.3).
+func Test_Static_CompressWeakensETag(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(root, "app.js"), []byte(strings.Repeat("compressible ", 1000)), 0o600))
+	gzipped := apptest.WithHeader(fiber.HeaderAcceptEncoding, "gzip")
+	ranged := apptest.WithHeader(fiber.HeaderRange, "bytes=0-9")
+	held := apptest.WithHeader(fiber.HeaderIfNoneMatch, `W/"v1"`)
+
+	for _, tc := range []struct {
+		name   string
+		ahead  string
+		want   string
+		method string
+		opts   []apptest.Option
+		status int
+	}{
+		{name: "compressed", ahead: `"v1"`, want: `W/"v1"`, opts: []apptest.Option{gzipped}, status: 200},
+		{name: "compressed, HEAD", ahead: `"v1"`, want: `W/"v1"`, method: fiber.MethodHead, opts: []apptest.Option{gzipped}, status: 200},
+		{name: "compressed, weak ahead", ahead: `W/"v1"`, want: `W/"v1"`, opts: []apptest.Option{gzipped}, status: 200},
+		{name: "compressed, none ahead", opts: []apptest.Option{gzipped}, status: 200},
+		{name: "304 for the compressed file", ahead: `"v1"`, want: `W/"v1"`, opts: []apptest.Option{gzipped, held}, status: 304},
+		{name: "as stored", ahead: `"v1"`, want: `"v1"`, status: 200},
+		{name: "304 for the file as stored", ahead: `"v1"`, want: `"v1"`, opts: []apptest.Option{held}, status: 304},
+		{name: "a part, as stored", ahead: `"v1"`, want: `"v1"`, opts: []apptest.Option{gzipped, ranged}, status: 206},
+		{name: "304 for a part", ahead: `"v1"`, want: `"v1"`, opts: []apptest.Option{gzipped, ranged, held}, status: 304},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Use(func(c fiber.Ctx) error {
+				if tc.ahead != "" {
+					c.Set(fiber.HeaderETag, tc.ahead)
+				}
+				return c.Next()
+			}, New(root, Config{Compress: true, ByteRange: true}))
+
+			method := fiber.MethodGet
+			if tc.method != "" {
+				method = tc.method
+			}
+			resp := apptest.Expect(t, app, apptest.Req(method, "/app.js", tc.opts...), tc.status)
+			require.Equal(t, tc.want, resp.Header.Get(fiber.HeaderETag))
+		})
+	}
+}
+
 func Test_Static_NotModifiedKeepsHeaders(t *testing.T) {
 	t.Parallel()
 	const private = "private, no-store"

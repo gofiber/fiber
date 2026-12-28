@@ -502,6 +502,9 @@ func New(root string, cfg ...Config) fiber.Handler {
 			// asked for another one (§12.5.5).
 			if config.Compress && (status == fiber.StatusOK || status == fiber.StatusPartialContent || status == fiber.StatusNotModified) {
 				c.Vary(fiber.HeaderAcceptEncoding)
+				if sentCompressed(fctx) {
+					weakenETag(&fctx.Response.Header)
+				}
 			}
 
 			// Only a served file is an attachment; the header must not leak onto a
@@ -556,6 +559,37 @@ func New(root string, cfg ...Config) fiber.Handler {
 
 		return next(c)
 	}
+}
+
+// sentCompressed reports whether the file went out compressed or, for a 304, whether the 200 to the same request may:
+// a part is cut from the file as stored, and whether a file is worth compressing is not known without reading it.
+func sentCompressed(fctx *fasthttp.RequestCtx) bool {
+	switch fctx.Response.StatusCode() {
+	case fiber.StatusOK:
+		return len(fctx.Response.Header.ContentEncoding()) > 0
+	case fiber.StatusNotModified:
+		h := &fctx.Request.Header
+		return len(fieldname.First(h, fiber.HeaderRange, !h.NormalizingDisabled())) == 0 &&
+			(h.HasAcceptEncoding("br") || h.HasAcceptEncoding("zstd") || h.HasAcceptEncoding("gzip"))
+	default:
+		return false
+	}
+}
+
+// weakenETag marks a strong ETag set ahead of a compressed file as weak. It names the file as stored, from which a
+// Range is served, so it is no strong validator of the compressed one (RFC 9110 §8.8.1, §8.8.3): a client that resumed
+// that one under it would join bytes of both.
+func weakenETag(h *fasthttp.ResponseHeader) {
+	if !fieldname.Has(h, fiber.HeaderETag) {
+		return
+	}
+	tag := fieldname.First(h, fiber.HeaderETag, false)
+	if len(tag) == 0 || bytes.HasPrefix(tag, []byte("W/")) {
+		return
+	}
+	weak := "W/" + string(tag)
+	fieldname.Del(h, fiber.HeaderETag, false)
+	h.Set(fiber.HeaderETag, weak)
 }
 
 // next passes c on to the next handler; off a route there is none, so it is a miss.
