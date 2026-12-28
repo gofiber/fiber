@@ -16,6 +16,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/gofiber/fiber/v3/middleware/adaptor"
 	"github.com/gofiber/fiber/v3/middleware/cache"
 	"github.com/gofiber/fiber/v3/middleware/etag"
 	"github.com/gofiber/fiber/v3/middleware/static"
@@ -1080,6 +1081,26 @@ func Test_Compress_Repeated_Accept_Encoding_Lines(t *testing.T) {
 	compressTestExpectEncoding(t, apptest.Do(t, app, req, testConfig), "gzip")
 }
 
+// A net/http handler that flushed still runs while its response is compressed, and fasthttp logs its panic with the
+// method and URL of the request. Fails under -race when the compressor's change of the request reaches those.
+func Test_Compress_FlushedHandlerPanics(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Get("/", New(), adaptor.HTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set(fiber.HeaderContentType, "text/plain")
+		_, _ = io.WriteString(w, "text")          //nolint:errcheck // the response is not looked at
+		_ = http.NewResponseController(w).Flush() //nolint:errcheck // see above
+		panic("after the flush")
+	}))
+	ln := apptest.Serve(t, app)
+	for range 100 {
+		conn := apptest.Dial(t, ln)
+		_, err := io.WriteString(conn, "GET / HTTP/1.1\r\nHost: example.com\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n")
+		require.NoError(t, err)
+		_, _ = io.Copy(io.Discard, conn) //nolint:errcheck // the panic breaks the response off
+	}
+}
+
 func Test_Compress_KeepsRequestHeaderOrder(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -1088,11 +1109,11 @@ func Test_Compress_KeepsRequestHeaderOrder(t *testing.T) {
 		disableNormalizing bool
 	}{
 		{name: "canonical", acceptEncoding: fiber.HeaderAcceptEncoding},
-		// PeekAll misses this spelling, so no saved line goes back.
 		{name: "lowercase_without_normalizing", acceptEncoding: "accept-encoding", disableNormalizing: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
+			const weighted = "br;q=0.1, gzip" // fasthttp itself would take br
 			var forwarded, accept []string
 			app := fiber.New(fiber.Config{DisableHeaderNormalizing: tc.disableNormalizing})
 			app.Use(func(c fiber.Ctx) error {
@@ -1111,13 +1132,13 @@ func Test_Compress_KeepsRequestHeaderOrder(t *testing.T) {
 			app.Get("/", compressTestSendReadme)
 
 			req := apptest.Req(fiber.MethodGet, "/")
-			req.Header[tc.acceptEncoding] = []string{"gzip"}
+			req.Header[tc.acceptEncoding] = []string{weighted}
 			req.Header.Add(fiber.HeaderXForwardedFor, "1.1.1.1")
 			req.Header.Add(fiber.HeaderXForwardedFor, "2.2.2.2")
 
 			compressTestExpectEncoding(t, apptest.Do(t, app, req, testConfig), "gzip")
 			require.Equal(t, []string{"1.1.1.1", "2.2.2.2"}, forwarded)
-			require.Equal(t, []string{"gzip"}, accept)
+			require.Equal(t, []string{weighted}, accept)
 		})
 	}
 }

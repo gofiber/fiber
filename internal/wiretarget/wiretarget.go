@@ -49,7 +49,8 @@ func (a *TimeoutAnswer) Set(ctx *fasthttp.RequestCtx, resp *fasthttp.Response) {
 }
 
 // Foreign reports whether ctx holds a timeout response that Set did not leave there: a fasthttp handler, such as
-// fasthttp.TimeoutHandler, answered with it and may still run.
+// fasthttp.TimeoutHandler, answered with it and may still run. A TimeoutHandler that gives up after Set is missed:
+// fasthttp keeps the first response.
 func (a *TimeoutAnswer) Foreign(ctx *fasthttp.RequestCtx) bool {
 	a.set.Lock()
 	defer a.set.Unlock()

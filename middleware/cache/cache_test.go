@@ -2864,49 +2864,40 @@ func Test_CacheDateAndAgeHandling(t *testing.T) {
 		cacheControl     string
 		cacheHeader      string
 		dateOffset       time.Duration
-		expiration       time.Duration
 		expectAgeAtLeast int
 		expectCount      int
-		originAge        int
 	}{
 		{
 			name: "age derived from past date without Age header", dateOffset: -1 * time.Minute,
-			expiration: 5 * time.Minute, cacheControl: "public, max-age=120", cacheHeader: cacheHit,
-			expectAgeAtLeast: 1, expectCount: 1,
+			cacheControl: "public, max-age=120", cacheHeader: cacheHit, expectAgeAtLeast: 60, expectCount: 1,
 		},
 		{
-			name: "stale due to past date despite max-age", dateOffset: -90 * time.Second, expiration: 5 * time.Minute,
-			cacheControl: "public, max-age=30", cacheHeader: cacheUnreachable, expectCount: 2, originAge: 90,
+			name: "stale due to past date despite max-age", dateOffset: -90 * time.Second,
+			cacheControl: "public, max-age=30", cacheHeader: cacheUnreachable, expectCount: 2,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			app := fiber.New()
-			app.Use(New(Config{Expiration: tc.expiration}))
-			app.Use(setResponseDate(time.Now().Add(tc.dateOffset).UTC()))
+			date := time.Now().Add(tc.dateOffset).UTC()
+			app := fiber.New(fiber.Config{DisableDefaultDate: true}) // the server's own Date replaces any other
+			app.Use(New(Config{Expiration: 5 * time.Minute}))
+			app.Use(setResponseDate(date))
 
 			var count int
 			app.Get("/", func(c fiber.Ctx) error {
 				count++
-				if tc.originAge > 0 {
-					c.Response().Header.Set(fiber.HeaderAge, strconv.Itoa(tc.originAge))
-				}
 				c.Set(fiber.HeaderCacheControl, tc.cacheControl)
 				return c.SendString(strconv.Itoa(count))
 			})
 
 			apptest.Do(t, app, "/")
-
-			if tc.cacheHeader == cacheHit {
-				time.Sleep(2 * time.Second)
-			}
-
 			resp := apptest.Do(t, app, "/")
 			require.Equal(t, tc.cacheHeader, resp.Header.Get("X-Cache"))
 			if tc.cacheHeader == cacheHit {
 				ageVal, err := strconv.Atoi(resp.Header.Get(fiber.HeaderAge))
 				require.NoError(t, err)
 				require.GreaterOrEqual(t, ageVal, tc.expectAgeAtLeast)
+				require.Equal(t, date.Format(http.TimeFormat), resp.Header.Get(fiber.HeaderDate))
 				require.Equal(t, 1, count)
 			} else {
 				require.Equal(t, strconv.Itoa(tc.expectCount), apptest.Body(t, resp))
@@ -4979,7 +4970,7 @@ func Test_Cache_DateAndCacheControl(t *testing.T) {
 	t.Parallel()
 	cacheTestBRun(t, []cacheTestBCase{
 		{
-			name: "date header parsing", cacheControl: "max-age=3600", first: cacheMiss,
+			name: "date older than the lifetime", cacheControl: "max-age=3600", first: cacheUnreachable,
 			respHeaders: map[string]string{"Date": "Mon, 02 Jan 2006 15:04:05 GMT"},
 		},
 		{
@@ -6365,17 +6356,20 @@ func Test_Cache_TimedOutResponseIsNotStored(t *testing.T) {
 				_ = c.Next() //nolint:errcheck // the point of the test: the error does not reach the middleware in front
 				return nil
 			})
-			var calls atomic.Int32
+			var retry atomic.Bool // not a count of calls: on a busy machine the first may start after its deadline
 			release := make(chan struct{})
 			defer close(release)
 			app.Get("/", timeout.New(func(c fiber.Ctx) error {
-				if calls.Add(1) > 1 {
+				if retry.Load() {
 					return c.SendString("done")
 				}
 				err := c.SendString("partial secret")
 				<-release
 				return err
-			}, timeout.Config{Timeout: 20 * time.Millisecond}))
+			}, timeout.Config{
+				Timeout: 20 * time.Millisecond,
+				Next:    func(fiber.Ctx) bool { return retry.Load() },
+			}))
 
 			get := func() *fasthttp.RequestCtx {
 				return cacheTestServe(app.Handler(), "/", fiber.HeaderConnection, tc.connection, "X-Tenant", "a")
@@ -6383,6 +6377,7 @@ func Test_Cache_TimedOutResponseIsNotStored(t *testing.T) {
 			first := get()
 			require.NotNil(t, first.LastTimeoutErrorResponse())
 			require.Empty(t, cacheTestXCache(first), "the timed-out handler still owns the response")
+			retry.Store(true)
 			second := get()
 			require.Equal(t, "done", string(second.Response.Body()))
 			require.Equal(t, tc.second, cacheTestXCache(second))
