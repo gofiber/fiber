@@ -2119,20 +2119,30 @@ func Test_Idempotency_StreamIsPassedOnUnrecorded(t *testing.T) {
 func Test_Idempotency_LargeNetHTTPResponseIsStored(t *testing.T) {
 	t.Parallel()
 	body := strings.Repeat("receipt ", 2<<20/8)
-	for name, declared := range map[string]string{"declared length": strconv.Itoa(len(body)), "undeclared length": ""} {
+	for name, tc := range map[string]struct {
+		declared string
+		perCall  bool // the handler is adapted for each request
+	}{
+		"declared length": {declared: strconv.Itoa(len(body))}, "undeclared length": {}, "adapted per request": {perCall: true},
+	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			var calls atomic.Int32
 			app := fiber.New()
 			app.Use(New())
-			app.Post("/", func(w http.ResponseWriter, _ *http.Request) {
+			handler := func(w http.ResponseWriter, _ *http.Request) {
 				calls.Add(1)
-				if declared != "" {
-					w.Header().Set(fiber.HeaderContentLength, declared)
+				if tc.declared != "" {
+					w.Header().Set(fiber.HeaderContentLength, tc.declared)
 				}
 				_, err := io.WriteString(w, body)
 				assert.NoError(t, err)
-			})
+			}
+			if tc.perCall {
+				app.Post("/", func(c fiber.Ctx) error { return adaptor.HTTPHandlerFunc(handler)(c) })
+			} else {
+				app.Post("/", handler)
+			}
 			for range 2 {
 				req := apptest.Req(fiber.MethodPost, "/", apptest.WithHeader(ConfigDefault.KeyHeader, validKey))
 				resp := apptest.Expect(t, app, req, fiber.StatusOK)

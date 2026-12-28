@@ -60,15 +60,9 @@ var Everything Whole = math.MaxInt64
 
 type wholeKey struct{}
 
-// adapts is set once the process adapts a net/http handler, which spares the requests of any other the asking.
-var adapts atomic.Bool
-
-// Adapts has Ask take effect. NewFastHTTPHandler calls it, too late for a handler that is adapted for each request.
-func Adapts() { adapts.Store(true) }
-
 // Ask asks for w of the response to ctx. The most that is asked for counts.
 func (w *Whole) Ask(ctx *fasthttp.RequestCtx) {
-	if adapts.Load() && wholeOf(ctx) < *w {
+	if wholeOf(ctx) < *w {
 		ctx.SetUserValue(wholeKey{}, w)
 	}
 }
@@ -173,7 +167,6 @@ func first(ctx *fasthttp.RequestCtx, hd *hold) {
 // answered for with an error the offer's Failure returns, rather than going on, and one of an h that hijacked the
 // connection ends with h (see Context.recordPanic).
 func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
-	Adapts()
 	adapted := fasthttpadaptor.NewFastHTTPHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// fasthttpadaptor hands the RequestCtx over under RequestCtxKey in the request's context.
 		ctx, ok := r.Context().Value(fasthttpadaptor.RequestCtxKey).(*fasthttp.RequestCtx)
