@@ -19,7 +19,7 @@ var bindLocations = map[string]ParamLocation{
 
 // bindDoc is one bind a route's handlers make: the struct it fills and the source it reads.
 type bindDoc struct {
-	// model is a value of the bound struct: LearnBindings stores its zero value.
+	// model is a value of the bound struct: Learn stores its zero value.
 	model any
 	// source is fiber.BindSourceURI, BindSourceQuery, BindSourceHeader, BindSourceCookie, BindSourceBody, or
 	// BindSourceAll for Bind().All.
@@ -27,6 +27,11 @@ type bindDoc struct {
 	// mediaType is set for a body bound by JSON, XML, Form, CBOR or MsgPack: fiber.MIMEApplicationJSON,
 	// MIMEApplicationXML, MIMEApplicationForm, MIMEApplicationCBOR or MIMEApplicationMsgPack; "" otherwise.
 	mediaType string
+	// elsewhere has the path parameters of a Use route that makes the bind which the documented route does not have in the
+	// same place, joined by slashes. The bind says nothing about a parameter of that name there.
+	elsewhere string
+	// handler is the index of the handler that makes the bind, among those of its route.
+	handler int
 	// autoHandling is set when the bind answers its own 400 (WithAutoHandling).
 	autoHandling bool
 }
@@ -58,13 +63,16 @@ func bindParts(method string, binds []bindDoc) (models []RouteParameterModel, bo
 					model = nil
 				}
 			}
+			for i := range parts {
+				parts[i].elsewhere = bind.elsewhere
+			}
 			models = append(models, parts...)
 			if body == nil && model != nil {
 				body = acceptedBody(model, media...)
 			}
 		default:
 			if location, ok := bindLocations[bind.source]; ok {
-				models = append(models, RouteParameterModel{In: location, Model: bind.model})
+				models = append(models, RouteParameterModel{In: location, Model: bind.model, elsewhere: bind.elsewhere})
 			}
 		}
 	}

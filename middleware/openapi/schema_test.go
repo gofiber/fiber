@@ -730,7 +730,7 @@ func Test_parseJSONTag_EmptyNameSkipsTheProbe(t *testing.T) {
 
 	info := parseJSONTag(&field, tagJSON)
 	require.Empty(t, info.name)
-	require.True(t, info.omit)
+	require.True(t, info.omitEmpty)
 	require.InDelta(t, 0, testing.AllocsPerRun(50, func() { _ = parseJSONTag(&field, tagJSON) }), 0, "the encoding/json probe allocates")
 }
 

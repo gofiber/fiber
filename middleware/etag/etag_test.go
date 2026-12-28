@@ -22,6 +22,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/gofiber/fiber/v3/middleware/timeout"
 	"github.com/gofiber/utils/v2"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -129,6 +130,18 @@ func Test_ETag_StreamOfUnknownLength(t *testing.T) {
 		require.Zero(t, stream.readCalls)
 		require.Equal(t, `"v1"`, string(fctx.Response.Header.Peek(fiber.HeaderETag)))
 	})
+}
+
+// The response of a net/http handler is tagged whatever its size, although the adaptor streams one of that size as long
+// as no middleware in front needs all of it.
+func Test_ETag_LargeNetHTTPResponse(t *testing.T) {
+	t.Parallel()
+	body := strings.Repeat("a", 2<<20)
+	app := fiber.New()
+	app.Use(New())
+	app.Get("/", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, body) })
+	resp := apptest.Expect(t, app, "/", fiber.StatusOK)
+	require.Equal(t, string(Generate([]byte(body))), resp.Header.Get(fiber.HeaderETag))
 }
 
 // Body keeps a read error as the body, and an outer cache would store it under this ETag.
@@ -915,4 +928,25 @@ func Benchmark_GenerateWeak(b *testing.B) {
 	for b.Loop() {
 		_ = GenerateWeak(body)
 	}
+}
+
+// A handler timeout.New gave up on still owns the response, also when a middleware in between answers its error.
+func Test_ETag_LeavesTimedOutResponse(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(New(), func(c fiber.Ctx) error {
+		_ = c.Next() //nolint:errcheck // the point of the test: the error does not reach the middleware in front
+		return nil
+	})
+	ctxCh, release := make(chan fiber.Ctx, 1), make(chan struct{})
+	defer close(release)
+	app.Get("/", timeout.New(func(c fiber.Ctx) error {
+		err := c.SendString("partial")
+		ctxCh <- c
+		<-release
+		return err
+	}, timeout.Config{Timeout: 20 * time.Millisecond}))
+
+	apptest.Expect(t, app, "/", fiber.StatusServiceUnavailable)
+	require.Empty(t, (<-ctxCh).GetRespHeader(fiber.HeaderETag), "the timed-out handler still owns the response")
 }

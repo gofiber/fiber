@@ -685,53 +685,6 @@ func Test_Redirect_WithInput_RepeatedField(t *testing.T) {
 	}
 }
 
-func Test_Redirect_WithInput_DropsInputPastTheLimit(t *testing.T) {
-	t.Parallel()
-	for _, tc := range []struct {
-		redirect func(r *Redirect) *Redirect
-		name     string
-		values   int
-		want     int
-	}{
-		{
-			name:     "at the limit",
-			redirect: func(r *Redirect) *Redirect { return r.With("status", "invalid").WithInput() },
-			values:   maxPoolableMessages - 1,
-			want:     maxPoolableMessages - 1,
-		},
-		{
-			name:     "message before the input",
-			redirect: func(r *Redirect) *Redirect { return r.With("status", "invalid").WithInput() },
-			values:   maxPoolableMessages + 1,
-			want:     maxPoolableMessages - 1,
-		},
-		{
-			name:     "message after the input",
-			redirect: func(r *Redirect) *Redirect { return r.WithInput().With("status", "invalid") },
-			values:   maxPoolableMessages,
-			want:     maxPoolableMessages - 1,
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			c := apptest.CtxAs[*DefaultCtx](t, New())
-			query := make([]string, tc.values)
-			want := redirectionMsgs{{key: "status", value: "invalid"}}
-			for i := range query {
-				query[i] = "id=" + strconv.Itoa(i)
-				if i < tc.want {
-					want = append(want, redirectionMsg{key: "id", value: strconv.Itoa(i), isOldInput: true})
-				}
-			}
-			c.Request().URI().SetQueryString(strings.Join(query, "&"))
-
-			require.NoError(t, tc.redirect(c.Redirect()).To("/form"))
-			require.NotEmpty(t, c.GetRespHeader(HeaderSetCookie))
-			require.ElementsMatch(t, want, redirFlashCookieMsgs(t, c))
-		})
-	}
-}
-
 func Test_Redirect_parseAndClearFlashMessages(t *testing.T) {
 	t.Parallel()
 	app := New()
@@ -1214,6 +1167,40 @@ func Benchmark_Redirect_OldInput(b *testing.B) {
 	}
 
 	require.Equal(b, OldInputData{Key: "name", Value: "tom"}, input)
+}
+
+// A redirect that needs more than a cookie may take leaves no message, also none of a redirect before it.
+func Test_Redirect_FlashCookie_Limit_Replaced(t *testing.T) {
+	t.Parallel()
+	app := New()
+	app.Get("/", func(c Ctx) error {
+		if err := c.Redirect().With("status", "small").To("/"); err != nil {
+			return err
+		}
+		return c.Redirect().With("status", strings.Repeat("a", maxFlashCookie)).To("/")
+	})
+	for _, cookie := range apptest.Expect(t, app, "/", StatusSeeOther).Cookies() {
+		require.Negative(t, cookie.MaxAge, "the client keeps %s=%s", cookie.Name, cookie.Value)
+	}
+}
+
+// A browser drops a cookie whose name and value take more than 4096 bytes, so a redirect that needs more sets none.
+func Test_Redirect_FlashCookie_Limit(t *testing.T) {
+	t.Parallel()
+	app := New()
+	app.Post("/", func(c Ctx) error { return c.Redirect().WithInput().To("/") })
+	for length, size := range map[int]int{2003: 4095, 2004: 0, 1 << 20: 0} { // of the only field, and of the cookie
+		t.Run(fmt.Sprintf("a field of %d bytes", length), func(t *testing.T) {
+			t.Parallel()
+			req := httptest.NewRequest(MethodPost, "/", strings.NewReader("text="+strings.Repeat("a", length)))
+			req.Header.Set(HeaderContentType, MIMEApplicationForm)
+			got := 0
+			for _, cookie := range apptest.Expect(t, app, req, StatusSeeOther).Cookies() {
+				got += len(cookie.Name) + len(cookie.Value)
+			}
+			require.Equal(t, size, got)
+		})
+	}
 }
 
 func Test_Redirect_FlashCookie_Attributes(t *testing.T) {

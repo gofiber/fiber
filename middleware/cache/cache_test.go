@@ -39,7 +39,9 @@ import (
 	"github.com/gofiber/fiber/v3/middleware/encryptcookie"
 	"github.com/gofiber/fiber/v3/middleware/etag"
 	"github.com/gofiber/fiber/v3/middleware/helmet"
+	"github.com/gofiber/fiber/v3/middleware/paginate"
 	"github.com/gofiber/fiber/v3/middleware/recover"
+	"github.com/gofiber/fiber/v3/middleware/timeout"
 	"github.com/gofiber/utils/v2"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -2124,6 +2126,41 @@ func Test_Cache_UncacheableResponseDoesNotEvict(t *testing.T) {
 	cacheTestAExpect(t, app, "/a", cacheHit)
 }
 
+// The response of a net/http handler is stored up to MaxBytes, although the adaptor streams one of 1 MiB as long as no
+// middleware in front needs all of it. One that is not stored is not held in memory either.
+func Test_Cache_LargeNetHTTPResponse(t *testing.T) {
+	t.Parallel()
+	body := strings.Repeat("a", 2<<20)
+	for name, tc := range map[string]struct {
+		second   string // what the second request finds
+		maxBytes uint
+		streamed bool
+	}{
+		"fits":         {maxBytes: 4 << 20, second: cacheHit},
+		"does not fit": {maxBytes: 1 << 20, second: cacheUnreachable, streamed: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var streamed atomic.Bool
+			app := fiber.New()
+			app.Use(New(Config{MaxBytes: tc.maxBytes}), func(c fiber.Ctx) error {
+				err := c.Next()
+				streamed.Store(c.Response().IsBodyStream())
+				return err
+			})
+			app.Get("/", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, body) })
+			for _, want := range []string{"", tc.second} {
+				resp := apptest.Expect(t, app, "/", fiber.StatusOK)
+				require.True(t, body == apptest.Body(t, resp)) //nolint:testifylint // a diff of 2 MB is of no use
+				if want != "" {
+					require.Equal(t, want, resp.Header.Get("X-Cache"))
+				}
+			}
+			require.Equal(t, tc.streamed, streamed.Load())
+		})
+	}
+}
+
 // Body read a sized stream to its end and kept a read error as the body, which was then cached as a 200.
 func Test_Cache_SizedStreamIsStoredOnlyWhole(t *testing.T) {
 	t.Parallel()
@@ -2862,49 +2899,40 @@ func Test_CacheDateAndAgeHandling(t *testing.T) {
 		cacheControl     string
 		cacheHeader      string
 		dateOffset       time.Duration
-		expiration       time.Duration
 		expectAgeAtLeast int
 		expectCount      int
-		originAge        int
 	}{
 		{
 			name: "age derived from past date without Age header", dateOffset: -1 * time.Minute,
-			expiration: 5 * time.Minute, cacheControl: "public, max-age=120", cacheHeader: cacheHit,
-			expectAgeAtLeast: 1, expectCount: 1,
+			cacheControl: "public, max-age=120", cacheHeader: cacheHit, expectAgeAtLeast: 60, expectCount: 1,
 		},
 		{
-			name: "stale due to past date despite max-age", dateOffset: -90 * time.Second, expiration: 5 * time.Minute,
-			cacheControl: "public, max-age=30", cacheHeader: cacheUnreachable, expectCount: 2, originAge: 90,
+			name: "stale due to past date despite max-age", dateOffset: -90 * time.Second,
+			cacheControl: "public, max-age=30", cacheHeader: cacheUnreachable, expectCount: 2,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			app := fiber.New()
-			app.Use(New(Config{Expiration: tc.expiration}))
-			app.Use(setResponseDate(time.Now().Add(tc.dateOffset).UTC()))
+			date := time.Now().Add(tc.dateOffset).UTC()
+			app := fiber.New(fiber.Config{DisableDefaultDate: true}) // the server's own Date replaces any other
+			app.Use(New(Config{Expiration: 5 * time.Minute}))
+			app.Use(setResponseDate(date))
 
 			var count int
 			app.Get("/", func(c fiber.Ctx) error {
 				count++
-				if tc.originAge > 0 {
-					c.Response().Header.Set(fiber.HeaderAge, strconv.Itoa(tc.originAge))
-				}
 				c.Set(fiber.HeaderCacheControl, tc.cacheControl)
 				return c.SendString(strconv.Itoa(count))
 			})
 
 			apptest.Do(t, app, "/")
-
-			if tc.cacheHeader == cacheHit {
-				time.Sleep(2 * time.Second)
-			}
-
 			resp := apptest.Do(t, app, "/")
 			require.Equal(t, tc.cacheHeader, resp.Header.Get("X-Cache"))
 			if tc.cacheHeader == cacheHit {
 				ageVal, err := strconv.Atoi(resp.Header.Get(fiber.HeaderAge))
 				require.NoError(t, err)
 				require.GreaterOrEqual(t, ageVal, tc.expectAgeAtLeast)
+				require.Equal(t, date.Format(http.TimeFormat), resp.Header.Get(fiber.HeaderDate))
 				require.Equal(t, 1, count)
 			} else {
 				require.Equal(t, strconv.Itoa(tc.expectCount), apptest.Body(t, resp))
@@ -4977,7 +5005,7 @@ func Test_Cache_DateAndCacheControl(t *testing.T) {
 	t.Parallel()
 	cacheTestBRun(t, []cacheTestBCase{
 		{
-			name: "date header parsing", cacheControl: "max-age=3600", first: cacheMiss,
+			name: "date older than the lifetime", cacheControl: "max-age=3600", first: cacheUnreachable,
 			respHeaders: map[string]string{"Date": "Mon, 02 Jan 2006 15:04:05 GMT"},
 		},
 		{
@@ -6346,4 +6374,89 @@ func Test_Cache_StoreResponseHeadersKeepsOuterLinesThatRestrictTheBody(t *testin
 	require.Equal(t, cacheHit, hit.cache)
 	require.Equal(t, "script-src 'nonce-1'", hit.header.Get(fiber.HeaderContentSecurityPolicy))
 	require.Equal(t, "outer-2", hit.header.Get("X-Trace"))
+}
+
+// The unfinished response of a handler timeout.New gave up on is neither touched nor stored, also when a middleware
+// in between answers its error: the next request runs the handler.
+func Test_Cache_TimedOutResponseIsNotStored(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ name, connection, second string }{
+		{name: "stored path", second: cacheMiss},
+		{name: "header withheld by Connection", connection: "X-Tenant", second: cacheUnreachable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Use(New(), func(c fiber.Ctx) error {
+				_ = c.Next() //nolint:errcheck // the point of the test: the error does not reach the middleware in front
+				return nil
+			})
+			var retry atomic.Bool // not a count of calls: on a busy machine the first may start after its deadline
+			release := make(chan struct{})
+			defer close(release)
+			app.Get("/", timeout.New(func(c fiber.Ctx) error {
+				if retry.Load() {
+					return c.SendString("done")
+				}
+				err := c.SendString("partial secret")
+				<-release
+				return err
+			}, timeout.Config{
+				Timeout: 20 * time.Millisecond,
+				Next:    func(fiber.Ctx) bool { return retry.Load() },
+			}))
+
+			get := func() *fasthttp.RequestCtx {
+				return cacheTestServe(app.Handler(), "/", fiber.HeaderConnection, tc.connection, "X-Tenant", "a")
+			}
+			first := get()
+			require.NotNil(t, first.LastTimeoutErrorResponse())
+			require.Empty(t, cacheTestXCache(first), "the timed-out handler still owns the response")
+			retry.Store(true)
+			second := get()
+			require.Equal(t, "done", string(second.Response.Body()))
+			require.Equal(t, tc.second, cacheTestXCache(second))
+		})
+	}
+}
+
+// With timeout in front, c.Next returns once the timed-out handler is done: the response is stored, with what the
+// middleware behind the cache adds to it, as it is without a timeout.
+func Test_Cache_BehindTimeoutStoresTheResponse(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	release, stored := make(chan struct{}), make(chan struct{})
+	finish := sync.OnceFunc(func() { close(release) })
+	defer finish()
+	var calls atomic.Int32
+	inner := New(Config{StoreResponseHeaders: true})
+	app.Use(timeout.New(func(c fiber.Ctx) error {
+		if calls.Load() == 0 {
+			defer close(stored)
+		}
+		return inner(c)
+	}, timeout.Config{Timeout: 20 * time.Millisecond}), etag.New(), compress.New(), paginate.New(paginate.Config{LinkHeader: true}))
+	app.Get("/", func(c fiber.Ctx) error {
+		calls.Add(1)
+		<-release
+		page, ok := paginate.FromContext(c)
+		if !ok {
+			return fiber.ErrInternalServerError
+		}
+		page.SetTotal(100)
+		return c.SendString("done")
+	})
+
+	req := func() *http.Request {
+		return apptest.Req(fiber.MethodGet, "/", apptest.WithHeader(fiber.HeaderAcceptEncoding, "gzip"))
+	}
+	apptest.Expect(t, app, req(), fiber.StatusServiceUnavailable)
+	finish()
+	apptest.Recv(t, stored, 5*time.Second)
+	hit := apptest.Expect(t, app, req(), fiber.StatusOK)
+	require.Equal(t, cacheHit, hit.Header.Get("X-Cache"))
+	require.Equal(t, int32(1), calls.Load())
+	for _, name := range []string{fiber.HeaderETag, fiber.HeaderVary, fiber.HeaderLink} {
+		require.NotEmpty(t, hit.Header.Get(name), name)
+	}
 }
