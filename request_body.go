@@ -134,7 +134,11 @@ func (app *App) readBody(fctx *fasthttp.RequestCtx) bool {
 // refuseBody answers a request whose body is not read as the server answers one it cannot read: with its error handler,
 // and with the last response of the connection, on which the rest of the body may still arrive.
 func (app *App) refuseBody(fctx *fasthttp.RequestCtx, err error) {
-	app.server.ErrorHandler(fctx, err)
+	handle := app.server.ErrorHandler
+	if handle == nil { // taken off by the application
+		handle = app.serverErrorHandler
+	}
+	handle(fctx, err)
 	fctx.SetConnectionClose()
 
 	conn := fctx.Conn()

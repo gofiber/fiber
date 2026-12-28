@@ -441,6 +441,18 @@ func Test_App_RequestBody_ServerCallbacks(t *testing.T) {
 	}
 }
 
+// Without an ErrorHandler on the server, a body over the limit is still answered.
+func Test_App_RequestBody_NoServerErrorHandler(t *testing.T) {
+	t.Parallel()
+	app := New(Config{BodyLimit: 4})
+	app.Server().ErrorHandler = nil
+	ln := startRawServer(t, app)
+	for _, version := range []string{"1.0", "1.1"} {
+		raw := "POST / HTTP/" + version + "\r\nHost: example.com\r\nContent-Length: 5\r\n\r\nhello"
+		rawExpectStatus(t, ln, raw, StatusRequestEntityTooLarge)
+	}
+}
+
 type customConstraint struct{}
 
 func (*customConstraint) Name() string {
