@@ -327,7 +327,7 @@ func (b *Bind) returnBodyErr(err error) error {
 	}
 
 	if refusal != ErrRequestEntityTooLarge {
-		b.ctx.Set(HeaderAcceptEncoding, acceptedContentCodings)
+		b.ctx.Set(HeaderAcceptEncoding, b.ctx.App().acceptsContentCodings())
 	}
 	if !b.shouldSkipErrHandling {
 		b.ctx.Status(refusal.Code)
@@ -536,6 +536,7 @@ func (b *Bind) form(out any) error { //nolint:revive // confusing-naming: the tw
 	bind := binder.GetFromThePool[*binder.FormBinding](&binder.FormBinderPool)
 	bind.EnableSplitting = b.ctx.App().config.EnableSplittingOnParsers
 	bind.MaxBodySize = b.ctx.App().config.BodyLimit
+	bind.MaxDecompressedSize = b.ctx.App().config.DecompressedBodyLimit
 
 	defer releasePooledBinder(&binder.FormBinderPool, bind)
 

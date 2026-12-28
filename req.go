@@ -39,6 +39,14 @@ const maxContentCodings = mediatype.MaxContentCodings
 // Accept-Encoding of a response that refuses a request for its coding (RFC 9110 Section 12.5.3).
 const acceptedContentCodings = StrGzip + ", " + StrDeflate + ", " + StrBr + ", " + StrZstd
 
+// acceptsContentCodings is acceptedContentCodings, unless the app takes no compressed body.
+func (app *App) acceptsContentCodings() string {
+	if app.config.DecompressedBodyLimit < 0 {
+		return StrIdentity
+	}
+	return acceptedContentCodings
+}
+
 // Ranks of the headers Scheme reads, lowest first.
 const (
 	schemeRankNone = iota
@@ -136,7 +144,7 @@ func (r *DefaultReq) BodyRaw() []byte {
 
 // tryDecodeBodyInOrder undoes the codings last-applied first and never replaces the request body.
 func (r *DefaultReq) tryDecodeBodyInOrder(encodings []string) ([]byte, error) {
-	// Each member may inflate to BodyLimit on its own, so the list length bounds the work.
+	// Each member may inflate to DecompressedBodyLimit on its own, so the list length bounds the work.
 	if len(encodings) > maxContentCodings {
 		return nil, ErrUnsupportedMediaType
 	}
@@ -168,9 +176,12 @@ func (r *DefaultReq) tryDecodeBodyInOrder(encodings []string) ([]byte, error) {
 	return body, nil
 }
 
-// decodeContentCoding undoes one content coding of src's body within BodyLimit.
+// decodeContentCoding undoes one content coding of src's body within DecompressedBodyLimit.
 func (r *DefaultReq) decodeContentCoding(src *fasthttp.Request, encoding string) ([]byte, error) {
-	maxBodySize := r.c.app.config.BodyLimit
+	maxBodySize := r.c.app.config.DecompressedBodyLimit
+	if maxBodySize < 0 && encoding != StrIdentity {
+		return nil, ErrUnsupportedMediaType
+	}
 	switch encoding {
 	case StrGzip, "x-gzip":
 		return src.BodyGunzipWithLimit(maxBodySize)
@@ -213,10 +224,10 @@ func (r *DefaultReq) Body() []byte {
 			// a response already written stays as the handler left it
 		case errors.Is(err, ErrUnsupportedMediaType):
 			// The codings that would have been accepted tell the client that the coding was refused, not the media type.
-			r.c.setCanonical(HeaderAcceptEncoding, acceptedContentCodings)
+			r.c.setCanonical(HeaderAcceptEncoding, r.c.app.acceptsContentCodings())
 			_ = r.c.DefaultRes.SendStatus(StatusUnsupportedMediaType) //nolint:errcheck,staticcheck // It is fine to ignore the error and the static check
 		case errors.Is(err, ErrNotImplemented):
-			r.c.setCanonical(HeaderAcceptEncoding, acceptedContentCodings)
+			r.c.setCanonical(HeaderAcceptEncoding, r.c.app.acceptsContentCodings())
 			_ = r.c.DefaultRes.SendStatus(StatusNotImplemented) //nolint:errcheck,staticcheck // It is fine to ignore the error and the static check
 		case errors.Is(err, fasthttp.ErrBodyTooLarge):
 			_ = r.c.DefaultRes.SendStatus(StatusRequestEntityTooLarge) //nolint:errcheck,staticcheck // It is fine to ignore the error and the static check
@@ -1363,7 +1374,14 @@ func (r *DefaultReq) MultipartForm() (*multipart.Form, error) {
 		return nil, ErrUnsupportedMediaType
 	}
 
-	return bodystream.MultipartForm(&r.c.fasthttp.Request, r.c.app.config.BodyLimit)
+	limit := r.c.app.config.BodyLimit
+	if mediatype.IsCompressedForm(&r.c.fasthttp.Request.Header) {
+		limit = r.c.app.config.DecompressedBodyLimit
+		if limit < 0 {
+			return nil, ErrUnsupportedMediaType
+		}
+	}
+	return bodystream.MultipartForm(&r.c.fasthttp.Request, limit)
 }
 
 // OriginalURL contains the original request URL.

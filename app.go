@@ -338,6 +338,18 @@ type Config struct { //nolint:govet // Aligning the struct fields is not necessa
 	// Default: 4 * 1024 * 1024
 	BodyLimit int `json:"body_limit"`
 
+	// DecompressedBodyLimit is how large a request body with a Content-Encoding
+	// may get once it is decompressed, as Ctx.Body, the binders and the form
+	// methods do. A larger one is refused like one past BodyLimit. A small body
+	// can hold a thousand times its size, so this bounds the work it can cause
+	// more closely than BodyLimit, or allows more than that.
+	//
+	// A negative value turns decompression off: a compressed body is refused
+	// with 415 Unsupported Media Type, and only Ctx.BodyRaw returns it.
+	//
+	// Default: BodyLimit
+	DecompressedBodyLimit int `json:"decompressed_body_limit"`
+
 	// MaxRanges sets the maximum number of ranges parsed from a Range header.
 	// Zero or negative values fall back to the default limit.
 	//
@@ -897,6 +909,9 @@ func New(config ...Config) *App {
 	// Override default values
 	if app.config.BodyLimit <= 0 {
 		app.config.BodyLimit = DefaultBodyLimit
+	}
+	if app.config.DecompressedBodyLimit == 0 {
+		app.config.DecompressedBodyLimit = app.config.BodyLimit
 	}
 	if app.config.MaxRanges <= 0 {
 		app.config.MaxRanges = DefaultMaxRanges

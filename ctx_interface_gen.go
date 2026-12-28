@@ -349,7 +349,7 @@ type Ctx interface {
 	BodyRaw() []byte
 	// tryDecodeBodyInOrder undoes the codings last-applied first and never replaces the request body.
 	tryDecodeBodyInOrder(encodings []string) ([]byte, error)
-	// decodeContentCoding undoes one content coding of src's body within BodyLimit.
+	// decodeContentCoding undoes one content coding of src's body within DecompressedBodyLimit.
 	decodeContentCoding(src *fasthttp.Request, encoding string) ([]byte, error)
 	// decodeBody returns the body with the codings its Content-Encoding names undone, as Body returns it, or the error
 	// that kept it from being read or decoded. It answers nothing.

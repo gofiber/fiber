@@ -151,6 +151,11 @@ func FormCodingAgrees(h *fasthttp.RequestHeader) bool {
 	return coded == 1 && IsGzip(utils.UnsafeString(first))
 }
 
+// IsCompressedForm reports whether MultipartForm undoes a gzip, for a request that FormCodingAgrees holds of.
+func IsCompressedForm(h *fasthttp.RequestHeader) bool {
+	return len(h.ContentEncoding()) > 0 && len(h.MultipartFormBoundary()) > 0
+}
+
 // hasUpper reports whether b holds an ASCII uppercase byte.
 func hasUpper(b []byte) bool {
 	for _, c := range b {

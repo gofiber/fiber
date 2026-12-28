@@ -751,7 +751,7 @@ func (c *DefaultCtx) SaveFileToStorage(fileheader *multipart.FileHeader, path st
 	}
 	defer file.Close() //nolint:errcheck // not needed
 
-	maxUploadSize := c.app.config.BodyLimit
+	maxUploadSize := max(c.app.config.BodyLimit, c.app.config.DecompressedBodyLimit) // the form may have come compressed
 	if maxUploadSize <= 0 {
 		maxUploadSize = DefaultBodyLimit
 	}

@@ -37,6 +37,9 @@ const (
 type FormBinding struct {
 	EnableSplitting bool
 	MaxBodySize     int
+	// MaxDecompressedSize takes the place of MaxBodySize for a multipart form that is sent compressed, unless it is 0.
+	// If it is negative, such a form is refused.
+	MaxDecompressedSize int
 }
 
 // Name returns the binding name.
@@ -86,7 +89,14 @@ func (b *FormBinding) Bind(req *fasthttp.Request, out any) error {
 
 // bindMultipart parses the request body and returns the result.
 func (b *FormBinding) bindMultipart(req *fasthttp.Request, out any) error {
-	multipartForm, err := bodystream.MultipartForm(req, b.MaxBodySize)
+	limit := b.MaxBodySize
+	if b.MaxDecompressedSize != 0 && mediatype.IsCompressedForm(&req.Header) {
+		limit = b.MaxDecompressedSize
+		if limit < 0 {
+			return ErrFormContentEncoding
+		}
+	}
+	multipartForm, err := bodystream.MultipartForm(req, limit)
 	if err != nil {
 		return err
 	}
@@ -140,6 +150,7 @@ func sortedKeys[V any](dst []string, m map[string]V) []string {
 func (b *FormBinding) Reset() {
 	b.EnableSplitting = false
 	b.MaxBodySize = 0
+	b.MaxDecompressedSize = 0
 }
 
 // acquireBindData returns a pooled bindData for a bind into out of n pairs,
