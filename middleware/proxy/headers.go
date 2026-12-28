@@ -1,8 +1,10 @@
 package proxy
 
 import (
+	"math"
 	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
@@ -262,7 +264,8 @@ func isRealIPAlias(name []byte) bool {
 // for (RFC 9110 Section 7.6.2), and counts the value down for the next hop. It reports true for a request that ends
 // at this hop, with the error to answer it with, if any: at zero the request MUST NOT be forwarded and this hop
 // MUST respond as the final recipient, which the proxy cannot do for a TRACE, as it reflects no request, and does
-// for an OPTIONS, see answerOptions.
+// for an OPTIONS, see answerOptions. A TRACE that carries content ends here with a 400: a client MUST NOT send content
+// in one (RFC 9110 Section 9.3.8), and toward the upstream this hop is the client.
 //
 // For a request it counted down, it also returns the func that puts the lines of the field back as they were
 // received, for the caller to run once the exchange is over, as it puts back the Host and the URI: a handler that
@@ -273,8 +276,17 @@ func lastHop(c fiber.Ctx, req *fasthttp.Request, normalized bool) (last bool, re
 	if !options && !req.Header.IsTrace() {
 		return false, nil, nil
 	}
+	if !options && hasContent(req) {
+		return true, nil, fiber.ErrBadRequest
+	}
+	value := fieldname.First(&req.Header, fiber.HeaderMaxForwards, normalized)
+	n, parseErr := fasthttp.ParseUint(value)
+	if parseErr != nil && len(value) > 0 && strings.Trim(utils.UnsafeString(value), "0123456789") == "" {
+		// A count past any int goes out as the largest value this hop supports, as the section has it.
+		n, parseErr = math.MaxInt, nil
+	}
 	// A value that is not a count is forwarded as received.
-	if n, parseErr := fasthttp.ParseUint(fieldname.First(&req.Header, fiber.HeaderMaxForwards, normalized)); parseErr == nil {
+	if parseErr == nil {
 		switch {
 		case n == 0 && options:
 			answerOptions(c)
@@ -295,6 +307,15 @@ func lastHop(c fiber.Ctx, req *fasthttp.Request, normalized bool) (last bool, re
 		}, nil
 	}
 	return false, nil, nil
+}
+
+// hasContent reports whether req carries content. A chunked body the server streams counts as content, since only
+// reading it would tell whether it is empty.
+func hasContent(req *fasthttp.Request) bool {
+	if req.IsBodyStream() {
+		return req.Header.ContentLength() != 0
+	}
+	return len(req.Body()) > 0
 }
 
 // receivedLines returns a copy of the lines of h named name, in any spelling, each as its name and value.
