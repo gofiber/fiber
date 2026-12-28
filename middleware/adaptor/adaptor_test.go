@@ -4217,7 +4217,7 @@ func Test_HTTPMiddleware_ManyHeadersRewritten(t *testing.T) {
 
 func Test_HTTPMiddleware_ConnectionCloseTimedOutResponse(t *testing.T) {
 	t.Parallel()
-	answertest.Run(t, answertest.Case{New: func() fiber.Handler {
+	answertest.Run(t, &answertest.Case{New: func() fiber.Handler {
 		return HTTPMiddleware(adaptorTestRewriteRequest(func(r *http.Request) {
 			r.Close = true
 			r.Header.Set(fiber.HeaderConnection, "close")

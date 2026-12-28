@@ -1620,6 +1620,28 @@ func Test_Logger_TimedOutRequestLeavesRequestToHandler(t *testing.T) {
 	}
 }
 
+type loggerTestResponseCtx struct {
+	response *fasthttp.Response
+	fiber.DefaultCtx
+}
+
+func (c *loggerTestResponseCtx) Response() *fasthttp.Response { return c.response }
+
+// The tags read the response a custom context returns.
+func Test_Logger_CustomCtxResponse(t *testing.T) {
+	t.Parallel()
+	logged, response := loggerTestBuf(), new(fasthttp.Response)
+	response.SetStatusCode(fiber.StatusAccepted)
+	response.Header.Set("X-A", "own")
+	app := fiber.NewWithCustomCtx(func(app *fiber.App) fiber.CustomCtx {
+		return &loggerTestResponseCtx{DefaultCtx: *fiber.NewDefaultCtx(app), response: response}
+	})
+	app.Use(New(Config{Format: "${status} ${respHeader:X-A}", DisableColors: true, Stream: logged}))
+	app.Get("/", func(fiber.Ctx) error { return nil })
+	apptest.Do(t, app, "/")
+	require.Equal(t, "202 own", logged.String())
+}
+
 // A LoggerFunc may hand the tags a Data of its own.
 func Test_Logger_LoggerFuncWithItsOwnData(t *testing.T) {
 	t.Parallel()
@@ -1651,7 +1673,7 @@ func Test_Logger_LoggerFuncWithItsOwnData(t *testing.T) {
 
 func Test_Logger_TimedOutResponse(t *testing.T) {
 	t.Parallel()
-	answertest.Run(t, answertest.Case{New: func() fiber.Handler { return New(Config{Stream: io.Discard}) }})
+	answertest.Run(t, &answertest.Case{New: func() fiber.Handler { return New(Config{Stream: io.Discard}) }})
 }
 
 func Test_Logger_TimedOutRequestLogsTimeoutResponse(t *testing.T) {

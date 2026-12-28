@@ -1195,5 +1195,5 @@ func Test_Compress_Cache_Control_No_Transform(t *testing.T) {
 
 func Test_Compress_TimedOutResponse(t *testing.T) {
 	t.Parallel()
-	answertest.Run(t, answertest.Case{New: func() fiber.Handler { return New() }, Changes: fiber.HeaderVary})
+	answertest.Run(t, &answertest.Case{New: func() fiber.Handler { return New() }, Changes: fiber.HeaderVary})
 }

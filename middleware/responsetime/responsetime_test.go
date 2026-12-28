@@ -130,5 +130,5 @@ func TestResponseTimeFormatsOnTheStack(t *testing.T) {
 
 func TestResponseTimeTimedOutResponse(t *testing.T) {
 	t.Parallel()
-	answertest.Run(t, answertest.Case{New: func() fiber.Handler { return New() }})
+	answertest.Run(t, &answertest.Case{New: func() fiber.Handler { return New() }})
 }

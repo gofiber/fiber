@@ -920,10 +920,19 @@ func Benchmark_Middleware_Request_Cookies_Refused(b *testing.B) {
 
 func Test_Middleware_TimedOutResponse(t *testing.T) {
 	t.Parallel()
-	answertest.Run(t, answertest.Case{
-		New:     func() fiber.Handler { return New(Config{Key: GenerateKey(32)}) },
+	key := GenerateKey(32)
+	answertest.Run(t, &answertest.Case{
+		New:     func() fiber.Handler { return New(Config{Key: key}) },
 		Changes: fiber.HeaderSetCookie,
 		Handler: func(c fiber.Ctx) { c.Cookie(&fiber.Cookie{Name: "late", Value: "plain"}) },
+		Check: func(t *testing.T, value string) {
+			t.Helper()
+			var cookie fasthttp.Cookie
+			require.NoError(t, cookie.Parse(value))
+			value, err := DecryptCookie("late", string(cookie.Value()), key)
+			require.NoError(t, err)
+			require.Equal(t, "plain", value)
+		},
 	})
 }
 

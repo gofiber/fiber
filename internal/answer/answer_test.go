@@ -129,13 +129,16 @@ func Test_MiddlewaresAsk(t *testing.T) {
 		}
 		file, err := parser.ParseFile(token.NewFileSet(), path, src, parser.SkipObjectResolution)
 		require.NoError(t, err)
+		last := map[ast.Node]bool{} // the calls of c.Next() that nothing comes after
 		ast.Inspect(file, func(n ast.Node) bool {
-			if _, returned := n.(*ast.ReturnStmt); returned {
-				return false
-			}
-			if fun, ok := n.(*ast.SelectorExpr); ok && fun.Sel.Name == "Next" {
-				recv, ok := fun.X.(*ast.Ident)
-				goesOn[pkg] = goesOn[pkg] || ok && recv.Name == "c"
+			switch n := n.(type) {
+			case *ast.FuncDecl:
+				markReturned(n.Body, last)
+			case *ast.FuncLit:
+				markReturned(n.Body, last)
+			case *ast.CallExpr:
+				goesOn[pkg] = goesOn[pkg] || !last[n] && isNext(n)
+			default:
 			}
 			return true
 		})
@@ -144,4 +147,32 @@ func Test_MiddlewaresAsk(t *testing.T) {
 	for pkg, asks := range goesOn {
 		require.True(t, !asks || tested[pkg], "middleware/%s goes on after c.Next(): have its tests call answertest.Run", pkg)
 	}
+}
+
+// markReturned adds what the function with body returns to last, but not behind a defer, whose call comes after.
+func markReturned(body *ast.BlockStmt, last map[ast.Node]bool) {
+	deferred := false
+	ast.Inspect(body, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.FuncLit:
+			return false
+		case *ast.DeferStmt:
+			deferred = true
+		case *ast.ReturnStmt:
+			for _, result := range n.Results {
+				last[result] = !deferred
+			}
+		default:
+		}
+		return true
+	})
+}
+
+func isNext(call *ast.CallExpr) bool {
+	fun, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok || fun.Sel.Name != "Next" {
+		return false
+	}
+	recv, ok := fun.X.(*ast.Ident)
+	return ok && recv.Name == "c"
 }

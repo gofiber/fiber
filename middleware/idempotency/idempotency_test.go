@@ -2273,7 +2273,7 @@ func Test_Idempotency_CopyCtx(t *testing.T) {
 // its error: the retry runs the handler.
 func Test_Idempotency_TimedOutResponseIsNotStored(t *testing.T) {
 	t.Parallel()
-	answertest.Run(t, answertest.Case{
+	answertest.Run(t, &answertest.Case{
 		New:    func() fiber.Handler { return New() },
 		Method: fiber.MethodPost,
 		Header: []string{ConfigDefault.KeyHeader, validKey},

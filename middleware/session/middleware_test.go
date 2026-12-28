@@ -887,7 +887,7 @@ func Test_Session_ReleaseMiddleware_DoesNotRecycleAPublishedOne(t *testing.T) {
 
 func Test_Session_Middleware_TimedOutResponse(t *testing.T) {
 	t.Parallel()
-	answertest.Run(t, answertest.Case{New: func() fiber.Handler { return New() }})
+	answertest.Run(t, &answertest.Case{New: func() fiber.Handler { return New() }})
 }
 
 // Test_Session_Middleware_TimedOutHandler checks that a late write of a handler

@@ -24,17 +24,18 @@ const (
 
 // Case is a middleware and a request it acts on.
 type Case struct {
-	New     func() fiber.Handler // the middleware
-	Handler func(c fiber.Ctx)    // what the handler does besides sending a body, or nil
-	Method  string               // GET if empty
-	Changes string               // the header the middleware writes to a finished response, also once a timeout in front of it answered
-	Header  []string             // name and value pairs of the request
+	New     func() fiber.Handler             // the middleware
+	Handler func(c fiber.Ctx)                // what the handler does besides sending a body, or nil
+	Method  string                           // GET if empty
+	Changes string                           // the header the middleware writes to a finished response, also once a timeout in front of it answered
+	Check   func(t *testing.T, value string) // checks the value of that header, or nil
+	Header  []string                         // name and value pairs of the request
 }
 
 // Run sends the request through the middleware in front of a handler that outlives its deadline, with timeout behind
 // the middleware, on both sides of it and in front of it. A handler that was given up on finds its response as it left
 // it, and the next request runs the handler. Under -race it also fails for a middleware that only reads the response.
-func Run(t *testing.T, tc Case) {
+func Run(t *testing.T, tc *Case) {
 	t.Helper()
 	method := tc.Method
 	if method == "" {
@@ -113,9 +114,13 @@ func Run(t *testing.T, tc Case) {
 			require.Equal(t, responses[0], responses[1])
 			return
 		}
-		require.True(t, slices.ContainsFunc(responses[1], func(line string) bool {
+		i := slices.IndexFunc(responses[1], func(line string) bool {
 			return strings.HasPrefix(line, tc.Changes+": ") && !slices.Contains(responses[0], line)
-		}), "%s is missing or as the handler left it: %q", tc.Changes, responses[1])
+		})
+		require.GreaterOrEqual(t, i, 0, "%s is missing or as the handler left it: %q", tc.Changes, responses[1])
+		if tc.Check != nil {
+			tc.Check(t, strings.TrimPrefix(responses[1][i], tc.Changes+": "))
+		}
 	})
 }
 

@@ -283,7 +283,7 @@ func Test_Limiter_TimedOutResponse(t *testing.T) {
 	for _, strategy := range lifecycleStrategies {
 		t.Run(strategy.name, func(t *testing.T) {
 			t.Parallel()
-			answertest.Run(t, answertest.Case{New: func() fiber.Handler {
+			answertest.Run(t, &answertest.Case{New: func() fiber.Handler {
 				return New(limiterTestStrategy(t, strategy.handler, &Config{Max: 10}))
 			}})
 		})

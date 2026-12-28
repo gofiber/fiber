@@ -6351,7 +6351,7 @@ func Test_Cache_TimedOutResponse(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			answertest.Run(t, answertest.Case{New: func() fiber.Handler { return New() }, Changes: "X-Cache", Header: header})
+			answertest.Run(t, &answertest.Case{New: func() fiber.Handler { return New() }, Changes: "X-Cache", Header: header})
 		})
 	}
 }

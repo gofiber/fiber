@@ -920,5 +920,5 @@ func Benchmark_GenerateWeak(b *testing.B) {
 
 func Test_ETag_TimedOutResponse(t *testing.T) {
 	t.Parallel()
-	answertest.Run(t, answertest.Case{New: func() fiber.Handler { return New() }, Changes: "Etag"})
+	answertest.Run(t, &answertest.Case{New: func() fiber.Handler { return New() }, Changes: "Etag"})
 }

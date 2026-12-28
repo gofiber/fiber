@@ -1151,7 +1151,7 @@ func Test_PageInfo_KeptPastTheRequest(t *testing.T) {
 
 func Test_Paginate_TimedOutResponse(t *testing.T) {
 	t.Parallel()
-	answertest.Run(t, answertest.Case{
+	answertest.Run(t, &answertest.Case{
 		New:     func() fiber.Handler { return New(Config{LinkHeader: true}) },
 		Changes: fiber.HeaderLink,
 		Handler: func(c fiber.Ctx) {
