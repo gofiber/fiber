@@ -3913,7 +3913,8 @@ For requests that are not HTTP/1.1 (e.g. HTTP/1.0), no interim `103` response is
 sent (RFC 9110 forbids sending 1xx responses to HTTP/1.0 clients), but the
 `Link` headers are still included in the final response. For an HTTP/1.1 request
 that the [timeout middleware](../middleware/timeout.md) has answered for the
-handler, hints are not sent either, and `fasthttp.ErrTimeout` is returned.
+handler, hints are not sent either, and a call that gives any returns
+`fasthttp.ErrTimeout`.
 
 :::caution
 Interim responses need Fiber's own server. When the app is mounted into

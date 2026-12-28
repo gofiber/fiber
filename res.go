@@ -1416,8 +1416,8 @@ func (r *DefaultRes) Send(body []byte) error {
 //
 // NOTE: Older HTTP/1.1 non-browser clients may face compatibility issues.
 //
-// Hints for an HTTP/1.1 request are not sent once the timeout middleware has answered for the handler, and
-// fasthttp.ErrTimeout is returned.
+// Hints for an HTTP/1.1 request are not sent once the timeout middleware has answered for the handler, and a call
+// that gives any returns fasthttp.ErrTimeout then.
 //
 // See: https://developer.chrome.com/docs/web-platform/early-hints and
 // https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Link#syntax
