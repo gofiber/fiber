@@ -2663,6 +2663,56 @@ func Test_CacheExpirationGeneratorOverridesInvalidExpires(t *testing.T) {
 	}
 }
 
+// An empty Expires is an invalid date, which reads as already expired (RFC 9111 Section 5.3).
+func Test_CacheEmptyExpiresIsExpired(t *testing.T) {
+	t.Parallel()
+	app, _ := cacheTestAOrigin(New(), "body", fiber.HeaderExpires, "")
+
+	cacheTestAExpectBody(t, app, "/", cacheMiss, "body1")
+	cacheTestAExpectBody(t, app, "/", cacheMiss, "body2")
+}
+
+// An Expires lifetime is measured from the response's Date (RFC 9111 Section 4.2.1), so an origin whose clock
+// runs ahead does not have its response served for that much longer.
+func Test_CacheExpiresIsMeasuredFromALaterDate(t *testing.T) {
+	t.Parallel()
+	clock := cacheTestCClock()
+	app := fiber.New()
+	app.Use(New(Config{clock: clock.Now}))
+	app.Get("/", func(c fiber.Ctx) error {
+		date := clock.Now().UTC().Add(time.Hour)
+		return c.Response().Read(bufio.NewReader(strings.NewReader("HTTP/1.1 200 OK\r\nDate: " + date.Format(http.TimeFormat) +
+			"\r\nExpires: " + date.Add(time.Minute).Format(http.TimeFormat) + "\r\nContent-Length: 2\r\n\r\nok")))
+	})
+
+	cacheTestAExpect(t, app, "/", cacheMiss)
+	clock.Add(59 * time.Second)
+	cacheTestAExpect(t, app, "/", cacheHit)
+	clock.Add(time.Second)
+	require.NotEqual(t, cacheHit, apptest.Do(t, app, "/").Header.Get("X-Cache"))
+}
+
+// An Age counts from when the request was sent, not from when its response came (RFC 9111 Section 4.2.3).
+func Test_CacheUpstreamAgeCountsTheResponseDelay(t *testing.T) {
+	t.Parallel()
+	clock := cacheTestCClock()
+	app := fiber.New()
+	app.Use(New(Config{clock: clock.Now}))
+	app.Get("/:age", func(c fiber.Ctx) error {
+		clock.Add(3 * time.Second)
+		c.Set(fiber.HeaderAge, c.Params("age"))
+		c.Set(fiber.HeaderCacheControl, "max-age=15")
+		return c.SendString("ok")
+	})
+
+	cacheTestAExpect(t, app, "/0", cacheMiss)
+	require.Equal(t, "3", cacheTestAExpect(t, app, "/0", cacheHit).Header.Get(fiber.HeaderAge))
+	cacheTestAExpect(t, app, "/10", cacheMiss)
+	require.Equal(t, "13", cacheTestAExpect(t, app, "/10", cacheHit).Header.Get(fiber.HeaderAge))
+	clock.Add(2 * time.Second)
+	require.NotEqual(t, cacheHit, apptest.Do(t, app, "/10").Header.Get("X-Cache"))
+}
+
 func Test_CacheStoreDoesNotAgeItsOwnResponse(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {

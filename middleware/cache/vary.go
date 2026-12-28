@@ -148,7 +148,7 @@ func varyHeadersChanged(names []string, lookup, live *fasthttp.RequestHeader, no
 }
 
 // keyVaryFields returns the request headers the key splits by, leaving out Authorization, whose entries
-// keep a Cache-Control of their own; with body, Content-Encoding and Content-Type too.
+// keep a Cache-Control of their own; with body, the fields appendBodyKey keys too.
 func (cfg *Config) keyVaryFields(body bool) []string { //nolint:revive // flag-parameter: the two lists differ by the key segment it names
 	names := cfg.KeyCredentialHeaders
 	if cfg.usesDefaultKeyGenerator {
@@ -157,7 +157,8 @@ func (cfg *Config) keyVaryFields(body bool) []string { //nolint:revive // flag-p
 			names = append(slices.Clone(names), fiber.HeaderCookie)
 		}
 		if body {
-			names = append(slices.Clone(names), fiber.HeaderContentEncoding, fiber.HeaderContentType)
+			names = append(slices.Clone(names), fiber.HeaderContentEncoding, fiber.HeaderContentType,
+				fiber.HeaderContentLanguage, fiber.HeaderContentLocation)
 		}
 	}
 	var fields []string

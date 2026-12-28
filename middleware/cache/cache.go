@@ -103,11 +103,12 @@ const (
 // stamped with its entry's generation, and StoreResponseHeaders leaves out the
 // lines of middleware before the cache. v9: the key holds the raw target, the body
 // of every request that carries one and a bodyless Content-Encoding; entries carry
-// keptHeaders and stored. Bump this whenever what a key stands for, or what its entry
-// carries, changes; the cost is one cold cache after a deploy. Additive bookkeeping fields such as
+// keptHeaders and stored. v10: the metadata keyed with a body gained Content-Language and Content-Location.
+// Bump this whenever what a key stands for, or what its entry carries, changes; the
+// cost is one cold cache after a deploy. Additive bookkeeping fields such as
 // heapgen need no bump: old entries decode with generation zero, and older
 // readers skip the new field without changing the response or key semantics.
-const cacheKeyVersion = "v9"
+const cacheKeyVersion = "v10"
 
 // bodyStampLen is the size of the generation an external Storage keeps in front of a body. A Storage
 // takes the body and the metadata in two unlocked writes, so two stores of one key can leave one's body
@@ -1561,20 +1562,24 @@ func New(config ...Config) fiber.Handler {
 		e.stored = began
 		e.date = 0
 
+		now := cfg.now().UTC()
+		nowUnix := safeUnixSeconds(now)
 		ageVal := uint64(0)
 		if b := fieldname.First(&c.Response().Header, fiber.HeaderAge, respCanonical); len(b) > 0 {
 			// Age is a delta-seconds too, and of one sent as a list the first member counts (RFC 9111 Section 5.1).
 			first := headerlist.First(utils.UnsafeString(b))
 			if v, ok := parseUintDirective(utils.UnsafeBytes(first)); ok {
 				ageVal = v
+				// It counts from when the request was sent, not from when its response came (Section 4.2.3).
+				if nowUnix > ts {
+					ageVal += min(nowUnix-ts, math.MaxUint64-v)
+				}
 			}
 		} else {
 			setFieldLine(&c.Response().Header, fiber.HeaderAge, []byte("0"), respCanonical)
 		}
 		e.age = ageVal
 		e.shareable = isSharedCacheAllowed
-		now := cfg.now().UTC()
-		nowUnix := safeUnixSeconds(now)
 		dateHeader := fieldname.First(&c.Response().Header, fiber.HeaderDate, respCanonical)
 		// The second result says whether the date parsed, which is not asked: an
 		// absent or unparsable Date leaves parsedDate zero, which clampDateSeconds
@@ -1615,7 +1620,9 @@ func New(config ...Config) fiber.Handler {
 				if isIgnoredHeader(key) {
 					continue
 				}
-			} else if !isKeptHeader(key) { // no kept name is ignored, so the one lookup settles both
+			} else if !isKeptHeader(key) && // no kept name is ignored, so the one lookup settles both
+				// A 405 must carry Allow (RFC 9110 Section 15.5.6).
+				(status != fiber.StatusMethodNotAllowed || !utils.EqualFold(utils.UnsafeString(key), fiber.HeaderAllow)) {
 				continue
 			}
 			if personal.Has(key) || (connection != "" && headerlist.ContainsFold(connection, utils.UnsafeString(key))) {
@@ -1661,11 +1668,12 @@ func New(config ...Config) fiber.Handler {
 			if respCacheControl.maxAgeSet {
 				expiration = secondsToDuration(respCacheControl.maxAge)
 				expirationSource = expirationSourceMaxAge
-			} else if expiresBytes := fieldname.First(&c.Response().Header, fiber.HeaderExpires, respCanonical); len(expiresBytes) > 0 {
+			} else if expiresLines := fieldname.Lines(&c.Response().Header, fiber.HeaderExpires, respCanonical); len(expiresLines) > 0 {
+				// The first line, also when it is empty: an invalid date reads as already expired (RFC 9111 Section 5.3).
 				// Same parser as the Date header (utils.go parseHTTPDate) so
 				// both share one acceptance set: IMF-fixdate plus the obsolete
 				// RFC 850 and asctime forms RFC 9110 §5.6.7 requires.
-				expiresAt, err := utils.ParseHTTPDate(expiresBytes)
+				expiresAt, err := utils.ParseHTTPDate(expiresLines[0])
 				if err != nil {
 					expiration = time.Nanosecond
 					expiresParseError = true
@@ -1673,6 +1681,10 @@ func New(config ...Config) fiber.Handler {
 					// Measured from the receipt timestamp, not a fresh read, so the
 					// lifetime stays anchored to the same instant as Date and e.exp
 					expiration = expiresAt.Sub(now)
+					// From a later Date, the origin's clock runs ahead, and its Expires with it (RFC 9111 Section 4.2.1).
+					if parsedDate > nowUnix {
+						expiration = expiresAt.Sub(secondsToTime(parsedDate))
+					}
 				}
 				expirationSource = expirationSourceExpires
 			}
