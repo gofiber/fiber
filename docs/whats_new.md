@@ -98,9 +98,10 @@ Changes to the Fiber app include:
   return the same error on every later call. A `fasthttp.RequestHandler` route still reads the stream unbounded.
 - **Request bodies**: The memory a request body takes grows with the data that has arrived. It used to be the whole
   length the client declared, up to `BodyLimit`, before any of it was there. Handlers find the body in memory as before.
-  [`StartTime`](./api/ctx.md#starttime) is now taken before the body is read, so `Elapsed` counts the time a client takes
-  to send it. With `ReduceMemoryUsage`, a connection keeps its read buffer while the handler of a request runs, and one
-  over TLS or on Windows also [while it is idle](./guide/faster-fiber.md#what-it-changes).
+  [`StartTime`](./api/ctx.md#starttime) is now taken before the body is read, unless that is a multipart form, so
+  `Elapsed` counts the time a client takes to send it. With `ReduceMemoryUsage`, a connection keeps its read buffer while
+  the handler of a request runs, and one over TLS or on Windows also
+  [while it is idle](./guide/faster-fiber.md#what-it-changes).
 - **Buffer sizes**: The default `ReadBufferSize` and `WriteBufferSize` are now `8192` bytes (they were `4096` in v2). The read buffer also limits the size of the request headers, so requests with larger headers or cookies are accepted by default. Set either field to keep a different size.
 - **CompressedFileSuffixes**: `New` now fills missing or empty `gzip`, `br` and `zstd` entries from Fiber's defaults and validates the configured ones instead of passing the map to fasthttp unchanged. A config that repeats a suffix case-insensitively (`.gz` and `.GZ` name the same file on Windows and macOS), sets an unknown key such as `brotli`, or uses a suffix that is only whitespace or contains a path separator or `..` now panics at startup. Filling the missing entries fixes a silent no-op: fasthttp used to discard a whole map that missed an entry, left one empty or repeated a suffix exactly, and fall back to its global `.fasthttp.*` suffixes. Rejecting the other configs is a breaking validation change: fasthttp passed them through unchanged, so they could previously stay active. The suffixes only name files that you compressed ahead: the server writes no file under them, and looks for none under the defaults.
 
