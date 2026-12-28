@@ -6,6 +6,7 @@ package fiber
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"mime/multipart"
 	"runtime"
@@ -81,6 +82,23 @@ func TestDefaultCtx_ForceRelease_LeavesReclaimedCtx(t *testing.T) {
 		require.NotNil(t, c.route)
 		require.NotNil(t, c.fasthttp)
 	})
+}
+
+// The request of an abandoned context may be over when it is released, and its RequestCtx serve the next one by then.
+func TestDefaultCtx_ForceRelease_LeavesTheNextRequest(t *testing.T) {
+	t.Parallel()
+	app, c := acquireReclaimTestCtx(t)
+	fctx := c.RequestCtx()
+	c.SetContext(t.Context())
+	c.Abandon()
+	app.ReleaseCtx(c)
+
+	next, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	fctx.SetUserValue(userContextKey, next)
+	c.ForceRelease()
+	require.False(t, c.IsAbandoned())
+	require.Same(t, next, fctx.UserValue(userContextKey))
 }
 
 // A ForceRelease that runs the moment ScheduleReclaim abandons the ctx must see the reclaim it arms.

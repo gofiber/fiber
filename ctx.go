@@ -1145,6 +1145,9 @@ func (c *DefaultCtx) releaseAbandoned() {
 		c.timeouts.Leave(nil)
 		c.timeouts = nil
 	}
+	// The request may be over and its RequestCtx serve another one, so nothing asks it whether a handler still runs: the
+	// path is left to one in any case, as in release.
+	c.fasthttp, c.path, c.pathSpare = nil, nil, nil
 	// Promoted to a custom ctx, c is only its embedded DefaultCtx: pool the ctx the app built.
 	if c.handlerCtx != nil {
 		c.app.ReleaseCtx(c.handlerCtx)
