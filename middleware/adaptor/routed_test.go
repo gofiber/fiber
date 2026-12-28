@@ -2,6 +2,7 @@ package adaptor
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"fmt"
 	"net/http"
@@ -857,17 +858,18 @@ func Test_FiberHandler_DotSegments(t *testing.T) {
 		{method: fiber.MethodConnect, target: "/a/../b"},
 		{method: fiber.MethodConnect, target: "/a/."},
 	} {
-		req := apptest.Req(fiber.MethodGet, tc.target)
-		if tc.method != "" {
-			req.Method = tc.method
-		}
-		rec := adaptorTestServe(h, req)
-		if tc.routed == "" {
-			require.Equal(t, http.StatusBadRequest, rec.Code, tc.target)
-			continue
-		}
-		require.Equal(t, http.StatusOK, rec.Code, tc.target)
-		require.Equal(t, tc.routed, rec.Body.String(), tc.target)
+		t.Run(strings.TrimSpace(tc.method+" "+tc.target), func(t *testing.T) {
+			t.Parallel()
+			req := apptest.Req(fiber.MethodGet, tc.target)
+			req.Method = cmp.Or(tc.method, req.Method)
+			rec := adaptorTestServe(h, req)
+			if tc.routed == "" {
+				require.Equal(t, http.StatusBadRequest, rec.Code)
+				return
+			}
+			require.Equal(t, http.StatusOK, rec.Code)
+			require.Equal(t, tc.routed, rec.Body.String())
+		})
 	}
 
 	t.Run("rewritten URL", func(t *testing.T) {

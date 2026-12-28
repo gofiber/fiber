@@ -756,6 +756,7 @@ func Test_Integration_TimeoutBehindAHandler(t *testing.T) {
 	for name, tc := range map[string]struct {
 		register func(app *fiber.App, front fiber.Handler)
 		status   int
+		returned int // the status of the error that c.Next() returns, if it is not status
 	}{
 		"nested app": {status: fiber.StatusServiceUnavailable, register: func(app *fiber.App, front fiber.Handler) {
 			app.Use(front)
@@ -763,6 +764,9 @@ func Test_Integration_TimeoutBehindAHandler(t *testing.T) {
 		}},
 		"nested app on the same route": {status: fiber.StatusServiceUnavailable, register: func(app *fiber.App, front fiber.Handler) {
 			app.Use(front, call(nested.Handler()))
+		}},
+		"nested app and an error of the handler": {status: fiber.StatusServiceUnavailable, returned: fiber.StatusTeapot, register: func(app *fiber.App, front fiber.Handler) {
+			app.Use(front, func(c fiber.Ctx) error { nested.Handler()(c.RequestCtx()); return fiber.ErrTeapot })
 		}},
 		"nested app in a nested app": {status: fiber.StatusServiceUnavailable, register: func(app *fiber.App, front fiber.Handler) {
 			middle := fiber.New()
@@ -799,7 +803,7 @@ func Test_Integration_TimeoutBehindAHandler(t *testing.T) {
 				require.True(t, got.abandoned)
 				var fiberErr *fiber.Error
 				require.ErrorAs(t, got.err, &fiberErr)
-				require.Equal(t, tc.status, fiberErr.Code)
+				require.Equal(t, cmp.Or(tc.returned, tc.status), fiberErr.Code)
 			})
 		}
 	}

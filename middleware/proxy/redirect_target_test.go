@@ -194,7 +194,8 @@ func Test_Proxy_FollowRedirects_CarriesRestrictiveCaching(t *testing.T) {
 			"/final": {fields: [][2]string{{"Cache-Control", "public, max-age=60"}, {"Vary", "accept-encoding, authorization"}}},
 		}, cacheControl: "public, max-age=60, no-store, private", vary: "accept-encoding, authorization, Accept-Language"},
 		{name: "a Vary of *", status: fasthttp.StatusOK, hops: map[string]hop{
-			"/start": {location: "/final", fields: [][2]string{{"Vary", "*"}}},
+			"/start": {location: "/next", fields: [][2]string{{"Vary", "*"}}},
+			"/next":  {location: "/final", fields: [][2]string{{"Vary", "Accept-Language"}}},
 			"/final": {fields: [][2]string{{"Vary", "Accept"}}},
 		}, vary: "*"},
 		{name: "as many Vary names as are carried", status: fasthttp.StatusOK, hops: map[string]hop{

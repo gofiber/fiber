@@ -1019,10 +1019,10 @@ func Test_Timeout_NestedInnerFirst_CalledApp(t *testing.T) {
 	called := fiber.New()
 	called.Use(func(c fiber.Ctx) error {
 		err := c.Next()
-		served <- err
 		if c.IsAbandoned() {
 			t.Error("the app was abandoned by a timeout in front of it")
 		}
+		served <- err
 		return err
 	})
 	// Nothing the test does releases the handler: that would order the two for the race detector.
