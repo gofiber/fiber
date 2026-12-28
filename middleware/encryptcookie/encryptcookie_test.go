@@ -956,8 +956,8 @@ func Test_Middleware_LeavesTimedOutResponse(t *testing.T) {
 	}
 }
 
-// A fasthttp handler that answers with a timeout response after the timeout in front has answered returns no error, and
-// what it started still runs.
+// A fasthttp.TimeoutHandler that gives up after the timeout in front has answered returns no error, and its handler
+// still runs.
 func Test_Middleware_LeavesFastHTTPTimedOutResponse(t *testing.T) {
 	t.Parallel()
 	release, returned, answered, found := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan string, 1)
@@ -974,17 +974,14 @@ func Test_Middleware_LeavesFastHTTPTimedOutResponse(t *testing.T) {
 		// Not before the server has sent the timeout response: fasthttp would write its own into the same field.
 		<-answered
 		return c.Next()
-	}, fasthttp.RequestHandler(func(fctx *fasthttp.RequestCtx) {
+	}, fasthttp.TimeoutHandler(func(fctx *fasthttp.RequestCtx) {
 		var cookie fasthttp.Cookie
 		cookie.SetKey("late")
 		cookie.SetValue("plain")
 		fctx.Response.Header.SetCookie(&cookie)
-		go func() {
-			<-release
-			found <- string(fctx.Response.Header.PeekCookie("late"))
-		}()
-		fctx.TimeoutError("late")
-	}))
+		<-release
+		found <- string(fctx.Response.Header.PeekCookie("late"))
+	}, 10*time.Millisecond, "late"))
 
 	apptest.Expect(t, app, "/", fiber.StatusServiceUnavailable)
 	answer()
