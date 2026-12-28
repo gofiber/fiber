@@ -1863,7 +1863,7 @@ Adapted `net/http` handlers behave more as they do under a `net/http` server, wh
 - `w.Header()` starts with the response header the Fiber handlers in front set, so `Set` replaces a field and `Del` removes it. The fields of the handler used to be added to those, and one that both set, such as `Access-Control-Allow-Origin` or `Cache-Control`, was sent twice.
 - `http.NewResponseController(w).Flush()` fails once the client has left or the response was sent without a body, where it always returned `nil`, so a streaming handler can stop on it.
 - A status written after the first `Write` is ignored, and a response flushed ahead of its body has no `Content-Type` unless the handler sets one, as under `net/http`. A handler that wrote a part of its body and then failed with `WriteHeader(500)` used to answer `500`.
-- `r.Body` fails with `http.ErrBodyReadAfterClose` once the handler has returned or hijacked the connection, as `net/http` closes it. What the handler left running used to read the body of the next request.
+- The `r.Body` of a request that has one fails with `http.ErrBodyReadAfterClose` once the handler has returned or hijacked the connection, as `net/http` closes it. What the handler left running used to read the body of the next request.
 - The request `ConvertRequest` returns gets the same path values, pattern and context values, where its context was `context.Background()`. That context never ends, as before.
 
 Behind `FiberHandler`, `FiberHandlerFunc` and `FiberApp`:

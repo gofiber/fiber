@@ -324,9 +324,10 @@ func contentDispositionAttachment(fname string) string {
 // comma-separated line. The headers fasthttp keeps in a slot of their own are
 // the exception: Content-Type, Content-Encoding, Content-Length, Connection,
 // Server and Date are replaced, and Transfer-Encoding is ignored because fasthttp
-// writes it itself. Fiber's server sends a Date only with Config.DisableDefaultDate,
-// and its own otherwise. Set-Cookie is slotted too but does append, though Cookie builds
-// that field value for you. Trailer accumulates, extending the announced set.
+// writes it itself. Fiber's server sends the Date set here only with
+// Config.DisableDefaultDate, and the current one in its place otherwise. Set-Cookie is
+// slotted too but does append, though Cookie builds that field value for you. Trailer
+// accumulates, extending the announced set.
 // A key that is not a token is logged and not added; see Set.
 func (r *DefaultRes) Add(key, val string) {
 	if !fieldname.IsToken(utils.UnsafeBytes(key)) {
@@ -1415,7 +1416,8 @@ func (r *DefaultRes) Send(body []byte) error {
 //
 // NOTE: Older HTTP/1.1 non-browser clients may face compatibility issues.
 //
-// It sends nothing and returns fasthttp.ErrTimeout once the timeout middleware has answered for the handler.
+// Hints for an HTTP/1.1 request are not sent once the timeout middleware has answered for the handler, and
+// fasthttp.ErrTimeout is returned.
 //
 // See: https://developer.chrome.com/docs/web-platform/early-hints and
 // https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Link#syntax
