@@ -18,6 +18,21 @@ const (
 	SourceFile = "file" // FormFile
 )
 
+// SourceAll is the source of a Bind by All, which binds every source.
+const SourceAll = "all"
+
+// Bind is a call of a method of c.Bind(): Header, Cookie, Query, URI, Body, JSON, XML, Form, CBOR, MsgPack or All.
+type Bind struct {
+	// Out is the value passed to the method.
+	Out any
+	// Source is SourceAll or the BindSource constant of what the method binds.
+	Source string
+	// MediaType is the media type that JSON, XML, Form, CBOR and MsgPack decode; "" for Body and the other methods.
+	MediaType string
+	// AutoHandling is set when the bind answers its own 400 (WithAutoHandling).
+	AutoHandling bool
+}
+
 // Read is a value that a handler reads from the request by name.
 type Read struct {
 	// Type is what the value is parsed into: V for fiber.Query[V] and the like, string for the methods of fiber.Ctx, and
@@ -52,14 +67,13 @@ func (n *Note) HasBody(body []byte) bool {
 }
 
 // Watcher is told what the handlers of an app do. Its methods run on the goroutine of the handler, for every request. C
-// stands for fiber.Ctx and B for fiber.BindData. c is always a *fiber.DefaultCtx, and only one call at a time is made
-// for it, so a method that binds, reads by name or encodes with c waits for itself forever.
+// stands for fiber.Ctx. c is always a *fiber.DefaultCtx, and only one call at a time is made for it, so a method that binds, reads by name or encodes with c waits for itself forever.
 //
 // Bind and Read are only called while it is certain which handler of c.Route() runs. That is not the case once c.Next()
-// has returned, in the app's ErrorHandler and in a hook.
-type Watcher[C, B any] interface {
-	// Bind is called before a method of c.Bind() decodes anything. handler is what Read.Handler is.
-	Bind(c C, handler int, bind B)
+// has returned and in the app's ErrorHandler.
+type Watcher[C any] interface {
+	// Bind is called once per bind, before the method decodes anything. handler is what Read.Handler is.
+	Bind(c C, handler int, bind Bind)
 	// Read is called before a value is read by name.
 	Read(c C, read Read)
 	// Encode is called after JSON, XML, CBOR or MsgPack has written value to the response.
@@ -83,7 +97,7 @@ func Install(attachTo func(app, watcher any), watcherOf func(app any) any, bodyH
 }
 
 // Attach gives app, which must be a *fiber.App, its watcher. An app keeps the first one it gets.
-func Attach[C, B any](app any, watcher Watcher[C, B]) { attach(app, watcher) }
+func Attach[C any](app any, watcher Watcher[C]) { attach(app, watcher) }
 
 // Of returns the watcher of app, which must be a *fiber.App, or nil.
 func Of(app any) any { return of(app) }

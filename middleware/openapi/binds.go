@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/requestwatch"
 	"github.com/gofiber/utils/v2"
 )
 
@@ -22,7 +23,7 @@ type bindDoc struct {
 	// model is a value of the bound struct: Learn stores its zero value.
 	model any
 	// source is fiber.BindSourceURI, BindSourceQuery, BindSourceHeader, BindSourceCookie, BindSourceBody, or
-	// BindSourceAll for Bind().All.
+	// requestwatch.SourceAll for Bind().All.
 	source string
 	// mediaType is set for a body bound by JSON, XML, Form, CBOR or MsgPack: fiber.MIMEApplicationJSON,
 	// MIMEApplicationXML, MIMEApplicationForm, MIMEApplicationCBOR or MIMEApplicationMsgPack; "" otherwise.
@@ -53,7 +54,7 @@ func bindParts(method string, binds []bindDoc) (models []RouteParameterModel, bo
 			if body == nil {
 				body = bindBody(bind.model, bind.mediaType)
 			}
-		case fiber.BindSourceAll:
+		case requestwatch.SourceAll:
 			parts, model, media := typedRequestParts(method, reflect.TypeOf(bind.model))
 			if sources, restricted := allSources(derefType(reflect.TypeOf(bind.model))); restricted {
 				parts = slices.DeleteFunc(parts, func(part RouteParameterModel) bool {
